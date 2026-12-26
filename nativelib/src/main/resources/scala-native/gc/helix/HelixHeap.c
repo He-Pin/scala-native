@@ -1457,6 +1457,12 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->youngEvacCopiedBytes, 0);
     atomic_init(&heap->weakRefsCollectedPending, false);
     atomic_init(&heap->clearSoftReferences, false);
+    atomic_init(&heap->weakRefWakeEpoch, 1ULL);
+    atomic_init(&heap->weakRefWaiters, 0U);
+    helix_mutex_init(&heap->weakRefWakeLock);
+    helix_cond_init(&heap->weakRefWakeCond);
+    atomic_init(&heap->weakRefWakeShutdown, false);
+    atomic_init(&heap->weakRefWakeUsers, HELIX_WEAK_WAKE_READY_BIT);
 
     HelixWorkQueue_Init(&heap->youngWorkQueue);
     HelixWorkQueue_Init(&heap->oldMarkQueue);
@@ -1636,6 +1642,29 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     for (int i = 0; i < toJoin; i++) {
         helix_thread_join(heap->workerThreads[i]);
     }
+    // Close new weak-ref waiter/signaler entry FIRST, wake any parked
+    // `@blocking` ReferenceRegistry waiter, and only destroy the condvar/mutex
+    // once all in-flight users have exited `weakRefWakeLock`.
+    atomic_fetch_and_explicit(&heap->weakRefWakeUsers,
+                              HELIX_WEAK_WAKE_USERS_MASK, memory_order_acq_rel);
+    helix_mutex_lock(&heap->weakRefWakeLock);
+    atomic_store_explicit(&heap->weakRefWakeShutdown, true,
+                          memory_order_release);
+    helix_cond_broadcast(&heap->weakRefWakeCond);
+    helix_mutex_unlock(&heap->weakRefWakeLock);
+    bool weakWakeQuiesced = false;
+    for (int spin = 0; spin < 2000; spin++) {
+        if ((atomic_load_explicit(&heap->weakRefWakeUsers,
+                                  memory_order_acquire) &
+             HELIX_WEAK_WAKE_USERS_MASK) == 0U &&
+            atomic_load_explicit(&heap->weakRefWaiters, memory_order_acquire) ==
+                0U) {
+            weakWakeQuiesced = true;
+            break;
+        }
+        Helix_MicroYield();
+    }
+
     // Release quarantined regions (restoring PROT_READ|PROT_WRITE) before
     // freeing region bitmaps or unmapping heap storage.
     (void)HelixVerify_FlushQuarantine(heap);
@@ -1653,6 +1682,10 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     helix_mutex_destroy(&heap->workerLock);
     helix_cond_destroy(&heap->oldMarkPauseCond);
     helix_mutex_destroy(&heap->oldMarkPauseLock);
+    if (weakWakeQuiesced) {
+        helix_cond_destroy(&heap->weakRefWakeCond);
+        helix_mutex_destroy(&heap->weakRefWakeLock);
+    }
     HelixGroupPlan_Destroy(&heap->groupPlan);
     HelixWorkQueue_Destroy(&heap->youngWorkQueue);
     HelixWorkQueue_Destroy(&heap->oldMarkQueue);
@@ -2076,6 +2109,15 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                                   memory_order_relaxed);
         }
     }
+
+    helix_mutex_init(&heap->weakRefWakeLock);
+    helix_cond_init(&heap->weakRefWakeCond);
+    atomic_store_explicit(&heap->weakRefWakeShutdown, false,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->weakRefWaiters, 0U, memory_order_relaxed);
+    atomic_store_explicit(&heap->weakRefWakeEpoch, 1ULL, memory_order_relaxed);
+    atomic_store_explicit(&heap->weakRefWakeUsers, HELIX_WEAK_WAKE_READY_BIT,
+                          memory_order_release);
 
     helix_mutex_init(&heap->bgLock);
     helix_cond_init(&heap->bgWakeCond);

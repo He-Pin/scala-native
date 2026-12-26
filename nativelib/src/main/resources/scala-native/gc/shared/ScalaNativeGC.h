@@ -38,6 +38,11 @@ void scalanative_GC_frame_hint(uint64_t budgetUs);
 typedef void (*WeakReferencesCollectedCallback)();
 void scalanative_GC_set_weak_references_collected_callback(
     WeakReferencesCollectedCallback);
+// Optional native async wakeup for ReferenceRegistry's daemon handler thread.
+// Collectors without native async wait return 0 so ReferenceRegistry falls
+// back to LockSupport.park().
+uint64_t scalanative_GC_wait_weak_refs_collected(uint64_t lastEpoch);
+void scalanative_GC_notify_weak_refs_collected(void);
 #if defined(SCALANATIVE_GC_IMMIX) || defined(SCALANATIVE_GC_COMMIX) ||         \
     defined(SCALANATIVE_GC_HELIX)
 // `count` pointers at `slots`, outside the heap: the collector does not keep

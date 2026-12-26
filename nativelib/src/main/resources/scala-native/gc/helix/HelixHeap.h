@@ -798,20 +798,34 @@ typedef struct HelixHeap {
     uint32_t *offheapHashVals;
     uint32_t offheapHashCap;
 
-    // Weak reference collected callback.
+    // Weak reference collected callback and async idle-period wakeup state.
+    // Background GC threads cannot invoke managed Scala callbacks directly, so
+    // clearing weak referents bumps `weakRefWakeEpoch` and signals
+    // `weakRefWakeCond` to wake ReferenceRegistry's `@blocking` daemon thread
+    // immediately even when all application mutators are idle.
+    // `weakRefWakeUsers` packs READY in bit 31 and active lock-users in
+    // bits 0..30 so `HelixHeap_Shutdown` closes entry first and never destroys
+    // `weakRefWakeLock`/`weakRefWakeCond` while a waiter or signaler is inside.
+#define HELIX_WEAK_WAKE_READY_BIT ((uint32_t)0x80000000U)
+#define HELIX_WEAK_WAKE_USERS_MASK ((uint32_t)0x7FFFFFFFU)
     _Atomic(WeakReferencesCollectedCallback) weakRefCallback;
     atomic_bool weakRefsCollectedPending;
     atomic_bool clearSoftReferences;
+    atomic_uint_fast32_t weakRefWakeUsers;
+    atomic_uint_fast64_t weakRefWakeEpoch;
+    atomic_uint_fast32_t weakRefWaiters;
+    helix_mutex_t weakRefWakeLock;
+    helix_cond_t weakRefWakeCond;
+    atomic_bool weakRefWakeShutdown;
 
     // Opt-in runtime verification, FIFO region quarantine ring, stress-evac
     // pacing, micro-chaos race jitter, zero-extra-RAM Final-Mark shadow
     // checkmark verifier, per-class RTTI heap histogram, and clean-room
     // chaos/unique-stack stress mode (`HelixVerify.*`; zero hot-path overhead
-    // when disabled). Read-mostly config flags (`stressMode`, `*Enabled`) sit
-    // ahead of the quarantine ring / cold counters so hot
-    // `scalanative_GC_yield` loads never false-share with `racePointsHit` or
-    // `quarantinePoisonedCount`.
-    atomic_bool verifyEnabled;
+    // when disabled). Isolated on a fresh cache line so hot
+    // `scalanative_GC_yield` loads never false-share with mutable weak-ref
+    // wakeup state above or `racePointsHit` / `quarantinePoisonedCount` below.
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_bool verifyEnabled;
     atomic_bool checkmarkEnabled;
     atomic_bool stressEvacEnabled;
     atomic_bool raceJitterEnabled;

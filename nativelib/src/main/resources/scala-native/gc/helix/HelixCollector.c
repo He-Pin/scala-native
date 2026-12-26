@@ -1738,22 +1738,54 @@ SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, bool, helixInWeakRefCallback,
                        false);
 #define helixInWeakRefCallback SN_THREAD_LOCAL(helixInWeakRefCallback)
 
+static inline uint64_t helixBumpWeakRefWakeEpoch(HelixHeap *heap) {
+    uint64_t cur =
+        atomic_load_explicit(&heap->weakRefWakeEpoch, memory_order_relaxed);
+    for (;;) {
+        uint64_t next = (cur == UINT64_MAX) ? 1ULL : (cur + 1ULL);
+        if (atomic_compare_exchange_weak_explicit(&heap->weakRefWakeEpoch, &cur,
+                                                  next, memory_order_seq_cst,
+                                                  memory_order_relaxed)) {
+            return next;
+        }
+    }
+}
+
+NOINLINE void HelixCollector_SignalWeakRefsCollected(HelixHeap *heap) {
+    if (heap == NULL || !HelixHeap_AcquireWeakWakeUser(heap))
+        return;
+    (void)helixBumpWeakRefWakeEpoch(heap);
+    if (atomic_load_explicit(&heap->weakRefWaiters, memory_order_seq_cst) >
+        0U) {
+        helix_mutex_lock(&heap->weakRefWakeLock);
+        helix_cond_broadcast(&heap->weakRefWakeCond);
+        helix_mutex_unlock(&heap->weakRefWakeLock);
+    }
+    HelixHeap_ReleaseWeakWakeUser(heap);
+}
+
 NOINLINE void
 HelixCollector_InvokePendingWeakRefCallback(HelixHeap *heap,
                                             bool callerIsMutator) {
-    if (!callerIsMutator)
-        return;
-    MutatorThread *self = currentMutatorThread;
-    if (self == NULL || !currentThreadInfo.isInitialized)
-        return;
-    if (atomic_load_explicit(&self->state, memory_order_relaxed) !=
-        GC_MutatorThreadState_Managed)
-        return;
-    if (helixInWeakRefCallback)
-        return;
     if (!atomic_load_explicit(&heap->weakRefsCollectedPending,
                               memory_order_acquire))
         return;
+    if (!callerIsMutator) {
+        // Non-mutator GC threads cannot execute managed Scala callbacks inline;
+        // wake any parked `@blocking` ReferenceRegistry handler directly in C
+        // while keeping `weakRefsCollectedPending` armed for single-threaded or
+        // pre-handler mutator slow-path delivery.
+        HelixCollector_SignalWeakRefsCollected(heap);
+        return;
+    }
+    MutatorThread *self = currentMutatorThread;
+    if (self == NULL || !currentThreadInfo.isInitialized ||
+        atomic_load_explicit(&self->state, memory_order_relaxed) !=
+            GC_MutatorThreadState_Managed ||
+        helixInWeakRefCallback) {
+        HelixCollector_SignalWeakRefsCollected(heap);
+        return;
+    }
     if (!atomic_exchange_explicit(&heap->weakRefsCollectedPending, false,
                                   memory_order_acq_rel))
         return;
@@ -1763,6 +1795,8 @@ HelixCollector_InvokePendingWeakRefCallback(HelixHeap *heap,
         helixInWeakRefCallback = true;
         cb();
         helixInWeakRefCallback = false;
+    } else {
+        HelixCollector_SignalWeakRefsCollected(heap);
     }
 }
 

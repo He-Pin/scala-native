@@ -196,6 +196,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_wave_c8_stress_modes_and_rss_plateau_soak},
     {"embedded_caffeine", "test_req79_ttsp_budget_trim_and_crdt_stats",
      test_req79_ttsp_budget_trim_and_crdt_stats},
+    {"embedded_caffeine", "test_wave_k1b_idle_weak_ref_async_wakeup",
+     test_wave_k1b_idle_weak_ref_async_wakeup},
 };
 
 int main(int argc, char **argv) {

@@ -98,6 +98,33 @@ uint32_t HelixCollector_ComputeBaseOldTriggerRegions(const HelixHeap *heap,
 // workers and scalanative_GC_helix_weak_ref_get / refers_to barriers.
 bool HelixCollector_IsObjectLiveAfterOldMark(HelixHeap *heap, Object *obj);
 
+// Acquire/release a READY-gated user count protecting `weakRefWakeLock` and
+// `weakRefWakeCond` against concurrent teardown in `HelixHeap_Shutdown`.
+static inline bool HelixHeap_AcquireWeakWakeUser(HelixHeap *heap) {
+    uint32_t cur =
+        atomic_load_explicit(&heap->weakRefWakeUsers, memory_order_acquire);
+    for (;;) {
+        if ((cur & HELIX_WEAK_WAKE_READY_BIT) == 0U ||
+            (cur & HELIX_WEAK_WAKE_USERS_MASK) == HELIX_WEAK_WAKE_USERS_MASK) {
+            return false;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &heap->weakRefWakeUsers, &cur, cur + 1U, memory_order_acq_rel,
+                memory_order_acquire)) {
+            return true;
+        }
+    }
+}
+
+static inline void HelixHeap_ReleaseWeakWakeUser(HelixHeap *heap) {
+    atomic_fetch_sub_explicit(&heap->weakRefWakeUsers, 1U,
+                              memory_order_release);
+}
+
+// Signal any parked `@blocking` ReferenceRegistry daemon waiter in pure C
+// (strictly outside STW; never runs managed Scala callbacks on GC threads).
+NOINLINE void HelixCollector_SignalWeakRefsCollected(HelixHeap *heap);
+
 // Invoke any pending weak-reference callback strictly on an initialized
 // managed mutator thread (never on an internal C GC thread).
 NOINLINE void HelixCollector_InvokePendingWeakRefCallback(HelixHeap *heap,

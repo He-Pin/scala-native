@@ -47,6 +47,13 @@ object GC {
       callback: WeakReferencesCollectedCallback
   ): Unit = extern
 
+  @blocking
+  @name("scalanative_GC_wait_weak_refs_collected")
+  private[runtime] def waitWeakRefsCollected(lastEpoch: Long): Long = extern
+
+  @name("scalanative_GC_notify_weak_refs_collected")
+  private[runtime] def notifyWeakRefsCollected(): Unit = extern
+
   @name("scalanative_GC_init")
   private[runtime] def init(): Unit = extern
 

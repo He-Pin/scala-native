@@ -260,6 +260,13 @@ void scalanative_GC_frame_hint(uint64_t budgetUs) { (void)budgetUs; }
 void scalanative_GC_set_weak_references_collected_callback(
     WeakReferencesCollectedCallback callback) {}
 
+uint64_t scalanative_GC_wait_weak_refs_collected(uint64_t lastEpoch) {
+    (void)lastEpoch;
+    return 0ULL;
+}
+
+void scalanative_GC_notify_weak_refs_collected(void) {}
+
 #ifdef _WIN32
 HANDLE scalanative_GC_CreateThread(LPSECURITY_ATTRIBUTES threadAttributes,
                                    SIZE_T stackSize, ThreadStartRoutine routine,

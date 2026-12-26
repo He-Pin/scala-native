@@ -410,6 +410,7 @@ scalanative_GC_helix_weak_ref_get(void *referentSlot) {
                                         memory_order_relaxed)) {
                     atomic_store_explicit(&heap->weakRefsCollectedPending, true,
                                           memory_order_release);
+                    HelixCollector_SignalWeakRefsCollected(heap);
                 }
                 return NULL;
             }
@@ -425,6 +426,7 @@ scalanative_GC_helix_weak_ref_get(void *referentSlot) {
                                     memory_order_relaxed)) {
                 atomic_store_explicit(&heap->weakRefsCollectedPending, true,
                                       memory_order_release);
+                HelixCollector_SignalWeakRefsCollected(heap);
             }
             return NULL;
         }
@@ -489,6 +491,7 @@ scalanative_GC_helix_weak_ref_refers_to(void *referentSlot, void *expectedObj) {
                                         memory_order_relaxed)) {
                     atomic_store_explicit(&heap->weakRefsCollectedPending, true,
                                           memory_order_release);
+                    HelixCollector_SignalWeakRefsCollected(heap);
                 }
                 return expectedObj == NULL;
             }
@@ -503,6 +506,7 @@ scalanative_GC_helix_weak_ref_refers_to(void *referentSlot, void *expectedObj) {
                                     memory_order_relaxed)) {
                 atomic_store_explicit(&heap->weakRefsCollectedPending, true,
                                       memory_order_release);
+                HelixCollector_SignalWeakRefsCollected(heap);
             }
             return expectedObj == NULL;
         }

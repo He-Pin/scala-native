@@ -3791,3 +3791,181 @@ NOINLINE void test_req79_ttsp_budget_trim_and_crdt_stats(void) {
            "cap + anti-storm Young throttle + PIN_BITMAP_DIRTY skip + "
            "old_crdt CSV telemetry OK)\n");
 }
+
+// =============================================================================
+// Test 77: Wave K1b — Idle-Period ReferenceRegistry Async Wakeup
+// =============================================================================
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED) &&                             \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+typedef struct K1bWeakWaiterArgs {
+    uint64_t startEpoch;
+    atomic_uint_fast64_t returnedEpoch;
+    atomic_bool entered;
+    atomic_bool done;
+} K1bWeakWaiterArgs;
+
+static atomic_int k1bInlineCbCount = 0;
+static void k1bInlineCb(void) {
+    atomic_fetch_add_explicit(&k1bInlineCbCount, 1, memory_order_relaxed);
+}
+
+static void *k1bWeakWaiterThread(void *arg) {
+    K1bWeakWaiterArgs *a = (K1bWeakWaiterArgs *)arg;
+    atomic_store_explicit(&a->entered, true, memory_order_release);
+    uint64_t next = scalanative_GC_wait_weak_refs_collected(a->startEpoch);
+    atomic_store_explicit(&a->returnedEpoch, next, memory_order_release);
+    atomic_store_explicit(&a->done, true, memory_order_release);
+    return NULL;
+}
+
+static NOINLINE void k1bSetupDeadWeakRef(_Atomic(uintptr_t) *wrRootSlot) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    TestWeakRef *wr = (TestWeakRef *)scalanative_GC_alloc_small(
+        weakRefRtti, sizeof(TestWeakRef));
+    assert(wr != NULL);
+    scalanative_GC_helix_pin(wr);
+    helixStoreRef(wrRootSlot, wr);
+
+    // Place dead referent in a separate unpinned young region and ensure at
+    // least 4 young regions exist so background Young GC runs even standalone.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    TestNode *ephemeral = allocNode(777777ULL);
+    assert(ephemeral != NULL);
+    helixRawStoreField(&wr->referent, ephemeral);
+    for (int i = 0; i < 4; i++) {
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        (void)allocNode((uint64_t)(778000 + i));
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+#endif
+
+NOINLINE void test_wave_k1b_idle_weak_ref_async_wakeup(void) {
+    printf(
+        "[Test 77] Wave K1b Idle-Period ReferenceRegistry Async Wakeup...\n");
+
+#if !defined(SCALANATIVE_MULTITHREADING_ENABLED) ||                            \
+    defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    assert(scalanative_GC_wait_weak_refs_collected(0ULL) == 0ULL);
+    scalanative_GC_notify_weak_refs_collected();
+    printf("  [Test 77] PASS (ST/No-MMU fallback returns 0 cleanly)\n");
+#else
+    // Part A: A parked `@blocking` daemon thread waiting in
+    // `scalanative_GC_wait_weak_refs_collected` must be woken directly by a
+    // background Young GC (`callerIsMutator = false`) clearing a dead
+    // WeakReference, with ZERO mutator allocations and ZERO inline callback
+    // execution on the non-mutator GC thread.
+    quiesceBgGcBegin();
+    atomic_store_explicit(&k1bInlineCbCount, 0, memory_order_relaxed);
+    scalanative_GC_set_weak_references_collected_callback(k1bInlineCb);
+    atomic_store_explicit(&helixHeap.weakRefsCollectedPending, false,
+                          memory_order_release);
+
+    static _Atomic(uintptr_t) k1bWrRoot = 0;
+    scalanative_GC_add_roots(&k1bWrRoot, &k1bWrRoot + 1);
+    k1bSetupDeadWeakRef(&k1bWrRoot);
+    scrubStackFrame();
+
+    uint64_t baseEpoch =
+        atomic_load_explicit(&helixHeap.weakRefWakeEpoch, memory_order_acquire);
+    assert(baseEpoch >= 1ULL);
+
+    K1bWeakWaiterArgs w1 = {
+        .startEpoch = baseEpoch,
+        .returnedEpoch = 0ULL,
+        .entered = false,
+        .done = false,
+    };
+    pthread_t th1;
+    assert(pthread_create(&th1, NULL, k1bWeakWaiterThread, &w1) == 0);
+    uint64_t parkStart = Time_current_nanos();
+    while (!atomic_load_explicit(&w1.entered, memory_order_acquire) ||
+           atomic_load_explicit(&helixHeap.weakRefWaiters,
+                                memory_order_acquire) == 0U) {
+        assert(!atomic_load_explicit(&w1.done, memory_order_acquire));
+        assert(Time_current_nanos() - parkStart < 2000000000ULL);
+        Helix_MicroYield();
+    }
+    assert(!atomic_load_explicit(&w1.done, memory_order_acquire));
+    quiesceBgGcEnd();
+
+    // Trigger a pure background Young GC (`callerIsMutator = false`) while all
+    // mutators are idle/Unmanaged (no mutator allocation happens after GC).
+    HelixMutatorThread_SwitchState(currentMutatorThread,
+                                   GC_MutatorThreadState_Unmanaged);
+    bool ran =
+        HelixCollector_CollectYoung(&helixHeap, /*callerIsMutator=*/false);
+    HelixMutatorThread_Admit(currentMutatorThread);
+    assert(ran);
+
+    TestWeakRef *wr = (TestWeakRef *)helixLoadRef(&k1bWrRoot);
+    assert(wr != NULL);
+    assert(helixRawLoadField(&wr->referent) == NULL);
+
+    // Waiter must wake promptly without any mutator allocation!
+    uint64_t waitStart = Time_current_nanos();
+    while (!atomic_load_explicit(&w1.done, memory_order_acquire)) {
+        assert(Time_current_nanos() - waitStart < 2000000000ULL);
+        Helix_MicroYield();
+    }
+    assert(pthread_join(th1, NULL) == 0);
+    // Callback MUST NOT have executed inline on the non-mutator GC thread.
+    assert(atomic_load_explicit(&k1bInlineCbCount, memory_order_acquire) == 0);
+    scalanative_GC_set_weak_references_collected_callback(NULL);
+    uint64_t epoch1 =
+        atomic_load_explicit(&w1.returnedEpoch, memory_order_acquire);
+    assert(epoch1 > baseEpoch);
+
+    // Part B: No lost wakeups — if another weak-ref signal arrives while the
+    // daemon handler is NOT yet parked, the subsequent wait(epoch1) returns
+    // immediately with epoch2 > epoch1.
+    scalanative_GC_notify_weak_refs_collected();
+    uint64_t epoch2 = scalanative_GC_wait_weak_refs_collected(epoch1);
+    assert(epoch2 > epoch1);
+
+    // Part C: Explicit `scalanative_GC_notify_weak_refs_collected()` wakes a
+    // parked waiter with zero GC activity (used by
+    // ReferenceRegistry.requestScan).
+    quiesceBgGcBegin();
+    uint64_t cBaseEpoch =
+        atomic_load_explicit(&helixHeap.weakRefWakeEpoch, memory_order_acquire);
+    K1bWeakWaiterArgs w2 = {
+        .startEpoch = cBaseEpoch,
+        .returnedEpoch = 0ULL,
+        .entered = false,
+        .done = false,
+    };
+    pthread_t th2;
+    assert(pthread_create(&th2, NULL, k1bWeakWaiterThread, &w2) == 0);
+    parkStart = Time_current_nanos();
+    while (!atomic_load_explicit(&w2.entered, memory_order_acquire) ||
+           atomic_load_explicit(&helixHeap.weakRefWaiters,
+                                memory_order_acquire) == 0U) {
+        assert(!atomic_load_explicit(&w2.done, memory_order_acquire));
+        assert(Time_current_nanos() - parkStart < 2000000000ULL);
+        Helix_MicroYield();
+    }
+    assert(!atomic_load_explicit(&w2.done, memory_order_acquire));
+    quiesceBgGcEnd();
+    scalanative_GC_notify_weak_refs_collected();
+    waitStart = Time_current_nanos();
+    while (!atomic_load_explicit(&w2.done, memory_order_acquire)) {
+        assert(Time_current_nanos() - waitStart < 2000000000ULL);
+        Helix_MicroYield();
+    }
+    assert(pthread_join(th2, NULL) == 0);
+    uint64_t epoch3 =
+        atomic_load_explicit(&w2.returnedEpoch, memory_order_acquire);
+    assert(epoch3 > cBaseEpoch);
+    assert(atomic_load_explicit(&helixHeap.weakRefWaiters,
+                                memory_order_acquire) == 0U);
+    assert((atomic_load_explicit(&helixHeap.weakRefWakeUsers,
+                                 memory_order_acquire) &
+            HELIX_WEAK_WAKE_USERS_MASK) == 0U);
+
+    atomic_store(&k1bWrRoot, 0);
+    scalanative_GC_remove_roots(&k1bWrRoot, &k1bWrRoot + 1);
+    printf("  [Test 77] PASS (idle background GC wakeup + no-lost-wakeup "
+           "epoch + explicit notify OK)\n");
+#endif
+}

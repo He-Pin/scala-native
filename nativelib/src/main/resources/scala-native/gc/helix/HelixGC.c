@@ -254,6 +254,70 @@ void scalanative_GC_set_weak_references_collected_callback(
                           memory_order_release);
 }
 
+uint64_t scalanative_GC_wait_weak_refs_collected(uint64_t lastEpoch) {
+#if !defined(SCALANATIVE_MULTITHREADING_ENABLED) ||                            \
+    defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    (void)lastEpoch;
+    return 0ULL;
+#else
+    HelixHeap *heap = &helixHeap;
+    if (!HelixHeap_AcquireWeakWakeUser(heap)) {
+        return 0ULL;
+    }
+    uint64_t effectiveLast = (lastEpoch == 0ULL) ? 1ULL : lastEpoch;
+    uint64_t cur =
+        atomic_load_explicit(&heap->weakRefWakeEpoch, memory_order_acquire);
+    if (cur != effectiveLast) {
+        atomic_store_explicit(&heap->weakRefsCollectedPending, false,
+                              memory_order_release);
+        HelixHeap_ReleaseWeakWakeUser(heap);
+        return cur;
+    }
+    if (lastEpoch == 0ULL &&
+        atomic_exchange_explicit(&heap->weakRefsCollectedPending, false,
+                                 memory_order_acq_rel)) {
+        HelixHeap_ReleaseWeakWakeUser(heap);
+        return cur;
+    }
+
+    helix_mutex_lock(&heap->weakRefWakeLock);
+    if (atomic_load_explicit(&heap->weakRefWakeShutdown,
+                             memory_order_acquire)) {
+        helix_mutex_unlock(&heap->weakRefWakeLock);
+        HelixHeap_ReleaseWeakWakeUser(heap);
+        return 0ULL;
+    }
+    atomic_fetch_add_explicit(&heap->weakRefWaiters, 1U, memory_order_seq_cst);
+    uint64_t result = 0ULL;
+    for (;;) {
+        cur =
+            atomic_load_explicit(&heap->weakRefWakeEpoch, memory_order_seq_cst);
+        if (atomic_load_explicit(&heap->weakRefWakeShutdown,
+                                 memory_order_acquire)) {
+            result = 0ULL;
+            break;
+        }
+        if (cur != effectiveLast) {
+            result = cur;
+            break;
+        }
+        helix_cond_wait(&heap->weakRefWakeCond, &heap->weakRefWakeLock);
+    }
+    helix_mutex_unlock(&heap->weakRefWakeLock);
+    atomic_fetch_sub_explicit(&heap->weakRefWaiters, 1U, memory_order_release);
+    HelixHeap_ReleaseWeakWakeUser(heap);
+    if (result != 0ULL) {
+        atomic_store_explicit(&heap->weakRefsCollectedPending, false,
+                              memory_order_release);
+    }
+    return result;
+#endif
+}
+
+void scalanative_GC_notify_weak_refs_collected(void) {
+    HelixCollector_SignalWeakRefsCollected(&helixHeap);
+}
+
 bool scalanative_GC_weak_slots_register(void **slots, size_t count) {
     return HelixHeap_RegisterWeakSlots(&helixHeap, slots, count);
 }

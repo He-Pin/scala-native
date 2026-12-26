@@ -311,6 +311,13 @@ void scalanative_GC_set_weak_references_collected_callback(
     weakReferencesCollectedCallback = callback;
 }
 
+uint64_t scalanative_GC_wait_weak_refs_collected(uint64_t lastEpoch) {
+    (void)lastEpoch;
+    return 0ULL;
+}
+
+void scalanative_GC_notify_weak_refs_collected(void) {}
+
 // Weak and phantom referents are hidden pointers, cleared once collected
 void scalanative_GC_weak_ref_init(void **field) {
     void *referent = *field;
