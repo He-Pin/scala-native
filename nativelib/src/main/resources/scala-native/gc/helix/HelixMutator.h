@@ -114,6 +114,11 @@ typedef struct HelixMutatorThread {
     // parked. 0 = none. See HELIX_MANAGED_ENTRY in HelixRoots.h.
     uintptr_t managedEntrySlot;
     uintptr_t managedEntryRet;
+    // Set by entries that hold no references of their own (see
+    // HELIX_MANAGED_ENTRY_SET_FLOOR): the lowest word of that entry's saved
+    // callee-saved registers. Everything below it is runtime C frames the
+    // collector does not have to look at. 0 = scan them.
+    uintptr_t managedEntryFloor;
     // The same slot for a thread that managed code switched to Unmanaged
     // around a blocking extern call. The frame that owns it may still be
     // moving references between its slots and registers, so the collector
@@ -243,6 +248,8 @@ static inline void HelixManagedEntry_Enter(HelixManagedEntryScope *scope,
     scope->self = NULL;
     if (self == NULL)
         return;
+    // Also for a nested entry: managed frames may now lie below the outer one.
+    self->managedEntryFloor = 0;
     uintptr_t outer = self->managedEntrySlot;
     // An outer record is alive when it lies above this frame and its slot
     // still holds the address seen there. Anything else was left behind by an
@@ -255,8 +262,10 @@ static inline void HelixManagedEntry_Enter(HelixManagedEntryScope *scope,
 }
 
 static inline void HelixManagedEntry_Leave(HelixManagedEntryScope *scope) {
-    if (scope->self != NULL)
+    if (scope->self != NULL) {
+        scope->self->managedEntryFloor = 0;
         scope->self->managedEntrySlot = 0;
+    }
 }
 
 // For paths that unwind past runtime entries without running scope exits.
@@ -270,8 +279,44 @@ static inline void HelixManagedEntry_Abandon(MutatorThread *self) {
         __attribute__((cleanup(HelixManagedEntry_Leave)));                     \
     HelixManagedEntry_Enter(&helixManagedEntryScope_, (self),                  \
                             HELIX_MANAGED_RET_SLOT())
+
+// For an entry that takes no reference and whose callees keep none in C
+// frames. Its C frames hold leftovers of calls that returned long ago, and a
+// conservative scan of those words keeps dead objects alive. The only live
+// references down there are the managed callers' callee-saved registers, so
+// this saves them all in the entry's frame, right below the frame pointer
+// (rbx and r12-r15 on x86-64 System V), and tells the collector to start
+// there. The frame that uses it has to stay live until the thread parks.
+// HelixManagedEntry_KeepFrames undoes it before a call back into managed code.
+#if !defined(_WIN32)
+#define HELIX_MANAGED_ENTRY_SET_FLOOR(owner)                                   \
+    do {                                                                       \
+        SpillCalleeSavedRegisters();                                           \
+        if ((owner) != NULL)                                                   \
+            (owner)->managedEntryFloor =                                       \
+                (uintptr_t)__builtin_frame_address(0) - 5 * sizeof(void *);    \
+    } while (0)
+#else
+#define HELIX_MANAGED_ENTRY_SET_FLOOR(owner)                                   \
+    do {                                                                       \
+        (void)(owner);                                                         \
+        SpillCalleeSavedRegisters();                                           \
+    } while (0)
+#endif
+#define HELIX_MANAGED_ENTRY_OWNER() (helixManagedEntryScope_.self)
+
+static inline void HelixManagedEntry_KeepFrames(MutatorThread *self) {
+    self->managedEntryFloor = 0;
+}
 #else
 #define HELIX_MANAGED_ENTRY(self) ((void)0)
+#define HELIX_MANAGED_ENTRY_SET_FLOOR(owner)                                   \
+    do {                                                                       \
+        (void)(owner);                                                         \
+        SpillCalleeSavedRegisters();                                           \
+    } while (0)
+#define HELIX_MANAGED_ENTRY_OWNER() ((MutatorThread *)NULL)
+#define HelixManagedEntry_KeepFrames(self) ((void)(self))
 #define HelixManagedEntry_Abandon(self) ((void)(self))
 #endif
 

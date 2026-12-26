@@ -2018,3 +2018,74 @@ NOINLINE void test_unmanaged_yield_preserves_anchor_and_state(void) {
     printf("PASS\n");
 }
 #endif
+
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED) && !defined(_WIN32)
+static uintptr_t entryFloorSeen;
+static uintptr_t entrySlotSeen;
+static uintptr_t entryFloorNested;
+static int entryRegsFound;
+
+NOINLINE static void helixTestNestedEntry(MutatorThread *self) {
+    HELIX_MANAGED_ENTRY(self);
+    entryFloorNested = self->managedEntryFloor;
+}
+
+// Stands for a runtime entry without references of its own.
+__attribute__((noinline, used)) void helixTestNoRefsEntry(void) {
+    HELIX_MANAGED_ENTRY(currentMutatorThread);
+    HELIX_MANAGED_ENTRY_SET_FLOOR(HELIX_MANAGED_ENTRY_OWNER());
+    MutatorThread *self = currentMutatorThread;
+    entryFloorSeen = self->managedEntryFloor;
+    entrySlotSeen = self->managedEntrySlot;
+    entryRegsFound = 0;
+    for (uintptr_t want = 0x5A5A0001; want <= 0x5A5A0005; want++) {
+        for (uintptr_t p = entryFloorSeen; p < entrySlotSeen;
+             p += sizeof(void *)) {
+            if (*(volatile uintptr_t *)p == want) {
+                entryRegsFound++;
+                break;
+            }
+        }
+    }
+    helixTestNestedEntry(self);
+}
+
+// The collector starts at the floor and skips the register snapshot, so every
+// callee-saved register of the caller has to be readable from the floor up.
+NOINLINE void test_no_refs_entry_floor(void) {
+    printf("[Regression] No-reference entry keeps caller registers... ");
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL && self->managedEntrySlot == 0);
+    void (*fn)(void) = &helixTestNoRefsEntry;
+    __asm__ volatile("movq $0x5A5A0001, %%rbx\n\t"
+                     "movq $0x5A5A0002, %%r12\n\t"
+                     "movq $0x5A5A0003, %%r13\n\t"
+                     "movq $0x5A5A0004, %%r14\n\t"
+                     "movq $0x5A5A0005, %%r15\n\t"
+                     "movq %%rsp, %%rax\n\t"
+                     "subq $144, %%rsp\n\t"
+                     "andq $-16, %%rsp\n\t"
+                     "pushq %%rax\n\t"
+                     "pushq %%rax\n\t"
+                     "call *%[fn]\n\t"
+                     "popq %%rax\n\t"
+                     "movq %%rax, %%rsp\n\t"
+                     : [fn] "+D"(fn)
+                     :
+                     : "rbx", "r12", "r13", "r14", "r15", "rax", "rcx", "rdx",
+                       "rsi", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2",
+                       "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9",
+                       "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+                       "cc", "memory");
+    assert(entryFloorSeen != 0 && entryFloorSeen < entrySlotSeen);
+    assert(entryRegsFound == 5);
+    // A nested entry may have managed frames below it: no floor any more.
+    assert(entryFloorNested == 0);
+    assert(self->managedEntryFloor == 0 && self->managedEntrySlot == 0);
+    printf("PASS\n");
+}
+#else
+void test_no_refs_entry_floor(void) {}
+#endif
+#endif

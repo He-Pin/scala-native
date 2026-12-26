@@ -224,6 +224,7 @@ static const HelixTestEntry kHelixTests[] = {
      test_unmanaged_yield_preserves_anchor_and_state},
 #endif
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
+    {"statepoint", "test_no_refs_entry_floor", test_no_refs_entry_floor},
     {"statepoint", "test_precise_stack_boxed_ptr_pins_target",
      test_precise_stack_boxed_ptr_pins_target},
 #endif

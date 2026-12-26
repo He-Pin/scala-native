@@ -13,6 +13,7 @@ void test_vt_stack_roots_swap_and_watermark_disarm(void);
 void test_unmanaged_yield_preserves_anchor_and_state(void);
 #endif
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
+void test_no_refs_entry_floor(void);
 void test_precise_stack_boxed_ptr_pins_target(void);
 #endif
 #if defined(SCALANATIVE_HELIX_STACKFRAME)

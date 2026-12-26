@@ -1793,6 +1793,7 @@ HelixCollector_InvokePendingWeakRefCallback(HelixHeap *heap,
         atomic_load_explicit(&heap->weakRefCallback, memory_order_acquire);
     if (cb != NULL) {
         helixInWeakRefCallback = true;
+        HelixManagedEntry_KeepFrames(self);
         cb();
         helixInWeakRefCallback = false;
     } else {

@@ -247,7 +247,7 @@ scalanative_GC_helix_copy_of_refs(Rtti *arrcls, void *srcObj, size_t srcPos,
 
 void scalanative_GC_collect(void) {
     HELIX_MANAGED_ENTRY(currentMutatorThread);
-    SpillCalleeSavedRegisters();
+    HELIX_MANAGED_ENTRY_SET_FLOOR(HELIX_MANAGED_ENTRY_OWNER());
     HelixCollector_CollectExplicit(&helixHeap);
 }
 
@@ -601,7 +601,10 @@ scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState state) {
     HelixMutatorThread_EnterUnmanaged(self);
 }
 
-static NOINLINE void helixYieldSlow(MutatorThread *self, uintptr_t callerSite) {
+static NOINLINE void helixYieldSlow(MutatorThread *self,
+                                    MutatorThread *entryOwner,
+                                    uintptr_t callerSite) {
+    HELIX_MANAGED_ENTRY_SET_FLOOR(entryOwner);
     // Revalidate authoritative state inside the cold slow path rather than
     // acting on the stale fast-path snapshot from `scalanative_GC_yield`.
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
@@ -649,7 +652,7 @@ void scalanative_GC_yield(void) {
 #else
     uintptr_t callerSite = (uintptr_t)&scalanative_GC_yield;
 #endif
-    helixYieldSlow(self, callerSite);
+    helixYieldSlow(self, HELIX_MANAGED_ENTRY_OWNER(), callerSite);
 }
 
 #endif // SCALANATIVE_GC_HELIX

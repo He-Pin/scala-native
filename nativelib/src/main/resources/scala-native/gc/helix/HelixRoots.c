@@ -1424,6 +1424,7 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
     }
 #endif
 #endif
+    bool skipRegisters = false;
     for (int i = 0; i < nRanges; i++) {
         word_t **from = (word_t **)ranges[i].from;
         word_t **to = (word_t **)ranges[i].to;
@@ -1886,13 +1887,26 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                     fbRecordAddr(g_fbProf.topStartRet, g_fbProf.topStartCnt, firstRet);
                     fbRecordAddr(g_fbProf.topEndRet, g_fbProf.topEndCnt, lastRet);
                 }
+                word_t **below = from;
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+                // The entry this thread parked in holds no references, and
+                // its caller's registers are saved at the floor and up.
+                uintptr_t floor = thread->managedEntryFloor;
+                if (floor != 0 && spAnchorSlot != 0 &&
+                    spAnchorSlot == thread->managedEntrySlot &&
+                    floor > (uintptr_t)from && floor < spAnchorSlot &&
+                    spAnchorSlot <= preciseSpanStart) {
+                    below = (word_t **)floor;
+                    skipRegisters = true;
+                }
+#endif
                 size_t belowWords =
-                    ((size_t)(preciseSpanStart - (uintptr_t)from)) /
+                    ((size_t)(preciseSpanStart - (uintptr_t)below)) /
                     sizeof(word_t);
                 if (belowWords > 0) {
                     uint64_t tb0 = fbOn ? Time_current_nanos() : 0ULL;
                     spFallbackWords += belowWords;
-                    HelixRoots_ScanConservativeRange(ctx, from, belowWords,
+                    HelixRoots_ScanConservativeRange(ctx, below, belowWords,
                                           sizeof(word_t));
                     if (tb0) {
                         g_fbProf.belowWords += belowWords;
@@ -2004,8 +2018,10 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
         }
     }
 #endif
-    HelixRoots_ScanConservativeRange(ctx, (word_t **)regsToScan, regBytes / sizeof(word_t),
-                          regStride);
+    if (!skipRegisters) {
+        HelixRoots_ScanConservativeRange(ctx, (word_t **)regsToScan,
+                                         regBytes / sizeof(word_t), regStride);
+    }
 
     // Scan managed TLS slots (currentThread, currentNativeThread,
     // currentLockStack). This handles mounted virtual threads accurately
