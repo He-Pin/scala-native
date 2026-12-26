@@ -1675,6 +1675,14 @@ private[scalanative] object Lower {
         op: nir.Op.Call
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       val nir.Op.Call(ty, ptr, args) = op
+      def callUnwind = ptr match {
+        // They do not throw, and the code generator turns them into an
+        // instruction, which has no exceptional successor.
+        case nir.Val.Global(m: nir.Global.Member, _)
+            if llvm.AtomicFunctions.isAtomicFunction(m) =>
+          nir.Next.None
+        case _ => unwind
+      }
       def genCall() = {
         buf.let(
           n,
@@ -1683,7 +1691,7 @@ private[scalanative] object Lower {
             ptr = genVal(buf, ptr),
             args = args.map(genVal(buf, _))
           ),
-          unwind
+          callUnwind
         )
       }
 

@@ -3,6 +3,8 @@ package llvm
 
 import java.nio.file.{Path, Paths}
 
+import scala.annotation.tailrec
+
 import scala.collection.mutable
 
 import scala.scalanative.build.{BuildTarget, Sanitizer}
@@ -2388,6 +2390,9 @@ private[codegen] abstract class AbstractCodeGen(
           val inst = it.next()
           inst match {
             case nir.Inst.Let(n, nir.Op.Copy(v), _) => copies(n.id) = v
+            case nir.Inst.Let(n, call: nir.Op.Call, nir.Next.None)
+                if constantMemoryOrder(call).isDefined =>
+              copies(n.id) = constantMemoryOrder(call).get
             case _ if platform.useHelixGCBarriers   =>
               helix.recordFunctionInst(inst)
             case _ => ()
@@ -2795,6 +2800,10 @@ private[codegen] abstract class AbstractCodeGen(
       case _: nir.Op.Copy =>
         dbgLocalCopy(id, ty)(inst.pos, inst.scopeId)
 
+      case call: nir.Op.Call
+          if (unwind eq nir.Next.None) && constantMemoryOrder(call).isDefined =>
+        dbgLocalCopy(id, ty)(inst.pos, inst.scopeId)
+
       case nir.Op.Call(_, _, Seq(exc)) if rethrowHeader.isDefined =>
         functionBuilder.call(
           os.cleanupRethrow,
@@ -2805,6 +2814,11 @@ private[codegen] abstract class AbstractCodeGen(
           )
         )
         dbgLocation(inst.pos, inst.scopeId)
+
+      case call: nir.Op.Call
+          if (unwind eq nir.Next.None) && genAtomicFunction(call, result) =>
+        genDbgLine(inst.pos, inst.scopeId)
+        dbgLocalValue(id, ty)(inst.pos, inst.scopeId)
 
       case call: nir.Op.Call =>
         /* When a call points to an extern method with same mangled Sig as some already defined call
@@ -2902,6 +2916,186 @@ private[codegen] abstract class AbstractCodeGen(
         genDbgLine(inst.pos, inst.scopeId)
         dbgLocalValue(id, ty)(inst.pos, inst.scopeId)
     }
+  }
+
+  private def externCalleeName(call: nir.Op.Call): String = call.ptr match {
+    case nir.Val.Global(m @ nir.Global.Member(_, sig), _) if sig.isExtern =>
+      mangled(m)
+    case _ => ""
+  }
+
+  /** The result of a call to a function of `stdatomic.c` that returns a memory
+   *  order.
+   */
+  private def constantMemoryOrder(call: nir.Op.Call): Option[nir.Val] =
+    if (call.args.isEmpty)
+      AtomicFunctions.memoryOrder(externCalleeName(call)).map(nir.Val.Int(_))
+    else None
+
+  @tailrec
+  private def constantInt(v: nir.Val): Option[Int] = v match {
+    case nir.Val.Int(n)       => Some(n)
+    case nir.Val.Local(id, _) =>
+      val copied = copies.getOrNull(id.id)
+      if (copied == null) None else constantInt(copied)
+    case _ => None
+  }
+
+  /** Writes the instruction a function of `stdatomic.c` consists of in place of
+   *  a call to it.
+   *
+   *  Keeps the call if the target may need a library function for the
+   *  instruction, or if a memory order is not a constant or not one of the
+   *  operation.
+   *
+   *  @return
+   *    whether the instruction is written
+   */
+  private def genAtomicFunction(
+      call: nir.Op.Call,
+      result: () => ir.LocalId
+  ): Boolean = {
+    import AtomicFunctions.{MemoryOrder => C, _}
+
+    def loadOrder(order: Int): Option[ir.AtomicOrdering] = order match {
+      case C.Relaxed             => Some(ir.AtomicOrdering.Monotonic)
+      case C.Consume | C.Acquire => Some(ir.AtomicOrdering.Acquire)
+      case C.SeqCst              => Some(ir.AtomicOrdering.SeqCst)
+      case _                     => None
+    }
+    def storeOrder(order: Int): Option[ir.AtomicOrdering] = order match {
+      case C.Relaxed => Some(ir.AtomicOrdering.Monotonic)
+      case C.Release => Some(ir.AtomicOrdering.Release)
+      case C.SeqCst  => Some(ir.AtomicOrdering.SeqCst)
+      case _         => None
+    }
+    def updateOrder(order: Int): Option[ir.AtomicOrdering] = order match {
+      case C.Release => Some(ir.AtomicOrdering.Release)
+      case C.AcqRel  => Some(ir.AtomicOrdering.AcqRel)
+      case _         => loadOrder(order)
+    }
+    // As `scalanative_atomic_cas_failure_order` of stdatomic.c
+    def failureOrder(order: Int): Option[ir.AtomicOrdering] = order match {
+      case C.Release => Some(ir.AtomicOrdering.Monotonic)
+      case C.AcqRel  => Some(ir.AtomicOrdering.Acquire)
+      case _         => loadOrder(order)
+    }
+
+    val name = externCalleeName(call)
+    if (name == ThreadFence) call.args match {
+      case Seq(order) =>
+        constantInt(order) match {
+          case Some(C.Relaxed) => true
+          case Some(order)     =>
+            updateOrder(order).map(functionBuilder.fence(_)).isDefined
+          case None => false
+        }
+      case _ => false
+    }
+    else
+      AtomicFunctions.get(name).exists { function =>
+        val sizeOfPtr = platform.sizeOfPtr
+        val orderCount =
+          if (!function.explicitOrders) 0
+          else if (function.operation.isInstanceOf[CompareExchange]) 2
+          else 1
+        val (args, orderArgs) = call.args.splitAt(call.args.size - orderCount)
+        val orders =
+          if (function.explicitOrders) orderArgs.flatMap(constantInt(_))
+          else Seq(C.SeqCst, C.SeqCst)
+
+        def sizeOfValue(ty: nir.Type): Int = {
+          val size = sizeOf(
+            function.valueType,
+            ty,
+            sizeOfPtr,
+            meta.buildConfig.targetsWindows
+          )
+          // Wider ones may be calls to libatomic
+          if (size <= sizeOfPtr) size else 0
+        }
+        def pointer(v: nir.Val): ir.Value =
+          castAddrSpaceIfNeeded(value(v), types.ptr)
+        def operand(v: nir.Val): ir.Value =
+          castAddrSpaceIfNeeded(value(v), llvmType(v.ty))
+
+        if (function.explicitOrders && orders.size != orderCount) false
+        else
+          (function.operation, args) match {
+            case (Load, Seq(ptr)) =>
+              val ty = call.resty
+              val size = sizeOfValue(ty)
+              size != 0 && loadOrder(orders.head).exists { order =>
+                functionBuilder.load(
+                  llvmType(ty),
+                  pointer(ptr),
+                  result(),
+                  align = ir.Alignment(size),
+                  ordering = order
+                )
+                true
+              }
+
+            case (Store, Seq(ptr, v)) =>
+              val size = sizeOfValue(v.ty)
+              size != 0 && storeOrder(orders.head).exists { order =>
+                functionBuilder.store(
+                  operand(v),
+                  pointer(ptr),
+                  align = ir.Alignment(size),
+                  ordering = order
+                )
+                true
+              }
+
+            case (ReadModifyWrite(op), Seq(ptr, v)) =>
+              val size = sizeOfValue(v.ty)
+              // LLVM adds integers only
+              size != 0 && v.ty != nir.Type.Ptr && v.ty == call.resty &&
+                updateOrder(orders.head).exists { order =>
+                  functionBuilder.atomicRMW(
+                    op,
+                    pointer(ptr),
+                    operand(v),
+                    result(),
+                    ir.Alignment(size),
+                    order
+                  )
+                  true
+                }
+
+            case (CompareExchange(weak), Seq(ptr, expected, desired)) =>
+              val size = sizeOfValue(desired.ty)
+              val success = updateOrder(orders.head)
+              val failure = failureOrder(orders(1))
+              size != 0 && success.isDefined && failure.isDefined && {
+                val t = llvmType(desired.ty)
+                val align = ir.Alignment(size)
+                val expectedPtr = pointer(expected)
+                val old = functionBuilder
+                  .load(t, expectedPtr, freshLocal(t), align = align)
+                val pair = functionBuilder.cmpXchg(
+                  pointer(ptr),
+                  old,
+                  operand(desired),
+                  freshLocal(types.struct(t, types.i1)),
+                  align,
+                  success.get,
+                  failure.get,
+                  weak = weak
+                )
+                // C writes the current value only on failure. On success it is
+                // the expected one, which is there already.
+                val current =
+                  functionBuilder.extractValue(pair, Array(0), freshLocal(t))
+                functionBuilder.store(current, expectedPtr, align = align)
+                functionBuilder.extractValue(pair, Array(1), result())
+                true
+              }
+
+            case _ => false
+          }
+      }
   }
 
   // The attribute sets of the parameters of a call, reused
