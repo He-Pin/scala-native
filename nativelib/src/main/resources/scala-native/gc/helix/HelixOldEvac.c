@@ -2217,15 +2217,15 @@ final_mark_in_stw:;
     }
     committed = HelixHeap_CommittedRegions(heap);
     // Sample dirty cards across committed non-leaf Old regions into
-    // `oldCardHotSketch` (single-threaded Phase 2 under `gcCycleLock`, TSan
-    // race-free via `HelixSimd_SampleDirtyCardsCapped`) so chronically
+    // `oldCardHotSketch` (single-threaded Phase 2; a Young pause may swap
+    // the active table meanwhile, so it is re-read per region) so chronically
     // hot-mutating Old regions carry a bounded tie-break penalty in grouping.
     // Pointer-free `OLD_LEAF` regions never contain reference fields so write
     // barriers never dirty their cards. Bound serial DRAM traffic on large
     // (16-128 GiB) heaps by clamping to active `r->top` and capping per-region
     // scans to <= 8 x 64B (512) strided card probes (`<= 256 KiB` regions scan
     // 100% of active cards).
-    if (heap->cardTable != NULL || heap->oldDeltaCards != NULL) {
+    if (helixLoadCardTableOffStw(heap) != NULL || heap->oldDeltaCards != NULL) {
         uint32_t cardsPerRegShift = heap->regionShift - HELIX_CARD_SHIFT;
         size_t cardsPerReg = (size_t)1U << cardsPerRegShift;
         size_t committedCards = (size_t)committed << cardsPerRegShift;
@@ -2260,12 +2260,13 @@ final_mark_in_stw:;
             if (rStartCard >= rEndCard) {
                 continue;
             }
+            uint8_t *activeCardTable = helixLoadCardTableOffStw(heap);
             uint32_t hits = 0U;
             size_t spanCards = rEndCard - rStartCard;
             if (spanCards <= 512U) {
-                if (heap->cardTable != NULL) {
+                if (activeCardTable != NULL) {
                     hits = HelixSimd_SampleDirtyCardsCapped(
-                        heap->cardTable, rStartCard, rEndCard, 4U);
+                        activeCardTable, rStartCard, rEndCard, 4U);
                 }
                 if (hits < 4U && heap->oldDeltaCards != NULL) {
                     hits += HelixSimd_SampleDirtyCardsCapped(
@@ -2280,9 +2281,9 @@ final_mark_in_stw:;
                     if (wEnd > rEndCard) {
                         wEnd = rEndCard;
                     }
-                    if (heap->cardTable != NULL) {
+                    if (activeCardTable != NULL) {
                         hits += HelixSimd_SampleDirtyCardsCapped(
-                            heap->cardTable, wStart, wEnd, 4U - hits);
+                            activeCardTable, wStart, wEnd, 4U - hits);
                     }
                     if (hits < 4U && heap->oldDeltaCards != NULL) {
                         hits += HelixSimd_SampleDirtyCardsCapped(

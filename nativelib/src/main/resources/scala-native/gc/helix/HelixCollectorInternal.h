@@ -123,14 +123,25 @@ typedef struct YoungSlotCtx {
 // exchanges the active mutator `cardTable` with the idle, zero-invariant
 // `cardSnapshot` and refreshes the shared barrier state cache line in O(1)
 // instead of performing an O(committedCards) copy+zero inside STW.
+//
+// The Old coordinator is not stopped by a Young pause and samples dirty cards
+// while it builds its groups, so the pointer is published with a relaxed store
+// that pairs with `helixLoadCardTableOffStw`.
 static inline void helixSwapCardTablesSTW(HelixHeap *heap) {
     uint8_t *prevActive = heap->cardTable;
-    heap->cardTable = heap->cardSnapshot;
+    __atomic_store_n(&heap->cardTable, heap->cardSnapshot, __ATOMIC_RELAXED);
     heap->cardSnapshot = prevActive;
     scalanative_GC_helix_card_table = heap->cardTable;
     scalanative_GC_helix_card_table_bias =
         (uint8_t *)((uintptr_t)heap->cardTable -
                     (heap->heapBase >> HELIX_CARD_SHIFT));
+}
+
+// The active card table as seen by a GC thread that runs while a Young pause
+// may swap it. Either table stays mapped for the life of the heap, so a stale
+// pointer is only good for heuristics.
+static inline uint8_t *helixLoadCardTableOffStw(HelixHeap *heap) {
+    return __atomic_load_n(&heap->cardTable, __ATOMIC_RELAXED);
 }
 
 // O(1) swap of the active mutator `cardTable` with the zero-invariant
