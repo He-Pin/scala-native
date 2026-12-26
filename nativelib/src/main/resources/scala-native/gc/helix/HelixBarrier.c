@@ -1026,11 +1026,10 @@ void HelixHeap_RegisterRawPtrOwnerIfMovableEx(HelixHeap *heap, Object *obj,
                 continue;
             }
             HelixRegion *tr = &heap->regions[trIdx];
-            if (atomic_load_explicit(&tr->permanentPinCount,
-                                     memory_order_acquire) > 0U) {
-                // Permanently pinned (Immortal / BlobArray) regions never move.
-                continue;
-            }
+            // Do not skip permanently pinned regions: such a pin only lasts as
+            // long as the pinned object, and Final-Mark recomputes the count
+            // right before the region may be evacuated. The box has to pin the
+            // region itself.
             HelixRegionState tst = (HelixRegionState)atomic_load_explicit(
                 &tr->state, memory_order_acquire);
             if (tst == HELIX_REGION_YOUNG ||

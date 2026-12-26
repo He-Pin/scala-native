@@ -1202,9 +1202,8 @@ static void *test68CaffeineOverflowThreadFn(void *arg) {
 }
 #endif
 
-static NOINLINE
-    size_t test68RunCaffeineDrainAndStripingScenario(Rtti *boxedPtrRtti,
-                                                     void **holderArrSlot) {
+static NOINLINE size_t test68RunCaffeineDrainAndStripingScenario(
+    Rtti *boxedPtrRtti, void **holderArrSlot) {
     // 1. Verify Caffeine `activeRawPtrPool` contention-adaptive stripe limits:
     //    - <= 32 MiB stays strictly at 1 stripe (zero embedded fragmentation).
     //    - > 32 MiB (48 MiB) scales 1 -> 2, 128 MiB -> 4, 1 GiB -> 8.
@@ -1379,6 +1378,60 @@ test68DumpSpecialObjectsOnFailure(size_t specialsBefore,
     fflush(stderr);
 }
 
+// Allocates a permanently pinned object and a byte array in the same Young
+// region, and publishes a `BoxedPtr` into the array (slot 0) and the pinned
+// object (slot 1) through the `Object[]` in `holderSlot`.
+static NOINLINE void test68SetupPinnedNeighborPtr(Rtti *boxedPtrRtti,
+                                                  void **holderSlot) {
+    void *pinned = NULL;
+    ArrayHeader *yArr = NULL;
+    bool sameRegion = false;
+    for (int attempt = 0; attempt < 16 && !sameRegion; attempt++) {
+        pinned = scalanative_GC_alloc_array(byteArrayRtti, 64U, 1U);
+        assert(pinned != NULL);
+        scalanative_GC_helix_pin(pinned);
+        yArr =
+            (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 2048U, 1U);
+        assert(yArr != NULL);
+        sameRegion = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)pinned) ==
+                     HelixHeap_RegionIndex(&helixHeap, (uintptr_t)yArr);
+    }
+    assert(sameRegion);
+    uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)yArr);
+    assert(atomic_load_explicit(&helixHeap.regions[rIdx].permanentPinCount,
+                                memory_order_acquire) > 0U);
+    memset(yArr + 1, 0x6D, 2048U);
+    TestBoxedPtr *bp = (TestBoxedPtr *)scalanative_GC_helix_alloc_raw_ptr_box(
+        boxedPtrRtti, sizeof(TestBoxedPtr));
+    assert(bp != NULL);
+    bp->rawPtr = (uint8_t *)(yArr + 1) + 1024U;
+    scalanative_GC_helix_register_raw_ptr_owner(bp);
+    ArrayHeader *holder = (ArrayHeader *)(*holderSlot);
+    HelixRef_t *slots = (HelixRef_t *)(holder + 1);
+    HelixSlot_Store(&slots[0], false, (uintptr_t)bp, memory_order_release);
+    HelixSlot_Store(&slots[1], false, (uintptr_t)pinned, memory_order_release);
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&slots[0],
+                                2U * sizeof(HelixRef_t));
+}
+
+static NOINLINE void test68DropPinnedNeighbor(void **holderSlot) {
+    ArrayHeader *holder = (ArrayHeader *)(*holderSlot);
+    HelixSlot_Store((HelixRef_t *)(holder + 1) + 1, false, (uintptr_t)NULL,
+                    memory_order_release);
+}
+
+static NOINLINE void test68VerifyPinnedNeighborPtr(void **holderSlot) {
+    ArrayHeader *holder = (ArrayHeader *)(*holderSlot);
+    assert(holder != NULL);
+    TestBoxedPtr *bp = (TestBoxedPtr *)HelixSlot_Load(
+        (HelixRef_t *)(holder + 1), false, memory_order_acquire);
+    assert(bp != NULL && bp->rawPtr != NULL);
+    const uint8_t *base = (const uint8_t *)bp->rawPtr - 1024U;
+    for (size_t i = 0U; i < 2048U; i++) {
+        assert(base[i] == 0x6D);
+    }
+}
+
 static NOINLINE void test68RunStep7NonMixingAndCaffeine(Rtti *boxedPtrRtti) {
     // 7. Dedicated non-mixing Young `activeRawPtrRegionId` + off-heap filter:
     //    (a) 200 off-heap `BoxedPtr`s allocated via
@@ -1542,6 +1595,41 @@ static NOINLINE void test68RunStep7NonMixingAndCaffeine(Rtti *boxedPtrRtti) {
     test61ScrubStack();
     HelixCollector_CollectFullSTW(&helixHeap, true, false);
     assert(helixHeap.specialObjectCount == specBeforeCaffeine);
+
+    // (g) A permanent pin only lasts as long as the pinned object: the box
+    //     must keep the array's region in place after the pinned neighbor died
+    //     and Final-Mark recomputed `permanentPinCount` to zero.
+    static void *test68PinnedNeighborSlot = NULL;
+    test68PinnedNeighborSlot = NULL;
+    HelixHeap_AddCustomRoots(&helixHeap, &test68PinnedNeighborSlot,
+                             &test68PinnedNeighborSlot + 1);
+    test68PinnedNeighborSlot =
+        scalanative_GC_alloc_array(objArrayRtti, 8U, sizeof(HelixRef_t));
+    assert(test68PinnedNeighborSlot != NULL);
+    // Promote the root-pinned holder first so that it does not share (and
+    // thereby pin) the array's region.
+    for (int r = 0; r < 4; r++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    test68SetupPinnedNeighborPtr(boxedPtrRtti, &test68PinnedNeighborSlot);
+    // The live pinned neighbor makes the array's region promote in place.
+    for (int r = 0; r < 4; r++) {
+        test61ScrubStack();
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    test68VerifyPinnedNeighborPtr(&test68PinnedNeighborSlot);
+    test68DropPinnedNeighbor(&test68PinnedNeighborSlot);
+    for (int r = 0; r < 4; r++) {
+        test61ScrubStack();
+        HelixCollector_CollectOld(&helixHeap, true);
+        test68RunOverwriteInNewThread();
+        test68VerifyPinnedNeighborPtr(&test68PinnedNeighborSlot);
+    }
+    test68PinnedNeighborSlot = NULL;
+    HelixHeap_RemoveCustomRoots(&helixHeap, &test68PinnedNeighborSlot,
+                                &test68PinnedNeighborSlot + 1);
+    test61ScrubStack();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
 }
 
 NOINLINE void
