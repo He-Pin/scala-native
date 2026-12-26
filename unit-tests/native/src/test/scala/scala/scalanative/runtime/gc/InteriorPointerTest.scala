@@ -10,6 +10,16 @@ class InteriorPointerTest {
   @Test def boxedInteriorPointersKeepArraysAlive(): Unit = {
     AssumesHelper.assumeMultithreadingIsEnabled()
 
+    // The allocating Thread is an object that the GC may pin next to the arrays,
+    // and it dies before they do. Repeated to vary what shares their memory.
+    var attempt = 0
+    while (attempt < 8) {
+      checkBoxedInteriorPointersKeepArraysAlive()
+      attempt += 1
+    }
+  }
+
+  private def checkBoxedInteriorPointersKeepArraysAlive(): Unit = {
     val size = 2048
     val pointers = new Array[Ptr[Byte]](16)
     val allocator = new Thread(new Runnable {
