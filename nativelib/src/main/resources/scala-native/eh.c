@@ -447,6 +447,26 @@ void generic_exception_cleanup(_Unwind_Reason_Code code,
         Exception_cleanup(obj);
 }
 
+/* Runs right before control passes to a landing pad of Scala code. A token
+ * landing pad does not get the unwind header. It takes the exception from the
+ * thread, so the thread has to hold the one that lands here: an exception that
+ * left a callback was taken by the wrapper of the callback, and is held by its
+ * HostException since.
+ * It may also cross a blocking extern call, whose return would have made the
+ * thread managed again. Admission can wait for a collection that moves objects,
+ * so it has to happen while the frame of the handler is still suspended at its
+ * call: once the landing pad runs, no stack map describes its roots. */
+static inline void prepareLandingPad(_Unwind_Exception *unwindException) {
+#if defined(SCALANATIVE_HELIX_TOKEN_LP)
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+    ExceptionWrapper *wrapper = GetExceptionWrapper(unwindException);
+    scalanative_helix_set_current_exception(
+        atomic_load_explicit(&wrapper->obj, memory_order_acquire), wrapper);
+#else
+    (void)unwindException;
+#endif
+}
+
 static _Unwind_Reason_Code set_landing_pad(_Unwind_Context *context,
                                            _Unwind_Exception *unwindException,
                                            uintptr_t landing_pad,
@@ -454,6 +474,7 @@ static _Unwind_Reason_Code set_landing_pad(_Unwind_Context *context,
     int r0 = __builtin_eh_return_data_regno(0);
     int r1 = __builtin_eh_return_data_regno(1);
 
+    prepareLandingPad(unwindException);
     _Unwind_SetGR(context, r0, (uintptr_t)(unwindException));
     _Unwind_SetGR(context, r1, (uintptr_t)(type_index));
 
@@ -655,6 +676,10 @@ scalanative_leave_managed_and_throw(scalanative_thread_scope_t scope,
     wrapper->unwindException.exception_cleanup = generic_exception_cleanup;
     hostException->next = hostExceptions;
     hostExceptions = hostException;
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) &&            \
+    defined(SCALANATIVE_GC_HELIX)
+    HelixRoots_DisarmWatermarkForCurrentThread();
+#endif
     scalanative_leave_managed(scope);
     _Unwind_Reason_Code code =
         _Unwind_RaiseException(&wrapper->unwindException);
@@ -786,6 +811,7 @@ throwToFirstHandler(_Unwind_Exception *unwindException) {
         unw_set_reg(&cursor, __builtin_eh_return_data_regno(1),
                     callSite.handlerType);
         unw_set_reg(&cursor, UNW_REG_IP, callSite.landingPad);
+        prepareLandingPad(unwindException);
         unw_resume_with_frames_walked(&cursor, walkedFrames);
         return;
     }
@@ -797,6 +823,10 @@ __attribute__((noreturn)) void scalanative_throw(Exception obj) {
     (void)keepAlive;
 #if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
     HelixRoots_DisarmWatermarkForCurrentThread();
+#endif
+#if defined(SCALANATIVE_HELIX_TOKEN_LP)
+    // Getting the wrapper runs Scala code, which allocates and can collect.
+    scalanative_helix_set_current_exception(obj, NULL);
 #endif
     ExceptionWrapper *exceptionWrapper = acquireExceptionWrapper(obj);
     exceptionWrapper->unwindException.exception_cleanup =
