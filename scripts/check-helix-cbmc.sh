@@ -8,14 +8,15 @@ set -euo pipefail
 # `HelixAssist.c`, `HelixPolicy.c`, `HelixMemoryControl.c`, `HelixBackingStore.c`,
 # `HelixPlatformPolicy.c`, `HelixFramePacing.c`, plus direct-header proofs over
 # `HelixSimd.h`, `HelixFreqSketch.h`, `HelixDecayWheel.h`, `HelixBitmap.h`,
-# `HelixCompressedRefs.h`, and `HelixObject.h`) without hand-copied mirror
-# models:
+# `HelixCompressedRefs.h`, `HelixRegion.h`, and `HelixObject.h`) without
+# hand-copied mirror models:
 #   - Gate A (Negative Self-Test): `-DHELIX_CBMC_BROKEN_MODEL=1` MUST fail with
-#     `VERIFICATION FAILED` (non-vacuity proof).
+#     `VERIFICATION FAILED` on an assertion (never an unwinding error).
 #   - Gate B (Production Proofs): MUST pass with `VERIFICATION SUCCESSFUL`
 #     under `--bounds-check --pointer-check --signed-overflow-check
 #     --undefined-shift-check`.
 
+unset RUN_DIR
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CBMC_DIR="$ROOT/nativelib/src/test/formal/helix/cbmc"
 HELIX_DIR="$ROOT/nativelib/src/main/resources/scala-native/gc/helix"
@@ -24,9 +25,118 @@ case "$REQUIRE_CBMC" in
   0|1) ;;
   *) echo "ERROR: REQUIRE_CBMC/REQUIRE_ALL_FORMAL must be 0 or 1, got '$REQUIRE_CBMC'." >&2; exit 2 ;;
 esac
-CBMC_BIN="${CBMC_BIN:-$(command -v cbmc 2>/dev/null || true)}"
 
-if [[ -z "$CBMC_BIN" || ! -x "$CBMC_BIN" ]]; then
+detect_effective_cpus() {
+  local host_cpu
+  host_cpu="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+  case "$host_cpu" in ''|*[!0-9]*) host_cpu=4 ;; esac
+  [[ "$host_cpu" -lt 1 ]] && host_cpu=1
+  local cg_cpu=0
+  if [[ -r /sys/fs/cgroup/cpu.max ]]; then
+    local q p
+    read -r q p < /sys/fs/cgroup/cpu.max 2>/dev/null || true
+    case "${q:-}" in ''|max|*[!0-9]*|????????????*) q="" ;; esac
+    case "${p:-}" in ''|*[!0-9]*|????????????*) p="" ;; esac
+    if [[ -n "$q" && -n "$p" ]] && [[ "$((10#$q))" -gt 0 && "$((10#$p))" -gt 0 ]]; then
+      cg_cpu=$(( (10#$q + 10#$p - 1) / 10#$p ))
+    fi
+  elif [[ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us && -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]]; then
+    local q1 p1
+    q1="$(tr -d '[:space:]' < /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null || true)"
+    p1="$(tr -d '[:space:]' < /sys/fs/cgroup/cpu/cpu.cfs_period_us 2>/dev/null || true)"
+    case "$q1" in ''|-*|*[!0-9]*|????????????*) q1="" ;; esac
+    case "$p1" in ''|*[!0-9]*|????????????*) p1="" ;; esac
+    if [[ -n "$q1" && -n "$p1" ]] && [[ "$((10#$q1))" -gt 0 && "$((10#$p1))" -gt 0 ]]; then
+      cg_cpu=$(( (10#$q1 + 10#$p1 - 1) / 10#$p1 ))
+    fi
+  fi
+  if [[ "$cg_cpu" -ge 1 && "$cg_cpu" -lt "$host_cpu" ]]; then
+    host_cpu="$cg_cpu"
+  fi
+  echo "$host_cpu"
+}
+
+detect_effective_mem_gib() {
+  local mem_b
+  mem_b="$(sysctl -n hw.memsize 2>/dev/null || awk '/MemTotal:/ {print $2 * 1024}' /proc/meminfo 2>/dev/null || echo 17179869184)"
+  case "$mem_b" in ''|*[!0-9]*) mem_b=17179869184 ;; esac
+  local cg_f cg_v
+  for cg_f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
+    if [[ -r "$cg_f" ]]; then
+      cg_v="$(tr -d '[:space:]' < "$cg_f" 2>/dev/null || true)"
+      case "$cg_v" in
+        ''|max|*[!0-9]*|???????????????????*) ;;
+        *)
+          if [[ "$cg_v" -gt 0 && "$cg_v" -lt "$mem_b" ]]; then
+            mem_b="$cg_v"
+          fi
+          ;;
+      esac
+    fi
+  done
+  local gib=$(( mem_b / (1024 * 1024 * 1024) ))
+  [[ "$gib" -lt 1 ]] && gib=1
+  echo "$gib"
+}
+
+NCPU="$(detect_effective_cpus)"
+PCORES="$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo "$NCPU")"
+case "$PCORES" in ''|*[!0-9]*) PCORES="$NCPU" ;; esac
+[[ "$PCORES" -gt "$NCPU" ]] && PCORES="$NCPU"
+[[ "$PCORES" -lt 1 ]] && PCORES=1
+MEM_GIB="$(detect_effective_mem_gib)"
+
+# Validate job overrides upfront (even when CBMC is skipped in optional mode).
+if [[ "${CBMC_JOBS+x}" == "x" ]]; then
+  case "$CBMC_JOBS" in
+    ''|*[!0-9]*|??????????*) echo "ERROR: CBMC_JOBS must be an integer in 1..256, got '$CBMC_JOBS'." >&2; exit 2 ;;
+  esac
+  MAX_JOBS=$((10#$CBMC_JOBS))
+  if [[ "$MAX_JOBS" -lt 1 || "$MAX_JOBS" -gt 256 ]]; then
+    echo "ERROR: CBMC_JOBS must be in 1..256, got '$CBMC_JOBS'." >&2
+    exit 2
+  fi
+else
+  if [[ "$MEM_GIB" -le 3 ]]; then
+    MEM_CAP_JOBS=1
+  else
+    MEM_CAP_JOBS=$(( (MEM_GIB * 3) / 8 ))
+    [[ "$MEM_CAP_JOBS" -lt 2 ]] && MEM_CAP_JOBS=2
+  fi
+  MAX_JOBS="$NCPU"
+  [[ "$MAX_JOBS" -gt "$MEM_CAP_JOBS" ]] && MAX_JOBS="$MEM_CAP_JOBS"
+  [[ "$MAX_JOBS" -gt 8 ]] && MAX_JOBS=8
+  [[ "$MAX_JOBS" -lt 1 ]] && MAX_JOBS=1
+fi
+
+if [[ "${CBMC_HEAVY_JOBS+x}" == "x" ]]; then
+  case "$CBMC_HEAVY_JOBS" in
+    ''|*[!0-9]*|??????????*) echo "ERROR: CBMC_HEAVY_JOBS must be an integer in 1..256, got '$CBMC_HEAVY_JOBS'." >&2; exit 2 ;;
+  esac
+  MAX_HEAVY_JOBS=$((10#$CBMC_HEAVY_JOBS))
+  if [[ "$MAX_HEAVY_JOBS" -lt 1 || "$MAX_HEAVY_JOBS" -gt 256 ]]; then
+    echo "ERROR: CBMC_HEAVY_JOBS must be in 1..256, got '$CBMC_HEAVY_JOBS'." >&2
+    exit 2
+  fi
+  [[ "$MAX_HEAVY_JOBS" -gt "$MAX_JOBS" ]] && MAX_HEAVY_JOBS="$MAX_JOBS"
+else
+  HEAVY_BY_MEM=$(( MEM_GIB / 4 ))
+  [[ "$HEAVY_BY_MEM" -lt 1 ]] && HEAVY_BY_MEM=1
+  MAX_HEAVY_JOBS="$PCORES"
+  [[ "$MAX_HEAVY_JOBS" -gt "$HEAVY_BY_MEM" ]] && MAX_HEAVY_JOBS="$HEAVY_BY_MEM"
+  [[ "$MAX_HEAVY_JOBS" -gt "$MAX_JOBS" ]] && MAX_HEAVY_JOBS="$MAX_JOBS"
+  [[ "$MAX_HEAVY_JOBS" -lt 1 ]] && MAX_HEAVY_JOBS=1
+fi
+
+if [[ "${CBMC_BIN+x}" == "x" ]]; then
+  if [[ -z "$CBMC_BIN" || ! -f "$CBMC_BIN" || ! -x "$CBMC_BIN" ]]; then
+    echo "ERROR: Explicit CBMC_BIN='$CBMC_BIN' is not an executable file." >&2
+    exit 2
+  fi
+else
+  CBMC_BIN="$(command -v cbmc 2>/dev/null || true)"
+fi
+if [[ -z "$CBMC_BIN" || ! -f "$CBMC_BIN" || ! -x "$CBMC_BIN" ]]; then
   if [[ "$REQUIRE_CBMC" == "1" ]]; then
     echo "ERROR: cbmc not found (install via 'brew install cbmc' or set CBMC_BIN)." >&2
     exit 1
@@ -41,7 +151,7 @@ if "$CBMC_BIN" --sat-solver cadical --version >/dev/null 2>&1; then
 fi
 
 COMMON_FLAGS=(
-  "${SOLVER_FLAGS[@]}"
+  ${SOLVER_FLAGS[@]+"${SOLVER_FLAGS[@]}"}
   --slice-formula
   --memory-leak-check
   --bounds-check
@@ -68,42 +178,174 @@ COMMON_FLAGS=(
   "-I$HELIX_DIR"
 )
 
-if [[ -n "${CBMC_JOBS:-}" ]]; then
-  case "$CBMC_JOBS" in
-    ''|*[!0-9]*) echo "ERROR: CBMC_JOBS must be a positive integer, got '$CBMC_JOBS'." >&2; exit 2 ;;
+LOG_DIR=""
+ACTIVE_PIDS=()
+CBMC_TREE_PIDS=()
+CBMC_CLEANUP_PIDS=()
+CLEANUP_DONE=0
+
+read_pid_state() {
+  local p="$1"
+  if [[ -r "/proc/$p/stat" ]]; then
+    sed -E 's/^.*\) ([A-Za-z]).*/\1/' "/proc/$p/stat" 2>/dev/null || true
+  else
+    ps -o state= -p "$p" 2>/dev/null | tr -d '[:space:]' || true
+  fi
+}
+
+is_pid_dead_or_zombie() {
+  local p="$1"
+  if ! kill -0 "$p" 2>/dev/null; then
+    return 0
+  fi
+  local st
+  st="$(read_pid_state "$p")"
+  if ! kill -0 "$p" 2>/dev/null; then
+    return 0
+  fi
+  case "$st" in
+    Z*|X*) return 0 ;;
   esac
-  MAX_JOBS="$CBMC_JOBS"
-  [[ "$MAX_JOBS" -lt 1 ]] && MAX_JOBS=1
-else
-  NCPU="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
-  MAX_JOBS=$(( NCPU > 6 ? 6 : NCPU ))
-  [[ "$MAX_JOBS" -lt 1 ]] && MAX_JOBS=1
-fi
+  return 1
+}
+
+wait_pid_stopped_bounded() {
+  local p="$1"
+  local _i st
+  for _i in 1 2 3 4 5; do
+    if ! kill -0 "$p" 2>/dev/null; then
+      return 0
+    fi
+    st="$(read_pid_state "$p")"
+    case "$st" in
+      T*|t*|Z*|X*) return 0 ;;
+    esac
+    sleep 0.01 2>/dev/null || break
+  done
+}
+
+freeze_and_collect_cbmc_tree() {
+  local p="$1"
+  if kill -STOP "$p" 2>/dev/null; then
+    wait_pid_stopped_bounded "$p"
+  fi
+  local children c
+  children="$(pgrep -P "$p" 2>/dev/null || true)"
+  for c in $children; do
+    freeze_and_collect_cbmc_tree "$c"
+  done
+  CBMC_TREE_PIDS+=("$p")
+}
+
+signal_cbmc_tree() {
+  local sig="$1"
+  shift
+  CBMC_TREE_PIDS=()
+  local root_p
+  for root_p in "$@"; do
+    freeze_and_collect_cbmc_tree "$root_p"
+  done
+  local tp
+  for tp in ${CBMC_TREE_PIDS[@]+"${CBMC_TREE_PIDS[@]}"}; do
+    CBMC_CLEANUP_PIDS+=("$tp")
+    kill "-$sig" "$tp" 2>/dev/null || true
+  done
+  if [[ "$sig" != "KILL" ]]; then
+    for tp in ${CBMC_TREE_PIDS[@]+"${CBMC_TREE_PIDS[@]}"}; do
+      kill -CONT "$tp" 2>/dev/null || true
+    done
+  fi
+}
+
+cleanup_cbmc() {
+  [[ "$CLEANUP_DONE" -eq 1 ]] && return 0
+  CLEANUP_DONE=1
+  trap '' INT TERM
+  trap - EXIT
+  if [[ ${#ACTIVE_PIDS[@]} -gt 0 ]]; then
+    CBMC_CLEANUP_PIDS=()
+    signal_cbmc_tree TERM "${ACTIVE_PIDS[@]}"
+    local attempt alive p
+    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+      alive=0
+      for p in ${CBMC_CLEANUP_PIDS[@]+"${CBMC_CLEANUP_PIDS[@]}"}; do
+        if ! is_pid_dead_or_zombie "$p"; then
+          alive=1
+          break
+        fi
+      done
+      [[ "$alive" -eq 0 ]] && break
+      sleep 0.15 2>/dev/null || sleep 1
+    done
+    local survivors=()
+    for p in ${CBMC_CLEANUP_PIDS[@]+"${CBMC_CLEANUP_PIDS[@]}"}; do
+      if ! is_pid_dead_or_zombie "$p"; then
+        survivors+=("$p")
+      fi
+    done
+    if [[ ${#survivors[@]} -gt 0 ]]; then
+      signal_cbmc_tree KILL "${survivors[@]}"
+    fi
+    wait "${ACTIVE_PIDS[@]}" 2>/dev/null || true
+    ACTIVE_PIDS=()
+    CBMC_CLEANUP_PIDS=()
+  fi
+  if [[ -n "$LOG_DIR" ]]; then
+    rm -rf "$LOG_DIR"
+    LOG_DIR=""
+  fi
+}
+trap cleanup_cbmc EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir -p "$ROOT/target/Debug/formal-runs"
 LOG_DIR="$(mktemp -d "$ROOT/target/Debug/formal-runs/cbmc_logs.XXXXXX")"
-CASE_PIDS=()
-cleanup_cbmc() {
-  if [[ ${#CASE_PIDS[@]} -gt 0 ]]; then
-    kill "${CASE_PIDS[@]}" 2>/dev/null || true
-  fi
-  rm -rf "$LOG_DIR"
-}
-trap cleanup_cbmc EXIT INT TERM
+mkdir -p "$LOG_DIR/tmp_main"
+export TMPDIR="$LOG_DIR/tmp_main"
 
-CASE_LOGS=()
 CASE_NAMES=()
+CASE_HARNESS=()
+CASE_UNWIND=()
+CASE_EXTRA_STR=()
+CASE_PRIO=()
+CASE_HEAVY=()
 CASE_IDX=0
 
-run_case_sync() {
-  local name="$1"
-  local harness="$2"
-  local extra_unwind="$3"
-  shift 3
-  local extra_defs=()
+register_case() {
+  local prio="$1"
+  local heavy="$2"
+  local name="$3"
+  local harness="$4"
+  local extra_unwind="$5"
+  shift 5
+  CASE_PRIO+=("$prio")
+  CASE_HEAVY+=("$heavy")
+  CASE_NAMES+=("$name")
+  CASE_HARNESS+=("$harness")
+  CASE_UNWIND+=("$extra_unwind")
   if [[ $# -gt 0 ]]; then
-    extra_defs=("$@")
+    CASE_EXTRA_STR+=("$(printf '%s\x1f' "$@")")
+  else
+    CASE_EXTRA_STR+=("")
   fi
+  CASE_IDX=$((CASE_IDX + 1))
+}
+
+run_case_gate() {
+  local gate="$1"
+  local idx="$2"
+  local name="${CASE_NAMES[$idx]}"
+  local harness="${CASE_HARNESS[$idx]}"
+  local extra_unwind="${CASE_UNWIND[$idx]}"
+  local raw_extra="${CASE_EXTRA_STR[$idx]}"
+  local extra_defs=()
+  if [[ -n "$raw_extra" ]]; then
+    while IFS= read -r -d $'\x1f' tok; do
+      extra_defs+=("$tok")
+    done < <(printf '%s' "$raw_extra")
+  fi
+
   local cbmc_extra=()
   local clang_defs=()
   if [[ -n "$extra_unwind" ]]; then
@@ -125,96 +367,250 @@ run_case_sync() {
     done
   fi
 
-  echo "--- CBMC Case: $name ---"
-  if command -v clang >/dev/null 2>&1; then
-    clang -fsyntax-only -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare \
-      -DSCALANATIVE_GC_HELIX -DSCALANATIVE_MULTITHREADING_ENABLED \
-      -DSCALANATIVE_GC_CONFIG_LOG_LEVEL=0 -DSCALANATIVE_GC_CONFIG_TIME_RATIO=0.05 \
-      -DSCALANATIVE_GC_CONFIG_MAX_FREE_RATIO=0.7 -DSCALANATIVE_GC_CONFIG_FREE_RATIO=0.5 \
-      -DSCALANATIVE_GC_CONFIG_SYNC_TIMEOUT_MS=5000 -DSCALANATIVE_GC_CONFIG_SYNC_WARNING_INTERVAL_MS=1000 \
-      -DSCALANATIVE_GC_CONFIG_STATS_ENABLED=1 -DSCALANATIVE_GC_CONFIG_METRICS_ENABLED=1 \
-      "-I$CBMC_DIR" \
-      "-I$ROOT/nativelib/src/main/resources/scala-native" \
-      "-I$ROOT/nativelib/src/main/resources/scala-native/gc" \
-      "-I$HELIX_DIR" \
-      ${clang_defs[@]+"${clang_defs[@]}"} \
-      "$CBMC_DIR/$harness"
-  fi
-  set +e
-  neg_out="$("$CBMC_BIN" "${COMMON_FLAGS[@]}" --stop-on-fail ${cbmc_extra[@]+"${cbmc_extra[@]}"} -DHELIX_CBMC_BROKEN_MODEL=1 "$CBMC_DIR/$harness" 2>&1)"
-  neg_rc=$?
-  set -e
-  if [[ "$neg_rc" -eq 0 ]] || ! printf '%s\n' "$neg_out" | grep -q "VERIFICATION FAILED" || \
-     ! printf '%s\n' "$neg_out" | grep -qE "assertion .*: FAILURE|^[[:space:]]*assertion "; then
-    echo "FAIL [CBMC Gate A]: $name broken model did NOT fail an assertion (rc=$neg_rc)!" >&2
-    echo "$neg_out" | tail -n 30 >&2
-    exit 1
-  fi
-  echo "  [Gate A Self-Test PASS] $name -> rejected broken model (VERIFICATION FAILED)"
+  local job_tmp="$LOG_DIR/tmp_${idx}_${gate}"
+  mkdir -p "$job_tmp"
+  export TMPDIR="$job_tmp"
 
-  set +e
-  pos_out="$("$CBMC_BIN" "${COMMON_FLAGS[@]}" ${cbmc_extra[@]+"${cbmc_extra[@]}"} "$CBMC_DIR/$harness" 2>&1)"
-  pos_rc=$?
-  set -e
-  if [[ "$pos_rc" -ne 0 ]] || ! printf '%s\n' "$pos_out" | grep -q "VERIFICATION SUCCESSFUL"; then
-    echo "FAIL [CBMC Gate B]: $name production proof failed (rc=$pos_rc)!" >&2
-    echo "$pos_out" | tail -n 40 >&2
-    exit 1
+  if [[ "$gate" == "A" ]]; then
+    set +e
+    local neg_out
+    neg_out="$("$CBMC_BIN" "${COMMON_FLAGS[@]}" --stop-on-fail ${cbmc_extra[@]+"${cbmc_extra[@]}"} -DHELIX_CBMC_BROKEN_MODEL=1 "$CBMC_DIR/$harness" 2>&1)"
+    local neg_rc=$?
+    set -e
+    if [[ "$neg_rc" -eq 0 ]] || ! grep -Fq "VERIFICATION FAILED" <<<"$neg_out" || \
+       ! awk -v h="$harness" '
+         { sub(/\r$/, "") }
+         /^Violated property:/ { vp = 1; line_after = 0; file_ok = 0; next }
+         vp == 1 {
+           line_after++
+           if (line_after == 1) {
+             if (index($0, "/" h " ") > 0 || index($0, "file " h " ") > 0) file_ok = 1
+           } else if (line_after == 2) {
+             if ($0 ~ /^[[:space:]]+unwinding assertion([[:space:]]|$)/) { bad_unwind = 1 }
+             else if (file_ok && $0 ~ /^[[:space:]]+assertion([[:space:]]|$)/) { good_assert = 1 }
+             vp = 0
+           }
+           next
+         }
+         /unwinding assertion.*: FAILURE/ { bad_unwind = 1 }
+         END { exit (good_assert && !bad_unwind) ? 0 : 1 }
+       ' <<<"$neg_out"; then
+      echo "FAIL [CBMC Gate A]: $name broken model did NOT fail a target assertion cleanly (rc=$neg_rc)!" >&2
+      echo "$neg_out" | tail -n 30 >&2
+      return 1
+    fi
+    echo "  [Gate A Self-Test PASS] $name -> rejected broken model (VERIFICATION FAILED)"
+  else
+    if command -v clang >/dev/null 2>&1; then
+      clang -fsyntax-only -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare \
+        -DSCALANATIVE_GC_HELIX -DSCALANATIVE_MULTITHREADING_ENABLED \
+        -DSCALANATIVE_GC_CONFIG_LOG_LEVEL=0 -DSCALANATIVE_GC_CONFIG_TIME_RATIO=0.05 \
+        -DSCALANATIVE_GC_CONFIG_MAX_FREE_RATIO=0.7 -DSCALANATIVE_GC_CONFIG_FREE_RATIO=0.5 \
+        -DSCALANATIVE_GC_CONFIG_SYNC_TIMEOUT_MS=5000 -DSCALANATIVE_GC_CONFIG_SYNC_WARNING_INTERVAL_MS=1000 \
+        -DSCALANATIVE_GC_CONFIG_STATS_ENABLED=1 -DSCALANATIVE_GC_CONFIG_METRICS_ENABLED=1 \
+        "-I$CBMC_DIR" \
+        "-I$ROOT/nativelib/src/main/resources/scala-native" \
+        "-I$ROOT/nativelib/src/main/resources/scala-native/gc" \
+        "-I$HELIX_DIR" \
+        ${clang_defs[@]+"${clang_defs[@]}"} \
+        "$CBMC_DIR/$harness"
+    fi
+    set +e
+    local pos_out
+    pos_out="$("$CBMC_BIN" "${COMMON_FLAGS[@]}" ${cbmc_extra[@]+"${cbmc_extra[@]}"} "$CBMC_DIR/$harness" 2>&1)"
+    local pos_rc=$?
+    set -e
+    if [[ "$pos_rc" -ne 0 ]] || ! grep -Fq "VERIFICATION SUCCESSFUL" <<<"$pos_out"; then
+      echo "FAIL [CBMC Gate B]: $name production proof failed (rc=$pos_rc)!" >&2
+      echo "$pos_out" | tail -n 40 >&2
+      return 1
+    fi
+    echo "  [Gate B PASS] $name -> VERIFICATION SUCCESSFUL"
   fi
-  echo "  [Gate B PASS] $name -> VERIFICATION SUCCESSFUL"
-}
-
-run_case() {
-  local idx="$CASE_IDX"
-  CASE_IDX=$((CASE_IDX + 1))
-  local log_file="$LOG_DIR/case_${idx}.log"
-  CASE_NAMES+=("$1")
-  CASE_LOGS+=("$log_file")
-  # Throttle active background jobs to MAX_JOBS (Bash 3.2 compatible on macOS).
-  while [[ "$(jobs -pr | wc -l | tr -d ' ')" -ge "$MAX_JOBS" ]]; do
-    sleep 0.2
-  done
-  ( run_case_sync "$@" ) >"$log_file" 2>&1 &
-  CASE_PIDS+=("$!")
 }
 
 SIMD_UNWIND="HelixSimd_SpanPopcount16.0:18,HelixSimd_InHeapMask16Compressed.0:18,HelixSimd_FilterHeapRefs16Compressed.0:18,HelixSwar_InHeapMask8.0:10,refPopcount8.0:10,refPopcount64.0:66,main.0:18,main.1:18,main.2:18,main.3:18"
 DECAY_CORE_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:5,HelixDecayWheel_NextExpirationDelayNs.0:4,HelixDecayWheel_NextExpirationDelayNs.1:4,refFindNextCyclic.0:65,refCyclicRangeMask.0:65"
 DECAY_ADV_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:4,HelixDecayWheel_Advance.0:4,HelixDecayWheel_Advance.1:4,HelixDecayWheel_Advance.2:4,HelixDecayWheel_NextExpirationDelayNs.0:4,HelixDecayWheel_NextExpirationDelayNs.1:4"
 
-echo "=== [Zero-Drift CBMC Gate] $("$CBMC_BIN" --version) (jobs=$MAX_JOBS) ==="
-run_case "HelixGrouping (256MiB strict cap & stale groupId)" "cbmc_grouping_harness.c" ""
-run_case "HelixGrouping --32 (32-bit 256MiB cap & totalHeap uint64)" "cbmc_grouping_harness.c" "" --32 --arch i386
-run_case "HelixGrouping (4x Medium Super-Region atomicity & pin closure)" "cbmc_grouping_harness.c" "" -DHELIX_CBMC_SUPER_MODEL=1
-run_case "HelixAssist (Young CSet/Reserve/OldTrigger bit-precise math)" "cbmc_assist_budget_harness.c" ""
-run_case "HelixAssist --32 (32-bit Young CSet/Reserve/OldTrigger)" "cbmc_assist_budget_harness.c" "" --32 --arch i386
-run_case "HelixPolicy (RegionShift/Gaps/Hysteresis/YoungTrigger/Tenuring)" "cbmc_policy_harness.c" ""
-run_case "HelixPolicy --32 (32-bit micro-region/Gaps/Hysteresis/Tenuring)" "cbmc_policy_harness.c" "" --32 --arch i386
-run_case "HelixBackingStore & Micro-Regions --64 (No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" ""
-run_case "HelixBackingStore & Micro-Regions --32 (32-bit No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" "" --32 --arch i386
-run_case "HelixMemoryControl (Cgroup/SoftMax/Grow/OldHeadroom/MaxYoung)" "cbmc_memory_control_harness.c" ""
-run_case "HelixPlatformPolicy & HelixFramePacing (6 platforms/budgets/VSync)" "cbmc_platform_frame_harness.c" ""
-run_case "HelixSimd/Bitmap/CompressedRefs/LockWord (Shift=3, 8B)" "cbmc_simd_bitmap_refs_harness.c" "$SIMD_UNWIND" -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=3
-run_case "HelixSimd/Bitmap/CompressedRefs/LockWord (Shift=4, 16B)" "cbmc_simd_bitmap_refs_harness.c" "$SIMD_UNWIND" -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=4
-run_case "HelixDecayWheel Core + HelixPacer + CyclicSimd --64" "cbmc_decay_wheel_harness.c" "$DECAY_CORE_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=1
-run_case "HelixDecayWheel Core + HelixPacer + CyclicSimd --32 (i386)" "cbmc_decay_wheel_harness.c" "$DECAY_CORE_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=1 --32 --arch i386
-run_case "HelixDecayWheel Advance Rewind & Lossless Drain --64" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=2
-run_case "HelixDecayWheel Advance Rewind & Lossless Drain --32 (i386)" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=2 --32 --arch i386
-run_case "HelixDecayWheel L1/L2 Cascade & Expiry --64" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=3
-run_case "HelixDecayWheel L1/L2 Cascade & Expiry --32 (i386)" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=3 --32 --arch i386
-run_case "HelixRegion Conservation & Zero-Orphan --64" "cbmc_region_conservation_harness.c" "" --drop-unused-functions
-run_case "HelixRegion Conservation & Zero-Orphan --32 (i386)" "cbmc_region_conservation_harness.c" "" --drop-unused-functions --32 --arch i386
+echo "=== [Zero-Drift CBMC Gate] $("$CBMC_BIN" --version) (jobs=$MAX_JOBS, heavy_jobs=$MAX_HEAVY_JOBS) ==="
+register_case 40 0 "HelixGrouping (256MiB strict cap & stale groupId)" "cbmc_grouping_harness.c" ""
+register_case 40 0 "HelixGrouping --32 (32-bit 256MiB cap & totalHeap uint64)" "cbmc_grouping_harness.c" "" --32 --arch i386
+register_case 40 0 "HelixGrouping (4x Medium Super-Region atomicity & pin closure)" "cbmc_grouping_harness.c" "" -DHELIX_CBMC_SUPER_MODEL=1
+register_case 50 0 "HelixAssist (Young CSet/Reserve/OldTrigger bit-precise math)" "cbmc_assist_budget_harness.c" ""
+register_case 50 0 "HelixAssist --32 (32-bit Young CSet/Reserve/OldTrigger)" "cbmc_assist_budget_harness.c" "" --32 --arch i386
+register_case 45 0 "HelixPolicy (RegionShift/Gaps/Hysteresis/YoungTrigger/Tenuring)" "cbmc_policy_harness.c" ""
+register_case 45 0 "HelixPolicy --32 (32-bit micro-region/Gaps/Hysteresis/Tenuring)" "cbmc_policy_harness.c" "" --32 --arch i386
+register_case 55 0 "HelixBackingStore & Micro-Regions --64 (No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" ""
+register_case 55 0 "HelixBackingStore & Micro-Regions --32 (32-bit No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" "" --32 --arch i386
+register_case 60 0 "HelixMemoryControl (Cgroup/SoftMax/Grow/OldHeadroom/MaxYoung)" "cbmc_memory_control_harness.c" ""
+register_case 60 0 "HelixPlatformPolicy & HelixFramePacing (6 platforms/budgets/VSync)" "cbmc_platform_frame_harness.c" ""
+register_case 25 0 "HelixSimd/Bitmap/CompressedRefs/LockWord (Shift=3, 8B)" "cbmc_simd_bitmap_refs_harness.c" "$SIMD_UNWIND" -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=3
+register_case 25 0 "HelixSimd/Bitmap/CompressedRefs/LockWord (Shift=4, 16B)" "cbmc_simd_bitmap_refs_harness.c" "$SIMD_UNWIND" -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=4
+register_case 12 1 "HelixDecayWheel Core + HelixPacer + CyclicSimd --64" "cbmc_decay_wheel_harness.c" "$DECAY_CORE_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=1
+register_case 12 1 "HelixDecayWheel Core + HelixPacer + CyclicSimd --32 (i386)" "cbmc_decay_wheel_harness.c" "$DECAY_CORE_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=1 --32 --arch i386
+register_case 10 1 "HelixDecayWheel Advance Rewind & Lossless Drain --64" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=2
+register_case 10 1 "HelixDecayWheel Advance Rewind & Lossless Drain --32 (i386)" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=2 --32 --arch i386
+register_case 10 1 "HelixDecayWheel L1/L2 Cascade & Expiry --64" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=3
+register_case 10 1 "HelixDecayWheel L1/L2 Cascade & Expiry --32 (i386)" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=3 --32 --arch i386
+register_case 20 1 "HelixRegion Conservation & Zero-Orphan --64" "cbmc_region_conservation_harness.c" "" --drop-unused-functions
+register_case 20 1 "HelixRegion Conservation & Zero-Orphan --32 (i386)" "cbmc_region_conservation_harness.c" "" --drop-unused-functions --32 --arch i386
 
-FAILED=0
+if [[ "$CASE_IDX" -le 0 ]]; then
+  echo "ERROR: zero CBMC cases registered (vacuous configuration)!" >&2
+  exit 1
+fi
+
+SCHED_ENTRIES=()
 for ((i = 0; i < CASE_IDX; i++)); do
-  set +e
-  wait "${CASE_PIDS[$i]}"
-  rc=$?
-  set -e
-  cat "${CASE_LOGS[$i]}"
-  if [[ "$rc" -ne 0 ]]; then
-    echo "FAIL [CBMC]: Case '${CASE_NAMES[$i]}' exited with rc=$rc" >&2
+  p="${CASE_PRIO[$i]}"
+  SCHED_ENTRIES+=("$(printf '%03d_0_%03d_B' "$p" "$i")")
+  SCHED_ENTRIES+=("$(printf '%03d_1_%03d_A' "$p" "$i")")
+done
+
+SORTED_SCHED=()
+while IFS= read -r line; do
+  [[ -n "$line" ]] && SORTED_SCHED+=("$line")
+done < <(printf '%s\n' ${SCHED_ENTRIES[@]+"${SCHED_ENTRIES[@]}"} | LC_ALL=C sort)
+
+TOTAL_JOBS="${#SORTED_SCHED[@]}"
+if [[ "$TOTAL_JOBS" -ne $((CASE_IDX * 2)) ]]; then
+  echo "ERROR: CBMC schedule construction mismatch (got $TOTAL_JOBS, expected $((CASE_IDX * 2)))!" >&2
+  exit 1
+fi
+
+JOB_LAUNCHED=()
+for ((j = 0; j < TOTAL_JOBS; j++)); do
+  JOB_LAUNCHED+=(0)
+done
+
+CASE_FAIL=()
+for ((i = 0; i < CASE_IDX; i++)); do
+  CASE_FAIL+=(0)
+done
+
+ACTIVE_C_IDX=()
+ACTIVE_GATE=()
+ACTIVE_IS_HEAVY=()
+USED_HEAVY=0
+FINISHED_JOBS=0
+FAILED=0
+
+while [[ "$FINISHED_JOBS" -lt "$TOTAL_JOBS" ]]; do
+  launched_any=0
+  if [[ "${#ACTIVE_PIDS[@]}" -lt "$MAX_JOBS" ]]; then
+    for ((j = 0; j < TOTAL_JOBS; j++)); do
+      [[ "${JOB_LAUNCHED[$j]}" -ne 0 ]] && continue
+      [[ "${#ACTIVE_PIDS[@]}" -ge "$MAX_JOBS" ]] && break
+      entry="${SORTED_SCHED[$j]}"
+      IFS='_' read -r _p _sp c_oct gate <<< "$entry"
+      c_idx=$((10#$c_oct))
+      is_h="${CASE_HEAVY[$c_idx]}"
+      if [[ "$is_h" -eq 1 && "$USED_HEAVY" -ge "$MAX_HEAVY_JOBS" ]]; then
+        continue
+      fi
+      JOB_LAUNCHED[$j]=1
+      if [[ "$is_h" -eq 1 ]]; then
+        USED_HEAVY=$((USED_HEAVY + 1))
+      fi
+      log_file="$LOG_DIR/case_${c_idx}_${gate}.log"
+      rc_file="$LOG_DIR/rc_${c_idx}_${gate}"
+      rm -f "$rc_file" "${rc_file}.tmp"
+      (
+        set +e
+        jrc=1
+        inner_pid=""
+        publish_cbmc_rc() {
+          printf '%s\n' "$jrc" > "${rc_file}.tmp" 2>/dev/null && \
+            mv -f "${rc_file}.tmp" "$rc_file" 2>/dev/null || true
+        }
+        on_cbmc_term() {
+          jrc=143
+          if [[ -n "$inner_pid" ]]; then
+            signal_cbmc_tree TERM "$inner_pid"
+            wait "$inner_pid" 2>/dev/null || true
+          fi
+          exit 143
+        }
+        trap publish_cbmc_rc EXIT
+        trap on_cbmc_term TERM
+        ( set -e; run_case_gate "$gate" "$c_idx" ) &
+        inner_pid="$!"
+        wait "$inner_pid"
+        jrc=$?
+        exit "$jrc"
+      ) >"$log_file" 2>&1 &
+      ACTIVE_PIDS+=("$!")
+      ACTIVE_C_IDX+=("$c_idx")
+      ACTIVE_GATE+=("$gate")
+      ACTIVE_IS_HEAVY+=("$is_h")
+      launched_any=1
+    done
+  fi
+
+  next_pids=()
+  next_cidx=()
+  next_gate=()
+  next_heavy=()
+  reaped_any=0
+  for ((ai = 0; ai < ${#ACTIVE_PIDS[@]}; ai++)); do
+    pid="${ACTIVE_PIDS[$ai]}"
+    c_idx="${ACTIVE_C_IDX[$ai]}"
+    gate="${ACTIVE_GATE[$ai]}"
+    is_h="${ACTIVE_IS_HEAVY[$ai]}"
+    rc_file="$LOG_DIR/rc_${c_idx}_${gate}"
+    if [[ -f "$rc_file" ]] || is_pid_dead_or_zombie "$pid"; then
+      set +e
+      wait "$pid" 2>/dev/null
+      wrc=$?
+      set -e
+      if [[ -f "$rc_file" ]]; then
+        jrc="$(cat "$rc_file" 2>/dev/null || echo 1)"
+      else
+        jrc=$(( wrc != 0 ? wrc : 1 ))
+      fi
+      FINISHED_JOBS=$((FINISHED_JOBS + 1))
+      if [[ "$is_h" -eq 1 ]]; then
+        USED_HEAVY=$((USED_HEAVY - 1))
+      fi
+      if [[ "$jrc" != "0" ]]; then
+        CASE_FAIL[$c_idx]=1
+        FAILED=1
+      fi
+      reaped_any=1
+    else
+      next_pids+=("$pid")
+      next_cidx+=("$c_idx")
+      next_gate+=("$gate")
+      next_heavy+=("$is_h")
+    fi
+  done
+  ACTIVE_PIDS=(${next_pids[@]+"${next_pids[@]}"})
+  ACTIVE_C_IDX=(${next_cidx[@]+"${next_cidx[@]}"})
+  ACTIVE_GATE=(${next_gate[@]+"${next_gate[@]}"})
+  ACTIVE_IS_HEAVY=(${next_heavy[@]+"${next_heavy[@]}"})
+
+  if [[ "$reaped_any" -eq 0 && "$launched_any" -eq 0 && "$FINISHED_JOBS" -lt "$TOTAL_JOBS" ]]; then
+    sleep 0.08 2>/dev/null || sleep 1
+  fi
+done
+
+for ((i = 0; i < CASE_IDX; i++)); do
+  echo "--- CBMC Case: ${CASE_NAMES[$i]} ---"
+  log_a="$LOG_DIR/case_${i}_A.log"
+  log_b="$LOG_DIR/case_${i}_B.log"
+  [[ -f "$log_a" ]] && cat "$log_a"
+  [[ -f "$log_b" ]] && cat "$log_b"
+  if [[ ! -f "$log_a" ]] || ! grep -Fq "[Gate A Self-Test PASS]" "$log_a"; then
+    CASE_FAIL[$i]=1
     FAILED=1
+  fi
+  if [[ ! -f "$log_b" ]] || ! grep -Fq "[Gate B PASS]" "$log_b"; then
+    CASE_FAIL[$i]=1
+    FAILED=1
+  fi
+  if [[ "${CASE_FAIL[$i]}" -ne 0 ]]; then
+    echo "FAIL [CBMC]: Case '${CASE_NAMES[$i]}' failed verification" >&2
   fi
 done
 
