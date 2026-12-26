@@ -12,6 +12,9 @@ bool HelixPreciseRootList_Push(HelixPreciseRootList *list, void **slot,
                                uintptr_t origWord, Object *obj,
                                bool isDerived, void **baseSlot,
                                uintptr_t origBase);
+// Adds all entries of `from`, or none when it returns false.
+bool HelixPreciseRootList_Append(HelixPreciseRootList *list,
+                                 const HelixPreciseRootList *from);
 
 #if defined(__x86_64__)
 

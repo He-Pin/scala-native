@@ -1427,6 +1427,7 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
     case HELIX_TASK_STW_RESCUE_PINNED:
     case HELIX_TASK_STW_SCRUB_PINNED:
     case HELIX_TASK_STW_PRUNE_SPECIALS:
+    case HELIX_TASK_STW_RELOCATE_ROOTS:
         return clampUsefulThreads(workUnits);
     case HELIX_TASK_STW_FINAL_MARK_REGIONS: {
         // 128 regions per STW worker balances parallel descriptor & pinBitmap
@@ -1511,6 +1512,8 @@ static const char *helix_taskName(HelixWorkerTask task) {
         return "StwPruneSpecials";
     case HELIX_TASK_STW_FINAL_MARK_REGIONS:
         return "StwFinalMarkRegions";
+    case HELIX_TASK_STW_RELOCATE_ROOTS:
+        return "StwRelocateRoots";
     default:
         return "Other";
     }

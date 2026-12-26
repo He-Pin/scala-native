@@ -188,6 +188,7 @@ typedef struct YoungSlotCtx {
     bool oldGroupEvacActive;
     bool oldMarkingActive;
     bool fromEvacuatedCopy;
+    bool promote; // to the Old generation, whatever the age of the object
     HelixLocalStack *youngStack;
     HelixLocalStack *youngWeakStack;
     HelixYoungWorkerStats *stats;
@@ -774,6 +775,17 @@ typedef struct HelixStwPruneSpecialsState {
     bool isOldMarkPrune;
 } HelixStwPruneSpecialsState;
 
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+// Ephemeral stack-allocated work-stealing descriptor for updating the exact
+// stack slots of moved objects (`HELIX_TASK_STW_RELOCATE_ROOTS`).
+typedef struct HelixStwRelocateState {
+    HelixPreciseRootList *roots;
+    bool inOldPhase4EvacWorker;
+    atomic_size_t cursor;
+    atomic_size_t forwarded;
+} HelixStwRelocateState;
+#endif
+
 // Ephemeral stack-allocated work-stealing descriptor for Final-Mark STW
 // parallel suspended virtual-thread stack tracing
 // (`HELIX_TASK_STW_TRACE_VT_STACKS`).
@@ -887,6 +899,9 @@ HELIX_INTERNAL void helix_scrubPinnedCSetRegionsSTW(HelixHeap *heap,
                                                     const uint32_t *regionIds,
                                                     uint32_t regionCount);
 HELIX_INTERNAL void helix_workerStwScrubPinned(HelixHeap *heap, int workerId);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+HELIX_INTERNAL void helix_workerStwRelocateRoots(HelixHeap *heap);
+#endif
 
 // Conservative stack/range/TLS root primitives (HelixRoots.c).
 HELIX_INTERNAL NO_SANITIZE void

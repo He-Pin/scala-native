@@ -1420,6 +1420,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->forkPendingSpecialThreads = NULL;
     atomic_init(&heap->stwRootScanState, NULL);
     atomic_init(&heap->stwRescueState, NULL);
+    atomic_init(&heap->stwRelocateState, NULL);
     atomic_init(&heap->lastStwSpecialYoungSkipped, 0ULL);
     atomic_init(&heap->lastOldFinalMarkVtSkipped, 0ULL);
     atomic_init(&heap->lastStwRootWorkers, 0U);
@@ -1988,6 +1989,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->stwResumedSpecials, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->stwRootScanState, NULL, memory_order_relaxed);
     atomic_store_explicit(&heap->stwRescueState, NULL, memory_order_relaxed);
+    atomic_store_explicit(&heap->stwRelocateState, NULL, memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwSpecialYoungSkipped, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastOldFinalMarkVtSkipped, 0ULL,

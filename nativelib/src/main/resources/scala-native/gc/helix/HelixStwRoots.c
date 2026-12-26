@@ -1157,23 +1157,22 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
                                                      memory_order_acquire)) {
                 // spin briefly at worker exit
             }
-            for (size_t i = 0; i < localPrecise.count; i++) {
-                HelixPreciseRootSlot *e = &localPrecise.items[i];
-                if (!HelixPreciseRootList_Push(st->preciseOut, e->slot,
-                                               e->origWord, e->obj,
-                                               e->isDerived, e->baseSlot,
-                                               e->origBase) &&
-                    e->obj != NULL) {
-                    uint32_t objRIdx =
-                        HelixHeap_RegionIndex(heap, (uintptr_t)e->obj);
-                    if (objRIdx < st->committed) {
-                        HelixRegion_SetCyclePinMask(
-                            &heap->regions[objRIdx],
-                            HelixRoots_CyclePinMaskForFilter(st->filter));
-                    }
+            const bool added =
+                HelixPreciseRootList_Append(st->preciseOut, &localPrecise);
+            atomic_flag_clear_explicit(&st->preciseLock, memory_order_release);
+            for (size_t i = 0; !added && i < localPrecise.count; i++) {
+                // Out of memory: the objects stay where they are.
+                const Object *obj = localPrecise.items[i].obj;
+                if (obj == NULL) {
+                    continue;
+                }
+                uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+                if (objRIdx < st->committed) {
+                    HelixRegion_SetCyclePinMask(
+                        &heap->regions[objRIdx],
+                        HelixRoots_CyclePinMaskForFilter(st->filter));
                 }
             }
-            atomic_flag_clear_explicit(&st->preciseLock, memory_order_release);
         }
         HelixPreciseRootList_Destroy(&localPrecise);
     }
@@ -1193,6 +1192,10 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
     // static cache inside HelixRoots.c (where HelixRoots_ScanThreadStack runs)
     // once on the coordinator before waking parallel STW workers.
     HelixRoots_PrimeStackGuardCache();
+    if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+        atomic_fetch_add_explicit(&heap->youngRootScans, 1U,
+                                  memory_order_relaxed);
+    }
 
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     uint64_t youngBits[HELIX_YOUNG_BITSET_WORDS];
@@ -1410,53 +1413,112 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
 }
 
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
+#define HELIX_RELOCATE_PREFETCH 8U
+#define HELIX_RELOCATE_BATCH 64U
+// Slots that are worth one more worker; fewer take less time than a wake-up.
+#define HELIX_RELOCATE_SLOTS_PER_WORKER 256U
+
+// Moves the objects of a batch of slots at a time and updates the slots. Any
+// number of workers may run it on the same state.
+HELIX_INTERNAL void helix_workerStwRelocateRoots(HelixHeap *heap) {
+    HelixStwRelocateState *st = (HelixStwRelocateState *)atomic_load_explicit(
+        &heap->stwRelocateState, memory_order_acquire);
+    if (st == NULL) {
+        return;
+    }
+    const HelixPreciseRootSlot *const items = st->roots->items;
+    const size_t count = st->roots->count;
+    HelixYoungPlabSet rootYoungPlabs;
+    for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
+        rootYoungPlabs.byAge[a] = (HelixAllocBuffer){0, 0, 0, UINT32_MAX, 0};
+    }
+    HelixAllocBuffer rootOldPlab = {0, 0, 0, UINT32_MAX, 0};
+    // Copies are queued a chunk at a time instead of one by one under a lock.
+    HelixLocalStack youngStack;
+    HelixLocalStack_Init(&youngStack, &heap->youngWorkQueue);
+    YoungSlotCtx youngCtx = {.youngStack = &youngStack};
+    size_t forwarded = 0;
+    for (;;) {
+        size_t i = atomic_fetch_add_explicit(&st->cursor, HELIX_RELOCATE_BATCH,
+                                             memory_order_relaxed);
+        if (i >= count) {
+            break;
+        }
+        const size_t batchEnd =
+            count - i > HELIX_RELOCATE_BATCH ? i + HELIX_RELOCATE_BATCH : count;
+        for (; i < batchEnd; i++) {
+            const HelixPreciseRootSlot *entry = &items[i];
+            // Slots of many parked stacks point to objects all over the heap.
+            if (i + HELIX_RELOCATE_PREFETCH < batchEnd) {
+                __builtin_prefetch(items[i + HELIX_RELOCATE_PREFETCH].obj, 1);
+                __builtin_prefetch(items[i + HELIX_RELOCATE_PREFETCH].slot, 1);
+            }
+            if (entry->slot == NULL || entry->obj == NULL) {
+                continue;
+            }
+            // Several entries can name the same slot. Once it is updated the
+            // others skip it, and workers that update it at the same time
+            // store the same address.
+            if ((uintptr_t)__atomic_load_n(entry->slot, __ATOMIC_RELAXED) !=
+                entry->origWord) {
+                continue;
+            }
+            uint32_t rIdx = HelixHeap_RegionIndex(
+                heap, entry->isDerived ? entry->origBase : entry->origWord);
+            uint8_t cset =
+                atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                                     memory_order_relaxed);
+            if (cset != HELIX_CSET_YOUNG && cset != HELIX_CSET_OLD) {
+                continue;
+            }
+            // A stack that sleeps from one pause to the next is likely to
+            // sleep on. With its objects in the Old generation at once, the
+            // next pauses neither move them again nor scan the stack.
+            youngCtx.promote = entry->isAsleep;
+            Object *fwd = helix_evacuateObjectImpl(
+                heap, entry->obj,
+                cset == HELIX_CSET_YOUNG ? &rootYoungPlabs : NULL, &rootOldPlab,
+                NULL, &youngCtx, st->inOldPhase4EvacWorker, true, NULL);
+            if (fwd != entry->obj) {
+                uintptr_t moved = (uintptr_t)fwd;
+                if (entry->isDerived) {
+                    moved += entry->origWord - entry->origBase;
+                }
+                __atomic_store_n(entry->slot, (void *)moved, __ATOMIC_RELAXED);
+                forwarded++;
+            }
+        }
+    }
+    HelixLocalStack_Flush(&youngStack);
+    for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
+        HelixHeap_RetirePlab(heap, &rootYoungPlabs.byAge[a]);
+    }
+    HelixHeap_RetirePlab(heap, &rootOldPlab);
+    atomic_fetch_add_explicit(&st->forwarded, forwarded, memory_order_relaxed);
+}
+
 size_t HelixRoots_RelocatePreciseRootSlotsSTW(HelixHeap *heap,
                                               HelixPreciseRootList *roots,
                                               bool inOldPhase4EvacWorker) {
     if (roots == NULL || roots->count == 0) {
         return 0;
     }
-    HelixYoungPlabSet rootYoungPlabs;
-    for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
-        rootYoungPlabs.byAge[a] = (HelixAllocBuffer){0, 0, 0, UINT32_MAX, 0};
+    HelixStwRelocateState st = {.roots = roots,
+                                .inOldPhase4EvacWorker = inOldPhase4EvacWorker};
+    atomic_init(&st.cursor, 0U);
+    atomic_init(&st.forwarded, 0U);
+    atomic_store_explicit(&heap->stwRelocateState, (void *)&st,
+                          memory_order_release);
+    const size_t workUnits = roots->count / HELIX_RELOCATE_SLOTS_PER_WORKER;
+    if (workUnits > 1U) {
+        HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_RELOCATE_ROOTS,
+                                     workUnits, /*useChasingThreads=*/true);
+    } else {
+        helix_workerStwRelocateRoots(heap);
     }
-    HelixAllocBuffer rootOldPlab = {0, 0, 0, UINT32_MAX, 0};
-    size_t forwarded = 0;
-    for (size_t i = 0; i < roots->count; i++) {
-        HelixPreciseRootSlot *entry = &roots->items[i];
-        if (entry->slot == NULL || entry->obj == NULL) {
-            continue;
-        }
-        // Guard against duplicate stackmap entries aliasing the same slot.
-        if ((uintptr_t)(*entry->slot) != entry->origWord) {
-            continue;
-        }
-        uint32_t rIdx = HelixHeap_RegionIndex(heap, entry->isDerived
-                                                        ? entry->origBase
-                                                        : entry->origWord);
-        uint8_t cset = atomic_load_explicit(
-            (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_relaxed);
-        if (cset != HELIX_CSET_YOUNG && cset != HELIX_CSET_OLD) {
-            continue;
-        }
-        Object *fwd = helix_evacuateObjectImpl(
-            heap, entry->obj,
-            cset == HELIX_CSET_YOUNG ? &rootYoungPlabs : NULL, &rootOldPlab,
-            NULL, NULL, inOldPhase4EvacWorker, true, NULL);
-        if (fwd != entry->obj) {
-            if (entry->isDerived) {
-                intptr_t delta = (intptr_t)((uintptr_t)fwd - entry->origBase);
-                *entry->slot = (void *)((uintptr_t)entry->origWord + delta);
-            } else {
-                *entry->slot = (void *)fwd;
-            }
-            forwarded++;
-        }
-    }
-    for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
-        HelixHeap_RetirePlab(heap, &rootYoungPlabs.byAge[a]);
-    }
-    HelixHeap_RetirePlab(heap, &rootOldPlab);
+    atomic_store_explicit(&heap->stwRelocateState, NULL, memory_order_release);
+    const size_t forwarded =
+        atomic_load_explicit(&st.forwarded, memory_order_relaxed);
     HelixRoots_RecordRelocateStats(roots->count, forwarded,
                                    inOldPhase4EvacWorker ? 1 : 0);
     return forwarded;

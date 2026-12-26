@@ -240,7 +240,7 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
         uint8_t nextAge = (uint8_t)(atomic_load_explicit(&srcRegion->age,
                                                          memory_order_relaxed) +
                                     1U);
-        if (nextAge >= promoAge) {
+        if (nextAge >= promoAge || (youngCtx != NULL && youngCtx->promote)) {
             targetState = HELIX_REGION_OLD;
             useLeafTarget = canRouteLeaf;
             chosenPlab = useLeafTarget ? oldLeafPlab : oldPlab;
@@ -1483,6 +1483,11 @@ void HelixCollector_ExecuteWorkerTask(HelixHeap *heap, int workerId,
     case HELIX_TASK_STW_FINAL_MARK_REGIONS:
         helix_workerStwFinalMarkRegions(heap, workerId);
         break;
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    case HELIX_TASK_STW_RELOCATE_ROOTS:
+        helix_workerStwRelocateRoots(heap);
+        break;
+#endif
     default:
         break;
     }

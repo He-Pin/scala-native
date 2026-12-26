@@ -86,6 +86,7 @@ typedef struct HelixPreciseRootSlot {
     uintptr_t origWord;
     Object *obj;
     bool isDerived;
+    bool isAsleep; // on a stack that was parked in the previous pause too
     void **baseSlot;
     uintptr_t origBase;
 } HelixPreciseRootSlot;
@@ -96,6 +97,7 @@ typedef struct HelixPreciseRootList {
     HelixPreciseRootSlot *items;
     size_t count;
     size_t capacity;
+    size_t parkedCount; // of them on parked stacks
     HelixPreciseRootSlot inlineBuf[HELIX_PRECISE_ROOT_INLINE_CAP];
 } HelixPreciseRootList;
 
@@ -123,6 +125,18 @@ bool HelixRoots_InitStackMap(void);
 void HelixRoots_PrepareStackMap(bool callerIsMutator);
 // True if the stack map was loaded while the mutators were stopped.
 bool HelixRoots_StackMapLoadedInPause(void);
+// The pause copies the objects that the exact slots point to, also when no
+// other worker is free to help. With very many parked stacks that would outlast
+// the scan, so beyond this many of their slots for each scanning worker the
+// objects stay where they are, as in a word-by-word scan. So does an object of
+// more bytes than the limit.
+#define HELIX_PARKED_SLOT_BUDGET 1024U
+#define HELIX_PARKED_OBJECT_LIMIT 2048U
+#if defined(GC_ASSERTIONS)
+struct HelixStackMap;
+// Exchanges the stack map with `*map`; returns whether one was in use.
+bool HelixRoots_SwapStackMapForTest(struct HelixStackMap *map, bool available);
+#endif
 int HelixRoots_GetStatepointLogMode(void);
 void HelixRoots_RecordYoungPins(size_t pinned, size_t youngRegions);
 void HelixRoots_RecordRelocateStats(size_t slots, size_t forwarded,

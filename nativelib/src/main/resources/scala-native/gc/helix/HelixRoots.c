@@ -1337,6 +1337,233 @@ NO_SANITIZE static uintptr_t helixResolveManagedAnchor(MutatorThread *thread,
 }
 #endif
 
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+#define HELIX_CALLEE_SAVED_REGISTERS 6U // rbx, rbp, r12 to r15
+
+typedef enum {
+    HELIX_PARKED_JUST_NOW, // not seen by an earlier young pause
+    HELIX_PARKED_WAITING,  // until the coroutine that it started returns
+    HELIX_PARKED_ASLEEP    // seen by an earlier young pause
+} HelixParkedState;
+
+// Notes one exact slot of a parked stack for relocation, or pins its object.
+// Many stacks wake up before the next pause, so the objects of a stack that was
+// just parked are not worth a copy yet.
+NO_SANITIZE static void helixNoteParkedSlot(HelixRootScanCtx *ctx, void **slot,
+                                            bool isDerived, void **baseSlot,
+                                            HelixParkedState state) {
+    HelixPreciseRootList *const list = ctx->preciseOut;
+    const size_t before = list->count;
+    if (state == HELIX_PARKED_JUST_NOW ||
+        list->parkedCount >= HELIX_PARKED_SLOT_BUDGET) {
+        ctx->preciseOut = NULL;
+    }
+    helixStatepointNoteSlot(ctx->heap, slot, isDerived, baseSlot, ctx);
+    ctx->preciseOut = list;
+    if (list->count == before) {
+        return;
+    }
+    Object *obj = list->items[before].obj;
+    const uintptr_t header = HelixObject_LoadHeaderAcquire(obj);
+    if (header == 0 || HelixObject_IsForwardedWord(header) ||
+        HelixObject_SizeFromHeader(obj, header) <= HELIX_PARKED_OBJECT_LIMIT) {
+        list->items[before].isAsleep = state == HELIX_PARKED_ASLEEP;
+        list->parkedCount++;
+        return;
+    }
+    list->count = before;
+    ctx->spPreciseDeferred--;
+    ctx->spPrecisePinned++;
+    HelixRegion_SetCyclePinMask(
+        &ctx->heap->regions[HelixHeap_RegionIndex(ctx->heap, (uintptr_t)obj)],
+        HelixRoots_CyclePinMaskForFilter(ctx->filter));
+}
+
+// One reference slot of a parked stack, for either range scanner that the
+// stacks are scanned with.
+NO_SANITIZE static void
+helixScanParkedSlot(void (*scan)(void *ctx, void *low, void *high), void *ctx,
+                    void **slot, bool isDerived, void **baseSlot,
+                    HelixParkedState state) {
+    if (scan == HelixRoots_DynamicRootScanAdapter) {
+        HelixRootScanCtx *rctx = (HelixRootScanCtx *)ctx;
+        rctx->scannedBytes += sizeof(*slot);
+        if (rctx->bdYoung) {
+            g_rootsBD.dynamicWords++;
+        }
+        helixNoteParkedSlot(rctx, slot, isDerived, baseSlot, state);
+        return;
+    }
+    SpecialScanCtx *sctx = (SpecialScanCtx *)ctx;
+    sctx->scannedAnyRange = true;
+    sctx->scannedBytes += sizeof(*slot);
+    HelixHeap *const heap = sctx->heap;
+    uintptr_t word = (uintptr_t)(*slot);
+    if (baseSlot != NULL &&
+        HelixHeap_ContainsAddr(heap, (uintptr_t)*baseSlot)) {
+        word = (uintptr_t)(*baseSlot);
+    }
+    if (!HelixHeap_ContainsAddr(heap, word)) {
+        return;
+    }
+    uint32_t rIdx = HelixHeap_RegionIndex(heap, word);
+    if (rIdx >= sctx->committed) {
+        return;
+    }
+    HelixRegion *r = &heap->regions[rIdx];
+    HelixRegionState st =
+        (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
+    if (st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) {
+        // Also when the region is pinned: the object that owns this stack must
+        // not be remembered as free of young references.
+        sctx->hitYoungGen = true;
+    } else if (!HelixRegion_HasFlag(r, HELIX_REGION_FLAG_RAW_PTR)) {
+        return;
+    }
+    HelixRootScanCtx noteCtx = {.heap = heap,
+                                .committed = sctx->committed,
+                                .pinRegions = true,
+                                .filter = sctx->filter,
+                                .filterGroupId = sctx->filterGroupId,
+                                .onRoot = NULL,
+                                .userCtx = sctx->userCtx,
+                                .rawYoungStack = sctx->rawYoungStack,
+                                .preciseOut = sctx->preciseOut};
+    helixNoteParkedSlot(&noteCtx, slot, isDerived, baseSlot, state);
+}
+#endif
+
+// The managed frames of the parked stack [top, bottom) from the return address
+// in `retSlot` on. Returns the end of the frames whose references it reported,
+// or NULL when it reported nothing and the stack has to be scanned word by
+// word. A walk that ends in `endSlot` has seen every frame that can hold a
+// reference. Only for the young pause: the marker reads these stacks while
+// their owner may be resuming them. `*pausedIn` is the last young pause that
+// walked the stack since it was parked, 0 for none; NULL for a stack that waits
+// for a coroutine.
+NO_SANITIZE void *scalanative_helix_scan_parked_frames(
+    void *retSlot, void *endSlot, void *top, void *bottom, uint32_t *pausedIn,
+    void (*scan)(void *ctx, void *low, void *high), void *ctx) {
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+    if (retSlot == NULL || ctx == NULL ||
+        atomic_load_explicit(&g_smInitState, memory_order_acquire) != 2 ||
+        !g_smAvailable || g_smPinPrecise || g_smShadowMode) {
+        return NULL;
+    }
+    if (scan == HelixRoots_DynamicRootScanAdapter) {
+        const HelixRootScanCtx *rctx = (const HelixRootScanCtx *)ctx;
+        if (rctx->filter != HELIX_ROOT_FILTER_YOUNG_ONLY || !rctx->pinRegions ||
+            rctx->preciseOut == NULL || rctx->onRoot != NULL) {
+            return NULL;
+        }
+    } else if (scan == helix_scanSpecialConservativeRange) {
+        const SpecialScanCtx *sctx = (const SpecialScanCtx *)ctx;
+        if (sctx->filter != HELIX_ROOT_FILTER_YOUNG_ONLY || !sctx->pinRegions ||
+            sctx->preciseOut == NULL || sctx->onObj != NULL ||
+            sctx->skipAboveTams) {
+            return NULL;
+        }
+    } else {
+        return NULL;
+    }
+    HelixParkedState state = HELIX_PARKED_WAITING;
+    if (pausedIn != NULL) {
+        HelixHeap *const heap = scan == HelixRoots_DynamicRootScanAdapter
+                                    ? ((HelixRootScanCtx *)ctx)->heap
+                                    : ((SpecialScanCtx *)ctx)->heap;
+        const uint32_t pause =
+            atomic_load_explicit(&heap->youngRootScans, memory_order_relaxed);
+        const uint32_t last = __atomic_load_n(pausedIn, __ATOMIC_RELAXED);
+        state = last == 0U || last == pause ? HELIX_PARKED_JUST_NOW
+                                            : HELIX_PARKED_ASLEEP;
+        __atomic_store_n(pausedIn, pause, __ATOMIC_RELAXED);
+    }
+    const uintptr_t hi = (uintptr_t)bottom;
+    uintptr_t slotAddr = (uintptr_t)retSlot;
+    uintptr_t fp = 0;
+    uintptr_t end = 0;
+    while (helixAnchorSlotInRange(slotAddr, (uintptr_t)top, hi)) {
+        const HelixStackMapEntry *rec = helixAnchorRecordAt(slotAddr);
+        const uintptr_t sp = slotAddr + sizeof(void *);
+        if (rec == NULL || rec->stackSize == 0 ||
+            (rec->stackSize % sizeof(void *)) != 0 ||
+            rec->stackSize > hi - sp) {
+            break;
+        }
+        const uintptr_t frameEnd = sp + (uintptr_t)rec->stackSize;
+        const bool fpAtTop = (rec->reserved & HELIX_SM_ENTRY_FP_AT_TOP) != 0;
+        if (fp == 0 && fpAtTop) {
+            fp = frameEnd - sizeof(void *);
+        }
+        const HelixStackMapLocation *locs =
+            &g_rootsStackMap.locations[rec->locOffset];
+        void **slots[64];
+        if (rec->numLocations > 64) {
+            break;
+        }
+        uint32_t resolved = 0;
+        for (; resolved < rec->numLocations; resolved++) {
+            const HelixStackMapLocation *loc = &locs[resolved];
+            uintptr_t base = loc->dwarfRegNum == HELIX_SM_SP_REG   ? sp
+                             : loc->dwarfRegNum == HELIX_SM_FP_REG ? fp
+                                                                   : 0;
+            uintptr_t addr = base + (uintptr_t)(intptr_t)loc->offset;
+            if (loc->locType != HELIX_SM_LOC_INDIRECT || base == 0 ||
+                (addr & (sizeof(void *) - 1u)) != 0 || addr < sp ||
+                addr + sizeof(void *) > hi) {
+                break;
+            }
+            slots[resolved] = (void **)addr;
+        }
+        if (resolved != rec->numLocations) {
+            break;
+        }
+        for (uint32_t i = 0; i < rec->numLocations; i++) {
+            void **baseSlot = NULL;
+            if (locs[i].isDerived != 0 &&
+                locs[i].baseLocIndex != HELIX_SM_NO_BASE &&
+                locs[i].baseLocIndex < rec->numLocations) {
+                baseSlot = slots[locs[i].baseLocIndex];
+            }
+            helixScanParkedSlot(scan, ctx, slots[i], locs[i].isDerived != 0,
+                                baseSlot, state);
+        }
+        end = frameEnd;
+        uintptr_t nextFp = 0;
+        if (fpAtTop && fp != 0 && (fp & (sizeof(void *) - 1u)) == 0 &&
+            fp + sizeof(void *) <= hi) {
+            uintptr_t saved = *(uintptr_t *)fp;
+            if ((saved & (sizeof(void *) - 1u)) == 0 &&
+                saved >= frameEnd + sizeof(void *) &&
+                saved + sizeof(void *) <= hi) {
+                nextFp = saved;
+            }
+        }
+        fp = nextFp;
+        slotAddr = frameEnd;
+    }
+    if (end != 0 && end != (uintptr_t)endSlot) {
+        // The rest of the stack holds frames of C code, which can keep a
+        // reference in a callee-saved register. A managed frame that it called
+        // back into has saved that register below its return address.
+        for (slotAddr = (uintptr_t)retSlot; slotAddr != end;) {
+            const uintptr_t sp = slotAddr + sizeof(void *);
+            slotAddr = sp + (uintptr_t)helixAnchorRecordAt(slotAddr)->stackSize;
+            const uintptr_t saved =
+                slotAddr - HELIX_CALLEE_SAVED_REGISTERS * sizeof(void *);
+            scan(ctx, (void *)(saved > sp ? saved : sp), (void *)slotAddr);
+        }
+    }
+    return (void *)end;
+#else
+    (void)retSlot, (void)endSlot, (void)top, (void)bottom, (void)pausedIn,
+        (void)scan, (void)ctx;
+    return NULL;
+#endif
+}
+#endif
+
 NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                                         MutatorThread *thread) {
     if (ctx->bdYoung) g_rootsBD.threadsTotal++;
@@ -2763,6 +2990,17 @@ void HelixRoots_PrepareStackMap(bool callerIsMutator) {
 }
 
 bool HelixRoots_StackMapLoadedInPause(void) { return g_smLoadedInPause; }
+
+#if defined(GC_ASSERTIONS)
+bool HelixRoots_SwapStackMapForTest(HelixStackMap *map, bool available) {
+    HelixStackMap previous = g_rootsStackMap;
+    const bool wasAvailable = g_smAvailable;
+    g_rootsStackMap = *map;
+    g_smAvailable = available;
+    *map = previous;
+    return wasAvailable;
+}
+#endif
 
 static void preciseSlotAdapter(void **slot, bool isDerived, void **baseSlot,
                                void *rawCtx) {

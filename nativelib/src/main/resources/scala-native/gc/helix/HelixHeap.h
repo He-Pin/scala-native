@@ -116,7 +116,8 @@ typedef enum HelixWorkerTask {
     HELIX_TASK_OLD_PRECLEAR_METADATA = 19,
     HELIX_TASK_STW_PRUNE_SPECIALS = 20,
     HELIX_TASK_STW_FINAL_MARK_REGIONS = 21,
-    HELIX_TASK_COUNT = 22
+    HELIX_TASK_STW_RELOCATE_ROOTS = 22,
+    HELIX_TASK_COUNT = 23
 } HelixWorkerTask;
 
 // Concurrent WeakReference processing bitmask flags.
@@ -520,6 +521,9 @@ typedef struct HelixHeap {
     // Cycle counters & delta/decay telemetry (isolated from hot phase/preempt
     // flags above).
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t youngGcCount;
+    // Young pauses that scanned the roots, also those that then found nothing
+    // to evacuate. Written while the scanning workers wait.
+    _Atomic(uint32_t) youngRootScans;
     atomic_uint_fast64_t oldGcCount;
     atomic_uint_fast64_t fullGcCount;
     // Consecutive `csetCount == 0` Young GC skips (prevents spin storms when
@@ -702,6 +706,7 @@ typedef struct HelixHeap {
     // idle).
     _Atomic(void *) stwRootScanState;
     _Atomic(void *) stwRescueState;
+    _Atomic(void *) stwRelocateState;
     bool stwFinalMarkAllowTracer;
     atomic_uint_fast64_t lastStwSpecialYoungSkipped;
     atomic_uint_fast64_t lastOldFinalMarkVtSkipped;

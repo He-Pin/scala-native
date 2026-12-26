@@ -316,6 +316,7 @@ void HelixPreciseRootList_Init(HelixPreciseRootList *list) {
     list->items = list->inlineBuf;
     list->count = 0;
     list->capacity = HELIX_PRECISE_ROOT_INLINE_CAP;
+    list->parkedCount = 0;
 }
 
 void HelixPreciseRootList_Destroy(HelixPreciseRootList *list) {
@@ -325,36 +326,59 @@ void HelixPreciseRootList_Destroy(HelixPreciseRootList *list) {
     list->items = list->inlineBuf;
     list->count = 0;
     list->capacity = HELIX_PRECISE_ROOT_INLINE_CAP;
+    list->parkedCount = 0;
+}
+
+static bool helixPreciseRootListReserve(HelixPreciseRootList *list,
+                                        size_t extra) {
+    const size_t needed = list->count + extra;
+    if (needed <= list->capacity) {
+        return true;
+    }
+    size_t newCap = list->capacity * 2;
+    while (newCap < needed) {
+        newCap *= 2;
+    }
+    const bool isInline = list->items == list->inlineBuf;
+    HelixPreciseRootSlot *grown = (HelixPreciseRootSlot *)realloc(
+        isInline ? NULL : list->items, newCap * sizeof(HelixPreciseRootSlot));
+    if (grown == NULL) {
+        return false;
+    }
+    if (isInline) {
+        memcpy(grown, list->inlineBuf,
+               list->count * sizeof(HelixPreciseRootSlot));
+    }
+    list->items = grown;
+    list->capacity = newCap;
+    return true;
 }
 
 bool HelixPreciseRootList_Push(HelixPreciseRootList *list, void **slot,
                                 uintptr_t origWord, Object *obj,
                                 bool isDerived, void **baseSlot,
                                 uintptr_t origBase) {
-    if (list->count >= list->capacity) {
-        size_t newCap = list->capacity * 2;
-        HelixPreciseRootSlot *grown = NULL;
-        if (list->items == list->inlineBuf) {
-            grown = (HelixPreciseRootSlot *)malloc(
-                newCap * sizeof(HelixPreciseRootSlot));
-            if (grown == NULL) {
-                return false;
-            }
-            memcpy(grown, list->inlineBuf,
-                   list->count * sizeof(HelixPreciseRootSlot));
-        } else {
-            grown = (HelixPreciseRootSlot *)realloc(
-                list->items, newCap * sizeof(HelixPreciseRootSlot));
-            if (grown == NULL) {
-                return false;
-            }
-        }
-        list->items = grown;
-        list->capacity = newCap;
+    if (!helixPreciseRootListReserve(list, 1U)) {
+        return false;
     }
-    HelixPreciseRootSlot entry = {slot, origWord, obj, isDerived,
-                                  baseSlot, origBase};
-    list->items[list->count++] = entry;
+    list->items[list->count++] = (HelixPreciseRootSlot){.slot = slot,
+                                                        .origWord = origWord,
+                                                        .obj = obj,
+                                                        .isDerived = isDerived,
+                                                        .baseSlot = baseSlot,
+                                                        .origBase = origBase};
+    return true;
+}
+
+bool HelixPreciseRootList_Append(HelixPreciseRootList *list,
+                                 const HelixPreciseRootList *from) {
+    if (!helixPreciseRootListReserve(list, from->count)) {
+        return false;
+    }
+    memcpy(list->items + list->count, from->items,
+           from->count * sizeof(HelixPreciseRootSlot));
+    list->count += from->count;
+    list->parkedCount += from->parkedCount;
     return true;
 }
 #endif // SCALANATIVE_HELIX_STATEPOINT
