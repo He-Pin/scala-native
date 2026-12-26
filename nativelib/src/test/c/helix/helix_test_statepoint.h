@@ -10,6 +10,7 @@ void test_stackmap_fp_indirect_relocation_and_fallback(void);
 void test_parallel_root_scan_cursor_stealing(void);
 void test_stack_root_frame_relocation_and_unwind(void);
 void test_vt_stack_roots_swap_and_watermark_disarm(void);
+void test_unmanaged_yield_preserves_anchor_and_state(void);
 #endif
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
 void test_precise_stack_boxed_ptr_pins_target(void);

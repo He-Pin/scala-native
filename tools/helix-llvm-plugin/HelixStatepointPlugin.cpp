@@ -48,6 +48,8 @@
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include "llvm/Transforms/Utils/SSAUpdater.h"
 
 #include <algorithm>
@@ -118,6 +120,10 @@ static bool isKnownSafepointFreeName(StringRef Name) {
   if (Name == "scalanative_GC_helix_pin" ||
       Name == "scalanative_GC_helix_identity_hash_code" ||
       Name == "scalanative_GC_helix_atomic_cas_intptr" ||
+      Name == "scalanative_GC_helix_atomic_load_ref" ||
+      Name == "scalanative_GC_helix_atomic_store_ref" ||
+      Name == "scalanative_GC_helix_atomic_exchange_ref" ||
+      Name == "scalanative_GC_helix_atomic_cas_ref" ||
       Name == "scalanative_currentThread" ||
       Name == "scalanative_currentThreadInfo" ||
       Name == "scalanative_currentNativeThread" ||
@@ -125,17 +131,15 @@ static bool isKnownSafepointFreeName(StringRef Name) {
       Name == "scalanative_setCurrentLockStack" ||
       Name == "scalanative_currentOSThreadId" ||
       Name == "scalanative_assignCurrentThread" ||
-      Name == "scalanative_is_static_object" ||
-      Name == "scalanative_errno" ||
+      Name == "scalanative_is_static_object" || Name == "scalanative_errno" ||
       Name == "scalanative_set_errno" ||
       Name == "scalanative_StackOverflowGuards_check" ||
       Name == "scalanative_take_current_exception" ||
       Name == "scalanative_helix_push_stack_roots" ||
-      Name == "scalanative_helix_pop_stack_roots" ||
-      Name == "memcpy" || Name == "memmove" || Name == "memset" ||
-      Name == "memcmp" || Name == "strlen" || Name == "strcmp" ||
-      Name == "strncmp" || Name == "snprintf" || Name == "sscanf" ||
-      Name == "sprintf") {
+      Name == "scalanative_helix_pop_stack_roots" || Name == "memcpy" ||
+      Name == "memmove" || Name == "memset" || Name == "memcmp" ||
+      Name == "strlen" || Name == "strcmp" || Name == "strncmp" ||
+      Name == "snprintf" || Name == "sscanf" || Name == "sprintf") {
     return true;
   }
   return false;
@@ -232,8 +236,11 @@ struct HelixStatepointStats {
   unsigned CalleeAddrSpaceFixed = 0;
   unsigned NonDomLiveFiltered = 0;
   unsigned NonDomBaseFallback = 0;
+  unsigned AllocasPromoted = 0;
+  unsigned FunctionsClearedUnpromotableAlloca = 0;
   unsigned RawArgPins = 0;
   unsigned RawArgPinsSkipped = 0;
+  unsigned LiveRawPins = 0;
   unsigned LateDecodes = 0;
   unsigned LateEncodes = 0;
   unsigned LateDecodesRepaired = 0;
@@ -1519,6 +1526,151 @@ static void repairLateCompressedRefs(Function &F, HelixStatepointStats &Stats) {
   }
 }
 
+// True when an addrspace(0) pointer definitely points outside the movable
+// Helix GC heap (constants, globals, stack allocas, or C heap / TLS helpers).
+static bool isKnownOffHeapRawPtr(const Value *V, unsigned Depth = 0) {
+  if (!V || !V->getType()->isPointerTy() ||
+      V->getType()->getPointerAddressSpace() != 0) {
+    return true;
+  }
+  if (Depth > 16)
+    return false;
+  V = V->stripPointerCasts();
+  if (isa<Constant>(V) || isa<GlobalValue>(V) || isa<AllocaInst>(V) ||
+      isa<BasicBlock>(V) || isa<InlineAsm>(V)) {
+    return true;
+  }
+  if (const auto *I2P = dyn_cast<IntToPtrInst>(V)) {
+    return isa<Constant>(I2P->getOperand(0));
+  }
+  if (const auto *GEP = dyn_cast<GetElementPtrInst>(V)) {
+    return isKnownOffHeapRawPtr(GEP->getPointerOperand(), Depth + 1);
+  }
+  if (const auto *CB = dyn_cast<CallBase>(V)) {
+    if (const Function *Callee = CB->getCalledFunction()) {
+      StringRef Name = Callee->getName();
+      if (Name == "malloc" || Name == "calloc" || Name == "realloc" ||
+          Name == "aligned_alloc" || Name == "strdup" ||
+          Name == "scalanative_errno" ||
+          Name == "scalanative_currentThreadInfo") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Promote non-escaping pointer `AllocaInst` slots to SSA registers before late
+// compressed-reference lowering and statepoint rewriting. In unoptimized
+// (`-O0` / `debug`) builds LLVM does not run SROA / `mem2reg`, leaving local
+// mutable `var` references in `alloca ptr addrspace(1)` stack slots that would
+// otherwise be invisible to `isGCPtrType` SSA root collection.
+static unsigned promoteGCAllocas(Function &F, HelixStatepointStats &Stats) {
+  if (F.isDeclaration() || !F.hasGC() || F.getGC() != "statepoint-example") {
+    return 0;
+  }
+  removeUnreachableBlocks(F);
+
+  const DataLayout &DL = F.getParent()->getDataLayout();
+  SmallVector<AllocaInst *, 16> CandidateAllocas;
+  bool CallsPushStackRoots = false;
+  for (BasicBlock &BB : F) {
+    for (Instruction &I : BB) {
+      if (auto *AI = dyn_cast<AllocaInst>(&I)) {
+        CandidateAllocas.push_back(AI);
+      } else if (auto *CB = dyn_cast<CallBase>(&I)) {
+        if (const Function *Callee = CB->getCalledFunction()) {
+          if (Callee->getName() == "scalanative_helix_push_stack_roots") {
+            CallsPushStackRoots = true;
+          }
+        }
+      }
+    }
+  }
+  if (CandidateAllocas.empty())
+    return 0;
+
+  for (AllocaInst *AI : CandidateAllocas) {
+    if (AI->isArrayAllocation())
+      continue;
+    auto *PT = dyn_cast<PointerType>(AI->getAllocatedType());
+    if (!PT)
+      continue;
+    uint64_t PtrBytes = DL.getTypeStoreSize(PT);
+    SmallVector<MemSetInst *, 2> MemSets;
+    for (User *U : AI->users()) {
+      if (auto *MSI = dyn_cast<MemSetInst>(U)) {
+        if (!MSI->isVolatile() && MSI->getRawDest() == AI) {
+          auto *ValCI = dyn_cast<ConstantInt>(MSI->getValue());
+          auto *LenCI = dyn_cast<ConstantInt>(MSI->getLength());
+          if (ValCI && ValCI->isZero() && LenCI &&
+              LenCI->getZExtValue() == PtrBytes) {
+            MemSets.push_back(MSI);
+          }
+        }
+      }
+    }
+    for (MemSetInst *MSI : MemSets) {
+      new StoreInst(ConstantPointerNull::get(PT), AI,
+                    /*isVolatile=*/false, AI->getAlign(), MSI);
+      MSI->eraseFromParent();
+    }
+  }
+
+  BasicBlock &Entry = F.getEntryBlock();
+  Instruction *HoistPt = nullptr;
+  for (Instruction &I : Entry) {
+    if (!isa<AllocaInst>(&I)) {
+      HoistPt = &I;
+      break;
+    }
+  }
+
+  SmallVector<AllocaInst *, 16> ToPromote;
+  bool HasUnpromotableGCAlloca = false;
+  for (AllocaInst *AI : CandidateAllocas) {
+    Type *AllocTy = AI->getAllocatedType();
+    if (AllocTy->isPointerTy() && !AI->isArrayAllocation() &&
+        isAllocaPromotable(AI)) {
+      if (HoistPt && (AI->getParent() != &Entry || HoistPt->comesBefore(AI))) {
+        AI->moveBefore(HoistPt);
+      }
+      ToPromote.push_back(AI);
+      continue;
+    }
+    if (isGCPtrType(AllocTy) && !AI->use_empty() && !CallsPushStackRoots) {
+      HasUnpromotableGCAlloca = true;
+    }
+  }
+
+  unsigned Promoted = 0;
+  if (!ToPromote.empty()) {
+    DominatorTree DT(F);
+    PromoteMemToReg(ToPromote, DT);
+    Promoted = ToPromote.size();
+    Stats.AllocasPromoted += Promoted;
+
+    for (BasicBlock &BB : F) {
+      for (Instruction &I : BB) {
+        for (unsigned oi = 0, oe = I.getNumOperands(); oi < oe; ++oi) {
+          Value *Op = I.getOperand(oi);
+          if (Op && isGCPtrType(Op->getType()) &&
+              (isa<UndefValue>(Op) || isa<PoisonValue>(Op))) {
+            I.setOperand(
+                oi, ConstantPointerNull::get(cast<PointerType>(Op->getType())));
+          }
+        }
+      }
+    }
+  }
+
+  if (HasUnpromotableGCAlloca) {
+    F.clearGC();
+    Stats.FunctionsClearedUnpromotableAlloca++;
+  }
+  return Promoted;
+}
+
 // Repairs and inlines every late compressed-reference helper call in `M`.
 static void lowerLateCompressedRefs(Module &M, HelixStatepointStats &Stats) {
   SmallVector<Function *, 8> Helpers;
@@ -1683,8 +1835,19 @@ static void runOnFunction(Function &F, Module &M,
   // relocate a root that does not point at the start of an object, so it
   // keeps the object alive and where it is for as long as the call is on the
   // stack. Nothing reads the relocated value.
+  auto createRawSelfPin = [&](Value *RawV,
+                              Instruction *Before) -> Instruction * {
+    IRBuilder<> PB(Before);
+    Type *I64Ty = Type::getInt64Ty(F.getContext());
+    Value *AsInt = PB.CreatePtrToInt(RawV, I64Ty);
+    Value *Tagged = PB.CreateOr(AsInt, ConstantInt::get(I64Ty, 1));
+    return cast<Instruction>(PB.CreateIntToPtr(
+        Tagged, PointerType::get(F.getContext(), 1), "helix.rawpin"));
+  };
   DenseMap<CallBase *, SmallVector<Instruction *, 2>> RawArgPins;
+  DenseMap<CallBase *, SmallPtrSet<Value *, 4>> PinnedRawVals;
   {
+    DenseMap<Instruction *, Value *> PinOrigRawArg;
     Constant *NoObject =
         ConstantPointerNull::get(PointerType::get(F.getContext(), 1));
     // The managed object that a raw (addrspace 0) pointer points into, or
@@ -1696,8 +1859,10 @@ static void runOnFunction(Function &F, Module &M,
     SmallVector<Instruction *, 8> Mirrors;
     unsigned Budget = 0;
     std::function<Value *(Value *)> objectOf = [&](Value *V) -> Value * {
-      if (auto It = ObjectOf.find(V); It != ObjectOf.end()) return It->second;
-      if (Budget == 0) return nullptr;
+      if (auto It = ObjectOf.find(V); It != ObjectOf.end())
+        return It->second;
+      if (Budget == 0)
+        return nullptr;
       --Budget;
       Value *Obj = NoObject;
       if (auto *ASC = dyn_cast<AddrSpaceCastInst>(V)) {
@@ -1740,7 +1905,8 @@ static void runOnFunction(Function &F, Module &M,
         Obj = Mirror;
         for (unsigned i = 0, n = PN->getNumIncomingValues(); i != n; ++i) {
           Value *Inc = objectOf(PN->getIncomingValue(i));
-          if (!Inc) Obj = nullptr;
+          if (!Inc)
+            Obj = nullptr;
           Mirror->addIncoming(Inc ? Inc : NoObject, PN->getIncomingBlock(i));
         }
       }
@@ -1754,32 +1920,53 @@ static void runOnFunction(Function &F, Module &M,
 
     for (CallBase *CB : Safepoints) {
       SmallPtrSet<Value *, 4> Pinned;
+      auto &PinnedRaws = PinnedRawVals[CB];
       for (Value *A : CB->args()) {
-        if (!isa<Instruction>(A) || !A->getType()->isPointerTy() ||
-            A->getType()->getPointerAddressSpace() != 0) {
+        if ((!isa<Instruction>(A) && !isa<Argument>(A)) ||
+            !A->getType()->isPointerTy() ||
+            A->getType()->getPointerAddressSpace() != 0 ||
+            isKnownOffHeapRawPtr(A)) {
           continue;
         }
         Budget = 64;
         Value *Obj = objectOf(A);
         if (!Obj) {
-          // Too large a web of PHI nodes to follow. Forget what was learned
-          // on the way, part of which is incomplete.
+          // Too large a web of PHI nodes to follow. Forget what was
+          // learned on the way, part of which is incomplete, and fall
+          // back to a direct
+          // `(raw | 1)` self-pin below.
           Stats.RawArgPinsSkipped++;
           ObjectOf.clear();
-          continue;
+          Obj = NoObject;
         }
-        if (isa<Constant>(Obj) || !Pinned.insert(Obj).second) continue;
-        IRBuilder<> PB(CB);
-        auto *Pin = cast<Instruction>(PB.CreateConstGEP1_64(
-            Type::getInt8Ty(F.getContext()), Obj, 1, "helix.pin"));
-        RawArgPins[CB].push_back(Pin);
-        Stats.RawArgPins++;
+        if (!isa<Constant>(Obj)) {
+          auto *ObjI = dyn_cast<Instruction>(Obj);
+          bool ObjDom = !ObjI || (DT.isReachableFromEntry(ObjI->getParent()) &&
+                                  DT.dominates(ObjI, CB));
+          if (ObjDom) {
+            PinnedRaws.insert(A);
+            if (Pinned.insert(Obj).second) {
+              IRBuilder<> PB(CB);
+              auto *Pin = cast<Instruction>(PB.CreateConstGEP1_64(
+                  Type::getInt8Ty(F.getContext()), Obj, 1, "helix.pin"));
+              RawArgPins[CB].push_back(Pin);
+              PinOrigRawArg[Pin] = A;
+              Stats.RawArgPins++;
+            }
+            continue;
+          }
+        }
+        if (PinnedRaws.insert(A).second) {
+          RawArgPins[CB].push_back(createRawSelfPin(A, CB));
+          Stats.RawArgPins++;
+        }
       }
     }
 
     // Keep the mirrors that a pin reads, directly or through other mirrors,
     // and drop the rest. Then fold those that mirror nothing but pointers
-    // without a managed origin, and the pins left with no object.
+    // without a managed origin, replacing any collapsed GEP pin with a direct
+    // `(raw | 1)` self-pin so opaque raw-pointer PHIs stay pinned.
     SmallPtrSet<Instruction *, 8> MirrorSet(Mirrors.begin(), Mirrors.end());
     SmallPtrSet<Instruction *, 8> Needed;
     SmallVector<Instruction *, 8> Worklist;
@@ -1790,7 +1977,10 @@ static void runOnFunction(Function &F, Module &M,
       }
     };
     for (auto &Entry : RawArgPins) {
-      for (Instruction *Pin : Entry.second) need(Pin->getOperand(0));
+      for (Instruction *Pin : Entry.second) {
+        if (isa<GetElementPtrInst>(Pin))
+          need(Pin->getOperand(0));
+      }
     }
     while (!Worklist.empty()) {
       for (Value *Op : Worklist.pop_back_val()->operands()) need(Op);
@@ -1821,12 +2011,22 @@ static void runOnFunction(Function &F, Module &M,
       }
     }
     for (auto &Entry : RawArgPins) {
+      CallBase *CB = Entry.first;
+      SmallVector<Instruction *, 2> FallbackPins;
       erase_if(Entry.second, [&](Instruction *Pin) {
-        if (Pin->getOperand(0) != NoObject) return false;
+        if (!isa<GetElementPtrInst>(Pin) || Pin->getOperand(0) != NoObject) {
+          return false;
+        }
+        if (Value *OrigA = PinOrigRawArg.lookup(Pin)) {
+          FallbackPins.push_back(createRawSelfPin(OrigA, CB));
+        } else {
+          Stats.RawArgPins--;
+        }
         Pin->eraseFromParent();
-        Stats.RawArgPins--;
         return true;
       });
+      for (Instruction *FP : FallbackPins)
+        Entry.second.push_back(FP);
     }
     // What is left are objects: bases of their own, and values that other
     // safepoints on the way to the call have to relocate like any other.
@@ -1836,7 +2036,10 @@ static void runOnFunction(Function &F, Module &M,
       addCand(M);
     }
     for (auto &Entry : RawArgPins) {
-      for (Instruction *Pin : Entry.second) addCand(Pin->getOperand(0));
+      for (Instruction *Pin : Entry.second) {
+        if (isa<GetElementPtrInst>(Pin))
+          addCand(Pin->getOperand(0));
+      }
     }
   }
 
@@ -2002,6 +2205,134 @@ static void runOnFunction(Function &F, Module &M,
         }
       }
       Touched.clear();
+    }
+
+    // Pin non-off-heap `addrspace(0)` raw pointers (e.g. `Boxes.boxToPtr`'s
+    // `rawptr` parameter, `Array.atRaw` / `ObjectArray.atRawUnsafe` results, or
+    // `BasicMonitor` `$this` pointers) that remain live across safepoints after
+    // `rematDerivedRawPtrs` has rematerialized inline `addrspacecast` chains.
+    SmallVector<Value *, 16> RawCandidates;
+    auto addRawCand = [&](Value *V) {
+      if (!V || !V->getType()->isPointerTy() ||
+          V->getType()->getPointerAddressSpace() != 0 ||
+          isKnownOffHeapRawPtr(V)) {
+        return;
+      }
+      RawCandidates.push_back(V);
+    };
+    for (Argument &Arg : F.args())
+      addRawCand(&Arg);
+    for (BasicBlock *BB : Blocks) {
+      for (Instruction &I : *BB)
+        addRawCand(&I);
+    }
+
+    if (!RawCandidates.empty()) {
+      std::fill(LiveInOf.begin(), LiveInOf.end(), None);
+      std::fill(LiveOutOf.begin(), LiveOutOf.end(), None);
+      std::fill(NormalEdgeOf.begin(), NormalEdgeOf.end(), None);
+      std::fill(UnwindEdgeOf.begin(), UnwindEdgeOf.end(), None);
+      std::fill(LastUseOf.begin(), LastUseOf.end(), None);
+      std::fill(TouchedBy.begin(), TouchedBy.end(), None);
+      std::fill(LastUse.begin(), LastUse.end(), nullptr);
+
+      for (unsigned RIdx = 0, REnd = RawCandidates.size(); RIdx < REnd;
+           ++RIdx) {
+        Value *V = RawCandidates[RIdx];
+        auto *Def = dyn_cast<Instruction>(V);
+        unsigned DefNo = None;
+        if (Def) {
+          auto DefIt = BlockNo.find(Def->getParent());
+          if (DefIt == BlockNo.end())
+            continue;
+          DefNo = DefIt->second;
+        }
+        auto touch = [&](unsigned No) {
+          if (TouchedBy[No] == RIdx)
+            return;
+          TouchedBy[No] = RIdx;
+          Touched.push_back(No);
+        };
+        auto liveIn = [&](unsigned No) {
+          if (No == DefNo || LiveInOf[No] == RIdx)
+            return;
+          LiveInOf[No] = RIdx;
+          touch(No);
+          Work.push_back(No);
+        };
+        auto liveOnEdge = [&](BasicBlock *Pred, BasicBlock *Succ) {
+          auto PredIt = BlockNo.find(Pred);
+          if (PredIt == BlockNo.end())
+            return;
+          unsigned No = PredIt->second;
+          LiveOutOf[No] = RIdx;
+          if (auto *II = dyn_cast<InvokeInst>(Pred->getTerminator())) {
+            if (II->getNormalDest() == Succ)
+              NormalEdgeOf[No] = RIdx;
+            if (II->getUnwindDest() == Succ)
+              UnwindEdgeOf[No] = RIdx;
+          }
+          touch(No);
+          liveIn(No);
+        };
+
+        for (Use &U : V->uses()) {
+          auto *UI = dyn_cast<Instruction>(U.getUser());
+          if (!UI)
+            continue;
+          auto UseIt = BlockNo.find(UI->getParent());
+          if (UseIt == BlockNo.end() || UI->getFunction() != &F)
+            continue;
+          if (auto *PN = dyn_cast<PHINode>(UI)) {
+            liveOnEdge(PN->getIncomingBlock(U), PN->getParent());
+            continue;
+          }
+          unsigned No = UseIt->second;
+          if (LastUseOf[No] != RIdx || LastUse[No]->comesBefore(UI)) {
+            LastUseOf[No] = RIdx;
+            LastUse[No] = UI;
+          }
+          touch(No);
+          liveIn(No);
+        }
+        while (!Work.empty()) {
+          BasicBlock *BB = Blocks[Work.pop_back_val()];
+          for (BasicBlock *Pred : predecessors(BB))
+            liveOnEdge(Pred, BB);
+        }
+
+        for (unsigned No : Touched) {
+          auto [First, Last] = BlockSPs[No];
+          if (First == Last)
+            continue;
+          const bool LiveIn = LiveInOf[No] == RIdx;
+          const bool LiveOut = LiveOutOf[No] == RIdx;
+          Instruction *Tail = LastUseOf[No] == RIdx ? LastUse[No] : nullptr;
+          for (unsigned SP = First; SP != Last; ++SP) {
+            CallBase *CB = SPInfos[SP].CB;
+            if (CB == V)
+              continue;
+            if (!LiveIn && !(No == DefNo && Def &&
+                             (isa<PHINode>(Def) || Def->comesBefore(CB)))) {
+              continue;
+            }
+            bool Normal, Unwind = false;
+            if (isa<InvokeInst>(CB)) {
+              Normal = NormalEdgeOf[No] == RIdx;
+              Unwind = UnwindEdgeOf[No] == RIdx;
+            } else {
+              Normal = LiveOut || (Tail && CB->comesBefore(Tail));
+            }
+            if ((!Normal && !Unwind) || !dominatesSP(V, CB))
+              continue;
+            if (PinnedRawVals[CB].insert(V).second) {
+              RawArgPins[CB].push_back(createRawSelfPin(V, CB));
+              Stats.LiveRawPins++;
+            }
+          }
+        }
+        Touched.clear();
+      }
     }
   }
 
@@ -2881,6 +3212,9 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
     HelixStatepointStats Stats;
     unsigned VarArgThunkCounter = 0;
+    for (Function &F : M) {
+      promoteGCAllocas(F, Stats);
+    }
     lowerLateCompressedRefs(M, Stats);
     Stats.PollsInlined = inlinePolls(M);
     for (Function &F : M) {
@@ -2903,8 +3237,12 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " dead_relocs_pruned=" << Stats.DeadRelocsPruned
              << " non_dom_live=" << Stats.NonDomLiveFiltered
              << " non_dom_base=" << Stats.NonDomBaseFallback
+             << " allocas_promoted=" << Stats.AllocasPromoted
+             << " unpromotable_gc_alloca_cleared="
+             << Stats.FunctionsClearedUnpromotableAlloca
              << " raw_arg_pins=" << Stats.RawArgPins
              << " raw_arg_pins_skipped=" << Stats.RawArgPinsSkipped
+             << " live_raw_pins=" << Stats.LiveRawPins
              << " late_decodes=" << Stats.LateDecodes
              << " late_encodes=" << Stats.LateEncodes
              << " late_decodes_repaired=" << Stats.LateDecodesRepaired
@@ -2916,8 +3254,9 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " loop_polls_dropped=" << gLoopPollsDropped.load()
              << " loop_raw_addresses=" << gLoopRawAddresses.load() << "\n";
     }
-    return (Stats.StatepointsEmitted > 0 || Stats.LateHelpersInlined > 0 ||
-            Stats.PollsInlined > 0 ||
+    return (Stats.StatepointsEmitted > 0 || Stats.AllocasPromoted > 0 ||
+            Stats.FunctionsClearedUnpromotableAlloca > 0 ||
+            Stats.LateHelpersInlined > 0 || Stats.PollsInlined > 0 ||
             Stats.LateDecodesRepaired > 0 || Stats.LateEncodesRepaired > 0)
                ? PreservedAnalyses::none()
                : PreservedAnalyses::all();

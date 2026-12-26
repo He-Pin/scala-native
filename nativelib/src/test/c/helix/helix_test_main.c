@@ -208,6 +208,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_stack_root_frame_relocation_and_unwind},
     {"statepoint", "test_vt_stack_roots_swap_and_watermark_disarm",
      test_vt_stack_roots_swap_and_watermark_disarm},
+    {"statepoint", "test_unmanaged_yield_preserves_anchor_and_state",
+     test_unmanaged_yield_preserves_anchor_and_state},
 #endif
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
     {"statepoint", "test_precise_stack_boxed_ptr_pins_target",

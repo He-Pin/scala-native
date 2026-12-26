@@ -1269,9 +1269,10 @@ static inline const HelixStackMapEntry *helixAnchorRecordAt(uintptr_t slot) {
 NO_SANITIZE static uintptr_t helixResolveManagedAnchor(MutatorThread *thread,
                                                        uintptr_t lo,
                                                        uintptr_t hi) {
+    uintptr_t hard = thread->managedEntrySlot;
     uintptr_t soft = atomic_load_explicit(&thread->unmanagedEntrySlot,
                                           memory_order_acquire);
-    if (soft != 0) {
+    if (soft != 0 && hard == 0) {
         // Managed code switched the thread to Unmanaged around a blocking
         // call and the thread keeps running. The frame above `soft` can be
         // between that switch and the call, reloading references into
@@ -1297,7 +1298,6 @@ NO_SANITIZE static uintptr_t helixResolveManagedAnchor(MutatorThread *thread,
                                   memory_order_relaxed);
         return callerSlot;
     }
-    uintptr_t hard = thread->managedEntrySlot;
     if (hard == 0 || !helixAnchorSlotInRange(hard, lo, hi) ||
         *(uintptr_t *)hard != thread->managedEntryRet ||
         helixAnchorRecordAt(hard) == NULL) {

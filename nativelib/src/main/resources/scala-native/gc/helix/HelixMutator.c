@@ -77,8 +77,7 @@ void scalanative_helix_push_stack_roots(HelixStackRootFrame *frame,
     // Prune any stale frames left behind by exception unwinding, longjmp, or
     // re-push of the same loop-scoped slot (downward-growing stacks).
     HelixStackRootFrame *prev = self->stackRootFrames;
-    bool frameInSeg =
-        HelixMutator_InActiveStackSegment(self, (uintptr_t)frame);
+    bool frameInSeg = HelixMutator_InActiveStackSegment(self, (uintptr_t)frame);
     while (prev != NULL &&
            (prev == frame ||
             (frameInSeg &&
@@ -482,15 +481,14 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
                           memory_order_relaxed);
     atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_relaxed);
 #if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
-        atomic_store_explicit(&self->wmExactFp, 0, memory_order_relaxed);
-        for (int _ti = 0; _ti < HELIX_WM_MAX_TIERS; _ti++) {
-            atomic_store_explicit(&self->wmTierFloor[_ti], 0,
-                                  memory_order_relaxed);
-            self->wmTierSpanEnd[_ti] = 0;
-            self->wmTierFrames[_ti] = 0;
-        }
-        self->wmShallowTrapSp = 0;
-        self->wmCleanEpoch = 0;
+    atomic_store_explicit(&self->wmExactFp, 0, memory_order_relaxed);
+    for (int _ti = 0; _ti < HELIX_WM_MAX_TIERS; _ti++) {
+        atomic_store_explicit(&self->wmTierFloor[_ti], 0, memory_order_relaxed);
+        self->wmTierSpanEnd[_ti] = 0;
+        self->wmTierFrames[_ti] = 0;
+    }
+    self->wmShallowTrapSp = 0;
+    self->wmCleanEpoch = 0;
 #endif
     atomic_store_explicit(&self->isWaiting, false, memory_order_relaxed);
     atomic_store_explicit(&self->inHost, false, memory_order_relaxed);
@@ -514,7 +512,7 @@ bool HelixMutatorThread_Init(word_t **stackBottom) {
     return true;
 }
 
-void HelixMutatorThread_Admit(MutatorThread *self) {
+static void helixMutatorThreadAdmitImpl(MutatorThread *self) {
     if (self == NULL)
         return;
     bool inHost = atomic_load_explicit(&self->inHost, memory_order_acquire);
@@ -637,6 +635,15 @@ void HelixMutatorThread_Admit(MutatorThread *self) {
 #endif
 }
 
+void HelixMutatorThread_Admit(MutatorThread *self) {
+    if (self == NULL)
+        return;
+    helixMutatorThreadAdmitImpl(self);
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+    atomic_store_explicit(&self->unmanagedEntrySlot, 0, memory_order_release);
+#endif
+}
+
 #ifndef SCALANATIVE_MULTITHREADING_ENABLED
 bool HelixMutatorThread_Rebind(word_t **stackBottom, ThreadInfo *info) {
     MutatorThread *self = currentMutatorThread;
@@ -717,6 +724,10 @@ NOINLINE void HelixMutatorThread_SwitchState(MutatorThread *self,
             HelixSynchronizer_NotifyMutatorSafepoint();
         }
     } else {
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+        atomic_store_explicit(&self->unmanagedEntrySlot, 0,
+                              memory_order_release);
+#endif
 #if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
         atomic_store_explicit(&self->wmExactFp, 0, memory_order_relaxed);
 #endif
@@ -920,7 +931,6 @@ bool scalanative_externalGC_restoreContext(void *context) {
     currentMutatorThread = (MutatorThread *)context;
     return context != NULL;
 }
-
 
 #if defined(SCALANATIVE_HELIX_POST_OPT_SP) || defined(SCALANATIVE_PRECISE_STACK)
 void HelixMutator_SetCurrentException(void *obj, void *wrapper) {

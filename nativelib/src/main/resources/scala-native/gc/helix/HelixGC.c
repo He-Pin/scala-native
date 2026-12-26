@@ -508,7 +508,7 @@ scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState state) {
         // slot no longer marks a parked frame.
         if (cur != NULL)
             atomic_store_explicit(&cur->unmanagedEntrySlot, 0,
-                                  memory_order_relaxed);
+                                  memory_order_release);
 #endif
         return;
     }
@@ -521,7 +521,7 @@ scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState state) {
     // stays the boundary of the managed frame for as long as the thread is
     // Unmanaged. It is published before the state change below.
     atomic_store_explicit(&self->unmanagedEntrySlot, HELIX_MANAGED_RET_SLOT(),
-                          memory_order_relaxed);
+                          memory_order_release);
 #endif
     RegistersCapture(self->registersBuffer);
     HelixMutatorThread_EnterUnmanaged(self);
@@ -531,7 +531,13 @@ void scalanative_GC_yield(void) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (atomic_load_explicit(&HelixSynchronizer_stopThreads,
                              memory_order_relaxed)) {
-        HELIX_MANAGED_ENTRY(currentMutatorThread);
+        MutatorThread *self = currentMutatorThread;
+        if (self == NULL ||
+            atomic_load_explicit(&self->state, memory_order_relaxed) !=
+                GC_MutatorThreadState_Managed) {
+            return;
+        }
+        HELIX_MANAGED_ENTRY(self);
         Synchronizer_yield();
     }
 #endif

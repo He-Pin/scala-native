@@ -1964,3 +1964,54 @@ NOINLINE void test_precise_stack_boxed_ptr_pins_target(void) {
     printf("PASS\n");
 }
 #endif
+
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED)
+NOINLINE void test_unmanaged_yield_preserves_anchor_and_state(void) {
+    printf("[Regression] Unmanaged yieldpoint preserves anchor & state... ");
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    assert(atomic_load_explicit(&self->state, memory_order_acquire) ==
+           GC_MutatorThreadState_Managed);
+
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    assert(atomic_load_explicit(&self->state, memory_order_acquire) ==
+           GC_MutatorThreadState_Unmanaged);
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+    uintptr_t softBefore =
+        atomic_load_explicit(&self->unmanagedEntrySlot, memory_order_acquire);
+    assert(softBefore != 0);
+#endif
+    assert(self->managedEntrySlot == 0);
+
+    // Simulate post-@blocking poll executing while a STW stop request is
+    // raised before the thread switches back to Managed: scalanative_GC_yield
+    // must be a no-op while Unmanaged rather than entering Synchronizer_yield
+    // or flipping state / managedEntrySlot.
+    bool prevStop = (bool)atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                               memory_order_acquire);
+    atomic_store_explicit(&HelixSynchronizer_stopThreads, 1,
+                          memory_order_release);
+    scalanative_GC_yield();
+    atomic_store_explicit(&HelixSynchronizer_stopThreads, prevStop ? 1 : 0,
+                          memory_order_release);
+
+    assert(atomic_load_explicit(&self->state, memory_order_acquire) ==
+           GC_MutatorThreadState_Unmanaged);
+    assert(self->managedEntrySlot == 0);
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+    assert(atomic_load_explicit(&self->unmanagedEntrySlot,
+                                memory_order_acquire) == softBefore);
+#endif
+
+    // Re-admitting directly via HelixMutatorThread_Admit (as externalThreads /
+    // Synchronizer_yield do) must transition to Managed and clear soft anchor.
+    HelixMutatorThread_Admit(self);
+    assert(atomic_load_explicit(&self->state, memory_order_acquire) ==
+           GC_MutatorThreadState_Managed);
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+    assert(atomic_load_explicit(&self->unmanagedEntrySlot,
+                                memory_order_acquire) == 0);
+#endif
+    printf("PASS\n");
+}
+#endif
