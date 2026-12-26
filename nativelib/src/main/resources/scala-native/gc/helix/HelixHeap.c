@@ -1463,6 +1463,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     helix_cond_init(&heap->weakRefWakeCond);
     atomic_init(&heap->weakRefWakeShutdown, false);
     atomic_init(&heap->weakRefWakeUsers, HELIX_WEAK_WAKE_READY_BIT);
+    atomic_init(&heap->oomHprofDumpTaken, false);
 
     HelixWorkQueue_Init(&heap->youngWorkQueue);
     HelixWorkQueue_Init(&heap->oldMarkQueue);
@@ -1808,6 +1809,8 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     atomic_store_explicit(&heap->satbRaggedPreDrainsSaved, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->satbRaggedMutatorFlushes, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->oomHprofDumpTaken, false,
                           memory_order_relaxed);
     free(heap->specialObjects);
     heap->specialObjects = NULL;
@@ -2159,6 +2162,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->weakRefWakeEpoch, 1ULL, memory_order_relaxed);
     atomic_store_explicit(&heap->weakRefWakeUsers, HELIX_WEAK_WAKE_READY_BIT,
                           memory_order_release);
+    atomic_store_explicit(&heap->oomHprofDumpTaken, false,
+                          memory_order_relaxed);
 
     helix_mutex_init(&heap->bgLock);
     helix_cond_init(&heap->bgWakeCond);

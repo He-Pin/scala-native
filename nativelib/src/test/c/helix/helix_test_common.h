@@ -99,6 +99,7 @@
 #undef semaphore_t
 #endif
 #include "gc/helix/HelixCollector.h"
+#include "gc/helix/HelixHeapDump.h"
 #include "gc/helix/HelixAssist.h"
 #include "gc/helix/HelixCollectorInternal.h"
 
@@ -408,5 +409,6 @@ void test_wave_k1b_idle_weak_ref_async_wakeup(void);
 void test_wave_k2_streaming_reclaim_and_ondemand_steal(void);
 void test_wave_k3_ragged_satb_soft_handshake(void);
 void test_wave_k4_prefetch_pause_info_and_unified_yield(void);
+void test_wave_d2_hprof_dump_and_pin_forensics(void);
 
 #endif // HELIX_TEST_COMMON_H

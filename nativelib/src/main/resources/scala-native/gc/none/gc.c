@@ -277,6 +277,12 @@ bool scalanative_GC_get_pause_info(size_t recentIndex, uint64_t *outFields,
     return false;
 }
 
+bool scalanative_GC_dump_heap_hprof(const char *path, uint32_t flags) {
+    (void)path;
+    (void)flags;
+    return false;
+}
+
 #ifdef _WIN32
 HANDLE scalanative_GC_CreateThread(LPSECURITY_ATTRIBUTES threadAttributes,
                                    SIZE_T stackSize, ThreadStartRoutine routine,

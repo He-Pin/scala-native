@@ -105,6 +105,44 @@ object GC {
       fieldCount: CSize
   ): CBool = extern
 
+  /** Bitmask flags for [[dumpHeapHprof]] (kept in sync with `GC_HPROF_FLAG_*`
+   *  in `ScalaNativeGC.h`).
+   */
+  object HprofFlags {
+
+    /** Emit primitive arrays with `numElements = 0` for tiny topology-only
+     *  snapshots.
+     */
+    final val OmitPrimitives: CInt = 1
+
+    /** Preserve exact primitive array element counts and shallow/retained sizes
+     *  while zero-filling payload bytes (zero PII, highly compressible).
+     */
+    final val RedactPrimitives: CInt = 2
+
+    /** Run a Full STW collection before taking the heap snapshot so dead
+     *  objects are excluded.
+     */
+    final val LiveOnly: CInt = 4
+
+    /** Emit Helix pin forensics roots (`ROOT_JNI_LOCAL` with
+     *  `HELIX_HPROF_THREAD_SERIAL_PERM_PIN` /
+     *  `HELIX_HPROF_THREAD_SERIAL_CYCLE_PIN` and `frameNumber = regionId`) so
+     *  Eclipse MAT and `scripts/inspect-helix-hprof.py` can attribute retained
+     *  memory to pinned regions.
+     */
+    final val PinRoots: CInt = 8
+  }
+
+  /** Streams a standard HPROF 1.0.2 binary heap snapshot to `path` without
+   *  GC-heap allocations (single STW pause by default; when
+   *  [[HprofFlags.LiveOnly]] is set, runs a Full STW GC prior to the snapshot
+   *  pause). Supported by Helix GC on MMU platforms; returns `false` on
+   *  unsupported collectors or NO_MMU builds.
+   */
+  @name("scalanative_GC_dump_heap_hprof")
+  def dumpHeapHprof(path: CString, flags: CInt): CBool = extern
+
   /** Handle of the calling thread for [[getThreadAllocatedBytes]]. */
   @name("scalanative_GC_get_current_thread_handle")
   def getCurrentThreadHandle(): RawPtr = extern

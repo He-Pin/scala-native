@@ -5,6 +5,7 @@
 #include "HelixAssist.h"
 #include "HelixBarrier.h"
 #include "HelixCollector.h"
+#include "HelixHeapDump.h"
 #include "HelixObject.h"
 #include "HelixSynchronizer.h"
 #include "shared/GCConfig.h"
@@ -1025,6 +1026,7 @@ static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap) {
 }
 
 __attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap) {
+    HelixHeapDump_MaybeDumpOnOom(heap);
     if (!HelixHeap_BeginEmergencyAllocation(heap)) {
         scalanative_throwOutOfMemoryErrorFallback();
     }
