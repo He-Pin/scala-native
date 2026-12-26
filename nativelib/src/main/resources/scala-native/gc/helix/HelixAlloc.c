@@ -1598,6 +1598,11 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         tlab->regionId = UINT32_MAX;
     }
 
+    // Wave K3: Zero-fast-path-cost ragged SATB soft-handshake poll on TLAB
+    // refill slow path (~once per 32 KiB allocation). Active Managed mutators
+    // drain their local SATB buffer without global STW / mprotect traps.
+    HelixBarrier_PollSatbHandshake(heap, self);
+
     size_t baseRefill = heap->tlabRefillSize;
     bool tlabValid = (tlab != NULL && tlab->regionId != UINT32_MAX &&
                       atomic_load_explicit(

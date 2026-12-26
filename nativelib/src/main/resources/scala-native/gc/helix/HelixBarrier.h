@@ -15,6 +15,40 @@ void HelixBarrier_FlushMutatorSatb(HelixHeap *heap, MutatorThread *mutator);
 // Flush all mutators' local SATB buffers (called during STW final mark).
 void HelixBarrier_FlushAllMutatorSatb(HelixHeap *heap);
 
+// Wraparound-safe modular epoch comparison (`ack >= target` mod 2^32).
+static inline bool HelixBarrier_EpochReached(uint32_t ack, uint32_t target) {
+    return (uint32_t)(ack - target) < 0x80000000U;
+}
+
+// Cold slow path for ragged-safepoint SATB soft handshake self-flush.
+void HelixBarrier_FlushSatbHandshakeSlow(HelixHeap *heap, MutatorThread *self,
+                                         uint32_t reqEpoch);
+
+// Zero-fast-path-cost poll invoked on mutator slow paths (TLAB refill, SATB
+// enqueue, non-trap yield) to self-flush `self->satb` without global STW /
+// mprotect TLB shootdowns. Strictly gated on `Managed` state so an already-
+// `Unmanaged` thread can never touch `self->satb` concurrently with STW
+// `HelixBarrier_FlushAllMutatorSatb`.
+static inline void HelixBarrier_PollSatbHandshake(HelixHeap *heap,
+                                                  MutatorThread *self) {
+    if (UNLIKELY(self == NULL || heap == NULL || !heap->initialized)) {
+        return;
+    }
+    if (UNLIKELY(atomic_load_explicit(&self->state, memory_order_relaxed) !=
+                 GC_MutatorThreadState_Managed)) {
+        return;
+    }
+    uint32_t req =
+        atomic_load_explicit(&heap->satbHandshakeEpoch, memory_order_relaxed);
+    uint32_t ack =
+        atomic_load_explicit(&self->satbAckEpoch, memory_order_relaxed);
+    if (UNLIKELY(!HelixBarrier_EpochReached(ack, req))) {
+        req = atomic_load_explicit(&heap->satbHandshakeEpoch,
+                                   memory_order_acquire);
+        HelixBarrier_FlushSatbHandshakeSlow(heap, self, req);
+    }
+}
+
 // Drain a mutator's cold-tail Old Phase 4 LVB copy batch buffer into global
 // `heap->oldLvbCopyQueue`.
 void HelixBarrier_FlushMutatorOldLvb(HelixHeap *heap, MutatorThread *mutator);

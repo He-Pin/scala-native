@@ -4237,3 +4237,209 @@ NOINLINE void test_wave_k2_streaming_reclaim_and_ondemand_steal(void) {
                                     memory_order_acquire) -
                                 stealsBefore));
 }
+
+// =============================================================================
+// Test 79: Wave K3 — FUGC Deterministic Ragged-Safepoint SATB Soft Handshake
+// =============================================================================
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct {
+    atomic_bool stop;
+    atomic_uint_fast64_t ops;
+    _Atomic(uintptr_t) *rootSlot;
+    uint32_t tid;
+} K3SatbMutatorCtx;
+
+static void *k3SatbMutatorEntry(void *arg) {
+    K3SatbMutatorCtx *ctx = (K3SatbMutatorCtx *)arg;
+    word_t *stackMarker = NULL;
+    assert(HelixMutatorThread_Init(&stackMarker));
+    uint64_t iter = 0ULL;
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+        TestNode *n =
+            allocNode(7900000ULL + (uint64_t)ctx->tid * 1000000ULL + iter);
+        // Exercise SATB slow path whenever Old marking is active + TLAB refill
+        // slow path every ~32 KiB on this thread's private Old anchor.
+        uintptr_t rawAnchor =
+            atomic_load_explicit(ctx->rootSlot, memory_order_acquire);
+        if (rawAnchor != 0U) {
+            TestNode *anchor =
+                (TestNode *)scalanative_GC_helix_load_barrier_wide(
+                    (void *)rawAnchor, (void *)ctx->rootSlot);
+            scalanative_GC_helix_satb_barrier(&anchor->next);
+            helixStoreRef(&anchor->next, n);
+            scalanative_GC_helix_card_fast(&anchor->next);
+        }
+        if ((iter & 63ULL) == 63ULL) {
+            // Exercise `@blocking` Unmanaged pre-flush + lock-free Admit.
+            scalanative_GC_set_mutator_thread_state(
+                GC_MutatorThreadState_Unmanaged);
+            Helix_MicroYield();
+            scalanative_GC_set_mutator_thread_state(
+                GC_MutatorThreadState_Managed);
+        }
+        iter++;
+    }
+    atomic_store_explicit(&ctx->ops, iter, memory_order_release);
+    HelixMutatorThread_Delete(currentMutatorThread);
+    return NULL;
+}
+#endif
+
+NOINLINE void test_wave_k3_ragged_satb_soft_handshake(void) {
+    printf("[Test 79] Wave K3 FUGC Ragged-Safepoint SATB Soft Handshake...\n");
+
+    // 1. Modular wraparound epoch predicate sanity.
+    assert(HelixBarrier_EpochReached(0U, 0U));
+    assert(HelixBarrier_EpochReached(1U, 0U));
+    assert(!HelixBarrier_EpochReached(0U, 1U));
+    assert(HelixBarrier_EpochReached(0U, 0xFFFFFFFFU));
+    assert(!HelixBarrier_EpochReached(0xFFFFFFFFU, 0U));
+    assert(HelixBarrier_EpochReached(5U, 0xFFFFFFFEU));
+
+    HelixVerify_SetEnabled(&helixHeap, true);
+    HelixVerify_SetCheckmark(&helixHeap, true);
+
+    // Build per-thread Old-gen anchors & payload node so SATB barriers observe
+    // real pre-TAMS Old pointers without cross-mutator field races.
+    static _Atomic(uintptr_t) k3Roots[3];
+    for (int i = 0; i < 3; i++) {
+        atomic_store(&k3Roots[i], 0);
+    }
+    scalanative_GC_add_roots(&k3Roots[0], &k3Roots[3]);
+
+    TestNode *anchor0 = allocNode(790001ULL);
+    TestNode *anchor1 = allocNode(790002ULL);
+    TestNode *target = allocNode(790003ULL);
+    helixStoreRef(&anchor0->next, target);
+    helixStoreRef(&anchor1->next, target);
+    atomic_store(&k3Roots[0], (uintptr_t)anchor0);
+    atomic_store(&k3Roots[1], (uintptr_t)anchor1);
+    atomic_store(&k3Roots[2], (uintptr_t)target);
+    for (int i = 0; i < 3; i++) {
+        // Retire TLAB & allocate into a fresh Young region so Young CSet is
+        // non-empty and `anchor0`/`anchor1`/`target` actually promote to OLD.
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        (void)allocNode(790100ULL + (uint64_t)i);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    anchor0 = (TestNode *)atomic_load(&k3Roots[0]);
+    anchor1 = (TestNode *)atomic_load(&k3Roots[1]);
+    target = (TestNode *)atomic_load(&k3Roots[2]);
+    assert(
+        atomic_load_explicit(
+            &helixHeap
+                 .regions[HelixHeap_RegionIndex(&helixHeap, (uintptr_t)anchor0)]
+                 .state,
+            memory_order_acquire) == HELIX_REGION_OLD);
+    assert(
+        atomic_load_explicit(
+            &helixHeap
+                 .regions[HelixHeap_RegionIndex(&helixHeap, (uintptr_t)target)]
+                 .state,
+            memory_order_acquire) == HELIX_REGION_OLD);
+
+    // 2. Direct unit check of `@blocking` EnterUnmanaged pre-flush invariant:
+    //    quiesce background GC while manipulating `satbQueue` directly.
+    quiesceBgGcBegin();
+    HelixWorkQueue_Clear(&helixHeap.satbQueue);
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    self->satb.items[0] = (void *)target;
+    self->satb.count = 1U;
+    atomic_store_explicit(&self->satbHasPending, 1U, memory_order_seq_cst);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+    assert(self->satb.count == 0U);
+    assert(atomic_load_explicit(&self->satbHasPending, memory_order_acquire) ==
+           0U);
+    assert(!HelixWorkQueue_IsEmpty(&helixHeap.satbQueue));
+    HelixWorkQueue_Clear(&helixHeap.satbQueue);
+
+    // 3. Direct unit check of TLAB refill slow-path self-flush when
+    //    `satbHandshakeEpoch` advances without any STW.
+    uint64_t flushesBeforeUnit = atomic_load_explicit(
+        &helixHeap.satbRaggedMutatorFlushes, memory_order_acquire);
+    self->satb.items[0] = (void *)target;
+    self->satb.count = 1U;
+    atomic_store_explicit(&self->satbHasPending, 1U, memory_order_seq_cst);
+    uint32_t nextEp = atomic_fetch_add_explicit(&helixHeap.satbHandshakeEpoch,
+                                                1U, memory_order_seq_cst) +
+                      1U;
+    // Force a TLAB refill slow path by retiring the current TLAB first.
+    HelixMutatorThread_RetireBuffers(self);
+    (void)allocNode(790004ULL);
+    assert(self->satb.count == 0U);
+    assert(atomic_load_explicit(&self->satbHasPending, memory_order_acquire) ==
+           0U);
+    assert(HelixBarrier_EpochReached(
+        atomic_load_explicit(&self->satbAckEpoch, memory_order_acquire),
+        nextEp));
+    assert(atomic_load_explicit(&helixHeap.satbRaggedMutatorFlushes,
+                                memory_order_acquire) ==
+           flushesBeforeUnit + 1ULL);
+    HelixWorkQueue_Clear(&helixHeap.satbQueue);
+    quiesceBgGcEnd();
+
+    // 4. End-to-end Old GC ragged handshake with concurrent mutators (and Yuasa
+    //    Checkmark + HelixVerify active across every cycle).
+    uint64_t hsBefore = atomic_load_explicit(&helixHeap.satbRaggedHandshakes,
+                                             memory_order_acquire);
+    uint64_t savedBefore = atomic_load_explicit(
+        &helixHeap.satbRaggedPreDrainsSaved, memory_order_acquire);
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    K3SatbMutatorCtx mCtx[2];
+    pthread_t threads[2];
+    for (int i = 0; i < 2; i++) {
+        memset(&mCtx[i], 0, sizeof(mCtx[i]));
+        atomic_init(&mCtx[i].stop, false);
+        atomic_init(&mCtx[i].ops, 0ULL);
+        mCtx[i].rootSlot = &k3Roots[i];
+        mCtx[i].tid = (uint32_t)i;
+        assert(pthread_create(&threads[i], NULL, k3SatbMutatorEntry,
+                              &mCtx[i]) == 0);
+    }
+    for (int c = 0; c < 3; c++) {
+        for (int j = 0; j < 200; j++) {
+            (void)allocNode(791000ULL + (uint64_t)c * 1000ULL + (uint64_t)j);
+        }
+        HelixCollector_CollectOld(&helixHeap, true);
+    }
+    for (int i = 0; i < 2; i++) {
+        atomic_store_explicit(&mCtx[i].stop, true, memory_order_release);
+    }
+    for (int i = 0; i < 2; i++) {
+        assert(pthread_join(threads[i], NULL) == 0);
+    }
+#else
+    HelixCollector_CollectOld(&helixHeap, true);
+#endif
+
+    uint64_t hsAfter = atomic_load_explicit(&helixHeap.satbRaggedHandshakes,
+                                            memory_order_acquire);
+    uint64_t savedAfter = atomic_load_explicit(
+        &helixHeap.satbRaggedPreDrainsSaved, memory_order_acquire);
+    assert(hsAfter > hsBefore);
+    assert(savedAfter > savedBefore);
+
+    // Clean up and verify full conservation via Full STW.
+    for (int i = 0; i < 3; i++) {
+        atomic_store(&k3Roots[i], 0);
+    }
+    scalanative_GC_remove_roots(&k3Roots[0], &k3Roots[3]);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    HelixVerify_SetCheckmark(&helixHeap, false);
+    HelixVerify_SetEnabled(&helixHeap, false);
+
+    printf("  [Test 79] PASS (handshakes=%llu, preDrainsSaved=%llu, "
+           "mutatorFlushes=%llu, Unmanaged+TLAB+Checkmark+Verify OK)\n",
+           (unsigned long long)(hsAfter - hsBefore),
+           (unsigned long long)(savedAfter - savedBefore),
+           (unsigned long long)(atomic_load_explicit(
+                                    &helixHeap.satbRaggedMutatorFlushes,
+                                    memory_order_acquire) -
+                                flushesBeforeUnit));
+}

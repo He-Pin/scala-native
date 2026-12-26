@@ -99,6 +99,8 @@ void HelixMutatorThreads_AfterForkChild(void) {
     if (self != NULL) {
         self->next = NULL;
         self->satb.count = 0;
+        atomic_store_explicit(&self->satbHasPending, 0U, memory_order_relaxed);
+        atomic_store_explicit(&self->satbAckEpoch, 0U, memory_order_relaxed);
         self->oldLvbBuf.count = 0;
         self->specialSpareChunk = NULL;
         uint32_t savedSpecCount = self->specialBufCount;
@@ -406,6 +408,14 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
     atomic_store_explicit(&self->isWaiting, false, memory_order_relaxed);
     atomic_store_explicit(&self->inHost, false, memory_order_relaxed);
     atomic_store_explicit(&self->allocatedBytes, 0, memory_order_relaxed);
+    uint32_t initSatbEpoch =
+        helixHeap.initialized
+            ? atomic_load_explicit(&helixHeap.satbHandshakeEpoch,
+                                   memory_order_relaxed)
+            : 0U;
+    atomic_store_explicit(&self->satbAckEpoch, initSatbEpoch,
+                          memory_order_relaxed);
+    atomic_store_explicit(&self->satbHasPending, 0U, memory_order_relaxed);
 
     HelixMutatorThread_AddToList(self);
     return true;
@@ -661,6 +671,24 @@ NOINLINE MutatorThread *HelixMutatorThread_Current(void) {
 NOINLINE void HelixMutatorThread_EnterUnmanaged(MutatorThread *self) {
     if (self == NULL)
         return;
+    // FUGC Unmanaged pre-flush invariant: flush any buffered SATB items BEFORE
+    // entering `@blocking` Unmanaged I/O (strictly gated on `Managed` state so
+    // a nested Unmanaged call never races STW `FlushAllMutatorSatb`, and
+    // skipped if an actual STW is already stopping threads so TTSP stays zero).
+    if (UNLIKELY(helixHeap.initialized &&
+                 atomic_load_explicit(&self->state, memory_order_relaxed) ==
+                     GC_MutatorThreadState_Managed &&
+                 !atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                       memory_order_relaxed))) {
+        uint32_t req = atomic_load_explicit(&helixHeap.satbHandshakeEpoch,
+                                            memory_order_acquire);
+        uint32_t ack =
+            atomic_load_explicit(&self->satbAckEpoch, memory_order_relaxed);
+        if (UNLIKELY(self->satb.count > 0U ||
+                     !HelixBarrier_EpochReached(ack, req))) {
+            HelixBarrier_FlushSatbHandshakeSlow(&helixHeap, self, req);
+        }
+    }
     intptr_t top = helixApproximateStackTop();
     atomic_store_explicit(&self->stackTop, top, memory_order_release);
     atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Helix GC Layer 6 Formal Verification Gate: GenMC RC11 & ARMv8 DPOR Checker
 #
-# Exhaustively verifies Helix GC's 22 lock-free C11 weak-memory microkernels
+# Exhaustively verifies Helix GC's 24 lock-free C11 weak-memory microkernels
 # under RC11 and ARMv8 Dynamic Partial Order Reduction (DPOR), checking BOTH:
 #   - Gate A (Negative Self-Test): `-DHELIX_GENMC_BROKEN_MODEL=1` MUST be
 #     rejected by GenMC with a concrete safety/race/assertion failure (never a
@@ -59,6 +59,7 @@ KERNELS=(
   "caffeine_mpsc_drain_dpor.c"
   "workqueue_mpsc_dpor.c"
   "ttsp_target_wake_dpor.c"
+  "satb_ragged_handshake_dpor.c"
 )
 
 # Resolve GenMC runner backend (native binary or Docker image).
@@ -362,6 +363,7 @@ for model in $GENMC_MODELS; do
   done
   if [[ "$model" == "rc11" ]]; then
     spawn_job check_gate_a_one "$model" "$model_upper" "assist_gate_dpor.c (RC11 release/acquire SB)" "assist_gate_dpor.c" 0 -- -DHELIX_GENMC_BROKEN_ACQREL_MODEL=1
+    spawn_job check_gate_a_one "$model" "$model_upper" "satb_ragged_handshake_dpor.c (RC11 release/acquire SB)" "satb_ragged_handshake_dpor.c" 0 -- -DHELIX_GENMC_BROKEN_ACQREL_MODEL=1
   fi
   spawn_job check_gate_a_one "$model" "$model_upper" "termination_rendezvous_dpor.c (relaxed workingWorkers)" "termination_rendezvous_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_RELAXED_MODEL=1
   flush_jobs

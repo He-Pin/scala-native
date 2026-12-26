@@ -1277,6 +1277,130 @@ HELIX_INTERNAL void helix_workerOldPreclearMetadata(HelixHeap *heap,
                                   0ULL);
 }
 
+static bool helix_oldMarkQueuesNonEmpty(HelixHeap *heap) {
+    return !HelixWorkQueue_IsEmpty(&heap->satbQueue) ||
+           !HelixWorkQueue_IsEmpty(&heap->oldMarkQueue) ||
+           !HelixWorkQueue_IsEmpty(&heap->oldMarkYoungQueue) ||
+           !HelixSpanRingPool_IsEmpty(heap->oldSpanRing) ||
+           !HelixArraySliceQueue_IsEmpty(&heap->oldMarkArraySliceQueue);
+}
+
+#define HELIX_SATB_RAGGED_WAIT_BUDGET_NS 250000ULL
+#define HELIX_SATB_RAGGED_POLL_TIME_MASK 3U
+
+// Wave K3: FUGC-inspired best-effort ragged-safepoint SATB soft handshake.
+// Eliminates the legacy 1-2 global pre-drain STWs (`mprotect` TLB shootdown +
+// trap signals + TTSP waits) in the steady state by bumping read-mostly
+// `satbHandshakeEpoch` so active mutators self-flush `satb` on slow paths
+// (SATB write, TLAB refill, `@blocking` Unmanaged entry, non-trap yield) while
+// GC workers drain incoming closure concurrently. Final-Mark STW immediately
+// afterward unconditionally calls `HelixBarrier_FlushAllMutatorSatb` and drains
+// any residual closure to fixpoint, preserving 100% Yuasa SATB soundness.
+static bool helix_runRaggedSatbPreDrain(HelixHeap *heap, bool callerIsMutator) {
+    MutatorThread *self = callerIsMutator ? currentMutatorThread : NULL;
+    if (self != NULL && self->satb.count > 0U) {
+        HelixBarrier_FlushMutatorSatb(heap, self);
+    }
+#ifndef SCALANATIVE_MULTITHREADING_ENABLED
+    // Single-threaded build: no peer mutators exist, so drain our own flushed
+    // SATB items once without pointless epoch RMWs.
+    if (helix_oldMarkQueuesNonEmpty(heap)) {
+        HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_MARK, 1, false);
+    }
+    atomic_fetch_add_explicit(&heap->satbRaggedHandshakes, 1ULL,
+                              memory_order_relaxed);
+    if (!helix_oldMarkQueuesNonEmpty(heap)) {
+        atomic_fetch_add_explicit(&heap->satbRaggedPreDrainsSaved, 1ULL,
+                                  memory_order_relaxed);
+        return true;
+    }
+    return false;
+#else
+    bool sw = helix_enterUnmanagedForGcWork(callerIsMutator);
+    bool fullyDrained = false;
+
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t targetEpoch =
+            atomic_fetch_add_explicit(&heap->satbHandshakeEpoch, 1U,
+                                      memory_order_seq_cst) +
+            1U;
+        if (self != NULL) {
+            atomic_store_explicit(&self->satbAckEpoch, targetEpoch,
+                                  memory_order_release);
+        }
+        atomic_fetch_add_explicit(&heap->satbRaggedHandshakes, 1ULL,
+                                  memory_order_relaxed);
+
+        bool didDrain = false;
+        uint32_t unackedPending = 0U;
+        uint32_t rebufferedPending = 0U;
+        uint64_t waitStartNs = Time_current_nanos();
+        for (uint32_t poll = 0U;; poll++) {
+            unackedPending = 0U;
+            rebufferedPending = 0U;
+            HelixMutatorThreads_LockRead();
+            HelixMutatorThreads_ForEach(t) {
+                if (t == self) {
+                    continue;
+                }
+                uint8_t hasPending = atomic_load_explicit(&t->satbHasPending,
+                                                          memory_order_seq_cst);
+                if (hasPending == 0U) {
+                    continue;
+                }
+                uint32_t ack = atomic_load_explicit(&t->satbAckEpoch,
+                                                    memory_order_acquire);
+                if (!HelixBarrier_EpochReached(ack, targetEpoch)) {
+                    unackedPending++;
+                } else {
+                    rebufferedPending++;
+                }
+            }
+            HelixMutatorThreads_UnlockRead();
+
+            if (unackedPending == 0U) {
+                break;
+            }
+            bool budgetExpired =
+                ((didDrain || (poll & HELIX_SATB_RAGGED_POLL_TIME_MASK) ==
+                                  HELIX_SATB_RAGGED_POLL_TIME_MASK) &&
+                 (Time_current_nanos() - waitStartNs) >=
+                     HELIX_SATB_RAGGED_WAIT_BUDGET_NS);
+            if (budgetExpired) {
+                break;
+            }
+            if (helix_oldMarkQueuesNonEmpty(heap)) {
+                didDrain = true;
+                HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_MARK, 1, false);
+            }
+            Helix_MicroYield();
+        }
+        if (helix_oldMarkQueuesNonEmpty(heap)) {
+            didDrain = true;
+            HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_MARK, 1, false);
+        }
+        if (unackedPending > 0U) {
+            // At least one mutator stayed in a tight compute loop past this
+            // pass's soft-wait budget: bail out immediately to the single
+            // fallback pre-drain STW instead of burning a second wait pass.
+            break;
+        }
+        if (!helix_oldMarkQueuesNonEmpty(heap) &&
+            ((!didDrain && rebufferedPending == 0U) || pass == 1)) {
+            fullyDrained = true;
+            break;
+        }
+    }
+
+    helix_leaveUnmanagedForGcWork(sw);
+    if (fullyDrained) {
+        atomic_fetch_add_explicit(&heap->satbRaggedPreDrainsSaved, 1ULL,
+                                  memory_order_relaxed);
+    }
+    return fullyDrained;
+#endif
+}
+
 bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                           uint64_t expectedFullGcCount, bool deduplicateStall) {
     uint64_t entryOldGcCount =
@@ -1691,33 +1815,21 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
         helix_leaveUnmanagedForGcWork(swDrain);
     }
 
-    // Short STW Final-Mark with up to 2 concurrent SATB pre-drain passes:
-    // Mutator thread-local SATB buffers (`HELIX_SATB_BUF_SIZE = 256`) can hold
-    // thousands of roots accumulated during Phase 1. Flushing them in a ~10 us
-    // pre-STW and draining their transitive closure concurrently across all GC
-    // workers keeps Final-Mark STW strictly sub-millisecond even under high-RPS
-    // mutation on compact 32M..128M heaps.
-    for (int preDrain = 0; preDrain < 2; preDrain++) {
+    // Short STW Final-Mark preceded by Wave K3 ragged-safepoint SATB soft
+    // handshake: flushes mutator-local SATB buffers without global STW /
+    // mprotect TLB shootdowns in the steady state. Only if a compute-bound
+    // mutator retains unflushed SATB entries beyond the bounded soft-wait
+    // budget do we fall back to at most 1 pre-drain STW before Final-Mark STW.
+    if (!helix_runRaggedSatbPreDrain(heap, callerIsMutator)) {
         HelixSynchronizer_AcquireBlocking(callerIsMutator);
         HelixBarrier_FlushAllMutatorSatb(heap);
-        bool hasPending =
-            !HelixWorkQueue_IsEmpty(&heap->satbQueue) ||
-            !HelixWorkQueue_IsEmpty(&heap->oldMarkQueue) ||
-            !HelixWorkQueue_IsEmpty(&heap->oldMarkYoungQueue) ||
-            !HelixSpanRingPool_IsEmpty(heap->oldSpanRing) ||
-            !HelixArraySliceQueue_IsEmpty(&heap->oldMarkArraySliceQueue);
-        if (!hasPending) {
+        if (!helix_oldMarkQueuesNonEmpty(heap)) {
             goto final_mark_in_stw;
         }
         HelixSynchronizer_Release(callerIsMutator);
-        if (callerIsMutator) {
-            HelixMutatorThread_SwitchState(currentMutatorThread,
-                                           GC_MutatorThreadState_Unmanaged);
-        }
+        bool swFallback = helix_enterUnmanagedForGcWork(callerIsMutator);
         HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_MARK, 1, false);
-        if (callerIsMutator) {
-            HelixMutatorThread_Admit(currentMutatorThread);
-        }
+        helix_leaveUnmanagedForGcWork(swFallback);
     }
     HelixSynchronizer_AcquireBlocking(callerIsMutator);
     HelixBarrier_FlushAllMutatorSatb(heap);

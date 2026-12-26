@@ -1579,6 +1579,10 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->reclaimDrainsInFlight, 0U);
     atomic_init(&heap->reclaimOnDemandSteals, 0ULL);
     atomic_init(&heap->reclaimStreamBatches, 0ULL);
+    atomic_init(&heap->satbHandshakeEpoch, 0U);
+    atomic_init(&heap->satbRaggedHandshakes, 0ULL);
+    atomic_init(&heap->satbRaggedPreDrainsSaved, 0ULL);
+    atomic_init(&heap->satbRaggedMutatorFlushes, 0ULL);
     heap->activeReclaimIds = NULL;
     heap->activeReclaimCount = 0;
     heap->activeReclaimClearOld = false;
@@ -1765,6 +1769,8 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
                 free(t->specialSpareChunk);
                 t->specialSpareChunk = NULL;
             }
+            atomic_store_explicit(&t->satbHasPending, 0U, memory_order_relaxed);
+            atomic_store_explicit(&t->satbAckEpoch, 0U, memory_order_relaxed);
         }
         HelixMutatorThreads_UnlockRead();
     }
@@ -1795,6 +1801,13 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     atomic_store_explicit(&heap->reclaimStealsInFlight, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->reclaimDrainsInFlight, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->satbHandshakeEpoch, 0U, memory_order_relaxed);
+    atomic_store_explicit(&heap->satbRaggedHandshakes, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->satbRaggedPreDrainsSaved, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->satbRaggedMutatorFlushes, 0ULL,
                           memory_order_relaxed);
     free(heap->specialObjects);
     heap->specialObjects = NULL;
@@ -2276,6 +2289,13 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->reclaimStealsInFlight, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->reclaimDrainsInFlight, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->satbHandshakeEpoch, 0U, memory_order_relaxed);
+    atomic_store_explicit(&heap->satbRaggedHandshakes, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->satbRaggedPreDrainsSaved, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->satbRaggedMutatorFlushes, 0ULL,
                           memory_order_relaxed);
     if (heap->reclaimNext != NULL) {
         for (uint32_t i = 0U; i < heap->maxRegions; i++) {

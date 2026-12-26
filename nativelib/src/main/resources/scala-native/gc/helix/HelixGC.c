@@ -575,6 +575,7 @@ void scalanative_GC_yield(void) {
         Synchronizer_yield();
     }
 #endif
+    HelixBarrier_PollSatbHandshake(&helixHeap, currentMutatorThread);
     if (UNLIKELY(
             atomic_load_explicit(&helixHeap.stressMode, memory_order_relaxed) ==
             (uint8_t)HELIX_STRESS_UNIQUE_STACK)) {

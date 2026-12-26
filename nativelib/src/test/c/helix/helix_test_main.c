@@ -200,6 +200,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_wave_k1b_idle_weak_ref_async_wakeup},
     {"embedded_caffeine", "test_wave_k2_streaming_reclaim_and_ondemand_steal",
      test_wave_k2_streaming_reclaim_and_ondemand_steal},
+    {"embedded_caffeine", "test_wave_k3_ragged_satb_soft_handshake",
+     test_wave_k3_ragged_satb_soft_handshake},
 };
 
 int main(int argc, char **argv) {

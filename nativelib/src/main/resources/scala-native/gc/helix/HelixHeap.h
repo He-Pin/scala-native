@@ -778,6 +778,14 @@ typedef struct HelixHeap {
     bool activeReclaimClearOld;
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t reclaimOnDemandSteals;
     atomic_uint_fast64_t reclaimStreamBatches;
+    // FUGC-inspired deterministic ragged-safepoint SATB soft handshake:
+    // keep read-mostly `satbHandshakeEpoch` on its own cache line isolated from
+    // mutator-incremented `satbRaggedMutatorFlushes` telemetry so slow-path
+    // epoch polling never experiences cross-core false-sharing invalidations.
+    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) satbHandshakeEpoch;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t satbRaggedHandshakes;
+    atomic_uint_fast64_t satbRaggedPreDrainsSaved;
+    atomic_uint_fast64_t satbRaggedMutatorFlushes;
 
     // -------------------------------------------------------------------------
     // Lazy background coordinator threads for asynchronous concurrent GC cycles
