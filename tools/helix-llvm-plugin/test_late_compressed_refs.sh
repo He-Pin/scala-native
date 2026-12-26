@@ -389,6 +389,41 @@ m:
 }
 EOF_T
 
+# 17. Repeated work of the inlined helpers is merged between safepoints, and
+# the heap base is read once, but each side of a safepoint encodes the pointer
+# as it is there.
+mk late_cse << 'EOF_T'
+define i32 @t(ptr addrspace(1) %o, ptr addrspace(1) %v) gc "statepoint-example" {
+entry:
+  %slot = addrspacecast ptr addrspace(1) %o to ptr
+  %e1 = call i32 @helix_late_encode(ptr addrspace(1) %v)
+  store volatile i32 %e1, ptr %slot, align 4
+  %e2 = call i32 @helix_late_encode(ptr addrspace(1) %v)
+  store volatile i32 %e2, ptr %slot, align 4
+  call void @safepoint()
+  %slot2 = addrspacecast ptr addrspace(1) %o to ptr
+  %e3 = call i32 @helix_late_encode(ptr addrspace(1) %v)
+  store volatile i32 %e3, ptr %slot2, align 4
+  %e4 = call i32 @helix_late_encode(ptr addrspace(1) %v)
+  ret i32 %e4
+}
+EOF_T
+
+# 18. Merging must not drop the pin of an object that is only reached through
+# a raw pointer: nothing reads its relocation.
+mk late_cse_pin << 'EOF_T'
+declare void @use_raw(ptr)
+define void @t(ptr %slot) gc "statepoint-example" {
+entry:
+  %e = load i32, ptr %slot, align 4
+  %o = call ptr addrspace(1) @helix_late_decode(i32 %e)
+  %f = getelementptr i8, ptr addrspace(1) %o, i64 16
+  %raw = addrspacecast ptr addrspace(1) %f to ptr
+  call void @use_raw(ptr %raw)
+  ret void
+}
+EOF_T
+
 cat > "$WORK_DIR/check.py" << 'EOF_PY'
 import re, sys
 name, path = sys.argv[1], sys.argv[2]
@@ -531,6 +566,18 @@ elif name == 'loop':
     if 'inttoptr' not in hdr: fail("decode not materialized before the loop")
     loop = body.split('\nh:')[1]
     if 'inttoptr' in loop: fail("decode left inside the loop")
+elif name == 'late_cse':
+    if len(re.findall(r'load i64', body)) != 1:
+        fail("the heap base is not read exactly once")
+    before, after = body.split('gc.statepoint')[0], body.split('gc.statepoint')[1]
+    if before.count('ptrtoint') != 1 or after.count('ptrtoint') != 1:
+        fail("expected one encode on each side of the safepoint")
+    if encode_origins() != [{'%v'}, {'reloc:%v'}]:
+        fail(f"encodes read the wrong pointers: {encode_origins()}")
+elif name == 'late_cse_pin':
+    if '__helix_late_cse_reader' in text: fail("helper declaration left behind")
+    if not re.search(r'gc\.statepoint.*"gc-live"\(ptr addrspace\(1\)', body):
+        fail("the statepoint names no object")
 EOF_PY
 
 run_case() {
@@ -549,7 +596,7 @@ for level in O0 O2; do
   for name in decode_sunk encode_hoisted round_trip decode_phi encode_phi_invoke \
       encode_phi_invoke_single ptr_phi_landingpad encode_phi_landingpad \
       encode_phi_landingpad_again encode_phi_landingpad_shared encode_phi_landingpad_two encode_phi_switch \
-      loop no_gc; do
+      loop late_cse late_cse_pin no_gc; do
     run_case "$name" "$level"
   done
 done

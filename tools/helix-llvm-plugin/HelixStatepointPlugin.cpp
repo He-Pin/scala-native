@@ -26,6 +26,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InlineAsm.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
@@ -40,6 +41,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Scalar/CorrelatedValuePropagation.h"
+#include "llvm/Transforms/Scalar/EarlyCSE.h"
 #include "llvm/Transforms/Scalar/GVN.h"
 #include "llvm/Transforms/Scalar/IndVarSimplify.h"
 #include "llvm/Transforms/Scalar/LICM.h"
@@ -246,6 +248,7 @@ struct HelixStatepointStats {
   unsigned LateEncodesRepaired = 0;
   unsigned LateRoundTripsFolded = 0;
   unsigned LateHelpersInlined = 0;
+  unsigned LateCseFunctions = 0;
   unsigned PollsInlined = 0;
 };
 
@@ -1022,17 +1025,33 @@ static void rematDerivedRawPtrs(Function &F) {
   }
 }
 
+static constexpr const char *kHelixStateName = "scalanative_GC_helix_state";
+
+// A load of a scalar from the runtime state record, which the code generator
+// marks `!invariant.load` only for the fields that are written once at
+// startup. The record is a global: no collection moves it, and no reference
+// is read by such a load, so the mark stays true across safepoints.
+static bool isRuntimeStateScalarLoad(const Instruction &I) {
+  const auto *LI = dyn_cast<LoadInst>(&I);
+  if (!LI || LI->getType()->isPtrOrPtrVectorTy()) return false;
+  const auto *GV = dyn_cast<GlobalVariable>(
+      LI->getPointerOperand()->stripInBoundsConstantOffsets());
+  return GV && GV->getName() == kHelixStateName;
+}
+
 // Strip IR metadata/intrinsics invalidated by object relocation across
 // safepoints, matching upstream RewriteStatepointsForGC.cpp
 // stripNonValidDataFromBody (L2843-L2945):
-//   - Drop invariant.load / invariant.group metadata on instructions.
+//   - Drop invariant.load / invariant.group metadata on instructions, except
+//     `!invariant.load` on scalar loads from the runtime state record.
 //   - Replace llvm.invariant.start.* calls with poison and erase them.
 static void stripNonValidDataFromBody(Function &F) {
   SmallVector<CallInst *, 8> InvStarts;
   for (BasicBlock &BB : F) {
     for (Instruction &I : BB) {
       if (I.hasMetadataOtherThanDebugLoc()) {
-        if (I.getMetadata(LLVMContext::MD_invariant_load)) {
+        if (I.getMetadata(LLVMContext::MD_invariant_load) &&
+            !isRuntimeStateScalarLoad(I)) {
           I.setMetadata(LLVMContext::MD_invariant_load, nullptr);
         }
         if (I.getMetadata(LLVMContext::MD_invariant_group)) {
@@ -1679,7 +1698,8 @@ static unsigned promoteGCAllocas(Function &F, HelixStatepointStats &Stats) {
 }
 
 // Repairs and inlines every late compressed-reference helper call in `M`.
-static void lowerLateCompressedRefs(Module &M, HelixStatepointStats &Stats) {
+static void lowerLateCompressedRefs(Module &M, HelixStatepointStats &Stats,
+                                    SmallVectorImpl<Function *> &Inlined) {
   SmallVector<Function *, 8> Helpers;
   for (Function &F : M) {
     if (isLateHelper(&F)) Helpers.push_back(&F);
@@ -1701,6 +1721,7 @@ static void lowerLateCompressedRefs(Module &M, HelixStatepointStats &Stats) {
     }
   }
 
+  SmallPtrSet<Function *, 32> InlinedSet;
   for (Function *H : Helpers) {
     if (H->isDeclaration()) continue;
     SmallVector<CallBase *, 32> Calls;
@@ -1712,8 +1733,11 @@ static void lowerLateCompressedRefs(Module &M, HelixStatepointStats &Stats) {
       }
     }
     for (CallBase *CB : Calls) {
+      Function *Caller = CB->getFunction();
       InlineFunctionInfo IFI;
-      if (InlineFunction(*CB, IFI).isSuccess()) Stats.LateHelpersInlined++;
+      if (!InlineFunction(*CB, IFI).isSuccess()) continue;
+      Stats.LateHelpersInlined++;
+      if (InlinedSet.insert(Caller).second) Inlined.push_back(Caller);
     }
     H->removeDeadConstantUsers();
     if (H->use_empty() && H->isDiscardableIfUnused()) H->eraseFromParent();
@@ -3232,17 +3256,80 @@ static unsigned inlinePolls(Module &M) {
   return Polls.size();
 }
 
+// The helper bodies are inlined after the optimizer has run, so every decode
+// and encode still reads the heap bounds from the runtime state record and
+// repeats what its neighbours computed. Merging them is only sound once the
+// statepoints are in place: before that a pointer has one name on both sides
+// of a safepoint, and merging two encodes of it would carry a compressed
+// reference across the safepoint. After the rewrite the two sides use
+// different values, and a statepoint clobbers memory like any call. Functions
+// that are left without statepoints are therefore skipped.
+// `HELIX_SP_LATE_CSE=0` skips the step.
+static bool lateCseEnabled() {
+  const char *Env = std::getenv("HELIX_SP_LATE_CSE");
+  return !(Env && (std::strcmp(Env, "0") == 0 ||
+                   std::strcmp(Env, "false") == 0));
+}
+
+static unsigned cseAfterLateInlining(ArrayRef<Function *> Fns,
+                                     FunctionAnalysisManager &FAM) {
+  unsigned N = 0;
+  for (Function *F : Fns) {
+    if (!F->hasGC() || F->getGC() != "statepoint-example") continue;
+    // The relocation of a pin has no reader, yet it is what puts the pin into
+    // the stack map. Give every such call a reader while the pass deletes dead
+    // code.
+    SmallVector<CallInst *, 8> Unread;
+    for (Instruction &I : instructions(*F)) {
+      if (isa<GCRelocateInst>(&I) && I.use_empty()) {
+        Unread.push_back(cast<CallInst>(&I));
+      }
+    }
+    SmallVector<CallInst *, 8> Readers;
+    if (!Unread.empty()) {
+      FunctionCallee Reader = F->getParent()->getOrInsertFunction(
+          "__helix_late_cse_reader", Type::getVoidTy(F->getContext()),
+          Unread.front()->getType());
+      for (CallInst *Reloc : Unread) {
+        IRBuilder<> B(Reloc->getNextNode());
+        Readers.push_back(B.CreateCall(Reader, {Reloc}));
+      }
+    }
+    // Nothing above keeps the cached analyses of the function up to date.
+    FAM.invalidate(*F, PreservedAnalyses::none());
+    EarlyCSEPass(/*UseMemorySSA=*/false).run(*F, FAM);
+    if (!Readers.empty()) {
+      Function *Reader = Readers.front()->getCalledFunction();
+      for (CallInst *Read : Readers) Read->eraseFromParent();
+      Reader->eraseFromParent();
+    }
+    FAM.invalidate(*F, PreservedAnalyses::none());
+    if (std::getenv("HELIX_SP_VERIFY") && verifyFunction(*F, &errs())) {
+      errs() << "[HelixSP VERIFY FAIL] after late CSE, fn=" << F->getName()
+             << "\n";
+    }
+    N++;
+  }
+  return N;
+}
+
 struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
-  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM) {
     HelixStatepointStats Stats;
     unsigned VarArgThunkCounter = 0;
     for (Function &F : M) {
       promoteGCAllocas(F, Stats);
     }
-    lowerLateCompressedRefs(M, Stats);
+    SmallVector<Function *, 32> LateInlined;
+    lowerLateCompressedRefs(M, Stats, LateInlined);
     Stats.PollsInlined = inlinePolls(M);
     for (Function &F : M) {
       runOnFunction(F, M, Stats, VarArgThunkCounter);
+    }
+    if (!LateInlined.empty() && lateCseEnabled()) {
+      auto &FAM =
+          MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+      Stats.LateCseFunctions = cseAfterLateInlining(LateInlined, FAM);
     }
     if (statsEnabled()) {
       errs() << "[HelixStatepointPlugin] module=" << M.getModuleIdentifier()
@@ -3273,6 +3360,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " late_encodes_repaired=" << Stats.LateEncodesRepaired
              << " late_round_trips_folded=" << Stats.LateRoundTripsFolded
              << " late_helpers_inlined=" << Stats.LateHelpersInlined
+             << " late_cse_fns=" << Stats.LateCseFunctions
              << " polls_inlined=" << Stats.PollsInlined
              << " loop_polls_strip_mined=" << gLoopPollsStripMined.load()
              << " loop_polls_dropped=" << gLoopPollsDropped.load()
