@@ -340,12 +340,13 @@ private[java] final class VirtualThread(
     // Consume any pre-armed blockPermit before suspending; contended monitor
     // enter synchronizes wakeups via WaiterNode.enterResume + seq_cst Dekker check.
     if (getAndSetBlockPermit(false)) return
+    val label = currentBoundaryOrThrow("blockForMonitorEnter")
     state = State.MonitorBlocking
     Continuations.suspend[Unit] { resume =>
       val generation = publishResume(resume)
       setResume(resume, generation)
       compareAndSetState(State.MonitorBlocking, State.MonitorBlocked)
-    }(using currentBoundaryOrThrow("blockForMonitorEnter"))
+    }(using label)
     state = State.Running
   }
 
@@ -486,7 +487,7 @@ private[java] final class VirtualThread(
   // Without a boundary (the run loop between mount and boundary entry) the VT
   // cannot suspend, so it has to block its carrier like a platform thread.
   override def isPinned: scala.Boolean =
-    pinnedForSubmit || (boundary == null) || super.isPinned
+    pinnedForSubmit || (boundary == null) || (state != State.Running) || super.isPinned
 
   /** Timed `LockSupport.parkNanos` for this VT: may yield the continuation or pin the native carrier when already
    *  inside scheduler submission or nested suspension.
@@ -1039,7 +1040,7 @@ private[java] final class VirtualThread(
         else Thread.State.RUNNABLE
       }
     case State.Yielding | State.Blocking                  => Thread.State.RUNNABLE
-    case State.MonitorBlocking                            => Thread.State.RUNNABLE
+    case State.MonitorBlocking                            => Thread.State.BLOCKED
     case State.Parking | State.TimedParking               => Thread.State.RUNNABLE
     case State.Parked | State.Pinned                      => Thread.State.WAITING
     case State.TimedParked | State.TimedPinned            => Thread.State.TIMED_WAITING

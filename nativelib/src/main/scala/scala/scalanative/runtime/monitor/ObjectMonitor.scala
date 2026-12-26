@@ -321,15 +321,16 @@ private[monitor] class ObjectMonitor(obj: Object)
             // appear BLOCKED while running other virtual threads.
             val originalCarrier = native
             val prevCarrierState =
-              if (originalCarrier != null) {
-                val s = originalCarrier.state
-                if (s eq NativeThread.State.WaitingOnMonitorEnter)
-                  originalCarrier.state = NativeThread.State.Running
-                s
-              } else null
+              if (originalCarrier != null) originalCarrier.state else null
             try {
               vt.blockForMonitorEnter {
                 (resume: () => Unit, generation: Long) =>
+                  // Clear carrier WaitingOnMonitorEnter only after vt.state has
+                  // entered MonitorBlocking (BLOCKED), so vt.getState() never
+                  // flickers BLOCKED -> RUNNABLE -> BLOCKED while suspending.
+                  if (originalCarrier != null &&
+                      (prevCarrierState eq NativeThread.State.WaitingOnMonitorEnter))
+                    originalCarrier.state = NativeThread.State.Running
                   // Publish (resume, generation) atomically in one holder.
                   node.enterResume = new EnterResume(resume, generation)
                   atomic_thread_fence(memory_order_seq_cst)
