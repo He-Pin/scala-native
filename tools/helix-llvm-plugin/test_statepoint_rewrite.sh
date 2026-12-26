@@ -356,4 +356,76 @@ grep -q 'addrspacecast ptr addrspace(1) %fn to ptr' \
   fail "gc_space_callee: a callee held in a GC-space value is not cast"
 echo "PASS: gc_space_callee"
 
+# ---------------------------------------------------------------------------
+# Unoptimized code keeps mutable references in stack slots. The plugin turns
+# the slots into values, so that a reference held in one is a root. A function
+# with a slot whose address escapes is left without statepoints instead.
+# ---------------------------------------------------------------------------
+cat > "$WORK_DIR/ref_slots.ll" << 'EOF'
+target triple = "x86_64-pc-linux-gnu"
+
+declare void @use(ptr addrspace(1))
+declare void @take_slot(ptr)
+
+define ptr addrspace(1) @var_across(ptr addrspace(1) %a, ptr addrspace(1) %b, i1 %c) gc "statepoint-example" {
+entry:
+  %var = alloca ptr addrspace(1)
+  store ptr addrspace(1) %a, ptr %var
+  br i1 %c, label %set, label %join
+set:
+  store ptr addrspace(1) %b, ptr %var
+  br label %join
+join:
+  call void @use(ptr addrspace(1) null)
+  %v = load ptr addrspace(1), ptr %var
+  ret ptr addrspace(1) %v
+}
+
+define ptr addrspace(1) @var_unset(ptr addrspace(1) %a, i1 %c) gc "statepoint-example" {
+entry:
+  %var = alloca ptr addrspace(1)
+  br i1 %c, label %set, label %join
+set:
+  store ptr addrspace(1) %a, ptr %var
+  br label %join
+join:
+  call void @use(ptr addrspace(1) null)
+  %v = load ptr addrspace(1), ptr %var
+  ret ptr addrspace(1) %v
+}
+
+define ptr addrspace(1) @var_escapes(ptr addrspace(1) %a) gc "statepoint-example" {
+entry:
+  %var = alloca ptr addrspace(1)
+  store ptr addrspace(1) %a, ptr %var
+  call void @take_slot(ptr %var)
+  %v = load ptr addrspace(1), ptr %var
+  ret ptr addrspace(1) %v
+}
+EOF
+run_case ref_slots
+body_of() {
+  sed -n "/^define .*@$1(/,/^}/p" "$WORK_DIR/ref_slots.out.ll"
+}
+for fn in var_across var_unset; do
+  BODY=$(body_of "$fn")
+  case "$BODY" in
+  *alloca*) fail "ref_slots: $fn still has its stack slot" ;;
+  *undef* | *poison*) fail "ref_slots: $fn has an undefined reference" ;;
+  esac
+  printf '%s\n' "$BODY" | grep -q '"gc-live"(ptr addrspace(1) %' ||
+    fail "ref_slots: $fn has no root at the call"
+  RET=$(printf '%s\n' "$BODY" | sed -n 's/^ *ret ptr addrspace(1) \(%.*\)$/\1/p')
+  printf '%s\n' "$BODY" | grep -q "^ *$RET = .*gc\.relocate" ||
+    fail "ref_slots: $fn does not return the relocated reference"
+done
+body_of var_across | grep -q ' = phi ptr addrspace(1)' ||
+  fail "ref_slots: var_across does not merge the values of the slot"
+BODY=$(body_of var_escapes)
+case "$BODY" in
+*gc.statepoint* | *'gc "statepoint-example"'*)
+  fail "ref_slots: var_escapes has a slot the stack map cannot describe" ;;
+esac
+echo "PASS: ref_slots"
+
 echo "ALL PASS"

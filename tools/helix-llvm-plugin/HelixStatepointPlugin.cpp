@@ -48,7 +48,6 @@
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
-#include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include "llvm/Transforms/Utils/SSAUpdater.h"
 
@@ -1535,7 +1534,12 @@ static bool isKnownOffHeapRawPtr(const Value *V, unsigned Depth = 0) {
   }
   if (Depth > 16)
     return false;
-  V = V->stripPointerCasts();
+  if (const auto *ASC = dyn_cast<AddrSpaceCastInst>(V)) {
+    // A raw view of a managed object is the very pointer that needs a pin, so
+    // the cast must not be looked through as if both sides were raw.
+    return !isGCPtrType(ASC->getPointerOperand()->getType()) ||
+           isa<Constant>(ASC->getPointerOperand());
+  }
   if (isa<Constant>(V) || isa<GlobalValue>(V) || isa<AllocaInst>(V) ||
       isa<BasicBlock>(V) || isa<InlineAsm>(V)) {
     return true;
@@ -1569,7 +1573,10 @@ static unsigned promoteGCAllocas(Function &F, HelixStatepointStats &Stats) {
   if (F.isDeclaration() || !F.hasGC() || F.getGC() != "statepoint-example") {
     return 0;
   }
-  removeUnreachableBlocks(F);
+  // Only drop blocks without a path from the entry: PromoteMemToReg needs that.
+  // removeUnreachableBlocks() also turns a call through a null callee into
+  // `unreachable`, and unoptimized code relies on that call trapping.
+  EliminateUnreachableBlocks(F);
 
   const DataLayout &DL = F.getParent()->getDataLayout();
   SmallVector<AllocaInst *, 16> CandidateAllocas;

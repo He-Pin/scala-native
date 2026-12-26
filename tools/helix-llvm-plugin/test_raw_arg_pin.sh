@@ -149,8 +149,9 @@ exit:
   ret void
 }
 
-; Neither way into the block passes a pointer of managed origin.
-define void @no_pin_phi_unknown(ptr %a, ptr %b, i1 %c) gc "statepoint-example" {
+; Neither way into the block passes a pointer of known origin, so either may
+; point into a managed object: the raw pointer pins itself.
+define void @self_pin_phi(ptr %a, ptr %b, i1 %c) gc "statepoint-example" {
 entry:
   br i1 %c, label %left, label %right
 left:
@@ -165,12 +166,37 @@ join:
   ret void
 }
 
-; A raw pointer of unknown origin is not ours to pin.
-define i64 @no_pin_unknown(ptr %raw, ptr addrspace(1) %obj) gc "statepoint-example" {
+; A raw pointer of unknown origin pins itself. The runtime ignores the pin
+; when the address is outside of the heap.
+define i64 @self_pin_arg(ptr %raw, ptr addrspace(1) %obj) gc "statepoint-example" {
 entry:
   call void @use_raw(ptr %raw)
   %v = load i64, ptr addrspace(1) %obj
   ret i64 %v
+}
+
+; It does so as well when it is only read after the safepoint.
+define i64 @self_pin_live(ptr %raw) gc "statepoint-example" {
+entry:
+  call void @use_raw(ptr null)
+  %v = load i64, ptr %raw
+  ret i64 %v
+}
+
+; No pin for a raw pointer that is dead at the safepoint, nor for memory that
+; is known to be outside of the heap.
+define i64 @no_pin_dead_raw(ptr %raw) gc "statepoint-example" {
+entry:
+  %v = load i64, ptr %raw
+  call void @use_raw(ptr null)
+  ret i64 %v
+}
+
+define void @no_pin_stack() gc "statepoint-example" {
+entry:
+  %slot = alloca [4 x i64]
+  call void @use_raw(ptr %slot)
+  ret void
 }
 
 ; A call that cannot reach a safepoint needs no pin.
@@ -277,8 +303,31 @@ def expect_pins(fn, bases, live_others=()):
             fail('%s: the relocated pin is read: %r' % (fn, uses))
 
 
+def expect_self_pin(fn, raw, live_others=()):
+    """One statepoint that carries `raw | 1` as a root based on itself."""
+    ints = [m.group(1) for m in (re.match(
+        r'\s*(%\S+) = ptrtoint ptr ' + re.escape(raw) + ' to i64$', l)
+        for l in funcs[fn]) if m]
+    tags = [m.group(1) for m in (re.match(
+        r'\s*(%\S+) = or i64 (%\S+), 1$', l) for l in funcs[fn])
+        if m and m.group(2) in ints]
+    ps = [m.group(1) for m in (re.match(
+        r'\s*(%helix\.rawpin\d*) = inttoptr i64 (%\S+) to '
+        r'ptr addrspace\(1\)$', l) for l in funcs[fn])
+        if m and m.group(2) in tags]
+    if len(ps) != 1:
+        fail('%s: self pins of %s: %r' % (fn, raw, ps))
+    sp = [l for l in statepoints(fn) if ps[0] in gc_live(l)]
+    if len(sp) != 1:
+        fail('%s: %d statepoints carry the self pin' % (fn, len(sp)))
+    if sorted(gc_live(sp[0])) != sorted(ps + list(live_others)):
+        fail('%s: gc-live is %r' % (fn, gc_live(sp[0])))
+    if any(b != d for _, b, d in relocs(fn) if b in ps or d in ps):
+        fail('%s: the self pin has another base' % fn)
+
+
 def expect_no_pins(fn):
-    if any('helix.pin' in l for l in funcs[fn]):
+    if any('helix.pin' in l or 'helix.rawpin' in l for l in funcs[fn]):
         fail('%s: unexpected pin' % fn)
 
 
@@ -340,8 +389,16 @@ if len(loop_sp) != 1 or list(loop)[0] not in gc_live(loop_sp[0]):
 if len(pin_relocs('pin_loop')) != 1:
     fail('pin_loop: pin relocations %r' % pin_relocs('pin_loop'))
 
-expect_no_pins('no_pin_phi_unknown')
-expect_no_pins('no_pin_unknown')
+# The PHI node may have become a select ahead of the plugin.
+phi_sp = [l for l in statepoints('self_pin_phi') if '@use_raw' in l]
+phi_arg = re.search(r'@use_raw, i32 1, i32 0, ptr (%[A-Za-z0-9_.]+),', phi_sp[0])
+if len(phi_sp) != 1 or not phi_arg:
+    fail('self_pin_phi: no call with the merged pointer')
+expect_self_pin('self_pin_phi', phi_arg.group(1))
+expect_self_pin('self_pin_arg', '%raw', live_others=['%obj'])
+expect_self_pin('self_pin_live', '%raw')
+expect_no_pins('no_pin_dead_raw')
+expect_no_pins('no_pin_stack')
 expect_no_pins('no_pin_leaf')
 
 # --- Stack map --------------------------------------------------------------
@@ -395,8 +452,11 @@ expect_self_roots('pin_after_safepoint', 1, 1)
 expect_self_roots('pin_phi', 0, 1)
 if not 1 <= len(roots(per_fn['pin_loop'][0])) <= 2:
     fail('pin_loop: stack map roots %r' % per_fn['pin_loop'][0])
-expect_self_roots('no_pin_phi_unknown', 0, 0)
-expect_self_roots('no_pin_unknown', 0, 1)
+expect_self_roots('self_pin_phi', 0, 1)
+expect_self_roots('self_pin_arg', 0, 2)
+expect_self_roots('self_pin_live', 0, 1)
+expect_self_roots('no_pin_dead_raw', 0, 0)
+expect_self_roots('no_pin_stack', 0, 0)
 expect_self_roots('no_pin_leaf', 0, 0)
 print('OK')
 EOF
