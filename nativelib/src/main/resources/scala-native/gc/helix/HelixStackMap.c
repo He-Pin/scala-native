@@ -780,7 +780,9 @@ bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
     map->rawSize = 0;
     return ok;
 }
-#elif defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) ||         defined(__OpenBSD__)
+#elif (defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) ||    \
+       defined(__OpenBSD__)) &&                                                \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU) && !defined(TARGET_PLAYDATE)
 #include <elf.h>
 #include <fcntl.h>
 #include <link.h>
