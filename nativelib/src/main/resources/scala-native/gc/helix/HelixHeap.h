@@ -841,9 +841,9 @@ typedef struct HelixHeap {
     _Atomic(WeakReferencesCollectedCallback) weakRefCallback;
     atomic_bool weakRefsCollectedPending;
     atomic_bool clearSoftReferences;
-    atomic_uint_fast32_t weakRefWakeUsers;
+    _Atomic(uint32_t) weakRefWakeUsers;
     atomic_uint_fast64_t weakRefWakeEpoch;
-    atomic_uint_fast32_t weakRefWaiters;
+    _Atomic(uint32_t) weakRefWaiters;
     helix_mutex_t weakRefWakeLock;
     helix_cond_t weakRefWakeCond;
     atomic_bool weakRefWakeShutdown;
