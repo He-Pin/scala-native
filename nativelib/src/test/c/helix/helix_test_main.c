@@ -301,6 +301,13 @@ int main(int argc, char **argv) {
 
     initTestRttis();
     scalanative_GC_init();
+#ifndef _MSC_VER
+    // Every test frame must lie inside the scanned stack: a bottom rounded to
+    // the next page left callers of the init frame unscanned whenever a page
+    // boundary fell between them.
+    assert((uintptr_t)currentMutatorThread->stackBottom >
+           (uintptr_t)__builtin_frame_address(0));
+#endif
     verifyStartupLazyInvariantsImmediatelyAfterInit();
     currentThreadInfo.isInitialized = true;
 

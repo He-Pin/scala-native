@@ -56,17 +56,6 @@ void scalanative_tls_gc_slots(void **outSlots[3]) {
     outSlots[2] = &mockCurrentLockStack;
 }
 
-bool scalanative_detectExternalThreadStack(ThreadInfo *info) {
-#ifdef _MSC_VER
-    uintptr_t sp = (uintptr_t)_AddressOfReturnAddress();
-#else
-    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
-#endif
-    info->stackTop = (void *)sp;
-    info->stackBottom = (void *)((sp + 4096) & ~(uintptr_t)4095);
-    return true;
-}
-
 static int32_t nodeRefOffsets[] = {(int32_t)offsetof(TestNode, next),
                                    (int32_t)offsetof(TestNode, aux),
                                    LAST_FIELD_OFFSET, LAST_FIELD_OFFSET};
