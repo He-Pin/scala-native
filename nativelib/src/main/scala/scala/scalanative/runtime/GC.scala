@@ -327,6 +327,38 @@ object GC {
   @name("scalanative_GC_pin")
   def pin(obj: RawPtr): Unit = extern
 
+  /** Temporarily pins `obj` at a fixed address until [[unpinScoped]] is called,
+   *  returning the pinned object's address (relocated to To-Space if called
+   *  during an active evacuation cycle). No-op pass-through on non-moving
+   *  collectors.
+   */
+  @noinline
+  @name("scalanative_GC_pin_scoped")
+  def pinScoped(obj: RawPtr): RawPtr = extern
+
+  /** Releases a transient pin previously acquired via [[pinScoped]]. */
+  @noinline
+  @name("scalanative_GC_unpin_scoped")
+  def unpinScoped(pinnedObj: RawPtr): Unit = extern
+
+  /** Allocates an off-heap indirect GC root handle referencing `obj` without
+   *  pinning its GC region (for moving collectors).
+   */
+  @name("scalanative_GC_stable_ref_create")
+  private[scalanative] def stableRefCreate(obj: RawPtr): CVoidPtr = extern
+
+  /** Dereferences an active [[stableRefCreate]] handle (returns null if
+   *  disposed).
+   */
+  @name("scalanative_GC_stable_ref_get")
+  private[scalanative] def stableRefGet(handle: CVoidPtr): RawPtr = extern
+
+  /** Disposes a [[stableRefCreate]] handle, releasing its strong GC root and
+   *  returning its off-heap slot for reuse.
+   */
+  @name("scalanative_GC_stable_ref_dispose")
+  private[scalanative] def stableRefDispose(handle: CVoidPtr): Unit = extern
+
   /** Helix GC barrier-aware reference array copy (supports overlapping ranges).
    */
   @name("scalanative_GC_helix_arraycopy_refs")

@@ -218,6 +218,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_hot_free_magazine_parallel_final_mark_and_old_batch_reclaim},
     {"embedded_caffeine", "test_async_signal_safe_crash_stack_walker",
      test_async_signal_safe_crash_stack_walker},
+    {"embedded_caffeine", "test_scoped_pin_and_movable_stable_ref",
+     test_scoped_pin_and_movable_stable_ref},
 };
 
 int main(int argc, char **argv) {

@@ -6561,3 +6561,320 @@ void test_async_signal_safe_crash_stack_walker(void) {
     printf("  [Test 86] PASS (POSIX-only crash walker skipped on Win32)\n");
 #endif
 }
+
+// =============================================================================
+// Test 87: Scoped Transient Pinning (`pin_scoped`/`unpin_scoped`) & Movable
+//          Bitmap-Segmented `StableRef[T]` (Zero Region Pinning + MT Stress)
+// =============================================================================
+typedef struct Test87MtCtx {
+    atomic_bool stop;
+    atomic_uint_fast64_t ops;
+} Test87MtCtx;
+
+static NOINLINE void *t87_allocNodeGraphInStableRef(uint64_t rootId,
+                                                    uint64_t childId,
+                                                    uintptr_t *outOrigAddr,
+                                                    uint32_t *outOrigRegion) {
+    TestNode *root = allocNode(rootId);
+    TestNode *child = allocNode(childId);
+    helixRawStoreField(&root->next, child);
+    if (outOrigAddr != NULL) {
+        *outOrigAddr = (uintptr_t)root ^ (uintptr_t)0xA5A5A5A5A5A5A5A5ULL;
+    }
+    if (outOrigRegion != NULL) {
+        *outOrigRegion = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)root);
+    }
+    void *h = scalanative_GC_stable_ref_create((void *)root);
+    assert(h != NULL);
+    return h;
+}
+
+static NOINLINE void *t87_allocAndTransientPin(uint64_t id,
+                                               uint32_t *outRegion) {
+    TestNode *n = allocNode(id);
+    void *pinned = scalanative_GC_pin_scoped((void *)n);
+    assert(pinned != NULL);
+    if (outRegion != NULL) {
+        *outRegion = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)pinned);
+    }
+    return pinned;
+}
+
+static NOINLINE void t87_verifyStableRefGraph(void *handle, uint64_t rootId,
+                                              uint64_t childId,
+                                              uintptr_t *outCurAddr) {
+    TestNode *root = (TestNode *)scalanative_GC_stable_ref_get(handle);
+    assert(root != NULL);
+    verifyNode(root, rootId);
+    TestNode *child = (TestNode *)helixRawLoadField(&root->next);
+    assert(child != NULL);
+    verifyNode(child, childId);
+    if (outCurAddr != NULL) {
+        *outCurAddr = (uintptr_t)root ^ (uintptr_t)0xA5A5A5A5A5A5A5A5ULL;
+    }
+}
+
+static ThreadRoutineReturnType WINAPI t87_mtWorker(void *arg) {
+    Test87MtCtx *ctx = (Test87MtCtx *)arg;
+    void *handles[16];
+    uint64_t expectedIds[16];
+    memset(handles, 0, sizeof(handles));
+    memset(expectedIds, 0, sizeof(expectedIds));
+    uint64_t seq = 1U;
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+        uint64_t id = 870000ULL + seq;
+        TestNode *n = allocNode(id);
+        void *pinned = scalanative_GC_pin_scoped((void *)n);
+        assert(pinned != NULL);
+        verifyNode((const TestNode *)pinned, id);
+
+        size_t slot = (size_t)(seq & 15U);
+        if (handles[slot] != NULL) {
+            TestNode *prev =
+                (TestNode *)scalanative_GC_stable_ref_get(handles[slot]);
+            assert(prev != NULL);
+            verifyNode(prev, expectedIds[slot]);
+            scalanative_GC_stable_ref_dispose(handles[slot]);
+            handles[slot] = NULL;
+            expectedIds[slot] = 0U;
+        }
+        handles[slot] = scalanative_GC_stable_ref_create(pinned);
+        assert(handles[slot] != NULL);
+        expectedIds[slot] = id;
+        scalanative_GC_unpin_scoped(pinned);
+
+        if ((seq & 63U) == 0U) {
+            scalanative_GC_yield();
+        }
+        seq++;
+        atomic_fetch_add_explicit(&ctx->ops, 1ULL, memory_order_relaxed);
+    }
+    for (size_t i = 0U; i < 16U; i++) {
+        if (handles[i] != NULL) {
+            TestNode *prev =
+                (TestNode *)scalanative_GC_stable_ref_get(handles[i]);
+            assert(prev != NULL);
+            verifyNode(prev, expectedIds[i]);
+            scalanative_GC_stable_ref_dispose(handles[i]);
+        }
+    }
+    return (ThreadRoutineReturnType)0;
+}
+
+void test_scoped_pin_and_movable_stable_ref(void) {
+    printf("[Test 87] Scoped transient pinning & movable StableRef[T]...\n");
+    quiesceBgGcBegin();
+    quiesceBgGcEnd();
+    bool prevVerify = atomic_exchange_explicit(&helixHeap.verifyEnabled, true,
+                                               memory_order_acq_rel);
+    bool prevCheckmark = atomic_exchange_explicit(&helixHeap.checkmarkEnabled,
+                                                  true, memory_order_acq_rel);
+
+    // 1. Null / off-heap edge cases for pin_scoped & StableRef.
+    int stackLocal = 42;
+    assert(scalanative_GC_pin_scoped(NULL) == NULL);
+    scalanative_GC_unpin_scoped(NULL);
+    assert(scalanative_GC_pin_scoped(&stackLocal) == (void *)&stackLocal);
+    scalanative_GC_unpin_scoped(&stackLocal);
+    assert(scalanative_GC_stable_ref_create(NULL) == NULL);
+    assert(scalanative_GC_stable_ref_get(NULL) == NULL);
+    scalanative_GC_stable_ref_dispose(NULL);
+
+    // 2. Scoped transient pin holds object immovable across Young & Full GC
+    //    without dirtying permanentPinCount, and restores movability upon
+    //    unpin.
+    uint32_t pinnedRIdx = 0U;
+    void *pinnedPtr = t87_allocAndTransientPin(87001ULL, &pinnedRIdx);
+    HelixRegion *pinnedR = &helixHeap.regions[pinnedRIdx];
+    assert(atomic_load_explicit(&pinnedR->transientPinCount,
+                                memory_order_acquire) == 1U);
+    assert(atomic_load_explicit(&pinnedR->permanentPinCount,
+                                memory_order_acquire) == 0U);
+    assert(HelixRegion_IsPinned(pinnedR));
+
+    // Nested transient pin increments cleanly 1 -> 2 -> 1.
+    void *pinnedPtr2 = scalanative_GC_pin_scoped(pinnedPtr);
+    assert(pinnedPtr2 == pinnedPtr);
+    assert(atomic_load_explicit(&pinnedR->transientPinCount,
+                                memory_order_acquire) == 2U);
+    scalanative_GC_unpin_scoped(pinnedPtr2);
+    assert(atomic_load_explicit(&pinnedR->transientPinCount,
+                                memory_order_acquire) == 1U);
+
+    // Trigger Young GC and Full GC while transiently pinned: object stays at
+    // exact same address and does NOT get permanently pinned.
+    HelixCollector_CollectYoung(&helixHeap, true);
+    assert(atomic_load_explicit(&pinnedR->transientPinCount,
+                                memory_order_acquire) == 1U);
+    assert(atomic_load_explicit(&pinnedR->permanentPinCount,
+                                memory_order_acquire) == 0U);
+    verifyNode((const TestNode *)pinnedPtr, 87001ULL);
+
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    assert(atomic_load_explicit(&pinnedR->transientPinCount,
+                                memory_order_acquire) == 1U);
+    assert(atomic_load_explicit(&pinnedR->permanentPinCount,
+                                memory_order_acquire) == 0U);
+    verifyNode((const TestNode *)pinnedPtr, 87001ULL);
+
+    // Release transient pin: region pin count drops cleanly back to 0.
+    scalanative_GC_unpin_scoped(pinnedPtr);
+    assert(atomic_load_explicit(&pinnedR->transientPinCount,
+                                memory_order_acquire) == 0U);
+    assert(atomic_load_explicit(&pinnedR->permanentPinCount,
+                                memory_order_acquire) == 0U);
+    pinnedPtr = NULL;
+    pinnedPtr2 = NULL;
+
+    // 3. Movable StableRef[T]: zero region pinning, survives & relocates
+    //    across Young -> Survivor -> Old -> Old Evac -> Full GC compaction!
+    //    Retire current TLAB and scrub stack before allocating so the new
+    //    Young region has zero conservative stack pins!
+    HelixCollector_CollectYoung(&helixHeap, true);
+    uintptr_t origAddr = 0U;
+    uint32_t origRIdx = 0U;
+    void *hMovable =
+        t87_allocNodeGraphInStableRef(87100ULL, 87101ULL, &origAddr, &origRIdx);
+    scrubStackFrame();
+    assert(atomic_load_explicit(&helixHeap.regions[origRIdx].permanentPinCount,
+                                memory_order_acquire) == 0U);
+    assert(atomic_load_explicit(&helixHeap.regions[origRIdx].transientPinCount,
+                                memory_order_acquire) == 0U);
+
+    // Young GC #1: StableRef root must evacuate `root` into Survivor/Old
+    // WITHOUT pinning `origRIdx`!
+    HelixCollector_CollectYoung(&helixHeap, true);
+    uintptr_t afterY1 = 0U;
+    t87_verifyStableRefGraph(hMovable, 87100ULL, 87101ULL, &afterY1);
+    scrubStackFrame();
+    assert(afterY1 != origAddr);
+
+    // Additional Young GCs to promote into Old, followed by Old GC + Full STW!
+    for (int c = 0; c < 4; c++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    uintptr_t afterOldPromo = 0U;
+    t87_verifyStableRefGraph(hMovable, 87100ULL, 87101ULL, &afterOldPromo);
+    scrubStackFrame();
+
+    HelixCollector_CollectOld(&helixHeap, true);
+    uintptr_t afterOldGc = 0U;
+    t87_verifyStableRefGraph(hMovable, 87100ULL, 87101ULL, &afterOldGc);
+    scrubStackFrame();
+
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    uintptr_t afterFullGc = 0U;
+    t87_verifyStableRefGraph(hMovable, 87100ULL, 87101ULL, &afterFullGc);
+    scrubStackFrame();
+
+    // Dispose + double-dispose idempotency.
+    scalanative_GC_stable_ref_dispose(hMovable);
+    assert(scalanative_GC_stable_ref_get(hMovable) == NULL);
+    scalanative_GC_stable_ref_dispose(hMovable);
+    assert(scalanative_GC_stable_ref_get(hMovable) == NULL);
+
+    // 4. Multi-block slab growth (> 128 handles -> >= 3 blocks) & slot reuse
+    //    without unbounded block allocation.
+    enum { T87_BATCH = 150 };
+    void *batch[T87_BATCH];
+    for (int i = 0; i < T87_BATCH; i++) {
+        batch[i] = t87_allocNodeGraphInStableRef(
+            87200ULL + (uint64_t)i, 87500ULL + (uint64_t)i, NULL, NULL);
+    }
+    scrubStackFrame();
+    uint32_t blocksAfterGrow = atomic_load_explicit(
+        &helixHeap.stableRefs.blockCount, memory_order_acquire);
+    assert(blocksAfterGrow >= 3U);
+    assert(atomic_load_explicit(&helixHeap.stableRefs.activeCount,
+                                memory_order_acquire) == (size_t)T87_BATCH);
+
+    HelixCollector_CollectYoung(&helixHeap, true);
+    for (int i = 0; i < T87_BATCH; i++) {
+        t87_verifyStableRefGraph(batch[i], 87200ULL + (uint64_t)i,
+                                 87500ULL + (uint64_t)i, NULL);
+    }
+    scrubStackFrame();
+
+    // Dispose odd handles and re-create 75 handles: must reuse existing blocks!
+    for (int i = 1; i < T87_BATCH; i += 2) {
+        scalanative_GC_stable_ref_dispose(batch[i]);
+        batch[i] = NULL;
+    }
+    for (int i = 1; i < T87_BATCH; i += 2) {
+        batch[i] = t87_allocNodeGraphInStableRef(
+            87800ULL + (uint64_t)i, 87900ULL + (uint64_t)i, NULL, NULL);
+    }
+    scrubStackFrame();
+    assert(atomic_load_explicit(&helixHeap.stableRefs.blockCount,
+                                memory_order_acquire) == blocksAfterGrow);
+    HelixCollector_CollectOld(&helixHeap, true);
+    for (int i = 0; i < T87_BATCH; i++) {
+        uint64_t expectedRoot = ((i & 1) == 0) ? (87200ULL + (uint64_t)i)
+                                               : (87800ULL + (uint64_t)i);
+        uint64_t expectedChild = ((i & 1) == 0) ? (87500ULL + (uint64_t)i)
+                                                : (87900ULL + (uint64_t)i);
+        t87_verifyStableRefGraph(batch[i], expectedRoot, expectedChild, NULL);
+        scalanative_GC_stable_ref_dispose(batch[i]);
+    }
+    assert(atomic_load_explicit(&helixHeap.stableRefs.activeCount,
+                                memory_order_acquire) == 0U);
+
+    // 5. Concurrent multi-threaded pin_scoped + StableRef + GC stress.
+    Test87MtCtx mtCtx;
+    atomic_init(&mtCtx.stop, false);
+    atomic_init(&mtCtx.ops, 0ULL);
+    enum { T87_THREADS = 3 };
+#ifdef _WIN32
+    HANDLE threads[T87_THREADS];
+    for (int i = 0; i < T87_THREADS; i++) {
+        threads[i] =
+            scalanative_GC_CreateThread(NULL, 0, t87_mtWorker, &mtCtx, 0, NULL);
+        assert(threads[i] != NULL);
+    }
+#else
+    pthread_t threads[T87_THREADS];
+    for (int i = 0; i < T87_THREADS; i++) {
+        assert(scalanative_GC_pthread_create(&threads[i], NULL, t87_mtWorker,
+                                             &mtCtx) == 0);
+    }
+#endif
+    for (int gcIter = 0; gcIter < 6; gcIter++) {
+        for (int a = 0; a < 200; a++) {
+            (void)allocNode(880000ULL + (uint64_t)(gcIter * 200 + a));
+        }
+        HelixCollector_CollectYoung(&helixHeap, true);
+        if ((gcIter & 1) == 1) {
+            HelixCollector_CollectOld(&helixHeap, true);
+        }
+    }
+    atomic_store_explicit(&mtCtx.stop, true, memory_order_release);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    for (int i = 0; i < T87_THREADS; i++) {
+#ifdef _WIN32
+        WaitForSingleObject(threads[i], INFINITE);
+        CloseHandle(threads[i]);
+#else
+        pthread_join(threads[i], NULL);
+#endif
+    }
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+    assert(atomic_load_explicit(&helixHeap.stableRefs.activeCount,
+                                memory_order_acquire) == 0U);
+    assert(atomic_load_explicit(&mtCtx.ops, memory_order_relaxed) > 0ULL);
+
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    atomic_store_explicit(&helixHeap.checkmarkEnabled, prevCheckmark,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.verifyEnabled, prevVerify,
+                          memory_order_release);
+
+    const uintptr_t kMask = (uintptr_t)0xA5A5A5A5A5A5A5A5ULL;
+    printf("  [Test 87] PASS (transientPin Young/Full=OK, StableRef moved "
+           "0x%llx->0x%llx->0x%llx->0x%llx, blocks=%u, mtOps=%llu)\n",
+           (unsigned long long)(origAddr ^ kMask),
+           (unsigned long long)(afterY1 ^ kMask),
+           (unsigned long long)(afterOldGc ^ kMask),
+           (unsigned long long)(afterFullGc ^ kMask), blocksAfterGrow,
+           (unsigned long long)atomic_load_explicit(&mtCtx.ops,
+                                                    memory_order_relaxed));
+}

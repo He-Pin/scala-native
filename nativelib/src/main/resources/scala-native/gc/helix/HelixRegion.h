@@ -141,15 +141,37 @@ typedef struct HelixRegion {
     // Physical page decay state (protected by heap->regionLock while FREE in
     // freeHotBitmap/freeColdBitmap): HELIX_REGION_DECAY_{DIRTY,MUZZY,CLEAN}.
     uint8_t decayState;
+
+    // Scoped transient FFI pin count (`scalanative_GC_pin_scoped` /
+    // `scalanative_GC_unpin_scoped`): occupies the 4-byte tail padding so
+    // `sizeof(HelixRegion) == 64` is preserved with zero struct growth on both
+    // 64-bit and 32-bit targets. Unlike `permanentPinCount`, does not dirty
+    // `pinBitmap`, does not force immediate Young->Old tenuring, and allows the
+    // region to resume normal evacuation as soon as the count returns to 0.
+    _Atomic(uint32_t) transientPinCount;
 } HelixRegion;
 
 _Static_assert(
     sizeof(HelixRegion) == 64,
     "HelixRegion descriptor must fit in a single 64-byte cache line");
 
+static inline bool HelixRegion_HasTransientPin(const HelixRegion *r) {
+    return atomic_load_explicit(&r->transientPinCount, memory_order_acquire) >
+           0U;
+}
+
+static inline bool HelixRegion_IsExplicitlyPinned(const HelixRegion *r) {
+    return atomic_load_explicit(&r->permanentPinCount, memory_order_acquire) >
+               0U ||
+           atomic_load_explicit(&r->transientPinCount, memory_order_acquire) >
+               0U;
+}
+
 static inline bool HelixRegion_IsPinned(const HelixRegion *r) {
     return atomic_load_explicit(&r->permanentPinCount, memory_order_acquire) >
-               0 ||
+               0U ||
+           atomic_load_explicit(&r->transientPinCount, memory_order_acquire) >
+               0U ||
            atomic_load_explicit(&r->cyclePinned, memory_order_acquire) !=
                HELIX_CYCLE_PIN_NONE;
 }
@@ -208,13 +230,34 @@ static inline void HelixRegion_ResetLifecycleFlags(HelixRegion *r,
 static inline bool HelixRegion_IsPinnedForDomain(const HelixRegion *r,
                                                  uint8_t domainMask) {
     return atomic_load_explicit(&r->permanentPinCount, memory_order_acquire) >
-               0 ||
+               0U ||
+           atomic_load_explicit(&r->transientPinCount, memory_order_acquire) >
+               0U ||
            (atomic_load_explicit(&r->cyclePinned, memory_order_acquire) &
             domainMask) != 0U;
 }
 
 static inline void HelixRegion_AddPermanentPin(HelixRegion *r) {
     atomic_fetch_add_explicit(&r->permanentPinCount, 1, memory_order_acq_rel);
+}
+
+static inline void HelixRegion_AddTransientPin(HelixRegion *r) {
+    atomic_fetch_add_explicit(&r->transientPinCount, 1U, memory_order_seq_cst);
+}
+
+static inline bool HelixRegion_ReleaseTransientPin(HelixRegion *r) {
+    uint32_t cur =
+        atomic_load_explicit(&r->transientPinCount, memory_order_acquire);
+    for (;;) {
+        if (UNLIKELY(cur == 0U)) {
+            return false;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &r->transientPinCount, &cur, cur - 1U, memory_order_release,
+                memory_order_acquire)) {
+            return true;
+        }
+    }
 }
 
 static inline void HelixRegion_SetCyclePinMask(HelixRegion *r, uint8_t mask) {

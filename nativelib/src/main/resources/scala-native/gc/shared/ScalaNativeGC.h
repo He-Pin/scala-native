@@ -165,4 +165,19 @@ void scalanative_GC_add_roots(void *addr_low, void *addr_high);
 void scalanative_GC_add_zone_roots(void *addr_low, void *addr_high);
 void scalanative_GC_remove_roots(void *addr_low, void *addr_high);
 
+// Scoped transient pinning for short-lived FFI buffers: prevents moving GCs
+// from relocating the object until the paired unpin call without permanently
+// pinning its region. Returns the pinned object address (possibly relocated to
+// To-Space if called during an active evacuation cycle). No-op pass-through on
+// non-moving collectors.
+void *scalanative_GC_pin_scoped(void *obj);
+void scalanative_GC_unpin_scoped(void *pinnedObj);
+
+// Movable off-heap indirect GC root handles for C callbacks (`void *userdata`):
+// keeps the referenced object strongly alive while allowing moving collectors
+// to relocate and compact the object with zero region pinning.
+void *scalanative_GC_stable_ref_create(void *obj);
+void *scalanative_GC_stable_ref_get(void *handle);
+void scalanative_GC_stable_ref_dispose(void *handle);
+
 #endif // SCALA_NATIVE_GC_H

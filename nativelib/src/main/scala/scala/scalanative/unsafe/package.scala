@@ -368,4 +368,16 @@ package object unsafe extends unsafe.UnsafePackageCompat {
   def toCVarArgList(varargs: Seq[CVarArg])(implicit z: Zone): CVarArgList =
     CVarArgList.fromSeq(varargs)
 
+  /** Temporarily pins `obj` at a fixed address for the duration of `f` so its
+   *  native memory can be passed safely to C FFI routines under moving GCs
+   *  (such as Helix) without permanently pinning its GC region.
+   *
+   *  Callers must not suspend a virtual thread while inside `f`.
+   */
+  def usePinned[T <: AnyRef, R](obj: T)(f: Pinned[T] => R): R = {
+    val pinned = Pinned.create(obj)
+    try f(pinned)
+    finally pinned.unpin()
+  }
+
 }

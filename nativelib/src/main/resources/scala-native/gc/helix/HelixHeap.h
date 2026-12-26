@@ -24,6 +24,7 @@
 #include "HelixWorkQueue.h"
 #include "HelixForkJoin.h"
 #include "HelixMutator.h"
+#include "HelixStableRef.h"
 
 // Custom roots (compatible with scalanative_GC_add_roots / remove_roots).
 #define HELIX_ROOT_FLAG_ZONE_ARENA 1U
@@ -841,6 +842,9 @@ typedef struct HelixHeap {
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t satbRaggedHandshakes;
     atomic_uint_fast64_t satbRaggedPreDrainsSaved;
     atomic_uint_fast64_t satbRaggedMutatorFlushes;
+
+    // Bitmap-segmented movable indirect GC root handles (`StableRef[T]`).
+    HelixStableRefRegistry stableRefs;
 
     // -------------------------------------------------------------------------
     // Lazy background coordinator threads for asynchronous concurrent GC cycles

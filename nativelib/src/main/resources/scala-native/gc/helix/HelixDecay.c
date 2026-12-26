@@ -956,6 +956,8 @@ uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap) {
                 &r->state, memory_order_relaxed) != HELIX_REGION_FREE ||
             atomic_load_explicit(&r->permanentPinCount, memory_order_relaxed) !=
                 0U ||
+            atomic_load_explicit(&r->transientPinCount, memory_order_relaxed) !=
+                0U ||
             atomic_load_explicit(&r->cyclePinned, memory_order_relaxed) != 0U) {
             break;
         }
