@@ -228,7 +228,7 @@ object ClassMonitorRootTest {
     val word = LockWord.of(obj)
     assertTrue("the monitor is inflated", word.isInflated)
     assertTrue(
-      "the lock word holds more than lock state",
+      s"lock word 0x${word.value.toHexString} holds invalid lock state bits",
       word.hasOnlyStateBits
     )
     BasicMonitor.monitorOf(obj, null)

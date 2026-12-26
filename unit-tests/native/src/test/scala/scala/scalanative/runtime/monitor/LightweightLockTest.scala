@@ -495,16 +495,15 @@ object LightweightLockTest {
     locks.foreach(exitUntilDeflated(_))
   }
 
-  // The other bits have to stay zero, or hold the identity hash with Helix. The
-  // MonitorTable takes that hash, so an object can have one without asking.
-  private[monitor] def assertOnlyState(obj: AnyRef): Unit =
-    if (!LinktimeInfo.gc.isHelix) {
-      val word = LockWord.of(obj)
-      assertTrue(
-        s"lock word 0x${word.value.toHexString} has bits outside of the lock state",
-        word.hasOnlyStateBits
-      )
-    }
+  // The other bits have to stay zero, or hold the 29-bit identity hash with
+  // Helix while keeping a valid 3-bit lock state (`HelixObject.h:118-123`).
+  private[monitor] def assertOnlyState(obj: AnyRef): Unit = {
+    val word = LockWord.of(obj)
+    assertTrue(
+      s"lock word 0x${word.value.toHexString} has invalid lock state bits",
+      word.hasOnlyStateBits
+    )
+  }
 
   // Tag of the lock word, also checks that the locks use no other bit
   private def state(obj: AnyRef): Int = {

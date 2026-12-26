@@ -69,20 +69,7 @@ object Proxy {
   }
   @alwaysinline def GC_Helix_identityHashCode(obj: AnyRef): Int =
     if (obj == null) 0
-    else if (MemoryLayout.Object.HasIdentityHashWord) {
-      val ptr = Intrinsics.castObjectToRawPtr(obj)
-      val lw = Intrinsics.loadInt(
-        Intrinsics.elemRawPtr(
-          ptr,
-          Intrinsics.castIntToRawSize(
-            MemoryLayout.Object.IdentityHashWordOffset
-          )
-        )
-      )
-      val h = lw >>> 3
-      if (h != 0 && (lw & 0x3) != 0x3) h
-      else GC.Helix.identityHashCode(ptr)
-    } else GC.Helix.identityHashCode(Intrinsics.castObjectToRawPtr(obj))
+    else HelixRuntime.identityHashCode(Intrinsics.castObjectToRawPtr(obj))
 
   def stringListSection(): RawPtr = StaticRoots.stringListSection()
 
