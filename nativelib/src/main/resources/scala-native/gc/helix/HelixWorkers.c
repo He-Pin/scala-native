@@ -691,6 +691,34 @@ static inline bool helixBgPacerHasPendingLocked(const HelixHeap *heap)
     return heap->idleDecayPacer.nextFireNs != 0ULL;
 }
 
+static uint64_t helixSnapshotAllocFingerprint(const HelixHeap *heap) {
+    uint64_t fp = 0x9E3779B97F4A7C15ULL;
+    fp ^= atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed) *
+          0xBF58476D1CE4E5B9ULL;
+    fp ^= atomic_load_explicit(&heap->oldGcCount, memory_order_relaxed) *
+          0x94D049BB133111EBULL;
+    fp ^= atomic_load_explicit(&heap->fullGcCount, memory_order_relaxed) *
+          0xD6E8FEB86659FD93ULL;
+    fp ^= ((uint64_t)atomic_load_explicit(&heap->youngRegionCount,
+                                          memory_order_relaxed)
+           << 32) ^
+          ((uint64_t)atomic_load_explicit(&heap->oldRegionCount,
+                                          memory_order_relaxed)
+           << 16) ^
+          (uint64_t)atomic_load_explicit(&heap->humongousRegionCount,
+                                         memory_order_relaxed);
+    HelixMutatorThreads_LockRead();
+    HelixMutatorThreads_ForEach(t) {
+        uint64_t ab =
+            atomic_load_explicit(&t->allocatedBytes, memory_order_relaxed);
+        uintptr_t cur = __atomic_load_n(&t->tlab.cursor, __ATOMIC_RELAXED);
+        fp ^= (ab + (uint64_t)cur) * 0x9E3779B97F4A7C15ULL;
+        fp = (fp << 13) | (fp >> 51);
+    }
+    HelixMutatorThreads_UnlockRead();
+    return fp;
+}
+
 static ThreadRoutineReturnType WINAPI
 helixOldBackgroundCoordinator(void *rawArg) {
     HelixHeap *heap = (HelixHeap *)rawArg;
@@ -833,29 +861,51 @@ helixOldBackgroundCoordinator(void *rawArg) {
         } else if (doPeriodicGc) {
             if (!HelixMemoryControl_IsEpsilon(&heap->memCtrl) &&
                 !HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
-                bool ranGc = false;
-                uint32_t yR = atomic_load_explicit(&heap->youngRegionCount,
-                                                   memory_order_relaxed);
-                if (yR > 0U &&
-                    !atomic_load_explicit(&heap->bgShutdown,
-                                          memory_order_acquire) &&
-                    atomic_load_explicit(&heap->periodicGcIntervalNs,
-                                         memory_order_acquire) > 0ULL) {
-                    ranGc |= HelixCollector_CollectYoung(heap, false);
-                }
-                uint32_t oR = atomic_load_explicit(&heap->oldRegionCount,
-                                                   memory_order_relaxed);
-                uint32_t hR = atomic_load_explicit(&heap->humongousRegionCount,
-                                                   memory_order_relaxed);
-                if ((oR > 0U || hR > 0U) &&
-                    !atomic_load_explicit(&heap->bgShutdown,
-                                          memory_order_acquire) &&
-                    atomic_load_explicit(&heap->periodicGcIntervalNs,
-                                         memory_order_acquire) > 0ULL) {
-                    ranGc |= HelixCollector_CollectOld(heap, false);
-                }
-                if (ranGc || HelixHeap_HasDecayableFreeRegions(heap)) {
-                    HelixHeap_DecayFreeRegionsMode(heap, true);
+                uint64_t curFp = helixSnapshotAllocFingerprint(heap);
+                bool alreadyClean =
+                    atomic_load_explicit(&heap->periodicIdleClean,
+                                         memory_order_acquire) &&
+                    !HelixHeap_HasDecayableFreeRegions(heap) &&
+                    curFp == atomic_load_explicit(
+                                 &heap->periodicCleanAllocFingerprint,
+                                 memory_order_acquire);
+                if (alreadyClean) {
+                    atomic_fetch_add_explicit(&heap->periodicGcIdleSkipped,
+                                              1ULL, memory_order_relaxed);
+                } else {
+                    bool ranGc = false;
+                    uint32_t yR = atomic_load_explicit(&heap->youngRegionCount,
+                                                       memory_order_relaxed);
+                    if (yR > 0U &&
+                        !atomic_load_explicit(&heap->bgShutdown,
+                                              memory_order_acquire) &&
+                        atomic_load_explicit(&heap->periodicGcIntervalNs,
+                                             memory_order_acquire) > 0ULL) {
+                        ranGc |= HelixCollector_CollectYoung(heap, false);
+                    }
+                    uint32_t oR = atomic_load_explicit(&heap->oldRegionCount,
+                                                       memory_order_relaxed);
+                    uint32_t hR = atomic_load_explicit(
+                        &heap->humongousRegionCount, memory_order_relaxed);
+                    if ((oR > 0U || hR > 0U) &&
+                        !atomic_load_explicit(&heap->bgShutdown,
+                                              memory_order_acquire) &&
+                        atomic_load_explicit(&heap->periodicGcIntervalNs,
+                                             memory_order_acquire) > 0ULL) {
+                        ranGc |= HelixCollector_CollectOld(heap, false);
+                    }
+                    if (ranGc || HelixHeap_HasDecayableFreeRegions(heap)) {
+                        HelixHeap_DecayFreeRegionsMode(heap, true);
+                    }
+                    if (!atomic_load_explicit(&heap->bgShutdown,
+                                              memory_order_acquire)) {
+                        uint64_t cleanFp = helixSnapshotAllocFingerprint(heap);
+                        atomic_store_explicit(
+                            &heap->periodicCleanAllocFingerprint, cleanFp,
+                            memory_order_release);
+                        atomic_store_explicit(&heap->periodicIdleClean, true,
+                                              memory_order_release);
+                    }
                 }
             }
             // Always advance lastAnyGcEndNs so empty-heap or skipped cycles
@@ -902,6 +952,8 @@ void HelixHeap_SetPeriodicGcIntervalNs(HelixHeap *heap, uint64_t intervalNs) {
         atomic_store_explicit(&heap->lastAnyGcEndNs, Time_current_nanos(),
                               memory_order_release);
     }
+    atomic_store_explicit(&heap->periodicIdleClean, false,
+                          memory_order_release);
     atomic_store_explicit(&heap->periodicGcIntervalNs, intervalNs,
                           memory_order_release);
     if (atomic_load_explicit(&heap->oldBgInitState, memory_order_acquire) ==
@@ -917,12 +969,15 @@ void HelixHeap_SetPeriodicGcIntervalNs(HelixHeap *heap, uint64_t intervalNs) {
         atomic_store_explicit(&heap->lastAnyGcEndNs, Time_current_nanos(),
                               memory_order_release);
     }
+    atomic_store_explicit(&heap->periodicIdleClean, false,
+                          memory_order_release);
     atomic_store_explicit(&heap->periodicGcIntervalNs, intervalNs,
                           memory_order_release);
 #endif
 }
 
-static bool HelixHeap_EnsureOldBgCoordinator(HelixHeap *heap) {
+static NOINLINE HELIX_CALLS_CHECKED bool
+HelixHeap_EnsureOldBgCoordinator(HelixHeap *heap) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     uint_fast8_t st =
         atomic_load_explicit(&heap->oldBgInitState, memory_order_acquire);
@@ -964,7 +1019,7 @@ void HelixHeap_NotifyGcProgress(HelixHeap *heap) {
     helix_mutex_unlock(&heap->bgLock);
 }
 
-bool HelixHeap_EnsureBgCoordinator(HelixHeap *heap) {
+HELIX_CALLS_CHECKED bool HelixHeap_EnsureBgCoordinator(HelixHeap *heap) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     uint_fast8_t st =
         atomic_load_explicit(&heap->bgInitState, memory_order_acquire);

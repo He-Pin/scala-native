@@ -888,7 +888,7 @@ static char *helixSigHexField(char *p, const char *name, uintptr_t value) {
     return helixSigNumber(helixSigText(helixSigText(p, name), "0x"), value, 16);
 }
 
-__attribute__((noreturn)) static void
+__attribute__((noreturn)) static NOINLINE void
 helixSignalFatal(int sig, siginfo_t *info, void *context, const void *mutator,
                  const void *trap, bool stopping) {
     if (atomic_flag_test_and_set_explicit(&helixSignalReporting,

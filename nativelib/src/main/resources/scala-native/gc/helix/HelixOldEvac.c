@@ -3,6 +3,7 @@
 
 #include "HelixCollectorInternal.h"
 #include "HelixAssist.h"
+#include "HelixTrace.h"
 #include "HelixVerify.h"
 
 void helix_updateWeakRefsAfterGroupEvacSTW(HelixHeap *heap,
@@ -1499,6 +1500,8 @@ static bool helix_runRaggedSatbPreDrain(HelixHeap *heap, bool callerIsMutator) {
 
     for (int pass = 0; pass < 2; pass++) {
         passesRun = pass + 1;
+        uint64_t satbPublishedBefore =
+            HelixWorkQueue_PublishedBatches(&heap->satbQueue);
         uint32_t targetEpoch =
             atomic_fetch_add_explicit(&heap->satbHandshakeEpoch, 1U,
                                       memory_order_seq_cst) +
@@ -1579,9 +1582,14 @@ static bool helix_runRaggedSatbPreDrain(HelixHeap *heap, bool callerIsMutator) {
             }
             Helix_MicroYield();
         }
+        uint64_t satbPublishedAfter =
+            HelixWorkQueue_PublishedBatches(&heap->satbQueue);
+        bool noNewSatbPublished = (satbPublishedAfter == satbPublishedBefore);
         if (helix_oldMarkQueuesNonEmpty(heap)) {
             didDrain = true;
             HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_MARK, 1, false);
+            noNewSatbPublished = (HelixWorkQueue_PublishedBatches(
+                                      &heap->satbQueue) == satbPublishedBefore);
         }
         lastUnacked = unackedPending;
         if (unackedPending > 0U) {
@@ -1590,8 +1598,14 @@ static bool helix_runRaggedSatbPreDrain(HelixHeap *heap, bool callerIsMutator) {
             // bail out immediately to the single fallback pre-drain STW.
             break;
         }
-        if (!helix_oldMarkQueuesNonEmpty(heap) &&
-            ((!didDrain && rebufferedPending == 0U) || pass == 1)) {
+        if (noNewSatbPublished && !didDrain && rebufferedPending == 0U &&
+            !helix_oldMarkQueuesNonEmpty(heap)) {
+            atomic_fetch_add_explicit(&heap->satbRaggedMonotonicConverged, 1ULL,
+                                      memory_order_relaxed);
+            fullyDrained = true;
+            break;
+        }
+        if (!helix_oldMarkQueuesNonEmpty(heap) && pass == 1) {
             fullyDrained = true;
             break;
         }
@@ -2089,6 +2103,12 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
         }
     }
 
+    uint64_t markTraceSid =
+        UNLIKELY(HelixTrace_IsEnabled()) ? HelixTrace_NextId() : 0ULL;
+    if (UNLIKELY(markTraceSid != 0ULL)) {
+        HelixTrace_ConcBegin(HELIX_TRACE_CONC_OLD_MARK, markTraceSid);
+    }
+
     // Resolve deferred unmaterialized Young root words in parallel outside STW
     // while `youngGcBlocked == true` keeps pre-TAMS Young regions fixed.
     if (!HelixWorkQueue_IsEmpty(&heap->oldMarkRawYoungRoots)) {
@@ -2199,6 +2219,10 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     // mutator retains unflushed SATB entries beyond the bounded soft-wait
     // budget do we fall back to at most 1 pre-drain STW before Final-Mark STW.
     if (!helix_runRaggedSatbPreDrain(heap, callerIsMutator)) {
+        if (UNLIKELY(markTraceSid != 0ULL)) {
+            HelixTrace_ConcEnd(HELIX_TRACE_CONC_OLD_MARK, markTraceSid);
+            markTraceSid = 0ULL;
+        }
         HelixSynchronizer_AcquireBlocking(callerIsMutator);
         HelixBarrier_FlushAllMutatorSatb(heap);
         if (!helix_oldMarkQueuesNonEmpty(heap)) {
@@ -2208,6 +2232,9 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
         bool swFallback = helix_enterUnmanagedForGcWork(callerIsMutator);
         HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_MARK, 1, false);
         helix_leaveUnmanagedForGcWork(swFallback);
+    }
+    if (UNLIKELY(markTraceSid != 0ULL)) {
+        HelixTrace_ConcEnd(HELIX_TRACE_CONC_OLD_MARK, markTraceSid);
     }
     HelixSynchronizer_AcquireBlocking(callerIsMutator);
     HelixBarrier_FlushAllMutatorSatb(heap);
@@ -2277,9 +2304,17 @@ final_mark_in_stw:;
         atomic_thread_fence(memory_order_seq_cst);
         HelixSynchronizer_Release(callerIsMutator);
 
+        uint64_t weakTraceSid =
+            UNLIKELY(HelixTrace_IsEnabled()) ? HelixTrace_NextId() : 0ULL;
+        if (UNLIKELY(weakTraceSid != 0ULL)) {
+            HelixTrace_ConcBegin(HELIX_TRACE_CONC_WEAK_REF, weakTraceSid);
+        }
         bool swOldWeak = helix_enterUnmanagedForGcWork(callerIsMutator);
         HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_WEAK_PROC, 1, false);
         helix_leaveUnmanagedForGcWork(swOldWeak);
+        if (UNLIKELY(weakTraceSid != 0ULL)) {
+            HelixTrace_ConcEnd(HELIX_TRACE_CONC_WEAK_REF, weakTraceSid);
+        }
 
         // Tiny Post-Old-Weak STW: disarm HELIX_WEAK_PROC_OLD before reclaiming
         // dead Humongous and empty Old regions.
@@ -2953,6 +2988,11 @@ final_mark_in_stw:;
 
             // Enable cursor-resumable Young GC preemption across Phase 4.2,
             // Phase 4.3, and Phase 4.3b.
+            uint64_t evacTraceSid =
+                UNLIKELY(HelixTrace_IsEnabled()) ? HelixTrace_NextId() : 0ULL;
+            if (UNLIKELY(evacTraceSid != 0ULL)) {
+                HelixTrace_ConcBegin(HELIX_TRACE_CONC_OLD_EVAC, evacTraceSid);
+            }
             atomic_store_explicit(&heap->oldPhase4PreemptRequested, false,
                                   memory_order_release);
             atomic_store_explicit(&heap->oldPhase4Preemptible, true,
@@ -2998,6 +3038,9 @@ final_mark_in_stw:;
             atomic_store_explicit(&heap->oldPhase4PreemptRequested, false,
                                   memory_order_release);
             helix_waitYoungGcIdle(heap, callerIsMutator);
+            if (UNLIKELY(evacTraceSid != 0ULL)) {
+                HelixTrace_ConcEnd(HELIX_TRACE_CONC_OLD_EVAC, evacTraceSid);
+            }
 
             // 4.4 Short STW Finish-Group-g & Immediate Per-Group Reclamation
             HelixSynchronizer_AcquireBlocking(callerIsMutator);

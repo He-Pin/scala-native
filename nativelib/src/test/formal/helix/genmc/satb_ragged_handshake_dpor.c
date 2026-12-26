@@ -74,12 +74,15 @@ typedef struct MockMutator {
 
 static _Atomic(uint32_t) g_satbHandshakeEpoch = 0U;
 static _Atomic(SatbNode *) g_satbQueue = NULL;
+static _Atomic(uint64_t) g_satbPublishedBatches = 0ULL;
 
 static MockMutator g_t1;
 static MockMutator g_t2;
 
 static bool g_coordSawT1Clean = false;
 static bool g_coordSawT2UnmanagedClean = false;
+static uint64_t g_coordPubBefore = 0ULL;
+static uint64_t g_coordPubAfter = 0ULL;
 static int g_coordSeen1 = 0;
 static int g_coordSeen2 = 0;
 
@@ -88,6 +91,8 @@ static inline bool epochReached(uint32_t ack, uint32_t target) {
 }
 
 static void mpscPushSatb(SatbNode *n) {
+    atomic_fetch_add_explicit(&g_satbPublishedBatches, 1ULL,
+                              memory_order_release);
     SatbNode *old = atomic_load_explicit(&g_satbQueue, memory_order_relaxed);
     do {
         n->next = old;
@@ -163,8 +168,11 @@ static void *mutator2Entry(void *arg) {
 
 static void *coordinatorEntry(void *arg) {
     (void)arg;
-    // Coordinator bumps `satbHandshakeEpoch` and checks pending flags
+    // Coordinator snapshots monotonic `PublishedBatches`, bumps
+    // `satbHandshakeEpoch`, and checks pending flags
     // (`helix_runRaggedSatbPreDrain`).
+    g_coordPubBefore =
+        atomic_load_explicit(&g_satbPublishedBatches, memory_order_acquire);
 #ifdef HELIX_GENMC_BROKEN_MODEL
     uint32_t target = atomic_fetch_add_explicit(&g_satbHandshakeEpoch, 1U,
                                                 memory_order_relaxed) +
@@ -193,6 +201,8 @@ static void *coordinatorEntry(void *arg) {
     uint8_t p2 =
         atomic_load_explicit(&g_t2.satbHasPending, memory_order_seq_cst);
     g_coordSawT2UnmanagedClean = (p2 == 0U);
+    g_coordPubAfter =
+        atomic_load_explicit(&g_satbPublishedBatches, memory_order_acquire);
 
     drainSatbQueue(&g_coordSeen1, &g_coordSeen2);
     return NULL;
@@ -201,6 +211,7 @@ static void *coordinatorEntry(void *arg) {
 int main(void) {
     atomic_init(&g_satbHandshakeEpoch, 0U);
     atomic_init(&g_satbQueue, NULL);
+    atomic_init(&g_satbPublishedBatches, 0ULL);
 
     atomic_init(&g_t1.satbHasPending, 0U);
     atomic_init(&g_t1.satbAckEpoch, 0U);
@@ -235,14 +246,23 @@ int main(void) {
 
     // Property 2 (Unmanaged Pre-Flush Visibility): if Coordinator observed T2
     // in UNMANAGED state with `satbHasPending == 0`, payload 202 MUST already
-    // have been visible in Coordinator's immediate drain (before tail drain).
+    // have been visible in Coordinator's immediate drain (before tail drain)
+    // AND the monotonic published-batch counter MUST have advanced.
     if (g_coordSawT2UnmanagedClean) {
         assert(g_coordSeen2 == 1);
+        assert(g_coordPubAfter >= 1ULL);
+        if (g_coordPubBefore == 0ULL) {
+            assert(g_coordPubAfter > g_coordPubBefore);
+        }
     }
 
-    // Property 3 (Global Conservation): T2 always pre-flushes before exiting.
+    // Property 3 (Global Conservation & Monotonic Batch Exactness):
     assert(g_t2.count == 0);
     assert(g_coordSeen2 + tailSeen2 == 1);
     assert(g_t1.count + g_coordSeen1 + tailSeen1 == 1);
+    assert(g_coordPubAfter >= g_coordPubBefore);
+    assert(
+        atomic_load_explicit(&g_satbPublishedBatches, memory_order_acquire) ==
+        (uint64_t)(g_coordSeen1 + tailSeen1 + g_coordSeen2 + tailSeen2));
     return 0;
 }

@@ -80,6 +80,7 @@ static void pushChunkUnderTest(HelixWorkQueue *q, HelixWorkChunk *c) {
     // payload writes to the consumer stealing mpscHead.
     HelixWorkStripe *lane = &q->lanes[0];
     atomic_fetch_add_explicit(&lane->count, 1U, memory_order_seq_cst);
+    atomic_fetch_add_explicit(&lane->pushEpochs, 1ULL, memory_order_release);
     HelixWorkChunk *oldHead =
         atomic_load_explicit(&lane->mpscHead, memory_order_relaxed);
     do {
@@ -117,14 +118,19 @@ static void *consumer(void *arg) {
     // Drain all currently available chunks concurrently (not just 1) so GenMC
     // verifies transitive payload publication across chained `c2->next == c1`
     // nodes BEFORE `pthread_join`, rather than behind post-join HB.
+    uint64_t prevPub = 0ULL;
     HelixWorkChunk *c;
     while ((c = HelixWorkQueue_PopChunk(&g_q)) != NULL) {
         size_t cnt = HelixWorkQueue_ChunkCount(&g_q);
         assert(cnt <= 2U);
+        uint64_t pub = HelixWorkQueue_PublishedBatches(&g_q);
+        assert(pub >= prevPub && pub >= 1ULL && pub <= 2ULL);
+        prevPub = pub;
         recordChunk(c);
         HelixWorkQueue_RecycleChunk(&g_q, c);
     }
     assert(HelixWorkQueue_ChunkCount(&g_q) <= 2U);
+    assert(HelixWorkQueue_PublishedBatches(&g_q) >= prevPub);
     return NULL;
 }
 
@@ -154,6 +160,7 @@ int main(void) {
 
     assert(HelixWorkQueue_IsEmpty(&g_q));
     assert(HelixWorkQueue_ChunkCount(&g_q) == 0U);
+    assert(HelixWorkQueue_PublishedBatches(&g_q) == 2ULL);
     assert(atomic_load_explicit(&g_q.lanes[0].mpscHead, memory_order_acquire) ==
            NULL);
     assert(atomic_load_explicit(&g_q.lanes[0].count, memory_order_acquire) ==

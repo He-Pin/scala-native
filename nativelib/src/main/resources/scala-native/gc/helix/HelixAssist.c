@@ -3,6 +3,7 @@
 
 #include "HelixAssist.h"
 #include "HelixCollectorInternal.h"
+#include "HelixTrace.h"
 
 // =============================================================================
 // Sliding-Window CPU Leaky Bucket (Go BSD-3-Clause mgclimit.go Inspired)
@@ -500,6 +501,12 @@ bool HelixAssist_TryHelpActiveGC(HelixHeap *heap) {
         return false;
     }
 
+    uint64_t traceSid =
+        UNLIKELY(HelixTrace_IsEnabled()) ? HelixTrace_NextId() : 0ULL;
+    if (UNLIKELY(traceSid != 0ULL)) {
+        HelixTrace_ConcBegin(HELIX_TRACE_CONC_ASSIST, traceSid);
+    }
+
     bool didWork = false;
     if (yOpen) {
         didWork = assistYoungSlice(heap);
@@ -513,6 +520,10 @@ bool HelixAssist_TryHelpActiveGC(HelixHeap *heap) {
         !UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                        memory_order_acquire))) {
         didWork = assistOldMarkSlice(heap);
+    }
+
+    if (UNLIKELY(traceSid != 0ULL)) {
+        HelixTrace_ConcEnd(HELIX_TRACE_CONC_ASSIST, traceSid);
     }
 
     if (didWork) {

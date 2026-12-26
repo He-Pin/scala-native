@@ -638,6 +638,13 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t periodicGcIntervalNs;
     atomic_uint_fast64_t lastAnyGcEndNs;
     atomic_bool periodicGcRunning;
+    // Allocation-watermark quiescence guard for periodic idle GC: after a
+    // periodic sweep reclaims Young + half-full Old regions and decays free
+    // pages, subsequent idle ticks with zero allocation activity skip redundant
+    // collections until any mutator allocates or the interval is reconfigured.
+    atomic_uint_fast64_t periodicCleanAllocFingerprint;
+    atomic_bool periodicIdleClean;
+    atomic_uint_fast64_t periodicGcIdleSkipped;
     // Count of pinned Young/Survivor regions retained across the previous
     // Young GC (prevents csetCount=0/1 proactive spin loops; reset on heap
     // growth outside Young GC so mid-cycle unpins re-probe promptly), plus
@@ -851,6 +858,7 @@ typedef struct HelixHeap {
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t satbRaggedHandshakes;
     atomic_uint_fast64_t satbRaggedPreDrainsSaved;
     atomic_uint_fast64_t satbRaggedMutatorFlushes;
+    atomic_uint_fast64_t satbRaggedMonotonicConverged;
 
     // Bitmap-segmented movable indirect GC root handles (`StableRef[T]`).
     HelixStableRefRegistry stableRefs;

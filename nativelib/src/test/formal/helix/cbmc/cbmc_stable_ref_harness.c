@@ -33,14 +33,13 @@
 
 #ifdef __CPROVER__
 extern uint32_t nondet_uint32(void);
-extern uint64_t nondet_uint64(void);
 extern uintptr_t nondet_uintptr(void);
 extern bool nondet_bool(void);
 #else
 static uint32_t nondet_uint32(void) { return 0U; }
-static uint64_t nondet_uint64(void) { return 0ULL; }
 static uintptr_t nondet_uintptr(void) { return 0x1000U; }
 static bool nondet_bool(void) { return false; }
+#define __CPROVER_assume(x) ((void)(x))
 #endif
 
 static _Alignas(HELIX_STABLE_REF_BLOCK_ALIGN) HelixStableRefBlock g_blk;
@@ -69,7 +68,7 @@ static void modelCreate(HelixStableRefBlock *blk, size_t *activeCount,
     uint32_t idx = (uint32_t)HelixSwar_Ctz64(~mask);
     assert(idx < 4U);
     uint64_t bit = 1ULL << idx;
-    atomic_store_explicit(&blk->claimedMask, mask | bit, memory_order_acq_rel);
+    atomic_store_explicit(&blk->claimedMask, mask | bit, memory_order_release);
     (*activeCount)++;
     atomic_store_explicit(&blk->slots[idx], val, memory_order_release);
     atomic_fetch_or_explicit(&blk->activeMask, bit, memory_order_seq_cst);
@@ -89,7 +88,7 @@ static void modelDispose(HelixStableRefBlock *blk, size_t *activeCount,
 #else
     (void)prevActive;
 #endif
-    atomic_store_explicit(&blk->slots[idx], 0U, memory_order_acq_rel);
+    atomic_store_explicit(&blk->slots[idx], 0U, memory_order_release);
     atomic_fetch_and_explicit(&blk->claimedMask, ~bit, memory_order_release);
     if (*activeCount > 0U) {
         (*activeCount)--;

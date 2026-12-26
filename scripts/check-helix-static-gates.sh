@@ -70,11 +70,11 @@ GC_COMMON_DEFS=(
   -DSCALANATIVE_GC_CONFIG_METRICS_ENABLED=1
 )
 
-echo "=== [Static Gate 1/6] Clang -Wthread-safety & Availability ==="
+echo "=== [Static Gate 1/7] Clang -Wthread-safety & Availability ==="
 CC="$CC" "$ROOT/scripts/check-helix-thread-safety.sh"
 
 echo ""
-echo "=== [Static Gate 2/6] Roofline & Host Cache-Line Isolation ==="
+echo "=== [Static Gate 2/7] Roofline & Host Cache-Line Isolation ==="
 PYTHON="${PYTHON:-$(command -v python3 || true)}"
 if [[ -z "$PYTHON" ]]; then
   echo "ERROR: python3 is required for check-helix-static-gates.sh." >&2
@@ -83,11 +83,11 @@ fi
 "$PYTHON" "$ROOT/scripts/check-helix-roofline.py"
 
 echo ""
-echo "=== [Static Gate 3/6] Hot-Path SIMD / SWAR Instruction Budgets ==="
+echo "=== [Static Gate 3/7] Hot-Path SIMD / SWAR Instruction Budgets ==="
 CC="$CC" PYTHON="$PYTHON" "$ROOT/scripts/check-helix-mca.sh"
 
 echo ""
-echo "=== [Static Gate 4/6] Single-Threaded NO_MMU 0-OS-VM/0-Pthread Symbol Purity ==="
+echo "=== [Static Gate 4/7] Single-Threaded NO_MMU 0-OS-VM/0-Pthread Symbol Purity ==="
 NOMMU_DIR="$TMPWORK/nommu_objs"
 mkdir -p "$NOMMU_DIR"
 PIDS=()
@@ -115,23 +115,23 @@ if [[ "${#PIDS[@]}" -gt 0 ]]; then
   PIDS=()
 fi
 if [[ "$FAIL" -ne 0 || "$COUNT" -eq 0 ]]; then
-  echo "FAIL [Static Gate 4/6]: ST NO_MMU compile failed (count=$COUNT)." >&2
+  echo "FAIL [Static Gate 4/7]: ST NO_MMU compile failed (count=$COUNT)." >&2
   exit 1
 fi
 if ! NM_OUT="$(nm -u "$NOMMU_DIR"/*.o)"; then
-  echo "FAIL [Static Gate 4/6]: nm -u failed on ST NO_MMU objects." >&2
+  echo "FAIL [Static Gate 4/7]: nm -u failed on ST NO_MMU objects." >&2
   exit 1
 fi
 FORBIDDEN_SYMS="$(printf '%s\n' "$NM_OUT" | grep -E '(^|[[:space:]])_?(mmap(64)?|munmap|madvise|posix_madvise|mprotect|(mach_)?vm_(allocate|deallocate|protect|map)|pthread_[A-Za-z0-9_]+|sem_[A-Za-z0-9_]+)(@|$)' || true)"
 if [[ -n "$FORBIDDEN_SYMS" ]]; then
-  echo "FAIL [Static Gate 4/6]: Forbidden OS-VM/pthread symbols in ST NO_MMU objects:" >&2
+  echo "FAIL [Static Gate 4/7]: Forbidden OS-VM/pthread symbols in ST NO_MMU objects:" >&2
   echo "$FORBIDDEN_SYMS" >&2
   exit 1
 fi
 echo "  [PASS] Compiled $COUNT Helix TUs in ST NO_MMU mode with 0 OS-VM/pthread symbols."
 
 echo ""
-echo "=== [Static Gate 5/6] Embedded Playdate Cortex-M7 Freestanding & 32-bit Targets ==="
+echo "=== [Static Gate 5/7] Embedded Playdate Cortex-M7 Freestanding & 32-bit Targets ==="
 M7_INC="$TMPWORK/m7_freestanding_inc"
 mkdir -p "$M7_INC"
 cat > "$M7_INC/string.h" <<'EOF'
@@ -199,14 +199,14 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     PIDS=()
   fi
   if [[ "$FAIL" -ne 0 ]]; then
-    echo "FAIL [Static Gate 5/6]: WatchOS 32-bit ILP32 audit failed." >&2
+    echo "FAIL [Static Gate 5/7]: WatchOS 32-bit ILP32 audit failed." >&2
     exit 1
   fi
   echo "  [PASS] Apple WatchOS 32-bit ILP32 (armv7k + arm64_32, MT + ST NO_MMU) syntax audit."
 fi
 
 echo ""
-echo "=== [Static Gate 6/6] Clang Static Analyzer (clang --analyze, 0 warnings) ==="
+echo "=== [Static Gate 6/7] Clang Static Analyzer (clang --analyze, 0 warnings) ==="
 CSA_DIR="$TMPWORK/csa"
 mkdir -p "$CSA_DIR"
 CSA_LOGS=()
@@ -254,7 +254,7 @@ fi
 CSA_FAIL=0
 for ((i = 0; i < CSA_IDX; i++)); do
   if [[ "${CSA_RCS[$i]}" -ne 0 ]] || grep -qE "warning:|error:" "${CSA_LOGS[$i]}"; then
-    echo "FAIL [Static Gate 6/6]: Clang Static Analyzer failed in ${CSA_NAMES[$i]} (rc=${CSA_RCS[$i]}):" >&2
+    echo "FAIL [Static Gate 6/7]: Clang Static Analyzer failed in ${CSA_NAMES[$i]} (rc=${CSA_RCS[$i]}):" >&2
     cat "${CSA_LOGS[$i]}" >&2
     CSA_FAIL=1
   fi
@@ -284,6 +284,10 @@ fi
 echo ""
 echo "=== [Static Gate 6c] STW/TTSP Forensic Classifier & Regression Gate Self-Test ==="
 "$PYTHON" "$ROOT/scripts/check-helix-ttsp-gate.py" --self-test
+
+echo ""
+echo "=== [Static Gate 7/7] LLVM IR Transitive Call-Graph Gate (Signal / Barrier / STW) ==="
+"$PYTHON" "$ROOT/scripts/check-helix-calls.py" --cc "$CC" --root "$ROOT" --jobs "$JOBS"
 
 echo ""
 echo "=== ALL HELIX GC STATIC, EMBEDDED & ANALYZER GATES PASSED ==="

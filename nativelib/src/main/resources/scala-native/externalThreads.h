@@ -18,6 +18,13 @@ scalanative_thread_scope_t scalanative_enter_managed_automatic(void);
 void scalanative_leave_managed(scalanative_thread_scope_t scope);
 /* Nonzero while a guarded Scala entry is active on the current OS thread. */
 int scalanative_in_managed_scope(void);
+/* Gracefully shuts down the Scala Native runtime and GC before dynamic library
+ * unload (`dlclose` / `FreeLibrary`). Must be called outside any managed scope
+ * once all Scala threads and host calls into the library have quiesced.
+ * Returns SCALANATIVE_THREAD_SUCCESS (idempotent on repeated calls) or
+ * SCALANATIVE_THREAD_INVALID_OPERATION if called while initializing or inside
+ * a managed scope. */
+int scalanative_deinit(void);
 #ifdef __cplusplus
 }
 #endif

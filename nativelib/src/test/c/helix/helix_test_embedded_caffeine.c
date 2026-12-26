@@ -1,6 +1,7 @@
 // Helix GC C tests: embedded/No-MMU, BoxedPtr, Caffeine striping/MPSC/decay,
 // Wave C7 (Tests 66-74).
 #include "helix_test_common.h"
+#include "HelixTrace.h"
 
 // =============================================================================
 // Test 66: Wave 3.2 Pluggable No-MMU Backing Store (Contiguous SRAM Arena &
@@ -6966,4 +6967,283 @@ void test_scoped_pin_and_movable_stable_ref(void) {
            (unsigned long long)(afterFullGc ^ kMask), blocksAfterGrow,
            (unsigned long long)atomic_load_explicit(&mtCtx.ops,
                                                     memory_order_relaxed));
+}
+
+// =============================================================================
+// Test 88: Striped Monotonic PublishedBatches, Allocation-Watermark Idle
+//          Periodic GC Quiescence, Concurrent HelixTrace & GC Shutdown
+// =============================================================================
+static NOINLINE void t88_allocBurst(uint64_t baseId, int count) {
+    for (int i = 0; i < count; i++) {
+        TestNode *n = allocNode(baseId + (uint64_t)i);
+        assert(n != NULL);
+    }
+}
+
+void test_idle_periodic_monotonic_trace_and_shutdown(void) {
+    printf("[Test 88] Monotonic PublishedBatches, idle periodic GC watermark, "
+           "concurrent HelixTrace & scalanative_GC_shutdown...\n");
+    quiesceBgGcBegin();
+    quiesceBgGcEnd();
+
+    // 1. Striped `HelixWorkQueue_PublishedBatches`: strictly monotonic across
+    //    `PushChunk`, `PushItem`, `PopChunk` (never regresses on pop), and
+    //    resets cleanly on `ResetAfterFork`.
+    {
+        HelixWorkQueue wq;
+        HelixWorkQueue_Init(&wq);
+        assert(HelixWorkQueue_PublishedBatches(&wq) == 0ULL);
+
+        for (uintptr_t i = 1U; i <= 5U; i++) {
+            HelixWorkQueue_PushItem(&wq, (void *)i);
+        }
+        assert(HelixWorkQueue_PublishedBatches(&wq) == 5ULL);
+
+        void *batch[8];
+        for (size_t i = 0U; i < 8U; i++) {
+            batch[i] = (void *)(uintptr_t)(100U + i);
+        }
+        HelixWorkQueue_PushItems(&wq, batch, 8U);
+        assert(HelixWorkQueue_PublishedBatches(&wq) == 6ULL);
+
+        size_t popped = 0U;
+        HelixWorkChunk *c;
+        while ((c = HelixWorkQueue_PopChunk(&wq)) != NULL) {
+            popped += c->count;
+            // Must never regress when consumers drain chunks!
+            assert(HelixWorkQueue_PublishedBatches(&wq) == 6ULL);
+            HelixWorkQueue_RecycleChunk(&wq, c);
+        }
+        assert(popped == 13U);
+        assert(HelixWorkQueue_IsEmpty(&wq));
+        assert(HelixWorkQueue_PublishedBatches(&wq) == 6ULL);
+
+        HelixWorkQueue_TrimFreeLists(&wq);
+        assert(HelixWorkQueue_PublishedBatches(&wq) == 6ULL);
+        HelixWorkQueue_Destroy(&wq);
+    }
+
+    // 2. Live Old GC ragged SATB monotonic convergence (`satbQueue` zero-ABA
+    //    `PublishedBatches` check).
+    uint64_t monoBefore = atomic_load_explicit(
+        &helixHeap.satbRaggedMonotonicConverged, memory_order_relaxed);
+    t88_allocBurst(880000ULL, 64);
+    scrubStackFrame();
+    HelixCollector_CollectOld(&helixHeap, true);
+    uint64_t monoAfter = atomic_load_explicit(
+        &helixHeap.satbRaggedMonotonicConverged, memory_order_relaxed);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    assert(monoAfter > monoBefore);
+#else
+    (void)monoBefore;
+    (void)monoAfter;
+#endif
+
+    // 3. Allocation-watermark idle periodic GC quiescence:
+    //    - First tick after allocations cleans Young/Old and sets
+    //      `periodicIdleClean == true`;
+    //    - Subsequent ticks with zero allocation activity increment
+    //      `periodicGcIdleSkipped` with 0 redundant Young/Old GCs;
+    //    - Fresh allocation invalidates the fingerprint and triggers the next
+    //      periodic collection automatically.
+    uint64_t idleSkipsObserved = 0ULL;
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    {
+        HelixHeap_SetPeriodicGcIntervalNs(&helixHeap, 0ULL);
+        while (atomic_load_explicit(&helixHeap.periodicGcRunning,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.bgRequestYoung,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.bgRequestOld,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.youngGcActive,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.oldGcActive,
+                                    memory_order_acquire)) {
+            scalanative_GC_yield();
+            thread_yield();
+        }
+        t88_allocBurst(881000ULL, 128);
+        scrubStackFrame();
+        atomic_store_explicit(&helixHeap.periodicGcIdleSkipped, 0ULL,
+                              memory_order_release);
+        HelixHeap_SetPeriodicGcIntervalNs(&helixHeap, 30000000ULL); // 30ms
+
+        // Wait for initial periodic clean sweep to complete.
+        uint64_t t0 = Time_current_nanos();
+        while ((Time_current_nanos() - t0) < 5000000000ULL) {
+            scalanative_GC_yield();
+            if (atomic_load_explicit(&helixHeap.periodicIdleClean,
+                                     memory_order_acquire) &&
+                !atomic_load_explicit(&helixHeap.periodicGcRunning,
+                                      memory_order_acquire)) {
+                break;
+            }
+            thread_yield();
+        }
+        assert(atomic_load_explicit(&helixHeap.periodicIdleClean,
+                                    memory_order_acquire));
+
+        // Stay strictly idle (0 allocations) across >= 2 periodic intervals:
+        // must skip redundant collections with flat Young/Old GC counts.
+        uint64_t yClean =
+            atomic_load_explicit(&helixHeap.youngGcCount, memory_order_acquire);
+        uint64_t oClean =
+            atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire);
+        t0 = Time_current_nanos();
+        while ((Time_current_nanos() - t0) < 5000000000ULL) {
+            scalanative_GC_yield();
+            idleSkipsObserved = atomic_load_explicit(
+                &helixHeap.periodicGcIdleSkipped, memory_order_acquire);
+            if (idleSkipsObserved >= 2ULL) {
+                break;
+            }
+            thread_yield();
+        }
+        assert(idleSkipsObserved >= 2ULL);
+        assert(atomic_load_explicit(&helixHeap.youngGcCount,
+                                    memory_order_acquire) == yClean);
+        assert(atomic_load_explicit(&helixHeap.oldGcCount,
+                                    memory_order_acquire) == oClean);
+
+        // Fresh allocation must invalidate the watermark and wake periodic GC.
+        t88_allocBurst(882000ULL, 128);
+        scrubStackFrame();
+        bool retriggered = false;
+        t0 = Time_current_nanos();
+        while ((Time_current_nanos() - t0) < 5000000000ULL) {
+            scalanative_GC_yield();
+            if (atomic_load_explicit(&helixHeap.youngGcCount,
+                                     memory_order_acquire) > yClean ||
+                atomic_load_explicit(&helixHeap.oldGcCount,
+                                     memory_order_acquire) > oClean) {
+                retriggered = true;
+                break;
+            }
+            thread_yield();
+        }
+        HelixHeap_SetPeriodicGcIntervalNs(&helixHeap, 0ULL);
+        assert(retriggered);
+        while (atomic_load_explicit(&helixHeap.periodicGcRunning,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.bgRequestYoung,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.bgRequestOld,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.youngGcActive,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.oldGcActive,
+                                    memory_order_acquire)) {
+            scalanative_GC_yield();
+            thread_yield();
+        }
+    }
+#endif
+
+    // 4. Linux ftrace `trace_marker` concurrent & STW HelixTrace probes.
+    size_t traceEvents = 0U;
+#if defined(__linux__) && (UINTPTR_MAX == UINT64_MAX) &&                       \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    {
+        const char *tmpDir = getenv("TMPDIR");
+        if (tmpDir == NULL || tmpDir[0] == '\0') {
+            tmpDir = "/tmp";
+        }
+        char tracePath[512];
+        snprintf(tracePath, sizeof(tracePath), "%s/helix_t88_ftrace_%ld.log",
+                 tmpDir, (long)getpid());
+        unlink(tracePath);
+        assert(setenv("GC_HELIX_FTRACE_PATH", tracePath, 1) == 0);
+        HelixTrace_Shutdown();
+        HelixTrace_Init();
+        assert(HelixTrace_IsEnabled());
+
+        t88_allocBurst(883000ULL, 64);
+        scrubStackFrame();
+        HelixCollector_CollectYoung(&helixHeap, true);
+        HelixCollector_CollectOld(&helixHeap, true);
+
+        uint64_t sid = HelixTrace_NextId();
+        HelixTrace_ConcBegin(HELIX_TRACE_CONC_ASSIST, sid);
+        HelixTrace_ConcEnd(HELIX_TRACE_CONC_ASSIST, sid);
+        HelixTrace_ConcBegin(HELIX_TRACE_CONC_WEAK_REF, sid + 1ULL);
+        HelixTrace_ConcEnd(HELIX_TRACE_CONC_WEAK_REF, sid + 1ULL);
+
+        HelixTrace_Shutdown();
+        unsetenv("GC_HELIX_FTRACE_PATH");
+        assert(!HelixTrace_IsEnabled());
+
+        FILE *fp = fopen(tracePath, "rb");
+        assert(fp != NULL);
+        char traceBuf[65536];
+        size_t nRead = fread(traceBuf, 1U, sizeof(traceBuf) - 1U, fp);
+        fclose(fp);
+        unlink(tracePath);
+        traceBuf[nRead] = '\0';
+
+        size_t bCount = 0U;
+        size_t eCount = 0U;
+        for (size_t i = 0U; i < nRead; i++) {
+            if (i == 0U || traceBuf[i - 1U] == '\n') {
+                if (traceBuf[i] == 'B' && i + 1U < nRead &&
+                    traceBuf[i + 1U] == '|') {
+                    bCount++;
+                } else if (traceBuf[i] == 'E' && i + 1U < nRead &&
+                           traceBuf[i + 1U] == '|') {
+                    eCount++;
+                }
+            }
+        }
+        assert(bCount == eCount && bCount >= 4U);
+        assert(strstr(traceBuf, "HelixSTW_TTSP") != NULL);
+        assert(strstr(traceBuf, "HelixSTW_Work") != NULL);
+        assert(strstr(traceBuf, "HelixConc_OldMark") != NULL);
+        assert(strstr(traceBuf, "HelixConc_Assist") != NULL);
+        assert(strstr(traceBuf, "HelixConc_WeakRef") != NULL);
+        traceEvents = bCount;
+    }
+#endif
+
+    // 5. Idempotent heap shutdown (`HelixHeap_Shutdown` twice on an isolated
+    //    heap under all configs, plus real `scalanative_GC_shutdown()` twice
+    //    in a clean `fork()` child subprocess outside sanitizers).
+    {
+        HelixHeap *iso = helixTestAllocZeroedHeap();
+        HelixHeap_Init(iso, 2U * 1024U * 1024U, 4U * 1024U * 1024U);
+        assert(iso->initialized);
+        HelixHeap_Shutdown(iso);
+        assert(!iso->initialized);
+        HelixHeap_Shutdown(iso);
+        assert(!iso->initialized);
+        free(iso);
+    }
+
+    bool forkShutdownOk = false;
+#if !defined(_WIN32) && !defined(__SANITIZE_THREAD__) &&                       \
+    !defined(__SANITIZE_ADDRESS__)
+    {
+        fflush(stdout);
+        fflush(stderr);
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            HelixHeap_AfterForkChild(&helixHeap);
+            t88_allocBurst(884000ULL, 32);
+            HelixCollector_CollectYoung(&helixHeap, true);
+            scalanative_GC_shutdown();
+            scalanative_GC_shutdown();
+            _exit(0);
+        }
+        int status = 0;
+        pid_t wr = waitpid(pid, &status, 0);
+        assert(wr == pid);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        forkShutdownOk = true;
+    }
+#endif
+
+    printf("  [Test 88] PASS (PublishedBatches=OK, satbMono=%llu, "
+           "periodicIdleSkips=%llu, ftracePairs=%zu, shutdownFork=%s)\n",
+           (unsigned long long)monoAfter, (unsigned long long)idleSkipsObserved,
+           traceEvents, forkShutdownOk ? "OK" : "skipped-sanitizer");
 }

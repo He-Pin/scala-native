@@ -24,6 +24,7 @@ typedef ThreadRoutineReturnType(WINAPI *ThreadStartRoutine)(void *);
 typedef void *RoutineArgs;
 
 void scalanative_GC_init();
+void scalanative_GC_shutdown(void);
 void *scalanative_GC_alloc(Rtti *info, size_t size);
 void *scalanative_GC_alloc_small(Rtti *info, size_t size);
 void *scalanative_GC_alloc_large(Rtti *info, size_t size);

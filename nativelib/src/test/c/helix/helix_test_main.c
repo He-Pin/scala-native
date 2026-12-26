@@ -266,6 +266,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_async_signal_safe_crash_stack_walker},
     {"embedded_caffeine", "test_scoped_pin_and_movable_stable_ref",
      test_scoped_pin_and_movable_stable_ref},
+    {"embedded_caffeine", "test_idle_periodic_monotonic_trace_and_shutdown",
+     test_idle_periodic_monotonic_trace_and_shutdown},
 };
 
 int main(int argc, char **argv) {
