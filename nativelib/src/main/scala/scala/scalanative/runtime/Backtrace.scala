@@ -33,6 +33,15 @@ private[runtime] object Backtrace {
     final val empty = Position(null, null, 0)
   }
 
+  private def adjustReturnAddress(pc: Long): Long = {
+    val stripped =
+      if (LinktimeInfo.is32BitPlatform &&
+          (LinktimeInfo.target.arch == "arm" || LinktimeInfo.target.arch == "thumb"))
+        pc & ~1L
+      else pc
+    if (stripped > 0L) stripped - 1L else stripped
+  }
+
   def decodePosition(pc: Long): Position = {
     dwarfInfo match {
       case Some(info) =>
@@ -40,14 +49,17 @@ private[runtime] object Backtrace {
         // While the pc address retrieved from libunwind at runtime has the location of the memory into the virtual memory
         // at runtime. which has a random offset (called ASLR offset or slide) that is different for every run because of
         // Address Space Layout Randomization (ASLR) when the executable is built as PIE.
+        // Subtract 1 from return addresses so calls at the end of a function
+        // (e.g. tail/noreturn throw) stay strictly inside [lowPC, highPC).
         // Subtract the offset to match the pc address from libunwind (runtime) and address in debug info (compile/link time).
         // preferredImageBase is non-zero only for PE; it re-bases runtime PCs to
         // link-time VAs used in DWARF (ImageBase + RVA).
+        val adjustedPc = adjustReturnAddress(pc)
         val address =
           if (info.preferredImageBase != 0L)
-            pc - info.offset + info.preferredImageBase
+            adjustedPc - info.offset + info.preferredImageBase
           else
-            pc - info.offset
+            adjustedPc - info.offset
         val virtualAddress = if (LinktimeInfo.isLinux) {
           if (info.isPositionIndependentBinary) PIE.virtualAddress(address)
           else address
@@ -86,9 +98,14 @@ private[runtime] object Backtrace {
       else {
         val idx = from + (to - from - 1) / 2
         val die = dies(idx)
-        if (die.lowPC <= address && address <= die.highPC) Some(die)
+        val inRange =
+          if (die.highPC > die.lowPC)
+            die.lowPC <= address && address < die.highPC
+          else
+            die.lowPC == address
+        if (inRange) Some(die)
         else if (address < die.lowPC) binarySearch(from, idx)
-        else // die.highPC < address
+        else // die.highPC <= address
           binarySearch(idx + 1, to)
       }
     }

@@ -123,6 +123,54 @@ bool HelixSynchronizer_IsAccessPermissionFault(int sig, int si_code) {
 #endif
     return false;
 }
+
+static inline uintptr_t helixCrashStripPac(uintptr_t pc) {
+#if defined(__aarch64__)
+    // xpaclri is a hint instruction: no-op on cores without pointer auth.
+    register uintptr_t x30 __asm__("x30") = pc;
+    __asm__("hint #7" : "+r"(x30));
+    return x30;
+#else
+    return pc;
+#endif
+}
+
+size_t HelixSynchronizer_WalkCrashFrames(uintptr_t pc, uintptr_t fp,
+                                         uintptr_t stackLow,
+                                         uintptr_t stackHigh, uintptr_t *outIps,
+                                         size_t maxFrames) {
+    if (outIps == NULL || maxFrames == 0U) {
+        return 0U;
+    }
+    size_t count = 0U;
+    uintptr_t cleanPc = helixCrashStripPac(pc);
+    if (cleanPc != 0U) {
+        outIps[count++] = cleanPc;
+    }
+    const size_t recordBytes = 2U * sizeof(uintptr_t);
+    if (stackLow >= stackHigh || (stackHigh - stackLow) < recordBytes) {
+        return count;
+    }
+    const uintptr_t maxValidFp = stackHigh - recordBytes;
+    const uintptr_t alignMask = (uintptr_t)(sizeof(uintptr_t) - 1U);
+    while (count < maxFrames && fp != 0U) {
+        if ((fp & alignMask) != 0U || fp < stackLow || fp > maxValidFp) {
+            break;
+        }
+        const uintptr_t *record = (const uintptr_t *)fp;
+        uintptr_t nextFp = record[0];
+        uintptr_t retAddr = helixCrashStripPac(record[1]);
+        if (retAddr == 0U) {
+            break;
+        }
+        outIps[count++] = retAddr;
+        if (nextFp <= fp) {
+            break;
+        }
+        fp = nextFp;
+    }
+    return count;
+}
 #endif
 
 _Alignas(HELIX_CACHE_LINE_SIZE)
@@ -641,6 +689,11 @@ static void waitForResumption(MutatorThread *selfThread);
 #include <pthread.h>
 #include <ucontext.h>
 #include <unistd.h>
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU) &&                                   \
+    (defined(__linux__) || defined(__APPLE__))
+#include <dlfcn.h>
+#define HELIX_HAS_DLADDR 1
+#endif
 #ifdef __linux__
 #include <sys/syscall.h>
 #endif
@@ -652,6 +705,9 @@ static void waitForResumption(MutatorThread *selfThread);
 
 void **scalanative_GC_yieldpoint_trap = NULL;
 static uintptr_t cachedTrapPageSize = 0;
+#ifndef _WIN32
+static _Atomic(uintptr_t) g_helixImageBase = 0U;
+#endif
 
 static bool isTrapFault(const void *faultAddress, MutatorThread *self) {
     void **trap = scalanative_GC_yieldpoint_trap;
@@ -709,10 +765,10 @@ static struct sigaction *previousHandlerFor(int sig) {
 
 #ifndef HELIX_HAS_SHARED_SIGNAL_DIAGNOSTICS
 // Async-signal-safe fatal signal reporter matching PR #5082
-// SignalDiagnostics.c: zero heap allocation, zero stdio locks, zero unwinding;
-// writes bounded record directly to STDERR_FILENO, restores SIG_DFL, unblocks,
-// and re-raises `sig` so the OS preserves the original signal exit status and
-// core dump.
+// SignalDiagnostics.c: zero heap allocation, zero stdio locks, zero libunwind;
+// writes bounded header + raw-IP frame-pointer backtrace with cached image base
+// directly to STDERR_FILENO, restores SIG_DFL, unblocks, and re-raises `sig`
+// so the OS preserves the original signal exit status and core dump.
 static atomic_flag helixSignalReporting = ATOMIC_FLAG_INIT;
 
 static char *helixSigText(char *p, const char *s) {
@@ -744,29 +800,39 @@ helixSignalFatal(int sig, siginfo_t *info, void *context, const void *mutator,
                                           memory_order_relaxed)) {
         _exit(128 + sig);
     }
-    uintptr_t pc = 0, sp = 0;
+    uintptr_t pc = 0, sp = 0, fp = 0;
     ucontext_t *uc = (ucontext_t *)context;
     if (uc != NULL) {
 #if defined(__linux__) && defined(__x86_64__)
         pc = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
         sp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+        fp = (uintptr_t)uc->uc_mcontext.gregs[REG_RBP];
 #elif defined(__linux__) && defined(__i386__)
         pc = (uintptr_t)uc->uc_mcontext.gregs[REG_EIP];
         sp = (uintptr_t)uc->uc_mcontext.gregs[REG_ESP];
+        fp = (uintptr_t)uc->uc_mcontext.gregs[REG_EBP];
 #elif defined(__linux__) && defined(__aarch64__)
         pc = (uintptr_t)uc->uc_mcontext.pc;
         sp = (uintptr_t)uc->uc_mcontext.sp;
+        fp = (uintptr_t)uc->uc_mcontext.regs[29];
 #elif defined(__linux__) && defined(__arm__)
         pc = (uintptr_t)uc->uc_mcontext.arm_pc;
         sp = (uintptr_t)uc->uc_mcontext.arm_sp;
+        fp = (uintptr_t)uc->uc_mcontext.arm_fp;
 #elif defined(__APPLE__) && defined(__x86_64__)
         pc = (uintptr_t)uc->uc_mcontext->__ss.__rip;
         sp = (uintptr_t)uc->uc_mcontext->__ss.__rsp;
+        fp = (uintptr_t)uc->uc_mcontext->__ss.__rbp;
 #elif defined(__APPLE__) && defined(__aarch64__)
         pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
         sp = (uintptr_t)uc->uc_mcontext->__ss.__sp;
+        fp = (uintptr_t)uc->uc_mcontext->__ss.__fp;
 #endif
     }
+    pc = helixCrashStripPac(pc);
+    uintptr_t imageBase =
+        atomic_load_explicit(&g_helixImageBase, memory_order_acquire);
+
     char buffer[1024];
     char *p = helixSigText(buffer, "ScalaNative: fatal signal=");
     p = helixSigNumber(p, (unsigned)sig, 10);
@@ -795,6 +861,7 @@ helixSignalFatal(int sig, siginfo_t *info, void *context, const void *mutator,
     p = helixSigNumber(helixSigText(p, " tid="), (uintptr_t)syscall(SYS_gettid),
                        10);
 #endif
+    p = helixSigHexField(p, " image_base=", imageBase);
     p = helixSigHexField(p, " mutator=", (uintptr_t)mutator);
     p = helixSigHexField(p, " trap=", (uintptr_t)trap);
     p = helixSigNumber(helixSigText(p, " gc_stopping="), (uintptr_t)stopping,
@@ -802,6 +869,59 @@ helixSignalFatal(int sig, siginfo_t *info, void *context, const void *mutator,
     p = helixSigText(p, "\n");
     ssize_t written = write(STDERR_FILENO, buffer, (size_t)(p - buffer));
     (void)written;
+
+    // Emit bounded async-signal-safe raw-IP crash stack AFTER flushing the
+    // header line so crash metadata survives even if the stack is corrupted.
+    uintptr_t stackLow = 0U;
+    uintptr_t stackHigh = 0U;
+    const MutatorThread *m = (const MutatorThread *)mutator;
+    if (m != NULL && sp != 0U) {
+        uintptr_t mBottom = (uintptr_t)m->stackBottom;
+        if (mBottom > sp && (mBottom - sp) <= (64U * 1024U * 1024U)) {
+            stackLow = sp;
+            stackHigh = mBottom;
+        }
+    }
+    if (stackHigh > stackLow && info != NULL && code > 0 &&
+        (sig == SIGSEGV || sig == SIGBUS)) {
+        uintptr_t faultAddr = (uintptr_t)info->si_addr;
+        uintptr_t pageSize =
+            cachedTrapPageSize != 0U ? cachedTrapPageSize : (uintptr_t)4096U;
+        if (faultAddr >= stackLow && faultAddr < stackHigh) {
+            uintptr_t faultPageEnd = (faultAddr | (pageSize - 1U)) + 1U;
+            if (faultPageEnd > stackLow && faultPageEnd < stackHigh) {
+                stackLow = faultPageEnd;
+            }
+        }
+    }
+    uintptr_t crashIps[HELIX_CRASH_MAX_FRAMES];
+    size_t frameCount = HelixSynchronizer_WalkCrashFrames(
+        pc, fp, stackLow, stackHigh, crashIps, HELIX_CRASH_MAX_FRAMES);
+    if (frameCount > 0U) {
+        char hdr[128];
+        char *hp = helixSigText(hdr, "ScalaNative: crash stack (");
+        hp = helixSigNumber(hp, (uintptr_t)frameCount, 10);
+        hp = helixSigText(hp, " frames");
+        if (imageBase != 0U) {
+            hp = helixSigHexField(hp, ", image_base=", imageBase);
+        }
+        hp = helixSigText(hp, "):\n");
+        written = write(STDERR_FILENO, hdr, (size_t)(hp - hdr));
+        (void)written;
+        for (size_t fi = 0U; fi < frameCount; fi++) {
+            char line[128];
+            char *lp = helixSigText(line, "  #");
+            lp = helixSigNumber(lp, (uintptr_t)fi, 10);
+            lp = helixSigHexField(lp, " ", crashIps[fi]);
+            if (imageBase != 0U && crashIps[fi] >= imageBase) {
+                lp = helixSigHexField(lp, " (+", crashIps[fi] - imageBase);
+                lp = helixSigText(lp, ")");
+            }
+            lp = helixSigText(lp, "\n");
+            written = write(STDERR_FILENO, line, (size_t)(lp - line));
+            (void)written;
+        }
+    }
 
     struct sigaction action;
     memset(&action, 0, sizeof(action));
@@ -881,6 +1001,16 @@ static void setupTrapHandler(void) {
         exit(GetLastError());
     }
 #else
+#ifdef HELIX_HAS_DLADDR
+    {
+        Dl_info dli;
+        if (dladdr((const void *)&setupTrapHandler, &dli) != 0 &&
+            dli.dli_fbase != NULL) {
+            atomic_store_explicit(&g_helixImageBase, (uintptr_t)dli.dli_fbase,
+                                  memory_order_release);
+        }
+    }
+#endif
     struct sigaction sa;
     memset(&sa, 0, sizeof(struct sigaction));
     sigemptyset(&sa.sa_mask);

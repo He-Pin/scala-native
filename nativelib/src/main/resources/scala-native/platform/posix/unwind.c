@@ -66,11 +66,28 @@ int scalanative_unwind_get_proc_name(void *cursor, char *buffer, size_t length,
 #endif
 }
 
+static inline uintptr_t stripPointerAuthentication(uintptr_t pc) {
+#if defined(__aarch64__)
+    // xpaclri is a hint instruction: no-op on cores without pointer auth.
+    register uintptr_t x30 __asm__("x30") = pc;
+    __asm__("hint #7" : "+r"(x30));
+    return x30;
+#else
+    return pc;
+#endif
+}
+
 int scalanative_unwind_get_reg(void *cursor, int regnum, size_t *valp) {
 #ifdef __NetBSD__
     return UNW_EUNSPEC;
 #else
-    return unw_get_reg((unw_cursor_t *)cursor, regnum, (unw_word_t *)valp);
+    int res = unw_get_reg((unw_cursor_t *)cursor, regnum, (unw_word_t *)valp);
+#if defined(__aarch64__)
+    if (res == 0 && regnum == UNW_REG_IP && valp != NULL) {
+        *valp = (size_t)stripPointerAuthentication((uintptr_t)(*valp));
+    }
+#endif
+    return res;
 #endif
 }
 
@@ -95,7 +112,8 @@ static int dladdrName(const Dl_info *info, size_t ip, char *buffer,
         memcpy(buffer, info->dli_sname, name_len + 1);
     }
     if (offset != NULL) {
-        *offset = ip - (size_t)info->dli_saddr;
+        size_t saddr = (size_t)info->dli_saddr;
+        *offset = (ip >= saddr) ? (ip - saddr) : 0;
     }
     return 0;
 }
@@ -189,6 +207,14 @@ int scalanative_unwind_get_proc_name_by_ip(size_t ip, char *buffer,
     if (buffer == NULL || length == 0) {
         return UNW_EINVAL;
     }
+    ip = (size_t)stripPointerAuthentication((uintptr_t)ip);
+    // Return addresses after tail/noreturn calls may sit at the next symbol's
+    // entry point; probe `dladdr` at `ip - 1` (clearing Thumb LSB on 32-bit
+    // ARM) so we resolve the calling function rather than its neighbor.
+    uintptr_t lookupIp = (uintptr_t)ip & ~SCALANATIVE_THUMB_BIT;
+    if (lookupIp > 0) {
+        lookupIp -= 1;
+    }
 #if defined(SCALANATIVE_SYMBOL_TABLE)
     uintptr_t start = functionStart(ip);
     size_t tableOffset = 0;
@@ -199,7 +225,7 @@ int scalanative_unwind_get_proc_name_by_ip(size_t ip, char *buffer,
     bool found = false;
 #if defined(SCALANATIVE_SYMBOL_TABLE)
     if (inTable && start == 0) {
-        found = dladdr((void *)ip, &info) != 0;
+        found = dladdr((void *)lookupIp, &info) != 0;
     }
     if (inTable &&
         (start != 0 || !found || !exportedCloser(&info, ip, tableOffset))) {
@@ -209,7 +235,7 @@ int scalanative_unwind_get_proc_name_by_ip(size_t ip, char *buffer,
         return 0;
     }
 #endif
-    if (!found && dladdr((void *)ip, &info) == 0) {
+    if (!found && dladdr((void *)lookupIp, &info) == 0) {
         buffer[0] = '\0';
         return UNW_ENOINFO;
     }

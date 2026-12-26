@@ -6403,3 +6403,161 @@ void test_hot_free_magazine_parallel_final_mark_and_old_batch_reclaim(void) {
            (unsigned long long)(refillsAfter - refillsBefore),
            (unsigned long long)fmWork);
 }
+
+// =============================================================================
+// Test 86: Async-Signal-Safe Bare-IP Crash Stack Walker & SIGSEGV Subprocess
+// =============================================================================
+#if !defined(_WIN32) && defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) &&        \
+    !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#define HELIX_T86_RUN_SIGSEGV_SUBPROCESS 1
+#endif
+#else
+#define HELIX_T86_RUN_SIGSEGV_SUBPROCESS 1
+#endif
+#endif
+
+#ifdef HELIX_T86_RUN_SIGSEGV_SUBPROCESS
+static NOINLINE void t86_crashLeaf(volatile int *badPtr) { *badPtr = 42; }
+static NOINLINE void t86_crashCaller(volatile int *badPtr) {
+    t86_crashLeaf(badPtr);
+    __asm__ volatile("" ::: "memory");
+}
+#endif
+
+void test_async_signal_safe_crash_stack_walker(void) {
+    printf("[Test 86] Async-signal-safe crash stack walker & fatal SIGSEGV "
+           "raw-IP output...\n");
+#ifndef _WIN32
+    // 1. Valid synthetic 3-frame FP chain within [stackLow, stackHigh).
+    uintptr_t fakeStack[16];
+    memset(fakeStack, 0, sizeof(fakeStack));
+    uintptr_t sLow = (uintptr_t)&fakeStack[0];
+    uintptr_t sHigh = (uintptr_t)&fakeStack[16];
+    // Frame 0 at fakeStack[2] -> nextFp = &fakeStack[6], ret = 0x1001
+    fakeStack[2] = (uintptr_t)&fakeStack[6];
+    fakeStack[3] = (uintptr_t)0x1001U;
+    // Frame 1 at fakeStack[6] -> nextFp = &fakeStack[10], ret = 0x2002
+    fakeStack[6] = (uintptr_t)&fakeStack[10];
+    fakeStack[7] = (uintptr_t)0x2002U;
+    // Frame 2 at fakeStack[10] -> nextFp = 0, ret = 0x3003
+    fakeStack[10] = 0U;
+    fakeStack[11] = (uintptr_t)0x3003U;
+
+    uintptr_t ips[HELIX_CRASH_MAX_FRAMES];
+    size_t n = HelixSynchronizer_WalkCrashFrames(
+        (uintptr_t)0x0500U, (uintptr_t)&fakeStack[2], sLow, sHigh, ips,
+        HELIX_CRASH_MAX_FRAMES);
+    assert(n == 4U);
+    assert(ips[0] == (uintptr_t)0x0500U);
+    assert(ips[1] == (uintptr_t)0x1001U);
+    assert(ips[2] == (uintptr_t)0x2002U);
+    assert(ips[3] == (uintptr_t)0x3003U);
+
+    // 2. Misaligned FP must stop immediately without dereferencing.
+    n = HelixSynchronizer_WalkCrashFrames((uintptr_t)0x0500U,
+                                          (uintptr_t)&fakeStack[2] | 1U, sLow,
+                                          sHigh, ips, HELIX_CRASH_MAX_FRAMES);
+    assert(n == 1U && ips[0] == (uintptr_t)0x0500U);
+
+    // 3. Out-of-bounds FP (< stackLow, > stackHigh - 2*word, or UINTPTR_MAX)
+    //    must stop safely without reading memory.
+    n = HelixSynchronizer_WalkCrashFrames((uintptr_t)0x0500U,
+                                          (uintptr_t)&fakeStack[15], sLow,
+                                          sHigh, ips, HELIX_CRASH_MAX_FRAMES);
+    assert(n == 1U && ips[0] == (uintptr_t)0x0500U);
+    n = HelixSynchronizer_WalkCrashFrames(
+        (uintptr_t)0x0500U, (uintptr_t)(sLow - sizeof(uintptr_t)), sLow, sHigh,
+        ips, HELIX_CRASH_MAX_FRAMES);
+    assert(n == 1U && ips[0] == (uintptr_t)0x0500U);
+    n = HelixSynchronizer_WalkCrashFrames(
+        (uintptr_t)0x0500U, UINTPTR_MAX - sizeof(uintptr_t) + 1U,
+        UINTPTR_MAX - 16U, UINTPTR_MAX, ips, HELIX_CRASH_MAX_FRAMES);
+    assert(n == 1U && ips[0] == (uintptr_t)0x0500U);
+
+    // 4. Non-monotonic / cyclic FP (nextFp <= fp) must terminate immediately.
+    fakeStack[6] = (uintptr_t)&fakeStack[2]; // cycle back to lower address
+    n = HelixSynchronizer_WalkCrashFrames((uintptr_t)0x0500U,
+                                          (uintptr_t)&fakeStack[2], sLow, sHigh,
+                                          ips, HELIX_CRASH_MAX_FRAMES);
+    assert(n == 3U);
+    assert(ips[1] == (uintptr_t)0x1001U && ips[2] == (uintptr_t)0x2002U);
+
+    // 5. Zero return address stops walk cleanly (matches coroutine entry).
+    fakeStack[6] = (uintptr_t)&fakeStack[10];
+    fakeStack[7] = 0U;
+    n = HelixSynchronizer_WalkCrashFrames((uintptr_t)0x0500U,
+                                          (uintptr_t)&fakeStack[2], sLow, sHigh,
+                                          ips, HELIX_CRASH_MAX_FRAMES);
+    assert(n == 2U && ips[1] == (uintptr_t)0x1001U);
+
+    // 6. Deep 80-frame chain truncates cleanly at HELIX_CRASH_MAX_FRAMES (64).
+    uintptr_t deepStack[160];
+    for (size_t k = 0U; k < 80U; k++) {
+        deepStack[k * 2U] =
+            (k + 1U < 80U) ? (uintptr_t)&deepStack[(k + 1U) * 2U] : 0U;
+        deepStack[k * 2U + 1U] = (uintptr_t)(0x10000U + k);
+    }
+    n = HelixSynchronizer_WalkCrashFrames(
+        (uintptr_t)0x0900U, (uintptr_t)&deepStack[0], (uintptr_t)&deepStack[0],
+        (uintptr_t)&deepStack[160], ips, HELIX_CRASH_MAX_FRAMES);
+    assert(n == HELIX_CRASH_MAX_FRAMES);
+    assert(ips[0] == (uintptr_t)0x0900U);
+    assert(ips[1] == (uintptr_t)0x10000U);
+    assert(ips[HELIX_CRASH_MAX_FRAMES - 1U] ==
+           (uintptr_t)(0x10000U + (HELIX_CRASH_MAX_FRAMES - 2U)));
+
+    // 7. Live fork()-isolated fatal SIGSEGV subprocess checks that
+    //    helixSignalFatal prints both header (`image_base=0x`) and raw-IP
+    //    `ScalaNative: crash stack (` lines to stderr without deadlocking.
+    bool subprocessChecked = false;
+#ifdef HELIX_T86_RUN_SIGSEGV_SUBPROCESS
+    quiesceBgGcBegin();
+    int pipeFds[2];
+    assert(pipe(pipeFds) == 0);
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(pipeFds[0]);
+        (void)dup2(pipeFds[1], STDERR_FILENO);
+        close(pipeFds[1]);
+        void *faultPage =
+            mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (faultPage == MAP_FAILED) {
+            _exit(2);
+        }
+        t86_crashCaller((volatile int *)faultPage);
+        _exit(0);
+    }
+    close(pipeFds[1]);
+    char errBuf[4096];
+    size_t errLen = 0U;
+    while (errLen + 1U < sizeof(errBuf)) {
+        ssize_t r =
+            read(pipeFds[0], errBuf + errLen, sizeof(errBuf) - 1U - errLen);
+        if (r <= 0) {
+            break;
+        }
+        errLen += (size_t)r;
+    }
+    close(pipeFds[0]);
+    errBuf[errLen] = '\0';
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
+    assert(strstr(errBuf, "ScalaNative: fatal signal=11") != NULL);
+    assert(strstr(errBuf, "image_base=0x") != NULL);
+    assert(strstr(errBuf, "ScalaNative: crash stack (") != NULL);
+    assert(strstr(errBuf, "  #0 0x") != NULL);
+    subprocessChecked = true;
+#endif
+    printf("  [Test 86] PASS (WalkCrashFrames valid/misaligned/OOB/cycle/"
+           "zero-ret/cap64 OK, live SIGSEGV subprocess=%s)\n",
+           subprocessChecked ? "OK" : "skipped-sanitizer");
+#else
+    printf("  [Test 86] PASS (POSIX-only crash walker skipped on Win32)\n");
+#endif
+}

@@ -1,11 +1,11 @@
 package scala.scalanative.runtime
 
 import java.util.Arrays
+import java.util.concurrent.atomic.AtomicReferenceArray
 
 import scala.collection.mutable
 
 import scala.scalanative.meta.LinktimeInfo
-import scala.scalanative.meta.LinktimeInfo.isMultithreadingEnabled
 import scala.scalanative.unsafe._
 import scala.scalanative.unsigned._
 
@@ -27,8 +27,7 @@ private[runtime] object StackTrace {
         if (!hasNext) throw new NoSuchElementException("no more stack frames")
         val addr = raw(idx)
         idx += 1
-        implicit val tlContext: Context = ThreadLocalContext.get()
-        tlContext.cache.getOrElseUpdate(addr, makeStackTraceElement(addr))
+        lookupOrCreateElement(addr)
       }
     }
       .dropWhile { elem =>
@@ -79,17 +78,26 @@ private[runtime] object StackTrace {
     if (null eq thread)
       return emptyStackTrace
 
-    implicit val tlContext: Context = ThreadLocalContext.get()
-    val context = tlContext.unwindContext
-    if (unwind.get_context(context) < 0)
+    // Allocate unwind cursor/context off-heap for the duration of the walk so
+    // threads never permanently pin GC heap regions or leak TLS buffers.
+    val cursorSize = alignUp16(unwind.sizeOfCursor)
+    val contextSize = alignUp16(unwind.sizeOfContext)
+    val totalSize = cursorSize + contextSize
+    val rawBuf = ffi.malloc(Intrinsics.castIntToRawSizeUnsigned(totalSize))
+    if (rawBuf == null)
       return emptyStackTrace
 
-    val cursor = tlContext.unwindCursor
-    if (unwind.init_local(cursor, context) < 0)
-      return emptyStackTrace
-    val ip = tlContext.ip
+    val bufPtr = fromRawPtr[Byte](rawBuf)
+    val cursor = bufPtr
+    val context = bufPtr + cursorSize
+    val ip = Intrinsics.stackalloc[RawSize]()
     try {
       thread.isFillingStackTrace = true
+      ffi.memset(rawBuf, 0, Intrinsics.castIntToRawSizeUnsigned(totalSize))
+      if (unwind.get_context(context) < 0)
+        return emptyStackTrace
+      if (unwind.init_local(cursor, context) < 0)
+        return emptyStackTrace
 
       var buffer = new scala.Array[Long](32)
       var count = 0
@@ -108,9 +116,11 @@ private[runtime] object StackTrace {
       Arrays.copyOf(buffer, count)
     } finally {
       thread.isFillingStackTrace = false
+      ffi.free(rawBuf)
     }
 
   }
+
   private[runtime] def materializeStackTrace(
       raw: scala.Array[Long]
   ): scala.Array[StackTraceElement] = {
@@ -118,7 +128,6 @@ private[runtime] object StackTrace {
     if (raw.isEmpty)
       return emptyStackTrace
 
-    implicit val tlContext: Context = ThreadLocalContext.get()
     val buffer = scala.Array.newBuilder[StackTraceElement]
     buffer.sizeHint(raw.length)
 
@@ -130,10 +139,7 @@ private[runtime] object StackTrace {
        * current function is expensive, so we cache stack trace elements
        * based on current instruction pointer.
        */
-      val elem = tlContext.cache.getOrElseUpdate(
-        addr,
-        makeStackTraceElement(addr)
-      )
+      val elem = lookupOrCreateElement(addr)
       buffer += elem
 
       // Stack trace cleanup
@@ -164,12 +170,20 @@ private[runtime] object StackTrace {
     if (LinktimeInfo.asanEnabled)
       return emptyStackTrace
 
-    implicit val tlContext: Context = ThreadLocalContext.get()
-    val cursor = tlContext.unwindCursor
-    val context = tlContext.unwindContext
-    val ip = tlContext.ip
+    val cursorSize = alignUp16(unwind.sizeOfCursor)
+    val contextSize = alignUp16(unwind.sizeOfContext)
+    val totalSize = cursorSize + contextSize
+    val rawBuf = ffi.malloc(Intrinsics.castIntToRawSizeUnsigned(totalSize))
+    if (rawBuf == null)
+      return emptyStackTrace
+
+    val bufPtr = fromRawPtr[Byte](rawBuf)
+    val cursor = bufPtr
+    val context = bufPtr + cursorSize
+    val ip = Intrinsics.stackalloc[RawSize]()
     try {
       thread.isFillingStackTrace = true
+      ffi.memset(rawBuf, 0, Intrinsics.castIntToRawSizeUnsigned(totalSize))
       val buffer = scala.Array.newBuilder[StackTraceElement]
       if (unwind.get_context(context) < 0)
         return emptyStackTrace
@@ -185,10 +199,7 @@ private[runtime] object StackTrace {
            * current function is expensive, so we cache stack trace elements
            * based on current instruction pointer.
            */
-          val elem = tlContext.cache.getOrElseUpdate(
-            addr,
-            makeStackTraceElement(addr)
-          )
+          val elem = lookupOrCreateElement(addr)
           buffer += elem
 
           if (frames < 4) {
@@ -207,6 +218,7 @@ private[runtime] object StackTrace {
       buffer.result()
     } finally {
       thread.isFillingStackTrace = false
+      ffi.free(rawBuf)
     }
   }
 
@@ -216,10 +228,7 @@ private[runtime] object StackTrace {
       !LinktimeInfo.is32BitPlatform &&
       LinktimeInfo.sourceLevelDebuging.generateFunctionSourcePositions
 
-  private def makeStackTraceElement(
-      ip: Long
-  )(implicit tlContext: Context): StackTraceElement = {
-
+  private def makeStackTraceElement(ip: Long): StackTraceElement = {
     val position =
       if (hasDebugInfo) Backtrace.decodePosition(ip)
       else Backtrace.Position.empty
@@ -230,8 +239,15 @@ private[runtime] object StackTrace {
     }
 
     def withNameFromUnwind() = {
-      import Context._
-      val symbol = tlContext.freshSymbolBuffer
+      val symbolRaw = Intrinsics.stackalloc[CChar](
+        Intrinsics.castIntToRawSizeUnsigned(Context.SymbolMaxLength)
+      )
+      ffi.memset(
+        symbolRaw,
+        0,
+        Intrinsics.castIntToRawSizeUnsigned(Context.SymbolMaxLength)
+      )
+      val symbol: CString = fromRawPtr(symbolRaw)
       val offset = Intrinsics.stackalloc[Long]()
       // Use address-based lookup instead of cursor-based.
       // This is required for materializeStackTrace where the cursor
@@ -239,13 +255,13 @@ private[runtime] object StackTrace {
       unwind.get_proc_name_by_ip(
         Intrinsics.castLongToRawSize(ip),
         symbol,
-        Intrinsics.castIntToRawSize(SymbolMaxLength),
+        Intrinsics.castIntToRawSize(Context.SymbolMaxLength),
         offset
       )
       // Make sure the name is definitely 0-terminated.
       // Unmangler is going to use strlen on this name and its
       // behavior is not defined for non-zero-terminated strings.
-      symbol(SymbolMaxLength - 1) = 0.toByte
+      symbol(Context.SymbolMaxLength - 1) = 0.toByte
 
       parseStackTraceElement(symbol, position)
     }
@@ -259,9 +275,25 @@ private[runtime] object StackTrace {
   private def parseStackTraceElement(
       sym: CString,
       position: Backtrace.Position
-  )(implicit tlContext: Context): StackTraceElement = {
-    val className: Ptr[CChar] = tlContext.freshClassNameBuffer
-    val methodName: Ptr[CChar] = tlContext.freshMethodNameBuffer
+  ): StackTraceElement = {
+    val classNameRaw = Intrinsics.stackalloc[CChar](
+      Intrinsics.castIntToRawSizeUnsigned(Context.ClassNameMaxLength)
+    )
+    val methodNameRaw = Intrinsics.stackalloc[CChar](
+      Intrinsics.castIntToRawSizeUnsigned(Context.MethodNameMaxLength)
+    )
+    ffi.memset(
+      classNameRaw,
+      0,
+      Intrinsics.castIntToRawSizeUnsigned(Context.ClassNameMaxLength)
+    )
+    ffi.memset(
+      methodNameRaw,
+      0,
+      Intrinsics.castIntToRawSizeUnsigned(Context.MethodNameMaxLength)
+    )
+    val className: CString = fromRawPtr(classNameRaw)
+    val methodName: CString = fromRawPtr(methodNameRaw)
     SymbolFormatter.fromSymbol(
       sym = sym,
       classNameOut = className,
@@ -276,54 +308,56 @@ private[runtime] object StackTrace {
     )
   }
 
-  private object ThreadLocalContext extends InheritableThreadLocal[Context] {
-    override protected def initialValue(): Context =
-      new Context(mutable.LongMap.empty, ByteArray.alloc(Context.DataSize))
+  @inline private def alignUp16(size: Int): Int =
+    (size + 15) & ~15
 
-    override def childValue(fromParent: Context): Context = {
-      val cache = mutable.LongMap.empty[StackTraceElement]
-      cache ++= fromParent.cache
-      new Context(cache, ByteArray.alloc(Context.DataSize))
-    }
+  private final val MaxLocalCacheSize = 512
+  private final val GlobalCacheShift = 10
+  private final val GlobalCacheSize = 1 << GlobalCacheShift
+  private final val GlobalCacheMask = GlobalCacheSize - 1
+
+  private final class GlobalCacheEntry(
+      val ip: Long,
+      val elem: StackTraceElement
+  )
+
+  // Shared lock-free direct-mapped L2 cache gives newly spawned threads O(1)
+  // symbolication hits without InheritableThreadLocal copying or GC.pin.
+  private val globalCache =
+    new AtomicReferenceArray[GlobalCacheEntry](GlobalCacheSize)
+
+  private val localCache = new ThreadLocal[mutable.LongMap[StackTraceElement]] {
+    override protected def initialValue(): mutable.LongMap[StackTraceElement] =
+      mutable.LongMap.empty
   }
+
+  private def lookupOrCreateElement(addr: Long): StackTraceElement = {
+    val tlCache = localCache.get()
+    val local = tlCache.getOrNull(addr)
+    if (local ne null) return local
+
+    val slot =
+      ((addr * 0x9e3779b97f4a7c15L) >>> (64 - GlobalCacheShift)).toInt & GlobalCacheMask
+    val shared = globalCache.get(slot)
+    val elem =
+      if ((shared ne null) && shared.ip == addr) shared.elem
+      else {
+        val created = makeStackTraceElement(addr)
+        globalCache.set(slot, new GlobalCacheEntry(addr, created))
+        created
+      }
+
+    if (tlCache.size >= MaxLocalCacheSize) {
+      tlCache.clear()
+    }
+    tlCache.update(addr, elem)
+    elem
+  }
+
   private object Context {
     final val SymbolMaxLength = 512
     final val NameMaxLength = 256
     final val ClassNameMaxLength = NameMaxLength
     final val MethodNameMaxLength = NameMaxLength
-
-    final val SymbolBufferOffset = 0
-    final val ClassNameBufferOffset = SymbolBufferOffset + SymbolMaxLength
-    final val MethodNameBufferOffset =
-      ClassNameBufferOffset + ClassNameMaxLength
-    final val UnwindCursorOffset = MethodNameBufferOffset + MethodNameMaxLength
-    final val UnwindContextOffset = UnwindCursorOffset + unwind.sizeOfCursor
-    final val IPOffset = UnwindContextOffset + unwind.sizeOfContext
-    final val DataSize = IPOffset + 8
-  }
-  private class Context(
-      val cache: mutable.LongMap[StackTraceElement],
-      val data: ByteArray
-  ) {
-    // The unwind cursor kept in `data` points into `data` itself.
-    GC.pin(Intrinsics.castObjectToRawPtr(data))
-
-    def freshAt(offset: Int, size: Int): Ptr[Byte] = {
-      ffi.memset(
-        data.atRawUnsafe(offset),
-        0,
-        Intrinsics.castIntToRawSizeUnsigned(size)
-      )
-      data.atUnsafe(offset)
-    }
-    import Context._
-    def freshSymbolBuffer = freshAt(SymbolBufferOffset, SymbolMaxLength)
-    def freshClassNameBuffer =
-      freshAt(ClassNameBufferOffset, ClassNameMaxLength)
-    def freshMethodNameBuffer =
-      freshAt(MethodNameBufferOffset, MethodNameMaxLength)
-    def unwindCursor = data.atUnsafe(UnwindCursorOffset)
-    def unwindContext = data.atUnsafe(UnwindContextOffset)
-    def ip = data.atUnsafe(IPOffset).rawptr
   }
 }
