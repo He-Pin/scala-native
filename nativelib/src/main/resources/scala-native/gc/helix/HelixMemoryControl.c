@@ -1919,6 +1919,9 @@ uint32_t HelixMemoryControl_PretouchStep(HelixHeap *heap,
     for (uint32_t i = 0U; i < batchCount; i++) {
         uint32_t id = batch[i];
         HelixRegion *r = &heap->regions[id];
+        if (UNLIKELY(!helix_ensureCleanSpanCommitted(heap, id, 1U))) {
+            break;
+        }
         uintptr_t base =
             HelixRegion_Base(heap->heapBase, heap->regionShift, id);
         uintptr_t end = base + heap->regionSize;

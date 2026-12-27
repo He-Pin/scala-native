@@ -28,8 +28,6 @@
 #endif
 #ifdef __APPLE__
 #include <mach/vm_statistics.h>
-#define HELIX_VM_TAG_HEAP 247
-#define HELIX_VM_TAG_METADATA 248
 #endif
 #ifdef __linux__
 #include <sys/prctl.h>

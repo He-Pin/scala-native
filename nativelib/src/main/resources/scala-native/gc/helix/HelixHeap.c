@@ -2635,6 +2635,47 @@ bool HelixHeap_TryGrow(HelixHeap *heap, uint32_t additionalRegions) {
     return ok;
 }
 
+void HelixHeap_GetUsage(HelixHeap *heap, size_t *outTotal, size_t *outFree) {
+    mutex_lock(&heap->regionLock);
+    size_t totalBytes =
+        atomic_load_explicit(&heap->heapCommittedBytes, memory_order_relaxed);
+    uint64_t freeRegions =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+    mutex_unlock(&heap->regionLock);
+    size_t freeBytes = (size_t)(freeRegions * (uint64_t)heap->regionSize);
+    if (freeBytes > totalBytes) {
+        freeBytes = totalBytes;
+    }
+    if (outTotal != NULL) {
+        *outTotal = totalBytes;
+    }
+    if (outFree != NULL) {
+        *outFree = freeBytes;
+    }
+}
+
+bool helix_ensureCleanSpanCommitted(HelixHeap *heap, uint32_t startId,
+                                    uint32_t span) {
+#if defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    if (span == 0U || heap == NULL || heap->backingStore == NULL ||
+        !heap->backingStore->supportsVirtualOvercommit ||
+        !heap->backingStore->supportsPageRelease ||
+        heap->backingStore->commit == NULL) {
+        return true;
+    }
+    uintptr_t base =
+        HelixRegion_Base(heap->heapBase, heap->regionShift, startId);
+    size_t len = (size_t)span * heap->regionSize;
+    return heap->backingStore->commit(heap->backingStore->ctx, (void *)base,
+                                      len);
+#else
+    (void)heap;
+    (void)startId;
+    (void)span;
+    return true;
+#endif
+}
+
 void HelixHeap_AccountRegionStateChange(HelixHeap *heap,
                                         HelixRegionState oldState,
                                         HelixRegionState newState) {
@@ -3303,6 +3344,22 @@ retry_alloc_region:
     }
 activate_region_locked:;
     HelixRegion *r = &heap->regions[id];
+    if (r->decayState == HELIX_REGION_DECAY_CLEAN &&
+        UNLIKELY(!helix_ensureCleanSpanCommitted(heap, id, 1U))) {
+        if (fromReclaimSteal) {
+            atomic_store_explicit(&r->state, HELIX_REGION_FREE,
+                                  memory_order_release);
+            helixFreeBitmapAddLocked(heap, id);
+            atomic_fetch_add_explicit(&heap->freeRegionCount, 1,
+                                      memory_order_release);
+            atomic_fetch_sub_explicit(&heap->reclaimStealsInFlight, 1U,
+                                      memory_order_release);
+        } else {
+            helixFreeBitmapAddLocked(heap, id);
+        }
+        mutex_unlock(&heap->regionLock);
+        return NULL;
+    }
     HelixFreqSketch_Increment(&heap->decayChurnSketch, id);
     uint8_t prevDecay = r->decayState;
     r->decayState = HELIX_REGION_DECAY_DIRTY;
@@ -3682,6 +3739,19 @@ HelixRegion *helix_allocHumongousRegionsMode(HelixHeap *heap, uint32_t span,
                                 ? freeBitmapFindRunLocked(heap, committed, span)
                                 : UINT32_MAX;
         if (runStart != UINT32_MAX) {
+            bool anyClean = false;
+            for (uint32_t k = 0; k < span; k++) {
+                if (heap->regions[runStart + k].decayState ==
+                    HELIX_REGION_DECAY_CLEAN) {
+                    anyClean = true;
+                    break;
+                }
+            }
+            if (anyClean && UNLIKELY(!helix_ensureCleanSpanCommitted(
+                                heap, runStart, span))) {
+                mutex_unlock(&heap->regionLock);
+                return NULL;
+            }
             helixFreeBitmapRemoveRangeLocked(heap, runStart, span);
             bool anyMuzzy = false;
             for (uint32_t k = 0; k < span; k++) {
@@ -3891,6 +3961,19 @@ helix_allocMediumSuperRegionMode(HelixHeap *heap, bool isLeaf,
                                 ? freeBitmapFindRunLocked(heap, committed, span)
                                 : UINT32_MAX;
         if (runStart != UINT32_MAX) {
+            bool anyClean = false;
+            for (uint32_t k = 0U; k < span; k++) {
+                if (heap->regions[runStart + k].decayState ==
+                    HELIX_REGION_DECAY_CLEAN) {
+                    anyClean = true;
+                    break;
+                }
+            }
+            if (anyClean && UNLIKELY(!helix_ensureCleanSpanCommitted(
+                                heap, runStart, span))) {
+                mutex_unlock(&heap->regionLock);
+                return NULL;
+            }
             helixFreeBitmapRemoveRangeLocked(heap, runStart, span);
             bool anyMuzzy = false;
             for (uint32_t k = 0U; k < span; k++) {

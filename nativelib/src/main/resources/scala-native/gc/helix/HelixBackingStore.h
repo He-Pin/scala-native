@@ -63,6 +63,11 @@ typedef struct HelixBackingMapping {
 // 1 heap + 5 core + 1 young + 10 old + 32 groupRSets = 49 max mappings.
 #define HELIX_MAX_BACKING_MAPPINGS 64U
 
+// Apple Mach VM user tags (240..255 application range) for `vmmap`,
+// `footprint`, and Xcode Instruments Allocations / VM Tracker attribution.
+#define HELIX_VM_TAG_HEAP 247
+#define HELIX_VM_TAG_METADATA 248
+
 // State for the built-in No-MMU Contiguous SRAM Arena backend.
 typedef struct HelixBackingArena {
     uint8_t *base;

@@ -30,13 +30,62 @@
 // tzcnt/lzcnt/popcnt/blsr/prefetchnta), and pay zero function-call overhead.
 // =============================================================================
 
-// Inline fixed-size unaligned copy helper: uses `__builtin_memcpy` on GCC/Clang
-// (guaranteeing inline lowering with zero `___asan_memcpy` interception inside
-// `NO_SANITIZE` conservative stack scanners) and standard `memcpy` on MSVC.
+#if defined(__SANITIZE_ADDRESS__)
+#define HELIX_ASAN_ACTIVE 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define HELIX_ASAN_ACTIVE 1
+#endif
+#endif
+
+// Inline fixed-size unaligned copy helper for ordinary (non-redzone) memory:
+// uses `__builtin_memcpy` on GCC/Clang and standard `memcpy` on MSVC. Note that
+// under AddressSanitizer, Clang can still lower `__builtin_memcpy` inside
+// `NO_SANITIZE` functions to an intercepted `__asan_memcpy` call, so
+// `NO_SANITIZE` conservative stack/root/frame scanners must use
+// `HELIX_NOSAN_LOAD_WORDS` / `HELIX_NOSAN_COPY_BYTES` below.
 #if defined(_MSC_VER) && !defined(__clang__)
 #define HELIX_SWAR_MEMCPY(dst, src, sz) memcpy((dst), (src), (sz))
 #else
 #define HELIX_SWAR_MEMCPY(dst, src, sz) __builtin_memcpy((dst), (src), (sz))
+#endif
+
+#ifdef HELIX_ASAN_ACTIVE
+#define HELIX_NOSAN_COPY_BYTES(dstPtr, srcPtr, byteLen)                        \
+    do {                                                                       \
+        const volatile uint8_t *_helixNosanSrc =                               \
+            (const volatile uint8_t *)(const void *)(srcPtr);                  \
+        uint8_t *_helixNosanDst = (uint8_t *)(void *)(dstPtr);                 \
+        const size_t _helixNosanLen = (size_t)(byteLen);                       \
+        for (size_t _helixNosanIdx = 0U; _helixNosanIdx < _helixNosanLen;      \
+             _helixNosanIdx++) {                                               \
+            _helixNosanDst[_helixNosanIdx] = _helixNosanSrc[_helixNosanIdx];   \
+        }                                                                      \
+    } while (0)
+
+#define HELIX_NOSAN_LOAD_WORDS(dstWords, srcPtr, wordCount)                    \
+    do {                                                                       \
+        const void *_helixNosanRaw = (const void *)(srcPtr);                   \
+        uintptr_t *_helixNosanOut = (uintptr_t *)(void *)(dstWords);           \
+        const size_t _helixNosanCnt = (size_t)(wordCount);                     \
+        if (((uintptr_t)_helixNosanRaw & (_Alignof(uintptr_t) - 1U)) == 0U) {  \
+            const volatile uintptr_t *_helixNosanW =                           \
+                (const volatile uintptr_t *)_helixNosanRaw;                    \
+            for (size_t _helixNosanI = 0U; _helixNosanI < _helixNosanCnt;      \
+                 _helixNosanI++) {                                             \
+                _helixNosanOut[_helixNosanI] = _helixNosanW[_helixNosanI];     \
+            }                                                                  \
+        } else {                                                               \
+            HELIX_NOSAN_COPY_BYTES(_helixNosanOut, _helixNosanRaw,             \
+                                   _helixNosanCnt * sizeof(uintptr_t));        \
+        }                                                                      \
+    } while (0)
+#else
+#define HELIX_NOSAN_COPY_BYTES(dstPtr, srcPtr, byteLen)                        \
+    HELIX_SWAR_MEMCPY((dstPtr), (srcPtr), (byteLen))
+#define HELIX_NOSAN_LOAD_WORDS(dstWords, srcPtr, wordCount)                    \
+    HELIX_SWAR_MEMCPY((dstWords), (srcPtr),                                    \
+                      (size_t)(wordCount) * sizeof(uintptr_t))
 #endif
 
 // Count trailing zeros of a non-zero 32-bit integer (ARM64 rbit+clz / x86

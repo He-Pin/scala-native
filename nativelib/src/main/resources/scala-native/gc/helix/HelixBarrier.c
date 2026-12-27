@@ -15,6 +15,14 @@ _Alignas(HELIX_CACHE_LINE_SIZE) HelixBarrierState scalanative_GC_helix_state = {
     0};
 
 void HelixBarrier_Init(HelixHeap *heap) {
+    // Unsigned `(addr - heapBase) < heapSize` range filters in AOT inline
+    // barriers reject `NULL (0)` and off-heap addresses iff `0 < heapBase` and
+    // `[heapBase, heapBase + heapMaxBytes)` does not wrap `uintptr_t`.
+    if (UNLIKELY(heap->heapBase == 0U ||
+                 (heap->heapMaxBytes > 0U &&
+                  UINTPTR_MAX - heap->heapBase < heap->heapMaxBytes - 1U))) {
+        __builtin_trap();
+    }
     scalanative_GC_helix_heap_base = heap->heapBase;
     scalanative_GC_helix_heap_size = heap->heapMaxBytes;
     scalanative_GC_helix_heap_decode_base =

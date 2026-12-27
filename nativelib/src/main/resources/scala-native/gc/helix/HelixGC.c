@@ -404,7 +404,14 @@ size_t scalanative_GC_get_total_heapsize(void) {
 size_t scalanative_GC_get_free_heapsize(void) {
     uint64_t freeRegions =
         atomic_load_explicit(&helixHeap.freeRegionCount, memory_order_relaxed);
-    return (size_t)(freeRegions * helixHeap.regionSize);
+    size_t total = atomic_load_explicit(&helixHeap.heapCommittedBytes,
+                                        memory_order_acquire);
+    size_t freeBytes = (size_t)(freeRegions * (uint64_t)helixHeap.regionSize);
+    return freeBytes < total ? freeBytes : total;
+}
+
+void scalanative_GC_get_heap_usage(size_t *total, size_t *free) {
+    HelixHeap_GetUsage(&helixHeap, total, free);
 }
 
 size_t scalanative_GC_get_heap_limit(void) { return helixHeap.heapMaxBytes; }

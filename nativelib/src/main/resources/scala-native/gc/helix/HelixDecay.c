@@ -20,6 +20,9 @@
 #endif
 #include <windows.h>
 #endif
+#ifdef __APPLE__
+#include <mach/vm_statistics.h>
+#endif
 #ifdef __linux__
 #include "shared/MemoryMap.h"
 #include <errno.h>
@@ -104,12 +107,55 @@ static uint32_t helixComputeDecayWarmFloor(const HelixHeap *heap,
         heap->minHeapSize >= heap->maxHeapSize, committed, minKeep, usedR);
 }
 
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU) && !defined(_WIN32)
+#if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+#endif
+
+static bool helixCanPromoteMuzzyToClean(const HelixHeap *heap) {
+#if defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    (void)heap;
+    return false;
+#elif defined(__linux__)
+    if (heap->backingStore != NULL &&
+        (!heap->backingStore->supportsVirtualOvercommit ||
+         !heap->backingStore->supportsPageRelease)) {
+        return false;
+    }
+    return helixLinuxMadvDontNeedZeroes();
+#elif defined(_WIN32)
+    return heap->backingStore != NULL &&
+           heap->backingStore->supportsVirtualOvercommit &&
+           heap->backingStore->supportsPageRelease &&
+           heap->backingStore->commit != NULL;
+#elif defined(MAP_FIXED) && defined(MAP_ANONYMOUS)
+    return heap->backingStore == NULL ||
+           (heap->backingStore->supportsVirtualOvercommit &&
+            heap->backingStore->supportsPageRelease);
+#else
+    (void)heap;
+    return false;
+#endif
+}
+
 static size_t helixRegionReleaseLen(const HelixHeap *heap, uintptr_t base,
                                     uintptr_t dirty, bool wasPretouched) {
     size_t len = wasPretouched ? heap->regionSize : (size_t)(dirty - base);
-#if !defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+#if defined(_WIN32)
+    static size_t winPageSize = 0U;
+    size_t pageSize = winPageSize;
+    if (UNLIKELY(pageSize == 0U)) {
+        SYSTEM_INFO info;
+        GetSystemInfo(&info);
+        pageSize = (size_t)info.dwPageSize;
+        winPageSize = pageSize;
+    }
+#else
     size_t pageSize = (size_t)getPageSize();
-    if (pageSize > 1U) {
+#endif
+    if (pageSize > 1U && (pageSize & (pageSize - 1U)) == 0U) {
         len = Helix_AlignUp(len, pageSize);
         if (len > heap->regionSize) {
             len = heap->regionSize;
@@ -127,7 +173,7 @@ typedef enum HelixReleaseMode {
 
 static HelixReleaseMode helixClassifyRegionRelease(const HelixHeap *heap,
                                                    uint32_t id, bool aggressive,
-                                                   bool dontNeedZeroes) {
+                                                   bool canPromoteClean) {
     const HelixRegion *r = &heap->regions[id];
     uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, id);
     uintptr_t dirty =
@@ -136,10 +182,9 @@ static HelixReleaseMode helixClassifyRegionRelease(const HelixHeap *heap,
     if (dirty <= base && !wasPretouched) {
         return HELIX_RELEASE_SKIP;
     }
-#if defined(__linux__)
     if (aggressive || r->decayState == HELIX_REGION_DECAY_MUZZY ||
-        (wasPretouched && dirty <= base && dontNeedZeroes)) {
-        if (dontNeedZeroes) {
+        (wasPretouched && dirty <= base && canPromoteClean)) {
+        if (canPromoteClean) {
             return HELIX_RELEASE_CLEAN;
         }
         return (r->decayState != HELIX_REGION_DECAY_MUZZY || wasPretouched)
@@ -147,17 +192,6 @@ static HelixReleaseMode helixClassifyRegionRelease(const HelixHeap *heap,
                    : HELIX_RELEASE_SKIP;
     }
     return HELIX_RELEASE_MUZZY;
-#elif defined(__APPLE__) || defined(_WIN32)
-    (void)aggressive;
-    (void)dontNeedZeroes;
-    return (r->decayState != HELIX_REGION_DECAY_MUZZY || wasPretouched)
-               ? HELIX_RELEASE_MUZZY
-               : HELIX_RELEASE_SKIP;
-#else
-    (void)aggressive;
-    (void)dontNeedZeroes;
-    return HELIX_RELEASE_MUZZY;
-#endif
 }
 
 static void helixApplyRangeReleaseResult(HelixHeap *heap, uint32_t startId,
@@ -183,18 +217,18 @@ static void helixApplyRangeReleaseResult(HelixHeap *heap, uint32_t startId,
 }
 
 static bool helixAdviseRangeOS(void *base, size_t len, HelixReleaseMode mode,
-                               bool dontNeedZeroes, bool *outZeroedClean) {
+                               bool canPromoteClean, bool *outZeroedClean) {
     *outZeroedClean = false;
 #if defined(SCALANATIVE_GC_HELIX_NO_MMU)
     (void)base;
     (void)len;
     (void)mode;
-    (void)dontNeedZeroes;
+    (void)canPromoteClean;
     return false;
 #elif defined(__linux__)
     if (mode == HELIX_RELEASE_CLEAN) {
         if (madvise(base, len, MADV_DONTNEED) == 0) {
-            *outZeroedClean = dontNeedZeroes;
+            *outZeroedClean = canPromoteClean;
             return true;
         }
         return false;
@@ -205,25 +239,60 @@ static bool helixAdviseRangeOS(void *base, size_t len, HelixReleaseMode mode,
     }
 #endif
     if (madvise(base, len, MADV_DONTNEED) == 0) {
-        *outZeroedClean = dontNeedZeroes;
+        *outZeroedClean = canPromoteClean;
         return true;
     }
     return false;
 #elif defined(__APPLE__)
-    (void)mode;
-    (void)dontNeedZeroes;
-    // MADV_FREE_REUSABLE immediately lowers macOS phys_footprint/RSS while
-    // preserving dirtyLimit so reuse still zeroes unpurged bytes.
+    if (mode == HELIX_RELEASE_CLEAN && canPromoteClean) {
+        // Stage-2 CLEAN hard release: atomically replace backing pages with
+        // fresh demand-zero anonymous pages without leaving an unmapped hole,
+        // preserving `HELIX_VM_TAG_HEAP` (247) for `vmmap` / Instruments.
+#if defined(VM_MAKE_TAG) && !defined(__clang_analyzer__)
+        int mmapFd = (int)VM_MAKE_TAG(HELIX_VM_TAG_HEAP);
+#else
+        int mmapFd = -1;
+#endif
+        if (mmap(base, len, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, mmapFd, 0) == base) {
+            *outZeroedClean = true;
+            return true;
+        }
+        return false;
+    }
+    // Stage-1 MUZZY: MADV_FREE_REUSABLE lowers macOS phys_footprint while
+    // keeping zero-fault resident rescue until Stage-2 promotion or pressure.
     return madvise(base, len, MADV_FREE_REUSABLE) == 0;
 #elif defined(_WIN32)
-    (void)mode;
-    (void)dontNeedZeroes;
+    if (mode == HELIX_RELEASE_CLEAN && canPromoteClean) {
+        // Stage-2 CLEAN hard decommit: releases Windows Commit Charge; paired
+        // with `helix_ensureCleanSpanCommitted` (`MEM_COMMIT`) upon reuse.
+        if (VirtualFree(base, len, MEM_DECOMMIT) != 0) {
+            *outZeroedClean = true;
+            return true;
+        }
+        return false;
+    }
     return VirtualAlloc(base, len, MEM_RESET, PAGE_READWRITE) != NULL;
+#elif defined(MAP_FIXED) && defined(MAP_ANONYMOUS)
+    if (mode == HELIX_RELEASE_CLEAN && canPromoteClean) {
+        if (mmap(base, len, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == base) {
+            *outZeroedClean = true;
+            return true;
+        }
+        return false;
+    }
+#ifdef MADV_FREE
+    return madvise(base, len, MADV_FREE) == 0;
+#else
+    return true;
+#endif
 #else
     (void)base;
     (void)len;
     (void)mode;
-    (void)dontNeedZeroes;
+    (void)canPromoteClean;
     return true;
 #endif
 }
@@ -238,11 +307,7 @@ static NOINLINE void helixReleaseContiguousRangeBody(HelixHeap *heap,
                                                      uint32_t startId,
                                                      uint32_t runLen,
                                                      bool aggressive) {
-#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
-    bool dontNeedZeroes = helixLinuxMadvDontNeedZeroes();
-#else
-    bool dontNeedZeroes = false;
-#endif
+    bool dontNeedZeroes = helixCanPromoteMuzzyToClean(heap);
     uint32_t pos = 0U;
     while (pos < runLen) {
         uint32_t curId = startId + pos;
@@ -408,8 +473,8 @@ bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap) {
     uint32_t warmFloor = helixComputeDecayWarmFloor(heap, false);
     uint32_t hotCount = 0U;
     bool hasColdDecayable = false;
-#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
-    bool checkMuzzy = helixLinuxMadvDontNeedZeroes();
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    bool checkMuzzy = helixCanPromoteMuzzyToClean(heap);
 #endif
 
     mutex_lock(&heap->regionLock);
@@ -431,7 +496,7 @@ bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap) {
     }
     uint32_t warmSeen = hotCount;
     for (uint32_t w = 0; w < wordLimit && !hasColdDecayable; w++) {
-#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
         if (checkMuzzy) {
             uint64_t mBits = heap->freeMuzzyBitmap[w];
             if (mBits != 0ULL &&
@@ -615,8 +680,8 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
     uint32_t maxBatch = aggressive ? 64U : 16U;
     uint32_t maxPasses =
         aggressive ? (HelixHeap_CommittedRegions(heap) / 64U + 1U) : 1U;
-#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
-    bool canPromoteMuzzyToClean = helixLinuxMadvDontNeedZeroes();
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    bool canPromoteMuzzyToClean = helixCanPromoteMuzzyToClean(heap);
 #endif
 
     for (uint32_t pass = 0; pass < maxPasses; pass++) {
@@ -796,10 +861,10 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
             }
         }
 
-#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
-        // Second stage on Linux: transition MUZZY (MADV_FREE) regions in
-        // freeMuzzyBitmap to CLEAN (MADV_DONTNEED) after sustained idle time
-        // (only when MADV_DONTNEED actually zeroes anonymous pages).
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+        // Second stage across MMU platforms: promote idle MUZZY regions in
+        // freeMuzzyBitmap to CLEAN (Linux MADV_DONTNEED, macOS/BSD MAP_FIXED
+        // anonymous zero pages, Windows MEM_DECOMMIT).
         if (canPromoteMuzzyToClean) {
             for (uint32_t w = 0; w < wordLimit && batchCount < maxBatch; w++) {
                 uint64_t bits = heap->freeMuzzyBitmap[w];

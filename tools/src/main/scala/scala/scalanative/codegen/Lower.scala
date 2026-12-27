@@ -1213,14 +1213,20 @@ private[scalanative] object Lower {
             (field.attrs.isSafePublish && config.semanticsConfig.finalFields.isRelaxed)
           }) buf.fence(nir.MemoryOrder.Acquire)
 
-      val elem = genFieldElemOp(buf, genVal(buf, obj), name)
+      val objVal = genVal(buf, obj)
+      val elem = genFieldElemOp(buf, objVal, name)
+      val lazySlot =
+        if (platform.useHelixGCBarriers && HelixBarriers.isHelixReferenceType(ty))
+          Some(() => genFieldElemOp(buf, objVal, name))
+        else None
       genLoadOp(
         buf,
         n,
         nir.Op.Load(ty, elem, memoryOrder, nir.MemoryAccess.Field),
         isWideRefSlot = meta.usesWideRefFields(ownerCls.name),
         recordSafeHeapLoad = !helixLowering.isMayBeStackallocVal(obj),
-        knownNonNull = knownNonNull
+        knownNonNull = knownNonNull,
+        lazyHelixSlotPtr = lazySlot
       )
       if (knownNonNull) {
         val loadedVal = nir.Val.Local(n, ty)
@@ -1292,7 +1298,8 @@ private[scalanative] object Lower {
         isHeapOrGlobal: Boolean = true,
         isWideRefSlot: Boolean = false,
         recordSafeHeapLoad: Boolean = false,
-        knownNonNull: Boolean = false
+        knownNonNull: Boolean = false,
+        lazyHelixSlotPtr: Option[() => nir.Val] = None
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       op match {
         // Convert synchronized load(bool) into load(byte)
@@ -1341,7 +1348,8 @@ private[scalanative] object Lower {
               currentDefn.get.name,
               copyOrNamedValue,
               unwind,
-              knownNonNull = knownNonNull
+              knownNonNull = knownNonNull,
+              lazySlotPtr = lazyHelixSlotPtr
             )(fresh.get, srcPosition, scopeId)
           }
       }
@@ -2999,12 +3007,18 @@ private[scalanative] object Lower {
       genGuardInBounds(buf, idx, nir.Val.Local(len, nir.Type.Int))
 
       val arrTy = arrayMemoryLayout(ty)
-      val elemPtr = buf.elem(arrTy, arr, checkedElemPath(buf, idx), unwind)
+      val elemPath = checkedElemPath(buf, idx)
+      val elemPtr = buf.elem(arrTy, arr, elemPath, unwind)
+      val lazySlot =
+        if (platform.useHelixGCBarriers && HelixBarriers.isHelixReferenceType(ty))
+          Some(() => buf.elem(arrTy, arr, elemPath, unwind))
+        else None
       genLoadOp(
         buf,
         n,
         nir.Op.Load(ty, elemPtr, heapAccessOrder(ty), nir.MemoryAccess.ArrayElement),
-        recordSafeHeapLoad = !helixLowering.isMayBeStackallocVal(v)
+        recordSafeHeapLoad = !helixLowering.isMayBeStackallocVal(v),
+        lazyHelixSlotPtr = lazySlot
       )
     }
 

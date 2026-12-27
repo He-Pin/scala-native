@@ -6,7 +6,7 @@ import org.junit.Test
 
 import scala.scalanative.annotation.nooptimize
 import scala.scalanative.meta.LinktimeInfo
-import scala.scalanative.runtime.{GC, Intrinsics, ObjectArray, RawPtr}
+import scala.scalanative.runtime.{GC, Intrinsics, ObjectArray, RawPtr, ffi}
 
 object RawReferenceStoreTest {
   final class Payload(val x: Long, val y: Long)
@@ -99,6 +99,44 @@ object RawReferenceStoreTest {
     Intrinsics.storeRawSize(slot, rawSize)
   }
 
+  // Failed atomic CAS where `expected` points into a tenured heap slot and the
+  // target slot holds the sole reference to a young object before being cleared.
+  @noinline @nooptimize def fillFailedCasIntptr(
+      array: Array[AnyRef],
+      i: Int,
+      v: Int
+  ): Unit = {
+    val expectedSlot = array.asInstanceOf[ObjectArray].atRaw(i)
+    Intrinsics.storeRawPtr(expectedSlot, null)
+    val atomicSlot = Intrinsics.stackalloc[RawPtr]()
+    val witness = Intrinsics.castObjectToRawPtr(new Payload(v, ~v.toLong))
+    Intrinsics.storeRawPtr(atomicSlot, witness)
+    val swapped =
+      ffi.stdatomic.atomic_compare_exchange_intptr(
+        atomicSlot,
+        expectedSlot,
+        null
+      )
+    assertFalse(swapped)
+    Intrinsics.storeRawPtr(atomicSlot, null)
+  }
+
+  @noinline @nooptimize def fillFailedCasRef(
+      array: Array[AnyRef],
+      i: Int,
+      v: Int
+  ): Unit = {
+    val expectedSlot = array.asInstanceOf[ObjectArray].atRaw(i)
+    Intrinsics.storeRawPtr(expectedSlot, null)
+    val atomicSlot = Intrinsics.stackalloc[RawPtr]()
+    val witness = Intrinsics.castObjectToRawPtr(new Payload(v, ~v.toLong))
+    Intrinsics.storeRawPtr(atomicSlot, witness)
+    val swapped =
+      ffi.stdatomic.atomic_compare_exchange_ref(atomicSlot, expectedSlot, null)
+    assertFalse(swapped)
+    Intrinsics.storeRawPtr(atomicSlot, null)
+  }
+
   @noinline @nooptimize def churn(count: Int): Long = {
     var sum = 0L
     var i = 0
@@ -152,6 +190,26 @@ class RawReferenceStoreTest {
     }
     verifyStoreSurvives(fillPtrToIntSize)
     verifyStoreSurvives(fillPtrToIntMutableVar)
+  }
+
+  @Test def referencesWrittenByFailedCasIntptrIntoOldExpectedSlotSurvive()
+      : Unit = {
+    assumeFalse("requires a collecting GC", LinktimeInfo.gc.isNone)
+    assumeFalse(
+      "wide expectedPtr into ObjectArray requires uncompressed references",
+      LinktimeInfo.isCompressedRefsEnabled
+    )
+    verifyStoreSurvives(fillFailedCasIntptr)
+  }
+
+  @Test def referencesWrittenByFailedCasRefIntoOldExpectedSlotSurvive()
+      : Unit = {
+    assumeFalse("requires a collecting GC", LinktimeInfo.gc.isNone)
+    assumeFalse(
+      "wide expectedPtr into ObjectArray requires uncompressed references",
+      LinktimeInfo.isCompressedRefsEnabled
+    )
+    verifyStoreSurvives(fillFailedCasRef)
   }
 
   private def verifyStoreSurvives(

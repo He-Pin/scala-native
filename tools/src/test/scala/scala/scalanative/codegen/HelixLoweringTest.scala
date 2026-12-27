@@ -4318,4 +4318,252 @@ class HelixLoweringTest extends CodeGenSpec {
         }
     }
   }
+
+  @Test def lvbColdCsetFilterSinksSlotGepAndTracksInPlaceObjectArrayUpdate()
+      : Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.runtime.{Intrinsics, ObjectArray, RawPtr, RawSize}
+           |
+           |final class Holder(var ref: AnyRef)
+           |
+           |object Main {
+           |  @noinline def loadRefField(h: Holder): AnyRef = h.ref
+           |
+           |  @noinline def storeRefViaPtrToIntOnStack(v: AnyRef): RawSize = {
+           |    val slotRaw = Intrinsics.stackalloc[RawSize]()
+           |    val asSize = Intrinsics.castLongToRawSize(
+           |      Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(v))
+           |    )
+           |    Intrinsics.storeRawSize(slotRaw, asSize)
+           |    Intrinsics.loadRawSize(slotRaw)
+           |  }
+           |
+           |  @noinline def updateObjectArrayInPlace(arr: Array[AnyRef], i: Int, v: AnyRef): Unit =
+           |    arr.asInstanceOf[ObjectArray].update(i, v.asInstanceOf[Object])
+           |
+           |  @noinline def initFreshObjectArrayInPlace(v: AnyRef): Array[AnyRef] = {
+           |    val arr = new Array[AnyRef](2)
+           |    arr.asInstanceOf[ObjectArray].update(0, v.asInstanceOf[Object])
+           |    arr
+           |  }
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val h = new Holder(args)
+           |    if (args.length > 0) h.ref = new Holder("updated")
+           |    val arr = initFreshObjectArrayInPlace(loadRefField(h))
+           |    updateObjectArrayInPlace(arr, 1, h)
+           |    println(storeRefViaPtrToIntOnStack(h))
+           |  }
+           |}""".stripMargin
+    )
+
+    def countStateFieldLoads(insts: Seq[nir.Inst], fieldIdx: Int): Int = {
+      val ptrIds = insts.collect {
+        case nir.Inst.Let(
+              n,
+              nir.Op.Elem(
+                _,
+                nir.Val.Global(g: nir.Global.Member, _),
+                Seq(_, nir.Val.Int(idx))
+              ),
+              _
+            )
+            if g.sig.unmangled == nir.Sig.Extern(
+              "scalanative_GC_helix_state"
+            ) &&
+              idx == fieldIdx =>
+          n
+      }.toSet
+      insts.count {
+        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+          ptrIds.contains(id)
+        case _ => false
+      }
+    }
+
+    def hasExternCall(insts: Seq[nir.Inst], prefix: String): Boolean =
+      insts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+              _
+            ) =>
+          n.sig.unmangled match {
+            case nir.Sig.Extern(sym) => sym.startsWith(prefix)
+            case _                   => false
+          }
+        case _ => false
+      }
+
+    lowered(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMultithreading(true)
+        .withOptimize(false)
+        .withTargetTriple("x86_64-unknown-linux-gnu")
+    ) { defns =>
+      val holderRefName = nir.Global
+        .Top("Holder")
+        .member(nir.Sig.Method("ref", Seq(nir.Rt.Object)))
+      val loadInsts = defns
+        .collectFirst {
+          case d: nir.Defn.Define if d.name == holderRefName => d.insts
+        }
+        .getOrElse(sys.error(s"missing $holderRefName"))
+
+      assertTrue(
+        "LVB cold block must load heapBase for inline range filter",
+        countStateFieldLoads(
+          loadInsts,
+          HelixBarriers.GCHelixStateHeapBaseIdx.value
+        ) >= 1
+      )
+      assertTrue(
+        "LVB cold block must load heapSize for inline range filter",
+        countStateFieldLoads(
+          loadInsts,
+          HelixBarriers.GCHelixStateHeapSizeIdx.value
+        ) >= 1
+      )
+      assertTrue(
+        "LVB cold block must load regionShift for inline csetTable index",
+        countStateFieldLoads(
+          loadInsts,
+          HelixBarriers.GCHelixStateRegionShiftIdx.value
+        ) >= 1
+      )
+      assertTrue(
+        "LVB cold block must load csetTable pointer for inline CSet filter",
+        countStateFieldLoads(
+          loadInsts,
+          HelixBarriers.GCHelixStateCSetTableIdx.value
+        ) >= 1
+      )
+
+      val thisId = loadInsts.head match {
+        case nir.Inst.Label(_, Seq(param)) => param.id
+        case other => sys.error(s"unexpected entry inst: $other")
+      }
+      val fieldIdsWithIdx = loadInsts.zipWithIndex.collect {
+        case (
+              nir.Inst.Let(
+                id,
+                nir.Op.Elem(_, nir.Val.Local(baseId, _), _),
+                _
+              ),
+              idx
+            ) if baseId == thisId =>
+          (id, idx)
+      }
+      assertEquals(
+        "Expected hot-block field GEP plus sunk cold-block field GEP in Holder#ref",
+        2,
+        fieldIdsWithIdx.size
+      )
+      val (hotFieldId, _) = fieldIdsWithIdx(0)
+      val (coldFieldId, coldFieldIdx) = fieldIdsWithIdx(1)
+      val csetTableElemIdx = loadInsts.indexWhere {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Elem(
+                _,
+                nir.Val.Global(g: nir.Global.Member, _),
+                Seq(_, nir.Val.Int(idx))
+              ),
+              _
+            ) =>
+          g.sig.unmangled == nir.Sig.Extern("scalanative_GC_helix_state") &&
+            idx == HelixBarriers.GCHelixStateCSetTableIdx.value
+        case _ => false
+      }
+      assertTrue(
+        "Sunk cold-block field GEP must be materialized strictly after csetTable filter",
+        csetTableElemIdx >= 0 && coldFieldIdx > csetTableElemIdx
+      )
+      val totalUsesOfHotFieldPtr = loadInsts.count {
+        case nir.Inst.Let(_, op, _) =>
+          op match {
+            case nir.Op.Load(_, nir.Val.Local(p, _), _, _) => p == hotFieldId
+            case nir.Op.Call(_, _, args)                   =>
+              args.exists {
+                case nir.Val.Local(p, _) => p == hotFieldId
+                case _                   => false
+              }
+            case _ => false
+          }
+        case _ => false
+      }
+      assertEquals(
+        "Hot-block field GEP must have single use (sunk re-materialization in cold callL)",
+        1,
+        totalUsesOfHotFieldPtr
+      )
+      assertTrue(
+        "Cold CSet-hit barrier call must receive sunk coldFieldId",
+        loadInsts.exists {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), args),
+                _
+              ) =>
+            n.sig.unmangled == nir.Sig.Extern(
+              "scalanative_GC_helix_load_barrier"
+            ) &&
+              args.exists {
+                case nir.Val.Local(p, _) => p == coldFieldId
+                case _                   => false
+              }
+          case _ => false
+        }
+      )
+
+      val stackPtrToIntInsts = mainMethod(
+        defns,
+        "storeRefViaPtrToIntOnStack",
+        Seq(nir.Rt.Object, nir.Type.Size)
+      )
+      assertFalse(
+        "Ptrtoint reference store into stackalloc slot must elide SATB barrier",
+        hasExternCall(stackPtrToIntInsts, "scalanative_GC_helix_satb_barrier")
+      )
+      assertEquals(
+        "Ptrtoint reference store into stackalloc slot must elide card mark",
+        0,
+        countStateFieldLoads(
+          stackPtrToIntInsts,
+          HelixBarriers.GCHelixStateCardTableIdx.value
+        ) + countStateFieldLoads(
+          stackPtrToIntInsts,
+          HelixBarriers.GCHelixStateCardTableBiasIdx.value
+        )
+      )
+
+      val objArrUpdateName = nir.Rt.ObjectArray.name.member(
+        nir.Sig
+          .Method("update", Seq(nir.Type.Int, nir.Rt.Object, nir.Type.Unit))
+      )
+      val objArrUpdateInsts = defns
+        .collectFirst {
+          case d: nir.Defn.Define if d.name == objArrUpdateName => d.insts
+        }
+        .getOrElse(sys.error(s"missing $objArrUpdateName"))
+      assertTrue(
+        "In-place ObjectArray.update must recognize guaranteed-in-heap base and use branchless cardTableBias",
+        countStateFieldLoads(
+          objArrUpdateInsts,
+          HelixBarriers.GCHelixStateCardTableBiasIdx.value
+        ) >= 1
+      )
+      assertEquals(
+        "In-place ObjectArray.update must not fall back to range-checked cardTable",
+        0,
+        countStateFieldLoads(
+          objArrUpdateInsts,
+          HelixBarriers.GCHelixStateCardTableIdx.value
+        )
+      )
+    }
+  }
 }

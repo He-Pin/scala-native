@@ -319,7 +319,21 @@ final class ${T}Array private () extends Array[${Repr}] {
 
   @inline def apply(i: Int): ${Repr} = load${Repr}(atRaw(i))
 
+% if T == 'Object':
+  // Derives the element address from `this` in place, so that code generation
+  // sees the containing heap array directly without relying on inlining `atRaw`.
+  @inline def update(i: Int, value: Object): Unit =
+    if (i < 0 || i >= length) throwOutOfBounds(i, length)
+    else {
+      val rawptr = castObjectToRawPtr(this)
+      val offset = castLongToRawSize(
+        MemoryLayout.Array.ValuesOffset.toLong + stride.toLong * i.toLong
+      )
+      storeObject(elemRawPtr(rawptr, offset), value)
+    }
+% else:
   @inline def update(i: Int, value: ${Repr}): Unit = store${Repr}(atRaw(i), value)
+% end
 
   @inline override def clone(): ${T}Array = {
     val src     = castObjectToRawPtr(this)

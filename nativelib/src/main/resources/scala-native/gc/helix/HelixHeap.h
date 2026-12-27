@@ -475,7 +475,7 @@ typedef struct HelixHeap {
         uint32_t regionId;
         uintptr_t cursor;
         uintptr_t end;
-    } *recycledGaps;
+    } * recycledGaps;
     uint32_t recycledGapCount;
     uint32_t recycledGapCapacity;
     _Atomic(uint32_t) recycledGapHint;
@@ -2146,6 +2146,7 @@ void HelixHeap_RunParallelTaskResumable(HelixHeap *heap, HelixWorkerTask task,
 void HelixHeap_EnterChasingMode(HelixHeap *heap);
 void HelixHeap_LeaveChasingMode(HelixHeap *heap);
 void HelixHeap_RequestAsyncGC(HelixHeap *heap, bool needYoung, bool needOld);
+void HelixHeap_GetUsage(HelixHeap *heap, size_t *outTotal, size_t *outFree);
 
 enum { HELIX_BG_UNINIT = 0, HELIX_BG_RUNNING = 1, HELIX_BG_FAILED = 2 };
 
