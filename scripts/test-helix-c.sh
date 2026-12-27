@@ -70,7 +70,13 @@ if [[ "$HAS_SUITE" -eq 1 || "$HAS_FILTER" -eq 1 || "$HAS_PROFILE" -eq 1 ]]; then
 fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-if [[ "$MODE" == "lsan" && -z "${CC:-}" && "$(uname -s)" == "Darwin" ]]; then
+source "$ROOT/scripts/helix-host-resources.sh"
+HOST_OS="$(helix_detect_os)"
+EXE_EXT=""
+if [[ "$HOST_OS" == "windows" ]]; then
+  EXE_EXT=".exe"
+fi
+if [[ "$MODE" == "lsan" && -z "${CC:-}" && "$HOST_OS" == "darwin" ]]; then
   for brew_cc in /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang; do
     if [[ -x "$brew_cc" ]]; then
       CC="$brew_cc"
@@ -78,12 +84,18 @@ if [[ "$MODE" == "lsan" && -z "${CC:-}" && "$(uname -s)" == "Darwin" ]]; then
     fi
   done
 fi
-CC="${CC:-$(command -v clang-16 || command -v clang || command -v cc)}"
+if [[ -z "${CC:-}" ]]; then
+  CC="$(helix_detect_clang 2>/dev/null || command -v cc || command -v gcc || true)"
+fi
+if [[ -z "$CC" ]]; then
+  echo "ERROR: No C compiler found (install clang/gcc or set CC)." >&2
+  exit 1
+fi
 BUILD_TMP_BASE="${HELIX_TEST_TMPDIR:-$ROOT/target/Debug}"
 mkdir -p "$BUILD_TMP_BASE"
 TMPWORK="$(mktemp -d "$BUILD_TMP_BASE/helix_gc_test.XXXXXX")"
 export TMPDIR="$TMPWORK"
-OUT="$TMPWORK/helix_gc_test"
+OUT="$TMPWORK/helix_gc_test${EXE_EXT}"
 OBJDIR=""
 PIDS=()
 SPIDS=()
@@ -95,7 +107,7 @@ cleanup_test_helix() {
     kill "${SPIDS[@]}" 2>/dev/null || true
   fi
   if [[ -n "$OBJDIR" && -d "$OBJDIR" ]]; then
-    rm -f "$OBJDIR"/*.tmp.$$.* "$OBJDIR/helix_gc_test.tmp.$$" "$OBJDIR/.link_manifest.tmp.$$"
+    rm -f "$OBJDIR"/*.tmp.$$.* "$OBJDIR/helix_gc_test${EXE_EXT}.tmp.$$" "$OBJDIR/.link_manifest.tmp.$$"
   fi
   rm -rf "$TMPWORK"
 }
@@ -111,26 +123,38 @@ case "$MODE" in
   asan)
     SAN_FLAGS=(-O1 -g -fsanitize=address -fsanitize-address-use-after-return=never -fno-omit-frame-pointer -DGC_ASSERTIONS)
     LINK_FLAGS=(-g -fsanitize=address)
-    if [[ "$(uname -s)" == "Linux" ]]; then
-      export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_stack_use_after_return=0:detect_leaks=1}"
+    _asan_opts="$(helix_merge_san_opt "${ASAN_OPTIONS:-}" "detect_stack_use_after_return" "0")"
+    if [[ "$HOST_OS" == "linux" ]]; then
+      _asan_opts="$(helix_merge_san_opt "$_asan_opts" "detect_leaks" "1")"
       export HELIX_TEST_SHUTDOWN_AT_EXIT="${HELIX_TEST_SHUTDOWN_AT_EXIT:-1}"
     else
-      export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_stack_use_after_return=0:detect_leaks=0}"
+      _asan_opts="$(helix_merge_san_opt "$_asan_opts" "detect_leaks" "0")"
     fi
+    export ASAN_OPTIONS="$_asan_opts"
     ;;
   lsan)
+    if [[ "$HOST_OS" == "windows" ]]; then
+      echo "ERROR: LeakSanitizer (--lsan) is not supported on Windows." >&2
+      exit 2
+    fi
     SAN_FLAGS=(-O1 -g -fsanitize=address -fsanitize-address-use-after-return=never -fno-omit-frame-pointer -DGC_ASSERTIONS)
     LINK_FLAGS=(-g -fsanitize=address)
-    export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_stack_use_after_return=0:detect_leaks=1}"
+    _asan_opts="$(helix_merge_san_opt "${ASAN_OPTIONS:-}" "detect_stack_use_after_return" "0")"
+    _asan_opts="$(helix_merge_san_opt "$_asan_opts" "detect_leaks" "1")"
+    export ASAN_OPTIONS="$_asan_opts"
     export HELIX_TEST_SHUTDOWN_AT_EXIT="${HELIX_TEST_SHUTDOWN_AT_EXIT:-1}"
     ;;
   tsan)
+    if [[ "$HOST_OS" == "windows" ]]; then
+      echo "ERROR: ThreadSanitizer (--tsan) is not supported on Windows." >&2
+      exit 2
+    fi
     SAN_FLAGS=(-O1 -g -fsanitize=thread -fno-omit-frame-pointer -DGC_ASSERTIONS)
     LINK_FLAGS=(-g -fsanitize=thread)
-    if command -v setarch >/dev/null 2>&1 && [[ "$(uname -m)" == "x86_64" ]]; then
+    if [[ "$HOST_OS" == "linux" ]] && command -v setarch >/dev/null 2>&1 && [[ "$(uname -m)" == "x86_64" ]]; then
       RUN_PREFIX=(setarch x86_64 -R)
     fi
-    export TSAN_OPTIONS="${TSAN_OPTIONS:-die_after_fork=0}"
+    export TSAN_OPTIONS="$(helix_merge_san_opt "${TSAN_OPTIONS:-}" "die_after_fork" "0")"
     ;;
   ubsan)
     SAN_FLAGS=(-O1 -g -fsanitize=undefined,alignment -fno-sanitize-recover=all -fno-omit-frame-pointer -DGC_ASSERTIONS)
@@ -174,7 +198,6 @@ done < <(
        -name '*.c' | grep -v 'SafepointPollTrampoline' | sort
 )
 
-source "$ROOT/scripts/helix-host-resources.sh"
 NCPU="$(helix_detect_effective_cpus)"
 MEM_GIB="$(helix_detect_effective_mem_gib)"
 if [[ "${HELIX_TEST_JOBS+x}" == "x" ]]; then
@@ -237,8 +260,9 @@ OBJS=()
 TO_COMPILE_SRCS=()
 TO_COMPILE_OBJS=()
 TO_COMPILE_DEPS=()
-if [[ "$USE_CACHE" -eq 1 ]] && command -v python3 >/dev/null 2>&1; then
-  STALE_LIST="$(python3 -I - "$ROOT" "$OBJDIR" "${SRCS[@]}" <<'PY'
+PYTHON_BIN="$(helix_detect_python 2>/dev/null || true)"
+if [[ "$USE_CACHE" -eq 1 && -n "$PYTHON_BIN" ]]; then
+  STALE_LIST="$("$PYTHON_BIN" -I - "$ROOT" "$OBJDIR" "${SRCS[@]}" <<'PY'
 import os, sys
 root, objdir = sys.argv[1], sys.argv[2]
 srcs = sys.argv[3:]
@@ -288,7 +312,7 @@ else
 fi
 
 REBUILD_COUNT="${#TO_COMPILE_SRCS[@]}"
-CACHED_BIN="$OBJDIR/helix_gc_test"
+CACHED_BIN="$OBJDIR/helix_gc_test${EXE_EXT}"
 MANIFEST_FILE="$OBJDIR/.link_manifest"
 CUR_MANIFEST="$(printf '%s\n' "${SRCS[@]}")"
 NEED_LINK=1
@@ -303,7 +327,7 @@ if [[ "$USE_CACHE" -eq 1 && "$REBUILD_COUNT" -eq 0 && -x "$CACHED_BIN" && -f "$M
     done
   fi
 fi
-echo "Building helix_gc_test ($LABEL, ${REBUILD_COUNT}/${#SRCS[@]} TUs to compile, link=${NEED_LINK}, jobs=$JOBS) with $CC..."
+echo "Building helix_gc_test ($LABEL, os=$HOST_OS, ${REBUILD_COUNT}/${#SRCS[@]} TUs to compile, link=${NEED_LINK}, jobs=$JOBS) with $CC..."
 if [[ "$REBUILD_COUNT" -gt 0 ]]; then
   PIDS=()
   FAIL=0
@@ -339,15 +363,17 @@ if [[ "$REBUILD_COUNT" -gt 0 ]]; then
 fi
 
 EXTRA_LIBS=(-lpthread -lm)
-if [[ "$(uname -s)" == "Linux" ]]; then
+if [[ "$HOST_OS" == "linux" ]]; then
   EXTRA_LIBS+=(-ldl)
+elif [[ "$HOST_OS" == "windows" ]]; then
+  EXTRA_LIBS+=(-lws2_32 -ldbghelp -lpsapi -lbcrypt)
 fi
 
 if [[ "$NEED_LINK" -eq 1 ]]; then
   if [[ "$USE_CACHE" -eq 1 ]]; then
     tmp_bin="${CACHED_BIN}.tmp.$$"
     "$CC" ${LINK_FLAGS[@]+"${LINK_FLAGS[@]}"} "${OBJS[@]}" "${EXTRA_LIBS[@]}" -o "$tmp_bin"
-    if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
+    if [[ "$HOST_OS" == "darwin" ]] && command -v codesign >/dev/null 2>&1; then
       codesign --force --sign - "$tmp_bin" >/dev/null 2>&1
     fi
     mv -f "$tmp_bin" "$CACHED_BIN"
@@ -356,7 +382,7 @@ if [[ "$NEED_LINK" -eq 1 ]]; then
     OUT="$CACHED_BIN"
   else
     "$CC" ${LINK_FLAGS[@]+"${LINK_FLAGS[@]}"} "${OBJS[@]}" "${EXTRA_LIBS[@]}" -o "$OUT"
-    if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
+    if [[ "$HOST_OS" == "darwin" ]] && command -v codesign >/dev/null 2>&1; then
       codesign --force --sign - "$OUT" >/dev/null 2>&1
     fi
   fi

@@ -670,6 +670,29 @@ def _detect_effective_mem_gib() -> int:
                     break
             except (OSError, ValueError, subprocess.SubprocessError):
                 mem_mib = 0
+    elif sys.platform == "win32":
+        try:
+            import ctypes
+
+            class _MemStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st = _MemStatusEx()
+            st.dwLength = ctypes.sizeof(st)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                mem_mib = int(st.ullTotalPhys) // (1024 * 1024)
+        except Exception:
+            mem_mib = 0
     elif os.path.exists("/proc/meminfo"):
         try:
             for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
