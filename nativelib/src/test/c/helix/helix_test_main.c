@@ -100,6 +100,10 @@ static const HelixTestEntry kHelixTests[] = {
      test_separate_lockword_evac_hash_and_lock_linearizability},
     {"concurrency", "test_weakref_callback_outside_gc_entry_stack_boundary",
      test_weakref_callback_outside_gc_entry_stack_boundary},
+    {"concurrency", "test_explicit_pinned_regions_ignores_sibling_cycle_pins",
+     test_explicit_pinned_regions_ignores_sibling_cycle_pins},
+    {"concurrency", "test_alloc_stall_telemetry_and_async_old_handoff",
+     test_alloc_stall_telemetry_and_async_old_handoff},
 
     // Scaling suite (Tests 37-54)
     {"scaling", "test_power_of_2_work_chunks_and_medium_tlab_bypass",

@@ -371,6 +371,83 @@ bool scalanative_GC_get_pause_info(size_t recentIndex, uint64_t *outFields,
     return HelixSynchronizer_GetPauseInfo(recentIndex, outFields, fieldCount);
 }
 
+bool scalanative_GC_get_explicit_pinned_regions(uint64_t *outPermanentRegions,
+                                                uint64_t *outTransientRegions) {
+    uint64_t permCount = 0ULL;
+    uint64_t transCount = 0ULL;
+    if (helixHeap.regions == NULL) {
+        if (outPermanentRegions != NULL) {
+            *outPermanentRegions = 0ULL;
+        }
+        if (outTransientRegions != NULL) {
+            *outTransientRegions = 0ULL;
+        }
+        return false;
+    }
+    uint32_t committed = HelixHeap_CommittedRegions(&helixHeap);
+    for (uint32_t i = 0U; i < committed; i++) {
+        const HelixRegion *r = &helixHeap.regions[i];
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_acquire);
+        if (HelixRegion_IsInactiveState(st)) {
+            continue;
+        }
+        if (atomic_load_explicit(&r->permanentPinCount, memory_order_acquire) >
+            0U) {
+            permCount++;
+        }
+        if (atomic_load_explicit(&r->transientPinCount, memory_order_acquire) >
+            0U) {
+            transCount++;
+        }
+    }
+    if (outPermanentRegions != NULL) {
+        *outPermanentRegions = permCount;
+    }
+    if (outTransientRegions != NULL) {
+        *outTransientRegions = transCount;
+    }
+    return true;
+}
+
+bool scalanative_GC_get_alloc_stall_summary(uint64_t *outFields,
+                                            size_t fieldCount) {
+    if (outFields == NULL || fieldCount == 0U) {
+        return false;
+    }
+    if (!helixHeap.initialized) {
+        for (size_t i = 0U; i < fieldCount; i++) {
+            outFields[i] = 0ULL;
+        }
+        return false;
+    }
+    uint64_t snap[GC_ALLOC_STALL_SUMMARY_FIELD_COUNT];
+    snap[0] =
+        atomic_load_explicit(&helixHeap.allocStallCount, memory_order_acquire);
+    snap[1] = atomic_load_explicit(&helixHeap.allocStallTotalNs,
+                                   memory_order_acquire);
+    snap[2] =
+        atomic_load_explicit(&helixHeap.allocStallMaxNs, memory_order_acquire);
+    snap[3] = atomic_load_explicit(&helixHeap.allocStallTotalCpuNs,
+                                   memory_order_acquire);
+    snap[4] = atomic_load_explicit(&helixHeap.allocStallYoungWaitNs,
+                                   memory_order_acquire);
+    snap[5] = atomic_load_explicit(&helixHeap.allocStallOldWaitNs,
+                                   memory_order_acquire);
+    snap[6] = atomic_load_explicit(&helixHeap.allocStallAssistNs,
+                                   memory_order_acquire);
+    size_t n = fieldCount < GC_ALLOC_STALL_SUMMARY_FIELD_COUNT
+                   ? fieldCount
+                   : GC_ALLOC_STALL_SUMMARY_FIELD_COUNT;
+    for (size_t i = 0U; i < n; i++) {
+        outFields[i] = snap[i];
+    }
+    for (size_t i = n; i < fieldCount; i++) {
+        outFields[i] = 0ULL;
+    }
+    return true;
+}
+
 bool scalanative_GC_dump_heap_hprof(const char *path, uint32_t flags) {
     SpillCalleeSavedRegisters();
     return HelixHeapDump_WriteHprof(&helixHeap, path, flags);

@@ -1596,6 +1596,13 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->mediumSuperRegionsOpened, 0ULL);
     atomic_init(&heap->mediumSuperFallbackHumongous, 0ULL);
     atomic_init(&heap->stalledMutators, 0);
+    atomic_init(&heap->allocStallCount, 0ULL);
+    atomic_init(&heap->allocStallTotalNs, 0ULL);
+    atomic_init(&heap->allocStallMaxNs, 0ULL);
+    atomic_init(&heap->allocStallTotalCpuNs, 0ULL);
+    atomic_init(&heap->allocStallYoungWaitNs, 0ULL);
+    atomic_init(&heap->allocStallOldWaitNs, 0ULL);
+    atomic_init(&heap->allocStallAssistNs, 0ULL);
     atomic_init(&heap->hasRecycledRegions, false);
     atomic_init(&heap->oldReclaimedEver, false);
     atomic_init(&heap->oldLiveBitmapValid, false);
@@ -1751,6 +1758,8 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->bgShutdown, false);
     atomic_init(&heap->bgRequestYoung, false);
     atomic_init(&heap->bgRequestOld, false);
+    atomic_init(&heap->bgYoungRunning, false);
+    atomic_init(&heap->bgOldRunning, false);
 
     helix_mutex_init(&heap->bgLock);
     helix_cond_init(&heap->bgWakeCond);
@@ -2378,6 +2387,17 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     atomic_store_explicit(&heap->chasingMode, false, memory_order_relaxed);
     atomic_store_explicit(&heap->stalledMutators, 0U, memory_order_relaxed);
+    atomic_store_explicit(&heap->allocStallCount, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&heap->allocStallTotalNs, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&heap->allocStallMaxNs, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&heap->allocStallTotalCpuNs, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->allocStallYoungWaitNs, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->allocStallOldWaitNs, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->allocStallAssistNs, 0ULL,
+                          memory_order_relaxed);
     atomic_store_explicit(
         &heap->emergencyClaimed,
         atomic_load_explicit(&heap->emergencyRegionId, memory_order_relaxed) ==
@@ -2487,6 +2507,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->bgShutdown, false, memory_order_relaxed);
     atomic_store_explicit(&heap->bgRequestYoung, false, memory_order_relaxed);
     atomic_store_explicit(&heap->bgRequestOld, false, memory_order_relaxed);
+    atomic_store_explicit(&heap->bgYoungRunning, false, memory_order_relaxed);
+    atomic_store_explicit(&heap->bgOldRunning, false, memory_order_relaxed);
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     atomic_store_explicit(&heap->bgInitState, HELIX_BG_UNINIT,
                           memory_order_relaxed);
@@ -3937,7 +3959,7 @@ static NOINLINE void helixZeroHumongousSpanBody(HelixHeap *heap,
 // spilled callee-saved registers and strictly above Level 3's
 // `helixZeroHumongousSpanBody` + `memset` frames (zero concurrent stack
 // read/write race and zero `dirtyK` / `baseK` exposure to STW root scanning).
-static NOINLINE NO_SANITIZE void
+static NOINLINE NO_SANITIZE_ADDRESS void
 helixZeroHumongousSpanBoundary(MutatorThread *selfT, HelixHeap *heap,
                                uint32_t runStart, uint32_t span,
                                bool anyMuzzy) {

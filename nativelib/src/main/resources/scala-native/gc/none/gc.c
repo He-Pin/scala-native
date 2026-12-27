@@ -279,6 +279,26 @@ uint64_t scalanative_GC_wait_weak_refs_collected(uint64_t lastEpoch) {
 void scalanative_GC_notify_weak_refs_collected(void) {}
 
 size_t scalanative_GC_get_pause_info_count(void) { return 0U; }
+bool scalanative_GC_get_explicit_pinned_regions(uint64_t *outPermanentRegions,
+                                                uint64_t *outTransientRegions) {
+    if (outPermanentRegions != NULL) {
+        *outPermanentRegions = 0ULL;
+    }
+    if (outTransientRegions != NULL) {
+        *outTransientRegions = 0ULL;
+    }
+    return false;
+}
+
+bool scalanative_GC_get_alloc_stall_summary(uint64_t *outFields,
+                                            size_t fieldCount) {
+    if (outFields != NULL) {
+        for (size_t i = 0U; i < fieldCount; i++) {
+            outFields[i] = 0ULL;
+        }
+    }
+    return false;
+}
 
 bool scalanative_GC_get_pause_info(size_t recentIndex, uint64_t *outFields,
                                    size_t fieldCount) {

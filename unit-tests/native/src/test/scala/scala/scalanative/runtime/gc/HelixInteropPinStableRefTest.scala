@@ -7,7 +7,7 @@ import org.junit.Assert._
 import org.junit.Test
 
 import scala.scalanative.meta.LinktimeInfo
-import scala.scalanative.runtime.{GC, Intrinsics}
+import scala.scalanative.runtime.{GC, GCDiagnostics, Intrinsics}
 import scala.scalanative.unsafe._
 import scala.scalanative.unsigned._
 
@@ -29,10 +29,11 @@ object HelixInteropPinStableRefTest {
 class HelixInteropPinStableRefTest {
   import HelixInteropPinStableRefTest._
 
-  private def latestPinnedRegions(): Long = {
-    val fields = stackalloc[Long](10)
-    if (GC.getPauseInfo(0.toUSize, fields, 10.toUSize)) fields(9) else 0L
-  }
+  private def explicitPins(): GCDiagnostics.ExplicitPinSnapshot =
+    GCDiagnostics.explicitPinnedRegions().getOrElse {
+      fail("Expected explicitPinnedRegions support on Helix GC")
+      null
+    }
 
   private def allocateChurn(iters: Int): Long = {
     var acc = 0L
@@ -139,8 +140,10 @@ class HelixInteropPinStableRefTest {
     if (!LinktimeInfo.gc.isHelix) return
 
     allocateChurn(256)
+    scrubStack()
     System.gc()
-    val baselinePinned = latestPinnedRegions()
+    System.gc()
+    val baselinePins = explicitPins()
 
     var i = 0
     while (i < 160) {
@@ -148,17 +151,30 @@ class HelixInteropPinStableRefTest {
       usePinned(buf) { p =>
         p.addressOfElement(0)(0) = (i & 0x7f).toByte
         assertEquals((i & 0x7f).toByte, buf(0))
+        if (i == 0) {
+          val during = explicitPins()
+          assertTrue(
+            "Active usePinned scope must register >= 1 transient pinned region",
+            during.transientRegions >= 1L
+          )
+        }
       }
       i += 1
     }
 
+    scrubStack()
     System.gc()
     System.gc()
-    val afterPinned = latestPinnedRegions()
+    val afterPins = explicitPins()
     assertTrue(
       s"Transient usePinned leaked permanent pinned regions: " +
-        s"before=$baselinePinned after=$afterPinned",
-      afterPinned <= baselinePinned + 1L
+        s"before=${baselinePins.permanentRegions} after=${afterPins.permanentRegions}",
+      afterPins.permanentRegions <= baselinePins.permanentRegions
+    )
+    assertEquals(
+      "Transient usePinned leaked scoped transient pinned regions",
+      0L,
+      afterPins.transientRegions
     )
   }
 
@@ -318,29 +334,37 @@ class HelixInteropPinStableRefTest {
   }
 
   @Test def stableRefMultiBlockAndConcurrentStress(): Unit = {
-    val baselinePinned =
+    val baselinePins =
       if (LinktimeInfo.gc.isHelix) {
         allocateChurn(2048)
+        scrubStack()
         System.gc()
-        latestPinnedRegions()
-      } else 0L
+        System.gc()
+        Some(explicitPins())
+      } else None
 
     runMultiBlockAndMtStress()
     scrubStack()
 
     if (LinktimeInfo.gc.isHelix) {
       // Trigger fresh post-stress Young + Old GC cycles after all worker
-      // threads and their transient usePinned scopes have exited so
-      // `lastYoungPinnedRegions` reflects steady-state post-stress regions.
+      // threads and their transient usePinned scopes have exited, then verify
+      // zero leaked permanent or transient scoped pinned regions heap-wide.
       allocateChurn(2048)
+      scrubStack()
       System.gc()
-      allocateChurn(2048)
       System.gc()
-      val afterPinned = latestPinnedRegions()
+      val base = baselinePins.get
+      val after = explicitPins()
       assertTrue(
-        s"StableRef + usePinned leaked pinned regions: " +
-          s"before=$baselinePinned after=$afterPinned",
-        afterPinned <= baselinePinned + 2L
+        s"StableRef + usePinned leaked permanent pinned regions: " +
+          s"before=${base.permanentRegions} after=${after.permanentRegions}",
+        after.permanentRegions <= base.permanentRegions
+      )
+      assertEquals(
+        "StableRef + usePinned leaked scoped transient pinned regions",
+        0L,
+        after.transientRegions
       )
     }
   }

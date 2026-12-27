@@ -449,6 +449,7 @@ static uint64_t helixCurStwStartNs HELIX_GUARDED_BY(synchronizerLock) = 0;
 static uint64_t helixCurStwStoppedNs HELIX_GUARDED_BY(synchronizerLock) = 0;
 #endif
 static uint64_t helixDiagSlowStwNs = 0ULL;
+static uint64_t helixDiagSlowStallNs = 0ULL;
 static bool helixCurTraceActive HELIX_GUARDED_BY(synchronizerLock) = false;
 static uint64_t helixCurTraceSid HELIX_GUARDED_BY(synchronizerLock) = 0ULL;
 static const char *
@@ -493,6 +494,9 @@ static HelixStwDiagBreakdown helixCurDiag HELIX_GUARDED_BY(synchronizerLock) = {
 #endif
 
 uint64_t HelixSynchronizer_DiagSlowStwNs(void) { return helixDiagSlowStwNs; }
+uint64_t HelixSynchronizer_DiagSlowStallNs(void) {
+    return helixDiagSlowStallNs;
+}
 
 static const char *helixStwPhaseName(int phase, bool youngActive,
                                      bool oldActive) {
@@ -527,6 +531,27 @@ void HelixSynchronizer_RecordConcurrentPhase(const char *phaseLabel,
         fprintf(helixStwStatsFile, "concurrent_phase,%s,%llu,0,%llu,%llu\n",
                 phaseLabel, (unsigned long long)startNs,
                 (unsigned long long)workNs, (unsigned long long)totalNs);
+        fflush(helixStwStatsFile);
+    }
+    helix_mutex_unlock(&helixStwStatsIoLock);
+}
+
+void HelixSynchronizer_RecordAllocStall(const char *causeLabel,
+                                        uint64_t startNs, uint64_t cpuNs,
+                                        uint64_t assistNs, uint64_t wallNs) {
+    if (LIKELY(!atomic_load_explicit(&helixStwStatsEnabled,
+                                     memory_order_acquire))) {
+        return;
+    }
+    const char *safeCause = (causeLabel != NULL && causeLabel[0] != '\0')
+                                ? causeLabel
+                                : "alloc_stall";
+    helix_mutex_lock(&helixStwStatsIoLock);
+    if (helixStwStatsFile != NULL) {
+        fprintf(helixStwStatsFile, "alloc_stall,%s,%llu,%llu,%llu,%llu\n",
+                safeCause, (unsigned long long)startNs,
+                (unsigned long long)cpuNs, (unsigned long long)assistNs,
+                (unsigned long long)wallNs);
         fflush(helixStwStatsFile);
     }
     helix_mutex_unlock(&helixStwStatsIoLock);
@@ -1542,6 +1567,15 @@ void HelixSynchronizer_Init(void) {
     } else {
         helixDiagSlowStwNs = 0ULL;
     }
+    long stallUs = Parse_Env_Or_Default_Long("GC_HELIX_DIAG_STALL_US", diagUs);
+    if (stallUs > 0L) {
+        uint64_t stallUsU = (uint64_t)stallUs;
+        helixDiagSlowStallNs = (stallUsU > (UINT64_MAX / 1000ULL))
+                                   ? UINT64_MAX
+                                   : (stallUsU * 1000ULL);
+    } else {
+        helixDiagSlowStallNs = 0ULL;
+    }
 #if defined(__linux__)
     bool mbEnabled = false;
     if (Parse_Env_Or_Default_Long("GC_HELIX_MEMBARRIER", 1L) != 0L) {
@@ -2454,6 +2488,15 @@ void HelixSynchronizer_Init(void) {
                                  : (diagUsU * 1000ULL);
     } else {
         helixDiagSlowStwNs = 0ULL;
+    }
+    long stallUs = Parse_Env_Or_Default_Long("GC_HELIX_DIAG_STALL_US", diagUs);
+    if (stallUs > 0L) {
+        uint64_t stallUsU = (uint64_t)stallUs;
+        helixDiagSlowStallNs = (stallUsU > (UINT64_MAX / 1000ULL))
+                                   ? UINT64_MAX
+                                   : (stallUsU * 1000ULL);
+    } else {
+        helixDiagSlowStallNs = 0ULL;
     }
 }
 

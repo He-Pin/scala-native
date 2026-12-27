@@ -67,6 +67,11 @@ HELIX_INTERNAL void HelixTrace_RecordNativeMemoryCounters(
 HELIX_INTERNAL void HelixTrace_RecordAllocSample(const char *className,
                                                  size_t objBytes,
                                                  uint64_t weightBytes);
+HELIX_INTERNAL void HelixTrace_RecordAllocStall(const char *cause,
+                                                uint64_t startNs,
+                                                uint64_t wallNs, uint64_t cpuNs,
+                                                uint64_t assistNs,
+                                                uint32_t minRegionsNeeded);
 HELIX_INTERNAL bool HelixTrace_SetPerfettoEnabled(bool enabled);
 HELIX_INTERNAL bool HelixTrace_IsPerfettoEnabled(void);
 HELIX_INTERNAL bool HelixTrace_DumpPerfetto(const char *path);
@@ -144,6 +149,18 @@ static inline void HelixTrace_RecordAllocSample(const char *className,
     (void)className;
     (void)objBytes;
     (void)weightBytes;
+}
+static inline void HelixTrace_RecordAllocStall(const char *cause,
+                                               uint64_t startNs,
+                                               uint64_t wallNs, uint64_t cpuNs,
+                                               uint64_t assistNs,
+                                               uint32_t minRegionsNeeded) {
+    (void)cause;
+    (void)startNs;
+    (void)wallNs;
+    (void)cpuNs;
+    (void)assistNs;
+    (void)minRegionsNeeded;
 }
 static inline bool HelixTrace_SetPerfettoEnabled(bool enabled) {
     (void)enabled;

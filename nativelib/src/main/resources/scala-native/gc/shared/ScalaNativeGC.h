@@ -53,6 +53,26 @@ size_t scalanative_GC_get_pause_info_count(void);
 bool scalanative_GC_get_pause_info(size_t recentIndex, uint64_t *outFields,
                                    size_t fieldCount);
 
+// Zero-hot-path heap-wide explicit pinned-region query (excludes transient
+// per-cycle conservative/raw-pointer stack roots). When supported and
+// initialized, writes the count of active heap regions carrying
+// `permanentPinCount > 0` (`GC.pin`) and `transientPinCount > 0`
+// (`GC.pinScoped`) into any non-NULL output pointer and returns `true`; returns
+// `false` (zeroing non-NULL outputs) on collectors that do not expose
+// region-level pin accounting.
+bool scalanative_GC_get_explicit_pinned_regions(uint64_t *outPermanentRegions,
+                                                uint64_t *outTransientRegions);
+
+// Zero-allocation cumulative mutator allocation-stall telemetry snapshot (up to
+// 7 uint64_t fields: [0]=stallCount, [1]=totalWallNs, [2]=maxWallNs,
+// [3]=totalCpuNs, [4]=youngWaitNs, [5]=oldWaitNs, [6]=assistNs). Copies
+// `min(fieldCount, 7)` slots (zero-filling `[7 .. fieldCount)`) and returns
+// `true` when supported and initialized; returns `false` (zeroing non-NULL
+// slots) on collectors without allocation-stall accounting.
+#define GC_ALLOC_STALL_SUMMARY_FIELD_COUNT 7U
+bool scalanative_GC_get_alloc_stall_summary(uint64_t *outFields,
+                                            size_t fieldCount);
+
 // Streaming HPROF 1.0.2 binary heap snapshot flags & entry point (supported by
 // Helix GC on MMU platforms; returns false on collectors without HPROF dump
 // support or NO_MMU embedded builds).

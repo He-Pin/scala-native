@@ -118,6 +118,7 @@ bool HelixSynchronizer_OpenStatsFile(const char *path);
 // deadlocking process exit.
 void HelixSynchronizer_FlushStatsOnExit(void);
 uint64_t HelixSynchronizer_DiagSlowStwNs(void);
+uint64_t HelixSynchronizer_DiagSlowStallNs(void);
 
 // Optional zero-overhead STW phase timing (GC_HELIX_STW_STATS=1).
 enum {
@@ -134,6 +135,13 @@ void HelixSynchronizer_RecordStwPhase(int phase, uint64_t elapsedNs);
 void HelixSynchronizer_RecordConcurrentPhase(const char *phaseLabel,
                                              uint64_t startNs, uint64_t workNs,
                                              uint64_t totalNs);
+
+// Record a mutator allocation stall into `GC_STATS_FILE` as an `alloc_stall`
+// CSV row (`alloc_stall,<cause>,<start_ns>,<cpu_ns>,<assist_ns>,<wall_ns>`).
+// Zero overhead when `GC_STATS_FILE` is disabled.
+void HelixSynchronizer_RecordAllocStall(const char *causeLabel,
+                                        uint64_t startNs, uint64_t cpuNs,
+                                        uint64_t assistNs, uint64_t wallNs);
 
 // Named Synchronizer_yield so shared/SafepointPollTrampoline.c binds directly.
 void Synchronizer_yield(void);

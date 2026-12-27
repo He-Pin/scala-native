@@ -7,9 +7,8 @@ import org.junit.Test
 
 import scala.scalanative.junit.utils.AssumesHelper
 import scala.scalanative.meta.LinktimeInfo
-import scala.scalanative.runtime.GC
+import scala.scalanative.runtime.GCDiagnostics
 import scala.scalanative.unsafe._
-import scala.scalanative.unsigned._
 
 class HelixStackTracePinTest {
 
@@ -26,33 +25,22 @@ class HelixStackTracePinTest {
       case ex: RuntimeException => ex.getStackTrace()
     }
 
-  private def latestPinnedRegions(): Long = {
-    val fields = stackalloc[Long](10)
-    if (GC.getPauseInfo(0.toUSize, fields, 10.toUSize)) fields(9) else 0L
+  @noinline private def scrubStack(): Long = {
+    val buf = stackalloc[Long](128)
+    var i = 0
+    var acc = 0L
+    while (i < 128) {
+      buf(i) = 0L
+      acc += buf(i)
+      i += 1
+    }
+    acc
   }
 
-  @Test def stackTraceMaterializationDoesNotPermanentlyPinRegions(): Unit = {
-    AssumesHelper.assumeSupportsStackTraces()
-
-    // Warm up symbol table / DWARF / global L2 cache and establish baseline.
-    val warmup = captureTraceFromHelper()
-    assertTrue("Warmup stack trace should be non-empty", warmup.nonEmpty)
-    assertTrue(
-      s"Expected helperThrowLeaf in stack trace, got: ${warmup.mkString(", ")}",
-      warmup.exists(_.getMethodName().contains("helperThrowLeaf"))
-    )
-    assertTrue(
-      s"Expected helperThrowCaller in stack trace, got: ${warmup.mkString(", ")}",
-      warmup.exists(_.getMethodName().contains("helperThrowCaller"))
-    )
-
-    System.gc()
-    val baselinePinned =
-      if (LinktimeInfo.gc.isHelix) latestPinnedRegions() else 0L
-
-    val threadCount = if (LinktimeInfo.isMultithreadingEnabled) 24 else 1
-    val verified = new AtomicInteger(0)
-
+  @noinline private def runWorkersAndJoin(
+      threadCount: Int,
+      verified: AtomicInteger
+  ): Unit = {
     def runOne(): Unit = {
       var i = 0
       while (i < 4) {
@@ -81,20 +69,62 @@ class HelixStackTracePinTest {
     } else {
       runOne()
     }
+  }
+
+  @Test def stackTraceMaterializationDoesNotPermanentlyPinRegions(): Unit = {
+    AssumesHelper.assumeSupportsStackTraces()
+
+    // Warm up symbol table / DWARF / global L2 cache and establish baseline.
+    val warmup = captureTraceFromHelper()
+    assertTrue("Warmup stack trace should be non-empty", warmup.nonEmpty)
+    assertTrue(
+      s"Expected helperThrowLeaf in stack trace, got: ${warmup.mkString(", ")}",
+      warmup.exists(_.getMethodName().contains("helperThrowLeaf"))
+    )
+    assertTrue(
+      s"Expected helperThrowCaller in stack trace, got: ${warmup.mkString(", ")}",
+      warmup.exists(_.getMethodName().contains("helperThrowCaller"))
+    )
+
+    scrubStack()
+    System.gc()
+    System.gc()
+    val baselinePins =
+      if (LinktimeInfo.gc.isHelix) GCDiagnostics.explicitPinnedRegions()
+      else None
+
+    val threadCount = if (LinktimeInfo.isMultithreadingEnabled) 24 else 1
+    val verified = new AtomicInteger(0)
+
+    runWorkersAndJoin(threadCount, verified)
+    scrubStack()
 
     assertEquals(threadCount * 4, verified.get())
 
     if (LinktimeInfo.gc.isHelix) {
-      // Trigger GC after all worker threads have exited; without permanent
-      // per-thread GC.pin in StackTrace, pinnedRegions must not grow with the
-      // number of threads that captured stack traces.
+      // Trigger GC after all worker threads have exited and their Thread /
+      // NativeThread frames are scrubbed; query heap-wide explicit permanent +
+      // transient scoped pins directly so transient conservative/raw-ptr cycle
+      // pins from other test threads never contaminate the measurement.
       System.gc()
       System.gc()
-      val afterPinned = latestPinnedRegions()
+      val base = baselinePins.getOrElse {
+        fail("Expected explicitPinnedRegions support on Helix GC")
+        null
+      }
+      val after = GCDiagnostics.explicitPinnedRegions().getOrElse {
+        fail("Expected explicitPinnedRegions support on Helix GC")
+        null
+      }
       assertTrue(
         s"Permanent pinned regions grew across $threadCount threads: " +
-          s"before=$baselinePinned after=$afterPinned",
-        afterPinned <= baselinePinned + 1L
+          s"before=${base.permanentRegions} after=${after.permanentRegions}",
+        after.permanentRegions <= base.permanentRegions
+      )
+      assertEquals(
+        s"Scoped transient pinned regions leaked across $threadCount threads",
+        0L,
+        after.transientRegions
       )
     }
   }

@@ -108,6 +108,28 @@ object GC {
       fieldCount: CSize
   ): CBool = extern
 
+  /** Queries heap-wide active region counts carrying explicit permanent pins
+   *  (`GC.pin`) and scoped transient pins (`GC.pinScoped`), excluding transient
+   *  per-cycle conservative or raw-pointer stack roots. Returns `false` on
+   *  collectors without region-level pin accounting.
+   */
+  @name("scalanative_GC_get_explicit_pinned_regions")
+  def getExplicitPinnedRegions(
+      outPermanentRegions: Ptr[Long],
+      outTransientRegions: Ptr[Long]
+  ): CBool = extern
+
+  /** Copies cumulative mutator allocation-stall statistics into `outFields` (up
+   *  to 7 `Long` slots: `[0]=stallCount, [1]=totalWallNs, [2]=maxWallNs,
+   *  [3]=totalCpuNs, [4]=youngWaitNs, [5]=oldWaitNs, [6]=assistNs`). Returns
+   *  `false` on collectors without allocation-stall accounting.
+   */
+  @name("scalanative_GC_get_alloc_stall_summary")
+  def getAllocStallSummary(
+      outFields: Ptr[Long],
+      fieldCount: CSize
+  ): CBool = extern
+
   /** Bitmask flags for [[dumpHeapHprof]] (kept in sync with `GC_HPROF_FLAG_*`
    *  in `ScalaNativeGC.h`).
    */

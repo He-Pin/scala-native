@@ -3407,8 +3407,12 @@ final_mark_in_stw:;
     }
     uint64_t prevEstNs =
         atomic_load_explicit(&heap->estimatedOldGcNs, memory_order_relaxed);
+    uint64_t completedBefore =
+        atomic_load_explicit(&heap->oldGcCount, memory_order_relaxed);
     uint64_t nextEstNs =
-        (uint64_t)((double)prevEstNs * 0.7 + (double)cycleNs * 0.3);
+        (completedBefore == 0ULL)
+            ? cycleNs
+            : (uint64_t)((double)prevEstNs * 0.7 + (double)cycleNs * 0.3);
     if (nextEstNs < 100000ULL)
         nextEstNs = 100000ULL;
     atomic_store_explicit(&heap->estimatedOldGcNs, nextEstNs,
