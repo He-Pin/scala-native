@@ -32,6 +32,7 @@ private[scalanative] class Metadata(
       usesCompactHeaders,
       compressedRefShiftOpt,
       listsStringLiterals,
+      usesMultiShotContinuations,
       config.sanitizer
     )
 
