@@ -840,7 +840,17 @@ final class ObjectArray private () extends Array[Object] {
 
   @inline def apply(i: Int): Object = loadObject(atRaw(i))
 
-  @inline def update(i: Int, value: Object): Unit = storeObject(atRaw(i), value)
+  // Derives the element address from `this` in place, so that code generation
+  // sees the containing heap array directly without relying on inlining `atRaw`.
+  @inline def update(i: Int, value: Object): Unit =
+    if (i < 0 || i >= length) throwOutOfBounds(i, length)
+    else {
+      val rawptr = castObjectToRawPtr(this)
+      val offset = castLongToRawSize(
+        MemoryLayout.Array.ValuesOffset.toLong + stride.toLong * i.toLong
+      )
+      storeObject(elemRawPtr(rawptr, offset), value)
+    }
 
   @inline override def clone(): ObjectArray = {
     val src     = castObjectToRawPtr(this)

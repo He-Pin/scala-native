@@ -231,6 +231,9 @@ static const HelixTestEntry kHelixTests[] = {
     {"embedded_caffeine",
      "test_trace_close_race_shutdown_flush_and_atomic_clear_cards",
      test_trace_close_race_shutdown_flush_and_atomic_clear_cards},
+    {"embedded_caffeine",
+     "test_cas_expected_in_heap_usage_and_stage2_clean_zero",
+     test_cas_expected_in_heap_usage_and_stage2_clean_zero},
 };
 
 int main(int argc, char **argv) {

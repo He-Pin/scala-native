@@ -8617,3 +8617,386 @@ test_trace_close_race_shutdown_flush_and_atomic_clear_cards(void) {
     printf("  [Test 91] PASS (HelixTrace close-vs-write drain, shutdown flush "
            "guards & failed CAS in-heap SATB preservation OK)\n");
 }
+
+static NOINLINE uint64_t test92ScrubRegsAndStack(uint64_t a, uint64_t b,
+                                                 uint64_t c, uint64_t d,
+                                                 uint64_t e, uint64_t f) {
+    volatile uint64_t r[16];
+    for (size_t i = 0U; i < 16U; i++) {
+        r[i] = (a + i) ^ (b << 1) ^ (c >> 1) ^ d ^ e ^ f;
+    }
+    scrubStackFrame();
+    return r[0] & 0ULL;
+}
+
+static _Atomic(uintptr_t) sT90HolderRoot = 0;
+static _Atomic(uintptr_t) sT90PrevRoot = 0;
+
+static NOINLINE void test92AllocHolder(Rtti *wideHolderRtti) {
+    TestRawPtrHolder *holder = (TestRawPtrHolder *)scalanative_GC_alloc_small(
+        wideHolderRtti, sizeof(TestRawPtrHolder));
+    assert(holder != NULL);
+    holder->rawPtr = NULL;
+    holder->tag = 90ULL;
+    helixStoreWideRef(&sT90HolderRoot, holder);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static NOINLINE void test92AssertHolderIsOld(void) {
+    TestRawPtrHolder *holder =
+        (TestRawPtrHolder *)helixLoadWideRef(&sT90HolderRoot);
+    assert(holder != NULL);
+    uint32_t holderReg = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)holder);
+    assert(atomic_load_explicit(&helixHeap.regions[holderReg].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+}
+
+static NOINLINE uintptr_t test92FailedCasRefIntoOldHolder(uint64_t childId) {
+    TestRawPtrHolder *oldHolder =
+        (TestRawPtrHolder *)helixLoadWideRef(&sT90HolderRoot);
+    assert(oldHolder != NULL);
+    TestNode *youngWitness = allocNode(childId);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    uintptr_t witnessAddr = (uintptr_t)youngWitness;
+    uint32_t yReg = HelixHeap_RegionIndex(&helixHeap, witnessAddr);
+    assert(atomic_load_explicit(&helixHeap.regions[yReg].state,
+                                memory_order_acquire) == HELIX_REGION_YOUNG);
+
+    HelixAtomicRef_t offHeapSlot;
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+    atomic_init(&offHeapSlot, HelixCompressed_Encode(witnessAddr));
+#else
+    atomic_init(&offHeapSlot, witnessAddr);
+#endif
+
+    oldHolder->rawPtr = NULL;
+    size_t holderCard =
+        HelixHeap_CardIndex(&helixHeap, (uintptr_t)&oldHolder->rawPtr);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.cardTable[holderCard],
+                          HELIX_CARD_CLEAN, memory_order_release);
+
+    bool ok = scalanative_GC_helix_atomic_cas_ref(
+        (void *)&offHeapSlot, &oldHolder->rawPtr, NULL, -1, -1, false);
+    assert(!ok);
+    assert((uintptr_t)oldHolder->rawPtr == witnessAddr);
+    assert(atomic_load_explicit(
+               (_Atomic(uint8_t) *)&helixHeap.cardTable[holderCard],
+               memory_order_acquire) == HELIX_CARD_DIRTY);
+
+    atomic_store_explicit(&offHeapSlot, 0U, memory_order_release);
+    return witnessAddr ^ (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
+}
+
+static NOINLINE uintptr_t test92FailedCasIntptrIntoOldHolder(uint64_t childId) {
+    TestRawPtrHolder *oldHolder =
+        (TestRawPtrHolder *)helixLoadWideRef(&sT90HolderRoot);
+    assert(oldHolder != NULL);
+    TestNode *youngWitness = allocNode(childId);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    uintptr_t witnessAddr = (uintptr_t)youngWitness;
+    uint32_t yReg = HelixHeap_RegionIndex(&helixHeap, witnessAddr);
+    assert(atomic_load_explicit(&helixHeap.regions[yReg].state,
+                                memory_order_acquire) == HELIX_REGION_YOUNG);
+
+    _Atomic(intptr_t) offHeapSlot;
+    atomic_init(&offHeapSlot, (intptr_t)witnessAddr);
+
+    oldHolder->rawPtr = NULL;
+    size_t holderCard =
+        HelixHeap_CardIndex(&helixHeap, (uintptr_t)&oldHolder->rawPtr);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.cardTable[holderCard],
+                          HELIX_CARD_CLEAN, memory_order_release);
+
+    bool ok = scalanative_GC_helix_atomic_cas_intptr(
+        (void *)&offHeapSlot, (intptr_t *)&oldHolder->rawPtr, 0, -1, -1, false);
+    assert(!ok);
+    assert((uintptr_t)oldHolder->rawPtr == witnessAddr);
+    assert(atomic_load_explicit(
+               (_Atomic(uint8_t) *)&helixHeap.cardTable[holderCard],
+               memory_order_acquire) == HELIX_CARD_DIRTY);
+
+    atomic_store_explicit(&offHeapSlot, 0, memory_order_release);
+    return witnessAddr ^ (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
+}
+
+static NOINLINE void test92VerifySurvivedHolderChild(uint64_t expectedId,
+                                                     uintptr_t xoredOrig) {
+    TestRawPtrHolder *holder =
+        (TestRawPtrHolder *)helixLoadWideRef(&sT90HolderRoot);
+    assert(holder != NULL);
+    TestNode *survived = (TestNode *)holder->rawPtr;
+    assert(survived != NULL);
+    assert((uintptr_t)survived !=
+           (xoredOrig ^ (uintptr_t)0x5A5A5A5A5A5A5A5AULL));
+    verifyNode(survived, expectedId);
+}
+
+static NOINLINE void test92AllocPrevRoot(uint64_t id) {
+    TestNode *prevNode = allocNode(id);
+    helixStoreWideRef(&sT90PrevRoot, prevNode);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+NOINLINE void test_cas_expected_in_heap_usage_and_stage2_clean_zero(void) {
+    printf("[Test 92] Failed-CAS in-heap expectedPtr barriers, coherent "
+           "get_heap_usage & 2-stage CLEAN zeroing...\n");
+
+    // 1. Failed `atomic_cas_ref` & `atomic_cas_intptr` where `expectedPtr` is
+    //    an interior wide-ref slot of a tenured Old object:
+    //    - Must mark the Old slot's card dirty so Young GC discovers,
+    //      evacuates, and updates `*expectedPtr` when it holds the sole
+    //      reference to a Young witness object.
+    //    - Must record overwritten `*expectedPtr` into SATB when concurrent
+    //      marking is active.
+    {
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        static int32_t wideHolderOffsets[] = {
+            (int32_t)offsetof(TestRawPtrHolder, rawPtr) |
+                HELIX_REF_OFFSET_WIDE_BIT,
+            LAST_FIELD_OFFSET, LAST_FIELD_OFFSET};
+#ifdef USES_COMPACT_CLASS_REF
+        extern char __scalanative_class_base[];
+        Rtti *wideHolderRtti = (Rtti *)(__scalanative_class_base + 5120);
+#else
+        static Rtti sWideHolderRtti;
+        Rtti *wideHolderRtti = &sWideHolderRtti;
+#endif
+        memset(wideHolderRtti, 0, sizeof(Rtti));
+        wideHolderRtti->size = (int32_t)sizeof(TestRawPtrHolder);
+        wideHolderRtti->refFieldOffsets = wideHolderOffsets;
+
+        scalanative_GC_add_roots(&sT90HolderRoot, &sT90HolderRoot + 1);
+        scalanative_GC_add_roots(&sT90PrevRoot, &sT90PrevRoot + 1);
+
+        test92AllocHolder(wideHolderRtti);
+        (void)test92ScrubRegsAndStack(1, 2, 3, 4, 5, 6);
+        HelixCollector_CollectYoung(&helixHeap, true);
+        HelixCollector_CollectYoung(&helixHeap, true);
+        test92AssertHolderIsOld();
+
+        // 1a. Failed `atomic_cas_ref` sole-reference Young survival & update.
+        uintptr_t xoredOrig1 = test92FailedCasRefIntoOldHolder(92001ULL);
+        (void)test92ScrubRegsAndStack(11, 12, 13, 14, 15, 16);
+        HelixCollector_CollectYoung(&helixHeap, true);
+        test92VerifySurvivedHolderChild(92001ULL, xoredOrig1);
+
+        // 1b. Failed `atomic_cas_intptr` sole-reference Young survival &
+        // update.
+        uintptr_t xoredOrig2 = test92FailedCasIntptrIntoOldHolder(92002ULL);
+        (void)test92ScrubRegsAndStack(21, 22, 23, 24, 25, 26);
+        HelixCollector_CollectYoung(&helixHeap, true);
+        test92VerifySurvivedHolderChild(92002ULL, xoredOrig2);
+
+        // 1c. SATB pre-write capture when `marking_active != 0` and failed CAS
+        //     overwrites an in-heap `*expectedPtr` pointing to a pre-TAMS
+        //     unmarked Old object.
+        test92AllocPrevRoot(92003ULL);
+        (void)test92ScrubRegsAndStack(31, 32, 33, 34, 35, 36);
+        HelixCollector_CollectYoung(&helixHeap, true);
+        HelixCollector_CollectYoung(&helixHeap, true);
+        quiesceBgGcBegin();
+        TestNode *prevNode = (TestNode *)helixLoadWideRef(&sT90PrevRoot);
+        TestRawPtrHolder *holder =
+            (TestRawPtrHolder *)helixLoadWideRef(&sT90HolderRoot);
+        assert(prevNode != NULL && holder != NULL);
+        uint32_t prevReg =
+            HelixHeap_RegionIndex(&helixHeap, (uintptr_t)prevNode);
+        uintptr_t savedTams = atomic_load_explicit(
+            &helixHeap.regions[prevReg].tams, memory_order_acquire);
+        uintptr_t prevTop = atomic_load_explicit(
+            &helixHeap.regions[prevReg].top, memory_order_acquire);
+        atomic_store_explicit(&helixHeap.regions[prevReg].tams, prevTop,
+                              memory_order_release);
+        if (helixHeap.liveBitmap.words != NULL) {
+            HelixBitmap_ClearBitAtomic(
+                &helixHeap.liveBitmap,
+                HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)prevNode));
+        }
+
+        assert(currentMutatorThread != NULL);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        uint32_t curEpoch = atomic_load_explicit(&helixHeap.satbHandshakeEpoch,
+                                                 memory_order_acquire);
+        atomic_store_explicit(&currentMutatorThread->satbAckEpoch, curEpoch,
+                              memory_order_release);
+        atomic_store_explicit(&currentMutatorThread->satbHasPending, 0U,
+                              memory_order_release);
+        assert(currentMutatorThread->satb.count == 0U);
+
+        holder->rawPtr = prevNode;
+        _Atomic(intptr_t) zeroIntptrSlot;
+        atomic_init(&zeroIntptrSlot, 0);
+        HelixAtomicRef_t zeroRefSlot;
+        atomic_init(&zeroRefSlot, 0U);
+
+        atomic_store_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 1U,
+            memory_order_release);
+        bool casOk1 = scalanative_GC_helix_atomic_cas_intptr(
+            (void *)&zeroIntptrSlot, (intptr_t *)&holder->rawPtr, 0, -1, -1,
+            false);
+        assert(!casOk1 && holder->rawPtr == NULL);
+        bool foundIntptrSatb = false;
+        for (size_t i = 0U; i < currentMutatorThread->satb.count; i++) {
+            if (currentMutatorThread->satb.items[i] == (void *)prevNode) {
+                foundIntptrSatb = true;
+                break;
+            }
+        }
+        currentMutatorThread->satb.count = 0U;
+        atomic_store_explicit(&currentMutatorThread->satbHasPending, 0U,
+                              memory_order_release);
+
+        holder->rawPtr = prevNode;
+        bool casOk2 = scalanative_GC_helix_atomic_cas_ref(
+            (void *)&zeroRefSlot, &holder->rawPtr, NULL, -1, -1, false);
+        atomic_store_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 0U,
+            memory_order_release);
+        assert(!casOk2 && holder->rawPtr == NULL);
+        bool foundRefSatb = false;
+        for (size_t i = 0U; i < currentMutatorThread->satb.count; i++) {
+            if (currentMutatorThread->satb.items[i] == (void *)prevNode) {
+                foundRefSatb = true;
+                break;
+            }
+        }
+        currentMutatorThread->satb.count = 0U;
+        atomic_store_explicit(&currentMutatorThread->satbHasPending, 0U,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.regions[prevReg].tams, savedTams,
+                              memory_order_release);
+        quiesceBgGcEnd();
+        assert(foundIntptrSatb);
+        assert(foundRefSatb);
+
+        atomic_store_explicit(&sT90HolderRoot, 0U, memory_order_release);
+        atomic_store_explicit(&sT90PrevRoot, 0U, memory_order_release);
+        scalanative_GC_remove_roots(&sT90HolderRoot, &sT90HolderRoot + 1);
+        scalanative_GC_remove_roots(&sT90PrevRoot, &sT90PrevRoot + 1);
+        (void)test92ScrubRegsAndStack(41, 42, 43, 44, 45, 46);
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    }
+
+    // 2. Coherent `scalanative_GC_get_heap_usage(&total, &freeBytes)` contract.
+    {
+        size_t total0 = 0U, free0 = 0U;
+        scalanative_GC_get_heap_usage(&total0, &free0);
+        assert(total0 > 0U);
+        assert(free0 <= total0);
+        assert(total0 <= scalanative_GC_get_heap_limit());
+        size_t used0 = total0 - free0;
+
+        HelixRegion *r =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_OLD, 0U, false);
+        assert(r != NULL);
+        size_t total1 = 0U, free1 = 0U;
+        scalanative_GC_get_heap_usage(&total1, &free1);
+        assert(free1 <= total1);
+        assert((total1 - free1) >= used0 + helixHeap.regionSize);
+
+        HelixHeap_FreeRegion(&helixHeap, r->id);
+        size_t total2 = 0U, free2 = 0U;
+        scalanative_GC_get_heap_usage(&total2, &free2);
+        assert(free2 <= total2);
+        assert((total2 - free2) == used0);
+    }
+
+    // 3. Cross-platform Stage-2 `DIRTY -> MUZZY -> CLEAN` decay & OS zero-fill
+    //    on reuse without software memset (`dirtyLimit == base`).
+    if (helixHeap.backingStore == NULL ||
+        (helixHeap.backingStore->supportsVirtualOvercommit &&
+         helixHeap.backingStore->supportsPageRelease)) {
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        quiesceBgGcBegin();
+        uint32_t committed = HelixHeap_CommittedRegions(&helixHeap);
+        uint32_t ids[64];
+        uint32_t count = 0U;
+        while (count < 64U && count < committed) {
+            HelixRegion *r =
+                HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_OLD, 0U, false);
+            if (r == NULL) {
+                break;
+            }
+            uintptr_t b = HelixRegion_Base(helixHeap.heapBase,
+                                           helixHeap.regionShift, r->id);
+            memset((void *)b, 0xA5, 16384U);
+            atomic_store_explicit(&r->top, b + 16384U, memory_order_release);
+            raiseTestDirtyLimit(r, b + 16384U);
+            ids[count++] = r->id;
+        }
+        assert(count >= 4U);
+        uint32_t targetId = ids[0];
+        for (uint32_t i = 1U; i < count; i++) {
+            if (ids[i] > targetId) {
+                targetId = ids[i];
+            }
+        }
+
+        mutex_lock(&helixHeap.regionLock);
+        HelixFreqSketch_Reset(&helixHeap.decayChurnSketch);
+        mutex_unlock(&helixHeap.regionLock);
+        for (uint32_t i = 0U; i < count; i++) {
+            HelixHeap_FreeRegion(&helixHeap, ids[i]);
+        }
+        mutex_lock(&helixHeap.regionLock);
+        HelixHeap_DrainHotFreeMagLocked(&helixHeap);
+        mutex_unlock(&helixHeap.regionLock);
+
+        // Aggressive decay promotes free dirty/muzzy regions above warmFloor
+        // all the way to Stage-2 CLEAN (`dirtyLimit == base`, removed from
+        // `freeMuzzyBitmap` and retained in `freeColdBitmap`).
+        HelixHeap_DecayFreeRegionsMode(&helixHeap, true);
+        HelixRegion *targetR = &helixHeap.regions[targetId];
+        uintptr_t targetBase = HelixRegion_Base(
+            helixHeap.heapBase, helixHeap.regionShift, targetId);
+        uint32_t tw = targetId >> 6;
+        uint64_t tb = 1ULL << (targetId & 63U);
+        if (targetR->decayState == HELIX_REGION_DECAY_CLEAN) {
+            mutex_lock(&helixHeap.regionLock);
+            assert((helixHeap.freeMuzzyBitmap[tw] & tb) == 0ULL);
+            assert((helixHeap.freeColdBitmap[tw] & tb) != 0ULL);
+            mutex_unlock(&helixHeap.regionLock);
+            assert(atomic_load_explicit(&targetR->dirtyLimit,
+                                        memory_order_acquire) == targetBase);
+
+            // Re-allocate until `targetId` is rescued from CLEAN and assert
+            // all 16 KiB of previously 0xA5-poisoned memory read back as 0x00.
+            uint32_t rescued[128];
+            uint32_t rescuedCount = 0U;
+            bool gotTarget = false;
+            while (rescuedCount < 128U) {
+                HelixRegion *ar = HelixHeap_AllocRegion(
+                    &helixHeap, HELIX_REGION_OLD, 0U, true);
+                if (ar == NULL) {
+                    break;
+                }
+                rescued[rescuedCount++] = ar->id;
+                if (ar->id == targetId) {
+                    gotTarget = true;
+                    break;
+                }
+            }
+            assert(gotTarget);
+            assert(atomic_load_explicit(&targetR->dirtyLimit,
+                                        memory_order_acquire) == targetBase);
+            const uint8_t *bytes = (const uint8_t *)targetBase;
+            for (size_t k = 0U; k < 16384U; k++) {
+                if (bytes[k] != 0U) {
+                    fprintf(stderr,
+                            "FAIL [Test 92.3]: Stage-2 CLEAN region %u byte "
+                            "%zu = 0x%02x (expected 0x00)\n",
+                            targetId, k, (unsigned)bytes[k]);
+                    abort();
+                }
+            }
+            for (uint32_t i = 0U; i < rescuedCount; i++) {
+                HelixHeap_FreeRegion(&helixHeap, rescued[i]);
+            }
+        }
+        quiesceBgGcEnd();
+    }
+
+    printf("  [Test 92] PASS (failed-CAS in-heap expectedPtr card+SATB, "
+           "coherent get_heap_usage & Stage-2 CLEAN OS zeroing OK)\n");
+}
