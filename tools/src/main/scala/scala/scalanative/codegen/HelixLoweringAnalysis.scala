@@ -894,7 +894,7 @@ private[scalanative] object HelixLoweringAnalysis {
       val allFieldStores =
         mutable.Map.empty[nir.Global.Member, mutable.ArrayBuffer[(nir.Global, Int, nir.Val)]]
       val classAllocsByClass =
-        mutable.Map.empty[nir.Global.Top, mutable.ArrayBuffer[(nir.Defn.Define, Int, Long)]]
+        mutable.Map.empty[nir.Global.Top, mutable.ArrayBuffer[(nir.Defn.Define, IndexedSeq[nir.Inst], Int, Long)]]
 
       def isCtorGlobal(g: nir.Global): Boolean = g match {
         case nir.Global.Member(_, sig) => sig.isCtor
@@ -925,15 +925,18 @@ private[scalanative] object HelixLoweringAnalysis {
             ctorsByClass.getOrElseUpdate(d.name.owner, mutable.ArrayBuffer.empty) += d
             ctorDefns(d.name) = d
           }
+          // The optimizer leaves a List, which a trace per allocation would
+          // walk from its head for every instruction.
+          val insts = d.insts.toIndexedSeq
           var instIdx = 0
-          while (instIdx < d.insts.length) {
-            d.insts(instIdx) match {
+          while (instIdx < insts.length) {
+            insts(instIdx) match {
               case nir.Inst.Let(id, op, _) =>
                 op match {
                   case nir.Op.Classalloc(clsName, _) =>
                     classAllocsByClass
                       .getOrElseUpdate(clsName, mutable.ArrayBuffer.empty) +=
-                      ((d, instIdx, id.id))
+                      ((d, insts, instIdx, id.id))
                   case nir.Op.Lambda(desc, impl, captures) =>
                     specialInstantiatedClasses +=
                       meta.lambdaClass(desc, impl.name).name
@@ -1012,6 +1015,7 @@ private[scalanative] object HelixLoweringAnalysis {
 
       def traceFreshObjInit(
           d: nir.Defn.Define,
+          insts: IndexedSeq[nir.Inst],
           startIdx: Int,
           initObjId: Long,
           cls: Class,
@@ -1043,7 +1047,7 @@ private[scalanative] object HelixLoweringAnalysis {
               var found = false
               var k = 0
               while (k < startIdx && !found) {
-                d.insts(k) match {
+                insts(k) match {
                   case nir.Inst.Let(lid, nir.Op.Copy(nir.Val.Global(g, _)), _) if lid.id == id.id && g == slotGlobal =>
                     found = true
                   case _ => ()
@@ -1079,8 +1083,8 @@ private[scalanative] object HelixLoweringAnalysis {
         var delegated: Option[nir.Global] = None
         var stop = false
         var i = startIdx
-        while (i < d.insts.length && !stop) {
-          d.insts(i) match {
+        while (i < insts.length && !stop) {
+          insts(i) match {
             case nir.Inst.Let(id, op, unw) =>
               if (unw != nir.Next.None) {
                 // Any throwing/catching instruction could jump to a handler
@@ -1250,6 +1254,7 @@ private[scalanative] object HelixLoweringAnalysis {
             case Some(nir.Inst.Label(_, params)) if params.nonEmpty =>
               traceFreshObjInit(
                 d = d,
+                insts = d.insts.toIndexedSeq,
                 startIdx = 1,
                 initObjId = params.head.id.id,
                 cls = cls,
@@ -1281,9 +1286,10 @@ private[scalanative] object HelixLoweringAnalysis {
               val traces =
                 classAllocTraces.getOrElseUpdate(clsName, mutable.ArrayBuffer.empty)
               sites.foreach {
-                case (d, allocIdx, objId) =>
+                case (d, insts, allocIdx, objId) =>
                   val tr = traceFreshObjInit(
                     d = d,
+                    insts = insts,
                     startIdx = allocIdx + 1,
                     initObjId = objId,
                     cls = cls,
