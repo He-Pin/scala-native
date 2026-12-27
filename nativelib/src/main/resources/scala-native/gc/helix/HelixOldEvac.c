@@ -3402,7 +3402,9 @@ final_mark_in_stw:;
                                     emptyReclaimed + groupReclaimedTotal);
     HelixHeap_DecayFreeRegionsMode(heap, true);
 
-    HelixCollector_InvokePendingWeakRefCallback(heap, callerIsMutator);
+    if (!callerIsMutator) {
+        HelixCollector_InvokePendingWeakRefCallback(heap, false);
+    }
 
     GC_LOG_DEBUG(
         "Helix Old GC #%llu: groups=%u, emptyReclaimed=%u, "

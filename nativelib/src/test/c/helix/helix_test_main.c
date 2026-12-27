@@ -96,6 +96,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_two_gear_cursor_and_humongous_work_span_balance},
     {"concurrency", "test_resumed_vt_prune_table_shrink_and_tail_decay",
      test_resumed_vt_prune_table_shrink_and_tail_decay},
+    {"concurrency", "test_weakref_callback_outside_gc_entry_stack_boundary",
+     test_weakref_callback_outside_gc_entry_stack_boundary},
 
     // Scaling suite (Tests 37-54)
     {"scaling", "test_power_of_2_work_chunks_and_medium_tlab_bypass",

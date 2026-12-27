@@ -439,4 +439,6 @@ void test_perfetto_trace_tlab_alloc_sampler_and_retention_forensics(void);
 void test_relocation_forwarding_boundaries(void);
 void test_medium_burst_pacing_grouping_satb_and_oldmark_accounting(void);
 
+void test_weakref_callback_outside_gc_entry_stack_boundary(void);
+
 #endif // HELIX_TEST_COMMON_H

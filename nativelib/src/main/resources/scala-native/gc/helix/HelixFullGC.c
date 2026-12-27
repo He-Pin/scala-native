@@ -1365,7 +1365,9 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     HelixHeap_DecayFreeRegionsMode(heap, true);
     HelixHeap_NotifyGcProgress(heap);
 
-    HelixCollector_InvokePendingWeakRefCallback(heap, callerIsMutator);
+    if (!callerIsMutator) {
+        HelixCollector_InvokePendingWeakRefCallback(heap, false);
+    }
 
     GC_LOG_DEBUG(
         "Helix Full STW GC #%llu: emptyReclaimed=%u compacted=%u gaps=%u "
