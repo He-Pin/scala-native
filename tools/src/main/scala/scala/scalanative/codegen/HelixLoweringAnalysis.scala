@@ -1128,7 +1128,7 @@ private[scalanative] object HelixLoweringAnalysis {
                     if (isModuleCtor || valMentionsObj(arr)) {
                       stop = true
                     }
-                  case nir.Op.Store(_, ptr, value, _) =>
+                  case nir.Op.Store(_, ptr, value, _, _) =>
                     if (valMentionsObj(ptr)) {
                       stop = true
                     } else if (valMentionsObj(value)) {
@@ -1142,7 +1142,7 @@ private[scalanative] object HelixLoweringAnalysis {
                     if (isModuleCtor || valMentionsObj(obj)) stop = true
                   case nir.Op.Elem(_, ptr, _) =>
                     if (isModuleCtor || valMentionsObj(ptr)) stop = true
-                  case nir.Op.Load(_, ptr, _) =>
+                  case nir.Op.Load(_, ptr, _, _) =>
                     if (isModuleCtor || valMentionsObj(ptr)) stop = true
                   case nir.Op.Method(obj, _) =>
                     if (isModuleCtor || valMentionsObj(obj)) stop = true

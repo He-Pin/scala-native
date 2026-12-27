@@ -1217,8 +1217,7 @@ private[scalanative] object Lower {
       genLoadOp(
         buf,
         n,
-        nir.Op.Load(ty, elem, memoryOrder),
-        heap = true,
+        nir.Op.Load(ty, elem, memoryOrder, nir.MemoryAccess.Field),
         isWideRefSlot = meta.usesWideRefFields(ownerCls.name),
         recordSafeHeapLoad = !helixLowering.isMayBeStackallocVal(obj),
         knownNonNull = knownNonNull
@@ -1253,8 +1252,7 @@ private[scalanative] object Lower {
       genStoreOp(
         buf,
         n,
-        nir.Op.Store(ty, elem, value, memoryOrder),
-        heap = true,
+        nir.Op.Store(ty, elem, value, memoryOrder, nir.MemoryAccess.Field),
         isWideRefSlot = meta.usesWideRefFields(ownerCls.name),
         elideHelixSatb = hints.elideSatb,
         elideHelixCardMark = hints.elideCardMark,
@@ -1287,14 +1285,10 @@ private[scalanative] object Lower {
       buf.let(n, nir.Op.Copy(elem), unwind)
     }
 
-    /** @param heap
-     *    a field or an array element: booleans in objects are loaded and stored as bytes
-     */
     def genLoadOp(
         buf: nir.InstructionBuilder,
         n: nir.Local,
         op: nir.Op.Load,
-        heap: Boolean = false,
         isHeapOrGlobal: Boolean = true,
         isWideRefSlot: Boolean = false,
         recordSafeHeapLoad: Boolean = false,
@@ -1302,13 +1296,14 @@ private[scalanative] object Lower {
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       op match {
         // Convert synchronized load(bool) into load(byte)
-        // LLVM is not providing synchronization on booleans
-        case nir.Op.Load(nir.Type.Bool, ptr, memoryOrder) if heap || memoryOrder.isDefined =>
+        // LLVM is not providing synchronization on booleans.
+        // Booleans of objects are always accessed as bytes.
+        case nir.Op.Load(nir.Type.Bool, ptr, memoryOrder, access) if memoryOrder.isDefined || access != nir.MemoryAccess.Raw =>
           val valueAsByte = fresh()
           genLoadOp(
             buf,
             valueAsByte,
-            nir.Op.Load(nir.Type.Byte, ptr, memoryOrder),
+            nir.Op.Load(nir.Type.Byte, ptr, memoryOrder, access),
             isHeapOrGlobal = isHeapOrGlobal,
             isWideRefSlot = isWideRefSlot,
             recordSafeHeapLoad = false
@@ -1323,12 +1318,12 @@ private[scalanative] object Lower {
             )
           )
 
-        case nir.Op.Load(ty, ptr, memoryOrder) =>
+        case nir.Op.Load(ty, ptr, memoryOrder, access) =>
           val slotPtr = genVal(buf, ptr)
           if (!platform.useHelixGCBarriers || !isHeapOrGlobal) {
             buf.let(
               n,
-              nir.Op.Load(ty, slotPtr, memoryOrder),
+              nir.Op.Load(ty, slotPtr, memoryOrder, access),
               unwind
             )
           } else {
@@ -1339,6 +1334,7 @@ private[scalanative] object Lower {
               ptr,
               slotPtr,
               memoryOrder,
+              access,
               isHeapOrGlobal,
               isWideRefSlot,
               recordSafeHeapLoad,
@@ -1355,7 +1351,6 @@ private[scalanative] object Lower {
         buf: nir.InstructionBuilder,
         n: nir.Local,
         op: nir.Op.Store,
-        heap: Boolean = false,
         isHeapOrGlobal: Boolean = true,
         isWideRefSlot: Boolean = false,
         elideHelixSatb: Boolean = false,
@@ -1364,8 +1359,9 @@ private[scalanative] object Lower {
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       op match {
         // Convert synchronized store(bool) into store(byte)
-        // LLVM is not providing synchronization on booleans
-        case nir.Op.Store(nir.Type.Bool, ptr, value, memoryOrder) if heap || memoryOrder.isDefined =>
+        // LLVM is not providing synchronization on booleans.
+        // Booleans of objects are always accessed as bytes.
+        case nir.Op.Store(nir.Type.Bool, ptr, value, memoryOrder, access) if memoryOrder.isDefined || access != nir.MemoryAccess.Raw =>
           val valueAsByte = fresh()
           genConvOp(
             buf,
@@ -1379,7 +1375,8 @@ private[scalanative] object Lower {
               nir.Type.Byte,
               ptr,
               nir.Val.Local(valueAsByte, nir.Type.Byte),
-              memoryOrder
+              memoryOrder,
+              access
             ),
             isHeapOrGlobal = isHeapOrGlobal,
             isWideRefSlot = isWideRefSlot,
@@ -1388,7 +1385,7 @@ private[scalanative] object Lower {
             helixGuaranteedInHeap = helixGuaranteedInHeap
           )
 
-        case nir.Op.Store(ty, ptr, value, memoryOrder) =>
+        case nir.Op.Store(ty, ptr, value, memoryOrder, access) =>
           val slotPtr = genVal(buf, ptr)
           val storeVal = genVal(buf, value)
           if (platform.useHelixGCBarriers && isHeapOrGlobal &&
@@ -1402,7 +1399,7 @@ private[scalanative] object Lower {
           if (!platform.useHelixGCBarriers || !isHeapOrGlobal) {
             buf.let(
               n,
-              nir.Op.Store(ty, slotPtr, storeVal, memoryOrder),
+              nir.Op.Store(ty, slotPtr, storeVal, memoryOrder, access),
               unwind
             )
           } else {
@@ -1415,6 +1412,7 @@ private[scalanative] object Lower {
               value,
               storeVal,
               memoryOrder,
+              access,
               isHeapOrGlobal,
               isWideRefSlot,
               elideHelixSatb,
@@ -2973,7 +2971,18 @@ private[scalanative] object Lower {
         Seq(ArrayHeader.layout, nir.Type.ArrayValue(elemTy, length))
       )
     }
-    private def arrayValuePath(idx: nir.Val) = Seq(zero, one, idx)
+    // The bounds check makes the index non-negative. LLVM folds that check into one unsigned compare and then loses
+    // this fact, so a sign-extended index can keep it from forming a pointer induction variable.
+    private def checkedElemPath(buf: nir.InstructionBuilder, idx: nir.Val)(implicit
+        srcPosition: nir.SourcePosition,
+        scopeId: nir.ScopeId
+    ): Seq[nir.Val] = {
+      val offset = idx match {
+        case nir.Val.Int(i) => nir.Val.Long(i)
+        case _              => buf.conv(nir.Conv.Zext, nir.Type.Long, idx, unwind)
+      }
+      Seq(zero, one, offset)
+    }
 
     def genArrayloadOp(
         buf: nir.InstructionBuilder,
@@ -2989,12 +2998,11 @@ private[scalanative] object Lower {
       genGuardInBounds(buf, idx, nir.Val.Local(len, nir.Type.Int))
 
       val arrTy = arrayMemoryLayout(ty)
-      val elemPtr = buf.elem(arrTy, arr, arrayValuePath(idx), unwind)
+      val elemPtr = buf.elem(arrTy, arr, checkedElemPath(buf, idx), unwind)
       genLoadOp(
         buf,
         n,
-        nir.Op.Load(ty, elemPtr, heapAccessOrder(ty)),
-        heap = true,
+        nir.Op.Load(ty, elemPtr, heapAccessOrder(ty), nir.MemoryAccess.ArrayElement),
         recordSafeHeapLoad = !helixLowering.isMayBeStackallocVal(v)
       )
     }
@@ -3013,12 +3021,11 @@ private[scalanative] object Lower {
 
       val hints = helixLowering.arrayStoreHints(arr)
       val arrTy = arrayMemoryLayout(ty)
-      val elemPtr = buf.elem(arrTy, arr, arrayValuePath(idx), unwind)
+      val elemPtr = buf.elem(arrTy, arr, checkedElemPath(buf, idx), unwind)
       genStoreOp(
         buf,
         n,
-        nir.Op.Store(ty, elemPtr, value, heapAccessOrder(ty)),
-        heap = true,
+        nir.Op.Store(ty, elemPtr, value, heapAccessOrder(ty), nir.MemoryAccess.ArrayElement),
         elideHelixSatb = hints.elideSatb,
         elideHelixCardMark = hints.elideCardMark,
         helixGuaranteedInHeap = hints.guaranteedInHeap
@@ -3040,7 +3047,7 @@ private[scalanative] object Lower {
       val lenPtr =
         buf.elem(ArrayHeader.layout, arr, ArrayHeaderLengthPath, unwind)
       // Written only before the array is published: never raced
-      genLoadOp(buf, n, nir.Op.Load(nir.Type.Int, lenPtr))
+      genLoadOp(buf, n, nir.Op.Load(nir.Type.Int, lenPtr, None, nir.MemoryAccess.ArrayLength))
     }
 
     def genStackallocOp(
