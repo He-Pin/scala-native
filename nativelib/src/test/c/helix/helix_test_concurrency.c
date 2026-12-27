@@ -5698,11 +5698,12 @@ NOINLINE void test_alloc_stall_telemetry_and_async_old_handoff(void) {
     scalanative_GC_add_roots(&stallHolderRoot, &stallHolderRoot + 1);
     scalanative_GC_add_roots(&stallTriggerRoot, &stallTriggerRoot + 1);
 
-    // Hold proactive background Old triggers at `maxRegions` under `gcCycleLock`
-    // while keeping all 3-region Humongous arrays live until no non-reserve
-    // 3-region run remains, then quiesce background threads and unlink half of
-    // the arrays so the very next 3-region allocation deterministically enters
-    // `handleAllocationStall` and wakes `oldBgThread` asynchronously.
+    // Hold proactive background Old triggers at `maxRegions` under
+    // `gcCycleLock` while keeping all 3-region Humongous arrays live until no
+    // non-reserve 3-region run remains, then quiesce background threads and
+    // unlink half of the arrays so the very next 3-region allocation
+    // deterministically enters `handleAllocationStall` and wakes `oldBgThread`
+    // asynchronously.
     quiesceBgGcBegin();
     uint32_t savedOldMin = atomic_load_explicit(&helixHeap.oldTriggerMinRegions,
                                                 memory_order_acquire);
@@ -5742,8 +5743,8 @@ NOINLINE void test_alloc_stall_telemetry_and_async_old_handoff(void) {
     scrubStackFrame();
     assert(!HelixHeap_HasContiguousFreeRunEx(&helixHeap, 3U, false));
 
-    ArrayHeader *hum = (ArrayHeader *)scalanative_GC_alloc_array(
-        byteArrayRtti, humBytes, 1U);
+    ArrayHeader *hum =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, humBytes, 1U);
     assert(hum != NULL);
     helixStoreRef(&stallTriggerRoot, hum);
     atomic_store_explicit(&helixHeap.oldTriggerMinRegions, savedOldMin,

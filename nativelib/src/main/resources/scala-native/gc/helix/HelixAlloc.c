@@ -504,11 +504,11 @@ void HelixHeap_UndoCopy(HelixHeap *heap, HelixAllocBuffer *plab, void *copy,
                         size_t alignedSize) {
     if (copy == NULL)
         return;
-        // Called exclusively on TryInstallForwarding CAS loss before
-        // allocBitmap publication: scrub the unpublished header and pre-armed
-        // 0x7U lockWord before rewinding the PLAB cursor so linear/diagnostic
-        // walkers never observe an abandoned half-header in [cursor, limit) or
-        // super-regions.
+    // Called exclusively on TryInstallForwarding CAS loss before
+    // allocBitmap publication: scrub the unpublished header and pre-armed
+    // 0x7U lockWord before rewinding the PLAB cursor so linear/diagnostic
+    // walkers never observe an abandoned half-header in [cursor, limit) or
+    // super-regions.
 #ifdef GC_ASSERTIONS
     assert(!HelixBitmap_Test(&heap->allocBitmap,
                              HelixHeap_GranuleIndex(heap, (uintptr_t)copy)));
