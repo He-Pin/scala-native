@@ -310,6 +310,19 @@ done:
 }
 EOF_T
 
+# 8. Only the null test reads the reference: the select and the sum both die,
+# the sum as an operand of the select.
+mk only_tested << 'EOF_T'
+define i1 @t(ptr addrspace(1) %first) gc "statepoint-example" {
+entry:
+  %slot = addrspacecast ptr addrspace(1) %first to ptr
+  %c = load i32, ptr %slot, align 4
+  %d = call ptr addrspace(1) @helix_late_decode(i32 %c)
+  %null = icmp eq ptr addrspace(1) %d, null
+  ret i1 %null
+}
+EOF_T
+
 cat > "$WORK_DIR/check.py" << 'EOF_PY'
 import re, sys
 name, level, path = sys.argv[1:4]
@@ -383,6 +396,8 @@ elif name == 'safepoint_before_store':
     if 'ref.compressed' in body: fail("a compressed value crosses the safepoint")
 elif name == 'escapes':
     if 'ref.sum' in body: fail("the PHI node was split for nothing")
+elif name == 'only_tested':
+    if 'inttoptr' in body: fail("the reference is decoded for nothing")
 EOF_PY
 
 fails=0
@@ -418,7 +433,7 @@ for fold in 1 0; do
     run_case move $level 34 102
     run_case move_null $level 0 0
     for name in safepoint_before_test safepoint_after_test \
-        safepoint_before_store escapes; do
+        safepoint_before_store escapes only_tested; do
       run_case $name $level
     done
   done

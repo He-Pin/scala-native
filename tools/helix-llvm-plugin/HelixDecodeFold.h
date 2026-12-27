@@ -560,10 +560,12 @@ private:
       if (D && D.Folded && !D.Ref->use_empty())
         sink(D, LI);
     }
+    // Deleting the reference takes the sum along if nothing else reads it, so
+    // the sum is only looked up after that.
     for (auto &Entry : Decodes) {
-      for (llvm::Value *V :
-           {(llvm::Value *)Entry.second.Ref, (llvm::Value *)Entry.second.Sum}) {
-        if (V)
+      Decode &D = Entry.second;
+      for (llvm::WeakTrackingVH *VH : {&D.Ref, &D.Sum}) {
+        if (llvm::Value *V = *VH)
           llvm::RecursivelyDeleteTriviallyDeadInstructions(V);
       }
     }
