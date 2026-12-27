@@ -169,6 +169,7 @@ fi
 
 SRCS=(
   "$ROOT/nativelib/src/test/formal/helix/fuzz/helix_state_fuzzer.c"
+  "$ROOT/nativelib/src/main/resources/scala-native/nativeMemory.c"
   "$ROOT/nativelib/src/main/resources/scala-native/staticRoots.c"
   "$ROOT/nativelib/src/main/resources/scala-native/staticSections.c"
 )

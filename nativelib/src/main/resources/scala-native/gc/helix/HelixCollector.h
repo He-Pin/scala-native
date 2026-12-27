@@ -100,6 +100,17 @@ bool HelixCollector_IsSparseSurvivorPingPong(const HelixHeap *heap,
 uint32_t HelixCollector_ComputeBaseOldTriggerRegions(const HelixHeap *heap,
                                                      uint32_t committed);
 
+// Compute how many deferred Finish-Group-g source regions to reclaim before
+// `HELIX_TASK_OLD_MERGE_CARDS` when mutators are stalled or free headroom has
+// dropped to or below the mutator reserve floor. Returns 0 when headroom is
+// ample and no mutators are stalled, or when releasing all deferred regions
+// still cannot strictly exceed `reserve + emergNeed` for the sampled snapshot
+// (avoiding futile wakeups when emergency-reserve refill would consume the
+// last gained region).
+uint32_t HelixCollector_ComputeFinishGroupEarlyReclaim(
+    uint32_t deferredCount, uint32_t freeNow, uint32_t reserve,
+    uint32_t emergNeed, uint64_t stalledMutators, size_t regionSize);
+
 // Check whether `obj` survived the most recent Old marking pass (allocate-black
 // [tams, top) or marked in liveBitmap). Used by both concurrent weak processing
 // workers and scalanative_GC_helix_weak_ref_get / refers_to barriers.

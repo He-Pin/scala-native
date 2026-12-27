@@ -178,6 +178,8 @@ static const HelixTestEntry kHelixTests[] = {
     {"verify_policy",
      "test_medium_burst_pacing_grouping_satb_and_oldmark_accounting",
      test_medium_burst_pacing_grouping_satb_and_oldmark_accounting},
+    {"verify_policy", "test_finish_group_early_reclaim_and_card_merge_safety",
+     test_finish_group_early_reclaim_and_card_merge_safety},
 
     // Embedded & Caffeine suite (Tests 66-74)
     {"embedded_caffeine",

@@ -1030,6 +1030,34 @@ static INLINE void processOldMergeCardsQuantum(
                              outCardsScanned);
 }
 
+uint32_t HelixCollector_ComputeFinishGroupEarlyReclaim(
+    uint32_t deferredCount, uint32_t freeNow, uint32_t reserve,
+    uint32_t emergNeed, uint64_t stalledMutators, size_t regionSize) {
+    if (deferredCount == 0U) {
+        return 0U;
+    }
+    if (stalledMutators == 0ULL && freeNow > reserve) {
+        return 0U;
+    }
+    uint64_t emerg = (emergNeed != 0U) ? 1ULL : 0ULL;
+    uint64_t targetFloor = (uint64_t)reserve + emerg;
+    if ((uint64_t)freeNow + (uint64_t)deferredCount <= targetFloor) {
+        return 0U;
+    }
+    uint64_t deficit = ((uint64_t)freeNow < targetFloor)
+                           ? (targetFloor - (uint64_t)freeNow)
+                           : 0ULL;
+    // Small burst above the reserve floor (4 regions for <=2 MiB, 2 for >=4 MiB
+    // to cap pre-merge metadata-clear work, scaled by stalled mutators up to 8)
+    // so woken mutators resume immediately while keeping pre-merge clear short.
+    uint64_t burst = (regionSize >= ((size_t)4U << 20)) ? 2ULL : 4ULL;
+    if (stalledMutators > burst) {
+        burst = (stalledMutators <= 8ULL) ? stalledMutators : 8ULL;
+    }
+    uint64_t want = deficit + burst;
+    return (want >= (uint64_t)deferredCount) ? deferredCount : (uint32_t)want;
+}
+
 void helix_workerOldMergeCards(HelixHeap *heap, int workerId) {
     const size_t totalCards = heap->taskLimit;
     const uint32_t cardsPerRegionShift = heap->regionShift - HELIX_CARD_SHIFT;
@@ -3298,12 +3326,43 @@ final_mark_in_stw:;
             // `oldDeltaCards` & `cardTable`) and pre-Group-g Old-to-Young cards
             // (`oldGroupCardSnapshot` -> `cardTable`) in parallel outside STW
             // while `youngGcBlocked` holds Young GC until the merge finishes.
+            // When mutators are stalled or free headroom dropped to or below
+            // reserve, reclaim a minimal deficit-compensating prefix before
+            // `OLD_MERGE_CARDS` so woken mutators resume immediately instead of
+            // waiting out the card-merge pass; `FinishDeferredReclaim` clears
+            // all 6 card tables and quiesces any on-demand steals before
+            // `OLD_MERGE_CARDS` begins, so recycled regions observe all-zero
+            // frozen snapshots and zero card-merge writes.
             bool swPostGroup = helix_enterUnmanagedForGcWork(callerIsMutator);
+            uint32_t earlyGroupReclaim = 0U;
+            if (deferredGroupReclaim > 0U) {
+                uint32_t freeNow = atomic_load_explicit(&heap->freeRegionCount,
+                                                        memory_order_acquire);
+                uint32_t reserve = HelixHeap_EffectiveMutatorMinFree(heap);
+                uint64_t stalled = (uint64_t)atomic_load_explicit(
+                    &heap->stalledMutators, memory_order_acquire);
+                uint32_t emergNeed =
+                    (atomic_load_explicit(&heap->emergencyRegionId,
+                                          memory_order_acquire) == UINT32_MAX)
+                        ? 1U
+                        : 0U;
+                earlyGroupReclaim =
+                    HelixCollector_ComputeFinishGroupEarlyReclaim(
+                        deferredGroupReclaim, freeNow, reserve, emergNeed,
+                        stalled, heap->regionSize);
+                if (earlyGroupReclaim > 0U) {
+                    HelixHeap_FinishDeferredReclaim(heap, heap->oldReclaimIds,
+                                                    earlyGroupReclaim, true);
+                    HelixHeap_RefillEmergencyReserve(heap);
+                    HelixHeap_NotifyGcProgress(heap);
+                }
+            }
             HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_MERGE_CARDS,
                                       mergeCards, false);
-            if (deferredGroupReclaim > 0U) {
-                HelixHeap_FinishDeferredReclaim(heap, heap->oldReclaimIds,
-                                                deferredGroupReclaim, true);
+            if (deferredGroupReclaim > earlyGroupReclaim) {
+                HelixHeap_FinishDeferredReclaim(
+                    heap, heap->oldReclaimIds + earlyGroupReclaim,
+                    deferredGroupReclaim - earlyGroupReclaim, true);
             }
             HelixHeap_RefillEmergencyReserve(heap);
             atomic_store_explicit(&heap->oldGroupEvacActive, false,
