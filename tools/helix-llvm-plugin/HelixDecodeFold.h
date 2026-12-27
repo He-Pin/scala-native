@@ -131,7 +131,7 @@ private:
   llvm::MapVector<llvm::Value *, Decode> Decodes;
   llvm::SmallVector<llvm::WeakTrackingVH, 8> Dead;
   static constexpr unsigned kMaxPhis = 16;
-  static constexpr unsigned kMaxColdBlocks = 4;
+  static constexpr unsigned kMaxColdBlocks = 8;
   static constexpr unsigned kMaxBases = 2;
 
   static bool isNull(const llvm::Value *V) {
@@ -662,6 +662,15 @@ private:
             Calls = true;
           }
         }
+      }
+      // The slow paths of barriers read the bounds of the heap as well. Those
+      // stay where they are if there is no room for all.
+      if (Bases.size() > kMaxBases) {
+        Bases.remove_if([&](const auto &Entry) {
+          return llvm::none_of(Entry.second, [&](llvm::LoadInst *Load) {
+            return DT.dominates(Load->getParent(), Latch);
+          });
+        });
       }
       if (Calls || Bases.empty() || Bases.size() > kMaxBases)
         continue;
