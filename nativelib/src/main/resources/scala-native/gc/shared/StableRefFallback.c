@@ -131,7 +131,20 @@ static SNStableRefBlock *snStableRefAllocBlockAndClaim0(void) {
     return blk;
 }
 
-void scalanative_GC_shutdown(void) {}
+void scalanative_GC_shutdown(void) {
+    atomic_store_explicit(&snStableRefFreeHint, NULL, memory_order_release);
+    SNStableRefBlock *cur =
+        atomic_exchange_explicit(&snStableRefHead, NULL, memory_order_acq_rel);
+    while (cur != NULL) {
+        SNStableRefBlock *next =
+            atomic_load_explicit(&cur->next, memory_order_acquire);
+        scalanative_GC_remove_roots((void *)&cur->slots[0],
+                                    (void *)&cur->slots[SN_STABLE_REF_SLOTS]);
+        cur->magic = 0U;
+        free(cur->rawAlloc);
+        cur = next;
+    }
+}
 
 void *scalanative_GC_pin_scoped(void *obj) { return obj; }
 

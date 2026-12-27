@@ -121,6 +121,9 @@ NOINLINE bool scalanative_GC_helix_atomic_cas_intptr(void *slot,
 void HelixBarrier_RecordSatbUnverifiedVal(HelixHeap *heap, void *oldVal);
 memory_order HelixBarrier_DecodeMemoryOrder(int order);
 memory_order HelixBarrier_SanitizeFailOrder(memory_order order);
+void HelixBarrier_WriteFailedCasExpected(HelixHeap *heap, void *expectedSlot,
+                                         uintptr_t origExpected,
+                                         uintptr_t witnessVal);
 
 // Managed-reference atomic entrypoints (implemented in HelixCompressedRefs.c;
 // handle both 32-bit compressed slots and 64-bit wide slots transparently

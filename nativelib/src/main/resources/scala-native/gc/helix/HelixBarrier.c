@@ -42,7 +42,8 @@ void HelixBarrier_Init(HelixHeap *heap) {
 void HelixBarrier_FlushMutatorSatb(HelixHeap *heap, MutatorThread *mutator) {
     if (mutator == NULL)
         return;
-    if (mutator->satb.count == 0U) {
+    if (heap == NULL || !heap->initialized || mutator->satb.count == 0U) {
+        mutator->satb.count = 0U;
         atomic_store_explicit(&mutator->satbHasPending, 0U,
                               memory_order_release);
         return;
@@ -80,6 +81,10 @@ void HelixBarrier_FlushAllMutatorSatb(HelixHeap *heap) {
 void HelixBarrier_FlushMutatorOldLvb(HelixHeap *heap, MutatorThread *mutator) {
     if (mutator == NULL || mutator->oldLvbBuf.count == 0U)
         return;
+    if (heap == NULL || !heap->initialized) {
+        mutator->oldLvbBuf.count = 0U;
+        return;
+    }
     HelixWorkQueue_PushItems(&heap->oldLvbCopyQueue, mutator->oldLvbBuf.items,
                              mutator->oldLvbBuf.count);
     mutator->oldLvbBuf.count = 0U;
@@ -1383,6 +1388,32 @@ memory_order HelixBarrier_SanitizeFailOrder(memory_order order) {
     return order;
 }
 
+void HelixBarrier_WriteFailedCasExpected(HelixHeap *heap, void *expectedSlot,
+                                         uintptr_t origExpected,
+                                         uintptr_t witnessVal) {
+    _Atomic(uintptr_t) *expAtm = (_Atomic(uintptr_t) *)expectedSlot;
+    if (UNLIKELY(HelixHeap_ContainsPtr(heap, expectedSlot))) {
+        if (UNLIKELY(
+                atomic_load_explicit(
+                    (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
+                    memory_order_acquire) != 0)) {
+            uintptr_t prevExp = atomic_exchange_explicit(expAtm, witnessVal,
+                                                         memory_order_relaxed);
+            if (prevExp != 0U && prevExp != origExpected) {
+                HelixBarrier_RecordSatbUnverifiedVal(heap, (void *)prevExp);
+            }
+        } else {
+            atomic_store_explicit(expAtm, witnessVal, memory_order_relaxed);
+        }
+        if (witnessVal != 0U) {
+            HelixBarrier_MarkCardsRange(heap, (uintptr_t)expectedSlot,
+                                        sizeof(uintptr_t));
+        }
+        return;
+    }
+    atomic_store_explicit(expAtm, witnessVal, memory_order_relaxed);
+}
+
 NOINLINE bool scalanative_GC_helix_atomic_cas_intptr(void *slot,
                                                      intptr_t *expectedPtr,
                                                      intptr_t desired,
@@ -1444,23 +1475,15 @@ NOINLINE bool scalanative_GC_helix_atomic_cas_intptr(void *slot,
                     // CAS!
                     continue;
                 }
-                atomic_store_explicit(expAtm, (intptr_t)(uintptr_t)resolved,
-                                      memory_order_relaxed);
-                if (resolved != NULL &&
-                    UNLIKELY(HelixHeap_ContainsPtr(heap, expectedPtr))) {
-                    HelixBarrier_MarkCardsRange(heap, (uintptr_t)expectedPtr,
-                                                sizeof(intptr_t));
-                }
+                HelixBarrier_WriteFailedCasExpected(heap, expectedPtr,
+                                                    (uintptr_t)origExpected,
+                                                    (uintptr_t)resolved);
                 return false;
             }
         }
 
-        atomic_store_explicit(expAtm, curExpected, memory_order_relaxed);
-        if (curExpected != 0 &&
-            UNLIKELY(HelixHeap_ContainsPtr(heap, expectedPtr))) {
-            HelixBarrier_MarkCardsRange(heap, (uintptr_t)expectedPtr,
-                                        sizeof(intptr_t));
-        }
+        HelixBarrier_WriteFailedCasExpected(
+            heap, expectedPtr, (uintptr_t)origExpected, (uintptr_t)curExpected);
         return false;
     }
 }

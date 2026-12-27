@@ -168,7 +168,7 @@ static bool dladdrTrusted(const Dl_info *info, uintptr_t start) {
 // Without ip's function start, the table names the nearest Scala method below
 // ip, an exported function between them is closer
 static bool exportedCloser(const Dl_info *info, size_t ip, size_t tableOffset) {
-    return info->dli_sname != NULL &&
+    return info->dli_sname != NULL && tableOffset <= ip &&
            ((uintptr_t)info->dli_saddr & ~SCALANATIVE_THUMB_BIT) >
                ip - tableOffset;
 }

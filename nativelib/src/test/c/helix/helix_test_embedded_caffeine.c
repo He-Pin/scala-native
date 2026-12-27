@@ -1203,9 +1203,8 @@ static void *test68CaffeineOverflowThreadFn(void *arg) {
 }
 #endif
 
-static NOINLINE
-    size_t test68RunCaffeineDrainAndStripingScenario(Rtti *boxedPtrRtti,
-                                                     void **holderArrSlot) {
+static NOINLINE size_t test68RunCaffeineDrainAndStripingScenario(
+    Rtti *boxedPtrRtti, void **holderArrSlot) {
     // 1. Verify Caffeine `activeRawPtrPool` contention-adaptive stripe limits:
     //    - <= 32 MiB stays strictly at 1 stripe (zero embedded fragmentation).
     //    - > 32 MiB (48 MiB) scales 1 -> 2, 128 MiB -> 4, 1 GiB -> 8.
@@ -8376,4 +8375,245 @@ NOINLINE void test_cas_witness_card_corpse_prune_and_special_raw_ptr_pin(void) {
     printf("  [Test 90] PASS (failed CAS in-heap expectedPtr card mark + "
            "pre-TAMS corpse bitmap pruning + parked/cross-domain RAW_PTR pin "
            "+ Checkmark R_pre^R_post OK)\n");
+}
+
+#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+typedef struct T91TraceRaceCtx {
+    _Atomic(int) stop;
+} T91TraceRaceCtx;
+
+static void *t91_traceWriterThread(void *arg) {
+    T91TraceRaceCtx *ctx = (T91TraceRaceCtx *)arg;
+    uint64_t iter = 1ULL;
+    while (atomic_load_explicit(&ctx->stop, memory_order_relaxed) == 0) {
+        HelixTrace_ConcBegin(HELIX_TRACE_CONC_OLD_MARK, iter);
+        HelixTrace_ConcEnd(HELIX_TRACE_CONC_OLD_MARK, iter);
+        iter++;
+    }
+    return NULL;
+}
+#endif
+
+typedef struct T91WideHolder {
+    ObjectHeader header;
+    uintptr_t slot0;
+    uintptr_t slot1;
+} T91WideHolder;
+
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+#define T91_WIDE_OFF(off) ((int32_t)((off) | HELIX_REF_OFFSET_WIDE_BIT))
+#else
+#define T91_WIDE_OFF(off) ((int32_t)(off))
+#endif
+
+static int32_t t91WideOffsets[] = {
+    T91_WIDE_OFF(offsetof(T91WideHolder, slot0)),
+    T91_WIDE_OFF(offsetof(T91WideHolder, slot1)),
+    LAST_FIELD_OFFSET,
+    LAST_FIELD_OFFSET,
+};
+static Rtti t91WideRttiStorage;
+
+static Rtti *t91InitWideRtti(void) {
+#ifdef USES_COMPACT_CLASS_REF
+    Rtti *r = (Rtti *)(__scalanative_class_base + 7168);
+#else
+    Rtti *r = &t91WideRttiStorage;
+#endif
+    memset(r, 0, sizeof(Rtti));
+    r->size = (int32_t)sizeof(T91WideHolder);
+    r->refFieldOffsets = t91WideOffsets;
+    return r;
+}
+
+NOINLINE void
+test_trace_close_race_shutdown_flush_and_atomic_clear_cards(void) {
+    printf("[Test 91] HelixTrace Close-vs-Write Drain, Uninitialized Heap "
+           "Flush Guards & Failed CAS In-Heap SATB Preservation...\n");
+    quiesceBgGcBegin();
+
+    {
+        Rtti *wideRtti = t91InitWideRtti();
+        void *roots[4] = {NULL, NULL, NULL, NULL};
+        scalanative_GC_add_roots(&roots[0], &roots[4]);
+        roots[0] = scalanative_GC_alloc(wideRtti, sizeof(T91WideHolder));
+        roots[1] = scalanative_GC_alloc(nodeRtti, sizeof(TestNode));
+        roots[2] = scalanative_GC_alloc(nodeRtti, sizeof(TestNode));
+        roots[3] = scalanative_GC_alloc(nodeRtti, sizeof(TestNode));
+        assert(roots[0] != NULL && roots[1] != NULL && roots[2] != NULL &&
+               roots[3] != NULL);
+
+        T91WideHolder *expHolder = (T91WideHolder *)roots[0];
+        TestNode *slotHolder = (TestNode *)roots[1];
+        TestNode *origExpNode = (TestNode *)roots[2];
+        TestNode *witnessNode = (TestNode *)roots[3];
+        helixStoreRef(&slotHolder->next, witnessNode);
+
+        MutatorThread *self = currentMutatorThread;
+        assert(self != NULL);
+        HelixMutatorThread_RetireBuffers(self);
+        HelixBarrier_FlushMutatorSatb(&helixHeap, self);
+        HelixWorkQueue_Clear(&helixHeap.satbQueue);
+        assert(self->satb.count == 0U);
+
+        uint32_t origR =
+            HelixHeap_RegionIndex(&helixHeap, (uintptr_t)origExpNode);
+        size_t origGranule =
+            HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)origExpNode);
+        uintptr_t prevTams = atomic_load_explicit(
+            &helixHeap.regions[origR].tams, memory_order_acquire);
+        uintptr_t curTop = atomic_load_explicit(&helixHeap.regions[origR].top,
+                                                memory_order_acquire);
+        bool hadLiveBit =
+            HelixHeap_HasOldMetadata(&helixHeap) &&
+            helixHeap.liveBitmap.words != NULL &&
+            HelixBitmap_TestRelaxed(&helixHeap.liveBitmap, origGranule);
+        if (hadLiveBit) {
+            HelixBitmap_ClearBitAtomic(&helixHeap.liveBitmap, origGranule);
+        }
+        atomic_store_explicit(&helixHeap.regions[origR].tams, curTop,
+                              memory_order_release);
+
+        expHolder->slot0 = (uintptr_t)origExpNode;
+        atomic_store_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 1U,
+            memory_order_release);
+        HelixBarrier_WriteFailedCasExpected(&helixHeap, &expHolder->slot0,
+                                            (uintptr_t)slotHolder,
+                                            (uintptr_t)witnessNode);
+        atomic_store_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 0U,
+            memory_order_release);
+        atomic_store_explicit(&helixHeap.regions[origR].tams, prevTams,
+                              memory_order_release);
+        if (hadLiveBit) {
+            HelixBitmap_SetAtomic(&helixHeap.liveBitmap, origGranule);
+        }
+
+        bool sawOrigExpInSatb = false;
+        for (uint32_t i = 0; i < self->satb.count; i++) {
+            if (self->satb.items[i] == (void *)origExpNode) {
+                sawOrigExpInSatb = true;
+                break;
+            }
+        }
+        assert(sawOrigExpInSatb);
+        assert(expHolder->slot0 == (uintptr_t)witnessNode);
+
+        HelixBarrier_FlushMutatorSatb(&helixHeap, self);
+        HelixWorkQueue_Clear(&helixHeap.satbQueue);
+        helixStoreRef(&slotHolder->next, NULL);
+        expHolder->slot0 = 0U;
+        expHolder->slot1 = 0U;
+        roots[0] = roots[1] = roots[2] = roots[3] = NULL;
+        scalanative_GC_remove_roots(&roots[0], &roots[4]);
+    }
+
+#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+    {
+        char tracePath[128];
+        char victimPath[128];
+        snprintf(tracePath, sizeof(tracePath), "/tmp/helix_t91_trace_%ld.log",
+                 (long)getpid());
+        snprintf(victimPath, sizeof(victimPath),
+                 "/tmp/helix_t91_victim_%ld.log", (long)getpid());
+        unlink(tracePath);
+        unlink(victimPath);
+
+        const char *prevPath = getenv("GC_HELIX_FTRACE_PATH");
+        char savedPath[256];
+        bool hadPrevPath = (prevPath != NULL);
+        if (hadPrevPath) {
+            snprintf(savedPath, sizeof(savedPath), "%s", prevPath);
+        }
+        setenv("GC_HELIX_FTRACE_PATH", tracePath, 1);
+
+        T91TraceRaceCtx ctx;
+        atomic_init(&ctx.stop, 0);
+        pthread_t writers[2];
+        for (int i = 0; i < 2; i++) {
+            int rc =
+                pthread_create(&writers[i], NULL, t91_traceWriterThread, &ctx);
+            assert(rc == 0);
+            (void)rc;
+        }
+
+        size_t pollutedBytes = 0U;
+        for (int round = 0; round < 80; round++) {
+            HelixTrace_Init();
+            Helix_MicroYield();
+            HelixTrace_Shutdown();
+            int vfd =
+                open(victimPath, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            assert(vfd >= 0);
+            for (int spin = 0; spin < 64; spin++) {
+                Helix_CpuPause();
+            }
+            off_t vEnd = lseek(vfd, 0, SEEK_END);
+            if (vEnd > 0) {
+                pollutedBytes += (size_t)vEnd;
+            }
+            close(vfd);
+            if (pollutedBytes > 0U) {
+                break;
+            }
+        }
+
+        atomic_store_explicit(&ctx.stop, 1, memory_order_release);
+        for (int i = 0; i < 2; i++) {
+            pthread_join(writers[i], NULL);
+        }
+        HelixTrace_Shutdown();
+        if (hadPrevPath) {
+            setenv("GC_HELIX_FTRACE_PATH", savedPath, 1);
+        } else {
+            unsetenv("GC_HELIX_FTRACE_PATH");
+        }
+        unlink(tracePath);
+        unlink(victimPath);
+
+        if (pollutedBytes > 0U) {
+            fprintf(stderr,
+                    "FAIL [Test 91.2]: HelixTrace_Shutdown closed FD while "
+                    "concurrent writer polluted reused victim FD (%zu bytes)\n",
+                    pollutedBytes);
+            abort();
+        }
+    }
+#endif
+
+    {
+        HelixHeap *uninitHeap = helixTestAllocZeroedHeap();
+        assert(!uninitHeap->initialized);
+        MutatorThread dummy;
+        memset(&dummy, 0, sizeof(dummy));
+        dummy.satb.items[0] = (void *)(uintptr_t)0x1000U;
+        dummy.satb.count = 1U;
+        atomic_init(&dummy.satbHasPending, 1U);
+        dummy.oldLvbBuf.items[0] = (void *)(uintptr_t)0x2000U;
+        dummy.oldLvbBuf.count = 1U;
+
+        HelixBarrier_FlushMutatorSatb(uninitHeap, &dummy);
+        HelixBarrier_FlushMutatorOldLvb(uninitHeap, &dummy);
+
+        if (dummy.satb.count != 0U ||
+            atomic_load_explicit(&dummy.satbHasPending, memory_order_acquire) !=
+                0U ||
+            dummy.oldLvbBuf.count != 0U ||
+            HelixWorkQueue_ChunkCount(&uninitHeap->satbQueue) != 0U ||
+            HelixWorkQueue_ChunkCount(&uninitHeap->oldLvbCopyQueue) != 0U) {
+            fprintf(stderr,
+                    "FAIL [Test 91.3]: FlushMutator{Satb,OldLvb} pushed into "
+                    "uninitialized/shutdown heap queues (satbChunks=%zu, "
+                    "lvbChunks=%zu)\n",
+                    HelixWorkQueue_ChunkCount(&uninitHeap->satbQueue),
+                    HelixWorkQueue_ChunkCount(&uninitHeap->oldLvbCopyQueue));
+            abort();
+        }
+        free(uninitHeap);
+    }
+
+    quiesceBgGcEnd();
+    printf("  [Test 91] PASS (HelixTrace close-vs-write drain, shutdown flush "
+           "guards & failed CAS in-heap SATB preservation OK)\n");
 }

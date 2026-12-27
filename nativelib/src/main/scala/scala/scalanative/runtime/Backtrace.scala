@@ -67,7 +67,7 @@ private[runtime] object Backtrace {
    */
   def decodePosition(returnAddress: Long): Position = {
     val callAddress =
-      if (returnAddress > 0L) returnAddress - 1L else returnAddress
+      if (returnAddress != 0L) returnAddress - 1L else 0L
     val position =
       try debugInfo.map(_.positionOf(callAddress)).orNull
       catch { case NonFatal(_) => null }

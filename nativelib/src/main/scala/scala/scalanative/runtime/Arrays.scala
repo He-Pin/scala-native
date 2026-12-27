@@ -267,7 +267,7 @@ final class BooleanArray private () extends Array[Boolean] {
 
   @inline def atRawUnsafe(i: Int): RawPtr = {
     val rawptr = castObjectToRawPtr(this)
-    elemRawPtr(rawptr, MemoryLayout.Array.ValuesOffset + 1 * i)
+    elemRawPtr(rawptr, castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + 1L * i.toLong))
   }
 
   @inline def apply(i: Int): Boolean = loadBoolean(atRaw(i))
@@ -281,7 +281,7 @@ final class BooleanArray private () extends Array[Boolean] {
     ffi.memcpy(
       elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
       elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-      castIntToRawSizeUnsigned(1 * length)
+      castLongToRawSize(1L * length.toLong)
     )
     val array = castRawPtrToObject(arr).asInstanceOf[BooleanArray]
     array
@@ -305,7 +305,7 @@ object BooleanArray {
       throw new NegativeArraySizeException
     }
     val arrcls  = classOf[BooleanArray]
-    val arrsize = castIntToRawSizeUnsigned(MemoryLayout.Array.ValuesOffset + 1 * length)
+    val arrsize = castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + 1L * length.toLong)
     val arr = zone.allocImpl(castObjectToRawPtr(arrcls), arrsize)
     val array = castRawPtrToObject(arr).asInstanceOf[BooleanArray]
     storeInt(elemRawPtr(arr, MemoryLayout.Array.LengthOffset), length)
@@ -318,7 +318,7 @@ object BooleanArray {
     if(length > 0) {
       val dst  = arr.atRawUnsafe(0)
       val src  = data
-      val size = castIntToRawSizeUnsigned(1 * length)
+      val size = castLongToRawSize(1L * length.toLong)
       ffi.memcpy(dst, src, size): Unit
     }
     arr
@@ -338,7 +338,7 @@ final class CharArray private () extends Array[Char] {
 
   @inline def atRawUnsafe(i: Int): RawPtr = {
     val rawptr = castObjectToRawPtr(this)
-    elemRawPtr(rawptr, MemoryLayout.Array.ValuesOffset + 2 * i)
+    elemRawPtr(rawptr, castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + 2L * i.toLong))
   }
 
   @inline def apply(i: Int): Char = loadChar(atRaw(i))
@@ -352,7 +352,7 @@ final class CharArray private () extends Array[Char] {
     ffi.memcpy(
       elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
       elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-      castIntToRawSizeUnsigned(2 * length)
+      castLongToRawSize(2L * length.toLong)
     )
     val array = castRawPtrToObject(arr).asInstanceOf[CharArray]
     array
@@ -376,7 +376,7 @@ object CharArray {
       throw new NegativeArraySizeException
     }
     val arrcls  = classOf[CharArray]
-    val arrsize = castIntToRawSizeUnsigned(MemoryLayout.Array.ValuesOffset + 2 * length)
+    val arrsize = castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + 2L * length.toLong)
     val arr = zone.allocImpl(castObjectToRawPtr(arrcls), arrsize)
     val array = castRawPtrToObject(arr).asInstanceOf[CharArray]
     storeInt(elemRawPtr(arr, MemoryLayout.Array.LengthOffset), length)
@@ -389,7 +389,7 @@ object CharArray {
     if(length > 0) {
       val dst  = arr.atRawUnsafe(0)
       val src  = data
-      val size = castIntToRawSizeUnsigned(2 * length)
+      val size = castLongToRawSize(2L * length.toLong)
       ffi.memcpy(dst, src, size): Unit
     }
     arr
@@ -409,7 +409,7 @@ final class ByteArray private () extends Array[Byte] {
 
   @inline def atRawUnsafe(i: Int): RawPtr = {
     val rawptr = castObjectToRawPtr(this)
-    elemRawPtr(rawptr, MemoryLayout.Array.ValuesOffset + 1 * i)
+    elemRawPtr(rawptr, castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + 1L * i.toLong))
   }
 
   @inline def apply(i: Int): Byte = loadByte(atRaw(i))
@@ -423,7 +423,7 @@ final class ByteArray private () extends Array[Byte] {
     ffi.memcpy(
       elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
       elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-      castIntToRawSizeUnsigned(1 * length)
+      castLongToRawSize(1L * length.toLong)
     )
     val array = castRawPtrToObject(arr).asInstanceOf[ByteArray]
     array
@@ -447,7 +447,7 @@ object ByteArray {
       throw new NegativeArraySizeException
     }
     val arrcls  = classOf[ByteArray]
-    val arrsize = castIntToRawSizeUnsigned(MemoryLayout.Array.ValuesOffset + 1 * length)
+    val arrsize = castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + 1L * length.toLong)
     val arr = zone.allocImpl(castObjectToRawPtr(arrcls), arrsize)
     val array = castRawPtrToObject(arr).asInstanceOf[ByteArray]
     storeInt(elemRawPtr(arr, MemoryLayout.Array.LengthOffset), length)
@@ -460,7 +460,7 @@ object ByteArray {
     if(length > 0) {
       val dst  = arr.atRawUnsafe(0)
       val src  = data
-      val size = castIntToRawSizeUnsigned(1 * length)
+      val size = castLongToRawSize(1L * length.toLong)
       ffi.memcpy(dst, src, size): Unit
     }
     arr
@@ -480,7 +480,7 @@ final class ShortArray private () extends Array[Short] {
 
   @inline def atRawUnsafe(i: Int): RawPtr = {
     val rawptr = castObjectToRawPtr(this)
-    elemRawPtr(rawptr, MemoryLayout.Array.ValuesOffset + 2 * i)
+    elemRawPtr(rawptr, castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + 2L * i.toLong))
   }
 
   @inline def apply(i: Int): Short = loadShort(atRaw(i))
@@ -494,7 +494,7 @@ final class ShortArray private () extends Array[Short] {
     ffi.memcpy(
       elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
       elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-      castIntToRawSizeUnsigned(2 * length)
+      castLongToRawSize(2L * length.toLong)
     )
     val array = castRawPtrToObject(arr).asInstanceOf[ShortArray]
     array
@@ -518,7 +518,7 @@ object ShortArray {
       throw new NegativeArraySizeException
     }
     val arrcls  = classOf[ShortArray]
-    val arrsize = castIntToRawSizeUnsigned(MemoryLayout.Array.ValuesOffset + 2 * length)
+    val arrsize = castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + 2L * length.toLong)
     val arr = zone.allocImpl(castObjectToRawPtr(arrcls), arrsize)
     val array = castRawPtrToObject(arr).asInstanceOf[ShortArray]
     storeInt(elemRawPtr(arr, MemoryLayout.Array.LengthOffset), length)
@@ -531,7 +531,7 @@ object ShortArray {
     if(length > 0) {
       val dst  = arr.atRawUnsafe(0)
       val src  = data
-      val size = castIntToRawSizeUnsigned(2 * length)
+      val size = castLongToRawSize(2L * length.toLong)
       ffi.memcpy(dst, src, size): Unit
     }
     arr
@@ -551,7 +551,7 @@ final class IntArray private () extends Array[Int] {
 
   @inline def atRawUnsafe(i: Int): RawPtr = {
     val rawptr = castObjectToRawPtr(this)
-    elemRawPtr(rawptr, MemoryLayout.Array.ValuesOffset + 4 * i)
+    elemRawPtr(rawptr, castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + 4L * i.toLong))
   }
 
   @inline def apply(i: Int): Int = loadInt(atRaw(i))
@@ -565,7 +565,7 @@ final class IntArray private () extends Array[Int] {
     ffi.memcpy(
       elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
       elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-      castIntToRawSizeUnsigned(4 * length)
+      castLongToRawSize(4L * length.toLong)
     )
     val array = castRawPtrToObject(arr).asInstanceOf[IntArray]
     array
@@ -589,7 +589,7 @@ object IntArray {
       throw new NegativeArraySizeException
     }
     val arrcls  = classOf[IntArray]
-    val arrsize = castIntToRawSizeUnsigned(MemoryLayout.Array.ValuesOffset + 4 * length)
+    val arrsize = castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + 4L * length.toLong)
     val arr = zone.allocImpl(castObjectToRawPtr(arrcls), arrsize)
     val array = castRawPtrToObject(arr).asInstanceOf[IntArray]
     storeInt(elemRawPtr(arr, MemoryLayout.Array.LengthOffset), length)
@@ -602,7 +602,7 @@ object IntArray {
     if(length > 0) {
       val dst  = arr.atRawUnsafe(0)
       val src  = data
-      val size = castIntToRawSizeUnsigned(4 * length)
+      val size = castLongToRawSize(4L * length.toLong)
       ffi.memcpy(dst, src, size): Unit
     }
     arr
@@ -622,7 +622,7 @@ final class LongArray private () extends Array[Long] {
 
   @inline def atRawUnsafe(i: Int): RawPtr = {
     val rawptr = castObjectToRawPtr(this)
-    elemRawPtr(rawptr, MemoryLayout.Array.ValuesOffset + 8 * i)
+    elemRawPtr(rawptr, castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + 8L * i.toLong))
   }
 
   @inline def apply(i: Int): Long = loadLong(atRaw(i))
@@ -636,7 +636,7 @@ final class LongArray private () extends Array[Long] {
     ffi.memcpy(
       elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
       elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-      castIntToRawSizeUnsigned(8 * length)
+      castLongToRawSize(8L * length.toLong)
     )
     val array = castRawPtrToObject(arr).asInstanceOf[LongArray]
     array
@@ -660,7 +660,7 @@ object LongArray {
       throw new NegativeArraySizeException
     }
     val arrcls  = classOf[LongArray]
-    val arrsize = castIntToRawSizeUnsigned(MemoryLayout.Array.ValuesOffset + 8 * length)
+    val arrsize = castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + 8L * length.toLong)
     val arr = zone.allocImpl(castObjectToRawPtr(arrcls), arrsize)
     val array = castRawPtrToObject(arr).asInstanceOf[LongArray]
     storeInt(elemRawPtr(arr, MemoryLayout.Array.LengthOffset), length)
@@ -673,7 +673,7 @@ object LongArray {
     if(length > 0) {
       val dst  = arr.atRawUnsafe(0)
       val src  = data
-      val size = castIntToRawSizeUnsigned(8 * length)
+      val size = castLongToRawSize(8L * length.toLong)
       ffi.memcpy(dst, src, size): Unit
     }
     arr
@@ -693,7 +693,7 @@ final class FloatArray private () extends Array[Float] {
 
   @inline def atRawUnsafe(i: Int): RawPtr = {
     val rawptr = castObjectToRawPtr(this)
-    elemRawPtr(rawptr, MemoryLayout.Array.ValuesOffset + 4 * i)
+    elemRawPtr(rawptr, castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + 4L * i.toLong))
   }
 
   @inline def apply(i: Int): Float = loadFloat(atRaw(i))
@@ -707,7 +707,7 @@ final class FloatArray private () extends Array[Float] {
     ffi.memcpy(
       elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
       elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-      castIntToRawSizeUnsigned(4 * length)
+      castLongToRawSize(4L * length.toLong)
     )
     val array = castRawPtrToObject(arr).asInstanceOf[FloatArray]
     array
@@ -731,7 +731,7 @@ object FloatArray {
       throw new NegativeArraySizeException
     }
     val arrcls  = classOf[FloatArray]
-    val arrsize = castIntToRawSizeUnsigned(MemoryLayout.Array.ValuesOffset + 4 * length)
+    val arrsize = castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + 4L * length.toLong)
     val arr = zone.allocImpl(castObjectToRawPtr(arrcls), arrsize)
     val array = castRawPtrToObject(arr).asInstanceOf[FloatArray]
     storeInt(elemRawPtr(arr, MemoryLayout.Array.LengthOffset), length)
@@ -744,7 +744,7 @@ object FloatArray {
     if(length > 0) {
       val dst  = arr.atRawUnsafe(0)
       val src  = data
-      val size = castIntToRawSizeUnsigned(4 * length)
+      val size = castLongToRawSize(4L * length.toLong)
       ffi.memcpy(dst, src, size): Unit
     }
     arr
@@ -764,7 +764,7 @@ final class DoubleArray private () extends Array[Double] {
 
   @inline def atRawUnsafe(i: Int): RawPtr = {
     val rawptr = castObjectToRawPtr(this)
-    elemRawPtr(rawptr, MemoryLayout.Array.ValuesOffset + 8 * i)
+    elemRawPtr(rawptr, castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + 8L * i.toLong))
   }
 
   @inline def apply(i: Int): Double = loadDouble(atRaw(i))
@@ -778,7 +778,7 @@ final class DoubleArray private () extends Array[Double] {
     ffi.memcpy(
       elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
       elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-      castIntToRawSizeUnsigned(8 * length)
+      castLongToRawSize(8L * length.toLong)
     )
     val array = castRawPtrToObject(arr).asInstanceOf[DoubleArray]
     array
@@ -802,7 +802,7 @@ object DoubleArray {
       throw new NegativeArraySizeException
     }
     val arrcls  = classOf[DoubleArray]
-    val arrsize = castIntToRawSizeUnsigned(MemoryLayout.Array.ValuesOffset + 8 * length)
+    val arrsize = castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + 8L * length.toLong)
     val arr = zone.allocImpl(castObjectToRawPtr(arrcls), arrsize)
     val array = castRawPtrToObject(arr).asInstanceOf[DoubleArray]
     storeInt(elemRawPtr(arr, MemoryLayout.Array.LengthOffset), length)
@@ -815,7 +815,7 @@ object DoubleArray {
     if(length > 0) {
       val dst  = arr.atRawUnsafe(0)
       val src  = data
-      val size = castIntToRawSizeUnsigned(8 * length)
+      val size = castLongToRawSize(8L * length.toLong)
       ffi.memcpy(dst, src, size): Unit
     }
     arr
@@ -835,7 +835,7 @@ final class ObjectArray private () extends Array[Object] {
 
   @inline def atRawUnsafe(i: Int): RawPtr = {
     val rawptr = castObjectToRawPtr(this)
-    elemRawPtr(rawptr, MemoryLayout.Array.ValuesOffset + stride * i)
+    elemRawPtr(rawptr, castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + stride.toLong * i.toLong))
   }
 
   @inline def apply(i: Int): Object = loadObject(atRaw(i))
@@ -857,7 +857,7 @@ final class ObjectArray private () extends Array[Object] {
       ffi.memcpy(
         elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
         elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-        castIntToRawSizeUnsigned(stride * length)
+        castLongToRawSize(stride.toLong * length.toLong)
       ): Unit
     }
     val array = castRawPtrToObject(arr).asInstanceOf[ObjectArray]
@@ -897,7 +897,7 @@ object ObjectArray {
     if (length < 0) {
       throw new NegativeArraySizeException
     }
-    val arrsize = castIntToRawSizeUnsigned(MemoryLayout.Array.ValuesOffset + elementStride * length)
+    val arrsize = castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + elementStride.toLong * length.toLong)
     val arr = zone.allocImpl(arrayClass, arrsize)
     storeInt(elemRawPtr(arr, MemoryLayout.Array.LengthOffset), length)
     storeInt(elemRawPtr(arr, MemoryLayout.Array.StrideOffset), elementStride)
@@ -912,7 +912,7 @@ object ObjectArray {
         var i = 0
         while (i < length) {
           val elem = castRawPtrToObject(
-            loadRawPtr(elemRawPtr(data, castIntToRawSizeUnsigned(ptrSize * i)))
+            loadRawPtr(elemRawPtr(data, castLongToRawSize(ptrSize.toLong * i.toLong)))
           )
           storeObject(arr.atRawUnsafe(i), elem)
           i += 1
@@ -922,7 +922,7 @@ object ObjectArray {
         if (LinktimeInfo.gc.isHelix) {
           GC.arraycopyRefs(dst, data, castIntToRawSizeUnsigned(length))
         } else {
-          val size = castIntToRawSizeUnsigned(elementStride * length)
+          val size = castLongToRawSize(elementStride.toLong * length.toLong)
           ffi.memcpy(dst, data, size): Unit
         }
       }
@@ -964,7 +964,7 @@ final class BlobArray private () extends Array[Byte] {
 
   @inline def atRawUnsafe(i: Int): RawPtr = {
     val rawptr = castObjectToRawPtr(this)
-    elemRawPtr(rawptr, MemoryLayout.Array.ValuesOffset + 1 * i)
+    elemRawPtr(rawptr, castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + 1L * i.toLong))
   }
 
   @inline def apply(i: Int): Byte = loadByte(atRaw(i))
@@ -978,7 +978,7 @@ final class BlobArray private () extends Array[Byte] {
     ffi.memcpy(
       elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
       elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-      castIntToRawSizeUnsigned(1 * length)
+      castLongToRawSize(1L * length.toLong)
     )
     val array = castRawPtrToObject(arr).asInstanceOf[BlobArray]
     array.setScannableLimitUnsafe(this.scannableLimit)
@@ -1004,7 +1004,7 @@ object BlobArray {
       throw new NegativeArraySizeException
     }
     val arrcls  = classOf[BlobArray]
-    val arrsize = castIntToRawSizeUnsigned(MemoryLayout.Array.ValuesOffset + 1 * length)
+    val arrsize = castLongToRawSize(MemoryLayout.Array.ValuesOffset.toLong + 1L * length.toLong)
     val arr = zone.allocImpl(castObjectToRawPtr(arrcls), arrsize)
     val array = castRawPtrToObject(arr).asInstanceOf[BlobArray]
     storeInt(elemRawPtr(arr, MemoryLayout.Array.LengthOffset), length)
@@ -1017,7 +1017,7 @@ object BlobArray {
     if(length > 0) {
       val dst  = arr.atRawUnsafe(0)
       val src  = data
-      val size = castIntToRawSizeUnsigned(1 * length)
+      val size = castLongToRawSize(1L * length.toLong)
       ffi.memcpy(dst, src, size): Unit
     }
     arr
