@@ -295,8 +295,12 @@ size_t scalanative_GC_get_free_heapsize() {
 void scalanative_GC_get_heap_usage(size_t *total, size_t *free) {
     GC_word heapSize = 0, freeBytes = 0;
     GC_get_heap_usage_safe(&heapSize, &freeBytes, NULL, NULL, NULL);
-    *total = (size_t)heapSize;
-    *free = freeBytes < heapSize ? (size_t)freeBytes : (size_t)heapSize;
+    if (total != NULL) {
+        *total = (size_t)heapSize;
+    }
+    if (free != NULL) {
+        *free = freeBytes < heapSize ? (size_t)freeBytes : (size_t)heapSize;
+    }
 }
 
 size_t scalanative_GC_get_heap_limit() { return heapLimit; }

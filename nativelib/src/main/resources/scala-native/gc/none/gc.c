@@ -130,8 +130,12 @@ size_t scalanative_GC_get_free_heapsize() {
 void scalanative_GC_get_heap_usage(size_t *total, size_t *free) {
     size_t t = scalanative_GC_get_total_heapsize();
     size_t used = TOTAL_ALLOCATED;
-    *total = t;
-    *free = used < t ? t - used : 0;
+    if (total != NULL) {
+        *total = t;
+    }
+    if (free != NULL) {
+        *free = used < t ? t - used : 0;
+    }
 }
 
 // The heap grows by mapping new chunks for as long as the system allows it

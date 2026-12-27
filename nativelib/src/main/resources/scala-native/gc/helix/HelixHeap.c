@@ -2671,10 +2671,11 @@ void HelixHeap_GetUsage(HelixHeap *heap, size_t *outTotal, size_t *outFree) {
     uint64_t freeRegions =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
     mutex_unlock(&heap->regionLock);
-    size_t freeBytes = (size_t)(freeRegions * (uint64_t)heap->regionSize);
-    if (freeBytes > totalBytes) {
-        freeBytes = totalBytes;
+    uint64_t freeBytes64 = freeRegions * (uint64_t)heap->regionSize;
+    if (freeBytes64 > (uint64_t)totalBytes) {
+        freeBytes64 = (uint64_t)totalBytes;
     }
+    size_t freeBytes = (size_t)freeBytes64;
     if (outTotal != NULL) {
         *outTotal = totalBytes;
     }

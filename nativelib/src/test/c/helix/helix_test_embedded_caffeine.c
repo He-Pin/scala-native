@@ -9203,6 +9203,36 @@ NOINLINE void test_cas_expected_in_heap_usage_and_stage2_clean_zero(void) {
         scalanative_GC_get_heap_usage(&total2, &free2);
         assert(free2 <= total2);
         assert((total2 - free2) == used0);
+
+        // NULL out-pointer tolerance (`(NULL, NULL)`, `(&t, NULL)`, `(NULL,
+        // &f)`).
+        scalanative_GC_get_heap_usage(NULL, NULL);
+        size_t totalOnly = 0U;
+        scalanative_GC_get_heap_usage(&totalOnly, NULL);
+        assert(totalOnly == total2);
+        size_t freeOnly = SIZE_MAX;
+        scalanative_GC_get_heap_usage(NULL, &freeOnly);
+        assert(freeOnly <= totalOnly);
+
+        // 64-bit clamp before `size_t` cast (guards against 32-bit wraparound
+        // when `freeRegionCount * regionSize >= 2^32`).
+        HelixHeap *clampHeap = helixTestAllocZeroedHeap();
+        mutex_init(&clampHeap->regionLock);
+        clampHeap->regionSize = (size_t)262144U;
+        atomic_init(&clampHeap->heapCommittedBytes, (size_t)1048576U);
+        // 16384 * 262144 == 2^32 (wraps to 0 if cast to 32-bit `size_t` first).
+        atomic_init(&clampHeap->freeRegionCount, 16384U);
+        size_t clampTotal = 0U, clampFree = 0U;
+        HelixHeap_GetUsage(clampHeap, &clampTotal, &clampFree);
+        assert(clampTotal == (size_t)1048576U);
+        assert(clampFree == (size_t)1048576U);
+        HelixHeap_GetUsage(clampHeap, NULL, NULL);
+#ifdef _WIN32
+        CloseHandle(clampHeap->regionLock);
+#else
+        pthread_mutex_destroy(&clampHeap->regionLock);
+#endif
+        free(clampHeap);
     }
 
     // 3. Cross-platform Stage-2 `DIRTY -> MUZZY -> CLEAN` decay & OS zero-fill
@@ -9308,6 +9338,7 @@ NOINLINE void test_cas_expected_in_heap_usage_and_stage2_clean_zero(void) {
 // Test 93: Perfetto JSON Exporter, Zero-Fast-Path TLAB Allocation Sampler &
 //          On-Demand Retention / Pin Forensics Explainer
 // =============================================================================
+#if (UINTPTR_MAX == UINT64_MAX) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
 static _Atomic(uintptr_t) sT93ParentRoot = 0U;
 static _Atomic(uintptr_t) sT93DirectRoot = 0U;
 
@@ -9332,6 +9363,7 @@ static NOINLINE size_t test93CheckInteriorStackRetention(uintptr_t rawBase,
     assert(interiorOnStack == rawBase + 8U);
     return hits;
 }
+#endif
 
 void test_perfetto_trace_tlab_alloc_sampler_and_retention_forensics(void) {
     printf("[Test 93] Perfetto JSON exporter, zero-fast-path TLAB allocation "

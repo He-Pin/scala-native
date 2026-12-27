@@ -2236,7 +2236,9 @@ private[scalanative] final class HelixLowering(
               else conv(nir.Conv.Bitcast, resultTy, fastPtr, unwind))
     }
 
-    val inlineColdCsetFilter = buf.size <= HelixInlineCsetFilterMaxInsts
+    val inlineColdCsetFilter =
+      HelixInlineCsetFilterMaxInsts > 0 &&
+        buf.size <= HelixInlineCsetFilterMaxInsts
 
     def emitColdSlowBlock(slowEntryL: nir.Local, doneTargetL: nir.Local): Unit = {
       label(slowEntryL)

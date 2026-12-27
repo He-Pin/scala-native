@@ -4178,34 +4178,69 @@ class HelixLoweringTest extends CodeGenSpec {
         }
         .getOrElse(sys.error(s"missing $holderRefName"))
 
-      assertTrue(
-        "LVB cold block must load heapBase for inline range filter",
-        countStateFieldLoads(
-          loadInsts,
-          HelixBarriers.GCHelixStateHeapBaseIdx.value
-        ) >= 1
-      )
-      assertTrue(
-        "LVB cold block must load heapSize for inline range filter",
-        countStateFieldLoads(
-          loadInsts,
-          HelixBarriers.GCHelixStateHeapSizeIdx.value
-        ) >= 1
-      )
-      assertTrue(
-        "LVB cold block must load regionShift for inline csetTable index",
-        countStateFieldLoads(
-          loadInsts,
-          HelixBarriers.GCHelixStateRegionShiftIdx.value
-        ) >= 1
-      )
-      assertTrue(
-        "LVB cold block must load csetTable pointer for inline CSet filter",
-        countStateFieldLoads(
-          loadInsts,
-          HelixBarriers.GCHelixStateCSetTableIdx.value
-        ) >= 1
-      )
+      if (HelixBarriers.HelixInlineCsetFilterMaxInsts > 0) {
+        assertTrue(
+          "LVB cold block must load heapBase for inline range filter",
+          countStateFieldLoads(
+            loadInsts,
+            HelixBarriers.GCHelixStateHeapBaseIdx.value
+          ) >= 1
+        )
+        assertTrue(
+          "LVB cold block must load heapSize for inline range filter",
+          countStateFieldLoads(
+            loadInsts,
+            HelixBarriers.GCHelixStateHeapSizeIdx.value
+          ) >= 1
+        )
+        assertTrue(
+          "LVB cold block must load regionShift for inline csetTable index",
+          countStateFieldLoads(
+            loadInsts,
+            HelixBarriers.GCHelixStateRegionShiftIdx.value
+          ) >= 1
+        )
+        assertTrue(
+          "LVB cold block must load csetTable pointer for inline CSet filter",
+          countStateFieldLoads(
+            loadInsts,
+            HelixBarriers.GCHelixStateCSetTableIdx.value
+          ) >= 1
+        )
+      } else {
+        assertEquals(
+          "With HelixInlineCsetFilterMaxInsts=0, LVB cold block must not inline heapBase load",
+          0,
+          countStateFieldLoads(
+            loadInsts,
+            HelixBarriers.GCHelixStateHeapBaseIdx.value
+          )
+        )
+        assertEquals(
+          "With HelixInlineCsetFilterMaxInsts=0, LVB cold block must not inline heapSize load",
+          0,
+          countStateFieldLoads(
+            loadInsts,
+            HelixBarriers.GCHelixStateHeapSizeIdx.value
+          )
+        )
+        assertEquals(
+          "With HelixInlineCsetFilterMaxInsts=0, LVB cold block must not inline regionShift load",
+          0,
+          countStateFieldLoads(
+            loadInsts,
+            HelixBarriers.GCHelixStateRegionShiftIdx.value
+          )
+        )
+        assertEquals(
+          "With HelixInlineCsetFilterMaxInsts=0, LVB cold block must not inline csetTable load",
+          0,
+          countStateFieldLoads(
+            loadInsts,
+            HelixBarriers.GCHelixStateCSetTableIdx.value
+          )
+        )
+      }
 
       val thisId = loadInsts.head match {
         case nir.Inst.Label(_, Seq(param)) => param.id
@@ -4227,26 +4262,54 @@ class HelixLoweringTest extends CodeGenSpec {
         2,
         fieldIdsWithIdx.size
       )
-      val (hotFieldId, _) = fieldIdsWithIdx(0)
+      val (hotFieldId, hotFieldIdx) = fieldIdsWithIdx(0)
       val (coldFieldId, coldFieldIdx) = fieldIdsWithIdx(1)
-      val csetTableElemIdx = loadInsts.indexWhere {
-        case nir.Inst.Let(
-              _,
-              nir.Op.Elem(
+      if (HelixBarriers.HelixInlineCsetFilterMaxInsts > 0) {
+        val csetTableElemIdx = loadInsts.indexWhere {
+          case nir.Inst.Let(
                 _,
-                nir.Val.Global(g: nir.Global.Member, _),
-                Seq(_, nir.Val.Int(idx))
-              ),
-              _
-            ) =>
-          g.sig.unmangled == nir.Sig.Extern("scalanative_GC_helix_state") &&
-            idx == HelixBarriers.GCHelixStateCSetTableIdx.value
-        case _ => false
+                nir.Op.Elem(
+                  _,
+                  nir.Val.Global(g: nir.Global.Member, _),
+                  Seq(_, nir.Val.Int(idx))
+                ),
+                _
+              ) =>
+            g.sig.unmangled == nir.Sig.Extern("scalanative_GC_helix_state") &&
+              idx == HelixBarriers.GCHelixStateCSetTableIdx.value
+          case _ => false
+        }
+        assertTrue(
+          "Sunk cold-block field GEP must be materialized strictly after csetTable filter",
+          csetTableElemIdx >= 0 && coldFieldIdx > csetTableElemIdx
+        )
+      } else {
+        val evacElemIdx = loadInsts.indexWhere {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Elem(
+                  _,
+                  nir.Val.Global(g: nir.Global.Member, _),
+                  Seq(_, nir.Val.Int(idx))
+                ),
+                _
+              ) =>
+            g.sig.unmangled == nir.Sig.Extern("scalanative_GC_helix_state") &&
+              idx == HelixBarriers.GCHelixStateEvacIdx.value
+          case _ => false
+        }
+        val coldLabelIdx = loadInsts.indexWhere(
+          {
+            case _: nir.Inst.Label => true
+            case _                 => false
+          },
+          from = evacElemIdx + 1
+        )
+        assertTrue(
+          "Sunk cold-block field GEP must live inside the cold basic block after the evacActive branch",
+          evacElemIdx >= 0 && coldLabelIdx > evacElemIdx && coldFieldIdx > coldLabelIdx
+        )
       }
-      assertTrue(
-        "Sunk cold-block field GEP must be materialized strictly after csetTable filter",
-        csetTableElemIdx >= 0 && coldFieldIdx > csetTableElemIdx
-      )
       val totalUsesOfHotFieldPtr = loadInsts.count {
         case nir.Inst.Let(_, op, _) =>
           op match {
