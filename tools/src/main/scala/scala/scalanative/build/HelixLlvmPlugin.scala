@@ -28,7 +28,8 @@ private[build] object HelixLlvmPlugin {
       "HelixAllocInline.h",
       "HelixDecodeFold.h",
       "HelixLlvmCompat.h",
-      "HelixPins.h"
+      "HelixPins.h",
+      "HelixRootCheck.h"
     )
   private val BuildScriptName = "build.sh"
 
