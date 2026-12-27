@@ -39,6 +39,7 @@
 #define HELIX_TRACE_DEFAULT_STRAGGLER_US 500ULL
 
 static _Atomic(uint32_t) g_helixTraceActiveMask = 0U;
+static _Atomic(int) g_helixTraceForkDisabled = 0;
 static _Atomic(uint64_t) g_helixTraceSid = 1ULL;
 static _Atomic(uint64_t) g_helixTraceStragglerNs =
     HELIX_TRACE_DEFAULT_STRAGGLER_US * 1000ULL;
@@ -53,10 +54,7 @@ static bool helixTraceParseBoolEnv(const char *name) {
 
 static uint64_t helixTraceParseStragglerNs(void) {
     const char *env = getenv("GC_HELIX_TRACE_STRAGGLER_US");
-    if (env == NULL || env[0] == '\0') {
-        return HELIX_TRACE_DEFAULT_STRAGGLER_US * 1000ULL;
-    }
-    if (env[0] == '-') {
+    if (env == NULL || env[0] < '0' || env[0] > '9') {
         return HELIX_TRACE_DEFAULT_STRAGGLER_US * 1000ULL;
     }
     char *end = NULL;
@@ -143,8 +141,8 @@ typedef struct HelixPerfettoEvent {
 static _Atomic(uint32_t) g_perfettoLock = 0U;
 static _Atomic(uint32_t) g_perfettoWriters = 0U;
 static _Atomic(uint64_t) g_perfettoWriteSeq = 0ULL;
-static HelixPerfettoEvent *g_perfettoRing = NULL;
-static uint32_t g_perfettoCap = 0U;
+static _Atomic(HelixPerfettoEvent *) g_perfettoRing = NULL;
+static _Atomic(uint32_t) g_perfettoCap = 0U;
 static uint64_t g_perfettoBaseNs = 0ULL;
 static char g_perfettoAutoPath[1024];
 
@@ -295,11 +293,15 @@ static void helixPerfettoPushEvent(uint8_t kind, uint8_t nameId, uint64_t tsNs,
         atomic_fetch_sub_explicit(&g_perfettoWriters, 1U, memory_order_release);
         return;
     }
-    HelixPerfettoEvent *ring = g_perfettoRing;
-    uint32_t cap = g_perfettoCap;
-    if (ring == NULL || cap == 0U ||
-        (atomic_load_explicit(&g_helixTraceActiveMask, memory_order_acquire) &
+    if ((atomic_load_explicit(&g_helixTraceActiveMask, memory_order_acquire) &
          HELIX_TRACE_MASK_PERFETTO) == 0U) {
+        atomic_fetch_sub_explicit(&g_perfettoWriters, 1U, memory_order_release);
+        return;
+    }
+    HelixPerfettoEvent *ring =
+        atomic_load_explicit(&g_perfettoRing, memory_order_acquire);
+    uint32_t cap = atomic_load_explicit(&g_perfettoCap, memory_order_acquire);
+    if (ring == NULL || cap == 0U) {
         atomic_fetch_sub_explicit(&g_perfettoWriters, 1U, memory_order_release);
         return;
     }
@@ -356,8 +358,10 @@ static void helixPerfettoWriteJsonEscaped(FILE *fp, const char *s) {
 }
 
 static bool helixPerfettoDumpLocked(const char *path) {
-    if (path == NULL || path[0] == '\0' || g_perfettoRing == NULL ||
-        g_perfettoCap == 0U) {
+    HelixPerfettoEvent *ring =
+        atomic_load_explicit(&g_perfettoRing, memory_order_acquire);
+    uint32_t cap = atomic_load_explicit(&g_perfettoCap, memory_order_acquire);
+    if (path == NULL || path[0] == '\0' || ring == NULL || cap == 0U) {
         return false;
     }
     FILE *fp = fopen(path, "wb");
@@ -387,12 +391,10 @@ static bool helixPerfettoDumpLocked(const char *path) {
 
     uint64_t total =
         atomic_load_explicit(&g_perfettoWriteSeq, memory_order_acquire);
-    uint64_t startTicket = total > (uint64_t)g_perfettoCap
-                               ? (total - (uint64_t)g_perfettoCap)
-                               : 0ULL;
+    uint64_t startTicket =
+        total > (uint64_t)cap ? (total - (uint64_t)cap) : 0ULL;
     for (uint64_t t = startTicket; t < total; t++) {
-        const HelixPerfettoEvent *ev =
-            &g_perfettoRing[(uint32_t)t & (g_perfettoCap - 1U)];
+        const HelixPerfettoEvent *ev = &ring[(uint32_t)t & (cap - 1U)];
         uint64_t seq = atomic_load_explicit(&ev->seq, memory_order_acquire);
         if (seq != t + 1ULL) {
             continue;
@@ -496,18 +498,19 @@ static bool helixPerfettoDumpLocked(const char *path) {
 
 static bool helixPerfettoEnableLocked(bool enabled) {
     if (enabled) {
-        if (g_perfettoRing == NULL) {
+        if (atomic_load_explicit(&g_perfettoRing, memory_order_acquire) ==
+            NULL) {
             uint32_t cap = helixPerfettoParseCapEnv();
             HelixPerfettoEvent *ring =
                 (HelixPerfettoEvent *)calloc(cap, sizeof(HelixPerfettoEvent));
             if (ring == NULL) {
                 return false;
             }
-            g_perfettoRing = ring;
-            g_perfettoCap = cap;
             g_perfettoBaseNs = helixTraceMonoNs();
             atomic_store_explicit(&g_perfettoWriteSeq, 0ULL,
-                                  memory_order_release);
+                                  memory_order_relaxed);
+            atomic_store_explicit(&g_perfettoCap, cap, memory_order_release);
+            atomic_store_explicit(&g_perfettoRing, ring, memory_order_release);
         }
         atomic_fetch_or_explicit(&g_helixTraceActiveMask,
                                  HELIX_TRACE_MASK_PERFETTO,
@@ -520,6 +523,10 @@ static bool helixPerfettoEnableLocked(bool enabled) {
 }
 
 HELIX_INTERNAL bool HelixTrace_SetPerfettoEnabled(bool enabled) {
+    if (enabled && atomic_load_explicit(&g_helixTraceForkDisabled,
+                                        memory_order_acquire) != 0) {
+        return false;
+    }
     helixPerfettoLockAcquire();
     bool ok = helixPerfettoEnableLocked(enabled);
     helixPerfettoLockRelease();
@@ -562,7 +569,8 @@ static void helixPerfettoInitFromEnv(void) {
 
 static void helixPerfettoShutdown(void) {
     helixPerfettoLockAcquire();
-    if (g_perfettoAutoPath[0] != '\0' && g_perfettoRing != NULL) {
+    if (g_perfettoAutoPath[0] != '\0' &&
+        atomic_load_explicit(&g_perfettoRing, memory_order_acquire) != NULL) {
         (void)helixPerfettoDumpLocked(g_perfettoAutoPath);
         g_perfettoAutoPath[0] = '\0';
     }
@@ -579,9 +587,9 @@ static void helixPerfettoShutdown(void) {
             sched_yield();
         }
     }
-    HelixPerfettoEvent *ring = g_perfettoRing;
-    g_perfettoRing = NULL;
-    g_perfettoCap = 0U;
+    HelixPerfettoEvent *ring =
+        atomic_exchange_explicit(&g_perfettoRing, NULL, memory_order_acq_rel);
+    atomic_store_explicit(&g_perfettoCap, 0U, memory_order_release);
     atomic_store_explicit(&g_perfettoWriteSeq, 0ULL, memory_order_relaxed);
     atomic_fetch_and_explicit(&g_perfettoWriters, ~HELIX_PERFETTO_PAUSE_BIT,
                               memory_order_release);
@@ -592,6 +600,9 @@ static void helixPerfettoShutdown(void) {
 static void helixPerfettoAfterForkChild(void) {
     atomic_store_explicit(&g_perfettoLock, 0U, memory_order_relaxed);
     atomic_store_explicit(&g_perfettoWriters, 0U, memory_order_relaxed);
+    atomic_store_explicit(&g_perfettoRing, NULL, memory_order_release);
+    atomic_store_explicit(&g_perfettoCap, 0U, memory_order_release);
+    atomic_store_explicit(&g_perfettoWriteSeq, 0ULL, memory_order_relaxed);
     g_tlsCachedTid = 0ULL;
     g_perfettoAutoPath[0] = '\0';
     atomic_fetch_and_explicit(&g_helixTraceActiveMask,
@@ -664,8 +675,12 @@ static inline void helixPerfettoOnStwEnd(const char *phaseName, uint64_t ttspNs,
                                          uint32_t committedRegions,
                                          uint32_t pinnedRegions) {
     uint64_t nowNs = helixTraceMonoNs();
-    uint64_t startNs = g_tlsStwStoppedNs != 0ULL ? g_tlsStwStoppedNs : nowNs;
-    uint64_t durNs = nowNs >= startNs ? (nowNs - startNs) : workNs;
+    uint64_t startNs = g_tlsStwStoppedNs != 0ULL
+                           ? g_tlsStwStoppedNs
+                           : (nowNs >= workNs ? (nowNs - workNs) : 0ULL);
+    uint64_t durNs = (g_tlsStwStoppedNs != 0ULL && nowNs >= g_tlsStwStoppedNs)
+                         ? (nowNs - g_tlsStwStoppedNs)
+                         : workNs;
     helixPerfettoPushEvent((uint8_t)HELIX_PERFETTO_EV_COMPLETE,
                            (uint8_t)HELIX_PERFETTO_NAME_STW_WORK, startNs,
                            durNs, (uint64_t)freeRegions,
@@ -781,7 +796,6 @@ HELIX_INTERNAL void HelixTrace_RecordAllocSample(const char *className,
 // Always permanently fused OFF in `HelixTrace_AfterForkChild()` because
 // `libsystem_trace` is not fork-safe after multithreaded `fork()`.
 static _Atomic(int) g_helixSignpostEnabled = 0;
-static _Atomic(int) g_helixSignpostForkDisabled = 0;
 static _Atomic(uint32_t) g_helixSignpostInitLock = 0U;
 static _Atomic(os_log_t) g_helixSignpostLog = NULL;
 
@@ -834,18 +848,18 @@ static bool helixSignpostShouldEnable(void) {
 #endif
 
 HELIX_INTERNAL void HelixTrace_Init(void) {
-#ifdef HELIX_TRACE_HAS_SIGNPOST
     // Check permanent post-fork fuse BEFORE touching `getenv`/`strtoull` or
     // locks so calling `HelixTrace_Init()` in a forked child stays strictly
-    // async-signal-safe and never re-arms `libsystem_trace`.
-    if (atomic_load_explicit(&g_helixSignpostForkDisabled,
-                             memory_order_acquire) != 0) {
+    // async-signal-safe and never re-arms `libsystem_trace` or Perfetto.
+    if (atomic_load_explicit(&g_helixTraceForkDisabled, memory_order_acquire) !=
+        0) {
+#ifdef HELIX_TRACE_HAS_SIGNPOST
         atomic_store_explicit(&g_helixSignpostEnabled, 0, memory_order_release);
-        atomic_fetch_and_explicit(&g_helixTraceActiveMask, ~HELIX_TRACE_MASK_OS,
-                                  memory_order_release);
+#endif
+        atomic_store_explicit(&g_helixTraceActiveMask, 0U,
+                              memory_order_release);
         return;
     }
-#endif
     atomic_store_explicit(&g_helixTraceStragglerNs,
                           helixTraceParseStragglerNs(), memory_order_relaxed);
     helixPerfettoInitFromEnv();
@@ -860,7 +874,7 @@ HELIX_INTERNAL void HelixTrace_Init(void) {
     }
     if (__builtin_available(macOS 10.14, iOS 12.0, tvOS 12.0, watchOS 5.0, *)) {
         helixSignpostLockInit();
-        if (atomic_load_explicit(&g_helixSignpostForkDisabled,
+        if (atomic_load_explicit(&g_helixTraceForkDisabled,
                                  memory_order_acquire) == 0) {
             os_log_t log =
                 atomic_load_explicit(&g_helixSignpostLog, memory_order_acquire);
@@ -902,13 +916,12 @@ HELIX_INTERNAL void HelixTrace_Shutdown(void) {
 }
 
 HELIX_INTERNAL void HelixTrace_AfterForkChild(void) {
+    atomic_store_explicit(&g_helixTraceForkDisabled, 1, memory_order_release);
     helixPerfettoAfterForkChild();
 #ifdef HELIX_TRACE_HAS_SIGNPOST
     // Only the fork()-calling thread survives in the child; permanently fuse
     // signposts OFF and drop the parent's `os_log_t` reference without calling
     // `os_release` or any `libsystem_trace` API.
-    atomic_store_explicit(&g_helixSignpostForkDisabled, 1,
-                          memory_order_release);
     atomic_store_explicit(&g_helixSignpostEnabled, 0, memory_order_release);
     atomic_store_explicit(&g_helixSignpostLog, NULL, memory_order_release);
     atomic_store_explicit(&g_helixSignpostInitLock, 0U, memory_order_relaxed);
@@ -1028,11 +1041,11 @@ HelixTrace_TtspStraggler(uint64_t sid, const char *phaseName, uint64_t ttspNs,
                 os_signpost_event_emit(
                     log, helixTraceToSignpostId(sid), "HelixSTW_Straggler",
                     "phase=%{public}s ttsp_us=%llu max_target_us=%llu "
-                    "straggler_tid=0x%lx active=%u/%u",
+                    "straggler_tid=0x%llx active=%u/%u",
                     helixTraceSafePhase(phaseName),
                     (unsigned long long)(ttspNs / 1000ULL),
                     (unsigned long long)(maxTargetWaitNs / 1000ULL),
-                    (unsigned long)threadHandle, (unsigned)firstActive,
+                    (unsigned long long)threadHandle, (unsigned)firstActive,
                     (unsigned)mutatorCount);
             }
         }
@@ -1330,6 +1343,12 @@ static const char *helixTraceConcName(HelixTraceConcPhase phase) {
 }
 
 HELIX_INTERNAL void HelixTrace_Init(void) {
+    if (atomic_load_explicit(&g_helixTraceForkDisabled, memory_order_acquire) !=
+        0) {
+        atomic_store_explicit(&g_helixTraceActiveMask, 0U,
+                              memory_order_release);
+        return;
+    }
     atomic_store_explicit(&g_helixTraceStragglerNs,
                           helixTraceParseStragglerNs(), memory_order_relaxed);
     helixPerfettoInitFromEnv();
@@ -1391,9 +1410,10 @@ HELIX_INTERNAL void HelixTrace_Shutdown(void) {
 }
 
 HELIX_INTERNAL void HelixTrace_AfterForkChild(void) {
-    // Only the fork()-calling thread survives in the child process; reset
-    // parent lifecycle/writer counts directly without waiting on vanished
-    // peers.
+    // Only the fork()-calling thread survives in the child process; permanently
+    // fuse tracing OFF and reset parent lifecycle/writer counts directly
+    // without waiting on vanished peers.
+    atomic_store_explicit(&g_helixTraceForkDisabled, 1, memory_order_release);
     helixPerfettoAfterForkChild();
     atomic_store_explicit(&g_helixFtraceLifecycleLock, 0U,
                           memory_order_relaxed);
