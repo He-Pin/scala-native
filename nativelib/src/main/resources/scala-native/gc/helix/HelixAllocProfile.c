@@ -1,3 +1,7 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1
+#endif
+
 #include <stdint.h>
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX) &&            \
     !defined(SCALANATIVE_GC_HELIX_NO_MMU)
@@ -21,10 +25,16 @@
 #ifndef _WIN32
 #include <unistd.h>
 #endif
+#if defined(__linux__) || defined(__APPLE__)
+#include <dlfcn.h>
+#endif
+#if defined(__linux__)
+#include <link.h>
+#endif
 
 #define HELIX_ALLOC_PROFILE_CAP 4096U
 #define HELIX_ALLOC_PROFILE_MAX_PROBE 32U
-#define HELIX_ALLOC_PROFILE_MAX_FRAMES 8U
+#define HELIX_ALLOC_PROFILE_MAX_FRAMES 12U
 #define HELIX_ALLOC_PROFILE_MIN_MEAN_BYTES 512U
 #define HELIX_ALLOC_PROFILE_DEFAULT_MEAN_BYTES (512U * 1024U)
 
@@ -172,6 +182,19 @@ static void helixFormatRttiName(const Rtti *rtti, char *buf, size_t cap) {
     snprintf(buf, cap, "rtti@0x%llx", (unsigned long long)(uintptr_t)rtti);
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+static inline __attribute__((always_inline)) NO_SANITIZE uintptr_t
+helixAllocStripPac(uintptr_t addr) {
+#if defined(__aarch64__)
+    register uintptr_t x30 __asm__("x30") = addr;
+    __asm__ volatile("hint #7" : "+r"(x30)); // xpaclri
+    return x30;
+#else
+    return addr;
+#endif
+}
+#endif
+
 NOINLINE NO_SANITIZE uint32_t HelixAllocProfile_CaptureStack(
     MutatorThread *self, uintptr_t *outFrames, uint32_t maxFrames) {
     if (outFrames == NULL || maxFrames == 0U) {
@@ -187,11 +210,12 @@ NOINLINE NO_SANITIZE uint32_t HelixAllocProfile_CaptureStack(
         outFrames[count++] = ret0;
     }
 #elif defined(__GNUC__) || defined(__clang__)
-    uintptr_t ret0 = (uintptr_t)__builtin_return_address(0);
+    uintptr_t ret0 = helixAllocStripPac((uintptr_t)__builtin_return_address(0));
     if (ret0 >= 4096U) {
         outFrames[count++] = ret0;
     }
-#if defined(__aarch64__) || defined(__APPLE__) || !defined(__OPTIMIZE__)
+#if defined(SCALANATIVE_FRAME_POINTERS) || defined(__aarch64__) ||             \
+    defined(__APPLE__) || !defined(__OPTIMIZE__)
     uintptr_t highBound = (self != NULL && self->stackBottom != NULL)
                               ? (uintptr_t)self->stackBottom
                               : (uintptr_t)currentThreadInfo.stackBottom;
@@ -211,7 +235,7 @@ NOINLINE NO_SANITIZE uint32_t HelixAllocProfile_CaptureStack(
             uintptr_t pair[2];
             HELIX_NOSAN_LOAD_WORDS(pair, (const void *)fp, 2U);
             uintptr_t nextFp = pair[0];
-            uintptr_t retAddr = pair[1];
+            uintptr_t retAddr = helixAllocStripPac(pair[1]);
             if (retAddr < 4096U || (retAddr >= fp && retAddr <= highBound)) {
                 break;
             }
@@ -568,6 +592,136 @@ static int helixAllocCompareRowDesc(const void *a, const void *b) {
     return pa < pb ? -1 : (pa > pb ? 1 : 0);
 }
 
+#define HELIX_ALLOC_SYM_CACHE_CAP 256U
+
+typedef struct HelixAllocSymCacheEntry {
+    uintptr_t pc;
+    char text[96];
+} HelixAllocSymCacheEntry;
+
+#if defined(__linux__) || defined(__APPLE__)
+static void helixAllocSanitizeToken(const char *src, char *dst, size_t cap) {
+    if (cap == 0U) {
+        return;
+    }
+    size_t i = 0U;
+    if (src != NULL) {
+        while (src[i] != '\0' && i + 1U < cap) {
+            unsigned char ch = (unsigned char)src[i];
+            if (ch > 0x20U && ch <= 0x7EU && ch != ';') {
+                dst[i] = (char)ch;
+            } else {
+                dst[i] = '_';
+            }
+            i++;
+        }
+    }
+    dst[i] = '\0';
+}
+#endif
+
+static void helixAllocFormatFrameUncached(uintptr_t pc, char *buf, size_t cap) {
+    if (cap == 0U) {
+        return;
+    }
+#if defined(__linux__) || defined(__APPLE__)
+    uintptr_t lookupPc = (pc > 0U) ? (pc - 1U) : pc;
+    Dl_info dli;
+    memset(&dli, 0, sizeof(dli));
+    if (lookupPc >= 4096U && dladdr((const void *)lookupPc, &dli) != 0) {
+        if (dli.dli_sname != NULL && dli.dli_sname[0] != '\0') {
+            char sym[72];
+            helixAllocSanitizeToken(dli.dli_sname, sym, sizeof(sym));
+            if (sym[0] != '\0') {
+                uintptr_t saddr = (uintptr_t)dli.dli_saddr;
+                if (saddr != 0U && lookupPc >= saddr) {
+                    uintptr_t off = lookupPc - saddr;
+                    if (off == 0U) {
+                        snprintf(buf, cap, "%s", sym);
+                    } else {
+                        snprintf(buf, cap, "%s+0x%llx", sym,
+                                 (unsigned long long)off);
+                    }
+                    return;
+                }
+                snprintf(buf, cap, "%s", sym);
+                return;
+            }
+        }
+        if (dli.dli_fname != NULL && dli.dli_fname[0] != '\0' &&
+            lookupPc >= (uintptr_t)dli.dli_fbase) {
+            const char *base = strrchr(dli.dli_fname, '/');
+            base =
+                (base != NULL && base[1] != '\0') ? (base + 1) : dli.dli_fname;
+            char mod[64];
+            helixAllocSanitizeToken(base, mod, sizeof(mod));
+            if (mod[0] != '\0') {
+                uintptr_t rel = lookupPc - (uintptr_t)dli.dli_fbase;
+                snprintf(buf, cap, "%s+0x%llx", mod, (unsigned long long)rel);
+                return;
+            }
+        }
+    }
+#endif
+    snprintf(buf, cap, "0x%llx", (unsigned long long)pc);
+}
+
+static const char *helixAllocFormatFrame(uintptr_t pc,
+                                         HelixAllocSymCacheEntry *cache,
+                                         char *fallbackBuf,
+                                         size_t fallbackCap) {
+    if (cache != NULL && pc != 0U) {
+        uint64_t h = ((uint64_t)pc * 0x9E3779B97F4A7C15ULL) >> 56U;
+        HelixAllocSymCacheEntry *slot =
+            &cache[(uint32_t)h & (HELIX_ALLOC_SYM_CACHE_CAP - 1U)];
+        if (slot->pc == pc) {
+            return slot->text;
+        }
+        helixAllocFormatFrameUncached(pc, slot->text, sizeof(slot->text));
+        slot->pc = pc;
+        return slot->text;
+    }
+    helixAllocFormatFrameUncached(pc, fallbackBuf, fallbackCap);
+    return fallbackBuf;
+}
+
+#if defined(__linux__)
+typedef struct HelixAllocImageDumpCtx {
+    FILE *fp;
+    uint32_t count;
+    char exePath[512];
+} HelixAllocImageDumpCtx;
+
+static int helixAllocDumpImageCb(struct dl_phdr_info *info, size_t size,
+                                 void *rawCtx) {
+    (void)size;
+    HelixAllocImageDumpCtx *ctx = (HelixAllocImageDumpCtx *)rawCtx;
+    if (ctx == NULL || ctx->fp == NULL || ctx->count >= 64U) {
+        return 1;
+    }
+    const char *name =
+        (info->dlpi_name != NULL && info->dlpi_name[0] != '\0')
+            ? info->dlpi_name
+            : (ctx->exePath[0] != '\0' ? ctx->exePath : "<main>");
+    fprintf(ctx->fp, "# Image: base=0x%llx path=%s\n",
+            (unsigned long long)(uintptr_t)info->dlpi_addr, name);
+    ctx->count++;
+    return 0;
+}
+
+static void helixAllocDumpLinuxImages(FILE *fp) {
+    HelixAllocImageDumpCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.fp = fp;
+    ssize_t n =
+        readlink("/proc/self/exe", ctx.exePath, sizeof(ctx.exePath) - 1U);
+    if (n > 0) {
+        ctx.exePath[(size_t)n] = '\0';
+    }
+    (void)dl_iterate_phdr(helixAllocDumpImageCb, &ctx);
+}
+#endif
+
 static bool helixAllocDumpLocked(const char *path) {
     if (path == NULL || path[0] == '\0') {
         return false;
@@ -637,6 +791,14 @@ static bool helixAllocDumpLocked(const char *path) {
             curMean, (unsigned long long)totalSamples,
             (unsigned long long)totalEst, rowCount,
             (unsigned long long)dropped);
+#if defined(__linux__)
+    helixAllocDumpLinuxImages(fp);
+#endif
+
+    HelixAllocSymCacheEntry *symCache =
+        (HelixAllocSymCacheEntry *)HelixFootprint_Calloc(
+            HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, HELIX_ALLOC_SYM_CACHE_CAP,
+            sizeof(HelixAllocSymCacheEntry));
 
     size_t topShow = rowCount < 32U ? rowCount : 32U;
     if (topShow > 0U) {
@@ -661,8 +823,10 @@ static bool helixAllocDumpLocked(const char *path) {
             if (rows[i].frameCount > 0U) {
                 fprintf(fp, " [");
                 for (uint32_t f = 0U; f < rows[i].frameCount; f++) {
-                    fprintf(fp, "%s0x%llx", f == 0U ? "" : " <- ",
-                            (unsigned long long)rows[i].frames[f]);
+                    char fb[96];
+                    const char *frameStr = helixAllocFormatFrame(
+                        rows[i].frames[f], symCache, fb, sizeof(fb));
+                    fprintf(fp, "%s%s", f == 0U ? "" : " <- ", frameStr);
                 }
                 fprintf(fp, "]");
             }
@@ -677,8 +841,10 @@ static bool helixAllocDumpLocked(const char *path) {
         helixFormatRttiName(rows[i].rtti, clsName, sizeof(clsName));
         if (rows[i].frameCount > 0U) {
             for (uint32_t rev = rows[i].frameCount; rev > 0U; rev--) {
-                fprintf(fp, "0x%llx;",
-                        (unsigned long long)rows[i].frames[rev - 1U]);
+                char fb[96];
+                const char *frameStr = helixAllocFormatFrame(
+                    rows[i].frames[rev - 1U], symCache, fb, sizeof(fb));
+                fprintf(fp, "%s;", frameStr);
             }
         } else {
             fprintf(fp, "helix_alloc;");
@@ -687,6 +853,9 @@ static bool helixAllocDumpLocked(const char *path) {
                 (unsigned long long)rows[i].estimatedBytes);
     }
 
+    HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, symCache,
+                        HELIX_ALLOC_SYM_CACHE_CAP *
+                            sizeof(HelixAllocSymCacheEntry));
     HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, rows,
                         HELIX_ALLOC_PROFILE_CAP * sizeof(HelixAllocProfileRow));
     bool ok = (fflush(fp) == 0) && (ferror(fp) == 0);

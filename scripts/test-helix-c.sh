@@ -338,10 +338,15 @@ if [[ "$REBUILD_COUNT" -gt 0 ]]; then
   fi
 fi
 
+EXTRA_LIBS=(-lpthread -lm)
+if [[ "$(uname -s)" == "Linux" ]]; then
+  EXTRA_LIBS+=(-ldl)
+fi
+
 if [[ "$NEED_LINK" -eq 1 ]]; then
   if [[ "$USE_CACHE" -eq 1 ]]; then
     tmp_bin="${CACHED_BIN}.tmp.$$"
-    "$CC" ${LINK_FLAGS[@]+"${LINK_FLAGS[@]}"} "${OBJS[@]}" -lpthread -lm -o "$tmp_bin"
+    "$CC" ${LINK_FLAGS[@]+"${LINK_FLAGS[@]}"} "${OBJS[@]}" "${EXTRA_LIBS[@]}" -o "$tmp_bin"
     if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
       codesign --force --sign - "$tmp_bin" >/dev/null 2>&1
     fi
@@ -350,7 +355,7 @@ if [[ "$NEED_LINK" -eq 1 ]]; then
     mv -f "${MANIFEST_FILE}.tmp.$$" "$MANIFEST_FILE"
     OUT="$CACHED_BIN"
   else
-    "$CC" ${LINK_FLAGS[@]+"${LINK_FLAGS[@]}"} "${OBJS[@]}" -lpthread -lm -o "$OUT"
+    "$CC" ${LINK_FLAGS[@]+"${LINK_FLAGS[@]}"} "${OBJS[@]}" "${EXTRA_LIBS[@]}" -o "$OUT"
     if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
       codesign --force --sign - "$OUT" >/dev/null 2>&1
     fi

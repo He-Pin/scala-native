@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <sched.h>
 #include <stdio.h>
+#include <sys/prctl.h>
 #endif
 #if defined(__APPLE__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
 #include <pthread/qos.h>
@@ -237,8 +238,8 @@ static int getProcessorCount(void) {
 // =============================================================================
 // Lazy Worker Thread Pool & Background Coordinator Thread (PR #5792)
 // =============================================================================
-static void setupInternalGCThread(const HelixHeap *heap,
-                                  bool preferPerfCluster) {
+static void setupInternalGCThread(const HelixHeap *heap, bool preferPerfCluster,
+                                  const char *threadName) {
     HelixMutator_MarkInternalGCThread();
     bool isEco = (heap != NULL && heap->powerMode == HELIX_POWER_MODE_ECO);
 #ifndef _WIN32
@@ -255,6 +256,9 @@ static void setupInternalGCThread(const HelixHeap *heap,
     pthread_sigmask(SIG_BLOCK, &set, NULL);
 #endif
 #ifdef __APPLE__
+    if (threadName != NULL && threadName[0] != '\0') {
+        (void)pthread_setname_np(threadName);
+    }
     // Performance mode hints XNU onto Performance cores (`USER_INITIATED`) to
     // avoid asymmetric multi-core straggler skew; Eco mode uses `DEFAULT` so
     // XNU runs concurrent GC energy-efficiently without `UTILITY`-class STW
@@ -263,8 +267,13 @@ static void setupInternalGCThread(const HelixHeap *heap,
         (void)pthread_set_qos_class_self_np(
             isEco ? QOS_CLASS_DEFAULT : QOS_CLASS_USER_INITIATED, 0);
     }
-#endif
-#ifdef __linux__
+#elif defined(__linux__)
+    if (threadName != NULL && threadName[0] != '\0') {
+        // Linux kernel `TASK_COMM_LEN` is 16 bytes (15 chars + NUL); all Helix
+        // GC thread names stay <= 13 chars so `perf`/`ftrace`/`top -H`/Perfetto
+        // display them without truncation.
+        (void)prctl(PR_SET_NAME, threadName, 0, 0, 0);
+    }
     // On platforms whose strategy enables Performance/Big cluster pinning in
     // Performance mode (desktop/server Linux hybrid, Android Performance mode),
     // pin normal GC workers onto Performance/Big cores so EAS does not migrate
@@ -284,6 +293,7 @@ static void setupInternalGCThread(const HelixHeap *heap,
     }
 #else
     (void)preferPerfCluster;
+    (void)threadName;
 #endif
 }
 #endif // SCALANATIVE_MULTITHREADING_ENABLED
@@ -385,7 +395,15 @@ static ThreadRoutineReturnType WINAPI helixWorkerLoop(void *rawArg) {
     HelixWorkerSlot *slot = (HelixWorkerSlot *)rawArg;
     HelixHeap *heap = slot->heap;
     int id = slot->id;
-    setupInternalGCThread(heap, id < heap->normalGcThreads - 1);
+    char workerName[16] = "helix-gc-w";
+    int namePos = 10;
+    int safeId = id < 0 ? 0 : (id > 99 ? 99 : id);
+    if (safeId >= 10) {
+        workerName[namePos++] = (char)('0' + (safeId / 10));
+    }
+    workerName[namePos++] = (char)('0' + (safeId % 10));
+    workerName[namePos] = '\0';
+    setupInternalGCThread(heap, id < heap->normalGcThreads - 1, workerName);
 #ifdef __APPLE__
     bool curEcoInteractiveQoS = false;
 #endif
@@ -576,7 +594,7 @@ static bool HelixHeap_EnsureOldBgCoordinator(HelixHeap *heap);
 static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
     HelixHeap *heap = (HelixHeap *)rawArg;
     ensureThreadCountsResolved(heap);
-    setupInternalGCThread(heap, true);
+    setupInternalGCThread(heap, true, "helix-gc-bg");
     // Pre-map cardSnapshot and fan out normal worker threads off the mutator
     // path before the first collection is even requested.
     HelixHeap_EnsureYoungMetadata(heap);
@@ -729,7 +747,7 @@ static ThreadRoutineReturnType WINAPI
 helixOldBackgroundCoordinator(void *rawArg) {
     HelixHeap *heap = (HelixHeap *)rawArg;
     ensureThreadCountsResolved(heap);
-    setupInternalGCThread(heap, true);
+    setupInternalGCThread(heap, true, "helix-gc-old");
     HelixHeap_EnsureOldMetadata(heap);
     HelixHeap_EnsureWorkersForTask(heap, false);
 

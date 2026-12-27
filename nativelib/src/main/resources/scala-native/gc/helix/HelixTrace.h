@@ -27,15 +27,15 @@ typedef enum HelixTraceConcPhase {
 //   - Apple (macOS/iOS/tvOS/watchOS, 64-bit & 32-bit ILP32): `os_signpost`
 //     (three-state `GC_HELIX_SIGNPOST` / `SCALANATIVE_GC_CONFIG_SIGNPOST` /
 //     auto-on on `TARGET_OS_IPHONE`, default off on macOS desktop/CLI)
-//   - Linux 64-bit (MMU): Perfetto/Systrace-compatible `ftrace` `trace_marker`
-//     (opt-in via `GC_HELIX_FTRACE=1` or `GC_HELIX_FTRACE_PATH=<file>`)
+//   - Linux (64-bit & 32-bit MMU): Perfetto/Systrace-compatible `ftrace`
+//     `trace_marker` with `B|`/`E|`/`I|`/`C|` records (opt-in via
+//     `GC_HELIX_FTRACE=1` or `GC_HELIX_FTRACE_PATH=<file>`)
 //   - Linux & macOS 64-bit (MMU): lock-free Perfetto / Chrome Trace Event JSON
 //     ring (opt-in via `GC_HELIX_PERFETTO=1`, `GC_HELIX_PERFETTO_PATH=<file>`,
 //     or `scalanative_GC_set_perfetto_trace_enabled(true)`)
-//   - NO_MMU / Playdate / Linux 32-bit / Windows: zero-overhead inline no-ops.
+//   - NO_MMU / Playdate / Windows: zero-overhead inline no-ops.
 #if defined(SCALANATIVE_GC_HELIX) && !defined(SCALANATIVE_GC_HELIX_NO_MMU) &&  \
-    (defined(__APPLE__) ||                                                     \
-     (defined(__linux__) && (UINTPTR_MAX == UINT64_MAX)))
+    (defined(__APPLE__) || defined(__linux__))
 HELIX_INTERNAL void HelixTrace_Init(void);
 HELIX_INTERNAL void HelixTrace_Shutdown(void);
 HELIX_INTERNAL void HelixTrace_AfterForkChild(void);
