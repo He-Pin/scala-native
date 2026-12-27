@@ -4725,3 +4725,257 @@ void test_relocation_forwarding_boundaries(void) {
            "scanYoungRange fh=0/fwd/offheap guards + FullGC HUMONGOUS "
            "ReferentSlot update & clear OK)\n");
 }
+
+static _Atomic(uintptr_t) test95Roots[2];
+
+static NOINLINE void test95SetupHugeObjArray(size_t elemCount,
+                                             size_t *outArrSize) {
+    ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, (int32_t)elemCount, sizeof(HelixRef_t));
+    assert(arr != NULL);
+    HelixAtomicRef_t *elems = (HelixAtomicRef_t *)(arr + 1);
+    TestNode *n0 = allocNode(95001ULL);
+    TestNode *nMid = allocNode(95002ULL);
+    TestNode *nEnd = allocNode(95003ULL);
+    helixStoreRef(&elems[0], n0);
+    helixStoreRef(&elems[elemCount >> 1], nMid);
+    helixStoreRef(&elems[elemCount - 1U], nEnd);
+    uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)arr);
+    assert(h != 0U && !HelixObject_IsForwardedWord(h));
+    *outArrSize = HelixObject_SizeFromHeader((Object *)arr, h);
+    atomic_store_explicit(&test95Roots[0], (uintptr_t)arr,
+                          memory_order_release);
+}
+
+static NOINLINE void test95VerifyHugeObjArray(size_t elemCount) {
+    ArrayHeader *arr = (ArrayHeader *)helixLoadWideRef(&test95Roots[0]);
+    assert(arr != NULL);
+    HelixAtomicRef_t *elems = (HelixAtomicRef_t *)(arr + 1);
+    TestNode *n0 = (TestNode *)helixLoadRef(&elems[0]);
+    TestNode *nMid = (TestNode *)helixLoadRef(&elems[elemCount >> 1]);
+    TestNode *nEnd = (TestNode *)helixLoadRef(&elems[elemCount - 1U]);
+    verifyNode(n0, 95001ULL);
+    verifyNode(nMid, 95002ULL);
+    verifyNode(nEnd, 95003ULL);
+}
+
+void test_medium_burst_pacing_grouping_satb_and_oldmark_accounting(void) {
+    printf("[Test 95] Sparse Survivor Ping-Pong Guard, High-Promo Grouping "
+           "Cap, Unmanaged SATB Pre-Flush & Sliced OldMark Accounting...\n");
+
+    // 1. Sparse Survivor ping-pong suppression boundary matrix.
+    {
+        HelixHeap *mock = helixTestAllocZeroedHeap();
+        atomic_init(&mock->youngGcCount, 1ULL);
+        atomic_init(&mock->stressEvacEnabled, false);
+        mock->youngTriggerExplicit = false;
+        atomic_init(&mock->oldRegionCount, 180U);
+        atomic_init(&mock->humongousRegionCount, 0U);
+        atomic_init(&mock->activeYoungPool.stripeCount, 2U);
+        atomic_init(&mock->lastYoungPostRegions, 4U);
+        atomic_init(&mock->lastYoungAllocatedRegions, 100ULL);
+        atomic_init(&mock->youngAllocatedRegions, 102ULL);
+
+        // Old-dominated, <= stripeCount new Eden regions, sparse Survivors ->
+        // suppress zero-yield Young GC loop.
+        assert(HelixCollector_IsSparseSurvivorPingPong(mock, 256U, 6U, 16U));
+        // If current Young regions exceed `postSurvR + stripes` -> never
+        // suppress.
+        assert(!HelixCollector_IsSparseSurvivorPingPong(mock, 256U, 7U, 16U));
+        // Zero prior Survivors (`postSurvR == 0`) -> never suppress.
+        atomic_store_explicit(&mock->lastYoungPostRegions, 0U,
+                              memory_order_relaxed);
+        assert(!HelixCollector_IsSparseSurvivorPingPong(mock, 256U, 2U, 16U));
+        atomic_store_explicit(&mock->lastYoungPostRegions, 4U,
+                              memory_order_relaxed);
+        // Once mutators fill > stripeCount Eden regions -> allow Young GC.
+        atomic_store_explicit(&mock->youngAllocatedRegions, 103ULL,
+                              memory_order_relaxed);
+        assert(!HelixCollector_IsSparseSurvivorPingPong(mock, 256U, 6U, 16U));
+        // Emergency low free headroom (<= 2) -> never suppress.
+        atomic_store_explicit(&mock->youngAllocatedRegions, 101ULL,
+                              memory_order_relaxed);
+        assert(!HelixCollector_IsSparseSurvivorPingPong(mock, 256U, 6U, 2U));
+        // Young-dominated heap (oldR * 2 < committed) -> never suppress.
+        atomic_store_explicit(&mock->oldRegionCount, 100U,
+                              memory_order_relaxed);
+        assert(!HelixCollector_IsSparseSurvivorPingPong(mock, 256U, 6U, 16U));
+        // Large Survivor footprint (> HELIX_MAX_PROMOTION_AGE) -> never
+        // suppress.
+        atomic_store_explicit(&mock->oldRegionCount, 180U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&mock->lastYoungPostRegions,
+                              (uint32_t)HELIX_MAX_PROMOTION_AGE + 1U,
+                              memory_order_relaxed);
+        assert(!HelixCollector_IsSparseSurvivorPingPong(mock, 256U, 6U, 16U));
+        // Explicit trigger or stress-evac mode -> never suppress.
+        atomic_store_explicit(&mock->lastYoungPostRegions, 4U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&mock->stressEvacEnabled, true,
+                              memory_order_relaxed);
+        assert(!HelixCollector_IsSparseSurvivorPingPong(mock, 256U, 6U, 16U));
+        atomic_store_explicit(&mock->stressEvacEnabled, false,
+                              memory_order_relaxed);
+        mock->youngTriggerExplicit = true;
+        assert(!HelixCollector_IsSparseSurvivorPingPong(mock, 256U, 6U, 16U));
+        free(mock);
+    }
+
+    // 2. High direct-Old promotion rate must not collapse Group 0 to 1 region
+    //    and shatter 32 Super-Regions into 20-32 tiny groups.
+    {
+        const uint32_t totalR = 256U;
+        const size_t regSz = (size_t)256U << 10;
+        HelixRegion *regs = (HelixRegion *)helixTestAlignedCalloc(
+            _Alignof(HelixRegion), (size_t)totalR * sizeof(HelixRegion));
+        for (uint32_t i = 0U; i < totalR; i++) {
+            regs[i].id = i;
+            atomic_init(&regs[i].groupId, -1);
+            if (i < 128U) {
+                uint32_t off = i % HELIX_MEDIUM_SUPER_SPAN;
+                atomic_init(&regs[i].state, HELIX_REGION_OLD);
+                atomic_init(&regs[i].tams, (uintptr_t)(i + 1U) * regSz);
+                atomic_init(&regs[i].top, (uintptr_t)(i + 1U) * regSz);
+                atomic_init(&regs[i].liveBytes, regSz / 2U);
+                regs[i].humongousSpan =
+                    (off == 0U) ? HELIX_MEDIUM_SUPER_SPAN : off;
+                atomic_init(&regs[i].regionFlags,
+                            off == 0U ? HELIX_REGION_FLAG_SUPER_HEAD
+                                      : HELIX_REGION_FLAG_SUPER_CONT);
+            } else {
+                atomic_init(&regs[i].state, HELIX_REGION_FREE);
+            }
+        }
+        HelixGroupingInput gIn = {
+            .regions = regs,
+            .regionCount = totalR,
+            .regionSize = regSz,
+            .freeRegionCount = 70U,
+            .promotionRateBytesPerSec = 6.0e9,
+            .estimatedGcTimeSec = 0.004,
+            .liveThreshold = 0.85,
+            .youngRatio = 0.25,
+            .maxGroups = HELIX_MAX_GROUPS,
+            .activeCopyRegionIds = NULL,
+            .activeCopyRegionCount = 0U,
+            .hotMutationSketch = NULL,
+        };
+        size_t est = HelixGrouping_EstimateFreeSpace(&gIn);
+        // 50% promo cap preserves >= 35 * 256 KiB * 0.75 = 6.56 MiB instead of
+        // collapsing to 256 KiB.
+        assert(est >= (size_t)6U << 20);
+        HelixGroupPlan plan;
+        HelixGroupPlan_Init(&plan);
+        HelixGrouping_ConstructGroups(&gIn, &plan);
+        assert(plan.totalSelectedRegions == 128U);
+        assert(plan.groupCount >= 1U && plan.groupCount <= 4U);
+        HelixGroupPlan_Destroy(&plan);
+        free(regs);
+    }
+
+    // 3. Unmanaged SATB pre-flush clears `satb.count` and `satbHasPending`
+    //    before parking Unmanaged.
+    {
+        quiesceBgGcBegin();
+        MutatorThread *self = currentMutatorThread;
+        assert(self != NULL);
+        TestNode *n = allocNode(95010ULL);
+        assert(n != NULL);
+        if (self->satb.count > 0U) {
+            HelixBarrier_FlushMutatorSatb(&helixHeap, self);
+        }
+        HelixWorkQueue_Clear(&helixHeap.satbQueue);
+        // Zero-overhead fast no-op when empty.
+        HelixMutatorThread_PreFlushSatb(self);
+        assert(self->satb.count == 0U);
+        assert(atomic_load_explicit(&self->satbHasPending,
+                                    memory_order_acquire) == 0U);
+        // Enqueue 1 pending SATB item and verify pre-flush drains it cleanly.
+        self->satb.items[0] = (void *)n;
+        self->satb.count = 1U;
+        atomic_store_explicit(&self->satbHasPending, 1U, memory_order_release);
+        HelixMutatorThread_PreFlushSatb(self);
+        assert(self->satb.count == 0U);
+        assert(atomic_load_explicit(&self->satbHasPending,
+                                    memory_order_acquire) == 0U);
+        assert(HelixWorkQueue_ChunkCount(&helixHeap.satbQueue) > 0U);
+        HelixWorkQueue_Clear(&helixHeap.satbQueue);
+        // Also exercise the real Managed -> Unmanaged transition API so a
+        // regression dropping the pre-flush hook in `EnterUnmanaged` is caught.
+        self->satb.items[0] = (void *)n;
+        self->satb.count = 1U;
+        atomic_store_explicit(&self->satbHasPending, 1U, memory_order_release);
+        HelixMutatorThread_EnterUnmanaged(self);
+        assert(atomic_load_explicit(&self->state, memory_order_acquire) ==
+               GC_MutatorThreadState_Unmanaged);
+        assert(self->satb.count == 0U);
+        assert(atomic_load_explicit(&self->satbHasPending,
+                                    memory_order_acquire) == 0U);
+        assert(HelixWorkQueue_ChunkCount(&helixHeap.satbQueue) > 0U);
+        HelixMutatorThread_Admit(self);
+        HelixWorkQueue_Clear(&helixHeap.satbQueue);
+        quiesceBgGcEnd();
+    }
+
+    // 4. Sliced huge Old `Object[]` preserves exact `liveBytes` without
+    //    double-counting the array in `OldMark` `lastBytesTotal` (pre-fix
+    //    slicing inflated `delta` to ~1.75x `arrSize` under parallel workers).
+    {
+        const size_t hugeLen = (size_t)HELIX_ARRAY_SLICE_THRESHOLD * 4U;
+        atomic_init(&test95Roots[0], 0U);
+        atomic_init(&test95Roots[1], 0U);
+        scalanative_GC_add_roots(&test95Roots[0], &test95Roots[2]);
+
+        quiesceBgGcBegin();
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        scrubStackFrame();
+        atomic_store_explicit(
+            &helixHeap.taskSkewReports[HELIX_TASK_OLD_MARK].lastBytesTotal,
+            0ULL, memory_order_release);
+        HelixCollector_CollectOld(&helixHeap, true);
+        uint64_t omBytesBefore = atomic_load_explicit(
+            &helixHeap.taskSkewReports[HELIX_TASK_OLD_MARK].lastBytesTotal,
+            memory_order_acquire);
+
+        size_t arrSize = 0U;
+        test95SetupHugeObjArray(hugeLen, &arrSize);
+        scrubStackFrame();
+        // Promote the huge array (if allocated in Young) into Old/Humongous.
+        for (int g = 0; g < HELIX_PROMOTION_AGE + 2; g++) {
+            HelixCollector_CollectYoung(&helixHeap, true);
+        }
+        scrubStackFrame();
+        MutatorThread *self = currentMutatorThread;
+        if (self != NULL && self->satb.count > 0U) {
+            HelixBarrier_FlushMutatorSatb(&helixHeap, self);
+        }
+        HelixWorkQueue_Clear(&helixHeap.satbQueue);
+        atomic_store_explicit(
+            &helixHeap.taskSkewReports[HELIX_TASK_OLD_MARK].lastBytesTotal,
+            0ULL, memory_order_release);
+        HelixCollector_CollectOld(&helixHeap, true);
+
+        uint64_t omBytesAfter = atomic_load_explicit(
+            &helixHeap.taskSkewReports[HELIX_TASK_OLD_MARK].lastBytesTotal,
+            memory_order_acquire);
+        uint64_t omDelta = omBytesAfter > omBytesBefore
+                               ? (omBytesAfter - omBytesBefore)
+                               : 0ULL;
+        uint64_t minPayload = (uint64_t)hugeLen * (uint64_t)sizeof(HelixRef_t);
+        assert(omDelta >= minPayload);
+        assert(omDelta < (uint64_t)arrSize + ((uint64_t)arrSize >> 1));
+        assert(HelixArraySliceQueue_IsEmpty(&helixHeap.oldMarkArraySliceQueue));
+        test95VerifyHugeObjArray(hugeLen);
+
+        atomic_store_explicit(&test95Roots[0], 0U, memory_order_release);
+        scalanative_GC_remove_roots(&test95Roots[0], &test95Roots[2]);
+        quiesceBgGcEnd();
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    }
+
+    printf("  [Test 95] PASS (sparse Survivor ping-pong guard + 50%% promo "
+           "grouping cap + Unmanaged SATB pre-flush + non-double-counted "
+           "sliced OldMark OK)\n");
+}

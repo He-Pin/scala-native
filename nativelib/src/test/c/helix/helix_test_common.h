@@ -437,5 +437,6 @@ void test_trace_close_race_shutdown_flush_and_atomic_clear_cards(void);
 void test_cas_expected_in_heap_usage_and_stage2_clean_zero(void);
 void test_perfetto_trace_tlab_alloc_sampler_and_retention_forensics(void);
 void test_relocation_forwarding_boundaries(void);
+void test_medium_burst_pacing_grouping_satb_and_oldmark_accounting(void);
 
 #endif // HELIX_TEST_COMMON_H

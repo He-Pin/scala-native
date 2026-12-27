@@ -629,7 +629,13 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
         helix_mutex_unlock(&heap->bgLock);
 
         if (doYoung) {
-            if (!HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
+            if (!HelixHeap_HasUsableRecycledGapHeadroom(heap) &&
+                !HelixCollector_IsSparseSurvivorPingPong(
+                    heap, HelixHeap_CommittedRegions(heap),
+                    atomic_load_explicit(&heap->youngRegionCount,
+                                         memory_order_acquire),
+                    atomic_load_explicit(&heap->freeRegionCount,
+                                         memory_order_acquire))) {
                 HelixCollector_CollectYoung(heap, false);
             }
             uint32_t committedNow = HelixHeap_CommittedRegions(heap);
@@ -1134,6 +1140,7 @@ void HelixHeap_EnterChasingMode(HelixHeap *heap)
              atomic_load_explicit(&self->state, memory_order_relaxed) ==
                  GC_MutatorThreadState_Managed);
         if (wasManaged) {
+            HelixMutatorThread_PreFlushSatb(self);
             HelixMutatorThread_SwitchState(self,
                                            GC_MutatorThreadState_Unmanaged);
         }
@@ -1814,6 +1821,7 @@ HELIX_INTERNAL void helix_emitTaskSkewWarnSafe(const HelixTaskSkewWarn *warn) {
          atomic_load_explicit(&self->state, memory_order_relaxed) ==
              GC_MutatorThreadState_Managed);
     if (wasManaged) {
+        HelixMutatorThread_PreFlushSatb(self);
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
     }
     GC_LOG_WARN(
@@ -2252,6 +2260,7 @@ void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
                  atomic_load_explicit(&self->state, memory_order_relaxed) ==
                      GC_MutatorThreadState_Managed);
             if (wasManaged) {
+                HelixMutatorThread_PreFlushSatb(self);
                 HelixMutatorThread_SwitchState(self,
                                                GC_MutatorThreadState_Unmanaged);
             }

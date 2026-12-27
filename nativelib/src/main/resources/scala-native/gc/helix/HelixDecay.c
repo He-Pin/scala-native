@@ -421,6 +421,7 @@ static NOINLINE void helixReleaseContiguousRange(HelixHeap *heap,
     if (selfT != NULL &&
         atomic_load_explicit(&selfT->state, memory_order_relaxed) ==
             GC_MutatorThreadState_Managed) {
+        HelixMutatorThread_PreFlushSatb(selfT);
         SpillCalleeSavedRegisters();
         RegistersCapture(selfT->registersBuffer);
         helixReleaseContiguousRangeBoundary(selfT, heap, startId, runLen,

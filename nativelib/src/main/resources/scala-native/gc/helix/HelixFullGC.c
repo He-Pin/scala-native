@@ -1271,6 +1271,14 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                           memory_order_release);
     atomic_store_explicit(&heap->lastYoungEmptyRegions, 0U,
                           memory_order_release);
+    atomic_store_explicit(&heap->lastYoungAllocatedRegions,
+                          atomic_load_explicit(&heap->youngAllocatedRegions,
+                                               memory_order_relaxed),
+                          memory_order_release);
+    atomic_store_explicit(
+        &heap->lastYoungPostRegions,
+        atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed),
+        memory_order_release);
     atomic_store_explicit(&heap->activeYoungToSpaceReserve, 0U,
                           memory_order_release);
     atomic_store_explicit(&heap->youngFallbackPromoted, false,

@@ -295,6 +295,14 @@ size_t HelixGrouping_EstimateFreeSpace(const HelixGroupingInput *input) {
     double promoBytes =
         input->promotionRateBytesPerSec * input->estimatedGcTimeSec;
     if (promoBytes > 0.0) {
+        // Cap promotion deduction to 50% of currently available free space so
+        // multi-GB/s direct-Old allocation bursts with abundant free regions
+        // never collapse Group 0 to a single region and shatter evacuation
+        // into 20-32 tiny groups (a self-reinforcing cycle-time spiral).
+        double maxDeduct = freeSpace * 0.50;
+        if (promoBytes > maxDeduct) {
+            promoBytes = maxDeduct;
+        }
         freeSpace -= promoBytes;
     }
     if (freeSpace <= 0.0) {

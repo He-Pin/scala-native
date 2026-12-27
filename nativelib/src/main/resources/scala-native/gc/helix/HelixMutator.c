@@ -708,18 +708,12 @@ NOINLINE MutatorThread *HelixMutatorThread_Current(void) {
     return currentMutatorThread;
 }
 
-NOINLINE void HelixMutatorThread_EnterUnmanaged(MutatorThread *self) {
-    if (self == NULL)
-        return;
-    // FUGC Unmanaged pre-flush invariant: flush any buffered SATB items BEFORE
-    // entering `@blocking` Unmanaged I/O. Fast-gate on thread-local
-    // `self->satb.count > 0U` (strictly equivalent to `satbHasPending != 0`,
-    // since `helix_runRaggedSatbPreDrain` skips any mutator with
-    // `satbHasPending == 0` without inspecting `satbAckEpoch`) so >99% of
-    // `@blocking` syscalls touch zero shared cache lines while strictly
-    // preserving GenMC #24 Unmanaged pre-flush visibility whenever buffered
-    // SATB items exist.
-    if (UNLIKELY(self->satb.count > 0U && helixHeap.initialized &&
+NOINLINE void HelixMutatorThread_PreFlushSatbSlow(MutatorThread *self) {
+    // Unmanaged pre-flush invariant: flush any buffered SATB items BEFORE
+    // publishing `Unmanaged` so ragged SATB handshakes observe
+    // `satbHasPending == 0` instead of aborting to a global fallback STW.
+    if (UNLIKELY(self != NULL && self->satb.count > 0U &&
+                 helixHeap.initialized &&
                  atomic_load_explicit(&self->state, memory_order_relaxed) ==
                      GC_MutatorThreadState_Managed &&
                  !atomic_load_explicit(&HelixSynchronizer_stopThreads,
@@ -728,6 +722,18 @@ NOINLINE void HelixMutatorThread_EnterUnmanaged(MutatorThread *self) {
                                             memory_order_acquire);
         HelixBarrier_FlushSatbHandshakeSlow(&helixHeap, self, req);
     }
+}
+
+NOINLINE void HelixMutatorThread_EnterUnmanaged(MutatorThread *self) {
+    if (self == NULL)
+        return;
+    // Fast-gate on thread-local `self->satb.count > 0U` (strictly equivalent to
+    // `satbHasPending != 0`, since `helix_runRaggedSatbPreDrain` skips any
+    // mutator with `satbHasPending == 0` without inspecting `satbAckEpoch`) so
+    // >99% of `@blocking` syscalls touch zero shared cache lines while strictly
+    // preserving Unmanaged pre-flush visibility whenever buffered SATB items
+    // exist.
+    HelixMutatorThread_PreFlushSatb(self);
     intptr_t top = helixApproximateStackTop();
     atomic_store_explicit(&self->stackTop, top, memory_order_release);
     atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,

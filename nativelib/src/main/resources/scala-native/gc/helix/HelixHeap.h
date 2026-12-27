@@ -612,7 +612,8 @@ typedef struct HelixHeap {
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t directOldAllocBytes;
     atomic_uint_fast64_t lastDirectOldSampleNs;
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t youngAllocatedRegions;
-    uint64_t lastYoungAllocatedRegions;
+    atomic_uint_fast64_t lastYoungAllocatedRegions;
+    _Atomic(uint32_t) lastYoungPostRegions;
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t promotionRateBps;
     atomic_uint_fast64_t estimatedOldGcNs;
     uint64_t lastYoungGcTimeNs;

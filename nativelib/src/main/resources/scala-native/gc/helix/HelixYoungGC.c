@@ -962,6 +962,9 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                     }
                 }
                 localDirtyCardsScanned++;
+                if (isParallel && ((c & 15U) == 15U)) {
+                    HelixLocalStack_ShareHalf(&local);
+                }
                 c++;
             }
             }
@@ -2538,6 +2541,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                  atomic_load_explicit(&self->state, memory_order_relaxed) ==
                      GC_MutatorThreadState_Managed);
             if (wasManaged) {
+                HelixMutatorThread_PreFlushSatb(self);
                 HelixMutatorThread_SwitchState(self,
                                                GC_MutatorThreadState_Unmanaged);
             }
@@ -2953,10 +2957,10 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
 
         uint64_t curAllocR = atomic_load_explicit(&heap->youngAllocatedRegions,
                                                   memory_order_relaxed);
-        uint64_t deltaR = curAllocR >= heap->lastYoungAllocatedRegions
-                              ? (curAllocR - heap->lastYoungAllocatedRegions)
-                              : 0ULL;
-        heap->lastYoungAllocatedRegions = curAllocR;
+        uint64_t prevAllocR = atomic_load_explicit(
+            &heap->lastYoungAllocatedRegions, memory_order_relaxed);
+        uint64_t deltaR =
+            curAllocR >= prevAllocR ? (curAllocR - prevAllocR) : 0ULL;
         if (deltaR > 0ULL) {
             double instAllocBps =
                 (double)deltaR * (double)heap->regionSize / elapsedSec;
@@ -2971,6 +2975,17 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                                   memory_order_relaxed);
         }
     }
+    // Always snapshot post-Young-GC Eden counter and surviving Young region
+    // count inside Finish-Young STW (even for sub-microsecond intervals) so
+    // `helix_isSparseSurvivorPingPong` detects zero-new-Eden Survivor loops.
+    atomic_store_explicit(&heap->lastYoungAllocatedRegions,
+                          atomic_load_explicit(&heap->youngAllocatedRegions,
+                                               memory_order_relaxed),
+                          memory_order_release);
+    atomic_store_explicit(
+        &heap->lastYoungPostRegions,
+        atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed),
+        memory_order_release);
     uint32_t instSurvPermille = 0U;
     if (csetCount > 0U) {
         double csetBytes = (double)csetCount * (double)heap->regionSize;
@@ -3198,10 +3213,56 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     return true;
 }
 
+bool HelixCollector_IsSparseSurvivorPingPong(const HelixHeap *heap,
+                                             uint32_t committed,
+                                             uint32_t youngR, uint32_t freeR) {
+    if (committed == 0U || freeR <= 2U || heap->youngTriggerExplicit ||
+        atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed) ==
+            0ULL ||
+        atomic_load_explicit(&heap->stressEvacEnabled, memory_order_relaxed)) {
+        return false;
+    }
+    uint64_t oldR = (uint64_t)atomic_load_explicit(&heap->oldRegionCount,
+                                                   memory_order_relaxed) +
+                    (uint64_t)atomic_load_explicit(&heap->humongousRegionCount,
+                                                   memory_order_relaxed);
+    if (oldR * 2ULL < (uint64_t)committed) {
+        return false;
+    }
+    uint32_t postSurvR =
+        atomic_load_explicit(&heap->lastYoungPostRegions, memory_order_acquire);
+    if (postSurvR == 0U || postSurvR > HELIX_MAX_PROMOTION_AGE) {
+        return false;
+    }
+    uint32_t stripes = atomic_load_explicit(&heap->activeYoungPool.stripeCount,
+                                            memory_order_relaxed);
+    if (stripes < 1U) {
+        stripes = 1U;
+    }
+    if ((uint64_t)youngR > (uint64_t)postSurvR + (uint64_t)stripes) {
+        return false;
+    }
+    uint64_t curAllocR = atomic_load_explicit(&heap->youngAllocatedRegions,
+                                              memory_order_acquire);
+    uint64_t lastAllocR = atomic_load_explicit(&heap->lastYoungAllocatedRegions,
+                                               memory_order_acquire);
+    uint64_t newEdenR =
+        curAllocR >= lastAllocR ? (curAllocR - lastAllocR) : 0ULL;
+    // Suppress zero-net-yield Young GC loops on Old-dominated heaps (e.g.
+    // multi-GB/s direct-Old medium allocations) when mutators have not yet
+    // filled even one Eden region per active stripe since the previous Young GC
+    // and remaining Young regions are only sparse age-stratified Survivors.
+    return newEdenR <= (uint64_t)stripes;
+}
+
 bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
                                 uint32_t youngR, uint32_t freeR) {
     if (committed == 0U || youngR == 0U ||
         HelixMemoryControl_IsEpsilon(&heap->memCtrl)) {
+        return false;
+    }
+    if (HelixCollector_IsSparseSurvivorPingPong(heap, committed, youngR,
+                                                freeR)) {
         return false;
     }
     size_t explicitMaxYoung =
@@ -3287,7 +3348,8 @@ void helix_servicePendingYoungDuringOld(HelixHeap *heap, bool callerIsMutator) {
         atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
     uint32_t freeR =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
-    if (requested ||
+    if ((requested && !HelixCollector_IsSparseSurvivorPingPong(
+                          heap, committed, youngR, freeR)) ||
         helix_shouldTriggerYoungGC(heap, committed, youngR, freeR)) {
         HelixCollector_CollectYoung(heap, callerIsMutator);
     }

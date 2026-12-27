@@ -670,6 +670,7 @@ static void helix_waitBgProgressSliceEx(HelixHeap *heap, uint64_t waitNs,
              !HelixHeap_HasContiguousFreeRunEx(heap, minRegionsNeeded, false));
         MutatorThread *self = currentMutatorThread;
         if (self != NULL) {
+            HelixMutatorThread_PreFlushSatb(self);
             HelixMutatorThread_SwitchState(self,
                                            GC_MutatorThreadState_Unmanaged);
         }
@@ -823,7 +824,9 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
                               (evacY >= 2U && minRegionsNeeded <= evacY) ||
                               curFreeR == 0U));
             if (evacY > 0U && canPreemptYoung && yNow != lastNoProgressYoungR &&
-                HelixHeap_HasUnreservedYoungRoom(heap)) {
+                HelixHeap_HasUnreservedYoungRoom(heap) &&
+                !HelixCollector_IsSparseSurvivorPingPong(
+                    heap, HelixHeap_CommittedRegions(heap), yNow, curFreeR)) {
                 if (!atomic_load_explicit(&heap->youngGcBlocked,
                                           memory_order_acquire)) {
                     if (HelixCollector_CollectYoungIfNoFull(heap, true,
@@ -884,9 +887,14 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
             atomic_load_explicit(&heap->humongousRegionCount,
                                  memory_order_acquire);
         uint32_t idleCommR = HelixHeap_CommittedRegions(heap);
+        uint32_t idleFreeR =
+            atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire);
         bool oldDominatesTinyYoung =
-            (minRegionsNeeded >= 2U && !triedFreshOldThisStall &&
-             idleEvacY < 4U && idleCommR > 0U && idleOldR * 2U >= idleCommR);
+            !triedFreshOldThisStall &&
+            ((minRegionsNeeded >= 2U && idleEvacY < 4U && idleCommR > 0U &&
+              (uint64_t)idleOldR * 2ULL >= (uint64_t)idleCommR) ||
+             HelixCollector_IsSparseSurvivorPingPong(heap, idleCommR,
+                                                     idleYoungR, idleFreeR));
         if (!oldDominatesTinyYoung && idleYoungR > 0U &&
             (idleEvacY > 0U ||
              atomic_load_explicit(&heap->consecutiveYoungSkips,

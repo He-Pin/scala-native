@@ -89,6 +89,13 @@ void HelixCollector_ExecuteWorkerTask(HelixHeap *heap, int workerId,
 // Decide whether Young GC or Old GC should be triggered after allocation.
 void HelixCollector_CheckTriggers(HelixHeap *heap);
 
+// Return true when an Old-dominated heap holds only sparse age-stratified
+// Survivor regions and mutators have not filled one Eden region per active
+// stripe since the previous Young GC (suppressing zero-yield Young GC storms).
+bool HelixCollector_IsSparseSurvivorPingPong(const HelixHeap *heap,
+                                             uint32_t committed,
+                                             uint32_t youngR, uint32_t freeR);
+
 // Compute dynamic Old GC trigger threshold (in regions) for `committed`.
 uint32_t HelixCollector_ComputeBaseOldTriggerRegions(const HelixHeap *heap,
                                                      uint32_t committed);

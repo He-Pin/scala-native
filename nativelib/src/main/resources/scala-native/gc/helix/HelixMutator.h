@@ -183,6 +183,21 @@ void HelixMutatorThread_SuspendContext(MutatorThread *self);
 void HelixMutatorThread_Delete(MutatorThread *self);
 NOINLINE void HelixMutatorThread_SwitchState(MutatorThread *self,
                                              GC_MutatorThreadState newState);
+NOINLINE void HelixMutatorThread_PreFlushSatbSlow(MutatorThread *self);
+
+// Zero-overhead thread-local fast-gate for flushing buffered SATB entries
+// before transitioning a Managed mutator into Unmanaged runtime waits or bulk
+// page zeroing/madvise (keeps `HelixMutatorThread_SwitchState` pure for
+// STW-coordinator roots while preventing `unmgdPending` SATB handshake
+// fallbacks).
+static inline void HelixMutatorThread_PreFlushSatb(MutatorThread *self) {
+    if (UNLIKELY(self != NULL &&
+                 atomic_load_explicit(&self->state, memory_order_relaxed) ==
+                     GC_MutatorThreadState_Managed &&
+                 self->satb.count > 0U)) {
+        HelixMutatorThread_PreFlushSatbSlow(self);
+    }
+}
 NOINLINE MutatorThread *HelixMutatorThread_Current(void);
 NOINLINE void HelixMutatorThread_EnterUnmanaged(MutatorThread *self);
 void HelixMutatorThread_ReturnToHost(MutatorThread *self);
@@ -212,6 +227,7 @@ static inline void HelixMutator_SafeYieldBackoff(bool callerIsMutator) {
     if (self != NULL &&
         atomic_load_explicit(&self->state, memory_order_relaxed) ==
             GC_MutatorThreadState_Managed) {
+        HelixMutatorThread_PreFlushSatb(self);
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
         switched = true;
     }
