@@ -4,6 +4,7 @@
 #include <intrin.h>
 #endif
 
+#include "HelixAllocProfile.h"
 #include "HelixBarrier.h"
 #include "HelixCollector.h"
 #include "HelixHeap.h"
@@ -372,6 +373,45 @@ bool scalanative_GC_get_pause_info(size_t recentIndex, uint64_t *outFields,
 bool scalanative_GC_dump_heap_hprof(const char *path, uint32_t flags) {
     SpillCalleeSavedRegisters();
     return HelixHeapDump_WriteHprof(&helixHeap, path, flags);
+}
+
+bool scalanative_GC_set_perfetto_trace_enabled(bool enabled) {
+    return HelixTrace_SetPerfettoEnabled(enabled);
+}
+
+bool scalanative_GC_is_perfetto_trace_enabled(void) {
+    return HelixTrace_IsPerfettoEnabled();
+}
+
+bool scalanative_GC_dump_perfetto_trace(const char *path) {
+    return HelixTrace_DumpPerfetto(path);
+}
+
+bool scalanative_GC_set_alloc_sample_rate(size_t meanBytes) {
+    return HelixAllocProfile_SetSampleRate(meanBytes);
+}
+
+size_t scalanative_GC_get_alloc_sample_rate(void) {
+    return HelixAllocProfile_GetSampleRate();
+}
+
+bool scalanative_GC_dump_alloc_profile(const char *path) {
+    return HelixAllocProfile_Dump(path);
+}
+
+size_t scalanative_GC_explain_retention(const void *targetAddr,
+                                        size_t targetSize, char *outBuf,
+                                        size_t outBufSize) {
+    SpillCalleeSavedRegisters();
+    return HelixVerify_ExplainRetention(&helixHeap, targetAddr, targetSize,
+                                        outBuf, outBufSize);
+}
+
+size_t scalanative_GC_explain_region_retention(uint32_t regionId, char *outBuf,
+                                               size_t outBufSize) {
+    SpillCalleeSavedRegisters();
+    return HelixVerify_ExplainRegionRetention(&helixHeap, regionId, outBuf,
+                                              outBufSize);
 }
 
 bool scalanative_GC_weak_slots_register(void **slots, size_t count) {

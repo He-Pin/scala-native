@@ -727,6 +727,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
             }
         }
     }
+    HelixVerify_MaybeExplainConfiguredRegionSTW(heap, "Full-STW");
 
     // Compact remaining sparse unpinned regions if free regions or remaining
     // To-Space copy capacity exist. Clear shared allocation/copy regions FIRST

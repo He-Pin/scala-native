@@ -55,6 +55,14 @@ void HelixVerify_Shutdown(HelixHeap *heap);
 void HelixVerify_SetEnabled(HelixHeap *heap, bool enabled);
 void HelixVerify_SetCheckmark(HelixHeap *heap, bool enabled);
 void HelixVerify_SetHistogramTopN(HelixHeap *heap, uint32_t topN);
+void HelixVerify_SetExplainRegion(HelixHeap *heap, uint32_t regionId);
+void HelixVerify_MaybeExplainConfiguredRegionSTW(HelixHeap *heap,
+                                                 const char *phaseName);
+size_t HelixVerify_ExplainRetention(HelixHeap *heap, const void *targetAddr,
+                                    size_t targetSize, char *outBuf,
+                                    size_t outBufSize);
+size_t HelixVerify_ExplainRegionRetention(HelixHeap *heap, uint32_t regionId,
+                                          char *outBuf, size_t outBufSize);
 void HelixVerify_SetQuarantine(HelixHeap *heap, uint32_t cap, bool protNone);
 void HelixVerify_SetStressEvac(HelixHeap *heap, bool enabled);
 void HelixVerify_SetRaceJitter(HelixHeap *heap, bool enabled);

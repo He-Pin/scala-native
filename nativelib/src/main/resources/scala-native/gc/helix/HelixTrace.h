@@ -2,6 +2,7 @@
 #define HELIX_TRACE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 // Keep HelixTrace.h independent of HelixConstants.h/ThreadUtil.h so
@@ -22,10 +23,13 @@ typedef enum HelixTraceConcPhase {
     HELIX_TRACE_CONC_ASSIST = 4,
 } HelixTraceConcPhase;
 
-// Zero-I/O OS-level STW & concurrent GC phase probes:
+// Zero-I/O OS-level & in-memory Perfetto STW / concurrent GC phase probes:
 //   - macOS 64-bit: `os_signpost` (opt-in via `GC_HELIX_SIGNPOST=1`)
 //   - Linux 64-bit (MMU): Perfetto/Systrace-compatible `ftrace` `trace_marker`
 //     (opt-in via `GC_HELIX_FTRACE=1` or `GC_HELIX_FTRACE_PATH=<file>`)
+//   - Linux & macOS 64-bit (MMU): lock-free Perfetto / Chrome Trace Event JSON
+//     ring (opt-in via `GC_HELIX_PERFETTO=1`, `GC_HELIX_PERFETTO_PATH=<file>`,
+//     or `scalanative_GC_set_perfetto_trace_enabled(true)`)
 //   - NO_MMU / Playdate / 32-bit / Windows: zero-overhead inline no-ops.
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX) &&            \
     !defined(SCALANATIVE_GC_HELIX_NO_MMU) &&                                   \
@@ -41,6 +45,16 @@ HELIX_INTERNAL void HelixTrace_StwEnd(uint64_t sid);
 HELIX_INTERNAL void HelixTrace_ConcBegin(HelixTraceConcPhase phase,
                                          uint64_t sid);
 HELIX_INTERNAL void HelixTrace_ConcEnd(HelixTraceConcPhase phase, uint64_t sid);
+HELIX_INTERNAL void HelixTrace_RecordHeapCounters(uint64_t usedBytes,
+                                                  uint64_t freeBytes,
+                                                  uint64_t committedBytes,
+                                                  uint64_t pinnedRegions);
+HELIX_INTERNAL void HelixTrace_RecordAllocSample(const char *className,
+                                                 size_t objBytes,
+                                                 uint64_t weightBytes);
+HELIX_INTERNAL bool HelixTrace_SetPerfettoEnabled(bool enabled);
+HELIX_INTERNAL bool HelixTrace_IsPerfettoEnabled(void);
+HELIX_INTERNAL bool HelixTrace_DumpPerfetto(const char *path);
 #else
 static inline void HelixTrace_Init(void) {}
 static inline void HelixTrace_Shutdown(void) {}
@@ -64,6 +78,31 @@ static inline void HelixTrace_ConcBegin(HelixTraceConcPhase phase,
 static inline void HelixTrace_ConcEnd(HelixTraceConcPhase phase, uint64_t sid) {
     (void)phase;
     (void)sid;
+}
+static inline void HelixTrace_RecordHeapCounters(uint64_t usedBytes,
+                                                 uint64_t freeBytes,
+                                                 uint64_t committedBytes,
+                                                 uint64_t pinnedRegions) {
+    (void)usedBytes;
+    (void)freeBytes;
+    (void)committedBytes;
+    (void)pinnedRegions;
+}
+static inline void HelixTrace_RecordAllocSample(const char *className,
+                                                size_t objBytes,
+                                                uint64_t weightBytes) {
+    (void)className;
+    (void)objBytes;
+    (void)weightBytes;
+}
+static inline bool HelixTrace_SetPerfettoEnabled(bool enabled) {
+    (void)enabled;
+    return false;
+}
+static inline bool HelixTrace_IsPerfettoEnabled(void) { return false; }
+static inline bool HelixTrace_DumpPerfetto(const char *path) {
+    (void)path;
+    return false;
 }
 #endif
 

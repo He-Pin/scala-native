@@ -9124,3 +9124,185 @@ NOINLINE void test_cas_expected_in_heap_usage_and_stage2_clean_zero(void) {
     printf("  [Test 92] PASS (failed-CAS in-heap expectedPtr card+SATB, "
            "coherent get_heap_usage & Stage-2 CLEAN OS zeroing OK)\n");
 }
+
+// =============================================================================
+// Test 93: Perfetto JSON Exporter, Zero-Fast-Path TLAB Allocation Sampler &
+//          On-Demand Retention / Pin Forensics Explainer
+// =============================================================================
+static _Atomic(uintptr_t) sT93ParentRoot = 0U;
+static _Atomic(uintptr_t) sT93DirectRoot = 0U;
+
+static NOINLINE uint64_t test93AllocBurst(size_t count) {
+    uint64_t sum = 0ULL;
+    for (size_t i = 0U; i < count; i++) {
+        TestNode *n =
+            (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+        assert(n != NULL);
+        n->id = (uint64_t)(i + 1U);
+        sum += n->id;
+    }
+    return sum;
+}
+
+static NOINLINE size_t test93CheckInteriorStackRetention(uintptr_t rawBase,
+                                                         char *buf,
+                                                         size_t bufCap) {
+    volatile uintptr_t interiorOnStack = rawBase + 8U;
+    size_t hits = scalanative_GC_explain_retention((const void *)rawBase, 0U,
+                                                   buf, bufCap);
+    assert(interiorOnStack == rawBase + 8U);
+    return hits;
+}
+
+void test_perfetto_trace_tlab_alloc_sampler_and_retention_forensics(void) {
+    printf("[Test 93] Perfetto JSON exporter, zero-fast-path TLAB allocation "
+           "sampler & retention forensics...\n");
+
+#if (UINTPTR_MAX == UINT64_MAX) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    const char *tmpDir = getenv("TMPDIR");
+    if (tmpDir == NULL || tmpDir[0] == '\0') {
+        tmpDir = "/tmp";
+    }
+    char perfettoPath[512];
+    char allocPath[512];
+    snprintf(perfettoPath, sizeof(perfettoPath),
+             "%s/helix_test93_perfetto_%d.json", tmpDir, (int)getpid());
+    snprintf(allocPath, sizeof(allocPath), "%s/helix_test93_alloc_%d.prof",
+             tmpDir, (int)getpid());
+    (void)unlink(perfettoPath);
+    (void)unlink(allocPath);
+
+    // 1. Enable Perfetto ring + 1 KiB mean TLAB-boundary allocation sampling.
+#if defined(__APPLE__) || defined(__linux__)
+    assert(!scalanative_GC_is_perfetto_trace_enabled());
+    assert(scalanative_GC_set_perfetto_trace_enabled(true));
+    assert(scalanative_GC_is_perfetto_trace_enabled());
+#endif
+
+    assert(scalanative_GC_get_alloc_sample_rate() == 0U);
+    assert(scalanative_GC_set_alloc_sample_rate(1024U));
+    assert(scalanative_GC_get_alloc_sample_rate() == 1024U);
+
+    uint64_t beforeBytes = scalanative_GC_get_current_thread_allocated_bytes();
+    uint64_t burstSum = test93AllocBurst(2048U);
+    assert(burstSum == (2048ULL * 2049ULL) / 2ULL);
+
+    // Allocate a humongous array while sampling & Perfetto are active, and run
+    // Young + Old GC cycles to exercise AlignTlabForSnapshot / RetireBuffers
+    // with clamped TLAB limits plus concurrent Old-Mark Perfetto spans.
+    size_t humLen = (helixHeap.regionSize / sizeof(HelixRef_t)) + 16U;
+    ArrayHeader *hum = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, humLen, sizeof(HelixRef_t));
+    assert(hum != NULL);
+    uint64_t afterBytes = scalanative_GC_get_current_thread_allocated_bytes();
+    size_t expectedMin =
+        2048U * Helix_AlignUp(sizeof(TestNode), HELIX_ALLOC_ALIGNMENT) +
+        Helix_AlignUp(sizeof(ArrayHeader) + humLen * sizeof(HelixRef_t),
+                      HELIX_ALLOC_ALIGNMENT);
+    assert(afterBytes - beforeBytes >= (uint64_t)expectedMin);
+
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
+
+    assert(scalanative_GC_dump_alloc_profile(allocPath));
+    assert(scalanative_GC_set_alloc_sample_rate(0U));
+    assert(scalanative_GC_get_alloc_sample_rate() == 0U);
+    if (currentMutatorThread != NULL) {
+        assert(currentMutatorThread->tlabSampleEnd == 0U);
+    }
+
+    FILE *afp = fopen(allocPath, "rb");
+    assert(afp != NULL);
+    char *abuf = (char *)calloc(1U, 65536U);
+    assert(abuf != NULL);
+    size_t an = fread(abuf, 1U, 65535U, afp);
+    fclose(afp);
+    (void)unlink(allocPath);
+    assert(an > 64U);
+    assert(strstr(abuf, "# Helix GC Allocation Profile") != NULL);
+    assert(strstr(abuf, "# Top Allocation Sites:") != NULL);
+    assert(strstr(abuf, "totalSamples=") != NULL);
+    assert(strstr(abuf, "totalSamples=0,") == NULL);
+    free(abuf);
+
+#if defined(__APPLE__) || defined(__linux__)
+    assert(scalanative_GC_dump_perfetto_trace(perfettoPath));
+    assert(scalanative_GC_set_perfetto_trace_enabled(false));
+    assert(!scalanative_GC_is_perfetto_trace_enabled());
+
+    FILE *pfp = fopen(perfettoPath, "rb");
+    assert(pfp != NULL);
+    char *pbuf = (char *)calloc(1U, 262144U);
+    assert(pbuf != NULL);
+    size_t pn = fread(pbuf, 1U, 262143U, pfp);
+    fclose(pfp);
+    (void)unlink(perfettoPath);
+    assert(pn > 64U);
+    assert(strstr(pbuf, "\"displayTimeUnit\":\"ms\"") != NULL);
+    assert(strstr(pbuf, "\"traceEvents\":[") != NULL);
+    assert(strstr(pbuf, "\"HelixSTW_TTSP\"") != NULL);
+    assert(strstr(pbuf, "\"HelixSTW_Work\"") != NULL);
+    assert(strstr(pbuf, "\"HelixHeap\"") != NULL);
+    assert(strstr(pbuf, "\"AllocSample\"") != NULL);
+    assert(pbuf[pn - 2U] == ']' || pbuf[pn - 3U] == ']');
+    free(pbuf);
+#endif
+
+    // 2. On-demand retention & pin forensics explainer across custom roots,
+    //    heap parent references, StableRef, scoped pins, and interior stack
+    //    words.
+    scalanative_GC_add_roots(&sT93ParentRoot, &sT93ParentRoot + 1);
+    scalanative_GC_add_roots(&sT93DirectRoot, &sT93DirectRoot + 1);
+
+    TestNode *child =
+        (TestNode *)scalanative_GC_alloc(nodeRtti, sizeof(TestNode));
+    TestNode *parent =
+        (TestNode *)scalanative_GC_alloc(nodeRtti, sizeof(TestNode));
+    assert(child != NULL && parent != NULL);
+    child->id = 9301ULL;
+    parent->id = 9302ULL;
+    helixStoreRef((_Atomic(HelixRef_t) *)&parent->next, child);
+    helixStoreWideRef(&sT93ParentRoot, parent);
+    helixStoreWideRef(&sT93DirectRoot, child);
+
+    void *stable = scalanative_GC_stable_ref_create(child);
+    assert(stable != NULL);
+    void *pinnedChild = scalanative_GC_pin_scoped(child);
+    assert(pinnedChild != NULL);
+    uintptr_t childAddr = (uintptr_t)pinnedChild;
+    uint32_t childRegion = HelixHeap_RegionIndex(&helixHeap, childAddr);
+
+    char report[8192];
+    size_t hits =
+        test93CheckInteriorStackRetention(childAddr, report, sizeof(report));
+    assert(hits >= 4U);
+    assert(strstr(report, "[Helix Forensics]") != NULL);
+    assert(strstr(report, "SCOPED_TRANSIENT_PIN") != NULL);
+    assert(strstr(report, "ROOT_CUSTOM") != NULL);
+    assert(strstr(report, "ROOT_STABLE_REF") != NULL);
+    assert(strstr(report, "HEAP_REF") != NULL);
+    assert(strstr(report, "ROOT_THREAD_STACK") != NULL);
+    assert(strstr(report, "(interior)") != NULL);
+
+    char regionReport[8192];
+    size_t regHits = scalanative_GC_explain_region_retention(
+        childRegion, regionReport, sizeof(regionReport));
+    assert(regHits >= 3U);
+    assert(strstr(regionReport, "SCOPED_TRANSIENT_PIN") != NULL);
+
+    scalanative_GC_unpin_scoped(pinnedChild);
+    scalanative_GC_stable_ref_dispose(stable);
+    atomic_store_explicit(&sT93ParentRoot, 0U, memory_order_release);
+    atomic_store_explicit(&sT93DirectRoot, 0U, memory_order_release);
+    scalanative_GC_remove_roots(&sT93ParentRoot, &sT93ParentRoot + 1);
+    scalanative_GC_remove_roots(&sT93DirectRoot, &sT93DirectRoot + 1);
+    child = NULL;
+    parent = NULL;
+    pinnedChild = NULL;
+    (void)test92ScrubRegsAndStack(91, 92, 93, 94, 95, 96);
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+#endif
+
+    printf("  [Test 93] PASS (Perfetto JSON ring, zero-fast-path TLAB "
+           "allocation sampler & retention forensics OK)\n");
+}

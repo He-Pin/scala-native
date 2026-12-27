@@ -84,10 +84,11 @@ bool HelixSynchronizer_IsAccessPermissionFault(int sig, int si_code);
 // diagnostics (zero malloc, zero locks, overflow-safe [stackLow, stackHigh)
 // bounds, monotonic FP check, and AArch64 PAC stripping).
 #define HELIX_CRASH_MAX_FRAMES 64U
-size_t HelixSynchronizer_WalkCrashFrames(uintptr_t pc, uintptr_t fp,
-                                         uintptr_t stackLow,
-                                         uintptr_t stackHigh, uintptr_t *outIps,
-                                         size_t maxFrames);
+NO_SANITIZE size_t HelixSynchronizer_WalkCrashFrames(uintptr_t pc, uintptr_t fp,
+                                                     uintptr_t stackLow,
+                                                     uintptr_t stackHigh,
+                                                     uintptr_t *outIps,
+                                                     size_t maxFrames);
 #endif
 
 void HelixSynchronizer_Init(void);

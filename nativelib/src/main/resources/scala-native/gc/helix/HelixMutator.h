@@ -213,6 +213,13 @@ typedef struct HelixMutatorThread {
     // lock-free MPSC `heap->satbQueue`.
     _Atomic(uint32_t) satbAckEpoch;
     _Atomic(uint8_t) satbHasPending;
+    // Cold-tail TLAB-boundary geometric allocation sampler state (0 fast-path
+    // instructions; touched only on ~32 KiB TLAB slow paths or when sampling
+    // is explicitly enabled):
+    uintptr_t tlabSampleEnd;
+    uintptr_t tlabSampleLastCursor;
+    uint64_t allocSampleRemBytes;
+    uint64_t allocSampleRng;
 } HelixMutatorThread;
 
 // HelixAllocInline.h of the statepoint plugin takes small objects and arrays

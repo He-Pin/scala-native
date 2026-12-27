@@ -61,6 +61,31 @@ bool scalanative_GC_get_pause_info(size_t recentIndex, uint64_t *outFields,
 #define GC_HPROF_FLAG_LIVE_ONLY ((uint32_t)(1U << 2))
 #define GC_HPROF_FLAG_PIN_ROOTS ((uint32_t)(1U << 3))
 bool scalanative_GC_dump_heap_hprof(const char *path, uint32_t flags);
+
+// Opt-in in-memory Perfetto / Chrome Trace Event JSON recorder (supported by
+// Helix GC on 64-bit POSIX MMU platforms; zero heap/CPU overhead when disabled;
+// returns false on collectors without Perfetto trace support or NO_MMU builds).
+bool scalanative_GC_set_perfetto_trace_enabled(bool enabled);
+bool scalanative_GC_is_perfetto_trace_enabled(void);
+bool scalanative_GC_dump_perfetto_trace(const char *path);
+
+// Zero-fast-path-overhead TLAB-boundary geometric allocation profiler
+// (`meanBytes == 0` disables sampling; supported by Helix GC on 64-bit MMU
+// platforms; returns false / 0 on other collectors or NO_MMU builds).
+bool scalanative_GC_set_alloc_sample_rate(size_t meanBytes);
+size_t scalanative_GC_get_alloc_sample_rate(void);
+bool scalanative_GC_dump_alloc_profile(const char *path);
+
+// On-demand retention & pin forensics explainer: writes a NUL-terminated
+// human-readable report explaining why `[targetAddr, targetAddr + targetSize)`
+// (or region `regionId`) remains retained or pinned into `outBuf` and returns
+// the number of retaining root/pin/heap-reference hits found (0 if unretained,
+// outside the heap, or unsupported).
+size_t scalanative_GC_explain_retention(const void *targetAddr,
+                                        size_t targetSize, char *outBuf,
+                                        size_t outBufSize);
+size_t scalanative_GC_explain_region_retention(uint32_t regionId, char *outBuf,
+                                               size_t outBufSize);
 #if defined(SCALANATIVE_GC_IMMIX) || defined(SCALANATIVE_GC_COMMIX) ||         \
     defined(SCALANATIVE_GC_HELIX)
 // `count` pointers at `slots`, outside the heap: the collector does not keep

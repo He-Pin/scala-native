@@ -2412,7 +2412,6 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
     if (tReg0) g_rootsBD.regsTlsNs += (Time_current_nanos() - tReg0);
 }
 
-#if !defined(SCALANATIVE_HELIX_STATEPOINT) && !defined(SCALANATIVE_HELIX_STACKFRAME)
 static int extractThreadStackRanges(MutatorThread *thread,
                                     StackScanRange outRanges[2],
                                     const RegistersBuffer **outRegs,
@@ -2471,7 +2470,47 @@ static inline bool helixAlignStackScanRange(StackScanRange r, uintptr_t *outLo,
     *outHi = hi;
     return true;
 }
+
+HELIX_INTERNAL int HelixRoots_GetThreadScanRanges(
+    MutatorThread *thread, HelixThreadStackExtent outRanges[2],
+    const void **outRegs, size_t *outRegBytes, size_t *outRegStride,
+    void **outAltStack, size_t *outAltStackBytes) {
+    StackScanRange raw[2];
+    const RegistersBuffer *regs = NULL;
+    void *alt = NULL;
+    size_t altSize = 0U;
+    int n = extractThreadStackRanges(thread, raw, &regs, &alt, &altSize);
+    int valid = 0;
+    for (int i = 0; i < n && i < 2; i++) {
+        uintptr_t lo = 0U;
+        uintptr_t hi = 0U;
+        if (helixAlignStackScanRange(raw[i], &lo, &hi)) {
+            outRanges[valid].lo = lo;
+            outRanges[valid].hi = hi;
+            valid++;
+        }
+    }
+    if (outRegs != NULL) {
+        *outRegs = (const void *)regs;
+    }
+    if (outRegBytes != NULL) {
+        *outRegBytes = sizeof(thread->registersBuffer);
+    }
+    if (outRegStride != NULL) {
+#if defined(CAPTURE_SETJMP)
+        *outRegStride = sizeof(uint32_t);
+#else
+        *outRegStride = sizeof(word_t);
 #endif
+    }
+    if (outAltStack != NULL) {
+        *outAltStack = alt;
+    }
+    if (outAltStackBytes != NULL) {
+        *outAltStackBytes = altSize;
+    }
+    return valid;
+}
 
 size_t HelixRoots_CollectLargeThreadStackChunks(MutatorThread *thread,
                                                 HelixStwRangeChunk *outChunks,

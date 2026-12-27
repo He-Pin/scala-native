@@ -2,6 +2,7 @@
 #if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixHeapInternal.h"
+#include "HelixAllocProfile.h"
 #include "HelixAssist.h"
 #include "HelixBarrier.h"
 #include "HelixCollector.h"
@@ -626,6 +627,9 @@ static void recordAllocationPublish(HelixHeap *heap, MutatorThread *self,
         HelixBitmap_SetAtomic(&heap->allocBitmap, granule);
         HelixHeap_RegisterSpecialObjectFast(heap, self, obj);
     }
+    if (UNLIKELY(HelixAllocProfile_IsEnabled())) {
+        HelixAllocProfile_OnSlowAlloc(self, obj, rtti, alignedSize, usedTlab);
+    }
 }
 
 static inline bool hasFreeRegionCountForMutator(const HelixHeap *heap,
@@ -1053,7 +1057,10 @@ __attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap) {
     MutatorThread *self = currentMutatorThread;
     if (self != NULL && self->tlab.regionId == rId && rId != UINT32_MAX) {
         HelixRegion *r = &heap->regions[rId];
-        helixRegionRaiseDirtyLimit(r, self->tlab.limit);
+        uintptr_t trueLim = self->tlabSampleEnd > self->tlab.limit
+                                ? self->tlabSampleEnd
+                                : self->tlab.limit;
+        helixRegionRaiseDirtyLimit(r, trueLim);
         atomic_store_explicit(&r->top, self->tlab.cursor, memory_order_release);
         HelixMutatorThread_FlushTlabMetrics(self);
         self->tlab.regionId = UINT32_MAX;
@@ -1615,6 +1622,15 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         }
         HelixMutatorThread_FlushTlabMetrics(self);
         tlab->regionId = UINT32_MAX;
+    }
+
+    if (UNLIKELY(self != NULL && self->tlabSampleEnd > tlab->limit)) {
+        void *sampledPtr =
+            HelixAllocProfile_TryAdvanceClampedTlab(heap, self, alignedSize);
+        if (sampledPtr != NULL) {
+            *outUsedTlab = true;
+            return sampledPtr;
+        }
     }
 
     // Wave K3: Zero-fast-path-cost ragged SATB soft-handshake poll on TLAB
@@ -2490,6 +2506,10 @@ NOINLINE void *HelixHeap_AllocRawPtrBox(HelixHeap *heap, Rtti *rtti,
     // `scalanative_GC_helix_register_raw_ptr_owner(obj)` ONLY when `rawptr`
     // points inside `[heapBase, heapBase + heapMaxBytes)`. Off-heap `Ptr`s
     // (`malloc`, `stackalloc`, `Zone`, `kqueue`, `NULL`) register zero entries!
+    if (UNLIKELY(HelixAllocProfile_IsEnabled())) {
+        HelixAllocProfile_OnSlowAlloc(currentMutatorThread, obj, rtti,
+                                      alignedSize, false);
+    }
     return (void *)obj;
 }
 

@@ -946,6 +946,7 @@ typedef struct HelixHeap {
     _Atomic(uint8_t) stressMode;
     _Atomic(uint32_t) quarantineCap;
     _Atomic(uint32_t) histogramTopN;
+    _Atomic(uint32_t) explainRegionId;
     uint32_t quarantineHead;
     uint32_t quarantineCount;
     uint32_t quarantineProtMask;

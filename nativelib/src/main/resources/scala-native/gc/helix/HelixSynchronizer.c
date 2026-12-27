@@ -23,6 +23,8 @@
 #include "HelixSynchronizer.h"
 #include "HelixMutator.h"
 #include "HelixHeap.h"
+#include "HelixAllocProfile.h"
+#include "HelixSwar.h"
 #include "HelixTrace.h"
 #include "HelixVerify.h"
 #include "shared/ScalaNativeGC.h"
@@ -141,10 +143,11 @@ static inline uintptr_t helixCrashStripPac(uintptr_t pc) {
 #endif
 }
 
-size_t HelixSynchronizer_WalkCrashFrames(uintptr_t pc, uintptr_t fp,
-                                         uintptr_t stackLow,
-                                         uintptr_t stackHigh, uintptr_t *outIps,
-                                         size_t maxFrames) {
+NO_SANITIZE size_t HelixSynchronizer_WalkCrashFrames(uintptr_t pc, uintptr_t fp,
+                                                     uintptr_t stackLow,
+                                                     uintptr_t stackHigh,
+                                                     uintptr_t *outIps,
+                                                     size_t maxFrames) {
     if (outIps == NULL || maxFrames == 0U) {
         return 0U;
     }
@@ -163,7 +166,8 @@ size_t HelixSynchronizer_WalkCrashFrames(uintptr_t pc, uintptr_t fp,
         if ((fp & alignMask) != 0U || fp < stackLow || fp > maxValidFp) {
             break;
         }
-        const uintptr_t *record = (const uintptr_t *)fp;
+        uintptr_t record[2];
+        HELIX_NOSAN_LOAD_WORDS(record, (const void *)fp, 2U);
         uintptr_t nextFp = record[0];
         uintptr_t retAddr = helixCrashStripPac(record[1]);
         if (retAddr == 0U) {
@@ -331,6 +335,8 @@ static void helixRecordPauseInfoLocked(const HelixStwRecord *rec)
 
     atomic_store_explicit(&slot->seq, s + 2U, memory_order_release);
     atomic_store_explicit(&helixPauseRingCount, nextSeq, memory_order_release);
+    HelixTrace_RecordHeapCounters(committedBytes - freeBytes, freeBytes,
+                                  committedBytes, pinnedRegions);
 }
 
 size_t HelixSynchronizer_GetPauseInfoCount(void) {
@@ -1418,6 +1424,7 @@ static void afterForkChild(void) {
     helix_mutex_init(&synchronizerLock);
     helixStwStatsAfterForkChild();
     HelixTrace_AfterForkChild();
+    HelixAllocProfile_AfterForkChild();
 #if !defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && !defined(__linux__) && \
     !defined(__APPLE__)
     pthread_mutex_init(&threadSuspension.lock, NULL);
