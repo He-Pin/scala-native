@@ -119,7 +119,43 @@ class AccessMetadataTest extends CodeGenSpec {
     assertEquals(
       "A reference slot is only accessed as a 32-bit word",
       Nil,
-      tagged.filterNot(_.contains(" i32"))
+      tagged.filterNot(l =>
+        l.contains(" i32") ||
+          tbaaType(attached(l, "tbaa").get, nodes) == "helix flags i8"
+      )
     )
+  }
+
+  /** Only the collector writes its flags, while every thread is stopped: a
+   *  store to a field or an array leaves them as they are.
+   */
+  @Test def tagsTheFlagsOfTheCollector(): Unit = {
+    val source = Map(
+      "Main.scala" ->
+        """|class Node { var next: Node = null; var on: Boolean = false }
+           |object Main {
+           |  @noinline def touch(node: Node, flags: Array[Boolean]): Node = {
+           |    node.on = flags(0)
+           |    node.next = node.next.next
+           |    node.next
+           |  }
+           |  def main(args: Array[String]): Unit =
+           |    println(touch(new Node, new Array[Boolean](2)))
+           |}""".stripMargin
+    )
+    val (body, nodes) =
+      touch(source, _.withMultithreading(true).withGC(GC.helix))
+    val (flags, others) = body
+      .filter(_.contains("!tbaa"))
+      .partition(l => tbaaType(attached(l, "tbaa").get, nodes) == "helix flags i8")
+    assertTrue("no flag is read", flags.nonEmpty)
+    flags.foreach(l => assertTrue(l, l.contains("= load ") && !l.contains("store")))
+    // The fields and elements that are bytes have types of their own
+    val bytes = others
+      .filter(l => l.contains(" i8, ") || l.contains("store i8"))
+      .flatMap(attached(_, "tbaa"))
+      .map(tbaaType(_, nodes))
+      .toSet
+    assertEquals(Set("field i8", "element i8"), bytes)
   }
 }

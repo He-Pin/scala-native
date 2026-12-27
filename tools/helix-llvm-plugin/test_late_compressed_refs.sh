@@ -424,6 +424,80 @@ entry:
 }
 EOF_T
 
+# 19. A decode and the slow path of the read barrier leave the heap alone, as
+# their attributes say: a field is not read again after them, but it is after
+# a safepoint, and the decode stays on its side of it.
+mk field_reuse << 'EOF_T'
+declare ptr addrspace(1) @load_barrier(ptr addrspace(1), ptr) #3
+declare void @sink64(i64)
+define i64 @t(ptr addrspace(1) %o, i32 %e) gc "statepoint-example" {
+entry:
+  %f = getelementptr i8, ptr addrspace(1) %o, i64 8
+  %n1 = load i64, ptr addrspace(1) %f, align 8
+  %p = call ptr addrspace(1) @helix_late_decode(i32 %e)
+  %slot = addrspacecast ptr addrspace(1) %o to ptr
+  %q = call ptr addrspace(1) @load_barrier(ptr addrspace(1) %p, ptr %slot)
+  %n2 = load i64, ptr addrspace(1) %f, align 8
+  %s1 = add i64 %n1, %n2
+  call void @safepoint()
+  %n3 = load i64, ptr addrspace(1) %f, align 8
+  %x = load i64, ptr addrspace(1) %q, align 8
+  %s2 = add i64 %n3, %x
+  %s3 = add i64 %s1, %s2
+  ret i64 %s3
+}
+attributes #3 = { nounwind willreturn memory(inaccessiblemem: readwrite) "gc-leaf-function" }
+EOF_T
+
+# 20. `if (c) o.f = v; val r = getter(n); if (o.f == null) ...`: the getter only
+# reads memory, so LLVM forwards the merged encode to the load after it. The
+# null test may read the merged value there.
+mk merged_null_test << 'EOF_T'
+declare ptr addrspace(1) @alloc()
+define ptr addrspace(1) @getter(ptr addrspace(1) %n) noinline gc "statepoint-example" {
+entry:
+  %s = getelementptr i8, ptr addrspace(1) %n, i64 8
+  %slot = addrspacecast ptr addrspace(1) %s to ptr
+  %e = load atomic i32, ptr %slot unordered, align 4
+  %p = call ptr addrspace(1) @helix_late_decode(i32 %e)
+  ret ptr addrspace(1) %p
+}
+define ptr addrspace(1) @t(i1 %c, ptr addrspace(1) %v, ptr addrspace(1) %n) gc "statepoint-example" {
+entry:
+  %o = call ptr addrspace(1) @alloc()
+  %s = getelementptr i8, ptr addrspace(1) %o, i64 8
+  %slot = addrspacecast ptr addrspace(1) %s to ptr
+  br i1 %c, label %then, label %join
+then:
+  %e = call i32 @helix_late_encode(ptr addrspace(1) %v)
+  store atomic i32 %e, ptr %slot unordered, align 4
+  br label %join
+join:
+  %k = call ptr addrspace(1) @getter(ptr addrspace(1) %n)
+  %x = load atomic i32, ptr %slot unordered, align 4
+  %z = icmp eq i32 %x, 0
+  %r = select i1 %z, ptr addrspace(1) null, ptr addrspace(1) %k
+  ret ptr addrspace(1) %r
+}
+EOF_T
+
+# 20b. The null test of a merged encode sunk below a safepoint.
+mk merged_null_test_sunk << 'EOF_T'
+define i32 @t(ptr addrspace(1) %v, i1 %c) gc "statepoint-example" {
+entry:
+  br i1 %c, label %a, label %m
+a:
+  %e1 = call i32 @helix_late_encode(ptr addrspace(1) %v)
+  br label %m
+m:
+  %e = phi i32 [ %e1, %a ], [ 0, %entry ]
+  call void @safepoint()
+  %z = icmp eq i32 %e, 0
+  %r = zext i1 %z to i32
+  ret i32 %r
+}
+EOF_T
+
 cat > "$WORK_DIR/check.py" << 'EOF_PY'
 import re, sys
 name, path = sys.argv[1], sys.argv[2]
@@ -450,7 +524,8 @@ if name == 'no_gc':
 # is not a compressed value (derived from the load / the encode arithmetic).
 sp = [i for i, l in enumerate(lines) if '@llvm.experimental.gc.statepoint' in l]
 if not sp: fail("no statepoint emitted")
-if 'gc.relocate' not in body and name != 'encode_phi_invoke':
+if 'gc.relocate' not in body and name != 'encode_phi_invoke' and \
+        not name.startswith('merged_null_test'):
     fail("no gc.relocate emitted")
 
 # SSA definitions of @t by name, and the references an encode is computed
@@ -574,6 +649,18 @@ elif name == 'late_cse':
         fail("expected one encode on each side of the safepoint")
     if encode_origins() != [{'%v'}, {'reloc:%v'}]:
         fail(f"encodes read the wrong pointers: {encode_origins()}")
+elif name.startswith('merged_null_test'):
+    if not re.search(r'icmp (eq|ne) i32 ', body): fail("null test gone")
+elif name == 'field_reuse':
+    before, after = body.split('gc.statepoint')[0], body.split('gc.statepoint')[1]
+    if 'inttoptr' not in before or 'inttoptr' in after:
+        fail("decode not on its side of the safepoint")
+    if '@load_barrier' not in before: fail("read barrier moved or dropped")
+    # The field, and the heap base of the decode.
+    if len(re.findall(r'= load i64', before)) != 2:
+        fail("the field is read again after a decode or a read barrier")
+    if len(re.findall(r'= load i64', after)) != 2:
+        fail("the field is not read again after the safepoint")
 elif name == 'late_cse_pin':
     if '__helix_late_cse_reader' in text: fail("helper declaration left behind")
     if not re.search(r'gc\.statepoint.*"gc-live"\(ptr addrspace\(1\)', body):
@@ -592,14 +679,30 @@ run_case() {
   fi
 }
 
-for level in O0 O2; do
+run_all() {
+  level="$1"
   for name in decode_sunk encode_hoisted round_trip decode_phi encode_phi_invoke \
       encode_phi_invoke_single ptr_phi_landingpad encode_phi_landingpad \
       encode_phi_landingpad_again encode_phi_landingpad_shared encode_phi_landingpad_two encode_phi_switch \
-      loop late_cse late_cse_pin no_gc; do
+      loop late_cse late_cse_pin merged_null_test merged_null_test_sunk \
+      no_gc; do
     run_case "$name" "$level"
   done
+}
+
+run_all O0
+run_all O2
+
+# The same with the memory effects that the backend declares in bitcode.
+for ll in "$WORK_DIR"/*.ll; do
+  case "$ll" in *.out.ll) continue ;; esac
+  sed 's/^\(attributes #[12] = { noinline nounwind willreturn\) /\1 memory(inaccessiblemem: read) /' \
+    "$ll" > "$ll.tmp"
+  mv "$ll.tmp" "$ll"
 done
+grep -q 'memory(inaccessiblemem: read) "helix-late-decode"' "$WORK_DIR/loop.ll"
+run_all O2
+run_case field_reuse O2
 
 # The unrepairable cases must be a hard error with the pass's own message,
 # neither silently accepted nor a crash somewhere else.

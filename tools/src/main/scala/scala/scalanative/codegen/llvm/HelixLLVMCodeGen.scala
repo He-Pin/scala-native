@@ -157,11 +157,15 @@ private[llvm] final class HelixLLVMCodeGen(
       mn == "scalanative_GC_helix_pin" ||
       mn == "scalanative_GC_helix_register_raw_ptr_owner"
 
-  private def isLvbSlowPathSymbol(mn: String): Boolean =
+  /** The read barrier of a loaded reference, called as `(ref, slot)`. */
+  def isLoadBarrierSymbol(mn: String): Boolean =
     mn == "scalanative_GC_helix_load_barrier" ||
       mn == "scalanative_GC_helix_load_barrier_fast" ||
       mn == "scalanative_GC_helix_load_barrier_wide" ||
-      mn == "scalanative_GC_helix_load_barrier_wide_fast" ||
+      mn == "scalanative_GC_helix_load_barrier_wide_fast"
+
+  private def isLvbSlowPathSymbol(mn: String): Boolean =
+    isLoadBarrierSymbol(mn) ||
       mn == "scalanative_GC_helix_weak_ref_get" ||
       mn == "scalanative_GC_helix_weak_ref_refers_to"
 
@@ -310,6 +314,14 @@ private[llvm] final class HelixLLVMCodeGen(
       case _ => ()
     }
   }
+
+  /** Whether `ptr` is a flag of the collector: it only changes at safepoints. */
+  def isFlagPointer(ptr: nir.Val): Boolean = useBarriers && (ptr match {
+    case nir.Val.Local(id, _) =>
+      flagPtrIds.get(id.id) != ir.LongIntMap.Absent
+    case nir.Val.Global(g, _) => g == Lower.GCHelixStateName
+    case _                    => false
+  })
 
   def attachInvariantLoad(fb: ir.FunctionBuilder, ptr: nir.Val): Unit = {
     if (!useBarriers) return

@@ -7,7 +7,7 @@ import scala.annotation.tailrec
 
 import scala.collection.mutable
 
-import scala.scalanative.build.{BuildTarget, Sanitizer}
+import scala.scalanative.build.{BuildTarget, LTO, Sanitizer}
 import scala.scalanative.codegen.llvm.compat.os.OsCompat
 import scala.scalanative.codegen.{
   ClassReference, GlobalSections, Lower, Metadata => CodeGenMetadata
@@ -19,7 +19,8 @@ import scala.scalanative.util.{unreachable, unsupported}
 import scala.scalanative.{linker, nir}
 
 private[codegen] object AbstractCodeGen {
-  private val TbaaKindNames = Array("field ", "element ", "array length ")
+  private val TbaaKindNames =
+    Array("field ", "element ", "array length ", "helix flags ")
 
   @volatile private[llvm] var helixPureLeafCallees: Set[nir.Global.Member] = Set.empty
   @volatile private[llvm] var helixThrowOnlyLeafCallees: Set[nir.Global.Member] = Set.empty
@@ -1618,6 +1619,15 @@ private[codegen] abstract class AbstractCodeGen(
       add(ir.AttributeKind.NoUnwind)
       add(ir.AttributeKind.WillReturn)
     }
+    // `memory(inaccessiblemem: readwrite)`: the slow path of the read barrier
+    // may copy the object, which is then only reached through the result, and
+    // heals the slot, whose reference stays the same one. It never stops at a
+    // safepoint, so the flags stay as they are.
+    if (isDecl && helix.isLoadBarrierSymbol(mn) && !meta.config.emitTextualIR) {
+      add(ir.AttributeKind.InaccessibleMemOnly)
+      add(ir.AttributeKind.NoUnwind)
+      add(ir.AttributeKind.WillReturn)
+    }
     attrs.opt match {
       case nir.Attr.NoOpt =>
         add(ir.AttributeKind.OptimizeNone)
@@ -1687,6 +1697,15 @@ private[codegen] abstract class AbstractCodeGen(
       // the plugin knows the helper by the string attribute
       add(ir.AttributeKind.NoUnwind)
       add(ir.AttributeKind.WillReturn)
+      // `memory(inaccessiblemem: read)`: the call must not cross a safepoint,
+      // which writes that memory, but leaves the heap alone. Without it LLVM
+      // reads every field and flag again after each compressed reference.
+      // Not under LTO: once LLVM owns the helper it compares the attribute
+      // with the body, which reads the heap base, and is left with none.
+      if (!meta.config.emitTextualIR && meta.config.lto == LTO.none) {
+        add(ir.AttributeKind.ReadOnly)
+        add(ir.AttributeKind.InaccessibleMemOnly)
+      }
       fn += ir.Attribute.Str(helper.pluginAttr, "")
     }
     moduleBuilder.attributes.list(
@@ -1752,6 +1771,10 @@ private[codegen] abstract class AbstractCodeGen(
    * through its declared type, so accesses of a different kind, or of another
    * LLVM type, cannot alias it. Raw accesses get no tag: LLVM assumes
    * that they alias anything, as do the stores of the allocator.
+   *
+   * The flags of the Helix collector have a type of their own. Only the
+   * collector writes them, while every thread is stopped at a safepoint, so a
+   * store to a field or an array does not force a barrier to read them again.
    */
   private var tbaaRoot = ir.MetadataRef.None
   // By (kind, LLVM type)
@@ -1770,6 +1793,10 @@ private[codegen] abstract class AbstractCodeGen(
     val llty =
       if (nir.Type.isPtrType(ty)) types.ptr
       else llvmType(ty)
+    attachTbaa(kind, llty)
+  }
+
+  private def attachTbaa(kind: Int, llty: ir.TypeId): Unit = {
     val key = (kind.toLong << 32) | (llty.raw & 0xffffffffL)
     val known = tbaaTags.get(key)
     val tag =
@@ -2943,7 +2970,8 @@ private[codegen] abstract class AbstractCodeGen(
           align = align,
           ordering = atomicOrdering
         )
-        accessNodes(ty, access)
+        if (helix.isFlagPointer(ptr)) attachTbaa(kind = 3, types.i8)
+        else accessNodes(ty, access)
         if (access == nir.MemoryAccess.ArrayLength) arrayLengthRangeNode()
         if (!isAtomic) {
           ty match {

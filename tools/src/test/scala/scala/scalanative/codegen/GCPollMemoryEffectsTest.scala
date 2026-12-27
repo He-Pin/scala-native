@@ -92,8 +92,76 @@ class GCPollMemoryEffectsTest extends CodeGenSpec {
     attrs.foreach(a => assertEquals("", a))
   }
 
+  /** The read barrier and the late helpers of compressed references do not
+   *  touch the heap as far as the optimizer can tell, but stay on their side
+   *  of a safepoint.
+   */
+  @Test def helixBarrierAndLateHelpersTouchOnlyInaccessibleMemory(): Unit = {
+    Assume.assumeTrue("clang not found", clang.isDefined)
+    val refSources = Map(
+      "Main.scala" ->
+        """|final class Node(var next: Node)
+           |object Main {
+           |  @noinline def skip(n: Node): Node = n.next.next
+           |  def main(args: Array[String]): Unit =
+           |    println(skip(new Node(new Node(null))))
+           |}""".stripMargin
+    )
+    codegen(
+      entry = "Main",
+      sources = refSources,
+      setupConfig = _.withGC(scala.scalanative.build.GC.helix)
+        .withMultithreading(true)
+        .withEmitTextualIR(false)
+    ) {
+      case (_, _, outfiles) =>
+        val modules =
+          outfiles.filter(_.toString.endsWith(".bc")).map(disassemble)
+        def attributesOf(p: String => Boolean): Seq[String] =
+          modules.flatMap { module =>
+            val lines = module.linesIterator.toVector
+            lines.filter(p).map { fn =>
+              val id = """#\d+""".r
+                .findFirstIn(fn.substring(fn.lastIndexOf(')') + 1))
+                .getOrElse(throw new AssertionError(fn))
+              lines.find(_.startsWith(s"attributes $id =")).get
+            }
+          }
+        val barriers = attributesOf(l =>
+          l.startsWith("declare") &&
+            l.contains("@scalanative_GC_helix_load_barrier(")
+        )
+        assertTrue("no read barrier found", barriers.nonEmpty)
+        for (a <- barriers) {
+          // LLVM 16+ shows it as `memory(...)`
+          assertTrue(
+            a,
+            a.contains("memory(inaccessiblemem: readwrite)") ||
+              a.contains("inaccessiblememonly")
+          )
+          assertTrue(a, a.contains("nounwind") && a.contains("willreturn"))
+        }
+        // Only with GC_HELIX_POST_OPT_SP=1 in the environment
+        val helpers = attributesOf(l =>
+          l.startsWith("define") && l.contains("@scalanative_GC_helix_late_")
+        )
+        if (sys.env.get("GC_HELIX_POST_OPT_SP").contains("1"))
+          assertTrue("no late helper found", helpers.nonEmpty)
+        for (a <- helpers)
+          assertTrue(
+            a,
+            a.contains("memory(inaccessiblemem: read)") ||
+              (a.contains("inaccessiblememonly") && a.contains("readonly"))
+          )
+    }
+  }
+
   @Test def helixCompressedPinRefRegEmitsOpaqueAsmWithoutDecl(): Unit = {
     Assume.assumeTrue("clang not found", clang.isDefined)
+    Assume.assumeFalse(
+      "the late helpers of precise stacks need no pins",
+      sys.env.get("GC_HELIX_POST_OPT_SP").contains("1")
+    )
     val refSources = Map(
       "Main.scala" ->
         """|final class Box(var v: AnyRef)

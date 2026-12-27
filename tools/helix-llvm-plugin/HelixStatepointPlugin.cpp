@@ -1323,14 +1323,26 @@ struct LateRefContext {
   }
 };
 
+// Whether a use of a compressed value reads the same before and after a
+// safepoint: null and static objects, all the constants there are, never move,
+// and no other object ever becomes one of them.
+static bool isCompareWithConstant(const Instruction *I) {
+  const auto *Cmp = dyn_cast<ICmpInst>(I);
+  return Cmp && Cmp->isEquality() &&
+         (isa<Constant>(Cmp->getOperand(0)) ||
+          isa<Constant>(Cmp->getOperand(1)));
+}
+
 // Fails if a value derived from an encode through PHI/select/cast nodes reaches
-// one of its users across a safepoint.
+// one of its users across a safepoint. A null test may: LLVM merges encodes and
+// forwards them to a load after a call that only reads memory, which this pass
+// still takes for a safepoint, or sinks the test below any call.
 static void verifyEncodedForward(LateRefContext &Ctx, Instruction *V,
                                  SmallPtrSetImpl<Instruction *> &Visited) {
   if (!Visited.insert(V).second) return;
   for (Use &U : V->uses()) {
     auto *UI = dyn_cast<Instruction>(U.getUser());
-    if (!UI) continue;
+    if (!UI || isCompareWithConstant(UI)) continue;
     bool IsPhiUse = isa<PHINode>(UI);
     Instruction *UsePt =
         IsPhiUse ? cast<PHINode>(UI)->getIncomingBlock(U)->getTerminator() : UI;
