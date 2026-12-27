@@ -1187,22 +1187,46 @@ NOINLINE void scalanative_GC_helix_clone_barrier(void *dst, void *src,
         }
     } else {
         if (evacActive != 0) {
-            int32_t *offsets = rtti->refFieldOffsets;
-            for (int i = 0; offsets[i] != LAST_FIELD_OFFSET; i++) {
-                int32_t rawOff = offsets[i];
-                bool isWide = (rawOff & HELIX_REF_OFFSET_WIDE_BIT) != 0;
-                size_t byteOff = (size_t)(rawOff & ~HELIX_REF_OFFSET_WIDE_BIT);
-                void *field = (void *)((uint8_t *)obj + byteOff);
-                void *val =
-                    (void *)HelixSlot_Load(field, isWide, memory_order_relaxed);
-                if (val != NULL && HelixHeap_ContainsPtr(heap, val)) {
-                    void *resolved =
-                        isWide
-                            ? scalanative_GC_helix_load_barrier_wide(val, field)
-                            : scalanative_GC_helix_load_barrier(val, field);
-                    if (resolved != val) {
-                        HelixSlot_Store(field, isWide, (uintptr_t)resolved,
-                                        memory_order_relaxed);
+            int32_t flags = rtti->rt.flags;
+            if (LIKELY(HelixRtti_HasInlineRefMap(flags))) {
+                uint32_t mask = HelixRtti_InlineRefSlotMask(flags);
+                uintptr_t base = (uintptr_t)obj + sizeof(ObjectHeader);
+                while (mask != 0U) {
+                    unsigned k = HelixSwar_Ctz32(mask);
+                    mask &= mask - 1U;
+                    void *field =
+                        (void *)(base + (size_t)k * sizeof(HelixRef_t));
+                    void *val = (void *)HelixSlot_Load(field, false,
+                                                       memory_order_relaxed);
+                    if (val != NULL && HelixHeap_ContainsPtr(heap, val)) {
+                        void *resolved =
+                            scalanative_GC_helix_load_barrier(val, field);
+                        if (resolved != val) {
+                            HelixSlot_Store(field, false, (uintptr_t)resolved,
+                                            memory_order_relaxed);
+                        }
+                    }
+                }
+            } else {
+                int32_t *offsets = rtti->refFieldOffsets;
+                for (int i = 0; offsets[i] != LAST_FIELD_OFFSET; i++) {
+                    int32_t rawOff = offsets[i];
+                    bool isWide = (rawOff & HELIX_REF_OFFSET_WIDE_BIT) != 0;
+                    size_t byteOff =
+                        (size_t)(rawOff & ~HELIX_REF_OFFSET_WIDE_BIT);
+                    void *field = (void *)((uint8_t *)obj + byteOff);
+                    void *val = (void *)HelixSlot_Load(field, isWide,
+                                                       memory_order_relaxed);
+                    if (val != NULL && HelixHeap_ContainsPtr(heap, val)) {
+                        void *resolved =
+                            isWide
+                                ? scalanative_GC_helix_load_barrier_wide(val,
+                                                                         field)
+                                : scalanative_GC_helix_load_barrier(val, field);
+                        if (resolved != val) {
+                            HelixSlot_Store(field, isWide, (uintptr_t)resolved,
+                                            memory_order_relaxed);
+                        }
                     }
                 }
             }

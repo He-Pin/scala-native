@@ -187,6 +187,13 @@ private[scalanative] object RuntimeTypeInformation {
     // Non-array classes only, bit 9: class carries conservative raw-pointer
     // fields in refFieldOffsets section 2 (e.g. boxed unsafe.Ptr)
     final val HasConservativeFields = 1 << 9
+    // Non-array, non-interface classes only, bit 10 + bits 11-15:
+    // register-inline 5-slot strong-reference bitmap (keep in sync with
+    // objectHeader.h).
+    final val HasInlineRefMap = 1 << 10
+    final val InlineRefSlotShift = 11
+    final val InlineRefSlotCount = 5
+    final val InlineRefSlotMask = 0x1f << InlineRefSlotShift
     // Traits only, bits 8-31: low 24 bits of the itable key, enough for
     // java.lang.Class to start lookups in itables up to 2^24 slots
     final val TraitKeyShift = 8
@@ -221,11 +228,13 @@ private[scalanative] object RuntimeTypeInformation {
       case trt: Trait =>
         IsInterface | (meta.traitKey(trt) & TraitKeyMask) << TraitKeyShift
       case cls: Class =>
+        import meta.platform
         def flag(cond: Boolean, bits: Int) = if (cond) bits else 0
         // Subclasses of runtime.Array, a direct subclass of Object. It is
         // abstract and has no element type, so it is not an array itself.
         val isArray = cls.name != nir.Rt.GenericArray.name &&
           meta.isAt(cls, 1, nir.Rt.GenericArray.name)
+        val isPrimitive = nir.Rt.PrimitiveTypes.contains(cls.name)
         val arrayFlags =
           if (!isArray) 0
           else
@@ -240,17 +249,53 @@ private[scalanative] object RuntimeTypeInformation {
           case Some(FieldLayout.PhantomReference) => PhantomReferenceKind
           case _                                  => 0
         }
-        flag(nir.Rt.PrimitiveTypes.contains(cls.name), IsPrimitive) |
+        val fieldLayout = if (!isArray) meta.layout(cls) else null
+        val hasConservative =
+          fieldLayout != null && fieldLayout.hasConservativeFields
+        val inlineRefFlags =
+          if (isArray || isPrimitive || cls.name == nir.Rt.GenericArray.name) 0
+          else {
+            val rawStrong = fieldLayout.strongRefFieldOffsets
+            // Exclude conservative raw-pointer classes and compressed-mode
+            // wide-ref classes with non-empty strong refs (String, Class,
+            // stack-allocated lambdas whose ref offsets carry WideRefOffsetBit).
+            val canInline =
+              !hasConservative &&
+                (!meta.usesCompressedRefs || fieldLayout.usesCompressedRefs || rawStrong.isEmpty)
+            if (!canInline) 0
+            else {
+              val headerBytes =
+                MemoryLayout.sizeOf(meta.layouts.ObjectHeader.layout).toInt
+              val slotBytes =
+                if (meta.usesCompressedRefs) 4
+                else platform.sizeOfPtr.toInt
+              var mask = 0
+              var fits = true
+              val it = rawStrong.iterator
+              while (it.hasNext && fits) {
+                val off = it.next()
+                val rel = off - headerBytes
+                if (rel < 0 || (rel % slotBytes) != 0) {
+                  fits = false
+                } else {
+                  val slot = rel / slotBytes
+                  if (slot >= InlineRefSlotCount) fits = false
+                  else mask |= (1 << slot)
+                }
+              }
+              if (fits) HasInlineRefMap | (mask << InlineRefSlotShift)
+              else 0
+            }
+          }
+        flag(isPrimitive, IsPrimitive) |
           arrayFlags |
           referenceKind |
           flag(
             cls.name == SuspendedStacks,
             HasObjectTracer | SingleHandleTracer
           ) |
-          flag(
-            !isArray && meta.layout(cls).hasConservativeFields,
-            HasConservativeFields
-          ) |
+          flag(hasConservative, HasConservativeFields) |
+          inlineRefFlags |
           StableHash.classKey(cls) << ClassKeyShift
     }
   }

@@ -782,16 +782,16 @@ static INLINE bool oldMarkVisitObjectPrecise(
         return arrayScan == RTTI_ARRAY_SCAN_CONSERVATIVE;
     }
 
-    int32_t *offsets = rtti->refFieldOffsets;
+    int32_t flags = rtti->rt.flags;
     bool hasRawPtrSection = false;
-    if (LIKELY(offsets != NULL)) {
-        int i = 0;
-        for (; offsets[i] != LAST_FIELD_OFFSET; i++) {
-            int32_t rawOff = offsets[i];
-            bool isWide = (rawOff & HELIX_REF_OFFSET_WIDE_BIT) != 0;
-            size_t byteOff = (size_t)(rawOff & ~HELIX_REF_OFFSET_WIDE_BIT);
-            void *slot = (void *)((uintptr_t)obj + byteOff);
-            uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_acquire);
+    if (LIKELY(HelixRtti_HasInlineRefMap(flags))) {
+        uint32_t mask = HelixRtti_InlineRefSlotMask(flags);
+        uintptr_t base = (uintptr_t)obj + sizeof(ObjectHeader);
+        while (mask != 0U) {
+            unsigned k = HelixSwar_Ctz32(mask);
+            mask &= mask - 1U;
+            void *slot = (void *)(base + (size_t)k * sizeof(HelixRef_t));
+            uintptr_t val = HelixSlot_Load(slot, false, memory_order_acquire);
             if (val != 0) {
                 if (edgeBuf != NULL) {
                     helixOldMarkEdgeBufPush(heap, edgeBuf, slot, val, stack,
@@ -805,7 +805,32 @@ static INLINE bool oldMarkVisitObjectPrecise(
                 }
             }
         }
-        hasRawPtrSection = UNLIKELY(offsets[i + 1] != LAST_FIELD_OFFSET);
+    } else {
+        int32_t *offsets = rtti->refFieldOffsets;
+        if (LIKELY(offsets != NULL)) {
+            int i = 0;
+            for (; offsets[i] != LAST_FIELD_OFFSET; i++) {
+                int32_t rawOff = offsets[i];
+                bool isWide = (rawOff & HELIX_REF_OFFSET_WIDE_BIT) != 0;
+                size_t byteOff = (size_t)(rawOff & ~HELIX_REF_OFFSET_WIDE_BIT);
+                void *slot = (void *)((uintptr_t)obj + byteOff);
+                uintptr_t val =
+                    HelixSlot_Load(slot, isWide, memory_order_acquire);
+                if (val != 0) {
+                    if (edgeBuf != NULL) {
+                        helixOldMarkEdgeBufPush(
+                            heap, edgeBuf, slot, val, stack, youngStack,
+                            weakStack, localSpans, liveCache, crdtCache,
+                            recordCRDT, srcRegion);
+                    } else {
+                        oldMarkProcessRef(heap, slot, val, stack, youngStack,
+                                          weakStack, localSpans, liveCache,
+                                          crdtCache, recordCRDT, srcRegion);
+                    }
+                }
+            }
+            hasRawPtrSection = UNLIKELY(offsets[i + 1] != LAST_FIELD_OFFSET);
+        }
     }
 
     int32_t refKind = Rtti_ReferenceKind(rtti);

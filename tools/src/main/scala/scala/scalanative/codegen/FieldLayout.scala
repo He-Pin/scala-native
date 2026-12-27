@@ -66,12 +66,16 @@ private[codegen] class FieldLayout(cls: Class)(implicit meta: Metadata) {
   val hasConservativeFields: Boolean =
     cls.name == nir.Rt.BoxedPtr.name && layout.rawPointerFieldsOffsets.nonEmpty
 
+  private[codegen] val strongRefFieldOffsets: Seq[Int] = {
+    val referent = referentOffset
+    layout.referenceFieldsOffsets.filterNot(referent.contains)
+  }
+
   val referenceOffsetsValue = {
     val conservative =
       if (hasConservativeFields) layout.rawPointerFieldsOffsets
       else Nil
-    val referent = referentOffset
-    val rawStrong = layout.referenceFieldsOffsets.filterNot(referent.contains)
+    val rawStrong = strongRefFieldOffsets
     val strong =
       if (meta.usesCompressedRefs && !usesCompressedRefs)
         rawStrong.map(_ | CompressedReferences.WideRefOffsetBit)

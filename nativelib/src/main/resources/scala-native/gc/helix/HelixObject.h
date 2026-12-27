@@ -13,6 +13,13 @@
 _Static_assert(sizeof(ObjectHeader) == sizeof(uintptr_t),
                "Compact ObjectHeader must fit in a single pointer-sized word");
 #endif
+_Static_assert(offsetof(Object, fields) == sizeof(ObjectHeader),
+               "Object.fields must immediately follow ObjectHeader");
+_Static_assert(
+    (((uint32_t)RTTI_FLAG_HAS_INLINE_REF_MAP |
+      (uint32_t)RTTI_INLINE_REF_SLOT_MASK) &
+     0xFFFF03FFU) == 0U,
+    "Inline RTTI ref-slot bitmap must stay strictly within bits 10..15");
 _Static_assert(
     HELIX_FORWARDING_TAG == (uintptr_t)0x3U,
     "Forwarding tag 0b11 must stay distinct from LockWord tags 00/01/10");
@@ -224,6 +231,21 @@ static inline bool HelixObject_IsPointerFreeArray(const Rtti *rtti) {
            RTTI_FLAG_IS_ARRAY;
 }
 
+// True iff `flags` encodes a valid register-inline 5-slot strong-reference
+// bitmap (non-interface, non-array, non-conservative class with bit 10 set).
+static inline bool HelixRtti_HasInlineRefMap(int32_t flags) {
+    const int32_t guardMask = RTTI_FLAG_IS_INTERFACE | RTTI_FLAG_IS_ARRAY |
+                              RTTI_FLAG_HAS_CONSERVATIVE_FIELDS |
+                              RTTI_FLAG_HAS_INLINE_REF_MAP;
+    return (flags & guardMask) == RTTI_FLAG_HAS_INLINE_REF_MAP;
+}
+
+// Extract the 5-bit strong-reference slot mask from `flags` (bit k -> byte
+// offset `sizeof(ObjectHeader) + k * sizeof(HelixRef_t)` for k in [0..4]).
+static inline uint32_t HelixRtti_InlineRefSlotMask(int32_t flags) {
+    return ((uint32_t)flags >> RTTI_INLINE_REF_SLOT_SHIFT) & 0x1FU;
+}
+
 // True iff `rtti` holds zero managed references, zero conservative raw pointer
 // fields, zero Weak/Soft/Phantom referent, and zero ObjectTracer hook. Covers
 // both primitive arrays and pure-value classes (boxed primitives, UUID,
@@ -237,6 +259,9 @@ static inline bool HelixObject_IsPointerFree(const Rtti *rtti) {
                   RTTI_FLAG_HAS_CONSERVATIVE_FIELDS)) != 0) {
         return false;
     }
+    if (LIKELY(HelixRtti_HasInlineRefMap(flags))) {
+        return HelixRtti_InlineRefSlotMask(flags) == 0U;
+    }
     const int32_t *offsets = rtti->refFieldOffsets;
     return offsets != NULL && offsets[0] == LAST_FIELD_OFFSET &&
            offsets[1] == LAST_FIELD_OFFSET;
@@ -245,9 +270,10 @@ static inline bool HelixObject_IsPointerFree(const Rtti *rtti) {
 // True iff `rtti` is a non-array class carrying conservative raw-pointer fields
 // in `refFieldOffsets` second section (e.g. boxed
 // `scala.scalanative.unsafe.Ptr` holding interior pointers into managed
-// arrays/objects). Fast path checks the compile-time
-// `RTTI_FLAG_HAS_CONSERVATIVE_FIELDS` bit; fallback inspects `refFieldOffsets`
-// section 2 so hand-constructed C test RTTIs also work.
+// arrays/objects). Fast path checks compile-time
+// `RTTI_FLAG_HAS_CONSERVATIVE_FIELDS` and `RTTI_FLAG_HAS_INLINE_REF_MAP`;
+// fallback inspects `refFieldOffsets` section 2 so hand-constructed C test
+// RTTIs also work.
 static inline bool HelixObject_HasRawPtrFields(const Rtti *rtti) {
     int32_t flags = rtti->rt.flags;
     if ((flags & (RTTI_FLAG_IS_ARRAY | RTTI_FLAG_IS_INTERFACE)) != 0) {
@@ -255,6 +281,9 @@ static inline bool HelixObject_HasRawPtrFields(const Rtti *rtti) {
     }
     if (UNLIKELY((flags & RTTI_FLAG_HAS_CONSERVATIVE_FIELDS) != 0)) {
         return true;
+    }
+    if (LIKELY(HelixRtti_HasInlineRefMap(flags))) {
+        return false;
     }
     const int32_t *offsets = rtti->refFieldOffsets;
     if (offsets == NULL) {
