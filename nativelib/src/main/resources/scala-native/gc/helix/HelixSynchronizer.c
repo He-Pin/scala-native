@@ -837,10 +837,13 @@ static void diagnoseStuckThreads(MutatorThread *self, int activeCount) {
     }
 }
 
-static void suspendThreads(uint64_t *outMachResetNs, uint64_t *outArmNs);
+static void publishStopFlags(void);
+#ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
+static void armYieldPointTrap(uint64_t *outMachResetNs, uint64_t *outArmNs);
+#endif
 #if !(defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && defined(__linux__))
-static void resumeThreads(uint64_t *outDisarmNs, uint64_t *outWakeNs,
-                          uint32_t *outWokeCount);
+static void resumeThreads(bool disarmTrap, uint64_t *outDisarmNs,
+                          uint64_t *outWakeNs, uint32_t *outWokeCount);
 #endif
 static void waitForResumption(MutatorThread *selfThread);
 
@@ -1292,7 +1295,9 @@ static void resumeOneThread(MutatorThread *thread) {
 }
 #endif
 
-static void suspendThreads(uint64_t *outMachResetNs, uint64_t *outArmNs) {
+static bool helixCurTrapArmed = false;
+
+static void publishStopFlags(void) {
     atomic_store_explicit(&HelixSynchronizer_ttspActive, true,
                           memory_order_seq_cst);
     // Publish `HELIX_SP_ACTION_STOP` BEFORE `stopThreads = true` (and clear
@@ -1301,7 +1306,10 @@ static void suspendThreads(uint64_t *outMachResetNs, uint64_t *outArmNs) {
     // `stopThreads == true` is guaranteed to see non-zero `safepointAction`.
     HelixSynchronizer_SetActionBit(HELIX_SP_ACTION_STOP);
     atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
-                          memory_order_release);
+                          memory_order_seq_cst);
+}
+
+static void armYieldPointTrap(uint64_t *outMachResetNs, uint64_t *outArmNs) {
     uint64_t t0 = outMachResetNs != NULL ? Time_current_nanos() : 0ULL;
 #ifdef __APPLE__
     unblockTrapSignals();
@@ -1316,10 +1324,12 @@ static void suspendThreads(uint64_t *outMachResetNs, uint64_t *outArmNs) {
 }
 
 #if !defined(__linux__)
-static void resumeThreads(uint64_t *outDisarmNs, uint64_t *outWakeNs,
-                          uint32_t *outWokeCount) {
+static void resumeThreads(bool disarmTrap, uint64_t *outDisarmNs,
+                          uint64_t *outWakeNs, uint32_t *outWokeCount) {
     uint64_t t0 = outDisarmNs != NULL ? Time_current_nanos() : 0ULL;
-    YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
+    if (disarmTrap) {
+        YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
+    }
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_release);
     HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_STOP);
@@ -1407,34 +1417,32 @@ static void waitForResumption(MutatorThread *selfThread) {
 #endif
 }
 
-static void suspendThreads(uint64_t *outMachResetNs, uint64_t *outArmNs) {
-    if (outMachResetNs != NULL)
-        *outMachResetNs = 0ULL;
-    if (outArmNs != NULL)
-        *outArmNs = 0ULL;
+static void publishStopFlags(void) {
     atomic_store_explicit(&HelixSynchronizer_ttspActive, true,
                           memory_order_seq_cst);
 #ifdef _WIN32
     ResetEvent(threadSuspensionEvent);
     HelixSynchronizer_SetActionBit(HELIX_SP_ACTION_STOP);
     atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
-                          memory_order_release);
+                          memory_order_seq_cst);
 #elif defined(__linux__) || defined(__APPLE__)
     HelixSynchronizer_SetActionBit(HELIX_SP_ACTION_STOP);
     atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
-                          memory_order_release);
+                          memory_order_seq_cst);
 #else
     pthread_mutex_lock(&threadSuspension.lock);
     HelixSynchronizer_SetActionBit(HELIX_SP_ACTION_STOP);
     atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
-                          memory_order_release);
+                          memory_order_seq_cst);
     pthread_mutex_unlock(&threadSuspension.lock);
 #endif
 }
 
-__attribute__((unused)) static void resumeThreads(uint64_t *outDisarmNs,
+__attribute__((unused)) static void resumeThreads(bool disarmTrap,
+                                                  uint64_t *outDisarmNs,
                                                   uint64_t *outWakeNs,
                                                   uint32_t *outWokeCount) {
+    (void)disarmTrap;
     if (outDisarmNs != NULL) {
         *outDisarmNs = 0ULL;
         *outWakeNs = 0ULL;
@@ -1516,6 +1524,7 @@ static void afterForkChild(void) {
     atomic_store_explicit(&g_helixTtspTarget, 0U, memory_order_relaxed);
     atomic_store_explicit(&g_helixTtspEpoch, 0U, memory_order_relaxed);
 #endif
+    helixCurTrapArmed = false;
     if (scalanative_GC_yieldpoint_trap != NULL)
         YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
 #endif
@@ -1578,15 +1587,26 @@ void HelixSynchronizer_Init(void) {
     }
 #if defined(__linux__)
     bool mbEnabled = false;
+#if HELIX_ADMIT_CAS_IMPLIES_SEQ_CST
+    // On x86/x86_64, Admit's `lock cmpxchg` already supplies a free full
+    // hardware StoreLoad barrier; default to symmetric `seq_cst` (zero
+    // cross-CPU membarrier IPIs) unless explicitly forced via
+    // `GC_HELIX_MEMBARRIER=2`.
+    if (Parse_Env_Or_Default_Long("GC_HELIX_MEMBARRIER", 0L) > 1L) {
+        mbEnabled = helixProbeAndRegisterMembarrierSyscall();
+    }
+#else
     if (Parse_Env_Or_Default_Long("GC_HELIX_MEMBARRIER", 1L) != 0L) {
         mbEnabled = helixProbeAndRegisterMembarrierSyscall();
     }
+#endif
     atomic_store_explicit(&HelixSynchronizer_membarrier.enabled, mbEnabled,
                           memory_order_release);
     GC_LOG_DEBUG("Helix GC: Linux private-expedited membarrier %s",
                  mbEnabled ? "enabled" : "disabled (symmetric seq_cst fence)");
 #endif
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
+    helixCurTrapArmed = false;
     cachedTrapPageSize = getPageSize();
     scalanative_GC_yieldpoint_trap = YieldPointTrap_init();
     if (scalanative_GC_yieldpoint_trap == NULL)
@@ -1615,15 +1635,17 @@ void HelixSynchronizer_Init(void) {
 //   futex/condvar waiter (~3-5 us on >2-core hosts; skipped completely while
 //   TTSP is still active and capped to 32 iters on <=2-vCPU hosts so early
 //   arrivals immediately yield vCPUs to straggler mutators).
-// - HELIX_STW_POLL_SPIN_NS: coordinator TTSP spin before event wait (250 us on
-//   >2-core hosts to avoid XNU timer slop; 5 us on <=2-vCPU containers so the
-//   coordinator promptly vacates CPU cores for straggler mutators).
-// - HELIX_STW_TTSP_WAIT_TIMEOUT_*: event-wait timeout (250 us on <=2-vCPU to
-//   avoid 20 kHz hrtimer wakeup storms; 50 us on >2-core hosts).
+// - HELIX_STW_POLL_SPIN_*: coordinator TTSP spin before event wait (250 us on
+//   >2-core non-Linux hosts to avoid Darwin XNU timer slop; 15 us / 30 us on
+//   >2-core Linux where targeted FUTEX_WAKE wakes in microseconds without
+//   starving CFS-preempted mutators; 5 us / 15 us on <=2-vCPU containers).
+// - HELIX_STW_TTSP_WAIT_TIMEOUT_*: safety-net event-wait timeout.
 #define HELIX_STW_RESUME_SPIN_ITERS 512U
 #define HELIX_STW_RESUME_SPIN_LOW_CORE_ITERS 32U
 #define HELIX_STW_POLL_SPIN_SMALL_NS 5000ULL
 #define HELIX_STW_POLL_SPIN_SMALL_TOTAL_CAP_NS 15000ULL
+#define HELIX_STW_POLL_SPIN_LINUX_NS 15000ULL
+#define HELIX_STW_POLL_SPIN_LINUX_TOTAL_CAP_NS 30000ULL
 #define HELIX_STW_POLL_SPIN_NS 250000ULL
 #define HELIX_STW_POLL_SPIN_MAX_ITERS 65536U
 #define HELIX_STW_BACKOFF_SLEEP_NS 10000L
@@ -1922,14 +1944,12 @@ static void acquireCommonLocked(bool callerIsMutator)
     uint64_t dT1 = diag ? Time_current_nanos() : 0ULL;
     uint64_t dMachNs = 0ULL;
     uint64_t dArmNs = 0ULL;
-    suspendThreads(diag ? &dMachNs : NULL, diag ? &dArmNs : NULL);
+    publishStopFlags();
     uint64_t dT2 = diag ? Time_current_nanos() : 0ULL;
     // Asymmetric Dekker handshake paired with HelixMutatorThread_Admit's
-    // HelixSynchronizer_AsymmetricFastBarrier(): issues a single process-wide
-    // MEMBARRIER_CMD_PRIVATE_EXPEDITED IPI barrier (or symmetric seq_cst fence)
-    // once per STW after setting stopThreads=true, ordering every mutator's
-    // pre-barrier stackTop tag before our safepoint reads and making
-    // stopThreads=true visible to all subsequent fast-path admissions.
+    // fast barrier (or hardware seq_cst lock cmpxchg on x86/x86_64): orders
+    // every mutator's pre-barrier stackTop tag before our safepoint reads and
+    // makes stopThreads=true visible to all subsequent fast-path admissions.
     HelixSynchronizer_AsymmetricHeavyBarrier();
     uint64_t dT3 = diag ? Time_current_nanos() : 0ULL;
 
@@ -1961,10 +1981,17 @@ static void acquireCommonLocked(bool callerIsMutator)
     uint32_t dCommR = 0U;
 
     bool lowCore = helixStwIsLowCore();
+#if defined(__linux__)
+    uint64_t spinLimitNs =
+        lowCore ? HELIX_STW_POLL_SPIN_SMALL_NS : HELIX_STW_POLL_SPIN_LINUX_NS;
+    uint64_t totalSpinCapNs = lowCore ? HELIX_STW_POLL_SPIN_SMALL_TOTAL_CAP_NS
+                                      : HELIX_STW_POLL_SPIN_LINUX_TOTAL_CAP_NS;
+#else
     uint64_t spinLimitNs =
         lowCore ? HELIX_STW_POLL_SPIN_SMALL_NS : HELIX_STW_POLL_SPIN_NS;
     uint64_t totalSpinCapNs = lowCore ? HELIX_STW_POLL_SPIN_SMALL_TOTAL_CAP_NS
                                       : HELIX_STW_POLL_SPIN_NS;
+#endif
 #if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) &&                            \
     (defined(__linux__) || defined(HELIX_APPLE_HAS_OS_SYNC_WAIT))
     uint64_t ttspWaitTimeoutNs = lowCore
@@ -1999,16 +2026,24 @@ static void acquireCommonLocked(bool callerIsMutator)
         }
     }
 
-    // Monotonic O(N) cursor scan: once `stopThreads == true` and the asymmetric
-    // heavy barrier completes under `HelixMutatorThreads_LockRead()`, any
-    // mutator observed at a safepoint cannot re-enter Managed (PR #5766
-    // invariant). Advancing `scanCursor` past already-parked mutators avoids
-    // O(N^2) rescans, and targeting one straggler at a time eliminates
-    // thundering-herd futex wakeups from all other arriving mutators.
+    // Monotonic O(N) cursor scan with demand-armed trap page: once
+    // `stopThreads == true` and the Dekker barrier complete under
+    // `HelixMutatorThreads_LockRead()`, any mutator observed at a safepoint
+    // cannot re-enter Managed. When every mutator is already parked (e.g.
+    // blocked in @blocking I/O or allocation stall), we skip both
+    // `YieldPointTrap_arm` (`mprotect(PROT_NONE)`) and `YieldPointTrap_disarm`,
+    // eliminating kernel VM lock contention and cross-CPU TLB shootdown IPIs.
+#ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
+    bool trapArmed = false;
+    helixCurTrapArmed = false;
+#endif
     MutatorThread *scanCursor = helixMutatorThreads;
     while (scanCursor != NULL) {
         if (scanCursor == self ||
             HelixMutatorThread_IsAtSafepoint(scanCursor)) {
+#ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
+        cursor_at_safepoint:;
+#endif
             if (UNLIKELY(trackStraggler && timedTarget == scanCursor &&
                          curTargetStartNs > 0ULL)) {
                 uint64_t tDone = Time_current_nanos();
@@ -2039,6 +2074,26 @@ static void acquireCommonLocked(bool callerIsMutator)
             scanCursor = scanCursor->next;
             continue;
         }
+#ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
+        if (!trapArmed) {
+            // Brief ~100ns grace before paying an OS
+            // `mprotect`/`VirtualProtect` TLB shootdown IPI so mutators
+            // mid-`Admit` rollback or exiting to Unmanaged finish without
+            // touching kernel VM locks.
+            for (uint32_t g = 0U; g < 8U; g++) {
+                Helix_CpuPause();
+                if (HelixMutatorThread_IsAtSafepoint(scanCursor)) {
+                    goto cursor_at_safepoint;
+                }
+            }
+            armYieldPointTrap(diag ? &dMachNs : NULL, diag ? &dArmNs : NULL);
+            trapArmed = true;
+            helixCurTrapArmed = true;
+            if (HelixMutatorThread_IsAtSafepoint(scanCursor)) {
+                goto cursor_at_safepoint;
+            }
+        }
+#endif
         if (UNLIKELY(trackStraggler && timedTarget != scanCursor)) {
             timedTarget = scanCursor;
             curTargetStartNs = Time_current_nanos();
@@ -2229,14 +2284,16 @@ static void acquireCommonLocked(bool callerIsMutator)
         HelixTrace_StwStopped(helixCurTracePhaseName, helixCurTraceSid);
     }
     if (diag) {
+        uint64_t rawPollNs =
+            helixCurStwStoppedNs >= dT3 ? (helixCurStwStoppedNs - dT3) : 0ULL;
+        uint64_t trapNs = dMachNs + dArmNs;
         helixCurDiag.active = true;
         helixCurDiag.lockNs = dT1 >= dT0 ? (dT1 - dT0) : 0ULL;
-        helixCurDiag.suspendNs = dT2 >= dT1 ? (dT2 - dT1) : 0ULL;
+        helixCurDiag.suspendNs = (dT2 >= dT1 ? (dT2 - dT1) : 0ULL) + trapNs;
         helixCurDiag.machResetNs = dMachNs;
         helixCurDiag.armNs = dArmNs;
         helixCurDiag.heavyNs = dT3 >= dT2 ? (dT3 - dT2) : 0ULL;
-        helixCurDiag.pollNs =
-            helixCurStwStoppedNs >= dT3 ? (helixCurStwStoppedNs - dT3) : 0ULL;
+        helixCurDiag.pollNs = rawPollNs >= trapNs ? (rawPollNs - trapNs) : 0ULL;
         helixCurDiag.maxTargetWaitNs = maxTargetWaitNs;
         helixCurDiag.firstActive = firstActive;
         helixCurDiag.mutatorCount = mutatorCount;
@@ -2292,8 +2349,16 @@ void HelixSynchronizer_Release(bool callerIsMutator)
     uint64_t dDisarmNs = 0ULL;
     uint64_t dWakeNs = 0ULL;
     uint32_t dWoke = 0U;
+#ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
+    bool wasTrapArmed = helixCurTrapArmed;
+    helixCurTrapArmed = false;
+#else
+    const bool wasTrapArmed = false;
+#endif
 #if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && defined(__linux__)
-    YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
+    if (wasTrapArmed) {
+        YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
+    }
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_release);
     HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_STOP);
@@ -2310,7 +2375,9 @@ void HelixSynchronizer_Release(bool callerIsMutator)
     bool usedAppleDeferredWake = false;
     uint32_t deferredAppleWaiters = 0U;
     if (__builtin_available(macOS 14.4, iOS 17.4, tvOS 17.4, watchOS 10.4, *)) {
-        YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
+        if (wasTrapArmed) {
+            YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
+        }
         atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                               memory_order_release);
         HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_STOP);
@@ -2327,8 +2394,8 @@ void HelixSynchronizer_Release(bool callerIsMutator)
     if (!usedAppleDeferredWake)
 #endif
     {
-        resumeThreads(diag ? &dDisarmNs : NULL, diag ? &dWakeNs : NULL,
-                      diag ? &dWoke : NULL);
+        resumeThreads(wasTrapArmed, diag ? &dDisarmNs : NULL,
+                      diag ? &dWakeNs : NULL, diag ? &dWoke : NULL);
     }
 #endif
     // Sample the true STW end timestamp IMMEDIATELY after `resumeThreads()`

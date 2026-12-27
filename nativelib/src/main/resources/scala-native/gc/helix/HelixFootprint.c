@@ -46,10 +46,9 @@ _Alignas(64) _Atomic(uint32_t) g_helixFootprintActiveHeaps = 0U;
 
 static _Atomic(bool) g_helixFootprintOomPrinted = false;
 static _Atomic(bool) g_helixFootprintExitPrinted = false;
+static _Atomic(bool) g_helixFootprintForkDisabled = false;
 
 HELIX_INTERNAL void HelixFootprint_OnHeapInit(void) {
-    atomic_store_explicit(&g_helixFootprintExitPrinted, false,
-                          memory_order_release);
     atomic_fetch_add_explicit(&g_helixFootprintActiveHeaps, 1U,
                               memory_order_acq_rel);
 }
@@ -85,10 +84,17 @@ HelixFootprint_AfterForkChild(uint64_t survivingRuntimeBytes,
         survivingDiagBytes, memory_order_release);
     atomic_store_explicit(&g_helixFootprintOomPrinted, false,
                           memory_order_relaxed);
+    atomic_store_explicit(&g_helixFootprintForkDisabled, true,
+                          memory_order_release);
 }
 
 HELIX_INTERNAL void HelixFootprint_ResetOomPrintLatch(void) {
     atomic_store_explicit(&g_helixFootprintOomPrinted, false,
+                          memory_order_release);
+}
+
+HELIX_INTERNAL void HelixFootprint_ResetExitPrintLatch(void) {
+    atomic_store_explicit(&g_helixFootprintExitPrinted, false,
                           memory_order_release);
 }
 
@@ -530,17 +536,42 @@ static void helixFootprintWriteStderr(const char *buf, size_t len) {
 }
 #endif
 
+HELIX_INTERNAL bool HelixFootprint_HasPendingExitPrint(void) {
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    if (atomic_load_explicit(&g_helixFootprintForkDisabled,
+                             memory_order_acquire) ||
+        atomic_load_explicit(&g_helixFootprintExitPrinted,
+                             memory_order_acquire)) {
+        return false;
+    }
+    return helixFootprintEnvEnabled("GC_HELIX_MEMORY_SUMMARY_ON_EXIT");
+#else
+    return false;
+#endif
+}
+
 HELIX_INTERNAL void HelixFootprint_MaybePrintOnExit(void) {
 #if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    if (atomic_load_explicit(&g_helixFootprintForkDisabled,
+                             memory_order_acquire)) {
+        return;
+    }
     if (!helixFootprintEnvEnabled("GC_HELIX_MEMORY_SUMMARY_ON_EXIT")) {
         return;
     }
-    if (atomic_exchange_explicit(&g_helixFootprintExitPrinted, true,
-                                 memory_order_acq_rel)) {
+    bool expected = false;
+    if (!atomic_compare_exchange_strong_explicit(
+            &g_helixFootprintExitPrinted, &expected, true, memory_order_acq_rel,
+            memory_order_relaxed)) {
         return;
     }
     char buf[1536];
     size_t len = HelixFootprint_FormatSummary(buf, sizeof(buf), true);
+    if (len == 0U) {
+        atomic_store_explicit(&g_helixFootprintExitPrinted, false,
+                              memory_order_release);
+        return;
+    }
     helixFootprintWriteStderr(buf, len);
 #endif
 }

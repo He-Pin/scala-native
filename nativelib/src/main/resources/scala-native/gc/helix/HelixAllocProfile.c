@@ -22,7 +22,13 @@
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <time.h>
 #include <unistd.h>
 #endif
 #if defined(__linux__) || defined(__APPLE__)
@@ -65,6 +71,7 @@ static _Atomic(uint64_t) g_allocProfileTotalSamples = 0ULL;
 static _Atomic(uint64_t) g_allocProfileTotalEstBytes = 0ULL;
 static _Atomic(uint64_t) g_allocProfileDroppedSamples = 0ULL;
 static _Atomic(uint64_t) g_allocProfileFallbackRng = 0xD1B54A32D192ED03ULL;
+static _Atomic(bool) g_allocProfileHasAutoPath = false;
 static char g_allocProfileAutoPath[1024];
 
 static void helixAllocProfileLock(void) {
@@ -78,6 +85,48 @@ static void helixAllocProfileLock(void) {
             Helix_MicroYield();
         }
     }
+}
+
+static void helixAllocProfileShortSleep(void) {
+#ifdef _WIN32
+    Sleep(1);
+#else
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 100000L; // 100 us
+    (void)nanosleep(&ts, NULL);
+#endif
+}
+
+static bool helixAllocProfileTryLockTimeout(uint64_t timeoutMs) {
+    uint32_t spins = 0U;
+    uint32_t clockFallbackIters = 0U;
+#ifdef _WIN32
+    uint64_t fallbackCap = timeoutMs > 0ULL ? timeoutMs : 1ULL;
+#else
+    uint64_t fallbackCap = timeoutMs > 0ULL ? (timeoutMs * 10ULL) : 1ULL;
+#endif
+    uint64_t startMs = (uint64_t)Time_current_millis();
+    while (atomic_load_explicit(&g_allocProfileLock, memory_order_relaxed) !=
+               0U ||
+           atomic_exchange_explicit(&g_allocProfileLock, 1U,
+                                    memory_order_acquire) != 0U) {
+        if (spins < 64U) {
+            spins++;
+            Helix_CpuPause();
+        } else {
+            uint64_t nowMs = (uint64_t)Time_current_millis();
+            if (startMs != 0ULL && nowMs >= startMs) {
+                if ((nowMs - startMs) >= timeoutMs) {
+                    return false;
+                }
+            } else if ((uint64_t)(++clockFallbackIters) >= fallbackCap) {
+                return false;
+            }
+            helixAllocProfileShortSleep();
+        }
+    }
+    return true;
 }
 
 static void helixAllocProfileUnlock(void) {
@@ -183,8 +232,8 @@ static void helixFormatRttiName(const Rtti *rtti, char *buf, size_t cap) {
 }
 
 #if defined(__GNUC__) || defined(__clang__)
-static inline __attribute__((always_inline)) NO_SANITIZE uintptr_t
-helixAllocStripPac(uintptr_t addr) {
+static inline __attribute__((always_inline))
+NO_SANITIZE uintptr_t helixAllocStripPac(uintptr_t addr) {
 #if defined(__aarch64__)
     register uintptr_t x30 __asm__("x30") = addr;
     __asm__ volatile("hint #7" : "+r"(x30)); // xpaclri
@@ -893,6 +942,8 @@ HELIX_INTERNAL void HelixAllocProfile_InitFromEnv(void) {
         size_t len = strlen(pathEnv);
         if (len < sizeof(g_allocProfileAutoPath)) {
             memcpy(g_allocProfileAutoPath, pathEnv, len + 1U);
+            atomic_store_explicit(&g_allocProfileHasAutoPath, true,
+                                  memory_order_release);
         }
     }
     if (rate > 0U) {
@@ -907,8 +958,10 @@ HELIX_INTERNAL void HelixAllocProfile_Shutdown(void) {
         atomic_load_explicit(&g_allocProfileTable, memory_order_acquire) !=
             0U) {
         (void)helixAllocDumpLocked(g_allocProfileAutoPath);
-        g_allocProfileAutoPath[0] = '\0';
     }
+    g_allocProfileAutoPath[0] = '\0';
+    atomic_store_explicit(&g_allocProfileHasAutoPath, false,
+                          memory_order_release);
     atomic_store_explicit(&g_helixAllocSampleMeanBytes, 0U,
                           memory_order_release);
     HelixAllocProfileEntry *tbl =
@@ -926,13 +979,27 @@ HELIX_INTERNAL void HelixAllocProfile_Shutdown(void) {
                             sizeof(HelixAllocProfileEntry));
 }
 
+HELIX_INTERNAL bool HelixAllocProfile_HasPendingAutoDump(void) {
+    return atomic_load_explicit(&g_allocProfileHasAutoPath,
+                                memory_order_acquire) &&
+           atomic_load_explicit(&g_allocProfileTable, memory_order_acquire) !=
+               0U;
+}
+
 HELIX_INTERNAL void HelixAllocProfile_FlushAutoOnExit(void) {
-    helixAllocProfileLock();
+    if (!HelixAllocProfile_HasPendingAutoDump()) {
+        return;
+    }
+    if (!helixAllocProfileTryLockTimeout(200ULL)) {
+        return;
+    }
     if (g_allocProfileAutoPath[0] != '\0' &&
         atomic_load_explicit(&g_allocProfileTable, memory_order_acquire) !=
             0U) {
         (void)helixAllocDumpLocked(g_allocProfileAutoPath);
         g_allocProfileAutoPath[0] = '\0';
+        atomic_store_explicit(&g_allocProfileHasAutoPath, false,
+                              memory_order_release);
     }
     helixAllocProfileUnlock();
 }
@@ -940,6 +1007,8 @@ HELIX_INTERNAL void HelixAllocProfile_FlushAutoOnExit(void) {
 HELIX_INTERNAL void HelixAllocProfile_AfterForkChild(void) {
     atomic_store_explicit(&g_allocProfileLock, 0U, memory_order_relaxed);
     g_allocProfileAutoPath[0] = '\0';
+    atomic_store_explicit(&g_allocProfileHasAutoPath, false,
+                          memory_order_release);
     atomic_store_explicit(&g_helixAllocSampleMeanBytes, 0U,
                           memory_order_release);
     atomic_store_explicit(&g_allocProfileTable, 0U, memory_order_release);

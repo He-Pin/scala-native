@@ -155,6 +155,7 @@ static _Atomic(uint64_t) g_perfettoWriteSeq = 0ULL;
 static _Atomic(HelixPerfettoEvent *) g_perfettoRing = NULL;
 static _Atomic(uint32_t) g_perfettoCap = 0U;
 static uint64_t g_perfettoBaseNs = 0ULL;
+static _Atomic(bool) g_perfettoHasAutoPath = false;
 static char g_perfettoAutoPath[1024];
 static HelixPerfettoTidNameSlot g_perfettoTidNames[HELIX_PERFETTO_TID_NAME_CAP];
 
@@ -284,6 +285,39 @@ static void helixPerfettoLockAcquire(void) {
 
 static void helixPerfettoLockRelease(void) {
     atomic_store_explicit(&g_perfettoLock, 0U, memory_order_release);
+}
+
+static void helixTraceShortSleep(void) {
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 100000L; // 100 us
+    (void)nanosleep(&ts, NULL);
+}
+
+static bool helixPerfettoTryLockTimeout(uint64_t timeoutMs) {
+    uint32_t spins = 0U;
+    uint32_t clockFallbackIters = 0U;
+    uint64_t startNs = helixTraceMonoNs();
+    uint64_t limitNs = timeoutMs * 1000000ULL;
+    uint64_t fallbackCap = timeoutMs > 0ULL ? (timeoutMs * 10ULL) : 1ULL;
+    while (atomic_load_explicit(&g_perfettoLock, memory_order_relaxed) != 0U ||
+           atomic_exchange_explicit(&g_perfettoLock, 1U,
+                                    memory_order_acquire) != 0U) {
+        if (spins < 64U) {
+            spins++;
+        } else {
+            uint64_t nowNs = helixTraceMonoNs();
+            if (startNs != 0ULL && nowNs >= startNs) {
+                if ((nowNs - startNs) >= limitNs) {
+                    return false;
+                }
+            } else if ((uint64_t)(++clockFallbackIters) >= fallbackCap) {
+                return false;
+            }
+            helixTraceShortSleep();
+        }
+    }
+    return true;
 }
 
 static uint32_t helixPerfettoParseCapEnv(void) {
@@ -491,27 +525,51 @@ static void helixPerfettoCollectTid(uint64_t *tids, size_t *count, size_t maxN,
     tids[(*count)++] = tid;
 }
 
-static bool helixPerfettoDumpLocked(const char *path) {
+static bool helixPerfettoDumpLockedEx(const char *path, uint64_t maxWaitMs) {
     HelixPerfettoEvent *ring =
         atomic_load_explicit(&g_perfettoRing, memory_order_acquire);
     uint32_t cap = atomic_load_explicit(&g_perfettoCap, memory_order_acquire);
     if (path == NULL || path[0] == '\0' || ring == NULL || cap == 0U) {
         return false;
     }
-    FILE *fp = fopen(path, "wb");
-    if (fp == NULL) {
-        return false;
-    }
+    // Pause and drain active writers BEFORE opening/truncating `path` so a
+    // bounded exit-timeout never clobbers or deletes an existing file.
     atomic_fetch_or_explicit(&g_perfettoWriters, HELIX_PERFETTO_PAUSE_BIT,
                              memory_order_acq_rel);
     uint32_t spins = 0U;
+    uint32_t clockFallbackIters = 0U;
+    uint64_t startNs = (maxWaitMs > 0ULL) ? helixTraceMonoNs() : 0ULL;
+    uint64_t limitNs = maxWaitMs * 1000000ULL;
+    uint64_t fallbackCap = maxWaitMs > 0ULL ? (maxWaitMs * 10ULL) : 1ULL;
     while ((atomic_load_explicit(&g_perfettoWriters, memory_order_acquire) &
             ~HELIX_PERFETTO_PAUSE_BIT) != 0U) {
         if (spins < 64U) {
             spins++;
+        } else if (maxWaitMs > 0ULL) {
+            uint64_t nowNs = helixTraceMonoNs();
+            if (startNs != 0ULL && nowNs >= startNs) {
+                if ((nowNs - startNs) >= limitNs) {
+                    atomic_fetch_and_explicit(&g_perfettoWriters,
+                                              ~HELIX_PERFETTO_PAUSE_BIT,
+                                              memory_order_release);
+                    return false;
+                }
+            } else if ((uint64_t)(++clockFallbackIters) >= fallbackCap) {
+                atomic_fetch_and_explicit(&g_perfettoWriters,
+                                          ~HELIX_PERFETTO_PAUSE_BIT,
+                                          memory_order_release);
+                return false;
+            }
+            helixTraceShortSleep();
         } else {
             sched_yield();
         }
+    }
+    FILE *fp = fopen(path, "wb");
+    if (fp == NULL) {
+        atomic_fetch_and_explicit(&g_perfettoWriters, ~HELIX_PERFETTO_PAUSE_BIT,
+                                  memory_order_release);
+        return false;
     }
 
     pid_t pidRaw = getpid();
@@ -727,6 +785,10 @@ static bool helixPerfettoDumpLocked(const char *path) {
     return ok;
 }
 
+static bool helixPerfettoDumpLocked(const char *path) {
+    return helixPerfettoDumpLockedEx(path, 0ULL);
+}
+
 static bool helixPerfettoEnableLocked(bool enabled) {
     if (enabled) {
         if (atomic_load_explicit(&g_perfettoRing, memory_order_acquire) ==
@@ -794,6 +856,8 @@ static void helixPerfettoInitFromEnv(void) {
         size_t len = strlen(autoPath);
         if (len < sizeof(g_perfettoAutoPath)) {
             memcpy(g_perfettoAutoPath, autoPath, len + 1U);
+            atomic_store_explicit(&g_perfettoHasAutoPath, true,
+                                  memory_order_release);
         }
     }
     (void)helixPerfettoEnableLocked(true);
@@ -805,8 +869,9 @@ static void helixPerfettoShutdown(void) {
     if (g_perfettoAutoPath[0] != '\0' &&
         atomic_load_explicit(&g_perfettoRing, memory_order_acquire) != NULL) {
         (void)helixPerfettoDumpLocked(g_perfettoAutoPath);
-        g_perfettoAutoPath[0] = '\0';
     }
+    g_perfettoAutoPath[0] = '\0';
+    atomic_store_explicit(&g_perfettoHasAutoPath, false, memory_order_release);
     atomic_fetch_and_explicit(&g_helixTraceActiveMask,
                               ~HELIX_TRACE_MASK_PERFETTO, memory_order_acq_rel);
     atomic_fetch_or_explicit(&g_perfettoWriters, HELIX_PERFETTO_PAUSE_BIT,
@@ -832,16 +897,28 @@ static void helixPerfettoShutdown(void) {
                         (size_t)cap * sizeof(HelixPerfettoEvent));
 }
 
+static bool helixPerfettoHasPendingAutoDump(void) {
+    return atomic_load_explicit(&g_helixTraceForkDisabled,
+                                memory_order_acquire) == 0 &&
+           atomic_load_explicit(&g_perfettoHasAutoPath, memory_order_acquire) &&
+           atomic_load_explicit(&g_perfettoRing, memory_order_acquire) != NULL;
+}
+
 static void helixPerfettoFlushAutoOnExit(void) {
-    if (atomic_load_explicit(&g_helixTraceForkDisabled, memory_order_acquire) !=
-        0) {
+    if (!helixPerfettoHasPendingAutoDump()) {
         return;
     }
-    helixPerfettoLockAcquire();
-    if (g_perfettoAutoPath[0] != '\0' &&
+    if (!helixPerfettoTryLockTimeout(200ULL)) {
+        return;
+    }
+    if (atomic_load_explicit(&g_helixTraceForkDisabled, memory_order_acquire) ==
+            0 &&
+        g_perfettoAutoPath[0] != '\0' &&
         atomic_load_explicit(&g_perfettoRing, memory_order_acquire) != NULL) {
-        (void)helixPerfettoDumpLocked(g_perfettoAutoPath);
+        (void)helixPerfettoDumpLockedEx(g_perfettoAutoPath, 200ULL);
         g_perfettoAutoPath[0] = '\0';
+        atomic_store_explicit(&g_perfettoHasAutoPath, false,
+                              memory_order_release);
     }
     helixPerfettoLockRelease();
 }
@@ -858,6 +935,7 @@ static void helixPerfettoAfterForkChild(void) {
     }
     g_tlsCachedTid = 0ULL;
     g_perfettoAutoPath[0] = '\0';
+    atomic_store_explicit(&g_perfettoHasAutoPath, false, memory_order_release);
     atomic_fetch_and_explicit(&g_helixTraceActiveMask,
                               ~HELIX_TRACE_MASK_PERFETTO, memory_order_release);
 }
@@ -997,6 +1075,7 @@ static inline void helixPerfettoOnConcEnd(HelixTraceConcPhase phase) {
 static inline void helixPerfettoInitFromEnv(void) {}
 static inline void helixPerfettoShutdown(void) {}
 static inline void helixPerfettoFlushAutoOnExit(void) {}
+static inline bool helixPerfettoHasPendingAutoDump(void) { return false; }
 static inline void helixPerfettoAfterForkChild(void) {}
 static inline void helixPerfettoOnStwBegin(void) {}
 static inline void helixPerfettoOnStwStopped(const char *phaseName) {
@@ -1082,6 +1161,10 @@ HELIX_INTERNAL void HelixTrace_RecordAllocStall(const char *cause,
 
 HELIX_INTERNAL void HelixTrace_FlushAutoOnExit(void) {
     helixPerfettoFlushAutoOnExit();
+}
+
+HELIX_INTERNAL bool HelixTrace_HasPendingAutoDump(void) {
+    return helixPerfettoHasPendingAutoDump();
 }
 
 // =============================================================================

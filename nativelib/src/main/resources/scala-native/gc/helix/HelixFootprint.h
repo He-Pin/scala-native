@@ -182,6 +182,8 @@ static inline void HelixFootprint_AfterForkChild(uint64_t survivingRuntimeBytes,
     (void)survivingRuntimeBytes;
     (void)survivingDiagBytes;
 }
+static inline bool HelixFootprint_HasPendingExitPrint(void) { return false; }
+static inline void HelixFootprint_ResetExitPrintLatch(void) {}
 
 #else
 
@@ -402,6 +404,8 @@ HELIX_INTERNAL size_t HelixFootprint_FormatSummary(char *outBuf,
                                                    size_t outBufLen,
                                                    bool includeExternalProbes);
 HELIX_INTERNAL void HelixFootprint_MaybePrintOnExit(void);
+HELIX_INTERNAL bool HelixFootprint_HasPendingExitPrint(void);
+HELIX_INTERNAL void HelixFootprint_ResetExitPrintLatch(void);
 HELIX_INTERNAL void HelixFootprint_MaybePrintOnOom(void);
 HELIX_INTERNAL void HelixFootprint_ResetOomPrintLatch(void);
 

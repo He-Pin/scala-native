@@ -39,6 +39,7 @@ from collections import Counter, defaultdict
 import argparse
 import csv
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -176,35 +177,129 @@ def _is_compatible_sub_diag(stw_ev: Dict[str, Any], sub_tag: str) -> bool:
 MAX_STORED_DIAG_EVENTS = 64
 
 
+def _empty_telemetry() -> Dict[str, Any]:
+    return {
+        "stw_count": 0,
+        "first_act_zero": 0,
+        "first_act_zero_armed": 0,
+        "trap_armed": 0,
+        "arm_sum_ms": 0.0,
+        "arm_max_ms": 0.0,
+        "heavy_sum_ms": 0.0,
+        "heavy_max_ms": 0.0,
+        "disarm_sum_ms": 0.0,
+        "disarm_max_ms": 0.0,
+        "poll_sum_ms": 0.0,
+        "poll_max_ms": 0.0,
+        "work_sum_ms": 0.0,
+        "work_max_ms": 0.0,
+        "em_pin_events": 0,
+        "em_pin_max": 0,
+        "rescue_sum_ms": 0.0,
+        "rescue_max_ms": 0.0,
+        "roots_max_ms": 0.0,
+    }
+
+
+def _merge_telemetry(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
+    for k in (
+        "stw_count",
+        "first_act_zero",
+        "first_act_zero_armed",
+        "trap_armed",
+        "em_pin_events",
+    ):
+        dst[k] = int(dst.get(k, 0)) + int(src.get(k, 0))
+    for k in ("arm_sum_ms", "heavy_sum_ms", "disarm_sum_ms", "poll_sum_ms", "work_sum_ms", "rescue_sum_ms"):
+        dst[k] = round(float(dst.get(k, 0.0)) + float(src.get(k, 0.0)), 6)
+    for k in ("arm_max_ms", "heavy_max_ms", "disarm_max_ms", "poll_max_ms", "work_max_ms", "rescue_max_ms", "roots_max_ms"):
+        dst[k] = max(float(dst.get(k, 0.0)), float(src.get(k, 0.0)))
+    dst["em_pin_max"] = max(int(dst.get("em_pin_max", 0)), int(src.get("em_pin_max", 0)))
+
+
 def parse_diag_stderr(
     stderr_path: Path, max_stored: int = MAX_STORED_DIAG_EVENTS
 ) -> Dict[str, Any]:
-    """Parse `[HELIX_DIAG_*]` forensic lines in streaming O(1) bounded memory."""
-    exemplars: List[Dict[str, Any]] = []
+    """Parse `[HELIX_DIAG_*]` forensic lines in streaming O(1) bounded memory.
+
+    Retains the top `max_stored` worst `total_ms` STW exemplars via a bounded
+    min-heap while accumulating sub-component telemetry across every event.
+    """
+    worst_heap: List[Tuple[float, int, Dict[str, Any]]] = []
+    seq_no = 0
     causes: Counter = Counter()
+    telem = _empty_telemetry()
     stw_total = 0
     sub_total = 0
     satb_fallbacks = 0
     diag_parse_errors = 0
     if not stderr_path.exists():
         return {
-            "stw_diags": exemplars,
+            "stw_diags": [],
             "stw_diag_count": 0,
             "sub_diag_count": 0,
             "satb_fallback_count": 0,
             "diag_parse_errors": 0,
             "causes": causes,
+            "telemetry": telem,
         }
 
     pending_by_phase: Dict[str, Dict[str, Any]] = {}
     known_phases = {"young_stw", "old_mark_stw", "old_group_stw", "full_stw", "stw"}
 
     def _finalize_stw(ev: Dict[str, Any]) -> None:
+        nonlocal seq_no
         cause = classify_diag_event(ev)
         causes[cause] += 1
-        if len(exemplars) < max_stored:
-            ev["cause"] = cause
-            exemplars.append(ev)
+        ev["cause"] = cause
+
+        arm_ms = _as_float(ev.get("arm", 0.0))
+        heavy_ms = _as_float(ev.get("heavy", 0.0))
+        disarm_ms = _as_float(ev.get("disarm", 0.0))
+        poll_ms = _as_float(ev.get("poll", 0.0))
+        work_ms = _as_float(ev.get("work", 0.0))
+        total_ms = _as_float(ev.get("total", 0.0))
+        first_act = _as_int(ev.get("firstAct", -1), -1)
+
+        telem["stw_count"] += 1
+        if arm_ms > 0.0:
+            telem["trap_armed"] += 1
+        if first_act == 0:
+            telem["first_act_zero"] += 1
+            if arm_ms > 0.0:
+                telem["first_act_zero_armed"] += 1
+        telem["arm_sum_ms"] = round(telem["arm_sum_ms"] + arm_ms, 6)
+        telem["arm_max_ms"] = max(telem["arm_max_ms"], arm_ms)
+        telem["heavy_sum_ms"] = round(telem["heavy_sum_ms"] + heavy_ms, 6)
+        telem["heavy_max_ms"] = max(telem["heavy_max_ms"], heavy_ms)
+        telem["disarm_sum_ms"] = round(telem["disarm_sum_ms"] + disarm_ms, 6)
+        telem["disarm_max_ms"] = max(telem["disarm_max_ms"], disarm_ms)
+        telem["poll_sum_ms"] = round(telem["poll_sum_ms"] + poll_ms, 6)
+        telem["poll_max_ms"] = max(telem["poll_max_ms"], poll_ms)
+        telem["work_sum_ms"] = round(telem["work_sum_ms"] + work_ms, 6)
+        telem["work_max_ms"] = max(telem["work_max_ms"], work_ms)
+
+        sub = ev.get("sub") if isinstance(ev.get("sub"), dict) else {}
+        if sub:
+            em_pin = _as_int(sub.get("emPin", 0))
+            rescue_ms = _as_float(sub.get("rescue", 0.0))
+            roots_ms = _as_float(sub.get("roots", 0.0))
+            if em_pin > 0:
+                telem["em_pin_events"] += 1
+                telem["em_pin_max"] = max(telem["em_pin_max"], em_pin)
+            if rescue_ms > 0.0:
+                telem["rescue_sum_ms"] = round(telem["rescue_sum_ms"] + rescue_ms, 6)
+                telem["rescue_max_ms"] = max(telem["rescue_max_ms"], rescue_ms)
+            if roots_ms > 0.0:
+                telem["roots_max_ms"] = max(telem["roots_max_ms"], roots_ms)
+
+        if max_stored > 0:
+            seq_no += 1
+            entry = (total_ms, -seq_no, ev)
+            if len(worst_heap) < max_stored:
+                heapq.heappush(worst_heap, entry)
+            elif total_ms > worst_heap[0][0]:
+                heapq.heapreplace(worst_heap, entry)
 
     with stderr_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
         for raw_ln in fh:
@@ -241,6 +336,8 @@ def parse_diag_stderr(
     for cand in pending_by_phase.values():
         _finalize_stw(cand)
 
+    exemplars = [item[2] for item in sorted(worst_heap, key=lambda x: (-x[0], -x[1]))]
+
     return {
         "stw_diags": exemplars,
         "stw_diag_count": stw_total,
@@ -248,6 +345,7 @@ def parse_diag_stderr(
         "satb_fallback_count": satb_fallbacks,
         "diag_parse_errors": diag_parse_errors,
         "causes": causes,
+        "telemetry": telem,
     }
 
 
@@ -473,19 +571,24 @@ def analyze_artifact_pair(csv_path: Path, stderr_path: Path) -> Dict[str, Any]:
         "diag_parse_errors": diag["diag_parse_errors"],
         "satb_fallbacks": diag["satb_fallback_count"],
         "causes": dict(causes),
+        "telemetry": diag.get("telemetry", _empty_telemetry()),
         "events": classified_events,
     }
 
 
 def aggregate_run_items(label: str, items: List[Dict[str, Any]]) -> Dict[str, Any]:
     global_causes: Counter = Counter()
+    global_telem = _empty_telemetry()
     for item in items:
         for k, v in item["causes"].items():
             global_causes[k] += v
+        if isinstance(item.get("telemetry"), dict):
+            _merge_telemetry(global_telem, item["telemetry"])
     return {
         "dir": label,
         "run_count": len(items),
         "cause_ranking": dict(global_causes.most_common()),
+        "telemetry": global_telem,
         "runs": items,
     }
 
@@ -503,6 +606,21 @@ def analyze_directory(target_dir: Path) -> Dict[str, Any]:
 def print_analysis_summary(report: Dict[str, Any]) -> None:
     print(f"=== HELIX STW/TTSP FORENSIC REPORT ({report['dir']}) ===")
     print(f"Runs analyzed: {report['run_count']}")
+    telem = report.get("telemetry")
+    if isinstance(telem, dict) and telem.get("stw_count", 0) > 0:
+        n = telem["stw_count"]
+        fa0 = telem.get("first_act_zero", 0)
+        fa0_arm = telem.get("first_act_zero_armed", 0)
+        fa0_skip_pct = 100.0 * (fa0 - fa0_arm) / max(1, fa0) if fa0 > 0 else 0.0
+        arm_pct = 100.0 * telem.get("trap_armed", 0) / max(1, n)
+        print(
+            f"Telemetry ({n} slow STWs): trap_armed={telem.get('trap_armed', 0)}/{n} ({arm_pct:.1f}%) "
+            f"firstAct0_skip={fa0 - fa0_arm}/{fa0} ({fa0_skip_pct:.1f}%) "
+            f"arm_sum={telem.get('arm_sum_ms', 0.0):.2f}ms heavy_sum={telem.get('heavy_sum_ms', 0.0):.2f}ms "
+            f"poll_max={telem.get('poll_max_ms', 0.0):.3f}ms work_max={telem.get('work_max_ms', 0.0):.3f}ms "
+            f"roots_max={telem.get('roots_max_ms', 0.0):.3f}ms "
+            f"emPin={telem.get('em_pin_events', 0)}(max={telem.get('em_pin_max', 0)},rescue_max={telem.get('rescue_max_ms', 0.0):.3f}ms)"
+        )
     ranking = report.get("cause_ranking", {})
     if ranking:
         print("\nRanked Root-Cause Attribution:")
@@ -511,7 +629,7 @@ def print_analysis_summary(report: Dict[str, Any]) -> None:
     else:
         print("\nRanked Root-Cause Attribution: (0 slow-STW / storm events detected)")
 
-    print("\nPer-Run Metrics & Top Forensic Hits:")
+    print("\nPer-Run Metrics & Top Worst Forensic Hits:")
     for item in report["runs"]:
         gs = item["gc_stats"]
         st = item["storms"]
@@ -527,6 +645,74 @@ def print_analysis_summary(report: Dict[str, Any]) -> None:
             print(f"      -> [{ev['cause']}] {ev['raw']}")
             if ev.get("sub_raw"):
                 print(f"         {ev['sub_raw']}")
+
+
+def compare_reports(
+    before_data: Dict[str, Any], after_data: Dict[str, Any]
+) -> str:
+    """Format a concise side-by-side A/B diff between two gate or forensic JSON reports."""
+    lines: List[str] = ["=== HELIX A/B COMPARISON REPORT ==="]
+    b_scenes = before_data.get("scenes") if isinstance(before_data.get("scenes"), dict) else {}
+    a_scenes = after_data.get("scenes") if isinstance(after_data.get("scenes"), dict) else {}
+    if b_scenes and a_scenes:
+        common = [k for k in b_scenes if k in a_scenes]
+        lines.append("\nScenes (Median / Worst):")
+        for sc in common:
+            bs = b_scenes[sc].get("summary", {})
+            as_ = a_scenes[sc].get("summary", {})
+            bq = _as_float(bs.get("qps_med"), 0.0)
+            aq = _as_float(as_.get("qps_med"), 0.0)
+            dq = ((aq - bq) / bq * 100.0) if bq > 0.0 else 0.0
+            lines.append(
+                f"  {sc:14s} | QPS {bq:8.1f} -> {aq:8.1f} ({dq:+5.1f}%) | "
+                f"p99 {_as_float(bs.get('stw_p99_ms_med')):.3f}->{_as_float(as_.get('stw_p99_ms_med')):.3f}ms | "
+                f"max {_as_float(bs.get('stw_max_ms_med')):.3f}->{_as_float(as_.get('stw_max_ms_med')):.3f}ms | "
+                f"ttsp {_as_float(bs.get('ttsp_max_ms_med')):.3f}->{_as_float(as_.get('ttsp_max_ms_med')):.3f}ms | "
+                f"work {_as_float(bs.get('work_max_ms_med')):.3f}->{_as_float(as_.get('work_max_ms_med')):.3f}ms | "
+                f"full {_as_int(bs.get('full_stw_total'))}->{_as_int(as_.get('full_stw_total'))}"
+            )
+
+    b_rank = (
+        before_data.get("forensic_summary", {}).get("cause_ranking")
+        if isinstance(before_data.get("forensic_summary"), dict)
+        else before_data.get("cause_ranking")
+    ) or {}
+    a_rank = (
+        after_data.get("forensic_summary", {}).get("cause_ranking")
+        if isinstance(after_data.get("forensic_summary"), dict)
+        else after_data.get("cause_ranking")
+    ) or {}
+    all_causes = sorted(
+        set(b_rank.keys()) | set(a_rank.keys()),
+        key=lambda k: -(int(b_rank.get(k, 0)) + int(a_rank.get(k, 0))),
+    )
+    if all_causes:
+        lines.append("\nRoot-Cause Attribution Delta:")
+        for c in all_causes:
+            bv = int(b_rank.get(c, 0))
+            av = int(a_rank.get(c, 0))
+            lines.append(f"  - {c:34s}: {bv:5d} -> {av:5d} ({av - bv:+d})")
+
+    b_t = (
+        before_data.get("forensic_summary", {}).get("telemetry")
+        if isinstance(before_data.get("forensic_summary"), dict)
+        else before_data.get("telemetry")
+    )
+    a_t = (
+        after_data.get("forensic_summary", {}).get("telemetry")
+        if isinstance(after_data.get("forensic_summary"), dict)
+        else after_data.get("telemetry")
+    )
+    if isinstance(b_t, dict) and isinstance(a_t, dict):
+        lines.append(
+            "\nSub-Component Telemetry Delta:\n"
+            f"  arm_sum_ms={b_t.get('arm_sum_ms', 0.0):.2f}->{a_t.get('arm_sum_ms', 0.0):.2f} "
+            f"heavy_sum_ms={b_t.get('heavy_sum_ms', 0.0):.2f}->{a_t.get('heavy_sum_ms', 0.0):.2f} "
+            f"poll_max_ms={b_t.get('poll_max_ms', 0.0):.3f}->{a_t.get('poll_max_ms', 0.0):.3f} "
+            f"work_max_ms={b_t.get('work_max_ms', 0.0):.3f}->{a_t.get('work_max_ms', 0.0):.3f} "
+            f"emPin={b_t.get('em_pin_events', 0)}->{a_t.get('em_pin_events', 0)}"
+        )
+    return "\n".join(lines)
 
 
 def _check_finite_metric(
@@ -1534,13 +1720,47 @@ def run_self_test() -> int:
         big_err = tdir / "big_diag.stderr.log"
         big_err.write_text(
             "[HELIX_DIAG_STW] phase=young_stw total=2.000ms ttsp=1.900ms work=0.100ms "
-            "(poll=1.890 firstAct=1/2)\n"
+            "(arm=0.000 heavy=0.000 poll=1.890 firstAct=0/2)\n"
             * 100
+            + "[HELIX_DIAG_STW] phase=young_stw total=18.500ms ttsp=0.050ms work=18.450ms "
+            "(arm=0.030 heavy=0.000 poll=0.010 firstAct=1/2)\n"
+            + "[HELIX_DIAG_FY] total=18.440ms evac=0.001ms rescue=12.100ms weak=0.010ms "
+            "coOld=0.000ms reclaim=6.329ms emPin=42\n"
         )
         big_diag = parse_diag_stderr(big_err)
-        assert big_diag["stw_diag_count"] == 100
+        assert big_diag["stw_diag_count"] == 101
         assert big_diag["causes"]["TTSP_POLL_STRAGGLER"] == 100
+        assert big_diag["causes"]["WORK_YOUNG_EVAC_ABORT_RESCUE"] == 1
         assert len(big_diag["stw_diags"]) == MAX_STORED_DIAG_EVENTS
+        # Worst-K heap MUST surface the late 18.5ms tail spike as exemplar #0.
+        assert _as_float(big_diag["stw_diags"][0].get("total")) == 18.5
+        telem = big_diag["telemetry"]
+        assert telem["first_act_zero"] == 100 and telem["first_act_zero_armed"] == 0
+        assert telem["trap_armed"] == 1
+        assert telem["em_pin_events"] == 1 and telem["em_pin_max"] == 42
+        assert abs(telem["rescue_max_ms"] - 12.1) < 1e-6
+
+        cmp_txt = compare_reports(
+            {
+                "scenes": {"echo_c32": {"summary": clean_summ["echo_c32"]}},
+                "forensic_summary": {
+                    "cause_ranking": {"TTSP_VM_ARM_OR_MEMBARRIER": 100},
+                    "telemetry": {"arm_sum_ms": 10.0, "heavy_sum_ms": 5.0},
+                },
+            },
+            {
+                "scenes": {
+                    "echo_c32": {
+                        "summary": dict(clean_summ["echo_c32"], qps_med=1150.0)
+                    }
+                },
+                "forensic_summary": {
+                    "cause_ranking": {"TTSP_VM_ARM_OR_MEMBARRIER": 20},
+                    "telemetry": {"arm_sum_ms": 2.0, "heavy_sum_ms": 0.0},
+                },
+            },
+        )
+        assert "+9.5%" in cmp_txt and "-80" in cmp_txt, cmp_txt
 
         # 9. On Linux, verify LD_PRELOAD sysconf + sched_getaffinity shim live
         if sys.platform.startswith("linux") and (
@@ -1567,6 +1787,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--analyze-dir",
         default="",
         help="Analyze existing *.gc.csv + *.stderr.log dir",
+    )
+    ap.add_argument(
+        "--compare-json",
+        nargs=2,
+        metavar=("BEFORE_JSON", "AFTER_JSON"),
+        default=None,
+        help="Compare two gate or forensic JSON reports side by side",
     )
     ap.add_argument("--run-gate", action="store_true", help="Run live gRPC stress gate")
     ap.add_argument(
@@ -1627,6 +1854,11 @@ def main() -> int:
     args = ap.parse_args()
     if args.self_test:
         return run_self_test()
+    if args.compare_json:
+        b_data = json.loads(Path(args.compare_json[0]).read_text(encoding="utf-8"))
+        a_data = json.loads(Path(args.compare_json[1]).read_text(encoding="utf-8"))
+        print(compare_reports(b_data, a_data))
+        return 0
     if args.analyze_dir:
         rep = analyze_directory(Path(args.analyze_dir).resolve())
         print_analysis_summary(rep)

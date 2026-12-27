@@ -697,12 +697,20 @@ static void helixMutatorThreadAdmitImpl(MutatorThread *self) {
                 atomic_load_explicit(&self->stackTop, memory_order_relaxed);
             intptr_t top = seen & ~HELIX_MUTATOR_ADMITTING_TAG;
             intptr_t tagged = top | HELIX_MUTATOR_ADMITTING_TAG;
+#if HELIX_ADMIT_CAS_IMPLIES_SEQ_CST
+            if (top != 0 && atomic_compare_exchange_strong_explicit(
+                                &self->stackTop, &seen, tagged,
+                                memory_order_seq_cst, memory_order_relaxed)) {
+                if (!atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                          memory_order_seq_cst)) {
+#else
             if (top != 0 && atomic_compare_exchange_strong_explicit(
                                 &self->stackTop, &seen, tagged,
                                 memory_order_relaxed, memory_order_relaxed)) {
                 HelixSynchronizer_AsymmetricFastBarrier();
                 if (!atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                           memory_order_acquire)) {
+#endif
                     atomic_store_explicit(&self->state,
                                           GC_MutatorThreadState_Managed,
                                           memory_order_release);

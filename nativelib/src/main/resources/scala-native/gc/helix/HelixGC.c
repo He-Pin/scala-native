@@ -27,43 +27,8 @@
 #include <assert.h>
 #include <errno.h>
 #include <stdlib.h>
-#include <string.h>
 
 static atomic_bool helixShutdownInProgress = false;
-#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
-static atomic_bool helixDiagAtExitRegistered = false;
-
-static void helixFlushDiagnosticsOnExit(void) {
-    // Transition Managed caller to Unmanaged before acquiring diagnostic dump
-    // locks or running stdio/dladdr I/O, matching
-    // HelixSynchronizer_FlushStatsOnExit's AB-BA deadlock invariant.
-    MutatorThread *self = currentMutatorThread;
-    if (self != NULL && !HelixMutatorThread_IsAtSafepoint(self)) {
-        HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
-        atomic_thread_fence(memory_order_seq_cst);
-    }
-    HelixAllocProfile_FlushAutoOnExit();
-    HelixTrace_FlushAutoOnExit();
-    HelixFootprint_MaybePrintOnExit();
-}
-
-static bool helixHasAutoExitDiagEnv(void) {
-    const char *p = getenv("GC_HELIX_PERFETTO_PATH");
-    if (p != NULL && p[0] != '\0') {
-        return true;
-    }
-    const char *a = getenv("GC_HELIX_ALLOC_PROFILE_PATH");
-    if (a != NULL && a[0] != '\0') {
-        return true;
-    }
-    const char *m = getenv("GC_HELIX_MEMORY_SUMMARY_ON_EXIT");
-    if (m != NULL && m[0] != '\0' && strcmp(m, "0") != 0 &&
-        strcmp(m, "false") != 0 && strcmp(m, "FALSE") != 0) {
-        return true;
-    }
-    return false;
-}
-#endif
 
 static size_t helixSettingsMinHeapSize(void) {
     return Parse_Env_Or_Default(
@@ -122,13 +87,6 @@ NOINLINE void scalanative_GC_init(void) {
     if (!HelixMutatorThread_Init((word_t **)threadStack.stackBottom)) {
         abort();
     }
-#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
-    if (helixHasAutoExitDiagEnv() &&
-        !atomic_exchange_explicit(&helixDiagAtExitRegistered, true,
-                                  memory_order_acq_rel)) {
-        atexit(helixFlushDiagnosticsOnExit);
-    }
-#endif
     // Note: Like CommixGC, do NOT join background GC daemon threads in atexit.
     // Signal Dispatcher (PR #5809) or Runtime.exit may invoke stdlib.exit()
     // while daemon mutator threads and background GC cycles are active; joining

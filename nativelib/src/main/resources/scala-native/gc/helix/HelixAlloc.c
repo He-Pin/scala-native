@@ -504,11 +504,11 @@ void HelixHeap_UndoCopy(HelixHeap *heap, HelixAllocBuffer *plab, void *copy,
                         size_t alignedSize) {
     if (copy == NULL)
         return;
-        // Called exclusively on TryInstallForwarding CAS loss before
-        // allocBitmap publication: scrub the unpublished header and pre-armed
-        // 0x7U lockWord before rewinding the PLAB cursor so linear/diagnostic
-        // walkers never observe an abandoned half-header in [cursor, limit) or
-        // super-regions.
+    // Called exclusively on TryInstallForwarding CAS loss before
+    // allocBitmap publication: scrub the unpublished header and pre-armed
+    // 0x7U lockWord before rewinding the PLAB cursor so linear/diagnostic
+    // walkers never observe an abandoned half-header in [cursor, limit) or
+    // super-regions.
 #ifdef GC_ASSERTIONS
     assert(!HelixBitmap_Test(&heap->allocBitmap,
                              HelixHeap_GranuleIndex(heap, (uintptr_t)copy)));
@@ -1775,7 +1775,9 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                                      memory_order_acquire) ||
                 atomic_load_explicit(&heap->oldGroupEvacActive,
                                      memory_order_acquire) ||
-                atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
+                atomic_load_explicit(&heap->oldGcActive,
+                                     memory_order_acquire) ||
+                atomic_load_explicit(&heap->bgOldRunning, memory_order_acquire);
             uint32_t waitSpan =
                 (trySuper && activeGcStalls + idleStalls == 0 && gcRunning)
                     ? HELIX_MEDIUM_SUPER_SPAN
@@ -1958,10 +1960,14 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                 *outUsedTlab = false;
                 return directMem;
             }
-            bool evacRunning = atomic_load_explicit(&heap->youngGcActive,
-                                                    memory_order_acquire) ||
-                               atomic_load_explicit(&heap->oldGroupEvacActive,
-                                                    memory_order_acquire);
+            bool evacRunning =
+                atomic_load_explicit(&heap->youngGcActive,
+                                     memory_order_acquire) ||
+                atomic_load_explicit(&heap->oldGroupEvacActive,
+                                     memory_order_acquire) ||
+                atomic_load_explicit(&heap->oldGcActive,
+                                     memory_order_acquire) ||
+                atomic_load_explicit(&heap->bgOldRunning, memory_order_acquire);
             if (medStalls < 2 || (evacRunning && medStalls < 8)) {
                 medStalls++;
                 handleAllocationStall(heap, 1U, medEntryFull, true);
@@ -2148,7 +2154,9 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         bool evacRunning =
             atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
             atomic_load_explicit(&heap->oldGroupEvacActive,
-                                 memory_order_acquire);
+                                 memory_order_acquire) ||
+            atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ||
+            atomic_load_explicit(&heap->bgOldRunning, memory_order_acquire);
         if (smallStalls < 2 || (evacRunning && smallStalls < 8)) {
             smallStalls++;
             handleAllocationStall(heap, 1U, smallEntryFull, true);

@@ -54,15 +54,31 @@ extern HelixMembarrierFlag HelixSynchronizer_membarrier;
 #endif
 #endif
 
+// On x86 / x86_64, `HelixMutatorThread_Admit`'s lock-free fast path already
+// executes a hardware `lock cmpxchg` on `self->stackTop`, which supplies a full
+// StoreLoad (`seq_cst`) memory barrier with zero additional instructions. Using
+// `memory_order_seq_cst` directly on that CAS and on the paired `stopThreads`
+// load eliminates cross-CPU Linux `membarrier(PRIVATE_EXPEDITED)` IPIs on every
+// STW pause at zero mutator fast-path cost. Weakly ordered Linux architectures
+// (ARM64, RISC-V, ARM, PPC64) keep the asymmetric `membarrier` pair so their
+// Admit CAS remains relaxed.
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) ||             \
+    defined(_M_AMD64) || defined(_M_IX86)
+#define HELIX_ADMIT_CAS_IMPLIES_SEQ_CST 1
+#else
+#define HELIX_ADMIT_CAS_IMPLIES_SEQ_CST 0
+#endif
+
 // Asymmetric safepoint handshake barrier pair (Linux
 // membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED)):
-// - Fast side (HelixMutatorThread_Admit): compiles to a compiler-only
-//   atomic_signal_fence(memory_order_seq_cst) when Linux membarrier is
-//   registered, eliminating hardware mfence/dmb on every @blocking return.
+// - Fast side (HelixMutatorThread_Admit): on weak-memory Linux architectures
+//   compiles to a compiler-only atomic_signal_fence(memory_order_seq_cst) when
+//   Linux membarrier is registered, eliminating hardware dmb/fence on every
+//   @blocking return.
 // - Heavy side (acquireCommonLocked STW entry): issues
 //   syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0) once per STW
-//   after suspendThreads(), falling back to symmetric seq_cst fences when
-//   unavailable or disabled via GC_HELIX_MEMBARRIER=0.
+//   after publishing stopThreads=true when enabled, or a local symmetric
+//   seq_cst fence when unavailable, disabled, or subsumed by x86 lock cmpxchg.
 static inline void HelixSynchronizer_AsymmetricFastBarrier(void) {
 #if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
     if (LIKELY(atomic_load_explicit(&HelixSynchronizer_membarrier.enabled,
