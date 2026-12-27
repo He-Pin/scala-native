@@ -1012,14 +1012,39 @@ test_wave2b0_verify_quarantine_stress_evac_race_jitter_and_policy(void) {
 // =============================================================================
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
 // What the end of a concurrent Old cycle looks like to a caller that waits.
-static void *endRunningOldCycleThread(void *unused) {
-    (void)unused;
+static _Atomic(uint32_t) g_explicitBgWeakCbHits = 0U;
+static void explicitBgWeakCallbackStub(void) {
+    atomic_fetch_add_explicit(&g_explicitBgWeakCbHits, 1U,
+                              memory_order_acq_rel);
+}
+
+static void *endRunningOldCycleThread(void *arg) {
+    bool finishSecondBgCycle = (arg != NULL);
     usleep(20000);
     GCHooks_markStarted();
     GCHooks_markCompleted();
     atomic_fetch_add_explicit(&helixHeap.oldGcCount, 1ULL,
                               memory_order_acq_rel);
+    if (!finishSecondBgCycle) {
+        atomic_store_explicit(&helixHeap.oldGcActive, false,
+                              memory_order_release);
+        HelixHeap_NotifyGcProgress(&helixHeap);
+        return NULL;
+    }
+    // Simulate background coordinator immediately starting and finishing the
+    // post-call Old cycle (which clears a weak reference) while holding
+    // `explicitGcActive`.
+    HelixHeap_NotifyGcProgress(&helixHeap);
+    usleep(15000);
+    atomic_store_explicit(&helixHeap.weakRefsCollectedPending, true,
+                          memory_order_release);
+    GCHooks_markStarted();
+    GCHooks_markCompleted();
+    atomic_fetch_add_explicit(&helixHeap.oldGcCount, 1ULL,
+                              memory_order_acq_rel);
     atomic_store_explicit(&helixHeap.oldGcActive, false, memory_order_release);
+    atomic_store_explicit(&helixHeap.explicitGcActive, false,
+                          memory_order_release);
     HelixHeap_NotifyGcProgress(&helixHeap);
     return NULL;
 }
@@ -1463,6 +1488,36 @@ test_wave2b1_memory_control_cgroup_softmax_pretouch_and_epsilon(void) {
                                         memory_order_acquire) >= o1 + 2ULL ||
                    atomic_load_explicit(&helixHeap.fullGcCount,
                                         memory_order_acquire) > f1);
+
+            // Also verify that when CollectExplicit waits on a background Old
+            // cycle (`explicitGcActive` held by background worker) that arms
+            // `weakRefsCollectedPending`, the returning mutator delivers
+            // `weakRefCallback` before CollectExplicit returns.
+            WeakReferencesCollectedCallback prevCb = atomic_load_explicit(
+                &helixHeap.weakRefCallback, memory_order_acquire);
+            bool prevInit = currentThreadInfo.isInitialized;
+            currentThreadInfo.isInitialized = true;
+            atomic_store_explicit(&g_explicitBgWeakCbHits, 0U,
+                                  memory_order_release);
+            atomic_store_explicit(&helixHeap.weakRefCallback,
+                                  explicitBgWeakCallbackStub,
+                                  memory_order_release);
+            atomic_store_explicit(&helixHeap.oldGcActive, true,
+                                  memory_order_release);
+            atomic_store_explicit(&helixHeap.explicitGcActive, true,
+                                  memory_order_release);
+            pthread_t bgTid;
+            assert(pthread_create(&bgTid, NULL, endRunningOldCycleThread,
+                                  (void *)1) == 0);
+            HelixCollector_CollectExplicit(&helixHeap);
+            assert(pthread_join(bgTid, NULL) == 0);
+            assert(atomic_load_explicit(&g_explicitBgWeakCbHits,
+                                        memory_order_acquire) >= 1U);
+            assert(!atomic_load_explicit(&helixHeap.weakRefsCollectedPending,
+                                         memory_order_acquire));
+            atomic_store_explicit(&helixHeap.weakRefCallback, prevCb,
+                                  memory_order_release);
+            currentThreadInfo.isInitialized = prevInit;
         }
 #endif
         HelixMemoryControl_SetPretouchEnabled(&helixHeap, savedPretouch);

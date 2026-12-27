@@ -730,6 +730,16 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
         enteredChasing = true;
     }
 
+    // Ask whether an Old cycle already runs before reading `oldGcCount`, so a
+    // pre-stall cycle that finishes with zero reclaimed regions cannot satisfy
+    // the zero-progress `lastOldGcCountOnYoungSkip` shortcut and skip a fresh
+    // post-stall Old collection.
+    const uint64_t entryRunningOld =
+        atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ? 1ULL
+                                                                       : 0ULL;
+    const uint64_t minFreshOldGcCount =
+        atomic_load_explicit(&heap->oldGcCount, memory_order_acquire) +
+        entryRunningOld;
     bool triedFreshOldThisStall = false;
     uint32_t lastNoProgressYoungR = UINT32_MAX;
     uint32_t idleSteps = 0U;
@@ -896,7 +906,7 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
                 &heap->freeRegionCount, memory_order_acquire);
             uint64_t curOldCnt =
                 atomic_load_explicit(&heap->oldGcCount, memory_order_acquire);
-            if (freeBeforeOld == 0U &&
+            if (freeBeforeOld == 0U && curOldCnt > minFreshOldGcCount &&
                 atomic_load_explicit(&heap->lastOldGcCountOnYoungSkip,
                                      memory_order_acquire) == curOldCnt) {
                 break;

@@ -1750,6 +1750,7 @@ void HelixCollector_CollectExplicit(HelixHeap *heap) {
                                          startFullGcCount, isMutator);
         }
     }
+    HelixCollector_InvokePendingWeakRefCallback(heap, isMutator);
 }
 
 SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, bool, helixInWeakRefCallback,

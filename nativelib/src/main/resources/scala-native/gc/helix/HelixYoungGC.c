@@ -2107,22 +2107,29 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     // (Concurrent Mark), Phase 2 (Grouping), Phase 3 (RSet build), between
     // Phase 4 Groups, and preemptively inside Phase 4.2/4.3/4.3b once Old
     // Phase 4 yields its worker pool and opens `youngGcBlocked`.
+    const uint64_t runningYoung =
+        atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ? 1ULL
+                                                                         : 0ULL;
     uint64_t entryYoungGcCount =
         atomic_load_explicit(&heap->youngGcCount, memory_order_acquire);
+    uint64_t minFreshYoungGcCount = entryYoungGcCount + runningYoung;
     for (;;) {
+        uint64_t curYoungGcCount =
+            atomic_load_explicit(&heap->youngGcCount, memory_order_acquire);
         if (deduplicateStall && callerIsMutator &&
-            atomic_load_explicit(&heap->youngGcCount, memory_order_acquire) !=
-                entryYoungGcCount) {
+            curYoungGcCount != entryYoungGcCount) {
             // A sibling mutator or background coordinator completed a Young GC
             // while we waited: skip redundant back-to-back 1-region convoy YGCs
-            // when headroom is restored or all remaining Young regions are
+            // immediately when free headroom is restored, or when a Young cycle
+            // that began after our call found all remaining Young regions
             // pinned during an active Old GC.
             if (atomic_load_explicit(&heap->freeRegionCount,
                                      memory_order_acquire) >
                 HelixHeap_EffectiveMutatorMinFree(heap)) {
                 return false;
             }
-            if (atomic_load_explicit(&heap->oldGcActive,
+            if (curYoungGcCount > minFreshYoungGcCount &&
+                atomic_load_explicit(&heap->oldGcActive,
                                      memory_order_acquire)) {
                 uint32_t yNow = atomic_load_explicit(&heap->youngRegionCount,
                                                      memory_order_acquire);
@@ -3153,7 +3160,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                               memory_order_release);
     }
 
-    atomic_fetch_add_explicit(&heap->youngGcCount, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&heap->youngGcCount, 1, memory_order_release);
     atomic_store_explicit(&heap->lastAnyGcEndNs, nowNs, memory_order_release);
     uint64_t fyT5 = dbgTiming ? Time_current_nanos() : 0ULL;
     HelixSynchronizer_Release(callerIsMutator);
