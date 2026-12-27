@@ -246,6 +246,45 @@ define i1 @compared_left(ptr %slot, ptr %other) gc "statepoint-example" {
   %c = icmp eq i32 %n, %m
   ret i1 %c
 }
+
+; Both objects are known to the base, but on the wrong sides.
+define i64 @base_swapped(i1 %c, ptr addrspace(1) %a, ptr addrspace(1) %b) gc "statepoint-example" {
+  %fa = getelementptr i8, ptr addrspace(1) %a, i64 8
+  %fb = getelementptr i8, ptr addrspace(1) %b, i64 8
+  %f = select i1 %c, ptr addrspace(1) %fa, ptr addrspace(1) %fb
+  %o = select i1 %c, ptr addrspace(1) %b, ptr addrspace(1) %a
+  %t = call token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 0, i32 0, ptr elementtype(void ()) @stop, i32 0, i32 0, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) %f, ptr addrspace(1) %o) ]
+  %p = call ptr addrspace(1) @llvm.experimental.gc.relocate.p1(token %t, i32 1, i32 0)
+  %v = load i64, ptr addrspace(1) %p
+  ret i64 %v
+}
+
+; An address from before the statepoint is no match for one from after it.
+define i1 @int_old_and_new(ptr addrspace(1) %o) gc "statepoint-example" {
+  %i = ptrtoint ptr addrspace(1) %o to i64
+  %t = call token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 0, i32 0, ptr elementtype(void ()) @stop, i32 0, i32 0, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) %o) ]
+  %r = call ptr addrspace(1) @llvm.experimental.gc.relocate.p1(token %t, i32 0, i32 0)
+  %n = ptrtoint ptr addrspace(1) %r to i64
+  %c = icmp eq i64 %i, %n
+  ret i1 %c
+}
+
+; Each call pins the object by the name that the call before gave it.
+define void @raw_pinned_in_loop(ptr addrspace(1) %o) gc "statepoint-example" {
+entry:
+  %raw = addrspacecast ptr addrspace(1) %o to ptr
+  br label %loop
+loop:
+  %l = phi ptr addrspace(1) [ %o, %entry ], [ %r, %loop ]
+  %pin = getelementptr i8, ptr addrspace(1) %l, i64 1
+  %t = call token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 0, i32 0, ptr elementtype(void (ptr)) @use, i32 1, i32 0, ptr %raw, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) %l, ptr addrspace(1) %pin) ]
+  %r = call ptr addrspace(1) @llvm.experimental.gc.relocate.p1(token %t, i32 0, i32 0)
+  %p = call ptr addrspace(1) @llvm.experimental.gc.relocate.p1(token %t, i32 1, i32 1) "helix-pin-relocation"
+  %m = call i1 @more() "gc-leaf-function"
+  br i1 %m, label %loop, label %done
+done:
+  ret void
+}
 EOF
 run_case by_hand
 expect_kinds by_hand ref_kept ""
@@ -265,6 +304,9 @@ expect_kinds by_hand base_is_field base
 expect_kinds by_hand base_is_static_field ""
 expect_kinds by_hand struct_left ref
 expect_kinds by_hand compared_left i32
+expect_kinds by_hand base_swapped base
+expect_kinds by_hand int_old_and_new raw
+expect_kinds by_hand raw_pinned_in_loop ""
 echo "PASS: by_hand"
 
 # ---------------------------------------------------------------------------
@@ -337,9 +379,17 @@ latch:
 done:
   ret ptr addrspace(1) %derived
 }
+
+; A frozen address points into the same object.
+define ptr addrspace(1) @frozen(ptr addrspace(1) %a) gc "statepoint-example" {
+  %field = getelementptr i8, ptr addrspace(1) %a, i64 16
+  %f = freeze ptr addrspace(1) %field
+  call void @stop()
+  ret ptr addrspace(1) %f
+}
 EOF
 run_case base_of_base
-for fn in nested nested_select nested_objects; do
+for fn in nested nested_select nested_objects frozen; do
   expect_kinds base_of_base "$fn" ""
 done
 # One base for each PHI node and select, not one for every value asked about.
@@ -419,5 +469,34 @@ for round in 1 2 3 4 5 6 7 8; do
     fail "field_first: round $round made other code"
 done
 echo "PASS: field_first"
+
+# ---------------------------------------------------------------------------
+# A handler that ends in a call which unwinds to the same handler.
+# ---------------------------------------------------------------------------
+cat > "$WORK_DIR/handler_loop.ll" << 'EOF'
+target triple = "x86_64-pc-linux-gnu"
+
+declare void @stop()
+declare i32 @personality(...)
+
+define ptr addrspace(1) @handler_loop(ptr addrspace(1) %a) gc "statepoint-example" personality ptr @personality {
+entry:
+  %first = getelementptr i8, ptr addrspace(1) %a, i64 8
+  invoke void @stop() to label %done unwind label %handler
+handler:
+  %o = phi ptr addrspace(1) [ %first, %entry ], [ %next, %handler ]
+  %x = landingpad { ptr, i32 } cleanup
+  %next = getelementptr i8, ptr addrspace(1) %o, i64 8
+  invoke void @stop() to label %done unwind label %handler
+done:
+  %r = phi ptr addrspace(1) [ %first, %entry ], [ %next, %handler ]
+  ret ptr addrspace(1) %r
+}
+EOF
+run_case handler_loop
+expect_kinds handler_loop handler_loop ""
+grep -q '^handler.lpbody:' "$WORK_DIR/handler_loop.out.ll" ||
+  fail "handler_loop: the landing pad was not split"
+echo "PASS: handler_loop"
 
 echo "All root check tests passed."

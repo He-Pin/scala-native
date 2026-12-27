@@ -303,7 +303,8 @@ static bool markPureBaseSubgraph(Value *Root, DenseMap<Value *, Value *> &Cache,
       }
       continue;
     }
-    if (isa<GetElementPtrInst>(Cur) || isa<BitCastInst>(Cur)) {
+    if (isa<GetElementPtrInst>(Cur) || isa<BitCastInst>(Cur) ||
+        isa<FreezeInst>(Cur)) {
       markNonPurePath(Cur);
       return false;
     }
@@ -404,7 +405,8 @@ static Value *resolveBasePointerImpl(Value *V,
       }
       if (auto *GEP = dyn_cast<GetElementPtrInst>(Cur)) {
         Cur = GEP->getPointerOperand();
-      } else if (isa<BitCastInst>(Cur) || isa<AddrSpaceCastInst>(Cur)) {
+      } else if (isa<BitCastInst>(Cur) || isa<AddrSpaceCastInst>(Cur) ||
+                 isa<FreezeInst>(Cur)) {
         Cur = I->getOperand(0);
       } else {
         break;
@@ -419,9 +421,10 @@ static Value *resolveBasePointerImpl(Value *V,
   if (auto *GEP = dyn_cast<GetElementPtrInst>(V)) {
     Base = resolveBasePointerImpl(GEP->getPointerOperand(), Cache, KnownNonPure,
                                   Visiting, Call, LocalDeps, KeepNonGC);
-  } else if (auto *BC = dyn_cast<BitCastInst>(V)) {
-    Base = resolveBasePointerImpl(BC->getOperand(0), Cache, KnownNonPure,
-                                  Visiting, Call, LocalDeps, KeepNonGC);
+  } else if (isa<BitCastInst>(V) || isa<FreezeInst>(V)) {
+    Base = resolveBasePointerImpl(cast<Instruction>(V)->getOperand(0), Cache,
+                                  KnownNonPure, Visiting, Call, LocalDeps,
+                                  KeepNonGC);
   } else if (auto *ASC = dyn_cast<AddrSpaceCastInst>(V)) {
     Value *Src = ASC->getPointerOperand();
     if (isGCPtrType(Src->getType())) {
@@ -823,6 +826,9 @@ static unsigned splitSharedLandingPads(Function &F) {
     BasicBlock::iterator FirstNonLP = LP->getFirstInsertionPt();
     BasicBlock *LPBody =
         LP->splitBasicBlock(FirstNonLP, LP->getName() + ".lpbody");
+    // An invoke at the end of the handler that unwinds to it again, as in a
+    // loop, is in the new block now.
+    std::replace(Preds.begin(), Preds.end(), LP, LPBody);
 
     // Move any existing PHINodes from LP into LPBody (before LPI's merge PHI).
     SmallVector<PHINode *, 4> OrigPhis;

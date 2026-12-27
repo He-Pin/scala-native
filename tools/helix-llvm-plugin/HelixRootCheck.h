@@ -82,7 +82,7 @@ public:
       (K == Ref ? Refs : K == Raw ? Raws : Compresseds)++;
       for (Use &U : V->uses()) {
         const Instruction *Left = leftBehindBy(U, K);
-        if (!Left) continue;
+        if (!Left || comparesOldOnly(U)) continue;
         Found++;
         OS << "[HelixSP ROOT CHECK] fn=" << F.getName() << " kind=" << name(K)
            << "\n  value:     " << *V << "\n  statepoint:" << *Left
@@ -147,10 +147,8 @@ private:
       Value *Base = R->getBasePtr(), *Derived = R->getDerivedPtr();
       Value *Wrong = fieldIn(Base);
       if (!Wrong && Base != Derived) {
-        const auto OfBase = origins(Base);
-        for (Value *O : origins(Derived)) {
-          if (!OfBase.count(O)) Wrong = O;
-        }
+        Pairs Assumed;
+        if (!sameObject(Derived, Base, Assumed)) Wrong = objectOf(Derived);
       }
       if (!Wrong) continue;
       Found++;
@@ -403,11 +401,39 @@ private:
       } else if (isa<CastInst>(I) || isa<GetElementPtrInst>(I) ||
                  isa<FreezeInst>(I)) {
         V = I->getOperand(0);
+      } else if (Value *Only = onlyInput(I)) {
+        V = Only;
       } else {
         break;
       }
     }
     return V;
+  }
+
+  // The one value that a PHI node merges with itself, or null: an object that
+  // is relocated in a loop, for one.
+  static llvm::Value *onlyInput(llvm::Instruction *I) {
+    using namespace llvm;
+    auto *P = dyn_cast<PHINode>(I);
+    if (!P) return nullptr;
+    Value *Only = nullptr;
+    for (Value *In : P->incoming_values()) {
+      for (unsigned Steps = 0; Steps < 1000; Steps++) {
+        if (auto *R = dyn_cast<GCRelocateInst>(In)) {
+          In = R->getDerivedPtr();
+        } else if (auto *G = dyn_cast<GetElementPtrInst>(In)) {
+          In = G->getPointerOperand();
+        } else if (isa<FreezeInst>(In) || isa<CastInst>(In)) {
+          In = cast<Instruction>(In)->getOperand(0);
+        } else {
+          break;
+        }
+      }
+      if (In == P || In == Only) continue;
+      if (Only) return nullptr;
+      Only = In;
+    }
+    return Only;
   }
 
   using Pairs = llvm::SmallDenseSet<std::pair<llvm::Value *, llvm::Value *>, 8>;
@@ -432,7 +458,13 @@ private:
       return sameObject(S->getTrueValue(), T->getTrueValue(), Assumed) &&
              sameObject(S->getFalseValue(), T->getFalseValue(), Assumed);
     }
-    return false;
+    if (P) {
+      return all_of(P->incoming_values(), [&](Value *In) {
+        return sameObject(In, Pin, Assumed);
+      });
+    }
+    return S && sameObject(S->getTrueValue(), Pin, Assumed) &&
+           sameObject(S->getFalseValue(), Pin, Assumed);
   }
 
   bool isPinnedAt(llvm::Value *V, const llvm::GCStatepointInst *SP) {
@@ -475,8 +507,8 @@ private:
     SmallPtrSet<const Instruction *, 8> Seen;
     while (!Work.empty()) {
       const Instruction *Cur = Work.pop_back_val();
-      if (!Seen.insert(Cur).second || isa<ICmpInst>(Cur) ||
-          Cur->getOpcode() == Instruction::Sub) {
+      if (!Seen.insert(Cur).second || Cur->getOpcode() == Instruction::Sub ||
+          (Cur != I && isa<ICmpInst>(Cur))) {
         continue;
       }
       if (!isa<PHINode>(Cur) && !isa<SelectInst>(Cur) &&
@@ -486,6 +518,17 @@ private:
       for (const User *U : Cur->users()) Work.push_back(cast<Instruction>(U));
     }
     return false;
+  }
+
+  // Whether `U` compares an address held as an integer with one that is as old
+  // or that is none.
+  bool comparesOldOnly(llvm::Use &U) {
+    using namespace llvm;
+    auto *C = dyn_cast<ICmpInst>(U.getUser());
+    if (!C || !U->getType()->isIntegerTy(64)) return false;
+    Use &Other = C->getOperandUse(1 - U.getOperandNo());
+    auto It = Tracked.find(Other.get());
+    return It == Tracked.end() || leftBehindBy(Other, It->second);
   }
 
   // The statepoint between the definition of the value and its use `U`.
