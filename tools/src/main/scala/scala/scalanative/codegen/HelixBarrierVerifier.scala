@@ -2064,8 +2064,10 @@ private[scalanative] object HelixBarrierVerifier {
         var hasUnwind = false
         val visited = mutable.ArrayBuffer.empty[Set[Long]]
         blk.inEdges.foreach { e =>
-          if (e.next.isInstanceOf[nir.Next.Unwind]) hasUnwind = true
-          else origOutSafePtrs.get(e.from).foreach(visited += _)
+          if (loweredCfg.blockOption(e.from.id).isDefined) {
+            if (e.next.isInstanceOf[nir.Next.Unwind]) hasUnwind = true
+            else origOutSafePtrs.get(e.from).foreach(visited += _)
+          }
         }
         if (hasUnwind || visited.isEmpty) Set.empty
         else {
@@ -2147,9 +2149,16 @@ private[scalanative] object HelixBarrierVerifier {
 
       val origWl = mutable.Queue.empty[Block]
       val inOrigWl = mutable.Set.empty[Block]
+      // `Lower` (`Lower.scala:368,602-623`) emits every original block label
+      // verbatim with its original `blk.id`, and `UseDef.eliminateDeadCode`
+      // preserves every reachable block label unchanged; only blocks that became
+      // provably unreachable during lowering (e.g., dead unwind handlers of
+      // non-nullable `Fieldload`/`Unbox`) are absent from `loweredCfg`.
       origCfg.all.foreach { b =>
-        origWl.enqueue(b)
-        inOrigWl += b
+        if (loweredCfg.blockOption(b.id).isDefined) {
+          origWl.enqueue(b)
+          inOrigWl += b
+        }
       }
       while (origWl.nonEmpty) {
         val blk = origWl.dequeue()
@@ -2160,112 +2169,116 @@ private[scalanative] object HelixBarrierVerifier {
         if (!origOutSafePtrs.get(blk).contains(nOut)) {
           origOutSafePtrs(blk) = nOut
           blk.outEdges.foreach { e =>
-            if (inOrigWl.add(e.to)) origWl.enqueue(e.to)
+            if (loweredCfg.blockOption(e.to.id).isDefined && inOrigWl.add(e.to)) {
+              origWl.enqueue(e.to)
+            }
           }
         }
       }
 
-      // Post-convergence V2-B check over `origCfg`
+      // Post-convergence V2-B check over `origCfg` blocks surviving into `loweredCfg`
       origCfg.all.foreach { blk =>
-        val safePtrs = mutable.Set.empty[Long] ++= origInSafePtrs.getOrElse(blk, Set.empty)
-        var deadAfterNothing = false
-        blk.insts.foreach {
-          case nir.Inst.Let(id, op, _) if !deadAfterNothing =>
-            op match {
-              case nir.Op.Conv(
-                    conv @ (nir.Conv.Bitcast | nir.Conv.Inttoptr),
-                    toty,
-                    origVal
-                  ) if isHelixReferenceType(toty) && !isHelixReferenceType(origVal.ty) =>
-                val elidable =
-                  isHelixConstantNonHeap(origVal) ||
-                    progAnalysis.isImmortalOrOffHeapType(toty) ||
-                    (origVal match {
-                      case nir.Val.Local(s, _) =>
-                        origStackIds.contains(s.id) ||
-                          (conv == nir.Conv.Bitcast && safePtrs.contains(s.id))
-                      case _ => false
-                    })
-                if (!elidable) {
-                  if (loweredDefinedIds.contains(id.id)) {
-                    // Strict V2-B: `id` itself MUST be bound to an LVB-resolved output!
-                    if (!lvbResolvedOutputs.contains(canonId(id.id))) {
-                      fail(
-                        defnName,
-                        "V2",
-                        s"Raw-to-reference conversion %${id.id} (${op.show}) is not bound to an LVB-resolved output"
-                      )
-                    }
-                  } else if (origLiveIds.contains(id.id)) {
-                    // `Let(id, Op.Copy(resolved))` was copy-folded by DCE: `origVal`
-                    // must have entered a valid LVB call!
-                    val enteredLvb = origVal match {
-                      case nir.Val.Local(s, _) if loweredDefinedIds.contains(s.id) =>
-                        validLvbInputIds.contains(canonId(s.id))
-                      case _ =>
-                        false
-                    }
-                    if (!enteredLvb) {
-                      fail(
-                        defnName,
-                        "V2",
-                        s"Copy-folded raw-to-reference conversion %${id.id} (${op.show}) is missing Loaded Value Barrier"
-                      )
+        if (loweredCfg.blockOption(blk.id).isDefined) {
+          val safePtrs = mutable.Set.empty[Long] ++= origInSafePtrs.getOrElse(blk, Set.empty)
+          var deadAfterNothing = false
+          blk.insts.foreach {
+            case nir.Inst.Let(id, op, _) if !deadAfterNothing =>
+              op match {
+                case nir.Op.Conv(
+                      conv @ (nir.Conv.Bitcast | nir.Conv.Inttoptr),
+                      toty,
+                      origVal
+                    ) if isHelixReferenceType(toty) && !isHelixReferenceType(origVal.ty) =>
+                  val elidable =
+                    isHelixConstantNonHeap(origVal) ||
+                      progAnalysis.isImmortalOrOffHeapType(toty) ||
+                      (origVal match {
+                        case nir.Val.Local(s, _) =>
+                          origStackIds.contains(s.id) ||
+                            (conv == nir.Conv.Bitcast && safePtrs.contains(s.id))
+                        case _ => false
+                      })
+                  if (!elidable) {
+                    if (loweredDefinedIds.contains(id.id)) {
+                      // Strict V2-B: `id` itself MUST be bound to an LVB-resolved output!
+                      if (!lvbResolvedOutputs.contains(canonId(id.id))) {
+                        fail(
+                          defnName,
+                          "V2",
+                          s"Raw-to-reference conversion %${id.id} (${op.show}) is not bound to an LVB-resolved output"
+                        )
+                      }
+                    } else if (origLiveIds.contains(id.id)) {
+                      // `Let(id, Op.Copy(resolved))` was copy-folded by DCE: `origVal`
+                      // must have entered a valid LVB call!
+                      val enteredLvb = origVal match {
+                        case nir.Val.Local(s, _) if loweredDefinedIds.contains(s.id) =>
+                          validLvbInputIds.contains(canonId(s.id))
+                        case _ =>
+                          false
+                      }
+                      if (!enteredLvb) {
+                        fail(
+                          defnName,
+                          "V2",
+                          s"Copy-folded raw-to-reference conversion %${id.id} (${op.show}) is missing Loaded Value Barrier"
+                        )
+                      }
                     }
                   }
-                }
 
-              case nir.Op.Conv(nir.Conv.Bitcast, nir.Type.Ptr, v) if isHelixReferenceType(v.ty) =>
-                safePtrs += id.id
-              case nir.Op.Copy(nir.Val.Local(s, _)) =>
-                if (safePtrs.contains(s.id)) safePtrs += id.id
-              case _: nir.Op.Classalloc | _: nir.Op.Arrayalloc =>
-                safePtrs.clear()
-              case nir.Op.Call(callTy, nir.Val.Global(callee, _), args) =>
-                val (allocSatb, _) = HelixLoweringAnalysis.allocCallFreshness(callee, args)
-                if (allocSatb || progAnalysis.freshSatbFreeReturnMethods.contains(callee) || !progAnalysis.isSafepointFreeCallee(callee)) {
+                case nir.Op.Conv(nir.Conv.Bitcast, nir.Type.Ptr, v) if isHelixReferenceType(v.ty) =>
+                  safePtrs += id.id
+                case nir.Op.Copy(nir.Val.Local(s, _)) =>
+                  if (safePtrs.contains(s.id)) safePtrs += id.id
+                case _: nir.Op.Classalloc | _: nir.Op.Arrayalloc =>
                   safePtrs.clear()
-                }
-                if (callTy.ret == nir.Type.Ptr) {
-                  val isResolvedRet =
-                    allocSatb ||
-                      progAnalysis.freshSatbFreeReturnMethods.contains(callee) ||
-                      (callee match {
-                        case nir.Global.Member(_, sig) => sig == Lower.ObjectRttiName.sig
-                        case _                         => false
-                      }) ||
-                      externName(callee).exists { nm =>
-                        nm == "scalanative_GC_helix_alloc_immortal" ||
-                        nm == GCHelixWeakRefGetName ||
-                        RawAtomicLoadOrExchangeExterns.contains(nm) ||
-                        HelixResolvedAtomicRefLoadExterns.contains(nm)
-                      }
-                  if (isResolvedRet) safePtrs += id.id
-                }
-              case _: nir.Op.Call =>
-                safePtrs.clear()
-              case isOrAs @ (_: nir.Op.Is | _: nir.Op.As) =>
-                if (!HelixLoweringAnalysis.isSafepointFreeIsOrAs(isOrAs)) {
+                case nir.Op.Call(callTy, nir.Val.Global(callee, _), args) =>
+                  val (allocSatb, _) = HelixLoweringAnalysis.allocCallFreshness(callee, args)
+                  if (allocSatb || progAnalysis.freshSatbFreeReturnMethods.contains(callee) || !progAnalysis.isSafepointFreeCallee(callee)) {
+                    safePtrs.clear()
+                  }
+                  if (callTy.ret == nir.Type.Ptr) {
+                    val isResolvedRet =
+                      allocSatb ||
+                        progAnalysis.freshSatbFreeReturnMethods.contains(callee) ||
+                        (callee match {
+                          case nir.Global.Member(_, sig) => sig == Lower.ObjectRttiName.sig
+                          case _                         => false
+                        }) ||
+                        externName(callee).exists { nm =>
+                          nm == "scalanative_GC_helix_alloc_immortal" ||
+                          nm == GCHelixWeakRefGetName ||
+                          RawAtomicLoadOrExchangeExterns.contains(nm) ||
+                          HelixResolvedAtomicRefLoadExterns.contains(nm)
+                        }
+                    if (isResolvedRet) safePtrs += id.id
+                  }
+                case _: nir.Op.Call =>
                   safePtrs.clear()
-                }
-              case nir.Op.Module(mName) =>
-                val isConstMod = meta.analysis.infos.get(mName).exists {
-                  case c: Class => c.isConstantModule
-                  case _        => false
-                }
-                if (!isConstMod) safePtrs.clear()
-              case _: nir.Op.Lambda =>
-                if (!origStackIds.contains(id.id)) safePtrs.clear()
-              case nir.Op.Method(v, _) if v.ty == nir.Type.Null =>
+                case isOrAs @ (_: nir.Op.Is | _: nir.Op.As) =>
+                  if (!HelixLoweringAnalysis.isSafepointFreeIsOrAs(isOrAs)) {
+                    safePtrs.clear()
+                  }
+                case nir.Op.Module(mName) =>
+                  val isConstMod = meta.analysis.infos.get(mName).exists {
+                    case c: Class => c.isConstantModule
+                    case _        => false
+                  }
+                  if (!isConstMod) safePtrs.clear()
+                case _: nir.Op.Lambda =>
+                  if (!origStackIds.contains(id.id)) safePtrs.clear()
+                case nir.Op.Method(v, _) if v.ty == nir.Type.Null =>
+                  deadAfterNothing = true
+                  safePtrs.clear()
+                case _ => ()
+              }
+              if (op.resty == nir.Type.Nothing) {
                 deadAfterNothing = true
                 safePtrs.clear()
-              case _ => ()
-            }
-            if (op.resty == nir.Type.Nothing) {
-              deadAfterNothing = true
-              safePtrs.clear()
-            }
-          case _ => ()
+              }
+            case _ => ()
+          }
         }
       }
     }
@@ -2633,67 +2646,74 @@ private[scalanative] object HelixBarrierVerifier {
       }
 
       origCfg.all.foreach { blk =>
-        var deadAfterNothing = false
-        blk.insts.foreach {
-          case nir.Inst.Let(_, op, unwind) if !deadAfterNothing =>
-            if (unwind != nir.Next.None) countNextEscapes(unwind)
-            op match {
-              case nir.Op.Fieldstore(_, _, _, v) if isBoxedPtrVal(v) =>
-                recordOrigEscapeVal(v)
-              case nir.Op.Arraystore(_, _, _, v) if isBoxedPtrVal(v) =>
-                recordOrigEscapeVal(v)
-              case nir.Op.Store(_, _, v, _, _) if isBoxedPtrVal(v) =>
-                recordOrigEscapeVal(v)
-              case nir.Op.Varstore(nir.Val.Local(_, nir.Type.Var(vTy)), v) if isBoxedPtrVal(v) && !isBoxedPtrType(vTy) =>
-                recordOrigEscapeVal(v)
-              case nir.Op.Insert(_, v, _) if isBoxedPtrVal(v) =>
-                recordOrigEscapeVal(v)
-              case nir.Op.Lambda(_, _, captures) =>
-                captures.filter(isBoxedPtrVal).foreach(recordOrigEscapeVal)
-              case nir.Op.Arrayalloc(_, arrVal: nir.Val.ArrayValue, _) if arrVal.values.exists(!_.isCanonical) =>
-                arrVal.values.filter(isBoxedPtrVal).foreach(recordOrigEscapeVal)
-              case nir.Op.As(ty: nir.Type.RefKind, obj)
-                  if obj.ty.isInstanceOf[nir.Type.RefKind] &&
-                    isBoxedPtrVal(obj) && !isBoxedPtrType(ty) =>
-                recordOrigEscapeVal(obj)
-              case nir.Op.Conv(nir.Conv.Bitcast | nir.Conv.Ptrtoint, toty, v) if isBoxedPtrVal(v) && !isBoxedPtrType(toty) =>
-                recordOrigEscapeVal(v)
-              case nir.Op.Call(callTy, _, args) =>
-                val pIt = callTy.args.iterator
-                args.foreach { arg =>
-                  val expTy = if (pIt.hasNext) pIt.next() else nir.Type.Vararg
-                  if (isBoxedPtrVal(arg) && !isBoxedPtrType(expTy)) {
-                    recordOrigEscapeVal(arg)
+        // `Lower` (`Lower.scala:368,602-623`) + `UseDef.eliminateDeadCode`
+        // preserve every reachable original `blk.id` verbatim; skip blocks that
+        // became unreachable during lowering (e.g., an unwind handler whose sole
+        // incoming edge was a non-throwing `Fieldload`/`Unbox` on a non-nullable
+        // reference).
+        if (loweredCfg.blockOption(blk.id).isDefined) {
+          var deadAfterNothing = false
+          blk.insts.foreach {
+            case nir.Inst.Let(_, op, unwind) if !deadAfterNothing =>
+              if (unwind != nir.Next.None) countNextEscapes(unwind)
+              op match {
+                case nir.Op.Fieldstore(_, _, _, v) if isBoxedPtrVal(v) =>
+                  recordOrigEscapeVal(v)
+                case nir.Op.Arraystore(_, _, _, v) if isBoxedPtrVal(v) =>
+                  recordOrigEscapeVal(v)
+                case nir.Op.Store(_, _, v, _, _) if isBoxedPtrVal(v) =>
+                  recordOrigEscapeVal(v)
+                case nir.Op.Varstore(nir.Val.Local(_, nir.Type.Var(vTy)), v) if isBoxedPtrVal(v) && !isBoxedPtrType(vTy) =>
+                  recordOrigEscapeVal(v)
+                case nir.Op.Insert(_, v, _) if isBoxedPtrVal(v) =>
+                  recordOrigEscapeVal(v)
+                case nir.Op.Lambda(_, _, captures) =>
+                  captures.filter(isBoxedPtrVal).foreach(recordOrigEscapeVal)
+                case nir.Op.Arrayalloc(_, arrVal: nir.Val.ArrayValue, _) if arrVal.values.exists(!_.isCanonical) =>
+                  arrVal.values.filter(isBoxedPtrVal).foreach(recordOrigEscapeVal)
+                case nir.Op.As(ty: nir.Type.RefKind, obj)
+                    if obj.ty.isInstanceOf[nir.Type.RefKind] &&
+                      isBoxedPtrVal(obj) && !isBoxedPtrType(ty) =>
+                  recordOrigEscapeVal(obj)
+                case nir.Op.Conv(nir.Conv.Bitcast | nir.Conv.Ptrtoint, toty, v) if isBoxedPtrVal(v) && !isBoxedPtrType(toty) =>
+                  recordOrigEscapeVal(v)
+                case nir.Op.Call(callTy, _, args) =>
+                  val pIt = callTy.args.iterator
+                  args.foreach { arg =>
+                    val expTy = if (pIt.hasNext) pIt.next() else nir.Type.Vararg
+                    if (isBoxedPtrVal(arg) && !isBoxedPtrType(expTy)) {
+                      recordOrigEscapeVal(arg)
+                    }
                   }
-                }
-              case nir.Op.Method(v, _) if v.ty == nir.Type.Null =>
+                case nir.Op.Method(v, _) if v.ty == nir.Type.Null =>
+                  deadAfterNothing = true
+                case _ => ()
+              }
+              if (op.resty == nir.Type.Nothing) {
                 deadAfterNothing = true
-              case _ => ()
-            }
-            if (op.resty == nir.Type.Nothing) {
-              deadAfterNothing = true
-            }
+              }
 
-          case nir.Inst.Throw(_, unwind) if !deadAfterNothing =>
-            if (unwind != nir.Next.None) countNextEscapes(unwind)
+            case nir.Inst.Throw(_, unwind) if !deadAfterNothing =>
+              if (unwind != nir.Next.None) countNextEscapes(unwind)
 
-          case nir.Inst.Ret(v) if !deadAfterNothing =>
-            if (isBoxedPtrVal(v) && retErasedAtBoundary) {
-              recordOrigEscapeVal(v)
-            }
+            case nir.Inst.Ret(v) if !deadAfterNothing =>
+              if (isBoxedPtrVal(v) && retErasedAtBoundary) {
+                recordOrigEscapeVal(v)
+              }
 
-          case nir.Inst.Jump(next) if !deadAfterNothing =>
-            countNextEscapes(next)
+            case nir.Inst.Jump(next) if !deadAfterNothing =>
+              countNextEscapes(next)
 
-          case nir.Inst.If(_, t, f) if !deadAfterNothing =>
-            countNextEscapes(t)
-            countNextEscapes(f)
+            case nir.Inst.If(_, t, f) if !deadAfterNothing =>
+              countNextEscapes(t)
+              countNextEscapes(f)
 
-          case nir.Inst.Switch(_, d, cs) if !deadAfterNothing =>
-            countNextEscapes(d)
-            cs.foreach(countNextEscapes)
+            case nir.Inst.Switch(_, d, cs) if !deadAfterNothing =>
+              countNextEscapes(d)
+              cs.foreach(countNextEscapes)
 
-          case _ => ()
+            case _ => ()
+          }
         }
       }
 

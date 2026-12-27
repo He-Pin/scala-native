@@ -4475,6 +4475,20 @@ class HelixLoweringTest extends CodeGenSpec {
            |    val p = rawObj.asInstanceOf[Ptr[Byte]]
            |    s.value = p
            |  }
+           |  @noinline def deadUnwindBoxedPtrEscape(
+           |      s: PtrSlot,
+           |      b: Array[Byte],
+           |      i: Int
+           |  ): Byte = {
+           |    val p: Ptr[Byte] = b.at(i)
+           |    try {
+           |      !p
+           |    } catch {
+           |      case _: Throwable =>
+           |        s.p = p
+           |        0.toByte
+           |    }
+           |  }
            |
            |  def main(args: Array[String]): Unit = {
            |    val slot = stackalloc[AnyRef]()
@@ -4499,7 +4513,8 @@ class HelixLoweringTest extends CodeGenSpec {
            |    escapeTwoBoxedPtrs(ps, ps2, arr8.at(0), arr8.at(1))
            |    val boxedObj: AnyRef = arr8.at(0)
            |    escapeDowncastBoxedPtr(cell, boxedObj)
-           |    println((cell.value, immortalCell.value, ps.p, ps2.p))
+           |    val deadUnwByte = deadUnwindBoxedPtrEscape(ps, arr8, 0)
+           |    println((cell.value, immortalCell.value, ps.p, ps2.p, deadUnwByte))
            |  }
            |}""".stripMargin
     )
@@ -5342,6 +5357,95 @@ class HelixLoweringTest extends CodeGenSpec {
               maskedAndMutant
             )
           }
+        }
+
+        // 11. Regression: an `origCfg` unwind handler block eliminated as
+        //     unreachable by `Lower` + `eliminateDeadCode` (e.g. non-nullable
+        //     `Fieldload`/`Unbox` unwind whose handler escapes a `BoxedPtr`)
+        //     must NOT trigger a false-positive V5 count mismatch, while an
+        //     extra escape in a surviving `loweredCfg` block MUST still fail V5.
+        val escStoreInstOpt = escOrig.insts.collectFirst {
+          case inst @ nir.Inst.Let(
+                _,
+                nir.Op.Fieldstore(_, _, _, v),
+                _
+              ) if (v.ty match {
+                case nir.Type.Ref(nm, _, _) => nm == nir.Rt.BoxedPtr.name
+                case _                      => false
+              }) =>
+            inst
+        }
+        assertTrue(
+          "Must locate BoxedPtr Fieldstore in escapeBoxedPtr origInsts",
+          escStoreInstOpt.isDefined
+        )
+        val escStoreInst = escStoreInstOpt.get
+        val deadHandlerL = nir.Local(990301L)
+        val deadExcParam = nir.Val.Local(nir.Local(990302L), nir.Rt.Throwable)
+        val deadStoreId = nir.Local(990303L)
+        val p0 = escStoreInst.pos
+        val s0 = escStoreInst.scopeId
+        var attachedDeadUnwind = false
+        val origWithDeadUnwindBlock = escOrig.insts.map {
+          case let @ nir.Inst.Let(id, op, nir.Next.None)
+              if !attachedDeadUnwind && (let eq escStoreInst) =>
+            attachedDeadUnwind = true
+            nir.Inst.Let(
+              id,
+              op,
+              nir.Next.Unwind(
+                deadExcParam,
+                nir.Next.Label(deadHandlerL, Seq(deadExcParam))
+              )
+            )(let.pos, let.scopeId)
+          case other => other
+        } ++ Seq(
+          nir.Inst.Label(deadHandlerL, Seq(deadExcParam))(p0),
+          nir.Inst.Let(deadStoreId, escStoreInst.op, nir.Next.None)(p0, s0),
+          nir.Inst.Ret(nir.Val.Unit)(p0)
+        )
+        assertTrue(
+          "Must attach dead unwind edge to escapeBoxedPtr origInsts",
+          attachedDeadUnwind
+        )
+        assertTrue(
+          "Dead unwind handler label must not exist in lowered escapeBoxedPtr IR",
+          escLow.insts.forall {
+            case nir.Inst.Label(id, _) => id != deadHandlerL
+            case _                     => true
+          }
+        )
+        HelixBarrierVerifier.verify(
+          escLow,
+          origWithDeadUnwindBlock,
+          escLow.insts
+        )
+        // End-to-end verification of real lowered `try { !p } catch { s.p = p }`
+        // where `p = b.at(i)` is non-nullable `!Ptr`.
+        val deadUnwOrig = findDefn(origGenerated, "deadUnwindBoxedPtrEscape")
+        val deadUnwLow = findDefn(loweredDefns, "deadUnwindBoxedPtrEscape")
+        HelixBarrierVerifier.verify(
+          deadUnwLow,
+          deadUnwOrig.insts,
+          deadUnwLow.insts
+        )
+        val origWithLiveExtraEscape = escOrig.insts.flatMap {
+          case let if let eq escStoreInst =>
+            Seq(
+              let,
+              nir.Inst.Let(deadStoreId, escStoreInst.op, nir.Next.None)(p0, s0)
+            )
+          case other => Seq(other)
+        }
+        expectRuleFailure(
+          "V5",
+          "Unregistered extra BoxedPtr escape in a surviving loweredCfg block must still fail V5"
+        ) {
+          HelixBarrierVerifier.verify(
+            escLow,
+            origWithLiveExtraEscape,
+            escLow.insts
+          )
         }
       }
     }
