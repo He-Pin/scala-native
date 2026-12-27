@@ -35,9 +35,10 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Deque, Dict, List, Optional, Sequence, Tuple
 
 
 # =============================================================================
@@ -1531,16 +1532,46 @@ def write_jfr(
         event_blobs.extend(wrap_event_record(EVT_HELIX_ALLOC_STALL, bytes(p_as)))
         counts["helix.AllocationStall"] += 1
 
-    diag_stall_by_cause: Dict[str, List[AllocStallRecord]] = {}
-    diag_stall_cursor: Dict[str, int] = {}
-    consumed_diag_stalls: set = set()
-    diag_stall_idx_map: Dict[Tuple[int, int], int] = {}
-    for g_idx, ds in enumerate(telemetry.diag_stalls):
-        bucket = diag_stall_by_cause.setdefault(ds.cause, [])
-        diag_stall_idx_map[(id(bucket), len(bucket))] = g_idx
-        bucket.append(ds)
-
     has_csv_alloc_stalls = any(r.event_type == "alloc_stall" for r in telemetry.csv_records)
+    has_perfetto_stalls = bool(telemetry.perfetto_stalls)
+
+    # Index `[HELIX_DIAG_STALL]` lines (formatted by `HelixAlloc.c` as
+    # `wall=%.3fms`, i.e., exact 1 us multiples) by `(cause, max(wall_ns, 0) // 1000)`
+    # so O(1) enrichment of CSV or Perfetto allocation-stall records tolerates
+    # concurrent mutator stderr reordering without cursor overshoot or O(N * M)
+    # scans. Because every `[HELIX_DIAG_STALL]` line has exact 1 us resolution,
+    # all records in one bucket share the same `wall_ns`, so inspecting
+    # `bucket[0]` is exact for runtime logs (and best-effort FIFO for synthetic
+    # sub-us programmatic records).
+    diag_stall_buckets: Dict[Tuple[str, int], Deque[Tuple[int, AllocStallRecord]]] = {}
+    if (has_csv_alloc_stalls or has_perfetto_stalls) and telemetry.diag_stalls:
+        for g_idx, ds in enumerate(telemetry.diag_stalls):
+            diag_stall_buckets.setdefault((ds.cause, max(ds.wall_ns, 0) // 1000), deque()).append(
+                (g_idx, ds)
+            )
+
+    def pop_matching_diag_stall(cause: str, wall_ns: int) -> Optional[AllocStallRecord]:
+        if not diag_stall_buckets:
+            return None
+        wall_clamped = max(wall_ns, 0)
+        wall_us = wall_clamped // 1000
+        best_key: Optional[Tuple[int, int]] = None
+        best_bucket: Optional[Deque[Tuple[int, AllocStallRecord]]] = None
+        for delta_us in (0, 1, -1, 2, -2):
+            bucket = diag_stall_buckets.get((cause, wall_us + delta_us))
+            if not bucket:
+                continue
+            g_cand, cand = bucket[0]
+            diff_ns = abs(max(cand.wall_ns, 0) - wall_clamped)
+            if diff_ns <= 2000:
+                cand_key = (diff_ns, g_cand)
+                if best_key is None or cand_key < best_key:
+                    best_key = cand_key
+                    best_bucket = bucket
+        if best_bucket is not None:
+            _, matched_ds = best_bucket.popleft()
+            return matched_ds
+        return None
 
     # Index CSV STW rows by phase: (start_ns, total_ns, ttsp_ns, gc_id)
     csv_by_phase: Dict[str, List[Tuple[int, int, int, int]]] = {}
@@ -1560,20 +1591,11 @@ def write_jfr(
             if rec.phase == "young_gc":
                 y_wait_ns = max(wall_ns - assist_ns, 0)
             min_reg = 1
-            ds_rows = diag_stall_by_cause.get(rec.phase)
-            if ds_rows:
-                cur_ds = diag_stall_cursor.get(rec.phase, 0)
-                for b_idx in range(cur_ds, len(ds_rows)):
-                    cand = ds_rows[b_idx]
-                    if abs(cand.wall_ns - wall_ns) <= 2000:
-                        diag_stall_cursor[rec.phase] = b_idx + 1
-                        g_match = diag_stall_idx_map.get((id(ds_rows), b_idx))
-                        if g_match is not None:
-                            consumed_diag_stalls.add(g_match)
-                        y_wait_ns = cand.young_wait_ns
-                        o_wait_ns = cand.old_wait_ns
-                        min_reg = cand.min_regions
-                        break
+            matched_ds = pop_matching_diag_stall(rec.phase, wall_ns)
+            if matched_ds is not None:
+                y_wait_ns = matched_ds.young_wait_ns
+                o_wait_ns = matched_ds.old_wait_ns
+                min_reg = matched_ds.min_regions
             emit_alloc_stall_event(
                 st,
                 wall_ns,
@@ -1838,52 +1860,64 @@ def write_jfr(
         event_blobs.extend(wrap_event_record(EVT_HELIX_NATIVE_MEMORY, bytes(p_nm)))
         counts["helix.NativeMemorySummary"] += 1
 
-    # 7. Emit standalone `[HELIX_DIAG_STALL]` and Perfetto `HelixAllocStall` records
-    for g_idx, ds in enumerate(telemetry.diag_stalls):
-        if g_idx in consumed_diag_stalls:
-            continue
-        synth_tick += 1000
-        d_st = synth_tick
-        emit_alloc_stall_event(
-            d_st,
-            ds.wall_ns,
-            ds.cause,
-            ds.cpu_ns,
-            ds.assist_ns,
-            ds.young_wait_ns,
-            ds.old_wait_ns,
-            ds.min_regions,
-        )
-        synth_tick = max(synth_tick, d_st + max(ds.wall_ns, 0))
-        max_end_tick = max(max_end_tick, d_st + max(ds.wall_ns, 0))
-
+    # 7. Emit standalone `[HELIX_DIAG_STALL]` or Perfetto `HelixAllocStall` records
+    #    only when CSV lacks `alloc_stall` rows. In `HelixAlloc.c` (lines
+    #    1142-1173), every stall emits Perfetto `HelixAllocStall` and CSV
+    #    `alloc_stall` before the threshold-filtered `[HELIX_DIAG_STALL]` stderr
+    #    line. Therefore `[HELIX_DIAG_STALL]` has no timestamp of its own and
+    #    only enriches whichever timestamped primary stall source (`CSV` >
+    #    windowed `Perfetto` ring) is present; unmatched lines (e.g., outside a
+    #    ring-buffered Perfetto window) are not synthesized past capture end.
     if not has_csv_alloc_stalls:
-        for idx, ps in enumerate(telemetry.perfetto_stalls):
-            if idx in ps_ts_map:
-                p_st = ps_ts_map[idx]
-            else:
+        if has_perfetto_stalls:
+            for idx, ps in enumerate(telemetry.perfetto_stalls):
+                if idx in ps_ts_map:
+                    p_st = ps_ts_map[idx]
+                else:
+                    synth_tick += 1000
+                    p_st = synth_tick
+                y_w = ps.young_wait_ns
+                o_w = ps.old_wait_ns
+                min_reg = ps.min_regions
+                matched_ds = pop_matching_diag_stall(ps.cause, ps.wall_ns)
+                if matched_ds is not None:
+                    y_w = matched_ds.young_wait_ns
+                    o_w = matched_ds.old_wait_ns
+                    min_reg = matched_ds.min_regions
+                elif y_w == 0 and o_w == 0:
+                    if ps.cause.startswith(("old_", "sync_old")):
+                        o_w = max(ps.wall_ns - ps.assist_ns, 0)
+                    elif ps.cause == "young_gc":
+                        y_w = max(ps.wall_ns - ps.assist_ns, 0)
+                emit_alloc_stall_event(
+                    p_st,
+                    ps.wall_ns,
+                    ps.cause,
+                    ps.cpu_ns,
+                    ps.assist_ns,
+                    y_w,
+                    o_w,
+                    min_reg,
+                    os_tid=ps.tid if ps.tid >= 3 else 3,
+                )
+                synth_tick = max(synth_tick, p_st + max(ps.wall_ns, 0))
+                max_end_tick = max(max_end_tick, p_st + max(ps.wall_ns, 0))
+        else:
+            for ds in telemetry.diag_stalls:
                 synth_tick += 1000
-                p_st = synth_tick
-            y_w = ps.young_wait_ns
-            o_w = ps.old_wait_ns
-            if y_w == 0 and o_w == 0:
-                if ps.cause.startswith(("old_", "sync_old")):
-                    o_w = max(ps.wall_ns - ps.assist_ns, 0)
-                elif ps.cause == "young_gc":
-                    y_w = max(ps.wall_ns - ps.assist_ns, 0)
-            emit_alloc_stall_event(
-                p_st,
-                ps.wall_ns,
-                ps.cause,
-                ps.cpu_ns,
-                ps.assist_ns,
-                y_w,
-                o_w,
-                ps.min_regions,
-                os_tid=ps.tid if ps.tid >= 3 else 3,
-            )
-            synth_tick = max(synth_tick, p_st + max(ps.wall_ns, 0))
-            max_end_tick = max(max_end_tick, p_st + max(ps.wall_ns, 0))
+                d_st = synth_tick
+                emit_alloc_stall_event(
+                    d_st,
+                    ds.wall_ns,
+                    ds.cause,
+                    ds.cpu_ns,
+                    ds.assist_ns,
+                    ds.young_wait_ns,
+                    ds.old_wait_ns,
+                    ds.min_regions,
+                )
+                synth_tick = max(synth_tick, d_st + max(ds.wall_ns, 0))
+                max_end_tick = max(max_end_tick, d_st + max(ds.wall_ns, 0))
 
     final_duration_ns = min(max(max_end_tick - base_tick, 1_000_000), (1 << 62) - 1)
     if epoch_start_ns is None:
@@ -2145,6 +2179,56 @@ def run_self_test() -> int:
         c_perf_only = write_jfr(tel_perf_only, d / "helix_perf_only.jfr")
         check(c_perf_only["helix.AllocationStall"] == 1, f"c_perf_only={c_perf_only}")
 
+        # Verify out-of-order concurrent `[HELIX_DIAG_STALL]` enrichment across
+        # exact microsecond boundaries (`delta_us = 0, +1, -2` match at 2000ns,
+        # rejection at 2001ns), same-bucket FIFO tie-break, negative-wall safety,
+        # 3-way CSV > Perfetto > diag priority, and unstretched chunk duration.
+        tel_ooo = ParsedTelemetry(
+            csv_records=[
+                CsvRecord("alloc_stall", "young_gc", uptime_ns, 100_000, 50_000, 6_000_200),
+                CsvRecord("alloc_stall", "young_gc", uptime_ns + 5_000_000, 100_000, 50_000, 6_000_300),
+                CsvRecord("alloc_stall", "young_gc", uptime_ns + 10_000_000, 200_000, 80_000, 7_500_700),
+                CsvRecord("alloc_stall", "young_gc", uptime_ns + 20_000_000, 300_000, 90_000, 9_002_000),
+                CsvRecord("alloc_stall", "young_gc", uptime_ns + 22_000_000, 300_000, 90_000, 12_002_001),
+                CsvRecord("alloc_stall", "young_gc", uptime_ns + 25_000_000, 0, 0, 500),
+            ],
+            perfetto_stalls=ps_recs,  # 3-way priority: suppressed because CSV has alloc_stall rows
+            diag_stalls=[
+                # Reversed order + exact +1us & -2us (2000ns) match + 2001ns reject + same-bucket FIFO + negative wall + extra unmatched
+                AllocStallRecord(None, 9_000_000, 300_000, 90_000, 8_910_000, 0, 2, "young_gc", source="diag"),
+                AllocStallRecord(None, 6_000_000, 100_000, 50_000, 5_950_000, 0, 3, "young_gc", source="diag"),
+                AllocStallRecord(None, 6_000_000, 100_000, 50_000, 5_950_000, 0, 8, "young_gc", source="diag"),
+                AllocStallRecord(None, 7_501_000, 200_000, 80_000, 7_421_000, 0, 4, "young_gc", source="diag"),
+                AllocStallRecord(None, 12_000_000, 300_000, 90_000, 11_910_000, 0, 7, "young_gc", source="diag"),
+                AllocStallRecord(None, -5000, 0, 0, 0, 0, 6, "young_gc", source="diag"),
+                AllocStallRecord(None, 500_000_000, 100_000, 0, 500_000_000, 0, 1, "young_gc", source="diag"),
+            ],
+        )
+        ooo_jfr = d / "helix_ooo_stalls.jfr"
+        c_ooo = write_jfr(tel_ooo, ooo_jfr)
+        check(c_ooo["helix.AllocationStall"] == 6, f"ooo stall duplication: {c_ooo}")
+        raw_ooo = ooo_jfr.read_bytes()
+        dur_ooo = struct.unpack(">q", raw_ooo[40:48])[0]
+        check(dur_ooo < 100_000_000, f"ooo stall chunk duration stretched: {dur_ooo}")
+        # Perfetto + diag-log without CSV enriches Perfetto stalls without duplicating diag stalls.
+        tel_perf_diag = ParsedTelemetry(
+            native_memory_records=nm_recs,
+            perfetto_stalls=ps_recs,
+            diag_stalls=[
+                AllocStallRecord(None, 85_000_000, 600_000, 200_000, 1_100_000, 83_700_000, 5, "old_evac", source="diag"),
+                AllocStallRecord(None, 400_000_000, 100_000, 0, 0, 400_000_000, 1, "old_evac", source="diag"),
+            ],
+        )
+        perf_diag_jfr = d / "helix_perf_diag.jfr"
+        c_perf_diag = write_jfr(tel_perf_diag, perf_diag_jfr)
+        check(c_perf_diag["helix.AllocationStall"] == 1, f"perf+diag duplication: {c_perf_diag}")
+        dur_perf_diag = struct.unpack(">q", perf_diag_jfr.read_bytes()[40:48])[0]
+        check(dur_perf_diag < 200_000_000, f"perf+diag chunk duration stretched: {dur_perf_diag}")
+        # Standalone diag_stalls still emit when neither CSV nor Perfetto has stall rows.
+        tel_diag_only = ParsedTelemetry(diag_stalls=tel_ooo.diag_stalls[:2])
+        c_diag_only = write_jfr(tel_diag_only, d / "helix_diag_only.jfr")
+        check(c_diag_only["helix.AllocationStall"] == 2, f"c_diag_only={c_diag_only}")
+
         # Standalone Perfetto JSON -> full JFR timeline (no CSV / ftrace).
         p_s, p_u, p_c, p_nm = parse_perfetto_trace(perf_p)
         check(
@@ -2214,7 +2298,7 @@ def run_self_test() -> int:
 
         jfr_bin = shutil.which("jfr")
         if jfr_bin:
-            for check_jfr in (out_jfr, perf_only_jfr):
+            for check_jfr in (out_jfr, perf_only_jfr, ooo_jfr, perf_diag_jfr):
                 res_sum = subprocess.run(
                     [jfr_bin, "summary", str(check_jfr)],
                     capture_output=True,
@@ -2224,6 +2308,34 @@ def run_self_test() -> int:
                 if res_sum.returncode != 0:
                     print(f"FAIL: `jfr summary` failed on {check_jfr.name}:\n{res_sum.stdout}\n{res_sum.stderr}", file=sys.stderr)
                     return 1
+            res_pr_ooo = subprocess.run(
+                [jfr_bin, "print", str(ooo_jfr)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res_pr_ooo.returncode != 0:
+                print(f"FAIL: `jfr print` failed on ooo_stalls:\n{res_pr_ooo.stdout}\n{res_pr_ooo.stderr}", file=sys.stderr)
+                return 1
+            for expected in ("minRegions = 3", "minRegions = 8", "minRegions = 4", "minRegions = 2", "minRegions = 6"):
+                if expected not in res_pr_ooo.stdout:
+                    print(f"FAIL: missing `{expected}` in ooo_stalls `jfr print` output:\n{res_pr_ooo.stdout}", file=sys.stderr)
+                    return 1
+            if "minRegions = 7" in res_pr_ooo.stdout:
+                print(f"FAIL: 2001ns out-of-tolerance diag stall unexpectedly matched:\n{res_pr_ooo.stdout}", file=sys.stderr)
+                return 1
+            res_pr_pd = subprocess.run(
+                [jfr_bin, "print", str(perf_diag_jfr)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res_pr_pd.returncode != 0:
+                print(f"FAIL: `jfr print` failed on perf_diag:\n{res_pr_pd.stdout}\n{res_pr_pd.stderr}", file=sys.stderr)
+                return 1
+            if "minRegions = 5" not in res_pr_pd.stdout or not re.search(r"1\.1\d*\s*ms", res_pr_pd.stdout) or not re.search(r"83\.7\d*\s*ms", res_pr_pd.stdout):
+                print(f"FAIL: missing enriched perf_diag fields in `jfr print` output:\n{res_pr_pd.stdout}", file=sys.stderr)
+                return 1
             res_pr = subprocess.run(
                 [jfr_bin, "print", str(out_jfr)],
                 capture_output=True,
