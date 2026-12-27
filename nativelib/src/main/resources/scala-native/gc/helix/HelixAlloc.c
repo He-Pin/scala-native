@@ -2559,6 +2559,9 @@ HelixHeap_CopyOfRefsSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
     volatile Object *pinnedSrc = (Object *)srcObj;
     ArrayHeader *arr = (ArrayHeader *)HelixHeap_AllocArraySlow(
         arrcls, newLen, sizeof(HelixRef_t));
+    if (UNLIKELY(copyLen > newLen)) {
+        copyLen = newLen;
+    }
     if (copyLen > 0) {
         Object *resolvedSrc =
             HelixObject_ResolveForwarded((Object *)(uintptr_t)pinnedSrc);
@@ -2568,8 +2571,30 @@ HelixHeap_CopyOfRefsSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
         uint8_t evacActive = atomic_load_explicit(
             (_Atomic(uint8_t) *)&scalanative_GC_helix_state.evacActive,
             memory_order_relaxed);
-        HelixBarrier_CopyRefsFreshSlow(dstSlots, (void *)srcSlots, copyLen,
-                                       evacActive);
+        bool didYield = false;
+        HelixBarrier_CopyRefsFreshSlowYield(dstSlots, (void *)srcSlots, copyLen,
+                                            evacActive, &didYield);
+        if (UNLIKELY(didYield)) {
+            // Preserve the `allocCallFreshness` contract across an inner
+            // `scalanative_GC_yield()` on `> 1024`-element copies: re-dirty the
+            // entire destination array (including any `[copyLen..newLen)` tail
+            // whose pre-dirtied cards may have been swapped at Init-Young STW)
+            // and snapshot copied elements into SATB if Init-Old-Mark STW
+            // raised `tams` above `arr`.
+            size_t totalBytes =
+                sizeof(ArrayHeader) + newLen * sizeof(HelixRef_t);
+            HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)arr, totalBytes);
+            if (atomic_load_explicit(
+                    (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
+                    memory_order_acquire) != 0U) {
+                HelixAtomicRef_t *aSlots = (HelixAtomicRef_t *)dstSlots;
+                for (size_t i = 0U; i < copyLen; i++) {
+                    void *v = (void *)HelixSlot_Load((void *)&aSlots[i], false,
+                                                     memory_order_relaxed);
+                    HelixBarrier_RecordSatbUnverifiedVal(&helixHeap, v);
+                }
+            }
+        }
     }
     return (void *)arr;
 }

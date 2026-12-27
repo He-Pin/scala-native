@@ -1490,25 +1490,35 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         return clampUsefulThreads(units);
     }
     case HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES: {
-        // Sequential SIMD (`HelixSimd_IsZeroWords8`) liveBitmap + header-size
-        // sweep over OLD_LEAF regions with LEAF_HIT: liveBitmap is only 1.56%
-        // of heap (16 KiB per MiB), so scale at 256 MiB/worker (4 MiB bitmap
-        // scan per worker; single-threaded <= 512 MiB), capped at 16 DRAM-BW
-        // threads.
-        uint32_t committed = HelixHeap_CommittedRegions(heap);
+        // Post-Final-Mark pre-TAMS `allocBitmap &= liveBitmap` pruning across
+        // Old + surviving Young/Survivor regions + sequential SIMD
+        // liveBitmap/header-size sweep over OLD_LEAF regions with LEAF_HIT:
+        // Old bitmap traffic is ~32 KiB/MiB (256 MiB/worker), whereas
+        // `ANCHORS_ONLY` Young header materialization chases 16B-32B object
+        // headers in DRAM (weighted 4x => 64 MiB/worker), capped at 16 threads.
+        uint32_t maxUnits = (uint64_t)workUnits > (uint64_t)UINT32_MAX
+                                ? UINT32_MAX
+                                : (uint32_t)workUnits;
         uint32_t oldR =
             atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed);
-        uint32_t scanOldR = helixCountScannableOldRegions(heap, committed);
-        uint32_t leafR = oldR > scanOldR ? (oldR - scanOldR) : 0U;
-        if (leafR > workUnits) {
-            leafR = (uint32_t)workUnits;
+        uint32_t youngR =
+            atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
+        if (youngR > maxUnits) {
+            youngR = maxUnits;
         }
-        size_t leafBytes = (size_t)leafR << heap->regionShift;
-        const size_t stepBytes = (size_t)256U << 20;
-        if (leafBytes <= (stepBytes << 1)) {
+        uint32_t remUnits = maxUnits - youngR;
+        if (oldR > remUnits) {
+            oldR = remUnits;
+        }
+        uint64_t oldBytes = (uint64_t)oldR << heap->regionShift;
+        uint64_t youngBytes = (uint64_t)youngR << heap->regionShift;
+        uint64_t weightedBytes = oldBytes + (youngBytes * 4ULL);
+        const uint64_t stepBytes = 256ULL << 20;
+        if (weightedBytes <= (stepBytes << 1)) {
             return 1;
         }
-        int t = clampUsefulThreads((leafBytes + stepBytes - 1U) / stepBytes);
+        size_t needed = (size_t)(1ULL + ((weightedBytes - 1ULL) / stepBytes));
+        int t = clampUsefulThreads(needed);
         return t > 16 ? 16 : t;
     }
     case HELIX_TASK_OLD_PRECLEAR_METADATA: {

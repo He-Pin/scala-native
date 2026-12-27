@@ -470,7 +470,7 @@ typedef struct HelixHeap {
         uint32_t regionId;
         uintptr_t cursor;
         uintptr_t end;
-    } * recycledGaps;
+    } *recycledGaps;
     uint32_t recycledGapCount;
     uint32_t recycledGapCapacity;
     _Atomic(uint32_t) recycledGapHint;
@@ -2031,6 +2031,7 @@ void HelixHeap_RegisterRawPtrOwnerIfMovableEx(HelixHeap *heap, Object *obj,
 void HelixHeap_RegisterRawPtrOwnerIfMovable(HelixHeap *heap, Object *obj,
                                             bool alwaysRegisterOld,
                                             bool useMutatorBuf);
+void HelixHeap_RegisterRawPtrOwnerForOldMark(HelixHeap *heap, Object *obj);
 size_t HelixHeap_FlushAllMutatorSpecialBufsSTW(HelixHeap *heap);
 void HelixHeap_RebuildSpecialHashLocked(HelixHeap *heap);
 void HelixHeap_SpecialHashDeleteLocked(HelixHeap *heap, Object *obj);

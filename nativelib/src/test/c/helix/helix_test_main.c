@@ -225,6 +225,9 @@ static const HelixTestEntry kHelixTests[] = {
     {"embedded_caffeine",
      "test_green_tea_live_fifo_overflow_pack_and_muzzy_priority",
      test_green_tea_live_fifo_overflow_pack_and_muzzy_priority},
+    {"embedded_caffeine",
+     "test_cas_witness_card_corpse_prune_and_special_raw_ptr_pin",
+     test_cas_witness_card_corpse_prune_and_special_raw_ptr_pin},
 };
 
 int main(int argc, char **argv) {

@@ -234,8 +234,9 @@ static inline void helixSpanOverflowPushArray(HelixSpanRingPool *pool,
                 HELIX_SPAN_OVERFLOW_CHUNK_SIZE - (uint32_t)tail->count;
             uint32_t rem = count - off;
             uint32_t fill = rem < room ? rem : room;
-            memcpy(tail->spans + tail->count, spans + off,
-                   fill * sizeof(uint32_t));
+            for (uint32_t i = 0U; i < fill; i++) {
+                tail->spans[tail->count + i] = spans[off + i];
+            }
             tail->count += fill;
             atomic_fetch_add_explicit(&pool->overflowCount, fill,
                                       memory_order_release);
@@ -277,7 +278,9 @@ static inline void helixSpanOverflowPushArray(HelixSpanRingPool *pool,
                 continue;
             }
         }
-        memcpy(c->spans, spans + off, batch * sizeof(uint32_t));
+        for (uint32_t i = 0U; i < batch; i++) {
+            c->spans[i] = spans[off + i];
+        }
         c->count = batch;
         c->next = NULL;
         if (pool->overflowTail != NULL) {
@@ -778,8 +781,9 @@ static inline bool HelixSpanLocal_Pop(HelixSpanLocal *ls, uint32_t *outSpanId) {
             if (n > 0U) {
                 *outSpanId = batch[0];
                 if (n > 1U) {
-                    memcpy(ls->frontBuf, &batch[1],
-                           (n - 1U) * sizeof(uint32_t));
+                    for (uint32_t i = 1U; i < n; i++) {
+                        ls->frontBuf[i - 1U] = batch[i];
+                    }
                     ls->frontPos = 0U;
                     ls->frontLen = n - 1U;
                 }
@@ -796,7 +800,9 @@ static inline bool HelixSpanLocal_Pop(HelixSpanLocal *ls, uint32_t *outSpanId) {
                 *outSpanId = ov->spans[0];
                 if (ov->count > 1U) {
                     uint32_t rem = (uint32_t)(ov->count - 1U);
-                    memcpy(ls->frontBuf, &ov->spans[1], rem * sizeof(uint32_t));
+                    for (uint32_t i = 0U; i < rem; i++) {
+                        ls->frontBuf[i] = ov->spans[1U + i];
+                    }
                     ls->frontPos = 0U;
                     ls->frontLen = rem;
                 }

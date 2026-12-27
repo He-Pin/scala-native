@@ -1407,7 +1407,7 @@ class HelixLoweringTest extends CodeGenSpec {
         "Compressed HashNode.next load must load 32-bit Int slot",
         readNextInsts.exists {
           case nir.Inst.Let(_, nir.Op.Load(nir.Type.Int, _, _, _), _) => true
-          case _                                                   => false
+          case _                                                      => false
         }
       )
       assertTrue(
@@ -1442,7 +1442,11 @@ class HelixLoweringTest extends CodeGenSpec {
         "Storing null into compressed field must emit constant Int(0)",
         clearNextInsts.exists {
           case nir.Inst
-                .Let(_, nir.Op.Store(nir.Type.Int, _, nir.Val.Int(0), _, _), _) =>
+                .Let(
+                  _,
+                  nir.Op.Store(nir.Type.Int, _, nir.Val.Int(0), _, _),
+                  _
+                ) =>
             true
           case _ => false
         }
@@ -1786,7 +1790,8 @@ class HelixLoweringTest extends CodeGenSpec {
         atomicSwapInsts.exists {
           case nir.Inst.Let(
                 _,
-                nir.Op.Store(nir.Type.Int, _, _, Some(nir.MemoryOrder.Release), _),
+                nir.Op
+                  .Store(nir.Type.Int, _, _, Some(nir.MemoryOrder.Release), _),
                 _
               ) =>
             true
@@ -3576,6 +3581,506 @@ class HelixLoweringTest extends CodeGenSpec {
         Seq("unmanaged", "extern", "managed"),
         events.dropWhile(_ == "yield")
       )
+    }
+  }
+
+  @Test def arraycopySafepointAndIntraMethodPtrToIntWriteBarriers(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.annotation.nooptimize
+           |import scala.scalanative.meta.LinktimeInfo
+           |import scala.scalanative.runtime.{Intrinsics, RawPtr, RawSize, fromRawPtr}
+           |import scala.scalanative.unsafe._
+           |import scala.scalanative.unsigned._
+           |
+           |@extern object HelixTestExterns {
+           |  def scalanative_GC_helix_arraycopy_refs(
+           |      dst: RawPtr,
+           |      src: RawPtr,
+           |      count: CSize
+           |  ): Unit = extern
+           |}
+           |
+           |final class PrimLongHolder(var raw: Long)
+           |
+           |object Main {
+           |  @noinline def storeAfterArraycopy(
+           |      src: RawPtr,
+           |      count: CSize,
+           |      v: AnyRef
+           |  ): Array[AnyRef] = {
+           |    val a = new Array[AnyRef](2)
+           |    HelixTestExterns.scalanative_GC_helix_arraycopy_refs(
+           |      Intrinsics.castObjectToRawPtr(a),
+           |      src,
+           |      count
+           |    )
+           |    a(0) = v
+           |    a
+           |  }
+           |
+           |  @noinline @nooptimize def storeIntoRefArrayLiteral(
+           |      v: AnyRef
+           |  ): Array[AnyRef] = {
+           |    val arr = Array[AnyRef]("alpha", "beta")
+           |    arr(0) = v
+           |    arr
+           |  }
+           |
+           |  @noinline def storePtrToIntWord(slot: RawPtr, v: AnyRef): Unit = {
+           |    if (LinktimeInfo.is32BitPlatform) {
+           |      val addr = Intrinsics.castRawPtrToInt(Intrinsics.castObjectToRawPtr(v))
+           |      Intrinsics.storeInt(slot, addr)
+           |    } else {
+           |      val addr = Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(v))
+           |      Intrinsics.storeLong(slot, addr)
+           |    }
+           |  }
+           |
+           |  @noinline def storeTaggedPtrToIntSize(
+           |      slot: RawPtr,
+           |      v: AnyRef,
+           |      cond: Boolean
+           |  ): Unit = {
+           |    val sz =
+           |      if (LinktimeInfo.is32BitPlatform) {
+           |        val base = Intrinsics.castRawPtrToInt(Intrinsics.castObjectToRawPtr(v))
+           |        val tagged = if (cond) (base | 1) & ~1 else base
+           |        Intrinsics.castIntToRawSize(tagged)
+           |      } else {
+           |        val base = Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(v))
+           |        val tagged = if (cond) (base | 1L) & ~1L else base
+           |        Intrinsics.castLongToRawSize(tagged)
+           |      }
+           |    Intrinsics.storeRawSize(slot, sz)
+           |  }
+           |
+           |  @noinline @nooptimize def storeNoOptVarAndBoxedPtr(
+           |      slot: RawPtr,
+           |      v: AnyRef,
+           |      cond: Boolean
+           |  ): Unit = {
+           |    var p: Ptr[Byte] = fromRawPtr[Byte](Intrinsics.castObjectToRawPtr(v))
+           |    var sz: RawSize =
+           |      if (LinktimeInfo.is32BitPlatform)
+           |        Intrinsics.castIntToRawSize(p.toLong.toInt)
+           |      else
+           |        Intrinsics.castLongToRawSize(p.toLong)
+           |    if (cond) {
+           |      p = p + 0
+           |      sz =
+           |        if (LinktimeInfo.is32BitPlatform)
+           |          Intrinsics.castIntToRawSize(p.toInt)
+           |        else
+           |          Intrinsics.castLongToRawSize(p.toLong)
+           |    }
+           |    Intrinsics.storeRawSize(slot, sz)
+           |  }
+           |
+           |  @noinline @nooptimize def storeFieldLoadedBoxedPtrToLong(
+           |      slot: RawPtr,
+           |      p: Ptr[Byte]
+           |  ): Unit = {
+           |    val sz: RawSize =
+           |      if (LinktimeInfo.is32BitPlatform)
+           |        Intrinsics.castIntToRawSize(p.toInt)
+           |      else
+           |        Intrinsics.castLongToRawSize(p.toLong)
+           |    Intrinsics.storeRawSize(slot, sz)
+           |  }
+           |
+           |  @noinline @nooptimize def storePtrToIntViaStackallocRoundTrip(
+           |      slot: RawPtr,
+           |      v: AnyRef
+           |  ): Unit = {
+           |    val stackSlot = Intrinsics.stackalloc[RawSize]()
+           |    val sz =
+           |      if (LinktimeInfo.is32BitPlatform)
+           |        Intrinsics.castIntToRawSize(
+           |          Intrinsics.castRawPtrToInt(Intrinsics.castObjectToRawPtr(v))
+           |        )
+           |      else
+           |        Intrinsics.castLongToRawSize(
+           |          Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(v))
+           |        )
+           |    Intrinsics.storeRawSize(stackSlot, sz)
+           |    val reloaded = Intrinsics.loadRawSize(stackSlot)
+           |    Intrinsics.storeRawSize(slot, reloaded)
+           |  }
+           |
+           |  @noinline def storePtrToIntStackOnly(v: AnyRef): RawSize = {
+           |    val stackSlot = Intrinsics.stackalloc[RawSize]()
+           |    val sz =
+           |      if (LinktimeInfo.is32BitPlatform)
+           |        Intrinsics.castIntToRawSize(
+           |          Intrinsics.castRawPtrToInt(Intrinsics.castObjectToRawPtr(v))
+           |        )
+           |      else
+           |        Intrinsics.castLongToRawSize(
+           |          Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(v))
+           |        )
+           |    Intrinsics.storeRawSize(stackSlot, sz)
+           |    Intrinsics.loadRawSize(stackSlot)
+           |  }
+           |
+           |  @noinline def storePtrToIntTypedPrimField(
+           |      h: PrimLongHolder,
+           |      v: AnyRef
+           |  ): Unit = {
+           |    val addr =
+           |      if (LinktimeInfo.is32BitPlatform)
+           |        Intrinsics.castRawPtrToInt(Intrinsics.castObjectToRawPtr(v)).toLong
+           |      else
+           |        Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(v))
+           |    h.raw = addr
+           |  }
+           |
+           |  @noinline def storePtrDiffAndTagBits(
+           |      slotA: RawPtr,
+           |      slotB: RawPtr,
+           |      a: AnyRef,
+           |      b: AnyRef
+           |  ): Unit = {
+           |    if (LinktimeInfo.is32BitPlatform) {
+           |      val pa = Intrinsics.castRawPtrToInt(Intrinsics.castObjectToRawPtr(a))
+           |      val pb = Intrinsics.castRawPtrToInt(Intrinsics.castObjectToRawPtr(b))
+           |      Intrinsics.storeInt(slotA, pa - pb)
+           |      Intrinsics.storeInt(slotB, pa & 3)
+           |    } else {
+           |      val pa = Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(a))
+           |      val pb = Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(b))
+           |      Intrinsics.storeLong(slotA, pa - pb)
+           |      Intrinsics.storeLong(slotB, pa & 3L)
+           |    }
+           |  }
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val slot = Intrinsics.stackalloc[Long]()
+           |    val slot2 = Intrinsics.stackalloc[Long]()
+           |    val r1 = storeAfterArraycopy(slot, 0.toUSize, args)
+           |    val r2 = storeIntoRefArrayLiteral(r1)
+           |    storePtrToIntWord(slot, r1)
+           |    storeTaggedPtrToIntSize(slot, r2, args.nonEmpty)
+           |    storeNoOptVarAndBoxedPtr(slot, r1, args.isEmpty)
+           |    storeFieldLoadedBoxedPtrToLong(
+           |      slot,
+           |      fromRawPtr[Byte](Intrinsics.castObjectToRawPtr(r1))
+           |    )
+           |    storePtrToIntViaStackallocRoundTrip(slot2, r2)
+           |    val h = new PrimLongHolder(0L)
+           |    storePtrToIntTypedPrimField(h, r1)
+           |    storePtrDiffAndTagBits(slot, slot2, r1, r2)
+           |    println((r1(0), r2(0), Intrinsics.castRawSizeToLong(storePtrToIntStackOnly(r1)), h.raw))
+           |  }
+           |}""".stripMargin
+    )
+
+    def hasExternCall(insts: Seq[nir.Inst], sym: String): Boolean =
+      insts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+              _
+            ) =>
+          n.sig.unmangled == nir.Sig.Extern(sym)
+        case _ => false
+      }
+
+    def countStateFieldLoads(insts: Seq[nir.Inst], fieldIdx: Int): Int = {
+      val ptrIds = insts.collect {
+        case nir.Inst.Let(
+              n,
+              nir.Op.Elem(
+                _,
+                nir.Val.Global(g: nir.Global.Member, _),
+                Seq(_, nir.Val.Int(idx))
+              ),
+              _
+            )
+            if g.sig.unmangled == nir.Sig.Extern(
+              "scalanative_GC_helix_state"
+            ) && idx == fieldIdx =>
+          n
+      }.toSet
+      insts.count {
+        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+          ptrIds.contains(id)
+        case _ => false
+      }
+    }
+
+    val CardTableIdx = HelixBarriers.GCHelixStateCardTableIdx.value
+    val CardTableBiasIdx = HelixBarriers.GCHelixStateCardTableBiasIdx.value
+    def firstExternCallIdx(insts: Seq[nir.Inst], sym: String): Int =
+      insts.indexWhere {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+              _
+            ) =>
+          n.sig.unmangled == nir.Sig.Extern(sym)
+        case _ => false
+      }
+    def lastUnorderedStoreIdx(insts: Seq[nir.Inst], ty: nir.Type): Int =
+      insts.lastIndexWhere {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Store(`ty`, _, _, Some(nir.MemoryOrder.Unordered), _),
+              _
+            ) =>
+          true
+        case _ => false
+      }
+    def firstCardStoreOrCallIdx(insts: Seq[nir.Inst]): Int =
+      insts.indexWhere {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Store(
+                nir.Type.Byte,
+                _,
+                nir.Val.Byte(1),
+                Some(nir.MemoryOrder.Monotonic),
+                _
+              ),
+              _
+            ) =>
+          true
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+              _
+            ) =>
+          n.sig.unmangled == nir.Sig.Extern("scalanative_GC_helix_card_fast")
+        case _ => false
+      }
+    def hasAnyCardBarrier(insts: Seq[nir.Inst]): Boolean =
+      countStateFieldLoads(insts, CardTableBiasIdx) +
+        countStateFieldLoads(insts, CardTableIdx) > 0 ||
+        hasExternCall(insts, "scalanative_GC_helix_card_fast")
+    def hasAnySatbBarrier(insts: Seq[nir.Inst]): Boolean =
+      hasExternCall(insts, "scalanative_GC_helix_satb_barrier") ||
+        hasExternCall(insts, "scalanative_GC_helix_satb_barrier_wide")
+
+    def findMainInsts(defns: Seq[nir.Defn], method: String): Seq[nir.Inst] =
+      defns
+        .collectFirst {
+          case d: nir.Defn.Define
+              if d.name.owner == nir.Global.Top("Main$") &&
+                (d.name.sig.unmangled match {
+                  case nir.Sig.Method(`method`, _, _) => true
+                  case _                              => false
+                }) =>
+            d.insts
+        }
+        .getOrElse(sys.error(s"missing Main$$.$method"))
+
+    Seq(
+      ("x86_64-unknown-linux-gnu", false, false),
+      ("x86_64-unknown-linux-gnu", true, false),
+      ("i686-unknown-linux-gnu", false, true)
+    ).foreach {
+      case (triple, compressed, is32Bit) =>
+        optimize(
+          entry = "Main",
+          sources = sources,
+          setupConfig = _.withBaseName("Main")
+            .withEmitTextualIR(true)
+            .withGC(build.GC.helix)
+            .withMultithreading(true)
+            .withOptimize(true)
+            .withTargetTriple(triple)
+            .withGarbageCollectorConfig(_.withCompressedReferences(compressed))
+        ) { (config, optimized) =>
+          import scala.concurrent.Await
+          import scala.concurrent.duration._
+          import scala.scalanative.build.BuildThreads.Implicits.global
+          val proxies =
+            GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+          implicit val platform: PlatformInfo = PlatformInfo(config)
+          implicit val metadata: Metadata =
+            new Metadata(optimized, config, proxies)
+          implicit val logger: build.Logger = config.logger
+          val tag = s"(triple=$triple, compressed=$compressed)"
+
+          assertFalse(
+            s"Reference ArrayValue literal must NOT be treated as freshArrayAlloc $tag",
+            HelixLoweringAnalysis.isFreshArrayAlloc(
+              nir.Op.Arrayalloc(
+                nir.Rt.Object,
+                nir.Val.ArrayValue(
+                  nir.Rt.Object,
+                  Seq(nir.Val.Null, nir.Val.Null)
+                ),
+                None
+              )
+            )
+          )
+          assertTrue(
+            s"Primitive ArrayValue literal must stay freshArrayAlloc $tag",
+            HelixLoweringAnalysis.isFreshArrayAlloc(
+              nir.Op.Arrayalloc(
+                nir.Type.Int,
+                nir.Val.ArrayValue(
+                  nir.Type.Int,
+                  Seq(nir.Val.Int(1), nir.Val.Int(2))
+                ),
+                None
+              )
+            )
+          )
+          assertTrue(
+            s"Zero-initialized dynamic ObjectArray must stay freshArrayAlloc $tag",
+            HelixLoweringAnalysis.isFreshArrayAlloc(
+              nir.Op.Arrayalloc(nir.Rt.Object, nir.Val.Int(2), None)
+            )
+          )
+
+          // Rewrite `storeIntoRefArrayLiteral`'s reference `Arrayalloc` to a
+          // `Val.ArrayValue` snapshot (`ObjectArray.snapshot`) before lowering.
+          val patchedDefns = (optimized.defns ++ proxies).map {
+            case d: nir.Defn.Define
+                if d.name.owner == nir.Global.Top("Main$") &&
+                  (d.name.sig.unmangled match {
+                    case nir.Sig.Method("storeIntoRefArrayLiteral", _, _) =>
+                      true
+                    case _ => false
+                  }) =>
+              var patched = false
+              val newInsts = d.insts.map {
+                case inst @ nir.Inst.Let(
+                      id,
+                      nir.Op.Arrayalloc(ty: nir.Type.RefKind, _, None),
+                      unwind
+                    ) if !patched =>
+                  patched = true
+                  nir.Inst.Let(
+                    id,
+                    nir.Op.Arrayalloc(
+                      ty,
+                      nir.Val.ArrayValue(ty, Seq(nir.Val.Null, nir.Val.Null)),
+                      None
+                    ),
+                    unwind
+                  )(inst.pos, inst.scopeId)
+                case other => other
+              }
+              assertTrue(
+                s"Must locate reference Op.Arrayalloc in storeIntoRefArrayLiteral $tag",
+                patched
+              )
+              d.copy(insts = newInsts)(d.pos)
+            case other => other
+          }
+          val generated = Generate(
+            build.ScalaNative.encodedMainClass(config),
+            patchedDefns
+          )
+          val defns = Await.result(llvm.CodeGen.lower(generated), 1.minute)
+          val expectedWideSatb =
+            if (compressed) "scalanative_GC_helix_satb_barrier_wide"
+            else "scalanative_GC_helix_satb_barrier"
+          val wordTy = if (is32Bit) nir.Type.Int else nir.Type.Long
+
+          val afterCopyInsts = findMainInsts(defns, "storeAfterArraycopy")
+          assertTrue(
+            s"storeAfterArraycopy must contain direct scalanative_GC_helix_arraycopy_refs call $tag",
+            hasExternCall(afterCopyInsts, "scalanative_GC_helix_arraycopy_refs")
+          )
+          assertTrue(
+            s"Store into object allocated before arraycopy_refs must emit SATB barrier $tag",
+            hasExternCall(afterCopyInsts, "scalanative_GC_helix_satb_barrier")
+          )
+          assertTrue(
+            s"Store into object allocated before arraycopy_refs must emit card mark $tag",
+            hasAnyCardBarrier(afterCopyInsts)
+          )
+
+          val litInsts = findMainInsts(defns, "storeIntoRefArrayLiteral")
+          assertTrue(
+            s"Store into reference ArrayValue snapshot must emit SATB barrier $tag",
+            hasExternCall(litInsts, "scalanative_GC_helix_satb_barrier")
+          )
+          assertTrue(
+            s"Store into reference ArrayValue snapshot must emit card mark $tag",
+            hasAnyCardBarrier(litInsts)
+          )
+
+          val ptrWordInsts = findMainInsts(defns, "storePtrToIntWord")
+          val ptrWordSatbIdx =
+            firstExternCallIdx(ptrWordInsts, expectedWideSatb)
+          val ptrWordStoreIdx = lastUnorderedStoreIdx(ptrWordInsts, wordTy)
+          val ptrWordCardIdx = firstCardStoreOrCallIdx(ptrWordInsts)
+          assertTrue(
+            s"Intra-method Ptrtoint -> storeWord must emit SATB < Unordered store < card mark $tag",
+            ptrWordSatbIdx >= 0 && ptrWordStoreIdx > ptrWordSatbIdx &&
+              ptrWordCardIdx > ptrWordStoreIdx
+          )
+
+          val ptrSizeInsts = findMainInsts(defns, "storeTaggedPtrToIntSize")
+          val ptrSizeSatbIdx =
+            firstExternCallIdx(ptrSizeInsts, expectedWideSatb)
+          val ptrSizeStoreIdx =
+            lastUnorderedStoreIdx(ptrSizeInsts, nir.Type.Size)
+          val ptrSizeCardIdx = firstCardStoreOrCallIdx(ptrSizeInsts)
+          assertTrue(
+            s"Intra-method tagged Ptrtoint -> SizeCast -> storeRawSize must emit SATB < Unordered store < card mark $tag",
+            ptrSizeSatbIdx >= 0 && ptrSizeStoreIdx > ptrSizeSatbIdx &&
+              ptrSizeCardIdx > ptrSizeStoreIdx
+          )
+
+          val noOptVarInsts = findMainInsts(defns, "storeNoOptVarAndBoxedPtr")
+          val noOptSatbIdx = firstExternCallIdx(noOptVarInsts, expectedWideSatb)
+          val noOptStoreIdx =
+            lastUnorderedStoreIdx(noOptVarInsts, nir.Type.Size)
+          val noOptCardIdx = firstCardStoreOrCallIdx(noOptVarInsts)
+          assertTrue(
+            s"@nooptimize mutable var + Ptr.toLong/toInt -> storeRawSize must emit SATB < Unordered store < card mark $tag",
+            noOptSatbIdx >= 0 && noOptStoreIdx > noOptSatbIdx &&
+              noOptCardIdx > noOptStoreIdx
+          )
+
+          val paramBoxedPtrInsts =
+            findMainInsts(defns, "storeFieldLoadedBoxedPtrToLong")
+          val paramBoxedSatbIdx =
+            firstExternCallIdx(paramBoxedPtrInsts, expectedWideSatb)
+          val paramBoxedStoreIdx =
+            lastUnorderedStoreIdx(paramBoxedPtrInsts, nir.Type.Size)
+          val paramBoxedCardIdx = firstCardStoreOrCallIdx(paramBoxedPtrInsts)
+          assertTrue(
+            s"External/field-loaded BoxedPtr.toLong/toInt -> storeRawSize must emit SATB < Unordered store < card mark $tag",
+            paramBoxedSatbIdx >= 0 && paramBoxedStoreIdx > paramBoxedSatbIdx &&
+              paramBoxedCardIdx > paramBoxedStoreIdx
+          )
+
+          val stackRoundTripInsts =
+            findMainInsts(defns, "storePtrToIntViaStackallocRoundTrip")
+          val stackRtSatbIdx =
+            firstExternCallIdx(stackRoundTripInsts, expectedWideSatb)
+          val stackRtStoreIdx =
+            lastUnorderedStoreIdx(stackRoundTripInsts, nir.Type.Size)
+          val stackRtCardIdx = firstCardStoreOrCallIdx(stackRoundTripInsts)
+          assertTrue(
+            s"stackalloc round-trip Ptrtoint -> storeRawSize must emit SATB < final Unordered store < card mark $tag",
+            stackRtSatbIdx >= 0 && stackRtStoreIdx > stackRtSatbIdx &&
+              stackRtCardIdx > stackRtStoreIdx
+          )
+
+          Seq(
+            "storePtrToIntStackOnly",
+            "storePtrToIntTypedPrimField",
+            "storePtrDiffAndTagBits"
+          ).foreach { negMethod =>
+            val negInsts = findMainInsts(defns, negMethod)
+            assertFalse(
+              s"$negMethod must NOT emit SATB barrier $tag",
+              hasAnySatbBarrier(negInsts)
+            )
+            assertFalse(
+              s"$negMethod must NOT emit card mark (inline or card_fast) $tag",
+              hasAnyCardBarrier(negInsts)
+            )
+          }
+        }
     }
   }
 }

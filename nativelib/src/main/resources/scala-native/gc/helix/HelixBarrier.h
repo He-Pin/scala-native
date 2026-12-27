@@ -107,6 +107,9 @@ void *scalanative_GC_helix_copy_of_refs(Rtti *arrcls, void *srcObj,
 HELIX_BARRIER_SLOW_PATH NOINLINE void
 HelixBarrier_CopyRefsFreshSlow(void *dst, void *src, size_t count,
                                uint8_t evacActive);
+HELIX_BARRIER_SLOW_PATH NOINLINE void
+HelixBarrier_CopyRefsFreshSlowYield(void *dst, void *src, size_t count,
+                                    uint8_t evacActive, bool *outYielded);
 NOINLINE void scalanative_GC_helix_clone_barrier(void *dst, void *src,
                                                  size_t size);
 NOINLINE bool scalanative_GC_helix_atomic_cas_intptr(void *slot,

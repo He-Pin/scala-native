@@ -219,7 +219,7 @@ scalanative_GC_helix_copy_of_refs(Rtti *arrcls, void *srcObj, size_t srcPos,
     // Fused fast path for Arrays.copyOf / copyOfRange on ObjectArray:
     // newLen <= 1024 guarantees size <= 8216B (<< 64KB TLAB, strictly Young,
     // never humongous, never BlobArray, zeroed >= TAMS).
-    if (LIKELY(newLen <= 1024)) {
+    if (LIKELY(newLen <= 1024U && copyLen <= newLen)) {
         size_t size =
             Helix_AlignUp(sizeof(ArrayHeader) + newLen * sizeof(HelixRef_t),
                           HELIX_ALLOC_ALIGNMENT);
@@ -602,11 +602,13 @@ scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState state) {
         HelixMutatorThread_Admit(currentMutatorThread);
         return;
     }
-    MutatorThread *self = HelixMutatorThread_Current();
-    if (self == NULL)
+    if (UNLIKELY(HelixMutatorThread_Current() == NULL))
         return;
-    RegistersCapture(self->registersBuffer);
-    HelixMutatorThread_EnterUnmanaged(self);
+    // Capture the caller's callee-saved registers before keeping any local
+    // variable live across `RegistersCapture` (prevents `CAPTURE_SETJMP`
+    // targets from clobbering a callee-saved register in this frame).
+    RegistersCapture(HelixMutatorThread_Current()->registersBuffer);
+    HelixMutatorThread_EnterUnmanaged(HelixMutatorThread_Current());
 }
 
 static NOINLINE void helixYieldSlow(uintptr_t callerSite) {

@@ -1478,10 +1478,75 @@ static void buildRSetOverflowSlotVisitor(HelixHeap *heap, void *slot,
     }
 }
 
-// Parallel sequential liveBytes accounting for Chez-style `OLD_LEAF` regions
-// that received zero-deref Phase 1 marks (`HELIX_REGION_FLAG_LEAF_HIT`).
-// Runs immediately after Final-Mark STW (before Phase 2 Grouping) and inside
-// Full STW (before empty-region reclamation & compaction).
+// Prune dead pre-TAMS object-start bits from `allocBitmap` on already
+// materialized (`HELIX_BM_FULL`) non-Humongous regions once `liveBitmap` is
+// authoritative (immediately after Final-Mark STW while `youngGcBlocked` is
+// still true, and inside Full STW). Because subsequent Young GCs skip dead
+// pre-TAMS Old objects (`liveBitmap == 0`) without updating their outgoing
+// Young slots or retaining their dirty cards, clearing their `allocBitmap`
+// bits prevents conservative stack / pooled-coroutine / Zone / BlobArray
+// scans and co-running Phase 1 Young card scans from ever visiting or
+// resurrecting dead corpses with dangling slots.
+static size_t pruneDeadPreTamsAllocBitmap(HelixHeap *heap, HelixRegion *r,
+                                          uint32_t rIdx) {
+    uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
+    uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_acquire);
+    uintptr_t top = atomic_load_explicit(&r->top, memory_order_acquire);
+    uintptr_t limit = tams < top ? tams : top;
+    if (limit <= base) {
+        return 0U;
+    }
+    size_t scannedBytes = 0U;
+    // Materialize any pre-TAMS `ANCHORS_ONLY` Young/Survivor region
+    // (`limit > base`, whose TLABs were retired at Init-Old-Mark STW) before
+    // pruning so future co-running Phase 1 / PrecClear Young card scans use the
+    // pruned `HELIX_BM_FULL` `allocBitmap` instead of linearly walking intact
+    // headers of dead pre-TAMS corpses.
+    if (UNLIKELY(atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
+                 HELIX_BM_FULL)) {
+        HelixHeap_EnsureRegionBitmapMaterialized(heap, rIdx);
+        scannedBytes += (size_t)(limit - base);
+    }
+    size_t gStart = HelixHeap_GranuleIndex(heap, base);
+    size_t gEnd = HelixHeap_GranuleIndex(heap, limit);
+    size_t wStart = gStart >> 6;
+    size_t wFullEnd = gEnd >> 6;
+    for (size_t w = wStart; w < wFullEnd; w++) {
+        uint64_t a = atomic_load_explicit(&heap->allocBitmap.words[w],
+                                          memory_order_relaxed);
+        if (a == 0ULL) {
+            continue;
+        }
+        uint64_t l = atomic_load_explicit(&heap->liveBitmap.words[w],
+                                          memory_order_relaxed);
+        if ((a & ~l) != 0ULL) {
+            atomic_fetch_and_explicit(&heap->allocBitmap.words[w], l,
+                                      memory_order_release);
+        }
+    }
+    size_t wordsTouched = wFullEnd - wStart;
+    if ((gEnd & 63U) != 0U) {
+        size_t wTail = wFullEnd;
+        uint64_t postMask = ~0ULL << (gEnd & 63U);
+        uint64_t a = atomic_load_explicit(&heap->allocBitmap.words[wTail],
+                                          memory_order_relaxed);
+        uint64_t l = atomic_load_explicit(&heap->liveBitmap.words[wTail],
+                                          memory_order_relaxed);
+        uint64_t keepMask = l | postMask;
+        if ((a & ~keepMask) != 0ULL) {
+            atomic_fetch_and_explicit(&heap->allocBitmap.words[wTail], keepMask,
+                                      memory_order_release);
+        }
+        wordsTouched++;
+    }
+    return scannedBytes + wordsTouched * 2U * sizeof(uint64_t);
+}
+
+// Parallel post-Final-Mark pre-TAMS `allocBitmap` dead-bit pruning + sequential
+// liveBytes accounting for pointer-free `OLD_LEAF` regions that received
+// zero-deref Phase 1 marks (`HELIX_REGION_FLAG_LEAF_HIT`). Runs immediately
+// after Final-Mark STW (before unblocking Young GCs or Phase 2 Grouping) and
+// inside Full STW (before empty-region reclamation & compaction).
 void helix_workerOldAccountLeafBytes(HelixHeap *heap, int workerId) {
     const uint32_t committed = (uint32_t)heap->taskLimit;
     uint64_t localRegions = 0ULL;
@@ -1500,11 +1565,21 @@ void helix_workerOldAccountLeafBytes(HelixHeap *heap, int workerId) {
             break;
         }
         HelixRegion *r = &heap->regions[rIdx];
-        if (!HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF_HIT)) {
-            continue;
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_acquire);
+        bool countedRegion = false;
+        if (st == HELIX_REGION_OLD || st == HELIX_REGION_YOUNG ||
+            st == HELIX_REGION_YOUNG_SURVIVOR) {
+            size_t prunedBytes =
+                pruneDeadPreTamsAllocBitmap(heap, r, (uint32_t)rIdx);
+            if (prunedBytes > 0U) {
+                localBytes += (uint64_t)prunedBytes;
+                localRegions++;
+                countedRegion = true;
+            }
         }
-        if ((HelixRegionState)atomic_load_explicit(
-                &r->state, memory_order_acquire) != HELIX_REGION_OLD) {
+        if (st != HELIX_REGION_OLD ||
+            !HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF_HIT)) {
             continue;
         }
         HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_LEAF_HIT);
@@ -1553,7 +1628,9 @@ void helix_workerOldAccountLeafBytes(HelixHeap *heap, int workerId) {
         // eliminates any risk of double-counting.
         atomic_store_explicit(&r->liveBytes, sumLive, memory_order_release);
         localBytes += (uint64_t)sumLive;
-        localRegions++;
+        if (!countedRegion) {
+            localRegions++;
+        }
     }
     HelixHeap_RecordWorkerMetrics(heap, workerId, localRegions, localBytes,
                                   0ULL);

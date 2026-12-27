@@ -1242,8 +1242,7 @@ private[scalanative] object Lower {
         // Convert synchronized load(bool) into load(byte)
         // LLVM is not providing synchronization on booleans.
         // Booleans of objects are always accessed as bytes.
-        case nir.Op.Load(nir.Type.Bool, ptr, memoryOrder, access)
-            if heap || memoryOrder.isDefined || access != nir.MemoryAccess.Raw =>
+        case nir.Op.Load(nir.Type.Bool, ptr, memoryOrder, access) if heap || memoryOrder.isDefined || access != nir.MemoryAccess.Raw =>
           val valueAsByte = fresh()
           genLoadOp(
             buf,
@@ -1307,8 +1306,7 @@ private[scalanative] object Lower {
         // Convert synchronized store(bool) into store(byte)
         // LLVM is not providing synchronization on booleans.
         // Booleans of objects are always accessed as bytes.
-        case nir.Op.Store(nir.Type.Bool, ptr, value, memoryOrder, access)
-            if heap || memoryOrder.isDefined || access != nir.MemoryAccess.Raw =>
+        case nir.Op.Store(nir.Type.Bool, ptr, value, memoryOrder, access) if heap || memoryOrder.isDefined || access != nir.MemoryAccess.Raw =>
           val valueAsByte = fresh()
           genConvOp(
             buf,
@@ -1326,6 +1324,7 @@ private[scalanative] object Lower {
               access
             ),
             isHeapOrGlobal = isHeapOrGlobal,
+            heap = heap,
             isWideRefSlot = isWideRefSlot,
             elideHelixSatb = elideHelixSatb,
             elideHelixCardMark = elideHelixCardMark,
@@ -1351,21 +1350,22 @@ private[scalanative] object Lower {
             )
           } else {
             helixLowering.genStoreWithBarriers(
-              buf,
-              n,
-              ty,
-              ptr,
-              slotPtr,
-              value,
-              storeVal,
-              memoryOrder,
-              isHeapOrGlobal,
-              isWideRefSlot,
-              elideHelixSatb,
-              elideHelixCardMark,
-              helixGuaranteedInHeap,
-              currentDefn.get.name,
-              unwind,
+              buf = buf,
+              n = n,
+              ty = ty,
+              origPtr = ptr,
+              slotPtr = slotPtr,
+              origValue = value,
+              storeVal = storeVal,
+              memoryOrder = memoryOrder,
+              isHeapOrGlobal = isHeapOrGlobal,
+              isTypedFieldOrArray = heap,
+              isWideRefSlot = isWideRefSlot,
+              elideSatb = elideHelixSatb,
+              elideCardMark = elideHelixCardMark,
+              guaranteedInHeap = helixGuaranteedInHeap,
+              currentDefnName = currentDefn.get.name,
+              unwind = unwind,
               access = access
             )(fresh.get, srcPosition, scopeId)
           }

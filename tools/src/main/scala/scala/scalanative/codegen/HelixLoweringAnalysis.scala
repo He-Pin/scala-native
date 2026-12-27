@@ -170,8 +170,10 @@ private[scalanative] object HelixLoweringAnalysis {
             "scalanative_GC_helix_copy_of_refs"
           ) | Some("scalanative_GC_helix_alloc_raw_ptr_box") =>
         // All non-TLAB/Humongous reference allocations pre-dirty cards inside
-        // `recordAllocationPublish` before returning, so initializing stores
-        // prior to the next safepoint elide both SATB and Card barriers.
+        // `recordAllocationPublish` before returning (and `CopyOfRefsSlow`
+        // re-establishes full card dirtying + SATB element preservation if an
+        // inner `> 1024`-element copy yields to a safepoint), so initializing
+        // stores prior to the next safepoint elide both SATB and Card barriers.
         (true, true)
       case _ =>
         (false, false)
@@ -206,7 +208,10 @@ private[scalanative] object HelixLoweringAnalysis {
   def isSafepointFreeIntrinsic(callee: nir.Global): Boolean =
     isReadOnlySafepointFreeIntrinsic(callee) ||
       externName(callee).exists { name =>
-        name == "scalanative_GC_helix_arraycopy_refs" ||
+        // Note: `scalanative_GC_helix_arraycopy_refs` is intentionally excluded
+        // because `helixArraycopyRefsSlow` / `helixArraycopyRefsLarge` poll
+        // `scalanative_GC_yield()` on large reference copies, which can run STW
+        // card-table swaps or TAMS snapshots.
         name == "scalanative_GC_helix_clone_barrier" ||
         name == "scalanative_GC_helix_register_raw_ptr_owner" ||
         name == "memcpy" || name == "memmove" || name == "memset" ||
@@ -254,14 +259,14 @@ private[scalanative] object HelixLoweringAnalysis {
       case _ => false
     }
 
-  /** True iff `Op.Arrayalloc` returns a fresh (`>= TAMS`) un-safepointed Young or pre-dirtied array. Under compressed references, reference-array literal
-   *  snapshots (`ArrayValue`) lower to `ObjectArray.snapshot`'s `while` loop, which carries a backedge GC safepoint poll after allocating and partially
-   *  populating the array, so the returned array MUST NOT elide subsequent SATB or card write barriers.
+  /** True iff `Op.Arrayalloc` returns a fresh (`>= TAMS`) un-safepointed Young or pre-dirtied array. Reference-array literal snapshots (`ArrayValue`) lower to
+   *  `ObjectArray.snapshot`, which executes safepoint-bearing steps after allocating the array (`while` loop backedge under compressed refs, un-inlined
+   *  `atRawUnsafe` method-entry safepoint in `Mode.debug`, or `scalanative_GC_helix_arraycopy_refs` polling `scalanative_GC_yield()` on large literals), so the
+   *  returned array MUST NOT elide subsequent SATB or card write barriers.
    */
-  def isFreshArrayAlloc(op: nir.Op.Arrayalloc)(implicit meta: Metadata): Boolean =
+  def isFreshArrayAlloc(op: nir.Op.Arrayalloc): Boolean =
     op.zone.isEmpty && !(
-      meta.usesCompressedRefs &&
-        op.init.isInstanceOf[nir.Val.ArrayValue] &&
+      op.init.isInstanceOf[nir.Val.ArrayValue] &&
         !op.ty.isInstanceOf[nir.Type.PrimitiveKind]
     )
 

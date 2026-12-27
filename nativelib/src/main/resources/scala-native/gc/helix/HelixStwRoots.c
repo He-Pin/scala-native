@@ -10,6 +10,43 @@
 // =============================================================================
 // Special Objects (BlobArrays & Suspended Virtual-Thread Stacks) Scanning
 // =============================================================================
+static void helix_scanObjectConservativeFieldsEx(
+    HelixHeap *heap, Object *obj, uint32_t committed, bool pinRegions,
+    bool allowObjectTracer, bool skipAboveTams, bool trackMovableRawPtr,
+    uint8_t rawPtrFollowDepth, HelixRootFilter filter, int32_t filterGroupId,
+    HelixRootObjectCallback onObj, void *userCtx,
+    HelixLocalStack *rawYoungStack, bool *outScannedAnyRange,
+    bool *outHitYoungGen, uint64_t *outScannedBytes);
+
+static inline void helixPinRawPtrFromSpecialWord(SpecialScanCtx *ctx,
+                                                 HelixRegion *r, uintptr_t w,
+                                                 bool *outHitYoung) {
+    // Hard depth cap (= 1 hop from top-level special/suspended-stack scan) +
+    // self/adjacent-word dedup guarantees O(1) recursion depth and zero stack
+    // overflow even on cyclic `RAW_PTR` chains (`A -> B -> A` or `A -> A`) or
+    // repeated conservative stack words pointing into the same `RAW_PTR` box.
+    // Invariant: production `HELIX_REGION_FLAG_RAW_PTR` regions hold only
+    // precise-field raw-pointer boxes (such as `BoxedPtr`), whose section-2
+    // `rawPtr` fields are pinned directly at depth 1 without nesting.
+    if (ctx->rawPtrFollowDepth >= 1U) {
+        return;
+    }
+    uintptr_t rTop = atomic_load_explicit(&r->top, memory_order_relaxed);
+    if (w < rTop) {
+        Object *bp = HelixHeap_FindObjectContainingSTW(ctx->heap, w);
+        if (bp != NULL && bp != ctx->ownerObj && bp != ctx->lastRawBp) {
+            ctx->lastRawBp = bp;
+            helix_scanObjectConservativeFieldsEx(
+                ctx->heap, bp, ctx->committed, /*pinRegions=*/true,
+                /*allowObjectTracer=*/false, /*skipAboveTams=*/false,
+                /*trackMovableRawPtr=*/false,
+                (uint8_t)(ctx->rawPtrFollowDepth + 1U), ctx->filter,
+                ctx->filterGroupId, NULL, NULL, NULL, NULL, outHitYoung,
+                &ctx->scannedBytes);
+        }
+    }
+}
+
 static inline void scanSpecialWordGeneral(SpecialScanCtx *ctx, uintptr_t w) {
     HelixHeap *heap = ctx->heap;
     uint32_t rIdx = HelixHeap_RegionIndex(heap, w);
@@ -19,6 +56,15 @@ static inline void scanSpecialWordGeneral(SpecialScanCtx *ctx, uintptr_t w) {
     if (ctx->skipAboveTams &&
         w >= atomic_load_explicit(&r->tams, memory_order_acquire)) {
         return;
+    }
+    if (ctx->pinRegions && ctx->onObj == NULL &&
+        ctx->filter == HELIX_ROOT_FILTER_OLD_GROUP &&
+        UNLIKELY(HelixRegion_HasFlag(r, HELIX_REGION_FLAG_RAW_PTR))) {
+        HelixRegionState rawSt = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        if (!HelixRegion_IsInactiveState(rawSt)) {
+            helixPinRawPtrFromSpecialWord(ctx, r, w, NULL);
+        }
     }
     if (ctx->filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) {
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
@@ -94,7 +140,9 @@ NO_SANITIZE void helix_scanSpecialConservativeRange(void *rawCtx, void *low,
     // `w < r->top` direct-pinning (avoids 64 KiB Young TLAB walks). CRITICAL
     // SOUNDNESS RULE: record `hitYoungGen` BEFORE checking
     // `HelixRegion_IsPinned(r)` so Coroutine B sharing a pinned Young region
-    // with Coroutine A NEVER caches `youngCleanHandle`!
+    // with Coroutine A NEVER caches `youngCleanHandle`, and follow any
+    // stack-ephemeral `BoxedPtr` in a `HELIX_REGION_FLAG_RAW_PTR` region to
+    // pin its target Young/Survivor region as well.
     if (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY && ctx->pinRegions &&
         ctx->onObj == NULL && !ctx->skipAboveTams) {
         HELIX_SIMD_FOR_EACH_HEAP_WORD(cur, end, heapBase, heapSpan, w, {
@@ -104,7 +152,16 @@ NO_SANITIZE void helix_scanSpecialConservativeRange(void *rawCtx, void *low,
             HelixRegion *r = &regions[rIdx];
             HelixRegionState st = (HelixRegionState)atomic_load_explicit(
                 &r->state, memory_order_relaxed);
+            bool isRawPtrRegion =
+                UNLIKELY(HelixRegion_HasFlag(r, HELIX_REGION_FLAG_RAW_PTR));
             if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR) {
+                if (UNLIKELY(isRawPtrRegion && st == HELIX_REGION_OLD)) {
+                    bool subHitYoung = false;
+                    helixPinRawPtrFromSpecialWord(ctx, r, w, &subHitYoung);
+                    if (subHitYoung) {
+                        ctx->hitYoungGen = true;
+                    }
+                }
                 continue;
             }
             uintptr_t rTop =
@@ -114,6 +171,9 @@ NO_SANITIZE void helix_scanSpecialConservativeRange(void *rawCtx, void *low,
             ctx->hitYoungGen = true;
             if (!HelixRegion_IsPinned(r)) {
                 HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
+            }
+            if (UNLIKELY(isRawPtrRegion)) {
+                helixPinRawPtrFromSpecialWord(ctx, r, w, NULL);
             }
         });
         return;
@@ -125,15 +185,56 @@ NO_SANITIZE void helix_scanSpecialConservativeRange(void *rawCtx, void *low,
                                   { scanSpecialWordGeneral(ctx, w); });
 }
 
+// At STW, an object in `specialObjects` or a `HELIX_REGION_FLAG_RAW_PTR` region
+// may already carry a forwarding header installed by a co-running evacuation
+// domain (e.g. concurrent Old Phase 4 Group Evacuation preempted by Init-Young
+// STW before Finish-Group-g STW rewrites `specialObjects`/stacks). Resolve the
+// To-Space copy so its conservative `rawptr` fields and suspended VT stacks
+// never miss cycle-pinning or root tracing.
+static inline Object *helixResolveCrossDomainForwardedSTW(HelixHeap *heap,
+                                                          Object *obj,
+                                                          uint32_t committed,
+                                                          uintptr_t *inoutHdr) {
+    uintptr_t h = *inoutHdr;
+    if (LIKELY(!HelixObject_IsForwardedWord(h))) {
+        return obj;
+    }
+    Object *resolved =
+        HelixObject_ResolveForwarded(HelixObject_ForwardedAddr(h));
+    if (UNLIKELY(resolved == NULL || !HelixHeap_ContainsPtr(heap, resolved))) {
+        *inoutHdr = 0U;
+        return NULL;
+    }
+    uint32_t resRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)resolved);
+    if (UNLIKELY(resRIdx >= committed)) {
+        *inoutHdr = 0U;
+        return NULL;
+    }
+    HelixRegion *resReg = &heap->regions[resRIdx];
+    HelixRegionState resSt = (HelixRegionState)atomic_load_explicit(
+        &resReg->state, memory_order_relaxed);
+    uintptr_t resTop = atomic_load_explicit(&resReg->top, memory_order_acquire);
+    if (UNLIKELY(HelixRegion_IsInactiveState(resSt) ||
+                 (uintptr_t)resolved >= resTop)) {
+        *inoutHdr = 0U;
+        return NULL;
+    }
+    *inoutHdr = HelixObject_LoadHeaderAcquire(resolved);
+    return resolved;
+}
+
 static void helix_scanObjectConservativeFieldsEx(
     HelixHeap *heap, Object *obj, uint32_t committed, bool pinRegions,
     bool allowObjectTracer, bool skipAboveTams, bool trackMovableRawPtr,
-    HelixRootFilter filter, int32_t filterGroupId,
+    uint8_t rawPtrFollowDepth, HelixRootFilter filter, int32_t filterGroupId,
     HelixRootObjectCallback onObj, void *userCtx,
     HelixLocalStack *rawYoungStack, bool *outScannedAnyRange,
     bool *outHitYoungGen, uint64_t *outScannedBytes) {
     uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
-    if (UNLIKELY(h == 0 || HelixObject_IsForwardedWord(h)))
+    if (UNLIKELY(!skipAboveTams && HelixObject_IsForwardedWord(h))) {
+        obj = helixResolveCrossDomainForwardedSTW(heap, obj, committed, &h);
+    }
+    if (UNLIKELY(obj == NULL || h == 0 || HelixObject_IsForwardedWord(h)))
         return;
     Rtti *rtti = HelixObject_RttiFromHeader(h);
     SpecialScanCtx sctx = {
@@ -148,6 +249,9 @@ static void helix_scanObjectConservativeFieldsEx(
         .rawYoungStack = rawYoungStack,
         .scannedAnyRange = false,
         .hitYoungGen = false,
+        .rawPtrFollowDepth = rawPtrFollowDepth,
+        .ownerObj = obj,
+        .lastRawBp = NULL,
         .scannedBytes = 0ULL,
     };
 
@@ -177,7 +281,7 @@ static void helix_scanObjectConservativeFieldsEx(
                      offsets[i + 1] != LAST_FIELD_OFFSET &&
                      atomic_load_explicit(&heap->oldGcActive,
                                           memory_order_acquire))) {
-            HelixHeap_RegisterRawPtrOwnerIfMovable(heap, obj, true, false);
+            HelixHeap_RegisterRawPtrOwnerForOldMark(heap, obj);
         }
         for (i++; offsets[i] != LAST_FIELD_OFFSET; i++) {
             sctx.scannedBytes += 32ULL;
@@ -290,8 +394,8 @@ void helix_scanObjectConservativeFields(
     HelixRootObjectCallback onObj, void *userCtx) {
     helix_scanObjectConservativeFieldsEx(
         heap, obj, HelixHeap_CommittedRegions(heap), pinRegions,
-        allowObjectTracer, skipAboveTams, false, filter, filterGroupId, onObj,
-        userCtx, NULL, NULL, NULL, NULL);
+        allowObjectTracer, skipAboveTams, false, 0U, filter, filterGroupId,
+        onObj, userCtx, NULL, NULL, NULL, NULL);
 }
 
 void helix_scanObjectConservativeFieldsForOldMark(
@@ -300,8 +404,8 @@ void helix_scanObjectConservativeFieldsForOldMark(
     HelixRootObjectCallback onObj, void *userCtx) {
     helix_scanObjectConservativeFieldsEx(
         heap, obj, HelixHeap_CommittedRegions(heap), pinRegions,
-        allowObjectTracer, skipAboveTams, true, filter, filterGroupId, onObj,
-        userCtx, NULL, NULL, NULL, NULL);
+        allowObjectTracer, skipAboveTams, true, 0U, filter, filterGroupId,
+        onObj, userCtx, NULL, NULL, NULL, NULL);
 }
 
 void helix_scanSpecialEntrySTW(
@@ -342,7 +446,10 @@ void helix_scanSpecialEntrySTW(
     }
 
     uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
-    if (UNLIKELY(h == 0 || HelixObject_IsForwardedWord(h))) {
+    if (UNLIKELY(HelixObject_IsForwardedWord(h))) {
+        obj = helixResolveCrossDomainForwardedSTW(heap, obj, committed, &h);
+    }
+    if (UNLIKELY(obj == NULL || h == 0 || HelixObject_IsForwardedWord(h))) {
         if (isOldMarkSnapshot)
             entry->oldMarkScannedHandle = NULL;
         return;
@@ -385,7 +492,7 @@ void helix_scanSpecialEntrySTW(
             bool scannedAny = false;
             bool hitYoung = false;
             helix_scanObjectConservativeFieldsEx(
-                heap, obj, committed, true, true, false, false, filter,
+                heap, obj, committed, true, true, false, false, 0U, filter,
                 filterGroupId, NULL, NULL, NULL, &scannedAny, &hitYoung,
                 outScannedBytes);
             entry->youngCleanHandle =
@@ -401,7 +508,7 @@ void helix_scanSpecialEntrySTW(
         if (isOldMarkSnapshot) {
             bool scannedAny = false;
             helix_scanObjectConservativeFieldsEx(
-                heap, obj, committed, false, true, false, false, filter,
+                heap, obj, committed, false, true, false, false, 0U, filter,
                 filterGroupId, onObj, userCtx, rawYoungStack, &scannedAny, NULL,
                 outScannedBytes);
             entry->oldMarkScannedHandle = scannedAny ? curHandle : NULL;
@@ -409,10 +516,10 @@ void helix_scanSpecialEntrySTW(
         }
     }
 
-    helix_scanObjectConservativeFieldsEx(heap, obj, committed, pinRegions, true,
-                                         false, false, filter, filterGroupId,
-                                         onObj, userCtx, rawYoungStack, NULL,
-                                         NULL, outScannedBytes);
+    helix_scanObjectConservativeFieldsEx(
+        heap, obj, committed, pinRegions, true, false, false, 0U, filter,
+        filterGroupId, onObj, userCtx, rawYoungStack, NULL, NULL,
+        outScannedBytes);
 }
 
 // Parallel lock-free STW pre-resolution of `specialObjects[startIdx..endIdx)`
