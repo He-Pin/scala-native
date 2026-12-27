@@ -799,8 +799,23 @@ static inline uint32_t freeBitmapPopLowestLocked(HelixHeap *heap,
             return hotId;
         }
     }
-    // 2. Fall back to cold (MUZZY / CLEAN) pages at lowest address first.
     uint32_t wordLimit = (committed + 63U) >> 6;
+    // 2. Rescue MADV_FREE (MUZZY) pages at lowest address before unmapped
+    //    MADV_DONTNEED (CLEAN) pages to avoid unnecessary minor page faults.
+    for (uint32_t w = 0; w < wordLimit; w++) {
+        uint64_t bits = heap->freeMuzzyBitmap[w];
+        if (bits != 0ULL) {
+            uint32_t bitIdx = (uint32_t)__builtin_ctzll(bits);
+            uint32_t id = (w << 6) + bitIdx;
+            if (LIKELY(id < committed)) {
+                uint64_t mask = 1ULL << bitIdx;
+                heap->freeMuzzyBitmap[w] &= ~mask;
+                heap->freeColdBitmap[w] &= ~mask;
+                return id;
+            }
+        }
+    }
+    // 3. Fall back to unmapped CLEAN pages at lowest address first.
     for (uint32_t w = 0; w < wordLimit; w++) {
         uint64_t bits = heap->freeColdBitmap[w];
         if (bits != 0ULL) {
@@ -819,10 +834,28 @@ static inline uint32_t freeBitmapPopLowestLocked(HelixHeap *heap,
 // (`>= 256` regions), keeping 4x Medium Super-Regions aligned to 1-2 MiB
 // boundaries (Go pageAlloc / Linux THP alignment, zero partial hugepage splits)
 // while searching strictly lowest-address-first (LAFF).
+typedef enum {
+    HELIX_FREE_RUN_HOT_ONLY = 0,
+    HELIX_FREE_RUN_HOT_OR_MUZZY = 1,
+    HELIX_FREE_RUN_ANY = 2
+} HelixFreeRunTier;
+
+static inline uint64_t freeBitmapTierWordLocked(const HelixHeap *heap,
+                                                uint32_t w,
+                                                HelixFreeRunTier tier) {
+    if (tier == HELIX_FREE_RUN_HOT_ONLY) {
+        return heap->freeHotBitmap[w];
+    }
+    if (tier == HELIX_FREE_RUN_HOT_OR_MUZZY) {
+        return heap->freeHotBitmap[w] | heap->freeMuzzyBitmap[w];
+    }
+    return heap->freeHotBitmap[w] | heap->freeColdBitmap[w];
+}
+
 static uint32_t freeBitmapFindAlignedRunInMaskLocked(const HelixHeap *heap,
                                                      uint32_t committed,
                                                      uint32_t span,
-                                                     bool hotOnly) {
+                                                     HelixFreeRunTier tier) {
     if (span != 2U && span != 4U) {
         return UINT32_MAX;
     }
@@ -833,22 +866,12 @@ static uint32_t freeBitmapFindAlignedRunInMaskLocked(const HelixHeap *heap,
         // partial tail word so committed-bit masking is never needed here.
         uint32_t fullWords = committed >> 6;
         for (; w + 4U <= fullWords; w += 4U) {
-            uint64_t avail4[4];
-            if (hotOnly) {
-                avail4[0] = heap->freeHotBitmap[w + 0U];
-                avail4[1] = heap->freeHotBitmap[w + 1U];
-                avail4[2] = heap->freeHotBitmap[w + 2U];
-                avail4[3] = heap->freeHotBitmap[w + 3U];
-            } else {
-                avail4[0] =
-                    heap->freeHotBitmap[w + 0U] | heap->freeColdBitmap[w + 0U];
-                avail4[1] =
-                    heap->freeHotBitmap[w + 1U] | heap->freeColdBitmap[w + 1U];
-                avail4[2] =
-                    heap->freeHotBitmap[w + 2U] | heap->freeColdBitmap[w + 2U];
-                avail4[3] =
-                    heap->freeHotBitmap[w + 3U] | heap->freeColdBitmap[w + 3U];
-            }
+            uint64_t avail4[4] = {
+                freeBitmapTierWordLocked(heap, w + 0U, tier),
+                freeBitmapTierWordLocked(heap, w + 1U, tier),
+                freeBitmapTierWordLocked(heap, w + 2U, tier),
+                freeBitmapTierWordLocked(heap, w + 3U, tier),
+            };
             int bitOff = HelixSimd_FindAlignedRun4In4Words(avail4);
             if (bitOff >= 0) {
                 return (w << 6) + (uint32_t)bitOff;
@@ -856,9 +879,7 @@ static uint32_t freeBitmapFindAlignedRunInMaskLocked(const HelixHeap *heap,
         }
     }
     for (; w < wordLimit; w++) {
-        uint64_t avail =
-            hotOnly ? heap->freeHotBitmap[w]
-                    : (heap->freeHotBitmap[w] | heap->freeColdBitmap[w]);
+        uint64_t avail = freeBitmapTierWordLocked(heap, w, tier);
         if (w == wordLimit - 1U && (committed & 63U) != 0U) {
             avail &= ((1ULL << (committed & 63U)) - 1ULL);
         }
@@ -879,20 +900,18 @@ static uint32_t freeBitmapFindAlignedRunInMaskLocked(const HelixHeap *heap,
     return UINT32_MAX;
 }
 
-// Word-level lowest-address contiguous run search (inspired by jemalloc
-// fb_srange_iter). Touches zero HelixRegion descriptors.
+// Word-level lowest-address contiguous run search (word-level contiguous
+// bitmask scan). Touches zero HelixRegion descriptors.
 static uint32_t freeBitmapFindRunInMaskLocked(const HelixHeap *heap,
                                               uint32_t committed, uint32_t span,
-                                              bool hotOnly) {
+                                              HelixFreeRunTier tier) {
     if (span == 0U || span > committed)
         return UINT32_MAX;
     uint32_t wordLimit = (committed + 63U) >> 6;
     uint32_t runStart = 0U;
     uint32_t runLen = 0U;
     for (uint32_t w = 0; w < wordLimit; w++) {
-        uint64_t avail =
-            hotOnly ? heap->freeHotBitmap[w]
-                    : (heap->freeHotBitmap[w] | heap->freeColdBitmap[w]);
+        uint64_t avail = freeBitmapTierWordLocked(heap, w, tier);
         if (w == wordLimit - 1U && (committed & 63U) != 0U) {
             avail &= ((1ULL << (committed & 63U)) - 1ULL);
         }
@@ -941,7 +960,7 @@ static uint32_t freeBitmapFindRunInMaskLocked(const HelixHeap *heap,
     return UINT32_MAX;
 }
 
-// jemalloc `ecache_dirty -> ecache_muzzy` + Go `pageAlloc` tiered LAFF run
+// 3-tier `dirty -> muzzy -> clean` tiered LAFF run
 // search:
 //   1. Hot (resident DIRTY pages) + power-of-2 aligned (zero page faults, THP
 //      aligned);
@@ -953,25 +972,23 @@ static uint32_t freeBitmapFindRunLocked(const HelixHeap *heap,
     if (span == 0U || span > committed) {
         return UINT32_MAX;
     }
-    if (span == 2U || span == 4U) {
-        uint32_t r =
-            freeBitmapFindAlignedRunInMaskLocked(heap, committed, span, true);
-        if (r != UINT32_MAX) {
-            return r;
+    for (int t = (int)HELIX_FREE_RUN_HOT_ONLY; t <= (int)HELIX_FREE_RUN_ANY;
+         t++) {
+        HelixFreeRunTier tier = (HelixFreeRunTier)t;
+        if (span == 2U || span == 4U) {
+            uint32_t rAligned = freeBitmapFindAlignedRunInMaskLocked(
+                heap, committed, span, tier);
+            if (rAligned != UINT32_MAX) {
+                return rAligned;
+            }
+        }
+        uint32_t rAny =
+            freeBitmapFindRunInMaskLocked(heap, committed, span, tier);
+        if (rAny != UINT32_MAX) {
+            return rAny;
         }
     }
-    uint32_t rHot = freeBitmapFindRunInMaskLocked(heap, committed, span, true);
-    if (rHot != UINT32_MAX) {
-        return rHot;
-    }
-    if (span == 2U || span == 4U) {
-        uint32_t r =
-            freeBitmapFindAlignedRunInMaskLocked(heap, committed, span, false);
-        if (r != UINT32_MAX) {
-            return r;
-        }
-    }
-    return freeBitmapFindRunInMaskLocked(heap, committed, span, false);
+    return UINT32_MAX;
 }
 
 void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
@@ -1440,14 +1457,16 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->freeBitmapWords = (maxRegions + 63U) >> 6;
     heap->freeHotBitmap =
         (uint64_t *)calloc(heap->freeBitmapWords, sizeof(uint64_t));
+    heap->freeMuzzyBitmap =
+        (uint64_t *)calloc(heap->freeBitmapWords, sizeof(uint64_t));
     heap->freeColdBitmap =
         (uint64_t *)calloc(heap->freeBitmapWords, sizeof(uint64_t));
     heap->scannableRegionBitmap = (_Atomic(uint64_t) *)calloc(
         heap->freeBitmapWords, sizeof(_Atomic(uint64_t)));
     heap->youngRegionBitmap = (_Atomic(uint64_t) *)calloc(
         heap->freeBitmapWords, sizeof(_Atomic(uint64_t)));
-    if (heap->freeHotBitmap == NULL || heap->freeColdBitmap == NULL ||
-        heap->scannableRegionBitmap == NULL ||
+    if (heap->freeHotBitmap == NULL || heap->freeMuzzyBitmap == NULL ||
+        heap->freeColdBitmap == NULL || heap->scannableRegionBitmap == NULL ||
         heap->youngRegionBitmap == NULL) {
         GC_LOG_ERROR("Helix GC: failed to allocate region bitmaps");
         _Exit(1);
@@ -1817,10 +1836,12 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     heap->customRoots.head = NULL;
     HelixStableRef_Shutdown(&heap->stableRefs);
     free(heap->freeHotBitmap);
+    free(heap->freeMuzzyBitmap);
     free(heap->freeColdBitmap);
     free(heap->scannableRegionBitmap);
     free(heap->youngRegionBitmap);
     heap->freeHotBitmap = NULL;
+    heap->freeMuzzyBitmap = NULL;
     heap->freeColdBitmap = NULL;
     heap->scannableRegionBitmap = NULL;
     heap->youngRegionBitmap = NULL;

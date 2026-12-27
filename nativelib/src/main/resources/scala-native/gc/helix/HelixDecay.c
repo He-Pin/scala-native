@@ -431,7 +431,17 @@ bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap) {
     }
     uint32_t warmSeen = hotCount;
     for (uint32_t w = 0; w < wordLimit && !hasColdDecayable; w++) {
-        uint64_t bits = heap->freeColdBitmap[w];
+#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+        if (checkMuzzy) {
+            uint64_t mBits = heap->freeMuzzyBitmap[w];
+            if (mBits != 0ULL &&
+                ((w << 6) + (uint32_t)__builtin_ctzll(mBits)) < committed) {
+                hasColdDecayable = true;
+                break;
+            }
+        }
+#endif
+        uint64_t bits = heap->freeColdBitmap[w] & ~heap->freeMuzzyBitmap[w];
         while (bits != 0ULL) {
             uint32_t id = (w << 6) + (uint32_t)__builtin_ctzll(bits);
             bits &= bits - 1ULL;
@@ -439,12 +449,6 @@ bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap) {
                 break;
             }
             HelixRegion *r = &heap->regions[id];
-#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
-            if (checkMuzzy && r->decayState == HELIX_REGION_DECAY_MUZZY) {
-                hasColdDecayable = true;
-                break;
-            }
-#endif
             if (r->decayState == HELIX_REGION_DECAY_CLEAN &&
                 HelixRegion_HasFlagRelaxed(r, HELIX_REGION_FLAG_PRETOUCHED)) {
                 if (warmSeen < warmFloor) {
@@ -698,6 +702,7 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                         r->decayState = HELIX_REGION_DECAY_CLEAN;
                         r->idleCycles = 0;
                         heap->freeHotBitmap[w] &= ~bitMask;
+                        heap->freeMuzzyBitmap[w] &= ~bitMask;
                         heap->freeColdBitmap[w] |= bitMask;
                         continue;
                     }
@@ -751,6 +756,7 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                         r->decayState = HELIX_REGION_DECAY_CLEAN;
                         r->idleCycles = 0;
                         heap->freeHotBitmap[w] &= ~bitMask;
+                        heap->freeMuzzyBitmap[w] &= ~bitMask;
                         heap->freeColdBitmap[w] |= bitMask;
                         if (heap->decayWheel.nodes != NULL) {
                             HelixDecayWheel_Deschedule(&heap->decayWheel, id);
@@ -792,11 +798,11 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
 
 #if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
         // Second stage on Linux: transition MUZZY (MADV_FREE) regions in
-        // freeColdBitmap to CLEAN (MADV_DONTNEED) after sustained idle time
+        // freeMuzzyBitmap to CLEAN (MADV_DONTNEED) after sustained idle time
         // (only when MADV_DONTNEED actually zeroes anonymous pages).
         if (canPromoteMuzzyToClean) {
             for (uint32_t w = 0; w < wordLimit && batchCount < maxBatch; w++) {
-                uint64_t bits = heap->freeColdBitmap[w];
+                uint64_t bits = heap->freeMuzzyBitmap[w];
                 while (bits != 0ULL && batchCount < maxBatch) {
                     uint32_t bitIdx = (uint32_t)__builtin_ctzll(bits);
                     uint64_t bitMask = 1ULL << bitIdx;
@@ -805,8 +811,10 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                     if (id >= committed)
                         break;
                     HelixRegion *r = &heap->regions[id];
-                    if (r->decayState != HELIX_REGION_DECAY_MUZZY)
+                    if (r->decayState != HELIX_REGION_DECAY_MUZZY) {
+                        heap->freeMuzzyBitmap[w] &= ~bitMask;
                         continue;
+                    }
                     uintptr_t base =
                         HelixRegion_Base(heap->heapBase, heap->regionShift, id);
                     uintptr_t dirty = atomic_load_explicit(
@@ -814,11 +822,13 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                     if (dirty <= base) {
                         r->decayState = HELIX_REGION_DECAY_CLEAN;
                         r->idleCycles = 0;
+                        heap->freeMuzzyBitmap[w] &= ~bitMask;
                     } else {
                         if (r->idleCycles < 255U)
                             r->idleCycles++;
                         bool canUnlink = (avail - batchCount > minSafeFree);
                         if (canUnlink && (aggressive || r->idleCycles >= 4U)) {
+                            heap->freeMuzzyBitmap[w] &= ~bitMask;
                             heap->freeColdBitmap[w] &= ~bitMask;
                             atomic_store_explicit(&r->state,
                                                   HELIX_REGION_RECLAIMING,
@@ -837,7 +847,7 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
         // back to the OS so non-tail pre-touched RSS cannot leak indefinitely.
         uint32_t warmUsed = hotDirtySeen;
         for (uint32_t w = 0; w < wordLimit && batchCount < maxBatch; w++) {
-            uint64_t bits = heap->freeColdBitmap[w];
+            uint64_t bits = heap->freeColdBitmap[w] & ~heap->freeMuzzyBitmap[w];
             while (bits != 0ULL && batchCount < maxBatch) {
                 uint32_t bitIdx = (uint32_t)__builtin_ctzll(bits);
                 uint64_t bitMask = 1ULL << bitIdx;

@@ -605,14 +605,19 @@ static INLINE void oldMarkVisitArrayRange(
 #endif
 }
 
-static INLINE void oldMarkVisitObjectPrecise(
+// Visits precise reference fields and returns true iff `obj` carries either a
+// conservative array payload (`RTTI_ARRAY_SCAN_CONSERVATIVE`) or a non-empty
+// raw-pointer second section (`offsets[i + 1] != LAST_FIELD_OFFSET`), allowing
+// 99.9% of ordinary objects to skip the cross-TU conservative scan call.
+static INLINE bool oldMarkVisitObjectPrecise(
     HelixHeap *heap, Object *obj, Rtti *rtti, bool includeSoftReferent,
     HelixLocalStack *stack, HelixLocalStack *youngStack,
     HelixLocalStack *weakStack, HelixSpanLocal *localSpans,
     HelixLiveBytesCache *liveCache, HelixCrdtCache *crdtCache, bool recordCRDT,
     uint32_t srcRegion, bool isParallel) {
     if (Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY)) {
-        if (Rtti_ArrayScan(rtti) == RTTI_ARRAY_SCAN_REFERENCES) {
+        int32_t arrayScan = Rtti_ArrayScan(rtti);
+        if (arrayScan == RTTI_ARRAY_SCAN_REFERENCES) {
             ArrayHeader *ah = (ArrayHeader *)obj;
             size_t len = (size_t)ah->length;
             size_t localEnd = len;
@@ -639,22 +644,28 @@ static INLINE void oldMarkVisitObjectPrecise(
             oldMarkVisitArrayRange(heap, ah, 0U, localEnd, stack, youngStack,
                                    weakStack, localSpans, liveCache, crdtCache,
                                    recordCRDT, srcRegion, isParallel);
+            return false;
         }
-        return;
+        return arrayScan == RTTI_ARRAY_SCAN_CONSERVATIVE;
     }
 
     int32_t *offsets = rtti->refFieldOffsets;
-    for (int i = 0; offsets[i] != LAST_FIELD_OFFSET; i++) {
-        int32_t rawOff = offsets[i];
-        bool isWide = (rawOff & HELIX_REF_OFFSET_WIDE_BIT) != 0;
-        size_t byteOff = (size_t)(rawOff & ~HELIX_REF_OFFSET_WIDE_BIT);
-        void *slot = (void *)((uintptr_t)obj + byteOff);
-        uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_acquire);
-        if (val != 0) {
-            oldMarkProcessRef(heap, slot, val, stack, youngStack, weakStack,
-                              localSpans, liveCache, crdtCache, recordCRDT,
-                              srcRegion);
+    bool hasRawPtrSection = false;
+    if (LIKELY(offsets != NULL)) {
+        int i = 0;
+        for (; offsets[i] != LAST_FIELD_OFFSET; i++) {
+            int32_t rawOff = offsets[i];
+            bool isWide = (rawOff & HELIX_REF_OFFSET_WIDE_BIT) != 0;
+            size_t byteOff = (size_t)(rawOff & ~HELIX_REF_OFFSET_WIDE_BIT);
+            void *slot = (void *)((uintptr_t)obj + byteOff);
+            uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_acquire);
+            if (val != 0) {
+                oldMarkProcessRef(heap, slot, val, stack, youngStack, weakStack,
+                                  localSpans, liveCache, crdtCache, recordCRDT,
+                                  srcRegion);
+            }
         }
+        hasRawPtrSection = UNLIKELY(offsets[i + 1] != LAST_FIELD_OFFSET);
     }
 
     int32_t refKind = Rtti_ReferenceKind(rtti);
@@ -667,6 +678,7 @@ static INLINE void oldMarkVisitObjectPrecise(
                               srcRegion);
         }
     }
+    return hasRawPtrSection;
 }
 
 static INLINE size_t scanOldMarkObject(
@@ -692,12 +704,16 @@ static INLINE size_t scanOldMarkObject(
         HelixLocalStack_Push(weakStack, (void *)obj);
     }
 
-    oldMarkVisitObjectPrecise(heap, obj, rtti, !deferRef, stack, youngStack,
-                              weakStack, localSpans, rootCtx->liveCache,
-                              crdtCache, recordCRDT, rIdx, isParallel);
-    helix_scanObjectConservativeFieldsForOldMark(
-        heap, obj, pinConservative, allowObjectTracer, isConcurrent,
-        HELIX_ROOT_FILTER_ALL, -1, helix_oldMarkRootCallback, rootCtx);
+    bool hasConservative = oldMarkVisitObjectPrecise(
+        heap, obj, rtti, !deferRef, stack, youngStack, weakStack, localSpans,
+        rootCtx->liveCache, crdtCache, recordCRDT, rIdx, isParallel);
+    if (UNLIKELY(hasConservative ||
+                 (allowObjectTracer &&
+                  Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER)))) {
+        helix_scanObjectConservativeFieldsForOldMark(
+            heap, obj, pinConservative, allowObjectTracer, isConcurrent,
+            HELIX_ROOT_FILTER_ALL, -1, helix_oldMarkRootCallback, rootCtx);
+    }
     return sz;
 }
 
@@ -756,8 +772,9 @@ static void sweepOldSpan(HelixHeap *heap, uint32_t spanId,
     uint64_t diff[HELIX_SPAN_WORDS];
     uint64_t localScanned[HELIX_SPAN_WORDS];
 
-    if (LIKELY(HelixSimd_SpanDiffAndMark(seenWords, scannedWords, diff,
-                                         localScanned))) {
+    uint32_t diffBits = HelixSimd_SpanDiffMarkAndCount(seenWords, scannedWords,
+                                                       diff, localScanned);
+    if (LIKELY(diffBits > 0U)) {
         size_t localLiveBytes = 0;
 
         // 12.5% Green Tea span density gate:
@@ -766,7 +783,7 @@ static void sweepOldSpan(HelixHeap *heap, uint32_t spanId,
         //   same-cache-line prefetches while hardware prefetcher streams).
         // - Sparse spans (< 32 marked objects): direct `ctzll` jumps with
         //   lookahead prefetch to the next set bit.
-        if (HelixSimd_IsSpanDense16(diff)) {
+        if (diffBits >= HELIX_SPAN_DENSE_THRESHOLD) {
             uintptr_t denseAddrs[64];
             for (size_t w = 0; w < HELIX_SPAN_WORDS; w++) {
                 uint64_t word = diff[w];
@@ -1008,14 +1025,19 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
                 bool includeSoft = !helix_shouldDeferReferenceKind(
                     heap, Rtti_ReferenceKind(rtti));
                 uint32_t srcRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
-                oldMarkVisitObjectPrecise(heap, obj, rtti, includeSoft, &stack,
-                                          &youngStack, &weakStack, &localSpans,
-                                          &liveCache, &crdtCache, recordCRDT,
-                                          srcRIdx, isParallel);
-                helix_scanObjectConservativeFieldsForOldMark(
-                    heap, obj, pinConservative, allowObjectTracer, isConcurrent,
-                    HELIX_ROOT_FILTER_ALL, -1, helix_oldMarkRootCallback,
-                    &rootCtx);
+                bool hasConservative = oldMarkVisitObjectPrecise(
+                    heap, obj, rtti, includeSoft, &stack, &youngStack,
+                    &weakStack, &localSpans, &liveCache, &crdtCache, recordCRDT,
+                    srcRIdx, isParallel);
+                if (UNLIKELY(
+                        hasConservative ||
+                        (allowObjectTracer &&
+                         Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER)))) {
+                    helix_scanObjectConservativeFieldsForOldMark(
+                        heap, obj, pinConservative, allowObjectTracer,
+                        isConcurrent, HELIX_ROOT_FILTER_ALL, -1,
+                        helix_oldMarkRootCallback, &rootCtx);
+                }
                 if (UNLIKELY(HelixObject_IsForwardedWord(
                         HelixObject_LoadHeaderAcquire(obj)))) {
                     // Forwarded mid-scan by co-running Young GC: re-visit

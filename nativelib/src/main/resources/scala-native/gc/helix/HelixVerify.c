@@ -1096,11 +1096,18 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
     // 1a. Free-bitmap disjointness, committed-range bounds, and tail zeroing.
     for (uint32_t w = 0U; w < heap->freeBitmapWords && regErr == NULL; w++) {
         uint64_t h = heap->freeHotBitmap[w];
+        uint64_t m = heap->freeMuzzyBitmap[w];
         uint64_t c = heap->freeColdBitmap[w];
-        if ((h & c) != 0ULL) {
+        if ((h & (c | m)) != 0ULL) {
             regErr = "region present in both freeHot and freeCold";
             regErrA = w;
-            regErrB = (uintptr_t)(h & c);
+            regErrB = (uintptr_t)(h & (c | m));
+            break;
+        }
+        if ((m & ~c) != 0ULL) {
+            regErr = "freeMuzzyBitmap bit missing from freeColdBitmap";
+            regErrA = w;
+            regErrB = (uintptr_t)(m & ~c);
             break;
         }
         uint64_t u = h | c;
@@ -1258,6 +1265,7 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
         uint32_t w = rId >> 6;
         uint64_t bit = 1ULL << (rId & 63U);
         bool inHot = (heap->freeHotBitmap[w] & bit) != 0ULL;
+        bool inMuzzy = (heap->freeMuzzyBitmap[w] & bit) != 0ULL;
         bool inCold = (heap->freeColdBitmap[w] & bit) != 0ULL;
         bool inHotMag = false;
         for (uint32_t m = 0U; m < hotMagOccupied; m++) {
@@ -1312,6 +1320,11 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
                 regErr = "FREE region has uncleared metadata/pin/CSet residue";
                 regErrA = rId;
                 regErrB = (uintptr_t)flags;
+            } else if (inMuzzy !=
+                       (inCold && r->decayState == HELIX_REGION_DECAY_MUZZY)) {
+                regErr = "FREE region freeMuzzyBitmap/decayState mismatch";
+                regErrA = rId;
+                regErrB = (uintptr_t)r->decayState;
             }
             break;
         case HELIX_REGION_RECLAIMING:

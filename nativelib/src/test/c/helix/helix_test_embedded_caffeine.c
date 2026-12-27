@@ -2554,6 +2554,7 @@ NOINLINE void test_wave_c5_simd_freq_sketch_decay_and_grouping(void) {
         hotR->decayState = HELIX_REGION_DECAY_DIRTY;
         hotR->idleCycles = 0U;
         raiseTestDirtyLimit(hotR, hotBase + 4096U);
+        helixHeap.freeMuzzyBitmap[hw] &= ~hb;
         helixHeap.freeColdBitmap[hw] &= ~hb;
         helixHeap.freeHotBitmap[hw] |= hb;
         mutex_unlock(&helixHeap.regionLock);
@@ -3160,11 +3161,13 @@ NOINLINE void test_wave_c7_verify_conservation_orphans_full_and_specials(void) {
     uint32_t fw = freeR >> 6;
     uint64_t fBit = 1ULL << (freeR & 63U);
     bool wasHot = (helixHeap.freeHotBitmap[fw] & fBit) != 0ULL;
+    bool wasMuzzy = (helixHeap.freeMuzzyBitmap[fw] & fBit) != 0ULL;
 
     // Fault 1: Orphaned FREE region missing from freeHotBitmap/freeColdBitmap.
     if (wasHot) {
         helixHeap.freeHotBitmap[fw] &= ~fBit;
     } else {
+        helixHeap.freeMuzzyBitmap[fw] &= ~fBit;
         helixHeap.freeColdBitmap[fw] &= ~fBit;
     }
     atomic_fetch_sub_explicit(&helixHeap.freeRegionCount, 1U,
@@ -3175,6 +3178,9 @@ NOINLINE void test_wave_c7_verify_conservation_orphans_full_and_specials(void) {
     if (wasHot) {
         helixHeap.freeHotBitmap[fw] |= fBit;
     } else {
+        if (wasMuzzy) {
+            helixHeap.freeMuzzyBitmap[fw] |= fBit;
+        }
         helixHeap.freeColdBitmap[fw] |= fBit;
     }
     atomic_fetch_add_explicit(&helixHeap.freeRegionCount, 1U,
@@ -3194,6 +3200,7 @@ NOINLINE void test_wave_c7_verify_conservation_orphans_full_and_specials(void) {
     if (wasHot) {
         helixHeap.freeHotBitmap[fw] &= ~fBit;
     } else {
+        helixHeap.freeMuzzyBitmap[fw] &= ~fBit;
         helixHeap.freeColdBitmap[fw] &= ~fBit;
     }
     atomic_fetch_sub_explicit(&helixHeap.freeRegionCount, 1U,
@@ -3215,6 +3222,9 @@ NOINLINE void test_wave_c7_verify_conservation_orphans_full_and_specials(void) {
     if (wasHot) {
         helixHeap.freeHotBitmap[fw] |= fBit;
     } else {
+        if (wasMuzzy) {
+            helixHeap.freeMuzzyBitmap[fw] |= fBit;
+        }
         helixHeap.freeColdBitmap[fw] |= fBit;
     }
     atomic_fetch_add_explicit(&helixHeap.freeRegionCount, 1U,
@@ -7246,4 +7256,250 @@ void test_idle_periodic_monotonic_trace_and_shutdown(void) {
            "periodicIdleSkips=%llu, ftracePairs=%zu, shutdownFork=%s)\n",
            (unsigned long long)monoAfter, (unsigned long long)idleSkipsObserved,
            traceEvents, forkShutdownOk ? "OK" : "skipped-sanitizer");
+}
+
+NOINLINE void test_green_tea_live_fifo_overflow_pack_and_muzzy_priority(void) {
+    printf("[Test 89] Green Tea Live FIFO Aging, Open-Tail Overflow Packing, "
+           "Fused SpanDiff Count & 3-Tier MUZZY Rescue Priority...\n");
+
+    // 1. Live HelixSpanLocal_Push + Pop WITHOUT premature Flush must preserve
+    //    strict oldest-first FIFO across local [256] + SPMC [128] + overflow.
+    {
+        HelixSpanRingPool *ring = HelixSpanRingPool_Create();
+        HelixSpanLocal owner;
+        HelixSpanLocal_InitAttached(&owner, ring, HELIX_WORKER_ID_COORDINATOR);
+
+        for (uint32_t s = 0U; s < 420U; s++) {
+            HelixSpanLocal_Push(&owner, s);
+        }
+        uint32_t got = UINT32_MAX;
+        for (uint32_t expected = 0U; expected < 420U; expected++) {
+            assert(HelixSpanLocal_Pop(&owner, &got));
+            if (got != expected) {
+                fprintf(stderr,
+                        "FAIL [Test 89.1]: expected oldest span %u, got %u\n",
+                        expected, got);
+                abort();
+            }
+        }
+        assert(!HelixSpanLocal_Pop(&owner, &got));
+
+        // Interleaved low-water aging: after delayed spill (64->16), popping 4
+        // items and pushing fresh spans must still drain aged SPMC spills ahead
+        // of brand-new local arrivals.
+        for (uint32_t s = 1000U; s < 1064U; s++) {
+            HelixSpanLocal_Push(&owner, s);
+        }
+        for (uint32_t k = 0U; k < 4U; k++) {
+            assert(HelixSpanLocal_Pop(&owner, &got));
+            assert(got == 1000U + k);
+        }
+        HelixSpanLocal_Push(&owner, 2000U);
+        HelixSpanLocal_Push(&owner, 2001U);
+        for (uint32_t expected = 1004U; expected < 1064U; expected++) {
+            assert(HelixSpanLocal_Pop(&owner, &got));
+            assert(got == expected);
+        }
+        assert(HelixSpanLocal_Pop(&owner, &got) && got == 2000U);
+        assert(HelixSpanLocal_Pop(&owner, &got) && got == 2001U);
+        assert(!HelixSpanLocal_Pop(&owner, &got));
+        assert(HelixSpanRingPool_IsEmpty(ring));
+
+        // 2. Open-tail in-place packing: 60 single-span PushOne calls must pack
+        //    into 1 single 256-byte HelixSpanOverflowChunk (not 60 chunks).
+        for (uint32_t s = 0U; s < HELIX_SPAN_OVERFLOW_CHUNK_SIZE; s++) {
+            HelixSpanRingPool_PushOne(ring, 500U + s);
+        }
+        if (ring->overflowHead == NULL ||
+            ring->overflowHead != ring->overflowTail ||
+            ring->overflowHead->count != HELIX_SPAN_OVERFLOW_CHUNK_SIZE) {
+            fprintf(stderr,
+                    "FAIL [Test 89.2]: PushOne did not pack in-place "
+                    "(head=%p tail=%p headCount=%zu)\n",
+                    (void *)ring->overflowHead, (void *)ring->overflowTail,
+                    ring->overflowHead ? ring->overflowHead->count : (size_t)0);
+            abort();
+        }
+        HelixSpanRingPool_PushOne(ring, 560U);
+        assert(ring->overflowHead != ring->overflowTail);
+        assert(ring->overflowTail->count == 1U);
+        for (uint32_t expected = 500U;
+             expected <= 500U + HELIX_SPAN_OVERFLOW_CHUNK_SIZE; expected++) {
+            assert(HelixSpanLocal_Pop(&owner, &got));
+            assert(got == expected);
+        }
+        assert(!HelixSpanLocal_Pop(&owner, &got));
+        assert(HelixSpanRingPool_IsEmpty(ring));
+        HelixSpanRingPool_Destroy(ring);
+    }
+
+    // 3. Three-tier DIRTY > MUZZY > CLEAN lowest-address allocation priority:
+    //    when no DIRTY free region exists and rLow (CLEAN) < rHigh (MUZZY),
+    //    HelixHeap_AllocRegion MUST rescue rHigh (MUZZY, zero page faults)
+    //    strictly before rLow (CLEAN, unmapped PTEs).
+    {
+        scrubStackFrame();
+        (void)HelixCollector_CollectYoung(&helixHeap, true);
+        (void)HelixCollector_CollectOld(&helixHeap, true);
+        HelixHeap_DrainQueuedReclaim(&helixHeap, true);
+
+        uint32_t rLowClean = UINT32_MAX;
+        uint32_t rHighMuzzy = UINT32_MAX;
+        uint8_t savedDecay[256];
+        bool savedValid[256];
+        memset(savedDecay, 0, sizeof(savedDecay));
+        memset(savedValid, 0, sizeof(savedValid));
+
+        mutex_lock(&helixHeap.regionLock);
+        HelixHeap_DrainHotFreeMagLocked(&helixHeap);
+        uint32_t comm = HelixHeap_CommittedRegions(&helixHeap);
+        assert(comm <= 256U);
+        for (uint32_t id = 0U; id < comm; id++) {
+            HelixRegion *r = &helixHeap.regions[id];
+            if (atomic_load_explicit(&r->state, memory_order_acquire) ==
+                HELIX_REGION_FREE) {
+                savedDecay[id] = r->decayState;
+                savedValid[id] = true;
+                if (rLowClean == UINT32_MAX) {
+                    rLowClean = id;
+                }
+                rHighMuzzy = id;
+                r->decayState = HELIX_REGION_DECAY_CLEAN;
+                helixFreeBitmapAddLocked(&helixHeap, id);
+            }
+        }
+        assert(rLowClean != UINT32_MAX && rHighMuzzy > rLowClean);
+        helixHeap.regions[rHighMuzzy].decayState = HELIX_REGION_DECAY_MUZZY;
+        helixFreeBitmapAddLocked(&helixHeap, rHighMuzzy);
+        mutex_unlock(&helixHeap.regionLock);
+
+        HelixRegion *picked1 =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_OLD, 0U, true);
+        assert(picked1 != NULL);
+        uint32_t picked1Id = picked1->id;
+        HelixHeap_FreeRegion(&helixHeap, picked1Id);
+
+        // Also check 2-region contiguous Humongous run priority when both a low
+        // CLEAN pair and a high MUZZY pair exist.
+        uint32_t lowPair = UINT32_MAX;
+        uint32_t highPair = UINT32_MAX;
+        mutex_lock(&helixHeap.regionLock);
+        HelixHeap_DrainHotFreeMagLocked(&helixHeap);
+        for (uint32_t id = 0U; id + 1U < comm; id += 2U) {
+            if (atomic_load_explicit(&helixHeap.regions[id].state,
+                                     memory_order_relaxed) ==
+                    HELIX_REGION_FREE &&
+                atomic_load_explicit(&helixHeap.regions[id + 1U].state,
+                                     memory_order_relaxed) ==
+                    HELIX_REGION_FREE) {
+                if (lowPair == UINT32_MAX) {
+                    lowPair = id;
+                } else {
+                    highPair = id;
+                }
+                helixHeap.regions[id].decayState = HELIX_REGION_DECAY_CLEAN;
+                helixHeap.regions[id + 1U].decayState =
+                    HELIX_REGION_DECAY_CLEAN;
+                helixFreeBitmapAddLocked(&helixHeap, id);
+                helixFreeBitmapAddLocked(&helixHeap, id + 1U);
+            }
+        }
+        if (lowPair != UINT32_MAX && highPair != UINT32_MAX) {
+            helixHeap.regions[highPair].decayState = HELIX_REGION_DECAY_MUZZY;
+            helixHeap.regions[highPair + 1U].decayState =
+                HELIX_REGION_DECAY_MUZZY;
+            helixFreeBitmapAddLocked(&helixHeap, highPair);
+            helixFreeBitmapAddLocked(&helixHeap, highPair + 1U);
+        }
+        mutex_unlock(&helixHeap.regionLock);
+
+        uint32_t pickedPairId = UINT32_MAX;
+        if (lowPair != UINT32_MAX && highPair != UINT32_MAX) {
+            HelixRegion *hum =
+                HelixHeap_AllocHumongousRegionsEx(&helixHeap, 2U, true);
+            assert(hum != NULL);
+            pickedPairId = hum->id;
+            HelixHeap_FreeHumongous(&helixHeap, pickedPairId);
+        }
+
+        // Restore saved decay states cleanly under regionLock.
+        mutex_lock(&helixHeap.regionLock);
+        HelixHeap_DrainHotFreeMagLocked(&helixHeap);
+        for (uint32_t id = 0U; id < comm; id++) {
+            HelixRegion *r = &helixHeap.regions[id];
+            if (savedValid[id] &&
+                atomic_load_explicit(&r->state, memory_order_acquire) ==
+                    HELIX_REGION_FREE) {
+                r->decayState = savedDecay[id];
+                helixFreeBitmapAddLocked(&helixHeap, id);
+            }
+        }
+        mutex_unlock(&helixHeap.regionLock);
+
+        if (picked1Id != rHighMuzzy) {
+            fprintf(stderr,
+                    "FAIL [Test 89.3]: expected MUZZY region %u over CLEAN %u, "
+                    "got %u\n",
+                    rHighMuzzy, rLowClean, picked1Id);
+            abort();
+        }
+        if (lowPair != UINT32_MAX && highPair != UINT32_MAX &&
+            pickedPairId != highPair) {
+            fprintf(stderr,
+                    "FAIL [Test 89.3b]: expected MUZZY 2-region run %u over "
+                    "CLEAN %u, got %u\n",
+                    highPair, lowPair, pickedPairId);
+            abort();
+        }
+    }
+
+    // 4. Single-pass HelixSimd_SpanDiffMarkAndCount exact bit-count & bitmap
+    //    parity across 0, 1, 31 (sparse), 32 (dense threshold), 513, and 1024.
+    {
+        static const uint32_t kTargets[] = {0U, 1U, 31U, 32U, 513U, 1024U};
+        for (size_t t = 0U; t < sizeof(kTargets) / sizeof(kTargets[0]); t++) {
+            _Atomic(uint64_t) seen[16];
+            uint64_t scannedA[16];
+            uint64_t scannedB[16];
+            uint64_t diffA[16];
+            uint64_t diffB[16];
+            uint64_t outScanA[16];
+            uint64_t outScanB[16];
+            for (size_t i = 0U; i < 16U; i++) {
+                uint64_t pre = (i & 1U) ? 0x00FF00FF00FF00FFULL : 0ULL;
+                atomic_init(&seen[i], pre);
+                scannedA[i] = pre;
+                scannedB[i] = pre;
+            }
+            uint32_t added = 0U;
+            for (uint32_t bit = 0U; bit < 1024U && added < kTargets[t]; bit++) {
+                size_t w = bit >> 6;
+                uint64_t m = 1ULL << (bit & 63U);
+                if ((scannedA[w] & m) == 0ULL) {
+                    atomic_fetch_or_explicit(&seen[w], m, memory_order_relaxed);
+                    added++;
+                } else if (kTargets[t] == 1024U) {
+                    scannedA[w] &= ~m;
+                    scannedB[w] &= ~m;
+                    atomic_fetch_or_explicit(&seen[w], m, memory_order_relaxed);
+                    added++;
+                }
+            }
+            assert(added == kTargets[t]);
+            uint32_t cnt =
+                HelixSimd_SpanDiffMarkAndCount(seen, scannedA, diffA, outScanA);
+            bool anyB =
+                HelixSimd_SpanDiffAndMark(seen, scannedB, diffB, outScanB);
+            uint32_t popB = anyB ? HelixSimd_SpanPopcount16(diffB) : 0U;
+            assert(cnt == added && cnt == popB);
+            assert((cnt > 0U) == anyB);
+            assert(memcmp(diffA, diffB, sizeof(diffA)) == 0);
+            assert(memcmp(scannedA, scannedB, sizeof(scannedA)) == 0);
+            assert(memcmp(outScanA, outScanB, sizeof(outScanA)) == 0);
+        }
+    }
+
+    printf("  [Test 89] PASS (Green Tea live FIFO aging, 60-in-1 overflow "
+           "packing, fused SpanDiffMarkAndCount & 1x/2x MUZZY > CLEAN rescue "
+           "OK)\n");
 }

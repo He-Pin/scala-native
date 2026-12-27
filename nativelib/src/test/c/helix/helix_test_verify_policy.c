@@ -1278,6 +1278,7 @@ test_wave2b1_memory_control_cgroup_softmax_pretouch_and_epsilon(void) {
                 uint32_t w = id >> 6;
                 uint64_t bm = 1ULL << (id & 63U);
                 helixHeap.freeHotBitmap[w] &= ~bm;
+                helixHeap.freeMuzzyBitmap[w] &= ~bm;
                 helixHeap.freeColdBitmap[w] |= bm;
                 cleanSeed++;
             }
@@ -1354,6 +1355,7 @@ test_wave2b1_memory_control_cgroup_softmax_pretouch_and_epsilon(void) {
                 uint32_t w = id >> 6;
                 uint64_t bm = 1ULL << (id & 63U);
                 helixHeap.freeHotBitmap[w] &= ~bm;
+                helixHeap.freeMuzzyBitmap[w] &= ~bm;
                 helixHeap.freeColdBitmap[w] |= bm;
                 nonTailId = id;
                 break;
@@ -2192,6 +2194,7 @@ NOINLINE void test_wave2b3_preclear_coalesce_16g_granularity_and_vmtags(void) {
                 HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PRETOUCHED);
                 uint32_t w = id >> 6;
                 uint64_t bm = 1ULL << (id & 63U);
+                helixHeap.freeMuzzyBitmap[w] &= ~bm;
                 helixHeap.freeColdBitmap[w] &= ~bm;
                 helixHeap.freeHotBitmap[w] |= bm;
             }

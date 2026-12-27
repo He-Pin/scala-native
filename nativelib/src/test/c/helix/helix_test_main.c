@@ -268,6 +268,9 @@ static const HelixTestEntry kHelixTests[] = {
      test_scoped_pin_and_movable_stable_ref},
     {"embedded_caffeine", "test_idle_periodic_monotonic_trace_and_shutdown",
      test_idle_periodic_monotonic_trace_and_shutdown},
+    {"embedded_caffeine",
+     "test_green_tea_live_fifo_overflow_pack_and_muzzy_priority",
+     test_green_tea_live_fifo_overflow_pack_and_muzzy_priority},
 };
 
 int main(int argc, char **argv) {

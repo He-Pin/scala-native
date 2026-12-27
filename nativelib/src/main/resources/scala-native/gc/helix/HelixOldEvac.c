@@ -2464,7 +2464,11 @@ final_mark_in_stw:;
     // serial DRAM traffic on large (16-128 GiB) heaps by clamping to active
     // `r->top` and capping per-region scans to <= 8 x 64B (512) strided card
     // probes (`<= 256 KiB` regions scan 100% of active cards).
-    if (helixLoadCardTableOffStw(heap) != NULL || heap->oldDeltaCards != NULL) {
+    uint8_t *sampleCardTable = atomic_load_explicit(
+        (_Atomic(uint8_t *) *)&heap->cardTable, memory_order_acquire);
+    uint8_t *sampleDeltaCards = atomic_load_explicit(
+        (_Atomic(uint8_t *) *)&heap->oldDeltaCards, memory_order_acquire);
+    if (sampleCardTable != NULL || sampleDeltaCards != NULL) {
         uint32_t cardsPerRegShift = heap->regionShift - HELIX_CARD_SHIFT;
         size_t cardsPerReg = (size_t)1U << cardsPerRegShift;
         size_t committedCards = (size_t)committed << cardsPerRegShift;
@@ -2503,17 +2507,21 @@ final_mark_in_stw:;
             if (rStartCard >= rEndCard) {
                 continue;
             }
-            uint8_t *activeCardTable = helixLoadCardTableOffStw(heap);
             uint32_t hits = 0U;
             size_t spanCards = rEndCard - rStartCard;
+            sampleCardTable = atomic_load_explicit(
+                (_Atomic(uint8_t *) *)&heap->cardTable, memory_order_acquire);
+            sampleDeltaCards =
+                atomic_load_explicit((_Atomic(uint8_t *) *)&heap->oldDeltaCards,
+                                     memory_order_acquire);
             if (spanCards <= 512U) {
-                if (activeCardTable != NULL) {
+                if (sampleCardTable != NULL) {
                     hits = HelixSimd_SampleDirtyCardsCapped(
-                        activeCardTable, rStartCard, rEndCard, 4U);
+                        sampleCardTable, rStartCard, rEndCard, 4U);
                 }
-                if (hits < 4U && heap->oldDeltaCards != NULL) {
+                if (hits < 4U && sampleDeltaCards != NULL) {
                     hits += HelixSimd_SampleDirtyCardsCapped(
-                        heap->oldDeltaCards, rStartCard, rEndCard, 4U - hits);
+                        sampleDeltaCards, rStartCard, rEndCard, 4U - hits);
                 }
             } else {
                 const size_t kProbes = 8U;
@@ -2524,13 +2532,13 @@ final_mark_in_stw:;
                     if (wEnd > rEndCard) {
                         wEnd = rEndCard;
                     }
-                    if (activeCardTable != NULL) {
+                    if (sampleCardTable != NULL) {
                         hits += HelixSimd_SampleDirtyCardsCapped(
-                            activeCardTable, wStart, wEnd, 4U - hits);
+                            sampleCardTable, wStart, wEnd, 4U - hits);
                     }
-                    if (hits < 4U && heap->oldDeltaCards != NULL) {
+                    if (hits < 4U && sampleDeltaCards != NULL) {
                         hits += HelixSimd_SampleDirtyCardsCapped(
-                            heap->oldDeltaCards, wStart, wEnd, 4U - hits);
+                            sampleDeltaCards, wStart, wEnd, 4U - hits);
                     }
                 }
             }

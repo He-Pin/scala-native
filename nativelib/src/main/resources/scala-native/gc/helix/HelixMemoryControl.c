@@ -1875,7 +1875,8 @@ uint32_t HelixMemoryControl_PretouchStep(HelixHeap *heap,
             nextPendStart = id + 1U;
             uint32_t w = id >> 6;
             uint64_t bitMask = 1ULL << (id & 63U);
-            if ((heap->freeColdBitmap[w] & bitMask) == 0ULL) {
+            if (((heap->freeColdBitmap[w] & ~heap->freeMuzzyBitmap[w]) &
+                 bitMask) == 0ULL) {
                 continue;
             }
             HelixRegion *r = &heap->regions[id];

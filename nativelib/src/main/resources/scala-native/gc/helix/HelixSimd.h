@@ -228,6 +228,81 @@ static inline bool HelixSimd_IsSpanDense16(const uint64_t diff[16]) {
     return HelixSimd_SpanPopcount16(diff) >= HELIX_SPAN_DENSE_THRESHOLD;
 }
 
+// Single-pass fused `SpanDiffAndMark` + `SpanPopcount16`: computes
+// `outDiff = seen & ~scanned`, updates `scannedWords` and `outScanned`, and
+// accumulates exact newly marked granule count in-register (eliminating a
+// second 128-byte load pass over `outDiff` in `sweepOldSpan`).
+static inline uint32_t
+HelixSimd_SpanDiffMarkAndCount(const _Atomic(uint64_t) *seenWords,
+                               uint64_t *scannedWords, uint64_t outDiff[16],
+                               uint64_t outScanned[16]) {
+#if defined(HELIX_SIMD_NEON)
+    atomic_thread_fence(memory_order_acquire);
+    const uint64_t *seen = (const uint64_t *)seenWords;
+    uint8x16_t popAcc = vdupq_n_u8(0);
+    for (size_t i = 0; i < 16; i += 2) {
+        uint64x2_t s = vld1q_u64(seen + i);
+        uint64x2_t c = vld1q_u64(scannedWords + i);
+        uint64x2_t d = vbicq_u64(s, c);
+        uint64x2_t u = vorrq_u64(c, d);
+        vst1q_u64(outDiff + i, d);
+        vst1q_u64(scannedWords + i, u);
+        vst1q_u64(outScanned + i, u);
+        popAcc = vaddq_u8(popAcc, vcntq_u8(vreinterpretq_u8_u64(d)));
+    }
+    return (uint32_t)vaddlvq_u8(popAcc);
+#elif defined(HELIX_SIMD_AVX2)
+    atomic_thread_fence(memory_order_acquire);
+    const uint64_t *seen = (const uint64_t *)seenWords;
+    const __m256i lut =
+        _mm256_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1,
+                         1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
+    const __m256i lowMask = _mm256_set1_epi8(0x0F);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i acc = zero;
+    for (size_t i = 0; i < 16; i += 4) {
+        __m256i s = _mm256_loadu_si256((const __m256i *)(seen + i));
+        __m256i c = _mm256_loadu_si256((const __m256i *)(scannedWords + i));
+        __m256i d = _mm256_andnot_si256(c, s);
+        __m256i u = _mm256_or_si256(c, d);
+        _mm256_storeu_si256((__m256i *)(outDiff + i), d);
+        _mm256_storeu_si256((__m256i *)(scannedWords + i), u);
+        _mm256_storeu_si256((__m256i *)(outScanned + i), u);
+        __m256i lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(d, lowMask));
+        __m256i hi = _mm256_shuffle_epi8(
+            lut, _mm256_and_si256(_mm256_srli_epi16(d, 4), lowMask));
+        acc = _mm256_add_epi8(acc, _mm256_add_epi8(lo, hi));
+    }
+    __m256i sad = _mm256_sad_epu8(acc, zero);
+    __m128i lo128 = _mm256_castsi256_si128(sad);
+    __m128i hi128 = _mm256_extracti128_si256(sad, 1);
+    __m128i sum128 = _mm_add_epi64(lo128, hi128);
+    __m128i total128 = _mm_add_epi64(sum128, _mm_srli_si128(sum128, 8));
+    return (uint32_t)_mm_cvtsi128_si32(total128);
+#elif defined(HELIX_SIMD_SSE2)
+    if (!HelixSimd_SpanDiffAndMark(seenWords, scannedWords, outDiff,
+                                   outScanned)) {
+        return 0U;
+    }
+    return HelixSimd_SpanPopcount16(outDiff);
+#else
+    uint32_t total = 0U;
+    for (size_t i = 0; i < 16; i++) {
+        uint64_t s = atomic_load_explicit(&seenWords[i], memory_order_acquire);
+        uint64_t c = scannedWords[i];
+        uint64_t d = s & ~c;
+        uint64_t u = c | d;
+        outDiff[i] = d;
+        scannedWords[i] = u;
+        outScanned[i] = u;
+        if (d != 0ULL) {
+            total += (uint32_t)HelixSwar_Popcount64(d);
+        }
+    }
+    return total;
+#endif
+}
+
 // 4-wide reference slot filter: returns a 4-bit mask where bit `k` is 1 iff
 // `vals[k] != 0 && (vals[k] - heapBase) < heapSize`. Assumes `heapBase > 0`.
 static inline uint32_t HelixSimd_InHeapMask4(const uintptr_t vals[4],
