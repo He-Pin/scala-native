@@ -50,8 +50,15 @@ package object monitor {
     final val HashShift = 3
 
     /** Atomic read of the lock word at `ref`. */
-    @alwaysinline def load(ref: RawPtr): LockWord =
-      atomic_load_int(ref, memory_order_acquire)
+    @alwaysinline def load(ref: RawPtr): LockWord = {
+      val w = atomic_load_int(ref, memory_order_acquire)
+      if (!LinktimeInfo.isCompactObjectHeadersEnabled &&
+          LinktimeInfo.gc.isHelix) {
+        if ((w & Tag.Mask) == Tag.Forwarding)
+          HelixRuntime.loadSeparateLockWordSlow(ref)
+        else w
+      } else w
+    }
 
     /** Address of the lock word of `obj`. */
     @alwaysinline def ref(obj: Object): RawPtr = elemRawPtr(

@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include "objectHeader.h"
 #include "HelixConstants.h"
+#include "HelixSyncPrimitives.h"
 
 #ifdef SCALANATIVE_COMPACT_OBJECT_HEADER
 _Static_assert(sizeof(ObjectHeader) == sizeof(uintptr_t),
@@ -15,6 +16,20 @@ _Static_assert(sizeof(ObjectHeader) == sizeof(uintptr_t),
 _Static_assert(
     HELIX_FORWARDING_TAG == (uintptr_t)0x3U,
     "Forwarding tag 0b11 must stay distinct from LockWord tags 00/01/10");
+
+// Ephemeral evacuation-handoff sentinel placed in To-Space
+// `copy->header.lockWord` under `USES_SEPARATE_LOCKWORD` strictly BEFORE
+// `TryInstallForwarding` publishes `copy`, and overwritten with `release`
+// ordering immediately after `seq_cst` `exchange(&obj->header.lockWord,
+// HELIX_FORWARDING_TAG)` seals From-Space `obj`. Carries `(lw & 0x3U) == 0x3U`
+// so fast-path hash readers automatically fall through to slow-path
+// resolution while remaining distinct from `HELIX_FORWARDING_TAG` (`0x3U`).
+#define HELIX_LOCKWORD_EVAC_SYNC ((uint32_t)0x7U)
+_Static_assert(
+    (HELIX_LOCKWORD_EVAC_SYNC & (uint32_t)HELIX_FORWARDING_TAG) ==
+            (uint32_t)HELIX_FORWARDING_TAG &&
+        HELIX_LOCKWORD_EVAC_SYNC != (uint32_t)HELIX_FORWARDING_TAG,
+    "HELIX_LOCKWORD_EVAC_SYNC must carry tag 0b11 and differ from 0x3U");
 
 // Atomic access to the first word of an ObjectHeader.
 // On 64-bit targets sizeof(uintptr_t) == 8, covering both lockWord+classRef
@@ -113,6 +128,17 @@ static inline void HelixObject_AssertLockWords(const Object *obj,
 #else
     uint32_t objectLock =
         __atomic_load_n(&obj->header.lockWord, __ATOMIC_ACQUIRE);
+#ifdef USES_SEPARATE_LOCKWORD
+    uint32_t syncSpins = 0U;
+    while (UNLIKELY(objectLock == HELIX_LOCKWORD_EVAC_SYNC)) {
+        if (++syncSpins < 256U) {
+            Helix_CpuPause();
+        } else {
+            Helix_MicroYield();
+        }
+        objectLock = __atomic_load_n(&obj->header.lockWord, __ATOMIC_ACQUIRE);
+    }
+#endif
 #endif
     const Rtti *rtti = HelixObject_RttiFromHeader(headerWord);
     uint32_t classLock = Object_LockWord((const Object *)rtti);

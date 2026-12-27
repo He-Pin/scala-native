@@ -497,21 +497,24 @@ void HelixHeap_UndoCopy(HelixHeap *heap, HelixAllocBuffer *plab, void *copy,
                         size_t alignedSize) {
     if (copy == NULL)
         return;
+    // Called exclusively on TryInstallForwarding CAS loss before allocBitmap
+    // publication: scrub the unpublished header and pre-armed 0x7U lockWord
+    // before rewinding the PLAB cursor so linear/diagnostic walkers never
+    // observe an abandoned half-header in [cursor, limit) or super-regions.
+#ifdef GC_ASSERTIONS
+    assert(!HelixBitmap_Test(&heap->allocBitmap,
+                             HelixHeap_GranuleIndex(heap, (uintptr_t)copy)));
+#endif
+    HelixObject_StoreHeaderRelaxed((Object *)copy, 0U);
+#ifdef USES_SEPARATE_LOCKWORD
+    __atomic_store_n(&((Object *)copy)->header.lockWord, 0U, __ATOMIC_RELAXED);
+#endif
     if (plab != NULL && plab->cursor == (uintptr_t)copy + alignedSize) {
         if (plab->regionId != UINT32_MAX) {
             helixRegionRaiseDirtyLimit(&heap->regions[plab->regionId],
                                        (uintptr_t)copy + alignedSize);
         }
         plab->cursor = (uintptr_t)copy;
-    } else if (plab == NULL) {
-        // Unpublished medium super-region copy rollback (called exclusively on
-        // TryInstallForwarding CAS loss before allocBitmap publication): clear
-        // the unpublished header word so scanners ignore the abandoned slot.
-#ifdef GC_ASSERTIONS
-        assert(!HelixBitmap_Test(
-            &heap->allocBitmap, HelixHeap_GranuleIndex(heap, (uintptr_t)copy)));
-#endif
-        HelixObject_StoreHeaderRelaxed((Object *)copy, 0U);
     }
 }
 

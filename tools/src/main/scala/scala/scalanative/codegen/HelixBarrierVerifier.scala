@@ -1,0 +1,2600 @@
+// scalafmt: {maxColumn = 160}
+package scala.scalanative
+package codegen
+
+import scala.collection.mutable
+
+import scalanative.linker._
+import scalanative.nir.ControlFlow.{Block, Graph}
+
+/** Independent post-lowering NIR translation validator for Helix GC barriers.
+ *
+ *  Invoked automatically at the end of [[Lower]] on every lowered [[nir.Defn.Define]] whenever `platform.useHelixGCBarriers` is active, without sharing mutable
+ *  dataflow state with [[HelixLowering]]. Mechanically enforces the six compiler-to-runtime soundness invariants proven sufficient in
+ *  `nativelib/src/test/formal/helix/HelixBarrierSoundness.lean` (`verified_program_sound`, `cfg_fixpoint_implies_all_paths_sound`,
+ *  `lvb_phi_merge_closed_sound`):
+ *    - `V1`: Zero unlowered high-level heap/reference NIR ops or raw `atomic_compare_exchange_*_{intptr,ref}` calls survive lowering, and small
+ *      conservative-field classes (`BoxedPtr`, `CStruct*`, `CArray`) never bypass dedicated region isolation via `scalanative_GC_alloc_small`.
+ *    - `V2`: Post-load & raw-to-reference (`Bitcast` / `Inttoptr` / `atomic_{load,exchange}`) Loaded Value Barrier (LVB) completeness with per-block
+ *      `evacActive != 0` Must-dominance, closed universal `.forall` `doneL` merge verification, and zero `rawTainted` non-LVB use-site escapes.
+ *    - `V3`: Pre-write Yuasa-SATB barrier completeness on non-fresh heap reference/pointer/`Ptrtoint`/atomic overwrites via monotone CFG fixed-point dataflow.
+ *    - `V4`: Post-write generational card-mark completeness (`cardTableBias`, bounds-checked `cardTable`, or `scalanative_GC_helix_card_fast`) and atomic
+ *      tearing freedom (`memoryOrder.isDefined`) on non-fresh heap reference/`Ptrtoint`/atomic stores across all CFG paths.
+ *    - `V5`: Per-SSA-value `BoxedPtr` (`scala.scalanative.unsafe.Ptr`) escape-site owner registration dominance
+ *      (`scalanative_GC_helix_register_raw_ptr_owner`).
+ *    - `V6`: Post-safepoint fresh-allocation & cached-flag invalidation across arbitrary CFG paths, loops, and `Unwind` edges.
+ */
+private[scalanative] final class HelixBarrierVerificationException(
+    val defnName: nir.Global,
+    val rule: String,
+    val detail: String
+) extends IllegalStateException(s"[HelixBarrierVerifier:$rule] ${defnName.show}: $detail")
+
+private[scalanative] object HelixBarrierVerifier {
+  import HelixBarriers._
+
+  private val LoadBarrierExterns: Set[String] = Set(
+    "scalanative_GC_helix_load_barrier",
+    "scalanative_GC_helix_load_barrier_fast",
+    "scalanative_GC_helix_load_barrier_wide",
+    "scalanative_GC_helix_load_barrier_wide_fast"
+  )
+
+  private val FastLoadBarrierExterns: Set[String] = Set(
+    "scalanative_GC_helix_load_barrier_fast",
+    "scalanative_GC_helix_load_barrier_wide_fast"
+  )
+
+  private val WeakRefBarrierExterns: Set[String] = Set(
+    GCHelixWeakRefGetName,
+    GCHelixWeakRefRefersToName
+  )
+
+  private val SatbBarrierExterns: Set[String] = Set(
+    "scalanative_GC_helix_satb_barrier",
+    "scalanative_GC_helix_satb_fast",
+    "scalanative_GC_helix_satb_barrier_wide",
+    "scalanative_GC_helix_satb_wide_fast"
+  )
+
+  private val HelixResolvedAtomicRefLoadExterns: Set[String] = Set(
+    "scalanative_GC_helix_atomic_load_ref",
+    "scalanative_GC_helix_atomic_exchange_ref"
+  )
+
+  private val RawAtomicLoadOrExchangeExterns: Set[String] =
+    HelixAtomicLoadNames ++
+      HelixAtomicExchangeNames ++
+      HelixAtomicRefLoadNames ++
+      HelixAtomicRefExchangeNames
+
+  private val RawAtomicStoreOrExchangeExterns: Set[String] =
+    HelixAtomicStoreNames ++
+      HelixAtomicExchangeNames ++
+      HelixAtomicRefStoreNames ++
+      HelixAtomicRefExchangeNames
+
+  private val RawAtomicCasExterns: Set[String] =
+    HelixAtomicCasNames ++ HelixAtomicRefCasNames
+
+  private val PinRefRegExterns: Set[String] = Set(
+    "scalanative_GC_helix_pin_ref_reg",
+    "scalanative_GC_helix_pin_ref_reg_nonnull"
+  )
+
+  private val CardFastExternName = "scalanative_GC_helix_card_fast"
+  private val RegisterRawPtrOwnerExternName =
+    "scalanative_GC_helix_register_raw_ptr_owner"
+
+  private val SafepointFreeHelixExterns: Set[String] =
+    LoadBarrierExterns ++
+      SatbBarrierExterns ++
+      WeakRefBarrierExterns ++
+      RawAtomicLoadOrExchangeExterns ++
+      RawAtomicStoreOrExchangeExterns ++
+      PinRefRegExterns ++
+      HelixResolvedAtomicRefLoadExterns ++
+      Set(
+        CardFastExternName,
+        RegisterRawPtrOwnerExternName,
+        "scalanative_GC_helix_pin",
+        "scalanative_GC_helix_compress_offheap",
+        "scalanative_GC_helix_decompress_offheap",
+        "scalanative_GC_helix_atomic_cas_intptr",
+        "scalanative_GC_helix_atomic_store_ref",
+        "scalanative_GC_helix_atomic_cas_ref"
+      )
+
+  private val HeapArrayAllocMethods: Set[nir.Global] =
+    Lower.allArrayHeapAlloc.toSet + Lower.typedArrayHeapAlloc
+
+  private def fail(defnName: nir.Global, rule: String, msg: String): Nothing =
+    throw new HelixBarrierVerificationException(defnName, rule, msg)
+
+  private def isPointerSizedIntType(
+      ty: nir.Type,
+      is32Bit: Boolean
+  ): Boolean = ty match {
+    case nir.Type.Size => true
+    case nir.Type.Long => !is32Bit
+    case nir.Type.Int  => is32Bit
+    case _             => false
+  }
+
+  private def isBoxedPtrType(ty: nir.Type): Boolean = ty match {
+    case nir.Type.Ref(name, _, _) => name == nir.Rt.BoxedPtr.name
+    case _                        => false
+  }
+
+  private def isBoxedPtrVal(v: nir.Val): Boolean =
+    v != nir.Val.Null && !v.isInstanceOf[nir.Val.Zero] && isBoxedPtrType(v.ty)
+
+  def verify(
+      defn: nir.Defn.Define,
+      origInsts: Seq[nir.Inst],
+      loweredInsts: Seq[nir.Inst]
+  )(implicit meta: Metadata): Unit = {
+    if (!meta.platform.useHelixGCBarriers || loweredInsts.isEmpty) return
+
+    implicit val analysis: ReachabilityAnalysis.Result = meta.analysis
+    val progAnalysis = meta.helixLoweringAnalysis
+    val defnName = defn.name
+    val is32Bit = meta.platform.is32Bit
+
+    // -------------------------------------------------------------------------
+    // V1: Zero unlowered high-level NIR ops, zero raw atomic CAS, & raw-ptr box isolation
+    // -------------------------------------------------------------------------
+    loweredInsts.foreach {
+      case nir.Inst.Let(_, op, _) =>
+        op match {
+          case _: nir.Op.Fieldload | _: nir.Op.Fieldstore | _: nir.Op.Field | _: nir.Op.Arrayload | _: nir.Op.Arraystore | _: nir.Op.Arraylength |
+              _: nir.Op.Arrayalloc | _: nir.Op.Classalloc | _: nir.Op.Box | _: nir.Op.Unbox | _: nir.Op.Module | _: nir.Op.Lambda | _: nir.Op.Var |
+              _: nir.Op.Varload | _: nir.Op.Varstore | _: nir.Op.Method | _: nir.Op.Dynmethod | _: nir.Op.Is | _: nir.Op.As | _: nir.Op.SizeOf |
+              _: nir.Op.AlignmentOf =>
+            fail(defnName, "V1", s"Unlowered high-level NIR op survived lowering: ${op.show}")
+
+          case nir.Op.Call(_, nir.Val.Global(callee, _), _) if externName(callee).exists(RawAtomicCasExterns.contains) =>
+            fail(
+              defnName,
+              "V1",
+              s"Unlowered raw pointer/reference CAS ${callee.show} survived lowering without scalanative_GC_helix_atomic_cas_{intptr,ref}"
+            )
+
+          case nir.Op.Call(_, nir.Val.Global(callee, _), args) if externName(callee).contains("scalanative_GC_alloc_small") =>
+            args.headOption match {
+              case Some(nir.Val.Global(nir.Global.Member(clsName, sig), _)) if sig == nir.Sig.Generated("type") =>
+                meta.analysis.infos.get(clsName) match {
+                  case Some(cls: Class)
+                      if meta.layout(cls).hasConservativeFields &&
+                        !HelixLoweringAnalysis.isModuleLoadClassAlloc(cls, defnName) =>
+                    fail(
+                      defnName,
+                      "V1",
+                      s"Conservative-field class ${clsName.show} allocated via scalanative_GC_alloc_small instead of scalanative_GC_helix_alloc_raw_ptr_box"
+                    )
+                  case _ => ()
+                }
+              case _ => ()
+            }
+
+          case _ => ()
+        }
+      case _ => ()
+    }
+
+    val loweredCfg = Graph(loweredInsts)
+    val reachableBlocks = loweredCfg.all
+    if (reachableBlocks.isEmpty) return
+
+    val expectedModuleSlotOpt: Option[nir.Global] = defnName match {
+      case nir.Global.Member(owner, sig) if sig.unmangled == nir.Sig.Generated("load") =>
+        Some(owner.member(nir.Sig.Generated("slot")))
+      case _ => None
+    }
+
+    // -------------------------------------------------------------------------
+    // Pass 1: Independent SSA Provenance over Reachable Lowered Blocks
+    // -------------------------------------------------------------------------
+    val defOps = mutable.LongMap.empty[nir.Op]
+    val aliasRoot = mutable.LongMap.empty[Long]
+    val stackDerived = mutable.Set.empty[Long]
+    val moduleSlotPtrs = mutable.Set.empty[Long]
+    val helixStateElemIdx = mutable.LongMap.empty[Int]
+    val loadedStateFieldIdx = mutable.LongMap.empty[Int]
+    val cardTablePtrIds = mutable.Set.empty[Long]
+    val csetTablePtrIds = mutable.Set.empty[Long]
+    val regionShiftValIds = mutable.Set.empty[Long]
+    val heapSizeValIds = mutable.Set.empty[Long]
+    val heapBaseValIds = mutable.Set.empty[Long]
+    val directDecodedFromEnc = mutable.LongMap.empty[Long]
+    val decodedFromEnc = mutable.LongMap.empty[Long]
+    val decodedTargetTypes = mutable.LongMap.empty[nir.Type]
+    val encodedOrigSource = mutable.LongMap.empty[nir.Val]
+    val ptrtointTainted = mutable.Set.empty[Long]
+    val elemBaseAndField = mutable.LongMap.empty[(nir.Val, Option[Field], Boolean)]
+    val slotKeyMap = mutable.LongMap.empty[(Long, Seq[Long])]
+
+    def canonId(id: Long): Long = {
+      var cur = id
+      var steps = 0
+      val maxSteps = aliasRoot.size
+      while (aliasRoot.contains(cur) && steps <= maxSteps) {
+        cur = aliasRoot(cur)
+        steps += 1
+      }
+      cur
+    }
+
+    def canonValId(v: nir.Val): Option[Long] = v match {
+      case nir.Val.Local(id, _) => Some(canonId(id.id))
+      case _                    => None
+    }
+
+    def isModuleSlotVal(v: nir.Val): Boolean = v match {
+      case nir.Val.Global(g, _) => expectedModuleSlotOpt.contains(g)
+      case nir.Val.Local(id, _) => moduleSlotPtrs.contains(canonId(id.id))
+      case _                    => false
+    }
+
+    def isStackVal(v: nir.Val): Boolean = v match {
+      case nir.Val.Local(id, _) => stackDerived.contains(canonId(id.id))
+      case _                    => false
+    }
+
+    def lookupFieldAtLayoutIndex(cls: Class, idx: Int): Option[Field] = {
+      val fl = meta.layout(cls)
+      fl.entries.find(fld => fl.index(fld) == idx)
+    }
+
+    def encodePathKey(indexes: Seq[nir.Val]): Seq[Long] =
+      indexes.map {
+        case nir.Val.Int(i)       => i.toLong
+        case nir.Val.Long(l)      => l
+        case nir.Val.Size(s)      => s
+        case nir.Val.Local(id, _) => (1L << 60) | canonId(id.id)
+        case other                => other.hashCode().toLong
+      }
+
+    def slotIdentityKey(v: nir.Val): (Long, Seq[Long]) = v match {
+      case nir.Val.Local(id, _) =>
+        val cid = canonId(id.id)
+        slotKeyMap.getOrElse(cid, (cid, Nil))
+      case other =>
+        (other.hashCode().toLong | (1L << 61), Nil)
+    }
+
+    reachableBlocks.foreach { blk =>
+      blk.insts.foreach {
+        case nir.Inst.Let(id, op, _) =>
+          val lid = id.id
+          defOps(lid) = op
+          op match {
+            case _: nir.Op.Stackalloc =>
+              stackDerived += lid
+            case nir.Op.Copy(v) =>
+              if (isModuleSlotVal(v)) moduleSlotPtrs += lid
+              v match {
+                case nir.Val.Local(src, _) =>
+                  aliasRoot(lid) = canonId(src.id)
+                case _ => ()
+              }
+            case nir.Op.Conv(nir.Conv.Bitcast, _, v) =>
+              v match {
+                case nir.Val.Local(src, _) =>
+                  aliasRoot(lid) = canonId(src.id)
+                case _ => ()
+              }
+            case nir.Op.Call(_, nir.Val.Global(callee, _), Seq(arg)) if externName(callee).exists(PinRefRegExterns.contains) =>
+              arg match {
+                case nir.Val.Local(src, _) =>
+                  aliasRoot(lid) = canonId(src.id)
+                case _ => ()
+              }
+            case nir.Op.Elem(elemTy, ptr, indexes) =>
+              ptr match {
+                case nir.Val.Global(GCHelixStateName, _) =>
+                  indexes match {
+                    case Seq(_, nir.Val.Int(idx)) =>
+                      helixStateElemIdx(lid) = idx
+                    case _ => ()
+                  }
+                case _ =>
+                  if (isStackVal(ptr)) {
+                    stackDerived += lid
+                  }
+                  val baseKey = slotIdentityKey(ptr)
+                  slotKeyMap(lid) = (baseKey._1, baseKey._2 ++ encodePathKey(indexes))
+                  val fieldOpt: Option[Field] = (ptr.ty, indexes) match {
+                    case (ClassRef(cls), Seq(nir.Val.Int(0), nir.Val.Int(fIdx))) if elemTy.isInstanceOf[nir.Type.StructValue] =>
+                      lookupFieldAtLayoutIndex(cls, fIdx)
+                    case _ => None
+                  }
+                  val isRefArrayElem: Boolean = ptr.ty match {
+                    case nir.Type.Array(et, _) =>
+                      isHelixReferenceType(et) && !progAnalysis.isOffHeapOnlyType(et)
+                    case ClassRef(cls) =>
+                      cls.name == nir.Rt.ObjectArray.name ||
+                        (cls.isSyntheticArray &&
+                        cls.parent.exists(_.name == nir.Rt.ObjectArray.name))
+                    case _ => false
+                  }
+                  val rootBase = ptr match {
+                    case nir.Val.Local(pId, _) =>
+                      elemBaseAndField
+                        .get(canonId(pId.id))
+                        .map(_._1)
+                        .getOrElse(ptr)
+                    case _ => ptr
+                  }
+                  elemBaseAndField(lid) = (rootBase, fieldOpt, isRefArrayElem)
+              }
+            case _ => ()
+          }
+        case _ => ()
+      }
+    }
+
+    // Convergent fixed-point pass for state loads, compressed encode/decode, and Ptrtoint taint
+    val heapDecBaseVals = mutable.Set.empty[Long]
+    val staticDecBaseVals = mutable.Set.empty[Long]
+    val encDerivedInts = mutable.LongMap.empty[Long]
+    val encodeAddrSource = mutable.LongMap.empty[nir.Val]
+
+    def isSmallTagMask(v: nir.Val): Boolean = {
+      def isLowMask(c: Long): Boolean =
+        c >= 0L && c <= 0xffffL && ((c & (c + 1L)) == 0L)
+      v match {
+        case nir.Val.Int(c)  => isLowMask(c.toLong)
+        case nir.Val.Long(c) => isLowMask(c)
+        case nir.Val.Size(c) => isLowMask(c)
+        case _               => false
+      }
+    }
+
+    var changed = true
+    while (changed) {
+      changed = false
+      reachableBlocks.foreach { blk =>
+        if (blk.params.nonEmpty && blk.inEdges.nonEmpty) {
+          var pIdx = 0
+          while (pIdx < blk.params.size) {
+            val param = blk.params(pIdx)
+            val pid = param.id.id
+            val allStack = blk.inEdges.forall { e =>
+              e.next match {
+                case nir.Next.Label(_, args) if pIdx < args.size =>
+                  isStackVal(args(pIdx))
+                case _ => false
+              }
+            }
+            if (allStack && stackDerived.add(pid)) changed = true
+            if (!decodedFromEnc.contains(pid)) {
+              var commonEncOpt: Option[Long] = None
+              val allSameEnc = blk.inEdges.forall { e =>
+                e.next match {
+                  case nir.Next.Label(_, args) if pIdx < args.size =>
+                    canonValId(args(pIdx)).flatMap(decodedFromEnc.get) match {
+                      case Some(enc) =>
+                        commonEncOpt match {
+                          case None      => commonEncOpt = Some(enc); true
+                          case Some(cur) => cur == enc
+                        }
+                      case None => false
+                    }
+                  case _ => false
+                }
+              }
+              if (allSameEnc) {
+                commonEncOpt.foreach { enc =>
+                  decodedFromEnc(pid) = enc
+                  changed = true
+                }
+              }
+            }
+            blk.inEdges.foreach { e =>
+              e.next match {
+                case nir.Next.Label(_, args) if pIdx < args.size =>
+                  args(pIdx) match {
+                    case nir.Val.Local(aid, _) =>
+                      val caid = canonId(aid.id)
+                      encodedOrigSource.get(caid).foreach { src =>
+                        if (!encodedOrigSource.contains(pid)) {
+                          encodedOrigSource(pid) = src
+                          changed = true
+                        }
+                      }
+                      if (ptrtointTainted.contains(caid) &&
+                          isPointerSizedIntType(param.ty, is32Bit) &&
+                          ptrtointTainted.add(pid)) {
+                        changed = true
+                      }
+                    case _ => ()
+                  }
+                case _ => ()
+              }
+            }
+            pIdx += 1
+          }
+        }
+
+        blk.insts.foreach {
+          case nir.Inst.Let(id, op, _) =>
+            val lid = id.id
+            op match {
+              case nir.Op.Elem(_, ptr, _) =>
+                if (isStackVal(ptr) && stackDerived.add(lid)) changed = true
+
+              case nir.Op.Load(ty, ptr, _, _) =>
+                ptr match {
+                  case nir.Val.Global(GCHelixStateName, _) if ty == nir.Type.Int =>
+                    loadedStateFieldIdx(lid) = -100
+                  case nir.Val.Local(p, _) =>
+                    val cp = canonId(p.id)
+                    helixStateElemIdx.get(cp).foreach { idx =>
+                      loadedStateFieldIdx(lid) = idx
+                      if (idx == GCHelixStateCardTableIdx.value ||
+                          idx == GCHelixStateCardTableBiasIdx.value) {
+                        cardTablePtrIds += lid
+                      } else if (idx == GCHelixStateCSetTableIdx.value) {
+                        csetTablePtrIds += lid
+                      } else if (idx == GCHelixStateRegionShiftIdx.value) {
+                        regionShiftValIds += lid
+                      } else if (idx == GCHelixStateHeapSizeIdx.value) {
+                        heapSizeValIds += lid
+                      } else if (idx == GCHelixStateHeapBaseIdx.value) {
+                        heapBaseValIds += lid
+                      } else if (idx == GCHelixStateHeapDecodeBaseIdx.value) {
+                        heapDecBaseVals += lid
+                      } else if (idx == GCHelixStateStaticDecodeBaseIdx.value) {
+                        staticDecBaseVals += lid
+                      }
+                    }
+                    if (ty == nir.Type.Int && !isStackVal(ptr) && !isModuleSlotVal(ptr)) {
+                      if (!encDerivedInts.contains(lid)) {
+                        encDerivedInts(lid) = lid
+                        changed = true
+                      }
+                    }
+                  case _ => ()
+                }
+
+              case nir.Op.Bin(nir.Bin.And, nir.Type.Int, nir.Val.Local(l, _), nir.Val.Int(mask))
+                  if loadedStateFieldIdx.get(canonId(l.id)).contains(-100) &&
+                    (mask == 0x00ffffff || mask == 0x00ff00ff) =>
+                loadedStateFieldIdx(lid) = -101
+
+              case nir.Op.Bin(nir.Bin.Or, nir.Type.Byte, nir.Val.Local(l, _), nir.Val.Local(r, _)) =>
+                val li = loadedStateFieldIdx.get(canonId(l.id))
+                val ri = loadedStateFieldIdx.get(canonId(r.id))
+                if (li.exists(i => i == GCHelixStateEvacIdx.value || i == GCHelixStateWeakProcFlagsIdx.value || i == -102) &&
+                    ri.exists(i =>
+                      i == GCHelixStateEvacIdx.value || i == GCHelixStateMarkingIdx.value || i == GCHelixStateWeakProcFlagsIdx.value || i == -102
+                    )) {
+                  loadedStateFieldIdx(lid) = -102
+                }
+
+              case nir.Op.Conv(nir.Conv.Zext, _, nir.Val.Local(s, _)) =>
+                val cs = canonId(s.id)
+                if (regionShiftValIds.contains(cs)) {
+                  regionShiftValIds += lid
+                }
+                encDerivedInts.get(cs).foreach { rootEnc =>
+                  if (!encDerivedInts.contains(lid)) {
+                    encDerivedInts(lid) = rootEnc
+                    changed = true
+                  }
+                }
+                if (ptrtointTainted.contains(cs) &&
+                    isPointerSizedIntType(op.resty, is32Bit) &&
+                    ptrtointTainted.add(lid)) {
+                  changed = true
+                }
+
+              case nir.Op.Conv(
+                    nir.Conv.Sext | nir.Conv.Trunc | nir.Conv.ZSizeCast | nir.Conv.SSizeCast,
+                    dstTy,
+                    nir.Val.Local(s, _)
+                  ) =>
+                val cs = canonId(s.id)
+                encodeAddrSource.get(cs).foreach { origSrc =>
+                  if (dstTy == nir.Type.Int && !encodedOrigSource.contains(lid)) {
+                    encodedOrigSource(lid) = origSrc
+                    changed = true
+                  }
+                }
+                if (ptrtointTainted.contains(cs) &&
+                    isPointerSizedIntType(dstTy, is32Bit) &&
+                    ptrtointTainted.add(lid)) {
+                  changed = true
+                }
+
+              case nir.Op.Bin(nir.Bin.Shl, _, nir.Val.Local(l, _), _) =>
+                encDerivedInts.get(canonId(l.id)).foreach { rootEnc =>
+                  if (!encDerivedInts.contains(lid)) {
+                    encDerivedInts(lid) = rootEnc
+                    changed = true
+                  }
+                }
+
+              case nir.Op.Bin(nir.Bin.Iadd, dstTy, lhs, rhs) =>
+                val lId = canonValId(lhs)
+                val rId = canonValId(rhs)
+                val encOpt =
+                  if (lId.exists(id0 => heapDecBaseVals.contains(id0) || staticDecBaseVals.contains(id0)))
+                    rId.flatMap(encDerivedInts.get)
+                  else if (rId.exists(id0 => heapDecBaseVals.contains(id0) || staticDecBaseVals.contains(id0)))
+                    lId.flatMap(encDerivedInts.get)
+                  else
+                    lId.flatMap(encDerivedInts.get).orElse(rId.flatMap(encDerivedInts.get)).filter { _ =>
+                      def usesHeapDec(v: nir.Val): Boolean = canonValId(v).exists { x =>
+                        heapDecBaseVals.contains(x) || (defOps.get(x) match {
+                          case Some(nir.Op.Bin(nir.Bin.Xor, _, a, b)) =>
+                            canonValId(a).exists(heapDecBaseVals.contains) ||
+                              canonValId(b).exists(heapDecBaseVals.contains)
+                          case _ => false
+                        })
+                      }
+                      usesHeapDec(lhs) || usesHeapDec(rhs)
+                    }
+                encOpt.foreach { rootEnc =>
+                  if (!encDerivedInts.contains(lid)) {
+                    encDerivedInts(lid) = rootEnc
+                    changed = true
+                  }
+                }
+                val lTaint = lId.exists(ptrtointTainted.contains)
+                val rTaint = rId.exists(ptrtointTainted.contains)
+                if (isPointerSizedIntType(dstTy, is32Bit) && (lTaint != rTaint) &&
+                    ptrtointTainted.add(lid)) {
+                  changed = true
+                }
+
+              case nir.Op.Bin(nir.Bin.And, dstTy, lhs, rhs) =>
+                val lId = canonValId(lhs)
+                val rId = canonValId(rhs)
+                lId.flatMap(encDerivedInts.get).orElse(rId.flatMap(encDerivedInts.get)).foreach { rootEnc =>
+                  if (!encDerivedInts.contains(lid)) {
+                    encDerivedInts(lid) = rootEnc
+                    changed = true
+                  }
+                }
+                lId.flatMap(encodedOrigSource.get).orElse(rId.flatMap(encodedOrigSource.get)).foreach { origSrc =>
+                  if (dstTy == nir.Type.Int && !encodedOrigSource.contains(lid)) {
+                    encodedOrigSource(lid) = origSrc
+                    changed = true
+                  }
+                }
+                val lTaint = lId.exists(ptrtointTainted.contains) && !isSmallTagMask(rhs)
+                val rTaint = rId.exists(ptrtointTainted.contains) && !isSmallTagMask(lhs)
+                if (isPointerSizedIntType(dstTy, is32Bit) && (lTaint || rTaint) &&
+                    ptrtointTainted.add(lid)) {
+                  changed = true
+                }
+
+              case nir.Op.Bin(nir.Bin.Or | nir.Bin.Xor, dstTy, lhs, rhs) =>
+                val lId = canonValId(lhs)
+                val rId = canonValId(rhs)
+                val lTaint = lId.exists(ptrtointTainted.contains)
+                val rTaint = rId.exists(ptrtointTainted.contains)
+                if (isPointerSizedIntType(dstTy, is32Bit) && (lTaint != rTaint) &&
+                    ptrtointTainted.add(lid)) {
+                  changed = true
+                }
+
+              case nir.Op.Bin(nir.Bin.Isub, dstTy, lhs, rhs) =>
+                val lId = canonValId(lhs)
+                val rId = canonValId(rhs)
+                lId.flatMap(encodeAddrSource.get).foreach { origSrc =>
+                  if (!encodeAddrSource.contains(lid)) {
+                    encodeAddrSource(lid) = origSrc
+                    changed = true
+                  }
+                }
+                val lTaint = lId.exists(ptrtointTainted.contains)
+                val rTaint = rId.exists(ptrtointTainted.contains)
+                if (isPointerSizedIntType(dstTy, is32Bit) && lTaint && !rTaint &&
+                    ptrtointTainted.add(lid)) {
+                  changed = true
+                }
+
+              case nir.Op.Bin(nir.Bin.Lshr, _, nir.Val.Local(l, _), _) =>
+                encodeAddrSource.get(canonId(l.id)).foreach { origSrc =>
+                  if (!encodeAddrSource.contains(lid)) {
+                    encodeAddrSource(lid) = origSrc
+                    changed = true
+                  }
+                }
+
+              case nir.Op.Conv(nir.Conv.Inttoptr, dstTy, src) =>
+                canonValId(src).flatMap(encDerivedInts.get).foreach { rootEnc =>
+                  val isDirectNullCheckZext = canonValId(src).exists { sid =>
+                    defOps.get(sid).exists {
+                      case nir.Op.Conv(nir.Conv.Zext, _, nir.Val.Local(e, _)) =>
+                        canonId(e.id) == rootEnc
+                      case _ => false
+                    }
+                  }
+                  if (!isDirectNullCheckZext && !decodedFromEnc.contains(lid)) {
+                    directDecodedFromEnc(lid) = rootEnc
+                    decodedFromEnc(lid) = rootEnc
+                    if (isHelixReferenceType(dstTy) && !decodedTargetTypes.contains(rootEnc)) {
+                      decodedTargetTypes(rootEnc) = dstTy
+                    }
+                    changed = true
+                  }
+                }
+
+              case nir.Op.Conv(nir.Conv.Bitcast, dstTy, src) =>
+                val srcEncOpt = src match {
+                  case nir.Val.Local(sid, _) =>
+                    decodedFromEnc.get(sid.id).orElse(decodedFromEnc.get(canonId(sid.id)))
+                  case _ => None
+                }
+                srcEncOpt.foreach { rootEnc =>
+                  val cLid = canonId(lid)
+                  if (!decodedFromEnc.contains(lid)) {
+                    decodedFromEnc(lid) = rootEnc
+                    changed = true
+                  }
+                  if (!decodedFromEnc.contains(cLid)) {
+                    decodedFromEnc(cLid) = rootEnc
+                    changed = true
+                  }
+                  if ((isHelixReferenceType(dstTy) || dstTy == nir.Type.Unit) &&
+                      (!decodedTargetTypes.contains(rootEnc) ||
+                      (!progAnalysis.isImmortalOrOffHeapType(decodedTargetTypes(rootEnc)) &&
+                      progAnalysis.isImmortalOrOffHeapType(dstTy)))) {
+                    decodedTargetTypes(rootEnc) = dstTy
+                    changed = true
+                  }
+                }
+
+              case nir.Op.Conv(nir.Conv.Ptrtoint, dstTy, src) =>
+                var origSrc = src
+                var steps = 0
+                while (steps < 4) {
+                  origSrc match {
+                    case nir.Val.Local(sid, _) =>
+                      defOps.get(sid.id) match {
+                        case Some(nir.Op.Conv(nir.Conv.Bitcast, _, inner)) =>
+                          origSrc = inner
+                          steps += 1
+                        case Some(nir.Op.Copy(inner)) =>
+                          origSrc = inner
+                          steps += 1
+                        case Some(nir.Op.Call(_, nir.Val.Global(c, _), Seq(inner))) if externName(c).exists(PinRefRegExterns.contains) =>
+                          origSrc = inner
+                          steps += 1
+                        case _ => steps = 4
+                      }
+                    case _ => steps = 4
+                  }
+                }
+                if (!encodeAddrSource.contains(lid)) {
+                  encodeAddrSource(lid) = origSrc
+                  changed = true
+                }
+                val srcIsManagedRef =
+                  isHelixReferenceType(origSrc.ty) &&
+                    !isBoxedPtrType(origSrc.ty) &&
+                    !isHelixConstantNonHeap(origSrc) &&
+                    !progAnalysis.isImmortalOrOffHeapType(origSrc.ty)
+                if (isPointerSizedIntType(dstTy, is32Bit) && srcIsManagedRef &&
+                    ptrtointTainted.add(lid)) {
+                  changed = true
+                }
+
+              case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
+                externName(callee) match {
+                  case Some("scalanative_GC_helix_decompress_offheap") if args.nonEmpty =>
+                    canonValId(args.head).foreach { encId =>
+                      if (!decodedFromEnc.contains(lid)) {
+                        directDecodedFromEnc(lid) = encId
+                        decodedFromEnc(lid) = encId
+                        changed = true
+                      }
+                    }
+                  case Some("scalanative_GC_helix_compress_offheap") if args.nonEmpty =>
+                    encodeAddrSource.get(canonValId(args.head).getOrElse(-1L)).orElse(Some(args.head)).foreach { origSrc =>
+                      if (!encodedOrigSource.contains(lid)) {
+                        encodedOrigSource(lid) = origSrc
+                        changed = true
+                      }
+                    }
+                  case _ => ()
+                }
+
+              case _ => ()
+            }
+          case _ => ()
+        }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Edge Certificates for Card Bounds, CSet Pre-Filters, & BoxedPtr Guards
+    // -------------------------------------------------------------------------
+    val outOfHeapCardFalseEdgeDischarges =
+      mutable.Map.empty[(Block, Block), Set[(Long, Seq[Long])]]
+    val edgeOutOfHeapPtrCanonIds =
+      mutable.Map.empty[(Block, Block), Set[Long]]
+    val edgeNotInCsetPtrCanonIds =
+      mutable.Map.empty[(Block, Block), Set[Long]]
+    val edgeBoxedPtrNullOrOutHeapGrants =
+      mutable.Map.empty[(Block, Block), Set[Long]]
+    // Track `Ptrtoint` IDs used strictly as `Isub(ptrInt, heapBase)` for `inHeap` / `inCset`
+    val inHeapFilterOnlyPtrtointIds = mutable.Set.empty[Long]
+
+    def extractPtrArgFromPtrtoint(v: nir.Val): Option[(Long, nir.Val)] =
+      canonValId(v).flatMap { pid =>
+        defOps.get(pid) match {
+          case Some(nir.Op.Conv(nir.Conv.Ptrtoint, _, ptrArg)) =>
+            Some((pid, ptrArg))
+          case _ => None
+        }
+      }
+
+    def extractHeapOffsetTarget(offVal: nir.Val): Option[(Long, nir.Val)] =
+      canonValId(offVal).flatMap(defOps.get) match {
+        case Some(nir.Op.Bin(nir.Bin.Isub, _, pInt, hbVal)) if canonValId(hbVal).exists(heapBaseValIds.contains) =>
+          extractPtrArgFromPtrtoint(pInt)
+        case _ => None
+      }
+
+    reachableBlocks.foreach { blk =>
+      blk.insts.lastOption.foreach {
+        case nir.Inst.If(nir.Val.Local(cond, _), thenNext, elseNext) if thenNext.id != elseNext.id =>
+          val cCond = canonId(cond.id)
+          val thenBlkOpt = loweredCfg.blockOption(thenNext.id)
+          val elseBlkOpt = loweredCfg.blockOption(elseNext.id)
+          defOps.get(cCond) match {
+            // 1. Null-comparison guard (`box == null` or `box != null`)
+            case Some(nir.Op.Comp(comp @ (nir.Comp.Ieq | nir.Comp.Ine), _, lhs, rhs)) if lhs == nir.Val.Null || rhs == nir.Val.Null =>
+              val checkedVal = if (lhs == nir.Val.Null) rhs else lhs
+              canonValId(checkedVal).foreach { cid =>
+                val nullEdgeBlkOpt =
+                  if (comp == nir.Comp.Ieq) thenBlkOpt else elseBlkOpt
+                nullEdgeBlkOpt.foreach { nb =>
+                  val prev = edgeBoxedPtrNullOrOutHeapGrants.getOrElse((blk, nb), Set.empty)
+                  edgeBoxedPtrNullOrOutHeapGrants((blk, nb)) = prev + cid
+                }
+              }
+
+            // 2. `inHeap = Ult(Isub(Ptrtoint(x), heapBase), heapSize)`
+            case Some(nir.Op.Comp(nir.Comp.Ult, _, offVal, szVal)) if canonValId(szVal).exists(heapSizeValIds.contains) =>
+              extractHeapOffsetTarget(offVal).foreach {
+                case (pIntId, ptrArg) =>
+                  inHeapFilterOnlyPtrtointIds += pIntId
+                  elseBlkOpt.foreach { falseBlk =>
+                    val sKey = slotIdentityKey(ptrArg)
+                    val prevCard = outOfHeapCardFalseEdgeDischarges.getOrElse((blk, falseBlk), Set.empty)
+                    outOfHeapCardFalseEdgeDischarges((blk, falseBlk)) = prevCard + sKey
+
+                    canonValId(ptrArg).foreach { ptrCid =>
+                      val prevPtr = edgeOutOfHeapPtrCanonIds.getOrElse((blk, falseBlk), Set.empty)
+                      edgeOutOfHeapPtrCanonIds((blk, falseBlk)) = prevPtr + ptrCid
+
+                      // If `ptrArg` was loaded from `Elem(_, boxObj, ...)` (`boxObj.rawptr`),
+                      // false-edge proves `boxObj`'s raw target lies outside the GC heap.
+                      defOps.get(ptrCid) match {
+                        case Some(nir.Op.Load(nir.Type.Ptr, fieldPtr, _, _)) =>
+                          canonValId(fieldPtr).flatMap(defOps.get) match {
+                            case Some(nir.Op.Elem(_, boxPtr, _)) =>
+                              canonValId(boxPtr).foreach { boxCid =>
+                                val prevBox = edgeBoxedPtrNullOrOutHeapGrants.getOrElse((blk, falseBlk), Set.empty)
+                                edgeBoxedPtrNullOrOutHeapGrants((blk, falseBlk)) = prevBox + boxCid
+                              }
+                            case _ => ()
+                          }
+                        case _ => ()
+                      }
+                    }
+                  }
+              }
+
+            // 3. `inCset = Comp(Ine | Ieq, Byte, Load(Byte, Elem(Byte, csetTable, Seq(Lshr(Isub(Ptrtoint(x), heapBase), shift)))), Byte(0))`
+            case Some(nir.Op.Comp(comp @ (nir.Comp.Ine | nir.Comp.Ieq), nir.Type.Byte, lhs, rhs)) if lhs == nir.Val.Byte(0) || rhs == nir.Val.Byte(0) =>
+              val byteVal = if (lhs == nir.Val.Byte(0)) rhs else lhs
+              canonValId(byteVal).flatMap(defOps.get) match {
+                case Some(nir.Op.Load(nir.Type.Byte, slotVal, _, _)) =>
+                  canonValId(slotVal).flatMap(defOps.get) match {
+                    case Some(nir.Op.Elem(nir.Type.Byte, tblVal, Seq(rIdxVal))) if canonValId(tblVal).exists(csetTablePtrIds.contains) =>
+                      canonValId(rIdxVal).flatMap(defOps.get) match {
+                        case Some(nir.Op.Bin(nir.Bin.Lshr, _, offVal, shVal)) if canonValId(shVal).exists(regionShiftValIds.contains) =>
+                          extractHeapOffsetTarget(offVal).foreach {
+                            case (pIntId, ptrArg) =>
+                              inHeapFilterOnlyPtrtointIds += pIntId
+                              val notCsetBlkOpt =
+                                if (comp == nir.Comp.Ine) elseBlkOpt else thenBlkOpt
+                              notCsetBlkOpt.foreach { ncBlk =>
+                                canonValId(ptrArg).foreach { ptrCid =>
+                                  val prev = edgeNotInCsetPtrCanonIds.getOrElse((blk, ncBlk), Set.empty)
+                                  edgeNotInCsetPtrCanonIds((blk, ncBlk)) = prev + ptrCid
+                                }
+                              }
+                          }
+                        case _ => ()
+                      }
+                    case _ => ()
+                  }
+                case _ => ()
+              }
+
+            case _ => ()
+          }
+        case _ => ()
+      }
+    }
+
+    // Disqualify any `inHeapFilterOnlyPtrtointIds` member if it is used in ANY
+    // instruction other than `Bin.Isub(..., heapBase)`!
+    val ptrtointOtherUses = mutable.Set.empty[Long]
+    reachableBlocks.foreach { blk =>
+      blk.insts.foreach {
+        case nir.Inst.Let(_, nir.Op.Bin(nir.Bin.Isub, _, lhs, hb), nir.Next.None)
+            if canonValId(hb).exists(heapBaseValIds.contains) &&
+              canonValId(lhs).exists(inHeapFilterOnlyPtrtointIds.contains) =>
+          ()
+        case inst =>
+          val sc = new nir.Traverse {
+            override def onVal(v: nir.Val): Unit = v match {
+              case nir.Val.Local(id, _) =>
+                val cid = canonId(id.id)
+                if (inHeapFilterOnlyPtrtointIds.contains(cid)) {
+                  ptrtointOtherUses += cid
+                }
+              case _ => super.onVal(v)
+            }
+            override def onInst(i: nir.Inst): Unit = i match {
+              case _: nir.Inst.Label           => ()
+              case nir.Inst.Let(_, op, unwind) => onOp(op); onNext(unwind)
+              case other                       => super.onInst(other)
+            }
+          }
+          sc.onInst(inst)
+      }
+    }
+    inHeapFilterOnlyPtrtointIds --= ptrtointOtherUses
+
+    // -------------------------------------------------------------------------
+    // Monotone Worklist Fixed-Point CFG Dataflow (V2 / V3 / V4 / V5 / V6)
+    // -------------------------------------------------------------------------
+    def isLoweredCallSafepointFree(callee: nir.Global): Boolean =
+      HelixLoweringAnalysis.isSafepointFreeIntrinsic(callee) ||
+        progAnalysis.safepointFreeMethods.contains(callee) ||
+        externName(callee).exists(SafepointFreeHelixExterns.contains)
+
+    def loweredAllocFreshness(
+        callee: nir.Global,
+        args: Seq[nir.Val]
+    ): (Boolean, Boolean) = {
+      val (allocSatb, allocYoung) = HelixLoweringAnalysis.allocCallFreshness(callee, args)
+      if (allocSatb) (true, allocYoung)
+      else if (externName(callee).contains("scalanative_GC_helix_alloc_immortal")) (true, false)
+      else if (HeapArrayAllocMethods.contains(callee)) (true, true)
+      else if (progAnalysis.freshSatbFreeReturnMethods.contains(callee))
+        (true, progAnalysis.freshYoungReturnMethods.contains(callee))
+      else (false, false)
+    }
+
+    def isCardTableByteStore(
+        storeTy: nir.Type,
+        cardPtr: nir.Val,
+        storeVal: nir.Val,
+        memOrder: Option[nir.MemoryOrder]
+    ): Option[(Long, Seq[Long])] = {
+      if (storeTy != nir.Type.Byte || storeVal != nir.Val.Byte(1) || memOrder.isEmpty) {
+        return None
+      }
+      canonValId(cardPtr).flatMap(defOps.get) match {
+        case Some(nir.Op.Elem(nir.Type.Byte, basePtr, Seq(idxVal))) if canonValId(basePtr).exists(cardTablePtrIds.contains) =>
+          canonValId(idxVal).flatMap(defOps.get) match {
+            case Some(nir.Op.Bin(nir.Bin.Lshr, _, shiftedSrc, nir.Val.Size(9) | nir.Val.Long(9) | nir.Val.Int(9))) =>
+              extractPtrArgFromPtrtoint(shiftedSrc).map(p => slotIdentityKey(p._2)).orElse {
+                canonValId(shiftedSrc).flatMap(defOps.get) match {
+                  case Some(nir.Op.Bin(nir.Bin.Isub, _, pInt, _)) =>
+                    extractPtrArgFromPtrtoint(pInt).map(p => slotIdentityKey(p._2))
+                  case _ => None
+                }
+              }
+            case _ => None
+          }
+        case _ => None
+      }
+    }
+
+    def baseObjIdOfSlot(slotPtr: nir.Val): Option[Long] = slotPtr match {
+      case nir.Val.Local(id, _) =>
+        val cid = canonId(id.id)
+        elemBaseAndField.get(cid) match {
+          case Some((baseVal, _, _)) => canonValId(baseVal)
+          case None                  => Some(cid)
+        }
+      case _ => None
+    }
+
+    def isNonHeapOrImmortalStoredVal(
+        storeTy: nir.Type,
+        storeVal: nir.Val,
+        isPtrtointStore: Boolean
+    ): Boolean = {
+      if (isPtrtointStore) return false
+      def isImmortalValChain(v0: nir.Val): Boolean = {
+        var cur = v0
+        var steps = 0
+        while (steps < 8) {
+          if (isHelixConstantNonHeap(cur) ||
+              progAnalysis.isImmortalOrOffHeapType(cur.ty)) {
+            return true
+          }
+          cur match {
+            case nir.Val.Local(id, _) =>
+              defOps.get(id.id) match {
+                case Some(nir.Op.Copy(inner)) =>
+                  cur = inner
+                  steps += 1
+                case Some(nir.Op.Conv(nir.Conv.Bitcast, dstTy, inner)) =>
+                  if (progAnalysis.isImmortalOrOffHeapType(dstTy)) return true
+                  cur = inner
+                  steps += 1
+                case Some(
+                      nir.Op.Call(
+                        _,
+                        nir.Val.Global(nir.Global.Member(owner, sig), _),
+                        _
+                      )
+                    )
+                    if sig.unmangled == nir.Sig.Generated("load") &&
+                      meta.analysis.infos.get(owner).exists {
+                        case c: Class => c.isModule
+                        case _        => false
+                      } =>
+                  return true
+                case Some(nir.Op.Call(_, nir.Val.Global(callee, _), Seq(inner))) if externName(callee).exists(PinRefRegExterns.contains) =>
+                  cur = inner
+                  steps += 1
+                case _ =>
+                  steps = 8
+              }
+            case _ =>
+              steps = 8
+          }
+        }
+        false
+      }
+      if (meta.usesCompressedRefs && storeTy == nir.Type.Int) {
+        storeVal match {
+          case nir.Val.Int(0) | nir.Val.Zero(_) => true
+          case nir.Val.Local(id, _)             =>
+            encodedOrigSource.get(canonId(id.id)).exists(isImmortalValChain)
+          case _ => false
+        }
+      } else {
+        isImmortalValChain(storeVal)
+      }
+    }
+
+    def isGcTrackedHeapRefStore(
+        storeTy: nir.Type,
+        slotPtr: nir.Val,
+        storeVal: nir.Val,
+        access: nir.MemoryAccess
+    ): (Boolean, Boolean) = {
+      val slotInfoOpt = canonValId(slotPtr).flatMap(elemBaseAndField.get)
+      slotInfoOpt.flatMap(_._2) match {
+        case Some(fld) =>
+          val tracked =
+            (isHelixReferenceType(fld.ty) && !progAnalysis.isOffHeapOnlyType(fld.ty)) ||
+              fld.ty == nir.Type.Ptr
+          return (tracked, false)
+        case None => ()
+      }
+      if (access == nir.MemoryAccess.ArrayElement) {
+        val isRefArr = slotInfoOpt.exists(_._3) ||
+          (isHelixReferenceType(storeTy) && !progAnalysis.isOffHeapOnlyType(storeTy))
+        return (isRefArr, false)
+      }
+      if (isHelixReferenceType(storeTy)) {
+        return (!progAnalysis.isOffHeapOnlyType(storeTy), false)
+      }
+      if (storeTy == nir.Type.Ptr) {
+        return (true, false)
+      }
+      if (meta.usesCompressedRefs && storeTy == nir.Type.Int) {
+        if (canonValId(storeVal).exists(encodedOrigSource.contains)) {
+          return (true, false)
+        }
+      }
+      if (access == nir.MemoryAccess.Raw &&
+          isPointerSizedIntType(storeTy, is32Bit) &&
+          canonValId(storeVal).exists(ptrtointTainted.contains)) {
+        return (true, true)
+      }
+      (false, false)
+    }
+
+    // Pre-collect all method-wide fresh allocation IDs for V6 vs V3/V4 diagnostic classification
+    val everFreshSatbAllocated = mutable.Set.empty[Long]
+    val everFreshYoungAllocated = mutable.Set.empty[Long]
+    val allGuardedRegisteredBoxCanonIds = mutable.Set.empty[Long]
+    reachableBlocks.foreach { blk =>
+      blk.insts.foreach {
+        case nir.Inst.Let(id, nir.Op.Call(_, nir.Val.Global(callee, _), args), _) =>
+          val cid = canonId(id.id)
+          val (allocSatb, allocYoung) = loweredAllocFreshness(callee, args)
+          if (allocSatb) {
+            everFreshSatbAllocated += cid
+            if (allocYoung) everFreshYoungAllocated += cid
+          }
+        case _ => ()
+      }
+    }
+
+    final case class BlockFlowState(
+        freshSatbFree: Set[Long],
+        freshYoung: Set[Long],
+        satbGuarded: Set[(Long, Seq[Long])],
+        mustNotMarking: Boolean,
+        registeredBoxedPtrs: Set[Long],
+        liveEvacLoads: Set[Long],
+        liveEvacConds: Map[Long, Boolean], // condCanonId -> trueMeansEvacActive (Ine=true, Ieq=false)
+        liveMarkingLoads: Set[Long],
+        liveMarkingConds: Map[Long, Boolean],
+        liveWeakLoads: Set[Long],
+        liveWeakConds: Map[Long, Boolean], // condCanonId -> trueMeansAnySlow (Ine=true, Ieq=false)
+        mustInEvac: Boolean,
+        mustNotEvac: Boolean,
+        pendingCards: Map[(Long, Seq[Long]), Boolean]
+    )
+
+    val emptyFlowState = BlockFlowState(
+      freshSatbFree = Set.empty,
+      freshYoung = Set.empty,
+      satbGuarded = Set.empty,
+      mustNotMarking = false,
+      registeredBoxedPtrs = Set.empty,
+      liveEvacLoads = Set.empty,
+      liveEvacConds = Map.empty,
+      liveMarkingLoads = Set.empty,
+      liveMarkingConds = Map.empty,
+      liveWeakLoads = Set.empty,
+      liveWeakConds = Map.empty,
+      mustInEvac = false,
+      mustNotEvac = false,
+      pendingCards = Map.empty
+    )
+
+    val inFlowMap = mutable.Map.empty[Block, BlockFlowState]
+    val outFlowMap = mutable.Map.empty[Block, BlockFlowState]
+
+    def edgeFlagsFromPred(
+        pred: Block,
+        predOut: BlockFlowState,
+        target: Block
+    ): (Boolean, Boolean, Boolean) = {
+      var eInEvac = predOut.mustInEvac
+      var eNotEvac = predOut.mustNotEvac
+      var eNotMarking = predOut.mustNotMarking
+      pred.insts.lastOption.foreach {
+        case nir.Inst.If(nir.Val.Local(cond, _), thenNext, elseNext) if thenNext.id != elseNext.id =>
+          val cCond = canonId(cond.id)
+          val isThen = thenNext.id == target.id
+          val isElse = elseNext.id == target.id
+          predOut.liveEvacConds.get(cCond).foreach { trueMeansEvac =>
+            if ((trueMeansEvac && isThen) || (!trueMeansEvac && isElse)) {
+              eInEvac = true
+              eNotEvac = false
+            } else if ((trueMeansEvac && isElse) || (!trueMeansEvac && isThen)) {
+              eNotEvac = true
+              eInEvac = false
+            }
+          }
+          predOut.liveMarkingConds.get(cCond).foreach { trueMeansMarking =>
+            if ((trueMeansMarking && isElse) || (!trueMeansMarking && isThen)) {
+              eNotMarking = true
+            } else if ((trueMeansMarking && isThen) || (!trueMeansMarking && isElse)) {
+              eNotMarking = false
+            }
+          }
+          predOut.liveWeakConds.get(cCond).foreach { trueMeansSlow =>
+            // `(evacActive | ...) == 0` implies `evacActive == 0`!
+            if ((trueMeansSlow && isElse) || (!trueMeansSlow && isThen)) {
+              eNotEvac = true
+              eInEvac = false
+            }
+          }
+        case _ => ()
+      }
+      (eInEvac, eNotEvac, eNotMarking)
+    }
+
+    def computeBlockInFlow(blk: Block): BlockFlowState = {
+      if (blk.isEntry || blk.inEdges.isEmpty) return emptyFlowState
+
+      var hasUnwindPred = false
+      val visitedNonUnwind = mutable.ArrayBuffer.empty[(Block, BlockFlowState)]
+      val visitedAll = mutable.ArrayBuffer.empty[(Block, BlockFlowState)]
+      val mergedPending = mutable.Map.empty[(Long, Seq[Long]), Boolean]
+
+      blk.inEdges.foreach { e =>
+        val isUnw = e.next.isInstanceOf[nir.Next.Unwind]
+        if (isUnw) hasUnwindPred = true
+        outFlowMap.get(e.from).foreach { st =>
+          visitedAll += ((e.from, st))
+          if (!isUnw) {
+            visitedNonUnwind += ((e.from, st))
+            val discharged =
+              outOfHeapCardFalseEdgeDischarges.getOrElse((e.from, blk), Set.empty)
+            st.pendingCards.foreach {
+              case (k, wasFresh) if !discharged.contains(k) =>
+                mergedPending(k) = mergedPending.getOrElse(k, false) || wasFresh
+              case _ => ()
+            }
+          }
+        }
+      }
+
+      // `registeredBoxedPtrs` persists across safepoints/unwind once registered:
+      // intersect over all visited incoming edges (adding per-edge null/out-of-heap grants).
+      val mergedRegBoxes: Set[Long] =
+        if (visitedAll.isEmpty) Set.empty
+        else {
+          def edgeBoxes(p: Block, st: BlockFlowState): Set[Long] =
+            st.registeredBoxedPtrs ++
+              edgeBoxedPtrNullOrOutHeapGrants.getOrElse((p, blk), Set.empty)
+          var acc = edgeBoxes(visitedAll.head._1, visitedAll.head._2)
+          var i = 1
+          while (i < visitedAll.size && acc.nonEmpty) {
+            acc = acc.intersect(edgeBoxes(visitedAll(i)._1, visitedAll(i)._2))
+            i += 1
+          }
+          acc
+        }
+
+      if (hasUnwindPred || visitedNonUnwind.isEmpty) {
+        emptyFlowState.copy(
+          registeredBoxedPtrs = mergedRegBoxes,
+          pendingCards = mergedPending.toMap
+        )
+      } else {
+        val (p0, s0) = visitedNonUnwind.head
+        var fSatb = s0.freshSatbFree
+        var fYoung = s0.freshYoung
+        var lEvacLoads = s0.liveEvacLoads
+        var lEvacConds = s0.liveEvacConds
+        var lMarkLoads = s0.liveMarkingLoads
+        var lMarkConds = s0.liveMarkingConds
+        var lWeakLoads = s0.liveWeakLoads
+        var lWeakConds = s0.liveWeakConds
+
+        val (eIn0, eNot0, eNotM0) = edgeFlagsFromPred(p0, s0, blk)
+        var allInEvac = eIn0
+        var allNotEvac = eNot0
+        var allNotMarking = eNotM0
+
+        // For `satbGuarded`, an edge with `edgeNotMarking == true` acts as Top (all slots safe while markingActive == 0).
+        var hasExplicitSatbSet = !eNotM0
+        var fSatbGuarded = if (eNotM0) Set.empty[(Long, Seq[Long])] else s0.satbGuarded
+
+        var i = 1
+        while (i < visitedNonUnwind.size) {
+          val (pi, si) = visitedNonUnwind(i)
+          fSatb = fSatb.intersect(si.freshSatbFree)
+          fYoung = fYoung.intersect(si.freshYoung)
+          lEvacLoads = lEvacLoads.intersect(si.liveEvacLoads)
+          lEvacConds = lEvacConds.filter { case (k, v) => si.liveEvacConds.get(k).contains(v) }
+          lMarkLoads = lMarkLoads.intersect(si.liveMarkingLoads)
+          lMarkConds = lMarkConds.filter { case (k, v) => si.liveMarkingConds.get(k).contains(v) }
+          lWeakLoads = lWeakLoads.intersect(si.liveWeakLoads)
+          lWeakConds = lWeakConds.filter { case (k, v) => si.liveWeakConds.get(k).contains(v) }
+
+          val (eIn, eNot, eNotM) = edgeFlagsFromPred(pi, si, blk)
+          allInEvac = allInEvac && eIn
+          allNotEvac = allNotEvac && eNot
+          allNotMarking = allNotMarking && eNotM
+
+          if (!eNotM) {
+            if (!hasExplicitSatbSet) {
+              fSatbGuarded = si.satbGuarded
+              hasExplicitSatbSet = true
+            } else {
+              fSatbGuarded = fSatbGuarded.intersect(si.satbGuarded)
+            }
+          }
+          i += 1
+        }
+
+        BlockFlowState(
+          freshSatbFree = fSatb,
+          freshYoung = fYoung,
+          satbGuarded = fSatbGuarded,
+          mustNotMarking = allNotMarking,
+          registeredBoxedPtrs = mergedRegBoxes,
+          liveEvacLoads = lEvacLoads,
+          liveEvacConds = lEvacConds,
+          liveMarkingLoads = lMarkLoads,
+          liveMarkingConds = lMarkConds,
+          liveWeakLoads = lWeakLoads,
+          liveWeakConds = lWeakConds,
+          mustInEvac = allInEvac,
+          mustNotEvac = allNotEvac,
+          pendingCards = mergedPending.toMap
+        )
+      }
+    }
+
+    def runBlockTransfer(blk: Block, inSt: BlockFlowState): BlockFlowState = {
+      val curFreshSatb = mutable.Set.empty[Long] ++= inSt.freshSatbFree
+      val curFreshYoung = mutable.Set.empty[Long] ++= inSt.freshYoung
+      val curSatbGuarded = mutable.Set.empty[(Long, Seq[Long])] ++= inSt.satbGuarded
+      var curMustNotMarking = inSt.mustNotMarking
+      val curRegBoxes = mutable.Set.empty[Long] ++= inSt.registeredBoxedPtrs
+      val curLiveEvacLoads = mutable.Set.empty[Long] ++= inSt.liveEvacLoads
+      val curLiveEvacConds = mutable.Map.empty[Long, Boolean] ++= inSt.liveEvacConds
+      val curLiveMarkLoads = mutable.Set.empty[Long] ++= inSt.liveMarkingLoads
+      val curLiveMarkConds = mutable.Map.empty[Long, Boolean] ++= inSt.liveMarkingConds
+      val curLiveWeakLoads = mutable.Set.empty[Long] ++= inSt.liveWeakLoads
+      val curLiveWeakConds = mutable.Map.empty[Long, Boolean] ++= inSt.liveWeakConds
+      var curMustInEvac = inSt.mustInEvac
+      var curMustNotEvac = inSt.mustNotEvac
+      val curPendingCards = mutable.Map.empty[(Long, Seq[Long]), Boolean] ++= inSt.pendingCards
+
+      def clearAtSafepoint(): Unit = {
+        curFreshSatb.clear()
+        curFreshYoung.clear()
+        curSatbGuarded.clear()
+        curMustNotMarking = false
+        curLiveEvacLoads.clear()
+        curLiveEvacConds.clear()
+        curLiveMarkLoads.clear()
+        curLiveMarkConds.clear()
+        curLiveWeakLoads.clear()
+        curLiveWeakConds.clear()
+        curMustInEvac = false
+        curMustNotEvac = false
+      }
+
+      blk.insts.foreach {
+        case nir.Inst.Let(id, op, _) =>
+          val lid = id.id
+          val cid = canonId(lid)
+          op match {
+            case _: nir.Op.Load =>
+              loadedStateFieldIdx.get(lid).foreach {
+                case idx if idx == GCHelixStateEvacIdx.value                         => curLiveEvacLoads += cid
+                case idx if idx == GCHelixStateMarkingIdx.value                      => curLiveMarkLoads += cid
+                case idx if idx == GCHelixStateWeakProcFlagsIdx.value || idx == -100 =>
+                  curLiveWeakLoads += cid
+                case _ => ()
+              }
+
+            case nir.Op.Bin(nir.Bin.And, nir.Type.Int, nir.Val.Local(l, _), nir.Val.Int(mask))
+                if curLiveWeakLoads.contains(canonId(l.id)) &&
+                  (mask == 0x00ffffff || mask == 0x00ff00ff) =>
+              curLiveWeakLoads += cid
+
+            case nir.Op.Bin(nir.Bin.Or, nir.Type.Byte, nir.Val.Local(l, _), nir.Val.Local(r, _)) =>
+              val cl = canonId(l.id)
+              val cr = canonId(r.id)
+              val lLive = curLiveEvacLoads.contains(cl) || curLiveMarkLoads.contains(cl) || curLiveWeakLoads.contains(cl)
+              val rLive = curLiveEvacLoads.contains(cr) || curLiveMarkLoads.contains(cr) || curLiveWeakLoads.contains(cr)
+              if (lLive && rLive && loadedStateFieldIdx.get(lid).contains(-102)) {
+                curLiveWeakLoads += cid
+              }
+
+            case nir.Op.Comp(comp @ (nir.Comp.Ine | nir.Comp.Ieq), _, lhs, rhs) =>
+              val isZeroRhs = rhs match {
+                case nir.Val.Byte(0) | nir.Val.Int(0) => true
+                case _                                => false
+              }
+              val isZeroLhs = lhs match {
+                case nir.Val.Byte(0) | nir.Val.Int(0) => true
+                case _                                => false
+              }
+              val stateValOpt =
+                if (isZeroRhs) canonValId(lhs)
+                else if (isZeroLhs) canonValId(rhs)
+                else None
+              val isIne = comp == nir.Comp.Ine
+              stateValOpt.foreach { scid =>
+                if (curLiveEvacLoads.contains(scid)) {
+                  curLiveEvacConds(cid) = isIne
+                } else if (curLiveMarkLoads.contains(scid)) {
+                  curLiveMarkConds(cid) = isIne
+                } else if (curLiveWeakLoads.contains(scid)) {
+                  curLiveWeakConds(cid) = isIne
+                }
+              }
+
+            case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
+              val extOpt = externName(callee)
+              if (extOpt.contains(CardFastExternName) && args.nonEmpty) {
+                curPendingCards.remove(slotIdentityKey(args.head))
+              } else if (extOpt.exists(SatbBarrierExterns.contains) && args.nonEmpty) {
+                curSatbGuarded += slotIdentityKey(args.head)
+              } else if (extOpt.contains(RegisterRawPtrOwnerExternName) && args.nonEmpty) {
+                canonValId(args.head).foreach(curRegBoxes += _)
+              } else if (extOpt.exists(RawAtomicStoreOrExchangeExterns.contains) && args.size >= 2) {
+                val slotPtr = args(0)
+                val storeVal = args(1)
+                if (!isStackVal(slotPtr) && !isModuleSlotVal(slotPtr)) {
+                  val sKey = slotIdentityKey(slotPtr)
+                  val baseOpt = baseObjIdOfSlot(slotPtr)
+                  val isFreshSatb = baseOpt.exists(curFreshSatb.contains)
+                  val isFreshYoung = baseOpt.exists(curFreshYoung.contains)
+                  val wasEverFreshYoung = baseOpt.exists(everFreshYoungAllocated.contains)
+                  if (!isFreshSatb && !curMustNotMarking) {
+                    curSatbGuarded.remove(sKey)
+                  }
+                  if (!isFreshYoung && !isHelixConstantNonHeap(storeVal)) {
+                    curPendingCards(sKey) = curPendingCards.getOrElse(sKey, false) || wasEverFreshYoung
+                  }
+                }
+              } else {
+                val (allocSatb, allocYoung) = loweredAllocFreshness(callee, args)
+                if (allocSatb) {
+                  clearAtSafepoint()
+                  curFreshSatb += cid
+                  if (allocYoung) curFreshYoung += cid
+                } else if (!isLoweredCallSafepointFree(callee)) {
+                  clearAtSafepoint()
+                }
+              }
+
+            case _: nir.Op.Call =>
+              clearAtSafepoint()
+
+            case nir.Op.Store(storeTy, slotPtr, storeVal, memOrder, access) =>
+              if (!isStackVal(slotPtr) && !isModuleSlotVal(slotPtr)) {
+                isCardTableByteStore(storeTy, slotPtr, storeVal, memOrder) match {
+                  case Some(markedSlotKey) =>
+                    curPendingCards.remove(markedSlotKey)
+                  case None =>
+                    val (isTracked, isPtrtointStore) =
+                      isGcTrackedHeapRefStore(storeTy, slotPtr, storeVal, access)
+                    if (isTracked) {
+                      val sKey = slotIdentityKey(slotPtr)
+                      val baseOpt = baseObjIdOfSlot(slotPtr)
+                      val isFreshSatb = baseOpt.exists(curFreshSatb.contains)
+                      val isFreshYoung = baseOpt.exists(curFreshYoung.contains)
+                      val wasEverFreshYoung = baseOpt.exists(everFreshYoungAllocated.contains)
+                      if (!isFreshSatb && !curMustNotMarking) {
+                        curSatbGuarded.remove(sKey)
+                      }
+                      if (!isFreshYoung &&
+                          !isNonHeapOrImmortalStoredVal(storeTy, storeVal, isPtrtointStore)) {
+                        curPendingCards(sKey) = curPendingCards.getOrElse(sKey, false) || wasEverFreshYoung
+                      }
+                    }
+                }
+              }
+
+            case _ => ()
+          }
+        case _ => ()
+      }
+
+      BlockFlowState(
+        freshSatbFree = curFreshSatb.toSet,
+        freshYoung = curFreshYoung.toSet,
+        satbGuarded = curSatbGuarded.toSet,
+        mustNotMarking = curMustNotMarking,
+        registeredBoxedPtrs = curRegBoxes.toSet,
+        liveEvacLoads = curLiveEvacLoads.toSet,
+        liveEvacConds = curLiveEvacConds.toMap,
+        liveMarkingLoads = curLiveMarkLoads.toSet,
+        liveMarkingConds = curLiveMarkConds.toMap,
+        liveWeakLoads = curLiveWeakLoads.toSet,
+        liveWeakConds = curLiveWeakConds.toMap,
+        mustInEvac = curMustInEvac,
+        mustNotEvac = curMustNotEvac,
+        pendingCards = curPendingCards.toMap
+      )
+    }
+
+    val worklist = mutable.Queue.empty[Block]
+    val inWorklist = mutable.Set.empty[Block]
+    reachableBlocks.foreach { b =>
+      worklist.enqueue(b)
+      inWorklist += b
+    }
+    while (worklist.nonEmpty) {
+      val blk = worklist.dequeue()
+      inWorklist -= blk
+      val newIn = computeBlockInFlow(blk)
+      inFlowMap(blk) = newIn
+      val newOut = runBlockTransfer(blk, newIn)
+      if (!outFlowMap.get(blk).contains(newOut)) {
+        outFlowMap(blk) = newOut
+        blk.outEdges.foreach { e =>
+          if (inWorklist.add(e.to)) {
+            worklist.enqueue(e.to)
+          }
+        }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // V2: Closed LVB Resolution & Strict `rawTainted` Escape-Freedom Check
+    // -------------------------------------------------------------------------
+    val validLvbInputIds = mutable.Set.empty[Long]
+    val lvbResolvedOutputs = mutable.Set.empty[Long]
+
+    // Step 1: Validate every LVB call site against converged `inFlowMap` Must-dominance
+    reachableBlocks.foreach { blk =>
+      var mustInEvacHere = inFlowMap.getOrElse(blk, emptyFlowState).mustInEvac
+      blk.insts.foreach {
+        case nir.Inst.Let(id, op, _) =>
+          op match {
+            case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
+              val extOpt = externName(callee)
+              extOpt match {
+                case Some(ext) if LoadBarrierExterns.contains(ext) && args.nonEmpty =>
+                  val isFast = FastLoadBarrierExterns.contains(ext)
+                  if (!isFast && !mustInEvacHere) {
+                    fail(
+                      defnName,
+                      "V2",
+                      s"Slow-path LVB call $ext at %${id.id} is not Must-dominated by a safepoint-free evacActive != 0 check"
+                    )
+                  }
+                  canonValId(args.head).foreach(validLvbInputIds += _)
+                  lvbResolvedOutputs += canonId(id.id)
+                case Some(ext) if WeakRefBarrierExterns.contains(ext) || HelixResolvedAtomicRefLoadExterns.contains(ext) =>
+                  lvbResolvedOutputs += canonId(id.id)
+                case _ =>
+                  val (allocSatb, _) = loweredAllocFreshness(callee, args)
+                  if (allocSatb || !isLoweredCallSafepointFree(callee)) {
+                    mustInEvacHere = false
+                  }
+              }
+            case _: nir.Op.Call =>
+              mustInEvacHere = false
+            case _ => ()
+          }
+        case _ => ()
+      }
+    }
+
+    // Step 2: Closed universal `.forall` `doneL` block-parameter LVB merge propagation
+    def edgeCertifiesLvbSkip(fromBlk: Block, toBlk: Block, arg: nir.Val): Boolean = {
+      if (isHelixConstantNonHeap(arg)) return true
+      val fromOut = outFlowMap.getOrElse(fromBlk, emptyFlowState)
+      val (_, eNotEvac, _) = edgeFlagsFromPred(fromBlk, fromOut, toBlk)
+      if (eNotEvac) return true
+      canonValId(arg).exists { cid =>
+        lvbResolvedOutputs.contains(cid) ||
+        edgeOutOfHeapPtrCanonIds.getOrElse((fromBlk, toBlk), Set.empty).contains(cid) ||
+        edgeNotInCsetPtrCanonIds.getOrElse((fromBlk, toBlk), Set.empty).contains(cid)
+      }
+    }
+
+    var lvbChanged = true
+    while (lvbChanged) {
+      lvbChanged = false
+      reachableBlocks.foreach { blk =>
+        if (blk.params.nonEmpty && blk.inEdges.nonEmpty) {
+          var pIdx = 0
+          while (pIdx < blk.params.size) {
+            val pid = canonId(blk.params(pIdx).id.id)
+            if (!lvbResolvedOutputs.contains(pid)) {
+              var hasLvbEdge = false
+              val allCertified = blk.inEdges.forall { e =>
+                e.next match {
+                  case nir.Next.Label(_, args) if pIdx < args.size =>
+                    val arg = args(pIdx)
+                    if (canonValId(arg).exists(lvbResolvedOutputs.contains)) {
+                      hasLvbEdge = true
+                      true
+                    } else {
+                      edgeCertifiesLvbSkip(e.from, blk, arg)
+                    }
+                  case _ => false
+                }
+              }
+              if (hasLvbEdge && allCertified && lvbResolvedOutputs.add(pid)) {
+                lvbChanged = true
+              }
+            }
+            pIdx += 1
+          }
+        }
+        blk.insts.foreach {
+          case nir.Inst.Let(id, nir.Op.Copy(v), _) =>
+            val cid = canonId(id.id)
+            if (canonValId(v).exists(lvbResolvedOutputs.contains) &&
+                lvbResolvedOutputs.add(cid)) {
+              lvbChanged = true
+            }
+          case nir.Inst.Let(id, nir.Op.Conv(nir.Conv.Bitcast | nir.Conv.Inttoptr, _, v), _) =>
+            val cid = canonId(id.id)
+            if (canonValId(v).exists(lvbResolvedOutputs.contains) &&
+                lvbResolvedOutputs.add(cid)) {
+              lvbChanged = true
+            }
+          case _ => ()
+        }
+      }
+    }
+
+    // Detect wide null-check-only loads (`loadId` is ONLY compared against `Val.Null`)
+    val nonNullCompUses = mutable.Set.empty[Long]
+    val nullCompUses = mutable.Set.empty[Long]
+    val nullUseScanner = new nir.Traverse {
+      override def onOp(op: nir.Op): Unit = op match {
+        case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Local(id, _), nir.Val.Null) =>
+          nullCompUses += canonId(id.id)
+        case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Null, nir.Val.Local(id, _)) =>
+          nullCompUses += canonId(id.id)
+        case _ =>
+          super.onOp(op)
+      }
+      override def onVal(v: nir.Val): Unit = v match {
+        case nir.Val.Local(id, _) =>
+          nonNullCompUses += canonId(id.id)
+        case _ => super.onVal(v)
+      }
+      override def onInst(inst: nir.Inst): Unit = inst match {
+        case _: nir.Inst.Label           => ()
+        case nir.Inst.Let(_, op, unwind) => onOp(op); onNext(unwind)
+        case other                       => super.onInst(other)
+      }
+    }
+    reachableBlocks.foreach(_.insts.foreach(nullUseScanner.onInst))
+    def isNullCheckOnlyLowered(id: Long): Boolean = {
+      val cid = canonId(id)
+      nullCompUses.contains(cid) && !nonNullCompUses.contains(cid)
+    }
+
+    // Step 3: Seed `rawTainted` from every non-elidable heap reference load, compressed
+    // decode, raw `Inttoptr -> RefKind`, and surviving `HelixAtomic{Ref,}{Load,Exchange}Names`.
+    val rawTainted = mutable.Set.empty[Long]
+    val rawSourceDesc = mutable.LongMap.empty[String]
+
+    reachableBlocks.foreach { blk =>
+      var mustNotEvacHere = inFlowMap.getOrElse(blk, emptyFlowState).mustNotEvac
+      blk.insts.foreach {
+        case nir.Inst.Let(id, op, _) =>
+          val lid = id.id
+          val cid = canonId(lid)
+          op match {
+            case nir.Op.Load(ty, ptr, _, _) if !mustNotEvacHere && !isStackVal(ptr) && !isModuleSlotVal(ptr) =>
+              if (isHelixReferenceType(ty) &&
+                  !progAnalysis.isImmortalOrOffHeapType(ty) &&
+                  !isNullCheckOnlyLowered(lid)) {
+                rawTainted += cid
+                rawSourceDesc(cid) = s"wide heap reference load %$lid (${ty.show})"
+              } else if (meta.usesCompressedRefs && ty == nir.Type.Int) {
+                val decodedNodes = directDecodedFromEnc.collect {
+                  case (decId, encId) if encId == lid => canonId(decId)
+                }.toSet
+                if (decodedNodes.nonEmpty) {
+                  val targetTyOpt = decodedTargetTypes.get(lid)
+                  val slotInfoOpt = canonValId(ptr).flatMap(elemBaseAndField.get)
+                  val slotFieldTyOpt = slotInfoOpt.flatMap(_._2).map(_.ty)
+                  val slotArrayElemTyOpt = slotInfoOpt.map(_._1.ty).collect {
+                    case nir.Type.Array(et, _) => et
+                  }
+                  val isImmortalTarget =
+                    targetTyOpt.exists(progAnalysis.isImmortalOrOffHeapType) ||
+                      slotFieldTyOpt.exists(progAnalysis.isImmortalOrOffHeapType) ||
+                      slotArrayElemTyOpt.exists(progAnalysis.isImmortalOrOffHeapType)
+                  if (!isImmortalTarget) {
+                    decodedNodes.foreach { dCid =>
+                      if (!lvbResolvedOutputs.contains(dCid)) {
+                        rawTainted += dCid
+                        rawSourceDesc(dCid) = s"compressed heap reference load %$lid (decoded %$dCid)"
+                      }
+                    }
+                  }
+                }
+              }
+
+            case nir.Op.Conv(nir.Conv.Inttoptr, toty, src)
+                if !mustNotEvacHere &&
+                  isHelixReferenceType(toty) &&
+                  !isHelixConstantNonHeap(src) &&
+                  !progAnalysis.isImmortalOrOffHeapType(toty) =>
+              if (!lvbResolvedOutputs.contains(cid)) {
+                rawTainted += cid
+                rawSourceDesc(cid) = s"raw Inttoptr conversion %$lid to ${toty.show}"
+              }
+
+            case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
+              if (externName(callee).exists(RawAtomicLoadOrExchangeExterns.contains)) {
+                if (!mustNotEvacHere) {
+                  rawTainted += cid
+                  rawSourceDesc(cid) = s"atomic pointer load/exchange ${callee.show} at %$lid"
+                }
+              } else {
+                val (allocSatb, _) = loweredAllocFreshness(callee, args)
+                if (allocSatb || !isLoweredCallSafepointFree(callee)) {
+                  mustNotEvacHere = false
+                }
+              }
+
+            case _: nir.Op.Call =>
+              mustNotEvacHere = false
+
+            case _ => ()
+          }
+        case _ => ()
+      }
+    }
+
+    // Propagate `rawTainted` forwards across Copy/Bitcast/Ptrtoint/Inttoptr and
+    // any block parameter NOT certified in `lvbResolvedOutputs`!
+    var taintChanged = true
+    while (taintChanged) {
+      taintChanged = false
+      reachableBlocks.foreach { blk =>
+        if (blk.params.nonEmpty && blk.inEdges.nonEmpty) {
+          var pIdx = 0
+          while (pIdx < blk.params.size) {
+            val pid = canonId(blk.params(pIdx).id.id)
+            if (!lvbResolvedOutputs.contains(pid) && !rawTainted.contains(pid)) {
+              val hasTaintedIn = blk.inEdges.exists { e =>
+                e.next match {
+                  case nir.Next.Label(_, args) if pIdx < args.size =>
+                    val arg = args(pIdx)
+                    canonValId(arg).exists(rawTainted.contains) &&
+                      !edgeCertifiesLvbSkip(e.from, blk, arg)
+                  case _ => false
+                }
+              }
+              if (hasTaintedIn && rawTainted.add(pid)) {
+                taintChanged = true
+              }
+            }
+            pIdx += 1
+          }
+        }
+        blk.insts.foreach {
+          case nir.Inst.Let(id, op, _) =>
+            val lid = id.id
+            val cid = canonId(lid)
+            if (!lvbResolvedOutputs.contains(cid) && !inHeapFilterOnlyPtrtointIds.contains(cid)) {
+              op match {
+                case nir.Op.Copy(v) if canonValId(v).exists(rawTainted.contains) =>
+                  if (rawTainted.add(cid)) taintChanged = true
+                case nir.Op.Conv(nir.Conv.Bitcast | nir.Conv.Inttoptr | nir.Conv.Ptrtoint, _, v) if canonValId(v).exists(rawTainted.contains) =>
+                  if (rawTainted.add(cid)) taintChanged = true
+                case _ => ()
+              }
+            }
+          case _ => ()
+        }
+      }
+    }
+
+    // Back-propagate valid LVB reachability across intermediate decode/cast chains
+    // (`validLvbInputIds`) so every `rawSourceDesc` must also reach an LVB call.
+    var lvbInProp = true
+    while (lvbInProp) {
+      lvbInProp = false
+      reachableBlocks.foreach { blk =>
+        if (blk.params.nonEmpty && blk.inEdges.nonEmpty) {
+          var pIdx = 0
+          while (pIdx < blk.params.size) {
+            val pid = canonId(blk.params(pIdx).id.id)
+            if (validLvbInputIds.contains(pid)) {
+              blk.inEdges.foreach { e =>
+                e.next match {
+                  case nir.Next.Label(_, args) if pIdx < args.size =>
+                    canonValId(args(pIdx)).foreach { aid =>
+                      if (validLvbInputIds.add(aid)) lvbInProp = true
+                    }
+                  case _ => ()
+                }
+              }
+            }
+            pIdx += 1
+          }
+        }
+        blk.insts.foreach {
+          case nir.Inst.Let(id, op, _) if validLvbInputIds.contains(canonId(id.id)) =>
+            op match {
+              case nir.Op.Copy(v) =>
+                canonValId(v).foreach(aid => if (validLvbInputIds.add(aid)) lvbInProp = true)
+              case nir.Op.Conv(nir.Conv.Bitcast | nir.Conv.Inttoptr | nir.Conv.Ptrtoint, _, v) =>
+                canonValId(v).foreach(aid => if (validLvbInputIds.add(aid)) lvbInProp = true)
+              case _ => ()
+            }
+          case _ => ()
+        }
+      }
+    }
+
+    rawSourceDesc.foreach {
+      case (srcCid, desc) =>
+        if (!validLvbInputIds.contains(srcCid)) {
+          fail(defnName, "V2", s"${desc.capitalize} is missing Loaded Value Barrier")
+        }
+    }
+
+    // Step 4: Reject ANY non-LVB use-site escape of a `rawTainted` value!
+    def checkNoRawTaintedVal(v: nir.Val, contextDesc: String): Unit =
+      canonValId(v).foreach { cid =>
+        if (rawTainted.contains(cid)) {
+          fail(
+            defnName,
+            "V2",
+            s"Pre-LVB raw heap reference %$cid escapes directly via $contextDesc instead of LVB-resolved output"
+          )
+        }
+      }
+
+    def checkNextNoUnresolvedTaint(fromBlk: Block, next: nir.Next): Unit = next match {
+      case nir.Next.None               => ()
+      case nir.Next.Unwind(exc, inner) =>
+        checkNoRawTaintedVal(exc, "unwind value")
+        checkNextNoUnresolvedTaint(fromBlk, inner)
+      case nir.Next.Case(v, inner) =>
+        checkNoRawTaintedVal(v, "switch case")
+        checkNextNoUnresolvedTaint(fromBlk, inner)
+      case nir.Next.Label(target, args) =>
+        // Passing a `rawTainted` arg into `target` is safe ONLY because `target`'s
+        // corresponding block parameter either (a) satisfied closed `.forall`
+        // `lvbResolvedOutputs` (which verified EVERY incoming edge including this one!)
+        // or (b) inherited `rawTainted` itself (so any downstream use in `target` is checked!).
+        loweredCfg.blockOption(target) match {
+          case Some(tBlk) if args.size <= tBlk.params.size => ()
+          case _                                           =>
+            args.foreach(a => checkNoRawTaintedVal(a, s"jump to ${target.show}"))
+        }
+    }
+
+    reachableBlocks.foreach { blk =>
+      blk.insts.foreach {
+        case nir.Inst.Let(id, op, unwind) =>
+          checkNextNoUnresolvedTaint(blk, unwind)
+          op match {
+            case nir.Op.Copy(_) =>
+              () // Taint already propagated to `id`
+            case nir.Op.Conv(nir.Conv.Bitcast | nir.Conv.Inttoptr | nir.Conv.Ptrtoint, _, _) =>
+              () // Taint already propagated to `id` (or whitelisted in `inHeapFilterOnlyPtrtointIds`)
+            case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, lhs, nir.Val.Null) =>
+              val _ = lhs // Null comparison on rawPtr before LVB is safe
+            case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Null, rhs) =>
+              val _ = rhs
+            case nir.Op.Bin(nir.Bin.Isub, _, lhs, hb)
+                if canonValId(hb).exists(heapBaseValIds.contains) &&
+                  canonValId(lhs).exists(inHeapFilterOnlyPtrtointIds.contains) =>
+              () // Inline `inHeap` range check subtraction
+            case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
+              val extOpt = externName(callee)
+              if (extOpt.exists(PinRefRegExterns.contains) && args.size == 1) {
+                () // Aliased register pin
+              } else if (extOpt.exists(LoadBarrierExterns.contains) && args.nonEmpty) {
+                // `args(0)` is the LVB input being resolved; remaining args (`slotPtr`) MUST NOT be rawTainted!
+                args.tail.foreach(a => checkNoRawTaintedVal(a, s"LVB slot argument in ${op.show}"))
+              } else {
+                args.foreach(a => checkNoRawTaintedVal(a, s"call argument in ${op.show}"))
+              }
+            case otherOp =>
+              val opChecker = new nir.Traverse {
+                override def onVal(v: nir.Val): Unit = {
+                  checkNoRawTaintedVal(v, otherOp.show)
+                  super.onVal(v)
+                }
+              }
+              opChecker.onOp(otherOp)
+          }
+
+        case nir.Inst.Ret(v) =>
+          checkNoRawTaintedVal(v, "method return")
+
+        case nir.Inst.Throw(v, unwind) =>
+          checkNoRawTaintedVal(v, "throw")
+          checkNextNoUnresolvedTaint(blk, unwind)
+
+        case nir.Inst.Jump(next) =>
+          checkNextNoUnresolvedTaint(blk, next)
+
+        case nir.Inst.If(cond, t, f) =>
+          checkNoRawTaintedVal(cond, "branch condition")
+          checkNextNoUnresolvedTaint(blk, t)
+          checkNextNoUnresolvedTaint(blk, f)
+
+        case nir.Inst.Switch(v, d, cs) =>
+          checkNoRawTaintedVal(v, "switch selector")
+          checkNextNoUnresolvedTaint(blk, d)
+          cs.foreach(c => checkNextNoUnresolvedTaint(blk, c))
+
+        case _ => ()
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // V2-B: Worklist Fixed-Point Raw-to-Ref (`origInsts`) Verification
+    // -------------------------------------------------------------------------
+    val origCfg = Graph(origInsts)
+    val loweredDefinedIds = mutable.Set.empty[Long]
+    reachableBlocks.foreach { blk =>
+      blk.params.foreach(p => loweredDefinedIds += p.id.id)
+      blk.insts.foreach {
+        case nir.Inst.Let(id, _, _) => loweredDefinedIds += id.id
+        case _                      => ()
+      }
+    }
+    if (origCfg.all.nonEmpty) {
+      val origStackIds = mutable.Set.empty[Long]
+      meta.stackAllocatedLambdas.get(defnName).foreach { lm =>
+        if (lm.isAllocated) {
+          origInsts.foreach {
+            case nir.Inst.Let(id, _: nir.Op.Lambda, _) if lm.getOrNull(id) != null =>
+              origStackIds += id.id
+            case _ => ()
+          }
+        }
+      }
+      var origStackChanged = true
+      while (origStackChanged) {
+        origStackChanged = false
+        origCfg.all.foreach { blk =>
+          blk.insts.foreach {
+            case nir.Inst.Let(id, op, _) =>
+              val isSt = op match {
+                case _: nir.Op.Stackalloc                                  => true
+                case nir.Op.Copy(nir.Val.Local(s, _))                      => origStackIds.contains(s.id)
+                case nir.Op.Conv(nir.Conv.Bitcast, _, nir.Val.Local(s, _)) => origStackIds.contains(s.id)
+                case nir.Op.As(_, nir.Val.Local(s, _))                     => origStackIds.contains(s.id)
+                case nir.Op.Field(nir.Val.Local(s, _), _)                  => origStackIds.contains(s.id)
+                case nir.Op.Elem(_, nir.Val.Local(s, _), _)                => origStackIds.contains(s.id)
+                case _                                                     => false
+              }
+              if (isSt && origStackIds.add(id.id)) origStackChanged = true
+            case _ => ()
+          }
+        }
+      }
+
+      // Compute `origLiveIds` backwards from non-eliminable roots so copy-folded
+      // `Bitcast(Ptr -> RefKind)` conversions cannot bypass V2-B via DCE folding.
+      val origLiveIds = mutable.Set.empty[Long]
+      val origDefMap = mutable.LongMap.empty[nir.Op]
+      origCfg.all.foreach { blk =>
+        var deadAfterNothing = false
+        blk.insts.foreach {
+          case nir.Inst.Let(id, op, unwind) if !deadAfterNothing =>
+            origDefMap(id.id) = op
+            val isSideEffectRoot = (unwind != nir.Next.None) || (op match {
+              case _: nir.Op.Fieldstore | _: nir.Op.Arraystore | _: nir.Op.Store | _: nir.Op.Varstore | _: nir.Op.Call =>
+                true
+              case nir.Op.Method(v, _) if v.ty == nir.Type.Null =>
+                deadAfterNothing = true
+                true
+              case _ =>
+                false
+            })
+            if (isSideEffectRoot) {
+              val tv = new nir.Traverse {
+                override def onVal(v: nir.Val): Unit = v match {
+                  case nir.Val.Local(lid, _) => origLiveIds += lid.id
+                  case _                     => super.onVal(v)
+                }
+              }
+              tv.onOp(op)
+              tv.onNext(unwind)
+            }
+            if (op.resty == nir.Type.Nothing) deadAfterNothing = true
+          case cf: nir.Inst.Cf if !deadAfterNothing =>
+            val tv = new nir.Traverse {
+              override def onVal(v: nir.Val): Unit = v match {
+                case nir.Val.Local(lid, _) => origLiveIds += lid.id
+                case _                     => super.onVal(v)
+              }
+            }
+            tv.onInst(cf)
+          case _ => ()
+        }
+      }
+      var liveProp = true
+      while (liveProp) {
+        liveProp = false
+        origCfg.all.foreach { blk =>
+          if (blk.params.nonEmpty && blk.inEdges.nonEmpty) {
+            var pIdx = 0
+            while (pIdx < blk.params.size) {
+              if (origLiveIds.contains(blk.params(pIdx).id.id)) {
+                blk.inEdges.foreach { e =>
+                  e.next match {
+                    case nir.Next.Label(_, args) if pIdx < args.size =>
+                      args(pIdx) match {
+                        case nir.Val.Local(aid, _) if origLiveIds.add(aid.id) => liveProp = true
+                        case _                                                => ()
+                      }
+                    case _ => ()
+                  }
+                }
+              }
+              pIdx += 1
+            }
+          }
+          blk.insts.foreach {
+            case nir.Inst.Let(id, op, _) if origLiveIds.contains(id.id) =>
+              val tv = new nir.Traverse {
+                override def onVal(v: nir.Val): Unit = v match {
+                  case nir.Val.Local(lid, _) =>
+                    if (origLiveIds.add(lid.id)) liveProp = true
+                  case _ => super.onVal(v)
+                }
+              }
+              tv.onOp(op)
+            case _ => ()
+          }
+        }
+      }
+
+      val origLabelPos = mutable.LongMap.empty[Int]
+      var opos = 0
+      origInsts.foreach {
+        case nir.Inst.Label(id, _) =>
+          origLabelPos(id.id) = opos
+          opos += 1
+        case _ => ()
+      }
+      val hasYieldPoints = Lower.shouldGenerateGCYieldPoints(defn)
+
+      // Monotone Greatest-Fixed-Point worklist for `origInSafePtrs` / `origOutSafePtrs`
+      val origInSafePtrs = mutable.Map.empty[Block, Set[Long]]
+      val origOutSafePtrs = mutable.Map.empty[Block, Set[Long]]
+
+      def computeOrigInSafe(blk: Block): Set[Long] = {
+        if (blk.isEntry || blk.inEdges.isEmpty) return Set.empty
+        var hasUnwind = false
+        val visited = mutable.ArrayBuffer.empty[Set[Long]]
+        blk.inEdges.foreach { e =>
+          if (e.next.isInstanceOf[nir.Next.Unwind]) hasUnwind = true
+          else origOutSafePtrs.get(e.from).foreach(visited += _)
+        }
+        if (hasUnwind || visited.isEmpty) Set.empty
+        else {
+          var acc = visited.head
+          var i = 1
+          while (i < visited.size && acc.nonEmpty) {
+            acc = acc.intersect(visited(i))
+            i += 1
+          }
+          acc
+        }
+      }
+
+      def transferOrigSafe(blk: Block, inSafe: Set[Long]): Set[Long] = {
+        val safePtrs = mutable.Set.empty[Long] ++= inSafe
+        var deadAfterNothing = false
+        val bPos = origLabelPos.getOrElse(blk.id.id, -1)
+        blk.insts.foreach {
+          case nir.Inst.Let(id, op, _) if !deadAfterNothing =>
+            op match {
+              case nir.Op.Conv(nir.Conv.Bitcast, nir.Type.Ptr, v) if isHelixReferenceType(v.ty) =>
+                safePtrs += id.id
+              case nir.Op.Copy(nir.Val.Local(s, _)) =>
+                if (safePtrs.contains(s.id)) safePtrs += id.id
+              case _: nir.Op.Classalloc | _: nir.Op.Arrayalloc =>
+                safePtrs.clear()
+              case nir.Op.Call(callTy, nir.Val.Global(callee, _), args) =>
+                val (allocSatb, _) = HelixLoweringAnalysis.allocCallFreshness(callee, args)
+                if (allocSatb || progAnalysis.freshSatbFreeReturnMethods.contains(callee) || !progAnalysis.isSafepointFreeCallee(callee)) {
+                  safePtrs.clear()
+                }
+                if (callTy.ret == nir.Type.Ptr) {
+                  val isResolvedRet =
+                    allocSatb ||
+                      progAnalysis.freshSatbFreeReturnMethods.contains(callee) ||
+                      (callee match {
+                        case nir.Global.Member(_, sig) => sig == Lower.ObjectRttiName.sig
+                        case _                         => false
+                      }) ||
+                      externName(callee).exists { nm =>
+                        nm == "scalanative_GC_helix_alloc_immortal" ||
+                        nm == GCHelixWeakRefGetName ||
+                        RawAtomicLoadOrExchangeExterns.contains(nm) ||
+                        HelixResolvedAtomicRefLoadExterns.contains(nm)
+                      }
+                  if (isResolvedRet) safePtrs += id.id
+                }
+              case _: nir.Op.Call =>
+                safePtrs.clear()
+              case isOrAs @ (_: nir.Op.Is | _: nir.Op.As) =>
+                if (!HelixLoweringAnalysis.isSafepointFreeIsOrAs(isOrAs)) {
+                  safePtrs.clear()
+                }
+              case nir.Op.Module(mName) =>
+                val isConstMod = meta.analysis.infos.get(mName).exists {
+                  case c: Class => c.isConstantModule
+                  case _        => false
+                }
+                if (!isConstMod) safePtrs.clear()
+              case _: nir.Op.Lambda =>
+                if (!origStackIds.contains(id.id)) safePtrs.clear()
+              case nir.Op.Method(v, _) if v.ty == nir.Type.Null =>
+                deadAfterNothing = true
+                safePtrs.clear()
+              case _ => ()
+            }
+            if (op.resty == nir.Type.Nothing) {
+              deadAfterNothing = true
+              safePtrs.clear()
+            }
+          case nir.Inst.Jump(nir.Next.Label(target, _)) if !deadAfterNothing =>
+            if (hasYieldPoints && origLabelPos.getOrElse(target.id, -1) <= bPos) {
+              safePtrs.clear()
+            }
+          case _ => ()
+        }
+        safePtrs.toSet
+      }
+
+      val origWl = mutable.Queue.empty[Block]
+      val inOrigWl = mutable.Set.empty[Block]
+      origCfg.all.foreach { b =>
+        origWl.enqueue(b)
+        inOrigWl += b
+      }
+      while (origWl.nonEmpty) {
+        val blk = origWl.dequeue()
+        inOrigWl -= blk
+        val nIn = computeOrigInSafe(blk)
+        origInSafePtrs(blk) = nIn
+        val nOut = transferOrigSafe(blk, nIn)
+        if (!origOutSafePtrs.get(blk).contains(nOut)) {
+          origOutSafePtrs(blk) = nOut
+          blk.outEdges.foreach { e =>
+            if (inOrigWl.add(e.to)) origWl.enqueue(e.to)
+          }
+        }
+      }
+
+      // Post-convergence V2-B check over `origCfg`
+      origCfg.all.foreach { blk =>
+        val safePtrs = mutable.Set.empty[Long] ++= origInSafePtrs.getOrElse(blk, Set.empty)
+        var deadAfterNothing = false
+        blk.insts.foreach {
+          case nir.Inst.Let(id, op, _) if !deadAfterNothing =>
+            op match {
+              case nir.Op.Conv(
+                    conv @ (nir.Conv.Bitcast | nir.Conv.Inttoptr),
+                    toty,
+                    origVal
+                  ) if isHelixReferenceType(toty) && !isHelixReferenceType(origVal.ty) =>
+                val elidable =
+                  isHelixConstantNonHeap(origVal) ||
+                    progAnalysis.isImmortalOrOffHeapType(toty) ||
+                    (origVal match {
+                      case nir.Val.Local(s, _) =>
+                        origStackIds.contains(s.id) ||
+                          (conv == nir.Conv.Bitcast && safePtrs.contains(s.id))
+                      case _ => false
+                    })
+                if (!elidable) {
+                  if (loweredDefinedIds.contains(id.id)) {
+                    // Strict V2-B: `id` itself MUST be bound to an LVB-resolved output!
+                    if (!lvbResolvedOutputs.contains(canonId(id.id))) {
+                      fail(
+                        defnName,
+                        "V2",
+                        s"Raw-to-reference conversion %${id.id} (${op.show}) is not bound to an LVB-resolved output"
+                      )
+                    }
+                  } else if (origLiveIds.contains(id.id)) {
+                    // `Let(id, Op.Copy(resolved))` was copy-folded by DCE: `origVal`
+                    // must have entered a valid LVB call!
+                    val enteredLvb = origVal match {
+                      case nir.Val.Local(s, _) if loweredDefinedIds.contains(s.id) =>
+                        validLvbInputIds.contains(canonId(s.id))
+                      case _ =>
+                        false
+                    }
+                    if (!enteredLvb) {
+                      fail(
+                        defnName,
+                        "V2",
+                        s"Copy-folded raw-to-reference conversion %${id.id} (${op.show}) is missing Loaded Value Barrier"
+                      )
+                    }
+                  }
+                }
+
+              case nir.Op.Conv(nir.Conv.Bitcast, nir.Type.Ptr, v) if isHelixReferenceType(v.ty) =>
+                safePtrs += id.id
+              case nir.Op.Copy(nir.Val.Local(s, _)) =>
+                if (safePtrs.contains(s.id)) safePtrs += id.id
+              case _: nir.Op.Classalloc | _: nir.Op.Arrayalloc =>
+                safePtrs.clear()
+              case nir.Op.Call(callTy, nir.Val.Global(callee, _), args) =>
+                val (allocSatb, _) = HelixLoweringAnalysis.allocCallFreshness(callee, args)
+                if (allocSatb || progAnalysis.freshSatbFreeReturnMethods.contains(callee) || !progAnalysis.isSafepointFreeCallee(callee)) {
+                  safePtrs.clear()
+                }
+                if (callTy.ret == nir.Type.Ptr) {
+                  val isResolvedRet =
+                    allocSatb ||
+                      progAnalysis.freshSatbFreeReturnMethods.contains(callee) ||
+                      (callee match {
+                        case nir.Global.Member(_, sig) => sig == Lower.ObjectRttiName.sig
+                        case _                         => false
+                      }) ||
+                      externName(callee).exists { nm =>
+                        nm == "scalanative_GC_helix_alloc_immortal" ||
+                        nm == GCHelixWeakRefGetName ||
+                        RawAtomicLoadOrExchangeExterns.contains(nm) ||
+                        HelixResolvedAtomicRefLoadExterns.contains(nm)
+                      }
+                  if (isResolvedRet) safePtrs += id.id
+                }
+              case _: nir.Op.Call =>
+                safePtrs.clear()
+              case isOrAs @ (_: nir.Op.Is | _: nir.Op.As) =>
+                if (!HelixLoweringAnalysis.isSafepointFreeIsOrAs(isOrAs)) {
+                  safePtrs.clear()
+                }
+              case nir.Op.Module(mName) =>
+                val isConstMod = meta.analysis.infos.get(mName).exists {
+                  case c: Class => c.isConstantModule
+                  case _        => false
+                }
+                if (!isConstMod) safePtrs.clear()
+              case _: nir.Op.Lambda =>
+                if (!origStackIds.contains(id.id)) safePtrs.clear()
+              case nir.Op.Method(v, _) if v.ty == nir.Type.Null =>
+                deadAfterNothing = true
+                safePtrs.clear()
+              case _ => ()
+            }
+            if (op.resty == nir.Type.Nothing) {
+              deadAfterNothing = true
+              safePtrs.clear()
+            }
+          case _ => ()
+        }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Post-Convergence V3, V4, V5 & V6 Block Assertion Pass
+    // -------------------------------------------------------------------------
+    @scala.annotation.tailrec
+    def declaredRetType(sig: nir.Sig, fallback: nir.Type): nir.Type =
+      sig.unmangled match {
+        case nir.Sig.Method(_, types, _) if types.nonEmpty => types.last
+        case nir.Sig.Duplicate(of, _)                      => declaredRetType(of, fallback)
+        case _                                             => fallback
+      }
+
+    val nir.Type.Function(_, defnRetTy) = defn.ty
+    val sigRetTy = declaredRetType(defnName.sig, defnRetTy)
+    val retErasedAtBoundary =
+      !isBoxedPtrType(defnRetTy) ||
+        (!isBoxedPtrType(sigRetTy) &&
+        !progAnalysis.isNonEscapingBoxedPtrRetMethod(defnName))
+
+    // Collect `allGuardedRegisteredBoxCanonIds` from guarded `regL` blocks in `loweredCfg`
+    val guardedRegBlockExpectedBox = mutable.Map.empty[nir.Local, Set[Long]]
+    reachableBlocks.foreach { blk =>
+      blk.insts.lastOption.foreach {
+        case nir.Inst.If(nir.Val.Local(cond, _), nir.Next.Label(thenLbl, _), nir.Next.Label(elseLbl, _)) if thenLbl != elseLbl =>
+          defOps.get(canonId(cond.id)) match {
+            case Some(nir.Op.Comp(nir.Comp.Ult, _, offVal, szVal)) if canonValId(szVal).exists(heapSizeValIds.contains) =>
+              extractHeapOffsetTarget(offVal).foreach {
+                case (_, ptrArg) =>
+                  canonValId(ptrArg).flatMap(defOps.get) match {
+                    case Some(nir.Op.Load(nir.Type.Ptr, fieldPtr, _, _)) =>
+                      canonValId(fieldPtr).flatMap(defOps.get) match {
+                        case Some(nir.Op.Elem(_, boxPtr, _)) =>
+                          canonValId(boxPtr).foreach { boxCid =>
+                            val prev = guardedRegBlockExpectedBox.getOrElse(thenLbl, Set.empty)
+                            guardedRegBlockExpectedBox(thenLbl) = prev + boxCid
+                          }
+                        case _ => ()
+                      }
+                    case _ => ()
+                  }
+              }
+            case _ => ()
+          }
+        case _ => ()
+      }
+    }
+
+    var actualGuardedRegisters = 0
+    reachableBlocks.foreach { blk =>
+      val expectedSetOpt = guardedRegBlockExpectedBox.get(blk.id)
+      blk.insts.foreach {
+        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(callee, _), Seq(regArg)), _) if externName(callee).contains(RegisterRawPtrOwnerExternName) =>
+          canonValId(regArg).foreach { regCid =>
+            if (expectedSetOpt.exists(_.contains(regCid))) {
+              actualGuardedRegisters += 1
+              allGuardedRegisteredBoxCanonIds += regCid
+            }
+          }
+        case _ => ()
+      }
+    }
+
+    val lowLabelPos = mutable.LongMap.empty[Int]
+    var lpos = 0
+    reachableBlocks.foreach { b =>
+      lowLabelPos(b.id.id) = lpos
+      lpos += 1
+    }
+
+    reachableBlocks.foreach { blk =>
+      val inSt = inFlowMap.getOrElse(blk, emptyFlowState)
+      val curFreshSatb = mutable.Set.empty[Long] ++= inSt.freshSatbFree
+      val curFreshYoung = mutable.Set.empty[Long] ++= inSt.freshYoung
+      val curSatbGuarded = mutable.Set.empty[(Long, Seq[Long])] ++= inSt.satbGuarded
+      var curMustNotMarking = inSt.mustNotMarking
+      val curRegBoxes = mutable.Set.empty[Long] ++= inSt.registeredBoxedPtrs
+      val curPendingCards = mutable.Map.empty[(Long, Seq[Long]), Boolean] ++= inSt.pendingCards
+
+      def checkNoPendingCardsBefore(boundaryDesc: String): Unit =
+        if (curPendingCards.nonEmpty) {
+          val (_, wasFresh) = curPendingCards.head
+          fail(
+            defnName,
+            if (wasFresh) "V6" else "V4",
+            s"Missing post-write generational card mark before $boundaryDesc"
+          )
+        }
+
+      def checkBoxedPtrRegistered(v: nir.Val, escapeDesc: String): Unit =
+        if (isBoxedPtrVal(v)) {
+          canonValId(v).foreach { cid =>
+            if (!curRegBoxes.contains(cid)) {
+              fail(
+                defnName,
+                "V5",
+                s"Escaping BoxedPtr %$cid at $escapeDesc is not Must-dominated by a heapSize-guarded scalanative_GC_helix_register_raw_ptr_owner check"
+              )
+            }
+          }
+        }
+
+      def checkNextBoxedPtrEscapes(next: nir.Next): Unit = next match {
+        case nir.Next.Unwind(_, inner)                     => checkNextBoxedPtrEscapes(inner)
+        case nir.Next.Case(_, inner)                       => checkNextBoxedPtrEscapes(inner)
+        case nir.Next.Label(target, args) if args.nonEmpty =>
+          loweredCfg.blockOption(target).foreach { tBlk =>
+            args.zip(tBlk.params).foreach {
+              case (arg, param) if isBoxedPtrVal(arg) && !isBoxedPtrType(param.ty) =>
+                checkBoxedPtrRegistered(arg, s"type-erasing jump to ${target.show}")
+              case _ => ()
+            }
+          }
+        case _ => ()
+      }
+
+      blk.insts.foreach {
+        case nir.Inst.Let(id, op, unwind) =>
+          val cid = canonId(id.id)
+          if (unwind != nir.Next.None) {
+            checkNextBoxedPtrEscapes(unwind)
+          }
+          op match {
+            case nir.Op.Call(callTy, nir.Val.Global(callee, _), args) =>
+              val extOpt = externName(callee)
+              if (extOpt.contains(CardFastExternName) && args.nonEmpty) {
+                curPendingCards.remove(slotIdentityKey(args.head))
+              } else if (extOpt.exists(SatbBarrierExterns.contains) && args.nonEmpty) {
+                if (unwind != nir.Next.None) {
+                  checkNoPendingCardsBefore(s"unwinding call ${callee.show}")
+                }
+                curSatbGuarded += slotIdentityKey(args.head)
+              } else if (extOpt.contains(RegisterRawPtrOwnerExternName) && args.nonEmpty) {
+                canonValId(args.head).foreach(curRegBoxes += _)
+              } else if (extOpt.exists(RawAtomicStoreOrExchangeExterns.contains) && args.size >= 2) {
+                if (unwind != nir.Next.None) {
+                  checkNoPendingCardsBefore(s"unwinding atomic call ${callee.show}")
+                }
+                val slotPtr = args(0)
+                val storeVal = args(1)
+                checkBoxedPtrRegistered(storeVal, s"atomic store/exchange ${callee.show}")
+                if (!isStackVal(slotPtr) && !isModuleSlotVal(slotPtr)) {
+                  val sKey = slotIdentityKey(slotPtr)
+                  val baseOpt = baseObjIdOfSlot(slotPtr)
+                  val isFreshSatb = baseOpt.exists(curFreshSatb.contains)
+                  val isFreshYoung = baseOpt.exists(curFreshYoung.contains)
+                  val wasEverFreshSatb = baseOpt.exists(everFreshSatbAllocated.contains)
+                  val wasEverFreshYoung = baseOpt.exists(everFreshYoungAllocated.contains)
+                  if (!isFreshSatb && !curMustNotMarking) {
+                    if (!curSatbGuarded.remove(sKey)) {
+                      fail(
+                        defnName,
+                        if (wasEverFreshSatb) "V6" else "V3",
+                        s"Atomic pointer store/exchange %${id.id} (${callee.show}) is missing pre-write Yuasa-SATB barrier"
+                      )
+                    }
+                  }
+                  if (!isFreshYoung && !isHelixConstantNonHeap(storeVal)) {
+                    curPendingCards(sKey) = curPendingCards.getOrElse(sKey, false) || wasEverFreshYoung
+                  }
+                }
+              } else {
+                if (!extOpt.exists(SafepointFreeHelixExterns.contains)) {
+                  val pIt = callTy.args.iterator
+                  args.foreach { arg =>
+                    val expTy = if (pIt.hasNext) pIt.next() else nir.Type.Vararg
+                    if (isBoxedPtrVal(arg) && !isBoxedPtrType(expTy)) {
+                      checkBoxedPtrRegistered(arg, s"call ${callee.show}")
+                    }
+                  }
+                }
+                if (unwind != nir.Next.None) {
+                  checkNoPendingCardsBefore(s"unwinding call ${callee.show}")
+                }
+                val (allocSatb, allocYoung) = loweredAllocFreshness(callee, args)
+                if (allocSatb) {
+                  checkNoPendingCardsBefore(s"allocation call ${callee.show}")
+                  curFreshSatb.clear()
+                  curFreshYoung.clear()
+                  curSatbGuarded.clear()
+                  curMustNotMarking = false
+                  curFreshSatb += cid
+                  if (allocYoung) curFreshYoung += cid
+                } else if (!isLoweredCallSafepointFree(callee)) {
+                  checkNoPendingCardsBefore(s"safepoint-capable call ${callee.show}")
+                  curFreshSatb.clear()
+                  curFreshYoung.clear()
+                  curSatbGuarded.clear()
+                  curMustNotMarking = false
+                }
+              }
+
+            case nir.Op.Call(callTy, _, args) =>
+              val pIt = callTy.args.iterator
+              args.foreach { arg =>
+                val expTy = if (pIt.hasNext) pIt.next() else nir.Type.Vararg
+                if (isBoxedPtrVal(arg) && !isBoxedPtrType(expTy)) {
+                  checkBoxedPtrRegistered(arg, "indirect call")
+                }
+              }
+              checkNoPendingCardsBefore("indirect call")
+              curFreshSatb.clear()
+              curFreshYoung.clear()
+              curSatbGuarded.clear()
+              curMustNotMarking = false
+
+            case nir.Op.Insert(_, v, _) if isBoxedPtrVal(v) =>
+              checkBoxedPtrRegistered(v, s"aggregate insert %${id.id}")
+
+            case nir.Op.Conv(nir.Conv.Ptrtoint, toty, v) if isBoxedPtrVal(v) && !isBoxedPtrType(toty) =>
+              checkBoxedPtrRegistered(v, s"Ptrtoint conversion %${id.id}")
+
+            case nir.Op.Store(storeTy, slotPtr, storeVal, memOrder, access) =>
+              if (!isStackVal(slotPtr)) {
+                if (isBoxedPtrVal(storeVal)) {
+                  checkBoxedPtrRegistered(storeVal, s"heap store %${id.id}")
+                } else if (meta.usesCompressedRefs && storeTy == nir.Type.Int) {
+                  canonValId(storeVal).flatMap(encodedOrigSource.get).foreach { origSrc =>
+                    if (isBoxedPtrVal(origSrc)) {
+                      checkBoxedPtrRegistered(origSrc, s"compressed heap store %${id.id}")
+                    }
+                  }
+                }
+              }
+              if (!isStackVal(slotPtr) && !isModuleSlotVal(slotPtr)) {
+                isCardTableByteStore(storeTy, slotPtr, storeVal, memOrder) match {
+                  case Some(markedSlotKey) =>
+                    curPendingCards.remove(markedSlotKey)
+                  case None =>
+                    val isNonAtomicCardWrite =
+                      storeTy == nir.Type.Byte && storeVal == nir.Val.Byte(1) &&
+                        memOrder.isEmpty &&
+                        canonValId(slotPtr).flatMap(defOps.get).exists {
+                          case nir.Op.Elem(nir.Type.Byte, basePtr, _) =>
+                            canonValId(basePtr).exists(cardTablePtrIds.contains)
+                          case _ => false
+                        }
+                    if (isNonAtomicCardWrite) {
+                      fail(
+                        defnName,
+                        "V4",
+                        s"Card-table byte store at %${id.id} must use atomic Monotonic ordering"
+                      )
+                    }
+                    val (isTracked, isPtrtointStore) =
+                      isGcTrackedHeapRefStore(storeTy, slotPtr, storeVal, access)
+                    if (isTracked) {
+                      val requireAtomicStore =
+                        !(storeTy == nir.Type.Ptr &&
+                          access == nir.MemoryAccess.Raw &&
+                          !isPtrtointStore)
+                      if (requireAtomicStore && memOrder.isEmpty) {
+                        fail(
+                          defnName,
+                          "V4",
+                          s"Heap reference/Ptrtoint store %${id.id} (${op.show}) must carry an atomic MemoryOrder to prevent torn pointer words"
+                        )
+                      }
+                      val sKey = slotIdentityKey(slotPtr)
+                      val baseOpt = baseObjIdOfSlot(slotPtr)
+                      val isFreshSatb = baseOpt.exists(curFreshSatb.contains)
+                      val isFreshYoung = baseOpt.exists(curFreshYoung.contains)
+                      val wasEverFreshSatb = baseOpt.exists(everFreshSatbAllocated.contains)
+                      val wasEverFreshYoung = baseOpt.exists(everFreshYoungAllocated.contains)
+
+                      if (!isFreshSatb && !curMustNotMarking) {
+                        if (!curSatbGuarded.remove(sKey)) {
+                          fail(
+                            defnName,
+                            if (wasEverFreshSatb) "V6" else "V3",
+                            if (wasEverFreshSatb)
+                              s"Post-safepoint store %${id.id} into formerly fresh allocation is missing pre-write SATB barrier"
+                            else
+                              s"Non-fresh heap reference store %${id.id} (${op.show}) is missing pre-write Yuasa-SATB barrier"
+                          )
+                        }
+                      }
+
+                      if (!isFreshYoung &&
+                          !isNonHeapOrImmortalStoredVal(storeTy, storeVal, isPtrtointStore)) {
+                        curPendingCards(sKey) = curPendingCards.getOrElse(sKey, false) || wasEverFreshYoung
+                      }
+                    }
+                }
+              }
+
+            case _ => ()
+          }
+
+        case nir.Inst.Ret(v) =>
+          if (isBoxedPtrVal(v) && retErasedAtBoundary) {
+            checkBoxedPtrRegistered(v, "type-erasing method return")
+          }
+          checkNoPendingCardsBefore("method return")
+
+        case nir.Inst.Throw(_, unwind) =>
+          if (unwind != nir.Next.None) checkNextBoxedPtrEscapes(unwind)
+          checkNoPendingCardsBefore("throw")
+
+        case nir.Inst.Jump(next) =>
+          checkNextBoxedPtrEscapes(next)
+
+        case nir.Inst.If(_, t, f) =>
+          checkNextBoxedPtrEscapes(t)
+          checkNextBoxedPtrEscapes(f)
+
+        case nir.Inst.Switch(_, d, cs) =>
+          checkNextBoxedPtrEscapes(d)
+          cs.foreach(checkNextBoxedPtrEscapes)
+
+        case _ => ()
+      }
+
+      // Check loop backedges do not strand an undischarged pending card mark
+      if (curPendingCards.nonEmpty) {
+        val bPos = lowLabelPos(blk.id.id)
+        blk.outEdges.foreach { e =>
+          if (lowLabelPos.getOrElse(e.to.id.id, Int.MaxValue) <= bPos) {
+            val discharged =
+              outOfHeapCardFalseEdgeDischarges.getOrElse((blk, e.to), Set.empty)
+            curPendingCards.find { case (k, _) => !discharged.contains(k) }.foreach {
+              case (_, wasFresh) =>
+                fail(
+                  defnName,
+                  if (wasFresh) "V6" else "V4",
+                  s"Undischarged post-write card mark crosses loop backedge %${blk.id.id} -> %${e.to.id.id}"
+                )
+            }
+          }
+        }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // V5 Cross-Check against `origCfg` Escaping `BoxedPtr` Values
+    // -------------------------------------------------------------------------
+    if (origCfg.all.nonEmpty) {
+      var expectedEscapes = 0
+      val origEscapingLocalIds = mutable.Set.empty[Long]
+
+      def recordOrigEscapeVal(v: nir.Val): Unit = {
+        expectedEscapes += 1
+        v match {
+          case nir.Val.Local(id, _) => origEscapingLocalIds += id.id
+          case _                    => ()
+        }
+      }
+
+      def countNextEscapes(next: nir.Next): Unit = next match {
+        case nir.Next.Unwind(_, inner)                     => countNextEscapes(inner)
+        case nir.Next.Case(_, inner)                       => countNextEscapes(inner)
+        case nir.Next.Label(target, args) if args.nonEmpty =>
+          origCfg.blockOption(target).foreach { tBlk =>
+            args.zip(tBlk.params).foreach {
+              case (arg, param) if isBoxedPtrVal(arg) && !isBoxedPtrType(param.ty) =>
+                recordOrigEscapeVal(arg)
+              case _ => ()
+            }
+          }
+        case _ => ()
+      }
+
+      origCfg.all.foreach { blk =>
+        var deadAfterNothing = false
+        blk.insts.foreach {
+          case nir.Inst.Let(_, op, unwind) if !deadAfterNothing =>
+            if (unwind != nir.Next.None) countNextEscapes(unwind)
+            op match {
+              case nir.Op.Fieldstore(_, _, _, v) if isBoxedPtrVal(v) =>
+                recordOrigEscapeVal(v)
+              case nir.Op.Arraystore(_, _, _, v) if isBoxedPtrVal(v) =>
+                recordOrigEscapeVal(v)
+              case nir.Op.Store(_, _, v, _, _) if isBoxedPtrVal(v) =>
+                recordOrigEscapeVal(v)
+              case nir.Op.Varstore(nir.Val.Local(_, nir.Type.Var(vTy)), v) if isBoxedPtrVal(v) && !isBoxedPtrType(vTy) =>
+                recordOrigEscapeVal(v)
+              case nir.Op.Insert(_, v, _) if isBoxedPtrVal(v) =>
+                recordOrigEscapeVal(v)
+              case nir.Op.Lambda(_, _, captures) =>
+                captures.filter(isBoxedPtrVal).foreach(recordOrigEscapeVal)
+              case nir.Op.Arrayalloc(_, arrVal: nir.Val.ArrayValue, _) if arrVal.values.exists(!_.isCanonical) =>
+                arrVal.values.filter(isBoxedPtrVal).foreach(recordOrigEscapeVal)
+              case nir.Op.As(ty: nir.Type.RefKind, obj)
+                  if obj.ty.isInstanceOf[nir.Type.RefKind] &&
+                    isBoxedPtrVal(obj) && !isBoxedPtrType(ty) =>
+                recordOrigEscapeVal(obj)
+              case nir.Op.Conv(nir.Conv.Bitcast | nir.Conv.Ptrtoint, toty, v) if isBoxedPtrVal(v) && !isBoxedPtrType(toty) =>
+                recordOrigEscapeVal(v)
+              case nir.Op.Call(callTy, _, args) =>
+                val pIt = callTy.args.iterator
+                args.foreach { arg =>
+                  val expTy = if (pIt.hasNext) pIt.next() else nir.Type.Vararg
+                  if (isBoxedPtrVal(arg) && !isBoxedPtrType(expTy)) {
+                    recordOrigEscapeVal(arg)
+                  }
+                }
+              case nir.Op.Method(v, _) if v.ty == nir.Type.Null =>
+                deadAfterNothing = true
+              case _ => ()
+            }
+            if (op.resty == nir.Type.Nothing) {
+              deadAfterNothing = true
+            }
+
+          case nir.Inst.Throw(_, unwind) if !deadAfterNothing =>
+            if (unwind != nir.Next.None) countNextEscapes(unwind)
+
+          case nir.Inst.Ret(v) if !deadAfterNothing =>
+            if (isBoxedPtrVal(v) && retErasedAtBoundary) {
+              recordOrigEscapeVal(v)
+            }
+
+          case nir.Inst.Jump(next) if !deadAfterNothing =>
+            countNextEscapes(next)
+
+          case nir.Inst.If(_, t, f) if !deadAfterNothing =>
+            countNextEscapes(t)
+            countNextEscapes(f)
+
+          case nir.Inst.Switch(_, d, cs) if !deadAfterNothing =>
+            countNextEscapes(d)
+            cs.foreach(countNextEscapes)
+
+          case _ => ()
+        }
+      }
+
+      if (expectedEscapes > 0) {
+        if (actualGuardedRegisters < expectedEscapes) {
+          fail(
+            defnName,
+            "V5",
+            s"Expected $expectedEscapes heapSize-guarded scalanative_GC_helix_register_raw_ptr_owner call(s) for escaping BoxedPtr, found $actualGuardedRegisters"
+          )
+        }
+        origEscapingLocalIds.foreach { origId =>
+          if (loweredDefinedIds.contains(origId) &&
+              !allGuardedRegisteredBoxCanonIds.contains(canonId(origId))) {
+            fail(
+              defnName,
+              "V5",
+              s"Escaping BoxedPtr %$origId was never guarded-registered via scalanative_GC_helix_register_raw_ptr_owner"
+            )
+          }
+        }
+      }
+    }
+  }
+}

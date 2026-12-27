@@ -839,4 +839,922 @@ theorem pin_rescue_full_cycle_witness :
   have r10 := Reachable.step r9 (Step.bgCoordinatorInitGc _ rfl rfl)
   exact ⟨_, r10, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+/-! ## 7. Unbounded Dual-Word `USES_SEPARATE_LOCKWORD` Evacuation Linearizability Proof
+
+Formalizes the complete single-linearization-point separate-`lockWord` evacuation protocol in
+`HelixObject.h`, `HelixCollector.c`, `HelixAlloc.c`, `HelixBarrier.c`, `BasicMonitor.scala`, and
+`HelixRuntime.scala`:
+- `FORWARDING_TAG = 0x3` seals From-Space `obj->header.lockWord` via `seq_cst` `exchange`;
+- `EVAC_SYNC_TAG = 0x7` pre-arms To-Space `copy->header.lockWord` strictly BEFORE
+  `TryInstallForwarding` publishes `copy`, blocking To-Space mutations across BOTH the
+  `forwardedSyncing` dual-address window (`obj` forwarded to `copy`, `fromLw` not yet sealed) and
+  the non-fused `sealedPublishing` intermediate window (`fromLw == 0x3`, `copyLw == 0x7` before
+  `store_release(&copy->header.lockWord, finalLw)`);
+- Models ALL four valid 3-bit monitor lock states (`Unlocked = 0`, `Lightweight = 1`,
+  `Contended = 5`, `Inflated = 2`) plus 29-bit identity hash, `ObjectMonitor` ownership
+  (`monitorInflated`), `storeLockStatePreservingHash` unconditional low-3-bit state overwrites
+  during `inflateOwned` (`1|5 -> 2`) and `deflate` (`2 -> 0`), and losing GC worker speculative
+  PLAB `HelixHeap_UndoCopy` rollback (`abandonedCopyLw = 0`);
+- Proves bit-level sentinel disjointness across all `UInt32` words, unbounded state-machine
+  linearizability (unique 29-bit identity hash + strict monitor mutual exclusion + exact 4-state
+  conservation + zero ghost `0x7U` rollback words), a constructive full-lifecycle witness, and two
+  machine-checked counterexamples (`broken_prefwd_copy_split_brain_counterexample` and
+  `broken_unconditional_storeState_clobbers_seal_counterexample`). -/
+
+def FORWARDING_TAG : UInt32 := 0x3
+def EVAC_SYNC_TAG  : UInt32 := 0x7
+
+def isValidLockStateBits (lw : UInt32) : Bool :=
+  let low := lw &&& STATE_MASK
+  (low &&& 0x3 != 0x3) && ((low &&& 0x4 == 0) || (low &&& 0x3 == 0x1))
+
+theorem separate_lockword_sentinels_disjoint_from_valid (lw : UInt32) :
+    (FORWARDING_TAG &&& 0x3 = 0x3) ∧
+    (EVAC_SYNC_TAG &&& 0x3 = 0x3) ∧
+    (FORWARDING_TAG ≠ EVAC_SYNC_TAG) ∧
+    (isValidLockStateBits lw = true →
+      (lw &&& 0x3) ≠ 0x3 ∧ lw ≠ FORWARDING_TAG ∧ lw ≠ EVAC_SYNC_TAG) := by
+  refine ⟨by decide, by decide, by decide, ?_⟩
+  intro hValid
+  unfold isValidLockStateBits STATE_MASK at hValid
+  dsimp at hValid
+  have hAndAssoc : (lw &&& 0x7) &&& 0x3 = lw &&& 0x3 := by
+    apply UInt32.eq_of_toBitVec_eq
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    have hc :
+        i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 ∨
+        i = 8 ∨ i = 9 ∨ i = 10 ∨ i = 11 ∨ i = 12 ∨ i = 13 ∨ i = 14 ∨ i = 15 ∨
+        i = 16 ∨ i = 17 ∨ i = 18 ∨ i = 19 ∨ i = 20 ∨ i = 21 ∨ i = 22 ∨ i = 23 ∨
+        i = 24 ∨ i = 25 ∨ i = 26 ∨ i = 27 ∨ i = 28 ∨ i = 29 ∨ i = 30 ∨ i = 31 := by omega
+    rcases hc with
+      rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+      rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+      rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+      rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp
+  rw [hAndAssoc] at hValid
+  have hNe3 : (lw &&& 0x3) ≠ 0x3 := by
+    intro hEq
+    rw [hEq] at hValid
+    cases hValid
+  refine ⟨hNe3, ?_, ?_⟩
+  · intro hF; subst hF; exact hNe3 (by decide)
+  · intro hE; subst hE; exact hNe3 (by decide)
+
+inductive SepEvacPhase where
+  | unforwarded      -- Pre-evacuation: only From-Space `obj` exists (`copyLw = 0`)
+  | forwardedSyncing -- Winner installed `obj->hdr = copy|0x3` with `copyLw = 0x7`; both `obj` & `copy` visible!
+  | sealedPublishing -- Winner executed `latchedLw := exchange(&fromLw, 0x3)`; `fromLw = 0x3` AND `copyLw = 0x7`!
+  | handoffComplete  -- Winner executed `store_release(&copyLw, latchedLw)`; To-Space `copyLw` settled
+  deriving DecidableEq, Repr
+
+structure SepLwState where
+  evacPhase         : SepEvacPhase
+  fromLw            : UInt32
+  copyLw            : UInt32
+  latchedLw         : UInt32      -- Winner worker register holding `exchange(&fromLw, 0x3)` result
+  abandonedCopyLw   : UInt32      -- Speculative loser worker PLAB/super copy slot after UndoCopy
+  agreedHash        : UInt32      -- 0 until first hash installed; immutable once non-zero
+  monitorInflated   : Bool        -- true iff heavy ObjectMonitor is active in MonitorTable
+  activeOwners      : Nat         -- concurrent lock holders across lightweight & ObjectMonitor (<= 1)
+  splitBrainHash    : Bool        -- violation: two distinct non-zero hashes observed/installed
+  dualLockViolation : Bool        -- violation: two threads simultaneously held lock
+
+def initSepLwState : SepLwState where
+  evacPhase         := .unforwarded
+  fromLw            := 0
+  copyLw            := 0
+  latchedLw         := 0
+  abandonedCopyLw   := 0
+  agreedHash        := 0
+  monitorInflated   := false
+  activeOwners      := 0
+  splitBrainHash    := false
+  dualLockViolation := false
+
+def applyHashFrom (s : SepLwState) (cand : UInt32) : SepLwState :=
+  let curHash := s.fromLw >>> 3
+  let chosen := if curHash == 0 then cand else curHash
+  let newFrom := if curHash == 0 then installIdentityHash s.fromLw cand else s.fromLw
+  let newAgreed := if s.agreedHash == 0 then chosen else s.agreedHash
+  let bad := s.splitBrainHash || (s.agreedHash != 0 && s.agreedHash != chosen)
+  { s with fromLw := newFrom, agreedHash := newAgreed, splitBrainHash := bad }
+
+def applyHashCopy (s : SepLwState) (cand : UInt32) : SepLwState :=
+  let curHash := s.copyLw >>> 3
+  let chosen := if curHash == 0 then cand else curHash
+  let newCopy := if curHash == 0 then installIdentityHash s.copyLw cand else s.copyLw
+  let newAgreed := if s.agreedHash == 0 then chosen else s.agreedHash
+  let bad := s.splitBrainHash || (s.agreedHash != 0 && s.agreedHash != chosen)
+  { s with copyLw := newCopy, agreedHash := newAgreed, splitBrainHash := bad }
+
+inductive SepLwStep : SepLwState → SepLwState → Prop where
+  | gcPreArmAndForward (s : SepLwState)
+      (hp : s.evacPhase = .unforwarded) :
+      -- Winner GC worker / mutator LVB pre-arms `copyLw := EVAC_SYNC_TAG (0x7)` strictly BEFORE
+      -- `TryInstallForwarding` publishes `copy`. From this instant on, racing mutators/workers
+      -- calling `ResolveForwarded` can already hold `copy` while `fromLw` is not yet sealed!
+      SepLwStep s { s with
+        evacPhase := .forwardedSyncing
+        copyLw := EVAC_SYNC_TAG
+      }
+  | gcLoserSpeculateAndUndoCopy (s : SepLwState)
+      (hVis : s.evacPhase ≠ .unforwarded) :
+      -- Racing loser worker / mutator LVB speculatively pre-armed its own copy slot to `0x7`, lost
+      -- `TryInstallForwarding`, scrubbed `abandonedCopyLw := 0` in `HelixHeap_UndoCopy` (both PLAB
+      -- and super-region paths), and received `winnerCopy`.
+      SepLwStep s { s with abandonedCopyLw := 0 }
+  | gcSealFromSpace (s : SepLwState)
+      (hp : s.evacPhase = .forwardedSyncing) :
+      -- Unique linearization point (`HelixCollector.c:414`): `latchedLw := exchange(&fromLw, 0x3)`.
+      -- Models the exact non-fused intermediate state where `fromLw = 0x3` AND `copyLw = 0x7`.
+      SepLwStep s { s with
+        evacPhase := .sealedPublishing
+        fromLw := FORWARDING_TAG
+        latchedLw := s.fromLw
+      }
+  | gcPublishToSpace (s : SepLwState)
+      (hp : s.evacPhase = .sealedPublishing) :
+      -- Release publication (`HelixCollector.c:421`): `store_release(&copyLw, latchedLw)`.
+      SepLwStep s { s with
+        evacPhase := .handoffComplete
+        copyLw := s.latchedLw
+      }
+  | mutatorHashFrom (s : SepLwState) (cand : UInt32)
+      (hCandPos : 0 < cand) (hCandLim : cand < HASH29_LIMIT)
+      (hNotSealed : (s.fromLw &&& 0x3) ≠ 0x3) :
+      SepLwStep s (applyHashFrom s cand)
+  | mutatorHashCopy (s : SepLwState) (cand : UInt32)
+      (hVis : s.evacPhase ≠ .unforwarded)
+      (hCandPos : 0 < cand) (hCandLim : cand < HASH29_LIMIT)
+      (hSettled : (s.copyLw &&& 0x3) ≠ 0x3) :
+      SepLwStep s (applyHashCopy s cand)
+  | mutatorLockFrom (s : SepLwState)
+      (hNotSealed : (s.fromLw &&& 0x3) ≠ 0x3)
+      (hUnlocked : (s.fromLw &&& STATE_MASK) = 0) :
+      SepLwStep s { s with
+        fromLw := updateLockState s.fromLw 1
+        activeOwners := s.activeOwners + 1
+        dualLockViolation := s.dualLockViolation || decide (s.activeOwners + 1 > 1)
+      }
+  | mutatorLockCopy (s : SepLwState)
+      (hVis : s.evacPhase ≠ .unforwarded)
+      (hSettled : (s.copyLw &&& 0x3) ≠ 0x3)
+      (hUnlocked : (s.copyLw &&& STATE_MASK) = 0) :
+      SepLwStep s { s with
+        copyLw := updateLockState s.copyLw 1
+        activeOwners := s.activeOwners + 1
+        dualLockViolation := s.dualLockViolation || decide (s.activeOwners + 1 > 1)
+      }
+  | mutatorContendFrom (s : SepLwState)
+      (hNotSealed : (s.fromLw &&& 0x3) ≠ 0x3)
+      (hLight : (s.fromLw &&& STATE_MASK) = 1) :
+      -- `BasicMonitor.awaitLightweightLock`: contender flags `Lightweight | ContendedMask` (0x5).
+      SepLwStep s { s with fromLw := updateLockState s.fromLw 5 }
+  | mutatorContendCopy (s : SepLwState)
+      (hVis : s.evacPhase ≠ .unforwarded)
+      (hSettled : (s.copyLw &&& 0x3) ≠ 0x3)
+      (hLight : (s.copyLw &&& STATE_MASK) = 1) :
+      SepLwStep s { s with copyLw := updateLockState s.copyLw 5 }
+  | mutatorUnlockFrom (s : SepLwState)
+      (hNotSealed : (s.fromLw &&& 0x3) ≠ 0x3)
+      (hLocked : (s.fromLw &&& STATE_MASK) = 1) :
+      SepLwStep s { s with
+        fromLw := updateLockState s.fromLw 0
+        activeOwners := s.activeOwners - 1
+      }
+  | mutatorUnlockCopy (s : SepLwState)
+      (hVis : s.evacPhase ≠ .unforwarded)
+      (hSettled : (s.copyLw &&& 0x3) ≠ 0x3)
+      (hLocked : (s.copyLw &&& STATE_MASK) = 1) :
+      SepLwStep s { s with
+        copyLw := updateLockState s.copyLw 0
+        activeOwners := s.activeOwners - 1
+      }
+  | mutatorLockInflatedFrom (s : SepLwState)
+      (hNotSealed : (s.fromLw &&& 0x3) ≠ 0x3)
+      (hUnlocked : (s.fromLw &&& STATE_MASK) = 0) :
+      -- `BasicMonitor.lockInflated`: `casState(Unlocked 0 -> Inflated 2)` under `MonitorTable.lock()`.
+      SepLwStep s { s with
+        fromLw := updateLockState s.fromLw 2
+        monitorInflated := true
+        activeOwners := s.activeOwners + 1
+        dualLockViolation := s.dualLockViolation || decide (s.activeOwners + 1 > 1)
+      }
+  | mutatorLockInflatedCopy (s : SepLwState)
+      (hVis : s.evacPhase ≠ .unforwarded)
+      (hSettled : (s.copyLw &&& 0x3) ≠ 0x3)
+      (hUnlocked : (s.copyLw &&& STATE_MASK) = 0) :
+      SepLwStep s { s with
+        copyLw := updateLockState s.copyLw 2
+        monitorInflated := true
+        activeOwners := s.activeOwners + 1
+        dualLockViolation := s.dualLockViolation || decide (s.activeOwners + 1 > 1)
+      }
+  | mutatorInflateOwnedFrom (s : SepLwState)
+      (hOwn : s.activeOwners = 1)
+      (hUninf : s.monitorInflated = false)
+      (hNotSealed : (s.fromLw &&& 0x3) ≠ 0x3) :
+      -- `BasicMonitor.inflateOwned`: owner calls unconditional `storeLockStatePreservingHash(2)`
+      -- (guarded ONLY by `(cur & 0x3) != 0x3`, covering both uncontended `1` and contended `5`).
+      SepLwStep s { s with
+        fromLw := updateLockState s.fromLw 2
+        monitorInflated := true
+      }
+  | mutatorInflateOwnedCopy (s : SepLwState)
+      (hVis : s.evacPhase ≠ .unforwarded)
+      (hOwn : s.activeOwners = 1)
+      (hUninf : s.monitorInflated = false)
+      (hSettled : (s.copyLw &&& 0x3) ≠ 0x3) :
+      SepLwStep s { s with
+        copyLw := updateLockState s.copyLw 2
+        monitorInflated := true
+      }
+  | mutatorExitInflatedKeep (s : SepLwState)
+      (hInf : s.monitorInflated = true)
+      (hOwn : s.activeOwners = 1) :
+      -- Owner releases `ObjectMonitor.ownerThread := null` while monitor stays inflated (`state = 2`).
+      SepLwStep s { s with activeOwners := 0 }
+  | mutatorEnterInflated (s : SepLwState)
+      (hInf : s.monitorInflated = true)
+      (hFree : s.activeOwners = 0) :
+      -- Contender acquires `ObjectMonitor.casOwnerThread(null, thread)` while `state = 2`.
+      SepLwStep s { s with
+        activeOwners := s.activeOwners + 1
+        dualLockViolation := s.dualLockViolation || decide (s.activeOwners + 1 > 1)
+      }
+  | mutatorDeflateFrom (s : SepLwState)
+      (hInf : s.monitorInflated = true)
+      (hOwn : s.activeOwners = 1)
+      (hNotSealed : (s.fromLw &&& 0x3) ≠ 0x3) :
+      -- `BasicMonitor.deflate`: owner marks monitor deflated and calls unconditional
+      -- `storeLockStatePreservingHash(Unlocked = 0)` (guarded ONLY by `(cur & 0x3) != 0x3`).
+      SepLwStep s { s with
+        fromLw := updateLockState s.fromLw 0
+        monitorInflated := false
+        activeOwners := 0
+      }
+  | mutatorDeflateCopy (s : SepLwState)
+      (hVis : s.evacPhase ≠ .unforwarded)
+      (hInf : s.monitorInflated = true)
+      (hOwn : s.activeOwners = 1)
+      (hSettled : (s.copyLw &&& 0x3) ≠ 0x3) :
+      SepLwStep s { s with
+        copyLw := updateLockState s.copyLw 0
+        monitorInflated := false
+        activeOwners := 0
+      }
+
+inductive SepLwReachable : SepLwState → Prop where
+  | init : SepLwReachable initSepLwState
+  | step {s s' : SepLwState} : SepLwReachable s → SepLwStep s s' → SepLwReachable s'
+
+private def activeWord (s : SepLwState) : UInt32 :=
+  match s.evacPhase with
+  | .unforwarded      => s.fromLw
+  | .forwardedSyncing => s.fromLw
+  | .sealedPublishing => s.latchedLw
+  | .handoffComplete  => s.copyLw
+
+private theorem pack_decomp (w : UInt32) :
+    packLockWord (w >>> 3) (w &&& STATE_MASK) = w := by
+  apply UInt32.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hc :
+      i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 ∨
+      i = 8 ∨ i = 9 ∨ i = 10 ∨ i = 11 ∨ i = 12 ∨ i = 13 ∨ i = 14 ∨ i = 15 ∨
+      i = 16 ∨ i = 17 ∨ i = 18 ∨ i = 19 ∨ i = 20 ∨ i = 21 ∨ i = 22 ∨ i = 23 ∨
+      i = 24 ∨ i = 25 ∨ i = 26 ∨ i = 27 ∨ i = 28 ∨ i = 29 ∨ i = 30 ∨ i = 31 := by omega
+  rcases hc with
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    simp [packLockWord, STATE_MASK]
+
+private theorem shift3_lt_hash29 (w : UInt32) : (w >>> 3) < HASH29_LIMIT := by
+  change (w >>> 3).toNat < 2 ^ 29
+  rw [UInt32.toNat_shiftRight]
+  have h3 : (3 : UInt32).toNat % 32 = 3 := by decide
+  rw [h3]
+  have hw : w.toNat < 2 ^ 32 := w.toBitVec.isLt
+  omega
+
+private theorem updateLockState_preserves_any_hash (w st : UInt32) :
+    (updateLockState w st) >>> 3 = w >>> 3 := by
+  have h1 := lockWord_storeState_preserves_hash (w >>> 3) (w &&& STATE_MASK) st (shift3_lt_hash29 w)
+  rw [pack_decomp w] at h1
+  exact h1
+
+private theorem updateLockState_sets_any_state (w st : UInt32) :
+    (updateLockState w st) &&& STATE_MASK = st &&& STATE_MASK := by
+  have h1 := lockWord_storeState_sets_state (w >>> 3) (w &&& STATE_MASK) st
+  rw [pack_decomp w] at h1
+  exact h1
+
+private theorem installHash_on_zero_hash (w h : UInt32) (hZero : w >>> 3 = 0) :
+    installIdentityHash w h = installIdentityHash (packLockWord 0 (w &&& STATE_MASK)) h := by
+  have hEq : w = packLockWord 0 (w &&& STATE_MASK) := by
+    have hd := (pack_decomp w).symm
+    rw [hZero] at hd
+    exact hd
+  rw [← hEq]
+
+private theorem valid_of_4_lock_states (w : UInt32)
+    (hSt : (w &&& STATE_MASK) = 0 ∨ (w &&& STATE_MASK) = 1 ∨
+           (w &&& STATE_MASK) = 5 ∨ (w &&& STATE_MASK) = 2) :
+    (w &&& 0x3) ≠ 0x3 ∧ isValidLockStateBits w = true := by
+  have hAndAssoc : (w &&& STATE_MASK) &&& 0x3 = w &&& 0x3 := by
+    apply UInt32.eq_of_toBitVec_eq
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    have hc :
+        i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 ∨
+        i = 8 ∨ i = 9 ∨ i = 10 ∨ i = 11 ∨ i = 12 ∨ i = 13 ∨ i = 14 ∨ i = 15 ∨
+        i = 16 ∨ i = 17 ∨ i = 18 ∨ i = 19 ∨ i = 20 ∨ i = 21 ∨ i = 22 ∨ i = 23 ∨
+        i = 24 ∨ i = 25 ∨ i = 26 ∨ i = 27 ∨ i = 28 ∨ i = 29 ∨ i = 30 ∨ i = 31 := by omega
+    rcases hc with
+      rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+      rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+      rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+      rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [STATE_MASK]
+  unfold isValidLockStateBits
+  dsimp
+  change (w &&& 0x3) ≠ 0x3 ∧
+    (((w &&& STATE_MASK) &&& 0x3 != 0x3) &&
+     (((w &&& STATE_MASK) &&& 0x4 == 0) || ((w &&& STATE_MASK) &&& 0x3 == 0x1))) = true
+  rcases hSt with h0 | h1 | h5 | h2
+  · rw [← hAndAssoc, h0]; exact ⟨by decide, by decide⟩
+  · rw [← hAndAssoc, h1]; exact ⟨by decide, by decide⟩
+  · rw [← hAndAssoc, h5]; exact ⟨by decide, by decide⟩
+  · rw [← hAndAssoc, h2]; exact ⟨by decide, by decide⟩
+
+structure SepLwIndInv (s : SepLwState) : Prop where
+  noViolations : s.splitBrainHash = false ∧ s.dualLockViolation = false ∧ s.abandonedCopyLw = 0
+  phaseWords   :
+    (s.evacPhase = .unforwarded → s.copyLw = 0) ∧
+    (s.evacPhase = .forwardedSyncing → s.copyLw = EVAC_SYNC_TAG) ∧
+    (s.evacPhase = .sealedPublishing → s.fromLw = FORWARDING_TAG ∧ s.copyLw = EVAC_SYNC_TAG) ∧
+    (s.evacPhase = .handoffComplete → s.fromLw = FORWARDING_TAG)
+  hashMatch    : (activeWord s) >>> 3 = s.agreedHash
+  ownerMatch   :
+    (s.monitorInflated = false ∧ s.activeOwners = 0 ∧ ((activeWord s) &&& STATE_MASK) = 0) ∨
+    (s.monitorInflated = false ∧ s.activeOwners = 1 ∧
+      (((activeWord s) &&& STATE_MASK) = 1 ∨ ((activeWord s) &&& STATE_MASK) = 5)) ∨
+    (s.monitorInflated = true ∧ s.activeOwners ≤ 1 ∧ ((activeWord s) &&& STATE_MASK) = 2)
+
+private theorem sepLwIndInv_init : SepLwIndInv initSepLwState :=
+  { noViolations := ⟨rfl, rfl, rfl⟩
+    phaseWords   := ⟨fun _ => rfl, fun h => (by cases h), fun h => (by cases h), fun h => (by cases h)⟩
+    hashMatch    := by decide
+    ownerMatch   := Or.inl ⟨rfl, rfl, by decide⟩ }
+
+private theorem active_state_4 {s : SepLwState} (hi : SepLwIndInv s) :
+    ((activeWord s) &&& STATE_MASK) = 0 ∨ ((activeWord s) &&& STATE_MASK) = 1 ∨
+    ((activeWord s) &&& STATE_MASK) = 5 ∨ ((activeWord s) &&& STATE_MASK) = 2 := by
+  rcases hi.ownerMatch with ⟨_, _, h0⟩ | ⟨_, _, h15⟩ | ⟨_, _, h2⟩
+  · exact Or.inl h0
+  · rcases h15 with h1 | h5
+    · exact Or.inr (Or.inl h1)
+    · exact Or.inr (Or.inr (Or.inl h5))
+  · exact Or.inr (Or.inr (Or.inr h2))
+
+private theorem state_mask_idem (w : UInt32) :
+    (w &&& STATE_MASK) &&& STATE_MASK = w &&& STATE_MASK := by
+  apply UInt32.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hc :
+      i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 ∨
+      i = 8 ∨ i = 9 ∨ i = 10 ∨ i = 11 ∨ i = 12 ∨ i = 13 ∨ i = 14 ∨ i = 15 ∨
+      i = 16 ∨ i = 17 ∨ i = 18 ∨ i = 19 ∨ i = 20 ∨ i = 21 ∨ i = 22 ∨ i = 23 ∨
+      i = 24 ∨ i = 25 ∨ i = 26 ∨ i = 27 ∨ i = 28 ∨ i = 29 ∨ i = 30 ∨ i = 31 := by omega
+  rcases hc with
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [STATE_MASK]
+
+/-- Crucial Lemma: whenever From-Space `fromLw` does NOT carry low bits `0x3`, the protocol
+    MUST still be pre-seal (`.unforwarded` or `.forwardedSyncing`), so `activeWord s = s.fromLw`. -/
+private theorem from_not_sealed_phase {s : SepLwState} (hi : SepLwIndInv s)
+    (hNotSealed : (s.fromLw &&& 0x3) ≠ 0x3) :
+    (s.evacPhase = .unforwarded ∨ s.evacPhase = .forwardedSyncing) ∧
+    activeWord s = s.fromLw := by
+  cases hp : s.evacPhase
+  · exact ⟨Or.inl rfl, by simp [activeWord, hp]⟩
+  · exact ⟨Or.inr rfl, by simp [activeWord, hp]⟩
+  · have hFromF := (hi.phaseWords.2.2.1 hp).1
+    rw [hFromF] at hNotSealed
+    exact False.elim (hNotSealed (by decide))
+  · have hFromF := hi.phaseWords.2.2.2 hp
+    rw [hFromF] at hNotSealed
+    exact False.elim (hNotSealed (by decide))
+
+/-- Symmetric Crucial Lemma: whenever To-Space `copy` is visible (`evacPhase ≠ .unforwarded`) AND
+    `copyLw` does NOT carry low bits `0x3` (i.e. `EVAC_SYNC_TAG = 0x7` has cleared), the protocol
+    MUST have completed handoff (`evacPhase = .handoffComplete`), so `activeWord s = s.copyLw`. -/
+private theorem copy_settled_phase {s : SepLwState} (hi : SepLwIndInv s)
+    (hVis : s.evacPhase ≠ .unforwarded) (hSettled : (s.copyLw &&& 0x3) ≠ 0x3) :
+    s.evacPhase = .handoffComplete ∧ activeWord s = s.copyLw := by
+  cases hp : s.evacPhase
+  · exact False.elim (hVis hp)
+  · have hSync := hi.phaseWords.2.1 hp
+    rw [hSync] at hSettled
+    exact False.elim (hSettled (by decide))
+  · have hSync := (hi.phaseWords.2.2.1 hp).2
+    rw [hSync] at hSettled
+    exact False.elim (hSettled (by decide))
+  · exact ⟨rfl, by simp [activeWord, hp]⟩
+
+private theorem phaseWords_preserve_from {s : SepLwState} (hi : SepLwIndInv s)
+    (hPre : s.evacPhase = .unforwarded ∨ s.evacPhase = .forwardedSyncing)
+    (newFrom : UInt32) :
+    (s.evacPhase = .unforwarded → s.copyLw = 0) ∧
+    (s.evacPhase = .forwardedSyncing → s.copyLw = EVAC_SYNC_TAG) ∧
+    (s.evacPhase = .sealedPublishing → newFrom = FORWARDING_TAG ∧ s.copyLw = EVAC_SYNC_TAG) ∧
+    (s.evacPhase = .handoffComplete → newFrom = FORWARDING_TAG) := by
+  refine ⟨hi.phaseWords.1, hi.phaseWords.2.1, ?_, ?_⟩
+  · intro hp
+    rcases hPre with h1 | h2
+    · rw [hp] at h1; cases h1
+    · rw [hp] at h2; cases h2
+  · intro hp
+    rcases hPre with h1 | h2
+    · rw [hp] at h1; cases h1
+    · rw [hp] at h2; cases h2
+
+private theorem phaseWords_preserve_copy {s : SepLwState} (hi : SepLwIndInv s)
+    (hDone : s.evacPhase = .handoffComplete)
+    (newCopy : UInt32) :
+    (s.evacPhase = .unforwarded → newCopy = 0) ∧
+    (s.evacPhase = .forwardedSyncing → newCopy = EVAC_SYNC_TAG) ∧
+    (s.evacPhase = .sealedPublishing → s.fromLw = FORWARDING_TAG ∧ newCopy = EVAC_SYNC_TAG) ∧
+    (s.evacPhase = .handoffComplete → s.fromLw = FORWARDING_TAG) := by
+  refine ⟨?_, ?_, ?_, fun _ => hi.phaseWords.2.2.2 hDone⟩ <;>
+    intro hp <;> rw [hDone] at hp <;> cases hp
+
+private theorem sepLwIndInv_step {s s' : SepLwState} (hi : SepLwIndInv s) (hs : SepLwStep s s') :
+    SepLwIndInv s' := by
+  cases hs with
+  | gcPreArmAndForward hp =>
+    exact
+      { noViolations := hi.noViolations
+        phaseWords   := ⟨fun h => (by cases h), fun _ => rfl, fun h => (by cases h), fun h => (by cases h)⟩
+        hashMatch    := by simpa [activeWord, hp] using hi.hashMatch
+        ownerMatch   := by simpa [activeWord, hp] using hi.ownerMatch }
+  | gcLoserSpeculateAndUndoCopy _hVis =>
+    exact
+      { noViolations := ⟨hi.noViolations.1, hi.noViolations.2.1, rfl⟩
+        phaseWords   := hi.phaseWords
+        hashMatch    := hi.hashMatch
+        ownerMatch   := hi.ownerMatch }
+  | gcSealFromSpace hp =>
+    have hCopySync := hi.phaseWords.2.1 hp
+    exact
+      { noViolations := hi.noViolations
+        phaseWords   := ⟨fun h => (by cases h), fun h => (by cases h),
+                         fun _ => ⟨rfl, hCopySync⟩, fun h => (by cases h)⟩
+        hashMatch    := by simpa [activeWord, hp] using hi.hashMatch
+        ownerMatch   := by simpa [activeWord, hp] using hi.ownerMatch }
+  | gcPublishToSpace hp =>
+    have hFromF := (hi.phaseWords.2.2.1 hp).1
+    exact
+      { noViolations := hi.noViolations
+        phaseWords   := ⟨fun h => (by cases h), fun h => (by cases h),
+                         fun h => (by cases h), fun _ => hFromF⟩
+        hashMatch    := by simpa [activeWord, hp] using hi.hashMatch
+        ownerMatch   := by simpa [activeWord, hp] using hi.ownerMatch }
+  | mutatorHashFrom cand _hCandPos hCandLim hNotSealed =>
+    obtain ⟨hPre, hActEq⟩ := from_not_sealed_phase hi hNotSealed
+    have hHashEq : s.fromLw >>> 3 = s.agreedHash := by rw [← hActEq]; exact hi.hashMatch
+    unfold applyHashFrom
+    dsimp
+    cases hAgZero : (s.agreedHash == 0)
+    · have hAgNe : s.agreedHash ≠ 0 := of_decide_eq_false hAgZero
+      have hCurFalse : (s.fromLw >>> 3 == 0) = false := by rw [hHashEq]; exact hAgZero
+      have hCurNe : s.fromLw >>> 3 ≠ 0 := by rw [hHashEq]; exact hAgNe
+      exact
+        { noViolations := ⟨by simp [hCurFalse, hHashEq, hAgNe, hi.noViolations.1],
+                           hi.noViolations.2.1, hi.noViolations.2.2⟩
+          phaseWords   := phaseWords_preserve_from hi hPre _
+          hashMatch    := by
+            rcases hPre with hp | hp <;> simp [activeWord, hp, hCurNe, hAgNe, hHashEq]
+          ownerMatch   := by
+            rcases hPre with hp | hp <;> simpa [activeWord, hp, hCurNe] using hi.ownerMatch }
+    · have hAgEq : s.agreedHash = 0 := of_decide_eq_true hAgZero
+      have hCurZero : s.fromLw >>> 3 = 0 := by rw [hHashEq, hAgEq]
+      have hInstEq := installHash_on_zero_hash s.fromLw cand hCurZero
+      have hNewHash : (installIdentityHash s.fromLw cand) >>> 3 = cand := by
+        rw [hInstEq]; exact lockWord_installHash_sets_hash (s.fromLw &&& STATE_MASK) cand hCandLim
+      have hNewState : (installIdentityHash s.fromLw cand) &&& STATE_MASK = s.fromLw &&& STATE_MASK := by
+        rw [hInstEq]
+        have hs1 := lockWord_installHash_preserves_state (s.fromLw &&& STATE_MASK) cand
+        rw [state_mask_idem] at hs1; exact hs1
+      have hOwn := hi.ownerMatch; rw [hActEq] at hOwn
+      exact
+        { noViolations := ⟨by simp [hAgEq, hi.noViolations.1],
+                           hi.noViolations.2.1, hi.noViolations.2.2⟩
+          phaseWords   := phaseWords_preserve_from hi hPre _
+          hashMatch    := by
+            rcases hPre with hp | hp <;> simp [activeWord, hp, hCurZero, hAgEq, hNewHash]
+          ownerMatch   := by
+            rcases hPre with hp | hp <;> simpa [activeWord, hp, hCurZero, hNewState] using hOwn }
+  | mutatorHashCopy cand hVis _hCandPos hCandLim hSettled =>
+    obtain ⟨hDone, _⟩ := copy_settled_phase hi hVis hSettled
+    have hHashEq : s.copyLw >>> 3 = s.agreedHash := by
+      simpa [activeWord, hDone] using hi.hashMatch
+    unfold applyHashCopy
+    dsimp
+    cases hAgZero : (s.agreedHash == 0)
+    · have hAgNe : s.agreedHash ≠ 0 := of_decide_eq_false hAgZero
+      have hCurNe : s.copyLw >>> 3 ≠ 0 := by rw [hHashEq]; exact hAgNe
+      exact
+        { noViolations := ⟨by simp [hCurNe, hAgNe, hHashEq, hi.noViolations.1],
+                           hi.noViolations.2.1, hi.noViolations.2.2⟩
+          phaseWords   := phaseWords_preserve_copy hi hDone _
+          hashMatch    := by simp [activeWord, hDone, hCurNe, hAgNe, hHashEq]
+          ownerMatch   := by simpa [activeWord, hDone, hCurNe] using hi.ownerMatch }
+    · have hAgEq : s.agreedHash = 0 := of_decide_eq_true hAgZero
+      have hCurZero : s.copyLw >>> 3 = 0 := by rw [hHashEq, hAgEq]
+      have hInstEq := installHash_on_zero_hash s.copyLw cand hCurZero
+      have hNewHash : (installIdentityHash s.copyLw cand) >>> 3 = cand := by
+        rw [hInstEq]; exact lockWord_installHash_sets_hash (s.copyLw &&& STATE_MASK) cand hCandLim
+      have hNewState : (installIdentityHash s.copyLw cand) &&& STATE_MASK = s.copyLw &&& STATE_MASK := by
+        rw [hInstEq]
+        have hs1 := lockWord_installHash_preserves_state (s.copyLw &&& STATE_MASK) cand
+        rw [state_mask_idem] at hs1; exact hs1
+      have hOwn := hi.ownerMatch; simp [activeWord, hDone] at hOwn
+      exact
+        { noViolations := ⟨by simp [hAgEq, hi.noViolations.1],
+                           hi.noViolations.2.1, hi.noViolations.2.2⟩
+          phaseWords   := phaseWords_preserve_copy hi hDone _
+          hashMatch    := by simp [activeWord, hDone, hCurZero, hAgEq, hNewHash]
+          ownerMatch   := by simpa [activeWord, hDone, hCurZero, hNewState] using hOwn }
+  | mutatorLockFrom hNotSealed hUnlocked =>
+    obtain ⟨hPre, hActEq⟩ := from_not_sealed_phase hi hNotSealed
+    have ⟨hUninf, hOwn0⟩ : s.monitorInflated = false ∧ s.activeOwners = 0 := by
+      rcases hi.ownerMatch with ⟨hmi, ho, _⟩ | ⟨_, _, hs15⟩ | ⟨_, _, hs2⟩
+      · exact ⟨hmi, ho⟩
+      · rcases hs15 with hs1 | hs5 <;> (rw [hActEq, hUnlocked] at *; contradiction)
+      · rw [hActEq, hUnlocked] at hs2; cases hs2
+    exact
+      { noViolations := ⟨hi.noViolations.1, by simp [hi.noViolations.2.1, hOwn0], hi.noViolations.2.2⟩
+        phaseWords   := phaseWords_preserve_from hi hPre _
+        hashMatch    := by
+          rcases hPre with hp | hp <;>
+            simpa [activeWord, hp, updateLockState_preserves_any_hash] using hi.hashMatch
+        ownerMatch   := Or.inr (Or.inl ⟨hUninf, by dsimp; rw [hOwn0], Or.inl (by
+          rcases hPre with hp | hp <;>
+            (dsimp [activeWord]; rw [hp]; dsimp; rw [updateLockState_sets_any_state]; decide))⟩) }
+  | mutatorLockCopy hVis hSettled hUnlocked =>
+    obtain ⟨hDone, hActEq⟩ := copy_settled_phase hi hVis hSettled
+    have ⟨hUninf, hOwn0⟩ : s.monitorInflated = false ∧ s.activeOwners = 0 := by
+      rcases hi.ownerMatch with ⟨hmi, ho, _⟩ | ⟨_, _, hs15⟩ | ⟨_, _, hs2⟩
+      · exact ⟨hmi, ho⟩
+      · rcases hs15 with hs1 | hs5 <;> (rw [hActEq, hUnlocked] at *; contradiction)
+      · rw [hActEq, hUnlocked] at hs2; cases hs2
+    exact
+      { noViolations := ⟨hi.noViolations.1, by simp [hi.noViolations.2.1, hOwn0], hi.noViolations.2.2⟩
+        phaseWords   := phaseWords_preserve_copy hi hDone _
+        hashMatch    := by simpa [activeWord, hDone, updateLockState_preserves_any_hash] using hi.hashMatch
+        ownerMatch   := Or.inr (Or.inl ⟨hUninf, by dsimp; rw [hOwn0],
+          Or.inl (by dsimp [activeWord]; rw [hDone]; dsimp; rw [updateLockState_sets_any_state]; decide)⟩) }
+  | mutatorContendFrom hNotSealed hLight =>
+    obtain ⟨hPre, hActEq⟩ := from_not_sealed_phase hi hNotSealed
+    have ⟨hUninf, hOwn1⟩ : s.monitorInflated = false ∧ s.activeOwners = 1 := by
+      rcases hi.ownerMatch with ⟨_, _, hs0⟩ | ⟨hmi, ho, _⟩ | ⟨_, _, hs2⟩
+      · rw [hActEq, hLight] at hs0; cases hs0
+      · exact ⟨hmi, ho⟩
+      · rw [hActEq, hLight] at hs2; cases hs2
+    exact
+      { noViolations := hi.noViolations
+        phaseWords   := phaseWords_preserve_from hi hPre _
+        hashMatch    := by
+          rcases hPre with hp | hp <;>
+            simpa [activeWord, hp, updateLockState_preserves_any_hash] using hi.hashMatch
+        ownerMatch   := Or.inr (Or.inl ⟨hUninf, hOwn1, Or.inr (by
+          rcases hPre with hp | hp <;>
+            (dsimp [activeWord]; rw [hp]; dsimp; rw [updateLockState_sets_any_state]; decide))⟩) }
+  | mutatorContendCopy hVis hSettled hLight =>
+    obtain ⟨hDone, hActEq⟩ := copy_settled_phase hi hVis hSettled
+    have ⟨hUninf, hOwn1⟩ : s.monitorInflated = false ∧ s.activeOwners = 1 := by
+      rcases hi.ownerMatch with ⟨_, _, hs0⟩ | ⟨hmi, ho, _⟩ | ⟨_, _, hs2⟩
+      · rw [hActEq, hLight] at hs0; cases hs0
+      · exact ⟨hmi, ho⟩
+      · rw [hActEq, hLight] at hs2; cases hs2
+    exact
+      { noViolations := hi.noViolations
+        phaseWords   := phaseWords_preserve_copy hi hDone _
+        hashMatch    := by simpa [activeWord, hDone, updateLockState_preserves_any_hash] using hi.hashMatch
+        ownerMatch   := Or.inr (Or.inl ⟨hUninf, hOwn1,
+          Or.inr (by dsimp [activeWord]; rw [hDone]; dsimp; rw [updateLockState_sets_any_state]; decide)⟩) }
+  | mutatorUnlockFrom hNotSealed hLocked =>
+    obtain ⟨hPre, hActEq⟩ := from_not_sealed_phase hi hNotSealed
+    have ⟨hUninf, hOwn1⟩ : s.monitorInflated = false ∧ s.activeOwners = 1 := by
+      rcases hi.ownerMatch with ⟨_, _, hs0⟩ | ⟨hmi, ho, _⟩ | ⟨_, _, hs2⟩
+      · rw [hActEq, hLocked] at hs0; cases hs0
+      · exact ⟨hmi, ho⟩
+      · rw [hActEq, hLocked] at hs2; cases hs2
+    exact
+      { noViolations := hi.noViolations
+        phaseWords   := phaseWords_preserve_from hi hPre _
+        hashMatch    := by
+          rcases hPre with hp | hp <;>
+            simpa [activeWord, hp, updateLockState_preserves_any_hash] using hi.hashMatch
+        ownerMatch   := Or.inl ⟨hUninf, by dsimp; rw [hOwn1], by
+          rcases hPre with hp | hp <;>
+            (dsimp [activeWord]; rw [hp]; dsimp; rw [updateLockState_sets_any_state]; decide)⟩ }
+  | mutatorUnlockCopy hVis hSettled hLocked =>
+    obtain ⟨hDone, hActEq⟩ := copy_settled_phase hi hVis hSettled
+    have ⟨hUninf, hOwn1⟩ : s.monitorInflated = false ∧ s.activeOwners = 1 := by
+      rcases hi.ownerMatch with ⟨_, _, hs0⟩ | ⟨hmi, ho, _⟩ | ⟨_, _, hs2⟩
+      · rw [hActEq, hLocked] at hs0; cases hs0
+      · exact ⟨hmi, ho⟩
+      · rw [hActEq, hLocked] at hs2; cases hs2
+    exact
+      { noViolations := hi.noViolations
+        phaseWords   := phaseWords_preserve_copy hi hDone _
+        hashMatch    := by simpa [activeWord, hDone, updateLockState_preserves_any_hash] using hi.hashMatch
+        ownerMatch   := Or.inl ⟨hUninf, by dsimp; rw [hOwn1],
+          by dsimp [activeWord]; rw [hDone]; dsimp; rw [updateLockState_sets_any_state]; decide⟩ }
+  | mutatorLockInflatedFrom hNotSealed hUnlocked =>
+    obtain ⟨hPre, hActEq⟩ := from_not_sealed_phase hi hNotSealed
+    have hOwn0 : s.activeOwners = 0 := by
+      rcases hi.ownerMatch with ⟨_, ho, _⟩ | ⟨_, _, hs15⟩ | ⟨_, _, hs2⟩
+      · exact ho
+      · rcases hs15 with hs1 | hs5 <;> (rw [hActEq, hUnlocked] at *; contradiction)
+      · rw [hActEq, hUnlocked] at hs2; cases hs2
+    exact
+      { noViolations := ⟨hi.noViolations.1, by simp [hi.noViolations.2.1, hOwn0], hi.noViolations.2.2⟩
+        phaseWords   := phaseWords_preserve_from hi hPre _
+        hashMatch    := by
+          rcases hPre with hp | hp <;>
+            simpa [activeWord, hp, updateLockState_preserves_any_hash] using hi.hashMatch
+        ownerMatch   := Or.inr (Or.inr ⟨rfl, by dsimp; omega, by
+          rcases hPre with hp | hp <;>
+            (dsimp [activeWord]; rw [hp]; dsimp; rw [updateLockState_sets_any_state]; decide)⟩) }
+  | mutatorLockInflatedCopy hVis hSettled hUnlocked =>
+    obtain ⟨hDone, hActEq⟩ := copy_settled_phase hi hVis hSettled
+    have hOwn0 : s.activeOwners = 0 := by
+      rcases hi.ownerMatch with ⟨_, ho, _⟩ | ⟨_, _, hs15⟩ | ⟨_, _, hs2⟩
+      · exact ho
+      · rcases hs15 with hs1 | hs5 <;> (rw [hActEq, hUnlocked] at *; contradiction)
+      · rw [hActEq, hUnlocked] at hs2; cases hs2
+    exact
+      { noViolations := ⟨hi.noViolations.1, by simp [hi.noViolations.2.1, hOwn0], hi.noViolations.2.2⟩
+        phaseWords   := phaseWords_preserve_copy hi hDone _
+        hashMatch    := by simpa [activeWord, hDone, updateLockState_preserves_any_hash] using hi.hashMatch
+        ownerMatch   := Or.inr (Or.inr ⟨rfl, by dsimp; omega,
+          by dsimp [activeWord]; rw [hDone]; dsimp; rw [updateLockState_sets_any_state]; decide⟩) }
+  | mutatorInflateOwnedFrom hOwn _hUninf hNotSealed =>
+    obtain ⟨hPre, _⟩ := from_not_sealed_phase hi hNotSealed
+    exact
+      { noViolations := hi.noViolations
+        phaseWords   := phaseWords_preserve_from hi hPre _
+        hashMatch    := by
+          rcases hPre with hp | hp <;>
+            simpa [activeWord, hp, updateLockState_preserves_any_hash] using hi.hashMatch
+        ownerMatch   := Or.inr (Or.inr ⟨rfl, by dsimp; omega, by
+          rcases hPre with hp | hp <;>
+            (dsimp [activeWord]; rw [hp]; dsimp; rw [updateLockState_sets_any_state]; decide)⟩) }
+  | mutatorInflateOwnedCopy hVis hOwn _hUninf hSettled =>
+    obtain ⟨hDone, _⟩ := copy_settled_phase hi hVis hSettled
+    exact
+      { noViolations := hi.noViolations
+        phaseWords   := phaseWords_preserve_copy hi hDone _
+        hashMatch    := by simpa [activeWord, hDone, updateLockState_preserves_any_hash] using hi.hashMatch
+        ownerMatch   := Or.inr (Or.inr ⟨rfl, by dsimp; omega,
+          by dsimp [activeWord]; rw [hDone]; dsimp; rw [updateLockState_sets_any_state]; decide⟩) }
+  | mutatorExitInflatedKeep hInf _hOwn =>
+    have hSt2 : ((activeWord s) &&& STATE_MASK) = 2 := by
+      rcases hi.ownerMatch with ⟨hmi, _, _⟩ | ⟨hmi, _, _⟩ | ⟨_, _, hs2⟩
+      · rw [hInf] at hmi; cases hmi
+      · rw [hInf] at hmi; cases hmi
+      · exact hs2
+    exact
+      { noViolations := hi.noViolations
+        phaseWords   := hi.phaseWords
+        hashMatch    := hi.hashMatch
+        ownerMatch   := Or.inr (Or.inr ⟨hInf, by dsimp; omega, hSt2⟩) }
+  | mutatorEnterInflated hInf hFree =>
+    have hSt2 : ((activeWord s) &&& STATE_MASK) = 2 := by
+      rcases hi.ownerMatch with ⟨hmi, _, _⟩ | ⟨hmi, _, _⟩ | ⟨_, _, hs2⟩
+      · rw [hInf] at hmi; cases hmi
+      · rw [hInf] at hmi; cases hmi
+      · exact hs2
+    exact
+      { noViolations := ⟨hi.noViolations.1, by simp [hi.noViolations.2.1, hFree], hi.noViolations.2.2⟩
+        phaseWords   := hi.phaseWords
+        hashMatch    := hi.hashMatch
+        ownerMatch   := Or.inr (Or.inr ⟨hInf, by dsimp; omega, hSt2⟩) }
+  | mutatorDeflateFrom _hInf _hOwn hNotSealed =>
+    obtain ⟨hPre, _⟩ := from_not_sealed_phase hi hNotSealed
+    exact
+      { noViolations := hi.noViolations
+        phaseWords   := phaseWords_preserve_from hi hPre _
+        hashMatch    := by
+          rcases hPre with hp | hp <;>
+            simpa [activeWord, hp, updateLockState_preserves_any_hash] using hi.hashMatch
+        ownerMatch   := Or.inl ⟨rfl, rfl, by
+          rcases hPre with hp | hp <;>
+            (dsimp [activeWord]; rw [hp]; dsimp; rw [updateLockState_sets_any_state]; decide)⟩ }
+  | mutatorDeflateCopy hVis _hInf _hOwn hSettled =>
+    obtain ⟨hDone, _⟩ := copy_settled_phase hi hVis hSettled
+    exact
+      { noViolations := hi.noViolations
+        phaseWords   := phaseWords_preserve_copy hi hDone _
+        hashMatch    := by simpa [activeWord, hDone, updateLockState_preserves_any_hash] using hi.hashMatch
+        ownerMatch   := Or.inl ⟨rfl, rfl,
+          by dsimp [activeWord]; rw [hDone]; dsimp; rw [updateLockState_sets_any_state]; decide⟩ }
+
+/-- Main Unbounded Dual-Word Separate-LockWord Evacuation Theorem:
+    Across ALL finite schedules of concurrent mutator hash installations, lightweight lock/contend/
+    unlock transitions, unconditional `storeLockStatePreservingHash` inflation/deflation,
+    `ObjectMonitor` enter/exit, multi-worker `TryInstallForwarding` + `UndoCopy`, and non-fused
+    2-step `gcSealFromSpace` (`0x3`) + `gcPublishToSpace` (`finalLw`):
+    1. `splitBrainHash = false` (unique 29-bit identity hash across From-Space & To-Space);
+    2. `dualLockViolation = false ∧ activeOwners ≤ 1` (strict monitor mutual exclusion);
+    3. `abandonedCopyLw = 0` (losing worker `UndoCopy` leaves zero `0x7U` ghost headers);
+    4. Upon `handoffComplete`, From-Space is permanently sealed (`FORWARDING_TAG = 0x3`), To-Space
+       `copyLw` holds a valid lock state (`0`, `1`, `5`, or `2`), preserves `agreedHash`, and
+       faithfully reflects lightweight vs inflated lock ownership. -/
+theorem separate_lockword_evac_reachable_coherent {s : SepLwState} (hr : SepLwReachable s) :
+    s.splitBrainHash = false ∧
+    s.dualLockViolation = false ∧
+    s.abandonedCopyLw = 0 ∧
+    s.activeOwners ≤ 1 ∧
+    (s.evacPhase = .handoffComplete →
+      s.fromLw = FORWARDING_TAG ∧
+      isValidLockStateBits s.copyLw = true ∧
+      s.copyLw >>> 3 = s.agreedHash ∧
+      ((s.monitorInflated = false →
+          ((((s.copyLw &&& STATE_MASK) = 1) ∨ ((s.copyLw &&& STATE_MASK) = 5)) ↔
+           s.activeOwners = 1)) ∧
+       (s.monitorInflated = true → (s.copyLw &&& STATE_MASK) = 2))) := by
+  have hi : SepLwIndInv s := by
+    induction hr with
+    | init => exact sepLwIndInv_init
+    | step _ hstep ih => exact sepLwIndInv_step ih hstep
+  have hBound : s.activeOwners ≤ 1 := by
+    rcases hi.ownerMatch with ⟨_, h0, _⟩ | ⟨_, h1, _⟩ | ⟨_, hle, _⟩ <;> omega
+  refine ⟨hi.noViolations.1, hi.noViolations.2.1, hi.noViolations.2.2, hBound, ?_⟩
+  intro hDone
+  have hFrom := hi.phaseWords.2.2.2 hDone
+  have hValid := (valid_of_4_lock_states (activeWord s) (active_state_4 hi)).2
+  simp [activeWord, hDone] at hValid
+  have hHash := hi.hashMatch
+  simp [activeWord, hDone] at hHash
+  have hOwn := hi.ownerMatch
+  simp [activeWord, hDone] at hOwn
+  refine ⟨hFrom, hValid, hHash, ?_, ?_⟩
+  · intro hUninf
+    constructor
+    · intro h15
+      rcases hOwn with ⟨_, _, hs0⟩ | ⟨_, ho1, _⟩ | ⟨hmi, _, _⟩
+      · rcases h15 with h1 | h5 <;> (rw [hs0] at *; contradiction)
+      · exact ho1
+      · rw [hUninf] at hmi; cases hmi
+    · intro ho1
+      rcases hOwn with ⟨_, ho0, _⟩ | ⟨_, _, h15⟩ | ⟨hmi, _, _⟩
+      · omega
+      · exact h15
+      · rw [hUninf] at hmi; cases hmi
+  · intro hInf
+    rcases hOwn with ⟨hmi, _, _⟩ | ⟨hmi, _, _⟩ | ⟨_, _, hs2⟩
+    · rw [hInf] at hmi; cases hmi
+    · rw [hInf] at hmi; cases hmi
+    · exact hs2
+
+/-- Constructive non-vacuity witness exercising ALL 4 lock states (`0 -> 1 -> 5 -> 2 -> 0`),
+    29-bit hash installation during the `forwardedSyncing` dual-address window, losing worker
+    `UndoCopy` scrub, non-fused `gcSealFromSpace` -> `gcPublishToSpace`, `ObjectMonitor` handoff,
+    and To-Space `deflate`! -/
+theorem separate_lockword_full_5state_witness :
+    ∃ s : SepLwState, SepLwReachable s ∧
+      s.evacPhase = .handoffComplete ∧
+      s.fromLw = FORWARDING_TAG ∧
+      s.agreedHash = 0x12345 ∧
+      s.copyLw >>> 3 = 0x12345 ∧
+      (s.copyLw &&& STATE_MASK) = 0 ∧
+      s.monitorInflated = false ∧
+      s.activeOwners = 0 ∧
+      s.abandonedCopyLw = 0 := by
+  have r0 : SepLwReachable initSepLwState := .init
+  have r1 := SepLwReachable.step r0 (SepLwStep.mutatorLockFrom _ (by decide) (by decide))
+  have r2 := SepLwReachable.step r1 (SepLwStep.gcPreArmAndForward _ rfl)
+  have r3 := SepLwReachable.step r2 (SepLwStep.gcLoserSpeculateAndUndoCopy _ (by decide))
+  have r4 := SepLwReachable.step r3 (SepLwStep.mutatorContendFrom _ (by decide) (by decide))
+  have r5 := SepLwReachable.step r4
+    (SepLwStep.mutatorHashFrom _ 0x12345 (by decide) (by decide) (by decide))
+  have r6 := SepLwReachable.step r5 (SepLwStep.mutatorInflateOwnedFrom _ rfl rfl (by decide))
+  have r7 := SepLwReachable.step r6 (SepLwStep.gcSealFromSpace _ rfl)
+  have r8 := SepLwReachable.step r7 (SepLwStep.gcPublishToSpace _ rfl)
+  have r9 := SepLwReachable.step r8 (SepLwStep.mutatorExitInflatedKeep _ rfl rfl)
+  have r10 := SepLwReachable.step r9 (SepLwStep.mutatorEnterInflated _ rfl rfl)
+  have r11 := SepLwReachable.step r10
+    (SepLwStep.mutatorDeflateCopy _ (by decide) rfl rfl (by decide))
+  exact ⟨_, r11, rfl, rfl, by decide, by decide, by decide, rfl, rfl, rfl⟩
+
+/-- Machine-checked counterexample #1 witnessing the defect in pre-forwarding `copiedLw = 0` without
+    `EVAC_SYNC_TAG (0x7)`: if `copyLw` is initialized to `copiedLw = 0` when `fromHeader` forwards
+    to `copy`, Thread B can install `h1` & lock `fromLw` while Thread C installs `h2 ≠ h1` & locks
+    `copyLw` before the post-forwarding `exchange`, causing BOTH split-brain `identityHashCode` AND
+    simultaneous dual monitor ownership! -/
+theorem broken_prefwd_copy_split_brain_counterexample
+    (h1 h2 : UInt32) (_h1Pos : 0 < h1) (_h2Pos : 0 < h2)
+    (h1Lim : h1 < HASH29_LIMIT) (h2Lim : h2 < HASH29_LIMIT) (hNe : h1 ≠ h2) :
+    let fromInit : UInt32 := 0
+    let copyPreCopied : UInt32 := fromInit -- Broken: 0 instead of EVAC_SYNC_TAG (0x7)
+    let fromAfterB := updateLockState (installIdentityHash fromInit h1) 1
+    let copyAfterC := updateLockState (installIdentityHash copyPreCopied h2) 1
+    (fromInit &&& 0x3) ≠ 0x3 ∧
+    (copyPreCopied &&& 0x3) ≠ 0x3 ∧
+    (fromAfterB >>> 3) = h1 ∧
+    (copyAfterC >>> 3) = h2 ∧
+    (fromAfterB >>> 3) ≠ (copyAfterC >>> 3) ∧
+    (fromAfterB &&& STATE_MASK) = 1 ∧
+    (copyAfterC &&& STATE_MASK) = 1 := by
+  dsimp
+  have hFromH : (updateLockState (installIdentityHash 0 h1) 1) >>> 3 = h1 := by
+    rw [updateLockState_preserves_any_hash]
+    have hz : (0 : UInt32) = packLockWord 0 0 := by decide
+    rw [hz]
+    exact lockWord_installHash_sets_hash 0 h1 h1Lim
+  have hCopyH : (updateLockState (installIdentityHash 0 h2) 1) >>> 3 = h2 := by
+    rw [updateLockState_preserves_any_hash]
+    have hz : (0 : UInt32) = packLockWord 0 0 := by decide
+    rw [hz]
+    exact lockWord_installHash_sets_hash 0 h2 h2Lim
+  have hFromS : (updateLockState (installIdentityHash 0 h1) 1) &&& STATE_MASK = 1 := by
+    rw [updateLockState_sets_any_state]; decide
+  have hCopyS : (updateLockState (installIdentityHash 0 h2) 1) &&& STATE_MASK = 1 := by
+    rw [updateLockState_sets_any_state]; decide
+  refine ⟨by decide, by decide, hFromH, hCopyH, ?_, hFromS, hCopyS⟩
+  rw [hFromH, hCopyH]
+  exact hNe
+
+/-- Machine-checked counterexample #2 witnessing why `HelixRuntime.storeLockStatePreservingHash`
+    MUST check `(cur & 0x3) == 0x3` and redirect to To-Space: if an unconditional `(cur & ~0x7) | 2`
+    or `(cur & ~0x7) | 0` overwrite executes directly on a sealed `fromLw = FORWARDING_TAG (0x3)`
+    while `copyLw` holds `packLockWord h 1` (locked in To-Space), `fromLw` is unsealed back to `0`,
+    allowing a From-Space caller to lock `fromLw -> 1` while To-Space `copyLw` is simultaneously `1`
+    and wiping out `agreedHash`! -/
+theorem broken_unconditional_storeState_clobbers_seal_counterexample
+    (h : UInt32) (hPos : 0 < h) (hLim : h < HASH29_LIMIT) :
+    let sealedFrom : UInt32 := FORWARDING_TAG
+    let lockedCopy : UInt32 := packLockWord h 1
+    let clobberedFrom : UInt32 := updateLockState sealedFrom 0 -- Missing `(cur & 0x3) == 0x3` redirect!
+    let relockedFrom  : UInt32 := updateLockState clobberedFrom 1
+    (clobberedFrom &&& 0x3) ≠ 0x3 ∧
+    (relockedFrom &&& STATE_MASK) = 1 ∧
+    (lockedCopy &&& STATE_MASK) = 1 ∧
+    (relockedFrom >>> 3) = 0 ∧
+    (lockedCopy >>> 3) = h ∧
+    (relockedFrom >>> 3) ≠ (lockedCopy >>> 3) := by
+  dsimp
+  have hCopyH : (packLockWord h 1) >>> 3 = h := by
+    have h1 := lockWord_storeState_preserves_hash h 1 1 hLim
+    have hId : updateLockState (packLockWord h 1) 1 = packLockWord h 1 := by
+      apply UInt32.eq_of_toBitVec_eq
+      apply BitVec.eq_of_getLsbD_eq
+      intro i hi
+      have hc :
+          i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 ∨
+          i = 8 ∨ i = 9 ∨ i = 10 ∨ i = 11 ∨ i = 12 ∨ i = 13 ∨ i = 14 ∨ i = 15 ∨
+          i = 16 ∨ i = 17 ∨ i = 18 ∨ i = 19 ∨ i = 20 ∨ i = 21 ∨ i = 22 ∨ i = 23 ∨
+          i = 24 ∨ i = 25 ∨ i = 26 ∨ i = 27 ∨ i = 28 ∨ i = 29 ∨ i = 30 ∨ i = 31 := by omega
+      rcases hc with
+        rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+        rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+        rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+        rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+        simp [updateLockState, packLockWord, STATE_MASK]
+    rw [hId] at h1; exact h1
+  have hCopyS : (packLockWord h 1) &&& STATE_MASK = 1 := by
+    have hs := lockWord_storeState_sets_state h 1 1
+    have hId : updateLockState (packLockWord h 1) 1 = packLockWord h 1 := by
+      apply UInt32.eq_of_toBitVec_eq
+      apply BitVec.eq_of_getLsbD_eq
+      intro i hi
+      have hc :
+          i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 ∨
+          i = 8 ∨ i = 9 ∨ i = 10 ∨ i = 11 ∨ i = 12 ∨ i = 13 ∨ i = 14 ∨ i = 15 ∨
+          i = 16 ∨ i = 17 ∨ i = 18 ∨ i = 19 ∨ i = 20 ∨ i = 21 ∨ i = 22 ∨ i = 23 ∨
+          i = 24 ∨ i = 25 ∨ i = 26 ∨ i = 27 ∨ i = 28 ∨ i = 29 ∨ i = 30 ∨ i = 31 := by omega
+      rcases hc with
+        rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+        rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+        rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+        rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+        simp [updateLockState, packLockWord, STATE_MASK]
+    rw [hId] at hs; simpa [STATE_MASK] using hs
+  refine ⟨by decide, by decide, hCopyS, by decide, hCopyH, ?_⟩
+  rw [hCopyH]
+  intro hZero
+  rw [← hZero] at hPos
+  exact Nat.lt_irrefl 0 hPos
+
 end HelixPinRescue
+

@@ -4531,3 +4531,461 @@ NOINLINE void test_resumed_vt_prune_table_shrink_and_tail_decay(void) {
            peakSpecCap, helixHeap.specialObjectCap, peakWeakCap,
            helixHeap.weakSlotRegionCap, grownComm, postShrinkComm);
 }
+
+// =============================================================================
+// Test 36b: Separate-LockWord Evacuation Linearizability (0x7U Pre-Arm + 0x3U
+//           Seq-Cst Seal): Split-Brain IdentityHash & Monitor Mutual Exclusion
+// =============================================================================
+#ifdef USES_LOCKWORD
+static void testSeparateLockAcquire(Object *startObj) {
+    Object *cur = startObj;
+    uint32_t syncSpins = 0U;
+    for (;;) {
+        uintptr_t hdr = HelixObject_LoadHeaderAcquire(cur);
+        if (UNLIKELY(HelixObject_IsForwardedWord(hdr))) {
+            cur = HelixObject_ResolveForwarded(cur);
+            continue;
+        }
+        _Atomic(uint32_t) *lwSlot = (_Atomic(uint32_t) *)&cur->header.lockWord;
+        uint32_t lw = atomic_load_explicit(lwSlot, memory_order_acquire);
+        if (UNLIKELY(lw == HELIX_LOCKWORD_EVAC_SYNC)) {
+            if (++syncSpins < 256U) {
+                Helix_CpuPause();
+            } else {
+                Helix_MicroYield();
+            }
+            continue;
+        }
+        if (UNLIKELY((lw & 0x3U) == 0x3U)) {
+            cur = HelixObject_ResolveForwarded(cur);
+            continue;
+        }
+        if ((lw & LOCK_WORD_STATE_MASK) != 0U) {
+            if (++syncSpins < 256U) {
+                Helix_CpuPause();
+            } else {
+                Helix_MicroYield();
+            }
+            continue;
+        }
+        uint32_t desired = (lw & ~LOCK_WORD_STATE_MASK) | 1U;
+        if (atomic_compare_exchange_weak_explicit(lwSlot, &lw, desired,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
+static void testSeparateLockRelease(Object *startObj) {
+    Object *cur = startObj;
+    uint32_t syncSpins = 0U;
+    for (;;) {
+        uintptr_t hdr = HelixObject_LoadHeaderAcquire(cur);
+        if (UNLIKELY(HelixObject_IsForwardedWord(hdr))) {
+            cur = HelixObject_ResolveForwarded(cur);
+            continue;
+        }
+        _Atomic(uint32_t) *lwSlot = (_Atomic(uint32_t) *)&cur->header.lockWord;
+        uint32_t lw = atomic_load_explicit(lwSlot, memory_order_acquire);
+        if (UNLIKELY(lw == HELIX_LOCKWORD_EVAC_SYNC)) {
+            if (++syncSpins < 256U) {
+                Helix_CpuPause();
+            } else {
+                Helix_MicroYield();
+            }
+            continue;
+        }
+        if (UNLIKELY((lw & 0x3U) == 0x3U)) {
+            cur = HelixObject_ResolveForwarded(cur);
+            continue;
+        }
+        assert((lw & LOCK_WORD_STATE_MASK) == 1U);
+        uint32_t desired = lw & ~LOCK_WORD_STATE_MASK;
+        if (atomic_compare_exchange_weak_explicit(lwSlot, &lw, desired,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct EvacSyncReleaseArg {
+    Object *copyObj;
+    uint32_t finalLw;
+    atomic_bool entered;
+} EvacSyncReleaseArg;
+
+static void *evacSyncDelayedReleaser(void *raw) {
+    EvacSyncReleaseArg *a = (EvacSyncReleaseArg *)raw;
+    atomic_store_explicit(&a->entered, true, memory_order_release);
+    for (int i = 0; i < 64; i++) {
+        Helix_CpuPause();
+    }
+    thread_yield();
+    atomic_store_explicit((_Atomic(uint32_t) *)&a->copyObj->header.lockWord,
+                          a->finalLw, memory_order_release);
+    return NULL;
+}
+
+#define SEP_LW_BATCH 128U
+
+typedef struct SepLwRaceShared {
+    TestNode *origObjs[SEP_LW_BATCH];
+    _Atomic(uintptr_t) copies[SEP_LW_BATCH];
+    int32_t fromHashes[SEP_LW_BATCH];
+    int32_t toHashes[SEP_LW_BATCH];
+    atomic_int activeHolders[SEP_LW_BATCH];
+    uint32_t protectedCounter[SEP_LW_BATCH];
+    atomic_int readyCount;
+    atomic_bool go;
+} SepLwRaceShared;
+
+static void *sepLwFromHasherThread(void *raw) {
+    SepLwRaceShared *s = (SepLwRaceShared *)raw;
+    atomic_fetch_add_explicit(&s->readyCount, 1, memory_order_acq_rel);
+    while (!atomic_load_explicit(&s->go, memory_order_acquire)) {
+        Helix_CpuPause();
+    }
+    for (size_t i = 0; i < SEP_LW_BATCH; i++) {
+        s->fromHashes[i] =
+            scalanative_GC_helix_identity_hash_code(s->origObjs[i]);
+    }
+    return NULL;
+}
+
+static void *sepLwLockerThread(void *raw) {
+    SepLwRaceShared *s = (SepLwRaceShared *)raw;
+    atomic_fetch_add_explicit(&s->readyCount, 1, memory_order_acq_rel);
+    while (!atomic_load_explicit(&s->go, memory_order_acquire)) {
+        Helix_CpuPause();
+    }
+    for (size_t i = 0; i < SEP_LW_BATCH; i++) {
+        testSeparateLockAcquire((Object *)s->origObjs[i]);
+        int prev = atomic_fetch_add_explicit(&s->activeHolders[i], 1,
+                                             memory_order_acq_rel);
+        assert(prev == 0);
+        // Non-atomic read-modify-write inside lightweight monitor critical
+        // section: TSan & value check both catch any broken mutual exclusion
+        // across From-Space -> To-Space lockWord handoff!
+        s->protectedCounter[i] += 1U;
+        Helix_CpuPause();
+        int after = atomic_fetch_sub_explicit(&s->activeHolders[i], 1,
+                                              memory_order_acq_rel);
+        assert(after == 1);
+        testSeparateLockRelease((Object *)s->origObjs[i]);
+    }
+    return NULL;
+}
+
+typedef struct SepLwLiveStressShared {
+    _Atomic(uintptr_t) arrRoot;
+    int32_t expectedHashes[256];
+    atomic_int activeHolders[256];
+    uint64_t protectedCounts[256];
+    atomic_bool stop;
+} SepLwLiveStressShared;
+
+static void *sepLwLiveMutatorWorker(void *raw) {
+    SepLwLiveStressShared *s = (SepLwLiveStressShared *)raw;
+    uint64_t iter = 0;
+    while (!atomic_load_explicit(&s->stop, memory_order_acquire)) {
+        ArrayHeader *arr = (ArrayHeader *)helixLoadRef(&s->arrRoot);
+        if (arr != NULL) {
+            HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(arr + 1);
+            for (size_t k = 0; k < 32U; k++) {
+                size_t idx = (size_t)((iter * 31ULL + k * 7ULL) & 255ULL);
+                TestNode *n = (TestNode *)helixLoadRef(&slots[idx]);
+                assert(n != NULL);
+                int32_t h = scalanative_GC_helix_identity_hash_code(n);
+                assert(h == s->expectedHashes[idx]);
+                testSeparateLockAcquire((Object *)n);
+                int prev = atomic_fetch_add_explicit(&s->activeHolders[idx], 1,
+                                                     memory_order_acq_rel);
+                assert(prev == 0);
+                s->protectedCounts[idx] += 1ULL;
+                int after = atomic_fetch_sub_explicit(&s->activeHolders[idx], 1,
+                                                      memory_order_acq_rel);
+                assert(after == 1);
+                testSeparateLockRelease((Object *)n);
+            }
+        }
+        // Allocate Young churn to force continuous Young + Old evacuations.
+        for (int a = 0; a < 16; a++) {
+            (void)allocNode(36900000ULL + (iter & 4095ULL));
+        }
+        scalanative_GC_yield();
+        iter++;
+    }
+    return NULL;
+}
+#endif
+#endif
+
+NOINLINE void test_separate_lockword_evac_hash_and_lock_linearizability(void) {
+    printf("[Test 36b] Separate-LockWord Evacuation Linearizability (0x7U "
+           "Pre-Arm + 0x3U Seal)...\n");
+
+    assert(HELIX_LOCKWORD_EVAC_SYNC == 0x7U);
+    assert(HELIX_FORWARDING_TAG == 0x3U);
+    assert((HELIX_LOCKWORD_EVAC_SYNC & (uint32_t)HELIX_FORWARDING_TAG) ==
+           (uint32_t)HELIX_FORWARDING_TAG);
+
+#if defined(USES_SEPARATE_LOCKWORD) &&                                         \
+    defined(SCALANATIVE_MULTITHREADING_ENABLED)
+    // -------------------------------------------------------------------------
+    // Part A: Deterministic unit verification of 0x7U EVAC_SYNC spin-out and
+    //         0x3U FORWARDING_TAG redirect on separate lockWord headers.
+    // -------------------------------------------------------------------------
+    quiesceBgGcBegin();
+    {
+        TestNode *mockCopy = allocNode(368001ULL);
+        const uint32_t expectedHash = 0x13579BDFU & 0x1FFFFFFFU;
+        atomic_store_explicit((_Atomic(uint32_t) *)&mockCopy->header.lockWord,
+                              HELIX_LOCKWORD_EVAC_SYNC, memory_order_release);
+        EvacSyncReleaseArg relArg = {(Object *)mockCopy,
+                                     (expectedHash << 3) | 1U, false};
+        pthread_t relTh;
+        assert(pthread_create(&relTh, NULL, evacSyncDelayedReleaser, &relArg) ==
+               0);
+        int32_t observed = scalanative_GC_helix_identity_hash_code(mockCopy);
+        pthread_join(relTh, NULL);
+        assert(observed == (int32_t)expectedHash);
+        // Clear mock lock bit cleanly.
+        atomic_store_explicit((_Atomic(uint32_t) *)&mockCopy->header.lockWord,
+                              expectedHash << 3, memory_order_release);
+
+        // Verify 0x3U seal on From-Space redirects hash install to To-Space.
+        TestNode *fromShell = allocNode(368002ULL);
+        TestNode *toTarget = allocNode(368002ULL);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        uint32_t fromR =
+            HelixHeap_RegionIndex(&helixHeap, (uintptr_t)fromShell);
+        HelixHeap_EnsureRegionBitmapMaterialized(&helixHeap, fromR);
+        atomic_store_explicit(
+            (_Atomic(uintptr_t) *)&fromShell->header,
+            HelixObject_MakeForwardingWord((Object *)toTarget),
+            memory_order_release);
+        atomic_store_explicit((_Atomic(uint32_t) *)&fromShell->header.lockWord,
+                              (uint32_t)HELIX_FORWARDING_TAG,
+                              memory_order_seq_cst);
+        int32_t hViaFrom = scalanative_GC_helix_identity_hash_code(fromShell);
+        int32_t hViaTo = scalanative_GC_helix_identity_hash_code(toTarget);
+        assert(hViaFrom != 0);
+        assert(hViaFrom == hViaTo);
+        assert(Object_LockWord((Object *)fromShell) ==
+               (uint32_t)HELIX_FORWARDING_TAG);
+        assert((Object_LockWord((Object *)toTarget) >> 3) ==
+               (uint32_t)hViaFrom);
+        // Scrub synthetic forwarding header before continuing.
+        HelixBitmap_ClearBitAtomic(
+            &helixHeap.allocBitmap,
+            HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)fromShell));
+        HelixObject_StoreHeaderRelaxed((Object *)fromShell, 0);
+        atomic_store_explicit((_Atomic(uint32_t) *)&fromShell->header.lockWord,
+                              0U, memory_order_release);
+    }
+    quiesceBgGcEnd();
+
+    // -------------------------------------------------------------------------
+    // Part B: Controlled 4-Thread Contention Harness (Evacuator+ToHasher x
+    //         FromHasher x LockerA x LockerB) across 8 x 128 = 1,024 objects.
+    // -------------------------------------------------------------------------
+    const int nBatches = 8;
+    SepLwRaceShared *race =
+        (SepLwRaceShared *)calloc(1, sizeof(SepLwRaceShared));
+    assert(race != NULL);
+
+    for (int b = 0; b < nBatches; b++) {
+        memset(race, 0, sizeof(*race));
+        scrubStackFrame();
+        HelixCollector_CollectYoung(&helixHeap, true);
+        quiesceBgGcBegin();
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        HelixActivePool_ResetSlots(&helixHeap.activeSurvivorCopyPool);
+        atomic_store_explicit(
+            &helixHeap.evacAbortState[HELIX_EVAC_DOMAIN_YOUNG],
+            HELIX_EVAC_NORMAL, memory_order_release);
+
+        uint32_t regionIds[16];
+        size_t regionCount = 0;
+        for (size_t i = 0; i < SEP_LW_BATCH; i++) {
+            TestNode *n =
+                allocNode(36810000ULL + (uint64_t)b * 1000ULL + (uint64_t)i);
+            race->origObjs[i] = n;
+            uint32_t rId = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)n);
+            bool seen = false;
+            for (size_t k = 0; k < regionCount; k++) {
+                if (regionIds[k] == rId) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                assert(regionCount < 16U);
+                regionIds[regionCount++] = rId;
+            }
+        }
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        for (size_t k = 0; k < regionCount; k++) {
+            uint32_t rId = regionIds[k];
+            HelixHeap_EnsureRegionBitmapMaterialized(&helixHeap, rId);
+            HelixRegion_SetCyclePinned(&helixHeap.regions[rId], false);
+            atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[rId],
+                                  HELIX_CSET_YOUNG, memory_order_release);
+        }
+        // Keep scalanative_GC_helix_evac_active == 0 during this controlled
+        // race so FromHasher & Lockers deliberately enter on From-Space
+        // `origObjs[i]` right across `TryInstallForwarding` -> `exchange(0x3U)`
+        // -> `store(finalLw)`!
+        uint8_t savedEvacActive = scalanative_GC_helix_evac_active;
+        atomic_store_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active, 0,
+            memory_order_release);
+        HelixWorkQueue_Clear(&helixHeap.youngWorkQueue);
+
+        HelixAllocBuffer evacYoungPlab = {0, 0, 0, UINT32_MAX, 0};
+        HelixAllocBuffer evacOldPlab = {0, 0, 0, UINT32_MAX, 0};
+
+        pthread_t thHasher, thLockA, thLockB;
+        assert(pthread_create(&thHasher, NULL, sepLwFromHasherThread, race) ==
+               0);
+        assert(pthread_create(&thLockA, NULL, sepLwLockerThread, race) == 0);
+        assert(pthread_create(&thLockB, NULL, sepLwLockerThread, race) == 0);
+        while (atomic_load_explicit(&race->readyCount, memory_order_acquire) <
+               3) {
+            Helix_CpuPause();
+        }
+        atomic_store_explicit(&race->go, true, memory_order_release);
+
+        for (size_t i = 0; i < SEP_LW_BATCH; i++) {
+            Object *cp = HelixCollector_EvacuateObject(
+                &helixHeap, (Object *)race->origObjs[i], &evacYoungPlab,
+                &evacOldPlab);
+            atomic_store_explicit(&race->copies[i], (uintptr_t)cp,
+                                  memory_order_release);
+            race->toHashes[i] = scalanative_GC_helix_identity_hash_code(cp);
+        }
+
+        pthread_join(thHasher, NULL);
+        pthread_join(thLockA, NULL);
+        pthread_join(thLockB, NULL);
+
+        HelixHeap_RetirePlab(&helixHeap, &evacYoungPlab);
+        HelixHeap_RetirePlab(&helixHeap, &evacOldPlab);
+
+        for (size_t i = 0; i < SEP_LW_BATCH; i++) {
+            Object *orig = (Object *)race->origObjs[i];
+            Object *cp = (Object *)atomic_load_explicit(&race->copies[i],
+                                                        memory_order_acquire);
+            assert(cp != NULL && cp != orig);
+            assert(race->fromHashes[i] != 0);
+            assert(race->fromHashes[i] == race->toHashes[i]);
+            assert(scalanative_GC_helix_identity_hash_code(cp) ==
+                   race->fromHashes[i]);
+            assert(race->protectedCounter[i] == 2U);
+            assert(atomic_load_explicit(&race->activeHolders[i],
+                                        memory_order_acquire) == 0);
+            assert(Object_LockWord(orig) == (uint32_t)HELIX_FORWARDING_TAG);
+            uint32_t cpLw = Object_LockWord(cp);
+            assert((cpLw & LOCK_WORD_STATE_MASK) == 0U);
+            assert((int32_t)(cpLw >> 3) == race->fromHashes[i]);
+            verifyNode((const TestNode *)cp,
+                       36810000ULL + (uint64_t)b * 1000ULL + (uint64_t)i);
+
+            // Scrub synthetic forwarded shell cleanly.
+            HelixBitmap_ClearBitAtomic(
+                &helixHeap.allocBitmap,
+                HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)orig));
+            HelixObject_StoreHeaderRelaxed(orig, 0);
+            atomic_store_explicit((_Atomic(uint32_t) *)&orig->header.lockWord,
+                                  0U, memory_order_release);
+        }
+
+        HelixWorkQueue_Clear(&helixHeap.youngWorkQueue);
+        for (size_t k = 0; k < regionCount; k++) {
+            atomic_store_explicit(
+                (_Atomic(uint8_t) *)&helixHeap.csetTable[regionIds[k]],
+                HELIX_CSET_NONE, memory_order_release);
+        }
+        atomic_store_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
+            savedEvacActive, memory_order_release);
+        quiesceBgGcEnd();
+    }
+    free(race);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    // -------------------------------------------------------------------------
+    // Part C: End-to-End Multi-Threaded Live CollectYoung + CollectOld Stress
+    // -------------------------------------------------------------------------
+    static SepLwLiveStressShared liveShared;
+    memset(&liveShared, 0, sizeof(liveShared));
+    scalanative_GC_add_roots(&liveShared.arrRoot, &liveShared.arrRoot + 1);
+    {
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+            objArrayRtti, 256, sizeof(HelixRef_t));
+        helixStoreRef(&liveShared.arrRoot, arr);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        for (int i = 0; i < 256; i++) {
+            TestNode *n = allocNode(36850000ULL + (uint64_t)i);
+            int32_t h = scalanative_GC_helix_identity_hash_code(n);
+            assert(h != 0);
+            liveShared.expectedHashes[i] = h;
+            ArrayHeader *curA =
+                (ArrayHeader *)helixLoadRef(&liveShared.arrRoot);
+            HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(curA + 1);
+            helixStoreRef(&slots[i], n);
+        }
+    }
+    scrubStackFrame();
+
+    pthread_t liveWorkers[2];
+    for (int t = 0; t < 2; t++) {
+        assert(scalanative_GC_pthread_create(&liveWorkers[t], NULL,
+                                             sepLwLiveMutatorWorker,
+                                             &liveShared) == 0);
+    }
+    for (int c = 0; c < 4; c++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    for (int c = 0; c < 2; c++) {
+        HelixCollector_CollectOld(&helixHeap, true);
+    }
+    atomic_store_explicit(&liveShared.stop, true, memory_order_release);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    for (int t = 0; t < 2; t++) {
+        pthread_join(liveWorkers[t], NULL);
+    }
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+
+    uint64_t totalLocks = 0ULL;
+    ArrayHeader *finalArr = (ArrayHeader *)helixLoadRef(&liveShared.arrRoot);
+    HelixAtomicRef_t *finalSlots = (HelixAtomicRef_t *)(finalArr + 1);
+    for (int i = 0; i < 256; i++) {
+        TestNode *n = (TestNode *)helixLoadRef(&finalSlots[i]);
+        verifyNode(n, 36850000ULL + (uint64_t)i);
+        assert(scalanative_GC_helix_identity_hash_code(n) ==
+               liveShared.expectedHashes[i]);
+        assert((Object_LockWord((Object *)n) & LOCK_WORD_STATE_MASK) == 0U);
+        totalLocks += liveShared.protectedCounts[i];
+    }
+    assert(totalLocks > 0ULL);
+
+    atomic_store_explicit(&liveShared.arrRoot, 0, memory_order_release);
+    scalanative_GC_remove_roots(&liveShared.arrRoot, &liveShared.arrRoot + 1);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    printf("  PASS (0x7U spin + 0x3U redirect + 1024-obj 4-thread race + live "
+           "YGC/OGC locks=%llu, 0 split-brain hashes, 0 mutex races)\n",
+           (unsigned long long)totalLocks);
+#else
+    printf("  PASS (compact header or single-threaded build; sentinels "
+           "verified)\n");
+#endif
+}

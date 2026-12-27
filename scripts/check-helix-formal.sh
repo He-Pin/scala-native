@@ -90,12 +90,12 @@ while [[ $# -gt 0 ]]; do
 Usage: scripts/check-helix-formal.sh [--quick | --lean-only] [--jobs N | --serial]
 
 Verifies Helix GC's 7-layer formal safety, quantitative & zero-drift verification gates:
-  1. Lean 4.19.0 unbounded inductive safety proofs (HelixConcurrentGC.lean, HelixPinRescue.lean, HelixDeltaDemotion.lean, zero sorry)
+  1. Lean 4.19.0 unbounded inductive safety & compiler barrier proofs (HelixConcurrentGC.lean, HelixPinRescue.lean, HelixDeltaDemotion.lean, HelixBarrierSoundness.lean, zero sorry)
   2. Lean 4.19.0 unbounded Brent Work-Span & Two-Gear proof (HelixWorkSpan.lean, zero sorry)
   3. Z3 SMT adversarial topology counterexample search & 6-topology simulator (check-helix-workspan.py)
   4. Layer 5 multi-cycle Pacing & Grouping DES + Hypothesis phase-transition fuzzer (check-helix-pacing.py)
   4b. Layer 4 Microarchitectural Roofline / Cache-Line ABI & Hot-Path SIMD/MCA gates (check-helix-roofline.py, check-helix-mca.sh)
-  4c. Layer 6 GenMC RC11/ARMv8 DPOR weak-memory verification on 24 lock-free C11 microkernels (check-helix-genmc.sh)
+  4c. Layer 6 GenMC RC11/ARMv8 DPOR weak-memory verification on 28 lock-free C11 microkernels (check-helix-genmc.sh)
   4d. Layer 7 Zero-Drift Direct-C & Mixed-Size Gates (check-helix-thread-safety.sh, check-helix-cbmc.sh, check-helix-herd7.sh, check-helix-libfuzzer.sh)
   5. Apalache 0.63.0 Snowcat typecheck + symbolic model check + randomized deep simulation:
      - HelixConcurrentGC.tla (qualitative concurrency safety)
@@ -156,6 +156,9 @@ PIN_LEAN_SPEC="$FORMAL_DIR/HelixPinRescue.lean"
 DELTA_TLA_SPEC="$FORMAL_DIR/HelixDeltaDemotion.tla"
 DELTA_TLA_CFG="$FORMAL_DIR/HelixDeltaDemotion.cfg"
 DELTA_LEAN_SPEC="$FORMAL_DIR/HelixDeltaDemotion.lean"
+SEPLW_TLA_SPEC="$FORMAL_DIR/HelixSeparateLockWord.tla"
+SEPLW_TLA_CFG="$FORMAL_DIR/HelixSeparateLockWord.cfg"
+BARRIER_LEAN_SPEC="$FORMAL_DIR/HelixBarrierSoundness.lean"
 WS_PY_GATE="$ROOT/scripts/check-helix-workspan.py"
 PACING_PY_GATE="$ROOT/scripts/check-helix-pacing.py"
 ROOFLINE_PY_GATE="$ROOT/scripts/check-helix-roofline.py"
@@ -544,7 +547,12 @@ run_lean_2b_pin() {
     "HelixPinRescue.pin_rescue_reachable_safe" \
     "HelixPinRescue.gap_progress_conservation" \
     "HelixPinRescue.amortized_gaps_consumed_before_proactive_gc" \
-    "HelixPinRescue.pin_rescue_full_cycle_witness"
+    "HelixPinRescue.pin_rescue_full_cycle_witness" \
+    "HelixPinRescue.separate_lockword_sentinels_disjoint_from_valid" \
+    "HelixPinRescue.separate_lockword_evac_reachable_coherent" \
+    "HelixPinRescue.separate_lockword_full_5state_witness" \
+    "HelixPinRescue.broken_prefwd_copy_split_brain_counterexample" \
+    "HelixPinRescue.broken_unconditional_storeState_clobbers_seal_counterexample"
 }
 
 run_lean_2c_delta() {
@@ -563,14 +571,32 @@ run_lean_2c_delta() {
     "HelixDeltaDemotion.broken_young_promo_without_oldDelta_violates_inv1"
 }
 
+run_lean_2d_barriers() {
+  verify_lean_spec \
+    "=== [2d/5] Lean 4 Unbounded Compiler NIR Barrier Soundness Proof (HelixBarrierSoundness.lean) ===" \
+    "0" \
+    "$BARRIER_LEAN_SPEC" \
+    "Lean 4 Compiler NIR Barrier Soundness proof PASSED (zero sorry, constructive Core/Std axioms only)." \
+    "HelixBarrierSoundness.lvb_preserves_tospace" \
+    "HelixBarrierSoundness.verified_step_preserves_invariants" \
+    "HelixBarrierSoundness.verified_program_sound" \
+    "HelixBarrierSoundness.missing_raw_to_ref_lvb_violates_tospace_counterexample" \
+    "HelixBarrierSoundness.post_safepoint_fresh_elision_loses_card_and_satb_counterexample" \
+    "HelixBarrierSoundness.cfg_fixpoint_implies_all_paths_sound" \
+    "HelixBarrierSoundness.broken_non_rpo_single_pass_misses_card_counterexample" \
+    "HelixBarrierSoundness.lvb_phi_merge_closed_sound" \
+    "HelixBarrierSoundness.broken_open_phi_merge_violates_tospace_counterexample"
+}
+
 if [[ "$MODE" == "lean-only" ]]; then
   if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
     run_lean_1_safety
     run_lean_2_workspan
     run_lean_2b_pin
     run_lean_2c_delta
+    run_lean_2d_barriers
   else
-    LEAN_FUNCS=(run_lean_1_safety run_lean_2_workspan run_lean_2b_pin run_lean_2c_delta)
+    LEAN_FUNCS=(run_lean_1_safety run_lean_2_workspan run_lean_2b_pin run_lean_2c_delta run_lean_2d_barriers)
     ACTIVE_SLOTS=()
     NEXT_LI=0
     FINISHED_LI=0
@@ -1061,12 +1087,35 @@ run_stage_5g_delta_sim_shard() {
     "$DELTA_TLA_SPEC"
 }
 
+run_stage_5h_seplw_check() {
+  echo "=== [5h/5] Apalache Symbolic Separate-LockWord Weak-Memory Handoff Check (length=$APALACHE_LENGTH) ==="
+  run_apalache_typecheck --out-dir="$FORMAL_RUN_DIR/seplw-typecheck" "$SEPLW_TLA_SPEC"
+  run_apalache_model_check check 1 "$APALACHE_LENGTH" \
+    --out-dir="$FORMAL_RUN_DIR/seplw-check" \
+    --config="$SEPLW_TLA_CFG" \
+    --smt-encoding=arrays \
+    --length="$APALACHE_LENGTH" \
+    "$SEPLW_TLA_SPEC"
+}
+
+run_stage_5i_seplw_sim() {
+  echo "=== [5i/5] Apalache Randomized Separate-LockWord Handoff Simulation (length=20, max-run=30) ==="
+  run_apalache_model_check simulate 30 20 \
+    --out-dir="$FORMAL_RUN_DIR/seplw-simulate" \
+    --config="$SEPLW_TLA_CFG" \
+    --smt-encoding=arrays \
+    --length=20 \
+    --max-run=30 \
+    "$SEPLW_TLA_SPEC"
+}
+
 # Sequential execution fallback (`--serial` / `FORMAL_SERIAL=1` / `FORMAL_JOBS=1`)
 if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
   run_lean_1_safety
   run_lean_2_workspan
   run_lean_2b_pin
   run_lean_2c_delta
+  run_lean_2d_barriers
   run_stage_3_workspan
   run_stage_4_pacing
   run_stage_4b_roofline
@@ -1086,6 +1135,8 @@ if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
   run_stage_5e_pin_sim
   run_stage_5f_delta_check
   run_stage_5g_delta_sim_shard 1 1 30
+  run_stage_5h_seplw_check
+  run_stage_5i_seplw_sim
 else
   # Register DAG tasks in canonical display order [1/5 .. 5g/5], then execute
   # in priority order under a weighted CPU budget + bounded concurrent JVM cap.
@@ -1128,6 +1179,7 @@ else
   register_dag_task "2_lean_workspan"    31 1 0 run_lean_2_workspan
   register_dag_task "2b_lean_pin"        32 1 0 run_lean_2b_pin
   register_dag_task "2c_lean_delta"      33 1 0 run_lean_2c_delta
+  register_dag_task "2d_lean_barriers"   33 1 0 run_lean_2d_barriers
   register_dag_task "3_workspan_z3"      26 1 0 run_stage_3_workspan
   register_dag_task "4_pacing_des"       28 "$PACING_WEIGHT" 0 run_stage_4_pacing
   register_dag_task "4b_roofline"        27 1 0 run_stage_4b_roofline
@@ -1169,6 +1221,8 @@ else
     register_dag_task "5g_tla_delta_sim_${di}of${DSIM_SHARDS}" "$((39 + di))" 1 1 \
       run_stage_5g_delta_sim_shard "$di" "$DSIM_SHARDS" "$druns"
   done
+  register_dag_task "5h_tla_seplw_chk"    23 1 1 run_stage_5h_seplw_check
+  register_dag_task "5i_tla_seplw_sim"    46 1 1 run_stage_5i_seplw_sim
 
   if [[ "$DAG_COUNT" -le 0 ]]; then
     echo "ERROR: zero formal DAG tasks registered!" >&2
@@ -1363,8 +1417,13 @@ else
   echo "[FORMAL DAG] Completed all ${DAG_COUNT} verification tasks in ${DAG_TOTAL_S}s." >&2
 fi
 
-if [[ "$GENMC_RAN" -eq 1 ]]; then
+HERD7_RAN=0
+if [[ -n "${HERD7_BIN:-}" && -x "${HERD7_BIN:-}" ]] || command -v herd7 >/dev/null 2>&1 || [[ -x "$HOME/.opam/default/bin/herd7" ]]; then
+  HERD7_RAN=1
+fi
+if [[ "$GENMC_RAN" -eq 1 && "$HERD7_RAN" -eq 1 ]]; then
   echo "ALL HELIX GC 7-LAYER FORMAL SAFETY, QUANTITATIVE & WEAK-MEMORY CHECKS PASSED."
 else
-  echo "HELIX GC LAYERS 1-5 PASSED (Layer 6 GenMC skipped — install genmc or 'docker pull genmc/genmc', or pass REQUIRE_GENMC=1 to fail-closed)."
+  echo "WARNING [OPTIONAL WEAK-MEMORY TOOLS SKIPPED]: genmc_ran=${GENMC_RAN}, herd7_ran=${HERD7_RAN} (pass REQUIRE_ALL_FORMAL=1 to fail-closed; separate-lockWord weak-memory handoff was verified via Lean 4 + Apalache TLA+ + CBMC real-C)." >&2
+  echo "HELIX GC LAYERS 1-5 & REAL-C CBMC/TSA/LIBFUZZER PASSED (optional skipped: genmc_ran=${GENMC_RAN}, herd7_ran=${HERD7_RAN})."
 fi

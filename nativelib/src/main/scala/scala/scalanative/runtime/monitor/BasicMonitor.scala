@@ -99,7 +99,8 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
   def isLockedBy(thread: Thread): Boolean = {
     val obj = self
     val lockStack = currentLockStack()
-    val monitor = if (lockWord.isInflated) monitorOf(obj, lockStack) else null
+    val monitor =
+      if (LockWord.of(obj).isInflated) monitorOf(obj, lockStack) else null
     // No monitor, or deflated since: by a thread other than the current one
     if (monitor != null) monitor.isLockedBy(thread)
     else
@@ -114,42 +115,20 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
     )
   )
 
-  @alwaysinline private def lockWord: LockWord = LockWord.load(lockWordRef)
-
   /** The lock state as a plain read, to choose a path without the cost of an
    *  atomic operation. Whatever it says has to be confirmed: by a CAS, by the
    *  lock stack, or by the monitor accepting the operation.
    */
-  @alwaysinline private def stateHint: Int =
-    (if (LinktimeInfo.gc.isHelix)
-       atomic_load_int(lockWordRef, memory_order_relaxed)
-     else loadInt(lockWordRef)) & StateMask
-
-  @alwaysinline private def storeState(state: Int): Unit =
-    if (LinktimeInfo.gc.isHelix)
-      HelixRuntime.storeLockStatePreservingHash(lockWordRef, StateMask, state)
-    else
-      atomic_store_int(lockWordRef, state, memory_order_release)
+  @alwaysinline private def stateHint: Int = stateHintAt(lockWordRef)
 
   @alwaysinline private def casState(expected: Int, state: Int): Boolean =
-    if (LinktimeInfo.gc.isHelix)
-      HelixRuntime.casLockStatePreservingHash(
-        lockWordRef,
-        StateMask,
-        expected,
-        state
-      )
-    else {
-      val expectedPtr = stackalloc[Int]()
-      storeInt(expectedPtr, expected)
-      atomic_compare_exchange_int(lockWordRef, expectedPtr, state)
-    }
+    casStateAt(lockWordRef, expected, state)
 
   @nospecialize @noinline private def enterSlowPath(
       obj: Object,
       known: LockStack
   ): Unit =
-    if (known != null && stateHint == Tag.Inflated &&
+    if (known != null && stateHintOf(obj) == Tag.Inflated &&
         enterInflated(obj, known, known.thread)) ()
     else enterUninflated(obj, known)
 
@@ -180,19 +159,19 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
     var spare: ObjectMonitor = null
     var done = false
     while (!done) {
-      val word = lockWord
+      val word = LockWord.of(obj)
       if (word.isInflated) done = enterInflated(obj, lockStack, thread)
       else if (word.isUnlocked) {
         if (lockStack != null) {
           // Before the lock is taken: growing allocates
           if (lockStack.isFull) lockStack.grow()
-          else if (casState(Tag.Unlocked, Tag.Lightweight)) {
+          else if (casStateOf(obj, Tag.Unlocked, Tag.Lightweight)) {
             lockStack.pushAt(lockStack.top, obj)
             done = true
           }
         } else {
           if (spare == null) spare = new ObjectMonitor(obj)
-          done = lockInflated(lockStack, thread, spare)
+          done = lockInflated(obj, lockStack, thread, spare)
         }
       } else if (lockStack != null && reenter(obj, lockStack)) done = true
       else {
@@ -224,7 +203,7 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
     var spare: ObjectMonitor = null
     var done = false
     while (!done) {
-      val word = lockWord
+      val word = LockWord.of(obj)
       if (word.isInflated) done = enterInflated(obj, lockStack, thread)
       else if (word.isUnlocked) {
         // Taken as a monitor: other contenders then queue instead of polling
@@ -232,13 +211,13 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
           spare = new ObjectMonitor(obj)
           spare.keepInflated()
         }
-        done = lockInflated(lockStack, thread, spare)
+        done = lockInflated(obj, lockStack, thread, spare)
       } else if (spins <= 8) {
         spins += 1
         NativeThread.onSpinWait()
       } else {
         if (!word.isContended)
-          casState(Tag.Lightweight, Tag.Lightweight | ContendedMask)
+          casStateOf(obj, Tag.Lightweight, Tag.Lightweight | ContendedMask)
         thread match {
           case _: VirtualThread =>
             // Avoid pinning a carrier while contending on a lightweight lock.
@@ -259,6 +238,7 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
    *  was not published then and can be used for the next attempt.
    */
   @nospecialize private def lockInflated(
+      obj: Object,
       lockStack: LockStack,
       thread: Thread,
       monitor: ObjectMonitor
@@ -267,7 +247,7 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
     MonitorTable.reserve()
     // No allocation from here on
     MonitorTable.lock()
-    val locked = casState(Tag.Unlocked, Tag.Inflated)
+    val locked = casStateOf(obj, Tag.Unlocked, Tag.Inflated)
     if (locked) MonitorTable.insertLocked(monitor)
     MonitorTable.unlock()
     if (locked && lockStack != null) lockStack.cacheMonitor(monitor)
@@ -288,13 +268,13 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
     MonitorTable.reserve()
     // No allocation from here on. The allocations above may have run code
     // that entered and inflated this very lock.
-    if (lockWord.isInflated) monitorOf(obj, lockStack)
+    if (LockWord.of(obj).isInflated) monitorOf(obj, lockStack)
     else {
       MonitorTable.lock()
       val entries = lockStack.remove(obj)
       monitor.initOwner(lockStack.thread, entries - 1)
       MonitorTable.insertLocked(monitor)
-      storeState(Tag.Inflated)
+      storeStateOf(obj, Tag.Inflated)
       MonitorTable.unlock()
       lockStack.cacheMonitor(monitor)
       monitor
@@ -306,7 +286,7 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
       known: LockStack
   ): Unit =
     // A monitor is never in the lock stack: inflating removed its entries
-    if (known != null && stateHint == Tag.Inflated)
+    if (known != null && stateHintOf(obj) == Tag.Inflated)
       exitInflated(obj, known, known.thread)
     else exitUninflated(obj, known)
 
@@ -318,18 +298,18 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
     val monitor = monitorOf(obj, lockStack)
     // The monitor of a lock this thread holds is not deflated by another
     if (monitor == null) throwNotOwner()
-    else if (monitor.exit(thread, mayDeflate = true)) deflate(monitor)
+    else if (monitor.exit(thread, mayDeflate = true)) deflate(obj, monitor)
   }
 
   /** Releases a lock by turning its idle monitor, owned by the current thread,
    *  back into an unlocked lock word. The monitor is marked first: a thread
    *  that already found it must not take it once the lock word is free.
    */
-  private def deflate(monitor: ObjectMonitor): Unit = {
+  private def deflate(obj: Object, monitor: ObjectMonitor): Unit = {
     MonitorTable.lock()
     monitor.markDeflated()
     MonitorTable.removeLocked(monitor)
-    storeState(Tag.Unlocked)
+    storeStateOf(obj, Tag.Unlocked)
     MonitorTable.unlock()
     monitor.wakeEntrants()
   }
@@ -344,10 +324,10 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
       // Recursive entry: the header stays locked
       val recursion = lockStack.recursion(index)
       if (recursion > 0) lockStack.setRecursion(index, recursion - 1)
-      else if (casState(Tag.Lightweight, Tag.Unlocked))
+      else if (casStateOf(obj, Tag.Lightweight, Tag.Unlocked))
         lockStack.removeAt(index)
       else exitContended(obj, lockStack)
-    } else if (lockWord.isInflated) {
+    } else if (LockWord.of(obj).isInflated) {
       val thread =
         if (lockStack != null) lockStack.thread else Thread.currentThread()
       exitInflated(obj, lockStack, thread)
@@ -368,10 +348,10 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
     finally {
       if (monitor == null) {
         // Code run by the failed allocation may have inflated the lock
-        if (lockWord.isInflated) monitor = monitorOf(obj, lockStack)
+        if (LockWord.of(obj).isInflated) monitor = monitorOf(obj, lockStack)
         else {
           lockStack.remove(obj)
-          storeState(Tag.Unlocked)
+          storeStateOf(obj, Tag.Unlocked)
         }
       }
       // Inflated for its contenders, which are about to queue
@@ -389,7 +369,8 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
   private def ownedMonitor(inflate: Boolean): ObjectMonitor = {
     val obj = self
     val lockStack = currentLockStack()
-    val monitor = if (lockWord.isInflated) monitorOf(obj, lockStack) else null
+    val monitor =
+      if (LockWord.of(obj).isInflated) monitorOf(obj, lockStack) else null
     if (monitor != null) monitor
     else if (lockStack != null && lockStack.contains(obj))
       if (inflate) inflateOwned(obj, lockStack) else null
@@ -397,9 +378,10 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
   }
 
   def show: String = {
-    val word = lockWord
+    val obj = self
+    val word = LockWord.of(obj)
     val monitor =
-      if (word.isInflated) monitorOf(self, currentLockStack()) else null
+      if (word.isInflated) monitorOf(obj, currentLockStack()) else null
     if (monitor != null) monitor.toString
     else
       s"BasicMonitor(locked=${!word.isUnlocked}, contended=${word.isContended})"
@@ -407,6 +389,48 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
 }
 
 private[runtime] object BasicMonitor {
+
+  @alwaysinline private def stateHintAt(ref: RawPtr): Int =
+    (if (LinktimeInfo.gc.isHelix)
+       atomic_load_int(ref, memory_order_relaxed)
+     else loadInt(ref)) & StateMask
+
+  @alwaysinline private def stateHintOf(obj: Object): Int =
+    stateHintAt(LockWord.ref(obj))
+
+  @alwaysinline private def storeStateAt(ref: RawPtr, state: Int): Unit =
+    if (LinktimeInfo.gc.isHelix)
+      HelixRuntime.storeLockStatePreservingHash(ref, StateMask, state)
+    else
+      atomic_store_int(ref, state, memory_order_release)
+
+  @alwaysinline private def storeStateOf(obj: Object, state: Int): Unit =
+    storeStateAt(LockWord.ref(obj), state)
+
+  @alwaysinline private def casStateAt(
+      ref: RawPtr,
+      expected: Int,
+      state: Int
+  ): Boolean =
+    if (LinktimeInfo.gc.isHelix)
+      HelixRuntime.casLockStatePreservingHash(
+        ref,
+        StateMask,
+        expected,
+        state
+      )
+    else {
+      val expectedPtr = stackalloc[Int]()
+      storeInt(expectedPtr, expected)
+      atomic_compare_exchange_int(ref, expectedPtr, state)
+    }
+
+  @alwaysinline private def casStateOf(
+      obj: Object,
+      expected: Int,
+      state: Int
+  ): Boolean =
+    casStateAt(LockWord.ref(obj), expected, state)
 
   /** The lock stack of the current thread; null while the thread has no
    *  NativeThread (an external thread being adopted), such a thread locks only

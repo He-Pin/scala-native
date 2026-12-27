@@ -14,6 +14,7 @@ private[scalanative] object HelixBarriers {
       freshYoung: Set[nir.Local],
       freshSatbFree: Set[nir.Local],
       safepointFreeLoadedRefs: Set[nir.Local],
+      safepointFreeDirectRefPtrs: Set[nir.Local],
       cachedIsEvac: Option[nir.Val],
       cachedIsMarking: Option[nir.Val],
       cachedCardTableBias: Option[nir.Val],
@@ -22,6 +23,7 @@ private[scalanative] object HelixBarriers {
   object HelixBlockState {
     val Empty: HelixBlockState =
       HelixBlockState(
+        Set.empty,
         Set.empty,
         Set.empty,
         Set.empty,
