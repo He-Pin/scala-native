@@ -41,17 +41,17 @@ DEFAULT_OUT = REPO_ROOT / "target" / "Release" / "helix_bench_results" / "http4s
 
 # Full doubling ladder: (heapSize, liveSessions [pow2], serviceDurSec, oldTriggerRatio)
 TIERS = [
-    ("16M",     2048,  8, "0.40"),
-    ("32M",     4096,  8, "0.40"),
-    ("64M",     8192,  8, "0.40"),
-    ("128M",   16384,  8, "0.38"),
-    ("256M",   32768,  8, "0.38"),
-    ("512M",   65536, 10, "0.35"),
-    ("1G",    262144, 10, "0.35"),
-    ("2G",    524288, 12, "0.35"),
-    ("4G",   1048576, 12, "0.35"),
-    ("8G",   2097152, 14, "0.28"),
-    ("12G",  2097152, 14, "0.18"),
+    ("16M",     2048, 60, "0.40"),
+    ("32M",     4096, 60, "0.40"),
+    ("64M",     8192, 60, "0.40"),
+    ("128M",   16384, 60, "0.38"),
+    ("256M",   32768, 60, "0.38"),
+    ("512M",   65536, 60, "0.35"),
+    ("1G",    262144, 60, "0.35"),
+    ("2G",    524288, 60, "0.35"),
+    ("4G",   1048576, 60, "0.35"),
+    ("8G",   2097152, 60, "0.28"),
+    ("12G",  2097152, 60, "0.18"),
 ]
 
 
@@ -340,6 +340,7 @@ def main() -> int:
     ap.add_argument("--load-bin", default=None)
     ap.add_argument("--work-dir", default=str(DEFAULT_WORK_DIR))
     ap.add_argument("--tiers", default="", help="Comma-separated subset, e.g. 16M,32M,128M,4G,12G")
+    ap.add_argument("--duration", type=int, default=0, help="Override per-phase service duration seconds (0 = tier default 60s)")
     ap.add_argument("--max-stw-ms", type=float, default=1.0)
     ap.add_argument("--allow-oversubscribe", action="store_true", help="Allow tiers exceeding 85% of effective RAM")
     ap.add_argument("--fail-on-anomaly", action="store_true")
@@ -376,6 +377,10 @@ def main() -> int:
         print(f"ERROR: missing executable commix server: {commix_bin}", file=sys.stderr)
         return 2
 
+    if args.duration < 0:
+        print(f"ERROR: --duration must be >= 0 (got {args.duration})", file=sys.stderr)
+        return 2
+
     os.makedirs(args.work_dir, exist_ok=True)
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
 
@@ -386,6 +391,8 @@ def main() -> int:
         if not tiers:
             print(f"ERROR: no tiers matched '{args.tiers}'", file=sys.stderr)
             return 2
+    if args.duration > 0:
+        tiers = [(h, s, args.duration, r) for (h, s, _, r) in tiers]
 
     ram_bytes = detect_effective_ram_bytes()
     ram_limit_bytes = int(ram_bytes * 0.85)

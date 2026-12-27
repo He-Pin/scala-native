@@ -46,12 +46,13 @@ WORK_DIR = REPO_ROOT / "target" / "Debug" / "game_loop_runs"
 DEFAULT_OUT = REPO_ROOT / "target" / "Release" / "helix_bench_results" / "game_loop.json"
 
 # (tier_name, heap_sz, target_fps, live_mb, frame_alloc_kb, level_mb, bg_threads, frames, nprocs_override)
+# Default frame counts target 60s of real-time execution at each tier's target FPS.
 GAME_TIERS = [
-    ("16M_playdate_50fps",  "16M",   50,   6,   48,   2, 0, 240, "1"),
-    ("32M_mobile_60fps",    "32M",   60,  14,  160,   5, 1, 300, ""),
-    ("64M_handheld_120fps", "64M",  120,  28,  256,  10, 1, 480, ""),
-    ("256M_console_120fps", "256M", 120, 110,  768,  36, 2, 480, ""),
-    ("1G_desktop_120fps",   "1G",   120, 420, 1536, 120, 2, 480, ""),
+    ("16M_playdate_50fps",  "16M",   50,   6,   48,   2, 0, 3000, "1"),
+    ("32M_mobile_60fps",    "32M",   60,  14,  160,   5, 1, 3600, ""),
+    ("64M_handheld_120fps", "64M",  120,  28,  256,  10, 1, 7200, ""),
+    ("256M_console_120fps", "256M", 120, 110,  768,  36, 2, 7200, ""),
+    ("1G_desktop_120fps",   "1G",   120, 420, 1536, 120, 2, 7200, ""),
 ]
 
 
@@ -267,9 +268,12 @@ def main() -> int:
         default="",
         help="Comma-separated tier names (e.g. 16M_playdate_50fps,64M_handheld_120fps,256M_console_120fps,1G_desktop_120fps)",
     )
+    ap.add_argument("--helix-bin", default=None, help="Explicit pre-built Helix binary")
+    ap.add_argument("--commix-bin", default=None, help="Explicit pre-built Commix binary")
     ap.add_argument("--frames", type=int, default=0, help="Override measured frame count")
+    ap.add_argument("--duration", type=int, default=0, help="Override measured duration seconds (frames = target_fps * duration when --frames == 0)")
     ap.add_argument("--max-stw-ms", type=float, default=1.0)
-    ap.add_argument("--timeout-sec", type=float, default=180.0)
+    ap.add_argument("--timeout-sec", type=float, default=300.0)
     ap.add_argument("--rebuild", action="store_true")
     ap.add_argument("--allow-oversubscribe", action="store_true")
     ap.add_argument("--fail-on-anomaly", action="store_true")
@@ -282,12 +286,32 @@ def main() -> int:
         print(f"ERROR: invalid --profiles={args.profiles!r}; expected subset of {sorted(valid_profiles)}", file=sys.stderr)
         return 2
 
+    if args.frames < 0 or args.duration < 0 or args.timeout_sec <= 0:
+        print("ERROR: --frames and --duration must be >= 0 and --timeout-sec > 0", file=sys.stderr)
+        return 2
+
+    bins: Dict[str, Path] = {}
     targets = []
     if any(p != "commix" for p in wanted_profiles):
-        targets.append("gameLoopHelix")
+        if args.helix_bin:
+            p = Path(args.helix_bin).expanduser().resolve()
+            if not (p.is_file() and os.access(p, os.X_OK)):
+                print(f"ERROR: missing executable --helix-bin={args.helix_bin!r}", file=sys.stderr)
+                return 2
+            bins["gameLoopHelix"] = p
+        else:
+            targets.append("gameLoopHelix")
     if "commix" in wanted_profiles:
-        targets.append("gameLoopCommix")
-    bins = build_workloads(targets, rebuild=args.rebuild)
+        if args.commix_bin:
+            p = Path(args.commix_bin).expanduser().resolve()
+            if not (p.is_file() and os.access(p, os.X_OK)):
+                print(f"ERROR: missing executable --commix-bin={args.commix_bin!r}", file=sys.stderr)
+                return 2
+            bins["gameLoopCommix"] = p
+        else:
+            targets.append("gameLoopCommix")
+    if targets:
+        bins.update(build_workloads(targets, rebuild=args.rebuild))
 
     tier_filter = {t.strip() for t in args.tiers.split(",") if t.strip()} if args.tiers else set()
     tiers = [t for t in GAME_TIERS if not tier_filter or t[0] in tier_filter]
@@ -327,7 +351,14 @@ def main() -> int:
                 print(f"{profile:<15} {tier_name:<20} {'SKIP_RAM':<8}")
                 continue
 
-            eff_frames = args.frames if args.frames > 0 else frames
+            if args.frames > 0:
+                eff_frames = args.frames
+            elif args.duration > 0:
+                eff_frames = target_fps * args.duration
+            else:
+                eff_frames = frames
+            expected_dur_s = eff_frames / float(max(1, target_fps))
+            eff_timeout = max(args.timeout_sec, expected_dur_s + 120.0)
             row = run_tier(
                 profile=profile,
                 bin_path=bin_path,
@@ -340,7 +371,7 @@ def main() -> int:
                 bg_threads=bg_threads,
                 frames=eff_frames,
                 nprocs_override=nprocs_ov,
-                timeout_s=args.timeout_sec,
+                timeout_s=eff_timeout,
             )
             results[profile].append(row)
             print(

@@ -42,10 +42,10 @@ DEFAULT_OUT = REPO_ROOT / "target" / "Release" / "helix_bench_results" / "medium
 
 # (tier_name, heap_size, live_mb, region_kb, duration_sec, threads, old_trigger_ratio)
 MEDIUM_TIERS = [
-    ("64M",   "64M",    30,  256, 5, 4, "0.40"),
-    ("256M",  "256M",  140,  256, 6, 4, "0.38"),
-    ("1G",    "1G",    560,  512, 6, 4, "0.35"),
-    ("4G",    "4G",   2200, 2048, 6, 4, "0.32"),
+    ("64M",   "64M",    30,  256, 60, 4, "0.40"),
+    ("256M",  "256M",  140,  256, 60, 4, "0.38"),
+    ("1G",    "1G",    560,  512, 60, 4, "0.35"),
+    ("4G",    "4G",   2200, 2048, 60, 4, "0.32"),
 ]
 
 
@@ -223,27 +223,48 @@ def main() -> int:
         description="Benchmark Pillar #6: Bimodal Medium-Buffer Pool ((0.5R, 2.0R])"
     )
     ap.add_argument("--gc", choices=["helix", "commix", "both"], default="both")
+    ap.add_argument("--helix-bin", default=None, help="Explicit pre-built Helix binary")
+    ap.add_argument("--commix-bin", default=None, help="Explicit pre-built Commix binary")
     ap.add_argument("--tiers", default="", help="Comma-separated tiers (64M,256M,1G,4G)")
     ap.add_argument("--duration", type=int, default=0, help="Override duration seconds")
     ap.add_argument("--max-stw-ms", type=float, default=1.0)
-    ap.add_argument("--timeout-sec", type=float, default=180.0)
+    ap.add_argument("--timeout-sec", type=float, default=300.0)
     ap.add_argument("--rebuild", action="store_true")
     ap.add_argument("--allow-oversubscribe", action="store_true")
     ap.add_argument("--fail-on-anomaly", action="store_true")
     ap.add_argument("--out", default=str(DEFAULT_OUT))
     args = ap.parse_args()
 
-    if args.duration < 0:
-        print(f"ERROR: --duration must be >= 0 (got {args.duration})", file=sys.stderr)
+    if args.duration < 0 or args.timeout_sec <= 0:
+        print(
+            f"ERROR: --duration must be >= 0 and --timeout-sec > 0 (got duration={args.duration}, timeout={args.timeout_sec})",
+            file=sys.stderr,
+        )
         return 2
 
     wanted_gcs = ["helix", "commix"] if args.gc == "both" else [args.gc]
+    bins: Dict[str, Path] = {}
     targets = []
     if "helix" in wanted_gcs:
-        targets.append("mediumBufHelix")
+        if args.helix_bin:
+            p = Path(args.helix_bin).expanduser().resolve()
+            if not (p.is_file() and os.access(p, os.X_OK)):
+                print(f"ERROR: missing executable --helix-bin={args.helix_bin!r}", file=sys.stderr)
+                return 2
+            bins["mediumBufHelix"] = p
+        else:
+            targets.append("mediumBufHelix")
     if "commix" in wanted_gcs:
-        targets.append("mediumBufCommix")
-    bins = build_workloads(targets, rebuild=args.rebuild)
+        if args.commix_bin:
+            p = Path(args.commix_bin).expanduser().resolve()
+            if not (p.is_file() and os.access(p, os.X_OK)):
+                print(f"ERROR: missing executable --commix-bin={args.commix_bin!r}", file=sys.stderr)
+                return 2
+            bins["mediumBufCommix"] = p
+        else:
+            targets.append("mediumBufCommix")
+    if targets:
+        bins.update(build_workloads(targets, rebuild=args.rebuild))
 
     tier_filter = {t.strip() for t in args.tiers.split(",") if t.strip()} if args.tiers else set()
     tiers = [t for t in MEDIUM_TIERS if not tier_filter or t[0] in tier_filter]
@@ -280,6 +301,7 @@ def main() -> int:
                 continue
 
             eff_dur = args.duration if args.duration > 0 else dur_s
+            eff_timeout = max(args.timeout_sec, float(eff_dur) + 120.0)
             row = run_tier(
                 gc_kind=gc_kind,
                 bin_path=bin_path,
@@ -290,7 +312,7 @@ def main() -> int:
                 duration_sec=eff_dur,
                 threads=threads,
                 old_trig=old_trig,
-                timeout_s=args.timeout_sec,
+                timeout_s=eff_timeout,
             )
             results[gc_kind].append(row)
             print(

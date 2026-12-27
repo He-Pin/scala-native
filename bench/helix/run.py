@@ -812,7 +812,7 @@ def main() -> int:
     ap.add_argument("--out-root", default=str(RESULTS_ROOT))
     ap.add_argument("--compare", default="", help="Previous result dir to compare against")
     ap.add_argument("--max-stw-ms", type=float, default=1.0)
-    ap.add_argument("--step-timeout-sec", type=float, default=3600.0, help="Hard wall-clock watchdog per suite step")
+    ap.add_argument("--step-timeout-sec", type=float, default=14400.0, help="Hard wall-clock watchdog per suite step")
     ap.add_argument("--sjsonnet-helix-bin", default=None)
     ap.add_argument("--sjsonnet-commix-bin", default=None)
     ap.add_argument("--http4s-helix-bin", default=None)
@@ -955,7 +955,7 @@ def main() -> int:
             "--out", str(out_dir / "stress.json"),
         ]
         if args.preset == "quick":
-            cmd += ["--rounds", "1", "--warmup", "3", "--duration", "8", "--gcs", "helix"]
+            cmd += ["--rounds", "1", "--warmup", "5", "--duration", "60", "--gcs", "helix"]
         rcs["stress"] = run_step("stress", cmd, out_dir / "stress.log", env, args.step_timeout_sec, args.compact)
 
     if "fuzz" in suites:
@@ -991,7 +991,7 @@ def main() -> int:
         elif args.preset == "quick":
             cmd += ["--vt-tiers", "64M,256M,1G"]
         if args.preset == "quick":
-            cmd += ["--duration", "4"]
+            cmd += ["--duration", "60"]
         rcs["actor_vt"] = run_step("actor_vt", cmd, out_dir / "actor_vt.log", env, args.step_timeout_sec, args.compact)
 
     if "medium_buf" in suites:
@@ -1006,7 +1006,7 @@ def main() -> int:
         if args.medium_buf_tiers:
             cmd += ["--tiers", args.medium_buf_tiers]
         elif args.preset == "quick":
-            cmd += ["--tiers", "64M,256M,1G", "--duration", "4"]
+            cmd += ["--tiers", "64M,256M,1G", "--duration", "60"]
         rcs["medium_buf"] = run_step("medium_buf", cmd, out_dir / "medium_buf.log", env, args.step_timeout_sec, args.compact)
 
     if "game_loop" in suites:
@@ -1021,7 +1021,7 @@ def main() -> int:
         if args.game_loop_tiers:
             cmd += ["--tiers", args.game_loop_tiers]
         elif args.preset == "quick":
-            cmd += ["--tiers", "16M_playdate_50fps,64M_handheld_120fps,256M_console_120fps", "--frames", "240"]
+            cmd += ["--tiers", "16M_playdate_50fps,64M_handheld_120fps,256M_console_120fps", "--duration", "60"]
         rcs["game_loop"] = run_step("game_loop", cmd, out_dir / "game_loop.log", env, args.step_timeout_sec, args.compact)
 
     summary = summarize_dir(out_dir)
