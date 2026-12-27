@@ -303,6 +303,33 @@ HelixSimd_SpanDiffMarkAndCount(const _Atomic(uint64_t) *seenWords,
 #endif
 }
 
+#if defined(HELIX_SIMD_SSE2) && !defined(__SSE4_2__) &&                        \
+    (UINTPTR_MAX == UINT64_MAX)
+// Pure baseline x86_64 SSE2 exact unsigned 64-bit `(v - base) < size` for 4
+// pointer lanes without requiring `-msse4.2` (`pcmpgtq`) or `-mavx2`:
+//   `a < b  <=>  (a_hi < b_hi) || (a_hi == b_hi && a_lo < b_lo)`
+// Packs low/high 32-bit comparison results across two 128-bit vectors via
+// `shufps` and extracts all 4 lane bits in a single branchless `movmskps`.
+static inline uint32_t helixSse2CmpLtU64Mask4(__m128i diff01, __m128i diff23,
+                                              __m128i limSigned,
+                                              __m128i sign32) {
+    __m128i d01 = _mm_xor_si128(diff01, sign32);
+    __m128i d23 = _mm_xor_si128(diff23, sign32);
+    __m128i lt01 = _mm_cmpgt_epi32(limSigned, d01);
+    __m128i eq01 = _mm_cmpeq_epi32(limSigned, d01);
+    __m128i lt23 = _mm_cmpgt_epi32(limSigned, d23);
+    __m128i eq23 = _mm_cmpeq_epi32(limSigned, d23);
+    __m128 flt01 = _mm_castsi128_ps(lt01);
+    __m128 flt23 = _mm_castsi128_ps(lt23);
+    __m128 loLt = _mm_shuffle_ps(flt01, flt23, _MM_SHUFFLE(2, 0, 2, 0));
+    __m128 hiLt = _mm_shuffle_ps(flt01, flt23, _MM_SHUFFLE(3, 1, 3, 1));
+    __m128 hiEq = _mm_shuffle_ps(_mm_castsi128_ps(eq01), _mm_castsi128_ps(eq23),
+                                 _MM_SHUFFLE(3, 1, 3, 1));
+    __m128 res = _mm_or_ps(hiLt, _mm_and_ps(hiEq, loLt));
+    return (uint32_t)_mm_movemask_ps(res);
+}
+#endif
+
 // 4-wide reference slot filter: returns a 4-bit mask where bit `k` is 1 iff
 // `vals[k] != 0 && (vals[k] - heapBase) < heapSize`. Assumes `heapBase > 0`.
 static inline uint32_t HelixSimd_InHeapMask4(const uintptr_t vals[4],
@@ -347,6 +374,15 @@ static inline uint32_t HelixSimd_InHeapMask4(const uintptr_t vals[4],
     uint32_t m0 = (uint32_t)_mm_movemask_pd(_mm_castsi128_pd(c01));
     uint32_t m1 = (uint32_t)_mm_movemask_pd(_mm_castsi128_pd(c23));
     return m0 | (m1 << 2);
+#elif defined(HELIX_SIMD_SSE2) && (UINTPTR_MAX == UINT64_MAX)
+    __m128i v01 = _mm_loadu_si128((const __m128i *)&vals[0]);
+    __m128i v23 = _mm_loadu_si128((const __m128i *)&vals[2]);
+    __m128i baseV = _mm_set1_epi64x((long long)heapBase);
+    __m128i sign32 = _mm_set1_epi32((int)0x80000000U);
+    __m128i limSigned =
+        _mm_set1_epi64x((long long)(heapSize ^ 0x8000000080000000ULL));
+    return helixSse2CmpLtU64Mask4(_mm_sub_epi64(v01, baseV),
+                                  _mm_sub_epi64(v23, baseV), limSigned, sign32);
 #else
     return HelixSwar_InHeapMask4(vals, heapBase, heapSize);
 #endif
@@ -554,6 +590,20 @@ static inline uint32_t HelixSimd_InHeapMask8(const uintptr_t vals[8],
     uint32_t m2 = (uint32_t)_mm_movemask_pd(_mm_castsi128_pd(c45));
     uint32_t m3 = (uint32_t)_mm_movemask_pd(_mm_castsi128_pd(c67));
     return m0 | (m1 << 2) | (m2 << 4) | (m3 << 6);
+#elif defined(HELIX_SIMD_SSE2) && (UINTPTR_MAX == UINT64_MAX)
+    __m128i baseV = _mm_set1_epi64x((long long)heapBase);
+    __m128i sign32 = _mm_set1_epi32((int)0x80000000U);
+    __m128i limSigned =
+        _mm_set1_epi64x((long long)(heapSize ^ 0x8000000080000000ULL));
+    uint32_t m03 = helixSse2CmpLtU64Mask4(
+        _mm_sub_epi64(_mm_loadu_si128((const __m128i *)&vals[0]), baseV),
+        _mm_sub_epi64(_mm_loadu_si128((const __m128i *)&vals[2]), baseV),
+        limSigned, sign32);
+    uint32_t m47 = helixSse2CmpLtU64Mask4(
+        _mm_sub_epi64(_mm_loadu_si128((const __m128i *)&vals[4]), baseV),
+        _mm_sub_epi64(_mm_loadu_si128((const __m128i *)&vals[6]), baseV),
+        limSigned, sign32);
+    return m03 | (m47 << 4);
 #else
     return HelixSwar_InHeapMask8(vals, heapBase, heapSize);
 #endif

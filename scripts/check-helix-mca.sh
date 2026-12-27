@@ -253,8 +253,8 @@ assert cur is None, f"Unclosed MCA region `{cur}` at EOF!"
 #   - scalar: portable C11 fallback platforms (RISC-V/PPC64/etc.)
 expected = {
     "helix_card_write_barrier": (8, False),
-    "helix_in_heap_mask4": (36, mode in ("arm64", "x86_64-avx2")),
-    "helix_in_heap_mask8": (68, mode in ("arm64", "x86_64-avx2")),
+    "helix_in_heap_mask4": (36, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
+    "helix_in_heap_mask8": (68, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_filter_compressed16": (72, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_span_popcount16": (64, mode in ("arm64", "x86_64-avx2")),
     "helix_delta_dirty_mask64": (72, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),

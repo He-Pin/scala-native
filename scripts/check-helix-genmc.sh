@@ -122,6 +122,7 @@ KERNELS=(
   "stable_ref_lifecycle_dpor.c"
   "separate_lockword_evac_dpor.c"
   "active_pool_stripe_contract_dpor.c"
+  "demand_trap_arm_dpor.c"
 )
 if [[ "${#KERNELS[@]}" -eq 0 ]]; then
   echo "ERROR: KERNELS list is empty (vacuous GenMC configuration)!" >&2

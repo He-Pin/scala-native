@@ -1362,27 +1362,48 @@ bool helix_collectFullSTWImpl(HelixHeap *heap, bool callerIsMutator,
     return collectFullSTWLocked(heap, callerIsMutator, clearSoftRefs);
 }
 
+static bool helix_hasFullOomHeadroomLocked(HelixHeap *heap,
+                                           uint64_t expectedFullGcCount,
+                                           uint32_t minRegionsNeeded) {
+    if (minRegionsNeeded <= 1U) {
+        return atomic_load_explicit(&heap->freeRegionCount,
+                                    memory_order_acquire) >
+                   HelixHeap_EffectiveMutatorMinFree(heap) ||
+               (atomic_load_explicit(&heap->fullGcCount,
+                                     memory_order_acquire) !=
+                    expectedFullGcCount &&
+                HelixHeap_HasUsableRecycledGapHeadroom(heap));
+    }
+    return HelixHeap_HasContiguousFreeRunEx(heap, minRegionsNeeded, false) ||
+           atomic_load_explicit(&heap->fullGcCount, memory_order_acquire) !=
+               expectedFullGcCount;
+}
+
 bool helix_collectFullSTWOnOOMImpl(HelixHeap *heap,
                                    uint64_t expectedFullGcCount,
                                    uint32_t minRegionsNeeded) {
     helix_acquireGcCycleLock(heap, true);
-    // Abort redundant Full STW if an in-flight concurrent Young/Old GC or a
-    // sibling mutator's Full STW already restored sufficient free headroom
-    // while this thread waited for `gcCycleLock`.
-    if (minRegionsNeeded <= 1U) {
-        if (atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire) >
-                HelixHeap_EffectiveMutatorMinFree(heap) ||
-            (atomic_load_explicit(&heap->fullGcCount, memory_order_acquire) !=
-                 expectedFullGcCount &&
-             HelixHeap_HasUsableRecycledGapHeadroom(heap))) {
-            mutex_unlock(&heap->gcCycleLock);
-            return false;
-        }
-    } else if (HelixHeap_HasContiguousFreeRunEx(heap, minRegionsNeeded,
-                                                false) ||
-               atomic_load_explicit(&heap->fullGcCount, memory_order_acquire) !=
-                   expectedFullGcCount) {
+    // Fast abort if an in-flight concurrent Old GC or sibling Full STW already
+    // restored sufficient free headroom while this thread waited for
+    // `gcCycleLock`.
+    if (helix_hasFullOomHeadroomLocked(heap, expectedFullGcCount,
+                                       minRegionsNeeded)) {
         mutex_unlock(&heap->gcCycleLock);
+        return false;
+    }
+    // Block new Young GCs and drain any in-flight concurrent Young GC BEFORE
+    // committing to Full STW: while Young GC holds a transient
+    // `activeYoungToSpaceReserve`, `freeRegionCount` may temporarily sit below
+    // `EffectiveMutatorMinFree` and jump cleanly above reserve once
+    // Finish-Young reclaims its CSet.
+    atomic_store_explicit(&heap->youngGcBlocked, true, memory_order_seq_cst);
+    helix_waitYoungGcIdle(heap, true);
+    if (helix_hasFullOomHeadroomLocked(heap, expectedFullGcCount,
+                                       minRegionsNeeded)) {
+        atomic_store_explicit(&heap->youngGcBlocked, false,
+                              memory_order_release);
+        mutex_unlock(&heap->gcCycleLock);
+        HelixHeap_NotifyGcProgress(heap);
         return false;
     }
     return collectFullSTWLocked(heap, true, true);

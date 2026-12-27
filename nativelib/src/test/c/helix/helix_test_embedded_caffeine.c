@@ -10804,3 +10804,244 @@ NOINLINE void test_exit_diagnostics_atexit_flush_and_fork_safety(void) {
         "silence OK)\n");
 #endif
 }
+
+// =============================================================================
+// Test 100: Baseline SSE2 64-bit InHeapMask4/8 Parity, Demand-Armed STW Trap
+//          Quiescent/Active Handshake & Young-GC-Draining Full-STW OOM Abort
+// =============================================================================
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct Test100YoungDrainArgs {
+    HelixHeap *heap;
+    atomic_bool started;
+} Test100YoungDrainArgs;
+
+static void *test100SimulatedYoungDrainThread(void *raw) {
+    Test100YoungDrainArgs *a = (Test100YoungDrainArgs *)raw;
+    atomic_store_explicit(&a->started, true, memory_order_release);
+    // Wait briefly until `CollectFullSTWOnOOM` blocks new Young GCs and enters
+    // `helix_waitYoungGcIdle`, then release the transient To-Space reserve and
+    // finish the simulated Young GC.
+    for (int i = 0; i < 200; i++) {
+        if (atomic_load_explicit(&a->heap->youngGcBlocked,
+                                 memory_order_acquire)) {
+            break;
+        }
+#ifdef _WIN32
+        Sleep(1);
+#else
+        struct timespec ts = {0, 200000L};
+        nanosleep(&ts, NULL);
+#endif
+    }
+    atomic_store_explicit(&a->heap->activeYoungToSpaceReserve, 0U,
+                          memory_order_release);
+    atomic_store_explicit(&a->heap->youngGcActive, false, memory_order_release);
+    HelixHeap_NotifyGcProgress(a->heap);
+    return NULL;
+}
+
+typedef struct Test100TrapWorkerArgs {
+    atomic_int *readyCount;
+    atomic_bool *stopFlag;
+    atomic_int *inManagedCS;
+    uint64_t *managedWord;
+} Test100TrapWorkerArgs;
+
+static void *test100DemandTrapMutator(void *raw) {
+    Test100TrapWorkerArgs *a = (Test100TrapWorkerArgs *)raw;
+    volatile word_t anchor = 0;
+    assert(HelixMutatorThread_Init((word_t **)&anchor));
+    MutatorThread *self = currentMutatorThread;
+    atomic_fetch_add_explicit(a->readyCount, 1, memory_order_release);
+    uint64_t iter = 0ULL;
+    while (!atomic_load_explicit(a->stopFlag, memory_order_acquire)) {
+        // Alternate between active Managed loops (exercising trap arming) and
+        // Unmanaged->Admit transitions (exercising seq_cst CAS Dekker).
+        atomic_store_explicit(a->inManagedCS, 1, memory_order_relaxed);
+        (*a->managedWord)++;
+        atomic_store_explicit(a->inManagedCS, 0, memory_order_relaxed);
+        scalanative_GC_yield();
+        if ((iter & 7U) == 0U) {
+            HelixMutatorThread_SwitchState(self,
+                                           GC_MutatorThreadState_Unmanaged);
+            HelixMutatorThread_Admit(self);
+        }
+        iter++;
+    }
+    HelixMutatorThread_Delete(self);
+    return NULL;
+}
+#endif
+
+NOINLINE void test_demand_trap_arm_sse2_filter_and_young_oom_abort(void) {
+    printf("[Test 100] Baseline SSE2 64-bit InHeapMask4/8 Parity, Demand-Armed "
+           "STW Trap & Young-GC-Draining OOM Abort...\n");
+
+    // -------------------------------------------------------------------------
+    // 1. Exhaustive edge-case parity between HelixSimd_InHeapMask4/8 and
+    //    scalar HelixSwar_InHeapMask4/8 (including signed 32-bit half boundary
+    //    `0x7FFFFFFF / 0x80000000`, 4 GiB boundary, zero-size, and wraparound).
+    // -------------------------------------------------------------------------
+    const struct {
+        uintptr_t base;
+        size_t size;
+    } ranges[] = {
+        {(uintptr_t)0x10000000U, (size_t)0x04000000U},
+        {(uintptr_t)0x10000000U, (size_t)0U},
+        {(uintptr_t)0x00010000U, (size_t)0x7FFFFFFFU},
+        {(uintptr_t)0x00010000U, (size_t)0x80000000U},
+        {(uintptr_t)0x00010000U, (size_t)0x80000001U},
+#if UINTPTR_MAX == UINT64_MAX
+        {(uintptr_t)0x00007F0000000000ULL, (size_t)0x00000000FFFFFFFFULL},
+        {(uintptr_t)0x00007F0000000000ULL, (size_t)0x0000000100000000ULL},
+        {(uintptr_t)0x00007F0000000000ULL, (size_t)0x0000000100000001ULL},
+        {(uintptr_t)0x00007F007FFFFFFFULL, (size_t)0x0000000180000001ULL},
+        {(uintptr_t)0xFFFFFFFFFFF00000ULL, (size_t)0x0000000000080000ULL},
+        {(uintptr_t)0x0000000000000001ULL, (size_t)0xFFFFFFFFFFFFFFFEULL},
+#endif
+    };
+    const size_t numRanges = sizeof(ranges) / sizeof(ranges[0]);
+    for (size_t r = 0U; r < numRanges; r++) {
+        uintptr_t base = ranges[r].base;
+        size_t size = ranges[r].size;
+        uintptr_t candidates[16] = {
+            (uintptr_t)0U,
+            (uintptr_t)(base - 1U),
+            base,
+            (uintptr_t)(base + 1U),
+            (uintptr_t)(base + (size > 0U ? (size - 1U) : 0U)),
+            (uintptr_t)(base + size),
+            (uintptr_t)(base + size + 1U),
+            (uintptr_t)(base + (uintptr_t)0x7FFFFFFFU),
+            (uintptr_t)(base + (uintptr_t)0x80000000U),
+            (uintptr_t)(base + (uintptr_t)0x80000001U),
+            (uintptr_t)(base + (uintptr_t)0xFFFFFFFFU),
+            (uintptr_t)UINTPTR_MAX,
+            (uintptr_t)(UINTPTR_MAX - 1U),
+            (uintptr_t)0xDEADBEEFU,
+            (uintptr_t)(base ^ (uintptr_t)0x80000000U),
+            (uintptr_t)(base + (size >> 1)),
+        };
+        for (size_t off = 0U; off <= 8U; off++) {
+            uint32_t simd8 =
+                HelixSimd_InHeapMask8(&candidates[off], base, size);
+            uint32_t swar8 =
+                HelixSwar_InHeapMask8(&candidates[off], base, size);
+            assert(simd8 == swar8);
+            uint32_t simd4 =
+                HelixSimd_InHeapMask4(&candidates[off], base, size);
+            uint32_t swar4 =
+                HelixSwar_InHeapMask4(&candidates[off], base, size);
+            assert(simd4 == swar4);
+        }
+        // All-miss cache line (exercises SSE2 zero-hit early exit).
+        uintptr_t allZero[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        assert(HelixSimd_InHeapMask8(allZero, base, size) ==
+               HelixSwar_InHeapMask8(allZero, base, size));
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Demand-armed STW trap: quiescent skip + active Managed stop exclusion.
+    // -------------------------------------------------------------------------
+    quiesceBgGcBegin();
+    for (int i = 0; i < 16; i++) {
+        HelixSynchronizer_AcquireBlocking(true);
+        HelixSynchronizer_Release(true);
+    }
+    quiesceBgGcEnd();
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    {
+        atomic_int readyCount;
+        atomic_bool stopFlag;
+        atomic_int inManagedCS[2];
+        uint64_t managedWord[2] = {0ULL, 0ULL};
+        uint64_t lastSeen[2] = {0ULL, 0ULL};
+        atomic_init(&readyCount, 0);
+        atomic_init(&stopFlag, false);
+        atomic_init(&inManagedCS[0], 0);
+        atomic_init(&inManagedCS[1], 0);
+        pthread_t workers[2];
+        Test100TrapWorkerArgs wargs[2];
+        for (int i = 0; i < 2; i++) {
+            wargs[i].readyCount = &readyCount;
+            wargs[i].stopFlag = &stopFlag;
+            wargs[i].inManagedCS = &inManagedCS[i];
+            wargs[i].managedWord = &managedWord[i];
+            assert(pthread_create(&workers[i], NULL, test100DemandTrapMutator,
+                                  &wargs[i]) == 0);
+        }
+        HelixMutatorThread_SwitchState(currentMutatorThread,
+                                       GC_MutatorThreadState_Unmanaged);
+        while (atomic_load_explicit(&readyCount, memory_order_acquire) < 2) {
+            thread_yield();
+        }
+        HelixMutatorThread_Admit(currentMutatorThread);
+        for (int round = 0; round < 32; round++) {
+            HelixSynchronizer_AcquireBlocking(true);
+            for (int i = 0; i < 2; i++) {
+                assert(atomic_load_explicit(&inManagedCS[i],
+                                            memory_order_relaxed) == 0);
+                uint64_t v = managedWord[i];
+                assert(v >= lastSeen[i]);
+                lastSeen[i] = v;
+            }
+            HelixSynchronizer_Release(true);
+            thread_yield();
+        }
+        atomic_store_explicit(&stopFlag, true, memory_order_release);
+        HelixMutatorThread_SwitchState(currentMutatorThread,
+                                       GC_MutatorThreadState_Unmanaged);
+        for (int i = 0; i < 2; i++) {
+            assert(pthread_join(workers[i], NULL) == 0);
+        }
+        HelixMutatorThread_Admit(currentMutatorThread);
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. `HelixCollector_CollectFullSTWOnOOM` drains an in-flight Young GC and
+    //    aborts Full-STW escalation once Young GC releases its To-Space
+    //    reserve and exposes free headroom above `MinFreeReserveRegions`.
+    // -------------------------------------------------------------------------
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    uint32_t freeNow =
+        atomic_load_explicit(&helixHeap.freeRegionCount, memory_order_acquire);
+    uint32_t baseMinFree = HelixHeap_MinFreeReserveRegions(&helixHeap);
+    bool runDrainTest = (freeNow > baseMinFree);
+    uint64_t fullBefore =
+        atomic_load_explicit(&helixHeap.fullGcCount, memory_order_acquire);
+    if (runDrainTest) {
+        atomic_store_explicit(&helixHeap.activeYoungToSpaceReserve,
+                              freeNow + 4U, memory_order_release);
+        atomic_store_explicit(&helixHeap.youngGcActive, true,
+                              memory_order_release);
+    }
+    quiesceBgGcEnd();
+    if (runDrainTest) {
+        Test100YoungDrainArgs drainArgs = {.heap = &helixHeap};
+        atomic_init(&drainArgs.started, false);
+        pthread_t drainTid;
+        assert(pthread_create(&drainTid, NULL, test100SimulatedYoungDrainThread,
+                              &drainArgs) == 0);
+        while (
+            !atomic_load_explicit(&drainArgs.started, memory_order_acquire)) {
+            thread_yield();
+        }
+        bool ranFull =
+            HelixCollector_CollectFullSTWOnOOM(&helixHeap, fullBefore);
+        assert(!ranFull);
+        assert(atomic_load_explicit(&helixHeap.fullGcCount,
+                                    memory_order_acquire) == fullBefore);
+        assert(!atomic_load_explicit(&helixHeap.youngGcBlocked,
+                                     memory_order_acquire));
+        assert(pthread_join(drainTid, NULL) == 0);
+    }
+#endif
+
+    printf("  [Test 100] PASS (baseline SSE2 64-bit InHeapMask4/8 parity + "
+           "demand-armed STW trap quiescent/active exclusion + Young-GC-"
+           "draining OOM Full-STW abort OK)\n");
+}

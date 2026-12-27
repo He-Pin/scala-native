@@ -1772,7 +1772,9 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                                      memory_order_acquire) ||
                 atomic_load_explicit(&heap->oldGroupEvacActive,
                                      memory_order_acquire) ||
-                atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
+                atomic_load_explicit(&heap->oldGcActive,
+                                     memory_order_acquire) ||
+                atomic_load_explicit(&heap->bgOldRunning, memory_order_acquire);
             uint32_t waitSpan =
                 (trySuper && activeGcStalls + idleStalls == 0 && gcRunning)
                     ? HELIX_MEDIUM_SUPER_SPAN
@@ -1955,10 +1957,14 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                 *outUsedTlab = false;
                 return directMem;
             }
-            bool evacRunning = atomic_load_explicit(&heap->youngGcActive,
-                                                    memory_order_acquire) ||
-                               atomic_load_explicit(&heap->oldGroupEvacActive,
-                                                    memory_order_acquire);
+            bool evacRunning =
+                atomic_load_explicit(&heap->youngGcActive,
+                                     memory_order_acquire) ||
+                atomic_load_explicit(&heap->oldGroupEvacActive,
+                                     memory_order_acquire) ||
+                atomic_load_explicit(&heap->oldGcActive,
+                                     memory_order_acquire) ||
+                atomic_load_explicit(&heap->bgOldRunning, memory_order_acquire);
             if (medStalls < 2 || (evacRunning && medStalls < 8)) {
                 medStalls++;
                 handleAllocationStall(heap, 1U, medEntryFull, true);
@@ -2145,7 +2151,9 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         bool evacRunning =
             atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
             atomic_load_explicit(&heap->oldGroupEvacActive,
-                                 memory_order_acquire);
+                                 memory_order_acquire) ||
+            atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ||
+            atomic_load_explicit(&heap->bgOldRunning, memory_order_acquire);
         if (smallStalls < 2 || (evacRunning && smallStalls < 8)) {
             smallStalls++;
             handleAllocationStall(heap, 1U, smallEntryFull, true);

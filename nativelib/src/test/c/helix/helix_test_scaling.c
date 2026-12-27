@@ -3714,8 +3714,13 @@ NOINLINE void test_asymmetric_membarrier_safepoint_handshake(void) {
     const long needed = (long)(MEMBARRIER_CMD_PRIVATE_EXPEDITED |
                                MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED);
     long supported = syscall(SYS_membarrier, MEMBARRIER_CMD_QUERY, 0);
+#if HELIX_ADMIT_CAS_IMPLIES_SEQ_CST
+    bool envAllowed =
+        (Parse_Env_Or_Default_Long("GC_HELIX_MEMBARRIER", 0L) > 1L);
+#else
     bool envAllowed =
         (Parse_Env_Or_Default_Long("GC_HELIX_MEMBARRIER", 1L) != 0L);
+#endif
     if (!envAllowed) {
         assert(!mbEnabled);
     } else if (supported >= 0 && (supported & needed) == needed) {
