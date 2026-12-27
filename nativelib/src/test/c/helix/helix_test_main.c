@@ -97,6 +97,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_resumed_vt_prune_table_shrink_and_tail_decay},
     {"concurrency", "test_separate_lockword_evac_hash_and_lock_linearizability",
      test_separate_lockword_evac_hash_and_lock_linearizability},
+    {"concurrency", "test_weakref_callback_outside_gc_entry_stack_boundary",
+     test_weakref_callback_outside_gc_entry_stack_boundary},
 
     // Scaling suite (Tests 37-54)
     {"scaling", "test_power_of_2_work_chunks_and_medium_tlab_bypass",

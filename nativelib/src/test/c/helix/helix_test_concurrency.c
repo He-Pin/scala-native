@@ -4989,3 +4989,306 @@ NOINLINE void test_separate_lockword_evac_hash_and_lock_linearizability(void) {
            "verified)\n");
 #endif
 }
+
+// =============================================================================
+// Regression Test: Managed weakRefCallback Must Execute Outside gcEntryStackTop
+// (Full STW, Young GC, Old GC, and LIVE_ONLY HPROF Pre-Dump Full STW)
+// =============================================================================
+typedef struct WeakCbStackBoundaryState {
+    atomic_int cbCount;
+    atomic_int phase;
+    atomic_intptr_t seenGcEntryTop;
+    atomic_bool seenOldGcActive;
+    atomic_bool seenYoungGcActive;
+    atomic_bool cbEntered;
+    atomic_bool peerDone;
+    atomic_bool abortPeer;
+    _Atomic(int32_t) unparkGuardCounter;
+} WeakCbStackBoundaryState;
+
+static WeakCbStackBoundaryState g_weakCbBoundary;
+
+static NOINLINE void setupSingleDyingWeakRef(_Atomic(uintptr_t) *wrRoot) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    TestWeakRef *wr = (TestWeakRef *)scalanative_GC_alloc_small(
+        weakRefRtti, sizeof(TestWeakRef));
+    assert(wr != NULL);
+    helixStoreRef(wrRoot, wr);
+
+    // Place dying referent in its own unpinned Young region and open 4 Young
+    // regions so standalone CollectYoung also executes without skipping.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    TestNode *dying = allocNode(0xDEAD777ULL);
+    assert(dying != NULL);
+    helixRawStoreField(&wr->referent, dying);
+    for (int i = 0; i < 4; i++) {
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        (void)allocNode((uint64_t)(0xDEAD800ULL + (uint64_t)i));
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static NOINLINE void setupSingleDyingOldWeakRef(_Atomic(uintptr_t) *wrRoot,
+                                                _Atomic(uintptr_t) *keepRoot) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    TestWeakRef *wr = (TestWeakRef *)scalanative_GC_alloc_small(
+        weakRefRtti, sizeof(TestWeakRef));
+    assert(wr != NULL);
+    helixStoreRef(wrRoot, wr);
+
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    TestNode *dyingOld = allocNode(0x1234ULL);
+    assert(dyingOld != NULL);
+    helixStoreRef(keepRoot, dyingOld);
+    helixRawStoreField(&wr->referent, dyingOld);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+
+    for (int g = 0; g < HELIX_PROMOTION_AGE + 2; g++) {
+        for (int i = 0; i < 4; i++) {
+            HelixMutatorThread_RetireBuffers(currentMutatorThread);
+            (void)allocNode((uint64_t)(0xBEEF000ULL + (uint64_t)(g * 8 + i)));
+        }
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+
+    TestWeakRef *wrOld = (TestWeakRef *)helixLoadRef(wrRoot);
+    TestNode *targetOld = (TestNode *)helixLoadRef(keepRoot);
+    assert(wrOld != NULL && targetOld != NULL);
+    uint32_t wrReg = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)wrOld);
+    uint32_t targetReg =
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)targetOld);
+    assert(atomic_load(&helixHeap.regions[wrReg].state) == HELIX_REGION_OLD);
+    assert(atomic_load(&helixHeap.regions[targetReg].state) ==
+           HELIX_REGION_OLD);
+
+    // Drop the sole strong root inside this NOINLINE child frame so no
+    // TSan/compiler spill slot in the caller frame retains `targetOld`.
+    helixStoreRef(keepRoot, NULL);
+}
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+static void *weakCbBoundaryPeerThread(void *arg) {
+    (void)arg;
+    currentThreadInfo.isInitialized = true;
+    while (!atomic_load_explicit(&g_weakCbBoundary.cbEntered,
+                                 memory_order_acquire)) {
+        if (atomic_load_explicit(&g_weakCbBoundary.abortPeer,
+                                 memory_order_acquire)) {
+            return NULL;
+        }
+        scalanative_GC_yield();
+        Helix_MicroYield();
+    }
+    // Run a sibling Full STW while main thread is paused at a safepoint inside
+    // `weakRefCallback`, then reallocate across reclaimed regions and stamp
+    // synthetic `.text`-like return-address words into freshly claimed objects
+    // (mirroring `OutOfMemoryError` + `LongArray` stack-trace overwrite).
+    HelixCollector_CollectFullSTW(&helixHeap, true, true);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    uint32_t comm = HelixHeap_CommittedRegions(&helixHeap);
+    size_t perRegionBoxes = helixHeap.regionSize / sizeof(TestRawPtrHolder);
+    if (perRegionBoxes > 2048U) {
+        perRegionBoxes = 2048U;
+    }
+    size_t floodBoxes = (size_t)(comm + 2U) * 64U;
+    if (floodBoxes < perRegionBoxes) {
+        floodBoxes = perRegionBoxes;
+    }
+    for (size_t i = 0; i < floodBoxes; i++) {
+        TestRawPtrHolder *clobberBox =
+            (TestRawPtrHolder *)scalanative_GC_helix_alloc_raw_ptr_box(
+                rawPtrHolderRtti, sizeof(TestRawPtrHolder));
+        clobberBox->rawPtr = (void *)(uintptr_t)0x9D8E720ULL;
+        clobberBox->tag = 0xDEADBEEFCAFE0000ULL | (uint64_t)i;
+        TestNode *clobberNode =
+            (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+        clobberNode->magic = 0xBAD0C0FFEE000000ULL;
+        clobberNode->id = 0x9D8E720ULL;
+    }
+    scrubStackFrame();
+    atomic_store_explicit(&g_weakCbBoundary.peerDone, true,
+                          memory_order_release);
+    return NULL;
+}
+#endif
+
+static NOINLINE void weakCbBoundaryCallback(void) {
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    intptr_t entryTop =
+        atomic_load_explicit(&self->gcEntryStackTop, memory_order_acquire);
+    atomic_store_explicit(&g_weakCbBoundary.seenGcEntryTop, entryTop,
+                          memory_order_release);
+    atomic_store_explicit(
+        &g_weakCbBoundary.seenOldGcActive,
+        atomic_load_explicit(&helixHeap.oldGcActive, memory_order_acquire),
+        memory_order_release);
+    atomic_store_explicit(
+        &g_weakCbBoundary.seenYoungGcActive,
+        atomic_load_explicit(&helixHeap.youngGcActive, memory_order_acquire),
+        memory_order_release);
+    atomic_fetch_add_explicit(&g_weakCbBoundary.cbCount, 1,
+                              memory_order_acq_rel);
+
+    int phase =
+        atomic_load_explicit(&g_weakCbBoundary.phase, memory_order_acquire);
+    if (phase == 1) {
+        // Mirror `PosixThread.unpark`: allocate a stack-only `BoxedPtr`
+        // (`TestRawPtrHolder`) pointing to an `atomic_int32_t` counter plus a
+        // stack-only `TestNode`, pause at safepoints while a sibling thread
+        // runs `CollectFullSTW` + region reuse, then atomically decrement
+        // `*guardBox->rawPtr` (`UnparkGuard.exit`).
+        volatile TestRawPtrHolder *guardBox =
+            (TestRawPtrHolder *)scalanative_GC_helix_alloc_raw_ptr_box(
+                rawPtrHolderRtti, sizeof(TestRawPtrHolder));
+        guardBox->rawPtr = (void *)&g_weakCbBoundary.unparkGuardCounter;
+        guardBox->tag = 0x5AFE60A4D0001234ULL;
+        volatile TestNode *localNode = allocNode(0xC0FFEEULL);
+
+        atomic_store_explicit(&g_weakCbBoundary.cbEntered, true,
+                              memory_order_release);
+        while (!atomic_load_explicit(&g_weakCbBoundary.peerDone,
+                                     memory_order_acquire)) {
+            scalanative_GC_yield();
+            Helix_MicroYield();
+        }
+
+        TestRawPtrHolder *liveBox = (TestRawPtrHolder *)guardBox;
+        assert(liveBox->tag == 0x5AFE60A4D0001234ULL);
+        assert(liveBox->rawPtr == (void *)&g_weakCbBoundary.unparkGuardCounter);
+        int32_t prev = atomic_fetch_sub_explicit(
+            (_Atomic(int32_t) *)liveBox->rawPtr, 1, memory_order_acq_rel);
+        assert(prev == 7);
+        verifyNode((const TestNode *)localNode, 0xC0FFEEULL);
+    }
+    assert(entryTop == 0);
+}
+
+NOINLINE void test_weakref_callback_outside_gc_entry_stack_boundary(void) {
+    printf("[Test] Managed weakRefCallback executes strictly outside "
+           "gcEntryStackTop across Full/Young/Old/HPROF...\n");
+    quiesceBgGcBegin();
+    quiesceBgGcEnd();
+    bool prevInit = currentThreadInfo.isInitialized;
+    currentThreadInfo.isInitialized = true;
+
+    static _Atomic(uintptr_t) wrRoot = 0;
+    static bool rootRegistered = false;
+    if (!rootRegistered) {
+        scalanative_GC_add_roots(&wrRoot, &wrRoot + 1);
+        rootRegistered = true;
+    }
+
+    memset(&g_weakCbBoundary, 0, sizeof(g_weakCbBoundary));
+    atomic_store_explicit(&helixHeap.weakRefsCollectedPending, false,
+                          memory_order_release);
+    scalanative_GC_set_weak_references_collected_callback(
+        weakCbBoundaryCallback);
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // Part A: Concurrent Full STW while main thread is paused inside
+    // `weakRefCallback` triggered by `CollectFullSTW`.
+    atomic_store_explicit(&g_weakCbBoundary.phase, 1, memory_order_release);
+    atomic_store_explicit(&g_weakCbBoundary.unparkGuardCounter, 7,
+                          memory_order_release);
+    setupSingleDyingWeakRef(&wrRoot);
+    scrubStackFrame();
+
+    pthread_t peerTh;
+    assert(scalanative_GC_pthread_create(&peerTh, NULL,
+                                         weakCbBoundaryPeerThread, NULL) == 0);
+    HelixCollector_CollectFullSTW(&helixHeap, true, true);
+    atomic_store_explicit(&g_weakCbBoundary.abortPeer, true,
+                          memory_order_release);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    assert(pthread_join(peerTh, NULL) == 0);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+    assert(atomic_load_explicit(&g_weakCbBoundary.cbCount,
+                                memory_order_acquire) >= 1);
+    assert(atomic_load_explicit(&g_weakCbBoundary.unparkGuardCounter,
+                                memory_order_acquire) == 6);
+    assert(atomic_load_explicit(&g_weakCbBoundary.seenGcEntryTop,
+                                memory_order_acquire) == 0);
+#endif
+
+    // Part B: Young GC and Old GC mutator invocations also clear
+    // `gcEntryStackTop` and release cycle-active flags before invoking `cb()`.
+    // Drain any pending background GC requests before arming the single dying
+    // WeakReference (`cbCount == 1`).
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    quiesceBgGcEnd();
+    atomic_store_explicit(&g_weakCbBoundary.phase, 2, memory_order_release);
+    atomic_store_explicit(&g_weakCbBoundary.cbCount, 0, memory_order_release);
+    atomic_store_explicit(&g_weakCbBoundary.seenGcEntryTop, -1,
+                          memory_order_release);
+    setupSingleDyingWeakRef(&wrRoot);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(atomic_load_explicit(&g_weakCbBoundary.cbCount,
+                                memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_weakCbBoundary.seenGcEntryTop,
+                                memory_order_acquire) == 0);
+    assert(!atomic_load_explicit(&g_weakCbBoundary.seenYoungGcActive,
+                                 memory_order_acquire));
+
+    // Promote a WeakRef + referent to Old inside a NOINLINE helper frame, drop
+    // referent, scrub popped stack frames, and verify CollectOld delivers
+    // `cb()` outside `gcEntryStackTop` and after `oldGcActive` clears.
+    static _Atomic(uintptr_t) keepOldRoot = 0;
+    static bool keepRootRegistered = false;
+    if (!keepRootRegistered) {
+        scalanative_GC_add_roots(&keepOldRoot, &keepOldRoot + 1);
+        keepRootRegistered = true;
+    }
+    setupSingleDyingOldWeakRef(&wrRoot, &keepOldRoot);
+    scrubStackFrame();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    atomic_store_explicit(&g_weakCbBoundary.cbCount, 0, memory_order_release);
+    atomic_store_explicit(&g_weakCbBoundary.seenGcEntryTop, -1,
+                          memory_order_release);
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    assert(atomic_load_explicit(&g_weakCbBoundary.cbCount,
+                                memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_weakCbBoundary.seenGcEntryTop,
+                                memory_order_acquire) == 0);
+    assert(!atomic_load_explicit(&g_weakCbBoundary.seenOldGcActive,
+                                 memory_order_acquire));
+
+#ifndef SCALANATIVE_GC_HELIX_NO_MMU
+    // Part C: `HelixHeapDump_WriteHprof(..., GC_HPROF_FLAG_LIVE_ONLY)` runs a
+    // pre-dump Full STW inside `hprofEnterMutatorDumpBody`; `cb()` must be
+    // deferred until `hprofEnterMutatorDumpBody` clears `gcEntryStackTop`.
+    atomic_store_explicit(&g_weakCbBoundary.cbCount, 0, memory_order_release);
+    atomic_store_explicit(&g_weakCbBoundary.seenGcEntryTop, -1,
+                          memory_order_release);
+    setupSingleDyingWeakRef(&wrRoot);
+    scrubStackFrame();
+    char hprofPath[128];
+    snprintf(hprofPath, sizeof(hprofPath),
+             "/tmp/helix_weakcb_boundary_%d.hprof", (int)getpid());
+    assert(HelixHeapDump_WriteHprof(&helixHeap, hprofPath,
+                                    GC_HPROF_FLAG_LIVE_ONLY));
+    (void)remove(hprofPath);
+    assert(atomic_load_explicit(&g_weakCbBoundary.cbCount,
+                                memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_weakCbBoundary.seenGcEntryTop,
+                                memory_order_acquire) == 0);
+#endif
+
+    helixStoreRef(&wrRoot, NULL);
+    scalanative_GC_set_weak_references_collected_callback(testWeakCallback);
+    atomic_store_explicit(&helixHeap.weakRefsCollectedPending, false,
+                          memory_order_release);
+    currentThreadInfo.isInitialized = prevInit;
+    quiesceBgGcBegin();
+    quiesceBgGcEnd();
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    printf("  PASS (weakRefCallback runs strictly with gcEntryStackTop == 0 "
+           "across Full/Young/Old/HPROF; concurrent Full STW preserves "
+           "callback stack BoxedPtr)\n");
+}

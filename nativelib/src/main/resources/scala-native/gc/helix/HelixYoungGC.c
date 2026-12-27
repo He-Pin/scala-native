@@ -3209,7 +3209,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     HelixHeap_NotifyGcProgress(heap);
     helix_leaveUnmanagedForGcWork(switchedPostYoung);
 
-    HelixCollector_InvokePendingWeakRefCallback(heap, callerIsMutator);
+    if (!callerIsMutator) {
+        HelixCollector_InvokePendingWeakRefCallback(heap, false);
+    }
 
     GC_LOG_DEBUG("Helix Young GC #%llu: reclaimed %u/%u regions, copied %lluB, "
                  "promoted %lluB in %.2fms",

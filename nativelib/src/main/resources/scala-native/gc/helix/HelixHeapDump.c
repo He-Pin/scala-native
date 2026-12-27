@@ -2071,6 +2071,7 @@ NOINLINE bool HelixHeapDump_WriteHprof(HelixHeap *heap, const char *path,
     RegistersCapture(self->gcEntryRegisters);
     bool res = hprofEnterMutatorDumpBody(self, heap, path, flags);
     memset(&self->gcEntryRegisters, 0, sizeof(self->gcEntryRegisters));
+    HelixCollector_InvokePendingWeakRefCallback(heap, true);
     return res;
 }
 
