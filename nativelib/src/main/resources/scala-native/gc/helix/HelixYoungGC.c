@@ -567,10 +567,11 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     //     (FREE/RECLAIMING) and Chez `OLD_LEAF` regions (0 cardSnapshot reads).
     //   - Fast Gear 2: single monotonic CAS leaps straight past unallocated
     //     region tails [topCard, regionEndCard).
-    //   - ForkJoin Fine Gear: each worker claims up to 8 x 64-card quanta
-    //     (256 KiB) into its cache-line-isolated `fjPool.slots[workerId]` so
-    //     normal progression stays in L1 while idle workers dynamically halve
-    //     any busy region or giant Humongous Object[] via `TryStealHalf`.
+    //   - ForkJoin Fine Gear: each worker claims one 64-card quantum (32 KiB,
+    //     64B cache-line aligned) per cursor advance (publishing any
+    //     multi-quantum tail into `fjPool.slots[workerId]`) so concentrated
+    //     arrays and giant Humongous Object[] spans fan out across sibling
+    //     workers immediately.
     const uint32_t cardsPerRegionShift = heap->regionShift - HELIX_CARD_SHIFT;
     const size_t cardsPerRegion = (size_t)1U << cardsPerRegionShift;
     const size_t totalCards = heap->youngCardLimit;

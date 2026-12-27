@@ -4294,44 +4294,135 @@ NOINLINE void test_two_gear_cursor_and_humongous_work_span_balance(void) {
     // busy/emulated 2-vCPU CI containers where OS preemption can temporarily
     // starve helper wakeups, allow bounded warm retries without relaxing the
     // `workersWithWork >= 2` or `IF <= 2.50` assertions.
-    size_t totalScanned = 0U;
-    uint32_t ifPermille = 0U;
-    int workersWithWork = 0;
-    for (int fanAttempt = 0; fanAttempt < 5; fanAttempt++) {
-        if (fanAttempt > 0) {
-            printf("  [Note] Test 35 fanout retry %d/4 (workers=%d IF=%u)\n",
-                   fanAttempt, workersWithWork, ifPermille);
-            thread_yield();
-            populateTwoGearHumongousNodes(&humArrRoot, humLen, strideSlots);
-            scrubStackFrame();
-        }
-        assert(HelixCollector_CollectYoung(&helixHeap, true));
+    // 1. Schedule-independent deterministic Two-Gear splitter check:
+    //    Simulate P=4 virtual workers claiming slices round-robin via the
+    //    production `youngCardCursor` / `HELIX_CARD_FINE_BATCH` contract over
+    //    the live 2 MB Humongous region layout + sparseOldRoot (ZERO OS race).
+    size_t detWorkerCards[4] = {0U, 0U, 0U, 0U};
+    size_t detTotal = 0U;
+    uint32_t detWorkers = 0U;
+    size_t detMax = 0U;
+    uint32_t detIfPermille = 1000U;
+    size_t detMaxSliceWidth = 0U;
+    {
         quiesceBgGcBegin();
-        totalScanned = atomic_load_explicit(
-            &helixHeap.lastYoungCardTotalScanned, memory_order_acquire);
-        ifPermille = atomic_load_explicit(
-            &helixHeap.lastYoungCardImbalancePermille, memory_order_acquire);
-        workersWithWork = 0;
-        for (int w = 0; w <= HELIX_MAX_GC_THREADS; w++) {
-            if (atomic_load_explicit(&helixHeap.youngWorkerCardsScanned[w],
-                                     memory_order_acquire) > 0U) {
-                workersWithWork++;
+        uint32_t cprShift = helixHeap.regionShift - HELIX_CARD_SHIFT;
+        size_t cpr = (size_t)1U << cprShift;
+        uint32_t comm = HelixHeap_CommittedRegions(&helixHeap);
+        size_t totalCards = (size_t)comm << cprShift;
+        atomic_store_explicit(&helixHeap.youngCardCursor, 0U,
+                              memory_order_relaxed);
+        const size_t fineBatch = HELIX_CARD_FINE_BATCH;
+        const uintptr_t humBase = (uintptr_t)helixLoadRef(&humArrRoot);
+        const size_t humStartCard = HelixHeap_CardIndex(&helixHeap, humBase);
+        const size_t humEndCard = humStartCard + 4096U;
+        uint32_t step = 0U;
+        for (;;) {
+            size_t cur = atomic_load_explicit(&helixHeap.youngCardCursor,
+                                              memory_order_relaxed);
+            if (cur >= totalCards)
+                break;
+            uint32_t rIdx = (uint32_t)(cur >> cprShift);
+            size_t rBaseCard = (size_t)rIdx << cprShift;
+            size_t rEndCard = rBaseCard + cpr;
+            if (rEndCard > totalCards)
+                rEndCard = totalCards;
+            HelixRegion *reg = &helixHeap.regions[rIdx];
+            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                &reg->state, memory_order_acquire);
+            if (HelixRegion_IsInactiveState(st) ||
+                HelixRegion_HasFlag(reg, HELIX_REGION_FLAG_LEAF)) {
+                atomic_store_explicit(&helixHeap.youngCardCursor, rEndCard,
+                                      memory_order_relaxed);
+                continue;
+            }
+            size_t activeEnd = rEndCard;
+            if (st != HELIX_REGION_HUMONGOUS_START &&
+                st != HELIX_REGION_HUMONGOUS_CONT) {
+                uintptr_t rBase = HelixRegion_Base(helixHeap.heapBase,
+                                                   helixHeap.regionShift, rIdx);
+                uintptr_t rTop =
+                    atomic_load_explicit(&reg->top, memory_order_acquire);
+                size_t usedBytes = (rTop > rBase) ? (size_t)(rTop - rBase) : 0U;
+                size_t topCard =
+                    rBaseCard +
+                    ((usedBytes + HELIX_CARD_SIZE - 1U) >> HELIX_CARD_SHIFT);
+                if (topCard < activeEnd)
+                    activeEnd = topCard;
+            }
+            if (cur >= activeEnd) {
+                atomic_store_explicit(&helixHeap.youngCardCursor, rEndCard,
+                                      memory_order_relaxed);
+                continue;
+            }
+            size_t maxClaim = fineBatch;
+            size_t claimEnd = cur + maxClaim;
+            if (claimEnd > activeEnd)
+                claimEnd = activeEnd;
+            size_t nextCur = (claimEnd >= activeEnd) ? rEndCard : claimEnd;
+            atomic_store_explicit(&helixHeap.youngCardCursor, nextCur,
+                                  memory_order_relaxed);
+            if (cur < humEndCard && claimEnd > humStartCard) {
+                size_t ovStart = cur > humStartCard ? cur : humStartCard;
+                size_t ovEnd = claimEnd < humEndCard ? claimEnd : humEndCard;
+                size_t ovLen = ovEnd - ovStart;
+                if (ovLen > detMaxSliceWidth)
+                    detMaxSliceWidth = ovLen;
+                detWorkerCards[step & 3U] += ovLen;
+                detTotal += ovLen;
+                step++;
             }
         }
         quiesceBgGcEnd();
-        assert(totalScanned >= 4096U);
-        if (workersWithWork >= 2 && ifPermille <= 2500U) {
-            break;
+        assert(detTotal == 4096U);
+        assert(detMaxSliceWidth <= HELIX_CARD_FINE_BATCH);
+        for (int w = 0; w < 4; w++) {
+            if (detWorkerCards[w] > 0U)
+                detWorkers++;
+            if (detWorkerCards[w] > detMax)
+                detMax = detWorkerCards[w];
         }
+        detIfPermille = (uint32_t)((4ULL * (uint64_t)detMax * 1000ULL) /
+                                   (uint64_t)detTotal);
+        assert(detWorkers == 4U);
+        assert(detIfPermille <= 1100U);
     }
-#ifdef SCALANATIVE_MULTITHREADING_ENABLED
-    if (helixHeap.normalGcThreads >= 2) {
-        // Any single-worker straggler regression on 4 workers produces IF=4000;
-        // Two-Gear must spread slices across >=2 workers with IF <= 2.50.
-        assert(workersWithWork >= 2);
-        assert(ifPermille <= 2500U);
+
+    // 2. Real end-to-end Young GC (no retry loop, no OS-schedule assertion):
+    //    verify exact card coverage & per-worker telemetry aggregation math.
+    size_t totalScanned = 0U;
+    uint32_t ifPermille = 0U;
+    int workersWithWork = 0;
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    quiesceBgGcBegin();
+    totalScanned = atomic_load_explicit(&helixHeap.lastYoungCardTotalScanned,
+                                        memory_order_acquire);
+    ifPermille = atomic_load_explicit(&helixHeap.lastYoungCardImbalancePermille,
+                                      memory_order_acquire);
+    size_t sumWorkerCards = 0U;
+    size_t maxWorkerCards = 0U;
+    workersWithWork = 0;
+    for (int w = 0; w <= HELIX_MAX_GC_THREADS; w++) {
+        size_t sc = atomic_load_explicit(&helixHeap.youngWorkerCardsScanned[w],
+                                         memory_order_acquire);
+        sumWorkerCards += sc;
+        if (sc > maxWorkerCards)
+            maxWorkerCards = sc;
+        if (sc > 0U)
+            workersWithWork++;
     }
-#endif
+    int lastWorkers = helixHeap.lastTaskWorkerCount;
+    quiesceBgGcEnd();
+    assert(totalScanned >= 4096U);
+    assert(sumWorkerCards == totalScanned);
+    uint32_t expectedIf = 1000U;
+    if (lastWorkers >= 2 &&
+        totalScanned >= (size_t)lastWorkers * 4U * HELIX_CARD_FINE_BATCH) {
+        expectedIf = (uint32_t)(((uint64_t)lastWorkers *
+                                 (uint64_t)maxWorkerCards * 1000ULL) /
+                                (uint64_t)totalScanned);
+    }
+    assert(ifPermille == expectedIf);
 
     // Verify every evacuated Young child & sparse Old node survived intact,
     // and exercise Two-Gear Old BuildRSet + Old UpdateRefs as well.
