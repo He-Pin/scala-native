@@ -1684,33 +1684,36 @@ private[scalanative] object HelixLoweringAnalysis {
         val dynProxySigs = mutable.Set.empty[nir.Sig]
         val directCallsToCand =
           mutable.Map.empty[nir.Global, mutable.ArrayBuffer[(nir.Defn.Define, Long, nir.Type)]]
+        val directCallsByCallee =
+          mutable.Map.empty[nir.Global, mutable.ArrayBuffer[(nir.Defn.Define, Long)]]
         val escapedCandGlobals = mutable.Set.empty[nir.Global]
+        val escapedMemberGlobals = mutable.Set.empty[nir.Global]
         val ownerCreations =
           mutable.Map.empty[nir.Global.Top, mutable.ArrayBuffer[(nir.Defn.Define, Long)]]
         val ownerEscapedGlobal = mutable.Set.empty[nir.Global.Top]
         val fieldAddrTakenP5 = mutable.Set.empty[nir.Global.Member]
-        val escapedCtorGlobals = mutable.Set.empty[nir.Global]
+        val finalFieldLoads =
+          mutable.Map.empty[nir.Global.Member, mutable.ArrayBuffer[(nir.Defn.Define, Long)]]
 
-        def scanGlobalRef(g: nir.Global, allowCand: Boolean, allowOwnerCtor: Boolean): Unit = {
-          if (!allowCand && candidateNames.contains(g)) {
+        def scanGlobalRef(g: nir.Global, isDirectCallTarget: Boolean): Unit = {
+          if (!isDirectCallTarget && candidateNames.contains(g)) {
             escapedCandGlobals += g
           }
           g match {
             case m: nir.Global.Member =>
-              if (!allowOwnerCtor && m.sig.isCtor) {
-                escapedCtorGlobals += m
+              if (!isDirectCallTarget && m.sig != nir.Sig.Generated("type")) {
+                escapedMemberGlobals += m
               }
               if (candidateOwners.contains(m.owner) &&
                   m.sig != nir.Sig.Generated("type") &&
-                  !(allowOwnerCtor && m.sig.isCtor) &&
-                  !(allowCand && candidateNames.contains(m))) {
+                  !(isDirectCallTarget && (m.sig.isCtor || candidateNames.contains(m)))) {
                 ownerEscapedGlobal += m.owner
               }
             case _ => ()
           }
         }
         def scanValGlobals(v: nir.Val): Unit = v match {
-          case nir.Val.Global(g, _)        => scanGlobalRef(g, allowCand = false, allowOwnerCtor = false)
+          case nir.Val.Global(g, _)        => scanGlobalRef(g, isDirectCallTarget = false)
           case nir.Val.ArrayValue(_, vals) => vals.foreach(scanValGlobals)
           case nir.Val.StructValue(vals)   => vals.foreach(scanValGlobals)
           case nir.Val.Const(inner)        => scanValGlobals(inner)
@@ -1731,6 +1734,15 @@ private[scalanative] object HelixLoweringAnalysis {
                   case nir.Op.Field(obj, fname) =>
                     fieldAddrTakenP5 += fname
                     scanValGlobals(obj)
+                  case nir.Op.Fieldload(_, obj, fname) =>
+                    meta.analysis.infos.get(fname) match {
+                      case Some(fld: Field) if fld.attrs.isFinal =>
+                        finalFieldLoads
+                          .getOrElseUpdate(fname, mutable.ArrayBuffer.empty) +=
+                          ((d, id.id))
+                      case _ => ()
+                    }
+                    scanValGlobals(obj)
                   case nir.Op.Classalloc(clsName, _) =>
                     if (candidateOwners.contains(clsName)) {
                       ownerCreations.getOrElseUpdate(clsName, mutable.ArrayBuffer.empty) +=
@@ -1750,7 +1762,12 @@ private[scalanative] object HelixLoweringAnalysis {
                         .getOrElseUpdate(callee, mutable.ArrayBuffer.empty) +=
                         ((d, id.id, callTy.ret))
                     }
-                    scanGlobalRef(callee, allowCand = true, allowOwnerCtor = true)
+                    if (defnsByGlobal.contains(callee)) {
+                      directCallsByCallee
+                        .getOrElseUpdate(callee, mutable.ArrayBuffer.empty) +=
+                        ((d, id.id))
+                    }
+                    scanGlobalRef(callee, isDirectCallTarget = true)
                     args.foreach(scanValGlobals)
                   case other =>
                     val tr = new nir.Traverse {
@@ -1930,12 +1947,17 @@ private[scalanative] object HelixLoweringAnalysis {
         }
 
         // Verify all uses of `aliases` where every virtual dispatch must match
-        // `targetSig` and produce a non-escaping `BoxedPtr` result.
+        // `targetSig` and produce a non-escaping `BoxedPtr` result, tracking
+        // transitive `final` non-address-taken field stores, direct non-escaped
+        // helper/constructor calls, and direct-only private/helper getter returns.
         def checkAliasDispatchAndUses(
             defn: nir.Defn.Define,
             startId: Long,
             targetSig: nir.Sig,
-            allowFieldStoreAndCtors: Option[(Class, mutable.Set[nir.Global.Member], Set[(nir.Global, Int)])]
+            ownerCls: Class,
+            confinedFieldsOut: mutable.Set[nir.Global.Member],
+            visitedParams: Set[(nir.Global, Int)],
+            visitedRetMethods: Set[nir.Global]
         ): Boolean = {
           val aliases = mutable.Set[Long](startId)
           var grown = true
@@ -1996,9 +2018,7 @@ private[scalanative] object HelixLoweringAnalysis {
                         aliases.contains(args.head.asInstanceOf[nir.Val.Local].id.id) &&
                         !args.tail.exists(valMentionsAny(_, aliases)) =>
                     true
-                  case nir.Op.Fieldstore(_, obj, fName, nir.Val.Local(vs, _))
-                      if allowFieldStoreAndCtors.isDefined &&
-                        aliases.contains(vs.id) && !valMentionsAny(obj, aliases) =>
+                  case nir.Op.Fieldstore(_, obj, fName, nir.Val.Local(vs, _)) if aliases.contains(vs.id) && !valMentionsAny(obj, aliases) =>
                     val isFinalNonAddrTaken =
                       !fieldAddrTakenP5.contains(fName) && (meta.analysis.infos.get(fName) match {
                         case Some(fld: Field) => fld.attrs.isFinal
@@ -2008,8 +2028,7 @@ private[scalanative] object HelixLoweringAnalysis {
                       localConfinedFields += fName
                       true
                     } else false
-                  case nir.Op.Call(_, nir.Val.Global(callee, _), args) if allowFieldStoreAndCtors.isDefined && args.exists(valMentionsAny(_, aliases)) =>
-                    val (ownerCls, _, visitedCtors) = allowFieldStoreAndCtors.get
+                  case nir.Op.Call(_, nir.Val.Global(callee, _), args) if args.exists(valMentionsAny(_, aliases)) =>
                     callee match {
                       case nir.Global.Member(cOwner, cSig)
                           if cSig.isCtor && cOwner == ownerCls.name &&
@@ -2020,44 +2039,81 @@ private[scalanative] object HelixLoweringAnalysis {
                           .get(callee)
                           .exists(ownerCtorDoesNotEscapeThis(_, ownerCls))
                       case nir.Global.Member(_, cSig)
-                          if cSig.isCtor && !escapedCtorGlobals.contains(callee) &&
-                            !valMentionsAny(args.head, aliases) =>
+                          if !cSig.isCtor ||
+                            (!escapedMemberGlobals.contains(callee) &&
+                            args.nonEmpty &&
+                            !valMentionsAny(args.head, aliases)) =>
                         defnsByGlobal.get(callee).exists { calleeDefn =>
-                          calleeDefn.insts.headOption match {
+                          !calleeDefn.attrs.isExtern &&
+                          !calleeDefn.attrs.isStub &&
+                          (calleeDefn.insts.headOption match {
                             case Some(nir.Inst.Label(_, params)) =>
-                              args.zipWithIndex.tail.forall {
-                                case (nir.Val.Local(s, _), idx) if aliases.contains(s.id) =>
-                                  idx < params.length &&
-                                    !visitedCtors.contains((callee, idx)) &&
-                                    checkAliasDispatchAndUses(
-                                      calleeDefn,
-                                      params(idx).id.id,
-                                      targetSig,
-                                      Some((ownerCls, localConfinedFields, visitedCtors + ((callee, idx))))
-                                    )
-                                case (arg, _) => !valMentionsAny(arg, aliases)
+                              args.zipWithIndex.forall {
+                                case (arg, idx) if valMentionsAny(arg, aliases) =>
+                                  arg match {
+                                    case nir.Val.Local(s, _) if aliases.contains(s.id) =>
+                                      idx < params.length &&
+                                        !visitedParams.contains((callee, idx)) &&
+                                        visitedParams.size < 16 &&
+                                        checkAliasDispatchAndUses(
+                                          calleeDefn,
+                                          params(idx).id.id,
+                                          targetSig,
+                                          ownerCls,
+                                          localConfinedFields,
+                                          visitedParams + ((callee, idx)),
+                                          visitedRetMethods
+                                        )
+                                    case _ => false
+                                  }
+                                case _ => true
                               }
                             case _ => false
-                          }
+                          })
                         }
                       case _ => false
                     }
                   case _ =>
                     !opMentionsAny(op, aliases)
                 }
+            case nir.Inst.Ret(v) =>
+              if (!valMentionsAny(v, aliases)) true
+              else
+                v match {
+                  case nir.Val.Local(s, _) if aliases.contains(s.id) =>
+                    !escapedMemberGlobals.contains(defn.name) &&
+                      !defn.attrs.isExtern &&
+                      !defn.attrs.isStub &&
+                      !ExternalThreadEntry.shouldGuard(defn) &&
+                      !(defn.name.sig.isMethod &&
+                        (methodSigsInvoked.contains(defn.name.sig) ||
+                        dynProxySigs.contains(defn.name.sig.toProxy))) &&
+                      !visitedRetMethods.contains(defn.name) &&
+                      visitedRetMethods.size < 16 &&
+                      directCallsByCallee
+                        .getOrElse(defn.name, mutable.ArrayBuffer.empty)
+                        .forall {
+                          case (callerDefn, callResId) =>
+                            checkAliasDispatchAndUses(
+                              callerDefn,
+                              callResId,
+                              targetSig,
+                              ownerCls,
+                              localConfinedFields,
+                              visitedParams,
+                              visitedRetMethods + defn.name
+                            )
+                        }
+                  case _ => false
+                }
             case other =>
               !instMentionsAny(other, aliases)
           }
           if (allUsesOk) {
-            allowFieldStoreAndCtors.foreach { case (_, confinedFields, _) => confinedFields ++= localConfinedFields }
+            confinedFieldsOut ++= localConfinedFields
           }
           allUsesOk
         }
-
-        // First collect confined fields for dynamically dispatched candidates.
-        val candConfinedFields =
-          mutable.Map.empty[nir.Global, (nir.Sig, mutable.Set[nir.Global.Member])]
-        val allFieldsToAudit = mutable.Set.empty[nir.Global.Member]
 
         candidates.foreach { d =>
           val directCallsOk = !escapedCandGlobals.contains(d.name) &&
@@ -2083,54 +2139,65 @@ private[scalanative] object HelixLoweringAnalysis {
                       !cloneable.contains(ownerCls.name) &&
                       !ownerEscapedGlobal.contains(ownerCls.name) =>
                   val creations = ownerCreations.getOrElse(ownerCls.name, mutable.ArrayBuffer.empty)
-                  val cFields = mutable.Set.empty[nir.Global.Member]
-                  if (creations.nonEmpty && creations.forall {
-                        case (creatorDefn, instId) =>
-                          checkAliasDispatchAndUses(
-                            creatorDefn,
-                            instId,
-                            sig,
-                            Some((ownerCls, cFields, Set.empty))
-                          )
-                      }) {
-                    candConfinedFields(d.name) = (sig, cFields)
-                    allFieldsToAudit ++= cFields
+                  val initialFields = mutable.Set.empty[nir.Global.Member]
+                  val creationsOk = creations.nonEmpty && creations.forall {
+                    case (creatorDefn, instId) =>
+                      checkAliasDispatchAndUses(
+                        creatorDefn,
+                        instId,
+                        sig,
+                        ownerCls,
+                        initialFields,
+                        Set.empty,
+                        Set.empty
+                      )
+                  }
+                  if (creationsOk) {
+                    val auditedFields = mutable.Set.empty[nir.Global.Member]
+                    val workQueue = mutable.Queue.empty[nir.Global.Member]
+                    initialFields.foreach { f =>
+                      auditedFields += f
+                      workQueue.enqueue(f)
+                    }
+                    var allFieldsSafe = true
+                    while (workQueue.nonEmpty && allFieldsSafe) {
+                      val fName = workQueue.dequeue()
+                      if (auditedFields.size > 32 || fieldAddrTakenP5.contains(fName)) {
+                        allFieldsSafe = false
+                      } else {
+                        val nextFields = mutable.Set.empty[nir.Global.Member]
+                        val loadsOk = finalFieldLoads
+                          .getOrElse(fName, mutable.ArrayBuffer.empty)
+                          .forall {
+                            case (loadDefn, loadId) =>
+                              checkAliasDispatchAndUses(
+                                loadDefn,
+                                loadId,
+                                sig,
+                                ownerCls,
+                                nextFields,
+                                Set.empty,
+                                Set.empty
+                              )
+                          }
+                        if (!loadsOk) {
+                          allFieldsSafe = false
+                        } else {
+                          nextFields.foreach { nf =>
+                            if (auditedFields.add(nf)) {
+                              workQueue.enqueue(nf)
+                            }
+                          }
+                        }
+                      }
+                    }
+                    if (allFieldsSafe) {
+                      nonEscapingBoxedPtrRet += d.name
+                    }
                   }
                 case _ => ()
               }
             }
-          }
-        }
-
-        if (allFieldsToAudit.nonEmpty) {
-          val fieldLoads =
-            mutable.Map.empty[nir.Global.Member, mutable.ArrayBuffer[(nir.Defn.Define, Long)]]
-          meta.analysis.defns.foreach {
-            case d: nir.Defn.Define if !d.attrs.isExtern && d.insts.nonEmpty =>
-              d.insts.foreach {
-                case nir.Inst.Let(id, nir.Op.Fieldload(_, _, fname), _) if allFieldsToAudit.contains(fname) =>
-                  fieldLoads.getOrElseUpdate(fname, mutable.ArrayBuffer.empty) += ((d, id.id))
-                case _ => ()
-              }
-            case _ => ()
-          }
-          val fieldSigOkCache = mutable.Map.empty[(nir.Global.Member, nir.Sig), Boolean]
-          candConfinedFields.foreach {
-            case (dName, (sig, cFields)) =>
-              val allFieldsSafe = cFields.forall { fName =>
-                fieldSigOkCache.getOrElseUpdate(
-                  (fName, sig),
-                  fieldLoads
-                    .getOrElse(fName, mutable.ArrayBuffer.empty)
-                    .forall {
-                      case (loadDefn, loadId) =>
-                        checkAliasDispatchAndUses(loadDefn, loadId, sig, allowFieldStoreAndCtors = None)
-                    }
-                )
-              }
-              if (allFieldsSafe) {
-                nonEscapingBoxedPtrRet += dName
-              }
           }
         }
       }
