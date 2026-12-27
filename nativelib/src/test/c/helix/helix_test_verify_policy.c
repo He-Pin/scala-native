@@ -6329,3 +6329,285 @@ NOINLINE void test_rtti_inline_ref_bitmap(void) {
            "IsPointerFree/HasRawPtrFields, guard rejection, Young/Old/card "
            "scanning & legacy wide-ref fallback OK)\n");
 }
+
+// =============================================================================
+// Test 103: Scale-Invariant Starved-Nursery Old Preference & Bounded OOM
+//           Escalation (8M/1C .. 128G/64C Policy + Live Tight-Heap
+//           Verification)
+// =============================================================================
+NOINLINE static size_t test103PopulateOldBlobs(_Atomic(uintptr_t) *holderRoot,
+                                               size_t blobBytes,
+                                               uint32_t stopFreeR) {
+    const size_t maxSlots = 512U;
+    ArrayHeader *holder = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, maxSlots, sizeof(HelixRef_t));
+    assert(holder != NULL);
+    helixStoreRef(holderRoot, holder);
+
+    size_t filled = 0U;
+    while (filled < maxSlots &&
+           atomic_load_explicit(&helixHeap.freeRegionCount,
+                                memory_order_acquire) > stopFreeR) {
+        ArrayHeader *blob = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, blobBytes, 1U);
+        assert(blob != NULL);
+        ArrayHeader *hCur = (ArrayHeader *)helixLoadRef(holderRoot);
+        HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(hCur + 1);
+        helixStoreRef(&slots[filled], blob);
+        filled++;
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    return filled;
+}
+
+NOINLINE static void test103UnlinkHalfBlobs(_Atomic(uintptr_t) *holderRoot,
+                                            size_t filled) {
+    ArrayHeader *hCur = (ArrayHeader *)helixLoadRef(holderRoot);
+    assert(hCur != NULL);
+    HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(hCur + 1);
+    const size_t keep = filled / 2U;
+    for (size_t i = keep; i < filled; i++) {
+        helixStoreRef(&slots[i], NULL);
+    }
+}
+
+NOINLINE static void test103AllocateSmallBurst(uint32_t targetRegions) {
+    // Allocate small objects while retiring TLABs to force fresh 1-region
+    // Young allocations (`minRegionsNeeded == 1U`) across the reserve floor.
+    const size_t nodeSz = sizeof(TestNode);
+    for (uint32_t r = 0U; r < targetRegions; r++) {
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        for (uint32_t i = 0U; i < 64U; i++) {
+            TestNode *n =
+                (TestNode *)scalanative_GC_alloc_small(nodeRtti, nodeSz);
+            assert(n != NULL);
+            n->id = 103000ULL + (uint64_t)r * 64ULL + (uint64_t)i;
+        }
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+NOINLINE void test_starved_nursery_old_escalation_and_oom_bounds(void) {
+    printf("[Test 103] Scale-invariant starved-nursery Old preference & "
+           "bounded OOM escalation...\n");
+
+    // 1. Pure policy ABI & scale-invariance sweep (8M/1C .. 128G/64C).
+    size_t abiSizes[14] = {0};
+    assert(HelixPolicy_AbiStructSizes(abiSizes, 14U) == 14U);
+    assert(abiSizes[12] == sizeof(HelixStallOldPreferenceInput));
+    assert(abiSizes[13] == sizeof(HelixAllocEscalationInput));
+    assert(HelixPolicy_ComputeStarvedNurseryCap(32U, 1U) == 2U);
+    assert(HelixPolicy_ComputeStarvedNurseryCap(64U, 2U) == 4U);
+    assert(HelixPolicy_ComputeStarvedNurseryCap(512U, 4U) == 8U);
+    assert(HelixPolicy_ComputeStarvedNurseryCap(1024U, 8U) == 16U);
+    assert(HelixPolicy_ComputeStarvedNurseryCap(8192U, 64U) == 32U);
+    assert(HelixPolicy_ComputeMaxActiveStalls(1U) == 8U);
+    assert(HelixPolicy_ComputeMaxActiveStalls(4U) == 8U);
+    assert(HelixPolicy_ComputeMaxActiveStalls(6U) == 12U);
+    assert(HelixPolicy_ComputeMaxActiveStalls(16U) == 16U);
+    assert(HelixPolicy_ComputeMaxActiveStalls(64U) == 16U);
+
+    static const struct {
+        uint32_t committed;
+        uint32_t maxRegions;
+        uint32_t stripes;
+    } kGeoms[6] = {
+        {64U, 64U, 1U},      // 8M / 1C
+        {128U, 128U, 2U},    // 16M / 2C
+        {512U, 512U, 4U},    // 128M / 4C
+        {1024U, 1024U, 8U},  // 512M / 8C
+        {8192U, 8192U, 16U}, // 16G / 64C
+        {2048U, 2048U, 64U}, // 128G / 64C
+    };
+    for (size_t g = 0U; g < 6U; g++) {
+        uint32_t comm = kGeoms[g].committed;
+        uint32_t maxR = kGeoms[g].maxRegions;
+        uint32_t stripes = kGeoms[g].stripes;
+        uint32_t resR = HelixPolicy_MinFreeReserveForCommitted(comm, maxR);
+        uint32_t capR = HelixPolicy_ComputeStarvedNurseryCap(comm, stripes);
+        uint32_t actCap = HelixPolicy_ComputeMaxActiveStalls(stripes);
+        uint32_t oldR = comm - resR - (capR < comm - resR ? capR : 1U);
+        uint32_t evacY = comm - resR - oldR;
+        assert(oldR * 2U >= comm && evacY <= capR);
+
+        HelixStallOldPreferenceInput pIn = {
+            .committed = comm,
+            .maxRegions = maxR,
+            .oldR = oldR,
+            .evacYoungR = evacY,
+            .freeR = resR,
+            .baseReserveR = resR,
+            .activeStripes = stripes,
+            .minRegionsNeeded = 1U,
+            .forceOld = 0U,
+            .triedFreshOldThisStall = 0U,
+            .repeatedZeroReclaimOld = 0U,
+            .pad = 0U,
+        };
+        assert(HelixPolicy_ShouldPreferOldOnStall(&pIn));
+        // Pure-Young control (oldR == 0): never spuriously prefer Old GC.
+        pIn.oldR = 0U;
+        assert(!HelixPolicy_ShouldPreferOldOnStall(&pIn));
+        pIn.oldR = oldR;
+        // Headroom above reserve control: stay on Young GC when freeR > resR.
+        pIn.freeR = resR + 1U;
+        assert(!HelixPolicy_ShouldPreferOldOnStall(&pIn));
+        pIn.freeR = resR;
+        // Repeated zero-reclaim control: suppress Old preference.
+        pIn.repeatedZeroReclaimOld = 1U;
+        assert(!HelixPolicy_ShouldPreferOldOnStall(&pIn));
+
+        // Escalation state-machine bounds: must force 1 fresh Old GC before
+        // Full STW, and bound to Full STW after forcedOld or repeated
+        // 0-reclaim.
+        HelixAllocEscalationInput eIn = {
+            .entryOldTarget = 10ULL,
+            .curOldGcCount = 9ULL,
+            .stalls = actCap,
+            .activeStripes = stripes,
+            .oldR = oldR,
+            .gcActiveOrPending = 1U,
+            .forcedOldThisAlloc = 0U,
+            .hasUsableRecycledGaps = 0U,
+            .repeatedZeroReclaimOld = 0U,
+        };
+        assert(HelixPolicy_ChooseAllocEscalation(&eIn) ==
+               HELIX_ESCALATE_STALL_FORCE_OLD);
+        eIn.forcedOldThisAlloc = 1U;
+        assert(HelixPolicy_ChooseAllocEscalation(&eIn) ==
+               HELIX_ESCALATE_FULL_STW);
+        eIn.forcedOldThisAlloc = 0U;
+        eIn.repeatedZeroReclaimOld = 1U;
+        assert(HelixPolicy_ChooseAllocEscalation(&eIn) ==
+               HELIX_ESCALATE_FULL_STW);
+        eIn.repeatedZeroReclaimOld = 0U;
+        eIn.oldR = 0U;
+        assert(HelixPolicy_ChooseAllocEscalation(&eIn) ==
+               HELIX_ESCALATE_FULL_STW);
+    }
+
+    // 2. Live tight-heap starved-nursery small-TLAB regression:
+    //    Reproduce the post-TAMS hysteresis state where `oldTriggerMinRegions`
+    //    is pinned at `maxRegions`, Old dominates >= 50% of committed regions
+    //    with ~50% dead Old garbage, `free == reserve`, and `minRegionsNeeded
+    //    == 1U` small allocations enter the stall path. Verify concurrent Old
+    //    GC fires and reclaims dead Old with ZERO Full STW collapses.
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    quiesceBgGcEnd();
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    // Ensure full heap is committed so `free` reaches the true reserve floor
+    // without elastic growth masking the starved-nursery boundary.
+    uint32_t commNow = HelixHeap_CommittedRegions(&helixHeap);
+    if (commNow < helixHeap.maxRegions) {
+        (void)HelixHeap_TryGrow(&helixHeap, helixHeap.maxRegions - commNow);
+    }
+
+    static _Atomic(uintptr_t) t103HolderRoot = 0;
+    scalanative_GC_add_roots(&t103HolderRoot, &t103HolderRoot + 1);
+
+    quiesceBgGcBegin();
+    uint32_t savedOldMin = atomic_load_explicit(&helixHeap.oldTriggerMinRegions,
+                                                memory_order_acquire);
+    atomic_store_explicit(&helixHeap.oldTriggerMinRegions, helixHeap.maxRegions,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    quiesceBgGcEnd();
+
+    const uint32_t reserveR = HelixHeap_MinFreeReserveRegions(&helixHeap);
+    // Use 1-region Humongous/Old byte arrays so we pack tightly right down to
+    // `reserveR + 2U` free regions with >= 50% Old occupancy.
+    const size_t oneRegBlobBytes = (helixHeap.regionSize / 2U) + 4096U;
+    size_t filled = test103PopulateOldBlobs(&t103HolderRoot, oneRegBlobBytes,
+                                            reserveR + 2U);
+    assert(filled >= 8U);
+
+    // Drain any transient background GC triggered during setup, then keep
+    // `oldTriggerMinRegions == maxRegions` so proactive triggers stay silent.
+    scrubStackFrame();
+    while (
+        atomic_load_explicit(&helixHeap.youngGcActive, memory_order_acquire) ||
+        atomic_load_explicit(&helixHeap.bgYoungRunning, memory_order_acquire) ||
+        atomic_load_explicit(&helixHeap.oldGcActive, memory_order_acquire) ||
+        atomic_load_explicit(&helixHeap.bgOldRunning, memory_order_acquire)) {
+        scalanative_GC_yield();
+        Helix_MicroYield();
+    }
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.oldTriggerMinRegions, helixHeap.maxRegions,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    quiesceBgGcEnd();
+
+    // Unlink half the Old blobs (~40% dead Old) while leaving free <= reserve+2
+    // and only a tiny nursery, then drive small-TLAB allocations (`minReg==1`).
+    test103UnlinkHalfBlobs(&t103HolderRoot, filled);
+    scrubStackFrame();
+
+    const uint64_t oldBefore =
+        atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire);
+    const uint64_t fullBefore =
+        atomic_load_explicit(&helixHeap.fullGcCount, memory_order_acquire);
+
+    test103AllocateSmallBurst(6U);
+
+    while (
+        atomic_load_explicit(&helixHeap.oldGcActive, memory_order_acquire) ||
+        atomic_load_explicit(&helixHeap.bgOldRunning, memory_order_acquire)) {
+        scalanative_GC_yield();
+        Helix_MicroYield();
+    }
+
+    const uint64_t oldAfter =
+        atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire);
+    const uint64_t fullAfter =
+        atomic_load_explicit(&helixHeap.fullGcCount, memory_order_acquire);
+    assert(oldAfter > oldBefore);
+    assert(fullAfter == fullBefore);
+    assert(atomic_load_explicit(&helixHeap.consecutiveZeroReclaimOldGcs,
+                                memory_order_acquire) == 0U);
+
+    // 3. Verify `consecutiveZeroReclaimOldGcs` recovery reset via BOTH:
+    //    (a) Full-STW reclamation (`HelixFullGC.c`), and
+    //    (b) healthy Young GC restoring `freePostY > healthyFloor`
+    //        (`HelixYoungGC.c`).
+    atomic_store_explicit(&t103HolderRoot, 0U, memory_order_release);
+    scalanative_GC_remove_roots(&t103HolderRoot, &t103HolderRoot + 1);
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.oldTriggerMinRegions, savedOldMin,
+                          memory_order_release);
+    quiesceBgGcEnd();
+    scrubStackFrame();
+    atomic_store_explicit(&helixHeap.consecutiveZeroReclaimOldGcs, 2U,
+                          memory_order_release);
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    assert(atomic_load_explicit(&helixHeap.consecutiveZeroReclaimOldGcs,
+                                memory_order_acquire) == 0U);
+
+    // Allocate transient Young regions on a clean heap (`free >>
+    // healthyFloor`), seed `consecutiveZeroReclaimOldGcs = 2U`, run Young GC,
+    // and verify reset.
+    test103AllocateSmallBurst(3U);
+    scrubStackFrame();
+    atomic_store_explicit(&helixHeap.consecutiveZeroReclaimOldGcs, 2U,
+                          memory_order_release);
+    bool ranHealthyY = HelixCollector_CollectYoung(&helixHeap, true);
+    assert(ranHealthyY);
+    assert(atomic_load_explicit(&helixHeap.consecutiveZeroReclaimOldGcs,
+                                memory_order_acquire) == 0U);
+
+    printf("  [Test 103] PASS (8M/1C..128G/64C policy bounds, starved-nursery "
+           "small-TLAB -> concurrent Old GC [old=%llu->%llu, full=%llu->%llu, "
+           "0 Full STW] & zero-reclaim recovery reset OK)\n",
+           (unsigned long long)oldBefore, (unsigned long long)oldAfter,
+           (unsigned long long)fullBefore, (unsigned long long)fullAfter);
+}

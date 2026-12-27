@@ -138,6 +138,10 @@ HELIX_CLIMBER_STATE_AUDIT = 2
 HELIX_CLIMBER_DIR_SHRINK = 0
 HELIX_CLIMBER_DIR_GROW = 1
 
+HELIX_ESCALATE_STALL_NORMAL = 0
+HELIX_ESCALATE_STALL_FORCE_OLD = 1
+HELIX_ESCALATE_FULL_STW = 2
+
 
 # =============================================================================
 # Zero-Drift Compiled Production C Backend (`HelixPolicy.c` + `HelixGrouping.c`)
@@ -243,6 +247,37 @@ class _HelixWindowClimberC(ctypes.Structure):
         ("state", ctypes.c_uint8),
         ("regressedSteps", ctypes.c_uint8),
         ("pad", ctypes.c_uint8),
+    ]
+
+
+class _HelixStallOldPreferenceInputC(ctypes.Structure):
+    _fields_ = [
+        ("committed", ctypes.c_uint32),
+        ("maxRegions", ctypes.c_uint32),
+        ("oldR", ctypes.c_uint32),
+        ("evacYoungR", ctypes.c_uint32),
+        ("freeR", ctypes.c_uint32),
+        ("baseReserveR", ctypes.c_uint32),
+        ("activeStripes", ctypes.c_uint32),
+        ("minRegionsNeeded", ctypes.c_uint32),
+        ("forceOld", ctypes.c_uint8),
+        ("triedFreshOldThisStall", ctypes.c_uint8),
+        ("repeatedZeroReclaimOld", ctypes.c_uint8),
+        ("pad", ctypes.c_uint8),
+    ]
+
+
+class _HelixAllocEscalationInputC(ctypes.Structure):
+    _fields_ = [
+        ("entryOldTarget", ctypes.c_uint64),
+        ("curOldGcCount", ctypes.c_uint64),
+        ("stalls", ctypes.c_uint32),
+        ("activeStripes", ctypes.c_uint32),
+        ("oldR", ctypes.c_uint32),
+        ("gcActiveOrPending", ctypes.c_uint8),
+        ("forcedOldThisAlloc", ctypes.c_uint8),
+        ("hasUsableRecycledGaps", ctypes.c_uint8),
+        ("repeatedZeroReclaimOld", ctypes.c_uint8),
     ]
 
 
@@ -358,6 +393,27 @@ def _load_helix_policy_lib() -> Tuple[ctypes.CDLL, str]:
     ]
     lib.HelixPolicy_ComputeOldHysteresisFloor.restype = ctypes.c_uint32
 
+    lib.HelixPolicy_ComputeStarvedNurseryCap.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    lib.HelixPolicy_ComputeStarvedNurseryCap.restype = ctypes.c_uint32
+
+    lib.HelixPolicy_ComputeMaxActiveStalls.argtypes = [
+        ctypes.c_uint32,
+    ]
+    lib.HelixPolicy_ComputeMaxActiveStalls.restype = ctypes.c_uint32
+
+    lib.HelixPolicy_ShouldPreferOldOnStall.argtypes = [
+        ctypes.POINTER(_HelixStallOldPreferenceInputC),
+    ]
+    lib.HelixPolicy_ShouldPreferOldOnStall.restype = ctypes.c_bool
+
+    lib.HelixPolicy_ChooseAllocEscalation.argtypes = [
+        ctypes.POINTER(_HelixAllocEscalationInputC),
+    ]
+    lib.HelixPolicy_ChooseAllocEscalation.restype = ctypes.c_int
+
     lib.HelixPolicy_ComputeNextTenuringThreshold.argtypes = [
         ctypes.POINTER(_HelixTenuringInputC)
     ]
@@ -420,8 +476,8 @@ def _load_helix_policy_lib() -> Tuple[ctypes.CDLL, str]:
     lib.HelixPolicy_ConstructGroupsFlat.restype = ctypes.c_uint32
 
     # Fail-closed ABI struct-size, field-offset & constant parity check against compiled C.
-    abi_sizes = (ctypes.c_size_t * 12)()
-    assert lib.HelixPolicy_AbiStructSizes(abi_sizes, 12) == 12
+    abi_sizes = (ctypes.c_size_t * 14)()
+    assert lib.HelixPolicy_AbiStructSizes(abi_sizes, 14) == 14
     expected_sizes = (
         ctypes.sizeof(_HelixYoungTriggerInputC),
         ctypes.sizeof(_HelixYoungBudgetInputC),
@@ -435,10 +491,50 @@ def _load_helix_policy_lib() -> Tuple[ctypes.CDLL, str]:
         HELIX_CLIMBER_DEADBAND_PERMILLE,
         HELIX_CLIMBER_PROBE_STEP_PERMILLE,
         HELIX_CLIMBER_PROBE_INTERVAL,
+        ctypes.sizeof(_HelixStallOldPreferenceInputC),
+        ctypes.sizeof(_HelixAllocEscalationInputC),
     )
     assert tuple(int(x) for x in abi_sizes) == expected_sizes, (
         f"HelixPolicy C/ctypes ABI mismatch: C={tuple(int(x) for x in abi_sizes)} "
         f"vs Python={expected_sizes}"
+    )
+    # Field-order parity round-trip for stall/escalation structs.
+    abi_pref = _HelixStallOldPreferenceInputC(
+        committed=512,
+        maxRegions=512,
+        oldR=476,
+        evacYoungR=4,
+        freeR=32,
+        baseReserveR=32,
+        activeStripes=4,
+        minRegionsNeeded=1,
+        forceOld=0,
+        triedFreshOldThisStall=0,
+        repeatedZeroReclaimOld=0,
+        pad=0,
+    )
+    assert lib.HelixPolicy_ShouldPreferOldOnStall(ctypes.byref(abi_pref)) is True
+    abi_pref.repeatedZeroReclaimOld = 1
+    assert lib.HelixPolicy_ShouldPreferOldOnStall(ctypes.byref(abi_pref)) is False
+    abi_esc = _HelixAllocEscalationInputC(
+        entryOldTarget=10,
+        curOldGcCount=9,
+        stalls=2,
+        activeStripes=4,
+        oldR=476,
+        gcActiveOrPending=0,
+        forcedOldThisAlloc=0,
+        hasUsableRecycledGaps=0,
+        repeatedZeroReclaimOld=0,
+    )
+    assert (
+        lib.HelixPolicy_ChooseAllocEscalation(ctypes.byref(abi_esc))
+        == HELIX_ESCALATE_STALL_FORCE_OLD
+    )
+    abi_esc.forcedOldThisAlloc = 1
+    assert (
+        lib.HelixPolicy_ChooseAllocEscalation(ctypes.byref(abi_esc))
+        == HELIX_ESCALATE_FULL_STW
     )
     # Field-order parity round-trip (guards against same-size field permutations).
     abi_c = _HelixWindowClimberC()
@@ -2095,6 +2191,81 @@ def run_gate_a_self_test() -> None:
         f"10%->{phase_anchors[2]:+d})."
     )
 
+    # 9. Starved-nursery Old preference & OOM escalation negative self-test:
+    #    Legacy `minRegionsNeeded >= 2` missed small-TLAB stalls at `free == reserve`,
+    #    and legacy `stalls < 2` jumped straight to Full STW without trying a fresh Old GC.
+    legacy_prefer_old = (1 >= 2) and (4 < 4) and (476 * 2 >= 512)
+    assert not legacy_prefer_old, "Self-test 9a vacuous: legacy check unexpectedly triggered"
+    p9 = _HelixStallOldPreferenceInputC(
+        committed=512,
+        maxRegions=512,
+        oldR=476,
+        evacYoungR=4,
+        freeR=32,
+        baseReserveR=32,
+        activeStripes=4,
+        minRegionsNeeded=1,
+        forceOld=0,
+        triedFreshOldThisStall=0,
+        repeatedZeroReclaimOld=0,
+        pad=0,
+    )
+    assert _POLICY_LIB.HelixPolicy_ShouldPreferOldOnStall(ctypes.byref(p9)) is True, (
+        "Self-test 9a failed: starved nursery at free==reserve did not prefer Old GC"
+    )
+    # Pure-Young control (oldR == 0) must NEVER spuriously trigger Old GC.
+    p9_young = _HelixStallOldPreferenceInputC(
+        committed=512,
+        maxRegions=512,
+        oldR=0,
+        evacYoungR=4,
+        freeR=32,
+        baseReserveR=32,
+        activeStripes=4,
+        minRegionsNeeded=1,
+        forceOld=0,
+        triedFreshOldThisStall=0,
+        repeatedZeroReclaimOld=0,
+        pad=0,
+    )
+    assert _POLICY_LIB.HelixPolicy_ShouldPreferOldOnStall(ctypes.byref(p9_young)) is False
+    # Escalation self-test: stalls==2 with dead Old must force fresh Old GC, NOT Full STW,
+    # and after forcedOldThisAlloc==1 or repeatedZeroReclaimOld==1 must bound cleanly to Full STW.
+    e9 = _HelixAllocEscalationInputC(
+        entryOldTarget=6,
+        curOldGcCount=5,
+        stalls=2,
+        activeStripes=4,
+        oldR=476,
+        gcActiveOrPending=0,
+        forcedOldThisAlloc=0,
+        hasUsableRecycledGaps=0,
+        repeatedZeroReclaimOld=0,
+    )
+    assert (
+        _POLICY_LIB.HelixPolicy_ChooseAllocEscalation(ctypes.byref(e9))
+        == HELIX_ESCALATE_STALL_FORCE_OLD
+    )
+    e9_rep = _HelixAllocEscalationInputC(
+        entryOldTarget=6,
+        curOldGcCount=5,
+        stalls=2,
+        activeStripes=4,
+        oldR=476,
+        gcActiveOrPending=0,
+        forcedOldThisAlloc=0,
+        hasUsableRecycledGaps=0,
+        repeatedZeroReclaimOld=1,
+    )
+    assert (
+        _POLICY_LIB.HelixPolicy_ChooseAllocEscalation(ctypes.byref(e9_rep))
+        == HELIX_ESCALATE_FULL_STW
+    )
+    print(
+        "  [Self-Test 9 PASS] Caught legacy starved-nursery small-TLAB Full-STW bypass; "
+        "verified adaptive Old preference, fresh-Old escalation, and bounded 0-reclaim OOM exit."
+    )
+
 
 # =============================================================================
 # Gate B: 7 Adversarial Multi-Cycle DES Scenarios (8M .. 128G) + Scenario 8 WindowClimber
@@ -2423,9 +2594,76 @@ def run_gate_b_scenarios() -> None:
         f"S8 vacuous: probe={seen_probe_state}, audit={seen_audit_state}"
     )
 
+    # Scenario 9: Scale-invariant starved-nursery & multi-core OOM escalation sweep
+    # across 8M/1C .. 128G/64C (post-TAMS high-Old -> 0 Full STW; 100%-live -> bounded exit).
+    s9_geometries = [
+        ("8M/1C", 64, 64, 1),
+        ("16M/2C", 128, 128, 2),
+        ("128M/4C", 512, 512, 4),
+        ("512M/8C", 1024, 1024, 8),
+        ("16G/64C", 8192, 8192, 16),
+        ("128G/64C", 2048, 2048, 16),
+    ]
+    for label, comm, max_r, stripes in s9_geometries:
+        res_r = int(_POLICY_LIB.HelixPolicy_MinFreeReserveForCommitted(comm, max_r))
+        cap_r = int(_POLICY_LIB.HelixPolicy_ComputeStarvedNurseryCap(comm, stripes))
+        active_cap = int(_POLICY_LIB.HelixPolicy_ComputeMaxActiveStalls(stripes))
+        assert 2 <= cap_r <= 32, f"S9 {label}: cap={cap_r} out of [2, 32]"
+        assert 8 <= active_cap <= 16, f"S9 {label}: activeCap={active_cap} out of [8, 16]"
+        old_r = comm - res_r - min(cap_r, comm - res_r - 1)
+        evac_y = comm - res_r - old_r
+        assert old_r * 2 >= comm and evac_y <= cap_r
+        pref = _HelixStallOldPreferenceInputC(
+            committed=comm,
+            maxRegions=max_r,
+            oldR=old_r,
+            evacYoungR=evac_y,
+            freeR=res_r,
+            baseReserveR=res_r,
+            activeStripes=stripes,
+            minRegionsNeeded=1,
+            forceOld=0,
+            triedFreshOldThisStall=0,
+            repeatedZeroReclaimOld=0,
+            pad=0,
+        )
+        assert _POLICY_LIB.HelixPolicy_ShouldPreferOldOnStall(ctypes.byref(pref)) is True, (
+            f"S9 {label}: failed to prefer Old GC at free==reserve (cap={cap_r})"
+        )
+        # Simulate worst-case 100%-live OOM loop: must force at most 1 Old GC and reach Full STW
+        # in <= active_cap + 1 steps (zero livelock).
+        stalls = 0
+        forced = 0
+        steps = 0
+        while True:
+            steps += 1
+            assert steps <= active_cap + 2, f"S9 {label}: OOM escalation exceeded bound ({steps})"
+            esc = _HelixAllocEscalationInputC(
+                entryOldTarget=2,
+                curOldGcCount=1,
+                stalls=stalls,
+                activeStripes=stripes,
+                oldR=old_r,
+                gcActiveOrPending=1 if stalls < active_cap else 0,
+                forcedOldThisAlloc=forced,
+                hasUsableRecycledGaps=0,
+                repeatedZeroReclaimOld=0,
+            )
+            act = int(_POLICY_LIB.HelixPolicy_ChooseAllocEscalation(ctypes.byref(esc)))
+            if act == HELIX_ESCALATE_STALL_NORMAL:
+                stalls += 1
+            elif act == HELIX_ESCALATE_STALL_FORCE_OLD:
+                assert forced == 0, f"S9 {label}: forced Old GC more than once!"
+                forced = 1
+                stalls += 1
+            else:
+                assert act == HELIX_ESCALATE_FULL_STW
+                assert forced == 1, f"S9 {label}: reached Full STW without forcing fresh Old GC!"
+                break
+
     print(
         "  [Gate B PASS] All 7 multi-cycle production DES scenarios + Scenario 8 "
-        "WindowClimber multi-phase convergence passed "
+        "WindowClimber + Scenario 9 scale-invariant stall escalation (8M/1C..128G/64C) passed "
         f"(S2 Phase-4 preemptYGC={s2.preemptive_ygc_during_old_phase4} "
         f"[mark={s2.co_run_ygc_during_old_mark}], "
         f"Phase-4 hum={s2.humongous_during_old_phase4} "
@@ -3054,10 +3292,108 @@ def run_gate_c2_climber_properties(quick: bool) -> None:
             f"Flat sub-deadband noise ratcheted anchor after warmup: {settled_anchors[:12]}..{settled_anchors[-6:]}"
         )
 
+    esc_cov = {"prefer_old": 0, "force_old": 0, "full_stw": 0}
+
+    @given(
+        committed=st.integers(min_value=16, max_value=65536),
+        extra_max=st.integers(min_value=0, max_value=4096),
+        old_frac=st.integers(min_value=0, max_value=100),
+        evac_y=st.integers(min_value=0, max_value=24),
+        free_delta=st.integers(min_value=-8, max_value=8),
+        stripes=st.integers(min_value=0, max_value=64),
+        min_reg=st.integers(min_value=1, max_value=4),
+        stalls=st.integers(min_value=0, max_value=24),
+        gc_active=st.sampled_from([False, False, True]),
+        forced_old=st.sampled_from([False, False, True]),
+        has_gaps=st.sampled_from([False, False, True]),
+        rep_zero=st.sampled_from([False, False, True]),
+        cur_old=st.integers(min_value=0, max_value=100),
+        target_delta=st.sampled_from([0, 1, 1, 2]),
+    )
+    @prop_settings
+    def prop_stall_escalation_scale_invariants(
+        committed: int,
+        extra_max: int,
+        old_frac: int,
+        evac_y: int,
+        free_delta: int,
+        stripes: int,
+        min_reg: int,
+        stalls: int,
+        gc_active: bool,
+        forced_old: bool,
+        has_gaps: bool,
+        rep_zero: bool,
+        cur_old: int,
+        target_delta: int,
+    ) -> None:
+        max_r = committed + extra_max
+        res_r = int(_POLICY_LIB.HelixPolicy_MinFreeReserveForCommitted(committed, max_r))
+        cap_r = int(_POLICY_LIB.HelixPolicy_ComputeStarvedNurseryCap(committed, stripes))
+        active_cap = int(_POLICY_LIB.HelixPolicy_ComputeMaxActiveStalls(stripes))
+        assert 2 <= cap_r <= 32
+        assert 8 <= active_cap <= 16
+        old_r = (committed * old_frac) // 100
+        free_r = max(0, res_r + free_delta)
+        pref = _HelixStallOldPreferenceInputC(
+            committed=committed,
+            maxRegions=max_r,
+            oldR=old_r,
+            evacYoungR=evac_y,
+            freeR=free_r,
+            baseReserveR=res_r,
+            activeStripes=stripes,
+            minRegionsNeeded=min_reg,
+            forceOld=0,
+            triedFreshOldThisStall=0,
+            repeatedZeroReclaimOld=1 if rep_zero else 0,
+            pad=0,
+        )
+        got_pref = bool(_POLICY_LIB.HelixPolicy_ShouldPreferOldOnStall(ctypes.byref(pref)))
+        if got_pref:
+            esc_cov["prefer_old"] += 1
+        if old_r == 0 or rep_zero or old_r * 2 < committed:
+            assert not got_pref
+        elif (min_reg >= 2 and evac_y < 4) or (free_r <= res_r and evac_y <= cap_r):
+            assert got_pref
+        else:
+            assert not got_pref
+
+        entry_target = cur_old + target_delta
+        esc = _HelixAllocEscalationInputC(
+            entryOldTarget=entry_target,
+            curOldGcCount=cur_old,
+            stalls=stalls,
+            activeStripes=stripes,
+            oldR=old_r,
+            gcActiveOrPending=1 if gc_active else 0,
+            forcedOldThisAlloc=1 if forced_old else 0,
+            hasUsableRecycledGaps=1 if has_gaps else 0,
+            repeatedZeroReclaimOld=1 if rep_zero else 0,
+        )
+        act = int(_POLICY_LIB.HelixPolicy_ChooseAllocEscalation(ctypes.byref(esc)))
+        if act == HELIX_ESCALATE_STALL_FORCE_OLD:
+            esc_cov["force_old"] += 1
+        elif act == HELIX_ESCALATE_FULL_STW:
+            esc_cov["full_stw"] += 1
+        if stalls < 2 or (gc_active and stalls < active_cap):
+            assert act == HELIX_ESCALATE_STALL_NORMAL
+        elif (
+            not forced_old
+            and not has_gaps
+            and old_r > 0
+            and cur_old < entry_target
+            and not rep_zero
+        ):
+            assert act == HELIX_ESCALATE_STALL_FORCE_OLD
+        else:
+            assert act == HELIX_ESCALATE_FULL_STW
+
     prop_climber_bounds_determinism_and_rollback()
     prop_apply_climber_target_monotonic_clamp()
     prop_climber_phase_transition_non_oscillation()
     prop_climber_flat_noise_no_wall_drift()
+    prop_stall_escalation_scale_invariants()
     assert climber_cov["rollbacks"] >= 20, (
         f"Gate C2 vacuous: rollbacks={climber_cov['rollbacks']} < 20"
     )
@@ -3067,10 +3403,16 @@ def run_gate_c2_climber_properties(quick: bool) -> None:
     assert climber_cov["phase_runs"] >= 50, (
         f"Gate C2 vacuous: phase_runs={climber_cov['phase_runs']} < 50"
     )
+    assert (
+        esc_cov["prefer_old"] >= 10
+        and esc_cov["force_old"] >= 10
+        and esc_cov["full_stw"] >= 20
+    ), f"Gate C2 stall-escalation vacuous: {esc_cov}"
     print(
-        f"  [Gate C2 PASS] Hypothesis WindowClimber properties passed "
+        f"  [Gate C2 PASS] Hypothesis WindowClimber & Stall-Escalation properties passed "
         f"(examples={climber_examples}, rollbacks={climber_cov['rollbacks']}, "
-        f"probes={climber_cov['probes']}, phaseRuns={climber_cov['phase_runs']})."
+        f"probes={climber_cov['probes']}, phaseRuns={climber_cov['phase_runs']}, "
+        f"preferOld={esc_cov['prefer_old']}, forceOld={esc_cov['force_old']}, fullStw={esc_cov['full_stw']})."
     )
 
 

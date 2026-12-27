@@ -731,9 +731,78 @@ static inline uint64_t helixCurrentThreadCpuNanos(void) {
     return 0ULL;
 }
 
-static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
-                                  uint64_t entryFullGcCount,
-                                  bool canUseRecycledGaps) {
+// Gap-free check for any active GC or pending async Old GC handoff.
+// Reads `bgRequestOld` BEFORE `bgOldRunning` BEFORE `oldGcActive` (all
+// `acquire`) to pair with `oldBgThread`'s reverse publication order
+// (`bgOldRunning = true (release)` -> `bgRequestOld = false (acq_rel)`),
+// preventing a window where a mutator misses an in-flight async Old GC handoff
+// and escalates prematurely to Full STW.
+static inline bool helix_isGcActiveOrOldPending(const HelixHeap *heap) {
+    return atomic_load_explicit(&heap->bgRequestOld, memory_order_acquire) ||
+           atomic_load_explicit(&heap->bgOldRunning, memory_order_acquire) ||
+           atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ||
+           atomic_load_explicit(&heap->oldGroupEvacActive,
+                                memory_order_acquire) ||
+           atomic_load_explicit(&heap->youngGcActive, memory_order_acquire);
+}
+
+// Compute the `oldGcCount` target representing a fresh Old GC cycle starting
+// after slow-path entry. Reads `c0 = oldGcCount` -> `oldActive = oldGcActive
+// || bgOldRunning` -> `c1 = oldGcCount` (all `acquire`; `oldGroupEvacActive`
+// is strictly nested inside `oldGcActive`, and `HelixOldEvac.c` atomically
+// increments `oldGcCount` before clearing `oldGcActive`/`bgOldRunning`): if
+// `c1 != c0`, a cycle just published `c1` so `c1 + 1` demands a strictly newer
+// cycle; if `oldActive && c1 == c0`, the active cycle has not incremented
+// `oldGcCount` yet so `c1 + 2` skips past its completion; otherwise no Old
+// cycle was active before `c1` so `c1 + 1` is already post-entry.
+static inline uint64_t helix_computeEntryOldTarget(const HelixHeap *heap) {
+    uint64_t c0 = atomic_load_explicit(&heap->oldGcCount, memory_order_acquire);
+    bool oldActive =
+        atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ||
+        atomic_load_explicit(&heap->bgOldRunning, memory_order_acquire);
+    uint64_t c1 = atomic_load_explicit(&heap->oldGcCount, memory_order_acquire);
+    uint64_t delta = (oldActive && c1 == c0) ? 2ULL : 1ULL;
+    return (UINT64_MAX - c1 < delta) ? UINT64_MAX : (c1 + delta);
+}
+
+static inline bool helix_hasRepeatedZeroReclaimOld(const HelixHeap *heap) {
+    return atomic_load_explicit(&heap->consecutiveZeroReclaimOldGcs,
+                                memory_order_acquire) >= 2U;
+}
+
+static inline HelixAllocEscalationAction
+helix_chooseAllocEscalation(const HelixHeap *heap, uint32_t stalls,
+                            uint64_t entryOldTarget, bool forcedOldThisAlloc,
+                            bool canUseRecycledGaps) {
+    bool gcActiveOrPending = helix_isGcActiveOrOldPending(heap);
+    uint64_t curOldCnt =
+        atomic_load_explicit(&heap->oldGcCount, memory_order_acquire);
+    uint32_t oldR =
+        atomic_load_explicit(&heap->oldRegionCount, memory_order_acquire) +
+        atomic_load_explicit(&heap->humongousRegionCount, memory_order_acquire);
+    uint32_t stripes = atomic_load_explicit(&heap->activeYoungPool.stripeCount,
+                                            memory_order_acquire);
+    HelixAllocEscalationInput in = {
+        .entryOldTarget = entryOldTarget,
+        .curOldGcCount = curOldCnt,
+        .stalls = stalls,
+        .activeStripes = stripes,
+        .oldR = oldR,
+        .gcActiveOrPending = gcActiveOrPending ? 1U : 0U,
+        .forcedOldThisAlloc = forcedOldThisAlloc ? 1U : 0U,
+        .hasUsableRecycledGaps =
+            (canUseRecycledGaps && HelixHeap_HasUsableRecycledGapHeadroom(heap))
+                ? 1U
+                : 0U,
+        .repeatedZeroReclaimOld =
+            helix_hasRepeatedZeroReclaimOld(heap) ? 1U : 0U,
+    };
+    return HelixPolicy_ChooseAllocEscalation(&in);
+}
+
+static void handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
+                                    uint64_t entryFullGcCount,
+                                    bool canUseRecycledGaps, bool forceOld) {
     const uint64_t stallStartNs = (uint64_t)Time_current_nanos();
     const uint64_t stallCpuStartNs = helixCurrentThreadCpuNanos();
     uint64_t youngWaitNs = 0ULL;
@@ -784,6 +853,23 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
         atomic_load_explicit(&heap->oldGcCount, memory_order_acquire) +
         entryRunningOld;
     bool triedFreshOldThisStall = false;
+    // When caller forces a fresh concurrent Old GC before Full-STW escalation,
+    // immediately publish `bgRequestOld = true` so `oldBgThread` starts (and
+    // sibling mutators observe `bgRequestOld` via
+    // `helix_isGcActiveOrOldPending`) even if a transient Young GC is currently
+    // finishing.
+    if (forceOld && (!canUseRecycledGaps ||
+                     !HelixHeap_HasUsableRecycledGapHeadroom(heap))) {
+        uint32_t forceOldR =
+            atomic_load_explicit(&heap->oldRegionCount, memory_order_acquire) +
+            atomic_load_explicit(&heap->humongousRegionCount,
+                                 memory_order_acquire);
+        if (forceOldR > 0U && !helix_hasRepeatedZeroReclaimOld(heap) &&
+            !atomic_load_explicit(&heap->bgShutdown, memory_order_acquire) &&
+            HelixHeap_EnsureBgCoordinator(heap)) {
+            HelixHeap_RequestAsyncGC(heap, false, true);
+        }
+    }
     uint32_t lastNoProgressYoungR = UINT32_MAX;
     uint32_t idleSteps = 0U;
     uint32_t youngWaitSteps = 0U;
@@ -978,10 +1064,26 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
         uint32_t idleCommR = HelixHeap_CommittedRegions(heap);
         uint32_t idleFreeR =
             atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire);
+        uint32_t idleStripes = atomic_load_explicit(
+            &heap->activeYoungPool.stripeCount, memory_order_relaxed);
+        HelixStallOldPreferenceInput prefIn = {
+            .committed = idleCommR,
+            .maxRegions = heap->maxRegions,
+            .oldR = idleOldR,
+            .evacYoungR = idleEvacY,
+            .freeR = idleFreeR,
+            .baseReserveR = baseReserveR,
+            .activeStripes = idleStripes,
+            .minRegionsNeeded = minRegionsNeeded,
+            .forceOld = forceOld ? 1U : 0U,
+            .triedFreshOldThisStall = triedFreshOldThisStall ? 1U : 0U,
+            .repeatedZeroReclaimOld =
+                helix_hasRepeatedZeroReclaimOld(heap) ? 1U : 0U,
+            .pad = 0U,
+        };
         bool oldDominatesTinyYoung =
-            !triedFreshOldThisStall &&
-            ((minRegionsNeeded >= 2U && idleEvacY < 4U && idleCommR > 0U &&
-              (uint64_t)idleOldR * 2ULL >= (uint64_t)idleCommR) ||
+            HelixPolicy_ShouldPreferOldOnStall(&prefIn) ||
+            (!triedFreshOldThisStall &&
              HelixCollector_IsSparseSurvivorPingPong(heap, idleCommR,
                                                      idleYoungR, idleFreeR));
         if (!oldDominatesTinyYoung && idleYoungR > 0U &&
@@ -1009,9 +1111,11 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
                 &heap->freeRegionCount, memory_order_acquire);
             uint64_t curOldCnt =
                 atomic_load_explicit(&heap->oldGcCount, memory_order_acquire);
-            if (freeBeforeOld == 0U && curOldCnt > minFreshOldGcCount &&
-                atomic_load_explicit(&heap->lastOldGcCountOnYoungSkip,
-                                     memory_order_acquire) == curOldCnt) {
+            if ((freeBeforeOld == 0U && curOldCnt > minFreshOldGcCount &&
+                 atomic_load_explicit(&heap->lastOldGcCountOnYoungSkip,
+                                      memory_order_acquire) == curOldCnt) ||
+                (freeBeforeOld <= baseReserveR &&
+                 helix_hasRepeatedZeroReclaimOld(heap))) {
                 break;
             }
             triedFreshOldThisStall = true;
@@ -1174,6 +1278,14 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
     if (switchedForIo) {
         HelixMutatorThread_Admit(self);
     }
+}
+
+static inline void handleAllocationStall(HelixHeap *heap,
+                                         uint32_t minRegionsNeeded,
+                                         uint64_t entryFullGcCount,
+                                         bool canUseRecycledGaps) {
+    handleAllocationStallEx(heap, minRegionsNeeded, entryFullGcCount,
+                            canUseRecycledGaps, false);
 }
 
 // =============================================================================
@@ -1726,11 +1838,20 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         }
         uint64_t humEntryFull =
             atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
+        uint64_t humEntryOldTarget = helix_computeEntryOldTarget(heap);
         HelixCollector_CheckTriggers(heap);
-        int activeGcStalls = 0;
-        int idleStalls = 0;
+        uint32_t humMaxActiveStalls =
+            HelixPolicy_ComputeMaxActiveStalls(atomic_load_explicit(
+                &heap->activeYoungPool.stripeCount, memory_order_acquire));
+        if (humMaxActiveStalls < 10U) {
+            humMaxActiveStalls = 10U;
+        }
+        uint32_t humMaxAttempts = humMaxActiveStalls + 6U;
+        uint32_t activeGcStalls = 0U;
+        uint32_t idleStalls = 0U;
+        bool humForcedOld = false;
         int humFullsObserved = 0;
-        for (int attempt = 0; attempt < 16; attempt++) {
+        for (uint32_t attempt = 0U; attempt < humMaxAttempts; attempt++) {
             if (trySuper) {
                 void *med = helix_allocMediumObjectMode(
                     heap, alignedSize, isLeaf, HELIX_RESERVE_NONE);
@@ -1742,13 +1863,8 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                 // back to standard Humongous (`span` = 1 or 2) if available
                 // (never prematurely fragmenting runs on attempt 0 while an
                 // active Old GC is already reclaiming free 4-region runs).
-                if (activeGcStalls + idleStalls >= 1 ||
-                    (!atomic_load_explicit(&heap->youngGcActive,
-                                           memory_order_acquire) &&
-                     !atomic_load_explicit(&heap->oldGroupEvacActive,
-                                           memory_order_acquire) &&
-                     !atomic_load_explicit(&heap->oldGcActive,
-                                           memory_order_acquire))) {
+                if (activeGcStalls + idleStalls >= 1U ||
+                    !helix_isGcActiveOrOldPending(heap)) {
                     HelixRegion *fbHead =
                         HelixHeap_AllocHumongousRegionsEx(heap, span, false);
                     if (fbHead != NULL) {
@@ -1767,27 +1883,45 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                         heap->heapBase, heap->regionShift, head->id);
                 }
             }
-            bool gcRunning =
-                atomic_load_explicit(&heap->youngGcActive,
-                                     memory_order_acquire) ||
-                atomic_load_explicit(&heap->oldGroupEvacActive,
-                                     memory_order_acquire) ||
-                atomic_load_explicit(&heap->oldGcActive,
-                                     memory_order_acquire) ||
-                atomic_load_explicit(&heap->bgOldRunning, memory_order_acquire);
+            bool gcRunning = helix_isGcActiveOrOldPending(heap);
             uint32_t waitSpan =
-                (trySuper && activeGcStalls + idleStalls == 0 && gcRunning)
+                (trySuper && activeGcStalls + idleStalls == 0U && gcRunning)
                     ? HELIX_MEDIUM_SUPER_SPAN
                     : span;
-            if (gcRunning && activeGcStalls < 10) {
+            if (gcRunning && activeGcStalls < humMaxActiveStalls) {
                 activeGcStalls++;
                 handleAllocationStall(heap, waitSpan, humEntryFull, false);
-            } else if (!gcRunning && idleStalls < 2) {
+            } else if (!gcRunning && idleStalls < 2U) {
                 // Always allow up to 2 fresh concurrent Old GC cycles when no
                 // GC is currently running (reclaiming Yuasa SATB floating
                 // garbage concurrently before ever escalating to Full-STW).
                 idleStalls++;
-                handleAllocationStall(heap, waitSpan, humEntryFull, false);
+                uint32_t humOldR =
+                    atomic_load_explicit(&heap->oldRegionCount,
+                                         memory_order_acquire) +
+                    atomic_load_explicit(&heap->humongousRegionCount,
+                                         memory_order_acquire);
+                bool wantForceOld = (idleStalls >= 2U) && !humForcedOld &&
+                                    humOldR > 0U &&
+                                    !helix_hasRepeatedZeroReclaimOld(heap);
+                if (wantForceOld) {
+                    humForcedOld = true;
+                }
+                handleAllocationStallEx(heap, waitSpan, humEntryFull, false,
+                                        wantForceOld);
+            } else if (!humForcedOld &&
+                       atomic_load_explicit(&heap->oldGcCount,
+                                            memory_order_acquire) <
+                           humEntryOldTarget &&
+                       !helix_hasRepeatedZeroReclaimOld(heap) &&
+                       (atomic_load_explicit(&heap->oldRegionCount,
+                                             memory_order_acquire) +
+                        atomic_load_explicit(&heap->humongousRegionCount,
+                                             memory_order_acquire)) > 0U) {
+                humForcedOld = true;
+                idleStalls++;
+                handleAllocationStallEx(heap, waitSpan, humEntryFull, false,
+                                        true);
             } else {
                 uint64_t seenFull = atomic_load_explicit(&heap->fullGcCount,
                                                          memory_order_acquire);
@@ -1939,10 +2073,16 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
             HelixHeap_ThrowOutOfMemory(heap);
         }
 
+        uint64_t medEntryOldTarget = helix_computeEntryOldTarget(heap);
         HelixCollector_CheckTriggers(heap);
-        int medStalls = 0;
+        uint32_t medStalls = 0U;
+        bool medForcedOld = false;
         int medFullsObserved = 0;
-        for (int attempt = 0; attempt < 12; attempt++) {
+        uint32_t medMaxAttempts =
+            HelixPolicy_ComputeMaxActiveStalls(atomic_load_explicit(
+                &heap->activeYoungPool.stripeCount, memory_order_acquire)) +
+            4U;
+        for (uint32_t attempt = 0U; attempt < medMaxAttempts; attempt++) {
             directMem = tryDirectAllocFromActiveYoungPool(heap, alignedSize,
                                                           threadSalt);
             if (directMem == NULL) {
@@ -1957,17 +2097,15 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                 *outUsedTlab = false;
                 return directMem;
             }
-            bool evacRunning =
-                atomic_load_explicit(&heap->youngGcActive,
-                                     memory_order_acquire) ||
-                atomic_load_explicit(&heap->oldGroupEvacActive,
-                                     memory_order_acquire) ||
-                atomic_load_explicit(&heap->oldGcActive,
-                                     memory_order_acquire) ||
-                atomic_load_explicit(&heap->bgOldRunning, memory_order_acquire);
-            if (medStalls < 2 || (evacRunning && medStalls < 8)) {
+            HelixAllocEscalationAction act = helix_chooseAllocEscalation(
+                heap, medStalls, medEntryOldTarget, medForcedOld, true);
+            if (act == HELIX_ESCALATE_STALL_NORMAL) {
                 medStalls++;
                 handleAllocationStall(heap, 1U, medEntryFull, true);
+            } else if (act == HELIX_ESCALATE_STALL_FORCE_OLD) {
+                medForcedOld = true;
+                medStalls++;
+                handleAllocationStallEx(heap, 1U, medEntryFull, true, true);
             } else {
                 uint64_t seenFull = atomic_load_explicit(&heap->fullGcCount,
                                                          memory_order_acquire);
@@ -2120,11 +2258,17 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         HelixHeap_ThrowOutOfMemory(heap);
     }
 
+    uint64_t smallEntryOldTarget = helix_computeEntryOldTarget(heap);
     HelixCollector_CheckTriggers(heap);
 
-    int smallStalls = 0;
+    uint32_t smallStalls = 0U;
+    bool smallForcedOld = false;
     int smallFullsObserved = 0;
-    for (int attempt = 0; attempt < 12; attempt++) {
+    uint32_t smallMaxAttempts =
+        HelixPolicy_ComputeMaxActiveStalls(atomic_load_explicit(
+            &heap->activeYoungPool.stripeCount, memory_order_acquire)) +
+        4U;
+    for (uint32_t attempt = 0U; attempt < smallMaxAttempts; attempt++) {
         sharedMem = tryRefillFromSharedYoungRegion(heap, tlab, alignedSize,
                                                    refillSize, threadSalt);
         if (sharedMem != NULL) {
@@ -2148,15 +2292,15 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
             return mem;
         }
 
-        bool evacRunning =
-            atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
-            atomic_load_explicit(&heap->oldGroupEvacActive,
-                                 memory_order_acquire) ||
-            atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ||
-            atomic_load_explicit(&heap->bgOldRunning, memory_order_acquire);
-        if (smallStalls < 2 || (evacRunning && smallStalls < 8)) {
+        HelixAllocEscalationAction act = helix_chooseAllocEscalation(
+            heap, smallStalls, smallEntryOldTarget, smallForcedOld, true);
+        if (act == HELIX_ESCALATE_STALL_NORMAL) {
             smallStalls++;
             handleAllocationStall(heap, 1U, smallEntryFull, true);
+        } else if (act == HELIX_ESCALATE_STALL_FORCE_OLD) {
+            smallForcedOld = true;
+            smallStalls++;
+            handleAllocationStallEx(heap, 1U, smallEntryFull, true, true);
         } else {
             uint64_t seenFull =
                 atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
@@ -2416,23 +2560,31 @@ static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize,
     }
     uint64_t pinEntryFull =
         atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
+    uint64_t pinEntryOldTarget = helix_computeEntryOldTarget(heap);
     HelixCollector_CheckTriggers(heap);
-    int pinStalls = 0;
+    uint32_t pinStalls = 0U;
+    bool pinForcedOld = false;
     int pinFullsObserved = 0;
-    for (int attempt = 0; attempt < 12; attempt++) {
+    uint32_t pinMaxAttempts =
+        HelixPolicy_ComputeMaxActiveStalls(atomic_load_explicit(
+            &heap->activeYoungPool.stripeCount, memory_order_acquire)) +
+        4U;
+    for (uint32_t attempt = 0U; attempt < pinMaxAttempts; attempt++) {
         ptr = tryAllocFromOrInstallPinnedRegion(heap, alignedSize,
                                                 HELIX_RESERVE_NONE, self,
                                                 threadSalt, forceStripe0);
         if (ptr != NULL)
             return ptr;
 
-        bool evacRunning =
-            atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
-            atomic_load_explicit(&heap->oldGroupEvacActive,
-                                 memory_order_acquire);
-        if (pinStalls < 2 || (evacRunning && pinStalls < 8)) {
+        HelixAllocEscalationAction act = helix_chooseAllocEscalation(
+            heap, pinStalls, pinEntryOldTarget, pinForcedOld, false);
+        if (act == HELIX_ESCALATE_STALL_NORMAL) {
             pinStalls++;
             handleAllocationStall(heap, 1U, pinEntryFull, false);
+        } else if (act == HELIX_ESCALATE_STALL_FORCE_OLD) {
+            pinForcedOld = true;
+            pinStalls++;
+            handleAllocationStallEx(heap, 1U, pinEntryFull, false, true);
         } else {
             uint64_t seenFull =
                 atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
@@ -2661,22 +2813,30 @@ static void *allocRawPtrBoxMemory(HelixHeap *heap, size_t alignedSize) {
     }
     uint64_t entryFull =
         atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
+    uint64_t rawEntryOldTarget = helix_computeEntryOldTarget(heap);
     HelixCollector_CheckTriggers(heap);
-    int stalls = 0;
+    uint32_t stalls = 0U;
+    bool rawForcedOld = false;
     int fullsObserved = 0;
-    for (int attempt = 0; attempt < 12; attempt++) {
+    uint32_t rawMaxAttempts =
+        HelixPolicy_ComputeMaxActiveStalls(atomic_load_explicit(
+            &heap->activeYoungPool.stripeCount, memory_order_acquire)) +
+        4U;
+    for (uint32_t attempt = 0U; attempt < rawMaxAttempts; attempt++) {
         ptr = tryAllocFromOrInstallRawPtrRegion(
             heap, alignedSize, HELIX_RESERVE_NONE, self, threadSalt);
         if (ptr != NULL)
             return ptr;
 
-        bool evacRunning =
-            atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
-            atomic_load_explicit(&heap->oldGroupEvacActive,
-                                 memory_order_acquire);
-        if (stalls < 2 || (evacRunning && stalls < 8)) {
+        HelixAllocEscalationAction act = helix_chooseAllocEscalation(
+            heap, stalls, rawEntryOldTarget, rawForcedOld, false);
+        if (act == HELIX_ESCALATE_STALL_NORMAL) {
             stalls++;
             handleAllocationStall(heap, 1U, entryFull, false);
+        } else if (act == HELIX_ESCALATE_STALL_FORCE_OLD) {
+            rawForcedOld = true;
+            stalls++;
+            handleAllocationStallEx(heap, 1U, entryFull, false, true);
         } else {
             uint64_t seenFull =
                 atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);

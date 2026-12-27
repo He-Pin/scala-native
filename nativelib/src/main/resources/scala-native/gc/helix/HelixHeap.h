@@ -543,6 +543,16 @@ typedef struct HelixHeap {
     // count at which Old escalation last fired (bounds escalation to at most
     // one unproductive Old cycle on all-live pinned heaps).
     _Atomic(uint32_t) consecutiveYoungSkips;
+    // Consecutive completed Old GCs that reclaimed zero regions. Reset to 0
+    // under `regionLock`/`gcCycleLock` whenever Old GC reclaims >= 1 region,
+    // heap grows (`add > 0`), Full-STW reclaims or compacts, or Young GC
+    // restores headroom well above the mutator reserve. On the Old GC
+    // completion path, published with release ordering BEFORE atomically
+    // incrementing `oldGcCount` so OOM escalation readers acquiring
+    // `oldGcCount` never observe a stale increment; threshold of 2 allows 1
+    // retry to reclaim Yuasa SATB floating garbage while bounding 100%-live OOM
+    // cleanly.
+    _Atomic(uint32_t) consecutiveZeroReclaimOldGcs;
     atomic_uint_fast64_t lastOldGcCountOnYoungSkip;
     atomic_uint_fast64_t coRunYoungDuringOldMarkCount;
     atomic_uint_fast64_t preemptYoungDuringOldPhase4Count;

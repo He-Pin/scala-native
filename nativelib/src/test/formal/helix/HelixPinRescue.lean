@@ -1756,5 +1756,306 @@ theorem broken_unconditional_storeState_clobbers_seal_counterexample
   rw [← hZero] at hPos
   exact Nat.lt_irrefl 0 hPos
 
+/-! ## 7. Scale-Invariant Starved-Nursery Old Preference & Bounded OOM Escalation
+
+Unbounded arithmetic & inductive proofs mirroring production `HelixPolicy.c`
+(`HelixPolicy_ComputeStarvedNurseryCap`, `HelixPolicy_ComputeMaxActiveStalls`,
+`HelixPolicy_ShouldPreferOldOnStall`, `HelixPolicy_ChooseAllocEscalation`):
+1. `starved_nursery_cap_and_active_stalls_bounds`: strict `[2, 32]` nursery cap
+   and `[8, 16]` active stall cap across ALL heap geometries & stripe counts.
+2. `starved_nursery_old_preference_scale_invariant`: pure-Young control (`oldR = 0`),
+   non-Old-dominated control (`2 * oldR < committed`), and universal starved-nursery
+   activation (`minReg ≥ 1`, `freeR ≤ reserveR`, `evacY ≤ starveCap`) across all
+   heap sizes (`8 MiB .. 128+ GiB`) and core counts (`1 .. 64+`).
+3. `no_full_stw_before_fresh_old_gc`: impossible to jump directly to Full STW when
+   reclaimable Old regions exist (`oldR > 0`), no fresh Old GC has completed yet
+   (`curOld < entryTarget`), and `forcedOld = false`, `hasUsableRecycledGaps = false`,
+   and `repeatedZeroReclaimOld = false`.
+4. `oom_escalation_bounded_zero_livelock`: inductive termination proof (via strictly
+   decreasing `escalationMeasure ≤ activeCap + 3 ≤ 19`) showing that for ANY
+   per-step flags/counters, iterating `escalationStep` reaches `reachedFull = true`
+   in at most `activeCap + 3 ≤ 19` transitions (with at most 1 forced Old GC).
+5. `legacy_small_stalls_bypass_counterexample`: constructive counterexample evaluating
+   explicit legacy policy functions (`legacyShouldPreferOld`, `legacyChooseEscalation`)
+   against the adaptive policy on a 128 MiB / 4-core starved-nursery workload
+   (`committed=512, oldR=476, evacY=3, freeR=32, reserveR=32, stripes=4, minReg=1,
+   stalls=2`), isolating both the `minReg ≥ 2` and `stalls < 2` bypasses. -/
+
+def natMin (a b : Nat) : Nat := if a ≤ b then a else b
+
+def natMax (a b : Nat) : Nat := if a ≤ b then b else a
+
+def clampNat (x lo hi : Nat) : Nat :=
+  natMin hi (natMax lo x)
+
+def computeStarvedNurseryCap (committed activeStripes : Nat) : Nat :=
+  let stripes := clampNat activeStripes 1 16
+  let stripeCap := natMax 4 (stripes * 2)
+  let heapCap := natMax 2 (committed / 16)
+  natMin stripeCap heapCap
+
+def computeMaxActiveStalls (activeStripes : Nat) : Nat :=
+  let stripes := clampNat activeStripes 1 16
+  clampNat (stripes * 2) 8 16
+
+def shouldPreferOldOnStall
+    (committed oldR evacYoungR freeR effReserveR activeStripes minRegionsNeeded : Nat)
+    (forceOld triedFreshOld repeatedZeroReclaimOld : Bool) : Bool :=
+  if triedFreshOld || committed == 0 || oldR == 0 || repeatedZeroReclaimOld then
+    false
+  else if forceOld then
+    true
+  else if oldR * 2 < committed then
+    false
+  else if minRegionsNeeded ≥ 2 && evacYoungR < 4 then
+    true
+  else if freeR ≤ effReserveR && evacYoungR ≤ computeStarvedNurseryCap committed activeStripes then
+    true
+  else
+    false
+
+inductive EscalationAction where
+  | stallNormal
+  | stallForceOld
+  | fullStw
+  deriving DecidableEq, Repr
+
+def chooseAllocEscalation
+    (entryOldTarget curOldGcCount stalls activeStripes oldR : Nat)
+    (gcActiveOrPending forcedOldThisAlloc hasUsableRecycledGaps repeatedZeroReclaimOld : Bool) :
+    EscalationAction :=
+  let activeCap := computeMaxActiveStalls activeStripes
+  if stalls < 2 || (gcActiveOrPending && stalls < activeCap) then
+    .stallNormal
+  else if !forcedOldThisAlloc && !hasUsableRecycledGaps && oldR > 0 &&
+          curOldGcCount < entryOldTarget && !repeatedZeroReclaimOld then
+    .stallForceOld
+  else
+    .fullStw
+
+theorem starved_nursery_cap_and_active_stalls_bounds (committed activeStripes : Nat) :
+    2 ≤ computeStarvedNurseryCap committed activeStripes ∧
+    computeStarvedNurseryCap committed activeStripes ≤ 32 ∧
+    8 ≤ computeMaxActiveStalls activeStripes ∧
+    computeMaxActiveStalls activeStripes ≤ 16 := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · unfold computeStarvedNurseryCap clampNat natMin natMax
+    dsimp only
+    repeat' split
+    all_goals omega
+  · unfold computeStarvedNurseryCap clampNat natMin natMax
+    dsimp only
+    repeat' split
+    all_goals omega
+  · unfold computeMaxActiveStalls clampNat natMin natMax
+    dsimp only
+    repeat' split
+    all_goals omega
+  · unfold computeMaxActiveStalls clampNat natMin natMax
+    dsimp only
+    repeat' split
+    all_goals omega
+
+theorem starved_nursery_old_preference_scale_invariant
+    (committed oldR evacYoungR freeR effReserveR activeStripes minRegionsNeeded : Nat)
+    (forceOld triedFreshOld repeatedZeroReclaimOld : Bool) :
+    (oldR = 0 →
+      shouldPreferOldOnStall committed oldR evacYoungR freeR effReserveR activeStripes
+        minRegionsNeeded forceOld triedFreshOld repeatedZeroReclaimOld = false) ∧
+    (forceOld = false → oldR * 2 < committed →
+      shouldPreferOldOnStall committed oldR evacYoungR freeR effReserveR activeStripes
+        minRegionsNeeded forceOld triedFreshOld repeatedZeroReclaimOld = false) ∧
+    (committed > 0 → oldR > 0 → oldR * 2 ≥ committed →
+      freeR ≤ effReserveR →
+      evacYoungR ≤ computeStarvedNurseryCap committed activeStripes →
+      triedFreshOld = false → repeatedZeroReclaimOld = false →
+      shouldPreferOldOnStall committed oldR evacYoungR freeR effReserveR activeStripes
+        minRegionsNeeded forceOld triedFreshOld repeatedZeroReclaimOld = true) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hZero
+    subst hZero
+    unfold shouldPreferOldOnStall
+    simp
+  · intro hForce hDom
+    subst hForce
+    unfold shouldPreferOldOnStall
+    by_cases hGuard : triedFreshOld || committed == 0 || oldR == 0 || repeatedZeroReclaimOld
+    · simp [hGuard]
+    · simp [hGuard, hDom]
+  · intro hComm hOld hDom hFree hStarve hTried hRep
+    subst hTried; subst hRep
+    unfold shouldPreferOldOnStall
+    have hCommNe : (committed == 0) = false := beq_false_of_ne (by omega)
+    have hOldNe : (oldR == 0) = false := beq_false_of_ne (by omega)
+    have hNotLt : ¬ (oldR * 2 < committed) := by omega
+    cases forceOld
+    · by_cases hMulti : minRegionsNeeded ≥ 2 && evacYoungR < 4
+      · simp [hCommNe, hOldNe, hNotLt, hMulti]
+      · simp [hCommNe, hOldNe, hNotLt, hMulti, hFree, hStarve]
+    · simp [hCommNe, hOldNe]
+
+theorem no_full_stw_before_fresh_old_gc
+    (entryOldTarget curOldGcCount stalls activeStripes oldR : Nat)
+    (gcActiveOrPending : Bool)
+    (hOld : oldR > 0)
+    (hFresh : curOldGcCount < entryOldTarget) :
+    chooseAllocEscalation entryOldTarget curOldGcCount stalls activeStripes oldR
+      gcActiveOrPending false false false ≠ .fullStw := by
+  unfold chooseAllocEscalation
+  by_cases hNormal : stalls < 2 || (gcActiveOrPending && stalls < computeMaxActiveStalls activeStripes)
+  · simp [hNormal]
+  · simp [hNormal, hOld, hFresh]
+
+/-- One step of the mutator allocation escalation loop (ignoring external success
+    so this models the worst-case 100%-live OOM exhaustion path). -/
+structure EscalationLoopState where
+  stalls    : Nat
+  forcedOld : Bool
+  reachedFull : Bool
+  deriving DecidableEq, Repr
+
+def escalationStep (activeStripes oldR entryOldTarget curOldGcCount : Nat)
+    (gcActiveOrPending hasGaps repeatedZero : Bool) (st : EscalationLoopState) :
+    EscalationLoopState :=
+  if st.reachedFull then st
+  else
+    match chooseAllocEscalation entryOldTarget curOldGcCount st.stalls activeStripes oldR
+            gcActiveOrPending st.forcedOld hasGaps repeatedZero with
+    | .stallNormal   => { st with stalls := st.stalls + 1 }
+    | .stallForceOld => { st with stalls := st.stalls + 1, forcedOld := true }
+    | .fullStw       => { st with reachedFull := true }
+
+def escalationMeasure (activeStripes : Nat) (st : EscalationLoopState) : Nat :=
+  if st.reachedFull then 0
+  else
+    let activeCap := computeMaxActiveStalls activeStripes
+    let stallRem := (activeCap + 1) - natMin st.stalls (activeCap + 1)
+    stallRem + (if st.forcedOld then 0 else 1) + 1
+
+theorem escalation_step_strictly_decreases_measure
+    (activeStripes oldR entryOldTarget curOldGcCount : Nat)
+    (gcActiveOrPending hasGaps repeatedZero : Bool)
+    (st : EscalationLoopState)
+    (hNotDone : st.reachedFull = false) :
+    escalationMeasure activeStripes
+      (escalationStep activeStripes oldR entryOldTarget curOldGcCount
+        gcActiveOrPending hasGaps repeatedZero st) <
+    escalationMeasure activeStripes st := by
+  have hBounds := starved_nursery_cap_and_active_stalls_bounds 0 activeStripes
+  have hCapGe8 : 8 ≤ computeMaxActiveStalls activeStripes := hBounds.2.2.1
+  unfold escalationStep escalationMeasure chooseAllocEscalation natMin
+  simp only [hNotDone, Bool.false_eq_true, ↓reduceIte]
+  by_cases hNormal : st.stalls < 2 || (gcActiveOrPending && st.stalls < computeMaxActiveStalls activeStripes)
+  · simp only [hNormal, ↓reduceIte]
+    have hLtCap : st.stalls < computeMaxActiveStalls activeStripes := by
+      cases gcActiveOrPending <;> simp_all <;> omega
+    cases st.forcedOld <;> simp <;> split <;> split <;> omega
+  · simp only [hNormal, Bool.false_eq_true, ↓reduceIte]
+    by_cases hForce : !st.forcedOld && !hasGaps && decide (oldR > 0) &&
+        decide (curOldGcCount < entryOldTarget) && !repeatedZero
+    · simp only [hForce, ↓reduceIte]
+      have hNotForced : st.forcedOld = false := by
+        cases hf : st.forcedOld
+        · rfl
+        · simp [hf] at hForce
+      simp [hNotForced]
+      split <;> split <;> omega
+    · simp only [hForce, Bool.false_eq_true, ↓reduceIte]
+      split <;> omega
+
+def iterEscalation (activeStripes oldR entryOldTarget curOldGcCount : Nat)
+    (gcActiveOrPending hasGaps repeatedZero : Bool) :
+    Nat → EscalationLoopState → EscalationLoopState
+  | 0, st     => st
+  | n + 1, st =>
+      iterEscalation activeStripes oldR entryOldTarget curOldGcCount
+        gcActiveOrPending hasGaps repeatedZero n
+        (escalationStep activeStripes oldR entryOldTarget curOldGcCount
+          gcActiveOrPending hasGaps repeatedZero st)
+
+theorem escalation_reaches_full_within_measure
+    (activeStripes oldR entryOldTarget curOldGcCount : Nat)
+    (gcActiveOrPending hasGaps repeatedZero : Bool) :
+    ∀ (k : Nat) (st : EscalationLoopState),
+      escalationMeasure activeStripes st ≤ k →
+      (iterEscalation activeStripes oldR entryOldTarget curOldGcCount
+        gcActiveOrPending hasGaps repeatedZero k st).reachedFull = true := by
+  intro k
+  induction k with
+  | zero =>
+      intro st hLe
+      unfold iterEscalation
+      cases hr : st.reachedFull
+      · unfold escalationMeasure at hLe
+        simp [hr] at hLe
+      · rfl
+  | succ k ih =>
+      intro st hLe
+      unfold iterEscalation
+      cases hr : st.reachedFull
+      · have hDec := escalation_step_strictly_decreases_measure
+          activeStripes oldR entryOldTarget curOldGcCount
+          gcActiveOrPending hasGaps repeatedZero st hr
+        exact ih _ (by omega)
+      · have hFix :
+            escalationStep activeStripes oldR entryOldTarget curOldGcCount
+              gcActiveOrPending hasGaps repeatedZero st = st := by
+          unfold escalationStep
+          simp [hr]
+        rw [hFix]
+        exact ih st (by unfold escalationMeasure; simp [hr])
+
+theorem oom_escalation_bounded_zero_livelock
+    (activeStripes oldR entryOldTarget curOldGcCount : Nat)
+    (gcActiveOrPending hasGaps repeatedZero : Bool) :
+    let init : EscalationLoopState := { stalls := 0, forcedOld := false, reachedFull := false }
+    escalationMeasure activeStripes init ≤ computeMaxActiveStalls activeStripes + 3 ∧
+    computeMaxActiveStalls activeStripes + 3 ≤ 19 ∧
+    (iterEscalation activeStripes oldR entryOldTarget curOldGcCount
+      gcActiveOrPending hasGaps repeatedZero
+      (computeMaxActiveStalls activeStripes + 3) init).reachedFull = true := by
+  have hBounds := starved_nursery_cap_and_active_stalls_bounds 0 activeStripes
+  have hCapLe : computeMaxActiveStalls activeStripes ≤ 16 := hBounds.2.2.2
+  have hMeas :
+      escalationMeasure activeStripes { stalls := 0, forcedOld := false, reachedFull := false } =
+        computeMaxActiveStalls activeStripes + 3 := by
+    simp [escalationMeasure, natMin]
+  refine ⟨by rw [hMeas]; exact Nat.le_refl _, by omega, ?_⟩
+  exact escalation_reaches_full_within_measure
+    activeStripes oldR entryOldTarget curOldGcCount
+    gcActiveOrPending hasGaps repeatedZero
+    (computeMaxActiveStalls activeStripes + 3)
+    { stalls := 0, forcedOld := false, reachedFull := false }
+    (by rw [hMeas]; exact Nat.le_refl _)
+
+def legacyShouldPreferOld (minRegionsNeeded evacYoungR oldR committed : Nat) : Bool :=
+  minRegionsNeeded ≥ 2 && evacYoungR < 4 && committed > 0 && oldR * 2 ≥ committed
+
+def legacyChooseEscalation (stalls : Nat) (evacRunning : Bool) : EscalationAction :=
+  if stalls < 2 || (evacRunning && stalls < 8) then .stallNormal else .fullStw
+
+/-- Constructive counterexample reproducing the 128 MiB / 4-core starved-nursery
+    Full-STW collapse (`committed=512, oldR=476, evacY=3, freeR=32, reserveR=32,
+    stripes=4, minReg=1, stalls=2`): with `evacY = 3 < 4`, `legacyShouldPreferOld`
+    fails SOLELY because `minReg = 1 < 2`, and `legacyChooseEscalation 2 false`
+    jumps straight to `.fullStw`, whereas the adaptive policy both prefers Old GC
+    on stall AND forces fresh Old GC before Full STW. -/
+theorem legacy_small_stalls_bypass_counterexample :
+    let committed := 512
+    let oldR := 476
+    let evacY := 3
+    let freeR := 32
+    let reserveR := 32
+    let stripes := 4
+    let minReg := 1
+    legacyShouldPreferOld minReg evacY oldR committed = false ∧
+    legacyShouldPreferOld 2 evacY oldR committed = true ∧
+    legacyChooseEscalation 2 false = .fullStw ∧
+    shouldPreferOldOnStall committed oldR evacY freeR reserveR stripes minReg false false false = true ∧
+    chooseAllocEscalation 10 9 2 stripes oldR false false false false = .stallForceOld ∧
+    chooseAllocEscalation 10 9 2 stripes oldR false true false false = .fullStw ∧
+    chooseAllocEscalation 10 9 2 stripes oldR false false false true = .fullStw := by
+  decide
+
 end HelixPinRescue
 

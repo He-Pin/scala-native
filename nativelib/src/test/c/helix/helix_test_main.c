@@ -267,6 +267,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_page_centric_edge_buf_and_span_ring_assist},
     {"verify_policy", "test_rtti_inline_ref_bitmap",
      test_rtti_inline_ref_bitmap},
+    {"verify_policy", "test_starved_nursery_old_escalation_and_oom_bounds",
+     test_starved_nursery_old_escalation_and_oom_bounds},
 };
 
 static void verifyInterTestCleanState(const char *testName, uintptr_t mainSp) {

@@ -1590,6 +1590,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->oldGcCount, 0);
     atomic_init(&heap->fullGcCount, 0);
     atomic_init(&heap->consecutiveYoungSkips, 0U);
+    atomic_init(&heap->consecutiveZeroReclaimOldGcs, 0U);
     atomic_init(&heap->lastOldGcCountOnYoungSkip, UINT64_MAX);
     atomic_init(&heap->coRunYoungDuringOldMarkCount, 0);
     atomic_init(&heap->preemptYoungDuringOldPhase4Count, 0);
@@ -2604,6 +2605,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastOldGcCountOnYoungSkip, UINT64_MAX,
                           memory_order_relaxed);
+    atomic_store_explicit(&heap->consecutiveZeroReclaimOldGcs, 0U,
+                          memory_order_release);
     heap->recycledGapCount = 0U;
     atomic_store_explicit(&heap->recycledGapHint, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->recycledGapBytes, 0U, memory_order_relaxed);
@@ -2973,6 +2976,10 @@ static bool tryGrowLocked(HelixHeap *heap, uint32_t additionalRegions,
         atomic_store_explicit(&heap->lastOldGcCountOnYoungSkip, UINT64_MAX,
                               memory_order_relaxed);
     }
+    // Heap grew by `add > 0` regions under `regionLock` (`add == 0` returned
+    // early above), so prior zero-reclaim Old GC verdicts are stale.
+    atomic_store_explicit(&heap->consecutiveZeroReclaimOldGcs, 0U,
+                          memory_order_release);
     if (outAdded != NULL)
         *outAdded = add;
     if (outNextBytes != NULL)
