@@ -338,6 +338,7 @@ class HelixEntryPollsTest extends CodeGenSpec {
     val source = Map(
       "Main.scala" ->
         """|import scala.scalanative.unsafe._
+           |@extern object C { def external(a: CInt): CInt = extern }
            |trait Node { def eval(depth: Int): Int }
            |class Leaf(v: Int) extends Node { @noinline def eval(depth: Int): Int = v + depth }
            |class Add(a: Node, b: Node) extends Node {
@@ -357,8 +358,12 @@ class HelixEntryPollsTest extends CodeGenSpec {
            |  @noinline def odd(n: Int): Boolean = if (n == 0) false else even(n - 1)
            |  @noinline def self(n: Int): Int = if (n < 2) n else self(n - 1) + self(n - 2)
            |  @noinline def loop(n: Int): Int = { var i = 0; var s = 0; while (i < n) { s += i * s; i += 1 }; s }
+           |  @noinline def foreign(n: Int): Int = if (n > 3) box(C.external(n)).length else C.external(n * 7)
+           |  @noinline def foreignOnce(n: Int): Int = if (n > 4) box(C.external(n)).length else C.external(n * 5)
+           |  @noinline def wayOut(n: Int): Int = if (n == 0) 0 else { val r = wayOut(n - 1); r * foreign(n) }
            |  def main(args: Array[String]): Unit = {
            |    val n = args.length
+           |    println(wayOut(n) + foreignOnce(n))
            |    step = new Lazy[String](a => if (a.length > n) a else step.next(a + n))
            |    println(step.next("a") + call(pointer, n))
            |    val tree = new Add(new Leaf(n), new Add(new Leaf(1), new Leaf(2)))
@@ -380,13 +385,22 @@ class HelixEntryPollsTest extends CodeGenSpec {
           case name: nir.Global.Member => all(name)
           case _                       => false
         })
-        def kept(owner: String, method: String) = all.exists {
-          case name @ nir.Global.Member(o, sig) =>
-            !redundant(name) && o.id == owner && (sig.unmangled match {
-              case nir.Sig.Method(id, _, _) => id == method
-              case _                        => false
-            })
-        }
+        def named(
+            methods: Iterable[nir.Global],
+            owner: String,
+            method: String
+        ) =
+          methods.exists {
+            case nir.Global.Member(o, sig) =>
+              o.id == owner && (sig.unmangled match {
+                case nir.Sig.Method(id, _, _) => id == method
+                case _                        => false
+              })
+            case _ => false
+          }
+        def canPoll(owner: String, method: String) = named(all, owner, method)
+        def kept(owner: String, method: String) =
+          named(all.filterNot(redundant), owner, method)
         assertTrue("self", kept("Main$", "self"))
         // Its back edge polls
         assertFalse("loop", kept("Main$", "loop"))
@@ -395,6 +409,10 @@ class HelixEntryPollsTest extends CodeGenSpec {
         // Closed by foreign code, or a function in a field
         assertTrue("callback", kept("Main$", "callback"))
         assertTrue("step", kept("Main$", "main$$anonfun$1"))
+        // Each frame of the recursion has yet to call it
+        assertTrue("foreign", kept("Main$", "foreign"))
+        assertTrue("foreignOnce", canPoll("Main$", "foreignOnce"))
+        assertFalse("foreignOnce", kept("Main$", "foreignOnce"))
         assertFalse("chain", kept("Main$", "chain"))
         assertFalse("other", kept("Main$", "other"))
         assertTrue(redundant.nonEmpty)

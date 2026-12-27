@@ -53,8 +53,8 @@ private[codegen] object HelixEntryPolls {
   /** Iterations that it allows a loop at least, however long they are */
   private final val LoopStride = 16
 
-  /** Assumed of a foreign function */
-  private final val ExternWork = 1024
+  /** Assumed of a foreign function: too much for the way out of a recursion, as such a call can take long and happens in each of its frames */
+  private final val ExternWork = ReturnBudget + 1
 
   /** Steps to spend on finding out if a method closes a cycle */
   private final val CycleSearch = 16384
@@ -249,16 +249,20 @@ private[codegen] object HelixEntryPolls {
         }
       }
       methods.clear()
+      // A block may come before the one that looks up what it calls
+      defn.insts.foreach {
+        case nir.Inst.Let(id, nir.Op.Method(obj, sig), _) =>
+          obj.ty match {
+            case ty: nir.Type.RefKind => dispatch(ty.className, sig).foreach(methods(id.id) = _)
+            case _                    => ()
+          }
+        case _ => ()
+      }
       if (defn.attrs.isExtern) pin(defn.name)
       defn.insts.foreach { inst =>
         inst match {
-          case nir.Inst.Label(id, _)                             => block = blockOf(id.id)
-          case nir.Inst.Let(id, nir.Op.Method(obj, sig), unwind) =>
-            addresses.onNext(unwind)
-            obj.ty match {
-              case ty: nir.Type.RefKind => dispatch(ty.className, sig).foreach(methods(id.id) = _)
-              case _                    => ()
-            }
+          case nir.Inst.Label(id, _)                                 => block = blockOf(id.id)
+          case nir.Inst.Let(_, _: nir.Op.Method, unwind)             => addresses.onNext(unwind)
           case nir.Inst.Let(_, nir.Op.Call(_, callee, args), unwind) =>
             args.foreach(addresses.onVal)
             addresses.onNext(unwind)
