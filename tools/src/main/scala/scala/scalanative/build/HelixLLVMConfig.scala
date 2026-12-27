@@ -220,7 +220,10 @@ private[build] object HelixLLVMConfig {
     // the first four are read by the code generator, the rest by the
     // statepoint plugin while it compiles each module.
     val tuning =
-      if (config.gc == GC.helix) helixTuningEnvNames.map(env(_).map(_.trim))
+      if (config.gc == GC.helix)
+        // The null checks also depend on how the program is linked.
+        Some(usesImplicitNullChecks(config, env).toString) +:
+          helixTuningEnvNames.map(env(_).map(_.trim))
       else Nil
     (postOpt, sp, sf, sfsDir, optimizer, spPlugin, optPlugin, tuning)
   }
@@ -232,6 +235,7 @@ private[build] object HelixLLVMConfig {
     "GC_HELIX_INLINE_ALLOC",
     "GC_HELIX_LOOP_POLL_STRIDE",
     "GC_HELIX_LOOP_RAW_ADDRESSES",
+    "GC_HELIX_IMPLICIT_NULL_CHECKS",
     "HELIX_SP_LATE_CSE",
     "HELIX_SP_DECODE_FOLD",
     "HELIX_SP_FRESH_FOLD"
@@ -329,6 +333,54 @@ private[build] object HelixLLVMConfig {
   ): Boolean =
     config.targetsX86_64 && isHelixPostOptStatepointEnabled(config, env)
 
+  /** LLVM option that lets an access that faults on a null reference take the
+   *  place of the null check before it.
+   */
+  private[build] val implicitNullChecksOpt = "-enable-implicit-null-checks"
+
+  /** Whether the hardware does the null checks of accesses near address 0.
+   *
+   *  The statepoint plugin marks the checks, LLVM removes those that it can
+   *  and lists the accesses in a section, and the signal handler of the runtime
+   *  continues at the code that throws the exception. This needs
+   *
+   *    - an application: a library leaves the signal handlers to its host, and
+   *      the addresses in the section need a position dependent executable,
+   *    - code generation outside of the linker, where the option is passed,
+   *    - a link that removes no unused sections: the list refers to all code
+   *      with such an access, thus the linker would keep that code,
+   *    - no sanitizer, whose handlers would take the fault for a bug.
+   *
+   *  `GC_HELIX_IMPLICIT_NULL_CHECKS=0` keeps every check in the code. The
+   *  default is on for Linux; `1` turns it on for macOS as well.
+   */
+  def usesImplicitNullChecks(
+      config: Config,
+      env: String => Option[String] = sys.env.get
+  ): Boolean = {
+    val setting = env("GC_HELIX_IMPLICIT_NULL_CHECKS").map(_.trim)
+    val wanted =
+      if (setting.exists(isTruthyEnv)) config.targetsLinux || config.targetsMac
+      else setting.forall(_.isEmpty) && config.targetsLinux
+    val compilerConfig = config.compilerConfig
+    wanted &&
+      isHelixPostOptStatepointEnabled(config, env) &&
+      compilerConfig.buildTarget == BuildTarget.Application &&
+      compilerConfig.lto == LTO.None &&
+      compilerConfig.sanitizer.isEmpty &&
+      !config.linkingOptions.exists(losesFaultMaps)
+  }
+
+  // LLVM lists the accesses with absolute addresses in a section that is not
+  // writable, which older linkers leave unrelocated in a position independent
+  // executable.
+  private def losesFaultMaps(linkingOption: String): Boolean =
+    linkingOption.contains("gc-sections") ||
+      linkingOption.contains("dead_strip") ||
+      linkingOption == "-pie" || linkingOption == "-static-pie" ||
+      linkingOption.startsWith("-Wl,") &&
+        linkingOption.split(',').exists(o => o == "-pie" || o == "--pie")
+
   /** Pass-plugin and code generation flags for LLVM IR compilation when stack
    *  maps are enabled.
    */
@@ -342,11 +394,15 @@ private[build] object HelixLLVMConfig {
         if (isLlvmStatepointStackMapEnabled(config, env))
           HelixLlvmPlugin.passPluginFlags(config, env)
         else Nil
-      val codegenFlags =
+      val callFrameFlags =
         if (needsReservedCallFrames(config, env))
           Seq("-mllvm", noX86CallFrameOpt)
         else Nil
-      pluginFlags ++ codegenFlags
+      val nullCheckFlags =
+        if (usesImplicitNullChecks(config, env))
+          Seq("-mllvm", implicitNullChecksOpt)
+        else Nil
+      pluginFlags ++ callFrameFlags ++ nullCheckFlags
     }
   }
 
@@ -370,7 +426,12 @@ private[build] object HelixLLVMConfig {
       else if (sp)
         Seq("-DSCALANATIVE_HELIX_STATEPOINT")
       else Nil
-    spFlags ++ sfDefine ++ preciseStackCompileFlags(config, env)
+    val nullCheckDefine =
+      if (usesImplicitNullChecks(config, env))
+        Seq("-DSCALANATIVE_IMPLICIT_NULL_CHECKS")
+      else Nil
+    spFlags ++ sfDefine ++ nullCheckDefine ++
+      preciseStackCompileFlags(config, env)
   }
 
   /** Extra platform link flags for `.llvm_stackmaps` and LTO pass plugins. */

@@ -28,6 +28,7 @@ private[build] object HelixLlvmPlugin {
       "HelixAllocInline.h",
       "HelixDecodeFold.h",
       "HelixFreshObjects.h",
+      "HelixImplicitNull.h",
       "HelixLlvmCompat.h",
       "HelixPins.h",
       "HelixRootCheck.h"

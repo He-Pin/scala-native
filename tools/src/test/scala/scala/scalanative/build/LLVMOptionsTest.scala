@@ -228,6 +228,7 @@ class LLVMOptionsTest {
       "GC_HELIX_INLINE_ALLOC" -> "0",
       "GC_HELIX_LOOP_POLL_STRIDE" -> "64",
       "GC_HELIX_LOOP_RAW_ADDRESSES" -> "0",
+      "GC_HELIX_IMPLICIT_NULL_CHECKS" -> "0",
       "HELIX_SP_LATE_CSE" -> "0",
       "HELIX_SP_DECODE_FOLD" -> "0",
       "HELIX_SP_FRESH_FOLD" -> "0"
@@ -285,6 +286,7 @@ class LLVMOptionsTest {
     val allocHeader = pluginDir.resolve("HelixAllocInline.h")
     val foldHeader = pluginDir.resolve("HelixDecodeFold.h")
     val freshHeader = pluginDir.resolve("HelixFreshObjects.h")
+    val nullHeader = pluginDir.resolve("HelixImplicitNull.h")
     val sharedHeader = pluginDir.resolve("HelixLlvmCompat.h")
     val pinsHeader = pluginDir.resolve("HelixPins.h")
     val checkHeader = pluginDir.resolve("HelixRootCheck.h")
@@ -296,6 +298,7 @@ class LLVMOptionsTest {
       Files.write(allocHeader, Array[Byte](9))
       Files.write(foldHeader, Array[Byte](6))
       Files.write(freshHeader, Array[Byte](5))
+      Files.write(nullHeader, Array[Byte](3))
       Files.write(sharedHeader, Array[Byte](7))
       Files.write(pinsHeader, Array[Byte](8))
       Files.write(checkHeader, Array[Byte](4))
@@ -316,6 +319,7 @@ class LLVMOptionsTest {
           allocHeader,
           foldHeader,
           freshHeader,
+          nullHeader,
           sharedHeader,
           pinsHeader,
           checkHeader,
@@ -343,6 +347,7 @@ class LLVMOptionsTest {
           allocHeader,
           foldHeader,
           freshHeader,
+          nullHeader,
           sharedHeader,
           pinsHeader,
           checkHeader,
@@ -381,6 +386,7 @@ class LLVMOptionsTest {
         allocHeader,
         foldHeader,
         freshHeader,
+        nullHeader,
         sharedHeader,
         pinsHeader,
         checkHeader,
@@ -482,7 +488,9 @@ class LLVMOptionsTest {
       val arm = config(
         _.withGC(GC.helix).withTargetTriple("aarch64-unknown-linux-gnu")
       )
-      val codegenFlags = Seq("-mllvm", "-no-x86-call-frame-opt")
+      val nullCheckFlags = Seq("-mllvm", "-enable-implicit-null-checks")
+      val codegenFlags =
+        Seq("-mllvm", "-no-x86-call-frame-opt") ++ nullCheckFlags
 
       // Pushed stack arguments make LLVM record frame-pointer-relative GC
       // slots, which the Helix stack walker cannot resolve from the callee.
@@ -495,7 +503,7 @@ class LLVMOptionsTest {
       // The option only exists in the x86 backend.
       assertFalse(HelixLLVMConfig.needsReservedCallFrames(arm, spEnv))
       assertEquals(
-        Seq(s"-fpass-plugin=$spAbs"),
+        s"-fpass-plugin=$spAbs" +: nullCheckFlags,
         HelixLLVMConfig.irLangOptions(arm, spEnv)
       )
 
@@ -520,6 +528,66 @@ class LLVMOptionsTest {
     } finally {
       Files.deleteIfExists(spPlugin)
     }
+  }
+
+  @Test def implicitNullChecksOnlyWhereFaultsReachTheRuntime(): Unit = {
+    val linux = helixLinux64()
+    def app(triple: String)(f: NativeConfig => NativeConfig) =
+      config(c => f(c.withGC(GC.helix).withTargetTriple(triple)))
+    def linuxWith(f: NativeConfig => NativeConfig) =
+      app("x86_64-unknown-linux-gnu")(f)
+    val mac = app("arm64-apple-macosx11.0.0")(identity)
+    val postOpt = "GC_HELIX_POST_OPT_SP" -> "1"
+    val byDefault = envOf(postOpt)
+    val on = envOf(postOpt, "GC_HELIX_IMPLICIT_NULL_CHECKS" -> "1")
+    val off = envOf(postOpt, "GC_HELIX_IMPLICIT_NULL_CHECKS" -> "0")
+    def uses(c: Config, env: String => Option[String]) = {
+      val used = HelixLLVMConfig.usesImplicitNullChecks(c, env)
+      // The runtime handles the faults exactly when the checks are gone.
+      assertEquals(
+        used,
+        HelixLLVMConfig
+          .cLangOptions(c, env)
+          .contains("-DSCALANATIVE_IMPLICIT_NULL_CHECKS")
+      )
+      used
+    }
+
+    assertTrue(uses(linux, byDefault))
+    assertTrue(uses(linux, on))
+    assertFalse(uses(linux, off))
+    assertFalse(uses(mac, byDefault))
+    assertTrue(uses(mac, on))
+    // The marks come from the statepoint plugin.
+    assertFalse(uses(linux, envOf()))
+    assertFalse(uses(config(_.withGC(GC.immix)), byDefault))
+    // The host of a library handles the signals.
+    Seq(BuildTarget.LibraryDynamic, BuildTarget.LibraryStatic).foreach {
+      target =>
+        assertFalse(uses(linuxWith(_.withBuildTarget(target)), on))
+    }
+    // Dropping unused sections and the list of the accesses do not go together
+    // with every linker.
+    val collected = linuxWith(_.withLinkingOptions(Seq("-Wl,--gc-sections")))
+    assertFalse(uses(collected, on))
+    // Older linkers leave the addresses in the list unrelocated.
+    Seq("-pie", "-static-pie", "-Wl,-pie", "-Wl,-z,now,--pie").foreach { pie =>
+      assertFalse(uses(linuxWith(_.withLinkingOptions(Seq(pie))), on))
+    }
+    assertTrue(uses(linuxWith(_.withLinkingOptions(Seq("-no-pie"))), on))
+    assertNotEquals(
+      HelixLLVMConfig.helixCompileCacheKey(linux, byDefault),
+      HelixLLVMConfig.helixCompileCacheKey(collected, byDefault)
+    )
+    assertFalse(uses(linuxWith(_.withSanitizer(Sanitizer.AddressSanitizer)), on))
+    assertFalse(
+      uses(
+        linuxWith(
+          _.withLTO(LTO.thin).withLinkingOptions(Seq("-fuse-ld=lld"))
+        ),
+        on
+      )
+    )
   }
 
   @Test def postOptStatepointAllowsLtoWithLldOnLinux(): Unit = {
@@ -664,7 +732,13 @@ class LLVMOptionsTest {
         _.withLTO(LTO.None)
       )
       assertEquals(
-        Seq(s"-fpass-plugin=$spAbs", "-mllvm", "-no-x86-call-frame-opt"),
+        Seq(
+          s"-fpass-plugin=$spAbs",
+          "-mllvm",
+          "-no-x86-call-frame-opt",
+          "-mllvm",
+          "-enable-implicit-null-checks"
+        ),
         HelixLLVMConfig.irLangOptions(noLtoIrCfg, spEnv)
       )
 

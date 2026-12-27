@@ -12,6 +12,7 @@
 #include "string_constants.h"
 #include "stackOverflowGuards.h"
 #include "nativeThreadTLS.h"
+#include "implicitNullChecks.h"
 #include "StackTrace.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -254,6 +255,8 @@ static void setupStackOverflowGuards() {
 static void stackOverflowHandler(int sig, siginfo_t *info, void *context) {
     if (isSelfSentSignal(info))
         return;
+    if (scalanative_ImplicitNullChecks_handle(info, context))
+        return;
     ThreadInfo threadInfo = currentThreadInfo;
     bool threadInfoInitialized = threadInfo.stackSize != 0 &&
                                  threadInfo.stackBottom && threadInfo.stackTop;
@@ -431,6 +434,7 @@ void scalanative_StackOverflowGuards_setup(bool isMainThread) {
 
     setupSignalHandlerAltstack();
     if (isMainThread) {
+        scalanative_ImplicitNullChecks_init();
         setupSignalHandler(SIGSEGV);
 #if (defined(__APPLE__) && defined(__MACH__))
         setupSignalHandler(SIGBUS);

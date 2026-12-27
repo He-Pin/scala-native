@@ -9,6 +9,7 @@
 #include "HelixAllocInline.h"
 #include "HelixDecodeFold.h"
 #include "HelixFreshObjects.h"
+#include "HelixImplicitNull.h"
 #include "HelixLlvmCompat.h"
 #include "HelixPins.h"
 #include "HelixRootCheck.h"
@@ -3493,6 +3494,10 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
       Stats.LateCseFunctions = cseAfterLateInlining(LateInlined, FAM);
     }
     if (lateStepEnabled("HELIX_SP_DECODE_FOLD")) foldDecodes(M, FAM, Folded);
+    // Last, since a branch that is rewritten loses the mark.
+    unsigned NullChecksMarked = 0;
+    for (Function &F : M) NullChecksMarked += helix::markImplicitNullChecks(F);
+    if (NullChecksMarked) helix::locateFaultMaps(M);
     if (std::getenv("HELIX_SP_VERIFY")) {
       unsigned LeftBehind = 0, Refs = 0, Raws = 0, Compressed = 0, Bases = 0;
       unsigned Checked = 0, NoStatepoint = 0;
@@ -3553,6 +3558,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " fresh_lengths_folded=" << gFreshLengthsFolded.load()
              << " fresh_objects_removed=" << gFreshObjectsRemoved.load()
              << " fresh_barriers_dropped=" << gFreshBarriersDropped.load()
+             << " null_checks_marked=" << NullChecksMarked
              << " loop_polls_strip_mined=" << gLoopPollsStripMined.load()
              << " loop_polls_dropped=" << gLoopPollsDropped.load()
              << " loop_raw_addresses=" << gLoopRawAddresses.load() << "\n";
