@@ -1383,22 +1383,44 @@ static NOINLINE bool helixRunAsMutatorGc(HelixHeap *heap, HelixMutatorGcOp op,
     MutatorThread *self = currentMutatorThread;
     if (self == NULL || atomic_load_explicit(&self->gcEntryStackTop,
                                              memory_order_relaxed) != 0) {
+        bool nestedRes = false;
         switch (op) {
         case HELIX_GC_OP_YOUNG:
-            return helix_collectYoungImpl(heap, self != NULL, argU64, argBool);
+            nestedRes =
+                helix_collectYoungImpl(heap, self != NULL, argU64, argBool);
+            break;
         case HELIX_GC_OP_OLD:
-            return helix_collectOldImpl(heap, self != NULL, argU64, argBool);
+            nestedRes =
+                helix_collectOldImpl(heap, self != NULL, argU64, argBool);
+            break;
         case HELIX_GC_OP_FULL:
-            return helix_collectFullSTWImpl(heap, self != NULL, argBool);
+            nestedRes = helix_collectFullSTWImpl(heap, self != NULL, argBool);
+            break;
         case HELIX_GC_OP_FULL_OOM:
-            return helix_collectFullSTWOnOOMImpl(heap, argU64, argU32);
+            nestedRes = helix_collectFullSTWOnOOMImpl(heap, argU64, argU32);
+            break;
         }
-        return false;
+        // An outer `gcEntryStackTop` boundary is still active (e.g. Old GC
+        // preempting for Young GC under `gcCycleLock`, or LIVE_ONLY pre-dump
+        // Full STW inside `hprofEnterMutatorDumpBody`). Signal C waiters now
+        // without running managed Scala code while `gcEntryStackTop != 0`; the
+        // outer boundary delivers the pending callback once `gcEntryStackTop`
+        // returns to 0.
+        if (self != NULL &&
+            atomic_load_explicit(&heap->weakRefsCollectedPending,
+                                 memory_order_acquire)) {
+            HelixCollector_SignalWeakRefsCollected(heap);
+        }
+        return nestedRes;
     }
     SpillCalleeSavedRegisters();
     RegistersCapture(self->gcEntryRegisters);
     bool res = helixEnterMutatorGcBody(self, heap, op, argBool, argU64, argU32);
     memset(&self->gcEntryRegisters, 0, sizeof(self->gcEntryRegisters));
+    // Invoke pending managed `weakRefCallback` strictly AFTER `gcEntryStackTop`
+    // is cleared to 0 and `gcEntryRegisters` is scrubbed so any concurrent GC
+    // safepoint inside `cb()` scans `self`'s live callback frames & registers.
+    HelixCollector_InvokePendingWeakRefCallback(heap, true);
     return res;
 }
 
@@ -1850,6 +1872,8 @@ HelixCollector_InvokePendingWeakRefCallback(HelixHeap *heap,
     if (self == NULL || !currentThreadInfo.isInitialized ||
         atomic_load_explicit(&self->state, memory_order_relaxed) !=
             GC_MutatorThreadState_Managed ||
+        atomic_load_explicit(&self->gcEntryStackTop, memory_order_relaxed) !=
+            0 ||
         helixInWeakRefCallback) {
         HelixCollector_SignalWeakRefsCollected(heap);
         return;
