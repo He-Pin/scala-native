@@ -18,7 +18,9 @@ set -euo pipefail
 #   guards on `os_signpost` and `os_sync_wait_on_address`).
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CC="${CC:-$(command -v clang || true)}"
+source "$ROOT/scripts/helix-host-resources.sh"
+HOST_OS="$(helix_detect_os)"
+CC="${CC:-$(helix_detect_clang 2>/dev/null || true)}"
 if [[ -z "$CC" ]] || ! "$CC" --version 2>/dev/null | grep -qi clang; then
   echo "ERROR: Clang is required for -Wthread-safety verification." >&2
   exit 1
@@ -102,11 +104,10 @@ BASE_FLAGS=(
   -DSCALANATIVE_GC_CONFIG_METRICS_ENABLED=1
   "${INC_FLAGS[@]}"
 )
-if [[ "$(uname -s)" == "Darwin" ]]; then
+if [[ "$HOST_OS" == "darwin" ]]; then
   BASE_FLAGS+=(-Wunguarded-availability-new -mmacosx-version-min=10.13)
 fi
 
-source "$ROOT/scripts/helix-host-resources.sh"
 NCPU="$(helix_detect_effective_cpus)"
 MEM_GIB="$(helix_detect_effective_mem_gib)"
 if [[ "${HELIX_TSA_JOBS+x}" == "x" ]]; then

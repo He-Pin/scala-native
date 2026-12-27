@@ -13,13 +13,14 @@ set -euo pipefail
 #   6. Clang Static Analyzer (`clang --analyze`) across all `gc/helix/*.c` TUs (0 warnings)
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CC="${CC:-$(command -v clang-16 || command -v clang || true)}"
+source "$ROOT/scripts/helix-host-resources.sh"
+HOST_OS="$(helix_detect_os)"
+CC="${CC:-$(helix_detect_clang 2>/dev/null || true)}"
 if [[ -z "$CC" ]] || ! "$CC" --version 2>/dev/null | grep -qi clang; then
   echo "ERROR: Clang is required for check-helix-static-gates.sh." >&2
   exit 1
 fi
 
-source "$ROOT/scripts/helix-host-resources.sh"
 NCPU="$(helix_detect_effective_cpus)"
 MEM_GIB="$(helix_detect_effective_mem_gib)"
 if [[ "${HELIX_STATIC_JOBS+x}" == "x" ]]; then
@@ -80,9 +81,9 @@ HELIX_TSA_JOBS="${HELIX_TSA_JOBS-$JOBS}" CC="$CC" "$ROOT/scripts/check-helix-thr
 
 echo ""
 echo "=== [Static Gate 2/7] Roofline & Host Cache-Line Isolation ==="
-PYTHON="${PYTHON:-$(command -v python3 || true)}"
+PYTHON="$(helix_detect_python 2>/dev/null || true)"
 if [[ -z "$PYTHON" ]]; then
-  echo "ERROR: python3 is required for check-helix-static-gates.sh." >&2
+  echo "ERROR: Python 3 is required for check-helix-static-gates.sh." >&2
   exit 1
 fi
 "$PYTHON" "$ROOT/scripts/check-helix-roofline.py"
@@ -123,8 +124,13 @@ if [[ "$FAIL" -ne 0 || "$COUNT" -eq 0 ]]; then
   echo "FAIL [Static Gate 4/7]: ST NO_MMU compile failed (count=$COUNT)." >&2
   exit 1
 fi
-if ! NM_OUT="$(nm -u "$NOMMU_DIR"/*.o)"; then
-  echo "FAIL [Static Gate 4/7]: nm -u failed on ST NO_MMU objects." >&2
+NM_BIN="$(command -v nm || command -v llvm-nm || true)"
+if [[ -z "$NM_BIN" ]]; then
+  echo "FAIL [Static Gate 4/7]: neither nm nor llvm-nm found in PATH." >&2
+  exit 1
+fi
+if ! NM_OUT="$("$NM_BIN" -u "$NOMMU_DIR"/*.o)"; then
+  echo "FAIL [Static Gate 4/7]: $NM_BIN -u failed on ST NO_MMU objects." >&2
   exit 1
 fi
 FORBIDDEN_SYMS="$(printf '%s\n' "$NM_OUT" | grep -E '(^|[[:space:]])_?(mmap(64)?|munmap|madvise|posix_madvise|mprotect|(mach_)?vm_(allocate|deallocate|protect|map)|pthread_[A-Za-z0-9_]+|sem_[A-Za-z0-9_]+)(@|$)' || true)"
@@ -175,7 +181,7 @@ EOF
 "$CC" "${M7_FLAGS[@]}" "$M7_PROBE"
 echo "  [PASS] Bare-metal Playdate ARM Cortex-M7 freestanding check (HelixPolicy, HelixPlatformPolicy, Bitmap/FreqSketch/DecayWheel/Simd)."
 
-if [[ "$(uname -s)" == "Darwin" ]]; then
+if [[ "$HOST_OS" == "darwin" ]]; then
   PIDS=()
   FAIL=0
   for tgt in armv7k-apple-watchos8.0 arm64_32-apple-watchos8.0; do
@@ -271,20 +277,24 @@ echo "  [PASS] Clang Static Analyzer verified $CSA_IDX Helix C TUs with 0 warnin
 
 echo ""
 echo "=== [Static Gate 6b] Exact In-Flight Exception Root Whitebox Check (eh.c) ==="
-EH_BIN="$TMPWORK/eh_inflight_root_test"
-EH_LINK_FLAGS=()
-if [[ "$(uname -s)" == "Linux" ]]; then
-  EH_LINK_FLAGS=(-ffunction-sections -Wl,--gc-sections)
+if [[ "$HOST_OS" == "windows" ]]; then
+  echo "  [INFO] Skipping POSIX libunwind eh_inflight_root_test on Windows host."
+else
+  EH_BIN="$TMPWORK/eh_inflight_root_test"
+  EH_LINK_FLAGS=()
+  if [[ "$HOST_OS" == "linux" ]]; then
+    EH_LINK_FLAGS=(-ffunction-sections -Wl,--gc-sections)
+  fi
+  "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+    "${EH_LINK_FLAGS[@]+"${EH_LINK_FLAGS[@]}"}" \
+    -I"$ROOT/nativelib/src/main/resources/scala-native" \
+    -I"$ROOT/nativelib/src/main/resources/scala-native/gc" \
+    -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
+    "$ROOT/nativelib/src/test/c/eh_inflight_root_test.c" \
+    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/GCHooks.c" \
+    -lpthread -o "$EH_BIN"
+  "$EH_BIN"
 fi
-"$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
-  "${EH_LINK_FLAGS[@]+"${EH_LINK_FLAGS[@]}"}" \
-  -I"$ROOT/nativelib/src/main/resources/scala-native" \
-  -I"$ROOT/nativelib/src/main/resources/scala-native/gc" \
-  -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
-  "$ROOT/nativelib/src/test/c/eh_inflight_root_test.c" \
-  "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/GCHooks.c" \
-  -lpthread -o "$EH_BIN"
-"$EH_BIN"
 
 echo ""
 echo "=== [Static Gate 6c] STW/TTSP Forensic Classifier & Regression Gate Self-Test ==="

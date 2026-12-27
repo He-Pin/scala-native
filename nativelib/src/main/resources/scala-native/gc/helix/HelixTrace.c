@@ -832,6 +832,20 @@ static void helixPerfettoShutdown(void) {
                         (size_t)cap * sizeof(HelixPerfettoEvent));
 }
 
+static void helixPerfettoFlushAutoOnExit(void) {
+    if (atomic_load_explicit(&g_helixTraceForkDisabled, memory_order_acquire) !=
+        0) {
+        return;
+    }
+    helixPerfettoLockAcquire();
+    if (g_perfettoAutoPath[0] != '\0' &&
+        atomic_load_explicit(&g_perfettoRing, memory_order_acquire) != NULL) {
+        (void)helixPerfettoDumpLocked(g_perfettoAutoPath);
+        g_perfettoAutoPath[0] = '\0';
+    }
+    helixPerfettoLockRelease();
+}
+
 static void helixPerfettoAfterForkChild(void) {
     atomic_store_explicit(&g_perfettoLock, 0U, memory_order_relaxed);
     atomic_store_explicit(&g_perfettoWriters, 0U, memory_order_relaxed);
@@ -982,6 +996,7 @@ static inline void helixPerfettoOnConcEnd(HelixTraceConcPhase phase) {
 
 static inline void helixPerfettoInitFromEnv(void) {}
 static inline void helixPerfettoShutdown(void) {}
+static inline void helixPerfettoFlushAutoOnExit(void) {}
 static inline void helixPerfettoAfterForkChild(void) {}
 static inline void helixPerfettoOnStwBegin(void) {}
 static inline void helixPerfettoOnStwStopped(const char *phaseName) {
@@ -1064,6 +1079,10 @@ HELIX_INTERNAL void HelixTrace_RecordAllocStall(const char *cause,
 }
 
 #endif // HELIX_TRACE_HAS_PERFETTO
+
+HELIX_INTERNAL void HelixTrace_FlushAutoOnExit(void) {
+    helixPerfettoFlushAutoOnExit();
+}
 
 // =============================================================================
 // OS-Native Tracing Backends: Apple os_signpost & Linux ftrace trace_marker

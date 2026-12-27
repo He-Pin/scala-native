@@ -684,7 +684,29 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
         aggressive ? (HelixHeap_CommittedRegions(heap) / 64U + 1U) : 1U;
 #if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     bool canPromoteMuzzyToClean = helixCanPromoteMuzzyToClean(heap);
+    bool bypassMuzzy = false;
+    bool emergencyPressure = false;
+    if (!aggressive && canPromoteMuzzyToClean) {
+        int muzzyMode = HelixMemoryControl_MuzzyDecayMode(&heap->memCtrl);
+        if (muzzyMode == 0) {
+            bypassMuzzy = true;
+            uint32_t freePm = HelixMemoryControl_QueryFreeHostMemPermille(heap);
+            bool hasCg = HelixMemoryControl_HasActiveCgroupMemLimit(heap);
+            emergencyPressure =
+                HelixMemoryControl_ShouldBypassMuzzyStage(freePm, hasCg);
+        } else if (muzzyMode < 0) {
+            uint32_t freePm = HelixMemoryControl_QueryFreeHostMemPermille(heap);
+            bool hasCg = HelixMemoryControl_HasActiveCgroupMemLimit(heap);
+            bypassMuzzy =
+                HelixMemoryControl_ShouldBypassMuzzyStage(freePm, hasCg);
+            emergencyPressure = bypassMuzzy;
+        }
+    }
+#else
+    bool bypassMuzzy = false;
+    bool emergencyPressure = false;
 #endif
+    bool releaseDirectClean = aggressive || bypassMuzzy;
 
     for (uint32_t pass = 0; pass < maxPasses; pass++) {
         uint32_t batch[64];
@@ -711,17 +733,17 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
         uint32_t avail =
             atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
 
-        if (!aggressive && heap->decayWheel.nodes != NULL) {
-            // O(expired) hardware-bitmask timing-wheel advance: avoids
-            // touching cold `HelixRegion` descriptors for unexpired free
-            // regions while preserving exact TinyLFU 2/4/8 grace ticks and
-            // lowest-address warm-floor retention.
-            uint32_t hotTotalCount = 0U;
-            uint32_t warmCutoffId = helixComputeWarmCutoffIdLocked(
-                heap, committed, warmFloor, &hotTotalCount);
-            hotDirtySeen =
-                (hotTotalCount < warmFloor) ? hotTotalCount : warmFloor;
+        uint32_t hotTotalCount = 0U;
+        uint32_t warmCutoffId = helixComputeWarmCutoffIdLocked(
+            heap, committed, warmFloor, &hotTotalCount);
+        hotDirtySeen = (hotTotalCount < warmFloor) ? hotTotalCount : warmFloor;
 
+        if (!aggressive && !emergencyPressure &&
+            heap->decayWheel.nodes != NULL) {
+            // Stage 1A: O(expired) hardware-bitmask timing-wheel advance with
+            // highest-address-first (HAF) draining so hot/muzzy regions
+            // prefix-majorize toward index 0 and maximize contiguous CLEAN tail
+            // runs for tail shrinking.
             uint64_t nowNs = helixMonotonicNowNs();
             uint64_t baseNs = (nowNs > heap->decayWheel.currentNs)
                                   ? nowNs
@@ -739,131 +761,307 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                     memory_order_relaxed);
             }
 
-            for (uint32_t round = 0U;
-                 round < 8U && batchCount < maxBatch && avail > minSafeFree &&
-                 batchCount < (avail - minSafeFree);
-                 round++) {
-                uint32_t expiredIds[64];
-                uint32_t expCount = HelixDecayWheel_Advance(
-                    &heap->decayWheel, targetNs, expiredIds, 64U);
-                if (expCount == 0U) {
-                    break;
+            if (wordLimit <= 128U) {
+                uint64_t dueWords[128];
+                uint32_t dueWordCount = wordLimit;
+                if (dueWordCount > 0U) {
+                    memset(dueWords, 0,
+                           (size_t)dueWordCount * sizeof(uint64_t));
                 }
-                bool hitHeadroomLimit = false;
-                for (uint32_t e = 0U; e < expCount; e++) {
-                    uint32_t id = expiredIds[e];
-                    if (id >= committed) {
-                        continue;
+                bool anyDue = false;
+                for (uint32_t round = 0U; round < 8U; round++) {
+                    uint32_t expiredIds[64];
+                    uint32_t expCount = HelixDecayWheel_Advance(
+                        &heap->decayWheel, targetNs, expiredIds, 64U);
+                    if (expCount == 0U) {
+                        break;
                     }
-                    uint32_t w = id >> 6;
-                    uint64_t bitMask = 1ULL << (id & 63U);
-                    if ((heap->freeHotBitmap[w] & bitMask) == 0ULL) {
-                        continue;
-                    }
-                    HelixRegion *r = &heap->regions[id];
-                    uintptr_t base =
-                        HelixRegion_Base(heap->heapBase, heap->regionShift, id);
-                    uintptr_t dirty = atomic_load_explicit(
-                        &r->dirtyLimit, memory_order_relaxed);
-                    if (dirty <= base) {
-                        r->decayState = HELIX_REGION_DECAY_CLEAN;
-                        r->idleCycles = 0;
-                        bool wasClean = ((heap->freeColdBitmap[w] &
-                                          ~heap->freeMuzzyBitmap[w]) &
-                                         bitMask) != 0ULL;
-                        bool wasMuzzy =
-                            (heap->freeMuzzyBitmap[w] & bitMask) != 0ULL;
-                        heap->freeHotBitmap[w] &= ~bitMask;
-                        heap->freeMuzzyBitmap[w] &= ~bitMask;
-                        heap->freeColdBitmap[w] |= bitMask;
-                        if (wasMuzzy) {
-                            helixFreeCountAdjustMuzzyLocked(heap, -1);
+                    for (uint32_t e = 0U; e < expCount; e++) {
+                        uint32_t id = expiredIds[e];
+                        if (id >= committed) {
+                            continue;
                         }
-                        if (!wasClean) {
-                            helixFreeCountAdjustCleanLocked(heap, 1);
+                        uint32_t w = id >> 6;
+                        uint64_t bitMask = 1ULL << (id & 63U);
+                        if ((heap->freeHotBitmap[w] & bitMask) == 0ULL) {
+                            continue;
                         }
-                        continue;
+                        dueWords[w] |= bitMask;
+                        anyDue = true;
                     }
-                    if (id < warmCutoffId) {
-                        uint64_t keepDelay =
-                            2ULL * HELIX_IDLE_DECAY_INTERVAL_NS;
-                        uint64_t nextExp = (keepDelay > UINT64_MAX - targetNs)
-                                               ? UINT64_MAX
-                                               : (targetNs + keepDelay);
-                        HelixDecayWheel_Schedule(&heap->decayWheel, id, nextExp,
-                                                 false);
-                        continue;
-                    }
-                    bool canUnlink = (batchCount < maxBatch) &&
-                                     (avail > minSafeFree) &&
-                                     (batchCount < (avail - minSafeFree));
-                    if (canUnlink) {
-                        heap->freeHotBitmap[w] &= ~bitMask;
-                        atomic_store_explicit(&r->state,
-                                              HELIX_REGION_RECLAIMING,
-                                              memory_order_release);
-                        batch[batchCount++] = id;
-                    } else {
-                        HelixDecayWheel_Schedule(&heap->decayWheel, id,
-                                                 targetNs, false);
-                        hitHeadroomLimit = true;
+                    if (expCount < 64U) {
+                        break;
                     }
                 }
-                if (expCount < 64U || hitHeadroomLimit) {
-                    break;
+                if (anyDue) {
+                    for (uint32_t w = dueWordCount; w-- > 0U;) {
+                        uint64_t bits = dueWords[w];
+                        while (bits != 0ULL) {
+                            uint32_t bit =
+                                63U - (uint32_t)HelixSwar_Clz64(bits);
+                            uint64_t bitMask = 1ULL << bit;
+                            bits &= ~bitMask;
+                            uint32_t id = (w << 6) + bit;
+                            HelixRegion *r = &heap->regions[id];
+                            uintptr_t base = HelixRegion_Base(
+                                heap->heapBase, heap->regionShift, id);
+                            uintptr_t dirty = atomic_load_explicit(
+                                &r->dirtyLimit, memory_order_relaxed);
+                            if (dirty <= base) {
+                                r->decayState = HELIX_REGION_DECAY_CLEAN;
+                                r->idleCycles = 0;
+                                bool wasClean = ((heap->freeColdBitmap[w] &
+                                                  ~heap->freeMuzzyBitmap[w]) &
+                                                 bitMask) != 0ULL;
+                                bool wasMuzzy = (heap->freeMuzzyBitmap[w] &
+                                                 bitMask) != 0ULL;
+                                heap->freeHotBitmap[w] &= ~bitMask;
+                                heap->freeMuzzyBitmap[w] &= ~bitMask;
+                                heap->freeColdBitmap[w] |= bitMask;
+                                if (wasMuzzy) {
+                                    helixFreeCountAdjustMuzzyLocked(heap, -1);
+                                }
+                                if (!wasClean) {
+                                    helixFreeCountAdjustCleanLocked(heap, 1);
+                                }
+                                continue;
+                            }
+                            if (id < warmCutoffId) {
+                                uint64_t keepDelay =
+                                    2ULL * HELIX_IDLE_DECAY_INTERVAL_NS;
+                                uint64_t nextExp =
+                                    (keepDelay > UINT64_MAX - targetNs)
+                                        ? UINT64_MAX
+                                        : (targetNs + keepDelay);
+                                HelixDecayWheel_Schedule(&heap->decayWheel, id,
+                                                         nextExp, false);
+                                continue;
+                            }
+                            bool canUnlink =
+                                (batchCount < maxBatch) &&
+                                (avail > minSafeFree) &&
+                                (batchCount < (avail - minSafeFree));
+                            if (canUnlink) {
+                                heap->freeHotBitmap[w] &= ~bitMask;
+                                atomic_store_explicit(&r->state,
+                                                      HELIX_REGION_RECLAIMING,
+                                                      memory_order_release);
+                                batch[batchCount++] = id;
+                            } else {
+                                HelixDecayWheel_Schedule(&heap->decayWheel, id,
+                                                         targetNs, false);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t round = 0U;
+                     round < 8U && batchCount < maxBatch &&
+                     avail > minSafeFree && batchCount < (avail - minSafeFree);
+                     round++) {
+                    uint32_t expiredIds[64];
+                    uint32_t expCount = HelixDecayWheel_Advance(
+                        &heap->decayWheel, targetNs, expiredIds, 64U);
+                    if (expCount == 0U) {
+                        break;
+                    }
+                    // Sort expired IDs descending (HAF) for huge > 8192-region
+                    // heaps without stack bitmap growth.
+                    for (uint32_t i = 1U; i < expCount; i++) {
+                        uint32_t key = expiredIds[i];
+                        uint32_t j = i;
+                        while (j > 0U && expiredIds[j - 1U] < key) {
+                            expiredIds[j] = expiredIds[j - 1U];
+                            j--;
+                        }
+                        expiredIds[j] = key;
+                    }
+                    bool hitHeadroomLimit = false;
+                    for (uint32_t e = 0U; e < expCount; e++) {
+                        uint32_t id = expiredIds[e];
+                        if (id >= committed) {
+                            continue;
+                        }
+                        uint32_t w = id >> 6;
+                        uint64_t bitMask = 1ULL << (id & 63U);
+                        if ((heap->freeHotBitmap[w] & bitMask) == 0ULL) {
+                            continue;
+                        }
+                        HelixRegion *r = &heap->regions[id];
+                        uintptr_t base = HelixRegion_Base(
+                            heap->heapBase, heap->regionShift, id);
+                        uintptr_t dirty = atomic_load_explicit(
+                            &r->dirtyLimit, memory_order_relaxed);
+                        if (dirty <= base) {
+                            r->decayState = HELIX_REGION_DECAY_CLEAN;
+                            r->idleCycles = 0;
+                            bool wasClean = ((heap->freeColdBitmap[w] &
+                                              ~heap->freeMuzzyBitmap[w]) &
+                                             bitMask) != 0ULL;
+                            bool wasMuzzy =
+                                (heap->freeMuzzyBitmap[w] & bitMask) != 0ULL;
+                            heap->freeHotBitmap[w] &= ~bitMask;
+                            heap->freeMuzzyBitmap[w] &= ~bitMask;
+                            heap->freeColdBitmap[w] |= bitMask;
+                            if (wasMuzzy) {
+                                helixFreeCountAdjustMuzzyLocked(heap, -1);
+                            }
+                            if (!wasClean) {
+                                helixFreeCountAdjustCleanLocked(heap, 1);
+                            }
+                            continue;
+                        }
+                        if (id < warmCutoffId) {
+                            uint64_t keepDelay =
+                                2ULL * HELIX_IDLE_DECAY_INTERVAL_NS;
+                            uint64_t nextExp =
+                                (keepDelay > UINT64_MAX - targetNs)
+                                    ? UINT64_MAX
+                                    : (targetNs + keepDelay);
+                            HelixDecayWheel_Schedule(&heap->decayWheel, id,
+                                                     nextExp, false);
+                            continue;
+                        }
+                        bool canUnlink = (batchCount < maxBatch) &&
+                                         (avail > minSafeFree) &&
+                                         (batchCount < (avail - minSafeFree));
+                        if (canUnlink) {
+                            heap->freeHotBitmap[w] &= ~bitMask;
+                            atomic_store_explicit(&r->state,
+                                                  HELIX_REGION_RECLAIMING,
+                                                  memory_order_release);
+                            batch[batchCount++] = id;
+                        } else {
+                            HelixDecayWheel_Schedule(&heap->decayWheel, id,
+                                                     targetNs, false);
+                            hitHeadroomLimit = true;
+                        }
+                    }
+                    if (expCount < 64U || hitHeadroomLimit) {
+                        break;
+                    }
                 }
             }
         } else {
-            // Aggressive Old/Full/Periodic decay or wheel-OOM fallback: scan
-            // `freeHotBitmap` ascending and deschedule unlinked/cooled entries.
-            for (uint32_t w = 0; w < wordLimit; w++) {
-                uint64_t bits = heap->freeHotBitmap[w];
-                while (bits != 0ULL) {
-                    uint32_t bitIdx = (uint32_t)HelixSwar_Ctz64(bits);
-                    uint64_t bitMask = 1ULL << bitIdx;
-                    bits = HelixSwar_ClearLowestBit64(bits);
-                    uint32_t id = (w << 6) + bitIdx;
-                    if (id >= committed)
-                        break;
-                    HelixRegion *r = &heap->regions[id];
-                    uintptr_t base =
-                        HelixRegion_Base(heap->heapBase, heap->regionShift, id);
-                    uintptr_t dirty = atomic_load_explicit(
-                        &r->dirtyLimit, memory_order_relaxed);
-                    if (dirty <= base) {
-                        r->decayState = HELIX_REGION_DECAY_CLEAN;
-                        r->idleCycles = 0;
-                        bool wasClean = ((heap->freeColdBitmap[w] &
-                                          ~heap->freeMuzzyBitmap[w]) &
-                                         bitMask) != 0ULL;
-                        bool wasMuzzy =
-                            (heap->freeMuzzyBitmap[w] & bitMask) != 0ULL;
-                        heap->freeHotBitmap[w] &= ~bitMask;
-                        heap->freeMuzzyBitmap[w] &= ~bitMask;
-                        heap->freeColdBitmap[w] |= bitMask;
-                        if (wasMuzzy) {
-                            helixFreeCountAdjustMuzzyLocked(heap, -1);
+            // Stage 1B: Aggressive, anonymous-RSS pressure direct-clean bypass,
+            // or wheel-unavailable fallback. First scrub any stale `dirty <=
+            // base` pseudo-hot bits in `[0, warmCutoffId)` so genuine DIRTY
+            // regions retain their full `warmFloor` quota, then scan
+            // `freeHotBitmap` strictly highest-address-first (HAF) above
+            // `warmCutoffId`.
+            bool immediateStage1 = aggressive || emergencyPressure;
+            if (warmCutoffId > 0U && wordLimit > 0U) {
+                bool cleanedLowPseudoHot = false;
+                uint32_t lowWords = (warmCutoffId + 63U) >> 6;
+                if (lowWords > wordLimit) {
+                    lowWords = wordLimit;
+                }
+                for (uint32_t w = 0U; w < lowWords; w++) {
+                    uint64_t bits = heap->freeHotBitmap[w];
+                    if (w + 1U == lowWords && (warmCutoffId & 63U) != 0U) {
+                        bits &= ((1ULL << (warmCutoffId & 63U)) - 1ULL);
+                    }
+                    while (bits != 0ULL) {
+                        uint32_t bitIdx = (uint32_t)HelixSwar_Ctz64(bits);
+                        uint64_t bitMask = 1ULL << bitIdx;
+                        bits &= ~bitMask;
+                        uint32_t id = (w << 6) + bitIdx;
+                        if (id >= committed) {
+                            break;
                         }
-                        if (!wasClean) {
-                            helixFreeCountAdjustCleanLocked(heap, 1);
+                        HelixRegion *r = &heap->regions[id];
+                        uintptr_t base = HelixRegion_Base(
+                            heap->heapBase, heap->regionShift, id);
+                        uintptr_t dirty = atomic_load_explicit(
+                            &r->dirtyLimit, memory_order_relaxed);
+                        if (dirty <= base) {
+                            r->decayState = HELIX_REGION_DECAY_CLEAN;
+                            r->idleCycles = 0;
+                            bool wasClean = ((heap->freeColdBitmap[w] &
+                                              ~heap->freeMuzzyBitmap[w]) &
+                                             bitMask) != 0ULL;
+                            bool wasMuzzy =
+                                (heap->freeMuzzyBitmap[w] & bitMask) != 0ULL;
+                            heap->freeHotBitmap[w] &= ~bitMask;
+                            heap->freeMuzzyBitmap[w] &= ~bitMask;
+                            heap->freeColdBitmap[w] |= bitMask;
+                            if (wasMuzzy) {
+                                helixFreeCountAdjustMuzzyLocked(heap, -1);
+                            }
+                            if (!wasClean) {
+                                helixFreeCountAdjustCleanLocked(heap, 1);
+                            }
+                            if (heap->decayWheel.nodes != NULL) {
+                                HelixDecayWheel_Deschedule(&heap->decayWheel,
+                                                           id);
+                            }
+                            cleanedLowPseudoHot = true;
                         }
-                        if (heap->decayWheel.nodes != NULL) {
-                            HelixDecayWheel_Deschedule(&heap->decayWheel, id);
+                    }
+                }
+                if (cleanedLowPseudoHot) {
+                    warmCutoffId = helixComputeWarmCutoffIdLocked(
+                        heap, committed, warmFloor, &hotTotalCount);
+                    hotDirtySeen =
+                        (hotTotalCount < warmFloor) ? hotTotalCount : warmFloor;
+                }
+            }
+            if (warmCutoffId < committed && wordLimit > 0U) {
+                uint32_t warmWord = warmCutoffId >> 6;
+                uint32_t warmRem = warmCutoffId & 63U;
+                for (uint32_t w = wordLimit; w-- > warmWord;) {
+                    uint64_t bits = heap->freeHotBitmap[w];
+                    if (w + 1U == wordLimit && (committed & 63U) != 0U) {
+                        bits &= ((1ULL << (committed & 63U)) - 1ULL);
+                    }
+                    if (w == warmWord && warmRem != 0U) {
+                        bits &= ~((1ULL << warmRem) - 1ULL);
+                    }
+                    while (bits != 0ULL) {
+                        uint32_t bitIdx = 63U - (uint32_t)HelixSwar_Clz64(bits);
+                        uint64_t bitMask = 1ULL << bitIdx;
+                        bits &= ~bitMask;
+                        uint32_t id = (w << 6) + bitIdx;
+                        HelixRegion *r = &heap->regions[id];
+                        uintptr_t base = HelixRegion_Base(
+                            heap->heapBase, heap->regionShift, id);
+                        uintptr_t dirty = atomic_load_explicit(
+                            &r->dirtyLimit, memory_order_relaxed);
+                        if (dirty <= base) {
+                            r->decayState = HELIX_REGION_DECAY_CLEAN;
+                            r->idleCycles = 0;
+                            bool wasClean = ((heap->freeColdBitmap[w] &
+                                              ~heap->freeMuzzyBitmap[w]) &
+                                             bitMask) != 0ULL;
+                            bool wasMuzzy =
+                                (heap->freeMuzzyBitmap[w] & bitMask) != 0ULL;
+                            heap->freeHotBitmap[w] &= ~bitMask;
+                            heap->freeMuzzyBitmap[w] &= ~bitMask;
+                            heap->freeColdBitmap[w] |= bitMask;
+                            if (wasMuzzy) {
+                                helixFreeCountAdjustMuzzyLocked(heap, -1);
+                            }
+                            if (!wasClean) {
+                                helixFreeCountAdjustCleanLocked(heap, 1);
+                            }
+                            if (heap->decayWheel.nodes != NULL) {
+                                HelixDecayWheel_Deschedule(&heap->decayWheel,
+                                                           id);
+                            }
+                            continue;
                         }
-                    } else if (hotDirtySeen < warmFloor) {
-                        hotDirtySeen++;
-                    } else {
-                        if (r->idleCycles < 255U)
+                        if (r->idleCycles < 255U) {
                             r->idleCycles++;
-                        uint8_t requiredIdle = aggressive
-                                                   ? 2U
+                        }
+                        uint8_t requiredIdle = immediateStage1
+                                                   ? 1U
                                                    : helixDecayGraceTicksLocked(
                                                          heap, committed, id);
-                        bool canUnlink = batchCount < maxBatch &&
+                        bool canUnlink = (batchCount < maxBatch) &&
                                          (avail > minSafeFree) &&
                                          (batchCount < (avail - minSafeFree));
-                        if (canUnlink &&
-                            (aggressive || r->idleCycles >= requiredIdle)) {
+                        if (canUnlink && (immediateStage1 ||
+                                          r->idleCycles >= requiredIdle)) {
                             heap->freeHotBitmap[w] &= ~bitMask;
                             if (heap->decayWheel.nodes != NULL) {
                                 HelixDecayWheel_Deschedule(&heap->decayWheel,
@@ -873,32 +1071,46 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                                                   HELIX_REGION_RECLAIMING,
                                                   memory_order_release);
                             batch[batchCount++] = id;
-                        } else if (!aggressive && canUnlink &&
+                        } else if (!immediateStage1 && canUnlink &&
                                    r->idleCycles >= 2U &&
                                    r->idleCycles < requiredIdle) {
                             atomic_fetch_add_explicit(
                                 &heap->decaySketchProtectedSkips, 1ULL,
                                 memory_order_relaxed);
                         }
+                        if (immediateStage1 &&
+                            (batchCount >= maxBatch || avail <= minSafeFree ||
+                             batchCount >= (avail - minSafeFree))) {
+                            break;
+                        }
+                    }
+                    if (immediateStage1 &&
+                        (batchCount >= maxBatch || avail <= minSafeFree ||
+                         batchCount >= (avail - minSafeFree))) {
+                        break;
                     }
                 }
             }
         }
 
 #if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
-        // Second stage across MMU platforms: promote idle MUZZY regions in
-        // freeMuzzyBitmap to CLEAN (Linux MADV_DONTNEED, macOS/BSD MAP_FIXED
-        // anonymous zero pages, Windows MEM_DECOMMIT).
-        if (canPromoteMuzzyToClean) {
-            for (uint32_t w = 0; w < wordLimit && batchCount < maxBatch; w++) {
+        // Stage 2: promote idle MUZZY regions in `freeMuzzyBitmap` to CLEAN
+        // strictly highest-address-first (HAF) so low-address MUZZY regions
+        // remain available for zero-fault soft reuse under LAFF allocation.
+        // Under anonymous-RSS pressure or explicit `GC_HELIX_MUZZY_DECAY=0`
+        // (`releaseDirectClean`), drain MUZZY immediately in the same tick
+        // without waiting for the 4-tick delay.
+        if (canPromoteMuzzyToClean && wordLimit > 0U) {
+            for (uint32_t w = wordLimit; w-- > 0U && batchCount < maxBatch;) {
                 uint64_t bits = heap->freeMuzzyBitmap[w];
+                if (w + 1U == wordLimit && (committed & 63U) != 0U) {
+                    bits &= ((1ULL << (committed & 63U)) - 1ULL);
+                }
                 while (bits != 0ULL && batchCount < maxBatch) {
-                    uint32_t bitIdx = (uint32_t)__builtin_ctzll(bits);
+                    uint32_t bitIdx = 63U - (uint32_t)HelixSwar_Clz64(bits);
                     uint64_t bitMask = 1ULL << bitIdx;
-                    bits &= bits - 1ULL;
+                    bits &= ~bitMask;
                     uint32_t id = (w << 6) + bitIdx;
-                    if (id >= committed)
-                        break;
                     HelixRegion *r = &heap->regions[id];
                     if (r->decayState != HELIX_REGION_DECAY_MUZZY) {
                         heap->freeMuzzyBitmap[w] &= ~bitMask;
@@ -919,10 +1131,13 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                         helixFreeCountAdjustMuzzyLocked(heap, -1);
                         helixFreeCountAdjustCleanLocked(heap, 1);
                     } else {
-                        if (r->idleCycles < 255U)
+                        if (r->idleCycles < 255U) {
                             r->idleCycles++;
-                        bool canUnlink = (avail - batchCount > minSafeFree);
-                        if (canUnlink && (aggressive || r->idleCycles >= 4U)) {
+                        }
+                        bool canUnlink = (avail > minSafeFree) &&
+                                         (batchCount < (avail - minSafeFree));
+                        if (canUnlink &&
+                            (releaseDirectClean || r->idleCycles >= 4U)) {
                             heap->freeMuzzyBitmap[w] &= ~bitMask;
                             heap->freeColdBitmap[w] &= ~bitMask;
                             helixFreeCountAdjustMuzzyLocked(heap, -1);
@@ -937,39 +1152,76 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
         }
 #endif
 
-        // Cross-platform cold pass for non-tail pre-touched CLEAN regions:
-        // keep recently pre-touched lookahead regions warm within `warmFloor`
-        // during non-aggressive ticks, and release excess / aggressive regions
-        // back to the OS so non-tail pre-touched RSS cannot leak indefinitely.
-        uint32_t warmUsed = hotDirtySeen;
-        for (uint32_t w = 0; w < wordLimit && batchCount < maxBatch; w++) {
-            uint64_t bits = heap->freeColdBitmap[w] & ~heap->freeMuzzyBitmap[w];
-            while (bits != 0ULL && batchCount < maxBatch) {
-                uint32_t bitIdx = (uint32_t)__builtin_ctzll(bits);
-                uint64_t bitMask = 1ULL << bitIdx;
-                bits &= bits - 1ULL;
-                uint32_t id = (w << 6) + bitIdx;
-                if (id >= committed)
-                    break;
-                HelixRegion *r = &heap->regions[id];
-                if (r->decayState != HELIX_REGION_DECAY_CLEAN ||
-                    !HelixRegion_HasFlagRelaxed(r,
-                                                HELIX_REGION_FLAG_PRETOUCHED)) {
-                    continue;
+        // Stage 3: cross-platform cold pass for non-tail pre-touched CLEAN
+        // regions, scanned highest-address-first (HAF) while protecting the
+        // lowest `warmFloor - hotDirtySeen` pre-touched regions on
+        // non-aggressive ticks.
+        uint32_t pretouchCutoffId = 0U;
+        if (!aggressive && hotDirtySeen < warmFloor) {
+            uint32_t warmNeed = warmFloor - hotDirtySeen;
+            uint32_t warmKept = 0U;
+            pretouchCutoffId = committed;
+            for (uint32_t w = 0U; w < wordLimit && warmKept < warmNeed; w++) {
+                uint64_t bits =
+                    heap->freeColdBitmap[w] & ~heap->freeMuzzyBitmap[w];
+                if (w + 1U == wordLimit && (committed & 63U) != 0U) {
+                    bits &= ((1ULL << (committed & 63U)) - 1ULL);
                 }
-                if (!aggressive && warmUsed < warmFloor) {
-                    warmUsed++;
-                    continue;
+                while (bits != 0ULL && warmKept < warmNeed) {
+                    uint32_t bitIdx = (uint32_t)HelixSwar_Ctz64(bits);
+                    bits = HelixSwar_ClearLowestBit64(bits);
+                    uint32_t id = (w << 6) + bitIdx;
+                    HelixRegion *r = &heap->regions[id];
+                    if (r->decayState == HELIX_REGION_DECAY_CLEAN &&
+                        HelixRegion_HasFlagRelaxed(
+                            r, HELIX_REGION_FLAG_PRETOUCHED)) {
+                        warmKept++;
+                        if (warmKept == warmNeed) {
+                            pretouchCutoffId = id + 1U;
+                        }
+                    }
                 }
-                if (r->idleCycles < 255U)
-                    r->idleCycles++;
-                bool canUnlink = (avail - batchCount > minSafeFree);
-                if (canUnlink && (aggressive || r->idleCycles >= 4U)) {
-                    heap->freeColdBitmap[w] &= ~bitMask;
-                    helixFreeCountAdjustCleanLocked(heap, -1);
-                    atomic_store_explicit(&r->state, HELIX_REGION_RECLAIMING,
-                                          memory_order_release);
-                    batch[batchCount++] = id;
+            }
+        }
+        if (pretouchCutoffId < committed && wordLimit > 0U &&
+            batchCount < maxBatch) {
+            uint32_t ptWord = pretouchCutoffId >> 6;
+            uint32_t ptRem = pretouchCutoffId & 63U;
+            for (uint32_t w = wordLimit;
+                 w-- > ptWord && batchCount < maxBatch;) {
+                uint64_t bits =
+                    heap->freeColdBitmap[w] & ~heap->freeMuzzyBitmap[w];
+                if (w + 1U == wordLimit && (committed & 63U) != 0U) {
+                    bits &= ((1ULL << (committed & 63U)) - 1ULL);
+                }
+                if (w == ptWord && ptRem != 0U) {
+                    bits &= ~((1ULL << ptRem) - 1ULL);
+                }
+                while (bits != 0ULL && batchCount < maxBatch) {
+                    uint32_t bitIdx = 63U - (uint32_t)HelixSwar_Clz64(bits);
+                    uint64_t bitMask = 1ULL << bitIdx;
+                    bits &= ~bitMask;
+                    uint32_t id = (w << 6) + bitIdx;
+                    HelixRegion *r = &heap->regions[id];
+                    if (r->decayState != HELIX_REGION_DECAY_CLEAN ||
+                        !HelixRegion_HasFlagRelaxed(
+                            r, HELIX_REGION_FLAG_PRETOUCHED)) {
+                        continue;
+                    }
+                    if (r->idleCycles < 255U) {
+                        r->idleCycles++;
+                    }
+                    bool canUnlink = (avail > minSafeFree) &&
+                                     (batchCount < (avail - minSafeFree));
+                    if (canUnlink && (aggressive || emergencyPressure ||
+                                      r->idleCycles >= 4U)) {
+                        heap->freeColdBitmap[w] &= ~bitMask;
+                        helixFreeCountAdjustCleanLocked(heap, -1);
+                        atomic_store_explicit(&r->state,
+                                              HELIX_REGION_RECLAIMING,
+                                              memory_order_release);
+                        batch[batchCount++] = id;
+                    }
                 }
             }
         }
@@ -984,7 +1236,7 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
         if (batchCount == 0U)
             break;
 
-        helixReleaseBatchCoalesced(heap, batch, batchCount, aggressive);
+        helixReleaseBatchCoalesced(heap, batch, batchCount, releaseDirectClean);
 
         // Return cooled regions to freeColdBitmap (or freeHotBitmap if madvise
         // failed and decayState stayed DIRTY).
@@ -1141,7 +1393,8 @@ uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap) {
         }
         // Clamp active pool stripe counts to each pool class's new committed
         // tier ceiling using an atomic CAS-min loop (synchronizing cleanly with
-        // lock-free contention expansion in HelixActivePool_NoteContention).
+        // lock-free contention expansion in HelixActivePool_NoteContention),
+        // and sweep retired upper hint slots for non-pinned pools.
         HelixActiveRegionPool *pools[6] = {
             &heap->activeYoungPool,       &heap->activeOldCopyPool,
             &heap->activeOldLeafCopyPool, &heap->activeSurvivorCopyPool,
@@ -1151,14 +1404,24 @@ uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap) {
                 HelixActivePool_MaxStripesFor(heap, pools[p], newCommitted);
             uint32_t curS = atomic_load_explicit(&pools[p]->stripeCount,
                                                  memory_order_acquire);
+            bool shrank = false;
             while (curS > maxTierStripes) {
                 if (atomic_compare_exchange_weak_explicit(
                         &pools[p]->stripeCount, &curS, maxTierStripes,
                         memory_order_acq_rel, memory_order_acquire)) {
                     atomic_store_explicit(&pools[p]->contentionCounter, 0U,
                                           memory_order_relaxed);
+                    atomic_store_explicit(&pools[p]->contentionActive, 0U,
+                                          memory_order_relaxed);
+                    atomic_store_explicit(&pools[p]->idleQuietTicks, 0U,
+                                          memory_order_relaxed);
+                    shrank = true;
                     break;
                 }
+            }
+            if (shrank && pools[p]->poolClass != HELIX_POOL_CLASS_PINNED) {
+                (void)HelixActivePool_SweepRetiredSlots(pools[p],
+                                                        maxTierStripes);
             }
         }
         mutex_unlock(&heap->regionLock);

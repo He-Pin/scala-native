@@ -3689,9 +3689,11 @@ activate_region_locked:;
         atomic_fetch_add_explicit(&heap->youngAllocatedRegions, 1,
                                   memory_order_relaxed);
     }
-    if (pool != NULL) {
-        atomic_store_explicit(&pool->slots[stripeIdx], id,
-                              memory_order_release);
+    if (pool != NULL &&
+        stripeIdx <
+            atomic_load_explicit(&pool->stripeCount, memory_order_acquire)) {
+        (void)atomic_exchange_explicit(&pool->slots[stripeIdx], id,
+                                       memory_order_acq_rel);
     }
     if (fromReclaimSteal) {
         atomic_fetch_sub_explicit(&heap->reclaimStealsInFlight, 1U,

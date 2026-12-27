@@ -8,6 +8,10 @@
 #endif
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #define setenv(name, value, overwrite) _putenv_s((name), (value))
 #endif
 
@@ -440,6 +444,7 @@ void test_relocation_forwarding_boundaries(void);
 void test_medium_burst_pacing_grouping_satb_and_oldmark_accounting(void);
 void test_native_memory_footprint_accounting_and_zero_leak_guard(void);
 void test_separate_lockword_evac_hash_and_lock_linearizability(void);
+void test_haf_decay_mimd_stripe_contraction_and_pressure_bypass(void);
 
 void test_weakref_callback_outside_gc_entry_stack_boundary(void);
 void test_finish_group_early_reclaim_and_card_merge_safety(void);

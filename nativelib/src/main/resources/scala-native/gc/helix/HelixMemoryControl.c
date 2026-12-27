@@ -625,6 +625,31 @@ uint32_t HelixMemoryControl_ComputeEffectiveMaxYoungRegions(
     return (uint32_t)capR64;
 }
 
+bool HelixMemoryControl_ShouldBypassMuzzyPure(int muzzyDecayMode,
+                                              bool hasActiveCgroupLimit,
+                                              uint32_t freeMemPermille) {
+    if (muzzyDecayMode == 0) {
+        return true;
+    }
+    if (muzzyDecayMode > 0) {
+        return false;
+    }
+    if (freeMemPermille < HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE) {
+        return true;
+    }
+    if (hasActiveCgroupLimit &&
+        freeMemPermille < HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE) {
+        return true;
+    }
+    return false;
+}
+
+bool HelixMemoryControl_ShouldBypassMuzzyStage(uint32_t freeHostMemPermille,
+                                               bool hasCgroupMemLimit) {
+    return HelixMemoryControl_ShouldBypassMuzzyPure(-1, hasCgroupMemLimit,
+                                                    freeHostMemPermille);
+}
+
 #ifndef HELIX_MEMORY_CONTROL_PURE_ONLY
 
 #include "HelixHeapInternal.h"
@@ -1210,6 +1235,22 @@ static bool mcParseModeNoneEnv(void) {
            mcEqualsIgnoreCase(mode, "epsilon");
 }
 
+static int8_t mcParseMuzzyDecayEnv(void) {
+    const char *raw = getenv("GC_HELIX_MUZZY_DECAY");
+    if (raw == NULL || raw[0] == '\0' || mcEqualsIgnoreCase(raw, "auto")) {
+        return (int8_t)-1;
+    }
+    if (mcEqualsIgnoreCase(raw, "0") || mcEqualsIgnoreCase(raw, "false") ||
+        mcEqualsIgnoreCase(raw, "off")) {
+        return (int8_t)0;
+    }
+    if (mcEqualsIgnoreCase(raw, "1") || mcEqualsIgnoreCase(raw, "true") ||
+        mcEqualsIgnoreCase(raw, "on")) {
+        return (int8_t)1;
+    }
+    return (int8_t)-1;
+}
+
 void HelixMemoryControl_InitFromEnv(HelixHeap *heap) {
     HelixMemoryController *mc = &heap->memCtrl;
     memset(mc, 0, sizeof(*mc));
@@ -1224,6 +1265,7 @@ void HelixMemoryControl_InitFromEnv(HelixHeap *heap) {
 
     uint64_t pretouchEnv = Parse_Env_Or_Default_Long("GC_HELIX_PRETOUCH", 1ULL);
     atomic_init(&mc->pretouchEnabled, (pretouchEnv != 0ULL) && !epsMode);
+    atomic_init(&mc->muzzyDecayMode, mcParseMuzzyDecayEnv());
 
     uint64_t intensityPct = (uint64_t)HELIX_DEFAULT_GC_INTENSITY_PCT;
     const char *rawIntensity = getenv("GC_HELIX_INTENSITY");
@@ -1513,6 +1555,45 @@ uint32_t HelixMemoryControl_QueryFreeHostMemPermille(HelixHeap *heap) {
     return pm;
 }
 
+bool HelixMemoryControl_HasActiveCgroupMemLimit(HelixHeap *heap) {
+#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    if (heap == NULL) {
+        return false;
+    }
+    HelixMemoryController *mc = &heap->memCtrl;
+    if (!mcEnsureCgroupMemCurrentReady(mc)) {
+        return false;
+    }
+    if (mc->containerMemLimitBytes == 0U || mc->cgroupMemCurFd < 0) {
+        return false;
+    }
+    size_t hostMem = getMemorySize();
+    if (hostMem > 0U && mc->containerMemLimitBytes >= hostMem) {
+        return false;
+    }
+    return true;
+#else
+    (void)heap;
+    return false;
+#endif
+}
+
+bool HelixMemoryControl_ShouldBypassMuzzyDecay(HelixHeap *heap) {
+    if (heap == NULL) {
+        return false;
+    }
+    int mode = HelixMemoryControl_MuzzyDecayMode(&heap->memCtrl);
+    if (mode == 0) {
+        return true;
+    }
+    if (mode > 0) {
+        return false;
+    }
+    uint32_t freePm = HelixMemoryControl_QueryFreeHostMemPermille(heap);
+    bool hasCg = HelixMemoryControl_HasActiveCgroupMemLimit(heap);
+    return HelixMemoryControl_ShouldBypassMuzzyPure(mode, hasCg, freePm);
+}
+
 // =============================================================================
 // Closed-Loop Controller Updates (Post-GC Cycle & Idle Tick)
 // =============================================================================
@@ -1726,9 +1807,27 @@ void HelixMemoryControl_OnIdleTick(HelixHeap *heap) {
         }
     }
 
-    if (committed > nextSoftMax &&
-        !atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) &&
-        !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) &&
+    bool youngIdle =
+        !atomic_load_explicit(&heap->youngGcActive, memory_order_acquire);
+    bool copyIdle =
+        youngIdle &&
+        !atomic_load_explicit(&heap->oldGroupEvacActive, memory_order_acquire);
+    if (youngIdle) {
+        // Bidirectional MIMD idle stripe contraction across non-pinned active
+        // region pools (converges peak stripes logarithmically back to 1
+        // during quiet periods, minimizing stranded tail fragmentation).
+        (void)HelixActivePool_ContractOnIdle(&heap->activeYoungPool);
+        (void)HelixActivePool_ContractOnIdle(&heap->activeRawPtrPool);
+    }
+    if (copyIdle) {
+        (void)HelixActivePool_ContractOnIdle(&heap->activeOldCopyPool);
+        (void)HelixActivePool_ContractOnIdle(&heap->activeOldLeafCopyPool);
+        (void)HelixActivePool_ContractOnIdle(&heap->activeSurvivorCopyPool);
+    }
+
+    bool gcIdle = youngIdle && !atomic_load_explicit(&heap->oldGcActive,
+                                                     memory_order_acquire);
+    if (committed > nextSoftMax && gcIdle &&
         !atomic_load_explicit(&heap->youngGcBlocked, memory_order_acquire) &&
         atomic_load_explicit(&heap->oldPreclearLimit, memory_order_acquire) ==
             0U) {
@@ -2136,6 +2235,16 @@ void HelixMemoryControl_SetPretouchEnabled(HelixHeap *heap, bool enabled) {
     }
     bool allow = enabled && !HelixMemoryControl_IsEpsilon(&heap->memCtrl);
     atomic_store_explicit(&heap->memCtrl.pretouchEnabled, allow,
+                          memory_order_release);
+}
+
+void HelixMemoryControl_SetMuzzyDecayMode(HelixHeap *heap, int mode) {
+    if (heap == NULL) {
+        return;
+    }
+    int8_t norm =
+        (mode < 0) ? (int8_t)-1 : ((mode == 0) ? (int8_t)0 : (int8_t)1);
+    atomic_store_explicit(&heap->memCtrl.muzzyDecayMode, norm,
                           memory_order_release);
 }
 

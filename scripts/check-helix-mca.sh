@@ -24,8 +24,9 @@ NATIVELIB_INC="$ROOT/nativelib/src/main/resources/scala-native"
 OUT_DIR="$ROOT/target/Debug/formal-runs/mca"
 mkdir -p "$OUT_DIR"
 
-CC="${CC:-$(command -v clang || command -v gcc || echo cc)}"
-PYTHON="${PYTHON:-python3}"
+source "$ROOT/scripts/helix-host-resources.sh"
+CC="${CC:-$(helix_detect_clang 2>/dev/null || command -v gcc || echo cc)}"
+PYTHON="${PYTHON:-$(helix_detect_python 2>/dev/null || echo python3)}"
 ARCH="$(uname -m)"
 
 HARNESS_C="$OUT_DIR/helix_mca_kernels.c"
@@ -328,8 +329,14 @@ LLVM_MCA_BIN="${LLVM_MCA_BIN:-}"
 if [[ -z "$LLVM_MCA_BIN" ]]; then
   for cand in \
     "$(command -v llvm-mca 2>/dev/null || true)" \
+    "$(command -v llvm-mca-18 2>/dev/null || true)" \
+    "$(command -v llvm-mca-17 2>/dev/null || true)" \
+    "$(command -v llvm-mca-16 2>/dev/null || true)" \
     "/opt/homebrew/opt/llvm/bin/llvm-mca" \
-    "/usr/local/opt/llvm/bin/llvm-mca"; do
+    "/usr/local/opt/llvm/bin/llvm-mca" \
+    "/usr/lib/llvm-18/bin/llvm-mca" \
+    "/usr/lib/llvm-17/bin/llvm-mca" \
+    "/usr/lib/llvm-16/bin/llvm-mca"; do
     if [[ -n "$cand" && -x "$cand" ]]; then
       LLVM_MCA_BIN="$cand"
       break

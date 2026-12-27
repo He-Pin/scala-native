@@ -926,6 +926,17 @@ HELIX_INTERNAL void HelixAllocProfile_Shutdown(void) {
                             sizeof(HelixAllocProfileEntry));
 }
 
+HELIX_INTERNAL void HelixAllocProfile_FlushAutoOnExit(void) {
+    helixAllocProfileLock();
+    if (g_allocProfileAutoPath[0] != '\0' &&
+        atomic_load_explicit(&g_allocProfileTable, memory_order_acquire) !=
+            0U) {
+        (void)helixAllocDumpLocked(g_allocProfileAutoPath);
+        g_allocProfileAutoPath[0] = '\0';
+    }
+    helixAllocProfileUnlock();
+}
+
 HELIX_INTERNAL void HelixAllocProfile_AfterForkChild(void) {
     atomic_store_explicit(&g_allocProfileLock, 0U, memory_order_relaxed);
     g_allocProfileAutoPath[0] = '\0';

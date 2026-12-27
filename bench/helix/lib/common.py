@@ -75,8 +75,75 @@ def normalize_scalafmt_stdout_sha(stdout_txt: str) -> str:
     return hashlib.sha256("\n".join(normalized_lines).encode("utf-8")).hexdigest()[:16]
 
 
+def _win32_total_ram_bytes() -> int:
+    try:
+        import ctypes
+
+        class _MemStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        st = _MemStatusEx()
+        st.dwLength = ctypes.sizeof(st)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return int(st.ullTotalPhys)
+    except Exception:
+        pass
+    return 0
+
+
+def _win32_process_rss_mb(pid: int, peak: bool = False, handle: Optional[int] = None) -> float:
+    try:
+        import ctypes
+
+        class _ProcessMemoryCounters(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_ulong),
+                ("PageFaultCount", ctypes.c_ulong),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        opened = False
+        h = handle
+        if not h:
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not h:
+                return 0.0
+            opened = True
+        try:
+            pmc = _ProcessMemoryCounters()
+            pmc.cb = ctypes.sizeof(pmc)
+            ok = ctypes.windll.psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb)
+            if ok:
+                val = pmc.PeakWorkingSetSize if peak else pmc.WorkingSetSize
+                return float(val) / (1024.0 * 1024.0)
+        finally:
+            if opened:
+                ctypes.windll.kernel32.CloseHandle(h)
+    except Exception:
+        pass
+    return 0.0
+
+
 def detect_effective_ram_bytes() -> int:
-    """Detect effective available RAM (macOS sysctl, Linux /proc/meminfo + cgroup v1/v2)."""
+    """Detect effective available RAM (macOS sysctl, Windows GlobalMemoryStatusEx, Linux /proc/meminfo + cgroup v1/v2)."""
     ram = 8 * (1024 ** 3)
     sysname = platform.system()
     if sysname == "Darwin":
@@ -86,6 +153,11 @@ def detect_effective_ram_bytes() -> int:
                 ram = int(out)
         except Exception:
             pass
+        return ram
+    if sysname == "Windows":
+        win_ram = _win32_total_ram_bytes()
+        if win_ram > 0:
+            ram = win_ram
         return ram
 
     meminfo = Path("/proc/meminfo")
@@ -118,6 +190,8 @@ def detect_effective_ram_bytes() -> int:
 
 
 def sample_rss_mb(pid: int) -> float:
+    if sys.platform == "win32":
+        return _win32_process_rss_mb(pid, peak=False)
     try:
         out = subprocess.check_output(
             ["ps", "-o", "rss=", "-p", str(pid)], stderr=subprocess.DEVNULL
@@ -135,7 +209,7 @@ def run_with_peak_rss(
     env: Optional[Dict[str, str]] = None,
     timeout_s: float = 120.0,
 ) -> Tuple[int, float, bytes, str, bool]:
-    """Run cmd capturing stdout/stderr and exact child peak RSS (MB) via os.wait4.
+    """Run cmd capturing stdout/stderr and exact child peak RSS (MB) via os.wait4 (POSIX) or GetProcessMemoryInfo (Windows).
 
     Returns (returncode, peak_rss_mb, stdout_bytes, stderr_text, timed_out).
     Ensures child process is killed and reaped on timeout or KeyboardInterrupt.
@@ -216,6 +290,12 @@ def run_with_peak_rss(
                 proc.kill()
                 proc.wait()
                 rc = -124
+            if sys.platform == "win32":
+                win_peak = _win32_process_rss_mb(
+                    proc.pid, peak=True, handle=int(getattr(proc, "_handle", 0) or 0)
+                )
+                if win_peak > 0.0:
+                    peak_rss_mb = win_peak
     except BaseException:
         if proc.poll() is None:
             try:

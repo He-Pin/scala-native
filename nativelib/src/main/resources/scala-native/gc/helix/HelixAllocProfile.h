@@ -40,6 +40,7 @@ static inline bool HelixAllocProfile_IsEnabled(void) {
 
 HELIX_INTERNAL void HelixAllocProfile_InitFromEnv(void);
 HELIX_INTERNAL void HelixAllocProfile_Shutdown(void);
+HELIX_INTERNAL void HelixAllocProfile_FlushAutoOnExit(void);
 HELIX_INTERNAL void HelixAllocProfile_AfterForkChild(void);
 HELIX_INTERNAL bool HelixAllocProfile_SetSampleRate(size_t meanBytes);
 HELIX_INTERNAL size_t HelixAllocProfile_GetSampleRate(void);
@@ -69,6 +70,7 @@ HelixAllocProfile_OnSlowAlloc(struct HelixMutatorThread *self, Object *obj,
 static inline bool HelixAllocProfile_IsEnabled(void) { return false; }
 static inline void HelixAllocProfile_InitFromEnv(void) {}
 static inline void HelixAllocProfile_Shutdown(void) {}
+static inline void HelixAllocProfile_FlushAutoOnExit(void) {}
 static inline void HelixAllocProfile_AfterForkChild(void) {}
 static inline bool HelixAllocProfile_SetSampleRate(size_t meanBytes) {
     (void)meanBytes;

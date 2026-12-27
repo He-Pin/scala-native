@@ -95,7 +95,7 @@ _helix_clamp_cg_mem_file() {
 
 helix_detect_effective_cpus() {
   local host_cpu
-  host_cpu="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 1)"
+  host_cpu="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || printf '%s' "${NUMBER_OF_PROCESSORS:-1}")"
   case "$host_cpu" in ''|*[!0-9]*|??????????*) host_cpu=1 ;; esac
   host_cpu=$((10#$host_cpu))
   [[ "$host_cpu" -lt 1 ]] && host_cpu=1
@@ -175,6 +175,9 @@ helix_detect_effective_mem_gib() {
     mem_mib="$(helix_bytes_to_mib "$mem_b")"
   elif [[ -r /proc/meminfo ]]; then
     mem_mib="$(awk '/^MemTotal:/ { printf "%.0f\n", int($2 / 1024); exit }' /proc/meminfo 2>/dev/null || echo 0)"
+  elif command -v powershell.exe >/dev/null 2>&1; then
+    mem_b="$(powershell.exe -NoProfile -Command '(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory' 2>/dev/null | tr -d '\r\n[:space:]' || true)"
+    [[ -n "$mem_b" ]] && mem_mib="$(helix_bytes_to_mib "$mem_b")"
   fi
   case "$mem_mib" in ''|*[!0-9]*) mem_mib=0 ;; esac
   if [[ "$mem_mib" -le 0 ]]; then
@@ -275,3 +278,74 @@ helix_calc_ram_jobs() {
   [[ "$jobs" -lt 1 ]] && jobs=1
   echo "$jobs"
 }
+
+# Normalize host OS across Linux, macOS (Darwin), and Windows (MSYS2/MinGW/Cygwin).
+helix_detect_os() {
+  case "$(uname -s 2>/dev/null || echo unknown)" in
+    Linux*) echo "linux" ;;
+    Darwin*) echo "darwin" ;;
+    MINGW*|MSYS*|CYGWIN*) echo "windows" ;;
+    *) echo "other" ;;
+  esac
+}
+
+# Locate Python 3 across Linux, macOS, and Windows (where `python` may be Python 3).
+helix_detect_python() {
+  local cand
+  for cand in "${PYTHON:-}" python3 python; do
+    [[ -n "$cand" ]] || continue
+    if command -v "$cand" >/dev/null 2>&1; then
+      if "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+        command -v "$cand"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+# Locate Clang across Linux (PATH + /usr/lib/llvm-*), macOS (PATH + Homebrew), and Windows.
+helix_detect_clang() {
+  local cand
+  for cand in \
+    "${CC:-}" \
+    clang-18 clang-17 clang-16 clang \
+    /opt/homebrew/opt/llvm/bin/clang \
+    /usr/local/opt/llvm/bin/clang \
+    /usr/lib/llvm-18/bin/clang \
+    /usr/lib/llvm-17/bin/clang \
+    /usr/lib/llvm-16/bin/clang; do
+    [[ -n "$cand" ]] || continue
+    if command -v "$cand" >/dev/null 2>&1; then
+      if "$cand" --version 2>/dev/null | grep -qi clang; then
+        command -v "$cand"
+        return 0
+      fi
+    elif [[ -x "$cand" ]]; then
+      if "$cand" --version 2>/dev/null | grep -qi clang; then
+        echo "$cand"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+# Merge `key=value` into a colon-separated sanitizer option string (ASAN_OPTIONS /
+# TSAN_OPTIONS) only when `key=` is not already explicitly specified by caller.
+helix_merge_san_opt() {
+  local cur="$1"
+  local key="$2"
+  local val="$3"
+  case ":${cur}:" in
+    *":${key}="*) echo "$cur" ;;
+    *)
+      if [[ -n "$cur" ]]; then
+        echo "${key}=${val}:${cur}"
+      else
+        echo "${key}=${val}"
+      fi
+      ;;
+  esac
+}
+

@@ -210,12 +210,22 @@ typedef struct HelixActiveRegionPool {
     // of the exact same `(pool, stripeIdx)` without contending on global
     // `heap->regionLock` (disjoint stripes & pools install in full parallel).
     _Atomic(uint32_t) stripeRefillMask;
+    // Bidirectional MIMD stripe-contraction state: zero-RFO TTAS contention
+    // epoch bit (marked even at `maxAllowed` to prevent sawtooth contraction)
+    // and consecutive zero-contention idle tick counter.
+    _Atomic(uint32_t) contentionActive;
+    _Atomic(uint32_t) idleQuietTicks;
 } HelixActiveRegionPool;
 
 _Static_assert(
     (sizeof(HelixActiveRegionPool) % HELIX_CACHE_LINE_SIZE) == 0U,
     "HelixActiveRegionPool must be cache-line padded to isolate mutator "
     "Eden refills from GC Survivor/Old PLAB refills");
+#if HELIX_CACHE_LINE_SIZE == 64U
+_Static_assert(sizeof(HelixActiveRegionPool) == 2U * HELIX_CACHE_LINE_SIZE,
+               "HelixActiveRegionPool must fit strictly in two 64B cache "
+               "lines (128 bytes)");
+#endif
 
 // Bounded lock-free hot DIRTY free-region magazine (`HELIX_HOT_FREE_MAG_CAP`
 // = 16): batch-refilled up to 8 regions per `regionLock` acquisition on large
@@ -1166,6 +1176,8 @@ static inline void HelixActivePool_Init(HelixActiveRegionPool *pool) {
     atomic_init(&pool->contentionCounter, 0U);
     pool->poolClass = HELIX_POOL_CLASS_MUTATOR_YOUNG;
     atomic_init(&pool->stripeRefillMask, 0U);
+    atomic_init(&pool->contentionActive, 0U);
+    atomic_init(&pool->idleQuietTicks, 0U);
 }
 
 static inline void HelixActivePool_InitCopy(HelixActiveRegionPool *pool) {
@@ -1195,6 +1207,8 @@ static inline void HelixActivePool_ResetAll(HelixActiveRegionPool *pool) {
     atomic_store_explicit(&pool->stripeCount, 1U, memory_order_release);
     atomic_store_explicit(&pool->contentionCounter, 0U, memory_order_relaxed);
     atomic_store_explicit(&pool->stripeRefillMask, 0U, memory_order_release);
+    atomic_store_explicit(&pool->contentionActive, 0U, memory_order_relaxed);
+    atomic_store_explicit(&pool->idleQuietTicks, 0U, memory_order_relaxed);
 }
 
 static inline void HelixActivePool_ClearRegion(HelixActiveRegionPool *pool,
@@ -1241,6 +1255,10 @@ static inline void HelixActivePool_PruneUnpinnedSlotsSTW(
             1U) {
             atomic_store_explicit(&pool->stripeCount, 1U, memory_order_release);
             atomic_store_explicit(&pool->contentionCounter, 0U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&pool->contentionActive, 0U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&pool->idleQuietTicks, 0U,
                                   memory_order_relaxed);
         }
     }
@@ -1465,6 +1483,19 @@ static inline void HelixActivePool_NoteContention(const HelixHeap *heap,
                            pool->poolClass == HELIX_POOL_CLASS_PINNED);
     if (retries == 0U || (!directBumpPool && retries < 2U))
         return;
+    // Zero-RFO TTAS contention epoch mark placed strictly BEFORE max-stripe
+    // early returns so active pools saturated at `maxAllowed` never sawtooth-
+    // contract during sustained multi-core load. Also reset any accumulated
+    // quiet ticks with a zero-RFO TTAS guard.
+    if (atomic_load_explicit(&pool->contentionActive, memory_order_relaxed) ==
+        0U) {
+        atomic_store_explicit(&pool->contentionActive, 1U,
+                              memory_order_relaxed);
+    }
+    if (atomic_load_explicit(&pool->idleQuietTicks, memory_order_relaxed) !=
+        0U) {
+        atomic_store_explicit(&pool->idleQuietTicks, 0U, memory_order_relaxed);
+    }
     uint32_t stripes =
         atomic_load_explicit(&pool->stripeCount, memory_order_acquire);
     if (stripes >= HELIX_ACTIVE_REGION_STRIPES)
@@ -1498,14 +1529,192 @@ static inline void HelixActivePool_NoteContention(const HelixHeap *heap,
 #endif
 }
 
+// Pure bidirectional MIMD idle-contraction state step (shared by runtime
+// background idle maintenance, unit tests, and formal checkers):
+// halves `stripeCount` after `requiredQuietTicks` consecutive zero-contention
+// idle ticks (default 2 ticks = 3.0 s) while keeping sustained contention
+// completely oscillation-free.
+static inline uint32_t HelixActivePool_ComputeNextIdleStripesEx(
+    uint32_t curStripes, uint32_t wasContended, uint32_t prevQuietTicks,
+    uint32_t requiredQuietTicks, uint32_t *outNextQuietTicks) {
+    if (requiredQuietTicks == 0U) {
+        requiredQuietTicks = 1U;
+    }
+    uint32_t clamped = curStripes;
+    if (clamped < 1U) {
+        clamped = 1U;
+    } else if (clamped > HELIX_ACTIVE_REGION_STRIPES) {
+        clamped = HELIX_ACTIVE_REGION_STRIPES;
+    }
+    if (clamped <= 1U || wasContended != 0U) {
+        if (outNextQuietTicks != NULL) {
+            *outNextQuietTicks = 0U;
+        }
+        return clamped;
+    }
+    uint32_t q = prevQuietTicks + 1U;
+    if (q >= requiredQuietTicks) {
+        if (outNextQuietTicks != NULL) {
+            *outNextQuietTicks = 0U;
+        }
+        uint32_t next = clamped >> 1;
+        return next >= 1U ? next : 1U;
+    }
+    if (outNextQuietTicks != NULL) {
+        *outNextQuietTicks = q;
+    }
+    return clamped;
+}
+
+static inline uint32_t HelixActivePool_ComputeNextIdleStripes(
+    uint32_t curStripes, uint32_t wasContended, uint32_t prevQuietTicks,
+    uint32_t *outNextQuietTicks) {
+    return HelixActivePool_ComputeNextIdleStripesEx(
+        curStripes, wasContended, prevQuietTicks, 2U, outNextQuietTicks);
+}
+
+static inline bool
+HelixActivePool_HasContractibleStripes(const HelixActiveRegionPool *pool) {
+    if (pool == NULL || pool->poolClass == HELIX_POOL_CLASS_PINNED) {
+        return false;
+    }
+    return atomic_load_explicit(&pool->stripeCount, memory_order_acquire) > 1U;
+}
+
+// Lock-free sweep of retired upper hint slots `[activeStripes,
+// HELIX_ACTIVE_REGION_STRIPES)` for non-pinned pools: skips already-empty
+// slots with zero RMWs and acquires the per-stripe `stripeRefillMask` try-lock
+// bit (`acq_rel` / `release`) before clearing `slots[i]` so retired-slot clears
+// establish strict RC11 happens-before with any concurrent slow-path refiller.
+static inline bool
+HelixActivePool_SweepRetiredSlots(HelixActiveRegionPool *pool,
+                                  uint32_t activeStripes) {
+    if (pool == NULL || pool->poolClass == HELIX_POOL_CLASS_PINNED) {
+        return false;
+    }
+    if (activeStripes < 1U) {
+        activeStripes = 1U;
+    } else if (activeStripes >= HELIX_ACTIVE_REGION_STRIPES) {
+        return false;
+    }
+    bool clearedAny = false;
+    for (uint32_t i = activeStripes; i < HELIX_ACTIVE_REGION_STRIPES; i++) {
+        if (atomic_load_explicit(&pool->slots[i], memory_order_acquire) ==
+            UINT32_MAX) {
+            continue;
+        }
+        uint32_t bit = 1U << i;
+        if ((atomic_fetch_or_explicit(&pool->stripeRefillMask, bit,
+                                      memory_order_acq_rel) &
+             bit) != 0U) {
+            continue;
+        }
+        uint32_t rId =
+            atomic_load_explicit(&pool->slots[i], memory_order_acquire);
+        if (rId != UINT32_MAX) {
+            if (atomic_compare_exchange_strong_explicit(
+                    &pool->slots[i], &rId, UINT32_MAX, memory_order_acq_rel,
+                    memory_order_relaxed)) {
+                clearedAny = true;
+            }
+        }
+        atomic_fetch_and_explicit(&pool->stripeRefillMask, ~bit,
+                                  memory_order_release);
+    }
+    return clearedAny;
+}
+
+// Lock-free idle stripe contraction for non-pinned active pools: halves
+// `stripeCount` after `requiredQuiescentTicks` consecutive quiet idle ticks
+// (zero `contentionActive`, zero `contentionCounter`, zero active
+// `stripeRefillMask`) and CAS-clears retired upper hint slots `[activeStripes,
+// HELIX_ACTIVE_REGION_STRIPES)`. Retired regions remain registered in
+// `youngRegionBitmap` / `scannableRegionBitmap` for normal GC reclamation.
+static inline bool
+HelixActivePool_ContractOnIdleEx(HelixActiveRegionPool *pool,
+                                 uint32_t requiredQuiescentTicks) {
+    if (pool == NULL || pool->poolClass == HELIX_POOL_CLASS_PINNED) {
+        return false;
+    }
+    if (requiredQuiescentTicks == 0U) {
+        requiredQuiescentTicks = 1U;
+    }
+    uint32_t cur =
+        atomic_load_explicit(&pool->stripeCount, memory_order_acquire);
+    if (cur <= 1U) {
+        if (atomic_load_explicit(&pool->contentionActive,
+                                 memory_order_relaxed) != 0U) {
+            atomic_store_explicit(&pool->contentionActive, 0U,
+                                  memory_order_relaxed);
+        }
+        if (atomic_load_explicit(&pool->contentionCounter,
+                                 memory_order_relaxed) != 0U) {
+            atomic_store_explicit(&pool->contentionCounter, 0U,
+                                  memory_order_relaxed);
+        }
+        if (atomic_load_explicit(&pool->idleQuietTicks, memory_order_relaxed) !=
+            0U) {
+            atomic_store_explicit(&pool->idleQuietTicks, 0U,
+                                  memory_order_relaxed);
+        }
+        (void)HelixActivePool_SweepRetiredSlots(pool, 1U);
+        return false;
+    }
+    uint32_t wasActive = atomic_exchange_explicit(&pool->contentionActive, 0U,
+                                                  memory_order_acq_rel);
+    uint32_t recentCounter = atomic_exchange_explicit(&pool->contentionCounter,
+                                                      0U, memory_order_acq_rel);
+    uint32_t refillMask =
+        atomic_load_explicit(&pool->stripeRefillMask, memory_order_acquire);
+    uint32_t contended =
+        (wasActive != 0U || recentCounter != 0U || refillMask != 0U) ? 1U : 0U;
+    uint32_t prevQ =
+        atomic_load_explicit(&pool->idleQuietTicks, memory_order_relaxed);
+    uint32_t nextQ = 0U;
+    uint32_t nextStripes = HelixActivePool_ComputeNextIdleStripesEx(
+        cur, contended, prevQ, requiredQuiescentTicks, &nextQ);
+    atomic_store_explicit(&pool->idleQuietTicks, nextQ, memory_order_relaxed);
+
+    bool contracted = false;
+    uint32_t activeStripes = cur;
+    if (activeStripes > HELIX_ACTIVE_REGION_STRIPES) {
+        activeStripes = HELIX_ACTIVE_REGION_STRIPES;
+    }
+    if (nextStripes < cur) {
+        uint32_t expected = cur;
+        if (atomic_compare_exchange_strong_explicit(
+                &pool->stripeCount, &expected, nextStripes,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            atomic_store_explicit(&pool->contentionCounter, 0U,
+                                  memory_order_relaxed);
+            activeStripes = nextStripes;
+            contracted = true;
+        }
+    }
+
+    (void)HelixActivePool_SweepRetiredSlots(pool, activeStripes);
+    return contracted;
+}
+
+static inline bool HelixActivePool_ContractOnIdle(HelixActiveRegionPool *pool) {
+    return HelixActivePool_ContractOnIdleEx(pool, 2U);
+}
+
 static inline size_t
 HelixActivePool_TotalRemainingBytes(const HelixHeap *heap,
                                     const HelixActiveRegionPool *pool) {
     size_t total = 0U;
     uint32_t committed = HelixHeap_CommittedRegions(heap);
+    uint32_t stripes =
+        atomic_load_explicit(&pool->stripeCount, memory_order_acquire);
+    if (stripes < 1U) {
+        stripes = 1U;
+    } else if (stripes > HELIX_ACTIVE_REGION_STRIPES) {
+        stripes = HELIX_ACTIVE_REGION_STRIPES;
+    }
     uint32_t seen[HELIX_ACTIVE_REGION_STRIPES];
     uint32_t seenCount = 0U;
-    for (uint32_t i = 0; i < HELIX_ACTIVE_REGION_STRIPES; i++) {
+    for (uint32_t i = 0; i < stripes; i++) {
         uint32_t rId =
             atomic_load_explicit(&pool->slots[i], memory_order_relaxed);
         if (rId == UINT32_MAX || rId >= committed)

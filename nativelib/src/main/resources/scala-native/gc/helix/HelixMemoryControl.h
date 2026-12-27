@@ -37,6 +37,12 @@ struct HelixHeap;
 #define HELIX_MAX_GC_INTENSITY_PCT 50U
 // Good-Neighbor free host/cgroup memory backoff threshold: 120 permille = 12%.
 #define HELIX_GOOD_NEIGHBOR_FREE_PERMILLE 120U
+// Anonymous-RSS pressure direct-clean bypass thresholds (permille):
+// bypass the deferred muzzy stage when free container memory falls below
+// 35% (active cgroup memory limit) or free host RAM falls below 24%.
+#define HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE 350U
+#define HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE                                  \
+    (HELIX_GOOD_NEIGHBOR_FREE_PERMILLE * 2U)
 // Startup logarithmic burst thresholds (bytes and bytes/sec).
 #define HELIX_STARTUP_BURST_VELOCITY_BPS ((uint64_t)512ULL << 20)
 #define HELIX_STARTUP_BURST_FAST_BPS ((uint64_t)1024ULL << 20)
@@ -53,6 +59,11 @@ typedef struct HelixMemoryController {
     _Atomic(bool) epsilonMode;
     _Atomic(bool) softMaxExplicit;
     _Atomic(bool) pretouchEnabled;
+    // Deferred muzzy-page stage policy (`GC_HELIX_MUZZY_DECAY`):
+    // -1 = auto (default: bypass muzzy under cgroup/host memory pressure),
+    //  0 = disabled (always release directly to CLEAN),
+    //  1 = force enabled (retain muzzy intermediate stage).
+    _Atomic(int8_t) muzzyDecayMode;
     _Atomic(uint32_t) softMaxCeilingRegions;
     _Atomic(uint32_t) targetIntensityPermille;
     _Atomic(size_t) explicitMaxYoungBytes;
@@ -131,6 +142,11 @@ HelixMemoryControl_IsSoftMaxExplicit(const HelixMemoryController *mc) {
 static inline bool
 HelixMemoryControl_IsPretouchEnabled(const HelixMemoryController *mc) {
     return atomic_load_explicit(&mc->pretouchEnabled, memory_order_relaxed);
+}
+
+static inline int
+HelixMemoryControl_MuzzyDecayMode(const HelixMemoryController *mc) {
+    return (int)atomic_load_explicit(&mc->muzzyDecayMode, memory_order_relaxed);
 }
 
 static inline uint32_t
@@ -222,6 +238,11 @@ uint32_t HelixMemoryControl_ComputeEffectiveMaxYoungRegions(
     size_t heapMaxBytes, size_t regionSize, uint32_t regionShift,
     size_t explicitMaxYoungBytes, uint64_t estimatedYoungGcNs,
     uint32_t youngSurvivalPermille, uint32_t softMaxRegions);
+bool HelixMemoryControl_ShouldBypassMuzzyPure(int muzzyDecayMode,
+                                              bool hasActiveCgroupLimit,
+                                              uint32_t freeMemPermille);
+bool HelixMemoryControl_ShouldBypassMuzzyStage(uint32_t freeHostMemPermille,
+                                               bool hasCgroupMemLimit);
 
 // =============================================================================
 // Runtime Lifecycle & Control Hooks
@@ -258,6 +279,14 @@ static inline void HelixMemoryControl_AddGcCpuTimeNs(HelixMemoryController *mc,
 // for 50 ms to avoid syscall storms.
 uint32_t HelixMemoryControl_QueryFreeHostMemPermille(struct HelixHeap *heap);
 
+// Return true iff a finite container cgroup memory limit below host RAM is
+// active on Linux.
+bool HelixMemoryControl_HasActiveCgroupMemLimit(struct HelixHeap *heap);
+
+// Runtime policy query combining `GC_HELIX_MUZZY_DECAY` mode with active
+// container cgroup / host memory pressure.
+bool HelixMemoryControl_ShouldBypassMuzzyDecay(struct HelixHeap *heap);
+
 // Closed-loop post-GC & idle-tick controller updates (outside STW).
 void HelixMemoryControl_OnGcCycleEnd(struct HelixHeap *heap, bool isOldGc,
                                      uint64_t cycleStartNs, uint64_t cycleEndNs,
@@ -280,6 +309,7 @@ void HelixMemoryControl_SetMaxYoungBytes(struct HelixHeap *heap,
 void HelixMemoryControl_SetEpsilonMode(struct HelixHeap *heap, bool enabled);
 void HelixMemoryControl_SetPretouchEnabled(struct HelixHeap *heap,
                                            bool enabled);
+void HelixMemoryControl_SetMuzzyDecayMode(struct HelixHeap *heap, int mode);
 
 #endif // defined(SCALANATIVE_GC_HELIX)
 #endif // HELIX_MEMORY_CONTROL_H
