@@ -4684,6 +4684,7 @@ typedef struct SepLwLiveStressShared {
     int32_t expectedHashes[256];
     atomic_int activeHolders[256];
     uint64_t protectedCounts[256];
+    atomic_int runningWorkers;
     atomic_bool stop;
 } SepLwLiveStressShared;
 
@@ -4714,6 +4715,10 @@ static void *sepLwLiveMutatorWorker(void *raw) {
         // Allocate Young churn to force continuous Young + Old evacuations.
         for (int a = 0; a < 16; a++) {
             (void)allocNode(36900000ULL + (iter & 4095ULL));
+        }
+        if (iter == 0) {
+            atomic_fetch_add_explicit(&s->runningWorkers, 1,
+                                      memory_order_release);
         }
         scalanative_GC_yield();
         iter++;
@@ -4950,6 +4955,13 @@ NOINLINE void test_separate_lockword_evac_hash_and_lock_linearizability(void) {
         assert(scalanative_GC_pthread_create(&liveWorkers[t], NULL,
                                              sepLwLiveMutatorWorker,
                                              &liveShared) == 0);
+    }
+    // On a busy host all collections below can finish before either worker is
+    // first scheduled, which would leave nothing for them to race with.
+    while (atomic_load_explicit(&liveShared.runningWorkers,
+                                memory_order_acquire) < 2) {
+        scalanative_GC_yield();
+        thread_yield();
     }
     for (int c = 0; c < 4; c++) {
         HelixCollector_CollectYoung(&helixHeap, true);
