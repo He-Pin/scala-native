@@ -442,5 +442,6 @@ void test_native_memory_footprint_accounting_and_zero_leak_guard(void);
 void test_separate_lockword_evac_hash_and_lock_linearizability(void);
 
 void test_weakref_callback_outside_gc_entry_stack_boundary(void);
+void test_finish_group_early_reclaim_and_card_merge_safety(void);
 
 #endif // HELIX_TEST_COMMON_H

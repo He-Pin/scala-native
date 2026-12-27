@@ -5017,3 +5017,617 @@ void test_medium_burst_pacing_grouping_satb_and_oldmark_accounting(void) {
            "grouping cap + Unmanaged SATB pre-flush + non-double-counted "
            "sliced OldMark OK)\n");
 }
+
+// =============================================================================
+// Test 97: Finish-Group-g Early Prefix Reclaim Before OLD_MERGE_CARDS
+// =============================================================================
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct Test97CardWriterArgs {
+    uint8_t *cardTable;
+    size_t baseCard;
+    size_t cardCount;
+    atomic_bool started;
+    atomic_bool stop;
+    atomic_uint_fast64_t writes;
+} Test97CardWriterArgs;
+
+static void *test97ConcurrentCardWriter(void *arg) {
+    Test97CardWriterArgs *ctx = (Test97CardWriterArgs *)arg;
+    uint64_t localWrites = 0ULL;
+    // Complete one full sweep of even cards [2..62] BEFORE publishing
+    // `started = true` so the main thread's OLD_MERGE_CARDS passes always
+    // observe actively dirtied cards even under heavy scheduler contention.
+    bool publishedStart = false;
+    do {
+        for (size_t c = 2U; c < ctx->cardCount && c < 64U; c += 2U) {
+            atomic_store_explicit(
+                (_Atomic(uint8_t) *)&ctx->cardTable[ctx->baseCard + c],
+                HELIX_CARD_DIRTY, memory_order_relaxed);
+            localWrites++;
+        }
+        if (!publishedStart) {
+            atomic_store_explicit(&ctx->started, true, memory_order_release);
+            publishedStart = true;
+        }
+    } while (!atomic_load_explicit(&ctx->stop, memory_order_acquire));
+    atomic_store_explicit(&ctx->writes, localWrites, memory_order_release);
+    return NULL;
+}
+#endif
+
+static _Atomic(uintptr_t) test97Roots[3];
+
+NOINLINE static void test97PopulateMultiGroupGraph(uint32_t targetRegions) {
+    const size_t nodeSz = sizeof(TestNode);
+    const size_t perReg = helixHeap.regionSize / (nodeSz * 2U);
+    TestNode *liveHead = NULL;
+    TestNode *dropHead = NULL;
+    uint64_t nextId = 9700000ULL;
+    for (uint32_t r = 0U; r < targetRegions; r++) {
+        for (size_t k = 0U; k < perReg; k++) {
+            TestNode *live = allocNode(nextId++);
+            helixStoreRef(&live->next, liveHead);
+            liveHead = live;
+            // Keep interleaved siblings rooted until promoted to Old, then drop
+            // `test97Roots[2]` so each Old region is ~50% live (<
+            // liveThreshold) and enters Phase 4 group evacuation cleanly.
+            TestNode *ephem = allocNode(nextId++);
+            helixStoreRef(&ephem->next, dropHead);
+            dropHead = ephem;
+        }
+    }
+    atomic_store_explicit(&test97Roots[0], (uintptr_t)liveHead,
+                          memory_order_release);
+    atomic_store_explicit(&test97Roots[2], (uintptr_t)dropHead,
+                          memory_order_release);
+}
+
+NOINLINE static void test97AttachYoungChild(void) {
+    TestNode *liveHead = (TestNode *)helixLoadWideRef(&test97Roots[0]);
+    assert(liveHead != NULL);
+    TestNode *youngLeaf = allocNode(97999999ULL);
+    helixStoreRef(&liveHead->aux, youngLeaf);
+    atomic_store_explicit(&test97Roots[1], (uintptr_t)youngLeaf,
+                          memory_order_release);
+}
+
+NOINLINE static void test97VerifyMultiGroupGraph(void) {
+    TestNode *cur = (TestNode *)helixLoadWideRef(&test97Roots[0]);
+    assert(cur != NULL);
+    TestNode *youngChild = (TestNode *)helixLoadRef(&cur->aux);
+    assert(youngChild != NULL);
+    verifyNode(youngChild, 97999999ULL);
+    uint64_t count = 0ULL;
+    while (cur != NULL) {
+        assert(cur->id >= 9700000ULL && cur->id < 97999999ULL);
+        verifyNode(cur, cur->id);
+        cur = (TestNode *)helixLoadRef(&cur->next);
+        count++;
+    }
+    assert(count > 256ULL);
+}
+
+NOINLINE void test_finish_group_early_reclaim_and_card_merge_safety(void) {
+    printf("[Test 97] Finish-Group-g Early Prefix Reclaim, Deficit Reserve "
+           "Crossing, and Concurrent OLD_MERGE_CARDS Isolation...\n");
+
+    // 1. Formula contract: idle bypass, emergNeed false-wakeup prevention,
+    //    deficit compensation, burst sizing, stalled clamping, and 64-bit
+    //    overflow safety.
+    {
+        const size_t r1M = (size_t)1U << 20;
+        const size_t r2M = (size_t)2U << 20;
+        const size_t r4M = (size_t)4U << 20;
+
+        // Zero deferred or ample headroom with zero stalled mutators -> 0.
+        assert(HelixCollector_ComputeFinishGroupEarlyReclaim(0U, 0U, 6U, 0U,
+                                                             1ULL, r1M) == 0U);
+        assert(HelixCollector_ComputeFinishGroupEarlyReclaim(8U, 7U, 6U, 0U,
+                                                             0ULL, r1M) == 0U);
+        assert(HelixCollector_ComputeFinishGroupEarlyReclaim(8U, 7U, 6U, 1U,
+                                                             0ULL, r1M) == 0U);
+
+        // False-wakeup prevention when emergNeed == 1:
+        // freeNow(4) + deferred(3) == 7 == reserve(6) + emergNeed(1) =>
+        // refilling emergency reserve would drop free back to 6 <= reserve.
+        assert(HelixCollector_ComputeFinishGroupEarlyReclaim(3U, 4U, 6U, 1U,
+                                                             1ULL, r1M) == 0U);
+        assert(HelixCollector_ComputeFinishGroupEarlyReclaim(3U, 4U, 6U, 1U,
+                                                             0ULL, r1M) == 0U);
+        // With deferred == 4: 4 + 4 - 1 == 7 > 6 => safely triggers with 4.
+        assert(HelixCollector_ComputeFinishGroupEarlyReclaim(4U, 4U, 6U, 1U,
+                                                             1ULL, r1M) == 4U);
+        // Above reserve with stalled waiter (e.g. Humongous) & emergNeed == 1:
+        assert(HelixCollector_ComputeFinishGroupEarlyReclaim(1U, 7U, 6U, 1U,
+                                                             1ULL, r1M) == 1U);
+        assert(HelixCollector_ComputeFinishGroupEarlyReclaim(10U, 7U, 6U, 1U,
+                                                             1ULL, r1M) == 4U);
+
+        // Deficit compensation (naive fixed-4 fails: freeNow(1)+4=5 <= 6):
+        // deficit=5, emerg=0, burst=4 -> want=9, clamped to deferred=8 ->
+        // 1+8>6.
+        assert(HelixCollector_ComputeFinishGroupEarlyReclaim(8U, 1U, 6U, 0U,
+                                                             1ULL, r1M) == 8U);
+        // With deferred=12: returns exact deficit(5)+burst(4)=9 (3 left late).
+        assert(HelixCollector_ComputeFinishGroupEarlyReclaim(12U, 1U, 6U, 0U,
+                                                             1ULL, r1M) == 9U);
+        // With emergNeed=1 & deferred=12: deficit(5)+emerg(1)+burst(4)=10.
+        assert(HelixCollector_ComputeFinishGroupEarlyReclaim(12U, 1U, 6U, 1U,
+                                                             1ULL, r1M) == 10U);
+
+        // Region-size burst step (<=2 MiB -> 4, >2 MiB -> 2) & stalled clamp.
+        assert(HelixCollector_ComputeFinishGroupEarlyReclaim(16U, 6U, 6U, 0U,
+                                                             1ULL, r2M) == 4U);
+        assert(HelixCollector_ComputeFinishGroupEarlyReclaim(16U, 6U, 6U, 0U,
+                                                             1ULL, r4M) == 2U);
+        assert(HelixCollector_ComputeFinishGroupEarlyReclaim(16U, 6U, 6U, 0U,
+                                                             6ULL, r4M) == 6U);
+        assert(HelixCollector_ComputeFinishGroupEarlyReclaim(16U, 6U, 6U, 0U,
+                                                             64ULL, r1M) == 8U);
+
+        // 64-bit overflow safety at UINT32_MAX boundaries.
+        assert(HelixCollector_ComputeFinishGroupEarlyReclaim(
+                   UINT32_MAX, 0U, UINT32_MAX, 1U, UINT64_MAX, r1M) == 0U);
+        assert(HelixCollector_ComputeFinishGroupEarlyReclaim(
+                   UINT32_MAX, UINT32_MAX, UINT32_MAX, 1U, UINT64_MAX, r1M) ==
+               9U);
+
+        // Exhaustive post-condition sweep: whenever m > 0, m <= d and
+        // freeNow + m > reserve + emergNeed strictly holds.
+        const uint64_t stalledVals[4] = {0ULL, 1ULL, 5ULL, 16ULL};
+        for (uint32_t res = 0U; res <= 8U; res++) {
+            for (uint32_t freeR = 0U; freeR <= 10U; freeR++) {
+                for (uint32_t def = 0U; def <= 10U; def++) {
+                    for (uint32_t em = 0U; em <= 1U; em++) {
+                        for (size_t si = 0U; si < 4U; si++) {
+                            uint32_t m =
+                                HelixCollector_ComputeFinishGroupEarlyReclaim(
+                                    def, freeR, res, em, stalledVals[si], r1M);
+                            assert(m <= def);
+                            if (m > 0U) {
+                                assert(stalledVals[si] > 0ULL || freeR <= res);
+                                assert((uint64_t)freeR + (uint64_t)m >
+                                       (uint64_t)res + (uint64_t)em);
+                            } else if (def > 0U && (stalledVals[si] > 0ULL ||
+                                                    freeR <= res)) {
+                                assert((uint64_t)freeR + (uint64_t)def <=
+                                       (uint64_t)res + (uint64_t)em);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Real-heap early reclaim -> recycle as OLD/YOUNG -> parallel
+    //    HELIX_TASK_OLD_MERGE_CARDS interleaving (unwritten zero-ghost check +
+    //    concurrent mutator dirty-card preservation + surviving Old merge).
+    {
+        quiesceBgGcBegin();
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        scrubStackFrame();
+        // Ensure Old GC auxiliary card tables are mapped.
+        HelixCollector_CollectOld(&helixHeap, true);
+        assert(HelixHeap_HasOldMetadata(&helixHeap));
+        assert(helixHeap.oldGroupDrainCards != NULL);
+        assert(helixHeap.oldGroupCardSnapshot != NULL);
+        assert(helixHeap.oldGroupDeltaSnap != NULL);
+        assert(helixHeap.oldDeltaCards != NULL);
+        assert(atomic_load_explicit(&helixHeap.quarantineCap,
+                                    memory_order_acquire) == 0U);
+
+        HelixRegion *rEarly =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_OLD, 0, true);
+        HelixRegion *rEarlyYoung =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_OLD, 0, true);
+        HelixRegion *rLate =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_OLD, 0, true);
+        HelixRegion *rSurv =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_OLD, 0, true);
+        assert(rEarly != NULL && rEarlyYoung != NULL && rLate != NULL &&
+               rSurv != NULL);
+        uint32_t idEarly = rEarly->id;
+        uint32_t idEarlyYoung = rEarlyYoung->id;
+        uint32_t idLate = rLate->id;
+        uint32_t idSurv = rSurv->id;
+        assert(idEarly != idEarlyYoung && idEarly != idLate &&
+               idEarly != idSurv && idEarlyYoung != idLate &&
+               idEarlyYoung != idSurv && idLate != idSurv);
+
+        size_t cardsPerRegion = helixHeap.regionSize >> HELIX_CARD_SHIFT;
+        assert(cardsPerRegion >= 64U);
+        size_t baseEarly = HelixHeap_CardIndex(
+            &helixHeap, HelixRegion_Base(helixHeap.heapBase,
+                                         helixHeap.regionShift, idEarly));
+        size_t baseEarlyYoung = HelixHeap_CardIndex(
+            &helixHeap, HelixRegion_Base(helixHeap.heapBase,
+                                         helixHeap.regionShift, idEarlyYoung));
+        size_t baseLate = HelixHeap_CardIndex(
+            &helixHeap, HelixRegion_Base(helixHeap.heapBase,
+                                         helixHeap.regionShift, idLate));
+        size_t baseSurv = HelixHeap_CardIndex(
+            &helixHeap, HelixRegion_Base(helixHeap.heapBase,
+                                         helixHeap.regionShift, idSurv));
+
+        atomic_store_explicit(&helixHeap.youngGcBlocked, true,
+                              memory_order_seq_cst);
+
+        // Defer all 3 evacuated source regions into HELIX_REGION_RECLAIMING,
+        // mirroring Finish-Group-g STW.
+        uint32_t deferIds[3] = {idEarly, idEarlyYoung, idLate};
+        HelixHeap_DeferFreeOldBatchSTW(&helixHeap, deferIds, 3U);
+
+        // Seed stale non-zero residues in all 6 card tables on every deferred
+        // region (simulating previous-life dirty writes & frozen snapshots).
+        for (uint32_t idx = 0U; idx < 3U; idx++) {
+            size_t b = HelixHeap_CardIndex(
+                &helixHeap,
+                HelixRegion_Base(helixHeap.heapBase, helixHeap.regionShift,
+                                 deferIds[idx]));
+            memset(&helixHeap.cardTable[b], HELIX_CARD_DIRTY, cardsPerRegion);
+            memset(&helixHeap.cardSnapshot[b], HELIX_CARD_YOUNG_ONLY,
+                   cardsPerRegion);
+            memset(&helixHeap.oldGroupDrainCards[b], HELIX_CARD_DIRTY,
+                   cardsPerRegion);
+            memset(&helixHeap.oldGroupCardSnapshot[b], HELIX_CARD_YOUNG_ONLY,
+                   cardsPerRegion);
+            memset(&helixHeap.oldDeltaCards[b], HELIX_CARD_DIRTY,
+                   cardsPerRegion);
+            memset(&helixHeap.oldGroupDeltaSnap[b], HELIX_CARD_DIRTY,
+                   cardsPerRegion);
+        }
+
+        // Seed known cards on surviving Old region `idSurv`.
+        memset(&helixHeap.cardTable[baseSurv], HELIX_CARD_CLEAN,
+               cardsPerRegion);
+        memset(&helixHeap.cardSnapshot[baseSurv], HELIX_CARD_CLEAN,
+               cardsPerRegion);
+        memset(&helixHeap.oldGroupDrainCards[baseSurv], HELIX_CARD_CLEAN,
+               cardsPerRegion);
+        memset(&helixHeap.oldGroupCardSnapshot[baseSurv], HELIX_CARD_CLEAN,
+               cardsPerRegion);
+        memset(&helixHeap.oldDeltaCards[baseSurv], HELIX_CARD_CLEAN,
+               cardsPerRegion);
+        memset(&helixHeap.oldGroupDeltaSnap[baseSurv], HELIX_CARD_CLEAN,
+               cardsPerRegion);
+        helixHeap.oldGroupDrainCards[baseSurv + 1U] = HELIX_CARD_DIRTY;
+        helixHeap.oldGroupCardSnapshot[baseSurv + 2U] = HELIX_CARD_YOUNG_ONLY;
+        helixHeap.oldGroupDeltaSnap[baseSurv + 3U] = HELIX_CARD_DIRTY;
+
+        // Early prefix reclaim of `{idEarly, idEarlyYoung}` BEFORE
+        // `OLD_MERGE_CARDS` (`idLate` stays RECLAIMING with dirty snapshots).
+        HelixHeap_FinishDeferredReclaim(&helixHeap, deferIds, 2U, true);
+        assert(atomic_load_explicit(&helixHeap.regions[idEarly].state,
+                                    memory_order_acquire) == HELIX_REGION_FREE);
+        assert(atomic_load_explicit(&helixHeap.regions[idEarlyYoung].state,
+                                    memory_order_acquire) == HELIX_REGION_FREE);
+        assert(atomic_load_explicit(&helixHeap.regions[idLate].state,
+                                    memory_order_acquire) ==
+               HELIX_REGION_RECLAIMING);
+        for (size_t c = 0U; c < cardsPerRegion; c++) {
+            assert(helixHeap.cardTable[baseEarly + c] == HELIX_CARD_CLEAN);
+            assert(helixHeap.cardSnapshot[baseEarly + c] == HELIX_CARD_CLEAN);
+            assert(helixHeap.oldGroupDrainCards[baseEarly + c] ==
+                   HELIX_CARD_CLEAN);
+            assert(helixHeap.oldGroupCardSnapshot[baseEarly + c] ==
+                   HELIX_CARD_CLEAN);
+            assert(helixHeap.oldDeltaCards[baseEarly + c] == HELIX_CARD_CLEAN);
+            assert(helixHeap.oldGroupDeltaSnap[baseEarly + c] ==
+                   HELIX_CARD_CLEAN);
+            assert(helixHeap.cardTable[baseEarlyYoung + c] == HELIX_CARD_CLEAN);
+            assert(helixHeap.cardSnapshot[baseEarlyYoung + c] ==
+                   HELIX_CARD_CLEAN);
+            assert(helixHeap.oldGroupDrainCards[baseEarlyYoung + c] ==
+                   HELIX_CARD_CLEAN);
+            assert(helixHeap.oldGroupCardSnapshot[baseEarlyYoung + c] ==
+                   HELIX_CARD_CLEAN);
+            assert(helixHeap.oldDeltaCards[baseEarlyYoung + c] ==
+                   HELIX_CARD_CLEAN);
+            assert(helixHeap.oldGroupDeltaSnap[baseEarlyYoung + c] ==
+                   HELIX_CARD_CLEAN);
+        }
+
+        // Re-allocate `idEarly` as non-leaf OLD and `idEarlyYoung` as YOUNG
+        // (draining any lower-ID free regions temporarily so both exact IDs are
+        // actively scanned by `HELIX_TASK_OLD_MERGE_CARDS`).
+        uint32_t tempCap = helixHeap.maxRegions + 4U;
+        uint32_t *tempHeld = (uint32_t *)calloc(tempCap, sizeof(uint32_t));
+        assert(tempHeld != NULL);
+        uint32_t tempHeldCount = 0U;
+        bool gotEarly = false;
+        bool gotEarlyYoung = false;
+        bool stashedEarlyYoung = false;
+        while ((!gotEarly || (!gotEarlyYoung && !stashedEarlyYoung)) &&
+               tempHeldCount < tempCap) {
+            HelixRegionState wantSt =
+                !gotEarly ? HELIX_REGION_OLD : HELIX_REGION_YOUNG;
+            HelixRegion *allocR =
+                HelixHeap_AllocRegion(&helixHeap, wantSt, 0, true);
+            assert(allocR != NULL);
+            if (allocR->id == idEarly && !gotEarly) {
+                gotEarly = true;
+            } else if (allocR->id == idEarlyYoung && !gotEarlyYoung) {
+                if (wantSt != HELIX_REGION_YOUNG) {
+                    // Re-mark as YOUNG after `idEarly` is obtained.
+                    tempHeld[tempHeldCount++] = allocR->id;
+                    stashedEarlyYoung = true;
+                } else {
+                    gotEarlyYoung = true;
+                }
+            } else {
+                tempHeld[tempHeldCount++] = allocR->id;
+            }
+        }
+        if (!gotEarlyYoung) {
+            // idEarlyYoung was grabbed while hunting idEarly; release & re-grab
+            // directly as YOUNG.
+            for (uint32_t k = 0U; k < tempHeldCount; k++) {
+                if (tempHeld[k] == idEarlyYoung) {
+                    HelixHeap_DeferFreeOldBatchSTW(&helixHeap, &tempHeld[k],
+                                                   1U);
+                    HelixHeap_FinishDeferredReclaim(&helixHeap, &tempHeld[k],
+                                                    1U, true);
+                    tempHeld[k] = tempHeld[--tempHeldCount];
+                    break;
+                }
+            }
+            while (!gotEarlyYoung && tempHeldCount < tempCap) {
+                HelixRegion *allocR = HelixHeap_AllocRegion(
+                    &helixHeap, HELIX_REGION_YOUNG, 0, true);
+                assert(allocR != NULL);
+                if (allocR->id == idEarlyYoung) {
+                    gotEarlyYoung = true;
+                } else {
+                    tempHeld[tempHeldCount++] = allocR->id;
+                }
+            }
+        }
+        assert(gotEarly && gotEarlyYoung);
+        assert(atomic_load_explicit(&helixHeap.regions[idEarly].state,
+                                    memory_order_acquire) == HELIX_REGION_OLD);
+        assert(!HelixRegion_HasFlag(&helixHeap.regions[idEarly],
+                                    HELIX_REGION_FLAG_LEAF));
+        assert(atomic_load_explicit(&helixHeap.regions[idEarlyYoung].state,
+                                    memory_order_acquire) ==
+               HELIX_REGION_YOUNG);
+
+        // 2a. Unwritten recycled regions: run parallel OLD_MERGE_CARDS and
+        //     verify zero ghost-card resurrection on both `idEarly` (OLD) and
+        //     `idEarlyYoung` (YOUNG), while `idSurv` merges cleanly.
+        size_t mergeCards = HelixHeap_CommittedCards(&helixHeap);
+        HelixHeap_RunParallelTask(&helixHeap, HELIX_TASK_OLD_MERGE_CARDS,
+                                  mergeCards, false);
+        for (size_t c = 0U; c < cardsPerRegion; c++) {
+            assert(helixHeap.cardTable[baseEarly + c] == HELIX_CARD_CLEAN);
+            assert(helixHeap.oldDeltaCards[baseEarly + c] == HELIX_CARD_CLEAN);
+            assert(helixHeap.cardTable[baseEarlyYoung + c] == HELIX_CARD_CLEAN);
+            assert(helixHeap.oldDeltaCards[baseEarlyYoung + c] ==
+                   HELIX_CARD_CLEAN);
+        }
+        assert(helixHeap.oldDeltaCards[baseSurv + 1U] == HELIX_CARD_DIRTY);
+        assert(helixHeap.cardTable[baseSurv + 1U] == HELIX_CARD_YOUNG_ONLY);
+        assert(helixHeap.oldGroupDrainCards[baseSurv + 1U] == HELIX_CARD_CLEAN);
+        assert(helixHeap.cardTable[baseSurv + 2U] == HELIX_CARD_YOUNG_ONLY);
+        assert(helixHeap.oldDeltaCards[baseSurv + 2U] == HELIX_CARD_CLEAN);
+        assert(helixHeap.oldGroupCardSnapshot[baseSurv + 2U] ==
+               HELIX_CARD_CLEAN);
+        assert(helixHeap.oldGroupDeltaSnap[baseSurv + 3U] == HELIX_CARD_CLEAN);
+        assert(helixHeap.cardTable[baseSurv + 3U] == HELIX_CARD_CLEAN);
+
+        // 2b. Freshly dirtied recycled region + concurrent mutator writer vs
+        //     parallel OLD_MERGE_CARDS (TSan race-freedom & zero downgrade).
+        atomic_store_explicit(
+            (_Atomic(uint8_t) *)&helixHeap.cardTable[baseEarly + 0U],
+            HELIX_CARD_DIRTY, memory_order_release);
+        atomic_store_explicit(
+            (_Atomic(uint8_t) *)&helixHeap.cardTable[baseEarly + 7U],
+            HELIX_CARD_DIRTY, memory_order_release);
+        atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap
+                                  .cardTable[baseEarly + cardsPerRegion - 1U],
+                              HELIX_CARD_DIRTY, memory_order_release);
+        atomic_store_explicit(
+            (_Atomic(uint8_t) *)&helixHeap.cardTable[baseEarlyYoung + 5U],
+            HELIX_CARD_DIRTY, memory_order_release);
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+        Test97CardWriterArgs wArgs;
+        wArgs.cardTable = helixHeap.cardTable;
+        wArgs.baseCard = baseEarly;
+        wArgs.cardCount = cardsPerRegion;
+        atomic_init(&wArgs.started, false);
+        atomic_init(&wArgs.stop, false);
+        atomic_init(&wArgs.writes, 0ULL);
+        pthread_t writerTid;
+        int createRc = pthread_create(&writerTid, NULL,
+                                      test97ConcurrentCardWriter, &wArgs);
+        assert(createRc == 0);
+        while (!atomic_load_explicit(&wArgs.started, memory_order_acquire)) {
+            thread_yield();
+        }
+        for (int iter = 0; iter < 8; iter++) {
+            HelixHeap_RunParallelTask(&helixHeap, HELIX_TASK_OLD_MERGE_CARDS,
+                                      mergeCards, false);
+        }
+        atomic_store_explicit(&wArgs.stop, true, memory_order_release);
+        int joinRc = pthread_join(writerTid, NULL);
+        assert(joinRc == 0);
+        assert(atomic_load_explicit(&wArgs.writes, memory_order_acquire) >
+               0ULL);
+#else
+        for (size_t c = 2U; c < cardsPerRegion && c < 64U; c += 2U) {
+            atomic_store_explicit(
+                (_Atomic(uint8_t) *)&helixHeap.cardTable[baseEarly + c],
+                HELIX_CARD_DIRTY, memory_order_relaxed);
+        }
+        HelixHeap_RunParallelTask(&helixHeap, HELIX_TASK_OLD_MERGE_CARDS,
+                                  mergeCards, false);
+#endif
+
+        assert(helixHeap.cardTable[baseEarly + 0U] == HELIX_CARD_DIRTY);
+        assert(helixHeap.cardTable[baseEarly + 7U] == HELIX_CARD_DIRTY);
+        assert(helixHeap.cardTable[baseEarly + cardsPerRegion - 1U] ==
+               HELIX_CARD_DIRTY);
+        assert(helixHeap.cardTable[baseEarlyYoung + 5U] == HELIX_CARD_DIRTY);
+        for (size_t c = 2U; c < cardsPerRegion && c < 64U; c += 2U) {
+            assert(helixHeap.cardTable[baseEarly + c] == HELIX_CARD_DIRTY);
+        }
+        for (size_t c = 1U; c < cardsPerRegion && c < 64U; c += 2U) {
+            if (c != 7U && c != cardsPerRegion - 1U) {
+                assert(helixHeap.cardTable[baseEarly + c] == HELIX_CARD_CLEAN);
+            }
+        }
+        for (size_t c = 0U; c < cardsPerRegion; c++) {
+            if (c != 5U) {
+                assert(helixHeap.cardTable[baseEarlyYoung + c] ==
+                       HELIX_CARD_CLEAN);
+            }
+            assert(helixHeap.oldDeltaCards[baseEarly + c] == HELIX_CARD_CLEAN);
+            assert(helixHeap.oldDeltaCards[baseEarlyYoung + c] ==
+                   HELIX_CARD_CLEAN);
+        }
+
+        // Reclaim suffix `idLate` AFTER `OLD_MERGE_CARDS` and verify all 6
+        // card tables on `idLate` are now zero.
+        HelixHeap_FinishDeferredReclaim(&helixHeap, &deferIds[2], 1U, true);
+        assert(atomic_load_explicit(&helixHeap.regions[idLate].state,
+                                    memory_order_acquire) == HELIX_REGION_FREE);
+        for (size_t c = 0U; c < cardsPerRegion; c++) {
+            assert(helixHeap.cardTable[baseLate + c] == HELIX_CARD_CLEAN);
+            assert(helixHeap.cardSnapshot[baseLate + c] == HELIX_CARD_CLEAN);
+            assert(helixHeap.oldDeltaCards[baseLate + c] == HELIX_CARD_CLEAN);
+            assert(helixHeap.oldGroupDrainCards[baseLate + c] ==
+                   HELIX_CARD_CLEAN);
+            assert(helixHeap.oldGroupCardSnapshot[baseLate + c] ==
+                   HELIX_CARD_CLEAN);
+            assert(helixHeap.oldGroupDeltaSnap[baseLate + c] ==
+                   HELIX_CARD_CLEAN);
+        }
+
+        // Return all test-allocated regions through deferred Old reclaim so
+        // every auxiliary card slice (including `idSurv`'s `oldDeltaCards`) is
+        // scrubbed clean.
+        uint32_t *cleanupIds =
+            (uint32_t *)calloc(tempHeldCount + 3U, sizeof(uint32_t));
+        assert(cleanupIds != NULL);
+        uint32_t cleanupCount = 0U;
+        cleanupIds[cleanupCount++] = idEarly;
+        cleanupIds[cleanupCount++] = idEarlyYoung;
+        cleanupIds[cleanupCount++] = idSurv;
+        for (uint32_t k = 0U; k < tempHeldCount; k++) {
+            cleanupIds[cleanupCount++] = tempHeld[k];
+        }
+        HelixHeap_DeferFreeOldBatchSTW(&helixHeap, cleanupIds, cleanupCount);
+        HelixHeap_FinishDeferredReclaim(&helixHeap, cleanupIds, cleanupCount,
+                                        true);
+        free(cleanupIds);
+        free(tempHeld);
+        assert(helixHeap.reclaimingDeferredCount == 0U);
+        atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                              memory_order_release);
+        quiesceBgGcEnd();
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    }
+
+    // 3. End-to-end multi-group `HelixCollector_CollectOld` exercising the live
+    //    Finish-Group-g early-reclaim path with depleted emergency reserve and
+    //    active stalled pressure, verifying cross-group + Old->Young liveness
+    //    and emergency refill.
+    {
+        quiesceBgGcBegin();
+        atomic_store_explicit(&test97Roots[0], 0U, memory_order_release);
+        atomic_store_explicit(&test97Roots[1], 0U, memory_order_release);
+        atomic_store_explicit(&test97Roots[2], 0U, memory_order_release);
+        scalanative_GC_add_roots(&test97Roots[0], &test97Roots[3]);
+
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        scrubStackFrame();
+
+        test97PopulateMultiGroupGraph(14U);
+        scrubStackFrame();
+        for (int g = 0; g < HELIX_PROMOTION_AGE + 2; g++) {
+            HelixCollector_CollectYoung(&helixHeap, true);
+        }
+        // Drop interleaved Old siblings now that all nodes reside in Old
+        // regions (~50% liveness per region -> guaranteed Phase 4 group evac).
+        atomic_store_explicit(&test97Roots[2], 0U, memory_order_release);
+        test97AttachYoungChild();
+        scrubStackFrame();
+
+        // Deplete emergency reserve cleanly & raise stalledMutators so
+        // Finish-Group-g enters the early-reclaim + emergency-refill path.
+        uint32_t oldReserve = atomic_exchange_explicit(
+            &helixHeap.emergencyRegionId, UINT32_MAX, memory_order_acq_rel);
+        assert(oldReserve != UINT32_MAX);
+        atomic_store_explicit(&helixHeap.emergencyClaimed, true,
+                              memory_order_release);
+        HelixHeap_FreeRegion(&helixHeap, oldReserve);
+        atomic_fetch_add_explicit(&helixHeap.stalledMutators, 1ULL,
+                                  memory_order_acq_rel);
+
+        uint64_t reclaimBatchesBefore = atomic_load_explicit(
+            &helixHeap.reclaimStreamBatches, memory_order_acquire);
+        atomic_store_explicit(
+            &helixHeap.taskSkewReports[HELIX_TASK_OLD_MERGE_CARDS]
+                 .lastWorkTotal,
+            0ULL, memory_order_release);
+
+        bool prevVerify = atomic_load_explicit(&helixHeap.verifyEnabled,
+                                               memory_order_acquire);
+        HelixVerify_SetEnabled(&helixHeap, true);
+        bool ranOld = HelixCollector_CollectOld(&helixHeap, true);
+        assert(ranOld);
+
+        // Non-vacuity: confirm Phase 4 actually evacuated & merged cards and
+        // reclaimed Old source regions across Finish-Group-g.
+        assert(atomic_load_explicit(&helixHeap.reclaimStreamBatches,
+                                    memory_order_acquire) >
+               reclaimBatchesBefore);
+        assert(atomic_load_explicit(
+                   &helixHeap.taskSkewReports[HELIX_TASK_OLD_MERGE_CARDS]
+                        .lastWorkTotal,
+                   memory_order_acquire) > 0ULL);
+
+        atomic_fetch_sub_explicit(&helixHeap.stalledMutators, 1ULL,
+                                  memory_order_acq_rel);
+        assert(atomic_load_explicit(&helixHeap.stalledMutators,
+                                    memory_order_acquire) == 0ULL);
+        assert(atomic_load_explicit(&helixHeap.emergencyRegionId,
+                                    memory_order_acquire) != UINT32_MAX);
+        assert(!atomic_load_explicit(&helixHeap.emergencyClaimed,
+                                     memory_order_acquire));
+        assert(helixHeap.reclaimingDeferredCount == 0U);
+
+        test97VerifyMultiGroupGraph();
+        scrubStackFrame();
+        HelixCollector_CollectYoung(&helixHeap, true);
+        test97VerifyMultiGroupGraph();
+
+        const char *verifyErr = NULL;
+        HelixSynchronizer_AcquireBlocking(true);
+        bool verifyOk = HelixVerify_CheckSTWEx(
+            &helixHeap, HELIX_VERIFY_FINISH_GROUP, HELIX_CSET_OLD,
+            HELIX_CYCLE_PIN_OLD_GROUP, false, &verifyErr);
+        HelixSynchronizer_Release(true);
+        if (!verifyOk) {
+            fprintf(stderr, "FAIL [Test 97.3]: HelixVerify failed: %s\n",
+                    verifyErr != NULL ? verifyErr : "(null)");
+            abort();
+        }
+        HelixVerify_SetEnabled(&helixHeap, prevVerify);
+
+        atomic_store_explicit(&test97Roots[0], 0U, memory_order_release);
+        atomic_store_explicit(&test97Roots[1], 0U, memory_order_release);
+        scalanative_GC_remove_roots(&test97Roots[0], &test97Roots[3]);
+        quiesceBgGcEnd();
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    }
+
+    printf("  [Test 97] PASS (Finish-Group-g early prefix reclaim formula, "
+           "zero ghost cards, concurrent OLD_MERGE_CARDS TSan safety, and "
+           "multi-group emergency refill OK)\n");
+}
