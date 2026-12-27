@@ -190,6 +190,8 @@ HelixChunkDequePool *HelixChunkDequePool_Create(void) {
                 sizeof(HelixChunkDequePool));
         _Exit(1);
     }
+    HelixFootprint_Add(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                       sizeof(HelixChunkDequePool));
     atomic_init(&pool->activeMask, 0ULL);
     for (uint32_t d = 0U; d < HELIX_NUMA_MAX_DOMAINS; d++) {
         atomic_init(&pool->domainMasks[d], 0ULL);
@@ -214,6 +216,8 @@ void HelixChunkDequePool_Destroy(HelixChunkDequePool *pool) {
 #else
     free(pool);
 #endif
+    HelixFootprint_Sub(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                       sizeof(HelixChunkDequePool));
 }
 
 static void helixSpanRingPoolInit(HelixSpanRingPool *pool) {
@@ -244,13 +248,15 @@ static void helixSpanRingPoolReleaseOverflowChunks(HelixSpanRingPool *pool) {
     HelixSpanOverflowChunk *c = pool->overflowHead;
     while (c != NULL) {
         HelixSpanOverflowChunk *next = c->next;
-        free(c);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, c,
+                            sizeof(HelixSpanOverflowChunk));
         c = next;
     }
     c = pool->overflowFreeList;
     while (c != NULL) {
         HelixSpanOverflowChunk *next = c->next;
-        free(c);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, c,
+                            sizeof(HelixSpanOverflowChunk));
         c = next;
     }
     pool->overflowHead = NULL;
@@ -280,6 +286,8 @@ HelixSpanRingPool *HelixSpanRingPool_Create(void) {
                 sizeof(HelixSpanRingPool));
         _Exit(1);
     }
+    HelixFootprint_Add(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                       sizeof(HelixSpanRingPool));
     helixSpanRingPoolInit(pool);
     return pool;
 }
@@ -294,13 +302,16 @@ void HelixSpanRingPool_Destroy(HelixSpanRingPool *pool) {
 #else
     free(pool);
 #endif
+    HelixFootprint_Sub(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                       sizeof(HelixSpanRingPool));
 }
 
 // Caller must hold `heap->metadataLock` (or be inside single-threaded
 // `HelixHeap_Init` before `heap->initialized = true`).
 static void *helixReserveBackingOrExit(HelixHeap *heap, size_t size,
                                        size_t alignment, const char *what,
-                                       bool thpEnabled, HelixBackingKind kind) {
+                                       bool thpEnabled, HelixBackingKind kind,
+                                       HelixBackingCategory category) {
     const HelixBackingStore *store = heap->backingStore;
     if (store == NULL || store->reserve == NULL) {
         GC_LOG_ERROR("Helix GC: missing backing store while reserving %s",
@@ -337,12 +348,19 @@ static void *helixReserveBackingOrExit(HelixHeap *heap, size_t size,
     rec->size = size;
     rec->rawHandle = rawHandle;
     rec->rawSize = rawSize;
+    rec->tag = what;
+    rec->category = category;
+    if ((unsigned)category < (unsigned)HELIX_BACKING_CAT_COUNT) {
+        atomic_fetch_add_explicit(&heap->backingCategoryBytes[category],
+                                  (uint64_t)size, memory_order_release);
+    }
     return mem;
 }
 
 static void *reserveMetadataOrExit(HelixHeap *heap, size_t size,
                                    const char *what, bool allowThp,
-                                   HelixBackingKind kind) {
+                                   HelixBackingKind kind,
+                                   HelixBackingCategory category) {
     const HelixBackingStore *store = heap->backingStore;
     size_t align = HELIX_CACHE_LINE_SIZE;
     bool useThp = false;
@@ -355,7 +373,8 @@ static void *reserveMetadataOrExit(HelixHeap *heap, size_t size,
 #endif
         useThp = allowThp && heap->thpEnabled;
     }
-    return helixReserveBackingOrExit(heap, size, align, what, useThp, kind);
+    return helixReserveBackingOrExit(heap, size, align, what, useThp, kind,
+                                     category);
 }
 
 #if defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
@@ -548,7 +567,7 @@ void HelixHeap_EnsureYoungMetadata(HelixHeap *heap) {
                               memory_order_relaxed)) {
         heap->cardSnapshot = (uint8_t *)reserveMetadataOrExit(
             heap, heap->cardCount, "helix-card-snapshot", true,
-            HELIX_BACKING_CORE_META);
+            HELIX_BACKING_CORE_META, HELIX_BACKING_CAT_CARD_TABLES);
         heap->youngWorkDeque = helixShouldAllocParallelDeques(heap)
                                    ? HelixChunkDequePool_Create()
                                    : NULL;
@@ -567,43 +586,46 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
     mutex_lock(&heap->metadataLock);
     if (!atomic_load_explicit(&heap->oldMetadataReady, memory_order_relaxed)) {
         size_t objBitmapBytes = HelixBitmap_RequiredBytes(heap->granuleCount);
-        void *liveBmMem =
-            reserveMetadataOrExit(heap, objBitmapBytes, "helix-live-bitmap",
-                                  true, HELIX_BACKING_CONC_META);
+        void *liveBmMem = reserveMetadataOrExit(
+            heap, objBitmapBytes, "helix-live-bitmap", true,
+            HELIX_BACKING_CONC_META, HELIX_BACKING_CAT_MARK_ALLOC_BITMAPS);
         HelixBitmap_Init(&heap->liveBitmap, liveBmMem, heap->granuleCount);
 
-        void *scannedBmMem =
-            reserveMetadataOrExit(heap, objBitmapBytes, "helix-scanned-bitmap",
-                                  true, HELIX_BACKING_CONC_META);
+        void *scannedBmMem = reserveMetadataOrExit(
+            heap, objBitmapBytes, "helix-scanned-bitmap", true,
+            HELIX_BACKING_CONC_META, HELIX_BACKING_CAT_MARK_ALLOC_BITMAPS);
         HelixBitmap_Init(&heap->scannedBitmap, scannedBmMem,
                          heap->granuleCount);
 
         heap->spanQueueState = (_Atomic(uint16_t) *)reserveMetadataOrExit(
             heap, heap->spanCount * sizeof(_Atomic(uint16_t)),
-            "helix-span-queue", true, HELIX_BACKING_CONC_META);
+            "helix-span-queue", true, HELIX_BACKING_CONC_META,
+            HELIX_BACKING_CAT_OTHER_METADATA);
 
         heap->oldDeltaCards = (uint8_t *)reserveMetadataOrExit(
             heap, heap->cardCount, "helix-old-delta-cards", true,
-            HELIX_BACKING_CONC_META);
+            HELIX_BACKING_CONC_META, HELIX_BACKING_CAT_CARD_TABLES);
         heap->oldGroupDeltaSnap = (uint8_t *)reserveMetadataOrExit(
             heap, heap->cardCount, "helix-old-delta-snap", true,
-            HELIX_BACKING_CONC_META);
+            HELIX_BACKING_CONC_META, HELIX_BACKING_CAT_CARD_TABLES);
         heap->oldGroupDrainCards = (uint8_t *)reserveMetadataOrExit(
             heap, heap->cardCount, "helix-old-drain-cards", true,
-            HELIX_BACKING_CONC_META);
+            HELIX_BACKING_CONC_META, HELIX_BACKING_CAT_CARD_TABLES);
         heap->oldGroupCardSnapshot = (uint8_t *)reserveMetadataOrExit(
             heap, heap->cardCount, "helix-old-card-snapshot", true,
-            HELIX_BACKING_CONC_META);
+            HELIX_BACKING_CONC_META, HELIX_BACKING_CAT_CARD_TABLES);
         _Static_assert(((size_t)1U << HELIX_MAX_REGION_SHIFT) <= UINT32_MAX,
                        "oldPhase4YoungLimitOff uint32_t must hold regionSize");
         heap->oldPhase4YoungLimitOff =
             (_Atomic(uint32_t) *)reserveMetadataOrExit(
                 heap, (size_t)heap->maxRegions * sizeof(_Atomic(uint32_t)),
-                "helix-old-p4-young-limit", false, HELIX_BACKING_CONC_META);
+                "helix-old-p4-young-limit", false, HELIX_BACKING_CONC_META,
+                HELIX_BACKING_CAT_OTHER_METADATA);
 
         size_t crdtBytes = HelixCRDT_RequiredBytes(heap->cardCount);
-        void *crdtMem = reserveMetadataOrExit(heap, crdtBytes, "helix-crdt",
-                                              true, HELIX_BACKING_CONC_META);
+        void *crdtMem = reserveMetadataOrExit(
+            heap, crdtBytes, "helix-crdt", true, HELIX_BACKING_CONC_META,
+            HELIX_BACKING_CAT_REMEMBERED_SETS);
         HelixCRDT_Init(&heap->crdt, crdtMem, heap->cardCount);
         if (helixShouldAllocParallelDeques(heap)) {
             heap->oldMarkDeque = HelixChunkDequePool_Create();
@@ -613,7 +635,7 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
             heap->oldMarkDeque = NULL;
             heap->oldSpanRing = (HelixSpanRingPool *)reserveMetadataOrExit(
                 heap, sizeof(HelixSpanRingPool), "helix-old-span-ring", false,
-                HELIX_BACKING_CONC_META);
+                HELIX_BACKING_CONC_META, HELIX_BACKING_CAT_OTHER_METADATA);
 #if defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
             commitMetadataRange(heap, heap->oldSpanRing, 0U,
                                 sizeof(HelixSpanRingPool), "old span ring");
@@ -648,7 +670,8 @@ bool HelixHeap_EnsureGroupRSet(HelixHeap *heap, uint32_t groupIdx) {
     if (heap->groupRSets[groupIdx].words == NULL) {
         size_t rsetBytes = HelixBitmap_RequiredBytes(heap->cardCount);
         void *rsetMem = reserveMetadataOrExit(
-            heap, rsetBytes, "helix-group-rset", true, HELIX_BACKING_CONC_META);
+            heap, rsetBytes, "helix-group-rset", true, HELIX_BACKING_CONC_META,
+            HELIX_BACKING_CAT_REMEMBERED_SETS);
         HelixBitmap_Init(&heap->groupRSets[groupIdx], rsetMem, heap->cardCount);
 #if defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
         commitCardBitmapRegionRange(heap, &heap->groupRSets[groupIdx], 0U,
@@ -822,6 +845,7 @@ static inline uint32_t freeBitmapPopLowestLocked(HelixHeap *heap,
                 uint64_t mask = 1ULL << bitIdx;
                 heap->freeMuzzyBitmap[w] &= ~mask;
                 heap->freeColdBitmap[w] &= ~mask;
+                helixFreeCountAdjustMuzzyLocked(heap, -1);
                 return id;
             }
         }
@@ -833,6 +857,7 @@ static inline uint32_t freeBitmapPopLowestLocked(HelixHeap *heap,
             uint32_t id = (w << 6) + (uint32_t)__builtin_ctzll(bits);
             if (LIKELY(id < committed)) {
                 heap->freeColdBitmap[w] = bits & (bits - 1ULL);
+                helixFreeCountAdjustCleanLocked(heap, -1);
                 return id;
             }
         }
@@ -1385,9 +1410,15 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
         (heap->thpCoalesceEnabled && regionSize < HELIX_THP_PAGE_SIZE)
             ? HELIX_THP_PAGE_SIZE
             : regionSize;
+    atomic_init(&heap->freeMuzzyRegionCount, 0U);
+    atomic_init(&heap->freeCleanRegionCount, 0U);
+    for (uint32_t c = 0U; c < (uint32_t)HELIX_BACKING_CAT_COUNT; c++) {
+        atomic_init(&heap->backingCategoryBytes[c], 0ULL);
+    }
+
     heap->heapBase = (uintptr_t)helixReserveBackingOrExit(
         heap, maxHeapSize, heapAlign, "helix-heap", heap->thpEnabled,
-        HELIX_BACKING_HEAP);
+        HELIX_BACKING_HEAP, HELIX_BACKING_CAT_HEAP_DATA);
     if (store->commit != NULL &&
         !store->commit(store->ctx, (void *)heap->heapBase, minHeapSize)) {
         GC_LOG_ERROR("Helix GC: failed to commit initial heap");
@@ -1404,19 +1435,21 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     // lazy Mark/CRDT/Card tables) opt into 2 MiB THP when >= 2 MiB.
     heap->regions = (HelixRegion *)reserveMetadataOrExit(
         heap, (size_t)maxRegions * sizeof(HelixRegion), "helix-regions", false,
-        HELIX_BACKING_CORE_META);
+        HELIX_BACKING_CORE_META, HELIX_BACKING_CAT_REGION_TABLE);
     heap->csetTable = (uint8_t *)reserveMetadataOrExit(
-        heap, maxRegions, "helix-cset", false, HELIX_BACKING_CORE_META);
+        heap, maxRegions, "helix-cset", false, HELIX_BACKING_CORE_META,
+        HELIX_BACKING_CAT_REGION_TABLE);
     heap->cardTable = (uint8_t *)reserveMetadataOrExit(
-        heap, cardCount, "helix-card-table", true, HELIX_BACKING_CORE_META);
+        heap, cardCount, "helix-card-table", true, HELIX_BACKING_CORE_META,
+        HELIX_BACKING_CAT_CARD_TABLES);
 
     size_t objBitmapBytes = HelixBitmap_RequiredBytes(granuleCount);
-    void *allocBmMem =
-        reserveMetadataOrExit(heap, objBitmapBytes, "helix-alloc-bitmap", true,
-                              HELIX_BACKING_CORE_META);
-    void *pinBmMem =
-        reserveMetadataOrExit(heap, objBitmapBytes, "helix-pin-bitmap", false,
-                              HELIX_BACKING_CORE_META);
+    void *allocBmMem = reserveMetadataOrExit(
+        heap, objBitmapBytes, "helix-alloc-bitmap", true,
+        HELIX_BACKING_CORE_META, HELIX_BACKING_CAT_MARK_ALLOC_BITMAPS);
+    void *pinBmMem = reserveMetadataOrExit(
+        heap, objBitmapBytes, "helix-pin-bitmap", false,
+        HELIX_BACKING_CORE_META, HELIX_BACKING_CAT_MARK_ALLOC_BITMAPS);
     HelixBitmap_Init(&heap->allocBitmap, allocBmMem, granuleCount);
     HelixBitmap_Init(&heap->pinBitmap, pinBmMem, granuleCount);
 
@@ -1469,16 +1502,21 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     HelixCompressedRefs_InitStaticSpan(heap);
 
     heap->freeBitmapWords = (maxRegions + 63U) >> 6;
-    heap->freeHotBitmap =
-        (uint64_t *)calloc(heap->freeBitmapWords, sizeof(uint64_t));
-    heap->freeMuzzyBitmap =
-        (uint64_t *)calloc(heap->freeBitmapWords, sizeof(uint64_t));
-    heap->freeColdBitmap =
-        (uint64_t *)calloc(heap->freeBitmapWords, sizeof(uint64_t));
-    heap->scannableRegionBitmap = (_Atomic(uint64_t) *)calloc(
-        heap->freeBitmapWords, sizeof(_Atomic(uint64_t)));
-    heap->youngRegionBitmap = (_Atomic(uint64_t) *)calloc(
-        heap->freeBitmapWords, sizeof(_Atomic(uint64_t)));
+    heap->freeHotBitmap = (uint64_t *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->freeBitmapWords,
+        sizeof(uint64_t));
+    heap->freeMuzzyBitmap = (uint64_t *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->freeBitmapWords,
+        sizeof(uint64_t));
+    heap->freeColdBitmap = (uint64_t *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->freeBitmapWords,
+        sizeof(uint64_t));
+    heap->scannableRegionBitmap = (_Atomic(uint64_t) *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->freeBitmapWords,
+        sizeof(_Atomic(uint64_t)));
+    heap->youngRegionBitmap = (_Atomic(uint64_t) *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->freeBitmapWords,
+        sizeof(_Atomic(uint64_t)));
     if (heap->freeHotBitmap == NULL || heap->freeMuzzyBitmap == NULL ||
         heap->freeColdBitmap == NULL || heap->scannableRegionBitmap == NULL ||
         heap->youngRegionBitmap == NULL) {
@@ -1676,10 +1714,12 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
                     1000U);
         atomic_init(&heap->taskSkewReports[t].lastWorkerCount, 0U);
     }
-    heap->youngReclaimIds = (uint32_t *)calloc(maxRegions, sizeof(uint32_t));
-    heap->oldReclaimIds = (uint32_t *)calloc(maxRegions, sizeof(uint32_t));
-    heap->reclaimNext =
-        (uint32_t *)malloc((size_t)maxRegions * sizeof(uint32_t));
+    heap->youngReclaimIds = (uint32_t *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, maxRegions, sizeof(uint32_t));
+    heap->oldReclaimIds = (uint32_t *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, maxRegions, sizeof(uint32_t));
+    heap->reclaimNext = (uint32_t *)HelixFootprint_Malloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, (size_t)maxRegions * sizeof(uint32_t));
     if (heap->youngReclaimIds == NULL || heap->oldReclaimIds == NULL ||
         heap->reclaimNext == NULL) {
         GC_LOG_ERROR("Helix GC: failed to allocate reclaim queue buffers");
@@ -1723,6 +1763,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     helix_mutex_unlock(&heap->bgLock);
 
     heap->initialized = true;
+    HelixFootprint_OnHeapInit();
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (UNLIKELY(
             atomic_load_explicit(&heap->stressMode, memory_order_relaxed) ==
@@ -1739,7 +1780,6 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
 void HelixHeap_Shutdown(HelixHeap *heap) {
     if (!heap->initialized)
         return;
-    heap->initialized = false;
 
     helix_mutex_lock(&heap->bgLock);
     atomic_store_explicit(&heap->bgShutdown, true, memory_order_release);
@@ -1778,6 +1818,15 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     for (int i = 0; i < toJoin; i++) {
         helix_thread_join(heap->workerThreads[i]);
     }
+    // Emit the optional exit memory footprint summary once background and
+    // worker threads have quiesced, while all backing mappings and metadata
+    // remain intact, then mark `initialized = false` (happens-after all
+    // thread joins so readers like `HelixMemoryControl_PretouchStep` cannot
+    // race on `heap->initialized`).
+    if (heap == &helixHeap) {
+        HelixFootprint_MaybePrintOnExit();
+    }
+    heap->initialized = false;
     // Close new weak-ref waiter/signaler entry FIRST, wake any parked
     // `@blocking` ReferenceRegistry waiter, and only destroy the condvar/mutex
     // once all in-flight users have exited `weakRefWakeLock`.
@@ -1851,26 +1900,43 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     HelixRootNode *rootNode = heap->customRoots.head;
     while (rootNode != NULL) {
         HelixRootNode *next = rootNode->next;
-        free(rootNode);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, rootNode,
+                            sizeof(HelixRootNode));
         rootNode = next;
     }
     heap->customRoots.head = NULL;
     HelixStableRef_Shutdown(&heap->stableRefs);
-    free(heap->freeHotBitmap);
-    free(heap->freeMuzzyBitmap);
-    free(heap->freeColdBitmap);
-    free(heap->scannableRegionBitmap);
-    free(heap->youngRegionBitmap);
+    size_t freeBmBytes = (size_t)heap->freeBitmapWords * sizeof(uint64_t);
+    size_t atomicBmBytes =
+        (size_t)heap->freeBitmapWords * sizeof(_Atomic(uint64_t));
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->freeHotBitmap,
+                        freeBmBytes);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->freeMuzzyBitmap,
+                        freeBmBytes);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->freeColdBitmap,
+                        freeBmBytes);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                        heap->scannableRegionBitmap, atomicBmBytes);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                        heap->youngRegionBitmap, atomicBmBytes);
     heap->freeHotBitmap = NULL;
     heap->freeMuzzyBitmap = NULL;
     heap->freeColdBitmap = NULL;
     heap->scannableRegionBitmap = NULL;
     heap->youngRegionBitmap = NULL;
-    free(heap->decayWheel.nodes);
+    atomic_store_explicit(&heap->freeMuzzyRegionCount, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->freeCleanRegionCount, 0U,
+                          memory_order_relaxed);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->decayWheel.nodes,
+                        (size_t)heap->decayWheel.capacity *
+                            sizeof(HelixDecayNode));
     HelixDecayWheel_Init(&heap->decayWheel, NULL, 0U, 0ULL);
     atomic_store_explicit(&heap->pacerCoalescedWakeups, 0ULL,
                           memory_order_relaxed);
-    free(heap->specialObjectHash);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                        heap->specialObjectHash,
+                        heap->specialObjectHashCap * sizeof(uint32_t));
     heap->specialObjectHash = NULL;
     heap->specialObjectHashCap = 0U;
     heap->specialObjectHashTombstones = 0U;
@@ -1881,7 +1947,8 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
             &heap->specialPendingHead, NULL, memory_order_relaxed);
         while (pending != NULL) {
             HelixSpecialChunk *next = pending->next;
-            free(pending);
+            HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, pending,
+                                sizeof(HelixSpecialChunk));
             pending = next;
         }
         atomic_store_explicit(&heap->specialDrainStatus,
@@ -1891,7 +1958,9 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
         HelixMutatorThreads_LockRead();
         HelixMutatorThreads_ForEach(t) {
             if (t->specialSpareChunk != NULL) {
-                free(t->specialSpareChunk);
+                HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                                    t->specialSpareChunk,
+                                    sizeof(HelixSpecialChunk));
                 t->specialSpareChunk = NULL;
             }
             atomic_store_explicit(&t->satbHasPending, 0U, memory_order_relaxed);
@@ -1900,11 +1969,15 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
         HelixMutatorThreads_UnlockRead();
     }
     helix_mutex_destroy(&heap->specialObjectsLock);
-    free(heap->recycledGaps);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->recycledGaps,
+                        (size_t)heap->recycledGapCapacity *
+                            sizeof(struct HelixRecycledGap));
     heap->recycledGaps = NULL;
     heap->recycledGapCount = 0U;
     heap->recycledGapCapacity = 0U;
-    free(heap->checkmarkInitRoots);
+    HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS,
+                        heap->checkmarkInitRoots,
+                        heap->checkmarkInitRootCap * sizeof(uintptr_t));
     heap->checkmarkInitRoots = NULL;
     heap->checkmarkInitRootCount = 0U;
     heap->checkmarkInitRootCap = 0U;
@@ -1917,9 +1990,13 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
                                 memory_order_acquire) == 0U);
     assert(atomic_load_explicit(&heap->reclaimDrainsInFlight,
                                 memory_order_acquire) == 0U);
-    free(heap->youngReclaimIds);
-    free(heap->oldReclaimIds);
-    free(heap->reclaimNext);
+    size_t reclaimBytes = (size_t)heap->maxRegions * sizeof(uint32_t);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->youngReclaimIds,
+                        reclaimBytes);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->oldReclaimIds,
+                        reclaimBytes);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->reclaimNext,
+                        reclaimBytes);
     heap->youngReclaimIds = NULL;
     heap->oldReclaimIds = NULL;
     heap->reclaimNext = NULL;
@@ -1948,11 +2025,13 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
                           memory_order_relaxed);
     atomic_store_explicit(&heap->oomHprofDumpTaken, false,
                           memory_order_relaxed);
-    free(heap->specialObjects);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->specialObjects,
+                        heap->specialObjectCap * sizeof(HelixSpecialEntry));
     heap->specialObjects = NULL;
     heap->specialObjectCount = 0U;
     heap->specialObjectCap = 0U;
-    free(heap->weakSlotRegions);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->weakSlotRegions,
+                        heap->weakSlotRegionCap * sizeof(HelixWeakSlotRegion));
     heap->weakSlotRegions = NULL;
     heap->weakSlotRegionCount = 0U;
     heap->weakSlotRegionCap = 0U;
@@ -1988,7 +2067,13 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
             rec->size = 0U;
             rec->rawHandle = NULL;
             rec->rawSize = 0U;
+            rec->tag = NULL;
+            rec->category = HELIX_BACKING_CAT_HEAP_DATA;
         }
+    }
+    for (uint32_t c = 0U; c < (uint32_t)HELIX_BACKING_CAT_COUNT; c++) {
+        atomic_store_explicit(&heap->backingCategoryBytes[c], 0ULL,
+                              memory_order_release);
     }
     heap->backingMappingCount = 0U;
     heap->backingStore = NULL;
@@ -2014,6 +2099,66 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     if (heap == &helixHeap) {
         memset(&scalanative_GC_helix_state, 0,
                sizeof(scalanative_GC_helix_state));
+    }
+    // Cross-platform deterministic leak guard: once all Helix heaps have shut
+    // down, every heap-owned internal buffer and diagnostic buffer must be
+    // released back to 0 bytes.
+    uint32_t remainingHeaps = HelixFootprint_OnHeapShutdown();
+    if (remainingHeaps == 0U) {
+        assert(HelixFootprint_BucketCurrentBytes(
+                   HELIX_FOOTPRINT_RUNTIME_BUFFERS) == 0ULL &&
+               "HelixHeap_Shutdown leaked runtime buffer bytes");
+        assert(HelixFootprint_BucketCurrentBytes(
+                   HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS) == 0ULL &&
+               "HelixHeap_Shutdown leaked diagnostic buffer bytes");
+    }
+}
+
+HELIX_INTERNAL void
+HelixHeap_ReadGlobalFootprintCore(HelixHeapFootprintCore *outCore) {
+    memset(outCore, 0, sizeof(*outCore));
+    HelixHeap *heap = &helixHeap;
+    if (!heap->initialized) {
+        return;
+    }
+    outCore->initialized = true;
+    uint64_t regionBytes = (uint64_t)heap->regionSize;
+    uint64_t reserved = (uint64_t)heap->maxHeapSize;
+    uint64_t freeRegions = (uint64_t)atomic_load_explicit(
+        &heap->freeRegionCount, memory_order_acquire);
+    uint64_t muzzyRegions = (uint64_t)atomic_load_explicit(
+        &heap->freeMuzzyRegionCount, memory_order_acquire);
+    uint64_t cleanRegions = (uint64_t)atomic_load_explicit(
+        &heap->freeCleanRegionCount, memory_order_acquire);
+    uint64_t committed = (uint64_t)atomic_load_explicit(
+        &heap->heapCommittedBytes, memory_order_acquire);
+    if (committed > reserved) {
+        reserved = committed;
+    }
+    uint64_t freeBytes = freeRegions * regionBytes;
+    if (freeBytes > committed) {
+        freeBytes = committed;
+    }
+    uint64_t muzzyBytes = muzzyRegions * regionBytes;
+    if (muzzyBytes > freeBytes) {
+        muzzyBytes = freeBytes;
+    }
+    uint64_t cleanBytes = cleanRegions * regionBytes;
+    if (cleanBytes > (freeBytes - muzzyBytes)) {
+        cleanBytes = freeBytes - muzzyBytes;
+    }
+    uint64_t dirtyBytes = freeBytes - muzzyBytes - cleanBytes;
+    uint64_t usedBytes = committed - freeBytes;
+
+    outCore->heapReservedBytes = reserved;
+    outCore->heapCommittedBytes = committed;
+    outCore->heapUsedBytes = usedBytes;
+    outCore->heapFreeDirtyBytes = dirtyBytes;
+    outCore->heapFreeMuzzyBytes = muzzyBytes;
+    outCore->heapFreeCleanBytes = cleanBytes;
+    for (uint32_t c = 0U; c < (uint32_t)HELIX_BACKING_CAT_COUNT; c++) {
+        outCore->metaBytes[c] = atomic_load_explicit(
+            &heap->backingCategoryBytes[c], memory_order_acquire);
     }
 }
 
@@ -2473,6 +2618,92 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_release);
     atomic_store_explicit(&heap->humongousRegionCount, exactHum,
                           memory_order_release);
+    if (heap->freeMuzzyBitmap != NULL && heap->freeColdBitmap != NULL) {
+        uint32_t exactMuzzy = 0U;
+        uint32_t exactClean = 0U;
+        uint32_t wordLimit = (committed + 63U) >> 6;
+        for (uint32_t w = 0U; w < wordLimit; w++) {
+            uint64_t m = heap->freeMuzzyBitmap[w];
+            uint64_t c = heap->freeColdBitmap[w];
+            exactMuzzy += (uint32_t)HelixSwar_Popcount64(m);
+            exactClean += (uint32_t)HelixSwar_Popcount64(c & ~m);
+        }
+        atomic_store_explicit(&heap->freeMuzzyRegionCount, exactMuzzy,
+                              memory_order_release);
+        atomic_store_explicit(&heap->freeCleanRegionCount, exactClean,
+                              memory_order_release);
+    }
+    if (heap == &helixHeap) {
+        uint64_t liveRt = 0ULL;
+        size_t freeBmB = (size_t)heap->freeBitmapWords * sizeof(uint64_t);
+        size_t atomicBmB =
+            (size_t)heap->freeBitmapWords * sizeof(_Atomic(uint64_t));
+        if (heap->freeHotBitmap != NULL)
+            liveRt += (uint64_t)freeBmB;
+        if (heap->freeMuzzyBitmap != NULL)
+            liveRt += (uint64_t)freeBmB;
+        if (heap->freeColdBitmap != NULL)
+            liveRt += (uint64_t)freeBmB;
+        if (heap->scannableRegionBitmap != NULL)
+            liveRt += (uint64_t)atomicBmB;
+        if (heap->youngRegionBitmap != NULL)
+            liveRt += (uint64_t)atomicBmB;
+        size_t reclaimB = (size_t)heap->maxRegions * sizeof(uint32_t);
+        if (heap->youngReclaimIds != NULL)
+            liveRt += (uint64_t)reclaimB;
+        if (heap->oldReclaimIds != NULL)
+            liveRt += (uint64_t)reclaimB;
+        if (heap->reclaimNext != NULL)
+            liveRt += (uint64_t)reclaimB;
+        if (heap->decayWheel.nodes != NULL)
+            liveRt += (uint64_t)((size_t)heap->decayWheel.capacity *
+                                 sizeof(HelixDecayNode));
+        if (heap->youngWorkDeque != NULL)
+            liveRt += (uint64_t)sizeof(HelixChunkDequePool);
+        if (heap->oldMarkDeque != NULL)
+            liveRt += (uint64_t)sizeof(HelixChunkDequePool);
+        if (heap->oldSpanRing != NULL && !heap->oldSpanRingFromBacking)
+            liveRt += (uint64_t)sizeof(HelixSpanRingPool);
+        for (uint32_t g = 0U; g < HELIX_MAX_GROUPS; g++) {
+            if (heap->groupPlan.groups[g].regionIds != NULL) {
+                liveRt +=
+                    (uint64_t)((size_t)heap->groupPlan.groups[g].capacity *
+                               sizeof(uint32_t));
+            }
+        }
+        for (HelixRootNode *rn = heap->customRoots.head; rn != NULL;
+             rn = rn->next) {
+            liveRt += (uint64_t)sizeof(HelixRootNode);
+        }
+        for (HelixStableRefBlock *sb = atomic_load_explicit(
+                 &heap->stableRefs.head, memory_order_relaxed);
+             sb != NULL;
+             sb = atomic_load_explicit(&sb->next, memory_order_relaxed)) {
+            liveRt += (uint64_t)(sizeof(HelixStableRefBlock) +
+                                 HELIX_STABLE_REF_BLOCK_ALIGN);
+        }
+        if (heap->specialObjects != NULL)
+            liveRt +=
+                (uint64_t)(heap->specialObjectCap * sizeof(HelixSpecialEntry));
+        if (heap->specialObjectHash != NULL)
+            liveRt += (uint64_t)(heap->specialObjectHashCap * sizeof(uint32_t));
+        for (HelixSpecialChunk *sc = atomic_load_explicit(
+                 &heap->specialPendingHead, memory_order_relaxed);
+             sc != NULL; sc = sc->next) {
+            liveRt += (uint64_t)sizeof(HelixSpecialChunk);
+        }
+        if (heap->weakSlotRegions != NULL)
+            liveRt += (uint64_t)(heap->weakSlotRegionCap *
+                                 sizeof(HelixWeakSlotRegion));
+        if (heap->recycledGaps != NULL)
+            liveRt += (uint64_t)((size_t)heap->recycledGapCapacity *
+                                 sizeof(struct HelixRecycledGap));
+        liveRt += HelixCompressedRefs_SurvivingRadixBytes(heap);
+        // All diagnostic buffers (`HelixTrace` Perfetto ring,
+        // `HelixAllocProfile` table, `checkmarkInitRoots`, `stressUniqueTable`)
+        // were abandoned above without freeing.
+        HelixFootprint_AfterForkChild(liveRt, 0ULL);
+    }
     heap->reclaimingDeferredCount = 0U;
     heap->reclaimingTransientCount = 0U;
     heap->reclaimYoungHead = HELIX_RECLAIM_LIST_END;
@@ -5278,17 +5509,22 @@ static void helixRebuildSpecialHashForMinCapLocked(HelixHeap *heap,
         heap->specialObjectHashCap < targetCap ||
         (minEntries == 0U && heap->specialObjectHashCap > 1024U &&
          targetCap * 4U <= heap->specialObjectHashCap)) {
-        uint32_t *newTbl = (uint32_t *)calloc(targetCap, sizeof(uint32_t));
+        uint32_t *newTbl = (uint32_t *)HelixFootprint_Calloc(
+            HELIX_FOOTPRINT_RUNTIME_BUFFERS, targetCap, sizeof(uint32_t));
         if (newTbl == NULL) {
             // OOM fallback: disable hash index gracefully (linear fallback).
-            free(heap->specialObjectHash);
+            HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                                heap->specialObjectHash,
+                                heap->specialObjectHashCap * sizeof(uint32_t));
             heap->specialObjectHash = NULL;
             heap->specialObjectHashCap = 0U;
             heap->specialObjectHashTombstones = 0U;
             heap->specialObjectHashSynced = SIZE_MAX;
             return;
         }
-        free(heap->specialObjectHash);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                            heap->specialObjectHash,
+                            heap->specialObjectHashCap * sizeof(uint32_t));
         heap->specialObjectHash = newTbl;
         heap->specialObjectHashCap = targetCap;
     } else {
@@ -5436,9 +5672,12 @@ helixRegisterSpecialObjectUniqueLocked(HelixHeap *heap, Object *obj) {
                     size_t newCap = heap->specialObjectCap == 0
                                         ? 32
                                         : heap->specialObjectCap * 2;
-                    HelixSpecialEntry *items = (HelixSpecialEntry *)realloc(
-                        heap->specialObjects,
-                        newCap * sizeof(HelixSpecialEntry));
+                    HelixSpecialEntry *items =
+                        (HelixSpecialEntry *)HelixFootprint_Realloc(
+                            HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                            heap->specialObjects,
+                            heap->specialObjectCap * sizeof(HelixSpecialEntry),
+                            newCap * sizeof(HelixSpecialEntry));
                     if (items == NULL) {
                         GC_LOG_ERROR(
                             "Helix GC: OOM growing specialObjects to %zu "
@@ -5499,8 +5738,10 @@ helixRegisterSpecialObjectUniqueLocked(HelixHeap *heap, Object *obj) {
     if (heap->specialObjectCount == heap->specialObjectCap) {
         size_t newCap =
             heap->specialObjectCap == 0 ? 32 : heap->specialObjectCap * 2;
-        HelixSpecialEntry *items = (HelixSpecialEntry *)realloc(
-            heap->specialObjects, newCap * sizeof(HelixSpecialEntry));
+        HelixSpecialEntry *items = (HelixSpecialEntry *)HelixFootprint_Realloc(
+            HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->specialObjects,
+            heap->specialObjectCap * sizeof(HelixSpecialEntry),
+            newCap * sizeof(HelixSpecialEntry));
         if (items == NULL) {
             GC_LOG_ERROR("Helix GC: OOM growing specialObjects to %zu entries",
                          newCap);
@@ -5542,8 +5783,10 @@ static bool helixEnsureSpecialBatchCapLocked(HelixHeap *heap,
         if (newCap > SIZE_MAX / sizeof(HelixSpecialEntry)) {
             return false;
         }
-        HelixSpecialEntry *items = (HelixSpecialEntry *)realloc(
-            heap->specialObjects, newCap * sizeof(HelixSpecialEntry));
+        HelixSpecialEntry *items = (HelixSpecialEntry *)HelixFootprint_Realloc(
+            HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->specialObjects,
+            heap->specialObjectCap * sizeof(HelixSpecialEntry),
+            newCap * sizeof(HelixSpecialEntry));
         if (items == NULL) {
             GC_LOG_ERROR("Helix GC: OOM growing specialObjects to %zu entries",
                          newCap);
@@ -5674,7 +5917,8 @@ static void helixReleaseSpecialChunks(HelixSpecialChunk *list,
             list->next = NULL;
             *outReuse = list;
         } else {
-            free(list);
+            HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, list,
+                                sizeof(HelixSpecialChunk));
         }
         list = next;
     }
@@ -5886,8 +6130,8 @@ HelixHeap_PushSpecialBatchSlow(HelixHeap *heap, HelixSpecialBatchBuf *batch,
         helixSubmitSpecialChunkAsync(heap, c, &batch->chunk);
     }
     if (batch->chunk == NULL) {
-        HelixSpecialChunk *fresh =
-            (HelixSpecialChunk *)malloc(sizeof(HelixSpecialChunk));
+        HelixSpecialChunk *fresh = (HelixSpecialChunk *)HelixFootprint_Malloc(
+            HELIX_FOOTPRINT_RUNTIME_BUFFERS, sizeof(HelixSpecialChunk));
         if (UNLIKELY(fresh == NULL)) {
             if (!HelixHeap_RegisterSpecialObject(heap, obj)) {
                 GC_LOG_ERROR(
@@ -5911,7 +6155,8 @@ void HelixHeap_FlushSpecialBatch(HelixHeap *heap, HelixSpecialBatchBuf *batch) {
     HelixSpecialChunk *c = batch->chunk;
     batch->chunk = NULL;
     if (c->count == 0U) {
-        free(c);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, c,
+                            sizeof(HelixSpecialChunk));
         return;
     }
     helixSubmitSpecialChunkAsync(heap, c, NULL);
@@ -5962,7 +6207,8 @@ HELIX_CALLS_CHECKED void HelixHeap_RegisterSpecialObjectFast(
             if (chunk != NULL) {
                 self->specialSpareChunk = NULL;
             } else {
-                chunk = (HelixSpecialChunk *)malloc(sizeof(HelixSpecialChunk));
+                chunk = (HelixSpecialChunk *)HelixFootprint_Malloc(
+                    HELIX_FOOTPRINT_RUNTIME_BUFFERS, sizeof(HelixSpecialChunk));
             }
             if (LIKELY(chunk != NULL)) {
                 _Static_assert(HELIX_MUTATOR_SPECIAL_BUF_CAP <=
@@ -6057,8 +6303,11 @@ void HelixHeap_ShrinkSpecialObjectsLocked(HelixHeap *heap) {
             targetCap *= 2U;
         }
         if (targetCap < heap->specialObjectCap) {
-            HelixSpecialEntry *shrunk = (HelixSpecialEntry *)realloc(
-                heap->specialObjects, targetCap * sizeof(HelixSpecialEntry));
+            HelixSpecialEntry *shrunk =
+                (HelixSpecialEntry *)HelixFootprint_Realloc(
+                    HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->specialObjects,
+                    heap->specialObjectCap * sizeof(HelixSpecialEntry),
+                    targetCap * sizeof(HelixSpecialEntry));
             if (shrunk != NULL) {
                 heap->specialObjects = shrunk;
                 heap->specialObjectCap = targetCap;
@@ -6072,7 +6321,8 @@ void HelixHeap_ShrinkSpecialObjectsLocked(HelixHeap *heap) {
 // =============================================================================
 bool HelixHeap_AddCustomRootsWithFlags(HelixHeap *heap, void *low, void *high,
                                        uint32_t flags) {
-    HelixRootNode *node = (HelixRootNode *)malloc(sizeof(HelixRootNode));
+    HelixRootNode *node = (HelixRootNode *)HelixFootprint_Malloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, sizeof(HelixRootNode));
     if (node == NULL)
         return false;
     node->low = low;
@@ -6097,7 +6347,8 @@ void HelixHeap_RemoveCustomRoots(HelixHeap *heap, void *low, void *high) {
         if ((uintptr_t)cur->low >= (uintptr_t)low &&
             (uintptr_t)cur->high <= (uintptr_t)high) {
             *link = cur->next;
-            free(cur);
+            HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, cur,
+                                sizeof(HelixRootNode));
         } else {
             link = &cur->next;
         }
@@ -6126,8 +6377,11 @@ bool HelixHeap_RegisterWeakSlots(HelixHeap *heap, void **slots, size_t count) {
     if (heap->weakSlotRegionCount == heap->weakSlotRegionCap) {
         size_t newCap =
             heap->weakSlotRegionCap == 0 ? 4 : heap->weakSlotRegionCap * 2;
-        HelixWeakSlotRegion *items = (HelixWeakSlotRegion *)realloc(
-            heap->weakSlotRegions, newCap * sizeof(HelixWeakSlotRegion));
+        HelixWeakSlotRegion *items =
+            (HelixWeakSlotRegion *)HelixFootprint_Realloc(
+                HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->weakSlotRegions,
+                heap->weakSlotRegionCap * sizeof(HelixWeakSlotRegion),
+                newCap * sizeof(HelixWeakSlotRegion));
         if (items == NULL) {
             unlockWeakSlots(heap);
             return false;
@@ -6155,8 +6409,11 @@ void HelixHeap_UnregisterWeakSlots(HelixHeap *heap, void **slots) {
         size_t newCap = heap->weakSlotRegionCap / 2U;
         if (newCap < 16U)
             newCap = 16U;
-        HelixWeakSlotRegion *shrunk = (HelixWeakSlotRegion *)realloc(
-            heap->weakSlotRegions, newCap * sizeof(HelixWeakSlotRegion));
+        HelixWeakSlotRegion *shrunk =
+            (HelixWeakSlotRegion *)HelixFootprint_Realloc(
+                HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->weakSlotRegions,
+                heap->weakSlotRegionCap * sizeof(HelixWeakSlotRegion),
+                newCap * sizeof(HelixWeakSlotRegion));
         if (shrunk != NULL) {
             heap->weakSlotRegions = shrunk;
             heap->weakSlotRegionCap = newCap;

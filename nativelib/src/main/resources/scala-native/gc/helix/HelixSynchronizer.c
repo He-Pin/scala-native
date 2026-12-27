@@ -331,6 +331,34 @@ static void helixRecordPauseInfoLocked(const HelixStwRecord *rec)
     atomic_store_explicit(&helixPauseRingCount, nextSeq, memory_order_release);
     HelixTrace_RecordHeapCounters(committedBytes - freeBytes, freeBytes,
                                   committedBytes, pinnedRegions);
+    if (UNLIKELY(HelixTrace_IsPerfettoEnabled())) {
+        uint64_t metaTotal = 0ULL;
+        for (uint32_t c = (uint32_t)HELIX_BACKING_CAT_REGION_TABLE;
+             c < (uint32_t)HELIX_BACKING_CAT_COUNT; c++) {
+            metaTotal += atomic_load_explicit(
+                &helixHeap.backingCategoryBytes[c], memory_order_relaxed);
+        }
+        uint64_t rSize = (uint64_t)helixHeap.regionSize;
+        uint64_t muzzyBytes =
+            (uint64_t)atomic_load_explicit(&helixHeap.freeMuzzyRegionCount,
+                                           memory_order_relaxed) *
+            rSize;
+        uint64_t cleanBytes =
+            (uint64_t)atomic_load_explicit(&helixHeap.freeCleanRegionCount,
+                                           memory_order_relaxed) *
+            rSize;
+        if (muzzyBytes > freeBytes) {
+            muzzyBytes = freeBytes;
+        }
+        if (cleanBytes > (freeBytes - muzzyBytes)) {
+            cleanBytes = freeBytes - muzzyBytes;
+        }
+        HelixTrace_RecordNativeMemoryCounters(
+            metaTotal, HelixFootprint_RuntimeCombinedCurrentBytes(),
+            HelixFootprint_BucketCurrentBytes(
+                HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS),
+            muzzyBytes, cleanBytes);
+    }
 }
 
 size_t HelixSynchronizer_GetPauseInfoCount(void) {

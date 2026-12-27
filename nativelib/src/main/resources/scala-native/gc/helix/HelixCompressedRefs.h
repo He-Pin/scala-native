@@ -15,6 +15,7 @@
 void HelixCompressedRefs_InitStaticSpan(HelixHeap *heap);
 void HelixCompressedRefs_Shutdown(HelixHeap *heap);
 void HelixCompressedRefs_AfterForkChild(HelixHeap *heap);
+uint64_t HelixCompressedRefs_SurvivingRadixBytes(const HelixHeap *heap);
 
 // Cold off-heap compressed-reference interning helpers (implemented in
 // HelixCompressedRefs.c; invoked only for pointers outside GC heap & static

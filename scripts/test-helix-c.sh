@@ -168,6 +168,7 @@ done < <(
   find "$ROOT/nativelib/src/test/c/helix" -maxdepth 1 -name '*.c' | sort
   echo "$ROOT/nativelib/src/main/resources/scala-native/staticRoots.c"
   echo "$ROOT/nativelib/src/main/resources/scala-native/staticSections.c"
+  echo "$ROOT/nativelib/src/main/resources/scala-native/nativeMemory.c"
   find "$ROOT/nativelib/src/main/resources/scala-native/gc/helix" \
        "$ROOT/nativelib/src/main/resources/scala-native/gc/shared" \
        -name '*.c' | grep -v 'SafepointPollTrampoline' | sort

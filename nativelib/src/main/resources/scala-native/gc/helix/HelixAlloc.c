@@ -1065,6 +1065,7 @@ static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap) {
 }
 
 __attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap) {
+    HelixFootprint_MaybePrintOnOom();
     HelixHeapDump_MaybeDumpOnOom(heap);
     if (!HelixHeap_BeginEmergencyAllocation(heap)) {
         scalanative_throwOutOfMemoryErrorFallback();
@@ -1223,8 +1224,11 @@ bool HelixHeap_PushRecycledGapSTW(HelixHeap *heap, uint32_t regionId,
         uint32_t newCap = heap->recycledGapCapacity == 0U
                               ? 32U
                               : heap->recycledGapCapacity * 2U;
-        struct HelixRecycledGap *grown = (struct HelixRecycledGap *)realloc(
-            heap->recycledGaps, (size_t)newCap * sizeof(*grown));
+        struct HelixRecycledGap *grown =
+            (struct HelixRecycledGap *)HelixFootprint_Realloc(
+                HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->recycledGaps,
+                (size_t)heap->recycledGapCapacity * sizeof(*grown),
+                (size_t)newCap * sizeof(*grown));
         if (grown == NULL) {
             mutex_unlock(&heap->regionLock);
             return false;

@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "HelixConstants.h"
+#include "HelixFootprint.h"
 #include "HelixForkJoin.h"
 #include "HelixSwar.h"
 #include "shared/ThreadUtil.h"
@@ -193,7 +194,8 @@ helixSpanOverflowAllocChunk(HelixSpanRingPool *pool) {
     }
     mutex_unlock(&pool->overflowLock);
     if (c == NULL) {
-        c = (HelixSpanOverflowChunk *)malloc(sizeof(HelixSpanOverflowChunk));
+        c = (HelixSpanOverflowChunk *)HelixFootprint_Malloc(
+            HELIX_FOOTPRINT_RUNTIME_BUFFERS, sizeof(HelixSpanOverflowChunk));
         if (c == NULL) {
             abort();
         }
@@ -215,7 +217,8 @@ static inline void helixSpanOverflowRecycleChunk(HelixSpanRingPool *pool,
         mutex_unlock(&pool->overflowLock);
     } else {
         mutex_unlock(&pool->overflowLock);
-        free(c);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, c,
+                            sizeof(HelixSpanOverflowChunk));
     }
 }
 
@@ -255,7 +258,8 @@ static inline void helixSpanOverflowPushArray(HelixSpanRingPool *pool,
             pool->overflowFreeChunks--;
         } else {
             mutex_unlock(&pool->overflowLock);
-            c = (HelixSpanOverflowChunk *)malloc(
+            c = (HelixSpanOverflowChunk *)HelixFootprint_Malloc(
+                HELIX_FOOTPRINT_RUNTIME_BUFFERS,
                 sizeof(HelixSpanOverflowChunk));
             if (c == NULL) {
                 abort();
@@ -272,7 +276,8 @@ static inline void helixSpanOverflowPushArray(HelixSpanRingPool *pool,
                     pool->overflowFreeChunks++;
                 } else {
                     mutex_unlock(&pool->overflowLock);
-                    free(c);
+                    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, c,
+                                        sizeof(HelixSpanOverflowChunk));
                     mutex_lock(&pool->overflowLock);
                 }
                 continue;

@@ -86,6 +86,24 @@ size_t scalanative_GC_explain_retention(const void *targetAddr,
                                         size_t outBufSize);
 size_t scalanative_GC_explain_region_retention(uint32_t regionId, char *outBuf,
                                                size_t outBufSize);
+
+// Zero-allocation native memory footprint summary snapshot (24 int64_t slots
+// covering heap physical-page states, mapped metadata categories, internal GC
+// buffer current/peak bytes, zone/libc allocator stats, OS RSS, thread stacks,
+// and residual native bytes) and stack-only report formatter.
+// Contract:
+// - `scalanative_GC_get_native_memory_summary`: when supported and initialized,
+//   writes `min(fieldCount, 24)` slots (`-1` for platform-unavailable metrics)
+//   and returns `true`; returns `false` if `outFields == NULL`,
+//   `fieldCount == 0`, or the collector does not expose footprint accounting.
+// - `scalanative_GC_format_native_memory_summary`: when `outBuf != NULL` and
+//   `outBufLen > 0`, always NUL-terminates `outBuf` and returns bytes written
+//   excluding NUL; when `outBuf == NULL || outBufLen == 0`, returns the total
+//   required length excluding NUL (`0` when unsupported).
+bool scalanative_GC_get_native_memory_summary(int64_t *outFields,
+                                              size_t fieldCount);
+size_t scalanative_GC_format_native_memory_summary(char *outBuf,
+                                                   size_t outBufLen);
 #if defined(SCALANATIVE_GC_IMMIX) || defined(SCALANATIVE_GC_COMMIX) ||         \
     defined(SCALANATIVE_GC_HELIX)
 // `count` pointers at `slots`, outside the heap: the collector does not keep

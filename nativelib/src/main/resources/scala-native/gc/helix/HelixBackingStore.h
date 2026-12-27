@@ -36,6 +36,18 @@ typedef enum HelixBackingKind {
     HELIX_BACKING_CONC_META = 2, // Lazy Old mark/evac metadata (tag 249)
 } HelixBackingKind;
 
+// Fine-grained subsystem category for zero-allocation native memory footprint
+// accounting across OS VM, No-MMU SRAM arena, and MCU realloc backends.
+typedef enum HelixBackingCategory {
+    HELIX_BACKING_CAT_HEAP_DATA = 0,          // Managed object heap regions
+    HELIX_BACKING_CAT_REGION_TABLE = 1,       // Region descriptors & CSet
+    HELIX_BACKING_CAT_CARD_TABLES = 2,        // Card & delta/snapshot tables
+    HELIX_BACKING_CAT_MARK_ALLOC_BITMAPS = 3, // Alloc/pin/live/scanned bitmaps
+    HELIX_BACKING_CAT_REMEMBERED_SETS = 4,    // CRDT & per-group RSets
+    HELIX_BACKING_CAT_OTHER_METADATA = 5,     // Span queue/ring & aux tables
+    HELIX_BACKING_CAT_COUNT = 6,
+} HelixBackingCategory;
+
 typedef struct HelixBackingStore {
     const char *name;
     // True for virtual-memory backends (mmap / VirtualAlloc) where reserving
@@ -60,12 +72,15 @@ typedef struct HelixBackingStore {
 
 // Tracked allocation record stored inside `HelixHeap` so `HelixHeap_Shutdown`
 // unmaps every heap and metadata slice cleanly (critical on 32-bit 2-3 GiB VA
-// spaces and bounded No-MMU SRAM arenas).
+// spaces and bounded No-MMU SRAM arenas). `tag` always points to a static
+// string literal (zero dynamic allocation).
 typedef struct HelixBackingMapping {
     void *alignedAddr;
     size_t size;
     void *rawHandle;
     size_t rawSize;
+    const char *tag;
+    HelixBackingCategory category;
 } HelixBackingMapping;
 
 // 1 heap + 5 core + 1 young + 10 old + 32 groupRSets = 49 max mappings.

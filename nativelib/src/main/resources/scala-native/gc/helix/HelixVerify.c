@@ -143,8 +143,9 @@ void HelixVerify_InitFromEnv(HelixHeap *heap) {
     atomic_init(&heap->stressUniqueOccupied, 0U);
     _Atomic(uint64_t) *uniqueTbl = NULL;
     if (stressMode == HELIX_STRESS_UNIQUE_STACK) {
-        uniqueTbl = (_Atomic(uint64_t) *)calloc(HELIX_STRESS_UNIQUE_CAP,
-                                                sizeof(_Atomic(uint64_t)));
+        uniqueTbl = (_Atomic(uint64_t) *)HelixFootprint_Calloc(
+            HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, HELIX_STRESS_UNIQUE_CAP,
+            sizeof(_Atomic(uint64_t)));
         if (uniqueTbl == NULL) {
             GC_LOG_WARN("Helix GC: OOM allocating unique_stack stress table; "
                         "disabling GC_HELIX_STRESS=unique_stack");
@@ -175,7 +176,8 @@ void HelixVerify_Shutdown(HelixHeap *heap) {
     atomic_store_explicit(&heap->stressUniqueOccupied, 0U,
                           memory_order_relaxed);
     mutex_unlock(&heap->regionLock);
-    free(tbl);
+    HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, tbl,
+                        HELIX_STRESS_UNIQUE_CAP * sizeof(_Atomic(uint64_t)));
 }
 
 void HelixVerify_SetStressMode(HelixHeap *heap, HelixStressMode mode) {
@@ -194,8 +196,9 @@ void HelixVerify_SetStressMode(HelixHeap *heap, HelixStressMode mode) {
         _Atomic(uint64_t) *freshTbl = NULL;
         if (atomic_load_explicit(&heap->stressUniqueTable,
                                  memory_order_acquire) == 0U) {
-            freshTbl = (_Atomic(uint64_t) *)calloc(HELIX_STRESS_UNIQUE_CAP,
-                                                   sizeof(_Atomic(uint64_t)));
+            freshTbl = (_Atomic(uint64_t) *)HelixFootprint_Calloc(
+                HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, HELIX_STRESS_UNIQUE_CAP,
+                sizeof(_Atomic(uint64_t)));
         }
         // Pause active probes while clearing/re-arming so concurrent readers do
         // not double-trigger or drift `stressUniqueOccupied`.
@@ -219,7 +222,9 @@ void HelixVerify_SetStressMode(HelixHeap *heap, HelixStressMode mode) {
                               memory_order_relaxed);
         bool ok = (tbl != NULL);
         mutex_unlock(&heap->regionLock);
-        free(freshTbl);
+        HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, freshTbl,
+                            HELIX_STRESS_UNIQUE_CAP *
+                                sizeof(_Atomic(uint64_t)));
         if (!ok) {
             GC_LOG_WARN("Helix GC: OOM allocating unique_stack stress table");
         }
@@ -560,8 +565,10 @@ static void verifyGraphInit(VerifyGraphCtx *gctx, HelixHeap *heap,
     gctx->inExactRootSection = false;
     gctx->seedSource = "none";
     size_t words = (committedGranules + 63U) >> 6;
-    gctx->visitedWords =
-        words > 0U ? (uint64_t *)calloc(words, sizeof(uint64_t)) : NULL;
+    gctx->visitedWords = words > 0U ? (uint64_t *)HelixFootprint_Calloc(
+                                          HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS,
+                                          words, sizeof(uint64_t))
+                                    : NULL;
     if (words > 0U && gctx->visitedWords == NULL) {
         abort();
     }
@@ -573,9 +580,12 @@ static void verifyGraphInit(VerifyGraphCtx *gctx, HelixHeap *heap,
 
 static void verifyGraphDestroy(VerifyGraphCtx *gctx) {
     if (gctx->stack != NULL && gctx->stack != gctx->inlineStack) {
-        free(gctx->stack);
+        HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, gctx->stack,
+                            gctx->cap * sizeof(Object *));
     }
-    free(gctx->visitedWords);
+    size_t words = (gctx->visitedGranules + 63U) >> 6;
+    HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, gctx->visitedWords,
+                        words * sizeof(uint64_t));
     gctx->visitedWords = NULL;
     gctx->stack = gctx->inlineStack;
     gctx->count = 0U;
@@ -585,13 +595,15 @@ static void verifyGraphDestroy(VerifyGraphCtx *gctx) {
 static void verifyGraphStackPush(VerifyGraphCtx *gctx, Object *obj) {
     if (UNLIKELY(gctx->count == gctx->cap)) {
         size_t newCap = gctx->cap * 2U;
-        Object **grown = (Object **)malloc(newCap * sizeof(Object *));
+        Object **grown = (Object **)HelixFootprint_Malloc(
+            HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, newCap * sizeof(Object *));
         if (grown == NULL) {
             abort();
         }
         memcpy(grown, gctx->stack, gctx->count * sizeof(Object *));
         if (gctx->stack != gctx->inlineStack) {
-            free(gctx->stack);
+            HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, gctx->stack,
+                                gctx->cap * sizeof(Object *));
         }
         gctx->stack = grown;
         gctx->cap = newCap;
@@ -1115,6 +1127,8 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
     uint32_t wordLimit = (committed + 63U) >> 6;
     uint32_t freeBits = 0U;
     uint32_t hotBits = 0U;
+    uint32_t muzzyBits = 0U;
+    uint32_t cleanBits = 0U;
     uint32_t hotMagIds[HELIX_HOT_FREE_MAG_CAP];
     uint32_t hotMagOccupied = 0U;
 
@@ -1146,6 +1160,8 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             continue;
         }
         hotBits += (uint32_t)HelixSwar_Popcount64(h);
+        muzzyBits += (uint32_t)HelixSwar_Popcount64(m);
+        cleanBits += (uint32_t)HelixSwar_Popcount64(c & ~m);
         while (u != 0ULL) {
             uint32_t rId = (w << 6) + (uint32_t)HelixSwar_Ctz64(u);
             u &= u - 1ULL;
@@ -1569,6 +1585,18 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             regErr = "Full STW left deferred reclaim or quarantine > cap";
             regErrA = heap->quarantineCount;
             regErrB = heap->reclaimingDeferredCount;
+        } else if (atomic_load_explicit(&heap->freeMuzzyRegionCount,
+                                        memory_order_acquire) != muzzyBits) {
+            regErr = "freeMuzzyRegionCount disagrees with freeMuzzyBitmap";
+            regErrA = atomic_load_explicit(&heap->freeMuzzyRegionCount,
+                                           memory_order_acquire);
+            regErrB = muzzyBits;
+        } else if (atomic_load_explicit(&heap->freeCleanRegionCount,
+                                        memory_order_acquire) != cleanBits) {
+            regErr = "freeCleanRegionCount disagrees with freeCold&~freeMuzzy";
+            regErrA = atomic_load_explicit(&heap->freeCleanRegionCount,
+                                           memory_order_acquire);
+            regErrB = cleanBits;
         }
     }
 
@@ -1582,7 +1610,9 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             memset(seenStack, 0, seenWords * sizeof(uint64_t));
             seenBits = seenStack;
         } else {
-            seenBits = (uint64_t *)calloc(seenWords, sizeof(uint64_t));
+            seenBits = (uint64_t *)HelixFootprint_Calloc(
+                HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, seenWords,
+                sizeof(uint64_t));
             if (seenBits == NULL) {
                 regErr = "reclaim verify bitmap OOM";
                 regErrA = committed;
@@ -1628,7 +1658,8 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             }
         }
         if (seenBits != NULL && seenBits != seenStack) {
-            free(seenBits);
+            HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, seenBits,
+                                seenWords * sizeof(uint64_t));
         }
     } else if (regErr == NULL &&
                (heap->reclaimYoungHead != HELIX_RECLAIM_LIST_END ||
@@ -2503,7 +2534,8 @@ static void checkmarkInit(CheckmarkCtx *cctx, HelixHeap *heap,
 
 static void checkmarkDestroy(CheckmarkCtx *cctx) {
     if (cctx->stack != NULL && cctx->stack != cctx->inlineStack) {
-        free(cctx->stack);
+        HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, cctx->stack,
+                            cctx->cap * sizeof(Object *));
     }
     cctx->stack = cctx->inlineStack;
     cctx->count = 0U;
@@ -2513,13 +2545,15 @@ static void checkmarkDestroy(CheckmarkCtx *cctx) {
 static void checkmarkPush(CheckmarkCtx *cctx, Object *obj) {
     if (UNLIKELY(cctx->count == cctx->cap)) {
         size_t newCap = cctx->cap * 2U;
-        Object **grown = (Object **)malloc(newCap * sizeof(Object *));
+        Object **grown = (Object **)HelixFootprint_Malloc(
+            HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, newCap * sizeof(Object *));
         if (grown == NULL) {
             abort();
         }
         memcpy(grown, cctx->stack, cctx->count * sizeof(Object *));
         if (cctx->stack != cctx->inlineStack) {
-            free(cctx->stack);
+            HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, cctx->stack,
+                                cctx->cap * sizeof(Object *));
         }
         cctx->stack = grown;
         cctx->cap = newCap;
@@ -2835,8 +2869,10 @@ static void checkmarkRecordInitRootCb(HelixHeap *heap, Object *obj,
         size_t newCap = heap->checkmarkInitRootCap == 0U
                             ? 256U
                             : heap->checkmarkInitRootCap * 2U;
-        uintptr_t *next = (uintptr_t *)realloc(heap->checkmarkInitRoots,
-                                               newCap * sizeof(uintptr_t));
+        uintptr_t *next = (uintptr_t *)HelixFootprint_Realloc(
+            HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, heap->checkmarkInitRoots,
+            heap->checkmarkInitRootCap * sizeof(uintptr_t),
+            newCap * sizeof(uintptr_t));
         if (next == NULL) {
             fprintf(stderr,
                     "[Helix GC|CHECKMARK FATAL] OOM growing t=0 root snapshot "
@@ -3234,8 +3270,8 @@ static size_t histHashPtr(const Rtti *rtti) {
 }
 
 static bool histGrow(HelixRttiHistTable *tbl, size_t newCap) {
-    HelixRttiHistEntry *next =
-        (HelixRttiHistEntry *)calloc(newCap, sizeof(HelixRttiHistEntry));
+    HelixRttiHistEntry *next = (HelixRttiHistEntry *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, newCap, sizeof(HelixRttiHistEntry));
     if (next == NULL) {
         return false;
     }
@@ -3250,7 +3286,8 @@ static bool histGrow(HelixRttiHistTable *tbl, size_t newCap) {
         }
         next[idx] = tbl->entries[i];
     }
-    free(tbl->entries);
+    HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, tbl->entries,
+                        tbl->cap * sizeof(HelixRttiHistEntry));
     tbl->entries = next;
     tbl->cap = newCap;
     return true;
@@ -3334,8 +3371,9 @@ void HelixVerify_PrintRttiHistogramSTW(HelixHeap *heap, const char *phaseName) {
 
     HelixRttiHistTable tbl = {0};
     tbl.cap = 1024U;
-    tbl.entries =
-        (HelixRttiHistEntry *)calloc(tbl.cap, sizeof(HelixRttiHistEntry));
+    tbl.entries = (HelixRttiHistEntry *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, tbl.cap,
+        sizeof(HelixRttiHistEntry));
     if (tbl.entries == NULL) {
         return;
     }
@@ -3403,7 +3441,8 @@ void HelixVerify_PrintRttiHistogramSTW(HelixHeap *heap, const char *phaseName) {
 
     HelixRttiHistEntry *dense = NULL;
     if (tbl.used > 0U) {
-        dense = (HelixRttiHistEntry *)malloc(tbl.used * sizeof(*dense));
+        dense = (HelixRttiHistEntry *)HelixFootprint_Malloc(
+            HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, tbl.used * sizeof(*dense));
     }
     if (dense != NULL) {
         size_t n = 0U;
@@ -3432,11 +3471,13 @@ void HelixVerify_PrintRttiHistogramSTW(HelixHeap *heap, const char *phaseName) {
                     (unsigned long long)dense[i].bytes, pct, name);
         }
         fflush(stderr);
-        free(dense);
+        HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, dense,
+                            tbl.used * sizeof(*dense));
         atomic_fetch_add_explicit(&heap->histogramPrints, 1ULL,
                                   memory_order_relaxed);
     }
-    free(tbl.entries);
+    HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, tbl.entries,
+                        tbl.cap * sizeof(HelixRttiHistEntry));
 }
 
 // =============================================================================

@@ -1410,7 +1410,8 @@ static inline void satbBridgeDestroy(HelixHeap *heap,
                                      SatbDyingCSetBridgeCtx *bctx) {
     satbBridgeFlushLiveBytes(heap, bctx);
     if (bctx->bridgeItems != NULL && bctx->bridgeItems != bctx->inlineBuf) {
-        free(bctx->bridgeItems);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, bctx->bridgeItems,
+                            bctx->bridgeCap * sizeof(Object *));
     }
     bctx->bridgeItems = bctx->inlineBuf;
     bctx->bridgeCount = 0U;
@@ -1420,13 +1421,16 @@ static inline void satbBridgeDestroy(HelixHeap *heap,
 static inline void satbBridgePush(SatbDyingCSetBridgeCtx *bctx, Object *obj) {
     if (UNLIKELY(bctx->bridgeCount == bctx->bridgeCap)) {
         size_t newCap = bctx->bridgeCap * 2U;
-        Object **grown = (Object **)malloc(newCap * sizeof(Object *));
+        Object **grown = (Object **)HelixFootprint_Malloc(
+            HELIX_FOOTPRINT_RUNTIME_BUFFERS, newCap * sizeof(Object *));
         if (grown == NULL) {
             abort();
         }
         memcpy(grown, bctx->bridgeItems, bctx->bridgeCount * sizeof(Object *));
         if (bctx->bridgeItems != bctx->inlineBuf) {
-            free(bctx->bridgeItems);
+            HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                                bctx->bridgeItems,
+                                bctx->bridgeCap * sizeof(Object *));
         }
         bctx->bridgeItems = grown;
         bctx->bridgeCap = newCap;
@@ -2834,13 +2838,16 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                                           memory_order_release);
                     if (scrubCount == scrubCap) {
                         uint32_t newCap = scrubCap * 2U;
-                        uint32_t *grown =
-                            (uint32_t *)malloc(newCap * sizeof(uint32_t));
+                        uint32_t *grown = (uint32_t *)HelixFootprint_Malloc(
+                            HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                            (size_t)newCap * sizeof(uint32_t));
                         if (grown != NULL) {
                             memcpy(grown, scrubIds,
                                    scrubCount * sizeof(uint32_t));
                             if (scrubIds != scrubInlineIds) {
-                                free(scrubIds);
+                                HelixFootprint_Free(
+                                    HELIX_FOOTPRINT_RUNTIME_BUFFERS, scrubIds,
+                                    (size_t)scrubCap * sizeof(uint32_t));
                             }
                             scrubIds = grown;
                             scrubCap = newCap;
@@ -2893,7 +2900,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         helix_scrubPinnedCSetRegionsSTW(heap, scrubIds, scrubCount);
     }
     if (scrubIds != scrubInlineIds) {
-        free(scrubIds);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, scrubIds,
+                            (size_t)scrubCap * sizeof(uint32_t));
     }
     // Publish exact post-cycle pinned Young count (also guards against any
     // concurrent tryGrowLocked during evacuation).

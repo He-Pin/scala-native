@@ -1,3 +1,7 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1
+#endif
+
 #include <stdint.h>
 #if defined(SCALANATIVE_GC_HELIX)
 #ifdef _MSC_VER
@@ -6,6 +10,7 @@
 
 #include "HelixMutator.h"
 #include "HelixAllocProfile.h"
+#include "HelixFootprint.h"
 #include "HelixHeap.h"
 #include "HelixBarrier.h"
 #include "HelixCollector.h"
@@ -22,6 +27,9 @@
 #include <signal.h>
 #include <unistd.h>
 #ifdef __linux__
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+#include <sys/resource.h>
+#endif
 #include <sys/syscall.h>
 #endif
 #endif
@@ -124,6 +132,13 @@ void HelixMutatorThreads_AfterForkChild(void) {
     } else {
         helixMutatorThreads = NULL;
     }
+    atomic_store_explicit(&g_helixFootprintCur[HELIX_FOOTPRINT_MUTATOR_NODES],
+                          self != NULL ? (uint64_t)sizeof(MutatorThread) : 0ULL,
+                          memory_order_release);
+    atomic_store_explicit(&g_helixFootprintThreadStackBytes,
+                          self != NULL ? (uint64_t)self->stackReservedBytes
+                                       : 0ULL,
+                          memory_order_release);
     helix_resetWorkerPlabs(&helixHeap);
 }
 
@@ -142,6 +157,81 @@ static bool HelixMutatorThread_InitWakeup(MutatorThread *self) {
 }
 #endif
 
+static size_t helixProbeCurrentThreadStackBytes(void) {
+#if defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    return 0U;
+#elif defined(__APPLE__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+    return pthread_get_stacksize_np(pthread_self());
+#elif defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+#if !defined(__GLIBC__)
+    // On musl libc, calling `pthread_getattr_np` on the main thread probes the
+    // stack downward page-by-page with `mremap()`, which stalls under user-mode
+    // emulation or unlimited `RLIMIT_STACK`. Read `RLIMIT_STACK` on the main
+    // thread and reserve `pthread_getattr_np` for non-main threads (where musl
+    // returns the thread's recorded stack size in O(1)).
+#ifdef __NR_gettid
+    bool isMainThread = ((pid_t)syscall(__NR_gettid) == getpid());
+#else
+    bool isMainThread = true;
+#endif
+    if (isMainThread) {
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+            rl.rlim_cur > 0) {
+            uint64_t cur = (uint64_t)rl.rlim_cur;
+            const uint64_t maxReasonableStack = (uint64_t)64U << 20;
+            if (cur > maxReasonableStack) {
+                cur = maxReasonableStack;
+            }
+            return (size_t)cur;
+        }
+        return (size_t)8U << 20;
+    }
+#endif
+    size_t sz = 0U;
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+        if (pthread_attr_getstacksize(&attr, &sz) != 0) {
+            sz = 0U;
+        }
+        pthread_attr_destroy(&attr);
+    }
+    return sz;
+#elif defined(_WIN32)
+    volatile char stackProbe = 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    memset(&mbi, 0, sizeof(mbi));
+    if (VirtualQuery((LPCVOID)&stackProbe, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+        mbi.AllocationBase != NULL) {
+        PVOID allocBase = mbi.AllocationBase;
+        uintptr_t curAddr = (uintptr_t)allocBase;
+        size_t totalReserved = 0U;
+        for (int step = 0; step < 64; step++) {
+            MEMORY_BASIC_INFORMATION seg;
+            memset(&seg, 0, sizeof(seg));
+            if (VirtualQuery((LPCVOID)curAddr, &seg, sizeof(seg)) !=
+                    sizeof(seg) ||
+                seg.AllocationBase != allocBase || seg.RegionSize == 0U) {
+                break;
+            }
+            if ((size_t)seg.RegionSize > (SIZE_MAX - totalReserved)) {
+                totalReserved = SIZE_MAX;
+                break;
+            }
+            totalReserved += (size_t)seg.RegionSize;
+            if ((uintptr_t)seg.RegionSize > (UINTPTR_MAX - curAddr)) {
+                break;
+            }
+            curAddr += (uintptr_t)seg.RegionSize;
+        }
+        return totalReserved;
+    }
+    return 0U;
+#else
+    return 0U;
+#endif
+}
+
 static void HelixMutatorThread_Dispose(MutatorThread *self) {
 #ifdef _WIN32
     if (self->threadHandle != NULL)
@@ -157,7 +247,9 @@ static void HelixMutatorThread_Dispose(MutatorThread *self) {
         pthread_mutex_destroy(&self->wakeupLock);
     }
 #endif
-    free(self);
+    HelixFootprint_SubThreadStackBytes(self->stackReservedBytes);
+    HelixFootprint_Free(HELIX_FOOTPRINT_MUTATOR_NODES, self,
+                        sizeof(MutatorThread));
 }
 
 void HelixMutatorThread_FlushTlabMetrics(MutatorThread *thread) {
@@ -361,7 +453,8 @@ static void HelixMutatorThread_RemoveFromList(MutatorThread *self) {
         self->specialBufCount = 0U;
     }
     if (self->specialSpareChunk != NULL) {
-        free(self->specialSpareChunk);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                            self->specialSpareChunk, sizeof(HelixSpecialChunk));
         self->specialSpareChunk = NULL;
     }
     MutatorThread **link = &helixMutatorThreads;
@@ -388,9 +481,12 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
     }
     if (currentMutatorThread != NULL)
         return false;
-    MutatorThread *self = (MutatorThread *)calloc(1, sizeof(MutatorThread));
+    MutatorThread *self = (MutatorThread *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_MUTATOR_NODES, 1U, sizeof(MutatorThread));
     if (self == NULL)
         return false;
+    self->stackReservedBytes = helixProbeCurrentThreadStackBytes();
+    HelixFootprint_AddThreadStackBytes(self->stackReservedBytes);
     currentMutatorThread = self;
     self->threadInfo = &currentThreadInfo;
     scalanative_tls_gc_slots(self->tlsSlots);
@@ -760,7 +856,8 @@ void HelixMutatorThread_ReturnToHost(MutatorThread *self) {
         self->specialBufCount = 0U;
     }
     if (self->specialSpareChunk != NULL) {
-        free(self->specialSpareChunk);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                            self->specialSpareChunk, sizeof(HelixSpecialChunk));
         self->specialSpareChunk = NULL;
     }
     atomic_store_explicit(&self->inHost, true, memory_order_release);

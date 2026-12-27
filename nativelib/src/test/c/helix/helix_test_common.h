@@ -438,6 +438,7 @@ void test_cas_expected_in_heap_usage_and_stage2_clean_zero(void);
 void test_perfetto_trace_tlab_alloc_sampler_and_retention_forensics(void);
 void test_relocation_forwarding_boundaries(void);
 void test_medium_burst_pacing_grouping_satb_and_oldmark_accounting(void);
+void test_native_memory_footprint_accounting_and_zero_leak_guard(void);
 void test_separate_lockword_evac_hash_and_lock_linearizability(void);
 
 #endif // HELIX_TEST_COMMON_H

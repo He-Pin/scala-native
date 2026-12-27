@@ -2,6 +2,7 @@
 #if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixGrouping.h"
+#include "HelixFootprint.h"
 #include "HelixFreqSketch.h"
 #include "HelixSimd.h"
 #include <stdlib.h>
@@ -136,7 +137,8 @@ static void sortTrackedRegionsRadix(TrackedRegionEntry *tracked, uint32_t n) {
 
     const size_t entryBytes = (size_t)n * sizeof(TrackedRegionEntry);
     const size_t keyBytes = (size_t)n * 2U * sizeof(uint64_t);
-    void *scratch = malloc(entryBytes + keyBytes);
+    void *scratch = HelixFootprint_Malloc(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                                          entryBytes + keyBytes);
     if (UNLIKELY(scratch == NULL)) {
         qsort(tracked, n, sizeof(TrackedRegionEntry),
               compareTrackedRegionByLiveBytes);
@@ -211,7 +213,8 @@ static void sortTrackedRegionsRadix(TrackedRegionEntry *tracked, uint32_t n) {
         }
     }
 
-    free(scratch);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, scratch,
+                        entryBytes + keyBytes);
 }
 
 void HelixGroupPlan_Init(HelixGroupPlan *plan) {
@@ -230,7 +233,9 @@ void HelixGroupPlan_Reset(HelixGroupPlan *plan) {
 
 void HelixGroupPlan_Destroy(HelixGroupPlan *plan) {
     for (uint32_t i = 0; i < HELIX_MAX_GROUPS; i++) {
-        free(plan->groups[i].regionIds);
+        HelixFootprint_Free(
+            HELIX_FOOTPRINT_RUNTIME_BUFFERS, plan->groups[i].regionIds,
+            (size_t)plan->groups[i].capacity * sizeof(uint32_t));
         plan->groups[i].regionIds = NULL;
         plan->groups[i].capacity = 0;
         plan->groups[i].count = 0;
@@ -251,8 +256,10 @@ static void HelixGroup_AddRange(HelixGroup *group, uint32_t startId,
         if (newCap < needed) {
             newCap = needed;
         }
-        uint32_t *buf =
-            (uint32_t *)realloc(group->regionIds, newCap * sizeof(uint32_t));
+        uint32_t *buf = (uint32_t *)HelixFootprint_Realloc(
+            HELIX_FOOTPRINT_RUNTIME_BUFFERS, group->regionIds,
+            (size_t)group->capacity * sizeof(uint32_t),
+            (size_t)newCap * sizeof(uint32_t));
         if (buf == NULL) {
             abort();
         }
@@ -339,8 +346,10 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
         maxGroups = HELIX_MAX_GROUPS;
     }
 
-    TrackedRegionEntry *tracked =
-        (TrackedRegionEntry *)malloc(regionCount * sizeof(TrackedRegionEntry));
+    const size_t trackedBytes =
+        (size_t)regionCount * sizeof(TrackedRegionEntry);
+    TrackedRegionEntry *tracked = (TrackedRegionEntry *)HelixFootprint_Malloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, trackedBytes);
     if (tracked == NULL) {
         abort();
     }
@@ -488,7 +497,8 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
     }
 
     if (trackedCount == 0) {
-        free(tracked);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, tracked,
+                            trackedBytes);
         return;
     }
 
@@ -508,7 +518,8 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
     size_t estimatedFreeBytes = HelixGrouping_EstimateFreeSpace(input);
     plan->estimatedFreeBytes = estimatedFreeBytes;
     if (estimatedFreeBytes == 0) {
-        free(tracked);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, tracked,
+                            trackedBytes);
         return;
     }
 
@@ -626,7 +637,7 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
         }
     }
 
-    free(tracked);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, tracked, trackedBytes);
 }
 
 #endif // SCALANATIVE_GC_HELIX

@@ -140,4 +140,78 @@ class GCDiagnosticsTest {
       assertEquals("", GCDiagnostics.explainRetention(new Object))
     }
   }
+
+  @Test def nativeMemoryFootprintAccounting(): Unit = {
+    val isHelix = LinktimeInfo.garbageCollector == "helix"
+    val snapOpt = GCDiagnostics.nativeMemorySnapshot()
+    val report = GCDiagnostics.formatNativeMemoryReport()
+
+    if (isHelix) {
+      assertTrue(
+        "Expected Some(NativeMemorySnapshot) on Helix",
+        snapOpt.isDefined
+      )
+      val snap = snapOpt.get
+      assertTrue(snap.heapReservedBytes >= snap.heapCommittedBytes)
+      assertTrue(snap.heapCommittedBytes > 0L)
+      assertEquals(
+        snap.heapCommittedBytes,
+        snap.heapUsedBytes + snap.heapFreeDirtyBytes +
+          snap.heapFreeMuzzyBytes + snap.heapFreeCleanBytes
+      )
+      assertTrue(snap.heapUsedBytes >= 0L)
+      assertTrue(snap.heapFreeDirtyBytes >= 0L)
+      assertTrue(snap.heapFreeMuzzyBytes >= 0L)
+      assertTrue(snap.heapFreeCleanBytes >= 0L)
+      assertTrue(snap.metaRegionTableBytes > 0L)
+      assertTrue(snap.metaCardTableBytes > 0L)
+      assertTrue(snap.metaBitmapBytes > 0L)
+      assertTrue(snap.metaTotalBytes > 0L)
+      assertTrue(snap.runtimeBuffersCurrentBytes >= 0L)
+      assertTrue(
+        snap.runtimeBuffersPeakBytes >= snap.runtimeBuffersCurrentBytes
+      )
+      assertTrue(snap.diagnosticsCurrentBytes >= 0L)
+      assertTrue(snap.diagnosticsPeakBytes >= snap.diagnosticsCurrentBytes)
+      assertTrue(snap.zoneCount >= 0L)
+      assertTrue(snap.zoneClaimedBytes >= 0L)
+      assertTrue(snap.zoneReservedBytes >= 0L)
+      if (isPosixTraceHost || isWindowsHost) {
+        assertTrue(snap.processCurrentRssBytes > 0L)
+        assertTrue(snap.processPeakRssBytes >= snap.processCurrentRssBytes)
+        assertTrue(snap.otherNativeBytes >= 0L)
+      }
+
+      assertTrue(report.contains("[Helix Memory Footprint]"))
+      assertTrue(report.contains("Heap       :"))
+      assertTrue(report.contains("Heap Free  :"))
+      assertTrue(report.contains("Metadata   :"))
+      assertTrue(report.contains("GC Buffers :"))
+      assertTrue(report.contains("Zones/Libc :"))
+      assertTrue(report.contains("Process OS :"))
+
+      if (isHelix64 && isPosixTraceHost) {
+        val prevPerfetto = GCDiagnostics.isPerfettoTraceEnabled
+        val prevSampleBytes = GCDiagnostics.allocSampleBytes
+        try {
+          val beforeDiag =
+            GCDiagnostics.nativeMemorySnapshot().get.diagnosticsCurrentBytes
+          assertTrue(GCDiagnostics.setPerfettoTraceEnabled(true))
+          assertTrue(GCDiagnostics.setAllocSampleBytes(4096L))
+          val during = GCDiagnostics.nativeMemorySnapshot().get
+          assertTrue(during.diagnosticsCurrentBytes >= beforeDiag)
+          assertTrue(during.diagnosticsCurrentBytes > 0L)
+          assertTrue(
+            during.diagnosticsPeakBytes >= during.diagnosticsCurrentBytes
+          )
+        } finally {
+          GCDiagnostics.setAllocSampleBytes(prevSampleBytes)
+          GCDiagnostics.setPerfettoTraceEnabled(prevPerfetto)
+        }
+      }
+    } else {
+      assertTrue("Expected None on non-Helix GC", snapOpt.isEmpty)
+      assertEquals("", report)
+    }
+  }
 }

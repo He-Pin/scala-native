@@ -244,6 +244,9 @@ static const HelixTestEntry kHelixTests[] = {
     {"embedded_caffeine",
      "test_perfetto_trace_tlab_alloc_sampler_and_retention_forensics",
      test_perfetto_trace_tlab_alloc_sampler_and_retention_forensics},
+    {"embedded_caffeine",
+     "test_native_memory_footprint_accounting_and_zero_leak_guard",
+     test_native_memory_footprint_accounting_and_zero_leak_guard},
 };
 
 static void verifyInterTestCleanState(const char *testName, uintptr_t mainSp) {
@@ -366,6 +369,10 @@ int main(int argc, char **argv) {
         scalanative_GC_set_mutator_thread_state(
             GC_MutatorThreadState_Unmanaged);
         HelixHeap_Shutdown(&helixHeap);
+        assert(HelixFootprint_BucketCurrentBytes(
+                   HELIX_FOOTPRINT_RUNTIME_BUFFERS) == 0ULL);
+        assert(HelixFootprint_BucketCurrentBytes(
+                   HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS) == 0ULL);
     }
 
     printf("=== ALL HELIX GC C TESTS PASSED (%zu tests%s%s%s%s) ===\n", ran,
