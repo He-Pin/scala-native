@@ -428,8 +428,13 @@ if next(it, None) is not None:
 
 
 def roots(rec):
-    """Base/derived location pairs after the three header constants."""
-    locs = rec[3:]
+    """Base/derived location pairs after the three header constants, the last of
+    which counts the deopt operands that follow it: the plugin lists there the
+    stack slots that may hold a reference."""
+    deopt = re.match(r'Constant (\d+)$', rec[2])
+    if not deopt:
+        fail('no number of deopt operands: %r' % rec)
+    locs = rec[3 + int(deopt.group(1)):]
     if len(locs) % 2:
         fail('odd number of root locations: %r' % rec)
     return [(locs[i], locs[i + 1]) for i in range(0, len(locs), 2)]
