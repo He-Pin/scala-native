@@ -6621,9 +6621,13 @@ NOINLINE void test_starved_nursery_old_escalation_and_oom_bounds(void) {
     test103AllocateLiveSmallNursery(&t103BurstRoot, 3U);
     test103AllocateSmallBurst(2U);
 
+    // The allocations need not wait for the collection that they asked for: on
+    // a busy machine its thread may not have taken the request yet. Asked in
+    // the order in which the thread publishes them the other way round.
     while (
-        atomic_load_explicit(&helixHeap.oldGcActive, memory_order_acquire) ||
-        atomic_load_explicit(&helixHeap.bgOldRunning, memory_order_acquire)) {
+        atomic_load_explicit(&helixHeap.bgRequestOld, memory_order_acquire) ||
+        atomic_load_explicit(&helixHeap.bgOldRunning, memory_order_acquire) ||
+        atomic_load_explicit(&helixHeap.oldGcActive, memory_order_acquire)) {
         scalanative_GC_yield();
         Helix_MicroYield();
     }
