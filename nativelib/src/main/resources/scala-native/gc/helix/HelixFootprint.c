@@ -45,8 +45,11 @@ _Alignas(64) _Atomic(uint64_t) g_helixFootprintThreadStackBytes = 0ULL;
 _Alignas(64) _Atomic(uint32_t) g_helixFootprintActiveHeaps = 0U;
 
 static _Atomic(bool) g_helixFootprintOomPrinted = false;
+static _Atomic(bool) g_helixFootprintExitPrinted = false;
 
 HELIX_INTERNAL void HelixFootprint_OnHeapInit(void) {
+    atomic_store_explicit(&g_helixFootprintExitPrinted, false,
+                          memory_order_release);
     atomic_fetch_add_explicit(&g_helixFootprintActiveHeaps, 1U,
                               memory_order_acq_rel);
 }
@@ -530,6 +533,10 @@ static void helixFootprintWriteStderr(const char *buf, size_t len) {
 HELIX_INTERNAL void HelixFootprint_MaybePrintOnExit(void) {
 #if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     if (!helixFootprintEnvEnabled("GC_HELIX_MEMORY_SUMMARY_ON_EXIT")) {
+        return;
+    }
+    if (atomic_exchange_explicit(&g_helixFootprintExitPrinted, true,
+                                 memory_order_acq_rel)) {
         return;
     }
     char buf[1536];
