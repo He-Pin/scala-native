@@ -141,79 +141,8 @@ validate_jobs_int() {
   echo "$parsed"
 }
 
-detect_effective_cpus() {
-  local host_cpu
-  host_cpu="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
-  case "$host_cpu" in ''|*[!0-9]*|??????????*) host_cpu=4 ;; esac
-  host_cpu=$((10#$host_cpu))
-  [[ "$host_cpu" -lt 1 ]] && host_cpu=1
-  local cg_cpu=0
-  if [[ -r /sys/fs/cgroup/cpu.max ]]; then
-    local q="" p=""
-    read -r q p < /sys/fs/cgroup/cpu.max 2>/dev/null || true
-    if [[ "${q:-max}" != "max" ]]; then
-      case "$q" in
-        ''|*[!0-9]*|??????????*) ;;
-        *)
-          case "$p" in
-            ''|*[!0-9]*|??????????*) ;;
-            *)
-              if [[ "$((10#$q))" -gt 0 && "$((10#$p))" -gt 0 ]]; then
-                cg_cpu=$(( (10#$q + 10#$p - 1) / 10#$p ))
-              fi
-              ;;
-          esac
-          ;;
-      esac
-    fi
-  elif [[ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us && -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]]; then
-    local q1="" p1=""
-    q1="$(tr -d '[:space:]' < /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null || true)"
-    p1="$(tr -d '[:space:]' < /sys/fs/cgroup/cpu/cpu.cfs_period_us 2>/dev/null || true)"
-    case "$q1" in
-      ''|-*|*[!0-9]*|??????????*) ;;
-      *)
-        case "$p1" in
-          ''|*[!0-9]*|??????????*) ;;
-          *)
-            if [[ "$((10#$q1))" -gt 0 && "$((10#$p1))" -gt 0 ]]; then
-              cg_cpu=$(( (10#$q1 + 10#$p1 - 1) / 10#$p1 ))
-            fi
-            ;;
-        esac
-        ;;
-    esac
-  fi
-  if [[ "$cg_cpu" -ge 1 && "$cg_cpu" -lt "$host_cpu" ]]; then
-    host_cpu="$cg_cpu"
-  fi
-  echo "$host_cpu"
-}
-
-detect_effective_mem_gib() {
-  local mem_b
-  mem_b="$(sysctl -n hw.memsize 2>/dev/null || awk '/MemTotal:/ {print $2 * 1024}' /proc/meminfo 2>/dev/null || echo 17179869184)"
-  case "$mem_b" in ''|*[!0-9]*) mem_b=17179869184 ;; esac
-  local cg_f cg_v
-  for cg_f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
-    if [[ -r "$cg_f" ]]; then
-      cg_v="$(tr -d '[:space:]' < "$cg_f" 2>/dev/null || true)"
-      case "$cg_v" in
-        ''|max|*[!0-9]*|???????????????????*) ;;
-        *)
-          if [[ "$cg_v" -gt 0 && "$cg_v" -lt "$mem_b" ]]; then
-            mem_b="$cg_v"
-          fi
-          ;;
-      esac
-    fi
-  done
-  local gib=$(( mem_b / (1024 * 1024 * 1024) ))
-  [[ "$gib" -lt 1 ]] && gib=1
-  echo "$gib"
-}
-
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/scripts/helix-host-resources.sh"
 FORMAL_DIR="$ROOT/nativelib/src/test/formal/helix"
 TLA_SPEC="$FORMAL_DIR/HelixConcurrentGC.tla"
 TLA_CFG="$FORMAL_DIR/HelixConcurrentGC.cfg"
@@ -237,12 +166,9 @@ CBMC_SH_GATE="$ROOT/scripts/check-helix-cbmc.sh"
 HERD7_SH_GATE="$ROOT/scripts/check-helix-herd7.sh"
 LIBFUZZER_SH_GATE="$ROOT/scripts/check-helix-libfuzzer.sh"
 
-NCPU="$(detect_effective_cpus)"
-PCORES="$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo "$NCPU")"
-case "$PCORES" in ''|*[!0-9]*) PCORES="$NCPU" ;; esac
-[[ "$PCORES" -gt "$NCPU" ]] && PCORES="$NCPU"
-[[ "$PCORES" -lt 1 ]] && PCORES=1
-MEM_GIB="$(detect_effective_mem_gib)"
+NCPU="$(helix_detect_effective_cpus)"
+PCORES="$(helix_detect_perf_cores "$NCPU")"
+MEM_GIB="$(helix_detect_effective_mem_gib)"
 
 FORMAL_SERIAL="${FORMAL_SERIAL:-0}"
 case "$FORMAL_SERIAL" in
@@ -262,13 +188,21 @@ elif [[ "${FORMAL_JOBS+x}" == "x" ]]; then
   MAX_FORMAL_JOBS="$(validate_jobs_int "FORMAL_JOBS" "$FORMAL_JOBS")"
 else
   # Default budget balances heterogeneous P/E cores and physical/cgroup RAM so
-  # concurrent JVM/SMT/SAT verifiers do not trigger OS memory compression.
-  if [[ "$MEM_GIB" -le 3 || "$NCPU" -le 1 ]]; then
+  # small-RAM CI runners (<=4 GiB -> 1, 5-8 GiB -> <=2, 9-12 GiB -> <=3) and
+  # 16 GiB laptops (-> <=6) never trigger swap thrashing under CBMC + Apalache.
+  if [[ "$MEM_GIB" -le 4 || "$NCPU" -le 1 ]]; then
     DEFAULT_BUDGET=1
   else
     DEFAULT_BUDGET=$(( (NCPU + PCORES + 2) / 2 ))
-    [[ "$NCPU" -ge 8 && "$MEM_GIB" -ge 16 && "$DEFAULT_BUDGET" -lt 8 ]] && DEFAULT_BUDGET=8
-    MEM_BUDGET=$(( MEM_GIB / 2 ))
+    if [[ "$MEM_GIB" -le 8 ]]; then
+      MEM_BUDGET=2
+    elif [[ "$MEM_GIB" -le 12 ]]; then
+      MEM_BUDGET=3
+    elif [[ "$MEM_GIB" -le 16 ]]; then
+      MEM_BUDGET=6
+    else
+      MEM_BUDGET=$(( MEM_GIB / 2 ))
+    fi
     [[ "$MEM_BUDGET" -lt 1 ]] && MEM_BUDGET=1
     [[ "$DEFAULT_BUDGET" -gt "$MEM_BUDGET" ]] && DEFAULT_BUDGET="$MEM_BUDGET"
     [[ "$DEFAULT_BUDGET" -gt "$NCPU" ]] && DEFAULT_BUDGET="$NCPU"
@@ -757,7 +691,14 @@ fi
 
 # Bound per-JVM heap and GC/JIT thread fan-out when running multiple Apalache JVMs.
 # Use a script-scoped envvar so global sbt JVM_ARGS never silently inflates per-JVM RAM.
-APALACHE_JVM_ARGS="${HELIX_APALACHE_JVM_ARGS:--Xmx2048m -XX:ActiveProcessorCount=2}"
+if [[ "$MEM_GIB" -le 8 ]]; then
+  DEFAULT_APALACHE_JVM_ARGS="-Xmx1280m -XX:ActiveProcessorCount=2"
+elif [[ "$MEM_GIB" -le 16 ]]; then
+  DEFAULT_APALACHE_JVM_ARGS="-Xmx1536m -XX:ActiveProcessorCount=2"
+else
+  DEFAULT_APALACHE_JVM_ARGS="-Xmx2048m -XX:ActiveProcessorCount=2"
+fi
+APALACHE_JVM_ARGS="${HELIX_APALACHE_JVM_ARGS:-$DEFAULT_APALACHE_JVM_ARGS}"
 APALACHE_VER_OUT="$(JVM_ARGS="$APALACHE_JVM_ARGS" "$APALACHE_BIN" version 2>&1 || true)"
 if ! grep -qE '^0\.63\.' <<<"$APALACHE_VER_OUT"; then
   echo "ERROR: Expected Apalache 0.63.x at '$APALACHE_BIN', got: $APALACHE_VER_OUT" >&2
@@ -817,29 +758,53 @@ if [[ "${GENMC_BIN+x}" == "x" ]]; then
 fi
 GENMC_RAN=0
 GENMC_USES_DOCKER=0
+GENMC_DOCKER_IMG="${GENMC_DOCKER_IMAGE:-genmc/genmc:latest}"
 if [[ -n "${GENMC_BIN:-}" && -f "${GENMC_BIN:-}" && -x "${GENMC_BIN:-}" ]] || command -v genmc >/dev/null 2>&1; then
   GENMC_RAN=1
-elif command -v docker >/dev/null 2>&1 && docker image inspect "${GENMC_DOCKER_IMAGE:-genmc/genmc:latest}" >/dev/null 2>&1; then
+elif command -v docker >/dev/null 2>&1 && docker image inspect "$GENMC_DOCKER_IMG" >/dev/null 2>&1; then
   GENMC_RAN=1
   GENMC_USES_DOCKER=1
 fi
 
-AP_MEM_CAP=$(( MEM_GIB > 6 ? (MEM_GIB - 6) / AP_PER_JVM_GIB : 1 ))
+AP_MEM_CAP=$(( MEM_GIB <= 8 ? 1 : (MEM_GIB <= 16 ? 2 : (MEM_GIB - 6) / AP_PER_JVM_GIB) ))
 [[ "$AP_MEM_CAP" -lt 1 ]] && AP_MEM_CAP=1
 if [[ "${PARSED_AP_JOBS:-}" != "" ]]; then
   MAX_APALACHE_JOBS="$PARSED_AP_JOBS"
 else
-  MAX_APALACHE_JOBS=$(( MAX_FORMAL_JOBS > 6 ? 4 : (MAX_FORMAL_JOBS > 2 ? MAX_FORMAL_JOBS / 2 : 1) ))
+  if [[ "$MAX_FORMAL_JOBS" -le 2 ]]; then
+    MAX_APALACHE_JOBS=1
+  elif [[ "$MAX_FORMAL_JOBS" -le 6 ]]; then
+    MAX_APALACHE_JOBS=$(( MAX_FORMAL_JOBS / 2 ))
+  else
+    MAX_APALACHE_JOBS=$(( MAX_FORMAL_JOBS / 2 ))
+    [[ "$MAX_APALACHE_JOBS" -lt 3 ]] && MAX_APALACHE_JOBS=3
+    [[ "$MAX_APALACHE_JOBS" -gt 16 ]] && MAX_APALACHE_JOBS=16
+  fi
 fi
 [[ "$MAX_APALACHE_JOBS" -gt "$AP_MEM_CAP" ]] && MAX_APALACHE_JOBS="$AP_MEM_CAP"
 [[ "$MAX_APALACHE_JOBS" -gt "$MAX_FORMAL_JOBS" ]] && MAX_APALACHE_JOBS="$MAX_FORMAL_JOBS"
 [[ "$MAX_APALACHE_JOBS" -lt 1 ]] && MAX_APALACHE_JOBS=1
 
-# Sub-runner concurrency caps bounded by MAX_FORMAL_JOBS and host RAM/P-cores.
-DEFAULT_CBMC_SUB=$(( MEM_GIB >= 32 ? 6 : (MEM_GIB >= 16 ? 4 : (MEM_GIB >= 8 ? 3 : 1)) ))
+# Sub-runner concurrency caps scale smoothly from small-RAM CI (<=8 GiB -> 1)
+# up to large 196 GiB+ multi-socket servers while respecting MAX_FORMAL_JOBS.
+if [[ "$MEM_GIB" -le 12 ]]; then
+  DEFAULT_CBMC_SUB=1
+  DEFAULT_CBMC_HEAVY=1
+elif [[ "$MEM_GIB" -le 24 ]]; then
+  DEFAULT_CBMC_SUB=2
+  DEFAULT_CBMC_HEAVY=1
+else
+  CBMC_SUB_BY_MEM=$(( MEM_GIB / 6 ))
+  CBMC_SUB_BY_CPU=$(( MAX_FORMAL_JOBS / 2 ))
+  [[ "$CBMC_SUB_BY_CPU" -lt 4 ]] && CBMC_SUB_BY_CPU=4
+  DEFAULT_CBMC_SUB="$CBMC_SUB_BY_CPU"
+  [[ "$DEFAULT_CBMC_SUB" -gt "$CBMC_SUB_BY_MEM" ]] && DEFAULT_CBMC_SUB="$CBMC_SUB_BY_MEM"
+  [[ "$DEFAULT_CBMC_SUB" -gt 32 ]] && DEFAULT_CBMC_SUB=32
+  DEFAULT_CBMC_HEAVY=$(( MEM_GIB / 10 ))
+  [[ "$DEFAULT_CBMC_HEAVY" -gt 16 ]] && DEFAULT_CBMC_HEAVY=16
+fi
 [[ "$DEFAULT_CBMC_SUB" -gt "$MAX_FORMAL_JOBS" ]] && DEFAULT_CBMC_SUB="$MAX_FORMAL_JOBS"
 [[ "$DEFAULT_CBMC_SUB" -lt 1 ]] && DEFAULT_CBMC_SUB=1
-DEFAULT_CBMC_HEAVY=$(( MEM_GIB >= 32 ? 4 : (MEM_GIB >= 16 ? 3 : 1) ))
 [[ "$DEFAULT_CBMC_HEAVY" -gt "$PCORES" ]] && DEFAULT_CBMC_HEAVY="$PCORES"
 [[ "$DEFAULT_CBMC_HEAVY" -gt "$DEFAULT_CBMC_SUB" ]] && DEFAULT_CBMC_HEAVY="$DEFAULT_CBMC_SUB"
 [[ "$DEFAULT_CBMC_HEAVY" -lt 1 ]] && DEFAULT_CBMC_HEAVY=1
@@ -852,27 +817,46 @@ CBMC_SUB_HEAVY="${PARSED_CBMC_HEAVY:-$DEFAULT_CBMC_HEAVY}"
 [[ "$CBMC_SUB_HEAVY" -gt "$CBMC_SUB_JOBS" ]] && CBMC_SUB_HEAVY="$CBMC_SUB_JOBS"
 [[ "$CBMC_SUB_HEAVY" -lt 1 ]] && CBMC_SUB_HEAVY=1
 
-DEFAULT_GENMC_SUB=$(( MAX_FORMAL_JOBS > 4 ? 4 : MAX_FORMAL_JOBS ))
+GENMC_EFF_MEM="$MEM_GIB"
+GENMC_EFF_CPU="$MAX_FORMAL_JOBS"
+GENMC_MAX_CAP=16
 if [[ "$GENMC_USES_DOCKER" -eq 1 ]]; then
-  DOCKER_HOST_NCPU="$(docker info --format '{{.NCPU}}' 2>/dev/null | tr -d '[:space:]' || true)"
+  DOCKER_INFO_OUT="$(docker info --format '{{.NCPU}} {{.MemTotal}}' 2>/dev/null || true)"
+  DOCKER_HOST_NCPU="$(awk '{print $1}' <<<"$DOCKER_INFO_OUT")"
+  DOCKER_HOST_MEM_B="$(awk '{print $2}' <<<"$DOCKER_INFO_OUT")"
   case "$DOCKER_HOST_NCPU" in
     ''|*[!0-9]*|??????????*) DOCKER_HOST_NCPU=2 ;;
     *) DOCKER_HOST_NCPU=$((10#$DOCKER_HOST_NCPU)) ;;
   esac
   [[ "$DOCKER_HOST_NCPU" -lt 1 ]] && DOCKER_HOST_NCPU=1
-  [[ "$DEFAULT_GENMC_SUB" -gt "$DOCKER_HOST_NCPU" ]] && DEFAULT_GENMC_SUB="$DOCKER_HOST_NCPU"
+  [[ "$GENMC_EFF_CPU" -gt "$DOCKER_HOST_NCPU" ]] && GENMC_EFF_CPU="$DOCKER_HOST_NCPU"
+  DOCKER_HOST_MEM_MIB="$(helix_bytes_to_mib "${DOCKER_HOST_MEM_B:-0}")"
+  if [[ "$DOCKER_HOST_MEM_MIB" -gt 0 ]]; then
+    DOCKER_HOST_MEM_GIB=$(( (DOCKER_HOST_MEM_MIB + 192) / 1024 ))
+    [[ "$DOCKER_HOST_MEM_GIB" -lt 1 ]] && DOCKER_HOST_MEM_GIB=1
+    [[ "$GENMC_EFF_MEM" -gt "$DOCKER_HOST_MEM_GIB" ]] && GENMC_EFF_MEM="$DOCKER_HOST_MEM_GIB"
+  fi
+  if [[ "$(uname -m)" == "arm64" || "$(uname -m)" == "aarch64" ]]; then
+    DOCKER_IMG_ARCH="$(docker image inspect --format '{{.Architecture}}' "$GENMC_DOCKER_IMG" 2>/dev/null || true)"
+    if [[ "$DOCKER_IMG_ARCH" == "amd64" ]]; then
+      GENMC_MAX_CAP=4
+    fi
+  fi
 fi
-[[ "$DEFAULT_GENMC_SUB" -lt 1 ]] && DEFAULT_GENMC_SUB=1
+DEFAULT_GENMC_SUB="$(helix_calc_ram_jobs "$GENMC_EFF_CPU" "$GENMC_EFF_MEM" 1 "$GENMC_MAX_CAP")"
 GENMC_SUB_JOBS="${PARSED_GENMC_JOBS:-$DEFAULT_GENMC_SUB}"
 [[ "$GENMC_SUB_JOBS" -gt "$MAX_FORMAL_JOBS" ]] && GENMC_SUB_JOBS="$MAX_FORMAL_JOBS"
 [[ "$GENMC_SUB_JOBS" -lt 1 ]] && GENMC_SUB_JOBS=1
 
-PACING_SUB_JOBS="${PARSED_PACING_JOBS:-$(( MAX_FORMAL_JOBS > 2 ? 2 : MAX_FORMAL_JOBS ))}"
+PACING_SUB_JOBS="${PARSED_PACING_JOBS:-$(helix_calc_ram_jobs "$MAX_FORMAL_JOBS" "$MEM_GIB" 4 4)}"
 [[ "$PACING_SUB_JOBS" -gt "$MAX_FORMAL_JOBS" ]] && PACING_SUB_JOBS="$MAX_FORMAL_JOBS"
-HERD7_SUB_JOBS="${PARSED_HERD7_JOBS:-$(( MAX_FORMAL_JOBS > 2 ? 2 : MAX_FORMAL_JOBS ))}"
+[[ "$PACING_SUB_JOBS" -lt 1 ]] && PACING_SUB_JOBS=1
+HERD7_SUB_JOBS="${PARSED_HERD7_JOBS:-$(helix_calc_ram_jobs "$MAX_FORMAL_JOBS" "$MEM_GIB" 4 10)}"
 [[ "$HERD7_SUB_JOBS" -gt "$MAX_FORMAL_JOBS" ]] && HERD7_SUB_JOBS="$MAX_FORMAL_JOBS"
-TSA_SUB_JOBS="${PARSED_TSA_JOBS:-$(( MAX_FORMAL_JOBS > 2 ? 2 : MAX_FORMAL_JOBS ))}"
+[[ "$HERD7_SUB_JOBS" -lt 1 ]] && HERD7_SUB_JOBS=1
+TSA_SUB_JOBS="${PARSED_TSA_JOBS:-$(helix_calc_ram_jobs "$MAX_FORMAL_JOBS" "$MEM_GIB" 4 16)}"
 [[ "$TSA_SUB_JOBS" -gt "$MAX_FORMAL_JOBS" ]] && TSA_SUB_JOBS="$MAX_FORMAL_JOBS"
+[[ "$TSA_SUB_JOBS" -lt 1 ]] && TSA_SUB_JOBS=1
 
 # Pre-compile libhelix_policy at check-helix-pacing.py module-import time once before parallel DAG workers start.
 "$FORMAL_PY" "$PACING_PY_GATE" --help >/dev/null
@@ -1157,7 +1141,7 @@ else
     register_dag_task "4d_libfuzzer_comp" 36 1 0 run_stage_4d_fuzz_compressed
   fi
   register_dag_task "5a_tla_safety_chk"  22 1 1 run_stage_5a_safety_check
-  SIM_SHARDS=$(( MAX_APALACHE_JOBS >= 3 ? 2 : 1 ))
+  SIM_SHARDS=$(( MAX_APALACHE_JOBS >= 8 ? 4 : (MAX_APALACHE_JOBS >= 3 ? 2 : 1) ))
   SIM_PER_SHARD=$(( 40 / SIM_SHARDS ))
   SIM_5B_INDICES=()
   for ((si = 1; si <= SIM_SHARDS; si++)); do
@@ -1173,7 +1157,7 @@ else
   register_dag_task "5d_tla_pin_chk"      45 1 1 run_stage_5d_pin_check
   register_dag_task "5e_tla_pin_sim"      44 1 1 run_stage_5e_pin_sim
   register_dag_task "5f_tla_delta_chk"    24 1 1 run_stage_5f_delta_check
-  DSIM_SHARDS=$(( MAX_APALACHE_JOBS >= 4 ? 2 : 1 ))
+  DSIM_SHARDS=$(( MAX_APALACHE_JOBS >= 8 ? 3 : (MAX_APALACHE_JOBS >= 4 ? 2 : 1) ))
   DSIM_PER_SHARD=$(( 30 / DSIM_SHARDS ))
   SIM_5G_INDICES=()
   for ((di = 1; di <= DSIM_SHARDS; di++)); do
@@ -1208,7 +1192,7 @@ else
   fi
 
   DAG_START_S=$SECONDS
-  echo "[FORMAL DAG] Parallel execution enabled (mode=${MODE}, budget=${MAX_FORMAL_JOBS}, apalache_jobs=${MAX_APALACHE_JOBS}, tasks=${DAG_COUNT})" >&2
+  echo "[FORMAL DAG] Parallel execution enabled (mode=${MODE}, mem=${MEM_GIB}GiB, budget=${MAX_FORMAL_JOBS}, apalache_jobs=${MAX_APALACHE_JOBS}, cbmc=${CBMC_SUB_JOBS}/${CBMC_SUB_HEAVY}, genmc=${GENMC_SUB_JOBS}, tasks=${DAG_COUNT})" >&2
 
   LAUNCHED=()
   for ((i = 0; i < DAG_COUNT; i++)); do
@@ -1347,25 +1331,32 @@ else
 
   verify_sim_shards_distinct() {
     local label="$1"
-    local idx1="$2"
-    local idx2="$3"
-    local seq1 seq2
-    seq1="$(grep -E '^Step [0-9]+: randomly picked transition #[0-9]+' "$FORMAL_RUN_DIR/dag_${idx1}.log" || true)"
-    seq2="$(grep -E '^Step [0-9]+: randomly picked transition #[0-9]+' "$FORMAL_RUN_DIR/dag_${idx2}.log" || true)"
-    if [[ -z "$seq1" || -z "$seq2" ]]; then
-      echo "ERROR: ${label} simulation shards did not log non-empty random transition sequences!" >&2
-      exit 1
-    fi
-    if [[ "$seq1" == "$seq2" ]]; then
-      echo "ERROR: ${label} simulation shards explored identical transition sequences (vacuous shard entropy)!" >&2
-      exit 1
-    fi
+    shift
+    local idxs=("$@")
+    local seqs=()
+    local k s i j
+    for k in "${idxs[@]}"; do
+      s="$(grep -E '^Step [0-9]+: randomly picked transition #[0-9]+' "$FORMAL_RUN_DIR/dag_${k}.log" || true)"
+      if [[ -z "$s" ]]; then
+        echo "ERROR: ${label} simulation shard did not log non-empty random transition sequences!" >&2
+        exit 1
+      fi
+      seqs+=("$s")
+    done
+    for ((i = 0; i < ${#seqs[@]}; i++)); do
+      for ((j = i + 1; j < ${#seqs[@]}; j++)); do
+        if [[ "${seqs[$i]}" == "${seqs[$j]}" ]]; then
+          echo "ERROR: ${label} simulation shards explored identical transition sequences (vacuous shard entropy)!" >&2
+          exit 1
+        fi
+      done
+    done
   }
   if [[ "${#SIM_5B_INDICES[@]}" -ge 2 ]]; then
-    verify_sim_shards_distinct "[5b/5]" "${SIM_5B_INDICES[0]}" "${SIM_5B_INDICES[1]}"
+    verify_sim_shards_distinct "[5b/5]" "${SIM_5B_INDICES[@]}"
   fi
   if [[ "${#SIM_5G_INDICES[@]}" -ge 2 ]]; then
-    verify_sim_shards_distinct "[5g/5]" "${SIM_5G_INDICES[0]}" "${SIM_5G_INDICES[1]}"
+    verify_sim_shards_distinct "[5g/5]" "${SIM_5G_INDICES[@]}"
   fi
 
   DAG_TOTAL_S=$((SECONDS - DAG_START_S))

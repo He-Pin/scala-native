@@ -1404,22 +1404,23 @@ private[scalanative] object Lower {
             )
           } else {
             helixLowering.genStoreWithBarriers(
-              buf,
-              n,
-              ty,
-              ptr,
-              slotPtr,
-              value,
-              storeVal,
-              memoryOrder,
-              access,
-              isHeapOrGlobal,
-              isWideRefSlot,
-              elideHelixSatb,
-              elideHelixCardMark,
-              helixGuaranteedInHeap,
-              currentDefn.get.name,
-              unwind
+              buf = buf,
+              n = n,
+              ty = ty,
+              origPtr = ptr,
+              slotPtr = slotPtr,
+              origValue = value,
+              storeVal = storeVal,
+              memoryOrder = memoryOrder,
+              isHeapOrGlobal = isHeapOrGlobal,
+              isTypedFieldOrArray = access != nir.MemoryAccess.Raw,
+              isWideRefSlot = isWideRefSlot,
+              elideSatb = elideHelixSatb,
+              elideCardMark = elideHelixCardMark,
+              guaranteedInHeap = helixGuaranteedInHeap,
+              currentDefnName = currentDefn.get.name,
+              unwind = unwind,
+              access = access
             )(fresh.get, srcPosition, scopeId)
           }
       }

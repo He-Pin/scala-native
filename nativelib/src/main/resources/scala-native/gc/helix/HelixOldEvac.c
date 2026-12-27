@@ -2073,6 +2073,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
         heap, /*pinRegions=*/false,
         /*scanSpecials=*/true, HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG, false);
     HelixStableRef_MarkRootsSTW(heap);
+    HelixVerify_CheckmarkFilterPostInitRootsSTW(heap);
 
     atomic_store_explicit(&heap->oldGcActive, true, memory_order_release);
     atomic_store_explicit(&heap->oldMarkingActive, true, memory_order_release);
@@ -2356,8 +2357,6 @@ final_mark_in_stw:;
         atomic_load_explicit(&fmState.reclaimCount, memory_order_acquire);
     uint32_t emptyReclaimed =
         atomic_load_explicit(&fmState.emptyReclaimed, memory_order_acquire);
-    uint32_t leafHitRegions =
-        atomic_load_explicit(&fmState.leafHitRegions, memory_order_acquire);
     if (deferredFinalReclaim > 0U) {
         HelixHeap_DeferFreeOldBatchSTW(heap, heap->oldReclaimIds,
                                        deferredFinalReclaim);
@@ -2375,9 +2374,11 @@ final_mark_in_stw:;
                                         deferredFinalReclaim, true);
         HelixHeap_RefillEmergencyReserve(heap);
     }
-    // Populate exact `r->liveBytes` for zero-deref marked `OLD_LEAF` regions
-    // concurrently outside STW right before Phase 2 Grouping.
-    if (leafHitRegions > 0U) {
+    // Prune dead pre-TAMS `allocBitmap` bits across `HELIX_BM_FULL` and
+    // surviving pre-TAMS Young/Survivor regions (before unblocking Young GCs)
+    // and populate exact `r->liveBytes` for zero-deref marked `OLD_LEAF`
+    // regions concurrently outside STW right before Phase 2 Grouping.
+    if (committed > 0U) {
         HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES,
                                   committed, false);
     }
@@ -3146,8 +3147,12 @@ final_mark_in_stw:;
             uint32_t scrubCount = 0U;
             for (uint32_t i = 0; i < group->count; i++) {
                 uint32_t rIdx = group->regionIds[i];
-                if (heap->csetTable[rIdx] == HELIX_CSET_OLD) {
-                    heap->csetTable[rIdx] = HELIX_CSET_NONE;
+                if (atomic_load_explicit(
+                        (_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                        memory_order_relaxed) == HELIX_CSET_OLD) {
+                    atomic_store_explicit(
+                        (_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                        HELIX_CSET_NONE, memory_order_release);
                     if (!HelixRegion_IsPinnedForDomain(
                             &heap->regions[rIdx], HELIX_CYCLE_PIN_OLD_GROUP)) {
                         heap->oldReclaimIds[deferredGroupReclaim++] = rIdx;

@@ -195,17 +195,22 @@ done < <(
        -name '*.c' | grep -v 'SafepointPollTrampoline' | sort
 )
 
-NCPU="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
-JOBS="${HELIX_TEST_JOBS:-$NCPU}"
-case "$JOBS" in
-  ''|*[!0-9]*) echo "ERROR: HELIX_TEST_JOBS must be a positive integer, got '$JOBS'" >&2; exit 2 ;;
-esac
-JOBS=$((10#$JOBS))
-if [[ "$JOBS" -lt 1 ]]; then
-  echo "ERROR: HELIX_TEST_JOBS must be >= 1, got '$JOBS'" >&2
-  exit 2
+source "$ROOT/scripts/helix-host-resources.sh"
+NCPU="$(helix_detect_effective_cpus)"
+MEM_GIB="$(helix_detect_effective_mem_gib)"
+if [[ "${HELIX_TEST_JOBS+x}" == "x" ]]; then
+  JOBS="$HELIX_TEST_JOBS"
+  case "$JOBS" in
+    ''|*[!0-9]*|??????????*) echo "ERROR: HELIX_TEST_JOBS must be an integer in 1..256, got '$JOBS'" >&2; exit 2 ;;
+  esac
+  JOBS=$((10#$JOBS))
+  if [[ "$JOBS" -lt 1 || "$JOBS" -gt 256 ]]; then
+    echo "ERROR: HELIX_TEST_JOBS must be in 1..256, got '$JOBS'" >&2
+    exit 2
+  fi
+else
+  JOBS="$(helix_calc_ram_jobs "$NCPU" "$MEM_GIB" 2 32)"
 fi
-if [[ "$JOBS" -gt 8 ]]; then JOBS=8; fi
 
 # Persistent incremental object cache keyed by compiler + flags (with `-MMD`
 # header dependency checks so header edits always recompile affected TUs).
@@ -381,7 +386,11 @@ else
 fi
 
 if [[ "$EXEC_MODE" == "auto" ]]; then
-  if [[ "$REPEAT" -eq 1 && "$NCPU" -ge 8 ]]; then
+  MIN_PAR_MEM=8
+  if [[ "$MODE" == "asan" || "$MODE" == "lsan" || "$MODE" == "tsan" ]]; then
+    MIN_PAR_MEM=12
+  fi
+  if [[ "$REPEAT" -eq 1 && "$NCPU" -ge 8 && "$MEM_GIB" -ge "$MIN_PAR_MEM" ]]; then
     EXEC_MODE="parallel"
   else
     EXEC_MODE="sequential"
@@ -410,11 +419,16 @@ for ((run_i = 1; run_i <= REPEAT; run_i++)); do
       echo "ERROR: '$OUT --list-suites' returned 0 suites." >&2
       exit 1
     fi
-    # Each suite runs with GC_NPROCS=4; cap concurrent suites to NCPU/4 so
-    # parallel fanout assertions (Test 35/42/44) never starve for cores.
-    SUITE_PAR=$(( NCPU / 4 ))
-    if [[ "$SUITE_PAR" -lt 2 ]]; then SUITE_PAR=2; fi
-    if [[ "$SUITE_PAR" -gt "${#SUITES[@]}" ]]; then SUITE_PAR="${#SUITES[@]}"; fi
+    # Each suite runs with GC_NPROCS=4; cap concurrent suites by both NCPU/4
+    # and effective RAM (strict floor = 1) so parallel fanout assertions never
+    # starve for cores and small-RAM CI containers never OOM under ASan/TSan.
+    SUITE_BY_CPU=$(( NCPU / 4 ))
+    [[ "$SUITE_BY_CPU" -lt 1 ]] && SUITE_BY_CPU=1
+    SUITE_GIB=4
+    if [[ "$MODE" == "asan" || "$MODE" == "lsan" || "$MODE" == "tsan" ]]; then
+      SUITE_GIB=6
+    fi
+    SUITE_PAR="$(helix_calc_ram_jobs "$SUITE_BY_CPU" "$MEM_GIB" "$SUITE_GIB" "${#SUITES[@]}")"
     SPIDS=()
     SLOGS=()
     SNAMES=()

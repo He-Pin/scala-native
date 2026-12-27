@@ -2828,8 +2828,11 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             bits &= bits - 1ULL;
             if (i >= committedEnd)
                 break;
-            if (heap->csetTable[i] == HELIX_CSET_YOUNG) {
-                heap->csetTable[i] = HELIX_CSET_NONE;
+            if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[i],
+                                     memory_order_relaxed) ==
+                HELIX_CSET_YOUNG) {
+                atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[i],
+                                      HELIX_CSET_NONE, memory_order_release);
                 if (!HelixRegion_IsPinnedForDomain(&heap->regions[i],
                                                    HELIX_CYCLE_PIN_YOUNG)) {
                     if (!canDeferReclaim || reclaimed < inlineTarget) {

@@ -1987,6 +1987,88 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
                                     "RAW_PTR targets unpinned CSet region";
                                 specErrA = inspectAddr;
                                 specErrB = rawVal;
+                                if (abortOnFail) {
+                                    uint32_t ownR = HelixHeap_RegionIndex(
+                                        heap, inspectAddr);
+                                    if (ownR < committed) {
+                                        HelixRegion *ownReg =
+                                            &heap->regions[ownR];
+                                        HelixRegion *dstReg =
+                                            &heap->regions[dstR];
+                                        char entryCls[96];
+                                        formatRttiClassName(sRtti, entryCls,
+                                                            sizeof(entryCls));
+                                        size_t ownG = HelixHeap_GranuleIndex(
+                                            heap, inspectAddr);
+                                        int ownLive =
+                                            (HelixHeap_HasOldMetadata(heap) &&
+                                             heap->liveBitmap.words != NULL &&
+                                             HelixBitmap_Test(&heap->liveBitmap,
+                                                              ownG))
+                                                ? 1
+                                                : 0;
+                                        fprintf(
+                                            stderr,
+                                            "[Helix GC|VERIFY RAW_PTR DIAG] "
+                                            "specIdx=%zu/%zu oldPrefix=%zu "
+                                            "entryObj=0x%llx inspectObj=0x%llx "
+                                            "entryCls=%s ownR=%u ownSt=%d "
+                                            "ownFlags=0x%x ownTams=0x%llx "
+                                            "ownLive=%d ownAlloc=%d "
+                                            "oldBmValid=%d oldMark=%d -> "
+                                            "rawVal=0x%llx dstR=%u dstSt=%d "
+                                            "dstFlags=0x%x dstCycPin=%u "
+                                            "dstPermPin=%u dstTransPin=%u\n",
+                                            i, heap->specialObjectCount,
+                                            heap->specialOldPrefix,
+                                            (unsigned long long)spAddr,
+                                            (unsigned long long)inspectAddr,
+                                            entryCls, ownR,
+                                            (int)atomic_load_explicit(
+                                                &ownReg->state,
+                                                memory_order_relaxed),
+                                            (unsigned)atomic_load_explicit(
+                                                &ownReg->regionFlags,
+                                                memory_order_relaxed),
+                                            (unsigned long long)
+                                                atomic_load_explicit(
+                                                    &ownReg->tams,
+                                                    memory_order_relaxed),
+                                            ownLive,
+                                            (heap->allocBitmap.words != NULL &&
+                                             HelixBitmap_Test(
+                                                 &heap->allocBitmap, ownG))
+                                                ? 1
+                                                : 0,
+                                            atomic_load_explicit(
+                                                &heap->oldLiveBitmapValid,
+                                                memory_order_relaxed)
+                                                ? 1
+                                                : 0,
+                                            atomic_load_explicit(
+                                                &heap->oldMarkingActive,
+                                                memory_order_relaxed)
+                                                ? 1
+                                                : 0,
+                                            (unsigned long long)rawVal, dstR,
+                                            (int)atomic_load_explicit(
+                                                &dstReg->state,
+                                                memory_order_relaxed),
+                                            (unsigned)atomic_load_explicit(
+                                                &dstReg->regionFlags,
+                                                memory_order_relaxed),
+                                            (unsigned)atomic_load_explicit(
+                                                &dstReg->cyclePinned,
+                                                memory_order_relaxed),
+                                            (unsigned)atomic_load_explicit(
+                                                &dstReg->permanentPinCount,
+                                                memory_order_relaxed),
+                                            (unsigned)atomic_load_explicit(
+                                                &dstReg->transientPinCount,
+                                                memory_order_relaxed));
+                                        fflush(stderr);
+                                    }
+                                }
                                 break;
                             }
                         }
@@ -2307,8 +2389,8 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             }
         }
     }
-    // 5a-2. Seed exact static/global/dynamic root sections (`__sn_globals`,
-    //       `runtimeClassPool`, `GCHooks`, small exact `customRoots`) BEFORE
+    // 5a-2. Seed exact static and global root sections (`__sn_globals`,
+    //       `runtimeClassPool`, small exact `customRoots`) BEFORE
     //       conservative stack/Zone scanning so live Old objects stay verified
     //       even during co-running Young GCs in Old Phase 1 Mark.
     gctx.seedSource = "exactSection";
@@ -2372,6 +2454,8 @@ typedef struct CheckmarkCtx {
     bool abortOnFail;
     bool failed;
     uintptr_t badObj;
+    const char *curVia;
+    Object *curParent;
     Object *inlineStack[1024];
     Object **stack;
     size_t count;
@@ -2385,6 +2469,8 @@ static void checkmarkInit(CheckmarkCtx *cctx, HelixHeap *heap,
     cctx->abortOnFail = abortOnFail;
     cctx->failed = false;
     cctx->badObj = 0U;
+    cctx->curVia = "init";
+    cctx->curParent = NULL;
     cctx->stack = cctx->inlineStack;
     cctx->count = 0U;
     cctx->cap = 1024U;
@@ -2501,13 +2587,49 @@ static void checkmarkMarkObject(CheckmarkCtx *cctx, Object *obj,
                                     ? HelixObject_RttiFromHeader(h)
                                     : NULL,
                                 clsName, sizeof(clsName));
+            char parentCls[96];
+            parentCls[0] = '\0';
+            uint32_t pRIdx = 0U;
+            int pSt = -1;
+            uintptr_t pTams = 0U;
+            int pLive = -1;
+            if (cctx->curParent != NULL &&
+                HelixHeap_ContainsPtr(cctx->heap, cctx->curParent)) {
+                uintptr_t ph = HelixObject_LoadHeaderRelaxed(cctx->curParent);
+                formatRttiClassName(
+                    (ph != 0U && !HelixObject_IsForwardedWord(ph))
+                        ? HelixObject_RttiFromHeader(ph)
+                        : NULL,
+                    parentCls, sizeof(parentCls));
+                pRIdx = HelixHeap_RegionIndex(cctx->heap,
+                                              (uintptr_t)cctx->curParent);
+                if (pRIdx < cctx->committed) {
+                    HelixRegion *pr = &cctx->heap->regions[pRIdx];
+                    pSt = (int)atomic_load_explicit(&pr->state,
+                                                    memory_order_relaxed);
+                    pTams =
+                        atomic_load_explicit(&pr->tams, memory_order_relaxed);
+                    pLive = (HelixHeap_HasOldMetadata(cctx->heap) &&
+                             cctx->heap->liveBitmap.words != NULL &&
+                             HelixBitmap_Test(
+                                 &cctx->heap->liveBitmap,
+                                 HelixHeap_GranuleIndex(
+                                     cctx->heap, (uintptr_t)cctx->curParent)))
+                                ? 1
+                                : 0;
+                }
+            }
             fprintf(stderr,
                     "[Helix GC|CHECKMARK FAILURE] Missed pre-TAMS live object "
                     "obj=0x%llx region=%u state=%d flags=0x%x tams=0x%llx "
-                    "class=%s\n",
+                    "class=%s (via=%s parent=0x%llx pCls=%s pR=%u pSt=%d "
+                    "pTams=0x%llx pLive=%d)\n",
                     (unsigned long long)addr, rIdx, (int)st,
                     atomic_load_explicit(&r->regionFlags, memory_order_relaxed),
-                    (unsigned long long)tams, clsName);
+                    (unsigned long long)tams, clsName,
+                    cctx->curVia ? cctx->curVia : "?",
+                    (unsigned long long)(uintptr_t)cctx->curParent, parentCls,
+                    pRIdx, pSt, (unsigned long long)pTams, pLive);
             fflush(stderr);
             abort();
         }
@@ -2715,6 +2837,177 @@ void HelixVerify_CheckmarkRecordInitRootsSTW(HelixHeap *heap) {
     HelixStableRef_VisitRootsSTW(heap, checkmarkRecordInitRootCb, NULL);
 }
 
+typedef struct CheckmarkPostInitCtx {
+    uintptr_t *sortedRoots;
+    size_t count;
+} CheckmarkPostInitCtx;
+
+// Zero-allocation, non-recursive O(N log N) in-place heapsort for STW use
+// (avoids glibc `qsort`'s internal `malloc` while mutators are paused).
+static void sortUintptrHeapsort(uintptr_t *a, size_t n) {
+    if (n < 2U) {
+        return;
+    }
+    for (size_t start = n / 2U; start > 0U;) {
+        start--;
+        size_t root = start;
+        for (;;) {
+            size_t child = root * 2U + 1U;
+            if (child >= n) {
+                break;
+            }
+            if (child + 1U < n && a[child] < a[child + 1U]) {
+                child++;
+            }
+            if (a[root] < a[child]) {
+                uintptr_t tmp = a[root];
+                a[root] = a[child];
+                a[child] = tmp;
+                root = child;
+            } else {
+                break;
+            }
+        }
+    }
+    for (size_t end = n - 1U; end > 0U; end--) {
+        uintptr_t tmp = a[end];
+        a[end] = a[0];
+        a[0] = tmp;
+        size_t root = 0U;
+        for (;;) {
+            size_t child = root * 2U + 1U;
+            if (child >= end) {
+                break;
+            }
+            if (child + 1U < end && a[child] < a[child + 1U]) {
+                child++;
+            }
+            if (a[root] < a[child]) {
+                uintptr_t s = a[root];
+                a[root] = a[child];
+                a[child] = s;
+                root = child;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+static void checkmarkPostInitRootCb(HelixHeap *heap, Object *obj,
+                                    void *rawCtx) {
+    (void)heap;
+    CheckmarkPostInitCtx *pctx = (CheckmarkPostInitCtx *)rawCtx;
+    if (obj == NULL || pctx->count == 0U) {
+        return;
+    }
+    uintptr_t target = (uintptr_t)obj;
+    if ((target & (uintptr_t)1U) != 0U) {
+        return;
+    }
+    size_t lo = 0U;
+    size_t hi = pctx->count;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1);
+        uintptr_t cur = pctx->sortedRoots[mid] & ~(uintptr_t)1U;
+        if (cur == target) {
+            // Every recorded root is `HELIX_ALLOC_ALIGNMENT`-aligned, so bit 0
+            // is guaranteed free for zero-allocation in-place marking.
+            pctx->sortedRoots[mid] = cur | (uintptr_t)1U;
+            return;
+        }
+        if (cur < target) {
+            lo = mid + 1U;
+        } else {
+            hi = mid;
+        }
+    }
+}
+
+void HelixVerify_CheckmarkFilterPostInitRootsSTW(HelixHeap *heap) {
+    if (LIKELY(heap == NULL ||
+               !atomic_load_explicit(&heap->checkmarkEnabled,
+                                     memory_order_relaxed) ||
+               heap->checkmarkInitRootCount == 0U)) {
+        return;
+    }
+    sortUintptrHeapsort(heap->checkmarkInitRoots, heap->checkmarkInitRootCount);
+    size_t uniqueCount = 0U;
+    for (size_t i = 0U; i < heap->checkmarkInitRootCount; i++) {
+        uintptr_t v = heap->checkmarkInitRoots[i] & ~(uintptr_t)1U;
+        if (uniqueCount == 0U ||
+            v != heap->checkmarkInitRoots[uniqueCount - 1U]) {
+            heap->checkmarkInitRoots[uniqueCount++] = v;
+        }
+    }
+    heap->checkmarkInitRootCount = uniqueCount;
+
+    CheckmarkPostInitCtx pctx = {
+        .sortedRoots = heap->checkmarkInitRoots,
+        .count = uniqueCount,
+    };
+    HelixRoots_ScanAll(heap, /*pinRegions=*/false, HELIX_ROOT_FILTER_ALL, -1,
+                       checkmarkPostInitRootCb, &pctx);
+    HelixStableRef_VisitRootsSTW(heap, checkmarkPostInitRootCb, &pctx);
+
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    size_t kept = 0U;
+    for (size_t i = 0U; i < uniqueCount; i++) {
+        uintptr_t raw = heap->checkmarkInitRoots[i];
+        if ((raw & (uintptr_t)1U) == 0U) {
+            // Mutated during Init-Old-Mark STW while all Managed execution was
+            // stopped: strictly a transient C scratch word below a frozen Scala
+            // frame on an `Unmanaged` thread executing `@blocking` FFI / Admit.
+            continue;
+        }
+        uintptr_t addr = raw & ~(uintptr_t)1U;
+        heap->checkmarkInitRoots[kept++] = addr;
+        if (HelixHeap_HasOldMetadata(heap) && heap->liveBitmap.words != NULL &&
+            HelixHeap_ContainsAddr(heap, addr)) {
+            uint32_t rIdx = HelixHeap_RegionIndex(heap, addr);
+            if (rIdx < committed) {
+                HelixRegion *r = &heap->regions[rIdx];
+                HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                    &r->state, memory_order_relaxed);
+                uintptr_t top =
+                    atomic_load_explicit(&r->top, memory_order_relaxed);
+                uintptr_t tams =
+                    atomic_load_explicit(&r->tams, memory_order_relaxed);
+                if ((st == HELIX_REGION_OLD ||
+                     st == HELIX_REGION_HUMONGOUS_START) &&
+                    addr < top && addr < tams &&
+                    atomic_load_explicit(&r->bitmapState,
+                                         memory_order_acquire) ==
+                        HELIX_BM_FULL) {
+                    size_t g = HelixHeap_GranuleIndex(heap, addr);
+                    if (!HelixBitmap_Test(&heap->liveBitmap, g)) {
+                        uintptr_t h =
+                            HelixObject_LoadHeaderRelaxed((const Object *)addr);
+                        if (h == 0U || HelixObject_IsForwardedWord(h)) {
+                            continue;
+                        }
+                        char clsName[96];
+                        formatRttiClassName(HelixObject_RttiFromHeader(h),
+                                            clsName, sizeof(clsName));
+                        fprintf(stderr,
+                                "[Helix GC|CHECKMARK INIT FAILURE] Stable t=0 "
+                                "BM_FULL root missed by ScanOldMarkRootsSTW "
+                                "obj=0x%llx region=%u state=%d flags=0x%x "
+                                "tams=0x%llx class=%s\n",
+                                (unsigned long long)addr, rIdx, (int)st,
+                                (unsigned)atomic_load_explicit(
+                                    &r->regionFlags, memory_order_relaxed),
+                                (unsigned long long)tams, clsName);
+                        fflush(stderr);
+                        abort();
+                    }
+                }
+            }
+        }
+    }
+    heap->checkmarkInitRootCount = kept;
+}
+
 bool HelixVerify_CheckmarkFinalMarkSTWEx(HelixHeap *heap, bool abortOnFail,
                                          uintptr_t *outBadObj) {
     if (outBadObj != NULL) {
@@ -2736,18 +3029,22 @@ bool HelixVerify_CheckmarkFinalMarkSTWEx(HelixHeap *heap, bool abortOnFail,
     // 1. Seed ONLY from true independent root sets (NEVER self-seed from
     //    `heap->liveBitmap`, which is the artifact under test!):
     //    (a) Exact live roots at Final-Mark STW: 3 managed TLS GC slots of
-    //        every non-host mutator thread, all `customRoots` (wide + 32-bit
-    //        compressed), and `GCHooks` dynamic roots (no conservative OS
-    //        thread stack scan at t=1, avoiding false positives from
-    //        uninitialized stack residue / ASan redzones below Init-Old-Mark's
-    //        SP holding dead pre-TAMS words).
+    //        every non-host mutator thread plus exact `customRoots` (wide +
+    //        32-bit compressed, excluding `HELIX_ROOT_FLAG_ZONE_ARENA` C-heap
+    //        arenas and conservative `GCHooks` dynamic roots, which are
+    //        captured conservatively at t=0 in `checkmarkInitRoots` with no
+    //        conservative OS thread stack scan at t=1).
     //    (b) Independent Init-Old-Mark t=0 Yuasa SATB snapshot
     //        (`heap->checkmarkInitRoots[]`: conservative OS thread stacks,
     //        saved registers, TLS, customRoots, and GCHooks captured at t=0),
     //        filtering out Young regions reclaimed/reused during Phase 1
     //        (`tams == base => addr >= tams`) or scrubbed forwarded shells.
     HelixHeap_FlushAllMutatorSpecialBufsSTW(heap);
+    cctx.curVia = "exactRoot";
+    cctx.curParent = NULL;
     HelixRoots_ScanExactRootsSTW(heap, checkmarkRootCb, &cctx);
+    cctx.curVia = "initRoot";
+    cctx.curParent = NULL;
     for (size_t i = 0U; i < heap->checkmarkInitRootCount && !cctx.failed; i++) {
         uintptr_t addr = heap->checkmarkInitRoots[i];
         if (!HelixHeap_ContainsAddr(heap, addr)) {
@@ -2788,6 +3085,8 @@ bool HelixVerify_CheckmarkFinalMarkSTWEx(HelixHeap *heap, bool abortOnFail,
     //    regions so newly allocated `SuspendedStacks` (`ObjectTracer`) and
     //    conservative-field objects are pushed onto `cctx.stack` for full
     //    transitive scanning.
+    cctx.curVia = "postTamsSeed";
+    cctx.curParent = NULL;
     for (uint32_t rIdx = 0U; rIdx < committed && !cctx.failed; rIdx++) {
         HelixRegion *r = &heap->regions[rIdx];
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
@@ -2848,10 +3147,13 @@ bool HelixVerify_CheckmarkFinalMarkSTWEx(HelixHeap *heap, bool abortOnFail,
         Rtti *rtti = HelixObject_RttiFromHeader(h);
         bool objIncludeSoft =
             !helix_shouldDeferReferenceKind(heap, Rtti_ReferenceKind(rtti));
+        cctx.curParent = obj;
+        cctx.curVia = "preciseSlot";
         visitObjectPreciseSlotsRange(heap, obj, 0U, UINTPTR_MAX, objIncludeSoft,
                                      HELIX_VISIT_STRONG, checkmarkSlotVisitor,
                                      &cctx);
         if (!cctx.failed) {
+            cctx.curVia = "conservativeOrTracer";
             helix_scanObjectConservativeFields(
                 heap, obj, /*pinRegions=*/false, /*allowObjectTracer=*/true,
                 /*skipAboveTams=*/false, HELIX_ROOT_FILTER_ALL, -1,

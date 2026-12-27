@@ -694,6 +694,9 @@ typedef struct SpecialScanCtx {
     HelixLocalStack *rawYoungStack;
     bool scannedAnyRange;
     bool hitYoungGen;
+    uint8_t rawPtrFollowDepth;
+    Object *ownerObj;
+    Object *lastRawBp;
     uint64_t scannedBytes;
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
     HelixPreciseRootList *preciseOut;

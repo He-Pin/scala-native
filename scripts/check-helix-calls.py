@@ -182,6 +182,30 @@ ANNOT_BITCAST_ENTRY_RE = re.compile(
 )
 
 
+def normalize_ir_symbol(name: str) -> str:
+    """
+    Normalizes Darwin Mach-O ASM-alias IR symbol names (e.g. `\\01_write`,
+    `\\01_write$NOCANCEL`, `\\01_fwrite$UNIX2003`, `\\01__exit`) to their
+    canonical C symbol names (`write`, `fwrite`, `_exit`) so allowlists and
+    denylists apply identically across Linux ELF and macOS Mach-O IR.
+    """
+    if name.startswith(r"\01_"):
+        name = name[4:]
+    elif name.startswith("\x01_"):
+        name = name[2:]
+    if "$" in name:
+        base, suffix = name.split("$", 1)
+        if base and (
+            suffix.startswith("NOCANCEL")
+            or suffix.startswith("UNIX2003")
+            or suffix.startswith("DARWIN_EXTSN")
+            or suffix.startswith("INODE64")
+            or suffix.startswith("LDBL128")
+        ):
+            name = base
+    return name
+
+
 def is_benign_llvm_intrinsic(name: str) -> bool:
     return any(name.startswith(p) for p in LLVM_INTRINSIC_BENIGN_PREFIXES)
 
@@ -209,12 +233,12 @@ class CallGraph:
         if m_ann and checked_str_globals:
             body = m_ann.group(1)
             for m_e in ANNOT_ENTRY_RE.finditer(body):
-                fn = m_e.group(1) or m_e.group(2)
+                fn = normalize_ir_symbol(m_e.group(1) or m_e.group(2))
                 sglob = m_e.group(3) or m_e.group(4)
                 if sglob in checked_str_globals:
                     self.checked_funcs.add(fn)
             for m_e in ANNOT_BITCAST_ENTRY_RE.finditer(body):
-                fn = m_e.group(1) or m_e.group(2)
+                fn = normalize_ir_symbol(m_e.group(1) or m_e.group(2))
                 sglob = m_e.group(3) or m_e.group(4)
                 if sglob in checked_str_globals:
                     self.checked_funcs.add(fn)
@@ -223,7 +247,7 @@ class CallGraph:
         for line in ir_text.splitlines():
             m_def = DEFINE_RE.match(line)
             if m_def:
-                cur_fn = m_def.group(1) or m_def.group(2)
+                cur_fn = normalize_ir_symbol(m_def.group(1) or m_def.group(2))
                 self.defined.add(cur_fn)
                 self.callees.setdefault(cur_fn, set())
                 continue
@@ -247,14 +271,14 @@ class CallGraph:
 
             m_bc = BITCAST_CALLEE_RE.search(call_head)
             if m_bc:
-                callee = m_bc.group(1) or m_bc.group(2)
+                callee = normalize_ir_symbol(m_bc.group(1) or m_bc.group(2))
                 if not is_benign_llvm_intrinsic(callee):
                     self.callees[cur_fn].add(callee)
                 continue
 
             m_dir = DIRECT_CALLEE_RE.search(call_head)
             if m_dir:
-                callee = m_dir.group(1) or m_dir.group(2)
+                callee = normalize_ir_symbol(m_dir.group(1) or m_dir.group(2))
                 if not is_benign_llvm_intrinsic(callee):
                     self.callees[cur_fn].add(callee)
                 continue
@@ -434,13 +458,150 @@ define void @HelixSynchronizer_Acquire() {
 
 
 def compile_tu_to_ir(
-    cc: str, src: Path, out_ll: Path, flags: List[str]
+    cc: str, src: Path, out_ll: Path, flags: List[str], tmp_dir: Path
 ) -> Tuple[Path, Optional[str]]:
     cmd = [cc, "-std=gnu11", "-O1", "-emit-llvm", "-S", *flags, str(src), "-o", str(out_ll)]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    env = os.environ.copy()
+    env["TMPDIR"] = str(tmp_dir)
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
     if res.returncode != 0:
         return out_ll, f"Failed emitting LLVM IR for {src.name}:\n{res.stderr}"
     return out_ll, None
+
+
+def _iter_cgroup_ancestor_paths(mount_root: str, rel_path: str) -> List[str]:
+    paths: List[str] = []
+    cur = rel_path.strip()
+    if cur:
+        for _ in range(32):
+            joined = os.path.normpath(mount_root + "/" + cur.lstrip("/"))
+            if joined not in paths:
+                paths.append(joined)
+            if cur in ("", "/"):
+                break
+            cur = cur.rsplit("/", 1)[0] or "/"
+    if mount_root not in paths:
+        paths.append(mount_root)
+    return paths
+
+
+def _read_self_cgroup_paths() -> Tuple[str, str, str]:
+    v2_rel, v1_cpu_rel, v1_mem_rel = "", "", ""
+    if os.path.exists("/proc/self/cgroup"):
+        try:
+            for line in Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines():
+                parts = line.split(":", 2)
+                if len(parts) != 3:
+                    continue
+                hid, ctrls, rel = parts
+                if hid == "0" and ctrls == "":
+                    v2_rel = rel
+                else:
+                    ctrl_set = set(ctrls.split(","))
+                    if "cpu" in ctrl_set:
+                        v1_cpu_rel = rel
+                    if "memory" in ctrl_set:
+                        v1_mem_rel = rel
+        except OSError:
+            pass
+    return v2_rel, v1_cpu_rel, v1_mem_rel
+
+
+def _detect_effective_cpus() -> int:
+    cpus = os.cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            aff = len(os.sched_getaffinity(0))  # type: ignore[attr-defined]
+            if aff >= 1:
+                cpus = min(cpus, aff)
+        except OSError:
+            pass
+    v2_rel, v1_cpu_rel, _ = _read_self_cgroup_paths()
+    if os.path.isdir("/sys/fs/cgroup"):
+        for cg_dir in _iter_cgroup_ancestor_paths("/sys/fs/cgroup", v2_rel):
+            cpu_max = Path(cg_dir) / "cpu.max"
+            if cpu_max.exists():
+                try:
+                    parts = cpu_max.read_text(encoding="utf-8").strip().split()
+                    if len(parts) == 2 and parts[0] != "max":
+                        q, p = int(parts[0], 10), int(parts[1], 10)
+                        if q > 0 and p > 0:
+                            cpus = min(cpus, max(1, (q + p - 1) // p))
+                except (OSError, ValueError):
+                    pass
+    for v1_base in ("/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpu,cpuacct"):
+        if os.path.isdir(v1_base):
+            for cg_dir in _iter_cgroup_ancestor_paths(v1_base, v1_cpu_rel):
+                qf = Path(cg_dir) / "cpu.cfs_quota_us"
+                pf = Path(cg_dir) / "cpu.cfs_period_us"
+                if qf.exists() and pf.exists():
+                    try:
+                        q = int(qf.read_text(encoding="utf-8").strip(), 10)
+                        p = int(pf.read_text(encoding="utf-8").strip(), 10)
+                        if q > 0 and p > 0:
+                            cpus = min(cpus, max(1, (q + p - 1) // p))
+                    except (OSError, ValueError):
+                        pass
+    return max(1, cpus)
+
+
+def _detect_effective_mem_gib() -> int:
+    mem_mib = 0
+    if sys.platform == "darwin" or sys.platform.startswith("freebsd"):
+        for key in ("hw.memsize", "hw.physmem"):
+            try:
+                out = subprocess.check_output(
+                    ["sysctl", "-n", key], text=True, stderr=subprocess.DEVNULL
+                ).strip()
+                mem_mib = int(out, 10) // (1024 * 1024)
+                if mem_mib > 0:
+                    break
+            except (OSError, ValueError, subprocess.SubprocessError):
+                mem_mib = 0
+    elif os.path.exists("/proc/meminfo"):
+        try:
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        mem_mib = int(parts[1], 10) // 1024
+                    break
+        except (OSError, ValueError):
+            mem_mib = 0
+    if mem_mib <= 0:
+        mem_mib = 4096
+    v2_rel, _, v1_mem_rel = _read_self_cgroup_paths()
+    cg_mem_files: List[Path] = []
+    if os.path.isdir("/sys/fs/cgroup"):
+        for cg_dir in _iter_cgroup_ancestor_paths("/sys/fs/cgroup", v2_rel):
+            cg_mem_files.append(Path(cg_dir) / "memory.max")
+    if os.path.isdir("/sys/fs/cgroup/memory"):
+        for cg_dir in _iter_cgroup_ancestor_paths("/sys/fs/cgroup/memory", v1_mem_rel):
+            cg_mem_files.append(Path(cg_dir) / "memory.limit_in_bytes")
+    for cg_path in cg_mem_files:
+        if cg_path.exists():
+            try:
+                raw = cg_path.read_text(encoding="utf-8").strip()
+                if raw and raw != "max" and raw.isascii() and raw.isdigit():
+                    cg_mib = int(raw, 10) // (1024 * 1024)
+                    if 0 < cg_mib < mem_mib:
+                        mem_mib = cg_mib
+            except (OSError, ValueError):
+                pass
+    gib = max(1, (mem_mib + 192) // 1024)
+    limit_env = os.environ.get("HELIX_MEM_LIMIT_GIB")
+    if limit_env is not None:
+        if (
+            not (limit_env.isascii() and limit_env.isdigit())
+            or len(limit_env) > 7
+            or int(limit_env, 10) < 1
+            or int(limit_env, 10) > 1048576
+        ):
+            raise ValueError(
+                f"HELIX_MEM_LIMIT_GIB must be an integer in 1..1048576, got {limit_env!r}"
+            )
+        gib = min(gib, int(limit_env, 10))
+    return max(1, gib)
 
 
 def main() -> int:
@@ -449,9 +610,19 @@ def main() -> int:
     )
     parser.add_argument("--cc", default=os.environ.get("CC", "clang"))
     parser.add_argument("--root", default=str(Path(__file__).resolve().parent.parent))
-    parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 4, 8))
+    parser.add_argument("--jobs", type=int, default=None)
     parser.add_argument("--dump-graph", action="store_true")
     args = parser.parse_args()
+    try:
+        mem_gib = _detect_effective_mem_gib()
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    if args.jobs is None:
+        args.jobs = max(1, min(_detect_effective_cpus(), max(1, mem_gib // 2), 32))
+    elif args.jobs < 1 or args.jobs > 256:
+        print(f"ERROR: --jobs must be in 1..256, got {args.jobs}", file=sys.stderr)
+        return 2
 
     run_negative_self_tests()
 
@@ -492,7 +663,7 @@ def main() -> int:
         cg = CallGraph()
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
             futs = [
-                ex.submit(compile_tu_to_ir, args.cc, src, tmp_dir / f"{src.stem}.ll", flags)
+                ex.submit(compile_tu_to_ir, args.cc, src, tmp_dir / f"{src.stem}.ll", flags, tmp_dir)
                 for src in c_files
             ]
             for fut in concurrent.futures.as_completed(futs):

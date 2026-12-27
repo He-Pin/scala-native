@@ -98,6 +98,14 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
 // Init-Old-Mark's SP. No-op when `!heap->checkmarkEnabled`.
 void HelixVerify_CheckmarkRecordInitRootsSTW(HelixHeap *heap);
 
+// Post-ScanOldMarkRootsSTW t=0 filter & immediate invariant check inside
+// Init-Old-Mark STW: intersects pre-scan and post-scan roots (`R_pre ∩ R_post`)
+// to discard transient C scratch words mutated concurrently below frozen Scala
+// frames by `Unmanaged` threads executing `@blocking` FFI / `Admit` waits, and
+// verifies every stable pre-TAMS `HELIX_BM_FULL` root already has
+// `liveBitmap == 1`. No-op when `!heap->checkmarkEnabled`.
+void HelixVerify_CheckmarkFilterPostInitRootsSTW(HelixHeap *heap);
+
 // Zero-extra-RAM Final-Mark shadow checkmark verifier (reuses idle
 // `heap->scannedBitmap` inside Final-Mark STW to verify transitive reachability
 // closure: `checkmark == 1 => liveBitmap == 1 || addr >= tams`).

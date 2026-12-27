@@ -72,6 +72,15 @@ private[scalanative] final class HelixLowering(
   private val nullCheckOnlyLocals = mutable.Set.empty[nir.Local]
   private val nullComparedLocals = mutable.Set.empty[nir.Local]
   private val sameBlockSafepointFreeLocals = mutable.Set.empty[nir.Local]
+  private val ptrtointRefLocals = mutable.Set.empty[nir.Local]
+  private val precomputedStackLocals = mutable.Set.empty[nir.Local]
+
+  private def isPointerSizedIntType(ty: nir.Type): Boolean = ty match {
+    case nir.Type.Size => true
+    case nir.Type.Long => !platform.is32Bit
+    case nir.Type.Int  => platform.is32Bit
+    case _             => false
+  }
 
   def clearSafepointState(): Unit = {
     freshYoungObjects.clear()
@@ -97,6 +106,8 @@ private[scalanative] final class HelixLowering(
     nullCheckOnlyLocals.clear()
     nullComparedLocals.clear()
     sameBlockSafepointFreeLocals.clear()
+    ptrtointRefLocals.clear()
+    precomputedStackLocals.clear()
   }
 
   def markCurrentBlockReachable(reachable: Boolean): Unit =
@@ -415,6 +426,403 @@ private[scalanative] final class HelixLowering(
               }
               if (safe) sameBlockSafepointFreeLocals += r
             }
+          }
+        }
+      }
+    }
+
+    // Pre-compute intra-method `Ptrtoint` locals derived from managed object
+    // references (propagated across Bitcast/Copy/As/Field/Elem/BoxedPtr/Var/
+    // local-stackalloc/block-params and pointer-preserving integer casts/
+    // tag-arithmetic) so raw integer `Op.Store`s into non-stack memory still
+    // emit SATB + Card write barriers across both Release and Debug/NoOpt modes.
+    def isBoxedPtrToIntSig(sig: nir.Sig): Boolean = sig.unmangled match {
+      case nir.Sig.Method("toLong" | "toInt", _, _) => true
+      case _                                        => false
+    }
+    def isBoxedPtrToIntTarget(owner: nir.Global.Top, sig: nir.Sig): Boolean =
+      owner == nir.Rt.BoxedPtr.name && isBoxedPtrToIntSig(sig)
+    def isPtrCarrierIntType(ty: nir.Type): Boolean =
+      ty == nir.Type.Long || isPointerSizedIntType(ty)
+    val mayHavePtrtoint = cfg.all.exists { blk =>
+      blk.insts.exists {
+        case nir.Inst.Let(_, nir.Op.Conv(nir.Conv.Ptrtoint, _, _), _) => true
+        case nir.Inst.Let(_, nir.Op.Method(_, sig), _)                =>
+          isBoxedPtrToIntSig(sig)
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(
+                _,
+                nir.Val.Global(nir.Global.Member(top: nir.Global.Top, sig), _),
+                _
+              ),
+              _
+            ) =>
+          isBoxedPtrToIntTarget(top, sig)
+        case _ => false
+      }
+    }
+    val methodTargets = mutable.LongMap.empty[(nir.Global.Top, nir.Sig)]
+    if (mayHavePtrtoint) {
+      cfg.all.foreach { blk =>
+        blk.insts.foreach {
+          case nir.Inst.Let(id, nir.Op.Method(obj, sig), _) =>
+            obj.ty match {
+              case refty: nir.Type.RefKind =>
+                methodTargets(id.id) = (refty.className, sig)
+              case _ => ()
+            }
+          case _ => ()
+        }
+      }
+      var methodChanged = true
+      while (methodChanged) {
+        methodChanged = false
+        cfg.all.foreach { blk =>
+          blk.insts.foreach {
+            case nir.Inst.Let(id, nir.Op.Copy(nir.Val.Local(srcId, _)), _) if !methodTargets.contains(id.id) =>
+              methodTargets.get(srcId.id).foreach { target =>
+                methodTargets(id.id) = target
+                methodChanged = true
+              }
+            case nir.Inst.Let(
+                  id,
+                  nir.Op.Conv(nir.Conv.Bitcast, _, nir.Val.Local(srcId, _)),
+                  _
+                ) if !methodTargets.contains(id.id) =>
+              methodTargets.get(srcId.id).foreach { target =>
+                methodTargets(id.id) = target
+                methodChanged = true
+              }
+            case _ => ()
+          }
+        }
+      }
+    }
+    def resolveCallTarget(ptr: nir.Val): Option[(nir.Global.Top, nir.Sig)] =
+      ptr match {
+        case nir.Val.Global(nir.Global.Member(top: nir.Global.Top, sig), _) =>
+          Some((top, sig))
+        case nir.Val.Local(id, _) =>
+          methodTargets.get(id.id)
+        case _ =>
+          None
+      }
+    val hasPtrtoint = mayHavePtrtoint && (
+      methodTargets.valuesIterator.exists {
+        case (owner, sig) => isBoxedPtrToIntTarget(owner, sig)
+      } || cfg.all.exists { blk =>
+        blk.insts.exists {
+          case nir.Inst.Let(_, nir.Op.Conv(nir.Conv.Ptrtoint, _, _), _) => true
+          case nir.Inst.Let(_, nir.Op.Call(_, ptr, _), _)               =>
+            resolveCallTarget(ptr).exists {
+              case (owner, sig) => isBoxedPtrToIntTarget(owner, sig)
+            }
+          case _ => false
+        }
+      }
+    )
+    if (hasPtrtoint) {
+      val refDerivedPtrs = mutable.Set.empty[nir.Local]
+      val boxedManagedRefs = mutable.Set.empty[nir.Local]
+      val localStackRoots = mutable.LongMap.empty[nir.Local]
+      val stackBoxedPtrs = mutable.Set.empty[nir.Local]
+      def stackRootOf(v: nir.Val): Option[nir.Local] = v match {
+        case nir.Val.Local(id, _) => localStackRoots.get(id.id)
+        case _                    => None
+      }
+      def isManagedRefDerived(v: nir.Val): Boolean = v match {
+        case nir.Val.Local(id, _) if refDerivedPtrs.contains(id) =>
+          true
+        case _ =>
+          v.ty.isInstanceOf[nir.Type.RefKind] &&
+            !isBoxedPtrType(v.ty) &&
+            !isHelixConstantNonHeap(v) &&
+            !programAnalysis.isImmortalOrOffHeapType(v.ty)
+      }
+      def isBoxedManagedRefVal(v: nir.Val): Boolean = v match {
+        case nir.Val.Local(id, _) if boxedManagedRefs.contains(id) =>
+          true
+        case nir.Val.Local(id, _) if stackBoxedPtrs.contains(id) =>
+          false
+        case _ =>
+          // Any non-null `BoxedPtr` (`scala.scalanative.unsafe.Ptr`) not
+          // provably constructed solely from a local `stackalloc` (e.g.
+          // loaded from a heap field or passed as a parameter) may point into
+          // the GC heap, so `.toLong`/`.toInt` on it must be tracked.
+          isBoxedPtrType(v.ty) && !isHelixConstantNonHeap(v)
+      }
+      def isPtrtointRefVal(v: nir.Val): Boolean = v match {
+        case nir.Val.Local(id, _) => ptrtointRefLocals.contains(id)
+        case _                    => false
+      }
+      def isSmallTagExtractMask(v: nir.Val): Boolean = {
+        def isContiguousLowMask(c: Long): Boolean =
+          c >= 0L && c <= 0xffffL && ((c & (c + 1L)) == 0L)
+        v match {
+          case nir.Val.Int(c)  => isContiguousLowMask(c.toLong)
+          case nir.Val.Long(c) => isContiguousLowMask(c)
+          case nir.Val.Size(c) => isContiguousLowMask(c)
+          case _               => false
+        }
+      }
+      def propagateNextArgs(next: nir.Next): Boolean = next match {
+        case nir.Next.Label(target, args) =>
+          var added = false
+          cfg.blockOption(target).foreach { targetBlk =>
+            val pit = targetBlk.params.iterator
+            val ait = args.iterator
+            while (pit.hasNext && ait.hasNext) {
+              val param = pit.next()
+              val arg = ait.next()
+              if (isManagedRefDerived(arg) && refDerivedPtrs.add(param.id)) {
+                added = true
+              }
+              if (isBoxedManagedRefVal(arg) && boxedManagedRefs.add(param.id)) {
+                added = true
+              }
+              if (isPtrCarrierIntType(param.ty) &&
+                  isPtrtointRefVal(arg) &&
+                  ptrtointRefLocals.add(param.id)) {
+                added = true
+              }
+            }
+          }
+          added
+        case _ =>
+          false
+      }
+      var changed = true
+      while (changed) {
+        changed = false
+        cfg.all.foreach { blk =>
+          blk.insts.foreach {
+            case nir.Inst.Let(id, op, _) =>
+              op match {
+                case _: nir.Op.Stackalloc =>
+                  if (!localStackRoots.contains(id.id)) {
+                    localStackRoots(id.id) = id
+                    precomputedStackLocals += id
+                    changed = true
+                  }
+                case nir.Op.Copy(src) =>
+                  stackRootOf(src).foreach { root =>
+                    if (!localStackRoots.contains(id.id)) {
+                      localStackRoots(id.id) = root
+                      precomputedStackLocals += id
+                      changed = true
+                    }
+                  }
+                  if (isManagedRefDerived(src) && refDerivedPtrs.add(id))
+                    changed = true
+                  if (isBoxedManagedRefVal(src) && boxedManagedRefs.add(id))
+                    changed = true
+                  if (isPtrCarrierIntType(src.ty) &&
+                      isPtrtointRefVal(src) &&
+                      ptrtointRefLocals.add(id))
+                    changed = true
+                case nir.Op.Conv(nir.Conv.Bitcast, dstTy, src) =>
+                  stackRootOf(src).foreach { root =>
+                    if (!localStackRoots.contains(id.id)) {
+                      localStackRoots(id.id) = root
+                      precomputedStackLocals += id
+                      changed = true
+                    }
+                  }
+                  if ((dstTy == nir.Type.Ptr || dstTy
+                        .isInstanceOf[nir.Type.RefKind]) &&
+                      isManagedRefDerived(src) && refDerivedPtrs.add(id))
+                    changed = true
+                  if (isBoxedPtrType(dstTy) &&
+                      isBoxedManagedRefVal(src) && boxedManagedRefs.add(id))
+                    changed = true
+                  if (isPtrCarrierIntType(dstTy) &&
+                      isPtrtointRefVal(src) &&
+                      ptrtointRefLocals.add(id))
+                    changed = true
+                case nir.Op.As(dstTy, src) =>
+                  stackRootOf(src).foreach { root =>
+                    if (!localStackRoots.contains(id.id)) {
+                      localStackRoots(id.id) = root
+                      precomputedStackLocals += id
+                      changed = true
+                    }
+                  }
+                  if ((dstTy == nir.Type.Ptr || dstTy
+                        .isInstanceOf[nir.Type.RefKind]) &&
+                      isManagedRefDerived(src) && refDerivedPtrs.add(id))
+                    changed = true
+                  if (isBoxedPtrType(dstTy) &&
+                      isBoxedManagedRefVal(src) && boxedManagedRefs.add(id))
+                    changed = true
+                case nir.Op.Box(boxTy, src) if isBoxedPtrType(boxTy) =>
+                  if (isManagedRefDerived(src)) {
+                    if (boxedManagedRefs.add(id)) changed = true
+                  } else if (stackRootOf(src).isDefined &&
+                      !boxedManagedRefs.contains(id)) {
+                    if (stackBoxedPtrs.add(id)) changed = true
+                  }
+                case nir.Op.Unbox(boxTy, box) if isBoxedPtrType(boxTy) && isBoxedManagedRefVal(box) =>
+                  if (refDerivedPtrs.add(id)) changed = true
+                case nir.Op.Fieldload(nir.Type.Ptr, box, _) if isBoxedManagedRefVal(box) =>
+                  if (refDerivedPtrs.add(id)) changed = true
+                case nir.Op.Call(
+                      nir.Type.Function(_, retTy),
+                      ptr,
+                      args
+                    ) =>
+                  resolveCallTarget(ptr).foreach {
+                    case (owner, sig) =>
+                      if (owner == nir.Rt.BoxedPtr.name) {
+                        if (sig.isCtor) {
+                          args match {
+                            case Seq(nir.Val.Local(boxId, _), rawArg) =>
+                              if (isManagedRefDerived(rawArg)) {
+                                if (boxedManagedRefs.add(boxId)) changed = true
+                              } else if (stackRootOf(rawArg).isDefined &&
+                                  !boxedManagedRefs.contains(boxId)) {
+                                if (stackBoxedPtrs.add(boxId)) changed = true
+                              }
+                            case _ => ()
+                          }
+                        } else if (isBoxedPtrToIntTarget(owner, sig) &&
+                            isPtrCarrierIntType(retTy) &&
+                            args.headOption.exists(isBoxedManagedRefVal)) {
+                          if (ptrtointRefLocals.add(id)) changed = true
+                        } else if (isBoxedPtrType(retTy) &&
+                            args.headOption.exists(isBoxedManagedRefVal)) {
+                          if (boxedManagedRefs.add(id)) changed = true
+                        } else if (retTy == nir.Type.Ptr &&
+                            args.headOption.exists(isBoxedManagedRefVal)) {
+                          if (refDerivedPtrs.add(id)) changed = true
+                        }
+                      } else {
+                        sig.unmangled match {
+                          case nir.Sig.Method("fromRawPtr" | "boxToPtr", _, _) if isBoxedPtrType(retTy) =>
+                            if (args.exists(isManagedRefDerived)) {
+                              if (boxedManagedRefs.add(id)) changed = true
+                            } else if (args.exists(stackRootOf(_).isDefined) &&
+                                !boxedManagedRefs.contains(id)) {
+                              if (stackBoxedPtrs.add(id)) changed = true
+                            }
+                          case nir.Sig.Method("toRawPtr" | "unboxToPtr", _, _)
+                              if retTy == nir.Type.Ptr &&
+                                args.exists(isBoxedManagedRefVal) =>
+                            if (refDerivedPtrs.add(id)) changed = true
+                          case _ => ()
+                        }
+                      }
+                  }
+                case nir.Op.Field(src, _) =>
+                  stackRootOf(src).foreach { root =>
+                    if (!localStackRoots.contains(id.id)) {
+                      localStackRoots(id.id) = root
+                      precomputedStackLocals += id
+                      changed = true
+                    }
+                  }
+                  if (isManagedRefDerived(src) && refDerivedPtrs.add(id))
+                    changed = true
+                case nir.Op.Elem(_, src, _) =>
+                  stackRootOf(src).foreach { root =>
+                    if (!localStackRoots.contains(id.id)) {
+                      localStackRoots(id.id) = root
+                      precomputedStackLocals += id
+                      changed = true
+                    }
+                  }
+                  if (isManagedRefDerived(src) && refDerivedPtrs.add(id))
+                    changed = true
+                case nir.Op.Varstore(nir.Val.Local(slot, _), value) =>
+                  if (isManagedRefDerived(value) && refDerivedPtrs.add(slot))
+                    changed = true
+                  if (isBoxedManagedRefVal(value) && boxedManagedRefs.add(slot))
+                    changed = true
+                  if (isPtrCarrierIntType(value.ty) &&
+                      isPtrtointRefVal(value) &&
+                      ptrtointRefLocals.add(slot))
+                    changed = true
+                case nir.Op.Varload(nir.Val.Local(slot, nir.Type.Var(ty))) =>
+                  if (refDerivedPtrs.contains(slot) && refDerivedPtrs.add(id))
+                    changed = true
+                  if (boxedManagedRefs.contains(slot) &&
+                      boxedManagedRefs.add(id))
+                    changed = true
+                  if (isPtrCarrierIntType(ty) &&
+                      ptrtointRefLocals.contains(slot) &&
+                      ptrtointRefLocals.add(id))
+                    changed = true
+                case nir.Op.Store(ty, ptr, value, _, _) =>
+                  stackRootOf(ptr).foreach { slot =>
+                    if (isManagedRefDerived(value) &&
+                        refDerivedPtrs.add(slot))
+                      changed = true
+                    if (isBoxedManagedRefVal(value) &&
+                        boxedManagedRefs.add(slot))
+                      changed = true
+                    if (isPtrCarrierIntType(ty) &&
+                        isPtrtointRefVal(value) &&
+                        ptrtointRefLocals.add(slot))
+                      changed = true
+                  }
+                case nir.Op.Load(ty, ptr, _, _) =>
+                  stackRootOf(ptr).foreach { slot =>
+                    if (refDerivedPtrs.contains(slot) &&
+                        refDerivedPtrs.add(id))
+                      changed = true
+                    if (boxedManagedRefs.contains(slot) &&
+                        boxedManagedRefs.add(id))
+                      changed = true
+                    if (isPtrCarrierIntType(ty) &&
+                        ptrtointRefLocals.contains(slot) &&
+                        ptrtointRefLocals.add(id))
+                      changed = true
+                  }
+                case nir.Op.Conv(nir.Conv.Ptrtoint, dstTy, src)
+                    if isPtrCarrierIntType(dstTy) &&
+                      isManagedRefDerived(src) =>
+                  if (ptrtointRefLocals.add(id)) changed = true
+                case nir.Op.Conv(nir.Conv.Inttoptr, _, src) if isPtrtointRefVal(src) =>
+                  if (refDerivedPtrs.add(id)) changed = true
+                case nir.Op.Conv(
+                      nir.Conv.Zext | nir.Conv.Sext | nir.Conv.Trunc | nir.Conv.ZSizeCast | nir.Conv.SSizeCast,
+                      dstTy,
+                      src
+                    ) if isPtrCarrierIntType(dstTy) && isPtrtointRefVal(src) =>
+                  if (ptrtointRefLocals.add(id)) changed = true
+                case nir.Op.Bin(
+                      nir.Bin.Iadd | nir.Bin.Or | nir.Bin.Xor,
+                      dstTy,
+                      lhs,
+                      rhs
+                    )
+                    if isPtrCarrierIntType(dstTy) &&
+                      (isPtrtointRefVal(lhs) != isPtrtointRefVal(rhs)) =>
+                  if (ptrtointRefLocals.add(id)) changed = true
+                case nir.Op.Bin(nir.Bin.Isub, dstTy, lhs, rhs)
+                    if isPtrCarrierIntType(dstTy) &&
+                      isPtrtointRefVal(lhs) && !isPtrtointRefVal(rhs) =>
+                  if (ptrtointRefLocals.add(id)) changed = true
+                case nir.Op.Bin(nir.Bin.And, dstTy, lhs, rhs)
+                    if isPtrCarrierIntType(dstTy) &&
+                      ((isPtrtointRefVal(lhs) && !isSmallTagExtractMask(rhs)) ||
+                      (isPtrtointRefVal(rhs) && !isSmallTagExtractMask(lhs))) =>
+                  if (ptrtointRefLocals.add(id)) changed = true
+                case _ => ()
+              }
+            case nir.Inst.Jump(next) =>
+              if (propagateNextArgs(next)) changed = true
+            case nir.Inst.If(_, thenp, elsep) =>
+              if (propagateNextArgs(thenp)) changed = true
+              if (propagateNextArgs(elsep)) changed = true
+            case nir.Inst.Switch(_, default, cases) =>
+              if (propagateNextArgs(default)) changed = true
+              cases.foreach {
+                case nir.Next.Case(_, next) =>
+                  if (propagateNextArgs(next)) changed = true
+                case _ => ()
+              }
+            case _ => ()
           }
         }
       }
@@ -746,7 +1154,7 @@ private[scalanative] final class HelixLowering(
             atomicMemoryOrders(n) = ord
           }
         } else if (programAnalysis.isSafepointFreeCallee(callee)) {
-          // Safepoint-free helper call (e.g. arraycopy_refs or acyclic Scala
+          // Safepoint-free helper call (e.g. clone_barrier or acyclic Scala
           // leaf): preserve fresh-allocation SATB/card elision (zero extra
           // live values) while clearing cached flags/bases/final fields and
           // loaded-ref encode-pin elision so callers never spill callee-saved
@@ -839,8 +1247,14 @@ private[scalanative] final class HelixLowering(
       if (stackallocAliases.contains(canon)) {
         stackallocAliases += n
       }
+      if (precomputedStackLocals.contains(canon)) {
+        precomputedStackLocals += n
+      }
       if (mayBeStackallocAliases.contains(canon)) {
         mayBeStackallocAliases += n
+      }
+      if (ptrtointRefLocals.contains(canon)) {
+        ptrtointRefLocals += n
       }
     }
 
@@ -1128,6 +1542,7 @@ private[scalanative] final class HelixLowering(
       memoryOrder: Option[nir.MemoryOrder],
       access: nir.MemoryAccess,
       isHeapOrGlobal: Boolean,
+      isTypedFieldOrArray: Boolean,
       isWideRefSlot: Boolean,
       elideSatb: Boolean,
       elideCardMark: Boolean,
@@ -1157,9 +1572,16 @@ private[scalanative] final class HelixLowering(
         programAnalysis.isImmortalOrOffHeapType(origValue.ty)
     val isOffHeapSlotType =
       ty != nir.Type.Ptr && programAnalysis.isOffHeapOnlyType(ty)
+    val isStackallocSlot =
+      canonLocal(origPtr).exists(loc => stackallocAliases.contains(loc) || precomputedStackLocals.contains(loc))
+    val isPtrtointRefStore =
+      !isTypedFieldOrArray && !isModuleSlot && !isStackallocSlot &&
+        isPointerSizedIntType(ty) &&
+        canonLocal(origValue).exists(ptrtointRefLocals.contains)
     val isRefSlot =
-      !isModuleSlot && !isOffHeapSlotType &&
-        (isHelixReferenceType(ty) || ty == nir.Type.Ptr)
+      isPtrtointRefStore ||
+        (!isModuleSlot && !isOffHeapSlotType &&
+        (isHelixReferenceType(ty) || ty == nir.Type.Ptr))
     if (isRefSlot && !elideSatb) {
       genSatbPreWrite(buf, slotPtr, unwind, isWide = isWideBarrier)
     }
@@ -1188,9 +1610,13 @@ private[scalanative] final class HelixLowering(
         unwind
       )
     } else {
+      val effectiveOrder =
+        if (isPtrtointRefStore && memoryOrder.isEmpty)
+          Some(nir.MemoryOrder.Unordered)
+        else memoryOrder
       buf.let(
         n,
-        nir.Op.Store(ty, slotPtr, storeVal, memoryOrder, access),
+        nir.Op.Store(ty, slotPtr, storeVal, effectiveOrder, access),
         unwind
       )
     }

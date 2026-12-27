@@ -102,13 +102,17 @@ NOINLINE void *scalanative_GC_helix_decompress_offheap(uint32_t enc) {
 #ifdef __CPROVER__
 extern uint8_t nondet_uint8(void);
 extern uint32_t nondet_uint32(void);
-extern uint64_t nondet_uint64(void);
 extern size_t nondet_size(void);
+#ifndef HELIX_CBMC_SKETCH_MODEL
+extern uint64_t nondet_uint64(void);
+#endif
 #else
 static uint8_t nondet_uint8(void) { return 0x5AU; }
 static uint32_t nondet_uint32(void) { return 0x00200000U; }
-static uint64_t nondet_uint64(void) { return 0x0000000100000000ULL; }
 static size_t nondet_size(void) { return 63U; }
+#ifndef HELIX_CBMC_SKETCH_MODEL
+static uint64_t nondet_uint64(void) { return 0x0000000100000000ULL; }
+#endif
 #endif
 
 static uint32_t refPopcount8(uint8_t b) {
@@ -119,6 +123,7 @@ static uint32_t refPopcount8(uint8_t b) {
     return c;
 }
 
+#ifndef HELIX_CBMC_SKETCH_MODEL
 static uint32_t refPopcount64(uint64_t w) {
     uint32_t c = 0U;
     for (unsigned i = 0U; i < 64U; i++) {
@@ -126,7 +131,7 @@ static uint32_t refPopcount64(uint64_t w) {
     }
     return c;
 }
-
+#else
 static uint8_t refHalveNibbleByte(uint8_t b) {
     uint8_t lo = b & 0x0FU;
     uint8_t hi = (uint8_t)(b >> 4);
@@ -136,8 +141,10 @@ static uint8_t refHalveNibbleByte(uint8_t b) {
 static uint32_t refOddNibbleByte(uint8_t b) {
     return (uint32_t)(b & 1U) + (uint32_t)((b >> 4) & 1U);
 }
+#endif
 
 int main(void) {
+#ifndef HELIX_CBMC_SKETCH_MODEL
     const uintptr_t heapBase = (uintptr_t)0x0000001000000000ULL;
     const size_t heapSize = HELIX_COMPRESSED_MAX_HEAP_BYTES;
     const uintptr_t staticBase = (uintptr_t)0x0000000100000000ULL;
@@ -466,6 +473,50 @@ int main(void) {
     }
 
     // =========================================================================
+    // 9. Production `HelixSimd_XorDiffOr64` Bit-Exact Multi-Lane + Tail Proof
+    // =========================================================================
+    {
+        uint64_t v11[11];
+        size_t symN = nondet_size();
+#ifdef __CPROVER__
+        __CPROVER_assume(symN <= 11U);
+#else
+        symN = 11U;
+#endif
+        for (size_t i = 0U; i < 11U; i++) {
+            v11[i] = nondet_uint64();
+        }
+        uint64_t expDiff = 0ULL;
+        if (symN > 1U) {
+            uint64_t ref0 = v11[0];
+            for (size_t i = 1U; i < symN; i++) {
+                expDiff |= (v11[i] ^ ref0);
+            }
+        }
+        assert(HelixSimd_XorDiffOr64(v11, symN) == expDiff);
+
+        uint64_t cVal = v11[0];
+        uint64_t same11[11] = {cVal, cVal, cVal, cVal, cVal, cVal,
+                               cVal, cVal, cVal, cVal, cVal};
+        assert(HelixSimd_XorDiffOr64(same11, symN) == 0ULL);
+    }
+
+#ifdef HELIX_CBMC_BROKEN_MODEL
+    // Gate A (placed AFTER ALL `__CPROVER_assume` chains across Sections
+    // 1..6 & 9): proves BOTH
+    // (a) the entire proof path is reachable / non-vacuous, AND
+    // (b) a buggy unbiased signed comparison disagrees with production
+    //     `HelixSimd_InHeapMask16Compressed`.
+    {
+        const uint32_t minEnc = HELIX_COMPRESSED_HEAP_MIN_ENC;
+        const uint32_t limit =
+            HELIX_COMPRESSED_STATIC_TAG - HELIX_COMPRESSED_HEAP_MIN_ENC;
+        bool brokenSignedHit = ((int32_t)limit > (int32_t)(symEnc - minEnc));
+        assert(((prodMask16Single & 1U) != 0U) == brokenSignedHit);
+    }
+#endif
+#else
+    // =========================================================================
     // 7. `HelixSimd_SketchHalve64B` SWAR Parity & NEON/AVX2/SSE2 Equivalence
     // =========================================================================
     {
@@ -764,51 +815,12 @@ int main(void) {
         assert(HelixFreqSketch64_Size(NULL) == 0U);
         assert(HelixFreqSketch64_SampleSize(NULL) == 0U);
         assert(HelixFreqSketch64_HalveCount(NULL) == 0ULL);
-    }
-
-    // =========================================================================
-    // 9. Production `HelixSimd_XorDiffOr64` Bit-Exact Multi-Lane + Tail Proof
-    // =========================================================================
-    {
-        uint64_t v11[11];
-        size_t symN = nondet_size();
-#ifdef __CPROVER__
-        __CPROVER_assume(symN <= 11U);
-#else
-        symN = 11U;
-#endif
-        for (size_t i = 0U; i < 11U; i++) {
-            v11[i] = nondet_uint64();
-        }
-        uint64_t expDiff = 0ULL;
-        if (symN > 1U) {
-            uint64_t ref0 = v11[0];
-            for (size_t i = 1U; i < symN; i++) {
-                expDiff |= (v11[i] ^ ref0);
-            }
-        }
-        assert(HelixSimd_XorDiffOr64(v11, symN) == expDiff);
-
-        uint64_t cVal = v11[0];
-        uint64_t same11[11] = {cVal, cVal, cVal, cVal, cVal, cVal,
-                               cVal, cVal, cVal, cVal, cVal};
-        assert(HelixSimd_XorDiffOr64(same11, symN) == 0ULL);
-    }
-
 #ifdef HELIX_CBMC_BROKEN_MODEL
-    // Gate A (placed AFTER ALL `__CPROVER_assume` chains across Sections
-    // 1..9): proves BOTH
-    // (a) the entire proof path through Sections 1..9 is reachable /
-    // non-vacuous
-    //     (any UNSAT assume would make this unreachable and fail Gate A!), AND
-    // (b) a buggy unbiased signed comparison disagrees with production
-    //     `HelixSimd_InHeapMask16Compressed`.
-    {
-        const uint32_t minEnc = HELIX_COMPRESSED_HEAP_MIN_ENC;
-        const uint32_t limit =
-            HELIX_COMPRESSED_STATIC_TAG - HELIX_COMPRESSED_HEAP_MIN_ENC;
-        bool brokenSignedHit = ((int32_t)limit > (int32_t)(symEnc - minEnc));
-        assert(((prodMask16Single & 1U) != 0U) == brokenSignedHit);
+        // Gate A placed at the very end of Sections 7..8: proves non-vacuity
+        // and verifies CBMC catches a broken post-increment frequency claim.
+        HelixFreqSketch_Increment(&sk, k1);
+        assert(HelixFreqSketch_Frequency(&sk, k1) == 0U);
+#endif
     }
 #endif
 

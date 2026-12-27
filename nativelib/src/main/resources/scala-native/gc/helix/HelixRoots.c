@@ -3134,13 +3134,15 @@ NO_SANITIZE void HelixRoots_ScanExactRootsSTW(HelixHeap *heap,
             }
         }
     }
-    // Scan static Scala root sections (`__sn_globals`, `runtimeClassPool`) and
-    // exact custom C-root ranges (`eh.c` wrappers, unit-test globals), skipping
-    // ONLY mutable C-heap `Zone` (`MemoryPool`) arenas explicitly tagged with
-    // `HELIX_ROOT_FLAG_ZONE_ARENA` via `scalanative_GC_add_zone_roots` (whose
-    // raw ASCII strings are captured conservatively at t=0 in
-    // `checkmarkInitRoots` under Yuasa SATB and must not be mis-decoded as
-    // newly minted pre-TAMS compressed pointers at Final-Mark t=1).
+    // Scan static Scala root sections (`__sn_globals`, `runtimeClassPool`),
+    // exact custom C-root ranges (unit-test globals), and exact movable
+    // `StableRef[T]` off-heap slots, skipping mutable C-heap `Zone`
+    // (`MemoryPool`) arenas tagged with `HELIX_ROOT_FLAG_ZONE_ARENA` and
+    // conservative `GCHooks_scanDynamicRoots` providers (which include parked
+    // OS carrier-thread waiting stacks in `delimcc_oneshot.c`; both are
+    // captured conservatively at t=0 in `checkmarkInitRoots` under Yuasa SATB
+    // and scanned via `HelixRoots_ScanAll` with conservative pre-TAMS
+    // filtering).
     HelixCustomRoots *roots = &heap->customRoots;
     mutex_lock(&roots->lock);
     for (HelixRootNode *it = roots->head; it != NULL; it = it->next) {
@@ -3152,7 +3154,6 @@ NO_SANITIZE void HelixRoots_ScanExactRootsSTW(HelixHeap *heap,
         }
     }
     mutex_unlock(&roots->lock);
-    GCHooks_scanDynamicRoots(HelixRoots_DynamicRootScanAdapter, &ctx);
     HelixStableRef_VisitRootsSTW(heap, onRoot, userCtx);
 }
 

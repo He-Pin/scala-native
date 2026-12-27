@@ -85,14 +85,17 @@ int main(void) {
     HelixRegion superRegions[5];
     const size_t superRegSize = (size_t)256U << 10; // 256 KiB
     uint32_t pinMask = nondet_uint32();
+    uint32_t transPinMask = nondet_uint32();
     uint32_t cycPinMask = nondet_uint32();
     uint32_t superFreeR = nondet_uint32();
 #ifdef __CPROVER__
     __CPROVER_assume(pinMask <= 15U);
+    __CPROVER_assume(transPinMask <= 15U);
     __CPROVER_assume(cycPinMask <= 15U);
     __CPROVER_assume(superFreeR >= 1U && superFreeR <= 8U);
 #else
     pinMask = 0U;
+    transPinMask = 0U;
     cycPinMask = 0U;
     superFreeR = 4U;
 #endif
@@ -101,6 +104,8 @@ int main(void) {
         atomic_init(&superRegions[i].state, (int)HELIX_REGION_OLD);
         atomic_init(&superRegions[i].permanentPinCount,
                     (i < 4U && ((pinMask >> i) & 1U) != 0U) ? 1U : 0U);
+        atomic_init(&superRegions[i].transientPinCount,
+                    (i < 4U && ((transPinMask >> i) & 1U) != 0U) ? 1U : 0U);
         atomic_init(&superRegions[i].cyclePinned,
                     (i < 4U && ((cycPinMask >> i) & 1U) != 0U)
                         ? HELIX_CYCLE_PIN_OLD_GROUP
@@ -166,7 +171,7 @@ int main(void) {
         assert(atomic_load_explicit(&superRegions[k].groupId,
                                     memory_order_relaxed) == gHead);
     }
-    if (pinMask != 0U || cycPinMask != 0U) {
+    if (pinMask != 0U || transPinMask != 0U || cycPinMask != 0U) {
         assert(gHead == -1);
     }
 #ifdef HELIX_CBMC_BROKEN_MODEL
@@ -251,6 +256,7 @@ int main(void) {
         atomic_init(&regions[i].regionFlags, HELIX_REGION_FLAG_NONE);
         atomic_init(&regions[i].state, (int)HELIX_REGION_OLD);
         atomic_init(&regions[i].permanentPinCount, 0U);
+        atomic_init(&regions[i].transientPinCount, 0U);
         atomic_init(&regions[i].cyclePinned, HELIX_CYCLE_PIN_NONE);
         // Pre-seed stale groupId from a prior Old GC cycle to prove
         // HelixGrouping_ConstructGroups clears stale IDs on unselected regions.
@@ -391,6 +397,7 @@ int main(void) {
             atomic_init(&tieRegs[i].regionFlags, HELIX_REGION_FLAG_NONE);
             atomic_init(&tieRegs[i].state, (int)HELIX_REGION_OLD);
             atomic_init(&tieRegs[i].permanentPinCount, 0U);
+            atomic_init(&tieRegs[i].transientPinCount, 0U);
             atomic_init(&tieRegs[i].cyclePinned, HELIX_CYCLE_PIN_NONE);
             atomic_init(&tieRegs[i].groupId, (int8_t)-1);
             atomic_init(&tieRegs[i].tams, (uintptr_t)0x100000ULL);

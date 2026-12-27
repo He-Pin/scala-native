@@ -45,20 +45,25 @@
 #ifdef __CPROVER__
 extern uint32_t nondet_uint32(void);
 extern int32_t nondet_int32(void);
-extern uint64_t nondet_uint64(void);
 extern uint8_t nondet_uint8(void);
-extern size_t nondet_size(void);
 extern bool nondet_bool(void);
+#ifndef HELIX_CBMC_CLIMBER_MODEL
+extern uint64_t nondet_uint64(void);
+extern size_t nondet_size(void);
+#endif
 #else
 static uint32_t nondet_uint32(void) { return 256U; }
 static int32_t nondet_int32(void) { return 0; }
-static uint64_t nondet_uint64(void) { return 4ULL; }
 static uint8_t nondet_uint8(void) { return 2U; }
-static size_t nondet_size(void) { return (size_t)64U << 20; }
 static bool nondet_bool(void) { return false; }
+#ifndef HELIX_CBMC_CLIMBER_MODEL
+static uint64_t nondet_uint64(void) { return 4ULL; }
+static size_t nondet_size(void) { return (size_t)64U << 20; }
+#endif
 #endif
 
 int main(void) {
+#ifndef HELIX_CBMC_CLIMBER_MODEL
     // 1. ChooseRegionShift bounds & compact vs >=32M floor.
     size_t minHeap = nondet_size();
     size_t maxHeap = nondet_size();
@@ -292,7 +297,13 @@ int main(void) {
         assert(nextT == minAge);
     }
 
-    // 6. Caffeine WindowClimber-inspired fixed-point Young-ratio climber:
+#ifdef HELIX_CBMC_BROKEN_MODEL
+    // Negative self-test: falsely claim `hFloor` is always 0 even when
+    // `survivingOldR >= baseDyn`; CBMC must synthesize a counterexample.
+    assert(hFloor == 0U);
+#endif
+#else
+    // 6. Fixed-point Young-ratio climber (`HelixWindowClimber`):
     //    NULL safety, complete Init postconditions, multi-step symbolic bounds,
     //    anchor-rollback guarantee on regression, PROBE transition & wall-flip
     //    proofs, corrupted-struct/saturation safety, concrete reachability
@@ -538,9 +549,10 @@ int main(void) {
     }
 
 #ifdef HELIX_CBMC_BROKEN_MODEL
-    // Negative self-test: falsely claim `hFloor` is always 0 even when
-    // `survivingOldR >= baseDyn`; CBMC must synthesize a counterexample.
-    assert(hFloor == 0U);
+    // Negative self-test: falsely claim `climber.offsetPermille` never moves
+    // away from 0 after 3 symbolic samples; CBMC must synthesize a climb trace.
+    assert(climber.offsetPermille == 0);
+#endif
 #endif
 
     return 0;

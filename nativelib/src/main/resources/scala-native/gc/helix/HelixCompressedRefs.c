@@ -458,7 +458,9 @@ NOINLINE bool scalanative_GC_helix_atomic_cas_ref(void *slot,
     memory_order onFail = HelixBarrier_SanitizeFailOrder(
         HelixBarrier_DecodeMemoryOrder(failOrder));
 
-    uintptr_t origExpected = (uintptr_t)(*expectedPtr);
+    _Atomic(void *) *expAtm = (_Atomic(void *) *)expectedPtr;
+    uintptr_t origExpected =
+        (uintptr_t)atomic_load_explicit(expAtm, memory_order_relaxed);
     if (UNLIKELY(atomic_load_explicit(
                      (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
                      memory_order_acquire) != 0)) {
@@ -500,11 +502,21 @@ NOINLINE bool scalanative_GC_helix_atomic_cas_ref(void *slot,
                     (resolved != witness || weak)) {
                     continue;
                 }
-                *expectedPtr = resolved;
+                atomic_store_explicit(expAtm, resolved, memory_order_relaxed);
+                if (resolved != NULL &&
+                    UNLIKELY(HelixHeap_ContainsPtr(heap, expectedPtr))) {
+                    HelixBarrier_MarkCardsRange(heap, (uintptr_t)expectedPtr,
+                                                sizeof(void *));
+                }
                 return false;
             }
         }
-        *expectedPtr = witness;
+        atomic_store_explicit(expAtm, witness, memory_order_relaxed);
+        if (witness != NULL &&
+            UNLIKELY(HelixHeap_ContainsPtr(heap, expectedPtr))) {
+            HelixBarrier_MarkCardsRange(heap, (uintptr_t)expectedPtr,
+                                        sizeof(void *));
+        }
         return false;
     }
 #else

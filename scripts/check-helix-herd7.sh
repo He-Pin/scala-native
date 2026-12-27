@@ -37,37 +37,10 @@ if [[ "$HERD7_TIMEOUT_SEC" -lt 1 || "$HERD7_TIMEOUT_SEC" -gt 86400 ]]; then
   exit 2
 fi
 
-detect_effective_cpus() {
-  local host_cpu
-  host_cpu="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
-  case "$host_cpu" in ''|*[!0-9]*) host_cpu=4 ;; esac
-  [[ "$host_cpu" -lt 1 ]] && host_cpu=1
-  local cg_cpu=0
-  if [[ -r /sys/fs/cgroup/cpu.max ]]; then
-    local q p
-    read -r q p < /sys/fs/cgroup/cpu.max 2>/dev/null || true
-    case "${q:-}" in ''|max|*[!0-9]*|????????????*) q="" ;; esac
-    case "${p:-}" in ''|*[!0-9]*|????????????*) p="" ;; esac
-    if [[ -n "$q" && -n "$p" ]] && [[ "$((10#$q))" -gt 0 && "$((10#$p))" -gt 0 ]]; then
-      cg_cpu=$(( (10#$q + 10#$p - 1) / 10#$p ))
-    fi
-  elif [[ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us && -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]]; then
-    local q1 p1
-    q1="$(tr -d '[:space:]' < /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null || true)"
-    p1="$(tr -d '[:space:]' < /sys/fs/cgroup/cpu/cpu.cfs_period_us 2>/dev/null || true)"
-    case "$q1" in ''|-*|*[!0-9]*|????????????*) q1="" ;; esac
-    case "$p1" in ''|*[!0-9]*|????????????*) p1="" ;; esac
-    if [[ -n "$q1" && -n "$p1" ]] && [[ "$((10#$q1))" -gt 0 && "$((10#$p1))" -gt 0 ]]; then
-      cg_cpu=$(( (10#$q1 + 10#$p1 - 1) / 10#$p1 ))
-    fi
-  fi
-  if [[ "$cg_cpu" -ge 1 && "$cg_cpu" -lt "$host_cpu" ]]; then
-    host_cpu="$cg_cpu"
-  fi
-  echo "$host_cpu"
-}
+source "$ROOT/scripts/helix-host-resources.sh"
 
-NCPU="$(detect_effective_cpus)"
+NCPU="$(helix_detect_effective_cpus)"
+MEM_GIB="$(helix_detect_effective_mem_gib)"
 if [[ "${HERD7_JOBS+x}" == "x" ]]; then
   case "$HERD7_JOBS" in
     ''|*[!0-9]*|??????????*) echo "ERROR: HERD7_JOBS must be an integer in 1..256, got '$HERD7_JOBS'." >&2; exit 2 ;;
@@ -78,7 +51,7 @@ if [[ "${HERD7_JOBS+x}" == "x" ]]; then
     exit 2
   fi
 else
-  MAX_JOBS=$(( NCPU > 8 ? 8 : NCPU ))
+  MAX_JOBS="$(helix_calc_ram_jobs "$NCPU" "$MEM_GIB" 2 10)"
   [[ "$MAX_JOBS" -lt 1 ]] && MAX_JOBS=1
 fi
 

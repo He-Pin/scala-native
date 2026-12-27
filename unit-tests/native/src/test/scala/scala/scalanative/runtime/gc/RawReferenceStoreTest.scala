@@ -36,6 +36,69 @@ object RawReferenceStoreTest {
       new Payload(v, ~v.toLong)
     )
 
+  // Intra-method `Ptrtoint` -> integer `Op.Store` (`storeLong` / `storeRawSize`)
+  // where the reference is converted to an integer in the same method and
+  // written directly into a raw heap slot.
+  @noinline @nooptimize def fillPtrToIntLong(
+      array: Array[AnyRef],
+      i: Int,
+      v: Int
+  ): Unit = {
+    val slot = array.asInstanceOf[ObjectArray].atRaw(i)
+    val rawAddr =
+      Intrinsics.castRawPtrToLong(
+        Intrinsics.castObjectToRawPtr(new Payload(v, ~v.toLong))
+      )
+    Intrinsics.storeLong(slot, rawAddr)
+  }
+
+  @noinline @nooptimize def fillPtrToIntSize(
+      array: Array[AnyRef],
+      i: Int,
+      v: Int
+  ): Unit = {
+    val slot = array.asInstanceOf[ObjectArray].atRaw(i)
+    val rawSize =
+      if (LinktimeInfo.is32BitPlatform)
+        Intrinsics.castIntToRawSize(
+          Intrinsics.castRawPtrToInt(
+            Intrinsics.castObjectToRawPtr(new Payload(v, ~v.toLong))
+          )
+        )
+      else
+        Intrinsics.castLongToRawSize(
+          Intrinsics.castRawPtrToLong(
+            Intrinsics.castObjectToRawPtr(new Payload(v, ~v.toLong))
+          )
+        )
+    Intrinsics.storeRawSize(slot, rawSize)
+  }
+
+  @noinline @nooptimize def fillPtrToIntMutableVar(
+      array: Array[AnyRef],
+      i: Int,
+      v: Int
+  ): Unit = {
+    val slot = array.asInstanceOf[ObjectArray].atRaw(i)
+    var rawSize =
+      if (LinktimeInfo.is32BitPlatform)
+        Intrinsics.castIntToRawSize(
+          Intrinsics.castRawPtrToInt(
+            Intrinsics.castObjectToRawPtr(new Payload(v, ~v.toLong))
+          )
+        )
+      else
+        Intrinsics.castLongToRawSize(
+          Intrinsics.castRawPtrToLong(
+            Intrinsics.castObjectToRawPtr(new Payload(v, ~v.toLong))
+          )
+        )
+    if ((v & 1) == 999999) {
+      rawSize = Intrinsics.castIntToRawSize(0)
+    }
+    Intrinsics.storeRawSize(slot, rawSize)
+  }
+
   @noinline @nooptimize def churn(count: Int): Long = {
     var sum = 0L
     var i = 0
@@ -76,6 +139,19 @@ class RawReferenceStoreTest {
   @Test def referencesStoredThroughStoreObjectSurvive(): Unit = {
     assumeFalse("requires a collecting GC", LinktimeInfo.gc.isNone)
     verifyStoreSurvives(fillObj)
+  }
+
+  @Test def referencesStoredThroughIntraMethodPtrToIntSurvive(): Unit = {
+    assumeFalse("requires a collecting GC", LinktimeInfo.gc.isNone)
+    assumeFalse(
+      "raw pointer-sized integer stores into ObjectArray require uncompressed references",
+      LinktimeInfo.isCompressedRefsEnabled
+    )
+    if (!LinktimeInfo.is32BitPlatform) {
+      verifyStoreSurvives(fillPtrToIntLong)
+    }
+    verifyStoreSurvives(fillPtrToIntSize)
+    verifyStoreSurvives(fillPtrToIntMutableVar)
   }
 
   private def verifyStoreSurvives(

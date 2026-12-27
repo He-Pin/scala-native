@@ -19,17 +19,22 @@ if [[ -z "$CC" ]] || ! "$CC" --version 2>/dev/null | grep -qi clang; then
   exit 1
 fi
 
-NCPU="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
-JOBS="${HELIX_STATIC_JOBS:-$NCPU}"
-case "$JOBS" in
-  ''|*[!0-9]*) echo "ERROR: HELIX_STATIC_JOBS must be a positive integer, got '$JOBS'" >&2; exit 2 ;;
-esac
-JOBS=$((10#$JOBS))
-if [[ "$JOBS" -lt 1 ]]; then
-  echo "ERROR: HELIX_STATIC_JOBS must be >= 1, got '$JOBS'" >&2
-  exit 2
+source "$ROOT/scripts/helix-host-resources.sh"
+NCPU="$(helix_detect_effective_cpus)"
+MEM_GIB="$(helix_detect_effective_mem_gib)"
+if [[ "${HELIX_STATIC_JOBS+x}" == "x" ]]; then
+  JOBS="$HELIX_STATIC_JOBS"
+  case "$JOBS" in
+    ''|*[!0-9]*|??????????*) echo "ERROR: HELIX_STATIC_JOBS must be an integer in 1..256, got '$JOBS'" >&2; exit 2 ;;
+  esac
+  JOBS=$((10#$JOBS))
+  if [[ "$JOBS" -lt 1 || "$JOBS" -gt 256 ]]; then
+    echo "ERROR: HELIX_STATIC_JOBS must be in 1..256, got '$JOBS'" >&2
+    exit 2
+  fi
+else
+  JOBS="$(helix_calc_ram_jobs "$NCPU" "$MEM_GIB" 2 32)"
 fi
-if [[ "$JOBS" -gt 8 ]]; then JOBS=8; fi
 
 BUILD_TMP_BASE="${HELIX_TEST_TMPDIR:-$ROOT/target/Debug}"
 mkdir -p "$BUILD_TMP_BASE"
@@ -70,8 +75,8 @@ GC_COMMON_DEFS=(
   -DSCALANATIVE_GC_CONFIG_METRICS_ENABLED=1
 )
 
-echo "=== [Static Gate 1/7] Clang -Wthread-safety & Availability ==="
-CC="$CC" "$ROOT/scripts/check-helix-thread-safety.sh"
+echo "=== [Static Gate 1/7] Clang -Wthread-safety & Availability (mem=${MEM_GIB}GiB, jobs=$JOBS) ==="
+HELIX_TSA_JOBS="${HELIX_TSA_JOBS-$JOBS}" CC="$CC" "$ROOT/scripts/check-helix-thread-safety.sh"
 
 echo ""
 echo "=== [Static Gate 2/7] Roofline & Host Cache-Line Isolation ==="

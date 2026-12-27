@@ -84,18 +84,25 @@ HELIX_INTERNAL Object *helix_evacuateObjectImpl(
 
 #ifdef __CPROVER__
 extern uint32_t nondet_uint32(void);
+#ifndef HELIX_CBMC_LIVE_CACHE_MODEL
 extern uint64_t nondet_uint64(void);
 extern bool nondet_bool(void);
+#endif
 #else
 static uint32_t nondet_uint32(void) { return 64U; }
+#ifndef HELIX_CBMC_LIVE_CACHE_MODEL
 static uint64_t nondet_uint64(void) { return 10ULL; }
 static bool nondet_bool(void) { return true; }
 #endif
+#endif
 
 static HelixHeap g_heap;
+#ifdef HELIX_CBMC_LIVE_CACHE_MODEL
 static HelixRegion g_cacheRegions[4];
+#endif
 
 int main(void) {
+#ifndef HELIX_CBMC_LIVE_CACHE_MODEL
     uint32_t committed = nondet_uint32();
     uint32_t freeNow = nondet_uint32();
     uint32_t growableR = nondet_uint32();
@@ -190,6 +197,12 @@ int main(void) {
     assert(oldTrig >= 1U);
     assert(oldTrig <= committed);
 
+#ifdef HELIX_CBMC_BROKEN_MODEL
+    // Negative self-test: claim `toSpaceRes` is always 0 on fixed-cap heaps;
+    // CBMC must synthesize a counterexample where reserve protection engages.
+    assert(toSpaceRes == 0U);
+#endif
+#else
     // Bit-precise proof of production `HelixLiveBytesCache` (64-slot on LP64,
     // 8-slot on ILP32 / NO_MMU) across symbolic region IDs, forced slot
     // collisions, u32 overflow flush, and NULL-cache direct fallback.
@@ -250,7 +263,9 @@ int main(void) {
         HelixLiveBytesCache_Add(&g_heap, &lbc, rA, (size_t)s1);
         expBytes[rA] += (size_t)s1;
         HelixLiveBytesCache_Add(&g_heap, NULL, rB, 32U);
+#ifndef HELIX_CBMC_BROKEN_MODEL
         expBytes[rB] += 32U;
+#endif
 
         HelixLiveBytesCache_Flush(&g_heap, &lbc);
         assert(lbc.dirtyMask == 0ULL);
@@ -259,11 +274,6 @@ int main(void) {
                                         memory_order_relaxed) == expBytes[i]);
         }
     }
-
-#ifdef HELIX_CBMC_BROKEN_MODEL
-    // Negative self-test: claim `toSpaceRes` is always 0 on fixed-cap heaps;
-    // CBMC must synthesize a counterexample where reserve protection engages.
-    assert(toSpaceRes == 0U);
 #endif
 
     return 0;

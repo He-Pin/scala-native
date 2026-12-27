@@ -1610,8 +1610,11 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     HelixMemoryControl_InitFromEnv(heap);
     HelixHeap_RefillEmergencyReserve(heap);
 
-    // Publish barrier fast-path globals before any mutator code executes.
-    HelixBarrier_Init(heap);
+    // Publish barrier fast-path globals only for the singleton process heap so
+    // isolated test/scratch heaps never clobber live `&helixHeap` state.
+    if (heap == &helixHeap) {
+        HelixBarrier_Init(heap);
+    }
 
     // Initialize worker & background coordinator synchronization primitives
     // without spawning pthreads until GC is first triggered (PR #5792).
