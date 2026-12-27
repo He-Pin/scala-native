@@ -283,6 +283,9 @@ static bool assistOldMarkSlice(HelixHeap *heap) {
         HelixLocalStack_Flush(&weakStack);
         HelixSpanLocal_Flush(&spans);
         didWork = true;
+    } else if (!UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                              memory_order_acquire))) {
+        didWork = helix_assistOldMarkOneUnit(heap);
     }
 
     atomic_fetch_sub_explicit(&heap->oldMarkAssistInFlight, 1,

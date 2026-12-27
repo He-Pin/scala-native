@@ -985,6 +985,7 @@ HELIX_INTERNAL void helix_workerOldMark(HelixHeap *heap, int workerId,
                                         bool recordCRDT, bool allowObjectTracer,
                                         bool pinConservative, bool isConcurrent,
                                         bool isParallel);
+HELIX_INTERNAL bool helix_assistOldMarkOneUnit(HelixHeap *heap);
 HELIX_INTERNAL void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap,
                                                           bool recordCRDT);

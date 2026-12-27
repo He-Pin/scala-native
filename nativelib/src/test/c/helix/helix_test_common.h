@@ -452,5 +452,6 @@ void test_explicit_pinned_regions_ignores_sibling_cycle_pins(void);
 void test_alloc_stall_telemetry_and_async_old_handoff(void);
 void test_exit_diagnostics_atexit_flush_and_fork_safety(void);
 void test_demand_trap_arm_sse2_filter_and_young_oom_abort(void);
+void test_page_centric_edge_buf_and_span_ring_assist(void);
 
 #endif // HELIX_TEST_COMMON_H
