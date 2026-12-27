@@ -1414,13 +1414,14 @@ helixScanParkedSlot(void (*scan)(void *ctx, void *low, void *high), void *ctx,
     HelixRegion *r = &heap->regions[rIdx];
     HelixRegionState st =
         (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
-    if (st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) {
-        // Also when the region is pinned: the object that owns this stack must
-        // not be remembered as free of young references.
-        sctx->hitYoungGen = true;
-    } else if (!HelixRegion_HasFlag(r, HELIX_REGION_FLAG_RAW_PTR)) {
+    if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR &&
+        !HelixRegion_HasFlag(r, HELIX_REGION_FLAG_RAW_PTR)) {
         return;
     }
+    // Also when the region is pinned: the object that owns this stack must not
+    // be remembered as free of young references. The same goes for a raw
+    // pointer box in an old region, whose target may be young.
+    sctx->hitYoungGen = true;
     HelixRootScanCtx noteCtx = {.heap = heap,
                                 .committed = sctx->committed,
                                 .pinRegions = true,

@@ -2448,6 +2448,31 @@ NOINLINE void test_parked_frames_exact(void) {
         list.parkedCount = 0;
         free(deep);
 
+        // An old object makes no young stack, but a raw pointer box does: the
+        // young object that it points to is kept through the box alone.
+        const HelixRegionState state = atomic_load(&region->state);
+        for (int isBox = 0; isBox < 2 && owned; isBox++) {
+            atomic_store(&region->state, HELIX_REGION_OLD);
+            if (isBox) {
+                HelixRegion_SetFlag(region, HELIX_REGION_FLAG_RAW_PTR);
+            }
+            stack[FRAME + 3] = NULL;
+            stack[FRAME + 4] = NULL;
+            special.hitYoungGen = false;
+            list.count = 0;
+            assert(scalanative_helix_scan_parked_frames(
+                       &stack[RET], &stack[END], stack, &stack[WORDS], NULL,
+                       scan, ctx) == &stack[END]);
+            assert(special.hitYoungGen == (isBox != 0));
+            stack[FRAME + 3] = base;
+            stack[FRAME + 4] = base + 24;
+            HelixRegion_ClearFlag(region, HELIX_REGION_FLAG_RAW_PTR);
+            atomic_store(&region->state, state);
+            HelixRegion_ClearCyclePinMask(region, HELIX_CYCLE_PIN_YOUNG);
+        }
+        list.count = 0;
+        list.parkedCount = 0;
+
         // No statepoint, no known entry or a frame that leaves the stack: the
         // caller scans every word.
         assert(scalanative_helix_scan_parked_frames(
