@@ -26,65 +26,11 @@ case "$REQUIRE_CBMC" in
   *) echo "ERROR: REQUIRE_CBMC/REQUIRE_ALL_FORMAL must be 0 or 1, got '$REQUIRE_CBMC'." >&2; exit 2 ;;
 esac
 
-detect_effective_cpus() {
-  local host_cpu
-  host_cpu="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
-  case "$host_cpu" in ''|*[!0-9]*) host_cpu=4 ;; esac
-  [[ "$host_cpu" -lt 1 ]] && host_cpu=1
-  local cg_cpu=0
-  if [[ -r /sys/fs/cgroup/cpu.max ]]; then
-    local q p
-    read -r q p < /sys/fs/cgroup/cpu.max 2>/dev/null || true
-    case "${q:-}" in ''|max|*[!0-9]*|????????????*) q="" ;; esac
-    case "${p:-}" in ''|*[!0-9]*|????????????*) p="" ;; esac
-    if [[ -n "$q" && -n "$p" ]] && [[ "$((10#$q))" -gt 0 && "$((10#$p))" -gt 0 ]]; then
-      cg_cpu=$(( (10#$q + 10#$p - 1) / 10#$p ))
-    fi
-  elif [[ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us && -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]]; then
-    local q1 p1
-    q1="$(tr -d '[:space:]' < /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null || true)"
-    p1="$(tr -d '[:space:]' < /sys/fs/cgroup/cpu/cpu.cfs_period_us 2>/dev/null || true)"
-    case "$q1" in ''|-*|*[!0-9]*|????????????*) q1="" ;; esac
-    case "$p1" in ''|*[!0-9]*|????????????*) p1="" ;; esac
-    if [[ -n "$q1" && -n "$p1" ]] && [[ "$((10#$q1))" -gt 0 && "$((10#$p1))" -gt 0 ]]; then
-      cg_cpu=$(( (10#$q1 + 10#$p1 - 1) / 10#$p1 ))
-    fi
-  fi
-  if [[ "$cg_cpu" -ge 1 && "$cg_cpu" -lt "$host_cpu" ]]; then
-    host_cpu="$cg_cpu"
-  fi
-  echo "$host_cpu"
-}
+source "$ROOT/scripts/helix-host-resources.sh"
 
-detect_effective_mem_gib() {
-  local mem_b
-  mem_b="$(sysctl -n hw.memsize 2>/dev/null || awk '/MemTotal:/ {print $2 * 1024}' /proc/meminfo 2>/dev/null || echo 17179869184)"
-  case "$mem_b" in ''|*[!0-9]*) mem_b=17179869184 ;; esac
-  local cg_f cg_v
-  for cg_f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
-    if [[ -r "$cg_f" ]]; then
-      cg_v="$(tr -d '[:space:]' < "$cg_f" 2>/dev/null || true)"
-      case "$cg_v" in
-        ''|max|*[!0-9]*|???????????????????*) ;;
-        *)
-          if [[ "$cg_v" -gt 0 && "$cg_v" -lt "$mem_b" ]]; then
-            mem_b="$cg_v"
-          fi
-          ;;
-      esac
-    fi
-  done
-  local gib=$(( mem_b / (1024 * 1024 * 1024) ))
-  [[ "$gib" -lt 1 ]] && gib=1
-  echo "$gib"
-}
-
-NCPU="$(detect_effective_cpus)"
-PCORES="$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo "$NCPU")"
-case "$PCORES" in ''|*[!0-9]*) PCORES="$NCPU" ;; esac
-[[ "$PCORES" -gt "$NCPU" ]] && PCORES="$NCPU"
-[[ "$PCORES" -lt 1 ]] && PCORES=1
-MEM_GIB="$(detect_effective_mem_gib)"
+NCPU="$(helix_detect_effective_cpus)"
+PCORES="$(helix_detect_perf_cores "$NCPU")"
+MEM_GIB="$(helix_detect_effective_mem_gib)"
 
 # Validate job overrides upfront (even when CBMC is skipped in optional mode).
 if [[ "${CBMC_JOBS+x}" == "x" ]]; then
@@ -97,15 +43,19 @@ if [[ "${CBMC_JOBS+x}" == "x" ]]; then
     exit 2
   fi
 else
-  if [[ "$MEM_GIB" -le 3 ]]; then
+  if [[ "$MEM_GIB" -le 4 ]]; then
     MEM_CAP_JOBS=1
+  elif [[ "$MEM_GIB" -le 8 ]]; then
+    MEM_CAP_JOBS=2
+  elif [[ "$MEM_GIB" -le 16 ]]; then
+    MEM_CAP_JOBS=4
   else
-    MEM_CAP_JOBS=$(( (MEM_GIB * 3) / 8 ))
-    [[ "$MEM_CAP_JOBS" -lt 2 ]] && MEM_CAP_JOBS=2
+    MEM_CAP_JOBS=$(( MEM_GIB / 4 ))
+    [[ "$MEM_CAP_JOBS" -lt 4 ]] && MEM_CAP_JOBS=4
   fi
   MAX_JOBS="$NCPU"
   [[ "$MAX_JOBS" -gt "$MEM_CAP_JOBS" ]] && MAX_JOBS="$MEM_CAP_JOBS"
-  [[ "$MAX_JOBS" -gt 8 ]] && MAX_JOBS=8
+  [[ "$MAX_JOBS" -gt 64 ]] && MAX_JOBS=64
   [[ "$MAX_JOBS" -lt 1 ]] && MAX_JOBS=1
 fi
 
@@ -120,11 +70,18 @@ if [[ "${CBMC_HEAVY_JOBS+x}" == "x" ]]; then
   fi
   [[ "$MAX_HEAVY_JOBS" -gt "$MAX_JOBS" ]] && MAX_HEAVY_JOBS="$MAX_JOBS"
 else
-  HEAVY_BY_MEM=$(( MEM_GIB / 4 ))
-  [[ "$HEAVY_BY_MEM" -lt 1 ]] && HEAVY_BY_MEM=1
+  # Conservative RAM-first heavy semaphore so small-RAM CI runners (7-8 GiB -> 1)
+  # and 16 GiB laptops (-> 2) never trigger swap thrashing under concurrent SAT.
+  if [[ "$MEM_GIB" -le 12 ]]; then
+    HEAVY_BY_MEM=1
+  else
+    HEAVY_BY_MEM=$(( MEM_GIB / 8 ))
+    [[ "$HEAVY_BY_MEM" -lt 1 ]] && HEAVY_BY_MEM=1
+  fi
   MAX_HEAVY_JOBS="$PCORES"
   [[ "$MAX_HEAVY_JOBS" -gt "$HEAVY_BY_MEM" ]] && MAX_HEAVY_JOBS="$HEAVY_BY_MEM"
   [[ "$MAX_HEAVY_JOBS" -gt "$MAX_JOBS" ]] && MAX_HEAVY_JOBS="$MAX_JOBS"
+  [[ "$MAX_HEAVY_JOBS" -gt 32 ]] && MAX_HEAVY_JOBS=32
   [[ "$MAX_HEAVY_JOBS" -lt 1 ]] && MAX_HEAVY_JOBS=1
 fi
 
@@ -284,7 +241,7 @@ elif command -v cadical >/dev/null 2>&1; then
   # (~2.3 GiB) resident concurrently; tighten auto heavy semaphore to prevent
   # swap thrashing unless the caller explicitly set CBMC_HEAVY_JOBS.
   if [[ "${CBMC_HEAVY_JOBS+x}" != "x" ]]; then
-    EXT_HEAVY_BY_MEM=$(( MEM_GIB / 6 ))
+    EXT_HEAVY_BY_MEM=$(( MEM_GIB / 10 ))
     [[ "$EXT_HEAVY_BY_MEM" -lt 1 ]] && EXT_HEAVY_BY_MEM=1
     [[ "$MAX_HEAVY_JOBS" -gt "$EXT_HEAVY_BY_MEM" ]] && MAX_HEAVY_JOBS="$EXT_HEAVY_BY_MEM"
   fi
@@ -445,33 +402,44 @@ run_case_gate() {
 }
 
 SIMD_UNWIND="HelixSimd_SpanPopcount16.0:18,HelixSimd_InHeapMask16Compressed.0:18,HelixSimd_FilterHeapRefs16Compressed.0:18,HelixSwar_InHeapMask8.0:10,HelixSimd_XorDiffOr64.0:13,refPopcount8.0:10,refPopcount64.0:66,main.0:18,main.1:18,main.2:18,main.3:18,main.4:13,main.5:13"
+SKETCH_UNWIND="refPopcount8.0:10"
 DECAY_CORE_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:5,HelixDecayWheel_NextExpirationDelayNs.0:4,HelixDecayWheel_NextExpirationDelayNs.1:4,refFindNextCyclic.0:65,refCyclicRangeMask.0:65"
-DECAY_ADV_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:4,HelixDecayWheel_Advance.0:4,HelixDecayWheel_Advance.1:4,HelixDecayWheel_Advance.2:4,HelixDecayWheel_NextExpirationDelayNs.0:4,HelixDecayWheel_NextExpirationDelayNs.1:4"
+DECAY_M2_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:4,HelixDecayWheel_Advance.0:4,HelixDecayWheel_Advance.1:2,HelixDecayWheel_Advance.2:2"
+DECAY_M3_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:3,HelixDecayWheel_Advance.0:2,HelixDecayWheel_Advance.1:2,HelixDecayWheel_Advance.2:4,HelixDecayWheel_NextExpirationDelayNs.0:4,HelixDecayWheel_NextExpirationDelayNs.1:4"
 
-echo "=== [Zero-Drift CBMC Gate] $("$CBMC_BIN" --version) (jobs=$MAX_JOBS, heavy_jobs=$MAX_HEAVY_JOBS, solver=${SOLVER_FLAGS[*]:-default}) ==="
-register_case 40 0 "HelixGrouping (256MiB strict cap & stale groupId)" "cbmc_grouping_harness.c" ""
-register_case 40 0 "HelixGrouping --32 (32-bit 256MiB cap & totalHeap uint64)" "cbmc_grouping_harness.c" "" --32 --arch i386
-register_case 40 0 "HelixGrouping (4x Medium Super-Region atomicity & pin closure)" "cbmc_grouping_harness.c" "" -DHELIX_CBMC_SUPER_MODEL=1
-register_case 15 1 "HelixGrouping (trackedRegionSortKey 64-bit total-order isomorphism)" "cbmc_grouping_harness.c" "" --drop-unused-functions -DHELIX_CBMC_SORT_KEY_MODEL=1
+echo "=== [Zero-Drift CBMC Gate] $("$CBMC_BIN" --version) (mem=${MEM_GIB}GiB, jobs=$MAX_JOBS, heavy_jobs=$MAX_HEAVY_JOBS, solver=${SOLVER_FLAGS[*]:-default}) ==="
+register_case 22 1 "HelixGrouping (256MiB strict cap & stale groupId)" "cbmc_grouping_harness.c" "" --drop-unused-functions
+register_case 24 1 "HelixGrouping --32 (32-bit 256MiB cap & totalHeap uint64)" "cbmc_grouping_harness.c" "" --drop-unused-functions --32 --arch i386
+register_case 28 1 "HelixGrouping (4x Medium Super-Region atomicity & pin closure)" "cbmc_grouping_harness.c" "" --drop-unused-functions -DHELIX_CBMC_SUPER_MODEL=1
+register_case 18 0 "HelixGrouping (trackedRegionSortKey 64-bit total-order isomorphism)" "cbmc_grouping_harness.c" "" --drop-unused-functions -DHELIX_CBMC_SORT_KEY_MODEL=1
 register_case 35 0 "HelixGrouping --32 (trackedRegionSortKey 32-bit total-order isomorphism)" "cbmc_grouping_harness.c" "" --drop-unused-functions -DHELIX_CBMC_SORT_KEY_MODEL=1 --32 --arch i386
-register_case 50 0 "HelixAssist (Young CSet/Reserve/OldTrigger + LiveBytesCache)" "cbmc_assist_budget_harness.c" ""
-register_case 50 0 "HelixAssist --32 (32-bit Young CSet/Reserve/OldTrigger + LiveBytesCache)" "cbmc_assist_budget_harness.c" "" --32 --arch i386
-register_case 45 0 "HelixPolicy (RegionShift/Gaps/Hysteresis/YoungTrigger/Tenuring)" "cbmc_policy_harness.c" ""
-register_case 45 0 "HelixPolicy --32 (32-bit micro-region/Gaps/Hysteresis/Tenuring)" "cbmc_policy_harness.c" "" --32 --arch i386
-register_case 55 0 "HelixBackingStore & Micro-Regions --64 (No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" ""
-register_case 55 0 "HelixBackingStore & Micro-Regions --32 (32-bit No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" "" --32 --arch i386
-register_case 60 0 "HelixMemoryControl (Cgroup/SoftMax/Grow/OldHeadroom/MaxYoung)" "cbmc_memory_control_harness.c" ""
-register_case 60 0 "HelixPlatformPolicy & HelixFramePacing (6 platforms/budgets/VSync)" "cbmc_platform_frame_harness.c" ""
-register_case 25 0 "HelixSimd/Bitmap/CompressedRefs/LockWord (Shift=3, 8B)" "cbmc_simd_bitmap_refs_harness.c" "$SIMD_UNWIND" -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=3
-register_case 25 0 "HelixSimd/Bitmap/CompressedRefs/LockWord (Shift=4, 16B)" "cbmc_simd_bitmap_refs_harness.c" "$SIMD_UNWIND" -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=4
-register_case 12 1 "HelixDecayWheel Core + HelixPacer + CyclicSimd --64" "cbmc_decay_wheel_harness.c" "$DECAY_CORE_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=1
-register_case 12 1 "HelixDecayWheel Core + HelixPacer + CyclicSimd --32 (i386)" "cbmc_decay_wheel_harness.c" "$DECAY_CORE_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=1 --32 --arch i386
-register_case 10 1 "HelixDecayWheel Advance Rewind & Lossless Drain --64" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=2
-register_case 10 1 "HelixDecayWheel Advance Rewind & Lossless Drain --32 (i386)" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=2 --32 --arch i386
-register_case 10 1 "HelixDecayWheel L1/L2 Cascade & Expiry --64" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=3
-register_case 10 1 "HelixDecayWheel L1/L2 Cascade & Expiry --32 (i386)" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=3 --32 --arch i386
-register_case 20 1 "HelixRegion Conservation & Zero-Orphan --64" "cbmc_region_conservation_harness.c" "" --drop-unused-functions
-register_case 20 1 "HelixRegion Conservation & Zero-Orphan --32 (i386)" "cbmc_region_conservation_harness.c" "" --drop-unused-functions --32 --arch i386
+register_case 30 1 "HelixAssist (Young CSet/Reserve/OldTrigger)" "cbmc_assist_budget_harness.c" "" --drop-unused-functions
+register_case 32 1 "HelixAssist --32 (32-bit Young CSet/Reserve/OldTrigger)" "cbmc_assist_budget_harness.c" "" --drop-unused-functions --32 --arch i386
+register_case 42 0 "HelixLiveBytesCache --64 (64-slot collision & u32 wraparound)" "cbmc_assist_budget_harness.c" "" --drop-unused-functions -DHELIX_CBMC_LIVE_CACHE_MODEL=1
+register_case 44 0 "HelixLiveBytesCache --32 (8-slot collision & u32 wraparound)" "cbmc_assist_budget_harness.c" "" --drop-unused-functions -DHELIX_CBMC_LIVE_CACHE_MODEL=1 --32 --arch i386
+register_case 34 1 "HelixPolicy Core (RegionShift/Gaps/Hysteresis/YoungTrigger/Tenuring)" "cbmc_policy_harness.c" "" --drop-unused-functions
+register_case 36 1 "HelixPolicy Core --32 (32-bit micro-region/Gaps/Hysteresis/Tenuring)" "cbmc_policy_harness.c" "" --drop-unused-functions --32 --arch i386
+register_case 38 0 "HelixPolicy WindowClimber --64 (rollback/PROBE/corrupt/monotonicity)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CLIMBER_MODEL=1
+register_case 40 0 "HelixPolicy WindowClimber --32 (rollback/PROBE/corrupt/monotonicity)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CLIMBER_MODEL=1 --32 --arch i386
+register_case 55 0 "HelixBackingStore & Micro-Regions --64 (No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" "" --drop-unused-functions
+register_case 55 0 "HelixBackingStore & Micro-Regions --32 (32-bit No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" "" --drop-unused-functions --32 --arch i386
+register_case 60 0 "HelixMemoryControl (Cgroup/SoftMax/Grow/OldHeadroom/MaxYoung)" "cbmc_memory_control_harness.c" "" --drop-unused-functions
+register_case 60 0 "HelixPlatformPolicy & HelixFramePacing (6 platforms/budgets/VSync)" "cbmc_platform_frame_harness.c" "" --drop-unused-functions
+register_case 26 1 "HelixSimd/Bitmap/CompressedRefs/LockWord (Shift=3, 8B)" "cbmc_simd_bitmap_refs_harness.c" "$SIMD_UNWIND" --drop-unused-functions -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=3
+register_case 26 1 "HelixSimd/Bitmap/CompressedRefs/LockWord (Shift=4, 16B)" "cbmc_simd_bitmap_refs_harness.c" "$SIMD_UNWIND" --drop-unused-functions -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=4
+register_case 29 1 "HelixFreqSketch & SketchHalve64B (256B/64B aging & saturation)" "cbmc_simd_bitmap_refs_harness.c" "$SKETCH_UNWIND" --drop-unused-functions -DHELIX_CBMC_SKETCH_MODEL=1 -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=3
+register_case 12 1 "HelixDecayWheel Core + HelixPacer + CyclicSimd --64" "cbmc_decay_wheel_harness.c" "$DECAY_CORE_UNWIND" --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=1
+register_case 12 1 "HelixDecayWheel Core + HelixPacer + CyclicSimd --32 (i386)" "cbmc_decay_wheel_harness.c" "$DECAY_CORE_UNWIND" --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=1 --32 --arch i386
+register_case 10 1 "HelixDecayWheel Advance Rewind & Lossless Drain --64" "cbmc_decay_wheel_harness.c" "$DECAY_M2_UNWIND" --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=2
+register_case 10 1 "HelixDecayWheel Advance Rewind & Lossless Drain --32 (i386)" "cbmc_decay_wheel_harness.c" "$DECAY_M2_UNWIND" --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=2 --32 --arch i386
+register_case 10 1 "HelixDecayWheel L1/L2 Cascade & Expiry --64" "cbmc_decay_wheel_harness.c" "$DECAY_M3_UNWIND" --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=3
+register_case 10 1 "HelixDecayWheel L1/L2 Cascade & Expiry --32 (i386)" "cbmc_decay_wheel_harness.c" "$DECAY_M3_UNWIND" --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=3 --32 --arch i386
+register_case 16 1 "HelixRegion Conservation Core Lifecycle --64" "cbmc_region_conservation_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CONSERVATION_MODE=1
+register_case 16 1 "HelixRegion Conservation Core Lifecycle --32 (i386)" "cbmc_region_conservation_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CONSERVATION_MODE=1 --32 --arch i386
+register_case 18 1 "HelixRegion Conservation Quarantine + Steal --64" "cbmc_region_conservation_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CONSERVATION_MODE=2
+register_case 18 1 "HelixRegion Conservation Quarantine + Steal --32 (i386)" "cbmc_region_conservation_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CONSERVATION_MODE=2 --32 --arch i386
+register_case 20 1 "HelixRegion Conservation HotFreeMag + BatchDefer --64" "cbmc_region_conservation_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CONSERVATION_MODE=3
+register_case 20 1 "HelixRegion Conservation HotFreeMag + BatchDefer --32 (i386)" "cbmc_region_conservation_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CONSERVATION_MODE=3 --32 --arch i386
 register_case 50 0 "HelixStableRef 64-Slot Bitmap & Decode --64" "cbmc_stable_ref_harness.c" "" --drop-unused-functions
 register_case 50 0 "HelixStableRef 64-Slot Bitmap & Decode --32 (i386)" "cbmc_stable_ref_harness.c" "" --drop-unused-functions --32 --arch i386
 

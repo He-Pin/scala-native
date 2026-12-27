@@ -76,9 +76,10 @@ if [[ "${#PARSED_MODELS[@]}" -eq 0 ]]; then
   exit 2
 fi
 
-NCPU="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
-case "$NCPU" in ''|*[!0-9]*) NCPU=4 ;; esac
-[[ "$NCPU" -lt 1 ]] && NCPU=1
+source "$ROOT/scripts/helix-host-resources.sh"
+NCPU="$(helix_detect_effective_cpus)"
+MEM_GIB="$(helix_detect_effective_mem_gib)"
+EFF_MEM_GIB="$MEM_GIB"
 
 if [[ "${GENMC_JOBS+x}" == "x" ]]; then
   case "$GENMC_JOBS" in
@@ -303,8 +304,8 @@ fi
 
 if [[ -z "${GENMC_JOBS:-}" ]]; then
   if [[ "$BACKEND" == "docker" ]]; then
-    # Probe container effective CPUs (min of nproc and cgroup v2/v1 CPU quota).
-    DOCKER_NCPU="$(docker exec "$DOCKER_CID" sh -c '
+    # Probe container effective CPUs and RAM (min of /proc/meminfo and cgroup v2/v1 limits).
+    DOCKER_RES="$(docker exec "$DOCKER_CID" sh -c '
       n=$(nproc 2>/dev/null || echo 4)
       if [ -r /sys/fs/cgroup/cpu.max ]; then
         read -r q p < /sys/fs/cgroup/cpu.max 2>/dev/null || true
@@ -320,19 +321,49 @@ if [[ -z "${GENMC_JOBS:-}" ]]; then
           [ "$c" -ge 1 ] && [ "$c" -lt "$n" ] && n="$c"
         fi
       fi
-      echo "$n"
-    ' 2>/dev/null | tr -d '[:space:]' || true)"
+      mib=0
+      if [ -r /proc/meminfo ]; then
+        mib=$(awk "/^MemTotal:/ { printf \"%.0f\", int(\$2 / 1024); exit }" /proc/meminfo 2>/dev/null || echo 0)
+      fi
+      [ "${mib:-0}" -le 0 ] 2>/dev/null && mib=2048
+      for cg_f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
+        if [ -r "$cg_f" ]; then
+          cg_v=$(tr -d "[:space:]" < "$cg_f" 2>/dev/null || true)
+          if [ -n "$cg_v" ] && [ "$cg_v" != "max" ]; then
+            cg_mib=$(awk -v b="$cg_v" "BEGIN { if (b ~ /^[0-9]+$/ && (b + 0) > 0) { m = int((b + 0) / 1048576); if (m > 1073741824) m = 1073741824; printf \"%.0f\", m } else print 0 }")
+            if [ "${cg_mib:-0}" -gt 0 ] && [ "$cg_mib" -lt "$mib" ] 2>/dev/null; then
+              mib="$cg_mib"
+            fi
+          fi
+        fi
+      done
+      gib=$(( (mib + 192) / 1024 ))
+      [ "$gib" -lt 1 ] && gib=1
+      echo "$n $gib"
+    ' 2>/dev/null || true)"
+    DOCKER_NCPU="$(awk '{print $1}' <<<"$DOCKER_RES")"
+    DOCKER_MEM_GIB="$(awk '{print $2}' <<<"$DOCKER_RES")"
     case "$DOCKER_NCPU" in
       ''|*[!0-9]*)
         echo "ERROR: Failed to probe GenMC Docker container CPU count (container exited?)." >&2
         exit 1
         ;;
     esac
+    case "$DOCKER_MEM_GIB" in
+      ''|*[!0-9]*) DOCKER_MEM_GIB=2 ;;
+    esac
     [[ "$DOCKER_NCPU" -lt 1 ]] && DOCKER_NCPU=1
+    [[ "$DOCKER_MEM_GIB" -lt 1 ]] && DOCKER_MEM_GIB=1
     EFF_NCPU=$(( NCPU < DOCKER_NCPU ? NCPU : DOCKER_NCPU ))
-    MAX_JOBS=$(( EFF_NCPU > 4 ? 4 : EFF_NCPU ))
+    EFF_MEM_GIB=$(( MEM_GIB < DOCKER_MEM_GIB ? MEM_GIB : DOCKER_MEM_GIB ))
+    DOCKER_GENMC_CAP=32
+    if [[ "${IMG_ARCH:-}" == "amd64" && ( "$(uname -m)" == "arm64" || "$(uname -m)" == "aarch64" ) ]]; then
+      # Keep cross-arch amd64-on-arm64 container emulation bounded to avoid VM thrashing.
+      DOCKER_GENMC_CAP=4
+    fi
+    MAX_JOBS="$(helix_calc_ram_jobs "$EFF_NCPU" "$EFF_MEM_GIB" 1 "$DOCKER_GENMC_CAP")"
   else
-    MAX_JOBS=$(( NCPU > 6 ? 6 : NCPU ))
+    MAX_JOBS="$(helix_calc_ram_jobs "$NCPU" "$MEM_GIB" 1 32)"
   fi
   [[ "$MAX_JOBS" -lt 1 ]] && MAX_JOBS=1
 fi
@@ -585,7 +616,7 @@ register_genmc_task() {
 }
 
 MODELS_JOINED="${PARSED_MODELS[*]}"
-echo "=== [Layer 6] GenMC DPOR Weak-Memory Gate (backend=${BACKEND}, jobs=${MAX_JOBS}, models=${MODELS_JOINED}${UNROLL_LIMIT:+, bounded_unroll=${UNROLL_LIMIT}}) ==="
+echo "=== [Layer 6] GenMC DPOR Weak-Memory Gate (backend=${BACKEND}, mem=${EFF_MEM_GIB}GiB, jobs=${MAX_JOBS}, models=${MODELS_JOINED}${UNROLL_LIMIT:+, bounded_unroll=${UNROLL_LIMIT}}) ==="
 if [[ "$BACKEND" == "native" ]]; then
   "$GENMC_BIN" --version | sed 's/^/  /'
 else
@@ -600,7 +631,14 @@ for model in "${PARSED_MODELS[@]}"; do
   fi
   add_header "=== [GenMC/${model_upper} Gate A] Negative Self-Tests (-DHELIX_GENMC_BROKEN_MODEL=1 MUST FAIL) ==="
   for k in "${KERNELS[@]}"; do
-    register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "$k" "$k" 1 -- -DHELIX_GENMC_BROKEN_MODEL=1
+    if [[ "$k" == "hot_free_magazine_dpor.c" ]]; then
+      # Gate A injects a non-atomic plain write racing a RMW, which triggers
+      # GenMC's IPR pre-check abort before reaching the safety assertion. Gate B
+      # runs with full IPR enabled and enforces zero unordered-write warnings.
+      register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "$k" "$k" 1 --disable-ipr -- -DHELIX_GENMC_BROKEN_MODEL=1
+    else
+      register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "$k" "$k" 1 -- -DHELIX_GENMC_BROKEN_MODEL=1
+    fi
   done
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "delta_demotion_dpor.c (LVB promo-only)" "delta_demotion_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_PROMO_MODEL=1
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "chasing_mode_dpor.c (unlocked LeaveChasingMode race)" "chasing_mode_dpor.c" 1 --disable-ipr --disable-sr -- -DHELIX_GENMC_BROKEN_RACE_MODEL=1

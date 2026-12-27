@@ -3154,8 +3154,47 @@ def _parse_positive_jobs(raw: str, source: str) -> int:
     return val
 
 
+def _iter_cgroup_ancestor_paths(mount_root: str, rel_path: str) -> List[str]:
+    paths: List[str] = []
+    cur = rel_path.strip()
+    if cur:
+        for _ in range(32):
+            joined = os.path.normpath(mount_root + "/" + cur.lstrip("/"))
+            if joined not in paths:
+                paths.append(joined)
+            if cur in ("", "/"):
+                break
+            cur = cur.rsplit("/", 1)[0] or "/"
+    if mount_root not in paths:
+        paths.append(mount_root)
+    return paths
+
+
+def _read_self_cgroup_paths() -> Tuple[str, str, str]:
+    v2_rel, v1_cpu_rel, v1_mem_rel = "", "", ""
+    if os.path.exists("/proc/self/cgroup"):
+        try:
+            with open("/proc/self/cgroup", "r", encoding="utf-8") as f:
+                for line in f:
+                    parts = line.rstrip("\n").split(":", 2)
+                    if len(parts) != 3:
+                        continue
+                    hid, ctrls, rel = parts
+                    if hid == "0" and ctrls == "":
+                        v2_rel = rel
+                    else:
+                        ctrl_set = set(ctrls.split(","))
+                        if "cpu" in ctrl_set:
+                            v1_cpu_rel = rel
+                        if "memory" in ctrl_set:
+                            v1_mem_rel = rel
+        except OSError:
+            pass
+    return v2_rel, v1_cpu_rel, v1_mem_rel
+
+
 def _detect_effective_cpus() -> int:
-    cpus = os.cpu_count() or 4
+    cpus = os.cpu_count() or 1
     if hasattr(os, "sched_getaffinity"):
         try:
             aff = len(os.sched_getaffinity(0))  # type: ignore[attr-defined]
@@ -3163,30 +3202,103 @@ def _detect_effective_cpus() -> int:
                 cpus = min(cpus, aff)
         except OSError:
             pass
-    if os.path.exists("/sys/fs/cgroup/cpu.max"):
-        try:
-            with open("/sys/fs/cgroup/cpu.max", "r", encoding="utf-8") as f:
-                parts = f.read().strip().split()
-            if len(parts) == 2 and parts[0] != "max":
-                quota = int(parts[0], 10)
-                period = int(parts[1], 10)
-                if quota > 0 and period > 0:
-                    cpus = min(cpus, max(1, (quota + period - 1) // period))
-        except (OSError, ValueError):
-            pass
-    elif os.path.exists("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") and os.path.exists(
-        "/sys/fs/cgroup/cpu/cpu.cfs_period_us"
-    ):
-        try:
-            with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r", encoding="utf-8") as fq:
-                quota = int(fq.read().strip(), 10)
-            with open("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r", encoding="utf-8") as fp:
-                period = int(fp.read().strip(), 10)
-            if quota > 0 and period > 0:
-                cpus = min(cpus, max(1, (quota + period - 1) // period))
-        except (OSError, ValueError):
-            pass
+    v2_rel, v1_cpu_rel, _ = _read_self_cgroup_paths()
+    if os.path.isdir("/sys/fs/cgroup"):
+        for cg_dir in _iter_cgroup_ancestor_paths("/sys/fs/cgroup", v2_rel):
+            cpu_max = os.path.join(cg_dir, "cpu.max")
+            if os.path.exists(cpu_max):
+                try:
+                    with open(cpu_max, "r", encoding="utf-8") as f:
+                        parts = f.read().strip().split()
+                    if len(parts) == 2 and parts[0] != "max":
+                        quota = int(parts[0], 10)
+                        period = int(parts[1], 10)
+                        if quota > 0 and period > 0:
+                            cpus = min(cpus, max(1, (quota + period - 1) // period))
+                except (OSError, ValueError):
+                    pass
+    for v1_base in ("/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpu,cpuacct"):
+        if os.path.isdir(v1_base):
+            for cg_dir in _iter_cgroup_ancestor_paths(v1_base, v1_cpu_rel):
+                qf = os.path.join(cg_dir, "cpu.cfs_quota_us")
+                pf = os.path.join(cg_dir, "cpu.cfs_period_us")
+                if os.path.exists(qf) and os.path.exists(pf):
+                    try:
+                        with open(qf, "r", encoding="utf-8") as fq:
+                            quota = int(fq.read().strip(), 10)
+                        with open(pf, "r", encoding="utf-8") as fp:
+                            period = int(fp.read().strip(), 10)
+                        if quota > 0 and period > 0:
+                            cpus = min(cpus, max(1, (quota + period - 1) // period))
+                    except (OSError, ValueError):
+                        pass
     return max(1, cpus)
+
+
+def _detect_effective_mem_gib() -> int:
+    mem_mib = 0
+    if sys.platform == "darwin" or sys.platform.startswith("freebsd"):
+        for key in ("hw.memsize", "hw.physmem"):
+            try:
+                out = subprocess.check_output(
+                    ["sysctl", "-n", key], text=True, stderr=subprocess.DEVNULL
+                ).strip()
+                mem_mib = int(out, 10) // (1024 * 1024)
+                if mem_mib > 0:
+                    break
+            except (OSError, ValueError, subprocess.SubprocessError):
+                mem_mib = 0
+    elif os.path.exists("/proc/meminfo"):
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            mem_mib = int(parts[1], 10) // 1024
+                        break
+        except (OSError, ValueError):
+            mem_mib = 0
+    if mem_mib <= 0:
+        mem_mib = 4096
+
+    v2_rel, _, v1_mem_rel = _read_self_cgroup_paths()
+    cg_mem_files: List[str] = []
+    if os.path.isdir("/sys/fs/cgroup"):
+        for cg_dir in _iter_cgroup_ancestor_paths("/sys/fs/cgroup", v2_rel):
+            cg_mem_files.append(os.path.join(cg_dir, "memory.max"))
+    if os.path.isdir("/sys/fs/cgroup/memory"):
+        for cg_dir in _iter_cgroup_ancestor_paths("/sys/fs/cgroup/memory", v1_mem_rel):
+            cg_mem_files.append(os.path.join(cg_dir, "memory.limit_in_bytes"))
+
+    for cg_path in cg_mem_files:
+        if os.path.exists(cg_path):
+            try:
+                with open(cg_path, "r", encoding="utf-8") as f:
+                    raw = f.read().strip()
+                if raw and raw != "max" and raw.isascii() and raw.isdigit():
+                    cg_mib = int(raw, 10) // (1024 * 1024)
+                    if 0 < cg_mib < mem_mib:
+                        mem_mib = cg_mib
+            except (OSError, ValueError):
+                pass
+
+    # Conservative GiB floor with 192 MiB kernel-reserve tolerance (exact parity
+    # with `scripts/helix-host-resources.sh`; never rounds up x.5 GiB).
+    gib = max(1, (mem_mib + 192) // 1024)
+    limit_env = os.environ.get("HELIX_MEM_LIMIT_GIB")
+    if limit_env is not None:
+        if (
+            not (limit_env.isascii() and limit_env.isdigit())
+            or len(limit_env) > 7
+            or int(limit_env, 10) < 1
+            or int(limit_env, 10) > 1048576
+        ):
+            raise ValueError(
+                f"HELIX_MEM_LIMIT_GIB must be an integer in 1..1048576, got {limit_env!r}"
+            )
+        gib = min(gib, int(limit_env, 10))
+    return max(1, gib)
 
 
 def main() -> int:
@@ -3249,12 +3361,19 @@ def main() -> int:
             return 2
         idx += 1
 
+    try:
+        mem_gib = _detect_effective_mem_gib()
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     if jobs is None:
-        jobs = max(1, min(_detect_effective_cpus(), 4))
+        mem_cap = max(1, mem_gib // 2)
+        jobs = max(1, min(_detect_effective_cpus(), mem_cap, 4))
 
     print(
         f"=== [Zero-Drift C Backend] Loaded compiled HelixPolicy.c + HelixGrouping.c "
-        f"({os.path.relpath(_POLICY_LIB_PATH, REPO_ROOT)}, jobs={jobs}) ==="
+        f"({os.path.relpath(_POLICY_LIB_PATH, REPO_ROOT)}, mem={mem_gib}GiB, jobs={jobs}) ==="
     )
     sys.stdout.flush()
     if jobs <= 1:

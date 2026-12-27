@@ -139,8 +139,8 @@ static void *workerThread(void *arg) {
             // (`selfSlot`), preserving production single-producer-per-slot.
             uint32_t tmpRing[HELIX_SPAN_LOCAL_CAP] = {0};
             tmpRing[0] = 2U;
-            uint32_t pushed =
-                helixSpanSpmcPushBatch(&g_spanPool, selfSlot, tmpRing, 0U, 1U);
+            uint32_t pushed = helixSpanSpmcPushBatch(
+                &g_spanPool, selfSlot, tmpRing, 0U, HELIX_SPAN_LOCAL_MASK, 1U);
             assert(pushed == 1U);
             continue;
         }

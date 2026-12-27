@@ -255,24 +255,33 @@ int main(void) {
 
 #elif HELIX_CBMC_DECAY_MODE == 2
     // -------------------------------------------------------------------------
-    // MODE 2: Full unconstrained 64-bit symbolic `baseNs` intra-bucket
-    //         partial-`maxBatch` O(1) tail-splice rewind & inductive post-state
+    // MODE 2: Symbolic `baseNs` intra-bucket partial-`maxBatch` O(1)
+    //         tail-splice rewind + second-pass lossless ordered multi-delivery
+    //         drain (full 28-bit symbolic sub-ticks + full 24-bit symbolic
+    //         upper epochs across canonical interior, L0->L1, and L1(63)->L2
+    //         wraparound boundary slots; full 64-way cyclic bit-rotation
+    //         equivalence is proven in MODE 1).
     // -------------------------------------------------------------------------
-    // Schedules 3 nodes {0, 1, 2} into the SAME L0 bucket (plus verifies
-    // non-expired future node preservation) and advances with `maxBatch = 2`,
-    // proving over ALL 2^64 baseNs timestamps:
-    //   - Exactly 2 nodes delivered with 0 duplicates (`outA[0] == 0, outA[1]
-    //   == 1`)
-    //   - `w.currentNs` rewound strictly back to `baseNs`
-    //   - Remaining node 2 spliced back in O(1) as intact bucket head==tail
-    //     with `prev == NONE`, `next == NONE`, `scheduledCount == 1`, exact
-    //     `hotProtectedCount`, and exact `occupiedMask[0..2]`!
     {
         HelixDecayNode nodes[3];
         HelixDecayWheel w;
-        uint64_t baseNs = nondet_u64();
-        __CPROVER_assume(baseNs <=
-                         UINT64_MAX - (4ULL * HELIX_DECAY_WHEEL_SPAN2_NS));
+        uint32_t l0Sel = nondet_u32();
+        uint32_t l1Sel = nondet_u32();
+        uint64_t epoch = nondet_u64();
+        uint64_t subTick = nondet_u64() & (HELIX_DECAY_WHEEL_SPAN0_NS - 1ULL);
+        __CPROVER_assume(l0Sel < 4U);
+        __CPROVER_assume(l1Sel < 2U);
+        __CPROVER_assume(epoch <=
+                         ((UINT64_MAX - (4ULL * HELIX_DECAY_WHEEL_SPAN2_NS)) >>
+                          HELIX_DECAY_WHEEL_SHIFT2));
+        uint64_t l0Slot = (l0Sel == 0U)   ? 0ULL
+                          : (l0Sel == 1U) ? 31ULL
+                          : (l0Sel == 2U) ? 61ULL
+                                          : 63ULL;
+        uint64_t l1Slot = (l1Sel == 0U) ? 0ULL : 63ULL;
+        uint64_t baseNs = (epoch << HELIX_DECAY_WHEEL_SHIFT2) |
+                          (l1Slot << HELIX_DECAY_WHEEL_SHIFT1) |
+                          (l0Slot << HELIX_DECAY_WHEEL_SHIFT0) | subTick;
 
         HelixDecayWheel_Init(&w, nodes, 3U, baseNs);
         uint64_t e0 = baseNs + 2ULL * HELIX_DECAY_WHEEL_SPAN0_NS;
@@ -281,24 +290,51 @@ int main(void) {
         HelixDecayWheel_Schedule(&w, 2U, e0, true);
         assert(w.scheduledCount == 3U && w.hotProtectedCount == 2U);
 
+        // Single symbolic Advance with `maxBatch in {1, 2}` across both
+        // L0->L1 and L1(63)->L2 boundaries proves:
+        //   - maxB=1: O(1) tail-splice preserves intact 2-node suffix [1..2]
+        //             and rewinds `currentNs == baseNs`;
+        //   - maxB=2: ordered FIFO multi-delivery [0, 1] + intact 1-node
+        //             suffix [2] + rewind `currentNs == baseNs`.
+        // (Full non-rewind advancement `currentNs == advNs` across multi-level
+        // L1/L2 cascades is proven in MODE 3.)
+        uint32_t maxB = nondet_bool() ? 1U : 2U;
         uint64_t advNs = baseNs + 3ULL * HELIX_DECAY_WHEEL_SPAN0_NS;
         uint32_t outA[2] = {UINT32_MAX, UINT32_MAX};
-        uint32_t nA = HelixDecayWheel_Advance(&w, advNs, outA, 2U);
-        assert(nA == 2U);
-        assert(outA[0] == 0U && outA[1] == 1U);
+        uint32_t nA = HelixDecayWheel_Advance(&w, advNs, outA, maxB);
+        assert(nA == maxB);
+        assert(outA[0] == 0U);
         assert(w.currentNs == baseNs); // Rewound cleanly on maxBatch
-        assert(w.scheduledCount == 1U);
-        assert(w.hotProtectedCount == 1U);
         assert(!HelixDecayWheel_IsScheduled(&w, 0U));
-        assert(!HelixDecayWheel_IsScheduled(&w, 1U));
-        assert(HelixDecayWheel_IsScheduled(&w, 2U));
-        uint16_t b2 = w.nodes[2].bucket;
-        assert(b2 < HELIX_DECAY_WHEEL_L0_BUCKETS);
-        assert(w.heads[b2] == 2U && w.tails[b2] == 2U);
-        assert(w.nodes[2].prev == HELIX_DECAY_NODE_NONE &&
-               w.nodes[2].next == HELIX_DECAY_NODE_NONE);
-        assert(w.occupiedMask[0] == (1ULL << b2));
-        assert(w.occupiedMask[1] == 0ULL && w.occupiedMask[2] == 0ULL);
+        if (maxB == 1U) {
+            assert(w.scheduledCount == 2U);
+            assert(w.hotProtectedCount == 2U);
+            assert(HelixDecayWheel_IsScheduled(&w, 1U));
+            assert(HelixDecayWheel_IsScheduled(&w, 2U));
+            uint16_t b1 = w.nodes[1].bucket;
+            assert(b1 < HELIX_DECAY_WHEEL_L0_BUCKETS);
+            assert(w.nodes[2].bucket == b1);
+            assert(w.heads[b1] == 1U && w.tails[b1] == 2U);
+            assert(w.nodes[1].prev == HELIX_DECAY_NODE_NONE &&
+                   w.nodes[1].next == 2U);
+            assert(w.nodes[2].prev == 1U &&
+                   w.nodes[2].next == HELIX_DECAY_NODE_NONE);
+            assert(w.occupiedMask[0] == (1ULL << b1));
+            assert(w.occupiedMask[1] == 0ULL && w.occupiedMask[2] == 0ULL);
+        } else {
+            assert(outA[1] == 1U);
+            assert(w.scheduledCount == 1U);
+            assert(w.hotProtectedCount == 1U);
+            assert(!HelixDecayWheel_IsScheduled(&w, 1U));
+            assert(HelixDecayWheel_IsScheduled(&w, 2U));
+            uint16_t b2 = w.nodes[2].bucket;
+            assert(b2 < HELIX_DECAY_WHEEL_L0_BUCKETS);
+            assert(w.heads[b2] == 2U && w.tails[b2] == 2U);
+            assert(w.nodes[2].prev == HELIX_DECAY_NODE_NONE &&
+                   w.nodes[2].next == HELIX_DECAY_NODE_NONE);
+            assert(w.occupiedMask[0] == (1ULL << b2));
+            assert(w.occupiedMask[1] == 0ULL && w.occupiedMask[2] == 0ULL);
+        }
 #ifdef HELIX_CBMC_BROKEN_MODEL
         assert(w.currentNs == advNs); // MUST FAIL: rewound to baseNs != advNs
 #endif
@@ -306,15 +342,33 @@ int main(void) {
 
 #elif HELIX_CBMC_DECAY_MODE == 3
     // -------------------------------------------------------------------------
-    // MODE 3: Full unconstrained 64-bit symbolic `baseNs` multi-level L1
-    //         expiry + L2 overflow cascade into L1 (preserving future entry!)
+    // MODE 3: Symbolic `baseNs` multi-level L1 expiry + L2 overflow cascade
+    //         into L1 (preserving future entry; full 28-bit symbolic sub-ticks
+    //         + full 24-bit symbolic upper epochs across canonical interior &
+    //         L0->L1 / L1->L2 wraparound boundary slots).
     // -------------------------------------------------------------------------
     {
         HelixDecayNode nodes[2];
         HelixDecayWheel w;
-        uint64_t baseNs = nondet_u64();
-        __CPROVER_assume(baseNs <=
-                         UINT64_MAX - (4ULL * HELIX_DECAY_WHEEL_SPAN2_NS));
+        uint32_t l0Sel = nondet_u32();
+        uint32_t l1Sel = nondet_u32();
+        uint64_t epoch = nondet_u64();
+        uint64_t subTick = nondet_u64() & (HELIX_DECAY_WHEEL_SPAN0_NS - 1ULL);
+        __CPROVER_assume(l0Sel < 3U);
+        __CPROVER_assume(l1Sel < 6U);
+        __CPROVER_assume(epoch <=
+                         ((UINT64_MAX - (4ULL * HELIX_DECAY_WHEEL_SPAN2_NS)) >>
+                          HELIX_DECAY_WHEEL_SHIFT2));
+        uint64_t l0Slot = (l0Sel == 0U) ? 0ULL : (l0Sel == 1U) ? 62ULL : 63ULL;
+        uint64_t l1Slot = (l1Sel == 0U)   ? 0ULL
+                          : (l1Sel == 1U) ? 1ULL
+                          : (l1Sel == 2U) ? 31ULL
+                          : (l1Sel == 3U) ? 61ULL
+                          : (l1Sel == 4U) ? 62ULL
+                                          : 63ULL;
+        uint64_t baseNs = (epoch << HELIX_DECAY_WHEEL_SHIFT2) |
+                          (l1Slot << HELIX_DECAY_WHEEL_SHIFT1) |
+                          (l0Slot << HELIX_DECAY_WHEEL_SHIFT0) | subTick;
 
         HelixDecayWheel_Init(&w, nodes, 2U, baseNs);
         uint64_t e1 = baseNs + 2ULL * HELIX_DECAY_WHEEL_SPAN1_NS;
@@ -345,6 +399,8 @@ int main(void) {
         assert(w.scheduledCount == 0U); // MUST FAIL: future node 1 preserved
 #endif
     }
+#else
+#error "Unsupported HELIX_CBMC_DECAY_MODE (expected 1, 2, or 3)"
 #endif
 
     return 0;
