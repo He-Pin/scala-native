@@ -7320,7 +7320,7 @@ NOINLINE void test_green_tea_live_fifo_overflow_pack_and_muzzy_priority(void) {
                     ring->overflowHead ? ring->overflowHead->count : (size_t)0);
             abort();
         }
-        HelixSpanRingPool_PushOne(ring, 560U);
+        HelixSpanRingPool_PushOne(ring, 500U + HELIX_SPAN_OVERFLOW_CHUNK_SIZE);
         assert(ring->overflowHead != ring->overflowTail);
         assert(ring->overflowTail->count == 1U);
         for (uint32_t expected = 500U;
