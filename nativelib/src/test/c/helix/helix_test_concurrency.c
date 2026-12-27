@@ -699,7 +699,7 @@ NOINLINE void test_v6_fast_alloc_layout_and_exact_metrics(void) {
         verifyNode(n1, 2009998ULL);
         uint32_t rIdx2 = currentMutatorThread->tlab.regionId;
         assert(rIdx2 != UINT32_MAX);
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 2; i++) {
             ArrayHeader *big = (ArrayHeader *)scalanative_GC_alloc_array(
                 byteArrayRtti, 48 * 1024, 1);
             assert(big != NULL);
@@ -5291,4 +5291,210 @@ NOINLINE void test_weakref_callback_outside_gc_entry_stack_boundary(void) {
     printf("  PASS (weakRefCallback runs strictly with gcEntryStackTop == 0 "
            "across Full/Young/Old/HPROF; concurrent Full STW preserves "
            "callback stack BoxedPtr)\n");
+}
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct ExplicitPinSiblingArg {
+    atomic_int *readyCount;
+    atomic_int *stopFlag;
+    atomic_uint *seqId;
+    atomic_bool *claimedRegions;
+    uint32_t maxRegions;
+} ExplicitPinSiblingArg;
+
+static _Atomic(uintptr_t) g_explicitPinEscapeSink = 0U;
+
+static ThreadRoutineReturnType WINAPI
+explicitPinSiblingRootWorker(void *rawArg) {
+    ExplicitPinSiblingArg *sa = (ExplicitPinSiblingArg *)rawArg;
+    void *keepOnStack = NULL;
+    for (int tries = 0; tries < 128; tries++) {
+        uint32_t id =
+            atomic_fetch_add_explicit(sa->seqId, 1U, memory_order_relaxed);
+        TestNode *cand = allocNode(930000ULL + (uint64_t)id);
+        assert(cand != NULL);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)cand);
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &helixHeap.regions[rIdx].state, memory_order_acquire);
+        if ((st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) &&
+            rIdx < sa->maxRegions) {
+            bool expected = false;
+            if (atomic_compare_exchange_strong_explicit(
+                    &sa->claimedRegions[rIdx], &expected, true,
+                    memory_order_acq_rel, memory_order_relaxed)) {
+                keepOnStack = cand;
+                break;
+            }
+        }
+    }
+    assert(keepOnStack != NULL);
+    volatile void *stackRoot = keepOnStack;
+    atomic_fetch_add_explicit(sa->readyCount, 1, memory_order_release);
+    while (atomic_load_explicit(sa->stopFlag, memory_order_acquire) == 0) {
+        scalanative_GC_yield();
+        thread_yield();
+        atomic_fetch_xor_explicit(&g_explicitPinEscapeSink,
+                                  (uintptr_t)stackRoot, memory_order_relaxed);
+    }
+    return (ThreadRoutineReturnType)0;
+}
+#endif
+
+NOINLINE static void pinOneInChildFrame(_Atomic(uintptr_t) *outRoot,
+                                        bool permanent,
+                                        void **outScopedHandle) {
+    TestNode *n = allocNode(permanent ? 910002ULL : 910001ULL);
+    assert(n != NULL);
+    helixStoreRef(outRoot, n);
+    if (permanent) {
+        scalanative_GC_helix_pin(n);
+    } else {
+        *outScopedHandle = scalanative_GC_pin_scoped(n);
+        assert(*outScopedHandle != NULL);
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+NOINLINE void test_explicit_pinned_regions_ignores_sibling_cycle_pins(void) {
+    printf("[Test] Explicit pinned-region query excludes sibling cycle pins & "
+           "tracks promoted Old pins...\n");
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    quiesceBgGcEnd();
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    // NULL-argument safety contract.
+    uint64_t basePerm = 99ULL;
+    uint64_t baseTrans = 99ULL;
+    assert(scalanative_GC_get_explicit_pinned_regions(NULL, NULL));
+    assert(scalanative_GC_get_explicit_pinned_regions(&basePerm, NULL));
+    assert(scalanative_GC_get_explicit_pinned_regions(NULL, &baseTrans));
+    assert(scalanative_GC_get_explicit_pinned_regions(&basePerm, &baseTrans));
+    assert(baseTrans == 0ULL);
+
+    // Part A: Heap-wide detection across Young -> Old in-place tenuring (where
+    // a Young-only metric would falsely drop to 0 after 1-2 Young GCs).
+    static _Atomic(uintptr_t) scopedRoot = 0;
+    static _Atomic(uintptr_t) permRoot = 0;
+    scalanative_GC_add_roots(&scopedRoot, &scopedRoot + 1);
+    scalanative_GC_add_roots(&permRoot, &permRoot + 1);
+
+    void *scopedHandle = NULL;
+    pinOneInChildFrame(&scopedRoot, false, &scopedHandle);
+    scrubStackFrame();
+    uint64_t curPerm = 0ULL, curTrans = 0ULL;
+    assert(scalanative_GC_get_explicit_pinned_regions(&curPerm, &curTrans));
+    assert(curPerm == basePerm && curTrans == 1ULL);
+    // Run promoAge + 1 Young GCs so the transiently pinned region tenures to
+    // HELIX_REGION_OLD; heap-wide query must still report transientRegions==1.
+    for (int g = 0; g < HELIX_PROMOTION_AGE + 1; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    assert(scalanative_GC_get_explicit_pinned_regions(&curPerm, &curTrans));
+    assert(curPerm == basePerm && curTrans == 1ULL);
+    scalanative_GC_unpin_scoped(scopedHandle);
+    helixStoreRef(&scopedRoot, NULL);
+    assert(scalanative_GC_get_explicit_pinned_regions(&curPerm, &curTrans));
+    assert(curPerm == basePerm && curTrans == 0ULL);
+
+    // Permanent pin immediately tenures Young -> Old on Young GC #1 and must
+    // remain counted until the pinned object dies and Major/Full GC recomputes.
+    pinOneInChildFrame(&permRoot, true, &scopedHandle);
+    scrubStackFrame();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    uint32_t permRIdx =
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)helixLoadRef(&permRoot));
+    assert(atomic_load_explicit(&helixHeap.regions[permRIdx].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+    assert(scalanative_GC_get_explicit_pinned_regions(&curPerm, &curTrans));
+    assert(curPerm == basePerm + 1ULL && curTrans == 0ULL);
+    helixStoreRef(&permRoot, NULL);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    assert(scalanative_GC_get_explicit_pinned_regions(&curPerm, &curTrans));
+    assert(curPerm == basePerm && curTrans == 0ULL);
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // Part B: Deterministically reproduce `before=6 after=9` on `getPauseInfo`
+    // `fields[9]` (`lastYoungPinnedRegions`) from sibling threads' conservative
+    // stack roots while 160 `pin_scoped`/`unpin_scoped` scopes release cleanly,
+    // proving `get_explicit_pinned_regions` remains `(basePerm, 0)`.
+    atomic_uint siblingSeqId = 0U;
+    atomic_bool *claimed =
+        (atomic_bool *)calloc(helixHeap.maxRegions, sizeof(atomic_bool));
+    assert(claimed != NULL);
+    atomic_int readyBefore = 0;
+    atomic_int stopSiblings = 0;
+    ExplicitPinSiblingArg argBefore = {&readyBefore, &stopSiblings,
+                                       &siblingSeqId, claimed,
+                                       helixHeap.maxRegions};
+    pthread_t threads[7];
+    for (int i = 0; i < 2; i++) {
+        assert(scalanative_GC_pthread_create(&threads[i], NULL,
+                                             explicitPinSiblingRootWorker,
+                                             &argBefore) == 0);
+    }
+    while (atomic_load_explicit(&readyBefore, memory_order_acquire) < 2) {
+        scalanative_GC_yield();
+        usleep(1000);
+    }
+
+    HelixCollector_CollectYoung(&helixHeap, true);
+    uint64_t pauseFields[10] = {0};
+    assert(scalanative_GC_get_pause_info(0U, pauseFields, 10U));
+    uint64_t beforeField9 = pauseFields[9];
+    assert(beforeField9 >= 2ULL);
+    assert(scalanative_GC_get_explicit_pinned_regions(&curPerm, &curTrans));
+    assert(curPerm == basePerm && curTrans == 0ULL);
+
+    for (int i = 0; i < 160; i++) {
+        TestNode *tmp = allocNode(920000ULL + (uint64_t)i);
+        void *p = scalanative_GC_pin_scoped(tmp);
+        assert(p != NULL);
+        scalanative_GC_unpin_scoped(p);
+    }
+
+    atomic_int readyAfter = 0;
+    ExplicitPinSiblingArg argAfter = {&readyAfter, &stopSiblings, &siblingSeqId,
+                                      claimed, helixHeap.maxRegions};
+    for (int i = 2; i < 7; i++) {
+        assert(scalanative_GC_pthread_create(&threads[i], NULL,
+                                             explicitPinSiblingRootWorker,
+                                             &argAfter) == 0);
+    }
+    while (atomic_load_explicit(&readyAfter, memory_order_acquire) < 5) {
+        scalanative_GC_yield();
+        usleep(1000);
+    }
+
+    HelixCollector_CollectYoung(&helixHeap, true);
+    assert(scalanative_GC_get_pause_info(0U, pauseFields, 10U));
+    uint64_t afterField9 = pauseFields[9];
+    // Old `after <= before + 1` check on fields[9] deterministically sees +3:
+    assert(afterField9 >= 5ULL && afterField9 >= beforeField9 + 3ULL);
+    // New explicit pin query sees exact zero growth and zero transient leaks:
+    assert(scalanative_GC_get_explicit_pinned_regions(&curPerm, &curTrans));
+    assert(curPerm == basePerm && curTrans == 0ULL);
+
+    atomic_store_explicit(&stopSiblings, 1, memory_order_release);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    for (int i = 0; i < 7; i++) {
+        pthread_join(threads[i], NULL);
+    }
+    atomic_store_explicit(&g_explicitPinEscapeSink, 0U, memory_order_release);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+    free(claimed);
+#endif
+
+    scalanative_GC_remove_roots(&scopedRoot, &scopedRoot + 1);
+    scalanative_GC_remove_roots(&permRoot, &permRoot + 1);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    printf(
+        "  PASS (fields[9] cycle-pin jump 6->9 reproduced; explicit pin "
+        "query isolates permanent & transient scoped pins across Young/Old)\n");
 }

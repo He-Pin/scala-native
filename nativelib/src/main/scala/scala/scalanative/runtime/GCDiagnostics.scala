@@ -129,6 +129,38 @@ object GCDiagnostics {
         s"committedBytes=$committedBytes, pinnedRegions=$pinnedRegions)"
   }
 
+  /** Immutable snapshot of active heap regions carrying explicit permanent pins
+   *  (`GC.pin`) or scoped transient FFI pins (`GC.pinScoped`), excluding
+   *  transient per-cycle conservative/stack roots.
+   */
+  final class ExplicitPinSnapshot(
+      val permanentRegions: Long,
+      val transientRegions: Long
+  ) {
+    def totalExplicitRegions: Long = permanentRegions + transientRegions
+
+    override def toString(): String =
+      s"ExplicitPinSnapshot(permanentRegions=$permanentRegions, " +
+        s"transientRegions=$transientRegions)"
+  }
+
+  /** Queries active heap region counts carrying explicit permanent or scoped
+   *  transient pins, or `None` on collectors without region-level pin
+   *  accounting.
+   */
+  def explicitPinnedRegions(): Option[ExplicitPinSnapshot] = {
+    val permPtr: Ptr[Long] = fromRawPtr[Long](
+      Intrinsics.stackalloc[Long](Intrinsics.castIntToRawSize(1))
+    )
+    val transPtr: Ptr[Long] = fromRawPtr[Long](
+      Intrinsics.stackalloc[Long](Intrinsics.castIntToRawSize(1))
+    )
+    permPtr(0) = 0L
+    transPtr(0) = 0L
+    if (!GC.getExplicitPinnedRegions(permPtr, transPtr)) None
+    else Some(new ExplicitPinSnapshot(permPtr(0), transPtr(0)))
+  }
+
   /** Total number of STW pauses observed since process start (`0` if the active
    *  collector does not record structured pause snapshots).
    */

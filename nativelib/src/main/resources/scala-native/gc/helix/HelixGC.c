@@ -356,6 +356,45 @@ bool scalanative_GC_get_pause_info(size_t recentIndex, uint64_t *outFields,
     return HelixSynchronizer_GetPauseInfo(recentIndex, outFields, fieldCount);
 }
 
+bool scalanative_GC_get_explicit_pinned_regions(uint64_t *outPermanentRegions,
+                                                uint64_t *outTransientRegions) {
+    uint64_t permCount = 0ULL;
+    uint64_t transCount = 0ULL;
+    if (helixHeap.regions == NULL) {
+        if (outPermanentRegions != NULL) {
+            *outPermanentRegions = 0ULL;
+        }
+        if (outTransientRegions != NULL) {
+            *outTransientRegions = 0ULL;
+        }
+        return false;
+    }
+    uint32_t committed = HelixHeap_CommittedRegions(&helixHeap);
+    for (uint32_t i = 0U; i < committed; i++) {
+        const HelixRegion *r = &helixHeap.regions[i];
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_acquire);
+        if (HelixRegion_IsInactiveState(st)) {
+            continue;
+        }
+        if (atomic_load_explicit(&r->permanentPinCount, memory_order_acquire) >
+            0U) {
+            permCount++;
+        }
+        if (atomic_load_explicit(&r->transientPinCount, memory_order_acquire) >
+            0U) {
+            transCount++;
+        }
+    }
+    if (outPermanentRegions != NULL) {
+        *outPermanentRegions = permCount;
+    }
+    if (outTransientRegions != NULL) {
+        *outTransientRegions = transCount;
+    }
+    return true;
+}
+
 bool scalanative_GC_dump_heap_hprof(const char *path, uint32_t flags) {
     SpillCalleeSavedRegisters();
     return HelixHeapDump_WriteHprof(&helixHeap, path, flags);

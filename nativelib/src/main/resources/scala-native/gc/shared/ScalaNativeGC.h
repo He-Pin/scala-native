@@ -53,6 +53,16 @@ size_t scalanative_GC_get_pause_info_count(void);
 bool scalanative_GC_get_pause_info(size_t recentIndex, uint64_t *outFields,
                                    size_t fieldCount);
 
+// Zero-hot-path heap-wide explicit pinned-region query (excludes transient
+// per-cycle conservative/raw-pointer stack roots). When supported and
+// initialized, writes the count of active heap regions carrying
+// `permanentPinCount > 0` (`GC.pin`) and `transientPinCount > 0`
+// (`GC.pinScoped`) into any non-NULL output pointer and returns `true`; returns
+// `false` (zeroing non-NULL outputs) on collectors that do not expose
+// region-level pin accounting.
+bool scalanative_GC_get_explicit_pinned_regions(uint64_t *outPermanentRegions,
+                                                uint64_t *outTransientRegions);
+
 // Streaming HPROF 1.0.2 binary heap snapshot flags & entry point (supported by
 // Helix GC on MMU platforms; returns false on collectors without HPROF dump
 // support or NO_MMU embedded builds).

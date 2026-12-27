@@ -108,6 +108,17 @@ object GC {
       fieldCount: CSize
   ): CBool = extern
 
+  /** Queries heap-wide active region counts carrying explicit permanent pins
+   *  (`GC.pin`) and scoped transient pins (`GC.pinScoped`), excluding transient
+   *  per-cycle conservative or raw-pointer stack roots. Returns `false` on
+   *  collectors without region-level pin accounting.
+   */
+  @name("scalanative_GC_get_explicit_pinned_regions")
+  def getExplicitPinnedRegions(
+      outPermanentRegions: Ptr[Long],
+      outTransientRegions: Ptr[Long]
+  ): CBool = extern
+
   /** Bitmask flags for [[dumpHeapHprof]] (kept in sync with `GC_HPROF_FLAG_*`
    *  in `ScalaNativeGC.h`).
    */
