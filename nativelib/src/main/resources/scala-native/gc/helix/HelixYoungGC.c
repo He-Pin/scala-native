@@ -491,7 +491,9 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
         atomic_load_explicit(&heap->oldGroupEvacActive, memory_order_acquire);
     const uint8_t *oldGroupSnap =
         (oldGroupActive && HelixHeap_HasOldMetadata(heap))
-            ? heap->oldGroupCardSnapshot
+            ? atomic_load_explicit(
+                  (_Atomic(uint8_t *) *)&heap->oldGroupCardSnapshot,
+                  memory_order_acquire)
             : NULL;
     bool oldMarking =
         atomic_load_explicit(&heap->oldMarkingActive, memory_order_acquire);

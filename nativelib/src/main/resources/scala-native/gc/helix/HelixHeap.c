@@ -4727,24 +4727,32 @@ void HelixHeap_WorkerReclaimRegions(HelixHeap *heap, int workerId) {
                                   0ULL);
 }
 
-static size_t helixReclaimMetaBytesPerRegion(const HelixHeap *heap,
+static size_t helixReclaimMetaBytesPerRegion(HelixHeap *heap,
                                              bool clearOldTables) {
     size_t bmBytesPerR =
         (heap->regionSize >> (HELIX_BITMAP_GRANULARITY_SHIFT + 3U));
     size_t cardBytesPerR = heap->regionSize >> HELIX_CARD_SHIFT;
     size_t auxCards = 1U; // cardTable
-    if (HelixHeap_HasYoungMetadata(heap) && heap->cardSnapshot != NULL)
+    if (HelixHeap_HasYoungMetadata(heap) &&
+        atomic_load_explicit((_Atomic(uint8_t *) *)&heap->cardSnapshot,
+                             memory_order_acquire) != NULL)
         auxCards++;
     size_t metaBytesPerR = bmBytesPerR + auxCards * cardBytesPerR;
     if (clearOldTables && HelixHeap_HasOldMetadata(heap)) {
         size_t oldAuxCards = 0U;
-        if (heap->oldGroupDrainCards != NULL)
+        if (atomic_load_explicit(
+                (_Atomic(uint8_t *) *)&heap->oldGroupDrainCards,
+                memory_order_acquire) != NULL)
             oldAuxCards++;
-        if (heap->oldGroupCardSnapshot != NULL)
+        if (atomic_load_explicit(
+                (_Atomic(uint8_t *) *)&heap->oldGroupCardSnapshot,
+                memory_order_acquire) != NULL)
             oldAuxCards++;
-        if (heap->oldDeltaCards != NULL)
+        if (atomic_load_explicit((_Atomic(uint8_t *) *)&heap->oldDeltaCards,
+                                 memory_order_acquire) != NULL)
             oldAuxCards++;
-        if (heap->oldGroupDeltaSnap != NULL)
+        if (atomic_load_explicit((_Atomic(uint8_t *) *)&heap->oldGroupDeltaSnap,
+                                 memory_order_acquire) != NULL)
             oldAuxCards++;
         metaBytesPerR += oldAuxCards * cardBytesPerR;
         if (heap->liveBitmap.words != NULL)
@@ -4872,12 +4880,19 @@ void HelixHeap_FreeHumongous(HelixHeap *heap, uint32_t startRegionId) {
 // =============================================================================
 // Exact Object Lookup via AllocBitmap (supports conservative interior pointers)
 // =============================================================================
-static inline size_t helixSafeAlignedObjectSize(const Object *obj,
+static inline size_t helixSafeAlignedObjectSize(const HelixHeap *heap,
+                                                const Object *obj,
                                                 uintptr_t h) {
     size_t sz;
     if (HelixObject_IsForwardedWord(h)) {
-        const Object *fwd = (const Object *)HelixObject_ResolveForwarded(
-            HelixObject_ForwardedAddr(h));
+        Object *first = HelixObject_ForwardedAddr(h);
+        if (UNLIKELY(!HelixHeap_ContainsPtr(heap, first))) {
+            return 0U;
+        }
+        const Object *fwd = (const Object *)HelixObject_ResolveForwarded(first);
+        if (UNLIKELY(!HelixHeap_ContainsPtr(heap, fwd))) {
+            return 0U;
+        }
         uintptr_t fh = HelixObject_LoadHeaderAcquire(fwd);
         if (UNLIKELY(fh == 0U || HelixObject_IsForwardedWord(fh))) {
             return 0U;
@@ -4942,7 +4957,7 @@ static void materializeYoungRegionBitmapLocked(HelixHeap *heap,
                 curWordIdx = wIdx;
                 curWordMask = bit;
             }
-            size_t step = helixSafeAlignedObjectSize(curObj, h);
+            size_t step = helixSafeAlignedObjectSize(heap, curObj, h);
             if (UNLIKELY(step == 0U)) {
                 break;
             }
@@ -4988,7 +5003,7 @@ bool HelixHeap_VerifyObjectStartInSlice(HelixHeap *heap, uint32_t regionId,
         if (UNLIKELY(HelixObject_IsForwardedWord(h))) {
             h = HelixObject_LoadHeaderAcquire(curObj);
         }
-        size_t step = helixSafeAlignedObjectSize(curObj, h);
+        size_t step = helixSafeAlignedObjectSize(heap, curObj, h);
         if (UNLIKELY(step == 0U)) {
             return false;
         }
@@ -5057,7 +5072,7 @@ bool HelixHeap_VerifyAndMaterializeObjectStartInSlice(HelixHeap *heap,
             curWordIdx = wIdx;
             curWordMask = bit;
         }
-        size_t step = helixSafeAlignedObjectSize(curObj, h);
+        size_t step = helixSafeAlignedObjectSize(heap, curObj, h);
         if (UNLIKELY(step == 0U)) {
             break;
         }
@@ -5182,7 +5197,7 @@ Object *HelixHeap_FindObjectContainingEx(HelixHeap *heap, uintptr_t addr,
             if (h == 0) {
                 return NULL;
             }
-            size_t sz = helixSafeAlignedObjectSize(curObj, h);
+            size_t sz = helixSafeAlignedObjectSize(heap, curObj, h);
             if (UNLIKELY(sz == 0U)) {
                 return NULL;
             }
@@ -5212,7 +5227,7 @@ Object *HelixHeap_FindObjectContainingEx(HelixHeap *heap, uintptr_t addr,
     if (UNLIKELY(h == 0)) {
         return NULL;
     }
-    size_t size = helixSafeAlignedObjectSize(obj, h);
+    size_t size = helixSafeAlignedObjectSize(heap, obj, h);
 
     return (addr < objAddr + size) ? obj : NULL;
 }

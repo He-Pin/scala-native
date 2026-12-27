@@ -418,13 +418,11 @@ static void fullUpdateAllSurvivingRefsSTW(HelixHeap *heap,
             Object *hObj = (Object *)base;
             visitObjectPreciseSlots(heap, hObj, true, fullUpdateSlotVisitor,
                                     NULL);
-            // Reference subclasses are small fixed-size objects and cannot be
-            // Humongous; lock this invariant in debug builds and preserve
-            // ReferentSlot updating (isStrong = false, matching non-Humongous
-            // path below) as defense-in-depth in release builds.
-            uint8_t refKind = HelixObject_SafeReferenceKind(hObj);
-            assert(refKind == 0U);
-            if (UNLIKELY(refKind != 0U)) {
+            // Match the ordinary surviving-object path below so Reference
+            // subclasses placed in a Humongous region (e.g. small embedded
+            // micro-regions or large Reference subclasses) update their
+            // ReferentSlot consistently in both debug and release builds.
+            if (UNLIKELY(HelixObject_SafeReferenceKind(hObj) != 0)) {
                 fullUpdateSlotVisitor(heap, HelixObject_ReferentSlot(hObj),
                                       false, hObj, NULL);
             }

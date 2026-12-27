@@ -168,6 +168,8 @@ static const HelixTestEntry kHelixTests[] = {
     {"verify_policy",
      "test_wave31_near_cap_young_reserve_decay_guard_and_medium_copy_isolation",
      test_wave31_near_cap_young_reserve_decay_guard_and_medium_copy_isolation},
+    {"verify_policy", "test_relocation_forwarding_boundaries",
+     test_relocation_forwarding_boundaries},
 
     // Embedded & Caffeine suite (Tests 66-74)
     {"embedded_caffeine",

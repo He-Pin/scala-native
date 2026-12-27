@@ -4130,10 +4130,18 @@ NOINLINE void test_verified_evac_live_old_filter_and_fixed_cap_decay(void) {
     HelixWorkQueue_RecycleChunk(&helixHeap.youngWorkQueue, ch2);
     assert(HelixWorkQueue_IsEmpty(&helixHeap.youngWorkQueue));
 
-    // Neutralize probe forwarding headers before restoring `csetTable` so no
-    // `0b11` shell remains inside a non-CSet region after quiesce ends.
-    HelixObject_StoreHeaderRelaxed((Object *)csetProbe, origH1);
-    HelixObject_StoreHeaderRelaxed((Object *)csetProbe2, origH2);
+    // Neutralize probe forwarding headers before restoring `csetTable` under
+    // full single-threaded quiesce (`quiesceBgGcBegin()` holds `gcCycleLock`
+    // and blocks Young GC; zero concurrent readers exist) so no `0b11` shell
+    // or sealed separate `lockWord` remains after quiesce ends.
+#ifdef USES_SEPARATE_LOCKWORD
+    __atomic_store_n(&csetProbe->header.lockWord, 0U, __ATOMIC_RELAXED);
+    __atomic_store_n(&csetProbe2->header.lockWord, 0U, __ATOMIC_RELAXED);
+#endif
+    atomic_store_explicit((_Atomic(uintptr_t) *)&csetProbe->header, origH1,
+                          memory_order_release);
+    atomic_store_explicit((_Atomic(uintptr_t) *)&csetProbe2->header, origH2,
+                          memory_order_release);
     atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[probeR],
                           savedCset, memory_order_release);
     atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[probeR2],
@@ -4699,6 +4707,11 @@ NOINLINE void test_round2_satb_corun_bridge_full_oom_and_compact_pacing(void) {
         uintptr_t fb =
             HelixRegion_Base(helixHeap.heapBase, helixHeap.regionShift, fr->id);
         TestNode *liveNode = (TestNode *)fb;
+        memset((uint8_t *)liveNode + sizeof(ObjectHeader), 0,
+               sizeof(TestNode) - sizeof(ObjectHeader));
+#ifdef USES_SEPARATE_LOCKWORD
+        __atomic_store_n(&liveNode->header.lockWord, 0U, __ATOMIC_RELAXED);
+#endif
         uint64_t nid = 495000ULL + (uint64_t)drainedCnt;
         HelixObject_StoreHeaderRelaxed((Object *)liveNode, nodeHdr);
         liveNode->magic = 0xCAFEBABE12345678ULL ^ nid;
@@ -6169,6 +6182,9 @@ NOINLINE void test_compressed_references_end_to_end(void) {
         // clean region.
         helixRawStoreField(&aSlots[2], NULL);
         helixRawStoreField(&aSlots[3], NULL);
+#ifdef USES_SEPARATE_LOCKWORD
+        __atomic_store_n(&vStale->header.lockWord, 0U, __ATOMIC_RELAXED);
+#endif
         atomic_store_explicit((_Atomic(uintptr_t) *)&vStale->header,
                               origStaleHeader, memory_order_release);
         quiesceBgGcEnd();

@@ -447,9 +447,11 @@ visitCardObjectInOldCSetForYoung(HelixHeap *heap, Object *srcObj,
     if (UNLIKELY(h == 0))
         return;
     if (HelixObject_IsForwardedWord(h)) {
-        Object *copy =
-            HelixObject_ResolveForwarded(HelixObject_ForwardedAddr(h));
-        if (!HelixHeap_ContainsPtr(heap, copy))
+        Object *first = HelixObject_ForwardedAddr(h);
+        if (UNLIKELY(!HelixHeap_ContainsPtr(heap, first)))
+            return;
+        Object *copy = HelixObject_ResolveForwarded(first);
+        if (UNLIKELY(!HelixHeap_ContainsPtr(heap, copy)))
             return;
         uintptr_t ch = HelixObject_LoadHeaderAcquire(copy);
         if (UNLIKELY(ch == 0 || HelixObject_IsForwardedWord(ch)))

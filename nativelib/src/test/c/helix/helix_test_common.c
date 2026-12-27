@@ -87,6 +87,7 @@ Rtti *objArrayRtti = NULL;
 Rtti *byteArrayRtti = NULL;
 Rtti *blobArrayRtti = NULL;
 Rtti *weakRefRtti = NULL;
+Rtti *humongousWeakRefRtti = NULL;
 Rtti *rawPtrHolderRtti = NULL;
 Rtti *suspendedStacksRtti = NULL;
 Rtti *emptyObjRtti = NULL;
@@ -97,8 +98,11 @@ void initTestRttis(void) {
     _Static_assert(sizeof(Rtti) <= 512U,
                    "Test RTTI slots in __scalanative_class_base are spaced "
                    "512 bytes apart");
-    _Static_assert(4608U + sizeof(Rtti) <= sizeof(__scalanative_class_base),
-                   "Test RTTI arena __scalanative_class_base too small");
+    _Static_assert(6656U + sizeof(Rtti) <= 7168U &&
+                       0x1E00U + sizeof(Rtti) <=
+                           sizeof(__scalanative_class_base),
+                   "Test RTTI arena __scalanative_class_base too small or "
+                   "collides with +7168 / boxedPtrRtti at +0x1E00");
     memset(__scalanative_class_base, 0, sizeof(__scalanative_class_base));
     // Start above offset 0 to match ClassBase (word 0 reserved as zero).
     nodeRtti = (Rtti *)(__scalanative_class_base + 64);
@@ -112,13 +116,17 @@ void initTestRttis(void) {
     charArrayRtti = (Rtti *)(__scalanative_class_base + 3072);
     blobArrayRtti = (Rtti *)(__scalanative_class_base + 4096);
     rawPtrHolderRtti = (Rtti *)(__scalanative_class_base + 4608);
+    // +5120 is reserved for Test 53 `mixedRtti`; +5632/+6144 for Test 59
+    // `d2BaseRtti`/`d2SubRtti`; +7680 (+0x1E00) for `boxedPtrRtti`.
+    humongousWeakRefRtti = (Rtti *)(__scalanative_class_base + 6656);
 #else
-    static Rtti rNode, rObjArr, rByteArr, rWeak, rSusp, rEmpty, rCharArr,
-        rBlobArr, rRawHolder;
+    static Rtti rNode, rObjArr, rByteArr, rWeak, rHumWeak, rSusp, rEmpty,
+        rCharArr, rBlobArr, rRawHolder;
     nodeRtti = &rNode;
     objArrayRtti = &rObjArr;
     byteArrayRtti = &rByteArr;
     weakRefRtti = &rWeak;
+    humongousWeakRefRtti = &rHumWeak;
     suspendedStacksRtti = &rSusp;
     emptyObjRtti = &rEmpty;
     charArrayRtti = &rCharArr;
@@ -128,6 +136,7 @@ void initTestRttis(void) {
     memset(objArrayRtti, 0, sizeof(Rtti));
     memset(byteArrayRtti, 0, sizeof(Rtti));
     memset(weakRefRtti, 0, sizeof(Rtti));
+    memset(humongousWeakRefRtti, 0, sizeof(Rtti));
     memset(suspendedStacksRtti, 0, sizeof(Rtti));
     memset(emptyObjRtti, 0, sizeof(Rtti));
     memset(charArrayRtti, 0, sizeof(Rtti));
@@ -150,6 +159,13 @@ void initTestRttis(void) {
     weakRefRtti->rt.flags = RTTI_REFERENCE_KIND_WEAK;
     weakRefRtti->size = (int32_t)sizeof(TestWeakRef);
     weakRefRtti->refFieldOffsets = weakRefOffsets;
+
+    // Large Reference subclass (> 2 * 256 KiB = 512 KiB) guaranteed to bypass
+    // Medium Super-Region single-object eligibility (`<= 2 * regionSize`) and
+    // land directly in `HELIX_REGION_HUMONGOUS_START`.
+    humongousWeakRefRtti->rt.flags = RTTI_REFERENCE_KIND_WEAK;
+    humongousWeakRefRtti->size = (int32_t)(528U * 1024U);
+    humongousWeakRefRtti->refFieldOffsets = weakRefOffsets;
 
     suspendedStacksRtti->rt.flags =
         RTTI_FLAG_HAS_OBJECT_TRACER | RTTI_FLAG_SINGLE_HANDLE_TRACER;
