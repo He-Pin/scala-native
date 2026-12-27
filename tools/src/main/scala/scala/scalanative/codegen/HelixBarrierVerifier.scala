@@ -397,6 +397,17 @@ private[scalanative] object HelixBarrierVerifier {
       cur
     }
 
+    // A late encode takes a `java.lang.Object`, so the value it stores can sit
+    // behind one widening `Bitcast` that would hide a `BoxedPtr` or immortal type.
+    def unwrapLateEncodeSource(v: nir.Val): nir.Val = v match {
+      case nir.Val.Local(id, _) =>
+        defOps.get(id.id) match {
+          case Some(nir.Op.Conv(nir.Conv.Bitcast, nir.Rt.Object, inner)) => unwrapEncodeSource(inner)
+          case _                                                         => v
+        }
+      case _ => v
+    }
+
     var changed = true
     while (changed) {
       changed = false
@@ -734,9 +745,11 @@ private[scalanative] object HelixBarrierVerifier {
                     }
                   case Some(ext) if EncodeExterns.contains(ext) && args.nonEmpty =>
                     val origSrc =
-                      encodeAddrSource
-                        .get(canonValId(args.head).getOrElse(-1L))
-                        .getOrElse(unwrapEncodeSource(args.head))
+                      if (LateEncodeExterns.contains(ext)) unwrapLateEncodeSource(args.head)
+                      else
+                        encodeAddrSource
+                          .get(canonValId(args.head).getOrElse(-1L))
+                          .getOrElse(unwrapEncodeSource(args.head))
                     val prev = encodedOrigSources.getOrElse(lid, Set.empty)
                     if (!prev.contains(origSrc)) {
                       encodedOrigSources(lid) = prev + origSrc

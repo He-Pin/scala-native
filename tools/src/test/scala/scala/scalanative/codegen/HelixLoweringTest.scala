@@ -5459,6 +5459,76 @@ class HelixLoweringTest extends CodeGenSpec {
           )
         }
 
+        // 8b. Same store in the shape precise-statepoint mode lowers it to: one
+        //     late encode helper taking the value behind a widening `Bitcast` to
+        //     `java.lang.Object`. The helper is no safepoint and must not hide
+        //     that the value is a `BoxedPtr`.
+        if (compressed) {
+          import HelixBarriers.LateRefHelper
+          val encodedId = escDowncastLow.insts.collectFirst {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Store(
+                    nir.Type.Int,
+                    _,
+                    nir.Val.Local(id, _),
+                    _,
+                    nir.MemoryAccess.Field
+                  ),
+                  _
+                ) =>
+              id
+          }.get
+          val boxed = escDowncastLow.insts.collectFirst {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Conv(nir.Conv.Bitcast, nir.Type.Ptr, v: nir.Val.Local),
+                  _
+                ) if v.ty == nir.Type.Ref(nir.Rt.BoxedPtr.name) =>
+              v
+          }.get
+          val helper =
+            LateRefHelper.encode(LateRefHelper.HeapOnly, nonNull = false)
+          val widenedId = nir.Local(990101L)
+          def lateEncoded(insts: Seq[nir.Inst]): Seq[nir.Inst] =
+            insts.flatMap {
+              case let @ nir.Inst.Let(`encodedId`, _, unw) =>
+                Seq(
+                  nir.Inst.Let(
+                    widenedId,
+                    nir.Op.Conv(nir.Conv.Bitcast, nir.Rt.Object, boxed),
+                    nir.Next.None
+                  )(let.pos, let.scopeId),
+                  nir.Inst.Let(
+                    encodedId,
+                    nir.Op.Call(
+                      helper.sig,
+                      helper.value,
+                      Seq(nir.Val.Local(widenedId, nir.Rt.Object))
+                    ),
+                    unw
+                  )(let.pos, let.scopeId)
+                )
+              case other => Seq(other)
+            }
+          val escOrig = findDefn(origGenerated, "escapeDowncastBoxedPtr")
+          HelixBarrierVerifier.verify(
+            escDowncastLow,
+            escOrig.insts,
+            lateEncoded(escDowncastLow.insts)
+          )
+          expectRuleFailure(
+            "V5",
+            "Late-encoded downcast BoxedPtr stored without register_raw_ptr_owner must fail V5"
+          ) {
+            HelixBarrierVerifier.verify(
+              escDowncastLow,
+              noEscapeOrigInsts,
+              lateEncoded(escDowncastStripped)
+            )
+          }
+        }
+
         // 9. Regression (compressed): merging an immortal encoded ref with an
         //    untracked non-zero Int at a phi before an un-card-marked store into a
         //    post-safepoint formerly-fresh allocation MUST fail V6.
