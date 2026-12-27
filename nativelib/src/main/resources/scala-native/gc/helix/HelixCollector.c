@@ -684,9 +684,20 @@ void helix_acquireGcCycleLock(HelixHeap *heap, bool callerIsMutator) {
     }
 }
 
-void helix_waitYoungGcIdle(HelixHeap *heap, bool callerIsMutator) {
+void helix_waitYoungGcIdle(HelixHeap *heap, bool callerIsMutator)
+    HELIX_EXCLUDES(heap->bgLock) {
     while (atomic_load_explicit(&heap->youngGcActive, memory_order_seq_cst)) {
-        HelixMutator_SafeYieldBackoff(callerIsMutator);
+        if (!callerIsMutator && heap->bgThreadStarted) {
+            helix_mutex_lock(&heap->bgLock);
+            if (atomic_load_explicit(&heap->youngGcActive,
+                                     memory_order_acquire)) {
+                helix_cond_timedwait_ns(&heap->bgDoneCond, &heap->bgLock,
+                                        500000ULL);
+            }
+            helix_mutex_unlock(&heap->bgLock);
+        } else {
+            HelixMutator_SafeYieldBackoff(callerIsMutator);
+        }
     }
 }
 
@@ -1314,7 +1325,7 @@ void helix_scrubPinnedCSetRegionsSTW(HelixHeap *heap, const uint32_t *regionIds,
 // entire GC invocation so `&stackTopMark` lies strictly below Level 1's
 // prologue-spilled callee-saved registers and strictly above all collector,
 // synchronizer, TLAB-retire, and root-scanner frames.
-static NOINLINE NO_SANITIZE bool
+static NOINLINE NO_SANITIZE_ADDRESS bool
 helixEnterMutatorGcBody(MutatorThread *self, HelixHeap *heap,
                         HelixMutatorGcOp op, bool argBool, uint64_t argU64,
                         uint32_t argU32) {

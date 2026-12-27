@@ -633,16 +633,34 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
             helix_mutex_unlock(&heap->bgLock);
             break;
         }
+        // Publish `bgYoungRunning`/`bgOldRunning` BEFORE clearing
+        // `bgRequestYoung`/`bgRequestOld` so lock-free readers checking
+        // `bgRequest*` (acquire) then `bg*Running` (acquire) never observe a
+        // gap where neither flag is true during handoff.
         bool doYoung = false;
         if (!atomic_load_explicit(&heap->youngGcBlocked,
-                                  memory_order_acquire)) {
+                                  memory_order_acquire) &&
+            atomic_load_explicit(&heap->bgRequestYoung, memory_order_acquire)) {
+            atomic_store_explicit(&heap->bgYoungRunning, true,
+                                  memory_order_release);
             doYoung = atomic_exchange_explicit(&heap->bgRequestYoung, false,
                                                memory_order_acq_rel);
+            if (!doYoung) {
+                atomic_store_explicit(&heap->bgYoungRunning, false,
+                                      memory_order_release);
+            }
         }
         bool doOldFallback = false;
-        if (!heap->oldBgThreadStarted) {
+        if (!heap->oldBgThreadStarted &&
+            atomic_load_explicit(&heap->bgRequestOld, memory_order_acquire)) {
+            atomic_store_explicit(&heap->bgOldRunning, true,
+                                  memory_order_release);
             doOldFallback = atomic_exchange_explicit(&heap->bgRequestOld, false,
                                                      memory_order_acq_rel);
+            if (!doOldFallback) {
+                atomic_store_explicit(&heap->bgOldRunning, false,
+                                      memory_order_release);
+            }
         }
         helix_mutex_unlock(&heap->bgLock);
 
@@ -691,9 +709,17 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
                 }
             }
         }
-        if (doOldFallback && !HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
-            HelixCollector_CollectOld(heap, false);
-            HelixHeap_DecayFreeRegionsMode(heap, true);
+        if (doYoung) {
+            atomic_store_explicit(&heap->bgYoungRunning, false,
+                                  memory_order_release);
+        }
+        if (doOldFallback) {
+            if (!HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
+                HelixCollector_CollectOld(heap, false);
+                HelixHeap_DecayFreeRegionsMode(heap, true);
+            }
+            atomic_store_explicit(&heap->bgOldRunning, false,
+                                  memory_order_release);
         }
 
         HelixHeap_NotifyGcProgress(heap);
@@ -865,8 +891,20 @@ helixOldBackgroundCoordinator(void *rawArg) {
             helix_mutex_unlock(&heap->bgLock);
             break;
         }
-        bool doOld = atomic_exchange_explicit(&heap->bgRequestOld, false,
-                                              memory_order_acq_rel);
+        // Publish `bgOldRunning = true` before clearing `bgRequestOld` so
+        // stalling mutators reading `bgRequestOld` then `bgOldRunning` never
+        // observe a gap during async Old-GC handoff.
+        bool doOld = false;
+        if (atomic_load_explicit(&heap->bgRequestOld, memory_order_acquire)) {
+            atomic_store_explicit(&heap->bgOldRunning, true,
+                                  memory_order_release);
+            doOld = atomic_exchange_explicit(&heap->bgRequestOld, false,
+                                             memory_order_acq_rel);
+            if (!doOld) {
+                atomic_store_explicit(&heap->bgOldRunning, false,
+                                      memory_order_release);
+            }
+        }
         if (!doOld && doPeriodicGc) {
             atomic_store_explicit(&heap->periodicGcRunning, true,
                                   memory_order_release);
@@ -881,6 +919,8 @@ helixOldBackgroundCoordinator(void *rawArg) {
                 HelixCollector_CollectOld(heap, false);
                 HelixHeap_DecayFreeRegionsMode(heap, true);
             }
+            atomic_store_explicit(&heap->bgOldRunning, false,
+                                  memory_order_release);
             HelixHeap_NotifyGcProgress(heap);
         } else if (doPeriodicGc) {
             if (!HelixMemoryControl_IsEpsilon(&heap->memCtrl) &&

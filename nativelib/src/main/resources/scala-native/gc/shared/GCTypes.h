@@ -23,7 +23,11 @@
 
 #ifndef NO_SANITIZE
 #define NO_SANITIZE
+#endif
+#ifndef NO_SANITIZE_ADDRESS
 #define NO_SANITIZE_ADDRESS
+#endif
+#ifndef NO_SANITIZE_THREAD
 #define NO_SANITIZE_THREAD
 #endif
 

@@ -9,9 +9,16 @@
 #include "HelixHeapDump.h"
 #include "HelixObject.h"
 #include "HelixSynchronizer.h"
+#include "HelixTrace.h"
 #include "shared/GCConfig.h"
+#include "shared/Time.h"
 #include <assert.h>
+#include <stdio.h>
 #include <string.h>
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU) && !defined(TARGET_PLAYDATE) &&      \
+    !defined(_WIN32)
+#include <time.h>
+#endif
 
 extern void *scalanative_createOutOfMemoryError(void);
 __attribute__((noreturn)) extern void scalanative_throw(void *obj);
@@ -497,10 +504,11 @@ void HelixHeap_UndoCopy(HelixHeap *heap, HelixAllocBuffer *plab, void *copy,
                         size_t alignedSize) {
     if (copy == NULL)
         return;
-    // Called exclusively on TryInstallForwarding CAS loss before allocBitmap
-    // publication: scrub the unpublished header and pre-armed 0x7U lockWord
-    // before rewinding the PLAB cursor so linear/diagnostic walkers never
-    // observe an abandoned half-header in [cursor, limit) or super-regions.
+        // Called exclusively on TryInstallForwarding CAS loss before
+        // allocBitmap publication: scrub the unpublished header and pre-armed
+        // 0x7U lockWord before rewinding the PLAB cursor so linear/diagnostic
+        // walkers never observe an abandoned half-header in [cursor, limit) or
+        // super-regions.
 #ifdef GC_ASSERTIONS
     assert(!HelixBitmap_Test(&heap->allocBitmap,
                              HelixHeap_GranuleIndex(heap, (uintptr_t)copy)));
@@ -665,7 +673,8 @@ static inline bool canMutatorDipIntoEvacReserve(const HelixHeap *heap,
 static void helix_waitBgProgressSliceEx(HelixHeap *heap, uint64_t waitNs,
                                         uint32_t minRegionsNeeded,
                                         uint32_t targetFreeFloor) {
-    if (heap->bgThreadStarted) {
+    if (atomic_load_explicit(&heap->bgInitState, memory_order_acquire) ==
+        HELIX_BG_RUNNING) {
         // Check contiguous-run availability strictly outside `bgLock` so we
         // never nest `regionLock` inside `bgLock`.
         bool contigMissing =
@@ -687,7 +696,13 @@ static void helix_waitBgProgressSliceEx(HelixHeap *heap, uint64_t waitNs,
                  : !hasFreeRegionCountForMutator(heap, minRegionsNeeded));
         if (needWait &&
             (atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
-             atomic_load_explicit(&heap->oldGcActive, memory_order_acquire))) {
+             atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ||
+             atomic_load_explicit(&heap->bgYoungRunning,
+                                  memory_order_acquire) ||
+             atomic_load_explicit(&heap->bgOldRunning, memory_order_acquire) ||
+             atomic_load_explicit(&heap->bgRequestYoung,
+                                  memory_order_acquire) ||
+             atomic_load_explicit(&heap->bgRequestOld, memory_order_acquire))) {
             uint64_t clampedNs = (waitNs > 0ULL) ? waitNs : 1000000ULL;
             helix_cond_timedwait_ns(&heap->bgDoneCond, &heap->bgLock,
                                     clampedNs);
@@ -705,9 +720,30 @@ void helix_waitBgProgressSlice(HelixHeap *heap, uint64_t waitNs) {
     helix_waitBgProgressSliceEx(heap, waitNs, 1U, 0U);
 }
 
+static inline uint64_t helixCurrentThreadCpuNanos(void) {
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU) && !defined(TARGET_PLAYDATE) &&      \
+    !defined(_WIN32) && defined(CLOCK_THREAD_CPUTIME_ID)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    }
+#endif
+    return 0ULL;
+}
+
 static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
                                   uint64_t entryFullGcCount,
                                   bool canUseRecycledGaps) {
+    const uint64_t stallStartNs = (uint64_t)Time_current_nanos();
+    const uint64_t stallCpuStartNs = helixCurrentThreadCpuNanos();
+    uint64_t youngWaitNs = 0ULL;
+    uint64_t oldWaitNs = 0ULL;
+    uint64_t assistNs = 0ULL;
+    bool sawYoungWait = false;
+    bool sawOldMarkWait = false;
+    bool sawOldEvacWait = false;
+    bool sawSyncOld = false;
+
     // Sustained or multi-mutator stalls trigger Chasing Mode (all CPU cores)
     // to burst GC workers across CPU cores while running concurrent Young/Old
     // cycles before ever resorting to Fallback STW Full GC. Defer Chasing Mode
@@ -729,7 +765,8 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
                                memory_order_acquire));
     if (!pacedByYoungToSpaceOnly &&
         (prevStalled > 0U ||
-         atomic_load_explicit(&heap->oldGcActive, memory_order_acquire))) {
+         atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ||
+         atomic_load_explicit(&heap->bgOldRunning, memory_order_acquire))) {
         HelixHeap_EnterChasingMode(heap);
         enteredChasing = true;
     }
@@ -739,8 +776,10 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
     // the zero-progress `lastOldGcCountOnYoungSkip` shortcut and skip a fresh
     // post-stall Old collection.
     const uint64_t entryRunningOld =
-        atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ? 1ULL
-                                                                       : 0ULL;
+        (atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ||
+         atomic_load_explicit(&heap->bgOldRunning, memory_order_acquire))
+            ? 1ULL
+            : 0ULL;
     const uint64_t minFreshOldGcCount =
         atomic_load_explicit(&heap->oldGcCount, memory_order_acquire) +
         entryRunningOld;
@@ -766,7 +805,8 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
         bool yActive =
             atomic_load_explicit(&heap->youngGcActive, memory_order_acquire);
         bool oActive =
-            atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
+            atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ||
+            atomic_load_explicit(&heap->bgOldRunning, memory_order_acquire);
         uint32_t curFreeR =
             atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire);
         baseReserveR = HelixHeap_MinFreeReserveRegions(heap);
@@ -782,19 +822,39 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
         }
 
         if (yActive) {
-            if (assistSteps < 32U && HelixAssist_TryHelpActiveGC(heap)) {
-                assistSteps++;
-                continue;
+            sawYoungWait = true;
+            if (assistSteps < 32U) {
+                uint64_t aT0 = (uint64_t)Time_current_nanos();
+                bool helped = HelixAssist_TryHelpActiveGC(heap);
+                uint64_t aT1 = (uint64_t)Time_current_nanos();
+                if (helped) {
+                    if (aT1 > aT0) {
+                        assistNs += (aT1 - aT0);
+                    }
+                    assistSteps++;
+                    continue;
+                }
             }
             assistSteps = 0U;
             youngWaitSteps++;
+            uint64_t wT0 = (uint64_t)Time_current_nanos();
             helix_waitBgProgressSliceEx(
                 heap, stillToSpacePaceOnly ? 1000000ULL : 2000000ULL,
                 minRegionsNeeded, 0U);
+            uint64_t wT1 = (uint64_t)Time_current_nanos();
+            if (wT1 > wT0) {
+                youngWaitNs += (wT1 - wT0);
+            }
             continue;
         }
 
         if (oActive) {
+            if (atomic_load_explicit(&heap->oldGroupEvacActive,
+                                     memory_order_acquire)) {
+                sawOldEvacWait = true;
+            } else {
+                sawOldMarkWait = true;
+            }
             // Co-running & Preemptive Young + Old GC: while Old GC is outside
             // a STW transition (`!youngGcBlocked`) and enough unpinned Young
             // regions exist (`evacY >= 2`, or `evacY >= 1` when critically at
@@ -832,8 +892,17 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
                     heap, HelixHeap_CommittedRegions(heap), yNow, curFreeR)) {
                 if (!atomic_load_explicit(&heap->youngGcBlocked,
                                           memory_order_acquire)) {
-                    if (HelixCollector_CollectYoungIfNoFull(heap, true,
-                                                            entryFullGcCount)) {
+                    uint64_t yPreCnt = atomic_load_explicit(
+                        &heap->youngGcCount, memory_order_acquire);
+                    uint64_t yT0 = (uint64_t)Time_current_nanos();
+                    bool ranY = HelixCollector_CollectYoungIfNoFull(
+                        heap, true, entryFullGcCount);
+                    uint64_t yT1 = (uint64_t)Time_current_nanos();
+                    if (yT1 > yT0) {
+                        youngWaitNs += (yT1 - yT0);
+                    }
+                    sawYoungWait = true;
+                    if (ranY) {
                         if (hasFreeRegionsForMutator(heap, minRegionsNeeded)) {
                             break;
                         }
@@ -847,7 +916,11 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
                             // spins until Young occupancy changes.
                             lastNoProgressYoungR = yNow;
                         }
-                    } else {
+                    } else if (!atomic_load_explicit(&heap->youngGcBlocked,
+                                                     memory_order_acquire) &&
+                               atomic_load_explicit(&heap->youngGcCount,
+                                                    memory_order_acquire) >
+                                   yPreCnt) {
                         lastNoProgressYoungR = yNow;
                     }
                 } else if (atomic_load_explicit(&heap->oldPhase4Preemptible,
@@ -858,16 +931,29 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
                                           true, memory_order_release);
                 }
             }
-            if (assistSteps < 32U && HelixAssist_TryHelpActiveGC(heap)) {
-                assistSteps++;
-                continue;
+            if (assistSteps < 32U) {
+                uint64_t aT0 = (uint64_t)Time_current_nanos();
+                bool helped = HelixAssist_TryHelpActiveGC(heap);
+                uint64_t aT1 = (uint64_t)Time_current_nanos();
+                if (helped) {
+                    if (aT1 > aT0) {
+                        assistNs += (aT1 - aT0);
+                    }
+                    assistSteps++;
+                    continue;
+                }
             }
             assistSteps = 0U;
             oldWaitSteps++;
             if (oldWaitSteps >= 1000U) {
                 break;
             }
+            uint64_t wT0 = (uint64_t)Time_current_nanos();
             helix_waitBgProgressSliceEx(heap, 2000000ULL, minRegionsNeeded, 0U);
+            uint64_t wT1 = (uint64_t)Time_current_nanos();
+            if (wT1 > wT0) {
+                oldWaitNs += (wT1 - wT0);
+            }
             continue;
         }
 
@@ -902,7 +988,13 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
             (idleEvacY > 0U ||
              atomic_load_explicit(&heap->consecutiveYoungSkips,
                                   memory_order_acquire) == 0U)) {
+            uint64_t yT0 = (uint64_t)Time_current_nanos();
             HelixCollector_CollectYoungIfNoFull(heap, true, entryFullGcCount);
+            uint64_t yT1 = (uint64_t)Time_current_nanos();
+            if (yT1 > yT0) {
+                youngWaitNs += (yT1 - yT0);
+            }
+            sawYoungWait = true;
             if (hasFreeRegionsForMutator(heap, minRegionsNeeded) ||
                 (canUseRecycledGaps &&
                  atomic_load_explicit(&heap->fullGcCount,
@@ -923,7 +1015,63 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
                 break;
             }
             triedFreshOldThisStall = true;
+            // Hand off Old GC asynchronously to `oldBgThread` whenever the
+            // background coordinator is available so a stalled mutator enters
+            // the `oActive` wait/preempt loop and resumes as soon as
+            // Finish-Mark or Group 0 restores mutator headroom, rather than
+            // being hijacked synchronously across all Old evacuation groups.
+            if (!HelixHeap_HasUsableRecycledGapHeadroom(heap) &&
+                !atomic_load_explicit(&heap->bgShutdown,
+                                      memory_order_acquire) &&
+                HelixHeap_EnsureBgCoordinator(heap)) {
+                HelixHeap_RequestAsyncGC(heap, false, true);
+                // Acquire-load `bgRequestOld` BEFORE `bgOldRunning` /
+                // `oldGcActive` / `oldGcCount` to pair with the coordinator's
+                // `bgOldRunning = true` -> `bgRequestOld = false` release
+                // sequence.
+                for (uint32_t kick = 0U;
+                     kick < 256U &&
+                     !hasFreeRegionsForMutator(heap, minRegionsNeeded) &&
+                     atomic_load_explicit(&heap->bgRequestOld,
+                                          memory_order_acquire) &&
+                     !atomic_load_explicit(&heap->bgOldRunning,
+                                           memory_order_acquire) &&
+                     !atomic_load_explicit(&heap->oldGcActive,
+                                           memory_order_acquire) &&
+                     atomic_load_explicit(&heap->oldGcCount,
+                                          memory_order_acquire) == curOldCnt;
+                     kick++) {
+                    uint64_t wT0 = (uint64_t)Time_current_nanos();
+                    helix_waitBgProgressSliceEx(heap, 1000000ULL,
+                                                minRegionsNeeded, 0U);
+                    uint64_t wT1 = (uint64_t)Time_current_nanos();
+                    if (wT1 > wT0) {
+                        oldWaitNs += (wT1 - wT0);
+                    }
+                    sawOldMarkWait = true;
+                }
+                bool reqStillPending = atomic_load_explicit(
+                    &heap->bgRequestOld, memory_order_acquire);
+                bool oldNowRunning =
+                    atomic_load_explicit(&heap->bgOldRunning,
+                                         memory_order_acquire) ||
+                    atomic_load_explicit(&heap->oldGcActive,
+                                         memory_order_acquire);
+                bool oldCompleted =
+                    atomic_load_explicit(&heap->oldGcCount,
+                                         memory_order_acquire) > curOldCnt;
+                if (hasFreeRegionsForMutator(heap, minRegionsNeeded) ||
+                    reqStillPending || oldNowRunning || oldCompleted) {
+                    continue;
+                }
+            }
+            sawSyncOld = true;
+            uint64_t oT0 = (uint64_t)Time_current_nanos();
             HelixCollector_CollectOldIfNoFull(heap, true, entryFullGcCount);
+            uint64_t oT1 = (uint64_t)Time_current_nanos();
+            if (oT1 > oT0) {
+                oldWaitNs += (oT1 - oT0);
+            }
             if (hasFreeRegionsForMutator(heap, minRegionsNeeded) ||
                 (canUseRecycledGaps &&
                  atomic_load_explicit(&heap->fullGcCount,
@@ -942,6 +1090,89 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
         (enteredChasing ||
          atomic_load_explicit(&heap->chasingMode, memory_order_acquire))) {
         HelixHeap_LeaveChasingMode(heap);
+    }
+
+    const uint64_t stallEndNs = (uint64_t)Time_current_nanos();
+    const uint64_t stallCpuEndNs = helixCurrentThreadCpuNanos();
+    const uint64_t stallWallNs =
+        (stallEndNs > stallStartNs) ? (stallEndNs - stallStartNs) : 0ULL;
+    const uint64_t stallCpuNs = (stallCpuEndNs > stallCpuStartNs)
+                                    ? (stallCpuEndNs - stallCpuStartNs)
+                                    : 0ULL;
+
+    atomic_fetch_add_explicit(&heap->allocStallCount, 1ULL,
+                              memory_order_relaxed);
+    atomic_fetch_add_explicit(&heap->allocStallTotalNs, stallWallNs,
+                              memory_order_relaxed);
+    uint64_t prevMax =
+        atomic_load_explicit(&heap->allocStallMaxNs, memory_order_relaxed);
+    while (stallWallNs > prevMax &&
+           !atomic_compare_exchange_weak_explicit(
+               &heap->allocStallMaxNs, &prevMax, stallWallNs,
+               memory_order_relaxed, memory_order_relaxed)) {
+    }
+    if (stallCpuNs > 0ULL) {
+        atomic_fetch_add_explicit(&heap->allocStallTotalCpuNs, stallCpuNs,
+                                  memory_order_relaxed);
+    }
+    if (youngWaitNs > 0ULL) {
+        atomic_fetch_add_explicit(&heap->allocStallYoungWaitNs, youngWaitNs,
+                                  memory_order_relaxed);
+    }
+    if (oldWaitNs > 0ULL) {
+        atomic_fetch_add_explicit(&heap->allocStallOldWaitNs, oldWaitNs,
+                                  memory_order_relaxed);
+    }
+    if (assistNs > 0ULL) {
+        atomic_fetch_add_explicit(&heap->allocStallAssistNs, assistNs,
+                                  memory_order_relaxed);
+    }
+
+    const char *cause = "alloc_stall";
+    if (sawSyncOld) {
+        cause = "sync_old";
+    } else if (sawOldEvacWait && oldWaitNs >= youngWaitNs) {
+        cause = "old_evac";
+    } else if (sawOldMarkWait && oldWaitNs >= youngWaitNs) {
+        cause = "old_mark";
+    } else if (sawYoungWait) {
+        cause = "young_gc";
+    }
+
+    HelixTrace_RecordAllocStall(cause, stallStartNs, stallWallNs, stallCpuNs,
+                                assistNs, minRegionsNeeded);
+
+    uint64_t slowStallThreshNs = HelixSynchronizer_DiagSlowStallNs();
+    bool wantDiagStall =
+        UNLIKELY(slowStallThreshNs > 0ULL && stallWallNs >= slowStallThreshNs);
+    // Enter Unmanaged before optional CSV / stderr stdio locks so slow disk or
+    // pipe flushes never delay a concurrent STW safepoint handshake.
+    MutatorThread *self = currentMutatorThread;
+    bool switchedForIo = false;
+    if (self != NULL &&
+        atomic_load_explicit(&self->state, memory_order_relaxed) ==
+            GC_MutatorThreadState_Managed) {
+        HelixMutatorThread_PreFlushSatb(self);
+        HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
+        switchedForIo = true;
+    }
+    HelixSynchronizer_RecordAllocStall(cause, stallStartNs, stallCpuNs,
+                                       assistNs, stallWallNs);
+    if (UNLIKELY(wantDiagStall)) {
+        uint32_t freeExit =
+            atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+        uint32_t commExit = HelixHeap_CommittedRegions(heap);
+        fprintf(stderr,
+                "[HELIX_DIAG_STALL] cause=%s wall=%.3fms cpu=%.3fms "
+                "youngWait=%.3fms oldWait=%.3fms assist=%.3fms minReg=%u "
+                "free=%u/%u\n",
+                cause, (double)stallWallNs / 1e6, (double)stallCpuNs / 1e6,
+                (double)youngWaitNs / 1e6, (double)oldWaitNs / 1e6,
+                (double)assistNs / 1e6, (unsigned)minRegionsNeeded,
+                (unsigned)freeExit, (unsigned)commExit);
+    }
+    if (switchedForIo) {
+        HelixMutatorThread_Admit(self);
     }
 }
 

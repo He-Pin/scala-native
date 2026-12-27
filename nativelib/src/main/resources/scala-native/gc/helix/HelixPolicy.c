@@ -527,13 +527,17 @@ uint32_t HelixPolicy_ComputeOldTriggerRegions(const HelixOldTriggerInput *in) {
 
     double estSec;
     if (in->completedOld == 0ULL) {
+        // Multi-GB cold-start Old GC #1 lead-time estimate (~1.5 GiB/s mark +
+        // first-group evacuation throughput, capped at 2.0s; `leadRegions` is
+        // still bounded to `<= baseTrigger / 3` below so small heaps never
+        // over-trigger prematurely).
         double committedBytes = (double)in->committed * (double)in->regionSize;
-        estSec = committedBytes / (4.0 * 1024.0 * 1024.0 * 1024.0);
+        estSec = committedBytes / (1.5 * 1024.0 * 1024.0 * 1024.0);
         if (estSec < 0.002) {
             estSec = 0.002;
         }
-        if (estSec > 0.050) {
-            estSec = 0.050;
+        if (estSec > 2.000) {
+            estSec = 2.000;
         }
     } else {
         estSec = (double)in->estimatedOldGcNs / 1e9;

@@ -906,7 +906,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                     }
                 }
 
-            scan_card_now: {
+            scan_card_now : {
                 uint8_t snapVal = heap->cardSnapshot[c];
                 if (snapVal != HELIX_CARD_CLEAN) {
                     heap->cardSnapshot[c] = HELIX_CARD_CLEAN;
@@ -2160,8 +2160,17 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 atomic_store_explicit(&heap->oldPhase4PreemptRequested, true,
                                       memory_order_release);
             }
-            if (!callerIsMutator)
+            if (!callerIsMutator) {
                 return false;
+            }
+            if (deduplicateStall && heap->bgThreadStarted &&
+                (atomic_load_explicit(&heap->oldGcActive,
+                                      memory_order_acquire) ||
+                 atomic_load_explicit(&heap->bgOldRunning,
+                                      memory_order_acquire))) {
+                HelixHeap_RequestAsyncGC(heap, true, false);
+                return false;
+            }
             HelixMutator_SafeYieldBackoff(true);
             continue;
         }
@@ -2184,8 +2193,17 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                     atomic_store_explicit(&heap->oldPhase4PreemptRequested,
                                           true, memory_order_release);
                 }
-                if (!callerIsMutator)
+                if (!callerIsMutator) {
                     return false;
+                }
+                if (deduplicateStall && heap->bgThreadStarted &&
+                    (atomic_load_explicit(&heap->oldGcActive,
+                                          memory_order_acquire) ||
+                     atomic_load_explicit(&heap->bgOldRunning,
+                                          memory_order_acquire))) {
+                    HelixHeap_RequestAsyncGC(heap, true, false);
+                    return false;
+                }
                 HelixMutator_SafeYieldBackoff(true);
                 continue;
             }

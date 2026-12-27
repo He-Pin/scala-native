@@ -5498,3 +5498,229 @@ NOINLINE void test_explicit_pinned_regions_ignores_sibling_cycle_pins(void) {
         "  PASS (fields[9] cycle-pin jump 6->9 reproduced; explicit pin "
         "query isolates permanent & transient scoped pins across Young/Old)\n");
 }
+
+NOINLINE static size_t
+populateLiveHumongousForStallTest(_Atomic(uintptr_t) *holderRoot,
+                                  size_t humBytes) {
+    const size_t maxSlots = (size_t)helixHeap.maxRegions;
+    ArrayHeader *holder = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, maxSlots, sizeof(HelixRef_t));
+    assert(holder != NULL);
+    helixStoreRef(holderRoot, holder);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    for (int g = 0; g < HELIX_PROMOTION_AGE + 1; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    size_t filled = 0U;
+    while (filled < maxSlots &&
+           HelixHeap_HasContiguousFreeRunEx(&helixHeap, 3U, false)) {
+        ArrayHeader *blob = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, humBytes, 1U);
+        assert(blob != NULL);
+        ArrayHeader *hCur = (ArrayHeader *)helixLoadRef(holderRoot);
+        HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(hCur + 1);
+        helixStoreRef(&slots[filled], blob);
+        filled++;
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    return filled;
+}
+
+NOINLINE static void
+unlinkHalfHumongousForStallTest(_Atomic(uintptr_t) *holderRoot, size_t filled) {
+    ArrayHeader *hOld = (ArrayHeader *)helixLoadRef(holderRoot);
+    assert(hOld != NULL);
+    HelixAtomicRef_t *oldSlots = (HelixAtomicRef_t *)(hOld + 1);
+    const size_t keepCount = filled / 2U;
+    for (size_t i = keepCount; i < filled; i++) {
+        helixStoreRef(&oldSlots[i], NULL);
+    }
+}
+
+NOINLINE void test_alloc_stall_telemetry_and_async_old_handoff(void) {
+    printf("[Test] Allocation-stall telemetry, CSV/Perfetto export & async "
+           "Old-GC handoff...\n");
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    quiesceBgGcEnd();
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    // 1. Parameter validation & zero-fill contract on get_alloc_stall_summary.
+    uint64_t summary10[10];
+    for (size_t i = 0U; i < 10U; i++) {
+        summary10[i] = 0xDEADBEEFULL;
+    }
+    assert(!scalanative_GC_get_alloc_stall_summary(NULL, 7U));
+    assert(!scalanative_GC_get_alloc_stall_summary(summary10, 0U));
+    uint64_t partial3[3] = {0ULL, 0ULL, 0ULL};
+    assert(scalanative_GC_get_alloc_stall_summary(partial3, 3U));
+    assert(scalanative_GC_get_alloc_stall_summary(summary10, 10U));
+    assert(summary10[7] == 0ULL && summary10[8] == 0ULL &&
+           summary10[9] == 0ULL);
+    const uint64_t baseStalls = summary10[0];
+    const uint64_t baseWallNs = summary10[1];
+
+    // 2. Cold-start Old GC #1 lead-time estimate sanity: on a 9 GiB committed
+    //    heap (`2,304 x 4 MiB` regions) with active promotion, completedOld==0
+    //    must apply a realistic >50ms lead estimate and pull trigger below
+    //    baseTrigger rather than clamping at 50ms.
+    {
+        HelixOldTriggerInput oIn = {0};
+        oIn.committed = 2304U;
+        oIn.maxRegions = 2304U;
+        oIn.regionSize = (size_t)4U << 20;
+        oIn.softMaxCeiling = 2304U;
+        oIn.oldTriggerRatio = 0.70;
+        oIn.completedOld = 0ULL;
+        oIn.promotionRateBps = (uint64_t)512U << 20; // 512 MiB/s
+        oIn.youngAllocRateBps = (uint64_t)1024U << 20;
+        oIn.youngSurvivalPermille = 350U;
+        oIn.estimatedOldGcNs = 50000000ULL;
+        uint32_t baseTrig = (uint32_t)(2304.0 * 0.70);
+        uint32_t coldTrig = HelixPolicy_ComputeOldTriggerRegions(&oIn);
+        assert(coldTrig + 250U <= baseTrig);
+    }
+
+    // 3. Deterministically drive a real mutator allocation stall when Old
+    //    regions dominate a temporarily capped heap and Young is nearly empty:
+    //    verify `oldBgThread` handles Old GC asynchronously (`cause !=
+    //    sync_old` under MT), `alloc_stall` CSV & Perfetto `HelixAllocStall`
+    //    slices are recorded, and summary counters advance monotonically.
+    const char *tmpDir = getenv("TMPDIR");
+    if (tmpDir == NULL || tmpDir[0] == '\0') {
+        tmpDir = "target/Debug";
+    }
+    char csvPath[512];
+    char perfPath[512];
+    snprintf(csvPath, sizeof(csvPath), "%s/helix_stall_test_%lu.csv", tmpDir,
+             (unsigned long)process_getid());
+    snprintf(perfPath, sizeof(perfPath), "%s/helix_stall_test_%lu.json", tmpDir,
+             (unsigned long)process_getid());
+    assert(HelixSynchronizer_OpenStatsFile(csvPath));
+    bool perfSupported = scalanative_GC_set_perfetto_trace_enabled(true);
+
+    static _Atomic(uintptr_t) stallHolderRoot = 0;
+    static _Atomic(uintptr_t) stallTriggerRoot = 0;
+    scalanative_GC_add_roots(&stallHolderRoot, &stallHolderRoot + 1);
+    scalanative_GC_add_roots(&stallTriggerRoot, &stallTriggerRoot + 1);
+
+    // Hold proactive background Old triggers at `maxRegions` under `gcCycleLock`
+    // while keeping all 3-region Humongous arrays live until no non-reserve
+    // 3-region run remains, then quiesce background threads and unlink half of
+    // the arrays so the very next 3-region allocation deterministically enters
+    // `handleAllocationStall` and wakes `oldBgThread` asynchronously.
+    quiesceBgGcBegin();
+    uint32_t savedOldMin = atomic_load_explicit(&helixHeap.oldTriggerMinRegions,
+                                                memory_order_acquire);
+    atomic_store_explicit(&helixHeap.oldTriggerMinRegions, helixHeap.maxRegions,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    quiesceBgGcEnd();
+
+    const size_t humBytes = (size_t)helixHeap.regionSize * 2U + 4096U;
+    size_t filledBlobs =
+        populateLiveHumongousForStallTest(&stallHolderRoot, humBytes);
+    assert(filledBlobs >= 8U);
+    scrubStackFrame();
+    while (
+        atomic_load_explicit(&helixHeap.youngGcActive, memory_order_acquire) ||
+        atomic_load_explicit(&helixHeap.bgYoungRunning, memory_order_acquire) ||
+        atomic_load_explicit(&helixHeap.oldGcActive, memory_order_acquire) ||
+        atomic_load_explicit(&helixHeap.bgOldRunning, memory_order_acquire)) {
+        scalanative_GC_yield();
+        usleep(1000);
+    }
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    quiesceBgGcEnd();
+    assert(!HelixHeap_HasContiguousFreeRunEx(&helixHeap, 3U, false));
+
+    uint64_t preLoopSnap[7] = {0};
+    assert(scalanative_GC_get_alloc_stall_summary(preLoopSnap, 7U));
+    const uint64_t preLoopStalls = preLoopSnap[0];
+    const uint64_t preLoopWallNs = preLoopSnap[1];
+
+    unlinkHalfHumongousForStallTest(&stallHolderRoot, filledBlobs);
+    scrubStackFrame();
+    assert(!HelixHeap_HasContiguousFreeRunEx(&helixHeap, 3U, false));
+
+    ArrayHeader *hum = (ArrayHeader *)scalanative_GC_alloc_array(
+        byteArrayRtti, humBytes, 1U);
+    assert(hum != NULL);
+    helixStoreRef(&stallTriggerRoot, hum);
+    atomic_store_explicit(&helixHeap.oldTriggerMinRegions, savedOldMin,
+                          memory_order_release);
+
+    while (
+        atomic_load_explicit(&helixHeap.oldGcActive, memory_order_acquire) ||
+        atomic_load_explicit(&helixHeap.bgOldRunning, memory_order_acquire)) {
+        scalanative_GC_yield();
+        usleep(1000);
+    }
+
+    uint64_t afterSnap[7] = {0};
+    assert(scalanative_GC_get_alloc_stall_summary(afterSnap, 7U));
+    assert(afterSnap[0] > preLoopStalls && preLoopStalls >= baseStalls);
+    assert(afterSnap[1] > preLoopWallNs && preLoopWallNs >= baseWallNs);
+    assert(afterSnap[2] > 0ULL && afterSnap[1] >= afterSnap[2]);
+
+    if (perfSupported) {
+        assert(scalanative_GC_dump_perfetto_trace(perfPath));
+        (void)scalanative_GC_set_perfetto_trace_enabled(false);
+        FILE *pf = fopen(perfPath, "rb");
+        assert(pf != NULL);
+        bool sawPerfStall = false;
+        char lineBuf[1024];
+        while (fgets(lineBuf, sizeof(lineBuf), pf) != NULL) {
+            if (strstr(lineBuf, "\"HelixAllocStall\"") != NULL) {
+                sawPerfStall = true;
+                break;
+            }
+        }
+        fclose(pf);
+        remove(perfPath);
+        assert(sawPerfStall);
+    }
+
+    HelixSynchronizer_FlushStatsOnExit();
+    HelixMutatorThread_Admit(currentMutatorThread);
+    FILE *cf = fopen(csvPath, "r");
+    assert(cf != NULL);
+    bool sawCsvStall = false;
+    bool sawSyncOldCsv = false;
+    char csvLine[512];
+    while (fgets(csvLine, sizeof(csvLine), cf) != NULL) {
+        if (strncmp(csvLine, "alloc_stall,", 12) == 0) {
+            sawCsvStall = true;
+            if (strncmp(csvLine, "alloc_stall,sync_old,", 21) == 0) {
+                sawSyncOldCsv = true;
+            }
+        }
+    }
+    fclose(cf);
+    remove(csvPath);
+    assert(sawCsvStall);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    assert(!sawSyncOldCsv);
+#else
+    (void)sawSyncOldCsv;
+#endif
+
+    helixStoreRef(&stallHolderRoot, NULL);
+    helixStoreRef(&stallTriggerRoot, NULL);
+    scalanative_GC_remove_roots(&stallHolderRoot, &stallHolderRoot + 1);
+    scalanative_GC_remove_roots(&stallTriggerRoot, &stallTriggerRoot + 1);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    printf("  PASS (stalls=%llu->%llu maxWall=%.3fms asyncOldHandoff & "
+           "CSV/Perfetto verified)\n",
+           (unsigned long long)baseStalls, (unsigned long long)afterSnap[0],
+           (double)afterSnap[2] / 1e6);
+}

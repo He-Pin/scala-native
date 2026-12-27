@@ -391,7 +391,7 @@ static NOINLINE void helixReleaseContiguousRangeBody(HelixHeap *heap,
 // conservative STW root scanning. Safe because `regionLock` is unlocked and
 // every region in `[startId, startId + runLen)` is held in
 // `HELIX_REGION_RECLAIMING` state.
-static NOINLINE NO_SANITIZE void
+static NOINLINE NO_SANITIZE_ADDRESS void
 helixReleaseContiguousRangeBoundary(MutatorThread *selfT, HelixHeap *heap,
                                     uint32_t startId, uint32_t runLen,
                                     bool aggressive) {

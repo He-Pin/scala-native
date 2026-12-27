@@ -857,8 +857,8 @@ HELIX_INTERNAL Object *helix_evacuateObjectImpl(
     bool verifiedObjectStart, bool *outWonCopy);
 HELIX_INTERNAL void helix_acquireGcCycleLock(HelixHeap *heap,
                                              bool callerIsMutator);
-HELIX_INTERNAL void helix_waitYoungGcIdle(HelixHeap *heap,
-                                          bool callerIsMutator);
+HELIX_INTERNAL void helix_waitYoungGcIdle(HelixHeap *heap, bool callerIsMutator)
+    HELIX_EXCLUDES(heap->bgLock);
 HELIX_INTERNAL void helix_waitBgProgressSlice(HelixHeap *heap, uint64_t waitNs);
 HELIX_INTERNAL void helix_recomputeRegionPermanentPinsSTW(HelixHeap *heap,
                                                           HelixRegion *r);

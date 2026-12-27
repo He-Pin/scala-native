@@ -122,6 +122,7 @@ typedef enum HelixPerfettoNameId {
     HELIX_PERFETTO_NAME_ALLOC = 8,
     HELIX_PERFETTO_NAME_STW_STRAGGLER = 9,
     HELIX_PERFETTO_NAME_NATIVE_MEMORY = 10,
+    HELIX_PERFETTO_NAME_ALLOC_STALL = 11,
 } HelixPerfettoNameId;
 
 typedef struct HelixPerfettoEvent {
@@ -329,6 +330,8 @@ static const char *helixPerfettoEventName(uint8_t nameId) {
         return "HelixSTW_Straggler";
     case HELIX_PERFETTO_NAME_NATIVE_MEMORY:
         return "HelixNativeMemory";
+    case HELIX_PERFETTO_NAME_ALLOC_STALL:
+        return "HelixAllocStall";
     }
     return "HelixEvent";
 }
@@ -349,6 +352,7 @@ static const char *helixPerfettoEventCat(uint8_t nameId) {
     case HELIX_PERFETTO_NAME_NATIVE_MEMORY:
         return "gc,memory";
     case HELIX_PERFETTO_NAME_ALLOC:
+    case HELIX_PERFETTO_NAME_ALLOC_STALL:
         return "gc,alloc";
     }
     return "gc";
@@ -621,6 +625,20 @@ static bool helixPerfettoDumpLocked(const char *path) {
                         (unsigned long long)ev->val2,
                         (unsigned long long)ev->val0,
                         (unsigned long long)ev->val1, (unsigned int)ev->val3);
+            } else if (ev->nameId == (uint8_t)HELIX_PERFETTO_NAME_ALLOC_STALL) {
+                fprintf(fp,
+                        ",\n{\"name\":\"%s\",\"cat\":\"%s\",\"ph\":\"X\","
+                        "\"ts\":%llu.%03llu,\"dur\":%llu.%03llu,"
+                        "\"pid\":%llu,\"tid\":%llu,\"args\":{\"cause\":\"",
+                        name, cat, tsUsWhole, tsUsFrac, durUsWhole, durUsFrac,
+                        pid, tid);
+                helixPerfettoWriteJsonEscaped(
+                    fp, ev->label[0] != '\0' ? ev->label : "alloc_stall");
+                fprintf(fp,
+                        "\",\"cpuNs\":%llu,\"assistNs\":%llu,"
+                        "\"minRegions\":%u}}",
+                        (unsigned long long)ev->val0,
+                        (unsigned long long)ev->val1, (unsigned int)ev->val3);
             } else {
                 fprintf(fp,
                         ",\n{\"name\":\"%s\",\"cat\":\"%s\",\"ph\":\"X\","
@@ -869,6 +887,27 @@ HELIX_INTERNAL void HelixTrace_RecordAllocSample(const char *className,
                            weightBytes, 0ULL, 0U, className);
 }
 
+HELIX_INTERNAL void HelixTrace_RecordAllocStall(const char *cause,
+                                                uint64_t startNs,
+                                                uint64_t wallNs, uint64_t cpuNs,
+                                                uint64_t assistNs,
+                                                uint32_t minRegionsNeeded) {
+    if (__builtin_expect((atomic_load_explicit(&g_helixTraceActiveMask,
+                                               memory_order_acquire) &
+                          HELIX_TRACE_MASK_PERFETTO) == 0U,
+                         1)) {
+        return;
+    }
+    uint64_t endMono = helixTraceMonoNs();
+    (void)startNs;
+    uint64_t tsMono = endMono >= wallNs ? (endMono - wallNs) : 0ULL;
+    helixPerfettoPushEvent((uint8_t)HELIX_PERFETTO_EV_COMPLETE,
+                           (uint8_t)HELIX_PERFETTO_NAME_ALLOC_STALL, tsMono,
+                           wallNs, cpuNs, assistNs, 0ULL, minRegionsNeeded,
+                           (cause != NULL && cause[0] != '\0') ? cause
+                                                               : "alloc_stall");
+}
+
 static inline void helixPerfettoOnStwBegin(void) {
     g_tlsStwBeginNs = helixTraceMonoNs();
 }
@@ -1010,6 +1049,18 @@ HELIX_INTERNAL void HelixTrace_RecordAllocSample(const char *className,
     (void)className;
     (void)objBytes;
     (void)weightBytes;
+}
+HELIX_INTERNAL void HelixTrace_RecordAllocStall(const char *cause,
+                                                uint64_t startNs,
+                                                uint64_t wallNs, uint64_t cpuNs,
+                                                uint64_t assistNs,
+                                                uint32_t minRegionsNeeded) {
+    (void)cause;
+    (void)startNs;
+    (void)wallNs;
+    (void)cpuNs;
+    (void)assistNs;
+    (void)minRegionsNeeded;
 }
 
 #endif // HELIX_TRACE_HAS_PERFETTO

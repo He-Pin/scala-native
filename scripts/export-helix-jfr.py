@@ -100,6 +100,7 @@ EVT_HELIX_SLOW_STW = 110
 EVT_HELIX_STRAGGLER = 111
 EVT_HELIX_STW_SUMMARY = 112
 EVT_HELIX_NATIVE_MEMORY = 113
+EVT_HELIX_ALLOC_STALL = 114
 
 
 def encode_uvarint(value: int) -> bytes:
@@ -554,6 +555,32 @@ def build_metadata_event(start_ticks: int) -> bytes:
         )
     )
 
+    # 10. helix.AllocationStall (from CSV `alloc_stall`, `[HELIX_DIAG_STALL]`, or Perfetto `HelixAllocStall`)
+    meta.add(
+        _cls(
+            EVT_HELIX_ALLOC_STALL,
+            "helix.AllocationStall",
+            super_type="jdk.jfr.Event",
+            annotations=[
+                (ANNO_LABEL, "Helix Allocation Stall"),
+                (ANNO_CATEGORY, "Helix GC"),
+                (ANNO_DESCRIPTION, "Non-STW mutator allocation stall attributing wall, on-CPU, off-CPU, assist, and Young/Old wait time"),
+            ],
+            fields=[
+                ts_field,
+                dur_field,
+                thread_field,
+                ("cause", TYPE_STRING, [(ANNO_LABEL, "Cause")], False),
+                ("cpuNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS"), (ANNO_LABEL, "Thread On-CPU Time")], False),
+                ("offCpuNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS"), (ANNO_LABEL, "Off-CPU Wait / Preemption Time")], False),
+                ("assistNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS"), (ANNO_LABEL, "Mutator GC Assist Time")], False),
+                ("youngWaitNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS"), (ANNO_LABEL, "Young GC Wait Time")], False),
+                ("oldWaitNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS"), (ANNO_LABEL, "Old GC Wait Time")], False),
+                ("minRegions", TYPE_INT, [(ANNO_LABEL, "Min Regions Needed")], False),
+            ],
+        )
+    )
+
     # Required <region> sibling for JFR metadata schema compliance
     root.add(MetadataElement("region", {"locale": "en_US", "gmtOffset": "0"}))
 
@@ -706,24 +733,41 @@ class NativeMemoryRecord:
 
 
 @dataclass
+class AllocStallRecord:
+    timestamp_ns: Optional[int]
+    wall_ns: int
+    cpu_ns: int
+    assist_ns: int
+    young_wait_ns: int
+    old_wait_ns: int
+    min_regions: int
+    cause: str
+    tid: int = 0
+    source: str = ""
+
+
+@dataclass
 class ParsedTelemetry:
     csv_records: List[CsvRecord] = field(default_factory=list)
     diag_records: List[DiagStwRecord] = field(default_factory=list)
+    diag_stalls: List[AllocStallRecord] = field(default_factory=list)
     stragglers: List[StragglerRecord] = field(default_factory=list)
     stw_summaries: List[StwSummaryRecord] = field(default_factory=list)
     conc_spans: List[ConcSpanRecord] = field(default_factory=list)
     native_memory_records: List[NativeMemoryRecord] = field(default_factory=list)
+    perfetto_stalls: List[AllocStallRecord] = field(default_factory=list)
 
 
-def parse_perfetto_trace(
+def _parse_perfetto_all(
     path: Path,
 ) -> Tuple[
     List[StragglerRecord],
     List[StwSummaryRecord],
     List[ConcSpanRecord],
     List[NativeMemoryRecord],
+    List[AllocStallRecord],
 ]:
-    """Parse STW, straggler, concurrent-phase, and native-memory events from Perfetto JSON."""
+    """Parse STW, straggler, concurrent-phase, native-memory, and alloc-stall events from Perfetto JSON."""
     data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     if isinstance(data, dict):
         raw_events = data.get("traceEvents", [])
@@ -750,6 +794,7 @@ def parse_perfetto_trace(
     summaries: List[StwSummaryRecord] = []
     conc_spans: List[ConcSpanRecord] = []
     native_mem: List[NativeMemoryRecord] = []
+    alloc_stalls: List[AllocStallRecord] = []
 
     for ev in events:
         if not isinstance(ev, dict):
@@ -839,13 +884,54 @@ def parse_perfetto_trace(
                     source="perfetto",
                 )
             )
+        elif ph == "X" and name == "HelixAllocStall":
+            dur_ns = parse_ts_ns(ev.get("dur")) or 0
+            cause_raw = args_dict.get("cause")
+            cause_str = (
+                str(cause_raw).strip()
+                if isinstance(cause_raw, str) and cause_raw.strip()
+                else "alloc_stall"
+            )
+            alloc_stalls.append(
+                AllocStallRecord(
+                    timestamp_ns=ts_ns,
+                    wall_ns=dur_ns,
+                    cpu_ns=parse_nonneg_int(args_dict.get("cpuNs", 0)),
+                    assist_ns=parse_nonneg_int(args_dict.get("assistNs", 0)),
+                    young_wait_ns=parse_nonneg_int(args_dict.get("youngWaitNs", 0)),
+                    old_wait_ns=parse_nonneg_int(args_dict.get("oldWaitNs", 0)),
+                    min_regions=parse_nonneg_int(args_dict.get("minRegions", 1)) or 1,
+                    cause=cause_str,
+                    tid=parse_nonneg_int(ev.get("tid", 0)),
+                    source="perfetto",
+                )
+            )
 
-    return stragglers, summaries, conc_spans, native_mem
+    return stragglers, summaries, conc_spans, native_mem, alloc_stalls
+
+
+def parse_perfetto_trace(
+    path: Path,
+) -> Tuple[
+    List[StragglerRecord],
+    List[StwSummaryRecord],
+    List[ConcSpanRecord],
+    List[NativeMemoryRecord],
+]:
+    """Parse STW, straggler, concurrent-phase, and native-memory events from Perfetto JSON."""
+    s, u, c, nm, _ = _parse_perfetto_all(path)
+    return s, u, c, nm
+
+
+def parse_perfetto_events(path: Path) -> Tuple[List[NativeMemoryRecord], List[AllocStallRecord]]:
+    """Parse `HelixNativeMemory` counters and `HelixAllocStall` spans from Perfetto JSON."""
+    _, _, _, nm, stalls = _parse_perfetto_all(path)
+    return nm, stalls
 
 
 def parse_perfetto_json(path: Path) -> List[NativeMemoryRecord]:
     """Parse periodic `HelixNativeMemory` counter events from Perfetto JSON."""
-    return parse_perfetto_trace(path)[3]
+    return _parse_perfetto_all(path)[3]
 
 
 def parse_stats_csv(path: Path) -> List[CsvRecord]:
@@ -885,6 +971,39 @@ _DIAG_RE = re.compile(
 
 def _ms_to_ns(s: str) -> int:
     return int(round(float(s) * 1_000_000.0))
+
+
+_DIAG_STALL_RE = re.compile(
+    r"\[HELIX_DIAG_STALL\]\s+cause=(\S+)\s+wall=([\d.]+)ms\s+cpu=([\d.]+)ms\s+"
+    r"youngWait=([\d.]+)ms\s+oldWait=([\d.]+)ms\s+assist=([\d.]+)ms\s+"
+    r"minReg=(\d+)\s+free=\d+/\d+"
+)
+
+
+def parse_diag_stalls(path: Path) -> List[AllocStallRecord]:
+    out: List[AllocStallRecord] = []
+    with path.open("r", encoding="utf-8", errors="replace") as fp:
+        for line in fp:
+            m = _DIAG_STALL_RE.search(line)
+            if not m:
+                continue
+            try:
+                out.append(
+                    AllocStallRecord(
+                        timestamp_ns=None,
+                        cause=m.group(1),
+                        wall_ns=_ms_to_ns(m.group(2)),
+                        cpu_ns=_ms_to_ns(m.group(3)),
+                        young_wait_ns=_ms_to_ns(m.group(4)),
+                        old_wait_ns=_ms_to_ns(m.group(5)),
+                        assist_ns=_ms_to_ns(m.group(6)),
+                        min_regions=max(int(m.group(7)), 1),
+                        source="diag",
+                    )
+                )
+            except ValueError:
+                continue
+    return out
 
 
 def parse_diag_log(path: Path) -> List[DiagStwRecord]:
@@ -1186,6 +1305,7 @@ def _reanchor_secondary_timestamps(
     summaries: Sequence[StwSummaryRecord],
     conc_spans: Sequence[ConcSpanRecord],
     native_memory: Sequence[NativeMemoryRecord] = (),
+    perfetto_stalls: Sequence[AllocStallRecord] = (),
     reanchor_mode: str = "auto",
 ) -> Tuple[Dict[int, int], Dict[int, int], Dict[int, int], Dict[int, int]]:
     """Align secondary clock sources onto `primary_base` per `reanchor_mode`.
@@ -1199,7 +1319,13 @@ def _reanchor_secondary_timestamps(
     - `"never"`: keep raw timestamps untouched.
     """
     min_by_source: Dict[str, int] = {}
-    for rec in list(stragglers) + list(summaries) + list(conc_spans) + list(native_memory):
+    for rec in (
+        list(stragglers)
+        + list(summaries)
+        + list(conc_spans)
+        + list(native_memory)
+        + list(perfetto_stalls)
+    ):
         if rec.timestamp_ns is None:
             continue
         src = rec.source
@@ -1289,6 +1415,7 @@ def write_jfr(
                 + [u.timestamp_ns for u in telemetry.stw_summaries]
                 + [c.timestamp_ns for c in telemetry.conc_spans]
                 + [m.timestamp_ns for m in telemetry.native_memory_records]
+                + [a.timestamp_ns for a in telemetry.perfetto_stalls]
             )
             if ts is not None
         ]
@@ -1300,13 +1427,34 @@ def write_jfr(
         telemetry.stw_summaries,
         telemetry.conc_spans,
         telemetry.native_memory_records,
+        telemetry.perfetto_stalls,
         reanchor_mode=reanchor_mode,
     )
+    ps_shift = 0
+    perf_ts_vals = [
+        t for t in (
+            [m.timestamp_ns for m in telemetry.native_memory_records]
+            + [a.timestamp_ns for a in telemetry.perfetto_stalls]
+        )
+        if t is not None
+    ]
+    if perf_ts_vals:
+        p_min = min(perf_ts_vals)
+        if reanchor_mode == "always":
+            ps_shift = base_tick - p_min
+        elif reanchor_mode == "auto" and base_tick >= _UPTIME_FLOOR_NS and p_min < _TRACE_RELATIVE_CEIL_NS:
+            ps_shift = base_tick - p_min
+    ps_ts_map = {
+        i: (max(a.timestamp_ns + ps_shift, base_tick) if ps_shift != 0 else max(a.timestamp_ns, 0))
+        for i, a in enumerate(telemetry.perfetto_stalls)
+        if a.timestamp_ns is not None
+    }
     all_mapped = (
         list(s_ts_map.values())
         + list(u_ts_map.values())
         + list(c_ts_map.values())
         + list(nm_ts_map.values())
+        + list(ps_ts_map.values())
     )
     if all_mapped:
         base_tick = min(base_tick, min(all_mapped))
@@ -1323,6 +1471,7 @@ def write_jfr(
         "helix.StwStraggler": 0,
         "helix.StwSummary": 0,
         "helix.NativeMemorySummary": 0,
+        "helix.AllocationStall": 0,
     }
 
     gc_id = 0
@@ -1352,15 +1501,93 @@ def write_jfr(
         counts["jdk.GarbageCollection"] += 1
         return gc_id
 
+    def emit_alloc_stall_event(
+        st_ns: int,
+        wall_ns: int,
+        cause: str,
+        cpu_ns: int,
+        assist_ns: int,
+        young_wait_ns: int,
+        old_wait_ns: int,
+        min_regions: int,
+        os_tid: int = 3,
+    ) -> None:
+        t_label = f"Helix Mutator ({os_tid})" if os_tid > 3 else "Helix Mutator"
+        mut_tid = cp.intern_thread(t_label, os_tid=max(os_tid, 3))
+        w_clamped = max(wall_ns, 0)
+        c_clamped = max(cpu_ns, 0)
+        off_cpu = max(w_clamped - c_clamped, 0)
+        p_as = bytearray()
+        p_as.extend(encode_uvarint(st_ns))
+        p_as.extend(encode_uvarint(w_clamped))
+        p_as.extend(encode_uvarint(mut_tid))
+        p_as.extend(encode_string_utf8(cause or "alloc_stall"))
+        p_as.extend(encode_uvarint(c_clamped))
+        p_as.extend(encode_uvarint(off_cpu))
+        p_as.extend(encode_uvarint(max(assist_ns, 0)))
+        p_as.extend(encode_uvarint(max(young_wait_ns, 0)))
+        p_as.extend(encode_uvarint(max(old_wait_ns, 0)))
+        p_as.extend(encode_u32_varint(max(min_regions, 1)))
+        event_blobs.extend(wrap_event_record(EVT_HELIX_ALLOC_STALL, bytes(p_as)))
+        counts["helix.AllocationStall"] += 1
+
+    diag_stall_by_cause: Dict[str, List[AllocStallRecord]] = {}
+    diag_stall_cursor: Dict[str, int] = {}
+    consumed_diag_stalls: set = set()
+    diag_stall_idx_map: Dict[Tuple[int, int], int] = {}
+    for g_idx, ds in enumerate(telemetry.diag_stalls):
+        bucket = diag_stall_by_cause.setdefault(ds.cause, [])
+        diag_stall_idx_map[(id(bucket), len(bucket))] = g_idx
+        bucket.append(ds)
+
+    has_csv_alloc_stalls = any(r.event_type == "alloc_stall" for r in telemetry.csv_records)
+
     # Index CSV STW rows by phase: (start_ns, total_ns, ttsp_ns, gc_id)
     csv_by_phase: Dict[str, List[Tuple[int, int, int, int]]] = {}
     csv_cursor: Dict[str, int] = {}
 
-    # 1. Emit CSV STW & concurrent phase events
+    # 1. Emit CSV STW, concurrent phase, and mutator allocation-stall events
     for rec in telemetry.csv_records:
         st = max(rec.start_ns, base_tick)
         ttsp_clamped = max(rec.ttsp_ns, 0)
         work_clamped = max(rec.work_ns, 0)
+        if rec.event_type == "alloc_stall":
+            wall_ns = max(rec.time_ns, 0)
+            cpu_ns = ttsp_clamped
+            assist_ns = work_clamped
+            y_wait_ns = 0
+            o_wait_ns = max(wall_ns - assist_ns, 0) if rec.phase.startswith(("old_", "sync_old")) else 0
+            if rec.phase == "young_gc":
+                y_wait_ns = max(wall_ns - assist_ns, 0)
+            min_reg = 1
+            ds_rows = diag_stall_by_cause.get(rec.phase)
+            if ds_rows:
+                cur_ds = diag_stall_cursor.get(rec.phase, 0)
+                for b_idx in range(cur_ds, len(ds_rows)):
+                    cand = ds_rows[b_idx]
+                    if abs(cand.wall_ns - wall_ns) <= 2000:
+                        diag_stall_cursor[rec.phase] = b_idx + 1
+                        g_match = diag_stall_idx_map.get((id(ds_rows), b_idx))
+                        if g_match is not None:
+                            consumed_diag_stalls.add(g_match)
+                        y_wait_ns = cand.young_wait_ns
+                        o_wait_ns = cand.old_wait_ns
+                        min_reg = cand.min_regions
+                        break
+            emit_alloc_stall_event(
+                st,
+                wall_ns,
+                rec.phase,
+                cpu_ns,
+                assist_ns,
+                y_wait_ns,
+                o_wait_ns,
+                min_reg,
+            )
+            end_t = st + wall_ns
+            synth_tick = max(synth_tick, end_t)
+            max_end_tick = max(max_end_tick, end_t)
+            continue
         total_ns = max(rec.time_ns, ttsp_clamped + work_clamped, 0)
         if rec.event_type == "concurrent_phase":
             owner_gc_id = last_gc_id if last_gc_id > 0 else emit_gc_cycle(st, total_ns, rec.phase, pause_ns=0)
@@ -1611,6 +1838,53 @@ def write_jfr(
         event_blobs.extend(wrap_event_record(EVT_HELIX_NATIVE_MEMORY, bytes(p_nm)))
         counts["helix.NativeMemorySummary"] += 1
 
+    # 7. Emit standalone `[HELIX_DIAG_STALL]` and Perfetto `HelixAllocStall` records
+    for g_idx, ds in enumerate(telemetry.diag_stalls):
+        if g_idx in consumed_diag_stalls:
+            continue
+        synth_tick += 1000
+        d_st = synth_tick
+        emit_alloc_stall_event(
+            d_st,
+            ds.wall_ns,
+            ds.cause,
+            ds.cpu_ns,
+            ds.assist_ns,
+            ds.young_wait_ns,
+            ds.old_wait_ns,
+            ds.min_regions,
+        )
+        synth_tick = max(synth_tick, d_st + max(ds.wall_ns, 0))
+        max_end_tick = max(max_end_tick, d_st + max(ds.wall_ns, 0))
+
+    if not has_csv_alloc_stalls:
+        for idx, ps in enumerate(telemetry.perfetto_stalls):
+            if idx in ps_ts_map:
+                p_st = ps_ts_map[idx]
+            else:
+                synth_tick += 1000
+                p_st = synth_tick
+            y_w = ps.young_wait_ns
+            o_w = ps.old_wait_ns
+            if y_w == 0 and o_w == 0:
+                if ps.cause.startswith(("old_", "sync_old")):
+                    o_w = max(ps.wall_ns - ps.assist_ns, 0)
+                elif ps.cause == "young_gc":
+                    y_w = max(ps.wall_ns - ps.assist_ns, 0)
+            emit_alloc_stall_event(
+                p_st,
+                ps.wall_ns,
+                ps.cause,
+                ps.cpu_ns,
+                ps.assist_ns,
+                y_w,
+                o_w,
+                ps.min_regions,
+                os_tid=ps.tid if ps.tid >= 3 else 3,
+            )
+            synth_tick = max(synth_tick, p_st + max(ps.wall_ns, 0))
+            max_end_tick = max(max_end_tick, p_st + max(ps.wall_ns, 0))
+
     final_duration_ns = min(max(max_end_tick - base_tick, 1_000_000), (1 << 62) - 1)
     if epoch_start_ns is None:
         epoch_start_ns = max(0, time.time_ns() - final_duration_ns)
@@ -1670,6 +1944,7 @@ def run_self_test() -> int:
             f"stw_pause,young_stw,{uptime_ns},25000,85000,110000\n"
             f"concurrent_phase,old_crdt,{uptime_ns + 5_000_000},0,420000,420000\n"
             f"stw_pause,old_group_stw,{uptime_ns + 10_000_000},650000,140000,790000\n"
+            f"alloc_stall,old_mark,{uptime_ns + 12_000_000},1850000,450000,340000000\n"
             f"stw_pause,full_stw,{uptime_ns + 20_000_000},40000,2100000,2140000\n",
             encoding="utf-8",
         )
@@ -1679,7 +1954,9 @@ def run_self_test() -> int:
             "work=0.140ms (preRel=0.120 disarm=0.010 wake=0.010 post=0.005 woke=2 | "
             "lock=0.005 mach=0.012 arm=0.008 heavy=0.020 poll=0.605 firstAct=2/4 "
             "yields=3 maxStrag=0.590 | stwW=2 join=0.015 concW=1 drains=0 steals=0 "
-            "stalled=0 chase=0 free=12/64)\n",
+            "stalled=0 chase=0 free=12/64)\n"
+            "[HELIX_DIAG_STALL] cause=old_mark wall=340.000ms cpu=1.850ms "
+            "youngWait=4.200ms oldWait=335.350ms assist=0.450ms minReg=2 free=6/64\n",
             encoding="utf-8",
         )
         ftrace_p = d / "ftrace.log"
@@ -1733,6 +2010,7 @@ def run_self_test() -> int:
         tel = ParsedTelemetry()
         tel.csv_records.extend(parse_stats_csv(csv_p))
         tel.diag_records.extend(parse_diag_log(diag_p))
+        tel.diag_stalls.extend(parse_diag_stalls(diag_p))
         ft_s, ft_u, ft_c = parse_ftrace_log(ftrace_p)
         ft_nm = parse_ftrace_native_memory(ftrace_p)
         check(
@@ -1825,12 +2103,30 @@ def run_self_test() -> int:
                                 "heapFreeCleanBytes": 1048576,
                             },
                         },
+                        {
+                            "name": "HelixAllocStall",
+                            "cat": "gc,alloc",
+                            "ph": "X",
+                            "ts": 1250.0,
+                            "dur": 85000.0,
+                            "pid": 1234,
+                            "tid": 7,
+                            "args": {
+                                "cause": "old_evac",
+                                "cpuNs": 600000,
+                                "assistNs": 200000,
+                                "minRegions": 1,
+                            },
+                        },
                     ],
                 }
             ),
             encoding="utf-8",
         )
-        tel.native_memory_records.extend(parse_perfetto_json(perf_p))
+        nm_recs, ps_recs = parse_perfetto_events(perf_p)
+        check(len(ps_recs) == 1 and ps_recs[0].cause == "old_evac", f"ps_recs={ps_recs}")
+        tel.native_memory_records.extend(nm_recs)
+        tel.perfetto_stalls.extend(ps_recs)
 
         out_jfr = d / "helix_selftest.jfr"
         counts = write_jfr(tel, out_jfr, region_size_bytes=262144, epoch_start_ns=1_700_000_000_000_000_000)
@@ -1843,6 +2139,11 @@ def run_self_test() -> int:
         check(counts["helix.StwStraggler"] == 2, f"counts={counts}")
         check(counts["helix.StwSummary"] == 1, f"counts={counts}")
         check(counts["helix.NativeMemorySummary"] == 1, f"counts={counts}")
+        check(counts["helix.AllocationStall"] == 1, f"counts={counts}")
+
+        tel_perf_only = ParsedTelemetry(native_memory_records=nm_recs, perfetto_stalls=ps_recs)
+        c_perf_only = write_jfr(tel_perf_only, d / "helix_perf_only.jfr")
+        check(c_perf_only["helix.AllocationStall"] == 1, f"c_perf_only={c_perf_only}")
 
         # Standalone Perfetto JSON -> full JFR timeline (no CSV / ftrace).
         p_s, p_u, p_c, p_nm = parse_perfetto_trace(perf_p)
@@ -1947,6 +2248,8 @@ def run_self_test() -> int:
                 "0x16f001000",
                 "helix.StwSummary",
                 "helix.NativeMemorySummary",
+                "helix.AllocationStall",
+                "old_mark",
             ):
                 if expected not in res_pr.stdout:
                     print(f"FAIL: missing `{expected}` in `jfr print` output:\n{res_pr.stdout}", file=sys.stderr)
@@ -2025,6 +2328,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             tel.csv_records.extend(parse_stats_csv(args.stats_csv))
         if args.diag_log:
             tel.diag_records.extend(parse_diag_log(args.diag_log))
+            tel.diag_stalls.extend(parse_diag_stalls(args.diag_log))
         if args.ftrace:
             s, u, c = parse_ftrace_log(args.ftrace)
             tel.stragglers.extend(s)
@@ -2037,8 +2341,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             tel.stragglers.extend(s)
             tel.stw_summaries.extend(u)
         if args.perfetto:
-            p_s, p_u, p_c, p_nm = parse_perfetto_trace(args.perfetto)
+            p_s, p_u, p_c, p_nm, ps_r = _parse_perfetto_all(args.perfetto)
             tel.native_memory_records.extend(p_nm)
+            tel.perfetto_stalls.extend(ps_r)
             if not args.ftrace and not args.signpost_xml:
                 tel.stragglers.extend(p_s)
                 tel.stw_summaries.extend(p_u)

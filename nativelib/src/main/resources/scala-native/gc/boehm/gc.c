@@ -341,6 +341,16 @@ bool scalanative_GC_get_explicit_pinned_regions(uint64_t *outPermanentRegions,
     return false;
 }
 
+bool scalanative_GC_get_alloc_stall_summary(uint64_t *outFields,
+                                            size_t fieldCount) {
+    if (outFields != NULL) {
+        for (size_t i = 0U; i < fieldCount; i++) {
+            outFields[i] = 0ULL;
+        }
+    }
+    return false;
+}
+
 bool scalanative_GC_get_pause_info(size_t recentIndex, uint64_t *outFields,
                                    size_t fieldCount) {
     (void)recentIndex;

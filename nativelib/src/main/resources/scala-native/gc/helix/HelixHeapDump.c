@@ -2037,10 +2037,9 @@ static bool hprofWriteBody(HelixHeap *heap, const char *path, uint32_t flags,
 // 1's prologue-spilled callee-saved registers across `open`, `CollectFullSTW`,
 // STW dump, and `close` so concurrent GCs during `Unmanaged` I/O windows never
 // miss live Scala references held in caller registers.
-static NOINLINE NO_SANITIZE bool hprofEnterMutatorDumpBody(MutatorThread *self,
-                                                           HelixHeap *heap,
-                                                           const char *path,
-                                                           uint32_t flags) {
+static NOINLINE NO_SANITIZE_ADDRESS bool
+hprofEnterMutatorDumpBody(MutatorThread *self, HelixHeap *heap,
+                          const char *path, uint32_t flags) {
     volatile word_t stackTopMark = 0;
     stackTopMark = (word_t)&stackTopMark;
     atomic_store_explicit(&self->gcEntryStackTop, (intptr_t)stackTopMark,

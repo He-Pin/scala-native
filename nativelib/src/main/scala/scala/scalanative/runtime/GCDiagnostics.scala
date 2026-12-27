@@ -14,6 +14,7 @@ import scala.scalanative.unsigned._
 object GCDiagnostics {
 
   private final val PauseFieldCount = 10
+  private final val AllocStallFieldCount = 7
   private final val NativeMemoryFieldCount = 24
   private final val DefaultMaxReportBytes = 8192
 
@@ -159,6 +160,53 @@ object GCDiagnostics {
     transPtr(0) = 0L
     if (!GC.getExplicitPinnedRegions(permPtr, transPtr)) None
     else Some(new ExplicitPinSnapshot(permPtr(0), transPtr(0)))
+  }
+
+  /** Immutable snapshot of cumulative mutator allocation-stall statistics since
+   *  process start (separating thread on-CPU assist/spin time from off-CPU
+   *  Young/Old GC wait and OS scheduler preemption).
+   */
+  final class AllocStallSnapshot(
+      val stallCount: Long,
+      val totalWallNanos: Long,
+      val maxWallNanos: Long,
+      val totalCpuNanos: Long,
+      val youngWaitNanos: Long,
+      val oldWaitNanos: Long,
+      val assistNanos: Long
+  ) {
+    def totalOffCpuNanos: Long =
+      if (totalWallNanos > totalCpuNanos) totalWallNanos - totalCpuNanos else 0L
+
+    override def toString(): String =
+      s"AllocStallSnapshot(count=$stallCount, totalWallNs=$totalWallNanos, " +
+        s"maxWallNs=$maxWallNanos, totalCpuNs=$totalCpuNanos, " +
+        s"youngWaitNs=$youngWaitNanos, oldWaitNs=$oldWaitNanos, " +
+        s"assistNs=$assistNanos)"
+  }
+
+  /** Queries cumulative mutator allocation-stall statistics, or `None` on
+   *  collectors without allocation-stall accounting.
+   */
+  def allocStallSnapshot(): Option[AllocStallSnapshot] = {
+    val fields: Ptr[Long] = fromRawPtr[Long](
+      Intrinsics.stackalloc[Long](
+        Intrinsics.castIntToRawSize(AllocStallFieldCount)
+      )
+    )
+    if (!GC.getAllocStallSummary(fields, AllocStallFieldCount.toUSize)) None
+    else
+      Some(
+        new AllocStallSnapshot(
+          stallCount = fields(0),
+          totalWallNanos = fields(1),
+          maxWallNanos = fields(2),
+          totalCpuNanos = fields(3),
+          youngWaitNanos = fields(4),
+          oldWaitNanos = fields(5),
+          assistNanos = fields(6)
+        )
+      )
   }
 
   /** Total number of STW pauses observed since process start (`0` if the active

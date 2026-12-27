@@ -560,6 +560,18 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t mediumSuperRegionsOpened;
     atomic_uint_fast64_t mediumSuperFallbackHumongous;
     atomic_uint_fast64_t stalledMutators;
+    // Cumulative mutator allocation-stall telemetry (updated strictly on the
+    // slow allocation-stall path in `handleAllocationStall`; zero fast-path or
+    // region-refill cost). Separates thread on-CPU work (`allocStallTotalCpuNs`
+    // / `allocStallAssistNs`) from off-CPU GC wait (`allocStallYoungWaitNs` /
+    // `allocStallOldWaitNs`) and OS/hypervisor scheduler preemption.
+    atomic_uint_fast64_t allocStallCount;
+    atomic_uint_fast64_t allocStallTotalNs;
+    atomic_uint_fast64_t allocStallMaxNs;
+    atomic_uint_fast64_t allocStallTotalCpuNs;
+    atomic_uint_fast64_t allocStallYoungWaitNs;
+    atomic_uint_fast64_t allocStallOldWaitNs;
+    atomic_uint_fast64_t allocStallAssistNs;
     // Monotonically flips false -> true on the first region free/recycle.
     // While false (e.g. Young GC #1), zero stale recycled-region pointers can
     // exist anywhere in the heap.
@@ -876,6 +888,8 @@ typedef struct HelixHeap {
     atomic_bool bgShutdown;
     atomic_bool bgRequestYoung;
     atomic_bool bgRequestOld;
+    atomic_bool bgYoungRunning;
+    atomic_bool bgOldRunning;
     helix_mutex_t bgLock;
     helix_cond_t bgWakeCond;
     helix_cond_t oldBgWakeCond;
