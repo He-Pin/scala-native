@@ -552,7 +552,14 @@ run_lean_2b_pin() {
     "HelixPinRescue.separate_lockword_evac_reachable_coherent" \
     "HelixPinRescue.separate_lockword_full_5state_witness" \
     "HelixPinRescue.broken_prefwd_copy_split_brain_counterexample" \
-    "HelixPinRescue.broken_unconditional_storeState_clobbers_seal_counterexample"
+    "HelixPinRescue.broken_unconditional_storeState_clobbers_seal_counterexample" \
+    "HelixPinRescue.starved_nursery_cap_and_active_stalls_bounds" \
+    "HelixPinRescue.starved_nursery_old_preference_scale_invariant" \
+    "HelixPinRescue.no_full_stw_before_fresh_old_gc" \
+    "HelixPinRescue.escalation_step_strictly_decreases_measure" \
+    "HelixPinRescue.escalation_reaches_full_within_measure" \
+    "HelixPinRescue.oom_escalation_bounded_zero_livelock" \
+    "HelixPinRescue.legacy_small_stalls_bypass_counterexample"
 }
 
 run_lean_2c_delta() {

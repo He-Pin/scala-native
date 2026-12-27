@@ -454,5 +454,6 @@ void test_exit_diagnostics_atexit_flush_and_fork_safety(void);
 void test_demand_trap_arm_sse2_filter_and_young_oom_abort(void);
 void test_page_centric_edge_buf_and_span_ring_assist(void);
 void test_rtti_inline_ref_bitmap(void);
+void test_starved_nursery_old_escalation_and_oom_bounds(void);
 
 #endif // HELIX_TEST_COMMON_H

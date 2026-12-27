@@ -297,6 +297,122 @@ int main(void) {
         assert(nextT == minAge);
     }
 
+    // 5b. Scale-invariant starved-nursery Old preference & OOM escalation:
+    //     ABI probe parity (14 entries), NULL safety, bounds/monotonicity,
+    //     starved-nursery Old preference, no premature Full STW before fresh
+    //     Old GC, and bounded OOM escalation on 0-reclaim / post-forceOld.
+    assert(HelixPolicy_AbiStructSizes(NULL, 0U) == 14U);
+    assert(sizeof(HelixStallOldPreferenceInput) == 36U);
+    assert(sizeof(HelixAllocEscalationInput) == 32U);
+
+    uint32_t symCommEsc = nondet_uint32();
+    uint32_t symMaxEsc = nondet_uint32();
+    uint32_t symStripes1 = nondet_uint32();
+    uint32_t symStripes2 = nondet_uint32();
+    uint32_t symOldEsc = nondet_uint32();
+    uint32_t symEvacYEsc = nondet_uint32();
+    uint32_t symFreeEsc = nondet_uint32();
+    uint32_t symBaseResEsc = nondet_uint32();
+    uint32_t symMinRegEsc = nondet_uint32();
+    bool symForceOld = nondet_bool();
+    bool symTriedFresh = nondet_bool();
+    bool symRepZero = nondet_bool();
+#ifdef __CPROVER__
+    __CPROVER_assume(symMaxEsc >= symCommEsc);
+    __CPROVER_assume(symStripes1 <= symStripes2);
+#else
+    symCommEsc = 512U;
+    symMaxEsc = 512U;
+    symStripes1 = 4U;
+    symStripes2 = 8U;
+    symOldEsc = 476U;
+    symEvacYEsc = 4U;
+    symFreeEsc = 32U;
+    symBaseResEsc = 32U;
+    symMinRegEsc = 1U;
+    symForceOld = false;
+    symTriedFresh = false;
+    symRepZero = false;
+#endif
+    uint32_t cap1 =
+        HelixPolicy_ComputeStarvedNurseryCap(symCommEsc, symStripes1);
+    uint32_t cap2 =
+        HelixPolicy_ComputeStarvedNurseryCap(symCommEsc, symStripes2);
+    assert(cap1 >= 2U && cap1 <= 32U);
+    assert(cap2 >= 2U && cap2 <= 32U);
+    assert(cap1 <= cap2);
+
+    uint32_t activeCap1 = HelixPolicy_ComputeMaxActiveStalls(symStripes1);
+    uint32_t activeCap2 = HelixPolicy_ComputeMaxActiveStalls(symStripes2);
+    assert(activeCap1 >= 8U && activeCap1 <= 16U);
+    assert(activeCap2 >= 8U && activeCap2 <= 16U);
+    assert(activeCap1 <= activeCap2);
+
+    assert(!HelixPolicy_ShouldPreferOldOnStall(NULL));
+    HelixStallOldPreferenceInput prefIn;
+    prefIn.committed = symCommEsc;
+    prefIn.maxRegions = symMaxEsc;
+    prefIn.oldR = symOldEsc;
+    prefIn.evacYoungR = symEvacYEsc;
+    prefIn.freeR = symFreeEsc;
+    prefIn.baseReserveR = symBaseResEsc;
+    prefIn.activeStripes = symStripes1;
+    prefIn.minRegionsNeeded = symMinRegEsc;
+    prefIn.forceOld = symForceOld ? 1U : 0U;
+    prefIn.triedFreshOldThisStall = symTriedFresh ? 1U : 0U;
+    prefIn.repeatedZeroReclaimOld = symRepZero ? 1U : 0U;
+    prefIn.pad = 0U;
+    bool prefOld = HelixPolicy_ShouldPreferOldOnStall(&prefIn);
+    if (symTriedFresh || symCommEsc == 0U || symOldEsc == 0U || symRepZero) {
+        assert(!prefOld);
+    } else if (symForceOld) {
+        assert(prefOld);
+    } else if ((uint64_t)symOldEsc * 2ULL < (uint64_t)symCommEsc) {
+        assert(!prefOld);
+    } else {
+        uint32_t effRes =
+            symBaseResEsc != 0U
+                ? symBaseResEsc
+                : HelixPolicy_MinFreeReserveForCommitted(symCommEsc, symMaxEsc);
+        if ((symMinRegEsc >= 2U && symEvacYEsc < 4U) ||
+            (symFreeEsc <= effRes && symEvacYEsc <= cap1)) {
+            assert(prefOld);
+        } else {
+            assert(!prefOld);
+        }
+    }
+
+    assert(HelixPolicy_ChooseAllocEscalation(NULL) == HELIX_ESCALATE_FULL_STW);
+    uint64_t symEntryTarget = nondet_uint64();
+    uint64_t symCurOld = nondet_uint64();
+    uint32_t symStalls = nondet_uint32();
+    bool symGcActive = nondet_bool();
+    bool symForcedOldAlloc = nondet_bool();
+    bool symHasGaps = nondet_bool();
+    HelixAllocEscalationInput escIn;
+    escIn.entryOldTarget = symEntryTarget;
+    escIn.curOldGcCount = symCurOld;
+    escIn.stalls = symStalls;
+    escIn.activeStripes = symStripes1;
+    escIn.oldR = symOldEsc;
+    escIn.gcActiveOrPending = symGcActive ? 1U : 0U;
+    escIn.forcedOldThisAlloc = symForcedOldAlloc ? 1U : 0U;
+    escIn.hasUsableRecycledGaps = symHasGaps ? 1U : 0U;
+    escIn.repeatedZeroReclaimOld = symRepZero ? 1U : 0U;
+    HelixAllocEscalationAction escAct =
+        HelixPolicy_ChooseAllocEscalation(&escIn);
+    assert(escAct == HELIX_ESCALATE_STALL_NORMAL ||
+           escAct == HELIX_ESCALATE_STALL_FORCE_OLD ||
+           escAct == HELIX_ESCALATE_FULL_STW);
+    if (symStalls < 2U || (symGcActive && symStalls < activeCap1)) {
+        assert(escAct == HELIX_ESCALATE_STALL_NORMAL);
+    } else if (!symForcedOldAlloc && !symHasGaps && symOldEsc > 0U &&
+               symCurOld < symEntryTarget && !symRepZero) {
+        assert(escAct == HELIX_ESCALATE_STALL_FORCE_OLD);
+    } else {
+        assert(escAct == HELIX_ESCALATE_FULL_STW);
+    }
+
 #ifdef HELIX_CBMC_BROKEN_MODEL
     // Negative self-test: falsely claim `hFloor` is always 0 even when
     // `survivingOldR >= baseDyn`; CBMC must synthesize a counterexample.

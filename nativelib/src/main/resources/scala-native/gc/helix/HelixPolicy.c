@@ -9,7 +9,7 @@
 #endif
 
 size_t HelixPolicy_AbiStructSizes(size_t *outSizes, size_t count) {
-    const size_t vals[12] = {
+    const size_t vals[14] = {
         sizeof(HelixYoungTriggerInput),
         sizeof(HelixYoungBudgetInput),
         sizeof(HelixYoungBudgetOutput),
@@ -22,14 +22,16 @@ size_t HelixPolicy_AbiStructSizes(size_t *outSizes, size_t count) {
         (size_t)HELIX_CLIMBER_DEADBAND_PERMILLE,
         (size_t)HELIX_CLIMBER_PROBE_STEP_PERMILLE,
         (size_t)HELIX_CLIMBER_PROBE_INTERVAL,
+        sizeof(HelixStallOldPreferenceInput),
+        sizeof(HelixAllocEscalationInput),
     };
     if (outSizes != NULL) {
-        size_t n = count < 12U ? count : 12U;
+        size_t n = count < 14U ? count : 14U;
         for (size_t i = 0U; i < n; i++) {
             outSizes[i] = vals[i];
         }
     }
-    return 12U;
+    return 14U;
 }
 
 uint32_t HelixPolicy_MinFreeReserveForCommitted(uint32_t committed,
@@ -580,6 +582,84 @@ uint32_t HelixPolicy_ComputeOldHysteresisFloor(uint32_t postCommitted,
         hysteresisFloor = maxCap;
     }
     return hysteresisFloor;
+}
+
+uint32_t HelixPolicy_ComputeStarvedNurseryCap(uint32_t committed,
+                                              uint32_t activeStripes) {
+    uint32_t stripes = activeStripes < 1U ? 1U : activeStripes;
+    if (stripes > 16U) {
+        stripes = 16U;
+    }
+    uint32_t stripeCap = stripes * 2U;
+    if (stripeCap < 4U) {
+        stripeCap = 4U;
+    }
+    uint32_t heapCap = committed >> 4; // 6.25% of committed
+    if (heapCap < 2U) {
+        heapCap = 2U;
+    }
+    return stripeCap < heapCap ? stripeCap : heapCap;
+}
+
+uint32_t HelixPolicy_ComputeMaxActiveStalls(uint32_t activeStripes) {
+    uint32_t stripes = activeStripes < 1U ? 1U : activeStripes;
+    if (stripes > 16U) {
+        stripes = 16U;
+    }
+    uint32_t scaled = stripes * 2U;
+    if (scaled < 8U) {
+        return 8U;
+    }
+    return scaled > 16U ? 16U : scaled;
+}
+
+bool HelixPolicy_ShouldPreferOldOnStall(
+    const HelixStallOldPreferenceInput *in) {
+    if (in == NULL || in->triedFreshOldThisStall != 0U || in->committed == 0U ||
+        in->oldR == 0U || in->repeatedZeroReclaimOld != 0U) {
+        return false;
+    }
+    if (in->forceOld != 0U) {
+        return true;
+    }
+    bool oldDominates = (uint64_t)in->oldR * 2ULL >= (uint64_t)in->committed;
+    if (!oldDominates) {
+        return false;
+    }
+    if (in->minRegionsNeeded >= 2U && in->evacYoungR < 4U) {
+        return true;
+    }
+    uint32_t reserveR = in->baseReserveR;
+    if (reserveR == 0U) {
+        reserveR = HelixPolicy_MinFreeReserveForCommitted(in->committed,
+                                                          in->maxRegions);
+    }
+    if (in->freeR <= reserveR) {
+        uint32_t starveCap = HelixPolicy_ComputeStarvedNurseryCap(
+            in->committed, in->activeStripes);
+        if (in->evacYoungR <= starveCap) {
+            return true;
+        }
+    }
+    return false;
+}
+
+HelixAllocEscalationAction
+HelixPolicy_ChooseAllocEscalation(const HelixAllocEscalationInput *in) {
+    if (in == NULL) {
+        return HELIX_ESCALATE_FULL_STW;
+    }
+    uint32_t activeCap = HelixPolicy_ComputeMaxActiveStalls(in->activeStripes);
+    if (in->stalls < 2U ||
+        (in->gcActiveOrPending != 0U && in->stalls < activeCap)) {
+        return HELIX_ESCALATE_STALL_NORMAL;
+    }
+    if (in->forcedOldThisAlloc == 0U && in->hasUsableRecycledGaps == 0U &&
+        in->oldR > 0U && in->curOldGcCount < in->entryOldTarget &&
+        in->repeatedZeroReclaimOld == 0U) {
+        return HELIX_ESCALATE_STALL_FORCE_OLD;
+    }
+    return HELIX_ESCALATE_FULL_STW;
 }
 
 uint8_t HelixPolicy_ComputeNextTenuringThreshold(const HelixTenuringInput *in) {

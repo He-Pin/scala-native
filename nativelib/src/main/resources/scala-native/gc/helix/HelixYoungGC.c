@@ -3262,6 +3262,30 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         HelixWorkQueue_TrimFreeLists(&heap->youngWorkQueue);
     }
     HelixHeap_RefillEmergencyReserve(heap);
+    if (reclaimed > 0U) {
+        uint32_t freePostY =
+            atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire);
+        uint32_t commPostY = HelixHeap_CommittedRegions(heap);
+        uint32_t stripesPostY = atomic_load_explicit(
+            &heap->activeYoungPool.stripeCount, memory_order_relaxed);
+        uint32_t healthyFloor =
+            HelixHeap_MinFreeReserveForCommitted(heap, commPostY) +
+            HelixPolicy_ComputeStarvedNurseryCap(commPostY, stripesPostY);
+        // While `youngGcActive == true`, `HelixOldEvac.c`'s final bookkeeping
+        // cannot overlap (`youngGcBlocked + helix_waitYoungGcIdle`); re-check
+        // under `regionLock` for structural mutual exclusion with Old tail.
+        if (freePostY > healthyFloor &&
+            atomic_load_explicit(&heap->consecutiveZeroReclaimOldGcs,
+                                 memory_order_acquire) > 0U) {
+            mutex_lock(&heap->regionLock);
+            if (atomic_load_explicit(&heap->consecutiveZeroReclaimOldGcs,
+                                     memory_order_relaxed) > 0U) {
+                atomic_store_explicit(&heap->consecutiveZeroReclaimOldGcs, 0U,
+                                      memory_order_release);
+            }
+            mutex_unlock(&heap->regionLock);
+        }
+    }
     HelixMemoryControl_OnGcCycleEnd(heap, false, cycleStartNs, nowNs,
                                     reclaimed);
     MemoryPools_afterCollection();

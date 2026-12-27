@@ -177,13 +177,57 @@ _Static_assert(HELIX_CLIMBER_MAX_OFFSET_PERMILLE > 0 &&
                        HELIX_CLIMBER_MAX_OFFSET_PERMILLE,
                "Climber offset and probe bounds must be safe and symmetric");
 
+// =============================================================================
+// Scale-Invariant Stall Old-GC Preference & OOM Escalation Policy
+// =============================================================================
+// Pure integer decision inputs shared across production `HelixAlloc.c`, CBMC
+// 32/64-bit symbolic harnesses, and Layer-5 Python `ctypes` Hypothesis tests.
+typedef struct HelixStallOldPreferenceInput {
+    uint32_t committed;
+    uint32_t maxRegions;
+    uint32_t oldR;
+    uint32_t evacYoungR;
+    uint32_t freeR;
+    uint32_t baseReserveR;
+    uint32_t activeStripes;
+    uint32_t minRegionsNeeded;
+    uint8_t forceOld;
+    uint8_t triedFreshOldThisStall;
+    uint8_t repeatedZeroReclaimOld;
+    uint8_t pad;
+} HelixStallOldPreferenceInput;
+
+typedef enum HelixAllocEscalationAction {
+    HELIX_ESCALATE_STALL_NORMAL = 0,
+    HELIX_ESCALATE_STALL_FORCE_OLD = 1,
+    HELIX_ESCALATE_FULL_STW = 2
+} HelixAllocEscalationAction;
+
+typedef struct HelixAllocEscalationInput {
+    uint64_t entryOldTarget;
+    uint64_t curOldGcCount;
+    uint32_t stalls;
+    uint32_t activeStripes;
+    uint32_t oldR;
+    uint8_t gcActiveOrPending;
+    uint8_t forcedOldThisAlloc;
+    uint8_t hasUsableRecycledGaps;
+    uint8_t repeatedZeroReclaimOld;
+} HelixAllocEscalationInput;
+
+_Static_assert(sizeof(HelixStallOldPreferenceInput) == 36U,
+               "HelixStallOldPreferenceInput must keep deterministic 36B ABI");
+_Static_assert(sizeof(HelixAllocEscalationInput) == 32U,
+               "HelixAllocEscalationInput must keep deterministic 32B ABI");
+
 // ABI struct-size & constant probe for Python `ctypes` load-time validation:
 // writes [sizeof(HelixYoungTriggerInput), sizeof(HelixYoungBudgetInput),
 // sizeof(HelixYoungBudgetOutput), sizeof(HelixOldTriggerInput),
 // sizeof(HelixTenuringInput), HELIX_MAX_PROMOTION_AGE, HELIX_MAX_GROUPS,
 // sizeof(HelixWindowClimber), HELIX_CLIMBER_MAX_OFFSET_PERMILLE,
 // HELIX_CLIMBER_DEADBAND_PERMILLE, HELIX_CLIMBER_PROBE_STEP_PERMILLE,
-// HELIX_CLIMBER_PROBE_INTERVAL].
+// HELIX_CLIMBER_PROBE_INTERVAL, sizeof(HelixStallOldPreferenceInput),
+// sizeof(HelixAllocEscalationInput)].
 size_t HelixPolicy_AbiStructSizes(size_t *outSizes, size_t count);
 
 uint32_t HelixPolicy_MinFreeReserveForCommitted(uint32_t committed,
@@ -217,6 +261,16 @@ uint32_t HelixPolicy_ComputeOldHysteresisFloor(uint32_t postCommitted,
                                                uint32_t maxRegions,
                                                uint32_t survivingOldR,
                                                uint32_t baseDyn);
+
+uint32_t HelixPolicy_ComputeStarvedNurseryCap(uint32_t committed,
+                                              uint32_t activeStripes);
+
+uint32_t HelixPolicy_ComputeMaxActiveStalls(uint32_t activeStripes);
+
+bool HelixPolicy_ShouldPreferOldOnStall(const HelixStallOldPreferenceInput *in);
+
+HelixAllocEscalationAction
+HelixPolicy_ChooseAllocEscalation(const HelixAllocEscalationInput *in);
 
 uint8_t HelixPolicy_ComputeNextTenuringThreshold(const HelixTenuringInput *in);
 
