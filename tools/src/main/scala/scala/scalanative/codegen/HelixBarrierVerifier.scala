@@ -209,7 +209,7 @@ private[scalanative] object HelixBarrierVerifier {
     val directDecodedFromEnc = mutable.LongMap.empty[Long]
     val decodedFromEnc = mutable.LongMap.empty[Long]
     val decodedTargetTypes = mutable.LongMap.empty[nir.Type]
-    val encodedOrigSource = mutable.LongMap.empty[nir.Val]
+    val encodedOrigSources = mutable.LongMap.empty[Set[nir.Val]]
     val ptrtointTainted = mutable.Set.empty[Long]
     val elemBaseAndField = mutable.LongMap.empty[(nir.Val, Option[Field], Boolean)]
     val slotKeyMap = mutable.LongMap.empty[(Long, Seq[Long])]
@@ -351,6 +351,37 @@ private[scalanative] object HelixBarrierVerifier {
       }
     }
 
+    // Peel raw-pointer encoding glue (`PinRefReg`, `Bitcast[ptr]`, `Copy` of `ptr`)
+    // without stripping past an already-typed `RefKind` (e.g. a narrowed immortal
+    // subtype or `BoxedPtr` whose lowered `Op.Copy` points back to `java.lang.Object`).
+    def unwrapEncodeSource(v0: nir.Val): nir.Val = {
+      var cur = v0
+      var steps = 0
+      val maxSteps = defOps.size
+      var done = false
+      while (!done && steps <= maxSteps && cur.ty == nir.Type.Ptr) {
+        cur match {
+          case nir.Val.Local(sid, _) =>
+            defOps.get(sid.id) match {
+              case Some(nir.Op.Conv(nir.Conv.Bitcast, _, inner)) =>
+                cur = inner
+                steps += 1
+              case Some(nir.Op.Copy(inner)) =>
+                cur = inner
+                steps += 1
+              case Some(nir.Op.Call(_, nir.Val.Global(c, _), Seq(inner))) if externName(c).exists(PinRefRegExterns.contains) =>
+                cur = inner
+                steps += 1
+              case _ =>
+                done = true
+            }
+          case _ =>
+            done = true
+        }
+      }
+      cur
+    }
+
     var changed = true
     while (changed) {
       changed = false
@@ -397,9 +428,10 @@ private[scalanative] object HelixBarrierVerifier {
                   args(pIdx) match {
                     case nir.Val.Local(aid, _) =>
                       val caid = canonId(aid.id)
-                      encodedOrigSource.get(caid).foreach { src =>
-                        if (!encodedOrigSource.contains(pid)) {
-                          encodedOrigSource(pid) = src
+                      encodedOrigSources.get(caid).foreach { srcs =>
+                        val prev = encodedOrigSources.getOrElse(pid, Set.empty)
+                        if (!srcs.subsetOf(prev)) {
+                          encodedOrigSources(pid) = prev ++ srcs
                           changed = true
                         }
                       }
@@ -497,9 +529,12 @@ private[scalanative] object HelixBarrierVerifier {
                   ) =>
                 val cs = canonId(s.id)
                 encodeAddrSource.get(cs).foreach { origSrc =>
-                  if (dstTy == nir.Type.Int && !encodedOrigSource.contains(lid)) {
-                    encodedOrigSource(lid) = origSrc
-                    changed = true
+                  if (dstTy == nir.Type.Int) {
+                    val prev = encodedOrigSources.getOrElse(lid, Set.empty)
+                    if (!prev.contains(origSrc)) {
+                      encodedOrigSources(lid) = prev + origSrc
+                      changed = true
+                    }
                   }
                 }
                 if (ptrtointTainted.contains(cs) &&
@@ -558,10 +593,17 @@ private[scalanative] object HelixBarrierVerifier {
                     changed = true
                   }
                 }
-                lId.flatMap(encodedOrigSource.get).orElse(rId.flatMap(encodedOrigSource.get)).foreach { origSrc =>
-                  if (dstTy == nir.Type.Int && !encodedOrigSource.contains(lid)) {
-                    encodedOrigSource(lid) = origSrc
-                    changed = true
+                if (dstTy == nir.Type.Int) {
+                  val lSrcs = lId.flatMap(encodedOrigSources.get)
+                  val rSrcs = rId.flatMap(encodedOrigSources.get)
+                  if (lSrcs.isDefined || rSrcs.isDefined) {
+                    val prev = encodedOrigSources.getOrElse(lid, Set.empty)
+                    val lMissing = lSrcs.exists(s => !s.subsetOf(prev))
+                    val rMissing = rSrcs.exists(s => !s.subsetOf(prev))
+                    if (lMissing || rMissing) {
+                      encodedOrigSources(lid) = prev ++ lSrcs.getOrElse(Set.empty) ++ rSrcs.getOrElse(Set.empty)
+                      changed = true
+                    }
                   }
                 }
                 val lTaint = lId.exists(ptrtointTainted.contains) && !isSmallTagMask(rhs)
@@ -650,26 +692,7 @@ private[scalanative] object HelixBarrierVerifier {
                 }
 
               case nir.Op.Conv(nir.Conv.Ptrtoint, dstTy, src) =>
-                var origSrc = src
-                var steps = 0
-                while (steps < 4) {
-                  origSrc match {
-                    case nir.Val.Local(sid, _) =>
-                      defOps.get(sid.id) match {
-                        case Some(nir.Op.Conv(nir.Conv.Bitcast, _, inner)) =>
-                          origSrc = inner
-                          steps += 1
-                        case Some(nir.Op.Copy(inner)) =>
-                          origSrc = inner
-                          steps += 1
-                        case Some(nir.Op.Call(_, nir.Val.Global(c, _), Seq(inner))) if externName(c).exists(PinRefRegExterns.contains) =>
-                          origSrc = inner
-                          steps += 1
-                        case _ => steps = 4
-                      }
-                    case _ => steps = 4
-                  }
-                }
+                val origSrc = unwrapEncodeSource(src)
                 if (!encodeAddrSource.contains(lid)) {
                   encodeAddrSource(lid) = origSrc
                   changed = true
@@ -695,16 +718,110 @@ private[scalanative] object HelixBarrierVerifier {
                       }
                     }
                   case Some("scalanative_GC_helix_compress_offheap") if args.nonEmpty =>
-                    encodeAddrSource.get(canonValId(args.head).getOrElse(-1L)).orElse(Some(args.head)).foreach { origSrc =>
-                      if (!encodedOrigSource.contains(lid)) {
-                        encodedOrigSource(lid) = origSrc
-                        changed = true
-                      }
+                    val origSrc =
+                      encodeAddrSource
+                        .get(canonValId(args.head).getOrElse(-1L))
+                        .getOrElse(unwrapEncodeSource(args.head))
+                    val prev = encodedOrigSources.getOrElse(lid, Set.empty)
+                    if (!prev.contains(origSrc)) {
+                      encodedOrigSources(lid) = prev + origSrc
+                      changed = true
                     }
                   case _ => ()
                 }
 
               case _ => ()
+            }
+          case _ => ()
+        }
+      }
+    }
+
+    // Mark any compressed-ref value that can carry untracked/modified bits:
+    //  - an Int phi parameter with a non-zero edge lacking tracked provenance,
+    //  - a `Bin.And` on a tracked compressed ref with anything other than a
+    //    value-preserving `0 / -1` null-mask (`Val.Int(0 | -1)` or `Sext[Int](Bool)`),
+    //  - or any Conv / compress_offheap consuming an already-tainted value.
+    // Ensures card-mark elision never trusts a partially-tracked or bit-masked value.
+    def isNullMaskInt(v: nir.Val): Boolean = v match {
+      case nir.Val.Int(0) | nir.Val.Zero(_) | nir.Val.Int(-1) => true
+      case _                                                  =>
+        canonValId(v).flatMap(defOps.get).exists {
+          case nir.Op.Conv(nir.Conv.Sext, nir.Type.Int, cond) =>
+            cond.ty == nir.Type.Bool
+          case _ => false
+        }
+    }
+
+    val encodedHasUnknownNonZeroSource = mutable.Set.empty[Long]
+    var encUnknownChanged = true
+    while (encUnknownChanged) {
+      encUnknownChanged = false
+      reachableBlocks.foreach { blk =>
+        if (blk.params.nonEmpty && blk.inEdges.nonEmpty) {
+          var pIdx = 0
+          while (pIdx < blk.params.size) {
+            val pid = blk.params(pIdx).id.id
+            if (encodedOrigSources.contains(pid) && !encodedHasUnknownNonZeroSource.contains(pid)) {
+              val hasUnknown = blk.inEdges.exists { e =>
+                e.next match {
+                  case nir.Next.Label(_, args) if pIdx < args.size =>
+                    args(pIdx) match {
+                      case nir.Val.Int(0) | nir.Val.Zero(_) => false
+                      case nir.Val.Local(aid, _)            =>
+                        val caid = canonId(aid.id)
+                        !encodedOrigSources.contains(caid) || encodedHasUnknownNonZeroSource.contains(caid)
+                      case _ => true
+                    }
+                  case _ => true
+                }
+              }
+              if (hasUnknown && encodedHasUnknownNonZeroSource.add(pid)) {
+                encUnknownChanged = true
+              }
+            }
+            pIdx += 1
+          }
+        }
+        blk.insts.foreach {
+          case nir.Inst.Let(id, nir.Op.Bin(nir.Bin.And, nir.Type.Int, lhs, rhs), _) =>
+            val lid = id.id
+            if (encodedOrigSources.contains(lid) && !encodedHasUnknownNonZeroSource.contains(lid)) {
+              val lHasEnc = canonValId(lhs).exists(encodedOrigSources.contains)
+              val rHasEnc = canonValId(rhs).exists(encodedOrigSources.contains)
+              val lUnknown = canonValId(lhs).exists(encodedHasUnknownNonZeroSource.contains)
+              val rUnknown = canonValId(rhs).exists(encodedHasUnknownNonZeroSource.contains)
+              val isCleanNullMask =
+                (lHasEnc && !rHasEnc && !lUnknown && isNullMaskInt(rhs)) ||
+                  (rHasEnc && !lHasEnc && !rUnknown && isNullMaskInt(lhs))
+              if (!isCleanNullMask && encodedHasUnknownNonZeroSource.add(lid)) {
+                encUnknownChanged = true
+              }
+            }
+          case nir.Inst.Let(
+                id,
+                nir.Op.Conv(
+                  nir.Conv.Sext | nir.Conv.Trunc | nir.Conv.ZSizeCast | nir.Conv.SSizeCast,
+                  nir.Type.Int,
+                  nir.Val.Local(s, _)
+                ),
+                _
+              ) =>
+            val lid = id.id
+            if (encodedOrigSources.contains(lid) && !encodedHasUnknownNonZeroSource.contains(lid) &&
+                encodedHasUnknownNonZeroSource.contains(canonId(s.id))) {
+              if (encodedHasUnknownNonZeroSource.add(lid)) {
+                encUnknownChanged = true
+              }
+            }
+          case nir.Inst.Let(id, nir.Op.Call(_, nir.Val.Global(callee, _), args), _)
+              if externName(callee).contains("scalanative_GC_helix_compress_offheap") && args.nonEmpty =>
+            val lid = id.id
+            if (encodedOrigSources.contains(lid) && !encodedHasUnknownNonZeroSource.contains(lid) &&
+                canonValId(args.head).exists(encodedHasUnknownNonZeroSource.contains)) {
+              if (encodedHasUnknownNonZeroSource.add(lid)) {
+                encUnknownChanged = true
+              }
             }
           case _ => ()
         }
@@ -966,7 +1083,9 @@ private[scalanative] object HelixBarrierVerifier {
         storeVal match {
           case nir.Val.Int(0) | nir.Val.Zero(_) => true
           case nir.Val.Local(id, _)             =>
-            encodedOrigSource.get(canonId(id.id)).exists(isImmortalValChain)
+            val cid = canonId(id.id)
+            !encodedHasUnknownNonZeroSource.contains(cid) &&
+              encodedOrigSources.get(cid).exists(srcs => srcs.nonEmpty && srcs.forall(isImmortalValChain))
           case _ => false
         }
       } else {
@@ -1001,7 +1120,7 @@ private[scalanative] object HelixBarrierVerifier {
         return (true, false)
       }
       if (meta.usesCompressedRefs && storeTy == nir.Type.Int) {
-        if (canonValId(storeVal).exists(encodedOrigSource.contains)) {
+        if (canonValId(storeVal).exists(encodedOrigSources.contains)) {
           return (true, false)
         }
       }
@@ -2366,9 +2485,11 @@ private[scalanative] object HelixBarrierVerifier {
                 if (isBoxedPtrVal(storeVal)) {
                   checkBoxedPtrRegistered(storeVal, s"heap store %${id.id}")
                 } else if (meta.usesCompressedRefs && storeTy == nir.Type.Int) {
-                  canonValId(storeVal).flatMap(encodedOrigSource.get).foreach { origSrc =>
-                    if (isBoxedPtrVal(origSrc)) {
-                      checkBoxedPtrRegistered(origSrc, s"compressed heap store %${id.id}")
+                  canonValId(storeVal).flatMap(encodedOrigSources.get).foreach { srcs =>
+                    srcs.foreach { origSrc =>
+                      if (isBoxedPtrVal(origSrc)) {
+                        checkBoxedPtrRegistered(origSrc, s"compressed heap store %${id.id}")
+                      }
                     }
                   }
                 }

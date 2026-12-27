@@ -4402,6 +4402,9 @@ class HelixLoweringTest extends CodeGenSpec {
            |
            |final class RefCell(var value: AnyRef)
            |final class PtrSlot(var p: Ptr[Byte])
+           |sealed abstract class ImmortalCode(val code: Int)
+           |object ImmortalCodeA extends ImmortalCode(1) { var counter: Int = 1 }
+           |object ImmortalCodeB extends ImmortalCode(2) { var counter: Int = 2 }
            |
            |object Main {
            |  var sink: AnyRef = null
@@ -4456,6 +4459,22 @@ class HelixLoweringTest extends CodeGenSpec {
            |    c.value = v
            |    c
            |  }
+           |  @noinline def storeDowncastImmortalAfterSafepoint(
+           |      x: AnyRef
+           |  ): RefCell = {
+           |    val code = x.asInstanceOf[ImmortalCode]
+           |    val c = new RefCell(null)
+           |    observeAcrossSafepoint(c)
+           |    c.value = code
+           |    c
+           |  }
+           |  @noinline def escapeDowncastBoxedPtr(
+           |      s: RefCell,
+           |      rawObj: AnyRef
+           |  ): Unit = {
+           |    val p = rawObj.asInstanceOf[Ptr[Byte]]
+           |    s.value = p
+           |  }
            |
            |  def main(args: Array[String]): Unit = {
            |    val slot = stackalloc[AnyRef]()
@@ -4466,6 +4485,11 @@ class HelixLoweringTest extends CodeGenSpec {
            |    val c = directRoundTripNoSafepoint(b)
            |    val d = roundTripAcrossSafepoint(c)
            |    val cell = storeFreshAfterSafepoint(d)
+           |    val codeArg: AnyRef =
+           |      if (args.nonEmpty) ImmortalCodeA else ImmortalCodeB
+           |    ImmortalCodeA.counter += 1
+           |    ImmortalCodeB.counter += 1
+           |    val immortalCell = storeDowncastImmortalAfterSafepoint(codeArg)
            |    writeCell(cell, readCell(cell))
            |    writeBranch(args.nonEmpty, cell, cell, d)
            |    val ps = new PtrSlot(null)
@@ -4473,7 +4497,9 @@ class HelixLoweringTest extends CodeGenSpec {
            |    val arr8 = new Array[Byte](8)
            |    escapeBoxedPtr(ps, arr8, 0)
            |    escapeTwoBoxedPtrs(ps, ps2, arr8.at(0), arr8.at(1))
-           |    println((cell.value, ps.p, ps2.p))
+           |    val boxedObj: AnyRef = arr8.at(0)
+           |    escapeDowncastBoxedPtr(cell, boxedObj)
+           |    println((cell.value, immortalCell.value, ps.p, ps2.p))
            |  }
            |}""".stripMargin
     )
@@ -5110,6 +5136,212 @@ class HelixLoweringTest extends CodeGenSpec {
             esc2Orig.insts,
             v5DupB1SkipB2Mutant
           )
+        }
+
+        // 7. Regression: storing a downcast immortal subtype (`As`/`Bitcast` lowered
+        //    to `Op.Copy(%x : Object)`) into a post-safepoint formerly-fresh object
+        //    must emit SATB, elide the post-write card mark, and PASS verification
+        //    without false-positive V6 (compressed & wide).
+        val immDowncastOrig =
+          findDefn(origGenerated, "storeDowncastImmortalAfterSafepoint")
+        val immDowncastLow =
+          findDefn(loweredDefns, "storeDowncastImmortalAfterSafepoint")
+        val hasCardMarkByteStore: Seq[nir.Inst] => Boolean = _.exists {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), Some(_), _),
+                _
+              ) =>
+            true
+          case _ => false
+        }
+        assertTrue(
+          s"Positive control: non-immortal post-safepoint store must emit card mark (compressed=$compressed)",
+          hasCardMarkByteStore(postSpLow.insts)
+        )
+        assertTrue(
+          s"Post-safepoint immortal downcast store must still emit SATB (compressed=$compressed)",
+          hasExternCall(
+            immDowncastLow.insts,
+            "scalanative_GC_helix_satb_barrier"
+          )
+        )
+        assertFalse(
+          s"Post-safepoint immortal downcast store must elide card mark (compressed=$compressed)",
+          hasCardMarkByteStore(immDowncastLow.insts)
+        )
+        HelixBarrierVerifier.verify(
+          immDowncastLow,
+          immDowncastOrig.insts,
+          immDowncastLow.insts
+        )
+
+        // 8. Regression: compressed store of a downcast `BoxedPtr` (`As`/`Bitcast`
+        //    lowered to `Op.Copy(%rawObj : Object)`) with `register_raw_ptr_owner`
+        //    stripped MUST still fail V5 via per-SSA compressed-store provenance
+        //    (verified with empty `origInsts` so V5 cannot rely on `origCfg` counts).
+        val escDowncastLow = findDefn(loweredDefns, "escapeDowncastBoxedPtr")
+        val escDowncastStripped = escDowncastLow.insts.filterNot {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+                _
+              ) =>
+            n.sig.unmangled == nir.Sig.Extern(
+              "scalanative_GC_helix_register_raw_ptr_owner"
+            )
+          case _ => false
+        }
+        val noEscapeOrigInsts = Seq(
+          nir.Inst.Label(nir.Local(0L), Seq.empty)(
+            nir.SourcePosition.NoPosition
+          ),
+          nir.Inst.Ret(nir.Val.Unit)(nir.SourcePosition.NoPosition)
+        )
+        expectRuleFailure(
+          "V5",
+          s"Downcast BoxedPtr stored without register_raw_ptr_owner must fail V5 (compressed=$compressed)"
+        ) {
+          HelixBarrierVerifier.verify(
+            escDowncastLow,
+            noEscapeOrigInsts,
+            escDowncastStripped
+          )
+        }
+
+        // 9. Regression (compressed): merging an immortal encoded ref with an
+        //    untracked non-zero Int at a phi before an un-card-marked store into a
+        //    post-safepoint formerly-fresh allocation MUST fail V6.
+        if (compressed) {
+          val phiBranchL = nir.Local(990101L)
+          val phiOtherL = nir.Local(990102L)
+          val phiMergeL = nir.Local(990103L)
+          val phiMergedVal = nir.Val.Local(nir.Local(990104L), nir.Type.Int)
+          val phiCondId = nir.Local(990105L)
+          var injectedPhiCount = 0
+          val mixedPhiMutant = immDowncastLow.insts.flatMap {
+            case let @ nir.Inst.Let(
+                  id,
+                  nir.Op.Store(
+                    nir.Type.Int,
+                    slotPtr,
+                    encVal,
+                    ord,
+                    nir.MemoryAccess.Field
+                  ),
+                  unw
+                ) =>
+              injectedPhiCount += 1
+              val p = let.pos
+              val s = let.scopeId
+              Seq(
+                nir.Inst.Let(
+                  phiCondId,
+                  nir.Op
+                    .Comp(nir.Comp.Ine, nir.Type.Int, encVal, nir.Val.Int(0)),
+                  nir.Next.None
+                )(p, s),
+                nir.Inst.If(
+                  nir.Val.Local(phiCondId, nir.Type.Bool),
+                  nir.Next(phiBranchL),
+                  nir.Next(phiOtherL)
+                )(p),
+                nir.Inst.Label(phiBranchL, Seq.empty)(p),
+                nir.Inst.Jump(nir.Next.Label(phiMergeL, Seq(encVal)))(p),
+                nir.Inst.Label(phiOtherL, Seq.empty)(p),
+                nir.Inst
+                  .Jump(nir.Next.Label(phiMergeL, Seq(nir.Val.Int(7))))(p),
+                nir.Inst.Label(phiMergeL, Seq(phiMergedVal))(p),
+                nir.Inst.Let(
+                  id,
+                  nir.Op.Store(
+                    nir.Type.Int,
+                    slotPtr,
+                    phiMergedVal,
+                    ord,
+                    nir.MemoryAccess.Field
+                  ),
+                  unw
+                )(p, s)
+              )
+            case other => Seq(other)
+          }
+          assertEquals(
+            "Must inject mixed compressed phi at exactly one store in storeDowncastImmortalAfterSafepoint",
+            1,
+            injectedPhiCount
+          )
+          expectRuleFailure(
+            "V6",
+            "Compressed phi merging immortal ref with untracked non-zero Int without card mark must fail V6"
+          ) {
+            HelixBarrierVerifier.verify(
+              immDowncastLow,
+              immDowncastOrig.insts,
+              mixedPhiMutant
+            )
+          }
+
+          // 10. Regression (compressed): bitmasking an immortal encoded ref via
+          //     `Bin.And(..., 0x7fffffff)` (non-null-mask) can clear the static tag
+          //     bit into a movable Young-heap ref and MUST fail V6 without a card mark.
+          val maskedId = nir.Local(990201L)
+          var injectedAndCount = 0
+          val maskedAndMutant = immDowncastLow.insts.flatMap {
+            case let @ nir.Inst.Let(
+                  id,
+                  nir.Op.Store(
+                    nir.Type.Int,
+                    slotPtr,
+                    encVal,
+                    ord,
+                    nir.MemoryAccess.Field
+                  ),
+                  unw
+                ) =>
+              injectedAndCount += 1
+              val p = let.pos
+              val s = let.scopeId
+              Seq(
+                nir.Inst.Let(
+                  maskedId,
+                  nir.Op.Bin(
+                    nir.Bin.And,
+                    nir.Type.Int,
+                    encVal,
+                    nir.Val.Int(0x7fffffff)
+                  ),
+                  nir.Next.None
+                )(p, s),
+                nir.Inst.Let(
+                  id,
+                  nir.Op.Store(
+                    nir.Type.Int,
+                    slotPtr,
+                    nir.Val.Local(maskedId, nir.Type.Int),
+                    ord,
+                    nir.MemoryAccess.Field
+                  ),
+                  unw
+                )(p, s)
+              )
+            case other => Seq(other)
+          }
+          assertEquals(
+            "Must inject non-null-mask Bin.And at exactly one store in storeDowncastImmortalAfterSafepoint",
+            1,
+            injectedAndCount
+          )
+          expectRuleFailure(
+            "V6",
+            "Bin.And masking an immortal compressed ref with 0x7fffffff without card mark must fail V6"
+          ) {
+            HelixBarrierVerifier.verify(
+              immDowncastLow,
+              immDowncastOrig.insts,
+              maskedAndMutant
+            )
+          }
         }
       }
     }
