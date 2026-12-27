@@ -233,7 +233,8 @@ class LLVMOptionsTest {
       "GC_HELIX_IMPLICIT_NULL_CHECKS" -> "0",
       "HELIX_SP_LATE_CSE" -> "0",
       "HELIX_SP_DECODE_FOLD" -> "0",
-      "HELIX_SP_FRESH_FOLD" -> "0"
+      "HELIX_SP_FRESH_FOLD" -> "0",
+      "HELIX_SP_RANGE_CHECKS" -> "0"
     ).foreach { pair =>
       assertNotEquals(
         s"${pair._1} must invalidate cached objects",
@@ -291,6 +292,7 @@ class LLVMOptionsTest {
     val nullHeader = pluginDir.resolve("HelixImplicitNull.h")
     val sharedHeader = pluginDir.resolve("HelixLlvmCompat.h")
     val pinsHeader = pluginDir.resolve("HelixPins.h")
+    val rangeHeader = pluginDir.resolve("HelixRangeChecks.h")
     val checkHeader = pluginDir.resolve("HelixRootCheck.h")
     val slotsHeader = pluginDir.resolve("HelixStackSlots.h")
     val statepointSrc = pluginDir.resolve("HelixStatepointPlugin.cpp")
@@ -304,6 +306,7 @@ class LLVMOptionsTest {
       Files.write(nullHeader, Array[Byte](3))
       Files.write(sharedHeader, Array[Byte](7))
       Files.write(pinsHeader, Array[Byte](8))
+      Files.write(rangeHeader, Array[Byte](1, 1))
       Files.write(checkHeader, Array[Byte](4))
       Files.write(slotsHeader, Array[Byte](2))
       Files.write(statepointSrc, Array[Byte](1, 2, 3))
@@ -326,6 +329,7 @@ class LLVMOptionsTest {
           nullHeader,
           sharedHeader,
           pinsHeader,
+          rangeHeader,
           checkHeader,
           slotsHeader,
           statepointSrc
@@ -355,6 +359,7 @@ class LLVMOptionsTest {
           nullHeader,
           sharedHeader,
           pinsHeader,
+          rangeHeader,
           checkHeader,
           slotsHeader,
           statepointSrc,
@@ -396,7 +401,9 @@ class LLVMOptionsTest {
         slotsHeader,
         sharedHeader,
         pinsHeader,
+        rangeHeader,
         checkHeader,
+        slotsHeader,
         statepointSrc,
         optimizerSrc,
         pluginDir,

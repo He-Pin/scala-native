@@ -12,6 +12,7 @@
 #include "HelixImplicitNull.h"
 #include "HelixLlvmCompat.h"
 #include "HelixPins.h"
+#include "HelixRangeChecks.h"
 #include "HelixRootCheck.h"
 #include "HelixStackSlots.h"
 
@@ -2939,6 +2940,8 @@ static constexpr uint64_t kLoopPollMaxInlineMemOp = 256;
 static std::atomic<unsigned> gLoopPollsStripMined{0};
 static std::atomic<unsigned> gLoopPollsDropped{0};
 static std::atomic<unsigned> gLoopRawAddresses{0};
+static std::atomic<unsigned> gRangeChecksRemoved{0};
+static std::atomic<unsigned> gRangeCheckCopies{0};
 
 static unsigned loopPollMaxStride() {
   static int Cached = -1;
@@ -3162,6 +3165,14 @@ static bool loopRawAddressesEnabled() {
   return Cached == 1;
 }
 
+static bool rangeChecksEnabled() {
+  static const bool Enabled = [] {
+    const char *Env = std::getenv("HELIX_SP_RANGE_CHECKS");
+    return !Env || StringRef(Env) != "0";
+  }();
+  return Enabled;
+}
+
 static bool isSafepointFreeLoop(const Loop &L) {
   for (const BasicBlock *BB : L.blocks()) {
     for (const Instruction &I : *BB) {
@@ -3272,6 +3283,47 @@ struct HelixLoopPollPass : public PassInfoMixin<HelixLoopPollPass> {
     return true;
   }
 
+  static SmallVector<Loop *, 4> rangeCheckCandidates(LoopInfo &LI) {
+    SmallVector<Loop *, 4> Work;
+    for (Loop *L : LI.getLoopsInPreorder()) {
+      if (L->isInnermost() && helix::RangeChecks::isCandidate(*L) &&
+          isSafepointFreeLoop(*L)) {
+        Work.push_back(L);
+      }
+    }
+    return Work;
+  }
+
+  // Returns whether the function changed; the analyses are up to date then.
+  static bool removeRangeChecks(Function &F, FunctionAnalysisManager &FAM) {
+    if (!rangeChecksEnabled() ||
+        rangeCheckCandidates(FAM.getResult<LoopAnalysis>(F)).empty()) {
+      return false;
+    }
+    FunctionPassManager Forms;
+    Forms.addPass(LoopSimplifyPass());
+    Forms.addPass(LCSSAPass());
+    PreservedAnalyses FormsPA = Forms.run(F, FAM);
+    const bool FormsChanged = !FormsPA.areAllPreserved();
+    FAM.invalidate(F, FormsPA);
+
+    auto &LI = FAM.getResult<LoopAnalysis>(F);
+    auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
+    auto &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
+    auto &TTI = FAM.getResult<TargetIRAnalysis>(F);
+    helix::RangeChecks Checks(LI, DT, SE, TTI);
+    for (Loop *L : rangeCheckCandidates(LI)) Checks.run(*L);
+    if (Checks.ChecksRemoved == 0) return FormsChanged;
+    gRangeChecksRemoved += Checks.ChecksRemoved;
+    gRangeCheckCopies += Checks.LoopsCopied;
+    FAM.invalidate(F, PreservedAnalyses::none());
+
+    FunctionPassManager Merge;
+    Merge.addPass(SimplifyCFGPass());
+    FAM.invalidate(F, Merge.run(F, FAM));
+    return true;
+  }
+
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM) {
     if (F.isDeclaration() || !F.hasGC() || F.getGC() != "statepoint-example") {
       return PreservedAnalyses::all();
@@ -3294,6 +3346,8 @@ struct HelixLoopPollPass : public PassInfoMixin<HelixLoopPollPass> {
     }
 
     if (!StripMined) {
+      if (RawAddresses != 0) FAM.invalidate(F, PreservedAnalyses::none());
+      if (removeRangeChecks(F, FAM)) return PreservedAnalyses::none();
       if (RawAddresses == 0) return PreservedAnalyses::all();
       PreservedAnalyses PA;
       PA.preserveSet<CFGAnalyses>();
@@ -3312,7 +3366,8 @@ struct HelixLoopPollPass : public PassInfoMixin<HelixLoopPollPass> {
     Cleanup.addPass(CorrelatedValuePropagationPass());
     Cleanup.addPass(InstCombinePass());
     Cleanup.addPass(SimplifyCFGPass());
-    Cleanup.run(F, FAM);
+    FAM.invalidate(F, Cleanup.run(F, FAM));
+    removeRangeChecks(F, FAM);
     return PreservedAnalyses::none();
   }
 };
@@ -3628,7 +3683,9 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " null_checks_marked=" << NullChecksMarked
              << " loop_polls_strip_mined=" << gLoopPollsStripMined.load()
              << " loop_polls_dropped=" << gLoopPollsDropped.load()
-             << " loop_raw_addresses=" << gLoopRawAddresses.load() << "\n";
+             << " loop_raw_addresses=" << gLoopRawAddresses.load()
+             << " range_checks_removed=" << gRangeChecksRemoved.load()
+             << " range_check_copies=" << gRangeCheckCopies.load() << "\n";
     }
     return (Stats.StatepointsEmitted > 0 || Stats.AllocasPromoted > 0 ||
             Stats.LateHelpersInlined > 0 || Stats.PollsInlined > 0 ||

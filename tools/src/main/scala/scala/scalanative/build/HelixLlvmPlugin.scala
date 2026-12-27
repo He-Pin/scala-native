@@ -31,6 +31,7 @@ private[build] object HelixLlvmPlugin {
       "HelixImplicitNull.h",
       "HelixLlvmCompat.h",
       "HelixPins.h",
+      "HelixRangeChecks.h",
       "HelixRootCheck.h",
       "HelixStackSlots.h"
     )

@@ -274,7 +274,8 @@ private[build] object HelixLLVMConfig {
     "GC_HELIX_IMPLICIT_NULL_CHECKS",
     "HELIX_SP_LATE_CSE",
     "HELIX_SP_DECODE_FOLD",
-    "HELIX_SP_FRESH_FOLD"
+    "HELIX_SP_FRESH_FOLD",
+    "HELIX_SP_RANGE_CHECKS"
   )
 
   /** Opt-in precise stack scanning toggle for Commix and Immix. */
