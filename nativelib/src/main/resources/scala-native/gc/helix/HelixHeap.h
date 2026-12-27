@@ -2039,6 +2039,7 @@ static inline bool HelixHeap_ResolveThpMapping(size_t size, size_t alignment,
 }
 void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize);
 void HelixHeap_Shutdown(HelixHeap *heap);
+void HelixHeap_FlushDiagnosticsOnExit(void);
 void HelixHeap_AfterForkChild(HelixHeap *heap);
 void HelixHeap_EnsureYoungMetadata(HelixHeap *heap);
 void HelixHeap_EnsureOldMetadata(HelixHeap *heap);

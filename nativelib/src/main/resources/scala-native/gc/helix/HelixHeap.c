@@ -48,6 +48,14 @@
 
 HelixHeap helixHeap;
 
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+static _Atomic(bool) helixDiagAtExitRegistered = false;
+static _Atomic(bool) helixGlobalHeapExitReady = false;
+#if !defined(_WIN32)
+static _Atomic(pid_t) helixDiagOwnerPid = 0;
+#endif
+#endif
+
 static size_t getMemoryLimit(void) {
 #if defined(SCALANATIVE_GC_HELIX_NO_MMU)
     // Default bare-metal / Playdate-class physical SRAM ceiling (12 MiB) when
@@ -1773,6 +1781,24 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
 
     heap->initialized = true;
     HelixFootprint_OnHeapInit();
+    if (heap == &helixHeap) {
+        HelixFootprint_ResetExitPrintLatch();
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+#if !defined(_WIN32)
+        atomic_store_explicit(&helixDiagOwnerPid, getpid(),
+                              memory_order_release);
+#endif
+        if (!atomic_exchange_explicit(&helixDiagAtExitRegistered, true,
+                                      memory_order_acq_rel)) {
+            if (atexit(HelixHeap_FlushDiagnosticsOnExit) != 0) {
+                atomic_store_explicit(&helixDiagAtExitRegistered, false,
+                                      memory_order_release);
+            }
+        }
+        atomic_store_explicit(&helixGlobalHeapExitReady, true,
+                              memory_order_release);
+#endif
+    }
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (UNLIKELY(
             atomic_load_explicit(&heap->stressMode, memory_order_relaxed) ==
@@ -1784,6 +1810,47 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
                 "regions=%u/%u (lazy workers)",
                 minHeapSize / (1024 * 1024), maxHeapSize / (1024 * 1024),
                 regionSize / 1024, initRegions, maxRegions);
+}
+
+NOINLINE void HelixHeap_FlushDiagnosticsOnExit(void) {
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+#if !defined(_WIN32)
+    pid_t ownerPid =
+        atomic_load_explicit(&helixDiagOwnerPid, memory_order_acquire);
+    if (ownerPid > 0 && getpid() != ownerPid) {
+        return;
+    }
+#endif
+    bool needFootprint =
+        atomic_load_explicit(&helixGlobalHeapExitReady, memory_order_acquire) &&
+        HelixFootprint_HasPendingExitPrint();
+    bool needAlloc = HelixAllocProfile_HasPendingAutoDump();
+    bool needPerfetto = HelixTrace_HasPendingAutoDump();
+    if (!needFootprint && !needAlloc && !needPerfetto) {
+        return;
+    }
+    // Transition a Managed mutator entering `atexit()` (for example via
+    // `System.exit()` or an application shutdown hook calling `exit()` without
+    // returning from `main()` to `scalanative_GC_shutdown()`) into Unmanaged
+    // BEFORE acquiring diagnostic locks or performing file I/O so an active
+    // background GC cycle cannot block waiting for a safepoint. Never free
+    // diagnostic buffers here because daemon threads may still be alive during
+    // `atexit()`. Emit Memory Footprint BEFORE AllocProfile so dump staging
+    // buffers do not inflate `DIAGNOSTICS_PEAK`.
+    MutatorThread *self = currentMutatorThread;
+    if (self != NULL && !HelixMutatorThread_IsAtSafepoint(self)) {
+        HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
+    }
+    if (needFootprint) {
+        HelixFootprint_MaybePrintOnExit();
+    }
+    if (needAlloc) {
+        HelixAllocProfile_FlushAutoOnExit();
+    }
+    if (needPerfetto) {
+        HelixTrace_FlushAutoOnExit();
+    }
+#endif
 }
 
 void HelixHeap_Shutdown(HelixHeap *heap) {
@@ -1833,6 +1900,10 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     // thread joins so readers like `HelixMemoryControl_PretouchStep` cannot
     // race on `heap->initialized`).
     if (heap == &helixHeap) {
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+        atomic_store_explicit(&helixGlobalHeapExitReady, false,
+                              memory_order_release);
+#endif
         HelixFootprint_MaybePrintOnExit();
     }
     heap->initialized = false;
@@ -2725,6 +2796,10 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         // `HelixAllocProfile` table, `checkmarkInitRoots`, `stressUniqueTable`)
         // were abandoned above without freeing.
         HelixFootprint_AfterForkChild(liveRt, 0ULL);
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+        atomic_store_explicit(&helixGlobalHeapExitReady, false,
+                              memory_order_release);
+#endif
     }
     heap->reclaimingDeferredCount = 0U;
     heap->reclaimingTransientCount = 0U;

@@ -39,6 +39,7 @@ typedef enum HelixTraceConcPhase {
 HELIX_INTERNAL void HelixTrace_Init(void);
 HELIX_INTERNAL void HelixTrace_Shutdown(void);
 HELIX_INTERNAL void HelixTrace_FlushAutoOnExit(void);
+HELIX_INTERNAL bool HelixTrace_HasPendingAutoDump(void);
 HELIX_INTERNAL void HelixTrace_AfterForkChild(void);
 HELIX_INTERNAL bool HelixTrace_IsEnabled(void);
 HELIX_INTERNAL bool HelixTrace_IsRecording(void);
@@ -80,6 +81,7 @@ HELIX_INTERNAL bool HelixTrace_DumpPerfetto(const char *path);
 static inline void HelixTrace_Init(void) {}
 static inline void HelixTrace_Shutdown(void) {}
 static inline void HelixTrace_FlushAutoOnExit(void) {}
+static inline bool HelixTrace_HasPendingAutoDump(void) { return false; }
 static inline void HelixTrace_AfterForkChild(void) {}
 static inline bool HelixTrace_IsEnabled(void) { return false; }
 static inline bool HelixTrace_IsRecording(void) { return false; }

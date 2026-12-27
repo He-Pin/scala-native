@@ -258,6 +258,8 @@ static const HelixTestEntry kHelixTests[] = {
     {"embedded_caffeine",
      "test_haf_decay_mimd_stripe_contraction_and_pressure_bypass",
      test_haf_decay_mimd_stripe_contraction_and_pressure_bypass},
+    {"embedded_caffeine", "test_exit_diagnostics_atexit_flush_and_fork_safety",
+     test_exit_diagnostics_atexit_flush_and_fork_safety},
 };
 
 static void verifyInterTestCleanState(const char *testName, uintptr_t mainSp) {
