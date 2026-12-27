@@ -4,22 +4,50 @@ extern void scalanative_helix_on_stack_switch(void);
 extern void *scalanative_helix_swap_stack_roots(void *newHead);
 extern void scalanative_helix_scan_suspended_stack_roots(
     void *head, void (*scan)(void *ctx, void *low, void *high), void *ctx);
-#if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(__x86_64__) &&            \
-    !defined(_WIN32) && !defined(SCALANATIVE_HELIX_STACKFRAME)
 /* A parked stack ends in the frame of the runtime entry that switched away
- * from it. The return address of that frame, `managedRetSlot`, is the exact
- * start of the managed frames above it, so the collector can read their
- * references from the stack maps. In a coroutine those frames go up to the one
- * that scalanative_continuation_main called, whose return address is in
- * `managedEndSlot`. Everything that the walk does not cover is scanned word by
- * word. Slot tracking of SCALANATIVE_HELIX_STACKFRAME keeps its own record of
- * the parked slots and falls back to a word by word scan. */
+ * from it. The return address of that frame is the exact start of the managed
+ * frames above it, so the collector can read their references from the stack
+ * maps. In a coroutine those frames go up to the one that
+ * scalanative_continuation_main called. Everything that the walk does not
+ * cover is scanned word by word. Slot tracking of SCALANATIVE_HELIX_STACKFRAME
+ * keeps its own record of the parked slots and falls back to a word by word
+ * scan. */
+typedef struct ManagedFrames {
+    void *retSlot;  // of the runtime entry, NULL if unknown
+    void *callerSp; // stack pointer of the managed caller of that entry
+    void *end;      // top of the last managed frame of a coroutine
+} ManagedFrames;
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && !defined(_WIN32) &&               \
+    !defined(SCALANATIVE_HELIX_STACKFRAME)
+#if defined(__x86_64__)
 #define HELIX_ONESHOT_MANAGED_FRAMES 1
 // The part of SWITCH_FRAME below that lies above the saved stack pointer.
 #define SWITCH_SAVED_REGISTERS 24
+// Clang and GCC push the callee-saved registers of the ABI right below the
+// return address, at every optimization level. The area starts above that
+// address, which is a word of its own.
+#define ENTRY_SAVED_REGISTERS ((6 + 1) * sizeof(void *))
+#define ENTRY_RET_SLOT() ((char *)__builtin_dwarf_cfa() - sizeof(void *))
+#define ENTRY_CALLER_SP() __builtin_dwarf_cfa()
+#elif defined(__aarch64__) && !defined(__ARM_FEATURE_SVE) &&                   \
+    defined(__has_builtin)
+// As for HELIX_MANAGED_ENTRY in gc/helix/HelixMutator.h.
+#if __has_builtin(__builtin_sponentry)
+#define HELIX_ONESHOT_MANAGED_FRAMES 1
+// The switch saves the frame pointer and no register that holds a reference.
+#define SWITCH_SAVED_REGISTERS 0
+// At the top of its frame Clang saves x19 to x28 with the frame record.
+#define ENTRY_SAVED_REGISTERS (12 * sizeof(void *))
+#define ENTRY_RET_SLOT() ((char *)__builtin_frame_address(0) + sizeof(void *))
+#define ENTRY_CALLER_SP() __builtin_sponentry()
+#endif
+#endif
+#endif
+#if defined(HELIX_ONESHOT_MANAGED_FRAMES)
 extern void *scalanative_helix_scan_parked_frames(
-    void *retSlot, void *endSlot, void *top, void *bottom, uint32_t *pausedIn,
-    void (*scan)(void *ctx, void *low, void *high), void *ctx);
+    void *retSlot, void *callerSp, void *end, void *top, void *bottom,
+    uint32_t *pausedIn, void (*scan)(void *ctx, void *low, void *high),
+    void *ctx);
 #endif
 #if defined(SCALANATIVE_HELIX_STACKFRAME) && !defined(_WIN32) && \
     (defined(__x86_64__) || defined(__aarch64__))
@@ -212,9 +240,7 @@ typedef struct StackSlot {
     void *captured;
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
     void *helixStackRoots;
-    // See HELIX_ONESHOT_MANAGED_FRAMES, NULL if unknown.
-    void *managedRetSlot;
-    void *managedEndSlot;
+    ManagedFrames managed;
 #if defined(HELIX_ONESHOT_SF)
     void *sfs;
 #endif
@@ -246,8 +272,7 @@ typedef struct SuspendedStack {
     StackSlot *slot;
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
     void *helixStackRoots;
-    void *managedRetSlot;
-    void *managedEndSlot;
+    ManagedFrames managed;
     // The last young pause that scanned this stack since it was captured.
     uint32_t pausedIn;
 #if defined(HELIX_ONESHOT_SF)
@@ -273,8 +298,7 @@ struct Coroutine {
     void *sp;                // saved by the switch while parked
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
     void *helixStackRoots;
-    void *managedRetSlot;
-    void *managedEndSlot;
+    ManagedFrames managed;
 #if defined(HELIX_ONESHOT_SF)
     void *sfs;
     uint16_t sfsCsrAddrMask;
@@ -401,46 +425,44 @@ static void scanStack(GC_ScanRangeFn *scan, void *ctx, void *top, void *bottom,
 
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 static void scanParkedStack(GC_ScanRangeFn *scan, void *ctx, void *top,
-                            void *bottom, void *guardPage, void *retSlot,
-                            void *endSlot, uint32_t *pausedIn) {
+                            void *bottom, void *guardPage,
+                            const ManagedFrames *managed, uint32_t *pausedIn) {
 #if defined(HELIX_ONESHOT_MANAGED_FRAMES)
     // After a near overflow a frame can extend across the guard page, which the
     // exact walk does not avoid.
     const bool isClear =
         guardPage == NULL || guardPage < top || guardPage >= bottom;
-    void *end = isClear
-                    ? scalanative_helix_scan_parked_frames(
-                          retSlot, endSlot, top, bottom, pausedIn, scan, ctx)
-                    : NULL;
+    void *end = isClear ? scalanative_helix_scan_parked_frames(
+                              managed->retSlot, managed->callerSp, managed->end,
+                              top, bottom, pausedIn, scan, ctx)
+                        : NULL;
     if (end != NULL) {
         // Below the managed frames lies one runtime frame. It keeps no
         // reference across the switch, so of its words only the registers
         // that it and the switch saved for the managed callers matter; the
-        // rest is left over from calls that returned. Clang and GCC push the
-        // six callee-saved registers of the ABI right below the return
-        // address, at every optimization level.
-        char *saved = (char *)retSlot - 6 * sizeof(void *);
+        // rest is left over from calls that returned.
+        char *saved = (char *)managed->callerSp - ENTRY_SAVED_REGISTERS;
         char *switched = (char *)top + SWITCH_SAVED_REGISTERS;
         if (switched < saved) {
-            scan(ctx, top, switched);
-            scan(ctx, saved, retSlot);
+            if (switched != top)
+                scan(ctx, top, switched);
+            scan(ctx, saved, managed->callerSp);
         } else {
-            scan(ctx, top, retSlot);
+            scan(ctx, top, managed->callerSp);
         }
         // Above the managed frames of a coroutine lies only the frame of
         // scalanative_continuation_main, which holds no reference.
-        if (end != endSlot)
+        if (end != managed->end)
             scanStack(scan, ctx, end, bottom, guardPage);
         return;
     }
 #else
-    (void)retSlot, (void)endSlot, (void)pausedIn;
+    (void)managed, (void)pausedIn;
 #endif
     scanStack(scan, ctx, top, bottom, guardPage);
 }
 #else
-#define scanParkedStack(scan, ctx, top, bottom, guardPage, retSlot, endSlot,   \
-                        pausedIn)                                              \
+#define scanParkedStack(scan, ctx, top, bottom, guardPage, managed, pausedIn)  \
     scanStack(scan, ctx, top, bottom, guardPage)
 #endif
 
@@ -759,19 +781,17 @@ static void scanWaitingStacks(void *data, GC_ScanRangeFn *scan, void *ctx) {
                       slot->sfs, top, slot->bottom, slot->guardPage,
                       resolvePageSize(), scan, ctx))) {
                 scanParkedStack(scan, ctx, top, slot->bottom, slot->guardPage,
-                                slot->managedRetSlot, slot->managedEndSlot,
-                                NULL);
+                                &slot->managed, NULL);
             }
 #elif defined(PRECISE_STACK_ONESHOT)
             if (!ps_oneshot_scan(ps_oneshot_get_by_slot_stw(slot),
                                  slot->guardPage, scan, ctx)) {
                 scanParkedStack(scan, ctx, top, slot->bottom, slot->guardPage,
-                                slot->managedRetSlot, slot->managedEndSlot,
-                                NULL);
+                                &slot->managed, NULL);
             }
 #else
             scanParkedStack(scan, ctx, top, slot->bottom, slot->guardPage,
-                            slot->managedRetSlot, slot->managedEndSlot, NULL);
+                            &slot->managed, NULL);
 #endif
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
             scalanative_helix_scan_suspended_stack_roots(slot->helixStackRoots,
@@ -796,19 +816,17 @@ static void scanCapturedStacks(void **fields, GC_ScanRangeFn *scan, void *ctx) {
                   it->sfs, it->top, it->bottom, it->guardPage,
                   resolvePageSize(), scan, ctx))) {
             scanParkedStack(scan, ctx, it->top, it->bottom, it->guardPage,
-                            it->managedRetSlot, it->managedEndSlot,
-                            &it->pausedIn);
+                            &it->managed, &it->pausedIn);
         }
 #elif defined(PRECISE_STACK_ONESHOT)
         if (!ps_oneshot_scan(ps_oneshot_get_by_coro(it, true, true),
                              it->guardPage, scan, ctx)) {
             scanParkedStack(scan, ctx, it->top, it->bottom, it->guardPage,
-                            it->managedRetSlot, it->managedEndSlot,
-                            &it->pausedIn);
+                            &it->managed, &it->pausedIn);
         }
 #else
         scanParkedStack(scan, ctx, it->top, it->bottom, it->guardPage,
-                        it->managedRetSlot, it->managedEndSlot, &it->pausedIn);
+                        &it->managed, &it->pausedIn);
 #endif
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
         scalanative_helix_scan_suspended_stack_roots(it->helixStackRoots, scan,
@@ -833,19 +851,17 @@ static void scanAnchoredStacks(void **fields, GC_ScanRangeFn *scan, void *ctx) {
                   it->sfs, it->top, it->bottom, it->guardPage,
                   resolvePageSize(), scan, ctx))) {
             scanParkedStack(scan, ctx, it->top, it->bottom, it->guardPage,
-                            it->managedRetSlot, it->managedEndSlot,
-                            &it->pausedIn);
+                            &it->managed, &it->pausedIn);
         }
 #elif defined(PRECISE_STACK_ONESHOT)
         if (!ps_oneshot_scan(ps_oneshot_get_by_coro(it, true, true),
                              it->guardPage, scan, ctx)) {
             scanParkedStack(scan, ctx, it->top, it->bottom, it->guardPage,
-                            it->managedRetSlot, it->managedEndSlot,
-                            &it->pausedIn);
+                            &it->managed, &it->pausedIn);
         }
 #else
         scanParkedStack(scan, ctx, it->top, it->bottom, it->guardPage,
-                        it->managedRetSlot, it->managedEndSlot, &it->pausedIn);
+                        &it->managed, &it->pausedIn);
 #endif
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
         scalanative_helix_scan_suspended_stack_roots(it->helixStackRoots, scan,
@@ -1692,8 +1708,7 @@ static void addRoots(Coroutine *coroutine) {
     slot->guardPage = guardPage;
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
     slot->helixStackRoots = coroutine->helixStackRoots;
-    slot->managedRetSlot = coroutine->managedRetSlot;
-    slot->managedEndSlot = coroutine->managedEndSlot;
+    slot->managed = coroutine->managed;
 #if defined(HELIX_ONESHOT_SF)
     void *parkedSfs = NULL;
     coroutine->sfsCsrAddrMask = 0U;
@@ -1743,8 +1758,7 @@ static void clearWaitingSlot(Coroutine *coroutine) {
                           memory_order_relaxed);
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
     coroutine->slot->helixStackRoots = NULL;
-    coroutine->slot->managedRetSlot = NULL;
-    coroutine->slot->managedEndSlot = NULL;
+    coroutine->slot->managed = (ManagedFrames){0};
 #if defined(HELIX_ONESHOT_SF)
     coroutine->slot->sfs = NULL;
 #endif
@@ -1809,8 +1823,9 @@ switchTo(ThreadState *thread, Coroutine *self, Coroutine *target) {
     target->from = self;
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 #if defined(HELIX_ONESHOT_MANAGED_FRAMES)
-    // Inlined into the entry, so this is the slot of its return address.
-    self->managedRetSlot = (char *)__builtin_dwarf_cfa() - sizeof(void *);
+    // Inlined into the entry, so these describe its frame.
+    self->managed.retSlot = ENTRY_RET_SLOT();
+    self->managed.callerSp = ENTRY_CALLER_SP();
 #endif
     scalanative_helix_on_stack_switch();
     self->helixStackRoots =
@@ -1877,10 +1892,16 @@ scalanative_continuation_main(Coroutine *self) {
     ContinuationBody *body = self->body;
     void *bodyArg = self->bodyArg;
 #if defined(HELIX_ONESHOT_MANAGED_FRAMES)
-    // Where the call of the body below puts its return address.
+    // The frame of the body ends at the stack pointer of its call below, on
+    // x86-64 under the return address.
     char *callSp;
+#if defined(__x86_64__)
     __asm__ volatile("movq %%rsp, %0" : "=r"(callSp));
-    self->managedEndSlot = callSp - sizeof(void *);
+    callSp -= sizeof(void *);
+#else
+    __asm__ volatile("mov %0, sp" : "=r"(callSp));
+#endif
+    self->managed.end = callSp;
 #endif
     resumeCollections();
     // The body catches every Throwable, nothing unwinds past this frame.
@@ -2099,8 +2120,7 @@ void *scalanative_continuation_oneshot_captured(Continuation *continuation,
         it->captured.slot = top->slot;
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
         it->captured.helixStackRoots = it->helixStackRoots;
-        it->captured.managedRetSlot = it->managedRetSlot;
-        it->captured.managedEndSlot = it->managedEndSlot;
+        it->captured.managed = it->managed;
         it->captured.pausedIn = 0;
 #if defined(HELIX_ONESHOT_SF)
         it->captured.sfs = it->sfs;

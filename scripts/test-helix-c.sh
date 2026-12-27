@@ -531,6 +531,29 @@ if [[ "$STACKFRAME" -eq 1 ]]; then
 fi
 
 if [[ "$PRECISE_STACK" -eq 1 ]]; then
+  REGS_OUT="$TMPWORK/delimcc_parked_registers_test"
+  echo "Building delimcc_parked_registers_test ($LABEL) with $CC..."
+  "$CC" "${SAN_FLAGS[@]}" \
+    -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+    -DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_STATEPOINT \
+    -D__SCALANATIVE_DELIMCC_ONESHOT -DSCALANATIVE_MULTITHREADING_ENABLED \
+    "-I$ROOT/nativelib/src/main/resources/scala-native" \
+    "-I$ROOT/nativelib/src/main/resources/scala-native/gc" \
+    "$ROOT/nativelib/src/test/c/delimcc_parked_registers_test.c" \
+    "$ROOT/nativelib/src/main/resources/scala-native/delimcc/switch.S" \
+    -lpthread -o "$REGS_OUT"
+  if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
+    codesign --force --sign - "$REGS_OUT" >/dev/null 2>&1
+  fi
+  echo "Running delimcc_parked_registers_test ($LABEL)..."
+  if [[ ${#RUN_PREFIX[@]} -gt 0 ]]; then
+    "${RUN_PREFIX[@]}" "$REGS_OUT"
+  else
+    "$REGS_OUT"
+  fi
+fi
+
+if [[ "$PRECISE_STACK" -eq 1 ]]; then
   SHARED_STACKSLICE_SRCS=(
     "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/ReferenceMap.c"
     "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackFrameSlice.c"

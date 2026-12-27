@@ -1373,11 +1373,16 @@ NO_SANITIZE static uintptr_t helixResolveManagedAnchor(MutatorThread *thread,
 #endif
 
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
-// The coroutine switch notes where a parked stack's frames start on x86-64
-// only. Elsewhere these stacks are scanned word by word.
-#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED) && defined(__x86_64__)
+// The coroutine switch notes where a parked stack's frames start. Without that
+// these stacks are scanned word by word.
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
 #define HELIX_PARKED_FRAMES_SUPPORTED 1
+// Words at the top of a managed frame that can hold the registers it saved.
+#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
+#define HELIX_CALLEE_SAVED_REGISTERS 12U // x19 to x28 and the frame record
+#else
 #define HELIX_CALLEE_SAVED_REGISTERS 6U // rbx, rbp, r12 to r15
+#endif
 
 typedef enum {
     HELIX_PARKED_KEEP,    // its objects stay where they are
@@ -1480,16 +1485,17 @@ helixScanParkedSlot(void (*scan)(void *ctx, void *low, void *high), void *ctx,
 #endif
 
 // The managed frames of the parked stack [top, bottom) from the return address
-// in `retSlot` on. Returns the end of the frames whose references it reported,
-// or NULL when it reported nothing and the stack has to be scanned word by
-// word. A walk that ends in `endSlot` has seen every frame that can hold a
-// reference. Only for the young pause: the marker reads these stacks while
-// their owner may be resuming them. `*pausedIn` is the last young pause that
-// walked the stack since it was parked, 0 for none; NULL for a stack that waits
-// for a coroutine.
+// in `retSlot` on, whose lowest frame has its stack pointer at `callerSp`.
+// Returns the end of the frames whose references it reported, or NULL when it
+// reported nothing and the stack has to be scanned word by word. A walk that
+// stops at `last` has seen every frame that can hold a reference. Only for the
+// young pause: the marker reads these stacks while their owner may be resuming
+// them. `*pausedIn` is the last young pause that walked the stack since it was
+// parked, 0 for none; NULL for a stack that waits for a coroutine.
 NO_SANITIZE void *scalanative_helix_scan_parked_frames(
-    void *retSlot, void *endSlot, void *top, void *bottom, uint32_t *pausedIn,
-    void (*scan)(void *ctx, void *low, void *high), void *ctx) {
+    void *retSlot, void *callerSp, void *last, void *top, void *bottom,
+    uint32_t *pausedIn, void (*scan)(void *ctx, void *low, void *high),
+    void *ctx) {
 #if defined(HELIX_PARKED_FRAMES_SUPPORTED)
     if (retSlot == NULL || ctx == NULL ||
         atomic_load_explicit(&g_smInitState, memory_order_acquire) != 2 ||
@@ -1539,22 +1545,35 @@ NO_SANITIZE void *scalanative_helix_scan_parked_frames(
     list->parkedStacks++;
     const uintptr_t hi = (uintptr_t)bottom;
     uintptr_t slotAddr = (uintptr_t)retSlot;
+    uintptr_t sp = (uintptr_t)callerSp;
+#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
+    // The slot is in a frame record, next to the frame pointer of the caller.
+    uintptr_t fp = helixAnchorSlotInRange(slotAddr, (uintptr_t)top, hi)
+                       ? ((uintptr_t *)slotAddr)[-1]
+                       : 0;
+#else
     uintptr_t fp = 0;
+#endif
     uintptr_t end = 0;
     while (helixAnchorSlotInRange(slotAddr, (uintptr_t)top, hi)) {
         const HelixStackMapEntry *rec =
             helixAnchorRecordFor(*(uintptr_t *)slotAddr);
-        const uintptr_t sp = slotAddr + sizeof(void *);
         if (rec == NULL || rec->stackSize == 0 ||
-            (rec->stackSize % sizeof(void *)) != 0 ||
-            rec->stackSize > hi - sp) {
+            (rec->stackSize % sizeof(void *)) != 0 || sp <= slotAddr ||
+            sp > hi || rec->stackSize > hi - sp) {
             break;
         }
         const uintptr_t frameEnd = sp + (uintptr_t)rec->stackSize;
+#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
+        if (!helixFrameRecordInFrame(fp, sp, rec->stackSize)) {
+            break;
+        }
+#else
         const bool fpAtTop = (rec->reserved & HELIX_SM_ENTRY_FP_AT_TOP) != 0;
         if (fp == 0 && fpAtTop) {
             fp = frameEnd - sizeof(void *);
         }
+#endif
         const HelixStackMapLocation *locs =
             &g_rootsStackMap.locations[rec->locOffset];
         void **slots[64];
@@ -1589,6 +1608,11 @@ NO_SANITIZE void *scalanative_helix_scan_parked_frames(
                                 baseSlot, state);
         }
         end = frameEnd;
+#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
+        slotAddr = fp + sizeof(void *);
+        sp = frameEnd;
+        fp = *(uintptr_t *)fp;
+#else
         uintptr_t nextFp = 0;
         if (fpAtTop && fp != 0 && (fp & (sizeof(void *) - 1u)) == 0 &&
             fp + sizeof(void *) <= hi) {
@@ -1601,25 +1625,35 @@ NO_SANITIZE void *scalanative_helix_scan_parked_frames(
         }
         fp = nextFp;
         slotAddr = frameEnd;
+        sp = frameEnd + sizeof(void *);
+#endif
     }
-    if (end != 0 && end != (uintptr_t)endSlot) {
+    if (end != 0 && end != (uintptr_t)last) {
         // The rest of the stack holds frames of C code, which can keep a
         // reference in a callee-saved register. A managed frame that it called
         // back into has saved that register below its return address.
-        for (slotAddr = (uintptr_t)retSlot; slotAddr != end;) {
-            const uintptr_t sp = slotAddr + sizeof(void *);
-            slotAddr =
+        slotAddr = (uintptr_t)retSlot;
+        sp = (uintptr_t)callerSp;
+        for (uintptr_t frameEnd = 0; frameEnd != end;) {
+            frameEnd =
                 sp + (uintptr_t)helixAnchorRecordFor(*(uintptr_t *)slotAddr)
                          ->stackSize;
             const uintptr_t saved =
-                slotAddr - HELIX_CALLEE_SAVED_REGISTERS * sizeof(void *);
-            scan(ctx, (void *)(saved > sp ? saved : sp), (void *)slotAddr);
+                frameEnd - HELIX_CALLEE_SAVED_REGISTERS * sizeof(void *);
+            scan(ctx, (void *)(saved > sp ? saved : sp), (void *)frameEnd);
+#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
+            slotAddr = ((uintptr_t *)slotAddr)[-1] + sizeof(void *);
+            sp = frameEnd;
+#else
+            slotAddr = frameEnd;
+            sp = frameEnd + sizeof(void *);
+#endif
         }
     }
     return (void *)end;
 #else
-    (void)retSlot, (void)endSlot, (void)top, (void)bottom, (void)pausedIn,
-        (void)scan, (void)ctx;
+    (void)retSlot, (void)callerSp, (void)last, (void)top, (void)bottom,
+        (void)pausedIn, (void)scan, (void)ctx;
     return NULL;
 #endif
 }
