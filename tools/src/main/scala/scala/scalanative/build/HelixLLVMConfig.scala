@@ -70,9 +70,43 @@ private[build] object HelixLLVMConfig {
             "Use LTO.none or configure -fuse-ld=lld on Linux."
         )
       }
+      // Under LTO the plugin runs in the link. An archive is not linked here,
+      // and at this level the linker runs no plugin on ThinLTO modules.
+      if (lto != LTO.None &&
+          (buildsArchive(config) || linksWithoutOptimizing(config))) {
+        throw new BuildException(
+          s"GC_HELIX_POST_OPT_SP=1 with LTO=$lto needs a link that optimizes: " +
+            "it supports neither BuildTarget.libraryStatic nor linking " +
+            "options that turn optimization off, such as -O0 or " +
+            "-Wl,--lto-O0. Use LTO.none for those."
+        )
+      }
+      // The key of the linker's cache knows neither the plugin nor its tuning.
+      if (lto != LTO.None &&
+          config.linkingOptions.exists(o =>
+            o.contains("thinlto-cache-dir") || o.contains("plugin-opt=cache-dir")
+          )) {
+        throw new BuildException(
+          s"GC_HELIX_POST_OPT_SP=1 with LTO=$lto does not support a ThinLTO " +
+            "cache: it could bring back code of another version of the " +
+            "statepoint plugin. Remove the cache from the linking options."
+        )
+      }
       true
     }
   }
+
+  private def buildsArchive(config: Config): Boolean =
+    config.compilerConfig.buildTarget == BuildTarget.LibraryStatic
+
+  /** Every spelling that makes lld take level 0 for LTO. The -O0 of the linker
+   *  itself, as in -Wl,-O0, is another setting.
+   */
+  private def linksWithoutOptimizing(config: Config): Boolean =
+    config.linkingOptions.exists { option =>
+      option == "-O0" ||
+      Seq("lto-O0", "plugin-opt=O0", "plugin-opt,O0").exists(option.contains(_))
+    }
 
   def isHelixPostOptStatepointEnabled(implicit config: Config): Boolean =
     isHelixPostOptStatepointEnabled(config, sys.env.get)
@@ -455,6 +489,13 @@ private[build] object HelixLLVMConfig {
         // bugs on `.llvm_stackmaps`.
         Seq("-no-pie")
       } else Nil
+    // The stack maps of a library hold addresses that the loader fills in. GNU
+    // ld allows that in a read-only section, lld only on request.
+    val libraryFlags =
+      if (config.targetsLinux && usesLldLinker(config) && stackMapEnabled &&
+          config.compilerConfig.buildTarget == BuildTarget.LibraryDynamic)
+        Seq("-Wl,-z,notext")
+      else Nil
     val isLto = config.compilerConfig.lto != LTO.None
     val ltoPluginFlags =
       if (stackMapEnabled && isLto)
@@ -466,6 +507,6 @@ private[build] object HelixLLVMConfig {
       if (isLto && needsReservedCallFrames(config, env))
         Seq(s"-Wl,-mllvm,$noX86CallFrameOpt")
       else Nil
-    noPieFlags ++ ltoPluginFlags ++ ltoCodegenFlags
+    noPieFlags ++ libraryFlags ++ ltoPluginFlags ++ ltoCodegenFlags
   }
 }

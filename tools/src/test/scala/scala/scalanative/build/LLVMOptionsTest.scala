@@ -636,9 +636,59 @@ class LLVMOptionsTest {
           _.withBuildTarget(BuildTarget.LibraryDynamic)
         )
         assertEquals(
-          Seq(s"-Wl,--load-pass-plugin=$spAbs", ltoNoCallFrameOpt),
+          Seq(
+            "-Wl,-z,notext",
+            s"-Wl,--load-pass-plugin=$spAbs",
+            ltoNoCallFrameOpt
+          ),
           LLVM.platformLinkFlags(ltoLibCfg, spEnv)
         )
+
+        // No link here, or none that runs the plugin.
+        def withLinking(options: String*) =
+          ltoAppCfg.withCompilerConfig(
+            _.withLinkingOptions("-fuse-ld=lld" +: options)
+          )
+        def rejected(cfg: Config, reason: String): Unit =
+          assertTrue(
+            expectBuildException(
+              HelixLLVMConfig.isHelixPostOptStatepointEnabled(cfg, spEnv)
+            ).getMessage.contains(reason)
+          )
+        val archive = ltoAppCfg.withCompilerConfig(
+          _.withBuildTarget(BuildTarget.LibraryStatic)
+        )
+        rejected(archive, "needs a link that optimizes")
+        Seq("-Wl,--lto-O0", "-O0", "-Wl,-plugin-opt=O0", "-Wl,-plugin-opt,O0")
+          .foreach { option =>
+            rejected(withLinking(option), "needs a link that optimizes")
+          }
+        rejected(
+          withLinking("-Wl,--thinlto-cache-dir=/tmp/cache"),
+          "does not support a ThinLTO cache"
+        )
+        Seq("-Wl,-O0", "-Wl,--lto-O3").foreach { option =>
+          assertTrue(
+            HelixLLVMConfig.isHelixPostOptStatepointEnabled(
+              withLinking(option),
+              spEnv
+            )
+          )
+        }
+
+        // The C runtime stays out of LTO, whatever the options of the user.
+        val analysis: ReachabilityAnalysis.Result = null
+        val userLto = ltoAppCfg.withCompilerConfig(
+          _.withMultithreading(false).withCompileOptions(Seq("-flto=thin"))
+        )
+        def ltoFlagOf(file: String, env: String => Option[String]) =
+          LLVM
+            .compileFlags(file, Seq("-flto"), env)(userLto, analysis)
+            .filter(flag => flag.startsWith("-flto") || flag == "-fno-lto")
+            .last
+        assertEquals("-fno-lto", ltoFlagOf("/src/HelixGC.c", spEnv))
+        assertEquals("-flto", ltoFlagOf("/src/app.ll", spEnv))
+        assertEquals("-flto", ltoFlagOf("/src/HelixGC.c", envOf()))
       }
 
       val missingEnv = envOf(

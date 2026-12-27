@@ -7,7 +7,7 @@ import scala.annotation.tailrec
 
 import scala.collection.mutable
 
-import scala.scalanative.build.{BuildTarget, LTO, Sanitizer}
+import scala.scalanative.build.{BuildTarget, Sanitizer}
 import scala.scalanative.codegen.llvm.compat.os.OsCompat
 import scala.scalanative.codegen.{
   ClassReference, GlobalSections, Lower, Metadata => CodeGenMetadata
@@ -1701,9 +1701,11 @@ private[codegen] abstract class AbstractCodeGen(
       // `memory(inaccessiblemem: read)`: the call must not cross a safepoint,
       // which writes that memory, but leaves the heap alone. Without it LLVM
       // reads every field and flag again after each compressed reference.
-      // Not under LTO: once LLVM owns the helper it compares the attribute
-      // with the body, which reads the heap base, and is left with none.
-      if (!meta.config.emitTextualIR && meta.config.lto == LTO.none) {
+      // The body reads the heap base, which only the C runtime writes, before
+      // managed code runs. LLVM would still hold that against the attribute if
+      // it owned the helper: it is `linkonce_odr`, and the plugin keeps it so
+      // in the link of an LTO build.
+      if (!meta.config.emitTextualIR) {
         add(ir.AttributeKind.ReadOnly)
         add(ir.AttributeKind.InaccessibleMemOnly)
       }

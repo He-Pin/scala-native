@@ -384,6 +384,14 @@ private:
            });
   }
 
+  // The low bit that tells the runtime a root is a pin, see HelixPins.h. The
+  // pinned address is not tracked when it was read as a plain pointer.
+  static bool isMark(const llvm::Instruction *I) {
+    using namespace llvm;
+    auto *Bit = dyn_cast<ConstantInt>(I->getOperand(1));
+    return I->getOpcode() == Instruction::Or && Bit && Bit->isOne();
+  }
+
   // `V` without the steps that stay in its object.
   llvm::Value *objectOf(llvm::Value *V) {
     using namespace llvm;
@@ -396,8 +404,13 @@ private:
         V = R->getDerivedPtr();
       } else if (isa<BinaryOperator>(I)) {
         const bool First = Tracked.count(I->getOperand(0));
-        if (First == bool(Tracked.count(I->getOperand(1)))) break;
-        V = I->getOperand(First ? 0 : 1);
+        if (First != bool(Tracked.count(I->getOperand(1)))) {
+          V = I->getOperand(First ? 0 : 1);
+        } else if (!First && isMark(I)) {
+          V = I->getOperand(0);
+        } else {
+          break;
+        }
       } else if (isa<CastInst>(I) || isa<GetElementPtrInst>(I) ||
                  isa<FreezeInst>(I)) {
         V = I->getOperand(0);

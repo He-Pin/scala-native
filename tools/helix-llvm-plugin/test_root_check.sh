@@ -117,6 +117,34 @@ define i64 @raw_pinned(ptr addrspace(1) %o) gc "statepoint-example" {
   ret i64 %v
 }
 
+; Read from memory as a plain pointer, which is what the pin holds: the one name
+; of the object is as good after the statepoint as the other.
+define i64 @plain_pinned(ptr %slot, ptr %other) gc "statepoint-example" {
+  %raw = load ptr, ptr %slot
+  %o = addrspacecast ptr %raw to ptr addrspace(1)
+  %b = load ptr, ptr %other
+  %i = ptrtoint ptr %raw to i64
+  %m = or i64 %i, 1
+  %pin = inttoptr i64 %m to ptr addrspace(1)
+  %t = call token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 0, i32 0, ptr elementtype(void ()) @stop, i32 0, i32 0, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) %pin) ]
+  %p = call ptr addrspace(1) @llvm.experimental.gc.relocate.p1(token %t, i32 0, i32 0) "helix-pin-relocation"
+  %v = load i64, ptr addrspace(1) %o
+  ret i64 %v
+}
+
+define i64 @plain_other_pinned(ptr %slot, ptr %other) gc "statepoint-example" {
+  %raw = load ptr, ptr %slot
+  %o = addrspacecast ptr %raw to ptr addrspace(1)
+  %b = load ptr, ptr %other
+  %i = ptrtoint ptr %b to i64
+  %m = or i64 %i, 1
+  %pin = inttoptr i64 %m to ptr addrspace(1)
+  %t = call token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 0, i32 0, ptr elementtype(void ()) @stop, i32 0, i32 0, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) %pin) ]
+  %p = call ptr addrspace(1) @llvm.experimental.gc.relocate.p1(token %t, i32 0, i32 0) "helix-pin-relocation"
+  %v = load i64, ptr addrspace(1) %o
+  ret i64 %v
+}
+
 ; An address as an integer: to compare it is no read, to load from it is one.
 define i64 @int_left(ptr addrspace(1) %o) gc "statepoint-example" {
   %i = ptrtoint ptr addrspace(1) %o to i64
@@ -292,6 +320,8 @@ expect_kinds by_hand ref_left ref
 expect_kinds by_hand ref_left_in_loop ref
 expect_kinds by_hand raw_left raw
 expect_kinds by_hand raw_pinned ""
+expect_kinds by_hand plain_pinned ""
+expect_kinds by_hand plain_other_pinned ref
 expect_kinds by_hand int_left raw
 expect_kinds by_hand int_compared ""
 expect_kinds by_hand decode_left i32

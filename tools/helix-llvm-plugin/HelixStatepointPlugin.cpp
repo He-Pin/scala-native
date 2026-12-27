@@ -56,6 +56,8 @@
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/LCSSA.h"
+#include "llvm/Transforms/Utils/LoopSimplify.h"
 #include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include "llvm/Transforms/Utils/SSAUpdater.h"
 
@@ -254,6 +256,7 @@ struct HelixStatepointStats {
   unsigned LateEncodesRepaired = 0;
   unsigned LateRoundTripsFolded = 0;
   unsigned LateHelpersInlined = 0;
+  unsigned LateHelperCallsLeft = 0;
   unsigned LateCseFunctions = 0;
   unsigned PollsInlined = 0;
   unsigned AllocsInlined = 0;
@@ -1841,7 +1844,15 @@ static void lowerLateCompressedRefs(Module &M, HelixStatepointStats &Stats,
 
   SmallPtrSet<Function *, 32> InlinedSet;
   for (Function *H : Helpers) {
-    if (H->isDeclaration()) continue;
+    if (H->isDeclaration()) {
+      // Stays a call into the module that defines the helper, see
+      // `HelixLinkedHelpersPass`. It never reaches a safepoint.
+      for (User *U : H->users()) {
+        auto *CB = dyn_cast<CallBase>(U);
+        if (CB && CB->getCalledFunction() == H) Stats.LateHelperCallsLeft++;
+      }
+      continue;
+    }
     SmallVector<CallBase *, 32> Calls;
     for (User *U : H->users()) {
       if (auto *CB = dyn_cast<CallBase>(U)) {
@@ -3392,6 +3403,48 @@ static unsigned inlinePolls(Module &M) {
   return Polls.size();
 }
 
+// Link-time optimization
+// =============================================================================
+//
+// The statepoint pass runs in the link-time half of such a build. There the
+// optimizer sees through the late compressed-reference helpers, which are
+// opaque in a build without it.
+//
+// They are `linkonce_odr` in every module that calls them. ThinLTO keeps one
+// copy and turns the others into imported (`available_externally`) bodies,
+// which the pipeline drops before the statepoint pass could inline them. A
+// full link makes the merged copy `internal`, and then infers attributes for
+// it and may rewrite its signature or its calling convention, while the
+// backend relies on it being opaque. This pass gives every copy the linkage
+// back it was written with, before the first pass that looks at it: the body
+// stays, nothing is inferred from it, and once all its calls are inlined it
+// goes away.
+//
+// A function that ThinLTO imports may call a helper of a shape its new module
+// never used. Such a helper has no body there and stays a call to the copy
+// the link kept, which is the same code out of line.
+//
+// The C runtime is not part of the optimization: it finds the managed frame
+// below it by the address it was called from, so none of its functions may be
+// inlined into managed code. The poll therefore stays a declaration.
+
+struct HelixLinkedHelpersPass : public PassInfoMixin<HelixLinkedHelpersPass> {
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    bool Changed = false;
+    for (Function &F : M) {
+      if (!isLateHelper(&F) || F.isDeclaration() ||
+          !(F.hasAvailableExternallyLinkage() || F.hasInternalLinkage())) {
+        continue;
+      }
+      F.setLinkage(GlobalValue::LinkOnceODRLinkage);
+      F.setVisibility(GlobalValue::HiddenVisibility);
+      F.setDSOLocal(true);
+      Changed = true;
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  }
+};
+
 static bool lateStepEnabled(const char *Name) {
   const char *Env = std::getenv(Name);
   return !(Env && (std::strcmp(Env, "0") == 0 ||
@@ -3547,6 +3600,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " late_encodes_repaired=" << Stats.LateEncodesRepaired
              << " late_round_trips_folded=" << Stats.LateRoundTripsFolded
              << " late_helpers_inlined=" << Stats.LateHelpersInlined
+             << " late_helper_calls_left=" << Stats.LateHelperCallsLeft
              << " late_cse_fns=" << Stats.LateCseFunctions
              << " encodes_forwarded=" << Folded.Encodes
              << " null_tests_folded=" << Folded.Tests
@@ -3580,6 +3634,24 @@ extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo
 llvmGetPassPluginInfo() {
   return {LLVM_PLUGIN_API_VERSION, "HelixStatepointPlugin", LLVM_VERSION_STRING,
           [](PassBuilder &PB) {
+            helix::atModuleStart(PB,
+                                 [](ModulePassManager &MPM, OptimizationLevel) {
+                                   MPM.addPass(HelixLinkedHelpersPass());
+                                 });
+            // The full LTO pipeline has no hook between its inliner and its
+            // vectorizer, so the loops are strip-mined before either. Its
+            // input has lost the loop shape that the poll pass works on.
+            PB.registerFullLinkTimeOptimizationEarlyEPCallback(
+                [](ModulePassManager &MPM, OptimizationLevel Level) {
+                  MPM.addPass(HelixLinkedHelpersPass());
+                  if (Level == OptimizationLevel::O0) return;
+                  FunctionPassManager FPM;
+                  FPM.addPass(LoopSimplifyPass());
+                  FPM.addPass(LCSSAPass());
+                  FPM.addPass(HelixLoopPollPass());
+                  MPM.addPass(
+                      createModuleToFunctionPassAdaptor(std::move(FPM)));
+                });
             PB.registerScalarOptimizerLateEPCallback(
                 [](FunctionPassManager &FPM, OptimizationLevel) {
                   FPM.addPass(HelixLoopPollPass());

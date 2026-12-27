@@ -191,12 +191,16 @@ private[scalanative] object LLVM {
       if (!isIR && !isCpp) HelixLLVMConfig.stackFrameIncludeFlags(config, env)
       else Nil
 
-    buildTargetCompileOpts ++ flto(Some(inpath)) ++ sanitizerCompileOpts ++
+    val ltoFlags = flto(Some(inpath), env)
+    // Where a file must stay out of LTO, an -flto of the user must not win.
+    val keepOutOfLto = ltoFlags.filter(_ == "-fno-lto")
+
+    buildTargetCompileOpts ++ ltoFlags ++ sanitizerCompileOpts ++
       target ++ platformFlags ++ debugFlags ++
       configFlags ++ Seq("-fvisibility=hidden", opt) ++
       framePointerFlags ++ sfOverrideIncludes ++
       // C and C++ options come after the general ones, so they win
-      config.compileOptions ++ langOptions ++ fileOptions
+      config.compileOptions ++ langOptions ++ fileOptions ++ keepOutOfLto
   }
 
   /** Links a collection of `.ll.o` files and the `.o` files from the
@@ -558,7 +562,10 @@ private[scalanative] object LLVM {
     } else Nil
 
   /** LTO flags for compiling `compiledFile`, or for linking if `None`. */
-  private def flto(compiledFile: Option[String] = None)(implicit
+  private def flto(
+      compiledFile: Option[String] = None,
+      env: String => Option[String] = sys.env.get
+  )(implicit
       config: Config,
       analysis: ReachabilityAnalysis.Result
   ): Seq[String] = {
@@ -571,6 +578,13 @@ private[scalanative] object LLVM {
       // reading the old carrier's state after a virtual thread migrates.
       case _
           if isNativeSource && config.compilerConfig.multithreadingSupport && usesContinuations =>
+        Seq("-fno-lto")
+      // Helix finds the precise roots of the managed frame below a runtime
+      // function by the address that function was called from. Inlined into
+      // managed code it would record the caller of that code instead.
+      case _
+          if isNativeSource &&
+            HelixLLVMConfig.isHelixPostOptStatepointEnabled(config, env) =>
         Seq("-fno-lto")
       case lto => Seq(s"-flto=${lto.name}")
     }

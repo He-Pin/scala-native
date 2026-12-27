@@ -53,16 +53,20 @@ package codegen
  *       so a single `ReferenceMap` entry cannot mix narrow slots with register
  *       roots or derived-pointer entries.
  *
- *  Because `REFMAP_FLAG_NARROW_SLOTS` is NOT yet emitted/enforced by the LLVM
- *  statepoint plugin or GC runtime, `narrowSlotsSupported` defaults to `false`
+ *  Precise-statepoint mode meets the first condition, with the late helpers
+ *  below. The second is an alternative design that nothing uses:
+ *  `REFMAP_FLAG_NARROW_SLOTS` is NOT emitted/enforced by the LLVM statepoint
+ *  plugin or GC runtime, so `narrowSlotsSupported` defaults to `false`
  *  (strictly fail-closed). Even when `GC_HELIX_ELIDE_PIN_REF_REG=1` is set in
  *  precise-statepoint mode, `shouldElidePinRefReg` returns `false` until a
- *  caller explicitly supplies `narrowSlotsSupported = true`.
+ *  caller explicitly supplies `narrowSlotsSupported = true`. That it is
+ *  `false` does not mean that compressed references are pinned or missed.
  *
  *  == Late compressed-reference helpers ==
- *  `useLateCompressedRefs` (`GC_HELIX_LATE_COMPRESSED_REFS`) removes the same
- *  pins without narrow slots. Each boundary that would be pinned becomes a
- *  call to a `noinline` helper defined in the same module
+ *  `useLateCompressedRefs` is how precise-statepoint mode covers compressed
+ *  references, in every such build unless `GC_HELIX_LATE_COMPRESSED_REFS=0`.
+ *  It removes the same pins without narrow slots. Each boundary that would be
+ *  pinned becomes a call to a `noinline` helper defined in the same module
  *  (`"helix-late-decode"` / `"helix-late-encode"`), which the optimizer cannot
  *  split into a 32-bit half and a 64-bit half. Before it rewrites statepoints,
  *  `HelixStatepointPlugin` moves every helper call that ended up on the wrong
@@ -128,32 +132,22 @@ private[scalanative] object HelixStatepointGate {
    *  pinned are emitted as calls to late helpers instead (see above).
    *
    *  Requires Helix barriers and precise-statepoint mode, since the helpers
-   *  only exist for `HelixStatepointPlugin` to lower. There it is on by default
-   *  in builds without link-time optimization. ThinLTO drops the bodies of
-   *  helpers it imported before the plugin runs, which leaves calls behind, so
-   *  such builds keep the pins by default.
-   *  `GC_HELIX_LATE_COMPRESSED_REFS=0` (or `false`) keeps every pin;
-   *  `GC_HELIX_LATE_COMPRESSED_REFS=1` (or `true`) emits helpers in any build.
+   *  only exist for `HelixStatepointPlugin` to lower. There it is on, with and
+   *  without link-time optimization, unless `GC_HELIX_LATE_COMPRESSED_REFS=0`
+   *  (or `false`), which keeps every pin.
    */
   def useLateCompressedRefs(
       useHelixGCBarriers: Boolean,
-      linkTimeOptimized: Boolean,
       env: String => Option[String]
   ): Boolean =
     isPreciseStatepointMode(useHelixGCBarriers, env) &&
-      (env("GC_HELIX_LATE_COMPRESSED_REFS").map(_.trim.toLowerCase) match {
-        case Some("0") | Some("false") => false
-        case Some("1") | Some("true")  => true
-        case _                         => !linkTimeOptimized
-      })
+      !env("GC_HELIX_LATE_COMPRESSED_REFS")
+        .map(_.trim.toLowerCase)
+        .exists(v => v == "0" || v == "false")
 
   def useLateCompressedRefs(meta: Metadata): Boolean =
     meta.usesCompressedRefs &&
-      useLateCompressedRefs(
-        meta.platform.useHelixGCBarriers,
-        linkTimeOptimized = meta.config.lto != build.LTO.None,
-        sys.env.get
-      )
+      useLateCompressedRefs(meta.platform.useHelixGCBarriers, sys.env.get)
 
   /** Returns `true` iff a lambda that captures references may be allocated in
    *  the frame of the method creating it.

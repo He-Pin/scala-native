@@ -233,43 +233,35 @@ class HelixCompilerOptsTest {
   @Test def lateCompressedRefsGateNeedsPreciseStatepoints(): Unit = {
     val sp = "GC_HELIX_POST_OPT_SP" -> "1"
     val late = "GC_HELIX_LATE_COMPRESSED_REFS"
-    def lateRefs(helix: Boolean, lto: Boolean, env: (String, String)*): Boolean =
-      HelixStatepointGate.useLateCompressedRefs(
-        helix,
-        linkTimeOptimized = lto,
-        envOf(env: _*)
-      )
+    def lateRefs(helix: Boolean, env: (String, String)*): Boolean =
+      HelixStatepointGate.useLateCompressedRefs(helix, envOf(env: _*))
     assertTrue(
       "Late helpers must be on by default in precise-statepoint mode",
-      lateRefs(helix = true, lto = false, sp)
-    )
-    assertFalse(
-      "Builds with link-time optimization must keep the pins by default",
-      lateRefs(helix = true, lto = true, sp)
+      lateRefs(helix = true, sp)
     )
     Seq("0", "false").foreach { off =>
       assertFalse(
         "A falsy flag must keep every pin",
-        lateRefs(helix = true, lto = false, sp, late -> off)
+        lateRefs(helix = true, sp, late -> off)
       )
     }
     Seq("1", "true").foreach { on =>
       assertTrue(
-        "A truthy flag must enable late helpers in any build",
-        lateRefs(helix = true, lto = true, sp, late -> on)
+        "A truthy flag must keep late helpers on",
+        lateRefs(helix = true, sp, late -> on)
       )
     }
     assertFalse(
       "Without the statepoint plugin nothing lowers the helpers",
-      lateRefs(helix = true, lto = false)
+      lateRefs(helix = true)
     )
     assertFalse(
       "Without the statepoint plugin nothing lowers the helpers, so the flag alone MUST NOT enable them",
-      lateRefs(helix = true, lto = false, late -> "1")
+      lateRefs(helix = true, late -> "1")
     )
     assertFalse(
       "Non-Helix GCs must never emit late helpers",
-      lateRefs(helix = false, lto = false, sp, late -> "1")
+      lateRefs(helix = false, sp, late -> "1")
     )
     assertFalse(
       "Late helpers are independent from pin elision, which stays blocked by narrowSlotsSupported = false",
