@@ -38,12 +38,14 @@ private[scalanative] object HelixBarriers {
   // Compact 1-branch LVB/SATB gates keep IR small enough to inline across
   // large optimized interpreter/match loops up to 32k NIR instructions.
   final val HelixInlineBarrierMaxInsts = 32768
-  // Within normal/hot methods up to this lowered NIR instruction count, LVB's
-  // cold `isEvac != 0` block pre-filters `(ptr - heapBase) <_u heapSize` and
-  // `csetTable[rIdx] != 0` inline before calling `scalanative_GC_helix_load_barrier`,
-  // keeping the `isEvac == 0` hot path at zero added instructions while avoiding
-  // ~90-98% of out-of-line C barrier calls during concurrent evacuation.
-  final val HelixInlineCsetFilterMaxInsts = 2048
+  // Threshold for inlining the cold `isEvac != 0` `(ptr - heapBase) <_u
+  // heapSize` + `csetTable[rIdx] != 0` pre-filter directly at each LVB site.
+  // Disabled by default (0): wide method-level inlining inflates `.text` and
+  // L1 I-Cache pressure on large services, whereas routing through the shared
+  // cold C barrier (`preserve_most` on POSIX aarch64, standard C ABI
+  // elsewhere) keeps code compact while preserving `lazySlotPtr` GEP sinking
+  // into the cold block. Revisit only with PGO or hot-loop-targeted heuristics.
+  final val HelixInlineCsetFilterMaxInsts = 0
 
   def externName(g: nir.Global): Option[String] = g match {
     case nir.Global.Member(_, sig) =>

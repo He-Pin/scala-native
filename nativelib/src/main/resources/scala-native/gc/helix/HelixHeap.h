@@ -281,6 +281,15 @@ _Static_assert(HELIX_QUARANTINE_MAX_CAP <= 32U,
 _Static_assert((HELIX_STRESS_UNIQUE_CAP & (HELIX_STRESS_UNIQUE_CAP - 1U)) == 0U,
                "HELIX_STRESS_UNIQUE_CAP must be a power of two");
 
+// Immix-style 512B-aligned zeroed free gap inside a swept pinned Young region
+// (populated only during Full STW under pin-fragmented low-free conditions;
+// cleared at every GC cycle start and fork; protected by `regionLock`).
+struct HelixRecycledGap {
+    uint32_t regionId;
+    uintptr_t cursor;
+    uintptr_t end;
+};
+
 typedef struct HelixHeap {
     // -------------------------------------------------------------------------
     // Startup-immutable geometry & fast-path barrier/lookup tables
@@ -467,15 +476,9 @@ typedef struct HelixHeap {
     // frames with zero card scanning and zero deref marking).
     HelixMediumSuperPool activeMediumPool;
     HelixMediumSuperPool activeMediumLeafPool;
-    // Immix-style 512B-aligned zeroed free gaps inside swept pinned Young
-    // regions (populated only during Full STW under pin-fragmented low-free
-    // conditions; cleared at every GC cycle start and fork; protected by
-    // regionLock with lock-free hint/bytes for zero fast-path overhead).
-    struct HelixRecycledGap {
-        uint32_t regionId;
-        uintptr_t cursor;
-        uintptr_t end;
-    } * recycledGaps;
+    // Free gaps inside swept pinned Young regions (protected by `regionLock`
+    // with lock-free hint/bytes for zero fast-path overhead).
+    struct HelixRecycledGap *recycledGaps;
     uint32_t recycledGapCount;
     uint32_t recycledGapCapacity;
     _Atomic(uint32_t) recycledGapHint;
@@ -617,7 +620,8 @@ typedef struct HelixHeap {
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t directOldAllocBytes;
     atomic_uint_fast64_t lastDirectOldSampleNs;
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t youngAllocatedRegions;
-    uint64_t lastYoungAllocatedRegions;
+    atomic_uint_fast64_t lastYoungAllocatedRegions;
+    _Atomic(uint32_t) lastYoungPostRegions;
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t promotionRateBps;
     atomic_uint_fast64_t estimatedOldGcNs;
     uint64_t lastYoungGcTimeNs;

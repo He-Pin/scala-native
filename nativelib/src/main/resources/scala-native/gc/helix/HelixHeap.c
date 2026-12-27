@@ -300,7 +300,7 @@ void HelixSpanRingPool_Destroy(HelixSpanRingPool *pool) {
 // `HelixHeap_Init` before `heap->initialized = true`).
 static void *helixReserveBackingOrExit(HelixHeap *heap, size_t size,
                                        size_t alignment, const char *what,
-                                       bool thpEnabled, bool isHeapData) {
+                                       bool thpEnabled, HelixBackingKind kind) {
     const HelixBackingStore *store = heap->backingStore;
     if (store == NULL || store->reserve == NULL) {
         GC_LOG_ERROR("Helix GC: missing backing store while reserving %s",
@@ -315,8 +315,8 @@ static void *helixReserveBackingOrExit(HelixHeap *heap, size_t size,
     }
     void *rawHandle = NULL;
     size_t rawSize = 0U;
-    void *mem = store->reserve(store->ctx, size, alignment, isHeapData,
-                               thpEnabled, what, &rawHandle, &rawSize);
+    void *mem = store->reserve(store->ctx, size, alignment, kind, thpEnabled,
+                               what, &rawHandle, &rawSize);
     if (mem == NULL) {
         GC_LOG_ERROR(
             "Helix GC: failed to map %zu bytes (align=%zu) for %s (%s)", size,
@@ -341,7 +341,8 @@ static void *helixReserveBackingOrExit(HelixHeap *heap, size_t size,
 }
 
 static void *reserveMetadataOrExit(HelixHeap *heap, size_t size,
-                                   const char *what, bool allowThp) {
+                                   const char *what, bool allowThp,
+                                   HelixBackingKind kind) {
     const HelixBackingStore *store = heap->backingStore;
     size_t align = HELIX_CACHE_LINE_SIZE;
     bool useThp = false;
@@ -354,7 +355,7 @@ static void *reserveMetadataOrExit(HelixHeap *heap, size_t size,
 #endif
         useThp = allowThp && heap->thpEnabled;
     }
-    return helixReserveBackingOrExit(heap, size, align, what, useThp, false);
+    return helixReserveBackingOrExit(heap, size, align, what, useThp, kind);
 }
 
 #if defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
@@ -546,7 +547,8 @@ void HelixHeap_EnsureYoungMetadata(HelixHeap *heap) {
     if (!atomic_load_explicit(&heap->youngMetadataReady,
                               memory_order_relaxed)) {
         heap->cardSnapshot = (uint8_t *)reserveMetadataOrExit(
-            heap, heap->cardCount, "helix-card-snapshot", true);
+            heap, heap->cardCount, "helix-card-snapshot", true,
+            HELIX_BACKING_CORE_META);
         heap->youngWorkDeque = helixShouldAllocParallelDeques(heap)
                                    ? HelixChunkDequePool_Create()
                                    : NULL;
@@ -565,37 +567,43 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
     mutex_lock(&heap->metadataLock);
     if (!atomic_load_explicit(&heap->oldMetadataReady, memory_order_relaxed)) {
         size_t objBitmapBytes = HelixBitmap_RequiredBytes(heap->granuleCount);
-        void *liveBmMem = reserveMetadataOrExit(heap, objBitmapBytes,
-                                                "helix-live-bitmap", true);
+        void *liveBmMem =
+            reserveMetadataOrExit(heap, objBitmapBytes, "helix-live-bitmap",
+                                  true, HELIX_BACKING_CONC_META);
         HelixBitmap_Init(&heap->liveBitmap, liveBmMem, heap->granuleCount);
 
-        void *scannedBmMem = reserveMetadataOrExit(
-            heap, objBitmapBytes, "helix-scanned-bitmap", true);
+        void *scannedBmMem =
+            reserveMetadataOrExit(heap, objBitmapBytes, "helix-scanned-bitmap",
+                                  true, HELIX_BACKING_CONC_META);
         HelixBitmap_Init(&heap->scannedBitmap, scannedBmMem,
                          heap->granuleCount);
 
         heap->spanQueueState = (_Atomic(uint16_t) *)reserveMetadataOrExit(
             heap, heap->spanCount * sizeof(_Atomic(uint16_t)),
-            "helix-span-queue", true);
+            "helix-span-queue", true, HELIX_BACKING_CONC_META);
 
         heap->oldDeltaCards = (uint8_t *)reserveMetadataOrExit(
-            heap, heap->cardCount, "helix-old-delta-cards", true);
+            heap, heap->cardCount, "helix-old-delta-cards", true,
+            HELIX_BACKING_CONC_META);
         heap->oldGroupDeltaSnap = (uint8_t *)reserveMetadataOrExit(
-            heap, heap->cardCount, "helix-old-delta-snap", true);
+            heap, heap->cardCount, "helix-old-delta-snap", true,
+            HELIX_BACKING_CONC_META);
         heap->oldGroupDrainCards = (uint8_t *)reserveMetadataOrExit(
-            heap, heap->cardCount, "helix-old-drain-cards", true);
+            heap, heap->cardCount, "helix-old-drain-cards", true,
+            HELIX_BACKING_CONC_META);
         heap->oldGroupCardSnapshot = (uint8_t *)reserveMetadataOrExit(
-            heap, heap->cardCount, "helix-old-card-snapshot", true);
+            heap, heap->cardCount, "helix-old-card-snapshot", true,
+            HELIX_BACKING_CONC_META);
         _Static_assert(((size_t)1U << HELIX_MAX_REGION_SHIFT) <= UINT32_MAX,
                        "oldPhase4YoungLimitOff uint32_t must hold regionSize");
         heap->oldPhase4YoungLimitOff =
             (_Atomic(uint32_t) *)reserveMetadataOrExit(
                 heap, (size_t)heap->maxRegions * sizeof(_Atomic(uint32_t)),
-                "helix-old-p4-young-limit", false);
+                "helix-old-p4-young-limit", false, HELIX_BACKING_CONC_META);
 
         size_t crdtBytes = HelixCRDT_RequiredBytes(heap->cardCount);
-        void *crdtMem =
-            reserveMetadataOrExit(heap, crdtBytes, "helix-crdt", true);
+        void *crdtMem = reserveMetadataOrExit(heap, crdtBytes, "helix-crdt",
+                                              true, HELIX_BACKING_CONC_META);
         HelixCRDT_Init(&heap->crdt, crdtMem, heap->cardCount);
         if (helixShouldAllocParallelDeques(heap)) {
             heap->oldMarkDeque = HelixChunkDequePool_Create();
@@ -604,7 +612,8 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
         } else {
             heap->oldMarkDeque = NULL;
             heap->oldSpanRing = (HelixSpanRingPool *)reserveMetadataOrExit(
-                heap, sizeof(HelixSpanRingPool), "helix-old-span-ring", false);
+                heap, sizeof(HelixSpanRingPool), "helix-old-span-ring", false,
+                HELIX_BACKING_CONC_META);
 #if defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
             commitMetadataRange(heap, heap->oldSpanRing, 0U,
                                 sizeof(HelixSpanRingPool), "old span ring");
@@ -638,8 +647,8 @@ bool HelixHeap_EnsureGroupRSet(HelixHeap *heap, uint32_t groupIdx) {
     bool newlyMapped = false;
     if (heap->groupRSets[groupIdx].words == NULL) {
         size_t rsetBytes = HelixBitmap_RequiredBytes(heap->cardCount);
-        void *rsetMem =
-            reserveMetadataOrExit(heap, rsetBytes, "helix-group-rset", true);
+        void *rsetMem = reserveMetadataOrExit(
+            heap, rsetBytes, "helix-group-rset", true, HELIX_BACKING_CONC_META);
         HelixBitmap_Init(&heap->groupRSets[groupIdx], rsetMem, heap->cardCount);
 #if defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
         commitCardBitmapRegionRange(heap, &heap->groupRSets[groupIdx], 0U,
@@ -1377,7 +1386,8 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
             ? HELIX_THP_PAGE_SIZE
             : regionSize;
     heap->heapBase = (uintptr_t)helixReserveBackingOrExit(
-        heap, maxHeapSize, heapAlign, "helix-heap", heap->thpEnabled, true);
+        heap, maxHeapSize, heapAlign, "helix-heap", heap->thpEnabled,
+        HELIX_BACKING_HEAP);
     if (store->commit != NULL &&
         !store->commit(store->ctx, (void *)heap->heapBase, minHeapSize)) {
         GC_LOG_ERROR("Helix GC: failed to commit initial heap");
@@ -1393,17 +1403,20 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     // hugepages; dense hot-scanned tables (`cardTable`, `allocBitmap`, and
     // lazy Mark/CRDT/Card tables) opt into 2 MiB THP when >= 2 MiB.
     heap->regions = (HelixRegion *)reserveMetadataOrExit(
-        heap, (size_t)maxRegions * sizeof(HelixRegion), "helix-regions", false);
-    heap->csetTable =
-        (uint8_t *)reserveMetadataOrExit(heap, maxRegions, "helix-cset", false);
+        heap, (size_t)maxRegions * sizeof(HelixRegion), "helix-regions", false,
+        HELIX_BACKING_CORE_META);
+    heap->csetTable = (uint8_t *)reserveMetadataOrExit(
+        heap, maxRegions, "helix-cset", false, HELIX_BACKING_CORE_META);
     heap->cardTable = (uint8_t *)reserveMetadataOrExit(
-        heap, cardCount, "helix-card-table", true);
+        heap, cardCount, "helix-card-table", true, HELIX_BACKING_CORE_META);
 
     size_t objBitmapBytes = HelixBitmap_RequiredBytes(granuleCount);
     void *allocBmMem =
-        reserveMetadataOrExit(heap, objBitmapBytes, "helix-alloc-bitmap", true);
+        reserveMetadataOrExit(heap, objBitmapBytes, "helix-alloc-bitmap", true,
+                              HELIX_BACKING_CORE_META);
     void *pinBmMem =
-        reserveMetadataOrExit(heap, objBitmapBytes, "helix-pin-bitmap", false);
+        reserveMetadataOrExit(heap, objBitmapBytes, "helix-pin-bitmap", false,
+                              HELIX_BACKING_CORE_META);
     HelixBitmap_Init(&heap->allocBitmap, allocBmMem, granuleCount);
     HelixBitmap_Init(&heap->pinBitmap, pinBmMem, granuleCount);
 
@@ -1584,7 +1597,8 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->lastYoungGcTimeNs = initNowNs;
     atomic_init(&heap->oldTriggerMinRegions, 0);
     atomic_init(&heap->youngAllocatedRegions, 0);
-    heap->lastYoungAllocatedRegions = 0;
+    atomic_init(&heap->lastYoungAllocatedRegions, 0);
+    atomic_init(&heap->lastYoungPostRegions, 0U);
     atomic_init(&heap->youngSurvivalPermille, 800ULL);
     atomic_init(&heap->youngSurvivalPeakPermille, 800ULL);
     atomic_init(&heap->youngAllocRateBps, 0ULL);
@@ -2067,6 +2081,14 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastYoungEmptyRegions, 0U,
                           memory_order_relaxed);
+    atomic_store_explicit(&heap->lastYoungAllocatedRegions,
+                          atomic_load_explicit(&heap->youngAllocatedRegions,
+                                               memory_order_relaxed),
+                          memory_order_relaxed);
+    atomic_store_explicit(
+        &heap->lastYoungPostRegions,
+        atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed),
+        memory_order_relaxed);
     atomic_store_explicit(&heap->youngFallbackPromoted, false,
                           memory_order_relaxed);
     uint64_t forkNowNs = Time_current_nanos();
@@ -2651,10 +2673,11 @@ void HelixHeap_GetUsage(HelixHeap *heap, size_t *outTotal, size_t *outFree) {
     uint64_t freeRegions =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
     mutex_unlock(&heap->regionLock);
-    size_t freeBytes = (size_t)(freeRegions * (uint64_t)heap->regionSize);
-    if (freeBytes > totalBytes) {
-        freeBytes = totalBytes;
+    uint64_t freeBytes64 = freeRegions * (uint64_t)heap->regionSize;
+    if (freeBytes64 > (uint64_t)totalBytes) {
+        freeBytes64 = (uint64_t)totalBytes;
     }
+    size_t freeBytes = (size_t)freeBytes64;
     if (outTotal != NULL) {
         *outTotal = totalBytes;
     }
@@ -3714,6 +3737,7 @@ static NOINLINE void helixZeroHumongousSpanUnmanaged(HelixHeap *heap,
     if (selfT != NULL &&
         atomic_load_explicit(&selfT->state, memory_order_relaxed) ==
             GC_MutatorThreadState_Managed) {
+        HelixMutatorThread_PreFlushSatb(selfT);
         SpillCalleeSavedRegisters();
         RegistersCapture(selfT->registersBuffer);
         helixZeroHumongousSpanBoundary(selfT, heap, runStart, span, anyMuzzy);
@@ -4729,24 +4753,32 @@ void HelixHeap_WorkerReclaimRegions(HelixHeap *heap, int workerId) {
                                   0ULL);
 }
 
-static size_t helixReclaimMetaBytesPerRegion(const HelixHeap *heap,
+static size_t helixReclaimMetaBytesPerRegion(HelixHeap *heap,
                                              bool clearOldTables) {
     size_t bmBytesPerR =
         (heap->regionSize >> (HELIX_BITMAP_GRANULARITY_SHIFT + 3U));
     size_t cardBytesPerR = heap->regionSize >> HELIX_CARD_SHIFT;
     size_t auxCards = 1U; // cardTable
-    if (HelixHeap_HasYoungMetadata(heap) && heap->cardSnapshot != NULL)
+    if (HelixHeap_HasYoungMetadata(heap) &&
+        atomic_load_explicit((_Atomic(uint8_t *) *)&heap->cardSnapshot,
+                             memory_order_acquire) != NULL)
         auxCards++;
     size_t metaBytesPerR = bmBytesPerR + auxCards * cardBytesPerR;
     if (clearOldTables && HelixHeap_HasOldMetadata(heap)) {
         size_t oldAuxCards = 0U;
-        if (heap->oldGroupDrainCards != NULL)
+        if (atomic_load_explicit(
+                (_Atomic(uint8_t *) *)&heap->oldGroupDrainCards,
+                memory_order_acquire) != NULL)
             oldAuxCards++;
-        if (heap->oldGroupCardSnapshot != NULL)
+        if (atomic_load_explicit(
+                (_Atomic(uint8_t *) *)&heap->oldGroupCardSnapshot,
+                memory_order_acquire) != NULL)
             oldAuxCards++;
-        if (heap->oldDeltaCards != NULL)
+        if (atomic_load_explicit((_Atomic(uint8_t *) *)&heap->oldDeltaCards,
+                                 memory_order_acquire) != NULL)
             oldAuxCards++;
-        if (heap->oldGroupDeltaSnap != NULL)
+        if (atomic_load_explicit((_Atomic(uint8_t *) *)&heap->oldGroupDeltaSnap,
+                                 memory_order_acquire) != NULL)
             oldAuxCards++;
         metaBytesPerR += oldAuxCards * cardBytesPerR;
         if (heap->liveBitmap.words != NULL)
@@ -4874,12 +4906,19 @@ void HelixHeap_FreeHumongous(HelixHeap *heap, uint32_t startRegionId) {
 // =============================================================================
 // Exact Object Lookup via AllocBitmap (supports conservative interior pointers)
 // =============================================================================
-static inline size_t helixSafeAlignedObjectSize(const Object *obj,
+static inline size_t helixSafeAlignedObjectSize(const HelixHeap *heap,
+                                                const Object *obj,
                                                 uintptr_t h) {
     size_t sz;
     if (HelixObject_IsForwardedWord(h)) {
-        const Object *fwd = (const Object *)HelixObject_ResolveForwarded(
-            HelixObject_ForwardedAddr(h));
+        Object *first = HelixObject_ForwardedAddr(h);
+        if (UNLIKELY(!HelixHeap_ContainsPtr(heap, first))) {
+            return 0U;
+        }
+        const Object *fwd = (const Object *)HelixObject_ResolveForwarded(first);
+        if (UNLIKELY(!HelixHeap_ContainsPtr(heap, fwd))) {
+            return 0U;
+        }
         uintptr_t fh = HelixObject_LoadHeaderAcquire(fwd);
         if (UNLIKELY(fh == 0U || HelixObject_IsForwardedWord(fh))) {
             return 0U;
@@ -4944,7 +4983,7 @@ static void materializeYoungRegionBitmapLocked(HelixHeap *heap,
                 curWordIdx = wIdx;
                 curWordMask = bit;
             }
-            size_t step = helixSafeAlignedObjectSize(curObj, h);
+            size_t step = helixSafeAlignedObjectSize(heap, curObj, h);
             if (UNLIKELY(step == 0U)) {
                 break;
             }
@@ -4990,7 +5029,7 @@ bool HelixHeap_VerifyObjectStartInSlice(HelixHeap *heap, uint32_t regionId,
         if (UNLIKELY(HelixObject_IsForwardedWord(h))) {
             h = HelixObject_LoadHeaderAcquire(curObj);
         }
-        size_t step = helixSafeAlignedObjectSize(curObj, h);
+        size_t step = helixSafeAlignedObjectSize(heap, curObj, h);
         if (UNLIKELY(step == 0U)) {
             return false;
         }
@@ -5059,7 +5098,7 @@ bool HelixHeap_VerifyAndMaterializeObjectStartInSlice(HelixHeap *heap,
             curWordIdx = wIdx;
             curWordMask = bit;
         }
-        size_t step = helixSafeAlignedObjectSize(curObj, h);
+        size_t step = helixSafeAlignedObjectSize(heap, curObj, h);
         if (UNLIKELY(step == 0U)) {
             break;
         }
@@ -5184,7 +5223,7 @@ Object *HelixHeap_FindObjectContainingEx(HelixHeap *heap, uintptr_t addr,
             if (h == 0) {
                 return NULL;
             }
-            size_t sz = helixSafeAlignedObjectSize(curObj, h);
+            size_t sz = helixSafeAlignedObjectSize(heap, curObj, h);
             if (UNLIKELY(sz == 0U)) {
                 return NULL;
             }
@@ -5214,7 +5253,7 @@ Object *HelixHeap_FindObjectContainingEx(HelixHeap *heap, uintptr_t addr,
     if (UNLIKELY(h == 0)) {
         return NULL;
     }
-    size_t size = helixSafeAlignedObjectSize(obj, h);
+    size_t size = helixSafeAlignedObjectSize(heap, obj, h);
 
     return (addr < objAddr + size) ? obj : NULL;
 }

@@ -1,0 +1,1591 @@
+#!/usr/bin/env python3
+"""Clean-room JFR v2.0 (.jfr) offline exporter for Scala Native Helix GC.
+
+Converts Helix GC telemetry into a standard Flight Recorder v2.0 binary file
+(`FLR\\0`) readable by YourKit GUI / YourKit MCP Server, JDK Mission Control
+(JMC), IntelliJ IDEA Profiler, and the standard `jfr` CLI (`jfr summary`,
+`jfr print`, `jfr metadata`).
+
+Note: This is an offline GC/safepoint telemetry exporter (no CPU stack-trace
+sampling); standard `jdk.*` GC/safepoint events include `eventThread`
+(`java.lang.Thread`) and standard `jdk.types.VirtualSpace` heap summaries,
+while omitting `stackTrace`.
+
+Supported inputs (any combination, at least one required):
+  --stats-csv <path>      GC_STATS_FILE CSV (`event_type,phase,start_ns,ttsp_ns,work_ns,time_ns`)
+  --diag-log <path>       Stderr log containing `[HELIX_DIAG_STW]` micro-breakdowns
+  --ftrace <path>         Linux `GC_HELIX_FTRACE_PATH` capture (`B|`, `E|`, `I|`)
+  --signpost-xml <path>   macOS `xctrace export` XML for `os-signpost` table
+
+Zero external dependencies (Python 3 stdlib only). Apache-2.0 clean-room.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+
+# =============================================================================
+# JFR v2.0 Wire Primitives (Clean-Room LEB128 + Chunk / Metadata / ConstantPool)
+# =============================================================================
+
+JFR_MAGIC = b"FLR\x00"
+JFR_MAJOR = 2
+JFR_MINOR = 0
+JFR_FEATURE_COMPRESSED_INTS = 1
+
+JFR_STR_NULL = 0
+JFR_STR_EMPTY = 1
+JFR_STR_CONST_POOL = 2
+JFR_STR_UTF8 = 3
+
+# Built-in primitive & standard type IDs (start at 2 so 0=Metadata and
+# 1=Checkpoint stay strictly reserved per JFR v2.0 spec)
+TYPE_BYTE = 2
+TYPE_CHAR = 3
+TYPE_DOUBLE = 4
+TYPE_FLOAT = 5
+TYPE_INT = 6
+TYPE_LONG = 7
+TYPE_SHORT = 8
+TYPE_BOOLEAN = 9
+TYPE_STRING = 10
+
+# Annotation base & standard annotations
+TYPE_ANNOTATION_SUPER = 19
+ANNO_NAME = 20
+ANNO_LABEL = 21
+ANNO_DESCRIPTION = 22
+ANNO_CATEGORY = 23
+ANNO_TIMESTAMP = 24
+ANNO_TIMESPAN = 25
+ANNO_DATA_AMOUNT = 26
+ANNO_UNSIGNED = 27
+ANNO_CONTENT_TYPE = 28
+ANNO_RELATION = 29
+ANNO_MEMORY_ADDRESS = 30
+
+# Base event supertype & constant-pool / struct value types
+TYPE_EVENT_SUPER = 40
+TYPE_GC_NAME = 41
+TYPE_GC_CAUSE = 42
+TYPE_GC_WHEN = 43
+TYPE_VIRTUAL_SPACE = 44
+TYPE_THREAD = 45
+
+# Standard JFR event types (recognized by YourKit / JMC / IDEA)
+EVT_GARBAGE_COLLECTION = 100
+EVT_GC_PHASE_PAUSE = 101
+EVT_GC_PHASE_CONCURRENT = 102
+EVT_SAFEPOINT_BEGIN = 103
+EVT_GC_HEAP_SUMMARY = 104
+
+# Helix-specific forensic event types (rich sub-phase & straggler attribution)
+EVT_HELIX_SLOW_STW = 110
+EVT_HELIX_STRAGGLER = 111
+EVT_HELIX_STW_SUMMARY = 112
+
+
+def encode_uvarint(value: int) -> bytes:
+    """Encode an unsigned 64-bit integer using JFR v2.0 LEB128 (up to 9 bytes)."""
+    if value < 0:
+        value &= (1 << 64) - 1
+    out = bytearray()
+    for _ in range(8):
+        b = value & 0x7F
+        value >>= 7
+        if value == 0:
+            out.append(b)
+            return bytes(out)
+        out.append(b | 0x80)
+    out.append(value & 0xFF)
+    return bytes(out)
+
+
+def encode_u32_varint(value: int) -> bytes:
+    """Encode a 32-bit JFR TYPE_INT varint (clamped to [0, 0xFFFFFFFF], <= 5 bytes)."""
+    if value < 0:
+        value = 0
+    elif value > 0xFFFFFFFF:
+        value = 0xFFFFFFFF
+    return encode_uvarint(value)
+
+
+def encode_svarint(value: int) -> bytes:
+    """Encode a signed 64-bit integer in JFR compressed int form."""
+    if value < 0:
+        value &= (1 << 64) - 1
+    return encode_uvarint(value)
+
+
+def encode_string_utf8(s: Optional[str]) -> bytes:
+    if s is None:
+        return bytes([JFR_STR_NULL])
+    if s == "":
+        return bytes([JFR_STR_EMPTY])
+    raw = s.encode("utf-8")
+    return bytes([JFR_STR_UTF8]) + encode_uvarint(len(raw)) + raw
+
+
+def wrap_event_record(type_id: int, payload: bytes) -> bytes:
+    """Wrap a JFR event record with its self-inclusive varint size prefix."""
+    body = encode_uvarint(type_id) + payload
+    # Compute fixed-point size including the varint length prefix itself.
+    size_len = 1
+    while True:
+        total = len(body) + size_len
+        prefix = encode_uvarint(total)
+        if len(prefix) == size_len:
+            return prefix + body
+        size_len = len(prefix)
+
+
+class MetadataElement:
+    def __init__(
+        self,
+        name: str,
+        attrs: Optional[Dict[str, str]] = None,
+        children: Optional[List["MetadataElement"]] = None,
+    ) -> None:
+        self.name = name
+        self.attrs = attrs or {}
+        self.children = children or []
+
+    def add(self, child: "MetadataElement") -> "MetadataElement":
+        self.children.append(child)
+        return child
+
+
+def _collect_strings(elem: MetadataElement, table: List[str], index: Dict[str, int]) -> None:
+    def intern(s: str) -> int:
+        idx = index.get(s)
+        if idx is None:
+            idx = len(table)
+            table.append(s)
+            index[s] = idx
+        return idx
+
+    intern(elem.name)
+    for k, v in elem.attrs.items():
+        intern(k)
+        intern(v)
+    for ch in elem.children:
+        _collect_strings(ch, table, index)
+
+
+def _encode_element(elem: MetadataElement, index: Dict[str, int], out: bytearray) -> None:
+    out.extend(encode_uvarint(index[elem.name]))
+    out.extend(encode_uvarint(len(elem.attrs)))
+    for k, v in elem.attrs.items():
+        out.extend(encode_uvarint(index[k]))
+        out.extend(encode_uvarint(index[v]))
+    out.extend(encode_uvarint(len(elem.children)))
+    for ch in elem.children:
+        _encode_element(ch, index, out)
+
+
+def _cls(
+    type_id: int,
+    name: str,
+    super_type: Optional[str] = None,
+    simple_type: bool = False,
+    annotations: Optional[Sequence[Tuple[int, Optional[str]]]] = None,
+    fields: Optional[Sequence[Tuple[str, int, Sequence[Tuple[int, Optional[str]]], bool]]] = None,
+    array_fields: Optional[Sequence[Tuple[str, int]]] = None,
+) -> MetadataElement:
+    attrs: Dict[str, str] = {"id": str(type_id), "name": name}
+    if super_type is not None:
+        attrs["superType"] = super_type
+    if simple_type:
+        attrs["simpleType"] = "true"
+    el = MetadataElement("class", attrs)
+    for anno_id, val in annotations or ():
+        a_attrs: Dict[str, str] = {"class": str(anno_id)}
+        if val is not None:
+            if anno_id == ANNO_CATEGORY:
+                a_attrs["value-0"] = val
+            else:
+                a_attrs["value"] = val
+        el.add(MetadataElement("annotation", a_attrs))
+    for fname, ftype, fannos, is_cp in fields or ():
+        f_attrs: Dict[str, str] = {"name": fname, "class": str(ftype)}
+        if is_cp:
+            f_attrs["constantPool"] = "true"
+        fel = MetadataElement("field", f_attrs)
+        for anno_id, val in fannos:
+            a_attrs = {"class": str(anno_id)}
+            if val is not None:
+                if anno_id == ANNO_CATEGORY:
+                    a_attrs["value-0"] = val
+                else:
+                    a_attrs["value"] = val
+            fel.add(MetadataElement("annotation", a_attrs))
+        el.add(fel)
+    for fname, ftype in array_fields or ():
+        el.add(MetadataElement("field", {"name": fname, "class": str(ftype), "dimension": "1"}))
+    return el
+
+
+def build_metadata_event(start_ticks: int) -> bytes:
+    """Build JFR v2.0 Metadata event (type ID 0) describing all emitted events."""
+    root = MetadataElement("root")
+    meta = root.add(MetadataElement("metadata"))
+
+    # Primitives & String
+    for tid, tname in [
+        (TYPE_BYTE, "byte"),
+        (TYPE_CHAR, "char"),
+        (TYPE_DOUBLE, "double"),
+        (TYPE_FLOAT, "float"),
+        (TYPE_INT, "int"),
+        (TYPE_LONG, "long"),
+        (TYPE_SHORT, "short"),
+        (TYPE_BOOLEAN, "boolean"),
+        (TYPE_STRING, "java.lang.String"),
+    ]:
+        meta.add(_cls(tid, tname))
+
+    # Annotation base & classes (declare `java.lang.annotation.Annotation` and
+    # `value` fields so strict JFR parsers resolve supertypes & proxies cleanly)
+    meta.add(_cls(TYPE_ANNOTATION_SUPER, "java.lang.annotation.Annotation"))
+    meta.add(_cls(ANNO_CONTENT_TYPE, "jdk.jfr.ContentType", super_type="java.lang.annotation.Annotation"))
+    meta.add(_cls(ANNO_RELATION, "jdk.jfr.Relational", super_type="java.lang.annotation.Annotation"))
+    meta.add(_cls(ANNO_UNSIGNED, "jdk.jfr.Unsigned", super_type="java.lang.annotation.Annotation", annotations=[(ANNO_CONTENT_TYPE, None)]))
+    meta.add(_cls(ANNO_MEMORY_ADDRESS, "jdk.jfr.MemoryAddress", super_type="java.lang.annotation.Annotation", annotations=[(ANNO_CONTENT_TYPE, None)]))
+    for tid, tname in [
+        (ANNO_NAME, "jdk.jfr.Name"),
+        (ANNO_LABEL, "jdk.jfr.Label"),
+        (ANNO_DESCRIPTION, "jdk.jfr.Description"),
+    ]:
+        meta.add(_cls(tid, tname, super_type="java.lang.annotation.Annotation", fields=[("value", TYPE_STRING, [], False)]))
+    meta.add(_cls(ANNO_CATEGORY, "jdk.jfr.Category", super_type="java.lang.annotation.Annotation", array_fields=[("value", TYPE_STRING)]))
+    for tid, tname in [
+        (ANNO_TIMESTAMP, "jdk.jfr.Timestamp"),
+        (ANNO_TIMESPAN, "jdk.jfr.Timespan"),
+        (ANNO_DATA_AMOUNT, "jdk.jfr.DataAmount"),
+    ]:
+        meta.add(
+            _cls(
+                tid,
+                tname,
+                super_type="java.lang.annotation.Annotation",
+                annotations=[(ANNO_CONTENT_TYPE, None)],
+                fields=[("value", TYPE_STRING, [], False)],
+            )
+        )
+
+    # Base Event supertype
+    meta.add(_cls(TYPE_EVENT_SUPER, "jdk.jfr.Event"))
+
+    # Constant-pool enum/string types & VirtualSpace struct for standard GC events
+    for tid, tname in [
+        (TYPE_GC_NAME, "jdk.types.GCName"),
+        (TYPE_GC_CAUSE, "jdk.types.GCCause"),
+        (TYPE_GC_WHEN, "jdk.types.GCWhen"),
+    ]:
+        meta.add(
+            _cls(
+                tid,
+                tname,
+                simple_type=True,
+                fields=[("string", TYPE_STRING, [], False)],
+            )
+        )
+
+    meta.add(
+        _cls(
+            TYPE_VIRTUAL_SPACE,
+            "jdk.types.VirtualSpace",
+            fields=[
+                ("start", TYPE_LONG, [(ANNO_UNSIGNED, None), (ANNO_MEMORY_ADDRESS, None), (ANNO_LABEL, "Start Address")], False),
+                ("committedEnd", TYPE_LONG, [(ANNO_UNSIGNED, None), (ANNO_MEMORY_ADDRESS, None), (ANNO_LABEL, "Committed End Address")], False),
+                ("committedSize", TYPE_LONG, [(ANNO_UNSIGNED, None), (ANNO_DATA_AMOUNT, "BYTES"), (ANNO_LABEL, "Committed Size")], False),
+                ("reservedEnd", TYPE_LONG, [(ANNO_UNSIGNED, None), (ANNO_MEMORY_ADDRESS, None), (ANNO_LABEL, "Reserved End Address")], False),
+                ("reservedSize", TYPE_LONG, [(ANNO_UNSIGNED, None), (ANNO_DATA_AMOUNT, "BYTES"), (ANNO_LABEL, "Reserved Size")], False),
+            ],
+        )
+    )
+
+    meta.add(
+        _cls(
+            TYPE_THREAD,
+            "java.lang.Thread",
+            fields=[
+                ("osName", TYPE_STRING, [(ANNO_LABEL, "OS Thread Name")], False),
+                ("osThreadId", TYPE_LONG, [(ANNO_LABEL, "OS Thread Id")], False),
+                ("javaName", TYPE_STRING, [(ANNO_LABEL, "Java Thread Name")], False),
+                ("javaThreadId", TYPE_LONG, [(ANNO_LABEL, "Java Thread Id")], False),
+            ],
+        )
+    )
+
+    ts_field = ("startTime", TYPE_LONG, [(ANNO_TIMESTAMP, "TICKS")], False)
+    dur_field = ("duration", TYPE_LONG, [(ANNO_TIMESPAN, "TICKS")], False)
+    thread_field = ("eventThread", TYPE_THREAD, [(ANNO_LABEL, "Event Thread")], True)
+    gc_id_field = ("gcId", TYPE_INT, [(ANNO_UNSIGNED, None), (ANNO_LABEL, "GC Identifier")], False)
+
+    # 1. jdk.GarbageCollection
+    meta.add(
+        _cls(
+            EVT_GARBAGE_COLLECTION,
+            "jdk.GarbageCollection",
+            super_type="jdk.jfr.Event",
+            annotations=[
+                (ANNO_LABEL, "Garbage Collection"),
+                (ANNO_CATEGORY, "GC"),
+                (ANNO_DESCRIPTION, "Helix GC collection cycle"),
+            ],
+            fields=[
+                ts_field,
+                dur_field,
+                thread_field,
+                gc_id_field,
+                ("name", TYPE_GC_NAME, [(ANNO_LABEL, "Name")], True),
+                ("cause", TYPE_GC_CAUSE, [(ANNO_LABEL, "Cause")], True),
+                ("sumOfPauses", TYPE_LONG, [(ANNO_UNSIGNED, None), (ANNO_TIMESPAN, "TICKS"), (ANNO_LABEL, "Sum of Pauses")], False),
+                ("longestPause", TYPE_LONG, [(ANNO_UNSIGNED, None), (ANNO_TIMESPAN, "TICKS"), (ANNO_LABEL, "Longest Pause")], False),
+            ],
+        )
+    )
+
+    # 2. jdk.GCPhasePause
+    meta.add(
+        _cls(
+            EVT_GC_PHASE_PAUSE,
+            "jdk.GCPhasePause",
+            super_type="jdk.jfr.Event",
+            annotations=[
+                (ANNO_LABEL, "GC Phase Pause"),
+                (ANNO_CATEGORY, "GC"),
+                (ANNO_DESCRIPTION, "Helix GC stop-the-world pause phase"),
+            ],
+            fields=[
+                ts_field,
+                dur_field,
+                thread_field,
+                gc_id_field,
+                ("name", TYPE_STRING, [(ANNO_LABEL, "Name")], False),
+            ],
+        )
+    )
+
+    # 3. jdk.GCPhaseConcurrent
+    meta.add(
+        _cls(
+            EVT_GC_PHASE_CONCURRENT,
+            "jdk.GCPhaseConcurrent",
+            super_type="jdk.jfr.Event",
+            annotations=[
+                (ANNO_LABEL, "GC Phase Concurrent"),
+                (ANNO_CATEGORY, "GC"),
+                (ANNO_DESCRIPTION, "Helix GC concurrent background phase"),
+            ],
+            fields=[
+                ts_field,
+                dur_field,
+                thread_field,
+                gc_id_field,
+                ("name", TYPE_STRING, [(ANNO_LABEL, "Name")], False),
+            ],
+        )
+    )
+
+    # 4. jdk.SafepointBegin (models TTSP latency cleanly in standard JFR viewers)
+    meta.add(
+        _cls(
+            EVT_SAFEPOINT_BEGIN,
+            "jdk.SafepointBegin",
+            super_type="jdk.jfr.Event",
+            annotations=[
+                (ANNO_LABEL, "Safepoint Begin"),
+                (ANNO_CATEGORY, "GC"),
+                (ANNO_DESCRIPTION, "Helix GC time-to-safepoint (TTSP) synchronization"),
+            ],
+            fields=[
+                ts_field,
+                dur_field,
+                thread_field,
+                ("safepointId", TYPE_LONG, [(ANNO_UNSIGNED, None), (ANNO_LABEL, "Safepoint Identifier")], False),
+                ("totalThreadCount", TYPE_INT, [(ANNO_LABEL, "Total Threads")], False),
+                ("jniCriticalThreadCount", TYPE_INT, [(ANNO_LABEL, "Active Threads")], False),
+            ],
+        )
+    )
+
+    # 5. jdk.GCHeapSummary (standard VirtualSpace + heapUsed schema for YourKit/JMC)
+    meta.add(
+        _cls(
+            EVT_GC_HEAP_SUMMARY,
+            "jdk.GCHeapSummary",
+            super_type="jdk.jfr.Event",
+            annotations=[
+                (ANNO_LABEL, "Heap Summary"),
+                (ANNO_CATEGORY, "GC"),
+                (ANNO_DESCRIPTION, "Helix GC heap region usage summary"),
+            ],
+            fields=[
+                ts_field,
+                gc_id_field,
+                ("when", TYPE_GC_WHEN, [(ANNO_LABEL, "When")], True),
+                ("heapSpace", TYPE_VIRTUAL_SPACE, [(ANNO_LABEL, "Heap Space")], False),
+                ("heapUsed", TYPE_LONG, [(ANNO_UNSIGNED, None), (ANNO_DATA_AMOUNT, "BYTES"), (ANNO_LABEL, "Heap Used")], False),
+            ],
+        )
+    )
+
+    # 6. helix.SlowStwBreakdown (from [HELIX_DIAG_STW])
+    meta.add(
+        _cls(
+            EVT_HELIX_SLOW_STW,
+            "helix.SlowStwBreakdown",
+            super_type="jdk.jfr.Event",
+            annotations=[
+                (ANNO_LABEL, "Helix Slow STW Breakdown"),
+                (ANNO_CATEGORY, "Helix GC"),
+                (ANNO_DESCRIPTION, "Per-subphase breakdown of slow Helix STW pauses"),
+            ],
+            fields=[
+                ts_field,
+                dur_field,
+                ("phase", TYPE_STRING, [(ANNO_LABEL, "Phase")], False),
+                ("ttspNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS")], False),
+                ("workNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS")], False),
+                ("preRelNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS")], False),
+                ("disarmNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS")], False),
+                ("wakeNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS")], False),
+                ("lockNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS")], False),
+                ("machNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS")], False),
+                ("armNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS")], False),
+                ("heavyNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS")], False),
+                ("pollNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS")], False),
+                ("maxStragglerNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS")], False),
+                ("firstActive", TYPE_INT, [], False),
+                ("mutatorCount", TYPE_INT, [], False),
+                ("yields", TYPE_INT, [], False),
+                ("stwWorkers", TYPE_INT, [], False),
+                ("freeRegions", TYPE_INT, [], False),
+                ("committedRegions", TYPE_INT, [], False),
+            ],
+        )
+    )
+
+    # 7. helix.StwStraggler (from ftrace / os_signpost HelixSTW_Straggler)
+    meta.add(
+        _cls(
+            EVT_HELIX_STRAGGLER,
+            "helix.StwStraggler",
+            super_type="jdk.jfr.Event",
+            annotations=[
+                (ANNO_LABEL, "Helix STW Straggler"),
+                (ANNO_CATEGORY, "Helix GC"),
+                (ANNO_DESCRIPTION, "Slowest mutator thread delaying Helix safepoint completion"),
+            ],
+            fields=[
+                ts_field,
+                ("phase", TYPE_STRING, [(ANNO_LABEL, "Phase")], False),
+                ("ttspNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS")], False),
+                ("maxTargetNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS")], False),
+                ("stragglerThread", TYPE_STRING, [(ANNO_LABEL, "Straggler Thread Handle")], False),
+                ("firstActive", TYPE_INT, [], False),
+                ("mutatorCount", TYPE_INT, [], False),
+            ],
+        )
+    )
+
+    # 8. helix.StwSummary (from ftrace / os_signpost HelixSTW_Work / HelixSTW_End)
+    meta.add(
+        _cls(
+            EVT_HELIX_STW_SUMMARY,
+            "helix.StwSummary",
+            super_type="jdk.jfr.Event",
+            annotations=[
+                (ANNO_LABEL, "Helix STW Summary"),
+                (ANNO_CATEGORY, "Helix GC"),
+                (ANNO_DESCRIPTION, "End-of-STW pause summary with region pressure counters"),
+            ],
+            fields=[
+                ts_field,
+                dur_field,
+                ("phase", TYPE_STRING, [(ANNO_LABEL, "Phase")], False),
+                ("ttspNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS")], False),
+                ("workNs", TYPE_LONG, [(ANNO_TIMESPAN, "NANOSECONDS")], False),
+                ("freeRegions", TYPE_INT, [], False),
+                ("committedRegions", TYPE_INT, [], False),
+                ("pinnedRegions", TYPE_INT, [], False),
+            ],
+        )
+    )
+
+    # Required <region> sibling for JFR metadata schema compliance
+    root.add(MetadataElement("region", {"locale": "en_US", "gmtOffset": "0"}))
+
+    strings: List[str] = []
+    index: Dict[str, int] = {}
+    _collect_strings(root, strings, index)
+
+    payload = bytearray()
+    payload.extend(encode_uvarint(start_ticks))
+    payload.extend(encode_uvarint(0))  # duration
+    payload.extend(encode_uvarint(1))  # metadataId
+    payload.extend(encode_uvarint(len(strings)))
+    for s in strings:
+        payload.extend(encode_string_utf8(s))
+    _encode_element(root, index, payload)
+    return wrap_event_record(0, bytes(payload))
+
+
+class ConstantPoolBuilder:
+    def __init__(self) -> None:
+        self._pools: Dict[int, Dict[str, int]] = {
+            TYPE_GC_NAME: {},
+            TYPE_GC_CAUSE: {},
+            TYPE_GC_WHEN: {},
+        }
+        self._threads: Dict[str, Tuple[int, int]] = {}  # name -> (cid, tid)
+
+    def intern(self, type_id: int, label: str) -> int:
+        pool = self._pools[type_id]
+        cid = pool.get(label)
+        if cid is None:
+            cid = len(pool) + 1
+            pool[label] = cid
+        return cid
+
+    def intern_thread(self, name: str, os_tid: int = 1) -> int:
+        existing = self._threads.get(name)
+        if existing is not None:
+            return existing[0]
+        cid = len(self._threads) + 1
+        self._threads[name] = (cid, os_tid)
+        return cid
+
+    def build_checkpoint_event(self, start_ticks: int) -> bytes:
+        non_empty = [(tid, items) for tid, items in self._pools.items() if items]
+        pool_count = len(non_empty) + (1 if self._threads else 0)
+        payload = bytearray()
+        payload.extend(encode_uvarint(start_ticks))  # startTime
+        payload.extend(encode_uvarint(0))  # duration
+        payload.extend(encode_svarint(0))  # deltaToNextCheckpoint (0 = last)
+        payload.extend(encode_uvarint(2))  # typeMask=2 (chunk-header checkpoint)
+        payload.extend(encode_uvarint(pool_count))
+        for tid, items in non_empty:
+            payload.extend(encode_uvarint(tid))
+            payload.extend(encode_uvarint(len(items)))
+            for label, cid in items.items():
+                payload.extend(encode_uvarint(cid))
+                payload.extend(encode_string_utf8(label))
+        if self._threads:
+            payload.extend(encode_uvarint(TYPE_THREAD))
+            payload.extend(encode_uvarint(len(self._threads)))
+            for name, (cid, os_tid) in self._threads.items():
+                payload.extend(encode_uvarint(cid))
+                payload.extend(encode_string_utf8(name))
+                payload.extend(encode_uvarint(os_tid))
+                payload.extend(encode_string_utf8(name))
+                payload.extend(encode_uvarint(cid))
+        return wrap_event_record(1, bytes(payload))
+
+
+# =============================================================================
+# Helix Input Parsers (CSV, [HELIX_DIAG_STW], Linux ftrace, Apple xctrace XML)
+# =============================================================================
+
+@dataclass
+class CsvRecord:
+    event_type: str
+    phase: str
+    start_ns: int
+    ttsp_ns: int
+    work_ns: int
+    time_ns: int
+
+
+@dataclass
+class DiagStwRecord:
+    seq_index: int
+    phase: str
+    total_ns: int
+    ttsp_ns: int
+    work_ns: int
+    pre_rel_ns: int
+    disarm_ns: int
+    wake_ns: int
+    lock_ns: int
+    mach_ns: int
+    arm_ns: int
+    heavy_ns: int
+    poll_ns: int
+    max_strag_ns: int
+    first_active: int
+    mutator_count: int
+    yields: int
+    stw_workers: int
+    free_regions: int
+    committed_regions: int
+
+
+@dataclass
+class StragglerRecord:
+    timestamp_ns: Optional[int]
+    phase: str
+    ttsp_ns: int
+    max_target_ns: int
+    tid_hex: str
+    first_active: int
+    mutator_count: int
+    source: str = ""
+
+
+@dataclass
+class StwSummaryRecord:
+    timestamp_ns: Optional[int]
+    phase: str
+    ttsp_ns: int
+    work_ns: int
+    free_regions: int
+    committed_regions: int
+    pinned_regions: int
+    source: str = ""
+
+
+@dataclass
+class ConcSpanRecord:
+    timestamp_ns: Optional[int]
+    duration_ns: int
+    name: str
+    source: str = ""
+
+
+@dataclass
+class ParsedTelemetry:
+    csv_records: List[CsvRecord] = field(default_factory=list)
+    diag_records: List[DiagStwRecord] = field(default_factory=list)
+    stragglers: List[StragglerRecord] = field(default_factory=list)
+    stw_summaries: List[StwSummaryRecord] = field(default_factory=list)
+    conc_spans: List[ConcSpanRecord] = field(default_factory=list)
+
+
+def parse_stats_csv(path: Path) -> List[CsvRecord]:
+    out: List[CsvRecord] = []
+    with path.open("r", encoding="utf-8", errors="replace", newline="") as fp:
+        reader = csv.DictReader(fp)
+        for row in reader:
+            try:
+                et = (row.get("event_type") or "").strip()
+                ph = (row.get("phase") or "stw").strip()
+                if not et:
+                    continue
+                out.append(
+                    CsvRecord(
+                        event_type=et,
+                        phase=ph,
+                        start_ns=int(row["start_ns"]),
+                        ttsp_ns=int(row.get("ttsp_ns") or 0),
+                        work_ns=int(row.get("work_ns") or 0),
+                        time_ns=int(row.get("time_ns") or 0),
+                    )
+                )
+            except (KeyError, ValueError, TypeError):
+                continue
+    return out
+
+
+_DIAG_RE = re.compile(
+    r"\[HELIX_DIAG_STW\]\s+phase=(\S+)\s+total=([\d.]+)ms\s+ttsp=([\d.]+)ms\s+"
+    r"work=([\d.]+)ms\s+\(preRel=([\d.]+)\s+disarm=([\d.]+)\s+wake=([\d.]+)\s+"
+    r"post=[\d.]+\s+woke=\d+\s*\|\s*lock=([\d.]+)\s+mach=([\d.]+)\s+arm=([\d.]+)\s+"
+    r"heavy=([\d.]+)\s+poll=([\d.]+)\s+firstAct=(\d+)/(\d+)\s+yields=(\d+)\s+"
+    r"maxStrag=([\d.]+)\s*\|\s*stwW=(\d+)\s+join=[\d.]+\s+concW=-?\d+\s+"
+    r"drains=\d+\s+steals=\d+\s+stalled=-?\d+\s+chase=\d+\s+free=(\d+)/(\d+)\)"
+)
+
+
+def _ms_to_ns(s: str) -> int:
+    return int(round(float(s) * 1_000_000.0))
+
+
+def parse_diag_log(path: Path) -> List[DiagStwRecord]:
+    out: List[DiagStwRecord] = []
+    with path.open("r", encoding="utf-8", errors="replace") as fp:
+        for line in fp:
+            m = _DIAG_RE.search(line)
+            if not m:
+                continue
+            try:
+                out.append(
+                    DiagStwRecord(
+                        seq_index=len(out),
+                        phase=m.group(1),
+                        total_ns=_ms_to_ns(m.group(2)),
+                        ttsp_ns=_ms_to_ns(m.group(3)),
+                        work_ns=_ms_to_ns(m.group(4)),
+                        pre_rel_ns=_ms_to_ns(m.group(5)),
+                        disarm_ns=_ms_to_ns(m.group(6)),
+                        wake_ns=_ms_to_ns(m.group(7)),
+                        lock_ns=_ms_to_ns(m.group(8)),
+                        mach_ns=_ms_to_ns(m.group(9)),
+                        arm_ns=_ms_to_ns(m.group(10)),
+                        heavy_ns=_ms_to_ns(m.group(11)),
+                        poll_ns=_ms_to_ns(m.group(12)),
+                        first_active=int(m.group(13)),
+                        mutator_count=int(m.group(14)),
+                        yields=int(m.group(15)),
+                        max_strag_ns=_ms_to_ns(m.group(16)),
+                        stw_workers=int(m.group(17)),
+                        free_regions=int(m.group(18)),
+                        committed_regions=int(m.group(19)),
+                    )
+                )
+            except ValueError:
+                continue
+    return out
+
+
+_FTRACE_STRAG_RE = re.compile(
+    r"I\|\d+\|HelixSTW_Straggler:(\S+)\s+ttsp_us=(\d+)\s+max_target_us=(\d+)\s+"
+    r"tid=(0x[0-9a-fA-F]+)\s+active=(\d+)/(\d+)"
+)
+_FTRACE_END_RE = re.compile(
+    r"(?:I\|\d+\|HelixSTW_End:(\S+)|E\|\d+\|phase=(\S+))\s+"
+    r"ttsp_us=(\d+)\s+work_us=(\d+)\s+free_reg=(\d+)\s+comm_reg=(\d+)\s+pinned_reg=(\d+)"
+)
+_FTRACE_ANY_B_RE = re.compile(r"B\|\d+\|([^\s|]+)")
+_FTRACE_END_SLICE_RE = re.compile(r"(?:^|:\s+tracing_mark_write:\s+)E\|\d+")
+_FTRACE_TID_RE = re.compile(r"^\s*.*?-(\d+)\s+\[\d+\]")
+_FTRACE_TS_RE = re.compile(r"\s(\d+\.\d+):\s+tracing_mark_write:")
+
+
+def parse_ftrace_log(path: Path) -> Tuple[List[StragglerRecord], List[StwSummaryRecord], List[ConcSpanRecord]]:
+    stragglers: List[StragglerRecord] = []
+    summaries: List[StwSummaryRecord] = []
+    conc_spans: List[ConcSpanRecord] = []
+    open_slices_by_tid: Dict[str, List[Tuple[str, Optional[int]]]] = {}
+    with path.open("r", encoding="utf-8", errors="replace") as fp:
+        for line in fp:
+            tid_m = _FTRACE_TID_RE.match(line)
+            tid_key = tid_m.group(1) if tid_m else ""
+            ts_ns: Optional[int] = None
+            tm = _FTRACE_TS_RE.search(line)
+            if tm:
+                ts_ns = int(round(float(tm.group(1)) * 1_000_000_000.0))
+            sm = _FTRACE_STRAG_RE.search(line)
+            if sm:
+                stragglers.append(
+                    StragglerRecord(
+                        timestamp_ns=ts_ns,
+                        phase=sm.group(1),
+                        ttsp_ns=int(sm.group(2)) * 1000,
+                        max_target_ns=int(sm.group(3)) * 1000,
+                        tid_hex=sm.group(4),
+                        first_active=int(sm.group(5)),
+                        mutator_count=int(sm.group(6)),
+                        source="ftrace",
+                    )
+                )
+                continue
+            em = _FTRACE_END_RE.search(line)
+            if em:
+                phase = em.group(1) or em.group(2) or "stw"
+                summaries.append(
+                    StwSummaryRecord(
+                        timestamp_ns=ts_ns,
+                        phase=phase,
+                        ttsp_ns=int(em.group(3)) * 1000,
+                        work_ns=int(em.group(4)) * 1000,
+                        free_regions=int(em.group(5)),
+                        committed_regions=int(em.group(6)),
+                        pinned_regions=int(em.group(7)),
+                        source="ftrace",
+                    )
+                )
+                if em.group(2) is not None:
+                    # Legacy `E|<pid>|phase=...` line closes the top slice directly;
+                    # modern `I|<pid>|HelixSTW_End:...` is always followed by a
+                    # separate bare `E|<pid>` line handled below.
+                    stack = open_slices_by_tid.get(tid_key)
+                    if stack:
+                        cname, start_ts = stack.pop()
+                        if cname.startswith("HelixConc_"):
+                            dur = (ts_ns - start_ts) if (ts_ns is not None and start_ts is not None and ts_ns >= start_ts) else 0
+                            conc_spans.append(ConcSpanRecord(timestamp_ns=start_ts, duration_ns=dur, name=cname, source="ftrace"))
+                continue
+            bm = _FTRACE_ANY_B_RE.search(line)
+            if bm:
+                open_slices_by_tid.setdefault(tid_key, []).append((bm.group(1), ts_ns))
+                continue
+            if _FTRACE_END_SLICE_RE.search(line):
+                stack = open_slices_by_tid.get(tid_key)
+                if stack:
+                    cname, start_ts = stack.pop()
+                    if cname.startswith("HelixConc_"):
+                        dur = (ts_ns - start_ts) if (ts_ns is not None and start_ts is not None and ts_ns >= start_ts) else 0
+                        conc_spans.append(ConcSpanRecord(timestamp_ns=start_ts, duration_ns=dur, name=cname, source="ftrace"))
+    return stragglers, summaries, conc_spans
+
+
+_SP_STRAG_RE = re.compile(
+    r"phase=(\S+)\s+ttsp_us=(\d+)\s+max_target_us=(\d+)\s+straggler_tid=(0x[0-9a-fA-F]+)\s+active=(\d+)/(\d+)"
+)
+_SP_END_RE = re.compile(
+    r"phase=(\S+)\s+ttsp_us=(\d+)\s+work_us=(\d+)\s+free_reg=(\d+)\s+comm_reg=(\d+)\s+pinned_reg=(\d+)"
+)
+
+
+def parse_signpost_xml(path: Path) -> Tuple[List[StragglerRecord], List[StwSummaryRecord]]:
+    """Parse `xctrace export` os-signpost XML rows for HelixSTW_Straggler & HelixSTW_Work."""
+    stragglers: List[StragglerRecord] = []
+    summaries: List[StwSummaryRecord] = []
+    tree = ET.parse(path)
+    root = tree.getroot()
+    id_text: Dict[str, str] = {}
+    id_raw_text: Dict[str, str] = {}
+    for elem in root.iter():
+        eid = elem.attrib.get("id")
+        if eid is None:
+            continue
+        raw = (elem.text or "").strip()
+        fmt = elem.attrib.get("fmt", "").strip()
+        if raw:
+            id_raw_text[eid] = raw
+        combined = " ".join(x for x in (raw, fmt) if x)
+        if combined:
+            id_text[eid] = combined
+
+    def resolve_numeric(el: ET.Element) -> str:
+        raw = (el.text or "").strip()
+        if raw:
+            return raw
+        ref = el.attrib.get("ref")
+        return id_raw_text.get(ref, "") if ref else ""
+
+    def collect_strings(el: ET.Element) -> List[str]:
+        parts: List[str] = []
+        raw = (el.text or "").strip()
+        fmt = el.attrib.get("fmt", "").strip()
+        if raw:
+            parts.append(raw)
+        if fmt and fmt != raw:
+            parts.append(fmt)
+        ref = el.attrib.get("ref")
+        if ref and ref in id_text:
+            parts.append(id_text[ref])
+        return parts
+
+    for row in root.iter("row"):
+        ts_ns: Optional[int] = None
+        row_texts: List[str] = []
+        for el in row.iter():
+            if el is row:
+                continue
+            if ts_ns is None and el.tag in ("event-time", "start-time"):
+                num = resolve_numeric(el)
+                try:
+                    ts_ns = int(num)
+                except ValueError:
+                    pass
+            row_texts.extend(collect_strings(el))
+        joined = " ".join(row_texts)
+        sm = _SP_STRAG_RE.search(joined)
+        if sm:
+            stragglers.append(
+                StragglerRecord(
+                    timestamp_ns=ts_ns,
+                    phase=sm.group(1),
+                    ttsp_ns=int(sm.group(2)) * 1000,
+                    max_target_ns=int(sm.group(3)) * 1000,
+                    tid_hex=sm.group(4),
+                    first_active=int(sm.group(5)),
+                    mutator_count=int(sm.group(6)),
+                    source="signpost",
+                )
+            )
+            continue
+        em = _SP_END_RE.search(joined)
+        if em:
+            summaries.append(
+                StwSummaryRecord(
+                    timestamp_ns=ts_ns,
+                    phase=em.group(1),
+                    ttsp_ns=int(em.group(2)) * 1000,
+                    work_ns=int(em.group(3)) * 1000,
+                    free_regions=int(em.group(4)),
+                    committed_regions=int(em.group(5)),
+                    pinned_regions=int(em.group(6)),
+                    source="signpost",
+                )
+            )
+    return stragglers, summaries
+
+
+# =============================================================================
+# JFR Chunk Builder
+# =============================================================================
+
+def _gc_name_for_phase(phase: str) -> str:
+    if phase == "full_stw":
+        return "HelixFullGC"
+    if phase == "young_stw":
+        return "HelixYoungGC"
+    if phase.startswith("old_"):
+        return "HelixOldGC"
+    return "HelixGC"
+
+
+def _gc_cause_for_phase(phase: str) -> str:
+    if phase == "full_stw":
+        return "Full Collection"
+    if phase == "young_stw":
+        return "Young Generation Allocation"
+    if phase == "old_crdt_stw" or phase == "old_crdt":
+        return "Old Remembered Set Build"
+    if phase == "old_group_stw":
+        return "Old Group Evacuation"
+    if phase == "old_mark_stw":
+        return "Old Concurrent Mark"
+    return "Helix GC"
+
+
+_TRACE_RELATIVE_CEIL_NS = 1_000_000_000_000  # 1,000 s (trace-relative domain)
+_UPTIME_FLOOR_NS = 10_000_000_000_000  # 10,000 s (~2.8 h monotonic uptime)
+
+
+def _reanchor_secondary_timestamps(
+    primary_base: int,
+    stragglers: Sequence[StragglerRecord],
+    summaries: Sequence[StwSummaryRecord],
+    conc_spans: Sequence[ConcSpanRecord],
+    reanchor_mode: str = "auto",
+) -> Tuple[Dict[int, int], Dict[int, int], Dict[int, int]]:
+    """Align secondary clock sources onto `primary_base` per `reanchor_mode`.
+
+    - `"auto"` (default): re-anchor a secondary source only when it is clearly
+      in a trace-relative / low-origin clock (`s_min < 1,000s`) while the
+      primary clock is machine uptime (`primary_base >= 10,000s`). This avoids
+      falsely shifting late-starting captures that share the primary clock.
+    - `"always"`: shift every secondary source so its first event lands at
+      `primary_base`.
+    - `"never"`: keep raw timestamps untouched.
+    """
+    min_by_source: Dict[str, int] = {}
+    for rec in list(stragglers) + list(summaries) + list(conc_spans):
+        if rec.timestamp_ns is None:
+            continue
+        src = rec.source
+        cur = min_by_source.get(src)
+        if cur is None or rec.timestamp_ns < cur:
+            min_by_source[src] = rec.timestamp_ns
+
+    shift_by_source: Dict[str, int] = {}
+    for src, s_min in min_by_source.items():
+        if reanchor_mode == "always":
+            shift_by_source[src] = primary_base - s_min
+        elif (
+            reanchor_mode == "auto"
+            and primary_base >= _UPTIME_FLOOR_NS
+            and s_min < _TRACE_RELATIVE_CEIL_NS
+        ):
+            shift_by_source[src] = primary_base - s_min
+        else:
+            shift_by_source[src] = 0
+
+    def map_ts(ts: int, src: str) -> int:
+        sh = shift_by_source.get(src, 0)
+        if sh != 0:
+            return max(ts + sh, primary_base)
+        return max(ts, 0)
+
+    s_map = {
+        i: map_ts(s.timestamp_ns, s.source)
+        for i, s in enumerate(stragglers)
+        if s.timestamp_ns is not None
+    }
+    u_map = {
+        i: map_ts(u.timestamp_ns, u.source)
+        for i, u in enumerate(summaries)
+        if u.timestamp_ns is not None
+    }
+    c_map = {
+        i: map_ts(c.timestamp_ns, c.source)
+        for i, c in enumerate(conc_spans)
+        if c.timestamp_ns is not None
+    }
+    return s_map, u_map, c_map
+
+
+def _encode_heap_summary(
+    ts: int,
+    gc_id: int,
+    when_id: int,
+    used_bytes: int,
+    comm_bytes: int,
+) -> bytes:
+    p_hs = bytearray()
+    p_hs.extend(encode_uvarint(ts))
+    p_hs.extend(encode_u32_varint(gc_id))
+    p_hs.extend(encode_uvarint(when_id))
+    # Inline jdk.types.VirtualSpace: start, committedEnd, committedSize, reservedEnd, reservedSize
+    p_hs.extend(encode_uvarint(0))
+    p_hs.extend(encode_uvarint(comm_bytes))
+    p_hs.extend(encode_uvarint(comm_bytes))
+    p_hs.extend(encode_uvarint(comm_bytes))
+    p_hs.extend(encode_uvarint(comm_bytes))
+    p_hs.extend(encode_uvarint(used_bytes))
+    return wrap_event_record(EVT_GC_HEAP_SUMMARY, bytes(p_hs))
+
+
+def write_jfr(
+    telemetry: ParsedTelemetry,
+    out_path: Path,
+    region_size_bytes: int = 0,
+    epoch_start_ns: Optional[int] = None,
+    reanchor_mode: str = "auto",
+) -> Dict[str, int]:
+    """Serialize parsed Helix telemetry into a single valid JFR v2.0 chunk."""
+    csv_ts = [max(r.start_ns, 0) for r in telemetry.csv_records]
+    if csv_ts:
+        base_tick = min(csv_ts)
+    else:
+        sec_ts = [
+            max(ts, 0)
+            for ts in (
+                [s.timestamp_ns for s in telemetry.stragglers]
+                + [u.timestamp_ns for u in telemetry.stw_summaries]
+                + [c.timestamp_ns for c in telemetry.conc_spans]
+            )
+            if ts is not None
+        ]
+        base_tick = min(sec_ts) if sec_ts else 0
+
+    s_ts_map, u_ts_map, c_ts_map = _reanchor_secondary_timestamps(
+        base_tick,
+        telemetry.stragglers,
+        telemetry.stw_summaries,
+        telemetry.conc_spans,
+        reanchor_mode=reanchor_mode,
+    )
+    all_mapped = list(s_ts_map.values()) + list(u_ts_map.values()) + list(c_ts_map.values())
+    if all_mapped:
+        base_tick = min(base_tick, min(all_mapped))
+
+    cp = ConstantPoolBuilder()
+    event_blobs = bytearray()
+    counts: Dict[str, int] = {
+        "jdk.GarbageCollection": 0,
+        "jdk.GCPhasePause": 0,
+        "jdk.GCPhaseConcurrent": 0,
+        "jdk.SafepointBegin": 0,
+        "jdk.GCHeapSummary": 0,
+        "helix.SlowStwBreakdown": 0,
+        "helix.StwStraggler": 0,
+        "helix.StwSummary": 0,
+    }
+
+    gc_id = 0
+    last_gc_id = 0
+    safepoint_id = 0
+    synth_tick = base_tick
+    max_end_tick = base_tick
+
+    def emit_gc_cycle(st: int, total_ns: int, phase: str, pause_ns: Optional[int] = None) -> int:
+        nonlocal gc_id, last_gc_id
+        gc_id += 1
+        last_gc_id = gc_id
+        eff_pause = total_ns if pause_ns is None else max(pause_ns, 0)
+        gc_tid = cp.intern_thread("Helix GC Coordinator", os_tid=1)
+        gc_name_id = cp.intern(TYPE_GC_NAME, _gc_name_for_phase(phase))
+        gc_cause_id = cp.intern(TYPE_GC_CAUSE, _gc_cause_for_phase(phase))
+        p_gc = bytearray()
+        p_gc.extend(encode_uvarint(st))
+        p_gc.extend(encode_uvarint(total_ns))
+        p_gc.extend(encode_uvarint(gc_tid))
+        p_gc.extend(encode_u32_varint(gc_id))
+        p_gc.extend(encode_uvarint(gc_name_id))
+        p_gc.extend(encode_uvarint(gc_cause_id))
+        p_gc.extend(encode_uvarint(eff_pause))
+        p_gc.extend(encode_uvarint(eff_pause))
+        event_blobs.extend(wrap_event_record(EVT_GARBAGE_COLLECTION, bytes(p_gc)))
+        counts["jdk.GarbageCollection"] += 1
+        return gc_id
+
+    # Index CSV STW rows by phase: (start_ns, total_ns, ttsp_ns, gc_id)
+    csv_by_phase: Dict[str, List[Tuple[int, int, int, int]]] = {}
+    csv_cursor: Dict[str, int] = {}
+
+    # 1. Emit CSV STW & concurrent phase events
+    for rec in telemetry.csv_records:
+        st = max(rec.start_ns, base_tick)
+        ttsp_clamped = max(rec.ttsp_ns, 0)
+        work_clamped = max(rec.work_ns, 0)
+        total_ns = max(rec.time_ns, ttsp_clamped + work_clamped, 0)
+        if rec.event_type == "concurrent_phase":
+            owner_gc_id = last_gc_id if last_gc_id > 0 else emit_gc_cycle(st, total_ns, rec.phase, pause_ns=0)
+            conc_tid = cp.intern_thread("Helix GC Background", os_tid=2)
+            p = bytearray()
+            p.extend(encode_uvarint(st))
+            p.extend(encode_uvarint(total_ns))
+            p.extend(encode_uvarint(conc_tid))
+            p.extend(encode_u32_varint(owner_gc_id))
+            p.extend(encode_string_utf8(rec.phase))
+            event_blobs.extend(wrap_event_record(EVT_GC_PHASE_CONCURRENT, bytes(p)))
+            counts["jdk.GCPhaseConcurrent"] += 1
+        else:
+            cur_gc_id = emit_gc_cycle(st, total_ns, rec.phase)
+            coord_tid = cp.intern_thread("Helix GC Coordinator", os_tid=1)
+            csv_by_phase.setdefault(rec.phase, []).append((st, total_ns, ttsp_clamped, cur_gc_id))
+
+            # jdk.SafepointBegin (TTSP sub-interval)
+            safepoint_id += 1
+            p_sp = bytearray()
+            p_sp.extend(encode_uvarint(st))
+            p_sp.extend(encode_uvarint(ttsp_clamped))
+            p_sp.extend(encode_uvarint(coord_tid))
+            p_sp.extend(encode_uvarint(safepoint_id))
+            p_sp.extend(encode_u32_varint(0))
+            p_sp.extend(encode_u32_varint(0))
+            event_blobs.extend(wrap_event_record(EVT_SAFEPOINT_BEGIN, bytes(p_sp)))
+            counts["jdk.SafepointBegin"] += 1
+
+            # jdk.GCPhasePause (actual STW work sub-interval)
+            p_pw = bytearray()
+            p_pw.extend(encode_uvarint(st + ttsp_clamped))
+            p_pw.extend(encode_uvarint(work_clamped))
+            p_pw.extend(encode_uvarint(coord_tid))
+            p_pw.extend(encode_u32_varint(cur_gc_id))
+            p_pw.extend(encode_string_utf8(rec.phase))
+            event_blobs.extend(wrap_event_record(EVT_GC_PHASE_PAUSE, bytes(p_pw)))
+            counts["jdk.GCPhasePause"] += 1
+        end_t = st + total_ns
+        synth_tick = max(synth_tick, end_t)
+        max_end_tick = max(max_end_tick, end_t)
+
+    # 2. Emit [HELIX_DIAG_STW] micro-breakdowns in O(N + M)
+    for d in telemetry.diag_records:
+        matched_ts: Optional[int] = None
+        matched_gc_id: Optional[int] = None
+        rows = csv_by_phase.get(d.phase)
+        if rows:
+            cur = csv_cursor.get(d.phase, 0)
+            for idx in range(cur, len(rows)):
+                r_st, r_tot, r_ttsp, r_gc_id = rows[idx]
+                if abs(r_tot - d.total_ns) <= 2000 and abs(r_ttsp - d.ttsp_ns) <= 2000:
+                    csv_cursor[d.phase] = idx + 1
+                    matched_ts = r_st
+                    matched_gc_id = r_gc_id
+                    break
+        if matched_ts is not None:
+            d_ts = matched_ts
+        else:
+            synth_tick += 1000
+            d_ts = synth_tick
+        d_dur = max(d.total_ns, 0)
+        p = bytearray()
+        p.extend(encode_uvarint(d_ts))
+        p.extend(encode_uvarint(d_dur))
+        p.extend(encode_string_utf8(d.phase))
+        for val in (
+            d.ttsp_ns,
+            d.work_ns,
+            d.pre_rel_ns,
+            d.disarm_ns,
+            d.wake_ns,
+            d.lock_ns,
+            d.mach_ns,
+            d.arm_ns,
+            d.heavy_ns,
+            d.poll_ns,
+            d.max_strag_ns,
+        ):
+            p.extend(encode_uvarint(max(val, 0)))
+        for val32 in (
+            d.first_active,
+            d.mutator_count,
+            d.yields,
+            d.stw_workers,
+            d.free_regions,
+            d.committed_regions,
+        ):
+            p.extend(encode_u32_varint(val32))
+        event_blobs.extend(wrap_event_record(EVT_HELIX_SLOW_STW, bytes(p)))
+        counts["helix.SlowStwBreakdown"] += 1
+        max_end_tick = max(max_end_tick, d_ts + d_dur)
+
+        if region_size_bytes > 0 and d.committed_regions > 0:
+            owner_gc_id = (
+                matched_gc_id
+                if matched_gc_id is not None
+                else (last_gc_id if last_gc_id > 0 else emit_gc_cycle(d_ts, d_dur, d.phase))
+            )
+            when_id = cp.intern(TYPE_GC_WHEN, "After GC")
+            used_reg = max(d.committed_regions - d.free_regions, 0)
+            event_blobs.extend(
+                _encode_heap_summary(
+                    d_ts + d_dur,
+                    owner_gc_id,
+                    when_id,
+                    used_reg * region_size_bytes,
+                    d.committed_regions * region_size_bytes,
+                )
+            )
+            counts["jdk.GCHeapSummary"] += 1
+
+    # 3. Emit HelixSTW_Straggler events
+    for idx, s in enumerate(telemetry.stragglers):
+        ts = s_ts_map.get(idx)
+        if ts is None:
+            synth_tick += 1000
+            ts = synth_tick
+        synth_tick = max(synth_tick, ts)
+        max_end_tick = max(max_end_tick, ts)
+        p = bytearray()
+        p.extend(encode_uvarint(ts))
+        p.extend(encode_string_utf8(s.phase))
+        p.extend(encode_uvarint(max(s.ttsp_ns, 0)))
+        p.extend(encode_uvarint(max(s.max_target_ns, 0)))
+        p.extend(encode_string_utf8(s.tid_hex))
+        p.extend(encode_u32_varint(s.first_active))
+        p.extend(encode_u32_varint(s.mutator_count))
+        event_blobs.extend(wrap_event_record(EVT_HELIX_STRAGGLER, bytes(p)))
+        counts["helix.StwStraggler"] += 1
+
+    # 4. Emit HelixSTW_End / Work summary events (+ optional jdk.GCHeapSummary)
+    for idx, u in enumerate(telemetry.stw_summaries):
+        dur = max(u.ttsp_ns + u.work_ns, 0)
+        end_ts = u_ts_map.get(idx)
+        if end_ts is not None:
+            # `HelixSTW_End` timestamp is pause-end; anchor interval at start
+            # and shrink `dur` if clamping to `base_tick` so end stays exact.
+            start_ts = max(end_ts - dur, base_tick)
+            dur = max(end_ts - start_ts, 0)
+        else:
+            synth_tick += 1000
+            start_ts = synth_tick
+            end_ts = start_ts + dur
+        synth_tick = max(synth_tick, end_ts)
+        max_end_tick = max(max_end_tick, start_ts + dur)
+        p = bytearray()
+        p.extend(encode_uvarint(start_ts))
+        p.extend(encode_uvarint(dur))
+        p.extend(encode_string_utf8(u.phase))
+        p.extend(encode_uvarint(max(u.ttsp_ns, 0)))
+        p.extend(encode_uvarint(max(u.work_ns, 0)))
+        p.extend(encode_u32_varint(u.free_regions))
+        p.extend(encode_u32_varint(u.committed_regions))
+        p.extend(encode_u32_varint(u.pinned_regions))
+        event_blobs.extend(wrap_event_record(EVT_HELIX_STW_SUMMARY, bytes(p)))
+        counts["helix.StwSummary"] += 1
+
+        if region_size_bytes > 0 and u.committed_regions > 0:
+            owner_gc_id = last_gc_id if last_gc_id > 0 else emit_gc_cycle(start_ts, dur, u.phase)
+            when_id = cp.intern(TYPE_GC_WHEN, "After GC")
+            used_reg = max(u.committed_regions - u.free_regions, 0)
+            event_blobs.extend(
+                _encode_heap_summary(
+                    start_ts + dur,
+                    owner_gc_id,
+                    when_id,
+                    used_reg * region_size_bytes,
+                    u.committed_regions * region_size_bytes,
+                )
+            )
+            counts["jdk.GCHeapSummary"] += 1
+
+    # 5. Emit concurrent spans parsed from ftrace
+    for idx, c in enumerate(telemetry.conc_spans):
+        dur = max(c.duration_ns, 0)
+        ts = c_ts_map.get(idx)
+        if ts is None:
+            synth_tick += 1000
+            ts = synth_tick
+        synth_tick = max(synth_tick, ts + dur)
+        max_end_tick = max(max_end_tick, ts + dur)
+        owner_gc_id = last_gc_id if last_gc_id > 0 else emit_gc_cycle(ts, dur, c.name, pause_ns=0)
+        conc_tid = cp.intern_thread("Helix GC Background", os_tid=2)
+        p = bytearray()
+        p.extend(encode_uvarint(ts))
+        p.extend(encode_uvarint(dur))
+        p.extend(encode_uvarint(conc_tid))
+        p.extend(encode_u32_varint(owner_gc_id))
+        p.extend(encode_string_utf8(c.name))
+        event_blobs.extend(wrap_event_record(EVT_GC_PHASE_CONCURRENT, bytes(p)))
+        counts["jdk.GCPhaseConcurrent"] += 1
+
+    final_duration_ns = min(max(max_end_tick - base_tick, 1_000_000), (1 << 62) - 1)
+    if epoch_start_ns is None:
+        epoch_start_ns = max(0, time.time_ns() - final_duration_ns)
+    else:
+        epoch_start_ns = max(0, min(epoch_start_ns, (1 << 62) - 1))
+    safe_base_tick = max(0, min(base_tick, (1 << 62) - 1))
+
+    checkpoint_blob = cp.build_checkpoint_event(safe_base_tick)
+    metadata_blob = build_metadata_event(safe_base_tick)
+
+    header_len = 68
+    cp_offset = header_len + len(event_blobs)
+    meta_offset = cp_offset + len(checkpoint_blob)
+    chunk_size = meta_offset + len(metadata_blob)
+
+    header = struct.pack(
+        ">4sHHQQQqqqqI",
+        JFR_MAGIC,
+        JFR_MAJOR,
+        JFR_MINOR,
+        chunk_size,
+        cp_offset,
+        meta_offset,
+        epoch_start_ns,
+        final_duration_ns,
+        safe_base_tick,
+        1_000_000_000,
+        JFR_FEATURE_COMPRESSED_INTS,
+    )
+    if len(header) != header_len:
+        raise RuntimeError(f"Unexpected JFR header length: {len(header)}")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("wb") as fp:
+        fp.write(header)
+        fp.write(event_blobs)
+        fp.write(checkpoint_blob)
+        fp.write(metadata_blob)
+    return counts
+
+
+# =============================================================================
+# Built-In Deterministic Self-Test (incl. real `jfr` CLI binary validation)
+# =============================================================================
+
+def run_self_test() -> int:
+    tmp_base = Path(os.environ.get("TMPDIR") or (Path.cwd() / "target/Debug"))
+    tmp_base.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="helix_jfr_selftest_", dir=str(tmp_base)) as td:
+        d = Path(td)
+        csv_p = d / "gc.csv"
+        # Use realistic machine-uptime monotonic timestamps (e.g. ~5 days uptime)
+        # to verify cross-clock-domain re-anchoring against trace-relative XML.
+        uptime_ns = 432_000_000_000_000
+        csv_p.write_text(
+            "event_type,phase,start_ns,ttsp_ns,work_ns,time_ns\n"
+            f"stw_pause,young_stw,{uptime_ns},25000,85000,110000\n"
+            f"concurrent_phase,old_crdt,{uptime_ns + 5_000_000},0,420000,420000\n"
+            f"stw_pause,old_group_stw,{uptime_ns + 10_000_000},650000,140000,790000\n"
+            f"stw_pause,full_stw,{uptime_ns + 20_000_000},40000,2100000,2140000\n",
+            encoding="utf-8",
+        )
+        diag_p = d / "diag.log"
+        diag_p.write_text(
+            "[HELIX_DIAG_STW] phase=old_group_stw total=0.790ms ttsp=0.650ms "
+            "work=0.140ms (preRel=0.120 disarm=0.010 wake=0.010 post=0.005 woke=2 | "
+            "lock=0.005 mach=0.012 arm=0.008 heavy=0.020 poll=0.605 firstAct=2/4 "
+            "yields=3 maxStrag=0.590 | stwW=2 join=0.015 concW=1 drains=0 steals=0 "
+            "stalled=0 chase=0 free=12/64)\n",
+            encoding="utf-8",
+        )
+        ftrace_p = d / "ftrace.log"
+        # Include overlapping multi-TID kernel ftrace lines to verify per-TID stack isolation.
+        ftrace_p.write_text(
+            "  gc-bg-2001  [001] ..... 100.000000: tracing_mark_write: B|1234|HelixConc_OldMark\n"
+            "  worker-2002 [002] ..... 100.001000: tracing_mark_write: B|1234|HelixConc_Assist\n"
+            "  gc-bg-2001  [001] ..... 100.001200: tracing_mark_write: B|1234|HelixSTW_TTSP:old_group_stw\n"
+            "  gc-bg-2001  [001] ..... 100.001850: tracing_mark_write: I|1234|HelixSTW_Straggler:old_group_stw ttsp_us=650 max_target_us=590 tid=0x16b7eb000 active=2/4\n"
+            "  gc-bg-2001  [001] ..... 100.001850: tracing_mark_write: E|1234\n"
+            "  gc-bg-2001  [001] ..... 100.001850: tracing_mark_write: B|1234|HelixSTW_Work:old_group_stw\n"
+            "  gc-bg-2001  [001] ..... 100.001990: tracing_mark_write: I|1234|HelixSTW_End:old_group_stw ttsp_us=650 work_us=140 free_reg=12 comm_reg=64 pinned_reg=2\n"
+            "  gc-bg-2001  [001] ..... 100.001990: tracing_mark_write: E|1234\n"
+            "  gc-bg-2001  [001] ..... 100.002000: tracing_mark_write: E|1234\n"
+            "  worker-2002 [002] ..... 100.005000: tracing_mark_write: E|1234\n",
+            encoding="utf-8",
+        )
+        xml_p = d / "signposts.xml"
+        # Nested xctrace-style narrative with `fmt` attribute & trace-relative timestamp (15 ms).
+        xml_p.write_text(
+            "<trace-query-result><node><row>"
+            "<start-time id=\"t1\">15000000</start-time>"
+            "<narrative><string fmt=\"phase=young_stw ttsp_us=520 max_target_us=505 straggler_tid=0x16f001000 active=1/8\">msg</string></narrative>"
+            "</row></node></trace-query-result>\n",
+            encoding="utf-8",
+        )
+
+        def check(cond: bool, msg: str) -> None:
+            if not cond:
+                raise RuntimeError(f"SELF-TEST FAIL: {msg}")
+
+        # Verify 32-bit varint clamp stays <= 5 bytes even on >32-bit inputs.
+        check(len(encode_u32_varint(1 << 40)) <= 5, "encode_u32_varint exceeded 5 bytes")
+        check(encode_u32_varint(-5) == b"\x00", "encode_u32_varint negative clamp")
+        # Verify "never" re-anchor preserves earlier raw timestamps without clamping to primary_base.
+        never_s, _, _ = _reanchor_secondary_timestamps(
+            500_000_000_000_000,
+            [StragglerRecord(15_000_000, "young_stw", 1000, 1000, "0x1", 1, 2, source="signpost")],
+            [],
+            [],
+            reanchor_mode="never",
+        )
+        check(never_s[0] == 15_000_000, f"never mode mutated raw timestamp: {never_s}")
+
+        tel = ParsedTelemetry()
+        tel.csv_records.extend(parse_stats_csv(csv_p))
+        tel.diag_records.extend(parse_diag_log(diag_p))
+        ft_s, ft_u, ft_c = parse_ftrace_log(ftrace_p)
+        check(
+            [(c.name, c.duration_ns) for c in ft_c]
+            == [("HelixConc_OldMark", 2_000_000), ("HelixConc_Assist", 4_000_000)],
+            f"per-TID ftrace mismatch: {ft_c}",
+        )
+        tel.stragglers.extend(ft_s)
+        tel.stw_summaries.extend(ft_u)
+        tel.conc_spans.extend(ft_c)
+        sp_s, sp_u = parse_signpost_xml(xml_p)
+        check(len(sp_s) == 1 and sp_s[0].tid_hex == "0x16f001000", f"signpost xml mismatch: {sp_s}")
+        tel.stragglers.extend(sp_s)
+        tel.stw_summaries.extend(sp_u)
+
+        out_jfr = d / "helix_selftest.jfr"
+        counts = write_jfr(tel, out_jfr, region_size_bytes=262144, epoch_start_ns=1_700_000_000_000_000_000)
+        check(counts["jdk.GarbageCollection"] == 3, f"counts={counts}")
+        check(counts["jdk.GCPhasePause"] == 3, f"counts={counts}")
+        check(counts["jdk.GCPhaseConcurrent"] == 3, f"counts={counts}")
+        check(counts["jdk.SafepointBegin"] == 3, f"counts={counts}")
+        check(counts["jdk.GCHeapSummary"] == 2, f"counts={counts}")
+        check(counts["helix.SlowStwBreakdown"] == 1, f"counts={counts}")
+        check(counts["helix.StwStraggler"] == 2, f"counts={counts}")
+        check(counts["helix.StwSummary"] == 1, f"counts={counts}")
+
+        raw = out_jfr.read_bytes()
+        check(raw[:4] == JFR_MAGIC, "bad JFR magic")
+        chunk_sz = struct.unpack(">Q", raw[8:16])[0]
+        dur_ns = struct.unpack(">q", raw[40:48])[0]
+        check(chunk_sz == len(raw), f"chunk_sz={chunk_sz} != len={len(raw)}")
+        check(dur_ns < 60_000_000_000, f"re-anchored chunk duration stretched: {dur_ns}")
+
+        jfr_bin = shutil.which("jfr")
+        if jfr_bin:
+            res_sum = subprocess.run(
+                [jfr_bin, "summary", str(out_jfr)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res_sum.returncode != 0:
+                print(f"FAIL: `jfr summary` failed:\n{res_sum.stdout}\n{res_sum.stderr}", file=sys.stderr)
+                return 1
+            res_pr = subprocess.run(
+                [jfr_bin, "print", str(out_jfr)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res_pr.returncode != 0:
+                print(f"FAIL: `jfr print` failed:\n{res_pr.stdout}\n{res_pr.stderr}", file=sys.stderr)
+                return 1
+            for expected in (
+                "jdk.GarbageCollection",
+                "HelixYoungGC",
+                "HelixOldGC",
+                "HelixFullGC",
+                "jdk.GCPhasePause",
+                "jdk.GCPhaseConcurrent",
+                "jdk.SafepointBegin",
+                "jdk.GCHeapSummary",
+                "helix.SlowStwBreakdown",
+                "helix.StwStraggler",
+                "0x16b7eb000",
+                "0x16f001000",
+                "helix.StwSummary",
+            ):
+                if expected not in res_pr.stdout:
+                    print(f"FAIL: missing `{expected}` in `jfr print` output:\n{res_pr.stdout}", file=sys.stderr)
+                    return 1
+            print(f"[export-helix-jfr SELF-TEST PASS] validated with `{jfr_bin}` (events={sum(counts.values())})")
+        else:
+            print(f"[export-helix-jfr SELF-TEST PASS] binary wire check OK (`jfr` CLI not on PATH; events={sum(counts.values())})")
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Export Scala Native Helix GC telemetry to standard JFR v2.0 (.jfr)"
+    )
+    ap.add_argument("--self-test", action="store_true", help="Run built-in binary & `jfr` CLI round-trip self-test")
+    ap.add_argument("--stats-csv", type=Path, help="Path to Helix GC_STATS_FILE CSV")
+    ap.add_argument("--diag-log", type=Path, help="Path to stderr log containing [HELIX_DIAG_STW] lines")
+    ap.add_argument("--ftrace", type=Path, help="Path to Linux GC_HELIX_FTRACE_PATH log")
+    ap.add_argument("--signpost-xml", type=Path, help="Path to macOS `xctrace export` os-signpost XML")
+    ap.add_argument("--region-size-bytes", type=int, default=0, help="Heap region size in bytes (enables jdk.GCHeapSummary)")
+    ap.add_argument(
+        "--reanchor-secondary",
+        choices=("auto", "always", "never"),
+        default="auto",
+        help="Clock-domain alignment for ftrace/signpost inputs relative to primary clock (default: auto)",
+    )
+    ap.add_argument(
+        "--epoch-start-ns",
+        type=int,
+        default=None,
+        help="Optional explicit chunk start epoch in nanoseconds (for deterministic output)",
+    )
+    ap.add_argument("--out", "-o", type=Path, help="Output .jfr file path")
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        try:
+            return run_self_test()
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+
+    if not args.out:
+        ap.error("--out is required unless --self-test is specified")
+    if not any([args.stats_csv, args.diag_log, args.ftrace, args.signpost_xml]):
+        ap.error("Provide at least one input: --stats-csv, --diag-log, --ftrace, or --signpost-xml")
+    if args.region_size_bytes < 0:
+        ap.error("--region-size-bytes must be >= 0")
+
+    tel = ParsedTelemetry()
+    try:
+        if args.stats_csv:
+            tel.csv_records.extend(parse_stats_csv(args.stats_csv))
+        if args.diag_log:
+            tel.diag_records.extend(parse_diag_log(args.diag_log))
+        if args.ftrace:
+            s, u, c = parse_ftrace_log(args.ftrace)
+            tel.stragglers.extend(s)
+            tel.stw_summaries.extend(u)
+            tel.conc_spans.extend(c)
+        if args.signpost_xml:
+            s, u = parse_signpost_xml(args.signpost_xml)
+            tel.stragglers.extend(s)
+            tel.stw_summaries.extend(u)
+        counts = write_jfr(
+            tel,
+            args.out,
+            region_size_bytes=args.region_size_bytes,
+            epoch_start_ns=args.epoch_start_ns,
+            reanchor_mode=args.reanchor_secondary,
+        )
+        out_size = args.out.stat().st_size
+    except (OSError, ET.ParseError, RuntimeError) as exc:
+        print(f"ERROR: JFR export failed: {exc}", file=sys.stderr)
+        return 2
+
+    total = sum(counts.values())
+    non_zero = [f"{k}={v}" for k, v in counts.items() if v > 0]
+    detail = f": {', '.join(non_zero)}" if non_zero else ""
+    print(f"Wrote {args.out} ({out_size} bytes, {total} events){detail}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

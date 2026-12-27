@@ -113,7 +113,7 @@ REQUIRE_HERD7=1 ./scripts/check-helix-herd7.sh               # Layer 7 herd7 10 
 REQUIRE_LIBFUZZER=1 ./scripts/check-helix-libfuzzer.sh       # Layer 7 libFuzzer + ASan/UBSan state-machine fuzzer (wide)
 REQUIRE_LIBFUZZER=1 ./scripts/check-helix-libfuzzer.sh --compressed  # Layer 7 libFuzzer (32-bit compressed refs)
 
-# 2. Host C Unit & Concurrency Test Matrix (98/98 tests: default, compressed Shift=3/4, sanitizers)
+# 2. Host C Unit & Concurrency Test Matrix (100/100 tests: default, compressed Shift=3/4, sanitizers)
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --compressed
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --compressed-shift4
@@ -140,10 +140,10 @@ for tgt in armv7k-apple-watchos8.0 arm64_32-apple-watchos8.0; do
 done
 
 # 4. Real Linux Docker Verification (64-bit x86_64 + 32-bit i386 MT + 32-bit i386 ST No-MMU symbol purity)
-# 4a. Linux 6.8 x86_64 C test suite (98/98 PASS; exercises membarrier=enabled & Linux futex):
+# 4a. Linux 6.8 x86_64 C test suite (100/100 PASS; exercises membarrier=enabled & Linux futex):
 docker run --rm --platform linux/amd64 -v "$PWD:/work" -w /work genmc/genmc:latest bash -c \
   'TMPDIR=/work/target/Debug ./scripts/test-helix-c.sh && rm -rf /work/target/Debug/helix_gc_test* /work/core /work/qemu_helix_gc_test*.core'
-# 4b. Real 32-bit i386/alpine Linux full C test suite (98/98 PASS) + ST No-MMU 0-mmap/0-pthread symbol audit:
+# 4b. Real 32-bit i386/alpine Linux full C test suite (100/100 PASS) + ST No-MMU 0-mmap/0-pthread symbol audit:
 docker run --rm --platform linux/386 -v "$PWD:/work" -w /work helix-i386-dev:local sh -c '
   set -e
   TMPDIR=/work/target/Debug CC=clang ./scripts/test-helix-c.sh
@@ -173,9 +173,14 @@ CLANG_FORMAT_PATH="$CLANG_FORMAT_PATH" CHECK_MODIFIED_ONLY=1 ./scripts/check-lin
 
 ---
 
-## 3. Full Doubling-Ladder Runtime Benchmark Gate (`16M -> 12G`)
+## 3. Mandatory Pre-Push Local Performance Gate (>= 60s Sustained, Quiet Host)
 
-Whenever changing pacing, region sizing, card sweeping, work stealing, Old Mark / Phase-4 concurrency, or STW root scanning, run a **quiet** (zero competing background CPU tasks) full **2x heap-doubling sweep** rather than spot-checking only 1–2 heap sizes:
+Before **every** push touching Helix GC C/Scala runtime, lowering, or scheduling paths, relink fresh ReleaseFast binaries and pass the local performance gates on a **100% quiet host** (zero competing builds, Docker containers, or background CPU tasks) with **at least 60 seconds per measurement run** (10s spot-checks are too short to expose sustained drift, leaks, or rare livelocks/hangs):
+
+- **gRPC STW/TTSP Regression Gate (`scripts/check-helix-ttsp-gate.py --run-gate`)**: default `--duration 60` (`warmup=5s`, `3` rounds, `128M`, `--nprocs 2`, `--diag-us 1000`) across `echo`, `nested`, `server_stream` (`c=8, 32`), verifying zero fatal anomalies/crashes/timeouts, zero `full_stw`, zero zero-CSet storms, zero `old_crdt_stw`, and non-regression against baseline.
+- **Core Sustained & Flagship Suites (`bench/helix/suites/`)**: `medium_buf.py` (`60s/tier`), `game_loop.py` (`60s` real-time frame count per tier: `3000@50fps` / `3600@60fps` / `7200@120fps`), `http4s_doubling.py` (`60s/phase`), paired with `sjsonnet.py` (multi-rep flagship + 2x doubling-ladder SHA-256 bit-identical correctness & latency gate).
+
+Whenever changing pacing, region sizing, card sweeping, work stealing, Old Mark / Phase-4 concurrency, or STW root scanning, run the full **2x heap-doubling sweep** rather than spot-checking only 1–2 heap sizes:
 
 - **Doubling Ladder (11 Tiers)**: `16M -> 32M -> 64M -> 128M -> 256M -> 512M -> 1G -> 2G -> 4G -> 8G -> 12G` (scaling live Old-gen sessions proportionally at each step to maintain realistic ~22–44% live occupancy while exercising both Young GC and Old Mark + Group Evacuation):
   - **`16M / 32M / 64M`**: tight reserve headroom, `regionSize = 256 KB`, active-region pool `1 -> 2` stripe threshold (`64` regions).
@@ -206,7 +211,7 @@ Whenever changing pacing, region sizing, card sweeping, work stealing, Old Mark 
 ### Stage 1 — Parallel Dual Independent Adversarial Review (Only After Stage 0 Is Clean)
 Run **both** independent reviewers in parallel against the exact diff and verification outputs (never pass the author's reasoning narrative):
 
-1. **Persistent Independent Review Subagent** (reuse a single read-only `research` subagent across passes & adjacent GC commits via `send_message` to preserve Helix codebase KV Cache; spawn fresh only when none exists, context becomes bloated, or switching subsystems):
+1. **Persistent Independent Review Subagent** (default model `Gemini Neon (XHigh)`; keep alive and reuse a single read-only `research` subagent across passes & adjacent GC commits via `send_message` to preserve Helix codebase KV Cache; spawn fresh only when none exists, context becomes bloated, or switching subsystems):
    - Provide ONLY modified file paths / `git diff` and test outputs; request a 6-dimension audit with `file:line` evidence and explicit `BLOCKER / MAJOR / MINOR` counts.
 2. **External `qodercli` Adversarial Review**:
    - Split diffs into `<= 25 KB` slices (plus full contents of new files) and pipe each slice into single-pass `qodercli` with bounded reasoning to prevent tool/thinking stalls:

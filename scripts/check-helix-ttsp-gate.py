@@ -317,14 +317,18 @@ def detect_zero_cset_storms(
     window_ns: int = 2_000_000,
     micro_pause_max_ns: int = 25_000,
     min_burst: int = 25,
+    max_storm_p75_gap_ns: int = 75_000,
 ) -> Dict[str, Any]:
-    """Detect bursts of >= min_burst tiny (<25us) `young_stw` pauses within 2ms.
+    """Detect bursts of >= min_burst tiny (<25us) `young_stw` pauses within 2ms
+    whose trailing `min_burst` subwindow has p75 inter-pause gap <= 75us.
 
     Contract: a 2-pause productive Young GC cycle requires mutator TLAB refill
-    + concurrent evacuation between STW pairs (~200-300us interval, <=15-20
-    STWs per 2ms), whereas a no-op `csetCount == 0` spin fires single-STW
-    Init-Young pauses back-to-back every ~15-35us (>=25..87 STWs per 2ms,
-    >12,500 STWs/sec). Validates CSV header column indices when present.
+    + concurrent evacuation between STW pairs (~100-300us interval -> p75 gap
+    >= 100us even on fast CPUs producing 26-30 micro-pauses/2ms), whereas a
+    no-op `csetCount == 0` spin fires single-STW Init-Young pauses back-to-back
+    every ~15-65us (>=25..87 STWs per 2ms, trailing p75 gap <= 75us even under
+    preemption jitter or when preceded by normal pauses). Validates CSV header
+    column indices when present.
     """
     micro_ts: List[int] = []
     if not csv_path.exists():
@@ -407,8 +411,17 @@ def detect_zero_cset_storms(
         if cnt >= min_burst and (
             last_counted_end < 0 or ts - last_counted_end > window_ns
         ):
-            storm_windows += 1
-            last_counted_end = ts
+            # Evaluate the trailing `min_burst` pauses inside `[left..right]`
+            # (inclusive) so normal pre-storm pauses earlier in the 2ms window
+            # cannot dilute `p75_gap` and mask a genuine spin burst.
+            sub_left = right - min_burst + 1
+            gaps = sorted(
+                micro_ts[i + 1] - micro_ts[i] for i in range(sub_left, right)
+            )
+            p75_gap = gaps[int((len(gaps) - 1) * 0.75)] if gaps else 0
+            if p75_gap <= max_storm_p75_gap_ns:
+                storm_windows += 1
+                last_counted_end = ts
 
     return {
         "schema_valid": True,
@@ -920,6 +933,9 @@ def run_live_gate(args: argparse.Namespace) -> int:
     if args.rounds < 1:
         print("ERROR: --rounds must be >= 1", file=sys.stderr)
         return 2
+    if args.warmup < 0 or args.duration < 1:
+        print("ERROR: --warmup must be >= 0 and --duration >= 1", file=sys.stderr)
+        return 2
     if args.nprocs < 0 or args.nprocs > 1024:
         print("ERROR: --nprocs must be in [0, 1024]", file=sys.stderr)
         return 2
@@ -1164,6 +1180,54 @@ def run_self_test() -> int:
         assert rep["runs"][0]["satb_fallbacks"] == 1
         assert rep["runs"][0]["gc_stats"]["crdt_cnt"] == 1
 
+        # Verify productive 2-pause Young GC pairs (26 micro-pauses in <2ms
+        # separated by 130us mutator intervals) do NOT false-positive as a
+        # back-to-back zero-CSet spin storm.
+        prod_csv = tdir / "productive_pairs.gc.csv"
+        prod_rows = ["event_type,phase,start_ns,ttsp_ns,work_ns,time_ns"]
+        for pair in range(13):
+            base_ns = 1_000_000_000 + pair * 150_000
+            prod_rows.append(f"stw_pause,young_stw,{base_ns},1000,3000,4000")
+            prod_rows.append(
+                f"stw_pause,young_stw,{base_ns + 20_000},1000,5000,6000"
+            )
+        prod_csv.write_text("\n".join(prod_rows) + "\n")
+        prod_st = detect_zero_cset_storms(prod_csv)
+        assert (
+            prod_st["max_burst_in_2ms"] == 26 and prod_st["storm_windows"] == 0
+        ), f"productive Young GC pairs false-positived as storm: {prod_st}"
+
+        # Verify a genuine 25-pause 30us spin burst immediately preceded by 9
+        # normal 130us pauses inside the same 2ms window IS still caught.
+        mixed_csv = tdir / "normal_then_storm.gc.csv"
+        mixed_rows = ["event_type,phase,start_ns,ttsp_ns,work_ns,time_ns"]
+        cur_ns = 1_000_000_000
+        for _ in range(9):
+            mixed_rows.append(f"stw_pause,young_stw,{cur_ns},1000,3000,4000")
+            cur_ns += 130_000
+        for _ in range(25):
+            mixed_rows.append(f"stw_pause,young_stw,{cur_ns},1000,3000,4000")
+            cur_ns += 30_000
+        mixed_csv.write_text("\n".join(mixed_rows) + "\n")
+        mixed_st = detect_zero_cset_storms(mixed_csv)
+        assert (
+            mixed_st["storm_windows"] >= 1
+        ), f"storm preceded by normal pauses escaped detection: {mixed_st}"
+
+        # Verify a jittered spin storm (20us base with 20% 90us scheduling
+        # spikes) IS still caught.
+        jitter_csv = tdir / "jittered_storm.gc.csv"
+        jitter_rows = ["event_type,phase,start_ns,ttsp_ns,work_ns,time_ns"]
+        cur_ns = 1_000_000_000
+        for idx in range(26):
+            jitter_rows.append(f"stw_pause,young_stw,{cur_ns},1000,3000,4000")
+            cur_ns += 90_000 if (idx % 5 == 4) else 20_000
+        jitter_csv.write_text("\n".join(jitter_rows) + "\n")
+        jitter_st = detect_zero_cset_storms(jitter_csv)
+        assert (
+            jitter_st["storm_windows"] >= 1
+        ), f"jittered zero-CSet storm escaped detection: {jitter_st}"
+
         # Verify fail-closed gate evaluator across clean + EVERY failure mode
         ns = argparse.Namespace(
             max_stw_p99_ms=1.5,
@@ -1363,7 +1427,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--warmup", type=int, default=5)
-    ap.add_argument("--duration", type=int, default=15)
+    ap.add_argument("--duration", type=int, default=60)
     ap.add_argument("--diag-us", type=int, default=1000)
     ap.add_argument("--max-stw-p99-ms", type=float, default=1.5)
     ap.add_argument("--max-stw-worst-ms", type=float, default=5.0)

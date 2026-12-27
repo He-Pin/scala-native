@@ -107,6 +107,7 @@ NOINLINE void scalanative_GC_shutdown(void) {
     if (self != NULL &&
         atomic_load_explicit(&self->state, memory_order_acquire) !=
             GC_MutatorThreadState_Unmanaged) {
+        HelixMutatorThread_PreFlushSatb(self);
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
     }
     HelixHeap_Shutdown(&helixHeap);

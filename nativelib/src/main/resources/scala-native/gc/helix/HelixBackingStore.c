@@ -78,10 +78,23 @@ static void helixBsHintHugePages(void *addr, size_t thpLen) {
 #endif
 }
 
-static void *helixBsMapTagged(size_t size, bool isHeapData) {
 #if defined(__APPLE__) && defined(VM_MAKE_TAG)
-    unsigned int tag =
-        (unsigned int)(isHeapData ? HELIX_VM_TAG_HEAP : HELIX_VM_TAG_METADATA);
+static unsigned int helixBackingVmTag(HelixBackingKind kind) {
+    switch (kind) {
+    case HELIX_BACKING_HEAP:
+        return (unsigned int)HELIX_VM_TAG_HEAP;
+    case HELIX_BACKING_CONC_META:
+        return (unsigned int)HELIX_VM_TAG_CONC_METADATA;
+    case HELIX_BACKING_CORE_META:
+    default:
+        return (unsigned int)HELIX_VM_TAG_METADATA;
+    }
+}
+#endif
+
+static void *helixBsMapTagged(size_t size, HelixBackingKind kind) {
+#if defined(__APPLE__) && defined(VM_MAKE_TAG)
+    unsigned int tag = helixBackingVmTag(kind);
     int savedErrno = errno;
 #ifdef __clang_analyzer__
     // Apple's documented MAP_ANON VM tag uses bit 31 in `fd`, which triggers a
@@ -100,14 +113,15 @@ static void *helixBsMapTagged(size_t size, bool isHeapData) {
     }
     errno = savedErrno;
 #else
-    (void)isHeapData;
+    (void)kind;
 #endif
     return (void *)memoryMap(size);
 }
 
 static void *helixOsReserve(void *ctx, size_t size, size_t alignment,
-                            bool isHeapData, bool thpEnabled, const char *tag,
-                            void **outRawHandle, size_t *outRawSize) {
+                            HelixBackingKind kind, bool thpEnabled,
+                            const char *tag, void **outRawHandle,
+                            size_t *outRawSize) {
     (void)ctx;
     size_t pageSize = (size_t)getPageSize();
     if (pageSize == 0U) {
@@ -121,7 +135,7 @@ static void *helixOsReserve(void *ctx, size_t size, size_t alignment,
         return NULL;
     }
     if (effAlign <= pageSize) {
-        void *mem = helixBsMapTagged(rounded, isHeapData);
+        void *mem = helixBsMapTagged(rounded, kind);
         if (mem == NULL) {
             return NULL;
         }
@@ -137,7 +151,7 @@ static void *helixOsReserve(void *ctx, size_t size, size_t alignment,
     if (allocSize < rounded) {
         return NULL;
     }
-    void *raw = helixBsMapTagged(allocSize, isHeapData);
+    void *raw = helixBsMapTagged(allocSize, kind);
     if (raw == NULL) {
         return NULL;
     }
@@ -217,10 +231,10 @@ static bool helixIsPowerOfTwo(size_t v) {
 }
 
 static void *helixArenaReserve(void *ctx, size_t size, size_t alignment,
-                               bool isHeapData, bool thpEnabled,
+                               HelixBackingKind kind, bool thpEnabled,
                                const char *tag, void **outRawHandle,
                                size_t *outRawSize) {
-    (void)isHeapData;
+    (void)kind;
     (void)thpEnabled;
     (void)tag;
     HelixBackingArena *arena = (HelixBackingArena *)ctx;
@@ -323,10 +337,10 @@ static void *helixStdlibReallocAdapter(void *userCtx, void *ptr, size_t size) {
 }
 
 static void *helixReallocReserve(void *ctx, size_t size, size_t alignment,
-                                 bool isHeapData, bool thpEnabled,
+                                 HelixBackingKind kind, bool thpEnabled,
                                  const char *tag, void **outRawHandle,
                                  size_t *outRawSize) {
-    (void)isHeapData;
+    (void)kind;
     (void)thpEnabled;
     (void)tag;
     HelixBackingReallocCtx *rctx = (HelixBackingReallocCtx *)ctx;

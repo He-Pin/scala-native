@@ -9,7 +9,7 @@ Covers 4 real high-frequency workloads on the exact same Scala Native baseline
   4. Heavy AST batch CLI (scalafmt --test over repository Scala sources)
 
 Protocol:
-  - Warmup 5s + Sampling 15s (configurable), >= 3 rounds median
+  - Warmup 5s + Sampling 60s (configurable), >= 3 rounds median
   - Strict 0-error & payload/output consistency verification
   - Records QPS, msg/s, p50/p95/p99/max, peak RSS, binary & IR sizes, IR/clang timings
   - Raw GC_STATS_FILE CSV parsing split into young_stw / old_group_stw / old_mark_stw / full_stw
@@ -273,6 +273,15 @@ def run_grpc_round(
                         if time.monotonic() >= lg_deadline:
                             lg_timed_out = True
                             extra_anomalies.append(f"LOADGEN_TIMEOUT({warmup_s + duration_s + 30}s)")
+                            if sys.platform == "darwin" and os.path.exists("/usr/bin/sample") and srv.poll() is None:
+                                try:
+                                    subprocess.run(
+                                        ["/usr/bin/sample", str(srv.pid), "1", "-f", str(run_dir / f"{tag}.hang.sample.log")],
+                                        capture_output=True,
+                                        timeout=5,
+                                    )
+                                except Exception:
+                                    pass
                             lg.kill()
                             break
                         time.sleep(0.15)
@@ -521,7 +530,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Helix vs Commix HTTP/2 gRPC + scalafmt Stress Suite")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--warmup", type=int, default=5)
-    ap.add_argument("--duration", type=int, default=15)
+    ap.add_argument("--duration", type=int, default=60)
     ap.add_argument("--heaps", default="64M,256M,1G", help="Comma-separated heap sizes for gRPC scenes")
     ap.add_argument("--scalafmt-heaps", default="128M,512M", help="Comma-separated heap sizes for scalafmt")
     ap.add_argument("--scenes", default="echo,nested,server_stream,bidi_stream,scalafmt")

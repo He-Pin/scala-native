@@ -177,8 +177,12 @@ size_t scalanative_GC_get_free_heapsize() {
 // The lock keeps the heap from growing or shrinking in between
 void scalanative_GC_get_heap_usage(size_t *total, size_t *free) {
     BlockAllocator_Acquire(&blockAllocator);
-    *total = scalanative_GC_get_total_heapsize();
-    *free = scalanative_GC_get_free_heapsize();
+    if (total != NULL) {
+        *total = scalanative_GC_get_total_heapsize();
+    }
+    if (free != NULL) {
+        *free = scalanative_GC_get_free_heapsize();
+    }
     BlockAllocator_Release(&blockAllocator);
 }
 

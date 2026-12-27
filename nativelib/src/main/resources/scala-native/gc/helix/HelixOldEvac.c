@@ -1274,6 +1274,12 @@ static void helix_servicePreemptedYoungInOldPhase4(HelixHeap *heap,
         // guaranteed `csetCount == 0` STW instead of finishing Group g.
         return;
     }
+    if (HelixCollector_IsSparseSurvivorPingPong(
+            heap, commNow,
+            atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed),
+            freeNow)) {
+        return;
+    }
     uint32_t reserveR = HelixHeap_MinFreeReserveRegions(heap);
     uint32_t skipsNow = atomic_load_explicit(&heap->consecutiveYoungSkips,
                                              memory_order_acquire);
@@ -1324,6 +1330,7 @@ static void helix_runPreemptibleOldPhase4Task(HelixHeap *heap,
             break;
         size_t remaining = totalUnits - cur;
         if (callerIsMutator) {
+            HelixMutatorThread_PreFlushSatb(currentMutatorThread);
             HelixMutatorThread_SwitchState(currentMutatorThread,
                                            GC_MutatorThreadState_Unmanaged);
         }
@@ -1881,7 +1888,13 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                 helix_waitYoungGcIdle(heap, callerIsMutator);
             } else if (atomic_exchange_explicit(&heap->bgRequestYoung, false,
                                                 memory_order_acq_rel) &&
-                       !HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
+                       !HelixHeap_HasUsableRecycledGapHeadroom(heap) &&
+                       !HelixCollector_IsSparseSurvivorPingPong(
+                           heap, HelixHeap_CommittedRegions(heap),
+                           atomic_load_explicit(&heap->youngRegionCount,
+                                                memory_order_acquire),
+                           atomic_load_explicit(&heap->freeRegionCount,
+                                                memory_order_acquire))) {
                 HelixCollector_CollectYoung(heap, callerIsMutator);
             }
             if (++preclearYields >= 4U) {
@@ -1915,7 +1928,13 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                 helix_waitYoungGcIdle(heap, callerIsMutator);
             } else if (atomic_exchange_explicit(&heap->bgRequestYoung, false,
                                                 memory_order_acq_rel) &&
-                       !HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
+                       !HelixHeap_HasUsableRecycledGapHeadroom(heap) &&
+                       !HelixCollector_IsSparseSurvivorPingPong(
+                           heap, HelixHeap_CommittedRegions(heap),
+                           atomic_load_explicit(&heap->youngRegionCount,
+                                                memory_order_acquire),
+                           atomic_load_explicit(&heap->freeRegionCount,
+                                                memory_order_acquire))) {
                 HelixCollector_CollectYoung(heap, callerIsMutator);
             }
             if (++preclearYields >= 4U) {
@@ -2105,7 +2124,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     }
 
     uint64_t markTraceSid =
-        UNLIKELY(HelixTrace_IsEnabled()) ? HelixTrace_NextId() : 0ULL;
+        UNLIKELY(HelixTrace_IsRecording()) ? HelixTrace_NextId() : 0ULL;
     if (UNLIKELY(markTraceSid != 0ULL)) {
         HelixTrace_ConcBegin(HELIX_TRACE_CONC_OLD_MARK, markTraceSid);
     }
@@ -2147,13 +2166,20 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                 helix_waitYoungGcIdle(heap, callerIsMutator);
             } else if (atomic_exchange_explicit(&heap->bgRequestYoung, false,
                                                 memory_order_acq_rel) &&
-                       !HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
+                       !HelixHeap_HasUsableRecycledGapHeadroom(heap) &&
+                       !HelixCollector_IsSparseSurvivorPingPong(
+                           heap, HelixHeap_CommittedRegions(heap),
+                           atomic_load_explicit(&heap->youngRegionCount,
+                                                memory_order_acquire),
+                           atomic_load_explicit(&heap->freeRegionCount,
+                                                memory_order_acquire))) {
                 HelixCollector_CollectYoung(heap, callerIsMutator);
             }
             continue;
         }
 
         if (callerIsMutator) {
+            HelixMutatorThread_PreFlushSatb(currentMutatorThread);
             HelixMutatorThread_SwitchState(currentMutatorThread,
                                            GC_MutatorThreadState_Unmanaged);
         }
@@ -2180,7 +2206,13 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                 helix_waitYoungGcIdle(heap, callerIsMutator);
             } else if (atomic_exchange_explicit(&heap->bgRequestYoung, false,
                                                 memory_order_acq_rel) &&
-                       !HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
+                       !HelixHeap_HasUsableRecycledGapHeadroom(heap) &&
+                       !HelixCollector_IsSparseSurvivorPingPong(
+                           heap, HelixHeap_CommittedRegions(heap),
+                           atomic_load_explicit(&heap->youngRegionCount,
+                                                memory_order_acquire),
+                           atomic_load_explicit(&heap->freeRegionCount,
+                                                memory_order_acquire))) {
                 HelixCollector_CollectYoung(heap, callerIsMutator);
             }
             continue;
@@ -2306,7 +2338,7 @@ final_mark_in_stw:;
         HelixSynchronizer_Release(callerIsMutator);
 
         uint64_t weakTraceSid =
-            UNLIKELY(HelixTrace_IsEnabled()) ? HelixTrace_NextId() : 0ULL;
+            UNLIKELY(HelixTrace_IsRecording()) ? HelixTrace_NextId() : 0ULL;
         if (UNLIKELY(weakTraceSid != 0ULL)) {
             HelixTrace_ConcBegin(HELIX_TRACE_CONC_WEAK_REF, weakTraceSid);
         }
@@ -2645,7 +2677,10 @@ final_mark_in_stw:;
                 preYoungR > preNonEvacY ? (preYoungR - preNonEvacY) : 0U;
             uint32_t preFreeR = atomic_load_explicit(&heap->freeRegionCount,
                                                      memory_order_relaxed);
-            if (preEvacYoungR >= 8U && preEvacYoungR * 2U >= preFreeR) {
+            if (preEvacYoungR >= 8U && preEvacYoungR * 2U >= preFreeR &&
+                !HelixCollector_IsSparseSurvivorPingPong(
+                    heap, HelixHeap_CommittedRegions(heap), preYoungR,
+                    preFreeR)) {
                 HelixCollector_CollectYoung(heap, callerIsMutator);
             }
 
@@ -2999,7 +3034,7 @@ final_mark_in_stw:;
             // Enable cursor-resumable Young GC preemption across Phase 4.2,
             // Phase 4.3, and Phase 4.3b.
             uint64_t evacTraceSid =
-                UNLIKELY(HelixTrace_IsEnabled()) ? HelixTrace_NextId() : 0ULL;
+                UNLIKELY(HelixTrace_IsRecording()) ? HelixTrace_NextId() : 0ULL;
             if (UNLIKELY(evacTraceSid != 0ULL)) {
                 HelixTrace_ConcBegin(HELIX_TRACE_CONC_OLD_EVAC, evacTraceSid);
             }
@@ -3024,6 +3059,7 @@ final_mark_in_stw:;
             // To-Space objects from Group g before Finish-Group-g STW.
             while (!HelixWorkQueue_IsEmpty(&heap->oldLvbCopyQueue)) {
                 if (callerIsMutator) {
+                    HelixMutatorThread_PreFlushSatb(currentMutatorThread);
                     HelixMutatorThread_SwitchState(
                         currentMutatorThread, GC_MutatorThreadState_Unmanaged);
                 }

@@ -111,7 +111,8 @@ static inline void HelixObject_AssertLockWords(const Object *obj,
 #ifdef SCALANATIVE_COMPACT_OBJECT_HEADER
     uint32_t objectLock = (uint32_t)headerWord;
 #else
-    uint32_t objectLock = Object_LockWord(obj);
+    uint32_t objectLock =
+        __atomic_load_n(&obj->header.lockWord, __ATOMIC_ACQUIRE);
 #endif
     const Rtti *rtti = HelixObject_RttiFromHeader(headerWord);
     uint32_t classLock = Object_LockWord((const Object *)rtti);
@@ -119,6 +120,20 @@ static inline void HelixObject_AssertLockWords(const Object *obj,
     uint32_t cLow = classLock & LOCK_WORD_STATE_MASK;
     bool badObj =
         (oLow & 0x3U) == 0x3U || ((oLow & 0x4U) != 0U && (oLow & 0x3U) != 0x1U);
+#ifdef USES_SEPARATE_LOCKWORD
+    // Under separate-lockWord builds, `evacuateObjectCore` installs the
+    // forwarding pointer in `obj->header` (`acq_rel`) and then seals
+    // `obj->header.lockWord` to `HELIX_FORWARDING_TAG` (`seq_cst`). A
+    // concurrent observer that loaded `headerWord` before forwarding may read
+    // that seal here; acquire-rechecking `obj->header` proves `obj` is now
+    // legitimately forwarded (whereas a corrupted 0x3 on a live object still
+    // aborts).
+    if (UNLIKELY(
+            badObj && objectLock == (uint32_t)HELIX_FORWARDING_TAG &&
+            HelixObject_IsForwardedWord(HelixObject_LoadHeaderAcquire(obj)))) {
+        badObj = false;
+    }
+#endif
     bool badCls =
         (cLow & 0x3U) == 0x3U || ((cLow & 0x4U) != 0U && (cLow & 0x3U) != 0x1U);
     if (badObj || badCls) {
@@ -138,12 +153,15 @@ static inline void HelixObject_AssertLockWords(const Object *obj,
 // Compact Object Headers (where non-atomic Object_Rtti() would observe
 // forwarding bits in lockWord/reserved and abort ObjectHeader_CheckReserved).
 static inline Rtti *HelixObject_SafeRtti(const Object *obj) {
-    uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
-    if (HelixObject_IsForwardedWord(h)) {
-        Object *fwd = HelixObject_ForwardedAddr(h);
-        h = HelixObject_LoadHeaderAcquire(fwd);
+    const Object *target = obj;
+    uintptr_t h = HelixObject_LoadHeaderAcquire(target);
+    for (int hop = 0; hop < 2 && UNLIKELY(HelixObject_IsForwardedWord(h));
+         hop++) {
+        target = HelixObject_ForwardedAddr(h);
+        h = HelixObject_LoadHeaderAcquire(target);
     }
-    HelixObject_AssertLockWords(obj, h);
+    assert(!HelixObject_IsForwardedWord(h));
+    HelixObject_AssertLockWords(target, h);
     return HelixObject_RttiFromHeader(h);
 }
 
