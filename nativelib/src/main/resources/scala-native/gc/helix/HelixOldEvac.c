@@ -2102,7 +2102,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     }
 
     uint64_t markTraceSid =
-        UNLIKELY(HelixTrace_IsEnabled()) ? HelixTrace_NextId() : 0ULL;
+        UNLIKELY(HelixTrace_IsRecording()) ? HelixTrace_NextId() : 0ULL;
     if (UNLIKELY(markTraceSid != 0ULL)) {
         HelixTrace_ConcBegin(HELIX_TRACE_CONC_OLD_MARK, markTraceSid);
     }
@@ -2303,7 +2303,7 @@ final_mark_in_stw:;
         HelixSynchronizer_Release(callerIsMutator);
 
         uint64_t weakTraceSid =
-            UNLIKELY(HelixTrace_IsEnabled()) ? HelixTrace_NextId() : 0ULL;
+            UNLIKELY(HelixTrace_IsRecording()) ? HelixTrace_NextId() : 0ULL;
         if (UNLIKELY(weakTraceSid != 0ULL)) {
             HelixTrace_ConcBegin(HELIX_TRACE_CONC_WEAK_REF, weakTraceSid);
         }
@@ -2980,7 +2980,7 @@ final_mark_in_stw:;
             // Enable cursor-resumable Young GC preemption across Phase 4.2,
             // Phase 4.3, and Phase 4.3b.
             uint64_t evacTraceSid =
-                UNLIKELY(HelixTrace_IsEnabled()) ? HelixTrace_NextId() : 0ULL;
+                UNLIKELY(HelixTrace_IsRecording()) ? HelixTrace_NextId() : 0ULL;
             if (UNLIKELY(evacTraceSid != 0ULL)) {
                 HelixTrace_ConcBegin(HELIX_TRACE_CONC_OLD_EVAC, evacTraceSid);
             }

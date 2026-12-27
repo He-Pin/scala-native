@@ -236,8 +236,8 @@ int main(void) {
     size_t rAl = (size_t)1U << rAlPow;
     void *rh1 = NULL;
     size_t rrs1 = 0U;
-    void *rp1 =
-        rStore.reserve(rStore.ctx, rSz, rAl, true, false, "pd1", &rh1, &rrs1);
+    void *rp1 = rStore.reserve(rStore.ctx, rSz, rAl, HELIX_BACKING_HEAP, false,
+                               "pd1", &rh1, &rrs1);
     assert(rp1 != NULL);
     assert(((uintptr_t)rp1 & (rAl - 1U)) == 0U);
     assert(rCtx.activeAllocCount == 1U);
@@ -245,13 +245,33 @@ int main(void) {
     assert(!mrs.sawZeroAllocOnNull);
     // Budget violation must fail cleanly without touching live or mock state.
     uint32_t callsBeforeFail = mrs.totalCalls;
-    assert(rStore.reserve(rStore.ctx, 384U, rAl, false, false, "pdOom", NULL,
-                          NULL) == NULL);
+    assert(rStore.reserve(rStore.ctx, 384U, rAl, HELIX_BACKING_CORE_META, false,
+                          "pdOom", NULL, NULL) == NULL);
     assert(rCtx.activeAllocCount == 1U);
     assert(rCtx.activeBytes == rrs1);
     assert(mrs.liveAllocs == 1U);
     assert(mrs.totalCalls == callsBeforeFail);
     rStore.unmap(rStore.ctx, rp1, rSz, rh1, rrs1);
+    assert(rCtx.activeAllocCount == 0U);
+    assert(rCtx.activeBytes == 0U);
+    assert(mrs.liveAllocs == 0U);
+    assert(!mrs.sawZeroAllocOnNull);
+
+    // Also prove HELIX_BACKING_CONC_META (lazy Old concurrent metadata) honors
+    // the exact same alignment, budget, and 0-leak release invariants.
+    void *rh2 = NULL;
+    size_t rrs2 = 0U;
+    void *rp2 = rStore.reserve(rStore.ctx, rSz, rAl, HELIX_BACKING_CONC_META,
+                               false, "pdConc", &rh2, &rrs2);
+    assert(rp2 != NULL);
+    assert(((uintptr_t)rp2 & (rAl - 1U)) == 0U);
+    assert(rCtx.activeAllocCount == 1U);
+    assert(rCtx.activeBytes == rrs2 && rCtx.activeBytes <= 384U);
+    assert(rStore.reserve(rStore.ctx, 384U, rAl, HELIX_BACKING_CONC_META, false,
+                          "pdConcOom", NULL, NULL) == NULL);
+    assert(rCtx.activeAllocCount == 1U);
+    assert(rCtx.activeBytes == rrs2);
+    rStore.unmap(rStore.ctx, rp2, rSz, rh2, rrs2);
     assert(rCtx.activeAllocCount == 0U);
     assert(rCtx.activeBytes == 0U);
     assert(mrs.liveAllocs == 0U);

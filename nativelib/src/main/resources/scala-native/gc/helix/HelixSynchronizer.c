@@ -415,9 +415,11 @@ static uint64_t helixCurStwStartNs HELIX_GUARDED_BY(synchronizerLock) = 0;
 static uint64_t helixCurStwStoppedNs HELIX_GUARDED_BY(synchronizerLock) = 0;
 #endif
 static uint64_t helixDiagSlowStwNs = 0ULL;
-#ifdef SCALANATIVE_MULTITHREADING_ENABLED
-static atomic_uint_fast64_t helixTraceNextSid = 1ULL;
+static bool helixCurTraceActive HELIX_GUARDED_BY(synchronizerLock) = false;
 static uint64_t helixCurTraceSid HELIX_GUARDED_BY(synchronizerLock) = 0ULL;
+static const char *
+    helixCurTracePhaseName HELIX_GUARDED_BY(synchronizerLock) = "stw";
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
 
 typedef struct HelixStwDiagBreakdown {
     bool active;
@@ -458,18 +460,24 @@ static HelixStwDiagBreakdown helixCurDiag HELIX_GUARDED_BY(synchronizerLock) = {
 
 uint64_t HelixSynchronizer_DiagSlowStwNs(void) { return helixDiagSlowStwNs; }
 
-static const char *helixStwLabel(const HelixStwRecord *r) {
-    if (r->phase == HELIX_PHASE_FULL_STW)
+static const char *helixStwPhaseName(int phase, bool youngActive,
+                                     bool oldActive) {
+    if (phase == HELIX_PHASE_FULL_STW)
         return "full_stw";
-    if (r->youngActive)
+    if (youngActive)
         return "young_stw";
-    if (r->phase == HELIX_PHASE_OLD_EVAC_GROUP)
+    if (phase == HELIX_PHASE_OLD_EVAC_GROUP)
         return "old_group_stw";
-    if (r->phase == HELIX_PHASE_OLD_BUILD_RSET)
+    if (phase == HELIX_PHASE_OLD_BUILD_RSET)
         return "old_crdt_stw";
-    if (r->oldActive || r->phase == HELIX_PHASE_OLD_MARK)
+    if (oldActive || phase == HELIX_PHASE_OLD_MARK)
         return "old_mark_stw";
     return "stw";
+}
+
+static const char *helixStwLabel(const HelixStwRecord *r) {
+    return helixStwPhaseName(r->phase, r->youngActive != 0U,
+                             r->oldActive != 0U);
 }
 
 void HelixSynchronizer_RecordConcurrentPhase(const char *phaseLabel,
@@ -648,6 +656,9 @@ static void helixStwStatsAfterForkChild(void) HELIX_NO_THREAD_SAFETY_ANALYSIS {
     atomic_store_explicit(&helixStwStatsEnabled, false, memory_order_release);
     helixStwStatsFile = NULL;
     helixStwBufCount = 0;
+    helixCurTraceActive = false;
+    helixCurTraceSid = 0ULL;
+    helixCurTracePhaseName = "stw";
 }
 #endif
 
@@ -1635,15 +1646,40 @@ static void awaitLifecycleWaiters(void) {
     }
 }
 
+static inline uintptr_t helixMutatorThreadHandle(const MutatorThread *t) {
+    if (t == NULL) {
+        return (uintptr_t)0U;
+    }
+#ifdef _WIN32
+    return (uintptr_t)t->threadHandle;
+#else
+    return (uintptr_t)t->thread;
+#endif
+}
+
 static void acquireCommonLocked(bool callerIsMutator)
     HELIX_REQUIRES(synchronizerLock) {
     awaitLifecycleWaiters();
-    int tracePhase =
-        atomic_load_explicit(&helixHeap.phase, memory_order_relaxed);
-    helixCurTraceSid = atomic_fetch_add_explicit(&helixTraceNextSid, 1ULL,
-                                                 memory_order_relaxed);
-    HelixTrace_StwBegin(tracePhase, helixCurTraceSid);
+    bool traceEnabled = UNLIKELY(HelixTrace_IsRecording());
+    if (UNLIKELY(traceEnabled)) {
+        int tracePhase =
+            atomic_load_explicit(&helixHeap.phase, memory_order_relaxed);
+        bool traceYoung = atomic_load_explicit(&helixHeap.youngGcActive,
+                                               memory_order_relaxed);
+        bool traceOld =
+            atomic_load_explicit(&helixHeap.oldGcActive, memory_order_relaxed);
+        helixCurTracePhaseName =
+            helixStwPhaseName(tracePhase, traceYoung, traceOld);
+        helixCurTraceSid = HelixTrace_NextId();
+        helixCurTraceActive = true;
+        HelixTrace_StwBegin(helixCurTracePhaseName, helixCurTraceSid);
+    } else {
+        helixCurTraceActive = false;
+        helixCurTraceSid = 0ULL;
+        helixCurTracePhaseName = "stw";
+    }
     bool diag = UNLIKELY(helixDiagSlowStwNs > 0ULL);
+    bool trackStraggler = UNLIKELY(diag || traceEnabled);
     helixCurStwStartNs = Time_current_nanos();
     uint64_t dT0 = diag ? helixCurStwStartNs : 0ULL;
     HelixMutatorThreads_LockRead();
@@ -1678,6 +1714,7 @@ static void acquireCommonLocked(bool callerIsMutator)
     uint64_t totalSpinAccumNs = 0ULL;
     uint64_t curTargetStartNs = 0ULL;
     uint64_t maxTargetWaitNs = 0ULL;
+    uintptr_t maxTargetHandle = (uintptr_t)0U;
     MutatorThread *timedTarget = NULL;
     int dConcW = 0;
     uint32_t dDrains = 0U;
@@ -1716,6 +1753,8 @@ static void acquireCommonLocked(bool callerIsMutator)
         dFreeR = atomic_load_explicit(&helixHeap.freeRegionCount,
                                       memory_order_relaxed);
         dCommR = HelixHeap_CommittedRegions(&helixHeap);
+    }
+    if (UNLIKELY(trackStraggler)) {
         HelixMutatorThreads_ForEach(it) {
             mutatorCount++;
             if (it != self && !HelixMutatorThread_IsAtSafepoint(it)) {
@@ -1734,7 +1773,7 @@ static void acquireCommonLocked(bool callerIsMutator)
     while (scanCursor != NULL) {
         if (scanCursor == self ||
             HelixMutatorThread_IsAtSafepoint(scanCursor)) {
-            if (UNLIKELY(diag && timedTarget == scanCursor &&
+            if (UNLIKELY(trackStraggler && timedTarget == scanCursor &&
                          curTargetStartNs > 0ULL)) {
                 uint64_t tDone = Time_current_nanos();
                 uint64_t wNs = tDone >= curTargetStartNs
@@ -1742,6 +1781,7 @@ static void acquireCommonLocked(bool callerIsMutator)
                                    : 0ULL;
                 if (wNs > maxTargetWaitNs) {
                     maxTargetWaitNs = wNs;
+                    maxTargetHandle = helixMutatorThreadHandle(scanCursor);
                 }
                 timedTarget = NULL;
                 curTargetStartNs = 0ULL;
@@ -1763,7 +1803,7 @@ static void acquireCommonLocked(bool callerIsMutator)
             scanCursor = scanCursor->next;
             continue;
         }
-        if (UNLIKELY(diag && timedTarget != scanCursor)) {
+        if (UNLIKELY(trackStraggler && timedTarget != scanCursor)) {
             timedTarget = scanCursor;
             curTargetStartNs = Time_current_nanos();
         }
@@ -1814,6 +1854,8 @@ static void acquireCommonLocked(bool callerIsMutator)
                 // restarting `scanCursor` from the list head so any newly
                 // registered thread cannot race past `stopThreads = true`.
                 HelixSynchronizer_AsymmetricHeavyBarrier();
+                timedTarget = NULL;
+                curTargetStartNs = 0ULL;
                 scanCursor = helixMutatorThreads;
                 continue;
             }
@@ -1869,7 +1911,7 @@ static void acquireCommonLocked(bool callerIsMutator)
                 if (HelixMutatorThread_IsAtSafepoint(target)) {
                     atomic_store_explicit(&g_helixTtspTarget, 0U,
                                           memory_order_relaxed);
-                    if (UNLIKELY(diag && timedTarget == target &&
+                    if (UNLIKELY(trackStraggler && timedTarget == target &&
                                  curTargetStartNs > 0ULL)) {
                         uint64_t tDone = Time_current_nanos();
                         uint64_t wNs = tDone >= curTargetStartNs
@@ -1877,6 +1919,7 @@ static void acquireCommonLocked(bool callerIsMutator)
                                            : 0ULL;
                         if (wNs > maxTargetWaitNs) {
                             maxTargetWaitNs = wNs;
+                            maxTargetHandle = helixMutatorThreadHandle(target);
                         }
                         timedTarget = NULL;
                         curTargetStartNs = 0ULL;
@@ -1928,8 +1971,21 @@ static void acquireCommonLocked(bool callerIsMutator)
     }
     atomic_store_explicit(&HelixSynchronizer_ttspActive, false,
                           memory_order_release);
-    HelixTrace_StwStopped(tracePhase, helixCurTraceSid);
     helixCurStwStoppedNs = Time_current_nanos();
+    if (UNLIKELY(helixCurTraceActive)) {
+        uint64_t ttspNs = helixCurStwStoppedNs >= helixCurStwStartNs
+                              ? (helixCurStwStoppedNs - helixCurStwStartNs)
+                              : 0ULL;
+        uint64_t stragThreshNs = HelixTrace_StragglerThresholdNs();
+        if (UNLIKELY(stragThreshNs > 0ULL &&
+                     (ttspNs >= stragThreshNs ||
+                      maxTargetWaitNs >= stragThreshNs))) {
+            HelixTrace_TtspStraggler(helixCurTraceSid, helixCurTracePhaseName,
+                                     ttspNs, maxTargetWaitNs, maxTargetHandle,
+                                     firstActive, mutatorCount);
+        }
+        HelixTrace_StwStopped(helixCurTracePhaseName, helixCurTraceSid);
+    }
     if (diag) {
         helixCurDiag.active = true;
         helixCurDiag.lockNs = dT1 >= dT0 ? (dT1 - dT0) : 0ULL;
@@ -2042,7 +2098,6 @@ void HelixSynchronizer_Release(bool callerIsMutator)
     if (self != NULL) {
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Managed);
     }
-    HelixTrace_StwEnd(helixCurTraceSid);
     HelixMutatorThreads_UnlockRead();
     HelixStwRecord flushBatch[HELIX_STW_STATS_BATCH];
     size_t flushCount = 0;
@@ -2069,6 +2124,21 @@ void HelixSynchronizer_Release(bool callerIsMutator)
             atomic_load_explicit(&helixHeap.oldGcActive, memory_order_relaxed)
                 ? 1U
                 : 0U;
+        if (UNLIKELY(helixCurTraceActive)) {
+            uint32_t freeReg = atomic_load_explicit(&helixHeap.freeRegionCount,
+                                                    memory_order_acquire);
+            uint32_t commReg = HelixHeap_CommittedRegions(&helixHeap);
+            if (freeReg > commReg) {
+                freeReg = commReg;
+            }
+            uint32_t pinReg = atomic_load_explicit(
+                &helixHeap.lastYoungPinnedRegions, memory_order_relaxed);
+            // Use `helixStwLabel(&rec)` (post-work phase) so pauses that set
+            // `HELIX_PHASE_FULL_STW` inside STW emit `"full_stw"` cleanly.
+            HelixTrace_StwEnd(helixCurTraceSid, helixStwLabel(&rec), rec.ttspNs,
+                              rec.workNs, freeReg, commReg, pinReg);
+            helixCurTraceActive = false;
+        }
         helixRecordPauseInfoLocked(&rec);
         if (UNLIKELY(helixCurDiag.active && helixDiagSlowStwNs > 0ULL &&
                      rec.totalNs >= helixDiagSlowStwNs)) {
@@ -2188,8 +2258,30 @@ void HelixSynchronizer_NotifyMutatorSafepoint(const void *mutatorThread) {
 }
 void HelixSynchronizer_YieldForPendingStw(void) {}
 
+static void stAcquireTraceBeginLocked(void) HELIX_REQUIRES(synchronizerLock) {
+    if (UNLIKELY(HelixTrace_IsRecording())) {
+        int tracePhase =
+            atomic_load_explicit(&helixHeap.phase, memory_order_relaxed);
+        bool traceYoung = atomic_load_explicit(&helixHeap.youngGcActive,
+                                               memory_order_relaxed);
+        bool traceOld =
+            atomic_load_explicit(&helixHeap.oldGcActive, memory_order_relaxed);
+        helixCurTracePhaseName =
+            helixStwPhaseName(tracePhase, traceYoung, traceOld);
+        helixCurTraceSid = HelixTrace_NextId();
+        helixCurTraceActive = true;
+        HelixTrace_StwBegin(helixCurTracePhaseName, helixCurTraceSid);
+        HelixTrace_StwStopped(helixCurTracePhaseName, helixCurTraceSid);
+    } else {
+        helixCurTraceActive = false;
+        helixCurTraceSid = 0ULL;
+        helixCurTracePhaseName = "stw";
+    }
+}
+
 bool HelixSynchronizer_Acquire(void) HELIX_NO_THREAD_SAFETY_ANALYSIS {
     helix_mutex_lock(&synchronizerLock);
+    stAcquireTraceBeginLocked();
     helixCurStwStartNs = Time_current_nanos();
     if (currentMutatorThread != NULL) {
         HelixMutatorThread_SwitchState(currentMutatorThread,
@@ -2201,6 +2293,7 @@ bool HelixSynchronizer_Acquire(void) HELIX_NO_THREAD_SAFETY_ANALYSIS {
 void HelixSynchronizer_AcquireBlocking(bool callerIsMutator)
     HELIX_NO_THREAD_SAFETY_ANALYSIS {
     helix_mutex_lock(&synchronizerLock);
+    stAcquireTraceBeginLocked();
     helixCurStwStartNs = Time_current_nanos();
     if (callerIsMutator && currentMutatorThread != NULL) {
         HelixMutatorThread_SwitchState(currentMutatorThread,
@@ -2234,6 +2327,19 @@ void HelixSynchronizer_Release(bool callerIsMutator)
             atomic_load_explicit(&helixHeap.oldGcActive, memory_order_relaxed)
                 ? 1U
                 : 0U;
+        if (UNLIKELY(helixCurTraceActive)) {
+            uint32_t freeReg = atomic_load_explicit(&helixHeap.freeRegionCount,
+                                                    memory_order_acquire);
+            uint32_t commReg = HelixHeap_CommittedRegions(&helixHeap);
+            if (freeReg > commReg) {
+                freeReg = commReg;
+            }
+            uint32_t pinReg = atomic_load_explicit(
+                &helixHeap.lastYoungPinnedRegions, memory_order_relaxed);
+            HelixTrace_StwEnd(helixCurTraceSid, helixStwLabel(&rec), rec.ttspNs,
+                              rec.workNs, freeReg, commReg, pinReg);
+            helixCurTraceActive = false;
+        }
         helixRecordPauseInfoLocked(&rec);
         if (UNLIKELY(atomic_load_explicit(&helixStwStatsEnabled,
                                           memory_order_acquire))) {

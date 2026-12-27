@@ -28,6 +28,14 @@
 
 typedef void *(*HelixReallocFn)(void *userCtx, void *ptr, size_t size);
 
+// Semantic virtual-memory classification for OS VM attribution (e.g. Apple
+// Mach VM tags 247 / 248 / 249 in `vmmap`, `footprint`, and Instruments).
+typedef enum HelixBackingKind {
+    HELIX_BACKING_HEAP = 0,      // Object heap regions (tag 247)
+    HELIX_BACKING_CORE_META = 1, // Resident core & young metadata (tag 248)
+    HELIX_BACKING_CONC_META = 2, // Lazy Old mark/evac metadata (tag 249)
+} HelixBackingKind;
+
 typedef struct HelixBackingStore {
     const char *name;
     // True for virtual-memory backends (mmap / VirtualAlloc) where reserving
@@ -41,9 +49,9 @@ typedef struct HelixBackingStore {
     bool returnsZeroedMemory;
     // Optional hard physical byte cap (0 = OS/unbounded).
     size_t maxPhysicalBytes;
-    void *(*reserve)(void *ctx, size_t size, size_t alignment, bool isHeapData,
-                     bool thpEnabled, const char *tag, void **outRawHandle,
-                     size_t *outRawSize);
+    void *(*reserve)(void *ctx, size_t size, size_t alignment,
+                     HelixBackingKind kind, bool thpEnabled, const char *tag,
+                     void **outRawHandle, size_t *outRawSize);
     bool (*commit)(void *ctx, void *addr, size_t size);
     void (*unmap)(void *ctx, void *alignedAddr, size_t size, void *rawHandle,
                   size_t rawSize);
@@ -64,9 +72,13 @@ typedef struct HelixBackingMapping {
 #define HELIX_MAX_BACKING_MAPPINGS 64U
 
 // Apple Mach VM user tags (240..255 application range) for `vmmap`,
-// `footprint`, and Xcode Instruments Allocations / VM Tracker attribution.
-#define HELIX_VM_TAG_HEAP 247
-#define HELIX_VM_TAG_METADATA 248
+// `footprint`, and Xcode Instruments Allocations / VM Tracker attribution:
+//   247: Managed object heap regions (incl. Stage-2 CLEAN MAP_FIXED remaps)
+//   248: Resident core & Young metadata (regions/cset/cards/alloc/pin/snapshot)
+//   249: Lazy Old concurrent mark/evac metadata (live/scanned/span/CRDT/RSets)
+#define HELIX_VM_TAG_HEAP 247U
+#define HELIX_VM_TAG_METADATA 248U
+#define HELIX_VM_TAG_CONC_METADATA 249U
 
 // State for the built-in No-MMU Contiguous SRAM Arena backend.
 typedef struct HelixBackingArena {

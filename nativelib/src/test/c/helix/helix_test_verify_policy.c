@@ -2395,34 +2395,204 @@ NOINLINE void test_wave2b3_preclear_coalesce_16g_granularity_and_vmtags(void) {
         scalanative_GC_remove_roots(&w2b3MutRoot, &w2b3MutRoot + 1);
     }
 
-    // 59E. macOS VM_MAKE_TAG(247 = heap, 248 = metadata) kernel VMA check.
+    // 59E. Apple Mach VM 3-tier VM_MAKE_TAG (247=heap incl. Stage-2 CLEAN
+    //      MAP_FIXED replacement, 248=resident core/young metadata,
+    //      249=lazy Old concurrent mark/evac metadata & groupRSets) check.
 #if defined(__APPLE__) && defined(VM_MAKE_TAG)
     {
-        mach_vm_address_t heapAddr = (mach_vm_address_t)helixHeap.heapBase;
-        mach_vm_size_t heapSz = 0;
-        natural_t depth = 1;
-        vm_region_submap_info_data_64_t hInfo;
-        mach_msg_type_number_t hCount = VM_REGION_SUBMAP_INFO_COUNT_64;
-        kern_return_t hKr =
-            mach_vm_region_recurse(mach_task_self(), &heapAddr, &heapSz, &depth,
-                                   (vm_region_recurse_info_t)&hInfo, &hCount);
-        assert(hKr == KERN_SUCCESS);
-        assert(heapAddr <= (mach_vm_address_t)helixHeap.heapBase &&
-               (mach_vm_address_t)helixHeap.heapBase < heapAddr + heapSz);
-        assert(hInfo.user_tag == 247U);
+        // Trigger an Old GC cycle and ensure Young metadata + Group 0 RSet are
+        // mapped so resident core metadata (248) and lazy concurrent Old
+        // metadata (`liveBitmap`, `groupRSets[0]`, Old card buffers: 249) all
+        // exist.
+        HelixHeap_EnsureYoungMetadata(&helixHeap);
+        (void)HelixCollector_CollectOld(&helixHeap, true);
+        (void)HelixHeap_EnsureGroupRSet(&helixHeap, 0U);
 
-        mach_vm_address_t metaAddr = (mach_vm_address_t)helixHeap.cardTable;
-        mach_vm_size_t metaSz = 0;
-        depth = 1;
-        vm_region_submap_info_data_64_t mInfo;
-        mach_msg_type_number_t mCount = VM_REGION_SUBMAP_INFO_COUNT_64;
-        kern_return_t mKr =
-            mach_vm_region_recurse(mach_task_self(), &metaAddr, &metaSz, &depth,
-                                   (vm_region_recurse_info_t)&mInfo, &mCount);
-        assert(mKr == KERN_SUCCESS);
-        assert(metaAddr <= (mach_vm_address_t)helixHeap.cardTable &&
-               (mach_vm_address_t)helixHeap.cardTable < metaAddr + metaSz);
-        assert(mInfo.user_tag == 248U);
+        // Force at least one free region through Stage-2 CLEAN (`MAP_FIXED`
+        // anonymous replacement) and verify it preserves `HELIX_VM_TAG_HEAP`.
+        uintptr_t cleanRegionBase = 0U;
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        quiesceBgGcBegin();
+        uint8_t *curCardTable = atomic_load_explicit(
+            (_Atomic(uint8_t *) *)&helixHeap.cardTable, memory_order_acquire);
+        uint8_t *curCardSnapshot =
+            atomic_load_explicit((_Atomic(uint8_t *) *)&helixHeap.cardSnapshot,
+                                 memory_order_acquire);
+        uint8_t *curOldDeltaCards =
+            atomic_load_explicit((_Atomic(uint8_t *) *)&helixHeap.oldDeltaCards,
+                                 memory_order_acquire);
+        uint8_t *curOldGroupCardSnap = atomic_load_explicit(
+            (_Atomic(uint8_t *) *)&helixHeap.oldGroupCardSnapshot,
+            memory_order_acquire);
+        uint8_t *curOldGroupDrainCards = atomic_load_explicit(
+            (_Atomic(uint8_t *) *)&helixHeap.oldGroupDrainCards,
+            memory_order_acquire);
+        assert(helixHeap.heapBase != 0U);
+        assert(helixHeap.regions != NULL);
+        assert(helixHeap.csetTable != NULL);
+        assert(helixHeap.allocBitmap.words != NULL);
+        assert(helixHeap.pinBitmap.words != NULL);
+        assert(curCardTable != NULL);
+        assert(curCardSnapshot != NULL);
+        assert(helixHeap.liveBitmap.words != NULL);
+        assert(curOldDeltaCards != NULL);
+        assert(curOldGroupCardSnap != NULL);
+        assert(curOldGroupDrainCards != NULL);
+        assert(helixHeap.groupRSets[0].words != NULL);
+        if (helixHeap.backingStore == NULL ||
+            (helixHeap.backingStore->supportsVirtualOvercommit &&
+             helixHeap.backingStore->supportsPageRelease)) {
+            uint32_t committed = HelixHeap_CommittedRegions(&helixHeap);
+            uint32_t ids[64];
+            uint32_t count = 0U;
+            while (count < 64U && count < committed) {
+                HelixRegion *r = HelixHeap_AllocRegion(
+                    &helixHeap, HELIX_REGION_OLD, 0U, false);
+                if (r == NULL) {
+                    break;
+                }
+                uintptr_t b = HelixRegion_Base(helixHeap.heapBase,
+                                               helixHeap.regionShift, r->id);
+                memset((void *)b, 0x5A, 16384U);
+                atomic_store_explicit(&r->top, b + 16384U,
+                                      memory_order_release);
+                raiseTestDirtyLimit(r, b + 16384U);
+                ids[count++] = r->id;
+            }
+            assert(count >= 4U);
+            mutex_lock(&helixHeap.regionLock);
+            HelixFreqSketch_Reset(&helixHeap.decayChurnSketch);
+            mutex_unlock(&helixHeap.regionLock);
+            for (uint32_t i = 0U; i < count; i++) {
+                HelixHeap_FreeRegion(&helixHeap, ids[i]);
+            }
+            mutex_lock(&helixHeap.regionLock);
+            HelixHeap_DrainHotFreeMagLocked(&helixHeap);
+            mutex_unlock(&helixHeap.regionLock);
+            HelixHeap_DecayFreeRegionsMode(&helixHeap, true);
+            for (uint32_t i = 0U; i < count; i++) {
+                if (helixHeap.regions[ids[i]].decayState ==
+                    HELIX_REGION_DECAY_CLEAN) {
+                    cleanRegionBase = HelixRegion_Base(
+                        helixHeap.heapBase, helixHeap.regionShift, ids[i]);
+                    break;
+                }
+            }
+            assert(cleanRegionBase != 0U);
+        }
+
+        const struct {
+            const char *name;
+            uintptr_t addr;
+            unsigned int expectedTag;
+        } vmChecks[] = {
+            {"heapBase", (uintptr_t)helixHeap.heapBase, HELIX_VM_TAG_HEAP},
+            {"cleanRegionBase", cleanRegionBase, HELIX_VM_TAG_HEAP},
+            {"regions", (uintptr_t)helixHeap.regions, HELIX_VM_TAG_METADATA},
+            {"csetTable", (uintptr_t)helixHeap.csetTable,
+             HELIX_VM_TAG_METADATA},
+            {"allocBitmap", (uintptr_t)helixHeap.allocBitmap.words,
+             HELIX_VM_TAG_METADATA},
+            {"pinBitmap", (uintptr_t)helixHeap.pinBitmap.words,
+             HELIX_VM_TAG_METADATA},
+            {"liveBitmap", (uintptr_t)helixHeap.liveBitmap.words,
+             HELIX_VM_TAG_CONC_METADATA},
+            {"oldDeltaCards", (uintptr_t)curOldDeltaCards,
+             HELIX_VM_TAG_CONC_METADATA},
+            {"groupRSet0", (uintptr_t)helixHeap.groupRSets[0].words,
+             HELIX_VM_TAG_CONC_METADATA},
+        };
+        for (size_t i = 0U; i < sizeof(vmChecks) / sizeof(vmChecks[0]); i++) {
+            if (vmChecks[i].addr == 0U) {
+                continue;
+            }
+            mach_vm_address_t qAddr = (mach_vm_address_t)vmChecks[i].addr;
+            mach_vm_size_t qSz = 0;
+            natural_t depth = 1;
+            vm_region_submap_info_data_64_t info;
+            mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+            kern_return_t kr =
+                mach_vm_region_recurse(mach_task_self(), &qAddr, &qSz, &depth,
+                                       (vm_region_recurse_info_t)&info, &count);
+            assert(kr == KERN_SUCCESS);
+            assert(qAddr <= (mach_vm_address_t)vmChecks[i].addr &&
+                   (mach_vm_address_t)vmChecks[i].addr < qAddr + qSz);
+            if (info.user_tag != vmChecks[i].expectedTag) {
+                fprintf(
+                    stderr,
+                    "FAIL [Test 59E]: %s addr=0x%llx region=[0x%llx,+0x%llx) "
+                    "user_tag=%u expected=%u\n",
+                    vmChecks[i].name, (unsigned long long)vmChecks[i].addr,
+                    (unsigned long long)qAddr, (unsigned long long)qSz,
+                    (unsigned)info.user_tag, vmChecks[i].expectedTag);
+            }
+            assert(info.user_tag == vmChecks[i].expectedTag);
+        }
+
+        // The 4 STW-rotatable card-table buffers (`cardTable`, `cardSnapshot`
+        // mapped as 248; `oldGroupCardSnapshot`, `oldGroupDrainCards` mapped as
+        // 249) are permuted in O(1) during Phase-4 swaps while conserving exact
+        // VM-tag accounting (2 x 248 + 2 x 249).
+        const uintptr_t cardPool[4] = {
+            (uintptr_t)curCardTable,
+            (uintptr_t)curCardSnapshot,
+            (uintptr_t)curOldGroupCardSnap,
+            (uintptr_t)curOldGroupDrainCards,
+        };
+        uint32_t coreCardTags = 0U;
+        uint32_t concCardTags = 0U;
+        for (size_t i = 0U; i < 4U; i++) {
+            assert(cardPool[i] != 0U);
+            for (size_t j = 0U; j < i; j++) {
+                assert(cardPool[i] != cardPool[j]);
+            }
+            mach_vm_address_t qAddr = (mach_vm_address_t)cardPool[i];
+            mach_vm_size_t qSz = 0;
+            natural_t depth = 1;
+            vm_region_submap_info_data_64_t info;
+            mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+            kern_return_t kr =
+                mach_vm_region_recurse(mach_task_self(), &qAddr, &qSz, &depth,
+                                       (vm_region_recurse_info_t)&info, &count);
+            assert(kr == KERN_SUCCESS);
+            assert(qAddr <= (mach_vm_address_t)cardPool[i] &&
+                   (mach_vm_address_t)cardPool[i] < qAddr + qSz);
+            if (info.user_tag == HELIX_VM_TAG_METADATA) {
+                coreCardTags++;
+            } else if (info.user_tag == HELIX_VM_TAG_CONC_METADATA) {
+                concCardTags++;
+            } else {
+                fprintf(stderr,
+                        "FAIL [Test 59E]: cardPool[%zu] addr=0x%llx "
+                        "unexpected user_tag=%u\n",
+                        i, (unsigned long long)cardPool[i],
+                        (unsigned)info.user_tag);
+                assert(false);
+            }
+        }
+        assert(coreCardTags == 2U && concCardTags == 2U);
+        quiesceBgGcEnd();
+
+        // Also verify on a fresh isolated heap (prior to any Phase-4 card swap)
+        // that `cardTable` starts mapped with `HELIX_VM_TAG_METADATA` (248).
+        HelixHeap *isoTagHeap = helixTestAllocZeroedHeap();
+        HelixHeap_Init(isoTagHeap, 2U * 1024U * 1024U, 4U * 1024U * 1024U);
+        {
+            mach_vm_address_t qAddr = (mach_vm_address_t)isoTagHeap->cardTable;
+            mach_vm_size_t qSz = 0;
+            natural_t depth = 1;
+            vm_region_submap_info_data_64_t info;
+            mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+            kern_return_t kr =
+                mach_vm_region_recurse(mach_task_self(), &qAddr, &qSz, &depth,
+                                       (vm_region_recurse_info_t)&info, &count);
+            assert(kr == KERN_SUCCESS);
+            assert(qAddr <= (mach_vm_address_t)isoTagHeap->cardTable &&
+                   (mach_vm_address_t)isoTagHeap->cardTable < qAddr + qSz);
+            assert(info.user_tag == HELIX_VM_TAG_METADATA);
+        }
+        HelixHeap_Shutdown(isoTagHeap);
+        free(isoTagHeap);
     }
 #endif
 

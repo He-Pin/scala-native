@@ -2,6 +2,16 @@
 // Wave C7 (Tests 66-74).
 #include "helix_test_common.h"
 #include "HelixTrace.h"
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+#if defined(__SANITIZE_THREAD__)
+#define HELIX_TEST_HAS_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define HELIX_TEST_HAS_TSAN 1
+#endif
+#endif
 
 // =============================================================================
 // Test 66: Wave 3.2 Pluggable No-MMU Backing Store (Contiguous SRAM Arena &
@@ -289,8 +299,9 @@ NOINLINE void test_wave32_nommu_backing_store_arena_and_playdate_realloc(void) {
     assert(helixHeap.maxHeapSize < reallocBudget);
     assert(rctx.activeBytes > 0U && rctx.activeBytes <= reallocBudget);
     // Over-budget reserve must return NULL cleanly without calling abort.
-    assert(reallocStore.reserve(reallocStore.ctx, reallocBudget, 64U, false,
-                                false, "over-budget", NULL, NULL) == NULL);
+    assert(reallocStore.reserve(reallocStore.ctx, reallocBudget, 64U,
+                                HELIX_BACKING_CORE_META, false, "over-budget",
+                                NULL, NULL) == NULL);
 
     atomic_store_explicit(&helixHeap.verifyEnabled, true, memory_order_release);
     scalanative_GC_add_roots(&t66ArrRoot, &t66ArrRoot + 1);
@@ -1203,8 +1214,9 @@ static void *test68CaffeineOverflowThreadFn(void *arg) {
 }
 #endif
 
-static NOINLINE size_t test68RunCaffeineDrainAndStripingScenario(
-    Rtti *boxedPtrRtti, void **holderArrSlot) {
+NOINLINE static size_t
+test68RunCaffeineDrainAndStripingScenario(Rtti *boxedPtrRtti,
+                                          void **holderArrSlot) {
     // 1. Verify Caffeine `activeRawPtrPool` contention-adaptive stripe limits:
     //    - <= 32 MiB stays strictly at 1 stripe (zero embedded fragmentation).
     //    - > 32 MiB (48 MiB) scales 1 -> 2, 128 MiB -> 4, 1 GiB -> 8.
@@ -8377,7 +8389,10 @@ NOINLINE void test_cas_witness_card_corpse_prune_and_special_raw_ptr_pin(void) {
            "+ Checkmark R_pre^R_post OK)\n");
 }
 
-#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+#if (defined(__APPLE__) ||                                                     \
+     (defined(__linux__) && (UINTPTR_MAX == UINT64_MAX))) &&                   \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU) &&                                   \
+    defined(SCALANATIVE_MULTITHREADING_ENABLED)
 typedef struct T91TraceRaceCtx {
     _Atomic(int) stop;
 } T91TraceRaceCtx;
@@ -8388,6 +8403,12 @@ static void *t91_traceWriterThread(void *arg) {
     while (atomic_load_explicit(&ctx->stop, memory_order_relaxed) == 0) {
         HelixTrace_ConcBegin(HELIX_TRACE_CONC_OLD_MARK, iter);
         HelixTrace_ConcEnd(HELIX_TRACE_CONC_OLD_MARK, iter);
+        HelixTrace_StwBegin("young_stw", iter);
+        HelixTrace_TtspStraggler(iter, "young_stw", 750000ULL, 620000ULL,
+                                 (uintptr_t)0x1234U, 2U, 4U);
+        HelixTrace_StwStopped("young_stw", iter);
+        HelixTrace_StwEnd(iter, "young_stw", 750000ULL, 120000ULL, 10U, 32U,
+                          1U);
         iter++;
     }
     return NULL;
@@ -8509,25 +8530,263 @@ test_trace_close_race_shutdown_flush_and_atomic_clear_cards(void) {
         scalanative_GC_remove_roots(&roots[0], &roots[4]);
     }
 
-#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+#if defined(__APPLE__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     {
-        char tracePath[128];
-        char victimPath[128];
-        snprintf(tracePath, sizeof(tracePath), "/tmp/helix_t91_trace_%ld.log",
-                 (long)getpid());
-        snprintf(victimPath, sizeof(victimPath),
-                 "/tmp/helix_t91_victim_%ld.log", (long)getpid());
+        const char *prevSp = getenv("GC_HELIX_SIGNPOST");
+        const char *prevStrag = getenv("GC_HELIX_TRACE_STRAGGLER_US");
+        char savedSp[64];
+        char savedStrag[64];
+        bool hadPrevSp = (prevSp != NULL);
+        bool hadPrevStrag = (prevStrag != NULL);
+        if (hadPrevSp) {
+            int n = snprintf(savedSp, sizeof(savedSp), "%s", prevSp);
+            assert(n >= 0 && (size_t)n < sizeof(savedSp));
+            (void)n;
+        }
+        if (hadPrevStrag) {
+            int n = snprintf(savedStrag, sizeof(savedStrag), "%s", prevStrag);
+            assert(n >= 0 && (size_t)n < sizeof(savedStrag));
+            (void)n;
+        }
+
+        // Three-state toggle: unset defaults OFF on macOS desktop/CLI when
+        // `SCALANATIVE_GC_CONFIG_SIGNPOST` is not defined (explicit `"0"` /
+        // `"false"` always overrides any compile-time default, so only the
+        // unset check depends on `SCALANATIVE_GC_CONFIG_SIGNPOST`).
+        int envRc = 0;
+#if !defined(SCALANATIVE_GC_CONFIG_SIGNPOST) &&                                \
+    (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE)
+        envRc = unsetenv("GC_HELIX_SIGNPOST");
+        assert(envRc == 0);
+        HelixTrace_Shutdown();
+        HelixTrace_Init();
+        assert(!HelixTrace_IsEnabled());
+        assert(!HelixTrace_IsRecording());
+#endif
+
+        envRc = setenv("GC_HELIX_SIGNPOST", "0", 1);
+        assert(envRc == 0);
+        HelixTrace_Shutdown();
+        HelixTrace_Init();
+        assert(!HelixTrace_IsEnabled());
+
+        envRc = setenv("GC_HELIX_SIGNPOST", "false", 1);
+        assert(envRc == 0);
+        HelixTrace_Shutdown();
+        HelixTrace_Init();
+        assert(!HelixTrace_IsEnabled());
+
+        envRc = setenv("GC_HELIX_SIGNPOST", "1", 1);
+        assert(envRc == 0);
+        envRc = setenv("GC_HELIX_TRACE_STRAGGLER_US", "250", 1);
+        assert(envRc == 0);
+        HelixTrace_Shutdown();
+        HelixTrace_Init();
+        assert(HelixTrace_StragglerThresholdNs() == 250000ULL);
+        bool signpostAvailable = false;
+        if (__builtin_available(macOS 10.14, iOS 12.0, tvOS 12.0,
+                                watchOS 5.0, *)) {
+            signpostAvailable = true;
+            assert(HelixTrace_IsEnabled());
+        }
+        (void)signpostAvailable;
+        (void)HelixTrace_IsRecording();
+
+        // Smoke-test phase-named STW intervals + straggler event across
+        // normal, zero (`OS_SIGNPOST_ID_NULL`), and `UINT64_MAX`
+        // (`OS_SIGNPOST_ID_INVALID`) IDs and NULL phaseName.
+        const uint64_t testSids[] = {HelixTrace_NextId(), 0ULL, UINT64_MAX};
+        const char *testPhases[] = {"young_stw", "old_group_stw", NULL};
+        for (size_t i = 0U; i < 3U; i++) {
+            HelixTrace_StwBegin(testPhases[i], testSids[i]);
+            HelixTrace_TtspStraggler(testSids[i], testPhases[i], 750000ULL,
+                                     620000ULL, (uintptr_t)0x1234U, 2U, 4U);
+            HelixTrace_StwStopped(testPhases[i], testSids[i]);
+            HelixTrace_StwEnd(testSids[i], testPhases[i], 750000ULL, 120000ULL,
+                              10U, 32U, 1U);
+        }
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+        // Verify concurrent Init/Shutdown vs signpost emission is race-free
+        // under TSan on macOS.
+        T91TraceRaceCtx ctx;
+        atomic_init(&ctx.stop, 0);
+        pthread_t writers[2];
+        for (int i = 0; i < 2; i++) {
+            int rc =
+                pthread_create(&writers[i], NULL, t91_traceWriterThread, &ctx);
+            assert(rc == 0);
+            (void)rc;
+        }
+        for (int round = 0; round < 40; round++) {
+            HelixTrace_Init();
+            Helix_MicroYield();
+            HelixTrace_Shutdown();
+        }
+        atomic_store_explicit(&ctx.stop, 1, memory_order_release);
+        for (int i = 0; i < 2; i++) {
+            pthread_join(writers[i], NULL);
+        }
+#endif
+
+#if (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE) &&                       \
+    !defined(HELIX_TEST_HAS_TSAN)
+        // Re-enable in parent, then verify POSIX `fork()` child permanently
+        // fuses signposts OFF (skipped under TSan because TSan does not
+        // support multithreaded `fork()`). In the child, `HelixTrace_Init()`
+        // returns immediately via the lock-free `g_helixSignpostForkDisabled`
+        // fast path without calling `getenv`/`os_log_create`.
+        if (signpostAvailable) {
+            quiesceBgGcBegin();
+            HelixTrace_Init();
+            assert(HelixTrace_IsEnabled());
+            fflush(stdout);
+            pid_t child = fork();
+            assert(child >= 0);
+            if (child == 0) {
+#ifndef SCALANATIVE_MULTITHREADING_ENABLED
+                // Single-threaded builds intentionally omit `pthread_atfork`.
+                HelixTrace_AfterForkChild();
+#endif
+                if (HelixTrace_IsEnabled()) {
+                    _exit(1);
+                }
+                HelixTrace_Init();
+                _exit(HelixTrace_IsEnabled() ? 2 : 0);
+            }
+            int status = 0;
+            pid_t waited;
+            do {
+                waited = waitpid(child, &status, 0);
+            } while (waited < 0 && errno == EINTR);
+            assert(waited == child);
+            assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+            assert(HelixTrace_IsEnabled());
+            quiesceBgGcEnd();
+        }
+#endif
+
+        HelixTrace_Shutdown();
+        if (hadPrevSp) {
+            envRc = setenv("GC_HELIX_SIGNPOST", savedSp, 1);
+            assert(envRc == 0);
+        } else {
+            envRc = unsetenv("GC_HELIX_SIGNPOST");
+            assert(envRc == 0);
+        }
+        if (hadPrevStrag) {
+            envRc = setenv("GC_HELIX_TRACE_STRAGGLER_US", savedStrag, 1);
+            assert(envRc == 0);
+        } else {
+            envRc = unsetenv("GC_HELIX_TRACE_STRAGGLER_US");
+            assert(envRc == 0);
+        }
+        (void)envRc;
+        HelixTrace_Init();
+    }
+#elif defined(__linux__) && (UINTPTR_MAX == UINT64_MAX) &&                     \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    {
+        const char *tmpDir = getenv("TMPDIR");
+        if (tmpDir == NULL || tmpDir[0] == '\0') {
+            tmpDir = "/tmp";
+        }
+        char tracePath[512];
+        char victimPath[512];
+        int nTrace =
+            snprintf(tracePath, sizeof(tracePath), "%s/helix_t91_trace_%ld.log",
+                     tmpDir, (long)getpid());
+        int nVictim =
+            snprintf(victimPath, sizeof(victimPath),
+                     "%s/helix_t91_victim_%ld.log", tmpDir, (long)getpid());
+        assert(nTrace > 0 && (size_t)nTrace < sizeof(tracePath));
+        assert(nVictim > 0 && (size_t)nVictim < sizeof(victimPath));
+        (void)nTrace;
+        (void)nVictim;
         unlink(tracePath);
         unlink(victimPath);
 
         const char *prevPath = getenv("GC_HELIX_FTRACE_PATH");
-        char savedPath[256];
+        const char *prevStrag = getenv("GC_HELIX_TRACE_STRAGGLER_US");
+        char savedPath[512];
+        char savedStrag[64];
         bool hadPrevPath = (prevPath != NULL);
+        bool hadPrevStrag = (prevStrag != NULL);
         if (hadPrevPath) {
-            snprintf(savedPath, sizeof(savedPath), "%s", prevPath);
+            int n = snprintf(savedPath, sizeof(savedPath), "%s", prevPath);
+            assert(n >= 0 && (size_t)n < sizeof(savedPath));
+            (void)n;
         }
-        setenv("GC_HELIX_FTRACE_PATH", tracePath, 1);
+        if (hadPrevStrag) {
+            int n = snprintf(savedStrag, sizeof(savedStrag), "%s", prevStrag);
+            assert(n >= 0 && (size_t)n < sizeof(savedStrag));
+            (void)n;
+        }
+        int envRc = setenv("GC_HELIX_FTRACE_PATH", tracePath, 1);
+        assert(envRc == 0);
+        envRc = setenv("GC_HELIX_TRACE_STRAGGLER_US", "250", 1);
+        assert(envRc == 0);
 
+        // Deterministic smoke check of phase-named STW + straggler output and
+        // `fork()` child auto-disable (quiesced so bg GC does not flood file).
+        quiesceBgGcBegin();
+        HelixTrace_Shutdown();
+        HelixTrace_Init();
+        assert(HelixTrace_IsEnabled());
+        assert(HelixTrace_IsRecording());
+        assert(HelixTrace_StragglerThresholdNs() == 250000ULL);
+        uint64_t sid = HelixTrace_NextId();
+        HelixTrace_StwBegin("young_stw", sid);
+        HelixTrace_TtspStraggler(sid, "young_stw", 750000ULL, 620000ULL,
+                                 (uintptr_t)0x1234U, 2U, 4U);
+        HelixTrace_StwStopped("young_stw", sid);
+        HelixTrace_StwEnd(sid, "young_stw", 750000ULL, 120000ULL, 10U, 32U, 1U);
+
+#if !defined(HELIX_TEST_HAS_TSAN)
+        fflush(stdout);
+        pid_t child = fork();
+        assert(child >= 0);
+        if (child == 0) {
+#ifndef SCALANATIVE_MULTITHREADING_ENABLED
+            HelixTrace_AfterForkChild();
+#endif
+            _exit(HelixTrace_IsEnabled() ? 1 : 0);
+        }
+        int status = 0;
+        pid_t waited;
+        do {
+            waited = waitpid(child, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        assert(waited == child);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        assert(HelixTrace_IsEnabled());
+#endif
+
+        HelixTrace_Shutdown();
+        quiesceBgGcEnd();
+
+        FILE *fp = fopen(tracePath, "rb");
+        assert(fp != NULL);
+        assert(fseek(fp, 0, SEEK_END) == 0);
+        long fileLen = ftell(fp);
+        assert(fileLen > 0);
+        assert(fseek(fp, 0, SEEK_SET) == 0);
+        char *smokeBuf = (char *)malloc((size_t)fileLen + 1U);
+        assert(smokeBuf != NULL);
+        size_t nSmoke = fread(smokeBuf, 1U, (size_t)fileLen, fp);
+        fclose(fp);
+        smokeBuf[nSmoke] = '\0';
+        assert(strstr(smokeBuf, "HelixSTW_TTSP:young_stw") != NULL);
+        assert(strstr(smokeBuf, "HelixSTW_Straggler:young_stw") != NULL);
+        assert(strstr(smokeBuf, "HelixSTW_Work:young_stw") != NULL);
+        assert(strstr(smokeBuf, "HelixSTW_End:young_stw") != NULL);
+        assert(strstr(smokeBuf, "free_reg=10 comm_reg=32 pinned_reg=1") !=
+               NULL);
+        free(smokeBuf);
+        unlink(tracePath);
+        (void)envRc;
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
         T91TraceRaceCtx ctx;
         atomic_init(&ctx.stop, 0);
         pthread_t writers[2];
@@ -8564,14 +8823,22 @@ test_trace_close_race_shutdown_flush_and_atomic_clear_cards(void) {
             pthread_join(writers[i], NULL);
         }
         HelixTrace_Shutdown();
+#endif
         if (hadPrevPath) {
             setenv("GC_HELIX_FTRACE_PATH", savedPath, 1);
         } else {
             unsetenv("GC_HELIX_FTRACE_PATH");
         }
+        if (hadPrevStrag) {
+            setenv("GC_HELIX_TRACE_STRAGGLER_US", savedStrag, 1);
+        } else {
+            unsetenv("GC_HELIX_TRACE_STRAGGLER_US");
+        }
+        HelixTrace_Init();
         unlink(tracePath);
         unlink(victimPath);
 
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
         if (pollutedBytes > 0U) {
             fprintf(stderr,
                     "FAIL [Test 91.2]: HelixTrace_Shutdown closed FD while "
@@ -8579,6 +8846,7 @@ test_trace_close_race_shutdown_flush_and_atomic_clear_cards(void) {
                     pollutedBytes);
             abort();
         }
+#endif
     }
 #endif
 

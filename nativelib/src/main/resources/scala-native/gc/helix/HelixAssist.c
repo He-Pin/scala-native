@@ -502,7 +502,7 @@ bool HelixAssist_TryHelpActiveGC(HelixHeap *heap) {
     }
 
     uint64_t traceSid =
-        UNLIKELY(HelixTrace_IsEnabled()) ? HelixTrace_NextId() : 0ULL;
+        UNLIKELY(HelixTrace_IsRecording()) ? HelixTrace_NextId() : 0ULL;
     if (UNLIKELY(traceSid != 0ULL)) {
         HelixTrace_ConcBegin(HELIX_TRACE_CONC_ASSIST, traceSid);
     }
