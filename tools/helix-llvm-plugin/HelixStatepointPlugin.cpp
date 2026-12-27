@@ -2906,7 +2906,7 @@ static void runOnFunction(Function &F, Module &M,
 // 1024, `0` or `1` turns the pass off) and is cut down for large bodies so
 // that one chunk stays within a fixed instruction budget. A loop whose trip
 // count is known to fit in one chunk just loses its polls: the polls of the
-// enclosing loop and of the function entry already bound it.
+// enclosing loop and of the calls that lead here already bound it.
 //
 // The pass runs late in the function simplification pipeline. It rotates the
 // candidate loops that are still top-tested, so that the chunk test can be

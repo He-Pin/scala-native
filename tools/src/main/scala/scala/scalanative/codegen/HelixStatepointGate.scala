@@ -149,6 +149,19 @@ private[scalanative] object HelixStatepointGate {
     meta.usesCompressedRefs &&
       useLateCompressedRefs(meta.platform.useHelixGCBarriers, sys.env.get)
 
+  /** Returns `true` iff methods lose the poll at their entry where other polls
+   *  suffice, see [[HelixEntryPolls]]. On in precise-statepoint mode unless
+   *  `GC_HELIX_PRUNE_ENTRY_POLLS=0` (or `false`).
+   */
+  def pruneEntryPolls(
+      useHelixGCBarriers: Boolean,
+      env: String => Option[String]
+  ): Boolean =
+    isPreciseStatepointMode(useHelixGCBarriers, env) &&
+      !env("GC_HELIX_PRUNE_ENTRY_POLLS")
+        .map(_.trim.toLowerCase)
+        .exists(v => v == "0" || v == "false")
+
   /** Returns `true` iff a lambda that captures references may be allocated in
    *  the frame of the method creating it.
    *

@@ -218,13 +218,26 @@ private[scalanative] class Metadata(
   lazy val reflectiveProxies: nir.Defn.Const =
     ReflectiveProxyTable.defn(proxies)
 
+  /** Methods that do not poll at their entry though they have loops or calls,
+   *  see HelixEntryPolls
+   */
+  lazy val withoutEntryPoll: Set[nir.Global] =
+    if (HelixStatepointGate
+          .pruneEntryPolls(platform.useHelixGCBarriers, sys.env.get))
+      HelixEntryPolls.redundant(Lower.shouldGenerateGCYieldPoints(_)(this))(
+        this
+      )
+    else Set.empty
+
   /** Whole-program closed-world Helix GC barrier analysis, computed at most
    *  once per build and shared read-only across all parallel codegen units.
    */
   lazy val helixLoweringAnalysis: HelixLoweringAnalysis =
     HelixLoweringAnalysis.analyze(
       Lower.shouldGenerateStackOverflowChecks(_)(this),
-      Lower.shouldGenerateGCYieldPoints(_)(this)
+      defn =>
+        Lower.shouldGenerateGCYieldPoints(defn)(this) &&
+          !withoutEntryPoll(defn.name)
     )(this)
 
   /** Superclasses of the class from the root, then the class itself */

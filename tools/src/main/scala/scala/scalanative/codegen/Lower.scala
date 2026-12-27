@@ -409,7 +409,9 @@ private[scalanative] object Lower {
       )
 
       // Polling before `ret` would keep calls out of tail position
-      genGCYieldpoint(buf)(defn.pos, nir.ScopeId.TopLevel)
+      if (!meta.withoutEntryPoll(defn.name)) {
+        genGCYieldpoint(buf)(defn.pos, nir.ScopeId.TopLevel)
+      }
 
       insts.foreach {
         case inst @ nir.Inst.Let(n, nir.Op.Var(ty), unwind) =>

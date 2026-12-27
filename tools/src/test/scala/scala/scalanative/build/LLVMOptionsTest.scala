@@ -226,6 +226,7 @@ class LLVMOptionsTest {
       "GC_HELIX_LATE_COMPRESSED_REFS" -> "0",
       "GC_HELIX_INLINE_POLLS" -> "0",
       "GC_HELIX_INLINE_ALLOC" -> "0",
+      "GC_HELIX_PRUNE_ENTRY_POLLS" -> "0",
       "GC_HELIX_LOOP_POLL_STRIDE" -> "64",
       "GC_HELIX_LOOP_RAW_ADDRESSES" -> "0",
       "GC_HELIX_IMPLICIT_NULL_CHECKS" -> "0",
