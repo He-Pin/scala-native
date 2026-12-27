@@ -206,14 +206,22 @@ typedef struct YoungSlotCtx {
 // exchanges the active mutator `cardTable` with the idle, zero-invariant
 // `cardSnapshot` and refreshes the shared barrier state cache line in O(1)
 // instead of performing an O(committedCards) copy+zero inside STW.
+static inline void helixPublishActiveCardTableSTW(HelixHeap *heap,
+                                                  uint8_t *nextActive) {
+    atomic_store_explicit((_Atomic(uint8_t *) *)&heap->cardTable, nextActive,
+                          memory_order_release);
+    scalanative_GC_helix_card_table = nextActive;
+    scalanative_GC_helix_card_table_bias =
+        (uint8_t *)((uintptr_t)nextActive -
+                    (heap->heapBase >> HELIX_CARD_SHIFT));
+}
+
 static inline void helixSwapCardTablesSTW(HelixHeap *heap) {
     uint8_t *prevActive = heap->cardTable;
-    heap->cardTable = heap->cardSnapshot;
-    heap->cardSnapshot = prevActive;
-    scalanative_GC_helix_card_table = heap->cardTable;
-    scalanative_GC_helix_card_table_bias =
-        (uint8_t *)((uintptr_t)heap->cardTable -
-                    (heap->heapBase >> HELIX_CARD_SHIFT));
+    uint8_t *nextActive = heap->cardSnapshot;
+    atomic_store_explicit((_Atomic(uint8_t *) *)&heap->cardSnapshot, prevActive,
+                          memory_order_release);
+    helixPublishActiveCardTableSTW(heap, nextActive);
 }
 
 // O(1) swap of the active mutator `cardTable` with the zero-invariant
@@ -221,12 +229,10 @@ static inline void helixSwapCardTablesSTW(HelixHeap *heap) {
 // Young GCs keep owning `cardSnapshot` independently.
 static inline void helixSwapCardTableWithOldGroupSnapshotSTW(HelixHeap *heap) {
     uint8_t *prevActive = heap->cardTable;
-    heap->cardTable = heap->oldGroupCardSnapshot;
-    heap->oldGroupCardSnapshot = prevActive;
-    scalanative_GC_helix_card_table = heap->cardTable;
-    scalanative_GC_helix_card_table_bias =
-        (uint8_t *)((uintptr_t)heap->cardTable -
-                    (heap->heapBase >> HELIX_CARD_SHIFT));
+    uint8_t *nextActive = heap->oldGroupCardSnapshot;
+    atomic_store_explicit((_Atomic(uint8_t *) *)&heap->oldGroupCardSnapshot,
+                          prevActive, memory_order_release);
+    helixPublishActiveCardTableSTW(heap, nextActive);
 }
 
 // O(1) swap of `oldDeltaCards` with the zero-invariant `oldGroupDeltaSnap`
@@ -235,8 +241,11 @@ static inline void helixSwapCardTableWithOldGroupSnapshotSTW(HelixHeap *heap) {
 // new delta marks cleanly into the fresh `oldDeltaCards` for Group g+1.
 static inline void helixSwapOldDeltaCardsSTW(HelixHeap *heap) {
     uint8_t *prevDelta = heap->oldDeltaCards;
-    heap->oldDeltaCards = heap->oldGroupDeltaSnap;
-    heap->oldGroupDeltaSnap = prevDelta;
+    uint8_t *nextDelta = heap->oldGroupDeltaSnap;
+    atomic_store_explicit((_Atomic(uint8_t *) *)&heap->oldGroupDeltaSnap,
+                          prevDelta, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t *) *)&heap->oldDeltaCards, nextDelta,
+                          memory_order_release);
 }
 
 // O(1) swap of the active mutator `cardTable` with the zero-invariant
@@ -244,12 +253,10 @@ static inline void helixSwapOldDeltaCardsSTW(HelixHeap *heap) {
 // pre-drain workers can scan and merge mutator-dirtied cards outside STW.
 static inline void helixSwapCardTableWithDrainSTW(HelixHeap *heap) {
     uint8_t *prevActive = heap->cardTable;
-    heap->cardTable = heap->oldGroupDrainCards;
-    heap->oldGroupDrainCards = prevActive;
-    scalanative_GC_helix_card_table = heap->cardTable;
-    scalanative_GC_helix_card_table_bias =
-        (uint8_t *)((uintptr_t)heap->cardTable -
-                    (heap->heapBase >> HELIX_CARD_SHIFT));
+    uint8_t *nextActive = heap->oldGroupDrainCards;
+    atomic_store_explicit((_Atomic(uint8_t *) *)&heap->oldGroupDrainCards,
+                          prevActive, memory_order_release);
+    helixPublishActiveCardTableSTW(heap, nextActive);
 }
 
 static inline void markCardsInByteTable(HelixHeap *heap, uint8_t *table,

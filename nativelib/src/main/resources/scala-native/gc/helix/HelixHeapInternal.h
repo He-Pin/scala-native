@@ -44,6 +44,7 @@ static inline void helixFreeBitmapAddLocked(HelixHeap *heap, uint32_t id) {
     uint64_t bit = 1ULL << (id & 63U);
     if (heap->regions[id].decayState == HELIX_REGION_DECAY_DIRTY) {
         heap->freeHotBitmap[w] |= bit;
+        heap->freeMuzzyBitmap[w] &= ~bit;
         heap->freeColdBitmap[w] &= ~bit;
         if (heap->decayWheel.nodes != NULL) {
             uint32_t committed = atomic_load_explicit(&heap->committedRegions,
@@ -66,6 +67,11 @@ static inline void helixFreeBitmapAddLocked(HelixHeap *heap, uint32_t id) {
         }
     } else {
         heap->freeColdBitmap[w] |= bit;
+        if (heap->regions[id].decayState == HELIX_REGION_DECAY_MUZZY) {
+            heap->freeMuzzyBitmap[w] |= bit;
+        } else {
+            heap->freeMuzzyBitmap[w] &= ~bit;
+        }
         heap->freeHotBitmap[w] &= ~bit;
         if (heap->decayWheel.nodes != NULL) {
             HelixDecayWheel_Deschedule(&heap->decayWheel, id);
@@ -93,6 +99,7 @@ static inline uint32_t helixFreeBitmapRemoveRangeLocked(HelixHeap *heap,
         assert((hotBits & coldBits) == 0ULL);
         removed += (uint32_t)__builtin_popcountll(hotBits | coldBits);
         heap->freeHotBitmap[w] &= ~mask;
+        heap->freeMuzzyBitmap[w] &= ~mask;
         heap->freeColdBitmap[w] &= ~mask;
         if (hasWheel && hotBits != 0ULL) {
             uint64_t b = hotBits;

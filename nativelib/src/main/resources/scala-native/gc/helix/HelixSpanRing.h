@@ -103,6 +103,8 @@ _Static_assert((int64_t)(HELIX_SPAN_SPILL_PERIOD) >= 1 &&
                    (int64_t)(HELIX_SPAN_OVERFLOW_FREE_CAP) >= 1,
                "HelixSpanRing spill/steal/chunk parameters must be >= 1");
 _Static_assert(HELIX_SPAN_STEAL_BATCH_MAX <= HELIX_SPAN_SPMC_CAP &&
+                   HELIX_SPAN_STEAL_BATCH_MAX <=
+                       HELIX_SPAN_OVERFLOW_CHUNK_SIZE &&
                    HELIX_SPAN_SPILL_MAX <= HELIX_SPAN_SPMC_CAP &&
                    HELIX_SPAN_SPILL_PERIOD <= HELIX_SPAN_LOCAL_CAP &&
                    HELIX_SPAN_SPILL_MAX <= HELIX_SPAN_LOCAL_CAP &&
@@ -224,16 +226,60 @@ static inline void helixSpanOverflowPushArray(HelixSpanRingPool *pool,
         return;
     }
     uint32_t off = 0U;
+    mutex_lock(&pool->overflowLock);
     while (off < count) {
+        HelixSpanOverflowChunk *tail = pool->overflowTail;
+        if (tail != NULL && tail->count < HELIX_SPAN_OVERFLOW_CHUNK_SIZE) {
+            uint32_t room =
+                HELIX_SPAN_OVERFLOW_CHUNK_SIZE - (uint32_t)tail->count;
+            uint32_t rem = count - off;
+            uint32_t fill = rem < room ? rem : room;
+            memcpy(tail->spans + tail->count, spans + off,
+                   fill * sizeof(uint32_t));
+            tail->count += fill;
+            atomic_fetch_add_explicit(&pool->overflowCount, fill,
+                                      memory_order_release);
+            off += fill;
+            if (off >= count) {
+                break;
+            }
+        }
         uint32_t batch = count - off;
         if (batch > HELIX_SPAN_OVERFLOW_CHUNK_SIZE) {
             batch = HELIX_SPAN_OVERFLOW_CHUNK_SIZE;
         }
-        HelixSpanOverflowChunk *c = helixSpanOverflowAllocChunk(pool);
+        HelixSpanOverflowChunk *c = pool->overflowFreeList;
+        if (c != NULL) {
+            pool->overflowFreeList = c->next;
+            pool->overflowFreeChunks--;
+        } else {
+            mutex_unlock(&pool->overflowLock);
+            c = (HelixSpanOverflowChunk *)malloc(
+                sizeof(HelixSpanOverflowChunk));
+            if (c == NULL) {
+                abort();
+            }
+            mutex_lock(&pool->overflowLock);
+            // Re-check tail room in case a sibling appended a fresh chunk
+            // while we allocated outside overflowLock.
+            if (pool->overflowTail != NULL &&
+                pool->overflowTail->count < HELIX_SPAN_OVERFLOW_CHUNK_SIZE) {
+                if (pool->overflowFreeChunks < HELIX_SPAN_OVERFLOW_FREE_CAP) {
+                    c->count = 0U;
+                    c->next = pool->overflowFreeList;
+                    pool->overflowFreeList = c;
+                    pool->overflowFreeChunks++;
+                } else {
+                    mutex_unlock(&pool->overflowLock);
+                    free(c);
+                    mutex_lock(&pool->overflowLock);
+                }
+                continue;
+            }
+        }
         memcpy(c->spans, spans + off, batch * sizeof(uint32_t));
         c->count = batch;
         c->next = NULL;
-        mutex_lock(&pool->overflowLock);
         if (pool->overflowTail != NULL) {
             pool->overflowTail->next = c;
         } else {
@@ -242,9 +288,9 @@ static inline void helixSpanOverflowPushArray(HelixSpanRingPool *pool,
         pool->overflowTail = c;
         atomic_fetch_add_explicit(&pool->overflowCount, batch,
                                   memory_order_release);
-        mutex_unlock(&pool->overflowLock);
         off += batch;
     }
+    mutex_unlock(&pool->overflowLock);
 }
 
 static inline void HelixSpanRingPool_PushOne(HelixSpanRingPool *pool,
@@ -366,6 +412,7 @@ static inline void HelixSpanRingPool_ResetAfterFork(HelixSpanRingPool *pool) {
 static inline uint32_t helixSpanSpmcPushBatch(HelixSpanRingPool *pool,
                                               int slotIdx, const uint32_t *ring,
                                               uint32_t ringHead,
+                                              uint32_t ringMask,
                                               uint32_t count) {
     HelixSpanSpmcSlot *s = &pool->slots[slotIdx];
     uint64_t t = atomic_load_explicit(&s->tail, memory_order_relaxed);
@@ -377,7 +424,7 @@ static inline uint32_t helixSpanSpmcPushBatch(HelixSpanRingPool *pool,
     uint32_t freeSlots = (uint32_t)((uint64_t)HELIX_SPAN_SPMC_CAP - used);
     uint32_t n = count < freeSlots ? count : freeSlots;
     for (uint32_t i = 0U; i < n; i++) {
-        uint32_t val = ring[(ringHead + i) & HELIX_SPAN_LOCAL_MASK];
+        uint32_t val = ring[(ringHead + i) & ringMask];
         atomic_store_explicit(&s->buf[(t + i) & HELIX_SPAN_SPMC_MASK], val,
                               memory_order_relaxed);
     }
@@ -548,9 +595,14 @@ typedef struct HelixSpanLocal {
     HelixSpanRingPool *pool;
     int slotIdx;
     uint8_t domain;
+    bool mayHaveOwnSpill;
+    bool mayHaveOwnOverflow;
+    uint32_t frontPos;
+    uint32_t frontLen;
     uint32_t head;
     uint32_t tail;
     uint32_t pushesSinceSpill;
+    uint32_t frontBuf[HELIX_SPAN_OVERFLOW_CHUNK_SIZE];
     uint32_t ring[HELIX_SPAN_LOCAL_CAP];
 } HelixSpanLocal;
 
@@ -559,6 +611,10 @@ static inline void HelixSpanLocal_Init(HelixSpanLocal *ls,
     ls->pool = pool;
     ls->slotIdx = -1;
     ls->domain = 0U;
+    ls->mayHaveOwnSpill = false;
+    ls->mayHaveOwnOverflow = false;
+    ls->frontPos = 0U;
+    ls->frontLen = 0U;
     ls->head = 0U;
     ls->tail = 0U;
     ls->pushesSinceSpill = 0U;
@@ -582,7 +638,7 @@ static inline void HelixSpanLocal_InitAttached(HelixSpanLocal *ls,
 }
 
 static inline uint32_t HelixSpanLocal_Count(const HelixSpanLocal *ls) {
-    return ls->tail - ls->head;
+    return (ls->frontLen - ls->frontPos) + (ls->tail - ls->head);
 }
 
 static inline void helixSpanLocalSpillOldestToOverflow(HelixSpanLocal *ls,
@@ -594,6 +650,9 @@ static inline void helixSpanLocalSpillOldestToOverflow(HelixSpanLocal *ls,
     if (count > avail) {
         count = avail;
     }
+    if (count == 0U) {
+        return;
+    }
     uint32_t start = ls->head & HELIX_SPAN_LOCAL_MASK;
     uint32_t first = HELIX_SPAN_LOCAL_CAP - start;
     if (first >= count) {
@@ -603,6 +662,7 @@ static inline void helixSpanLocalSpillOldestToOverflow(HelixSpanLocal *ls,
         helixSpanOverflowPushArray(ls->pool, &ls->ring[0], count - first);
     }
     ls->head += count;
+    ls->mayHaveOwnOverflow = true;
 }
 
 static inline void helixSpanLocalSpillOldest(HelixSpanLocal *ls,
@@ -614,11 +674,19 @@ static inline void helixSpanLocalSpillOldest(HelixSpanLocal *ls,
     if (count > avail) {
         count = avail;
     }
-    if (ls->slotIdx >= 0) {
-        uint32_t pushed = helixSpanSpmcPushBatch(ls->pool, ls->slotIdx,
-                                                 ls->ring, ls->head, count);
-        ls->head += pushed;
-        count -= pushed;
+    // Preserve strict total FIFO order `frontBuf < ownSpmc < overflow < ring`:
+    // while older overflow chunks remain unpopped (`mayHaveOwnOverflow`), new
+    // spills append behind `overflowTail` instead of jumping ahead in
+    // `ownSpmc`.
+    if (ls->slotIdx >= 0 && !ls->mayHaveOwnOverflow) {
+        uint32_t pushed =
+            helixSpanSpmcPushBatch(ls->pool, ls->slotIdx, ls->ring, ls->head,
+                                   HELIX_SPAN_LOCAL_MASK, count);
+        if (pushed > 0U) {
+            ls->head += pushed;
+            count -= pushed;
+            ls->mayHaveOwnSpill = true;
+        }
     }
     if (count > 0U) {
         helixSpanLocalSpillOldestToOverflow(ls, count);
@@ -626,10 +694,10 @@ static inline void helixSpanLocalSpillOldest(HelixSpanLocal *ls,
 }
 
 // Zero-atomic local push with Go Green Tea delayed spill (`64 -> 16`):
-// Every 64 local pushes, if our SPMC ring is empty, export up to 16 oldest
-// spans to SPMC (preserving FIFO aging while keeping idle thieves supplied).
-// If the 256-slot local ring fills, spill half (128 oldest spans) to SPMC /
-// overflow without dropping any span.
+// Every 64 local pushes, if our SPMC ring is empty (and no older overflow wave
+// is pending), export up to 16 oldest spans to SPMC (preserving FIFO aging
+// while keeping idle thieves supplied). If the 256-slot local ring fills, spill
+// half (128 oldest spans) to SPMC / overflow without dropping any span.
 static inline void HelixSpanLocal_Push(HelixSpanLocal *ls, uint32_t spanId) {
     uint32_t count = ls->tail - ls->head;
     if (UNLIKELY(count == HELIX_SPAN_LOCAL_CAP)) {
@@ -643,15 +711,19 @@ static inline void HelixSpanLocal_Push(HelixSpanLocal *ls, uint32_t spanId) {
         ls->pushesSinceSpill = 0U;
         if (ls->pool != NULL) {
             uint32_t curCount = ls->tail - ls->head;
-            if (ls->slotIdx >= 0) {
+            if (ls->slotIdx >= 0 && !ls->mayHaveOwnOverflow) {
                 if (helixSpanSpmcDepth(ls->pool, ls->slotIdx) == 0ULL &&
                     curCount >= 2U) {
                     uint32_t spill = curCount < HELIX_SPAN_SPILL_MAX
                                          ? curCount
                                          : HELIX_SPAN_SPILL_MAX;
                     uint32_t pushed = helixSpanSpmcPushBatch(
-                        ls->pool, ls->slotIdx, ls->ring, ls->head, spill);
-                    ls->head += pushed;
+                        ls->pool, ls->slotIdx, ls->ring, ls->head,
+                        HELIX_SPAN_LOCAL_MASK, spill);
+                    if (pushed > 0U) {
+                        ls->head += pushed;
+                        ls->mayHaveOwnSpill = true;
+                    }
                 }
             } else if (curCount >= 2U) {
                 uint32_t spill = curCount < HELIX_SPAN_SPILL_MAX
@@ -682,14 +754,59 @@ static inline void HelixSpanLocal_ShareIfIdle(HelixSpanLocal *ls) {
     helixSpanLocalSpillOldest(ls, share);
 }
 
-// Strict FIFO oldest-first pop:
-//   1. Owner-private `[256]` ring fast path (0 atomics, 0 locks).
-//   2. Own SPMC steal ring (reclaim un-stolen oldest spills lock-free).
-//   3. Overflow FIFO chunk queue (drains STW root / assist / Young-bridge
-//      spans; 1 relaxed/acquire load when empty).
-//   4. NUMA-local-first P2C FIFO batch steal from `spanWorkMask`.
-//   5. Final overflow re-check for concurrent external publishers.
+// Strict chronological FIFO oldest-first pop (`frontBuf < ownSpmc < overflow <
+// ring`):
+//   1. Prefetched `frontBuf` fast path (0 atomics, 0 locks).
+//   2. Reclaim oldest self-spilled batches from `ownSpmc` / `overflow` BEFORE
+//      draining younger `ls->ring` entries so newly arrived `SINGLE` spans keep
+//      their FIFO aging cushion and older spills never starve behind
+//      `ls->ring`.
+//   3. Owner-private `[256]` ring fast path (0 atomics, 0 shared reads when
+//      `!mayHaveOwnSpill && !mayHaveOwnOverflow`).
+//   4. Shared SPMC / overflow / NUMA-local P2C steal fallback when local empty.
 static inline bool HelixSpanLocal_Pop(HelixSpanLocal *ls, uint32_t *outSpanId) {
+    if (UNLIKELY(ls->frontPos < ls->frontLen)) {
+        *outSpanId = ls->frontBuf[ls->frontPos++];
+        return true;
+    }
+
+    uint32_t batch[HELIX_SPAN_STEAL_BATCH_MAX];
+    if (UNLIKELY(ls->mayHaveOwnSpill)) {
+        if (ls->pool != NULL && ls->slotIdx >= 0) {
+            uint32_t n =
+                helixSpanSpmcPopBatch(ls->pool, ls->slotIdx, false, batch);
+            if (n > 0U) {
+                *outSpanId = batch[0];
+                if (n > 1U) {
+                    memcpy(ls->frontBuf, &batch[1],
+                           (n - 1U) * sizeof(uint32_t));
+                    ls->frontPos = 0U;
+                    ls->frontLen = n - 1U;
+                }
+                return true;
+            }
+        }
+        ls->mayHaveOwnSpill = false;
+    }
+
+    if (UNLIKELY(ls->mayHaveOwnOverflow)) {
+        if (ls->pool != NULL) {
+            HelixSpanOverflowChunk *ov = helixSpanOverflowPopChunk(ls->pool);
+            if (ov != NULL) {
+                *outSpanId = ov->spans[0];
+                if (ov->count > 1U) {
+                    uint32_t rem = (uint32_t)(ov->count - 1U);
+                    memcpy(ls->frontBuf, &ov->spans[1], rem * sizeof(uint32_t));
+                    ls->frontPos = 0U;
+                    ls->frontLen = rem;
+                }
+                helixSpanOverflowRecycleChunk(ls->pool, ov);
+                return true;
+            }
+        }
+        ls->mayHaveOwnOverflow = false;
+    }
+
     if (LIKELY(ls->head != ls->tail)) {
         *outSpanId = ls->ring[ls->head & HELIX_SPAN_LOCAL_MASK];
         ls->head++;
@@ -699,7 +816,6 @@ static inline bool HelixSpanLocal_Pop(HelixSpanLocal *ls, uint32_t *outSpanId) {
         return false;
     }
 
-    uint32_t batch[HELIX_SPAN_STEAL_BATCH_MAX];
     if (ls->slotIdx >= 0) {
         uint32_t n = helixSpanSpmcPopBatch(ls->pool, ls->slotIdx, false, batch);
         if (n > 0U) {
@@ -752,21 +868,46 @@ static inline bool HelixSpanLocal_Pop(HelixSpanLocal *ls, uint32_t *outSpanId) {
 // or worker exit. Unattached producers flush to `overflow`; attached workers
 // push lock-free into own SPMC first and spill any excess to `overflow`.
 static inline void HelixSpanLocal_Flush(HelixSpanLocal *ls) {
+    uint32_t frontRem = ls->frontLen - ls->frontPos;
     uint32_t rem = ls->tail - ls->head;
-    if (rem == 0U || ls->pool == NULL) {
+    if ((frontRem == 0U && rem == 0U) || ls->pool == NULL) {
+        ls->frontPos = 0U;
+        ls->frontLen = 0U;
         ls->head = 0U;
         ls->tail = 0U;
         ls->pushesSinceSpill = 0U;
+        ls->mayHaveOwnSpill = false;
+        ls->mayHaveOwnOverflow = false;
         return;
     }
-    if (ls->slotIdx >= 0) {
-        helixSpanLocalSpillOldest(ls, rem);
-    } else {
-        helixSpanLocalSpillOldestToOverflow(ls, rem);
+    if (frontRem > 0U) {
+        if (ls->slotIdx >= 0 && !ls->mayHaveOwnOverflow) {
+            uint32_t pushed =
+                helixSpanSpmcPushBatch(ls->pool, ls->slotIdx, ls->frontBuf,
+                                       ls->frontPos, ~0U, frontRem);
+            ls->frontPos += pushed;
+            frontRem -= pushed;
+        }
+        if (frontRem > 0U) {
+            helixSpanOverflowPushArray(ls->pool, &ls->frontBuf[ls->frontPos],
+                                       frontRem);
+            ls->mayHaveOwnOverflow = true;
+        }
+        ls->frontPos = 0U;
+        ls->frontLen = 0U;
+    }
+    if (rem > 0U) {
+        if (ls->slotIdx >= 0) {
+            helixSpanLocalSpillOldest(ls, rem);
+        } else {
+            helixSpanLocalSpillOldestToOverflow(ls, rem);
+        }
     }
     ls->head = 0U;
     ls->tail = 0U;
     ls->pushesSinceSpill = 0U;
+    ls->mayHaveOwnSpill = false;
+    ls->mayHaveOwnOverflow = false;
 }
 
 #endif // defined(SCALANATIVE_GC_HELIX)

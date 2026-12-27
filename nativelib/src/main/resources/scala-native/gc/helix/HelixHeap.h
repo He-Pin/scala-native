@@ -400,12 +400,17 @@ typedef struct HelixHeap {
     // re-growing tail-shrunk regions preserves their dirtyLimit & decayState.
     uint32_t highWaterCommitted;
     // Lowest-address first-fit flat bitmaps over [0..maxRegions) (protected by
-    // regionLock; jemalloc fb.h + pac.c dirty->muzzy/clean priority):
-    // - freeHotBitmap:  FREE regions in HELIX_REGION_DECAY_DIRTY (allocated
-    //                   first by lowest region ID for TLB/cache warmth).
-    // - freeColdBitmap: FREE regions in MUZZY/CLEAN (allocated once hot is
-    //                   empty, keeping high-address tails clear for shrink).
+    // regionLock; 3-tier dirty->muzzy->clean priority):
+    // - freeHotBitmap:   FREE regions in HELIX_REGION_DECAY_DIRTY (allocated
+    //                    first by lowest region ID for TLB/cache warmth).
+    // - freeMuzzyBitmap: FREE regions in HELIX_REGION_DECAY_MUZZY (subset of
+    //                    freeColdBitmap; rescued second at zero page-fault cost
+    //                    before touching unmapped CLEAN regions).
+    // - freeColdBitmap:  FREE regions in MUZZY | CLEAN (superset for 1-OR
+    //                    humongous run search; `freeCold & ~freeMuzzy` =
+    //                    CLEAN).
     uint64_t *freeHotBitmap;
+    uint64_t *freeMuzzyBitmap;
     uint64_t *freeColdBitmap;
 
     // Cache-line isolated hot region counters (prevent false sharing across
@@ -465,7 +470,7 @@ typedef struct HelixHeap {
         uint32_t regionId;
         uintptr_t cursor;
         uintptr_t end;
-    } *recycledGaps;
+    } * recycledGaps;
     uint32_t recycledGapCount;
     uint32_t recycledGapCapacity;
     _Atomic(uint32_t) recycledGapHint;
