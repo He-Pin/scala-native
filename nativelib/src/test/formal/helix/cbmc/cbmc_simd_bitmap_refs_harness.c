@@ -501,9 +501,63 @@ int main(void) {
         assert(HelixSimd_XorDiffOr64(same11, symN) == 0ULL);
     }
 
+    // =========================================================================
+    // 10. `Rtti.rt.flags` Inline 5-Slot Ref-Bitmap Bitvector & Guard Proof
+    // =========================================================================
+    {
+        uint32_t low10 = nondet_uint32();
+        uint32_t classKey = nondet_uint32();
+        uint32_t slotMask5 = nondet_uint32();
+#ifdef __CPROVER__
+        __CPROVER_assume(low10 <= 0x3FFU);
+        __CPROVER_assume(classKey <= 0xFFFFU);
+        __CPROVER_assume(slotMask5 <= 0x1FU);
+#else
+        low10 = 0U;
+        classKey = 0xBEEFU;
+        slotMask5 = 0x15U;
+#endif
+        uint32_t inlinePayload = (uint32_t)RTTI_FLAG_HAS_INLINE_REF_MAP |
+                                 (slotMask5 << RTTI_INLINE_REF_SLOT_SHIFT);
+        // Bits 10..15 are strictly disjoint from low 0..9 and classKey 16..31.
+        assert((inlinePayload & 0xFFFF03FFU) == 0U);
+
+        uint32_t baseFlags = (classKey << RTTI_CLASS_KEY_SHIFT) | low10;
+        int32_t encoded = (int32_t)(baseFlags | inlinePayload);
+        assert(((uint32_t)encoded >> RTTI_CLASS_KEY_SHIFT) == classKey);
+        assert(((uint32_t)encoded & 0x3FFU) == low10);
+
+        bool blocked =
+            (low10 &
+             ((uint32_t)RTTI_FLAG_IS_INTERFACE | (uint32_t)RTTI_FLAG_IS_ARRAY |
+              (uint32_t)RTTI_FLAG_HAS_CONSERVATIVE_FIELDS)) != 0U;
+        assert(HelixRtti_HasInlineRefMap(encoded) == !blocked);
+        if (!blocked) {
+            assert(HelixRtti_InlineRefSlotMask(encoded) == slotMask5);
+        }
+
+        // Legacy RTTI with bit 10 clear must never pass HasInlineRefMap.
+        int32_t legacy =
+            (int32_t)(baseFlags | (slotMask5 << RTTI_INLINE_REF_SLOT_SHIFT));
+        assert(!HelixRtti_HasInlineRefMap(legacy));
+
+        // Zero-chase IsPointerFree / HasRawPtrFields on NULL refFieldOffsets.
+        if (!blocked) {
+            Rtti symRtti;
+            symRtti.rt.flags = encoded;
+            symRtti.refFieldOffsets = NULL;
+            bool specialBits =
+                (low10 & ((uint32_t)RTTI_REFERENCE_KIND_MASK |
+                          (uint32_t)RTTI_FLAG_HAS_OBJECT_TRACER)) != 0U;
+            assert(HelixObject_IsPointerFree(&symRtti) ==
+                   (!specialBits && slotMask5 == 0U));
+            assert(!HelixObject_HasRawPtrFields(&symRtti));
+        }
+    }
+
 #ifdef HELIX_CBMC_BROKEN_MODEL
     // Gate A (placed AFTER ALL `__CPROVER_assume` chains across Sections
-    // 1..6 & 9): proves BOTH
+    // 1..6, 9 & 10): proves BOTH
     // (a) the entire proof path is reachable / non-vacuous, AND
     // (b) a buggy unbiased signed comparison disagrees with production
     //     `HelixSimd_InHeapMask16Compressed`.

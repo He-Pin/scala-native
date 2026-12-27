@@ -341,14 +341,28 @@ visitObjectPreciseSlotsRange(HelixHeap *heap, Object *obj, uintptr_t rangeStart,
         return;
     }
 
-    int32_t *offsets = rtti->refFieldOffsets;
-    for (int i = 0; offsets[i] != LAST_FIELD_OFFSET; i++) {
-        int32_t rawOff = offsets[i];
-        bool isWide = (rawOff & HELIX_REF_OFFSET_WIDE_BIT) != 0;
-        size_t byteOff = (size_t)(rawOff & ~HELIX_REF_OFFSET_WIDE_BIT);
-        uintptr_t slotAddr = (uintptr_t)obj + byteOff;
-        if (slotAddr >= rangeStart && slotAddr < rangeEnd) {
-            visitor(heap, (void *)slotAddr, isWide, obj, ctx);
+    int32_t flags = rtti->rt.flags;
+    if (LIKELY(HelixRtti_HasInlineRefMap(flags))) {
+        uint32_t mask = HelixRtti_InlineRefSlotMask(flags);
+        uintptr_t base = (uintptr_t)obj + sizeof(ObjectHeader);
+        while (mask != 0U) {
+            unsigned k = HelixSwar_Ctz32(mask);
+            mask &= mask - 1U;
+            uintptr_t slotAddr = base + (size_t)k * sizeof(HelixRef_t);
+            if (slotAddr >= rangeStart && slotAddr < rangeEnd) {
+                visitor(heap, (void *)slotAddr, false, obj, ctx);
+            }
+        }
+    } else {
+        int32_t *offsets = rtti->refFieldOffsets;
+        for (int i = 0; offsets[i] != LAST_FIELD_OFFSET; i++) {
+            int32_t rawOff = offsets[i];
+            bool isWide = (rawOff & HELIX_REF_OFFSET_WIDE_BIT) != 0;
+            size_t byteOff = (size_t)(rawOff & ~HELIX_REF_OFFSET_WIDE_BIT);
+            uintptr_t slotAddr = (uintptr_t)obj + byteOff;
+            if (slotAddr >= rangeStart && slotAddr < rangeEnd) {
+                visitor(heap, (void *)slotAddr, isWide, obj, ctx);
+            }
         }
     }
 

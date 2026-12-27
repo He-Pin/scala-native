@@ -43,6 +43,17 @@
  * in refFieldOffsets section 2 (such as boxed scala.scalanative.unsafe.Ptr)
  * that may hold interior pointers into GC-managed objects/arrays. */
 #define RTTI_FLAG_HAS_CONSERVATIVE_FIELDS (1 << 9)
+/* Non-array, non-interface classes only, bit 10 + bits 11-15: register-inline
+ * 5-slot strong-reference bitmap. When bit 10 is set (and IS_INTERFACE,
+ * IS_ARRAY, HAS_CONSERVATIVE_FIELDS are all clear), every strong managed
+ * reference field (excluding java.lang.ref.Reference._gc_modified_referent,
+ * with no conservative raw-pointer section 2 and no compressed-mode wide-ref
+ * fields) sits at `sizeof(ObjectHeader) + k * sizeof(HelixRef_t)` for k in
+ * [0..4] where bit k of `(flags >> 11) & 0x1F` is 1. Legacy RTTIs with bit 10
+ * clear fall back to `Rtti.refFieldOffsets`. */
+#define RTTI_FLAG_HAS_INLINE_REF_MAP (1 << 10)
+#define RTTI_INLINE_REF_SLOT_SHIFT 11
+#define RTTI_INLINE_REF_SLOT_MASK (0x1F << RTTI_INLINE_REF_SLOT_SHIFT)
 /* Arrays only, bits 8-15: number of dimensions */
 #define RTTI_ARRAY_DIMENSIONS_SHIFT 8
 /* Classes, bits 16-31: hash of the class name, see codegen.StableHash */

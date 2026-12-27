@@ -6022,3 +6022,310 @@ NOINLINE void test_page_centric_edge_buf_and_span_ring_assist(void) {
            "reclaim, SINGLE|rep same-span edgeBuf self-upgrade, <16 Object[] "
            "buffering, CRDT precision & bounded span/array-slice assist OK)\n");
 }
+
+// =============================================================================
+// Test 102: Zero-ABI-Bloat Register-Inline 5-Slot RTTI Reference Bitmap
+// =============================================================================
+typedef struct Test102MixedObj {
+    ObjectHeader header;
+    HelixRef_t slots[5];
+} Test102MixedObj;
+
+typedef struct Test102PureObj {
+    ObjectHeader header;
+    uint64_t payload0;
+    uint64_t payload1;
+} Test102PureObj;
+
+typedef struct Test102WideFallbackObj {
+    ObjectHeader header;
+    uintptr_t wideRef0;
+    uint64_t scalar1;
+} Test102WideFallbackObj;
+
+static _Atomic(uintptr_t) test102Roots[8];
+static const HelixRef_t test102ScalarSentinel1 = (HelixRef_t)0x5A5A1234U;
+static const HelixRef_t test102ScalarSentinel3 = (HelixRef_t)0x3C3C9876U;
+
+static NOINLINE void test102AllocHolder(void) {
+    size_t sz = Helix_AlignUp(sizeof(ArrayHeader) + 4U * sizeof(HelixRef_t),
+                              HELIX_ALLOC_ALIGNMENT);
+    ArrayHeader *holder =
+        (ArrayHeader *)HelixHeap_AllocSmall(&helixHeap, objArrayRtti, sz);
+    assert(holder != NULL);
+    holder->length = 4;
+    holder->stride = (int32_t)sizeof(HelixRef_t);
+    atomic_store_explicit(&test102Roots[0], (uintptr_t)holder,
+                          memory_order_release);
+}
+
+static NOINLINE void test102SeedObjects(Rtti *pureRtti, Rtti *mixedRtti,
+                                        Rtti *legacyWideRtti) {
+    ArrayHeader *holder = (ArrayHeader *)atomic_load_explicit(
+        &test102Roots[0], memory_order_acquire);
+    assert(holder != NULL);
+    HelixRef_t *hSlots = (HelixRef_t *)(holder + 1);
+
+    size_t pureSz =
+        Helix_AlignUp(sizeof(Test102PureObj), HELIX_ALLOC_ALIGNMENT);
+    Test102PureObj *pureObj =
+        (Test102PureObj *)HelixHeap_AllocSmall(&helixHeap, pureRtti, pureSz);
+    assert(pureObj != NULL);
+    pureObj->payload0 = 0xDEADBEEFCAFEBABEULL;
+    pureObj->payload1 = 0x0123456789ABCDEFULL;
+
+    TestNode *t0 = allocNode(10200);
+    TestNode *t2 = allocNode(10202);
+    TestNode *t4 = allocNode(10204);
+    TestNode *tw = allocNode(10299);
+    assert(t0 != NULL && t2 != NULL && t4 != NULL && tw != NULL);
+
+    size_t mixedSz =
+        Helix_AlignUp(sizeof(Test102MixedObj), HELIX_ALLOC_ALIGNMENT);
+    Test102MixedObj *mixed =
+        (Test102MixedObj *)HelixHeap_AllocSmall(&helixHeap, mixedRtti, mixedSz);
+    assert(mixed != NULL);
+    HelixSlot_Store(&mixed->slots[0], false, (uintptr_t)t0,
+                    memory_order_release);
+    HelixSlot_Store(&mixed->slots[2], false, (uintptr_t)t2,
+                    memory_order_release);
+    HelixSlot_Store(&mixed->slots[4], false, (uintptr_t)t4,
+                    memory_order_release);
+    // Deliberately populate non-ref slots 1 & 3 with distinct non-zero bit
+    // patterns that must remain untouched.
+    mixed->slots[1] = test102ScalarSentinel1;
+    mixed->slots[3] = test102ScalarSentinel3;
+
+    size_t wideSz =
+        Helix_AlignUp(sizeof(Test102WideFallbackObj), HELIX_ALLOC_ALIGNMENT);
+    Test102WideFallbackObj *wideObj =
+        (Test102WideFallbackObj *)HelixHeap_AllocSmall(&helixHeap,
+                                                       legacyWideRtti, wideSz);
+    assert(wideObj != NULL);
+    HelixSlot_Store(&wideObj->wideRef0, true, (uintptr_t)tw,
+                    memory_order_release);
+    wideObj->scalar1 = 0xCAFEBABE11223344ULL;
+
+    HelixSlot_Store(&hSlots[0], false, (uintptr_t)pureObj,
+                    memory_order_release);
+    HelixSlot_Store(&hSlots[1], false, (uintptr_t)mixed, memory_order_release);
+    HelixSlot_Store(&hSlots[2], false, (uintptr_t)wideObj,
+                    memory_order_release);
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)hSlots,
+                                3U * sizeof(HelixRef_t));
+}
+
+static NOINLINE void test102AttachYoungTarget(void) {
+    ArrayHeader *holder = (ArrayHeader *)atomic_load_explicit(
+        &test102Roots[0], memory_order_acquire);
+    HelixRef_t *hSlots = (HelixRef_t *)(holder + 1);
+    Test102MixedObj *mixedAfter = (Test102MixedObj *)HelixSlot_Load(
+        &hSlots[1], false, memory_order_acquire);
+    TestNode *freshY = allocNode(10255);
+    assert(freshY != NULL);
+    HelixSlot_Store(&mixedAfter->slots[2], false, (uintptr_t)freshY,
+                    memory_order_release);
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&mixedAfter->slots[2],
+                                sizeof(HelixRef_t));
+}
+
+static NOINLINE uintptr_t test102ReadMixedAddrObf(uintptr_t obfMask) {
+    ArrayHeader *holder = (ArrayHeader *)atomic_load_explicit(
+        &test102Roots[0], memory_order_acquire);
+    HelixRef_t *hSlots = (HelixRef_t *)(holder + 1);
+    return HelixSlot_Load(&hSlots[1], false, memory_order_acquire) ^ obfMask;
+}
+
+NOINLINE void test_rtti_inline_ref_bitmap(void) {
+    printf("[Test 102] Register-inline 5-slot RTTI reference bitmap, guards & "
+           "Young/Old zero-chase scanning...\n");
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    quiesceBgGcBegin();
+    quiesceBgGcEnd();
+
+    // 1. Pure predicate & guard contract checks across all 32 masks and high
+    //    16-bit classKey values (without touching refFieldOffsets!).
+    for (uint32_t m = 0U; m < 32U; m++) {
+        int32_t classKey = (int32_t)((0xA500U | m) << RTTI_CLASS_KEY_SHIFT);
+        int32_t encoded = classKey | RTTI_FLAG_HAS_INLINE_REF_MAP |
+                          (int32_t)(m << RTTI_INLINE_REF_SLOT_SHIFT);
+        assert(HelixRtti_HasInlineRefMap(encoded));
+        assert(HelixRtti_InlineRefSlotMask(encoded) == m);
+        assert(((uint32_t)encoded >> RTTI_CLASS_KEY_SHIFT) == (0xA500U | m));
+
+        // Guard rejection on interface, array, and conservative-field classes.
+        assert(!HelixRtti_HasInlineRefMap(encoded | RTTI_FLAG_IS_INTERFACE));
+        assert(!HelixRtti_HasInlineRefMap(encoded | RTTI_FLAG_IS_ARRAY));
+        assert(!HelixRtti_HasInlineRefMap(encoded |
+                                          RTTI_FLAG_HAS_CONSERVATIVE_FIELDS));
+        // Legacy RTTI with bit 10 clear must never take the inline fast path.
+        assert(!HelixRtti_HasInlineRefMap(
+            classKey | (int32_t)(m << RTTI_INLINE_REF_SLOT_SHIFT)));
+    }
+
+    // 2. Zero-chase `HelixObject_IsPointerFree` & `HelixObject_HasRawPtrFields`
+    //    with `refFieldOffsets == NULL` (would fault or fail if chased).
+    static Rtti pureRtti;
+    memset(&pureRtti, 0, sizeof(pureRtti));
+    pureRtti.size = (int32_t)sizeof(Test102PureObj);
+    pureRtti.refFieldOffsets = NULL;
+    pureRtti.rt.flags = (int32_t)(0x1234U << RTTI_CLASS_KEY_SHIFT) |
+                        RTTI_FLAG_HAS_INLINE_REF_MAP;
+    assert(HelixRtti_HasInlineRefMap(pureRtti.rt.flags));
+    assert(HelixRtti_InlineRefSlotMask(pureRtti.rt.flags) == 0U);
+    assert(HelixObject_IsPointerFree(&pureRtti));
+    assert(!HelixObject_HasRawPtrFields(&pureRtti));
+    assert(!HelixObject_HasConservativeFields(&pureRtti));
+
+    // Reference subclass with slotMask==0 is NOT pointer-free (has referent).
+    Rtti weakInlineRtti = pureRtti;
+    weakInlineRtti.rt.flags |= RTTI_REFERENCE_KIND_WEAK;
+    assert(HelixRtti_HasInlineRefMap(weakInlineRtti.rt.flags));
+    assert(!HelixObject_IsPointerFree(&weakInlineRtti));
+    assert(!HelixObject_HasRawPtrFields(&weakInlineRtti));
+
+    // ObjectTracer class with slotMask==0 is NOT pointer-free and IS
+    // conservative, yet has no section-2 raw pointer offsets.
+    Rtti tracerInlineRtti = pureRtti;
+    tracerInlineRtti.rt.flags |= RTTI_FLAG_HAS_OBJECT_TRACER;
+    assert(HelixRtti_HasInlineRefMap(tracerInlineRtti.rt.flags));
+    assert(!HelixObject_IsPointerFree(&tracerInlineRtti));
+    assert(HelixObject_HasConservativeFields(&tracerInlineRtti));
+    assert(!HelixObject_HasRawPtrFields(&tracerInlineRtti));
+
+    // Conservative-field class rejects inline ref map even if bit 10 set.
+    Rtti consRtti = pureRtti;
+    consRtti.rt.flags |= RTTI_FLAG_HAS_CONSERVATIVE_FIELDS;
+    assert(!HelixRtti_HasInlineRefMap(consRtti.rt.flags));
+    assert(!HelixObject_IsPointerFree(&consRtti));
+    assert(HelixObject_HasRawPtrFields(&consRtti));
+    assert(HelixObject_HasConservativeFields(&consRtti));
+
+    // 3. End-to-end Young GC evacuation + Old GC concurrent mark & evacuation
+    //    on a mixed 5-slot class (`slotMask = 0b10101`, ref slots 0, 2, 4 and
+    //    non-ref scalar slots 1, 3) with `refFieldOffsets == NULL`.
+    static Rtti mixedRtti;
+    memset(&mixedRtti, 0, sizeof(mixedRtti));
+    mixedRtti.size = (int32_t)sizeof(Test102MixedObj);
+    mixedRtti.refFieldOffsets = NULL; // proves scanners never chase offsets
+    mixedRtti.rt.flags = (int32_t)(0x5678U << RTTI_CLASS_KEY_SHIFT) |
+                         RTTI_FLAG_HAS_INLINE_REF_MAP |
+                         (int32_t)(0x15U << RTTI_INLINE_REF_SLOT_SHIFT);
+    assert(HelixRtti_HasInlineRefMap(mixedRtti.rt.flags));
+    assert(HelixRtti_InlineRefSlotMask(mixedRtti.rt.flags) == 0x15U);
+    assert(!HelixObject_IsPointerFree(&mixedRtti));
+    assert(!HelixObject_HasRawPtrFields(&mixedRtti));
+
+    // Legacy wide-ref fallback RTTI (bit 10 clear, WideRefOffsetBit in
+    // compressed mode, normal offset otherwise).
+    static int32_t legacyWideOffsets[3] = {
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+        (int32_t)offsetof(Test102WideFallbackObj, wideRef0) |
+            HELIX_REF_OFFSET_WIDE_BIT,
+#else
+        (int32_t)offsetof(Test102WideFallbackObj, wideRef0),
+#endif
+        LAST_FIELD_OFFSET, LAST_FIELD_OFFSET};
+    static Rtti legacyWideRtti;
+    memset(&legacyWideRtti, 0, sizeof(legacyWideRtti));
+    legacyWideRtti.size = (int32_t)sizeof(Test102WideFallbackObj);
+    legacyWideRtti.refFieldOffsets = legacyWideOffsets;
+    legacyWideRtti.rt.flags = (int32_t)(0x9ABCU << RTTI_CLASS_KEY_SHIFT);
+    assert(!HelixRtti_HasInlineRefMap(legacyWideRtti.rt.flags));
+    assert(!HelixObject_IsPointerFree(&legacyWideRtti));
+
+    for (int i = 0; i < 8; i++) {
+        atomic_store_explicit(&test102Roots[i], 0U, memory_order_release);
+    }
+    scalanative_GC_add_roots(&test102Roots[0], &test102Roots[8]);
+
+    // Allocate an Object[] holder and promote it to Old first so that
+    // `pureObj`, `mixed`, and `wideObj` sit in a fresh unpinned Young region
+    // reachable strictly via precise heap slots.
+    test102AllocHolder();
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    test102SeedObjects(&pureRtti, &mixedRtti, &legacyWideRtti);
+    const uintptr_t obfMask = (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
+    uintptr_t mixedOrigObf = test102ReadMixedAddrObf(obfMask);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    scrubStackFrame();
+
+    // Promote through multiple Young GCs (exercises `visitObjectPreciseSlots`
+    // in Young evacuation and Young card scanning) then run verified Old GC
+    // (exercises `oldMarkVisitObjectPrecise` + `sweepOldSpan` + Old evac).
+    for (int cyc = 0; cyc < HELIX_PROMOTION_AGE + 3; cyc++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    uintptr_t mixedPromotedObf = test102ReadMixedAddrObf(obfMask);
+    assert(mixedPromotedObf != mixedOrigObf);
+
+    bool prevVerify =
+        atomic_load_explicit(&helixHeap.verifyEnabled, memory_order_acquire);
+    HelixVerify_SetEnabled(&helixHeap, true);
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    HelixVerify_SetEnabled(&helixHeap, prevVerify);
+
+    ArrayHeader *holderAfter = (ArrayHeader *)atomic_load_explicit(
+        &test102Roots[0], memory_order_acquire);
+    assert(holderAfter != NULL);
+    HelixRef_t *hSlots = (HelixRef_t *)(holderAfter + 1);
+    Test102PureObj *pureAfter = (Test102PureObj *)HelixSlot_Load(
+        &hSlots[0], false, memory_order_acquire);
+    Test102MixedObj *mixedAfter = (Test102MixedObj *)HelixSlot_Load(
+        &hSlots[1], false, memory_order_acquire);
+    Test102WideFallbackObj *wideAfter =
+        (Test102WideFallbackObj *)HelixSlot_Load(&hSlots[2], false,
+                                                 memory_order_acquire);
+    assert(pureAfter != NULL && mixedAfter != NULL && wideAfter != NULL);
+    assert(pureAfter->payload0 == 0xDEADBEEFCAFEBABEULL);
+    assert(pureAfter->payload1 == 0x0123456789ABCDEFULL);
+    assert(mixedAfter->slots[1] == test102ScalarSentinel1);
+    assert(mixedAfter->slots[3] == test102ScalarSentinel3);
+    TestNode *t0After = (TestNode *)HelixSlot_Load(&mixedAfter->slots[0], false,
+                                                   memory_order_acquire);
+    TestNode *t2After = (TestNode *)HelixSlot_Load(&mixedAfter->slots[2], false,
+                                                   memory_order_acquire);
+    TestNode *t4After = (TestNode *)HelixSlot_Load(&mixedAfter->slots[4], false,
+                                                   memory_order_acquire);
+    TestNode *twAfter = (TestNode *)HelixSlot_Load(&wideAfter->wideRef0, true,
+                                                   memory_order_acquire);
+    assert(t0After != NULL && t0After->id == 10200);
+    assert(t2After != NULL && t2After->id == 10202);
+    assert(t4After != NULL && t4After->id == 10204);
+    assert(twAfter != NULL && twAfter->id == 10299);
+    assert(wideAfter->scalar1 == 0xCAFEBABE11223344ULL);
+
+    // Also test cross-generation card scanning on Old `mixedAfter` pointing to
+    // a fresh Young target in slot 2.
+    test102AttachYoungTarget();
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    scrubStackFrame();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    holderAfter = (ArrayHeader *)atomic_load_explicit(&test102Roots[0],
+                                                      memory_order_acquire);
+    hSlots = (HelixRef_t *)(holderAfter + 1);
+    mixedAfter = (Test102MixedObj *)HelixSlot_Load(&hSlots[1], false,
+                                                   memory_order_acquire);
+    TestNode *freshYAfter = (TestNode *)HelixSlot_Load(
+        &mixedAfter->slots[2], false, memory_order_acquire);
+    assert(freshYAfter != NULL && freshYAfter->id == 10255);
+    assert(mixedAfter->slots[1] == test102ScalarSentinel1);
+    assert(mixedAfter->slots[3] == test102ScalarSentinel3);
+
+    for (int i = 0; i < 8; i++) {
+        atomic_store_explicit(&test102Roots[i], 0U, memory_order_release);
+    }
+    scalanative_GC_remove_roots(&test102Roots[0], &test102Roots[8]);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    printf("  [Test 102] PASS (inline 5-slot RTTI ref bitmap zero-chase "
+           "IsPointerFree/HasRawPtrFields, guard rejection, Young/Old/card "
+           "scanning & legacy wide-ref fallback OK)\n");
+}

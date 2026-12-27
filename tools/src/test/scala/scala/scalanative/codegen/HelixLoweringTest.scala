@@ -5755,4 +5755,214 @@ class HelixLoweringTest extends CodeGenSpec {
       }
     }
   }
+
+  @Test def helixRttiEmitsInlineRefMapFlagsWithGuards(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.unsafe._
+           |sealed trait TagTrait
+           |final class PureVal(var a: Int, var b: Long) extends TagTrait
+           |final class PairRefs(var first: AnyRef, var second: AnyRef)
+           |final class FiveRefs(
+           |    var r0: AnyRef,
+           |    var r1: AnyRef,
+           |    var r2: AnyRef,
+           |    var r3: AnyRef,
+           |    var r4: AnyRef
+           |)
+           |final class SixRefs(
+           |    var r0: AnyRef,
+           |    var r1: AnyRef,
+           |    var r2: AnyRef,
+           |    var r3: AnyRef,
+           |    var r4: AnyRef,
+           |    var r5: AnyRef
+           |)
+           |final class MixedGap(var a: AnyRef, var pad: Long, var b: AnyRef)
+           |object Main {
+           |  var sink: AnyRef = null
+           |  @noinline def boxPtr(p: Ptr[Byte]): Any = p
+           |  @noinline def escape(x: AnyRef): Unit = { sink = x }
+           |  @noinline def useAll(
+           |      pv: PureVal,
+           |      pr: PairRefs,
+           |      f5: FiveRefs,
+           |      f6: SixRefs,
+           |      mg: MixedGap
+           |  ): Int = {
+           |    escape(pv); escape(pr); escape(f5); escape(f6); escape(mg)
+           |    val h1 = pv.a + pv.b.toInt + pr.first.hashCode() + pr.second.hashCode()
+           |    val h2 = f5.r0.hashCode() + f5.r1.hashCode() + f5.r2.hashCode() +
+           |      f5.r3.hashCode() + f5.r4.hashCode()
+           |    val h3 = f6.r0.hashCode() + f6.r1.hashCode() + f6.r2.hashCode() +
+           |      f6.r3.hashCode() + f6.r4.hashCode() + f6.r5.hashCode()
+           |    val h4 = mg.a.hashCode() + mg.pad.toInt + mg.b.hashCode()
+           |    h1 ^ h2 ^ h3 ^ h4
+           |  }
+           |  def main(args: Array[String]): Unit = {
+           |    val pv = new PureVal(1, 2L)
+           |    val t: TagTrait = pv
+           |    val pr = new PairRefs(t, "hello")
+           |    val f5 = new FiveRefs(pr, pv, pr, pv, pr)
+           |    val f6 = new SixRefs(f5, pr, pv, pr, pv, f5)
+           |    val mg = new MixedGap(f6, 42L, pr)
+           |    val oa = new Array[AnyRef](2)
+           |    oa(0) = mg
+           |    val ia = new Array[Int](2)
+           |    ia(0) = useAll(pv, pr, f5, f6, mg)
+           |    val bp = boxPtr(stackalloc[Byte](4))
+           |    escape(oa); escape(ia); escape(bp.asInstanceOf[AnyRef])
+           |    if (bp == null || oa(0) == null || ia(0) == 0) println("empty")
+           |  }
+           |}
+           |""".stripMargin
+    )
+
+    for (compressed <- Seq(false, true)) {
+      optimize(
+        entry = "Main",
+        sources = sources,
+        setupConfig = _.withGC(build.GC.helix)
+          .withMode(build.Mode.releaseFast)
+          .withMultithreading(true)
+          .withOptimize(true)
+          .withGarbageCollectorConfig(_.withCompressedReferences(compressed))
+      ) {
+        case (config, optimized) =>
+          implicit val platform: PlatformInfo = PlatformInfo(config)
+          val proxies =
+            GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+          implicit val meta: Metadata = new Metadata(optimized, config, proxies)
+          import RuntimeTypeInformation.Flags
+
+          def classOf(name: String): linker.Class =
+            optimized
+              .infos(nir.Global.Top(name))
+              .asInstanceOf[linker.Class]
+
+          def hasInline(flags: Int): Boolean =
+            (flags & (Flags.IsInterface | Flags.IsArray |
+              Flags.HasConservativeFields | Flags.HasInlineRefMap)) ==
+              Flags.HasInlineRefMap
+
+          def slotMask(flags: Int): Int =
+            (flags >>> Flags.InlineRefSlotShift) & 0x1f
+
+          def checkClassKey(cls: linker.Class, flags: Int): Unit =
+            assertEquals(
+              s"${cls.name.id} (compressed=$compressed) classKey bits 16..31 must be preserved",
+              StableHash.classKey(cls),
+              flags >>> Flags.ClassKeyShift
+            )
+
+          val pureCls = classOf("PureVal")
+          val pureFlags = Flags(pureCls)
+          assertTrue(
+            s"PureVal must carry HasInlineRefMap (compressed=$compressed)",
+            hasInline(pureFlags)
+          )
+          assertEquals(
+            s"PureVal slotMask must be 0 (compressed=$compressed)",
+            0,
+            slotMask(pureFlags)
+          )
+          checkClassKey(pureCls, pureFlags)
+
+          val pairCls = classOf("PairRefs")
+          val pairFlags = Flags(pairCls)
+          assertTrue(
+            s"PairRefs must carry HasInlineRefMap (compressed=$compressed)",
+            hasInline(pairFlags)
+          )
+          assertEquals(
+            s"PairRefs slotMask must be 0b11 (compressed=$compressed)",
+            0x3,
+            slotMask(pairFlags)
+          )
+          checkClassKey(pairCls, pairFlags)
+
+          val fiveCls = classOf("FiveRefs")
+          val fiveFlags = Flags(fiveCls)
+          assertTrue(
+            s"FiveRefs must carry HasInlineRefMap (compressed=$compressed)",
+            hasInline(fiveFlags)
+          )
+          assertEquals(
+            s"FiveRefs slotMask must be 0x1f (compressed=$compressed)",
+            0x1f,
+            slotMask(fiveFlags)
+          )
+          checkClassKey(fiveCls, fiveFlags)
+
+          val sixCls = classOf("SixRefs")
+          val sixFlags = Flags(sixCls)
+          assertFalse(
+            s"SixRefs (>5 slots) must clear HasInlineRefMap (compressed=$compressed)",
+            hasInline(sixFlags)
+          )
+          checkClassKey(sixCls, sixFlags)
+
+          // MixedGap: verify encoded slotMask matches exact (off - headerBytes) / slotBytes.
+          val mixedCls = classOf("MixedGap")
+          val mixedFlags = Flags(mixedCls)
+          val headerBytes =
+            MemoryLayout.sizeOf(meta.layouts.ObjectHeader.layout).toInt
+          val slotBytes = if (compressed) 4 else platform.sizeOfPtr.toInt
+          val expectedMixedSlots =
+            meta.layout(mixedCls).strongRefFieldOffsets.map { off =>
+              assertEquals(0, (off - headerBytes) % slotBytes)
+              (off - headerBytes) / slotBytes
+            }
+          if (expectedMixedSlots.forall(_ < Flags.InlineRefSlotCount)) {
+            val expectedMask =
+              expectedMixedSlots.foldLeft(0)((acc, s) => acc | (1 << s))
+            assertTrue(
+              s"MixedGap must carry HasInlineRefMap (compressed=$compressed)",
+              hasInline(mixedFlags)
+            )
+            assertEquals(expectedMask, slotMask(mixedFlags))
+          } else {
+            assertFalse(hasInline(mixedFlags))
+          }
+          checkClassKey(mixedCls, mixedFlags)
+
+          // java.lang.String: wide-ref class in compressed mode must clear bit 10.
+          val strCls = classOf("java.lang.String")
+          val strFlags = Flags(strCls)
+          if (compressed) {
+            assertFalse(
+              "java.lang.String must NOT set HasInlineRefMap in compressed-ref mode",
+              hasInline(strFlags)
+            )
+          } else {
+            assertTrue(
+              "java.lang.String should set HasInlineRefMap in uncompressed mode",
+              hasInline(strFlags)
+            )
+            assertTrue(slotMask(strFlags) != 0)
+          }
+          checkClassKey(strCls, strFlags)
+
+          // BoxedPtr: conservative raw-pointer class must NEVER set HasInlineRefMap.
+          val ptrCls = optimized
+            .infos(nir.Rt.BoxedPtr.name)
+            .asInstanceOf[linker.Class]
+          val ptrFlags = Flags(ptrCls)
+          assertTrue((ptrFlags & Flags.HasConservativeFields) != 0)
+          assertFalse(hasInline(ptrFlags))
+          assertEquals(0, ptrFlags & Flags.HasInlineRefMap)
+          checkClassKey(ptrCls, ptrFlags)
+
+          // Arrays and traits must NEVER pass HasInlineRefMap.
+          val objArrCls = classOf("scala.scalanative.runtime.ObjectArray")
+          assertFalse(hasInline(Flags(objArrCls)))
+          val intArrCls = classOf("scala.scalanative.runtime.IntArray")
+          assertFalse(hasInline(Flags(intArrCls)))
+          val tagTrt = optimized
+            .infos(nir.Global.Top("TagTrait"))
+            .asInstanceOf[linker.Trait]
+          assertFalse(hasInline(Flags(tagTrt)))
+      }
+    }
+  }
 }
