@@ -2051,8 +2051,9 @@ __attribute__((noinline, used)) void helixTestNoRefsEntry(void) {
     entryFloorSeen = self->managedEntryFloor;
     entrySlotSeen = self->managedEntrySlot;
     entryRegsFound = 0;
-    for (uintptr_t want = 0x5A5A0001; want <= 0x5A5A0005; want++) {
-        for (uintptr_t p = entryFloorSeen; p < entrySlotSeen;
+    for (uintptr_t want = 0x5A5A0001;
+         want <= 0x5A5A0000 + HELIX_MANAGED_ENTRY_SAVED_WORDS; want++) {
+        for (uintptr_t p = entryFloorSeen; p < self->managedEntrySp;
              p += sizeof(void *)) {
             if (*(volatile uintptr_t *)p == want) {
                 entryRegsFound++;
@@ -2070,6 +2071,30 @@ NOINLINE void test_no_refs_entry_floor(void) {
     MutatorThread *self = currentMutatorThread;
     assert(self != NULL && self->managedEntrySlot == 0);
     void (*fn)(void) = &helixTestNoRefsEntry;
+#if defined(__aarch64__)
+    register void (*target)(void) __asm__("x9") = fn;
+    __asm__ volatile("movz w19, #0x5A5A, lsl #16\n\t"
+                     "add w20, w19, #2\n\t"
+                     "add w21, w19, #3\n\t"
+                     "add w22, w19, #4\n\t"
+                     "add w23, w19, #5\n\t"
+                     "add w24, w19, #6\n\t"
+                     "add w25, w19, #7\n\t"
+                     "add w26, w19, #8\n\t"
+                     "add w27, w19, #9\n\t"
+                     "add w28, w19, #10\n\t"
+                     "add w19, w19, #1\n\t"
+                     "blr %[fn]\n\t"
+                     : [fn] "+r"(target)
+                     :
+                     : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8",
+                       "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17",
+                       "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26",
+                       "x27", "x28", "x30", "v0", "v1", "v2", "v3", "v4", "v5",
+                       "v6", "v7", "v16", "v17", "v18", "v19", "v20", "v21",
+                       "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29",
+                       "v30", "v31", "cc", "memory");
+#else
     __asm__ volatile("movq $0x5A5A0001, %%rbx\n\t"
                      "movq $0x5A5A0002, %%r12\n\t"
                      "movq $0x5A5A0003, %%r13\n\t"
@@ -2090,8 +2115,9 @@ NOINLINE void test_no_refs_entry_floor(void) {
                        "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9",
                        "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
                        "cc", "memory");
+#endif
     assert(entryFloorSeen != 0 && entryFloorSeen < entrySlotSeen);
-    assert(entryRegsFound == 5);
+    assert(entryRegsFound == HELIX_MANAGED_ENTRY_SAVED_WORDS);
     // A nested entry may have managed frames below it: no floor any more.
     assert(entryFloorNested == 0);
     assert(self->managedEntryFloor == 0 && self->managedEntrySlot == 0);
@@ -2223,6 +2249,206 @@ void test_alloc_entry_floor(void) {}
 
 #if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(GC_ASSERTIONS) &&         \
     defined(HELIX_MANAGED_ANCHOR_SUPPORTED) && !defined(_WIN32)
+// Two C functions stand for managed frames: real frames of this compiler, with
+// a stack map that is written while they are on the stack.
+typedef struct {
+    uintptr_t ret; // of the call that the frame waits in
+    uintptr_t sp;  // at that call
+    uintptr_t cfa; // stack pointer of the caller at the call of this frame
+    uintptr_t fp;
+    void *volatile *slots; // a reference, a base and a pointer into the base
+} WalkedFrame;
+static WalkedFrame walkedFrames[2]; // callee first
+static int walkedMoved[2];
+static bool walkedBlocked;
+
+static NOINLINE void walkedFill(void *volatile *slots, uint64_t id,
+                                uintptr_t *before) {
+    TestNode *node = allocNode(id);
+    char *base = (char *)scalanative_GC_alloc_array(byteArrayRtti, 96, 1);
+    for (int k = 32; k < 96; k++)
+        base[k] = (char)(id + 1);
+    slots[0] = node;
+    slots[1] = base;
+    slots[2] = base + 40;
+    before[0] = ~(uintptr_t)node;
+    before[1] = ~(uintptr_t)base;
+}
+
+static NOINLINE void walkedGarbage(size_t bytes) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    for (size_t i = 0; i < bytes; i += 32000) {
+        char *junk =
+            (char *)scalanative_GC_alloc_array(byteArrayRtti, 32000, 1);
+        memset(junk + 32, 0x77, 31000);
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static NOINLINE int walkedCheck(void *volatile *slots, uint64_t id,
+                                const uintptr_t *before) {
+    walkedGarbage(512000);
+    char *base = (char *)slots[1];
+    verifyNode((TestNode *)slots[0], id);
+    assert(slots[2] == base + 40);
+    for (int k = 32; k < 96; k++)
+        assert(base[k] == (char)(id + 1));
+    return ((uintptr_t)slots[0] != ~before[0]) +
+           ((uintptr_t)base != ~before[1]);
+}
+
+static size_t walkedFramesMap(uint8_t *buf) {
+    const int first = walkedFrames[0].ret < walkedFrames[1].ret ? 0 : 1;
+    size_t off = 0;
+    smWriteU32(buf, &off, 3);
+    smWriteU32(buf, &off, 2);
+    smWriteU32(buf, &off, 0);
+    smWriteU32(buf, &off, 2);
+    for (int i = 0; i < 2; i++) {
+        const WalkedFrame *f = &walkedFrames[i ^ first];
+        smWriteU64(buf, &off, f->ret - 0x10);
+#if defined(__aarch64__)
+        smWriteU64(buf, &off, f->cfa - f->sp);
+#else
+        smWriteU64(buf, &off, f->cfa - f->sp - sizeof(void *));
+#endif
+        smWriteU64(buf, &off, 1);
+    }
+    for (int i = 0; i < 2; i++) {
+        const WalkedFrame *f = &walkedFrames[i ^ first];
+#if defined(__aarch64__)
+        const uint16_t sp = 31;
+        // The caller frame uses its frame pointer for one slot.
+        const uint16_t fp = f == &walkedFrames[1] ? 29 : sp;
+        const uintptr_t fpBase = fp == 29 ? f->fp : f->sp;
+#else
+        const uint16_t sp = 7, fp = 7;
+        const uintptr_t fpBase = f->sp;
+#endif
+        const int32_t at = (int32_t)((uintptr_t)f->slots - f->sp);
+        smWriteU64(buf, &off, (uint64_t)i);
+        smWriteU32(buf, &off, 0x10u);
+        smWriteU16(buf, &off, 0);
+        smWriteU16(buf, &off, 7);
+        for (int k = 0; k < 3; k++)
+            smWriteLoc(buf, &off, HELIX_SM_LOC_CONSTANT, 4, 0, 0);
+        smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, 8, sp, at);
+        smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, 8, sp, at);
+        smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, 8, sp, at + 8);
+        smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, 8, fp,
+                   (int32_t)((uintptr_t)f->slots - fpBase) + 16);
+        while ((off & 7u) != 0)
+            buf[off++] = 0;
+        smWriteU32(buf, &off, 0);
+        smWriteU32(buf, &off, 0);
+    }
+    return off;
+}
+
+static NOINLINE void walkedCollect(bool isMutator) {
+    uint8_t buf[512];
+    memset(buf, 0, sizeof(buf));
+    HelixStackMap parsed;
+    assert(HelixStackMap_Parse(&parsed, buf, walkedFramesMap(buf)));
+    (void)HelixRoots_InitStackMap();
+    HelixStackMap map = parsed;
+    const bool wasAvailable = HelixRoots_SwapStackMapForTest(&map, true);
+    HelixCollector_CollectYoung(&helixHeap, isMutator);
+    HelixRoots_SwapStackMapForTest(&map, wasAvailable);
+    HelixStackMap_Destroy(&parsed);
+}
+
+NO_SANITIZE NOINLINE static void walkedEntry(void) {
+    MutatorThread *self = currentMutatorThread;
+    HELIX_MANAGED_ENTRY(self);
+    HELIX_MANAGED_ENTRY_SET_FLOOR(HELIX_MANAGED_ENTRY_OWNER());
+    walkedFrames[0].ret = HelixStackMap_StripReturnAddr(self->managedEntryRet);
+    walkedFrames[0].sp = self->managedEntrySp;
+    walkedCollect(true);
+}
+
+#if defined(__aarch64__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+static void *walkedCollectorMain(void *arg) {
+    (void)arg;
+    walkedCollect(false);
+    return NULL;
+}
+#endif
+
+NO_SANITIZE NOINLINE static void walkedCallee(uint64_t id) {
+    void *volatile slots[3];
+    uintptr_t before[2];
+    walkedFill(slots, id, before);
+    walkedGarbage(512000);
+    walkedFrames[0].slots = slots;
+    walkedFrames[0].cfa = HELIX_MANAGED_CALLER_SP();
+    walkedFrames[1].sp = HELIX_MANAGED_CALLER_SP();
+    walkedFrames[1].ret =
+        HelixStackMap_StripReturnAddr(*(uintptr_t *)HELIX_MANAGED_RET_SLOT());
+#if defined(__aarch64__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+    if (walkedBlocked) {
+        // A blocking call: this frame is left to the word scan and the walk
+        // starts at its caller.
+        MutatorThread *self = currentMutatorThread;
+        pthread_t collector;
+        scalanative_GC_set_mutator_thread_state(
+            GC_MutatorThreadState_Unmanaged);
+        walkedFrames[0].ret =
+            HelixStackMap_StripReturnAddr(self->unmanagedEntryRet);
+        walkedFrames[0].sp = self->unmanagedEntrySp;
+        assert(pthread_create(&collector, NULL, walkedCollectorMain, NULL) ==
+               0);
+        pthread_join(collector, NULL);
+        scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+    } else
+#endif
+        walkedEntry();
+    walkedMoved[0] += walkedCheck(slots, id, before);
+}
+
+NO_SANITIZE NOINLINE static void walkedCaller(uint64_t id) {
+    void *volatile slots[3];
+    uintptr_t before[2];
+    walkedFill(slots, id + 1, before);
+    // The word scan of a blocked callee pins the regions of its objects.
+    walkedGarbage((size_t)3 << helixHeap.regionShift);
+    walkedFrames[1].slots = slots;
+    walkedFrames[1].cfa = HELIX_MANAGED_CALLER_SP();
+    walkedFrames[1].fp = (uintptr_t)__builtin_frame_address(0);
+    walkedCallee(id);
+    walkedMoved[1] += walkedCheck(slots, id + 1, before);
+}
+
+// The collector finds the references of real frames from the entry record on
+// and updates them when it moves their objects.
+NOINLINE void test_managed_frames_walked(void) {
+    printf(
+        "[Regression] References in managed frames follow their objects... ");
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    enum { ROUNDS = 8 };
+#if defined(__aarch64__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+    const int kinds = 2;
+#else
+    const int kinds = 1;
+#endif
+    for (int kind = 0; kind < kinds; kind++) {
+        walkedBlocked = kind != 0;
+        walkedMoved[0] = walkedMoved[1] = 0;
+        for (uint64_t i = 0; i < ROUNDS; i++)
+            walkedCaller(2 * i);
+        // Stale words may pin a region now and then.
+        assert(walkedBlocked || walkedMoved[0] >= ROUNDS);
+        assert(walkedMoved[1] >= ROUNDS);
+    }
+    printf("PASS\n");
+}
+#else
+void test_managed_frames_walked(void) {}
+#endif
+
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(GC_ASSERTIONS) &&         \
+    defined(HELIX_MANAGED_ANCHOR_SUPPORTED) && defined(__x86_64__) &&          \
+    !defined(_WIN32)
 extern void *scalanative_helix_scan_parked_frames(
     void *retSlot, void *endSlot, void *top, void *bottom, uint32_t *pausedIn,
     void (*scan)(void *ctx, void *low, void *high), void *ctx);

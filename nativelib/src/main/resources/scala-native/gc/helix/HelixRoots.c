@@ -113,9 +113,12 @@ void HelixRoots_RecordRelocateStats(size_t slots, size_t forwarded,
 }
 static bool g_smShadowMode = false;
 static bool g_smPinPrecise = false;
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
 // GC_HELIX_STATEPOINT_HEURISTIC_START=1 brings back the old walk start (the
-// first stack word that is a statepoint return address) for comparison.
+// first stack word that is a statepoint return address) for comparison, on
+// x86-64 only: elsewhere such a word does not tell where the frame begins.
 static bool g_smHeuristicStart = false;
+#endif
 static HelixStackMap g_rootsStackMap;
 static uint8_t *g_rootsStackMapRaw = NULL;
 static uintptr_t g_rootsPieSlide = 0;
@@ -1282,8 +1285,8 @@ static inline bool helixAnchorSlotInRange(uintptr_t slot, uintptr_t lo,
            slot + 2 * sizeof(void *) <= hi;
 }
 
-static inline const HelixStackMapEntry *helixAnchorRecordAt(uintptr_t slot) {
-    uintptr_t ret = HelixStackMap_StripReturnAddr(*(uintptr_t *)slot);
+static inline const HelixStackMapEntry *helixAnchorRecordFor(uintptr_t word) {
+    uintptr_t ret = HelixStackMap_StripReturnAddr(word);
     if (ret < g_rootsPieSlide + g_rootsStackMap.minReturnAddr ||
         ret > g_rootsPieSlide + g_rootsStackMap.maxReturnAddr) {
         return NULL;
@@ -1291,13 +1294,25 @@ static inline const HelixStackMapEntry *helixAnchorRecordAt(uintptr_t slot) {
     return helixSmFindCached(ret - g_rootsPieSlide);
 }
 
+#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
+// Whether the frame [sp, sp + size) has its frame record at `fp`: the frame
+// pointer of the caller, then the return address into it.
+static inline bool helixFrameRecordInFrame(uintptr_t fp, uintptr_t sp,
+                                           uintptr_t size) {
+    return fp % sizeof(void *) == 0 && fp >= sp && size >= 2 * sizeof(void *) &&
+           fp - sp <= size - 2 * sizeof(void *);
+}
+#endif
+
 // The slot the precise walk of `thread` starts at, or 0 when its stack has to
 // be scanned conservatively. Never a guess: the slot comes from a runtime
 // entry that managed code called (see HELIX_MANAGED_ENTRY), and the address
-// in it has to be a statepoint.
+// in it has to be a statepoint. `*startSp` is the stack pointer of the managed
+// frame at that call.
 NO_SANITIZE static uintptr_t helixResolveManagedAnchor(MutatorThread *thread,
                                                        uintptr_t lo,
-                                                       uintptr_t hi) {
+                                                       uintptr_t hi,
+                                                       uintptr_t *startSp) {
     uintptr_t hard = thread->managedEntrySlot;
     uintptr_t soft = atomic_load_explicit(&thread->unmanagedEntrySlot,
                                           memory_order_acquire);
@@ -1309,36 +1324,59 @@ NO_SANITIZE static uintptr_t helixResolveManagedAnchor(MutatorThread *thread,
         // way its own slots are not trustworthy: leave that frame to the
         // conservative scan, which pins what it finds, and start the precise
         // walk at its caller.
+#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
+        const uintptr_t sp = thread->unmanagedEntrySp;
+        const uintptr_t fp = thread->unmanagedEntryFp;
+        const HelixStackMapEntry *rec =
+            helixAnchorRecordFor(thread->unmanagedEntryRet);
+        if (rec == NULL || rec->stackSize == 0 ||
+            (rec->stackSize % sizeof(void *)) != 0 || sp < lo || sp >= hi ||
+            rec->stackSize >= hi - sp ||
+            !helixFrameRecordInFrame(fp, sp, rec->stackSize)) {
+            return 0;
+        }
+        const uintptr_t callerSlot = fp + sizeof(void *);
+        const uintptr_t callerSp = sp + (uintptr_t)rec->stackSize;
+#else
         if (!helixAnchorSlotInRange(soft, lo, hi)) {
             return 0;
         }
-        const HelixStackMapEntry *rec = helixAnchorRecordAt(soft);
+        const HelixStackMapEntry *rec =
+            helixAnchorRecordFor(*(uintptr_t *)soft);
         if (rec == NULL || rec->stackSize == 0 ||
             (rec->stackSize % sizeof(void *)) != 0 ||
             rec->stackSize > hi - soft) {
             return 0;
         }
         uintptr_t callerSlot = soft + sizeof(void *) + (uintptr_t)rec->stackSize;
+        const uintptr_t callerSp = callerSlot + sizeof(void *);
+#endif
         if (!helixAnchorSlotInRange(callerSlot, lo, hi) ||
-            helixAnchorRecordAt(callerSlot) == NULL) {
+            helixAnchorRecordFor(*(uintptr_t *)callerSlot) == NULL) {
             return 0;
         }
+        *startSp = callerSp;
         atomic_fetch_add_explicit(&g_spAnchorUnmanaged, 1,
                                   memory_order_relaxed);
         return callerSlot;
     }
     if (hard == 0 || !helixAnchorSlotInRange(hard, lo, hi) ||
         *(uintptr_t *)hard != thread->managedEntryRet ||
-        helixAnchorRecordAt(hard) == NULL) {
+        thread->managedEntrySp <= hard || thread->managedEntrySp >= hi ||
+        helixAnchorRecordFor(*(uintptr_t *)hard) == NULL) {
         return 0;
     }
+    *startSp = thread->managedEntrySp;
     atomic_fetch_add_explicit(&g_spAnchorExact, 1, memory_order_relaxed);
     return hard;
 }
 #endif
 
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
-#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+// The coroutine switch notes where a parked stack's frames start on x86-64
+// only. Elsewhere these stacks are scanned word by word.
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED) && defined(__x86_64__)
+#define HELIX_PARKED_FRAMES_SUPPORTED 1
 #define HELIX_CALLEE_SAVED_REGISTERS 6U // rbx, rbp, r12 to r15
 
 typedef enum {
@@ -1452,7 +1490,7 @@ helixScanParkedSlot(void (*scan)(void *ctx, void *low, void *high), void *ctx,
 NO_SANITIZE void *scalanative_helix_scan_parked_frames(
     void *retSlot, void *endSlot, void *top, void *bottom, uint32_t *pausedIn,
     void (*scan)(void *ctx, void *low, void *high), void *ctx) {
-#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+#if defined(HELIX_PARKED_FRAMES_SUPPORTED)
     if (retSlot == NULL || ctx == NULL ||
         atomic_load_explicit(&g_smInitState, memory_order_acquire) != 2 ||
         !g_smAvailable || g_smPinPrecise || g_smShadowMode) {
@@ -1504,7 +1542,8 @@ NO_SANITIZE void *scalanative_helix_scan_parked_frames(
     uintptr_t fp = 0;
     uintptr_t end = 0;
     while (helixAnchorSlotInRange(slotAddr, (uintptr_t)top, hi)) {
-        const HelixStackMapEntry *rec = helixAnchorRecordAt(slotAddr);
+        const HelixStackMapEntry *rec =
+            helixAnchorRecordFor(*(uintptr_t *)slotAddr);
         const uintptr_t sp = slotAddr + sizeof(void *);
         if (rec == NULL || rec->stackSize == 0 ||
             (rec->stackSize % sizeof(void *)) != 0 ||
@@ -1569,7 +1608,9 @@ NO_SANITIZE void *scalanative_helix_scan_parked_frames(
         // back into has saved that register below its return address.
         for (slotAddr = (uintptr_t)retSlot; slotAddr != end;) {
             const uintptr_t sp = slotAddr + sizeof(void *);
-            slotAddr = sp + (uintptr_t)helixAnchorRecordAt(slotAddr)->stackSize;
+            slotAddr =
+                sp + (uintptr_t)helixAnchorRecordFor(*(uintptr_t *)slotAddr)
+                         ->stackSize;
             const uintptr_t saved =
                 slotAddr - HELIX_CALLEE_SAVED_REGISTERS * sizeof(void *);
             scan(ctx, (void *)(saved > sp ? saved : sp), (void *)slotAddr);
@@ -1678,9 +1719,10 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
     bool spReady = HelixRoots_InitStackMap();
 #if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
     uintptr_t spAnchorSlot = 0;
+    uintptr_t spAnchorSp = 0;
     if (spReady && !g_smHeuristicStart) {
         spAnchorSlot = helixResolveManagedAnchor(
-            thread, (uintptr_t)rangeStart, (uintptr_t)rangeEnd);
+            thread, (uintptr_t)rangeStart, (uintptr_t)rangeEnd, &spAnchorSp);
         if (spAnchorSlot == 0) {
             atomic_fetch_add_explicit(&g_spAnchorNone, 1, memory_order_relaxed);
         }
@@ -1722,7 +1764,9 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                     g_rootsPieSlide + g_rootsStackMap.maxReturnAddr;
                 word_t **walkFrom = from;
                 word_t **walkTo = to;
-#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+#if !defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+                walkTo = walkFrom; // no exact start is known
+#else
                 if (!g_smHeuristicStart) {
                     // Start at the recorded managed frame boundary or not at
                     // all. Searching the words below it for something that
@@ -1742,11 +1786,15 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                         continue;
                     }
                     uintptr_t nextSp = (uintptr_t)cur + sizeof(void *);
+#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
+                    nextSp = spAnchorSp;
+#endif
                     if (nextSp <= (uintptr_t)to) {
                         const HelixStackMapEntry *hit =
                             helixSmFindCached(retCand - g_rootsPieSlide);
                         if (hit != NULL) {
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
+#if defined(SCALANATIVE_HELIX_STACKFRAME) &&                                   \
+    !defined(HELIX_MANAGED_ANCHOR_AARCH64)
                             if (g_sfEnabled && g_sfReady) {
                                 size_t snapPreciseCount =
                                     (ctx->preciseOut != NULL)
@@ -1803,6 +1851,9 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                             // conservative cycle-pinning).
                             void **calleeSavedSlot[HELIX_SM_CALLEE_SAVED_REGS] = {0};
                             uintptr_t curFp = 0;
+#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
+                            curFp = *((uintptr_t *)cur - 1);
+#endif
 #if defined(__x86_64__)
                             uintptr_t wmCandFloor[HELIX_WM_MAX_TIERS] = {0};
                             uint32_t wmCandFrames[HELIX_WM_MAX_TIERS] = {0};
@@ -1855,6 +1906,11 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                                         candFp + sizeof(void *) <= stackEnd) {
                                         effFp = candFp;
                                     }
+                                }
+#elif defined(HELIX_MANAGED_ANCHOR_AARCH64)
+                                if (!helixFrameRecordInFrame(curFp, curSp,
+                                                             rec->stackSize)) {
+                                    effFp = 0; // an outer frame's
                                 }
 #endif
                                 uint32_t nLocs = rec->numLocations;
@@ -2072,6 +2128,16 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                                 lastRet = curRet;
                                 preciseSpanEnd =
                                     curSp + (uintptr_t)rec->stackSize;
+#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
+                                // The frame's own record leads to its caller.
+                                if (effFp == 0) {
+                                    break;
+                                }
+                                curFp = *(uintptr_t *)effFp;
+                                curRet = HelixStackMap_StripReturnAddr(
+                                    *((uintptr_t *)effFp + 1));
+                                curSp = preciseSpanEnd;
+#else
                                 uintptr_t retSlot = preciseSpanEnd;
                                 if (retSlot + sizeof(void *) > stackEnd) {
                                     break;
@@ -2097,6 +2163,7 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                                 curRet = HelixStackMap_StripReturnAddr(*(uintptr_t *)retSlot);
                                 curSp = retSlot + sizeof(void *);
                                 curFp = nextFp;
+#endif
                                 if (curRet < smMin || curRet > smMax) {
                                     break;
                                 }
@@ -2959,8 +3026,10 @@ bool HelixRoots_InitStackMap(void) {
         }
         g_smShadowMode = (getenv("GC_HELIX_STATEPOINT_SHADOW") != NULL);
         g_smPinPrecise = (getenv("GC_HELIX_STATEPOINT_PIN_PRECISE") != NULL);
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED) && defined(__x86_64__)
         g_smHeuristicStart =
             (getenv("GC_HELIX_STATEPOINT_HEURISTIC_START") != NULL);
+#endif
         bool logInit = (g_smLogMode >= 2);
         struct timespec t0, t1;
         if (logInit) {

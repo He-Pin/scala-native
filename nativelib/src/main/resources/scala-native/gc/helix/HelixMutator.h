@@ -114,6 +114,9 @@ typedef struct HelixMutatorThread {
     // parked. 0 = none. See HELIX_MANAGED_ENTRY in HelixRoots.h.
     uintptr_t managedEntrySlot;
     uintptr_t managedEntryRet;
+    // The managed caller's stack pointer at that call. Only AArch64 needs it:
+    // on x86-64 the slot lies right below it.
+    uintptr_t managedEntrySp;
     // Set by entries that hold no references of their own (see
     // HELIX_MANAGED_ENTRY_SET_FLOOR): the lowest word of that entry's saved
     // callee-saved registers. Everything below it is runtime C frames the
@@ -125,6 +128,12 @@ typedef struct HelixMutatorThread {
     // scans that one frame conservatively and walks precisely from its
     // caller on.
     _Atomic(uintptr_t) unmanagedEntrySlot;
+    // AArch64 only, written before the slot: the return address and the stack
+    // and frame pointer of that managed frame. The frame record of the runtime
+    // function is gone by the time a collector looks.
+    uintptr_t unmanagedEntryRet;
+    uintptr_t unmanagedEntrySp;
+    uintptr_t unmanagedEntryFp;
 
     // Copy PLAB for mutator LVB slow-path Old evacuation (per-age Young
     // Survivor PLABs and Old-Leaf PLAB live at the cold tail below).
@@ -245,18 +254,40 @@ SN_THREAD_LOCAL_DECLARE(MutatorThread *, currentMutatorThread);
 // address in it is a statepoint; a thread without a usable record is scanned
 // conservatively. A runtime function reached from another runtime entry
 // keeps the outer record, so the macro is harmless on shared paths.
-#if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(__x86_64__) &&            \
-    (defined(__clang__) || defined(__GNUC__))
+// A stack map gives the size of a frame without its scalable vector registers,
+// so a build for a processor with SVE scans every thread conservatively.
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && !defined(_WIN32) &&               \
+    defined(__aarch64__) && !defined(__ARM_FEATURE_SVE) &&                     \
+    defined(__has_builtin)
+#if __has_builtin(__builtin_sponentry)
+#define HELIX_MANAGED_ANCHOR_AARCH64 1
+#endif
+#endif
+
+#if defined(SCALANATIVE_HELIX_STATEPOINT) &&                                   \
+    ((defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))) ||     \
+     defined(HELIX_MANAGED_ANCHOR_AARCH64))
 #define HELIX_MANAGED_ANCHOR_SUPPORTED 1
 
 typedef struct HelixManagedEntryScope {
     MutatorThread *self;
 } HelixManagedEntryScope;
 
+#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
+// On AArch64 the function itself saves the return address, next to the caller's
+// frame pointer in its frame record. Where the record lies in the frame differs
+// between systems, so the caller's stack pointer is taken apart from it.
+// (Clang's __builtin_dwarf_cfa is the frame pointer here, not that address.)
+#define HELIX_MANAGED_RET_SLOT()                                               \
+    ((uintptr_t)__builtin_frame_address(0) + sizeof(void *))
+#define HELIX_MANAGED_CALLER_SP() ((uintptr_t)__builtin_sponentry())
+#else
 // On x86-64 the caller pushed the return address right below the canonical
 // frame address, and the caller's stack pointer at the call is that address.
 #define HELIX_MANAGED_RET_SLOT()                                               \
     ((uintptr_t)__builtin_dwarf_cfa() - sizeof(void *))
+#define HELIX_MANAGED_CALLER_SP() ((uintptr_t)__builtin_dwarf_cfa())
+#endif
 
 // Only the owner writes the record. The collector reads it once the thread has
 // parked, tests also while it is blocked in an entry, hence the relaxed atomic.
@@ -266,7 +297,8 @@ static inline void helixSetManagedEntryWord(uintptr_t *word, uintptr_t value) {
 
 static inline void HelixManagedEntry_Enter(HelixManagedEntryScope *scope,
                                            MutatorThread *self,
-                                           uintptr_t retSlot) {
+                                           uintptr_t retSlot,
+                                           uintptr_t callerSp) {
     scope->self = NULL;
     if (self == NULL)
         return;
@@ -279,6 +311,7 @@ static inline void HelixManagedEntry_Enter(HelixManagedEntryScope *scope,
     if (outer > retSlot && *(uintptr_t *)outer == self->managedEntryRet)
         return;
     self->managedEntryRet = *(uintptr_t *)retSlot;
+    self->managedEntrySp = callerSp;
     helixSetManagedEntryWord(&self->managedEntrySlot, retSlot);
     scope->self = self;
 }
@@ -300,24 +333,32 @@ static inline void HelixManagedEntry_Abandon(MutatorThread *self) {
     HelixManagedEntryScope helixManagedEntryScope_                             \
         __attribute__((cleanup(HelixManagedEntry_Leave)));                     \
     HelixManagedEntry_Enter(&helixManagedEntryScope_, (self),                  \
-                            HELIX_MANAGED_RET_SLOT())
+                            HELIX_MANAGED_RET_SLOT(),                          \
+                            HELIX_MANAGED_CALLER_SP())
 
 // For an entry that takes no reference and whose callees keep none in C
 // frames. Its C frames hold leftovers of calls that returned long ago, and a
 // conservative scan of those words keeps dead objects alive. The only live
 // references down there are the managed callers' callee-saved registers, so
-// this saves them all in the entry's frame, right below the frame pointer
-// (rbx and r12-r15 on x86-64 System V), and tells the collector to start
-// there. The frame that uses it has to stay live until the thread parks.
+// this saves them all in the entry's frame (rbx and r12-r15 right below the
+// frame pointer on x86-64 System V, x19-x28 right below or above it on AArch64)
+// and tells the collector to start there. The frame that uses it has to stay
+// live until the thread parks.
 // HelixManagedEntry_KeepFrames undoes it before a call back into managed code.
 #if !defined(_WIN32)
+#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
+#define HELIX_MANAGED_ENTRY_SAVED_WORDS 10
+#else
+#define HELIX_MANAGED_ENTRY_SAVED_WORDS 5
+#endif
 #define HELIX_MANAGED_ENTRY_SET_FLOOR(owner)                                   \
     do {                                                                       \
         SpillCalleeSavedRegisters();                                           \
         if ((owner) != NULL)                                                   \
             helixSetManagedEntryWord(&(owner)->managedEntryFloor,              \
                                      (uintptr_t)__builtin_frame_address(0) -   \
-                                         5 * sizeof(void *));                  \
+                                         HELIX_MANAGED_ENTRY_SAVED_WORDS *     \
+                                             sizeof(void *));                  \
     } while (0)
 #else
 #define HELIX_MANAGED_ENTRY_SET_FLOOR(owner)                                   \

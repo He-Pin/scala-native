@@ -643,6 +643,13 @@ scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState state) {
     // that follows reuses this function's return-address slot, so the slot
     // stays the boundary of the managed frame for as long as the thread is
     // Unmanaged. It is published before the state change below.
+#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
+    // The slot is in this function's own frame, so note the caller's registers.
+    MutatorThread *const cur = HelixMutatorThread_Current();
+    cur->unmanagedEntryRet = *(uintptr_t *)HELIX_MANAGED_RET_SLOT();
+    cur->unmanagedEntrySp = HELIX_MANAGED_CALLER_SP();
+    cur->unmanagedEntryFp = *(uintptr_t *)__builtin_frame_address(0);
+#endif
     atomic_store_explicit(&HelixMutatorThread_Current()->unmanagedEntrySlot,
                           HELIX_MANAGED_RET_SLOT(), memory_order_release);
 #endif

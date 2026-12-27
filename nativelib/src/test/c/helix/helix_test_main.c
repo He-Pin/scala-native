@@ -239,6 +239,7 @@ static const HelixTestEntry kHelixTests[] = {
     {"statepoint", "test_alloc_entry_records_caller",
      test_alloc_entry_records_caller},
     {"statepoint", "test_alloc_entry_floor", test_alloc_entry_floor},
+    {"statepoint", "test_managed_frames_walked", test_managed_frames_walked},
     {"statepoint", "test_parked_frames_exact", test_parked_frames_exact},
     {"statepoint", "test_parked_frames_relocated_in_parallel",
      test_parked_frames_relocated_in_parallel},
