@@ -11,11 +11,14 @@ set -euo pipefail
 # Usage:
 #   ./scripts/check-helix-libfuzzer.sh [--compressed]
 # Environment:
-#   FUZZ_CC             Compiler with libFuzzer (auto-detects Homebrew LLVM clang)
-#   FUZZ_RUNS           Number of coverage-guided runs (>= 1, default: 500)
-#   FUZZ_MAX_TIME       Max wall-clock seconds (>= 1, default: 20)
-#   FUZZ_INPUT_TIMEOUT  Per-input timeout seconds (>= 1, default: 15)
-#   REQUIRE_LIBFUZZER=1 Fail closed if no libFuzzer-capable Clang is found.
+#   FUZZ_CC                  Compiler with libFuzzer (auto-detects LLVM clang)
+#   FUZZ_RUNS                Number of coverage-guided runs (>= 1, default: 500)
+#   FUZZ_MAX_TIME            Max wall-clock seconds (>= 1, default: 20)
+#   FUZZ_INPUT_TIMEOUT       Per-input timeout seconds (>= 1, default: 15)
+#   HELIX_FUZZ_SWARM_SEED    64-bit swarm feature-mask seed (default: FUZZ_SEED)
+#   HELIX_FUZZ_REQUIRE_REACH Fail closed (`_Exit(86)`) if any subsystem
+#                            milestone is unreached (default: 1 when FUZZ_RUNS>=64)
+#   REQUIRE_LIBFUZZER=1      Fail closed if no libFuzzer-capable Clang is found.
 
 COMPRESSED=0
 for arg in "$@"; do
@@ -34,6 +37,7 @@ done
 
 unset RUN_DIR
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/scripts/helix-host-resources.sh"
 REQUIRE_LIBFUZZER="${REQUIRE_LIBFUZZER:-${REQUIRE_ALL_FORMAL:-0}}"
 case "$REQUIRE_LIBFUZZER" in
   0|1) ;;
@@ -68,10 +72,16 @@ if [[ "$((10#$FUZZ_SEED))" -gt 4294967295 ]]; then
   exit 2
 fi
 
+DEFAULT_REQ_REACH=0
+if [[ "$((10#$FUZZ_RUNS))" -ge 64 ]]; then
+  DEFAULT_REQ_REACH=1
+fi
+REQUIRE_REACH="${HELIX_FUZZ_REQUIRE_REACH:-$DEFAULT_REQ_REACH}"
+SWARM_SEED="${HELIX_FUZZ_SWARM_SEED:-$FUZZ_SEED}"
 DETECT_LEAKS="${HELIX_FUZZ_DETECT_LEAKS:-1}"
 VERIFY_FLAG="${GC_HELIX_VERIFY:-1}"
 CHECKMARK_FLAG="${GC_HELIX_CHECKMARK:-1}"
-for _bf_pair in "HELIX_FUZZ_DETECT_LEAKS:$DETECT_LEAKS" "GC_HELIX_VERIFY:$VERIFY_FLAG" "GC_HELIX_CHECKMARK:$CHECKMARK_FLAG"; do
+for _bf_pair in "HELIX_FUZZ_DETECT_LEAKS:$DETECT_LEAKS" "GC_HELIX_VERIFY:$VERIFY_FLAG" "GC_HELIX_CHECKMARK:$CHECKMARK_FLAG" "HELIX_FUZZ_REQUIRE_REACH:$REQUIRE_REACH"; do
   _bf_k="${_bf_pair%%:*}"
   _bf_v="${_bf_pair#*:}"
   case "$_bf_v" in
@@ -94,6 +104,7 @@ else
     "$(command -v clang-19 2>/dev/null || true)" \
     "$(command -v clang-18 2>/dev/null || true)" \
     "$(command -v clang-17 2>/dev/null || true)" \
+    "$(command -v clang-16 2>/dev/null || true)" \
     "$(command -v clang 2>/dev/null || true)"; do
     if [[ -n "$cand" && -f "$cand" && -x "$cand" ]]; then
       if "$cand" -x c -fsanitize=fuzzer -fsyntax-only /dev/null 2>/dev/null; then
@@ -127,6 +138,27 @@ if [[ "$COMPRESSED" -eq 1 ]]; then
 fi
 CORPUS_DIR="$FUZZ_RUN_DIR/corpus_${LABEL}"
 mkdir -p "$CORPUS_DIR"
+if [[ -z "$(ls -A "$CORPUS_DIR" 2>/dev/null || true)" ]]; then
+  PYTHON_SEED="$(helix_detect_python 2>/dev/null || command -v python3 || true)"
+  if [[ -n "$PYTHON_SEED" ]]; then
+    "$PYTHON_SEED" - "$CORPUS_DIR/seed_bootstrap.bin" <<'PY'
+import sys
+# Deterministic 54-byte multi-subsystem seed covering alloc, leaf, humongous,
+# medium super-region, SATB+card store, Object[], arraycopy_refs, pin, weak
+# slot, frame_hint, Young/Old/Full GC, verifyAllRoots, and explicit collect.
+ops = [
+    (0, 0, 0), (0, 1, 0), (3, 0, 1), (1, 0, 2), (2, 2, 1),
+    (11, 3, 1), (4, 0, 0), (12, 1, 0), (10, 4, 1), (10, 5, 1),
+    (14, 4, 5), (13, 0, 2), (6, 0, 0), (7, 0, 0), (8, 0, 0),
+    (15, 0, 0), (9, 0, 0), (5, 2, 0),
+]
+buf = bytearray()
+for op, a, b in ops:
+    buf.extend((op, a, b))
+open(sys.argv[1], "wb").write(bytes(buf))
+PY
+  fi
+fi
 LABEL_TMP_DIR="$(mktemp -d "$FUZZ_RUN_DIR/tmp_${LABEL}.XXXXXX")"
 FUZZ_PID=""
 CLEANUP_FUZZ_DONE=0
@@ -183,7 +215,8 @@ if [[ "$(uname -s)" == "Darwin" ]] && command -v xcrun >/dev/null 2>&1; then
   SDK_FLAGS+=(-isysroot "$(xcrun --show-sdk-path)")
 fi
 
-"$FUZZ_CC" -std=gnu11 -O1 -g -fno-omit-frame-pointer \
+LINK_LOG="$LABEL_TMP_DIR/fuzz_link.log"
+if ! "$FUZZ_CC" -std=gnu11 -O1 -g -fno-omit-frame-pointer \
   -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
   -fsanitize-address-use-after-return=never \
   -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare \
@@ -201,13 +234,17 @@ fi
   "-I$ROOT/nativelib/src/main/resources/scala-native" \
   "-I$ROOT/nativelib/src/main/resources/scala-native/gc" \
   "-I$ROOT/nativelib/src/main/resources/scala-native/gc/helix" \
-  "${SRCS[@]}" -lpthread -lm -o "$BIN"
+  "${SRCS[@]}" -lpthread -lm -o "$BIN" >"$LINK_LOG" 2>&1; then
+  cat "$LINK_LOG" >&2
+  exit 1
+fi
+helix_check_linker_warnings "$LINK_LOG" "helix_state_fuzzer_${LABEL}"
 
 if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
   codesign --force --sign - "$BIN" >/dev/null 2>&1
 fi
 
-echo "=== [libFuzzer Gate ($LABEL)] Running $((10#$FUZZ_RUNS)) coverage-guided iterations ==="
+echo "=== [libFuzzer Gate ($LABEL)] Running $((10#$FUZZ_RUNS)) coverage-guided iterations (swarm_seed=$SWARM_SEED, require_reach=$REQUIRE_REACH) ==="
 SYM_PATH="$(dirname "$FUZZ_CC")/llvm-symbolizer"
 SYM_ENV=()
 if [[ -x "$SYM_PATH" ]]; then
@@ -232,6 +269,8 @@ FUZZ_LOG="$LABEL_TMP_DIR/fuzz_run.log"
 env ${SYM_ENV[@]+"${SYM_ENV[@]}"} \
   GC_HELIX_VERIFY="$VERIFY_FLAG" \
   GC_HELIX_CHECKMARK="$CHECKMARK_FLAG" \
+  HELIX_FUZZ_SWARM_SEED="$SWARM_SEED" \
+  HELIX_FUZZ_REQUIRE_REACH="$REQUIRE_REACH" \
   ASAN_OPTIONS="detect_stack_use_after_return=0:detect_leaks=${ASAN_LEAK_OPT}" \
   "$BIN" "$CORPUS_DIR" \
   -artifact_prefix="$FUZZ_RUN_DIR/${LABEL}-" \
@@ -253,6 +292,14 @@ if [[ "$FUZZ_RC" -ne 0 ]]; then
 fi
 if ! grep -qE '^Done [1-9][0-9]* runs in ' "$FUZZ_LOG"; then
   echo "FAIL [libFuzzer Gate ($LABEL)]: fuzzer exited 0 without executing >= 1 non-vacuous run!" >&2
+  exit 1
+fi
+if ! grep -qE '^\[HelixFuzzReach\] ' "$FUZZ_LOG"; then
+  echo "FAIL [libFuzzer Gate ($LABEL)]: missing [HelixFuzzReach] summary line!" >&2
+  exit 1
+fi
+if [[ "$REQUIRE_REACH" == "1" ]] && grep -E '^\[HelixFuzzReach\] ' "$FUZZ_LOG" | grep -qE ' (inputs|ops|young|old|full|barriers|large|weak_pin|nocache)=0([[:space:]]|$)'; then
+  echo "FAIL [libFuzzer Gate ($LABEL)]: vacuous milestone (=0) detected in [HelixFuzzReach]!" >&2
   exit 1
 fi
 echo "LIBFUZZER_GATE_${LABEL}_PASS"

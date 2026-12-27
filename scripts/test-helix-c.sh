@@ -6,6 +6,7 @@ COMPRESSED=0
 COMPRESSED_SHIFT=3
 EXEC_MODE="auto"
 USE_CACHE=1
+NOCACHE=0
 HAS_SUITE=0
 HAS_FILTER=0
 HAS_PROFILE=0
@@ -22,6 +23,7 @@ while [[ $# -gt 0 ]]; do
     --parallel)          EXEC_MODE="parallel"; shift ;;
     --sequential)        EXEC_MODE="sequential"; shift ;;
     --no-cache)          USE_CACHE=0; shift ;;
+    --nocache)           NOCACHE=1; shift ;;
     --profile)
       HAS_PROFILE=1
       TEST_ARGS+=(--profile)
@@ -40,12 +42,12 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--parallel | --sequential] [--suite <name>] [--filter <substr>] [--profile] [--no-cache]"
+      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--nocache] [--parallel | --sequential] [--suite <name>] [--filter <substr>] [--profile] [--no-cache]"
       exit 0
       ;;
     *)
       echo "Unknown option: $1" >&2
-      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--parallel | --sequential] [--suite <name>] [--filter <substr>] [--profile] [--no-cache]" >&2
+      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--nocache] [--parallel | --sequential] [--suite <name>] [--filter <substr>] [--profile] [--no-cache]" >&2
       exit 2
       ;;
   esac
@@ -114,6 +116,10 @@ cleanup_test_helix() {
 trap cleanup_test_helix EXIT
 trap 'cleanup_test_helix; exit 130' INT
 trap 'cleanup_test_helix; exit 143' TERM
+
+if [[ "$NOCACHE" -eq 1 ]]; then
+  export GC_HELIX_NOCACHE=1
+fi
 
 SAN_FLAGS=()
 LINK_FLAGS=()
@@ -255,6 +261,9 @@ LABEL="$MODE"
 if [[ "$COMPRESSED" -eq 1 ]]; then
   LABEL="${MODE}+compressed(shift=${COMPRESSED_SHIFT})"
 fi
+if [[ "$NOCACHE" -eq 1 || "${GC_HELIX_NOCACHE:-0}" == "1" ]]; then
+  LABEL="${LABEL}+nocache"
+fi
 
 OBJS=()
 TO_COMPILE_SRCS=()
@@ -370,9 +379,14 @@ elif [[ "$HOST_OS" == "windows" ]]; then
 fi
 
 if [[ "$NEED_LINK" -eq 1 ]]; then
+  LINK_LOG="$TMPWORK/link.log"
   if [[ "$USE_CACHE" -eq 1 ]]; then
     tmp_bin="${CACHED_BIN}.tmp.$$"
-    "$CC" ${LINK_FLAGS[@]+"${LINK_FLAGS[@]}"} "${OBJS[@]}" "${EXTRA_LIBS[@]}" -o "$tmp_bin"
+    if ! "$CC" ${LINK_FLAGS[@]+"${LINK_FLAGS[@]}"} "${OBJS[@]}" "${EXTRA_LIBS[@]}" -o "$tmp_bin" >"$LINK_LOG" 2>&1; then
+      cat "$LINK_LOG" >&2
+      exit 1
+    fi
+    helix_check_linker_warnings "$LINK_LOG" "helix_gc_test ($LABEL)"
     if [[ "$HOST_OS" == "darwin" ]] && command -v codesign >/dev/null 2>&1; then
       codesign --force --sign - "$tmp_bin" >/dev/null 2>&1
     fi
@@ -381,7 +395,11 @@ if [[ "$NEED_LINK" -eq 1 ]]; then
     mv -f "${MANIFEST_FILE}.tmp.$$" "$MANIFEST_FILE"
     OUT="$CACHED_BIN"
   else
-    "$CC" ${LINK_FLAGS[@]+"${LINK_FLAGS[@]}"} "${OBJS[@]}" "${EXTRA_LIBS[@]}" -o "$OUT"
+    if ! "$CC" ${LINK_FLAGS[@]+"${LINK_FLAGS[@]}"} "${OBJS[@]}" "${EXTRA_LIBS[@]}" -o "$OUT" >"$LINK_LOG" 2>&1; then
+      cat "$LINK_LOG" >&2
+      exit 1
+    fi
+    helix_check_linker_warnings "$LINK_LOG" "helix_gc_test ($LABEL)"
     if [[ "$HOST_OS" == "darwin" ]] && command -v codesign >/dev/null 2>&1; then
       codesign --force --sign - "$OUT" >/dev/null 2>&1
     fi

@@ -46,6 +46,12 @@ NOINLINE void test_power_of_2_work_chunks_and_medium_tlab_bypass(void) {
     // 2. Verify medium-object TLAB bypass preserves the active small-object
     // TLAB across medium array allocations (>= tlabRefillSize / 2) and across
     // tail-preserving allocations (tlabRemaining >= tlabRefillSize / 4).
+    // Temporarily suspend `GC_HELIX_NOCACHE=1` TLAB clamping for this
+    // buffered-TLAB unit sub-check and restore on exit.
+    const bool savedNocache37 = HelixVerify_IsNocache(&helixHeap);
+    if (savedNocache37) {
+        HelixVerify_SetNocache(&helixHeap, false);
+    }
     HelixCollector_CollectFullSTW(&helixHeap, true, false);
     quiesceBgGcBegin();
 
@@ -150,6 +156,9 @@ NOINLINE void test_power_of_2_work_chunks_and_medium_tlab_bypass(void) {
     scalanative_GC_remove_roots(&medRoots[0], &medRoots[8]);
     scrubStackFrame();
     HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    if (savedNocache37) {
+        HelixVerify_SetNocache(&helixHeap, true);
+    }
 
     printf("  PASS (WorkChunk=%zuB, SpanChunk=%zuB, TLAB preserved across "
            "48KB & tail-guard arrays, dense youngRegions +%u)\n",
@@ -637,6 +646,10 @@ NOINLINE void test_dynamic_tenuring_and_adaptive_tlab(void) {
     printf("[Test 40] Dynamic Tenuring Threshold (Age 1..8) & Thread-Adaptive "
            "TLAB Sizing...\n");
 
+    const bool savedNocache40 = HelixVerify_IsNocache(&helixHeap);
+    if (savedNocache40) {
+        HelixVerify_SetNocache(&helixHeap, false);
+    }
     HelixCollector_CollectFullSTW(&helixHeap, true, false);
     quiesceBgGcBegin();
 
@@ -681,6 +694,9 @@ NOINLINE void test_dynamic_tenuring_and_adaptive_tlab(void) {
     HelixMutatorThread_RetireBuffers(self);
     assert(self->tlab.nextPlabSize == helixHeap.tlabMaxRefillSize);
     quiesceBgGcEnd();
+    if (savedNocache40) {
+        HelixVerify_SetNocache(&helixHeap, true);
+    }
 
     // 2. Dynamic Tenuring Threshold (Pekko Actor mailbox burst protection):
     //    Simulate a >=64-region server heap with maxPromotionAge = 8.
@@ -2252,9 +2268,8 @@ static NOINLINE void test44_allocRaceOwner(_Atomic(uintptr_t) *raceOwnerRoot,
 
 #define TEST44_ADDR_MASK ((uintptr_t)0x5A5A5A5A5A5A5A5AULL)
 
-static NOINLINE
-    uintptr_t test44_setupCaptureRaceYoungTarget(MockCapturedStack *raceStack,
-                                                 uint32_t *outReg) {
+static NOINLINE uintptr_t test44_setupCaptureRaceYoungTarget(
+    MockCapturedStack *raceStack, uint32_t *outReg) {
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
     HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
     TestNode *yRace = allocNode(445100ULL);

@@ -1864,6 +1864,7 @@ HelixCollector_InvokePendingWeakRefCallback(HelixHeap *heap,
     WeakReferencesCollectedCallback cb =
         atomic_load_explicit(&heap->weakRefCallback, memory_order_acquire);
     if (cb != NULL) {
+        HelixLockdep_AssertNoLocksHeld("weakRefCallback");
         helixInWeakRefCallback = true;
         cb();
         helixInWeakRefCallback = false;

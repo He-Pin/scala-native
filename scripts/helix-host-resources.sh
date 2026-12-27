@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
-# Shared host/cgroup CPU & RAM resource detection for Helix GC verification
-# and test scripts. Source this file after setting `ROOT`:
+# Shared host/cgroup CPU, RAM & linker-hygiene utilities for Helix GC
+# verification, test, and benchmark scripts. Source this file after setting
+# `ROOT`:
 #   source "$ROOT/scripts/helix-host-resources.sh"
 #
 # Probes host physical resources and walks both cgroup v2 (unified hierarchy via
-# `/proc/self/cgroup`) and cgroup v1 (`cpu`, `cpu,cpuacct`, `memory`) ancestor
-# chains to capture nested container/systemd/Kubernetes quotas. All default job
-# calculations strictly floor at 1 on small-RAM CI runners and scale up to
-# 196+ GiB multi-socket servers.
+# `/proc/self/cgroup`) and cgroup v1 (`cpu`, `cpu,cpuacct`, `cpuset`, `memory`)
+# ancestor chains to capture nested container/systemd/Kubernetes quotas:
+# - Distinguishes instantaneous `cpuset` parallelism from sustained CFS bandwidth
+#   quota (`floor(quota / period)`, never `ceil`, preventing throttling jitter on
+#   fractional quotas such as `1.5` cores -> `1`).
+# - Flags `burst_unbounded` containers where multiple host cores are visible
+#   without a CFS CPU quota ceiling.
+# - All default job calculations strictly floor at 1 on small-RAM CI runners and
+#   scale smoothly up to 196+ GiB multi-socket servers.
 
 helix_bytes_to_mib() {
   awk -v b="$1" 'BEGIN {
@@ -18,6 +24,32 @@ helix_bytes_to_mib() {
     } else {
       print 0
     }
+  }'
+}
+
+# Parse a Linux CPU range list (e.g. "0-3,8,10-11" -> 7). Prints 0 if empty/invalid.
+_helix_count_cpulist() {
+  awk -v s="${1:-}" 'BEGIN {
+    gsub(/[[:space:]]/, "", s)
+    if (s == "") { print 0; exit }
+    n = split(s, parts, ",")
+    tot = 0
+    for (i = 1; i <= n; i++) {
+      p = parts[i]
+      if (p ~ /^[0-9]+$/) {
+        tot += 1
+      } else if (p ~ /^[0-9]+-[0-9]+$/) {
+        split(p, ab, "-")
+        a = ab[1] + 0
+        b = ab[2] + 0
+        if (b < a) { print 0; exit }
+        tot += (b - a + 1)
+      } else {
+        print 0
+        exit
+      }
+    }
+    print tot
   }'
 }
 
@@ -34,7 +66,10 @@ _helix_clamp_cg_v2_cpu_file() {
           ''|*[!0-9]*|??????????*) ;;
           *)
             if [[ "$((10#$q))" -gt 0 && "$((10#$p))" -gt 0 ]]; then
-              local c=$(( (10#$q + 10#$p - 1) / 10#$p ))
+              # Strict integer floor(quota / period) (clamped >= 1 for sub-1-core
+              # quotas) so fractional quotas (e.g. 150000/100000 = 1.5 cores) do
+              # not oversubscribe and trigger periodic CFS throttling stalls.
+              local c=$(( 10#$q / 10#$p ))
               [[ "$c" -lt 1 ]] && c=1
               if [[ "$cur" -eq 0 || "$c" -lt "$cur" ]]; then
                 cur="$c"
@@ -61,7 +96,7 @@ _helix_clamp_cg_v1_cpu_dir() {
         ''|*[!0-9]*|??????????*) ;;
         *)
           if [[ "$((10#$q1))" -gt 0 && "$((10#$p1))" -gt 0 ]]; then
-            local c=$(( (10#$q1 + 10#$p1 - 1) / 10#$p1 ))
+            local c=$(( 10#$q1 / 10#$p1 ))
             [[ "$c" -lt 1 ]] && c=1
             if [[ "$cur" -eq 0 || "$c" -lt "$cur" ]]; then
               cur="$c"
@@ -93,16 +128,72 @@ _helix_clamp_cg_mem_file() {
   echo "$cur_mib"
 }
 
-helix_detect_effective_cpus() {
-  local host_cpu
-  host_cpu="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || printf '%s' "${NUMBER_OF_PROCESSORS:-1}")"
+# Detect instantaneous usable logical CPU parallelism (OS logical cores clamped
+# by Linux `/proc/self/status` `Cpus_allowed_list` and cgroup `cpuset.cpus`).
+helix_detect_cpuset_parallelism() {
+  local host_cpu="${HELIX_HOST_LOGICAL_CPUS_OVERRIDE:-}"
+  if [[ -z "$host_cpu" ]]; then
+    host_cpu="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || printf '%s' "${NUMBER_OF_PROCESSORS:-1}")"
+  fi
   case "$host_cpu" in ''|*[!0-9]*|??????????*) host_cpu=1 ;; esac
   host_cpu=$((10#$host_cpu))
   [[ "$host_cpu" -lt 1 ]] && host_cpu=1
 
+  local proc_status="${HELIX_PROC_STATUS_FILE:-/proc/self/status}"
+  if [[ -r "$proc_status" ]]; then
+    local allowed_list
+    allowed_list="$(awk -F: '/^Cpus_allowed_list:/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' "$proc_status" 2>/dev/null || true)"
+    if [[ -n "$allowed_list" ]]; then
+      local allowed_cnt
+      allowed_cnt="$(_helix_count_cpulist "$allowed_list")"
+      if [[ "$allowed_cnt" -ge 1 && "$allowed_cnt" -lt "$host_cpu" ]]; then
+        host_cpu="$allowed_cnt"
+      fi
+    fi
+  fi
+
+  local cg_root="${HELIX_CG_ROOT:-/sys/fs/cgroup}"
+  local proc_cg="${HELIX_PROC_CGROUP_FILE:-/proc/self/cgroup}"
+  local v2_rel="" v1_cpuset_rel=""
+  if [[ -r "$proc_cg" ]]; then
+    local _id _ctrls _path
+    while IFS=: read -r _id _ctrls _path; do
+      if [[ "$_id" == "0" && -z "$_ctrls" && -n "$_path" ]]; then
+        v2_rel="$_path"
+      elif [[ ",$_ctrls," == *",cpuset,"* && -n "$_path" ]]; then
+        v1_cpuset_rel="$_path"
+      fi
+    done < "$proc_cg"
+  fi
+  local cs_file
+  for cs_file in \
+    "${cg_root}${v2_rel%/}/cpuset.cpus.effective" \
+    "${cg_root}${v2_rel%/}/cpuset.cpus" \
+    "${cg_root}/cpuset${v1_cpuset_rel%/}/cpuset.effective_cpus" \
+    "${cg_root}/cpuset${v1_cpuset_rel%/}/cpuset.cpus"; do
+    if [[ -r "$cs_file" ]]; then
+      local cs_raw cs_cnt
+      cs_raw="$(tr -d '[:space:]' < "$cs_file" 2>/dev/null || true)"
+      if [[ -n "$cs_raw" ]]; then
+        cs_cnt="$(_helix_count_cpulist "$cs_raw")"
+        if [[ "$cs_cnt" -ge 1 && "$cs_cnt" -lt "$host_cpu" ]]; then
+          host_cpu="$cs_cnt"
+        fi
+      fi
+    fi
+  done
+
+  echo "$host_cpu"
+}
+
+# Detect sustained cgroup CFS CPU quota using integer floor(quota / period).
+# Prints 0 when no finite cgroup CPU quota is configured (`max` / `-1`).
+helix_detect_cpu_quota_floor() {
   local cg_cpu=0
+  local cg_root="${HELIX_CG_ROOT:-/sys/fs/cgroup}"
+  local proc_cg="${HELIX_PROC_CGROUP_FILE:-/proc/self/cgroup}"
   local v2_rel="" v1_cpu_rel=""
-  if [[ -r /proc/self/cgroup ]]; then
+  if [[ -r "$proc_cg" ]]; then
     local _id _ctrls _path
     while IFS=: read -r _id _ctrls _path; do
       if [[ "$_id" == "0" && -z "$_ctrls" && -n "$_path" ]]; then
@@ -110,15 +201,15 @@ helix_detect_effective_cpus() {
       elif [[ ",$_ctrls," == *",cpu,"* && -n "$_path" ]]; then
         v1_cpu_rel="$_path"
       fi
-    done < /proc/self/cgroup
+    done < "$proc_cg"
   fi
 
   # Walk cgroup v2 ancestor chain from leaf to mount root.
-  if [[ -n "$v2_rel" && -d /sys/fs/cgroup ]]; then
+  if [[ -n "$v2_rel" && -d "$cg_root" ]]; then
     local cur_p="$v2_rel"
     local _depth=0
     while [[ "$_depth" -lt 32 ]]; do
-      local f="/sys/fs/cgroup${cur_p%/}/cpu.max"
+      local f="${cg_root}${cur_p%/}/cpu.max"
       cg_cpu="$(_helix_clamp_cg_v2_cpu_file "$f" "$cg_cpu")"
       [[ "$cur_p" == "/" || "$cur_p" == "" ]] && break
       cur_p="${cur_p%/*}"
@@ -126,11 +217,11 @@ helix_detect_effective_cpus() {
       _depth=$((_depth + 1))
     done
   fi
-  cg_cpu="$(_helix_clamp_cg_v2_cpu_file /sys/fs/cgroup/cpu.max "$cg_cpu")"
+  cg_cpu="$(_helix_clamp_cg_v2_cpu_file "$cg_root/cpu.max" "$cg_cpu")"
 
   # Probe cgroup v1 (`cpu` and co-mounted `cpu,cpuacct`), leaf-to-root if present.
   local v1_base
-  for v1_base in /sys/fs/cgroup/cpu /sys/fs/cgroup/cpu,cpuacct; do
+  for v1_base in "$cg_root/cpu" "$cg_root/cpu,cpuacct"; do
     if [[ -d "$v1_base" ]]; then
       if [[ -n "$v1_cpu_rel" && -d "${v1_base}${v1_cpu_rel%/}" ]]; then
         local cur_p="$v1_cpu_rel"
@@ -147,10 +238,56 @@ helix_detect_effective_cpus() {
     fi
   done
 
-  if [[ "$cg_cpu" -ge 1 && "$cg_cpu" -lt "$host_cpu" ]]; then
-    host_cpu="$cg_cpu"
+  echo "$cg_cpu"
+}
+
+# Prints 1 when running inside a container (positive container marker or runtime
+# cgroup segment — never bare-metal systemd `user.slice`) with >1 visible CPUs
+# and no finite CFS bandwidth quota (`quota_floor == 0`), else 0.
+helix_detect_burst_unbounded() {
+  local par qfloor
+  par="$(helix_detect_cpuset_parallelism)"
+  qfloor="$(helix_detect_cpu_quota_floor)"
+  if [[ "$qfloor" -ne 0 || "$par" -le 1 ]]; then
+    echo 0
+    return 0
   fi
-  echo "$host_cpu"
+  local proc_cg="${HELIX_PROC_CGROUP_FILE:-/proc/self/cgroup}"
+  local markers_spec="${HELIX_CONTAINER_MARKERS_OVERRIDE:-/.dockerenv:/run/.containerenv}"
+  local in_container=0
+  if [[ "$markers_spec" != "none" ]]; then
+    local _old_ifs="$IFS"
+    local _m
+    IFS=:
+    for _m in $markers_spec; do
+      if [[ -n "$_m" && -f "$_m" ]]; then
+        in_container=1
+        break
+      fi
+    done
+    IFS="$_old_ifs"
+  fi
+  if [[ "$in_container" -eq 0 && -r "$proc_cg" ]]; then
+    local _id _ctrls _path
+    while IFS=: read -r _id _ctrls _path; do
+      if [[ -n "$_path" && "$_path" != *.service && "$_path" != *.SERVICE ]] && printf '%s\n' "$_path" | grep -Eiq '/(kubepods|docker|containerd|crio|cri-containerd|libpod|podman|lxc|ecs|buildkit|actions_job)([/.-]|$)'; then
+        in_container=1
+        break
+      fi
+    done < "$proc_cg"
+  fi
+  echo "$in_container"
+}
+
+helix_detect_effective_cpus() {
+  local par qfloor
+  par="$(helix_detect_cpuset_parallelism)"
+  qfloor="$(helix_detect_cpu_quota_floor)"
+  if [[ "$qfloor" -ge 1 && "$qfloor" -lt "$par" ]]; then
+    par="$qfloor"
+  fi
+  [[ "$par" -lt 1 ]] && par=1
+  echo "$par"
 }
 
 helix_detect_perf_cores() {
@@ -185,8 +322,10 @@ helix_detect_effective_mem_gib() {
     mem_mib=4096
   fi
 
+  local cg_root="${HELIX_CG_ROOT:-/sys/fs/cgroup}"
+  local proc_cg="${HELIX_PROC_CGROUP_FILE:-/proc/self/cgroup}"
   local v2_rel="" v1_mem_rel=""
-  if [[ -r /proc/self/cgroup ]]; then
+  if [[ -r "$proc_cg" ]]; then
     local _id _ctrls _path
     while IFS=: read -r _id _ctrls _path; do
       if [[ "$_id" == "0" && -z "$_ctrls" && -n "$_path" ]]; then
@@ -194,37 +333,37 @@ helix_detect_effective_mem_gib() {
       elif [[ ",$_ctrls," == *",memory,"* && -n "$_path" ]]; then
         v1_mem_rel="$_path"
       fi
-    done < /proc/self/cgroup
+    done < "$proc_cg"
   fi
 
   # Walk cgroup v2 ancestor chain from leaf to mount root.
-  if [[ -n "$v2_rel" && -d /sys/fs/cgroup ]]; then
+  if [[ -n "$v2_rel" && -d "$cg_root" ]]; then
     local cur_p="$v2_rel"
     local _depth=0
     while [[ "$_depth" -lt 32 ]]; do
-      mem_mib="$(_helix_clamp_cg_mem_file "/sys/fs/cgroup${cur_p%/}/memory.max" "$mem_mib")"
+      mem_mib="$(_helix_clamp_cg_mem_file "${cg_root}${cur_p%/}/memory.max" "$mem_mib")"
       [[ "$cur_p" == "/" || "$cur_p" == "" ]] && break
       cur_p="${cur_p%/*}"
       [[ -z "$cur_p" ]] && cur_p="/"
       _depth=$((_depth + 1))
     done
   fi
-  mem_mib="$(_helix_clamp_cg_mem_file /sys/fs/cgroup/memory.max "$mem_mib")"
+  mem_mib="$(_helix_clamp_cg_mem_file "$cg_root/memory.max" "$mem_mib")"
 
   # Walk cgroup v1 memory hierarchy if mounted.
-  if [[ -d /sys/fs/cgroup/memory ]]; then
-    if [[ -n "$v1_mem_rel" && -d "/sys/fs/cgroup/memory${v1_mem_rel%/}" ]]; then
+  if [[ -d "$cg_root/memory" ]]; then
+    if [[ -n "$v1_mem_rel" && -d "$cg_root/memory${v1_mem_rel%/}" ]]; then
       local cur_p="$v1_mem_rel"
       local _depth=0
       while [[ "$_depth" -lt 32 ]]; do
-        mem_mib="$(_helix_clamp_cg_mem_file "/sys/fs/cgroup/memory${cur_p%/}/memory.limit_in_bytes" "$mem_mib")"
+        mem_mib="$(_helix_clamp_cg_mem_file "$cg_root/memory${cur_p%/}/memory.limit_in_bytes" "$mem_mib")"
         [[ "$cur_p" == "/" || "$cur_p" == "" ]] && break
         cur_p="${cur_p%/*}"
         [[ -z "$cur_p" ]] && cur_p="/"
         _depth=$((_depth + 1))
       done
     fi
-    mem_mib="$(_helix_clamp_cg_mem_file /sys/fs/cgroup/memory/memory.limit_in_bytes "$mem_mib")"
+    mem_mib="$(_helix_clamp_cg_mem_file "$cg_root/memory/memory.limit_in_bytes" "$mem_mib")"
   fi
 
   # Conservative GiB floor with small 192 MiB tolerance for Linux kernel
@@ -277,6 +416,22 @@ helix_calc_ram_jobs() {
   [[ "$jobs" -gt "$max_cap" ]] && jobs="$max_cap"
   [[ "$jobs" -lt 1 ]] && jobs=1
   echo "$jobs"
+}
+
+# Zero-tolerance linker diagnostic gate: fails closed (`return 1`) if any
+# anchored `ld` / `ld64` / `ld.lld` / `ld.bfd` / `ld.gold` / `lld(-link)` /
+# `collect2` / MSVC `LINK` warning was emitted during linking (where `-Werror`
+# only covers compilation), without false-positiving on compiler warnings.
+helix_check_linker_warnings() {
+  local log_file="${1:-}"
+  local label="${2:-link}"
+  [[ -n "$log_file" && -f "$log_file" ]] || return 0
+  if grep -Eiq '(^|[[:space:]/\\])(ld|ld64(\.lld)?|ld\.lld|ld\.bfd|ld\.gold|lld(-link)?|collect2|LINK)(\.exe)?[[:space:]]*:[[:space:]]*warning([[:space:]:]|$)' "$log_file"; then
+    echo "FAIL [Linker Warning Gate ($label)]: zero-tolerance linker warning detected:" >&2
+    cat "$log_file" >&2
+    return 1
+  fi
+  return 0
 }
 
 # Normalize host OS across Linux, macOS (Darwin), and Windows (MSYS2/MinGW/Cygwin).
@@ -348,4 +503,3 @@ helix_merge_san_opt() {
       ;;
   esac
 }
-

@@ -5526,6 +5526,8 @@ static NOINLINE uintptr_t
 test83PrepareMaskedOldWeakTarget(_Atomic(uintptr_t) *roots, uint64_t val) {
     MutatorThread *self = currentMutatorThread;
     assert(self != NULL);
+    HelixMutatorThread_RetireBuffers(self);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
     TestNode *oldTarget = allocNode(val);
     TestWeakRef *wr = (TestWeakRef *)scalanative_GC_alloc_small(
         weakRefRtti, sizeof(TestWeakRef));
@@ -5576,8 +5578,8 @@ NOINLINE void test_stream_ttsp_admit_and_zero_cset_guards(void) {
     MutatorThread *self = currentMutatorThread;
     assert(self != NULL);
     (void)allocNode(830001ULL);
-    uintptr_t tlabLimitBefore = self->tlab.limit;
-    assert(tlabLimitBefore > 0U);
+    volatile uintptr_t tlabLimitMasked = self->tlab.limit ^ UINTPTR_MAX;
+    assert((tlabLimitMasked ^ UINTPTR_MAX) > 0U);
     uint32_t savedMaxRegions = helixHeap.maxRegions;
     uint32_t curComm = HelixHeap_CommittedRegions(&helixHeap);
     uint32_t curFree =
@@ -5591,7 +5593,7 @@ NOINLINE void test_stream_ttsp_admit_and_zero_cset_guards(void) {
     assert(!HelixHeap_HasUnreservedYoungRoom(&helixHeap));
     // 1a. Blocked path (`quiesceBgGcBegin` holds `youngGcBlocked == true`).
     assert(!HelixCollector_CollectYoung(&helixHeap, true));
-    assert(self->tlab.limit == tlabLimitBefore);
+    assert((self->tlab.limit ^ UINTPTR_MAX) == tlabLimitMasked);
     // 1b. Unblocked path (`youngGcBlocked == false` with `asyncYoungRequested`
     //     cleared under `gcCycleLock`): exercises pre-STW bailout after winning
     //     `youngGcActive` CAS and increments `consecutiveYoungSkips`.
@@ -5606,7 +5608,7 @@ NOINLINE void test_stream_ttsp_admit_and_zero_cset_guards(void) {
         atomic_load_explicit(&helixHeap.youngGcActive, memory_order_seq_cst)) {
         Helix_MicroYield();
     }
-    assert(self->tlab.limit == tlabLimitBefore);
+    assert((self->tlab.limit ^ UINTPTR_MAX) == tlabLimitMasked);
     assert(atomic_load_explicit(&helixHeap.consecutiveYoungSkips,
                                 memory_order_acquire) >= skipsBefore + 1U);
     atomic_store_explicit(&helixHeap.activeOldGroupToSpaceReserve, 0U,
@@ -5615,6 +5617,7 @@ NOINLINE void test_stream_ttsp_admit_and_zero_cset_guards(void) {
     helixHeap.maxRegions = savedMaxRegions;
     atomic_store_explicit(&helixHeap.consecutiveYoungSkips, skipsBefore,
                           memory_order_release);
+    tlabLimitMasked = 0U;
     assert(HelixHeap_HasUnreservedYoungRoom(&helixHeap));
 
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
@@ -6341,9 +6344,12 @@ void test_hot_free_magazine_parallel_final_mark_and_old_batch_reclaim(void) {
     uint64_t refillsAfter = atomic_load_explicit(
         &helixHeap.hotFreeMag.refillBatches, memory_order_acquire);
 #ifndef SCALANATIVE_GC_HELIX_NO_MMU
-    if (HelixHeap_CommittedRegions(&helixHeap) >= 64U &&
-        atomic_load_explicit(&helixHeap.quarantineCap, memory_order_acquire) ==
-            0U) {
+    if (HelixVerify_IsNocache(&helixHeap)) {
+        assert(refillsAfter == refillsBefore);
+        assert(hitsAfter == hitsBefore);
+    } else if (HelixHeap_CommittedRegions(&helixHeap) >= 64U &&
+               atomic_load_explicit(&helixHeap.quarantineCap,
+                                    memory_order_acquire) == 0U) {
         assert(refillsAfter > refillsBefore);
         assert(hitsAfter > hitsBefore);
     }

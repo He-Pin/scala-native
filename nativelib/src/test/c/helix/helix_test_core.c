@@ -797,6 +797,9 @@ NOINLINE void test_humongous_and_weak_refs(void) {
     atomic_store(&strongHolder, 0);
     scalanative_GC_remove_roots(&wrHolder, &wrHolder + 1);
     scalanative_GC_remove_roots(&strongHolder, &strongHolder + 1);
+    scalanative_GC_set_weak_references_collected_callback(NULL);
+    atomic_store_explicit(&helixHeap.weakRefsCollectedPending, false,
+                          memory_order_release);
     printf("  PASS\n");
 }
 
@@ -1506,6 +1509,9 @@ NOINLINE void test_pr5082_signals_and_async_weakref_callback(void) {
 
     atomic_store(&asyncWrRoot, 0);
     scalanative_GC_remove_roots(&asyncWrRoot, &asyncWrRoot + 1);
+    scalanative_GC_set_weak_references_collected_callback(NULL);
+    atomic_store_explicit(&helixHeap.weakRefsCollectedPending, false,
+                          memory_order_release);
     printf("  PASS (SEGV_ACCERR/BUS_ACCERR strict filter & mutator-only "
            "WeakRef callback verified)\n");
 }

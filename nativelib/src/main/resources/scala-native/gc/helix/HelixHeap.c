@@ -3143,6 +3143,7 @@ static inline uint32_t helixReclaimQueuePopAnyOneLocked(HelixHeap *heap,
 static inline bool helixHotFreeMagEligible(const HelixHeap *heap,
                                            uint32_t committed) {
     return committed >= 64U &&
+           !atomic_load_explicit(&heap->nocacheEnabled, memory_order_acquire) &&
            atomic_load_explicit(&heap->quarantineCap, memory_order_acquire) ==
                0U &&
            atomic_load_explicit(&heap->phase, memory_order_acquire) !=
@@ -3240,6 +3241,7 @@ helixTryAllocRegionFromHotMag(HelixHeap *heap, HelixActiveRegionPool *pool,
     HelixHotFreeMag *mag = &heap->hotFreeMag;
     if (atomic_load_explicit(&mag->count, memory_order_acquire) == 0U ||
         atomic_load_explicit(&mag->draining, memory_order_acquire) != 0U ||
+        atomic_load_explicit(&heap->nocacheEnabled, memory_order_acquire) ||
         atomic_load_explicit(&heap->quarantineCap, memory_order_acquire) !=
             0U) {
         return NULL;
@@ -3316,6 +3318,7 @@ helixTryAllocRegionFromHotMag(HelixHeap *heap, HelixActiveRegionPool *pool,
     atomic_fetch_add_explicit(&mag->activePoppers, 1U, memory_order_seq_cst);
     if (UNLIKELY(
             atomic_load_explicit(&mag->draining, memory_order_seq_cst) != 0U ||
+            atomic_load_explicit(&heap->nocacheEnabled, memory_order_acquire) ||
             atomic_load_explicit(&heap->quarantineCap, memory_order_acquire) !=
                 0U)) {
         atomic_fetch_sub_explicit(&mag->activePoppers, 1U,
