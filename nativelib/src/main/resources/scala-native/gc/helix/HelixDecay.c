@@ -20,6 +20,9 @@
 #endif
 #include <windows.h>
 #endif
+#ifdef __APPLE__
+#include <mach/vm_statistics.h>
+#endif
 #ifdef __linux__
 #include "shared/MemoryMap.h"
 #include <errno.h>
@@ -243,9 +246,15 @@ static bool helixAdviseRangeOS(void *base, size_t len, HelixReleaseMode mode,
 #elif defined(__APPLE__)
     if (mode == HELIX_RELEASE_CLEAN && canPromoteClean) {
         // Stage-2 CLEAN hard release: atomically replace backing pages with
-        // fresh demand-zero anonymous pages without leaving an unmapped hole.
+        // fresh demand-zero anonymous pages without leaving an unmapped hole,
+        // preserving `HELIX_VM_TAG_HEAP` (247) for `vmmap` / Instruments.
+#if defined(VM_MAKE_TAG) && !defined(__clang_analyzer__)
+        int mmapFd = (int)VM_MAKE_TAG(HELIX_VM_TAG_HEAP);
+#else
+        int mmapFd = -1;
+#endif
         if (mmap(base, len, PROT_READ | PROT_WRITE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == base) {
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, mmapFd, 0) == base) {
             *outZeroedClean = true;
             return true;
         }
