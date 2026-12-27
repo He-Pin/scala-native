@@ -3462,7 +3462,7 @@ HelixVerify_HashCurrentStack(uint32_t maxFrames, uintptr_t callerSite) {
                 break;
             }
             uintptr_t pair[2];
-            HELIX_SWAR_MEMCPY(pair, (const void *)fp, sizeof(pair));
+            HELIX_NOSAN_LOAD_WORDS(pair, (const void *)fp, 2U);
             uintptr_t nextFp = pair[0];
             uintptr_t retAddr = pair[1];
             if (retAddr < 4096U || (retAddr >= fp && retAddr <= highBound)) {

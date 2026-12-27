@@ -194,7 +194,7 @@ NO_SANITIZE void HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx,
         }
         for (uint8_t *cur = alignedFrom; cur < limit; cur += stride) {
             uintptr_t val;
-            HELIX_SWAR_MEMCPY(&val, cur, sizeof(val));
+            HELIX_NOSAN_COPY_BYTES(&val, cur, sizeof(val));
             uintptr_t off = val - heapBase;
             if (off >= heapSpan) {
                 continue;
@@ -242,7 +242,7 @@ NO_SANITIZE void HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx,
     }
     for (uint8_t *cur = alignedFrom; cur < limit; cur += stride) {
         uintptr_t val;
-        HELIX_SWAR_MEMCPY(&val, cur, sizeof(val));
+        HELIX_NOSAN_COPY_BYTES(&val, cur, sizeof(val));
         if ((val - heapBase) < heapSpan) {
             scanConservativeWord(ctx, val);
         }
@@ -501,13 +501,13 @@ NO_SANITIZE void HelixRoots_ScanCustomRootRange(HelixRootScanCtx *ctx,
     }
     if ((cur & (sizeof(word_t) - 1U)) != 0U && cur + sizeof(uint32_t) <= end) {
         uint32_t enc = 0U;
-        HELIX_SWAR_MEMCPY(&enc, (const void *)cur, sizeof(uint32_t));
+        HELIX_NOSAN_COPY_BYTES(&enc, (const void *)cur, sizeof(uint32_t));
         scanCustomCompressed32(ctx, enc, maxEnc, decodeBase);
         cur += sizeof(uint32_t);
     }
     while (cur + sizeof(word_t) <= end) {
         word_t w = 0;
-        HELIX_SWAR_MEMCPY(&w, (const void *)cur, sizeof(word_t));
+        HELIX_NOSAN_COPY_BYTES(&w, (const void *)cur, sizeof(word_t));
         if (HelixHeap_ContainsAddr(heap, w)) {
             scanConservativeWord(ctx, w);
         }
@@ -522,7 +522,7 @@ NO_SANITIZE void HelixRoots_ScanCustomRootRange(HelixRootScanCtx *ctx,
     }
     if (cur + sizeof(uint32_t) <= end) {
         uint32_t enc = 0U;
-        HELIX_SWAR_MEMCPY(&enc, (const void *)cur, sizeof(uint32_t));
+        HELIX_NOSAN_COPY_BYTES(&enc, (const void *)cur, sizeof(uint32_t));
         scanCustomCompressed32(ctx, enc, maxEnc, decodeBase);
     }
 #else

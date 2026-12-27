@@ -561,8 +561,12 @@ static inline uint32_t HelixSimd_InHeapMask8(const uintptr_t vals[8],
 
 // Unified 8-wide 64B cache-line SIMD + streaming prefetch + 4-wide tail +
 // scalar tail scanner over word-aligned conservative memory ranges. Expands
-// inline so callers marked `NO_SANITIZE` preserve ASan stack-scan exemption
-// and hoist loop-invariant SIMD vectors out of the loop.
+// inline to hoist loop-invariant SIMD vectors out of the loop; note that
+// `NO_SANITIZE` on a caller does NOT suppress Clang/ASan from rewriting
+// `__builtin_memcpy` into `__asan_memcpy()`, so under ASan builds this macro
+// loads candidate words via `HELIX_NOSAN_LOAD_WORDS` (volatile raw loads with
+// zero shadow-memory checks on adjacent stack redzones, and zero codegen change
+// in non-ASan builds).
 // Contract for `body`: `continue` cleanly skips the current candidate word;
 // do NOT use `break` or unparenthesized top-level commas inside `body`.
 #define HELIX_SIMD_FOR_EACH_HEAP_WORD(curPtr, endPtr, heapBaseExpr,            \
@@ -579,7 +583,7 @@ static inline uint32_t HelixSimd_InHeapMask8(const uintptr_t vals[8],
                     HelixSwar_PrefetchReadNT(_helixCur + 256U);                \
                 }                                                              \
                 uintptr_t _helixVals[8];                                       \
-                HELIX_SWAR_MEMCPY(_helixVals, _helixCur, sizeof(_helixVals));  \
+                HELIX_NOSAN_LOAD_WORDS(_helixVals, _helixCur, 8U);             \
                 uint32_t _helixMask =                                          \
                     HelixSimd_InHeapMask8(_helixVals, _helixBase, _helixSpan); \
                 while (_helixMask != 0U) {                                     \
@@ -592,7 +596,7 @@ static inline uint32_t HelixSimd_InHeapMask8(const uintptr_t vals[8],
             }                                                                  \
             if ((size_t)(_helixEnd - _helixCur) >= 4U * sizeof(uintptr_t)) {   \
                 uintptr_t _helixVals[4];                                       \
-                HELIX_SWAR_MEMCPY(_helixVals, _helixCur, sizeof(_helixVals));  \
+                HELIX_NOSAN_LOAD_WORDS(_helixVals, _helixCur, 4U);             \
                 uint32_t _helixMask =                                          \
                     HelixSimd_InHeapMask4(_helixVals, _helixBase, _helixSpan); \
                 while (_helixMask != 0U) {                                     \
@@ -605,7 +609,7 @@ static inline uint32_t HelixSimd_InHeapMask8(const uintptr_t vals[8],
             }                                                                  \
             for (; _helixCur < _helixEnd; _helixCur += sizeof(uintptr_t)) {    \
                 uintptr_t wordVar;                                             \
-                HELIX_SWAR_MEMCPY(&wordVar, _helixCur, sizeof(wordVar));       \
+                HELIX_NOSAN_LOAD_WORDS(&wordVar, _helixCur, 1U);               \
                 if ((wordVar - _helixBase) < _helixSpan) {                     \
                     body                                                       \
                 }                                                              \

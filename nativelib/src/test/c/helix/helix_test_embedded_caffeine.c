@@ -8613,9 +8613,44 @@ test_trace_close_race_shutdown_flush_and_atomic_clear_cards(void) {
         free(uninitHeap);
     }
 
+    // 4. Conservative range scan across ASan-instrumented stack frames with
+    //    live redzones between local buffers (`>= 64B` 8-word SIMD loop +
+    //    4-word
+    //    + scalar tails) must never trip `__asan_memcpy` shadow checks.
+    {
+        volatile uintptr_t redzoneBufA[9];
+        volatile uintptr_t redzoneBufB[9];
+        for (size_t i = 0U; i < 9U; i++) {
+            redzoneBufA[i] = (uintptr_t)(0x100U + i);
+            redzoneBufB[i] = (uintptr_t)(0x200U + i);
+        }
+        uintptr_t lo = (uintptr_t)&redzoneBufA[0];
+        uintptr_t hi = (uintptr_t)&redzoneBufB[9];
+        if (lo > hi) {
+            uintptr_t tmp = lo;
+            lo = hi;
+            hi = tmp;
+        }
+        size_t spanWords = (hi - lo) / sizeof(word_t);
+        if (spanWords >= 13U && spanWords <= 512U) {
+            HelixRootScanCtx scanCtx;
+            memset(&scanCtx, 0, sizeof(scanCtx));
+            scanCtx.heap = &helixHeap;
+            scanCtx.committed = HelixHeap_CommittedRegions(&helixHeap);
+            scanCtx.filter = HELIX_ROOT_FILTER_YOUNG_ONLY;
+            scanCtx.pinRegions = true;
+            HelixRoots_ScanConservativeRange(&scanCtx, (word_t **)lo, spanWords,
+                                             sizeof(word_t));
+            scanCtx.filter = HELIX_ROOT_FILTER_ALL;
+            scanCtx.pinRegions = false;
+            HelixRoots_ScanConservativeRange(&scanCtx, (word_t **)lo, spanWords,
+                                             sizeof(word_t));
+        }
+    }
+
     quiesceBgGcEnd();
     printf("  [Test 91] PASS (HelixTrace close-vs-write drain, shutdown flush "
-           "guards & failed CAS in-heap SATB preservation OK)\n");
+           "guards, failed CAS SATB & ASan redzone conservative scan OK)\n");
 }
 
 static NOINLINE uint64_t test92ScrubRegsAndStack(uint64_t a, uint64_t b,

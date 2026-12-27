@@ -297,6 +297,10 @@ int main(int argc, char **argv) {
         }
         long long t0 = profile ? Time_current_nanos() : 0LL;
         kHelixTests[i].fn();
+        // Scrub stack space below `main` between sequential tests so stale
+        // words from an earlier test never land inside a later test's
+        // AddressSanitizer prologue redzones during conservative stack scans.
+        scrubStackFrame();
         if (profile) {
             long long dtUs = (Time_current_nanos() - t0) / 1000LL;
             printf("[PROFILE] %6lld.%03lld ms  %-17s  %s\n", dtUs / 1000LL,
