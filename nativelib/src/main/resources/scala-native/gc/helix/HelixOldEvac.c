@@ -3286,6 +3286,8 @@ final_mark_in_stw:;
     helix_waitYoungGcIdle(heap, callerIsMutator);
     HelixHeap_TryShrinkTail(heap);
     helix_updateOldTriggerAfterMajorGC(heap, true);
+    MemoryPools_afterCollection();
+    jmx_stats_record_collection(cycleStartNs, endNs);
     uint64_t nextOldCount = atomic_fetch_add_explicit(&heap->oldGcCount, 1ULL,
                                                       memory_order_release) +
                             1ULL;
@@ -3320,9 +3322,6 @@ final_mark_in_stw:;
     atomic_store_explicit(&heap->oldGcActive, false, memory_order_release);
     atomic_store_explicit(&heap->youngGcBlocked, false, memory_order_release);
     HelixHeap_NotifyGcProgress(heap);
-
-    MemoryPools_afterCollection();
-    jmx_stats_record_collection(cycleStartNs, endNs);
 
     mutex_unlock(&heap->gcCycleLock);
     HelixWorkQueue_TrimFreeLists(&heap->oldMarkQueue);
