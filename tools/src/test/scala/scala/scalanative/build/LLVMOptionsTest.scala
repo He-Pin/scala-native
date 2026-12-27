@@ -229,7 +229,8 @@ class LLVMOptionsTest {
       "GC_HELIX_LOOP_POLL_STRIDE" -> "64",
       "GC_HELIX_LOOP_RAW_ADDRESSES" -> "0",
       "HELIX_SP_LATE_CSE" -> "0",
-      "HELIX_SP_DECODE_FOLD" -> "0"
+      "HELIX_SP_DECODE_FOLD" -> "0",
+      "HELIX_SP_FRESH_FOLD" -> "0"
     ).foreach { pair =>
       assertNotEquals(
         s"${pair._1} must invalidate cached objects",
@@ -283,6 +284,7 @@ class LLVMOptionsTest {
     val script = pluginDir.resolve("build.sh")
     val allocHeader = pluginDir.resolve("HelixAllocInline.h")
     val foldHeader = pluginDir.resolve("HelixDecodeFold.h")
+    val freshHeader = pluginDir.resolve("HelixFreshObjects.h")
     val sharedHeader = pluginDir.resolve("HelixLlvmCompat.h")
     val pinsHeader = pluginDir.resolve("HelixPins.h")
     val checkHeader = pluginDir.resolve("HelixRootCheck.h")
@@ -293,6 +295,7 @@ class LLVMOptionsTest {
       Files.write(script, Array[Byte](1))
       Files.write(allocHeader, Array[Byte](9))
       Files.write(foldHeader, Array[Byte](6))
+      Files.write(freshHeader, Array[Byte](5))
       Files.write(sharedHeader, Array[Byte](7))
       Files.write(pinsHeader, Array[Byte](8))
       Files.write(checkHeader, Array[Byte](4))
@@ -312,6 +315,7 @@ class LLVMOptionsTest {
           script,
           allocHeader,
           foldHeader,
+          freshHeader,
           sharedHeader,
           pinsHeader,
           checkHeader,
@@ -338,6 +342,7 @@ class LLVMOptionsTest {
           script,
           allocHeader,
           foldHeader,
+          freshHeader,
           sharedHeader,
           pinsHeader,
           checkHeader,
@@ -367,11 +372,15 @@ class LLVMOptionsTest {
       val pinsKey = key(basePairs: _*)
       Files.write(allocHeader, Array[Byte](9, 10))
       assertNotEquals(pinsKey, key(basePairs: _*))
+      val allocKey = key(basePairs: _*)
+      Files.write(freshHeader, Array[Byte](5, 6))
+      assertNotEquals(allocKey, key(basePairs: _*))
     } finally {
       Seq(
         script,
         allocHeader,
         foldHeader,
+        freshHeader,
         sharedHeader,
         pinsHeader,
         checkHeader,

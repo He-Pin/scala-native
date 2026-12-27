@@ -27,6 +27,7 @@ private[build] object HelixLlvmPlugin {
     Seq(
       "HelixAllocInline.h",
       "HelixDecodeFold.h",
+      "HelixFreshObjects.h",
       "HelixLlvmCompat.h",
       "HelixPins.h",
       "HelixRootCheck.h"

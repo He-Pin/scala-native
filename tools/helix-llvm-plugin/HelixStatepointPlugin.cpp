@@ -8,6 +8,7 @@
 
 #include "HelixAllocInline.h"
 #include "HelixDecodeFold.h"
+#include "HelixFreshObjects.h"
 #include "HelixLlvmCompat.h"
 #include "HelixPins.h"
 #include "HelixRootCheck.h"
@@ -3448,6 +3449,27 @@ static void foldDecodes(Module &M, FunctionAnalysisManager &FAM,
   }
 }
 
+// Of the whole process, like the counters of the poll pass.
+static std::atomic<unsigned> gFreshLengthsFolded{0};
+static std::atomic<unsigned> gFreshObjectsRemoved{0};
+
+// See HelixFreshObjects.h.
+struct HelixFreshObjectsPass : public PassInfoMixin<HelixFreshObjectsPass> {
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
+    if (!F.hasGC() || F.getGC() != "statepoint-example" ||
+        !lateStepEnabled("HELIX_SP_FRESH_FOLD")) {
+      return PreservedAnalyses::all();
+    }
+    helix::FreshObjects Fresh(F);
+    if (!Fresh.run()) return PreservedAnalyses::all();
+    gFreshLengthsFolded += Fresh.LengthsFolded;
+    gFreshObjectsRemoved += Fresh.ObjectsRemoved;
+    PreservedAnalyses PA;
+    if (!Fresh.CfgChanged) PA.preserveSet<CFGAnalyses>();
+    return PA;
+  }
+};
+
 struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM) {
     HelixStatepointStats Stats;
@@ -3526,6 +3548,8 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " bases_hoisted=" << Folded.Bases
              << " polls_inlined=" << Stats.PollsInlined
              << " allocs_inlined=" << Stats.AllocsInlined
+             << " fresh_lengths_folded=" << gFreshLengthsFolded.load()
+             << " fresh_objects_removed=" << gFreshObjectsRemoved.load()
              << " loop_polls_strip_mined=" << gLoopPollsStripMined.load()
              << " loop_polls_dropped=" << gLoopPollsDropped.load()
              << " loop_raw_addresses=" << gLoopRawAddresses.load() << "\n";
@@ -3551,10 +3575,18 @@ llvmGetPassPluginInfo() {
                 [](FunctionPassManager &FPM, OptimizationLevel) {
                   FPM.addPass(HelixLoopPollPass());
                 });
+            PB.registerPeepholeEPCallback(
+                [](FunctionPassManager &FPM, OptimizationLevel) {
+                  FPM.addPass(HelixFreshObjectsPass());
+                });
             // `opt -passes=helix-loop-poll`, for the regression tests.
             PB.registerPipelineParsingCallback(
                 [](StringRef Name, FunctionPassManager &FPM,
                    ArrayRef<PassBuilder::PipelineElement>) {
+                  if (Name == "helix-fresh-objects") {
+                    FPM.addPass(HelixFreshObjectsPass());
+                    return true;
+                  }
                   if (Name != "helix-loop-poll") return false;
                   FPM.addPass(HelixLoopPollPass());
                   return true;
