@@ -1690,6 +1690,8 @@ private[codegen] abstract class AbstractCodeGen(
           HelixStatepointGate.AllocPinnedClassAttr,
           mangled(nir.Rt.BlobArray.name.member(nir.Sig.Generated("type")))
         )
+      if (meta.usesMultiShotContinuations)
+        fn += ir.Attribute.Str(HelixStatepointGate.AllocCodeRunsAgainAttr, "")
     }
     lateRefHelper.foreach { helper =>
       // Never unwinds and always returns, so that an unused call goes away;

@@ -251,6 +251,14 @@ private[scalanative] object HelixStatepointGate {
    */
   final val AllocPinnedClassAttr = "helix-alloc-pinned-class"
 
+  /** String attribute on the declarations of `scalanative_GC_alloc_small` and
+   *  `scalanative_GC_alloc_array` in programs that can resume a continuation
+   *  more than once. A call may then return again, to an object whose fields
+   *  are written already, so the plugin keeps the barrier in front of the first
+   *  write of a new object.
+   */
+  final val AllocCodeRunsAgainAttr = "helix-code-runs-again"
+
   def allocThreadKind(isMultithreadingEnabled: Boolean): String =
     if (isMultithreadingEnabled) "tls" else "global"
 

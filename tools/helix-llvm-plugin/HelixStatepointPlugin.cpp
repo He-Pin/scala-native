@@ -3452,6 +3452,7 @@ static void foldDecodes(Module &M, FunctionAnalysisManager &FAM,
 // Of the whole process, like the counters of the poll pass.
 static std::atomic<unsigned> gFreshLengthsFolded{0};
 static std::atomic<unsigned> gFreshObjectsRemoved{0};
+static std::atomic<unsigned> gFreshBarriersDropped{0};
 
 // See HelixFreshObjects.h.
 struct HelixFreshObjectsPass : public PassInfoMixin<HelixFreshObjectsPass> {
@@ -3464,6 +3465,7 @@ struct HelixFreshObjectsPass : public PassInfoMixin<HelixFreshObjectsPass> {
     if (!Fresh.run()) return PreservedAnalyses::all();
     gFreshLengthsFolded += Fresh.LengthsFolded;
     gFreshObjectsRemoved += Fresh.ObjectsRemoved;
+    gFreshBarriersDropped += Fresh.BarriersDropped;
     PreservedAnalyses PA;
     if (!Fresh.CfgChanged) PA.preserveSet<CFGAnalyses>();
     return PA;
@@ -3550,6 +3552,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " allocs_inlined=" << Stats.AllocsInlined
              << " fresh_lengths_folded=" << gFreshLengthsFolded.load()
              << " fresh_objects_removed=" << gFreshObjectsRemoved.load()
+             << " fresh_barriers_dropped=" << gFreshBarriersDropped.load()
              << " loop_polls_strip_mined=" << gLoopPollsStripMined.load()
              << " loop_polls_dropped=" << gLoopPollsDropped.load()
              << " loop_raw_addresses=" << gLoopRawAddresses.load() << "\n";

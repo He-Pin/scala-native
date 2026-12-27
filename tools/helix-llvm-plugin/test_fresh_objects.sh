@@ -323,6 +323,273 @@ for f in used_read used_stored used_compared used_source used_address used_phi \
 done
 echo "PASS: used"
 
+# The first write of a field of a new object goes without its barrier, any other
+# keeps it. The name says how many are left.
+{ cat "$WORK_DIR/types.ll"; cat << 'EOF_B'
+declare void @scalanative_GC_helix_satb_barrier_wide(ptr) "gc-leaf-function"
+declare void @keep_raw(ptr)
+
+; Two fields, each written once, with the object read, tested and its card
+; marked in between.
+define void @first_0(ptr addrspace(1) %x) gc "statepoint-example" {
+  %o = call ptr addrspace(1) @scalanative_GC_alloc_small(ptr @class, i64 24)
+  %p1 = getelementptr i8, ptr addrspace(1) %o, i64 8
+  %s1 = addrspacecast ptr addrspace(1) %p1 to ptr
+  %p2 = getelementptr i8, ptr addrspace(1) %o, i64 16
+  %s2 = addrspacecast ptr addrspace(1) %p2 to ptr
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s1)
+  store ptr addrspace(1) %x, ptr %s1, align 8
+  %table = load ptr, ptr getelementptr ({ i64, ptr }, ptr @scalanative_GC_helix_state, i32 0, i32 1), align 8
+  %bits = ptrtoint ptr %s1 to i64
+  %index = lshr i64 %bits, 9
+  %card = getelementptr i8, ptr %table, i64 %index
+  store i8 1, ptr %card, align 1
+  %back = load ptr addrspace(1), ptr %s1, align 8
+  %null = icmp eq ptr addrspace(1) %o, null
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s2)
+  store ptr addrspace(1) %back, ptr %s2, align 8
+  call void @keep(ptr addrspace(1) %o)
+  ret void
+}
+; The second write of the same field keeps its barrier. One of null leaves the
+; field as it was.
+define void @second_1(ptr addrspace(1) %x) gc "statepoint-example" {
+  %o = call ptr addrspace(1) @scalanative_GC_alloc_small(ptr @class, i64 24)
+  %p = getelementptr i8, ptr addrspace(1) %o, i64 8
+  %s = addrspacecast ptr addrspace(1) %p to ptr
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s)
+  store ptr addrspace(1) null, ptr %s, align 8
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s)
+  store ptr addrspace(1) %x, ptr %s, align 8
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s)
+  store ptr addrspace(1) null, ptr %s, align 8
+  call void @keep(ptr addrspace(1) %o)
+  ret void
+}
+; Fields of four bytes next to each other. A write of eight covers both.
+define void @narrow_1(i32 %x, i64 %y) gc "statepoint-example" {
+  %o = call ptr addrspace(1) @scalanative_GC_alloc_small(ptr @class, i64 24)
+  %p = getelementptr i8, ptr addrspace(1) %o, i64 16
+  %s = addrspacecast ptr addrspace(1) %p to ptr
+  %q = getelementptr i8, ptr addrspace(1) %o, i64 12
+  store i32 %x, ptr addrspace(1) %q, align 4
+  call void @scalanative_GC_helix_satb_barrier(ptr %s)
+  store i32 %x, ptr %s, align 4
+  store i64 %y, ptr addrspace(1) %q, align 4
+  call void @scalanative_GC_helix_satb_barrier(ptr %s)
+  store i32 %x, ptr %s, align 4
+  call void @keep(ptr addrspace(1) %o)
+  ret void
+}
+; Written on one of the ways to the barrier.
+define void @branch_1(i1 %c, ptr addrspace(1) %x) gc "statepoint-example" {
+entry:
+  %o = call ptr addrspace(1) @scalanative_GC_alloc_small(ptr @class, i64 24)
+  %p = getelementptr i8, ptr addrspace(1) %o, i64 8
+  %s = addrspacecast ptr addrspace(1) %p to ptr
+  br i1 %c, label %a, label %b
+a:
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s)
+  store ptr addrspace(1) %x, ptr %s, align 8
+  br label %b
+b:
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s)
+  store ptr addrspace(1) %x, ptr %s, align 8
+  call void @keep(ptr addrspace(1) %o)
+  ret void
+}
+; The write behind the barrier comes before it in the next turn.
+define void @loop_1(i1 %c, ptr addrspace(1) %x) gc "statepoint-example" {
+entry:
+  %o = call ptr addrspace(1) @scalanative_GC_alloc_small(ptr @class, i64 24)
+  %p = getelementptr i8, ptr addrspace(1) %o, i64 8
+  %s = addrspacecast ptr addrspace(1) %p to ptr
+  br label %again
+again:
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s)
+  store ptr addrspace(1) %x, ptr %s, align 8
+  br i1 %c, label %again, label %out
+out:
+  call void @keep(ptr addrspace(1) %o)
+  ret void
+}
+; Every turn has an object of its own.
+define void @fill_0(i1 %c, i1 %d, ptr addrspace(1) %x) gc "statepoint-example" {
+entry:
+  br label %again
+again:
+  %o = call ptr addrspace(1) @scalanative_GC_alloc_small(ptr @class, i64 24)
+  %p = getelementptr i8, ptr addrspace(1) %o, i64 8
+  %s = addrspacecast ptr addrspace(1) %p to ptr
+  br i1 %d, label %write, label %next
+write:
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s)
+  store ptr addrspace(1) %x, ptr %s, align 8
+  call void @keep(ptr addrspace(1) %o)
+  br label %next
+next:
+  br i1 %c, label %again, label %out
+out:
+  ret void
+}
+; An element at an unknown index is the first write or any later one.
+define void @index_1(i64 %i, i64 %j, ptr addrspace(1) %x) gc "statepoint-example" {
+  %a = call ptr addrspace(1) @scalanative_GC_alloc_array(ptr @class, i64 8, i64 8)
+  %r = addrspacecast ptr addrspace(1) %a to ptr
+  %p = getelementptr ptr, ptr %r, i64 %i
+  %q = getelementptr ptr, ptr %r, i64 %j
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %p)
+  store ptr addrspace(1) %x, ptr %p, align 8
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %q)
+  store ptr addrspace(1) %x, ptr %q, align 8
+  call void @keep(ptr addrspace(1) %a)
+  ret void
+}
+; Someone else may have written the field: the object, or an address in it,
+; was passed on, stored, merged with another one, or turned into a number.
+define void @called_1(ptr addrspace(1) %x) gc "statepoint-example" {
+  %o = call ptr addrspace(1) @scalanative_GC_alloc_small(ptr @class, i64 24)
+  %p = getelementptr i8, ptr addrspace(1) %o, i64 8
+  %s = addrspacecast ptr addrspace(1) %p to ptr
+  call void @keep(ptr addrspace(1) %o)
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s)
+  store ptr addrspace(1) %x, ptr %s, align 8
+  ret void
+}
+define void @inner_1(ptr addrspace(1) %x) gc "statepoint-example" {
+  %o = call ptr addrspace(1) @scalanative_GC_alloc_small(ptr @class, i64 24)
+  %p = getelementptr i8, ptr addrspace(1) %o, i64 8
+  %s = addrspacecast ptr addrspace(1) %p to ptr
+  call void @keep_raw(ptr %s)
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s)
+  store ptr addrspace(1) %x, ptr %s, align 8
+  ret void
+}
+define void @stored_1(ptr addrspace(1) %x, ptr %to) gc "statepoint-example" {
+  %o = call ptr addrspace(1) @scalanative_GC_alloc_small(ptr @class, i64 24)
+  %p = getelementptr i8, ptr addrspace(1) %o, i64 8
+  %s = addrspacecast ptr addrspace(1) %p to ptr
+  store ptr addrspace(1) %o, ptr %to, align 8
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s)
+  store ptr addrspace(1) %x, ptr %s, align 8
+  ret void
+}
+define void @number_1(ptr addrspace(1) %x, ptr %to) gc "statepoint-example" {
+  %o = call ptr addrspace(1) @scalanative_GC_alloc_small(ptr @class, i64 24)
+  %p = getelementptr i8, ptr addrspace(1) %o, i64 8
+  %s = addrspacecast ptr addrspace(1) %p to ptr
+  %bits = ptrtoint ptr addrspace(1) %o to i64
+  store i64 %bits, ptr %to, align 8
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s)
+  store ptr addrspace(1) %x, ptr %s, align 8
+  ret void
+}
+define void @atomic_1(ptr addrspace(1) %x, i64 %v) gc "statepoint-example" {
+  %o = call ptr addrspace(1) @scalanative_GC_alloc_small(ptr @class, i64 24)
+  %p = getelementptr i8, ptr addrspace(1) %o, i64 8
+  %s = addrspacecast ptr addrspace(1) %p to ptr
+  %old = atomicrmw xchg ptr %s, i64 %v seq_cst
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s)
+  store ptr addrspace(1) %x, ptr %s, align 8
+  ret void
+}
+define void @copied_1(ptr addrspace(1) %x) gc "statepoint-example" {
+  %o = call ptr addrspace(1) @scalanative_GC_alloc_small(ptr @class, i64 24)
+  %p = getelementptr i8, ptr addrspace(1) %o, i64 8
+  %s = addrspacecast ptr addrspace(1) %p to ptr
+  call void @llvm.memcpy.p1.p1.i64(ptr addrspace(1) %p, ptr addrspace(1) %x, i64 8, i1 false)
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s)
+  store ptr addrspace(1) %x, ptr %s, align 8
+  call void @keep(ptr addrspace(1) %o)
+  ret void
+}
+define void @select_1(i1 %c, ptr addrspace(1) %x) gc "statepoint-example" {
+  %o = call ptr addrspace(1) @scalanative_GC_alloc_small(ptr @class, i64 24)
+  %p = getelementptr i8, ptr addrspace(1) %o, i64 8
+  %s = addrspacecast ptr addrspace(1) %p to ptr
+  %e = select i1 %c, ptr addrspace(1) %p, ptr addrspace(1) %x
+  store ptr addrspace(1) %x, ptr addrspace(1) %e, align 8
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s)
+  store ptr addrspace(1) %x, ptr %s, align 8
+  ret void
+}
+; The PHI node knows the object on the way from %a only.
+define void @phi_1(i1 %c, ptr addrspace(1) %x) gc "statepoint-example" {
+entry:
+  %o = call ptr addrspace(1) @scalanative_GC_alloc_small(ptr @class, i64 24)
+  %p = getelementptr i8, ptr addrspace(1) %o, i64 8
+  %s = addrspacecast ptr addrspace(1) %p to ptr
+  br i1 %c, label %a, label %b
+a:
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s)
+  store ptr addrspace(1) null, ptr %s, align 8
+  br label %b
+b:
+  %e = phi ptr addrspace(1) [ %x, %entry ], [ %p, %a ]
+  store ptr addrspace(1) %x, ptr addrspace(1) %e, align 8
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s)
+  store ptr addrspace(1) %x, ptr %s, align 8
+  ret void
+}
+; The invoke gives its result to a PHI node on the edge out of itself.
+define void @invoke_1(ptr addrspace(1) %x) gc "statepoint-example" personality ptr @__gxx_personality_v0 {
+entry:
+  %o = invoke ptr addrspace(1) @scalanative_GC_alloc_small(ptr @class, i64 24)
+         to label %write unwind label %lp
+write:
+  %e = phi ptr addrspace(1) [ %o, %entry ]
+  %q = getelementptr i8, ptr addrspace(1) %e, i64 8
+  store ptr addrspace(1) %x, ptr addrspace(1) %q, align 8
+  %p = getelementptr i8, ptr addrspace(1) %o, i64 8
+  %s = addrspacecast ptr addrspace(1) %p to ptr
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s)
+  store ptr addrspace(1) %x, ptr %s, align 8
+  ret void
+lp:
+  %l = landingpad { ptr, i32 } cleanup
+  ret void
+}
+define void @invoke_0(ptr addrspace(1) %x) gc "statepoint-example" personality ptr @__gxx_personality_v0 {
+entry:
+  %o = invoke ptr addrspace(1) @scalanative_GC_alloc_small(ptr @class, i64 24)
+         to label %write unwind label %lp
+write:
+  %p = getelementptr i8, ptr addrspace(1) %o, i64 8
+  %s = addrspacecast ptr addrspace(1) %p to ptr
+  call void @scalanative_GC_helix_satb_barrier_wide(ptr %s)
+  store ptr addrspace(1) %x, ptr %s, align 8
+  call void @keep(ptr addrspace(1) %o)
+  ret void
+lp:
+  %l = landingpad { ptr, i32 } cleanup
+  ret void
+}
+EOF_B
+} > "$WORK_DIR/barriers.ll"
+for m in on:1 off:0; do
+  HELIX_SP_FRESH_FOLD=${m#*:} "$OPT" -load-pass-plugin="$PLUGIN" \
+    -passes='function(helix-fresh-objects)' -verify-each \
+    -S "$WORK_DIR/barriers.ll" -o "$WORK_DIR/${m%:*}.ll.b"
+  mv "$WORK_DIR/${m%:*}.ll.b" "$WORK_DIR/barriers-${m%:*}.ll"
+done
+for f in $(sed -n 's/^define .*@\([a-z]*_[0-9]\)(.*/\1/p' "$WORK_DIR/barriers.ll"); do
+  left=$(count barriers-on "$f" 'call void @scalanative_GC_helix_satb_barrier')
+  [ "$left" = "${f#*_}" ] || fail "$f: $left barriers left"
+  [ "$(count barriers-off "$f" 'store')" = "$(count barriers-on "$f" 'store')" ] ||
+    fail "$f: a write was lost"
+  [ "$(count barriers-off "$f" 'call void @scalanative_GC_helix_satb_barrier')" -gt 0 ] ||
+    fail "$f: no barrier with the step off"
+done
+# Nothing is known of the fields when calls may return more than once.
+sed 's/"helix-alloc-class-base"="class"/& "helix-code-runs-again"/' \
+  "$WORK_DIR/barriers.ll" > "$WORK_DIR/again.ll"
+"$OPT" -load-pass-plugin="$PLUGIN" -passes='function(helix-fresh-objects)' \
+  -S "$WORK_DIR/again.ll" -o "$WORK_DIR/again.out.ll"
+[ "$(grep -c 'call void @scalanative_GC_helix_satb_barrier' "$WORK_DIR/again.out.ll")" = \
+  "$(grep -c 'call void @scalanative_GC_helix_satb_barrier' "$WORK_DIR/again.ll")" ] ||
+  fail "again: a barrier was dropped"
+echo "PASS: first write"
+
 # LLVM removes the array along with the object that refers to it when it knows
 # that the allocator does nothing else.
 cat > "$WORK_DIR/along.ll" <<'EOF_ALONG'

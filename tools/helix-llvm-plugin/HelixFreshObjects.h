@@ -13,6 +13,12 @@
 //     filled in place then fold.
 //   * An object that is only written to, or compared with null, is not needed,
 //     and neither are the writes and their barriers.
+//   * A field of a new object is null until it is written. The barrier in
+//     front of a write hands the collector the reference that is about to be
+//     lost, so the first write of each field does not need one. Unless the
+//     program can resume a continuation more than once: any call may then
+//     return a second time, to an object whose fields are written already.
+//     The front end puts `helix-code-runs-again` on the allocators.
 //
 // An allocation either returns an object or throws because the memory is used
 // up, which a program cannot rely on. A large array stays all the same, and so
@@ -28,8 +34,10 @@
 #ifndef SCALANATIVE_HELIX_FRESH_OBJECTS_H
 #define SCALANATIVE_HELIX_FRESH_OBJECTS_H
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Function.h"
@@ -49,6 +57,7 @@ public:
   // On the declarations of the allocators: the object starts with one 64-bit
   // word, and in an array the 32-bit length is next.
   static constexpr const char *kLayoutAttr = "helix-alloc-class-base";
+  static constexpr const char *kReentryAttr = "helix-code-runs-again";
   // The state of the collector, the address of the card table is a field of it.
   static constexpr const char *kStateName = "scalanative_GC_helix_state";
 
@@ -57,6 +66,7 @@ public:
 
   unsigned LengthsFolded = 0;
   unsigned ObjectsRemoved = 0;
+  unsigned BarriersDropped = 0;
   bool CfgChanged = false;
 
   bool run() {
@@ -74,9 +84,9 @@ public:
       auto *Alloc = llvm::dyn_cast_or_null<llvm::CallBase>(Handle);
       if (!Alloc) continue;
       if (isArray(Alloc)) foldLength(Alloc);
-      removeIfUnused(Alloc);
+      if (!removeIfUnused(Alloc)) dropFirstWriteBarriers(Alloc);
     }
-    return LengthsFolded != 0 || ObjectsRemoved != 0;
+    return LengthsFolded != 0 || ObjectsRemoved != 0 || BarriersDropped != 0;
   }
 
 private:
@@ -217,10 +227,10 @@ private:
             Callee->getName() == "scalanative_GC_helix_satb_barrier_wide");
   }
 
-  void removeIfUnused(llvm::CallBase *Alloc) {
+  bool removeIfUnused(llvm::CallBase *Alloc) {
     if (isArray(Alloc)) {
       auto *Length = llvm::dyn_cast<llvm::ConstantInt>(Alloc->getArgOperand(1));
-      if (!Length || Length->getValue().ugt(kMaxUnusedLength)) return;
+      if (!Length || Length->getValue().ugt(kMaxUnusedLength)) return false;
     }
     llvm::SmallVector<llvm::Instruction *, 16> Work{Alloc};
     // Every instruction is behind the ones that use it.
@@ -232,7 +242,7 @@ private:
     while (!Work.empty()) {
       llvm::Instruction *Address = Work.pop_back_val();
       for (llvm::User *U : Address->users()) {
-        if (++Uses > kMaxUses) return;
+        if (++Uses > kMaxUses) return false;
         auto *I = llvm::cast<llvm::Instruction>(U);
         if (isAddressStep(I)) {
           if (Seen.insert(I).second) {
@@ -243,18 +253,19 @@ private:
         }
         if (auto *Write = llvm::dyn_cast<llvm::StoreInst>(I)) {
           if (Write->getValueOperand() == Address || Write->isVolatile())
-            return;
+            return false;
           if (Seen.insert(I).second) Dead.push_back(I);
           continue;
         }
         if (auto *Test = llvm::dyn_cast<llvm::ICmpInst>(I)) {
-          if (!isNullTest(Test)) return;
+          if (!isNullTest(Test)) return false;
           if (Seen.insert(I).second) NullTests.push_back(Test);
           continue;
         }
         if (auto *Bits = llvm::dyn_cast<llvm::PtrToIntInst>(I)) {
           if (!Seen.insert(I).second) continue;
-          if (!onlyMarksCards(Bits, /*Shifted=*/false, Dead, Seen)) return;
+          if (!onlyMarksCards(Bits, /*Shifted=*/false, Dead, Seen))
+            return false;
           Dead.push_back(I);
           continue;
         }
@@ -270,7 +281,7 @@ private:
             continue;
           }
         }
-        return;
+        return false;
       }
     }
 
@@ -296,6 +307,149 @@ private:
     // The encoding of a reference that was written is a use of that object.
     llvm::RecursivelyDeleteTriviallyDeadInstructionsPermissive(Written);
     ObjectsRemoved++;
+    return true;
+  }
+
+  // What happens to a new object at one instruction, as far as its fields are
+  // concerned: a field may hold a reference afterwards. `End` is past the
+  // written bytes; kAnywhere when it could be every field, because the write
+  // has no known offset or because someone else knows the object from here on.
+  struct Event {
+    const llvm::Instruction *At;
+    int64_t Begin;
+    int64_t End;
+  };
+  static constexpr int64_t kAnywhere = -1;
+  static constexpr unsigned kMaxRegion = 128;
+
+  // A field of a new object is null until it is written. The barrier in front
+  // of the first write records nothing, the collector skips null.
+  void dropFirstWriteBarriers(llvm::CallBase *Alloc) {
+    if (callee(Alloc)->hasFnAttribute(kReentryAttr)) return;
+    llvm::SmallVector<std::pair<llvm::Instruction *, int64_t>, 16> Work;
+    llvm::SmallPtrSet<llvm::Instruction *, 32> Seen;
+    llvm::SmallVector<std::pair<llvm::CallBase *, int64_t>, 8> Barriers;
+    llvm::DenseMap<const llvm::BasicBlock *, llvm::SmallVector<Event, 4>>
+        Events;
+    auto Add = [&](const llvm::Instruction *At, int64_t Begin, int64_t Size) {
+      Events[At->getParent()].push_back(
+          {At, Begin == kAnywhere ? 0 : Begin,
+           Begin == kAnywhere ? kAnywhere : Begin + Size});
+    };
+    Work.push_back({Alloc, 0});
+    unsigned Uses = 0;
+    while (!Work.empty()) {
+      auto [Address, Offset] = Work.pop_back_val();
+      for (llvm::User *U : Address->users()) {
+        if (++Uses > kMaxUses) return;
+        auto *I = llvm::cast<llvm::Instruction>(U);
+        if (isAddressStep(I)) {
+          int64_t Next = Offset;
+          if (auto *Gep = llvm::dyn_cast<llvm::GetElementPtrInst>(I)) {
+            llvm::APInt Step(DL.getIndexTypeSizeInBits(Gep->getType()), 0);
+            if (Gep->getType()->isVectorTy()) {
+              Add(I, kAnywhere, 0);
+              continue;
+            }
+            if (Next != kAnywhere && Gep->accumulateConstantOffset(DL, Step))
+              Next += Step.getSExtValue();
+            else
+              Next = kAnywhere;
+            if (Next < 0) Next = kAnywhere;
+          }
+          if (Seen.insert(I).second) Work.push_back({I, Next});
+          continue;
+        }
+        if (auto *Phi = llvm::dyn_cast<llvm::PHINode>(I)) {
+          for (unsigned N = 0; N < Phi->getNumIncomingValues(); N++)
+            if (Phi->getIncomingValue(N) == Address)
+              Add(Phi->getIncomingBlock(N)->getTerminator(), kAnywhere, 0);
+          continue;
+        }
+        if (auto *Write = llvm::dyn_cast<llvm::StoreInst>(I)) {
+          const llvm::Value *Stored = Write->getValueOperand();
+          if (Stored == Address) {
+            Add(I, kAnywhere, 0);
+            continue;
+          }
+          if (auto *C = llvm::dyn_cast<llvm::Constant>(Stored))
+            if (C->isNullValue()) continue;
+          llvm::TypeSize Size = DL.getTypeStoreSize(Stored->getType());
+          if (Size.isScalable())
+            Add(I, kAnywhere, 0);
+          else
+            Add(I, Offset, static_cast<int64_t>(Size.getFixedValue()));
+          continue;
+        }
+        if (llvm::isa<llvm::LoadInst>(I)) continue;
+        if (auto *Test = llvm::dyn_cast<llvm::ICmpInst>(I)) {
+          if (!isNullTest(Test)) Add(I, kAnywhere, 0);
+          continue;
+        }
+        if (auto *Bits = llvm::dyn_cast<llvm::PtrToIntInst>(I)) {
+          llvm::SmallVector<llvm::Instruction *, 4> Steps;
+          llvm::SmallPtrSet<llvm::Instruction *, 4> Marks;
+          if (!onlyMarksCards(Bits, /*Shifted=*/false, Steps, Marks))
+            Add(I, kAnywhere, 0);
+          continue;
+        }
+        if (auto *CB = llvm::dyn_cast<llvm::CallBase>(I)) {
+          if (isPreWriteBarrier(CB, Address)) {
+            Barriers.push_back({CB, Offset});
+            continue;
+          }
+        }
+        Add(I, kAnywhere, 0);
+      }
+    }
+    for (auto [Barrier, Offset] : Barriers) {
+      if (!isFirstWrite(Alloc, Barrier, Offset, Events)) continue;
+      Barrier->eraseFromParent();
+      BarriersDropped++;
+    }
+  }
+
+  // Whether no event that may write the reference at `Offset` lies on a way
+  // from the allocation to the barrier.
+  static bool isFirstWrite(
+      const llvm::CallBase *Alloc, const llvm::Instruction *Barrier,
+      int64_t Offset,
+      const llvm::DenseMap<const llvm::BasicBlock *,
+                           llvm::SmallVector<Event, 4>> &Events) {
+    // A slot takes four or eight bytes.
+    constexpr int64_t kSlotSize = 8;
+    auto Written = [&](const llvm::BasicBlock *BB,
+                       const llvm::Instruction *Before) {
+      auto Found = Events.find(BB);
+      if (Found == Events.end()) return false;
+      for (const Event &E : Found->second) {
+        if (Before && !E.At->comesBefore(Before)) continue;
+        // What precedes the allocation has to do with an earlier object. An
+        // invoke may pass its result straight to a PHI node, at itself.
+        if (BB == Alloc->getParent() && E.At != Alloc &&
+            !Alloc->comesBefore(E.At))
+          continue;
+        if (Offset == kAnywhere || E.End == kAnywhere ||
+            (E.Begin < Offset + kSlotSize && Offset < E.End))
+          return true;
+      }
+      return false;
+    };
+    const llvm::BasicBlock *Start = Barrier->getParent();
+    if (Written(Start, Barrier)) return false;
+    if (Start == Alloc->getParent()) return true;
+    llvm::SmallPtrSet<const llvm::BasicBlock *, 16> Seen;
+    llvm::SmallVector<const llvm::BasicBlock *, 16> Work{Start};
+    while (!Work.empty()) {
+      for (const llvm::BasicBlock *Pred :
+           llvm::predecessors(Work.pop_back_val())) {
+        if (!Seen.insert(Pred).second) continue;
+        if (Seen.size() > kMaxRegion) return false;
+        if (Written(Pred, nullptr)) return false;
+        if (Pred != Alloc->getParent()) Work.push_back(Pred);
+      }
+    }
+    return true;
   }
 };
 
