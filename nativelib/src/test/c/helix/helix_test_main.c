@@ -312,6 +312,8 @@ static const HelixTestEntry kHelixTests[] = {
     {"embedded_caffeine",
      "test_demand_trap_arm_sse2_filter_and_young_oom_abort",
      test_demand_trap_arm_sse2_filter_and_young_oom_abort},
+    {"verify_policy", "test_page_centric_edge_buf_and_span_ring_assist",
+     test_page_centric_edge_buf_and_span_ring_assist},
 };
 
 static void verifyInterTestCleanState(const char *testName, uintptr_t mainSp) {

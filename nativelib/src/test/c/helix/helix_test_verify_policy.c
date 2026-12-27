@@ -5631,3 +5631,394 @@ NOINLINE void test_finish_group_early_reclaim_and_card_merge_safety(void) {
            "zero ghost cards, concurrent OLD_MERGE_CARDS TSan safety, and "
            "multi-group emergency refill OK)\n");
 }
+
+// =============================================================================
+// Test 101: Page-Centric Cross-Object Edge Buffer (`SINGLE|rep` Self-Upgrade,
+// Small `<16` Object[] Buffering, CRDT Precision) & Bounded Span-Ring /
+// Strip-Mined Large-Array Mutator Assist When `satbQueue` Is Empty
+// =============================================================================
+static bool test101CrdtHasRegion(const HelixCRDT *crdt, size_t cardIdx,
+                                 uint32_t targetRegion) {
+    uint32_t entry = HelixCRDT_Load(crdt, cardIdx);
+    if (entry == HELIX_CRDT_OVERFLOW) {
+        return true;
+    }
+    uint32_t enc = targetRegion + 1U;
+    return ((entry & 0xFFFFU) == enc) || ((entry >> 16) == enc);
+}
+
+static ArrayHeader *test101AllocObjArray(size_t len) {
+    size_t bytes = sizeof(ArrayHeader) + len * sizeof(HelixRef_t);
+    ArrayHeader *ah = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, len, sizeof(HelixRef_t));
+    assert(ah != NULL);
+    ah->length = (int32_t)len;
+    ah->stride = (int32_t)sizeof(HelixRef_t);
+    (void)bytes;
+    return ah;
+}
+
+static _Atomic(uintptr_t) test101Roots[8];
+
+NOINLINE void test_page_centric_edge_buf_and_span_ring_assist(void) {
+    printf("[Test 101] Page-Centric Cross-Object Edge Buffer, SINGLE|rep "
+           "Self-Upgrade & Bounded Span-Ring / Array-Slice Assist...\n");
+
+    // -------------------------------------------------------------------------
+    // 1. Unit check: `HelixSpanRingPool_TryPopOne` (SPMC 1-item pop + overflow
+    //    FIFO 1-item pop without over-stealing) & owner 16-span ownSpmc reclaim
+    // -------------------------------------------------------------------------
+    {
+        HelixSpanRingPool *pool = HelixSpanRingPool_Create();
+        assert(pool != NULL);
+        HelixSpanLocal owner;
+        HelixSpanLocal_InitAttached(&owner, pool, 0);
+
+        // Push 70 spans: triggers delayed spill (`64 -> 16`) into own SPMC slot
+        // 0 with oldest 16 spans `[100..115]`.
+        for (uint32_t i = 0U; i < 70U; i++) {
+            HelixSpanLocal_Push(&owner, 100U + i);
+        }
+        assert(owner.mayHaveOwnSpill);
+
+        // Unattached mutator assist pops exactly ONE oldest span (100) from
+        // SPMC slot 0 without touching the other 15.
+        uint32_t popped = 0U;
+        assert(HelixSpanRingPool_TryPopOne(pool, &popped));
+        assert(popped == 100U);
+
+        // Owner reclaims all remaining 15 self-spilled spans `[101..115]` in a
+        // SINGLE CAS and clears `mayHaveOwnSpill` immediately.
+        uint32_t firstOwn = 0U;
+        assert(HelixSpanLocal_Pop(&owner, &firstOwn));
+        assert(firstOwn == 101U);
+        assert(!owner.mayHaveOwnSpill);
+        for (uint32_t exp = 102U; exp < 170U; exp++) {
+            uint32_t got = 0U;
+            assert(HelixSpanLocal_Pop(&owner, &got));
+            assert(got == exp);
+        }
+        assert(!HelixSpanLocal_Pop(&owner, &popped));
+
+        // Overflow single-element FIFO pop: push 5 spans into overflow, pop 1
+        // at a time via `TryPopOne`, verifying strict FIFO and exact count.
+        uint32_t ovSpans[5] = {501U, 502U, 503U, 504U, 505U};
+        helixSpanOverflowPushArray(pool, ovSpans, 5U);
+        assert(atomic_load_explicit(&pool->overflowCount,
+                                    memory_order_acquire) == 5U);
+        for (uint32_t i = 0U; i < 5U; i++) {
+            uint32_t got = 0U;
+            assert(HelixSpanRingPool_TryPopOne(pool, &got));
+            assert(got == ovSpans[i]);
+            assert(atomic_load_explicit(&pool->overflowCount,
+                                        memory_order_acquire) ==
+                   (size_t)(4U - i));
+        }
+        assert(!HelixSpanRingPool_TryPopOne(pool, &popped));
+        assert(HelixSpanRingPool_IsEmpty(pool));
+        HelixSpanRingPool_Destroy(pool);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. `sweepOldSpan` SINGLE|rep same-span sibling self-upgrade BEFORE
+    //    CAS(SINGLE -> IDLE), small `<16` Object[] buffering, Young CSet
+    //    handoff & CRDT cross-region card recording
+    // -------------------------------------------------------------------------
+    quiesceBgGcBegin();
+    for (int i = 0; i < 8; i++) {
+        atomic_store_explicit(&test101Roots[i], 0U, memory_order_release);
+    }
+    scalanative_GC_add_roots(&test101Roots[0], &test101Roots[8]);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    scrubStackFrame();
+
+    // Allocate `rep`, `sibling`, and an 8-element `Object[]` (`< 16`)
+    // consecutively in the same TLAB so `rep` and `sibling` share the exact
+    // same 8 KiB span once promoted to Old, while `targetOld` / `targetOld2`
+    // sit in a distinct Old region.
+    TestNode *rep = allocNode(10101ULL);
+    TestNode *sibling = allocNode(10102ULL);
+    ArrayHeader *smallArr = test101AllocObjArray(8U);
+    atomic_store_explicit(&test101Roots[0], (uintptr_t)rep,
+                          memory_order_release);
+    atomic_store_explicit(&test101Roots[1], (uintptr_t)sibling,
+                          memory_order_release);
+    atomic_store_explicit(&test101Roots[2], (uintptr_t)smallArr,
+                          memory_order_release);
+    // Promote first wave into Old Region A.
+    scrubStackFrame();
+    for (int g = 0; g < HELIX_PROMOTION_AGE + 2; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    rep = (TestNode *)atomic_load_explicit(&test101Roots[0],
+                                           memory_order_acquire);
+    sibling = (TestNode *)atomic_load_explicit(&test101Roots[1],
+                                               memory_order_acquire);
+    smallArr = (ArrayHeader *)atomic_load_explicit(&test101Roots[2],
+                                                   memory_order_acquire);
+    uint32_t regA = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)rep);
+    assert(atomic_load_explicit(&helixHeap.regions[regA].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+
+    // Fill Old Region A's remaining copy slot by resetting activeOldCopyPool so
+    // `targetOld` and `targetOld2` land in a DIFFERENT Old Region B (`regB !=
+    // regA`).
+    HelixActivePool_ResetSlots(&helixHeap.activeOldCopyPool);
+    TestNode *targetOld = allocNode(10103ULL);
+    TestNode *targetOld2 = allocNode(10104ULL);
+    atomic_store_explicit(&test101Roots[3], (uintptr_t)targetOld,
+                          memory_order_release);
+    atomic_store_explicit(&test101Roots[4], (uintptr_t)targetOld2,
+                          memory_order_release);
+    scrubStackFrame();
+    for (int g = 0; g < HELIX_PROMOTION_AGE + 2; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    rep = (TestNode *)atomic_load_explicit(&test101Roots[0],
+                                           memory_order_acquire);
+    sibling = (TestNode *)atomic_load_explicit(&test101Roots[1],
+                                               memory_order_acquire);
+    smallArr = (ArrayHeader *)atomic_load_explicit(&test101Roots[2],
+                                                   memory_order_acquire);
+    targetOld = (TestNode *)atomic_load_explicit(&test101Roots[3],
+                                                 memory_order_acquire);
+    targetOld2 = (TestNode *)atomic_load_explicit(&test101Roots[4],
+                                                  memory_order_acquire);
+    uint32_t regB = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)targetOld);
+    uint32_t regB2 = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)targetOld2);
+    assert(regB != regA && regB2 != regA);
+    assert(atomic_load_explicit(&helixHeap.regions[regB].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+
+    // Ensure `rep` and `sibling` are truly in the exact same 8 KiB span!
+    uint32_t spanRep = HelixHeap_SpanIndex(&helixHeap, (uintptr_t)rep);
+    uint32_t spanSib = HelixHeap_SpanIndex(&helixHeap, (uintptr_t)sibling);
+    assert(spanRep == spanSib);
+
+    // Allocate a fresh Young object `yObj` referenced by `sibling->aux`.
+    TestNode *yObj = allocNode(10105ULL);
+    atomic_store_explicit(&test101Roots[5], (uintptr_t)yObj,
+                          memory_order_release);
+    uint32_t regY = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)yObj);
+    assert(atomic_load_explicit(&helixHeap.regions[regY].state,
+                                memory_order_acquire) == HELIX_REGION_YOUNG);
+
+    // Wire graph:
+    //   rep->next     = sibling   (SAME 8 KiB span! Must trigger SINGLE->MULTI)
+    //   rep->aux      = smallArr  (small 8-elem Object[], < 16 threshold)
+    //   sibling->next = targetOld (cross-region Old->Old, regA -> regB)
+    //   sibling->aux  = yObj      (Old->Young handoff into oldMarkYoungQueue)
+    //   smallArr[3]   = targetOld2 (cross-region Old->Old via <16 array tail)
+    helixRawStoreField(&rep->next, sibling);
+    helixRawStoreField(&rep->aux, smallArr);
+    helixRawStoreField(&sibling->next, targetOld);
+    helixRawStoreField(&sibling->aux, yObj);
+    HelixRef_t *smallElems = (HelixRef_t *)(smallArr + 1);
+    helixRawStoreField(&smallElems[3], targetOld2);
+
+    // Set up clean Old Phase 1 mark metadata (bitmaps + CRDT + spanQueueState +
+    // oldSpanRing) and seed ONLY `rep` as `SINGLE|rep` in `oldSpanRing`.
+    HelixHeap_EnsureOldMetadata(&helixHeap);
+    uint32_t committed = HelixHeap_CommittedRegions(&helixHeap);
+    HelixBitmap_ClearAll(&helixHeap.liveBitmap);
+    HelixBitmap_ClearAll(&helixHeap.scannedBitmap);
+    HelixCRDT_ClearAll(&helixHeap.crdt);
+    memset(helixHeap.spanQueueState, 0,
+           helixHeap.spanCount * sizeof(_Atomic(uint16_t)));
+    HelixWorkQueue_Clear(&helixHeap.oldMarkQueue);
+    HelixWorkQueue_Clear(&helixHeap.oldMarkYoungQueue);
+    HelixWorkQueue_Clear(&helixHeap.oldWeakRefQueue);
+    HelixWorkQueue_Clear(&helixHeap.satbQueue);
+    HelixArraySliceQueue_Clear(&helixHeap.oldMarkArraySliceQueue);
+    HelixSpanRingPool_Clear(helixHeap.oldSpanRing);
+    for (uint32_t r = 0U; r < committed; r++) {
+        uintptr_t top = atomic_load_explicit(&helixHeap.regions[r].top,
+                                             memory_order_acquire);
+        atomic_store_explicit(&helixHeap.regions[r].tams, top,
+                              memory_order_release);
+        if (atomic_load_explicit(&helixHeap.regions[r].state,
+                                 memory_order_acquire) == HELIX_REGION_OLD) {
+            HelixHeap_EnsureRegionBitmapMaterialized(&helixHeap, r);
+        }
+    }
+
+    size_t gRep = HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)rep);
+    size_t gSib = HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)sibling);
+    size_t gArr = HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)smallArr);
+    size_t gT1 = HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)targetOld);
+    size_t gT2 = HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)targetOld2);
+    assert(HelixBitmap_SetAtomicSeqCst(&helixHeap.liveBitmap, gRep));
+    uint16_t singleWord = (uint16_t)(HELIX_SPAN_STATE_SINGLE |
+                                     (uint16_t)(gRep & HELIX_SPAN_REP_MASK));
+    atomic_store_explicit(&helixHeap.spanQueueState[spanRep], singleWord,
+                          memory_order_release);
+    HelixSpanRingPool_PushOne(helixHeap.oldSpanRing, spanRep);
+
+    // Run single-worker mark (exercises `sweepOldSpan` SINGLE|rep -> edgeBuf
+    // drain -> same-span MULTI self-upgrade -> small `<16` Object[] buffering).
+    helix_workerOldMark(&helixHeap, HELIX_WORKER_ID_FALLBACK,
+                        /*recordCRDT=*/true, /*allowObjectTracer=*/false,
+                        /*pinConservative=*/false, /*isConcurrent=*/false,
+                        /*isParallel=*/false);
+
+    // Every transitive target MUST be live, `spanRep` MUST be IDLE with both
+    // `rep` and `sibling` scanned, and BOTH cross-region CRDT cards MUST exist.
+    assert(HelixBitmap_Test(&helixHeap.liveBitmap, gRep));
+    assert(HelixBitmap_Test(&helixHeap.liveBitmap, gSib));
+    assert(HelixBitmap_Test(&helixHeap.scannedBitmap, gRep));
+    assert(HelixBitmap_Test(&helixHeap.scannedBitmap, gSib));
+    assert(HelixBitmap_Test(&helixHeap.liveBitmap, gArr));
+    assert(HelixBitmap_Test(&helixHeap.liveBitmap, gT1));
+    assert(HelixBitmap_Test(&helixHeap.liveBitmap, gT2));
+    assert(
+        HelixBitmap_Test(&helixHeap.liveBitmap,
+                         HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)yObj)));
+    assert((atomic_load_explicit(&helixHeap.spanQueueState[spanRep],
+                                 memory_order_acquire) &
+            HELIX_SPAN_STATE_MASK) == HELIX_SPAN_STATE_IDLE);
+    assert(test101CrdtHasRegion(
+        &helixHeap.crdt,
+        HelixHeap_CardIndex(&helixHeap, (uintptr_t)&sibling->next), regB));
+    assert(test101CrdtHasRegion(
+        &helixHeap.crdt,
+        HelixHeap_CardIndex(&helixHeap, (uintptr_t)&smallElems[3]), regB2));
+
+    // -------------------------------------------------------------------------
+    // 3. `assistOldMarkSlice` (`HelixAssist_TryHelpActiveGC` &
+    //    `HelixAssist_HelpWithinBudget`) with EMPTY `satbQueue` and a 32768-
+    //    element Old/Humongous `Object[]` in `oldSpanRing`: verifies bounded
+    //    strip-mining (`<= 2048` elems per slice) and CRDT recording!
+    // -------------------------------------------------------------------------
+    const size_t hugeLen = 32768U;
+    ArrayHeader *hugeArr = test101AllocObjArray(hugeLen);
+    atomic_store_explicit(&test101Roots[6], (uintptr_t)hugeArr,
+                          memory_order_release);
+    uint32_t regHuge = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)hugeArr);
+    HelixRegionState hugeSt = (HelixRegionState)atomic_load_explicit(
+        &helixHeap.regions[regHuge].state, memory_order_acquire);
+    if (hugeSt == HELIX_REGION_YOUNG || hugeSt == HELIX_REGION_YOUNG_SURVIVOR) {
+        scrubStackFrame();
+        for (int g = 0; g < HELIX_PROMOTION_AGE + 2; g++) {
+            HelixCollector_CollectYoung(&helixHeap, true);
+        }
+        hugeArr = (ArrayHeader *)atomic_load_explicit(&test101Roots[6],
+                                                      memory_order_acquire);
+        targetOld = (TestNode *)atomic_load_explicit(&test101Roots[3],
+                                                     memory_order_acquire);
+        targetOld2 = (TestNode *)atomic_load_explicit(&test101Roots[4],
+                                                      memory_order_acquire);
+        regHuge = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)hugeArr);
+        regB = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)targetOld);
+        regB2 = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)targetOld2);
+    }
+    hugeSt = (HelixRegionState)atomic_load_explicit(
+        &helixHeap.regions[regHuge].state, memory_order_acquire);
+    assert(hugeSt == HELIX_REGION_OLD ||
+           hugeSt == HELIX_REGION_HUMONGOUS_START);
+    assert(regHuge != regB && regHuge != regB2);
+
+    HelixRef_t *hugeElems = (HelixRef_t *)(hugeArr + 1);
+    helixRawStoreField(&hugeElems[10], targetOld);
+    helixRawStoreField(&hugeElems[30000], targetOld2);
+
+    // Reset mark state with EMPTY `satbQueue` and seed ONLY `hugeArr`'s span.
+    committed = HelixHeap_CommittedRegions(&helixHeap);
+    HelixBitmap_ClearAll(&helixHeap.liveBitmap);
+    HelixBitmap_ClearAll(&helixHeap.scannedBitmap);
+    HelixCRDT_ClearAll(&helixHeap.crdt);
+    memset(helixHeap.spanQueueState, 0,
+           helixHeap.spanCount * sizeof(_Atomic(uint16_t)));
+    HelixWorkQueue_Clear(&helixHeap.oldMarkQueue);
+    HelixWorkQueue_Clear(&helixHeap.oldMarkYoungQueue);
+    HelixWorkQueue_Clear(&helixHeap.oldWeakRefQueue);
+    HelixWorkQueue_Clear(&helixHeap.satbQueue);
+    HelixArraySliceQueue_Clear(&helixHeap.oldMarkArraySliceQueue);
+    HelixSpanRingPool_Clear(helixHeap.oldSpanRing);
+    for (uint32_t r = 0U; r < committed; r++) {
+        uintptr_t top = atomic_load_explicit(&helixHeap.regions[r].top,
+                                             memory_order_acquire);
+        atomic_store_explicit(&helixHeap.regions[r].tams, top,
+                              memory_order_release);
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &helixHeap.regions[r].state, memory_order_acquire);
+        if (st == HELIX_REGION_OLD || st == HELIX_REGION_HUMONGOUS_START) {
+            HelixHeap_EnsureRegionBitmapMaterialized(&helixHeap, r);
+        }
+    }
+
+    size_t gHuge = HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)hugeArr);
+    gT1 = HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)targetOld);
+    gT2 = HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)targetOld2);
+    uint32_t spanHuge = HelixHeap_SpanIndex(&helixHeap, (uintptr_t)hugeArr);
+    assert(HelixBitmap_SetAtomicSeqCst(&helixHeap.liveBitmap, gHuge));
+    atomic_store_explicit(&helixHeap.spanQueueState[spanHuge],
+                          (uint16_t)(HELIX_SPAN_STATE_SINGLE |
+                                     (uint16_t)(gHuge & HELIX_SPAN_REP_MASK)),
+                          memory_order_release);
+    HelixSpanRingPool_PushOne(helixHeap.oldSpanRing, spanHuge);
+    assert(HelixWorkQueue_IsEmpty(&helixHeap.satbQueue));
+
+    // Open Old Phase 1 assist gate and invoke `HelixAssist_TryHelpActiveGC`.
+    // Reset leaky-bucket CPU window so the single-slice assist always runs.
+    atomic_store_explicit(&helixHeap.assistWindowState, 0ULL,
+                          memory_order_relaxed);
+    HelixAssist_OpenOldMark(&helixHeap);
+    bool helped1 = HelixAssist_TryHelpActiveGC(&helixHeap);
+    assert(helped1);
+
+    // Proof of bounded TTSP strip-mining:
+    //   - First 2048 elements scanned -> `hugeElems[10]` (`targetOld`) marked +
+    //     CRDT recorded!
+    //   - Tail `[2048, 32768)` pushed to `oldMarkArraySliceQueue` (NOT scanned
+    //     synchronously -> `hugeElems[30000]` (`targetOld2`) is NOT yet
+    //     marked!).
+    assert(HelixBitmap_Test(&helixHeap.liveBitmap, gT1));
+    assert(test101CrdtHasRegion(
+        &helixHeap.crdt,
+        HelixHeap_CardIndex(&helixHeap, (uintptr_t)&hugeElems[10]), regB));
+    assert(!HelixBitmap_Test(&helixHeap.liveBitmap, gT2));
+    assert(HelixArraySliceQueue_Count(&helixHeap.oldMarkArraySliceQueue) == 1U);
+
+    // Now invoke `HelixAssist_HelpWithinBudget` (`GC.frameHint` path) to drain
+    // the strip-mined array slice in bounded `<= 2048`-element slices.
+    for (int iter = 0; iter < 32 && HelixArraySliceQueue_Count(
+                                        &helixHeap.oldMarkArraySliceQueue) > 0U;
+         iter++) {
+        atomic_store_explicit(&helixHeap.assistWindowState, 0ULL,
+                              memory_order_relaxed);
+        uint32_t slices = HelixAssist_HelpWithinBudget(&helixHeap, 5000ULL);
+        assert(slices > 0U);
+    }
+    HelixAssist_CloseOldMark(&helixHeap);
+    assert(HelixArraySliceQueue_Count(&helixHeap.oldMarkArraySliceQueue) == 0U);
+    assert(HelixBitmap_Test(&helixHeap.liveBitmap, gT2));
+    assert(test101CrdtHasRegion(
+        &helixHeap.crdt,
+        HelixHeap_CardIndex(&helixHeap, (uintptr_t)&hugeElems[30000]), regB2));
+    assert(atomic_load_explicit(&helixHeap.oldMarkAssistInFlight,
+                                memory_order_acquire) == 0);
+
+    // Clean up test roots and run full verified Old GC cycle end-to-end.
+    HelixWorkQueue_Clear(&helixHeap.oldMarkQueue);
+    HelixWorkQueue_Clear(&helixHeap.oldMarkYoungQueue);
+    HelixWorkQueue_Clear(&helixHeap.oldWeakRefQueue);
+    HelixSpanRingPool_Clear(helixHeap.oldSpanRing);
+    bool prevVerify =
+        atomic_load_explicit(&helixHeap.verifyEnabled, memory_order_acquire);
+    HelixVerify_SetEnabled(&helixHeap, true);
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    HelixVerify_SetEnabled(&helixHeap, prevVerify);
+
+    for (int i = 0; i < 8; i++) {
+        atomic_store_explicit(&test101Roots[i], 0U, memory_order_release);
+    }
+    scalanative_GC_remove_roots(&test101Roots[0], &test101Roots[8]);
+    quiesceBgGcEnd();
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    printf("  [Test 101] PASS (TryPopOne SPMC+overflow, ownSpmc 16-batch "
+           "reclaim, SINGLE|rep same-span edgeBuf self-upgrade, <16 Object[] "
+           "buffering, CRDT precision & bounded span/array-slice assist OK)\n");
+}

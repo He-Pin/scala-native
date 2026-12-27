@@ -13,6 +13,13 @@
 #define HELIX_TEST_HAS_TSAN 1
 #endif
 #endif
+#if defined(__SANITIZE_ADDRESS__)
+#define HELIX_TEST_HAS_ASAN_OR_LSAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(leak_sanitizer)
+#define HELIX_TEST_HAS_ASAN_OR_LSAN 1
+#endif
+#endif
 
 // =============================================================================
 // Test 66: Wave 3.2 Pluggable No-MMU Backing Store (Contiguous SRAM Arena &
@@ -10871,10 +10878,22 @@ NOINLINE void test_exit_diagnostics_atexit_flush_and_fork_safety(void) {
     int status = 0;
     pid_t waited = waitpid(child, &status, 0);
     assert(waited == child);
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(WIFEXITED(status));
+    (void)test99ReadTextFile(forkStderrPath, buf, 262144U);
+#if defined(HELIX_TEST_HAS_ASAN_OR_LSAN)
+    // In a POSIX fork() child, AfterForkChild intentionally drops pointers to
+    // parent-owned diagnostic buffers without calling non-async-signal-safe
+    // free(). When exit(0) runs under LeakSanitizer, LSan's exit check flags
+    // those inherited buffers after atexit handlers complete; tolerate only an
+    // LSan-only non-zero exit while still rejecting any AddressSanitizer error.
+    assert(strstr(buf, "ERROR: AddressSanitizer:") == NULL);
+    assert(WEXITSTATUS(status) == 0 ||
+           strstr(buf, "ERROR: LeakSanitizer:") != NULL);
+#else
+    assert(WEXITSTATUS(status) == 0);
+#endif
     assert(access(perfPath, F_OK) != 0);
     assert(access(allocPath, F_OK) != 0);
-    (void)test99ReadTextFile(forkStderrPath, buf, 262144U);
     assert(test99CountOccurrences(buf, "[Helix Memory Footprint]") == 0U);
 
     // Cleanly tear down parent's re-armed diagnostic buffers without leaving

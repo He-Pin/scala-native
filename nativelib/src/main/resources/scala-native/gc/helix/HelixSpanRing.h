@@ -462,14 +462,17 @@ static inline void helixSpanSpmcMaybeClearMaskBit(HelixSpanRingPool *pool,
 }
 
 static inline uint32_t
-helixSpanSpmcPopBatch(HelixSpanRingPool *pool, int victimSlot, bool stealHalf,
-                      uint32_t outBuf[HELIX_SPAN_STEAL_BATCH_MAX]) {
+helixSpanSpmcPopBatchEx(HelixSpanRingPool *pool, int victimSlot, bool stealHalf,
+                        uint32_t maxBatch, uint32_t *outBuf, bool *outEmptied) {
     HelixSpanSpmcSlot *s = &pool->slots[victimSlot];
     uint64_t h = atomic_load_explicit(&s->head, memory_order_acquire);
     for (;;) {
         uint64_t t = atomic_load_explicit(&s->tail, memory_order_acquire);
         if (h >= t) {
             helixSpanSpmcMaybeClearMaskBit(pool, victimSlot);
+            if (outEmptied != NULL) {
+                *outEmptied = true;
+            }
             return 0U;
         }
         uint64_t avail = t - h;
@@ -480,9 +483,7 @@ helixSpanSpmcPopBatch(HelixSpanRingPool *pool, int victimSlot, bool stealHalf,
                 want = 1ULL;
             }
         }
-        uint32_t n = want > (uint64_t)HELIX_SPAN_STEAL_BATCH_MAX
-                         ? (uint32_t)HELIX_SPAN_STEAL_BATCH_MAX
-                         : (uint32_t)want;
+        uint32_t n = want > (uint64_t)maxBatch ? maxBatch : (uint32_t)want;
         for (uint32_t i = 0U; i < n; i++) {
             outBuf[i] = atomic_load_explicit(
                 &s->buf[(h + (uint64_t)i) & HELIX_SPAN_SPMC_MASK],
@@ -491,12 +492,85 @@ helixSpanSpmcPopBatch(HelixSpanRingPool *pool, int victimSlot, bool stealHalf,
         if (atomic_compare_exchange_weak_explicit(&s->head, &h, h + (uint64_t)n,
                                                   memory_order_acq_rel,
                                                   memory_order_acquire)) {
-            if (h + (uint64_t)n >= t) {
+            bool emptied = (h + (uint64_t)n >= t);
+            if (emptied) {
                 helixSpanSpmcMaybeClearMaskBit(pool, victimSlot);
+            }
+            if (outEmptied != NULL) {
+                *outEmptied = emptied;
             }
             return n;
         }
     }
+}
+
+static inline uint32_t
+helixSpanSpmcPopBatch(HelixSpanRingPool *pool, int victimSlot, bool stealHalf,
+                      uint32_t outBuf[HELIX_SPAN_STEAL_BATCH_MAX]) {
+    return helixSpanSpmcPopBatchEx(pool, victimSlot, stealHalf,
+                                   HELIX_SPAN_STEAL_BATCH_MAX, outBuf, NULL);
+}
+
+// Bounded single-span pop for unattached proportional mutator assist: claims at
+// most 1 oldest 8 KiB span from an active SPMC slot lock-free (1 CAS), or falls
+// back to popping 1 element from `overflowHead` without over-stealing a full
+// 60-span overflow chunk. Uses explicit element loop (no variable-length
+// memcpy) so formal model checkers can verify `HelixSpanRing.h` directly.
+static inline bool HelixSpanRingPool_TryPopOne(HelixSpanRingPool *pool,
+                                               uint32_t *outSpanId) {
+    if (pool == NULL || outSpanId == NULL) {
+        return false;
+    }
+    uint64_t mask =
+        atomic_load_explicit(&pool->spanWorkMask, memory_order_acquire);
+    while (mask != 0ULL) {
+        int v = (int)HelixSwar_Ctz64(mask);
+        mask &= mask - 1ULL;
+        if (helixSpanSpmcPopBatchEx(pool, v, false, 1U, outSpanId, NULL) > 0U) {
+            return true;
+        }
+    }
+    if (atomic_load_explicit(&pool->overflowCount, memory_order_acquire) ==
+        0U) {
+        return false;
+    }
+    HelixSpanOverflowChunk *freeChunk = NULL;
+    bool got = false;
+    mutex_lock(&pool->overflowLock);
+    HelixSpanOverflowChunk *c = pool->overflowHead;
+    if (c != NULL && c->count > 0U) {
+        *outSpanId = c->spans[0];
+        got = true;
+        atomic_fetch_sub_explicit(&pool->overflowCount, 1U,
+                                  memory_order_release);
+        if (c->count == 1U) {
+            pool->overflowHead = c->next;
+            if (pool->overflowHead == NULL) {
+                pool->overflowTail = NULL;
+            }
+            c->count = 0U;
+            c->next = NULL;
+            if (pool->overflowFreeChunks < HELIX_SPAN_OVERFLOW_FREE_CAP) {
+                c->next = pool->overflowFreeList;
+                pool->overflowFreeList = c;
+                pool->overflowFreeChunks++;
+            } else {
+                freeChunk = c;
+            }
+        } else {
+            size_t rem = c->count - 1U;
+            for (size_t i = 0U; i < rem; i++) {
+                c->spans[i] = c->spans[i + 1U];
+            }
+            c->count = rem;
+        }
+    }
+    mutex_unlock(&pool->overflowLock);
+    if (freeChunk != NULL) {
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, freeChunk,
+                            sizeof(HelixSpanOverflowChunk));
+    }
+    return got;
 }
 
 static inline uint64_t helixSpanSpmcDepth(const HelixSpanRingPool *pool,
@@ -781,13 +855,19 @@ static inline bool HelixSpanLocal_Pop(HelixSpanLocal *ls, uint32_t *outSpanId) {
     uint32_t batch[HELIX_SPAN_STEAL_BATCH_MAX];
     if (UNLIKELY(ls->mayHaveOwnSpill)) {
         if (ls->pool != NULL && ls->slotIdx >= 0) {
-            uint32_t n =
-                helixSpanSpmcPopBatch(ls->pool, ls->slotIdx, false, batch);
+            uint32_t ownBatch[HELIX_SPAN_SPILL_MAX];
+            bool emptied = false;
+            uint32_t n = helixSpanSpmcPopBatchEx(ls->pool, ls->slotIdx, false,
+                                                 HELIX_SPAN_SPILL_MAX, ownBatch,
+                                                 &emptied);
+            if (emptied) {
+                ls->mayHaveOwnSpill = false;
+            }
             if (n > 0U) {
-                *outSpanId = batch[0];
+                *outSpanId = ownBatch[0];
                 if (n > 1U) {
                     for (uint32_t i = 1U; i < n; i++) {
-                        ls->frontBuf[i - 1U] = batch[i];
+                        ls->frontBuf[i - 1U] = ownBatch[i];
                     }
                     ls->frontPos = 0U;
                     ls->frontLen = n - 1U;
