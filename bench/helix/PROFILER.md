@@ -107,35 +107,62 @@ open target/Debug/traces/helix_run.trace
 
 ---
 
-### 2.2 Linux 64-bit (`ftrace` / Perfetto / Systrace)
+### 2.2 Linux (`ftrace` / Perfetto / Systrace, 64-bit & 32-bit MMU)
 
-Linux 64-bit MMU builds emit Perfetto/Systrace-compatible single-line records directly via `write(2)` from a bounded 160-byte stack buffer — **zero `malloc`, zero `snprintf`, zero stdio locks**, with a lock-free writer-drain protocol (`HelixTrace_Shutdown()` never closes an FD while a concurrent writer holds it).
+Linux MMU builds (both 64-bit and 32-bit) emit Perfetto/Systrace-compatible single-line records directly via `write(2)` from a bounded stack buffer — **zero `malloc`, zero `snprintf`, zero stdio locks**, cached PID (`g_helixFtracePid`), and a lock-free writer-drain protocol (`HelixTrace_Shutdown()` never closes an FD while a concurrent writer holds it).
+
+Internal Helix GC threads are named via `prctl(PR_SET_NAME)` (`helix-gc-bg`, `helix-gc-old`, `helix-gc-w0`..`helix-gc-wN`), so `perf`, `ftrace`, `top -H`, `/proc/<pid>/task/<tid>/comm`, and Perfetto tracks distinguish GC threads from mutator threads automatically.
 
 #### Environment Variables
 
 | Variable | Effect |
 |---|---|
 | `GC_HELIX_FTRACE=1` (or `true`/`TRUE`) | Opens `/sys/kernel/tracing/trace_marker` (falling back to `/sys/kernel/debug/tracing/trace_marker`). Requires write permission on `trace_marker`. |
-| `GC_HELIX_FTRACE_PATH=<file>` | Writes identical `B|`/`E|`/`I|` records to a regular file (works unprivileged, ideal for CI and containers). Takes precedence over `GC_HELIX_FTRACE`. |
+| `GC_HELIX_FTRACE_PATH=<file>` | Writes identical `B|`/`E|`/`I|`/`C|` records to a regular file (works unprivileged, ideal for CI and containers). Takes precedence over `GC_HELIX_FTRACE`. |
+| `GC_HELIX_PERFETTO=1` / `GC_HELIX_PERFETTO_PATH=<file>` | Enables the lock-free 64-bit in-memory Perfetto JSON trace ring (emitting real `/proc/self/comm` `process_name`, per-TID `/proc/self/task/<tid>/comm` `thread_name`, `stragglerKernelTid`, STW/concurrent spans, heap/native-memory counters, and allocation samples). |
+| `GC_HELIX_ALLOC_PROFILE_PATH=<file>` / `GC_HELIX_ALLOC_SAMPLE_BYTES=<n>` | Zero-fast-path TLAB-boundary allocation profiler emitting Linux PIE `# Image:` load-base headers (`dl_iterate_phdr`) and `dladdr`-symbolized (`sym+0xoff` / `module+0xrel`) collapsed stacks for `flamegraph.pl` / `speedscope.app` / `llvm-symbolizer`. |
 | `GC_HELIX_TRACE_STRAGGLER_US=<us>` | Same straggler threshold as Apple (default `500` us; `0` disables). |
 
 #### Wire Format
 
 ```text
 B|<pid>|HelixSTW_TTSP:<phase>
-I|<pid>|HelixSTW_Straggler:<phase> ttsp_us=<u64> max_target_us=<u64> tid=0x<hex> active=<u32>/<u32>
+I|<pid>|HelixSTW_Straggler:<phase> ttsp_us=<u64> max_target_us=<u64> tid=0x<hex> active=<u32>/<u32> ktid=<dec>
 E|<pid>
 B|<pid>|HelixSTW_Work:<phase>
 I|<pid>|HelixSTW_End:<phase> ttsp_us=<u64> work_us=<u64> free_reg=<u32> comm_reg=<u32> pinned_reg=<u32>
 E|<pid>
+C|<pid>|HelixHeap_UsedKiB|<u64>
+C|<pid>|HelixHeap_FreeKiB|<u64>
+C|<pid>|HelixHeap_CommittedKiB|<u64>
+C|<pid>|HelixHeap_PinnedRegions|<u64>
+C|<pid>|HelixMem_MetaKiB|<u64>
+C|<pid>|HelixMem_RuntimeBufKiB|<u64>
+C|<pid>|HelixMem_DiagBufKiB|<u64>
+C|<pid>|HelixMem_FreeMuzzyKiB|<u64>
+C|<pid>|HelixMem_FreeCleanKiB|<u64>
 B|<pid>|HelixConc_OldMark
 E|<pid>
 ```
 
+On Linux, `HelixSTW_Straggler` emits the mutator's Linux kernel TID (`SYS_gettid`) as both `tid=0x<hex>` and decimal `ktid=<dec>` (and `"stragglerKernelTid"` in Perfetto JSON), correlating directly with kernel `ftrace` sched tracks, Perfetto threads, `perf`, and `/proc/<pid>/task/<ktid>/comm`.
+
 #### Capturing on Linux
 
 ```bash
-# Unprivileged file capture (easy grep/awk analysis)
+# Unprivileged single-file Perfetto JSON + symbolized allocation profile
+GC_HELIX_PERFETTO_PATH=target/Debug/helix_perfetto.json \
+GC_HELIX_ALLOC_PROFILE_PATH=target/Debug/helix_alloc.prof \
+GC_HELIX_TRACE_STRAGGLER_US=200 \
+  ./target/Release/your-binary <args>
+
+# Export Perfetto JSON directly to standard JFR v2.0 (no separate CSV required)
+python3 scripts/export-helix-jfr.py \
+  --perfetto target/Debug/helix_perfetto.json \
+  --region-size-bytes 262144 \
+  --out target/Debug/helix_perfetto.jfr
+
+# Unprivileged ftrace file capture (easy grep/awk analysis)
 GC_HELIX_FTRACE_PATH=target/Debug/helix_ftrace.log \
 GC_HELIX_TRACE_STRAGGLER_US=200 \
   ./target/Release/your-binary <args>
@@ -149,9 +176,9 @@ GC_HELIX_FTRACE=1 GC_HELIX_TRACE_STRAGGLER_US=200 \
 sudo cat /sys/kernel/tracing/trace > target/Debug/kernel_ftrace.txt
 ```
 
-### 2.3 Embedded / `NO_MMU` / 32-bit Linux / Windows
+### 2.3 Embedded / `NO_MMU` / Windows
 
-When `SCALANATIVE_GC_HELIX_NO_MMU` is defined (or on 32-bit Linux / Windows), every `HelixTrace_*` entry point compiles down to a `static inline` no-op with **zero** `os_log`, `os_signpost`, `pthread`, or OS-VM symbol imports (verified by Static Gate 4/5).
+When `SCALANATIVE_GC_HELIX_NO_MMU` is defined (or on Windows), every `HelixTrace_*` entry point compiles down to a `static inline` no-op with **zero** `os_log`, `os_signpost`, `pthread`, or OS-VM symbol imports (verified by Static Gate 4/5).
 
 ---
 
@@ -301,7 +328,7 @@ python3 scripts/inspect-helix-hprof.py target/Debug/oom.hprof \
 #### Third-Party HPROF & JFR Tools (YourKit / YourKit MCP Server / JMC / Eclipse MAT)
 
 - **`.hprof` heap snapshots (Directly Supported)**: Helix emits strict standard `JAVA PROFILE 1.0.2` binary snapshots (using only standard record/sub-record tags, plus standard synthetic classes for thread/pin anchors). They open directly in **YourKit GUI**, **YourKit MCP Server**, and **Eclipse MAT** for class histograms, dominator trees / retained sizes, and shortest paths to GC roots.
-- **`.jfr` Flight Recorder timelines (Offline Exporter)**: Convert any combination of `GC_STATS_FILE` CSV, `[HELIX_DIAG_STW]` stderr logs, Linux `GC_HELIX_FTRACE_PATH` captures, and macOS `xctrace export` `os-signpost` XML into a standard **JFR v2.0 (`.jfr`)** file with [`scripts/export-helix-jfr.py`](../../scripts/export-helix-jfr.py) (zero C runtime overhead):
+- **`.jfr` Flight Recorder timelines (Offline Exporter)**: Convert any combination of `GC_STATS_FILE` CSV, `[HELIX_DIAG_STW]` stderr logs, Linux `GC_HELIX_FTRACE_PATH` captures (including `C|` native-memory counters), `GC_HELIX_PERFETTO_PATH` JSON traces (standalone or combined), and macOS `xctrace export` `os-signpost` XML into a standard **JFR v2.0 (`.jfr`)** file with [`scripts/export-helix-jfr.py`](../../scripts/export-helix-jfr.py) (zero C runtime overhead):
 
   ```bash
   # Convert Helix telemetry to standard JFR v2.0 for YourKit / YourKit MCP / JMC / IDEA
@@ -309,18 +336,25 @@ python3 scripts/inspect-helix-hprof.py target/Debug/oom.hprof \
     --stats-csv target/Debug/gc.csv \
     --diag-log target/Debug/stderr.log \
     --ftrace target/Debug/helix_ftrace.log \
+    --perfetto target/Debug/helix_perfetto.json \
     --region-size-bytes 262144 \
     --out target/Debug/helix_run.jfr
 
+  # Or export a standalone Linux Perfetto JSON capture directly to JFR
+  python3 scripts/export-helix-jfr.py \
+    --perfetto target/Debug/helix_perfetto.json \
+    --region-size-bytes 262144 \
+    --out target/Debug/helix_perfetto.jfr
+
   # Verify binary integrity with standard `jfr` CLI
   jfr summary target/Debug/helix_run.jfr
-  jfr print --events helix.SlowStwBreakdown,helix.StwStraggler target/Debug/helix_run.jfr
+  jfr print --events helix.SlowStwBreakdown,helix.StwStraggler,helix.NativeMemorySummary target/Debug/helix_run.jfr
 
   # Run built-in round-trip self-test
   TMPDIR="$PWD/target/Debug" python3 scripts/export-helix-jfr.py --self-test
   ```
 
-  Emitted standard & Helix JFR events: `jdk.GarbageCollection`, `jdk.GCPhasePause`, `jdk.GCPhaseConcurrent`, `jdk.SafepointBegin` (TTSP), `jdk.GCHeapSummary`, `helix.SlowStwBreakdown`, `helix.StwStraggler`, and `helix.StwSummary`.
+  Emitted standard & Helix JFR events: `jdk.GarbageCollection`, `jdk.GCPhasePause`, `jdk.GCPhaseConcurrent`, `jdk.SafepointBegin` (TTSP), `jdk.GCHeapSummary`, `helix.SlowStwBreakdown`, `helix.StwStraggler`, `helix.StwSummary`, and `helix.NativeMemorySummary`.
 - **Native OS timelines & VM tags (`os_signpost`, Mach VM tags `247`/`248`/`249`, Linux `ftrace`)**: For OS kernel scheduling correlation (CPU preemption vs unannotated blocking syscalls), use **Xcode Instruments / `xctrace` / `vmmap`** on Apple and **Perfetto UI** on Linux.
 
 ---

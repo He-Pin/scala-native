@@ -44,6 +44,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -907,6 +908,146 @@ def ensure_macos_nprocs_shim(
     return dylib
 
 
+def ensure_linux_nprocs_shim(
+    work_dir: Path, target_bin: Optional[Path], expected_nprocs: int, prev_preload: str = ""
+) -> Path:
+    """Build & fail-closed verify an LD_PRELOAD shim capping sysconf + sched_getaffinity."""
+    shim_code = (
+        "#define _GNU_SOURCE\n"
+        "#include <dlfcn.h>\n"
+        "#include <sched.h>\n"
+        "#include <stdlib.h>\n"
+        "#include <string.h>\n"
+        "#include <unistd.h>\n"
+        "static long helix_gate_target_nprocs(void) {\n"
+        "    const char *env = getenv(\"GC_NPROCS\");\n"
+        "    if (env != NULL) {\n"
+        "        long v = strtol(env, NULL, 10);\n"
+        "        if (v >= 1 && v <= 1024) return v;\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n"
+        "long sysconf(int name) {\n"
+        "    if (name == _SC_NPROCESSORS_ONLN || name == _SC_NPROCESSORS_CONF) {\n"
+        "        long v = helix_gate_target_nprocs();\n"
+        "        if (v > 0) return v;\n"
+        "    }\n"
+        "    long (*real_sysconf)(int) = (long (*)(int))dlsym(RTLD_NEXT, \"sysconf\");\n"
+        "    return real_sysconf ? real_sysconf(name) : -1L;\n"
+        "}\n"
+        "int sched_getaffinity(pid_t pid, size_t cpusetsize, cpu_set_t *mask) {\n"
+        "    long v = helix_gate_target_nprocs();\n"
+        "    if (v > 0 && mask != NULL && (pid == 0 || pid == getpid())) {\n"
+        "        memset(mask, 0, cpusetsize);\n"
+        "        long max_bits = (long)(cpusetsize * 8U);\n"
+        "        if (v > max_bits) v = max_bits;\n"
+        "        for (long i = 0; i < v; i++) {\n"
+        "            CPU_SET_S((size_t)i, cpusetsize, mask);\n"
+        "        }\n"
+        "        return 0;\n"
+        "    }\n"
+        "    int (*real_getaff)(pid_t, size_t, cpu_set_t *) =\n"
+        "        (int (*)(pid_t, size_t, cpu_set_t *))dlsym(RTLD_NEXT, \"sched_getaffinity\");\n"
+        "    return real_getaff ? real_getaff(pid, cpusetsize, mask) : -1;\n"
+        "}\n"
+    )
+    probe_code = (
+        "#define _GNU_SOURCE\n"
+        "#include <sched.h>\n"
+        "#include <stdio.h>\n"
+        "#include <unistd.h>\n"
+        "int main(void) {\n"
+        "    cpu_set_t set;\n"
+        "    CPU_ZERO(&set);\n"
+        "    int aff = (sched_getaffinity(0, sizeof(set), &set) == 0) ? CPU_COUNT(&set) : -1;\n"
+        "    printf(\"%ld %d %ld\\n\", sysconf(_SC_NPROCESSORS_ONLN), aff, sysconf(_SC_PAGESIZE));\n"
+        "    return 0;\n"
+        "}\n"
+    )
+    cc = (
+        os.environ.get("CC")
+        or shutil.which("clang")
+        or shutil.which("gcc")
+        or shutil.which("cc")
+    )
+    if not cc:
+        raise RuntimeError("No C compiler (clang/gcc/cc) found to build Linux nprocs shim")
+    if target_bin is not None and target_bin.exists():
+        readelf = shutil.which("readelf")
+        if readelf:
+            relf = subprocess.run(
+                [readelf, "-l", str(target_bin)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if relf.returncode == 0 and "INTERP" not in relf.stdout:
+                raise RuntimeError(
+                    f"Target binary {target_bin} is statically linked (no PT_INTERP); "
+                    "LD_PRELOAD cannot interpose sysconf/sched_getaffinity "
+                    "(rerun with --no-interpose-sysconf)"
+                )
+
+    digest = hashlib.sha256((shim_code + ":" + probe_code).encode("utf-8")).hexdigest()[:12]
+    shim_dir = work_dir / "nprocs_shim"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    so_path = shim_dir / f"libnprocs_shim_linux_{digest}.so"
+    src = shim_dir / f"nprocs_shim_linux_{digest}.{os.getpid()}.c"
+    tmp_so = shim_dir / f"libnprocs_shim_linux_{digest}.{os.getpid()}.tmp.so"
+    src.write_text(shim_code)
+    build_env = {**os.environ, "TMPDIR": str(shim_dir)}
+    try:
+        subprocess.run(
+            [cc, "-shared", "-fPIC", "-O2", str(src), "-ldl", "-o", str(tmp_so)],
+            check=True,
+            env=build_env,
+        )
+        tmp_so.replace(so_path)
+    finally:
+        src.unlink(missing_ok=True)
+
+    probe_src = shim_dir / f"nprocs_probe_linux_{digest}.{os.getpid()}.c"
+    probe_bin = shim_dir / f"nprocs_probe_linux_{digest}"
+    tmp_probe = shim_dir / f"nprocs_probe_linux_{digest}.{os.getpid()}.tmp"
+    probe_src.write_text(probe_code)
+    try:
+        subprocess.run(
+            [cc, "-O2", str(probe_src), "-o", str(tmp_probe)],
+            check=True,
+            env=build_env,
+        )
+        tmp_probe.replace(probe_bin)
+    finally:
+        probe_src.unlink(missing_ok=True)
+
+    full_preload = f"{prev_preload}:{so_path}" if prev_preload else str(so_path)
+    host_cores = os.cpu_count() or 0
+    sentinel = 17 if host_cores != 17 else 18
+    for check_val in (expected_nprocs, sentinel):
+        probe_env = {
+            **os.environ,
+            "GC_NPROCS": str(check_val),
+            "LD_PRELOAD": full_preload,
+        }
+        probe_res = subprocess.run(
+            [str(probe_bin)],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=probe_env,
+        )
+        toks = probe_res.stdout.strip().split()
+        obs_sc = int(toks[0]) if len(toks) == 3 else -1
+        obs_aff = int(toks[1]) if len(toks) == 3 else -1
+        page_sz = int(toks[2]) if len(toks) == 3 else -1
+        if obs_sc != check_val or obs_aff != check_val or page_sz <= 0:
+            raise RuntimeError(
+                f"Linux nprocs interposition verification failed: expected {check_val}, "
+                f"sysconf={obs_sc}, sched_getaffinity={obs_aff}, pagesize={page_sz}"
+            )
+    return so_path
+
+
 _HEAP_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*(K|KB|M|MB|G|GB)$", re.IGNORECASE)
 
 
@@ -989,6 +1130,15 @@ def run_live_gate(args: argparse.Namespace) -> int:
             )
             extra_env["DYLD_INSERT_LIBRARIES"] = (
                 f"{prev_dyld}:{shim}" if prev_dyld else str(shim)
+            )
+            interposed = True
+        elif args.interpose_sysconf and sys.platform.startswith("linux"):
+            prev_preload = os.environ.get("LD_PRELOAD", "").strip()
+            shim = ensure_linux_nprocs_shim(
+                REPO_ROOT / "target" / "Debug", helix_bin, args.nprocs, prev_preload
+            )
+            extra_env["LD_PRELOAD"] = (
+                f"{prev_preload}:{shim}" if prev_preload else str(shim)
             )
             interposed = True
 
@@ -1392,6 +1542,16 @@ def run_self_test() -> int:
         assert big_diag["causes"]["TTSP_POLL_STRAGGLER"] == 100
         assert len(big_diag["stw_diags"]) == MAX_STORED_DIAG_EVENTS
 
+        # 9. On Linux, verify LD_PRELOAD sysconf + sched_getaffinity shim live
+        if sys.platform.startswith("linux") and (
+            os.environ.get("CC")
+            or shutil.which("clang")
+            or shutil.which("gcc")
+            or shutil.which("cc")
+        ):
+            so_p = ensure_linux_nprocs_shim(tdir, None, 2, "")
+            assert so_p.exists() and so_p.stat().st_size > 0, so_p
+
     print("[check-helix-ttsp-gate] SELF-TEST PASS")
     return 0
 
@@ -1423,7 +1583,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--interpose-sysconf",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="On macOS, interpose sysconf(_SC_NPROCESSORS_ONLN) to match --nprocs",
+        help="Interpose OS CPU count (macOS sysconf / Linux sysconf + sched_getaffinity) to match --nprocs",
     )
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--warmup", type=int, default=5)
