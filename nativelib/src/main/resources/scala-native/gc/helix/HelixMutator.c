@@ -273,6 +273,18 @@ static size_t helixProbeCurrentThreadStackBytes(void) {
         }
         pthread_attr_destroy(&attr);
     }
+    const size_t maxReasonableStack = (size_t)64U << 20;
+    if (sz > maxReasonableStack) {
+        // Under `ulimit -s unlimited`, glibc `pthread_getattr_np` on the main
+        // thread reports the entire virtual address gap below `[stack]` (tens
+        // of TiB on 64-bit Linux). Clamp consistently with the musl path above.
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur == RLIM_INFINITY) {
+            sz = (size_t)8U << 20;
+        } else {
+            sz = maxReasonableStack;
+        }
+    }
     return sz;
 #elif defined(_WIN32)
     volatile char stackProbe = 0;

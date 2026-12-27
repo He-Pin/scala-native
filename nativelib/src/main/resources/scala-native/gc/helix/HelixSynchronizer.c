@@ -337,7 +337,7 @@ static void helixRecordPauseInfoLocked(const HelixStwRecord *rec)
     atomic_store_explicit(&helixPauseRingCount, nextSeq, memory_order_release);
     HelixTrace_RecordHeapCounters(committedBytes - freeBytes, freeBytes,
                                   committedBytes, pinnedRegions);
-    if (UNLIKELY(HelixTrace_IsPerfettoEnabled())) {
+    if (UNLIKELY(HelixTrace_IsRecording())) {
         uint64_t metaTotal = 0ULL;
         for (uint32_t c = (uint32_t)HELIX_BACKING_CAT_REGION_TABLE;
              c < (uint32_t)HELIX_BACKING_CAT_COUNT; c++) {
@@ -1847,6 +1847,11 @@ static inline uintptr_t helixMutatorThreadHandle(const MutatorThread *t) {
     }
 #ifdef _WIN32
     return (uintptr_t)t->threadHandle;
+#elif defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+    if (t->kernelThreadId > 0) {
+        return (uintptr_t)t->kernelThreadId;
+    }
+    return (uintptr_t)t->thread;
 #else
     return (uintptr_t)t->thread;
 #endif

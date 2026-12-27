@@ -7190,10 +7190,10 @@ void test_idle_periodic_monotonic_trace_and_shutdown(void) {
     }
 #endif
 
-    // 4. Linux ftrace `trace_marker` concurrent & STW HelixTrace probes.
+    // 4. Linux ftrace `trace_marker` concurrent, STW & counter HelixTrace
+    // probes.
     size_t traceEvents = 0U;
-#if defined(__linux__) && (UINTPTR_MAX == UINT64_MAX) &&                       \
-    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     {
         const char *tmpDir = getenv("TMPDIR");
         if (tmpDir == NULL || tmpDir[0] == '\0') {
@@ -7233,6 +7233,7 @@ void test_idle_periodic_monotonic_trace_and_shutdown(void) {
 
         size_t bCount = 0U;
         size_t eCount = 0U;
+        size_t cCount = 0U;
         for (size_t i = 0U; i < nRead; i++) {
             if (i == 0U || traceBuf[i - 1U] == '\n') {
                 if (traceBuf[i] == 'B' && i + 1U < nRead &&
@@ -7241,15 +7242,22 @@ void test_idle_periodic_monotonic_trace_and_shutdown(void) {
                 } else if (traceBuf[i] == 'E' && i + 1U < nRead &&
                            traceBuf[i + 1U] == '|') {
                     eCount++;
+                } else if (traceBuf[i] == 'C' && i + 1U < nRead &&
+                           traceBuf[i + 1U] == '|') {
+                    cCount++;
                 }
             }
         }
         assert(bCount == eCount && bCount >= 4U);
+        assert(cCount >= 9U);
         assert(strstr(traceBuf, "HelixSTW_TTSP") != NULL);
         assert(strstr(traceBuf, "HelixSTW_Work") != NULL);
         assert(strstr(traceBuf, "HelixConc_OldMark") != NULL);
         assert(strstr(traceBuf, "HelixConc_Assist") != NULL);
         assert(strstr(traceBuf, "HelixConc_WeakRef") != NULL);
+        assert(strstr(traceBuf, "|HelixHeap_UsedKiB|") != NULL);
+        assert(strstr(traceBuf, "|HelixHeap_CommittedKiB|") != NULL);
+        assert(strstr(traceBuf, "|HelixMem_MetaKiB|") != NULL);
         traceEvents = bCount;
     }
 #endif
@@ -8786,8 +8794,7 @@ test_trace_close_race_shutdown_flush_and_atomic_clear_cards(void) {
         (void)envRc;
         HelixTrace_Init();
     }
-#elif defined(__linux__) && (UINTPTR_MAX == UINT64_MAX) &&                     \
-    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+#elif defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     {
         const char *tmpDir = getenv("TMPDIR");
         if (tmpDir == NULL || tmpDir[0] == '\0') {
@@ -8829,8 +8836,9 @@ test_trace_close_race_shutdown_flush_and_atomic_clear_cards(void) {
         envRc = setenv("GC_HELIX_TRACE_STRAGGLER_US", "250", 1);
         assert(envRc == 0);
 
-        // Deterministic smoke check of phase-named STW + straggler output and
-        // `fork()` child auto-disable (quiesced so bg GC does not flood file).
+        // Deterministic smoke check of phase-named STW + straggler + counter
+        // output and `fork()` child auto-disable (quiesced so bg GC does not
+        // flood file).
         quiesceBgGcBegin();
         HelixTrace_Shutdown();
         HelixTrace_Init();
@@ -8843,6 +8851,11 @@ test_trace_close_race_shutdown_flush_and_atomic_clear_cards(void) {
                                  (uintptr_t)0x1234U, 2U, 4U);
         HelixTrace_StwStopped("young_stw", sid);
         HelixTrace_StwEnd(sid, "young_stw", 750000ULL, 120000ULL, 10U, 32U, 1U);
+        HelixTrace_RecordHeapCounters(4096U * 1024U, 2048U * 1024U,
+                                      6144U * 1024U, 1U);
+        HelixTrace_RecordNativeMemoryCounters(1024U * 1024U, 64U * 1024U,
+                                              128U * 1024U, 512U * 1024U,
+                                              256U * 1024U);
 
 #if !defined(HELIX_TEST_HAS_TSAN)
         fflush(stdout);
@@ -8880,10 +8893,14 @@ test_trace_close_race_shutdown_flush_and_atomic_clear_cards(void) {
         smokeBuf[nSmoke] = '\0';
         assert(strstr(smokeBuf, "HelixSTW_TTSP:young_stw") != NULL);
         assert(strstr(smokeBuf, "HelixSTW_Straggler:young_stw") != NULL);
+        assert(strstr(smokeBuf, "tid=0x1234 active=2/4 ktid=4660") != NULL);
         assert(strstr(smokeBuf, "HelixSTW_Work:young_stw") != NULL);
         assert(strstr(smokeBuf, "HelixSTW_End:young_stw") != NULL);
         assert(strstr(smokeBuf, "free_reg=10 comm_reg=32 pinned_reg=1") !=
                NULL);
+        assert(strstr(smokeBuf, "|HelixHeap_UsedKiB|4096\n") != NULL);
+        assert(strstr(smokeBuf, "|HelixMem_MetaKiB|1024\n") != NULL);
+        assert(strstr(smokeBuf, "|HelixMem_FreeCleanKiB|256\n") != NULL);
         free(smokeBuf);
         unlink(tracePath);
         (void)envRc;
@@ -9533,6 +9550,9 @@ void test_perfetto_trace_tlab_alloc_sampler_and_retention_forensics(void) {
     (void)unlink(allocPath);
     assert(an > 64U);
     assert(strstr(abuf, "# Helix GC Allocation Profile") != NULL);
+#if defined(__linux__)
+    assert(strstr(abuf, "# Image: base=0x") != NULL);
+#endif
     assert(strstr(abuf, "# Top Allocation Sites:") != NULL);
     assert(strstr(abuf, "totalSamples=") != NULL);
     assert(strstr(abuf, "totalSamples=0,") == NULL);
@@ -9553,6 +9573,9 @@ void test_perfetto_trace_tlab_alloc_sampler_and_retention_forensics(void) {
     assert(pn > 64U);
     assert(strstr(pbuf, "\"displayTimeUnit\":\"ms\"") != NULL);
     assert(strstr(pbuf, "\"traceEvents\":[") != NULL);
+#if defined(__linux__)
+    assert(strstr(pbuf, "\"name\":\"thread_name\"") != NULL);
+#endif
     assert(strstr(pbuf, "\"HelixSTW_TTSP\"") != NULL);
     assert(strstr(pbuf, "\"HelixSTW_Work\"") != NULL);
     assert(strstr(pbuf, "\"HelixHeap\"") != NULL);

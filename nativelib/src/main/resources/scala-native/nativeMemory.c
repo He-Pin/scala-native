@@ -6,7 +6,7 @@
 #include <stdatomic.h>
 #include <stddef.h>
 
-#if defined(__linux__) && defined(__GLIBC__)
+#if defined(__linux__)
 #include <dlfcn.h>
 #include <stdint.h>
 #endif
@@ -35,7 +35,7 @@ void scalanative_zone_stats(int64_t *stats) {
         stats[i] = atomic_load_explicit(&zoneStats[i], memory_order_relaxed);
 }
 
-#if defined(__linux__) && defined(__GLIBC__)
+#if defined(__linux__)
 typedef int (*sn_mallctl_fn)(const char *, void *, size_t *, void *, size_t);
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -73,7 +73,7 @@ static sn_mallctl_fn resolveJemallocMallctl(void) {
 #endif
 
 bool scalanative_native_heap_usage(int64_t *used, int64_t *committed) {
-#if defined(__linux__) && defined(__GLIBC__)
+#if defined(__linux__)
     sn_mallctl_fn jemalloc_mallctl = resolveJemallocMallctl();
     if (jemalloc_mallctl != NULL) {
         uint64_t epoch = 1;

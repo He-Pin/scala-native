@@ -715,8 +715,15 @@ class ParsedTelemetry:
     native_memory_records: List[NativeMemoryRecord] = field(default_factory=list)
 
 
-def parse_perfetto_json(path: Path) -> List[NativeMemoryRecord]:
-    """Parse periodic `HelixNativeMemory` counter events from Perfetto JSON."""
+def parse_perfetto_trace(
+    path: Path,
+) -> Tuple[
+    List[StragglerRecord],
+    List[StwSummaryRecord],
+    List[ConcSpanRecord],
+    List[NativeMemoryRecord],
+]:
+    """Parse STW, straggler, concurrent-phase, and native-memory events from Perfetto JSON."""
     data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     if isinstance(data, dict):
         raw_events = data.get("traceEvents", [])
@@ -734,31 +741,111 @@ def parse_perfetto_json(path: Path) -> List[NativeMemoryRecord]:
         except (ValueError, TypeError):
             return 0
 
-    out: List[NativeMemoryRecord] = []
+    def parse_ts_ns(val: object) -> Optional[int]:
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return max(int(round(float(val) * 1000.0)), 0)
+        return None
+
+    stragglers: List[StragglerRecord] = []
+    summaries: List[StwSummaryRecord] = []
+    conc_spans: List[ConcSpanRecord] = []
+    native_mem: List[NativeMemoryRecord] = []
+
     for ev in events:
         if not isinstance(ev, dict):
             continue
-        if ev.get("ph") != "C" or ev.get("name") != "HelixNativeMemory":
+        ph = ev.get("ph")
+        name = ev.get("name")
+        if not isinstance(name, str):
             continue
+        ts_ns = parse_ts_ns(ev.get("ts"))
         args = ev.get("args")
-        if not isinstance(args, dict):
-            continue
-        ts_raw = ev.get("ts")
-        if isinstance(ts_raw, (int, float)) and not isinstance(ts_raw, bool):
-            ts_ns: Optional[int] = int(round(float(ts_raw) * 1000.0))
-        else:
-            ts_ns = None
-        out.append(
-            NativeMemoryRecord(
-                timestamp_ns=ts_ns,
-                meta_bytes=parse_nonneg_int(args.get("metaBytes", 0)),
-                runtime_buffers_bytes=parse_nonneg_int(args.get("runtimeBuffersBytes", 0)),
-                diagnostics_bytes=parse_nonneg_int(args.get("diagnosticsBytes", 0)),
-                heap_free_muzzy_bytes=parse_nonneg_int(args.get("heapFreeMuzzyBytes", 0)),
-                heap_free_clean_bytes=parse_nonneg_int(args.get("heapFreeCleanBytes", 0)),
+        args_dict = args if isinstance(args, dict) else {}
+
+        if ph == "C" and name == "HelixNativeMemory":
+            if not isinstance(args, dict):
+                continue
+            native_mem.append(
+                NativeMemoryRecord(
+                    timestamp_ns=ts_ns,
+                    meta_bytes=parse_nonneg_int(args_dict.get("metaBytes", 0)),
+                    runtime_buffers_bytes=parse_nonneg_int(
+                        args_dict.get("runtimeBuffersBytes", 0)
+                    ),
+                    diagnostics_bytes=parse_nonneg_int(
+                        args_dict.get("diagnosticsBytes", 0)
+                    ),
+                    heap_free_muzzy_bytes=parse_nonneg_int(
+                        args_dict.get("heapFreeMuzzyBytes", 0)
+                    ),
+                    heap_free_clean_bytes=parse_nonneg_int(
+                        args_dict.get("heapFreeCleanBytes", 0)
+                    ),
+                    source="perfetto",
+                )
             )
-        )
-    return out
+        elif ph == "i" and name == "HelixSTW_Straggler":
+            phase = str(args_dict.get("phase") or "stw")
+            tid_raw = args_dict.get("stragglerTid")
+            if isinstance(tid_raw, str) and tid_raw:
+                tid_hex = tid_raw
+            else:
+                ktid = parse_nonneg_int(args_dict.get("stragglerKernelTid", 0))
+                tid_hex = f"0x{ktid:x}"
+            stragglers.append(
+                StragglerRecord(
+                    timestamp_ns=ts_ns,
+                    phase=phase,
+                    ttsp_ns=parse_nonneg_int(args_dict.get("ttspUs", 0)) * 1000,
+                    max_target_ns=parse_nonneg_int(
+                        args_dict.get("maxTargetUs", 0)
+                    )
+                    * 1000,
+                    tid_hex=tid_hex,
+                    first_active=parse_nonneg_int(args_dict.get("active", 0)),
+                    mutator_count=parse_nonneg_int(args_dict.get("mutators", 0)),
+                    source="perfetto",
+                )
+            )
+        elif ph == "X" and name == "HelixSTW_Work":
+            dur_ns = parse_ts_ns(ev.get("dur")) or 0
+            end_ts = (ts_ns + dur_ns) if ts_ns is not None else None
+            phase = str(args_dict.get("phase") or "stw")
+            summaries.append(
+                StwSummaryRecord(
+                    timestamp_ns=end_ts,
+                    phase=phase,
+                    ttsp_ns=parse_nonneg_int(args_dict.get("ttspUs", 0)) * 1000,
+                    work_ns=dur_ns,
+                    free_regions=parse_nonneg_int(
+                        args_dict.get("freeRegions", 0)
+                    ),
+                    committed_regions=parse_nonneg_int(
+                        args_dict.get("committedRegions", 0)
+                    ),
+                    pinned_regions=parse_nonneg_int(
+                        args_dict.get("pinnedRegions", 0)
+                    ),
+                    source="perfetto",
+                )
+            )
+        elif ph == "X" and name.startswith("HelixConc_"):
+            dur_ns = parse_ts_ns(ev.get("dur")) or 0
+            conc_spans.append(
+                ConcSpanRecord(
+                    timestamp_ns=ts_ns,
+                    duration_ns=dur_ns,
+                    name=name,
+                    source="perfetto",
+                )
+            )
+
+    return stragglers, summaries, conc_spans, native_mem
+
+
+def parse_perfetto_json(path: Path) -> List[NativeMemoryRecord]:
+    """Parse periodic `HelixNativeMemory` counter events from Perfetto JSON."""
+    return parse_perfetto_trace(path)[3]
 
 
 def parse_stats_csv(path: Path) -> List[CsvRecord]:
@@ -839,11 +926,14 @@ def parse_diag_log(path: Path) -> List[DiagStwRecord]:
 
 _FTRACE_STRAG_RE = re.compile(
     r"I\|\d+\|HelixSTW_Straggler:(\S+)\s+ttsp_us=(\d+)\s+max_target_us=(\d+)\s+"
-    r"tid=(0x[0-9a-fA-F]+)\s+active=(\d+)/(\d+)"
+    r"tid=(0x[0-9a-fA-F]+)\s+active=(\d+)/(\d+)(?:\s+ktid=(\d+))?"
 )
 _FTRACE_END_RE = re.compile(
     r"(?:I\|\d+\|HelixSTW_End:(\S+)|E\|\d+\|phase=(\S+))\s+"
     r"ttsp_us=(\d+)\s+work_us=(\d+)\s+free_reg=(\d+)\s+comm_reg=(\d+)\s+pinned_reg=(\d+)"
+)
+_FTRACE_COUNTER_RE = re.compile(
+    r"C\|\d+\|(Helix(?:Heap|Mem)_[A-Za-z0-9_]+)\|(\d+)"
 )
 _FTRACE_ANY_B_RE = re.compile(r"B\|\d+\|([^\s|]+)")
 _FTRACE_END_SLICE_RE = re.compile(r"(?:^|:\s+tracing_mark_write:\s+)E\|\d+")
@@ -917,6 +1007,51 @@ def parse_ftrace_log(path: Path) -> Tuple[List[StragglerRecord], List[StwSummary
                         dur = (ts_ns - start_ts) if (ts_ns is not None and start_ts is not None and ts_ns >= start_ts) else 0
                         conc_spans.append(ConcSpanRecord(timestamp_ns=start_ts, duration_ns=dur, name=cname, source="ftrace"))
     return stragglers, summaries, conc_spans
+
+
+def parse_ftrace_native_memory(path: Path) -> List[NativeMemoryRecord]:
+    """Parse Linux ftrace `C|<pid>|HelixMem_*KiB|<val>` counter groups."""
+    out: List[NativeMemoryRecord] = []
+    cur: Dict[str, int] = {}
+    cur_ts: Optional[int] = None
+
+    def flush() -> None:
+        nonlocal cur, cur_ts
+        if not cur:
+            return
+        out.append(
+            NativeMemoryRecord(
+                timestamp_ns=cur_ts,
+                meta_bytes=cur.get("HelixMem_MetaKiB", 0) * 1024,
+                runtime_buffers_bytes=cur.get("HelixMem_RuntimeBufKiB", 0) * 1024,
+                diagnostics_bytes=cur.get("HelixMem_DiagBufKiB", 0) * 1024,
+                heap_free_muzzy_bytes=cur.get("HelixMem_FreeMuzzyKiB", 0) * 1024,
+                heap_free_clean_bytes=cur.get("HelixMem_FreeCleanKiB", 0) * 1024,
+                source="ftrace",
+            )
+        )
+        cur = {}
+        cur_ts = None
+
+    with path.open("r", encoding="utf-8", errors="replace") as fp:
+        for line in fp:
+            cm = _FTRACE_COUNTER_RE.search(line)
+            if not cm:
+                continue
+            cname, val_s = cm.group(1), cm.group(2)
+            if not cname.startswith("HelixMem_"):
+                continue
+            tm = _FTRACE_TS_RE.search(line)
+            ts_ns = int(round(float(tm.group(1)) * 1_000_000_000.0)) if tm else None
+            if cname in cur:
+                flush()
+            if cur_ts is None:
+                cur_ts = ts_ns
+            cur[cname] = int(val_s)
+            if cname == "HelixMem_FreeCleanKiB":
+                flush()
+    flush()
+    return out
 
 
 _SP_STRAG_RE = re.compile(
@@ -1357,9 +1492,16 @@ def write_jfr(
         event_blobs.extend(wrap_event_record(EVT_HELIX_STRAGGLER, bytes(p)))
         counts["helix.StwStraggler"] += 1
 
-    # 4. Emit HelixSTW_End / Work summary events (+ optional jdk.GCHeapSummary)
+    # 4. Emit HelixSTW_End / Work summary events (+ optional jdk.GCHeapSummary;
+    #    when no `--stats-csv` was supplied, also synthesize standard
+    #    `jdk.GarbageCollection` / `jdk.SafepointBegin` / `jdk.GCPhasePause`
+    #    events so standalone `--perfetto` or `--ftrace` captures produce a full
+    #    JFR GC timeline).
+    synthesize_gc_from_summaries = len(telemetry.csv_records) == 0
     for idx, u in enumerate(telemetry.stw_summaries):
-        dur = max(u.ttsp_ns + u.work_ns, 0)
+        ttsp_clamped = max(u.ttsp_ns, 0)
+        work_clamped = max(u.work_ns, 0)
+        dur = max(ttsp_clamped + work_clamped, 0)
         end_ts = u_ts_map.get(idx)
         if end_ts is not None:
             # `HelixSTW_End` timestamp is pause-end; anchor interval at start
@@ -1372,12 +1514,39 @@ def write_jfr(
             end_ts = start_ts + dur
         synth_tick = max(synth_tick, end_ts)
         max_end_tick = max(max_end_tick, start_ts + dur)
+
+        summary_gc_id: Optional[int] = None
+        if synthesize_gc_from_summaries:
+            summary_gc_id = emit_gc_cycle(start_ts, dur, u.phase)
+            coord_tid = cp.intern_thread("Helix GC Coordinator", os_tid=1)
+            safepoint_id += 1
+            eff_ttsp = min(ttsp_clamped, dur)
+            eff_work = max(dur - eff_ttsp, 0)
+            p_sp = bytearray()
+            p_sp.extend(encode_uvarint(start_ts))
+            p_sp.extend(encode_uvarint(eff_ttsp))
+            p_sp.extend(encode_uvarint(coord_tid))
+            p_sp.extend(encode_uvarint(safepoint_id))
+            p_sp.extend(encode_u32_varint(0))
+            p_sp.extend(encode_u32_varint(0))
+            event_blobs.extend(wrap_event_record(EVT_SAFEPOINT_BEGIN, bytes(p_sp)))
+            counts["jdk.SafepointBegin"] += 1
+
+            p_pw = bytearray()
+            p_pw.extend(encode_uvarint(start_ts + eff_ttsp))
+            p_pw.extend(encode_uvarint(eff_work))
+            p_pw.extend(encode_uvarint(coord_tid))
+            p_pw.extend(encode_u32_varint(summary_gc_id))
+            p_pw.extend(encode_string_utf8(u.phase))
+            event_blobs.extend(wrap_event_record(EVT_GC_PHASE_PAUSE, bytes(p_pw)))
+            counts["jdk.GCPhasePause"] += 1
+
         p = bytearray()
         p.extend(encode_uvarint(start_ts))
         p.extend(encode_uvarint(dur))
         p.extend(encode_string_utf8(u.phase))
-        p.extend(encode_uvarint(max(u.ttsp_ns, 0)))
-        p.extend(encode_uvarint(max(u.work_ns, 0)))
+        p.extend(encode_uvarint(ttsp_clamped))
+        p.extend(encode_uvarint(work_clamped))
         p.extend(encode_u32_varint(u.free_regions))
         p.extend(encode_u32_varint(u.committed_regions))
         p.extend(encode_u32_varint(u.pinned_regions))
@@ -1385,7 +1554,11 @@ def write_jfr(
         counts["helix.StwSummary"] += 1
 
         if region_size_bytes > 0 and u.committed_regions > 0:
-            owner_gc_id = last_gc_id if last_gc_id > 0 else emit_gc_cycle(start_ts, dur, u.phase)
+            owner_gc_id = (
+                summary_gc_id
+                if summary_gc_id is not None
+                else (last_gc_id if last_gc_id > 0 else emit_gc_cycle(start_ts, dur, u.phase))
+            )
             when_id = cp.intern(TYPE_GC_WHEN, "After GC")
             used_reg = max(u.committed_regions - u.free_regions, 0)
             event_blobs.extend(
@@ -1510,16 +1683,22 @@ def run_self_test() -> int:
             encoding="utf-8",
         )
         ftrace_p = d / "ftrace.log"
-        # Include overlapping multi-TID kernel ftrace lines to verify per-TID stack isolation.
+        # Include overlapping multi-TID kernel ftrace lines, Linux kernel
+        # `ktid=` suffix, and `C|` native-memory counters.
         ftrace_p.write_text(
             "  gc-bg-2001  [001] ..... 100.000000: tracing_mark_write: B|1234|HelixConc_OldMark\n"
             "  worker-2002 [002] ..... 100.001000: tracing_mark_write: B|1234|HelixConc_Assist\n"
             "  gc-bg-2001  [001] ..... 100.001200: tracing_mark_write: B|1234|HelixSTW_TTSP:old_group_stw\n"
-            "  gc-bg-2001  [001] ..... 100.001850: tracing_mark_write: I|1234|HelixSTW_Straggler:old_group_stw ttsp_us=650 max_target_us=590 tid=0x16b7eb000 active=2/4\n"
+            "  gc-bg-2001  [001] ..... 100.001850: tracing_mark_write: I|1234|HelixSTW_Straggler:old_group_stw ttsp_us=650 max_target_us=590 tid=0x16b7eb000 active=2/4 ktid=2002\n"
             "  gc-bg-2001  [001] ..... 100.001850: tracing_mark_write: E|1234\n"
             "  gc-bg-2001  [001] ..... 100.001850: tracing_mark_write: B|1234|HelixSTW_Work:old_group_stw\n"
             "  gc-bg-2001  [001] ..... 100.001990: tracing_mark_write: I|1234|HelixSTW_End:old_group_stw ttsp_us=650 work_us=140 free_reg=12 comm_reg=64 pinned_reg=2\n"
             "  gc-bg-2001  [001] ..... 100.001990: tracing_mark_write: E|1234\n"
+            "  gc-bg-2001  [001] ..... 100.001991: tracing_mark_write: C|1234|HelixMem_MetaKiB|2048\n"
+            "  gc-bg-2001  [001] ..... 100.001992: tracing_mark_write: C|1234|HelixMem_RuntimeBufKiB|64\n"
+            "  gc-bg-2001  [001] ..... 100.001993: tracing_mark_write: C|1234|HelixMem_DiagBufKiB|384\n"
+            "  gc-bg-2001  [001] ..... 100.001994: tracing_mark_write: C|1234|HelixMem_FreeMuzzyKiB|512\n"
+            "  gc-bg-2001  [001] ..... 100.001995: tracing_mark_write: C|1234|HelixMem_FreeCleanKiB|1024\n"
             "  gc-bg-2001  [001] ..... 100.002000: tracing_mark_write: E|1234\n"
             "  worker-2002 [002] ..... 100.005000: tracing_mark_write: E|1234\n",
             encoding="utf-8",
@@ -1555,6 +1734,13 @@ def run_self_test() -> int:
         tel.csv_records.extend(parse_stats_csv(csv_p))
         tel.diag_records.extend(parse_diag_log(diag_p))
         ft_s, ft_u, ft_c = parse_ftrace_log(ftrace_p)
+        ft_nm = parse_ftrace_native_memory(ftrace_p)
+        check(
+            len(ft_nm) == 1
+            and ft_nm[0].meta_bytes == 2048 * 1024
+            and ft_nm[0].heap_free_clean_bytes == 1024 * 1024,
+            f"ftrace C| native memory mismatch: {ft_nm}",
+        )
         check(
             [(c.name, c.duration_ns) for c in ft_c]
             == [("HelixConc_OldMark", 2_000_000), ("HelixConc_Assist", 4_000_000)],
@@ -1575,6 +1761,56 @@ def run_self_test() -> int:
                     "displayTimeUnit": "ms",
                     "traceEvents": [
                         {
+                            "name": "thread_name",
+                            "ph": "M",
+                            "pid": 1234,
+                            "tid": 4660,
+                            "args": {"name": "helix-gc-bg"},
+                        },
+                        {
+                            "name": "HelixSTW_Straggler",
+                            "cat": "gc,stw",
+                            "ph": "i",
+                            "s": "t",
+                            "ts": 1000.25,
+                            "pid": 1234,
+                            "tid": 4660,
+                            "args": {
+                                "phase": "young_stw",
+                                "ttspUs": 610,
+                                "maxTargetUs": 580,
+                                "stragglerTid": "0x1234",
+                                "stragglerKernelTid": 4660,
+                                "active": 1,
+                                "mutators": 4,
+                            },
+                        },
+                        {
+                            "name": "HelixSTW_Work",
+                            "cat": "gc,stw",
+                            "ph": "X",
+                            "ts": 1000.61,
+                            "dur": 120.5,
+                            "pid": 1234,
+                            "tid": 4660,
+                            "args": {
+                                "phase": "young_stw",
+                                "ttspUs": 610,
+                                "freeRegions": 40,
+                                "committedRegions": 64,
+                                "pinnedRegions": 1,
+                            },
+                        },
+                        {
+                            "name": "HelixConc_OldMark",
+                            "cat": "gc,conc",
+                            "ph": "X",
+                            "ts": 1150.0,
+                            "dur": 850.0,
+                            "pid": 1234,
+                            "tid": 4661,
+                        },
+                        {
                             "name": "HelixNativeMemory",
                             "cat": "gc,memory",
                             "ph": "C",
@@ -1588,7 +1824,7 @@ def run_self_test() -> int:
                                 "heapFreeMuzzyBytes": 524288,
                                 "heapFreeCleanBytes": 1048576,
                             },
-                        }
+                        },
                     ],
                 }
             ),
@@ -1607,6 +1843,37 @@ def run_self_test() -> int:
         check(counts["helix.StwStraggler"] == 2, f"counts={counts}")
         check(counts["helix.StwSummary"] == 1, f"counts={counts}")
         check(counts["helix.NativeMemorySummary"] == 1, f"counts={counts}")
+
+        # Standalone Perfetto JSON -> full JFR timeline (no CSV / ftrace).
+        p_s, p_u, p_c, p_nm = parse_perfetto_trace(perf_p)
+        check(
+            len(p_s) == 1 and p_s[0].tid_hex == "0x1234"
+            and len(p_u) == 1 and p_u[0].phase == "young_stw"
+            and len(p_c) == 1 and p_c[0].name == "HelixConc_OldMark"
+            and len(p_nm) == 1,
+            f"parse_perfetto_trace mismatch: {(p_s, p_u, p_c, p_nm)}",
+        )
+        tel_perf_only = ParsedTelemetry(
+            stragglers=p_s,
+            stw_summaries=p_u,
+            conc_spans=p_c,
+            native_memory_records=p_nm,
+        )
+        perf_only_jfr = d / "helix_perfetto_only.jfr"
+        p_counts = write_jfr(
+            tel_perf_only,
+            perf_only_jfr,
+            region_size_bytes=262144,
+            epoch_start_ns=1_700_000_000_000_000_000,
+        )
+        check(p_counts["jdk.GarbageCollection"] == 1, f"p_counts={p_counts}")
+        check(p_counts["jdk.SafepointBegin"] == 1, f"p_counts={p_counts}")
+        check(p_counts["jdk.GCPhasePause"] == 1, f"p_counts={p_counts}")
+        check(p_counts["jdk.GCPhaseConcurrent"] == 1, f"p_counts={p_counts}")
+        check(p_counts["jdk.GCHeapSummary"] == 1, f"p_counts={p_counts}")
+        check(p_counts["helix.StwStraggler"] == 1, f"p_counts={p_counts}")
+        check(p_counts["helix.StwSummary"] == 1, f"p_counts={p_counts}")
+        check(p_counts["helix.NativeMemorySummary"] == 1, f"p_counts={p_counts}")
 
         raw = out_jfr.read_bytes()
         check(raw[:4] == JFR_MAGIC, "bad JFR magic")
@@ -1646,15 +1913,16 @@ def run_self_test() -> int:
 
         jfr_bin = shutil.which("jfr")
         if jfr_bin:
-            res_sum = subprocess.run(
-                [jfr_bin, "summary", str(out_jfr)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if res_sum.returncode != 0:
-                print(f"FAIL: `jfr summary` failed:\n{res_sum.stdout}\n{res_sum.stderr}", file=sys.stderr)
-                return 1
+            for check_jfr in (out_jfr, perf_only_jfr):
+                res_sum = subprocess.run(
+                    [jfr_bin, "summary", str(check_jfr)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if res_sum.returncode != 0:
+                    print(f"FAIL: `jfr summary` failed on {check_jfr.name}:\n{res_sum.stdout}\n{res_sum.stderr}", file=sys.stderr)
+                    return 1
             res_pr = subprocess.run(
                 [jfr_bin, "print", str(out_jfr)],
                 capture_output=True,
@@ -1683,9 +1951,31 @@ def run_self_test() -> int:
                 if expected not in res_pr.stdout:
                     print(f"FAIL: missing `{expected}` in `jfr print` output:\n{res_pr.stdout}", file=sys.stderr)
                     return 1
-            print(f"[export-helix-jfr SELF-TEST PASS] validated with `{jfr_bin}` (events={sum(counts.values())})")
+            res_pr_p = subprocess.run(
+                [jfr_bin, "print", str(perf_only_jfr)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res_pr_p.returncode != 0:
+                print(f"FAIL: `jfr print` failed on perfetto-only:\n{res_pr_p.stdout}\n{res_pr_p.stderr}", file=sys.stderr)
+                return 1
+            for expected in (
+                "jdk.GarbageCollection",
+                "jdk.SafepointBegin",
+                "jdk.GCPhasePause",
+                "jdk.GCPhaseConcurrent",
+                "HelixConc_OldMark",
+                "helix.StwStraggler",
+                "0x1234",
+                "helix.NativeMemorySummary",
+            ):
+                if expected not in res_pr_p.stdout:
+                    print(f"FAIL: missing `{expected}` in perfetto-only `jfr print`:\n{res_pr_p.stdout}", file=sys.stderr)
+                    return 1
+            print(f"[export-helix-jfr SELF-TEST PASS] validated with `{jfr_bin}` (events={sum(counts.values())}, perfetto_only={sum(p_counts.values())})")
         else:
-            print(f"[export-helix-jfr SELF-TEST PASS] binary wire check OK (`jfr` CLI not on PATH; events={sum(counts.values())})")
+            print(f"[export-helix-jfr SELF-TEST PASS] binary wire check OK (`jfr` CLI not on PATH; events={sum(counts.values())}, perfetto_only={sum(p_counts.values())})")
     return 0
 
 
@@ -1740,12 +2030,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             tel.stragglers.extend(s)
             tel.stw_summaries.extend(u)
             tel.conc_spans.extend(c)
+            if not args.perfetto:
+                tel.native_memory_records.extend(parse_ftrace_native_memory(args.ftrace))
         if args.signpost_xml:
             s, u = parse_signpost_xml(args.signpost_xml)
             tel.stragglers.extend(s)
             tel.stw_summaries.extend(u)
         if args.perfetto:
-            tel.native_memory_records.extend(parse_perfetto_json(args.perfetto))
+            p_s, p_u, p_c, p_nm = parse_perfetto_trace(args.perfetto)
+            tel.native_memory_records.extend(p_nm)
+            if not args.ftrace and not args.signpost_xml:
+                tel.stragglers.extend(p_s)
+                tel.stw_summaries.extend(p_u)
+                tel.conc_spans.extend(p_c)
         counts = write_jfr(
             tel,
             args.out,
