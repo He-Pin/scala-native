@@ -180,7 +180,17 @@ private[runtime] object StackTrace {
 
     def withNameFromDWARF() = {
       // SymbolFormatter accepts both ordinary and decorated linkage names.
-      parseStackTraceElement(position.linkageName.at(0), position)
+      // Transiently pin the byte array across SymbolFormatter so moving GCs
+      // cannot relocate it while passing an interior raw CString pointer.
+      val rawArr = Intrinsics.castObjectToRawPtr(position.linkageName)
+      val pinned = GC.pinScoped(rawArr)
+      try {
+        val pinnedBytes =
+          Intrinsics.castRawPtrToObject(pinned).asInstanceOf[scala.Array[Byte]]
+        parseStackTraceElement(pinnedBytes.at(0), position)
+      } finally {
+        GC.unpinScoped(pinned)
+      }
     }
 
     def withNameFromUnwind() = {
