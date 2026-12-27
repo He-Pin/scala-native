@@ -146,6 +146,68 @@ object GC {
   @name("scalanative_GC_dump_heap_hprof")
   def dumpHeapHprof(path: CString, flags: CInt): CBool = extern
 
+  /** Enables or disables the collector's in-memory Perfetto / Chrome Trace
+   *  Event JSON ring buffer (supported by Helix GC on 64-bit POSIX MMU
+   *  platforms; returns `false` on other collectors or NO_MMU builds).
+   */
+  @name("scalanative_GC_set_perfetto_trace_enabled")
+  def setPerfettoTraceEnabled(enabled: CBool): CBool = extern
+
+  /** Returns `true` when the collector's in-memory Perfetto Trace Event JSON
+   *  ring buffer is currently recording events.
+   */
+  @name("scalanative_GC_is_perfetto_trace_enabled")
+  def isPerfettoTraceEnabled(): CBool = extern
+
+  /** Writes the buffered Perfetto / Chrome Trace Event JSON timeline to `path`
+   *  (openable directly in `ui.perfetto.dev` or `chrome://tracing`).
+   */
+  @blocking
+  @name("scalanative_GC_dump_perfetto_trace")
+  def dumpPerfettoTrace(path: CString): CBool = extern
+
+  /** Configures TLAB-boundary geometric allocation sampling (`meanBytes == 0`
+   *  disables sampling; returns `false` on unsupported collectors or NO_MMU).
+   */
+  @name("scalanative_GC_set_alloc_sample_rate")
+  def setAllocSampleRate(meanBytes: CSize): CBool = extern
+
+  /** Active mean byte interval for TLAB-boundary allocation sampling (`0` when
+   *  disabled or unsupported).
+   */
+  @name("scalanative_GC_get_alloc_sample_rate")
+  def getAllocSampleRate(): CSize = extern
+
+  /** Writes the aggregated allocation profile (summary header comments plus
+   *  Speedscope / `flamegraph.pl` collapsed stacks) to `path`.
+   */
+  @blocking
+  @name("scalanative_GC_dump_alloc_profile")
+  def dumpAllocProfile(path: CString): CBool = extern
+
+  /** Inspects why `[targetAddr, targetAddr + targetSize)` remains retained or
+   *  pinned, writing a NUL-terminated report into `outBuf` and returning the
+   *  number of retaining root/pin/heap-reference hits found.
+   */
+  @name("scalanative_GC_explain_retention")
+  def explainRetention(
+      targetAddr: RawPtr,
+      targetSize: CSize,
+      outBuf: CString,
+      outBufSize: CSize
+  ): CSize = extern
+
+  /** Inspects why heap region `regionId` remains retained or pinned, writing a
+   *  NUL-terminated report into `outBuf` and returning the number of retaining
+   *  root/pin/heap-reference hits found.
+   */
+  @name("scalanative_GC_explain_region_retention")
+  def explainRegionRetention(
+      regionId: CInt,
+      outBuf: CString,
+      outBufSize: CSize
+  ): CSize = extern
+
   /** Handle of the calling thread for [[getThreadAllocatedBytes]]. */
   @name("scalanative_GC_get_current_thread_handle")
   def getCurrentThreadHandle(): RawPtr = extern

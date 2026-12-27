@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-Helix GC Static Gate 7: Compile-Time LLVM IR Transitive Call-Graph Gate.
+Helix GC Static Gate 7: Compile-Time LLVM IR Transitive Call-Graph & Sanitizer Gate.
 
 Emits LLVM IR (`clang -emit-llvm -S -O1`) for every `gc/helix/*.c` TU in
-multithreaded mode, builds the full cross-TU direct/indirect call graph plus
+multithreaded mode (plus `-fsanitize=address` IR for conservative scanner TUs),
+builds the full cross-TU direct/indirect call graph plus
 `__attribute__((annotate("helix_calls_checked")))` cold-path annotations, and
 enforces strictly isolated per-category safety contracts:
 
@@ -18,8 +19,14 @@ enforces strictly isolated per-category safety contracts:
      STW world-stop coordinator (`HelixSynchronizer_Acquire` / `Release`)
      must never reach `scalanative_GC_yield`, heap allocations, `malloc`, or
      recursive GC cycles (outside audited `HELIX_CALLS_CHECKED` timeout logs).
+  4. NOSANITIZE_SCANNER_ROOTS:
+     Conservative stack/root/frame scanners compiled under `-fsanitize=address`
+     (both 64-bit and compressed-reference modes) must NOT carry
+     `sanitize_address` and must emit ZERO `@__asan_*`, `@__tsan_*`,
+     `@__msan_*`, `@llvm.memcpy*`, `@llvm.memmove*`, `@memcpy`, or `@memmove`
+     calls (preventing intercepted `__asan_memcpy` aborts on stack redzones).
 
-Includes built-in Gate A negative self-tests verifying all 4 defect classes fail
+Includes built-in Gate A negative self-tests verifying all defect classes fail
 deterministically before auditing production IR (Gate B).
 """
 
@@ -155,9 +162,34 @@ STW_COORDINATOR_FORBIDDEN_CALLEES = {
     "HelixCollector_CollectFullSTW",
 }
 
+# Category 4: NO_SANITIZE conservative stack/root/frame scanners audited under
+# `-fsanitize=address` (must have no `sanitize_address` attribute and zero
+# intercepted memory/sanitizer calls in their IR body).
+NOSANITIZE_SCANNER_TUS = [
+    "HelixRoots.c",
+    "HelixStwRoots.c",
+    "HelixVerify.c",
+    "HelixSynchronizer.c",
+    "HelixAllocProfile.c",
+]
+
+NOSANITIZE_SCANNER_ROOTS = [
+    "HelixRoots_ScanConservativeRange",
+    "HelixRoots_ScanCustomRootRange",
+    "HelixRoots_ScanThreadStack",
+    "HelixRoots_ScanThreadStackWithChunking",
+    "helix_scanSpecialConservativeRange",
+    "HelixVerify_HashCurrentStack",
+    "explainScanConservativeRange",
+    "HelixSynchronizer_WalkCrashFrames",
+    "HelixAllocProfile_CaptureStack",
+]
+
 DEFINE_RE = re.compile(
     r'^\s*define\b.*?@(?:"([^"]+)"|([A-Za-z0-9_.$\\-]+))\s*\('
 )
+ATTR_GROUP_DEF_RE = re.compile(r"^\s*attributes\s+#(\d+)\s*=\s*\{([^}]*)\}")
+ATTR_GROUP_REF_RE = re.compile(r"#(\d+)\b")
 CALL_LINE_RE = re.compile(r"\b(?:musttail\s+|tail\s+|notail\s+)?(?:call|invoke)\b")
 INLINE_ASM_RE = re.compile(r"\basm\b")
 DIRECT_CALLEE_RE = re.compile(
@@ -210,22 +242,43 @@ def is_benign_llvm_intrinsic(name: str) -> bool:
     return any(name.startswith(p) for p in LLVM_INTRINSIC_BENIGN_PREFIXES)
 
 
+def is_forbidden_nosanitize_callee(name: str) -> bool:
+    return (
+        name.startswith("__asan_")
+        or name.startswith("__tsan_")
+        or name.startswith("__msan_")
+        or name.startswith("llvm.memcpy")
+        or name.startswith("llvm.memmove")
+        or name in ("memcpy", "memmove", "__memcpy_chk", "__memmove_chk")
+    )
+
+
 class CallGraph:
     def __init__(self) -> None:
         self.defined: Set[str] = set()
         self.callees: Dict[str, Set[str]] = {}
+        self.raw_callees: Dict[str, Set[str]] = {}
         self.indirect_callers: Set[str] = set()
         self.checked_funcs: Set[str] = set()
+        self.sanitize_address_funcs: Set[str] = set()
 
     def parse_ir_text(self, ir_text: str) -> None:
         checked_str_globals: Set[str] = set()
-        for line in ir_text.splitlines():
+        asan_attr_groups: Set[str] = set()
+        lines = ir_text.splitlines()
+        for line in lines:
             m_str = STR_GLOBAL_RE.match(line)
             if m_str:
                 gname = m_str.group(1) or m_str.group(2)
                 content = m_str.group(3)
                 if content.startswith("helix_calls_checked"):
                     checked_str_globals.add(gname)
+                continue
+            m_ag = ATTR_GROUP_DEF_RE.match(line)
+            if m_ag:
+                gid, attrs = m_ag.group(1), m_ag.group(2)
+                if re.search(r"\bsanitize_address\b", attrs):
+                    asan_attr_groups.add(gid)
 
         # Parse @llvm.global.annotations (supports both opaque-ptr LLVM 15+ and
         # typed-ptr bitcast forms).
@@ -244,12 +297,19 @@ class CallGraph:
                     self.checked_funcs.add(fn)
 
         cur_fn: Optional[str] = None
-        for line in ir_text.splitlines():
+        for line in lines:
             m_def = DEFINE_RE.match(line)
             if m_def:
                 cur_fn = normalize_ir_symbol(m_def.group(1) or m_def.group(2))
                 self.defined.add(cur_fn)
                 self.callees.setdefault(cur_fn, set())
+                self.raw_callees.setdefault(cur_fn, set())
+                tail = line[m_def.end() :]
+                if re.search(r"\bsanitize_address\b", tail) or any(
+                    m_ref.group(1) in asan_attr_groups
+                    for m_ref in ATTR_GROUP_REF_RE.finditer(tail)
+                ):
+                    self.sanitize_address_funcs.add(cur_fn)
                 continue
             if cur_fn is None:
                 continue
@@ -264,7 +324,7 @@ class CallGraph:
             # Extract direct callee right before `(` (handling optional bitcast
             # wrapper). Only inspect the portion after `call`/`invoke`.
             m_ci = CALL_LINE_RE.search(line)
-            after_call = line[m_ci.end():]
+            after_call = line[m_ci.end() :]
             # Strip metadata tail (`!dbg`, `!tbaa`, etc.) so we don't confuse
             # metadata with arguments.
             call_head = after_call.split("!", 1)[0]
@@ -272,6 +332,7 @@ class CallGraph:
             m_bc = BITCAST_CALLEE_RE.search(call_head)
             if m_bc:
                 callee = normalize_ir_symbol(m_bc.group(1) or m_bc.group(2))
+                self.raw_callees[cur_fn].add(callee)
                 if not is_benign_llvm_intrinsic(callee):
                     self.callees[cur_fn].add(callee)
                 continue
@@ -279,6 +340,7 @@ class CallGraph:
             m_dir = DIRECT_CALLEE_RE.search(call_head)
             if m_dir:
                 callee = normalize_ir_symbol(m_dir.group(1) or m_dir.group(2))
+                self.raw_callees[cur_fn].add(callee)
                 if not is_benign_llvm_intrinsic(callee):
                     self.callees[cur_fn].add(callee)
                 continue
@@ -377,6 +439,29 @@ def audit_call_graph(cg: CallGraph, require_all_roots: bool = True) -> List[str]
     return violations
 
 
+def audit_nosanitize_scanners(
+    cg: CallGraph, mode_label: str, require_all_roots: bool = True
+) -> List[str]:
+    violations: List[str] = []
+    for root in NOSANITIZE_SCANNER_ROOTS:
+        if root not in cg.defined:
+            if require_all_roots:
+                violations.append(
+                    f"[NOSANITIZE_SCANNER_ROOTS|{mode_label}] missing scanner @{root} in ASan IR"
+                )
+            continue
+        if root in cg.sanitize_address_funcs:
+            violations.append(
+                f"[NOSANITIZE_SCANNER_ROOTS|{mode_label}] @{root} carries sanitize_address (missing NO_SANITIZE)"
+            )
+        for callee in sorted(cg.raw_callees.get(root, ())):
+            if is_forbidden_nosanitize_callee(callee):
+                violations.append(
+                    f"[NOSANITIZE_SCANNER_ROOTS|{mode_label}] forbidden intercepted/memcpy call @{callee} inside @{root}"
+                )
+    return violations
+
+
 def run_negative_self_tests() -> None:
     print("=== [Call-Graph Gate A] Negative Self-Tests ===")
 
@@ -455,6 +540,33 @@ define void @HelixSynchronizer_Acquire() {
         f"Self-test 4 failed to catch STW->scalanative_GC_yield: {v4}"
     )
     print("  [Self-Test 4 PASS] Caught STW coordinator transitive @scalanative_GC_yield.")
+
+    # 5. NO_SANITIZE scanner calling __asan_memcpy / llvm.memcpy or carrying sanitize_address.
+    ir_nosan_bad = """
+define void @HelixRoots_ScanConservativeRange(ptr %dst, ptr %src) #0 {
+  call ptr @__asan_memcpy(ptr %dst, ptr %src, i64 64)
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 8, i1 false)
+  ret void
+}
+define void @HelixRoots_ScanCustomRootRange(ptr %a) #1 {
+  ret void
+}
+attributes #0 = { nounwind uwtable }
+attributes #1 = { nounwind sanitize_address uwtable }
+"""
+    cg5 = CallGraph()
+    cg5.parse_ir_text(ir_nosan_bad)
+    v5 = audit_nosanitize_scanners(cg5, "self-test", require_all_roots=False)
+    assert any("@__asan_memcpy" in v for v in v5), (
+        f"Self-test 5 failed to catch @__asan_memcpy in NO_SANITIZE scanner: {v5}"
+    )
+    assert any("@llvm.memcpy.p0.p0.i64" in v for v in v5), (
+        f"Self-test 5 failed to catch @llvm.memcpy in NO_SANITIZE scanner: {v5}"
+    )
+    assert any("carries sanitize_address" in v and "@HelixRoots_ScanCustomRootRange" in v for v in v5), (
+        f"Self-test 5 failed to catch sanitize_address attribute on scanner: {v5}"
+    )
+    print("  [Self-Test 5 PASS] Caught @__asan_memcpy, @llvm.memcpy, and missing NO_SANITIZE in conservative scanners.")
 
 
 def compile_tu_to_ir(
@@ -606,7 +718,7 @@ def _detect_effective_mem_gib() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Helix GC Static Gate 7: LLVM IR Transitive Call-Graph Checker"
+        description="Helix GC Static Gate 7: LLVM IR Transitive Call-Graph & Sanitizer Checker"
     )
     parser.add_argument("--cc", default=os.environ.get("CC", "clang"))
     parser.add_argument("--root", default=str(Path(__file__).resolve().parent.parent))
@@ -654,24 +766,76 @@ def main() -> int:
         f"-I{helix_dir}",
     ]
 
+    scanner_srcs = [helix_dir / name for name in NOSANITIZE_SCANNER_TUS]
+    for s in scanner_srcs:
+        if not s.exists():
+            print(f"FAIL [Call-Graph Gate B]: missing scanner TU {s}", file=sys.stderr)
+            return 1
+
+    asan_flags = [*flags, "-fsanitize=address"]
+    asan_comp_flags = [
+        *asan_flags,
+        "-DSCALANATIVE_HELIX_COMPRESSED_REFS=1",
+        "-DSCALANATIVE_HELIX_COMPRESSED_SHIFT=3",
+    ]
+
     tmp_base = root / "target/Debug"
     tmp_base.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix="helix_calls_gate.", dir=str(tmp_base)))
     try:
         print("")
-        print(f"=== [Call-Graph Gate B] Production LLVM IR Audit ({len(c_files)} TUs) ===")
+        print(f"=== [Call-Graph Gate B] Production & ASan LLVM IR Audit ({len(c_files)} TUs) ===")
         cg = CallGraph()
+        cg_asan = CallGraph()
+        cg_asan_comp = CallGraph()
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
-            futs = [
+            prod_futs = [
                 ex.submit(compile_tu_to_ir, args.cc, src, tmp_dir / f"{src.stem}.ll", flags, tmp_dir)
                 for src in c_files
             ]
-            for fut in concurrent.futures.as_completed(futs):
+            asan_futs = [
+                ex.submit(
+                    compile_tu_to_ir,
+                    args.cc,
+                    src,
+                    tmp_dir / f"{src.stem}.asan.ll",
+                    asan_flags,
+                    tmp_dir,
+                )
+                for src in scanner_srcs
+            ]
+            asan_comp_futs = [
+                ex.submit(
+                    compile_tu_to_ir,
+                    args.cc,
+                    src,
+                    tmp_dir / f"{src.stem}.asan_comp.ll",
+                    asan_comp_flags,
+                    tmp_dir,
+                )
+                for src in scanner_srcs
+            ]
+
+            for fut in concurrent.futures.as_completed(prod_futs):
                 out_ll, err = fut.result()
                 if err is not None:
                     print(f"FAIL [Call-Graph Gate B]: {err}", file=sys.stderr)
                     return 1
                 cg.parse_ir_text(out_ll.read_text(encoding="utf-8", errors="replace"))
+
+            for fut in concurrent.futures.as_completed(asan_futs):
+                out_ll, err = fut.result()
+                if err is not None:
+                    print(f"FAIL [Call-Graph Gate B ASan]: {err}", file=sys.stderr)
+                    return 1
+                cg_asan.parse_ir_text(out_ll.read_text(encoding="utf-8", errors="replace"))
+
+            for fut in concurrent.futures.as_completed(asan_comp_futs):
+                out_ll, err = fut.result()
+                if err is not None:
+                    print(f"FAIL [Call-Graph Gate B ASan-Compressed]: {err}", file=sys.stderr)
+                    return 1
+                cg_asan_comp.parse_ir_text(out_ll.read_text(encoding="utf-8", errors="replace"))
 
         if args.dump_graph:
             for cat_name, roots, stop in [
@@ -685,8 +849,15 @@ def main() -> int:
                         paths, inds = bfs_closure(cg, r, allow_checked_stop=stop)
                         exts = sorted(k for k in paths if k != r and k not in cg.defined)
                         print(f"    @{r}: reached={len(paths)} indirect={sorted(inds)} externals={exts}")
+            print("  [Graph NOSANITIZE_ASAN]")
+            for r in NOSANITIZE_SCANNER_ROOTS:
+                print(f"    @{r}: raw_callees={sorted(cg_asan.raw_callees.get(r, ()))}")
 
         violations = audit_call_graph(cg, require_all_roots=True)
+        violations.extend(audit_nosanitize_scanners(cg_asan, "64bit-ASan", require_all_roots=True))
+        violations.extend(
+            audit_nosanitize_scanners(cg_asan_comp, "Compressed-ASan", require_all_roots=True)
+        )
         if violations:
             print(f"FAIL [Call-Graph Gate B]: {len(violations)} call-graph violation(s):", file=sys.stderr)
             for v in violations:
@@ -698,7 +869,8 @@ def main() -> int:
             f"({len(cg.defined)} functions, {len(cg.checked_funcs)} HELIX_CALLS_CHECKED cold helpers) "
             f"across SIGNAL ({len(SIGNAL_HANDLER_ROOTS)}), "
             f"SWITCH/BARRIER ({len(SWITCH_STATE_AND_BARRIER_FAST_ROOTS)}), "
-            f"STW_COORD ({len(STW_COORDINATOR_ROOTS)}) roots — 0 violations."
+            f"STW_COORD ({len(STW_COORDINATOR_ROOTS)}), "
+            f"NOSANITIZE_ASAN ({len(NOSANITIZE_SCANNER_ROOTS)} x 2 modes) roots - 0 violations."
         )
         return 0
     finally:

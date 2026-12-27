@@ -5,6 +5,7 @@
 #endif
 
 #include "HelixMutator.h"
+#include "HelixAllocProfile.h"
 #include "HelixHeap.h"
 #include "HelixBarrier.h"
 #include "HelixCollector.h"
@@ -103,6 +104,8 @@ void HelixMutatorThreads_AfterForkChild(void) {
         atomic_store_explicit(&self->satbAckEpoch, 0U, memory_order_relaxed);
         self->oldLvbBuf.count = 0;
         self->specialSpareChunk = NULL;
+        self->tlabSampleEnd = 0U;
+        self->tlabSampleLastCursor = 0U;
         uint32_t savedSpecCount = self->specialBufCount;
         if (savedSpecCount > HELIX_MUTATOR_SPECIAL_BUF_CAP) {
             savedSpecCount = HELIX_MUTATOR_SPECIAL_BUF_CAP;
@@ -163,6 +166,9 @@ void HelixMutatorThread_FlushTlabMetrics(MutatorThread *thread) {
     uintptr_t start =
         __atomic_load_n(&thread->tlab.spanStart, __ATOMIC_RELAXED);
     uintptr_t cur = __atomic_load_n(&thread->tlab.cursor, __ATOMIC_RELAXED);
+    if (UNLIKELY(HelixAllocProfile_IsEnabled())) {
+        HelixAllocProfile_AccountTlabProgress(thread, cur);
+    }
     uint64_t delta =
         (start != 0 && cur > start) ? (uint64_t)(cur - start) : 0ULL;
     // Clear spanStart before updating cursor & allocatedBytes so concurrent
@@ -170,6 +176,8 @@ void HelixMutatorThread_FlushTlabMetrics(MutatorThread *thread) {
     __atomic_store_n(&thread->tlab.spanStart, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&thread->tlab.cursor, 0, __ATOMIC_RELAXED);
     thread->tlab.limit = 0;
+    thread->tlabSampleEnd = 0U;
+    thread->tlabSampleLastCursor = 0U;
 #if GC_METRICS_ENABLED
     if (delta > 0ULL) {
         uint64_t prev =
@@ -190,9 +198,16 @@ uintptr_t HelixMutatorThread_AlignTlabForSnapshot(MutatorThread *thread,
                                                   size_t alignment) {
     if (thread == NULL || thread->tlab.regionId == UINT32_MAX)
         return 0;
+    if (UNLIKELY(thread->tlabSampleEnd > thread->tlab.limit)) {
+        thread->tlab.limit = thread->tlabSampleEnd;
+        thread->tlabSampleEnd = 0U;
+    }
     uintptr_t start =
         __atomic_load_n(&thread->tlab.spanStart, __ATOMIC_RELAXED);
     uintptr_t cur = __atomic_load_n(&thread->tlab.cursor, __ATOMIC_RELAXED);
+    if (UNLIKELY(HelixAllocProfile_IsEnabled())) {
+        HelixAllocProfile_AccountTlabProgress(thread, cur);
+    }
     uintptr_t limit = thread->tlab.limit;
     uint64_t delta =
         (start != 0 && cur > start) ? (uint64_t)(cur - start) : 0ULL;
@@ -202,12 +217,16 @@ uintptr_t HelixMutatorThread_AlignTlabForSnapshot(MutatorThread *thread,
     __atomic_store_n(&thread->tlab.spanStart, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&thread->tlab.cursor, aligned, __ATOMIC_RELAXED);
     __atomic_store_n(&thread->tlab.spanStart, aligned, __ATOMIC_RELAXED);
+    thread->tlabSampleLastCursor = aligned;
     if (aligned != 0 && aligned < limit) {
         // Record a fresh 512B-aligned TLAB slice anchor after the zeroed
         // alignment gap so Young-region linear walks resume cleanly here.
         HelixBitmap_SetExclusiveRelaxed(
             &helixHeap.allocBitmap,
             HelixHeap_GranuleIndex(&helixHeap, aligned));
+        if (UNLIKELY(HelixAllocProfile_IsEnabled())) {
+            HelixAllocProfile_ClampFreshTlab(thread);
+        }
     }
 #if GC_METRICS_ENABLED
     if (delta > 0ULL) {
@@ -257,7 +276,9 @@ void HelixMutatorThread_RetireBuffers(MutatorThread *thread) {
     uintptr_t spanStart =
         __atomic_load_n(&thread->tlab.spanStart, __ATOMIC_RELAXED);
     uintptr_t cur = __atomic_load_n(&thread->tlab.cursor, __ATOMIC_RELAXED);
-    uintptr_t lim = thread->tlab.limit;
+    uintptr_t lim = UNLIKELY(thread->tlabSampleEnd > thread->tlab.limit)
+                        ? thread->tlabSampleEnd
+                        : thread->tlab.limit;
     if (oldRegionId != UINT32_MAX && lim > spanStart) {
         size_t cap = (size_t)(lim - spanStart);
         size_t used = cur > spanStart ? (size_t)(cur - spanStart) : 0U;

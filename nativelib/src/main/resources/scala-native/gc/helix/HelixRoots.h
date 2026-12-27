@@ -79,4 +79,14 @@ void HelixRoots_ScanOldMarkRootsSTW(HelixHeap *heap, bool pinRegions,
                                     bool scanSpecials, HelixRootFilter filter,
                                     bool useChasingThreads);
 
+typedef struct HelixThreadStackExtent {
+    uintptr_t lo;
+    uintptr_t hi;
+} HelixThreadStackExtent;
+
+HELIX_INTERNAL int HelixRoots_GetThreadScanRanges(
+    MutatorThread *thread, HelixThreadStackExtent outRanges[2],
+    const void **outRegs, size_t *outRegBytes, size_t *outRegStride,
+    void **outAltStack, size_t *outAltStackBytes);
+
 #endif // HELIX_ROOTS_H

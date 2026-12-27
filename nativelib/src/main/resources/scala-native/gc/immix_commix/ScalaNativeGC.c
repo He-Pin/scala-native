@@ -96,6 +96,50 @@ bool scalanative_GC_dump_heap_hprof(const char *path, uint32_t flags) {
     return false;
 }
 
+bool scalanative_GC_set_perfetto_trace_enabled(bool enabled) {
+    (void)enabled;
+    return false;
+}
+
+bool scalanative_GC_is_perfetto_trace_enabled(void) { return false; }
+
+bool scalanative_GC_dump_perfetto_trace(const char *path) {
+    (void)path;
+    return false;
+}
+
+bool scalanative_GC_set_alloc_sample_rate(size_t meanBytes) {
+    (void)meanBytes;
+    return false;
+}
+
+size_t scalanative_GC_get_alloc_sample_rate(void) { return 0U; }
+
+bool scalanative_GC_dump_alloc_profile(const char *path) {
+    (void)path;
+    return false;
+}
+
+size_t scalanative_GC_explain_retention(const void *targetAddr,
+                                        size_t targetSize, char *outBuf,
+                                        size_t outBufSize) {
+    (void)targetAddr;
+    (void)targetSize;
+    if (outBuf != NULL && outBufSize > 0U) {
+        outBuf[0] = '\0';
+    }
+    return 0U;
+}
+
+size_t scalanative_GC_explain_region_retention(uint32_t regionId, char *outBuf,
+                                               size_t outBufSize) {
+    (void)regionId;
+    if (outBuf != NULL && outBufSize > 0U) {
+        outBuf[0] = '\0';
+    }
+    return 0U;
+}
+
 /* Get the minimum heap size */
 /* If the user has set a minimum heap size using the GC_INITIAL_HEAP_SIZE
  * environment variable, */

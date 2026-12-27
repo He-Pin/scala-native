@@ -2364,6 +2364,7 @@ final_mark_in_stw:;
     // STW).
     HelixActivePool_PruneUnpinnedSlotsSTW(&heap->activePinnedPool, heap,
                                           committed);
+    HelixVerify_MaybeExplainConfiguredRegionSTW(heap, "Old-FinalMark");
     HelixSynchronizer_Release(callerIsMutator);
     bool swPostMark = helix_enterUnmanagedForGcWork(callerIsMutator);
     if (deferredFinalReclaim > 0U) {

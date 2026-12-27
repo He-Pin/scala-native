@@ -10,6 +10,8 @@
 #include "HelixSynchronizer.h"
 #include "nativeThreadTLS.h"
 #include "shared/Log.h"
+#include "staticSections.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +23,14 @@
 #include <sys/mman.h>
 #endif
 
+#if HELIX_ASAN_ACTIVE
+#if defined(__has_include) && __has_include(<sanitizer/asan_interface.h>)
+#include <sanitizer/asan_interface.h>
+#else
+extern int __asan_address_is_poisoned(void const volatile *addr);
+#endif
+#endif
+
 static bool verifyParseBoolEnv(const char *name) {
     const char *v = getenv(name);
     if (v == NULL || v[0] == '\0') {
@@ -28,6 +38,19 @@ static bool verifyParseBoolEnv(const char *name) {
     }
     return strcmp(v, "1") == 0 || strcmp(v, "true") == 0 ||
            strcmp(v, "TRUE") == 0 || strcmp(v, "yes") == 0;
+}
+
+static uint32_t verifyParseExplainRegionEnv(uint32_t maxRegions) {
+    const char *v = getenv("GC_HELIX_EXPLAIN_REGION");
+    if (v == NULL || v[0] == '\0' || v[0] == '-') {
+        return UINT32_MAX;
+    }
+    char *end = NULL;
+    unsigned long parsed = strtoul(v, &end, 10);
+    if (end == v || *end != '\0' || parsed >= (unsigned long)maxRegions) {
+        return UINT32_MAX;
+    }
+    return (uint32_t)parsed;
 }
 
 static uint32_t verifyParseU32Env(const char *name, uint32_t maxVal) {
@@ -103,6 +126,8 @@ void HelixVerify_InitFromEnv(HelixHeap *heap) {
     atomic_init(&heap->raceJitterEnabled, raceJitterEn);
     atomic_init(&heap->quarantineCap, qCap);
     atomic_init(&heap->histogramTopN, histTop);
+    atomic_init(&heap->explainRegionId,
+                verifyParseExplainRegionEnv(heap->maxRegions));
     atomic_init(&heap->quarantineProtNone, qProt);
     heap->quarantineHead = 0U;
     heap->quarantineCount = 0U;
@@ -3580,5 +3605,752 @@ NOINLINE void HelixVerify_OnSafepointSlow(HelixHeap *heap,
     }
     g_inStressSafepoint = false;
 }
+
+void HelixVerify_SetExplainRegion(HelixHeap *heap, uint32_t regionId) {
+    if (heap == NULL) {
+        return;
+    }
+    if (regionId >= heap->maxRegions) {
+        regionId = UINT32_MAX;
+    }
+    atomic_store_explicit(&heap->explainRegionId, regionId,
+                          memory_order_release);
+}
+
+#if defined(SCALANATIVE_GC_HELIX_NO_MMU)
+
+void HelixVerify_MaybeExplainConfiguredRegionSTW(HelixHeap *heap,
+                                                 const char *phaseName) {
+    (void)heap;
+    (void)phaseName;
+}
+
+size_t HelixVerify_ExplainRetention(HelixHeap *heap, const void *targetAddr,
+                                    size_t targetSize, char *outBuf,
+                                    size_t outBufSize) {
+    (void)heap;
+    (void)targetAddr;
+    (void)targetSize;
+    if (outBuf != NULL && outBufSize > 0U) {
+        outBuf[0] = '\0';
+    }
+    return 0U;
+}
+
+size_t HelixVerify_ExplainRegionRetention(HelixHeap *heap, uint32_t regionId,
+                                          char *outBuf, size_t outBufSize) {
+    (void)heap;
+    (void)regionId;
+    if (outBuf != NULL && outBufSize > 0U) {
+        outBuf[0] = '\0';
+    }
+    return 0U;
+}
+
+#else
+
+// =============================================================================
+// On-Demand Retention & Pin Forensics Explainer
+// =============================================================================
+#define HELIX_EXPLAIN_MAX_HITS_PRINTED 24U
+
+typedef struct ExplainRetentionCtx {
+    HelixHeap *heap;
+    uint32_t committed;
+    uintptr_t targetLo;
+    uintptr_t targetHi;
+    uintptr_t objLo;
+    uintptr_t objHi;
+    Object *targetObj;
+    Object *curParent;
+    char *buf;
+    size_t cap;
+    size_t len;
+    size_t hitCount;
+    size_t printedHits;
+} ExplainRetentionCtx;
+
+static void explainAppendf(ExplainRetentionCtx *ectx, const char *fmt, ...) {
+    if (ectx->buf == NULL || ectx->cap == 0U || ectx->len + 1U >= ectx->cap) {
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(ectx->buf + ectx->len, ectx->cap - ectx->len, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        size_t adv = (size_t)n;
+        if (ectx->len + adv >= ectx->cap) {
+            ectx->len = ectx->cap - 1U;
+        } else {
+            ectx->len += adv;
+        }
+    }
+}
+
+static const char *explainRegionStateName(HelixRegionState st) {
+    switch (st) {
+    case HELIX_REGION_FREE:
+        return "FREE";
+    case HELIX_REGION_YOUNG:
+        return "YOUNG";
+    case HELIX_REGION_YOUNG_SURVIVOR:
+        return "YOUNG_SURVIVOR";
+    case HELIX_REGION_OLD:
+        return "OLD";
+    case HELIX_REGION_HUMONGOUS_START:
+        return "HUMONGOUS_START";
+    case HELIX_REGION_HUMONGOUS_CONT:
+        return "HUMONGOUS_CONT";
+    case HELIX_REGION_RECLAIMING:
+        return "RECLAIMING";
+    case HELIX_REGION_RESERVED:
+        return "RESERVED";
+    default:
+        return "UNKNOWN";
+    }
+}
+
+static inline bool explainMatchesAddr(const ExplainRetentionCtx *ectx,
+                                      uintptr_t addr) {
+    if (addr >= ectx->targetLo && addr < ectx->targetHi) {
+        return true;
+    }
+    if (ectx->objHi > ectx->objLo && addr >= ectx->objLo &&
+        addr < ectx->objHi) {
+        return true;
+    }
+    return false;
+}
+
+static bool explainIsAsanPoisoned(uintptr_t slotAddr) {
+#if HELIX_ASAN_ACTIVE
+    return slotAddr != 0U &&
+           __asan_address_is_poisoned((const void *)slotAddr) != 0;
+#else
+    (void)slotAddr;
+    return false;
+#endif
+}
+
+static NOINLINE void explainRecordRootHit(ExplainRetentionCtx *ectx,
+                                          const char *kind, uint32_t threadIdx,
+                                          uintptr_t slotAddr,
+                                          uintptr_t stackBase, uintptr_t val,
+                                          bool checkStackRedzone) {
+    ectx->hitCount++;
+    if (ectx->printedHits >= HELIX_EXPLAIN_MAX_HITS_PRINTED) {
+        return;
+    }
+    ectx->printedHits++;
+    bool redzone = checkStackRedzone && explainIsAsanPoisoned(slotAddr);
+    uintptr_t refBase =
+        ectx->objHi > ectx->objLo ? ectx->objLo : ectx->targetLo;
+    unsigned long long interiorOff =
+        val >= refBase ? (unsigned long long)(val - refBase) : 0ULL;
+    if (threadIdx != UINT32_MAX) {
+        unsigned long long spOff =
+            slotAddr >= stackBase ? (unsigned long long)(slotAddr - stackBase)
+                                  : 0ULL;
+        explainAppendf(
+            ectx,
+            "  [HIT #%zu] %s thread#%u slot=0x%llx (+0x%llx) -> ptr=0x%llx%s"
+            "%s\n",
+            ectx->hitCount, kind, (unsigned)threadIdx,
+            (unsigned long long)slotAddr, spOff, (unsigned long long)val,
+            interiorOff > 0ULL ? " (interior)" : "",
+            redzone ? " [ASAN_STACK_REDZONE]" : "");
+    } else {
+        explainAppendf(ectx, "  [HIT #%zu] %s slot=0x%llx -> ptr=0x%llx%s%s\n",
+                       ectx->hitCount, kind, (unsigned long long)slotAddr,
+                       (unsigned long long)val,
+                       interiorOff > 0ULL ? " (interior)" : "",
+                       redzone ? " [ASAN_POISONED]" : "");
+    }
+}
+
+static NOINLINE NO_SANITIZE void
+explainScanConservativeRange(ExplainRetentionCtx *ectx, const char *kind,
+                             uint32_t threadIdx, uintptr_t lo, uintptr_t hi,
+                             size_t stride, bool checkStackRedzone,
+                             bool checkCompressedHalves) {
+    if (hi <= lo || stride == 0U) {
+        return;
+    }
+#ifndef SCALANATIVE_HELIX_COMPRESSED_REFS
+    (void)checkCompressedHalves;
+#endif
+    for (uintptr_t cur = lo; cur + sizeof(uintptr_t) <= hi; cur += stride) {
+        uintptr_t val = 0U;
+        HELIX_NOSAN_COPY_BYTES(&val, (const void *)cur, sizeof(uintptr_t));
+        if (explainMatchesAddr(ectx, val)) {
+            explainRecordRootHit(ectx, kind, threadIdx, cur, lo, val,
+                                 checkStackRedzone);
+        }
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+        if (checkCompressedHalves) {
+            const uintptr_t decBase = scalanative_GC_helix_heap_decode_base;
+            uint32_t lo32 = (uint32_t)val;
+            uint32_t hi32 = (uint32_t)(val >> 32U);
+            if (lo32 >= HELIX_COMPRESSED_HEAP_MIN_ENC &&
+                lo32 < HELIX_COMPRESSED_STATIC_TAG) {
+                uintptr_t d0 =
+                    decBase + ((uintptr_t)lo32 << HELIX_COMPRESSED_SHIFT);
+                if (explainMatchesAddr(ectx, d0)) {
+                    explainRecordRootHit(ectx, kind, threadIdx, cur, lo, d0,
+                                         false);
+                }
+            }
+            if (hi32 >= HELIX_COMPRESSED_HEAP_MIN_ENC &&
+                hi32 < HELIX_COMPRESSED_STATIC_TAG) {
+                uintptr_t d1 =
+                    decBase + ((uintptr_t)hi32 << HELIX_COMPRESSED_SHIFT);
+                if (explainMatchesAddr(ectx, d1)) {
+                    explainRecordRootHit(ectx, kind, threadIdx, cur + 4U, lo,
+                                         d1, false);
+                }
+            }
+        }
+#endif
+    }
+}
+
+static void explainDynamicRootAdapter(void *rawCtx, void *low, void *high) {
+    ExplainRetentionCtx *ectx = (ExplainRetentionCtx *)rawCtx;
+    if (high <= low) {
+        return;
+    }
+    const uintptr_t alignMask = ~(sizeof(uintptr_t) - 1U);
+    uintptr_t lo = (uintptr_t)low & alignMask;
+    uintptr_t hi = (uintptr_t)high & alignMask;
+    explainScanConservativeRange(ectx, "ROOT_DYNAMIC_HOOK", UINT32_MAX, lo, hi,
+                                 sizeof(uintptr_t), false, false);
+}
+
+static void explainStableRefCb(HelixHeap *heap, Object *obj, void *rawCtx) {
+    (void)heap;
+    ExplainRetentionCtx *ectx = (ExplainRetentionCtx *)rawCtx;
+    uintptr_t val = (uintptr_t)obj;
+    if (explainMatchesAddr(ectx, val)) {
+        explainRecordRootHit(ectx, "ROOT_STABLE_REF", UINT32_MAX, 0U, 0U, val,
+                             false);
+    }
+}
+
+static void explainHeapSlotVisitor(HelixHeap *heap, void *slot, bool isWideSlot,
+                                   Object *owner, void *rawCtx) {
+    ExplainRetentionCtx *ectx = (ExplainRetentionCtx *)rawCtx;
+    uintptr_t val = HelixSlot_Load(slot, isWideSlot, memory_order_relaxed);
+    if (val == 0U || !explainMatchesAddr(ectx, val)) {
+        return;
+    }
+    ectx->hitCount++;
+    if (ectx->printedHits >= HELIX_EXPLAIN_MAX_HITS_PRINTED) {
+        return;
+    }
+    ectx->printedHits++;
+    uint32_t srcR = HelixHeap_RegionIndex(heap, (uintptr_t)owner);
+    HelixRegion *sr = &heap->regions[srcR];
+    HelixRegionState srcSt = (HelixRegionState)atomic_load_explicit(
+        &sr->state, memory_order_relaxed);
+    uintptr_t oh = HelixObject_LoadHeaderRelaxed(owner);
+    Rtti *rtti = (oh != 0U && !HelixObject_IsForwardedWord(oh))
+                     ? HelixObject_RttiFromHeader(oh)
+                     : NULL;
+    char clsName[96];
+    formatRttiClassName(rtti, clsName, sizeof(clsName));
+    unsigned long long slotOff =
+        (uintptr_t)slot >= (uintptr_t)owner
+            ? (unsigned long long)((uintptr_t)slot - (uintptr_t)owner)
+            : 0ULL;
+    uintptr_t tams = atomic_load_explicit(&sr->tams, memory_order_relaxed);
+    bool parentLive =
+        ((uintptr_t)owner >= tams) ||
+        (HelixHeap_HasOldMetadata(heap) && heap->liveBitmap.words != NULL &&
+         HelixBitmap_Test(&heap->liveBitmap,
+                          HelixHeap_GranuleIndex(heap, (uintptr_t)owner)));
+    explainAppendf(
+        ectx,
+        "  [HIT #%zu] HEAP_REF parent=0x%llx (region=%u %s, class=%s, "
+        "fieldOff=+%llu, markedOrPostTams=%d) -> 0x%llx\n",
+        ectx->hitCount, (unsigned long long)(uintptr_t)owner, (unsigned)srcR,
+        explainRegionStateName(srcSt), clsName, slotOff, parentLive ? 1 : 0,
+        (unsigned long long)val);
+}
+
+static void explainSpecialConservativeCb(HelixHeap *heap, Object *target,
+                                         void *rawCtx) {
+    ExplainRetentionCtx *ectx = (ExplainRetentionCtx *)rawCtx;
+    uintptr_t val = (uintptr_t)target;
+    if (val == 0U || !explainMatchesAddr(ectx, val)) {
+        return;
+    }
+    Object *owner = ectx->curParent;
+    if (owner == NULL || owner == ectx->targetObj) {
+        return;
+    }
+    ectx->hitCount++;
+    if (ectx->printedHits >= HELIX_EXPLAIN_MAX_HITS_PRINTED) {
+        return;
+    }
+    ectx->printedHits++;
+    uint32_t srcR = HelixHeap_RegionIndex(heap, (uintptr_t)owner);
+    HelixRegion *sr = &heap->regions[srcR];
+    HelixRegionState srcSt = (HelixRegionState)atomic_load_explicit(
+        &sr->state, memory_order_relaxed);
+    uintptr_t oh = HelixObject_LoadHeaderRelaxed(owner);
+    Rtti *rtti = (oh != 0U && !HelixObject_IsForwardedWord(oh))
+                     ? HelixObject_RttiFromHeader(oh)
+                     : NULL;
+    char clsName[96];
+    formatRttiClassName(rtti, clsName, sizeof(clsName));
+    explainAppendf(
+        ectx,
+        "  [HIT #%zu] HEAP_SPECIAL_OR_VT_STACK owner=0x%llx (region=%u %s, "
+        "class=%s) -> 0x%llx\n",
+        ectx->hitCount, (unsigned long long)(uintptr_t)owner, (unsigned)srcR,
+        explainRegionStateName(srcSt), clsName, (unsigned long long)val);
+}
+
+static void explainInspectParentObject(ExplainRetentionCtx *ectx, Object *obj) {
+    if (obj == NULL || obj == ectx->targetObj) {
+        return;
+    }
+    uintptr_t addr = (uintptr_t)obj;
+    if (addr >= ectx->targetLo && addr < ectx->targetHi) {
+        return;
+    }
+    uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
+    if (h == 0U || HelixObject_IsForwardedWord(h)) {
+        return;
+    }
+    Rtti *rtti = HelixObject_RttiFromHeader(h);
+    if (HelixObject_IsPointerFree(rtti) &&
+        !HelixObject_IsSpecialTracked(rtti)) {
+        return;
+    }
+    ectx->curParent = obj;
+    visitObjectPreciseSlotsRange(ectx->heap, obj, 0U, UINTPTR_MAX, true,
+                                 HELIX_VISIT_ALL_REFS_FOR_UPDATE,
+                                 explainHeapSlotVisitor, ectx);
+    helix_scanObjectConservativeFields(
+        ectx->heap, obj, /*pinRegions=*/false, /*allowObjectTracer=*/true,
+        /*skipAboveTams=*/false, HELIX_ROOT_FILTER_ALL, -1,
+        explainSpecialConservativeCb, ectx);
+    ectx->curParent = NULL;
+}
+
+static bool explainAnchorParentCb(Object *obj, uintptr_t header,
+                                  size_t sizeBytes, void *rawCtx) {
+    (void)sizeBytes;
+    if (header != 0U && !HelixObject_IsForwardedWord(header)) {
+        explainInspectParentObject((ExplainRetentionCtx *)rawCtx, obj);
+    }
+    return true;
+}
+
+static size_t helixExplainRetentionSTW(HelixHeap *heap, uintptr_t queryLo,
+                                       size_t querySize, const char *phaseLabel,
+                                       char *outBuf, size_t outBufSize) {
+    if (outBuf != NULL && outBufSize > 0U) {
+        outBuf[0] = '\0';
+    }
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    uintptr_t commEnd =
+        heap->heapBase + ((size_t)committed << heap->regionShift);
+    ExplainRetentionCtx ectx;
+    memset(&ectx, 0, sizeof(ectx));
+    ectx.heap = heap;
+    ectx.committed = committed;
+    ectx.buf = outBuf;
+    ectx.cap = outBufSize;
+
+    if (queryLo < heap->heapBase || queryLo >= commEnd) {
+        explainAppendf(&ectx,
+                       "[Helix Forensics] addr=0x%llx is outside committed "
+                       "heap [0x%llx..0x%llx)\n",
+                       (unsigned long long)queryLo,
+                       (unsigned long long)heap->heapBase,
+                       (unsigned long long)commEnd);
+        return 0U;
+    }
+
+    size_t effSize = querySize > 0U ? querySize : 1U;
+    uintptr_t queryHi =
+        (effSize > (size_t)(commEnd - queryLo)) ? commEnd : (queryLo + effSize);
+    ectx.targetLo = queryLo;
+    ectx.targetHi = queryHi;
+
+    uint32_t rIdx = HelixHeap_RegionIndex(heap, queryLo);
+    HelixRegion *r = &heap->regions[rIdx];
+    HelixRegionState st =
+        (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
+    if (st == HELIX_REGION_HUMONGOUS_CONT) {
+        while (rIdx > 0U && atomic_load_explicit(&heap->regions[rIdx].state,
+                                                 memory_order_relaxed) ==
+                                HELIX_REGION_HUMONGOUS_CONT) {
+            rIdx--;
+        }
+        r = &heap->regions[rIdx];
+        st = (HelixRegionState)atomic_load_explicit(&r->state,
+                                                    memory_order_relaxed);
+    }
+
+    uintptr_t rBase = HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
+    uintptr_t rTop = atomic_load_explicit(&r->top, memory_order_relaxed);
+    uintptr_t rTams = atomic_load_explicit(&r->tams, memory_order_relaxed);
+    uint32_t permPins = (uint32_t)atomic_load_explicit(&r->permanentPinCount,
+                                                       memory_order_relaxed);
+    uint32_t transPins =
+        atomic_load_explicit(&r->transientPinCount, memory_order_relaxed);
+    uint32_t cycPins =
+        (uint32_t)atomic_load_explicit(&r->cyclePinned, memory_order_relaxed);
+    uint32_t rFlags =
+        atomic_load_explicit(&r->regionFlags, memory_order_relaxed);
+    size_t liveBytes =
+        atomic_load_explicit(&r->liveBytes, memory_order_relaxed);
+    int32_t grpId = atomic_load_explicit(&r->groupId, memory_order_relaxed);
+    uint8_t age = atomic_load_explicit(&r->age, memory_order_relaxed);
+
+    if (querySize == 0U && !HelixRegion_IsInactiveState(st) &&
+        st != HELIX_REGION_RESERVED && queryLo < rTop) {
+        Object *containing = HelixHeap_FindObjectContainingSTW(heap, queryLo);
+        if (containing != NULL) {
+            uintptr_t oh = HelixObject_LoadHeaderRelaxed(containing);
+            if (oh != 0U && !HelixObject_IsForwardedWord(oh)) {
+                size_t osz = HelixObject_SizeFromHeader(containing, oh);
+                ectx.targetObj = containing;
+                ectx.objLo = (uintptr_t)containing;
+                ectx.objHi = (uintptr_t)containing + osz;
+            }
+        }
+    }
+
+    explainAppendf(
+        &ectx,
+        "[Helix Forensics%s%s] target=[0x%llx..0x%llx) region=%u state=%s "
+        "age=%u group=%d base=0x%llx top=0x%llx tams=0x%llx liveBytes=%zu "
+        "pins=(perm=%u,transient=%u,cycle=0x%x) flags=0x%x\n",
+        phaseLabel != NULL ? " " : "", phaseLabel != NULL ? phaseLabel : "",
+        (unsigned long long)ectx.targetLo, (unsigned long long)ectx.targetHi,
+        (unsigned)rIdx, explainRegionStateName(st), (unsigned)age, (int)grpId,
+        (unsigned long long)rBase, (unsigned long long)rTop,
+        (unsigned long long)rTams, liveBytes, permPins, transPins, cycPins,
+        rFlags);
+
+    if (ectx.targetObj != NULL) {
+        uintptr_t oh = HelixObject_LoadHeaderRelaxed(ectx.targetObj);
+        Rtti *ortti = HelixObject_RttiFromHeader(oh);
+        char ocls[96];
+        formatRttiClassName(ortti, ocls, sizeof(ocls));
+        size_t og = HelixHeap_GranuleIndex(heap, ectx.objLo);
+        int allocBit = (int)HelixBitmap_Test(&heap->allocBitmap, og);
+        int liveBit =
+            (HelixHeap_HasOldMetadata(heap) && heap->liveBitmap.words != NULL)
+                ? (int)HelixBitmap_Test(&heap->liveBitmap, og)
+                : 0;
+        int pinBit = (int)HelixBitmap_Test(&heap->pinBitmap, og);
+        explainAppendf(
+            &ectx,
+            "  object=0x%llx size=%llu class=%s bitmaps=(alloc=%d,live=%d,"
+            "pin=%d,postTams=%d)\n",
+            (unsigned long long)ectx.objLo,
+            (unsigned long long)(ectx.objHi - ectx.objLo), ocls, allocBit,
+            liveBit, pinBit, ectx.objLo >= rTams ? 1 : 0);
+        if (pinBit != 0) {
+            ectx.hitCount++;
+            ectx.printedHits++;
+            explainAppendf(
+                &ectx,
+                "  [HIT #%zu] PIN_BITMAP object=0x%llx is permanently pinned "
+                "(Immortal / BlobArray)\n",
+                ectx.hitCount, (unsigned long long)ectx.objLo);
+        }
+    }
+    if (transPins > 0U) {
+        ectx.hitCount++;
+        ectx.printedHits++;
+        explainAppendf(
+            &ectx,
+            "  [HIT #%zu] SCOPED_TRANSIENT_PIN region=%u has transientPinCount="
+            "%u (active scalanative_GC_pin_scoped)\n",
+            ectx.hitCount, (unsigned)rIdx, transPins);
+    }
+
+    // 1. Scan mutator thread stacks, saved registers, altStack, and TLS slots.
+    uint32_t tIdx = 0U;
+    HelixMutatorThreads_ForEach(thread) {
+        if (!atomic_load_explicit(&thread->inHost, memory_order_acquire)) {
+            HelixThreadStackExtent extents[2];
+            const void *regs = NULL;
+            size_t regBytes = 0U;
+            size_t regStride = sizeof(uintptr_t);
+            void *altStack = NULL;
+            size_t altBytes = 0U;
+            int nExt = HelixRoots_GetThreadScanRanges(thread, extents, &regs,
+                                                      &regBytes, &regStride,
+                                                      &altStack, &altBytes);
+            for (int i = 0; i < nExt; i++) {
+                explainScanConservativeRange(&ectx, "ROOT_THREAD_STACK", tIdx,
+                                             extents[i].lo, extents[i].hi,
+                                             sizeof(uintptr_t), true, false);
+            }
+            if (regs != NULL && regBytes >= sizeof(uintptr_t)) {
+                explainScanConservativeRange(
+                    &ectx, "ROOT_THREAD_REG", tIdx, (uintptr_t)regs,
+                    (uintptr_t)regs + regBytes, regStride, false, false);
+            }
+            if (altStack != NULL && altBytes >= sizeof(uintptr_t)) {
+                explainScanConservativeRange(&ectx, "ROOT_SIGNAL_ALTSTACK",
+                                             tIdx, (uintptr_t)altStack,
+                                             (uintptr_t)altStack + altBytes,
+                                             sizeof(uintptr_t), false, false);
+            }
+            for (int s = 0; s < 3; s++) {
+                if (thread->tlsSlots[s] != NULL) {
+                    uintptr_t val = *(uintptr_t *)thread->tlsSlots[s];
+                    if (explainMatchesAddr(&ectx, val)) {
+                        explainRecordRootHit(&ectx, "ROOT_THREAD_TLS", tIdx,
+                                             (uintptr_t)thread->tlsSlots[s],
+                                             (uintptr_t)thread->tlsSlots[s],
+                                             val, false);
+                    }
+                }
+            }
+        }
+        tIdx++;
+    }
+
+    // 2. Scan customRoots (__sn_globals, runtimeClassPool, Zone, add_roots).
+    const SNStaticSection *globalsSec = scalanative_static_globals_section();
+    mutex_lock(&heap->customRoots.lock);
+    for (HelixRootNode *it = heap->customRoots.head; it != NULL;
+         it = it->next) {
+        if (it->high <= it->low) {
+            continue;
+        }
+        uintptr_t lo = (uintptr_t)it->low;
+        uintptr_t hi = (uintptr_t)it->high;
+        bool isGlobals =
+            (globalsSec != NULL && lo >= (uintptr_t)globalsSec->start &&
+             hi <= (uintptr_t)globalsSec->end);
+        bool isZone = ((it->flags & HELIX_ROOT_FLAG_ZONE_ARENA) != 0U);
+        const char *tag = isGlobals
+                              ? "ROOT_STATIC_GLOBALS"
+                              : (isZone ? "ROOT_ZONE_ARENA" : "ROOT_CUSTOM");
+        explainScanConservativeRange(&ectx, tag, UINT32_MAX, lo, hi,
+                                     sizeof(uintptr_t), false, !isGlobals);
+    }
+    mutex_unlock(&heap->customRoots.lock);
+
+    // 3. Scan GCHooks dynamic roots & movable StableRef handles.
+    GCHooks_scanDynamicRoots(explainDynamicRootAdapter, &ectx);
+    HelixStableRef_VisitRootsSTW(heap, explainStableRefCb, &ectx);
+
+    // 4. Scan active heap objects (precise slots + conservative/VT payloads).
+    for (uint32_t i = 0U; i < committed; i++) {
+        HelixRegion *sr = &heap->regions[i];
+        HelixRegionState sst = (HelixRegionState)atomic_load_explicit(
+            &sr->state, memory_order_relaxed);
+        if (HelixRegion_IsInactiveState(sst) || sst == HELIX_REGION_RESERVED ||
+            sst == HELIX_REGION_HUMONGOUS_CONT) {
+            continue;
+        }
+        uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, i);
+        uintptr_t top = atomic_load_explicit(&sr->top, memory_order_relaxed);
+        if (top <= base) {
+            continue;
+        }
+        if (sst == HELIX_REGION_HUMONGOUS_START) {
+            uintptr_t tams =
+                atomic_load_explicit(&sr->tams, memory_order_relaxed);
+            size_t hg = HelixHeap_GranuleIndex(heap, base);
+            bool liveOrFresh = (base >= tams) ||
+                               !atomic_load_explicit(&heap->oldLiveBitmapValid,
+                                                     memory_order_relaxed) ||
+                               HelixBitmap_Test(&heap->liveBitmap, hg);
+            if (liveOrFresh) {
+                explainInspectParentObject(&ectx, (Object *)base);
+            }
+            continue;
+        }
+        uint8_t bmState =
+            atomic_load_explicit(&sr->bitmapState, memory_order_acquire);
+        uintptr_t tams = atomic_load_explicit(&sr->tams, memory_order_relaxed);
+        bool filterDeadPreTams = atomic_load_explicit(&heap->oldLiveBitmapValid,
+                                                      memory_order_relaxed) &&
+                                 HelixHeap_HasOldMetadata(heap) &&
+                                 heap->liveBitmap.words != NULL;
+        if (bmState == HELIX_BM_FULL) {
+            size_t gCur = HelixHeap_GranuleIndex(heap, base);
+            size_t gEnd = HelixHeap_GranuleIndex(heap, top);
+            size_t found = 0U;
+            while (HelixBitmap_FindNextSet(&heap->allocBitmap, gCur, gEnd,
+                                           &found)) {
+                uintptr_t objAddr = HelixHeap_AddrForGranule(heap, found);
+                if (!filterDeadPreTams || objAddr >= tams ||
+                    HelixBitmap_Test(&heap->liveBitmap, found)) {
+                    explainInspectParentObject(&ectx, (Object *)objAddr);
+                }
+                gCur = found + 1U;
+            }
+        } else {
+            uintptr_t preEnd = top < tams ? top : tams;
+            if (preEnd < base) {
+                preEnd = base;
+            }
+            if (preEnd > base) {
+                const HelixBitmap *bm =
+                    filterDeadPreTams ? &heap->liveBitmap : &heap->allocBitmap;
+                if (bmState == HELIX_BM_ANCHORS_ONLY && !filterDeadPreTams) {
+                    walkAnchorOnlyPostTamsObjects(heap, base, base, preEnd,
+                                                  explainAnchorParentCb, &ectx);
+                } else {
+                    size_t gCur = HelixHeap_GranuleIndex(heap, base);
+                    size_t gPre = HelixHeap_GranuleIndex(heap, preEnd);
+                    size_t found = 0U;
+                    while (HelixBitmap_FindNextSet(bm, gCur, gPre, &found)) {
+                        explainInspectParentObject(
+                            &ectx,
+                            (Object *)HelixHeap_AddrForGranule(heap, found));
+                        gCur = found + 1U;
+                    }
+                }
+            }
+            if (preEnd < top) {
+                walkAnchorOnlyPostTamsObjects(heap, base, preEnd, top,
+                                              explainAnchorParentCb, &ectx);
+            }
+        }
+    }
+
+    if (ectx.hitCount == 0U) {
+        if (HelixRegion_IsInactiveState(st)) {
+            explainAppendf(&ectx,
+                           "  verdict: RECLAIMED (region=%u is already %s)\n",
+                           (unsigned)rIdx, explainRegionStateName(st));
+        } else {
+            explainAppendf(
+                &ectx,
+                "  verdict: 0 retaining roots/pins/parents found "
+                "(collectible on next evacuation/reclamation pass, or "
+                "inspect collector CSet selection if region survived Full "
+                "STW)\n");
+        }
+    } else if (ectx.hitCount > ectx.printedHits) {
+        explainAppendf(&ectx, "  ... (%zu additional hit(s) omitted)\n",
+                       ectx.hitCount - ectx.printedHits);
+    }
+    return ectx.hitCount;
+}
+
+void HelixVerify_MaybeExplainConfiguredRegionSTW(HelixHeap *heap,
+                                                 const char *phaseName) {
+    if (heap == NULL) {
+        return;
+    }
+    uint32_t rId =
+        atomic_load_explicit(&heap->explainRegionId, memory_order_relaxed);
+    if (LIKELY(rId == UINT32_MAX)) {
+        return;
+    }
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    if (rId >= committed) {
+        return;
+    }
+    HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+        &heap->regions[rId].state, memory_order_relaxed);
+    if (HelixRegion_IsInactiveState(st) || st == HELIX_REGION_RESERVED) {
+        return;
+    }
+    char report[4096];
+    uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, rId);
+    (void)helixExplainRetentionSTW(heap, base, heap->regionSize, phaseName,
+                                   report, sizeof(report));
+    fputs(report, stderr);
+    fflush(stderr);
+}
+
+typedef struct ExplainCallArgs {
+    HelixHeap *heap;
+    uintptr_t queryLo;
+    size_t querySize;
+    char *outBuf;
+    size_t outBufSize;
+    bool callerManaged;
+} ExplainCallArgs;
+
+static size_t explainRunWithWorldStopped(ExplainCallArgs *args) {
+    HelixSynchronizer_AcquireBlocking(args->callerManaged);
+    size_t hits =
+        helixExplainRetentionSTW(args->heap, args->queryLo, args->querySize,
+                                 NULL, args->outBuf, args->outBufSize);
+    HelixSynchronizer_Release(args->callerManaged);
+    return hits;
+}
+
+static NOINLINE NO_SANITIZE size_t
+explainEnterMutatorBody(MutatorThread *self, ExplainCallArgs *args) {
+    volatile word_t stackTopMark = 0;
+    stackTopMark = (word_t)&stackTopMark;
+    atomic_store_explicit(&self->gcEntryStackTop, (intptr_t)stackTopMark,
+                          memory_order_release);
+    size_t hits = explainRunWithWorldStopped(args);
+    atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_release);
+    return hits;
+}
+
+static NOINLINE size_t explainDispatch(HelixHeap *heap, uintptr_t queryLo,
+                                       size_t querySize, char *outBuf,
+                                       size_t outBufSize) {
+    if (outBuf != NULL && outBufSize > 0U) {
+        outBuf[0] = '\0';
+    }
+    if (heap == NULL || !heap->initialized || queryLo == 0U) {
+        return 0U;
+    }
+    MutatorThread *self = currentMutatorThread;
+    bool callerManaged =
+        (self != NULL &&
+         atomic_load_explicit(&self->state, memory_order_relaxed) ==
+             GC_MutatorThreadState_Managed);
+    ExplainCallArgs args = {heap,   queryLo,    querySize,
+                            outBuf, outBufSize, callerManaged};
+    if (!callerManaged || atomic_load_explicit(&self->gcEntryStackTop,
+                                               memory_order_relaxed) != 0) {
+        return explainRunWithWorldStopped(&args);
+    }
+    SpillCalleeSavedRegisters();
+    RegistersCapture(self->gcEntryRegisters);
+    size_t hits = explainEnterMutatorBody(self, &args);
+    memset(&self->gcEntryRegisters, 0, sizeof(self->gcEntryRegisters));
+    return hits;
+}
+
+NOINLINE size_t HelixVerify_ExplainRetention(HelixHeap *heap,
+                                             const void *targetAddr,
+                                             size_t targetSize, char *outBuf,
+                                             size_t outBufSize) {
+    return explainDispatch(heap, (uintptr_t)targetAddr, targetSize, outBuf,
+                           outBufSize);
+}
+
+NOINLINE size_t HelixVerify_ExplainRegionRetention(HelixHeap *heap,
+                                                   uint32_t regionId,
+                                                   char *outBuf,
+                                                   size_t outBufSize) {
+    if (outBuf != NULL && outBufSize > 0U) {
+        outBuf[0] = '\0';
+    }
+    if (heap == NULL || !heap->initialized ||
+        regionId >= HelixHeap_CommittedRegions(heap)) {
+        return 0U;
+    }
+    uintptr_t base =
+        HelixRegion_Base(heap->heapBase, heap->regionShift, regionId);
+    return explainDispatch(heap, base, heap->regionSize, outBuf, outBufSize);
+}
+
+#endif // !defined(SCALANATIVE_GC_HELIX_NO_MMU)
 
 #endif // defined(SCALANATIVE_GC_HELIX)

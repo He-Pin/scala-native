@@ -1,0 +1,143 @@
+package scala.scalanative.runtime.gc
+
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+
+import org.junit.Assert._
+import org.junit.Test
+
+import org.scalanative.testsuite.utils.AssertThrows.assertThrows
+
+import scala.scalanative.meta.LinktimeInfo
+import scala.scalanative.runtime.GCDiagnostics
+
+class GCDiagnosticsTest {
+
+  private def isHelix64: Boolean =
+    LinktimeInfo.garbageCollector == "helix" && !LinktimeInfo.is32BitPlatform
+
+  private def isWindowsHost: Boolean =
+    LinktimeInfo.isWindows
+
+  private def isPosixTraceHost: Boolean =
+    LinktimeInfo.isLinux || LinktimeInfo.isMac
+
+  @Test def heapDumpValidationAndExport(): Unit = {
+    assertThrows(
+      classOf[NullPointerException],
+      GCDiagnostics.dumpHeapHprof(null)
+    )
+    assertFalse(GCDiagnostics.dumpHeapHprof(""))
+    assertThrows(
+      classOf[IllegalArgumentException],
+      GCDiagnostics.setAllocSampleBytes(-1L)
+    )
+
+    val target = new File(
+      System.getProperty("java.io.tmpdir"),
+      s"sn_gc_diag_${System.nanoTime()}.hprof"
+    )
+    target.delete()
+    try {
+      if (isHelix64 && !isWindowsHost) {
+        assertTrue(
+          GCDiagnostics.dumpHeapHprof(
+            path = target.getAbsolutePath(),
+            liveOnly = true,
+            pinRoots = true
+          )
+        )
+        assertTrue(target.exists() && target.length() > 32L)
+      } else if (!isHelix64) {
+        assertFalse(
+          GCDiagnostics.dumpHeapHprof(
+            path = target.getAbsolutePath(),
+            liveOnly = true
+          )
+        )
+      }
+    } finally {
+      target.delete()
+    }
+  }
+
+  @Test def pausePerfettoAllocAndRetentionForensics(): Unit = {
+    System.gc()
+    val pauses = GCDiagnostics.recentPauses(16)
+    if (isHelix64) {
+      assertTrue(GCDiagnostics.pauseCount > 0L)
+      assertTrue(pauses.nonEmpty)
+      assertTrue(pauses(0).sequence >= 1L)
+      assertTrue(pauses(0).committedBytes >= pauses(0).freeBytes)
+
+      val holder = new Array[Object](8)
+      val payload = new Array[Byte](128)
+      holder(0) = payload
+      val report = GCDiagnostics.explainRetention(payload)
+      assertTrue(report.contains("[Helix Forensics]"))
+
+      assertTrue(GCDiagnostics.setAllocSampleBytes(2048L))
+      assertEquals(2048L, GCDiagnostics.allocSampleBytes)
+      var acc = 0
+      var i = 0
+      while (i < 512) {
+        val arr = new Array[Int](16)
+        arr(0) = i
+        acc += arr(0)
+        i += 1
+      }
+      assertTrue(acc > 0)
+      val profFile = new File(
+        System.getProperty("java.io.tmpdir"),
+        s"sn_alloc_prof_${System.nanoTime()}.prof"
+      )
+      profFile.delete()
+      try {
+        assertTrue(GCDiagnostics.dumpAllocProfile(profFile.getAbsolutePath()))
+        val text = new String(
+          Files.readAllBytes(profFile.toPath()),
+          StandardCharsets.UTF_8
+        )
+        assertTrue(text.contains("# Helix GC Allocation Profile"))
+      } finally {
+        GCDiagnostics.setAllocSampleBytes(0L)
+        profFile.delete()
+      }
+      assertEquals(0L, GCDiagnostics.allocSampleBytes)
+
+      if (isPosixTraceHost) {
+        assertTrue(GCDiagnostics.setPerfettoTraceEnabled(true))
+        assertTrue(GCDiagnostics.isPerfettoTraceEnabled)
+        System.gc()
+        val traceFile = new File(
+          System.getProperty("java.io.tmpdir"),
+          s"sn_perfetto_${System.nanoTime()}.json"
+        )
+        traceFile.delete()
+        try {
+          assertTrue(
+            GCDiagnostics.dumpPerfettoTrace(traceFile.getAbsolutePath())
+          )
+          val json = new String(
+            Files.readAllBytes(traceFile.toPath()),
+            StandardCharsets.UTF_8
+          )
+          assertTrue(json.contains("\"traceEvents\":["))
+          assertTrue(json.contains("\"HelixSTW_Work\""))
+        } finally {
+          GCDiagnostics.setPerfettoTraceEnabled(false)
+          traceFile.delete()
+        }
+        assertFalse(GCDiagnostics.isPerfettoTraceEnabled)
+      }
+    } else {
+      assertEquals(0L, GCDiagnostics.pauseCount)
+      assertEquals(0, pauses.length)
+      assertFalse(GCDiagnostics.setAllocSampleBytes(4096L))
+      assertEquals(0L, GCDiagnostics.allocSampleBytes)
+      assertFalse(GCDiagnostics.setPerfettoTraceEnabled(true))
+      assertEquals("", GCDiagnostics.explainRetention(new Object))
+    }
+  }
+}

@@ -234,7 +234,46 @@ static const HelixTestEntry kHelixTests[] = {
     {"embedded_caffeine",
      "test_cas_expected_in_heap_usage_and_stage2_clean_zero",
      test_cas_expected_in_heap_usage_and_stage2_clean_zero},
+    {"embedded_caffeine",
+     "test_perfetto_trace_tlab_alloc_sampler_and_retention_forensics",
+     test_perfetto_trace_tlab_alloc_sampler_and_retention_forensics},
 };
+
+static void verifyInterTestCleanState(const char *testName, uintptr_t mainSp) {
+    uint32_t committed = HelixHeap_CommittedRegions(&helixHeap);
+    for (uint32_t rId = 0U; rId < committed; rId++) {
+        uint32_t tpins = atomic_load_explicit(
+            &helixHeap.regions[rId].transientPinCount, memory_order_acquire);
+        if (tpins != 0U) {
+            fprintf(stderr,
+                    "FAIL [Inter-Test Guard]: %s leaked transientPinCount=%u "
+                    "on region %u\n",
+                    testName, (unsigned)tpins, (unsigned)rId);
+            abort();
+        }
+    }
+    uintptr_t stackHigh = (currentMutatorThread != NULL &&
+                           currentMutatorThread->stackBottom != NULL)
+                              ? (uintptr_t)currentMutatorThread->stackBottom
+                              : (mainSp + (1U << 20U));
+    uintptr_t stackLow = mainSp > (8U << 20U) ? (mainSp - (8U << 20U)) : 4096U;
+    mutex_lock(&helixHeap.customRoots.lock);
+    for (HelixRootNode *it = helixHeap.customRoots.head; it != NULL;
+         it = it->next) {
+        uintptr_t lo = (uintptr_t)it->low;
+        uintptr_t hi = (uintptr_t)it->high;
+        if (hi > lo && lo < stackHigh && hi > stackLow) {
+            mutex_unlock(&helixHeap.customRoots.lock);
+            fprintf(stderr,
+                    "FAIL [Inter-Test Guard]: %s leaked stack-backed "
+                    "customRoots range [%p..%p) inside stack [%p..%p)\n",
+                    testName, it->low, it->high, (void *)stackLow,
+                    (void *)stackHigh);
+            abort();
+        }
+    }
+    mutex_unlock(&helixHeap.customRoots.lock);
+}
 
 int main(int argc, char **argv) {
     const size_t total = sizeof(kHelixTests) / sizeof(kHelixTests[0]);
@@ -301,6 +340,8 @@ int main(int argc, char **argv) {
         // words from an earlier test never land inside a later test's
         // AddressSanitizer prologue redzones during conservative stack scans.
         scrubStackFrame();
+        volatile uintptr_t spProbe = 0U;
+        verifyInterTestCleanState(kHelixTests[i].name, (uintptr_t)&spProbe);
         if (profile) {
             long long dtUs = (Time_current_nanos() - t0) / 1000LL;
             printf("[PROFILE] %6lld.%03lld ms  %-17s  %s\n", dtUs / 1000LL,

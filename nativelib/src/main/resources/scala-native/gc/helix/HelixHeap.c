@@ -6,6 +6,8 @@
 #if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixHeapInternal.h"
+#include "HelixAllocProfile.h"
+#include "HelixTrace.h"
 #include "HelixVerify.h"
 #include "HelixBarrier.h"
 #include "HelixCollector.h"
@@ -1606,6 +1608,9 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     // Reserve 1 emergency region for recoverable OutOfMemoryError throwing.
     HelixStableRef_Init(&heap->stableRefs);
     HelixVerify_InitFromEnv(heap);
+    if (heap == &helixHeap) {
+        HelixAllocProfile_InitFromEnv();
+    }
     HelixMemoryControl_InitFromEnv(heap);
     HelixHeap_RefillEmergencyReserve(heap);
 
@@ -1890,6 +1895,10 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     heap->checkmarkInitRootCount = 0U;
     heap->checkmarkInitRootCap = 0U;
     HelixVerify_Shutdown(heap);
+    if (heap == &helixHeap) {
+        HelixAllocProfile_Shutdown();
+        HelixTrace_Shutdown();
+    }
     assert(atomic_load_explicit(&heap->reclaimStealsInFlight,
                                 memory_order_acquire) == 0U);
     assert(atomic_load_explicit(&heap->reclaimDrainsInFlight,
