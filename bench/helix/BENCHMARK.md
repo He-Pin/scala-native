@@ -9,6 +9,7 @@ A self-contained, repeatable benchmark and stress harness for **Scala Native Hel
 ```text
 bench/helix/
 ├── BENCHMARK.md                 # This guide
+├── PROFILER.md                  # Production profiling (Apple os_signpost, Mach VM tags, Linux ftrace, JFR, HPROF)
 ├── run.py                       # Unified single-command entrypoint & regression gate
 ├── lib/
 │   └── common.py                # Raw Helix + Commix CSV parser, os.wait4 RSS, cgroup RAM, ports
