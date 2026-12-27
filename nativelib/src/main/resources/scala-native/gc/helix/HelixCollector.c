@@ -1670,9 +1670,15 @@ void HelixCollector_CollectExplicit(HelixHeap *heap) {
     // empty/Humongous reclamation, and Phase 4 group evacuation) or Full STW
     // to complete, coalescing racing callers (e.g. `delimcc_oneshot.c`) onto a
     // single concurrent cycle instead of queuing serial Full-STW pauses.
+    // A cycle that already runs may have begun to mark, and keeps what became
+    // garbage since: it does not count. Asked before the count is read, so
+    // that a cycle ending in between leads to one more and never to none.
+    const uint64_t running =
+        atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ? 1ULL
+                                                                       : 0ULL;
     uint_fast64_t startMarkCycle = scalanative_GC_completed_mark_cycle();
     uint64_t startOldGcCount =
-        atomic_load_explicit(&heap->oldGcCount, memory_order_acquire);
+        atomic_load_explicit(&heap->oldGcCount, memory_order_acquire) + running;
     uint64_t startFullGcCount =
         atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
     uint32_t runAttempts = 0U;

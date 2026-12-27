@@ -1010,6 +1010,21 @@ test_wave2b0_verify_quarantine_stress_evac_race_jitter_and_policy(void) {
 //          Logarithmic Burst, 2.56x->1.5x Old Headroom, Lazy Pre-Touch,
 //          Evac-Time Max-Young Cap, and GC_HELIX_MODE=none Epsilon Bypass)
 // =============================================================================
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+// What the end of a concurrent Old cycle looks like to a caller that waits.
+static void *endRunningOldCycleThread(void *unused) {
+    (void)unused;
+    usleep(20000);
+    GCHooks_markStarted();
+    GCHooks_markCompleted();
+    atomic_fetch_add_explicit(&helixHeap.oldGcCount, 1ULL,
+                              memory_order_acq_rel);
+    atomic_store_explicit(&helixHeap.oldGcActive, false, memory_order_release);
+    HelixHeap_NotifyGcProgress(&helixHeap);
+    return NULL;
+}
+#endif
+
 NOINLINE void
 test_wave2b1_memory_control_cgroup_softmax_pretouch_and_epsilon(void) {
     printf("[Test 57] Wave 2B.1 HelixMemoryControl (cgroup, soft-max, "
@@ -1428,6 +1443,28 @@ test_wave2b1_memory_control_cgroup_softmax_pretouch_and_epsilon(void) {
         // Restore normal mode and run a clean Young + Full GC verifying zero
         // corruption and strictly positive gcCpuTimeNs delta accounting.
         HelixMemoryControl_SetEpsilonMode(&helixHeap, false);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+        // An explicit collection that finds a cycle already running waits for
+        // one that begins after the call: the running one keeps what became
+        // garbage since it began to mark.
+        {
+            uint64_t o1 = atomic_load_explicit(&helixHeap.oldGcCount,
+                                               memory_order_acquire);
+            uint64_t f1 = atomic_load_explicit(&helixHeap.fullGcCount,
+                                               memory_order_acquire);
+            atomic_store_explicit(&helixHeap.oldGcActive, true,
+                                  memory_order_release);
+            pthread_t endTid;
+            assert(pthread_create(&endTid, NULL, endRunningOldCycleThread,
+                                  NULL) == 0);
+            HelixCollector_CollectExplicit(&helixHeap);
+            assert(pthread_join(endTid, NULL) == 0);
+            assert(atomic_load_explicit(&helixHeap.oldGcCount,
+                                        memory_order_acquire) >= o1 + 2ULL ||
+                   atomic_load_explicit(&helixHeap.fullGcCount,
+                                        memory_order_acquire) > f1);
+        }
+#endif
         HelixMemoryControl_SetPretouchEnabled(&helixHeap, savedPretouch);
         uint64_t gcCpuBefore = atomic_load_explicit(
             &helixHeap.memCtrl.gcCpuTimeNs, memory_order_acquire);
