@@ -123,7 +123,6 @@ static HelixStackMap g_rootsStackMap;
 static uint8_t *g_rootsStackMapRaw = NULL;
 static uintptr_t g_rootsPieSlide = 0;
 
-// Direct-mapped L1 cache (512 * 16B = 8 KB) for immutable stackmap lookups.
 #if defined(__x86_64__) || defined(_M_X64)
 #define HELIX_SM_SP_REG 7u
 #define HELIX_SM_FP_REG 6u
@@ -3135,10 +3134,9 @@ bool HelixRoots_InitStackMap(void) {
                             (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
             fprintf(stderr,
                     "[HelixStatepoint] init=%d init_ms=%.2f funcs=%u recs=%u "
-                    "locs=%zu slide=0x%lx\n",
+                    "slide=0x%lx\n",
                     g_smAvailable ? 1 : 0, initMs, g_rootsStackMap.numFunctions,
-                    g_rootsStackMap.numRecords, g_rootsStackMap.locationCount,
-                    (unsigned long)g_rootsPieSlide);
+                    g_rootsStackMap.numRecords, (unsigned long)g_rootsPieSlide);
         }
         atomic_store_explicit(&g_smInitState, 2, memory_order_release);
     } else {
@@ -3157,6 +3155,14 @@ void HelixRoots_PrepareStackMap(bool callerIsMutator) {
     bool switched = helix_enterUnmanagedForGcWork(callerIsMutator);
     (void)HelixRoots_InitStackMap();
     helix_leaveUnmanagedForGcWork(switched);
+}
+
+void HelixRoots_AfterForkChild(void) {
+    if (atomic_load_explicit(&g_smInitState, memory_order_relaxed) == 2) {
+        HelixStackMap_AfterForkChild(&g_rootsStackMap);
+    } else {
+        atomic_store_explicit(&g_smInitState, 0, memory_order_relaxed);
+    }
 }
 
 bool HelixRoots_StackMapLoadedInPause(void) { return g_smLoadedInPause; }

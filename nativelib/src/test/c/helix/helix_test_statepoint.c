@@ -280,6 +280,310 @@ NOINLINE void test_stackmap_raw_stack_slot_words(void) {
     printf("  PASS (slot words are derived locations without a base)\n");
 }
 
+#define SM_MANY_RECORDS 400u
+
+// Appends a chunk like the one of an object file, with two functions and
+// `records` records, 16 bytes of code apart. Record r has 1 + r % 7 roots, the
+// first of them at sp + 8 * r.
+static void smAppendManyRecords(uint8_t *buf, size_t *off, uint64_t fnAddr,
+                                uint32_t records, uint16_t spReg) {
+    smWriteU8(buf, off, 3);
+    smWriteU8(buf, off, 0);
+    smWriteU16(buf, off, 0);
+    smWriteU32(buf, off, 2);
+    smWriteU32(buf, off, 0);
+    smWriteU32(buf, off, records);
+    for (uint32_t f = 0; f < 2; f++) {
+        smWriteU64(buf, off, fnAddr + 16ULL * f);
+        smWriteU64(buf, off, 64ULL + 16ULL * f);
+        smWriteU64(buf, off, f == 0 ? 1ULL : records - 1ULL);
+    }
+    for (uint32_t r = 0; r < records; r++) {
+        const uint16_t roots = (uint16_t)(1u + r % 7u);
+        smWriteU64(buf, off, 1ULL);
+        smWriteU32(buf, off, r == 0 ? 8u : 16u * r - 8u);
+        smWriteU16(buf, off, 0);
+        smWriteU16(buf, off, (uint16_t)(3u + 2u * roots));
+        for (int i = 0; i < 3; i++)
+            smWriteLoc(buf, off, HELIX_SM_LOC_CONSTANT, 8, 0, 0);
+        for (uint16_t i = 0; i < roots; i++) {
+            const int32_t slot = (int32_t)(8u * (r + i));
+            smWriteLoc(buf, off, HELIX_SM_LOC_INDIRECT, sizeof(void *), spReg,
+                       slot);
+            smWriteLoc(buf, off, HELIX_SM_LOC_INDIRECT, sizeof(void *), spReg,
+                       slot);
+        }
+        while ((*off & 7u) != 0)
+            buf[(*off)++] = 0;
+        smWriteU32(buf, off, 0);
+        smWriteU32(buf, off, 0);
+    }
+}
+
+static void smCheckManyRecord(const HelixStackMap *sm, uint64_t fnAddr,
+                              uint32_t r) {
+    const HelixStackMapEntry *rec =
+        HelixStackMap_FindRecord(sm, (uintptr_t)(fnAddr + 16ULL * r + 8ULL));
+    assert(rec != NULL);
+    assert(rec->numLocations == 1u + r % 7u);
+    assert(rec->stackSize == (r == 0 ? 64u : 80u));
+    assert(rec->reserved == 0);
+    const HelixStackMapLocation *locs = &sm->locations[rec->locOffset];
+    for (uint32_t i = 0; i < rec->numLocations; i++) {
+        assert(locs[i].offset == (int32_t)(8u * (r + i)));
+        assert(locs[i].locType == HELIX_SM_LOC_INDIRECT);
+        assert(locs[i].isDerived == 0);
+    }
+}
+
+// Records are decoded when they are found, so a section that ends early has to
+// be refused when it is indexed.
+NOINLINE void test_stackmap_cut_section(void) {
+    printf("[Regression] StackMap section cut at every byte...\n");
+    uint8_t whole[4096];
+    size_t size = 0;
+    // The second chunk has the lower addresses.
+    smAppendManyRecords(whole, &size, 0x500000ULL, 4, 7);
+    const size_t firstChunk = size;
+    smAppendManyRecords(whole, &size, 0x400000ULL, 8, 7);
+    assert(size <= sizeof(whole));
+    for (size_t n = 0; n <= size; n++) {
+        // A copy of its own, for the address sanitizer.
+        uint8_t *cut = (uint8_t *)malloc(n == 0 ? 1 : n);
+        assert(cut != NULL);
+        memcpy(cut, whole, n);
+        HelixStackMap sm;
+        const bool ok = HelixStackMap_Parse(&sm, cut, n);
+        // Only the padding after the last record of a chunk may be missing.
+        const bool one = n >= firstChunk - 4 && n <= firstChunk;
+        const bool both = n >= size - 4;
+        assert(ok == (one || both));
+        if (ok) {
+            for (uint32_t r = 0; r < 4; r++)
+                smCheckManyRecord(&sm, 0x500000ULL, r);
+            for (uint32_t r = 0; both && r < 8; r++)
+                smCheckManyRecord(&sm, 0x400000ULL, r);
+            assert(HelixStackMap_FindRecord(&sm, 0x500010ULL) == NULL);
+            assert(HelixStackMap_FindRecord(&sm, 0x3FFFFFULL) == NULL);
+            HelixStackMap_Destroy(&sm);
+        }
+        free(cut);
+    }
+    printf("  PASS (cut sections refused, whole chunks found)\n");
+}
+
+// A record of thousands of roots takes long to decode, so it is not left for
+// the pause that finds it.
+NOINLINE void test_stackmap_large_record_decoded_early(void) {
+    printf("[Regression] StackMap record of thousands of roots...\n");
+    enum { ROOTS = 3000 };
+    const size_t cap = 256u + ROOTS * 24u;
+    uint8_t *buf = (uint8_t *)calloc(1, cap);
+    assert(buf != NULL);
+    size_t off = 0;
+    smWriteU8(buf, &off, 3);
+    smWriteU8(buf, &off, 0);
+    smWriteU16(buf, &off, 0);
+    smWriteU32(buf, &off, 1);
+    smWriteU32(buf, &off, 0);
+    smWriteU32(buf, &off, 2);
+    smWriteU64(buf, &off, 0x800000ULL);
+    smWriteU64(buf, &off, 65536ULL);
+    smWriteU64(buf, &off, 2ULL);
+    for (uint32_t r = 0; r < 2; r++) {
+        const uint32_t roots = r == 0 ? 1u : ROOTS;
+        smWriteU64(buf, &off, 1ULL);
+        smWriteU32(buf, &off, 8u + 16u * r);
+        smWriteU16(buf, &off, 0);
+        smWriteU16(buf, &off, (uint16_t)(3u + 2u * roots));
+        for (int i = 0; i < 3; i++)
+            smWriteLoc(buf, &off, HELIX_SM_LOC_CONSTANT, 8, 0, 0);
+        for (uint32_t i = 0; i < roots; i++)
+            for (int both = 0; both < 2; both++)
+                smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, sizeof(void *), 7,
+                           (int32_t)(8u * i));
+        while ((off & 7u) != 0)
+            buf[off++] = 0;
+        smWriteU32(buf, &off, 0);
+        smWriteU32(buf, &off, 0);
+    }
+    assert(off <= cap);
+    HelixStackMap sm;
+    assert(HelixStackMap_Parse(&sm, buf, off));
+    assert(sm.entries[0].reserved == HELIX_SM_ENTRY_ENCODED);
+    assert(sm.entries[1].reserved == 0);
+    const HelixStackMapEntry *rec =
+        HelixStackMap_FindRecord(&sm, (uintptr_t)0x800018ULL);
+    assert(rec == &sm.entries[1] && rec->numLocations == ROOTS);
+    for (uint32_t i = 0; i < ROOTS; i++)
+        assert(sm.locations[rec->locOffset + i].offset == (int32_t)(8u * i));
+    rec = HelixStackMap_FindRecord(&sm, (uintptr_t)0x800008ULL);
+    assert(rec == &sm.entries[0] && rec->numLocations == 1);
+    assert(sm.locations[rec->locOffset].offset == 0);
+    HelixStackMap_Destroy(&sm);
+    free(buf);
+    printf("  PASS (large record decoded with the index)\n");
+}
+
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED)
+typedef struct SmDecoder {
+    const HelixStackMap *sm;
+    atomic_int *ready;
+    uint32_t step;
+} SmDecoder;
+
+static void *smDecodeAll(void *arg) {
+    const SmDecoder *d = (const SmDecoder *)arg;
+    atomic_fetch_add(d->ready, 1);
+    while (atomic_load(d->ready) < 4)
+        thread_yield();
+    for (uint32_t i = 0; i < SM_MANY_RECORDS; i++) {
+        const uint32_t r = i * d->step % SM_MANY_RECORDS;
+        smCheckManyRecord(d->sm, 0x700000ULL, r);
+        smCheckManyRecord(d->sm, 0x600000ULL, SM_MANY_RECORDS - 1u - r);
+    }
+    return NULL;
+}
+
+// Several threads can look for a record that no one has decoded yet.
+NOINLINE void test_stackmap_records_decoded_in_parallel(void) {
+    printf("[Regression] StackMap records first found by several threads...\n");
+    const size_t cap = 2u * SM_MANY_RECORDS * 256u;
+    uint8_t *buf = (uint8_t *)calloc(1, cap);
+    assert(buf != NULL);
+    size_t size = 0;
+    smAppendManyRecords(buf, &size, 0x700000ULL, SM_MANY_RECORDS, 7);
+    smAppendManyRecords(buf, &size, 0x600000ULL, SM_MANY_RECORDS, 7);
+    assert(size <= cap);
+    for (int round = 0; round < 20; round++) {
+        HelixStackMap sm;
+        assert(HelixStackMap_Parse(&sm, buf, size));
+        atomic_int ready = 0;
+        pthread_t threads[4];
+        SmDecoder decoders[4];
+        for (int t = 0; t < 4; t++) {
+            // Two threads in the same order, the others in orders of their own.
+            const uint32_t steps[] = {1u, 1u, 7u, 399u};
+            decoders[t] = (SmDecoder){&sm, &ready, steps[t]};
+            assert(pthread_create(&threads[t], NULL, smDecodeAll,
+                                  &decoders[t]) == 0);
+        }
+        for (int t = 0; t < 4; t++)
+            assert(pthread_join(threads[t], NULL) == 0);
+        HelixStackMap_Destroy(&sm);
+    }
+    free(buf);
+    printf("  PASS (every thread sees whole records)\n");
+}
+
+#ifndef _WIN32
+typedef struct SmForkDecoder {
+    HelixStackMap *maps;
+    int count;
+    atomic_int decoding;
+} SmForkDecoder;
+
+static void *smDecodeMaps(void *arg) {
+    SmForkDecoder *d = (SmForkDecoder *)arg;
+    for (int i = 0; i < d->count; i++) {
+        atomic_store(&d->decoding, i);
+        for (uint32_t r = 0; r < SM_MANY_RECORDS; r++)
+            smCheckManyRecord(&d->maps[i], 0x700000ULL, r);
+    }
+    return NULL;
+}
+
+// A fork copies the state of a record that another thread is decoding, but not
+// the thread, so the child has to decode the record itself.
+NOINLINE void test_stackmap_fork_while_decoding(void) {
+    printf("[Regression] StackMap fork while a record is decoded...\n");
+    const size_t cap = SM_MANY_RECORDS * 256u;
+    uint8_t *buf = (uint8_t *)calloc(1, cap);
+    assert(buf != NULL);
+    size_t size = 0;
+    smAppendManyRecords(buf, &size, 0x700000ULL, SM_MANY_RECORDS, 7);
+    assert(size <= cap);
+    enum { MAPS = 200 };
+    HelixStackMap maps[MAPS];
+    for (int round = 0; round < 10; round++) {
+        for (int i = 0; i < MAPS; i++)
+            assert(HelixStackMap_Parse(&maps[i], buf, size));
+        SmForkDecoder d = {maps, MAPS, 0};
+        pthread_t thread;
+        assert(pthread_create(&thread, NULL, smDecodeMaps, &d) == 0);
+        while (atomic_load(&d.decoding) < 5 + round)
+            thread_yield();
+        const pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            alarm(60); // ends a child that waits for the thread
+            for (int i = 0; i < MAPS; i++) {
+                HelixStackMap_AfterForkChild(&maps[i]);
+                for (uint32_t r = 0; r < SM_MANY_RECORDS; r++)
+                    smCheckManyRecord(&maps[i], 0x700000ULL, r);
+            }
+            _exit(0);
+        }
+        int status = 0;
+        assert(waitpid(pid, &status, 0) == pid);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        assert(pthread_join(thread, NULL) == 0);
+        for (int i = 0; i < MAPS; i++)
+            HelixStackMap_Destroy(&maps[i]);
+    }
+    free(buf);
+    printf("  PASS (the child decodes every record)\n");
+}
+
+// The last steps of a decoding, where a fork hardly ever falls by itself.
+NOINLINE void test_stackmap_fork_undoes_decoding(void) {
+    printf("[Regression] StackMap fork at the last steps of a decoding...\n");
+    uint8_t buf[4096];
+    memset(buf, 0, sizeof(buf));
+    size_t size = 0;
+    smAppendManyRecords(buf, &size, 0x700000ULL, 8, 7);
+    assert(size <= sizeof(buf));
+    for (int published = 0; published < 2; published++) {
+        HelixStackMap sm;
+        assert(HelixStackMap_Parse(&sm, buf, size));
+        smCheckManyRecord(&sm, 0x700000ULL, 1);
+        assert(HelixStackMap_LocationCountForTest(&sm) == 2);
+        assert(HelixStackMap_HoldDecodingForTest(&sm, (uintptr_t)0x700038ULL,
+                                                 published != 0));
+        assert(HelixStackMap_LocationCountForTest(&sm) == 6);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+        // As the map of the program, which the fork handler repairs.
+        (void)HelixRoots_InitStackMap();
+        HelixStackMap map = sm;
+        const bool wasAvailable = HelixRoots_SwapStackMapForTest(&map, true);
+#endif
+        const pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            alarm(60); // ends a child that waits for the decoding
+#if !defined(SCALANATIVE_HELIX_STATEPOINT)
+            HelixStackMap_AfterForkChild(&sm);
+#endif
+            // All roots of the records fit only if none is counted twice.
+            assert(HelixStackMap_LocationCountForTest(&sm) == 2);
+            for (uint32_t r = 0; r < 8; r++)
+                smCheckManyRecord(&sm, 0x700000ULL, r);
+            assert(HelixStackMap_LocationCountForTest(&sm) == 29);
+            _exit(0);
+        }
+        int status = 0;
+        assert(waitpid(pid, &status, 0) == pid);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+        HelixRoots_SwapStackMapForTest(&map, wasAvailable);
+#endif
+        HelixStackMap_Destroy(&sm);
+    }
+    printf("  PASS (the record is decoded again in the child)\n");
+}
+#endif
+#endif
+
 NOINLINE void test_stackmap_register_loc_and_callee_saved_relocation(void) {
     printf("[Regression] StackMap HELIX_SM_LOC_REGISTER & calleeSavedSlot relocation...\n");
     uint8_t buf[512];

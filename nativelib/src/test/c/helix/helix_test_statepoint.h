@@ -5,9 +5,16 @@
 
 void test_derived_pointer_pairing_and_zero_pin_relocation(void);
 void test_stackmap_raw_stack_slot_words(void);
+void test_stackmap_cut_section(void);
+void test_stackmap_large_record_decoded_early(void);
 void test_stackmap_register_loc_and_callee_saved_relocation(void);
 void test_stackmap_fp_indirect_relocation_and_fallback(void);
 #if defined(SCALANATIVE_MULTITHREADING_ENABLED)
+void test_stackmap_records_decoded_in_parallel(void);
+#ifndef _WIN32
+void test_stackmap_fork_while_decoding(void);
+void test_stackmap_fork_undoes_decoding(void);
+#endif
 void test_parallel_root_scan_cursor_stealing(void);
 void test_stack_root_frame_relocation_and_unwind(void);
 void test_vt_stack_roots_swap_and_watermark_disarm(void);

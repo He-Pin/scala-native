@@ -236,6 +236,19 @@ static const HelixTestEntry kHelixTests[] = {
      test_derived_pointer_pairing_and_zero_pin_relocation},
     {"statepoint", "test_stackmap_raw_stack_slot_words",
      test_stackmap_raw_stack_slot_words},
+    {"statepoint", "test_stackmap_cut_section", test_stackmap_cut_section},
+    {"statepoint", "test_stackmap_large_record_decoded_early",
+     test_stackmap_large_record_decoded_early},
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED)
+    {"statepoint", "test_stackmap_records_decoded_in_parallel",
+     test_stackmap_records_decoded_in_parallel},
+#ifndef _WIN32
+    {"statepoint", "test_stackmap_fork_while_decoding",
+     test_stackmap_fork_while_decoding},
+    {"statepoint", "test_stackmap_fork_undoes_decoding",
+     test_stackmap_fork_undoes_decoding},
+#endif
+#endif
     {"statepoint", "test_stackmap_register_loc_and_callee_saved_relocation",
      test_stackmap_register_loc_and_callee_saved_relocation},
     {"statepoint", "test_stackmap_fp_indirect_relocation_and_fallback",

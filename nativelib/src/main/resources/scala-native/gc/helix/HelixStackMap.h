@@ -26,6 +26,11 @@ typedef enum HelixStackMapLocType {
 // `[curSp + stackSize - sizeof(void *)]` (x86_64: `push %rbp; mov %rsp, %rbp`).
 #define HELIX_SM_ENTRY_FP_AT_TOP 1u
 
+// Set in HelixStackMapEntry.reserved until HelixStackMap_FindRecord first
+// returns the entry: its locations are not decoded yet, and locOffset is the
+// place of the record in the section, in units of 8 bytes.
+#define HELIX_SM_ENTRY_ENCODED 0x8000u
+
 // Number of DWARF registers tracked by the callee-saved slot table during
 // exact frame unwind (covers x86_64 rbx/rbp/r12-r15 and AArch64 x19-x28).
 #define HELIX_SM_CALLEE_SAVED_REGS 32u
@@ -47,7 +52,7 @@ typedef struct HelixStackMapLocation {
 #define HELIX_SM_HASH_EMPTY UINT32_MAX
 
 // Compact SoA record payload (12 bytes; returnAddr stored separately in
-// HelixStackMap.returnAddrs for 8 keys/cache-line binary search & O(1) hash).
+// HelixStackMap.returnAddrs, which the hash table looks into).
 typedef struct HelixStackMapEntry {
     uint32_t stackSize;
     uint32_t locOffset;
@@ -55,21 +60,21 @@ typedef struct HelixStackMapEntry {
     uint16_t reserved;
 } HelixStackMapEntry;
 
+struct HelixStackMapSource; // the section, for the records not decoded yet
+
 typedef struct HelixStackMap {
-    const uint8_t *raw;
-    size_t rawSize;
+    struct HelixStackMapSource *source;
     uint32_t numFunctions;
     uint32_t numConstants;
     uint32_t numRecords;
     uintptr_t minReturnAddr;
     uintptr_t maxReturnAddr;
-    uintptr_t *returnAddrs;      // sorted, parallel to entries (SoA)
-    HelixStackMapEntry *entries; // sorted by returnAddr
+    uintptr_t *returnAddrs;      // in section order, parallel to entries
+    HelixStackMapEntry *entries; // only for entries from FindRecord
     size_t entryCount;
     uint32_t *hashSlots;         // power-of-2 open-addressing table -> entryIdx
     uint32_t hashMask;           // tableSize - 1
-    HelixStackMapLocation *locations;
-    size_t locationCount;
+    HelixStackMapLocation *locations; // of the records decoded so far
 } HelixStackMap;
 
 // Visitor receives the exact address of a live stack root slot (`Object **`)
@@ -79,16 +84,29 @@ typedef struct HelixStackMap {
 typedef void (*HelixStackRootSlotVisitor)(void **slot, bool isDerived,
                                           void **baseSlot, void *ctx);
 
-// Parse an LLVM StackMap v3 section into a binary-searchable index.
+// Index the records of an LLVM StackMap v3 section by return address.
 // Returns true on success, false if malformed or unsupported version.
+// The section has to stay in place until HelixStackMap_Destroy, because records
+// are decoded when they are first found.
 bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size);
 
-// Release memory allocated by HelixStackMap_Parse.
+// Release what HelixStackMap_Parse or HelixStackMap_LoadFromSelfElf holds.
 void HelixStackMap_Destroy(HelixStackMap *map);
 
+// Undo, in the child of a fork, the decoding of a record by a thread that the
+// child doesn't have.
+void HelixStackMap_AfterForkChild(HelixStackMap *map);
+#if defined(GC_ASSERTIONS)
+// Leaves the first record of `returnAddr` as a thread leaves it that is about
+// to finish decoding it, with its flags published or not.
+bool HelixStackMap_HoldDecodingForTest(HelixStackMap *map, uintptr_t returnAddr,
+                                       bool published);
+size_t HelixStackMap_LocationCountForTest(const HelixStackMap *map);
+#endif
+
 // Strip AArch64 pointer authentication (PAC) and top-byte ignore (TBI) tag bits
-// from a return address before subtracting PIE slide or binary-searching the
-// stackmap table. No-op on other architectures.
+// from a return address before subtracting PIE slide or searching the stackmap
+// table. No-op on other architectures.
 static inline uintptr_t HelixStackMap_StripReturnAddr(uintptr_t addr) {
 #if defined(__aarch64__) || defined(_M_ARM64)
 #if defined(__PTRAUTH__) && defined(__has_builtin) &&                          \
@@ -105,7 +123,8 @@ static inline uintptr_t HelixStackMap_StripReturnAddr(uintptr_t addr) {
 #endif
 }
 
-// Binary-search for the stackmap record matching an exact callsite return IP.
+// Find the stackmap record matching an exact callsite return IP. Threads can
+// call this at the same time.
 const HelixStackMapEntry *HelixStackMap_FindRecord(const HelixStackMap *map,
                                                    uintptr_t returnAddr);
 
@@ -119,7 +138,7 @@ size_t HelixStackMap_VisitEntryRootsWithRegs(
     HelixStackRootSlotVisitor visitor, void *ctx);
 
 // Visit every relocatable stack root slot (`void **`) for an already-located
-// stackmap entry without repeating binary search.
+// stackmap entry without searching again.
 size_t HelixStackMap_VisitEntryRoots(const HelixStackMap *map,
                                      const HelixStackMapEntry *entry,
                                      uintptr_t framePtr, uintptr_t stackPtr,

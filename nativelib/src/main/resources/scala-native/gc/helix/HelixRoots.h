@@ -126,6 +126,8 @@ bool HelixRoots_InitStackMap(void);
 // Load the stack map ahead of a pause that scans thread stacks. The load takes
 // time in proportion to the size of the program, so no mutator may wait for it.
 void HelixRoots_PrepareStackMap(bool callerIsMutator);
+// The child of a fork may have to finish what another thread had begun.
+void HelixRoots_AfterForkChild(void);
 // True if the stack map was loaded while the mutators were stopped.
 bool HelixRoots_StackMapLoadedInPause(void);
 // The pause copies the objects that the exact slots point to, also when no

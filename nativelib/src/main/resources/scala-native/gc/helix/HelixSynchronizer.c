@@ -23,6 +23,7 @@
 #include "HelixSynchronizer.h"
 #include "HelixMutator.h"
 #include "HelixHeap.h"
+#include "HelixRoots.h"
 #include "HelixAllocProfile.h"
 #include "HelixSwar.h"
 #include "HelixTrace.h"
@@ -1513,6 +1514,9 @@ static void afterForkChild(void) {
     atomic_store_explicit(&HelixSynchronizer_lifecycleWaiters, 0,
                           memory_order_relaxed);
     HelixMutatorThreads_AfterForkChild();
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    HelixRoots_AfterForkChild();
+#endif
     HelixHeap_AfterForkChild(&helixHeap);
     // Synchronize safepoint action bits AFTER `HelixHeap_AfterForkChild` resets
     // `stressMode = HELIX_STRESS_NONE` so `HELIX_SP_ACTION_STRESS` cannot be
