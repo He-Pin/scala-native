@@ -432,5 +432,6 @@ void test_scoped_pin_and_movable_stable_ref(void);
 void test_idle_periodic_monotonic_trace_and_shutdown(void);
 void test_green_tea_live_fifo_overflow_pack_and_muzzy_priority(void);
 void test_cas_witness_card_corpse_prune_and_special_raw_ptr_pin(void);
+void test_trace_close_race_shutdown_flush_and_atomic_clear_cards(void);
 
 #endif // HELIX_TEST_COMMON_H

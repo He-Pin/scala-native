@@ -214,15 +214,37 @@ HELIX_INTERNAL void HelixTrace_ConcEnd(HelixTraceConcPhase phase,
 
 #elif defined(__linux__)
 
+#include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <unistd.h>
 
 // Zero-allocation Linux ftrace `trace_marker` writer emitting Perfetto /
 // Systrace `B|<pid>|<name>` and `E|<pid>` events. Strictly opt-in via
 // `GC_HELIX_FTRACE=1` (or `GC_HELIX_FTRACE_PATH=<path>`) so default overhead
 // is a single predicted-not-taken atomic load.
+#define HELIX_FTRACE_CLOSING_BIT (1U << 30)
 static _Atomic(int) g_helixFtraceFd = -1;
+static _Atomic(uint32_t) g_helixFtraceWriters = 0U;
+static _Atomic(uint32_t) g_helixFtraceLifecycleLock = 0U;
 static _Atomic(uint64_t) g_helixTraceSid = 1ULL;
+
+static void helixTraceLockLifecycle(void) {
+    uint32_t spins = 0U;
+    while (atomic_exchange_explicit(&g_helixFtraceLifecycleLock, 1U,
+                                    memory_order_acquire) != 0U) {
+        if (spins < 64U) {
+            spins++;
+        } else {
+            sched_yield();
+        }
+    }
+}
+
+static void helixTraceUnlockLifecycle(void) {
+    atomic_store_explicit(&g_helixFtraceLifecycleLock, 0U,
+                          memory_order_release);
+}
 
 static char *helixTraceCopyStr(char *dst, const char *src) {
     while (*src != '\0') {
@@ -244,10 +266,38 @@ static char *helixTraceWriteU64(char *dst, uint64_t value) {
     return dst;
 }
 
+static void helixTraceWriteFull(int fd, const char *buf, size_t len) {
+    size_t off = 0U;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
 static void helixTraceWriteEvent(char kind, const char *name, int phase,
                                  bool withPhase) {
+    if (__builtin_expect(
+            atomic_load_explicit(&g_helixFtraceFd, memory_order_acquire) < 0,
+            1)) {
+        return;
+    }
+    uint32_t prev = atomic_fetch_add_explicit(&g_helixFtraceWriters, 1U,
+                                              memory_order_acq_rel);
+    if ((prev & HELIX_FTRACE_CLOSING_BIT) != 0U) {
+        atomic_fetch_sub_explicit(&g_helixFtraceWriters, 1U,
+                                  memory_order_release);
+        return;
+    }
     int fd = atomic_load_explicit(&g_helixFtraceFd, memory_order_acquire);
-    if (__builtin_expect(fd < 0, 1)) {
+    if (fd < 0) {
+        atomic_fetch_sub_explicit(&g_helixFtraceWriters, 1U,
+                                  memory_order_release);
         return;
     }
     char buf[128];
@@ -265,8 +315,8 @@ static void helixTraceWriteEvent(char kind, const char *name, int phase,
         }
     }
     *p++ = '\n';
-    ssize_t written = write(fd, buf, (size_t)(p - buf));
-    (void)written;
+    helixTraceWriteFull(fd, buf, (size_t)(p - buf));
+    atomic_fetch_sub_explicit(&g_helixFtraceWriters, 1U, memory_order_release);
 }
 
 static const char *helixTraceConcName(HelixTraceConcPhase phase) {
@@ -303,24 +353,49 @@ HELIX_INTERNAL void HelixTrace_Init(void) {
         }
     }
     if (fd >= 0) {
+        helixTraceLockLifecycle();
         int expected = -1;
         if (!atomic_compare_exchange_strong_explicit(
                 &g_helixFtraceFd, &expected, fd, memory_order_acq_rel,
                 memory_order_acquire)) {
+            helixTraceUnlockLifecycle();
             close(fd);
+            return;
         }
+        helixTraceUnlockLifecycle();
     }
 }
 
 HELIX_INTERNAL void HelixTrace_Shutdown(void) {
+    helixTraceLockLifecycle();
+    atomic_fetch_or_explicit(&g_helixFtraceWriters, HELIX_FTRACE_CLOSING_BIT,
+                             memory_order_acq_rel);
     int fd =
         atomic_exchange_explicit(&g_helixFtraceFd, -1, memory_order_acq_rel);
+    uint32_t spins = 0U;
+    while ((atomic_load_explicit(&g_helixFtraceWriters, memory_order_acquire) &
+            ~HELIX_FTRACE_CLOSING_BIT) != 0U) {
+        if (spins < 64U) {
+            spins++;
+        } else {
+            sched_yield();
+        }
+    }
     if (fd >= 0) {
         close(fd);
     }
+    atomic_fetch_and_explicit(&g_helixFtraceWriters, ~HELIX_FTRACE_CLOSING_BIT,
+                              memory_order_release);
+    helixTraceUnlockLifecycle();
 }
 
 HELIX_INTERNAL void HelixTrace_AfterForkChild(void) {
+    // Only the fork()-calling thread survives in the child process; reset
+    // parent lifecycle/writer counts directly without waiting on vanished
+    // peers.
+    atomic_store_explicit(&g_helixFtraceLifecycleLock, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&g_helixFtraceWriters, 0U, memory_order_relaxed);
     int fd =
         atomic_exchange_explicit(&g_helixFtraceFd, -1, memory_order_acq_rel);
     if (fd >= 0) {

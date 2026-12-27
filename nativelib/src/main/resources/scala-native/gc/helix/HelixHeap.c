@@ -4289,26 +4289,45 @@ void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
     }
     HelixRegion_ResetLifecycleFlags(
         &heap->regions[regionId], HELIX_REGION_FLAG_NONE, memory_order_release);
-    memset(&heap->cardTable[startCard], 0, cardsPerRegion);
+    uint8_t *activeCards = atomic_load_explicit(
+        (_Atomic(uint8_t *) *)&heap->cardTable, memory_order_acquire);
+    if (activeCards != NULL) {
+        memset(&activeCards[startCard], 0, cardsPerRegion);
+    }
     // Every auxiliary card-table buffer must remain zero-invariant for a
     // reclaimed region: O(1) table swaps rotate these buffers into the active
     // cardTable, so clearing only the currently active buffer would let stale
     // dirty cards from a previous life resurface after a region is recycled.
-    if (HelixHeap_HasYoungMetadata(heap) && heap->cardSnapshot != NULL) {
-        memset(&heap->cardSnapshot[startCard], 0, cardsPerRegion);
+    if (HelixHeap_HasYoungMetadata(heap)) {
+        uint8_t *cardSnap = atomic_load_explicit(
+            (_Atomic(uint8_t *) *)&heap->cardSnapshot, memory_order_acquire);
+        if (cardSnap != NULL) {
+            memset(&cardSnap[startCard], 0, cardsPerRegion);
+        }
     }
     if (UNLIKELY(clearOldTables) && HelixHeap_HasOldMetadata(heap)) {
-        if (heap->oldGroupDrainCards != NULL) {
-            memset(&heap->oldGroupDrainCards[startCard], 0, cardsPerRegion);
+        uint8_t *drainCards = atomic_load_explicit(
+            (_Atomic(uint8_t *) *)&heap->oldGroupDrainCards,
+            memory_order_acquire);
+        if (drainCards != NULL) {
+            memset(&drainCards[startCard], 0, cardsPerRegion);
         }
-        if (heap->oldGroupCardSnapshot != NULL) {
-            memset(&heap->oldGroupCardSnapshot[startCard], 0, cardsPerRegion);
+        uint8_t *oldCardSnap = atomic_load_explicit(
+            (_Atomic(uint8_t *) *)&heap->oldGroupCardSnapshot,
+            memory_order_acquire);
+        if (oldCardSnap != NULL) {
+            memset(&oldCardSnap[startCard], 0, cardsPerRegion);
         }
-        if (heap->oldDeltaCards != NULL) {
-            memset(&heap->oldDeltaCards[startCard], 0, cardsPerRegion);
+        uint8_t *deltaCards = atomic_load_explicit(
+            (_Atomic(uint8_t *) *)&heap->oldDeltaCards, memory_order_acquire);
+        if (deltaCards != NULL) {
+            memset(&deltaCards[startCard], 0, cardsPerRegion);
         }
-        if (heap->oldGroupDeltaSnap != NULL) {
-            memset(&heap->oldGroupDeltaSnap[startCard], 0, cardsPerRegion);
+        uint8_t *deltaSnap =
+            atomic_load_explicit((_Atomic(uint8_t *) *)&heap->oldGroupDeltaSnap,
+                                 memory_order_acquire);
+        if (deltaSnap != NULL) {
+            memset(&deltaSnap[startCard], 0, cardsPerRegion);
         }
         if (heap->liveBitmap.words != NULL) {
             HelixBitmap_ClearAlignedRange(&heap->liveBitmap, startGranule,

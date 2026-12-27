@@ -113,7 +113,7 @@ REQUIRE_HERD7=1 ./scripts/check-helix-herd7.sh               # Layer 7 herd7 10 
 REQUIRE_LIBFUZZER=1 ./scripts/check-helix-libfuzzer.sh       # Layer 7 libFuzzer + ASan/UBSan state-machine fuzzer (wide)
 REQUIRE_LIBFUZZER=1 ./scripts/check-helix-libfuzzer.sh --compressed  # Layer 7 libFuzzer (32-bit compressed refs)
 
-# 2. Host C Unit & Concurrency Test Matrix (95/95 tests: default, compressed Shift=3/4, sanitizers)
+# 2. Host C Unit & Concurrency Test Matrix (96/96 tests: default, compressed Shift=3/4, sanitizers)
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --compressed
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --compressed-shift4
@@ -140,10 +140,10 @@ for tgt in armv7k-apple-watchos8.0 arm64_32-apple-watchos8.0; do
 done
 
 # 4. Real Linux Docker Verification (64-bit x86_64 + 32-bit i386 MT + 32-bit i386 ST No-MMU symbol purity)
-# 4a. Linux 6.8 x86_64 C test suite (95/95 PASS; exercises membarrier=enabled & Linux futex):
+# 4a. Linux 6.8 x86_64 C test suite (96/96 PASS; exercises membarrier=enabled & Linux futex):
 docker run --rm --platform linux/amd64 -v "$PWD:/work" -w /work genmc/genmc:latest bash -c \
   'TMPDIR=/work/target/Debug ./scripts/test-helix-c.sh && rm -rf /work/target/Debug/helix_gc_test* /work/core /work/qemu_helix_gc_test*.core'
-# 4b. Real 32-bit i386/alpine Linux full C test suite (95/95 PASS) + ST No-MMU 0-mmap/0-pthread symbol audit:
+# 4b. Real 32-bit i386/alpine Linux full C test suite (96/96 PASS) + ST No-MMU 0-mmap/0-pthread symbol audit:
 docker run --rm --platform linux/386 -v "$PWD:/work" -w /work helix-i386-dev:local sh -c '
   set -e
   TMPDIR=/work/target/Debug CC=clang ./scripts/test-helix-c.sh

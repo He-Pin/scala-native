@@ -84,4 +84,30 @@ class BacktraceTest {
     // Fails on Windows while a file is open
     Seq(headerOnly, Paths.get(stripped)).foreach(Files.delete(_))
   }
+
+  @Test def highBitReturnAddressAndLargeArrayElementOffsets(): Unit = {
+    assertNotNull(Backtrace.decodePosition(0L))
+    assertNotNull(Backtrace.decodePosition(Long.MinValue))
+    if (!LinktimeInfo.is32BitPlatform) {
+      val idx2GiB = 1 << 28 // 268,435,456 -> 8 * idx2GiB == +2,147,483,648L
+      val la = new scala.Array[Long](1).asInstanceOf[LongArray]
+      val lDiff =
+        Intrinsics.castRawPtrToLong(la.atRawUnsafe(idx2GiB)) -
+          Intrinsics.castRawPtrToLong(la.atRawUnsafe(0))
+      assertEquals(2147483648L, lDiff)
+
+      val da = new scala.Array[Double](1).asInstanceOf[DoubleArray]
+      val dDiff =
+        Intrinsics.castRawPtrToLong(da.atRawUnsafe(idx2GiB)) -
+          Intrinsics.castRawPtrToLong(da.atRawUnsafe(0))
+      assertEquals(2147483648L, dDiff)
+
+      val oa = new scala.Array[AnyRef](1).asInstanceOf[ObjectArray]
+      val idxObj = 1 << 29
+      val oDiff =
+        Intrinsics.castRawPtrToLong(oa.atRawUnsafe(idxObj)) -
+          Intrinsics.castRawPtrToLong(oa.atRawUnsafe(0))
+      assertEquals(oa.stride.toLong * idxObj.toLong, oDiff)
+    }
+  }
 }

@@ -1,5 +1,8 @@
 #include "externalThreads.h"
 #include "externalThreadGC.h"
+#ifndef _WIN32
+#include <sched.h>
+#endif
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +40,15 @@ enum {
     RuntimeShutdown
 };
 static atomic_int runtimeState;
+static atomic_size_t exitingExternalThreads;
+
+static void yieldForExitingThreads(void) {
+#ifdef _WIN32
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+}
 
 static void onThreadExit(void *raw);
 void scalanative_threads_init_failed(void);
@@ -449,8 +461,12 @@ static void onThreadExit(void *raw) {
     ExternalThread *record = raw;
     if (record == NULL)
         return;
-    int state = atomic_load_explicit(&runtimeState, memory_order_acquire);
+    atomic_fetch_add_explicit(&exitingExternalThreads, 1U,
+                              memory_order_seq_cst);
+    int state = atomic_load_explicit(&runtimeState, memory_order_seq_cst);
     if (state == RuntimeShuttingDown || state == RuntimeShutdown) {
+        atomic_fetch_sub_explicit(&exitingExternalThreads, 1U,
+                                  memory_order_release);
         freeRecord(record);
         return;
     }
@@ -464,10 +480,15 @@ static void onThreadExit(void *raw) {
         lockOwnership();
         bool owns = owner == record;
         unlockOwnership();
-        if (owns)
+        if (owns) {
+            atomic_fetch_sub_explicit(&exitingExternalThreads, 1U,
+                                      memory_order_release);
             return;
+        }
 #endif
         freeRecord(record);
+        atomic_fetch_sub_explicit(&exitingExternalThreads, 1U,
+                                  memory_order_release);
         return;
     }
     /* POSIX clears its key before invoking the destructor. Restore it while
@@ -493,6 +514,8 @@ static void onThreadExit(void *raw) {
     currentThreadInfo.isInitialized = false;
     clearRecord();
     retireIdentity(record);
+    atomic_fetch_sub_explicit(&exitingExternalThreads, 1U,
+                              memory_order_release);
     return;
 #else
     lockOwnership();
@@ -502,6 +525,8 @@ static void onThreadExit(void *raw) {
         retireIdentity(record);
         unlockOwnership();
         clearRecord();
+        atomic_fetch_sub_explicit(&exitingExternalThreads, 1U,
+                                  memory_order_release);
         return;
     }
     owner = record;
@@ -510,6 +535,8 @@ static void onThreadExit(void *raw) {
     if (bind(record) != SCALANATIVE_THREAD_SUCCESS)
         fatal("thread exit registration failure");
     destroyBound(record);
+    atomic_fetch_sub_explicit(&exitingExternalThreads, 1U,
+                              memory_order_release);
 }
 
 /* Called by generated bootstrap code, not by a host. */
@@ -618,7 +645,7 @@ int scalanative_deinit(void) {
         }
         if (atomic_compare_exchange_strong_explicit(
                 &runtimeState, &state, RuntimeShuttingDown,
-                memory_order_acq_rel, memory_order_acquire)) {
+                memory_order_seq_cst, memory_order_acquire)) {
             break;
         }
     }
@@ -648,6 +675,11 @@ int scalanative_deinit(void) {
         unlockOwnership();
 #endif
         freeRecord(record);
+    }
+
+    while (atomic_load_explicit(&exitingExternalThreads,
+                                memory_order_seq_cst) != 0U) {
+        yieldForExitingThreads();
     }
 
     scalanative_GC_shutdown();

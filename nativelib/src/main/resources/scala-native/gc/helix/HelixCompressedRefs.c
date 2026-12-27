@@ -502,21 +502,13 @@ NOINLINE bool scalanative_GC_helix_atomic_cas_ref(void *slot,
                     (resolved != witness || weak)) {
                     continue;
                 }
-                atomic_store_explicit(expAtm, resolved, memory_order_relaxed);
-                if (resolved != NULL &&
-                    UNLIKELY(HelixHeap_ContainsPtr(heap, expectedPtr))) {
-                    HelixBarrier_MarkCardsRange(heap, (uintptr_t)expectedPtr,
-                                                sizeof(void *));
-                }
+                HelixBarrier_WriteFailedCasExpected(
+                    heap, expectedPtr, origExpected, (uintptr_t)resolved);
                 return false;
             }
         }
-        atomic_store_explicit(expAtm, witness, memory_order_relaxed);
-        if (witness != NULL &&
-            UNLIKELY(HelixHeap_ContainsPtr(heap, expectedPtr))) {
-            HelixBarrier_MarkCardsRange(heap, (uintptr_t)expectedPtr,
-                                        sizeof(void *));
-        }
+        HelixBarrier_WriteFailedCasExpected(heap, expectedPtr, origExpected,
+                                            (uintptr_t)witness);
         return false;
     }
 #else
