@@ -220,6 +220,8 @@ typedef struct HelixMutatorThread {
     uintptr_t tlabSampleLastCursor;
     uint64_t allocSampleRemBytes;
     uint64_t allocSampleRng;
+    // Cold-tail cached OS thread stack reservation size (for O(1) footprint).
+    size_t stackReservedBytes;
 } HelixMutatorThread;
 
 // HelixAllocInline.h of the statepoint plugin takes small objects and arrays

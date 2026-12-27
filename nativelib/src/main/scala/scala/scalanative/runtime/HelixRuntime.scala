@@ -3,7 +3,7 @@ package runtime
 
 import scala.scalanative.annotation.alwaysinline
 import scala.scalanative.meta.LinktimeInfo.{
-  isCompactObjectHeadersEnabled, isMultithreadingEnabled
+  is32BitPlatform, isCompactObjectHeadersEnabled, isMultithreadingEnabled
 }
 import scala.scalanative.runtime.Intrinsics._
 import scala.scalanative.runtime.ffi.stdatomic._
@@ -15,6 +15,73 @@ import scala.scalanative.runtime.ffi.stdatomic.memory_order._
  *  = identity hash, `bits 0..2` = monitor state).
  */
 private[runtime] object HelixRuntime {
+  private final val ForwardingTag = 0x3
+  private final val EvacSyncTag = 0x7
+
+  /** Under non-compact object headers (`USES_SEPARATE_LOCKWORD`), resolves a
+   *  `lockWordRef` across concurrent evacuation: follows any sealed From-Space
+   *  lock word (`0x3`) to its To-Space copy's `lockWordRef` and waits out the
+   *  brief To-Space `EvacSyncTag` (`0x7`) handoff window until the evacuator
+   *  release-stores the settled lock word.
+   */
+  @noinline private[runtime] def resolveSeparateLockWordRefSlow(
+      initialRef: RawPtr
+  ): RawPtr = {
+    var ref = initialRef
+    var cur = atomic_load_int(ref, memory_order_acquire)
+    var looping = (cur & ForwardingTag) == ForwardingTag
+    while (looping) {
+      if (cur == EvacSyncTag) {
+        NativeThread.onSpinWait()
+        cur = atomic_load_int(ref, memory_order_acquire)
+        looping = (cur & ForwardingTag) == ForwardingTag
+      } else {
+        val objPtr = elemRawPtr(
+          ref,
+          castIntToRawSize(-MemoryLayout.Object.LockWordOffset)
+        )
+        val hdr = atomic_load_intptr(objPtr, memory_order_acquire)
+        if (is32BitPlatform) {
+          val h32 = castRawPtrToInt(hdr)
+          if ((h32 & ForwardingTag) == ForwardingTag) {
+            ref = elemRawPtr(
+              castIntToRawPtr(h32 & ~ForwardingTag),
+              castIntToRawSize(MemoryLayout.Object.LockWordOffset)
+            )
+            cur = atomic_load_int(ref, memory_order_acquire)
+            looping = (cur & ForwardingTag) == ForwardingTag
+          } else {
+            looping = false
+          }
+        } else {
+          val h64 = castRawPtrToLong(hdr)
+          if ((h64 & 3L) == 3L) {
+            ref = elemRawPtr(
+              castLongToRawPtr(h64 & ~3L),
+              castIntToRawSize(MemoryLayout.Object.LockWordOffset)
+            )
+            cur = atomic_load_int(ref, memory_order_acquire)
+            looping = (cur & ForwardingTag) == ForwardingTag
+          } else {
+            looping = false
+          }
+        }
+      }
+    }
+    ref
+  }
+
+  @noinline private[runtime] def loadSeparateLockWordSlow(
+      initialRef: RawPtr
+  ): Int = {
+    var ref = resolveSeparateLockWordRefSlow(initialRef)
+    var cur = atomic_load_int(ref, memory_order_acquire)
+    while ((cur & ForwardingTag) == ForwardingTag) {
+      ref = resolveSeparateLockWordRefSlow(ref)
+      cur = atomic_load_int(ref, memory_order_acquire)
+    }
+    cur
+  }
 
   /** Reads the 29-bit header identity hash using a relaxed atomic load
    *  (`Object.hashCode` fast path), falling back to `GC.Helix.identityHashCode`
@@ -64,16 +131,25 @@ private[runtime] object HelixRuntime {
       stateMask: Int,
       state: Int
   ): Unit = {
-    var cur = atomic_load_int(lockWordRef, memory_order_relaxed)
+    var targetRef = lockWordRef
+    var cur = atomic_load_int(targetRef, memory_order_relaxed)
     val expectedPtr = stackalloc[Int]()
     var done = false
     while (!done) {
-      val next = (cur & ~stateMask) | state
-      storeInt(expectedPtr, cur)
-      if (atomic_compare_exchange_int(lockWordRef, expectedPtr, next))
-        done = true
-      else
-        cur = loadInt(expectedPtr)
+      val redirected =
+        if (isCompactObjectHeadersEnabled) false
+        else (cur & ForwardingTag) == ForwardingTag
+      if (redirected) {
+        targetRef = resolveSeparateLockWordRefSlow(targetRef)
+        cur = atomic_load_int(targetRef, memory_order_acquire)
+      } else {
+        val next = (cur & ~stateMask) | state
+        storeInt(expectedPtr, cur)
+        if (atomic_compare_exchange_int(targetRef, expectedPtr, next))
+          done = true
+        else
+          cur = loadInt(expectedPtr)
+      }
     }
   }
 
@@ -86,18 +162,25 @@ private[runtime] object HelixRuntime {
       expected: Int,
       state: Int
   ): Boolean = {
+    var targetRef = lockWordRef
     val expectedPtr = stackalloc[Int]()
-    var cur = atomic_load_int(lockWordRef, memory_order_relaxed)
+    var cur = atomic_load_int(targetRef, memory_order_relaxed)
     var done = false
     var succeeded = false
     while (!done) {
-      if ((cur & stateMask) != expected) {
+      val redirected =
+        if (isCompactObjectHeadersEnabled) false
+        else (cur & ForwardingTag) == ForwardingTag
+      if (redirected) {
+        targetRef = resolveSeparateLockWordRefSlow(targetRef)
+        cur = atomic_load_int(targetRef, memory_order_acquire)
+      } else if ((cur & stateMask) != expected) {
         done = true
       } else {
         val hashBits = cur & ~stateMask
         storeInt(expectedPtr, cur)
         if (atomic_compare_exchange_int(
-              lockWordRef,
+              targetRef,
               expectedPtr,
               hashBits | state
             )) {

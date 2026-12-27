@@ -402,8 +402,8 @@ static bool hprofGrowClassTable(HprofWriter *w) {
         newCap > (SIZE_MAX / sizeof(HprofClassEntry))) {
         return false;
     }
-    HprofClassEntry *next =
-        (HprofClassEntry *)calloc(newCap, sizeof(HprofClassEntry));
+    HprofClassEntry *next = (HprofClassEntry *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, newCap, sizeof(HprofClassEntry));
     if (next == NULL) {
         return false;
     }
@@ -419,7 +419,8 @@ static bool hprofGrowClassTable(HprofWriter *w) {
         next[idx] = w->classes[i];
     }
     if (w->classesHeapOwned) {
-        free(w->classes);
+        HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, w->classes,
+                            w->classCap * sizeof(HprofClassEntry));
     }
     w->classes = next;
     w->classCap = newCap;
@@ -1976,7 +1977,8 @@ static bool hprofStreamUnderSTW(HelixHeap *heap, HprofSink sink,
     }
 
     if (w.classesHeapOwned) {
-        free(w.classes);
+        HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, w.classes,
+                            w.classCap * sizeof(HprofClassEntry));
         w.classes = NULL;
     }
     return !w.failed;

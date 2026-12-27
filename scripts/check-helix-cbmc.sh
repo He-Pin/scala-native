@@ -442,6 +442,8 @@ register_case 20 1 "HelixRegion Conservation HotFreeMag + BatchDefer --64" "cbmc
 register_case 20 1 "HelixRegion Conservation HotFreeMag + BatchDefer --32 (i386)" "cbmc_region_conservation_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CONSERVATION_MODE=3 --32 --arch i386
 register_case 50 0 "HelixStableRef 64-Slot Bitmap & Decode --64" "cbmc_stable_ref_harness.c" "" --drop-unused-functions
 register_case 50 0 "HelixStableRef 64-Slot Bitmap & Decode --32 (i386)" "cbmc_stable_ref_harness.c" "" --drop-unused-functions --32 --arch i386
+register_case 21 1 "HelixSeparateLockWord 4-Phase Evac Handoff --64 (16B hdr)" "cbmc_separate_lockword_harness.c" "HelixObject_AssertLockWords.0:2" --drop-unused-functions -DHELIX_CBMC_COMPACT_CLASS_REF=1
+register_case 21 1 "HelixSeparateLockWord 4-Phase Evac Handoff --32 (8B hdr)" "cbmc_separate_lockword_harness.c" "HelixObject_AssertLockWords.0:2" --drop-unused-functions --32 --arch i386
 
 if [[ "$CASE_IDX" -le 0 ]]; then
   echo "ERROR: zero CBMC cases registered (vacuous configuration)!" >&2

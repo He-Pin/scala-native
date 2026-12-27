@@ -39,9 +39,52 @@ static inline uint8_t helixDecayGraceTicksLocked(const HelixHeap *heap,
     return 2U;
 }
 
+static inline void helixFreeCountAdjustMuzzyLocked(HelixHeap *heap,
+                                                   int32_t delta) {
+    if (delta == 0) {
+        return;
+    }
+    uint32_t cur =
+        atomic_load_explicit(&heap->freeMuzzyRegionCount, memory_order_relaxed);
+    if (delta > 0) {
+        atomic_store_explicit(&heap->freeMuzzyRegionCount,
+                              cur + (uint32_t)delta, memory_order_release);
+    } else {
+        uint32_t sub = (uint32_t)(-delta);
+        assert(cur >= sub && "freeMuzzyRegionCount underflow");
+        atomic_store_explicit(&heap->freeMuzzyRegionCount,
+                              (cur >= sub) ? (cur - sub) : 0U,
+                              memory_order_release);
+    }
+}
+
+static inline void helixFreeCountAdjustCleanLocked(HelixHeap *heap,
+                                                   int32_t delta) {
+    if (delta == 0) {
+        return;
+    }
+    uint32_t cur =
+        atomic_load_explicit(&heap->freeCleanRegionCount, memory_order_relaxed);
+    if (delta > 0) {
+        atomic_store_explicit(&heap->freeCleanRegionCount,
+                              cur + (uint32_t)delta, memory_order_release);
+    } else {
+        uint32_t sub = (uint32_t)(-delta);
+        assert(cur >= sub && "freeCleanRegionCount underflow");
+        atomic_store_explicit(&heap->freeCleanRegionCount,
+                              (cur >= sub) ? (cur - sub) : 0U,
+                              memory_order_release);
+    }
+}
+
 static inline void helixFreeBitmapAddLocked(HelixHeap *heap, uint32_t id) {
     uint32_t w = id >> 6;
     uint64_t bit = 1ULL << (id & 63U);
+    bool wasMuzzy = (heap->freeMuzzyBitmap[w] & bit) != 0ULL;
+    bool wasClean =
+        ((heap->freeColdBitmap[w] & ~heap->freeMuzzyBitmap[w]) & bit) != 0ULL;
+    bool isMuzzy = false;
+    bool isClean = false;
     if (heap->regions[id].decayState == HELIX_REGION_DECAY_DIRTY) {
         heap->freeHotBitmap[w] |= bit;
         heap->freeMuzzyBitmap[w] &= ~bit;
@@ -69,13 +112,21 @@ static inline void helixFreeBitmapAddLocked(HelixHeap *heap, uint32_t id) {
         heap->freeColdBitmap[w] |= bit;
         if (heap->regions[id].decayState == HELIX_REGION_DECAY_MUZZY) {
             heap->freeMuzzyBitmap[w] |= bit;
+            isMuzzy = true;
         } else {
             heap->freeMuzzyBitmap[w] &= ~bit;
+            isClean = true;
         }
         heap->freeHotBitmap[w] &= ~bit;
         if (heap->decayWheel.nodes != NULL) {
             HelixDecayWheel_Deschedule(&heap->decayWheel, id);
         }
+    }
+    if (wasMuzzy != isMuzzy) {
+        helixFreeCountAdjustMuzzyLocked(heap, isMuzzy ? 1 : -1);
+    }
+    if (wasClean != isClean) {
+        helixFreeCountAdjustCleanLocked(heap, isClean ? 1 : -1);
     }
 }
 
@@ -83,6 +134,8 @@ static inline uint32_t helixFreeBitmapRemoveRangeLocked(HelixHeap *heap,
                                                         uint32_t startId,
                                                         uint32_t span) {
     uint32_t removed = 0U;
+    uint32_t removedMuzzy = 0U;
+    uint32_t removedClean = 0U;
     uint32_t pos = startId;
     uint32_t rem = span;
     bool hasWheel = (heap->decayWheel.nodes != NULL);
@@ -95,9 +148,12 @@ static inline uint32_t helixFreeBitmapRemoveRangeLocked(HelixHeap *heap,
         uint64_t mask =
             (take == 64U) ? ~0ULL : (((1ULL << take) - 1ULL) << bit);
         uint64_t hotBits = heap->freeHotBitmap[w] & mask;
+        uint64_t muzzyBits = heap->freeMuzzyBitmap[w] & mask;
         uint64_t coldBits = heap->freeColdBitmap[w] & mask;
         assert((hotBits & coldBits) == 0ULL);
         removed += (uint32_t)__builtin_popcountll(hotBits | coldBits);
+        removedMuzzy += (uint32_t)__builtin_popcountll(muzzyBits);
+        removedClean += (uint32_t)__builtin_popcountll(coldBits & ~muzzyBits);
         heap->freeHotBitmap[w] &= ~mask;
         heap->freeMuzzyBitmap[w] &= ~mask;
         heap->freeColdBitmap[w] &= ~mask;
@@ -114,6 +170,12 @@ static inline uint32_t helixFreeBitmapRemoveRangeLocked(HelixHeap *heap,
         rem -= take;
     }
     assert(removed == span);
+    if (removedMuzzy > 0U) {
+        helixFreeCountAdjustMuzzyLocked(heap, -(int32_t)removedMuzzy);
+    }
+    if (removedClean > 0U) {
+        helixFreeCountAdjustCleanLocked(heap, -(int32_t)removedClean);
+    }
     atomic_fetch_sub_explicit(&heap->freeRegionCount, removed,
                               memory_order_relaxed);
     return removed;

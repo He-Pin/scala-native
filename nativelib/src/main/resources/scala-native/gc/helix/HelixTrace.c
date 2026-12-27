@@ -4,6 +4,7 @@
      (defined(__linux__) && (UINTPTR_MAX == UINT64_MAX)))
 
 #include "HelixTrace.h"
+#include "HelixFootprint.h"
 #include <errno.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -120,6 +121,7 @@ typedef enum HelixPerfettoNameId {
     HELIX_PERFETTO_NAME_HEAP = 7,
     HELIX_PERFETTO_NAME_ALLOC = 8,
     HELIX_PERFETTO_NAME_STW_STRAGGLER = 9,
+    HELIX_PERFETTO_NAME_NATIVE_MEMORY = 10,
 } HelixPerfettoNameId;
 
 typedef struct HelixPerfettoEvent {
@@ -239,6 +241,8 @@ static const char *helixPerfettoEventName(uint8_t nameId) {
         return "AllocSample";
     case HELIX_PERFETTO_NAME_STW_STRAGGLER:
         return "HelixSTW_Straggler";
+    case HELIX_PERFETTO_NAME_NATIVE_MEMORY:
+        return "HelixNativeMemory";
     }
     return "HelixEvent";
 }
@@ -256,6 +260,8 @@ static const char *helixPerfettoEventCat(uint8_t nameId) {
         return "gc,conc";
     case HELIX_PERFETTO_NAME_HEAP:
         return "gc,heap";
+    case HELIX_PERFETTO_NAME_NATIVE_MEMORY:
+        return "gc,memory";
     case HELIX_PERFETTO_NAME_ALLOC:
         return "gc,alloc";
     }
@@ -445,14 +451,32 @@ static bool helixPerfettoDumpLocked(const char *path) {
                         pid, tid);
             }
         } else if (ev->kind == (uint8_t)HELIX_PERFETTO_EV_COUNTER) {
-            fprintf(fp,
+            if (ev->nameId == (uint8_t)HELIX_PERFETTO_NAME_NATIVE_MEMORY) {
+                uint64_t cleanBytes = (uint64_t)ev->val3 * 1024ULL;
+                fprintf(
+                    fp,
                     ",\n{\"name\":\"%s\",\"cat\":\"%s\",\"ph\":\"C\","
                     "\"ts\":%llu.%03llu,\"pid\":%llu,\"tid\":%llu,"
-                    "\"args\":{\"usedBytes\":%llu,\"freeBytes\":%llu,"
-                    "\"committedBytes\":%llu,\"pinnedRegions\":%u}}",
+                    "\"args\":{\"metaBytes\":%llu,"
+                    "\"runtimeBuffersBytes\":%llu,"
+                    "\"diagnosticsBytes\":%llu,"
+                    "\"heapFreeMuzzyBytes\":%llu,"
+                    "\"heapFreeCleanBytes\":%llu}}",
                     name, cat, tsUsWhole, tsUsFrac, pid, tid,
                     (unsigned long long)ev->val0, (unsigned long long)ev->val1,
-                    (unsigned long long)ev->val2, (unsigned int)ev->val3);
+                    (unsigned long long)ev->val2, (unsigned long long)ev->durNs,
+                    (unsigned long long)cleanBytes);
+            } else {
+                fprintf(fp,
+                        ",\n{\"name\":\"%s\",\"cat\":\"%s\",\"ph\":\"C\","
+                        "\"ts\":%llu.%03llu,\"pid\":%llu,\"tid\":%llu,"
+                        "\"args\":{\"usedBytes\":%llu,\"freeBytes\":%llu,"
+                        "\"committedBytes\":%llu,\"pinnedRegions\":%u}}",
+                        name, cat, tsUsWhole, tsUsFrac, pid, tid,
+                        (unsigned long long)ev->val0,
+                        (unsigned long long)ev->val1,
+                        (unsigned long long)ev->val2, (unsigned int)ev->val3);
+            }
         } else if (ev->kind == (uint8_t)HELIX_PERFETTO_EV_ALLOC) {
             fprintf(fp,
                     ",\n{\"name\":\"%s\",\"cat\":\"%s\",\"ph\":\"i\","
@@ -502,7 +526,9 @@ static bool helixPerfettoEnableLocked(bool enabled) {
             NULL) {
             uint32_t cap = helixPerfettoParseCapEnv();
             HelixPerfettoEvent *ring =
-                (HelixPerfettoEvent *)calloc(cap, sizeof(HelixPerfettoEvent));
+                (HelixPerfettoEvent *)HelixFootprint_Calloc(
+                    HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, cap,
+                    sizeof(HelixPerfettoEvent));
             if (ring == NULL) {
                 return false;
             }
@@ -589,12 +615,14 @@ static void helixPerfettoShutdown(void) {
     }
     HelixPerfettoEvent *ring =
         atomic_exchange_explicit(&g_perfettoRing, NULL, memory_order_acq_rel);
-    atomic_store_explicit(&g_perfettoCap, 0U, memory_order_release);
+    uint32_t cap =
+        atomic_exchange_explicit(&g_perfettoCap, 0U, memory_order_acq_rel);
     atomic_store_explicit(&g_perfettoWriteSeq, 0ULL, memory_order_relaxed);
     atomic_fetch_and_explicit(&g_perfettoWriters, ~HELIX_PERFETTO_PAUSE_BIT,
                               memory_order_release);
     helixPerfettoLockRelease();
-    free(ring);
+    HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, ring,
+                        (size_t)cap * sizeof(HelixPerfettoEvent));
 }
 
 static void helixPerfettoAfterForkChild(void) {
@@ -625,6 +653,24 @@ HELIX_INTERNAL void HelixTrace_RecordHeapCounters(uint64_t usedBytes,
         pinnedRegions > (uint64_t)UINT32_MAX ? UINT32_MAX
                                              : (uint32_t)pinnedRegions,
         NULL);
+}
+
+HELIX_INTERNAL void HelixTrace_RecordNativeMemoryCounters(
+    uint64_t metaTotalBytes, uint64_t runtimeBufBytes, uint64_t diagBufBytes,
+    uint64_t freeMuzzyBytes, uint64_t freeCleanBytes) {
+    if (__builtin_expect((atomic_load_explicit(&g_helixTraceActiveMask,
+                                               memory_order_acquire) &
+                          HELIX_TRACE_MASK_PERFETTO) == 0U,
+                         1)) {
+        return;
+    }
+    uint64_t cleanKiB = freeCleanBytes >> 10;
+    uint32_t cleanKiB32 =
+        cleanKiB > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)cleanKiB;
+    helixPerfettoPushEvent((uint8_t)HELIX_PERFETTO_EV_COUNTER,
+                           (uint8_t)HELIX_PERFETTO_NAME_NATIVE_MEMORY,
+                           helixTraceMonoNs(), freeMuzzyBytes, metaTotalBytes,
+                           runtimeBufBytes, diagBufBytes, cleanKiB32, NULL);
 }
 
 HELIX_INTERNAL void HelixTrace_RecordAllocSample(const char *className,
@@ -767,6 +813,15 @@ HELIX_INTERNAL void HelixTrace_RecordHeapCounters(uint64_t usedBytes,
     (void)freeBytes;
     (void)committedBytes;
     (void)pinnedRegions;
+}
+HELIX_INTERNAL void HelixTrace_RecordNativeMemoryCounters(
+    uint64_t metaTotalBytes, uint64_t runtimeBufBytes, uint64_t diagBufBytes,
+    uint64_t freeMuzzyBytes, uint64_t freeCleanBytes) {
+    (void)metaTotalBytes;
+    (void)runtimeBufBytes;
+    (void)diagBufBytes;
+    (void)freeMuzzyBytes;
+    (void)freeCleanBytes;
 }
 HELIX_INTERNAL void HelixTrace_RecordAllocSample(const char *className,
                                                  size_t objBytes,

@@ -703,21 +703,26 @@ private[scalanative] object Lower {
       buf ++= handlers
 
       val loweredInsts = buf.toSeq.map(onInst)
-      try eliminateDeadCode(loweredInsts, isLocalVariable)
-      catch {
-        case scala.util.control.NonFatal(error) =>
-          logger.synchronized {
-            logger.error(
-              s"""|Dead code elimnation failed: ${error.getMessage()}
-                  |Original defn: 
-                  |${currentDefn.get.show}
-                  |Lowered instructions: 
-                  |${loweredInsts.zipWithIndex.map { case (inst, idx) => s"${idx.toString().padTo(4, ' ')}| ${inst.show}" }.mkString("\n")}
-                  |""".stripMargin
-            )
-          }
-          throw error
+      val finalInsts =
+        try eliminateDeadCode(loweredInsts, isLocalVariable)
+        catch {
+          case scala.util.control.NonFatal(error) =>
+            logger.synchronized {
+              logger.error(
+                s"""|Dead code elimnation failed: ${error.getMessage()}
+                    |Original defn: 
+                    |${currentDefn.get.show}
+                    |Lowered instructions: 
+                    |${loweredInsts.zipWithIndex.map { case (inst, idx) => s"${idx.toString().padTo(4, ' ')}| ${inst.show}" }.mkString("\n")}
+                    |""".stripMargin
+              )
+            }
+            throw error
+        }
+      if (platform.useHelixGCBarriers) {
+        HelixBarrierVerifier.verify(defn, insts, finalInsts)
       }
+      finalInsts
     }
 
     // A constructor of `cls` ends with a release fence
@@ -2399,6 +2404,25 @@ private[scalanative] object Lower {
             buf.let(n, nir.Op.Copy(v), unwind)
           else
             buf.let(n, nir.Op.Conv(conv, toty, v), unwind)
+
+        case nir.Op.Conv(
+              conv @ (nir.Conv.Bitcast | nir.Conv.Inttoptr),
+              toty,
+              value
+            )
+            if platform.useHelixGCBarriers &&
+              HelixBarriers.isHelixReferenceType(toty) &&
+              !HelixBarriers.isHelixReferenceType(value.ty) =>
+          helixLowering.genRawToRefConv(
+            buf,
+            n,
+            conv,
+            toty,
+            value,
+            genVal(buf, value),
+            copyOrNamedValue,
+            unwind
+          )(fresh.get, srcPosition, scopeId)
 
         // Fptosi is undefined behaviour on LLVM if the resulting
         // value doesn't fit the MIN...MAX range for given integer type.

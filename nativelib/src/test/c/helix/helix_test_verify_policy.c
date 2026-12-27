@@ -1317,9 +1317,21 @@ test_wave2b1_memory_control_cgroup_softmax_pretouch_and_epsilon(void) {
                 HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_PRETOUCHED);
                 uint32_t w = id >> 6;
                 uint64_t bm = 1ULL << (id & 63U);
+                bool wasMuzzy = (helixHeap.freeMuzzyBitmap[w] & bm) != 0ULL;
+                bool wasClean = ((helixHeap.freeColdBitmap[w] &
+                                  ~helixHeap.freeMuzzyBitmap[w]) &
+                                 bm) != 0ULL;
                 helixHeap.freeHotBitmap[w] &= ~bm;
                 helixHeap.freeMuzzyBitmap[w] &= ~bm;
                 helixHeap.freeColdBitmap[w] |= bm;
+                if (wasMuzzy) {
+                    atomic_fetch_sub_explicit(&helixHeap.freeMuzzyRegionCount,
+                                              1U, memory_order_release);
+                }
+                if (!wasClean) {
+                    atomic_fetch_add_explicit(&helixHeap.freeCleanRegionCount,
+                                              1U, memory_order_release);
+                }
                 cleanSeed++;
             }
         }
@@ -1394,9 +1406,21 @@ test_wave2b1_memory_control_cgroup_softmax_pretouch_and_epsilon(void) {
                 HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PRETOUCHED);
                 uint32_t w = id >> 6;
                 uint64_t bm = 1ULL << (id & 63U);
+                bool wasMuzzy = (helixHeap.freeMuzzyBitmap[w] & bm) != 0ULL;
+                bool wasClean = ((helixHeap.freeColdBitmap[w] &
+                                  ~helixHeap.freeMuzzyBitmap[w]) &
+                                 bm) != 0ULL;
                 helixHeap.freeHotBitmap[w] &= ~bm;
                 helixHeap.freeMuzzyBitmap[w] &= ~bm;
                 helixHeap.freeColdBitmap[w] |= bm;
+                if (wasMuzzy) {
+                    atomic_fetch_sub_explicit(&helixHeap.freeMuzzyRegionCount,
+                                              1U, memory_order_release);
+                }
+                if (!wasClean) {
+                    atomic_fetch_add_explicit(&helixHeap.freeCleanRegionCount,
+                                              1U, memory_order_release);
+                }
                 nonTailId = id;
                 break;
             }
@@ -1752,12 +1776,14 @@ NOINLINE void test_wave2b2_span_ring_simd_filter_checkmark_and_histogram(void) {
                ring->overflowFreeChunks == 0U);
         while (savedHead != NULL) {
             HelixSpanOverflowChunk *next = savedHead->next;
-            free(savedHead);
+            HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, savedHead,
+                                sizeof(HelixSpanOverflowChunk));
             savedHead = next;
         }
         while (savedFree != NULL) {
             HelixSpanOverflowChunk *next = savedFree->next;
-            free(savedFree);
+            HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, savedFree,
+                                sizeof(HelixSpanOverflowChunk));
             savedFree = next;
         }
 
@@ -2286,9 +2312,21 @@ NOINLINE void test_wave2b3_preclear_coalesce_16g_granularity_and_vmtags(void) {
                 HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PRETOUCHED);
                 uint32_t w = id >> 6;
                 uint64_t bm = 1ULL << (id & 63U);
+                bool wasMuzzy = (helixHeap.freeMuzzyBitmap[w] & bm) != 0ULL;
+                bool wasClean = ((helixHeap.freeColdBitmap[w] &
+                                  ~helixHeap.freeMuzzyBitmap[w]) &
+                                 bm) != 0ULL;
                 helixHeap.freeMuzzyBitmap[w] &= ~bm;
                 helixHeap.freeColdBitmap[w] &= ~bm;
                 helixHeap.freeHotBitmap[w] |= bm;
+                if (wasMuzzy) {
+                    atomic_fetch_sub_explicit(&helixHeap.freeMuzzyRegionCount,
+                                              1U, memory_order_release);
+                }
+                if (wasClean) {
+                    atomic_fetch_sub_explicit(&helixHeap.freeCleanRegionCount,
+                                              1U, memory_order_release);
+                }
             }
             mutex_unlock(&helixHeap.regionLock);
             // Release via TryShrinkTail (contiguous range

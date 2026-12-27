@@ -542,8 +542,8 @@ static void helixEnsureDecayWheel(HelixHeap *heap) {
     uint32_t maxR = heap->maxRegions;
     mutex_unlock(&heap->regionLock);
 
-    HelixDecayNode *nodes =
-        (HelixDecayNode *)calloc(maxR, sizeof(HelixDecayNode));
+    HelixDecayNode *nodes = (HelixDecayNode *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, maxR, sizeof(HelixDecayNode));
     if (nodes == NULL) {
         return; // Fall back cleanly to linear freeHotBitmap scan on OOM.
     }
@@ -551,7 +551,8 @@ static void helixEnsureDecayWheel(HelixHeap *heap) {
     mutex_lock(&heap->regionLock);
     if (heap->decayWheel.nodes != NULL) {
         mutex_unlock(&heap->regionLock);
-        free(nodes);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, nodes,
+                            (size_t)maxR * sizeof(HelixDecayNode));
         return;
     }
     uint64_t initNs = helixMonotonicNowNs();
@@ -767,9 +768,20 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                     if (dirty <= base) {
                         r->decayState = HELIX_REGION_DECAY_CLEAN;
                         r->idleCycles = 0;
+                        bool wasClean = ((heap->freeColdBitmap[w] &
+                                          ~heap->freeMuzzyBitmap[w]) &
+                                         bitMask) != 0ULL;
+                        bool wasMuzzy =
+                            (heap->freeMuzzyBitmap[w] & bitMask) != 0ULL;
                         heap->freeHotBitmap[w] &= ~bitMask;
                         heap->freeMuzzyBitmap[w] &= ~bitMask;
                         heap->freeColdBitmap[w] |= bitMask;
+                        if (wasMuzzy) {
+                            helixFreeCountAdjustMuzzyLocked(heap, -1);
+                        }
+                        if (!wasClean) {
+                            helixFreeCountAdjustCleanLocked(heap, 1);
+                        }
                         continue;
                     }
                     if (id < warmCutoffId) {
@@ -821,9 +833,20 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                     if (dirty <= base) {
                         r->decayState = HELIX_REGION_DECAY_CLEAN;
                         r->idleCycles = 0;
+                        bool wasClean = ((heap->freeColdBitmap[w] &
+                                          ~heap->freeMuzzyBitmap[w]) &
+                                         bitMask) != 0ULL;
+                        bool wasMuzzy =
+                            (heap->freeMuzzyBitmap[w] & bitMask) != 0ULL;
                         heap->freeHotBitmap[w] &= ~bitMask;
                         heap->freeMuzzyBitmap[w] &= ~bitMask;
                         heap->freeColdBitmap[w] |= bitMask;
+                        if (wasMuzzy) {
+                            helixFreeCountAdjustMuzzyLocked(heap, -1);
+                        }
+                        if (!wasClean) {
+                            helixFreeCountAdjustCleanLocked(heap, 1);
+                        }
                         if (heap->decayWheel.nodes != NULL) {
                             HelixDecayWheel_Deschedule(&heap->decayWheel, id);
                         }
@@ -879,6 +902,10 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                     HelixRegion *r = &heap->regions[id];
                     if (r->decayState != HELIX_REGION_DECAY_MUZZY) {
                         heap->freeMuzzyBitmap[w] &= ~bitMask;
+                        helixFreeCountAdjustMuzzyLocked(heap, -1);
+                        if ((heap->freeColdBitmap[w] & bitMask) != 0ULL) {
+                            helixFreeCountAdjustCleanLocked(heap, 1);
+                        }
                         continue;
                     }
                     uintptr_t base =
@@ -889,6 +916,8 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                         r->decayState = HELIX_REGION_DECAY_CLEAN;
                         r->idleCycles = 0;
                         heap->freeMuzzyBitmap[w] &= ~bitMask;
+                        helixFreeCountAdjustMuzzyLocked(heap, -1);
+                        helixFreeCountAdjustCleanLocked(heap, 1);
                     } else {
                         if (r->idleCycles < 255U)
                             r->idleCycles++;
@@ -896,6 +925,7 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                         if (canUnlink && (aggressive || r->idleCycles >= 4U)) {
                             heap->freeMuzzyBitmap[w] &= ~bitMask;
                             heap->freeColdBitmap[w] &= ~bitMask;
+                            helixFreeCountAdjustMuzzyLocked(heap, -1);
                             atomic_store_explicit(&r->state,
                                                   HELIX_REGION_RECLAIMING,
                                                   memory_order_release);
@@ -936,6 +966,7 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                 bool canUnlink = (avail - batchCount > minSafeFree);
                 if (canUnlink && (aggressive || r->idleCycles >= 4U)) {
                     heap->freeColdBitmap[w] &= ~bitMask;
+                    helixFreeCountAdjustCleanLocked(heap, -1);
                     atomic_store_explicit(&r->state, HELIX_REGION_RECLAIMING,
                                           memory_order_release);
                     batch[batchCount++] = id;

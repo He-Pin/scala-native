@@ -415,6 +415,16 @@ size_t scalanative_GC_explain_region_retention(uint32_t regionId, char *outBuf,
                                               outBufSize);
 }
 
+bool scalanative_GC_get_native_memory_summary(int64_t *outFields,
+                                              size_t fieldCount) {
+    return HelixFootprint_GetSummary(outFields, fieldCount, true);
+}
+
+size_t scalanative_GC_format_native_memory_summary(char *outBuf,
+                                                   size_t outBufLen) {
+    return HelixFootprint_FormatSummary(outBuf, outBufLen, true);
+}
+
 bool scalanative_GC_weak_slots_register(void **slots, size_t count) {
     return HelixHeap_RegisterWeakSlots(&helixHeap, slots, count);
 }
@@ -565,7 +575,8 @@ static ThreadRoutineReturnType WINAPI helixProxyThreadStart(void *args) {
     HelixWrappedThreadArgs *wrapped = (HelixWrappedThreadArgs *)args;
     ThreadStartRoutine fn = wrapped->fn;
     RoutineArgs origArgs = wrapped->args;
-    free(args);
+    HelixFootprint_Free(HELIX_FOOTPRINT_MUTATOR_NODES, args,
+                        sizeof(HelixWrappedThreadArgs));
     if (!HelixMutatorThread_Init((word_t **)stackBottom))
         abort();
     if (!InitOnceExecuteOnce(&helixProxyThreadKeyOnce, helixProxyThreadKeyInit,
@@ -584,11 +595,20 @@ HANDLE scalanative_GC_CreateThread(LPSECURITY_ATTRIBUTES threadAttributes,
                                    RoutineArgs args, DWORD creationFlags,
                                    DWORD *threadId) {
     HelixWrappedThreadArgs *proxyArgs =
-        (HelixWrappedThreadArgs *)malloc(sizeof(HelixWrappedThreadArgs));
+        (HelixWrappedThreadArgs *)HelixFootprint_Malloc(
+            HELIX_FOOTPRINT_MUTATOR_NODES, sizeof(HelixWrappedThreadArgs));
+    if (proxyArgs == NULL) {
+        return NULL;
+    }
     proxyArgs->fn = routine;
     proxyArgs->args = args;
-    return CreateThread(threadAttributes, stackSize, &helixProxyThreadStart,
-                        (RoutineArgs)proxyArgs, creationFlags, threadId);
+    HANDLE h = CreateThread(threadAttributes, stackSize, &helixProxyThreadStart,
+                            (RoutineArgs)proxyArgs, creationFlags, threadId);
+    if (h == NULL) {
+        HelixFootprint_Free(HELIX_FOOTPRINT_MUTATOR_NODES, proxyArgs,
+                            sizeof(HelixWrappedThreadArgs));
+    }
+    return h;
 }
 #elif defined(SCALANATIVE_GC_HELIX_NO_MMU) &&                                  \
     !defined(SCALANATIVE_MULTITHREADING_ENABLED)
@@ -629,7 +649,8 @@ static ThreadRoutineReturnType helixProxyThreadStart(void *args) {
     HelixWrappedThreadArgs *wrapped = (HelixWrappedThreadArgs *)args;
     ThreadStartRoutine fn = wrapped->fn;
     RoutineArgs origArgs = wrapped->args;
-    free(args);
+    HelixFootprint_Free(HELIX_FOOTPRINT_MUTATOR_NODES, args,
+                        sizeof(HelixWrappedThreadArgs));
     if (!HelixMutatorThread_Init((word_t **)stackBottom))
         abort();
 #ifdef __GLIBC__
@@ -651,11 +672,20 @@ int scalanative_GC_pthread_create(pthread_t *thread, pthread_attr_t *attr,
                                   ThreadStartRoutine routine,
                                   RoutineArgs args) {
     HelixWrappedThreadArgs *proxyArgs =
-        (HelixWrappedThreadArgs *)malloc(sizeof(HelixWrappedThreadArgs));
+        (HelixWrappedThreadArgs *)HelixFootprint_Malloc(
+            HELIX_FOOTPRINT_MUTATOR_NODES, sizeof(HelixWrappedThreadArgs));
+    if (proxyArgs == NULL) {
+        return ENOMEM;
+    }
     proxyArgs->fn = routine;
     proxyArgs->args = args;
-    return pthread_create(thread, attr, &helixProxyThreadStart,
-                          (RoutineArgs)proxyArgs);
+    int rc = pthread_create(thread, attr, &helixProxyThreadStart,
+                            (RoutineArgs)proxyArgs);
+    if (rc != 0) {
+        HelixFootprint_Free(HELIX_FOOTPRINT_MUTATOR_NODES, proxyArgs,
+                            sizeof(HelixWrappedThreadArgs));
+    }
+    return rc;
 }
 #endif
 

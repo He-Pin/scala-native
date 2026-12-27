@@ -201,6 +201,7 @@ private[scalanative] object HelixLoweringAnalysis {
           name.startsWith("llvm.minnum.") || name.startsWith("llvm.maxnum.") ||
           name.startsWith("llvm.copysign.") ||
           name.startsWith("llvm.expect.") ||
+          name == "scalanative_atomic_thread_fence" ||
           HelixBarriers.AtomicMemoryOrderExterns.contains(name)
         }
     }

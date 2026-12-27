@@ -208,6 +208,28 @@ object GC {
       outBufSize: CSize
   ): CSize = extern
 
+  /** Captures a zero-allocation structured snapshot of native memory footprint
+   *  into `outFields` (up to 24 `Long` slots covering heap page states, mapped
+   *  GC metadata categories, internal GC buffer current/peak bytes, zone/libc
+   *  stats, OS RSS, thread stacks, and residual native bytes). Returns `false`
+   *  on collectors that do not support native memory footprint accounting.
+   */
+  @name("scalanative_GC_get_native_memory_summary")
+  def getNativeMemorySummary(
+      outFields: Ptr[Long],
+      fieldCount: CSize
+  ): CBool = extern
+
+  /** Formats a human-readable native memory footprint report into `outBuf`
+   *  without heap allocation and returns the number of non-NUL bytes written
+   *  (or required length if `outBuf` is null / `outBufLen == 0`).
+   */
+  @name("scalanative_GC_format_native_memory_summary")
+  def formatNativeMemorySummary(
+      outBuf: CString,
+      outBufLen: CSize
+  ): CSize = extern
+
   /** Handle of the calling thread for [[getThreadAllocatedBytes]]. */
   @name("scalanative_GC_get_current_thread_handle")
   def getCurrentThreadHandle(): RawPtr = extern

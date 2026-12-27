@@ -3,6 +3,7 @@
     !defined(SCALANATIVE_GC_HELIX_NO_MMU)
 
 #include "HelixAllocProfile.h"
+#include "HelixFootprint.h"
 #include "HelixHeap.h"
 #include "HelixMutator.h"
 #include "HelixObject.h"
@@ -520,8 +521,10 @@ static bool helixAllocSetRateLocked(size_t meanBytes) {
     }
     if (atomic_load_explicit(&g_allocProfileTable, memory_order_acquire) ==
         0U) {
-        HelixAllocProfileEntry *tbl = (HelixAllocProfileEntry *)calloc(
-            HELIX_ALLOC_PROFILE_CAP, sizeof(HelixAllocProfileEntry));
+        HelixAllocProfileEntry *tbl =
+            (HelixAllocProfileEntry *)HelixFootprint_Calloc(
+                HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, HELIX_ALLOC_PROFILE_CAP,
+                sizeof(HelixAllocProfileEntry));
         if (tbl == NULL) {
             return false;
         }
@@ -575,7 +578,8 @@ static bool helixAllocDumpLocked(const char *path) {
     if (table == NULL) {
         return false;
     }
-    HelixAllocProfileRow *rows = (HelixAllocProfileRow *)malloc(
+    HelixAllocProfileRow *rows = (HelixAllocProfileRow *)HelixFootprint_Malloc(
+        HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS,
         HELIX_ALLOC_PROFILE_CAP * sizeof(HelixAllocProfileRow));
     if (rows == NULL) {
         return false;
@@ -611,7 +615,9 @@ static bool helixAllocDumpLocked(const char *path) {
 
     FILE *fp = fopen(path, "wb");
     if (fp == NULL) {
-        free(rows);
+        HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, rows,
+                            HELIX_ALLOC_PROFILE_CAP *
+                                sizeof(HelixAllocProfileRow));
         return false;
     }
 
@@ -681,7 +687,8 @@ static bool helixAllocDumpLocked(const char *path) {
                 (unsigned long long)rows[i].estimatedBytes);
     }
 
-    free(rows);
+    HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, rows,
+                        HELIX_ALLOC_PROFILE_CAP * sizeof(HelixAllocProfileRow));
     bool ok = (fflush(fp) == 0) && (ferror(fp) == 0);
     if (fclose(fp) != 0) {
         ok = false;
@@ -745,7 +752,9 @@ HELIX_INTERNAL void HelixAllocProfile_Shutdown(void) {
     atomic_store_explicit(&g_allocProfileDroppedSamples, 0ULL,
                           memory_order_relaxed);
     helixAllocProfileUnlock();
-    free(tbl);
+    HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, tbl,
+                        HELIX_ALLOC_PROFILE_CAP *
+                            sizeof(HelixAllocProfileEntry));
 }
 
 HELIX_INTERNAL void HelixAllocProfile_AfterForkChild(void) {
@@ -753,6 +762,13 @@ HELIX_INTERNAL void HelixAllocProfile_AfterForkChild(void) {
     g_allocProfileAutoPath[0] = '\0';
     atomic_store_explicit(&g_helixAllocSampleMeanBytes, 0U,
                           memory_order_release);
+    atomic_store_explicit(&g_allocProfileTable, 0U, memory_order_release);
+    atomic_store_explicit(&g_allocProfileTotalSamples, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&g_allocProfileTotalEstBytes, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&g_allocProfileDroppedSamples, 0ULL,
+                          memory_order_relaxed);
 }
 
 #endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX) &&

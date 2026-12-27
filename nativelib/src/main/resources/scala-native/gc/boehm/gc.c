@@ -389,6 +389,21 @@ size_t scalanative_GC_explain_region_retention(uint32_t regionId, char *outBuf,
     return 0U;
 }
 
+bool scalanative_GC_get_native_memory_summary(int64_t *outFields,
+                                              size_t fieldCount) {
+    (void)outFields;
+    (void)fieldCount;
+    return false;
+}
+
+size_t scalanative_GC_format_native_memory_summary(char *outBuf,
+                                                   size_t outBufLen) {
+    if (outBuf != NULL && outBufLen > 0U) {
+        outBuf[0] = '\0';
+    }
+    return 0U;
+}
+
 // Weak and phantom referents are hidden pointers, cleared once collected
 void scalanative_GC_weak_ref_init(void **field) {
     void *referent = *field;

@@ -16,6 +16,7 @@ Supported inputs (any combination, at least one required):
   --diag-log <path>       Stderr log containing `[HELIX_DIAG_STW]` micro-breakdowns
   --ftrace <path>         Linux `GC_HELIX_FTRACE_PATH` capture (`B|`, `E|`, `I|`)
   --signpost-xml <path>   macOS `xctrace export` XML for `os-signpost` table
+  --perfetto <path>       Perfetto / Chrome Trace Event JSON (`GC_HELIX_PERFETTO_PATH`)
 
 Zero external dependencies (Python 3 stdlib only). Apache-2.0 clean-room.
 """
@@ -24,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import os
 import re
 import shutil
@@ -97,6 +99,7 @@ EVT_GC_HEAP_SUMMARY = 104
 EVT_HELIX_SLOW_STW = 110
 EVT_HELIX_STRAGGLER = 111
 EVT_HELIX_STW_SUMMARY = 112
+EVT_HELIX_NATIVE_MEMORY = 113
 
 
 def encode_uvarint(value: int) -> bytes:
@@ -529,6 +532,28 @@ def build_metadata_event(start_ticks: int) -> bytes:
         )
     )
 
+    # 9. helix.NativeMemorySummary (from Perfetto `HelixNativeMemory` counter events)
+    meta.add(
+        _cls(
+            EVT_HELIX_NATIVE_MEMORY,
+            "helix.NativeMemorySummary",
+            super_type="jdk.jfr.Event",
+            annotations=[
+                (ANNO_LABEL, "Helix Native Memory Summary"),
+                (ANNO_CATEGORY, "Helix GC"),
+                (ANNO_DESCRIPTION, "Per-cycle Helix mapped metadata, internal buffer, and physical page ledger counters"),
+            ],
+            fields=[
+                ts_field,
+                ("metaBytes", TYPE_LONG, [(ANNO_DATA_AMOUNT, "BYTES")], False),
+                ("runtimeBuffersBytes", TYPE_LONG, [(ANNO_DATA_AMOUNT, "BYTES")], False),
+                ("diagnosticsBytes", TYPE_LONG, [(ANNO_DATA_AMOUNT, "BYTES")], False),
+                ("heapFreeMuzzyBytes", TYPE_LONG, [(ANNO_DATA_AMOUNT, "BYTES")], False),
+                ("heapFreeCleanBytes", TYPE_LONG, [(ANNO_DATA_AMOUNT, "BYTES")], False),
+            ],
+        )
+    )
+
     # Required <region> sibling for JFR metadata schema compliance
     root.add(MetadataElement("region", {"locale": "en_US", "gmtOffset": "0"}))
 
@@ -670,12 +695,70 @@ class ConcSpanRecord:
 
 
 @dataclass
+class NativeMemoryRecord:
+    timestamp_ns: Optional[int]
+    meta_bytes: int
+    runtime_buffers_bytes: int
+    diagnostics_bytes: int
+    heap_free_muzzy_bytes: int
+    heap_free_clean_bytes: int
+    source: str = "perfetto"
+
+
+@dataclass
 class ParsedTelemetry:
     csv_records: List[CsvRecord] = field(default_factory=list)
     diag_records: List[DiagStwRecord] = field(default_factory=list)
     stragglers: List[StragglerRecord] = field(default_factory=list)
     stw_summaries: List[StwSummaryRecord] = field(default_factory=list)
     conc_spans: List[ConcSpanRecord] = field(default_factory=list)
+    native_memory_records: List[NativeMemoryRecord] = field(default_factory=list)
+
+
+def parse_perfetto_json(path: Path) -> List[NativeMemoryRecord]:
+    """Parse periodic `HelixNativeMemory` counter events from Perfetto JSON."""
+    data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    if isinstance(data, dict):
+        raw_events = data.get("traceEvents", [])
+        events = raw_events if isinstance(raw_events, list) else []
+    elif isinstance(data, list):
+        events = data
+    else:
+        events = []
+
+    def parse_nonneg_int(val: object) -> int:
+        if val is None or isinstance(val, bool):
+            return 0
+        try:
+            return max(int(val), 0)  # type: ignore[arg-type]
+        except (ValueError, TypeError):
+            return 0
+
+    out: List[NativeMemoryRecord] = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("ph") != "C" or ev.get("name") != "HelixNativeMemory":
+            continue
+        args = ev.get("args")
+        if not isinstance(args, dict):
+            continue
+        ts_raw = ev.get("ts")
+        if isinstance(ts_raw, (int, float)) and not isinstance(ts_raw, bool):
+            ts_ns: Optional[int] = int(round(float(ts_raw) * 1000.0))
+        else:
+            ts_ns = None
+        out.append(
+            NativeMemoryRecord(
+                timestamp_ns=ts_ns,
+                meta_bytes=parse_nonneg_int(args.get("metaBytes", 0)),
+                runtime_buffers_bytes=parse_nonneg_int(args.get("runtimeBuffersBytes", 0)),
+                diagnostics_bytes=parse_nonneg_int(args.get("diagnosticsBytes", 0)),
+                heap_free_muzzy_bytes=parse_nonneg_int(args.get("heapFreeMuzzyBytes", 0)),
+                heap_free_clean_bytes=parse_nonneg_int(args.get("heapFreeCleanBytes", 0)),
+            )
+        )
+    return out
 
 
 def parse_stats_csv(path: Path) -> List[CsvRecord]:
@@ -967,8 +1050,9 @@ def _reanchor_secondary_timestamps(
     stragglers: Sequence[StragglerRecord],
     summaries: Sequence[StwSummaryRecord],
     conc_spans: Sequence[ConcSpanRecord],
+    native_memory: Sequence[NativeMemoryRecord] = (),
     reanchor_mode: str = "auto",
-) -> Tuple[Dict[int, int], Dict[int, int], Dict[int, int]]:
+) -> Tuple[Dict[int, int], Dict[int, int], Dict[int, int], Dict[int, int]]:
     """Align secondary clock sources onto `primary_base` per `reanchor_mode`.
 
     - `"auto"` (default): re-anchor a secondary source only when it is clearly
@@ -980,7 +1064,7 @@ def _reanchor_secondary_timestamps(
     - `"never"`: keep raw timestamps untouched.
     """
     min_by_source: Dict[str, int] = {}
-    for rec in list(stragglers) + list(summaries) + list(conc_spans):
+    for rec in list(stragglers) + list(summaries) + list(conc_spans) + list(native_memory):
         if rec.timestamp_ns is None:
             continue
         src = rec.source
@@ -1022,7 +1106,12 @@ def _reanchor_secondary_timestamps(
         for i, c in enumerate(conc_spans)
         if c.timestamp_ns is not None
     }
-    return s_map, u_map, c_map
+    nm_map = {
+        i: map_ts(m.timestamp_ns, m.source)
+        for i, m in enumerate(native_memory)
+        if m.timestamp_ns is not None
+    }
+    return s_map, u_map, c_map, nm_map
 
 
 def _encode_heap_summary(
@@ -1064,19 +1153,26 @@ def write_jfr(
                 [s.timestamp_ns for s in telemetry.stragglers]
                 + [u.timestamp_ns for u in telemetry.stw_summaries]
                 + [c.timestamp_ns for c in telemetry.conc_spans]
+                + [m.timestamp_ns for m in telemetry.native_memory_records]
             )
             if ts is not None
         ]
         base_tick = min(sec_ts) if sec_ts else 0
 
-    s_ts_map, u_ts_map, c_ts_map = _reanchor_secondary_timestamps(
+    s_ts_map, u_ts_map, c_ts_map, nm_ts_map = _reanchor_secondary_timestamps(
         base_tick,
         telemetry.stragglers,
         telemetry.stw_summaries,
         telemetry.conc_spans,
+        telemetry.native_memory_records,
         reanchor_mode=reanchor_mode,
     )
-    all_mapped = list(s_ts_map.values()) + list(u_ts_map.values()) + list(c_ts_map.values())
+    all_mapped = (
+        list(s_ts_map.values())
+        + list(u_ts_map.values())
+        + list(c_ts_map.values())
+        + list(nm_ts_map.values())
+    )
     if all_mapped:
         base_tick = min(base_tick, min(all_mapped))
 
@@ -1091,6 +1187,7 @@ def write_jfr(
         "helix.SlowStwBreakdown": 0,
         "helix.StwStraggler": 0,
         "helix.StwSummary": 0,
+        "helix.NativeMemorySummary": 0,
     }
 
     gc_id = 0
@@ -1322,6 +1419,25 @@ def write_jfr(
         event_blobs.extend(wrap_event_record(EVT_GC_PHASE_CONCURRENT, bytes(p)))
         counts["jdk.GCPhaseConcurrent"] += 1
 
+    # 6. Emit periodic native memory footprint summary events parsed from Perfetto
+    for idx, m in enumerate(telemetry.native_memory_records):
+        if idx in nm_ts_map:
+            ts = nm_ts_map[idx]
+        else:
+            synth_tick += 1000
+            ts = synth_tick
+        synth_tick = max(synth_tick, ts)
+        max_end_tick = max(max_end_tick, ts)
+        p_nm = bytearray()
+        p_nm.extend(encode_uvarint(ts))
+        p_nm.extend(encode_uvarint(max(m.meta_bytes, 0)))
+        p_nm.extend(encode_uvarint(max(m.runtime_buffers_bytes, 0)))
+        p_nm.extend(encode_uvarint(max(m.diagnostics_bytes, 0)))
+        p_nm.extend(encode_uvarint(max(m.heap_free_muzzy_bytes, 0)))
+        p_nm.extend(encode_uvarint(max(m.heap_free_clean_bytes, 0)))
+        event_blobs.extend(wrap_event_record(EVT_HELIX_NATIVE_MEMORY, bytes(p_nm)))
+        counts["helix.NativeMemorySummary"] += 1
+
     final_duration_ns = min(max(max_end_tick - base_tick, 1_000_000), (1 << 62) - 1)
     if epoch_start_ns is None:
         epoch_start_ns = max(0, time.time_ns() - final_duration_ns)
@@ -1426,7 +1542,7 @@ def run_self_test() -> int:
         check(len(encode_u32_varint(1 << 40)) <= 5, "encode_u32_varint exceeded 5 bytes")
         check(encode_u32_varint(-5) == b"\x00", "encode_u32_varint negative clamp")
         # Verify "never" re-anchor preserves earlier raw timestamps without clamping to primary_base.
-        never_s, _, _ = _reanchor_secondary_timestamps(
+        never_s, _, _, _ = _reanchor_secondary_timestamps(
             500_000_000_000_000,
             [StragglerRecord(15_000_000, "young_stw", 1000, 1000, "0x1", 1, 2, source="signpost")],
             [],
@@ -1452,6 +1568,34 @@ def run_self_test() -> int:
         tel.stragglers.extend(sp_s)
         tel.stw_summaries.extend(sp_u)
 
+        perf_p = d / "perfetto.json"
+        perf_p.write_text(
+            json.dumps(
+                {
+                    "displayTimeUnit": "ms",
+                    "traceEvents": [
+                        {
+                            "name": "HelixNativeMemory",
+                            "cat": "gc,memory",
+                            "ph": "C",
+                            "ts": 1200.5,
+                            "pid": 1234,
+                            "tid": 1,
+                            "args": {
+                                "metaBytes": 2097152,
+                                "runtimeBuffersBytes": 65536,
+                                "diagnosticsBytes": 393216,
+                                "heapFreeMuzzyBytes": 524288,
+                                "heapFreeCleanBytes": 1048576,
+                            },
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        tel.native_memory_records.extend(parse_perfetto_json(perf_p))
+
         out_jfr = d / "helix_selftest.jfr"
         counts = write_jfr(tel, out_jfr, region_size_bytes=262144, epoch_start_ns=1_700_000_000_000_000_000)
         check(counts["jdk.GarbageCollection"] == 3, f"counts={counts}")
@@ -1462,6 +1606,7 @@ def run_self_test() -> int:
         check(counts["helix.SlowStwBreakdown"] == 1, f"counts={counts}")
         check(counts["helix.StwStraggler"] == 2, f"counts={counts}")
         check(counts["helix.StwSummary"] == 1, f"counts={counts}")
+        check(counts["helix.NativeMemorySummary"] == 1, f"counts={counts}")
 
         raw = out_jfr.read_bytes()
         check(raw[:4] == JFR_MAGIC, "bad JFR magic")
@@ -1469,6 +1614,35 @@ def run_self_test() -> int:
         dur_ns = struct.unpack(">q", raw[40:48])[0]
         check(chunk_sz == len(raw), f"chunk_sz={chunk_sz} != len={len(raw)}")
         check(dur_ns < 60_000_000_000, f"re-anchored chunk duration stretched: {dur_ns}")
+
+        # Verify Perfetto native memory timestamps never precede chunk.startTicks
+        # under low-uptime CSV (< 1h) or `--reanchor-secondary never`, and verify
+        # malformed/null/bool args degrade safely without raising.
+        tel_low = ParsedTelemetry(
+            csv_records=[
+                CsvRecord("stw", "young_stw", 1_800_000_000_000, 50_000, 350_000, 400_000)
+            ],
+            native_memory_records=[
+                NativeMemoryRecord(1_200_500, 2097152, 65536, 393216, 524288, 1048576)
+            ],
+        )
+        for mode in ("auto", "never", "always"):
+            jfr_mode = d / f"helix_nm_{mode}.jfr"
+            c_mode = write_jfr(tel_low, jfr_mode, reanchor_mode=mode)
+            check(c_mode["helix.NativeMemorySummary"] == 1, f"mode={mode} counts={c_mode}")
+            raw_m = jfr_mode.read_bytes()
+            start_ticks_m = struct.unpack(">q", raw_m[48:56])[0]
+            expected_base = 1_800_000_000_000 if mode == "always" else 1_200_500
+            check(start_ticks_m == expected_base, f"mode={mode} start_ticks={start_ticks_m} != {expected_base}")
+        perf_edge = d / "perfetto_edge.json"
+        perf_edge.write_text(
+            json.dumps([
+                {"name": "HelixNativeMemory", "ph": "C", "ts": True, "args": {"metaBytes": None, "runtimeBuffersBytes": "bad", "diagnosticsBytes": 128}}
+            ]),
+            encoding="utf-8",
+        )
+        edge_recs = parse_perfetto_json(perf_edge)
+        check(len(edge_recs) == 1 and edge_recs[0].timestamp_ns is None and edge_recs[0].diagnostics_bytes == 128, f"edge_recs={edge_recs}")
 
         jfr_bin = shutil.which("jfr")
         if jfr_bin:
@@ -1504,6 +1678,7 @@ def run_self_test() -> int:
                 "0x16b7eb000",
                 "0x16f001000",
                 "helix.StwSummary",
+                "helix.NativeMemorySummary",
             ):
                 if expected not in res_pr.stdout:
                     print(f"FAIL: missing `{expected}` in `jfr print` output:\n{res_pr.stdout}", file=sys.stderr)
@@ -1523,6 +1698,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--diag-log", type=Path, help="Path to stderr log containing [HELIX_DIAG_STW] lines")
     ap.add_argument("--ftrace", type=Path, help="Path to Linux GC_HELIX_FTRACE_PATH log")
     ap.add_argument("--signpost-xml", type=Path, help="Path to macOS `xctrace export` os-signpost XML")
+    ap.add_argument("--perfetto", type=Path, help="Path to Helix Perfetto JSON trace (`GC_HELIX_PERFETTO_PATH`)")
     ap.add_argument("--region-size-bytes", type=int, default=0, help="Heap region size in bytes (enables jdk.GCHeapSummary)")
     ap.add_argument(
         "--reanchor-secondary",
@@ -1548,8 +1724,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if not args.out:
         ap.error("--out is required unless --self-test is specified")
-    if not any([args.stats_csv, args.diag_log, args.ftrace, args.signpost_xml]):
-        ap.error("Provide at least one input: --stats-csv, --diag-log, --ftrace, or --signpost-xml")
+    if not any([args.stats_csv, args.diag_log, args.ftrace, args.signpost_xml, args.perfetto]):
+        ap.error("Provide at least one input: --stats-csv, --diag-log, --ftrace, --signpost-xml, or --perfetto")
     if args.region_size_bytes < 0:
         ap.error("--region-size-bytes must be >= 0")
 
@@ -1568,6 +1744,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             s, u = parse_signpost_xml(args.signpost_xml)
             tel.stragglers.extend(s)
             tel.stw_summaries.extend(u)
+        if args.perfetto:
+            tel.native_memory_records.extend(parse_perfetto_json(args.perfetto))
         counts = write_jfr(
             tel,
             args.out,
@@ -1576,7 +1754,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             reanchor_mode=args.reanchor_secondary,
         )
         out_size = args.out.stat().st_size
-    except (OSError, ET.ParseError, RuntimeError) as exc:
+    except (OSError, ET.ParseError, json.JSONDecodeError, ValueError, RuntimeError) as exc:
         print(f"ERROR: JFR export failed: {exc}", file=sys.stderr)
         return 2
 

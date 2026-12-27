@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "HelixFootprint.h"
 #ifdef HELIX_WORK_QUEUE_TEST_OVERRIDES
 #ifndef HELIX_FORMAL_TEST
 #error "HELIX_WORK_QUEUE_TEST_OVERRIDES is restricted to formal test kernels"
@@ -213,26 +214,30 @@ static inline void HelixWorkQueue_Destroy(HelixWorkQueue *q) {
                                                      memory_order_relaxed);
         while (c != NULL) {
             HelixWorkChunk *next = c->next;
-            free(c);
+            HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, c,
+                                sizeof(HelixWorkChunk));
             c = next;
         }
         c = lane->head;
         while (c != NULL) {
             HelixWorkChunk *next = c->next;
-            free(c);
+            HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, c,
+                                sizeof(HelixWorkChunk));
             c = next;
         }
         c = lane->freeList;
         while (c != NULL) {
             HelixWorkChunk *next = c->next;
-            free(c);
+            HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, c,
+                                sizeof(HelixWorkChunk));
             c = next;
         }
         for (uint32_t i = 0U; i < HELIX_WORK_FREE_CACHE_SLOTS; i++) {
             HelixWorkChunk *cached = atomic_exchange_explicit(
                 &lane->freeCache[i], NULL, memory_order_relaxed);
             if (cached != NULL) {
-                free(cached);
+                HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, cached,
+                                    sizeof(HelixWorkChunk));
             }
         }
         lane->head = NULL;
@@ -244,7 +249,8 @@ static inline void HelixWorkQueue_Destroy(HelixWorkQueue *q) {
         helix_mutex_destroy(&lane->freeLock);
     }
     if (q->pushChunk != NULL) {
-        free(q->pushChunk);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, q->pushChunk,
+                            sizeof(HelixWorkChunk));
         q->pushChunk = NULL;
     }
     atomic_store_explicit(&q->pushChunkCount, 0U, memory_order_relaxed);
@@ -254,7 +260,8 @@ static inline void HelixWorkQueue_Destroy(HelixWorkQueue *q) {
 
 static NOINLINE HELIX_CALLS_CHECKED HelixWorkChunk *
 helixWorkQueueAllocChunkCold(void) {
-    HelixWorkChunk *chunk = (HelixWorkChunk *)malloc(sizeof(HelixWorkChunk));
+    HelixWorkChunk *chunk = (HelixWorkChunk *)HelixFootprint_Malloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, sizeof(HelixWorkChunk));
     if (chunk == NULL) {
         abort();
     }
@@ -265,7 +272,8 @@ helixWorkQueueAllocChunkCold(void) {
 
 static NOINLINE HELIX_CALLS_CHECKED void
 helixWorkQueueFreeChunkCold(HelixWorkChunk *chunk) {
-    free(chunk);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, chunk,
+                        sizeof(HelixWorkChunk));
 }
 
 static inline HelixWorkChunk *HelixWorkQueue_AllocChunk(HelixWorkQueue *q) {
@@ -368,7 +376,8 @@ static inline void HelixWorkQueue_TrimFreeLists(HelixWorkQueue *q) {
         helix_mutex_unlock(&lane->freeLock);
         while (head != NULL) {
             HelixWorkChunk *next = head->next;
-            free(head);
+            HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, head,
+                                sizeof(HelixWorkChunk));
             head = next;
         }
     }
@@ -696,7 +705,9 @@ static inline void HelixArraySliceQueue_Push(HelixArraySliceQueue *q,
         } else {
             helix_mutex_unlock(&q->lock);
             HelixArraySliceChunk *fresh =
-                (HelixArraySliceChunk *)malloc(sizeof(HelixArraySliceChunk));
+                (HelixArraySliceChunk *)HelixFootprint_Malloc(
+                    HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                    sizeof(HelixArraySliceChunk));
             if (fresh == NULL) {
                 abort();
             }
@@ -716,7 +727,8 @@ static inline void HelixArraySliceQueue_Push(HelixArraySliceQueue *q,
     atomic_fetch_add_explicit(&q->sliceCount, 1U, memory_order_release);
     helix_mutex_unlock(&q->lock);
     if (discard != NULL) {
-        free(discard);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, discard,
+                            sizeof(HelixArraySliceChunk));
     }
 }
 
@@ -747,7 +759,8 @@ static inline bool HelixArraySliceQueue_Pop(HelixArraySliceQueue *q,
     }
     helix_mutex_unlock(&q->lock);
     if (toFree != NULL) {
-        free(toFree);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, toFree,
+                            sizeof(HelixArraySliceChunk));
     }
     return got;
 }
@@ -773,13 +786,15 @@ static inline void HelixArraySliceQueue_Destroy(HelixArraySliceQueue *q) {
     HelixArraySliceChunk *c = q->head;
     while (c != NULL) {
         HelixArraySliceChunk *next = c->next;
-        free(c);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, c,
+                            sizeof(HelixArraySliceChunk));
         c = next;
     }
     c = q->freeList;
     while (c != NULL) {
         HelixArraySliceChunk *next = c->next;
-        free(c);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, c,
+                            sizeof(HelixArraySliceChunk));
         c = next;
     }
     q->head = NULL;

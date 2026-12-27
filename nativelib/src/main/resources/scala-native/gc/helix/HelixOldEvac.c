@@ -482,12 +482,14 @@ static inline void oldGroupLateCtxInit(OldGroupLateCopyCtx *ctx) {
 static inline void oldGroupLateCtxPush(OldGroupLateCopyCtx *ctx, Object *obj) {
     if (UNLIKELY(ctx->count == ctx->cap)) {
         size_t newCap = ctx->cap * 2U;
-        Object **grown = (Object **)malloc(newCap * sizeof(Object *));
+        Object **grown = (Object **)HelixFootprint_Malloc(
+            HELIX_FOOTPRINT_RUNTIME_BUFFERS, newCap * sizeof(Object *));
         if (grown == NULL)
             abort();
         memcpy(grown, ctx->items, ctx->count * sizeof(Object *));
         if (ctx->items != ctx->inlineBuf)
-            free(ctx->items);
+            HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, ctx->items,
+                                ctx->cap * sizeof(Object *));
         ctx->items = grown;
         ctx->cap = newCap;
     }
@@ -496,7 +498,8 @@ static inline void oldGroupLateCtxPush(OldGroupLateCopyCtx *ctx, Object *obj) {
 
 static inline void oldGroupLateCtxDestroy(OldGroupLateCopyCtx *ctx) {
     if (ctx->items != ctx->inlineBuf) {
-        free(ctx->items);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, ctx->items,
+                            ctx->cap * sizeof(Object *));
         ctx->items = ctx->inlineBuf;
     }
     ctx->count = 0;
@@ -3205,13 +3208,19 @@ final_mark_in_stw:;
                         if (allowScrub) {
                             if (scrubCount == scrubCap) {
                                 uint32_t newCap = scrubCap * 2U;
-                                uint32_t *grown = (uint32_t *)malloc(
-                                    newCap * sizeof(uint32_t));
+                                uint32_t *grown =
+                                    (uint32_t *)HelixFootprint_Malloc(
+                                        HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                                        (size_t)newCap * sizeof(uint32_t));
                                 if (grown != NULL) {
                                     memcpy(grown, scrubIds,
                                            scrubCount * sizeof(uint32_t));
                                     if (scrubIds != scrubInlineIds) {
-                                        free(scrubIds);
+                                        HelixFootprint_Free(
+                                            HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                                            scrubIds,
+                                            (size_t)scrubCap *
+                                                sizeof(uint32_t));
                                     }
                                     scrubIds = grown;
                                     scrubCap = newCap;
@@ -3259,7 +3268,8 @@ final_mark_in_stw:;
                 helix_scrubPinnedCSetRegionsSTW(heap, scrubIds, scrubCount);
             }
             if (scrubIds != scrubInlineIds) {
-                free(scrubIds);
+                HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, scrubIds,
+                                    (size_t)scrubCap * sizeof(uint32_t));
             }
             atomic_store_explicit(&heap->activeOldGroupToSpaceReserve, 0U,
                                   memory_order_release);

@@ -94,15 +94,21 @@ void HelixCompressedRefs_Shutdown(HelixHeap *heap) {
             uintptr_t *chunk =
                 atomic_load_explicit(&chunks[c], memory_order_relaxed);
             if (chunk != NULL) {
-                free(chunk);
+                HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, chunk,
+                                    HELIX_OFFHEAP_RADIX_SIZE *
+                                        sizeof(uintptr_t));
             }
         }
-        free(chunks);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, chunks,
+                            HELIX_OFFHEAP_RADIX_SIZE *
+                                sizeof(_Atomic(uintptr_t *)));
         atomic_store_explicit(&heap->offheapRefChunks, NULL,
                               memory_order_relaxed);
     }
-    free(heap->offheapHashKeys);
-    free(heap->offheapHashVals);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->offheapHashKeys,
+                        (size_t)heap->offheapHashCap * sizeof(uintptr_t));
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->offheapHashVals,
+                        (size_t)heap->offheapHashCap * sizeof(uint32_t));
     heap->offheapHashKeys = NULL;
     heap->offheapHashVals = NULL;
     heap->offheapHashCap = 0U;
@@ -122,6 +128,25 @@ void HelixCompressedRefs_AfterForkChild(HelixHeap *heap) {
     heap->offheapHashCap = 0U;
 }
 
+uint64_t HelixCompressedRefs_SurvivingRadixBytes(const HelixHeap *heap) {
+    if (heap == NULL) {
+        return 0ULL;
+    }
+    _Atomic(uintptr_t *) *chunks = atomic_load_explicit(
+        &((HelixHeap *)heap)->offheapRefChunks, memory_order_relaxed);
+    if (chunks == NULL) {
+        return 0ULL;
+    }
+    uint64_t total =
+        (uint64_t)(HELIX_OFFHEAP_RADIX_SIZE * sizeof(_Atomic(uintptr_t *)));
+    for (size_t c = 0U; c < HELIX_OFFHEAP_RADIX_SIZE; c++) {
+        if (atomic_load_explicit(&chunks[c], memory_order_relaxed) != NULL) {
+            total += (uint64_t)(HELIX_OFFHEAP_RADIX_SIZE * sizeof(uintptr_t));
+        }
+    }
+    return total;
+}
+
 // =============================================================================
 // Cold Off-Heap Compressed-Reference Fallback Table (1M lock-free decode slots)
 // =============================================================================
@@ -134,8 +159,10 @@ static inline uint32_t offheapHashPtr(uintptr_t ptr, uint32_t mask) {
 }
 
 static void offheapHashGrowLocked(HelixHeap *heap, uint32_t newCap) {
-    uintptr_t *newKeys = (uintptr_t *)calloc(newCap, sizeof(uintptr_t));
-    uint32_t *newVals = (uint32_t *)calloc(newCap, sizeof(uint32_t));
+    uintptr_t *newKeys = (uintptr_t *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, newCap, sizeof(uintptr_t));
+    uint32_t *newVals = (uint32_t *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, newCap, sizeof(uint32_t));
     if (newKeys == NULL || newVals == NULL) {
         fprintf(stderr,
                 "Fatal error: Helix GC failed to grow compressed off-heap "
@@ -154,8 +181,10 @@ static void offheapHashGrowLocked(HelixHeap *heap, uint32_t newCap) {
             newVals[pos] = heap->offheapHashVals[i];
         }
     }
-    free(heap->offheapHashKeys);
-    free(heap->offheapHashVals);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->offheapHashKeys,
+                        (size_t)heap->offheapHashCap * sizeof(uintptr_t));
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->offheapHashVals,
+                        (size_t)heap->offheapHashCap * sizeof(uint32_t));
     heap->offheapHashKeys = newKeys;
     heap->offheapHashVals = newVals;
     heap->offheapHashCap = newCap;
@@ -166,8 +195,10 @@ static void offheapHashRebuildFromRadixLocked(HelixHeap *heap, uint32_t count) {
     while (cap < count * 2U + 16U) {
         cap <<= 1;
     }
-    uintptr_t *newKeys = (uintptr_t *)calloc(cap, sizeof(uintptr_t));
-    uint32_t *newVals = (uint32_t *)calloc(cap, sizeof(uint32_t));
+    uintptr_t *newKeys = (uintptr_t *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, cap, sizeof(uintptr_t));
+    uint32_t *newVals = (uint32_t *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, cap, sizeof(uint32_t));
     if (newKeys == NULL || newVals == NULL) {
         fprintf(stderr,
                 "Fatal error: Helix GC failed to rebuild compressed off-heap "
@@ -261,8 +292,9 @@ NOINLINE uint32_t scalanative_GC_helix_compress_offheap(void *ptr) {
     _Atomic(uintptr_t *) *chunks =
         atomic_load_explicit(&heap->offheapRefChunks, memory_order_relaxed);
     if (UNLIKELY(chunks == NULL)) {
-        chunks = (_Atomic(uintptr_t *) *)calloc(HELIX_OFFHEAP_RADIX_SIZE,
-                                                sizeof(_Atomic(uintptr_t *)));
+        chunks = (_Atomic(uintptr_t *) *)HelixFootprint_Calloc(
+            HELIX_FOOTPRINT_RUNTIME_BUFFERS, HELIX_OFFHEAP_RADIX_SIZE,
+            sizeof(_Atomic(uintptr_t *)));
         if (chunks == NULL) {
             mutex_unlock(&heap->offheapRefLock);
             abort();
@@ -275,8 +307,9 @@ NOINLINE uint32_t scalanative_GC_helix_compress_offheap(void *ptr) {
     uintptr_t *chunk =
         atomic_load_explicit(&chunks[chunkIdx], memory_order_relaxed);
     if (UNLIKELY(chunk == NULL)) {
-        chunk =
-            (uintptr_t *)calloc(HELIX_OFFHEAP_RADIX_SIZE, sizeof(uintptr_t));
+        chunk = (uintptr_t *)HelixFootprint_Calloc(
+            HELIX_FOOTPRINT_RUNTIME_BUFFERS, HELIX_OFFHEAP_RADIX_SIZE,
+            sizeof(uintptr_t));
         if (chunk == NULL) {
             mutex_unlock(&heap->offheapRefLock);
             abort();
@@ -372,6 +405,11 @@ void HelixCompressedRefs_Shutdown(HelixHeap *heap) { (void)heap; }
 
 void HelixCompressedRefs_AfterForkChild(HelixHeap *heap) {
     mutex_init(&heap->offheapRefLock);
+}
+
+uint64_t HelixCompressedRefs_SurvivingRadixBytes(const HelixHeap *heap) {
+    (void)heap;
+    return 0ULL;
 }
 #endif // UINTPTR_MAX == UINT64_MAX
 

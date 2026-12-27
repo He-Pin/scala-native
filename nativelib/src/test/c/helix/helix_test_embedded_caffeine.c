@@ -1,6 +1,7 @@
 // Helix GC C tests: embedded/No-MMU, BoxedPtr, Caffeine striping/MPSC/decay,
 // Wave C7 (Tests 66-74).
 #include "helix_test_common.h"
+#include "HelixAllocProfile.h"
 #include "HelixTrace.h"
 #ifdef __APPLE__
 #include <TargetConditionals.h>
@@ -2566,9 +2567,21 @@ NOINLINE void test_wave_c5_simd_freq_sketch_decay_and_grouping(void) {
         hotR->decayState = HELIX_REGION_DECAY_DIRTY;
         hotR->idleCycles = 0U;
         raiseTestDirtyLimit(hotR, hotBase + 4096U);
+        bool wasMuzzy = (helixHeap.freeMuzzyBitmap[hw] & hb) != 0ULL;
+        bool wasClean =
+            ((helixHeap.freeColdBitmap[hw] & ~helixHeap.freeMuzzyBitmap[hw]) &
+             hb) != 0ULL;
         helixHeap.freeMuzzyBitmap[hw] &= ~hb;
         helixHeap.freeColdBitmap[hw] &= ~hb;
         helixHeap.freeHotBitmap[hw] |= hb;
+        if (wasMuzzy) {
+            atomic_fetch_sub_explicit(&helixHeap.freeMuzzyRegionCount, 1U,
+                                      memory_order_release);
+        }
+        if (wasClean) {
+            atomic_fetch_sub_explicit(&helixHeap.freeCleanRegionCount, 1U,
+                                      memory_order_release);
+        }
         mutex_unlock(&helixHeap.regionLock);
         HelixHeap_DecayFreeRegionsMode(&helixHeap, true);
         assert(helixHeap.regions[hotId].decayState != HELIX_REGION_DECAY_DIRTY);
@@ -9605,4 +9618,259 @@ void test_perfetto_trace_tlab_alloc_sampler_and_retention_forensics(void) {
 
     printf("  [Test 93] PASS (Perfetto JSON ring, zero-fast-path TLAB "
            "allocation sampler & retention forensics OK)\n");
+}
+
+// =============================================================================
+// Test 96: Native Memory Footprint Accounting, Three-State Page Ledger,
+// Backing Metadata Attribution, Perfetto Counter & Shutdown Zero-Leak Guard
+// =============================================================================
+void test_native_memory_footprint_accounting_and_zero_leak_guard(void) {
+    printf("[Test 96] Native memory footprint accounting, Dirty/Muzzy/Clean "
+           "page ledger, metadata breakdown & shutdown zero-leak guard...\n");
+
+    // 1. Trigger Young + Old + Group RSet mapping + aggressive decay so all
+    //    metadata categories are non-zero and cold FREE regions transition
+    //    into MUZZY / CLEAN states.
+    HelixHeap_EnsureYoungMetadata(&helixHeap);
+    HelixHeap_EnsureOldMetadata(&helixHeap);
+    (void)HelixHeap_EnsureGroupRSet(&helixHeap, 0U);
+
+    // Burst-allocate throwaway medium byte arrays so committed regions expand
+    // past the decay warm floor, then collect and aggressively decay twice
+    // (Stage-1 DIRTY -> MUZZY, Stage-2 MUZZY -> CLEAN).
+    for (uint32_t i = 0U; i < 48U; i++) {
+        void *arr = scalanative_GC_alloc_array(byteArrayRtti, 196608U, 1U);
+        assert(arr != NULL);
+    }
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
+    HelixHeap_DecayFreeRegionsMode(&helixHeap, true);
+    HelixHeap_DecayFreeRegionsMode(&helixHeap, true);
+
+    // 2. Verify every backing mapping has a non-empty static literal tag and
+    //    valid category whose sum matches `backingCategoryBytes`.
+    uint64_t expectedCatBytes[HELIX_BACKING_CAT_COUNT] = {0};
+    assert(helixHeap.backingMappingCount > 0U);
+    for (uint32_t i = 0U; i < helixHeap.backingMappingCount; i++) {
+        const HelixBackingMapping *m = &helixHeap.backingMappings[i];
+        assert(m->alignedAddr != NULL);
+        assert(m->size > 0U);
+        assert(m->tag != NULL && m->tag[0] != '\0');
+        assert((unsigned)m->category < (unsigned)HELIX_BACKING_CAT_COUNT);
+        expectedCatBytes[m->category] += (uint64_t)m->size;
+    }
+    for (uint32_t c = 0U; c < (uint32_t)HELIX_BACKING_CAT_COUNT; c++) {
+        assert(atomic_load_explicit(&helixHeap.backingCategoryBytes[c],
+                                    memory_order_acquire) ==
+               expectedCatBytes[c]);
+    }
+
+    // 3. Verify 24-slot snapshot ABI & exact heap conservation invariants.
+    int64_t f[HELIX_NATIVE_MEMORY_SUMMARY_FIELD_COUNT];
+    memset(f, 0x5A, sizeof(f));
+    assert(scalanative_GC_get_native_memory_summary(
+        f, HELIX_NATIVE_MEMORY_SUMMARY_FIELD_COUNT));
+    assert(!scalanative_GC_get_native_memory_summary(NULL, 8U));
+    assert(!scalanative_GC_get_native_memory_summary(f, 0U));
+
+    assert(f[HELIX_MEM_HEAP_RESERVED] >= f[HELIX_MEM_HEAP_COMMITTED]);
+    assert(f[HELIX_MEM_HEAP_COMMITTED] > 0LL);
+    assert(f[HELIX_MEM_HEAP_USED] >= 0LL);
+    assert(f[HELIX_MEM_HEAP_FREE_DIRTY] >= 0LL);
+    assert(f[HELIX_MEM_HEAP_FREE_MUZZY] >= 0LL);
+    assert(f[HELIX_MEM_HEAP_FREE_CLEAN] >= 0LL);
+    assert(f[HELIX_MEM_HEAP_USED] + f[HELIX_MEM_HEAP_FREE_DIRTY] +
+               f[HELIX_MEM_HEAP_FREE_MUZZY] + f[HELIX_MEM_HEAP_FREE_CLEAN] ==
+           f[HELIX_MEM_HEAP_COMMITTED]);
+
+    // Verify metadata categories are all populated and match backing records.
+    assert(f[HELIX_MEM_META_REGION_TABLE] ==
+           (int64_t)expectedCatBytes[HELIX_BACKING_CAT_REGION_TABLE]);
+    assert(f[HELIX_MEM_META_CARD_TABLES] ==
+           (int64_t)expectedCatBytes[HELIX_BACKING_CAT_CARD_TABLES]);
+    assert(f[HELIX_MEM_META_BITMAPS] ==
+           (int64_t)expectedCatBytes[HELIX_BACKING_CAT_MARK_ALLOC_BITMAPS]);
+    assert(f[HELIX_MEM_META_RSETS] ==
+           (int64_t)expectedCatBytes[HELIX_BACKING_CAT_REMEMBERED_SETS]);
+    assert(f[HELIX_MEM_META_OTHER] ==
+           (int64_t)expectedCatBytes[HELIX_BACKING_CAT_OTHER_METADATA]);
+    assert(f[HELIX_MEM_META_REGION_TABLE] > 0LL);
+    assert(f[HELIX_MEM_META_CARD_TABLES] > 0LL);
+    assert(f[HELIX_MEM_META_BITMAPS] > 0LL);
+    assert(f[HELIX_MEM_META_RSETS] > 0LL);
+    assert(f[HELIX_MEM_META_OTHER] > 0LL);
+
+    // Verify runtime buffer accounting (current & peak).
+    assert(f[HELIX_MEM_RUNTIME_BUFFERS_CURRENT] > 0LL);
+    assert(f[HELIX_MEM_RUNTIME_BUFFERS_PEAK] >=
+           f[HELIX_MEM_RUNTIME_BUFFERS_CURRENT]);
+    assert(f[HELIX_MEM_DIAGNOSTICS_CURRENT] >= 0LL);
+    assert(f[HELIX_MEM_DIAGNOSTICS_PEAK] >= f[HELIX_MEM_DIAGNOSTICS_CURRENT]);
+
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    // Zones & OS RSS must be populated on MMU platforms.
+    assert(f[HELIX_MEM_ZONE_COUNT] >= 0LL);
+    assert(f[HELIX_MEM_ZONE_CLAIMED] >= 0LL);
+    assert(f[HELIX_MEM_ZONE_RESERVED] >= 0LL);
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    assert(f[HELIX_MEM_PROCESS_RSS_CURRENT] > 0LL);
+    assert(f[HELIX_MEM_PROCESS_RSS_PEAK] >= f[HELIX_MEM_PROCESS_RSS_CURRENT]);
+    assert(f[HELIX_MEM_OTHER_NATIVE] >= 0LL);
+#endif
+#endif
+
+    // Verify bitmap-vs-counter exact parity for MUZZY and CLEAN regions.
+    mutex_lock(&helixHeap.regionLock);
+    uint32_t bmMuzzy = 0U;
+    uint32_t bmClean = 0U;
+    uint32_t wordLimit = (HelixHeap_CommittedRegions(&helixHeap) + 63U) >> 6;
+    for (uint32_t w = 0U; w < wordLimit; w++) {
+        uint64_t m = helixHeap.freeMuzzyBitmap[w];
+        uint64_t c = helixHeap.freeColdBitmap[w];
+        bmMuzzy += (uint32_t)HelixSwar_Popcount64(m);
+        bmClean += (uint32_t)HelixSwar_Popcount64(c & ~m);
+    }
+    assert(atomic_load_explicit(&helixHeap.freeMuzzyRegionCount,
+                                memory_order_acquire) == bmMuzzy);
+    assert(atomic_load_explicit(&helixHeap.freeCleanRegionCount,
+                                memory_order_acquire) == bmClean);
+    mutex_unlock(&helixHeap.regionLock);
+
+    // 4. Verify pure-stack text report formatter (both length query and
+    // render).
+    size_t reqLen = scalanative_GC_format_native_memory_summary(NULL, 0U);
+    assert(reqLen > 128U);
+    char report[2048];
+    size_t written =
+        scalanative_GC_format_native_memory_summary(report, sizeof(report));
+    assert(written > 128U && written == reqLen);
+    assert(strstr(report, "[Helix Memory Footprint]") != NULL);
+    assert(strstr(report, "Heap       :") != NULL);
+    assert(strstr(report, "Heap Free  :") != NULL);
+    assert(strstr(report, "Metadata   :") != NULL);
+    assert(strstr(report, "GC Buffers :") != NULL);
+    assert(strstr(report, "Zones/Libc :") != NULL);
+    assert(strstr(report, "Process OS :") != NULL);
+
+    // Verify truncation safety on tiny buffer.
+    char tiny[16];
+    size_t tinyLen =
+        scalanative_GC_format_native_memory_summary(tiny, sizeof(tiny));
+    assert(tinyLen == sizeof(tiny) - 1U && tiny[sizeof(tiny) - 1U] == '\0');
+
+    // 5. Verify Perfetto + AllocProfile diagnostics byte rise, Perfetto
+    //    `HelixNativeMemory` counter emission, and exact return to baseline on
+    //    shutdown (prior tests may retain heap-owned `checkmarkInitRoots` /
+    //    `stressUniqueTable` until `HelixHeap_Shutdown` in Step 6).
+#if (UINTPTR_MAX == UINT64_MAX) && !defined(SCALANATIVE_GC_HELIX_NO_MMU) &&    \
+    (defined(__APPLE__) || defined(__linux__))
+    HelixAllocProfile_Shutdown();
+    HelixTrace_Shutdown();
+    uint64_t expectedBaseDiag =
+        (uint64_t)(helixHeap.checkmarkInitRootCap * sizeof(uintptr_t));
+    if (atomic_load_explicit(&helixHeap.stressUniqueTable,
+                             memory_order_acquire) != 0U) {
+        expectedBaseDiag +=
+            (uint64_t)(HELIX_STRESS_UNIQUE_CAP * sizeof(_Atomic(uint64_t)));
+    }
+    uint64_t baseDiag =
+        HelixFootprint_BucketCurrentBytes(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS);
+    assert(baseDiag == expectedBaseDiag);
+
+    assert(scalanative_GC_set_perfetto_trace_enabled(true));
+    uint64_t afterPerfetto =
+        HelixFootprint_BucketCurrentBytes(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS);
+    assert(afterPerfetto >= baseDiag + (uint64_t)(1024U * 64U));
+
+    assert(scalanative_GC_set_alloc_sample_rate(4096U));
+    uint64_t afterAllocProf =
+        HelixFootprint_BucketCurrentBytes(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS);
+    assert(afterAllocProf > afterPerfetto);
+
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    const char *tmpDir = getenv("TMPDIR");
+    if (tmpDir == NULL || tmpDir[0] == '\0') {
+        tmpDir = "target/Debug";
+    }
+    char nmPerfPath[512];
+    snprintf(nmPerfPath, sizeof(nmPerfPath), "%s/helix_test96_perfetto_%d.json",
+             tmpDir, (int)getpid());
+    (void)unlink(nmPerfPath);
+    assert(scalanative_GC_dump_perfetto_trace(nmPerfPath));
+
+    FILE *pfp = fopen(nmPerfPath, "rb");
+    assert(pfp != NULL);
+    char *pbuf = (char *)calloc(1U, 262144U);
+    assert(pbuf != NULL);
+    size_t pn = fread(pbuf, 1U, 262143U, pfp);
+    fclose(pfp);
+    (void)unlink(nmPerfPath);
+    assert(pn > 64U);
+    assert(strstr(pbuf, "\"HelixNativeMemory\"") != NULL);
+    assert(strstr(pbuf, "\"metaBytes\":") != NULL);
+    assert(strstr(pbuf, "\"runtimeBuffersBytes\":") != NULL);
+    assert(strstr(pbuf, "\"diagnosticsBytes\":") != NULL);
+    assert(strstr(pbuf, "\"heapFreeMuzzyBytes\":") != NULL);
+    assert(strstr(pbuf, "\"heapFreeCleanBytes\":") != NULL);
+    free(pbuf);
+
+    assert(scalanative_GC_set_alloc_sample_rate(0U));
+    assert(scalanative_GC_set_perfetto_trace_enabled(false));
+    HelixAllocProfile_Shutdown();
+    HelixTrace_Shutdown();
+    assert(HelixFootprint_BucketCurrentBytes(
+               HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS) == baseDiag);
+    assert(HelixFootprint_BucketPeakBytes(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS) >=
+           afterAllocProf);
+    // Re-init trace cleanly for remaining tests.
+    HelixTrace_Init();
+#endif
+
+    // 6. Verify deterministic shutdown zero-leak guard across full heap
+    //    teardown & re-init (both RUNTIME_BUFFERS and DIAGNOSTIC_BUFFERS must
+    //    return to exact 0 bytes when `activeHeaps` reaches 0).
+    resetCurrentMutatorForHeapReinit();
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    HelixHeap_Shutdown(&helixHeap);
+    assert(HelixFootprint_BucketCurrentBytes(HELIX_FOOTPRINT_RUNTIME_BUFFERS) ==
+           0ULL);
+    assert(HelixFootprint_BucketCurrentBytes(
+               HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS) == 0ULL);
+    // Summary returns false cleanly while heap is shut down.
+    assert(!scalanative_GC_get_native_memory_summary(
+        f, HELIX_NATIVE_MEMORY_SUMMARY_FIELD_COUNT));
+
+    // Also verify No-MMU SRAM Arena backing compatibility for metadata ledger.
+    const size_t arenaCap = (size_t)4U << 20;
+    void *arenaBuf = malloc(arenaCap);
+    assert(arenaBuf != NULL);
+    HelixBackingStore arenaStore;
+    HelixBackingArena arena;
+    assert(
+        HelixBackingStore_InitArena(&arenaStore, &arena, arenaBuf, arenaCap));
+    HelixBackingStore_SetDefault(&arenaStore);
+    HelixHeap_Init(&helixHeap, 1U << 20, 2U << 20);
+    assert(scalanative_GC_get_native_memory_summary(
+        f, HELIX_NATIVE_MEMORY_SUMMARY_FIELD_COUNT));
+    assert(f[HELIX_MEM_HEAP_RESERVED] == (int64_t)(2U << 20));
+    assert(f[HELIX_MEM_META_REGION_TABLE] > 0LL);
+    assert(f[HELIX_MEM_META_CARD_TABLES] > 0LL);
+    assert(f[HELIX_MEM_META_BITMAPS] > 0LL);
+    HelixHeap_Shutdown(&helixHeap);
+    assert(arena.activeAllocCount == 0U && arena.usedBytes == 0U);
+    assert(HelixFootprint_BucketCurrentBytes(HELIX_FOOTPRINT_RUNTIME_BUFFERS) ==
+           0ULL);
+    assert(HelixFootprint_BucketCurrentBytes(
+               HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS) == 0ULL);
+    free(arenaBuf);
+
+    // Restore default OS VM 8M..32M test heap cleanly.
+    HelixBackingStore_SetDefault(NULL);
+    HelixHeap_Init(&helixHeap, 8U << 20, 32U << 20);
+    HelixTrace_Init();
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+
+    printf("  [Test 96] PASS (6-dim heap ledger + 5-cat metadata + Perfetto "
+           "HelixNativeMemory + SRAM Arena + shutdown 0-byte leak guard OK)\n");
 }

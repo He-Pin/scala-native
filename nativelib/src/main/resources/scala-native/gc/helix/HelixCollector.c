@@ -334,18 +334,20 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
         }
     }
 #ifdef USES_SEPARATE_LOCKWORD
-    // Copy the separate lockWord atomically (never via non-atomic memcpy)
-    // right before forwarding publication, zeroing any alignment padding inside
-    // `ObjectHeader` on 64-bit non-compact builds.
+    // Pre-arm To-Space `copy->header.lockWord` with `HELIX_LOCKWORD_EVAC_SYNC`
+    // (`0x7U`, distinct from From-Space seal `0x3U` while still matching
+    // `(lw & 0x3U) == 0x3U`) strictly BEFORE `TryInstallForwarding` publishes
+    // `copy`, zeroing any alignment padding inside `ObjectHeader`. Any thread
+    // resolving `obj -> copy` during the brief post-CAS window spins on `0x7U`
+    // until our single-linearization-point `exchange(&obj->header.lockWord,
+    // 0x3U, SEQ_CST)` release-publishes the exact final lock state + 29-bit
+    // identity hash into `copy->header.lockWord` (eliminating split-brain hash
+    // installation and dual monitor acquisition under
+    // `USES_SEPARATE_LOCKWORD`).
     memset((uint8_t *)copy + sizeof(uintptr_t), 0,
            sizeof(ObjectHeader) - sizeof(uintptr_t));
-    uint32_t copiedLw =
-        __atomic_load_n(&obj->header.lockWord, __ATOMIC_ACQUIRE);
-    if (UNLIKELY((copiedLw & (uint32_t)HELIX_FORWARDING_TAG) ==
-                 (uint32_t)HELIX_FORWARDING_TAG)) {
-        copiedLw = 0U;
-    }
-    __atomic_store_n(&copy->header.lockWord, copiedLw, __ATOMIC_RELAXED);
+    __atomic_store_n(&copy->header.lockWord, HELIX_LOCKWORD_EVAC_SYNC,
+                     __ATOMIC_RELAXED);
 #endif
     // Note: `HelixObject_TryInstallForwarding` uses `memory_order_acq_rel` CAS
     // (and under MT is preceded by `seq_cst` `evacStripe` RMW), providing full
@@ -390,14 +392,6 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
         // header into `copy` and retry forwarding installation (`acq_rel` CAS
         // publishes the mirrored header cleanly).
         HelixObject_StoreHeaderRelaxed(copy, origHeader);
-#ifdef USES_SEPARATE_LOCKWORD
-        copiedLw = __atomic_load_n(&obj->header.lockWord, __ATOMIC_ACQUIRE);
-        if (UNLIKELY((copiedLw & (uint32_t)HELIX_FORWARDING_TAG) ==
-                     (uint32_t)HELIX_FORWARDING_TAG)) {
-            copiedLw = 0U;
-        }
-        __atomic_store_n(&copy->header.lockWord, copiedLw, __ATOMIC_RELAXED);
-#endif
     }
 
     if (UNLIKELY(aborted)) {
@@ -407,49 +401,24 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
 
     if (installed) {
 #ifdef USES_SEPARATE_LOCKWORD
-        // Separate-lockWord boundary (32-bit / non-compact-header builds only;
-        // default 64-bit compact single-word headers carry lockWord inside the
-        // forwarding-CAS header word above). In Scala Native's LockWord ABI,
-        // bits 0..2 hold monitor state (`LOCK_WORD_STATE_MASK`; owners/monitors
-        // live out-of-line in LockStack/MonitorTable) and bits 3..31 hold the
-        // 29-bit identity hash. Because Young/Full GC run under STW and Old
-        // Phase 4 publishes `evac_active`/`csetTable`/`STACK_PINNED` at Init
-        // Evac STW (forcing `scalanative_GC_helix_identity_hash_code` at
-        // `HelixBarrier.c:645-652` and all heap loads through `load_barrier`
-        // to To-Space), no production mutator mutates From-Space `lockWord`
-        // concurrently. Atomically sealing From-Space `obj->header.lockWord`
-        // to `HELIX_FORWARDING_TAG` (`seq_cst`) ensures:
-        //   1) Full C11 StoreLoad ordering holds after `TryInstallForwarding`;
-        //   2) Any racing fast-path reader of From-Space `obj->header.lockWord`
-        //      observes `0x3U` and redirects to `copy`;
-        //   3) Defense-in-depth: a single CAS propagates `latestLw` if `copy`
-        //      still holds `copiedLw`, and otherwise merges only a non-zero
-        //      29-bit hash without overwriting newer monitor state on `copy`
-        //      or retrying `expectedLw == copiedLw` (ABA-free).
-        uint32_t latestLw = __atomic_exchange_n(&obj->header.lockWord,
-                                                (uint32_t)HELIX_FORWARDING_TAG,
-                                                __ATOMIC_SEQ_CST);
-        if (UNLIKELY(latestLw != copiedLw &&
-                     (latestLw & (uint32_t)HELIX_FORWARDING_TAG) !=
-                         (uint32_t)HELIX_FORWARDING_TAG)) {
-            uint32_t expectedLw = copiedLw;
-            if (!__atomic_compare_exchange_n(
-                    &copy->header.lockWord, &expectedLw, latestLw, false,
-                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
-                (latestLw >> 3) != 0U) {
-                while ((expectedLw >> 3) == 0U &&
-                       (expectedLw & (uint32_t)HELIX_FORWARDING_TAG) !=
-                           (uint32_t)HELIX_FORWARDING_TAG) {
-                    uint32_t desiredLw = (expectedLw & LOCK_WORD_STATE_MASK) |
-                                         (latestLw & ~LOCK_WORD_STATE_MASK);
-                    if (__atomic_compare_exchange_n(
-                            &copy->header.lockWord, &expectedLw, desiredLw,
-                            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                        break;
-                    }
-                }
-            }
+        // Unique linearization point for separate-lockWord handoff: atomically
+        // seal From-Space `obj->header.lockWord` to `HELIX_FORWARDING_TAG`
+        // (`0x3U`, `seq_cst`) and release-publish the captured `finalLw` into
+        // `copy->header.lockWord` (replacing `HELIX_LOCKWORD_EVAC_SYNC`).
+        // Every lockWord CAS requires `(expected & 0x3U) != 0x3U`, so:
+        //   - Any CAS ordered before this `exchange` on `obj` is included in
+        //     `finalLw` and transferred atomically to `copy`;
+        //   - No CAS on `obj` can succeed after this `exchange`;
+        //   - No CAS/read on `copy` can observe or mutate `copy->lockWord`
+        //     before this `release` store replaces `0x7U` with `finalLw`.
+        uint32_t finalLw = __atomic_exchange_n(&obj->header.lockWord,
+                                               (uint32_t)HELIX_FORWARDING_TAG,
+                                               __ATOMIC_SEQ_CST);
+        if (UNLIKELY((finalLw & (uint32_t)HELIX_FORWARDING_TAG) ==
+                     (uint32_t)HELIX_FORWARDING_TAG)) {
+            finalLw = 0U;
         }
+        __atomic_store_n(&copy->header.lockWord, finalLw, __ATOMIC_RELEASE);
 #endif
         // Won the evacuation race: publish copy in allocBitmap.
         size_t copyGranule = HelixHeap_GranuleIndex(heap, (uintptr_t)copy);

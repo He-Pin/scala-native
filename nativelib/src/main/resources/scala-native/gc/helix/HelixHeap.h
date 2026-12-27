@@ -18,6 +18,7 @@
 #include "HelixDecayWheel.h"
 #include "HelixMemoryControl.h"
 #include "HelixBackingStore.h"
+#include "HelixFootprint.h"
 #include "HelixPlatformPolicy.h"
 #include "HelixFramePacing.h"
 #include "HelixPolicy.h"
@@ -995,6 +996,16 @@ typedef struct HelixHeap {
     HelixBackingMapping backingMappings[HELIX_MAX_BACKING_MAPPINGS];
     uint32_t backingMappingCount;
     bool oldSpanRingFromBacking;
+    // Cold O(1) lock-free footprint ledgers:
+    // - freeMuzzyRegionCount / freeCleanRegionCount mirror popcount of
+    //   `freeMuzzyBitmap` and `freeColdBitmap & ~freeMuzzyBitmap` (maintained
+    //   strictly under `regionLock`; read atomically by snapshots without
+    //   lock).
+    // - backingCategoryBytes sums mapped bytes per HelixBackingCategory
+    //   (maintained on reserve/unmap; read atomically by snapshots).
+    _Atomic(uint32_t) freeMuzzyRegionCount;
+    _Atomic(uint32_t) freeCleanRegionCount;
+    _Atomic(uint64_t) backingCategoryBytes[HELIX_BACKING_CAT_COUNT];
 
     bool initialized;
 } HelixHeap;

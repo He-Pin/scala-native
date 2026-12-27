@@ -497,21 +497,25 @@ void HelixHeap_UndoCopy(HelixHeap *heap, HelixAllocBuffer *plab, void *copy,
                         size_t alignedSize) {
     if (copy == NULL)
         return;
+        // Called exclusively on TryInstallForwarding CAS loss before
+        // allocBitmap publication: scrub the unpublished header and pre-armed
+        // 0x7U lockWord before rewinding the PLAB cursor so linear/diagnostic
+        // walkers never observe an abandoned half-header in [cursor, limit) or
+        // super-regions.
+#ifdef GC_ASSERTIONS
+    assert(!HelixBitmap_Test(&heap->allocBitmap,
+                             HelixHeap_GranuleIndex(heap, (uintptr_t)copy)));
+#endif
+    HelixObject_StoreHeaderRelaxed((Object *)copy, 0U);
+#ifdef USES_SEPARATE_LOCKWORD
+    __atomic_store_n(&((Object *)copy)->header.lockWord, 0U, __ATOMIC_RELAXED);
+#endif
     if (plab != NULL && plab->cursor == (uintptr_t)copy + alignedSize) {
         if (plab->regionId != UINT32_MAX) {
             helixRegionRaiseDirtyLimit(&heap->regions[plab->regionId],
                                        (uintptr_t)copy + alignedSize);
         }
         plab->cursor = (uintptr_t)copy;
-    } else if (plab == NULL) {
-        // Unpublished medium super-region copy rollback (called exclusively on
-        // TryInstallForwarding CAS loss before allocBitmap publication): clear
-        // the unpublished header word so scanners ignore the abandoned slot.
-#ifdef GC_ASSERTIONS
-        assert(!HelixBitmap_Test(
-            &heap->allocBitmap, HelixHeap_GranuleIndex(heap, (uintptr_t)copy)));
-#endif
-        HelixObject_StoreHeaderRelaxed((Object *)copy, 0U);
     }
 }
 
@@ -1062,6 +1066,7 @@ static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap) {
 }
 
 __attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap) {
+    HelixFootprint_MaybePrintOnOom();
     // Managed code runs below this frame from here on.
     if (currentMutatorThread != NULL)
         HelixManagedEntry_KeepFrames(currentMutatorThread);
@@ -1227,8 +1232,11 @@ bool HelixHeap_PushRecycledGapSTW(HelixHeap *heap, uint32_t regionId,
         uint32_t newCap = heap->recycledGapCapacity == 0U
                               ? 32U
                               : heap->recycledGapCapacity * 2U;
-        struct HelixRecycledGap *grown = (struct HelixRecycledGap *)realloc(
-            heap->recycledGaps, (size_t)newCap * sizeof(*grown));
+        struct HelixRecycledGap *grown =
+            (struct HelixRecycledGap *)HelixFootprint_Realloc(
+                HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->recycledGaps,
+                (size_t)heap->recycledGapCapacity * sizeof(*grown),
+                (size_t)newCap * sizeof(*grown));
         if (grown == NULL) {
             mutex_unlock(&heap->regionLock);
             return false;

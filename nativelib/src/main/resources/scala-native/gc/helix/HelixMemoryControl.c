@@ -1891,6 +1891,7 @@ uint32_t HelixMemoryControl_PretouchStep(HelixHeap *heap,
                 continue;
             }
             heap->freeColdBitmap[w] &= ~bitMask;
+            helixFreeCountAdjustCleanLocked(heap, -1);
             atomic_store_explicit(&r->state, HELIX_REGION_RECLAIMING,
                                   memory_order_release);
             batch[batchCount++] = id;

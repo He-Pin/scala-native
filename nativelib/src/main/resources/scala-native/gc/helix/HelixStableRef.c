@@ -27,7 +27,9 @@ void HelixStableRef_Shutdown(HelixStableRefRegistry *reg) {
             atomic_load_explicit(&cur->next, memory_order_relaxed);
         void *raw = cur->rawAlloc;
         cur->magic = 0U;
-        free(raw);
+        HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, raw,
+                            sizeof(HelixStableRefBlock) +
+                                HELIX_STABLE_REF_BLOCK_ALIGN);
         cur = next;
     }
 }
@@ -53,7 +55,8 @@ static HelixStableRefBlock *
 helixStableRefAllocBlockAndClaim0(HelixStableRefRegistry *reg) {
     const size_t align = HELIX_STABLE_REF_BLOCK_ALIGN;
     const size_t allocBytes = sizeof(HelixStableRefBlock) + align;
-    void *raw = calloc(1U, allocBytes);
+    void *raw =
+        HelixFootprint_Calloc(HELIX_FOOTPRINT_RUNTIME_BUFFERS, 1U, allocBytes);
     if (UNLIKELY(raw == NULL)) {
         return NULL;
     }

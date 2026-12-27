@@ -7,7 +7,10 @@ import java.util.concurrent.atomic.{
 import java.util.concurrent.locks.LockSupport
 
 import org.junit.Assert._
+import org.junit.Assume._
 import org.junit._
+
+import org.scalanative.testsuite.utils.Platform
 
 import scala.scalanative.junit.utils.AssumesHelper
 
@@ -548,6 +551,8 @@ class VirtualThreadMonitorTest {
   }
 
   @Test def contendedInflatedMonitorStarvationHandoff(): Unit = {
+    assumeFalse("monitors are not fair on the JVM", Platform.executingInJVM)
+
     val lock = new Object
     val ownerInflated = new CountDownLatch(1)
     val releaseInitialHold = new CountDownLatch(1)
@@ -649,6 +654,62 @@ class VirtualThreadMonitorTest {
         elapsedMs.get() >= 75L
       )
     }
+  }
+
+  @Test def concurrentInterruptDuringRepeatedWaitDoesNotCorruptMonitor()
+      : Unit = {
+    val lock = new Object
+    val started = new CountDownLatch(1)
+    val stop = new AtomicBoolean(false)
+    val finished = new AtomicBoolean(false)
+    val failure = new AtomicReference[Throwable]()
+
+    val vt = Thread.ofVirtual().start { () =>
+      try {
+        lock.synchronized {
+          started.countDown()
+          var i = 0
+          while (i < 50) {
+            Thread.interrupted()
+            try lock.wait(2)
+            catch {
+              case _: InterruptedException =>
+                assertTrue(Thread.holdsLock(lock))
+            }
+            i += 1
+          }
+        }
+        finished.set(true)
+      } catch {
+        case t: Throwable =>
+          failure.compareAndSet(null, t)
+          ()
+      }
+    }
+
+    val workers = (0 until 2).map { _ =>
+      val t = new Thread(() => {
+        while (!stop.get()) {
+          vt.interrupt()
+          Thread.`yield`()
+        }
+      })
+      t.setDaemon(true)
+      t
+    }
+
+    try {
+      assertTrue(started.await(Timeout, TimeUnit.MILLISECONDS))
+      workers.foreach(_.start())
+      vt.join(Timeout)
+    } finally {
+      stop.set(true)
+      workers.foreach(_.join(Timeout))
+    }
+
+    val err = failure.get()
+    if (err != null) throw new AssertionError("virtual thread failed", err)
+    assertTrue("VT should complete repeated interrupted waits", finished.get())
   }
 
   private def awaitState(thread: Thread, expected: Thread.State): Unit = {

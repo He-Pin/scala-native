@@ -3708,15 +3708,26 @@ class HelixLoweringTest extends CodeGenSpec {
               ) =>
           d
       }
+      val boxedPtrRtti =
+        nir.Rt.BoxedPtr.name.member(nir.Sig.Generated("type"))
+      def hasBoxedPtrAllocOrBox(insts: Seq[nir.Inst]): Boolean =
+        insts.exists {
+          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), args), _) =>
+            g.show.contains("boxToPtr") || args.exists {
+              case nir.Val.Global(argG, _) => argG == boxedPtrRtti
+              case _                       => false
+            }
+          case nir.Inst.Let(_, nir.Op.Call(_, _, args), _) =>
+            args.exists {
+              case nir.Val.Global(argG, _) => argG == boxedPtrRtti
+              case _                       => false
+            }
+          case _ => false
+        }
       val escapingFnDefns =
         fn1ApplyDefns.filter(d => hasGuardedRegister(d.insts))
       val confinedFnDefns = fn1ApplyDefns.filter { d =>
-        val callsBoxToPtr = d.insts.exists {
-          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _) =>
-            g.show.contains("boxToPtr")
-          case _ => false
-        }
-        callsBoxToPtr && !hasRegisterCall(d.insts)
+        hasBoxedPtrAllocOrBox(d.insts) && !hasRegisterCall(d.insts)
       }
       assertTrue(
         "Unconfined AnyRef => AnyRef lambda returning BoxedPtr MUST emit CFG-guarded register_raw_ptr_owner",
@@ -3743,22 +3754,6 @@ class HelixLoweringTest extends CodeGenSpec {
               })) =>
           d
       }
-      val boxedPtrRtti =
-        nir.Rt.BoxedPtr.name.member(nir.Sig.Generated("type"))
-      def hasBoxedPtrAllocOrBox(insts: Seq[nir.Inst]): Boolean =
-        insts.exists {
-          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), args), _) =>
-            g.show.contains("boxToPtr") || args.exists {
-              case nir.Val.Global(argG, _) => argG == boxedPtrRtti
-              case _                       => false
-            }
-          case nir.Inst.Let(_, nir.Op.Call(_, _, args), _) =>
-            args.exists {
-              case nir.Val.Global(argG, _) => argG == boxedPtrRtti
-              case _                       => false
-            }
-          case _ => false
-        }
       assertTrue(
         s"AtomicReferenceFieldUpdater FieldBinding / RefImpl / casNext MUST NOT allocate BoxedPtr or call register_raw_ptr_owner (checked=${fieldBindingDefns.map(_.name.show)})",
         fieldBindingDefns.nonEmpty && fieldBindingDefns.forall { d =>
@@ -4627,6 +4622,1067 @@ class HelixLoweringTest extends CodeGenSpec {
           HelixBarriers.GCHelixStateCardTableIdx.value
         )
       )
+    }
+  }
+
+  @Test def helixRawToRefConversionLvbAndBarrierVerifierGateA(): Unit = {
+    import scala.concurrent.Await
+    import scala.concurrent.duration._
+    import scala.scalanative.build.BuildThreads.Implicits.global
+
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.runtime.{Intrinsics, RawPtr}
+           |import scala.scalanative.unsafe._
+           |
+           |final class RefCell(var value: AnyRef)
+           |final class PtrSlot(var p: Ptr[Byte])
+           |sealed abstract class ImmortalCode(val code: Int)
+           |object ImmortalCodeA extends ImmortalCode(1) { var counter: Int = 1 }
+           |object ImmortalCodeB extends ImmortalCode(2) { var counter: Int = 2 }
+           |
+           |object Main {
+           |  var sink: AnyRef = null
+           |  @noinline def safepointTick(): Unit = { sink = new RefCell(null) }
+           |
+           |  @noinline def derefPtrAnyRef(p: Ptr[AnyRef]): AnyRef = !p
+           |
+           |  @noinline def castLongAddrToRef(addr: Long): AnyRef =
+           |    Intrinsics.castRawPtrToObject(Intrinsics.castLongToRawPtr(addr))
+           |
+           |  @noinline def directRoundTripNoSafepoint(x: AnyRef): AnyRef =
+           |    Intrinsics.castRawPtrToObject(Intrinsics.castObjectToRawPtr(x))
+           |
+           |  @noinline def toRawOpaque(x: AnyRef): RawPtr =
+           |    Intrinsics.castObjectToRawPtr(x)
+           |
+           |  @noinline def roundTripAcrossSafepoint(x: AnyRef): AnyRef = {
+           |    val raw: RawPtr = toRawOpaque(x)
+           |    safepointTick()
+           |    Intrinsics.castRawPtrToObject(raw)
+           |  }
+           |
+           |  @noinline def readCell(c: RefCell): AnyRef = c.value
+           |  @noinline def writeCell(c: RefCell, v: AnyRef): Unit = { c.value = v }
+           |  @noinline def writeBranch(
+           |      cond: Boolean,
+           |      c1: RefCell,
+           |      c2: RefCell,
+           |      v: AnyRef
+           |  ): Unit = {
+           |    if (cond) c1.value = v else c2.value = v
+           |  }
+           |  @noinline def escapeBoxedPtr(s: PtrSlot, b: Array[Byte], i: Int): Unit = {
+           |    s.p = b.at(i)
+           |  }
+           |  @noinline def escapeTwoBoxedPtrs(
+           |      s1: PtrSlot,
+           |      s2: PtrSlot,
+           |      b1: Ptr[Byte],
+           |      b2: Ptr[Byte]
+           |  ): Unit = {
+           |    s1.p = b1
+           |    s2.p = b2
+           |  }
+           |  @noinline def observeAcrossSafepoint(r: AnyRef): Unit = {
+           |    sink = r
+           |    safepointTick()
+           |  }
+           |  @noinline def storeFreshAfterSafepoint(v: AnyRef): RefCell = {
+           |    val c = new RefCell(null)
+           |    observeAcrossSafepoint(c)
+           |    c.value = v
+           |    c
+           |  }
+           |  @noinline def storeDowncastImmortalAfterSafepoint(
+           |      x: AnyRef
+           |  ): RefCell = {
+           |    val code = x.asInstanceOf[ImmortalCode]
+           |    val c = new RefCell(null)
+           |    observeAcrossSafepoint(c)
+           |    c.value = code
+           |    c
+           |  }
+           |  @noinline def escapeDowncastBoxedPtr(
+           |      s: RefCell,
+           |      rawObj: AnyRef
+           |  ): Unit = {
+           |    val p = rawObj.asInstanceOf[Ptr[Byte]]
+           |    s.value = p
+           |  }
+           |  @noinline def deadUnwindBoxedPtrEscape(
+           |      s: PtrSlot,
+           |      b: Array[Byte],
+           |      i: Int
+           |  ): Byte = {
+           |    val p: Ptr[Byte] = b.at(i)
+           |    try {
+           |      !p
+           |    } catch {
+           |      case _: Throwable =>
+           |        s.p = p
+           |        0.toByte
+           |    }
+           |  }
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val slot = stackalloc[AnyRef]()
+           |    !slot = args
+           |    val a = derefPtrAnyRef(slot)
+           |    val addr = Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(a))
+           |    val b = castLongAddrToRef(addr)
+           |    val c = directRoundTripNoSafepoint(b)
+           |    val d = roundTripAcrossSafepoint(c)
+           |    val cell = storeFreshAfterSafepoint(d)
+           |    val codeArg: AnyRef =
+           |      if (args.nonEmpty) ImmortalCodeA else ImmortalCodeB
+           |    ImmortalCodeA.counter += 1
+           |    ImmortalCodeB.counter += 1
+           |    val immortalCell = storeDowncastImmortalAfterSafepoint(codeArg)
+           |    writeCell(cell, readCell(cell))
+           |    writeBranch(args.nonEmpty, cell, cell, d)
+           |    val ps = new PtrSlot(null)
+           |    val ps2 = new PtrSlot(null)
+           |    val arr8 = new Array[Byte](8)
+           |    escapeBoxedPtr(ps, arr8, 0)
+           |    escapeTwoBoxedPtrs(ps, ps2, arr8.at(0), arr8.at(1))
+           |    val boxedObj: AnyRef = arr8.at(0)
+           |    escapeDowncastBoxedPtr(cell, boxedObj)
+           |    val deadUnwByte = deadUnwindBoxedPtrEscape(ps, arr8, 0)
+           |    println((cell.value, immortalCell.value, ps.p, ps2.p, deadUnwByte))
+           |  }
+           |}""".stripMargin
+    )
+
+    def findDefn(defns: Seq[nir.Defn], method: String): nir.Defn.Define =
+      defns
+        .collectFirst {
+          case d: nir.Defn.Define
+              if d.name.owner == nir.Global.Top("Main$") &&
+                (d.name.sig.unmangled match {
+                  case nir.Sig.Method(`method`, _, _) => true
+                  case _                              => false
+                }) =>
+            d
+        }
+        .getOrElse(sys.error(s"missing Main$$.$method"))
+
+    def hasExternCall(insts: Seq[nir.Inst], sym: String): Boolean =
+      insts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+              _
+            ) =>
+          n.sig.unmangled == nir.Sig.Extern(sym)
+        case _ => false
+      }
+
+    def expectRuleFailure(
+        expectedRule: String,
+        msg: String
+    )(runVerify: => Unit): Unit = {
+      try {
+        runVerify
+        fail(s"Expected HelixBarrierVerificationException($expectedRule): $msg")
+      } catch {
+        case ex: HelixBarrierVerificationException =>
+          assertEquals(msg, expectedRule, ex.rule)
+      }
+    }
+
+    Seq(true, false).foreach { compressed =>
+      optimize(
+        entry = "Main",
+        sources = sources,
+        setupConfig = _.withBaseName("Main")
+          .withGC(build.GC.helix)
+          .withMode(build.Mode.releaseFast)
+          .withMultithreading(true)
+          .withOptimize(true)
+          .withGarbageCollectorConfig(_.withCompressedReferences(compressed))
+      ) { (config, optimized) =>
+        val proxies =
+          GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        implicit val metadata: Metadata =
+          new Metadata(optimized, config, proxies)
+        implicit val logger: build.Logger = config.logger
+
+        val origGenerated = Generate(
+          build.ScalaNative.encodedMainClass(config),
+          optimized.defns ++ proxies
+        )
+        val loweredDefns =
+          Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
+
+        val expectedWideLvb =
+          if (compressed) "scalanative_GC_helix_load_barrier_wide"
+          else "scalanative_GC_helix_load_barrier"
+
+        // 1. Tag.Class.load (`!ptr` on Ptr[AnyRef]) emits wide LVB with non-null self-heal slot
+        val derefLowered = findDefn(loweredDefns, "derefPtrAnyRef")
+        assertTrue(
+          s"Tag.Class.load (!ptr) must emit $expectedWideLvb (compressed=$compressed)",
+          hasExternCall(derefLowered.insts, expectedWideLvb)
+        )
+        assertTrue(
+          s"Tag.Class.load (!ptr) LVB must pass non-null self-healing slot pointer (compressed=$compressed)",
+          derefLowered.insts.exists {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Call(
+                    _,
+                    nir.Val.Global(n: nir.Global.Member, _),
+                    Seq(_, slotArg)
+                  ),
+                  _
+                ) if n.sig.unmangled == nir.Sig.Extern(expectedWideLvb) =>
+              slotArg != nir.Val.Null
+            case _ => false
+          }
+        )
+
+        // 2. Inttoptr -> castRawPtrToObject emits wide LVB
+        val inttoptrLowered = findDefn(loweredDefns, "castLongAddrToRef")
+        assertTrue(
+          s"Inttoptr -> AnyRef must emit $expectedWideLvb (compressed=$compressed)",
+          hasExternCall(inttoptrLowered.insts, expectedWideLvb)
+        )
+
+        // 3. Direct Ref -> Ptr -> Ref without safepoint elides LVB; across safepoint emits wide LVB
+        val rtNoSp = findDefn(loweredDefns, "directRoundTripNoSafepoint")
+        assertFalse(
+          s"Safepoint-free Ref -> Ptr -> Ref round-trip must elide LVB (compressed=$compressed)",
+          hasExternCall(rtNoSp.insts, expectedWideLvb) ||
+            hasExternCall(rtNoSp.insts, "scalanative_GC_helix_load_barrier")
+        )
+        val rtAcrossSp = findDefn(loweredDefns, "roundTripAcrossSafepoint")
+        assertTrue(
+          s"Ref -> Ptr -> Ref crossing a safepoint must emit $expectedWideLvb (compressed=$compressed)",
+          hasExternCall(rtAcrossSp.insts, expectedWideLvb)
+        )
+
+        // Gate A: 6 Negative Mutation Self-Tests for HelixBarrierVerifier (V1..V6)
+        val readOrig = findDefn(origGenerated, "readCell")
+        val readLow = findDefn(loweredDefns, "readCell")
+        val derefOrig = findDefn(origGenerated, "derefPtrAnyRef")
+        val writeOrig = findDefn(origGenerated, "writeCell")
+        val writeLow = findDefn(loweredDefns, "writeCell")
+        val escOrig = findDefn(origGenerated, "escapeBoxedPtr")
+        val escLow = findDefn(loweredDefns, "escapeBoxedPtr")
+        val postSpOrig = findDefn(origGenerated, "storeFreshAfterSafepoint")
+        val postSpLow = findDefn(loweredDefns, "storeFreshAfterSafepoint")
+
+        // Gate A-V1: Surviving unlowered high-level NIR op
+        expectRuleFailure("V1", "Surviving Op.Fieldload must fail V1") {
+          HelixBarrierVerifier.verify(readLow, readOrig.insts, readOrig.insts)
+        }
+
+        // Gate A-V2 (a): Stripped LVB on Fieldload
+        val v2LoadMutant = readLow.insts.map {
+          case let @ nir.Inst.Let(
+                id,
+                nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), args),
+                unw
+              )
+              if n.sig.unmangled == nir.Sig.Extern(
+                "scalanative_GC_helix_load_barrier"
+              ) =>
+            nir.Inst.Let(id, nir.Op.Copy(args.head), unw)(let.pos, let.scopeId)
+          case other => other
+        }
+        expectRuleFailure("V2", "Stripped LVB on Fieldload must fail V2") {
+          HelixBarrierVerifier.verify(readLow, readOrig.insts, v2LoadMutant)
+        }
+
+        // Gate A-V2 (b): Stripped wide LVB on raw-to-ref Tag.Class.load
+        val v2RawToRefMutant = derefLowered.insts.map {
+          case let @ nir.Inst.Let(
+                id,
+                nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), args),
+                unw
+              ) if n.sig.unmangled == nir.Sig.Extern(expectedWideLvb) =>
+            nir.Inst.Let(id, nir.Op.Copy(args.head), unw)(let.pos, let.scopeId)
+          case other => other
+        }
+        expectRuleFailure(
+          "V2",
+          "Stripped wide LVB on Tag.Class.load must fail V2"
+        ) {
+          HelixBarrierVerifier.verify(
+            derefLowered,
+            derefOrig.insts,
+            v2RawToRefMutant
+          )
+        }
+
+        // Gate A-V3: Stripped pre-write Yuasa-SATB call on non-fresh store
+        val v3Mutant = writeLow.insts.filterNot {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+                _
+              ) =>
+            n.sig.unmangled == nir.Sig.Extern(
+              "scalanative_GC_helix_satb_barrier"
+            )
+          case _ => false
+        }
+        expectRuleFailure(
+          "V3",
+          "Stripped SATB pre-write barrier must fail V3"
+        ) {
+          HelixBarrierVerifier.verify(writeLow, writeOrig.insts, v3Mutant)
+        }
+
+        // Gate A-V4 (a): Stripped post-write generational card mark
+        val v4NoCardMutant = writeLow.insts.filterNot {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _),
+                _
+              ) =>
+            true
+          case _ => false
+        }
+        expectRuleFailure("V4", "Stripped post-write card mark must fail V4") {
+          HelixBarrierVerifier.verify(writeLow, writeOrig.insts, v4NoCardMutant)
+        }
+
+        // Gate A-V4 (b): Stripped atomic MemoryOrder on reference store
+        val v4NonAtomicMutant = writeLow.insts.map {
+          case let @ nir.Inst.Let(
+                id,
+                nir.Op.Store(ty, ptr, v, Some(_), nir.MemoryAccess.Field),
+                unw
+              ) if ty != nir.Type.Byte =>
+            nir.Inst.Let(
+              id,
+              nir.Op.Store(ty, ptr, v, None, nir.MemoryAccess.Field),
+              unw
+            )(let.pos, let.scopeId)
+          case other => other
+        }
+        expectRuleFailure(
+          "V4",
+          "Non-atomic heap reference store must fail V4"
+        ) {
+          HelixBarrierVerifier.verify(
+            writeLow,
+            writeOrig.insts,
+            v4NonAtomicMutant
+          )
+        }
+
+        // Gate A-V5: Stripped register_raw_ptr_owner on escaping BoxedPtr
+        val v5Mutant = escLow.insts.filterNot {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+                _
+              ) =>
+            n.sig.unmangled == nir.Sig.Extern(
+              "scalanative_GC_helix_register_raw_ptr_owner"
+            )
+          case _ => false
+        }
+        expectRuleFailure(
+          "V5",
+          "Stripped BoxedPtr escape registration must fail V5"
+        ) {
+          HelixBarrierVerifier.verify(escLow, escOrig.insts, v5Mutant)
+        }
+
+        // Gate A-V6: Stripped SATB on store into formerly fresh allocation AFTER safepoint
+        val v6Mutant = postSpLow.insts.filterNot {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+                _
+              ) =>
+            n.sig.unmangled == nir.Sig.Extern(
+              "scalanative_GC_helix_satb_barrier"
+            )
+          case _ => false
+        }
+        expectRuleFailure(
+          "V6",
+          "Post-safepoint store into formerly fresh allocation without SATB must fail V6"
+        ) {
+          HelixBarrierVerifier.verify(postSpLow, postSpOrig.insts, v6Mutant)
+        }
+
+        // ---------------------------------------------------------------------
+        // Gate A2: 6 Adversarial Formal-Gap Regression Self-Tests
+        // ---------------------------------------------------------------------
+        val pos = readLow.pos
+        val scope = nir.ScopeId.TopLevel
+
+        // 1. Non-RPO `if/else` diamond (`entry -> elseL -> retL -> thenL`): valid
+        //    non-RPO passes, while stripping card mark on `thenL` placed AFTER
+        //    `retL: ret` MUST fail V4 via CFG fixed-point dataflow.
+        val writeBrOrig = findDefn(origGenerated, "writeBranch")
+        val writeBrLow = findDefn(loweredDefns, "writeBranch")
+        val brBlocks = {
+          val buf = scala.collection.mutable.ArrayBuffer
+            .empty[scala.collection.mutable.ArrayBuffer[nir.Inst]]
+          writeBrLow.insts.foreach {
+            case lbl: nir.Inst.Label =>
+              buf += scala.collection.mutable.ArrayBuffer[nir.Inst](lbl)
+            case inst =>
+              buf.last += inst
+          }
+          buf.map(_.toSeq).toSeq
+        }
+        val entryBlk = brBlocks.head
+        val retBlk = brBlocks
+          .find(_.last.isInstanceOf[nir.Inst.Ret])
+          .getOrElse(sys.error("missing Ret block in writeBranch"))
+        val cardStoreBlk = brBlocks.tail
+          .find { b =>
+            (b ne retBlk) && b.exists {
+              case nir.Inst.Let(
+                    _,
+                    nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _),
+                    _
+                  ) =>
+                true
+              case _ => false
+            }
+          }
+          .getOrElse(
+            sys.error("missing branch card-store block in writeBranch")
+          )
+        val middleBlks =
+          brBlocks.tail.filterNot(b => (b eq retBlk) || (b eq cardStoreBlk))
+        val nonRpoValidInsts =
+          (Seq(entryBlk) ++ middleBlks ++ Seq(retBlk, cardStoreBlk)).flatten
+        HelixBarrierVerifier.verify(
+          writeBrLow,
+          writeBrOrig.insts,
+          nonRpoValidInsts
+        )
+        val strippedCardStoreBlk = cardStoreBlk.filterNot {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _),
+                _
+              ) =>
+            true
+          case _ => false
+        }
+        val nonRpoMissingCardInsts =
+          (Seq(entryBlk) ++ middleBlks ++ Seq(
+            retBlk,
+            strippedCardStoreBlk
+          )).flatten
+        expectRuleFailure(
+          "V4",
+          "Non-RPO branch placed after Ret block missing card mark must fail V4"
+        ) {
+          HelixBarrierVerifier.verify(
+            writeBrLow,
+            writeBrOrig.insts,
+            nonRpoMissingCardInsts
+          )
+        }
+
+        // 2. Returning pre-LVB `%raw` directly even after calling LVB on `%raw`
+        //    (discarding the LVB-resolved return value) MUST fail V2.
+        val lvbRawPtrArg = readLow.insts
+          .collectFirst {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), args),
+                  _
+                )
+                if n.sig.unmangled == nir.Sig.Extern(
+                  "scalanative_GC_helix_load_barrier"
+                ) =>
+              args.head
+          }
+          .getOrElse(sys.error("missing load_barrier rawPtr arg in readCell"))
+        val leakId = nir.Local(990001L)
+        val v2DiscardedLvbReturnMutant = readLow.insts.flatMap {
+          case ret: nir.Inst.Ret =>
+            Seq(
+              nir.Inst.Let(
+                leakId,
+                nir.Op.Conv(nir.Conv.Bitcast, readLow.ty.ret, lvbRawPtrArg),
+                nir.Next.None
+              )(pos, scope),
+              nir.Inst.Ret(nir.Val.Local(leakId, readLow.ty.ret))(ret.pos)
+            )
+          case other => Seq(other)
+        }
+        expectRuleFailure(
+          "V2",
+          "Returning pre-LVB raw pointer after discarding LVB output must fail V2"
+        ) {
+          HelixBarrierVerifier.verify(
+            readLow,
+            readOrig.insts,
+            v2DiscardedLvbReturnMutant
+          )
+        }
+
+        // 3. Slow-path `scalanative_GC_helix_load_barrier` called without a
+        //    Must-dominating `evacActive != 0` branch (even when `evacActive`
+        //    is loaded earlier in the method) MUST fail V2.
+        var replacedEvacIf = false
+        val v2UnguardedSlowLvbMutant = readLow.insts.map {
+          case iff @ nir.Inst.If(
+                _,
+                thenNext @ nir.Next.Label(_, Nil),
+                nir.Next.Label(_, Seq(_))
+              ) if !replacedEvacIf =>
+            replacedEvacIf = true
+            nir.Inst.Jump(thenNext)(iff.pos)
+          case other => other
+        }
+        assertTrue(
+          "Must locate evacActive branch in readCell",
+          replacedEvacIf
+        )
+        expectRuleFailure(
+          "V2",
+          "Slow-path load_barrier without Must-dominating evacActive != 0 branch must fail V2"
+        ) {
+          HelixBarrierVerifier.verify(
+            readLow,
+            readOrig.insts,
+            v2UnguardedSlowLvbMutant
+          )
+        }
+
+        // 4. Open `doneL(%merged)` phi receiving LVB-resolved value on one edge
+        //    and unguarded `%raw` on a non-`evacActive == 0` edge MUST fail V2.
+        val thisParam = readLow.insts.head match {
+          case nir.Inst.Label(_, params) => params.head
+          case other => sys.error(s"unexpected entry inst: $other")
+        }
+        val fakeCondId = nir.Local(990002L)
+        val evacGateLbl = nir.Local(990003L)
+        var splitEvacPhi = false
+        val v2OpenPhiMutant = readLow.insts.flatMap {
+          case iff @ nir.Inst.If(
+                evacCond,
+                slowNext @ nir.Next.Label(_, Nil),
+                doneFastNext @ nir.Next.Label(_, Seq(_))
+              ) if !splitEvacPhi =>
+            splitEvacPhi = true
+            Seq(
+              nir.Inst.Let(
+                fakeCondId,
+                nir.Op.Comp(
+                  nir.Comp.Ine,
+                  thisParam.ty,
+                  thisParam,
+                  nir.Val.Null
+                ),
+                nir.Next.None
+              )(pos, scope),
+              nir.Inst.If(
+                nir.Val.Local(fakeCondId, nir.Type.Bool),
+                nir.Next.Label(evacGateLbl, Nil),
+                doneFastNext
+              )(iff.pos),
+              nir.Inst.Label(evacGateLbl, Nil)(pos),
+              nir.Inst.If(evacCond, slowNext, doneFastNext)(iff.pos)
+            )
+          case other => Seq(other)
+        }
+        assertTrue("Must split evacActive phi in readCell", splitEvacPhi)
+        expectRuleFailure(
+          "V2",
+          "Open doneL(%merged) phi with unguarded raw edge must fail V2"
+        ) {
+          HelixBarrierVerifier.verify(
+            readLow,
+            readOrig.insts,
+            v2OpenPhiMutant
+          )
+        }
+
+        // 5. Surviving raw `scalanative_atomic_compare_exchange_strong_intptr`
+        //    MUST fail V1, and surviving `scalanative_atomic_store_intptr`
+        //    without SATB or Card Mark MUST fail V3 / V4.
+        val externOwner = nir.Global.Top("__extern")
+        val rawCasGlobal = nir.Val.Global(
+          externOwner.member(
+            nir.Sig.Extern("scalanative_atomic_compare_exchange_strong_intptr")
+          ),
+          nir.Type.Ptr
+        )
+        val rawCasSig = nir.Type.Function(
+          Seq(nir.Type.Ptr, nir.Type.Ptr, nir.Type.Size),
+          nir.Type.Bool
+        )
+        val v1RawCasMutant = writeLow.insts.flatMap {
+          case ret: nir.Inst.Ret =>
+            Seq(
+              nir.Inst.Let(
+                nir.Local(990004L),
+                nir.Op.Call(
+                  rawCasSig,
+                  rawCasGlobal,
+                  Seq(nir.Val.Null, nir.Val.Null, nir.Val.Size(0))
+                ),
+                nir.Next.None
+              )(pos, scope),
+              ret
+            )
+          case other => Seq(other)
+        }
+        expectRuleFailure(
+          "V1",
+          "Surviving unlowered atomic_compare_exchange_strong_intptr must fail V1"
+        ) {
+          HelixBarrierVerifier.verify(writeLow, writeOrig.insts, v1RawCasMutant)
+        }
+
+        val rawAtomicStoreGlobal = nir.Val.Global(
+          externOwner.member(
+            nir.Sig.Extern("scalanative_atomic_store_intptr")
+          ),
+          nir.Type.Ptr
+        )
+        val rawAtomicStoreSig = nir.Type.Function(
+          Seq(nir.Type.Ptr, nir.Type.Size),
+          nir.Type.Unit
+        )
+        val vParamVal = writeLow.insts.head match {
+          case nir.Inst.Label(_, params) => params.last
+          case other => sys.error(s"unexpected entry inst: $other")
+        }
+        var replacedFieldStore = false
+        val atomicStoreValidInsts = writeLow.insts.flatMap {
+          case let @ nir.Inst.Let(
+                id,
+                nir.Op.Store(ty, slotPtr, _, Some(_), nir.MemoryAccess.Field),
+                unw
+              ) if ty != nir.Type.Byte && !replacedFieldStore =>
+            replacedFieldStore = true
+            val castPtrId = nir.Local(990005L)
+            val castSizeId = nir.Local(990006L)
+            Seq(
+              nir.Inst.Let(
+                castPtrId,
+                nir.Op.Conv(nir.Conv.Bitcast, nir.Type.Ptr, vParamVal),
+                nir.Next.None
+              )(pos, scope),
+              nir.Inst.Let(
+                castSizeId,
+                nir.Op.Conv(
+                  nir.Conv.Ptrtoint,
+                  nir.Type.Size,
+                  nir.Val.Local(castPtrId, nir.Type.Ptr)
+                ),
+                nir.Next.None
+              )(pos, scope),
+              nir.Inst.Let(
+                id,
+                nir.Op.Call(
+                  rawAtomicStoreSig,
+                  rawAtomicStoreGlobal,
+                  Seq(slotPtr, nir.Val.Local(castSizeId, nir.Type.Size))
+                ),
+                unw
+              )(let.pos, let.scopeId)
+            )
+          case other => Seq(other)
+        }
+        assertTrue(
+          "Must replace field store with atomic_store_intptr",
+          replacedFieldStore
+        )
+        HelixBarrierVerifier.verify(
+          writeLow,
+          writeOrig.insts,
+          atomicStoreValidInsts
+        )
+        val atomicStoreNoSatbMutant = atomicStoreValidInsts.filterNot {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+                _
+              ) =>
+            n.sig.unmangled == nir.Sig.Extern(
+              "scalanative_GC_helix_satb_barrier"
+            )
+          case _ => false
+        }
+        expectRuleFailure(
+          "V3",
+          "Surviving atomic_store_intptr without SATB barrier must fail V3"
+        ) {
+          HelixBarrierVerifier.verify(
+            writeLow,
+            writeOrig.insts,
+            atomicStoreNoSatbMutant
+          )
+        }
+        val atomicStoreNoCardMutant = atomicStoreValidInsts.filterNot {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _),
+                _
+              ) =>
+            true
+          case _ => false
+        }
+        expectRuleFailure(
+          "V4",
+          "Surviving atomic_store_intptr without post-write card mark must fail V4"
+        ) {
+          HelixBarrierVerifier.verify(
+            writeLow,
+            writeOrig.insts,
+            atomicStoreNoCardMutant
+          )
+        }
+
+        // 6. Two escaping `BoxedPtr` values `(%b1, %b2)` where `%b1` is
+        //    guarded-registered TWICE (`actualRegisters == expectedEscapes == 2`)
+        //    and `%b2` is registered ZERO times MUST fail V5.
+        val esc2Orig = findDefn(origGenerated, "escapeTwoBoxedPtrs")
+        val esc2Low = findDefn(loweredDefns, "escapeTwoBoxedPtrs")
+        val (b1Param, b2Param) = esc2Low.insts.head match {
+          case nir.Inst.Label(_, params) if params.size >= 5 =>
+            (params(3), params(4))
+          case other =>
+            sys.error(s"unexpected escapeTwoBoxedPtrs params: $other")
+        }
+        var hijackedB2RegCast = false
+        val v5DupB1SkipB2Mutant = esc2Low.insts.map {
+          case let @ nir.Inst.Let(
+                id,
+                nir.Op.Conv(
+                  nir.Conv.Bitcast,
+                  nir.Type.Ptr,
+                  nir.Val.Local(srcId, _)
+                ),
+                unw
+              ) if srcId == b2Param.id && !hijackedB2RegCast =>
+            hijackedB2RegCast = true
+            nir.Inst.Let(
+              id,
+              nir.Op.Conv(nir.Conv.Bitcast, nir.Type.Ptr, b1Param),
+              unw
+            )(let.pos, let.scopeId)
+          case other => other
+        }
+        assertTrue(
+          "Must hijack b2 registration Bitcast to b1 in escapeTwoBoxedPtrs",
+          hijackedB2RegCast
+        )
+        expectRuleFailure(
+          "V5",
+          "Duplicate registration of %b1 while %b2 escapes unregistered must fail V5"
+        ) {
+          HelixBarrierVerifier.verify(
+            esc2Low,
+            esc2Orig.insts,
+            v5DupB1SkipB2Mutant
+          )
+        }
+
+        // 7. Regression: storing a downcast immortal subtype (`As`/`Bitcast` lowered
+        //    to `Op.Copy(%x : Object)`) into a post-safepoint formerly-fresh object
+        //    must emit SATB, elide the post-write card mark, and PASS verification
+        //    without false-positive V6 (compressed & wide).
+        val immDowncastOrig =
+          findDefn(origGenerated, "storeDowncastImmortalAfterSafepoint")
+        val immDowncastLow =
+          findDefn(loweredDefns, "storeDowncastImmortalAfterSafepoint")
+        val hasCardMarkByteStore: Seq[nir.Inst] => Boolean = _.exists {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), Some(_), _),
+                _
+              ) =>
+            true
+          case _ => false
+        }
+        assertTrue(
+          s"Positive control: non-immortal post-safepoint store must emit card mark (compressed=$compressed)",
+          hasCardMarkByteStore(postSpLow.insts)
+        )
+        assertTrue(
+          s"Post-safepoint immortal downcast store must still emit SATB (compressed=$compressed)",
+          hasExternCall(
+            immDowncastLow.insts,
+            "scalanative_GC_helix_satb_barrier"
+          )
+        )
+        assertFalse(
+          s"Post-safepoint immortal downcast store must elide card mark (compressed=$compressed)",
+          hasCardMarkByteStore(immDowncastLow.insts)
+        )
+        HelixBarrierVerifier.verify(
+          immDowncastLow,
+          immDowncastOrig.insts,
+          immDowncastLow.insts
+        )
+
+        // 8. Regression: compressed store of a downcast `BoxedPtr` (`As`/`Bitcast`
+        //    lowered to `Op.Copy(%rawObj : Object)`) with `register_raw_ptr_owner`
+        //    stripped MUST still fail V5 via per-SSA compressed-store provenance
+        //    (verified with empty `origInsts` so V5 cannot rely on `origCfg` counts).
+        val escDowncastLow = findDefn(loweredDefns, "escapeDowncastBoxedPtr")
+        val escDowncastStripped = escDowncastLow.insts.filterNot {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+                _
+              ) =>
+            n.sig.unmangled == nir.Sig.Extern(
+              "scalanative_GC_helix_register_raw_ptr_owner"
+            )
+          case _ => false
+        }
+        val noEscapeOrigInsts = Seq(
+          nir.Inst.Label(nir.Local(0L), Seq.empty)(
+            nir.SourcePosition.NoPosition
+          ),
+          nir.Inst.Ret(nir.Val.Unit)(nir.SourcePosition.NoPosition)
+        )
+        expectRuleFailure(
+          "V5",
+          s"Downcast BoxedPtr stored without register_raw_ptr_owner must fail V5 (compressed=$compressed)"
+        ) {
+          HelixBarrierVerifier.verify(
+            escDowncastLow,
+            noEscapeOrigInsts,
+            escDowncastStripped
+          )
+        }
+
+        // 9. Regression (compressed): merging an immortal encoded ref with an
+        //    untracked non-zero Int at a phi before an un-card-marked store into a
+        //    post-safepoint formerly-fresh allocation MUST fail V6.
+        if (compressed) {
+          val phiBranchL = nir.Local(990101L)
+          val phiOtherL = nir.Local(990102L)
+          val phiMergeL = nir.Local(990103L)
+          val phiMergedVal = nir.Val.Local(nir.Local(990104L), nir.Type.Int)
+          val phiCondId = nir.Local(990105L)
+          var injectedPhiCount = 0
+          val mixedPhiMutant = immDowncastLow.insts.flatMap {
+            case let @ nir.Inst.Let(
+                  id,
+                  nir.Op.Store(
+                    nir.Type.Int,
+                    slotPtr,
+                    encVal,
+                    ord,
+                    nir.MemoryAccess.Field
+                  ),
+                  unw
+                ) =>
+              injectedPhiCount += 1
+              val p = let.pos
+              val s = let.scopeId
+              Seq(
+                nir.Inst.Let(
+                  phiCondId,
+                  nir.Op
+                    .Comp(nir.Comp.Ine, nir.Type.Int, encVal, nir.Val.Int(0)),
+                  nir.Next.None
+                )(p, s),
+                nir.Inst.If(
+                  nir.Val.Local(phiCondId, nir.Type.Bool),
+                  nir.Next(phiBranchL),
+                  nir.Next(phiOtherL)
+                )(p),
+                nir.Inst.Label(phiBranchL, Seq.empty)(p),
+                nir.Inst.Jump(nir.Next.Label(phiMergeL, Seq(encVal)))(p),
+                nir.Inst.Label(phiOtherL, Seq.empty)(p),
+                nir.Inst
+                  .Jump(nir.Next.Label(phiMergeL, Seq(nir.Val.Int(7))))(p),
+                nir.Inst.Label(phiMergeL, Seq(phiMergedVal))(p),
+                nir.Inst.Let(
+                  id,
+                  nir.Op.Store(
+                    nir.Type.Int,
+                    slotPtr,
+                    phiMergedVal,
+                    ord,
+                    nir.MemoryAccess.Field
+                  ),
+                  unw
+                )(p, s)
+              )
+            case other => Seq(other)
+          }
+          assertEquals(
+            "Must inject mixed compressed phi at exactly one store in storeDowncastImmortalAfterSafepoint",
+            1,
+            injectedPhiCount
+          )
+          expectRuleFailure(
+            "V6",
+            "Compressed phi merging immortal ref with untracked non-zero Int without card mark must fail V6"
+          ) {
+            HelixBarrierVerifier.verify(
+              immDowncastLow,
+              immDowncastOrig.insts,
+              mixedPhiMutant
+            )
+          }
+
+          // 10. Regression (compressed): bitmasking an immortal encoded ref via
+          //     `Bin.And(..., 0x7fffffff)` (non-null-mask) can clear the static tag
+          //     bit into a movable Young-heap ref and MUST fail V6 without a card mark.
+          val maskedId = nir.Local(990201L)
+          var injectedAndCount = 0
+          val maskedAndMutant = immDowncastLow.insts.flatMap {
+            case let @ nir.Inst.Let(
+                  id,
+                  nir.Op.Store(
+                    nir.Type.Int,
+                    slotPtr,
+                    encVal,
+                    ord,
+                    nir.MemoryAccess.Field
+                  ),
+                  unw
+                ) =>
+              injectedAndCount += 1
+              val p = let.pos
+              val s = let.scopeId
+              Seq(
+                nir.Inst.Let(
+                  maskedId,
+                  nir.Op.Bin(
+                    nir.Bin.And,
+                    nir.Type.Int,
+                    encVal,
+                    nir.Val.Int(0x7fffffff)
+                  ),
+                  nir.Next.None
+                )(p, s),
+                nir.Inst.Let(
+                  id,
+                  nir.Op.Store(
+                    nir.Type.Int,
+                    slotPtr,
+                    nir.Val.Local(maskedId, nir.Type.Int),
+                    ord,
+                    nir.MemoryAccess.Field
+                  ),
+                  unw
+                )(p, s)
+              )
+            case other => Seq(other)
+          }
+          assertEquals(
+            "Must inject non-null-mask Bin.And at exactly one store in storeDowncastImmortalAfterSafepoint",
+            1,
+            injectedAndCount
+          )
+          expectRuleFailure(
+            "V6",
+            "Bin.And masking an immortal compressed ref with 0x7fffffff without card mark must fail V6"
+          ) {
+            HelixBarrierVerifier.verify(
+              immDowncastLow,
+              immDowncastOrig.insts,
+              maskedAndMutant
+            )
+          }
+        }
+
+        // 11. Regression: an `origCfg` unwind handler block eliminated as
+        //     unreachable by `Lower` + `eliminateDeadCode` (e.g. non-nullable
+        //     `Fieldload`/`Unbox` unwind whose handler escapes a `BoxedPtr`)
+        //     must NOT trigger a false-positive V5 count mismatch, while an
+        //     extra escape in a surviving `loweredCfg` block MUST still fail V5.
+        val escStoreInstOpt = escOrig.insts.collectFirst {
+          case inst @ nir.Inst.Let(
+                _,
+                nir.Op.Fieldstore(_, _, _, v),
+                _
+              ) if (v.ty match {
+                case nir.Type.Ref(nm, _, _) => nm == nir.Rt.BoxedPtr.name
+                case _                      => false
+              }) =>
+            inst
+        }
+        assertTrue(
+          "Must locate BoxedPtr Fieldstore in escapeBoxedPtr origInsts",
+          escStoreInstOpt.isDefined
+        )
+        val escStoreInst = escStoreInstOpt.get
+        val deadHandlerL = nir.Local(990301L)
+        val deadExcParam = nir.Val.Local(nir.Local(990302L), nir.Rt.Throwable)
+        val deadStoreId = nir.Local(990303L)
+        val p0 = escStoreInst.pos
+        val s0 = escStoreInst.scopeId
+        var attachedDeadUnwind = false
+        val origWithDeadUnwindBlock = escOrig.insts.map {
+          case let @ nir.Inst.Let(id, op, nir.Next.None)
+              if !attachedDeadUnwind && (let eq escStoreInst) =>
+            attachedDeadUnwind = true
+            nir.Inst.Let(
+              id,
+              op,
+              nir.Next.Unwind(
+                deadExcParam,
+                nir.Next.Label(deadHandlerL, Seq(deadExcParam))
+              )
+            )(let.pos, let.scopeId)
+          case other => other
+        } ++ Seq(
+          nir.Inst.Label(deadHandlerL, Seq(deadExcParam))(p0),
+          nir.Inst.Let(deadStoreId, escStoreInst.op, nir.Next.None)(p0, s0),
+          nir.Inst.Ret(nir.Val.Unit)(p0)
+        )
+        assertTrue(
+          "Must attach dead unwind edge to escapeBoxedPtr origInsts",
+          attachedDeadUnwind
+        )
+        assertTrue(
+          "Dead unwind handler label must not exist in lowered escapeBoxedPtr IR",
+          escLow.insts.forall {
+            case nir.Inst.Label(id, _) => id != deadHandlerL
+            case _                     => true
+          }
+        )
+        HelixBarrierVerifier.verify(
+          escLow,
+          origWithDeadUnwindBlock,
+          escLow.insts
+        )
+        // End-to-end verification of real lowered `try { !p } catch { s.p = p }`
+        // where `p = b.at(i)` is non-nullable `!Ptr`.
+        val deadUnwOrig = findDefn(origGenerated, "deadUnwindBoxedPtrEscape")
+        val deadUnwLow = findDefn(loweredDefns, "deadUnwindBoxedPtrEscape")
+        HelixBarrierVerifier.verify(
+          deadUnwLow,
+          deadUnwOrig.insts,
+          deadUnwLow.insts
+        )
+        val origWithLiveExtraEscape = escOrig.insts.flatMap {
+          case let if let eq escStoreInst =>
+            Seq(
+              let,
+              nir.Inst.Let(deadStoreId, escStoreInst.op, nir.Next.None)(p0, s0)
+            )
+          case other => Seq(other)
+        }
+        expectRuleFailure(
+          "V5",
+          "Unregistered extra BoxedPtr escape in a surviving loweredCfg block must still fail V5"
+        ) {
+          HelixBarrierVerifier.verify(
+            escLow,
+            origWithLiveExtraEscape,
+            escLow.insts
+          )
+        }
+      }
     }
   }
 }

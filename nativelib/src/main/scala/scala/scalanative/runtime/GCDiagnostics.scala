@@ -14,7 +14,95 @@ import scala.scalanative.unsigned._
 object GCDiagnostics {
 
   private final val PauseFieldCount = 10
+  private final val NativeMemoryFieldCount = 24
   private final val DefaultMaxReportBytes = 8192
+
+  /** Immutable snapshot of the collector's native memory footprint across
+   *  managed heap physical page states, mapped metadata categories, internal
+   *  runtime/diagnostic buffers, Scala Native zones, C allocator stats, and OS
+   *  process RSS. Fields unavailable on the current platform or target are
+   *  reported as `-1L`. `otherNativeBytes` is the non-negative residual of
+   *  `processCurrentRssBytes` above resident heap pages and C allocator
+   *  committed bytes (it includes resident OS-mapped metadata pages, touched
+   *  thread-stack pages, executables/shared libraries, and direct native
+   *  mappings).
+   */
+  final class NativeMemorySnapshot(
+      val heapReservedBytes: Long,
+      val heapCommittedBytes: Long,
+      val heapUsedBytes: Long,
+      val heapFreeDirtyBytes: Long,
+      val heapFreeMuzzyBytes: Long,
+      val heapFreeCleanBytes: Long,
+      val metaRegionTableBytes: Long,
+      val metaCardTableBytes: Long,
+      val metaBitmapBytes: Long,
+      val metaRSetBytes: Long,
+      val metaOtherBytes: Long,
+      val runtimeBuffersCurrentBytes: Long,
+      val runtimeBuffersPeakBytes: Long,
+      val diagnosticsCurrentBytes: Long,
+      val diagnosticsPeakBytes: Long,
+      val zoneCount: Long,
+      val zoneClaimedBytes: Long,
+      val zoneReservedBytes: Long,
+      val libcMallocUsedBytes: Long,
+      val libcMallocCommittedBytes: Long,
+      val processCurrentRssBytes: Long,
+      val processPeakRssBytes: Long,
+      val threadStackBytes: Long,
+      val otherNativeBytes: Long
+  ) {
+    def heapFreeTotalBytes: Long =
+      NativeMemorySnapshot.sumAvailable3(
+        heapFreeDirtyBytes,
+        heapFreeMuzzyBytes,
+        heapFreeCleanBytes
+      )
+
+    def metaTotalBytes: Long =
+      NativeMemorySnapshot.sumAvailable5(
+        metaRegionTableBytes,
+        metaCardTableBytes,
+        metaBitmapBytes,
+        metaRSetBytes,
+        metaOtherBytes
+      )
+
+    override def toString(): String =
+      s"NativeMemorySnapshot(heapReserved=$heapReservedBytes, " +
+        s"heapCommitted=$heapCommittedBytes, heapUsed=$heapUsedBytes, " +
+        s"freeDirty=$heapFreeDirtyBytes, freeMuzzy=$heapFreeMuzzyBytes, " +
+        s"freeClean=$heapFreeCleanBytes, metaTotal=$metaTotalBytes, " +
+        s"runtimeBufs=$runtimeBuffersCurrentBytes/$runtimeBuffersPeakBytes, " +
+        s"diagBufs=$diagnosticsCurrentBytes/$diagnosticsPeakBytes, " +
+        s"zones=$zoneCount($zoneClaimedBytes/$zoneReservedBytes), " +
+        s"libc=$libcMallocUsedBytes/$libcMallocCommittedBytes, " +
+        s"rss=$processCurrentRssBytes/$processPeakRssBytes, " +
+        s"threadStacks=$threadStackBytes, otherNative=$otherNativeBytes)"
+  }
+
+  private object NativeMemorySnapshot {
+    def sumAvailable3(a: Long, b: Long, c: Long): Long = {
+      var any = false
+      var sum = 0L
+      if (a >= 0L) { any = true; sum += a }
+      if (b >= 0L) { any = true; sum += b }
+      if (c >= 0L) { any = true; sum += c }
+      if (any) sum else -1L
+    }
+
+    def sumAvailable5(a: Long, b: Long, c: Long, d: Long, e: Long): Long = {
+      var any = false
+      var sum = 0L
+      if (a >= 0L) { any = true; sum += a }
+      if (b >= 0L) { any = true; sum += b }
+      if (c >= 0L) { any = true; sum += c }
+      if (d >= 0L) { any = true; sum += d }
+      if (e >= 0L) { any = true; sum += e }
+      if (any) sum else -1L
+    }
+  }
 
   /** Immutable snapshot of a single stop-the-world (STW) GC pause from the
    *  collector's zero-allocation telemetry ring.
@@ -187,6 +275,79 @@ object GCDiagnostics {
       outBuf(0) = 0.toByte
       GC.explainRegionRetention(regionId, outBuf, cap)
       fromCString(outBuf)
+    }
+  }
+
+  /** Captures a point-in-time snapshot of native memory footprint across GC
+   *  heap physical page states, mapped metadata, internal buffers, zones, C
+   *  allocator usage, and OS process RSS. Returns `None` on collectors that do
+   *  not expose native memory footprint accounting.
+   */
+  def nativeMemorySnapshot(): Option[NativeMemorySnapshot] = {
+    val fields: Ptr[Long] = fromRawPtr[Long](
+      Intrinsics.stackalloc[Long](
+        Intrinsics.castIntToRawSize(NativeMemoryFieldCount)
+      )
+    )
+    var i = 0
+    while (i < NativeMemoryFieldCount) {
+      fields(i) = -1L
+      i += 1
+    }
+    if (!GC.getNativeMemorySummary(fields, NativeMemoryFieldCount.toUSize)) {
+      return None
+    }
+    Some(
+      new NativeMemorySnapshot(
+        heapReservedBytes = fields(0),
+        heapCommittedBytes = fields(1),
+        heapUsedBytes = fields(2),
+        heapFreeDirtyBytes = fields(3),
+        heapFreeMuzzyBytes = fields(4),
+        heapFreeCleanBytes = fields(5),
+        metaRegionTableBytes = fields(6),
+        metaCardTableBytes = fields(7),
+        metaBitmapBytes = fields(8),
+        metaRSetBytes = fields(9),
+        metaOtherBytes = fields(10),
+        runtimeBuffersCurrentBytes = fields(11),
+        runtimeBuffersPeakBytes = fields(12),
+        diagnosticsCurrentBytes = fields(13),
+        diagnosticsPeakBytes = fields(14),
+        zoneCount = fields(15),
+        zoneClaimedBytes = fields(16),
+        zoneReservedBytes = fields(17),
+        libcMallocUsedBytes = fields(18),
+        libcMallocCommittedBytes = fields(19),
+        processCurrentRssBytes = fields(20),
+        processPeakRssBytes = fields(21),
+        threadStackBytes = fields(22),
+        otherNativeBytes = fields(23)
+      )
+    )
+  }
+
+  /** Formats a human-readable native memory footprint report, or `""` on
+   *  collectors without native memory footprint accounting.
+   */
+  def formatNativeMemoryReport(): String =
+    formatNativeMemoryReport(DefaultMaxReportBytes)
+
+  /** Formats a human-readable native memory footprint report capped at
+   *  `maxReportBytes` bytes, or `""` when unsupported. The native formatter
+   *  performs no managed-heap allocations; this Scala wrapper allocates a
+   *  temporary native `Zone` buffer and the returned `String`.
+   */
+  def formatNativeMemoryReport(maxReportBytes: Int): String = {
+    if (maxReportBytes <= 1) return ""
+    Zone.acquire { implicit z =>
+      val cap = maxReportBytes.toUSize
+      val outBuf: CString = z.alloc(cap)
+      outBuf(0) = 0.toByte
+      outBuf(maxReportBytes - 1) = 0.toByte
+      val written = GC.formatNativeMemorySummary(outBuf, cap)
+      outBuf(maxReportBytes - 1) = 0.toByte
+      if (written == 0.toUSize) "" else fromCString(outBuf)
     }
   }
 

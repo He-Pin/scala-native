@@ -96,6 +96,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_two_gear_cursor_and_humongous_work_span_balance},
     {"concurrency", "test_resumed_vt_prune_table_shrink_and_tail_decay",
      test_resumed_vt_prune_table_shrink_and_tail_decay},
+    {"concurrency", "test_separate_lockword_evac_hash_and_lock_linearizability",
+     test_separate_lockword_evac_hash_and_lock_linearizability},
     {"concurrency", "test_weakref_callback_outside_gc_entry_stack_boundary",
      test_weakref_callback_outside_gc_entry_stack_boundary},
 
@@ -291,6 +293,9 @@ static const HelixTestEntry kHelixTests[] = {
     {"embedded_caffeine",
      "test_perfetto_trace_tlab_alloc_sampler_and_retention_forensics",
      test_perfetto_trace_tlab_alloc_sampler_and_retention_forensics},
+    {"embedded_caffeine",
+     "test_native_memory_footprint_accounting_and_zero_leak_guard",
+     test_native_memory_footprint_accounting_and_zero_leak_guard},
 };
 
 static void verifyInterTestCleanState(const char *testName, uintptr_t mainSp) {
@@ -420,6 +425,10 @@ int main(int argc, char **argv) {
         scalanative_GC_set_mutator_thread_state(
             GC_MutatorThreadState_Unmanaged);
         HelixHeap_Shutdown(&helixHeap);
+        assert(HelixFootprint_BucketCurrentBytes(
+                   HELIX_FOOTPRINT_RUNTIME_BUFFERS) == 0ULL);
+        assert(HelixFootprint_BucketCurrentBytes(
+                   HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS) == 0ULL);
     }
 
     printf("=== ALL HELIX GC C TESTS PASSED (%zu tests%s%s%s%s) ===\n", ran,

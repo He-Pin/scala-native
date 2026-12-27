@@ -294,6 +294,7 @@ def _load_helix_policy_lib() -> Tuple[ctypes.CDLL, str]:
                 "-Wno-unused-parameter",
                 "-DSCALANATIVE_GC_HELIX",
                 "-DSCALANATIVE_MULTITHREADING_ENABLED",
+                "-DHELIX_FOOTPRINT_DISABLED=1",
                 f"-I{helix_dir}",
                 f"-I{nativelib_res}",
                 f"-I{os.path.join(nativelib_res, 'gc')}",

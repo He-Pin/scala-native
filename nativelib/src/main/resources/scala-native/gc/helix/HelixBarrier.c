@@ -691,6 +691,7 @@ NOINLINE int32_t scalanative_GC_helix_identity_hash_code(void *obj) {
     if (UNLIKELY(h == 0U))
         h = 1U;
 
+    uint32_t syncSpins = 0U;
     for (;;) {
         uintptr_t hdr = HelixObject_LoadHeaderAcquire(o);
         if (UNLIKELY(HelixObject_IsForwardedWord(hdr))) {
@@ -699,6 +700,14 @@ NOINLINE int32_t scalanative_GC_helix_identity_hash_code(void *obj) {
             continue;
         }
         lw = atomic_load_explicit(lwSlot, memory_order_acquire);
+        if (UNLIKELY(lw == HELIX_LOCKWORD_EVAC_SYNC)) {
+            if (++syncSpins < 256U) {
+                Helix_CpuPause();
+            } else {
+                Helix_MicroYield();
+            }
+            continue;
+        }
         if (UNLIKELY((lw & 0x3U) == 0x3U)) {
             o = HelixObject_ResolveForwarded(o);
             lwSlot = (_Atomic(uint32_t) *)&o->header.lockWord;

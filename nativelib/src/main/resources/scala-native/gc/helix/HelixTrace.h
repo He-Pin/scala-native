@@ -61,6 +61,9 @@ HELIX_INTERNAL void HelixTrace_RecordHeapCounters(uint64_t usedBytes,
                                                   uint64_t freeBytes,
                                                   uint64_t committedBytes,
                                                   uint64_t pinnedRegions);
+HELIX_INTERNAL void HelixTrace_RecordNativeMemoryCounters(
+    uint64_t metaTotalBytes, uint64_t runtimeBufBytes, uint64_t diagBufBytes,
+    uint64_t freeMuzzyBytes, uint64_t freeCleanBytes);
 HELIX_INTERNAL void HelixTrace_RecordAllocSample(const char *className,
                                                  size_t objBytes,
                                                  uint64_t weightBytes);
@@ -125,6 +128,15 @@ static inline void HelixTrace_RecordHeapCounters(uint64_t usedBytes,
     (void)freeBytes;
     (void)committedBytes;
     (void)pinnedRegions;
+}
+static inline void HelixTrace_RecordNativeMemoryCounters(
+    uint64_t metaTotalBytes, uint64_t runtimeBufBytes, uint64_t diagBufBytes,
+    uint64_t freeMuzzyBytes, uint64_t freeCleanBytes) {
+    (void)metaTotalBytes;
+    (void)runtimeBufBytes;
+    (void)diagBufBytes;
+    (void)freeMuzzyBytes;
+    (void)freeCleanBytes;
 }
 static inline void HelixTrace_RecordAllocSample(const char *className,
                                                 size_t objBytes,

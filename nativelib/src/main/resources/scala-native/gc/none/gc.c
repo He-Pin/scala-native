@@ -338,6 +338,21 @@ size_t scalanative_GC_explain_region_retention(uint32_t regionId, char *outBuf,
     return 0U;
 }
 
+bool scalanative_GC_get_native_memory_summary(int64_t *outFields,
+                                              size_t fieldCount) {
+    (void)outFields;
+    (void)fieldCount;
+    return false;
+}
+
+size_t scalanative_GC_format_native_memory_summary(char *outBuf,
+                                                   size_t outBufLen) {
+    if (outBuf != NULL && outBufLen > 0U) {
+        outBuf[0] = '\0';
+    }
+    return 0U;
+}
+
 #ifdef _WIN32
 HANDLE scalanative_GC_CreateThread(LPSECURITY_ATTRIBUTES threadAttributes,
                                    SIZE_T stackSize, ThreadStartRoutine routine,
