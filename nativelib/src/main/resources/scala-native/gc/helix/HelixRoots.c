@@ -1414,13 +1414,19 @@ helixScanParkedSlot(void (*scan)(void *ctx, void *low, void *high), void *ctx,
     HelixRegion *r = &heap->regions[rIdx];
     HelixRegionState st =
         (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
-    if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR &&
-        !HelixRegion_HasFlag(r, HELIX_REGION_FLAG_RAW_PTR)) {
+    if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR) {
+        if (UNLIKELY(HelixRegion_HasFlag(r, HELIX_REGION_FLAG_RAW_PTR))) {
+            // The pause leaves a raw pointer box in an old region where it is,
+            // but the box may be all that keeps a young target in place. The
+            // word scanner pins the target and reports only a young one, so a
+            // box with an old target or one outside the heap does not keep the
+            // stack from being skipped.
+            helix_scanSpecialConservativeRange(sctx, &word, &word + 1);
+        }
         return;
     }
     // Also when the region is pinned: the object that owns this stack must not
-    // be remembered as free of young references. The same goes for a raw
-    // pointer box in an old region, whose target may be young.
+    // be remembered as free of young references.
     sctx->hitYoungGen = true;
     HelixRootScanCtx noteCtx = {.heap = heap,
                                 .committed = sctx->committed,

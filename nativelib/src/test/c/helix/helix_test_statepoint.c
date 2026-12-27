@@ -2448,28 +2448,56 @@ NOINLINE void test_parked_frames_exact(void) {
         list.parkedCount = 0;
         free(deep);
 
-        // An old object makes no young stack, but a raw pointer box does: the
-        // young object that it points to is kept through the box alone.
+        // An old object makes no young stack. A raw pointer box in an old
+        // region does only while it points to a young object, which is kept in
+        // place through the box alone.
         const HelixRegionState state = atomic_load(&region->state);
-        for (int isBox = 0; isBox < 2 && owned; isBox++) {
-            atomic_store(&region->state, HELIX_REGION_OLD);
-            if (isBox) {
-                HelixRegion_SetFlag(region, HELIX_REGION_FLAG_RAW_PTR);
-            }
-            stack[FRAME + 3] = NULL;
-            stack[FRAME + 4] = NULL;
+        atomic_store(&region->state, HELIX_REGION_OLD);
+        stack[FRAME + 3] = NULL;
+        stack[FRAME + 4] = NULL;
+        special.hitYoungGen = false;
+        list.count = 0;
+        assert(scalanative_helix_scan_parked_frames(&stack[RET], &stack[END],
+                                                    stack, &stack[WORDS], NULL,
+                                                    scan, ctx) == &stack[END]);
+        assert(list.count == 0 && !special.hitYoungGen);
+        atomic_store(&region->state, state);
+
+        TestRawPtrHolder *box = (TestRawPtrHolder *)HelixHeap_AllocRawPtrBox(
+            &helixHeap, rawPtrHolderRtti,
+            Helix_AlignUp(sizeof(TestRawPtrHolder), HELIX_ALLOC_ALIGNMENT));
+        HelixRegion *boxRegion =
+            &helixHeap
+                 .regions[HelixHeap_RegionIndex(&helixHeap, (uintptr_t)box)];
+        assert(HelixRegion_HasFlag(boxRegion, HELIX_REGION_FLAG_RAW_PTR));
+        const HelixRegionState boxState = atomic_load(&boxRegion->state);
+        stack[FRAME + 2] = box;
+        for (int target = 0; target < 4; target++) {
+            // Outside the heap, in an old region, in a young region, and once
+            // more there from a box that is young itself.
+            box->rawPtr = target == 0 ? (void *)stack : (void *)(ref + 24);
+            atomic_store(&boxRegion->state,
+                         target == 3 ? boxState : HELIX_REGION_OLD);
+            atomic_store(&region->state,
+                         target == 1 ? HELIX_REGION_OLD : state);
             special.hitYoungGen = false;
+            special.lastRawBp = NULL;
             list.count = 0;
+            list.parkedCount = 0;
             assert(scalanative_helix_scan_parked_frames(
                        &stack[RET], &stack[END], stack, &stack[WORDS], NULL,
                        scan, ctx) == &stack[END]);
-            assert(special.hitYoungGen == (isBox != 0));
-            stack[FRAME + 3] = base;
-            stack[FRAME + 4] = base + 24;
-            HelixRegion_ClearFlag(region, HELIX_REGION_FLAG_RAW_PTR);
-            atomic_store(&region->state, state);
+            assert(list.count == (target == 3 ? 1 : 0));
+            assert(HelixRegion_IsPinned(region) == (target >= 2));
+            assert(!owned || special.hitYoungGen == (target >= 2));
             HelixRegion_ClearCyclePinMask(region, HELIX_CYCLE_PIN_YOUNG);
         }
+        atomic_store(&region->state, state);
+        atomic_store(&boxRegion->state, boxState);
+        box->rawPtr = NULL;
+        stack[FRAME + 2] = ref;
+        stack[FRAME + 3] = base;
+        stack[FRAME + 4] = base + 24;
         list.count = 0;
         list.parkedCount = 0;
 
