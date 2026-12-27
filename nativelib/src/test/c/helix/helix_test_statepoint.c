@@ -2348,9 +2348,22 @@ NOINLINE void test_parked_frames_exact(void) {
         HelixRegion_ClearCyclePinMask(region, HELIX_CYCLE_PIN_YOUNG);
         assert(!HelixRegion_IsPinned(region));
 
-        // Past the budget the objects stay where they are.
-        assert(list.parkedCount > 0);
+        // Past the budget a worker moves as many small objects as the stacks
+        // that it walked allow.
+        assert(list.parkedCount > 0 && list.parkedStacks > 0);
         list.count = 0;
+        list.parkedStacks = 1;
+        list.parkedCount =
+            HELIX_PARKED_SLOT_BUDGET + HELIX_PARKED_SLOTS_PER_STACK - 1U;
+        assert(scalanative_helix_scan_parked_frames(&stack[RET], &stack[END],
+                                                    stack, &stack[WORDS], NULL,
+                                                    scan, ctx) == &stack[END]);
+        assert(list.count == 3 && list.parkedStacks == 2 &&
+               !HelixRegion_IsPinned(region));
+
+        // Otherwise the objects stay where they are.
+        list.count = 0;
+        list.parkedStacks = 0;
         list.parkedCount = HELIX_PARKED_SLOT_BUDGET;
         special.hitYoungGen = false;
         assert(scalanative_helix_scan_parked_frames(&stack[RET], &stack[END],
@@ -2368,26 +2381,72 @@ NOINLINE void test_parked_frames_exact(void) {
         HelixRegion_ClearCyclePinMask(region, HELIX_CYCLE_PIN_YOUNG);
         assert(!HelixRegion_IsPinned(region));
 
-        // Nor does the pause copy a large object for a parked stack.
-        char *large = (char *)scalanative_GC_alloc_array(
-            byteArrayRtti, HELIX_PARKED_OBJECT_LIMIT, 1);
-        HelixRegion *largeRegion =
-            &helixHeap
-                 .regions[HelixHeap_RegionIndex(&helixHeap, (uintptr_t)large)];
-        stack[FRAME + 2] = NULL;
-        stack[FRAME + 3] = large;
-        stack[FRAME + 4] = large + 24;
-        assert(!HelixRegion_IsPinned(largeRegion));
-        special.hitYoungGen = false;
-        assert(scalanative_helix_scan_parked_frames(&stack[RET], &stack[END],
-                                                    stack, &stack[WORDS], NULL,
-                                                    scan, ctx) == &stack[END]);
-        assert(list.count == 0 && HelixRegion_IsPinned(largeRegion));
-        assert(!owned || special.hitYoungGen);
-        HelixRegion_ClearCyclePinMask(largeRegion, HELIX_CYCLE_PIN_YOUNG);
+        // Nor does the pause copy a large object for a parked stack. Past the
+        // budget a medium one is too large as well.
+        for (int isPast = 0; isPast < 2; isPast++) {
+            char *large = (char *)scalanative_GC_alloc_array(
+                byteArrayRtti,
+                isPast ? HELIX_PARKED_SMALL_OBJECT_LIMIT
+                       : HELIX_PARKED_OBJECT_LIMIT,
+                1);
+            HelixRegion *largeRegion = &helixHeap.regions[HelixHeap_RegionIndex(
+                &helixHeap, (uintptr_t)large)];
+            stack[FRAME + 2] = NULL;
+            stack[FRAME + 3] = large;
+            stack[FRAME + 4] = large + 24;
+            assert(!HelixRegion_IsPinned(largeRegion));
+            special.hitYoungGen = false;
+            list.count = 0;
+            list.parkedStacks = isPast ? 1 : 0;
+            list.parkedCount = isPast ? HELIX_PARKED_SLOT_BUDGET : 0;
+            assert(scalanative_helix_scan_parked_frames(
+                       &stack[RET], &stack[END], stack, &stack[WORDS], NULL,
+                       scan, ctx) == &stack[END]);
+            assert(list.count == 0 && HelixRegion_IsPinned(largeRegion));
+            assert(!owned || special.hitYoungGen);
+            HelixRegion_ClearCyclePinMask(largeRegion, HELIX_CYCLE_PIN_YOUNG);
+            if (isPast) {
+                // Within the budget it moves.
+                list.parkedCount = 0;
+                assert(scalanative_helix_scan_parked_frames(
+                           &stack[RET], &stack[END], stack, &stack[WORDS], NULL,
+                           scan, ctx) == &stack[END]);
+                assert(list.count == 2 && !HelixRegion_IsPinned(largeRegion));
+                list.count = 0;
+            }
+        }
         stack[FRAME + 2] = ref;
         stack[FRAME + 3] = base;
         stack[FRAME + 4] = base + 24;
+
+        // One very deep stack gets no more than the budget. Here it ends
+        // between a base and its derived pointer, whose pin keeps both in
+        // place.
+        enum { DEEP = 400, DEEP_FRAME = 9 };
+        void **deep = (void **)calloc(DEEP * DEEP_FRAME, sizeof(void *));
+        assert(deep != NULL);
+        for (int i = 0; i < DEEP; i++) {
+            deep[i * DEEP_FRAME] = (void *)0x100010ULL;
+            deep[i * DEEP_FRAME + 3] = i > 0 ? ref : NULL;
+            deep[i * DEEP_FRAME + 4] = base;
+            deep[i * DEEP_FRAME + 5] = base + 24;
+        }
+        list.count = 0;
+        list.parkedStacks = 1;
+        list.parkedCount = HELIX_PARKED_SLOT_BUDGET;
+        special.hitYoungGen = false;
+        void **deepEnd = &deep[DEEP * DEEP_FRAME];
+        assert(scalanative_helix_scan_parked_frames(&deep[0], deepEnd, deep,
+                                                    deepEnd, NULL, scan,
+                                                    ctx) == (void *)deepEnd);
+        assert(list.count == HELIX_PARKED_SLOT_BUDGET &&
+               !list.items[list.count - 1U].isDerived &&
+               HelixRegion_IsPinned(region));
+        assert(!owned || special.hitYoungGen);
+        HelixRegion_ClearCyclePinMask(region, HELIX_CYCLE_PIN_YOUNG);
+        list.count = 0;
+        list.parkedCount = 0;
+        free(deep);
 
         // No statepoint, no known entry or a frame that leaves the stack: the
         // caller scans every word.
@@ -2419,11 +2478,11 @@ NOINLINE void test_parked_frames_exact(void) {
 // Slots of many parked stacks are updated by several workers in the pause, and
 // neighboring stacks share an object, so workers race to move it.
 enum {
-    PARKED_MANY = 330,
+    PARKED_MANY = 1500,
     PARKED_MANY_RET = 2,
     PARKED_MANY_FRAME = PARKED_MANY_RET + 1,
     PARKED_MANY_END = PARKED_MANY_FRAME + 8,
-    PARKED_MANY_BYTES = 256,
+    PARKED_MANY_BYTES = 192,
     // Three slots each, so workers that take 64 at a time share these objects.
     PARKED_MANY_SHARE = 22
 };
@@ -2613,7 +2672,11 @@ NOINLINE void test_parked_frames_relocated_in_parallel(void) {
     (void)HelixRoots_InitStackMap();
     HelixStackMap map = parsed;
     const bool wasAvailable = HelixRoots_SwapStackMapForTest(&map, true);
-    assert(3 * PARKED_MANY <= HELIX_PARKED_SLOT_BUDGET);
+    // One worker alone has to let some of the stacks keep their objects.
+    assert(3 * PARKED_MANY > HELIX_PARKED_SLOT_BUDGET +
+                                 HELIX_PARKED_SLOTS_PER_STACK * PARKED_MANY);
+    assert(PARKED_MANY_BYTES + sizeof(ArrayHeader) <=
+           HELIX_PARKED_SMALL_OBJECT_LIMIT);
 
     static bool registered = false;
     if (!registered) {

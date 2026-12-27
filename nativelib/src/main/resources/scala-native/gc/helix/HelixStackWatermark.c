@@ -317,6 +317,8 @@ void HelixPreciseRootList_Init(HelixPreciseRootList *list) {
     list->count = 0;
     list->capacity = HELIX_PRECISE_ROOT_INLINE_CAP;
     list->parkedCount = 0;
+    list->parkedStacks = 0;
+    list->parkedLimit = 0;
 }
 
 void HelixPreciseRootList_Destroy(HelixPreciseRootList *list) {
@@ -327,6 +329,8 @@ void HelixPreciseRootList_Destroy(HelixPreciseRootList *list) {
     list->count = 0;
     list->capacity = HELIX_PRECISE_ROOT_INLINE_CAP;
     list->parkedCount = 0;
+    list->parkedStacks = 0;
+    list->parkedLimit = 0;
 }
 
 static bool helixPreciseRootListReserve(HelixPreciseRootList *list,

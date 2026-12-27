@@ -98,6 +98,9 @@ typedef struct HelixPreciseRootList {
     size_t count;
     size_t capacity;
     size_t parkedCount; // of them on parked stacks
+    size_t
+        parkedStacks;   // parked stacks walked by the worker that owns the list
+    size_t parkedLimit; // parkedCount at which the current stack has its share
     HelixPreciseRootSlot inlineBuf[HELIX_PRECISE_ROOT_INLINE_CAP];
 } HelixPreciseRootList;
 
@@ -126,12 +129,16 @@ void HelixRoots_PrepareStackMap(bool callerIsMutator);
 // True if the stack map was loaded while the mutators were stopped.
 bool HelixRoots_StackMapLoadedInPause(void);
 // The pause copies the objects that the exact slots point to, also when no
-// other worker is free to help. With very many parked stacks that would outlast
-// the scan, so beyond this many of their slots for each scanning worker the
-// objects stay where they are, as in a word-by-word scan. So does an object of
-// more bytes than the limit.
+// other worker is free to help. Each scanning worker may take this many slots
+// of parked stacks, with objects of up to the limit in bytes, and beyond them
+// only small objects, on average so many for each stack that it has walked and
+// never more than the budget from one stack: a stack whose objects are Old
+// costs the next pauses almost nothing, but copying must not outlast the scan.
+// Any other object stays where it is, as in a word-by-word scan.
 #define HELIX_PARKED_SLOT_BUDGET 1024U
 #define HELIX_PARKED_OBJECT_LIMIT 2048U
+#define HELIX_PARKED_SLOTS_PER_STACK 2U
+#define HELIX_PARKED_SMALL_OBJECT_LIMIT 256U
 #if defined(GC_ASSERTIONS)
 struct HelixStackMap;
 // Exchanges the stack map with `*map`; returns whether one was in use.

@@ -1342,21 +1342,18 @@ NO_SANITIZE static uintptr_t helixResolveManagedAnchor(MutatorThread *thread,
 #define HELIX_CALLEE_SAVED_REGISTERS 6U // rbx, rbp, r12 to r15
 
 typedef enum {
-    HELIX_PARKED_JUST_NOW, // not seen by an earlier young pause
-    HELIX_PARKED_WAITING,  // until the coroutine that it started returns
-    HELIX_PARKED_ASLEEP    // seen by an earlier young pause
+    HELIX_PARKED_KEEP,    // its objects stay where they are
+    HELIX_PARKED_WAITING, // until the coroutine that it started returns
+    HELIX_PARKED_ASLEEP   // seen by an earlier young pause
 } HelixParkedState;
 
 // Notes one exact slot of a parked stack for relocation, or pins its object.
-// Many stacks wake up before the next pause, so the objects of a stack that was
-// just parked are not worth a copy yet.
 NO_SANITIZE static void helixNoteParkedSlot(HelixRootScanCtx *ctx, void **slot,
                                             bool isDerived, void **baseSlot,
                                             HelixParkedState state) {
     HelixPreciseRootList *const list = ctx->preciseOut;
     const size_t before = list->count;
-    if (state == HELIX_PARKED_JUST_NOW ||
-        list->parkedCount >= HELIX_PARKED_SLOT_BUDGET) {
+    if (state == HELIX_PARKED_KEEP || list->parkedCount >= list->parkedLimit) {
         ctx->preciseOut = NULL;
     }
     helixStatepointNoteSlot(ctx->heap, slot, isDerived, baseSlot, ctx);
@@ -1367,7 +1364,10 @@ NO_SANITIZE static void helixNoteParkedSlot(HelixRootScanCtx *ctx, void **slot,
     Object *obj = list->items[before].obj;
     const uintptr_t header = HelixObject_LoadHeaderAcquire(obj);
     if (header == 0 || HelixObject_IsForwardedWord(header) ||
-        HelixObject_SizeFromHeader(obj, header) <= HELIX_PARKED_OBJECT_LIMIT) {
+        HelixObject_SizeFromHeader(obj, header) <=
+            (list->parkedCount < HELIX_PARKED_SLOT_BUDGET
+                 ? HELIX_PARKED_OBJECT_LIMIT
+                 : HELIX_PARKED_SMALL_OBJECT_LIMIT)) {
         list->items[before].isAsleep = state == HELIX_PARKED_ASLEEP;
         list->parkedCount++;
         return;
@@ -1467,18 +1467,31 @@ NO_SANITIZE void *scalanative_helix_scan_parked_frames(
     } else {
         return NULL;
     }
+    const bool isRootScan = scan == HelixRoots_DynamicRootScanAdapter;
+    HelixPreciseRootList *const list =
+        isRootScan ? ((HelixRootScanCtx *)ctx)->preciseOut
+                   : ((SpecialScanCtx *)ctx)->preciseOut;
     HelixParkedState state = HELIX_PARKED_WAITING;
     if (pausedIn != NULL) {
-        HelixHeap *const heap = scan == HelixRoots_DynamicRootScanAdapter
-                                    ? ((HelixRootScanCtx *)ctx)->heap
-                                    : ((SpecialScanCtx *)ctx)->heap;
+        HelixHeap *const heap = isRootScan ? ((HelixRootScanCtx *)ctx)->heap
+                                           : ((SpecialScanCtx *)ctx)->heap;
         const uint32_t pause =
             atomic_load_explicit(&heap->youngRootScans, memory_order_relaxed);
         const uint32_t last = __atomic_load_n(pausedIn, __ATOMIC_RELAXED);
-        state = last == 0U || last == pause ? HELIX_PARKED_JUST_NOW
+        // Many stacks wake up before the next pause, so the objects of a stack
+        // that was just parked are not worth a copy yet.
+        state = last == 0U || last == pause ? HELIX_PARKED_KEEP
                                             : HELIX_PARKED_ASLEEP;
         __atomic_store_n(pausedIn, pause, __ATOMIC_RELAXED);
     }
+    // The next pauses skip a stack only if none of its references is young, so
+    // decide before the walk; a very deep stack still ends in the middle.
+    const size_t allowed = HELIX_PARKED_SLOT_BUDGET +
+                           list->parkedStacks * HELIX_PARKED_SLOTS_PER_STACK;
+    list->parkedLimit = list->parkedCount < allowed
+                            ? list->parkedCount + HELIX_PARKED_SLOT_BUDGET
+                            : list->parkedCount;
+    list->parkedStacks++;
     const uintptr_t hi = (uintptr_t)bottom;
     uintptr_t slotAddr = (uintptr_t)retSlot;
     uintptr_t fp = 0;
