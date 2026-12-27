@@ -128,8 +128,9 @@ size_t scalanative_GC_get_free_heapsize() {
 }
 
 void scalanative_GC_get_heap_usage(size_t *total, size_t *free) {
-    size_t t = scalanative_GC_get_total_heapsize();
+    // Allocated first: it never exceeds what is mapped after
     size_t used = TOTAL_ALLOCATED;
+    size_t t = scalanative_GC_get_total_heapsize();
     if (total != NULL) {
         *total = t;
     }
