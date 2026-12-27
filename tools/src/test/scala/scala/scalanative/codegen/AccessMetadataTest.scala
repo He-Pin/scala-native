@@ -6,6 +6,8 @@ import java.nio.file.Files
 import org.junit.Assert._
 import org.junit.Test
 
+import scala.scalanative.build.{GC, NativeConfig}
+
 /** `!tbaa` and `!range` metadata of field and array accesses. */
 class AccessMetadataTest extends CodeGenSpec {
 
@@ -29,8 +31,11 @@ class AccessMetadataTest extends CodeGenSpec {
   )
 
   /** The instructions of `Main.touch` and the metadata of its module. */
-  private def touch: (Seq[String], Map[String, String]) =
-    codegen("Main", source, _.withMultithreading(true)) {
+  private def touch(
+      source: Map[String, String],
+      setupConfig: NativeConfig => NativeConfig
+  ): (Seq[String], Map[String, String]) =
+    codegen("Main", source, setupConfig) {
       case (_, _, outfiles) =>
         val module = outfiles
           .map(p => new String(Files.readAllBytes(p), UTF_8))
@@ -56,7 +61,7 @@ class AccessMetadataTest extends CodeGenSpec {
   }
 
   @Test def tagsFieldAndArrayAccesses(): Unit = {
-    val (body, nodes) = touch
+    val (body, nodes) = touch(source, _.withMultithreading(true))
     def tbaaOf(p: String => Boolean): Set[String] =
       body.filter(p).flatMap(attached(_, "tbaa")).map(tbaaType(_, nodes)).toSet
 
@@ -80,5 +85,41 @@ class AccessMetadataTest extends CodeGenSpec {
     val raw = body.filter(l => l.contains("store") && l.contains("i32 4,"))
     assertEquals(1, raw.size)
     assertEquals(None, attached(raw.head, "tbaa"))
+  }
+
+  /** Helix keeps references in 32-bit slots, tagged as the words they are on
+   *  the load and on the store side alike.
+   */
+  @Test def tagsCompressedReferences(): Unit = {
+    val source = Map(
+      "Main.scala" ->
+        """|class Node { var next: Node = null }
+           |object Main {
+           |  @noinline def touch(node: Node, nodes: Array[Node]): Node = {
+           |    node.next = nodes(0)
+           |    nodes(1) = node.next
+           |    node.next
+           |  }
+           |  def main(args: Array[String]): Unit =
+           |    println(touch(new Node, new Array[Node](2)))
+           |}""".stripMargin
+    )
+    val (body, nodes) = touch(source, _.withMultithreading(true).withGC(GC.helix))
+    val tagged = body.filter(_.contains("!tbaa"))
+    for (access <- Seq("load atomic i32", "store atomic i32"))
+      assertEquals(
+        access,
+        Set("field i32", "element i32"),
+        tagged
+          .filter(_.contains(access))
+          .flatMap(attached(_, "tbaa"))
+          .map(tbaaType(_, nodes))
+          .toSet
+      )
+    assertEquals(
+      "A reference slot is only accessed as a 32-bit word",
+      Nil,
+      tagged.filterNot(_.contains(" i32"))
+    )
   }
 }

@@ -328,21 +328,22 @@ head:
 test:
   %len.p = getelementptr { i64, i32, i32 }, ptr addrspace(1) %arr, i32 0, i32 1
   %len.raw = addrspacecast ptr addrspace(1) %len.p to ptr
-  %len = load i32, ptr %len.raw, align 4
+  %len = load i32, ptr %len.raw, align 4, !tbaa !10, !range !13, !invariant.load !14
   %more = icmp slt i32 %i, %len
   br i1 %more, label %check, label %done
 check:
   %len2.p = getelementptr { i64, i32, i32 }, ptr addrspace(1) %arr, i32 0, i32 1
   %len2.raw = addrspacecast ptr addrspace(1) %len2.p to ptr
-  %len2 = load i32, ptr %len2.raw, align 4
+  %len2 = load i32, ptr %len2.raw, align 4, !tbaa !10, !range !13, !invariant.load !14
   %nonneg = icmp sge i32 %i, 0
   %below = icmp slt i32 %i, %len2
   %inbounds = and i1 %nonneg, %below
   br i1 %inbounds, label %body, label %oob
 body:
-  %elem.p = getelementptr { { i64, i32, i32 }, [0 x i32] }, ptr addrspace(1) %arr, i32 0, i32 1, i32 %i
+  %i.wide = zext i32 %i to i64
+  %elem.p = getelementptr { { i64, i32, i32 }, [0 x i32] }, ptr addrspace(1) %arr, i32 0, i32 1, i64 %i.wide
   %elem.raw = addrspacecast ptr addrspace(1) %elem.p to ptr
-  %elem = load i32, ptr %elem.raw, align 4
+  %elem = load i32, ptr %elem.raw, align 4, !tbaa !12
   %i.next = add i32 %i, 1
   %s.next = add i32 %s, %elem
   call void @scalanative_GC_yield()
@@ -356,6 +357,14 @@ oob:
   call void @throw_oob(i32 %i, i32 %len2)
   unreachable
 }
+
+!9 = !{!"Scala Native TBAA"}
+!10 = !{!11, !11, i64 0}
+!11 = !{!"array length i32", !9, i64 0}
+!12 = !{!15, !15, i64 0}
+!13 = !{i32 0, i32 -2147483648}
+!14 = !{}
+!15 = !{!"element i32", !9, i64 0}
 EOF
 
 cat > "$WORK_DIR/driver.c" << 'EOF'
