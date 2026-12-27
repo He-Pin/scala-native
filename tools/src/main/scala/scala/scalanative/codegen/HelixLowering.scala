@@ -148,7 +148,7 @@ private[scalanative] final class HelixLowering(
               candidates += id
             case nir.Op.Arrayload(ty, _, _) if isHelixReferenceType(ty) =>
               candidates += id
-            case nir.Op.Load(ty, _, _) if isHelixReferenceType(ty) =>
+            case nir.Op.Load(ty, _, _, _) if isHelixReferenceType(ty) =>
               candidates += id
             case _ => ()
           }
@@ -238,7 +238,7 @@ private[scalanative] final class HelixLowering(
                 unsafePtrLocals += id.id
               case nir.Op.Conv(conv, _, _) if conv != nir.Conv.Bitcast =>
                 unsafePtrLocals += id.id
-              case nir.Op.Load(nir.Type.Ptr, _, _) =>
+              case nir.Op.Load(nir.Type.Ptr, _, _, _) =>
                 unsafePtrLocals += id.id
               case vl: nir.Op.Varload if vl.resty == nir.Type.Ptr =>
                 unsafePtrLocals += id.id
@@ -256,7 +256,7 @@ private[scalanative] final class HelixLowering(
                 defBlock(id.id) = blk
                 defIdx(id.id) = idx
                 candList += id
-              case nir.Op.Load(ty, _, _)
+              case nir.Op.Load(ty, _, _, _)
                   if unwind == nir.Next.None &&
                     CompressedReferences.isCompressedFieldType(ty) =>
                 defBlock(id.id) = blk
@@ -804,7 +804,7 @@ private[scalanative] final class HelixLowering(
         if (isMayBeStackallocVal(ptr)) mayBeStackallocAliases += n
       case nir.Op.Conv(conv, _, _) if conv != nir.Conv.Bitcast =>
         mayBeStackallocAliases += n
-      case nir.Op.Load(nir.Type.Ptr, _, _) =>
+      case nir.Op.Load(nir.Type.Ptr, _, _, _) =>
         mayBeStackallocAliases += n
       case vl: nir.Op.Varload if vl.resty == nir.Type.Ptr =>
         mayBeStackallocAliases += n
@@ -971,7 +971,8 @@ private[scalanative] final class HelixLowering(
       currentDefnName: nir.Global,
       copyOrNamedValue: (nir.Local, nir.Type, nir.Val) => nir.Op,
       unwind: => nir.Next,
-      knownNonNull: Boolean = false
+      knownNonNull: Boolean = false,
+      access: nir.MemoryAccess = nir.MemoryAccess.Raw
   )(implicit
       fresh: nir.Fresh,
       srcPosition: nir.SourcePosition,
@@ -998,7 +999,7 @@ private[scalanative] final class HelixLowering(
 
     if (isCompressedSlot) {
       val enc = buf.let(
-        nir.Op.Load(nir.Type.Int, slotPtr, memoryOrder),
+        nir.Op.Load(nir.Type.Int, slotPtr, memoryOrder, access),
         unwind
       )
       if (nullCheckOnlyLocals.contains(n)) {
@@ -1086,7 +1087,7 @@ private[scalanative] final class HelixLowering(
       }
     } else if (needsLvb) {
       val loaded = buf.let(
-        nir.Op.Load(ty, slotPtr, memoryOrder),
+        nir.Op.Load(ty, slotPtr, memoryOrder, access),
         unwind
       )
       val nullGuardFirst =
@@ -1104,7 +1105,7 @@ private[scalanative] final class HelixLowering(
     } else {
       buf.let(
         n,
-        nir.Op.Load(ty, slotPtr, memoryOrder),
+        nir.Op.Load(ty, slotPtr, memoryOrder, access),
         unwind
       )
     }
@@ -1125,7 +1126,8 @@ private[scalanative] final class HelixLowering(
       elideCardMark: Boolean,
       guaranteedInHeap: Boolean,
       currentDefnName: nir.Global,
-      unwind: => nir.Next
+      unwind: => nir.Next,
+      access: nir.MemoryAccess = nir.MemoryAccess.Raw
   )(implicit
       fresh: nir.Fresh,
       srcPosition: nir.SourcePosition,
@@ -1134,7 +1136,7 @@ private[scalanative] final class HelixLowering(
     if (!platform.useHelixGCBarriers || !isHeapOrGlobal) {
       buf.let(
         n,
-        nir.Op.Store(ty, slotPtr, storeVal, memoryOrder),
+        nir.Op.Store(ty, slotPtr, storeVal, memoryOrder, access),
         unwind
       )
       return
@@ -1175,13 +1177,13 @@ private[scalanative] final class HelixLowering(
       )
       buf.let(
         n,
-        nir.Op.Store(nir.Type.Int, slotPtr, encoded, memoryOrder),
+        nir.Op.Store(nir.Type.Int, slotPtr, encoded, memoryOrder, access),
         unwind
       )
     } else {
       buf.let(
         n,
-        nir.Op.Store(ty, slotPtr, storeVal, memoryOrder),
+        nir.Op.Store(ty, slotPtr, storeVal, memoryOrder, access),
         unwind
       )
     }

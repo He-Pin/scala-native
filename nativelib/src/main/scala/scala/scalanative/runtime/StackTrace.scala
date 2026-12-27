@@ -122,104 +122,49 @@ private[runtime] object StackTrace {
   }
 
   private[runtime] def materializeStackTrace(
-      raw: scala.Array[Long]
-  ): scala.Array[StackTraceElement] = {
-    def emptyStackTrace = new scala.Array[StackTraceElement](0)
-    if (raw.isEmpty)
-      return emptyStackTrace
-
-    val buffer = scala.Array.newBuilder[StackTraceElement]
-    buffer.sizeHint(raw.length)
-
-    var ipIdx = 0
-    while (ipIdx < raw.length) {
-      val addr = raw(ipIdx)
-
-      /* Creates a stack trace element. Finding a name of the symbol for
-       * current function is expensive, so we cache stack trace elements
-       * based on current instruction pointer.
-       */
-      val elem = lookupOrCreateElement(addr)
-      buffer += elem
-
-      // Stack trace cleanup
-      if (ipIdx < 4) {
-        if (elem.getClassName.startsWith("scala.scalanative.runtime.")) {
-          val shouldClear =
-            (elem.getClassName == "scala.scalanative.runtime.Throwable" && {
-              elem.getMethodName == "fillInStackTrace" || elem.getMethodName == "<init>"
-            })
-          if (shouldClear) buffer.clear()
-        }
-      }
-      ipIdx += 1
+      raw: scala.Array[Long],
+      throwableClass: Class[_]
+  ): scala.Array[StackTraceElement] =
+    if (raw.isEmpty) new scala.Array[StackTraceElement](0)
+    else {
+      val frames = raw.map(lookupOrCreateElement(_))
+      frames.drop(firstCallerFrame(frames, throwableClass))
     }
 
-    buffer.result()
-  }
-
-  // Used only on Windows where we are forced to use the exactly the same context/cursor
-  @noinline def currentStackTrace(): scala.Array[StackTraceElement] = {
-    def emptyStackTrace = new scala.Array[StackTraceElement](0)
-    // Used to prevent filling stacktraces inside `currentStackTrace` which might lead to infinite loop
-    val thread = NativeThread.currentNativeThread
-    if (null eq thread)
-      return emptyStackTrace
-    if (thread.isFillingStackTrace)
-      return emptyStackTrace
-    if (LinktimeInfo.asanEnabled)
-      return emptyStackTrace
-
-    val cursorSize = alignUp16(unwind.sizeOfCursor)
-    val contextSize = alignUp16(unwind.sizeOfContext)
-    val totalSize = cursorSize + contextSize
-    val rawBuf = ffi.malloc(Intrinsics.castIntToRawSizeUnsigned(totalSize))
-    if (rawBuf == null)
-      return emptyStackTrace
-
-    val bufPtr = fromRawPtr[Byte](rawBuf)
-    val cursor = bufPtr
-    val context = bufPtr + cursorSize
-    val ip = Intrinsics.stackalloc[RawSize]()
-    try {
-      thread.isFillingStackTrace = true
-      ffi.memset(rawBuf, 0, Intrinsics.castIntToRawSizeUnsigned(totalSize))
-      val buffer = scala.Array.newBuilder[StackTraceElement]
-      if (unwind.get_context(context) < 0)
-        return emptyStackTrace
-      if (unwind.init_local(cursor, context) < 0)
-        return emptyStackTrace
-      var frames = 0
-      while (unwind.step(cursor) > 0 && frames < MaxFrames) {
-        frames += 1
-        if (unwind.get_reg(cursor, unwind.UNW_REG_IP, ip) == 0) {
-          val addr =
-            Intrinsics.castRawSizeToLongUnsigned(Intrinsics.loadRawSize(ip))
-          /* Creates a stack trace element. Finding a name of the symbol for
-           * current function is expensive, so we cache stack trace elements
-           * based on current instruction pointer.
-           */
-          val elem = lookupOrCreateElement(addr)
-          buffer += elem
-
-          if (frames < 4) {
-            if (elem.getClassName.startsWith("scala.scalanative.runtime.")) {
-              val shouldClear =
-                (elem.getClassName == "scala.scalanative.runtime.StackTrace$" && elem.getMethodName == "currentStackTrace") ||
-                  (elem.getClassName == "scala.scalanative.runtime.Throwable" && {
-                    elem.getMethodName == "fillInStackTrace" || elem.getMethodName == "<init>"
-                  })
-              if (shouldClear) buffer.clear()
-            }
-          }
-        }
-      }
-
-      buffer.result()
-    } finally {
-      thread.isFillingStackTrace = false
-      ffi.free(rawBuf)
+  /** Index of the frame that created a throwable or refilled its stack trace,
+   *  below the capture, `fillInStackTrace` and constructors of the throwable.
+   */
+  private def firstCallerFrame(
+      frames: scala.Array[StackTraceElement],
+      throwableClass: Class[_]
+  ): Int = {
+    // Class names of the throwable, base class first
+    var classes = List.empty[String]
+    var cls: Class[_] = throwableClass
+    while (cls != null) {
+      classes ::= cls.getName()
+      cls = cls.getSuperclass()
     }
+
+    // The unwinder on Windows does not skip the frames of the capture
+    var first = 1 + frames.take(4).indexWhere { frame =>
+      frame.getMethodName == "currentRawStackTrace" &&
+      frame.getClassName == "scala.scalanative.runtime.StackTrace$"
+    }
+
+    while (first < frames.length &&
+        frames(first).getMethodName == "fillInStackTrace" &&
+        classes.contains(frames(first).getClassName)) first += 1
+
+    // Constructors go from the base class down. One out of this order belongs
+    // to another object, whose constructor created the throwable.
+    while (first < frames.length &&
+        frames(first).getMethodName == "<init>" && {
+          classes = classes.dropWhile(_ != frames(first).getClassName)
+          classes.nonEmpty
+        }) first += 1
+
+    first
   }
 
   @resolvedAtLinktime
@@ -235,7 +180,17 @@ private[runtime] object StackTrace {
 
     def withNameFromDWARF() = {
       // SymbolFormatter accepts both ordinary and decorated linkage names.
-      parseStackTraceElement(position.linkageName, position)
+      // Transiently pin the byte array across SymbolFormatter so moving GCs
+      // cannot relocate it while passing an interior raw CString pointer.
+      val rawArr = Intrinsics.castObjectToRawPtr(position.linkageName)
+      val pinned = GC.pinScoped(rawArr)
+      try {
+        val pinnedBytes =
+          Intrinsics.castRawPtrToObject(pinned).asInstanceOf[scala.Array[Byte]]
+        parseStackTraceElement(pinnedBytes.at(0), position)
+      } finally {
+        GC.unpinScoped(pinned)
+      }
     }
 
     def withNameFromUnwind() = {
