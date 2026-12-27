@@ -2,13 +2,13 @@
 """
 Repeatable sjsonnet Baseline Runner (Helix vs Commix vs optional jrsonnet):
   Part 1: 12-case suite (cold startup `-e 1` + real-world & microbench cases)
-          on default dynamic heap with SHA-256 verification, interleaved reps,
-          exact child peak RSS (via os.wait4), and raw GC_STATS_FILE STW
-          breakdown (red line <= `--max-stw-ms`).
+          on default dynamic heap with SHA-256 verification, counterbalanced
+          ABBA paired reps, exact child peak RSS (via os.wait4), and raw
+          GC_STATS_FILE STW breakdown (red line <= `--max-stw-ms`).
   Part 2: 11-tier 2x Heap Doubling Ladder (16M -> 12G, bounded to 85% effective
           RAM unless `--allow-oversubscribe`) on GC-heavy real-world sjsonnet
-          workloads (`rw/kube-prometheus` + `rw/graalvm`), recording wall-clock,
-          peak RSS, SHA-256 exactness, and raw Helix & Commix STW.
+          workloads (`rw/kube-prometheus` + `rw/graalvm`), recording ABBA
+          wall-clock, peak RSS, SHA-256 exactness, and raw Helix & Commix STW.
 """
 import argparse
 import hashlib
@@ -20,16 +20,21 @@ import statistics
 import subprocess
 import sys
 import time
+from typing import List, Optional
 
 BENCH_ROOT = Path(__file__).resolve().parent.parent
 if str(BENCH_ROOT) not in sys.path:
     sys.path.insert(0, str(BENCH_ROOT))
 
 from lib.common import (
+    build_abba_schedule,
     detect_effective_ram_bytes,
     parse_gc_stats_csv,
     parse_size_bytes,
+    probe_host_cpu_budget,
     run_with_peak_rss,
+    sanitize_helix_bench_env,
+    summarize_abba_pairs,
 )
 
 REPO_ROOT = BENCH_ROOT.parent.parent
@@ -138,12 +143,12 @@ def run_once(bin_path, args, cwd, env=None, capture_out=False, timeout_s=60.0):
         return -124, dt_ms, b"", f"TIMEOUT({int(timeout_s)}s)"
 
 
-def measure_rss_and_gc(bin_path, args, cwd, gc_kind, tag, extra_env=None, timeout_s=60.0):
+def measure_rss_and_gc(bin_path, args, cwd, gc_kind, tag, base_env, extra_env=None, timeout_s=60.0):
     os.makedirs(WORK_TMP, exist_ok=True)
     csv_path = Path(WORK_TMP) / f"{tag}.csv"
     if csv_path.exists():
         csv_path.unlink()
-    env = os.environ.copy()
+    env = dict(base_env)
     env["TMPDIR"] = WORK_TMP
     env["GC_STATS_FILE"] = str(csv_path)
     env["SCALANATIVE_GC_LOG_LEVEL"] = "WARNING"
@@ -192,6 +197,7 @@ def main() -> int:
     ap.add_argument("--tiers", default=",".join(DOUBLING_TIERS))
     ap.add_argument("--max-stw-ms", type=float, default=1.0)
     ap.add_argument("--allow-oversubscribe", action="store_true", help="Allow ladder tiers exceeding 85% of effective host/container RAM")
+    ap.add_argument("--preserve-helix-env", action="store_true", help="Keep ambient GC_HELIX_* env vars")
     ap.add_argument("--fail-on-anomaly", action="store_true")
     ap.add_argument("--out", default=DEFAULT_OUT)
     ap.add_argument("--skip-ladder", action="store_true")
@@ -250,8 +256,15 @@ def main() -> int:
         print("ERROR: --tiers must be non-empty when ladder is enabled", file=sys.stderr)
         return 2
 
+    if args.preserve_helix_env:
+        clean_base_env = os.environ.copy()
+        scrubbed_env = []
+    else:
+        clean_base_env, scrubbed_env = sanitize_helix_bench_env(os.environ)
+
     ram_bytes = detect_effective_ram_bytes()
     ram_limit_bytes = int(ram_bytes * 0.85)
+    cpu_budget = probe_host_cpu_budget()
 
     cases, ladder_cases = build_cases(rw_dir, sj_bench_dir)
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
@@ -262,6 +275,9 @@ def main() -> int:
         "helix_bin": args.helix_bin,
         "commix_bin": args.commix_bin,
         "effective_ram_gb": round(ram_bytes / (1024 ** 3), 2),
+        "host_cpu_budget": cpu_budget,
+        "scrubbed_helix_env": scrubbed_env,
+        "schedule": "ABBA",
         "max_stw_ms_threshold": args.max_stw_ms,
         "suite": [],
         "ladder": [],
@@ -270,10 +286,11 @@ def main() -> int:
     }
 
     if not args.skip_suite:
-        print(f"=== PART 1: sjsonnet {len(cases)}-Case Flagship Suite (reps={args.reps}, default dynamic heap) ===")
+        print(f"=== PART 1: sjsonnet {len(cases)}-Case Flagship Suite (reps={args.reps}, ABBA paired, default dynamic heap) ===")
         bins = [("helix", args.helix_bin), ("commix", args.commix_bin)]
         if has_jr:
             bins.append(("jrsonnet", jr_bin))
+        bin_map = dict(bins)
         hdr = (
             f"{'Case':<22} | {'Helix ms':>8} | {'Commix':>8} | {'H/C':>6} | "
             f"{'jrsonnet':>8} | {'RSS H/C MB':>12} | {'STWmax H/C':>15} | {'Full':>4} | SHA"
@@ -285,10 +302,10 @@ def main() -> int:
         ratios = []
         for name, s_args, j_args, cwd in cases:
             rc_h, rss_h, sha_h, out_len, gc_h, warns_h, _ = measure_rss_and_gc(
-                args.helix_bin, s_args, cwd, "helix", f"suite_helix_{name.replace('/', '_')}"
+                args.helix_bin, s_args, cwd, "helix", f"suite_helix_{name.replace('/', '_')}", clean_base_env
             )
             rc_c, rss_c, sha_c, _, gc_c, _, _ = measure_rss_and_gc(
-                args.commix_bin, s_args, cwd, "commix", f"suite_commix_{name.replace('/', '_')}"
+                args.commix_bin, s_args, cwd, "commix", f"suite_commix_{name.replace('/', '_')}", clean_base_env
             )
             case_anoms = []
             if rc_h != 0:
@@ -303,22 +320,33 @@ def main() -> int:
                 case_anoms.append(f"FULL({gc_h['full_cnt']})")
 
             times = {lbl: [] for lbl, _ in bins}
-            base_env = os.environ.copy()
+            pair_h: List[Optional[float]] = [None] * args.reps
+            pair_c: List[Optional[float]] = [None] * args.reps
+            base_env = dict(clean_base_env)
             base_env["TMPDIR"] = WORK_TMP
             if rc_h == 0 and rc_c == 0:
-                for r in range(args.reps):
-                    order = bins if r % 2 == 0 else list(reversed(bins))
-                    for lbl, bpath in order:
-                        c_args = j_args if lbl == "jrsonnet" else s_args
-                        rc, dt, _, _ = run_once(bpath, c_args, cwd, env=base_env, capture_out=False)
-                        if rc == 0:
-                            times[lbl].append(dt)
-                        elif lbl == "helix":
-                            case_anoms.append(f"HELIX_REP_RC({rc})")
+                for pair_idx, lbl in build_abba_schedule("helix", "commix", args.reps):
+                    bpath = bin_map[lbl]
+                    rc, dt, _, _ = run_once(bpath, s_args, cwd, env=base_env, capture_out=False)
+                    if rc == 0:
+                        times[lbl].append(dt)
+                        if lbl == "helix":
+                            pair_h[pair_idx] = dt
+                        elif lbl == "commix":
+                            pair_c[pair_idx] = dt
+                    elif lbl == "helix":
+                        case_anoms.append(f"HELIX_REP_RC({rc})")
+                    elif lbl == "commix":
+                        case_anoms.append(f"COMMIX_REP_RC({rc})")
+                    if has_jr and ((pair_idx & 1) == 0 and lbl == "commix" or (pair_idx & 1) == 1 and lbl == "helix"):
+                        rc_j, dt_j, _, _ = run_once(jr_bin, j_args, cwd, env=base_env, capture_out=False)
+                        if rc_j == 0:
+                            times["jrsonnet"].append(dt_j)
 
             med_h = statistics.median(times["helix"]) if times["helix"] else 0.0
             med_c = statistics.median(times["commix"]) if times["commix"] else 0.0
             med_jr = statistics.median(times["jrsonnet"]) if (has_jr and times.get("jrsonnet")) else 0.0
+            abba_stats = summarize_abba_pairs(pair_h, pair_c)
             ratio = (med_h / med_c) if (med_h > 0.0 and med_c > 0.0) else 0.0
             if name != "startup/-e1" and ratio > 0.0:
                 ratios.append(ratio)
@@ -346,6 +374,7 @@ def main() -> int:
                 "commix_ms": med_c,
                 "jrsonnet_ms": med_jr,
                 "ratio_h_over_c": ratio,
+                "abba_pairs": abba_stats,
                 "rss_helix_mb": rss_h,
                 "rss_commix_mb": rss_c,
                 "sha": sha_h,
@@ -364,7 +393,7 @@ def main() -> int:
             report["suite_geomean_h_over_c"] = gm
 
     if not args.skip_ladder:
-        print(f"=== PART 2: sjsonnet {len(tiers)}-Tier 2x Heap Doubling Ladder ({tiers[0]} -> {tiers[-1]}, reps={args.ladder_reps}, RAM={ram_bytes/(1024**3):.1f}GiB) ===")
+        print(f"=== PART 2: sjsonnet {len(tiers)}-Tier 2x Heap Doubling Ladder ({tiers[0]} -> {tiers[-1]}, reps={args.ladder_reps}, ABBA paired, RAM={ram_bytes/(1024**3):.1f}GiB) ===")
         hdr2 = (
             f"{'Case':<18} | {'Heap':<5} | {'Helix ms':>8} | {'Commix':>8} | {'H/C':>6} | "
             f"{'RSS H/C MB':>13} | {'STWmax H/C':>15} | {'Y/M/G/F':>13} | Status"
@@ -397,10 +426,10 @@ def main() -> int:
                 }
                 tag_base = f"ladder_{cname.replace('/', '_')}_{tier}"
                 rc_h, rss_h, sha_h, _, gc_h, warns_h, err_h = measure_rss_and_gc(
-                    args.helix_bin, cargs, cwd, "helix", f"helix_{tag_base}", extra
+                    args.helix_bin, cargs, cwd, "helix", f"helix_{tag_base}", clean_base_env, extra
                 )
                 rc_c, rss_c, sha_c, _, gc_c, _, _ = measure_rss_and_gc(
-                    args.commix_bin, cargs, cwd, "commix", f"commix_{tag_base}", extra
+                    args.commix_bin, cargs, cwd, "commix", f"commix_{tag_base}", clean_base_env, extra
                 )
                 if rc_h == 0 and ref_sha is None:
                     ref_sha = sha_h
@@ -408,27 +437,32 @@ def main() -> int:
                     ref_sha = sha_c
 
                 h_times, c_times = [], []
-                run_env = os.environ.copy()
+                pair_h_lad: List[Optional[float]] = [None] * args.ladder_reps
+                pair_c_lad: List[Optional[float]] = [None] * args.ladder_reps
+                run_env = dict(clean_base_env)
                 run_env["TMPDIR"] = WORK_TMP
                 run_env.update(extra)
                 fail_err_h = err_h
-                for _ in range(args.ladder_reps):
-                    if rc_h == 0:
+                for pair_idx, lbl in build_abba_schedule("helix", "commix", args.ladder_reps):
+                    if lbl == "helix" and rc_h == 0:
                         r1, dt1, _, e1 = run_once(args.helix_bin, cargs, cwd, env=run_env)
                         if r1 == 0:
                             h_times.append(dt1)
+                            pair_h_lad[pair_idx] = dt1
                         else:
                             rc_h = r1
                             fail_err_h = e1
-                    if rc_c == 0:
+                    elif lbl == "commix" and rc_c == 0:
                         r2, dt2, _, _ = run_once(args.commix_bin, cargs, cwd, env=run_env)
                         if r2 == 0:
                             c_times.append(dt2)
+                            pair_c_lad[pair_idx] = dt2
                         else:
                             rc_c = r2
 
                 med_h = statistics.median(h_times) if h_times else 0.0
                 med_c = statistics.median(c_times) if c_times else 0.0
+                abba_stats = summarize_abba_pairs(pair_h_lad, pair_c_lad)
                 ratio = (med_h / med_c) if (med_h > 0 and med_c > 0) else 0.0
                 helix_oom = (rc_h != 0 and rc_h != -124 and _is_expected_oom(fail_err_h))
                 status_parts = []
@@ -485,6 +519,7 @@ def main() -> int:
                     "helix_ms": med_h,
                     "commix_ms": med_c,
                     "ratio_h_over_c": ratio,
+                    "abba_pairs": abba_stats,
                     "rss_helix_mb": rss_h,
                     "rss_commix_mb": rss_c,
                     "sha_helix": sha_h,

@@ -4,13 +4,15 @@ Unified Repeatable Helix GC Benchmark, Doubling-Ladder, Stress & Fuzz Suite.
 
 See `bench/helix/BENCHMARK.md` for full documentation and examples.
 
-Orchestrates the 4 specialized Helix GC validation harnesses under
+Orchestrates the specialized Helix GC validation harnesses under
 `bench/helix/suites/` with process-group isolation (zero orphaned multi-GB
-servers on Ctrl-C or timeout), per-step wall-clock watchdogs, and strict
-red-line / baseline regression gates:
-  1. sjsonnet (`suites/sjsonnet.py`): 12-case suite + 16M..12G ladder
-  2. http4s   (`suites/http4s_doubling.py`): 16M..12G doubling sweep
-  3. stress   (`suites/stress.py`): HTTP/2 gRPC + scalafmt --test
+servers on Ctrl-C or timeout), ambient `GC_HELIX_*` environment scrubbing,
+dual-metric host/cgroup CPU disclosure, optional `--require-quiet-host`
+(`exit 3` `INCONCLUSIVE` on noisy hosts), per-step wall-clock watchdogs, and
+strict red-line / baseline regression gates:
+  1. sjsonnet   (`suites/sjsonnet.py`): 12-case ABBA suite + 16M..12G ABBA ladder
+  2. http4s     (`suites/http4s_doubling.py`): 16M..12G doubling sweep
+  3. stress     (`suites/stress.py`): HTTP/2 gRPC + scalafmt --test
   4. fuzz       (`suites/fuzz.py`): deterministic randomized GC param fuzzing
   5. actor_vt   (`suites/actor_vt.py`): Pekko-style 1M..12M actors + delimcc VTs
   6. medium_buf (`suites/medium_buf.py`): bimodal `(0.5R, 2.0R]` medium-buffer pool
@@ -33,6 +35,16 @@ import time
 
 
 BENCH_ROOT = Path(__file__).resolve().parent
+if str(BENCH_ROOT) not in sys.path:
+    sys.path.insert(0, str(BENCH_ROOT))
+
+from lib.common import (
+    BENCH_EXIT_INCONCLUSIVE,
+    check_quiet_host,
+    probe_host_cpu_budget,
+    sanitize_helix_bench_env,
+)
+
 SUITES_DIR = BENCH_ROOT / "suites"
 REPO_ROOT = BENCH_ROOT.parent.parent
 RESULTS_ROOT = REPO_ROOT / "target" / "Release" / "helix_bench_results"
@@ -524,10 +536,7 @@ def evaluate_verdict(cur: dict, prev: dict, max_stw_ms: float) -> bool:
     if failed_steps:
         print(f"  step_rc  | FAILED steps: {failed_steps}")
         passed = False
-    checkmark_exempt = (
-        os.environ.get("GC_HELIX_CHECKMARK", "").strip().lower() in ("1", "true", "yes")
-        or os.environ.get("GC_HELIX_VERIFY", "").strip().lower() in ("1", "true", "yes")
-    )
+    checkmark_exempt = bool(cur.get("stw_exempt", False))
     if "sjsonnet" in cur:
         c = cur["sjsonnet"]
         p = prev.get("sjsonnet", {})
@@ -706,10 +715,18 @@ def write_summary_markdown(
     cur: dict, prev: dict, max_stw_ms: float, gate_ok: bool, out_dir: Path
 ) -> str:
     """Write a compact ~25-line AI/human scoreboard to `<out_dir>/summary.md`."""
+    cpu_b = cur.get("host_cpu_budget", {})
+    cpu_note = (
+        f"parallelism={cpu_b.get('parallelism', '?')}, "
+        f"quota_cpus={cpu_b.get('quota_cpus', 'unbounded')}, "
+        f"effective={cpu_b.get('effective_cpus', '?')}, "
+        f"burst_unbounded={cpu_b.get('burst_unbounded', False)}"
+    )
     lines = [
         f"# Helix GC Benchmark Summary (`{out_dir.name}` @ `{cur.get('git_rev', 'unknown')}`)",
         "",
         f"**Verdict**: `{'PASS' if gate_ok else 'FAIL'}` (red-line STW <= `{max_stw_ms:g} ms`, 0 non-OOM Full GC, 0 errors)",
+        f"**Host CPU Budget**: `{cpu_note}`",
         "",
         "| Suite | Key Metric | STWmax | WrkMax | Full | Warns/Err | Prev Delta |",
         "|---|---|---:|---:|---:|---:|---|",
@@ -839,6 +856,22 @@ def main() -> int:
         action="store_true",
         help="Fail fast (rc=2) if any Helix benchmark binary is older than gc/helix or HelixLowering sources",
     )
+    ap.add_argument(
+        "--require-quiet-host",
+        action="store_true",
+        help=f"Abort with exit {BENCH_EXIT_INCONCLUSIVE} (INCONCLUSIVE) when host load ratio exceeds --max-quiet-load-ratio",
+    )
+    ap.add_argument(
+        "--max-quiet-load-ratio",
+        type=float,
+        default=0.35,
+        help="Maximum allowed 1m loadavg / effective_cpus ratio when --require-quiet-host is set (default: 0.35)",
+    )
+    ap.add_argument(
+        "--preserve-helix-env",
+        action="store_true",
+        help="Preserve ambient GC_HELIX_* env vars instead of scrubbing them for clean baseline runs",
+    )
     args = ap.parse_args()
 
     if args.step_timeout_sec <= 0:
@@ -860,6 +893,35 @@ def main() -> int:
         suites = ["sjsonnet", "http4s", "grpc", "scalafmt", "actor_vt", "medium_buf", "game_loop", "fuzz"]
     else:
         suites = ["sjsonnet", "http4s", "grpc", "scalafmt", "actor_vt", "medium_buf", "game_loop"]
+
+    cpu_budget = probe_host_cpu_budget()
+    is_quiet, quiet_reason, quiet_details = check_quiet_host(
+        max_load_ratio=args.max_quiet_load_ratio, cpu_budget=cpu_budget
+    )
+    print(
+        f"[host] logical={cpu_budget['logical_cpus']} parallelism={cpu_budget['parallelism']} "
+        f"quota_cpus={cpu_budget['quota_cpus']} effective={cpu_budget['effective_cpus']} "
+        f"burst_unbounded={cpu_budget['burst_unbounded']} load1={quiet_details['loadavg_1m']:.2f} "
+        f"(ratio={quiet_details['load_ratio']:.2f})"
+    )
+    if cpu_budget["burst_unbounded"]:
+        print(
+            "WARNING: running in a burst_unbounded container (parallelism > 1 with no CFS CPU quota); "
+            "shared-host neighbor contention can skew TTSP/throughput.",
+            file=sys.stderr,
+        )
+    if not is_quiet:
+        if args.require_quiet_host:
+            print(
+                f"[INCONCLUSIVE] Quiet-host gate failed ({quiet_reason}); "
+                f"returning exit {BENCH_EXIT_INCONCLUSIVE} without claiming PASS or regression FAIL.",
+                file=sys.stderr,
+            )
+            return BENCH_EXIT_INCONCLUSIVE
+        print(
+            f"WARNING: noisy host detected ({quiet_reason}); pass --require-quiet-host to enforce exit {BENCH_EXIT_INCONCLUSIVE}.",
+            file=sys.stderr,
+        )
 
     for flag_name, bin_arg in (
         ("--sjsonnet-helix-bin", args.sjsonnet_helix_bin),
@@ -893,7 +955,16 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     TMP_DIR.mkdir(parents=True, exist_ok=True)
 
-    env = os.environ.copy()
+    if args.preserve_helix_env:
+        env = os.environ.copy()
+        scrubbed_env: list[str] = []
+    else:
+        env, scrubbed_env = sanitize_helix_bench_env(os.environ)
+        if scrubbed_env:
+            print(
+                f"[env-hygiene] scrubbed ambient GC_HELIX_* vars ({', '.join(scrubbed_env)}); "
+                "pass --preserve-helix-env when intentionally benchmarking an experimental knob."
+            )
     env["TMPDIR"] = str(TMP_DIR)
     env["PYTHONUNBUFFERED"] = "1"
     enable_checkmark = env.get("GC_HELIX_CHECKMARK", "").strip().lower() in ("1", "true", "yes")
@@ -910,6 +981,8 @@ def main() -> int:
             "--fail-on-anomaly",
             "--out", str(out_dir / "sjsonnet.json"),
         ]
+        if args.preserve_helix_env:
+            cmd.append("--preserve-helix-env")
         if args.sjsonnet_helix_bin:
             cmd += ["--helix-bin", args.sjsonnet_helix_bin]
         if args.sjsonnet_commix_bin:
@@ -1027,6 +1100,10 @@ def main() -> int:
     summary = summarize_dir(out_dir)
     summary["git_rev"] = git_short_rev()
     summary["rcs"] = rcs
+    summary["host_cpu_budget"] = cpu_budget
+    summary["quiet_host"] = {"is_quiet": is_quiet, **quiet_details}
+    summary["scrubbed_helix_env"] = scrubbed_env
+    summary["stw_exempt"] = stw_exempt
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     print(f"\nSuite summary written to {out_dir / 'summary.json'}")
 
