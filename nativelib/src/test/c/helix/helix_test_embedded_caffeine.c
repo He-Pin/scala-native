@@ -2399,6 +2399,13 @@ NOINLINE void test_wave_c5_simd_freq_sketch_decay_and_grouping(void) {
         HelixCollector_CollectFullSTW(&helixHeap, true, false);
         bool savedBlocked = atomic_exchange_explicit(
             &helixHeap.youngGcBlocked, false, memory_order_seq_cst);
+        // Pin normal two-stage MUZZY decay so ambient host RAM pressure (<24%
+        // free on macOS/CI) does not trigger emergency direct-CLEAN bypass and
+        // mask the non-aggressive TinyLFU 2/4/8 idle-tick grace window under
+        // test.
+        int savedMuzzyMode =
+            HelixMemoryControl_MuzzyDecayMode(&helixHeap.memCtrl);
+        HelixMemoryControl_SetMuzzyDecayMode(&helixHeap, 1);
         uint32_t committed = HelixHeap_CommittedRegions(&helixHeap);
         // Allocate enough regions to exceed `warmFloor` by >= 4 DIRTY free
         // regions so both a cold burst region and a hot working-set region sit
@@ -2496,6 +2503,7 @@ NOINLINE void test_wave_c5_simd_freq_sketch_decay_and_grouping(void) {
         mutex_unlock(&helixHeap.regionLock);
         HelixHeap_DecayFreeRegionsMode(&helixHeap, true);
         assert(helixHeap.regions[hotId].decayState != HELIX_REGION_DECAY_DIRTY);
+        HelixMemoryControl_SetMuzzyDecayMode(&helixHeap, savedMuzzyMode);
         atomic_store_explicit(&helixHeap.youngGcBlocked, savedBlocked,
                               memory_order_seq_cst);
     }
