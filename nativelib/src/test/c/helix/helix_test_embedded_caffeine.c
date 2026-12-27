@@ -9808,3 +9808,703 @@ void test_native_memory_footprint_accounting_and_zero_leak_guard(void) {
     printf("  [Test 96] PASS (6-dim heap ledger + 5-cat metadata + Perfetto "
            "HelixNativeMemory + SRAM Arena + shutdown 0-byte leak guard OK)\n");
 }
+
+// =============================================================================
+// Test 98: LAFF-Dual HAF Physical Page Decay, Bidirectional MIMD Active-Pool
+// Stripe Contraction, Cgroup/Host Pressure Direct-CLEAN Bypass, and
+// committed == minKeep Post-Young-GC Decay Liveness
+// =============================================================================
+static void test98AssertFreeBitmapParityLocked(const HelixHeap *heap) {
+    uint32_t committed =
+        atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
+    uint32_t wordLimit = (committed + 63U) >> 6;
+    uint32_t muzzyPop = 0U;
+    uint32_t cleanPop = 0U;
+    for (uint32_t w = 0U; w < wordLimit; w++) {
+        uint64_t mask = (w + 1U == wordLimit && (committed & 63U) != 0U)
+                            ? ((1ULL << (committed & 63U)) - 1ULL)
+                            : ~0ULL;
+        uint64_t mBits = heap->freeMuzzyBitmap[w] & mask;
+        uint64_t cBits =
+            (heap->freeColdBitmap[w] & ~heap->freeMuzzyBitmap[w]) & mask;
+        // Every MUZZY bit must also be set in freeColdBitmap and absent from
+        // freeHotBitmap.
+        assert((mBits & ~heap->freeColdBitmap[w]) == 0ULL);
+        assert(((heap->freeHotBitmap[w] & mask) &
+                (heap->freeColdBitmap[w] & mask)) == 0ULL);
+        muzzyPop += (uint32_t)__builtin_popcountll(mBits);
+        cleanPop += (uint32_t)__builtin_popcountll(cBits);
+    }
+    assert(atomic_load_explicit(&heap->freeMuzzyRegionCount,
+                                memory_order_relaxed) == muzzyPop);
+    assert(atomic_load_explicit(&heap->freeCleanRegionCount,
+                                memory_order_relaxed) == cleanPop);
+}
+
+static void test98SortU32Ascending(uint32_t *arr, uint32_t n) {
+    for (uint32_t i = 1U; i < n; i++) {
+        uint32_t key = arr[i];
+        uint32_t j = i;
+        while (j > 0U && arr[j - 1U] > key) {
+            arr[j] = arr[j - 1U];
+            j--;
+        }
+        arr[j] = key;
+    }
+}
+
+NOINLINE void test_haf_decay_mimd_stripe_contraction_and_pressure_bypass(void) {
+    printf("[Test 98] LAFF-Dual HAF Decay, Bidirectional MIMD Stripe "
+           "Contraction, Cgroup/Host Direct-CLEAN Bypass & minKeep Decay "
+           "Liveness...\n");
+
+    // -------------------------------------------------------------------------
+    // 1. Bidirectional MIMD active-pool stripe contraction, zero-RFO
+    //    anti-sawtooth at maxAllowed, exact reachable-bytes accounting,
+    //    in-flight stripeRefillMask guard, and pinned-pool immunity.
+    // -------------------------------------------------------------------------
+    {
+        // 1a. Pure state-step logarithmic convergence: 16 -> 8 -> 4 -> 2 -> 1
+        //     in exact 2 * log2(16) = 8 quiet ticks, reset on any contention.
+        uint32_t s = 16U;
+        uint32_t q = 0U;
+        s = HelixActivePool_ComputeNextIdleStripes(s, 0U, q, &q);
+        assert(s == 16U && q == 1U);
+        // Contention resets quiet ticks without contracting.
+        s = HelixActivePool_ComputeNextIdleStripes(s, 1U, q, &q);
+        assert(s == 16U && q == 0U);
+        const uint32_t expectedSeq[4] = {8U, 4U, 2U, 1U};
+        for (int step = 0; step < 4; step++) {
+            s = HelixActivePool_ComputeNextIdleStripes(s, 0U, q, &q);
+            assert(q == 1U);
+            s = HelixActivePool_ComputeNextIdleStripes(s, 0U, q, &q);
+            assert(s == expectedSeq[step] && q == 0U);
+        }
+        // Single-tick threshold (`requiredQuietTicks == 0` -> clamped to 1).
+        q = 0U;
+        assert(HelixActivePool_ComputeNextIdleStripesEx(4U, 0U, q, 0U, &q) ==
+                   2U &&
+               q == 0U);
+
+        // 1b. Lock-free runtime pool with 8 real committed YOUNG regions.
+        quiesceBgGcBegin();
+        HelixRegion *poolRegs[8];
+        size_t regRem[8];
+        for (int i = 0; i < 8; i++) {
+            poolRegs[i] =
+                HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_YOUNG, 0, false);
+            assert(poolRegs[i] != NULL);
+            uintptr_t base = HelixRegion_Base(
+                helixHeap.heapBase, helixHeap.regionShift, poolRegs[i]->id);
+            uintptr_t end = base + helixHeap.regionSize;
+            size_t bump = (size_t)(i + 1) * 4096U;
+            atomic_store_explicit(&poolRegs[i]->top, base + bump,
+                                  memory_order_release);
+            regRem[i] = (size_t)(end - (base + bump));
+        }
+
+        HelixActiveRegionPool pool;
+        HelixActivePool_Init(&pool);
+        atomic_store_explicit(&pool.stripeCount, 8U, memory_order_release);
+        for (int i = 0; i < 8; i++) {
+            atomic_store_explicit(&pool.slots[i], poolRegs[i]->id,
+                                  memory_order_release);
+        }
+        size_t sum8 = 0U, sum4 = 0U, sum2 = 0U, sum1 = regRem[0];
+        for (int i = 0; i < 8; i++) {
+            sum8 += regRem[i];
+            if (i < 4)
+                sum4 += regRem[i];
+            if (i < 2)
+                sum2 += regRem[i];
+        }
+        assert(HelixActivePool_TotalRemainingBytes(&helixHeap, &pool) == sum8);
+
+        // Anti-sawtooth at `maxAllowed`: mock a 1 GiB / 256-region heap where
+        // MUTATOR_YOUNG maxAllowed == 8. Calling NoteContention while already
+        // saturated at 8 must mark `contentionActive = 1` before returning
+        // early so sustained load never sawtooth-contracts.
+        HelixHeap *mockCap = helixTestAllocZeroedHeap();
+        mockCap->regionShift = 22U; // 4 MiB regions
+        atomic_init(&mockCap->committedRegions, 256U);
+        assert(HelixActivePool_MaxStripesFor(mockCap, &pool, 256U) == 8U);
+        HelixActivePool_NoteContention(mockCap, &pool, 2U);
+        assert(!HelixActivePool_ContractOnIdle(&pool));
+        assert(atomic_load_explicit(&pool.stripeCount, memory_order_acquire) ==
+               8U);
+        assert(atomic_load_explicit(&pool.idleQuietTicks,
+                                    memory_order_relaxed) == 0U);
+        HelixActivePool_NoteContention(mockCap, &pool, 2U);
+        assert(!HelixActivePool_ContractOnIdle(&pool));
+        assert(atomic_load_explicit(&pool.stripeCount, memory_order_acquire) ==
+               8U);
+        free(mockCap);
+
+        // In-flight `stripeRefillMask` suppresses contraction.
+        atomic_store_explicit(&pool.stripeRefillMask, (1U << 7),
+                              memory_order_release);
+        assert(!HelixActivePool_ContractOnIdle(&pool));
+        assert(!HelixActivePool_ContractOnIdle(&pool));
+        assert(atomic_load_explicit(&pool.stripeCount, memory_order_acquire) ==
+               8U);
+        atomic_store_explicit(&pool.stripeRefillMask, 0U, memory_order_release);
+
+        // Quiet contraction 8 -> 4 -> 2 -> 1 with upper-slot clearing and
+        // exact reachable-bytes tracking.
+        assert(!HelixActivePool_ContractOnIdle(&pool));
+        assert(atomic_load_explicit(&pool.stripeCount, memory_order_acquire) ==
+               8U);
+        assert(HelixActivePool_ContractOnIdle(&pool));
+        assert(atomic_load_explicit(&pool.stripeCount, memory_order_acquire) ==
+               4U);
+        for (int i = 0; i < 4; i++) {
+            assert(atomic_load_explicit(&pool.slots[i], memory_order_acquire) ==
+                   poolRegs[i]->id);
+        }
+        for (int i = 4; i < 8; i++) {
+            assert(atomic_load_explicit(&pool.slots[i], memory_order_acquire) ==
+                   UINT32_MAX);
+        }
+        assert(HelixActivePool_TotalRemainingBytes(&helixHeap, &pool) == sum4);
+
+        // Deferred sweep skips a retired slot locked by `stripeRefillMask` and
+        // clears it once the lock bit is released.
+        atomic_store_explicit(&pool.slots[5], poolRegs[5]->id,
+                              memory_order_release);
+        atomic_store_explicit(&pool.stripeRefillMask, (1U << 5),
+                              memory_order_release);
+        assert(!HelixActivePool_SweepRetiredSlots(&pool, 4U));
+        assert(atomic_load_explicit(&pool.slots[5], memory_order_acquire) ==
+               poolRegs[5]->id);
+        atomic_store_explicit(&pool.stripeRefillMask, 0U, memory_order_release);
+        assert(HelixActivePool_SweepRetiredSlots(&pool, 4U));
+        assert(atomic_load_explicit(&pool.slots[5], memory_order_acquire) ==
+               UINT32_MAX);
+
+        // 4 -> 2 -> 1.
+        assert(!HelixActivePool_ContractOnIdle(&pool));
+        assert(HelixActivePool_ContractOnIdle(&pool));
+        assert(atomic_load_explicit(&pool.stripeCount, memory_order_acquire) ==
+               2U);
+        assert(atomic_load_explicit(&pool.slots[2], memory_order_acquire) ==
+               UINT32_MAX);
+        assert(atomic_load_explicit(&pool.slots[3], memory_order_acquire) ==
+               UINT32_MAX);
+        assert(HelixActivePool_TotalRemainingBytes(&helixHeap, &pool) == sum2);
+
+        assert(!HelixActivePool_ContractOnIdle(&pool));
+        assert(HelixActivePool_ContractOnIdle(&pool));
+        assert(atomic_load_explicit(&pool.stripeCount, memory_order_acquire) ==
+               1U);
+        assert(atomic_load_explicit(&pool.slots[1], memory_order_acquire) ==
+               UINT32_MAX);
+        assert(HelixActivePool_TotalRemainingBytes(&helixHeap, &pool) == sum1);
+        assert(!HelixActivePool_ContractOnIdle(&pool));
+
+        // Pinned pool is strictly immune to idle contraction.
+        HelixActiveRegionPool pinnedPool;
+        HelixActivePool_InitPinned(&pinnedPool);
+        atomic_store_explicit(&pinnedPool.stripeCount, 4U,
+                              memory_order_release);
+        for (int i = 0; i < 4; i++) {
+            atomic_store_explicit(&pinnedPool.slots[i], poolRegs[i]->id,
+                                  memory_order_release);
+        }
+        for (int t = 0; t < 6; t++) {
+            assert(!HelixActivePool_ContractOnIdle(&pinnedPool));
+        }
+        assert(atomic_load_explicit(&pinnedPool.stripeCount,
+                                    memory_order_acquire) == 4U);
+        for (int i = 0; i < 4; i++) {
+            assert(atomic_load_explicit(&pinnedPool.slots[i],
+                                        memory_order_acquire) ==
+                   poolRegs[i]->id);
+        }
+
+        // Live `HelixMemoryControl_OnIdleTick` contracts activeYoungPool &
+        // activeOldCopyPool when idle.
+        atomic_store_explicit(&helixHeap.activeYoungPool.stripeCount, 4U,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.activeYoungPool.contentionActive, 0U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.activeYoungPool.contentionCounter, 0U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.activeYoungPool.idleQuietTicks, 0U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.activeOldCopyPool.stripeCount, 2U,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.activeOldCopyPool.contentionActive, 0U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.activeOldCopyPool.contentionCounter,
+                              0U, memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.activeOldCopyPool.idleQuietTicks, 0U,
+                              memory_order_relaxed);
+        HelixMemoryControl_OnIdleTick(&helixHeap);
+        HelixMemoryControl_OnIdleTick(&helixHeap);
+        assert(atomic_load_explicit(&helixHeap.activeYoungPool.stripeCount,
+                                    memory_order_acquire) == 2U);
+        assert(atomic_load_explicit(&helixHeap.activeOldCopyPool.stripeCount,
+                                    memory_order_acquire) == 1U);
+        HelixActivePool_ResetAll(&helixHeap.activeYoungPool);
+        HelixActivePool_ResetAll(&helixHeap.activeOldCopyPool);
+
+        for (int i = 0; i < 8; i++) {
+            HelixHeap_FreeRegion(&helixHeap, poolRegs[i]->id);
+        }
+        quiesceBgGcEnd();
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Pure Cgroup/Host Pressure Direct-CLEAN Bypass Boundary Matrix
+    // -------------------------------------------------------------------------
+    {
+        const uint32_t pms[6] = {100U, 239U, 240U, 349U, 350U, 800U};
+        for (int i = 0; i < 6; i++) {
+            uint32_t pm = pms[i];
+            // mode == 0 (disabled MUZZY): always bypasses to CLEAN.
+            assert(HelixMemoryControl_ShouldBypassMuzzyPure(0, false, pm));
+            assert(HelixMemoryControl_ShouldBypassMuzzyPure(0, true, pm));
+            // mode == 1 (forced MUZZY): never bypasses.
+            assert(!HelixMemoryControl_ShouldBypassMuzzyPure(1, false, pm));
+            assert(!HelixMemoryControl_ShouldBypassMuzzyPure(1, true, pm));
+            // mode == -1 (auto) matches ShouldBypassMuzzyStage:
+            bool expHost = (pm < HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE);
+            bool expCg = (pm < HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE);
+            assert(HelixMemoryControl_ShouldBypassMuzzyPure(-1, false, pm) ==
+                   expHost);
+            assert(HelixMemoryControl_ShouldBypassMuzzyStage(pm, false) ==
+                   expHost);
+            assert(HelixMemoryControl_ShouldBypassMuzzyPure(-1, true, pm) ==
+                   expCg);
+            assert(HelixMemoryControl_ShouldBypassMuzzyStage(pm, true) ==
+                   expCg);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. LAFF-Dual Highest-Address-First (HAF) Stage-1 & Stage-2 Decay,
+    //    Bitmap-Counter Parity, Explicit `SetMuzzyDecayMode(0)` Direct-CLEAN,
+    //    and Auto `< 24%` Pressure 1-Tick Bypass
+    // -------------------------------------------------------------------------
+    {
+        quiesceBgGcBegin();
+        size_t savedMinHeap = helixHeap.minHeapSize;
+        HelixPowerMode savedPower = helixHeap.powerMode;
+        helixHeap.powerMode = HELIX_POWER_MODE_PERFORMANCE;
+
+        // Ensure >= 64 committed regions so we have plenty of headroom above
+        // `warmFloor` (8) and `minSafeFree` (6) to observe bounded maxBatch=16
+        // partial decay in strict HAF order.
+        uint32_t curComm = HelixHeap_CommittedRegions(&helixHeap);
+        if (curComm < 64U && helixHeap.maxRegions >= 64U) {
+            assert(HelixHeap_TryGrow(&helixHeap, 64U - curComm));
+        }
+        curComm = HelixHeap_CommittedRegions(&helixHeap);
+        assert(curComm >= 48U);
+        helixHeap.minHeapSize = (size_t)8U * helixHeap.regionSize;
+        atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                              memory_order_seq_cst);
+
+        // Start from all-CLEAN baseline so only our 32 test regions are DIRTY.
+        HelixHeap_DecayFreeRegionsMode(&helixHeap, true);
+        mutex_lock(&helixHeap.regionLock);
+        HelixFreqSketch_Reset(&helixHeap.decayChurnSketch);
+        test98AssertFreeBitmapParityLocked(&helixHeap);
+        mutex_unlock(&helixHeap.regionLock);
+
+        // Force MUZZY enabled so host RAM never alters Stage-1 MUZZY ordering.
+        HelixMemoryControl_SetMuzzyDecayMode(&helixHeap, 1);
+
+        uint32_t ids[32];
+        for (uint32_t i = 0U; i < 32U; i++) {
+            HelixRegion *r =
+                HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_YOUNG, 0, false);
+            assert(r != NULL);
+            uintptr_t base = HelixRegion_Base(helixHeap.heapBase,
+                                              helixHeap.regionShift, r->id);
+            atomic_store_explicit(&r->dirtyLimit, base + 8192U,
+                                  memory_order_release);
+            ids[i] = r->id;
+        }
+        test98SortU32Ascending(ids, 32U);
+        for (uint32_t i = 0U; i < 32U; i++) {
+            HelixHeap_FreeRegion(&helixHeap, ids[i]);
+            assert(helixHeap.regions[ids[i]].decayState ==
+                   HELIX_REGION_DECAY_DIRTY);
+        }
+
+        // Advance non-aggressive ticks until the first Stage-1 expiry batch
+        // fires (bounded at maxBatch=16 out of 24 excess dirty regions).
+        uint32_t decayedStage1 = 0U;
+        for (int tick = 0; tick < 4 && decayedStage1 == 0U; tick++) {
+            HelixHeap_DecayFreeRegionsMode(&helixHeap, false);
+            for (uint32_t i = 0U; i < 32U; i++) {
+                if (helixHeap.regions[ids[i]].decayState !=
+                    HELIX_REGION_DECAY_DIRTY) {
+                    decayedStage1++;
+                }
+            }
+        }
+        assert(decayedStage1 == 16U);
+        uint32_t maxStillDirtyId = 0U;
+        uint32_t minDecayedId = UINT32_MAX;
+        for (uint32_t i = 0U; i < 32U; i++) {
+            uint32_t id = ids[i];
+            if (helixHeap.regions[id].decayState == HELIX_REGION_DECAY_DIRTY) {
+                if (id > maxStillDirtyId) {
+                    maxStillDirtyId = id;
+                }
+            } else {
+                if (id < minDecayedId) {
+                    minDecayedId = id;
+                }
+            }
+        }
+        // Strict HAF prefix-majorization: every still-DIRTY region has strictly
+        // smaller ID than every decayed region!
+        assert(maxStillDirtyId < minDecayedId);
+        mutex_lock(&helixHeap.regionLock);
+        test98AssertFreeBitmapParityLocked(&helixHeap);
+        mutex_unlock(&helixHeap.regionLock);
+
+        // Stage-2 HAF (`MUZZY -> CLEAN`): run 1 more tick so the remaining 8
+        // rescheduled excess DIRTY regions also become MUZZY (total >= 20
+        // MUZZY regions), set uniform `idleCycles = 3`, then run 1 tick and
+        // assert ONLY the 16 HIGHEST-ID MUZZY regions promote to CLEAN while
+        // the lower-ID MUZZY regions remain MUZZY!
+        HelixHeap_DecayFreeRegionsMode(&helixHeap, false);
+        uint32_t muzzyIds[32];
+        uint32_t muzzyCount = 0U;
+        mutex_lock(&helixHeap.regionLock);
+        for (uint32_t i = 0U; i < 32U; i++) {
+            HelixRegion *r = &helixHeap.regions[ids[i]];
+            if (r->decayState == HELIX_REGION_DECAY_MUZZY) {
+                r->idleCycles = 3U;
+                muzzyIds[muzzyCount++] = ids[i];
+            }
+        }
+        test98AssertFreeBitmapParityLocked(&helixHeap);
+        mutex_unlock(&helixHeap.regionLock);
+        if (muzzyCount > 16U) {
+            HelixHeap_DecayFreeRegionsMode(&helixHeap, false);
+            uint32_t promotedClean = 0U;
+            uint32_t maxStillMuzzy = 0U;
+            uint32_t minPromotedClean = UINT32_MAX;
+            for (uint32_t i = 0U; i < muzzyCount; i++) {
+                uint32_t id = muzzyIds[i];
+                if (helixHeap.regions[id].decayState ==
+                    HELIX_REGION_DECAY_CLEAN) {
+                    promotedClean++;
+                    if (id < minPromotedClean) {
+                        minPromotedClean = id;
+                    }
+                } else if (helixHeap.regions[id].decayState ==
+                           HELIX_REGION_DECAY_MUZZY) {
+                    if (id > maxStillMuzzy) {
+                        maxStillMuzzy = id;
+                    }
+                }
+            }
+            assert(promotedClean == 16U);
+            assert(maxStillMuzzy < minPromotedClean);
+            mutex_lock(&helixHeap.regionLock);
+            test98AssertFreeBitmapParityLocked(&helixHeap);
+            mutex_unlock(&helixHeap.regionLock);
+        }
+
+        // Explicit `SetMuzzyDecayMode(0)`: Stage-1 expiry transitions excess
+        // DIRTY regions directly to CLEAN (`dirtyLimit == base`,
+        // `freeMuzzyRegionCount == 0`, exact `freeCleanRegionCount` increment)
+        // on all OSes that support zeroing CLEAN promotion (native Linux,
+        // macOS, Windows).
+        HelixHeap_DecayFreeRegionsMode(&helixHeap, true);
+        bool osPromotesClean =
+            (atomic_load_explicit(&helixHeap.freeMuzzyRegionCount,
+                                  memory_order_acquire) == 0U);
+        if (osPromotesClean) {
+            HelixMemoryControl_SetMuzzyDecayMode(&helixHeap, 0);
+            mutex_lock(&helixHeap.regionLock);
+            HelixFreqSketch_Reset(&helixHeap.decayChurnSketch);
+            mutex_unlock(&helixHeap.regionLock);
+
+            uint32_t cleanIds[20];
+            for (uint32_t i = 0U; i < 20U; i++) {
+                HelixRegion *r = HelixHeap_AllocRegion(
+                    &helixHeap, HELIX_REGION_YOUNG, 0, false);
+                assert(r != NULL);
+                uintptr_t base = HelixRegion_Base(helixHeap.heapBase,
+                                                  helixHeap.regionShift, r->id);
+                atomic_store_explicit(&r->dirtyLimit, base + 8192U,
+                                      memory_order_release);
+                cleanIds[i] = r->id;
+            }
+            test98SortU32Ascending(cleanIds, 20U);
+            for (uint32_t i = 0U; i < 20U; i++) {
+                HelixHeap_FreeRegion(&helixHeap, cleanIds[i]);
+            }
+            uint32_t cleanBefore = atomic_load_explicit(
+                &helixHeap.freeCleanRegionCount, memory_order_acquire);
+            uint32_t directCleanCount = 0U;
+            for (int tick = 0; tick < 4 && directCleanCount == 0U; tick++) {
+                HelixHeap_DecayFreeRegionsMode(&helixHeap, false);
+                for (uint32_t i = 0U; i < 20U; i++) {
+                    if (helixHeap.regions[cleanIds[i]].decayState ==
+                        HELIX_REGION_DECAY_CLEAN) {
+                        directCleanCount++;
+                    }
+                }
+            }
+            assert(directCleanCount > 0U);
+            assert(atomic_load_explicit(&helixHeap.freeMuzzyRegionCount,
+                                        memory_order_acquire) == 0U);
+            assert(atomic_load_explicit(&helixHeap.freeCleanRegionCount,
+                                        memory_order_acquire) ==
+                   cleanBefore + directCleanCount);
+            for (uint32_t i = 0U; i < 20U; i++) {
+                HelixRegion *r = &helixHeap.regions[cleanIds[i]];
+                if (r->decayState == HELIX_REGION_DECAY_CLEAN) {
+                    uintptr_t base = HelixRegion_Base(
+                        helixHeap.heapBase, helixHeap.regionShift, cleanIds[i]);
+                    assert(atomic_load_explicit(&r->dirtyLimit,
+                                                memory_order_acquire) == base);
+                }
+            }
+            mutex_lock(&helixHeap.regionLock);
+            test98AssertFreeBitmapParityLocked(&helixHeap);
+            mutex_unlock(&helixHeap.regionLock);
+
+            // Auto-mode `< 24%` host-pressure 1-tick bypass: BOTH fresh excess
+            // DIRTY regions above warmFloor AND fresh `idleCycles == 0` MUZZY
+            // regions drop to CLEAN in a SINGLE non-aggressive tick while
+            // lowest warmFloor DIRTY regions stay hot.
+            HelixHeap_DecayFreeRegionsMode(&helixHeap, true);
+            HelixMemoryControl_SetMuzzyDecayMode(&helixHeap, 1);
+            uint32_t pIds[16];
+            for (uint32_t i = 0U; i < 16U; i++) {
+                HelixRegion *r = HelixHeap_AllocRegion(
+                    &helixHeap, HELIX_REGION_YOUNG, 0, false);
+                assert(r != NULL);
+                uintptr_t base = HelixRegion_Base(helixHeap.heapBase,
+                                                  helixHeap.regionShift, r->id);
+                atomic_store_explicit(&r->dirtyLimit, base + 8192U,
+                                      memory_order_release);
+                pIds[i] = r->id;
+            }
+            test98SortU32Ascending(pIds, 16U);
+            for (uint32_t i = 0U; i < 16U; i++) {
+                HelixHeap_FreeRegion(&helixHeap, pIds[i]);
+            }
+            // Let the top 8 excess regions enter MUZZY first
+            // (with idleCycles==0).
+            uint32_t muzzySeeded = 0U;
+            for (int tick = 0; tick < 4 && muzzySeeded == 0U; tick++) {
+                HelixHeap_DecayFreeRegionsMode(&helixHeap, false);
+                for (uint32_t i = 0U; i < 16U; i++) {
+                    if (helixHeap.regions[pIds[i]].decayState ==
+                        HELIX_REGION_DECAY_MUZZY) {
+                        muzzySeeded++;
+                    }
+                }
+            }
+            assert(muzzySeeded > 0U);
+            // Now dirty & free 2 more fresh regions (above warmFloor) so we
+            // have BOTH fresh DIRTY excess AND fresh MUZZY (`idleCycles == 0`).
+            uint32_t freshDirty[2];
+            for (int k = 0; k < 2; k++) {
+                HelixRegion *r = HelixHeap_AllocRegion(
+                    &helixHeap, HELIX_REGION_YOUNG, 0, false);
+                assert(r != NULL);
+                uintptr_t base = HelixRegion_Base(helixHeap.heapBase,
+                                                  helixHeap.regionShift, r->id);
+                atomic_store_explicit(&r->dirtyLimit, base + 8192U,
+                                      memory_order_release);
+                freshDirty[k] = r->id;
+            }
+            for (int k = 0; k < 2; k++) {
+                HelixHeap_FreeRegion(&helixHeap, freshDirty[k]);
+            }
+            // Switch back to auto (-1) and inject cached 18% free host RAM
+            // (< 24%).
+            HelixMemoryControl_SetMuzzyDecayMode(&helixHeap, -1);
+            atomic_store_explicit(&helixHeap.memCtrl.freeHostMemPermille, 180U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.memCtrl.lastHostMemProbeNs,
+                                  Time_current_nanos(), memory_order_release);
+            // Single non-aggressive tick must drain BOTH excess DIRTY and MUZZY
+            // directly to CLEAN while keeping the lowest warmFloor DIRTY
+            // regions!
+            HelixHeap_DecayFreeRegionsMode(&helixHeap, false);
+            assert(atomic_load_explicit(&helixHeap.freeMuzzyRegionCount,
+                                        memory_order_acquire) == 0U);
+            uint32_t keptWarmDirty = 0U;
+            for (uint32_t i = 0U; i < 8U; i++) {
+                if (helixHeap.regions[pIds[i]].decayState ==
+                    HELIX_REGION_DECAY_DIRTY) {
+                    keptWarmDirty++;
+                }
+            }
+            assert(keptWarmDirty == 8U);
+            mutex_lock(&helixHeap.regionLock);
+            test98AssertFreeBitmapParityLocked(&helixHeap);
+            mutex_unlock(&helixHeap.regionLock);
+        }
+        HelixMemoryControl_SetMuzzyDecayMode(&helixHeap, -1);
+
+        // Reset cached memory probe & restore settings.
+        atomic_store_explicit(&helixHeap.memCtrl.lastHostMemProbeNs, 0ULL,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.memCtrl.freeHostMemPermille, 1000U,
+                              memory_order_relaxed);
+        helixHeap.minHeapSize = savedMinHeap;
+        helixHeap.powerMode = savedPower;
+        atomic_store_explicit(&helixHeap.youngGcBlocked, true,
+                              memory_order_seq_cst);
+        quiesceBgGcEnd();
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. `committed == minKeep` Decay Liveness (Eco & Elastic minKeep) vs
+    //    Fixed-Cap Performance Zero-Decayable Preservation
+    // -------------------------------------------------------------------------
+    {
+        quiesceBgGcBegin();
+        size_t savedMinHeap = helixHeap.minHeapSize;
+        size_t savedMaxHeap = helixHeap.maxHeapSize;
+        HelixPowerMode savedPower = helixHeap.powerMode;
+
+        // Clean slate, then dirty `dirtyTarget` DISTINCT regions (allocated
+        // together before freeing so LAFF hot reuse does not alias them).
+        HelixHeap_DecayFreeRegionsMode(&helixHeap, true);
+        uint32_t comm = HelixHeap_CommittedRegions(&helixHeap);
+        size_t commBytes = (size_t)comm * helixHeap.regionSize;
+        uint32_t dirtyTarget = (comm / 2U) + 6U;
+        if (dirtyTarget < 24U) {
+            dirtyTarget = 24U;
+        }
+        assert(dirtyTarget + 4U < comm);
+        uint32_t *dIds =
+            (uint32_t *)malloc((size_t)dirtyTarget * sizeof(uint32_t));
+        assert(dIds != NULL);
+        for (uint32_t i = 0U; i < dirtyTarget; i++) {
+            HelixRegion *r =
+                HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_YOUNG, 0, false);
+            assert(r != NULL);
+            uintptr_t base = HelixRegion_Base(helixHeap.heapBase,
+                                              helixHeap.regionShift, r->id);
+            atomic_store_explicit(&r->dirtyLimit, base + 8192U,
+                                  memory_order_release);
+            dIds[i] = r->id;
+        }
+        for (uint32_t i = 0U; i < dirtyTarget; i++) {
+            HelixHeap_FreeRegion(&helixHeap, dIds[i]);
+        }
+        free(dIds);
+
+        // 4a. Fixed-cap PERFORMANCE (`min == max == committed`) must keep
+        //     `HasDecayableFreeRegions == false` (zero unnecessary oldBgThread
+        //     spawns on fixed-cap performance servers).
+        helixHeap.powerMode = HELIX_POWER_MODE_PERFORMANCE;
+        helixHeap.minHeapSize = commBytes;
+        helixHeap.maxHeapSize = commBytes;
+        assert(!HelixHeap_HasDecayableFreeRegions(&helixHeap));
+
+        // 4b. Fixed-cap ECO mode with `committed == minKeep`: warmFloor is
+        //     `usedR * 1.25 + 4` (~4 < dirtyTarget) ->
+        //     `HasDecayableFreeRegions` MUST be true!
+        helixHeap.powerMode = HELIX_POWER_MODE_ECO;
+        assert(HelixHeap_HasDecayableFreeRegions(&helixHeap));
+
+        // 4c. Elastic PERFORMANCE with `committed == minKeep` and
+        //     `minHeapSize < maxHeapSize`: warmFloor is `comm / 2` (<
+        //     dirtyTarget) -> `HasDecayableFreeRegions` MUST be true!
+        helixHeap.powerMode = HELIX_POWER_MODE_PERFORMANCE;
+        helixHeap.minHeapSize = commBytes;
+        helixHeap.maxHeapSize = savedMaxHeap > commBytes
+                                    ? savedMaxHeap
+                                    : (commBytes + 8U * helixHeap.regionSize);
+        assert(HelixHeap_HasDecayableFreeRegions(&helixHeap));
+
+        // 4d. Exercise the real post-Young-GC coordinator path in
+        //     `HelixWorkers.c` while `committed == minKeep` (elastic
+        //     PERFORMANCE `min == committed < max` where `warmFloor = comm/2
+        //     < dirtyTarget`) and verify `oldBgThread` transitions
+        //     `UNINIT -> RUNNING` without needing any Old GC!
+        uint64_t youngBefore =
+            atomic_load_explicit(&helixHeap.youngGcCount, memory_order_acquire);
+        uint64_t oldBefore =
+            atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire);
+        assert(atomic_load_explicit(&helixHeap.oldBgInitState,
+                                    memory_order_acquire) == HELIX_BG_UNINIT);
+        quiesceBgGcEnd();
+
+        // Allocate transient Young garbage and request async Young GC via
+        // `bgThread`.
+        for (int i = 0; i < 64; i++) {
+            ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+                byteArrayRtti, 4096, 1);
+            assert(arr != NULL);
+            ((uint8_t *)(arr + 1))[0] = (uint8_t)i;
+        }
+        HelixHeap_RequestAsyncGC(&helixHeap, true, false);
+        for (int spin = 0; spin < 200; spin++) {
+            if (atomic_load_explicit(&helixHeap.youngGcCount,
+                                     memory_order_acquire) > youngBefore) {
+                break;
+            }
+            scalanative_GC_set_mutator_thread_state(
+                GC_MutatorThreadState_Unmanaged);
+#ifdef _WIN32
+            Sleep(5);
+#else
+            struct timespec ts = {0, 5000000L};
+            nanosleep(&ts, NULL);
+#endif
+            scalanative_GC_set_mutator_thread_state(
+                GC_MutatorThreadState_Managed);
+        }
+        assert(atomic_load_explicit(&helixHeap.youngGcCount,
+                                    memory_order_acquire) > youngBefore);
+        assert(atomic_load_explicit(&helixHeap.oldGcCount,
+                                    memory_order_acquire) == oldBefore);
+        // Wait briefly for `bgThread`'s post-Young-GC block to start
+        // `oldBgThread` (now no longer blocked by `committedNow > minKeep`).
+        for (int spin = 0; spin < 100; spin++) {
+            if (atomic_load_explicit(&helixHeap.oldBgInitState,
+                                     memory_order_acquire) ==
+                HELIX_BG_RUNNING) {
+                break;
+            }
+            scalanative_GC_set_mutator_thread_state(
+                GC_MutatorThreadState_Unmanaged);
+#ifdef _WIN32
+            Sleep(5);
+#else
+            struct timespec ts = {0, 5000000L};
+            nanosleep(&ts, NULL);
+#endif
+            scalanative_GC_set_mutator_thread_state(
+                GC_MutatorThreadState_Managed);
+        }
+        assert(atomic_load_explicit(&helixHeap.oldBgInitState,
+                                    memory_order_acquire) == HELIX_BG_RUNNING);
+
+        // Shut down cleanly (joining the newly spawned `oldBgThread` and
+        // verifying 0-byte native footprint leak) before restoring the default
+        // 8M..32M test heap so startup-immutable config fields never race with
+        // `oldBgThread` under TSan.
+        resetCurrentMutatorForHeapReinit();
+        scalanative_GC_set_mutator_thread_state(
+            GC_MutatorThreadState_Unmanaged);
+        HelixHeap_Shutdown(&helixHeap);
+        assert(HelixFootprint_BucketCurrentBytes(
+                   HELIX_FOOTPRINT_RUNTIME_BUFFERS) == 0ULL);
+        HelixHeap_Init(&helixHeap, savedMinHeap, savedMaxHeap);
+        helixHeap.powerMode = savedPower;
+        HelixMemoryControl_SetMuzzyDecayMode(&helixHeap, -1);
+        scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+    }
+
+    printf("  [Test 98] PASS (LAFF-HAF Stage-1/2 decay + bitmap parity + "
+           "bidirectional MIMD stripe contraction + anti-sawtooth + cgroup/"
+           "host direct-CLEAN bypass + minKeep post-Young decay OK)\n");
+}

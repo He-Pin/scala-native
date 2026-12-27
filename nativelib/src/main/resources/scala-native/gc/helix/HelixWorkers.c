@@ -674,15 +674,11 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
                                          memory_order_acquire))) {
                 HelixCollector_CollectYoung(heap, false);
             }
-            uint32_t committedNow = HelixHeap_CommittedRegions(heap);
-            uint32_t minKeep =
-                (uint32_t)(heap->minHeapSize >> heap->regionShift);
             if (HelixHeap_HasDecayableFreeRegions(heap)) {
                 if (atomic_load_explicit(&heap->oldBgInitState,
                                          memory_order_acquire) ==
                         HELIX_BG_RUNNING ||
-                    (committedNow > minKeep &&
-                     HelixHeap_EnsureOldBgCoordinator(heap))) {
+                    HelixHeap_EnsureOldBgCoordinator(heap)) {
                     helix_mutex_lock(&heap->bgLock);
                     long long rawWakeNs = Time_current_nanos();
                     uint64_t wakeNowNs =
@@ -702,10 +698,12 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
                                                   1ULL, memory_order_relaxed);
                     }
                     helix_mutex_unlock(&heap->bgLock);
-                } else if (committedNow > minKeep) {
+                } else if (mutex_tryLock(&heap->gcCycleLock)) {
                     // Fallback when oldBgThread creation failed under OS
-                    // thread pressure so excess committed pages still decay.
+                    // thread pressure so excess committed pages still decay
+                    // without racing against Full GC / HeapDump.
                     HelixHeap_DecayFreeRegionsMode(heap, false);
+                    mutex_unlock(&heap->gcCycleLock);
                 }
             }
         }
@@ -783,14 +781,25 @@ helixOldBackgroundCoordinator(void *rawArg) {
         bool hasDecayable = HelixHeap_HasDecayableFreeRegions(heap);
         bool hasPretouch =
             HelixMemoryControl_HasPendingPretouch(&heap->memCtrl);
-        bool hasIdleWork = hasDecayable || hasPretouch;
+        bool hasContractiblePools =
+            HelixActivePool_HasContractibleStripes(&heap->activeYoungPool) ||
+            HelixActivePool_HasContractibleStripes(&heap->activeOldCopyPool) ||
+            HelixActivePool_HasContractibleStripes(
+                &heap->activeOldLeafCopyPool) ||
+            HelixActivePool_HasContractibleStripes(
+                &heap->activeSurvivorCopyPool) ||
+            HelixActivePool_HasContractibleStripes(&heap->activeRawPtrPool);
+        bool hasIdleWork = hasDecayable || hasPretouch || hasContractiblePools;
         uint64_t idleWaitNs = HELIX_IDLE_DECAY_INTERVAL_NS;
-        if (hasDecayable) {
+        if (hasDecayable || hasContractiblePools) {
             long long rawIdleNs = Time_current_nanos();
             uint64_t idleNowNs = (rawIdleNs > 0LL) ? (uint64_t)rawIdleNs : 0ULL;
-            uint64_t wheelDelayNs = HelixHeap_NextDecayDelayNs(heap, idleNowNs);
-            if (wheelDelayNs != UINT64_MAX) {
-                idleWaitNs = wheelDelayNs;
+            if (hasDecayable) {
+                uint64_t wheelDelayNs =
+                    HelixHeap_NextDecayDelayNs(heap, idleNowNs);
+                if (wheelDelayNs != UINT64_MAX) {
+                    idleWaitNs = wheelDelayNs;
+                }
             }
             if (heap->powerMode == HELIX_POWER_MODE_ECO &&
                 !HelixHeap_IsEcoInteractiveBoostActive(heap, idleNowNs) &&
@@ -980,11 +989,14 @@ helixOldBackgroundCoordinator(void *rawArg) {
                                   memory_order_release);
             HelixHeap_NotifyGcProgress(heap);
         } else if (doIdleDecay) {
-            HelixMemoryControl_OnIdleTick(heap);
-            if (HelixHeap_HasDecayableFreeRegions(heap)) {
-                HelixHeap_DecayFreeRegionsMode(heap, false);
+            if (mutex_tryLock(&heap->gcCycleLock)) {
+                HelixMemoryControl_OnIdleTick(heap);
+                if (HelixHeap_HasDecayableFreeRegions(heap)) {
+                    HelixHeap_DecayFreeRegionsMode(heap, false);
+                }
+                (void)HelixMemoryControl_PretouchStep(heap, 2U);
+                mutex_unlock(&heap->gcCycleLock);
             }
-            (void)HelixMemoryControl_PretouchStep(heap, 2U);
         }
     }
     return (ThreadRoutineReturnType)0;

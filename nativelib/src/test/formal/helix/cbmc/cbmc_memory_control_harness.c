@@ -220,6 +220,40 @@ int main(void) {
     assert(maxYoungR >= 8U);
     assert(maxYoungR <= (uint32_t)(((uint64_t)2ULL << 30) >> regShift));
 
+    // 7. Container / host anonymous-RSS pressure direct-CLEAN muzzy bypass
+    //    (symbolic over all freeHostPm in [0..1000], hasCgMem in {false, true},
+    //    and muzzyMode in {-1, 0, 1}).
+    int muzzyMode = nondet_int();
+#ifdef __CPROVER__
+    __CPROVER_assume(muzzyMode >= -1 && muzzyMode <= 1);
+#else
+    muzzyMode = -1;
+#endif
+    bool bypassAuto =
+        HelixMemoryControl_ShouldBypassMuzzyStage(freeHostPm, hasCgMem);
+    bool bypassPureAuto =
+        HelixMemoryControl_ShouldBypassMuzzyPure(-1, hasCgMem, freeHostPm);
+    bool bypassMode = HelixMemoryControl_ShouldBypassMuzzyPure(
+        muzzyMode, hasCgMem, freeHostPm);
+    assert(bypassAuto == bypassPureAuto);
+    if (hasCgMem && freeHostPm < HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE) {
+        assert(bypassAuto);
+    }
+    if (freeHostPm < HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE) {
+        assert(bypassAuto);
+    }
+    if ((!hasCgMem && freeHostPm >= HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE) ||
+        (hasCgMem && freeHostPm >= HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE)) {
+        assert(!bypassAuto);
+    }
+    if (muzzyMode == 0) {
+        assert(bypassMode);
+    } else if (muzzyMode > 0) {
+        assert(!bypassMode);
+    } else {
+        assert(bypassMode == bypassAuto);
+    }
+
 #ifdef HELIX_CBMC_BROKEN_MODEL
     // Negative self-test specifically targeting Good-Neighbor backoff
     // (excluding idle decay): falsely assert Good-Neighbor never reduces
