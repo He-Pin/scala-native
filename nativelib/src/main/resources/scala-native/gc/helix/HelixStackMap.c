@@ -139,6 +139,114 @@ typedef struct FuncInfo {
     uint64_t recordCount;
 } FuncInfo;
 
+// The most words of raw stack slots that one record can list.
+#define HELIX_SM_MAX_RAW_SLOT_WORDS 4096u
+
+static inline void helixReadLocation(const uint8_t *loc, uint8_t *type,
+                                     uint16_t *reg, int32_t *offset) {
+    *type = loc[0];
+    memcpy(reg, loc + 4, sizeof(*reg));
+    memcpy(offset, loc + 8, sizeof(*offset));
+}
+
+// The deopt operands come in threes, one for each run of words in a raw stack
+// slot: the slot (DIRECT: the location is its address), the offset of the first
+// word and the number of words. Returns that number, 0 if the slot is gone, or
+// SIZE_MAX if the operands say something else.
+static size_t helixRawSlotRun(const uint8_t *loc, uint32_t left, uint16_t *reg,
+                              int32_t *offset) {
+    uint8_t type = 0, firstType = 0, countType = 0;
+    uint16_t unusedReg = 0;
+    int32_t slotOff = 0, first = 0, count = 0;
+    if (left < 3u) {
+        return SIZE_MAX;
+    }
+    helixReadLocation(loc, &type, reg, &slotOff);
+    helixReadLocation(loc + 12, &firstType, &unusedReg, &first);
+    helixReadLocation(loc + 24, &countType, &unusedReg, &count);
+    if (type == HELIX_SM_LOC_CONSTANT || type == HELIX_SM_LOC_CONST_INDEX) {
+        return 0;
+    }
+    if (type != HELIX_SM_LOC_DIRECT || firstType != HELIX_SM_LOC_CONSTANT ||
+        countType != HELIX_SM_LOC_CONSTANT || first < 0 || count <= 0 ||
+        (uint32_t)count > HELIX_SM_MAX_RAW_SLOT_WORDS ||
+        slotOff > INT32_MAX - first ||
+        slotOff + first > INT32_MAX - count * (int32_t)sizeof(uint64_t)) {
+        return SIZE_MAX;
+    }
+    *offset = slotOff + first;
+    return (size_t)count;
+}
+
+// How many locations the deopt operands of the record at `off` take: one for
+// each word, or a single one if they can't be listed.
+static size_t helixCountRawSlotWords(const uint8_t *base, size_t size,
+                                     size_t off, uint16_t numLocs) {
+    uint8_t type = 0;
+    uint16_t reg = 0;
+    int32_t numDeopt = 0, offset = 0;
+    if (numLocs < 4u || (size_t)numLocs * 12u > size - off) {
+        return 0;
+    }
+    for (int i = 0; i < 3; i++) {
+        helixReadLocation(base + off + 12 * i, &type, &reg, &numDeopt);
+        if (type != HELIX_SM_LOC_CONSTANT) {
+            return 0;
+        }
+    }
+    if (numDeopt <= 0 || (uint32_t)numDeopt + 3u > numLocs) {
+        return 0;
+    }
+    size_t words = 0;
+    for (uint32_t d = 0; d < (uint32_t)numDeopt; d += 3u) {
+        const size_t run = helixRawSlotRun(
+            base + off + 12u * (3u + d), (uint32_t)numDeopt - d, &reg, &offset);
+        if (run == SIZE_MAX || words + run > HELIX_SM_MAX_RAW_SLOT_WORDS ||
+            words + run + numLocs > UINT16_MAX) {
+            return SIZE_MAX;
+        }
+        words += run;
+    }
+    return words;
+}
+
+// A word may hold a reference or anything else, so it is kept as a derived
+// pointer without a base: what it points into stays in place, and the word is
+// never written. If the words can't be listed, a location that no walk can
+// resolve has the frame scanned word by word.
+static uint16_t helixKeepRawSlotWords(const uint8_t *loc, uint32_t numDeopt,
+                                      size_t words, HelixStackMapLocation *out,
+                                      bool *hasFpIndirect) {
+    uint16_t kept = 0;
+    if (words == SIZE_MAX) {
+        memset(out, 0, sizeof(*out));
+        out->baseLocIndex = HELIX_SM_NO_BASE;
+        out->isDerived = 1;
+        return 1;
+    }
+    for (uint32_t d = 0; d < numDeopt; d += 3u) {
+        uint16_t reg = 0;
+        int32_t offset = 0;
+        const size_t run =
+            helixRawSlotRun(loc + 12u * d, numDeopt - d, &reg, &offset);
+        for (size_t w = 0; w < run; w++) {
+            HelixStackMapLocation *word = &out[kept++];
+            word->offset = offset + (int32_t)(w * sizeof(uint64_t));
+            word->dwarfRegNum = reg;
+            word->isDerived = 1;
+            word->baseLocIndex = HELIX_SM_NO_BASE;
+            word->locType = HELIX_SM_LOC_INDIRECT;
+        }
+#if defined(__x86_64__) || defined(_M_X64)
+        if (run > 0 && reg == 6u) {
+            *hasFpIndirect = true;
+        }
+#endif
+    }
+    (void)hasFpIndirect;
+    return kept;
+}
+
 static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
                                    size_t size, const uint8_t *textData,
                                    uintptr_t textVaddr, size_t textSize) {
@@ -321,9 +429,11 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
             uint16_t keptLocs = 0;
             (void)patchPointId;
 
-            if (locCount + numLocs > locCap) {
+            const size_t rawWords =
+                helixCountRawSlotWords(base, size, off, numLocs);
+            if (locCount + numLocs + rawWords > locCap) {
                 size_t newCap = locCap == 0 ? 64 : locCap * 2;
-                while (newCap < locCount + numLocs) {
+                while (newCap < locCount + numLocs + rawWords) {
                     newCap *= 2;
                 }
                 HelixStackMapLocation *grown = (HelixStackMapLocation *)realloc(
@@ -350,6 +460,7 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
             const uint8_t *locPtr = base + off;
             off += locBytes;
             uint16_t lastBaseKeptIdx = HELIX_SM_NO_BASE;
+            uint16_t rawSlotWords = 0;
             for (uint16_t l = 0; l < numLocs; l++, locPtr += 12u) {
                 uint8_t locType = locPtr[0];
                 uint16_t locSize = 0, dwarfReg = 0;
@@ -362,9 +473,16 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
                 }
                 if (l == 2 && headerAllConst) {
                     numDeopt = locOff;
-                    if (numDeopt >= 0 && (uint32_t)(3 + numDeopt) <= numLocs) {
+                    if (numDeopt >= 0 && (uint32_t)numDeopt + 3u <= numLocs) {
                         gcStartIdx = (uint32_t)(3 + numDeopt);
                     }
+                }
+                if (l == 3 && gcStartIdx > 3) {
+                    rawSlotWords =
+                        helixKeepRawSlotWords(locPtr, gcStartIdx - 3u, rawWords,
+                                              &locs[locCount], &hasFpIndirect);
+                    locCount += rawSlotWords;
+                    keptLocs = rawSlotWords;
                 }
                 // Retain pointer-sized INDIRECT (3) stack slots and REGISTER (1)
                 // root locations after the statepoint header and deopt operands.
@@ -384,7 +502,7 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
                         // Self-rooted pairs (base == derived) collapse to
                         // isDerived = 0.
                         bool dup = false;
-                        for (uint16_t k = 0; k < keptLocs; k++) {
+                        for (uint16_t k = rawSlotWords; k < keptLocs; k++) {
                             HelixStackMapLocation *prev = &locs[recLocStart + k];
                             if (prev->locType == locType &&
                                 prev->dwarfRegNum == dwarfReg &&

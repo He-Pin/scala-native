@@ -36,9 +36,11 @@ typedef enum HelixStackMapLocType {
 typedef struct HelixStackMapLocation {
     int32_t offset;
     uint16_t dwarfRegNum;
-    uint16_t baseLocIndex; // index in this record's kept locations, or HELIX_SM_NO_BASE
+    uint16_t baseLocIndex; // index in this record's kept locations; HELIX_SM_NO_BASE
+                           // for a base, and for a raw stack slot word
     uint8_t isDerived;
-    uint8_t locType; // HELIX_SM_LOC_INDIRECT (3) or HELIX_SM_LOC_REGISTER (1)
+    uint8_t locType; // HELIX_SM_LOC_INDIRECT (3) or HELIX_SM_LOC_REGISTER (1);
+                     // 0 if the frame has to be scanned word by word
 } HelixStackMapLocation;
 
 // Sentinel for empty slot in the read-only open-addressing hash table.

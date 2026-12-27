@@ -1964,6 +1964,14 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                                     bool hasUnresolvedLoc = false;
                                     for (uint32_t li = 0; li < nLocs; li++) {
                                         void **rSlot = NULL;
+                                        // A callee can write to a raw slot of
+                                        // this frame, so the next pause has to
+                                        // look at the frame again.
+                                        if (checkLoc[li].isDerived != 0 &&
+                                            checkLoc[li].baseLocIndex ==
+                                                HELIX_SM_NO_BASE) {
+                                            allSpRegCheck = false;
+                                        }
                                         if (checkLoc[li].locType ==
                                             HELIX_SM_LOC_INDIRECT) {
                                             uint16_t reg =

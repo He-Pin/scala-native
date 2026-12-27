@@ -143,6 +143,143 @@ NOINLINE void test_derived_pointer_pairing_and_zero_pin_relocation(void) {
     printf("  PASS (baseLocIndex preserved, self-rooted collapsed, delta relocation verified with 0 pins)\n");
 }
 
+typedef struct RawSlotLoc {
+    uint8_t type;
+    uint16_t reg;
+    int32_t offset;
+} RawSlotLoc;
+
+// A stack map with one record at 0x300030, which has the given deopt operands
+// and three gc-live roots, two of them in the same word.
+static size_t smBuildRawSlotMap(uint8_t *buf, const RawSlotLoc *deopt,
+                                uint16_t numDeopt, uint16_t spReg) {
+    size_t off = 0;
+    smWriteU8(buf, &off, 3);
+    smWriteU8(buf, &off, 0);
+    smWriteU16(buf, &off, 0);
+    smWriteU32(buf, &off, 1);
+    smWriteU32(buf, &off, 0);
+    smWriteU32(buf, &off, 1);
+    smWriteU64(buf, &off, 0x300000ULL);
+    smWriteU64(buf, &off, 96ULL);
+    smWriteU64(buf, &off, 1ULL);
+    smWriteU64(buf, &off, 3ULL);
+    smWriteU32(buf, &off, 0x30u);
+    smWriteU16(buf, &off, 0);
+    smWriteU16(buf, &off, (uint16_t)(3 + numDeopt + 4));
+    smWriteLoc(buf, &off, HELIX_SM_LOC_CONSTANT, 8, 0, 0);
+    smWriteLoc(buf, &off, HELIX_SM_LOC_CONSTANT, 8, 0, 0);
+    smWriteLoc(buf, &off, HELIX_SM_LOC_CONSTANT, 8, 0, numDeopt);
+    for (uint16_t i = 0; i < numDeopt; i++)
+        smWriteLoc(buf, &off, deopt[i].type, 8, deopt[i].reg, deopt[i].offset);
+    smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, sizeof(void *), spReg, 32);
+    smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, sizeof(void *), spReg, 32);
+    smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, sizeof(void *), spReg, 16);
+    smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, sizeof(void *), spReg, 16);
+    while ((off & 7u) != 0)
+        buf[off++] = 0;
+    smWriteU16(buf, &off, 0);
+    smWriteU16(buf, &off, 0);
+    return off;
+}
+
+// The deopt operands list the words of raw stack slots, which may hold a
+// reference: each becomes a derived location without a base, ahead of the
+// gc-live roots.
+NOINLINE void test_stackmap_raw_stack_slot_words(void) {
+    printf("[Regression] StackMap raw stack slot words in deopt operands...\n");
+    uint8_t buf[512];
+    const uint16_t spReg =
+#if defined(__aarch64__)
+        31;
+#else
+        7;
+#endif
+#define SLOT(off)                                                              \
+    { HELIX_SM_LOC_DIRECT, spReg, (off) }
+#define NUM(n)                                                                 \
+    { HELIX_SM_LOC_CONSTANT, 0, (n) }
+    // The words at sp+16 and sp+24, the one at sp+72 of the slot at sp+64, and
+    // a slot that LLVM has removed.
+    const RawSlotLoc words[] = {SLOT(16), NUM(0),   NUM(2), NUM(0), NUM(0),
+                                NUM(1),   SLOT(64), NUM(8), NUM(1)};
+    memset(buf, 0, sizeof(buf));
+    size_t size = smBuildRawSlotMap(buf, words, 9, spReg);
+
+    HelixStackMap sm;
+    assert(HelixStackMap_Parse(&sm, buf, size));
+    const HelixStackMapEntry *rec = HelixStackMap_FindRecord(&sm, 0x300030ULL);
+    assert(rec != NULL);
+    assert(rec->numLocations == 5);
+    const HelixStackMapLocation *locs = &sm.locations[rec->locOffset];
+    // The raw words stay raw, whatever the gc-live roots say.
+    const int32_t rawOffsets[] = {16, 24, 72};
+    for (int i = 0; i < 3; i++) {
+        assert(locs[i].offset == rawOffsets[i]);
+        assert(locs[i].dwarfRegNum == spReg);
+        assert(locs[i].locType == HELIX_SM_LOC_INDIRECT);
+        assert(locs[i].isDerived == 1);
+        assert(locs[i].baseLocIndex == HELIX_SM_NO_BASE);
+    }
+    assert(locs[3].offset == 32 && locs[3].isDerived == 0);
+    assert(locs[4].offset == 16 && locs[4].isDerived == 0);
+
+    void *fakeStack[12];
+    for (int i = 0; i < 12; i++)
+        fakeStack[i] = (void *)(0x200000ULL + 64u * i);
+    DerivedVisitCapture cap;
+    memset(&cap, 0, sizeof(cap));
+    size_t visited = HelixStackMap_VisitEntryRoots(
+        &sm, rec, 0, (uintptr_t)fakeStack, captureDerivedVisit, &cap);
+    assert(visited == 5 && cap.count == 5);
+    for (int i = 0; i < 3; i++) {
+        assert(cap.slots[i] == &fakeStack[rawOffsets[i] / 8]);
+        assert(cap.isDerived[i] == true && cap.baseSlots[i] == NULL);
+    }
+    assert(cap.slots[3] == &fakeStack[4] && cap.isDerived[3] == false);
+    HelixStackMap_Destroy(&sm);
+
+    // Operands that can't be listed leave a location that no walk resolves,
+    // which has the frame scanned word by word.
+    const RawSlotLoc unknown[][3] = {
+        {{HELIX_SM_LOC_INDIRECT, spReg, 56}, NUM(0), NUM(1)},
+        {SLOT(64), {HELIX_SM_LOC_INDIRECT, spReg, 72}, NUM(1)},
+        {SLOT(64), NUM(0), NUM(0)},
+        {SLOT(64), NUM(-8), NUM(1)},
+        {SLOT(64), NUM(0), NUM(1000000)},
+        {SLOT(64), NUM(INT32_MAX), NUM(1)},
+    };
+    for (size_t i = 0; i < sizeof(unknown) / sizeof(unknown[0]); i++) {
+        // Two of the three operands are not enough either.
+        for (uint16_t n = 3; n >= (i == 0 ? 2 : 3); n--) {
+            memset(buf, 0, sizeof(buf));
+            size = smBuildRawSlotMap(buf, unknown[i], n, spReg);
+            assert(HelixStackMap_Parse(&sm, buf, size));
+            rec = HelixStackMap_FindRecord(&sm, 0x300030ULL);
+            assert(rec != NULL && rec->numLocations == 3);
+            locs = &sm.locations[rec->locOffset];
+            assert(locs[0].locType != HELIX_SM_LOC_INDIRECT &&
+                   locs[0].locType != HELIX_SM_LOC_REGISTER);
+            assert(locs[1].offset == 32 && locs[2].offset == 16);
+            HelixStackMap_Destroy(&sm);
+        }
+    }
+
+    // As many words as a large buffer has.
+    const RawSlotLoc large[] = {SLOT(128), NUM(0), NUM(4096)};
+    memset(buf, 0, sizeof(buf));
+    size = smBuildRawSlotMap(buf, large, 3, spReg);
+    assert(HelixStackMap_Parse(&sm, buf, size));
+    rec = HelixStackMap_FindRecord(&sm, 0x300030ULL);
+    assert(rec != NULL && rec->numLocations == 4098);
+    locs = &sm.locations[rec->locOffset];
+    assert(locs[4095].offset == 128 + 8 * 4095 && locs[4096].offset == 32);
+    HelixStackMap_Destroy(&sm);
+#undef SLOT
+#undef NUM
+    printf("  PASS (slot words are derived locations without a base)\n");
+}
+
 NOINLINE void test_stackmap_register_loc_and_callee_saved_relocation(void) {
     printf("[Regression] StackMap HELIX_SM_LOC_REGISTER & calleeSavedSlot relocation...\n");
     uint8_t buf[512];

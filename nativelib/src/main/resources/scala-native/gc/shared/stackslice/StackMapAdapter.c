@@ -871,6 +871,21 @@ int StackMap_Parse(StackMapIndex *idx,
         }
       }
 
+      /* Deopt operands other than constants name raw stack slots that can hold
+       * a reference (HelixStackSlots.h). A reference map lists references
+       * only, so such a frame has to be scanned word by word. */
+      if (headerValid) {
+          uint32_t di;
+          for (di = 3U; di < gcStartIdx; di++) {
+              LlvmLoc dl;
+              decode_llvm_loc(locBase + (size_t)di * 12U, &dl);
+              if (!is_const_loc(&dl)) {
+                  forceUnknown = true;
+                  break;
+              }
+          }
+      }
+
       if (!headerValid) {
         if (opts->fallbackOnUnsupportedDerived) {
           forceUnknown = true;

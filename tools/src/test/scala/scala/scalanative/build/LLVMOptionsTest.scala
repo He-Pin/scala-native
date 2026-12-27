@@ -291,6 +291,7 @@ class LLVMOptionsTest {
     val sharedHeader = pluginDir.resolve("HelixLlvmCompat.h")
     val pinsHeader = pluginDir.resolve("HelixPins.h")
     val checkHeader = pluginDir.resolve("HelixRootCheck.h")
+    val slotsHeader = pluginDir.resolve("HelixStackSlots.h")
     val statepointSrc = pluginDir.resolve("HelixStatepointPlugin.cpp")
     val optimizerSrc = pluginDir.resolve("HelixOptimizer.cpp")
     val explicitPlugin = Files.createTempFile("sn-helix-sp-", ".so")
@@ -303,6 +304,7 @@ class LLVMOptionsTest {
       Files.write(sharedHeader, Array[Byte](7))
       Files.write(pinsHeader, Array[Byte](8))
       Files.write(checkHeader, Array[Byte](4))
+      Files.write(slotsHeader, Array[Byte](2))
       Files.write(statepointSrc, Array[Byte](1, 2, 3))
       Files.write(optimizerSrc, Array[Byte](4, 5))
       val c = helixLinux64()
@@ -324,6 +326,7 @@ class LLVMOptionsTest {
           sharedHeader,
           pinsHeader,
           checkHeader,
+          slotsHeader,
           statepointSrc
         ).map(_.toAbsolutePath.normalize().toString),
         baseKey.map(_._1)
@@ -352,6 +355,7 @@ class LLVMOptionsTest {
           sharedHeader,
           pinsHeader,
           checkHeader,
+          slotsHeader,
           statepointSrc,
           optimizerSrc
         )

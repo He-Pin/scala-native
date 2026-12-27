@@ -13,6 +13,7 @@
 #include "HelixLlvmCompat.h"
 #include "HelixPins.h"
 #include "HelixRootCheck.h"
+#include "HelixStackSlots.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -246,7 +247,7 @@ struct HelixStatepointStats {
   unsigned NonDomLiveFiltered = 0;
   unsigned NonDomBaseFallback = 0;
   unsigned AllocasPromoted = 0;
-  unsigned FunctionsClearedUnpromotableAlloca = 0;
+  uint64_t StackSlotWords = 0;
   unsigned RawArgPins = 0;
   unsigned RawArgPinsSkipped = 0;
   unsigned LiveRawPins = 0;
@@ -1708,7 +1709,8 @@ static bool isKnownOffHeapRawPtr(const Value *V, unsigned Depth = 0) {
 // compressed-reference lowering and statepoint rewriting. In unoptimized
 // (`-O0` / `debug`) builds LLVM does not run SROA / `mem2reg`, leaving local
 // mutable `var` references in `alloca ptr addrspace(1)` stack slots that would
-// otherwise be invisible to `isGCPtrType` SSA root collection.
+// otherwise be invisible to `isGCPtrType` SSA root collection. The slots that
+// stay in memory are found by `helix::RawStackSlots`.
 static unsigned promoteGCAllocas(Function &F, HelixStatepointStats &Stats) {
   if (F.isDeclaration() || !F.hasGC() || F.getGC() != "statepoint-example") {
     return 0;
@@ -1720,18 +1722,10 @@ static unsigned promoteGCAllocas(Function &F, HelixStatepointStats &Stats) {
 
   const DataLayout &DL = F.getParent()->getDataLayout();
   SmallVector<AllocaInst *, 16> CandidateAllocas;
-  bool CallsPushStackRoots = false;
   for (BasicBlock &BB : F) {
     for (Instruction &I : BB) {
-      if (auto *AI = dyn_cast<AllocaInst>(&I)) {
+      if (auto *AI = dyn_cast<AllocaInst>(&I))
         CandidateAllocas.push_back(AI);
-      } else if (auto *CB = dyn_cast<CallBase>(&I)) {
-        if (const Function *Callee = CB->getCalledFunction()) {
-          if (Callee->getName() == "scalanative_helix_push_stack_roots") {
-            CallsPushStackRoots = true;
-          }
-        }
-      }
     }
   }
   if (CandidateAllocas.empty())
@@ -1774,7 +1768,6 @@ static unsigned promoteGCAllocas(Function &F, HelixStatepointStats &Stats) {
   }
 
   SmallVector<AllocaInst *, 16> ToPromote;
-  bool HasUnpromotableGCAlloca = false;
   for (AllocaInst *AI : CandidateAllocas) {
     Type *AllocTy = AI->getAllocatedType();
     if (AllocTy->isPointerTy() && !AI->isArrayAllocation() &&
@@ -1784,9 +1777,6 @@ static unsigned promoteGCAllocas(Function &F, HelixStatepointStats &Stats) {
       }
       ToPromote.push_back(AI);
       continue;
-    }
-    if (isGCPtrType(AllocTy) && !AI->use_empty() && !CallsPushStackRoots) {
-      HasUnpromotableGCAlloca = true;
     }
   }
 
@@ -1811,10 +1801,6 @@ static unsigned promoteGCAllocas(Function &F, HelixStatepointStats &Stats) {
     }
   }
 
-  if (HasUnpromotableGCAlloca) {
-    F.clearGC();
-    Stats.FunctionsClearedUnpromotableAlloca++;
-  }
   return Promoted;
 }
 
@@ -1950,6 +1936,19 @@ static void runOnFunction(Function &F, Module &M,
   }
 
   Stats.FunctionsProcessed++;
+
+  // The words of raw stack slots that each safepoint has to report, found
+  // while the calls are still the original ones.
+  DenseMap<CallBase *, SmallVector<helix::RawStackSlots::Words, 4>> SlotWords;
+  if (helix::RawStackSlots Slots(F); !Slots.empty()) {
+    for (CallBase *CB : Safepoints) {
+      auto Words = Slots.wordsAt(*CB);
+      if (Words.empty()) continue;
+      for (const auto &W : Words)
+        Stats.StackSlotWords += W.Count;
+      SlotWords[CB] = std::move(Words);
+    }
+  }
 
   // 1. Gather all candidate GC pointer values in reachable blocks.
   SmallVector<Value *, 32> Candidates;
@@ -2631,7 +2630,16 @@ static void runOnFunction(Function &F, Module &M,
     SPArgs.push_back(ConstantInt::get(I32, 0)); // numTransitionArgs
     SPArgs.push_back(ConstantInt::get(I32, 0)); // numDeoptArgs
 
-    SmallVector<OperandBundleDef, 1> Bundles;
+    SmallVector<OperandBundleDef, 2> Bundles;
+    if (auto It = SlotWords.find(CB); It != SlotWords.end()) {
+      SmallVector<Value *, 8> Words;
+      for (const helix::RawStackSlots::Words &W : It->second) {
+        Words.push_back(W.Slot);
+        Words.push_back(ConstantInt::get(I64, W.Offset));
+        Words.push_back(ConstantInt::get(I64, W.Count));
+      }
+      Bundles.emplace_back("deopt", Words);
+    }
     if (!Info.AllLive.empty()) {
       SmallVector<Value *, 8> LiveMapped;
       LiveMapped.reserve(Info.AllLive.size());
@@ -3589,8 +3597,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " non_dom_live=" << Stats.NonDomLiveFiltered
              << " non_dom_base=" << Stats.NonDomBaseFallback
              << " allocas_promoted=" << Stats.AllocasPromoted
-             << " unpromotable_gc_alloca_cleared="
-             << Stats.FunctionsClearedUnpromotableAlloca
+             << " stack_slot_words=" << Stats.StackSlotWords
              << " raw_arg_pins=" << Stats.RawArgPins
              << " raw_arg_pins_skipped=" << Stats.RawArgPinsSkipped
              << " live_raw_pins=" << Stats.LiveRawPins
@@ -3618,11 +3625,9 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " loop_raw_addresses=" << gLoopRawAddresses.load() << "\n";
     }
     return (Stats.StatepointsEmitted > 0 || Stats.AllocasPromoted > 0 ||
-            Stats.FunctionsClearedUnpromotableAlloca > 0 ||
             Stats.LateHelpersInlined > 0 || Stats.PollsInlined > 0 ||
-            Stats.AllocsInlined > 0 ||
-            Stats.LateDecodesRepaired > 0 || Stats.LateEncodesRepaired > 0 ||
-            Folded.any())
+            Stats.AllocsInlined > 0 || Stats.LateDecodesRepaired > 0 ||
+            Stats.LateEncodesRepaired > 0 || Folded.any())
                ? PreservedAnalyses::none()
                : PreservedAnalyses::all();
   }

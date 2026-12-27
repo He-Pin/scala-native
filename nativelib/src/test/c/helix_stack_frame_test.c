@@ -2542,12 +2542,69 @@ static void test_stackmap_lookup_cache_and_aba(void) {
     printf("[PASS] test_stackmap_lookup_cache_and_aba\n");
 }
 
+/* The deopt operands name raw stack slots that can hold a reference. The frame
+ * has to be scanned word by word, whatever its reference map lists. */
+static void test_raw_stack_slots_fall_back(void) {
+    for (int withSlot = 0; withSlot <= 1; withSlot++) {
+        Buf sm;
+        memset(&sm, 0, sizeof(sm));
+        bufU8(&sm, 3); /* version 3 */
+        bufU8(&sm, 0);
+        bufU16(&sm, 0);
+        bufU32(&sm, 1); /* numFunctions */
+        bufU32(&sm, 0); /* numConstants */
+        bufU32(&sm, 1); /* numRecords */
+        bufU64(&sm, 0x1000);
+        bufU64(&sm, 64);
+        bufU64(&sm, 1); /* recordCount */
+        bufU64(&sm, 1); /* patchpoint ID */
+        bufU32(&sm, 0x10);
+        bufU16(&sm, 0);
+        bufU16(&sm, 3 + 3 + 2);
+        bufWriteLoc(&sm, 4, 0, 0);
+        bufWriteLoc(&sm, 4, 0, 0);
+        bufWriteLoc(&sm, 4, 0, 3); /* numDeopt */
+        const uint16_t spReg = hostSpDwarfReg();
+        if (withSlot) {
+            bufWriteLoc(&sm, 2, spReg, 32); /* Direct: the slot at sp+32 */
+        } else {
+            bufWriteLoc(&sm, 4, 0, 0);
+        }
+        bufWriteLoc(&sm, 4, 0, 0);
+        bufWriteLoc(&sm, 4, 0, 1);
+        bufWriteLoc(&sm, 3, spReg, 16);
+        bufWriteLoc(&sm, 3, spReg, 16);
+        bufAlign8(&sm);
+        bufU16(&sm, 0); /* numLiveOuts */
+        bufAlign8(&sm);
+
+        HelixStackFrameState st;
+        assert(HelixStackFrame_InitFromBuffers(&st, sm.data, sm.len, NULL, 0, 0,
+                                               0, CFI_ARCH_HOST));
+        free(sm.data);
+        uint8_t stack[128] __attribute__((aligned(16)));
+        memset(stack, 0, sizeof(stack));
+        TestWalkCtx wctx;
+        memset(&wctx, 0, sizeof(wctx));
+        HelixSfWalkResult res;
+        (void)HelixStackFrame_WalkCarrierStackSTW(
+            &st, 0x1010ULL, (uintptr_t)stack,
+            (uintptr_t)(stack + sizeof(stack)), testSlotFn, testFallbackFn,
+            &wctx, &res);
+        assert(res.fellBack == (withSlot == 1));
+        assert(wctx.directCount == (withSlot ? 0U : 1U));
+        HelixStackFrame_Destroy(&st);
+    }
+    printf("[PASS] test_raw_stack_slots_fall_back\n");
+}
+
 int main(void) {
     test_fail_closed_missing_inputs();
     test_missing_eh_frame_falls_back();
     test_c_transition_bridge_e2e();
     test_narrow_slot_rejected_fail_closed();
     test_load_self_fail_closed_smoke();
+    test_raw_stack_slots_fall_back();
     test_stage2_oneshot_dirty_clean_o1_skip();
     test_stage2_cross_phase_dirty_isolation();
     test_stage2_multinode_chain_dirty();

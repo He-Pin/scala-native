@@ -234,6 +234,8 @@ static const HelixTestEntry kHelixTests[] = {
 #if UINTPTR_MAX == UINT64_MAX // stack map slots are 8 bytes
     {"statepoint", "test_derived_pointer_pairing_and_zero_pin_relocation",
      test_derived_pointer_pairing_and_zero_pin_relocation},
+    {"statepoint", "test_stackmap_raw_stack_slot_words",
+     test_stackmap_raw_stack_slot_words},
     {"statepoint", "test_stackmap_register_loc_and_callee_saved_relocation",
      test_stackmap_register_loc_and_callee_saved_relocation},
     {"statepoint", "test_stackmap_fp_indirect_relocation_and_fallback",

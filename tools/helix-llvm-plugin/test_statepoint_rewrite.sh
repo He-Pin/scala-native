@@ -497,10 +497,9 @@ done
 body_of var_across | grep -q ' = phi ptr addrspace(1)' ||
   fail "ref_slots: var_across does not merge the values of the slot"
 BODY=$(body_of var_escapes)
-case "$BODY" in
-*gc.statepoint* | *'gc "statepoint-example"'*)
-  fail "ref_slots: var_escapes has a slot the stack map cannot describe" ;;
-esac
+printf '%s\n' "$BODY" |
+  grep -q 'gc\.statepoint.*"deopt"(ptr %var, i64 0, i64 1)' ||
+  fail "ref_slots: var_escapes does not list its slot"
 echo "PASS: ref_slots"
 
 echo "ALL PASS"
