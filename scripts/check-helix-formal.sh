@@ -159,6 +159,9 @@ DELTA_LEAN_SPEC="$FORMAL_DIR/HelixDeltaDemotion.lean"
 SEPLW_TLA_SPEC="$FORMAL_DIR/HelixSeparateLockWord.tla"
 SEPLW_TLA_CFG="$FORMAL_DIR/HelixSeparateLockWord.cfg"
 BARRIER_LEAN_SPEC="$FORMAL_DIR/HelixBarrierSoundness.lean"
+SRQ_LEAN_SPEC="$FORMAL_DIR/HelixSuperRegionQuads.lean"
+SRQ_TLA_SPEC="$FORMAL_DIR/HelixSuperRegionQuads.tla"
+SRQ_TLA_CFG="$FORMAL_DIR/HelixSuperRegionQuads.cfg"
 WS_PY_GATE="$ROOT/scripts/check-helix-workspan.py"
 PACING_PY_GATE="$ROOT/scripts/check-helix-pacing.py"
 ROOFLINE_PY_GATE="$ROOT/scripts/check-helix-roofline.py"
@@ -595,6 +598,29 @@ run_lean_2d_barriers() {
     "HelixBarrierSoundness.broken_open_phi_merge_violates_tospace_counterexample"
 }
 
+run_lean_2e_srq() {
+  verify_lean_spec \
+    "=== [2e/5] Lean 4 Unbounded 4x Super-Region Quad Contiguity & SWAR Proof (HelixSuperRegionQuads.lean) ===" \
+    "0" \
+    "$SRQ_LEAN_SPEC" \
+    "Lean 4 4x Super-Region Quad Contiguity & SWAR proof PASSED (zero sorry, constructive Core/Std axioms only)." \
+    "HelixSuperRegionQuads.swar_nibble_partition_exhaustive" \
+    "HelixSuperRegionQuads.swar_u64_max_anchors_no_overflow" \
+    "HelixSuperRegionQuads.swar_u64_three_way_partition" \
+    "HelixSuperRegionQuads.single_alloc_preserves_full_quads_when_partial_exists" \
+    "HelixSuperRegionQuads.broken_naive_laff_shatters_quad_despite_12_partial_free_counterexample" \
+    "HelixSuperRegionQuads.longLived_alloc_preserves_untainted_quads" \
+    "HelixSuperRegionQuads.broken_unsegregated_old_taints_pure_young_quad_counterexample" \
+    "HelixSuperRegionQuads.single_alloc_complete_no_false_oom" \
+    "HelixSuperRegionQuads.partial_alloc_preserves_clean_tail_quads" \
+    "HelixSuperRegionQuads.broken_unpadded_tail_clobbers_shrink_tail_counterexample" \
+    "HelixSuperRegionQuads.aligned_reclaim_prefix_never_splits_super_quad" \
+    "HelixSuperRegionQuads.broken_unaligned_reclaim_prefix_splits_super_quad_counterexample" \
+    "HelixSuperRegionQuads.dekker_skip_trap_arm_preserves_stw_exclusion" \
+    "HelixSuperRegionQuads.trySuper_conc_gc_stalls_always_wait_for_span4" \
+    "HelixSuperRegionQuads.trySuper_humongous_fallback_strictly_precedes_full_stw"
+}
+
 if [[ "$MODE" == "lean-only" ]]; then
   if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
     run_lean_1_safety
@@ -602,8 +628,9 @@ if [[ "$MODE" == "lean-only" ]]; then
     run_lean_2b_pin
     run_lean_2c_delta
     run_lean_2d_barriers
+    run_lean_2e_srq
   else
-    LEAN_FUNCS=(run_lean_1_safety run_lean_2_workspan run_lean_2b_pin run_lean_2c_delta run_lean_2d_barriers)
+    LEAN_FUNCS=(run_lean_1_safety run_lean_2_workspan run_lean_2b_pin run_lean_2c_delta run_lean_2d_barriers run_lean_2e_srq)
     ACTIVE_SLOTS=()
     NEXT_LI=0
     FINISHED_LI=0
@@ -1116,6 +1143,28 @@ run_stage_5i_seplw_sim() {
     "$SEPLW_TLA_SPEC"
 }
 
+run_stage_5j_srq_check() {
+  echo "=== [5j/5] Apalache Symbolic 4x Super-Region Quad Contiguity Check (length=$APALACHE_LENGTH) ==="
+  run_apalache_typecheck --out-dir="$FORMAL_RUN_DIR/srq-typecheck" "$SRQ_TLA_SPEC"
+  run_apalache_model_check check 1 "$APALACHE_LENGTH" \
+    --out-dir="$FORMAL_RUN_DIR/srq-check" \
+    --config="$SRQ_TLA_CFG" \
+    --smt-encoding=arrays \
+    --length="$APALACHE_LENGTH" \
+    "$SRQ_TLA_SPEC"
+}
+
+run_stage_5k_srq_sim() {
+  echo "=== [5k/5] Apalache Randomized 4x Super-Region Quad Simulation (length=20, max-run=30) ==="
+  run_apalache_model_check simulate 30 20 \
+    --out-dir="$FORMAL_RUN_DIR/srq-simulate" \
+    --config="$SRQ_TLA_CFG" \
+    --smt-encoding=arrays \
+    --length=20 \
+    --max-run=30 \
+    "$SRQ_TLA_SPEC"
+}
+
 # Sequential execution fallback (`--serial` / `FORMAL_SERIAL=1` / `FORMAL_JOBS=1`)
 if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
   run_lean_1_safety
@@ -1123,6 +1172,7 @@ if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
   run_lean_2b_pin
   run_lean_2c_delta
   run_lean_2d_barriers
+  run_lean_2e_srq
   run_stage_3_workspan
   run_stage_4_pacing
   run_stage_4b_roofline
@@ -1144,6 +1194,8 @@ if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
   run_stage_5g_delta_sim_shard 1 1 30
   run_stage_5h_seplw_check
   run_stage_5i_seplw_sim
+  run_stage_5j_srq_check
+  run_stage_5k_srq_sim
 else
   # Register DAG tasks in canonical display order [1/5 .. 5g/5], then execute
   # in priority order under a weighted CPU budget + bounded concurrent JVM cap.
@@ -1187,6 +1239,7 @@ else
   register_dag_task "2b_lean_pin"        32 1 0 run_lean_2b_pin
   register_dag_task "2c_lean_delta"      33 1 0 run_lean_2c_delta
   register_dag_task "2d_lean_barriers"   33 1 0 run_lean_2d_barriers
+  register_dag_task "2e_lean_srq"        33 1 0 run_lean_2e_srq
   register_dag_task "3_workspan_z3"      26 1 0 run_stage_3_workspan
   register_dag_task "4_pacing_des"       28 "$PACING_WEIGHT" 0 run_stage_4_pacing
   register_dag_task "4b_roofline"        27 1 0 run_stage_4b_roofline
@@ -1230,6 +1283,8 @@ else
   done
   register_dag_task "5h_tla_seplw_chk"    23 1 1 run_stage_5h_seplw_check
   register_dag_task "5i_tla_seplw_sim"    46 1 1 run_stage_5i_seplw_sim
+  register_dag_task "5j_tla_srq_chk"      24 1 1 run_stage_5j_srq_check
+  register_dag_task "5k_tla_srq_sim"      47 1 1 run_stage_5k_srq_sim
 
   if [[ "$DAG_COUNT" -le 0 ]]; then
     echo "ERROR: zero formal DAG tasks registered!" >&2

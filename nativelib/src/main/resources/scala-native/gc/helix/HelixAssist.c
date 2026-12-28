@@ -346,14 +346,12 @@ static bool assistOldEvacSlice(HelixHeap *heap) {
         size_t cur =
             atomic_load_explicit(&heap->oldPhase4Cursor, memory_order_relaxed);
         for (int tries = 0; tries < 4 && cur < totalChunks; tries++) {
-            if (heap->regionSize >= ((size_t)1U << 20)) {
-                uint32_t peekR = group->regionIds[cur / chunksPerRegion];
-                if (peekR < HelixHeap_CommittedRegions(heap)) {
-                    HelixRegion *pr = &heap->regions[peekR];
-                    if (HelixRegion_HasFlag(pr, HELIX_REGION_FLAG_SUPER_HEAD) ||
-                        HelixRegion_HasFlag(pr, HELIX_REGION_FLAG_SUPER_CONT)) {
-                        break;
-                    }
+            uint32_t peekR = group->regionIds[cur / chunksPerRegion];
+            if (peekR < HelixHeap_CommittedRegions(heap)) {
+                HelixRegion *pr = &heap->regions[peekR];
+                if (HelixRegion_HasFlag(pr, HELIX_REGION_FLAG_SUPER_HEAD) ||
+                    HelixRegion_HasFlag(pr, HELIX_REGION_FLAG_SUPER_CONT)) {
+                    break;
                 }
             }
             if (atomic_compare_exchange_weak_explicit(

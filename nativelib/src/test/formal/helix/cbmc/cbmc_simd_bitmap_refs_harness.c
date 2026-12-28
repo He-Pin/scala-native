@@ -555,9 +555,106 @@ int main(void) {
         }
     }
 
+    // =========================================================================
+    // 11. Production `HelixSwar` 4x Super-Region Quad Classifiers & Prefix
+    // Align
+    // =========================================================================
+    {
+        uint64_t symTier = nondet_uint64();
+        uint64_t symFree = nondet_uint64();
+        uint64_t symYoung = nondet_uint64();
+        uint32_t symComm = nondet_uint32();
+#ifdef __CPROVER__
+        __CPROVER_assume(symComm <= 128U);
+        // Physical subset invariant: tierBits <= freeComb, and freeComb & young
+        // == 0.
+        __CPROVER_assume((symTier & ~symFree) == 0ULL);
+        __CPROVER_assume((symFree & symYoung) == 0ULL);
+#else
+        symComm = 58U;
+        symFree = 0x03FF00F0F00F00FFULL;
+        symTier = symFree;
+        symYoung = 0x00000F0000F00000ULL;
+#endif
+        uint64_t vMask0 = HelixSwar_ValidWordMask64(symComm, 0U);
+        uint64_t yp = 0ULL;
+        uint64_t op = 0ULL;
+        uint64_t pf = 0ULL;
+        HelixSwar_PartitionQuadClasses64(symTier, symFree, symYoung, vMask0,
+                                         &yp, &op, &pf);
+
+        // 10a. Exact 3-way partition identity across all 2^64 bitvectors:
+        assert((yp & op) == 0ULL);
+        assert((yp & pf) == 0ULL);
+        assert((op & pf) == 0ULL);
+        assert((yp | op | pf) == (symTier & vMask0));
+
+        // 10b. Bit-exact per-nibble semantics across a symbolic nibble `q <
+        // 16`:
+        uint32_t symQ = nondet_uint32() & 15U;
+        uint32_t qShift = symQ << 2;
+        uint64_t qNibMask = 0xFULL << qShift;
+        uint64_t fValid = symFree & vMask0;
+        uint64_t combPadded = fValid | ~vMask0;
+        bool expFullQuad = ((combPadded & qNibMask) == qNibMask);
+        uint64_t nonYoungOcc = (~fValid & ~symYoung) & vMask0;
+        bool expOldTainted = ((nonYoungOcc & qNibMask) != 0ULL);
+
+        uint64_t fullNib = HelixSwar_FullQuadsMask64(combPadded) & qNibMask;
+        uint64_t oldNib = HelixSwar_TaintedQuadsMask64(nonYoungOcc) & qNibMask;
+        assert(fullNib == (expFullQuad ? qNibMask : 0ULL));
+        assert(oldNib == (expOldTainted ? qNibMask : 0ULL));
+        if (expFullQuad) {
+            assert(((yp | op) & qNibMask) == 0ULL);
+            assert((pf & qNibMask) == ((symTier & vMask0) & qNibMask));
+        } else if (expOldTainted) {
+            assert(((yp | pf) & qNibMask) == 0ULL);
+            assert((op & qNibMask) == ((symTier & vMask0) & qNibMask));
+        } else {
+            assert(((op | pf) & qNibMask) == 0ULL);
+            assert((yp & qNibMask) == ((symTier & vMask0) & qNibMask));
+        }
+
+        // 10c. Non-multiple-of-4 clean tail invariance (`TryShrinkTail` LAFF):
+        // If `symComm <= 64` and every committed slot in the boundary quad
+        // `[symComm & ~3U .. symComm - 1]` is FREE, that tail quad MUST be
+        // classified as `paddedFull` (never `yp` or `op`).
+        if (symComm > 0U && symComm <= 64U) {
+            uint32_t tailQBase = (symComm - 1U) & ~3U;
+            uint64_t tailValid = vMask0 & (0xFULL << tailQBase);
+            if ((fValid & tailValid) == tailValid) {
+                assert(((yp | op) & tailValid) == 0ULL);
+                assert((pf & tailValid) == ((symTier & vMask0) & tailValid));
+            }
+        }
+
+        // 10d. Atomic 4-quad deferred reclamation prefix alignment:
+        uint32_t ids[6] = {
+            nondet_uint32() & 1023U, nondet_uint32() & 1023U,
+            nondet_uint32() & 1023U, nondet_uint32() & 1023U,
+            nondet_uint32() & 1023U, nondet_uint32() & 1023U,
+        };
+        uint32_t symCount = nondet_uint32();
+        uint32_t symWant = nondet_uint32();
+#ifdef __CPROVER__
+        __CPROVER_assume(symCount <= 6U);
+        __CPROVER_assume(symWant <= 8U);
+#else
+        symCount = 6U;
+        symWant = 3U;
+#endif
+        uint32_t aligned =
+            HelixSwar_AlignReclaimPrefixToQuad(ids, symCount, symWant);
+        uint32_t minExpected = (symWant < symCount) ? symWant : symCount;
+        assert(aligned >= minExpected && aligned <= symCount);
+        if (aligned > 0U && aligned < symCount) {
+            assert((ids[aligned] >> 2) != (ids[aligned - 1U] >> 2));
+        }
+    }
+
 #ifdef HELIX_CBMC_BROKEN_MODEL
     // Gate A (placed AFTER ALL `__CPROVER_assume` chains across Sections
-    // 1..6, 9 & 10): proves BOTH
+    // 1..6, 9, 10 & 11): proves BOTH
     // (a) the entire proof path is reachable / non-vacuous, AND
     // (b) a buggy unbiased signed comparison disagrees with production
     //     `HelixSimd_InHeapMask16Compressed`.

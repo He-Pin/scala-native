@@ -273,6 +273,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_rtti_inline_ref_bitmap},
     {"verify_policy", "test_starved_nursery_old_escalation_and_oom_bounds",
      test_starved_nursery_old_escalation_and_oom_bounds},
+    {"verify_policy", "test_super_region_quad_swar_and_reclaim_contiguity",
+     test_super_region_quad_swar_and_reclaim_contiguity},
 };
 
 static bool g_bootNocacheEnabled = false;

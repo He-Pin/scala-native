@@ -6678,3 +6678,394 @@ NOINLINE void test_starved_nursery_old_escalation_and_oom_bounds(void) {
            (unsigned long long)oldBefore, (unsigned long long)oldAfter,
            (unsigned long long)fullBefore, (unsigned long long)fullAfter);
 }
+
+// =============================================================================
+// Test 106: 4x Medium Super-Region SWAR Quad Segregation, Pre-Old HotMag Flush,
+// 256 KiB Reclaim-Steal Intact-Quad Guard & Tight-Heap Zero-Full-GC Evacuation
+// =============================================================================
+static _Atomic(uintptr_t) test106HolderRoot;
+
+NOINLINE static void test106RunTightSuperRegionChurn(void) {
+    const int slotsCap = 32;
+    ArrayHeader *holder = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, slotsCap, sizeof(HelixRef_t));
+    assert(holder != NULL);
+    atomic_store_explicit(&test106HolderRoot, (uintptr_t)holder,
+                          memory_order_release);
+
+    // 256 KiB base regions -> 0.58R (~148 KiB) leaf byte[] and 1.25R (~320 KiB)
+    // pointer-bearing Object[] pack into 4x (1 MiB) Medium Super-Regions.
+    const size_t regSz = helixHeap.regionSize;
+    const size_t leafPayload = (regSz * 58U) / 100U;
+    const size_t refArrBytes = (regSz * 125U) / 100U;
+    const size_t refLen = refArrBytes / sizeof(HelixRef_t);
+
+    for (int round = 0; round < 3; round++) {
+        // Interleave bimodal 4x Super-Region allocations with single-region
+        // Young TestNode churn so partial quads and full quads coexist under
+        // evacuation pressure.
+        for (int s = 0; s < 12; s++) {
+            ArrayHeader *curH = (ArrayHeader *)atomic_load_explicit(
+                &test106HolderRoot, memory_order_acquire);
+            HelixAtomicRef_t *hSlots = (HelixAtomicRef_t *)(curH + 1);
+            if ((s & 1) == 0) {
+                ArrayHeader *ba = (ArrayHeader *)scalanative_GC_alloc_array(
+                    byteArrayRtti, (int32_t)leafPayload, 1);
+                assert(ba != NULL);
+                uint8_t *bytes = (uint8_t *)(ba + 1);
+                bytes[0] = (uint8_t)(0x30U + round * 16 + s);
+                bytes[leafPayload - 1U] = (uint8_t)(0xC0U + round * 16 + s);
+                curH = (ArrayHeader *)atomic_load_explicit(
+                    &test106HolderRoot, memory_order_acquire);
+                hSlots = (HelixAtomicRef_t *)(curH + 1);
+                helixStoreRef(&hSlots[s], ba);
+            } else {
+                ArrayHeader *oa = (ArrayHeader *)scalanative_GC_alloc_array(
+                    objArrayRtti, (int32_t)refLen, sizeof(HelixRef_t));
+                assert(oa != NULL);
+                TestNode *c0 =
+                    allocNode(990000ULL + (uint64_t)(round * 100 + s));
+                TestNode *c1 =
+                    allocNode(995000ULL + (uint64_t)(round * 100 + s));
+                HelixAtomicRef_t *oSlots = (HelixAtomicRef_t *)(oa + 1);
+                helixStoreRef(&oSlots[0], c0);
+                helixStoreRef(&oSlots[refLen - 1U], c1);
+                curH = (ArrayHeader *)atomic_load_explicit(
+                    &test106HolderRoot, memory_order_acquire);
+                hSlots = (HelixAtomicRef_t *)(curH + 1);
+                helixStoreRef(&hSlots[s], oa);
+            }
+            for (int e = 0; e < 48; e++) {
+                TestNode *ephem = allocNode(
+                    999000ULL + (uint64_t)(round * 1000 + s * 64 + e));
+                assert(ephem != NULL);
+            }
+        }
+
+        // Drop 2/3 of the bimodal Super-Region objects so every opened 4x
+        // Super-Region becomes < 50% live and qualifies for multi-group Old
+        // Phase-4 evacuation without falling back to Full STW.
+        ArrayHeader *curH = (ArrayHeader *)atomic_load_explicit(
+            &test106HolderRoot, memory_order_acquire);
+        HelixAtomicRef_t *hSlots = (HelixAtomicRef_t *)(curH + 1);
+        for (int s = 0; s < 12; s++) {
+            if ((s % 3) != 0) {
+                helixStoreRef(&hSlots[s], NULL);
+            }
+        }
+
+        scrubStackFrame();
+        HelixCollector_CollectYoung(&helixHeap, true);
+        HelixCollector_CollectOld(&helixHeap, true);
+
+        curH = (ArrayHeader *)atomic_load_explicit(&test106HolderRoot,
+                                                   memory_order_acquire);
+        hSlots = (HelixAtomicRef_t *)(curH + 1);
+        for (int s = 0; s < 12; s += 3) {
+            if ((s & 1) == 0) {
+                ArrayHeader *ba = (ArrayHeader *)helixLoadRef(&hSlots[s]);
+                assert(ba != NULL);
+                uint8_t *bytes = (uint8_t *)(ba + 1);
+                assert(bytes[0] == (uint8_t)(0x30U + round * 16 + s));
+                assert(bytes[leafPayload - 1U] ==
+                       (uint8_t)(0xC0U + round * 16 + s));
+            } else {
+                ArrayHeader *oa = (ArrayHeader *)helixLoadRef(&hSlots[s]);
+                assert(oa != NULL);
+                HelixAtomicRef_t *oSlots = (HelixAtomicRef_t *)(oa + 1);
+                verifyNode((TestNode *)helixLoadRef(&oSlots[0]),
+                           990000ULL + (uint64_t)(round * 100 + s));
+                verifyNode((TestNode *)helixLoadRef(&oSlots[refLen - 1U]),
+                           995000ULL + (uint64_t)(round * 100 + s));
+            }
+        }
+    }
+}
+
+void test_super_region_quad_swar_and_reclaim_contiguity(void) {
+    printf("[Test 106] 4x Medium Super-Region SWAR Quad Segregation, Pre-Old "
+           "HotMag Flush, 256 KiB Reclaim-Steal Intact-Quad Guard & Tight-Heap "
+           "Evacuation...\n");
+
+    // 1. Exhaustive SWAR 3-way quad partition algebra, non-multiple-of-4
+    //    `TryShrinkTail` padded-tail invariance, and quad prefix alignment.
+    {
+        const uint32_t shifts[4] = {0U, 4U, 28U, 60U};
+        for (size_t si = 0U; si < 4U; si++) {
+            uint32_t sh = shifts[si];
+            uint64_t nibMask = 0xFULL << sh;
+            for (uint64_t fNib = 0ULL; fNib < 16ULL; fNib++) {
+                for (uint64_t yNib = 0ULL; yNib < 16ULL; yNib++) {
+                    if ((fNib & yNib) != 0ULL) {
+                        continue;
+                    }
+                    for (uint64_t tNib = 0ULL; tNib < 16ULL; tNib++) {
+                        if ((tNib & ~fNib) != 0ULL) {
+                            continue;
+                        }
+                        uint64_t tierBits = tNib << sh;
+                        uint64_t freeComb = fNib << sh;
+                        uint64_t youngBits = yNib << sh;
+                        uint64_t yp = 0ULL, op = 0ULL, pf = 0ULL;
+                        HelixSwar_PartitionQuadClasses64(tierBits, freeComb,
+                                                         youngBits, ~0ULL, &yp,
+                                                         &op, &pf);
+                        assert((yp & op) == 0ULL);
+                        assert((yp & pf) == 0ULL);
+                        assert((op & pf) == 0ULL);
+                        assert((yp | op | pf) == tierBits);
+
+                        uint64_t nonYoungNib = (~fNib & ~yNib) & 0xFULL;
+                        if (fNib == 0xFULL) {
+                            assert((pf & nibMask) == tierBits);
+                            assert(((yp | op) & nibMask) == 0ULL);
+                        } else if (nonYoungNib != 0ULL) {
+                            assert((op & nibMask) == tierBits);
+                            assert(((yp | pf) & nibMask) == 0ULL);
+                        } else {
+                            assert((yp & nibMask) == tierBits);
+                            assert(((op | pf) & nibMask) == 0ULL);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Non-multiple-of-4 clean committed tails (`committed = 57, 58, 59`)
+        // must classify `[56..committed-1]` as `paddedFull` so partial-first
+        // pops never push single-region allocations into a shrinkable tail.
+        for (uint32_t comm = 57U; comm <= 59U; comm++) {
+            uint64_t vMask = HelixSwar_ValidWordMask64(comm, 0U);
+            uint64_t tailValid = vMask & (0xFULL << 56);
+            // Low partial quad `[4..7]` has 1 free bit (bit 5); tail `[56..]`
+            // is completely free.
+            uint64_t freeComb = (1ULL << 5) | tailValid;
+            uint64_t yp = 0ULL, op = 0ULL, pf = 0ULL;
+            HelixSwar_PartitionQuadClasses64(freeComb, freeComb, 0ULL, vMask,
+                                             &yp, &op, &pf);
+            assert(((yp | op) & tailValid) == 0ULL);
+            assert((pf & tailValid) == tailValid);
+            assert(op == (1ULL << 5));
+        }
+
+        const uint32_t qIds[8] = {4U, 5U, 6U, 7U, 12U, 13U, 14U, 15U};
+        assert(HelixSwar_AlignReclaimPrefixToQuad(qIds, 8U, 0U) == 0U);
+        for (uint32_t w = 1U; w <= 4U; w++) {
+            assert(HelixSwar_AlignReclaimPrefixToQuad(qIds, 8U, w) == 4U);
+        }
+        for (uint32_t w = 5U; w <= 9U; w++) {
+            assert(HelixSwar_AlignReclaimPrefixToQuad(qIds, 8U, w) == 8U);
+        }
+    }
+
+    // 2. Isolated 64-region (256 KiB x 64 = 16 MiB) heap verification of:
+    //    (a) partial-first protection of lower-address full 4-aligned quads,
+    //    (b) generational YOUNG (`youngPartial`) vs OLD (`oldPartial`) split,
+    //    (c) `span == 2` partial-pair preference over full 4-quads,
+    //    (d) pre-Old `hotFreeMag` flush preventing full-quad shattering, and
+    //    (e) 256 KiB `reclaimOldHead` intact 4-quad steal protection +
+    //        quad-aligned `DrainQueuedReclaim`.
+    {
+        HelixHeap *iso = helixTestAllocZeroedHeap();
+        HelixHeap_Init(iso, 16U * 1024U * 1024U, 16U * 1024U * 1024U);
+        assert(iso->initialized);
+        assert(iso->regionSize == 256U * 1024U);
+        assert(HelixHeap_CommittedRegions(iso) == 64U);
+        HelixHeap_EnsureYoungMetadata(iso);
+        HelixHeap_EnsureOldMetadata(iso);
+        atomic_store_explicit(&iso->mediumSuperRegionsOpened, 1ULL,
+                              memory_order_relaxed);
+
+        // Drain all free regions as DIRTY OLD (`allowReserve = true`) so freed
+        // regions enter `freeHotBitmap` (realistic hot working-set state).
+        for (;;) {
+            HelixRegion *r =
+                HelixHeap_AllocRegion(iso, HELIX_REGION_OLD, 0U, true);
+            if (r == NULL) {
+                break;
+            }
+            uintptr_t rBase =
+                HelixRegion_Base(iso->heapBase, iso->regionShift, r->id);
+            raiseTestDirtyLimit(r, rBase + 4096U);
+            r->decayState = HELIX_REGION_DECAY_DIRTY;
+        }
+        assert(atomic_load_explicit(&iso->freeRegionCount,
+                                    memory_order_acquire) == 0U);
+
+        // Quad 1 (`[4..7]`): LOW-ADDRESS intact 4-aligned FREE quad.
+        for (uint32_t id = 4U; id < 8U; id++) {
+            HelixHeap_FreeRegion(iso, id);
+        }
+        // Quad 2 (`[8..11]`): pure-Young partial quad (`8` is YOUNG, `9,10,11`
+        // FREE with 2-aligned partial pair `[10, 11]`).
+        HelixHeap_FreeRegion(iso, 8U);
+        HelixRegion *rYoungAnchor =
+            HelixHeap_AllocRegion(iso, HELIX_REGION_YOUNG, 0U, true);
+        assert(rYoungAnchor != NULL && rYoungAnchor->id == 8U);
+        HelixHeap_FreeRegion(iso, 9U);
+        HelixHeap_FreeRegion(iso, 10U);
+        HelixHeap_FreeRegion(iso, 11U);
+
+        // Quad 3 (`[12..15]`): Old-tainted partial quad (`12,13` OLD, `14,15`
+        // FREE).
+        HelixHeap_FreeRegion(iso, 14U);
+        HelixHeap_FreeRegion(iso, 15U);
+
+        mutex_lock(&iso->regionLock);
+        HelixHeap_DrainHotFreeMagLocked(iso);
+        mutex_unlock(&iso->regionLock);
+        assert(HelixHeap_CountDisjointFreeRunsEx(iso, 4U, true) == 1U);
+
+        // 2a. Ephemeral YOUNG pop chooses `youngPartial` (`9` in `[8..11]`),
+        //     never shattering lower-address full quad `[4..7]`!
+        HelixRegion *popY =
+            HelixHeap_AllocRegion(iso, HELIX_REGION_YOUNG, 0U, true);
+        assert(popY != NULL && popY->id == 9U);
+        assert(HelixHeap_CountDisjointFreeRunsEx(iso, 4U, true) == 1U);
+
+        // 2b. Long-lived OLD pop chooses `oldPartial` (`14` in `[12..15]`),
+        //     never tainting `youngPartial` `[8..11]` or breaking `[4..7]`!
+        HelixRegion *popO =
+            HelixHeap_AllocRegion(iso, HELIX_REGION_OLD, 0U, true);
+        assert(popO != NULL && popO->id == 14U);
+        assert(HelixHeap_CountDisjointFreeRunsEx(iso, 4U, true) == 1U);
+
+        // 2c. 2-region aligned Humongous allocation prefers 2-aligned pair
+        //     `[10, 11]` inside partial quad `[8..11]` over breaking `[4..7]`!
+        HelixRegion *hum2 = HelixHeap_AllocHumongousRegionsEx(iso, 2U, true);
+        assert(hum2 != NULL && hum2->id == 10U);
+        assert(HelixHeap_CountDisjointFreeRunsEx(iso, 4U, true) == 1U);
+
+        // 2d. Apalache-discovered pre-Old `hotFreeMag` flush:
+        //     Stage `15` (the sole remaining `oldPartial` slot) into
+        //     `hotFreeMag` while `freeHotBitmap` only holds `[4..7]`. An OLD
+        //     allocation must flush `hotFreeMag` and reuse `15` rather than
+        //     shattering `[4..7]`!
+#ifndef SCALANATIVE_GC_HELIX_NO_MMU
+        mutex_lock(&iso->regionLock);
+        assert((iso->freeHotBitmap[0] & (1ULL << 15)) != 0ULL);
+        iso->freeHotBitmap[0] &= ~(1ULL << 15);
+        if (iso->decayWheel.nodes != NULL) {
+            HelixDecayWheel_Deschedule(&iso->decayWheel, 15U);
+        }
+        atomic_store_explicit(&iso->hotFreeMag.slots[0], 15U,
+                              memory_order_release);
+        atomic_store_explicit(&iso->hotFreeMag.count, 1U, memory_order_release);
+        mutex_unlock(&iso->regionLock);
+#endif
+        HelixRegion *popO2 =
+            HelixHeap_AllocRegion(iso, HELIX_REGION_OLD, 0U, true);
+        assert(popO2 != NULL && popO2->id == 15U);
+        assert(HelixHeap_CountDisjointFreeRunsEx(iso, 4U, true) == 1U);
+
+        // 2e. Zero-livelock fallback when zero partial quads remain: breaks
+        //     `[4..7]` cleanly at `4` rather than returning false OOM, then
+        //     consumes `[5..7]`.
+        for (uint32_t expId = 4U; expId < 8U; expId++) {
+            HelixRegion *r =
+                HelixHeap_AllocRegion(iso, HELIX_REGION_YOUNG, 0U, true);
+            assert(r != NULL && r->id == expId);
+        }
+        assert(atomic_load_explicit(&iso->freeRegionCount,
+                                    memory_order_acquire) == 0U);
+
+        // 2f. 256 KiB `reclaimOldHead` intact 4-quad steal protection:
+        //     Defer an evacuated 4-aligned Old quad `[16..19]`. A Managed
+        //     1-region allocation (`allowReserve = false`) must NOT shatter
+        //     `[16..19]` via a 1-region steal; adding singleton `20` steals
+        //     ONLY `20`; and `DrainQueuedReclaim` releases `[16..19]` as an
+        //     intact 4-aligned free quad!
+        const uint32_t quad16[4] = {16U, 17U, 18U, 19U};
+        HelixHeap_DeferFreeYoungBatchSTW(iso, quad16, 4U, true);
+        assert(iso->reclaimOldQueuedCount == 4U);
+
+        // Ensure `freeCount (0) + totalReclaimQueued (16) > minFree` by also
+        // deferring 3 more intact Old quads `[24..27]`, `[28..31]`, `[32..35]`.
+        const uint32_t extraQuads[12] = {24U, 25U, 26U, 27U, 28U, 29U,
+                                         30U, 31U, 32U, 33U, 34U, 35U};
+        HelixHeap_DeferFreeYoungBatchSTW(iso, extraQuads, 12U, true);
+        assert(iso->reclaimOldQueuedCount == 16U);
+
+        HelixRegion *blockedSteal =
+            HelixHeap_AllocRegion(iso, HELIX_REGION_YOUNG, 0U, false);
+        assert(blockedSteal == NULL);
+        assert(iso->reclaimOldQueuedCount == 16U);
+
+        // Enqueue non-complete singleton `20` (`21..23` remain OLD): Managed
+        // mutator steal unlinks `20` while keeping all 4 intact quads
+        // untouched!
+        const uint32_t single20 = 20U;
+        HelixHeap_DeferFreeYoungBatchSTW(iso, &single20, 1U, true);
+        assert(iso->reclaimOldQueuedCount == 17U);
+        HelixRegion *stoleSingle =
+            HelixHeap_AllocRegion(iso, HELIX_REGION_YOUNG, 0U, false);
+        assert(stoleSingle != NULL && stoleSingle->id == 20U);
+        assert(iso->reclaimOldQueuedCount == 16U);
+
+        HelixHeap_DrainQueuedReclaim(iso, true);
+        assert(iso->reclaimOldQueuedCount == 0U);
+        assert(HelixHeap_CountDisjointFreeRunsEx(iso, 4U, true) == 4U);
+
+        HelixHeap_Shutdown(iso);
+        free(iso);
+    }
+
+    // 3. Zero-active-mutator STW `YieldPointTrap_arm/disarm` elision handshake
+    //    + live `&helixHeap` tight-heap bimodal 4x Super-Region churn with
+    //    `Full == 0` under full `HelixVerify`.
+    {
+        quiesceBgGcBegin();
+        MutatorThread *self = currentMutatorThread;
+        assert(self != NULL);
+
+        // Exercise zero-active-mutator STW handshake (`firstStraggler == NULL`
+        // -> elides `mprotect` arm/disarm) and normal self-at-safepoint STW.
+        HelixMutatorThread_EnterUnmanaged(self);
+        HelixSynchronizer_AcquireBlocking(false);
+        HelixSynchronizer_Release(false);
+        HelixMutatorThread_Admit(self);
+        HelixSynchronizer_AcquireBlocking(true);
+        HelixSynchronizer_Release(true);
+
+        atomic_store_explicit(&test106HolderRoot, 0U, memory_order_release);
+        scalanative_GC_add_roots(&test106HolderRoot, &test106HolderRoot + 1);
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        scrubStackFrame();
+
+        bool prevVerify = atomic_load_explicit(&helixHeap.verifyEnabled,
+                                               memory_order_acquire);
+        HelixVerify_SetEnabled(&helixHeap, true);
+        uint64_t fullBefore =
+            atomic_load_explicit(&helixHeap.fullGcCount, memory_order_acquire);
+
+        test106RunTightSuperRegionChurn();
+        scrubStackFrame();
+
+        // Also exercise bimodal 4x Super-Region + single-region churn under
+        // `GC_HELIX_NOCACHE=1` slow-path stress (`HelixVerify_SetNocache`) with
+        // online `HelixLockdep` active.
+        bool prevNocache = atomic_load_explicit(&helixHeap.nocacheEnabled,
+                                                memory_order_acquire);
+        HelixVerify_SetNocache(&helixHeap, true);
+        test106RunTightSuperRegionChurn();
+        HelixVerify_SetNocache(&helixHeap, prevNocache);
+        scrubStackFrame();
+
+        uint64_t fullAfter =
+            atomic_load_explicit(&helixHeap.fullGcCount, memory_order_acquire);
+        assert(fullAfter == fullBefore);
+
+        HelixVerify_SetEnabled(&helixHeap, prevVerify);
+        atomic_store_explicit(&test106HolderRoot, 0U, memory_order_release);
+        scalanative_GC_remove_roots(&test106HolderRoot, &test106HolderRoot + 1);
+        quiesceBgGcEnd();
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    }
+
+    printf("  [Test 106] PASS (SWAR 3-way quad algebra, padded TryShrinkTail, "
+           "pre-Old hotFreeMag flush, 256 KiB reclaimOldHead 4-quad steal "
+           "guard, zero-active-mutator STW elision & 0-Full-GC bimodal 4x "
+           "Super-Region churn OK)\n");
+}

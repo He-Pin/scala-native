@@ -1702,7 +1702,7 @@ static uint64_t helix_minBytesForSkewCheck(const HelixHeap *heap,
         uint64_t perWorker = 32ULL * (uint64_t)HELIX_SPAN_SIZE;
         if (atomic_load_explicit(&heap->mediumSuperRegionsOpened,
                                  memory_order_relaxed) > 0ULL) {
-            uint64_t medFloor = 4ULL * (uint64_t)heap->regionSize;
+            uint64_t medFloor = 8ULL * (uint64_t)heap->regionSize;
             if (medFloor > perWorker) {
                 perWorker = medFloor;
             }
@@ -1725,9 +1725,18 @@ static uint64_t helix_minBytesForSkewCheck(const HelixHeap *heap,
         return p * perWorker;
     }
     case HELIX_TASK_OLD_BUILD_RSET:
-    case HELIX_TASK_OLD_UPDATE_REFS:
-        return p * 16ULL * (uint64_t)HELIX_CARD_FINE_BATCH *
-               (uint64_t)HELIX_CARD_SIZE;
+    case HELIX_TASK_OLD_UPDATE_REFS: {
+        uint64_t perWorker =
+            16ULL * (uint64_t)HELIX_CARD_FINE_BATCH * (uint64_t)HELIX_CARD_SIZE;
+        if (atomic_load_explicit(&heap->mediumSuperRegionsOpened,
+                                 memory_order_relaxed) > 0ULL) {
+            uint64_t medFloor = 8ULL * (uint64_t)heap->regionSize;
+            if (medFloor > perWorker) {
+                perWorker = medFloor;
+            }
+        }
+        return p * perWorker;
+    }
     case HELIX_TASK_OLD_MERGE_CARDS:
         return p * 16384ULL * (uint64_t)HELIX_CARD_SIZE;
     case HELIX_TASK_RECLAIM_REGIONS:

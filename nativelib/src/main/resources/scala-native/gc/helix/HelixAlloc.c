@@ -1875,23 +1875,6 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                 if (med != NULL) {
                     return med;
                 }
-                // Before escalating to a Full-STW collection on a fragmented
-                // heap with no 4-region contiguous free run, gracefully fall
-                // back to standard Humongous (`span` = 1 or 2) if available
-                // (never prematurely fragmenting runs on attempt 0 while an
-                // active Old GC is already reclaiming free 4-region runs).
-                if (activeGcStalls + idleStalls >= 1U ||
-                    !helix_isGcActiveOrOldPending(heap)) {
-                    HelixRegion *fbHead =
-                        HelixHeap_AllocHumongousRegionsEx(heap, span, false);
-                    if (fbHead != NULL) {
-                        atomic_fetch_add_explicit(
-                            &heap->mediumSuperFallbackHumongous, 1ULL,
-                            memory_order_relaxed);
-                        return (void *)HelixRegion_Base(
-                            heap->heapBase, heap->regionShift, fbHead->id);
-                    }
-                }
             } else {
                 HelixRegion *head =
                     HelixHeap_AllocHumongousRegionsEx(heap, span, false);
@@ -1901,10 +1884,7 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                 }
             }
             bool gcRunning = helix_isGcActiveOrOldPending(heap);
-            uint32_t waitSpan =
-                (trySuper && activeGcStalls + idleStalls == 0U && gcRunning)
-                    ? HELIX_MEDIUM_SUPER_SPAN
-                    : span;
+            uint32_t waitSpan = trySuper ? HELIX_MEDIUM_SUPER_SPAN : span;
             if (gcRunning && activeGcStalls < humMaxActiveStalls) {
                 activeGcStalls++;
                 handleAllocationStall(heap, waitSpan, humEntryFull, false);
@@ -1940,6 +1920,21 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                 handleAllocationStallEx(heap, waitSpan, humEntryFull, false,
                                         true);
             } else {
+                if (trySuper) {
+                    // Concurrent Young/Old GC stalls exhausted without
+                    // producing a 4-region Super-Region run: fall back to a
+                    // standard `span` = 1 or 2 Humongous allocation before
+                    // escalating to a Full-STW collection.
+                    HelixRegion *fbHead =
+                        HelixHeap_AllocHumongousRegionsEx(heap, span, false);
+                    if (fbHead != NULL) {
+                        atomic_fetch_add_explicit(
+                            &heap->mediumSuperFallbackHumongous, 1ULL,
+                            memory_order_relaxed);
+                        return (void *)HelixRegion_Base(
+                            heap->heapBase, heap->regionShift, fbHead->id);
+                    }
+                }
                 uint64_t seenFull = atomic_load_explicit(&heap->fullGcCount,
                                                          memory_order_acquire);
                 bool ranFull = HelixCollector_CollectFullSTWOnOOMForSpan(
