@@ -4,6 +4,7 @@ set -euo pipefail
 MODE="default"
 COMPRESSED=0
 COMPRESSED_SHIFT=3
+COMPACT_HEADER=0
 COMPRESSED_ZERO_BASE=0
 STACKFRAME=0
 PRECISE_STACK=0
@@ -24,6 +25,7 @@ while [[ $# -gt 0 ]]; do
     --ubsan)             MODE="ubsan"; shift ;;
     --compressed)        COMPRESSED=1; COMPRESSED_SHIFT=3; shift ;;
     --compressed-shift4) COMPRESSED=1; COMPRESSED_SHIFT=4; shift ;;
+    --compact-header)    COMPACT_HEADER=1; shift ;;
     --zero-based)        COMPRESSED_ZERO_BASE=1; shift ;;
     --stackframe)        STACKFRAME=1; shift ;;
     --precise-stack)     PRECISE_STACK=1; shift ;;
@@ -54,12 +56,12 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe] [--precise-stack] [--nocache] [--sched-seed <seed|auto>] [--parallel | --sequential] [--suite <name>] [--filter <substr>] [--profile] [--no-cache]"
+      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--compact-header] [--stackframe] [--precise-stack] [--nocache] [--sched-seed <seed|auto>] [--parallel | --sequential] [--suite <name>] [--filter <substr>] [--profile] [--no-cache]"
       exit 0
       ;;
     *)
       echo "Unknown option: $1" >&2
-      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe] [--precise-stack] [--nocache] [--sched-seed <seed|auto>] [--parallel | --sequential] [--suite <name>] [--filter <substr>] [--profile] [--no-cache]" >&2
+      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--compact-header] [--stackframe] [--precise-stack] [--nocache] [--sched-seed <seed|auto>] [--parallel | --sequential] [--suite <name>] [--filter <substr>] [--profile] [--no-cache]" >&2
       exit 2
       ;;
   esac
@@ -227,6 +229,10 @@ fi
 if [[ "$COMPRESSED" -eq 1 ]]; then
   CFG_FLAGS+=(-DSCALANATIVE_HELIX_COMPRESSED_REFS=1 "-DSCALANATIVE_HELIX_COMPRESSED_SHIFT=${COMPRESSED_SHIFT}")
 fi
+# One word that holds the class and the lock, as in builds for 64-bit targets.
+if [[ "$COMPACT_HEADER" -eq 1 ]]; then
+  CFG_FLAGS+=(-DSCALANATIVE_COMPACT_OBJECT_HEADER -DSCALANATIVE_COMPACT_CLASS_REF_SHIFT=32)
+fi
 if [[ "$COMPRESSED_ZERO_BASE" -eq 1 ]]; then
   # The heap is at a low address, where sanitizers keep their shadow memory,
   # and above the sections of a position dependent executable.
@@ -330,6 +336,9 @@ if [[ "$STACKFRAME" -eq 1 ]]; then
   LABEL="${LABEL}+stackframe"
 elif [[ "$PRECISE_STACK" -eq 1 ]]; then
   LABEL="${LABEL}+precise-stack"
+fi
+if [[ "$COMPACT_HEADER" -eq 1 ]]; then
+  LABEL="${LABEL}+compact-header"
 fi
 if [[ "$NOCACHE" -eq 1 || "${GC_HELIX_NOCACHE:-0}" == "1" ]]; then
   LABEL="${LABEL}+nocache"

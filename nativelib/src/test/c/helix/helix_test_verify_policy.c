@@ -7400,8 +7400,8 @@ void test_weighted_young_budget_and_fast_stw_rescue_scrub(void) {
             size_t leafG =
                 HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)regALeaves[i]);
             assert(HelixBitmap_Test(&helixHeap.allocBitmap, leafG));
-            assert(HelixObject_LoadHeaderRelaxed((Object *)regALeaves[i]) ==
-                   (uintptr_t)charArrayRtti);
+            assert(HelixObject_SafeRtti((Object *)regALeaves[i]) ==
+                   charArrayRtti);
         }
         assert(HelixObject_LoadHeaderRelaxed((Object *)regBFwdShell) == 0U);
         assert(!HelixBitmap_Test(
@@ -9218,7 +9218,11 @@ static NOINLINE void test110RunPart3SliceWalkProbe(HelixHeap *heap,
         heap, sReg, (const Object *)s3));
     assert(HelixBitmap_Test(&heap->allocBitmap,
                             HelixHeap_GranuleIndex(heap, (uintptr_t)s3)));
-    Object *s2Interior = (Object *)((uintptr_t)s2 + offsetof(TestNode, next));
+    // The callers check the alignment.
+    size_t interiorOffset =
+        (offsetof(TestNode, next) + HELIX_ALLOC_ALIGNMENT - 1U) &
+        HELIX_ALLOC_ALIGNMENT_MASK;
+    Object *s2Interior = (Object *)((uintptr_t)s2 + interiorOffset);
     assert(!HelixHeap_VerifyAndMaterializeObjectStartInSlice(heap, sReg,
                                                              s2Interior));
     atomic_store_explicit((_Atomic(uintptr_t) *)&((Object *)s1)->header,
@@ -11432,7 +11436,7 @@ test_old_region_bitmap_fastpath_sparse_lookahead_and_range_simd(void) {
 
 #ifdef USES_COMPACT_CLASS_REF
     extern char __scalanative_class_base[];
-    Rtti *quintRtti = (Rtti *)(__scalanative_class_base + 9728);
+    Rtti *quintRtti = (Rtti *)(__scalanative_class_base + 12288);
 #else
     static Rtti sQuint119Rtti;
     Rtti *quintRtti = &sQuint119Rtti;

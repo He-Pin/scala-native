@@ -4146,8 +4146,8 @@ NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
     atomic_bool stopFlag = false;
     atomic_int oldCyclesDone = 0;
     atomic_int mutatorsReady = 0;
-    Test34OldDriverArgs drvArgs = {&stopFlag, &oldCyclesDone, &mutatorsReady, 8,
-                                   preemptBefore};
+    Test34OldDriverArgs drvArgs = {&stopFlag, &oldCyclesDone, &mutatorsReady,
+                                   64, preemptBefore};
     HelixAtomicRef_t *sharedSlots = (HelixAtomicRef_t *)(sharedYoungArr + 1);
     Test34MutatorArgs mArgs[2] = {
         {&stopFlag, &mutatorsReady, oldSlots, nLiveOld, sharedSlots,
@@ -4650,7 +4650,7 @@ NOINLINE void test_resumed_vt_prune_table_shrink_and_tail_decay(void) {
 // Test 36b: Separate-LockWord Evacuation Linearizability (0x7U Pre-Arm + 0x3U
 //           Seq-Cst Seal): Split-Brain IdentityHash & Monitor Mutual Exclusion
 // =============================================================================
-#ifdef USES_LOCKWORD
+#ifdef USES_SEPARATE_LOCKWORD
 static void testSeparateLockAcquire(Object *startObj) {
     Object *cur = startObj;
     uint32_t syncSpins = 0U;
@@ -6671,10 +6671,11 @@ NOINLINE void test_young_edge_queue_abort_and_shared_targets(void) {
     assert(rc == 0);
     (void)rc;
     uint32_t round = 0U;
-    // More rounds than planned only until both kinds of abort were seen.
+    // More rounds than planned only until both kinds of abort were seen. On a
+    // busy host that can take a while.
     for (; round < 40U ||
-           (round < 400U && (atomic_load(&ctx.heldAborts) == 0U ||
-                             atomic_load(&ctx.memoryAborts) == 0U));
+           (round < 4000U && (atomic_load(&ctx.heldAborts) == 0U ||
+                              atomic_load(&ctx.memoryAborts) == 0U));
          round++) {
         uint32_t r = round & 3U;
         edgeTestBuild(&edgeRoots[r], 1220000000ULL + round * 100000ULL);

@@ -11,7 +11,7 @@ SN_ThreadLocal ThreadInfo currentThreadInfo = {0};
 #ifdef USES_COMPACT_CLASS_REF
 // Static buffer hosting test RTTIs so signed 32-bit offsets from
 // __scalanative_class_base stay tiny and valid.
-char __scalanative_class_base[12288] __attribute__((aligned(64)));
+char __scalanative_class_base[12800] __attribute__((aligned(64)));
 #endif
 
 void scalanative_StackOverflowGuards_close(void) {}
