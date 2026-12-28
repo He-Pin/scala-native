@@ -1175,6 +1175,72 @@ class HelixLoweringTest extends CodeGenSpec {
         "Multithreaded RuntimeMod$.load must delegate to __scalanative_loadModule (AllocImmortal)",
         hasHelixCallIn(mtLoadDefn.get.insts, "__scalanative_loadModule")
       )
+
+      // An access reads the finished instance in place and calls `load` only
+      // when there is none. `load` is the only one to publish it, and only
+      // where it returns the instance that it found in the slot.
+      val ready =
+        nir.Global.Top("RuntimeMod$").member(nir.Sig.Generated("ready"))
+      def readyLoads(insts: Seq[nir.Inst]): Int = insts.count {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(
+                _,
+                nir.Val.Global(`ready`, _),
+                Some(nir.MemoryOrder.Acquire),
+                _
+              ),
+              _
+            ) =>
+          true
+        case _ => false
+      }
+      def loadCalls(insts: Seq[nir.Inst]): Int = insts.count {
+        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(n, _), _), _) =>
+          n == mtLoadName
+        case _ => false
+      }
+      assertEquals("reads of `ready`", 1, readyLoads(writeModVarInsts))
+      assertEquals("calls of `load`", 1, loadCalls(writeModVarInsts))
+      val publishing = defns.collect {
+        case d: nir.Defn.Define =>
+          d.insts.collect {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Store(_, nir.Val.Global(`ready`, _), v, order, _),
+                  _
+                ) =>
+              (d.name, v, order)
+          }
+      }.flatten
+      // The first block that returns, after the check of the type information
+      // of the object in the slot, returns that object
+      val found = mtLoadDefn.get.insts.collectFirst {
+        case nir.Inst.Ret(v) => v
+      }.get
+      assertEquals(
+        "stores to `ready`",
+        Seq[(nir.Global, nir.Val, Option[nir.MemoryOrder])](
+          (mtLoadName, found, Some(nir.MemoryOrder.Release))
+        ),
+        publishing
+      )
+      val (publishBlock, _) = mtLoadDefn.get.insts.span {
+        case _: nir.Inst.Ret => false
+        case _               => true
+      }
+      assertFalse(
+        "publishes only without having constructed anything",
+        hasHelixCallIn(publishBlock, "__scalanative_loadModule")
+      )
+      assertTrue(
+        "publishes before the first return",
+        publishBlock.exists {
+          case nir.Inst.Let(_, nir.Op.Store(_, nir.Val.Global(n, _), _, _, _), _) =>
+            n == ready
+          case _ => false
+        }
+      )
     }
 
     // Single-threaded build: RuntimeMod$.load must also allocate via
@@ -1195,6 +1261,13 @@ class HelixLoweringTest extends CodeGenSpec {
       assertTrue(
         "Expected RuntimeMod$.load definition in single-threaded build",
         loadDefn.isDefined
+      )
+      assertFalse(
+        "A single-threaded access calls `load`",
+        defns.exists(
+          _.name ==
+            nir.Global.Top("RuntimeMod$").member(nir.Sig.Generated("ready"))
+        )
       )
       assertTrue(
         "Single-threaded RuntimeMod$.load must call scalanative_GC_helix_alloc_immortal",

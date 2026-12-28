@@ -231,8 +231,21 @@ private[scalanative] object HelixBarrierVerifier {
       case _                    => None
     }
 
+    // The finished instance of a module: any function reads it, only the
+    // `load` function of the module writes it
+    def isModuleReadyVal(v: nir.Val): Boolean = v match {
+      case nir.Val.Global(nir.Global.Member(_, sig), _) =>
+        sig.unmangled == nir.Sig.Generated("ready")
+      case _ => false
+    }
+    def isOwnModuleReadyVariable(g: nir.Global): Boolean =
+      expectedModuleSlotOpt.exists { slot =>
+        g == slot.top.member(nir.Sig.Generated("ready"))
+      }
+
     def isModuleSlotVal(v: nir.Val): Boolean = v match {
-      case nir.Val.Global(g, _) => expectedModuleSlotOpt.contains(g)
+      case nir.Val.Global(g, _) =>
+        expectedModuleSlotOpt.contains(g) || isOwnModuleReadyVariable(g)
       case nir.Val.Local(id, _) => moduleSlotPtrs.contains(canonId(id.id))
       case _                    => false
     }
@@ -1681,7 +1694,8 @@ private[scalanative] object HelixBarrierVerifier {
           val lid = id.id
           val cid = canonId(lid)
           op match {
-            case nir.Op.Load(ty, ptr, _, _) if !mustNotEvacHere && !isStackVal(ptr) && !isModuleSlotVal(ptr) =>
+            case nir.Op.Load(ty, ptr, _, _) if !mustNotEvacHere && !isStackVal(ptr) && !isModuleSlotVal(ptr) &&
+                  !isModuleReadyVal(ptr) =>
               if (isHelixReferenceType(ty) &&
                   !progAnalysis.isImmortalOrOffHeapType(ty) &&
                   !isNullCheckOnlyLowered(lid)) {

@@ -391,7 +391,9 @@ private[codegen] abstract class AbstractCodeGen(
   ): ir.AttributeListId = {
     val fn = mutable.ArrayBuffer.empty[ir.Attribute]
     def add(kind: ir.AttributeKind): Unit = fn += ir.Attribute.Enum(kind)
-    if (isDecl && helix.isColdSlowPathSymbol(mn)) {
+    // Called at most a few times when the instance is read in place
+    val isColdModuleLoad = meta.usesInlineModuleLoads && mn.endsWith("G4load")
+    if ((isDecl && helix.isColdSlowPathSymbol(mn)) || isColdModuleLoad) {
       add(ir.AttributeKind.Cold)
     }
     if (isDecl && helix.isPureReadNoneSymbol(mn)) {

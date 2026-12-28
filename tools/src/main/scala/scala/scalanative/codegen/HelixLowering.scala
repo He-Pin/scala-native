@@ -1194,7 +1194,8 @@ private[scalanative] final class HelixLowering(
         case nir.Val.Global(g, _) =>
           currentDefnName match {
             case nir.Global.Member(owner, sig) if sig.unmangled == nir.Sig.Generated("load") =>
-              g == owner.member(nir.Sig.Generated("slot"))
+              g == owner.member(nir.Sig.Generated("slot")) ||
+                g == owner.member(nir.Sig.Generated("ready"))
             case _ => false
           }
         case _ => false
