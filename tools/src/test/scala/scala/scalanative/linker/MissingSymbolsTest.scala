@@ -357,9 +357,10 @@ class MissingSymbolsTest extends LinkerSpec {
               |object $mainClass{
               |  import scala.scalanative.meta.LinktimeInfo._
               |  def doUnsupported() = {
-              |    if (isWindows || !isWindows) // tautology, always reaches unsupported feature
+              |    if(isWindows && isLinux && isMac) // mutual exclusion, would always yield false
+              |      println("unreachable")
+              |    else
               |      scala.scalanative.runtime.UnsupportedFeature.threads
-              |    println("unreachable")
               |  }
               |  def main(args: Array[String]): Unit = {
               |    doUnsupported()
@@ -383,21 +384,30 @@ class MissingSymbolsTest extends LinkerSpec {
           }
           .getOrElse(fail("Not found required unreachable symbol"))
     }
-    // Dead linktime-guarded unsupported feature must be pruned and link cleanly
+  }
+
+  @Test def unsupportedFeatureInDeadLinktimeBranchLinks(): Unit = {
     link(
       entry = mainClass,
       Map(
         sourceFile ->
           s"""|
+              |import java.util.function.IntSupplier
               |object $mainClass{
               |  import scala.scalanative.meta.LinktimeInfo._
-              |  def doUnsupported() = {
-              |    if (isWindows && isLinux && isMac) // mutual exclusion, pruned at linktime
+              |  def doSupported(): Unit = {
+              |    if (isWindows && isLinux && isMac)
               |      scala.scalanative.runtime.UnsupportedFeature.threads
-              |    println("reachable")
               |  }
+              |  @noinline def runSupplier(s: IntSupplier): Int = s.getAsInt()
               |  def main(args: Array[String]): Unit = {
-              |    doUnsupported()
+              |    doSupported()
+              |    val zeroArgDeadBranch: IntSupplier = () =>
+              |      if (isWindows && isLinux && isMac) {
+              |        scala.scalanative.runtime.UnsupportedFeature.threads
+              |        0
+              |      } else 1
+              |    println(runSupplier(zeroArgDeadBranch))
               |  }
               |}
               |""".stripMargin

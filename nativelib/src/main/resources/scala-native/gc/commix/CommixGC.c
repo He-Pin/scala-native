@@ -60,7 +60,7 @@ NOINLINE void scalanative_GC_init() {
 #endif
 }
 
-INLINE void *scalanative_GC_alloc_small(Rtti *info, size_t size) {
+GC_ALLOC_INLINE void *scalanative_GC_alloc_small(Rtti *info, size_t size) {
     size = MathUtils_RoundToNextMultiple(size, ALLOCATION_ALIGNMENT);
 
     Object *alloc = (Object *)Allocator_Alloc(&heap, size);
@@ -68,7 +68,7 @@ INLINE void *scalanative_GC_alloc_small(Rtti *info, size_t size) {
     return (void *)alloc;
 }
 
-INLINE void scalanative_GC_collect() { Heap_Collect(&heap, false, false); }
+void scalanative_GC_collect() { Heap_Collect(&heap, false, false); }
 
 void scalanative_GC_frame_hint(uint64_t budgetUs) { (void)budgetUs; }
 
