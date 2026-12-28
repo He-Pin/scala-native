@@ -305,9 +305,11 @@ void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap) {
                           memory_order_relaxed);
     HelixHeap_ShrinkSpecialObjectsLocked(heap);
     if (mutated) {
-        // O(1) inside Final-Mark STW: lazily rebuilt outside STW on next
-        // registration or at next Finish-Young STW.
+        // O(1) inside Final-Mark STW: lazily rebuilt outside STW via
+        // `HelixHeap_RebuildSpecialHashIfNeeded` or on next registration.
         heap->specialObjectHashSynced = SIZE_MAX;
+        atomic_store_explicit(&heap->specialObjectHashNeedsRebuild, true,
+                              memory_order_release);
     }
     helix_mutex_unlock(&heap->specialObjectsLock);
 }
@@ -2633,6 +2635,7 @@ final_mark_in_stw:;
         }
     }
     bool swPostMark = helix_enterUnmanagedForGcWork(callerIsMutator);
+    HelixHeap_RebuildSpecialHashIfNeeded(heap);
     if (deferredFinalReclaim > 0U) {
         HelixHeap_FinishDeferredReclaim(heap, heap->oldReclaimIds,
                                         deferredFinalReclaim, true);
@@ -3537,6 +3540,7 @@ final_mark_in_stw:;
             // `OLD_MERGE_CARDS` begins, so recycled regions observe all-zero
             // frozen snapshots and zero card-merge writes.
             bool swPostGroup = helix_enterUnmanagedForGcWork(callerIsMutator);
+            HelixHeap_RebuildSpecialHashIfNeeded(heap);
             uint32_t earlyGroupReclaim = 0U;
             if (deferredGroupReclaim > 0U) {
                 uint32_t freeNow = atomic_load_explicit(&heap->freeRegionCount,

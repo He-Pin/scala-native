@@ -385,6 +385,9 @@ static const HelixTestEntry kHelixTests[] = {
      test_stw_lpt_special_batch_and_proactive_tiny_young_guard},
     {"embedded_caffeine", "test_satb_fallback_and_cumulative_yc_csv_telemetry",
      test_satb_fallback_and_cumulative_yc_csv_telemetry},
+    {"verify_policy",
+     "test_stall_unmanaged_assist_cap_and_deferred_special_hash_rebuild",
+     test_stall_unmanaged_assist_cap_and_deferred_special_hash_rebuild},
 };
 
 static bool g_bootNocacheEnabled = false;

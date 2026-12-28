@@ -821,6 +821,7 @@ typedef struct HelixHeap {
     size_t specialObjectHashCap;
     size_t specialObjectHashTombstones;
     size_t specialObjectHashSynced;
+    atomic_bool specialObjectHashNeedsRebuild;
     size_t specialOldPrefix;
     size_t stwInitYoungSpecialOldPrefix;
     atomic_size_t specialObjectCountHint;
@@ -2568,6 +2569,7 @@ void HelixHeap_RegisterRawPtrOwnerIfMovable(HelixHeap *heap, Object *obj,
 void HelixHeap_RegisterRawPtrOwnerForOldMark(HelixHeap *heap, Object *obj);
 size_t HelixHeap_FlushAllMutatorSpecialBufsSTW(HelixHeap *heap);
 void HelixHeap_RebuildSpecialHashLocked(HelixHeap *heap);
+void HelixHeap_RebuildSpecialHashIfNeeded(HelixHeap *heap);
 void HelixHeap_SpecialHashDeleteLocked(HelixHeap *heap, Object *obj);
 bool HelixHeap_SpecialHashInsertIfAbsentNoRehashLocked(HelixHeap *heap,
                                                        Object *obj, size_t idx);

@@ -380,10 +380,24 @@ bool HelixPolicy_ShouldSuppressProactiveTinyYoung(
 
 #define HELIX_STW_SPECIAL_PREFIX_BATCH ((size_t)64U)
 #define HELIX_STW_SPECIAL_SUFFIX_BATCH ((size_t)16U)
+#define HELIX_STW_INCREMENTAL_HASH_MAX_SUFFIX ((size_t)512U)
+#define HELIX_ASSIST_MAX_CONCURRENT_COPY_MUTATORS 2U
 
 size_t HelixPolicy_ComputeStwSpecialBatch(size_t cursor,
                                           size_t specialOldPrefix,
                                           size_t specialCount);
+
+bool HelixPolicy_CanUseIncrementalSpecialHash(size_t startIdx, size_t oldCount,
+                                              size_t tombstones,
+                                              size_t hashCap);
+
+uint32_t HelixPolicy_MaxConcurrentCopyAssist(int resolvedNprocs,
+                                             uint32_t activeWorkers,
+                                             bool chasingMode);
+
+bool HelixPolicy_IsAgedOrPromotingSurvivor(uint8_t regionAge,
+                                           uint8_t tenuringThreshold,
+                                           uint32_t edenWeightPm);
 
 HelixAllocEscalationAction
 HelixPolicy_ChooseAllocEscalation(const HelixAllocEscalationInput *in);

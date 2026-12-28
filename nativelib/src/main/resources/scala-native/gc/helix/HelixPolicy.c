@@ -1338,6 +1338,70 @@ size_t HelixPolicy_ComputeStwSpecialBatch(size_t cursor,
                : HELIX_STW_SPECIAL_SUFFIX_BATCH;
 }
 
+bool HelixPolicy_CanUseIncrementalSpecialHash(size_t startIdx, size_t oldCount,
+                                              size_t tombstones,
+                                              size_t hashCap) {
+    if (hashCap < 4U || (hashCap & (hashCap - 1U)) != 0U || startIdx == 0U ||
+        startIdx >= oldCount) {
+        return false;
+    }
+    size_t oldSuffix = oldCount - startIdx;
+    if (oldSuffix > HELIX_STW_INCREMENTAL_HASH_MAX_SUFFIX) {
+        return false;
+    }
+    if (startIdx <= (SIZE_MAX - 64U) / 2U && oldSuffix > startIdx * 2U + 64U) {
+        return false;
+    }
+    // Pre-verify worst-case post-delete + post-reinsert load factor before
+    // emitting any serial hash deletions inside STW:
+    // - Deleting `[startIdx..oldCount)` leaves `startIdx` live slots and
+    //   `tombstones + oldSuffix` tombstones.
+    // - Re-inserting `suffixLen <= oldSuffix` surviving entries leaves at most
+    //   `startIdx + (tombstones + oldSuffix) + suffixLen <= oldCount +
+    //   tombstones + oldSuffix` occupied/tombstone slots, which must remain
+    //   strictly below `hashCap / 2` (`+ 1 <= hashCap / 2`).
+    size_t halfCap = hashCap >> 1U;
+    if (halfCap <= 1U) {
+        return false;
+    }
+    size_t limit = halfCap - 1U;
+    if (oldCount > limit || tombstones > limit - oldCount ||
+        oldSuffix > limit - oldCount - tombstones) {
+        return false;
+    }
+    return true;
+}
+
+uint32_t HelixPolicy_MaxConcurrentCopyAssist(int resolvedNprocs,
+                                             uint32_t activeWorkers,
+                                             bool chasingMode) {
+    if (activeWorkers == 0U) {
+        return 1U;
+    }
+    if (resolvedNprocs <= 2 && chasingMode) {
+        uint32_t effectiveProcs =
+            resolvedNprocs > 0 ? (uint32_t)resolvedNprocs : 1U;
+        if (activeWorkers >= effectiveProcs) {
+            return 0U;
+        }
+        return 1U;
+    }
+    return HELIX_ASSIST_MAX_CONCURRENT_COPY_MUTATORS;
+}
+
+bool HelixPolicy_IsAgedOrPromotingSurvivor(uint8_t regionAge,
+                                           uint8_t tenuringThreshold,
+                                           uint32_t edenWeightPm) {
+    if (regionAge >= 2U) {
+        return true;
+    }
+    if (regionAge >= 1U && edenWeightPm >= 450U) {
+        uint32_t nextAge = (uint32_t)regionAge + 1U;
+        return nextAge >= (uint32_t)tenuringThreshold;
+    }
+    return false;
+}
+
 HelixAllocEscalationAction
 HelixPolicy_ChooseAllocEscalation(const HelixAllocEscalationInput *in) {
     if (in == NULL) {

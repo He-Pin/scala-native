@@ -600,6 +600,110 @@ int main(void) {
         prodWake, prodSpecEst);
     assert(unitsLarger >= prodUnits);
 
+    // 7. Incremental STW specialObjectHash load-factor pre-check: whenever
+    //    `HelixPolicy_CanUseIncrementalSpecialHash` returns true, the hash
+    //    table is a valid power-of-2 (>= 4), suffix length is strictly bounded
+    //    to `HELIX_STW_INCREMENTAL_HASH_MAX_SUFFIX`, deleting
+    //    `[startIdx..oldCount)` never overflows `tombstones`, and for EVERY
+    //    post-prune `writeIdx` in `[startIdx..oldCount]`, the subsequent
+    //    no-rehash capacity guard (`writeIdx + newTombs <= (hashCap / 2) - 1`)
+    //    is guaranteed to hold without wasting STW deletions.
+    size_t symStart = nondet_size();
+    size_t symOldCnt = nondet_size();
+    size_t symTombs = nondet_size();
+    size_t symHashCap = nondet_size();
+    size_t symWriteIdx = nondet_size();
+#ifndef __CPROVER__
+    symStart = 500U;
+    symOldCnt = 700U;
+    symTombs = 123U;
+    symHashCap = 2048U;
+    symWriteIdx = 650U;
+#endif
+    bool canIncHash = HelixPolicy_CanUseIncrementalSpecialHash(
+        symStart, symOldCnt, symTombs, symHashCap);
+    if (canIncHash) {
+        assert(symHashCap >= 4U && (symHashCap & (symHashCap - 1U)) == 0U);
+        assert(symStart > 0U && symStart < symOldCnt);
+        size_t oldSuffix = symOldCnt - symStart;
+        assert(oldSuffix >= 1U &&
+               oldSuffix <= HELIX_STW_INCREMENTAL_HASH_MAX_SUFFIX);
+        assert(symTombs <= SIZE_MAX - oldSuffix);
+        size_t halfCap = symHashCap >> 1U;
+        assert(halfCap > 1U);
+        size_t newTombs = symTombs + oldSuffix;
+        if (symWriteIdx >= symStart && symWriteIdx <= symOldCnt) {
+            assert(symWriteIdx <= halfCap - 1U);
+            assert(newTombs <= (halfCap - 1U) - symWriteIdx);
+        }
+    } else {
+        // Check that invalid hashCap / empty suffix / >512 suffix are always
+        // rejected (checked explicitly below for clarity).
+        if (symHashCap < 4U || (symHashCap & (symHashCap - 1U)) != 0U ||
+            symStart == 0U || symStart >= symOldCnt) {
+            assert(!canIncHash);
+        }
+    }
+    if (symHashCap < 4U || (symHashCap & (symHashCap - 1U)) != 0U ||
+        symStart == 0U || symStart >= symOldCnt ||
+        (symOldCnt - symStart) > HELIX_STW_INCREMENTAL_HASH_MAX_SUFFIX) {
+        assert(!canIncHash);
+    }
+
+    // 8. Core-aware concurrent copy-assist cap: always bounded by
+    //    `HELIX_ASSIST_MAX_CONCURRENT_COPY_MUTATORS`, preserves 1-mutator
+    //    progress when `activeWorkers == 0`, throttles to 0 on <=2-core hosts
+    //    when chasing GC workers already saturate all cores, and retains full
+    //    2-slot assist on >2-core hosts.
+    int symNprocs = nondet_int32();
+    uint32_t symWorkers = nondet_uint32();
+    bool symChase = nondet_bool();
+#ifndef __CPROVER__
+    symNprocs = 2;
+    symWorkers = 2U;
+    symChase = true;
+#endif
+    uint32_t assistCap =
+        HelixPolicy_MaxConcurrentCopyAssist(symNprocs, symWorkers, symChase);
+    assert(assistCap <= HELIX_ASSIST_MAX_CONCURRENT_COPY_MUTATORS);
+    if (symWorkers == 0U) {
+        assert(assistCap == 1U);
+    } else if (symNprocs > 2 || !symChase) {
+        assert(assistCap == HELIX_ASSIST_MAX_CONCURRENT_COPY_MUTATORS);
+    } else {
+        uint32_t effProcs = (symNprocs > 0) ? (uint32_t)symNprocs : 1U;
+        if (symWorkers >= effProcs) {
+            assert(assistCap == 0U);
+        } else {
+            assert(assistCap == 1U);
+        }
+    }
+
+    // 9. Promoting-survivor weight tier classification: age >= 2 is always
+    // aged,
+    //    age == 0 is never aged, low-survival streaming (`edenWeightPm < 450`)
+    //    never escalates age-1 survivors, and high-survival promoting age-1
+    //    survivors (`1 + 1 >= tenuringThreshold`) are priced at the aged tier.
+    uint8_t symAge = nondet_uint8();
+    uint8_t symTenThresh = nondet_uint8();
+    uint32_t symEdenW = nondet_uint32();
+#ifndef __CPROVER__
+    symAge = 1U;
+    symTenThresh = 2U;
+    symEdenW = 588U;
+#endif
+    bool isAgedSurv =
+        HelixPolicy_IsAgedOrPromotingSurvivor(symAge, symTenThresh, symEdenW);
+    if (symAge == 0U) {
+        assert(!isAgedSurv);
+    } else if (symAge >= 2U) {
+        assert(isAgedSurv);
+    } else if (symEdenW < 450U) {
+        assert(!isAgedSurv);
+    } else {
+        assert(isAgedSurv == (2U >= (uint32_t)symTenThresh));
+    }
+
 #ifdef HELIX_CBMC_BROKEN_MODEL
     // Negative self-test: falsely claim a persistently pinned Young region at
     // `age == 2` never tenures when `pAge1 == 3`; CBMC must synthesize a

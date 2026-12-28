@@ -1402,6 +1402,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     atomic_store_explicit(&heap->phase, HELIX_PHASE_IDLE, memory_order_release);
     atomic_store_explicit(&heap->youngGcBlocked, false, memory_order_release);
     mutex_unlock(&heap->gcCycleLock);
+    HelixHeap_RebuildSpecialHashIfNeeded(heap);
     HelixHeap_DecayFreeRegionsMode(heap, true);
     HelixHeap_NotifyGcProgress(heap);
 

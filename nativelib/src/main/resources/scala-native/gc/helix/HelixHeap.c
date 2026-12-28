@@ -2333,6 +2333,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->specialObjectHashCap = 0;
     heap->specialObjectHashTombstones = 0;
     heap->specialObjectHashSynced = 0;
+    atomic_init(&heap->specialObjectHashNeedsRebuild, false);
     heap->specialOldPrefix = 0;
     heap->stwInitYoungSpecialOldPrefix = SIZE_MAX;
     atomic_init(&heap->specialObjectCountHint, 0U);
@@ -2900,6 +2901,8 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     heap->specialObjectHashCap = 0U;
     heap->specialObjectHashTombstones = 0U;
     heap->specialObjectHashSynced = 0U;
+    atomic_store_explicit(&heap->specialObjectHashNeedsRebuild, false,
+                          memory_order_relaxed);
     heap->specialOldPrefix = 0U;
     {
         HelixSpecialChunk *pending = atomic_exchange_explicit(
@@ -3160,6 +3163,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->specialObjectCountHint,
                           heap->specialObjectCount, memory_order_relaxed);
     heap->specialObjectHashSynced = SIZE_MAX;
+    atomic_store_explicit(&heap->specialObjectHashNeedsRebuild, true,
+                          memory_order_release);
     atomic_store_explicit(&heap->stwResumedSpecials, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->stwResumedOldPrefixSpecials, 0U,
                           memory_order_relaxed);
@@ -7008,10 +7013,30 @@ static void helixRebuildSpecialHashForMinCapLocked(HelixHeap *heap,
     atomic_store_explicit(&heap->specialObjectCountHint, outIdx,
                           memory_order_relaxed);
     heap->specialObjectHashSynced = outIdx;
+    atomic_store_explicit(&heap->specialObjectHashNeedsRebuild, false,
+                          memory_order_release);
 }
 
 void HelixHeap_RebuildSpecialHashLocked(HelixHeap *heap) {
     helixRebuildSpecialHashForMinCapLocked(heap, 0U);
+}
+
+void HelixHeap_RebuildSpecialHashIfNeeded(HelixHeap *heap) {
+    if (heap == NULL ||
+        LIKELY(!atomic_load_explicit(&heap->specialObjectHashNeedsRebuild,
+                                     memory_order_acquire))) {
+        return;
+    }
+    helix_mutex_lock(&heap->specialObjectsLock);
+    if (heap->specialObjectCount > 0U &&
+        (heap->specialObjectHash == NULL ||
+         heap->specialObjectHashSynced != heap->specialObjectCount)) {
+        HelixHeap_RebuildSpecialHashLocked(heap);
+    } else {
+        atomic_store_explicit(&heap->specialObjectHashNeedsRebuild, false,
+                              memory_order_release);
+    }
+    helix_mutex_unlock(&heap->specialObjectsLock);
 }
 
 void HelixHeap_SpecialHashDeleteLocked(HelixHeap *heap, Object *obj) {

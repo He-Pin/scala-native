@@ -128,6 +128,8 @@ _NUMERIC_DIAG_KEYS: Set[str] = {
     "wall",
     "cpu",
     "wBuckets",
+    "stalled",
+    "chase",
 }
 _COMPATIBLE_SUB_TAGS: Dict[str, Set[str]] = {
     "young_stw": {"HELIX_DIAG_IY", "HELIX_DIAG_FY", "HELIX_DIAG_RY"},
@@ -250,6 +252,8 @@ def _empty_telemetry() -> Dict[str, Any]:
         "alloc_stall_sum_ms": 0.0,
         "alloc_stall_max_ms": 0.0,
         "same_bucket_stack_events": 0,
+        "stalled_thrash_events": 0,
+        "stalled_max": 0,
     }
 
 
@@ -269,6 +273,7 @@ def _merge_telemetry(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
         "yc_reserve_pinch_events",
         "alloc_stall_count",
         "same_bucket_stack_events",
+        "stalled_thrash_events",
     ):
         dst[k] = int(dst.get(k, 0)) + int(src.get(k, 0))
     for k in (
@@ -302,6 +307,7 @@ def _merge_telemetry(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
         "yc_max_perm_pin_old",
         "yc_count_max",
         "yc_total_promo_kb_max",
+        "stalled_max",
     ):
         dst[k] = max(int(dst.get(k, 0)), int(src.get(k, 0)))
 
@@ -363,6 +369,11 @@ def parse_diag_stderr(
         if woke_cnt >= 2 and woke_buckets == 1:
             telem["same_bucket_stack_events"] += 1
             causes["SCHED_SAME_CPU_MUTATOR_STACKING"] += 1
+        stalled_cnt = _as_int(ev.get("stalled", 0))
+        if stalled_cnt > telem["stalled_max"]:
+            telem["stalled_max"] = stalled_cnt
+        if cause == "TTSP_STALLED_MUTATOR_THRASH":
+            telem["stalled_thrash_events"] += 1
         telem["arm_sum_ms"] = round(telem["arm_sum_ms"] + arm_ms, 6)
         telem["arm_max_ms"] = max(telem["arm_max_ms"], arm_ms)
         telem["heavy_sum_ms"] = round(telem["heavy_sum_ms"] + heavy_ms, 6)
@@ -571,6 +582,10 @@ def classify_diag_event(ev: Dict[str, Any]) -> str:
             return "TTSP_VM_ARM_OR_MEMBARRIER"
         if (drains > 0 or steals > 0) and poll_ms >= 0.35 * ttsp:
             return "TTSP_RECLAIM_CONTENTION_STRAGGLER"
+        stalled = _as_int(ev.get("stalled", 0))
+        first_act = _as_int(ev.get("firstAct", 0))
+        if ttsp >= 0.50 and stalled >= 2 and first_act >= 2 and poll_ms >= 0.35 * ttsp:
+            return "TTSP_STALLED_MUTATOR_THRASH"
         return "TTSP_POLL_STRAGGLER"
 
     if join_ms >= 0.40 and join_ms >= 0.40 * max(work, 0.001):
@@ -2260,6 +2275,27 @@ def run_self_test() -> int:
         assert r10_diag["causes"].get("WORK_YOUNG_FINISH_SPECIAL_WEAK") == 1, r10_diag["causes"]
         assert r10_diag["causes"].get("WORK_FINAL_MARK_VT_STACKS") == 1, r10_diag["causes"]
         assert r10_diag["causes"].get("CONC_OLD_DOMINATED_TINY_YOUNG_THRASH") == 1, r10_diag["causes"]
+
+        # 8f. Verify TTSP_STALLED_MUTATOR_THRASH triggers when stalled mutators
+        #     bounce back into Managed (`stalled>=2 && firstAct>=2 && ttsp>=0.5ms`),
+        #     and does NOT trigger when stalled mutators stay Unmanaged (`firstAct=0`).
+        r11_err = tdir / "r11_stalled_thrash.stderr.log"
+        r11_err.write_text(
+            "[HELIX_DIAG_STW] phase=young_stw total=2.010ms ttsp=1.950ms work=0.060ms "
+            "(preRel=0.055 disarm=0.005 wake=0.000 post=0.000 woke=18 | arm=0.015 heavy=0.002 "
+            "poll=1.920 firstAct=18/34 yields=12 maxStrag=1.900 | stwW=2 join=0.000 concW=0 "
+            "drains=0 steals=0 | stalled=24 chase=1 free=12/512)\n"
+            "[HELIX_DIAG_STW] phase=young_stw total=0.720ms ttsp=0.680ms work=0.040ms "
+            "(preRel=0.038 disarm=0.002 wake=0.000 post=0.000 woke=0 | arm=0.000 heavy=0.001 "
+            "poll=0.675 firstAct=0/34 yields=1 maxStrag=0.670 | stwW=2 join=0.000 concW=0 "
+            "drains=0 steals=0 | stalled=24 chase=1 free=12/512)\n"
+        )
+        r11_diag = parse_diag_stderr(r11_err)
+        assert r11_diag["diag_parse_errors"] == 0, r11_diag
+        assert r11_diag["causes"].get("TTSP_STALLED_MUTATOR_THRASH") == 1, r11_diag["causes"]
+        assert r11_diag["causes"].get("TTSP_POLL_STRAGGLER") == 1, r11_diag["causes"]
+        assert r11_diag["telemetry"]["stalled_thrash_events"] == 1, r11_diag["telemetry"]
+        assert r11_diag["telemetry"]["stalled_max"] == 24, r11_diag["telemetry"]
 
         # 9. On Linux, verify LD_PRELOAD sysconf + sched_getaffinity shim live
         if sys.platform.startswith("linux") and (
