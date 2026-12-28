@@ -6,11 +6,13 @@
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #endif
+#ifndef HELIX_TEST_HAS_TSAN
 #if defined(__SANITIZE_THREAD__)
 #define HELIX_TEST_HAS_TSAN 1
 #elif defined(__has_feature)
 #if __has_feature(thread_sanitizer)
 #define HELIX_TEST_HAS_TSAN 1
+#endif
 #endif
 #endif
 #if defined(__SANITIZE_ADDRESS__)

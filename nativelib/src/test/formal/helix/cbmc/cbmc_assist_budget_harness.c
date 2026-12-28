@@ -258,7 +258,9 @@ int main(void) {
             uint64_t ceilNeed = (weightedMilliR + 999ULL) / 1000ULL;
             uint64_t ageSlack =
                 maxPromo > 2U ? (uint64_t)(maxPromo - 2U) : 0ULL;
-            uint64_t slack = (uint64_t)workers + ageSlack + 2ULL;
+            uint64_t fragSlack = ceilNeed >> 4;
+            uint64_t slack =
+                (uint64_t)workers * 2ULL + ageSlack + 2ULL + fragSlack;
             assert(growableR == 0U ||
                    (uint64_t)growableR <
                        ceilNeed + slack + (uint64_t)csetCount);

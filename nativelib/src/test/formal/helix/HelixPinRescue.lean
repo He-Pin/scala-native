@@ -2057,5 +2057,234 @@ theorem legacy_small_stalls_bypass_counterexample :
     chooseAllocEscalation 10 9 2 stripes oldR false false false true = .fullStw := by
   decide
 
+/-! ## 8. Cold-Start Nursery-Cap Enforcement & Proportional PLAB-Fragmentation To-Space Safety
+
+Machine-checked unbounded proofs (zero `sorry`, zero `Classical.choice`) for:
+1. `HelixPolicy_ShouldTriggerYoungGC` cold-start (`youngGcCount == 0`) honoring
+   both explicit `maxYoungCapRegions` and the `>= 4 GiB` calibration cap
+   (`autoCapBytes / 2`, i.e., `1 GiB` for `4-16G`, `2 GiB` for `32G`, `4 GiB`
+   for `64G+`) so uncalibrated prefill bursts never accumulate `3.4-16 GiB`
+   before Young GC #0 measures `youngSurvivalPermille` and `estimatedYoungGcNs`.
+2. `HelixPolicy_ComputeYoungCSetBudget` & `HelixPolicy_ComputeYoungToSpaceReserve`
+   using:
+   - `coldStartFloor = 1000` (100% survival) when `youngGcCount == 0 ∧ nearMaxCap`,
+   - `plabSlack = min(toSpaceBudget / 4, 2 * workers + ageSlack + 2 + toSpaceBudget / 16)`
+     so chasing-worker open pools (`2 * workers`) + dual-pool (`OLD`/`OLD_LEAF`/
+     `SURVIVOR`) proportional fragmentation (`6.25%`) are strictly absorbed inside
+     `toSpaceBudget`, guaranteeing `csetCount + frag(csetCount) + fixedSlack <=
+     toSpaceBudget <= freeNow` (zero Young Evac Abort even at 100% survival!). -/
+
+def autoNurseryCapBytesGb (heapMaxGb : Nat) : Nat :=
+  if heapMaxGb > 32 then 8 else if heapMaxGb > 16 then 4 else 2
+
+/-- Constructive model of `coldCapR` in `HelixPolicy_ShouldTriggerYoungGC`
+    (`youngGcCount == 0`, in regions, given `nurseryCapR` and `calibCapR`).
+    Matches `HelixPolicy.c` 1:1: explicit `maxYoungCapRegions` (`explicitCap = true`)
+    always takes precedence; in auto mode (`explicitCap = false` and
+    `maxYoungRatioExplicit = false`) on `>= 4 GiB` heaps, cycle #0 caps at
+    `calibCapR = (autoCapBytes / 2) >> regionShift`. -/
+def computeColdStartCapR (nurseryCapR calibCapR : Nat)
+    (explicitCap maxYoungRatioExplicit : Bool) (heapMaxGb : Nat) : Nat :=
+  if !explicitCap && !maxYoungRatioExplicit && heapMaxGb ≥ 4 && calibCapR ≥ 8 && calibCapR < nurseryCapR then
+    calibCapR
+  else
+    nurseryCapR
+
+def shouldTriggerColdStart (evacuableYoungR nurseryCapR calibCapR : Nat)
+    (explicitCap maxYoungRatioExplicit : Bool) (heapMaxGb : Nat) : Bool :=
+  let coldCap := computeColdStartCapR nurseryCapR calibCapR explicitCap maxYoungRatioExplicit heapMaxGb
+  evacuableYoungR ≥ 4 && evacuableYoungR ≥ coldCap
+
+/-- Constructive model of proportional + chasing-worker `plabSlack` in
+    `HelixPolicy_ComputeYoungCSetBudget`. -/
+def computePlabSlack (toSpaceBudget workers maxPromotionAge : Nat) : Nat :=
+  if toSpaceBudget < 8 then 0
+  else
+    let effW := if workers > 0 then workers else 1
+    let ageSlack := if maxPromotionAge > 2 then maxPromotionAge - 2 else 0
+    let fragSlack := toSpaceBudget / 16
+    let rawSlack := effW * 2 + ageSlack + 2 + fragSlack
+    let maxSlack := toSpaceBudget / 4
+    natMin rawSlack maxSlack
+
+def computeColdStartNearCapMaxCSet (toSpaceBudget workers maxPromotionAge : Nat) : Nat :=
+  let slack := computePlabSlack toSpaceBudget workers maxPromotionAge
+  let usable := toSpaceBudget - slack
+  let minC := natMin 4 toSpaceBudget
+  natMax usable minC
+
+def computeYoungReserve100 (csetCount toSpaceBudget freeNow workers maxPromotionAge : Nat) : Nat :=
+  let effW := if workers > 0 then workers else 1
+  let ageSlack := if maxPromotionAge > 2 then maxPromotionAge - 2 else 0
+  let need := csetCount + effW * 2 + ageSlack + 2 + csetCount / 16
+  natMin (natMin need toSpaceBudget) freeNow
+
+/-- Theorem 8.1 (Cold-Start Cap Enforcement):
+    On `youngGcCount == 0`, whenever `evacuableYoungR >= 4`:
+    1. Any explicit/auto `nurseryCapR` is strictly enforced (`evacuableYoungR >= nurseryCapR -> trigger = true`);
+    2. In auto mode (`explicitCap = false`, `maxYoungRatioExplicit = false`) on
+       `>= 4 GiB` heaps, the half-auto calibration cap `calibCapR >= 8` is ALSO
+       strictly enforced (`evacuableYoungR >= calibCapR -> trigger = true`);
+    3. Explicit user `maxYoungCapRegions` (`explicitCap = true`) always takes
+       precedence over the half-auto calibration cap (`coldCap = nurseryCapR`). -/
+theorem cold_start_respects_nursery_and_calibration_cap
+    (evacuableYoungR nurseryCapR calibCapR heapMaxGb : Nat)
+    (explicitCap maxYoungRatioExplicit : Bool)
+    (hEvac4 : evacuableYoungR ≥ 4) :
+    (evacuableYoungR ≥ nurseryCapR →
+      shouldTriggerColdStart evacuableYoungR nurseryCapR calibCapR explicitCap maxYoungRatioExplicit heapMaxGb = true) ∧
+    (explicitCap = false → maxYoungRatioExplicit = false → heapMaxGb ≥ 4 → calibCapR ≥ 8 → evacuableYoungR ≥ calibCapR →
+      shouldTriggerColdStart evacuableYoungR nurseryCapR calibCapR explicitCap maxYoungRatioExplicit heapMaxGb = true) ∧
+    (explicitCap = true →
+      computeColdStartCapR nurseryCapR calibCapR explicitCap maxYoungRatioExplicit heapMaxGb = nurseryCapR) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hGe
+    unfold shouldTriggerColdStart computeColdStartCapR
+    by_cases hc : (!explicitCap && !maxYoungRatioExplicit && decide (heapMaxGb ≥ 4) && decide (calibCapR ≥ 8) && decide (calibCapR < nurseryCapR)) = true
+    · simp only [hc, ↓reduceIte]
+      have hLt : calibCapR < nurseryCapR := by
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+        exact hc.2
+      simp only [Bool.and_eq_true, decide_eq_true_eq]
+      exact ⟨hEvac4, by omega⟩
+    · simp only [hc, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq]
+      exact ⟨hEvac4, hGe⟩
+  · intro hNoExpCap hExp hGb hCal8 hGeCal
+    unfold shouldTriggerColdStart computeColdStartCapR
+    by_cases hLt : calibCapR < nurseryCapR
+    · have hc : (!explicitCap && !maxYoungRatioExplicit && decide (heapMaxGb ≥ 4) && decide (calibCapR ≥ 8) && decide (calibCapR < nurseryCapR)) = true := by
+        simp [hNoExpCap, hExp, hGb, hCal8, hLt]
+      simp only [hc, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq]
+      exact ⟨hEvac4, hGeCal⟩
+    · have hc : (!explicitCap && !maxYoungRatioExplicit && decide (heapMaxGb ≥ 4) && decide (calibCapR ≥ 8) && decide (calibCapR < nurseryCapR)) = false := by
+        simp [hLt]
+      simp only [hc, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq]
+      exact ⟨hEvac4, by omega⟩
+  · intro hExpCap
+    unfold computeColdStartCapR
+    simp [hExpCap]
+
+/-- Theorem 8.2 (PLAB + Dual-Pool Fragmentation Slack Bounds):
+    For ALL `toSpaceBudget`, `workers`, and `maxPromotionAge`:
+    1. `plabSlack <= toSpaceBudget / 4` (never starves To-Space below 75% usable);
+    2. Whenever `toSpaceBudget >= 8` and `2*effW + ageSlack + 2 <= 3 * (toSpaceBudget / 16)`,
+       `plabSlack` strictly covers BOTH chasing-worker open pools (`2 * effW + ageSlack + 2`)
+       AND `1/16` (`6.25%`) proportional fragmentation overhead! -/
+theorem plab_slack_bounds_and_dual_pool_headroom
+    (toSpaceBudget workers maxPromotionAge : Nat) :
+    computePlabSlack toSpaceBudget workers maxPromotionAge ≤ toSpaceBudget / 4 ∧
+    (toSpaceBudget ≥ 8 →
+      let effW := if workers > 0 then workers else 1
+      let ageSlack := if maxPromotionAge > 2 then maxPromotionAge - 2 else 0
+      effW * 2 + ageSlack + 2 + toSpaceBudget / 16 ≤ toSpaceBudget / 4 →
+      computePlabSlack toSpaceBudget workers maxPromotionAge =
+        effW * 2 + ageSlack + 2 + toSpaceBudget / 16) := by
+  constructor
+  · unfold computePlabSlack
+    by_cases hLt : toSpaceBudget < 8
+    · simp only [hLt, ↓reduceIte]; omega
+    · simp only [hLt, ↓reduceIte, natMin]
+      by_cases hCmp :
+          ((if workers > 0 then workers else 1) * 2 +
+            (if maxPromotionAge > 2 then maxPromotionAge - 2 else 0)) + 2 +
+            toSpaceBudget / 16 ≤ toSpaceBudget / 4
+      · simp only [hCmp, ↓reduceIte]
+      · simp only [hCmp, ↓reduceIte]; exact Nat.le_refl _
+  · intro hGe8
+    dsimp only
+    intro hFit
+    unfold computePlabSlack
+    have hNotLt : ¬ (toSpaceBudget < 8) := by omega
+    simp only [hNotLt, ↓reduceIte, natMin, hFit, ↓reduceIte]
+
+/-- Theorem 8.3 (Cold-Start Near-Cap 100%-Survival Zero-Evac-Abort Guarantee):
+    On any fixed or near-ceiling heap (`nearMaxCap`, `toSpaceBudget <= freeNow`)
+    where `toSpaceBudget >= 8` and fixed slack fits within `3/16` of `toSpaceBudget`,
+    for EVERY `csetCount <= computeColdStartNearCapMaxCSet toSpaceBudget workers maxPromotionAge`:
+    even at **100% live survival** plus `6.25%` (`csetCount / 16`) dual-pool PLAB
+    fragmentation plus `2 * effW + ageSlack + 2` chasing-worker open regions, the
+    total To-Space demand fits strictly inside `toSpaceBudget <= freeNow` AND is
+    fully protected by `computeYoungReserve100` (zero Young Evac Abort!). -/
+theorem cold_start_near_cap_zero_evac_abort
+    (toSpaceBudget freeNow workers maxPromotionAge csetCount : Nat)
+    (hFree : toSpaceBudget ≤ freeNow)
+    (hBud8 : toSpaceBudget ≥ 8)
+    (hSlackFit :
+      (if workers > 0 then workers else 1) * 2 +
+      (if maxPromotionAge > 2 then maxPromotionAge - 2 else 0) + 2 +
+      toSpaceBudget / 16 ≤ toSpaceBudget / 4)
+    (hCSet : csetCount ≤ computeColdStartNearCapMaxCSet toSpaceBudget workers maxPromotionAge) :
+    let effW := if workers > 0 then workers else 1
+    let ageSlack := if maxPromotionAge > 2 then maxPromotionAge - 2 else 0
+    let totalDemand := csetCount + effW * 2 + ageSlack + 2 + csetCount / 16
+    totalDemand ≤ toSpaceBudget ∧
+    totalDemand ≤ freeNow ∧
+    computeYoungReserve100 csetCount toSpaceBudget freeNow workers maxPromotionAge = totalDemand := by
+  dsimp only
+  have hSlackEq := (plab_slack_bounds_and_dual_pool_headroom toSpaceBudget workers maxPromotionAge).2 hBud8 hSlackFit
+  have hSLe : computePlabSlack toSpaceBudget workers maxPromotionAge ≤ toSpaceBudget / 4 :=
+    (plab_slack_bounds_and_dual_pool_headroom toSpaceBudget workers maxPromotionAge).1
+  have hMaxEq :
+      computeColdStartNearCapMaxCSet toSpaceBudget workers maxPromotionAge =
+        toSpaceBudget - computePlabSlack toSpaceBudget workers maxPromotionAge := by
+    unfold computeColdStartNearCapMaxCSet
+    simp only [natMax, natMin]
+    split <;> split <;> omega
+  rw [hMaxEq, hSlackEq] at hCSet
+  have hFragLe : csetCount / 16 ≤ toSpaceBudget / 16 := by omega
+  have hDemLeBud :
+      csetCount + (if workers > 0 then workers else 1) * 2 +
+      (if maxPromotionAge > 2 then maxPromotionAge - 2 else 0) + 2 + csetCount / 16 ≤ toSpaceBudget := by
+    omega
+  refine ⟨hDemLeBud, by omega, ?_⟩
+  unfold computeYoungReserve100
+  dsimp only
+  unfold natMin
+  by_cases h1 :
+      csetCount + (if workers > 0 then workers else 1) * 2 +
+      (if maxPromotionAge > 2 then maxPromotionAge - 2 else 0) + 2 + csetCount / 16 ≤ toSpaceBudget
+  · simp only [h1, ↓reduceIte]
+    have h2 :
+        csetCount + (if workers > 0 then workers else 1) * 2 +
+        (if maxPromotionAge > 2 then maxPromotionAge - 2 else 0) + 2 + csetCount / 16 ≤ freeNow := by
+      omega
+    simp only [h2, ↓reduceIte]
+  · exfalso; exact h1 hDemLeBud
+
+/-- Constructive counterexample reproducing the exact `12 GiB` (`1536 x 8 MiB`)
+    cold-start prefill failure (`freeNow = 612, reserveR = 96, toSpaceBudget = 440,
+    workers = 4, maxPromotionAge = 8`):
+    - Legacy `youngGcCount == 0` bypassed `nurseryCapR = 256` and waited until
+      `384+` regions (`3.0+ GiB`) instead of triggering calibration at `128` (`1 GiB`).
+    - Legacy `plabSlack = 4 + 6 + 2 = 12` allowed `maxCSet = 428` (`424` in CSet),
+      leaving only `12` slack regions (< `49` actual dual-pool/chasing-worker slack),
+      so `391 + 49 = 440` exhausted `free` and emergency-pinned 92 regions (`125.5 ms`).
+    - Updated policy triggers calibration at `128` regions (`1 GiB`), budgets
+      `plabSlack = 43` (`usableToSpace = 397`), and strictly protects `397 + 16 + 24 = 437 <= 440`. -/
+theorem legacy_12g_cold_start_and_tiny_slack_counterexample :
+    let toSpaceBudget := 440
+    let freeNow := 612
+    let workers := 4
+    let maxPromo := 8
+    let legacySlack := workers + (maxPromo - 2) + 2
+    let legacyUsable := toSpaceBudget - legacySlack
+    let newSlack := computePlabSlack toSpaceBudget workers maxPromo
+    let newMaxCSet := computeColdStartNearCapMaxCSet toSpaceBudget workers maxPromo
+    -- 1. Legacy slack (12) vs actual 12G copy+overhead (391 + 49 = 440 > 428)
+    legacySlack = 12 ∧
+    legacyUsable = 428 ∧
+    -- 2. New policy: 12G auto cold-start calibration cap = 128 regions (1 GiB), NOT 384 (3 GiB)
+    computeColdStartCapR 256 128 false false 12 = 128 ∧
+    shouldTriggerColdStart 128 256 128 false false 12 = true ∧
+    shouldTriggerColdStart 127 256 128 false false 12 = false ∧
+    -- Explicit user cap (e.g. 256) takes precedence on cycle #0:
+    computeColdStartCapR 256 128 true false 12 = 256 ∧
+    -- 3. New slack = 43, newMaxCSet = 397, full 100%-live + fragmentation demand = 437 <= 440 <= 612
+    newSlack = 43 ∧
+    newMaxCSet = 397 ∧
+    computeYoungReserve100 newMaxCSet toSpaceBudget freeNow workers maxPromo = 437 ∧
+    437 ≤ toSpaceBudget := by
+  decide
+
 end HelixPinRescue
 

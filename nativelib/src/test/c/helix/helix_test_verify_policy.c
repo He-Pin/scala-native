@@ -7459,3 +7459,432 @@ void test_weighted_young_budget_and_fast_stw_rescue_scrub(void) {
            "abort-aware survival metrics, & word-batched STW rescue/scrub "
            "OK)\n");
 }
+
+// =============================================================================
+// Test 108: O(1) Init-Young STW `HELIX_REGION_FLAG_YOUNG_FULL_SCAN`, Deferred
+//           Card-Scan / In-Place Tenured Cleanup & Cold-Start Nursery-Cap /
+//           Proportional PLAB-Slack Budget Safety
+// =============================================================================
+static _Atomic(uintptr_t) t106PinHolderRoot;
+
+NOINLINE static uintptr_t test106SeedPinnedYoungAndCleanEdge(
+    uint64_t nodeId, uintptr_t obfMask, uint32_t *outPinRegionId,
+    size_t *outCleanCard, size_t *outDirtyCard, bool markSeparateDirtyCard) {
+    // Allocate a 256-slot Object[] (> 1 KiB -> spans >= 2 distinct 512B cards)
+    // inside a fresh Young region `rPin` and permanently pin it.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    ArrayHeader *holder = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, 256U, sizeof(HelixRef_t));
+    assert(holder != NULL);
+    helixStoreRef(&t106PinHolderRoot, holder);
+    scalanative_GC_helix_pin(holder);
+    uint32_t rPin = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)holder);
+    assert(atomic_load_explicit(&helixHeap.regions[rPin].state,
+                                memory_order_acquire) == HELIX_REGION_YOUNG);
+
+    // Force target node into a separate unpinned Young region `rTarget`.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *target = allocNode(nodeId);
+    assert(target != NULL);
+    uint32_t rTarget = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)target);
+    assert(rTarget != rPin);
+    assert(atomic_load_explicit(&helixHeap.regions[rTarget].state,
+                                memory_order_acquire) == HELIX_REGION_YOUNG);
+
+    // Write `holder[0] = target` and explicitly clear `cardTable` for card 0
+    // to `HELIX_CARD_CLEAN` so ONLY `HELIX_REGION_FLAG_YOUNG_FULL_SCAN` can
+    // discover and update the edge during Young GC.
+    ArrayHeader *hCur = (ArrayHeader *)helixLoadRef(&t106PinHolderRoot);
+    HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(hCur + 1);
+    HelixSlot_Store(&slots[0], false, (uintptr_t)target, memory_order_release);
+    size_t cClean = HelixHeap_CardIndex(&helixHeap, (uintptr_t)&slots[0]);
+    size_t cDirty = HelixHeap_CardIndex(&helixHeap, (uintptr_t)&slots[200]);
+    assert(cDirty != cClean);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.cardTable[cClean],
+                          HELIX_CARD_CLEAN, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.cardTable[cDirty],
+                          markSeparateDirtyCard ? HELIX_CARD_DIRTY
+                                                : HELIX_CARD_CLEAN,
+                          memory_order_release);
+
+    uintptr_t origTargetObf = (uintptr_t)target ^ obfMask;
+    *outPinRegionId = rPin;
+    *outCleanCard = cClean;
+    *outDirtyCard = cDirty;
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    return origTargetObf;
+}
+
+NOINLINE static uintptr_t test106VerifyHolder(uint64_t expectedNodeId,
+                                              uintptr_t obfMask) {
+    ArrayHeader *hCur = (ArrayHeader *)helixLoadRef(&t106PinHolderRoot);
+    assert(hCur != NULL);
+    HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(hCur + 1);
+    TestNode *moved =
+        (TestNode *)HelixSlot_Load(&slots[0], false, memory_order_acquire);
+    assert(moved != NULL);
+    assert(moved->id == expectedNodeId);
+    return (uintptr_t)moved ^ obfMask;
+}
+
+NOINLINE static uint32_t test106AllocTransientOnlyPinned(void) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    ArrayHeader *onlyPinned = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, 16U, sizeof(HelixRef_t));
+    assert(onlyPinned != NULL);
+    helixStoreRef(&t106PinHolderRoot, onlyPinned);
+    uint32_t rOnly = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)onlyPinned);
+    HelixRegion_AddTransientPin(&helixHeap.regions[rOnly]);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    return rOnly;
+}
+
+NOINLINE static uint32_t test106TransientPinTargetFromHolder(void) {
+    ArrayHeader *hSkip = (ArrayHeader *)helixLoadRef(&t106PinHolderRoot);
+    assert(hSkip != NULL);
+    HelixAtomicRef_t *skipSlots = (HelixAtomicRef_t *)(hSkip + 1);
+    uintptr_t skipTargetAddr =
+        HelixSlot_Load(&skipSlots[0], false, memory_order_acquire);
+    assert(skipTargetAddr != 0U);
+    uint32_t rTargetSkip = HelixHeap_RegionIndex(&helixHeap, skipTargetAddr);
+    HelixRegion_AddTransientPin(&helixHeap.regions[rTargetSkip]);
+    return rTargetSkip;
+}
+
+NOINLINE void test_young_full_scan_flag_and_cold_start_budget_safety(void) {
+    printf("[Test 108] O(1) Init-Young YOUNG_FULL_SCAN flag, tenured/skip "
+           "cleanup & cold-start nursery-cap / PLAB-slack budget...\n");
+
+    // 1. Pure policy checks: cold-start (`youngGcCount == 0`) calibration cap
+    //    and proportional chasing-worker PLAB slack (reproducing the 12G
+    //    prefill burst parameters).
+#if UINTPTR_MAX == UINT64_MAX
+    {
+        HelixYoungTriggerInput y12 = {0};
+        y12.committed = 1536U;
+        y12.maxRegions = 1536U;
+        y12.minRegions = 1536U;
+        y12.regionShift = 23U; // 8 MiB -> 12 GiB fixed
+        y12.regionSize = (size_t)8U << 20;
+        y12.heapMaxBytes = (size_t)12ULL << 30;
+        y12.youngGcCount = 0ULL;
+        y12.youngSurvivalPermille = 800U;
+        y12.youngSurvivalPeakPermille = 800U;
+        y12.estimatedYoungGcNs = 1000000ULL;
+        y12.maxRecentYoungGcNs = 1000000ULL;
+        y12.youngTriggerRatio = 0.25;
+        y12.minYoungRatio = 0.25;
+        y12.maxYoungRatio = 0.50;
+        y12.maxYoungCapRegions = 0U;
+        y12.softMaxCeiling = 1536U;
+        // Auto mode (`maxYoungCapRegions == 0U`): 127 regions (< 1 GiB) stays
+        // silent; 128 regions (1 GiB) MUST trigger calibration Young GC #0
+        // instead of waiting for 384 (3 GiB).
+        y12.youngR = 127U;
+        y12.freeR = 1536U - 127U;
+        assert(!HelixPolicy_ShouldTriggerYoungGC(&y12));
+        y12.youngR = 128U;
+        y12.freeR = 1536U - 128U;
+        assert(HelixPolicy_ShouldTriggerYoungGC(&y12));
+        // Explicit user cap larger than 1 GiB (256 regions = 2 GiB) MUST take
+        // precedence over auto half-cap calibration on cycle #0.
+        y12.maxYoungCapRegions = 256U;
+        assert(!HelixPolicy_ShouldTriggerYoungGC(&y12));
+        y12.youngR = 256U;
+        y12.freeR = 1536U - 256U;
+        assert(HelixPolicy_ShouldTriggerYoungGC(&y12));
+        // Explicit user cap smaller than 1 GiB (64 regions = 512 MiB) MUST also
+        // be enforced on cycle #0 (with 63 staying silent).
+        y12.maxYoungCapRegions = 64U;
+        y12.youngR = 63U;
+        y12.freeR = 1536U - 63U;
+        assert(!HelixPolicy_ShouldTriggerYoungGC(&y12));
+        y12.youngR = 64U;
+        y12.freeR = 1536U - 64U;
+        assert(HelixPolicy_ShouldTriggerYoungGC(&y12));
+    }
+#endif
+    {
+        HelixYoungBudgetInput bIn = {
+            .committed = 1536U,
+            .freeNow = 612U,
+            .growableR = 0U,
+            .reserveR = 96U,
+            .youngSurvivalPermille = 800U,
+            .youngSurvivalPeakPermille = 800U,
+            .youngGcCount = 0ULL,
+            .normalWorkers = 4U,
+            .maxPromotionAge = 8U,
+        };
+        HelixYoungBudgetOutput bOut = {0};
+        HelixPolicy_ComputeYoungCSetBudget(&bIn, &bOut);
+        assert(bOut.estSurv == 1.0);
+        assert(bOut.toSpaceBudgetCap == 440U);
+        assert(bOut.maxYoungCSet == 397U);
+        HelixYoungToSpaceReserveInput rIn = {
+            .committed = 1536U,
+            .freeNow = 612U,
+            .growableR = 0U,
+            .reserveR = 96U,
+            .csetCount = bOut.maxYoungCSet,
+            .estSurv = bOut.estSurv,
+            .toSpaceBudgetCap = bOut.toSpaceBudgetCap,
+            .youngSurvivalPermille = 800U,
+            .youngSurvivalPeakPermille = 800U,
+            .youngGcCount = 0ULL,
+            .normalWorkers = 4U,
+            .maxPromotionAge = 8U,
+        };
+        uint32_t yRes = HelixPolicy_ComputeYoungToSpaceReserve(&rIn);
+        assert(yRes == 437U && yRes <= bOut.toSpaceBudgetCap &&
+               yRes <= bIn.freeNow);
+        HelixYoungWeightedBudget wb12 = {0};
+        HelixPolicy_ComputeYoungWeightedBudget(&bIn, &bOut, 800U, 800U, &wb12);
+        assert(wb12.edenWeightPm == 1000U && wb12.resEdenWeightPm == 1000U);
+        uint32_t yResW = HelixPolicy_ComputeYoungToSpaceReserveWeighted(
+            &rIn, (uint64_t)bOut.maxYoungCSet * 1000ULL);
+        assert(yResW == 437U && yResW <= bOut.toSpaceBudgetCap &&
+               yResW <= bIn.freeNow);
+    }
+
+    // 2. Live O(1) `HELIX_REGION_FLAG_YOUNG_FULL_SCAN` verification under
+    //    `GC_HELIX_VERIFY=1` across:
+    //    (a) in-place tenured pinned Young -> OLD region with CLEAN card edge,
+    //    (b) `csetCount == 0` early bailout flag cleanup (normal + tenured
+    //    OLD), (c) co-running `oldActive` genuine `DIRTY -> oldDeltaCards`
+    //        preservation (without polluting clean cards!), and
+    //    (d) mid-Young-GC `fork()` child recovery (`HelixHeap_AfterForkChild`)
+    //        preserving `OLD -> Young` edges on an in-place tenured region.
+    HelixHeap_EnsureOldMetadata(&helixHeap);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    quiesceBgGcBegin();
+    // Hold `gcCycleLock` across 2A..2D so no ambient background Old/Full GC
+    // races with deterministic synchronous `CollectYoung` assertions.
+    atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                          memory_order_seq_cst);
+
+    bool prevVerify =
+        atomic_load_explicit(&helixHeap.verifyEnabled, memory_order_acquire);
+    HelixVerify_SetEnabled(&helixHeap, true);
+
+    atomic_store_explicit(&t106PinHolderRoot, 0U, memory_order_release);
+    scalanative_GC_add_roots(&t106PinHolderRoot, &t106PinHolderRoot + 1);
+    const uintptr_t obfMask = (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
+
+    // 2A: Pinned Young region tenured in-place to OLD (`!oldActive`) with CLEAN
+    //     card pointing to unpinned Young CSet target.
+    uint32_t rPinA = UINT32_MAX;
+    size_t cCleanA = 0U, cDirtyA = 0U;
+    uintptr_t origTargetAObf = test106SeedPinnedYoungAndCleanEdge(
+        106001ULL, obfMask, &rPinA, &cCleanA, &cDirtyA, false);
+    scrubStackFrame();
+    bool ranA = HelixCollector_CollectYoung(&helixHeap, true);
+    assert(ranA);
+    assert(atomic_load_explicit(&helixHeap.regions[rPinA].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+    assert(!HelixRegion_HasFlag(&helixHeap.regions[rPinA],
+                                HELIX_REGION_FLAG_YOUNG_FULL_SCAN));
+    uintptr_t movedAObf = test106VerifyHolder(106001ULL, obfMask);
+    assert(movedAObf != origTargetAObf);
+    // Card for `holder[0]` (now OLD -> Young Survivor) must be re-dirtied so a
+    // second Young GC also moves `target` safely.
+    assert(
+        atomic_load_explicit((_Atomic(uint8_t) *)&helixHeap.cardTable[cCleanA],
+                             memory_order_acquire) != HELIX_CARD_CLEAN);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    uintptr_t movedA2Obf = test106VerifyHolder(106001ULL, obfMask);
+    assert(movedA2Obf != movedAObf);
+
+    atomic_store_explicit(&t106PinHolderRoot, 0U, memory_order_release);
+    scrubStackFrame();
+    quiesceBgGcEnd();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                          memory_order_seq_cst);
+
+    // 2B: `csetCount == 0` early bailout (only a transient-pinned Young region
+    //     exists) must clear `HELIX_REGION_FLAG_YOUNG_FULL_SCAN` before
+    //     releasing STW.
+    {
+        uint32_t rOnly = test106AllocTransientOnlyPinned();
+        scrubStackFrame();
+        bool ranZero = HelixCollector_CollectYoung(&helixHeap, true);
+        assert(!ranZero);
+        assert(!HelixRegion_HasFlag(&helixHeap.regions[rOnly],
+                                    HELIX_REGION_FLAG_YOUNG_FULL_SCAN));
+        assert(HelixRegion_ReleaseTransientPin(&helixHeap.regions[rOnly]));
+        atomic_store_explicit(&t106PinHolderRoot, 0U, memory_order_release);
+        scrubStackFrame();
+        quiesceBgGcEnd();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        quiesceBgGcBegin();
+        atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                              memory_order_seq_cst);
+    }
+
+    // 2B2: `csetCount == 0` when a permanently-pinned Young region `rPin` is
+    //      tenured in-place to `OLD` while holding a CLEAN-card reference to a
+    //      transiently-pinned sibling Young region `rTarget`: the skip path
+    //      MUST clear `YOUNG_FULL_SCAN` AND conservatively dirty `rPin`'s
+    //      populated cards so the NEXT Young GC (after `rTarget` unpins) still
+    //      discovers and evacuates `target`.
+    {
+        uint32_t rPinSkip = UINT32_MAX;
+        size_t cCleanSkip = 0U, cDirtySkip = 0U;
+        uintptr_t origSkipObf = test106SeedPinnedYoungAndCleanEdge(
+            106003ULL, obfMask, &rPinSkip, &cCleanSkip, &cDirtySkip, false);
+        // Transiently pin `rTarget` so EVERY Young region is pinned ->
+        // `csetCount == 0`.
+        uint32_t rTargetSkip = test106TransientPinTargetFromHolder();
+        assert(rTargetSkip != rPinSkip);
+        scrubStackFrame();
+        bool ranSkipTenured = HelixCollector_CollectYoung(&helixHeap, true);
+        assert(!ranSkipTenured);
+        assert(atomic_load_explicit(&helixHeap.regions[rPinSkip].state,
+                                    memory_order_acquire) == HELIX_REGION_OLD);
+        assert(!HelixRegion_HasFlag(&helixHeap.regions[rPinSkip],
+                                    HELIX_REGION_FLAG_YOUNG_FULL_SCAN));
+        assert(atomic_load_explicit(
+                   (_Atomic(uint8_t) *)&helixHeap.cardTable[cCleanSkip],
+                   memory_order_acquire) != HELIX_CARD_CLEAN);
+        // Release transient pin on `rTargetSkip`; next Young GC must evacuate
+        // `target` via the conservatively dirtied `rPinSkip` (now OLD) card.
+        assert(
+            HelixRegion_ReleaseTransientPin(&helixHeap.regions[rTargetSkip]));
+        scrubStackFrame();
+        assert(HelixCollector_CollectYoung(&helixHeap, true));
+        uintptr_t movedSkipObf = test106VerifyHolder(106003ULL, obfMask);
+        assert(movedSkipObf != origSkipObf);
+        atomic_store_explicit(&t106PinHolderRoot, 0U, memory_order_release);
+        scrubStackFrame();
+        quiesceBgGcEnd();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        quiesceBgGcBegin();
+        atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                              memory_order_seq_cst);
+    }
+
+    // 2C: Co-running `oldActive == true`: pinned Young stays YOUNG_SURVIVOR,
+    //     clean card `cCleanC` still discovers & evacuates Young CSet target
+    //     WITHOUT polluting `oldDeltaCards[cCleanC]`, while pre-existing
+    //     `HELIX_CARD_DIRTY` on `cDirtyC` IS strictly preserved into
+    //     `oldDeltaCards[cDirtyC]` (never clobbered by legacy YOUNG_ONLY!).
+    uint32_t rPinC = UINT32_MAX;
+    size_t cCleanC = 0U, cDirtyC = 0U;
+    uintptr_t origTargetCObf = test106SeedPinnedYoungAndCleanEdge(
+        106002ULL, obfMask, &rPinC, &cCleanC, &cDirtyC, true);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.oldDeltaCards[cCleanC],
+                          HELIX_CARD_CLEAN, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.oldDeltaCards[cDirtyC],
+                          HELIX_CARD_CLEAN, memory_order_release);
+    atomic_store_explicit(&helixHeap.oldGcActive, true, memory_order_release);
+    scrubStackFrame();
+    bool ranC = HelixCollector_CollectYoung(&helixHeap, true);
+    atomic_store_explicit(&helixHeap.oldGcActive, false, memory_order_release);
+    assert(ranC);
+    assert(atomic_load_explicit(&helixHeap.regions[rPinC].state,
+                                memory_order_acquire) ==
+           HELIX_REGION_YOUNG_SURVIVOR);
+    assert(!HelixRegion_HasFlag(&helixHeap.regions[rPinC],
+                                HELIX_REGION_FLAG_YOUNG_FULL_SCAN));
+    assert(atomic_load_explicit(
+               (_Atomic(uint8_t) *)&helixHeap.oldDeltaCards[cDirtyC],
+               memory_order_acquire) == HELIX_CARD_DIRTY);
+    assert(atomic_load_explicit(
+               (_Atomic(uint8_t) *)&helixHeap.oldDeltaCards[cCleanC],
+               memory_order_acquire) == HELIX_CARD_CLEAN);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.oldDeltaCards[cDirtyC],
+                          HELIX_CARD_CLEAN, memory_order_release);
+    uintptr_t movedCObf = test106VerifyHolder(106002ULL, obfMask);
+    assert(movedCObf != origTargetCObf);
+    atomic_store_explicit(&t106PinHolderRoot, 0U, memory_order_release);
+    scrubStackFrame();
+    quiesceBgGcEnd();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    // 2D: Mid-Young-GC `fork()` child recovery (`HelixHeap_AfterForkChild`):
+    //     an in-place tenured `OLD` region carrying `YOUNG_FULL_SCAN` with a
+    //     CLEAN `cardTable` edge to a Young target MUST have its populated
+    //     cards dirtied before `YOUNG_FULL_SCAN` is cleared so the child's next
+    //     Young GC discovers & evacuates the target without dangling pointers.
+#if !defined(_WIN32) && !defined(HELIX_TEST_HAS_TSAN)
+    {
+        quiesceBgGcBegin();
+        atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                              memory_order_seq_cst);
+        uint32_t rPinF = UINT32_MAX;
+        size_t cCleanF = 0U, cDirtyF = 0U;
+        uintptr_t origForkObf = test106SeedPinnedYoungAndCleanEdge(
+            106004ULL, obfMask, &rPinF, &cCleanF, &cDirtyF, false);
+        quiesceBgGcEnd();
+        fflush(stdout);
+        fflush(stderr);
+        pid_t child = fork();
+        assert(child >= 0);
+        if (child == 0) {
+            // Simulate mid-Young-GC parent state right after Init-Young STW
+            // tenured `rPinF` in-place to `OLD` with `YOUNG_FULL_SCAN` and
+            // swapped `cardTable <-> cardSnapshot` (both CLEAN at `cCleanF`)
+            // before parallel card scanning ran.
+            HelixRegion *rf = &helixHeap.regions[rPinF];
+            atomic_store_explicit(&rf->state, HELIX_REGION_OLD,
+                                  memory_order_relaxed);
+            HelixRegion_SetFlag(rf, HELIX_REGION_FLAG_YOUNG_FULL_SCAN);
+            atomic_store_explicit(
+                (_Atomic(uint8_t) *)&helixHeap.cardTable[cCleanF],
+                HELIX_CARD_CLEAN, memory_order_relaxed);
+            atomic_store_explicit(
+                (_Atomic(uint8_t) *)&helixHeap.cardSnapshot[cCleanF],
+                HELIX_CARD_CLEAN, memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.youngGcActive, true,
+                                  memory_order_relaxed);
+            HelixMutatorThreads_AfterForkChild();
+            HelixHeap_AfterForkChild(&helixHeap);
+            assert(!HelixRegion_HasFlag(rf, HELIX_REGION_FLAG_YOUNG_FULL_SCAN));
+            assert(atomic_load_explicit(
+                       (_Atomic(uint8_t) *)&helixHeap.cardTable[cCleanF],
+                       memory_order_acquire) == HELIX_CARD_DIRTY);
+            scrubStackFrame();
+            bool childRanY = HelixCollector_CollectYoung(&helixHeap, true);
+            assert(childRanY);
+            uintptr_t movedForkObf = test106VerifyHolder(106004ULL, obfMask);
+            assert(movedForkObf != origForkObf);
+            _exit(0);
+        }
+        int status = 0;
+        pid_t waited;
+        do {
+            waited = waitpid(child, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        assert(waited == child);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        atomic_store_explicit(&t106PinHolderRoot, 0U, memory_order_release);
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    }
+#endif
+
+    // Final clean teardown & zero-leak check across all committed regions.
+    atomic_store_explicit(&t106PinHolderRoot, 0U, memory_order_release);
+    scalanative_GC_remove_roots(&t106PinHolderRoot, &t106PinHolderRoot + 1);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    uint32_t commFinal = HelixHeap_CommittedRegions(&helixHeap);
+    for (uint32_t id = 0U; id < commFinal; id++) {
+        assert(!HelixRegion_HasFlag(&helixHeap.regions[id],
+                                    HELIX_REGION_FLAG_YOUNG_FULL_SCAN));
+    }
+    HelixVerify_SetEnabled(&helixHeap, prevVerify);
+
+    printf("  [Test 108] PASS (12G cold-start 1GiB cap + PLAB slack 397/440, "
+           "O(1) YOUNG_FULL_SCAN tenured/skip cleanup & oldActive DIRTY "
+           "preservation OK)\n");
+}

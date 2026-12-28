@@ -2846,9 +2846,33 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                                   HELIX_CSET_NONE, memory_order_relaxed);
         }
         atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
+        // If the parent forked mid-Young-GC after Init-Young STW tenured a
+        // pinned non-leaf Young region in-place to `OLD` and stamped O(1)
+        // `YOUNG_FULL_SCAN` (skipping STW `cardTable` `memset`) BEFORE parallel
+        // card-scan workers swept it, conservatively dirty its populated cards
+        // before clearing `YOUNG_FULL_SCAN` so the forked child's next Young GC
+        // never misses `OLD -> Young` edges from it.
+        if (heap->cardTable != NULL &&
+            HelixRegion_HasFlag(r, HELIX_REGION_FLAG_YOUNG_FULL_SCAN) &&
+            !HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF) &&
+            atomic_load_explicit(&r->state, memory_order_relaxed) ==
+                HELIX_REGION_OLD) {
+            uintptr_t rBase =
+                HelixRegion_Base(heap->heapBase, heap->regionShift, i);
+            size_t usedBytes =
+                HelixRegion_UsedBytes(r, heap->heapBase, heap->regionShift);
+            size_t startCard = HelixHeap_CardIndex(heap, rBase);
+            size_t usedCards =
+                (usedBytes + HELIX_CARD_SIZE - 1U) >> HELIX_CARD_SHIFT;
+            if (usedCards > 0U) {
+                memset(&heap->cardTable[startCard], HELIX_CARD_DIRTY,
+                       usedCards);
+            }
+        }
         HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_LEAF_HIT |
                                      HELIX_REGION_FLAG_HAS_FORWARDED |
-                                     HELIX_REGION_FLAG_RESCUE_SCANNED);
+                                     HELIX_REGION_FLAG_RESCUE_SCANNED |
+                                     HELIX_REGION_FLAG_YOUNG_FULL_SCAN);
         if (atomic_load_explicit(&r->state, memory_order_relaxed) ==
             HELIX_REGION_RECLAIMING) {
             // Preserve HELIX_REGION_FLAG_PRETOUCHED if set so child-side decay

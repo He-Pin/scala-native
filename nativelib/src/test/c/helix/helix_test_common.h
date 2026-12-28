@@ -7,6 +7,16 @@
 #error "Helix GC C tests rely on assert(); build without -DNDEBUG."
 #endif
 
+#ifndef HELIX_TEST_HAS_TSAN
+#if defined(__SANITIZE_THREAD__)
+#define HELIX_TEST_HAS_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define HELIX_TEST_HAS_TSAN 1
+#endif
+#endif
+#endif
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -459,5 +469,6 @@ void test_lockdep_detects_cycles_recursion_and_boundary_leaks(void);
 void test_nocache_slow_path_direct_through_concurrent(void);
 void test_super_region_quad_swar_and_reclaim_contiguity(void);
 void test_weighted_young_budget_and_fast_stw_rescue_scrub(void);
+void test_young_full_scan_flag_and_cold_start_budget_safety(void);
 
 #endif // HELIX_TEST_COMMON_H

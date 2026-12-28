@@ -2266,6 +2266,87 @@ def run_gate_a_self_test() -> None:
         "verified adaptive Old preference, fresh-Old escalation, and bounded 0-reclaim OOM exit."
     )
 
+    # 10. Cold-start (youngGcCount == 0) nursery cap & 12G proportional PLAB slack:
+    #     Legacy youngGcCount == 0 bypassed nurseryCapR (letting 12G accumulate 384+
+    #     regions = 3+ GiB before calibration) and budgeted only `workers + ageSlack + 2 = 12`
+    #     slack regions out of toSpaceBudget=440 (aborting with 49 open/frag regions).
+    y10 = _HelixYoungTriggerInputC(
+        committed=1536,
+        maxRegions=1536,
+        minRegions=1536,
+        regionShift=23,  # 8 MiB regions (12 GiB fixed)
+        regionSize=8 << 20,
+        heapMaxBytes=12 << 30,
+        youngR=128,      # 1 GiB (8.3% < 25% youngTriggerRatio!)
+        freeR=1408,
+        pinnedYoung=0,
+        consecutiveYoungSkips=0,
+        youngGcCount=0,
+        youngSurvivalPermille=800,
+        youngSurvivalPeakPermille=800,
+        estimatedYoungGcNs=1_000_000,
+        maxRecentYoungGcNs=1_000_000,
+        youngAllocRateBps=0,
+        youngTriggerRatio=0.25,
+        minYoungRatio=0.25,
+        maxYoungRatio=0.50,
+        youngTriggerExplicit=0,
+        maxYoungRatioExplicit=0,
+        oldGcActive=0,
+        hasUsableRecycledGaps=0,
+        stressEvacEnabled=0,
+        maxYoungCapRegions=0,
+        softMaxCeiling=1536,
+        climberOffsetPermille=0,
+    )
+    # Just below 1 GiB calibration cap (`youngR = 127 < 128`) MUST stay silent.
+    y10.youngR = 127
+    y10.freeR = 1536 - 127
+    assert _POLICY_LIB.HelixPolicy_ShouldTriggerYoungGC(ctypes.byref(y10)) is False, (
+        "Self-test 10a failed: 12G cold-start spuriously fired below 1 GiB calibration cap"
+    )
+    # Exactly at 1 GiB calibration cap (`youngR = 128`) MUST trigger cycle #0.
+    y10.youngR = 128
+    y10.freeR = 1536 - 128
+    assert _POLICY_LIB.HelixPolicy_ShouldTriggerYoungGC(ctypes.byref(y10)) is True, (
+        "Self-test 10a failed: 12G cold-start did not trigger at 1 GiB calibration cap"
+    )
+    # Explicit user `maxYoungCapRegions = 256` (> auto calib 128) MUST take precedence.
+    y10.maxYoungCapRegions = 256
+    assert _POLICY_LIB.HelixPolicy_ShouldTriggerYoungGC(ctypes.byref(y10)) is False, (
+        "Self-test 10a failed: explicit maxYoungCapRegions=256 overridden by auto calib cap"
+    )
+    y10.youngR = 256
+    y10.freeR = 1536 - 256
+    assert _POLICY_LIB.HelixPolicy_ShouldTriggerYoungGC(ctypes.byref(y10)) is True, (
+        "Self-test 10a failed: explicit maxYoungCapRegions=256 did not fire at 256"
+    )
+    b10_in = _HelixYoungBudgetInputC(
+        committed=1536,
+        freeNow=612,
+        growableR=0,
+        reserveR=96,
+        youngSurvivalPermille=800,
+        youngSurvivalPeakPermille=800,
+        youngGcCount=0,
+        normalWorkers=4,
+        maxPromotionAge=8,
+    )
+    b10_out = _HelixYoungBudgetOutputC()
+    _POLICY_LIB.HelixPolicy_ComputeYoungCSetBudget(
+        ctypes.byref(b10_in), ctypes.byref(b10_out)
+    )
+    assert b10_out.estSurv == 1.0, (
+        f"Self-test 10b failed: cold-start nearMaxCap estSurv={b10_out.estSurv} != 1.0"
+    )
+    assert b10_out.toSpaceBudgetCap == 440 and b10_out.maxYoungCSet == 397, (
+        f"Self-test 10b failed: expected (cap=440, maxCSet=397), got ({b10_out.toSpaceBudgetCap}, {b10_out.maxYoungCSet})"
+    )
+    print(
+        "  [Self-Test 10 PASS] Caught legacy 12G cold-start nursery-cap bypass & tiny PLAB slack "
+        f"(coldStart 1GiB trigger=True, estSurv={b10_out.estSurv:.2f}, maxCSet={b10_out.maxYoungCSet}/{b10_out.toSpaceBudgetCap})."
+    )
+
 
 # =============================================================================
 # Gate B: 7 Adversarial Multi-Cycle DES Scenarios (8M .. 128G) + Scenario 8 WindowClimber
@@ -2661,9 +2742,95 @@ def run_gate_b_scenarios() -> None:
                 assert forced == 1, f"S9 {label}: reached Full STW without forcing fresh Old GC!"
                 break
 
+    # Scenario 10: Cold-start calibration cap & 100%-live near-cap To-Space safety
+    # across 4G / 8G / 12G / 32G / 64G fixed heaps (plus 128M / 1G non-clamped checks).
+    s10_geoms = [
+        ("4G", 2048, 21, 4 << 30, 512),     # 2M reg -> 1 GiB = 512 reg
+        ("8G", 2048, 22, 8 << 30, 256),     # 4M reg -> 1 GiB = 256 reg
+        ("12G", 1536, 23, 12 << 30, 128),   # 8M reg -> 1 GiB = 128 reg
+        ("32G", 8192, 22, 32 << 30, 512),   # 4M reg -> 2 GiB = 512 reg
+        ("64G", 8192, 23, 64 << 30, 512),   # 8M reg -> 4 GiB = 512 reg
+    ]
+    for lbl, comm, rshift, hbytes, exp_calib_r in s10_geoms:
+        reg_sz = 1 << rshift
+        y_cold = _HelixYoungTriggerInputC(
+            committed=comm,
+            maxRegions=comm,
+            minRegions=comm,
+            regionShift=rshift,
+            regionSize=reg_sz,
+            heapMaxBytes=hbytes,
+            youngR=exp_calib_r - 1,
+            freeR=comm - (exp_calib_r - 1),
+            pinnedYoung=0,
+            consecutiveYoungSkips=0,
+            youngGcCount=0,
+            youngSurvivalPermille=800,
+            youngSurvivalPeakPermille=800,
+            estimatedYoungGcNs=1_000_000,
+            maxRecentYoungGcNs=1_000_000,
+            youngAllocRateBps=0,
+            youngTriggerRatio=0.25,
+            minYoungRatio=0.25,
+            maxYoungRatio=0.50,
+            youngTriggerExplicit=0,
+            maxYoungRatioExplicit=0,
+            oldGcActive=0,
+            hasUsableRecycledGaps=0,
+            stressEvacEnabled=0,
+            maxYoungCapRegions=0,
+            softMaxCeiling=comm,
+            climberOffsetPermille=0,
+        )
+        # Just-below-cap negative control (ensures no unconditional cycle-#0 trigger).
+        assert _POLICY_LIB.HelixPolicy_ShouldTriggerYoungGC(ctypes.byref(y_cold)) is False, (
+            f"S10 {lbl}: cold-start spuriously fired below cap at {exp_calib_r - 1} regions"
+        )
+        y_cold.youngR = exp_calib_r
+        y_cold.freeR = comm - exp_calib_r
+        assert _POLICY_LIB.HelixPolicy_ShouldTriggerYoungGC(ctypes.byref(y_cold)) is True, (
+            f"S10 {lbl}: cold-start calibration failed at {exp_calib_r} regions"
+        )
+        # Explicit user cap smaller than calib cap must STILL be honored on cycle #0.
+        y_cold.maxYoungCapRegions = max(8, exp_calib_r // 4)
+        y_cold.youngR = y_cold.maxYoungCapRegions - 1
+        y_cold.freeR = comm - y_cold.youngR
+        assert _POLICY_LIB.HelixPolicy_ShouldTriggerYoungGC(ctypes.byref(y_cold)) is False, (
+            f"S10 {lbl}: explicit maxYoungCapRegions={y_cold.maxYoungCapRegions} fired early at -1"
+        )
+        y_cold.youngR = y_cold.maxYoungCapRegions
+        y_cold.freeR = comm - y_cold.youngR
+        assert _POLICY_LIB.HelixPolicy_ShouldTriggerYoungGC(ctypes.byref(y_cold)) is True, (
+            f"S10 {lbl}: explicit maxYoungCapRegions={y_cold.maxYoungCapRegions} ignored on cycle #0"
+        )
+        res_r = int(_POLICY_LIB.HelixPolicy_MinFreeReserveForCommitted(comm, comm))
+        free_now = comm // 2
+        b_in = _HelixYoungBudgetInputC(
+            committed=comm,
+            freeNow=free_now,
+            growableR=0,
+            reserveR=res_r,
+            youngSurvivalPermille=100,
+            youngSurvivalPeakPermille=100,
+            youngGcCount=0,
+            normalWorkers=8,
+            maxPromotionAge=8,
+        )
+        b_out = _HelixYoungBudgetOutputC()
+        _POLICY_LIB.HelixPolicy_ComputeYoungCSetBudget(
+            ctypes.byref(b_in), ctypes.byref(b_out)
+        )
+        assert b_out.estSurv == 1.0, f"S10 {lbl}: estSurv={b_out.estSurv} != 1.0"
+        # Verify 100%-live + 6.25% frag + chasing-worker slack fits strictly in toSpaceBudgetCap.
+        demand = b_out.maxYoungCSet + (b_out.maxYoungCSet >> 4) + (8 * 2 + 6 + 2)
+        assert demand <= b_out.toSpaceBudgetCap <= free_now, (
+            f"S10 {lbl}: 100%-live demand {demand} > toSpaceBudget {b_out.toSpaceBudgetCap}"
+        )
+
     print(
         "  [Gate B PASS] All 7 multi-cycle production DES scenarios + Scenario 8 "
-        "WindowClimber + Scenario 9 scale-invariant stall escalation (8M/1C..128G/64C) passed "
+        "WindowClimber + Scenario 9 scale-invariant stall escalation (8M/1C..128G/64C) "
+        "+ Scenario 10 large-heap cold-start calibration & To-Space slack (4G..64G) passed "
         f"(S2 Phase-4 preemptYGC={s2.preemptive_ygc_during_old_phase4} "
         f"[mark={s2.co_run_ygc_during_old_mark}], "
         f"Phase-4 hum={s2.humongous_during_old_phase4} "
@@ -3410,11 +3577,111 @@ def run_gate_c2_climber_properties(quick: bool) -> None:
         else:
             assert act == HELIX_ESCALATE_FULL_STW
 
+    cold_cov = {"checked": 0, "calib_fired": 0, "near_cap_100": 0}
+
+    @settings(
+        max_examples=climber_examples,
+        derandomize=True,
+        database=None,
+        deadline=None,
+    )
+    @given(
+        comm=st.integers(min_value=64, max_value=8192),
+        free_pct=st.integers(min_value=15, max_value=80),
+        workers=st.integers(min_value=1, max_value=16),
+        max_promo=st.integers(min_value=2, max_value=8),
+        heap_gb=st.sampled_from([1, 4, 8, 12, 16, 32, 64]),
+    )
+    def prop_cold_start_and_plab_slack_invariants(
+        comm: int,
+        free_pct: int,
+        workers: int,
+        max_promo: int,
+        heap_gb: int,
+    ) -> None:
+        cold_cov["checked"] += 1
+        free_now = max(8, (comm * free_pct) // 100)
+        res_r = int(_POLICY_LIB.HelixPolicy_MinFreeReserveForCommitted(comm, comm))
+        b_in = _HelixYoungBudgetInputC(
+            committed=comm,
+            freeNow=free_now,
+            growableR=0,
+            reserveR=res_r,
+            youngSurvivalPermille=100,
+            youngSurvivalPeakPermille=100,
+            youngGcCount=0,
+            normalWorkers=workers,
+            maxPromotionAge=max_promo,
+        )
+        b_out = _HelixYoungBudgetOutputC()
+        _POLICY_LIB.HelixPolicy_ComputeYoungCSetBudget(
+            ctypes.byref(b_in), ctypes.byref(b_out)
+        )
+        assert b_out.estSurv == 1.0
+        if free_pct <= 40:
+            cold_cov["near_cap_100"] += 1
+        bud = int(b_out.toSpaceBudgetCap)
+        assert bud <= free_now
+        age_s = max(0, max_promo - 2)
+        raw_s = workers * 2 + age_s + 2 + (bud >> 4)
+        max_s = bud >> 2
+        exp_slack = min(raw_s, max_s) if bud >= 8 else 0
+        exp_cset = max(bud - exp_slack, min(4, free_now))
+        assert int(b_out.maxYoungCSet) == exp_cset
+        if bud >= 8 and raw_s <= max_s:
+            assert exp_cset + (exp_cset >> 4) + workers * 2 + age_s + 2 <= bud
+        else:
+            # In tight/clamped small-budget regimes, CSet never exceeds max(bud, min(4, free_now)).
+            assert int(b_out.maxYoungCSet) <= max(bud, min(4, free_now))
+
+        # Also check >= 4 GiB auto calibration trigger cap & below-cap silence on cycle #0.
+        if heap_gb >= 4:
+            auto_gb = 8 if heap_gb > 32 else (4 if heap_gb > 16 else 2)
+            rshift = 23 if heap_gb >= 12 else 21
+            calib_r = ((auto_gb // 2) << 30) >> rshift
+            tot_r = (heap_gb << 30) >> rshift
+            if calib_r >= 8 and calib_r < tot_r:
+                y_in = _HelixYoungTriggerInputC(
+                    committed=tot_r,
+                    maxRegions=tot_r,
+                    minRegions=tot_r,
+                    regionShift=rshift,
+                    regionSize=1 << rshift,
+                    heapMaxBytes=heap_gb << 30,
+                    youngR=calib_r - 1,
+                    freeR=tot_r - (calib_r - 1),
+                    pinnedYoung=0,
+                    consecutiveYoungSkips=0,
+                    youngGcCount=0,
+                    youngSurvivalPermille=800,
+                    youngSurvivalPeakPermille=800,
+                    estimatedYoungGcNs=1_000_000,
+                    maxRecentYoungGcNs=1_000_000,
+                    youngAllocRateBps=0,
+                    youngTriggerRatio=0.25,
+                    minYoungRatio=0.25,
+                    maxYoungRatio=0.50,
+                    youngTriggerExplicit=0,
+                    maxYoungRatioExplicit=0,
+                    oldGcActive=0,
+                    hasUsableRecycledGaps=0,
+                    stressEvacEnabled=0,
+                    maxYoungCapRegions=0,
+                    softMaxCeiling=tot_r,
+                    climberOffsetPermille=0,
+                )
+                assert _POLICY_LIB.HelixPolicy_ShouldTriggerYoungGC(ctypes.byref(y_in)) is False
+                y_in.youngR = calib_r
+                y_in.freeR = tot_r - calib_r
+                assert _POLICY_LIB.HelixPolicy_ShouldTriggerYoungGC(ctypes.byref(y_in)) is True
+                cold_cov["calib_fired"] += 1
+
     prop_climber_bounds_determinism_and_rollback()
     prop_apply_climber_target_monotonic_clamp()
     prop_climber_phase_transition_non_oscillation()
     prop_climber_flat_noise_no_wall_drift()
     prop_stall_escalation_scale_invariants()
+    prop_cold_start_and_plab_slack_invariants()
     assert climber_cov["rollbacks"] >= 20, (
         f"Gate C2 vacuous: rollbacks={climber_cov['rollbacks']} < 20"
     )
@@ -3429,11 +3696,15 @@ def run_gate_c2_climber_properties(quick: bool) -> None:
         and esc_cov["force_old"] >= 10
         and esc_cov["full_stw"] >= 20
     ), f"Gate C2 stall-escalation vacuous: {esc_cov}"
+    assert cold_cov["near_cap_100"] >= 20 and cold_cov["calib_fired"] >= 20, (
+        f"Gate C2 cold-start/slack vacuous: {cold_cov}"
+    )
     print(
-        f"  [Gate C2 PASS] Hypothesis WindowClimber & Stall-Escalation properties passed "
+        f"  [Gate C2 PASS] Hypothesis WindowClimber, Stall-Escalation & Cold-Start/Slack properties passed "
         f"(examples={climber_examples}, escExamples={esc_examples}, rollbacks={climber_cov['rollbacks']}, "
         f"probes={climber_cov['probes']}, phaseRuns={climber_cov['phase_runs']}, "
-        f"preferOld={esc_cov['prefer_old']}, forceOld={esc_cov['force_old']}, fullStw={esc_cov['full_stw']})."
+        f"preferOld={esc_cov['prefer_old']}, forceOld={esc_cov['force_old']}, fullStw={esc_cov['full_stw']}, "
+        f"coldNearCap={cold_cov['near_cap_100']}, coldCalib={cold_cov['calib_fired']})."
     )
 
 

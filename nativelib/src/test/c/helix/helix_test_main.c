@@ -277,6 +277,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_super_region_quad_swar_and_reclaim_contiguity},
     {"verify_policy", "test_weighted_young_budget_and_fast_stw_rescue_scrub",
      test_weighted_young_budget_and_fast_stw_rescue_scrub},
+    {"verify_policy", "test_young_full_scan_flag_and_cold_start_budget_safety",
+     test_young_full_scan_flag_and_cold_start_budget_safety},
 };
 
 static bool g_bootNocacheEnabled = false;

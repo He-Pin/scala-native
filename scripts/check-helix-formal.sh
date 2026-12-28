@@ -562,7 +562,11 @@ run_lean_2b_pin() {
     "HelixPinRescue.escalation_step_strictly_decreases_measure" \
     "HelixPinRescue.escalation_reaches_full_within_measure" \
     "HelixPinRescue.oom_escalation_bounded_zero_livelock" \
-    "HelixPinRescue.legacy_small_stalls_bypass_counterexample"
+    "HelixPinRescue.legacy_small_stalls_bypass_counterexample" \
+    "HelixPinRescue.cold_start_respects_nursery_and_calibration_cap" \
+    "HelixPinRescue.plab_slack_bounds_and_dual_pool_headroom" \
+    "HelixPinRescue.cold_start_near_cap_zero_evac_abort" \
+    "HelixPinRescue.legacy_12g_cold_start_and_tiny_slack_counterexample"
 }
 
 run_lean_2c_delta() {
@@ -578,7 +582,13 @@ run_lean_2c_delta() {
     "HelixDeltaDemotion.delta_demotion_full_witness" \
     "HelixDeltaDemotion.delta_demotion_nonpinned_preempt_ygc_witness" \
     "HelixDeltaDemotion.delta_demotion_young_promo_witness" \
-    "HelixDeltaDemotion.broken_young_promo_without_oldDelta_violates_inv1"
+    "HelixDeltaDemotion.broken_young_promo_without_oldDelta_violates_inv1" \
+    "HelixDeltaDemotion.young_full_scan_reachable_safe" \
+    "HelixDeltaDemotion.young_full_scan_zero_stw_card_writes" \
+    "HelixDeltaDemotion.young_full_scan_full_witness" \
+    "HelixDeltaDemotion.broken_deferred_ignores_full_scan_misses_cset_edge" \
+    "HelixDeltaDemotion.broken_young_bitmap_only_clear_leaks_tenured_flag" \
+    "HelixDeltaDemotion.skip_cset_zero_tenured_old_card_safety"
 }
 
 run_lean_2d_barriers() {

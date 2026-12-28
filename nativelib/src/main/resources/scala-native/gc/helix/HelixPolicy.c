@@ -175,9 +175,45 @@ bool HelixPolicy_ShouldTriggerYoungGC(const HelixYoungTriggerInput *in) {
     }
 
     uint64_t availR64 = (uint64_t)in->youngR + (uint64_t)in->freeR;
+    uint32_t nurseryCapR = UINT32_MAX;
+    uint64_t autoCapBytes = 0ULL;
+    if (in->maxYoungCapRegions > 0U) {
+        nurseryCapR = in->maxYoungCapRegions < 8U ? 8U : in->maxYoungCapRegions;
+    } else if (in->maxYoungRatioExplicit == 0U && in->regionShift < 63U) {
+        uint64_t heapMax64 = (uint64_t)in->heapMaxBytes;
+        autoCapBytes =
+            (heapMax64 > (32ULL << 30))
+                ? (8ULL << 30)
+                : ((heapMax64 > (16ULL << 30)) ? (4ULL << 30) : (2ULL << 30));
+        uint64_t capR64 = autoCapBytes >> in->regionShift;
+        if (capR64 >= 8ULL && capR64 <= (uint64_t)UINT32_MAX) {
+            nurseryCapR = (uint32_t)capR64;
+        }
+    }
+
     if (in->youngGcCount == 0ULL) {
         if (in->pinnedYoung > 0U && evacuableYoungR < 4U) {
             return false;
+        }
+        // Cold-start calibration cap: never allow Young GC #0 to bypass
+        // `nurseryCapR` (explicit `maxYoungCapRegions` or auto 2/4/8 GiB
+        // large-heap ceiling). In auto mode (`maxYoungCapRegions == 0U` and
+        // `maxYoungRatioExplicit == 0U`) on >= 4 GiB heaps, cap Young GC #0 at
+        // `autoCapBytes / 2` (1 GiB @ 4-16G, 2 GiB @ 32G, 4 GiB @ 64G+) so
+        // `youngSurvivalPermille` and `estimatedYoungGcNs` are calibrated
+        // before multi-GB 100%-live prefill bursts accumulate; explicit user
+        // `maxYoungCapRegions` always takes precedence.
+        uint32_t coldCapR = nurseryCapR;
+        if (in->maxYoungCapRegions == 0U && in->maxYoungRatioExplicit == 0U &&
+            (uint64_t)in->heapMaxBytes >= ((uint64_t)4ULL << 30) &&
+            autoCapBytes > 0ULL) {
+            uint64_t calibCapR64 = (autoCapBytes >> 1) >> in->regionShift;
+            if (calibCapR64 >= 8ULL && calibCapR64 < (uint64_t)coldCapR) {
+                coldCapR = (uint32_t)calibCapR64;
+            }
+        }
+        if (coldCapR != UINT32_MAX && evacuableYoungR >= coldCapR) {
+            return true;
         }
         double initRatio =
             hasGrowthHeadroom ? in->maxYoungRatio : in->youngTriggerRatio;
@@ -186,21 +222,6 @@ bool HelixPolicy_ShouldTriggerYoungGC(const HelixYoungTriggerInput *in) {
     }
     if (evacuableYoungR < 4U) {
         return false;
-    }
-
-    uint32_t nurseryCapR = UINT32_MAX;
-    if (in->maxYoungCapRegions > 0U) {
-        nurseryCapR = in->maxYoungCapRegions < 8U ? 8U : in->maxYoungCapRegions;
-    } else if (in->maxYoungRatioExplicit == 0U && in->regionShift < 63U) {
-        uint64_t heapMax64 = (uint64_t)in->heapMaxBytes;
-        uint64_t capBytes =
-            (heapMax64 > (32ULL << 30))
-                ? (8ULL << 30)
-                : ((heapMax64 > (16ULL << 30)) ? (4ULL << 30) : (2ULL << 30));
-        uint64_t capR64 = capBytes >> in->regionShift;
-        if (capR64 >= 8ULL && capR64 <= (uint64_t)UINT32_MAX) {
-            nurseryCapR = (uint32_t)capR64;
-        }
     }
 
     if (hasGrowthHeadroom) {
@@ -379,7 +400,11 @@ void HelixPolicy_ComputeYoungCSetBudget(const HelixYoungBudgetInput *in,
 
     double floorSurv;
     if (in->youngGcCount == 0ULL) {
-        floorSurv = 0.55;
+        // Cold-start cycle #0 has no empirical survival history yet: on fixed
+        // or near-ceiling heaps (`nearMaxCap`) where virtual growth cannot
+        // absorb a 100%-live prefill burst, enforce `floorSurv = 1.0` so
+        // `maxYoungCSet <= usableToSpace` guarantees zero Young Evac Abort.
+        floorSurv = nearMaxCap ? 1.0 : 0.55;
     } else if (nearMaxCap && in->committed <= 512U &&
                in->maxPromotionAge <= 2U && in->youngGcCount >= 4ULL &&
                peakSurv < 0.25 && ewmaSurv < 0.15) {
@@ -417,7 +442,13 @@ void HelixPolicy_ComputeYoungCSetBudget(const HelixYoungBudgetInput *in,
         uint32_t workers = in->normalWorkers > 0U ? in->normalWorkers : 1U;
         uint32_t ageSlack =
             in->maxPromotionAge > 2U ? (in->maxPromotionAge - 2U) : 0U;
-        uint64_t slack64 = (uint64_t)workers + (uint64_t)ageSlack + 2ULL;
+        // Account for chasing-mode worker expansion (`2 * normalWorkers`),
+        // age-stratified survivor pools, and `6.25%` (`toSpaceBudget >> 4`)
+        // dual-pool (`OLD`/`OLD_LEAF`/`SURVIVOR`) PLAB tail fragmentation,
+        // capped at 25% of `toSpaceBudget` so >= 75% remains usable To-Space.
+        uint64_t fragSlack = (uint64_t)(toSpaceBudget >> 4);
+        uint64_t slack64 =
+            (uint64_t)workers * 2ULL + (uint64_t)ageSlack + 2ULL + fragSlack;
         uint32_t maxSlack = toSpaceBudget >> 2;
         plabSlack = slack64 > (uint64_t)maxSlack ? maxSlack : (uint32_t)slack64;
     }
@@ -509,7 +540,7 @@ void HelixPolicy_ComputeYoungWeightedBudget(
     // worst-case floor when recent Young survival is demonstrably low.
     uint32_t edenFloorPm;
     if (in->youngGcCount == 0ULL) {
-        edenFloorPm = 550U;
+        edenFloorPm = nearMaxCap ? 1000U : 550U;
     } else if (nearMaxCap && in->committed <= 512U &&
                in->youngGcCount >= 4ULL && peakPm < 250U && ewmaPm < 150U) {
         edenFloorPm = 200U;
@@ -736,8 +767,9 @@ uint32_t HelixPolicy_ComputeYoungToSpaceReserve(
     uint32_t workers = in->normalWorkers > 0U ? in->normalWorkers : 1U;
     uint32_t ageSlack =
         in->maxPromotionAge > 2U ? (in->maxPromotionAge - 2U) : 0U;
-    uint64_t neededReserve64 =
-        ceilNeed + (uint64_t)workers + (uint64_t)ageSlack + 2ULL;
+    uint64_t fragSlack = ceilNeed >> 4;
+    uint64_t neededReserve64 = ceilNeed + (uint64_t)workers * 2ULL +
+                               (uint64_t)ageSlack + 2ULL + fragSlack;
 
     // On unconstrained dynamic heaps (e.g. 128M -> 4G), virtual growth headroom
     // alone covers both worst-case To-Space evacuation and concurrent mutator
@@ -774,7 +806,9 @@ uint32_t HelixPolicy_ComputeYoungToSpaceReserveWeighted(
     uint32_t workers = in->normalWorkers > 0U ? in->normalWorkers : 1U;
     uint32_t ageSlack =
         in->maxPromotionAge > 2U ? (uint32_t)(in->maxPromotionAge - 2U) : 0U;
-    uint64_t slack = (uint64_t)workers + (uint64_t)ageSlack + 2ULL;
+    uint64_t fragSlack = ceilNeed >> 4;
+    uint64_t slack =
+        (uint64_t)workers * 2ULL + (uint64_t)ageSlack + 2ULL + fragSlack;
     uint64_t neededReserve64 =
         (ceilNeed <= UINT64_MAX - slack) ? (ceilNeed + slack) : UINT64_MAX;
 
