@@ -128,6 +128,7 @@ REQUIRE_LIBFUZZER=1 ./scripts/check-helix-libfuzzer.sh --compressed  # Layer 7 l
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --compressed
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --compressed-shift4
+TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --compressed --compact-header
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --nocache
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --sched-seed 0x20261228
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --asan --compressed

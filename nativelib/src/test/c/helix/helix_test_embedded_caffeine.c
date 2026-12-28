@@ -8521,7 +8521,9 @@ static int32_t t91WideOffsets[] = {
     LAST_FIELD_OFFSET,
     LAST_FIELD_OFFSET,
 };
+#ifndef USES_COMPACT_CLASS_REF
 static Rtti t91WideRttiStorage;
+#endif
 
 static Rtti *t91InitWideRtti(void) {
 #ifdef USES_COMPACT_CLASS_REF

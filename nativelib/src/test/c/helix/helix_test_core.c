@@ -1058,10 +1058,10 @@ static NOINLINE void allocAdjacentCompactObjects(ArrayHeader *holder, int count,
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
     HelixAtomicRef_t *elems = (HelixAtomicRef_t *)(holder + 1);
     for (int i = 0; i < count; i++) {
-        if (i == 3) {
+        if (i == 3 || i == 65) {
             // Put locked/pinned objects [0..2] in their own region so [3..127]
-            // pack back-to-back at 8B spacing in an unpinned region and
-            // evacuate!
+            // pack back-to-back in two more regions, of which one
+            // can evacuate even when a stale stack word pins the other.
             HelixMutatorThread_RetireBuffers(currentMutatorThread);
         }
         Object *o = (Object *)scalanative_GC_alloc_small(emptyObjRtti,
@@ -1072,24 +1072,25 @@ static NOINLINE void allocAdjacentCompactObjects(ArrayHeader *holder, int count,
 }
 
 #if defined(SCALANATIVE_COMPACT_OBJECT_HEADER)
-static NOINLINE void verify8BSpacingAndPinLocks(_Atomic(uintptr_t) *holderRoot,
-                                                const uintptr_t *xorBefore,
-                                                int count,
-                                                const uint32_t lockStates[3],
-                                                uintptr_t pinnedAddrsXor[3]) {
-    // Verify consecutive 8-byte empty Objects pack back-to-back at 8-byte
-    // granule spacing without colliding in allocBitmap / liveBitmap /
-    // pinBitmap. Keeping raw `prev`/`cur`/`lo` in a NOINLINE frame prevents
-    // -O0 debug stack slots from conservatively pinning the unpinned region.
-    size_t backToBack8B = 0;
+static NOINLINE void verifySpacingAndPinLocks(_Atomic(uintptr_t) *holderRoot,
+                                              const uintptr_t *xorBefore,
+                                              int count,
+                                              const uint32_t lockStates[3],
+                                              uintptr_t pinnedAddrsXor[3]) {
+    // Verify consecutive 8-byte empty Objects pack back-to-back at granule
+    // spacing (8 bytes, or 16 with a compressed shift of 4) without colliding
+    // in allocBitmap / liveBitmap / pinBitmap. Keeping raw `prev`/`cur`/`lo` in
+    // a NOINLINE frame prevents -O0 debug stack slots from conservatively
+    // pinning the unpinned region.
+    size_t backToBack = 0;
     for (int i = 1; i < count; i++) {
         uintptr_t prev = xorBefore[i - 1] ^ (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
         uintptr_t cur = xorBefore[i] ^ (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
-        if (cur == prev + 8) {
-            backToBack8B++;
+        if (cur == prev + HELIX_ALLOC_ALIGNMENT) {
+            backToBack++;
         }
     }
-    assert(backToBack8B > 100);
+    assert(backToBack > 100);
 
     // Pin & stamp lockWord states (Lightweight=1, Contended=5, Inflated=2) on
     // three objects and verify forwarding detection never confuses them with
@@ -1140,8 +1141,8 @@ NOINLINE void test_compact_object_headers(void) {
 #if defined(SCALANATIVE_COMPACT_OBJECT_HEADER)
     uint32_t lockStates[3] = {1U, 5U, 2U};
     uintptr_t pinnedAddrsXor[3];
-    verify8BSpacingAndPinLocks(&holderRoot, xorBefore, count, lockStates,
-                               pinnedAddrsXor);
+    verifySpacingAndPinLocks(&holderRoot, xorBefore, count, lockStates,
+                             pinnedAddrsXor);
 #endif
 
     scrubStackFrame();
