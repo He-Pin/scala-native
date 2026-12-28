@@ -39,6 +39,12 @@
 #endif
 #ifdef __linux__
 #include <sched.h>
+#elif defined(__FreeBSD__)
+#include <sys/param.h>
+#if defined(__FreeBSD_version) && (__FreeBSD_version >= 1301000)
+#include <sched.h>
+#define HELIX_FREEBSD_HAS_SCHED_GETCPU 1
+#endif
 #endif
 #else
 #ifdef _WIN32
@@ -125,15 +131,17 @@ bool HelixHeap_ShouldEnableSubRegionThpCoalesce(size_t maxHeapSize,
 #endif
 }
 
-#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED) &&       \
+#if (defined(__linux__) || defined(HELIX_FREEBSD_HAS_SCHED_GETCPU)) &&         \
+    defined(SCALANATIVE_MULTITHREADING_ENABLED) &&                             \
     !defined(SCALANATIVE_GC_HELIX_NO_MMU)
-// 0 = unprobed, 1 = sched_getcpu() available (vDSO fast path on modern Linux),
-// -1 = unavailable.
+// 0 = unprobed, 1 = sched_getcpu() available (vDSO fast path on modern Linux
+// and FreeBSD 13.1+), -1 = unavailable.
 static _Atomic(int) helixSchedGetcpuState = 0;
 #endif
 
 int HelixHeap_CurrentCpuId(void) {
-#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED) &&       \
+#if (defined(__linux__) || defined(HELIX_FREEBSD_HAS_SCHED_GETCPU)) &&         \
+    defined(SCALANATIVE_MULTITHREADING_ENABLED) &&                             \
     !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     int st = atomic_load_explicit(&helixSchedGetcpuState, memory_order_relaxed);
     if (UNLIKELY(st < 0)) {
@@ -150,6 +158,15 @@ int HelixHeap_CurrentCpuId(void) {
         atomic_store_explicit(&helixSchedGetcpuState, 1, memory_order_relaxed);
     }
     return cpu;
+#elif defined(_WIN32) && defined(SCALANATIVE_MULTITHREADING_ENABLED) &&        \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+#if defined(_WIN32_WINNT) && (_WIN32_WINNT >= 0x0601)
+    PROCESSOR_NUMBER pn;
+    GetCurrentProcessorNumberEx(&pn);
+    return (int)(((uint32_t)pn.Group << 6U) | (uint32_t)pn.Number);
+#else
+    return (int)GetCurrentProcessorNumber();
+#endif
 #else
     return -1;
 #endif

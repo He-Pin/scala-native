@@ -552,6 +552,7 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
     self->wakeupEvent = CreateEvent(NULL, false, false, NULL);
     if (self->wakeupEvent == NULL)
         goto failure;
+    atomic_store_explicit(&self->parkedCpu, -1, memory_order_relaxed);
 #endif
 #elif defined(SCALANATIVE_MULTITHREADING_ENABLED)
     self->thread = pthread_self();

@@ -10,6 +10,11 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE 1
 #endif
+#elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) ||   \
+    defined(__DragonFly__)
+// BSD libc headers expose full POSIX.1-2008 plus native BSD extensions
+// (<sys/umtx.h>, <sys/futex.h>, ucontext_t) by default; forcing _XOPEN_SOURCE
+// suppresses __BSD_VISIBLE / _NETBSD_SOURCE and hides those headers.
 #else
 #ifndef _XOPEN_SOURCE
 #define _XOPEN_SOURCE 700
@@ -61,11 +66,41 @@
 #define FUTEX_WAKE_PRIVATE (FUTEX_WAKE | FUTEX_PRIVATE_FLAG)
 #endif
 #include <sys/syscall.h>
+#elif defined(__FreeBSD__)
+#include <limits.h>
+#include <sys/types.h>
+#if defined(__has_include)
+#if __has_include(<sys/umtx.h>)
+#include <sys/umtx.h>
+#if defined(UMTX_OP_WAIT_UINT_PRIVATE) && defined(UMTX_OP_WAKE_PRIVATE)
+#define HELIX_FREEBSD_HAS_UMTX 1
+#endif
+#endif
+#endif
+#elif defined(__OpenBSD__)
+#include <limits.h>
+#include <sys/time.h>
+#if defined(__has_include)
+#if __has_include(<sys/futex.h>)
+#include <sys/futex.h>
+#if defined(FUTEX_WAIT) && defined(FUTEX_WAKE)
+#define HELIX_OPENBSD_HAS_FUTEX 1
+#endif
+#endif
+#endif
 #elif defined(__APPLE__) && defined(__has_include)
 #if __has_include(<os/os_sync_wait_on_address.h>)
 #include <os/os_sync_wait_on_address.h>
 #define HELIX_APPLE_HAS_OS_SYNC_WAIT 1
 #endif
+#endif
+#if defined(__linux__) || defined(HELIX_FREEBSD_HAS_UMTX) ||                   \
+    defined(HELIX_OPENBSD_HAS_FUTEX)
+#define HELIX_SYNC_BUCKET_WAIT_ALWAYS 1
+#endif
+#if defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS) ||                                  \
+    defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
+#define HELIX_SYNC_HAS_BUCKET_WAIT 1
 #endif
 #if defined(__linux__)
 #if defined(SCALANATIVE_MULTITHREADING_ENABLED)
@@ -470,6 +505,7 @@ typedef struct HelixStwDiagBreakdown {
     uint32_t mutatorCount;
     uint32_t pollYields;
     uint32_t wokeCount;
+    uint32_t wokeBuckets;
     uint32_t stwWorkers;
     uint32_t reclaimDrains;
     uint32_t reclaimSteals;
@@ -746,7 +782,8 @@ static void publishStopFlags(void);
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
 static void armYieldPointTrap(uint64_t *outMachResetNs, uint64_t *outArmNs);
 #endif
-#if !(defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && defined(__linux__))
+#if !(defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) &&                          \
+      defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS))
 static void resumeThreads(bool disarmTrap, uint64_t *outDisarmNs,
                           uint64_t *outWakeNs, uint32_t *outWokeCount);
 #endif
@@ -1107,41 +1144,100 @@ static void setupTrapHandler(void) {
 #endif
 }
 
-#if defined(__linux__) || defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
-static _Atomic(uint32_t) g_helixResumeEpoch = 0U;
+static MutatorThread *helixCurLastStraggler = NULL;
+
+#if defined(HELIX_SYNC_HAS_BUCKET_WAIT)
+#define HELIX_RESUME_BUCKETS 64U
+#define HELIX_RESUME_BUCKET_MASK (HELIX_RESUME_BUCKETS - 1U)
+// Per-CPU / per-thread STW resume buckets so `HelixSynchronizer_Release` wakes
+// mutators parked on remote cores before mutators sharing the coordinator's
+// own core. On Linux and FreeBSD 13.1+ (`sched_getcpu()`) this prevents the
+// scheduler from migrating a same-CPU waiter onto an idle sibling core and
+// stacking two mutators onto one core once the coordinator parks; on macOS
+// 14.4+ and OpenBSD it removes global wait-queue contention and wakes the
+// core-handoff straggler last.
+_Alignas(HELIX_CACHE_LINE_SIZE) static _Atomic(uint32_t)
+    g_helixResumeBucketEpoch[HELIX_RESUME_BUCKETS];
+_Alignas(HELIX_CACHE_LINE_SIZE) static _Atomic(uint64_t)
+    g_helixResumeBucketMask = 0ULL;
 static _Atomic(uint32_t) g_helixResumeWaiters = 0U;
+
+static inline uint32_t helixResumeBucketForThread(const MutatorThread *t) {
+    int cpu = HelixHeap_CurrentCpuId();
+    if (cpu >= 0) {
+        return (uint32_t)cpu & HELIX_RESUME_BUCKET_MASK;
+    }
+    uintptr_t h = ((uintptr_t)t >> 6) * (uintptr_t)0x9E3779B9U;
+    return (uint32_t)(h & HELIX_RESUME_BUCKET_MASK);
+}
+#endif
+
+#if defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
+static inline void helixSyncWaitWord32(_Atomic(uint32_t) *addr,
+                                       uint32_t expected,
+                                       const struct timespec *relTimeout) {
+#if defined(__linux__)
+    (void)syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, expected, relTimeout,
+                  NULL, 0);
+#elif defined(HELIX_FREEBSD_HAS_UMTX)
+    (void)_umtx_op(
+        (void *)addr, UMTX_OP_WAIT_UINT_PRIVATE, (unsigned long)expected,
+        relTimeout != NULL ? (void *)(uintptr_t)sizeof(*relTimeout) : NULL,
+        (void *)(uintptr_t)relTimeout);
+#elif defined(HELIX_OPENBSD_HAS_FUTEX)
+    (void)futex((volatile uint32_t *)(void *)addr, FUTEX_WAIT, (int)expected,
+                relTimeout, NULL);
+#endif
+}
+
+static inline void helixSyncWakeWord32(_Atomic(uint32_t) *addr, int maxWake) {
+#if defined(__linux__)
+    (void)syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, maxWake, NULL, NULL, 0);
+#elif defined(HELIX_FREEBSD_HAS_UMTX)
+    (void)_umtx_op((void *)addr, UMTX_OP_WAKE_PRIVATE,
+                   (unsigned long)(unsigned int)maxWake, NULL, NULL);
+#elif defined(HELIX_OPENBSD_HAS_FUTEX)
+    (void)futex((volatile uint32_t *)(void *)addr, FUTEX_WAKE, maxWake, NULL,
+                NULL);
+#endif
+}
 #endif
 
 #if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) &&                            \
-    (defined(__linux__) || defined(HELIX_APPLE_HAS_OS_SYNC_WAIT))
+    defined(HELIX_SYNC_HAS_BUCKET_WAIT)
 // Serialized by `synchronizerLock` (single active STW coordinator at a time).
 // Target-One-Straggler Dekker handshake: coordinator publishes the exact
 // `MutatorThread*` it is waiting on (`g_helixTtspTarget`), so all other
-// arriving mutators park silently with zero futex wakeups or CFS preemptions.
+// arriving mutators park silently with zero kernel wakeups or preemptions.
 _Alignas(HELIX_CACHE_LINE_SIZE) static _Atomic(uint32_t) g_helixTtspEpoch = 0U;
 _Alignas(HELIX_CACHE_LINE_SIZE) static _Atomic(uintptr_t)
     g_helixTtspTarget = 0U;
 _Static_assert(sizeof(g_helixTtspEpoch) == sizeof(uint32_t),
-               "futex/os_sync TTSP epoch must be exact 32-bit");
+               "futex/umtx/os_sync TTSP epoch must be exact 32-bit");
 #endif
 
 static void waitForResumption(MutatorThread *selfThread) {
 #ifdef _WIN32
+    atomic_store_explicit(&selfThread->parkedCpu,
+                          (int32_t)HelixHeap_CurrentCpuId(),
+                          memory_order_relaxed);
     if (WAIT_OBJECT_0 != WaitForSingleObject(selfThread->wakeupEvent, INFINITE))
         _Exit((int)GetLastError());
-#elif defined(__linux__)
-    (void)selfThread;
+#elif defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
     int savedErrno = errno;
+    uint32_t bucket = helixResumeBucketForThread(selfThread);
+    uint64_t bucketBit = 1ULL << bucket;
     while (atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                 memory_order_acquire)) {
-        uint32_t epoch =
-            atomic_load_explicit(&g_helixResumeEpoch, memory_order_seq_cst);
+        uint32_t epoch = atomic_load_explicit(&g_helixResumeBucketEpoch[bucket],
+                                              memory_order_seq_cst);
         atomic_fetch_add_explicit(&g_helixResumeWaiters, 1U,
-                                  memory_order_seq_cst);
+                                  memory_order_relaxed);
+        atomic_fetch_or_explicit(&g_helixResumeBucketMask, bucketBit,
+                                 memory_order_seq_cst);
         if (atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                  memory_order_seq_cst)) {
-            syscall(SYS_futex, &g_helixResumeEpoch, FUTEX_WAIT_PRIVATE, epoch,
-                    NULL, NULL, 0);
+            helixSyncWaitWord32(&g_helixResumeBucketEpoch[bucket], epoch, NULL);
         }
         atomic_fetch_sub_explicit(&g_helixResumeWaiters, 1U,
                                   memory_order_relaxed);
@@ -1150,19 +1246,22 @@ static void waitForResumption(MutatorThread *selfThread) {
 #else
 #if defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
     if (__builtin_available(macOS 14.4, iOS 17.4, tvOS 17.4, watchOS 10.4, *)) {
-        (void)selfThread;
         int savedErrno = errno;
+        uint32_t bucket = helixResumeBucketForThread(selfThread);
+        uint64_t bucketBit = 1ULL << bucket;
         while (atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                     memory_order_acquire)) {
-            uint32_t epoch =
-                atomic_load_explicit(&g_helixResumeEpoch, memory_order_seq_cst);
+            uint32_t epoch = atomic_load_explicit(
+                &g_helixResumeBucketEpoch[bucket], memory_order_seq_cst);
             atomic_fetch_add_explicit(&g_helixResumeWaiters, 1U,
-                                      memory_order_seq_cst);
+                                      memory_order_relaxed);
+            atomic_fetch_or_explicit(&g_helixResumeBucketMask, bucketBit,
+                                     memory_order_seq_cst);
             if (atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                      memory_order_seq_cst)) {
-                (void)os_sync_wait_on_address((void *)&g_helixResumeEpoch,
-                                              (uint64_t)epoch, sizeof(uint32_t),
-                                              OS_SYNC_WAIT_ON_ADDRESS_NONE);
+                (void)os_sync_wait_on_address(
+                    (void *)&g_helixResumeBucketEpoch[bucket], (uint64_t)epoch,
+                    sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
             }
             atomic_fetch_sub_explicit(&g_helixResumeWaiters, 1U,
                                       memory_order_relaxed);
@@ -1182,7 +1281,7 @@ static void waitForResumption(MutatorThread *selfThread) {
 #endif
 }
 
-#if !defined(__linux__)
+#if !defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
 static void resumeOneThread(MutatorThread *thread) {
 #ifdef _WIN32
     SetEvent(thread->wakeupEvent);
@@ -1223,7 +1322,7 @@ static void armYieldPointTrap(uint64_t *outMachResetNs, uint64_t *outArmNs) {
     }
 }
 
-#if !defined(__linux__)
+#if !defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
 static void resumeThreads(bool disarmTrap, uint64_t *outDisarmNs,
                           uint64_t *outWakeNs, uint32_t *outWokeCount) {
     uint64_t t0 = outDisarmNs != NULL ? Time_current_nanos() : 0ULL;
@@ -1236,10 +1335,52 @@ static void resumeThreads(bool disarmTrap, uint64_t *outDisarmNs,
     atomic_thread_fence(memory_order_seq_cst);
     uint64_t t1 = outDisarmNs != NULL ? Time_current_nanos() : 0ULL;
     uint32_t woke = 0U;
+    MutatorThread *deferStraggler = helixCurLastStraggler;
+#ifdef _WIN32
+    int32_t myCpu = (int32_t)HelixHeap_CurrentCpuId();
+#endif
+    bool deferredAny = false;
+    // Pass 1: wake remote-CPU mutators first so the OS scheduler places them
+    // back onto their idle home cores instead of displacing a same-CPU waiter.
     HelixMutatorThreads_ForEach(thread) {
         if (atomic_load_explicit(&thread->isWaiting, memory_order_acquire)) {
+#ifdef _WIN32
+            bool isSameCore =
+                (myCpu >= 0)
+                    ? (atomic_load_explicit(&thread->parkedCpu,
+                                            memory_order_relaxed) == myCpu)
+                    : (thread == deferStraggler);
+#else
+            bool isSameCore = (thread == deferStraggler);
+#endif
+            if (isSameCore) {
+                deferredAny = true;
+                continue;
+            }
             resumeOneThread(thread);
             woke++;
+        }
+    }
+    // Pass 2: wake mutators sharing the coordinator's core last.
+    if (deferredAny) {
+        HelixMutatorThreads_ForEach(thread) {
+            if (atomic_load_explicit(&thread->isWaiting,
+                                     memory_order_acquire)) {
+#ifdef _WIN32
+                bool isSameCore =
+                    (myCpu >= 0)
+                        ? (atomic_load_explicit(&thread->parkedCpu,
+                                                memory_order_relaxed) == myCpu)
+                        : (thread == deferStraggler);
+#else
+                bool isSameCore = (thread == deferStraggler);
+#endif
+                if (!isSameCore) {
+                    continue;
+                }
+                resumeOneThread(thread);
+                woke++;
+            }
         }
     }
     if (outDisarmNs != NULL) {
@@ -1353,11 +1494,13 @@ static void afterForkChild(void) {
     // stranded in the forked child.
     helixResetSafepointActionBits();
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
-#if defined(__linux__) || defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
+#if defined(HELIX_SYNC_HAS_BUCKET_WAIT)
+    atomic_store_explicit(&g_helixResumeBucketMask, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&g_helixResumeWaiters, 0U, memory_order_relaxed);
     atomic_store_explicit(&g_helixTtspTarget, 0U, memory_order_relaxed);
     atomic_store_explicit(&g_helixTtspEpoch, 0U, memory_order_relaxed);
 #endif
+    helixCurLastStraggler = NULL;
     helixCurTrapArmed = false;
     if (scalanative_GC_yieldpoint_trap != NULL)
         YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
@@ -1466,13 +1609,13 @@ void HelixSynchronizer_Init(void) {
 
 // Bounded spin counts & microsecond backoff before OS sleep:
 // - HELIX_STW_RESUME_SPIN_ITERS: mutator spin before registering as a
-//   futex/condvar waiter (~3-5 us on >2-core hosts; skipped completely while
-//   TTSP is still active and capped to 32 iters on <=2-vCPU hosts so early
-//   arrivals immediately yield vCPUs to straggler mutators).
+//   futex/umtx/condvar waiter (~3-5 us on >2-core hosts; skipped completely
+//   while TTSP is still active and capped to 32 iters on <=2-vCPU hosts so
+//   early arrivals immediately yield vCPUs to straggler mutators).
 // - HELIX_STW_POLL_SPIN_*: coordinator TTSP spin before event wait (250 us on
-//   >2-core non-Linux hosts to avoid Darwin XNU timer slop; 15 us / 30 us on
-//   >2-core Linux where targeted FUTEX_WAKE wakes in microseconds without
-//   starving CFS-preempted mutators; 5 us / 15 us on <=2-vCPU containers).
+//   >2-core Darwin/condvar hosts to avoid XNU timer slop; 15 us / 30 us on
+//   >2-core futex/umtx hosts where targeted wake returns in microseconds
+//   without starving preempted mutators; 5 us / 15 us on <=2-vCPU containers).
 // - Event-wait safety-net timeout is computed via
 //   `HelixPolicy_ComputeTtspWaitTimeoutNs` (50-60 us base, backing off up to
 //   120-150 us).
@@ -1494,7 +1637,7 @@ static inline bool helixStwIsLowCore(void) {
 
 void HelixSynchronizer_NotifyMutatorSafepoint(const void *mutatorThread) {
 #if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) &&                            \
-    (defined(__linux__) || defined(HELIX_APPLE_HAS_OS_SYNC_WAIT))
+    defined(HELIX_SYNC_HAS_BUCKET_WAIT)
     // Dekker fence: pair with coordinator's `store(g_helixTtspTarget=target,
     // seq_cst)` + `fence(seq_cst)` -> `IsAtSafepoint(target)` check so the
     // targeted straggler can never miss waking a parked coordinator, while
@@ -1507,10 +1650,9 @@ void HelixSynchronizer_NotifyMutatorSafepoint(const void *mutatorThread) {
                           : (const void *)currentMutatorThread;
     if (UNLIKELY(target != 0U && (target == (uintptr_t)who || who == NULL))) {
         atomic_fetch_add_explicit(&g_helixTtspEpoch, 1U, memory_order_seq_cst);
-#if defined(__linux__)
+#if defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
         int savedErrno = errno;
-        (void)syscall(SYS_futex, &g_helixTtspEpoch, FUTEX_WAKE_PRIVATE, 1, NULL,
-                      NULL, 0);
+        helixSyncWakeWord32(&g_helixTtspEpoch, 1);
         errno = savedErrno;
 #elif defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
         if (__builtin_available(macOS 14.4, iOS 17.4, tvOS 17.4,
@@ -1842,7 +1984,7 @@ static void acquireCommonLocked(bool callerIsMutator)
     uint32_t dCommR = 0U;
 
     bool lowCore = helixStwIsLowCore();
-#if defined(__linux__)
+#if defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
     uint64_t spinLimitNs =
         lowCore ? HELIX_STW_POLL_SPIN_SMALL_NS : HELIX_STW_POLL_SPIN_LINUX_NS;
     uint64_t totalSpinCapNs = lowCore ? HELIX_STW_POLL_SPIN_SMALL_TOTAL_CAP_NS
@@ -1891,6 +2033,7 @@ static void acquireCommonLocked(bool callerIsMutator)
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
     bool trapArmed = false;
     helixCurTrapArmed = false;
+    helixCurLastStraggler = NULL;
 #endif
     MutatorThread *scanCursor = helixMutatorThreads;
     while (scanCursor != NULL) {
@@ -1949,6 +2092,7 @@ static void acquireCommonLocked(bool callerIsMutator)
                 goto cursor_at_safepoint;
             }
         }
+        helixCurLastStraggler = scanCursor;
 #endif
         if (UNLIKELY(trackStraggler && timedTarget != scanCursor)) {
             timedTarget = scanCursor;
@@ -2034,7 +2178,7 @@ static void acquireCommonLocked(bool callerIsMutator)
         unblockTrapSignals();
 #endif
 #if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) &&                            \
-    (defined(__linux__) || defined(HELIX_APPLE_HAS_OS_SYNC_WAIT))
+    defined(HELIX_SYNC_HAS_BUCKET_WAIT)
         {
             bool didEventWait = false;
 #if defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
@@ -2088,11 +2232,10 @@ static void acquireCommonLocked(bool callerIsMutator)
                 }
                 uint64_t waitTimeoutNs =
                     HelixPolicy_ComputeTtspWaitTimeoutNs(targetYields, lowCore);
-#if defined(__linux__)
+#if defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
                 struct timespec ts = {0, (long)waitTimeoutNs};
                 int savedErrno = errno;
-                (void)syscall(SYS_futex, &g_helixTtspEpoch, FUTEX_WAIT_PRIVATE,
-                              ttspEpoch, &ts, NULL, 0);
+                helixSyncWaitWord32(&g_helixTtspEpoch, ttspEpoch, &ts);
                 errno = savedErrno;
                 didEventWait = true;
 #elif defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
@@ -2205,46 +2348,75 @@ void HelixSynchronizer_Release(bool callerIsMutator)
     uint64_t dDisarmNs = 0ULL;
     uint64_t dWakeNs = 0ULL;
     uint32_t dWoke = 0U;
+    uint32_t dWokeBuckets = 0U;
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
     bool wasTrapArmed = helixCurTrapArmed;
     helixCurTrapArmed = false;
+#if defined(HELIX_SYNC_HAS_BUCKET_WAIT)
+    MutatorThread *releaseLastStraggler = helixCurLastStraggler;
+    uint32_t deferredStragglerBucket =
+        releaseLastStraggler != NULL
+            ? helixResumeBucketForThread(releaseLastStraggler)
+            : 0U;
+#endif
 #else
     const bool wasTrapArmed = false;
 #endif
-#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && defined(__linux__)
+#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) &&                            \
+    defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
     if (wasTrapArmed) {
         YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
     }
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
-                          memory_order_release);
+                          memory_order_seq_cst);
     HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_STOP);
-    atomic_fetch_add_explicit(&g_helixResumeEpoch, 1U, memory_order_seq_cst);
+    uint64_t deferredBucketMask = atomic_exchange_explicit(
+        &g_helixResumeBucketMask, 0ULL, memory_order_seq_cst);
     uint32_t deferredFutexWaiters =
-        atomic_load_explicit(&g_helixResumeWaiters, memory_order_seq_cst);
+        atomic_load_explicit(&g_helixResumeWaiters, memory_order_relaxed);
+    {
+        uint64_t m = deferredBucketMask;
+        while (m != 0ULL) {
+            uint32_t b = (uint32_t)__builtin_ctzll(m);
+            m &= (m - 1ULL);
+            atomic_fetch_add_explicit(&g_helixResumeBucketEpoch[b], 1U,
+                                      memory_order_seq_cst);
+        }
+    }
     if (diag) {
         dDisarmNs = Time_current_nanos() - rT0;
         dWoke = deferredFutexWaiters;
+        dWokeBuckets = (uint32_t)__builtin_popcountll(deferredBucketMask);
     }
 #else
 #if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) &&                            \
     defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
     bool usedAppleDeferredWake = false;
-    uint32_t deferredAppleWaiters = 0U;
+    uint64_t deferredAppleBucketMask = 0ULL;
     if (__builtin_available(macOS 14.4, iOS 17.4, tvOS 17.4, watchOS 10.4, *)) {
         if (wasTrapArmed) {
             YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
         }
         atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
-                              memory_order_release);
+                              memory_order_seq_cst);
         HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_STOP);
-        atomic_fetch_add_explicit(&g_helixResumeEpoch, 1U,
-                                  memory_order_seq_cst);
-        deferredAppleWaiters =
-            atomic_load_explicit(&g_helixResumeWaiters, memory_order_seq_cst);
+        deferredAppleBucketMask = atomic_exchange_explicit(
+            &g_helixResumeBucketMask, 0ULL, memory_order_seq_cst);
+        uint32_t deferredAppleWaiters =
+            atomic_load_explicit(&g_helixResumeWaiters, memory_order_relaxed);
+        uint64_t m = deferredAppleBucketMask;
+        while (m != 0ULL) {
+            uint32_t b = (uint32_t)__builtin_ctzll(m);
+            m &= (m - 1ULL);
+            atomic_fetch_add_explicit(&g_helixResumeBucketEpoch[b], 1U,
+                                      memory_order_seq_cst);
+        }
         usedAppleDeferredWake = true;
         if (diag) {
             dDisarmNs = Time_current_nanos() - rT0;
             dWoke = deferredAppleWaiters;
+            dWokeBuckets =
+                (uint32_t)__builtin_popcountll(deferredAppleBucketMask);
         }
     }
     if (!usedAppleDeferredWake)
@@ -2253,6 +2425,9 @@ void HelixSynchronizer_Release(bool callerIsMutator)
         resumeThreads(wasTrapArmed, diag ? &dDisarmNs : NULL,
                       diag ? &dWakeNs : NULL, diag ? &dWoke : NULL);
     }
+#endif
+#ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
+    helixCurLastStraggler = NULL;
 #endif
     // Sample the true STW end timestamp IMMEDIATELY after `resumeThreads()`
     // (disarm + stopThreads=false + any sleeper wakeup) and BEFORE unlocking
@@ -2315,6 +2490,7 @@ void HelixSynchronizer_Release(bool callerIsMutator)
             diagCopy.wakeNs = dWakeNs;
             diagCopy.postNs = postNowNs >= endNs ? (postNowNs - endNs) : 0ULL;
             diagCopy.wokeCount = dWoke;
+            diagCopy.wokeBuckets = dWokeBuckets;
             diagCopy.stwWorkers = (uint32_t)atomic_load_explicit(
                 &helixHeap.lastStwRootWorkers, memory_order_relaxed);
             diagCopy.stwJoinWaitNs = atomic_exchange_explicit(
@@ -2335,27 +2511,52 @@ void HelixSynchronizer_Release(bool callerIsMutator)
     }
     helixCurDiag.active = false;
     helix_mutex_unlock(&synchronizerLock);
-#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && defined(__linux__)
-    // Issue FUTEX_WAKE_PRIVATE strictly after releasing both MutatorThreads
-    // read lock and synchronizerLock so woken mutators never immediately block
-    // on locks still held by a preempted GC thread.
-    if (deferredFutexWaiters > 0U) {
-        syscall(SYS_futex, &g_helixResumeEpoch, FUTEX_WAKE_PRIVATE, INT_MAX,
-                NULL, NULL, 0);
+#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) &&                            \
+    defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
+    // Issue per-bucket kernel wake strictly after releasing both
+    // MutatorThreads read lock and synchronizerLock, waking remote-CPU buckets
+    // before the coordinator's own CPU / straggler bucket so the OS scheduler
+    // returns each mutator to its home core instead of stacking two mutators
+    // onto one core.
+    if (deferredBucketMask != 0ULL) {
+        int myCpu = HelixHeap_CurrentCpuId();
+        uint32_t myBucket = (myCpu >= 0)
+                                ? ((uint32_t)myCpu & HELIX_RESUME_BUCKET_MASK)
+                                : deferredStragglerBucket;
+        uint64_t myBit = 1ULL << myBucket;
+        uint64_t otherMask = deferredBucketMask & ~myBit;
+        while (otherMask != 0ULL) {
+            uint32_t b = (uint32_t)__builtin_ctzll(otherMask);
+            otherMask &= (otherMask - 1ULL);
+            helixSyncWakeWord32(&g_helixResumeBucketEpoch[b], INT_MAX);
+        }
+        if ((deferredBucketMask & myBit) != 0ULL) {
+            helixSyncWakeWord32(&g_helixResumeBucketEpoch[myBucket], INT_MAX);
+        }
     }
 #elif defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) &&                          \
     defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
-    // Mirror Linux FUTEX_WAKE_PRIVATE: issue os_sync_wake_by_address_all
+    // Mirror per-bucket futex/umtx wake: issue os_sync_wake_by_address_all
     // strictly after releasing both MutatorThreads read lock and
-    // synchronizerLock so woken mutators never contend on GC locks and
-    // post-wake preemption inside the kernel wake syscall never stalls lock
-    // release or falsely inflates STW work_ns.
-    if (usedAppleDeferredWake && deferredAppleWaiters > 0U) {
+    // synchronizerLock, waking remote buckets before `deferredStragglerBucket`
+    // (the mutator that just handed off its core to the STW coordinator).
+    if (usedAppleDeferredWake && deferredAppleBucketMask != 0ULL) {
         if (__builtin_available(macOS 14.4, iOS 17.4, tvOS 17.4,
                                 watchOS 10.4, *)) {
-            (void)os_sync_wake_by_address_all((void *)&g_helixResumeEpoch,
-                                              sizeof(uint32_t),
-                                              OS_SYNC_WAKE_BY_ADDRESS_NONE);
+            uint64_t selfBit = 1ULL << deferredStragglerBucket;
+            uint64_t otherMask = deferredAppleBucketMask & ~selfBit;
+            while (otherMask != 0ULL) {
+                uint32_t b = (uint32_t)__builtin_ctzll(otherMask);
+                otherMask &= (otherMask - 1ULL);
+                (void)os_sync_wake_by_address_all(
+                    (void *)&g_helixResumeBucketEpoch[b], sizeof(uint32_t),
+                    OS_SYNC_WAKE_BY_ADDRESS_NONE);
+            }
+            if ((deferredAppleBucketMask & selfBit) != 0ULL) {
+                (void)os_sync_wake_by_address_all(
+                    (void *)&g_helixResumeBucketEpoch[deferredStragglerBucket],
+                    sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+            }
         }
     }
 #endif
@@ -2367,28 +2568,29 @@ void HelixSynchronizer_Release(bool callerIsMutator)
                                   .phase = diagCopy.phase,
                                   .youngActive = diagCopy.youngActive,
                                   .oldActive = diagCopy.oldActive};
-        fprintf(
-            stderr,
-            "[HELIX_DIAG_STW] phase=%s total=%.3fms ttsp=%.3fms "
-            "work=%.3fms (preRel=%.3f disarm=%.3f wake=%.3f post=%.3f "
-            "woke=%u | lock=%.3f mach=%.3f arm=%.3f heavy=%.3f "
-            "poll=%.3f firstAct=%u/%u yields=%u maxStrag=%.3f | "
-            "stwW=%u join=%.3f concW=%d drains=%u steals=%u "
-            "stalled=%d chase=%d free=%u/%u)\n",
-            helixStwLabel(&fakeRec),
-            (double)(diagCopy.ttspNs + diagCopy.workNs) / 1e6,
-            (double)diagCopy.ttspNs / 1e6, (double)diagCopy.workNs / 1e6,
-            (double)diagCopy.preRelNs / 1e6, (double)diagCopy.disarmNs / 1e6,
-            (double)diagCopy.wakeNs / 1e6, (double)diagCopy.postNs / 1e6,
-            diagCopy.wokeCount, (double)diagCopy.lockNs / 1e6,
-            (double)diagCopy.machResetNs / 1e6, (double)diagCopy.armNs / 1e6,
-            (double)diagCopy.heavyNs / 1e6, (double)diagCopy.pollNs / 1e6,
-            diagCopy.firstActive, diagCopy.mutatorCount, diagCopy.pollYields,
-            (double)diagCopy.maxTargetWaitNs / 1e6, diagCopy.stwWorkers,
-            (double)diagCopy.stwJoinWaitNs / 1e6, diagCopy.concWorkers,
-            diagCopy.reclaimDrains, diagCopy.reclaimSteals,
-            diagCopy.stalledMutators, diagCopy.chasing, diagCopy.freeRegions,
-            diagCopy.committedRegions);
+        fprintf(stderr,
+                "[HELIX_DIAG_STW] phase=%s total=%.3fms ttsp=%.3fms "
+                "work=%.3fms (preRel=%.3f disarm=%.3f wake=%.3f post=%.3f "
+                "woke=%u wBuckets=%u | lock=%.3f mach=%.3f arm=%.3f heavy=%.3f "
+                "poll=%.3f firstAct=%u/%u yields=%u maxStrag=%.3f | "
+                "stwW=%u join=%.3f concW=%d drains=%u steals=%u "
+                "stalled=%d chase=%d free=%u/%u)\n",
+                helixStwLabel(&fakeRec),
+                (double)(diagCopy.ttspNs + diagCopy.workNs) / 1e6,
+                (double)diagCopy.ttspNs / 1e6, (double)diagCopy.workNs / 1e6,
+                (double)diagCopy.preRelNs / 1e6,
+                (double)diagCopy.disarmNs / 1e6, (double)diagCopy.wakeNs / 1e6,
+                (double)diagCopy.postNs / 1e6, diagCopy.wokeCount,
+                diagCopy.wokeBuckets, (double)diagCopy.lockNs / 1e6,
+                (double)diagCopy.machResetNs / 1e6,
+                (double)diagCopy.armNs / 1e6, (double)diagCopy.heavyNs / 1e6,
+                (double)diagCopy.pollNs / 1e6, diagCopy.firstActive,
+                diagCopy.mutatorCount, diagCopy.pollYields,
+                (double)diagCopy.maxTargetWaitNs / 1e6, diagCopy.stwWorkers,
+                (double)diagCopy.stwJoinWaitNs / 1e6, diagCopy.concWorkers,
+                diagCopy.reclaimDrains, diagCopy.reclaimSteals,
+                diagCopy.stalledMutators, diagCopy.chasing,
+                diagCopy.freeRegions, diagCopy.committedRegions);
     }
     if (UNLIKELY(flushCount > 0)) {
         helixStwStatsWriteBatch(flushBatch, flushCount);

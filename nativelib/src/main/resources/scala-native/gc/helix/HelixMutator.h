@@ -101,6 +101,7 @@ typedef struct HelixMutatorThread {
     HANDLE threadHandle;
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
     HANDLE wakeupEvent;
+    _Atomic(int32_t) parkedCpu;
 #endif
 #else
     thread_t thread;
