@@ -23,6 +23,9 @@
      ('AnyRef',  None,           'reference')
    ]
 
+   # Base 2 logarithm of the element size
+   log2Size = {'Boolean': 0, 'Byte': 0, 'Char': 1, 'Short': 1, 'Int': 2, 'Long': 3}
+
    # `x op y` in the ordering used by `sort` and `binarySearch`.
    def cmp(javaType, kind, op, x, y):
      if kind == 'floating':
@@ -192,9 +195,25 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (a == null) {
       0
     } else {
+      val len = a.length
+%   if T in ('Byte', 'Char', 'Int', 'Short'):
+      if (len >= jl.BulkOps.MinBytes / ${1 << log2Size[T]})
+        return jl.BulkOps.hash(a, 0, len, 1, jl.BulkOps.${T}s)
+%   end
       var acc = 1
       var i = 0
-      while (i != a.length) {
+%   if kind != 'reference':
+      // Four elements per step: only one product waits for the last step
+      while (i <= len - 4) {
+        acc = acc * (31 * 31 * 31 * 31) +
+          ${javaType}.hashCode(a(i)) * (31 * 31 * 31) +
+          ${javaType}.hashCode(a(i + 1)) * (31 * 31) +
+          ${javaType}.hashCode(a(i + 2)) * 31 +
+          ${javaType}.hashCode(a(i + 3))
+        i += 4
+      }
+%   end
+      while (i != len) {
 %   if kind == 'reference':
         acc = 31 * acc + Objects.hashCode(a(i))
 %   else:
@@ -247,6 +266,11 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
+%     if kind != 'reference':
+    if (len >= jl.BulkOps.MinBytes / ${1 << log2Size[T]})
+      return a(0) == b(0) &&
+        jl.BulkOps.sameBits(a, 0, b, 0, len, ${log2Size[T]})
+%     end
     var i = 0
     while (i != len) {
 %     if kind == 'reference':
