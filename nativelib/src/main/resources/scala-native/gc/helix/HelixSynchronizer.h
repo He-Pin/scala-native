@@ -169,11 +169,27 @@ void HelixSynchronizer_NotifyMutatorSafepoint(const void *mutatorThread);
 // off CPU cores instead of starving Managed mutators trying to reach TTSP.
 void HelixSynchronizer_YieldForPendingStw(void);
 
+// Called strictly from non-STW background VM-advising paths (holding zero
+// heap/synchronizer locks, e.g. background physical-page decay) so `madvise`
+// waits briefly while an STW pause holds `stopThreads` instead of contending
+// on the OS kernel VM lock against `YieldPointTrap_arm` /
+// `YieldPointTrap_disarm`.
+void HelixSynchronizer_YieldWhileStwActive(void);
+
 static inline void HelixSynchronizer_YieldIfStopPending(void) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                       memory_order_relaxed))) {
         HelixSynchronizer_YieldForPendingStw();
+    }
+#endif
+}
+
+static inline void HelixSynchronizer_YieldIfStwActive(void) {
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                      memory_order_relaxed))) {
+        HelixSynchronizer_YieldWhileStwActive();
     }
 #endif
 }

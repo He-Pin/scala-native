@@ -41,15 +41,22 @@
 
 #define HELIX_POLICY_NO_GROUPING 1
 #include "HelixPolicy.c"
+#ifdef HELIX_CBMC_STW_TTSP_FILTER_MODEL
+#include "HelixRegion.h"
+#endif
 
 #ifdef __CPROVER__
 extern uint32_t nondet_uint32(void);
-#ifndef HELIX_CBMC_STW_ROOT_PIN_MODEL
+#if !defined(HELIX_CBMC_STW_ROOT_PIN_MODEL) &&                                 \
+    !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL)
 extern int32_t nondet_int32(void);
 #endif
+#if !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL)
 extern uint8_t nondet_uint8(void);
+#endif
 extern bool nondet_bool(void);
-#ifndef HELIX_CBMC_CLIMBER_MODEL
+#if !defined(HELIX_CBMC_CLIMBER_MODEL) &&                                      \
+    !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL)
 #ifndef HELIX_CBMC_STW_ROOT_PIN_MODEL
 extern uint64_t nondet_uint64(void);
 #endif
@@ -57,12 +64,16 @@ extern size_t nondet_size(void);
 #endif
 #else
 static uint32_t nondet_uint32(void) { return 256U; }
-#ifndef HELIX_CBMC_STW_ROOT_PIN_MODEL
+#if !defined(HELIX_CBMC_STW_ROOT_PIN_MODEL) &&                                 \
+    !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL)
 static int32_t nondet_int32(void) { return 0; }
 #endif
+#if !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL)
 static uint8_t nondet_uint8(void) { return 2U; }
+#endif
 static bool nondet_bool(void) { return false; }
-#ifndef HELIX_CBMC_CLIMBER_MODEL
+#if !defined(HELIX_CBMC_CLIMBER_MODEL) &&                                      \
+    !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL)
 #ifndef HELIX_CBMC_STW_ROOT_PIN_MODEL
 static uint64_t nondet_uint64(void) { return 4ULL; }
 #endif
@@ -71,7 +82,124 @@ static size_t nondet_size(void) { return (size_t)64U << 20; }
 #endif
 
 int main(void) {
-#if defined(HELIX_CBMC_STW_ROOT_PIN_MODEL)
+#if defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL)
+    // 8. Active-pool 64-bit region-ID filter (`RegionIdFilterBit`),
+    //    Roofline-calibrated Final-Mark STW region worker sizing
+    //    (`ComputeFinalMarkRegionUnits`), and bounded TTSP event-wait backoff
+    //    (`ComputeTtspWaitTimeoutNs`) across unconstrained 32-bit and 64-bit
+    //    domains.
+    uint32_t regionId = nondet_uint32();
+    uint32_t otherSlot = nondet_uint32();
+    uint32_t medHeadId = nondet_uint32();
+    uint32_t comm1 = nondet_uint32();
+    uint32_t comm2 = nondet_uint32();
+    uint32_t pins1 = nondet_uint32();
+    uint32_t pins2 = nondet_uint32();
+    uint32_t yields1 = nondet_uint32();
+    uint32_t yields2 = nondet_uint32();
+    bool lowCore = nondet_bool();
+#ifdef __CPROVER__
+    __CPROVER_assume(comm1 <= comm2);
+    __CPROVER_assume(pins1 <= pins2);
+    __CPROVER_assume(yields1 <= yields2);
+#else
+    regionId = 73U;
+    otherSlot = 512U;
+    medHeadId = 128U;
+    comm1 = 1024U;
+    comm2 = 8192U;
+    pins1 = 1U;
+    pins2 = 256U;
+    yields1 = 1U;
+    yields2 = 4U;
+    lowCore = true;
+#endif
+    // Single-bit filter invariants & zero-false-negative soundness across full
+    // unconstrained `uint32_t` inputs (computing each symbolic hash bit once
+    // avoids redundant CNF multiplier equivalence cloning).
+    uint64_t regBit = HelixPolicy_RegionIdFilterBit(regionId);
+    assert(regBit != 0ULL && (regBit & (regBit - 1ULL)) == 0ULL);
+
+    uint64_t otherBit = (otherSlot != UINT32_MAX)
+                            ? HelixPolicy_RegionIdFilterBit(otherSlot)
+                            : 0ULL;
+    uint64_t activeMask = otherBit;
+    if (regionId != UINT32_MAX) {
+        activeMask |= regBit;
+        assert((activeMask & regBit) == regBit &&
+               (activeMask & regBit) != 0ULL);
+    }
+
+    if (medHeadId != UINT32_MAX) {
+        uint64_t medMask = 0ULL;
+        uint64_t spanBits[HELIX_MEDIUM_SUPER_SPAN];
+        bool spanValid[HELIX_MEDIUM_SUPER_SPAN];
+        for (uint32_t k = 0U; k < HELIX_MEDIUM_SUPER_SPAN; k++) {
+            spanValid[k] = (medHeadId <= UINT32_MAX - k);
+            if (spanValid[k]) {
+                uint32_t cid = medHeadId + k;
+                spanBits[k] = HelixPolicy_RegionIdFilterBit(cid);
+                assert(spanBits[k] != 0ULL &&
+                       (spanBits[k] & (spanBits[k] - 1ULL)) == 0ULL);
+                medMask |= spanBits[k];
+            } else {
+                spanBits[k] = 0ULL;
+            }
+        }
+        for (uint32_t k = 0U; k < HELIX_MEDIUM_SUPER_SPAN; k++) {
+            if (spanValid[k]) {
+                assert((medMask & spanBits[k]) == spanBits[k] &&
+                       (medMask & spanBits[k]) != 0ULL);
+            }
+        }
+    }
+
+    // Final-Mark STW region worker sizing: zero overflow across full uint32_t,
+    // exact zero handling, upper bounded by `committed`, monotonic in both
+    // `committed` and `pinnedRegions`, inline (`== 1`) for small/medium heaps
+    // with sparse runtime pins (e.g., 1024 regions + 1..16 pins), and
+    // multi-worker (`>= 2`) once weighted work reaches 4096 units.
+    uint32_t u1 = HelixPolicy_ComputeFinalMarkRegionUnits(comm1, pins1);
+    uint32_t u2 = HelixPolicy_ComputeFinalMarkRegionUnits(comm2, pins1);
+    uint32_t u1MorePins = HelixPolicy_ComputeFinalMarkRegionUnits(comm1, pins2);
+    assert(u1 <= comm1);
+    assert(u2 <= comm2);
+    assert(u1MorePins <= comm1);
+    assert(u1 <= u2);
+    assert(u1 <= u1MorePins);
+    assert((comm1 == 0U) == (u1 == 0U));
+    assert(HelixPolicy_ComputeFinalMarkRegionUnits(1024U, 1U) == 1U);
+    assert(HelixPolicy_ComputeFinalMarkRegionUnits(1024U, 16U) == 1U);
+    assert(HelixPolicy_ComputeFinalMarkRegionUnits(1024U, 256U) == 3U);
+    assert(HelixPolicy_ComputeFinalMarkRegionUnits(4095U, 0U) == 1U);
+    assert(HelixPolicy_ComputeFinalMarkRegionUnits(4096U, 0U) == 2U);
+    assert(HelixPolicy_ComputeFinalMarkRegionUnits(UINT32_MAX, UINT32_MAX) ==
+           35651584U);
+
+    // Bounded TTSP futex safety-net timeout: zero shift UB, strict
+    // `[baseNs, maxNs]` bounds (120 us multi-core / 150 us low-core),
+    // monotonicity in `targetYields`, and exact saturation.
+    uint64_t baseNs = lowCore ? 60000ULL : 50000ULL;
+    uint64_t maxNs = lowCore ? 150000ULL : 120000ULL;
+    uint64_t t1 = HelixPolicy_ComputeTtspWaitTimeoutNs(yields1, lowCore);
+    uint64_t t2 = HelixPolicy_ComputeTtspWaitTimeoutNs(yields2, lowCore);
+    assert(t1 >= baseNs && t1 <= maxNs);
+    assert(t2 >= baseNs && t2 <= maxNs);
+    assert(t1 <= t2);
+    assert(HelixPolicy_ComputeTtspWaitTimeoutNs(0U, lowCore) == baseNs);
+    assert(HelixPolicy_ComputeTtspWaitTimeoutNs(UINT32_MAX, lowCore) == maxNs);
+    assert(HelixPolicy_ComputeTtspWaitTimeoutNs(2U, lowCore) == maxNs);
+    assert(HelixPolicy_ComputeTtspWaitTimeoutNs(yields1, false) <
+           HelixPolicy_ComputeTtspWaitTimeoutNs(yields1, true));
+
+#ifdef HELIX_CBMC_BROKEN_MODEL
+    // Negative self-test: falsely claim backoff stays flat at baseNs for
+    // `targetYields == 2`; CBMC must synthesize a counterexample cleanly.
+    if (lowCore && yields1 == 2U) {
+        assert(t1 == 60000ULL);
+    }
+#endif
+#elif defined(HELIX_CBMC_STW_ROOT_PIN_MODEL)
     // 7. Pinned-Young bounded convergence (`ComputePinnedYoungPromoAge` &
     //    `WillPinnedRegionTenureThisStw`) + overflow-free STW root Roofline
     //    wakeup gate (`ComputeStwRootWorkUnits`), verified on both 64-bit and

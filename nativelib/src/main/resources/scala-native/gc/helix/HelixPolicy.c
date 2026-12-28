@@ -1787,6 +1787,33 @@ uint32_t HelixPolicy_ApplyClimberYoungTarget(uint32_t baseTargetRegions,
     return (uint32_t)scaled;
 }
 
+uint32_t HelixPolicy_ComputeFinalMarkRegionUnits(uint32_t committed,
+                                                 uint32_t pinnedRegions) {
+    if (committed == 0U) {
+        return 0U;
+    }
+    uint64_t clampedPinned =
+        (uint64_t)(pinnedRegions > committed ? committed : pinnedRegions);
+    uint64_t weighted = (uint64_t)committed + (clampedPinned << 4);
+    if (weighted < 4096ULL) {
+        return 1U;
+    }
+    uint64_t units = (weighted + 2047ULL) >> 11;
+    return units > (uint64_t)committed ? committed : (uint32_t)units;
+}
+
+uint64_t HelixPolicy_ComputeTtspWaitTimeoutNs(uint32_t targetYields,
+                                              bool lowCore) {
+    const uint64_t baseNs = lowCore ? 60000ULL : 50000ULL;
+    const uint64_t maxNs = lowCore ? 150000ULL : 120000ULL;
+    uint32_t shift = targetYields > 2U ? 2U : targetYields;
+    uint64_t timeoutNs = baseNs << shift;
+    if (timeoutNs > maxNs) {
+        timeoutNs = maxNs;
+    }
+    return timeoutNs;
+}
+
 #ifndef HELIX_POLICY_NO_GROUPING
 size_t HelixPolicy_EstimateGroupingFreeSpace(size_t regionSize,
                                              uint32_t freeRegionCount,

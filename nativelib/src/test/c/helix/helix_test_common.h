@@ -490,5 +490,6 @@ void helixTestConfigureMockUnwind(const HelixTestMockFrame *frames,
                                   HelixTestUnwindStepHookFn stepHook);
 
 void test_stacktrace_signal_safe_formatter_and_fallback(void);
+void test_pool_filter_recycled_gap_fastpath_and_ttsp_policy(void);
 
 #endif // HELIX_TEST_COMMON_H
