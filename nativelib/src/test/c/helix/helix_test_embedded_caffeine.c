@@ -6428,6 +6428,7 @@ void test_hot_free_magazine_parallel_final_mark_and_old_batch_reclaim(void) {
     atomic_init(&fmState.reclaimCount, 0U);
     atomic_init(&fmState.emptyReclaimed, 0U);
     atomic_init(&fmState.leafHitRegions, 0U);
+    atomic_init(&fmState.pinnedRegions, 0U);
     atomic_store_explicit(&helixHeap.stwRescueState, (void *)&fmState,
                           memory_order_release);
     HelixHeap_RunStwParallelTask(&helixHeap, HELIX_TASK_STW_FINAL_MARK_REGIONS,

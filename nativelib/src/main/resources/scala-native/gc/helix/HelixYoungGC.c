@@ -938,67 +938,70 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                     }
                 }
 
-            scan_card_now: {
-                uint8_t snapVal = heap->cardSnapshot[c];
-                if (snapVal != HELIX_CARD_CLEAN) {
-                    heap->cardSnapshot[c] = HELIX_CARD_CLEAN;
-                    if (UNLIKELY(oldActive && snapVal == HELIX_CARD_DIRTY)) {
+            scan_card_now:;
+                {
+                    uint8_t snapVal = heap->cardSnapshot[c];
+                    if (snapVal != HELIX_CARD_CLEAN) {
+                        heap->cardSnapshot[c] = HELIX_CARD_CLEAN;
+                        if (UNLIKELY(oldActive &&
+                                     snapVal == HELIX_CARD_DIRTY)) {
+                            atomic_store_explicit(
+                                (_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
+                                HELIX_CARD_DIRTY, memory_order_release);
+                        }
+                    }
+                    bool cardVerified = (st == HELIX_REGION_HUMONGOUS_START ||
+                                         st == HELIX_REGION_HUMONGOUS_CONT) ||
+                                        !oldReclaimed || oldLiveValid;
+                    YoungSlotCtx sctx = {
+                        .keepCardDirty = false,
+                        .keepOldDeltaDirty = false,
+                        .markSlotCardDirectly = false,
+                        .verifiedObjectStart = cardVerified,
+                        .lastDirtyCard = SIZE_MAX,
+                        .oldGcActive = oldActive,
+                        .oldGroupEvacActive = oldGroupActive,
+                        .oldMarkingActive = oldMarking,
+                        .fromEvacuatedCopy = false,
+                        .youngStack = &local,
+                        .youngWeakStack = &youngWeakStack,
+                        .stats = &stats,
+                        .oldMarkStack = oldMarking ? &coOldStack : NULL,
+                        .oldMarkYoungStack =
+                            oldMarking ? &coOldYoungStack : NULL,
+                        .oldWeakStack = oldMarking ? &coOldWeakStack : NULL,
+                        .oldSpanQueue = oldMarking ? &coOldSpans : NULL,
+                        .oldLiveCache = oldMarking ? &coOldLiveCache : NULL,
+                        .youngPlabs = youngPlabs,
+                        .oldPlab = oldPlab,
+                        .oldLeafPlab = oldLeafPlab,
+                        .specialBatch = &specialBatch,
+                    };
+                    scanCardPreciseSlotsEx(heap, c, 0, includeSoftCards,
+                                           HELIX_VISIT_YOUNG_CARD, oldLiveValid,
+                                           youngVisitSlot, &sctx);
+                    if (UNLIKELY(sctx.keepOldDeltaDirty &&
+                                 st != HELIX_REGION_YOUNG &&
+                                 st != HELIX_REGION_YOUNG_SURVIVOR)) {
                         atomic_store_explicit(
                             (_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
                             HELIX_CARD_DIRTY, memory_order_release);
                     }
-                }
-                bool cardVerified = (st == HELIX_REGION_HUMONGOUS_START ||
-                                     st == HELIX_REGION_HUMONGOUS_CONT) ||
-                                    !oldReclaimed || oldLiveValid;
-                YoungSlotCtx sctx = {
-                    .keepCardDirty = false,
-                    .keepOldDeltaDirty = false,
-                    .markSlotCardDirectly = false,
-                    .verifiedObjectStart = cardVerified,
-                    .lastDirtyCard = SIZE_MAX,
-                    .oldGcActive = oldActive,
-                    .oldGroupEvacActive = oldGroupActive,
-                    .oldMarkingActive = oldMarking,
-                    .fromEvacuatedCopy = false,
-                    .youngStack = &local,
-                    .youngWeakStack = &youngWeakStack,
-                    .stats = &stats,
-                    .oldMarkStack = oldMarking ? &coOldStack : NULL,
-                    .oldMarkYoungStack = oldMarking ? &coOldYoungStack : NULL,
-                    .oldWeakStack = oldMarking ? &coOldWeakStack : NULL,
-                    .oldSpanQueue = oldMarking ? &coOldSpans : NULL,
-                    .oldLiveCache = oldMarking ? &coOldLiveCache : NULL,
-                    .youngPlabs = youngPlabs,
-                    .oldPlab = oldPlab,
-                    .oldLeafPlab = oldLeafPlab,
-                    .specialBatch = &specialBatch,
-                };
-                scanCardPreciseSlotsEx(heap, c, 0, includeSoftCards,
-                                       HELIX_VISIT_YOUNG_CARD, oldLiveValid,
-                                       youngVisitSlot, &sctx);
-                if (UNLIKELY(sctx.keepOldDeltaDirty &&
-                             st != HELIX_REGION_YOUNG &&
-                             st != HELIX_REGION_YOUNG_SURVIVOR)) {
-                    atomic_store_explicit(
-                        (_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
-                        HELIX_CARD_DIRTY, memory_order_release);
-                }
-                if (sctx.keepCardDirty) {
-                    if (UNLIKELY(oldActive)) {
-                        HelixBarrier_MarkCardYoungOnly(heap->cardTable, c);
-                    } else {
-                        atomic_store_explicit(
-                            (_Atomic(uint8_t) *)&heap->cardTable[c],
-                            HELIX_CARD_DIRTY, memory_order_release);
+                    if (sctx.keepCardDirty) {
+                        if (UNLIKELY(oldActive)) {
+                            HelixBarrier_MarkCardYoungOnly(heap->cardTable, c);
+                        } else {
+                            atomic_store_explicit(
+                                (_Atomic(uint8_t) *)&heap->cardTable[c],
+                                HELIX_CARD_DIRTY, memory_order_release);
+                        }
                     }
+                    localDirtyCardsScanned++;
+                    if (isParallel && ((c & 15U) == 15U)) {
+                        HelixLocalStack_ShareHalf(&local);
+                    }
+                    c++;
                 }
-                localDirtyCardsScanned++;
-                if (isParallel && ((c & 15U) == 15U)) {
-                    HelixLocalStack_ShareHalf(&local);
-                }
-                c++;
-            }
             }
         }
         if (isParallel) {
@@ -2373,7 +2376,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     // Retire mutator TLABs so new allocations go to fresh non-CSet Young
     // regions, and clear stale shared Survivor To-Space region before CSet
     // selection.
-    HelixMutatorThreads_ForEach(t) { HelixMutatorThread_RetireBuffers(t); }
+    HelixMutatorThreads_ForEach(t) {
+        HelixMutatorThread_RetireBuffersEx(t, false);
+    }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
     HelixActivePool_ResetSlots(&heap->activeRawPtrPool);
     HelixActivePool_ResetSlots(&heap->activeSurvivorCopyPool);

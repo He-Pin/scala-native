@@ -1,5 +1,7 @@
 // Shared runtime stubs, RTTIs, and cross-suite helpers for Helix GC C tests.
 #include "helix_test_common.h"
+#include "StackTrace.h"
+#include "platform/unwind.h"
 
 // =============================================================================
 // Minimal runtime stubs for standalone C harness
@@ -13,7 +15,144 @@ char __scalanative_class_base[8192] __attribute__((aligned(64)));
 #endif
 
 void scalanative_StackOverflowGuards_close(void) {}
-void StackTrace_PrintStackTrace(void) {}
+static SN_ThreadLocal const HelixTestMockFrame *tlsMockUnwindFrames = NULL;
+static SN_ThreadLocal int tlsMockUnwindFrameCount = 0;
+static SN_ThreadLocal HelixTestUnwindStepHookFn tlsMockUnwindStepHook = NULL;
+
+void helixTestConfigureMockUnwind(const HelixTestMockFrame *frames,
+                                  int frameCount,
+                                  HelixTestUnwindStepHookFn stepHook) {
+    tlsMockUnwindFrames = frames;
+    tlsMockUnwindFrameCount = frameCount;
+    tlsMockUnwindStepHook = stepHook;
+}
+
+int scalanative_unwind_get_context(void *context) {
+    if (context != NULL) {
+        *(int *)context = 0;
+    }
+    return 0;
+}
+
+int scalanative_unwind_init_local(void *cursor, void *context) {
+    (void)context;
+    if (cursor == NULL) {
+        return -1;
+    }
+    *(int *)cursor = -1;
+    return 0;
+}
+
+int scalanative_unwind_step(void *cursor) {
+    if (cursor == NULL || tlsMockUnwindFrameCount <= 0) {
+        return 0;
+    }
+    int nextIdx = (*(int *)cursor) + 1;
+    if (nextIdx >= tlsMockUnwindFrameCount) {
+        return 0;
+    }
+    *(int *)cursor = nextIdx;
+    if (tlsMockUnwindStepHook != NULL) {
+        tlsMockUnwindStepHook(nextIdx);
+    }
+    return 1;
+}
+
+int scalanative_unwind_get_reg(void *cursor, int regnum, size_t *valp) {
+    (void)regnum;
+    if (cursor == NULL || valp == NULL) {
+        return -1;
+    }
+    int idx = *(int *)cursor;
+    if (idx < 0 || idx >= tlsMockUnwindFrameCount) {
+        *valp = 0;
+        return -1;
+    }
+    if (tlsMockUnwindFrames != NULL) {
+        *valp = tlsMockUnwindFrames[idx].pc;
+    } else {
+        *valp = (size_t)0x100000U + (size_t)idx * 16U;
+    }
+    return 0;
+}
+
+int scalanative_unw_reg_ip(void) { return 0; }
+
+size_t scalanative_unwind_sizeof_context(void) { return sizeof(max_align_t); }
+
+size_t scalanative_unwind_sizeof_cursor(void) { return sizeof(max_align_t); }
+
+int scalanative_unwind_get_proc_name_by_ip(size_t ip, char *buffer,
+                                           size_t length, size_t *offset) {
+    if (buffer == NULL || length == 0) {
+        return -1;
+    }
+    buffer[0] = '\0';
+    if (tlsMockUnwindFrames == NULL) {
+        if (offset != NULL) {
+            *offset = 0;
+        }
+        const char *syn = "helix_mock_frame+0x10";
+        size_t slen = strlen(syn);
+        if (slen >= length) {
+            return -1;
+        }
+        memcpy(buffer, syn, slen + 1);
+        return 0;
+    }
+    for (int i = 0; i < tlsMockUnwindFrameCount; i++) {
+        if (tlsMockUnwindFrames[i].pc == ip) {
+            if (tlsMockUnwindFrames[i].byIpRc != 0 ||
+                tlsMockUnwindFrames[i].byIpSym == NULL) {
+                return tlsMockUnwindFrames[i].byIpRc != 0
+                           ? tlsMockUnwindFrames[i].byIpRc
+                           : -1;
+            }
+            size_t slen = strlen(tlsMockUnwindFrames[i].byIpSym);
+            if (slen >= length) {
+                memcpy(buffer, tlsMockUnwindFrames[i].byIpSym, length - 1);
+                buffer[length - 1] = '\0';
+            } else {
+                memcpy(buffer, tlsMockUnwindFrames[i].byIpSym, slen + 1);
+            }
+            if (offset != NULL) {
+                *offset = tlsMockUnwindFrames[i].byIpOffset;
+            }
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int scalanative_unwind_get_proc_name(void *cursor, char *buffer, size_t length,
+                                     void *offset) {
+    if (cursor == NULL || buffer == NULL || length == 0) {
+        return -1;
+    }
+    buffer[0] = '\0';
+    int idx = *(int *)cursor;
+    if (tlsMockUnwindFrames == NULL || idx < 0 ||
+        idx >= tlsMockUnwindFrameCount) {
+        return -1;
+    }
+    if (tlsMockUnwindFrames[idx].procNameRc != 0 ||
+        tlsMockUnwindFrames[idx].procNameSym == NULL) {
+        return tlsMockUnwindFrames[idx].procNameRc != 0
+                   ? tlsMockUnwindFrames[idx].procNameRc
+                   : -1;
+    }
+    size_t slen = strlen(tlsMockUnwindFrames[idx].procNameSym);
+    if (slen >= length) {
+        memcpy(buffer, tlsMockUnwindFrames[idx].procNameSym, length - 1);
+        buffer[length - 1] = '\0';
+    } else {
+        memcpy(buffer, tlsMockUnwindFrames[idx].procNameSym, slen + 1);
+    }
+    if (offset != NULL) {
+        *(size_t *)offset = tlsMockUnwindFrames[idx].procNameOffset;
+    }
+    return 0;
+}
 size_t scalanative_page_size(void) { return 16384; }
 
 // Recoverable OutOfMemoryError test hooks (simulate OutOfMemory.scala +
@@ -414,10 +553,11 @@ void verifyStartupLazyInvariantsImmediatelyAfterInit(void) {
                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         bool kernelSupportsAnonVmaName = false;
         if (probe != MAP_FAILED) {
+            const char *probeName = "helix-probe";
             kernelSupportsAnonVmaName =
                 (prctl(PR_SET_VMA, (unsigned long)PR_SET_VMA_ANON_NAME,
                        (unsigned long)(uintptr_t)probe, (unsigned long)pg,
-                       (unsigned long)(uintptr_t)"helix-probe") == 0);
+                       (unsigned long)(uintptr_t)probeName) == 0);
             (void)munmap(probe, pg);
         }
         if (kernelSupportsAnonVmaName) {

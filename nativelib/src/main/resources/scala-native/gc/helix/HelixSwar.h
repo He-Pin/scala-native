@@ -306,4 +306,21 @@ static inline uint32_t HelixSwar_AlignReclaimPrefixToQuad(const uint32_t *ids,
     return k;
 }
 
+// =============================================================================
+// Unseeded Bijective 64-Bit SWAR Hash Finalizer (`HelixSwar_Mix64`)
+// =============================================================================
+// Fast deterministic 2-multiply SplitMix64 bijective finalizer (`x == 0 <->
+// Mix64(x) == 0`, full 64-bit avalanche into low-order mask bits) for trusted
+// internal runtime open-addressed tables and deterministic PRNG streams. Never
+// use on untrusted external string keys where HashDoS resistance is required.
+static inline uint64_t HelixSwar_Mix64(uint64_t x) {
+    x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31U);
+}
+
+static inline uint64_t HelixSwar_MixPtr(const void *ptr) {
+    return HelixSwar_Mix64((uint64_t)(uintptr_t)ptr >> 3U);
+}
+
 #endif // HELIX_SWAR_H

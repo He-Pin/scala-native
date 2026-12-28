@@ -461,6 +461,7 @@ static void helixReleaseBatchCoalesced(HelixHeap *heap, uint32_t *ids,
         while (j < count && ids[j] == ids[j - 1U] + 1U) {
             j++;
         }
+        HelixSynchronizer_YieldIfStwActive();
         helixReleaseContiguousRange(heap, ids[i], j - i, aggressive);
         i = j;
     }

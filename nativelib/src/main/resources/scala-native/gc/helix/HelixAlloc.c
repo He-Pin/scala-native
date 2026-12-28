@@ -507,8 +507,9 @@ void *HelixHeap_AllocCopyEx(HelixHeap *heap, HelixAllocBuffer *plab,
 
 void HelixHeap_UndoCopy(HelixHeap *heap, HelixAllocBuffer *plab, void *copy,
                         size_t alignedSize) {
-    if (copy == NULL)
+    if (copy == NULL) {
         return;
+    }
     // Called exclusively on TryInstallForwarding CAS loss before
     // allocBitmap publication: scrub the unpublished header and pre-armed
     // 0x7U lockWord before rewinding the PLAB cursor so linear/diagnostic
@@ -1561,6 +1562,19 @@ static void *tryRefillFromSharedYoungRegion(HelixHeap *heap,
 }
 
 void HelixHeap_ClearRecycledGaps(HelixHeap *heap) {
+    // Fast path for STW callers (`Init-Young`, `Init-Old-Mark`, `Full-GC`):
+    // all mutators (the sole non-STW consumers of `recycledGaps`) are paused,
+    // so when all three atomic gap indicators are already zero, skip acquiring
+    // `regionLock` and avoid blocking STW behind concurrent background decay
+    // or deferred-reclaim holders.
+    if (LIKELY(atomic_load_explicit(&heap->recycledGapHint,
+                                    memory_order_acquire) == 0U &&
+               atomic_load_explicit(&heap->recycledGapBytes,
+                                    memory_order_acquire) == 0U &&
+               atomic_load_explicit(&heap->recycledGapMisses,
+                                    memory_order_acquire) == 0U)) {
+        return;
+    }
     mutex_lock(&heap->regionLock);
     heap->recycledGapCount = 0U;
     atomic_store_explicit(&heap->recycledGapHint, 0U, memory_order_release);

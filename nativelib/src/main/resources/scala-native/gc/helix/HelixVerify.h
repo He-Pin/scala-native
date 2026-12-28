@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "HelixHeap.h"
+#include "HelixSched.h"
 
 // =============================================================================
 // Helix GC Zero-Drift Runtime Verification, Quarantine & Chaos Stress
@@ -30,6 +31,8 @@
 //                                 TLAB fast-path bumps and bypasses hotFreeMag
 //   - GC_HELIX_LOCKDEP=0|1|strict Online transitive lock-order & boundary check
 //                                 (active under -DGC_ASSERTIONS)
+//   - GC_HELIX_SCHED_SEED=<seed>  Seeded concurrency schedule perturbation &
+//                                 replay (`<hex|dec|auto>`, -DGC_ASSERTIONS)
 //   - GC_HELIX_STRESS=aggressive  Chaos mode: auto-arms VERIFY + CHECKMARK +
 //                                 QUARANTINE(8, PROT_NONE) + STRESS_EVAC +
 //                                 RACE_JITTER, evacuates all unpinned Old
@@ -155,8 +158,9 @@ void HelixVerify_EnsureRegionWritable(const HelixHeap *heap, uint32_t regionId);
 void HelixVerify_RacePointSlow(HelixHeap *heap);
 
 static inline void HELIX_RACE_POINT(HelixHeap *heap) {
-    if (UNLIKELY(heap != NULL && atomic_load_explicit(&heap->raceJitterEnabled,
-                                                      memory_order_relaxed))) {
+    if (UNLIKELY((heap != NULL && atomic_load_explicit(&heap->raceJitterEnabled,
+                                                       memory_order_relaxed)) ||
+                 HelixSched_IsEnabled())) {
         HelixVerify_RacePointSlow(heap);
     }
 }

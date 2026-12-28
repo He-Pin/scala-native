@@ -232,8 +232,7 @@ static void helixFormatRttiName(const Rtti *rtti, char *buf, size_t cap) {
 }
 
 #if defined(__GNUC__) || defined(__clang__)
-static inline __attribute__((always_inline))
-NO_SANITIZE uintptr_t helixAllocStripPac(uintptr_t addr) {
+static inline INLINE NO_SANITIZE uintptr_t helixAllocStripPac(uintptr_t addr) {
 #if defined(__aarch64__)
     register uintptr_t x30 __asm__("x30") = addr;
     __asm__ volatile("hint #7" : "+r"(x30)); // xpaclri

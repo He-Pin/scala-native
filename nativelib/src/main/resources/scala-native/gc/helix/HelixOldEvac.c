@@ -1668,6 +1668,15 @@ static bool helix_runRaggedSatbPreDrain(HelixHeap *heap, bool callerIsMutator) {
 #endif
 }
 
+static inline uint32_t helix_recomputeAndCountPermanentPinSTW(HelixHeap *heap,
+                                                              HelixRegion *r) {
+    helix_recomputeRegionPermanentPinsSTW(heap, r);
+    return atomic_load_explicit(&r->permanentPinCount, memory_order_relaxed) >
+                   0U
+               ? 1U
+               : 0U;
+}
+
 void helix_workerStwFinalMarkRegions(HelixHeap *heap, int workerId) {
     HelixStwFinalMarkRegionsState *stState =
         (HelixStwFinalMarkRegionsState *)atomic_load_explicit(
@@ -1678,6 +1687,7 @@ void helix_workerStwFinalMarkRegions(HelixHeap *heap, int workerId) {
     const uint32_t committed = stState->committed;
     uint32_t localEmptyReclaimed = 0U;
     uint32_t localLeafHitRegions = 0U;
+    uint32_t localPinnedRegions = 0U;
     uint64_t localRegions = 0ULL;
 
     for (;;) {
@@ -1701,7 +1711,8 @@ void helix_workerStwFinalMarkRegions(HelixHeap *heap, int workerId) {
                 continue;
             }
             if (st == HELIX_REGION_HUMONGOUS_START) {
-                helix_recomputeRegionPermanentPinsSTW(heap, r);
+                localPinnedRegions +=
+                    helix_recomputeAndCountPermanentPinSTW(heap, r);
                 uintptr_t base =
                     HelixRegion_Base(heap->heapBase, heap->regionShift, i);
                 // Skip freshly allocated Humongous spans still undergoing
@@ -1736,12 +1747,14 @@ void helix_workerStwFinalMarkRegions(HelixHeap *heap, int workerId) {
                     uint32_t span = r->humongousSpan;
                     if (span < 2U || span > HELIX_MEDIUM_SUPER_SPAN ||
                         i + span > committed) {
-                        helix_recomputeRegionPermanentPinsSTW(heap, r);
+                        localPinnedRegions +=
+                            helix_recomputeAndCountPermanentPinSTW(heap, r);
                         continue;
                     }
                     for (uint32_t k = 0U; k < span; k++) {
-                        helix_recomputeRegionPermanentPinsSTW(
-                            heap, &heap->regions[i + k]);
+                        localPinnedRegions +=
+                            helix_recomputeAndCountPermanentPinSTW(
+                                heap, &heap->regions[i + k]);
                     }
                     bool allEmpty = true;
                     for (uint32_t k = 0U; k < span; k++) {
@@ -1777,7 +1790,8 @@ void helix_workerStwFinalMarkRegions(HelixHeap *heap, int workerId) {
                         localEmptyReclaimed += span;
                     }
                 } else {
-                    helix_recomputeRegionPermanentPinsSTW(heap, r);
+                    localPinnedRegions +=
+                        helix_recomputeAndCountPermanentPinSTW(heap, r);
                     if (!hasLeafHit && !HelixRegion_IsPinned(r)) {
                         uintptr_t tams = atomic_load_explicit(
                             &r->tams, memory_order_relaxed);
@@ -1795,7 +1809,8 @@ void helix_workerStwFinalMarkRegions(HelixHeap *heap, int workerId) {
                     }
                 }
             } else {
-                helix_recomputeRegionPermanentPinsSTW(heap, r);
+                localPinnedRegions +=
+                    helix_recomputeAndCountPermanentPinSTW(heap, r);
             }
         }
     }
@@ -1806,6 +1821,10 @@ void helix_workerStwFinalMarkRegions(HelixHeap *heap, int workerId) {
     }
     if (localLeafHitRegions > 0U) {
         atomic_fetch_add_explicit(&stState->leafHitRegions, localLeafHitRegions,
+                                  memory_order_relaxed);
+    }
+    if (localPinnedRegions > 0U) {
+        atomic_fetch_add_explicit(&stState->pinnedRegions, localPinnedRegions,
                                   memory_order_relaxed);
     }
     HelixHeap_RecordWorkerMetrics(heap, workerId, localRegions,
@@ -2049,7 +2068,9 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     // allocation lands at addr >= TAMS (allocate-black invariant), and clear
     // shared Old To-Space so post-TAMS promotions do not dirty pre-TAMS sparse
     // Old candidates.
-    HelixMutatorThreads_ForEach(t) { HelixMutatorThread_RetireBuffers(t); }
+    HelixMutatorThreads_ForEach(t) {
+        HelixMutatorThread_RetireBuffersEx(t, false);
+    }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
     HelixActivePool_ResetSlots(&heap->activeRawPtrPool);
     HelixActivePool_ResetSlots(&heap->activeOldCopyPool);
@@ -2279,12 +2300,14 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     // mprotect TLB shootdowns in the steady state. Only if a compute-bound
     // mutator retains unflushed SATB entries beyond the bounded soft-wait
     // budget do we fall back to at most 1 pre-drain STW before Final-Mark STW.
+    uint64_t fmT0 = 0ULL;
     if (!helix_runRaggedSatbPreDrain(heap, callerIsMutator)) {
         if (UNLIKELY(markTraceSid != 0ULL)) {
             HelixTrace_ConcEnd(HELIX_TRACE_CONC_OLD_MARK, markTraceSid);
             markTraceSid = 0ULL;
         }
         HelixSynchronizer_AcquireBlocking(callerIsMutator);
+        fmT0 = dbgOld ? Time_current_nanos() : 0ULL;
         HelixBarrier_FlushAllMutatorSatb(heap);
         if (!helix_oldMarkQueuesNonEmpty(heap)) {
             goto final_mark_in_stw;
@@ -2298,8 +2321,10 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
         HelixTrace_ConcEnd(HELIX_TRACE_CONC_OLD_MARK, markTraceSid);
     }
     HelixSynchronizer_AcquireBlocking(callerIsMutator);
+    fmT0 = dbgOld ? Time_current_nanos() : 0ULL;
     HelixBarrier_FlushAllMutatorSatb(heap);
 final_mark_in_stw:;
+    size_t diagFinalMarkUnits = 0U;
     {
         size_t finalMarkUnits =
             HelixWorkQueue_ChunkCount(&heap->oldMarkQueue) +
@@ -2307,6 +2332,7 @@ final_mark_in_stw:;
             HelixSpanRingPool_EstimateWorkUnits(heap->oldSpanRing) +
             HelixArraySliceQueue_Count(&heap->oldMarkArraySliceQueue) +
             HelixWorkQueue_ChunkCount(&heap->satbQueue);
+        diagFinalMarkUnits = finalMarkUnits;
         if (finalMarkUnits >= 4U &&
             atomic_load_explicit(&heap->totalWorkerCount,
                                  memory_order_acquire) > 0) {
@@ -2325,6 +2351,7 @@ final_mark_in_stw:;
                                 /*isParallel=*/false);
         }
     }
+    uint64_t fmT1 = dbgOld ? Time_current_nanos() : 0ULL;
 
     GCHooks_markStarted();
     heap->stwFinalMarkAllowTracer = true;
@@ -2332,6 +2359,7 @@ final_mark_in_stw:;
     heap->stwFinalMarkAllowTracer = false;
     HelixVerify_CheckmarkFinalMarkSTW(heap);
     GCHooks_markCompleted();
+    uint64_t fmT2 = dbgOld ? Time_current_nanos() : 0ULL;
 
     atomic_store_explicit(
         (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 0,
@@ -2348,12 +2376,14 @@ final_mark_in_stw:;
 
     helix_processOldWeakSlotsAndSpecialsSTW(heap);
 
+    uint64_t fmT3 = 0ULL;
     bool concurrentOldWeak =
         (HelixWorkQueue_ChunkCount(&heap->oldWeakRefQueue) > 1U);
     if (!concurrentOldWeak) {
         // Fast path (<= 1 chunk / <= 256 WeakRefs): drain inline in Final-Mark
         // STW with zero extra safepoint overhead.
         helix_workerOldWeakProc(heap);
+        fmT3 = dbgOld ? Time_current_nanos() : 0ULL;
     } else {
         // Concurrent Old WeakReference processing: arm
         // HELIX_WEAK_PROC_OLD BEFORE releasing Final-Mark STW and hold
@@ -2363,7 +2393,22 @@ final_mark_in_stw:;
             (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
             HELIX_WEAK_PROC_OLD, memory_order_release);
         atomic_thread_fence(memory_order_seq_cst);
+        fmT3 = dbgOld ? Time_current_nanos() : 0ULL;
         HelixSynchronizer_Release(callerIsMutator);
+        if (UNLIKELY(dbgOld &&
+                     (fmT3 - fmT0) >=
+                         (diagThreshOld > 0ULL ? diagThreshOld : 500000ULL))) {
+            if (diagThreshOld > 0ULL) {
+                fprintf(
+                    stderr,
+                    "[HELIX_DIAG_FM] total=%.3fms satb=%.3fms vt=%.3fms "
+                    "weak=%.3fms regions=0.000ms defer=0.000ms "
+                    "fmUnits=%zu defCount=0 empty=0 committed=%u\n",
+                    (double)(fmT3 - fmT0) / 1e6, (double)(fmT1 - fmT0) / 1e6,
+                    (double)(fmT2 - fmT1) / 1e6, (double)(fmT3 - fmT2) / 1e6,
+                    diagFinalMarkUnits, committed);
+            }
+        }
 
         uint64_t weakTraceSid =
             UNLIKELY(HelixTrace_IsRecording()) ? HelixTrace_NextId() : 0ULL;
@@ -2380,6 +2425,11 @@ final_mark_in_stw:;
         // Tiny Post-Old-Weak STW: disarm HELIX_WEAK_PROC_OLD before reclaiming
         // dead Humongous and empty Old regions.
         HelixSynchronizer_AcquireBlocking(callerIsMutator);
+        fmT0 = dbgOld ? Time_current_nanos() : 0ULL;
+        fmT1 = fmT0;
+        fmT2 = fmT0;
+        fmT3 = fmT0;
+        diagFinalMarkUnits = 0U;
         atomic_fetch_and_explicit(
             (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
             (uint8_t)~HELIX_WEAK_PROC_OLD, memory_order_release);
@@ -2387,32 +2437,49 @@ final_mark_in_stw:;
 
     // Fused Final-Mark STW region pass: recomputes permanent pins and
     // classifies dead Humongous, empty Old, and empty 4x Medium Super-Regions
-    // in parallel (`HELIX_TASK_STW_FINAL_MARK_REGIONS` when `committed >= 256`
-    // and workers exist), then defers the entire empty batch under a single
-    // `regionLock` acquisition via `HelixHeap_DeferFreeOldBatchSTW`.
+    // using Roofline-calibrated worker sizing (`ComputeFinalMarkRegionUnits`),
+    // then defers the entire empty batch under a single `regionLock`
+    // acquisition via `HelixHeap_DeferFreeOldBatchSTW`.
     _Static_assert(
         ((1U << (HELIX_MIN_REGION_SHIFT - HELIX_BITMAP_GRANULARITY_SHIFT)) %
          64U) == 0U,
         "Disjoint regions must occupy disjoint 64-bit pinBitmap/liveBitmap "
         "words for lock-free parallel Final-Mark pin recomputation");
     committed = HelixHeap_CommittedRegions(heap);
+    uint32_t pinnedHint = atomic_load_explicit(
+        &heap->lastFinalMarkPinnedRegions, memory_order_acquire);
+    if (pinnedHint == 0U) {
+        for (uint32_t s = 0U; s < HELIX_ACTIVE_REGION_STRIPES; s++) {
+            if (atomic_load_explicit(&heap->activePinnedPool.slots[s],
+                                     memory_order_acquire) != UINT32_MAX) {
+                pinnedHint++;
+            }
+        }
+    }
+    uint32_t fmRegionUnits =
+        HelixPolicy_ComputeFinalMarkRegionUnits(committed, pinnedHint);
     HelixStwFinalMarkRegionsState fmState;
     fmState.committed = committed;
     atomic_init(&fmState.cursor, 0U);
     atomic_init(&fmState.reclaimCount, 0U);
     atomic_init(&fmState.emptyReclaimed, 0U);
     atomic_init(&fmState.leafHitRegions, 0U);
+    atomic_init(&fmState.pinnedRegions, 0U);
     atomic_store_explicit(&heap->stwRescueState, (void *)&fmState,
                           memory_order_release);
-    if (committed >= HELIX_STW_FINAL_MARK_REGIONS_MIN &&
-        atomic_load_explicit(&heap->totalWorkerCount, memory_order_acquire) >
-            0) {
+    if (fmRegionUnits > 1U && atomic_load_explicit(&heap->totalWorkerCount,
+                                                   memory_order_acquire) > 0) {
         HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_FINAL_MARK_REGIONS,
-                                     committed, true);
+                                     (size_t)fmRegionUnits, true);
     } else {
         helix_workerStwFinalMarkRegions(heap, HELIX_WORKER_ID_FALLBACK);
     }
     atomic_store_explicit(&heap->stwRescueState, NULL, memory_order_release);
+    atomic_store_explicit(&heap->lastFinalMarkPinnedRegions,
+                          (uint32_t)atomic_load_explicit(&fmState.pinnedRegions,
+                                                         memory_order_acquire),
+                          memory_order_release);
+    uint64_t fmT4 = dbgOld ? Time_current_nanos() : 0ULL;
     uint32_t deferredFinalReclaim =
         atomic_load_explicit(&fmState.reclaimCount, memory_order_acquire);
     uint32_t emptyReclaimed =
@@ -2428,7 +2495,33 @@ final_mark_in_stw:;
     HelixActivePool_PruneUnpinnedSlotsSTW(&heap->activePinnedPool, heap,
                                           committed);
     HelixVerify_MaybeExplainConfiguredRegionSTW(heap, "Old-FinalMark");
+    uint64_t fmT5 = dbgOld ? Time_current_nanos() : 0ULL;
     HelixSynchronizer_Release(callerIsMutator);
+    if (UNLIKELY(dbgOld &&
+                 (fmT5 - fmT0) >=
+                     (diagThreshOld > 0ULL ? diagThreshOld : 500000ULL))) {
+        if (diagThreshOld > 0ULL) {
+            fprintf(stderr,
+                    "[HELIX_DIAG_FM] total=%.3fms satb=%.3fms vt=%.3fms "
+                    "weak=%.3fms regions=%.3fms defer=%.3fms fmUnits=%zu "
+                    "defCount=%u empty=%u committed=%u\n",
+                    (double)(fmT5 - fmT0) / 1e6, (double)(fmT1 - fmT0) / 1e6,
+                    (double)(fmT2 - fmT1) / 1e6, (double)(fmT3 - fmT2) / 1e6,
+                    (double)(fmT4 - fmT3) / 1e6, (double)(fmT5 - fmT4) / 1e6,
+                    diagFinalMarkUnits, deferredFinalReclaim, emptyReclaimed,
+                    committed);
+        } else {
+            GC_LOG_DEBUG(
+                "Helix Final-Mark STW slow (%.3fms): satb=%.3fms vt=%.3fms "
+                "weak=%.3fms regions=%.3fms defer=%.3fms fmUnits=%zu "
+                "defCount=%u empty=%u committed=%u",
+                (double)(fmT5 - fmT0) / 1e6, (double)(fmT1 - fmT0) / 1e6,
+                (double)(fmT2 - fmT1) / 1e6, (double)(fmT3 - fmT2) / 1e6,
+                (double)(fmT4 - fmT3) / 1e6, (double)(fmT5 - fmT4) / 1e6,
+                diagFinalMarkUnits, deferredFinalReclaim, emptyReclaimed,
+                committed);
+        }
+    }
     bool swPostMark = helix_enterUnmanagedForGcWork(callerIsMutator);
     if (deferredFinalReclaim > 0U) {
         HelixHeap_FinishDeferredReclaim(heap, heap->oldReclaimIds,

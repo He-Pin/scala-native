@@ -703,6 +703,11 @@ typedef struct HelixHeap {
     // and card-scan worker sizing never confuse empty regions with true pinned
     // regions while `evacY` trigger/preemption heuristics exclude both).
     _Atomic(uint32_t) lastYoungEmptyRegions;
+    // Count of regions carrying active permanent pins observed at the previous
+    // Final-Mark STW (plus a relaxed hint stamped on `scalanative_GC_helix_pin`
+    // so Cycle 1 sees explicit pins immediately). Used strictly to choose the
+    // Roofline parallel threshold for `HELIX_TASK_STW_FINAL_MARK_REGIONS`.
+    _Atomic(uint32_t) lastFinalMarkPinnedRegions;
     // Dynamic To-Space region reserves published inside Init-Young / Init-Group
     // STWs (on fixed-cap / at-max heaps) and cleared at Finish-Young /
     // Finish-Group / Full STW so concurrent mutators cannot steal committed
@@ -1237,6 +1242,10 @@ static inline void HelixActivePool_ResetAll(HelixActiveRegionPool *pool) {
 static inline void HelixActivePool_ClearRegion(HelixActiveRegionPool *pool,
                                                uint32_t regionId) {
     for (uint32_t i = 0; i < HELIX_ACTIVE_REGION_STRIPES; i++) {
+        if (LIKELY(atomic_load_explicit(&pool->slots[i],
+                                        memory_order_acquire) != regionId)) {
+            continue;
+        }
         uint32_t expected = regionId;
         atomic_compare_exchange_strong_explicit(
             &pool->slots[i], &expected, UINT32_MAX, memory_order_acq_rel,
@@ -1297,6 +1306,10 @@ static inline void HelixHeap_ResetSurvivorAgeSlots(HelixHeap *heap) {
 static inline void HelixHeap_ClearSurvivorAgeRegion(HelixHeap *heap,
                                                     uint32_t regionId) {
     for (uint32_t a = 0; a < HELIX_MAX_PROMOTION_AGE; a++) {
+        if (LIKELY(atomic_load_explicit(&heap->activeSurvivorByAge[a],
+                                        memory_order_acquire) != regionId)) {
+            continue;
+        }
         uint32_t expected = regionId;
         atomic_compare_exchange_strong_explicit(
             &heap->activeSurvivorByAge[a], &expected, UINT32_MAX,

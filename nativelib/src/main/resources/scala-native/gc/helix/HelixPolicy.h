@@ -340,6 +340,33 @@ size_t HelixPolicy_ComputeStwRootWorkUnits(
     size_t prevScanBytes, size_t prevSpecialCount, size_t maxStealable,
     bool scanSpecials, size_t wakeupBytes, size_t specialEstBytes);
 
+// Single-bit 64-entry multiplicative hash filter for active pool region IDs
+// (zero false negatives when filtering batch STW pool clears).
+static inline uint64_t HelixPolicy_RegionIdFilterBit(uint32_t regionId) {
+    uint32_t hashed = (uint32_t)(regionId * 2654435761U);
+    return 1ULL << (hashed >> 26);
+}
+
+// Roofline-calibrated STW worker-unit count for the Final-Mark region pass
+// (`HELIX_TASK_STW_FINAL_MARK_REGIONS`):
+// - Unpinned regions touch only one 64-byte `HelixRegion` descriptor (weight
+//   1).
+// - Permanently pinned regions additionally walk `pinBitmap` + `liveBitmap`
+//   (+16 incremental weight via `clampedPinned << 4`, clamped to `committed`).
+// - Stays single-threaded inline below 4096 weighted units (~15-35 us, far
+//   cheaper than waking sleeping OS workers via condvar — avoiding false
+//   4-worker wakeups when a few runtime objects pin 1-2 regions), then scales
+//   at 2048 weighted units/worker.
+uint32_t HelixPolicy_ComputeFinalMarkRegionUnits(uint32_t committed,
+                                                 uint32_t pinnedRegions);
+
+// Bounded event-wait safety-net timeout (ns) for TTSP straggler parking:
+// starts at 50 us (60 us on <=2-vCPU hosts) and backs off gently up to 120 us
+// (150 us on <=2-vCPU hosts) so periodic hrtimer wakeups do not steal slices
+// from CFS-preempted mutators without introducing long tail timeout stalls.
+uint64_t HelixPolicy_ComputeTtspWaitTimeoutNs(uint32_t targetYields,
+                                              bool lowCore);
+
 // Initializes a HelixWindowClimber to neutral offset 0 and initial step size.
 // Safe no-op when `c == NULL`.
 void HelixPolicy_ClimberInit(HelixWindowClimber *c);

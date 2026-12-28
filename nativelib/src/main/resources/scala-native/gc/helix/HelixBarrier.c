@@ -763,6 +763,11 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
                         HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
     if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
         HelixRegion_AddPermanentPin(&heap->regions[rIdx]);
+        if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
+                                 memory_order_relaxed) < 65536U) {
+            atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions, 1U,
+                                      memory_order_release);
+        }
     }
     // Re-check forwarding in case a GC worker copied `target` after we checked
     // `ResolveForwarded` and before `pinBitmap` became visible.
@@ -775,6 +780,11 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
                                 HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
             if (HelixBitmap_SetAtomic(&heap->pinBitmap, fwdGranule)) {
                 HelixRegion_AddPermanentPin(&heap->regions[fwdIdx]);
+                if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
+                                         memory_order_relaxed) < 65536U) {
+                    atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions,
+                                              1U, memory_order_release);
+                }
             }
         }
     }
