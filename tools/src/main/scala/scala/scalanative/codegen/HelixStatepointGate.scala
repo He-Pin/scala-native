@@ -203,7 +203,7 @@ private[scalanative] object HelixStatepointGate {
    *  they recorded for it. It has to be the word the function itself tests, or
    *  threads in loops without calls never answer.
    */
-  final val PollFlagSymbol = "HelixSynchronizer_safepointAction"
+  final val PollFlagSymbol = "scalanative_GC_helix_safepoint_action"
 
   /** String attribute that names `PollFlagSymbol` on the declaration of the
    *  poll, for `HelixStatepointPlugin`.

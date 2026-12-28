@@ -22,7 +22,7 @@
 #include "HelixRegion.h"
 #include "HelixSyncPrimitives.h"
 
-#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && !defined(_WIN32)
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED) && !defined(_WIN32)
 #define HELIX_WAKEUP_CONDVAR
 #endif
 
@@ -163,7 +163,7 @@ typedef struct HelixMutatorThread {
 
 #ifdef _WIN32
     HANDLE threadHandle;
-#ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
     HANDLE wakeupEvent;
     _Atomic(int32_t) parkedCpu;
 #endif

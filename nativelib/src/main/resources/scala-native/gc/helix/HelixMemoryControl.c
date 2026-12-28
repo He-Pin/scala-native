@@ -1880,7 +1880,7 @@ static void mcTryBoundedMadvCollapse(HelixHeap *heap, uintptr_t base,
         if (atomic_load_explicit(&heap->bgShutdown, memory_order_acquire) ||
             atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                  memory_order_relaxed)) {
-            HelixSynchronizer_YieldIfStopPending();
+            HelixSynchronizer_YieldIfStwActive();
             break;
         }
         atomic_fetch_add_explicit(&heap->memCtrl.madvCollapseAttempts, 1ULL,
@@ -2120,12 +2120,17 @@ uint32_t HelixMemoryControl_PretouchStep(HelixHeap *heap,
                             (heap->backingStore == NULL ||
                              heap->backingStore->supportsPageRelease)) {
 #if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
-                            int savedErrno = errno;
-                            (void)madvise((void *)blkBase, HELIX_THP_PAGE_SIZE,
-                                          MADV_HUGEPAGE);
-                            mcTryBoundedMadvCollapse(heap, blkBase,
-                                                     HELIX_THP_PAGE_SIZE);
-                            errno = savedErrno;
+                            if (!atomic_load_explicit(&heap->bgShutdown,
+                                                      memory_order_acquire)) {
+                                HelixSynchronizer_YieldIfStwActive();
+                                int savedErrno = errno;
+                                (void)madvise((void *)blkBase,
+                                              HELIX_THP_PAGE_SIZE,
+                                              MADV_HUGEPAGE);
+                                mcTryBoundedMadvCollapse(heap, blkBase,
+                                                         HELIX_THP_PAGE_SIZE);
+                                errno = savedErrno;
+                            }
 #endif
                         }
                         k += stride;

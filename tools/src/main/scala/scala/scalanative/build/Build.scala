@@ -372,6 +372,7 @@ object Build {
     config.compilerConfig,
     GarbageCollectorConfig.Settings.resolve(config.compilerConfig).values,
     codeGenerationInputs(config),
+    config.useTrapBasedGCYieldPoints,
     Discover.compactUnwindOptOut,
     scalanative.codegen.ClassReference.switches,
     scalanative.codegen.CompressedReferences.switches

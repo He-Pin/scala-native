@@ -266,4 +266,73 @@ class GCPollMemoryEffectsTest extends CodeGenSpec {
         }
     }
   }
+
+  @Test def helixDefaultBranchPollEmitsVolatileMonotonicAndColdSlowPath()
+      : Unit = {
+    Assume.assumeTrue("clang not found", clang.isDefined)
+    for (textual <- Seq(false, true)) {
+      codegen(
+        entry = "Main",
+        sources = source,
+        setupConfig = _.withTargetTriple("x86_64-pc-linux-gnu")
+          .withGC(scala.scalanative.build.GC.helix)
+          .withMode(scala.scalanative.build.Mode.releaseFast)
+          .withMultithreading(true)
+          .withEmitTextualIR(textual)
+      ) {
+        case (_, _, outfiles) =>
+          val modules =
+            if (textual)
+              outfiles.map(p => new String(Files.readAllBytes(p), UTF_8))
+            else outfiles.filter(_.toString.endsWith(".bc")).map(disassemble)
+          val allIr = modules.mkString("\n")
+          val actionGlobal =
+            if (textual) """@"scalanative_GC_helix_safepoint_action""""
+            else "@scalanative_GC_helix_safepoint_action"
+          val slowGlobal =
+            if (textual) """@"scalanative_GC_helix_yield_slow""""
+            else "@scalanative_GC_helix_yield_slow"
+          assertFalse(
+            s"Default Helix branch-poll (textual=$textual) must not reference trap page",
+            allIr.contains("scalanative_GC_yieldpoint_trap")
+          )
+          assertTrue(
+            s"Default Helix branch-poll (textual=$textual) must load atomic volatile safepoint action",
+            allIr.contains(
+              s"load atomic volatile i32, ptr $actionGlobal monotonic, align 4"
+            )
+          )
+          assertTrue(
+            s"Default Helix branch-poll (textual=$textual) must call cold yield_slow",
+            allIr.contains(s"$slowGlobal()")
+          )
+          assertTrue(
+            s"Default Helix branch-poll (textual=$textual) must attach unlikely branch weights",
+            allIr.contains("!\"branch_weights\", i32 1, i32 2000")
+          )
+          val lines = allIr.linesIterator.toList
+          val actionDecls =
+            lines.filter(_.startsWith(s"$actionGlobal = "))
+          assertTrue(
+            s"Default Helix branch-poll (textual=$textual) must declare the action word",
+            actionDecls.nonEmpty
+          )
+          assertTrue(
+            s"Default Helix branch-poll (textual=$textual) must declare the action word hidden (no GOT load): $actionDecls",
+            actionDecls.forall(_.contains(" hidden global i32"))
+          )
+          val slowDecls = lines.filter { l =>
+            l.startsWith("declare ") && l.contains(s"$slowGlobal(")
+          }
+          assertTrue(
+            s"Default Helix branch-poll (textual=$textual) must declare yield_slow",
+            slowDecls.nonEmpty
+          )
+          assertTrue(
+            s"Default Helix branch-poll (textual=$textual) must declare yield_slow hidden: $slowDecls",
+            slowDecls.forall(_.contains(" hidden "))
+          )
+      }
+    }
+  }
 }

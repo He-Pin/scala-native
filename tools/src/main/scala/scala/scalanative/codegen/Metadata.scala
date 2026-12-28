@@ -39,7 +39,8 @@ private[scalanative] class Metadata(
       usesZeroBasedRefs,
       listsStringLiterals,
       usesMultiShotContinuations,
-      config.sanitizer
+      config.sanitizer,
+      platform.useGCYieldPointTraps
     )
 
   /** String.intern is reachable: literals are listed in the StringList section

@@ -671,7 +671,7 @@ static void HelixMutatorThread_Dispose(MutatorThread *self) {
 #ifdef _WIN32
     if (self->threadHandle != NULL)
         CloseHandle(self->threadHandle);
-#ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (self->wakeupEvent != NULL)
         CloseHandle(self->wakeupEvent);
 #endif
@@ -948,7 +948,7 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
                          DUPLICATE_SAME_ACCESS)) {
         goto failure;
     }
-#ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
     self->wakeupEvent = CreateEvent(NULL, false, false, NULL);
     if (self->wakeupEvent == NULL)
         goto failure;

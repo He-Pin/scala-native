@@ -103,17 +103,6 @@
     defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
 #define HELIX_SYNC_HAS_BUCKET_WAIT 1
 #endif
-// Parking protocol of this build. Per-bucket resume words, the
-// target-one-straggler handshake and the kernel wake after both locks are
-// released do not depend on how a mutator notices a stop request, so
-// flag-poll builds use them as well wherever the OS always has a 32-bit
-// address wait. Other flag-poll builds keep one resume word or event: Apple
-// (`__ulock`), Windows, and Unix systems without such a wait.
-#if defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS) ||                                  \
-    (defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) &&                           \
-     defined(HELIX_SYNC_HAS_BUCKET_WAIT))
-#define HELIX_SYNC_BUCKET_PARK 1
-#endif
 #if defined(__linux__)
 #if defined(SCALANATIVE_MULTITHREADING_ENABLED)
 #if defined(__has_include)
@@ -137,10 +126,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(__linux__)
-#include <limits.h>
-#include <linux/futex.h>
-#include <sys/syscall.h>
+#if !defined(_WIN32) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+#include <pthread.h>
 #include <unistd.h>
 #endif
 
@@ -895,105 +882,6 @@ static void resumeThreads(bool disarmTrap, uint64_t *outDisarmNs,
 #endif
 static void waitForResumption(MutatorThread *selfThread);
 
-#if defined(HELIX_SYNC_BUCKET_PARK) ||                                         \
-    defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS)
-#define HELIX_SYNC_TRACK_STRAGGLER 1
-static MutatorThread *helixCurLastStraggler = NULL;
-#endif
-
-#if defined(HELIX_SYNC_BUCKET_PARK)
-#define HELIX_RESUME_BUCKETS 64U
-#define HELIX_RESUME_BUCKET_MASK (HELIX_RESUME_BUCKETS - 1U)
-// Per-CPU / per-thread STW resume buckets so `HelixSynchronizer_Release` wakes
-// mutators parked on remote cores before mutators sharing the coordinator's
-// own core. On Linux and FreeBSD 13.1+ (`sched_getcpu()`) this prevents the
-// scheduler from migrating a same-CPU waiter onto an idle sibling core and
-// stacking two mutators onto one core once the coordinator parks; on macOS
-// 14.4+ and OpenBSD it removes global wait-queue contention and wakes the
-// core-handoff straggler last.
-_Alignas(HELIX_CACHE_LINE_SIZE) static _Atomic(uint32_t)
-    g_helixResumeBucketEpoch[HELIX_RESUME_BUCKETS];
-_Alignas(HELIX_CACHE_LINE_SIZE) static _Atomic(uint64_t)
-    g_helixResumeBucketMask = 0ULL;
-static _Atomic(uint32_t) g_helixResumeWaiters = 0U;
-
-static inline uint32_t helixResumeBucketForThread(const MutatorThread *t) {
-    int cpu = HelixHeap_CurrentCpuId();
-    if (cpu >= 0) {
-        return (uint32_t)cpu & HELIX_RESUME_BUCKET_MASK;
-    }
-    uintptr_t h = ((uintptr_t)t >> 6) * (uintptr_t)0x9E3779B9U;
-    return (uint32_t)(h & HELIX_RESUME_BUCKET_MASK);
-}
-#endif
-
-#if defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
-static inline void helixSyncWaitWord32(_Atomic(uint32_t) *addr,
-                                       uint32_t expected,
-                                       const struct timespec *relTimeout) {
-#if defined(__linux__)
-    (void)syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, expected, relTimeout,
-                  NULL, 0);
-#elif defined(HELIX_FREEBSD_HAS_UMTX)
-    (void)_umtx_op(
-        (void *)addr, UMTX_OP_WAIT_UINT_PRIVATE, (unsigned long)expected,
-        relTimeout != NULL ? (void *)(uintptr_t)sizeof(*relTimeout) : NULL,
-        (void *)(uintptr_t)relTimeout);
-#elif defined(HELIX_OPENBSD_HAS_FUTEX)
-    (void)futex((volatile uint32_t *)(void *)addr, FUTEX_WAIT, (int)expected,
-                relTimeout, NULL);
-#endif
-}
-
-static inline void helixSyncWakeWord32(_Atomic(uint32_t) *addr, int maxWake) {
-#if defined(__linux__)
-    (void)syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, maxWake, NULL, NULL, 0);
-#elif defined(HELIX_FREEBSD_HAS_UMTX)
-    (void)_umtx_op((void *)addr, UMTX_OP_WAKE_PRIVATE,
-                   (unsigned long)(unsigned int)maxWake, NULL, NULL);
-#elif defined(HELIX_OPENBSD_HAS_FUTEX)
-    (void)futex((volatile uint32_t *)(void *)addr, FUTEX_WAKE, maxWake, NULL,
-                NULL);
-#endif
-}
-#endif
-
-#if defined(HELIX_SYNC_BUCKET_PARK)
-// Serialized by `synchronizerLock` (single active STW coordinator at a time).
-// Target-One-Straggler Dekker handshake: coordinator publishes the exact
-// `MutatorThread*` it is waiting on (`g_helixTtspTarget`), so all other
-// arriving mutators park silently with zero kernel wakeups or preemptions.
-_Alignas(HELIX_CACHE_LINE_SIZE) static _Atomic(uint32_t) g_helixTtspEpoch = 0U;
-_Alignas(HELIX_CACHE_LINE_SIZE) static _Atomic(uintptr_t)
-    g_helixTtspTarget = 0U;
-_Static_assert(sizeof(g_helixTtspEpoch) == sizeof(uint32_t),
-               "futex/umtx/os_sync TTSP epoch must be exact 32-bit");
-#endif
-
-#if defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
-static void waitForResumption(MutatorThread *selfThread) {
-    int savedErrno = errno;
-    uint32_t bucket = helixResumeBucketForThread(selfThread);
-    uint64_t bucketBit = 1ULL << bucket;
-    while (atomic_load_explicit(&HelixSynchronizer_stopThreads,
-                                memory_order_acquire)) {
-        uint32_t epoch = atomic_load_explicit(&g_helixResumeBucketEpoch[bucket],
-                                              memory_order_seq_cst);
-        atomic_fetch_add_explicit(&g_helixResumeWaiters, 1U,
-                                  memory_order_relaxed);
-        atomic_fetch_or_explicit(&g_helixResumeBucketMask, bucketBit,
-                                 memory_order_seq_cst);
-        if (atomic_load_explicit(&HelixSynchronizer_stopThreads,
-                                 memory_order_seq_cst)) {
-            helixSyncWaitWord32(&g_helixResumeBucketEpoch[bucket], epoch, NULL);
-        }
-        atomic_fetch_sub_explicit(&g_helixResumeWaiters, 1U,
-                                  memory_order_relaxed);
-    }
-    errno = savedErrno;
-}
-#endif
-
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
 #include "shared/YieldPointTrap.h"
 #include "shared/SafepointPollTrampoline.h"
@@ -1348,8 +1236,79 @@ static void setupTrapHandler(void) {
 #endif
 #endif
 }
+#endif // SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
 
-#if !defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
+static MutatorThread *helixCurLastStraggler = NULL;
+
+#if defined(HELIX_SYNC_HAS_BUCKET_WAIT)
+#define HELIX_RESUME_BUCKETS 64U
+#define HELIX_RESUME_BUCKET_MASK (HELIX_RESUME_BUCKETS - 1U)
+// Per-CPU / per-thread STW resume buckets so `HelixSynchronizer_Release` wakes
+// mutators parked on remote cores before mutators sharing the coordinator's
+// own core. On Linux and FreeBSD 13.1+ (`sched_getcpu()`) this prevents the
+// scheduler from migrating a same-CPU waiter onto an idle sibling core and
+// stacking two mutators onto one core once the coordinator parks; on macOS
+// 14.4+ and OpenBSD it removes global wait-queue contention and wakes the
+// core-handoff straggler last.
+_Alignas(HELIX_CACHE_LINE_SIZE) static _Atomic(uint32_t)
+    g_helixResumeBucketEpoch[HELIX_RESUME_BUCKETS];
+_Alignas(HELIX_CACHE_LINE_SIZE) static _Atomic(uint64_t)
+    g_helixResumeBucketMask = 0ULL;
+static _Atomic(uint32_t) g_helixResumeWaiters = 0U;
+
+static inline uint32_t helixResumeBucketForThread(const MutatorThread *t) {
+    int cpu = HelixHeap_CurrentCpuId();
+    if (cpu >= 0) {
+        return (uint32_t)cpu & HELIX_RESUME_BUCKET_MASK;
+    }
+    uintptr_t h = ((uintptr_t)t >> 6) * (uintptr_t)0x9E3779B9U;
+    return (uint32_t)(h & HELIX_RESUME_BUCKET_MASK);
+}
+#endif
+
+#if defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
+static inline void helixSyncWaitWord32(_Atomic(uint32_t) *addr,
+                                       uint32_t expected,
+                                       const struct timespec *relTimeout) {
+#if defined(__linux__)
+    (void)syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, expected, relTimeout,
+                  NULL, 0);
+#elif defined(HELIX_FREEBSD_HAS_UMTX)
+    (void)_umtx_op(
+        (void *)addr, UMTX_OP_WAIT_UINT_PRIVATE, (unsigned long)expected,
+        relTimeout != NULL ? (void *)(uintptr_t)sizeof(*relTimeout) : NULL,
+        (void *)(uintptr_t)relTimeout);
+#elif defined(HELIX_OPENBSD_HAS_FUTEX)
+    (void)futex((volatile uint32_t *)(void *)addr, FUTEX_WAIT, (int)expected,
+                relTimeout, NULL);
+#endif
+}
+
+static inline void helixSyncWakeWord32(_Atomic(uint32_t) *addr, int maxWake) {
+#if defined(__linux__)
+    (void)syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, maxWake, NULL, NULL, 0);
+#elif defined(HELIX_FREEBSD_HAS_UMTX)
+    (void)_umtx_op((void *)addr, UMTX_OP_WAKE_PRIVATE,
+                   (unsigned long)(unsigned int)maxWake, NULL, NULL);
+#elif defined(HELIX_OPENBSD_HAS_FUTEX)
+    (void)futex((volatile uint32_t *)(void *)addr, FUTEX_WAKE, maxWake, NULL,
+                NULL);
+#endif
+}
+#endif
+
+#if defined(HELIX_SYNC_HAS_BUCKET_WAIT)
+// Serialized by `synchronizerLock` (single active STW coordinator at a time).
+// Target-One-Straggler Dekker handshake: coordinator publishes the exact
+// `MutatorThread*` it is waiting on (`g_helixTtspTarget`), so all other
+// arriving mutators park silently with zero kernel wakeups or preemptions.
+_Alignas(HELIX_CACHE_LINE_SIZE) static _Atomic(uint32_t) g_helixTtspEpoch = 0U;
+_Alignas(HELIX_CACHE_LINE_SIZE) static _Atomic(uintptr_t)
+    g_helixTtspTarget = 0U;
+_Static_assert(sizeof(g_helixTtspEpoch) == sizeof(uint32_t),
+               "futex/umtx/os_sync TTSP epoch must be exact 32-bit");
+#endif
+
 static void waitForResumption(MutatorThread *selfThread) {
 #ifdef _WIN32
     atomic_store_explicit(&selfThread->parkedCpu,
@@ -1357,6 +1316,26 @@ static void waitForResumption(MutatorThread *selfThread) {
                           memory_order_relaxed);
     if (WAIT_OBJECT_0 != WaitForSingleObject(selfThread->wakeupEvent, INFINITE))
         _Exit((int)GetLastError());
+#elif defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
+    int savedErrno = errno;
+    uint32_t bucket = helixResumeBucketForThread(selfThread);
+    uint64_t bucketBit = 1ULL << bucket;
+    while (atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                memory_order_acquire)) {
+        uint32_t epoch = atomic_load_explicit(&g_helixResumeBucketEpoch[bucket],
+                                              memory_order_seq_cst);
+        atomic_fetch_add_explicit(&g_helixResumeWaiters, 1U,
+                                  memory_order_relaxed);
+        atomic_fetch_or_explicit(&g_helixResumeBucketMask, bucketBit,
+                                 memory_order_seq_cst);
+        if (atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                 memory_order_seq_cst)) {
+            helixSyncWaitWord32(&g_helixResumeBucketEpoch[bucket], epoch, NULL);
+        }
+        atomic_fetch_sub_explicit(&g_helixResumeWaiters, 1U,
+                                  memory_order_relaxed);
+    }
+    errno = savedErrno;
 #else
 #if defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
     if (__builtin_available(macOS 14.4, iOS 17.4, tvOS 17.4, watchOS 10.4, *)) {
@@ -1395,6 +1374,7 @@ static void waitForResumption(MutatorThread *selfThread) {
 #endif
 }
 
+#if !defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
 static void resumeOneThread(MutatorThread *thread) {
 #ifdef _WIN32
     SetEvent(thread->wakeupEvent);
@@ -1407,7 +1387,9 @@ static void resumeOneThread(MutatorThread *thread) {
 }
 #endif
 
+#ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
 static bool helixCurTrapArmed = false;
+#endif
 
 static void publishStopFlags(void) {
     atomic_store_explicit(&HelixSynchronizer_ttspActive, true,
@@ -1421,6 +1403,7 @@ static void publishStopFlags(void) {
                           memory_order_seq_cst);
 }
 
+#ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
 static void armYieldPointTrap(uint64_t *outMachResetNs, uint64_t *outArmNs) {
     uint64_t t0 = outMachResetNs != NULL ? Time_current_nanos() : 0ULL;
 #ifdef __APPLE__
@@ -1434,14 +1417,19 @@ static void armYieldPointTrap(uint64_t *outMachResetNs, uint64_t *outArmNs) {
         *outArmNs = t2 >= t1 ? (t2 - t1) : 0ULL;
     }
 }
+#endif
 
 #if !defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
 static void resumeThreads(bool disarmTrap, uint64_t *outDisarmNs,
                           uint64_t *outWakeNs, uint32_t *outWokeCount) {
     uint64_t t0 = outDisarmNs != NULL ? Time_current_nanos() : 0ULL;
+#ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
     if (disarmTrap) {
         YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
     }
+#else
+    (void)disarmTrap;
+#endif
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_release);
     HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_STOP);
@@ -1505,129 +1493,6 @@ static void resumeThreads(bool disarmTrap, uint64_t *outDisarmNs,
 }
 #endif
 
-#else // !SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
-
-#ifdef _WIN32
-static HANDLE threadSuspensionEvent;
-#elif defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
-// Parks on the per-CPU resume buckets above.
-#elif defined(__APPLE__)
-// Lock-free single-epoch wake primitive for flag-poll mode: macOS XNU
-// __ulock_wait/__ulock_wake. Avoids mprotect TLB shootdown IPIs on park and
-// avoids pthread_cond_broadcast mutex contention on STW release.
-#define HELIX_UL_COMPARE_AND_WAIT 1U
-#define HELIX_ULF_WAKE_ALL 0x00000100U
-#define HELIX_ULF_NO_ERRNO 0x01000000U
-extern int __ulock_wait(uint32_t operation, void *addr, uint64_t value,
-                        uint32_t timeout);
-extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
-static _Atomic(uint32_t) g_helixResumeEpoch = 0;
-static _Atomic(uint32_t) g_helixResumeWaiters = 0;
-#else
-static struct {
-    pthread_mutex_t lock;
-    pthread_cond_t resume;
-} threadSuspension;
-#endif
-
-#if !defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
-static void waitForResumption(MutatorThread *selfThread) {
-    (void)selfThread;
-#ifdef _WIN32
-    WaitForSingleObject(threadSuspensionEvent, INFINITE);
-#elif defined(__APPLE__)
-    int savedErrno = errno;
-    while (atomic_load_explicit(&HelixSynchronizer_stopThreads,
-                                memory_order_acquire)) {
-        uint32_t epoch =
-            atomic_load_explicit(&g_helixResumeEpoch, memory_order_acquire);
-        atomic_fetch_add_explicit(&g_helixResumeWaiters, 1U,
-                                  memory_order_seq_cst);
-        if (!atomic_load_explicit(&HelixSynchronizer_stopThreads,
-                                  memory_order_acquire) ||
-            atomic_load_explicit(&g_helixResumeEpoch, memory_order_acquire) !=
-                epoch) {
-            atomic_fetch_sub_explicit(&g_helixResumeWaiters, 1U,
-                                      memory_order_relaxed);
-            continue;
-        }
-        __ulock_wait(HELIX_UL_COMPARE_AND_WAIT | HELIX_ULF_NO_ERRNO,
-                     (void *)&g_helixResumeEpoch, (uint64_t)epoch, 0U);
-        atomic_fetch_sub_explicit(&g_helixResumeWaiters, 1U,
-                                  memory_order_relaxed);
-    }
-    errno = savedErrno;
-#else
-    pthread_mutex_lock(&threadSuspension.lock);
-    while (atomic_load_explicit(&HelixSynchronizer_stopThreads,
-                                memory_order_acquire)) {
-        pthread_cond_wait(&threadSuspension.resume, &threadSuspension.lock);
-    }
-    pthread_mutex_unlock(&threadSuspension.lock);
-#endif
-}
-#endif
-
-static void publishStopFlags(void) {
-    atomic_store_explicit(&HelixSynchronizer_ttspActive, true,
-                          memory_order_seq_cst);
-#ifdef _WIN32
-    ResetEvent(threadSuspensionEvent);
-    HelixSynchronizer_SetActionBit(HELIX_SP_ACTION_STOP);
-    atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
-                          memory_order_seq_cst);
-#elif defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS) || defined(__APPLE__)
-    HelixSynchronizer_SetActionBit(HELIX_SP_ACTION_STOP);
-    atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
-                          memory_order_seq_cst);
-#else
-    pthread_mutex_lock(&threadSuspension.lock);
-    HelixSynchronizer_SetActionBit(HELIX_SP_ACTION_STOP);
-    atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
-                          memory_order_seq_cst);
-    pthread_mutex_unlock(&threadSuspension.lock);
-#endif
-}
-
-#if !defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
-static void resumeThreads(bool disarmTrap, uint64_t *outDisarmNs,
-                          uint64_t *outWakeNs, uint32_t *outWokeCount) {
-    (void)disarmTrap;
-    if (outDisarmNs != NULL) {
-        *outDisarmNs = 0ULL;
-        *outWakeNs = 0ULL;
-        *outWokeCount = 0U;
-    }
-#ifdef _WIN32
-    atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
-                          memory_order_release);
-    HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_STOP);
-    SetEvent(threadSuspensionEvent);
-#elif defined(__APPLE__)
-    atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
-                          memory_order_release);
-    HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_STOP);
-    atomic_fetch_add_explicit(&g_helixResumeEpoch, 1U, memory_order_seq_cst);
-    uint32_t waiters =
-        atomic_load_explicit(&g_helixResumeWaiters, memory_order_seq_cst);
-    if (waiters > 0U) {
-        __ulock_wake(HELIX_UL_COMPARE_AND_WAIT | HELIX_ULF_WAKE_ALL |
-                         HELIX_ULF_NO_ERRNO,
-                     (void *)&g_helixResumeEpoch, 0U);
-    }
-#else
-    pthread_mutex_lock(&threadSuspension.lock);
-    atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
-                          memory_order_release);
-    HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_STOP);
-    pthread_cond_broadcast(&threadSuspension.resume);
-    pthread_mutex_unlock(&threadSuspension.lock);
-#endif
-}
-#endif
-
-#endif // SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
-
 #ifndef _WIN32
 static void prepareFork(void) {
     // Intentionally avoid blocking on internal GC locks in prepare() because
@@ -1645,16 +1510,8 @@ static void afterForkChild(void) {
     helixStwStatsAfterForkChild();
     HelixTrace_AfterForkChild();
     HelixAllocProfile_AfterForkChild();
-#if !defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) &&                           \
-    !defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS) && !defined(__APPLE__)
-    pthread_mutex_init(&threadSuspension.lock, NULL);
-    pthread_cond_init(&threadSuspension.resume, NULL);
-#endif
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_relaxed);
-#if !defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && defined(__APPLE__)
-    atomic_store_explicit(&g_helixResumeWaiters, 0U, memory_order_relaxed);
-#endif
     atomic_store_explicit(&HelixSynchronizer_ttspActive, false,
                           memory_order_relaxed);
     HelixSynchronizer_ResetPauseInfo();
@@ -1669,15 +1526,13 @@ static void afterForkChild(void) {
     // `stressMode = HELIX_STRESS_NONE` so `HELIX_SP_ACTION_STRESS` cannot be
     // stranded in the forked child.
     helixResetSafepointActionBits();
-#if defined(HELIX_SYNC_BUCKET_PARK)
+#if defined(HELIX_SYNC_HAS_BUCKET_WAIT)
     atomic_store_explicit(&g_helixResumeBucketMask, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&g_helixResumeWaiters, 0U, memory_order_relaxed);
     atomic_store_explicit(&g_helixTtspTarget, 0U, memory_order_relaxed);
     atomic_store_explicit(&g_helixTtspEpoch, 0U, memory_order_relaxed);
 #endif
-#if defined(HELIX_SYNC_TRACK_STRAGGLER)
     helixCurLastStraggler = NULL;
-#endif
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
     helixCurTrapArmed = false;
     if (scalanative_GC_yieldpoint_trap != NULL)
@@ -1768,17 +1623,6 @@ void HelixSynchronizer_Init(void) {
         exit(1);
     YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
     setupTrapHandler();
-#else
-#ifdef _WIN32
-    threadSuspensionEvent = CreateEvent(NULL, true, false, NULL);
-    if (threadSuspensionEvent == NULL)
-        exit(1);
-#elif !defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS) && !defined(__APPLE__)
-    if (pthread_mutex_init(&threadSuspension.lock, NULL) != 0 ||
-        pthread_cond_init(&threadSuspension.resume, NULL) != 0) {
-        exit(1);
-    }
-#endif
 #endif
 #ifndef _WIN32
     pthread_atfork(prepareFork, afterForkParent, afterForkChild);
@@ -1814,7 +1658,7 @@ static inline bool helixStwIsLowCore(void) {
 }
 
 void HelixSynchronizer_NotifyMutatorSafepoint(const void *mutatorThread) {
-#if defined(HELIX_SYNC_BUCKET_PARK)
+#if defined(HELIX_SYNC_HAS_BUCKET_WAIT)
     // Dekker fence: pair with coordinator's `store(g_helixTtspTarget=target,
     // seq_cst)` + `fence(seq_cst)` -> `IsAtSafepoint(target)` check so the
     // targeted straggler can never miss waking a parked coordinator, while
@@ -1842,6 +1686,8 @@ void HelixSynchronizer_NotifyMutatorSafepoint(const void *mutatorThread) {
         }
 #endif
     }
+#else
+    (void)mutatorThread;
 #endif
 }
 
@@ -2213,9 +2059,7 @@ static void acquireCommonLocked(bool callerIsMutator)
     bool trapArmed = false;
     helixCurTrapArmed = false;
 #endif
-#if defined(HELIX_SYNC_TRACK_STRAGGLER)
     helixCurLastStraggler = NULL;
-#endif
     MutatorThread *scanCursor = helixMutatorThreads;
     while (scanCursor != NULL) {
         if (scanCursor == self ||
@@ -2274,9 +2118,7 @@ static void acquireCommonLocked(bool callerIsMutator)
             }
         }
 #endif
-#if defined(HELIX_SYNC_TRACK_STRAGGLER)
         helixCurLastStraggler = scanCursor;
-#endif
         if (UNLIKELY(trackStraggler && timedTarget != scanCursor)) {
             timedTarget = scanCursor;
             curTargetStartNs = Time_current_nanos();
@@ -2360,7 +2202,7 @@ static void acquireCommonLocked(bool callerIsMutator)
 #if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && defined(__APPLE__)
         unblockTrapSignals();
 #endif
-#if defined(HELIX_SYNC_BUCKET_PARK)
+#if defined(HELIX_SYNC_HAS_BUCKET_WAIT)
         {
             bool didEventWait = false;
 #if defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
@@ -2540,10 +2382,10 @@ void HelixSynchronizer_Release(bool callerIsMutator)
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
     bool wasTrapArmed = helixCurTrapArmed;
     helixCurTrapArmed = false;
-#elif !defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
+#else
     const bool wasTrapArmed = false;
 #endif
-#if defined(HELIX_SYNC_BUCKET_PARK)
+#if defined(HELIX_SYNC_HAS_BUCKET_WAIT)
     MutatorThread *releaseLastStraggler = helixCurLastStraggler;
     uint32_t deferredStragglerBucket =
         releaseLastStraggler != NULL
@@ -2555,6 +2397,8 @@ void HelixSynchronizer_Release(bool callerIsMutator)
     if (wasTrapArmed) {
         YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
     }
+#else
+    (void)wasTrapArmed;
 #endif
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_seq_cst);
@@ -2578,14 +2422,15 @@ void HelixSynchronizer_Release(bool callerIsMutator)
         dWokeBuckets = (uint32_t)__builtin_popcountll(deferredBucketMask);
     }
 #else
-#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) &&                            \
-    defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
+#if defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
     bool usedAppleDeferredWake = false;
     uint64_t deferredAppleBucketMask = 0ULL;
     if (__builtin_available(macOS 14.4, iOS 17.4, tvOS 17.4, watchOS 10.4, *)) {
+#ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
         if (wasTrapArmed) {
             YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
         }
+#endif
         atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                               memory_order_seq_cst);
         HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_STOP);
@@ -2615,13 +2460,9 @@ void HelixSynchronizer_Release(bool callerIsMutator)
                       diag ? &dWakeNs : NULL, diag ? &dWoke : NULL);
     }
 #endif
-#if defined(HELIX_SYNC_TRACK_STRAGGLER)
     helixCurLastStraggler = NULL;
-#endif
-    // Sample the true STW end timestamp IMMEDIATELY after the stop ended
-    // (disarm + stopThreads=false; with `resumeThreads()` also the wakeup of
-    // sleepers, which bucket parking issues after the unlocks below, so that
-    // `wake` of the diagnostics stays 0 there) and BEFORE unlocking
+    // Sample the true STW end timestamp IMMEDIATELY after `resumeThreads()`
+    // (disarm + stopThreads=false + any sleeper wakeup) and BEFORE unlocking
     // `MutatorThreads` / emitting trace markers so OS preemption after all
     // mutators have already resumed execution is never falsely charged to
     // STW `work_ns`.
@@ -2724,8 +2565,7 @@ void HelixSynchronizer_Release(bool callerIsMutator)
             helixSyncWakeWord32(&g_helixResumeBucketEpoch[myBucket], INT_MAX);
         }
     }
-#elif defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) &&                          \
-    defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
+#elif defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
     // Mirror per-bucket futex/umtx wake: issue os_sync_wake_by_address_all
     // strictly after releasing both MutatorThreads read lock and
     // synchronizerLock, waking remote buckets before `deferredStragglerBucket`
