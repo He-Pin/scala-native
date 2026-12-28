@@ -1114,11 +1114,19 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
     HelixRoots_PrimeStackGuardCache();
 
     uint32_t committed = HelixHeap_CommittedRegions(heap);
-    uint64_t youngBits[HELIX_YOUNG_BITSET_WORDS];
-    bool useYoungBits = (filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
-                         committed <= HELIX_YOUNG_BITSET_MAX_REGIONS);
+    uint64_t stackYoungBits[HELIX_YOUNG_BITSET_WORDS];
+    uint64_t *youngBitsBuf = NULL;
+    if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+        if (LIKELY(heap->stwYoungRootBitmap != NULL &&
+                   committed <= heap->maxRegions)) {
+            youngBitsBuf = heap->stwYoungRootBitmap;
+        } else if (committed <= HELIX_YOUNG_BITSET_MAX_REGIONS) {
+            youngBitsBuf = stackYoungBits;
+        }
+    }
+    bool useYoungBits = (youngBitsBuf != NULL);
     if (useYoungBits) {
-        HelixRoots_BuildReadOnlyYoungBits(heap, committed, youngBits);
+        HelixRoots_BuildReadOnlyYoungBits(heap, committed, youngBitsBuf);
     }
 
     HelixSpecialEntry *specialEntries = NULL;
@@ -1156,7 +1164,7 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
     st.filterGroupId = filterGroupId;
     st.pinnedTenureAge = pinnedTenureAge;
     st.useYoungBits = useYoungBits;
-    st.youngBits = useYoungBits ? youngBits : NULL;
+    st.youngBits = youngBitsBuf;
     st.specialEntries = specialEntries;
     atomic_init(&st.mutatorCursor, (uintptr_t)helixMutatorThreads);
     atomic_init(&st.customRootCursor, (uintptr_t)heap->customRoots.head);

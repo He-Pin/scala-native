@@ -857,6 +857,12 @@ def run_gate_c_roofline(geom: ParsedHelixGeometry) -> None:
                     f"OldPreclearMeta cap={geom.preclear_max_cap} invalid for {prof.name} (P_sat={p_sat})!"
                 )
 
+    # Verify multi-socket NUMA DRAM-BW scaling helper exists in HelixWorkers.c
+    workers_src = _read_text(os.path.join(HELIX_DIR, "HelixWorkers.c"))
+    assert "helixScaleBwCapForNuma" in workers_src, (
+        "Missing multi-socket DRAM-BW scaling helper `helixScaleBwCapForNuma` in HelixWorkers.c!"
+    )
+
     print(
         f"  [Gate C PASS] All {len(HARDWARE_PROFILES)} hardware profiles x "
         f"{len(phases)} GC phases verified "

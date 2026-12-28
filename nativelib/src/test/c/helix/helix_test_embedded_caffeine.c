@@ -8405,6 +8405,14 @@ NOINLINE void test_cas_witness_card_corpse_prune_and_special_raw_ptr_pin(void) {
                                 HELIX_REGION_FLAG_RAW_PTR);
             HelixRegion_SetFlag(&helixHeap.regions[cycRB],
                                 HELIX_REGION_FLAG_RAW_PTR);
+            if (helixHeap.rawPtrRegionBitmap != NULL) {
+                atomic_fetch_or_explicit(
+                    &helixHeap.rawPtrRegionBitmap[cycRA >> 6],
+                    1ULL << (cycRA & 63U), memory_order_release);
+                atomic_fetch_or_explicit(
+                    &helixHeap.rawPtrRegionBitmap[cycRB >> 6],
+                    1ULL << (cycRB & 63U), memory_order_release);
+            }
             uintptr_t *wA = (uintptr_t *)(cycBlobA + 1);
             uintptr_t *wB = (uintptr_t *)(cycBlobB + 1);
             wA[0] = (uintptr_t)cycBlobA;

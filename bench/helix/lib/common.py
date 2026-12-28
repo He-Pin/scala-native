@@ -65,6 +65,7 @@ REGISTERED_HELIX_ENV_VARS: FrozenSet[str] = frozenset(
         "GC_HELIX_MODE",
         "GC_HELIX_MUZZY_DECAY",
         "GC_HELIX_NOCACHE",
+        "GC_HELIX_NUMA",
         "GC_HELIX_OLD_TRIGGER_RATIO",
         "GC_HELIX_PERFETTO",
         "GC_HELIX_PERFETTO_CAP",

@@ -83,7 +83,7 @@ typedef struct HelixBackingMapping {
     HelixBackingCategory category;
 } HelixBackingMapping;
 
-// 1 heap + 5 core + 1 young + 10 old + 32 groupRSets = 49 max mappings.
+// 1 heap + 5 core + 1 young + 12 old + 32 groupRSets = 51 max mappings.
 #define HELIX_MAX_BACKING_MAPPINGS 64U
 
 // Apple Mach VM user tags (240..255 application range) for `vmmap`,

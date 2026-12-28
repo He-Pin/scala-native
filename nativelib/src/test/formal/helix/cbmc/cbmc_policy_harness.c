@@ -862,6 +862,81 @@ int main(void) {
         assert(escAct == HELIX_ESCALATE_FULL_STW);
     }
 
+    // -------------------------------------------------------------------------
+    // Multi-Socket NUMA Geometry, Socket-Stripe Disjointness & Range List Parse
+    // -------------------------------------------------------------------------
+    {
+        size_t symRegSz = nondet_size();
+        uint32_t bShift = HelixPolicy_ChooseNumaBlockShift(symRegSz);
+        assert(bShift >= HELIX_NUMA_MIN_BLOCK_SHIFT &&
+               bShift <= HELIX_NUMA_MAX_BLOCK_SHIFT);
+
+        uint32_t symNodes = nondet_uint32();
+        uint32_t symRegId = nondet_uint32();
+        uint32_t quadBase = symRegId & ~3U;
+        uint32_t s0 =
+            HelixPolicy_NumaSlotForRegion(quadBase + 0U, bShift, symNodes);
+        uint32_t s1 =
+            HelixPolicy_NumaSlotForRegion(quadBase + 1U, bShift, symNodes);
+        uint32_t s2 =
+            HelixPolicy_NumaSlotForRegion(quadBase + 2U, bShift, symNodes);
+        uint32_t s3 =
+            HelixPolicy_NumaSlotForRegion(quadBase + 3U, bShift, symNodes);
+        assert(s0 == s1 && s0 == s2 && s0 == s3);
+        if (symNodes <= 1U) {
+            assert(s0 == 0U);
+        } else {
+            uint32_t effN = symNodes > HELIX_NUMA_MAX_NODES
+                                ? HELIX_NUMA_MAX_NODES
+                                : symNodes;
+            assert(s0 < effN);
+        }
+
+        // Symbolic socket-stripe disjointness & exact O(1) inverse over all
+        // `2 <= N <= S <= 16` and arbitrary CPU ranks / collision probes.
+        uint32_t nNodes = nondet_uint32();
+        uint32_t sCount = nondet_uint32();
+        uint32_t slotA = nondet_uint32();
+        uint32_t slotB = nondet_uint32();
+#ifdef __CPROVER__
+        __CPROVER_assume(nNodes >= 2U && nNodes <= HELIX_NUMA_MAX_NODES);
+        __CPROVER_assume(sCount >= nNodes &&
+                         sCount <= HELIX_ACTIVE_REGION_STRIPES);
+        __CPROVER_assume(slotA < nNodes && slotB < nNodes && slotA != slotB);
+#else
+        nNodes = 4U;
+        sCount = 16U;
+        slotA = 0U;
+        slotB = 2U;
+#endif
+        uint32_t rankA = nondet_uint32();
+        uint32_t rankB = nondet_uint32();
+        uint32_t probeA = nondet_uint32();
+        uint32_t probeB = nondet_uint32();
+        uint32_t stA = HelixPolicy_SelectNumaStripe((int)slotA, rankA, probeA,
+                                                    sCount, nNodes);
+        uint32_t stB = HelixPolicy_SelectNumaStripe((int)slotB, rankB, probeB,
+                                                    sCount, nNodes);
+        assert(stA < sCount && stB < sCount);
+        assert(stA != stB);
+        assert(HelixPolicy_NumaSlotForStripe(stA, sCount, nNodes) == slotA);
+        assert(HelixPolicy_NumaSlotForStripe(stB, sCount, nNodes) == slotB);
+
+        // Minimum active stripes respects [1, maxAllowed] & power-of-2 bounds.
+        uint32_t symMaxAllowed = nondet_uint32();
+        uint32_t minSt =
+            HelixPolicy_MinimumActiveStripes(symMaxAllowed, symNodes);
+        uint32_t effMax = symMaxAllowed > HELIX_ACTIVE_REGION_STRIPES
+                              ? HELIX_ACTIVE_REGION_STRIPES
+                              : symMaxAllowed;
+        if (effMax <= 1U || symNodes <= 1U) {
+            assert(minSt == 1U);
+        } else {
+            assert(minSt >= 2U && minSt <= effMax);
+            assert((minSt & (minSt - 1U)) == 0U);
+        }
+    }
+
 #ifdef HELIX_CBMC_BROKEN_MODEL
     // Negative self-test: falsely claim `hFloor` is always 0 even when
     // `survivingOldR >= baseDyn`; CBMC must synthesize a counterexample.

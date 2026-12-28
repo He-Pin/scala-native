@@ -472,6 +472,7 @@ void test_weighted_young_budget_and_fast_stw_rescue_scrub(void);
 void test_young_full_scan_flag_and_cold_start_budget_safety(void);
 void test_pinned_vt_convergence_root_gate_and_pthread_handoff(void);
 void test_sched_seed_deterministic_tape_and_concurrent_gc(void);
+void test_numa_striping_large_heap_delta_bundle_and_root_bitmap(void);
 
 typedef struct HelixTestMockFrame {
     size_t pc;

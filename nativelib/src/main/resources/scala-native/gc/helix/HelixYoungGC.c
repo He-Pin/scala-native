@@ -299,9 +299,7 @@ static INLINE void youngVisitSlotWithVal(HelixHeap *heap, void *slot,
                     if (slotSt != HELIX_REGION_YOUNG &&
                         slotSt != HELIX_REGION_YOUNG_SURVIVOR) {
                         size_t sc = HelixHeap_CardIndex(heap, (uintptr_t)slot);
-                        atomic_store_explicit(
-                            (_Atomic(uint8_t) *)&heap->oldDeltaCards[sc],
-                            HELIX_CARD_DIRTY, memory_order_release);
+                        HelixHeap_MarkOldDeltaCard(heap, sc);
                     }
                 }
             } else {
@@ -761,9 +759,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                         uint8_t sv = heap->cardSnapshot[k];
                         heap->cardSnapshot[k] = 0;
                         if (sv == HELIX_CARD_DIRTY) {
-                            atomic_store_explicit(
-                                (_Atomic(uint8_t) *)&heap->oldDeltaCards[k],
-                                HELIX_CARD_DIRTY, memory_order_release);
+                            HelixHeap_MarkOldDeltaCard(heap, k);
                         }
                         k++;
                     }
@@ -871,10 +867,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                                 heap->cardSnapshot[k] = HELIX_CARD_CLEAN;
                                 if (UNLIKELY(oldActive &&
                                              sv == HELIX_CARD_DIRTY)) {
-                                    atomic_store_explicit(
-                                        (_Atomic(uint8_t) *)&heap
-                                            ->oldDeltaCards[k],
-                                        HELIX_CARD_DIRTY, memory_order_release);
+                                    HelixHeap_MarkOldDeltaCard(heap, k);
                                 }
                                 k++;
                             }
@@ -945,9 +938,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                         heap->cardSnapshot[c] = HELIX_CARD_CLEAN;
                         if (UNLIKELY(oldActive &&
                                      snapVal == HELIX_CARD_DIRTY)) {
-                            atomic_store_explicit(
-                                (_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
-                                HELIX_CARD_DIRTY, memory_order_release);
+                            HelixHeap_MarkOldDeltaCard(heap, c);
                         }
                     }
                     bool cardVerified = (st == HELIX_REGION_HUMONGOUS_START ||
@@ -983,9 +974,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                     if (UNLIKELY(sctx.keepOldDeltaDirty &&
                                  st != HELIX_REGION_YOUNG &&
                                  st != HELIX_REGION_YOUNG_SURVIVOR)) {
-                        atomic_store_explicit(
-                            (_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
-                            HELIX_CARD_DIRTY, memory_order_release);
+                        HelixHeap_MarkOldDeltaCard(heap, c);
                     }
                     if (sctx.keepCardDirty) {
                         if (UNLIKELY(oldActive)) {
@@ -1226,9 +1215,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                         heap->cardSnapshot[c] = HELIX_CARD_CLEAN;
                         if (UNLIKELY(oldActive &&
                                      snapVal == HELIX_CARD_DIRTY)) {
-                            atomic_store_explicit(
-                                (_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
-                                HELIX_CARD_DIRTY, memory_order_release);
+                            HelixHeap_MarkOldDeltaCard(heap, c);
                         }
                     }
                     if (UNLIKELY(atomic_load_explicit(
@@ -1269,9 +1256,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                     if (UNLIKELY(sctx.keepOldDeltaDirty &&
                                  st != HELIX_REGION_YOUNG &&
                                  st != HELIX_REGION_YOUNG_SURVIVOR)) {
-                        atomic_store_explicit(
-                            (_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
-                            HELIX_CARD_DIRTY, memory_order_release);
+                        HelixHeap_MarkOldDeltaCard(heap, c);
                     }
                     if (sctx.keepCardDirty) {
                         if (UNLIKELY(oldActive)) {

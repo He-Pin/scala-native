@@ -1836,6 +1836,238 @@ uint64_t HelixPolicy_ComputeTtspWaitTimeoutNs(uint32_t targetYields,
     return timeoutNs;
 }
 
+uint32_t HelixPolicy_ChooseNumaBlockShift(size_t regionSize) {
+    uint32_t shift = HELIX_NUMA_MIN_BLOCK_SHIFT;
+    while (shift < HELIX_NUMA_MAX_BLOCK_SHIFT && regionSize > 0U &&
+           regionSize < (HELIX_NUMA_TARGET_BLOCK_BYTES >> shift)) {
+        shift++;
+    }
+    return shift;
+}
+
+uint32_t HelixPolicy_NumaSlotForRegion(uint32_t regionId, uint32_t blockShift,
+                                       uint32_t nodeCount) {
+    if (nodeCount <= 1U) {
+        return 0U;
+    }
+    if (nodeCount > HELIX_NUMA_MAX_NODES) {
+        nodeCount = HELIX_NUMA_MAX_NODES;
+    }
+    if (blockShift < HELIX_NUMA_MIN_BLOCK_SHIFT) {
+        blockShift = HELIX_NUMA_MIN_BLOCK_SHIFT;
+    } else if (blockShift > HELIX_NUMA_MAX_BLOCK_SHIFT) {
+        blockShift = HELIX_NUMA_MAX_BLOCK_SHIFT;
+    }
+    return (regionId >> blockShift) % nodeCount;
+}
+
+void HelixPolicy_BuildNumaWordMasks(
+    uint32_t nodeCount, uint32_t blockShift,
+    uint64_t outMasks[HELIX_NUMA_MAX_NODES][HELIX_NUMA_MAX_NODES]) {
+    if (outMasks == NULL) {
+        return;
+    }
+    for (uint32_t p = 0U; p < HELIX_NUMA_MAX_NODES; p++) {
+        for (uint32_t s = 0U; s < HELIX_NUMA_MAX_NODES; s++) {
+            outMasks[p][s] = 0ULL;
+        }
+    }
+    if (nodeCount <= 1U) {
+        outMasks[0][0] = ~0ULL;
+        return;
+    }
+    if (nodeCount > HELIX_NUMA_MAX_NODES) {
+        nodeCount = HELIX_NUMA_MAX_NODES;
+    }
+    if (blockShift < HELIX_NUMA_MIN_BLOCK_SHIFT) {
+        blockShift = HELIX_NUMA_MIN_BLOCK_SHIFT;
+    } else if (blockShift > HELIX_NUMA_MAX_BLOCK_SHIFT) {
+        blockShift = HELIX_NUMA_MAX_BLOCK_SHIFT;
+    }
+    for (uint32_t p = 0U; p < nodeCount; p++) {
+        uint32_t baseRegion = p << 6;
+        for (uint32_t b = 0U; b < 64U; b++) {
+            uint32_t slot = ((baseRegion + b) >> blockShift) % nodeCount;
+            outMasks[p][slot] |= (1ULL << b);
+        }
+    }
+}
+
+uint32_t HelixPolicy_NumaSlotForStripe(uint32_t stripeIdx, uint32_t stripeCount,
+                                       uint32_t nodeCount) {
+    if (nodeCount <= 1U || stripeCount == 0U) {
+        return 0U;
+    }
+    if (nodeCount > HELIX_NUMA_MAX_NODES) {
+        nodeCount = HELIX_NUMA_MAX_NODES;
+    }
+    if (stripeCount > HELIX_ACTIVE_REGION_STRIPES) {
+        stripeCount = HELIX_ACTIVE_REGION_STRIPES;
+    }
+    uint32_t s = stripeIdx % stripeCount;
+    if (stripeCount >= nodeCount) {
+        return ((s + 1U) * nodeCount - 1U) / stripeCount;
+    }
+    return (s * nodeCount) / stripeCount;
+}
+
+uint32_t HelixPolicy_SelectNumaStripe(int numaSlot, uint32_t localCpuRank,
+                                      uint32_t probe, uint32_t stripeCount,
+                                      uint32_t nodeCount) {
+    if (stripeCount <= 1U) {
+        return 0U;
+    }
+    if (stripeCount > HELIX_ACTIVE_REGION_STRIPES) {
+        stripeCount = HELIX_ACTIVE_REGION_STRIPES;
+    }
+    if (nodeCount <= 1U || numaSlot < 0) {
+        return UINT32_MAX;
+    }
+    if (nodeCount > HELIX_NUMA_MAX_NODES) {
+        nodeCount = HELIX_NUMA_MAX_NODES;
+    }
+    uint32_t uSlot = (uint32_t)numaSlot % nodeCount;
+    if (stripeCount >= nodeCount) {
+        uint32_t lo = (uSlot * stripeCount) / nodeCount;
+        uint32_t hi = ((uSlot + 1U) * stripeCount) / nodeCount;
+        uint32_t subLen = hi - lo;
+        if (subLen <= 1U) {
+            return lo;
+        }
+        uint32_t mixed = localCpuRank ^ probe;
+        if ((subLen & (subLen - 1U)) == 0U) {
+            return lo + (mixed & (subLen - 1U));
+        }
+        return lo + (mixed % subLen);
+    }
+    uint32_t base = (uSlot * stripeCount) / nodeCount;
+    if (probe == 0U) {
+        return base;
+    }
+    return (base + probe) % stripeCount;
+}
+
+uint32_t HelixPolicy_MinimumActiveStripes(uint32_t maxAllowed,
+                                          uint32_t nodeCount) {
+    if (maxAllowed <= 1U || nodeCount <= 1U) {
+        return 1U;
+    }
+    if (maxAllowed > HELIX_ACTIVE_REGION_STRIPES) {
+        maxAllowed = HELIX_ACTIVE_REGION_STRIPES;
+    }
+    if (nodeCount > HELIX_NUMA_MAX_NODES) {
+        nodeCount = HELIX_NUMA_MAX_NODES;
+    }
+    uint32_t target = 1U;
+    while (target < nodeCount && target < HELIX_ACTIVE_REGION_STRIPES &&
+           (target << 1) <= maxAllowed) {
+        target <<= 1;
+    }
+    return target;
+}
+
+static bool helix_is_space(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+static bool helix_parse_u32_tok(const char **p, uint32_t *outVal) {
+    const char *s = *p;
+    if (*s < '0' || *s > '9') {
+        return false;
+    }
+    uint64_t acc = 0ULL;
+    while (*s >= '0' && *s <= '9') {
+        acc = acc * 10ULL + (uint64_t)(uint32_t)(*s - '0');
+        if (acc > 0xFFFFFFFFULL) {
+            return false;
+        }
+        s++;
+    }
+    *p = s;
+    *outVal = (uint32_t)acc;
+    return true;
+}
+
+uint32_t HelixPolicy_ParseLinuxRangeList(const char *raw, uint32_t maxValExcl,
+                                         uint16_t *outIds, uint32_t outCap) {
+    if (raw == NULL || maxValExcl == 0U) {
+        return 0U;
+    }
+    if (maxValExcl > 65536U) {
+        maxValExcl = 65536U;
+    }
+    const char *s = raw;
+    while (helix_is_space(*s)) {
+        s++;
+    }
+    if (*s == '\0') {
+        return 0U;
+    }
+    uint32_t count = 0U;
+    for (;;) {
+        while (helix_is_space(*s)) {
+            s++;
+        }
+        uint32_t lo = 0U;
+        if (!helix_parse_u32_tok(&s, &lo)) {
+            return 0U;
+        }
+        uint32_t hi = lo;
+        if (*s == '-') {
+            s++;
+            if (!helix_parse_u32_tok(&s, &hi) || hi < lo) {
+                return 0U;
+            }
+        }
+        if (outIds != NULL && outCap > 0U && lo < maxValExcl) {
+            uint32_t effHi = (hi >= maxValExcl) ? (maxValExcl - 1U) : hi;
+            for (uint32_t v = lo; v <= effHi; v++) {
+                uint16_t v16 = (uint16_t)v;
+                uint32_t pos = 0U;
+                bool exists = false;
+                while (pos < count) {
+                    if (outIds[pos] == v16) {
+                        exists = true;
+                        break;
+                    }
+                    if (outIds[pos] > v16) {
+                        break;
+                    }
+                    pos++;
+                }
+                if (!exists) {
+                    if (count < outCap) {
+                        for (uint32_t k = count; k > pos; k--) {
+                            outIds[k] = outIds[k - 1U];
+                        }
+                        outIds[pos] = v16;
+                        count++;
+                    } else if (pos < outCap) {
+                        for (uint32_t k = outCap - 1U; k > pos; k--) {
+                            outIds[k] = outIds[k - 1U];
+                        }
+                        outIds[pos] = v16;
+                    }
+                }
+                if (v == effHi) {
+                    break;
+                }
+            }
+        }
+        while (helix_is_space(*s)) {
+            s++;
+        }
+        if (*s == '\0') {
+            break;
+        }
+        if (*s != ',') {
+            return 0U;
+        }
+        s++;
+    }
+    return count;
+}
+
 #ifndef HELIX_POLICY_NO_GROUPING
 size_t HelixPolicy_EstimateGroupingFreeSpace(size_t regionSize,
                                              uint32_t freeRegionCount,

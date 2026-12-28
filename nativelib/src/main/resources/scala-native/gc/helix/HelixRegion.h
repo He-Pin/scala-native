@@ -101,6 +101,10 @@ typedef enum HelixRegionBitmapState {
 #define HELIX_REGION_FLAG_RAW_PTR ((uint32_t)(1U << 9))
 #define HELIX_REGION_FLAG_YOUNG_FULL_SCAN ((uint32_t)(1U << 10))
 #define HELIX_REGION_FLAG_YOUNG_VT_PIN ((uint32_t)(1U << 11))
+// VMA mempolicy state flag set when a large multi-region Humongous span is
+// interleaved across active NUMA nodes via SYS_mbind(MPOL_INTERLEAVE) and
+// cleared when HelixHeap_ClearRegionMetadata restores home MPOL_PREFERRED.
+#define HELIX_REGION_FLAG_NUMA_INTERLEAVED ((uint32_t)(1U << 12))
 
 #define HELIX_MEDIUM_SUPER_SPAN 4U
 
@@ -241,7 +245,7 @@ static inline void HelixRegion_ResetLifecycleFlags(HelixRegion *r,
                                                    memory_order order) {
     uint32_t keep =
         atomic_load_explicit(&r->regionFlags, memory_order_relaxed) &
-        HELIX_REGION_FLAG_PRETOUCHED;
+        (HELIX_REGION_FLAG_PRETOUCHED | HELIX_REGION_FLAG_NUMA_INTERLEAVED);
     atomic_store_explicit(&r->regionFlags, keep | initFlags, order);
 }
 

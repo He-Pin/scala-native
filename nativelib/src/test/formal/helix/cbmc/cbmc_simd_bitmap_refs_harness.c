@@ -652,6 +652,33 @@ int main(void) {
         }
     }
 
+    // 12. Loop-free universal symbolic equivalence of
+    //     `HelixSimd_SnapDirtyMask64(snap)` vs
+    //     `HelixSimd_DeltaDirtyMask64(snap, zeroDelta)` across all 2^512
+    //     64-byte card vectors (CLEAN=0, DIRTY=1, YOUNG_ONLY=2, arbitrary
+    //     uint8_t) and universal symbolic lane index `checkLane in 0..63`.
+    {
+        _Alignas(64) uint8_t symSnap[64];
+        _Alignas(64) uint8_t zeroDelta[64];
+        memset(zeroDelta, 0, sizeof(zeroDelta));
+        uint64_t rawWords[8];
+        rawWords[0] = nondet_uint64();
+        rawWords[1] = nondet_uint64();
+        rawWords[2] = nondet_uint64();
+        rawWords[3] = nondet_uint64();
+        rawWords[4] = nondet_uint64();
+        rawWords[5] = nondet_uint64();
+        rawWords[6] = nondet_uint64();
+        rawWords[7] = nondet_uint64();
+        memcpy(symSnap, rawWords, sizeof(symSnap));
+        uint64_t snapOnly = HelixSimd_SnapDirtyMask64(symSnap);
+        uint64_t deltaZero = HelixSimd_DeltaDirtyMask64(symSnap, zeroDelta);
+        assert(snapOnly == deltaZero);
+        uint32_t checkLane = nondet_uint32() & 63U;
+        bool bitSet = ((snapOnly >> checkLane) & 1ULL) != 0ULL;
+        assert(bitSet == (symSnap[checkLane] == HELIX_CARD_DIRTY));
+    }
+
 #ifdef HELIX_CBMC_BROKEN_MODEL
     // Gate A (placed AFTER ALL `__CPROVER_assume` chains across Sections
     // 1..6, 9, 10 & 11): proves BOTH

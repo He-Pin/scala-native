@@ -41,7 +41,8 @@ static inline uint32_t *helixCurrentPoolProbePtr(MutatorThread *self) {
     return (self != NULL) ? &self->poolProbe : &helixWorkerPoolProbe;
 }
 
-static inline uint32_t helixPoolSelectStripeCount(uint32_t stripes,
+static inline uint32_t helixPoolSelectStripeCount(const HelixHeap *heap,
+                                                  uint32_t stripes,
                                                   MutatorThread *self,
                                                   uintptr_t fallbackSalt) {
     if (LIKELY(stripes <= 1U)) {
@@ -59,18 +60,21 @@ static inline uint32_t helixPoolSelectStripeCount(uint32_t stripes,
         p = HelixHeap_SeedPoolProbe(fallbackSalt, seq);
         *probePtr = p;
     }
-    return HelixHeap_SelectStripeWithProbe(cpuId, p, fallbackSalt, stripes);
+    return HelixHeap_SelectStripeForHeapWithProbe(heap, cpuId, p, fallbackSalt,
+                                                  stripes);
 }
 
-static inline uint32_t helixPoolSelectStripe(const HelixActiveRegionPool *pool,
+static inline uint32_t helixPoolSelectStripe(const HelixHeap *heap,
+                                             const HelixActiveRegionPool *pool,
                                              MutatorThread *self,
                                              uintptr_t fallbackSalt) {
     uint32_t stripes =
         atomic_load_explicit(&pool->stripeCount, memory_order_acquire);
-    return helixPoolSelectStripeCount(stripes, self, fallbackSalt);
+    return helixPoolSelectStripeCount(heap, stripes, self, fallbackSalt);
 }
 
-static inline void helixPoolRehashOnCollision(const HelixActiveRegionPool *pool,
+static inline void helixPoolRehashOnCollision(const HelixHeap *heap,
+                                              const HelixActiveRegionPool *pool,
                                               MutatorThread *self,
                                               uintptr_t fallbackSalt) {
     uint32_t stripes =
@@ -87,7 +91,8 @@ static inline void helixPoolRehashOnCollision(const HelixActiveRegionPool *pool,
                        ? atomic_fetch_add_explicit(&s_helixPoolProbeSeq, 1U,
                                                    memory_order_relaxed)
                        : 0U;
-    HelixHeap_RehashPoolProbe(probePtr, cpuId, fallbackSalt, seq, stripes);
+    HelixHeap_RehashPoolProbeForHeap(heap, probePtr, cpuId, fallbackSalt, seq,
+                                     stripes);
 }
 
 // =============================================================================
@@ -164,9 +169,10 @@ static bool tryRefillFromActivePoolEx(
     if (UNLIKELY(stripes > HELIX_ACTIVE_REGION_STRIPES))
         stripes = HELIX_ACTIVE_REGION_STRIPES;
     MutatorThread *self = (stripes > 1U) ? currentMutatorThread : NULL;
-    uint32_t start = (stripes > 1U)
-                         ? helixPoolSelectStripeCount(stripes, self, threadSalt)
-                         : 0U;
+    uint32_t start =
+        (stripes > 1U)
+            ? helixPoolSelectStripeCount(heap, stripes, self, threadSalt)
+            : 0U;
     uint32_t mask = stripes - 1U;
     for (uint32_t s = 0; s < stripes; s++) {
         uint32_t idx = (start + s) & mask;
@@ -181,7 +187,8 @@ static bool tryRefillFromActivePoolEx(
                                          &retries);
         if (UNLIKELY(retries >= 2U)) {
             HelixActivePool_NoteContention(heap, pool, retries);
-            helixPoolRehashOnCollision(pool, currentMutatorThread, threadSalt);
+            helixPoolRehashOnCollision(heap, pool, currentMutatorThread,
+                                       threadSalt);
         }
         if (ok) {
             return true;
@@ -219,8 +226,8 @@ static void *allocFromBufferOrNewRegionEx(
         uint32_t stripeIdx = 0U;
         for (int retry = 0; retry < 4; retry++) {
             stripeIdx = (pool != NULL)
-                            ? helixPoolSelectStripe(pool, currentMutatorThread,
-                                                    threadSalt)
+                            ? helixPoolSelectStripe(
+                                  heap, pool, currentMutatorThread, threadSalt)
                             : 0U;
             HelixRegion *r = helix_allocRegionForPoolModeEx(
                 heap, pool, stripeIdx, targetState, targetAge, alignedSize,
@@ -233,7 +240,7 @@ static void *allocFromBufferOrNewRegionEx(
                                        zeroMemory, &casRetries)) {
                 if (UNLIKELY(pool != NULL && casRetries >= 2U)) {
                     HelixActivePool_NoteContention(heap, pool, casRetries);
-                    helixPoolRehashOnCollision(pool, currentMutatorThread,
+                    helixPoolRehashOnCollision(heap, pool, currentMutatorThread,
                                                threadSalt);
                 }
                 uintptr_t ptr = buf->cursor;
@@ -243,7 +250,7 @@ static void *allocFromBufferOrNewRegionEx(
             }
             if (UNLIKELY(pool != NULL && casRetries >= 2U)) {
                 HelixActivePool_NoteContention(heap, pool, casRetries);
-                helixPoolRehashOnCollision(pool, currentMutatorThread,
+                helixPoolRehashOnCollision(heap, pool, currentMutatorThread,
                                            threadSalt);
             }
         }
@@ -1494,9 +1501,10 @@ static void *tryDirectAllocFromActiveYoungPool(HelixHeap *heap,
     if (UNLIKELY(stripes > HELIX_ACTIVE_REGION_STRIPES))
         stripes = HELIX_ACTIVE_REGION_STRIPES;
     MutatorThread *self = (stripes > 1U) ? currentMutatorThread : NULL;
-    uint32_t start = (stripes > 1U)
-                         ? helixPoolSelectStripeCount(stripes, self, threadSalt)
-                         : 0U;
+    uint32_t start =
+        (stripes > 1U)
+            ? helixPoolSelectStripeCount(heap, stripes, self, threadSalt)
+            : 0U;
     uint32_t mask = stripes - 1U;
     for (uint32_t s = 0; s < stripes; s++) {
         uint32_t idx = (start + s) & mask;
@@ -1507,7 +1515,8 @@ static void *tryDirectAllocFromActiveYoungPool(HelixHeap *heap,
                                                   &retries);
         if (UNLIKELY(retries >= 2U)) {
             HelixActivePool_NoteContention(heap, pool, retries);
-            helixPoolRehashOnCollision(pool, currentMutatorThread, threadSalt);
+            helixPoolRehashOnCollision(heap, pool, currentMutatorThread,
+                                       threadSalt);
         }
         if (mem != NULL)
             return mem;
@@ -1524,7 +1533,7 @@ static void *allocDirectFromNewYoungRegion(HelixHeap *heap, size_t alignedSize,
     HelixActiveRegionPool *pool = &heap->activeYoungPool;
     for (int retry = 0; retry < 3; retry++) {
         uint32_t stripeIdx =
-            helixPoolSelectStripe(pool, currentMutatorThread, threadSalt);
+            helixPoolSelectStripe(heap, pool, currentMutatorThread, threadSalt);
         HelixRegion *r = helix_allocRegionForPoolMode(heap, pool, stripeIdx,
                                                       HELIX_REGION_YOUNG, 0U,
                                                       take, reserveMode, true);
@@ -1535,7 +1544,8 @@ static void *allocDirectFromNewYoungRegion(HelixHeap *heap, size_t alignedSize,
                                                   &casRetries);
         if (UNLIKELY(casRetries >= 2U)) {
             HelixActivePool_NoteContention(heap, pool, casRetries);
-            helixPoolRehashOnCollision(pool, currentMutatorThread, threadSalt);
+            helixPoolRehashOnCollision(heap, pool, currentMutatorThread,
+                                       threadSalt);
         }
         if (mem != NULL)
             return mem;
@@ -2263,7 +2273,7 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
             if (UNLIKELY(casRetries >= 2U)) {
                 HelixActivePool_NoteContention(heap, &heap->activeYoungPool,
                                                casRetries);
-                helixPoolRehashOnCollision(&heap->activeYoungPool, self,
+                helixPoolRehashOnCollision(heap, &heap->activeYoungPool, self,
                                            threadSalt);
             }
             helixTlabAdvanceSize(heap, tlab, tlabTarget);
@@ -2498,7 +2508,7 @@ static void *tryAllocFromOrInstallPinnedRegion(
         uint32_t stripeIdx =
             forceStripe0
                 ? 0U
-                : helixPoolSelectStripeCount(stripes, self, threadSalt);
+                : helixPoolSelectStripeCount(heap, stripes, self, threadSalt);
         uint32_t curId =
             atomic_load_explicit(&pool->slots[stripeIdx], memory_order_acquire);
         uint32_t retries = 0U;
@@ -2506,7 +2516,7 @@ static void *tryAllocFromOrInstallPinnedRegion(
         if (!forceStripe0 && UNLIKELY(retries > 0U)) {
             HelixActivePool_NoteContention(heap, pool, retries);
             if (retries >= 2U) {
-                helixPoolRehashOnCollision(pool, self, threadSalt);
+                helixPoolRehashOnCollision(heap, pool, self, threadSalt);
             }
         }
         if (ptr != NULL) {
@@ -2527,7 +2537,8 @@ static void *tryAllocFromOrInstallPinnedRegion(
                     void *altPtr =
                         tryBumpInPinnedRegion(heap, altId, alignedSize, NULL);
                     if (altPtr != NULL) {
-                        helixPoolRehashOnCollision(pool, self, threadSalt);
+                        helixPoolRehashOnCollision(heap, pool, self,
+                                                   threadSalt);
                         return altPtr;
                     }
                 }
@@ -2544,7 +2555,7 @@ static void *tryAllocFromOrInstallPinnedRegion(
             returnUntouchedFreshRegion(heap, r, HELIX_REGION_OLD);
             if (!forceStripe0) {
                 HelixActivePool_NoteContention(heap, pool, 2U);
-                helixPoolRehashOnCollision(pool, self, threadSalt);
+                helixPoolRehashOnCollision(heap, pool, self, threadSalt);
             }
             uint32_t lossRetries = 0U;
             ptr = tryBumpInPinnedRegion(heap, expected, alignedSize,
@@ -2582,7 +2593,7 @@ static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize,
     uintptr_t threadSalt =
         (self != NULL) ? (uintptr_t)self : (uintptr_t)&helixWorkerPoolProbe;
     uint32_t stripeIdx =
-        forceStripe0 ? 0U : helixPoolSelectStripe(pool, self, threadSalt);
+        forceStripe0 ? 0U : helixPoolSelectStripe(heap, pool, self, threadSalt);
     uint32_t activeId =
         atomic_load_explicit(&pool->slots[stripeIdx], memory_order_acquire);
     uint32_t retries = 0U;
@@ -2590,7 +2601,7 @@ static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize,
     if (!forceStripe0 && UNLIKELY(retries > 0U)) {
         HelixActivePool_NoteContention(heap, pool, retries);
         if (retries >= 2U) {
-            helixPoolRehashOnCollision(pool, self, threadSalt);
+            helixPoolRehashOnCollision(heap, pool, self, threadSalt);
         }
     }
     if (LIKELY(ptr != NULL))
@@ -2760,7 +2771,7 @@ static void *tryAllocFromOrInstallRawPtrRegion(HelixHeap *heap,
         if (UNLIKELY(stripes > HELIX_ACTIVE_REGION_STRIPES))
             stripes = HELIX_ACTIVE_REGION_STRIPES;
         uint32_t stripeIdx =
-            helixPoolSelectStripeCount(stripes, self, threadSalt);
+            helixPoolSelectStripeCount(heap, stripes, self, threadSalt);
         uint32_t curId =
             atomic_load_explicit(&pool->slots[stripeIdx], memory_order_acquire);
         uint32_t retries = 0U;
@@ -2768,7 +2779,7 @@ static void *tryAllocFromOrInstallRawPtrRegion(HelixHeap *heap,
         if (UNLIKELY(retries > 0U)) {
             HelixActivePool_NoteContention(heap, pool, retries);
             if (retries >= 2U) {
-                helixPoolRehashOnCollision(pool, self, threadSalt);
+                helixPoolRehashOnCollision(heap, pool, self, threadSalt);
             }
         }
         if (ptr != NULL) {
@@ -2790,7 +2801,8 @@ static void *tryAllocFromOrInstallRawPtrRegion(HelixHeap *heap,
                     void *altPtr =
                         tryBumpInRawPtrRegion(heap, altId, alignedSize, NULL);
                     if (altPtr != NULL) {
-                        helixPoolRehashOnCollision(pool, self, threadSalt);
+                        helixPoolRehashOnCollision(heap, pool, self,
+                                                   threadSalt);
                         return altPtr;
                     }
                 }
@@ -2803,6 +2815,7 @@ static void *tryAllocFromOrInstallRawPtrRegion(HelixHeap *heap,
         // publishes its exact `allocBitmap` start bit and surviving copies are
         // detected in O(1).
         HelixRegion_SetFlag(r, HELIX_REGION_FLAG_RAW_PTR);
+        helixMarkRawPtrRegionBitmap(heap, r->id);
         atomic_store_explicit(&r->bitmapState, HELIX_BM_FULL,
                               memory_order_release);
         uint32_t expected = curId;
@@ -2811,7 +2824,7 @@ static void *tryAllocFromOrInstallRawPtrRegion(HelixHeap *heap,
                 memory_order_acquire)) {
             returnUntouchedFreshRegion(heap, r, HELIX_REGION_YOUNG);
             HelixActivePool_NoteContention(heap, pool, 2U);
-            helixPoolRehashOnCollision(pool, self, threadSalt);
+            helixPoolRehashOnCollision(heap, pool, self, threadSalt);
             uint32_t lossRetries = 0U;
             ptr = tryBumpInRawPtrRegion(heap, expected, alignedSize,
                                         &lossRetries);
@@ -2844,7 +2857,7 @@ static void *allocRawPtrBoxMemory(HelixHeap *heap, size_t alignedSize) {
     MutatorThread *self = currentMutatorThread;
     uintptr_t threadSalt =
         (self != NULL) ? (uintptr_t)self : (uintptr_t)&threadSalt;
-    uint32_t stripeIdx = helixPoolSelectStripe(pool, self, threadSalt);
+    uint32_t stripeIdx = helixPoolSelectStripe(heap, pool, self, threadSalt);
     uint32_t activeId =
         atomic_load_explicit(&pool->slots[stripeIdx], memory_order_acquire);
     uint32_t retries = 0U;
@@ -2852,7 +2865,7 @@ static void *allocRawPtrBoxMemory(HelixHeap *heap, size_t alignedSize) {
     if (UNLIKELY(retries > 0U)) {
         HelixActivePool_NoteContention(heap, pool, retries);
         if (retries >= 2U) {
-            helixPoolRehashOnCollision(pool, self, threadSalt);
+            helixPoolRehashOnCollision(heap, pool, self, threadSalt);
         }
     }
     if (LIKELY(ptr != NULL))

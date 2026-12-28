@@ -1814,15 +1814,27 @@ void HelixMemoryControl_OnIdleTick(HelixHeap *heap) {
         !atomic_load_explicit(&heap->oldGroupEvacActive, memory_order_acquire);
     if (youngIdle) {
         // Bidirectional MIMD idle stripe contraction across non-pinned active
-        // region pools (converges peak stripes logarithmically back to 1
-        // during quiet periods, minimizing stranded tail fragmentation).
-        (void)HelixActivePool_ContractOnIdle(&heap->activeYoungPool);
+        // region pools (converges peak stripes logarithmically down to each
+        // pool's NUMA socket floor during quiet periods).
+        (void)HelixActivePool_ContractOnIdleFloorEx(
+            &heap->activeYoungPool, 2U,
+            HelixActivePool_MinStripesFor(heap, &heap->activeYoungPool,
+                                          committed));
         (void)HelixActivePool_ContractOnIdle(&heap->activeRawPtrPool);
     }
     if (copyIdle) {
-        (void)HelixActivePool_ContractOnIdle(&heap->activeOldCopyPool);
-        (void)HelixActivePool_ContractOnIdle(&heap->activeOldLeafCopyPool);
-        (void)HelixActivePool_ContractOnIdle(&heap->activeSurvivorCopyPool);
+        (void)HelixActivePool_ContractOnIdleFloorEx(
+            &heap->activeOldCopyPool, 2U,
+            HelixActivePool_MinStripesFor(heap, &heap->activeOldCopyPool,
+                                          committed));
+        (void)HelixActivePool_ContractOnIdleFloorEx(
+            &heap->activeOldLeafCopyPool, 2U,
+            HelixActivePool_MinStripesFor(heap, &heap->activeOldLeafCopyPool,
+                                          committed));
+        (void)HelixActivePool_ContractOnIdleFloorEx(
+            &heap->activeSurvivorCopyPool, 2U,
+            HelixActivePool_MinStripesFor(heap, &heap->activeSurvivorCopyPool,
+                                          committed));
     }
 
     bool gcIdle = youngIdle && !atomic_load_explicit(&heap->oldGcActive,
@@ -1930,19 +1942,29 @@ uint32_t HelixMemoryControl_PretouchStep(HelixHeap *heap,
     // `regionLock` by `tryGrowLocked` so elastic growth faults pages lazily
     // during idle windows without stealing CPU or VM locks from fixed-cap hot
     // servers.
-    uint32_t windowR = (uint32_t)(((size_t)16U << 20) >> heap->regionShift);
-    if (windowR < 2U) {
-        windowR = 2U;
+    uint32_t numaMult =
+        (heap->numaNodeCount > 1U)
+            ? (heap->numaNodeCount > 4U ? 4U : heap->numaNodeCount)
+            : 1U;
+    uint32_t windowR = (uint32_t)((((size_t)16U << 20) * (size_t)numaMult) >>
+                                  heap->regionShift);
+    uint32_t minWindow = 2U * numaMult;
+    if (minWindow > 8U) {
+        minWindow = 8U;
     }
-    if (windowR > 8U) {
-        windowR = 8U;
+    uint32_t maxWindow = (heap->numaNodeCount > 1U) ? 16U : 8U;
+    if (windowR < minWindow) {
+        windowR = minWindow;
+    }
+    if (windowR > maxWindow) {
+        windowR = maxWindow;
     }
     if (maxRegionsPerStep > windowR) {
         maxRegionsPerStep = windowR;
     }
 
     uint32_t minSafeFree = HelixHeap_EffectiveMutatorMinFree(heap) + 6U;
-    uint32_t batch[8];
+    uint32_t batch[16];
     uint32_t batchCount = 0U;
 
     mutex_lock(&heap->regionLock);

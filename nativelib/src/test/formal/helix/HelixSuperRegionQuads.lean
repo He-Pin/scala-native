@@ -1084,4 +1084,160 @@ theorem trySuper_humongous_fallback_strictly_precedes_full_stw
           · decide
           · simp [hSpan]
 
+
+/-! ## 9. Multi-Socket NUMA Block-Cyclic Affinity, Socket-Stripe Disjointness
+         & 64-Card Delta Bundle Soundness (`HelixPolicy.c`, `HelixOldEvac.c`) -/
+
+/-- Block-cyclic NUMA home-slot mapping (`HelixPolicy_NumaSlotForRegion`). -/
+def numaSlotForRegion (rId blockShift nodeCount : Nat) : Nat :=
+  if nodeCount <= 1 then 0 else (rId >>> blockShift) % nodeCount
+
+/-- Every 4-aligned 4x Medium Super-Region `[4*q .. 4*q+3]` resides completely
+    inside a single NUMA block whenever `blockShift >= 2` (`B >= 4`). -/
+def checkNumaSuperQuadCoherence : Bool :=
+  (List.range 16).all fun nRaw =>
+    let n := nRaw + 1
+    [2, 3, 4, 5, 6].all fun bShift =>
+      (List.range 128).all fun q =>
+        let s0 := numaSlotForRegion (4 * q) bShift n
+        (numaSlotForRegion (4 * q + 1) bShift n == s0) &&
+        (numaSlotForRegion (4 * q + 2) bShift n == s0) &&
+        (numaSlotForRegion (4 * q + 3) bShift n == s0)
+
+theorem numa_super_quad_single_home_node :
+    checkNumaSuperQuadCoherence = true := by
+  decide
+
+/-- Unbounded word-periodicity theorem across ALL `w b n : Nat` and every
+    production `blockShift in {2, 3, 4, 5, 6}` (including non-power-of-two
+    3/5/6/7-node NUMA topologies): because `2^blockShift` divides `64`,
+    `numaWordMasks[(w + n) % n]` equals `numaWordMasks[w % n]` for every bit
+    `b` and every bitmap word index `w`. -/
+theorem numa_word_masks_periodic_all_topologies
+    (w b n bShift : Nat)
+    (hShift : bShift = 2 ∨ bShift = 3 ∨ bShift = 4 ∨ bShift = 5 ∨ bShift = 6) :
+    numaSlotForRegion (64 * (w + n) + b) bShift n =
+      numaSlotForRegion (64 * w + b) bShift n := by
+  unfold numaSlotForRegion
+  split
+  · rfl
+  · rcases hShift with rfl | rfl | rfl | rfl | rfl
+    · have hEq : 64 * (w + n) + b = (64 * w + b) + (n * 16) * 4 := by omega
+      rw [Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow, hEq]
+      change ((64 * w + b) + (n * 16) * 4) / 4 % n = (64 * w + b) / 4 % n
+      rw [Nat.add_mul_div_right _ _ (by decide : 0 < 4), Nat.add_mul_mod_self_left]
+    · have hEq : 64 * (w + n) + b = (64 * w + b) + (n * 8) * 8 := by omega
+      rw [Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow, hEq]
+      change ((64 * w + b) + (n * 8) * 8) / 8 % n = (64 * w + b) / 8 % n
+      rw [Nat.add_mul_div_right _ _ (by decide : 0 < 8), Nat.add_mul_mod_self_left]
+    · have hEq : 64 * (w + n) + b = (64 * w + b) + (n * 4) * 16 := by omega
+      rw [Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow, hEq]
+      change ((64 * w + b) + (n * 4) * 16) / 16 % n = (64 * w + b) / 16 % n
+      rw [Nat.add_mul_div_right _ _ (by decide : 0 < 16), Nat.add_mul_mod_self_left]
+    · have hEq : 64 * (w + n) + b = (64 * w + b) + (n * 2) * 32 := by omega
+      rw [Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow, hEq]
+      change ((64 * w + b) + (n * 2) * 32) / 32 % n = (64 * w + b) / 32 % n
+      rw [Nat.add_mul_div_right _ _ (by decide : 0 < 32), Nat.add_mul_mod_self_left]
+    · have hEq : 64 * (w + n) + b = (64 * w + b) + (n * 1) * 64 := by omega
+      rw [Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow, hEq]
+      change ((64 * w + b) + (n * 1) * 64) / 64 % n = (64 * w + b) / 64 % n
+      rw [Nat.add_mul_div_right _ _ (by decide : 0 < 64), Nat.add_mul_mod_self_left]
+
+/-- Exact 64-bit SWAR commutativity with NUMA word masks (`UInt64`):
+    because `fullMask = swarFullQuadsMask64 (freeComb ||| ~~~validMask)` and
+    `oldMask = swarOldTaintedMask64 (~~~freeComb &&& ~~~youngWord &&& validMask)`
+    depend solely on global quad occupancy (not `tierWord`), pre-filtering
+    `tierWord &&& numaMask` before 3-way SWAR classification yields the exact
+    same 64-bit `(youngPartial, oldPartial, fullBits)` words as intersecting
+    each classified output class with `numaMask`. -/
+theorem numa_mask_commutes_with_swar_quad_partition
+    (tierWord freeComb youngWord validMask numaMask : UInt64) :
+    let fullMask := swarFullQuadsMask64 (freeComb ||| (~~~validMask))
+    let oldMask := swarOldTaintedMask64 ((~~~freeComb) &&& (~~~youngWord) &&& validMask)
+    let tValid := tierWord &&& validMask
+    let tMaskedValid := (tierWord &&& numaMask) &&& validMask
+    ((tMaskedValid &&& (~~~fullMask) &&& (~~~oldMask)) =
+       ((tValid &&& (~~~fullMask) &&& (~~~oldMask)) &&& numaMask)) ∧
+    ((tMaskedValid &&& (~~~fullMask) &&& oldMask) =
+       ((tValid &&& (~~~fullMask) &&& oldMask) &&& numaMask)) ∧
+    ((tMaskedValid &&& fullMask) =
+       ((tValid &&& fullMask) &&& numaMask)) := by
+  have hAndSwap : ∀ (a b c : BitVec 64), (a &&& b) &&& c = (a &&& c) &&& b := by
+    intro a b c
+    rw [BitVec.and_assoc, BitVec.and_comm b c, ← BitVec.and_assoc]
+  refine ⟨?_, ?_, ?_⟩
+  · apply UInt64.eq_of_toBitVec_eq
+    simp only [UInt64.toBitVec_and]
+    rw [hAndSwap tierWord.toBitVec numaMask.toBitVec validMask.toBitVec]
+    rw [hAndSwap (tierWord.toBitVec &&& validMask.toBitVec) numaMask.toBitVec]
+    rw [hAndSwap ((tierWord.toBitVec &&& validMask.toBitVec) &&& _) numaMask.toBitVec]
+  · apply UInt64.eq_of_toBitVec_eq
+    simp only [UInt64.toBitVec_and]
+    rw [hAndSwap tierWord.toBitVec numaMask.toBitVec validMask.toBitVec]
+    rw [hAndSwap (tierWord.toBitVec &&& validMask.toBitVec) numaMask.toBitVec]
+    rw [hAndSwap ((tierWord.toBitVec &&& validMask.toBitVec) &&& _) numaMask.toBitVec]
+  · apply UInt64.eq_of_toBitVec_eq
+    simp only [UInt64.toBitVec_and]
+    rw [hAndSwap tierWord.toBitVec numaMask.toBitVec validMask.toBitVec]
+    rw [hAndSwap (tierWord.toBitVec &&& validMask.toBitVec) numaMask.toBitVec]
+
+/-- Socket-stripe partition & closed-form O(1) inverse
+    (`HelixPolicy_SelectNumaStripe` & `HelixPolicy_NumaSlotForStripe`):
+    For all `1 <= N <= S <= 16`:
+    1. Every socket `slot in [0, N)` owns a non-empty stripe range `[lo, hi)`;
+    2. Distinct sockets own strictly disjoint stripe ranges (Socket 0 CPU 0 and
+       Socket 1 CPU 32 NEVER alias onto the same active-pool stripe);
+    3. `((s + 1) * N - 1) / S == slot` for every `s in [lo, hi)`. -/
+def checkSocketStripeDisjointnessAndInverse : Bool :=
+  (List.range 16).all fun nRaw =>
+    let n := nRaw + 1
+    (List.range 16).all fun sRaw =>
+      let sCnt := sRaw + 1
+      if sCnt < n then
+        true
+      else
+        let nonEmptyAndInverse :=
+          (List.range n).all fun slot =>
+            let lo := (slot * sCnt) / n
+            let hi := ((slot + 1) * sCnt) / n
+            (lo < hi) && (hi <= sCnt) &&
+            (List.range (hi - lo)).all fun off =>
+              let s := lo + off
+              (((s + 1) * n - 1) / sCnt) == slot
+        let disjoint :=
+          (List.range n).all fun s1 =>
+            (List.range n).all fun s2 =>
+              if s1 == s2 then
+                true
+              else
+                let lo1 := (s1 * sCnt) / n
+                let hi1 := ((s1 + 1) * sCnt) / n
+                let lo2 := (s2 * sCnt) / n
+                let hi2 := ((s2 + 1) * sCnt) / n
+                (hi1 <= lo2) || (hi2 <= lo1)
+        nonEmptyAndInverse && disjoint
+
+theorem numa_socket_stripes_disjoint_and_exact_inverse :
+    checkSocketStripeDisjointnessAndInverse = true := by
+  decide
+
+/-- Soundness of the 2-level 64-card `oldDeltaBundle` / `oldGroupDeltaBundleSnap`
+    skip optimization (`196 GiB+` large-heap Phase 4.3 & OldMergeCards):
+    Under the conservative superset invariant
+    `∀ c, deltaDirty c = true → bundleBit (c / 64) = true`, skipping any 64-card
+    bundle where `bundleBit (c / 64) = false` never misses a dirty delta card
+    (zero false negatives). -/
+theorem delta_bundle_skip_zero_missed_cards
+    (deltaDirty : Nat → Bool)
+    (bundleBit : Nat → Bool)
+    (hSuperset : ∀ c, deltaDirty c = true → bundleBit (c / 64) = true)
+    (c : Nat) :
+    (bundleBit (c / 64) && deltaDirty c) = deltaDirty c := by
+  cases hD : deltaDirty c with
+  | false =>
+      cases bundleBit (c / 64) <;> rfl
+  | true =>
+      have hB : bundleBit (c / 64) = true := hSuperset c hD
+      simp [hB]
+
 end HelixSuperRegionQuads

@@ -296,6 +296,13 @@ struct HelixRecycledGap {
     uintptr_t end;
 };
 
+typedef enum HelixNumaPolicyMode {
+    HELIX_NUMA_MODE_OFF = 0,
+    HELIX_NUMA_MODE_PREFERRED = 1,
+    HELIX_NUMA_MODE_INTERLEAVE = 2,
+    HELIX_NUMA_MODE_SIMULATED = 3
+} HelixNumaPolicyMode;
+
 typedef struct HelixHeap {
     // -------------------------------------------------------------------------
     // Startup-immutable geometry & fast-path barrier/lookup tables
@@ -313,6 +320,17 @@ typedef struct HelixHeap {
     size_t granuleCount;
     size_t cardCount;
     size_t spanCount;
+    // Clean-room multi-socket NUMA topology & periodic 64-region home masks
+    // (startup-immutable after HelixHeap_Init; zero external userspace NUMA
+    // library).
+    uint32_t numaNodeCount;
+    uint32_t numaBlockShift;
+    uint8_t numaPolicyMode;
+    atomic_bool numaMbindSupported;
+    uint16_t numaPhysNodeIds[HELIX_NUMA_MAX_NODES];
+    int8_t numaCpuToSlot[HELIX_NUMA_MAX_CPUS];
+    uint8_t numaCpuLocalRank[HELIX_NUMA_MAX_CPUS];
+    uint64_t numaWordMasks[HELIX_NUMA_MAX_NODES][HELIX_NUMA_MAX_NODES];
 
     HelixRegion *regions;
     // Fast-path CSet byte table indexed by region ID (exported to LLVM LVB).
@@ -367,6 +385,14 @@ typedef struct HelixHeap {
     // disjoint reclaimed Young CSet regions; cleared in parallel by
     // `helix_workerOldMergeCards`; zero-invariant outside active Group g).
     uint8_t *oldGroupDeltaSnap;
+    // Hierarchical 64-card (32 KiB heap = 1 bit, 512x compression: 784 KiB vs
+    // 392 MiB @ 196 GiB) conservative delta bundle summaries swapped in O(1)
+    // alongside `oldDeltaCards <-> oldGroupDeltaSnap` inside Init-Group-g STW.
+    // Eliminates cold `oldGroupDeltaSnap` DRAM scans on clean 32 KiB slices in
+    // `workerOldUpdateRefs` and `workerOldMergeCards` with zero change to the
+    // 2-insn inline mutator card write barrier.
+    HelixBitmap oldDeltaBundle;
+    HelixBitmap oldGroupDeltaBundleSnap;
     // Swappable dirty-card drain buffer for concurrent Phase 4 pre-drain
     // before Finish-Group-g STW (zero-invariant outside active pre-drain).
     uint8_t *oldGroupDrainCards;
@@ -411,6 +437,12 @@ typedef struct HelixHeap {
     // - youngRegionBitmap:     1 for YOUNG and SURVIVOR; 0 otherwise.
     _Atomic(uint64_t) *scannableRegionBitmap;
     _Atomic(uint64_t) *youngRegionBitmap;
+    // 1 for active YOUNG/SURVIVOR/OLD regions carrying
+    // HELIX_REGION_FLAG_RAW_PTR so STW Young root bitmaps build in O(active
+    // Young + RAW_PTR words) across all committed <= maxRegions (up to 65,534
+    // regions / 8 TiB).
+    _Atomic(uint64_t) *rawPtrRegionBitmap;
+    uint64_t *stwYoungRootBitmap;
     uint32_t freeBitmapWords;
 
     // Region-pool lock & lock-owned free bitmaps (isolated on their own cache
@@ -419,6 +451,7 @@ typedef struct HelixHeap {
     // Highest committedRegions ever reached (protected by regionLock) so
     // re-growing tail-shrunk regions preserves their dirtyLimit & decayState.
     uint32_t highWaterCommitted;
+    uint32_t numaBoundHighWater;
     // Lowest-address first-fit flat bitmaps over [0..maxRegions) (protected by
     // regionLock; 3-tier dirty->muzzy->clean priority):
     // - freeHotBitmap:   FREE regions in HELIX_REGION_DECAY_DIRTY (allocated
@@ -592,6 +625,9 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t allocStallYoungWaitNs;
     atomic_uint_fast64_t allocStallOldWaitNs;
     atomic_uint_fast64_t allocStallAssistNs;
+    atomic_uint_fast64_t numaLocalRegionPops;
+    atomic_uint_fast64_t numaFallbackRegionPops;
+    atomic_uint_fast64_t numaMbindCalls;
     // Monotonically flips false -> true on the first region free/recycle.
     // While false (e.g. Young GC #1), zero stale recycled-region pointers can
     // exist anywhere in the heap.
@@ -1440,6 +1476,140 @@ static inline uint32_t HelixHeap_SelectEvacStripe(uintptr_t stackAddr) {
            (HELIX_EVAC_COPIER_STRIPES - 1U);
 }
 
+// Atomically record a dirty card in `oldDeltaCards` and its 64-card (32 KiB)
+// `oldDeltaBundle` summary bit (`oldDeltaCards[c] != 0 => bundle[c >> 6] ==
+// 1`).
+static inline void HelixHeap_MarkOldDeltaCard(HelixHeap *heap, size_t cardIdx) {
+    if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->oldDeltaCards[cardIdx],
+                             memory_order_relaxed) == HELIX_CARD_CLEAN) {
+        atomic_store_explicit((_Atomic(uint8_t) *)&heap->oldDeltaCards[cardIdx],
+                              HELIX_CARD_DIRTY, memory_order_release);
+    }
+    if (LIKELY(heap->oldDeltaBundle.words != NULL)) {
+        size_t bundleIdx = cardIdx >> 6;
+        if (!HelixBitmap_TestRelaxed(&heap->oldDeltaBundle, bundleIdx)) {
+            HelixBitmap_SetAtomic(&heap->oldDeltaBundle, bundleIdx);
+        }
+    }
+}
+
+static inline void HelixHeap_MarkOldDeltaCardRange(HelixHeap *heap,
+                                                   size_t startCard,
+                                                   size_t cardCount) {
+    if (cardCount == 0U || heap->oldDeltaCards == NULL) {
+        return;
+    }
+    memset(&heap->oldDeltaCards[startCard], HELIX_CARD_DIRTY, cardCount);
+    if (LIKELY(heap->oldDeltaBundle.words != NULL)) {
+        size_t firstB = startCard >> 6;
+        size_t lastB = (startCard + cardCount - 1U) >> 6;
+        for (size_t b = firstB; b <= lastB; b++) {
+            if (!HelixBitmap_TestRelaxed(&heap->oldDeltaBundle, b)) {
+                HelixBitmap_SetAtomic(&heap->oldDeltaBundle, b);
+            }
+        }
+    }
+}
+
+static inline void HelixHeap_ResolveNumaThreadLocality(const HelixHeap *heap,
+                                                       int cpuId,
+                                                       uintptr_t fallbackSalt,
+                                                       int *outNumaSlot,
+                                                       uint32_t *outLocalRank) {
+    if (heap == NULL || heap->numaNodeCount <= 1U) {
+        *outNumaSlot = -1;
+        *outLocalRank = (cpuId >= 0) ? (uint32_t)cpuId : 0U;
+        return;
+    }
+    if (cpuId >= 0) {
+        uint32_t uCpu = (uint32_t)cpuId;
+        if (LIKELY(uCpu < HELIX_NUMA_MAX_CPUS)) {
+            int8_t mapped = heap->numaCpuToSlot[uCpu];
+            if (LIKELY(mapped >= 0)) {
+                *outNumaSlot = (int)mapped;
+                *outLocalRank = (uint32_t)heap->numaCpuLocalRank[uCpu];
+                return;
+            }
+        }
+        *outNumaSlot = (int)(uCpu % heap->numaNodeCount);
+        *outLocalRank = uCpu / heap->numaNodeCount;
+        return;
+    }
+    if (heap->numaPolicyMode == HELIX_NUMA_MODE_SIMULATED) {
+        uint64_t z = HelixHeap_Mix64((uint64_t)fallbackSalt);
+        *outNumaSlot = (int)((uint32_t)z % heap->numaNodeCount);
+        *outLocalRank = (uint32_t)(z >> 32);
+        return;
+    }
+    *outNumaSlot = -1;
+    *outLocalRank = 0U;
+}
+
+static inline int HelixHeap_CurrentNumaSlot(const HelixHeap *heap,
+                                            uintptr_t fallbackSalt) {
+    int slot = -1;
+    uint32_t rank = 0U;
+    HelixHeap_ResolveNumaThreadLocality(heap, HelixHeap_CurrentCpuId(),
+                                        fallbackSalt, &slot, &rank);
+    return slot;
+}
+
+static inline uint32_t
+HelixHeap_SelectStripeForHeapWithProbe(const HelixHeap *heap, int cpuId,
+                                       uint32_t probe, uintptr_t fallbackSalt,
+                                       uint32_t stripeCount) {
+    if (LIKELY(stripeCount <= 1U)) {
+        return 0U;
+    }
+    if (heap != NULL && heap->numaNodeCount > 1U) {
+        int numaSlot = -1;
+        uint32_t localRank = 0U;
+        HelixHeap_ResolveNumaThreadLocality(heap, cpuId, fallbackSalt,
+                                            &numaSlot, &localRank);
+        if (numaSlot >= 0) {
+            uint32_t s = HelixPolicy_SelectNumaStripe(
+                numaSlot, localRank, probe, stripeCount, heap->numaNodeCount);
+            if (s != UINT32_MAX) {
+                return s;
+            }
+        }
+    }
+    return HelixHeap_SelectStripeWithProbe(cpuId, probe, fallbackSalt,
+                                           stripeCount);
+}
+
+static inline void HelixHeap_RehashPoolProbeForHeap(const HelixHeap *heap,
+                                                    uint32_t *probe, int cpuId,
+                                                    uintptr_t salt,
+                                                    uint32_t seq,
+                                                    uint32_t stripeCount) {
+    if (UNLIKELY(probe == NULL || stripeCount <= 1U)) {
+        return;
+    }
+    uint32_t cur = *probe;
+    uint32_t oldIdx = HelixHeap_SelectStripeForHeapWithProbe(heap, cpuId, cur,
+                                                             salt, stripeCount);
+    uint32_t next = (cur == 0U) ? HelixHeap_SeedPoolProbe(salt, seq)
+                                : HelixHeap_Xorshift32(cur);
+    uint32_t newIdx = HelixHeap_SelectStripeForHeapWithProbe(heap, cpuId, next,
+                                                             salt, stripeCount);
+    if (newIdx == oldIdx) {
+        next ^= 1U;
+        if (UNLIKELY(next == 0U)) {
+            next = 0x9e3779b8U;
+            if (HelixHeap_SelectStripeForHeapWithProbe(heap, cpuId, next, salt,
+                                                       stripeCount) == oldIdx) {
+                next = 0x9e3779b9U;
+            }
+        }
+    }
+    *probe = next;
+}
+
+void HelixHeap_ConfigureSyntheticNumaForTest(HelixHeap *heap,
+                                             uint32_t nodeCount,
+                                             uint32_t cpusPerSocketBlock);
+
 static inline uint32_t
 HelixActivePool_PreferredStripe(const HelixActiveRegionPool *pool,
                                 uintptr_t threadSalt) {
@@ -1474,7 +1644,7 @@ HelixActivePool_MaxStripesFor(const HelixHeap *heap,
     uint32_t maxAllowed = 1U;
     if (pool->poolClass == HELIX_POOL_CLASS_GC_COPY) {
         if (commBytes >= (16ULL << 30) && committed >= 1024U) {
-            maxAllowed = 8U;
+            maxAllowed = (heap != NULL && heap->numaNodeCount > 8U) ? 16U : 8U;
         } else if (commBytes >= (4ULL << 30) && committed >= 512U) {
             maxAllowed = 4U;
         } else if (commBytes >= (512ULL << 20) && committed >= 256U) {
@@ -1509,6 +1679,21 @@ HelixActivePool_MaxStripesFor(const HelixHeap *heap,
         maxAllowed = HELIX_ACTIVE_REGION_STRIPES;
     }
     return maxAllowed;
+}
+
+static inline uint32_t
+HelixActivePool_MinStripesFor(const HelixHeap *heap,
+                              const HelixActiveRegionPool *pool,
+                              uint32_t committed) {
+    if (heap == NULL || pool == NULL || heap->numaNodeCount <= 1U) {
+        return 1U;
+    }
+    if (pool->poolClass != HELIX_POOL_CLASS_MUTATOR_YOUNG &&
+        pool->poolClass != HELIX_POOL_CLASS_GC_COPY) {
+        return 1U;
+    }
+    uint32_t maxAllowed = HelixActivePool_MaxStripesFor(heap, pool, committed);
+    return HelixPolicy_MinimumActiveStripes(maxAllowed, heap->numaNodeCount);
 }
 
 static inline void HelixActivePool_NoteContention(const HelixHeap *heap,
@@ -1667,17 +1852,23 @@ HelixActivePool_SweepRetiredSlots(HelixActiveRegionPool *pool,
 // HELIX_ACTIVE_REGION_STRIPES)`. Retired regions remain registered in
 // `youngRegionBitmap` / `scannableRegionBitmap` for normal GC reclamation.
 static inline bool
-HelixActivePool_ContractOnIdleEx(HelixActiveRegionPool *pool,
-                                 uint32_t requiredQuiescentTicks) {
+HelixActivePool_ContractOnIdleFloorEx(HelixActiveRegionPool *pool,
+                                      uint32_t requiredQuiescentTicks,
+                                      uint32_t minStripes) {
     if (pool == NULL || pool->poolClass == HELIX_POOL_CLASS_PINNED) {
         return false;
     }
     if (requiredQuiescentTicks == 0U) {
         requiredQuiescentTicks = 1U;
     }
+    if (minStripes < 1U) {
+        minStripes = 1U;
+    } else if (minStripes > HELIX_ACTIVE_REGION_STRIPES) {
+        minStripes = HELIX_ACTIVE_REGION_STRIPES;
+    }
     uint32_t cur =
         atomic_load_explicit(&pool->stripeCount, memory_order_acquire);
-    if (cur <= 1U) {
+    if (cur <= minStripes) {
         if (atomic_load_explicit(&pool->contentionActive,
                                  memory_order_relaxed) != 0U) {
             atomic_store_explicit(&pool->contentionActive, 0U,
@@ -1693,7 +1884,7 @@ HelixActivePool_ContractOnIdleEx(HelixActiveRegionPool *pool,
             atomic_store_explicit(&pool->idleQuietTicks, 0U,
                                   memory_order_relaxed);
         }
-        (void)HelixActivePool_SweepRetiredSlots(pool, 1U);
+        (void)HelixActivePool_SweepRetiredSlots(pool, cur < 1U ? 1U : cur);
         return false;
     }
     uint32_t wasActive = atomic_exchange_explicit(&pool->contentionActive, 0U,
@@ -1709,6 +1900,9 @@ HelixActivePool_ContractOnIdleEx(HelixActiveRegionPool *pool,
     uint32_t nextQ = 0U;
     uint32_t nextStripes = HelixActivePool_ComputeNextIdleStripesEx(
         cur, contended, prevQ, requiredQuiescentTicks, &nextQ);
+    if (nextStripes < minStripes) {
+        nextStripes = minStripes;
+    }
     atomic_store_explicit(&pool->idleQuietTicks, nextQ, memory_order_relaxed);
 
     bool contracted = false;
@@ -1732,8 +1926,15 @@ HelixActivePool_ContractOnIdleEx(HelixActiveRegionPool *pool,
     return contracted;
 }
 
+static inline bool
+HelixActivePool_ContractOnIdleEx(HelixActiveRegionPool *pool,
+                                 uint32_t requiredQuiescentTicks) {
+    return HelixActivePool_ContractOnIdleFloorEx(pool, requiredQuiescentTicks,
+                                                 1U);
+}
+
 static inline bool HelixActivePool_ContractOnIdle(HelixActiveRegionPool *pool) {
-    return HelixActivePool_ContractOnIdleEx(pool, 2U);
+    return HelixActivePool_ContractOnIdleFloorEx(pool, 2U, 1U);
 }
 
 static inline size_t
