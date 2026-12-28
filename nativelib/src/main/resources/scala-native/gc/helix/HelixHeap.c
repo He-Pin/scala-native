@@ -5915,9 +5915,7 @@ Object *HelixHeap_FindObjectContainingEx(HelixHeap *heap, uintptr_t addr,
 #define HELIX_SPECIAL_HASH_TOMBSTONE UINT32_MAX
 
 static inline size_t helixSpecialPtrHash(const Object *obj, size_t mask) {
-    uint64_t x = ((uint64_t)(uintptr_t)obj >> 3) * 0x9E3779B97F4A7C15ULL;
-    x ^= (x >> 32);
-    return (size_t)x & mask;
+    return (size_t)HelixSwar_MixPtr((const void *)obj) & mask;
 }
 
 static void helixRebuildSpecialHashForMinCapLocked(HelixHeap *heap,

@@ -107,6 +107,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_lockdep_detects_cycles_recursion_and_boundary_leaks},
     {"concurrency", "test_nocache_slow_path_direct_through_concurrent",
      test_nocache_slow_path_direct_through_concurrent},
+    {"concurrency", "test_sched_seed_deterministic_tape_and_concurrent_gc",
+     test_sched_seed_deterministic_tape_and_concurrent_gc},
 
     // Scaling suite (Tests 37-54)
     {"scaling", "test_power_of_2_work_chunks_and_medium_tlab_bypass",
@@ -285,6 +287,14 @@ static const HelixTestEntry kHelixTests[] = {
 };
 
 static bool g_bootNocacheEnabled = false;
+static uint64_t g_bootSchedSeed = 0ULL;
+
+#ifndef _WIN32
+static void helixTestSigabrtReplayHandler(int sig) {
+    HelixSched_WriteReplayBannerFd(STDERR_FILENO);
+    (void)raise(sig);
+}
+#endif
 
 static void verifyInterTestCleanState(const char *testName, uintptr_t mainSp) {
     HelixLockdep_AssertNoLocksHeld(testName);
@@ -301,6 +311,14 @@ static void verifyInterTestCleanState(const char *testName, uintptr_t mainSp) {
                 "(expected %d, got %d)\n",
                 testName, (int)g_bootNocacheEnabled,
                 (int)HelixVerify_IsNocache(&helixHeap));
+        abort();
+    }
+    if (HelixSched_GetSeed() != g_bootSchedSeed) {
+        fprintf(stderr,
+                "FAIL [Inter-Test Guard]: %s mutated schedSeed "
+                "(expected 0x%016llx, got 0x%016llx)\n",
+                testName, (unsigned long long)g_bootSchedSeed,
+                (unsigned long long)HelixSched_GetSeed());
         abort();
     }
     uint32_t committed = HelixHeap_CommittedRegions(&helixHeap);
@@ -385,6 +403,22 @@ int main(int argc, char **argv) {
     initTestRttis();
     scalanative_GC_init();
     g_bootNocacheEnabled = HelixVerify_IsNocache(&helixHeap);
+    g_bootSchedSeed = HelixSched_GetSeed();
+#ifndef _WIN32
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = helixTestSigabrtReplayHandler;
+        sa.sa_flags = SA_RESETHAND | SA_NODEFER;
+        sigemptyset(&sa.sa_mask);
+        (void)sigaction(SIGABRT, &sa, NULL);
+    }
+#endif
+    if (g_bootSchedSeed != 0ULL) {
+        printf("[HELIX_SCHED] Active schedule seed: "
+               "GC_HELIX_SCHED_SEED=0x%016llx\n",
+               (unsigned long long)g_bootSchedSeed);
+    }
     verifyStartupLazyInvariantsImmediatelyAfterInit();
     currentThreadInfo.isInitialized = true;
 
@@ -398,6 +432,7 @@ int main(int argc, char **argv) {
             strstr(kHelixTests[i].name, nameFilter) == NULL) {
             continue;
         }
+        HelixSched_BeginTest(kHelixTests[i].name);
         long long t0 = profile ? Time_current_nanos() : 0LL;
         kHelixTests[i].fn();
         // Scrub stack space below `main` between sequential tests so stale

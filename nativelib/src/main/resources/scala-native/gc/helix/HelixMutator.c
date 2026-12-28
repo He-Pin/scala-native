@@ -52,6 +52,7 @@ void HelixMutator_MarkInternalGCThread(void) { helixIsInternalGCThread = true; }
 void HelixMutatorThreads_LockRead(void) {
     if (HelixLockdep_BeforeLock((const void *)&mutatorThreadsLock, true,
                                 false)) {
+        HelixSched_Point(HELIX_SCHED_SITE_PRE_LOCK);
         bool locked = rwlock_lockRead(&mutatorThreadsLock);
         (void)locked;
         assert(locked);
@@ -65,6 +66,7 @@ void HelixMutatorThreads_UnlockRead(void) {
         bool unlocked = rwlock_unlockRead(&mutatorThreadsLock);
         (void)unlocked;
         assert(unlocked);
+        HelixSched_Point(HELIX_SCHED_SITE_POST_UNLOCK);
     }
 }
 
@@ -73,6 +75,7 @@ void HelixMutatorThreads_LockWrite(void) {
                                  false)) {
         return;
     }
+    HelixSched_Point(HELIX_SCHED_SITE_PRE_LOCK);
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     atomic_fetch_add_explicit(&HelixSynchronizer_lifecycleWaiters, 1,
                               memory_order_relaxed);
@@ -93,6 +96,7 @@ void HelixMutatorThreads_UnlockWrite(void) {
         bool unlocked = rwlock_unlockWrite(&mutatorThreadsLock);
         (void)unlocked;
         assert(unlocked);
+        HelixSched_Point(HELIX_SCHED_SITE_POST_UNLOCK);
     }
 }
 

@@ -42,6 +42,7 @@
 #include "gc/shared/GCHooks.h"
 #include "gc/helix/HelixConstants.h"
 #include "gc/helix/HelixLockdep.h"
+#include "gc/helix/HelixSched.h"
 #include "gc/helix/HelixObject.h"
 #include "gc/helix/HelixHeap.h"
 #include "gc/helix/HelixBarrier.h"
@@ -125,6 +126,7 @@ typedef struct FuzzReachTracker {
     _Atomic(uint64_t) largeAllocReached;
     _Atomic(uint64_t) weakOrPinReached;
     _Atomic(uint64_t) nocacheReached;
+    _Atomic(uint64_t) schedReached;
 } FuzzReachTracker;
 
 static FuzzReachTracker g_fuzzReach;
@@ -135,6 +137,7 @@ static bool g_fuzzLogSwarm = false;
 static bool g_fuzzRequireReach = false;
 static bool g_fuzzForceVacuousTest = false;
 static bool g_fuzzBootNocache = false;
+static uint64_t g_fuzzBootSchedSeed = 0ULL;
 static _Atomic(uint64_t) g_fuzzLastSwarmMask = 0ULL;
 
 static void fuzzResetReachTracker(void) {
@@ -153,6 +156,8 @@ static void fuzzResetReachTracker(void) {
     atomic_store_explicit(&g_fuzzReach.weakOrPinReached, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&g_fuzzReach.nocacheReached, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&g_fuzzReach.schedReached, 0ULL,
                           memory_order_relaxed);
 }
 
@@ -188,8 +193,10 @@ static uint64_t fuzzDeriveSwarmMask(const uint8_t *data, size_t size,
         uint64_t full = 0xFFFFULL;
         if ((inputSeq & 15ULL) == 0ULL) {
             full |= (1ULL << 16U); // slow-path nocache stress bit
+        } else {
+            full |= (1ULL << 17U); // seeded schedule perturbation bit
         }
-        return full | (h & ~0x1FFFFULL);
+        return full | (h & ~0x3FFFFULL);
     }
     // Always keep base node alloc (0), root drop (5), root verify (9), and at
     // least one collection op (6, 7, 8, or 15) active in every swarm
@@ -280,16 +287,31 @@ static void fuzzShutdownAtExit(void) {
                                             memory_order_acquire);
     uint64_t nocache =
         atomic_load_explicit(&g_fuzzReach.nocacheReached, memory_order_acquire);
+    uint64_t sched =
+        atomic_load_explicit(&g_fuzzReach.schedReached, memory_order_acquire);
     uint64_t lastMask =
         atomic_load_explicit(&g_fuzzLastSwarmMask, memory_order_acquire);
 
+#if HELIX_SCHED_ACTIVE
     fprintf(stderr,
             "[HelixFuzzReach] inputs=%" PRIu64 " ops=%" PRIu64 " young=%" PRIu64
             " old=%" PRIu64 " full=%" PRIu64 " barriers=%" PRIu64
             " large=%" PRIu64 " weak_pin=%" PRIu64 " nocache=%" PRIu64
-            " swarm_seed=%" PRIu64 " last_swarm_mask=0x%016" PRIx64 "\n",
+            " sched=%" PRIu64 " swarm_seed=%" PRIu64
+            " last_swarm_mask=0x%016" PRIx64 "\n",
+            inputs, ops, young, old, full, barriers, large, weakPin, nocache,
+            sched, g_fuzzSwarmSeed, lastMask);
+#else
+    (void)sched;
+    fprintf(stderr,
+            "[HelixFuzzReach] inputs=%" PRIu64 " ops=%" PRIu64 " young=%" PRIu64
+            " old=%" PRIu64 " full=%" PRIu64 " barriers=%" PRIu64
+            " large=%" PRIu64 " weak_pin=%" PRIu64 " nocache=%" PRIu64
+            " sched=na swarm_seed=%" PRIu64 " last_swarm_mask=0x%016" PRIx64
+            "\n",
             inputs, ops, young, old, full, barriers, large, weakPin, nocache,
             g_fuzzSwarmSeed, lastMask);
+#endif
     fflush(stderr);
 
     scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
@@ -297,9 +319,11 @@ static void fuzzShutdownAtExit(void) {
     fuzzInitialized = false;
 
     if (g_fuzzRequireReach) {
+        const bool schedMissing = (HELIX_SCHED_ACTIVE != 0) && (sched == 0ULL);
         if (g_fuzzForceVacuousTest || inputs == 0ULL || ops == 0ULL ||
             young == 0ULL || old == 0ULL || full == 0ULL || barriers == 0ULL ||
-            large == 0ULL || weakPin == 0ULL || nocache == 0ULL) {
+            large == 0ULL || weakPin == 0ULL || nocache == 0ULL ||
+            schedMissing) {
             fprintf(stderr,
                     "FAIL [HelixFuzzReach]: vacuous or incomplete fuzz "
                     "reachability under HELIX_FUZZ_REQUIRE_REACH=1 "
@@ -379,6 +403,7 @@ static void initFuzzRuntimeOnce(void) {
 
     scalanative_GC_init();
     g_fuzzBootNocache = HelixVerify_IsNocache(&helixHeap);
+    g_fuzzBootSchedSeed = HelixSched_GetSeed();
     currentThreadInfo.isInitialized = true;
     for (uint32_t i = 0U; i < FUZZ_ROOT_SLOTS; i++) {
         atomic_init(&fuzzRoots[i], 0U);
@@ -516,6 +541,21 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         atomic_fetch_add_explicit(&g_fuzzReach.nocacheReached, 1ULL,
                                   memory_order_relaxed);
     }
+#if HELIX_SCHED_ACTIVE
+    const uint64_t inputSchedSeed =
+        g_fuzzBootSchedSeed != 0ULL
+            ? g_fuzzBootSchedSeed
+            : (((swarmMask & (1ULL << 17U)) != 0ULL) ? (swarmMask | 1ULL)
+                                                     : 0ULL);
+    if (inputSchedSeed != HelixSched_GetSeed()) {
+        HelixSched_SetSeed(inputSchedSeed);
+    }
+    if (inputSchedSeed != 0ULL && HelixSched_IsEnabled()) {
+        HelixSched_BeginTest("fuzz_input");
+        atomic_fetch_add_explicit(&g_fuzzReach.schedReached, 1ULL,
+                                  memory_order_relaxed);
+    }
+#endif
 
     jmp_buf oomBuf;
     fuzzOomJmp = &oomBuf;
@@ -759,6 +799,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                           memory_order_relaxed);
     if (HelixVerify_IsNocache(&helixHeap) != g_fuzzBootNocache) {
         HelixVerify_SetNocache(&helixHeap, g_fuzzBootNocache);
+    }
+    if (HelixSched_GetSeed() != g_fuzzBootSchedSeed) {
+        HelixSched_SetSeed(g_fuzzBootSchedSeed);
     }
     HelixLockdep_AssertNoLocksHeld("fuzz_input_boundary");
     HelixMutatorThread_ReturnToHost(currentMutatorThread);

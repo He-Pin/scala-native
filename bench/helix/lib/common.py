@@ -76,6 +76,7 @@ REGISTERED_HELIX_ENV_VARS: FrozenSet[str] = frozenset(
         "GC_HELIX_QUARANTINE_PROT",
         "GC_HELIX_RACE_JITTER",
         "GC_HELIX_REGION_SIZE",
+        "GC_HELIX_SCHED_SEED",
         "GC_HELIX_SIGNPOST",
         "GC_HELIX_SOFT_MAX_HEAP_SIZE",
         "GC_HELIX_STRESS",

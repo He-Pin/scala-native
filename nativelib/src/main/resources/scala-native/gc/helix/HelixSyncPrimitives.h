@@ -2,6 +2,7 @@
 #define HELIX_SYNC_PRIMITIVES_H
 
 #include "HelixLockdep.h"
+#include "HelixSched.h"
 #include "shared/ThreadUtil.h"
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -104,6 +105,7 @@ helix_mutex_destroy(helix_mutex_t *m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
 static inline void helix_mutex_lock(helix_mutex_t *m)
     HELIX_ACQUIRE(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
     if (HelixLockdep_BeforeLock((const void *)m, false, false)) {
+        HelixSched_Point(HELIX_SCHED_SITE_PRE_LOCK);
         EnterCriticalSection(&m->raw);
         HelixLockdep_AfterLock((const void *)m, false, false, false);
     }
@@ -127,6 +129,7 @@ static inline void helix_mutex_unlock(helix_mutex_t *m)
     HELIX_RELEASE(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
     if (HelixLockdep_BeforeUnlock((const void *)m)) {
         LeaveCriticalSection(&m->raw);
+        HelixSched_Point(HELIX_SCHED_SITE_POST_UNLOCK);
     }
 }
 static inline void helix_cond_init(helix_cond_t *c) {
@@ -134,9 +137,11 @@ static inline void helix_cond_init(helix_cond_t *c) {
 }
 static inline void helix_cond_destroy(helix_cond_t *c) { (void)c; }
 static inline void helix_cond_signal(helix_cond_t *c) {
+    HelixSched_Point(HELIX_SCHED_SITE_PRE_SIGNAL);
     WakeConditionVariable(c);
 }
 static inline void helix_cond_broadcast(helix_cond_t *c) {
+    HelixSched_Point(HELIX_SCHED_SITE_PRE_SIGNAL);
     WakeAllConditionVariable(c);
 }
 static inline void helix_cond_wait(helix_cond_t *c, helix_mutex_t *m)
@@ -144,6 +149,7 @@ static inline void helix_cond_wait(helix_cond_t *c, helix_mutex_t *m)
     if (HelixLockdep_BeforeCondWait((const void *)m)) {
         SleepConditionVariableCS(c, &m->raw, INFINITE);
         HelixLockdep_AfterCondWait((const void *)m);
+        HelixSched_Point(HELIX_SCHED_SITE_POST_WAIT);
     }
 }
 static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
@@ -160,6 +166,7 @@ static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
     if (HelixLockdep_BeforeCondWait((const void *)m)) {
         SleepConditionVariableCS(c, &m->raw, ms);
         HelixLockdep_AfterCondWait((const void *)m);
+        HelixSched_Point(HELIX_SCHED_SITE_POST_WAIT);
     }
 }
 static inline void helix_thread_join(thread_t t) {
@@ -194,6 +201,7 @@ helix_mutex_destroy(helix_mutex_t *m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
 static inline void helix_mutex_lock(helix_mutex_t *m)
     HELIX_ACQUIRE(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
     if (HelixLockdep_BeforeLock((const void *)m, false, false)) {
+        HelixSched_Point(HELIX_SCHED_SITE_PRE_LOCK);
         pthread_mutex_lock(&m->raw);
         HelixLockdep_AfterLock((const void *)m, false, false, false);
     }
@@ -210,6 +218,7 @@ static inline void helix_mutex_unlock(helix_mutex_t *m)
     HELIX_RELEASE(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
     if (HelixLockdep_BeforeUnlock((const void *)m)) {
         pthread_mutex_unlock(&m->raw);
+        HelixSched_Point(HELIX_SCHED_SITE_POST_UNLOCK);
     }
 }
 static inline void helix_cond_init(helix_cond_t *c) {
@@ -220,9 +229,11 @@ static inline void helix_cond_destroy(helix_cond_t *c) {
     pthread_cond_destroy(c);
 }
 static inline void helix_cond_signal(helix_cond_t *c) {
+    HelixSched_Point(HELIX_SCHED_SITE_PRE_SIGNAL);
     pthread_cond_signal(c);
 }
 static inline void helix_cond_broadcast(helix_cond_t *c) {
+    HelixSched_Point(HELIX_SCHED_SITE_PRE_SIGNAL);
     pthread_cond_broadcast(c);
 }
 static inline void helix_cond_wait(helix_cond_t *c, helix_mutex_t *m)
@@ -230,6 +241,7 @@ static inline void helix_cond_wait(helix_cond_t *c, helix_mutex_t *m)
     if (HelixLockdep_BeforeCondWait((const void *)m)) {
         pthread_cond_wait(c, &m->raw);
         HelixLockdep_AfterCondWait((const void *)m);
+        HelixSched_Point(HELIX_SCHED_SITE_POST_WAIT);
     }
 }
 static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
@@ -252,6 +264,7 @@ static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
     if (HelixLockdep_BeforeCondWait((const void *)m)) {
         pthread_cond_timedwait(c, &m->raw, &ts);
         HelixLockdep_AfterCondWait((const void *)m);
+        HelixSched_Point(HELIX_SCHED_SITE_POST_WAIT);
     }
 }
 static inline void helix_thread_join(thread_t t) { pthread_join(t, NULL); }
@@ -291,7 +304,8 @@ static inline void Helix_MicroYield(void) {
 #endif
 }
 
-#if HELIX_LOCKDEP_ACTIVE && !defined(HELIX_LOCKDEP_IMPLEMENTATION)
+#if HELIX_LOCKDEP_ACTIVE && !defined(HELIX_LOCKDEP_IMPLEMENTATION) &&          \
+    !defined(HELIX_SCHED_IMPLEMENTATION)
 // `ThreadUtil.h` `mutex_t` (`gcCycleLock`, `regionLock`, `customRootsLock`,
 // `weakSlotsLock`) is explicitly initialized with `PTHREAD_MUTEX_RECURSIVE` /
 // Win32 `CreateMutex`, so pass `allowRecursive = true`.
@@ -299,6 +313,7 @@ static inline bool helix_tracked_shared_mutex_lock(mutex_t *m) {
     if (!HelixLockdep_BeforeLock((const void *)m, false, true)) {
         return false;
     }
+    HelixSched_Point(HELIX_SCHED_SITE_PRE_LOCK);
     bool ok = mutex_lock(m);
     if (ok) {
         HelixLockdep_AfterLock((const void *)m, false, false, true);
@@ -316,7 +331,11 @@ static inline bool helix_tracked_shared_mutex_unlock(mutex_t *m) {
     if (!HelixLockdep_BeforeUnlock((const void *)m)) {
         return false;
     }
-    return mutex_unlock(m);
+    bool ok = mutex_unlock(m);
+    if (ok) {
+        HelixSched_Point(HELIX_SCHED_SITE_POST_UNLOCK);
+    }
+    return ok;
 }
 #define mutex_lock(m) helix_tracked_shared_mutex_lock(m)
 #define mutex_tryLock(m) helix_tracked_shared_mutex_tryLock(m)
