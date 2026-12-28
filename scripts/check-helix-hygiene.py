@@ -56,8 +56,15 @@ if str(BENCH_ROOT) not in sys.path:
 from lib.common import (  # noqa: E402
     BENCH_EXIT_INCONCLUSIVE,
     REGISTERED_HELIX_ENV_VARS,
+    _parse_ps_cpu_lines,
     build_abba_schedule,
     check_quiet_host,
+    ensure_fd_limit,
+    find_stale_helix_binaries,
+    newest_helix_source_mtime,
+    parse_helix_memory_summary,
+    parse_helix_skew_warnings,
+    parse_wrk_output,
     probe_host_cpu_budget,
     sanitize_helix_bench_env,
     summarize_abba_pairs,
@@ -669,15 +676,135 @@ fi
         assert partial_sum["pair_ratios"] == [round(13.0 / 12.0, 6)], partial_sum
         assert partial_sum["tetrad_ratios"] == [], partial_sum
 
-        # 6. Quiet-host `exit 3` (`BENCH_EXIT_INCONCLUSIVE`) check via `check_quiet_host` and `run.py`.
+        # 6. Quiet-host `exit 3` (`BENCH_EXIT_INCONCLUSIVE`) check across all standalone runners,
+        # plus top-CPU culprit parsing, FD limit helper, skew/footprint parsers, and wrk output parsing.
         ok_q, _, _ = check_quiet_host(max_load_ratio=0.35, cpu_budget=b_burst, loadavg_1m_override=1.0)
         assert ok_q is True
         bad_q, _, _ = check_quiet_host(max_load_ratio=0.35, cpu_budget=b_burst, loadavg_1m_override=5.0)
         assert bad_q is False
 
+        ps_sample = (
+            " 1234  98.4 /opt/homebrew/bin/z3\n"
+            " 2345  15.2 [kworker/u16:2]\n"
+            " 5678  42.1 java\n"
+            " 9999   1.2 idle_daemon\n"
+            " 7777  55.0 /bin/ps\n"
+        )
+        top_cpu = _parse_ps_cpu_lines(ps_sample, self_pid=5678, min_cpu_pct=5.0, limit=3)
+        assert top_cpu == [
+            {"pid": 1234, "cpu_pct": 98.4, "comm": "z3"},
+            {"pid": 2345, "cpu_pct": 15.2, "comm": "[kworker/u16:2]"},
+        ], top_cpu
+
+        old_fd, new_fd, _ = ensure_fd_limit(4096)
+        assert new_fd >= old_fd, (old_fd, new_fd)
+
+        src_mt, src_rel = newest_helix_source_mtime(root)
+        assert src_mt > 0.0 and src_rel, (src_mt, src_rel)
+        stale_bin = tdir / "stale_bin"
+        fresh_bin = tdir / "fresh_bin"
+        stale_bin.write_bytes(b"x")
+        fresh_bin.write_bytes(b"x")
+        os.utime(stale_bin, (src_mt - 120.0, src_mt - 120.0))
+        os.utime(fresh_bin, (src_mt + 10.0, src_mt + 10.0))
+        _, stale_found = find_stale_helix_binaries(
+            root, [("stale", stale_bin), ("fresh", fresh_bin), ("dir", tdir)]
+        )
+        assert len(stale_found) == 1 and stale_found[0].startswith("stale "), stale_found
+
+        sk = parse_helix_skew_warnings(
+            "Helix GC: Young card-scan work skew detected (IF=3.75, workers=8, maxWorkerCards=18939, totalCards=44300) "
+            "Helix GC: OldMark parallel skew detected (workIF=2.60, bytesIF=1.40, workers=4)\n"
+        )
+        assert sk["total"] == 2 and sk["card_scan_count"] == 1 and sk["parallel_count"] == 1, sk
+        assert sk["max_if"] == 3.75 and sk["max_worker_cards"] == 18939, sk
+        assert parse_helix_skew_warnings("clean log line")["total"] == 0
+
+        mem = parse_helix_memory_summary(
+            "[Helix Memory Footprint]\n"
+            "  Heap       : reserved=1073741824 B (1024.0 MiB) committed=536870912 B (512.0 MiB) used=268435456 B (256.0 MiB)\n"
+            "  Heap Free  : dirty=16777216 B (16.0 MiB) muzzy=8388608 B (8.0 MiB) clean=243269632 B (232.0 MiB)\n"
+            "  Metadata   : total=16777216 B (16.0 MiB) regions=65536 B (64.0 KiB) cards=2097152 B (2.0 MiB) bitmaps=1048576 B (1.0 MiB) rsets=0 B other=13565952 B (12.9 MiB)\n"
+            "  GC Buffers : runtime=480160 B (468.9 KiB) (peak=524288 B (512.0 KiB)) diagnostics=1024 B (1.0 KiB) (peak=2048 B (2.0 KiB))\n"
+            "  Zones/Libc : claimed=4096 B (4.0 KiB) zones=2 reserved=65536 B (64.0 KiB) libcUsed=8388608 B (8.0 MiB) libcCommitted=16777216 B (16.0 MiB)\n"
+            "  Process OS : rss=314572800 B (300.0 MiB) peakRss=419430400 B (400.0 MiB) threadStacks=4194304 B (4.0 MiB) otherNative=0 B\n"
+        )
+        assert mem is not None and mem["heap_free_clean_bytes"] == 243269632, mem
+        assert mem["runtime_buffers_bytes"] == 480160 and mem["runtime_buffers_peak_bytes"] == 524288, mem
+        assert mem["diagnostics_buffers_bytes"] == 1024 and mem["diagnostics_buffers_peak_bytes"] == 2048, mem
+        assert mem["zone_count"] == 2 and mem["other_native_bytes"] == 0, mem
+
+        wrk_clean = parse_wrk_output(
+            "Running 60s test @ http://127.0.0.1:8080/service\n"
+            "  4 threads and 128 connections\n"
+            "  Thread Stats   Avg      Stdev     Max   +/- Stdev\n"
+            "    Latency     2.15ms    1.10ms  18.50ms   89.20%\n"
+            "    Req/Sec     9.10k   400.00    10.20k    75.00%\n"
+            "  Latency Distribution\n"
+            "     50%    1.80ms\n"
+            "     75%    2.40ms\n"
+            "     90%    3.10ms\n"
+            "     99%    4.92ms\n"
+            "  2132292 requests in 60.00s, 420.10MB read\n"
+            "Requests/sec:  35538.20\n"
+        )
+        assert wrk_clean["parsed"] is True and wrk_clean["rps"] == 35538 and wrk_clean["requests"] == 2132292, wrk_clean
+        assert wrk_clean["p99_ms"] == 4.92 and wrk_clean["avg_ms"] == 2.15 and wrk_clean["max_ms"] == 18.5, wrk_clean
+        assert wrk_clean["errors"] == 0, wrk_clean
+
+        wrk_err = parse_wrk_output(
+            "  Latency Distribution\n"
+            "     99%  850.00us\n"
+            "  1000 requests in 10.00s, 1.00MB read\n"
+            "  Socket errors: connect 1, read 2, write 0, timeout 3\n"
+            "  Non-2xx or 3xx responses: 4\n"
+            "Requests/sec:    1.25k\n"
+        )
+        assert wrk_err["parsed"] is True and wrk_err["rps"] == 1250 and wrk_err["p99_ms"] == 0.85 and wrk_err["errors"] == 10, wrk_err
+        assert parse_wrk_output("empty garbage")["parsed"] is False
+
+        # Verify http4s ABBA aggregation & fail-closed status checks (zero RPS, skew, worst pauses/rc).
+        suites_dir = root / "bench" / "helix" / "suites"
+        if str(suites_dir) not in sys.path:
+            sys.path.insert(0, str(suites_dir))
+        import http4s_doubling  # noqa: E402
+        import stress as stress_suite  # noqa: E402
+
+        assert callable(stress_suite.run_scalafmt_round)
+        r0 = {
+            "gc": "helix", "tier": "1G", "sessions": 262144, "load_tool": "wrk",
+            "json_rps": 30000, "svc32_rps": 30000, "svc64_rps": 31000, "svc64_p99": 2.0,
+            "concurrencies": {"64": {"rps": 31000, "p99_ms": 2.0, "errors": 0}},
+            "errors": 0, "rss_mb": 600.0, "rss_after_json_mb": 590.0, "rss_peak_mb": 610.0,
+            "rss_steady_drift_mb": 10.0, "stw_cnt": 10, "stw_p99": 0.2, "stw_max": 0.3,
+            "work_max": 0.1, "ttsp_max": 0.2, "full_cnt": 0, "young_cnt": 10, "young_max": 0.3,
+            "mark_cnt": 0, "mark_max": 0.0, "grp_cnt": 0, "grp_max": 0.0,
+            "top_pauses": [{"total_ms": 0.3, "work_ms": 0.1, "ttsp_ms": 0.2, "phase": "young_stw"}],
+            "skew_count": 0, "skew_max_if": 0.0, "mem_summary": None,
+            "warn_count": 0, "warns": [], "exit_code": 0, "status": "OK",
+        }
+        r1 = dict(
+            r0,
+            stw_max=4.5,
+            top_pauses=[{"total_ms": 4.5, "work_ms": 0.2, "ttsp_ms": 4.3, "phase": "young_stw"}],
+            skew_count=1,
+            skew_max_if=3.1,
+            mem_summary={"heap_used_bytes": 1234},
+            exit_code=-11,
+            status="EXIT_FAIL(rc=-11)",
+        )
+        agg = http4s_doubling._aggregate_abba_rows([r0, r1], "helix", 1.0)
+        assert agg["top_pauses"][0]["total_ms"] == 4.5, agg["top_pauses"]
+        assert agg["exit_code"] == -11 and agg["mem_summary"] == {"heap_used_bytes": 1234}, agg
+        assert agg["status"] == "EXIT_FAIL(rc=-11)", agg["status"]
+        z_row = http4s_doubling._apply_tier_status(dict(r0, svc64_rps=0), "helix", 1.0)
+        assert "ZERO_RPS" in z_row["status"], z_row
+        s_row = http4s_doubling._apply_tier_status(dict(r0, skew_count=2), "helix", 1.0)
+        assert "SKEW(2)" in s_row["status"], s_row
+
         sub_env = os.environ.copy()
         sub_env["HELIX_BENCH_FAKE_LOAD1"] = "64.0"
-        proc = subprocess.run(
+        for runner_cmd in (
             [
                 sys.executable,
                 str(root / "bench" / "helix" / "run.py"),
@@ -687,16 +814,41 @@ fi
                 "--max-quiet-load-ratio",
                 "0.10",
             ],
-            cwd=str(root),
-            env=sub_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        assert proc.returncode == BENCH_EXIT_INCONCLUSIVE, (
-            f"expected exit {BENCH_EXIT_INCONCLUSIVE}, got {proc.returncode}: "
-            f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
-        )
+            [
+                sys.executable,
+                str(root / "scripts" / "check-helix-ttsp-gate.py"),
+                "--run-gate",
+                "--require-quiet-host",
+                "--max-quiet-load-ratio",
+                "0.10",
+            ],
+            [
+                sys.executable,
+                str(root / "bench" / "helix" / "suites" / "http4s_doubling.py"),
+                "--require-quiet-host",
+                "--max-quiet-load-ratio",
+                "0.10",
+            ],
+            [
+                sys.executable,
+                str(root / "bench" / "helix" / "suites" / "stress.py"),
+                "--require-quiet-host",
+                "--max-quiet-load-ratio",
+                "0.10",
+            ],
+        ):
+            proc = subprocess.run(
+                runner_cmd,
+                cwd=str(root),
+                env=sub_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            assert proc.returncode == BENCH_EXIT_INCONCLUSIVE, (
+                f"{runner_cmd[1]}: expected exit {BENCH_EXIT_INCONCLUSIVE}, got {proc.returncode}: "
+                f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+            )
 
     print(
         f"  [PASS] check-helix-hygiene self-test verified ({env_cnt} GC_HELIX_* vars, "

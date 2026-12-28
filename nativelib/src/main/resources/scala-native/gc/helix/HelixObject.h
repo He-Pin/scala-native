@@ -13,8 +13,10 @@
 _Static_assert(sizeof(ObjectHeader) == sizeof(uintptr_t),
                "Compact ObjectHeader must fit in a single pointer-sized word");
 #endif
+#ifndef __CPROVER__
 _Static_assert(offsetof(Object, fields) == sizeof(ObjectHeader),
                "Object.fields must immediately follow ObjectHeader");
+#endif
 _Static_assert(
     (((uint32_t)RTTI_FLAG_HAS_INLINE_REF_MAP |
       (uint32_t)RTTI_INLINE_REF_SLOT_MASK) &

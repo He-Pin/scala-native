@@ -234,4 +234,76 @@ static inline uint32_t HelixSwar_InHeapMask8(const uintptr_t vals[8],
            ((uint32_t)((vals[7] - heapBase) < heapSize) << 7);
 }
 
+// =============================================================================
+// O(1) 64-Bit SWAR 4-Aligned Super-Region Quad Classifiers & Prefix Alignment
+// =============================================================================
+
+// Spread `0xF` across every 4-bit nibble `[4q..4q+3]` whose 4 bits in
+// `combPadded` are all 1 (`0x1111111111111111ULL * 0xFULL == ~0ULL` with zero
+// cross-nibble carry).
+static inline uint64_t HelixSwar_FullQuadsMask64(uint64_t combPadded) {
+    uint64_t p2 = combPadded & (combPadded >> 1);
+    uint64_t anchors = p2 & (p2 >> 2) & 0x1111111111111111ULL;
+    return anchors * 0xFULL;
+}
+
+// Spread `0xF` across every 4-bit nibble `[4q..4q+3]` containing at least one
+// set bit in `occBits`.
+static inline uint64_t HelixSwar_TaintedQuadsMask64(uint64_t occBits) {
+    uint64_t o2 = occBits | (occBits >> 1);
+    uint64_t anchors = (o2 | (o2 >> 2)) & 0x1111111111111111ULL;
+    return anchors * 0xFULL;
+}
+
+// Valid committed-region bitmask for 64-region bitmap word `wordIdx` without
+// 64-bit shift UB.
+static inline uint64_t HelixSwar_ValidWordMask64(uint32_t committed,
+                                                 uint32_t wordIdx) {
+    uint64_t base = (uint64_t)wordIdx << 6;
+    if (base >= (uint64_t)committed) {
+        return 0ULL;
+    }
+    uint32_t rem = committed - (uint32_t)base;
+    return (rem >= 64U) ? ~0ULL : ((1ULL << rem) - 1ULL);
+}
+
+// Partition `tierBits & validMask` into three pairwise-disjoint 64-bit masks
+// whose bitwise OR equals `tierBits & validMask`:
+//   - `*outYoungPartial`: free bits in partial quads with zero non-Young occ
+//   - `*outOldPartial`:   free bits in partial quads with >= 1 non-Young occ
+//   - `*outPaddedFull`:   free bits in complete 4-aligned quads (padding bits
+//                         `>= committed` with 1s so non-multiple-of-4 committed
+//                         tails remain clean for `TryShrinkTail`)
+static inline void HelixSwar_PartitionQuadClasses64(
+    uint64_t tierBits, uint64_t freeComb, uint64_t youngBits,
+    uint64_t validMask, uint64_t *outYoungPartial, uint64_t *outOldPartial,
+    uint64_t *outPaddedFull) {
+    uint64_t tValid = tierBits & validMask;
+    uint64_t fValid = freeComb & validMask;
+    uint64_t combPadded = fValid | ~validMask;
+    uint64_t fullMask = HelixSwar_FullQuadsMask64(combPadded);
+    uint64_t nonYoungOcc = (~fValid & ~youngBits) & validMask;
+    uint64_t oldTaintMask = HelixSwar_TaintedQuadsMask64(nonYoungOcc);
+    uint64_t partialBits = tValid & ~fullMask;
+    *outYoungPartial = partialBits & ~oldTaintMask;
+    *outOldPartial = partialBits & oldTaintMask;
+    *outPaddedFull = tValid & fullMask;
+}
+
+// Extend a deferred-reclamation prefix `want` up to the end of any contiguous
+// 4-aligned quad run `(ids[k] >> 2) == (ids[k - 1] >> 2)` so evacuated 4-region
+// Medium Super-Regions are never split across reclamation batches.
+static inline uint32_t HelixSwar_AlignReclaimPrefixToQuad(const uint32_t *ids,
+                                                          uint32_t count,
+                                                          uint32_t want) {
+    if (want == 0U || want >= count) {
+        return (want < count) ? want : count;
+    }
+    uint32_t k = want;
+    while (k < count && (ids[k] >> 2) == (ids[k - 1U] >> 2)) {
+        k++;
+    }
+    return k;
+}
+
 #endif // HELIX_SWAR_H

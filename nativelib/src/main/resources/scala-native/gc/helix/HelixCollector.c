@@ -846,21 +846,45 @@ static void rescuePinnedCSetSlotVisitor(HelixHeap *heap, void *slot,
 static bool rescueScanGranuleRange(HelixHeap *heap, const HelixBitmap *bm,
                                    size_t gStart, size_t gEnd,
                                    uint8_t csetTag) {
-    bool pinnedAny = false;
-    size_t gCur = gStart;
-    size_t found = 0;
-    while (HelixBitmap_FindNextSet(bm, gCur, gEnd, &found)) {
-        Object *obj = (Object *)HelixHeap_AddrForGranule(heap, found);
-        RescuePinnedCSetCtx ctx = {csetTag, false, false};
-        visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, true,
-                                     HELIX_VISIT_ALL_REFS_FOR_UPDATE,
-                                     rescuePinnedCSetSlotVisitor, &ctx);
-        if (ctx.pinnedNewRegion) {
-            pinnedAny = true;
-        }
-        gCur = found + 1;
+    if (gStart >= gEnd) {
+        return false;
     }
-    return pinnedAny;
+    RescuePinnedCSetCtx ctx = {csetTag, false, false};
+    size_t wStart = gStart >> 6;
+    size_t wLast = (gEnd - 1U) >> 6;
+    unsigned startBit = (unsigned)(gStart & 63U);
+    unsigned endBit = (unsigned)(gEnd & 63U);
+    for (size_t w = wStart; w <= wLast; w++) {
+        uint64_t word =
+            atomic_load_explicit(&bm->words[w], memory_order_relaxed);
+        if (w == wStart && startBit != 0U) {
+            word &= (~0ULL << startBit);
+        }
+        if (w == wLast && endBit != 0U) {
+            word &= ((1ULL << endBit) - 1ULL);
+        }
+        while (word != 0ULL) {
+            unsigned bit = (unsigned)__builtin_ctzll(word);
+            word &= word - 1ULL;
+            size_t g = (w << 6) + (size_t)bit;
+            Object *obj = (Object *)HelixHeap_AddrForGranule(heap, g);
+            // Strictly inside STW: no concurrent forwarders or mutators exist,
+            // so skip dead/zero headers, forwarded shells, and pointer-free
+            // objects inline before entering slot traversal.
+            uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
+            if (UNLIKELY(h == 0U) || HelixObject_IsForwardedWord(h)) {
+                continue;
+            }
+            Rtti *rtti = HelixObject_RttiFromHeader(h);
+            if (HelixObject_IsPointerFree(rtti)) {
+                continue;
+            }
+            visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, true,
+                                         HELIX_VISIT_ALL_REFS_FOR_UPDATE,
+                                         rescuePinnedCSetSlotVisitor, &ctx);
+        }
+    }
+    return ctx.pinnedNewRegion;
 }
 
 static void rescueSinglePinnedRegionSTW(HelixHeap *heap, uint32_t rIdx,
@@ -1252,26 +1276,66 @@ void helix_scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
     }
     // Clear allocBitmap bits and zero headers of dead forwarded shells so
     // future cycles never dereference stale forwarding pointers after To-Space
-    // regions are reclaimed.
+    // regions are reclaimed. Strictly inside STW each worker owns disjoint
+    // regions, and every region aligns to complete 64-bit bitmap words, so
+    // batching bit clears per 64-bit word eliminates per-object locked RMWs and
+    // avoids dirtying clean `liveBitmap` pages on Young regions.
+    _Static_assert(
+        (((size_t)1U << HELIX_MICRO_REGION_SHIFT) / HELIX_ALLOC_ALIGNMENT) %
+                64U ==
+            0U,
+        "Every Helix region must span complete 64-bit bitmap words");
     uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
     uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
-    size_t gCur = HelixHeap_GranuleIndex(heap, base);
-    size_t gEnd = HelixHeap_GranuleIndex(heap, top);
-    bool hasLiveBitmap =
-        HelixHeap_HasOldMetadata(heap) && (heap->liveBitmap.words != NULL);
-    size_t found = 0;
-    while (HelixBitmap_FindNextSet(&heap->allocBitmap, gCur, gEnd, &found)) {
-        Object *obj = (Object *)HelixHeap_AddrForGranule(heap, found);
-        uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
-        if (HelixObject_IsForwardedWord(h)) {
-            HelixBitmap_ClearBitAtomic(&heap->allocBitmap, found);
-            if (hasLiveBitmap) {
-                HelixBitmap_ClearBitAtomic(&heap->liveBitmap, found);
+    if (top > base) {
+        size_t gStart = HelixHeap_GranuleIndex(heap, base);
+        size_t gEnd = HelixHeap_GranuleIndex(heap, top);
+        if (gStart < gEnd) {
+            bool hasLiveBitmap = HelixHeap_HasOldMetadata(heap) &&
+                                 (heap->liveBitmap.words != NULL);
+            size_t wStart = gStart >> 6;
+            size_t wLast = (gEnd - 1U) >> 6;
+            unsigned endBit = (unsigned)(gEnd & 63U);
+            for (size_t w = wStart; w <= wLast; w++) {
+                uint64_t origWord = atomic_load_explicit(
+                    &heap->allocBitmap.words[w], memory_order_relaxed);
+                if (origWord == 0ULL) {
+                    continue;
+                }
+                uint64_t scan = origWord;
+                if (w == wLast && endBit != 0U) {
+                    scan &= ((1ULL << endBit) - 1ULL);
+                }
+                uint64_t clearMask = 0ULL;
+                while (scan != 0ULL) {
+                    unsigned bit = (unsigned)__builtin_ctzll(scan);
+                    scan &= scan - 1ULL;
+                    size_t g = (w << 6) + (size_t)bit;
+                    Object *obj = (Object *)HelixHeap_AddrForGranule(heap, g);
+                    uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
+                    if (HelixObject_IsForwardedWord(h)) {
+                        clearMask |= (1ULL << bit);
+                        atomic_store_explicit(
+                            (_Atomic(uintptr_t) *)&obj->header, 0,
+                            memory_order_relaxed);
+                    }
+                }
+                if (clearMask != 0ULL) {
+                    atomic_store_explicit(&heap->allocBitmap.words[w],
+                                          origWord & ~clearMask,
+                                          memory_order_relaxed);
+                    if (hasLiveBitmap) {
+                        uint64_t liveWord = atomic_load_explicit(
+                            &heap->liveBitmap.words[w], memory_order_relaxed);
+                        if ((liveWord & clearMask) != 0ULL) {
+                            atomic_store_explicit(&heap->liveBitmap.words[w],
+                                                  liveWord & ~clearMask,
+                                                  memory_order_relaxed);
+                        }
+                    }
+                }
             }
-            atomic_store_explicit((_Atomic(uintptr_t) *)&obj->header, 0,
-                                  memory_order_relaxed);
         }
-        gCur = found + 1;
     }
     HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_HAS_FORWARDED);
 }

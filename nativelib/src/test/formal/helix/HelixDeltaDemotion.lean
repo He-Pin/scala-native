@@ -1520,4 +1520,656 @@ theorem broken_young_promo_without_oldDelta_violates_inv1 :
   have hDangling : s11.slotRef .cPromo = .toG1Old := by decide
   exact hNoDangling hDangling
 
+/-! ## 6. O(1) Init-Young STW Non-CSet Full-Scan Flag (`HELIX_REGION_FLAG_YOUNG_FULL_SCAN`)
+
+Formal unbounded safety and STW-work-elimination proof for replacing the legacy
+`O(overflowRegions * regionSize / 512)` single-threaded `memset(cardTable, ...)`
+inside `Init-Young` STW (`HelixYoungGC.c`) with an `O(1)` per-region atomic flag
+(`HELIX_REGION_FLAG_YOUNG_FULL_SCAN`, bit 10 of `HelixRegion.regionFlags`)
+tracked in the idle `heap->youngReclaimIds[0 .. youngFullScanCount - 1]` buffer
+and cleared outside STW immediately after `HelixHeap_RunYoungEvacTask` joins.
+
+### Model Correspondence
+- Two non-CSet Young regions evaluated at `Init-Young` STW:
+  - `rOverflow`: stays `HELIX_REGION_YOUNG` (overflow `csetCount >= maxYoungCSet`
+    or pinned with `oldActive = true`), holds:
+    - clean card `cClean` containing a Young->Young-CSet edge (never card-marked)
+    - pre-existing dirty card `cDirty` containing an Old-relevant pointer
+  - `rTenured`: pinned Young region tenured in-place to `HELIX_REGION_OLD`
+    inside `Init-Young` STW (when `!oldActive`), removed from `youngRegionBitmap`,
+    holding a clean card `cTenuredClean` containing a Young->Young-CSet edge.
+- Parallel worker scan covers BOTH direct scan AND `deferred[]` bitmap-materialization
+  retry (where another worker was materializing `allocBitmap` when the slice was
+  claimed).
+- Cleanup clears `HELIX_REGION_FLAG_YOUNG_FULL_SCAN` via the explicit
+  `recordedFullScan` ID list (covering BOTH `rOverflow` and in-place tenured
+  `rTenured`) outside STW after all workers join, OR before exiting `Init-Young`
+  STW on the `csetCount == 0` early bailout path. -/
+
+inductive YfsPhase where
+  | idle
+  | initDone        -- Init-Young STW completed (csetCount > 0), workers scanning
+  | workersJoined   -- RunYoungEvacTask joined all parallel workers (pre-clear)
+  | cleared         -- YOUNG_FULL_SCAN flags cleared outside STW (before Finish-Young)
+  | finished        -- Finish-Young STW reclaimed Young CSet
+  | postRecoverIdle -- After csetCount==0 skip or fork() child recovery, before next YGC
+  | nextYgcDone     -- Subsequent Young GC completed after skip/fork recovery
+  deriving DecidableEq, Repr
+
+inductive YfsRegionKind where
+  | young
+  | tenuredOld
+  deriving DecidableEq, Repr
+
+structure YfsState where
+  phase                 : YfsPhase
+  oldActive             : Bool
+  -- Region states & flags
+  overflowKind          : YfsRegionKind
+  tenuredKind           : YfsRegionKind
+  flagOverflow          : Bool
+  flagTenured           : Bool
+  recOverflow           : Bool -- recorded in `youngReclaimIds[0..youngFullScanCount)`
+  recTenured            : Bool
+  -- Card tables (`cardTable` for tenured OLD recovery + swapped `cardSnapshot`) & `oldDeltaCards`
+  cardTableTenured      : CardVal
+  snapOverflowClean     : CardVal
+  snapOverflowDirty     : CardVal
+  snapTenuredClean      : CardVal
+  oldDeltaOverflowClean : Bool
+  oldDeltaOverflowDirty : Bool
+  -- Young->CSet edge liveness (true = still points to unforwarded Young CSet!)
+  edgeOverflowCleanCSet : Bool
+  edgeTenuredCleanCSet  : Bool
+  -- Worker progress (direct vs deferred bitmap materialization retry)
+  overflowDeferred      : Bool
+  overflowScanned       : Bool
+  tenuredScanned        : Bool
+  csetReclaimed         : Bool
+  stwCardWrites         : Nat
+  deriving DecidableEq, Repr
+
+def yfsInit (oldAct : Bool) : YfsState :=
+  { phase                 := .idle
+    oldActive             := oldAct
+    overflowKind          := .young
+    tenuredKind           := .young
+    flagOverflow          := false
+    flagTenured           := false
+    recOverflow           := false
+    recTenured            := false
+    cardTableTenured      := .clean
+    snapOverflowClean     := .clean
+    snapOverflowDirty     := .clean
+    snapTenuredClean      := .clean
+    oldDeltaOverflowClean := false
+    oldDeltaOverflowDirty := false
+    edgeOverflowCleanCSet := true
+    edgeTenuredCleanCSet  := true
+    overflowDeferred      := false
+    overflowScanned       := false
+    tenuredScanned        := false
+    csetReclaimed         := false
+    stwCardWrites         := 0 }
+
+inductive YfsStep : YfsState → YfsState → Prop where
+  /-- Init-Young STW (`csetCount > 0`): sets `YOUNG_FULL_SCAN` + records IDs in
+      `youngReclaimIds` in O(1) (0 card-table writes!), optionally tenures
+      `rTenured` in-place to `OLD` when `!oldActive`, and swaps `cardTable`
+      (where `cDirty` was `.dirty` and clean cards were `.clean`) into `cardSnapshot`. -/
+  | initYoungSTW (s : YfsState) (tenurePin : Bool) :
+      s.phase = .idle →
+      (tenurePin = true → s.oldActive = false) →
+      YfsStep s { s with
+        phase             := .initDone
+        overflowKind      := .young
+        tenuredKind       := if tenurePin then .tenuredOld else .young
+        flagOverflow      := true
+        flagTenured       := true
+        recOverflow       := true
+        recTenured        := true
+        cardTableTenured  := .clean
+        snapOverflowClean := .clean
+        snapOverflowDirty := .dirty
+        snapTenuredClean  := .clean
+        overflowDeferred  := false
+        overflowScanned   := false
+        tenuredScanned    := false
+        csetReclaimed     := false
+        stwCardWrites     := 0 }
+
+  /-- Init-Young STW (`csetCount == 0` skip, `HelixYoungGC.c:2553-2585`):
+      sets flags and optionally tenures `rTenured` in-place to `OLD` (when
+      `!oldActive`), then clears every recorded `YOUNG_FULL_SCAN` flag before
+      releasing STW AND conservatively dirties `cardTableTenured := .dirty`
+      if `rTenured` transitioned to `.tenuredOld` (so it left `youngRegionBitmap`). -/
+  | initYoungSkipZeroCSet (s : YfsState) (tenurePin : Bool) :
+      s.phase = .idle →
+      (tenurePin = true → s.oldActive = false) →
+      YfsStep s { s with
+        phase            := .postRecoverIdle
+        tenuredKind      := if tenurePin then .tenuredOld else .young
+        flagOverflow     := false
+        flagTenured      := false
+        recOverflow      := false
+        recTenured       := false
+        cardTableTenured := if tenurePin then .dirty else s.cardTableTenured
+        stwCardWrites    := if tenurePin then 1 else 0 }
+
+  /-- Worker claims `rOverflow` slice while another worker is materializing
+      `allocBitmap` -> defers slice into `deferred[]` for retry. -/
+  | deferOverflowSlice (s : YfsState) :
+      s.phase = .initDone →
+      s.overflowScanned = false →
+      s.overflowDeferred = false →
+      YfsStep s { s with overflowDeferred := true }
+
+  /-- Worker scans `rOverflow` (either direct OR via `deferred[]` retry):
+      observes `flagOverflow = true`, scans EVERY card (including clean
+      `cClean` -> forwards `edgeOverflowCleanCSet := false`), clears non-zero
+      `cardSnapshot` bytes, and propagates ONLY genuine `.dirty` cards to
+      `oldDeltaCards` when `oldActive = true`. -/
+  | scanOverflow (s : YfsState) :
+      s.phase = .initDone →
+      s.overflowScanned = false →
+      YfsStep s { s with
+        overflowDeferred      := false
+        overflowScanned       := true
+        edgeOverflowCleanCSet := if s.flagOverflow || s.snapOverflowClean.isNonZero
+                                 then false else s.edgeOverflowCleanCSet
+        oldDeltaOverflowClean := s.oldDeltaOverflowClean ||
+                                 (s.oldActive && (s.snapOverflowClean == .dirty))
+        oldDeltaOverflowDirty := s.oldDeltaOverflowDirty ||
+                                 (s.oldActive && (s.snapOverflowDirty == .dirty))
+        snapOverflowClean     := .clean
+        snapOverflowDirty     := .clean }
+
+  /-- Worker scans `rTenured` (whether still `YOUNG` or in-place tenured `OLD`):
+      observes `flagTenured = true`, forwards `edgeTenuredCleanCSet := false`,
+      and clears `cardSnapshot`. -/
+  | scanTenured (s : YfsState) :
+      s.phase = .initDone →
+      s.tenuredScanned = false →
+      YfsStep s { s with
+        tenuredScanned       := true
+        edgeTenuredCleanCSet := if s.flagTenured || s.snapTenuredClean.isNonZero
+                                then false else s.edgeTenuredCleanCSet
+        snapTenuredClean     := .clean }
+
+  /-- `fork()` child recovery mid-Young-GC (`HelixHeap_AfterForkChild`,
+      `HelixHeap.c:2659-2683`): parent forked during `.initDone` before
+      `scanTenured` completed. Child clears `YOUNG_FULL_SCAN` on all regions,
+      conservatively dirties `cardTableTenured := .dirty` whenever `rTenured`
+      already had `YOUNG_FULL_SCAN` and `state == OLD` (so it left
+      `youngRegionBitmap`), and clears `cardSnapshot` before resuming child. -/
+  | forkRecoverChild (s : YfsState) :
+      s.phase = .initDone →
+      YfsStep s { s with
+        phase             := .postRecoverIdle
+        cardTableTenured  := if s.flagTenured && (s.tenuredKind == .tenuredOld)
+                             then .dirty else s.cardTableTenured
+        flagOverflow      := false
+        flagTenured       := false
+        recOverflow       := false
+        recTenured        := false
+        snapOverflowClean := .clean
+        snapOverflowDirty := .clean
+        snapTenuredClean  := .clean
+        overflowDeferred  := false }
+
+  /-- Subsequent Young GC cycle after `csetCount == 0` skip or `fork()` child
+      recovery (`.postRecoverIdle`): `rOverflow` is still `.young` (gets
+      `YOUNG_FULL_SCAN` or enters CSet); `rTenured` gets `YOUNG_FULL_SCAN` ONLY
+      if still `.young`, otherwise (`.tenuredOld`) relies strictly on
+      `cardTableTenured` being non-clean to update `edgeTenuredCleanCSet`
+      before reclaiming CSet (`csetReclaimed := true`). -/
+  | nextYoungGCAfterRecover (s : YfsState) :
+      s.phase = .postRecoverIdle →
+      YfsStep s { s with
+        phase                 := .nextYgcDone
+        edgeOverflowCleanCSet := false
+        edgeTenuredCleanCSet  := if (s.tenuredKind == .young) || s.cardTableTenured.isNonZero
+                                 then false else s.edgeTenuredCleanCSet
+        flagOverflow          := false
+        flagTenured           := false
+        csetReclaimed         := true }
+
+  /-- `HelixHeap_RunYoungEvacTask` worker join barrier after all slices finish. -/
+  | joinWorkers (s : YfsState) :
+      s.phase = .initDone →
+      s.overflowScanned = true →
+      s.overflowDeferred = false →
+      s.tenuredScanned = true →
+      YfsStep s { s with phase := .workersJoined }
+
+  /-- Post-`RunYoungEvacTask` & post-residual-drain quiescent cleanup outside STW:
+      iterates the exact recorded list `youngReclaimIds[0 .. youngFullScanCount)`
+      and clears `YOUNG_FULL_SCAN` on BOTH `rOverflow` AND in-place tenured `rTenured`! -/
+  | clearRecordedFlags (s : YfsState) :
+      s.phase = .workersJoined →
+      YfsStep s { s with
+        phase        := .cleared
+        flagOverflow := if s.recOverflow then false else s.flagOverflow
+        flagTenured  := if s.recTenured  then false else s.flagTenured
+        recOverflow  := false
+        recTenured   := false }
+
+  /-- `Finish-Young` STW reclaims Young CSet regions. -/
+  | finishYoungSTW (s : YfsState) :
+      s.phase = .cleared →
+      YfsStep s { s with
+        phase         := .finished
+        csetReclaimed := true }
+
+inductive YfsReachable (oldAct : Bool) : YfsState → Prop where
+  | init : YfsReachable oldAct (yfsInit oldAct)
+  | step {s s' : YfsState} : YfsReachable oldAct s → YfsStep s s' → YfsReachable oldAct s'
+
+def YfsInv (oldAct : Bool) (s : YfsState) : Prop :=
+  s.oldActive = oldAct ∧
+  s.oldDeltaOverflowClean = false ∧
+  (s.phase = .idle →
+    s.stwCardWrites = 0 ∧
+    s.flagOverflow = false ∧ s.flagTenured = false ∧
+    s.recOverflow = false ∧ s.recTenured = false ∧
+    s.snapOverflowClean = .clean ∧ s.snapOverflowDirty = .clean ∧
+    s.snapTenuredClean = .clean ∧ s.csetReclaimed = false) ∧
+  (s.phase = .initDone →
+    s.stwCardWrites = 0 ∧
+    s.flagOverflow = true ∧ s.flagTenured = true ∧
+    s.recOverflow = true ∧ s.recTenured = true ∧
+    s.csetReclaimed = false ∧
+    (s.overflowScanned = false → s.snapOverflowClean = .clean ∧ s.snapOverflowDirty = .dirty) ∧
+    (s.overflowScanned = true →
+      s.edgeOverflowCleanCSet = false ∧
+      s.snapOverflowClean = .clean ∧ s.snapOverflowDirty = .clean ∧
+      (oldAct = true → s.oldDeltaOverflowDirty = true)) ∧
+    (s.tenuredScanned = true →
+      s.edgeTenuredCleanCSet = false ∧ s.snapTenuredClean = .clean)) ∧
+  (s.phase = .workersJoined →
+    s.stwCardWrites = 0 ∧
+    s.recOverflow = true ∧ s.recTenured = true ∧
+    s.csetReclaimed = false ∧
+    s.edgeOverflowCleanCSet = false ∧ s.edgeTenuredCleanCSet = false ∧
+    s.snapOverflowClean = .clean ∧ s.snapOverflowDirty = .clean ∧
+    s.snapTenuredClean = .clean ∧
+    (oldAct = true → s.oldDeltaOverflowDirty = true)) ∧
+  ((s.phase = .cleared ∨ s.phase = .finished) →
+    s.stwCardWrites = 0 ∧
+    s.flagOverflow = false ∧ s.flagTenured = false ∧
+    s.recOverflow = false ∧ s.recTenured = false ∧
+    s.edgeOverflowCleanCSet = false ∧ s.edgeTenuredCleanCSet = false ∧
+    s.snapOverflowClean = .clean ∧ s.snapOverflowDirty = .clean ∧
+    s.snapTenuredClean = .clean ∧
+    (oldAct = true → s.oldDeltaOverflowDirty = true)) ∧
+  (s.phase = .postRecoverIdle →
+    s.flagOverflow = false ∧ s.flagTenured = false ∧
+    s.recOverflow = false ∧ s.recTenured = false ∧
+    s.snapOverflowClean = .clean ∧ s.snapOverflowDirty = .clean ∧
+    s.snapTenuredClean = .clean ∧ s.csetReclaimed = false ∧
+    (s.tenuredKind = .tenuredOld → s.cardTableTenured = .dirty)) ∧
+  (s.phase = .nextYgcDone →
+    s.flagOverflow = false ∧ s.flagTenured = false ∧
+    s.edgeOverflowCleanCSet = false ∧ s.edgeTenuredCleanCSet = false ∧
+    s.snapOverflowClean = .clean ∧ s.snapOverflowDirty = .clean ∧
+    s.snapTenuredClean = .clean)
+
+private theorem yfsInv_init (oldAct : Bool) : YfsInv oldAct (yfsInit oldAct) := by
+  refine ⟨rfl, rfl, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro _; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · intro h; cases h
+  · intro h; cases h
+  · intro h; rcases h with h | h <;> cases h
+  · intro h; cases h
+  · intro h; cases h
+
+private theorem yfsInv_step {oldAct : Bool} {s s' : YfsState}
+    (hi : YfsInv oldAct s) (hs : YfsStep s s') : YfsInv oldAct s' := by
+  rcases hi with ⟨hOld, hNoSpur, hIdle, hInit, hJoin, hDone, hRecIdle, hNextDone⟩
+  cases hs with
+  | initYoungSTW tenurePin hp _ =>
+      refine ⟨hOld, hNoSpur, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      · intro h; cases h
+      · intro _
+        refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_, ?_⟩
+        · intro _; exact ⟨rfl, rfl⟩
+        · intro h; cases h
+        · intro h; cases h
+      · intro h; cases h
+      · intro h; rcases h with h | h <;> cases h
+      · intro h; cases h
+      · intro h; cases h
+  | initYoungSkipZeroCSet tenurePin hp _ =>
+      have hi0 := hIdle hp
+      refine ⟨hOld, hNoSpur, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      · intro h; cases h
+      · intro h; cases h
+      · intro h; cases h
+      · intro h; rcases h with h | h <;> cases h
+      · intro _
+        refine ⟨rfl, rfl, rfl, rfl,
+                hi0.2.2.2.2.2.1, hi0.2.2.2.2.2.2.1, hi0.2.2.2.2.2.2.2.1, hi0.2.2.2.2.2.2.2.2, ?_⟩
+        intro hTen
+        cases tenurePin
+        · simp at hTen
+        · rfl
+      · intro h; cases h
+  | deferOverflowSlice hp _ _ =>
+      have hi1 := hInit hp
+      refine ⟨hOld, hNoSpur, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      · intro h; rw [hp] at h; cases h
+      · intro _; exact hi1
+      · intro h; rw [hp] at h; cases h
+      · intro h; rcases h with h | h <;> (rw [hp] at h; cases h)
+      · intro h; rw [hp] at h; cases h
+      · intro h; rw [hp] at h; cases h
+  | scanOverflow hp hUn =>
+      have hi1 := hInit hp
+      have hSnaps := hi1.2.2.2.2.2.2.1 hUn
+      have hFlag : s.flagOverflow = true := hi1.2.1
+      have hSC : s.snapOverflowClean = .clean := hSnaps.1
+      have hSD : s.snapOverflowDirty = .dirty := hSnaps.2
+      refine ⟨hOld, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      · simp [hNoSpur, hSC]
+      · intro h; rw [hp] at h; cases h
+      · intro _
+        refine ⟨hi1.1, hi1.2.1, hi1.2.2.1, hi1.2.2.2.1, hi1.2.2.2.2.1, hi1.2.2.2.2.2.1,
+                ?_, ?_, hi1.2.2.2.2.2.2.2.2⟩
+        · intro h; cases h
+        · intro _
+          refine ⟨by simp [hFlag], rfl, rfl, ?_⟩
+          intro hAct
+          simp [hOld, hAct, hSD]
+      · intro h; rw [hp] at h; cases h
+      · intro h; rcases h with h | h <;> (rw [hp] at h; cases h)
+      · intro h; rw [hp] at h; cases h
+      · intro h; rw [hp] at h; cases h
+  | scanTenured hp _ =>
+      have hi1 := hInit hp
+      have hFlagT : s.flagTenured = true := hi1.2.2.1
+      refine ⟨hOld, hNoSpur, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      · intro h; rw [hp] at h; cases h
+      · intro _
+        refine ⟨hi1.1, hi1.2.1, hi1.2.2.1, hi1.2.2.2.1, hi1.2.2.2.2.1, hi1.2.2.2.2.2.1,
+                hi1.2.2.2.2.2.2.1, hi1.2.2.2.2.2.2.2.1, ?_⟩
+        intro _; exact ⟨by simp [hFlagT], rfl⟩
+      · intro h; rw [hp] at h; cases h
+      · intro h; rcases h with h | h <;> (rw [hp] at h; cases h)
+      · intro h; rw [hp] at h; cases h
+      · intro h; rw [hp] at h; cases h
+  | forkRecoverChild hp =>
+      have hi1 := hInit hp
+      have hFlagT : s.flagTenured = true := hi1.2.2.1
+      refine ⟨hOld, hNoSpur, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      · intro h; cases h
+      · intro h; cases h
+      · intro h; cases h
+      · intro h; rcases h with h | h <;> cases h
+      · intro _
+        refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, hi1.2.2.2.2.2.1, ?_⟩
+        intro hTen
+        dsimp only at hTen
+        simp [hFlagT, hTen]
+      · intro h; cases h
+  | nextYoungGCAfterRecover hp =>
+      have hiR := hRecIdle hp
+      refine ⟨hOld, hNoSpur, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      · intro h; cases h
+      · intro h; cases h
+      · intro h; cases h
+      · intro h; rcases h with h | h <;> cases h
+      · intro h; cases h
+      · intro _
+        refine ⟨rfl, rfl, rfl, ?_, hiR.2.2.2.2.1, hiR.2.2.2.2.2.1, hiR.2.2.2.2.2.2.1⟩
+        cases hk : s.tenuredKind
+        · simp
+        · have hDirty := hiR.2.2.2.2.2.2.2.2 hk
+          simp [hDirty, CardVal.isNonZero]
+  | joinWorkers hp hOv _ hTen =>
+      have hi1 := hInit hp
+      have hOvPost := hi1.2.2.2.2.2.2.2.1 hOv
+      have hTenPost := hi1.2.2.2.2.2.2.2.2 hTen
+      refine ⟨hOld, hNoSpur, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      · intro h; cases h
+      · intro h; cases h
+      · intro _
+        exact ⟨hi1.1, hi1.2.2.2.1, hi1.2.2.2.2.1, hi1.2.2.2.2.2.1, hOvPost.1, hTenPost.1,
+               hOvPost.2.1, hOvPost.2.2.1, hTenPost.2, hOvPost.2.2.2⟩
+      · intro h; rcases h with h | h <;> cases h
+      · intro h; cases h
+      · intro h; cases h
+  | clearRecordedFlags hp =>
+      have hi2 := hJoin hp
+      refine ⟨hOld, hNoSpur, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      · intro h; cases h
+      · intro h; cases h
+      · intro h; cases h
+      · intro _
+        exact ⟨hi2.1, by simp [hi2.2.1], by simp [hi2.2.2.1], rfl, rfl,
+               hi2.2.2.2.2.1, hi2.2.2.2.2.2.1, hi2.2.2.2.2.2.2.1,
+               hi2.2.2.2.2.2.2.2.1, hi2.2.2.2.2.2.2.2.2.1, hi2.2.2.2.2.2.2.2.2.2⟩
+      · intro h; cases h
+      · intro h; cases h
+  | finishYoungSTW hp =>
+      have hi3 := hDone (Or.inl hp)
+      refine ⟨hOld, hNoSpur, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      · intro h; cases h
+      · intro h; cases h
+      · intro h; cases h
+      · intro _; exact hi3
+      · intro h; cases h
+      · intro h; cases h
+
+/-- Main Unbounded Theorem for O(1) `HELIX_REGION_FLAG_YOUNG_FULL_SCAN`:
+    For ALL reachable executions (`oldActive = false` or `true`, direct or
+    `deferred[]` bitmap-materialization retry, in-place tenuring to `OLD`,
+    `csetCount == 0` skip + next Young GC, and mid-cycle `fork()` child
+    recovery + next Young GC):
+    1. Zero spurious `oldDeltaCards` pollution on clean cards.
+    2. Whenever `csetCount > 0` runs (`phase = .initDone / .workersJoined /
+       .cleared / .finished`), `Init-Young` STW performs `0` card-table writes!
+    3. Whenever Young CSet is reclaimed (`csetReclaimed = true`, whether on the
+       primary cycle `.finished` OR after `csetCount == 0` skip / `fork()`
+       child recovery on `.nextYgcDone`), ZERO dangling Young->CSet pointers
+       remain in `rOverflow` or `rTenured`, ALL `YOUNG_FULL_SCAN` flags are
+       cleared, and `cardSnapshot` is completely clean; on the primary cycle
+       `.finished`, any pre-existing `DIRTY` card during `oldActive = true`
+       was strictly preserved into `oldDeltaCards`. -/
+theorem young_full_scan_reachable_safe (oldAct : Bool) {s : YfsState}
+    (hr : YfsReachable oldAct s) :
+    s.oldDeltaOverflowClean = false ∧
+    ((s.phase = .initDone ∨ s.phase = .workersJoined ∨ s.phase = .cleared ∨ s.phase = .finished) →
+      s.stwCardWrites = 0) ∧
+    (s.csetReclaimed = true →
+      s.edgeOverflowCleanCSet = false ∧
+      s.edgeTenuredCleanCSet = false ∧
+      s.flagOverflow = false ∧
+      s.flagTenured = false ∧
+      s.snapOverflowClean = .clean ∧
+      s.snapOverflowDirty = .clean ∧
+      s.snapTenuredClean = .clean ∧
+      (s.phase = .finished → oldAct = true → s.oldDeltaOverflowDirty = true)) := by
+  have hi : YfsInv oldAct s := by
+    induction hr with
+    | init => exact yfsInv_init oldAct
+    | step _ hs ih => exact yfsInv_step ih hs
+  rcases hi with ⟨_, hNoSpur, hIdle, hInit, hJoin, hDone, hRecIdle, hNextDone⟩
+  refine ⟨hNoSpur, ?_, ?_⟩
+  · intro hp
+    rcases hp with hp | hp | hp | hp
+    · exact (hInit hp).1
+    · exact (hJoin hp).1
+    · exact (hDone (Or.inl hp)).1
+    · exact (hDone (Or.inr hp)).1
+  · intro hRec
+    cases hp : s.phase
+    · exfalso; have h := (hIdle hp).2.2.2.2.2.2.2.2; rw [h] at hRec; cases hRec
+    · exfalso; have h := (hInit hp).2.2.2.2.2.1; rw [h] at hRec; cases hRec
+    · exfalso; have h := (hJoin hp).2.2.2.1; rw [h] at hRec; cases hRec
+    · have h := hDone (Or.inl hp)
+      exact ⟨h.2.2.2.2.2.1, h.2.2.2.2.2.2.1, h.2.1, h.2.2.1,
+             h.2.2.2.2.2.2.2.1, h.2.2.2.2.2.2.2.2.1, h.2.2.2.2.2.2.2.2.2.1,
+             fun hFin => by cases hFin⟩
+    · have h := hDone (Or.inr hp)
+      exact ⟨h.2.2.2.2.2.1, h.2.2.2.2.2.2.1, h.2.1, h.2.2.1,
+             h.2.2.2.2.2.2.2.1, h.2.2.2.2.2.2.2.2.1, h.2.2.2.2.2.2.2.2.2.1,
+             fun _ hAct => h.2.2.2.2.2.2.2.2.2.2 hAct⟩
+    · exfalso; have h := (hRecIdle hp).2.2.2.2.2.2.2.1; rw [h] at hRec; cases hRec
+    · have h := hNextDone hp
+      exact ⟨h.2.2.1, h.2.2.2.1, h.1, h.2.1,
+             h.2.2.2.2.1, h.2.2.2.2.2.1, h.2.2.2.2.2.2,
+             fun hFin => by cases hFin⟩
+
+/-- Exact STW card-write elimination theorem tied directly to `YfsReachable`:
+    for every reachable active Young GC (`csetCount > 0`, `phase = .initDone`)
+    and every `k >= 1` overflow/pinned regions of `cardsPerRegion >= 1` cards,
+    `s.stwCardWrites = 0 < k * cardsPerRegion` (vs `364 * 16384 = 5,963,776`
+    bytes in the legacy 12 GiB / 8 MiB STW `memset`). -/
+theorem young_full_scan_zero_stw_card_writes (oldAct : Bool) {s : YfsState}
+    (hr : YfsReachable oldAct s) (hp : s.phase = .initDone)
+    (k cardsPerRegion : Nat) (hk : k ≥ 1) (hc : cardsPerRegion ≥ 1) :
+    s.stwCardWrites = 0 ∧ s.stwCardWrites < k * cardsPerRegion ∧ 364 * 16384 = 5963776 := by
+  have h0 := (young_full_scan_reachable_safe oldAct hr).2.1 (Or.inl hp)
+  exact ⟨h0, by rw [h0]; exact Nat.mul_pos hk hc, rfl⟩
+
+/-- Constructive positive witnesses covering ALL FOUR lifecycle paths:
+    (a) `oldActive = true` with `deferred[]` retry preserving `oldDeltaCards`
+        and clearing all flags/snapshots with `0` STW card writes;
+    (b) `oldActive = false` with in-place tenuring `rTenured -> OLD`, proving
+        `flagTenured = false` after `Finish-Young`;
+    (c) `csetCount == 0` skip with in-place tenuring `rTenured -> OLD` followed
+        by next Young GC (`edgeTenuredCleanCSet = false`, `flagTenured = false`);
+    (d) `fork()` child recovery mid-Young-GC on in-place tenured `rTenured -> OLD`
+        followed by child's next Young GC (`edgeTenuredCleanCSet = false`). -/
+theorem young_full_scan_full_witness :
+    (∃ s : YfsState, YfsReachable true s ∧
+      s.csetReclaimed = true ∧
+      s.edgeOverflowCleanCSet = false ∧
+      s.edgeTenuredCleanCSet = false ∧
+      s.oldDeltaOverflowDirty = true ∧
+      s.oldDeltaOverflowClean = false ∧
+      s.flagOverflow = false ∧ s.flagTenured = false) ∧
+    (∃ s : YfsState, YfsReachable false s ∧
+      s.csetReclaimed = true ∧
+      s.tenuredKind = .tenuredOld ∧
+      s.edgeTenuredCleanCSet = false ∧
+      s.flagTenured = false) ∧
+    (∃ s : YfsState, YfsReachable false s ∧
+      s.phase = .nextYgcDone ∧
+      s.csetReclaimed = true ∧
+      s.tenuredKind = .tenuredOld ∧
+      s.edgeTenuredCleanCSet = false ∧
+      s.flagTenured = false) ∧
+    (∃ s : YfsState, YfsReachable false s ∧
+      s.phase = .nextYgcDone ∧
+      s.csetReclaimed = true ∧
+      s.tenuredKind = .tenuredOld ∧
+      s.cardTableTenured = .dirty ∧
+      s.edgeTenuredCleanCSet = false ∧
+      s.flagTenured = false) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · have r0 : YfsReachable true (yfsInit true) := .init
+    have r1 := YfsReachable.step r0 (YfsStep.initYoungSTW _ false rfl (by intro h; cases h))
+    have r2 := YfsReachable.step r1 (YfsStep.deferOverflowSlice _ rfl rfl rfl)
+    have r3 := YfsReachable.step r2 (YfsStep.scanOverflow _ rfl rfl)
+    have r4 := YfsReachable.step r3 (YfsStep.scanTenured _ rfl rfl)
+    have r5 := YfsReachable.step r4 (YfsStep.joinWorkers _ rfl rfl rfl rfl)
+    have r6 := YfsReachable.step r5 (YfsStep.clearRecordedFlags _ rfl)
+    have r7 := YfsReachable.step r6 (YfsStep.finishYoungSTW _ rfl)
+    exact ⟨_, r7, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · have r0 : YfsReachable false (yfsInit false) := .init
+    have r1 := YfsReachable.step r0 (YfsStep.initYoungSTW _ true rfl (fun _ => rfl))
+    have r2 := YfsReachable.step r1 (YfsStep.scanOverflow _ rfl rfl)
+    have r3 := YfsReachable.step r2 (YfsStep.scanTenured _ rfl rfl)
+    have r4 := YfsReachable.step r3 (YfsStep.joinWorkers _ rfl rfl rfl rfl)
+    have r5 := YfsReachable.step r4 (YfsStep.clearRecordedFlags _ rfl)
+    have r6 := YfsReachable.step r5 (YfsStep.finishYoungSTW _ rfl)
+    exact ⟨_, r6, rfl, rfl, rfl, rfl⟩
+  · have r0 : YfsReachable false (yfsInit false) := .init
+    have r1 := YfsReachable.step r0 (YfsStep.initYoungSkipZeroCSet _ true rfl (fun _ => rfl))
+    have r2 := YfsReachable.step r1 (YfsStep.nextYoungGCAfterRecover _ rfl)
+    exact ⟨_, r2, rfl, rfl, rfl, rfl, rfl⟩
+  · have r0 : YfsReachable false (yfsInit false) := .init
+    have r1 := YfsReachable.step r0 (YfsStep.initYoungSTW _ true rfl (fun _ => rfl))
+    have r2 := YfsReachable.step r1 (YfsStep.forkRecoverChild _ rfl)
+    have r3 := YfsReachable.step r2 (YfsStep.nextYoungGCAfterRecover _ rfl)
+    exact ⟨_, r3, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Constructive negative counterexample #1: if the `deferred[]` retry loop
+    omits checking `flagOverflow` and skips clean `cardSnapshot` entries,
+    `Finish-Young` reclaims CSet while `edgeOverflowCleanCSet = true` (dangling)! -/
+theorem broken_deferred_ignores_full_scan_misses_cset_edge :
+    let s1 : YfsState := { yfsInit true with
+      phase := .initDone, flagOverflow := true, recOverflow := true,
+      snapOverflowClean := .clean, snapOverflowDirty := .dirty }
+    let s2 : YfsState := { s1 with overflowDeferred := true }
+    -- BROKEN deferred retry: checks ONLY `snapOverflowClean.isNonZero`, ignoring `flagOverflow`!
+    let s3 : YfsState := { s2 with
+      overflowDeferred      := false
+      overflowScanned       := true
+      edgeOverflowCleanCSet := if s2.snapOverflowClean.isNonZero then false else s2.edgeOverflowCleanCSet
+      csetReclaimed         := true }
+    s3.csetReclaimed = true ∧ s3.edgeOverflowCleanCSet = true := by
+  decide
+
+/-- Constructive negative counterexample #2: if post-scan cleanup clears
+    `YOUNG_FULL_SCAN` only over `youngRegionBitmap` (ignoring `rTenured` which
+    was tenured in-place to `OLD` and removed from `youngRegionBitmap`), then
+    `flagTenured` leaks as `true` permanently across future Young GCs! -/
+theorem broken_young_bitmap_only_clear_leaks_tenured_flag :
+    let s1 : YfsState := { yfsInit false with
+      phase := .workersJoined, overflowKind := .young, tenuredKind := .tenuredOld,
+      flagOverflow := true, flagTenured := true, recOverflow := true, recTenured := true }
+    -- BROKEN clear: clears ONLY regions whose kind is `.young`!
+    let s2 : YfsState := { s1 with
+      phase        := .finished
+      csetReclaimed := true
+      flagOverflow := if s1.overflowKind == .young then false else s1.flagOverflow
+      flagTenured  := if s1.tenuredKind == .young then false else s1.flagTenured }
+    s2.csetReclaimed = true ∧ s2.tenuredKind = .tenuredOld ∧ s2.flagTenured = true := by
+  decide
+
+/-- Real 2-cycle theorem over `YfsReachable` + constructive negative counterexample
+    for `csetCount == 0` skip AND mid-Young-GC `fork()` child recovery on an
+    in-place tenured `OLD` region:
+    1. For EVERY reachable state that entered `.postRecoverIdle` (either via
+       `initYoungSkipZeroCSet` OR via `forkRecoverChild`) with `tenuredKind = .tenuredOld`,
+       `flagTenured = false`, `cardTableTenured = .dirty`, and the subsequent
+       `nextYoungGCAfterRecover` strictly yields `edgeTenuredCleanCSet = false`;
+    2. If EITHER `initYoungSkipZeroCSet` OR `forkRecoverChild` clears
+       `flagTenured := false` WITHOUT dirtying `cardTableTenured` on `.tenuredOld`,
+       then executing the exact `YfsStep.nextYoungGCAfterRecover` transition
+       reclaims CSet while leaving `edgeTenuredCleanCSet = true` (dangling UAF)! -/
+theorem skip_cset_zero_tenured_old_card_safety :
+    (∀ s : YfsState, YfsReachable false s → s.phase = .postRecoverIdle →
+      s.tenuredKind = .tenuredOld →
+      s.flagTenured = false ∧ s.cardTableTenured = .dirty ∧
+      ∀ s', YfsStep s s' → s'.csetReclaimed = true → s'.edgeTenuredCleanCSet = false) ∧
+    (∃ sBroken sAfter : YfsState,
+      -- Broken skip/fork state: tenured to OLD, cleared flag, left card CLEAN!
+      sBroken = { yfsInit false with
+        phase := .postRecoverIdle, tenuredKind := .tenuredOld,
+        flagTenured := false, cardTableTenured := .clean } ∧
+      YfsStep sBroken sAfter ∧
+      sAfter.csetReclaimed = true ∧
+      sAfter.edgeTenuredCleanCSet = true) := by
+  constructor
+  · intro s hr hp hTen
+    have hi : YfsInv false s := by
+      clear hp hTen
+      induction hr with
+      | init => exact yfsInv_init false
+      | step _ hs ih => exact yfsInv_step ih hs
+    rcases hi with ⟨_, _, _, _, _, _, hRecIdle, _⟩
+    have hR := hRecIdle hp
+    refine ⟨hR.2.1, hR.2.2.2.2.2.2.2.2 hTen, ?_⟩
+    intro s' hStep hRec
+    have hr' : YfsReachable false s' := YfsReachable.step hr hStep
+    exact (young_full_scan_reachable_safe false hr').2.2 hRec |>.2.1
+  · let sBroken : YfsState := { yfsInit false with
+      phase := .postRecoverIdle, tenuredKind := .tenuredOld,
+      flagTenured := false, cardTableTenured := .clean }
+    have hStep := YfsStep.nextYoungGCAfterRecover sBroken rfl
+    exact ⟨sBroken, _, rfl, hStep, rfl, rfl⟩
+
 end HelixDeltaDemotion

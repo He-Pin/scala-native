@@ -226,8 +226,9 @@ int main(void) {
         assert(!trigY);
     } else if (stress && (youngR - pinnedY) >= 2U) {
         assert(trigY);
-    } else if (yCount > 0ULL && symMaxYoungCap >= 8U &&
-               (youngR - pinnedY) >= symMaxYoungCap) {
+    } else if (symMaxYoungCap >= 8U && (youngR - pinnedY) >= symMaxYoungCap) {
+        // Both yCount == 0 (cold-start) and yCount > 0 MUST enforce explicit /
+        // auto `maxYoungCapRegions` when evacuableYoungR >= max(4, cap).
         assert(trigY);
     } else if (yCount == 0ULL && pinnedY == 0U && symSoftMaxCeil > 0U &&
                symSoftMaxCeil < maxRegions &&
@@ -239,6 +240,82 @@ int main(void) {
         // from maxYoungRatio (0.50) to youngTriggerRatio (0.25), so >= 25%
         // young/avail MUST trigger Young GC #1.
         assert(trigY);
+    }
+
+    // 4b. Cold-start near-cap Young CSet budget & proportional PLAB slack
+    //     safety (`youngGcCount == 0 && nearMaxCap` -> `estSurv == 1.0`,
+    //     `plabSlack <= toSpaceBudget / 4`, and `ComputeYoungToSpaceReserve`
+    //     protects 100%-live + 6.25% dual-pool fragmentation + 2*workers).
+    {
+        uint32_t bComm = nondet_uint32();
+        uint32_t bFree = nondet_uint32();
+        uint32_t bGrow = nondet_uint32();
+        uint32_t bWorkers = nondet_uint32();
+        uint8_t bMaxPromo = nondet_uint8();
+#ifdef __CPROVER__
+        __CPROVER_assume(bComm >= 64U && bComm <= 4096U);
+        __CPROVER_assume(bFree >= 16U && bFree <= bComm);
+        __CPROVER_assume(bGrow < (bComm >> 2));
+        __CPROVER_assume(bFree + bGrow < bComm);
+        __CPROVER_assume(bWorkers >= 1U && bWorkers <= 16U);
+        __CPROVER_assume(bMaxPromo >= 2U &&
+                         bMaxPromo <= HELIX_MAX_PROMOTION_AGE);
+#else
+        bComm = 1536U;
+        bFree = 612U;
+        bGrow = 0U;
+        bWorkers = 4U;
+        bMaxPromo = 8U;
+#endif
+        uint32_t bRes =
+            HelixPolicy_MinFreeReserveForCommitted(bComm, bComm + bGrow);
+        HelixYoungBudgetInput bIn;
+        bIn.committed = bComm;
+        bIn.freeNow = bFree;
+        bIn.growableR = bGrow;
+        bIn.reserveR = bRes;
+        bIn.youngSurvivalPermille = 100U;
+        bIn.youngSurvivalPeakPermille = 100U;
+        bIn.youngGcCount = 0ULL;
+        bIn.normalWorkers = bWorkers;
+        bIn.maxPromotionAge = bMaxPromo;
+        HelixYoungBudgetOutput bOut;
+        HelixPolicy_ComputeYoungCSetBudget(&bIn, &bOut);
+        assert(bOut.estSurv == 1.0);
+        uint32_t bTot = bFree + bGrow;
+        assert(bOut.toSpaceBudgetCap <= bTot);
+        uint32_t ageS = bMaxPromo > 2U ? (uint32_t)(bMaxPromo - 2U) : 0U;
+        uint32_t fragS = bOut.toSpaceBudgetCap >> 4;
+        uint32_t rawS = bWorkers * 2U + ageS + 2U + fragS;
+        uint32_t maxS = bOut.toSpaceBudgetCap >> 2;
+        uint32_t expSlack =
+            bOut.toSpaceBudgetCap >= 8U ? (rawS > maxS ? maxS : rawS) : 0U;
+        uint32_t expUsable = bOut.toSpaceBudgetCap - expSlack;
+        uint32_t minC = bTot >= 4U ? 4U : bTot;
+        uint32_t expMaxCSet = expUsable >= minC ? expUsable : minC;
+        assert(bOut.maxYoungCSet == expMaxCSet);
+        if (bGrow == 0U && bOut.toSpaceBudgetCap >= 8U && rawS <= maxS &&
+            bOut.toSpaceBudgetCap > bRes) {
+            HelixYoungToSpaceReserveInput rIn;
+            rIn.committed = bComm;
+            rIn.freeNow = bFree;
+            rIn.growableR = 0U;
+            rIn.reserveR = bRes;
+            rIn.csetCount = bOut.maxYoungCSet;
+            rIn.estSurv = bOut.estSurv;
+            rIn.toSpaceBudgetCap = bOut.toSpaceBudgetCap;
+            rIn.youngSurvivalPermille = 100U;
+            rIn.youngSurvivalPeakPermille = 100U;
+            rIn.youngGcCount = 0ULL;
+            rIn.normalWorkers = bWorkers;
+            rIn.maxPromotionAge = bMaxPromo;
+            uint32_t yRes = HelixPolicy_ComputeYoungToSpaceReserve(&rIn);
+            uint32_t exactDem = bOut.maxYoungCSet + bWorkers * 2U + ageS + 2U +
+                                (bOut.maxYoungCSet >> 4);
+            assert(exactDem <= bOut.toSpaceBudgetCap);
+            assert(exactDem <= bFree);
+            assert(yRes == (exactDem > bRes ? exactDem : 0U));
+        }
     }
 
     // 5. Dynamic tenuring threshold bounds, +1/cycle ramp, and mortality snap.

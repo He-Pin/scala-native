@@ -771,15 +771,59 @@ static void reinitShrunkRegionDescriptor(HelixHeap *heap, uint32_t i) {
 // Lowest-Address First-Fit Flat Free-Region Bitmaps & Lock-Free Hot Magazine
 // =============================================================================
 
-static inline uint32_t freeHotBitmapPopLowestLocked(HelixHeap *heap,
-                                                    uint32_t committed) {
+static inline bool helixIsLongLivedSingleState(HelixRegionState st) {
+    return st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR;
+}
+
+typedef enum {
+    HELIX_QUAD_CLASS_YOUNG_PARTIAL = 0,
+    HELIX_QUAD_CLASS_OLD_PARTIAL = 1,
+    HELIX_QUAD_CLASS_PADDED_FULL = 2
+} HelixQuadPopClass;
+
+static inline uint64_t
+freeBitmapSelectQuadClassWordLocked(const HelixHeap *heap, uint32_t w,
+                                    uint32_t committed, uint64_t tierBits,
+                                    HelixQuadPopClass qClass) {
+    uint64_t validMask = HelixSwar_ValidWordMask64(committed, w);
+    if ((tierBits & validMask) == 0ULL) {
+        return 0ULL;
+    }
+    uint64_t freeComb = heap->freeHotBitmap[w] | heap->freeColdBitmap[w];
+    uint64_t youngBits = (heap->youngRegionBitmap != NULL)
+                             ? atomic_load_explicit(&heap->youngRegionBitmap[w],
+                                                    memory_order_relaxed)
+                             : 0ULL;
+    uint64_t youngPartial = 0ULL;
+    uint64_t oldPartial = 0ULL;
+    uint64_t paddedFull = 0ULL;
+    HelixSwar_PartitionQuadClasses64(tierBits, freeComb, youngBits, validMask,
+                                     &youngPartial, &oldPartial, &paddedFull);
+    if (qClass == HELIX_QUAD_CLASS_YOUNG_PARTIAL) {
+        return youngPartial;
+    }
+    if (qClass == HELIX_QUAD_CLASS_OLD_PARTIAL) {
+        return oldPartial;
+    }
+    return paddedFull;
+}
+
+static inline uint32_t freeHotBitmapPopClassPassLocked(HelixHeap *heap,
+                                                       uint32_t committed,
+                                                       HelixQuadPopClass qCls) {
     uint32_t wordLimit = (committed + 63U) >> 6;
     for (uint32_t w = 0U; w < wordLimit; w++) {
-        uint64_t bits = heap->freeHotBitmap[w];
-        if (bits != 0ULL) {
-            uint32_t id = (w << 6) + (uint32_t)__builtin_ctzll(bits);
+        uint64_t raw = heap->freeHotBitmap[w];
+        if (raw == 0ULL) {
+            continue;
+        }
+        uint64_t cand =
+            freeBitmapSelectQuadClassWordLocked(heap, w, committed, raw, qCls);
+        if (cand != 0ULL) {
+            uint32_t bitIdx = (uint32_t)HelixSwar_Ctz64(cand);
+            uint32_t id = (w << 6) + bitIdx;
             if (LIKELY(id < committed)) {
-                heap->freeHotBitmap[w] = bits & (bits - 1ULL);
+                heap->freeHotBitmap[w] = raw & ~(1ULL << bitIdx);
                 if (heap->decayWheel.nodes != NULL) {
                     HelixDecayWheel_Deschedule(&heap->decayWheel, id);
                 }
@@ -789,6 +833,24 @@ static inline uint32_t freeHotBitmapPopLowestLocked(HelixHeap *heap,
     }
     return UINT32_MAX;
 }
+
+#ifndef SCALANATIVE_GC_HELIX_NO_MMU
+static inline uint32_t freeHotBitmapPopLowestLocked(HelixHeap *heap,
+                                                    uint32_t committed) {
+    uint32_t id = freeHotBitmapPopClassPassLocked(
+        heap, committed, HELIX_QUAD_CLASS_YOUNG_PARTIAL);
+    if (id != UINT32_MAX) {
+        return id;
+    }
+    id = freeHotBitmapPopClassPassLocked(heap, committed,
+                                         HELIX_QUAD_CLASS_OLD_PARTIAL);
+    if (id != UINT32_MAX) {
+        return id;
+    }
+    return freeHotBitmapPopClassPassLocked(heap, committed,
+                                           HELIX_QUAD_CLASS_PADDED_FULL);
+}
+#endif
 
 // Quiesce all in-flight lock-free `hotFreeMag` poppers via the strict C11
 // `seq_cst` Dekker handshake (`draining++` -> wait `activePoppers == 0`),
@@ -820,34 +882,19 @@ void HelixHeap_DrainHotFreeMagLocked(HelixHeap *heap) {
     atomic_fetch_sub_explicit(&mag->draining, 1U, memory_order_release);
 }
 
-static inline uint32_t freeBitmapPopLowestLocked(HelixHeap *heap,
-                                                 uint32_t committed) {
-    // 1. Prefer hot physical pages (DIRTY) at lowest address first.
-    uint32_t hotId = freeHotBitmapPopLowestLocked(heap, committed);
-    if (hotId != UINT32_MAX) {
-        return hotId;
-    }
-    // 1b. If freeHotBitmap is empty while hot DIRTY regions are staged in
-    //     `hotFreeMag` (or a popper is in-flight), drain the magazine so hot
-    //     DIRTY pages are still preferred over cold MUZZY/CLEAN tail pages and
-    //     freeBitmapPopLowest never misses returned magazine tickets.
-    if (atomic_load_explicit(&heap->hotFreeMag.count, memory_order_acquire) >
-            0U ||
-        atomic_load_explicit(&heap->hotFreeMag.activePoppers,
-                             memory_order_acquire) > 0U) {
-        HelixHeap_DrainHotFreeMagLocked(heap);
-        hotId = freeHotBitmapPopLowestLocked(heap, committed);
-        if (hotId != UINT32_MAX) {
-            return hotId;
-        }
-    }
+static inline uint32_t
+freeMuzzyBitmapPopClassPassLocked(HelixHeap *heap, uint32_t committed,
+                                  HelixQuadPopClass qCls) {
     uint32_t wordLimit = (committed + 63U) >> 6;
-    // 2. Rescue MADV_FREE (MUZZY) pages at lowest address before unmapped
-    //    MADV_DONTNEED (CLEAN) pages to avoid unnecessary minor page faults.
-    for (uint32_t w = 0; w < wordLimit; w++) {
-        uint64_t bits = heap->freeMuzzyBitmap[w];
-        if (bits != 0ULL) {
-            uint32_t bitIdx = (uint32_t)__builtin_ctzll(bits);
+    for (uint32_t w = 0U; w < wordLimit; w++) {
+        uint64_t raw = heap->freeMuzzyBitmap[w];
+        if (raw == 0ULL) {
+            continue;
+        }
+        uint64_t cand =
+            freeBitmapSelectQuadClassWordLocked(heap, w, committed, raw, qCls);
+        if (cand != 0ULL) {
+            uint32_t bitIdx = (uint32_t)HelixSwar_Ctz64(cand);
             uint32_t id = (w << 6) + bitIdx;
             if (LIKELY(id < committed)) {
                 uint64_t mask = 1ULL << bitIdx;
@@ -858,19 +905,140 @@ static inline uint32_t freeBitmapPopLowestLocked(HelixHeap *heap,
             }
         }
     }
-    // 3. Fall back to unmapped CLEAN pages at lowest address first.
-    for (uint32_t w = 0; w < wordLimit; w++) {
-        uint64_t bits = heap->freeColdBitmap[w];
-        if (bits != 0ULL) {
-            uint32_t id = (w << 6) + (uint32_t)__builtin_ctzll(bits);
+    return UINT32_MAX;
+}
+
+static inline uint32_t
+freeColdBitmapPopClassPassLocked(HelixHeap *heap, uint32_t committed,
+                                 HelixQuadPopClass qCls) {
+    uint32_t wordLimit = (committed + 63U) >> 6;
+    for (uint32_t w = 0U; w < wordLimit; w++) {
+        uint64_t raw = heap->freeColdBitmap[w];
+        if (raw == 0ULL) {
+            continue;
+        }
+        uint64_t cand =
+            freeBitmapSelectQuadClassWordLocked(heap, w, committed, raw, qCls);
+        if (cand != 0ULL) {
+            uint32_t bitIdx = (uint32_t)HelixSwar_Ctz64(cand);
+            uint32_t id = (w << 6) + bitIdx;
             if (LIKELY(id < committed)) {
-                heap->freeColdBitmap[w] = bits & (bits - 1ULL);
+                heap->freeColdBitmap[w] = raw & ~(1ULL << bitIdx);
                 helixFreeCountAdjustCleanLocked(heap, -1);
                 return id;
             }
         }
     }
     return UINT32_MAX;
+}
+
+static inline bool freeBitmapDrainHotMagIfNonEmptyLocked(HelixHeap *heap,
+                                                         bool *alreadyDrained) {
+    if (*alreadyDrained) {
+        return false;
+    }
+    if (atomic_load_explicit(&heap->hotFreeMag.count, memory_order_acquire) >
+            0U ||
+        atomic_load_explicit(&heap->hotFreeMag.activePoppers,
+                             memory_order_acquire) > 0U) {
+        HelixHeap_DrainHotFreeMagLocked(heap);
+        *alreadyDrained = true;
+        return true;
+    }
+    *alreadyDrained = true;
+    return false;
+}
+
+static inline uint32_t freeBitmapPopForStateLocked(HelixHeap *heap,
+                                                   uint32_t committed,
+                                                   HelixRegionState newState) {
+    const bool longLived = helixIsLongLivedSingleState(newState);
+    const HelixQuadPopClass priCls = longLived ? HELIX_QUAD_CLASS_OLD_PARTIAL
+                                               : HELIX_QUAD_CLASS_YOUNG_PARTIAL;
+    const HelixQuadPopClass secCls = longLived ? HELIX_QUAD_CLASS_YOUNG_PARTIAL
+                                               : HELIX_QUAD_CLASS_OLD_PARTIAL;
+    const bool protectQuads =
+        atomic_load_explicit(&heap->mediumSuperRegionsOpened,
+                             memory_order_relaxed) > 0ULL;
+    bool magDrained = false;
+
+    // 1. Primary generational partial-quad pass on hot DIRTY pages.
+    uint32_t id = freeHotBitmapPopClassPassLocked(heap, committed, priCls);
+    if (id != UINT32_MAX) {
+        return id;
+    }
+    // For long-lived single-region allocations (`OLD` / `RESERVED`), flush any
+    // cached `hotFreeMag` slots before spilling out of `oldPartial` so an idle
+    // magazine slot squatting inside an old-tainted quad is reused instead of
+    // permanently tainting an untainted or full 4-aligned quad.
+    if (longLived && freeBitmapDrainHotMagIfNonEmptyLocked(heap, &magDrained)) {
+        id = freeHotBitmapPopClassPassLocked(heap, committed, priCls);
+        if (id != UINT32_MAX) {
+            return id;
+        }
+    }
+    if (protectQuads) {
+        id = freeMuzzyBitmapPopClassPassLocked(heap, committed, priCls);
+        if (id != UINT32_MAX) {
+            return id;
+        }
+    }
+
+    // 2. Secondary partial-quad pass across hot DIRTY (and zero-fault MUZZY
+    //    when 4x Super-Regions are active) before shattering any full 4-quad.
+    id = freeHotBitmapPopClassPassLocked(heap, committed, secCls);
+    if (id != UINT32_MAX) {
+        return id;
+    }
+    if (freeBitmapDrainHotMagIfNonEmptyLocked(heap, &magDrained)) {
+        id = freeHotBitmapPopClassPassLocked(heap, committed, priCls);
+        if (id != UINT32_MAX) {
+            return id;
+        }
+        id = freeHotBitmapPopClassPassLocked(heap, committed, secCls);
+        if (id != UINT32_MAX) {
+            return id;
+        }
+    }
+    if (protectQuads) {
+        id = freeMuzzyBitmapPopClassPassLocked(heap, committed, secCls);
+        if (id != UINT32_MAX) {
+            return id;
+        }
+    }
+
+    // 3. No hot/muzzy partial quads remain: break the lowest-address full
+    //    4-aligned quad on hot DIRTY pages first, then MUZZY, then CLEAN.
+    id = freeHotBitmapPopClassPassLocked(heap, committed,
+                                         HELIX_QUAD_CLASS_PADDED_FULL);
+    if (id != UINT32_MAX) {
+        return id;
+    }
+
+    id = freeMuzzyBitmapPopClassPassLocked(heap, committed, priCls);
+    if (id != UINT32_MAX) {
+        return id;
+    }
+    id = freeMuzzyBitmapPopClassPassLocked(heap, committed, secCls);
+    if (id != UINT32_MAX) {
+        return id;
+    }
+    id = freeMuzzyBitmapPopClassPassLocked(heap, committed,
+                                           HELIX_QUAD_CLASS_PADDED_FULL);
+    if (id != UINT32_MAX) {
+        return id;
+    }
+
+    id = freeColdBitmapPopClassPassLocked(heap, committed, priCls);
+    if (id != UINT32_MAX) {
+        return id;
+    }
+    id = freeColdBitmapPopClassPassLocked(heap, committed, secCls);
+    if (id != UINT32_MAX) {
+        return id;
+    }
+    return freeColdBitmapPopClassPassLocked(heap, committed,
+                                            HELIX_QUAD_CLASS_PADDED_FULL);
 }
 
 // SIMD + 64-bit aligned run search for power-of-2 spans (2 or 4 regions):
@@ -922,11 +1090,31 @@ static uint32_t freeBitmapFindAlignedRunInMaskLocked(const HelixHeap *heap,
             }
         }
     }
-    for (; w < wordLimit; w++) {
-        uint64_t avail = freeBitmapTierWordLocked(heap, w, tier);
-        if (w == wordLimit - 1U && (committed & 63U) != 0U) {
-            avail &= ((1ULL << (committed & 63U)) - 1ULL);
+    if (span == 2U) {
+        // Prefer 2-aligned pairs inside already-partial 4-aligned quads before
+        // shattering an intact 4-aligned free quad.
+        for (uint32_t pw = 0U; pw < wordLimit; pw++) {
+            uint64_t validMask = HelixSwar_ValidWordMask64(committed, pw);
+            uint64_t avail =
+                freeBitmapTierWordLocked(heap, pw, tier) & validMask;
+            if (avail == 0ULL) {
+                continue;
+            }
+            uint64_t freeComb =
+                (heap->freeHotBitmap[pw] | heap->freeColdBitmap[pw]) &
+                validMask;
+            uint64_t fullMask =
+                HelixSwar_FullQuadsMask64(freeComb | ~validMask);
+            uint64_t partAvail = avail & ~fullMask;
+            uint64_t m = partAvail & (partAvail >> 1) & 0x5555555555555555ULL;
+            if (m != 0ULL) {
+                return (pw << 6) + (uint32_t)HelixSwar_Ctz64(m);
+            }
         }
+    }
+    for (; w < wordLimit; w++) {
+        uint64_t avail = freeBitmapTierWordLocked(heap, w, tier) &
+                         HelixSwar_ValidWordMask64(committed, w);
         if (avail == 0ULL) {
             continue;
         }
@@ -938,7 +1126,7 @@ static uint32_t freeBitmapFindAlignedRunInMaskLocked(const HelixHeap *heap,
             m = avail & (avail >> 1) & 0x5555555555555555ULL;
         }
         if (m != 0ULL) {
-            return (w << 6) + (uint32_t)__builtin_ctzll(m);
+            return (w << 6) + (uint32_t)HelixSwar_Ctz64(m);
         }
     }
     return UINT32_MAX;
@@ -1655,6 +1843,8 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->lastYoungPostRegions, 0U);
     atomic_init(&heap->youngSurvivalPermille, 800ULL);
     atomic_init(&heap->youngSurvivalPeakPermille, 800ULL);
+    atomic_init(&heap->youngSurvRetentionPermille, 750ULL);
+    atomic_init(&heap->youngSurvRetentionPeakPermille, 800ULL);
     atomic_init(&heap->youngAllocRateBps, 0ULL);
     atomic_init(&heap->estimatedYoungGcNs, 1000000ULL);
     atomic_init(&heap->maxRecentYoungGcNs, 1000000ULL);
@@ -2658,9 +2848,33 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                                   HELIX_CSET_NONE, memory_order_relaxed);
         }
         atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
+        // If the parent forked mid-Young-GC after Init-Young STW tenured a
+        // pinned non-leaf Young region in-place to `OLD` and stamped O(1)
+        // `YOUNG_FULL_SCAN` (skipping STW `cardTable` `memset`) BEFORE parallel
+        // card-scan workers swept it, conservatively dirty its populated cards
+        // before clearing `YOUNG_FULL_SCAN` so the forked child's next Young GC
+        // never misses `OLD -> Young` edges from it.
+        if (heap->cardTable != NULL &&
+            HelixRegion_HasFlag(r, HELIX_REGION_FLAG_YOUNG_FULL_SCAN) &&
+            !HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF) &&
+            atomic_load_explicit(&r->state, memory_order_relaxed) ==
+                HELIX_REGION_OLD) {
+            uintptr_t rBase =
+                HelixRegion_Base(heap->heapBase, heap->regionShift, i);
+            size_t usedBytes =
+                HelixRegion_UsedBytes(r, heap->heapBase, heap->regionShift);
+            size_t startCard = HelixHeap_CardIndex(heap, rBase);
+            size_t usedCards =
+                (usedBytes + HELIX_CARD_SIZE - 1U) >> HELIX_CARD_SHIFT;
+            if (usedCards > 0U) {
+                memset(&heap->cardTable[startCard], HELIX_CARD_DIRTY,
+                       usedCards);
+            }
+        }
         HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_LEAF_HIT |
                                      HELIX_REGION_FLAG_HAS_FORWARDED |
-                                     HELIX_REGION_FLAG_RESCUE_SCANNED);
+                                     HELIX_REGION_FLAG_RESCUE_SCANNED |
+                                     HELIX_REGION_FLAG_YOUNG_FULL_SCAN);
         if (atomic_load_explicit(&r->state, memory_order_relaxed) ==
             HELIX_REGION_RECLAIMING) {
             // Preserve HELIX_REGION_FLAG_PRETOUCHED if set so child-side decay
@@ -3084,22 +3298,40 @@ static inline void helixReclaimQueuePushLocked(HelixHeap *heap, uint32_t rId,
     (*qCount)++;
 }
 
-static inline uint32_t helixReclaimQueuePopBatchLocked(HelixHeap *heap,
-                                                       bool clearOldTables,
-                                                       uint32_t *outIds,
-                                                       uint32_t maxBatch) {
+static inline bool helixIsIntactQueuedQuadLocked(const HelixHeap *heap,
+                                                 uint32_t rId) {
+    uint32_t qBase = rId & ~3U;
+    if (qBase + 3U >= heap->maxRegions) {
+        return false;
+    }
+    return heap->reclaimNext[qBase + 0U] != HELIX_RECLAIM_NOT_QUEUED &&
+           heap->reclaimNext[qBase + 1U] != HELIX_RECLAIM_NOT_QUEUED &&
+           heap->reclaimNext[qBase + 2U] != HELIX_RECLAIM_NOT_QUEUED &&
+           heap->reclaimNext[qBase + 3U] != HELIX_RECLAIM_NOT_QUEUED;
+}
+
+static inline uint32_t
+helixReclaimQueuePopBatchLocked(HelixHeap *heap, bool clearOldTables,
+                                uint32_t *outIds, uint32_t maxBatch,
+                                uint32_t bufCap, bool alignSuperQuads) {
     uint32_t *head =
         clearOldTables ? &heap->reclaimOldHead : &heap->reclaimYoungHead;
     uint32_t *qCount = clearOldTables ? &heap->reclaimOldQueuedCount
                                       : &heap->reclaimYoungQueuedCount;
     uint32_t got = 0U;
-    while (got < maxBatch && *head != HELIX_RECLAIM_LIST_END) {
+    while (*head != HELIX_RECLAIM_LIST_END && got < bufCap) {
         uint32_t rId = *head;
         if (UNLIKELY(rId >= heap->maxRegions || *qCount == 0U)) {
             GC_LOG_ERROR("Helix GC: corrupt reclaim queue head=%u max=%u "
                          "qCount=%u",
                          rId, heap->maxRegions, *qCount);
             abort();
+        }
+        if (got >= maxBatch) {
+            if (!alignSuperQuads || got == 0U ||
+                (rId >> 2) != (outIds[got - 1U] >> 2)) {
+                break;
+            }
         }
         *head = heap->reclaimNext[rId];
         heap->reclaimNext[rId] = HELIX_RECLAIM_NOT_QUEUED;
@@ -3114,31 +3346,91 @@ static inline uint32_t helixReclaimQueuePopAnyOneLocked(HelixHeap *heap,
     // Prefer Young reclaim queue (`clearOld = false`, ~1-2 us memset) over Old
     // reclaim queue (`clearOld = true`), enforcing strict regionSize caps so a
     // Managed mutator's unlocked metadata clear stays <= ~2 us (bounded TTSP).
-    uint32_t *head = NULL;
-    uint32_t *qCount = NULL;
+    const bool protectQuads =
+        atomic_load_explicit(&heap->mediumSuperRegionsOpened,
+                             memory_order_relaxed) > 0ULL;
     if (heap->reclaimYoungHead != HELIX_RECLAIM_LIST_END &&
         heap->regionSize <= HELIX_RECLAIM_STEAL_MAX_YOUNG_REGION_SIZE) {
-        head = &heap->reclaimYoungHead;
-        qCount = &heap->reclaimYoungQueuedCount;
+        uint32_t *link = &heap->reclaimYoungHead;
+        if (protectQuads) {
+            uint32_t *scan = &heap->reclaimYoungHead;
+            for (uint32_t steps = 0U;
+                 steps < 16U && *scan != HELIX_RECLAIM_LIST_END; steps++) {
+                uint32_t cand = *scan;
+                if (UNLIKELY(cand >= heap->maxRegions ||
+                             heap->reclaimYoungQueuedCount == 0U)) {
+                    GC_LOG_ERROR("Helix GC: corrupt reclaim queue head=%u "
+                                 "max=%u qCount=%u",
+                                 cand, heap->maxRegions,
+                                 heap->reclaimYoungQueuedCount);
+                    abort();
+                }
+                if (!helixIsIntactQueuedQuadLocked(heap, cand)) {
+                    link = scan;
+                    break;
+                }
+                scan = &heap->reclaimNext[cand];
+            }
+        }
+        uint32_t rId = *link;
+        if (UNLIKELY(rId >= heap->maxRegions ||
+                     heap->reclaimYoungQueuedCount == 0U)) {
+            GC_LOG_ERROR(
+                "Helix GC: corrupt reclaim queue head=%u max=%u qCount=%u", rId,
+                heap->maxRegions, heap->reclaimYoungQueuedCount);
+            abort();
+        }
+        *link = heap->reclaimNext[rId];
+        heap->reclaimNext[rId] = HELIX_RECLAIM_NOT_QUEUED;
+        heap->reclaimYoungQueuedCount--;
         *outClearOld = false;
-    } else if (heap->reclaimOldHead != HELIX_RECLAIM_LIST_END &&
-               heap->regionSize <= HELIX_RECLAIM_STEAL_MAX_OLD_REGION_SIZE) {
-        head = &heap->reclaimOldHead;
-        qCount = &heap->reclaimOldQueuedCount;
+        return rId;
+    }
+    if (heap->reclaimOldHead != HELIX_RECLAIM_LIST_END &&
+        heap->regionSize <= HELIX_RECLAIM_STEAL_MAX_OLD_REGION_SIZE) {
+        uint32_t *link = &heap->reclaimOldHead;
+        if (protectQuads) {
+            // Never shatter an intact 4-aligned evacuated Super-Region quad in
+            // `reclaimOldHead` via a 1-region mutator steal on 256 KiB heaps:
+            // unlink a non-quad singleton if present, else let `DrainQueued`
+            // release the complete 4-region quad atomically.
+            bool foundSingleton = false;
+            for (uint32_t steps = 0U;
+                 steps < 64U && *link != HELIX_RECLAIM_LIST_END; steps++) {
+                uint32_t cand = *link;
+                if (UNLIKELY(cand >= heap->maxRegions ||
+                             heap->reclaimOldQueuedCount == 0U)) {
+                    GC_LOG_ERROR("Helix GC: corrupt reclaim queue head=%u "
+                                 "max=%u qCount=%u",
+                                 cand, heap->maxRegions,
+                                 heap->reclaimOldQueuedCount);
+                    abort();
+                }
+                if (!helixIsIntactQueuedQuadLocked(heap, cand)) {
+                    foundSingleton = true;
+                    break;
+                }
+                link = &heap->reclaimNext[cand];
+            }
+            if (!foundSingleton) {
+                return HELIX_RECLAIM_POP_NONE;
+            }
+        }
+        uint32_t rId = *link;
+        if (UNLIKELY(rId >= heap->maxRegions ||
+                     heap->reclaimOldQueuedCount == 0U)) {
+            GC_LOG_ERROR(
+                "Helix GC: corrupt reclaim queue head=%u max=%u qCount=%u", rId,
+                heap->maxRegions, heap->reclaimOldQueuedCount);
+            abort();
+        }
+        *link = heap->reclaimNext[rId];
+        heap->reclaimNext[rId] = HELIX_RECLAIM_NOT_QUEUED;
+        heap->reclaimOldQueuedCount--;
         *outClearOld = true;
-    } else {
-        return HELIX_RECLAIM_POP_NONE;
+        return rId;
     }
-    uint32_t rId = *head;
-    if (UNLIKELY(rId >= heap->maxRegions || *qCount == 0U)) {
-        GC_LOG_ERROR("Helix GC: corrupt reclaim queue head=%u max=%u qCount=%u",
-                     rId, heap->maxRegions, *qCount);
-        abort();
-    }
-    *head = heap->reclaimNext[rId];
-    heap->reclaimNext[rId] = HELIX_RECLAIM_NOT_QUEUED;
-    (*qCount)--;
-    return rId;
+    return HELIX_RECLAIM_POP_NONE;
 }
 
 #ifndef SCALANATIVE_GC_HELIX_NO_MMU
@@ -3234,7 +3526,9 @@ helixTryAllocRegionFromHotMag(HelixHeap *heap, HelixActiveRegionPool *pool,
 #else
     if (newState != HELIX_REGION_YOUNG &&
         newState != HELIX_REGION_YOUNG_SURVIVOR &&
-        newState != HELIX_REGION_OLD) {
+        (newState != HELIX_REGION_OLD ||
+         atomic_load_explicit(&heap->mediumSuperRegionsOpened,
+                              memory_order_relaxed) > 0ULL)) {
         return NULL;
     }
     if (reserveMode != HELIX_RESERVE_NONE && reserveMode != HELIX_RESERVE_GC) {
@@ -3693,7 +3987,7 @@ retry_alloc_region:
 
     uint32_t curCommitted =
         atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
-    id = freeBitmapPopLowestLocked(heap, curCommitted);
+    id = freeBitmapPopForStateLocked(heap, curCommitted, newState);
     if (UNLIKELY(id == UINT32_MAX)) {
         if (!retriedHotMagRace) {
             retriedHotMagRace = true;
@@ -5137,7 +5431,10 @@ static size_t helixReclaimMetaBytesPerRegion(HelixHeap *heap,
 void HelixHeap_DrainQueuedReclaim(HelixHeap *heap, bool clearOldTables) {
     size_t metaBytesPerR = helixReclaimMetaBytesPerRegion(heap, clearOldTables);
     for (;;) {
-        uint32_t batchIds[HELIX_RECLAIM_PARALLEL_BATCH];
+        enum {
+            HELIX_RECLAIM_BATCH_BUF_CAP = HELIX_RECLAIM_PARALLEL_BATCH + 3U
+        };
+        uint32_t batchIds[HELIX_RECLAIM_BATCH_BUF_CAP];
         uint32_t got = 0U;
         bool tryParallel = false;
 
@@ -5158,8 +5455,13 @@ void HelixHeap_DrainQueuedReclaim(HelixHeap *heap, bool clearOldTables) {
             want = HELIX_RECLAIM_PARALLEL_BATCH;
             tryParallel = true;
         }
-        got = helixReclaimQueuePopBatchLocked(heap, clearOldTables, batchIds,
-                                              want);
+        bool alignSuperQuads =
+            clearOldTables &&
+            (atomic_load_explicit(&heap->mediumSuperRegionsOpened,
+                                  memory_order_relaxed) > 0ULL);
+        got = helixReclaimQueuePopBatchLocked(
+            heap, clearOldTables, batchIds, want,
+            (uint32_t)HELIX_RECLAIM_BATCH_BUF_CAP, alignSuperQuads);
         if (got > 0U) {
             atomic_fetch_add_explicit(&heap->reclaimDrainsInFlight, 1U,
                                       memory_order_acq_rel);

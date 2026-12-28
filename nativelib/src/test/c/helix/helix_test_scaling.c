@@ -2268,8 +2268,9 @@ static NOINLINE void test44_allocRaceOwner(_Atomic(uintptr_t) *raceOwnerRoot,
 
 #define TEST44_ADDR_MASK ((uintptr_t)0x5A5A5A5A5A5A5A5AULL)
 
-static NOINLINE uintptr_t test44_setupCaptureRaceYoungTarget(
-    MockCapturedStack *raceStack, uint32_t *outReg) {
+NOINLINE static uintptr_t
+test44_setupCaptureRaceYoungTarget(MockCapturedStack *raceStack,
+                                   uint32_t *outReg) {
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
     HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
     TestNode *yRace = allocNode(445100ULL);

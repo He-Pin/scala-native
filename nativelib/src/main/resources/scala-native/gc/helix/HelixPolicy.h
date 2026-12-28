@@ -249,11 +249,55 @@ bool HelixPolicy_HasUsableRecycledGapHeadroom(size_t recycledGapBytes,
 
 bool HelixPolicy_ShouldTriggerYoungGC(const HelixYoungTriggerInput *in);
 
+typedef struct HelixYoungWeightedBudget {
+    uint32_t edenWeightPm;
+    uint32_t survivorAge1WeightPm;
+    uint32_t survivorAgedWeightPm;
+    uint32_t resEdenWeightPm;
+    uint32_t resSurvAge1WeightPm;
+    uint32_t resSurvAgedWeightPm;
+    uint32_t plabSlack;
+    uint32_t plabSlackRaw;
+    uint32_t usableToSpaceRegions;
+    uint32_t minCSet;
+    uint64_t usableToSpaceMilliR;
+    uint8_t applyWeightedCap;
+} HelixYoungWeightedBudget;
+
 void HelixPolicy_ComputeYoungCSetBudget(const HelixYoungBudgetInput *in,
                                         HelixYoungBudgetOutput *out);
 
+void HelixPolicy_ComputeYoungWeightedBudget(
+    const HelixYoungBudgetInput *in, const HelixYoungBudgetOutput *baseOut,
+    uint32_t survRetentionPermille, uint32_t survRetentionPeakPermille,
+    HelixYoungWeightedBudget *out);
+
+uint32_t HelixPolicy_RegionWeightedMilliR(size_t usedBytes, size_t regionSize,
+                                          uint32_t weightPm);
+
+void HelixPolicy_SplitYoungWeightedBudget(uint64_t usableToSpaceMilliR,
+                                          uint64_t totalEdenDemandMilliR,
+                                          uint64_t totalSurvDemandMilliR,
+                                          uint64_t *outEdenBudgetMilliR,
+                                          uint64_t *outSurvBudgetMilliR);
+
 uint32_t
 HelixPolicy_ComputeYoungToSpaceReserve(const HelixYoungToSpaceReserveInput *in);
+
+uint32_t HelixPolicy_ComputeYoungToSpaceReserveWeighted(
+    const HelixYoungToSpaceReserveInput *in, uint64_t csetResWeightedMilliR);
+
+void HelixPolicy_UpdateYoungSurvivalMetrics(
+    uint64_t prevYoungCount, uint64_t prevEwma, uint64_t prevPeak,
+    uint32_t csetCount, size_t regionSize, uint64_t copiedBytes,
+    uint32_t emergencyPinnedYoung, uint64_t emergencyPinnedUsedBytes,
+    uint32_t *outInstPermille, uint64_t *outNextEwma, uint64_t *outNextPeak);
+
+void HelixPolicy_UpdateSurvivorRetentionMetrics(
+    uint64_t prevEwma, uint64_t prevPeak, size_t regionSize,
+    uint64_t csetSurvInputBytes, uint64_t cohortSurvOutputBytes,
+    uint32_t emergencyPinnedYoung, uint64_t *outNextEwma,
+    uint64_t *outNextPeak);
 
 uint32_t HelixPolicy_ComputeOldTriggerRegions(const HelixOldTriggerInput *in);
 

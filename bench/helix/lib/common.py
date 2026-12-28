@@ -311,6 +311,61 @@ def probe_host_cpu_budget(
     }
 
 
+def _parse_ps_cpu_lines(
+    raw_text: str,
+    self_pid: Optional[int] = None,
+    min_cpu_pct: float = 5.0,
+    limit: int = 3,
+) -> List[Dict[str, Any]]:
+    """Parse `ps -eo pid=,pcpu=,comm=` output into top CPU consumers."""
+    rows: List[Tuple[float, int, str]] = []
+    for raw_ln in raw_text.splitlines():
+        s = raw_ln.strip()
+        if not s:
+            continue
+        parts = s.split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        if self_pid is not None and pid == self_pid:
+            continue
+        try:
+            pcpu = float(parts[1].replace(",", "."))
+        except ValueError:
+            continue
+        if not math.isfinite(pcpu) or pcpu < min_cpu_pct:
+            continue
+        raw_comm = parts[2].strip()
+        comm = raw_comm if raw_comm.startswith("[") else Path(raw_comm).name
+        if comm in ("ps", ""):
+            continue
+        rows.append((pcpu, pid, comm))
+    rows.sort(key=lambda item: (-item[0], item[1]))
+    return [
+        {"pid": pid, "cpu_pct": round(pcpu, 1), "comm": comm}
+        for pcpu, pid, comm in rows[: max(0, limit)]
+    ]
+
+
+def _probe_top_cpu_processes(
+    min_cpu_pct: float = 5.0, limit: int = 3
+) -> List[Dict[str, Any]]:
+    """Best-effort portable POSIX snapshot of top CPU-consuming processes."""
+    if sys.platform == "win32":
+        return []
+    try:
+        out = subprocess.check_output(
+            ["ps", "-eo", "pid=,pcpu=,comm="],
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        ).decode("utf-8", "replace")
+    except Exception:
+        return []
+    return _parse_ps_cpu_lines(
+        out, self_pid=os.getpid(), min_cpu_pct=min_cpu_pct, limit=limit
+    )
+
+
 def check_quiet_host(
     max_load_ratio: float = 0.35,
     cpu_budget: Optional[Dict[str, Any]] = None,
@@ -320,30 +375,143 @@ def check_quiet_host(
     budget = probe_host_cpu_budget() if cpu_budget is None else dict(cpu_budget)
     eff_cpus = max(1, int(budget.get("effective_cpus", 1)))
     load1 = 0.0
+    is_mocked = False
     if loadavg_1m_override is not None:
         load1 = float(loadavg_1m_override)
+        is_mocked = True
     elif os.environ.get("HELIX_BENCH_FAKE_LOAD1", "").strip():
         load1 = float(os.environ["HELIX_BENCH_FAKE_LOAD1"].strip())
+        is_mocked = True
     elif hasattr(os, "getloadavg"):
         try:
             load1 = float(os.getloadavg()[0])
         except OSError:
             load1 = 0.0
     ratio = load1 / float(eff_cpus)
-    details = {
+    details: Dict[str, Any] = {
         "loadavg_1m": round(load1, 3),
         "effective_cpus": eff_cpus,
         "load_ratio": round(ratio, 3),
         "max_load_ratio": round(max_load_ratio, 3),
         "burst_unbounded": bool(budget.get("burst_unbounded", False)),
+        "top_cpu_procs": [],
     }
     if max_load_ratio <= 0.0 or ratio > max_load_ratio:
+        top_procs = [] if is_mocked else _probe_top_cpu_processes()
+        details["top_cpu_procs"] = top_procs
         reason = (
             f"host 1m loadavg={load1:.2f} across effective_cpus={eff_cpus} "
             f"(ratio={ratio:.2f} > max_load_ratio={max_load_ratio:.2f})"
         )
+        if top_procs:
+            culprits = ", ".join(
+                f"pid={p['pid']} ({p['comm']} {p['cpu_pct']:.1f}%)"
+                for p in top_procs
+            )
+            reason = f"{reason}; top CPU: {culprits}"
         return False, reason, details
     return True, "ok", details
+
+
+def ensure_fd_limit(min_fds: int = 4096) -> Tuple[int, int, int]:
+    """Raise POSIX soft RLIMIT_NOFILE to at least `min_fds` (bounded by hard limit).
+
+    Prevents macOS's default 256-FD soft cap from causing EMFILE failures during
+    high-concurrency (`c >= 128`) keep-alive benchmarks. Returns `(old_soft, new_soft, hard)`
+    or `(0, 0, 0)` on platforms without `resource.RLIMIT_NOFILE`.
+    """
+    if min_fds <= 0 or sys.platform == "win32":
+        return (0, 0, 0)
+    try:
+        import resource
+    except ImportError:
+        return (0, 0, 0)
+    if not hasattr(resource, "RLIMIT_NOFILE"):
+        return (0, 0, 0)
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (OSError, ValueError):
+        return (0, 0, 0)
+    rlim_inf = getattr(resource, "RLIM_INFINITY", -1)
+    if soft == rlim_inf or soft < 0 or soft >= min_fds:
+        return (int(soft), int(soft), int(hard))
+    ceiling = min_fds if (hard == rlim_inf or hard < 0) else min(min_fds, int(hard))
+    candidates: List[int] = []
+    for step in (ceiling, 10240, 4096, 2048, 1024, 512):
+        if soft < step <= ceiling and step not in candidates:
+            candidates.append(step)
+    for target in candidates:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+            new_soft, new_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            return (int(soft), int(new_soft), int(new_hard))
+        except (OSError, ValueError):
+            continue
+    return (int(soft), int(soft), int(hard))
+
+
+def newest_helix_source_mtime(repo_root: Path) -> Tuple[float, str]:
+    """Return `(mtime, relative_path)` of the newest Helix GC runtime/codegen source file."""
+    newest_t = 0.0
+    newest_p = ""
+    globs = [
+        repo_root / "nativelib" / "src" / "main" / "resources" / "scala-native" / "gc" / "helix",
+        repo_root / "tools" / "src" / "main" / "scala" / "scala" / "scalanative" / "codegen",
+    ]
+    extra_files = [
+        repo_root / "tools" / "src" / "main" / "scala" / "scala" / "scalanative" / "build" / "GarbageCollectorConfig.scala",
+        repo_root / "sbt-scala-native" / "src" / "main" / "scala" / "scala" / "scalanative" / "sbtplugin" / "NativeConfigJsonFormats.scala",
+        repo_root / "tools" / "src" / "main" / "scala" / "scala" / "scalanative" / "codegen" / "Lower.scala",
+    ]
+    for base in globs:
+        if not base.exists():
+            continue
+        for p in base.rglob("*"):
+            if not p.is_file():
+                continue
+            if base.name == "codegen" and "Helix" not in p.name:
+                continue
+            if p.suffix not in (".c", ".h", ".scala"):
+                continue
+            try:
+                mt = p.stat().st_mtime
+            except OSError:
+                continue
+            if mt > newest_t:
+                newest_t = mt
+                newest_p = str(p.relative_to(repo_root))
+    for p in extra_files:
+        if p.is_file():
+            try:
+                mt = p.stat().st_mtime
+            except OSError:
+                continue
+            if mt > newest_t:
+                newest_t = mt
+                newest_p = str(p.relative_to(repo_root))
+    return newest_t, newest_p
+
+
+def find_stale_helix_binaries(
+    repo_root: Path,
+    named_bins: Sequence[Tuple[str, Optional[Path]]],
+) -> Tuple[str, List[str]]:
+    """Compare executable mtimes against `newest_helix_source_mtime(repo_root)`."""
+    src_mtime, src_name = newest_helix_source_mtime(repo_root)
+    if src_mtime <= 0.0:
+        return "", []
+    stale: List[str] = []
+    for label, bpath in named_bins:
+        if bpath is None or not bpath.is_file():
+            continue
+        try:
+            bmt = bpath.stat().st_mtime
+        except OSError:
+            continue
+        if bmt + 2.0 < src_mtime:
+            age_min = (src_mtime - bmt) / 60.0
+            stale.append(f"{label} ({bpath.name}, older than {src_name} by {age_min:.1f} min)")
+    return src_name, stale
 
 
 def build_abba_schedule(label_a: str, label_b: str, pairs: int) -> List[Tuple[int, str]]:
@@ -968,3 +1136,238 @@ def parse_gc_stats_csv(path: Path, gc: str) -> Dict[str, Any]:
             for t, w, tt in top_c
         ]
     return out
+
+
+_PARALLEL_SKEW_RE = re.compile(
+    r"Helix GC:\s+(\S+)\s+parallel skew detected\s*\(([^)]*)\)"
+)
+_CARD_SCAN_SKEW_RE = re.compile(
+    r"Helix GC:\s+Young card-scan work skew detected\s*\(([^)]*)\)"
+)
+_SKEW_IF_RE = re.compile(r"\b(?:workIF|bytesIF|IF)=([0-9]+(?:\.[0-9]+)?)")
+_SKEW_CARDS_RE = re.compile(r"\bmaxWorkerCards=(\d+)")
+
+
+def parse_helix_skew_warnings(stderr_txt: str) -> Dict[str, Any]:
+    """Parse both parallel-task and Young card-scan work skew warnings emitted by HelixWorkers.c."""
+    parallel_cnt = 0
+    card_scan_cnt = 0
+    max_if = 0.0
+    max_worker_cards = 0
+    samples: List[str] = []
+
+    for raw_ln in stderr_txt.splitlines():
+        par_matches = list(_PARALLEL_SKEW_RE.finditer(raw_ln))
+        card_matches = list(_CARD_SCAN_SKEW_RE.finditer(raw_ln))
+        if not par_matches and not card_matches:
+            continue
+        parallel_cnt += len(par_matches)
+        card_scan_cnt += len(card_matches)
+        for m_par in par_matches:
+            for fm in _SKEW_IF_RE.finditer(m_par.group(2)):
+                try:
+                    val = float(fm.group(1))
+                    if math.isfinite(val) and val > max_if:
+                        max_if = val
+                except ValueError:
+                    pass
+        for m_card in card_matches:
+            body = m_card.group(1)
+            for fm in _SKEW_IF_RE.finditer(body):
+                try:
+                    val = float(fm.group(1))
+                    if math.isfinite(val) and val > max_if:
+                        max_if = val
+                except ValueError:
+                    pass
+            cm = _SKEW_CARDS_RE.search(body)
+            if cm:
+                try:
+                    max_worker_cards = max(max_worker_cards, int(cm.group(1)))
+                except ValueError:
+                    pass
+        if len(samples) < 10:
+            samples.append(raw_ln.strip())
+
+    return {
+        "total": parallel_cnt + card_scan_cnt,
+        "parallel_count": parallel_cnt,
+        "card_scan_count": card_scan_cnt,
+        "max_if": round(max_if, 3),
+        "max_worker_cards": max_worker_cards,
+        "samples": samples,
+    }
+
+
+_FOOTPRINT_BYTE_FIELD_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]*)=(\d+)\s+B\b")
+
+
+def parse_helix_memory_summary(stderr_txt: str) -> Optional[Dict[str, Any]]:
+    """Parse the last `[Helix Memory Footprint]` block emitted by HelixFootprint.c."""
+    lines = stderr_txt.splitlines()
+    last_hdr = -1
+    for i, ln in enumerate(lines):
+        if "[Helix Memory Footprint]" in ln:
+            last_hdr = i
+    if last_hdr < 0:
+        return None
+
+    parsed: Dict[str, Any] = {}
+    for ln in lines[last_hdr + 1 : last_hdr + 12]:
+        s = ln.strip()
+        if not s or ":" not in s:
+            if parsed:
+                break
+            continue
+        sec, body = s.split(":", 1)
+        sec_k = sec.strip()
+        if sec_k == "Heap":
+            kv = {k: int(v) for k, v in _FOOTPRINT_BYTE_FIELD_RE.findall(body)}
+            for src_k, dst_k in (
+                ("reserved", "heap_reserved_bytes"),
+                ("committed", "heap_committed_bytes"),
+                ("used", "heap_used_bytes"),
+            ):
+                if src_k in kv:
+                    parsed[dst_k] = kv[src_k]
+        elif sec_k == "Heap Free":
+            kv = {k: int(v) for k, v in _FOOTPRINT_BYTE_FIELD_RE.findall(body)}
+            for src_k, dst_k in (
+                ("dirty", "heap_free_dirty_bytes"),
+                ("muzzy", "heap_free_muzzy_bytes"),
+                ("clean", "heap_free_clean_bytes"),
+            ):
+                if src_k in kv:
+                    parsed[dst_k] = kv[src_k]
+        elif sec_k == "Metadata":
+            kv = {k: int(v) for k, v in _FOOTPRINT_BYTE_FIELD_RE.findall(body)}
+            for src_k, dst_k in (
+                ("total", "meta_total_bytes"),
+                ("regions", "meta_regions_bytes"),
+                ("cards", "meta_cards_bytes"),
+                ("bitmaps", "meta_bitmaps_bytes"),
+                ("rsets", "meta_rsets_bytes"),
+                ("other", "meta_other_bytes"),
+            ):
+                if src_k in kv:
+                    parsed[dst_k] = kv[src_k]
+        elif sec_k == "GC Buffers":
+            # Line carries two `peak=` fields: `runtime=... (peak=...) diagnostics=... (peak=...)`.
+            m_rt = re.search(
+                r"\bruntime=(\d+)\s+B(?:\s*\([^)]*\))?\s*\(peak=(\d+)\s+B",
+                body,
+            )
+            if m_rt:
+                parsed["runtime_buffers_bytes"] = int(m_rt.group(1))
+                parsed["runtime_buffers_peak_bytes"] = int(m_rt.group(2))
+            m_dg = re.search(
+                r"\bdiagnostics=(\d+)\s+B(?:\s*\([^)]*\))?\s*\(peak=(\d+)\s+B",
+                body,
+            )
+            if m_dg:
+                parsed["diagnostics_buffers_bytes"] = int(m_dg.group(1))
+                parsed["diagnostics_buffers_peak_bytes"] = int(m_dg.group(2))
+        elif sec_k == "Zones/Libc":
+            kv = {k: int(v) for k, v in _FOOTPRINT_BYTE_FIELD_RE.findall(body)}
+            for src_k, dst_k in (
+                ("claimed", "zone_claimed_bytes"),
+                ("reserved", "zone_reserved_bytes"),
+                ("libcUsed", "libc_used_bytes"),
+                ("libcCommitted", "libc_committed_bytes"),
+            ):
+                if src_k in kv:
+                    parsed[dst_k] = kv[src_k]
+            m_z = re.search(r"\bzones=(\d+)\b", body)
+            if m_z:
+                parsed["zone_count"] = int(m_z.group(1))
+        elif sec_k == "Process OS":
+            kv = {k: int(v) for k, v in _FOOTPRINT_BYTE_FIELD_RE.findall(body)}
+            for src_k, dst_k in (
+                ("rss", "process_rss_bytes"),
+                ("peakRss", "process_peak_rss_bytes"),
+                ("threadStacks", "thread_stacks_bytes"),
+                ("otherNative", "other_native_bytes"),
+            ):
+                if src_k in kv:
+                    parsed[dst_k] = kv[src_k]
+        else:
+            if parsed:
+                break
+    return parsed if parsed else None
+
+
+def _parse_wrk_latency_ms(tok: str) -> float:
+    s = tok.strip()
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)?)(us|ms|s|m|h)$", s, re.IGNORECASE)
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    if unit == "us":
+        return val / 1000.0
+    if unit == "ms":
+        return val
+    if unit == "s":
+        return val * 1000.0
+    if unit == "m":
+        return val * 60_000.0
+    return val * 3_600_000.0
+
+
+def parse_wrk_output(raw_txt: str) -> Dict[str, Any]:
+    """Parse `wrk --latency` stdout into `{rps, requests, p99_ms, avg_ms, max_ms, errors}`."""
+    rps = 0.0
+    requests = 0
+    p99_ms = 0.0
+    avg_ms = 0.0
+    max_ms = 0.0
+    errors = 0
+
+    m_rps = re.search(
+        r"Requests/sec:\s*([0-9]+(?:\.[0-9]+)?)([kKmM]?)", raw_txt
+    )
+    if m_rps:
+        val = float(m_rps.group(1))
+        suf = m_rps.group(2).lower()
+        if suf == "k":
+            val *= 1_000.0
+        elif suf == "m":
+            val *= 1_000_000.0
+        rps = val
+
+    m_req = re.search(r"(\d+)\s+requests\s+in\s+", raw_txt)
+    if m_req:
+        requests = int(m_req.group(1))
+
+    m_lat = re.search(
+        r"^\s*Latency\s+(\S+)\s+\S+\s+(\S+)\s+", raw_txt, re.MULTILINE
+    )
+    if m_lat:
+        avg_ms = _parse_wrk_latency_ms(m_lat.group(1))
+        max_ms = _parse_wrk_latency_ms(m_lat.group(2))
+
+    m_p99 = re.search(r"^\s*99(?:\.0+)?%\s+(\S+)\s*$", raw_txt, re.MULTILINE)
+    if m_p99:
+        p99_ms = _parse_wrk_latency_ms(m_p99.group(1))
+
+    m_sock = re.search(
+        r"Socket errors:\s*connect\s+(\d+),\s*read\s+(\d+),\s*write\s+(\d+),\s*timeout\s+(\d+)",
+        raw_txt,
+    )
+    if m_sock:
+        errors += sum(int(m_sock.group(i)) for i in range(1, 5))
+
+    m_non2 = re.search(r"Non-2xx or 3xx responses:\s*(\d+)", raw_txt)
+    if m_non2:
+        errors += int(m_non2.group(1))
+
+    return {
+        "parsed": bool(m_rps),
+        "rps": int(round(rps)),
+        "rps_exact": round(rps, 2),
+        "requests": requests,
+        "avg_ms": round(avg_ms, 3),
+        "p99_ms": round(p99_ms, 3),
+        "max_ms": round(max_ms, 3),
+        "errors": errors,
+    }

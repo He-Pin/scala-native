@@ -3350,6 +3350,13 @@ final_mark_in_stw:;
                     HelixCollector_ComputeFinishGroupEarlyReclaim(
                         deferredGroupReclaim, freeNow, reserve, emergNeed,
                         stalled, heap->regionSize);
+                if (earlyGroupReclaim > 0U &&
+                    atomic_load_explicit(&heap->mediumSuperRegionsOpened,
+                                         memory_order_relaxed) > 0ULL) {
+                    earlyGroupReclaim = HelixSwar_AlignReclaimPrefixToQuad(
+                        heap->oldReclaimIds, deferredGroupReclaim,
+                        earlyGroupReclaim);
+                }
                 if (earlyGroupReclaim > 0U) {
                     HelixHeap_FinishDeferredReclaim(heap, heap->oldReclaimIds,
                                                     earlyGroupReclaim, true);

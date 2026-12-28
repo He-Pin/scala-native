@@ -1355,7 +1355,8 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
     const uint32_t freeForbiddenFlags =
         HELIX_REGION_FLAG_LEAF | HELIX_REGION_FLAG_LEAF_HIT |
         HELIX_REGION_FLAG_HAS_FORWARDED | HELIX_REGION_FLAG_SUPER_HEAD |
-        HELIX_REGION_FLAG_SUPER_CONT | HELIX_REGION_FLAG_RAW_PTR;
+        HELIX_REGION_FLAG_SUPER_CONT | HELIX_REGION_FLAG_RAW_PTR |
+        HELIX_REGION_FLAG_YOUNG_FULL_SCAN;
 
     for (uint32_t rId = 0U; rId < committed && regErr == NULL; rId++) {
         HelixRegion *r = &heap->regions[rId];
@@ -1391,6 +1392,13 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
 
         if (rId < activeHumEnd && st != HELIX_REGION_HUMONGOUS_CONT) {
             regErr = "truncated HUMONGOUS span (non-CONT inside span)";
+            regErrA = rId;
+            regErrB = (uintptr_t)st;
+            break;
+        }
+        if ((flags & HELIX_REGION_FLAG_YOUNG_FULL_SCAN) != 0U) {
+            regErr = "leaked HELIX_REGION_FLAG_YOUNG_FULL_SCAN outside Young "
+                     "card scan";
             regErrA = rId;
             regErrB = (uintptr_t)st;
             break;

@@ -72,6 +72,15 @@ typedef enum HelixRegionBitmapState {
 //                    owners (`BoxedPtr`) so dead transient `BoxedPtr`s never
 //                    self-pin their own region and surviving copies register
 //                    with O(1) region-flag detection during Young evacuation.
+// - YOUNG_FULL_SCAN: ephemeral per-Young-GC flag set in O(1) inside Init-Young
+//                    STW on pinned or partial-CSet overflow Young regions
+//                    (incl. regions tenured in-place to OLD during Init-Young
+//                    STW) so parallel card-scan workers sweep all populated
+//                    cards without single-threaded O(regionSize / 512) STW
+//                    `memset` writes to `cardTable`; cleared outside STW across
+//                    all recorded IDs immediately after
+//                    `HelixHeap_RunYoungEvacTask` joins (and before releasing
+//                    STW on `csetCount == 0` skip).
 #define HELIX_REGION_FLAG_NONE ((uint32_t)0U)
 #define HELIX_REGION_FLAG_LEAF ((uint32_t)(1U << 0))
 #define HELIX_REGION_FLAG_PIN_BITMAP_DIRTY ((uint32_t)(1U << 1))
@@ -83,6 +92,7 @@ typedef enum HelixRegionBitmapState {
 #define HELIX_REGION_FLAG_SUPER_HEAD ((uint32_t)(1U << 7))
 #define HELIX_REGION_FLAG_SUPER_CONT ((uint32_t)(1U << 8))
 #define HELIX_REGION_FLAG_RAW_PTR ((uint32_t)(1U << 9))
+#define HELIX_REGION_FLAG_YOUNG_FULL_SCAN ((uint32_t)(1U << 10))
 
 #define HELIX_MEDIUM_SUPER_SPAN 4U
 

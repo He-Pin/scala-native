@@ -53,3 +53,7 @@ bin/
 .DS_Store
 .devenv
 .direnv
+
+# Python bytecode
+__pycache__/
+*.py[cod]
