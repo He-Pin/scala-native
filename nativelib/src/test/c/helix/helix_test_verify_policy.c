@@ -10822,3 +10822,289 @@ test_greentea_peek_simd_prune_and_full_stw_span_unification(void) {
            "& 64B Object[] SIMD, DeadAllocMask8/IntersectBitmap8STW & Full-STW "
            "Young/Survivor Green Tea spans OK)\n");
 }
+
+// =============================================================================
+// Test 118: Per-Partition Old-Prefix Skip on Young VT Resumes, Final-Mark O(1)
+// Zero-RTTI VT Trace Fast Path & Old-Dominated Multi-Region Preemption Policy
+// =============================================================================
+static _Atomic(uintptr_t) test118Roots[16];
+static MockCapturedStack test118Stacks[16];
+
+static NOINLINE void test118AllocVtOwner(_Atomic(uintptr_t) *rootSlot,
+                                         MockCapturedStack *stackBuf,
+                                         uint64_t payloadId) {
+    memset(stackBuf, 0, sizeof(*stackBuf));
+    TestNode *payload = allocNode(payloadId);
+    assert(payload != NULL);
+    stackBuf->words[0] = (uintptr_t)payload;
+    MockSuspendedStacks *owner =
+        (MockSuspendedStacks *)scalanative_GC_alloc_small(
+            suspendedStacksRtti, sizeof(MockSuspendedStacks));
+    assert(owner != NULL);
+    owner->capturedStackBuf = (void *)stackBuf;
+    scalanative_GC_trace_owned(owner, mockVThreadStackTracer,
+                               mockVThreadStackTracer);
+    helixStoreRef(rootSlot, owner);
+}
+
+static NOINLINE void test118ResumeVt(_Atomic(uintptr_t) *rootSlot,
+                                     MockCapturedStack *stackBuf) {
+    MockSuspendedStacks *owner = (MockSuspendedStacks *)helixLoadRef(rootSlot);
+    assert(owner != NULL);
+    atomic_store_explicit((_Atomic(uintptr_t) *)&owner->capturedStackBuf, 0U,
+                          memory_order_release);
+    stackBuf->words[0] = 0U;
+}
+
+void test_vt_old_prefix_skip_final_mark_fastpath_and_multirun_preempt(void) {
+    printf("[Test 118] Old-prefix specialObjects skip on Young VT resumes, "
+           "Final-Mark O(1) VT trace & Old-dominated multi-region "
+           "preemption...\n");
+
+    // -------------------------------------------------------------------------
+    // 1. Pure policy contracts: Old-dominated multi-region stall/preemption
+    // -------------------------------------------------------------------------
+    assert(HelixPolicy_ComputeOldDominatedMultiRunYoungMin(0U, 4U) == 4U);
+    assert(HelixPolicy_ComputeOldDominatedMultiRunYoungMin(16U, 4U) == 4U);
+    assert(HelixPolicy_ComputeOldDominatedMultiRunYoungMin(32U, 4U) == 8U);
+    assert(HelixPolicy_ComputeOldDominatedMultiRunYoungMin(64U, 4U) == 16U);
+    assert(HelixPolicy_ComputeOldDominatedMultiRunYoungMin(1024U, 4U) == 16U);
+    assert(HelixPolicy_ComputeOldDominatedMultiRunYoungMin(1024U, 2U) == 8U);
+    assert(HelixPolicy_ComputeOldDominatedMultiRunYoungMin(1024U, 100U) == 32U);
+
+    // 256M Medium-Buffer workload state: 951/1024 Old, 66 Free (> 24 reserve),
+    // minRegionsNeeded=4, evacY=4..15 -> prefer Old & do not preempt Old!
+    HelixStallOldPreferenceInput mPref = {
+        .committed = 1024U,
+        .maxRegions = 1024U,
+        .oldR = 951U,
+        .evacYoungR = 4U,
+        .freeR = 66U,
+        .baseReserveR = 24U,
+        .activeStripes = 4U,
+        .minRegionsNeeded = 4U,
+        .forceOld = 0U,
+        .triedFreshOldThisStall = 0U,
+        .repeatedZeroReclaimOld = 0U,
+        .pad = 0U,
+    };
+    assert(HelixPolicy_ShouldPreferOldForMultiRunStall(&mPref));
+    mPref.evacYoungR = 15U;
+    assert(HelixPolicy_ShouldPreferOldForMultiRunStall(&mPref));
+    mPref.evacYoungR = 16U;
+    assert(!HelixPolicy_ShouldPreferOldForMultiRunStall(&mPref));
+    mPref.evacYoungR = 4U;
+    mPref.minRegionsNeeded = 1U;
+    assert(!HelixPolicy_ShouldPreferOldForMultiRunStall(&mPref));
+    mPref.minRegionsNeeded = 4U;
+    mPref.oldR = 400U; // Not Old-dominated
+    assert(!HelixPolicy_ShouldPreferOldForMultiRunStall(&mPref));
+
+    HelixOldPreemptYoungInput pyIn = {
+        .committed = 1024U,
+        .oldR = 951U,
+        .evacY = 4U,
+        .freeR = 66U,
+        .reserveR = 24U,
+        .minRegionsNeeded = 4U,
+        .skipsNow = 0U,
+        .fixedCapOldGroup = 1U,
+        .pad = {0U, 0U, 0U},
+    };
+    assert(!HelixPolicy_ShouldPreemptOldForYoungOnStall(&pyIn));
+    pyIn.fixedCapOldGroup = 0U;
+    assert(!HelixPolicy_ShouldPreemptOldForYoungOnStall(&pyIn));
+    pyIn.evacY = 15U;
+    assert(!HelixPolicy_ShouldPreemptOldForYoungOnStall(&pyIn));
+    pyIn.evacY = 16U;
+    assert(HelixPolicy_ShouldPreemptOldForYoungOnStall(&pyIn));
+    // 1-region TLAB stall or reserve-floor stall still preempts promptly.
+    pyIn.evacY = 4U;
+    pyIn.minRegionsNeeded = 1U;
+    assert(HelixPolicy_ShouldPreemptOldForYoungOnStall(&pyIn));
+    pyIn.minRegionsNeeded = 4U;
+    pyIn.freeR = 24U; // at reserve floor
+    assert(HelixPolicy_ShouldPreemptOldForYoungOnStall(&pyIn));
+    pyIn.freeR = 66U;
+    pyIn.oldR = 300U; // Young-heavy heap
+    assert(HelixPolicy_ShouldPreemptOldForYoungOnStall(&pyIn));
+
+    HelixOldPhase4YoungInput p4In = {
+        .committed = 1024U,
+        .oldR = 951U,
+        .evacY = 4U,
+        .freeNow = 66U,
+        .availFreeNow = 2U,
+        .growableNow = 0U,
+        .reserveR = 24U,
+        .skipsNow = 0U,
+        .mutatorStalledAtFloor = 0U,
+        .pad = {0U, 0U, 0U},
+    };
+    assert(!HelixPolicy_ShouldRunPreemptedYoungInOldPhase4(&p4In));
+    p4In.evacY = 15U;
+    assert(!HelixPolicy_ShouldRunPreemptedYoungInOldPhase4(&p4In));
+    p4In.evacY = 16U;
+    assert(HelixPolicy_ShouldRunPreemptedYoungInOldPhase4(&p4In));
+    p4In.evacY = 1U;
+    p4In.freeNow = 24U;
+    p4In.mutatorStalledAtFloor = 1U;
+    assert(HelixPolicy_ShouldRunPreemptedYoungInOldPhase4(&p4In));
+
+    // -------------------------------------------------------------------------
+    // 2. Live-heap: dormant Old-prefix VTs skipped across Young-suffix resumes
+    //    + Old-prefix prune when dormant Old VT resumes + Final-Mark O(1) VT
+    //    fast path (`oldMarkScannedHandle` zero-RTTI skip & mark_cycle stamp).
+    // -------------------------------------------------------------------------
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    bool prevVerify =
+        atomic_load_explicit(&helixHeap.verifyEnabled, memory_order_relaxed);
+    HelixVerify_SetEnabled(&helixHeap, true);
+
+    for (int i = 0; i < 16; i++) {
+        atomic_store_explicit(&test118Roots[i], 0U, memory_order_release);
+    }
+    scalanative_GC_add_roots(&test118Roots[0], &test118Roots[16]);
+
+    // Allocate 6 payloads first, then retire the active Young region so the 6
+    // dormant VT owners live in an unpinned Young region and promote cleanly
+    // into OLD (`specialOldPrefix >= 6`) across Young GCs.
+    for (int i = 0; i < 6; i++) {
+        memset(&test118Stacks[i], 0, sizeof(test118Stacks[i]));
+        TestNode *payload = allocNode(11800ULL + (uint64_t)i);
+        assert(payload != NULL);
+        test118Stacks[i].words[0] = (uintptr_t)payload;
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    for (int i = 0; i < 6; i++) {
+        MockSuspendedStacks *owner =
+            (MockSuspendedStacks *)scalanative_GC_alloc_small(
+                suspendedStacksRtti, sizeof(MockSuspendedStacks));
+        assert(owner != NULL);
+        owner->capturedStackBuf = (void *)&test118Stacks[i];
+        scalanative_GC_trace_owned(owner, mockVThreadStackTracer,
+                                   mockVThreadStackTracer);
+        helixStoreRef(&test118Roots[i], owner);
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    scrubStackFrame();
+    for (int y = 0; y < 4; y++) {
+        (void)allocNode(11850ULL + (uint64_t)y);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        scrubStackFrame();
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    // Run one Old GC so Final-Mark exercises the O(1) zero-RTTI cached-handle
+    // VT fast path (`oldMarkScannedHandle`) and verifies `markedIn` stamping!
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    uint64_t expectedCycle = scalanative_GC_mark_cycle();
+    assert(atomic_load_explicit(&helixHeap.lastOldFinalMarkVtSkipped,
+                                memory_order_acquire) >= 6ULL);
+    for (int i = 0; i < 6; i++) {
+        assert(atomic_load(&test118Stacks[i].markedIn) == expectedCycle);
+        verifyNode((TestNode *)test118Stacks[i].words[0],
+                   11800ULL + (uint64_t)i);
+    }
+
+    helix_mutex_lock(&helixHeap.specialObjectsLock);
+    size_t oldPrefBefore = helixHeap.specialOldPrefix;
+    helix_mutex_unlock(&helixHeap.specialObjectsLock);
+    assert(oldPrefBefore >= 6U);
+
+    // Allocate 4 fresh Young VT owners (appended after `specialOldPrefix`) plus
+    // a separate unpinned dummy Young region, run one Young GC so those 4
+    // owners flush into `specialObjects[specialOldPrefix..count)` while still
+    // suspended, THEN resume ONLY those Young VTs (`curHandle == NULL`).
+    for (int i = 6; i < 10; i++) {
+        test118AllocVtOwner(&test118Roots[i], &test118Stacks[i],
+                            11800ULL + (uint64_t)i);
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    (void)allocNode(11880ULL);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    scrubStackFrame();
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    helix_mutex_lock(&helixHeap.specialObjectsLock);
+    oldPrefBefore = helixHeap.specialOldPrefix;
+    assert(helixHeap.specialObjectCount >= oldPrefBefore + 4U);
+    helix_mutex_unlock(&helixHeap.specialObjectsLock);
+
+    for (int i = 6; i < 10; i++) {
+        test118ResumeVt(&test118Roots[i], &test118Stacks[i]);
+    }
+    (void)allocNode(11881ULL);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    scrubStackFrame();
+
+    // Young GC must observe Young-suffix resumes (`stwResumedSpecials >= 4`)
+    // while keeping `stwResumedOldPrefixSpecials == 0` and preserving the
+    // entire `specialOldPrefix` untouched via `skipOldPrefix`!
+    HelixCollector_CollectYoung(&helixHeap, true);
+    assert(atomic_load_explicit(&helixHeap.stwResumedSpecials,
+                                memory_order_acquire) >= 4U);
+    assert(atomic_load_explicit(&helixHeap.stwResumedOldPrefixSpecials,
+                                memory_order_acquire) == 0U);
+    helix_mutex_lock(&helixHeap.specialObjectsLock);
+    assert(helixHeap.specialOldPrefix == oldPrefBefore);
+    helix_mutex_unlock(&helixHeap.specialObjectsLock);
+    for (int i = 0; i < 6; i++) {
+        verifyNode((TestNode *)test118Stacks[i].words[0],
+                   11800ULL + (uint64_t)i);
+    }
+
+    // Now resume 1 dormant Old-prefix VT (`test118Roots[0]`) and allocate a
+    // dummy Young object so Young GC runs: `stwResumedOldPrefixSpecials` must
+    // fire (>= 1) and Finish-Young STW must prune that resumed Old VT cleanly.
+    test118ResumeVt(&test118Roots[0], &test118Stacks[0]);
+    (void)allocNode(11899ULL);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    scrubStackFrame();
+
+    HelixCollector_CollectYoung(&helixHeap, true);
+    assert(atomic_load_explicit(&helixHeap.stwResumedOldPrefixSpecials,
+                                memory_order_acquire) >= 1U);
+    helix_mutex_lock(&helixHeap.specialObjectsLock);
+    assert(helixHeap.specialOldPrefix < oldPrefBefore);
+    helix_mutex_unlock(&helixHeap.specialObjectsLock);
+    for (int i = 1; i < 6; i++) {
+        verifyNode((TestNode *)test118Stacks[i].words[0],
+                   11800ULL + (uint64_t)i);
+    }
+
+    // Re-run Old GC with 5 dormant Old VTs + 1 newly suspended VT (miss path)
+    // to verify both zero-RTTI hit path and RTTI miss path in Final-Mark STW.
+    test118AllocVtOwner(&test118Roots[10], &test118Stacks[10], 11810ULL);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    scrubStackFrame();
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    uint64_t expectedCycle2 = scalanative_GC_mark_cycle();
+    assert(atomic_load(&test118Stacks[10].markedIn) == expectedCycle2);
+    verifyNode((TestNode *)test118Stacks[10].words[0], 11810ULL);
+    for (int i = 1; i < 6; i++) {
+        assert(atomic_load(&test118Stacks[i].markedIn) == expectedCycle2);
+        verifyNode((TestNode *)test118Stacks[i].words[0],
+                   11800ULL + (uint64_t)i);
+    }
+
+    HelixVerify_SetEnabled(&helixHeap, prevVerify);
+    for (int i = 0; i < 16; i++) {
+        atomic_store_explicit(&test118Roots[i], 0U, memory_order_release);
+        test118Stacks[i].words[0] = 0U;
+    }
+    scalanative_GC_remove_roots(&test118Roots[0], &test118Roots[16]);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    printf("  [Test 118] PASS (Old-prefix skip under Young VT resumes, "
+           "Final-Mark O(1) zero-RTTI VT fast path & Old-dominated "
+           "multi-region preemption policy OK)\n");
+}

@@ -1161,6 +1161,101 @@ bool HelixPolicy_ShouldPreferOldOnStall(
     return false;
 }
 
+uint32_t
+HelixPolicy_ComputeOldDominatedMultiRunYoungMin(uint32_t committed,
+                                                uint32_t minRegionsNeeded) {
+    if (committed == 0U) {
+        return HELIX_YOUNG_STORM_MIN_REGIONS;
+    }
+    uint32_t target = 16U;
+    if (minRegionsNeeded >= 2U) {
+        target = (minRegionsNeeded > 8U) ? 32U : (minRegionsNeeded * 4U);
+    }
+    uint32_t cap = committed >> 2U;
+    if (target > cap) {
+        target = cap;
+    }
+    if (target < HELIX_YOUNG_STORM_MIN_REGIONS) {
+        target = HELIX_YOUNG_STORM_MIN_REGIONS;
+    }
+    return target;
+}
+
+bool HelixPolicy_ShouldPreferOldForMultiRunStall(
+    const HelixStallOldPreferenceInput *in) {
+    if (in == NULL || in->triedFreshOldThisStall != 0U || in->committed == 0U ||
+        in->oldR == 0U || in->repeatedZeroReclaimOld != 0U ||
+        in->minRegionsNeeded < 2U) {
+        return false;
+    }
+    if ((uint64_t)in->oldR * 2ULL < (uint64_t)in->committed) {
+        return false;
+    }
+    uint32_t reserveR = in->baseReserveR;
+    if (reserveR == 0U) {
+        reserveR = HelixPolicy_MinFreeReserveForCommitted(in->committed,
+                                                          in->maxRegions);
+    }
+    if (in->freeR <= reserveR) {
+        return false;
+    }
+    uint32_t minY = HelixPolicy_ComputeOldDominatedMultiRunYoungMin(
+        in->committed, in->minRegionsNeeded);
+    return in->evacYoungR < minY;
+}
+
+bool HelixPolicy_ShouldPreemptOldForYoungOnStall(
+    const HelixOldPreemptYoungInput *in) {
+    if (in == NULL || in->evacY == 0U) {
+        return false;
+    }
+    bool oldDominates = (in->committed > 0U &&
+                         (uint64_t)in->oldR * 2ULL >= (uint64_t)in->committed);
+    if (oldDominates && in->minRegionsNeeded >= 2U &&
+        in->freeR > in->reserveR) {
+        uint32_t stormMin = HelixPolicy_ComputeOldDominatedMultiRunYoungMin(
+            in->committed, in->minRegionsNeeded);
+        return in->evacY >= stormMin;
+    }
+    if (in->fixedCapOldGroup != 0U) {
+        return (in->evacY >= HELIX_YOUNG_STORM_MIN_REGIONS) ||
+               (in->skipsNow == 0U &&
+                ((in->evacY >= 2U && in->minRegionsNeeded <= in->evacY) ||
+                 (in->minRegionsNeeded <= 1U && in->evacY >= 1U &&
+                  in->freeR <= in->reserveR)));
+    }
+    if (in->minRegionsNeeded <= 1U) {
+        return (in->evacY >= 2U) || (in->freeR <= in->reserveR);
+    }
+    return (in->evacY >= HELIX_YOUNG_STORM_MIN_REGIONS) ||
+           (in->evacY >= 2U && in->minRegionsNeeded <= in->evacY) ||
+           (in->freeR == 0U);
+}
+
+bool HelixPolicy_ShouldRunPreemptedYoungInOldPhase4(
+    const HelixOldPhase4YoungInput *in) {
+    if (in == NULL || in->evacY == 0U ||
+        (in->availFreeNow == 0U && in->growableNow == 0U)) {
+        return false;
+    }
+    bool oldDominates = (in->committed > 0U &&
+                         (uint64_t)in->oldR * 2ULL >= (uint64_t)in->committed);
+    if (oldDominates && in->freeNow > in->reserveR &&
+        in->mutatorStalledAtFloor == 0U) {
+        uint32_t stormMin =
+            HelixPolicy_ComputeOldDominatedMultiRunYoungMin(in->committed, 4U);
+        return in->evacY >= stormMin;
+    }
+    if (in->growableNow == 0U) {
+        return (in->evacY >= HELIX_YOUNG_STORM_MIN_REGIONS) ||
+               (in->skipsNow == 0U &&
+                ((in->evacY >= 2U && in->availFreeNow <= 2U) ||
+                 (in->mutatorStalledAtFloor != 0U && in->evacY >= 1U)));
+    }
+    return (in->evacY >= HELIX_YOUNG_STORM_MIN_REGIONS) ||
+           (in->skipsNow == 0U && in->availFreeNow <= in->reserveR);
+}
+
 HelixAllocEscalationAction
 HelixPolicy_ChooseAllocEscalation(const HelixAllocEscalationInput *in) {
     if (in == NULL) {

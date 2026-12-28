@@ -1823,7 +1823,7 @@ void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId) {
     uint64_t localWorkUnits = 0ULL;
     uint64_t localBytesScanned = 0ULL;
     uint64_t localVtSkipped = 0ULL;
-    const size_t batch = 16U;
+    const size_t batch = 64U;
     for (;;) {
         size_t start = atomic_fetch_add_explicit(&st->specialCursor, batch,
                                                  memory_order_relaxed);
@@ -1835,45 +1835,76 @@ void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId) {
             end = st->specialCount;
         }
         for (size_t i = start; i < end; i++) {
-            if (i + 4U < end && specialEntries[i + 4U].obj != NULL) {
-                HelixSwar_PrefetchReadNT(specialEntries[i + 4U].obj);
+            if (i + 12U < end && specialEntries[i + 12U].obj != NULL) {
+                HelixSwar_PrefetchReadL1(specialEntries[i + 12U].obj);
             }
             HelixSpecialEntry *entry = &specialEntries[i];
             Object *obj = entry->obj;
-            if (obj == NULL ||
-                HelixHeap_FindObjectContainingSTW(heap, (uintptr_t)obj) != obj)
+            if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj) ||
+                (((uintptr_t)obj & ~HELIX_ALLOC_ALIGNMENT_MASK) != 0U)) {
                 continue;
-            if (!HelixCollector_IsObjectLiveAfterOldMark(heap, obj) ||
-                helixIsResumedObjectTracerOwner(obj))
+            }
+            uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+            if (rIdx >= committed) {
                 continue;
+            }
+            HelixRegionState regSt = (HelixRegionState)atomic_load_explicit(
+                &heap->regions[rIdx].state, memory_order_relaxed);
+            if (HelixRegion_IsInactiveState(regSt)) {
+                continue;
+            }
+            // All registered specialObjects publish their allocBitmap bit on
+            // registration/evacuation (matching HelixStwRoots.c), avoiding an
+            // out-of-line FindObjectContainingSTW slice walk per VT.
+            if (!HelixBitmap_Test(
+                    &heap->allocBitmap,
+                    HelixHeap_GranuleIndex(heap, (uintptr_t)obj))) {
+                continue;
+            }
+            if (!HelixCollector_IsObjectLiveAfterOldMark(heap, obj)) {
+                continue;
+            }
             uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
-            if (HelixObject_IsForwardedWord(h))
+            if (UNLIKELY(h == 0U || HelixObject_IsForwardedWord(h))) {
                 continue;
+            }
+            // Zero-RTTI fast path for dormant one-shot virtual threads whose
+            // t=0 SATB root snapshot was already captured in Init-Old-Mark STW:
+            // `oldMarkScannedHandle` is only populated for verified cacheable
+            // ObjectTracer owners and cleared on resume, dedup, or fork.
+            void *cachedOldScanned = entry->oldMarkScannedHandle;
+            if (cachedOldScanned != NULL) {
+                void *curHandle = (void *)atomic_load_explicit(
+                    (_Atomic(uintptr_t) *)&obj->fields[0],
+                    memory_order_acquire);
+                bool sfsDirty = false;
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+                sfsDirty = curHandle == cachedOldScanned &&
+                           HelixStackFrame_ConsumeDirtyForHandle(
+                               curHandle, HELIX_SF_DIRTY_OLD);
+#endif
+                if (LIKELY(curHandle == cachedOldScanned && !sfsDirty)) {
+                    st->trace((void **)obj->fields, helix_noopScanRange, NULL);
+                    localVtSkipped++;
+                    continue;
+                }
+                if (curHandle == NULL) {
+                    continue;
+                }
+            }
             Rtti *rtti = HelixObject_RttiFromHeader(h);
             if (Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER)) {
                 if (helixIsCacheableObjectTracerOwner(rtti)) {
                     void *curHandle = (void *)atomic_load_explicit(
                         (_Atomic(uintptr_t) *)&obj->fields[0],
                         memory_order_acquire);
-                    if (curHandle != NULL &&
-                        entry->oldMarkScannedHandle == curHandle) {
-                        bool sfsDirty = false;
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-                        sfsDirty = HelixStackFrame_ConsumeDirtyForHandle(
-                            curHandle, HELIX_SF_DIRTY_OLD);
-#endif
-                        if (!sfsDirty) {
-                            st->trace((void **)obj->fields, helix_noopScanRange,
-                                      NULL);
-                            localVtSkipped++;
-                            continue;
-                        }
-                    } else if (curHandle != NULL) {
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-                        (void)HelixStackFrame_ConsumeDirtyForHandle(
-                            curHandle, HELIX_SF_DIRTY_OLD);
-#endif
+                    if (curHandle == NULL) {
+                        continue;
                     }
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+                    (void)HelixStackFrame_ConsumeDirtyForHandle(
+                        curHandle, HELIX_SF_DIRTY_OLD);
+#endif
                     SpecialScanCtx sctx = {
                         .heap = heap,
                         .committed = committed,
@@ -1891,7 +1922,7 @@ void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId) {
                     st->trace((void **)obj->fields,
                               helix_scanSpecialConservativeRange, &sctx);
                     localBytesScanned += sctx.scannedBytes;
-                    if (curHandle != NULL && sctx.scannedAnyRange) {
+                    if (sctx.scannedAnyRange) {
                         entry->oldMarkScannedHandle = curHandle;
                     }
                     continue;

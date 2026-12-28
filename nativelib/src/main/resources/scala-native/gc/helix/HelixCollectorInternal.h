@@ -769,6 +769,7 @@ typedef struct HelixStwRootScanState {
     atomic_uintptr_t customRootCursor;
     atomic_size_t specialCursor;
     size_t specialCount;
+    size_t specialOldPrefix;
     atomic_size_t rangeChunkCursor;
     size_t rangeChunkCount;
     HelixStwRangeChunk rangeChunks[HELIX_STW_MAX_RANGE_CHUNKS];
@@ -972,9 +973,9 @@ HELIX_INTERNAL void HelixRoots_PrimeStackGuardCache(void);
 // Parallel STW root stealing & special-object/VT-stack scanning
 // (HelixStwRoots.c).
 HELIX_INTERNAL void helix_scanSpecialEntrySTW(
-    HelixHeap *heap, HelixSpecialEntry *entry, uint32_t committed,
-    bool pinRegions, bool isOldMarkMode, HelixRootFilter filter,
-    int32_t filterGroupId, uint8_t pinnedTenureAge,
+    HelixHeap *heap, HelixSpecialEntry *entry, bool inOldPrefix,
+    uint32_t committed, bool pinRegions, bool isOldMarkMode,
+    HelixRootFilter filter, int32_t filterGroupId, uint8_t pinnedTenureAge,
     HelixRootObjectCallback onObj, void *userCtx,
     HelixLocalStack *rawYoungStack, uint64_t *outYoungSkipped,
     uint64_t *outScannedBytes, uint64_t *outDynamicTracers
