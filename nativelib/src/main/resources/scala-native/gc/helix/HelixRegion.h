@@ -81,6 +81,13 @@ typedef enum HelixRegionBitmapState {
 //                    all recorded IDs immediately after
 //                    `HelixHeap_RunYoungEvacTask` joins (and before releasing
 //                    STW on `csetCount == 0` skip).
+// - YOUNG_VT_PIN:    ephemeral Init-Young STW-only flag stamped when a dormant
+//                    cacheable ObjectTracer suspended stack pins a non-RAW_PTR
+//                    Young/Survivor region, and immediately cleared inside the
+//                    same Init-Young STW loop before STW release so only
+//                    suspended-stack pins use the bounded 3-cycle tenuring cap
+//                    while live OS-thread stack pins retain full dynamic
+//                    `tenuringThreshold`.
 #define HELIX_REGION_FLAG_NONE ((uint32_t)0U)
 #define HELIX_REGION_FLAG_LEAF ((uint32_t)(1U << 0))
 #define HELIX_REGION_FLAG_PIN_BITMAP_DIRTY ((uint32_t)(1U << 1))
@@ -93,6 +100,7 @@ typedef enum HelixRegionBitmapState {
 #define HELIX_REGION_FLAG_SUPER_CONT ((uint32_t)(1U << 8))
 #define HELIX_REGION_FLAG_RAW_PTR ((uint32_t)(1U << 9))
 #define HELIX_REGION_FLAG_YOUNG_FULL_SCAN ((uint32_t)(1U << 10))
+#define HELIX_REGION_FLAG_YOUNG_VT_PIN ((uint32_t)(1U << 11))
 
 #define HELIX_MEDIUM_SUPER_SPAN 4U
 

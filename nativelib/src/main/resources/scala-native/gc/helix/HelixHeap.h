@@ -760,6 +760,13 @@ typedef struct HelixHeap {
     atomic_size_t lastStwRootScanBytes;
     atomic_size_t lastStwSpecialCount;
     atomic_size_t lastStwMutatorCount;
+    // Diagnostic-only breakdown of the last STW root scan (populated strictly
+    // when GC_HELIX_DIAG_STW_US > 0; zero overhead in production).
+    atomic_uint_fast64_t lastStwDiagStackBytes;
+    atomic_uint_fast64_t lastStwDiagCustomBytes;
+    atomic_uint_fast64_t lastStwDiagSpecialBytes;
+    atomic_uint_fast64_t lastStwDiagDynBytes;
+    atomic_uint_fast64_t lastStwDiagDynNs;
 
     // Grouping plan for current Old GC cycle & hardware-SIMD 4-bit TinyLFU
     // Old-region dirty-card mutation sketch (owned strictly by Old GC Phase 2

@@ -279,6 +279,9 @@ static const HelixTestEntry kHelixTests[] = {
      test_weighted_young_budget_and_fast_stw_rescue_scrub},
     {"verify_policy", "test_young_full_scan_flag_and_cold_start_budget_safety",
      test_young_full_scan_flag_and_cold_start_budget_safety},
+    {"verify_policy",
+     "test_pinned_vt_convergence_root_gate_and_pthread_handoff",
+     test_pinned_vt_convergence_root_gate_and_pthread_handoff},
 };
 
 static bool g_bootNocacheEnabled = false;

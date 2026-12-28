@@ -702,6 +702,7 @@ typedef struct SpecialScanCtx {
     bool scannedAnyRange;
     bool hitYoungGen;
     uint8_t rawPtrFollowDepth;
+    uint8_t pinnedTenureAge;
     Object *ownerObj;
     Object *lastRawBp;
     uint64_t scannedBytes;
@@ -727,6 +728,7 @@ typedef struct HelixStwRootScanState {
     bool isOldMarkMode;
     HelixRootFilter filter;
     int32_t filterGroupId;
+    uint8_t pinnedTenureAge;
     bool useYoungBits;
     const uint64_t *youngBits;
     HelixSpecialEntry *specialEntries;
@@ -740,6 +742,12 @@ typedef struct HelixStwRootScanState {
     atomic_uint_fast64_t specialYoungSkipped;
     atomic_uint_fast64_t totalScannedBytes;
     atomic_uint_fast64_t dynamicTracerCount;
+    bool diagBreakdown;
+    atomic_uint_fast64_t stackScannedBytes;
+    atomic_uint_fast64_t customScannedBytes;
+    atomic_uint_fast64_t specialScannedBytes;
+    atomic_uint_fast64_t dynScannedBytes;
+    atomic_uint_fast64_t dynRootNs;
 } HelixStwRootScanState;
 
 // Ephemeral stack-allocated work-stealing descriptors for parallel STW
@@ -892,6 +900,7 @@ HELIX_INTERNAL void helix_workerStwScrubPinned(HelixHeap *heap, int workerId);
 HELIX_INTERNAL NO_SANITIZE void
 HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx, word_t **from,
                                  size_t wordsLength, size_t stride);
+HELIX_INTERNAL void *HelixRoots_EffectiveCustomRootEnd(void *low, void *high);
 HELIX_INTERNAL NO_SANITIZE void
 HelixRoots_ScanCustomRootRange(HelixRootScanCtx *ctx, void *low, void *high);
 HELIX_INTERNAL void HelixRoots_DynamicRootScanAdapter(void *rawCtx, void *low,
@@ -902,7 +911,7 @@ HELIX_INTERNAL NO_SANITIZE void HelixRoots_ScanThreadStackWithChunking(
     HelixRootScanCtx *ctx, MutatorThread *thread, bool skipLargeRanges);
 HELIX_INTERNAL size_t HelixRoots_CollectLargeThreadStackChunks(
     MutatorThread *thread, HelixStwRangeChunk *outChunks, size_t maxChunks,
-    size_t *outAddedBytes);
+    size_t *outAddedBytes, size_t *outTotalStackBytes);
 HELIX_INTERNAL void HelixRoots_BuildReadOnlyYoungBits(HelixHeap *heap,
                                                       uint32_t committed,
                                                       uint64_t *youngBits);
@@ -913,7 +922,8 @@ HELIX_INTERNAL void HelixRoots_PrimeStackGuardCache(void);
 HELIX_INTERNAL void helix_scanSpecialEntrySTW(
     HelixHeap *heap, HelixSpecialEntry *entry, uint32_t committed,
     bool pinRegions, bool isOldMarkMode, HelixRootFilter filter,
-    int32_t filterGroupId, HelixRootObjectCallback onObj, void *userCtx,
+    int32_t filterGroupId, uint8_t pinnedTenureAge,
+    HelixRootObjectCallback onObj, void *userCtx,
     HelixLocalStack *rawYoungStack, uint64_t *outYoungSkipped,
     uint64_t *outScannedBytes, uint64_t *outDynamicTracers);
 HELIX_INTERNAL void helix_workerStwScanRoots(HelixHeap *heap, int workerId);

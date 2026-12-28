@@ -318,6 +318,28 @@ HelixPolicy_ChooseAllocEscalation(const HelixAllocEscalationInput *in);
 
 uint8_t HelixPolicy_ComputeNextTenuringThreshold(const HelixTenuringInput *in);
 
+// Conservatively cycle-pinned Young/Survivor regions pinned by dormant
+// suspended coroutine stacks force full-stack STW re-scans until tenured to
+// OLD; cap only suspended-stack-pinned regions at 3 cycles (leaving 1-2 cycle
+// transient pins reclaimable in Young) while preserving full dynamic
+// `tenuringThreshold` for live OS-thread stack pins so streaming buffers do not
+// prematurely promote into OLD.
+#define HELIX_PINNED_YOUNG_MAX_PROMOTION_AGE 3U
+
+uint8_t HelixPolicy_ComputePinnedYoungPromoAge(uint8_t tenuringThreshold,
+                                               uint8_t maxPromotionAge,
+                                               bool hasSuspendedStackPin);
+
+bool HelixPolicy_WillPinnedRegionTenureThisStw(bool oldActive, uint8_t curAge,
+                                               uint8_t pinnedPromoAge,
+                                               uint32_t permanentPinCount,
+                                               bool isRawPtrRegion);
+
+size_t HelixPolicy_ComputeStwRootWorkUnits(
+    size_t actualStackBytes, size_t customBytes, size_t specialCount,
+    size_t prevScanBytes, size_t prevSpecialCount, size_t maxStealable,
+    bool scanSpecials, size_t wakeupBytes, size_t specialEstBytes);
+
 // Initializes a HelixWindowClimber to neutral offset 0 and initial step size.
 // Safe no-op when `c == NULL`.
 void HelixPolicy_ClimberInit(HelixWindowClimber *c);

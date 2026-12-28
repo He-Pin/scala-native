@@ -7888,3 +7888,488 @@ NOINLINE void test_young_full_scan_flag_and_cold_start_budget_safety(void) {
            "O(1) YOUNG_FULL_SCAN tenured/skip cleanup & oldActive DIRTY "
            "preservation OK)\n");
 }
+
+// =============================================================================
+// Test 109: Pinned-Young 3-Cycle Convergence, Zero-Lag `youngCleanHandle` Fast
+// Path, `runtimeClassPoolUsed` Clamping, STW Roofline Wakeup Gate & Movable
+// `StableRef` Thread-Create Handoff
+// =============================================================================
+static _Atomic(uint64_t) test109TraceCalls;
+static _Atomic(uintptr_t) test109Roots[4];
+
+static void test109ObjectTracer(void **fields, GC_ScanRangeFn *scan,
+                                void *ctx) {
+    MockCapturedStack *st = (MockCapturedStack *)atomic_load_explicit(
+        (_Atomic(uintptr_t) *)&fields[0], memory_order_acquire);
+    if (st == NULL || st->skipScan) {
+        return;
+    }
+    atomic_fetch_add_explicit(&test109TraceCalls, 1ULL, memory_order_relaxed);
+    scan(ctx, &st->words[0], &st->words[16]);
+}
+
+#define TEST109_ADDR_MASK ((uintptr_t)0x5A5AA5A55A5AA5A5ULL)
+
+static NOINLINE uintptr_t test109AllocPinnedYoungInOwner(
+    _Atomic(uintptr_t) *ownerRoot, MockCapturedStack *stackBuf, uint64_t nodeId,
+    uint32_t *outPinReg) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *target = allocNode(nodeId);
+    assert(target != NULL);
+    uint32_t regId = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)target);
+    assert(atomic_load_explicit(&helixHeap.regions[regId].state,
+                                memory_order_acquire) == HELIX_REGION_YOUNG);
+    *outPinReg = regId;
+    uintptr_t origAddr = (uintptr_t)target;
+    stackBuf->words[0] = origAddr;
+
+    // Isolate the owner wrapper in a separate Young region so ONLY `stackBuf`
+    // pins `regId`.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    MockSuspendedStacks *owner =
+        (MockSuspendedStacks *)scalanative_GC_alloc_small(
+            suspendedStacksRtti, sizeof(MockSuspendedStacks));
+    assert(owner != NULL);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)owner) != regId);
+    owner->capturedStackBuf = (void *)stackBuf;
+    scalanative_GC_trace_owned(owner, test109ObjectTracer, test109ObjectTracer);
+    helixStoreRef(ownerRoot, owner);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    return origAddr ^ TEST109_ADDR_MASK;
+}
+
+static NOINLINE void test109AllocFreshDummyYoung(uint64_t nodeId) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *dummy = allocNode(nodeId);
+    assert(dummy != NULL);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+}
+
+static NOINLINE void test109AllocNonVtPinnedYoung(_Atomic(uintptr_t) *rootSlot,
+                                                  uint64_t nodeId,
+                                                  uint32_t *outReg) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *obj = allocNode(nodeId);
+    assert(obj != NULL);
+    *outReg = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)obj);
+    helixStoreRef(rootSlot, obj);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+}
+
+static NOINLINE void test109ResumeOwner(_Atomic(uintptr_t) *ownerRoot,
+                                        MockCapturedStack *stackBuf) {
+    MockSuspendedStacks *owner = (MockSuspendedStacks *)helixLoadRef(ownerRoot);
+    assert(owner != NULL);
+    atomic_store_explicit((_Atomic(uintptr_t) *)&owner->capturedStackBuf, 0U,
+                          memory_order_release);
+    atomic_store_explicit(ownerRoot, 0U, memory_order_release);
+    stackBuf->words[0] = 0U;
+}
+
+static NOINLINE void test109VerifyStackTarget(const MockCapturedStack *stackBuf,
+                                              uintptr_t maskedAddr,
+                                              uint64_t expectedId) {
+    uintptr_t actual = stackBuf->words[0];
+    assert((actual ^ TEST109_ADDR_MASK) == maskedAddr);
+    verifyNode((TestNode *)actual, expectedId);
+}
+
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED) && !defined(_WIN32)
+typedef struct Test109CArg {
+    uint64_t magic;
+    _Atomic(uint64_t) observed;
+} Test109CArg;
+
+static _Atomic(uint64_t) test109ThreadObserved[8];
+static _Atomic(uint32_t) test109ThreadStarted;
+
+static ThreadRoutineReturnType test109ExactNodeThreadFn(void *arg) {
+    TestNode *n = (TestNode *)arg;
+    assert(n != NULL);
+    uint64_t id = n->id;
+    verifyNode(n, id);
+    TestNode *child = (TestNode *)helixLoadRef((HelixAtomicRef_t *)&n->next);
+    assert(child != NULL);
+    verifyNode(child, id + 1000ULL);
+    uint32_t slot = (uint32_t)(id - 109400ULL);
+    assert(slot < 4U);
+    atomic_store_explicit(&test109ThreadObserved[slot], id,
+                          memory_order_release);
+    atomic_fetch_add_explicit(&test109ThreadStarted, 1U, memory_order_release);
+    return (ThreadRoutineReturnType)0;
+}
+
+static ThreadRoutineReturnType test109InteriorPtrThreadFn(void *arg) {
+    uint64_t *idPtr = (uint64_t *)arg;
+    assert(idPtr != NULL);
+    uint64_t id = *idPtr;
+    assert(id >= 109500ULL && id < 109504ULL);
+    uint32_t slot = 4U + (uint32_t)(id - 109500ULL);
+    atomic_store_explicit(&test109ThreadObserved[slot], id,
+                          memory_order_release);
+    atomic_fetch_add_explicit(&test109ThreadStarted, 1U, memory_order_release);
+    return (ThreadRoutineReturnType)0;
+}
+
+static ThreadRoutineReturnType test109NonHeapArgThreadFn(void *arg) {
+    Test109CArg *cArg = (Test109CArg *)arg;
+    assert(cArg != NULL && cArg->magic == 0xC0FFEE109ULL);
+    atomic_store_explicit(&cArg->observed, cArg->magic, memory_order_release);
+    return (ThreadRoutineReturnType)0;
+}
+
+static NOINLINE void
+test109SpawnManagedArgThread(pthread_t *th, uint64_t nodeId, bool interiorPtr) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *node = allocNode(nodeId);
+    assert(node != NULL);
+    if (!interiorPtr) {
+        TestNode *child = allocNode(nodeId + 1000ULL);
+        assert(child != NULL);
+        helixStoreRef((HelixAtomicRef_t *)&node->next, child);
+    }
+    void *arg = interiorPtr ? (void *)&node->id : (void *)node;
+    ThreadStartRoutine fn =
+        interiorPtr ? test109InteriorPtrThreadFn : test109ExactNodeThreadFn;
+    int rc = scalanative_GC_pthread_create(th, NULL, fn, arg);
+    assert(rc == 0);
+}
+#endif
+
+NOINLINE void test_pinned_vt_convergence_root_gate_and_pthread_handoff(void) {
+    printf("[Test 109] Pinned-Young 3-cycle convergence, zero-lag "
+           "youngCleanHandle fast path, runtimeClassPool clamping & movable "
+           "pthread handoff...\n");
+
+    // -------------------------------------------------------------------------
+    // 1. Pure policy contracts: pinned promo age cap, exact zero-lag tenure
+    //    parity, and overflow-free STW root Roofline wakeup gate.
+    // -------------------------------------------------------------------------
+    assert(HelixPolicy_ComputePinnedYoungPromoAge(8U, 8U, true) == 3U);
+    assert(HelixPolicy_ComputePinnedYoungPromoAge(4U, 4U, true) == 3U);
+    assert(HelixPolicy_ComputePinnedYoungPromoAge(2U, 8U, true) == 2U);
+    assert(HelixPolicy_ComputePinnedYoungPromoAge(0U, 8U, true) == 2U);
+    assert(HelixPolicy_ComputePinnedYoungPromoAge(8U, 1U, true) == 1U);
+    assert(HelixPolicy_ComputePinnedYoungPromoAge(8U, 8U, false) == 8U);
+    assert(HelixPolicy_ComputePinnedYoungPromoAge(5U, 8U, false) == 5U);
+    assert(HelixPolicy_ComputePinnedYoungPromoAge(2U, 8U, false) == 2U);
+
+    assert(
+        !HelixPolicy_WillPinnedRegionTenureThisStw(true, 10U, 3U, 1U, false));
+    assert(
+        !HelixPolicy_WillPinnedRegionTenureThisStw(false, 10U, 3U, 1U, true));
+    assert(
+        !HelixPolicy_WillPinnedRegionTenureThisStw(false, 10U, 0U, 1U, false));
+    assert(
+        !HelixPolicy_WillPinnedRegionTenureThisStw(false, 0U, 3U, 0U, false));
+    assert(
+        !HelixPolicy_WillPinnedRegionTenureThisStw(false, 1U, 3U, 0U, false));
+    assert(HelixPolicy_WillPinnedRegionTenureThisStw(false, 2U, 3U, 0U, false));
+    assert(HelixPolicy_WillPinnedRegionTenureThisStw(false, 0U, 3U, 1U, false));
+
+    const size_t wakeB = (size_t)128U << 10;
+    const size_t specEstB = (size_t)4U << 10;
+    assert(HelixPolicy_ComputeStwRootWorkUnits(40U << 10, 20U << 10, 0U, 0U, 0U,
+                                               36U, true, wakeB,
+                                               specEstB) == 1U);
+    assert(HelixPolicy_ComputeStwRootWorkUnits(200U << 10, 20U << 10, 0U, 0U,
+                                               0U, 36U, true, wakeB,
+                                               specEstB) == 2U);
+    assert(HelixPolicy_ComputeStwRootWorkUnits(16U << 10, 16U << 10, 64U, 0U,
+                                               0U, 36U, true, wakeB,
+                                               specEstB) >= 2U);
+    assert(HelixPolicy_ComputeStwRootWorkUnits(SIZE_MAX, SIZE_MAX, SIZE_MAX,
+                                               SIZE_MAX, SIZE_MAX, 16U, true,
+                                               wakeB, specEstB) == 16U);
+    assert(HelixPolicy_ComputeStwRootWorkUnits(40U << 10, 20U << 10, 0U, 0U, 0U,
+                                               0U, true, wakeB,
+                                               specEstB) == 0U);
+
+    // -------------------------------------------------------------------------
+    // 2. Live-heap pinned-Young 3-cycle bounded convergence + zero-lag same-STW
+    //    `youngCleanHandle` caching + zero-allocBitmap fast path & invalidation
+    //    + transient 2-cycle unpin reclamation + non-VT root-pin negative
+    //    control (retains full `tenuringThreshold == 8`!).
+    // -------------------------------------------------------------------------
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    quiesceBgGcBegin();
+    uint8_t savedThresh = atomic_load_explicit(&helixHeap.tenuringThreshold,
+                                               memory_order_acquire);
+    uint8_t savedMaxPromo = helixHeap.maxPromotionAge;
+    uint32_t savedOldTrig = atomic_load_explicit(
+        &helixHeap.oldTriggerMinRegions, memory_order_acquire);
+    GC_ObjectTracerFn *savedTracer =
+        atomic_load_explicit(&helixHeap.objectTracer, memory_order_acquire);
+    helixHeap.maxPromotionAge = 8U;
+    atomic_store_explicit(&helixHeap.tenuringThreshold, 8U,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.oldTriggerMinRegions, helixHeap.maxRegions,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    quiesceBgGcEnd();
+
+    for (int i = 0; i < 4; i++) {
+        atomic_store_explicit(&test109Roots[i], 0U, memory_order_release);
+    }
+    scalanative_GC_add_roots(&test109Roots[0], &test109Roots[4]);
+    atomic_store_explicit(&test109TraceCalls, 0ULL, memory_order_release);
+
+    MockCapturedStack *pinStack =
+        (MockCapturedStack *)calloc(1U, sizeof(MockCapturedStack));
+    MockCapturedStack *transStack =
+        (MockCapturedStack *)calloc(1U, sizeof(MockCapturedStack));
+    assert(pinStack != NULL && transStack != NULL);
+
+    uint32_t pinReg = UINT32_MAX;
+    uint32_t transReg = UINT32_MAX;
+    uint32_t nonVtPinReg = UINT32_MAX;
+    uintptr_t pinMask = test109AllocPinnedYoungInOwner(
+        &test109Roots[0], pinStack, 109100ULL, &pinReg);
+    uintptr_t transMask = test109AllocPinnedYoungInOwner(
+        &test109Roots[1], transStack, 109200ULL, &transReg);
+    // Negative control: a Young region pinned ONLY by a non-VT conservative
+    // root (`test109Roots[2]`) must NOT prematurely tenure at age 3 when
+    // `tenuringThreshold == 8`!
+    test109AllocNonVtPinnedYoung(&test109Roots[2], 109300ULL, &nonVtPinReg);
+    assert(pinReg != transReg && pinReg != nonVtPinReg &&
+           transReg != nonVtPinReg);
+
+    // Cycle 1 (`age 0 -> 1`): all pinned Young regions stay YOUNG_SURVIVOR,
+    // neither VT owner caches `youngCleanHandle`.
+    test109AllocFreshDummyYoung(109901ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(atomic_load_explicit(&helixHeap.regions[pinReg].state,
+                                memory_order_acquire) ==
+           HELIX_REGION_YOUNG_SURVIVOR);
+    assert(atomic_load_explicit(&helixHeap.regions[pinReg].age,
+                                memory_order_acquire) == 1U);
+    assert(atomic_load_explicit(&helixHeap.regions[transReg].state,
+                                memory_order_acquire) ==
+           HELIX_REGION_YOUNG_SURVIVOR);
+    assert(atomic_load_explicit(&helixHeap.regions[nonVtPinReg].state,
+                                memory_order_acquire) ==
+           HELIX_REGION_YOUNG_SURVIVOR);
+    assert(atomic_load_explicit(&helixHeap.lastStwSpecialYoungSkipped,
+                                memory_order_acquire) == 0ULL);
+    uint64_t callsAfter1 =
+        atomic_load_explicit(&test109TraceCalls, memory_order_acquire);
+    assert(callsAfter1 == 2ULL);
+
+    // Cycle 2 (`age 1 -> 2`): keep `tenuringThreshold = 8` explicitly; ALL
+    // still remain YOUNG_SURVIVOR (`age == 2 < vtPinnedPromoAge == 3`), proving
+    // transient 1-2 cycle pins are NOT prematurely promoted!
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.tenuringThreshold, 8U,
+                          memory_order_release);
+    quiesceBgGcEnd();
+    test109AllocFreshDummyYoung(109902ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(atomic_load_explicit(&helixHeap.regions[pinReg].state,
+                                memory_order_acquire) ==
+           HELIX_REGION_YOUNG_SURVIVOR);
+    assert(atomic_load_explicit(&helixHeap.regions[pinReg].age,
+                                memory_order_acquire) == 2U);
+    assert(atomic_load_explicit(&helixHeap.regions[transReg].state,
+                                memory_order_acquire) ==
+           HELIX_REGION_YOUNG_SURVIVOR);
+    assert(atomic_load_explicit(&helixHeap.regions[nonVtPinReg].state,
+                                memory_order_acquire) ==
+           HELIX_REGION_YOUNG_SURVIVOR);
+    assert(atomic_load_explicit(&helixHeap.lastStwSpecialYoungSkipped,
+                                memory_order_acquire) == 0ULL);
+    uint64_t callsAfter2 =
+        atomic_load_explicit(&test109TraceCalls, memory_order_acquire);
+    assert(callsAfter2 == 4ULL);
+
+    // Unpin `transStack` after Cycle 2: proves transient 2-cycle pin reclaims
+    // cleanly to FREE on Cycle 3 while persistent VT `pinStack` converges to
+    // OLD and non-VT `nonVtPinReg` stays YOUNG_SURVIVOR (`age == 3 < 8`)!
+    test109ResumeOwner(&test109Roots[1], transStack);
+
+    // Cycle 3 (`age 2 -> 3 == vtPinnedPromoAge`, despite
+    // `tenuringThreshold=8`):
+    // - `transReg` MUST reclaim to FREE.
+    // - `pinReg` (VT-pinned) MUST tenure in-place to OLD.
+    // - `nonVtPinReg` (non-VT root-pinned) MUST stay YOUNG_SURVIVOR (`age ==
+    // 3`)
+    //   and MUST NOT prematurely promote to OLD!
+    // - `pinStack`'s owner MUST cache `youngCleanHandle` DURING Cycle 3 itself
+    //   (zero extra lag cycle!).
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.tenuringThreshold, 8U,
+                          memory_order_release);
+    quiesceBgGcEnd();
+    test109AllocFreshDummyYoung(109903ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(atomic_load_explicit(&helixHeap.regions[transReg].state,
+                                memory_order_acquire) == HELIX_REGION_FREE);
+    assert(atomic_load_explicit(&helixHeap.regions[pinReg].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+    assert(atomic_load_explicit(&helixHeap.regions[nonVtPinReg].state,
+                                memory_order_acquire) ==
+           HELIX_REGION_YOUNG_SURVIVOR);
+    assert(atomic_load_explicit(&helixHeap.regions[nonVtPinReg].age,
+                                memory_order_acquire) == 3U);
+    // Ephemeral `HELIX_REGION_FLAG_YOUNG_VT_PIN` MUST be 0 on EVERY committed
+    // region once Init-Young STW has released!
+    uint32_t comm109 = HelixHeap_CommittedRegions(&helixHeap);
+    for (uint32_t rId = 0U; rId < comm109; rId++) {
+        assert(!HelixRegion_HasFlag(&helixHeap.regions[rId],
+                                    HELIX_REGION_FLAG_YOUNG_VT_PIN));
+    }
+    uint64_t callsAfter3 =
+        atomic_load_explicit(&test109TraceCalls, memory_order_acquire);
+    assert(callsAfter3 == 5ULL);
+
+    // Release non-VT root so `nonVtPinReg` reclaims cleanly in Young on Cycle 4
+    // (zero Old pollution!), while VT `pinStack`'s owner hits the O(1)
+    // zero-allocBitmap `youngCleanHandle` fast path without invoking
+    // `test109ObjectTracer`!
+    atomic_store_explicit(&test109Roots[2], 0U, memory_order_release);
+    test109AllocFreshDummyYoung(109904ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(atomic_load_explicit(&helixHeap.regions[nonVtPinReg].state,
+                                memory_order_acquire) == HELIX_REGION_FREE);
+    assert(atomic_load_explicit(&test109TraceCalls, memory_order_acquire) ==
+           callsAfter3);
+    assert(atomic_load_explicit(&helixHeap.lastStwSpecialYoungSkipped,
+                                memory_order_acquire) >= 1ULL);
+    test109VerifyStackTarget(pinStack, pinMask, 109100ULL);
+    (void)transMask;
+
+    // Fast-path invalidation on resume: clearing `capturedStackBuf = NULL`
+    // MUST fall through the fast path, clear `youngCleanHandle`, bump
+    // `stwResumedSpecials`, and prune the entry!
+    test109ResumeOwner(&test109Roots[0], pinStack);
+    test109AllocFreshDummyYoung(109905ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(atomic_load_explicit(&helixHeap.stwResumedSpecials,
+                                memory_order_acquire) >= 1U);
+    assert(atomic_load_explicit(&helixHeap.lastStwSpecialYoungSkipped,
+                                memory_order_acquire) == 0ULL);
+
+    free(pinStack);
+    free(transStack);
+    scalanative_GC_remove_roots(&test109Roots[0], &test109Roots[4]);
+
+    // -------------------------------------------------------------------------
+    // 3. `HelixRoots_EffectiveCustomRootEnd` (`runtimeClassPoolUsed` clamping)
+    //    + single-threaded small-root Init-Young STW gate + zero diag overhead.
+    // -------------------------------------------------------------------------
+    {
+        void *poolBase = scalanative_runtime_class_pool();
+        size_t poolSize = scalanative_runtime_class_pool_size();
+        size_t poolUsed = scalanative_runtime_class_pool_used();
+        assert(poolBase != NULL && poolSize >= 4096U && poolUsed <= poolSize);
+        void *poolEnd = (uint8_t *)poolBase + poolSize;
+        void *effEnd = HelixRoots_EffectiveCustomRootEnd(poolBase, poolEnd);
+        assert(effEnd == (uint8_t *)poolBase + poolUsed);
+        if (poolUsed < poolSize) {
+            assert(effEnd < poolEnd);
+        }
+        // Non-pool custom ranges must remain completely untouched.
+        uintptr_t localBuf[4] = {0};
+        assert(HelixRoots_EffectiveCustomRootEnd(&localBuf[0], &localBuf[4]) ==
+               (void *)&localBuf[4]);
+
+        // With 0 specials and shallow main stack, exact stack measurement +
+        // runtimeClassPool clamping keeps Init-Young STW root scan on 1 worker.
+        test109AllocFreshDummyYoung(109906ULL);
+        scrubStackFrame();
+        assert(HelixCollector_CollectYoung(&helixHeap, true));
+        assert(atomic_load_explicit(&helixHeap.lastStwRootWorkers,
+                                    memory_order_acquire) == 1U);
+        if (HelixSynchronizer_DiagSlowStwNs() == 0ULL) {
+            assert(atomic_load_explicit(&helixHeap.lastStwDiagStackBytes,
+                                        memory_order_acquire) == 0ULL);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. `scalanative_GC_pthread_create`: movable `StableRef` handoff for both
+    //    exact managed objects and interior pointers + non-heap C bypass +
+    //    Managed->Unmanaged transition with zero `StableRef` / footprint leaks.
+    // -------------------------------------------------------------------------
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED) && !defined(_WIN32)
+    {
+        size_t activeBefore = atomic_load_explicit(
+            &helixHeap.stableRefs.activeCount, memory_order_acquire);
+        atomic_store_explicit(&test109ThreadStarted, 0U, memory_order_release);
+        for (int i = 0; i < 8; i++) {
+            atomic_store_explicit(&test109ThreadObserved[i], 0ULL,
+                                  memory_order_release);
+        }
+
+        pthread_t ths[8];
+        for (int i = 0; i < 4; i++) {
+            test109SpawnManagedArgThread(&ths[i], 109400ULL + (uint64_t)i,
+                                         false);
+            test109SpawnManagedArgThread(&ths[4 + i], 109500ULL + (uint64_t)i,
+                                         true);
+            // Force a Young GC right after spawning while child threads may
+            // still be bootstrapping through `helixProxyThreadStart`: `args`
+            // MUST survive relocation via `argsStableRef` without UAF!
+            scrubStackFrame();
+            HelixCollector_CollectYoung(&helixHeap, true);
+        }
+        for (int i = 0; i < 8; i++) {
+            assert(pthread_join(ths[i], NULL) == 0);
+        }
+        assert(atomic_load_explicit(&test109ThreadStarted,
+                                    memory_order_acquire) == 8U);
+        for (int i = 0; i < 4; i++) {
+            assert(atomic_load_explicit(&test109ThreadObserved[i],
+                                        memory_order_acquire) ==
+                   109400ULL + (uint64_t)i);
+            assert(atomic_load_explicit(&test109ThreadObserved[4 + i],
+                                        memory_order_acquire) ==
+                   109500ULL + (uint64_t)i);
+        }
+        // Non-heap C pointer argument bypasses StableRef cleanly.
+        Test109CArg cArg;
+        cArg.magic = 0xC0FFEE109ULL;
+        atomic_init(&cArg.observed, 0ULL);
+        pthread_t cTh;
+        assert(scalanative_GC_pthread_create(
+                   &cTh, NULL, test109NonHeapArgThreadFn, &cArg) == 0);
+        assert(pthread_join(cTh, NULL) == 0);
+        assert(atomic_load_explicit(&cArg.observed, memory_order_acquire) ==
+               0xC0FFEE109ULL);
+
+        assert(atomic_load_explicit(&helixHeap.stableRefs.activeCount,
+                                    memory_order_acquire) == activeBefore);
+    }
+#endif
+
+    // Restore heap settings and clean up with Full STW.
+    quiesceBgGcBegin();
+    helixHeap.maxPromotionAge = savedMaxPromo;
+    atomic_store_explicit(&helixHeap.tenuringThreshold, savedThresh,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.oldTriggerMinRegions, savedOldTrig,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.objectTracer, savedTracer,
+                          memory_order_release);
+    quiesceBgGcEnd();
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    printf("  [Test 109] PASS (pinned-Young 3-cycle convergence, zero-lag "
+           "youngCleanHandle fast path, runtimeClassPool clamping, STW root "
+           "gate & movable StableRef pthread handoff OK)\n");
+}

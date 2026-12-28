@@ -361,7 +361,8 @@ HELIX_INTERNAL int HelixRoots_GetThreadScanRanges(
 size_t HelixRoots_CollectLargeThreadStackChunks(MutatorThread *thread,
                                                 HelixStwRangeChunk *outChunks,
                                                 size_t maxChunks,
-                                                size_t *outAddedBytes) {
+                                                size_t *outAddedBytes,
+                                                size_t *outTotalStackBytes) {
     if (atomic_load_explicit(&thread->inHost, memory_order_acquire)) {
         return 0U;
     }
@@ -373,6 +374,9 @@ size_t HelixRoots_CollectLargeThreadStackChunks(MutatorThread *thread,
                                            &altStack, &altStackSize);
     size_t produced = 0U;
     size_t addedBytes = 0U;
+    size_t totalBytes = altStack != NULL ? altStackSize : 0U;
+    totalBytes += sizeof(thread->registersBuffer);
+    bool overflowed = false;
     for (int i = 0; i < nRanges; i++) {
         uintptr_t lo = 0U;
         uintptr_t hi = 0U;
@@ -380,13 +384,16 @@ size_t HelixRoots_CollectLargeThreadStackChunks(MutatorThread *thread,
             continue;
         }
         size_t span = (size_t)(hi - lo);
-        if (span <= HELIX_STW_RANGE_CHUNK_BYTES) {
+        totalBytes += span;
+        if (overflowed || outChunks == NULL ||
+            span <= HELIX_STW_RANGE_CHUNK_BYTES) {
             continue;
         }
         size_t need = (span + HELIX_STW_RANGE_CHUNK_BYTES - 1U) /
                       HELIX_STW_RANGE_CHUNK_BYTES;
         if (produced + need > maxChunks) {
-            return SIZE_MAX; // Overflow signal: caller falls back cleanly
+            overflowed = true;
+            continue;
         }
         for (uintptr_t p = lo; p < hi; p += HELIX_STW_RANGE_CHUNK_BYTES) {
             uintptr_t chunkEnd = p + HELIX_STW_RANGE_CHUNK_BYTES;
@@ -399,6 +406,12 @@ size_t HelixRoots_CollectLargeThreadStackChunks(MutatorThread *thread,
             produced++;
         }
         addedBytes += span;
+    }
+    if (outTotalStackBytes != NULL) {
+        *outTotalStackBytes += totalBytes;
+    }
+    if (overflowed) {
+        return SIZE_MAX; // Overflow signal: caller falls back cleanly
     }
     if (outAddedBytes != NULL) {
         *outAddedBytes += addedBytes;
@@ -500,8 +513,26 @@ static INLINE void scanCustomCompressed32(HelixRootScanCtx *ctx, uint32_t enc,
 }
 #endif
 
+void *HelixRoots_EffectiveCustomRootEnd(void *low, void *high) {
+    if (high <= low) {
+        return high;
+    }
+    uintptr_t rtPoolLo = (uintptr_t)scalanative_runtime_class_pool();
+    if (rtPoolLo != 0U && (uintptr_t)low == rtPoolLo) {
+        size_t poolSize = scalanative_runtime_class_pool_size();
+        if ((uintptr_t)high == rtPoolLo + poolSize) {
+            size_t used = scalanative_runtime_class_pool_used();
+            if (used < poolSize) {
+                return (void *)(rtPoolLo + used);
+            }
+        }
+    }
+    return high;
+}
+
 NO_SANITIZE void HelixRoots_ScanCustomRootRange(HelixRootScanCtx *ctx,
                                                 void *low, void *high) {
+    high = HelixRoots_EffectiveCustomRootEnd(low, high);
     if (high <= low) {
         return;
     }

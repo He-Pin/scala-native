@@ -70,6 +70,15 @@ void HelixRoots_ScanAllAndSpecialsSTW(HelixHeap *heap, bool pinRegions,
                                       HelixRootFilter filter,
                                       int32_t filterGroupId);
 
+// Extended Init-Young entry passing `pinnedTenureAge > 0` when `!oldActive`
+// so `youngCleanHandle` caching can classify a conservatively pinned Young
+// region that is guaranteed to tenure in-place to OLD before STW release on
+// the exact same cycle (zero extra rescan cycle).
+void HelixRoots_ScanAllAndSpecialsSTWEx(HelixHeap *heap, bool pinRegions,
+                                        HelixRootFilter filter,
+                                        int32_t filterGroupId,
+                                        uint8_t pinnedTenureAge);
+
 // Parallel STW root scan for `Init-Old-Mark STW` and `Full STW`: steals
 // mutator stacks, custom roots, and (when `scanSpecials` is true, e.g.
 // Init-Old-Mark SATB t=0 snapshot) specialObjects across already-spawned GC
