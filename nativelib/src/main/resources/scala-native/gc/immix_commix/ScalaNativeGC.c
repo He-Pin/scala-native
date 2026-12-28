@@ -205,9 +205,9 @@ size_t scalanative_GC_get_total_heapsize() { return Heap_getMemoryUsed(&heap); }
 // collection.
 size_t scalanative_GC_get_free_heapsize() {
     size_t total = Heap_getMemoryUsed(&heap);
-    size_t free = (size_t)atomic_load(&blockAllocator.freeBlockCount) *
-                  SPACE_USED_PER_BLOCK;
-    return free < total ? free : total;
+    uint64_t free64 = (uint64_t)atomic_load(&blockAllocator.freeBlockCount) *
+                      (uint64_t)SPACE_USED_PER_BLOCK;
+    return free64 < (uint64_t)total ? (size_t)free64 : total;
 }
 
 // The lock keeps the heap from growing or shrinking in between

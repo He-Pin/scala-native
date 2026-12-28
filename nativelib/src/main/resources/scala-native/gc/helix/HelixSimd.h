@@ -25,14 +25,31 @@
 #endif
 #endif
 
-#if !defined(HELIX_SIMD_TSAN) &&                                               \
+#if defined(HELIX_SIMD_TSAN) || defined(__CPROVER__) ||                        \
+    defined(__SANITIZE_MEMORY__) || defined(__SANITIZE_UNDEFINED__)
+#define HELIX_SIMD_ATOMIC_FALLBACK 1
+#elif defined(__has_feature)
+#if __has_feature(memory_sanitizer) ||                                         \
+    __has_feature(undefined_behavior_sanitizer)
+#define HELIX_SIMD_ATOMIC_FALLBACK 1
+#endif
+#endif
+
+#if defined(_MSC_VER)
+#include <string.h>
+#define HELIX_SIMD_MEMCPY(dst, src, n) memcpy((dst), (src), (n))
+#else
+#define HELIX_SIMD_MEMCPY(dst, src, n) __builtin_memcpy((dst), (src), (n))
+#endif
+
+#if !defined(HELIX_SIMD_TSAN) && !defined(__CPROVER__) &&                      \
     ((defined(__aarch64__) && defined(__ARM_NEON)) || defined(_M_ARM64))
 #define HELIX_SIMD_NEON 1
 #include <arm_neon.h>
-#elif !defined(HELIX_SIMD_TSAN) && defined(__AVX2__)
+#elif !defined(HELIX_SIMD_TSAN) && !defined(__CPROVER__) && defined(__AVX2__)
 #define HELIX_SIMD_AVX2 1
 #include <immintrin.h>
-#elif !defined(HELIX_SIMD_TSAN) &&                                             \
+#elif !defined(HELIX_SIMD_TSAN) && !defined(__CPROVER__) &&                    \
     (defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64))
 #define HELIX_SIMD_SSE2 1
 #if defined(__SSE4_2__)
@@ -40,6 +57,42 @@
 #else
 #include <emmintrin.h>
 #endif
+#endif
+
+// Sever C11 `_Atomic(T)` pointer provenance and surround concurrent SIMD
+// heuristic pre-filter reads with single-thread acquire/acq_rel compiler fences
+// so ThinLTO / FullLTO GVN & LICM cannot CSE, hoist, or alias non-atomic vector
+// loads against concurrent `_Atomic` RMWs (0 extra machine instructions). Under
+// TSan / MSan / UBSan / CBMC (`HELIX_SIMD_ATOMIC_FALLBACK`), concurrent
+// `_Atomic` readers fall back cleanly to standard `atomic_load_explicit` loops.
+static inline const void *helixSimdLaunderAtomicRead(const void *ptr) {
+    atomic_signal_fence(memory_order_acquire);
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__("" : "+r"(ptr));
+#endif
+    return ptr;
+}
+
+#if defined(HELIX_SIMD_AVX2)
+static inline __m256i helixSimdLoadu256(const void *ptr) {
+    __m256i v;
+    HELIX_SIMD_MEMCPY(&v, ptr, sizeof(v));
+    return v;
+}
+static inline void helixSimdStoreu256(void *ptr, __m256i v) {
+    HELIX_SIMD_MEMCPY(ptr, &v, sizeof(v));
+}
+#endif
+
+#if defined(HELIX_SIMD_SSE2) || defined(HELIX_SIMD_AVX2)
+static inline __m128i helixSimdLoadu128(const void *ptr) {
+    __m128i v;
+    HELIX_SIMD_MEMCPY(&v, ptr, sizeof(v));
+    return v;
+}
+static inline void helixSimdStoreu128(void *ptr, __m128i v) {
+    HELIX_SIMD_MEMCPY(ptr, &v, sizeof(v));
+}
 #endif
 
 _Static_assert(
@@ -54,9 +107,10 @@ static inline bool HelixSimd_SpanDiffAndMark(const _Atomic(uint64_t) *seenWords,
                                              uint64_t *scannedWords,
                                              uint64_t outDiff[16],
                                              uint64_t outScanned[16]) {
-#if defined(HELIX_SIMD_NEON)
+#if !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_NEON)
     atomic_thread_fence(memory_order_acquire);
-    const uint64_t *seen = (const uint64_t *)seenWords;
+    const uint64_t *seen =
+        (const uint64_t *)helixSimdLaunderAtomicRead((const void *)seenWords);
     uint64x2_t any = vdupq_n_u64(0);
     for (size_t i = 0; i < 16; i += 2) {
         uint64x2_t s = vld1q_u64(seen + i);
@@ -69,9 +123,10 @@ static inline bool HelixSimd_SpanDiffAndMark(const _Atomic(uint64_t) *seenWords,
         any = vorrq_u64(any, d);
     }
     return vmaxvq_u32(vreinterpretq_u32_u64(any)) != 0U;
-#elif defined(HELIX_SIMD_AVX2)
+#elif !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_AVX2)
     atomic_thread_fence(memory_order_acquire);
-    const uint64_t *seen = (const uint64_t *)seenWords;
+    const uint64_t *seen =
+        (const uint64_t *)helixSimdLaunderAtomicRead((const void *)seenWords);
     __m256i any = _mm256_setzero_si256();
     for (size_t i = 0; i < 16; i += 4) {
         __m256i s = _mm256_loadu_si256((const __m256i *)(seen + i));
@@ -84,9 +139,10 @@ static inline bool HelixSimd_SpanDiffAndMark(const _Atomic(uint64_t) *seenWords,
         any = _mm256_or_si256(any, d);
     }
     return _mm256_testz_si256(any, any) == 0;
-#elif defined(HELIX_SIMD_SSE2)
+#elif !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_SSE2)
     atomic_thread_fence(memory_order_acquire);
-    const uint64_t *seen = (const uint64_t *)seenWords;
+    const uint64_t *seen =
+        (const uint64_t *)helixSimdLaunderAtomicRead((const void *)seenWords);
     __m128i any = _mm_setzero_si128();
     for (size_t i = 0; i < 16; i += 2) {
         __m128i s = _mm_loadu_si128((const __m128i *)(seen + i));
@@ -121,8 +177,9 @@ static inline bool HelixSimd_SpanDiffAndMark(const _Atomic(uint64_t) *seenWords,
 // worker owning the span may concurrently write shared `scannedBitmap`.
 static inline bool HelixSimd_SpanHasPending(const _Atomic(uint64_t) *seenWords,
                                             const uint64_t localScanned[16]) {
-#if defined(HELIX_SIMD_NEON)
-    const uint64_t *seen = (const uint64_t *)seenWords;
+#if !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_NEON)
+    const uint64_t *seen =
+        (const uint64_t *)helixSimdLaunderAtomicRead((const void *)seenWords);
     uint64x2_t any = vdupq_n_u64(0);
     for (size_t i = 0; i < 16; i += 2) {
         uint64x2_t s = vld1q_u64(seen + i);
@@ -130,20 +187,22 @@ static inline bool HelixSimd_SpanHasPending(const _Atomic(uint64_t) *seenWords,
         any = vorrq_u64(any, vbicq_u64(s, c));
     }
     return vmaxvq_u32(vreinterpretq_u32_u64(any)) != 0U;
-#elif defined(HELIX_SIMD_AVX2)
-    const uint64_t *seen = (const uint64_t *)seenWords;
+#elif !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_AVX2)
+    const uint64_t *seen =
+        (const uint64_t *)helixSimdLaunderAtomicRead((const void *)seenWords);
     __m256i any = _mm256_setzero_si256();
     for (size_t i = 0; i < 16; i += 4) {
-        __m256i s = _mm256_loadu_si256((const __m256i *)(seen + i));
+        __m256i s = helixSimdLoadu256(seen + i);
         __m256i c = _mm256_loadu_si256((const __m256i *)(localScanned + i));
         any = _mm256_or_si256(any, _mm256_andnot_si256(c, s));
     }
     return _mm256_testz_si256(any, any) == 0;
-#elif defined(HELIX_SIMD_SSE2)
-    const uint64_t *seen = (const uint64_t *)seenWords;
+#elif !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_SSE2)
+    const uint64_t *seen =
+        (const uint64_t *)helixSimdLaunderAtomicRead((const void *)seenWords);
     __m128i any = _mm_setzero_si128();
     for (size_t i = 0; i < 16; i += 2) {
-        __m128i s = _mm_loadu_si128((const __m128i *)(seen + i));
+        __m128i s = helixSimdLoadu128(seen + i);
         __m128i c = _mm_loadu_si128((const __m128i *)(localScanned + i));
         any = _mm_or_si128(any, _mm_andnot_si128(c, s));
     }
@@ -236,9 +295,10 @@ static inline uint32_t
 HelixSimd_SpanDiffMarkAndCount(const _Atomic(uint64_t) *seenWords,
                                uint64_t *scannedWords, uint64_t outDiff[16],
                                uint64_t outScanned[16]) {
-#if defined(HELIX_SIMD_NEON)
+#if !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_NEON)
     atomic_thread_fence(memory_order_acquire);
-    const uint64_t *seen = (const uint64_t *)seenWords;
+    const uint64_t *seen =
+        (const uint64_t *)helixSimdLaunderAtomicRead((const void *)seenWords);
     uint8x16_t popAcc = vdupq_n_u8(0);
     for (size_t i = 0; i < 16; i += 2) {
         uint64x2_t s = vld1q_u64(seen + i);
@@ -251,9 +311,10 @@ HelixSimd_SpanDiffMarkAndCount(const _Atomic(uint64_t) *seenWords,
         popAcc = vaddq_u8(popAcc, vcntq_u8(vreinterpretq_u8_u64(d)));
     }
     return (uint32_t)vaddlvq_u8(popAcc);
-#elif defined(HELIX_SIMD_AVX2)
+#elif !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_AVX2)
     atomic_thread_fence(memory_order_acquire);
-    const uint64_t *seen = (const uint64_t *)seenWords;
+    const uint64_t *seen =
+        (const uint64_t *)helixSimdLaunderAtomicRead((const void *)seenWords);
     const __m256i lut =
         _mm256_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1,
                          1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
@@ -279,7 +340,7 @@ HelixSimd_SpanDiffMarkAndCount(const _Atomic(uint64_t) *seenWords,
     __m128i sum128 = _mm_add_epi64(lo128, hi128);
     __m128i total128 = _mm_add_epi64(sum128, _mm_srli_si128(sum128, 8));
     return (uint32_t)_mm_cvtsi128_si32(total128);
-#elif defined(HELIX_SIMD_SSE2)
+#elif !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_SSE2)
     if (!HelixSimd_SpanDiffAndMark(seenWords, scannedWords, outDiff,
                                    outScanned)) {
         return 0U;
@@ -1243,8 +1304,9 @@ static inline uint64_t HelixSimd_DeltaDirtyMask64(const uint8_t *snap,
 // and visits only non-zero CRDT lanes via `ctz32`.
 static inline uint32_t
 HelixSimd_CrdtNonZeroMask16(const _Atomic(uint32_t) *entries) {
-#if defined(HELIX_SIMD_NEON)
-    const uint32_t *e = (const uint32_t *)entries;
+#if !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_NEON)
+    const uint32_t *e =
+        (const uint32_t *)helixSimdLaunderAtomicRead((const void *)entries);
     uint32x4_t v0 = vld1q_u32(e + 0U);
     uint32x4_t v1 = vld1q_u32(e + 4U);
     uint32x4_t v2 = vld1q_u32(e + 8U);
@@ -1267,10 +1329,11 @@ HelixSimd_CrdtNonZeroMask16(const _Atomic(uint32_t) *entries) {
     uint16x8_t bits = vorrq_u16(vandq_u16(p07, vld1q_u16(kBits07)),
                                 vandq_u16(p8F, vld1q_u16(kBits8F)));
     return (uint32_t)vaddvq_u16(bits);
-#elif defined(HELIX_SIMD_AVX2)
-    const uint32_t *e = (const uint32_t *)entries;
-    __m256i v0 = _mm256_loadu_si256((const __m256i *)(e + 0U));
-    __m256i v1 = _mm256_loadu_si256((const __m256i *)(e + 8U));
+#elif !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_AVX2)
+    const uint32_t *e =
+        (const uint32_t *)helixSimdLaunderAtomicRead((const void *)entries);
+    __m256i v0 = helixSimdLoadu256(e + 0U);
+    __m256i v1 = helixSimdLoadu256(e + 8U);
     __m256i any = _mm256_or_si256(v0, v1);
     if (_mm256_testz_si256(any, any) != 0) {
         return 0U;
@@ -1283,12 +1346,13 @@ HelixSimd_CrdtNonZeroMask16(const _Atomic(uint32_t) *entries) {
                       _mm256_castsi256_ps(_mm256_cmpeq_epi32(v1, zero)))) &
                   0xFFU;
     return m0 | (m1 << 8);
-#elif defined(HELIX_SIMD_SSE2)
-    const uint32_t *e = (const uint32_t *)entries;
-    __m128i v0 = _mm_loadu_si128((const __m128i *)(e + 0U));
-    __m128i v1 = _mm_loadu_si128((const __m128i *)(e + 4U));
-    __m128i v2 = _mm_loadu_si128((const __m128i *)(e + 8U));
-    __m128i v3 = _mm_loadu_si128((const __m128i *)(e + 12U));
+#elif !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_SSE2)
+    const uint32_t *e =
+        (const uint32_t *)helixSimdLaunderAtomicRead((const void *)entries);
+    __m128i v0 = helixSimdLoadu128(e + 0U);
+    __m128i v1 = helixSimdLoadu128(e + 4U);
+    __m128i v2 = helixSimdLoadu128(e + 8U);
+    __m128i v3 = helixSimdLoadu128(e + 12U);
     __m128i any = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
     __m128i zero = _mm_setzero_si128();
     if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, zero)) == 0xFFFF) {
@@ -1323,22 +1387,28 @@ HelixSimd_CrdtNonZeroMask16(const _Atomic(uint32_t) *entries) {
 // (especially backward lookup across 256-512 KiB 4x Medium Super-Region
 // objects and sparse 64 KiB Old evacuation chunks).
 static inline bool HelixSimd_IsZeroWords8(const _Atomic(uint64_t) *words) {
-#if defined(HELIX_SIMD_NEON)
-    const uint64_t *p = (const uint64_t *)words;
+#if !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_NEON)
+    const uint64_t *p =
+        (const uint64_t *)helixSimdLaunderAtomicRead((const void *)words);
     uint64x2_t a0 = vorrq_u64(vld1q_u64(p + 0U), vld1q_u64(p + 2U));
     uint64x2_t a1 = vorrq_u64(vld1q_u64(p + 4U), vld1q_u64(p + 6U));
+    atomic_signal_fence(memory_order_acq_rel);
     return vmaxvq_u32(vreinterpretq_u32_u64(vorrq_u64(a0, a1))) == 0U;
-#elif defined(HELIX_SIMD_AVX2)
-    const uint64_t *p = (const uint64_t *)words;
-    __m256i a = _mm256_or_si256(_mm256_loadu_si256((const __m256i *)(p + 0U)),
-                                _mm256_loadu_si256((const __m256i *)(p + 4U)));
+#elif !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_AVX2)
+    const uint64_t *p =
+        (const uint64_t *)helixSimdLaunderAtomicRead((const void *)words);
+    __m256i a =
+        _mm256_or_si256(helixSimdLoadu256(p + 0U), helixSimdLoadu256(p + 4U));
+    atomic_signal_fence(memory_order_acq_rel);
     return _mm256_testz_si256(a, a) != 0;
-#elif defined(HELIX_SIMD_SSE2)
-    const uint64_t *p = (const uint64_t *)words;
-    __m128i a0 = _mm_or_si128(_mm_loadu_si128((const __m128i *)(p + 0U)),
-                              _mm_loadu_si128((const __m128i *)(p + 2U)));
-    __m128i a1 = _mm_or_si128(_mm_loadu_si128((const __m128i *)(p + 4U)),
-                              _mm_loadu_si128((const __m128i *)(p + 6U)));
+#elif !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_SSE2)
+    const uint64_t *p =
+        (const uint64_t *)helixSimdLaunderAtomicRead((const void *)words);
+    __m128i a0 =
+        _mm_or_si128(helixSimdLoadu128(p + 0U), helixSimdLoadu128(p + 2U));
+    __m128i a1 =
+        _mm_or_si128(helixSimdLoadu128(p + 4U), helixSimdLoadu128(p + 6U));
+    atomic_signal_fence(memory_order_acq_rel);
     __m128i any = _mm_or_si128(a0, a1);
     return _mm_movemask_epi8(_mm_cmpeq_epi8(any, _mm_setzero_si128())) ==
            0xFFFF;
@@ -1354,21 +1424,26 @@ static inline bool HelixSimd_IsZeroWords8(const _Atomic(uint64_t) *words) {
 
 // 64-byte (8 x uint64_t = 512 granules = 4 KiB heap) dead-alloc word detector:
 // returns an 8-bit mask where bit `k` is 1 iff
-// `(allocWords[k] & ~liveWords[k]) != 0ULL`. Uses unaligned vector loads across
-// NEON / AVX2 / pure SSE2 (relying on Helix's `-fno-strict-aliasing`, naturally
-// 8B-aligned 64-bit word non-tearing on x86_64/AArch64, and caller re-load +
-// `atomic_fetch_and_explicit` on every positive bit `k`) and falls back to
-// `atomic_load_explicit(..., memory_order_relaxed)` under TSan / CBMC.
+// `(allocWords[k] & ~liveWords[k]) != 0ULL`. Launders `_Atomic` pointer
+// provenance across acquire/acq_rel single-thread compiler fences and uses
+// `memcpy`-backed unaligned vector loads across NEON / AVX2 / pure SSE2 (LTO-
+// safe, naturally 8B-aligned 64-bit word non-tearing on x86_64/AArch64, and
+// caller re-loads via `atomic_load_explicit` + `atomic_fetch_and_explicit` on
+// every positive bit `k`), falling back cleanly to `atomic_load_explicit`
+// under TSan / MSan / UBSan / CBMC (`HELIX_SIMD_ATOMIC_FALLBACK`).
 static inline uint32_t
 HelixSimd_DeadAllocMask8(const _Atomic(uint64_t) *allocWords,
                          const _Atomic(uint64_t) *liveWords) {
-#if defined(HELIX_SIMD_NEON)
-    const uint64_t *a = (const uint64_t *)allocWords;
-    const uint64_t *l = (const uint64_t *)liveWords;
+#if !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_NEON)
+    const uint64_t *a =
+        (const uint64_t *)helixSimdLaunderAtomicRead((const void *)allocWords);
+    const uint64_t *l =
+        (const uint64_t *)helixSimdLaunderAtomicRead((const void *)liveWords);
     uint64x2_t d01 = vbicq_u64(vld1q_u64(a + 0U), vld1q_u64(l + 0U));
     uint64x2_t d23 = vbicq_u64(vld1q_u64(a + 2U), vld1q_u64(l + 2U));
     uint64x2_t d45 = vbicq_u64(vld1q_u64(a + 4U), vld1q_u64(l + 4U));
     uint64x2_t d67 = vbicq_u64(vld1q_u64(a + 6U), vld1q_u64(l + 6U));
+    atomic_signal_fence(memory_order_acq_rel);
     uint64x2_t any = vorrq_u64(vorrq_u64(d01, d23), vorrq_u64(d45, d67));
     if (vmaxvq_u32(vreinterpretq_u32_u64(any)) == 0U) {
         return 0U;
@@ -1386,15 +1461,16 @@ HelixSimd_DeadAllocMask8(const _Atomic(uint64_t) *allocWords,
     uint32x4_t bits = vorrq_u32(vandq_u32(m03, vld1q_u32(kBits03)),
                                 vandq_u32(m47, vld1q_u32(kBits47)));
     return vaddvq_u32(bits);
-#elif defined(HELIX_SIMD_AVX2)
-    const uint64_t *a = (const uint64_t *)allocWords;
-    const uint64_t *l = (const uint64_t *)liveWords;
-    __m256i d03 =
-        _mm256_andnot_si256(_mm256_loadu_si256((const __m256i *)(l + 0U)),
-                            _mm256_loadu_si256((const __m256i *)(a + 0U)));
-    __m256i d47 =
-        _mm256_andnot_si256(_mm256_loadu_si256((const __m256i *)(l + 4U)),
-                            _mm256_loadu_si256((const __m256i *)(a + 4U)));
+#elif !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_AVX2)
+    const uint64_t *a =
+        (const uint64_t *)helixSimdLaunderAtomicRead((const void *)allocWords);
+    const uint64_t *l =
+        (const uint64_t *)helixSimdLaunderAtomicRead((const void *)liveWords);
+    __m256i d03 = _mm256_andnot_si256(helixSimdLoadu256(l + 0U),
+                                      helixSimdLoadu256(a + 0U));
+    __m256i d47 = _mm256_andnot_si256(helixSimdLoadu256(l + 4U),
+                                      helixSimdLoadu256(a + 4U));
+    atomic_signal_fence(memory_order_acq_rel);
     __m256i any = _mm256_or_si256(d03, d47);
     if (_mm256_testz_si256(any, any) != 0) {
         return 0U;
@@ -1407,17 +1483,20 @@ HelixSimd_DeadAllocMask8(const _Atomic(uint64_t) *allocWords,
                       _mm256_castsi256_pd(_mm256_cmpeq_epi64(d47, zero)))) &
                   0xFU;
     return m0 | (m1 << 4);
-#elif defined(HELIX_SIMD_SSE2)
-    const uint64_t *a = (const uint64_t *)allocWords;
-    const uint64_t *l = (const uint64_t *)liveWords;
-    __m128i d01 = _mm_andnot_si128(_mm_loadu_si128((const __m128i *)(l + 0U)),
-                                   _mm_loadu_si128((const __m128i *)(a + 0U)));
-    __m128i d23 = _mm_andnot_si128(_mm_loadu_si128((const __m128i *)(l + 2U)),
-                                   _mm_loadu_si128((const __m128i *)(a + 2U)));
-    __m128i d45 = _mm_andnot_si128(_mm_loadu_si128((const __m128i *)(l + 4U)),
-                                   _mm_loadu_si128((const __m128i *)(a + 4U)));
-    __m128i d67 = _mm_andnot_si128(_mm_loadu_si128((const __m128i *)(l + 6U)),
-                                   _mm_loadu_si128((const __m128i *)(a + 6U)));
+#elif !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_SSE2)
+    const uint64_t *a =
+        (const uint64_t *)helixSimdLaunderAtomicRead((const void *)allocWords);
+    const uint64_t *l =
+        (const uint64_t *)helixSimdLaunderAtomicRead((const void *)liveWords);
+    __m128i d01 =
+        _mm_andnot_si128(helixSimdLoadu128(l + 0U), helixSimdLoadu128(a + 0U));
+    __m128i d23 =
+        _mm_andnot_si128(helixSimdLoadu128(l + 2U), helixSimdLoadu128(a + 2U));
+    __m128i d45 =
+        _mm_andnot_si128(helixSimdLoadu128(l + 4U), helixSimdLoadu128(a + 4U));
+    __m128i d67 =
+        _mm_andnot_si128(helixSimdLoadu128(l + 6U), helixSimdLoadu128(a + 6U));
+    atomic_signal_fence(memory_order_acq_rel);
     __m128i any = _mm_or_si128(_mm_or_si128(d01, d23), _mm_or_si128(d45, d67));
     __m128i zero = _mm_setzero_si128();
     if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, zero)) == 0xFFFF) {
@@ -1456,12 +1535,12 @@ HelixSimd_DeadAllocMask8(const _Atomic(uint64_t) *allocWords,
 
 // Region-exclusive STW 64-byte (8 x uint64_t) `allocBitmap &= liveBitmap`:
 // skips writeback completely if `(a & ~l) == 0` across all 8 words (preserving
-// MESI Shared cache lines); otherwise writes `a & l` via unaligned vector
-// stores with zero locked RMW instructions.
+// MESI Shared cache lines); otherwise writes `a & l` via `memcpy`-backed
+// unaligned vector stores with zero locked RMW instructions.
 static inline bool
 HelixSimd_IntersectBitmap8STW(_Atomic(uint64_t) *allocWords,
                               const _Atomic(uint64_t) *liveWords) {
-#if defined(HELIX_SIMD_NEON)
+#if !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_NEON)
     uint64_t *a = (uint64_t *)allocWords;
     const uint64_t *l = (const uint64_t *)liveWords;
     uint64x2_t a01 = vld1q_u64(a + 0U);
@@ -1485,33 +1564,33 @@ HelixSimd_IntersectBitmap8STW(_Atomic(uint64_t) *allocWords,
     vst1q_u64(a + 4U, vandq_u64(a45, l45));
     vst1q_u64(a + 6U, vandq_u64(a67, l67));
     return true;
-#elif defined(HELIX_SIMD_AVX2)
+#elif !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_AVX2)
     uint64_t *a = (uint64_t *)allocWords;
     const uint64_t *l = (const uint64_t *)liveWords;
-    __m256i a03 = _mm256_loadu_si256((const __m256i *)(a + 0U));
-    __m256i a47 = _mm256_loadu_si256((const __m256i *)(a + 4U));
-    __m256i l03 = _mm256_loadu_si256((const __m256i *)(l + 0U));
-    __m256i l47 = _mm256_loadu_si256((const __m256i *)(l + 4U));
+    __m256i a03 = helixSimdLoadu256(a + 0U);
+    __m256i a47 = helixSimdLoadu256(a + 4U);
+    __m256i l03 = helixSimdLoadu256(l + 0U);
+    __m256i l47 = helixSimdLoadu256(l + 4U);
     __m256i d03 = _mm256_andnot_si256(l03, a03);
     __m256i d47 = _mm256_andnot_si256(l47, a47);
     __m256i any = _mm256_or_si256(d03, d47);
     if (_mm256_testz_si256(any, any) != 0) {
         return false;
     }
-    _mm256_storeu_si256((__m256i *)(a + 0U), _mm256_and_si256(a03, l03));
-    _mm256_storeu_si256((__m256i *)(a + 4U), _mm256_and_si256(a47, l47));
+    helixSimdStoreu256(a + 0U, _mm256_and_si256(a03, l03));
+    helixSimdStoreu256(a + 4U, _mm256_and_si256(a47, l47));
     return true;
-#elif defined(HELIX_SIMD_SSE2)
+#elif !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_SSE2)
     uint64_t *a = (uint64_t *)allocWords;
     const uint64_t *l = (const uint64_t *)liveWords;
-    __m128i a01 = _mm_loadu_si128((const __m128i *)(a + 0U));
-    __m128i a23 = _mm_loadu_si128((const __m128i *)(a + 2U));
-    __m128i a45 = _mm_loadu_si128((const __m128i *)(a + 4U));
-    __m128i a67 = _mm_loadu_si128((const __m128i *)(a + 6U));
-    __m128i l01 = _mm_loadu_si128((const __m128i *)(l + 0U));
-    __m128i l23 = _mm_loadu_si128((const __m128i *)(l + 2U));
-    __m128i l45 = _mm_loadu_si128((const __m128i *)(l + 4U));
-    __m128i l67 = _mm_loadu_si128((const __m128i *)(l + 6U));
+    __m128i a01 = helixSimdLoadu128(a + 0U);
+    __m128i a23 = helixSimdLoadu128(a + 2U);
+    __m128i a45 = helixSimdLoadu128(a + 4U);
+    __m128i a67 = helixSimdLoadu128(a + 6U);
+    __m128i l01 = helixSimdLoadu128(l + 0U);
+    __m128i l23 = helixSimdLoadu128(l + 2U);
+    __m128i l45 = helixSimdLoadu128(l + 4U);
+    __m128i l67 = helixSimdLoadu128(l + 6U);
     __m128i d01 = _mm_andnot_si128(l01, a01);
     __m128i d23 = _mm_andnot_si128(l23, a23);
     __m128i d45 = _mm_andnot_si128(l45, a45);
@@ -1520,10 +1599,10 @@ HelixSimd_IntersectBitmap8STW(_Atomic(uint64_t) *allocWords,
     if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, _mm_setzero_si128())) == 0xFFFF) {
         return false;
     }
-    _mm_storeu_si128((__m128i *)(a + 0U), _mm_and_si128(a01, l01));
-    _mm_storeu_si128((__m128i *)(a + 2U), _mm_and_si128(a23, l23));
-    _mm_storeu_si128((__m128i *)(a + 4U), _mm_and_si128(a45, l45));
-    _mm_storeu_si128((__m128i *)(a + 6U), _mm_and_si128(a67, l67));
+    helixSimdStoreu128(a + 0U, _mm_and_si128(a01, l01));
+    helixSimdStoreu128(a + 2U, _mm_and_si128(a23, l23));
+    helixSimdStoreu128(a + 4U, _mm_and_si128(a45, l45));
+    helixSimdStoreu128(a + 6U, _mm_and_si128(a67, l67));
     return true;
 #else
     bool changed = false;

@@ -307,6 +307,9 @@ static const HelixTestEntry kHelixTests[] = {
     {"verify_policy",
      "test_old_region_bitmap_fastpath_sparse_lookahead_and_range_simd",
      test_old_region_bitmap_fastpath_sparse_lookahead_and_range_simd},
+    {"verify_policy",
+     "test_soft_phantom_cleaner_references_and_free_heapsize_clamp",
+     test_soft_phantom_cleaner_references_and_free_heapsize_clamp},
 };
 
 static bool g_bootNocacheEnabled = false;

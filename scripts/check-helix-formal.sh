@@ -448,6 +448,59 @@ verify_lean_spec() {
   shift 4
   local thms=("$@")
 
+  # Auto-discover all public top-level `theorem <Name>` declarations inside
+  # `spec_path` (tracking `namespace <NS>` / `end <NS>`) so newly added Lean 4
+  # theorems are always covered by `#print axioms` even if not manually listed.
+  local auto_thm existing dup
+  while IFS= read -r auto_thm; do
+    [[ -z "$auto_thm" ]] && continue
+    dup=0
+    for existing in ${thms[@]+"${thms[@]}"}; do
+      if [[ "$existing" == "$auto_thm" ]]; then
+        dup=1
+        break
+      fi
+    done
+    if [[ "$dup" -eq 0 ]]; then
+      thms+=("$auto_thm")
+    fi
+  done < <(awk '
+    /^[[:space:]]*namespace[[:space:]]+[A-Za-z0-9_.]+/ {
+      line = $0
+      sub(/^[[:space:]]*namespace[[:space:]]+/, "", line)
+      sub(/[[:space:]].*$/, "", line)
+      ns_depth++
+      ns_stack[ns_depth] = line
+      next
+    }
+    /^[[:space:]]*end[[:space:]]+[A-Za-z0-9_.]+/ {
+      line = $0
+      sub(/^[[:space:]]*end[[:space:]]+/, "", line)
+      sub(/[[:space:]].*$/, "", line)
+      if (ns_depth > 0 && ns_stack[ns_depth] == line) {
+        delete ns_stack[ns_depth]
+        ns_depth--
+      }
+      next
+    }
+    /^theorem[[:space:]]+[A-Za-z0-9_\047]+/ {
+      line = $0
+      sub(/^theorem[[:space:]]+/, "", line)
+      match(line, /^[A-Za-z0-9_\047]+/)
+      tname = substr(line, RSTART, RLENGTH)
+      prefix = ""
+      for (i = 1; i <= ns_depth; i++) {
+        prefix = prefix ns_stack[i] "."
+      }
+      print prefix tname
+    }
+  ' "$spec_path")
+
+  if [[ "${#thms[@]}" -eq 0 ]]; then
+    echo "ERROR: zero theorems discovered for '#print axioms' in $(basename "$spec_path")!" >&2
+    return 1
+  fi
+
   echo "$header"
   if [[ "$print_ver" == "1" ]]; then
     "$LEAN_BIN" --version
@@ -849,8 +902,9 @@ fi
 AP_PER_JVM_GIB=$(( (AP_XMX_MIB + 1024 + 1023) / 1024 ))
 [[ "$AP_PER_JVM_GIB" -lt 2 ]] && AP_PER_JVM_GIB=2
 
+TSA_CLANG="$(helix_detect_clang 2>/dev/null || true)"
 HAS_CLANG=0
-if command -v clang >/dev/null 2>&1; then
+if [[ -n "$TSA_CLANG" ]] && "$TSA_CLANG" --version 2>/dev/null | grep -qi clang; then
   HAS_CLANG=1
 elif [[ "$REQUIRE_ALL_FORMAL" == "1" || "$REQUIRE_TSA" == "1" ]]; then
   echo "ERROR: clang not found for -Wthread-safety gate (REQUIRE_ALL_FORMAL=${REQUIRE_ALL_FORMAL}, REQUIRE_TSA=${REQUIRE_TSA})." >&2
@@ -1038,42 +1092,63 @@ run_stage_4b_mca() {
   PYTHON="$FORMAL_PY" "$MCA_SH_GATE"
 }
 
+run_optional_gate_with_marker() {
+  local marker_name="$1"
+  local skip_regex="$2"
+  shift 2
+  rm -f "$FORMAL_RUN_DIR/ran_${marker_name}"
+  local out_log="$FORMAL_RUN_DIR/opt_${marker_name}.out"
+  set +e
+  "$@" >"$out_log" 2>&1
+  local rc=$?
+  set -e
+  cat "$out_log"
+  if [[ "$rc" -ne 0 ]]; then
+    return "$rc"
+  fi
+  if ! grep -Eq "$skip_regex" "$out_log"; then
+    touch "$FORMAL_RUN_DIR/ran_${marker_name}"
+  fi
+}
+
 run_stage_4c_genmc() {
   echo "=== [4c/5] Layer 6 GenMC RC11/ARMv8 DPOR Weak-Memory Gate ==="
   if [[ "$MODE" == "quick" ]]; then
-    GENMC_JOBS="$GENMC_SUB_JOBS" GENMC_MODELS="${GENMC_MODELS:-rc11}" "$GENMC_SH_GATE"
+    run_optional_gate_with_marker "genmc" "Optional — Not Installed"       env GENMC_JOBS="$GENMC_SUB_JOBS" GENMC_MODELS="${GENMC_MODELS:-rc11}" "$GENMC_SH_GATE"
   else
-    GENMC_JOBS="$GENMC_SUB_JOBS" GENMC_MODELS="${GENMC_MODELS:-rc11 arm8}" "$GENMC_SH_GATE"
+    run_optional_gate_with_marker "genmc" "Optional — Not Installed"       env GENMC_JOBS="$GENMC_SUB_JOBS" GENMC_MODELS="${GENMC_MODELS:-rc11 arm8}" "$GENMC_SH_GATE"
   fi
 }
 
 run_stage_4d_tsa() {
   echo "=== [4d/5] Zero-Drift Compile-Time TSA, CBMC, Mixed-Size herd7 & libFuzzer Gates ==="
+  rm -f "$FORMAL_RUN_DIR/ran_tsa"
   if [[ "$HAS_CLANG" -eq 1 ]]; then
-    HELIX_TSA_JOBS="$TSA_SUB_JOBS" "$TSA_SH_GATE"
+    CC="$TSA_CLANG" HELIX_TSA_JOBS="$TSA_SUB_JOBS" "$TSA_SH_GATE"
+    touch "$FORMAL_RUN_DIR/ran_tsa"
   else
     echo "  [Thread-Safety Gate] SKIPPED (clang not found; set REQUIRE_ALL_FORMAL=1 to fail-closed)."
   fi
 }
 
 run_stage_4d_cbmc() {
-  CBMC_JOBS="$CBMC_SUB_JOBS" CBMC_HEAVY_JOBS="$CBMC_SUB_HEAVY" "$CBMC_SH_GATE"
+  run_optional_gate_with_marker "cbmc" "Optional — Not Installed"     env CBMC_JOBS="$CBMC_SUB_JOBS" CBMC_HEAVY_JOBS="$CBMC_SUB_HEAVY" "$CBMC_SH_GATE"
 }
 
 run_stage_4d_herd7() {
-  HERD7_JOBS="$HERD7_SUB_JOBS" "$HERD7_SH_GATE"
+  run_optional_gate_with_marker "herd7" "Optional — Not Installed"     env HERD7_JOBS="$HERD7_SUB_JOBS" "$HERD7_SH_GATE"
 }
 
 run_stage_4d_fuzz_wide() {
   if [[ "$MODE" == "quick" ]]; then
-    FUZZ_RUNS="${FUZZ_RUNS:-200}" "$LIBFUZZER_SH_GATE"
+    run_optional_gate_with_marker "fuzz_wide" "Optional — Not Installed"       env FUZZ_RUNS="${FUZZ_RUNS:-200}" "$LIBFUZZER_SH_GATE"
   else
-    FUZZ_RUNS="${FUZZ_RUNS:-400}" "$LIBFUZZER_SH_GATE"
+    run_optional_gate_with_marker "fuzz_wide" "Optional — Not Installed"       env FUZZ_RUNS="${FUZZ_RUNS:-400}" "$LIBFUZZER_SH_GATE"
   fi
 }
 
 run_stage_4d_fuzz_compressed() {
-  FUZZ_RUNS="${FUZZ_RUNS:-400}" "$LIBFUZZER_SH_GATE" --compressed
+  run_optional_gate_with_marker "fuzz_comp" "Optional — Not Installed"     env FUZZ_RUNS="${FUZZ_RUNS:-400}" "$LIBFUZZER_SH_GATE" --compressed
 }
 
 run_stage_5a_safety_check() {
@@ -1554,13 +1629,41 @@ else
   echo "[FORMAL DAG] Completed all ${DAG_COUNT} verification tasks in ${DAG_TOTAL_S}s." >&2
 fi
 
+GENMC_RAN=0
+[[ -f "$FORMAL_RUN_DIR/ran_genmc" ]] && GENMC_RAN=1
 HERD7_RAN=0
-if [[ -n "${HERD7_BIN:-}" && -x "${HERD7_BIN:-}" ]] || command -v herd7 >/dev/null 2>&1 || [[ -x "$HOME/.opam/default/bin/herd7" ]]; then
-  HERD7_RAN=1
-fi
-if [[ "$GENMC_RAN" -eq 1 && "$HERD7_RAN" -eq 1 ]]; then
-  echo "ALL HELIX GC 7-LAYER FORMAL SAFETY, QUANTITATIVE & WEAK-MEMORY CHECKS PASSED."
+[[ -f "$FORMAL_RUN_DIR/ran_herd7" ]] && HERD7_RAN=1
+TSA_RAN=0
+[[ -f "$FORMAL_RUN_DIR/ran_tsa" ]] && TSA_RAN=1
+CBMC_RAN=0
+[[ -f "$FORMAL_RUN_DIR/ran_cbmc" ]] && CBMC_RAN=1
+LIBFUZZER_RAN=0
+if [[ "$MODE" == "quick" ]]; then
+  [[ -f "$FORMAL_RUN_DIR/ran_fuzz_wide" ]] && LIBFUZZER_RAN=1
 else
+  [[ -f "$FORMAL_RUN_DIR/ran_fuzz_wide" && -f "$FORMAL_RUN_DIR/ran_fuzz_comp" ]] && LIBFUZZER_RAN=1
+fi
+
+if [[ "$TSA_RAN" -eq 1 && "$CBMC_RAN" -eq 1 && "$LIBFUZZER_RAN" -eq 1 && "$GENMC_RAN" -eq 1 && "$HERD7_RAN" -eq 1 ]]; then
+  echo "ALL HELIX GC 7-LAYER FORMAL SAFETY, QUANTITATIVE & WEAK-MEMORY CHECKS PASSED."
+elif [[ "$TSA_RAN" -eq 1 && "$CBMC_RAN" -eq 1 && "$LIBFUZZER_RAN" -eq 1 ]]; then
   echo "WARNING [OPTIONAL WEAK-MEMORY TOOLS SKIPPED]: genmc_ran=${GENMC_RAN}, herd7_ran=${HERD7_RAN} (pass REQUIRE_ALL_FORMAL=1 to fail-closed; separate-lockWord weak-memory handoff was verified via Lean 4 + Apalache TLA+ + CBMC real-C)." >&2
   echo "HELIX GC LAYERS 1-5 & REAL-C CBMC/TSA/LIBFUZZER PASSED (optional skipped: genmc_ran=${GENMC_RAN}, herd7_ran=${HERD7_RAN})."
+else
+  RAN_REAL_C=()
+  SKIPPED_TOOLS=()
+  if [[ "$TSA_RAN" -eq 1 ]]; then RAN_REAL_C+=("TSA"); else SKIPPED_TOOLS+=("TSA"); fi
+  if [[ "$CBMC_RAN" -eq 1 ]]; then RAN_REAL_C+=("CBMC"); else SKIPPED_TOOLS+=("CBMC"); fi
+  if [[ "$LIBFUZZER_RAN" -eq 1 ]]; then RAN_REAL_C+=("LIBFUZZER"); else SKIPPED_TOOLS+=("LIBFUZZER"); fi
+  [[ "$GENMC_RAN" -eq 0 ]] && SKIPPED_TOOLS+=("GENMC")
+  [[ "$HERD7_RAN" -eq 0 ]] && SKIPPED_TOOLS+=("HERD7")
+  if [[ "${#RAN_REAL_C[@]}" -gt 0 ]]; then
+    RAN_REAL_C_STR="$(IFS=/; echo "${RAN_REAL_C[*]}")"
+    REAL_C_CLAUSE=" & REAL-C ${RAN_REAL_C_STR}"
+  else
+    REAL_C_CLAUSE=""
+  fi
+  SKIPPED_STR="$(IFS=,; echo "${SKIPPED_TOOLS[*]}")"
+  echo "WARNING [OPTIONAL LAYER-6/7 FORMAL TOOLS SKIPPED]: tsa_ran=${TSA_RAN}, cbmc_ran=${CBMC_RAN}, libfuzzer_ran=${LIBFUZZER_RAN}, genmc_ran=${GENMC_RAN}, herd7_ran=${HERD7_RAN} (skipped: ${SKIPPED_STR}; INCOMPLETE Layer-6/7 coverage — pass REQUIRE_ALL_FORMAL=1 to fail-closed)." >&2
+  echo "HELIX GC LAYERS 1-5${REAL_C_CLAUSE} VERIFIED [PARTIAL — SKIPPED OPTIONAL GATES: ${SKIPPED_STR}] (tsa_ran=${TSA_RAN}, cbmc_ran=${CBMC_RAN}, libfuzzer_ran=${LIBFUZZER_RAN}, genmc_ran=${GENMC_RAN}, herd7_ran=${HERD7_RAN})."
 fi
