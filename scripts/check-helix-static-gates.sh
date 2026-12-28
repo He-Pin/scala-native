@@ -302,6 +302,40 @@ else
   fi
   helix_check_linker_warnings "$EH_LINK_LOG" "eh_inflight_root_test"
   "$EH_BIN"
+
+  EH_HELIX_BIN="$TMPWORK/eh_inflight_root_test_helix"
+  EH_HELIX_LINK_LOG="$TMPWORK/eh_helix_link.log"
+  if ! "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+    -DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_POST_OPT_SP \
+    "${EH_LINK_FLAGS[@]+"${EH_LINK_FLAGS[@]}"}" \
+    -I"$ROOT/nativelib/src/main/resources/scala-native" \
+    -I"$ROOT/nativelib/src/main/resources/scala-native/gc" \
+    -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
+    "$ROOT/nativelib/src/test/c/eh_inflight_root_test.c" \
+    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/GCHooks.c" \
+    -lpthread -o "$EH_HELIX_BIN" >"$EH_HELIX_LINK_LOG" 2>&1; then
+    cat "$EH_HELIX_LINK_LOG" >&2
+    exit 1
+  fi
+  helix_check_linker_warnings "$EH_HELIX_LINK_LOG" "eh_inflight_root_test_helix"
+  "$EH_HELIX_BIN"
+
+  EH_TOKEN_BIN="$TMPWORK/eh_inflight_root_test_token_lp"
+  EH_TOKEN_LINK_LOG="$TMPWORK/eh_token_lp_link.log"
+  if ! "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+    -DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_TOKEN_LP -DSCALANATIVE_HELIX_POST_OPT_SP \
+    "${EH_LINK_FLAGS[@]+"${EH_LINK_FLAGS[@]}"}" \
+    -I"$ROOT/nativelib/src/main/resources/scala-native" \
+    -I"$ROOT/nativelib/src/main/resources/scala-native/gc" \
+    -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
+    "$ROOT/nativelib/src/test/c/eh_inflight_root_test.c" \
+    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/GCHooks.c" \
+    -lpthread -o "$EH_TOKEN_BIN" >"$EH_TOKEN_LINK_LOG" 2>&1; then
+    cat "$EH_TOKEN_LINK_LOG" >&2
+    exit 1
+  fi
+  helix_check_linker_warnings "$EH_TOKEN_LINK_LOG" "eh_inflight_root_test_token_lp"
+  "$EH_TOKEN_BIN"
 fi
 
 echo ""
@@ -405,6 +439,20 @@ if bad:
         sys.stderr.write("  " + b + "\n")
     sys.exit(1)
 PY
+
+  "$CXX_CAND" -std=c++14 -fsyntax-only -Wall -Wextra -Werror -Wno-unused-parameter \
+    -DSCALANATIVE_USING_CPP_EXCEPTIONS -DSCALANATIVE_GC_HELIX \
+    -I"$ROOT/nativelib/src/main/resources/scala-native" \
+    -I"$ROOT/nativelib/src/main/resources/scala-native/gc" \
+    -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
+    "$ROOT/nativelib/src/main/resources/scala-native/eh.cpp"
+  "$CXX_CAND" -std=c++14 -fsyntax-only -Wall -Wextra -Werror -Wno-unused-parameter \
+    -DSCALANATIVE_USING_CPP_EXCEPTIONS -DSCALANATIVE_GC_HELIX \
+    -DSCALANATIVE_HELIX_TOKEN_LP -DSCALANATIVE_HELIX_POST_OPT_SP \
+    -I"$ROOT/nativelib/src/main/resources/scala-native" \
+    -I"$ROOT/nativelib/src/main/resources/scala-native/gc" \
+    -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
+    "$ROOT/nativelib/src/main/resources/scala-native/eh.cpp"
 
   "$CXX_CAND" -std=c++14 -O2 -fno-exceptions -fno-rtti -fno-omit-frame-pointer \
     -D_LIBUNWIND_IS_NATIVE_ONLY \

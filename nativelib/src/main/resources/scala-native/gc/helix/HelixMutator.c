@@ -100,27 +100,247 @@ void HelixMutatorThreads_UnlockWrite(void) {
     }
 }
 
-void scalanative_helix_push_stack_roots(HelixStackRootFrame *frame,
-                                        void **slots, uint64_t count) {
-    MutatorThread *self = currentMutatorThread;
-    if (self == NULL || frame == NULL) {
+NO_SANITIZE static inline bool
+helixStackRootFrameHeaderValid(const HelixStackRootFrame *frame) {
+    return HelixMutator_IsStackRootFrameHeaderValid(frame);
+}
+
+static int helixShadowFindIndex(const MutatorThread *thread,
+                                const HelixStackRootFrame *target) {
+    if (thread == NULL || target == NULL) {
+        return -1;
+    }
+    uint32_t depth = thread->stackRootShadowDepth;
+    if (depth > HELIX_STACK_ROOT_SHADOW_CAP) {
+        depth = HELIX_STACK_ROOT_SHADOW_CAP;
+    }
+    for (int i = (int)depth - 1; i >= 0; i--) {
+        if (thread->stackRootShadow[i] == target) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+NO_SANITIZE static bool
+helixPrefixContainsNode(const HelixStackRootFrame *head,
+                        const HelixStackRootFrame *stopBefore,
+                        const HelixStackRootFrame *cand) {
+    const HelixStackRootFrame *cur = head;
+    for (uint32_t step = 0U;
+         cur != NULL && cur != stopBefore && step < HELIX_STACK_ROOT_SHADOW_CAP;
+         step++) {
+        if (cur == cand) {
+            return true;
+        }
+        if (!helixStackRootFrameHeaderValid(cur)) {
+            break;
+        }
+        cur = cur->prev;
+    }
+    return false;
+}
+
+NO_SANITIZE static void helixRebuildShadowFromChain(MutatorThread *thread,
+                                                    HelixStackRootFrame *head) {
+    if (thread == NULL) {
         return;
     }
-    // Prune any stale frames left behind by exception unwinding, longjmp, or
-    // re-push of the same loop-scoped slot (downward-growing stacks).
-    HelixStackRootFrame *prev = self->stackRootFrames;
-    bool frameInSeg = HelixMutator_InActiveStackSegment(self, (uintptr_t)frame);
-    while (prev != NULL &&
-           (prev == frame ||
-            (frameInSeg &&
-             HelixMutator_InActiveStackSegment(self, (uintptr_t)prev) &&
-             (uintptr_t)prev <= (uintptr_t)frame))) {
-        prev = prev->prev;
+    thread->stackRootShadowDepth = 0U;
+    if (head == NULL) {
+        return;
     }
-    frame->prev = prev;
+    HelixStackRootFrame *rev[HELIX_STACK_ROOT_SHADOW_CAP];
+    uint32_t n = 0U;
+    HelixStackRootFrame *cur = head;
+    while (cur != NULL && n < HELIX_STACK_ROOT_SHADOW_CAP) {
+        if (!helixStackRootFrameHeaderValid(cur)) {
+            break;
+        }
+        bool dup = false;
+        for (uint32_t i = 0U; i < n; i++) {
+            if (rev[i] == cur) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            break;
+        }
+        rev[n++] = cur;
+        cur = cur->prev;
+    }
+    for (uint32_t i = 0U; i < n; i++) {
+        thread->stackRootShadow[i] = rev[n - 1U - i];
+    }
+    thread->stackRootShadowDepth = n;
+}
+
+static void helixShadowTruncateAt(MutatorThread *thread,
+                                  const HelixStackRootFrame *frame) {
+    int idx = helixShadowFindIndex(thread, frame);
+    if (idx >= 0) {
+        thread->stackRootShadowDepth = (uint32_t)idx;
+    }
+}
+
+NO_SANITIZE bool HelixMutator_RecoverStackRootFromShadow(
+    MutatorThread *thread, const HelixStackRootFrame *brokenOrDead,
+    uintptr_t floorSp, bool strictAbove, uintptr_t lastInSeg,
+    HelixStackRootFrame **outNext) {
+    if (outNext != NULL) {
+        *outNext = NULL;
+    }
+    int idx = helixShadowFindIndex(thread, brokenOrDead);
+    if (idx < 0) {
+        return false;
+    }
+    for (int j = idx - 1; j >= 0; j--) {
+        HelixStackRootFrame *cand = thread->stackRootShadow[j];
+        if (!helixStackRootFrameHeaderValid(cand)) {
+            continue;
+        }
+        uintptr_t candAddr = (uintptr_t)cand;
+        if (HelixMutator_InActiveStackSegment(thread, candAddr)) {
+            if (floorSp != 0U) {
+                if (strictAbove ? (candAddr <= floorSp)
+                                : (candAddr < floorSp)) {
+                    continue;
+                }
+            }
+            if (lastInSeg != 0U && candAddr <= lastInSeg) {
+                continue;
+            }
+        } else if (helixPrefixContainsNode(thread->stackRootFrames,
+                                           brokenOrDead, cand)) {
+            continue;
+        }
+        thread->stackRootShadowDepth = (uint32_t)(j + 1);
+        if (outNext != NULL) {
+            *outNext = cand;
+        }
+        return true;
+    }
+    thread->stackRootShadowDepth = 0U;
+    return true;
+}
+
+NO_SANITIZE void scalanative_helix_push_stack_roots(HelixStackRootFrame *frame,
+                                                    void **slots,
+                                                    uint64_t count) {
+    MutatorThread *self = currentMutatorThread;
+    if (self == NULL || frame == NULL ||
+        (((uintptr_t)frame & (sizeof(void *) - 1U)) != 0U)) {
+        return;
+    }
+    assert(count <= HELIX_STACK_ROOT_FRAME_MAX_SLOTS);
+    if (count > HELIX_STACK_ROOT_FRAME_MAX_SLOTS) {
+        return;
+    }
+    if (count > 0ULL &&
+        (slots == NULL || (((uintptr_t)slots & (sizeof(void *) - 1U)) != 0U))) {
+        return;
+    }
+    if (self->stackRootFrames == NULL) {
+        self->stackRootShadowDepth = 0U;
+    } else if (helixShadowFindIndex(self, self->stackRootFrames) < 0) {
+        helixRebuildShadowFromChain(self, self->stackRootFrames);
+    }
+    // Prune any stale in-segment frames at or below `frame` left behind by
+    // exception unwinding, longjmp, or re-push of the same loop-scoped slot
+    // (downward-growing stacks), recovering outer live frames from
+    // `stackRootShadow` even if an unwound frame was already overwritten.
+    bool frameInSeg = HelixMutator_InActiveStackSegment(self, (uintptr_t)frame);
+    uintptr_t floorAddr = frameInSeg ? (uintptr_t)frame : 0U;
+    HelixStackRootFrame **link = &self->stackRootFrames;
+    size_t steps = 0U;
+    uintptr_t lastInSeg = 0U;
+    while (*link != NULL) {
+        if (++steps > HELIX_STACK_ROOT_FRAME_MAX_CHAIN) {
+            *link = NULL;
+            break;
+        }
+        HelixStackRootFrame *cur = *link;
+        if (cur == frame) {
+            HelixStackRootFrame *next = NULL;
+            if (HelixMutator_RecoverStackRootFromShadow(
+                    self, cur, floorAddr, frameInSeg, lastInSeg, &next)) {
+                *link = next;
+            } else {
+                *link = helixStackRootFrameHeaderValid(cur) ? cur->prev : NULL;
+            }
+            continue;
+        }
+        if (!helixStackRootFrameHeaderValid(cur)) {
+            HelixStackRootFrame *next = NULL;
+            if (HelixMutator_RecoverStackRootFromShadow(
+                    self, cur, floorAddr, frameInSeg, lastInSeg, &next)) {
+                *link = next;
+                continue;
+            }
+            *link = NULL;
+            break;
+        }
+        uintptr_t curAddr = (uintptr_t)cur;
+        if (HelixMutator_InActiveStackSegment(self, curAddr)) {
+            if (frameInSeg && curAddr <= (uintptr_t)frame) {
+                HelixStackRootFrame *next = NULL;
+                if (HelixMutator_RecoverStackRootFromShadow(
+                        self, cur, (uintptr_t)frame, true, lastInSeg, &next)) {
+                    *link = next;
+                } else {
+                    *link = cur->prev;
+                }
+                continue;
+            }
+            if (lastInSeg != 0U && curAddr <= lastInSeg) {
+                HelixStackRootFrame *next = NULL;
+                if (HelixMutator_RecoverStackRootFromShadow(
+                        self, cur, floorAddr, frameInSeg, lastInSeg, &next)) {
+                    *link = next;
+                    continue;
+                }
+                *link = NULL;
+                break;
+            }
+            lastInSeg = curAddr;
+        }
+        link = &cur->prev;
+    }
+    frame->prev = self->stackRootFrames;
     frame->count = count;
     frame->slots = slots;
     self->stackRootFrames = frame;
+
+    uint32_t out = 0U;
+    uint32_t curDepth = self->stackRootShadowDepth;
+    if (curDepth > HELIX_STACK_ROOT_SHADOW_CAP) {
+        curDepth = HELIX_STACK_ROOT_SHADOW_CAP;
+    }
+    for (uint32_t i = 0U; i < curDepth; i++) {
+        HelixStackRootFrame *e = self->stackRootShadow[i];
+        if (e == frame) {
+            continue;
+        }
+        if (frameInSeg &&
+            HelixMutator_InActiveStackSegment(self, (uintptr_t)e) &&
+            (uintptr_t)e <= (uintptr_t)frame) {
+            continue;
+        }
+        self->stackRootShadow[out++] = e;
+    }
+    if (out < HELIX_STACK_ROOT_SHADOW_CAP) {
+        self->stackRootShadow[out++] = frame;
+        self->stackRootShadowDepth = out;
+    } else {
+        const uint32_t keepBase = 16U;
+        memmove(&self->stackRootShadow[keepBase],
+                &self->stackRootShadow[keepBase + 1U],
+                (HELIX_STACK_ROOT_SHADOW_CAP - keepBase - 1U) *
+                    sizeof(HelixStackRootFrame *));
+        self->stackRootShadow[HELIX_STACK_ROOT_SHADOW_CAP - 1U] = frame;
+        self->stackRootShadowDepth = HELIX_STACK_ROOT_SHADOW_CAP;
+    }
 }
 
 void scalanative_helix_pop_stack_roots(HelixStackRootFrame *frame) {
@@ -128,11 +348,93 @@ void scalanative_helix_pop_stack_roots(HelixStackRootFrame *frame) {
     if (self == NULL || frame == NULL) {
         return;
     }
-    if (self->stackRootFrames == frame ||
-        (self->stackRootFrames != NULL &&
-         (uintptr_t)self->stackRootFrames <= (uintptr_t)frame)) {
+    if (self->stackRootFrames == frame) {
+        if (self->stackRootShadowDepth > 0U &&
+            self->stackRootShadowDepth <= HELIX_STACK_ROOT_SHADOW_CAP &&
+            self->stackRootShadow[self->stackRootShadowDepth - 1U] == frame) {
+            self->stackRootShadowDepth--;
+        } else {
+            helixShadowTruncateAt(self, frame);
+        }
         self->stackRootFrames = frame->prev;
+        frame->prev = NULL;
         frame->slots = NULL;
+        frame->count = 0U;
+        return;
+    }
+    if (frame->slots != NULL && self->stackRootFrames != NULL &&
+        HelixMutator_InActiveStackSegment(self, (uintptr_t)frame) &&
+        HelixMutator_InActiveStackSegment(self,
+                                          (uintptr_t)self->stackRootFrames) &&
+        (uintptr_t)self->stackRootFrames < (uintptr_t)frame) {
+        helixShadowTruncateAt(self, frame);
+        self->stackRootFrames = frame->prev;
+        frame->prev = NULL;
+        frame->slots = NULL;
+        frame->count = 0U;
+    }
+}
+
+NO_SANITIZE void scalanative_helix_prune_stack_roots_below(uintptr_t floorSp) {
+    MutatorThread *self = currentMutatorThread;
+    if (self == NULL || floorSp == 0U) {
+        return;
+    }
+    if (self->stackRootFrames == NULL) {
+        self->stackRootShadowDepth = 0U;
+        return;
+    }
+    if (!HelixMutator_InActiveStackSegment(self, floorSp)) {
+        return;
+    }
+    HelixStackRootFrame **link = &self->stackRootFrames;
+    size_t steps = 0U;
+    uintptr_t lastInSeg = 0U;
+    while (*link != NULL) {
+        if (++steps > HELIX_STACK_ROOT_FRAME_MAX_CHAIN) {
+            *link = NULL;
+            break;
+        }
+        HelixStackRootFrame *cur = *link;
+        uintptr_t curAddr = (uintptr_t)cur;
+        bool curInSeg = HelixMutator_InActiveStackSegment(self, curAddr);
+        if (curInSeg && curAddr < floorSp) {
+            // Do not read or write `*cur` when `stackRootShadow` tracks it:
+            // `[curSp, floorSp)` may already be clobbered by a C++ catch,
+            // longjmp, or sanitizer prologue, or overlap the active C frame.
+            HelixStackRootFrame *next = NULL;
+            if (HelixMutator_RecoverStackRootFromShadow(
+                    self, cur, floorSp, false, lastInSeg, &next)) {
+                *link = next;
+                continue;
+            }
+            *link = helixStackRootFrameHeaderValid(cur) ? cur->prev : NULL;
+            continue;
+        }
+        if (!helixStackRootFrameHeaderValid(cur)) {
+            HelixStackRootFrame *next = NULL;
+            if (HelixMutator_RecoverStackRootFromShadow(
+                    self, cur, floorSp, false, lastInSeg, &next)) {
+                *link = next;
+                continue;
+            }
+            *link = NULL;
+            break;
+        }
+        if (curInSeg) {
+            if (lastInSeg != 0U && curAddr <= lastInSeg) {
+                HelixStackRootFrame *next = NULL;
+                if (HelixMutator_RecoverStackRootFromShadow(
+                        self, cur, floorSp, false, lastInSeg, &next)) {
+                    *link = next;
+                    continue;
+                }
+                *link = NULL;
+                break;
+            }
+            lastInSeg = curAddr;
+        }
+        link = &cur->prev;
     }
 }
 
@@ -143,25 +445,45 @@ void *scalanative_helix_swap_stack_roots(void *newHead) {
     }
     HelixStackRootFrame *prev = self->stackRootFrames;
     self->stackRootFrames = (HelixStackRootFrame *)newHead;
+    helixRebuildShadowFromChain(self, self->stackRootFrames);
     return (void *)prev;
 }
 
-void scalanative_helix_scan_suspended_stack_roots(
+NO_SANITIZE void scalanative_helix_scan_suspended_stack_roots(
     void *head, void (*scan)(void *ctx, void *low, void *high), void *ctx) {
     if (head == NULL || scan == NULL) {
         return;
     }
-    for (HelixStackRootFrame *cur = (HelixStackRootFrame *)head; cur != NULL;
-         cur = cur->prev) {
-        if (cur->slots == NULL) {
-            continue;
+    const HelixStackRootFrame *tortoise = (const HelixStackRootFrame *)head;
+    const HelixStackRootFrame *prev1 = NULL;
+    size_t steps = 0U;
+    for (const HelixStackRootFrame *cur = (const HelixStackRootFrame *)head;
+         cur != NULL;) {
+        if (++steps > HELIX_STACK_ROOT_FRAME_MAX_CHAIN ||
+            !helixStackRootFrameHeaderValid(cur)) {
+            break;
         }
-        for (uint64_t i = 0; i < cur->count; i++) {
-            void **slot = (void **)cur->slots[i];
-            if (slot != NULL) {
-                scan(ctx, (void *)slot, (void *)(slot + 1));
+        if (cur->slots != NULL) {
+            for (uint64_t i = 0; i < cur->count; i++) {
+                void **slot = (void **)cur->slots[i];
+                if (slot != NULL &&
+                    (((uintptr_t)slot & (sizeof(void *) - 1U)) == 0U)) {
+                    scan(ctx, (void *)slot, (void *)(slot + 1));
+                }
             }
         }
+        const HelixStackRootFrame *next = cur->prev;
+        if (next == cur || next == prev1) {
+            break;
+        }
+        if ((steps & 1U) == 0U && tortoise != NULL) {
+            tortoise = tortoise->prev;
+            if (next != NULL && next == tortoise) {
+                break;
+            }
+        }
+        prev1 = cur;
+        cur = next;
     }
 }
 
@@ -197,6 +519,7 @@ void HelixMutatorThreads_AfterForkChild(void) {
         self->next = NULL;
         self->satb.count = 0;
         self->stackRootFrames = NULL;
+        self->stackRootShadowDepth = 0U;
         atomic_store_explicit(&self->satbHasPending, 0U, memory_order_relaxed);
         atomic_store_explicit(&self->satbAckEpoch, 0U, memory_order_relaxed);
         self->oldLvbBuf.count = 0;

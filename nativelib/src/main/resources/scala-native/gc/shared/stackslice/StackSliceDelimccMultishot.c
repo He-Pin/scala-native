@@ -107,17 +107,19 @@ static int walk_multishot_relocate_owned(
     memset(&info, 0, sizeof(info));
     StackFrameLookupStatus status = lookupFn(strippedIP, &info, lookupCtx);
 
-    if (status == SFS_LOOKUP_UNKNOWN) {
-      if (fallbackFn == NULL) {
-        return REFMAP_ERR_UNKNOWN_IP;
-      }
-      uint32_t remaining = (uint32_t)(sliceEnd - oldSp);
-      int frc = fallbackFn(oldSp, remaining, strippedIP, fallbackCtx);
-      if (frc != REFMAP_OK) {
-        return frc;
-      }
-      framesWalked++;
-      break;
+    if (status == SFS_LOOKUP_UNKNOWN ||
+        (status == SFS_LOOKUP_EXACT &&
+         info.mapOffset == REFMAP_UNKNOWN_OFFSET)) {
+        if (fallbackFn == NULL) {
+            return REFMAP_ERR_UNKNOWN_IP;
+        }
+        uint32_t remaining = (uint32_t)(sliceEnd - oldSp);
+        int frc = fallbackFn(oldSp, remaining, strippedIP, fallbackCtx);
+        if (frc != REFMAP_OK) {
+            return frc;
+        }
+        framesWalked++;
+        break;
     }
 
     uint32_t remaining = (uint32_t)(sliceEnd - oldSp);

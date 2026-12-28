@@ -66,6 +66,11 @@ typedef struct HelixWatermarkTrap {
 } HelixWatermarkTrap;
 #endif
 
+// Upper bounds for defensive traversal of intrusive HelixStackRootFrame chains.
+#define HELIX_STACK_ROOT_FRAME_MAX_SLOTS 65536ULL
+#define HELIX_STACK_ROOT_FRAME_MAX_CHAIN 65536U
+#define HELIX_STACK_ROOT_SHADOW_CAP 64U
+
 // Intrusive stack-allocated root frame for exact in-place relocation of
 // RefKind fields inside stack-allocated Op.Lambda closures.
 typedef struct HelixStackRootFrame {
@@ -143,7 +148,8 @@ typedef struct HelixMutatorThread {
     HelixSatbBuffer satb;
 
 #if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
-    // Opt-in return-barrier / concurrent stack watermark (GC_HELIX_STACK_WATERMARK=1).
+    // Opt-in return-barrier / concurrent stack watermark
+    // (GC_HELIX_STACK_WATERMARK=1).
     uintptr_t stackWatermark;
     atomic_intptr_t wmExactFp;
     atomic_uintptr_t wmTierFloor[HELIX_WM_MAX_TIERS];
@@ -222,6 +228,16 @@ typedef struct HelixMutatorThread {
     uint64_t allocSampleRng;
     // Cold-tail cached OS thread stack reservation size (for O(1) footprint).
     size_t stackReservedBytes;
+    // Cold-tail shadow table of active HelixStackRootFrame pointers
+    // ([0] = outermost/oldest, [stackRootShadowDepth - 1] = innermost/newest)
+    // used to recover live outer frames >= floorSp when a C++ catch, longjmp,
+    // or sanitizer prologue overwrites an unwound frame's `prev` link before
+    // pruning or STW root scanning runs. When >64 frames are simultaneously
+    // active, retains the 16 outermost + 48 innermost entries; callers
+    // replacing `stackRootFrames` directly must use
+    // `scalanative_helix_swap_stack_roots`.
+    HelixStackRootFrame *stackRootShadow[HELIX_STACK_ROOT_SHADOW_CAP];
+    uint32_t stackRootShadowDepth;
 } HelixMutatorThread;
 
 // HelixAllocInline.h of the statepoint plugin takes small objects and arrays
@@ -438,9 +454,30 @@ static inline bool HelixMutator_InActiveStackSegment(MutatorThread *thread,
     return (high - addr) <= maxWin;
 }
 
+NO_SANITIZE static inline bool
+HelixMutator_IsStackRootFrameHeaderValid(const HelixStackRootFrame *frame) {
+    if (frame == NULL || (((uintptr_t)frame & (sizeof(void *) - 1U)) != 0U)) {
+        return false;
+    }
+    if (frame->count > HELIX_STACK_ROOT_FRAME_MAX_SLOTS) {
+        return false;
+    }
+    if (frame->count > 0ULL &&
+        (frame->slots == NULL ||
+         (((uintptr_t)frame->slots & (sizeof(void *) - 1U)) != 0U))) {
+        return false;
+    }
+    return true;
+}
+
 void scalanative_helix_push_stack_roots(HelixStackRootFrame *frame,
                                         void **slots, uint64_t count);
 void scalanative_helix_pop_stack_roots(HelixStackRootFrame *frame);
+void scalanative_helix_prune_stack_roots_below(uintptr_t floorSp);
+bool HelixMutator_RecoverStackRootFromShadow(
+    MutatorThread *thread, const HelixStackRootFrame *brokenOrDead,
+    uintptr_t floorSp, bool strictAbove, uintptr_t lastInSeg,
+    HelixStackRootFrame **outNext);
 void *scalanative_helix_swap_stack_roots(void *newHead);
 void scalanative_helix_scan_suspended_stack_roots(
     void *head, void (*scan)(void *ctx, void *low, void *high), void *ctx);

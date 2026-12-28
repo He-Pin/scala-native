@@ -345,8 +345,8 @@ static int validate_chain_relocatable_impl(
     memset(&info, 0, sizeof(info));
     StackFrameLookupStatus status = lookupFn(strippedIP, &info, lookupCtx);
     /* Fail closed on any C-transition or unknown frame. */
-    if (status != SFS_LOOKUP_EXACT) {
-      return SFS_ERR_PINNED;
+    if (status != SFS_LOOKUP_EXACT || info.mapOffset == REFMAP_UNKNOWN_OFFSET) {
+        return SFS_ERR_PINNED;
     }
 
     uint32_t remaining = (uint32_t)(sliceEnd - oldSp);
@@ -608,17 +608,17 @@ static int walk_chain_frames(uintptr_t payloadBase,
       continue;
     }
 
-    if (status != SFS_LOOKUP_EXACT) {
-      if (fallbackFn == NULL) {
-        return REFMAP_ERR_UNKNOWN_IP;
-      }
-      uint32_t remaining = (uint32_t)(sliceEnd - oldSp);
-      int frc = fallbackFn(oldSp, remaining, strippedIP, fallbackCtx);
-      if (frc != REFMAP_OK) {
-        return frc;
-      }
-      framesWalked++;
-      break;
+    if (status != SFS_LOOKUP_EXACT || info.mapOffset == REFMAP_UNKNOWN_OFFSET) {
+        if (fallbackFn == NULL) {
+            return REFMAP_ERR_UNKNOWN_IP;
+        }
+        uint32_t remaining = (uint32_t)(sliceEnd - oldSp);
+        int frc = fallbackFn(oldSp, remaining, strippedIP, fallbackCtx);
+        if (frc != REFMAP_OK) {
+            return frc;
+        }
+        framesWalked++;
+        break;
     }
 
     cTransitionDepth = 0U;

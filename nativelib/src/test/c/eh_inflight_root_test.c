@@ -42,6 +42,39 @@ static atomic_int g_admitScanSawWrap = 0;
 static atomic_bool g_probeOnWrapperAlloc = false;
 static atomic_int g_wrapperAllocScanSawObj = 0;
 static atomic_int g_nestedCatchRan = 0;
+#if defined(SCALANATIVE_GC_HELIX)
+static _Thread_local GC_MutatorThreadState g_tlsMockMutatorState =
+    GC_MutatorThreadState_Managed;
+static _Thread_local uintptr_t g_tlsLastPruneFloorSp = 0U;
+static _Thread_local unsigned g_tlsPruneCalls = 0U;
+static _Thread_local void *g_tlsCurrentExObj = NULL;
+static _Thread_local void *g_tlsCurrentExWrap = NULL;
+
+void scalanative_helix_prune_stack_roots_below(uintptr_t floorSp) {
+    // Must only ever mutate thread-local stackRootFrames while Managed.
+    assert(g_tlsMockMutatorState == GC_MutatorThreadState_Managed);
+    assert(floorSp != 0U);
+    g_tlsLastPruneFloorSp = floorSp;
+    g_tlsPruneCalls++;
+}
+
+#if defined(SCALANATIVE_HELIX_TOKEN_LP)
+void HelixMutator_SetCurrentException(void *obj, void *wrapper) {
+    g_tlsCurrentExObj = obj;
+    g_tlsCurrentExWrap = wrapper;
+}
+
+void *HelixMutator_TakeCurrentException(void **outWrapper) {
+    void *obj = g_tlsCurrentExObj;
+    if (outWrapper != NULL) {
+        *outWrapper = g_tlsCurrentExWrap;
+    }
+    g_tlsCurrentExObj = NULL;
+    g_tlsCurrentExWrap = NULL;
+    return obj;
+}
+#endif
+#endif
 
 // =============================================================================
 // Root Scanner Probe (simulates STW GCHooks_scanDynamicRoots without aliasing
@@ -133,6 +166,9 @@ void scalanative_leave_managed(scalanative_thread_scope_t scope) {
 }
 
 void scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState state) {
+#if defined(SCALANATIVE_GC_HELIX)
+    g_tlsMockMutatorState = state;
+#endif
     if (state == GC_MutatorThreadState_Managed &&
         atomic_exchange_explicit(&g_verifyRootOnAdmit, false,
                                  memory_order_acq_rel)) {
@@ -454,6 +490,88 @@ static void test_multithreaded_tsan_stress(void) {
     assert(runDynamicRootScan(NULL, NULL).totalNonNull == 0);
 }
 
+#if defined(SCALANATIVE_GC_HELIX)
+static NOINLINE void recordDeepUnwoundFrameAndEscape(
+    jmp_buf *env, volatile uintptr_t *outDeepFrameAddr, FakeThrowable *ex,
+    ExceptionWrapper *volatile *outWrap) {
+    volatile uintptr_t deepFrameSlot[16];
+    for (size_t i = 0; i < 16; i++) {
+        deepFrameSlot[i] = 0xABCD0000ULL + i;
+    }
+    *outDeepFrameAddr = (uintptr_t)&deepFrameSlot[0];
+    *outWrap = simulateThrowSetup(ex);
+    // Simulate unwinding out of an Unmanaged native call so landing-pad
+    // admission + stack-root pruning ordering is exercised end-to-end.
+    g_tlsMockMutatorState = GC_MutatorThreadState_Unmanaged;
+    longjmp(*env, 1);
+}
+
+static NOINLINE void test_helix_landing_pad_stack_root_prune_floor(void) {
+    jmp_buf env;
+    volatile uintptr_t catcherLocalMarker = 0xCA7C4E2ULL;
+    (void)catcherLocalMarker;
+    volatile uintptr_t unwoundDeepAddr = 0U;
+    ExceptionWrapper *volatile wrap = NULL;
+    FakeThrowable ex;
+    memset(&ex, 0, sizeof(ex));
+    ex.tag = 0x778899ULL;
+
+    g_tlsPruneCalls = 0U;
+    g_tlsLastPruneFloorSp = 0U;
+    if (setjmp(env) == 0) {
+        recordDeepUnwoundFrameAndEscape(&env, &unwoundDeepAddr, &ex, &wrap);
+        assert(!"unreachable");
+    }
+    assert(unwoundDeepAddr != 0U);
+    assert(unwoundDeepAddr < (uintptr_t)&catcherLocalMarker);
+
+    Exception caught = scalanative_catch(&wrap->unwindException);
+    assert(caught == (Exception)&ex);
+    assert(g_tlsMockMutatorState == GC_MutatorThreadState_Managed);
+    assert(g_tlsPruneCalls >= 1U);
+    assert(g_tlsLastPruneFloorSp > unwoundDeepAddr);
+    assert(g_tlsLastPruneFloorSp <= (uintptr_t)&catcherLocalMarker);
+
+    // Also verify scalanative_enter_cleanup and (when enabled) token-LP
+    // prepareLandingPad + scalanative_take_current_exception.
+    g_tlsPruneCalls = 0U;
+    g_tlsLastPruneFloorSp = 0U;
+    if (setjmp(env) == 0) {
+        recordDeepUnwoundFrameAndEscape(&env, &unwoundDeepAddr, &ex, &wrap);
+        assert(!"unreachable");
+    }
+    int cleanupFrameSlot = 0;
+    Exception inCleanup =
+        scalanative_enter_cleanup(&wrap->unwindException, &cleanupFrameSlot);
+    assert(inCleanup == (Exception)&ex);
+    assert(g_tlsMockMutatorState == GC_MutatorThreadState_Managed);
+    assert(g_tlsPruneCalls >= 1U);
+    assert(g_tlsLastPruneFloorSp > unwoundDeepAddr);
+    assert(g_tlsLastPruneFloorSp <= (uintptr_t)&catcherLocalMarker);
+    releaseExceptionWrapper(wrap);
+
+#if defined(SCALANATIVE_HELIX_TOKEN_LP)
+    g_tlsPruneCalls = 0U;
+    g_tlsLastPruneFloorSp = 0U;
+    if (setjmp(env) == 0) {
+        recordDeepUnwoundFrameAndEscape(&env, &unwoundDeepAddr, &ex, &wrap);
+        assert(!"unreachable");
+    }
+    uintptr_t syntheticLpSp = (uintptr_t)&catcherLocalMarker;
+    prepareLandingPad(&wrap->unwindException, syntheticLpSp);
+    assert(g_tlsMockMutatorState == GC_MutatorThreadState_Managed);
+    assert(g_tlsPruneCalls == 1U);
+    assert(g_tlsLastPruneFloorSp == syntheticLpSp);
+    Exception taken = scalanative_take_current_exception();
+    assert(taken == (Exception)&ex);
+    assert(g_tlsPruneCalls == 2U);
+    assert(g_tlsLastPruneFloorSp > unwoundDeepAddr);
+    assert(g_tlsLastPruneFloorSp <= (uintptr_t)&catcherLocalMarker);
+    assert(threadInFlightHead == NULL);
+#endif
+}
+#endif
+
 int main(void) {
     test_pre_alloc_admit_and_nested_catch();
     test_moving_gc_rethrow_refresh_and_cleanups();
@@ -461,6 +579,9 @@ int main(void) {
     test_deep_nesting_gt_8_unbounded();
     test_overflow_block_gt_64_slots();
     test_multithreaded_tsan_stress();
+#if defined(SCALANATIVE_GC_HELIX)
+    test_helix_landing_pad_stack_root_prune_floor();
+#endif
     printf("EH_INFLIGHT_ROOT_TEST_PASS (preAlloc+admit+movingRethrow+"
            "escapeReclaim+nest12+overflow76+4T_10k=OK)\n");
     return 0;

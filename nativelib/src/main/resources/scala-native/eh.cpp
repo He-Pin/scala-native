@@ -1,7 +1,11 @@
 #if defined(SCALANATIVE_USING_CPP_EXCEPTIONS)
 
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #include <cstdlib>
 #include <exception>
 #include <memory>
@@ -16,7 +20,34 @@ bool scalanative_externalGC_addRoots(void *low, void *high);
 void scalanative_GC_remove_roots(void *low, void *high);
 void scalanative_externalGC_admit(void);
 char *scalanative_Throwable_describe(void *exception, int withStackTrace);
+#if defined(SCALANATIVE_GC_HELIX)
+void scalanative_helix_prune_stack_roots_below(uintptr_t floorSp);
+#endif
 }
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define SN_EH_NOINLINE __declspec(noinline)
+#else
+#define SN_EH_NOINLINE __attribute__((noinline))
+#endif
+
+#if defined(__aarch64__) && defined(__has_builtin)
+#if __has_builtin(__builtin_sponentry)
+#define SN_HELIX_CALLER_SP() ((uintptr_t)__builtin_sponentry())
+#endif
+#endif
+#ifndef SN_HELIX_CALLER_SP
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_M_X64) || defined(_M_IX86)
+#define SN_HELIX_CALLER_SP()                                                   \
+    ((uintptr_t)_AddressOfReturnAddress() + sizeof(void *))
+#else
+#define SN_HELIX_CALLER_SP() ((uintptr_t)0U)
+#endif
+#else
+#define SN_HELIX_CALLER_SP() ((uintptr_t)__builtin_dwarf_cfa())
+#endif
+#endif
 
 #if defined(__SCALANATIVE_DELIMCC_MULTISHOT)
 #include "delimcc_multishot.h"
@@ -164,9 +195,13 @@ static void scalanative_terminate_handler() {
             ContinuationExceptionHandler ceh =
                 scalanative_continuation_exception_handler();
             if (ceh.env != NULL && ceh.exception_slot != NULL) {
+                scalanative_externalGC_admit();
                 jmp_buf *env = ceh.env;
                 *ceh.exception_slot = e.obj;
                 scalanative_continuation_exception_handler_clear();
+#if defined(SCALANATIVE_GC_HELIX)
+                scalanative_helix_prune_stack_roots_below((uintptr_t)env);
+#endif
                 SN_CONTINUATION_LONGJMP(*env, 1);
             }
             if (scalanative_continuation_exception_escape(e.obj))
@@ -210,8 +245,14 @@ void *scalanative_current_exception(void) {
     return nullptr;
 }
 size_t scalanative_Throwable_sizeOfExceptionWrapper() { return 0; }
-void scalanative_Exception_onCatch(Exception self) {
+SN_EH_NOINLINE void scalanative_Exception_onCatch(Exception self) {
+    uintptr_t callerSp = SN_HELIX_CALLER_SP();
     scalanative_externalGC_admit();
+#if defined(SCALANATIVE_GC_HELIX)
+    scalanative_helix_prune_stack_roots_below(callerSp);
+#else
+    (void)callerSp;
+#endif
     if (self) {
         OnCatchHandler handler = scalanative_Throwable_onCatchHandler(self);
         if (handler)

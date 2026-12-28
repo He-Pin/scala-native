@@ -1,4 +1,5 @@
-#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) &&            \
+    defined(SCALANATIVE_GC_HELIX)
 extern void HelixRoots_DisarmWatermarkForCurrentThread(void);
 #endif
 #ifndef SCALANATIVE_USING_CPP_EXCEPTIONS
@@ -21,6 +22,37 @@ extern void HelixRoots_DisarmWatermarkForCurrentThread(void);
 #include <stdatomic.h>
 #include <pthread.h>
 #include <sched.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+
+#if defined(SCALANATIVE_GC_HELIX)
+extern void scalanative_helix_prune_stack_roots_below(uintptr_t floorSp);
+#endif
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define SN_EH_NOINLINE __declspec(noinline)
+#else
+#define SN_EH_NOINLINE __attribute__((noinline))
+#endif
+
+#if defined(__aarch64__) && defined(__has_builtin)
+#if __has_builtin(__builtin_sponentry)
+#define SN_HELIX_CALLER_SP() ((uintptr_t)__builtin_sponentry())
+#endif
+#endif
+#ifndef SN_HELIX_CALLER_SP
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_M_X64) || defined(_M_IX86)
+#define SN_HELIX_CALLER_SP()                                                   \
+    ((uintptr_t)_AddressOfReturnAddress() + sizeof(void *))
+#else
+#define SN_HELIX_CALLER_SP() ((uintptr_t)0U)
+#endif
+#else
+#define SN_HELIX_CALLER_SP() ((uintptr_t)__builtin_dwarf_cfa())
+#endif
+#endif
 
 // Link the whole _Unwind_* API from a static library: a host linked with
 // libgcc_s would otherwise mix both unwinders and terminate (#3893).
@@ -540,8 +572,7 @@ void *scalanative_current_exception(void) {
                : NULL;
 }
 
-#if defined(SCALANATIVE_HELIX_POST_OPT_SP) ||                                  \
-    defined(SCALANATIVE_PRECISE_STACK)
+#if defined(SCALANATIVE_HELIX_POST_OPT_SP) || defined(SCALANATIVE_PRECISE_STACK)
 #define SCALANATIVE_HELIX_TOKEN_LP 1
 #endif
 
@@ -573,10 +604,12 @@ void scalanative_helix_set_current_exception(Exception obj,
     HelixMutator_SetCurrentException((void *)obj, (void *)wrapper);
 }
 
-Exception scalanative_take_current_exception(void) {
+SN_EH_NOINLINE Exception scalanative_take_current_exception(void) {
+    uintptr_t callerSp = SN_HELIX_CALLER_SP();
     void *rawWrapper = NULL;
     Exception obj = (Exception)HelixMutator_TakeCurrentException(&rawWrapper);
     endInFlight((ExceptionWrapper *)rawWrapper);
+    scalanative_helix_prune_stack_roots_below(callerSp);
     return obj;
 }
 #else
@@ -695,14 +728,25 @@ void generic_exception_cleanup(_Unwind_Reason_Code code,
  * thread managed again. Admission can wait for a collection that moves objects,
  * so it has to happen while the frame of the handler is still suspended at its
  * call: once the landing pad runs, no stack map describes its roots. */
-static inline void prepareLandingPad(_Unwind_Exception *unwindException) {
+static inline void prepareLandingPad(_Unwind_Exception *unwindException,
+                                     uintptr_t landingPadSp) {
 #if defined(SCALANATIVE_HELIX_TOKEN_LP)
     scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+#if defined(SCALANATIVE_GC_HELIX)
+    scalanative_helix_prune_stack_roots_below(landingPadSp);
+#else
+    (void)landingPadSp;
+#endif
     ExceptionWrapper *wrapper = GetExceptionWrapper(unwindException);
     scalanative_helix_set_current_exception(
         atomic_load_explicit(&wrapper->obj, memory_order_acquire), wrapper);
+#elif defined(SCALANATIVE_GC_HELIX)
+    (void)unwindException;
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+    scalanative_helix_prune_stack_roots_below(landingPadSp);
 #else
     (void)unwindException;
+    (void)landingPadSp;
 #endif
 }
 
@@ -712,8 +756,14 @@ static _Unwind_Reason_Code set_landing_pad(_Unwind_Context *context,
                                            uint8_t type_index) {
     int r0 = __builtin_eh_return_data_regno(0);
     int r1 = __builtin_eh_return_data_regno(1);
+#if defined(__arm__) && !defined(__USING_SJLJ_EXCEPTIONS__) &&                 \
+    !defined(__ARM_DWARF_EH__)
+    uintptr_t landingPadSp = (uintptr_t)_Unwind_GetGR(context, 13);
+#else
+    uintptr_t landingPadSp = (uintptr_t)_Unwind_GetCFA(context);
+#endif
 
-    prepareLandingPad(unwindException);
+    prepareLandingPad(unwindException, landingPadSp);
     _Unwind_SetGR(context, r0, (uintptr_t)(unwindException));
     _Unwind_SetGR(context, r1, (uintptr_t)(type_index));
 
@@ -847,10 +897,15 @@ static ExceptionWrapper *acquireExceptionWrapper(Exception obj) {
 
 /* Releases the wrapper only if the raise ends here. */
 static inline Exception enterLandingPad(_Unwind_Exception *unwindException,
-                                        bool release) {
+                                        bool release, uintptr_t callerSp) {
     /* An exception can return from a blocking native call, bypassing its
      * normal managed-state restoration. Admit before invoking Scala hooks. */
     scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+#if defined(SCALANATIVE_GC_HELIX)
+    scalanative_helix_prune_stack_roots_below(callerSp);
+#else
+    (void)callerSp;
+#endif
     ExceptionWrapper *exceptionWrapper = GetExceptionWrapper(unwindException);
     InFlightExceptionSlot *slot = findMatchingTopInFlightSlot(exceptionWrapper);
     Exception exception =
@@ -872,8 +927,9 @@ static inline Exception enterLandingPad(_Unwind_Exception *unwindException,
     return exception;
 }
 
-Exception scalanative_catch(_Unwind_Exception *unwindException) {
-    return enterLandingPad(unwindException, true);
+SN_EH_NOINLINE Exception scalanative_catch(_Unwind_Exception *unwindException) {
+    uintptr_t callerSp = SN_HELIX_CALLER_SP();
+    return enterLandingPad(unwindException, true, callerSp);
 }
 
 /* Reports a Scala exception no handler was found for, with its stack trace,
@@ -951,6 +1007,9 @@ static bool escapeToContinuation(ExceptionWrapper *exceptionWrapper) {
     ContinuationExceptionHandler ceh =
         scalanative_continuation_exception_handler();
     if (ceh.env != NULL && ceh.exception_slot != NULL) {
+        scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+        obj =
+            atomic_load_explicit(&exceptionWrapper->obj, memory_order_acquire);
         jmp_buf *env = ceh.env;
         *ceh.exception_slot = obj;
         scalanative_continuation_exception_handler_clear();
@@ -959,6 +1018,9 @@ static bool escapeToContinuation(ExceptionWrapper *exceptionWrapper) {
             popSpecificInFlightSlot(slot);
         }
         releaseExceptionWrapper(exceptionWrapper);
+#if defined(SCALANATIVE_GC_HELIX)
+        scalanative_helix_prune_stack_roots_below((uintptr_t)env);
+#endif
         // Do not run exception cleanup; we're transferring to the resumer.
         SN_CONTINUATION_LONGJMP(*env, 1);
         __builtin_unreachable();
@@ -1068,8 +1130,9 @@ throwToFirstHandler(_Unwind_Exception *unwindException) {
             continue;
         if (callSite.handlerType == 0)
             return;
-        unw_word_t sp;
-        unw_get_reg(&cursor, UNW_REG_SP, &sp);
+        unw_word_t sp = 0;
+        if (unw_get_reg(&cursor, UNW_REG_SP, &sp) != UNW_ESUCCESS)
+            return;
         unwindException->private_1 = 0;
         unwindException->private_2 = sp;
         // Only unw_* here: a host's unwinder may provide the _Unwind_* API
@@ -1078,7 +1141,7 @@ throwToFirstHandler(_Unwind_Exception *unwindException) {
         unw_set_reg(&cursor, __builtin_eh_return_data_regno(1),
                     callSite.handlerType);
         unw_set_reg(&cursor, UNW_REG_IP, callSite.landingPad);
-        prepareLandingPad(unwindException);
+        prepareLandingPad(unwindException, (uintptr_t)sp);
         unw_resume_with_frames_walked(&cursor, walkedFrames);
         return;
     }
@@ -1088,7 +1151,8 @@ throwToFirstHandler(_Unwind_Exception *unwindException) {
 __attribute__((noreturn)) void scalanative_throw(Exception obj) {
     volatile Exception keepAlive = obj;
     (void)keepAlive;
-#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) &&            \
+    defined(SCALANATIVE_GC_HELIX)
     HelixRoots_DisarmWatermarkForCurrentThread();
 #endif
 #if defined(SCALANATIVE_HELIX_TOKEN_LP)
@@ -1132,14 +1196,15 @@ __attribute__((noreturn)) void scalanative_throw(Exception obj) {
  * resume; pooled, host and fallback ones are released, so the rethrow raises
  * anew.
  * frame is a stack slot of the landing pad's function, set by the compiler. */
-Exception scalanative_enter_cleanup(_Unwind_Exception *unwindException,
-                                    void *frame) {
+SN_EH_NOINLINE Exception
+scalanative_enter_cleanup(_Unwind_Exception *unwindException, void *frame) {
+    uintptr_t callerSp = SN_HELIX_CALLER_SP();
     ExceptionWrapper *wrapper = GetExceptionWrapper(unwindException);
     bool embedded = !wrapper->nativeAllocated && !isFallbackWrapper(wrapper);
     if (embedded)
         atomic_store_explicit(&wrapper->cleanupFrame, frame,
                               memory_order_relaxed);
-    return enterLandingPad(unwindException, !embedded);
+    return enterLandingPad(unwindException, !embedded, callerSp);
 }
 
 /* Ends a cleanup landing pad: resumes the raise if frame owns the embedded
@@ -1148,7 +1213,8 @@ Exception scalanative_enter_cleanup(_Unwind_Exception *unwindException,
 __attribute__((noreturn)) void
 scalanative_rethrow(Exception obj, _Unwind_Exception *unwindException,
                     void *frame) {
-#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) &&            \
+    defined(SCALANATIVE_GC_HELIX)
     HelixRoots_DisarmWatermarkForCurrentThread();
 #endif
     // Keep the exception visible to the GC across `embeddedExceptionWrapper`

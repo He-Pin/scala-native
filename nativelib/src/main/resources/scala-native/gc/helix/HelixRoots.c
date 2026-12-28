@@ -558,30 +558,70 @@ static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
                                     bool isDerived, void **baseSlot,
                                     void *userCtx);
 
-static void scanStackRootFrames(HelixRootScanCtx *ctx, MutatorThread *thread,
-                                word_t **stackTop) {
-    HelixStackRootFrame *cur = thread->stackRootFrames;
-    // Prune frames strictly below the active stack pointer (left behind if
-    // exception unwinding or longjmp bypassed pop).
-    if (stackTop != NULL &&
-        HelixMutator_InActiveStackSegment(thread, (uintptr_t)stackTop)) {
-        while (cur != NULL &&
-               HelixMutator_InActiveStackSegment(thread, (uintptr_t)cur) &&
-               (uintptr_t)cur < (uintptr_t)stackTop) {
-            cur = cur->prev;
-        }
-        thread->stackRootFrames = cur;
+NO_SANITIZE static void scanStackRootFrames(HelixRootScanCtx *ctx,
+                                            MutatorThread *thread,
+                                            word_t **stackTop) {
+    if (thread == NULL || thread->stackRootFrames == NULL) {
+        return;
     }
-    for (; cur != NULL; cur = cur->prev) {
-        if (cur->slots == NULL) {
+    bool stackTopInSeg = stackTop != NULL && HelixMutator_InActiveStackSegment(
+                                                 thread, (uintptr_t)stackTop);
+    uintptr_t floorSp = stackTopInSeg ? (uintptr_t)stackTop : 0U;
+    HelixStackRootFrame **link = &thread->stackRootFrames;
+    size_t steps = 0U;
+    uintptr_t lastInSeg = 0U;
+    while (*link != NULL) {
+        if (++steps > HELIX_STACK_ROOT_FRAME_MAX_CHAIN) {
+            *link = NULL;
+            break;
+        }
+        HelixStackRootFrame *cur = *link;
+        uintptr_t curAddr = (uintptr_t)cur;
+        bool curInSeg = HelixMutator_InActiveStackSegment(thread, curAddr);
+        if (curInSeg && stackTopInSeg && curAddr < floorSp) {
+            HelixStackRootFrame *next = NULL;
+            if (HelixMutator_RecoverStackRootFromShadow(
+                    thread, cur, floorSp, false, lastInSeg, &next)) {
+                *link = next;
+                continue;
+            }
+            *link = HelixMutator_IsStackRootFrameHeaderValid(cur) ? cur->prev
+                                                                  : NULL;
             continue;
         }
-        for (uint64_t i = 0; i < cur->count; i++) {
-            void **slot = (void **)cur->slots[i];
-            if (slot != NULL) {
-                helixStatepointNoteSlot(ctx->heap, slot, false, NULL, ctx);
+        if (!HelixMutator_IsStackRootFrameHeaderValid(cur)) {
+            HelixStackRootFrame *next = NULL;
+            if (HelixMutator_RecoverStackRootFromShadow(
+                    thread, cur, floorSp, false, lastInSeg, &next)) {
+                *link = next;
+                continue;
+            }
+            *link = NULL;
+            break;
+        }
+        if (curInSeg) {
+            if (lastInSeg != 0U && curAddr <= lastInSeg) {
+                HelixStackRootFrame *next = NULL;
+                if (HelixMutator_RecoverStackRootFromShadow(
+                        thread, cur, floorSp, false, lastInSeg, &next)) {
+                    *link = next;
+                    continue;
+                }
+                *link = NULL;
+                break;
+            }
+            lastInSeg = curAddr;
+        }
+        if (cur->slots != NULL) {
+            for (uint64_t i = 0; i < cur->count; i++) {
+                void **slot = (void **)cur->slots[i];
+                if (slot != NULL &&
+                    (((uintptr_t)slot & (sizeof(void *) - 1U)) == 0U)) {
+                    helixStatepointNoteSlot(ctx->heap, slot, false, NULL, ctx);
+                }
             }
         }
+        link = &cur->prev;
     }
 }
 #endif

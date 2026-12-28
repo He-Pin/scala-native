@@ -896,7 +896,9 @@ static StackFrameLookupStatus helixMsStrictLookup(
     HelixMsLookupCtx *lctx = (HelixMsLookupCtx *)rawCtx;
     StackFrameLookupStatus status =
         StackMap_Lookup(strippedIP, outInfo, (void *)lctx->smIndex);
-    if (status == SFS_LOOKUP_UNKNOWN) {
+    if (status == SFS_LOOKUP_UNKNOWN ||
+        (status == SFS_LOOKUP_EXACT &&
+         outInfo->mapOffset == REFMAP_UNKNOWN_OFFSET)) {
         lctx->sawUnknown = true;
     }
     return status;

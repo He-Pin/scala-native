@@ -806,7 +806,12 @@ NOINLINE void test_stack_root_frame_relocation_and_unwind(void) {
     MutatorThread *self = currentMutatorThread;
     assert(self != NULL);
     HelixStackRootFrame *saved = self->stackRootFrames;
+    uint32_t savedShadowDepth = self->stackRootShadowDepth;
+    HelixStackRootFrame *savedShadow[HELIX_STACK_ROOT_SHADOW_CAP];
+    memcpy(savedShadow, self->stackRootShadow, sizeof(savedShadow));
     self->stackRootFrames = NULL;
+    self->stackRootShadowDepth = 0U;
+    memset(self->stackRootShadow, 0, sizeof(self->stackRootShadow));
 
     // 1. Allocate two distinct stack frames at ordered addresses (high > low).
     HelixStackRootFrame frames[2];
@@ -860,6 +865,8 @@ NOINLINE void test_stack_root_frame_relocation_and_unwind(void) {
     assert(self->stackRootFrames == NULL);
 
     self->stackRootFrames = saved;
+    memcpy(self->stackRootShadow, savedShadow, sizeof(savedShadow));
+    self->stackRootShadowDepth = savedShadowDepth;
     self->stackBottom = savedBottom;
     if (self->threadInfo != NULL) {
         self->threadInfo->stackTop = savedTop;
@@ -2266,7 +2273,7 @@ setupPreciseBoxedPtrTarget(Rtti *boxedPtrRtti, void **outPreciseBoxSlot,
                            volatile uintptr_t *outMaskedBox,
                            volatile uintptr_t *outMaskedTarget,
                            volatile uintptr_t *outMaskedInterior) {
-    const uintptr_t kMask = 0x5A5AA5A55A5AA5A5ULL;
+    const uintptr_t kMask = (uintptr_t)0x5A5AA5A55A5AA5A5ULL;
     TestNode *target = allocNode(0xB07ED00000000042ULL);
     assert(target != NULL);
     uint32_t targetRIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)target);
@@ -2344,7 +2351,7 @@ NOINLINE void test_precise_stack_boxed_ptr_pins_target(void) {
     heapFrame->slots = preciseSlots;
     self->stackRootFrames = heapFrame;
 
-    const uintptr_t kMask = 0x5A5AA5A55A5AA5A5ULL;
+    const uintptr_t kMask = (uintptr_t)0x5A5AA5A55A5AA5A5ULL;
     for (int mode = 0; mode < 2; mode++) {
         const bool alsoHoldExactBaseSlot = (mode == 1);
         preciseValues[0] = NULL;
@@ -3547,4 +3554,433 @@ NOINLINE void test_parked_frames_relocated_in_parallel(void) {
 #else
 void test_parked_frames_exact(void) {}
 void test_parked_frames_relocated_in_parallel(void) {}
+#endif
+
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED)
+#include <setjmp.h>
+
+#if defined(__aarch64__) && defined(__has_builtin)
+#if __has_builtin(__builtin_sponentry)
+#define TEST_HELIX_CALLER_SP() ((uintptr_t)__builtin_sponentry())
+#endif
+#endif
+#ifndef TEST_HELIX_CALLER_SP
+#if defined(_MSC_VER) && !defined(__clang__)
+#define TEST_HELIX_CALLER_SP()                                                 \
+    ((uintptr_t)_AddressOfReturnAddress() + sizeof(void *))
+#else
+#define TEST_HELIX_CALLER_SP() ((uintptr_t)__builtin_dwarf_cfa())
+#endif
+#endif
+
+static NOINLINE void simulateEhLandingPadPrune(void) {
+    uintptr_t callerSp = TEST_HELIX_CALLER_SP();
+    scalanative_helix_prune_stack_roots_below(callerSp);
+    __asm__ __volatile__("" ::: "memory");
+}
+
+static NOINLINE void
+unwoundLeafPushesAndLongjmps(jmp_buf *env, void **deadSlotStorage,
+                             volatile uintptr_t *outUnwoundFrameAddr) {
+    HelixStackRootFrame unwoundFrame;
+    void *unwoundSlots[1] = {deadSlotStorage};
+    scalanative_helix_push_stack_roots(&unwoundFrame, unwoundSlots, 1);
+    *outUnwoundFrameAddr = (uintptr_t)&unwoundFrame;
+    assert(currentMutatorThread->stackRootFrames == &unwoundFrame);
+    __asm__ __volatile__("" ::: "memory");
+    longjmp(*env, 1);
+}
+
+static NOINLINE void
+unwoundCalleePushesAndLongjmps(jmp_buf *env, void **deadSlotStorage,
+                               volatile uintptr_t *outUnwoundFrameAddr) {
+    // Place the leaf frame ~1.5 KiB below the setjmp catcher frame so
+    // `unwoundFrame` sits well below any subsequent direct callee's prologue
+    // saved-register spill area; keep `&spacer[0]` live after the call so
+    // Clang cannot tail-call or shrink the frame under TSan.
+    volatile uint8_t spacer[1536];
+    spacer[0] = 0x5AU;
+    spacer[sizeof(spacer) - 1U] = 0xA5U;
+    __asm__ __volatile__("" : : "r"((const void *)&spacer[0]) : "memory");
+    unwoundLeafPushesAndLongjmps(env, deadSlotStorage, outUnwoundFrameAddr);
+    __asm__ __volatile__("" : : "r"((const void *)&spacer[0]) : "memory");
+    assert(spacer[0] == 0x5AU);
+}
+
+typedef struct StackRootMoveCheck {
+    void **baseSlot;
+    void **headSlot;
+    void **outerSlot;
+    void **deadSlot;
+    bool baseInYoung;
+    bool headActive;
+} StackRootMoveCheck;
+
+NO_SANITIZE static NOINLINE void
+clobberUnwoundStackRootBytes(uintptr_t unwoundFrameAddr, uint8_t fillByte) {
+    volatile uint8_t *dst = (volatile uint8_t *)unwoundFrameAddr;
+    for (size_t i = 0U; i < sizeof(HelixStackRootFrame); i++) {
+        dst[i] = fillByte;
+    }
+}
+
+static NOINLINE void
+deeperOverwritingCalleeAndMaybeCollect(uintptr_t unwoundFrameAddr,
+                                       uint8_t fillByte,
+                                       const StackRootMoveCheck *check) {
+    uintptr_t entryCfa = TEST_HELIX_CALLER_SP();
+    volatile uint8_t poisonFrame[4096];
+    for (size_t i = 0U; i < sizeof(poisonFrame); i++) {
+        poisonFrame[i] = fillByte;
+    }
+    uintptr_t curSpApprox = (uintptr_t)&poisonFrame[0];
+    // Bracket `unwoundFrameAddr` strictly between `curSpApprox` (below) and
+    // this function's prologue saved-register area (`entryCfa - 256`, above),
+    // then explicitly clobber the 24-byte unwound frame even under ASan stack
+    // redzones.
+    assert(curSpApprox < unwoundFrameAddr);
+    assert(unwoundFrameAddr + sizeof(HelixStackRootFrame) + 256U < entryCfa);
+    clobberUnwoundStackRootBytes(unwoundFrameAddr, fillByte);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    if (check != NULL) {
+        const uintptr_t kMask = (uintptr_t)0x5A5AA5A55A5AA5A5ULL;
+        volatile uintptr_t prevBase = ((uintptr_t)*check->baseSlot) ^ kMask;
+        volatile uintptr_t prevHead =
+            check->headActive ? (((uintptr_t)*check->headSlot) ^ kMask) : 0U;
+        volatile uintptr_t prevOuter = ((uintptr_t)*check->outerSlot) ^ kMask;
+        volatile uintptr_t prevDead = ((uintptr_t)*check->deadSlot) ^ kMask;
+
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixCollector_CollectYoung(&helixHeap, true);
+
+        // Single-cycle From-Space -> To-Space evacuation cannot alias its own
+        // From-Space address, whereas the pruned unwound slot is never updated.
+        if (check->baseInYoung) {
+            assert(((uintptr_t)*check->baseSlot) != (prevBase ^ kMask));
+        }
+        assert(((TestNode *)*check->baseSlot)->id == 0xCA7C4000ULL);
+        if (check->headActive) {
+            assert(((uintptr_t)*check->headSlot) != (prevHead ^ kMask));
+            assert(((TestNode *)*check->headSlot)->id == 0xCA7C4001ULL);
+        }
+        assert(((uintptr_t)*check->outerSlot) != (prevOuter ^ kMask));
+        assert(((TestNode *)*check->outerSlot)->id == 0xCA7C4002ULL);
+        assert(((uintptr_t)*check->deadSlot) == (prevDead ^ kMask));
+
+        HelixCollector_CollectYoung(&helixHeap, true);
+        volatile uintptr_t oldBaseBefore =
+            ((uintptr_t)*check->baseSlot) ^ kMask;
+        volatile uintptr_t oldHeadBefore =
+            check->headActive ? (((uintptr_t)*check->headSlot) ^ kMask) : 0U;
+        volatile uintptr_t oldOuterBefore =
+            ((uintptr_t)*check->outerSlot) ^ kMask;
+
+        HelixCollector_CollectOld(&helixHeap, true);
+        assert(((uintptr_t)*check->baseSlot) != (oldBaseBefore ^ kMask));
+        assert(((TestNode *)*check->baseSlot)->id == 0xCA7C4000ULL);
+        if (check->headActive) {
+            assert(((uintptr_t)*check->headSlot) != (oldHeadBefore ^ kMask));
+            assert(((TestNode *)*check->headSlot)->id == 0xCA7C4001ULL);
+        }
+        assert(((uintptr_t)*check->outerSlot) != (oldOuterBefore ^ kMask));
+        assert(((TestNode *)*check->outerSlot)->id == 0xCA7C4002ULL);
+        assert(((uintptr_t)*check->deadSlot) == (prevDead ^ kMask));
+    }
+#else
+    if (check != NULL) {
+        assert(((TestNode *)*check->baseSlot)->id == 0xCA7C4000ULL);
+        if (check->headActive) {
+            assert(((TestNode *)*check->headSlot)->id == 0xCA7C4001ULL);
+        }
+        assert(((TestNode *)*check->outerSlot)->id == 0xCA7C4002ULL);
+    }
+#endif
+    assert(poisonFrame[0] == fillByte);
+}
+
+NO_SANITIZE static NOINLINE void scrubStackRootTestShadow(void) {
+    volatile uintptr_t scrub[1024];
+    for (size_t i = 0U; i < 1024U; i++) {
+        scrub[i] = (uintptr_t)0xDEADBEEFCAFEBABEULL ^ (uintptr_t)i;
+    }
+    (void)scrub[0];
+}
+
+NO_SANITIZE static NOINLINE void reseedYoungOuterHeapValue(MutatorThread *self,
+                                                           void **heapValues) {
+    HelixMutatorThread_RetireBuffers(self);
+    TestNode *nOuterFresh = allocNode(0xCA7C4002ULL);
+    HelixMutatorThread_RetireBuffers(self);
+    TestNode *nDeadFresh = allocNode(0xDEAD4003ULL);
+    HelixMutatorThread_RetireBuffers(self);
+    assert(nOuterFresh != NULL && nDeadFresh != NULL);
+    heapValues[2] = nOuterFresh;
+    heapValues[3] = nDeadFresh;
+    nOuterFresh = NULL;
+    nDeadFresh = NULL;
+}
+
+NO_SANITIZE static NOINLINE void
+seedStackRootTestHeapValues(MutatorThread *self, void **heapValues) {
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    HelixMutatorThread_RetireBuffers(self);
+    TestNode *nBase = allocNode(0xCA7C4000ULL);
+    HelixMutatorThread_RetireBuffers(self);
+    TestNode *nHead = allocNode(0xCA7C4001ULL);
+    HelixMutatorThread_RetireBuffers(self);
+    TestNode *nOuter = allocNode(0xCA7C4002ULL);
+    HelixMutatorThread_RetireBuffers(self);
+    TestNode *nDead = allocNode(0xDEAD4003ULL);
+    HelixMutatorThread_RetireBuffers(self);
+    assert(nBase != NULL && nHead != NULL && nOuter != NULL && nDead != NULL);
+    heapValues[0] = nBase;
+    heapValues[1] = nHead;
+    heapValues[2] = nOuter;
+    heapValues[3] = nDead;
+    nBase = NULL;
+    nHead = NULL;
+    nOuter = NULL;
+    nDead = NULL;
+}
+
+static NOINLINE void runCatcherWithStackRootAndUnwoundCallee(
+    HelixStackRootFrame *volatile baseHeapFrame,
+    HelixStackRootFrame *volatile headHeapFrame, void **volatile heapValues) {
+    MutatorThread *volatile self = currentMutatorThread;
+    assert(self != NULL);
+
+    HelixStackRootFrame outerFrame;
+    void *outerSlots[1] = {&heapValues[2]};
+    assert(HelixMutator_InActiveStackSegment(self, (uintptr_t)&outerFrame));
+    assert(!HelixMutator_InActiveStackSegment(self, (uintptr_t)baseHeapFrame));
+    assert(!HelixMutator_InActiveStackSegment(self, (uintptr_t)headHeapFrame));
+
+    self->stackRootFrames = baseHeapFrame;
+    scalanative_helix_push_stack_roots(&outerFrame, outerSlots, 1);
+    assert(self->stackRootFrames == &outerFrame);
+    assert(outerFrame.prev == baseHeapFrame);
+
+    jmp_buf env;
+    volatile uintptr_t unwoundAddr = 0U;
+    if (setjmp(env) == 0) {
+        unwoundCalleePushesAndLongjmps(&env, &heapValues[3], &unwoundAddr);
+        assert(!"unreachable");
+    }
+    assert(unwoundAddr != 0U);
+    assert(unwoundAddr < (uintptr_t)&outerFrame);
+    // Attach an out-of-segment frame at the head BEFORE pruning to prove
+    // pointer-to-pointer pruning unlinks unwound in-segment frames behind an
+    // out-of-segment node without dropping either out-of-segment node.
+    headHeapFrame->prev = self->stackRootFrames;
+    self->stackRootFrames = headHeapFrame;
+
+    simulateEhLandingPadPrune();
+
+    assert(self->stackRootFrames == headHeapFrame);
+    assert(headHeapFrame->prev == &outerFrame);
+    assert(outerFrame.prev == baseHeapFrame);
+
+    StackRootMoveCheck checkWithHead = {
+        .baseSlot = &heapValues[0],
+        .headSlot = &heapValues[1],
+        .outerSlot = &heapValues[2],
+        .deadSlot = &heapValues[3],
+        .baseInYoung = true,
+        .headActive = true,
+    };
+    deeperOverwritingCalleeAndMaybeCollect(unwoundAddr, 0xFEU, &checkWithHead);
+
+    // Unlink headHeapFrame (clearing its unrooted slot) and pop outerFrame.
+    self->stackRootFrames = &outerFrame;
+    heapValues[1] = NULL;
+    scalanative_helix_pop_stack_roots(&outerFrame);
+    assert(self->stackRootFrames == baseHeapFrame);
+    assert(outerFrame.slots == NULL);
+    assert(outerFrame.prev == NULL);
+    assert(outerFrame.count == 0U);
+
+    // Regression check: popping an already-popped stack frame when an
+    // out-of-segment heapFrame sits at a lower heap address must be a no-op.
+    scalanative_helix_pop_stack_roots(&outerFrame);
+    assert(self->stackRootFrames == baseHeapFrame);
+
+    // Pre-prune & pre-STW prologue-clobber recovery (Windows/C++ eh.cpp &
+    // TSan): overwrite the unwound frame with 0x00 (valid-looking empty header
+    // with prev=NULL) and 0xFE (corrupt header/prev) BEFORE pruning / STW GC
+    // runs, and verify `stackRootShadow` still reconnects outerFrame &
+    // baseHeapFrame.
+    for (volatile int clobberMode = 0; clobberMode < 2; clobberMode++) {
+        if (clobberMode == 1) {
+            reseedYoungOuterHeapValue(self, heapValues);
+            scrubStackRootTestShadow();
+        }
+        scalanative_helix_push_stack_roots(&outerFrame, outerSlots, 1);
+        assert(self->stackRootFrames == &outerFrame);
+        assert(outerFrame.prev == baseHeapFrame);
+        unwoundAddr = 0U;
+        if (setjmp(env) == 0) {
+            unwoundCalleePushesAndLongjmps(&env, &heapValues[3], &unwoundAddr);
+            assert(!"unreachable");
+        }
+        assert(unwoundAddr != 0U && unwoundAddr < (uintptr_t)&outerFrame);
+        if (clobberMode == 0) {
+            deeperOverwritingCalleeAndMaybeCollect(unwoundAddr, 0x00U, NULL);
+            simulateEhLandingPadPrune();
+        } else {
+            StackRootMoveCheck checkNoHead = {
+                .baseSlot = &heapValues[0],
+                .headSlot = &heapValues[1],
+                .outerSlot = &heapValues[2],
+                .deadSlot = &heapValues[3],
+                .baseInYoung = false,
+                .headActive = false,
+            };
+            deeperOverwritingCalleeAndMaybeCollect(unwoundAddr, 0xFEU,
+                                                   &checkNoHead);
+            simulateEhLandingPadPrune();
+        }
+        assert(self->stackRootFrames == &outerFrame);
+        assert(outerFrame.prev == baseHeapFrame);
+        scalanative_helix_pop_stack_roots(&outerFrame);
+        assert(self->stackRootFrames == baseHeapFrame);
+    }
+}
+
+static void countSuspendedVisitedSlots(void *rawCtx, void *low, void *high) {
+    size_t *cnt = (size_t *)rawCtx;
+    assert((uintptr_t)high == (uintptr_t)low + sizeof(void *));
+    (*cnt)++;
+}
+
+NOINLINE void
+test_stack_root_frame_exception_unwind_overwrite_and_cycle_guards(void) {
+    printf("[Regression] HelixStackRootFrame exception-unwind pruning, "
+           "stack-overwrite GC & cycle/count guards... ");
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    HelixStackRootFrame *savedFrames = self->stackRootFrames;
+    uint32_t savedShadowDepth = self->stackRootShadowDepth;
+    HelixStackRootFrame *savedShadow[HELIX_STACK_ROOT_SHADOW_CAP];
+    memcpy(savedShadow, self->stackRootShadow, sizeof(savedShadow));
+    self->stackRootFrames = NULL;
+    self->stackRootShadowDepth = 0U;
+    memset(self->stackRootShadow, 0, sizeof(self->stackRootShadow));
+
+    // Heap-allocate slot value cells outside the C stack so conservative stack
+    // scanning never pins their Young regions under
+    // SCALANATIVE_HELIX_STATEPOINT.
+    void **heapValues = (void **)calloc(4U, sizeof(void *));
+    HelixStackRootFrame *baseHeapFrame =
+        (HelixStackRootFrame *)calloc(1U, sizeof(HelixStackRootFrame));
+    HelixStackRootFrame *headHeapFrame =
+        (HelixStackRootFrame *)calloc(1U, sizeof(HelixStackRootFrame));
+    void **baseSlots = (void **)calloc(1U, sizeof(void *));
+    void **headSlots = (void **)calloc(1U, sizeof(void *));
+    assert(heapValues != NULL && baseHeapFrame != NULL &&
+           headHeapFrame != NULL && baseSlots != NULL && headSlots != NULL);
+
+    baseSlots[0] = &heapValues[0];
+    baseHeapFrame->prev = NULL;
+    baseHeapFrame->count = 1U;
+    baseHeapFrame->slots = baseSlots;
+
+    headSlots[0] = &heapValues[1];
+    headHeapFrame->prev = NULL;
+    headHeapFrame->count = 1U;
+    headHeapFrame->slots = headSlots;
+
+    seedStackRootTestHeapValues(self, heapValues);
+    scrubStackRootTestShadow();
+
+    runCatcherWithStackRootAndUnwoundCallee(baseHeapFrame, headHeapFrame,
+                                            heapValues);
+
+    assert(heapValues[0] != NULL &&
+           ((TestNode *)heapValues[0])->id == 0xCA7C4000ULL);
+    assert(heapValues[2] != NULL &&
+           ((TestNode *)heapValues[2])->id == 0xCA7C4002ULL);
+
+    // Defense-in-depth checks: cyclic chains (1-cycle, 2-cycle, 3-cycle) and
+    // corrupted `count > HELIX_STACK_ROOT_FRAME_MAX_SLOTS` or unaligned `slots`
+    // must terminate cleanly without hanging or out-of-bounds reads.
+    HelixStackRootFrame cyc[3];
+    memset(cyc, 0, sizeof(cyc));
+    void *cycVal = NULL;
+    void *cycSlots[1] = {&cycVal};
+    for (int i = 0; i < 3; i++) {
+        cyc[i].count = 1U;
+        cyc[i].slots = cycSlots;
+    }
+    // 1-cycle
+    cyc[0].prev = &cyc[0];
+    size_t visited = 0U;
+    scalanative_helix_scan_suspended_stack_roots(
+        &cyc[0], countSuspendedVisitedSlots, &visited);
+    assert(visited == 1U);
+
+    // 2-cycle
+    cyc[0].prev = &cyc[1];
+    cyc[1].prev = &cyc[0];
+    visited = 0U;
+    scalanative_helix_scan_suspended_stack_roots(
+        &cyc[0], countSuspendedVisitedSlots, &visited);
+    assert(visited == 2U);
+
+    // 3-cycle
+    cyc[0].prev = &cyc[1];
+    cyc[1].prev = &cyc[2];
+    cyc[2].prev = &cyc[0];
+    visited = 0U;
+    scalanative_helix_scan_suspended_stack_roots(
+        &cyc[0], countSuspendedVisitedSlots, &visited);
+    assert(visited > 0U && visited <= 6U);
+
+    // Corrupted count > HELIX_STACK_ROOT_FRAME_MAX_SLOTS and unaligned slots
+    HelixStackRootFrame badCountFrame;
+    badCountFrame.prev = &cyc[0];
+    badCountFrame.count = HELIX_STACK_ROOT_FRAME_MAX_SLOTS + 1ULL;
+    badCountFrame.slots = cycSlots;
+    visited = 0U;
+    scalanative_helix_scan_suspended_stack_roots(
+        &badCountFrame, countSuspendedVisitedSlots, &visited);
+    assert(visited == 0U);
+
+    HelixStackRootFrame badAlignFrame;
+    badAlignFrame.prev = NULL;
+    badAlignFrame.count = 1U;
+    badAlignFrame.slots = (void **)((uintptr_t)cycSlots | 1U);
+    visited = 0U;
+    scalanative_helix_scan_suspended_stack_roots(
+        &badAlignFrame, countSuspendedVisitedSlots, &visited);
+    assert(visited == 0U);
+
+    // Live STW scanStackRootFrames & push_stack_roots resilience on corrupted
+    // non-monotonic / over-count tail behind a valid frame.
+    cyc[0].prev = &badCountFrame;
+    cyc[0].count = 1U;
+    cyc[0].slots = cycSlots;
+    self->stackRootFrames = &cyc[0];
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    HelixCollector_CollectYoung(&helixHeap, true);
+    assert(self->stackRootFrames == &cyc[0]);
+    assert(cyc[0].prev == NULL);
+#endif
+    cyc[0].prev = &cyc[0];
+    self->stackRootFrames = &cyc[0];
+    HelixStackRootFrame freshFrame;
+    scalanative_helix_push_stack_roots(&freshFrame, cycSlots, 1U);
+    assert(self->stackRootFrames == &freshFrame);
+    scalanative_helix_pop_stack_roots(&freshFrame);
+
+    memset(heapValues, 0, 4U * sizeof(void *));
+    self->stackRootFrames = savedFrames;
+    memcpy(self->stackRootShadow, savedShadow, sizeof(savedShadow));
+    self->stackRootShadowDepth = savedShadowDepth;
+    free(headSlots);
+    free(baseSlots);
+    free(headHeapFrame);
+    free(baseHeapFrame);
+    free(heapValues);
+    printf("PASS\n");
+}
 #endif
