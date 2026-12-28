@@ -417,7 +417,7 @@ void verifyStartupLazyInvariantsImmediatelyAfterInit(void) {
             kernelSupportsAnonVmaName =
                 (prctl(PR_SET_VMA, (unsigned long)PR_SET_VMA_ANON_NAME,
                        (unsigned long)(uintptr_t)probe, (unsigned long)pg,
-                       (unsigned long)(uintptr_t)"helix-probe") == 0);
+                       (unsigned long)(uintptr_t) "helix-probe") == 0);
             (void)munmap(probe, pg);
         }
         if (kernelSupportsAnonVmaName) {
