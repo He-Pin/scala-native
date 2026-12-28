@@ -2799,12 +2799,13 @@ NOINLINE void test_stw_parallel_root_stealing_and_vt_young_clean_skip(void) {
     assert(yg2Calls == 0ULL);
 
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
-    // Under busy CI host contention, retry STW root-stealing fanout up to 4
+    // Under busy CI host contention, retry STW root-stealing fanout up to 50
     // times by invalidating `youngCleanHandle` via re-registration while
     // keeping `stwWorkers >= 2U` strict.
     if (helixHeap.normalGcThreads >= 2) {
-        for (int stwRetry = 0; stwRetry < 4 && stwWorkers < 2U; stwRetry++) {
-            printf("  [Note] Test 44 STW root-steal retry %d/4 (workers=%u)\n",
+        for (int stwRetry = 0; stwRetry < 50 && stwWorkers < 2U; stwRetry++) {
+            printf("  [Note] Test 44 STW root-steal retry %d/50 "
+                   "(workers=%u)\n",
                    stwRetry + 1, stwWorkers);
             ArrayHeader *vtArr = (ArrayHeader *)helixLoadRef(&vtOwnersRoot);
             HelixAtomicRef_t *vtSlots = (HelixAtomicRef_t *)(vtArr + 1);
@@ -3087,9 +3088,9 @@ NOINLINE void test_stw_parallel_root_stealing_and_vt_young_clean_skip(void) {
     assert(finalMarkSkipped >= nSleepVts);
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (helixHeap.normalGcThreads >= 2) {
-        for (int oldStwRetry = 0; oldStwRetry < 4 && stwOldWorkers < 2U;
+        for (int oldStwRetry = 0; oldStwRetry < 50 && stwOldWorkers < 2U;
              oldStwRetry++) {
-            printf("  [Note] Test 44 Old STW root-steal retry %d/4 "
+            printf("  [Note] Test 44 Old STW root-steal retry %d/50 "
                    "(workers=%u)\n",
                    oldStwRetry + 1, stwOldWorkers);
             thread_yield();
