@@ -1641,10 +1641,8 @@ private[codegen] abstract class AbstractCodeGen(
           case _                     => ()
         }
     }
-    // See Metadata.keepFramePointers and LLVM.scala framePointerFlags
     if (!isDecl) {
-      if (meta.keepFramePointers || config.sanitizer.nonEmpty)
-        fn += ir.Attribute.Str("frame-pointer", "non-leaf")
+      fn ++= definitionAttrs
       config.sanitizer match {
         case Some(Sanitizer.AddressSanitizer) =>
           add(ir.AttributeKind.SanitizeAddress)
@@ -1715,6 +1713,20 @@ private[codegen] abstract class AbstractCodeGen(
       fn = moduleBuilder.attributes.set(fn.toSeq: _*),
       ret = returnAttrs(retty)
     )
+  }
+
+  /** Attributes of every function definition: frame pointers (see
+   *  Metadata.keepFramePointers and LLVM.scala framePointerFlags) and target
+   *  attributes.
+   */
+  private lazy val definitionAttrs: Seq[ir.Attribute] = {
+    val framePointer =
+      if (meta.keepFramePointers || config.sanitizer.nonEmpty)
+        Seq("frame-pointer" -> "non-leaf")
+      else Nil
+    (framePointer ++ meta.targetFunctionAttributes).map {
+      case (k, v) => ir.Attribute.Str(k, v)
+    }
   }
 
   /** `nonnull` and `dereferenceable` of a reference result. */

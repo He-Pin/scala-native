@@ -13,11 +13,11 @@
 #include "shared/ThreadUtil.h"
 #endif
 
-// Forward-compatible shim for PR #5799 (`threadLocals.h` / `GC_ALLOC_INLINE`):
+// Forward-compatible shim for PR #5799 (`threadLocals.h`):
 // Under LTO + multithreading + continuations (#5149), thread-locals must be
 // read via `noinline` accessors and GC allocation entry points must not inline
 // TLS addresses into suspending Scala frames. Once PR #5799 merges, `GCTypes.h`
-// provides these macros directly and this `#ifndef` block becomes a no-op.
+// provides the accessors directly and their `#ifndef` block becomes a no-op.
 #if !defined(SN_THREAD_LOCALS_OUT_OF_LINE) &&                                  \
     defined(SCALANATIVE_LTO_ENABLED) &&                                        \
     defined(SCALANATIVE_MULTITHREADING_ENABLED) &&                             \
@@ -48,13 +48,13 @@
 #define SN_THREAD_LOCAL_DIRECT(name) name##_storage
 #endif // !SN_THREAD_LOCAL_DEFINE
 
-#ifndef GC_ALLOC_INLINE
+// Not `GC_ALLOC_INLINE` of GCTypes.h, which knows nothing of thread locals that
+// must stay out of suspending frames.
 #ifdef SN_THREAD_LOCALS_OUT_OF_LINE
-#define GC_ALLOC_INLINE NOINLINE
+#define HELIX_ALLOC_INLINE NOINLINE
 #else
-#define GC_ALLOC_INLINE INLINE
+#define HELIX_ALLOC_INLINE INLINE
 #endif
-#endif // !GC_ALLOC_INLINE
 
 // Cold slow-path calling conventions for allocation & barrier fast paths:
 // - HELIX_BARRIER_SLOW_PATH: void slow paths (unaffected by LLVM D141020 %rax
