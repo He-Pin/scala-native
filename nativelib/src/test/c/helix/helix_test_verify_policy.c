@@ -10350,8 +10350,15 @@ static NOINLINE void test117VerifyPeekAndSimdKernels(void) {
     // 3. Direct 256-mask boundary test for HelixSimd_FilterHeapRefs8 across
     //    NULL, heapBase - 1, heapBase, interior, heapEnd - 8, heapEnd, and
     //    UINTPTR_MAX sentinels.
+#if UINTPTR_MAX > UINT32_MAX
     const uintptr_t kSimHeapBase = (uintptr_t)0x0000400000000000ULL;
     const size_t kSimHeapSize = (size_t)0x0000000100000000ULL;
+    const uintptr_t kSimHighOut = (uintptr_t)0x7FFF000000000000ULL;
+#else
+    const uintptr_t kSimHeapBase = (uintptr_t)0x20000000U;
+    const size_t kSimHeapSize = (size_t)0x10000000U;
+    const uintptr_t kSimHighOut = (uintptr_t)0x7FFF0000U;
+#endif
     const uintptr_t kInVals[8] = {
         kSimHeapBase,
         kSimHeapBase + 16U,
@@ -10369,7 +10376,7 @@ static NOINLINE void test117VerifyPeekAndSimdKernels(void) {
         kSimHeapBase - 1U,
         kSimHeapBase + kSimHeapSize,
         kSimHeapBase + kSimHeapSize + 8U,
-        (uintptr_t)0x7FFF000000000000ULL,
+        kSimHighOut,
         UINTPTR_MAX,
     };
     for (uint32_t m = 0U; m < 256U; m++) {
@@ -12325,4 +12332,666 @@ test_stall_unmanaged_assist_cap_and_deferred_special_hash_rebuild(void) {
 
     printf("  [Test 123] PASS (core-aware copy-assist cap, incremental "
            "specialObjectHash pre-check & post-STW deferred rebuild OK)\n");
+}
+
+// =============================================================================
+// Test 124: HelixSpanOverflowChunk O(1) head/tail Pop & Takeover Paths,
+// STW (!isConcurrent) Relaxed Header/Slot Marking, and Exhaustive SIMD Masks
+// =============================================================================
+typedef struct Test124QuadObj {
+    ObjectHeader header;
+    HelixRef_t r0;
+    HelixRef_t r1;
+    HelixRef_t r2;
+    HelixRef_t r3;
+    uint64_t tag;
+} Test124QuadObj;
+
+typedef struct Test124QuintObj {
+    ObjectHeader header;
+    HelixRef_t r0;
+    HelixRef_t r1;
+    HelixRef_t r2;
+    HelixRef_t r3;
+    HelixRef_t r4;
+    uint64_t tag;
+} Test124QuintObj;
+
+typedef struct Test124SixRefObj {
+    ObjectHeader header;
+    HelixRef_t r[6];
+    uint64_t tag;
+} Test124SixRefObj;
+
+typedef struct Test124OverflowStressCtx {
+    HelixSpanRingPool *pool;
+    _Atomic(uint32_t) *seen;
+    atomic_uint_fast32_t totalConsumed;
+    atomic_bool producersDone;
+    uint32_t totalSpans;
+} Test124OverflowStressCtx;
+
+typedef struct Test124OverflowProducerArg {
+    Test124OverflowStressCtx *shared;
+    uint32_t prodStart;
+    uint32_t prodEnd;
+} Test124OverflowProducerArg;
+
+typedef struct Test124OverflowConsumerArg {
+    Test124OverflowStressCtx *shared;
+    int workerId;
+} Test124OverflowConsumerArg;
+
+static void *test124OverflowProducerFn(void *raw) {
+    Test124OverflowProducerArg *arg = (Test124OverflowProducerArg *)raw;
+    for (uint32_t id = arg->prodStart; id < arg->prodEnd;) {
+        if ((id & 7U) == 0U && id + 3U <= arg->prodEnd) {
+            uint32_t batch[3] = {id, id + 1U, id + 2U};
+            helixSpanOverflowPushArray(arg->shared->pool, batch, 3U);
+            id += 3U;
+        } else {
+            HelixSpanRingPool_PushOne(arg->shared->pool, id);
+            id++;
+        }
+    }
+    return NULL;
+}
+
+static void *test124OverflowTryPopFn(void *raw) {
+    Test124OverflowStressCtx *ctx = (Test124OverflowStressCtx *)raw;
+    uint32_t span = 0U;
+    for (;;) {
+        if (HelixSpanRingPool_TryPopOne(ctx->pool, &span)) {
+            if (span < 1U || span > ctx->totalSpans) {
+                fprintf(stderr,
+                        "FAIL [Test 124]: TryPopOne out-of-range span=%u\n",
+                        span);
+                abort();
+            }
+            atomic_fetch_add_explicit(&ctx->seen[span], 1U,
+                                      memory_order_relaxed);
+            atomic_fetch_add_explicit(&ctx->totalConsumed, 1U,
+                                      memory_order_release);
+            continue;
+        }
+        if (atomic_load_explicit(&ctx->producersDone, memory_order_acquire) &&
+            atomic_load_explicit(&ctx->totalConsumed, memory_order_acquire) >=
+                ctx->totalSpans) {
+            break;
+        }
+        Helix_CpuPause();
+    }
+    return NULL;
+}
+
+static void *test124OverflowChunkPopFn(void *raw) {
+    Test124OverflowConsumerArg *arg = (Test124OverflowConsumerArg *)raw;
+    Test124OverflowStressCtx *ctx = arg->shared;
+    HelixSpanLocal local;
+    HelixSpanLocal_InitAttached(&local, ctx->pool, arg->workerId);
+    uint32_t span = 0U;
+    for (;;) {
+        if (HelixSpanLocal_Pop(&local, &span)) {
+            if (span < 1U || span > ctx->totalSpans) {
+                fprintf(stderr,
+                        "FAIL [Test 124]: Local_Pop out-of-range span=%u\n",
+                        span);
+                abort();
+            }
+            atomic_fetch_add_explicit(&ctx->seen[span], 1U,
+                                      memory_order_relaxed);
+            atomic_fetch_add_explicit(&ctx->totalConsumed, 1U,
+                                      memory_order_release);
+            continue;
+        }
+        if (atomic_load_explicit(&ctx->producersDone, memory_order_acquire) &&
+            atomic_load_explicit(&ctx->totalConsumed, memory_order_acquire) >=
+                ctx->totalSpans) {
+            break;
+        }
+        Helix_CpuPause();
+    }
+    // Loop only exits after `producersDone && totalConsumed >= totalSpans`,
+    // which guarantees `local` is empty (Flush is a cleanup no-op).
+    HelixSpanLocal_Flush(&local);
+    return NULL;
+}
+
+static _Atomic(uintptr_t) test124Roots[8];
+static const size_t kTest124BigArrIdx[] = {
+    0U,
+    1U,
+    7U,
+    15U,
+    16U,
+    31U,
+    1024U,
+    (size_t)HELIX_ARRAY_SLICE_THRESHOLD - 1U,
+    (size_t)HELIX_ARRAY_SLICE_THRESHOLD,
+    (size_t)HELIX_ARRAY_SLICE_THRESHOLD + 32U,
+    (size_t)HELIX_ARRAY_SLICE_THRESHOLD + 36U,
+};
+
+NOINLINE static void test124BuildStwMarkGraph(Rtti *quadRtti, Rtti *quintRtti,
+                                              Rtti *sparseRtti, Rtti *sixRtti) {
+    Test124QuadObj *quad = (Test124QuadObj *)scalanative_GC_alloc_small(
+        quadRtti, sizeof(Test124QuadObj));
+    Test124QuintObj *quint = (Test124QuintObj *)scalanative_GC_alloc_small(
+        quintRtti, sizeof(Test124QuintObj));
+    Test124QuintObj *sparse = (Test124QuintObj *)scalanative_GC_alloc_small(
+        sparseRtti, sizeof(Test124QuintObj));
+    Test124SixRefObj *six = (Test124SixRefObj *)scalanative_GC_alloc_small(
+        sixRtti, sizeof(Test124SixRefObj));
+    TestQueuedRef *soft = (TestQueuedRef *)scalanative_GC_alloc_small(
+        softRefRtti, sizeof(TestQueuedRef));
+    assert(quad != NULL && quint != NULL && sparse != NULL && six != NULL &&
+           soft != NULL);
+
+    quad->tag = 12401ULL;
+    quint->tag = 12402ULL;
+    sparse->tag = 12405ULL;
+    six->tag = 12403ULL;
+    soft->cleanId = 12404ULL;
+    helixRawStoreField(&soft->nextReference, NULL);
+    helixRawStoreField(&soft->payloadNode, NULL);
+
+    TestNode *q0 = allocNode(12410ULL);
+    TestNode *q1 = allocNode(12411ULL);
+    TestNode *q2 = allocNode(12412ULL);
+    TestNode *q3 = allocNode(12413ULL);
+    helixStoreRef(&quad->r0, q0);
+    helixStoreRef(&quad->r1, q1);
+    helixStoreRef(&quad->r2, q2);
+    helixStoreRef(&quad->r3, q3);
+
+    TestNode *p0 = allocNode(12420ULL);
+    TestNode *p1 = allocNode(12421ULL);
+    TestNode *p2 = allocNode(12422ULL);
+    TestNode *p3 = allocNode(12423ULL);
+    TestNode *p4 = allocNode(12424ULL);
+    helixStoreRef(&quint->r0, p0);
+    helixStoreRef(&quint->r1, p1);
+    helixStoreRef(&quint->r2, p2);
+    helixStoreRef(&quint->r3, p3);
+    helixStoreRef(&quint->r4, p4);
+
+    // Sparse inline bitmap (mask 0x15 = slots 0, 2, 4; slots 1, 3 hold
+    // non-reference sentinel bits).
+    TestNode *sp0 = allocNode(12470ULL);
+    TestNode *sp2 = allocNode(12472ULL);
+    TestNode *sp4 = allocNode(12474ULL);
+    helixStoreRef(&sparse->r0, sp0);
+    sparse->r1 = (HelixRef_t)0xCAFEBABEU;
+    helixStoreRef(&sparse->r2, sp2);
+    sparse->r3 = (HelixRef_t)0xDEADBEEFU;
+    helixStoreRef(&sparse->r4, sp4);
+
+    for (uint32_t k = 0U; k < 6U; k++) {
+        TestNode *sn = allocNode(12430ULL + k);
+        helixStoreRef(&six->r[k], sn);
+    }
+
+    TestNode *softTarget = allocNode(12440ULL);
+    helixStoreRef(&soft->referent, softTarget);
+
+    // Large Object[] (`HELIX_ARRAY_SLICE_THRESHOLD + 37`): `[0, 4096)` runs
+    // inline SIMD; `[4096, 4133)` exercises bisected array-slice queue with
+    // SIMD head `[4096, 4128)`, 4-wide tail `[4128, 4132)`, and scalar tail
+    // `[4132]` under STW `!isConcurrent` mark.
+    const size_t bigLen = (size_t)HELIX_ARRAY_SLICE_THRESHOLD + 37U;
+    ArrayHeader *bigArr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, bigLen, sizeof(HelixRef_t));
+    assert(bigArr != NULL);
+    HelixRef_t *elems = (HelixRef_t *)(bigArr + 1);
+    for (size_t k = 0U; k < bigLen; k++) {
+        helixRawStoreField(&elems[k], NULL);
+    }
+    for (size_t j = 0U;
+         j < sizeof(kTest124BigArrIdx) / sizeof(kTest124BigArrIdx[0]); j++) {
+        assert(kTest124BigArrIdx[j] < bigLen);
+        TestNode *en = allocNode(12450ULL + (uint64_t)j);
+        helixStoreRef(&elems[kTest124BigArrIdx[j]], en);
+    }
+
+    atomic_store_explicit(&test124Roots[0], (uintptr_t)quad,
+                          memory_order_release);
+    atomic_store_explicit(&test124Roots[1], (uintptr_t)quint,
+                          memory_order_release);
+    atomic_store_explicit(&test124Roots[2], (uintptr_t)six,
+                          memory_order_release);
+    atomic_store_explicit(&test124Roots[3], (uintptr_t)soft,
+                          memory_order_release);
+    atomic_store_explicit(&test124Roots[4], (uintptr_t)bigArr,
+                          memory_order_release);
+    atomic_store_explicit(&test124Roots[5], (uintptr_t)sparse,
+                          memory_order_release);
+}
+
+NOINLINE static void test124VerifyStwMarkGraph(void) {
+    Test124QuadObj *quad = (Test124QuadObj *)atomic_load_explicit(
+        &test124Roots[0], memory_order_acquire);
+    Test124QuintObj *quint = (Test124QuintObj *)atomic_load_explicit(
+        &test124Roots[1], memory_order_acquire);
+    Test124SixRefObj *six = (Test124SixRefObj *)atomic_load_explicit(
+        &test124Roots[2], memory_order_acquire);
+    TestQueuedRef *soft = (TestQueuedRef *)atomic_load_explicit(
+        &test124Roots[3], memory_order_acquire);
+    ArrayHeader *bigArr = (ArrayHeader *)atomic_load_explicit(
+        &test124Roots[4], memory_order_acquire);
+    Test124QuintObj *sparse = (Test124QuintObj *)atomic_load_explicit(
+        &test124Roots[5], memory_order_acquire);
+    assert(quad != NULL && quad->tag == 12401ULL);
+    assert(quint != NULL && quint->tag == 12402ULL);
+    assert(sparse != NULL && sparse->tag == 12405ULL);
+    assert(six != NULL && six->tag == 12403ULL);
+    assert(soft != NULL && soft->cleanId == 12404ULL);
+    assert(bigArr != NULL &&
+           (size_t)bigArr->length == (size_t)HELIX_ARRAY_SLICE_THRESHOLD + 37U);
+
+    verifyNode((TestNode *)helixRawLoadField(&quad->r0), 12410ULL);
+    verifyNode((TestNode *)helixRawLoadField(&quad->r1), 12411ULL);
+    verifyNode((TestNode *)helixRawLoadField(&quad->r2), 12412ULL);
+    verifyNode((TestNode *)helixRawLoadField(&quad->r3), 12413ULL);
+
+    verifyNode((TestNode *)helixRawLoadField(&quint->r0), 12420ULL);
+    verifyNode((TestNode *)helixRawLoadField(&quint->r1), 12421ULL);
+    verifyNode((TestNode *)helixRawLoadField(&quint->r2), 12422ULL);
+    verifyNode((TestNode *)helixRawLoadField(&quint->r3), 12423ULL);
+    verifyNode((TestNode *)helixRawLoadField(&quint->r4), 12424ULL);
+
+    verifyNode((TestNode *)helixRawLoadField(&sparse->r0), 12470ULL);
+    assert(sparse->r1 == (HelixRef_t)0xCAFEBABEU);
+    verifyNode((TestNode *)helixRawLoadField(&sparse->r2), 12472ULL);
+    assert(sparse->r3 == (HelixRef_t)0xDEADBEEFU);
+    verifyNode((TestNode *)helixRawLoadField(&sparse->r4), 12474ULL);
+
+    for (uint32_t k = 0U; k < 6U; k++) {
+        verifyNode((TestNode *)helixRawLoadField(&six->r[k]), 12430ULL + k);
+    }
+    verifyNode((TestNode *)helixRawLoadField(&soft->referent), 12440ULL);
+
+    HelixRef_t *elems = (HelixRef_t *)(bigArr + 1);
+    for (size_t j = 0U;
+         j < sizeof(kTest124BigArrIdx) / sizeof(kTest124BigArrIdx[0]); j++) {
+        verifyNode((TestNode *)helixRawLoadField(&elems[kTest124BigArrIdx[j]]),
+                   12450ULL + (uint64_t)j);
+    }
+}
+
+NOINLINE void test_span_overflow_o1_pop_stw_relaxed_mark_and_neon_masks(void) {
+    printf("[Test 124] HelixSpanOverflowChunk O(1) head/tail pop & takeover, "
+           "STW relaxed mark & exhaustive SIMD masks...\n");
+
+    // -------------------------------------------------------------------------
+    // 1. HelixSpanOverflowChunk O(1) head/tail cursors (exact 256B size class,
+    //    partial TryPopOne + open-tail append + primary/mayHaveOwnOverflow
+    //    takeovers in 1b/1c + concurrent post-steal takeover stress in 1e +
+    //    Clear)
+    // -------------------------------------------------------------------------
+    assert(sizeof(HelixSpanOverflowChunk) == 256U);
+    {
+        HelixSpanRingPool *pool = HelixSpanRingPool_Create();
+        assert(pool != NULL);
+
+        // 1a. Fill 1 full chunk, pop 3 in O(1) (head advances to 3 without
+        //     shifting), then push 2 more (must spill to a 2nd chunk because
+        //     tail == CHUNK_SIZE).
+        for (uint32_t s = 0U; s < HELIX_SPAN_OVERFLOW_CHUNK_SIZE; s++) {
+            HelixSpanRingPool_PushOne(pool, 1000U + s);
+        }
+        assert(pool->overflowHead != NULL &&
+               pool->overflowHead == pool->overflowTail);
+        assert(pool->overflowHead->head == 0U &&
+               pool->overflowHead->tail == HELIX_SPAN_OVERFLOW_CHUNK_SIZE);
+
+        uint32_t got = 0U;
+        for (uint32_t k = 0U; k < 3U; k++) {
+            assert(HelixSpanRingPool_TryPopOne(pool, &got));
+            assert(got == 1000U + k);
+        }
+        assert(pool->overflowHead->head == 3U);
+        assert(pool->overflowHead->tail == HELIX_SPAN_OVERFLOW_CHUNK_SIZE);
+        assert(HelixSpanOverflowChunk_Count(pool->overflowHead) ==
+               HELIX_SPAN_OVERFLOW_CHUNK_SIZE - 3U);
+        assert(
+            atomic_load_explicit(&pool->overflowCount, memory_order_acquire) ==
+            (size_t)(HELIX_SPAN_OVERFLOW_CHUNK_SIZE - 3U));
+
+        HelixSpanRingPool_PushOne(pool, 2000U);
+        HelixSpanRingPool_PushOne(pool, 2001U);
+        assert(pool->overflowHead != pool->overflowTail);
+        assert(pool->overflowTail->head == 0U &&
+               pool->overflowTail->tail == 2U);
+        assert(
+            atomic_load_explicit(&pool->overflowCount, memory_order_acquire) ==
+            (size_t)(HELIX_SPAN_OVERFLOW_CHUNK_SIZE - 1U));
+
+        // 1b. Primary empty-ring HelixSpanLocal_Pop takeover from partially-
+        //     popped overflowHead (head == 3) + 2nd chunk.
+        HelixSpanLocal worker;
+        HelixSpanLocal_InitAttached(&worker, pool, 0);
+        for (uint32_t exp = 1003U; exp < 1000U + HELIX_SPAN_OVERFLOW_CHUNK_SIZE;
+             exp++) {
+            assert(HelixSpanLocal_Pop(&worker, &got));
+            assert(got == exp);
+        }
+        assert(HelixSpanLocal_Pop(&worker, &got) && got == 2000U);
+        assert(HelixSpanLocal_Pop(&worker, &got) && got == 2001U);
+        assert(!HelixSpanLocal_Pop(&worker, &got));
+        assert(atomic_load_explicit(&pool->overflowCount,
+                                    memory_order_acquire) == 0U);
+        assert(HelixSpanRingPool_IsEmpty(pool));
+
+        // 1c. Partially-popped open-tail append (`head > 0 && tail < CAP`)
+        //     followed by `mayHaveOwnOverflow` takeover into `frontBuf`.
+        HelixSpanLocal unattached;
+        HelixSpanLocal_Init(&unattached, pool);
+        // Trigger `mayHaveOwnOverflow = true` via 64 pushes (spills oldest 16).
+        for (uint32_t s = 0U; s < HELIX_SPAN_SPILL_PERIOD; s++) {
+            HelixSpanLocal_Push(&unattached, 3000U + s);
+        }
+        assert(unattached.mayHaveOwnOverflow);
+        assert(pool->overflowHead != NULL &&
+               pool->overflowHead == pool->overflowTail);
+        // Pop 5 oldest spilled items [3000..3004] via TryPopOne (head = 5).
+        for (uint32_t k = 0U; k < 5U; k++) {
+            assert(HelixSpanRingPool_TryPopOne(pool, &got));
+            assert(got == 3000U + k);
+        }
+        assert(pool->overflowHead->head == 5U);
+        // Append 2 more into the same partially-popped tail chunk (in-place!).
+        HelixSpanRingPool_PushOne(pool, 3900U);
+        HelixSpanRingPool_PushOne(pool, 3901U);
+        assert(pool->overflowHead == pool->overflowTail);
+        assert(pool->overflowHead->head == 5U);
+        assert(pool->overflowHead->tail == HELIX_SPAN_SPILL_MAX + 2U);
+        // Drain unattached via `mayHaveOwnOverflow` path: must deliver
+        // [3005..3015], [3900, 3901], then local ring [3016..3063].
+        for (uint32_t exp = 3005U; exp < 3000U + HELIX_SPAN_SPILL_MAX; exp++) {
+            assert(HelixSpanLocal_Pop(&unattached, &got));
+            assert(got == exp);
+        }
+        assert(HelixSpanLocal_Pop(&unattached, &got) && got == 3900U);
+        assert(HelixSpanLocal_Pop(&unattached, &got) && got == 3901U);
+        for (uint32_t exp = 3000U + HELIX_SPAN_SPILL_MAX;
+             exp < 3000U + HELIX_SPAN_SPILL_PERIOD; exp++) {
+            assert(HelixSpanLocal_Pop(&unattached, &got));
+            assert(got == exp);
+        }
+        assert(!HelixSpanLocal_Pop(&unattached, &got));
+        assert(atomic_load_explicit(&pool->overflowCount,
+                                    memory_order_acquire) == 0U);
+        assert(HelixSpanRingPool_IsEmpty(pool));
+
+        // 1d. `HelixSpanRingPool_Clear` on partially-popped chunk resets
+        //     `overflowCount` to 0 and recycles cleanly with `head == tail ==
+        //     0`.
+        for (uint32_t s = 0U; s < 10U; s++) {
+            HelixSpanRingPool_PushOne(pool, 4000U + s);
+        }
+        for (uint32_t k = 0U; k < 4U; k++) {
+            assert(HelixSpanRingPool_TryPopOne(pool, &got));
+            assert(got == 4000U + k);
+        }
+        assert(pool->overflowHead->head == 4U &&
+               pool->overflowHead->tail == 10U);
+        HelixSpanRingPool_Clear(pool);
+        assert(atomic_load_explicit(&pool->overflowCount,
+                                    memory_order_acquire) == 0U);
+        assert(HelixSpanRingPool_IsEmpty(pool));
+        // Reuse recycled chunk and verify `head == 0, tail == 1`.
+        HelixSpanRingPool_PushOne(pool, 4999U);
+        assert(pool->overflowHead != NULL && pool->overflowHead->head == 0U &&
+               pool->overflowHead->tail == 1U);
+        assert(HelixSpanRingPool_TryPopOne(pool, &got) && got == 4999U);
+        assert(HelixSpanRingPool_IsEmpty(pool));
+
+        // 1e. Concurrent multi-thread stress: 2 producers racing 2 TryPopOne
+        //     consumers + 2 HelixSpanLocal_Pop chunk-takeover consumers.
+        const uint32_t totalSpans = 2048U;
+        _Atomic(uint32_t) *seen = (_Atomic(uint32_t) *)calloc(
+            (size_t)totalSpans + 1U, sizeof(_Atomic(uint32_t)));
+        assert(seen != NULL);
+        for (uint32_t s = 0U; s <= totalSpans; s++) {
+            atomic_init(&seen[s], 0U);
+        }
+        Test124OverflowStressCtx shared;
+        memset(&shared, 0, sizeof(shared));
+        shared.pool = pool;
+        shared.seen = seen;
+        atomic_init(&shared.totalConsumed, 0U);
+        atomic_init(&shared.producersDone, false);
+        shared.totalSpans = totalSpans;
+
+        Test124OverflowProducerArg p0 = {&shared, 1U, totalSpans / 2U + 1U};
+        Test124OverflowProducerArg p1 = {&shared, totalSpans / 2U + 1U,
+                                         totalSpans + 1U};
+        Test124OverflowConsumerArg c0 = {&shared, 0};
+        Test124OverflowConsumerArg c1 = {&shared, 1};
+        pthread_t threads[6];
+        int rc = 0;
+        rc |=
+            pthread_create(&threads[0], NULL, test124OverflowTryPopFn, &shared);
+        rc |=
+            pthread_create(&threads[1], NULL, test124OverflowTryPopFn, &shared);
+        rc |= pthread_create(&threads[2], NULL, test124OverflowChunkPopFn, &c0);
+        rc |= pthread_create(&threads[3], NULL, test124OverflowChunkPopFn, &c1);
+        rc |= pthread_create(&threads[4], NULL, test124OverflowProducerFn, &p0);
+        rc |= pthread_create(&threads[5], NULL, test124OverflowProducerFn, &p1);
+        if (rc != 0) {
+            fprintf(stderr, "FAIL [Test 124]: pthread_create failed (rc=%d)\n",
+                    rc);
+            abort();
+        }
+        int jrc = 0;
+        jrc |= pthread_join(threads[4], NULL);
+        jrc |= pthread_join(threads[5], NULL);
+        atomic_store_explicit(&shared.producersDone, true,
+                              memory_order_release);
+        jrc |= pthread_join(threads[0], NULL);
+        jrc |= pthread_join(threads[1], NULL);
+        jrc |= pthread_join(threads[2], NULL);
+        jrc |= pthread_join(threads[3], NULL);
+        if (jrc != 0) {
+            fprintf(stderr, "FAIL [Test 124]: pthread_join failed (rc=%d)\n",
+                    jrc);
+            abort();
+        }
+
+        assert(atomic_load_explicit(&shared.totalConsumed,
+                                    memory_order_acquire) == totalSpans);
+        assert(HelixSpanRingPool_IsEmpty(pool));
+        for (uint32_t s = 1U; s <= totalSpans; s++) {
+            assert(atomic_load_explicit(&seen[s], memory_order_relaxed) == 1U);
+        }
+        free(seen);
+        HelixSpanRingPool_Destroy(pool);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. STW (!isConcurrent) relaxed header/slot marking under online Verify +
+    //    Checkmark across 0x0F quad, 0x1F quint, 0x15 sparse, >5-ref
+    //    refFieldOffsets, SoftReference, and >HELIX_ARRAY_SLICE_THRESHOLD
+    //    sliced Object[] (including 4-wide and scalar tails)
+    // -------------------------------------------------------------------------
+    {
+#ifdef USES_COMPACT_CLASS_REF
+        extern char __scalanative_class_base[];
+        Rtti *quadRtti = (Rtti *)(__scalanative_class_base + 8192);
+        Rtti *quintRtti = (Rtti *)(__scalanative_class_base + 8704);
+        Rtti *sparseRtti = (Rtti *)(__scalanative_class_base + 7168);
+        Rtti *sixRtti = (Rtti *)(__scalanative_class_base + 9216);
+        assert(quadRtti != nodeRtti && quadRtti != objArrayRtti &&
+               quadRtti != softRefRtti && quintRtti != softRefRtti &&
+               sparseRtti != softRefRtti && sixRtti != softRefRtti);
+#else
+        static Rtti sQuadRtti, sQuintRtti, sSparseRtti, sSixRtti;
+        Rtti *quadRtti = &sQuadRtti;
+        Rtti *quintRtti = &sQuintRtti;
+        Rtti *sparseRtti = &sSparseRtti;
+        Rtti *sixRtti = &sSixRtti;
+#endif
+        memset(quadRtti, 0, sizeof(Rtti));
+        memset(quintRtti, 0, sizeof(Rtti));
+        memset(sparseRtti, 0, sizeof(Rtti));
+        memset(sixRtti, 0, sizeof(Rtti));
+
+        quadRtti->size = (int32_t)sizeof(Test124QuadObj);
+        quadRtti->refFieldOffsets = NULL;
+        quadRtti->rt.flags = (int32_t)(0x1244U << RTTI_CLASS_KEY_SHIFT) |
+                             RTTI_FLAG_HAS_INLINE_REF_MAP |
+                             (int32_t)(0x0FU << RTTI_INLINE_REF_SLOT_SHIFT);
+
+        quintRtti->size = (int32_t)sizeof(Test124QuintObj);
+        quintRtti->refFieldOffsets = NULL;
+        quintRtti->rt.flags = (int32_t)(0x1245U << RTTI_CLASS_KEY_SHIFT) |
+                              RTTI_FLAG_HAS_INLINE_REF_MAP |
+                              (int32_t)(0x1FU << RTTI_INLINE_REF_SLOT_SHIFT);
+
+        sparseRtti->size = (int32_t)sizeof(Test124QuintObj);
+        sparseRtti->refFieldOffsets = NULL;
+        sparseRtti->rt.flags = (int32_t)(0x124AU << RTTI_CLASS_KEY_SHIFT) |
+                               RTTI_FLAG_HAS_INLINE_REF_MAP |
+                               (int32_t)(0x15U << RTTI_INLINE_REF_SLOT_SHIFT);
+
+        static int32_t sixOffsets[8];
+        for (int k = 0; k < 6; k++) {
+            sixOffsets[k] = (int32_t)(offsetof(Test124SixRefObj, r) +
+                                      (size_t)k * sizeof(HelixRef_t));
+        }
+        sixOffsets[6] = LAST_FIELD_OFFSET;
+        sixOffsets[7] = LAST_FIELD_OFFSET;
+        sixRtti->size = (int32_t)sizeof(Test124SixRefObj);
+        sixRtti->refFieldOffsets = sixOffsets;
+        sixRtti->rt.flags = (int32_t)(0x1246U << RTTI_CLASS_KEY_SHIFT);
+
+        for (int i = 0; i < 8; i++) {
+            atomic_store_explicit(&test124Roots[i], 0U, memory_order_release);
+        }
+        scalanative_GC_add_roots(&test124Roots[0], &test124Roots[8]);
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+        test124BuildStwMarkGraph(quadRtti, quintRtti, sparseRtti, sixRtti);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        scrubStackFrame();
+        for (int cyc = 0; cyc < HELIX_PROMOTION_AGE + 2; cyc++) {
+            HelixCollector_CollectYoung(&helixHeap, true);
+        }
+        scrubStackFrame();
+
+        bool prevVerify = atomic_load_explicit(&helixHeap.verifyEnabled,
+                                               memory_order_acquire);
+        bool prevCheckmark = atomic_load_explicit(&helixHeap.checkmarkEnabled,
+                                                  memory_order_acquire);
+        HelixVerify_SetEnabled(&helixHeap, true);
+        atomic_store_explicit(&helixHeap.checkmarkEnabled, true,
+                              memory_order_release);
+
+        // Concurrent Old GC (Final-Mark STW runs !isConcurrent) + Full STW
+        // (HELIX_TASK_FULL_MARK runs !isConcurrent across all regions).
+        assert(HelixCollector_CollectOld(&helixHeap, true));
+        test124VerifyStwMarkGraph();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        test124VerifyStwMarkGraph();
+
+        HelixVerify_SetEnabled(&helixHeap, prevVerify);
+        atomic_store_explicit(&helixHeap.checkmarkEnabled, prevCheckmark,
+                              memory_order_release);
+        for (int i = 0; i < 8; i++) {
+            atomic_store_explicit(&test124Roots[i], 0U, memory_order_release);
+        }
+        scalanative_GC_remove_roots(&test124Roots[0], &test124Roots[8]);
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Exhaustive 4/8-wide + comprehensive 16-wide SIMD/NEON pure-register
+    //    bitmask parity across all 6 mask kernels
+    // -------------------------------------------------------------------------
+    {
+        _Static_assert(HELIX_COMPRESSED_HEAP_MIN_ENC > 0U,
+                       "Compressed heap min encoding must leave room for "
+                       "underflow boundary test");
+        const uintptr_t base = (uintptr_t)0x20000000ULL;
+        const size_t span = (size_t)0x10000000ULL;
+        const uint32_t minEnc = HELIX_COMPRESSED_HEAP_MIN_ENC;
+
+        for (uint32_t m4 = 0U; m4 < 16U; m4++) {
+            uintptr_t w4[4];
+            uint32_t c4[4];
+            for (uint32_t k = 0U; k < 4U; k++) {
+                bool bit = ((m4 >> k) & 1U) != 0U;
+                w4[k] = bit ? (base + (size_t)k * 64U)
+                            : ((k & 1U) ? (uintptr_t)0U
+                                        : (base + span + (size_t)k * 8U));
+                c4[k] = bit ? (minEnc + k * 3U)
+                            : ((k == 0U)   ? 0U
+                               : (k == 1U) ? (minEnc - 1U)
+                               : (k == 2U) ? HELIX_COMPRESSED_HEAP_END_ENC
+                                           : HELIX_COMPRESSED_OFFHEAP_TAG);
+            }
+            assert(HelixSimd_InHeapMask4(w4, base, span) == m4);
+            assert(HelixSimd_InHeapMask4Compressed(c4) == m4);
+        }
+
+        for (uint32_t m8 = 0U; m8 < 256U; m8++) {
+            uintptr_t w8[8];
+            _Atomic(uint64_t) deadA[8];
+            _Atomic(uint64_t) deadL[8];
+            for (uint32_t k = 0U; k < 8U; k++) {
+                bool bit = ((m8 >> k) & 1U) != 0U;
+                w8[k] = bit ? (base + (size_t)k * 64U)
+                            : ((k & 1U) ? (uintptr_t)0U
+                                        : (base + span + (size_t)k * 8U));
+                uint64_t lv = 0x0F0F0F0F0F0F0F0FULL;
+                uint64_t hiBit = 1ULL << ((k & 1U) ? 63U : (k * 7U));
+                uint64_t av = bit ? (lv | hiBit) : (lv & ~(1ULL << k));
+                if (bit) {
+                    lv &= ~hiBit;
+                }
+                atomic_init(&deadA[k], av);
+                atomic_init(&deadL[k], lv);
+            }
+            assert(HelixSimd_InHeapMask8(w8, base, span) == m8);
+            assert(HelixSimd_DeadAllocMask8(deadA, deadL) == m8);
+        }
+
+        static const uint32_t kMasks16[] = {
+            0x0000U, 0xFFFFU, 0x5555U, 0xAAAAU, 0x00FFU, 0xFF00U,
+            0x0F0FU, 0xF0F0U, 0x1244U, 0x8001U, 0x0180U, 0x7FFEU,
+        };
+        uint64_t rng16 = 0x51A7F3C9B2E1D407ULL;
+        const uint32_t nMasks16 =
+            16U + (uint32_t)(sizeof(kMasks16) / sizeof(kMasks16[0])) + 256U;
+        for (uint32_t i = 0U; i < nMasks16; i++) {
+            uint32_t expM;
+            if (i < 16U) {
+                expM = 1U << i;
+            } else if (i < 16U + (uint32_t)(sizeof(kMasks16) /
+                                            sizeof(kMasks16[0]))) {
+                expM = kMasks16[i - 16U];
+            } else {
+                rng16 ^= rng16 << 13;
+                rng16 ^= rng16 >> 7;
+                rng16 ^= rng16 << 17;
+                expM = (uint32_t)(rng16 & 0xFFFFU);
+            }
+            uint32_t c16[16];
+            _Atomic(uint32_t) crdt16[16];
+            for (uint32_t k = 0U; k < 16U; k++) {
+                bool bit = ((expM >> k) & 1U) != 0U;
+                c16[k] = bit ? (minEnc + k * 5U)
+                             : ((k & 1U) ? 0U : HELIX_COMPRESSED_HEAP_END_ENC);
+                atomic_init(&crdt16[k], bit ? (1U + k) : 0U);
+            }
+            assert(HelixSimd_InHeapMask16Compressed(c16) == expM);
+            assert(HelixSimd_CrdtNonZeroMask16(crdt16) == expM);
+        }
+    }
+
+    printf("  [Test 124] PASS (HelixSpanOverflowChunk O(1) head/tail pop & "
+           "takeover, STW relaxed mark & 4/8/16-wide SIMD masks OK)\n");
 }

@@ -386,6 +386,9 @@ static const HelixTestEntry kHelixTests[] = {
     {"verify_policy",
      "test_stall_unmanaged_assist_cap_and_deferred_special_hash_rebuild",
      test_stall_unmanaged_assist_cap_and_deferred_special_hash_rebuild},
+    {"verify_policy",
+     "test_span_overflow_o1_pop_stw_relaxed_mark_and_neon_masks",
+     test_span_overflow_o1_pop_stw_relaxed_mark_and_neon_masks},
     // Leaves the pacing with other survival rates, so it runs last.
     {"concurrency", "test_young_edge_queue_abort_and_shared_targets",
      test_young_edge_queue_abort_and_shared_targets},

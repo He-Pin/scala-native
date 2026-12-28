@@ -391,6 +391,53 @@ static inline uint32_t helixSse2CmpLtU64Mask4(__m128i diff01, __m128i diff23,
 }
 #endif
 
+#if defined(HELIX_SIMD_NEON) &&                                                \
+    (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+// Pure-register ARM64 NEON bitmask extraction via narrowing `vshrn` + single-
+// cycle ARM64 repeating logical immediates (`0x0003...`, `0x0303...`,
+// `0x000F...`), eliminating `.rodata` `vld1q` bit-weight table loads (L1d Load
+// port contention) and non-zero cross-lane horizontal `vaddvq` reductions
+// (retaining `vmaxvq` all-zero fast-skip on 8/16-lane kernels).
+// Precondition: every input lane is all-0s (`0x00000000`) or all-1s
+// (`0xFFFFFFFF`).
+static inline uint32_t helixNeonBitmask4FromU32x4(uint32x4_t m) {
+    uint64_t r = vget_lane_u64(
+        vreinterpret_u64_u32(vshrn_n_u64(vreinterpretq_u64_u32(m), 31)), 0);
+    r &= 0x0000000300000003ULL;
+    return (uint32_t)(r | (r >> 30));
+}
+
+static inline uint32_t helixNeonBitmask8FromU32x4Pair(uint32x4_t m03,
+                                                      uint32x4_t m47) {
+    uint16x8_t h =
+        vuzp1q_u16(vreinterpretq_u16_u32(m03), vreinterpretq_u16_u32(m47));
+    uint64_t r = vget_lane_u64(
+        vreinterpret_u64_u16(vshrn_n_u32(vreinterpretq_u32_u16(h), 15)), 0);
+    r &= 0x0003000300030003ULL;
+    r |= r >> 14;
+    return (uint32_t)((r & 0x0FULL) | ((r >> 28) & 0xF0ULL));
+}
+
+static inline uint32_t helixNeonBitmask16FromU32x4Quad(uint32x4_t m0,
+                                                       uint32x4_t m1,
+                                                       uint32x4_t m2,
+                                                       uint32x4_t m3) {
+    uint16x8_t p07 =
+        vuzp1q_u16(vreinterpretq_u16_u32(m0), vreinterpretq_u16_u32(m1));
+    uint16x8_t p8F =
+        vuzp1q_u16(vreinterpretq_u16_u32(m2), vreinterpretq_u16_u32(m3));
+    uint8x16_t b =
+        vuzp1q_u8(vreinterpretq_u8_u16(p07), vreinterpretq_u8_u16(p8F));
+    uint64_t r = vget_lane_u64(
+        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(b), 7)), 0);
+    r &= 0x0303030303030303ULL;
+    r |= r >> 6;
+    r &= 0x000F000F000F000FULL;
+    r |= r >> 12;
+    return (uint32_t)((r & 0xFFULL) | ((r >> 24) & 0xFF00ULL));
+}
+#endif
+
 // 4-wide reference slot filter: returns a 4-bit mask where bit `k` is 1 iff
 // `vals[k] != 0 && (vals[k] - heapBase) < heapSize`. Assumes `heapBase > 0`.
 static inline uint32_t HelixSimd_InHeapMask4(const uintptr_t vals[4],
@@ -403,14 +450,17 @@ static inline uint32_t HelixSimd_InHeapMask4(const uintptr_t vals[4],
     uint64x2_t sizeV = vdupq_n_u64((uint64_t)heapSize);
     uint64x2_t m01 = vcltq_u64(vsubq_u64(v01, baseV), sizeV);
     uint64x2_t m23 = vcltq_u64(vsubq_u64(v23, baseV), sizeV);
-    uint64x2_t anyHit = vorrq_u64(m01, m23);
-    if (vmaxvq_u32(vreinterpretq_u32_u64(anyHit)) == 0U) {
+    uint32x4_t packed =
+        vuzp1q_u32(vreinterpretq_u32_u64(m01), vreinterpretq_u32_u64(m23));
+#if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    return helixNeonBitmask4FromU32x4(packed);
+#else
+    if (vmaxvq_u32(packed) == 0U) {
         return 0U;
     }
     static const uint32_t kLaneBits[4] = {1U, 2U, 4U, 8U};
-    uint32x4_t packed =
-        vuzp1q_u32(vreinterpretq_u32_u64(m01), vreinterpretq_u32_u64(m23));
     return vaddvq_u32(vandq_u32(packed, vld1q_u32(kLaneBits)));
+#endif
 #elif defined(HELIX_SIMD_AVX2) && (UINTPTR_MAX == UINT64_MAX)
     __m256i v = _mm256_loadu_si256((const __m256i *)vals);
     const uint64_t signBit = 0x8000000000000000ULL;
@@ -463,11 +513,15 @@ static inline uint32_t HelixSimd_InHeapMask4Compressed(const uint32_t vals[4]) {
     uint32x4_t base = vdupq_n_u32(minEnc);
     uint32x4_t lim = vdupq_n_u32(limit);
     uint32x4_t m = vcltq_u32(vsubq_u32(v, base), lim);
+#if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    return helixNeonBitmask4FromU32x4(m);
+#else
     if (vmaxvq_u32(m) == 0U) {
         return 0U;
     }
     static const uint32_t kLaneBits[4] = {1U, 2U, 4U, 8U};
     return vaddvq_u32(vandq_u32(m, vld1q_u32(kLaneBits)));
+#endif
 #elif defined(HELIX_SIMD_AVX2) || defined(HELIX_SIMD_SSE2)
     __m128i v = _mm_loadu_si128((const __m128i *)vals);
     const uint32_t signBit = 0x80000000U;
@@ -521,6 +575,9 @@ HelixSimd_InHeapMask16Compressed(const uint32_t vals[16]) {
     if (vmaxvq_u32(any) == 0U) {
         return 0U;
     }
+#if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    return helixNeonBitmask16FromU32x4Quad(m0, m1, m2, m3);
+#else
     static const uint16_t kBits07[8] = {1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U};
     static const uint16_t kBits8F[8] = {256U,  512U,  1024U,  2048U,
                                         4096U, 8192U, 16384U, 32768U};
@@ -531,6 +588,7 @@ HelixSimd_InHeapMask16Compressed(const uint32_t vals[16]) {
     uint16x8_t bits = vorrq_u16(vandq_u16(p07, vld1q_u16(kBits07)),
                                 vandq_u16(p8F, vld1q_u16(kBits8F)));
     return (uint32_t)vaddvq_u16(bits);
+#endif
 #elif defined(HELIX_SIMD_AVX2)
     __m256i v0 = _mm256_loadu_si256((const __m256i *)(vals + 0U));
     __m256i v1 = _mm256_loadu_si256((const __m256i *)(vals + 8U));
@@ -605,15 +663,19 @@ static inline uint32_t HelixSimd_InHeapMask8(const uintptr_t vals[8],
     if (vmaxvq_u32(vreinterpretq_u32_u64(anyHit)) == 0U) {
         return 0U;
     }
-    static const uint32_t kBits03[4] = {1U, 2U, 4U, 8U};
-    static const uint32_t kBits47[4] = {16U, 32U, 64U, 128U};
     uint32x4_t p03 =
         vuzp1q_u32(vreinterpretq_u32_u64(m01), vreinterpretq_u32_u64(m23));
     uint32x4_t p47 =
         vuzp1q_u32(vreinterpretq_u32_u64(m45), vreinterpretq_u32_u64(m67));
+#if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    return helixNeonBitmask8FromU32x4Pair(p03, p47);
+#else
+    static const uint32_t kBits03[4] = {1U, 2U, 4U, 8U};
+    static const uint32_t kBits47[4] = {16U, 32U, 64U, 128U};
     uint32x4_t bits = vorrq_u32(vandq_u32(p03, vld1q_u32(kBits03)),
                                 vandq_u32(p47, vld1q_u32(kBits47)));
     return vaddvq_u32(bits);
+#endif
 #elif defined(HELIX_SIMD_AVX2) && (UINTPTR_MAX == UINT64_MAX)
     __m256i v03 = _mm256_loadu_si256((const __m256i *)&vals[0]);
     __m256i v47 = _mm256_loadu_si256((const __m256i *)&vals[4]);
@@ -1319,6 +1381,9 @@ HelixSimd_CrdtNonZeroMask16(const _Atomic(uint32_t) *entries) {
     uint32x4_t m1 = vtstq_u32(v1, v1);
     uint32x4_t m2 = vtstq_u32(v2, v2);
     uint32x4_t m3 = vtstq_u32(v3, v3);
+#if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    return helixNeonBitmask16FromU32x4Quad(m0, m1, m2, m3);
+#else
     static const uint16_t kBits07[8] = {1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U};
     static const uint16_t kBits8F[8] = {256U,  512U,  1024U,  2048U,
                                         4096U, 8192U, 16384U, 32768U};
@@ -1329,6 +1394,7 @@ HelixSimd_CrdtNonZeroMask16(const _Atomic(uint32_t) *entries) {
     uint16x8_t bits = vorrq_u16(vandq_u16(p07, vld1q_u16(kBits07)),
                                 vandq_u16(p8F, vld1q_u16(kBits8F)));
     return (uint32_t)vaddvq_u16(bits);
+#endif
 #elif !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_AVX2)
     const uint32_t *e =
         (const uint32_t *)helixSimdLaunderAtomicRead((const void *)entries);
@@ -1448,19 +1514,23 @@ HelixSimd_DeadAllocMask8(const _Atomic(uint64_t) *allocWords,
     if (vmaxvq_u32(vreinterpretq_u32_u64(any)) == 0U) {
         return 0U;
     }
-    uint32x4_t n03 =
-        vuzp1q_u32(vreinterpretq_u32_u64(vorrq_u64(d01, vshrq_n_u64(d01, 32))),
-                   vreinterpretq_u32_u64(vorrq_u64(d23, vshrq_n_u64(d23, 32))));
-    uint32x4_t n47 =
-        vuzp1q_u32(vreinterpretq_u32_u64(vorrq_u64(d45, vshrq_n_u64(d45, 32))),
-                   vreinterpretq_u32_u64(vorrq_u64(d67, vshrq_n_u64(d67, 32))));
-    uint32x4_t m03 = vtstq_u32(n03, n03);
-    uint32x4_t m47 = vtstq_u32(n47, n47);
+    uint64x2_t t01 = vtstq_u64(d01, d01);
+    uint64x2_t t23 = vtstq_u64(d23, d23);
+    uint64x2_t t45 = vtstq_u64(d45, d45);
+    uint64x2_t t67 = vtstq_u64(d67, d67);
+    uint32x4_t m03 =
+        vuzp1q_u32(vreinterpretq_u32_u64(t01), vreinterpretq_u32_u64(t23));
+    uint32x4_t m47 =
+        vuzp1q_u32(vreinterpretq_u32_u64(t45), vreinterpretq_u32_u64(t67));
+#if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    return helixNeonBitmask8FromU32x4Pair(m03, m47);
+#else
     static const uint32_t kBits03[4] = {1U, 2U, 4U, 8U};
     static const uint32_t kBits47[4] = {16U, 32U, 64U, 128U};
     uint32x4_t bits = vorrq_u32(vandq_u32(m03, vld1q_u32(kBits03)),
                                 vandq_u32(m47, vld1q_u32(kBits47)));
     return vaddvq_u32(bits);
+#endif
 #elif !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_AVX2)
     const uint64_t *a =
         (const uint64_t *)helixSimdLaunderAtomicRead((const void *)allocWords);
