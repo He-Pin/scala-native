@@ -295,6 +295,11 @@ private[scalanative] object HelixBarriers {
     "scalanative_atomic_compare_exchange_weak_explicit_ref"
   )
 
+  val GCHelixSafepointActionName =
+    Extern("scalanative_GC_helix_safepoint_action")
+  val GCHelixYieldSlowName = Extern("scalanative_GC_helix_yield_slow")
+  val GCHelixYieldSlowSig = nir.Type.Function(Nil, nir.Type.Unit)
+
   val injects: Seq[nir.Defn] = {
     implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
     def noInlineExternDecl(
@@ -312,6 +317,13 @@ private[scalanative] object HelixBarriers {
         GCHelixStateStructTy,
         nir.Val.Zero(GCHelixStateStructTy)
       ),
+      nir.Defn.Var(
+        nir.Attrs.None.withIsExtern(true),
+        GCHelixSafepointActionName,
+        nir.Type.Int,
+        nir.Val.Int(0)
+      ),
+      noInlineExternDecl(GCHelixYieldSlowName, GCHelixYieldSlowSig),
       noInlineExternDecl(GCHelixLoadBarrierName, GCHelixLoadBarrierSig),
       noInlineExternDecl(GCHelixLoadBarrierFastName, GCHelixLoadBarrierSig),
       noInlineExternDecl(GCHelixLoadBarrierWideName, GCHelixLoadBarrierSig),

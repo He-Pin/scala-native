@@ -148,6 +148,7 @@ STW_COORDINATOR_ROOTS = [
 
 STW_COORDINATOR_FORBIDDEN_CALLEES = {
     "scalanative_GC_yield",
+    "scalanative_GC_helix_yield_slow",
     "scalanative_GC_alloc",
     "scalanative_GC_alloc_small",
     "scalanative_GC_alloc_large",

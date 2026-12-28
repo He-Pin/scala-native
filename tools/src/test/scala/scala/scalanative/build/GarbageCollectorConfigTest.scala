@@ -389,14 +389,22 @@ class GarbageCollectorConfigTest {
     if (System.getenv("SCALANATIVE_GC_TRAP_BASED_YIELDPOINTS") == null) {
       assertFalse(traps(GC.immix)(identity))
       assertTrue(traps(GC.immix, Mode.releaseFast)(identity))
+      assertFalse(traps(GC.helix)(identity))
+      assertFalse(traps(GC.helix, Mode.releaseFast)(identity))
     }
     assertTrue(traps(GC.commix)(_.withTrapBasedYieldPoints(true)))
+    assertTrue(
+      traps(GC.helix, Mode.releaseFast)(_.withTrapBasedYieldPoints(true))
+    )
     assertFalse(
       traps(GC.immix, Mode.releaseFull)(_.withTrapBasedYieldPoints(false))
     )
     // Never without multithreading or with other collectors
     assertFalse(
       traps(GC.immix, Mode.releaseFast, multithreading = false)(identity)
+    )
+    assertFalse(
+      traps(GC.helix, Mode.releaseFast, multithreading = false)(identity)
     )
     assertFalse(traps(GC.boehm, Mode.releaseFast)(identity))
 

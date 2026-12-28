@@ -9620,8 +9620,17 @@ typedef struct Test115StwCtx {
 static void *test115_stwResumeWorker(void *arg) {
     Test115StwCtx *ctx = (Test115StwCtx *)arg;
     atomic_fetch_add_explicit(&ctx->ready, 1U, memory_order_release);
+    uint32_t step = 0U;
     while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
-        scalanative_GC_yield();
+        if ((step++ & 1U) == 0U) {
+            if (UNLIKELY(
+                    atomic_load_explicit(&scalanative_GC_helix_safepoint_action,
+                                         memory_order_relaxed) != 0U)) {
+                scalanative_GC_helix_yield_slow();
+            }
+        } else {
+            scalanative_GC_yield();
+        }
         atomic_fetch_add_explicit(&ctx->yieldIters, 1U, memory_order_relaxed);
         Helix_MicroYield();
     }
