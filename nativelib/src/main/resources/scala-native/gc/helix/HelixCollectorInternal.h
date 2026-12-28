@@ -229,7 +229,7 @@ struct HelixYoungEdgeQueue {
     uint32_t count;
     atomic_int_fast32_t *heldStripe; // of the Young domain, or NULL
     uint32_t heldLeft;
-    YoungSlotCtx ctx;
+    YoungSlotCtx ctx; // `promote` stays false: an edge does not carry it
 };
 
 // An aborting thread waits until every stripe is left: a worker leaves its own
