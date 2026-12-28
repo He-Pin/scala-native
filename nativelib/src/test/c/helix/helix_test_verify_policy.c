@@ -4384,6 +4384,67 @@ test_wave31_near_cap_young_reserve_decay_guard_and_medium_copy_isolation(void) {
         }
     }
 
+    // 4. After an Old GC the free regions are released at once, unless it was
+    //    a background cycle soon after the last one: then only at a set time.
+    {
+        quiesceBgGcBegin();
+        const uint64_t gap = HELIX_OLD_GC_RECURRING_NS;
+        const uint64_t end = 100ULL * gap;
+        bool wasRunning = atomic_load(&helixHeap.bgOldRunning);
+        uint32_t wasInit = atomic_load(&helixHeap.oldBgInitState);
+        HelixMemoryController *mc = &helixHeap.memCtrl;
+        struct {
+            uint64_t prevEnd;
+            uint64_t start;
+            uint64_t due;
+            uint32_t freePermille;
+            bool mutator;
+            bool coordinator;
+            bool youngActive;
+            uint64_t dueAfter;
+        } cases[] = {
+            // Scheduled; an earlier schedule stays, and is served in time.
+            {end - gap, end - 10U, 0U, 900U, false, true, false, end + gap},
+            {end - gap, end - 10U, end + 5U, 900U, false, true, false,
+             end + 5U},
+            {end - gap, end - 10U, end, 900U, false, true, false, 0U},
+            // A Young GC runs: the release stays pending.
+            {end - gap, end - 10U, end, 900U, false, true, true, end},
+            // Rare cycles, and the first one.
+            {end - gap - 11U, end - 10U, end + 5U, 900U, false, true, false,
+             0U},
+            {0U, end - 10U, 0U, 900U, false, true, false, 0U},
+            // A mutator's cycle, no coordinator, little free memory.
+            {end - gap, end - 10U, end + 5U, 900U, true, true, false, 0U},
+            {end - gap, end - 10U, end + 5U, 900U, false, false, false, 0U},
+            {end - gap, end - 10U, end + 5U, 100U, false, true, false, 0U},
+        };
+        for (uint32_t c = 0U; c < sizeof(cases) / sizeof(cases[0]); c++) {
+            atomic_store(&helixHeap.lastOldGcEndNs, cases[c].prevEnd);
+            atomic_store(&helixHeap.oldDecayDueNs, cases[c].due);
+            atomic_store(&helixHeap.bgOldRunning, true);
+            atomic_store(&helixHeap.oldBgInitState, cases[c].coordinator
+                                                        ? HELIX_BG_RUNNING
+                                                        : HELIX_BG_FAILED);
+            atomic_store(&mc->freeHostMemPermille, cases[c].freePermille);
+            atomic_store(&mc->lastHostMemProbeNs, Time_current_nanos());
+            atomic_store(&helixHeap.youngGcActive, cases[c].youngActive);
+            HelixHeap_DecayAfterOldGC(&helixHeap, cases[c].mutator,
+                                      cases[c].start, end);
+            atomic_store(&helixHeap.youngGcActive, false);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+            assert(atomic_load(&helixHeap.oldDecayDueNs) == cases[c].dueAfter);
+#endif
+            assert(atomic_load(&helixHeap.lastOldGcEndNs) == end);
+        }
+        atomic_store(&mc->lastHostMemProbeNs, 0ULL);
+        atomic_store(&helixHeap.oldDecayDueNs, 0ULL);
+        atomic_store(&helixHeap.lastOldGcEndNs, 0ULL);
+        atomic_store(&helixHeap.bgOldRunning, wasRunning);
+        atomic_store(&helixHeap.oldBgInitState, wasInit);
+        quiesceBgGcEnd();
+    }
+
     printf("[Test 65] PASS (Near-cap Young reserve, Decay/Shrink evac guard, "
            "& Medium preZeroed slot isolation OK)\n");
 }

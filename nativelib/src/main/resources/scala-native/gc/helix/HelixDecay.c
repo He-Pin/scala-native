@@ -666,6 +666,7 @@ uint64_t HelixHeap_NextDecayDelayNs(HelixHeap *heap, uint64_t nowNs) {
 void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
     if (heap->backingStore != NULL &&
         !heap->backingStore->supportsPageRelease) {
+        atomic_store_explicit(&heap->oldDecayDueNs, 0ULL, memory_order_release);
         return;
     }
     if (!aggressive &&
@@ -720,8 +721,9 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
         if (atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
             atomic_load_explicit(&heap->oldGroupEvacActive,
                                  memory_order_acquire)) {
+            // A scheduled release stays pending and is tried again.
             mutex_unlock(&heap->regionLock);
-            break;
+            return;
         }
         HelixHeap_DrainHotFreeMagLocked(heap);
         uint32_t baseReserve = HelixHeap_MinFreeReserveRegions(heap);
@@ -1261,6 +1263,46 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
         if (batchCount < maxBatch)
             break;
     }
+    if (aggressive) {
+        atomic_store_explicit(&heap->oldDecayDueNs, 0ULL, memory_order_release);
+    }
+}
+
+void HelixHeap_DecayAfterOldGC(HelixHeap *heap, bool callerIsMutator,
+                               uint64_t startNs, uint64_t endNs) {
+    uint64_t prevEndNs =
+        atomic_load_explicit(&heap->lastOldGcEndNs, memory_order_relaxed);
+    atomic_store_explicit(&heap->lastOldGcEndNs, endNs, memory_order_relaxed);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    bool recurring =
+        prevEndNs != 0ULL && (startNs <= prevEndNs ||
+                              startNs - prevEndNs < HELIX_OLD_GC_RECURRING_NS);
+    // Only the old-GC coordinator serves the schedule, right after the cycle
+    // that it runs itself. System.gc(), a stalled allocation and low free
+    // memory release at once.
+    uint64_t dueNs =
+        atomic_load_explicit(&heap->oldDecayDueNs, memory_order_acquire);
+    bool due = dueNs != 0ULL && endNs >= dueNs;
+    if (recurring && !due && !callerIsMutator &&
+        atomic_load_explicit(&heap->bgOldRunning, memory_order_acquire) &&
+        atomic_load_explicit(&heap->oldBgInitState, memory_order_acquire) ==
+            HELIX_BG_RUNNING &&
+        HelixMemoryControl_QueryFreeHostMemPermille(heap) >=
+            HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE) {
+        // Later cycles don't postpone a release that is already scheduled.
+        if (dueNs == 0ULL) {
+            atomic_store_explicit(&heap->oldDecayDueNs,
+                                  endNs + HELIX_OLD_GC_RECURRING_NS,
+                                  memory_order_release);
+        }
+        return;
+    }
+#else
+    (void)callerIsMutator;
+    (void)startNs;
+    (void)prevEndNs;
+#endif
+    HelixHeap_DecayFreeRegionsMode(heap, true);
 }
 
 void HelixHeap_DecayFreeRegions(HelixHeap *heap) {

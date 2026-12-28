@@ -2500,6 +2500,8 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->lastDirectOldSampleNs, initNowNs);
     atomic_init(&heap->promotionRateBps, 0);
     atomic_init(&heap->estimatedOldGcNs, 50000000ULL); // 50ms initial estimate
+    atomic_init(&heap->lastOldGcEndNs, 0ULL);
+    atomic_init(&heap->oldDecayDueNs, 0ULL);
     heap->lastYoungGcTimeNs = initNowNs;
     atomic_init(&heap->oldTriggerMinRegions, 0);
     atomic_init(&heap->youngAllocatedRegions, 0);
@@ -3208,6 +3210,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     uint64_t forkNowNs = Time_current_nanos();
     atomic_store_explicit(&heap->lastAnyGcEndNs, forkNowNs,
                           memory_order_relaxed);
+    atomic_store_explicit(&heap->lastOldGcEndNs, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&heap->oldDecayDueNs, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&heap->directOldAllocBytes, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastDirectOldSampleNs, forkNowNs,

@@ -322,6 +322,10 @@ _Static_assert(
 // Idle physical-page decay cadence (1.5s) and optional periodic GC interval
 // clamps (10ms floor .. 24h cap, shared by env parser and runtime setter).
 #define HELIX_IDLE_DECAY_INTERVAL_NS ((uint64_t)1500000000ULL)
+// Old GCs closer together than this release the regions they free only once per
+// interval (see `HelixHeap_DecayAfterOldGC`): returning them to the OS after
+// every cycle only makes the program fault the same pages in again.
+#define HELIX_OLD_GC_RECURRING_NS (2ULL * HELIX_IDLE_DECAY_INTERVAL_NS)
 #define HELIX_PERIODIC_GC_MIN_NS ((uint64_t)10000000ULL)
 #define HELIX_PERIODIC_GC_MAX_NS ((uint64_t)86400000000000ULL)
 
