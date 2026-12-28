@@ -5555,6 +5555,8 @@ helix_allocMediumSuperRegionMode(HelixHeap *heap, bool isLeaf,
             // regions outside STW via the 3-level Unmanaged stack boundary
             // (0 ms TTSP) and clear `dirtyLimit = base` so subsequent mutator
             // bump allocations receive clean zeroed memory.
+            // Small enough primitive arrays (`HELIX_MEDIUM_FILL_LAZY_ZERO`) are
+            // zeroed one by one later, below the `dirtyLimit` preserved here.
             // Evacuation copies (`preZeroAll == false`, including Managed
             // mutator LVB slow-path calls from `evacuateObjectCore`) overwrite
             // 100% of `[ptr, ptr + size)` via `memcpy`, so skip the redundant
@@ -5689,7 +5691,7 @@ static inline uint32_t helixMediumPoolActiveSlotLimit(const HelixHeap *heap) {
 // auto-retire any stale or dead-tail (`rem <= regionSize / 2`) slots.
 static void *
 helix_bumpBestFitLocked(HelixHeap *heap, HelixMediumSuperPool *pool,
-                        size_t alignedSize, bool isLeaf, bool requirePreZeroed,
+                        size_t alignedSize, bool isLeaf, HelixMediumFill fill,
                         uint32_t *outEmptySlot, uint32_t *outEvictSlot) {
     const size_t minMediumTail = (heap->regionSize >> 1) + 1U;
     const uint32_t slotLimit = helixMediumPoolActiveSlotLimit(heap);
@@ -5715,7 +5717,7 @@ helix_bumpBestFitLocked(HelixHeap *heap, HelixMediumSuperPool *pool,
             (size_t)(slot->limit - slot->cursor) < minMediumTail) {
             atomic_store_explicit(&slot->headId, UINT32_MAX,
                                   memory_order_release);
-            slot->preZeroed = false;
+            slot->fill = HELIX_MEDIUM_FILL_COPY;
             slot->cursor = 0U;
             slot->limit = 0U;
             if (emptyIdx == UINT32_MAX) {
@@ -5725,8 +5727,7 @@ helix_bumpBestFitLocked(HelixHeap *heap, HelixMediumSuperPool *pool,
         }
         activeMask |= (1U << i);
         size_t rem = (size_t)(slot->limit - slot->cursor);
-        if ((!requirePreZeroed || slot->preZeroed) && rem >= alignedSize &&
-            rem < bestRem) {
+        if (slot->fill <= fill && rem >= alignedSize && rem < bestRem) {
             bestRem = rem;
             bestIdx = i;
         }
@@ -5761,7 +5762,7 @@ helix_bumpBestFitLocked(HelixHeap *heap, HelixMediumSuperPool *pool,
         // retire immediately so this slot is ready for the next super-region.
         atomic_store_explicit(&chosen->headId, UINT32_MAX,
                               memory_order_release);
-        chosen->preZeroed = false;
+        chosen->fill = HELIX_MEDIUM_FILL_COPY;
         chosen->cursor = 0U;
         chosen->limit = 0U;
         activeMask &= ~(1U << bestIdx);
@@ -5773,13 +5774,13 @@ helix_bumpBestFitLocked(HelixHeap *heap, HelixMediumSuperPool *pool,
 static void *helix_tryBumpInMediumPool(HelixHeap *heap,
                                        HelixMediumSuperPool *pool,
                                        size_t alignedSize, bool isLeaf,
-                                       bool requirePreZeroed) {
+                                       HelixMediumFill fill) {
     if (atomic_load_explicit(&pool->activeMask, memory_order_acquire) == 0U) {
         return NULL;
     }
     mutex_lock(&pool->lock);
     void *result = helix_bumpBestFitLocked(heap, pool, alignedSize, isLeaf,
-                                           requirePreZeroed, NULL, NULL);
+                                           fill, NULL, NULL);
     mutex_unlock(&pool->lock);
     if (result != NULL) {
         atomic_fetch_add_explicit(&heap->mediumSuperRegionAllocs, 1ULL,
@@ -5788,18 +5789,18 @@ static void *helix_tryBumpInMediumPool(HelixHeap *heap,
     return result;
 }
 
-static void *helix_allocMediumObjectImpl(HelixHeap *heap, size_t alignedSize,
-                                         bool isLeaf,
-                                         HelixReserveMode reserveMode,
-                                         bool countDirectOld, bool preZeroAll,
-                                         bool allowUnmanagedZero) {
+static void *
+helix_allocMediumObjectImpl(HelixHeap *heap, size_t alignedSize, bool isLeaf,
+                            HelixReserveMode reserveMode, bool countDirectOld,
+                            HelixMediumFill fill, bool allowUnmanagedZero) {
+    const bool preZeroAll = fill == HELIX_MEDIUM_FILL_PREZERO;
     if (!HelixHeap_IsMediumSuperEligibleSize(heap, alignedSize)) {
         return NULL;
     }
     HelixMediumSuperPool *pool =
         isLeaf ? &heap->activeMediumLeafPool : &heap->activeMediumPool;
     void *fast =
-        helix_tryBumpInMediumPool(heap, pool, alignedSize, isLeaf, preZeroAll);
+        helix_tryBumpInMediumPool(heap, pool, alignedSize, isLeaf, fill);
     if (LIKELY(fast != NULL)) {
         if (countDirectOld) {
             atomic_fetch_add_explicit(&heap->directOldAllocBytes,
@@ -5825,12 +5826,12 @@ static void *helix_allocMediumObjectImpl(HelixHeap *heap, size_t alignedSize,
     mutex_lock(&pool->lock);
     uint32_t emptyIdx = UINT32_MAX;
     uint32_t evictIdx = 0U;
-    result = helix_bumpBestFitLocked(heap, pool, alignedSize, isLeaf,
-                                     preZeroAll, &emptyIdx, &evictIdx);
+    result = helix_bumpBestFitLocked(heap, pool, alignedSize, isLeaf, fill,
+                                     &emptyIdx, &evictIdx);
     if (result != NULL) {
         usedExisting = true;
     } else {
-        if (!preZeroAll) {
+        if (fill == HELIX_MEDIUM_FILL_COPY) {
             // Mark constituent regions dirty for future lazy-zeroing / decay
             // now that this evacuation span is committed to `pool` (every
             // copied object overwrites `[ptr, ptr + alignedSize)` via memcpy).
@@ -5844,7 +5845,7 @@ static void *helix_allocMediumObjectImpl(HelixHeap *heap, size_t alignedSize,
         }
         uint32_t targetIdx = (emptyIdx != UINT32_MAX) ? emptyIdx : evictIdx;
         HelixMediumSuperSlot *slot = &pool->slots[targetIdx];
-        slot->preZeroed = preZeroAll;
+        slot->fill = fill;
         slot->cursor = freshBase + alignedSize;
         slot->limit = freshLimit;
         atomic_store_explicit(&slot->headId, freshId, memory_order_release);
@@ -5873,11 +5874,41 @@ static void *helix_allocMediumObjectImpl(HelixHeap *heap, size_t alignedSize,
     return result;
 }
 
+// Zero the part of a medium object that lies below the dirty limit of the
+// regions it covers (memory above it is still zero).
+static void helixZeroMediumObject(HelixHeap *heap, uintptr_t ptr, size_t size) {
+    uintptr_t end = ptr + size;
+    uint32_t id = HelixHeap_RegionIndex(heap, ptr);
+    for (uintptr_t cur = ptr; cur < end; id++) {
+        uintptr_t regionEnd =
+            HelixRegion_End(heap->heapBase, heap->regionShift, id);
+        uintptr_t stop = end < regionEnd ? end : regionEnd;
+        helixZeroClaimedRange(
+            cur, stop,
+            atomic_load_explicit(&heap->regions[id].dirtyLimit,
+                                 memory_order_acquire));
+        cur = stop;
+    }
+}
+
 void *helix_allocMediumObjectMode(HelixHeap *heap, size_t alignedSize,
                                   bool isLeaf, HelixReserveMode reserveMode) {
-    return helix_allocMediumObjectImpl(heap, alignedSize, isLeaf, reserveMode,
-                                       reserveMode == HELIX_RESERVE_NONE, true,
-                                       true);
+    // Zero primitive arrays one by one, right before the program fills them.
+    // Zeroing the whole 4-region span up front pushes the first objects of the
+    // span out of the L2 cache again before they are used. The caller stays in
+    // Managed state, so no STW phase sees the object before it is zeroed, and
+    // leaf regions have no cards or references for a concurrent phase to read.
+    const bool lazyZero =
+        isLeaf && (heap->regionSize << 1) <= HELIX_MEDIUM_LAZY_ZERO_MAX;
+    void *mem = helix_allocMediumObjectImpl(
+        heap, alignedSize, isLeaf, reserveMode,
+        reserveMode == HELIX_RESERVE_NONE,
+        lazyZero ? HELIX_MEDIUM_FILL_LAZY_ZERO : HELIX_MEDIUM_FILL_PREZERO,
+        true);
+    if (lazyZero && mem != NULL) {
+        helixZeroMediumObject(heap, (uintptr_t)mem, alignedSize);
+    }
+    return mem;
 }
 
 void *HelixHeap_AllocMediumCopy(HelixHeap *heap, size_t alignedSize,
@@ -5885,7 +5916,7 @@ void *HelixHeap_AllocMediumCopy(HelixHeap *heap, size_t alignedSize,
     return helix_allocMediumObjectImpl(heap, alignedSize, isLeaf,
                                        allowReserve ? HELIX_RESERVE_GC
                                                     : HELIX_RESERVE_NONE,
-                                       false, false, false);
+                                       false, HELIX_MEDIUM_FILL_COPY, false);
 }
 
 void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
