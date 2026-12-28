@@ -583,16 +583,17 @@ static INLINE void helixOldMarkEdgeBufPush(
                                   recordCRDT, srcRegion);
 }
 
-static INLINE void
-oldMarkVisitArrayRange(HelixHeap *heap, ArrayHeader *ah, size_t startIdx,
-                       size_t endIdx, HelixLocalStack *stack,
-                       HelixLocalStack *youngStack, HelixLocalStack *weakStack,
-                       HelixSpanLocal *localSpans,
-                       HelixLiveBytesCache *liveCache,
-                       HelixCrdtCache *crdtCache, HelixOldMarkEdgeBuf *edgeBuf,
-                       bool recordCRDT, uint32_t srcRegion, bool isParallel) {
+static INLINE void oldMarkVisitArrayRange(
+    HelixHeap *heap, ArrayHeader *ah, size_t startIdx, size_t endIdx,
+    HelixLocalStack *stack, HelixLocalStack *youngStack,
+    HelixLocalStack *weakStack, HelixSpanLocal *localSpans,
+    HelixLiveBytesCache *liveCache, HelixCrdtCache *crdtCache,
+    HelixOldMarkEdgeBuf *edgeBuf, bool recordCRDT, uint32_t srcRegion,
+    bool isConcurrent, bool isParallel) {
     const bool hasLiveBm = (heap->liveBitmap.words != NULL);
     const bool hasSpanState = (heap->spanQueueState != NULL);
+    const memory_order slotOrder =
+        isConcurrent ? memory_order_acquire : memory_order_relaxed;
 #ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
     _Atomic(uint32_t) *elems = (_Atomic(uint32_t) *)(ah + 1);
     size_t i = startIdx;
@@ -618,7 +619,9 @@ oldMarkVisitArrayRange(HelixHeap *heap, ArrayHeader *ah, size_t startIdx,
             encs, heapDecodeBase, HELIX_COMPRESSED_SHIFT, ptrBuf + bufCount,
             idxBuf + bufCount, i);
         if (added > 0U) {
-            atomic_thread_fence(memory_order_acquire);
+            if (isConcurrent) {
+                atomic_thread_fence(memory_order_acquire);
+            }
             bufCount += added;
         }
         if (bufCount >= 48U) {
@@ -667,7 +670,9 @@ oldMarkVisitArrayRange(HelixHeap *heap, ArrayHeader *ah, size_t startIdx,
         encs[3] = atomic_load_explicit(&elems[i + 3], memory_order_relaxed);
         uint32_t mask = HelixSimd_InHeapMask4Compressed(encs);
         if (mask != 0U) {
-            atomic_thread_fence(memory_order_acquire);
+            if (isConcurrent) {
+                atomic_thread_fence(memory_order_acquire);
+            }
             while (mask != 0U) {
                 unsigned k = HelixSwar_Ctz32(mask);
                 mask = HelixSwar_ClearLowestBit32(mask);
@@ -698,7 +703,7 @@ oldMarkVisitArrayRange(HelixHeap *heap, ArrayHeader *ah, size_t startIdx,
     (void)isParallel;
 #endif
     for (; i < endIdx; i++) {
-        uint32_t enc = atomic_load_explicit(&elems[i], memory_order_acquire);
+        uint32_t enc = atomic_load_explicit(&elems[i], slotOrder);
         if (HelixCompressed_IsHeapEnc(enc)) {
             uintptr_t val = HelixCompressed_DecodeHeap(enc);
             if (edgeBuf != NULL) {
@@ -739,7 +744,9 @@ oldMarkVisitArrayRange(HelixHeap *heap, ArrayHeader *ah, size_t startIdx,
         size_t added = HelixSimd_FilterHeapRefs8(
             vals, heapBase, heapSize, ptrBuf + bufCount, idxBuf + bufCount, i);
         if (added > 0U) {
-            atomic_thread_fence(memory_order_acquire);
+            if (isConcurrent) {
+                atomic_thread_fence(memory_order_acquire);
+            }
             bufCount += added;
         }
         if (bufCount >= 48U) {
@@ -788,7 +795,9 @@ oldMarkVisitArrayRange(HelixHeap *heap, ArrayHeader *ah, size_t startIdx,
         vals[3] = atomic_load_explicit(&elems[i + 3], memory_order_relaxed);
         uint32_t mask = HelixSimd_InHeapMask4(vals, heapBase, heapSize);
         if (mask != 0U) {
-            atomic_thread_fence(memory_order_acquire);
+            if (isConcurrent) {
+                atomic_thread_fence(memory_order_acquire);
+            }
             while (mask != 0U) {
                 unsigned k = HelixSwar_Ctz32(mask);
                 mask = HelixSwar_ClearLowestBit32(mask);
@@ -818,7 +827,7 @@ oldMarkVisitArrayRange(HelixHeap *heap, ArrayHeader *ah, size_t startIdx,
     (void)isParallel;
 #endif
     for (; i < endIdx; i++) {
-        uintptr_t val = atomic_load_explicit(&elems[i], memory_order_acquire);
+        uintptr_t val = atomic_load_explicit(&elems[i], slotOrder);
         if (val != 0) {
             if (edgeBuf != NULL) {
                 helixOldMarkEdgeBufPush(heap, edgeBuf, (void *)&elems[i], val,
@@ -850,7 +859,10 @@ static INLINE bool oldMarkVisitObjectPrecise(
     HelixLocalStack *weakStack, HelixSpanLocal *localSpans,
     HelixLiveBytesCache *liveCache, HelixCrdtCache *crdtCache,
     HelixOldMarkEdgeBuf *edgeBuf, bool recordCRDT, uint32_t srcRegion,
-    bool isParallel, bool sliceLargeArrays, size_t *outLocalArrayEnd) {
+    bool isConcurrent, bool isParallel, bool sliceLargeArrays,
+    size_t *outLocalArrayEnd) {
+    const memory_order slotOrder =
+        isConcurrent ? memory_order_acquire : memory_order_relaxed;
     if (outLocalArrayEnd != NULL) {
         *outLocalArrayEnd = SIZE_MAX;
     }
@@ -889,7 +901,8 @@ static INLINE bool oldMarkVisitObjectPrecise(
             }
             oldMarkVisitArrayRange(heap, ah, 0U, localEnd, stack, youngStack,
                                    weakStack, localSpans, liveCache, crdtCache,
-                                   edgeBuf, recordCRDT, srcRegion, isParallel);
+                                   edgeBuf, recordCRDT, srcRegion, isConcurrent,
+                                   isParallel);
             return false;
         }
         return arrayScan == RTTI_ARRAY_SCAN_CONSERVATIVE;
@@ -905,7 +918,7 @@ static INLINE bool oldMarkVisitObjectPrecise(
             unsigned k = HelixSwar_Ctz32(mask);
             mask &= mask - 1U;
             void *slot = (void *)(base + (size_t)k * sizeof(HelixRef_t));
-            uintptr_t val = HelixSlot_Load(slot, false, memory_order_acquire);
+            uintptr_t val = HelixSlot_Load(slot, false, slotOrder);
             if (val != 0) {
                 if (edgeBuf != NULL) {
                     helixOldMarkEdgeBufPush(heap, edgeBuf, slot, val, stack,
@@ -944,7 +957,9 @@ static INLINE bool oldMarkVisitObjectPrecise(
                 hit4 = HelixCompressed_IsHeapEnc(enc4);
             }
             if ((hit != 0U) || hit4) {
-                atomic_thread_fence(memory_order_acquire);
+                if (isConcurrent) {
+                    atomic_thread_fence(memory_order_acquire);
+                }
                 while (hit != 0U) {
                     unsigned k = HelixSwar_Ctz32(hit);
                     hit = HelixSwar_ClearLowestBit32(hit);
@@ -994,7 +1009,9 @@ static INLINE bool oldMarkVisitObjectPrecise(
                 hit4 = HelixHeap_ContainsAddr(heap, val4);
             }
             if ((hit != 0U) || hit4) {
-                atomic_thread_fence(memory_order_acquire);
+                if (isConcurrent) {
+                    atomic_thread_fence(memory_order_acquire);
+                }
                 while (hit != 0U) {
                     unsigned k = HelixSwar_Ctz32(hit);
                     hit = HelixSwar_ClearLowestBit32(hit);
@@ -1053,7 +1070,9 @@ static INLINE bool oldMarkVisitObjectPrecise(
 #endif
             }
             if (hitCount > 0U) {
-                atomic_thread_fence(memory_order_acquire);
+                if (isConcurrent) {
+                    atomic_thread_fence(memory_order_acquire);
+                }
                 if (edgeBuf != NULL) {
                     for (uint32_t hIdx = 0U; hIdx < hitCount; hIdx++) {
                         helixOldMarkEdgeBufPushInHeap(
@@ -1081,8 +1100,7 @@ static INLINE bool oldMarkVisitObjectPrecise(
                 bool isWide = (rawOff & HELIX_REF_OFFSET_WIDE_BIT) != 0;
                 size_t byteOff = (size_t)(rawOff & ~HELIX_REF_OFFSET_WIDE_BIT);
                 void *slot = (void *)((uintptr_t)obj + byteOff);
-                uintptr_t val =
-                    HelixSlot_Load(slot, isWide, memory_order_acquire);
+                uintptr_t val = HelixSlot_Load(slot, isWide, slotOrder);
                 if (val != 0) {
                     if (edgeBuf != NULL) {
                         helixOldMarkEdgeBufPush(
@@ -1103,7 +1121,7 @@ static INLINE bool oldMarkVisitObjectPrecise(
     int32_t refKind = Rtti_ReferenceKind(rtti);
     if (UNLIKELY(refKind == RTTI_REFERENCE_KIND_SOFT && includeSoftReferent)) {
         void *slot = HelixObject_ReferentSlot(obj);
-        uintptr_t val = HelixSlot_Load(slot, false, memory_order_acquire);
+        uintptr_t val = HelixSlot_Load(slot, false, slotOrder);
         if (val != 0) {
             if (edgeBuf != NULL) {
                 helixOldMarkEdgeBufPush(
@@ -1132,7 +1150,12 @@ static INLINE size_t scanOldMarkObject(
     bool allowObjectTracer, bool pinConservative, bool isConcurrent,
     bool isParallel, bool sliceLargeArrays, size_t *outScannedBytes) {
     Object *obj = (Object *)objAddr;
-    uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
+    // During STW (`!isConcurrent`: Final-Mark STW and Full STW), the safepoint
+    // handshake already established global happens-before for all mutator
+    // header/field writes and no mutator or forwarding mutates object payloads,
+    // eliminating per-object ARM64 `ldar` and `dmb ishld` barrier overhead.
+    uintptr_t h = isConcurrent ? HelixObject_LoadHeaderAcquire(obj)
+                               : HelixObject_LoadHeaderRelaxed(obj);
     if (UNLIKELY(h == 0 || HelixObject_IsForwardedWord(h))) {
         if (outScannedBytes != NULL) {
             *outScannedBytes = 0U;
@@ -1158,8 +1181,8 @@ static INLINE size_t scanOldMarkObject(
     size_t localArrayEnd = SIZE_MAX;
     bool hasConservative = oldMarkVisitObjectPrecise(
         heap, obj, rtti, !deferRef, stack, youngStack, weakStack, localSpans,
-        rootCtx->liveCache, crdtCache, edgeBuf, recordCRDT, rIdx, isParallel,
-        sliceLargeArrays, &localArrayEnd);
+        rootCtx->liveCache, crdtCache, edgeBuf, recordCRDT, rIdx, isConcurrent,
+        isParallel, sliceLargeArrays, &localArrayEnd);
     if (UNLIKELY(hasConservative ||
                  (allowObjectTracer &&
                   Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER)))) {
@@ -1496,14 +1519,17 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
         }
         if (obj != NULL) {
             for (;;) {
-                obj = HelixObject_ResolveForwarded(obj);
                 if (!HelixHeap_ContainsPtr(heap, obj))
                     break;
-                uintptr_t hCheck = HelixObject_LoadHeaderAcquire(obj);
+                uintptr_t hCheck = isConcurrent
+                                       ? HelixObject_LoadHeaderAcquire(obj)
+                                       : HelixObject_LoadHeaderRelaxed(obj);
                 if (UNLIKELY(hCheck == 0))
                     break;
-                if (UNLIKELY(HelixObject_IsForwardedWord(hCheck)))
+                if (UNLIKELY(HelixObject_IsForwardedWord(hCheck))) {
+                    obj = HelixObject_ForwardedAddr(hCheck);
                     continue;
+                }
                 Rtti *rtti = HelixObject_RttiFromHeader(hCheck);
                 size_t objSz = HelixObject_SizeFromHeader(obj, hCheck);
                 localWorkUnits++;
@@ -1514,7 +1540,7 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
                 bool hasConservative = oldMarkVisitObjectPrecise(
                     heap, obj, rtti, includeSoft, &stack, &youngStack,
                     &weakStack, &localSpans, &liveCache, &crdtCache, NULL,
-                    recordCRDT, srcRIdx, isParallel, isParallel,
+                    recordCRDT, srcRIdx, isConcurrent, isParallel, isParallel,
                     &localArrayEnd);
                 if (UNLIKELY(localArrayEnd != SIZE_MAX)) {
                     size_t localBytes = sizeof(ArrayHeader) +
@@ -1533,11 +1559,14 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
                         isConcurrent, HELIX_ROOT_FILTER_ALL, -1,
                         helix_oldMarkRootCallback, &rootCtx);
                 }
-                if (UNLIKELY(HelixObject_IsForwardedWord(
-                        HelixObject_LoadHeaderAcquire(obj)))) {
-                    // Forwarded mid-scan by co-running Young GC: re-visit
-                    // To-Space copy once to guarantee completeness.
-                    continue;
+                if (isConcurrent) {
+                    uintptr_t hPost = HelixObject_LoadHeaderAcquire(obj);
+                    if (UNLIKELY(HelixObject_IsForwardedWord(hPost))) {
+                        // Forwarded mid-scan by co-running Young GC: re-visit
+                        // To-Space copy once to guarantee completeness.
+                        obj = HelixObject_ForwardedAddr(hPost);
+                        continue;
+                    }
                 }
                 break;
             }
@@ -1579,7 +1608,7 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
                 heap, (ArrayHeader *)aSlice.array, (size_t)aSlice.startIdx,
                 (size_t)aSlice.endIdx, &stack, &youngStack, &weakStack,
                 &localSpans, &liveCache, &crdtCache, NULL, sliceCrdt,
-                aSlice.srcRegion, isParallel);
+                aSlice.srcRegion, isConcurrent, isParallel);
             localWorkUnits += 1ULL;
             localBytesScanned += (uint64_t)(aSlice.endIdx - aSlice.startIdx) *
                                  sizeof(HelixRef_t);
@@ -1831,7 +1860,7 @@ bool helix_assistOldMarkOneUnit(HelixHeap *heap) {
             heap, (ArrayHeader *)aSlice.array, (size_t)aSlice.startIdx,
             (size_t)aSlice.endIdx, &stack, &youngStack, &weakStack, &spans,
             &liveCache, &crdtCache, NULL, sliceCrdt, aSlice.srcRegion,
-            /*isParallel=*/false);
+            /*isConcurrent=*/true, /*isParallel=*/false);
         HelixLiveBytesCache_Flush(heap, &liveCache);
         HelixLocalStack_Flush(&stack);
         HelixLocalStack_Flush(&youngStack);

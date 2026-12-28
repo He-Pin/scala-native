@@ -109,15 +109,24 @@ _Static_assert(HELIX_SPAN_STEAL_BATCH_MAX <= HELIX_SPAN_SPMC_CAP &&
                    HELIX_SPAN_SPILL_MAX <= HELIX_SPAN_SPMC_CAP &&
                    HELIX_SPAN_SPILL_PERIOD <= HELIX_SPAN_LOCAL_CAP &&
                    HELIX_SPAN_SPILL_MAX <= HELIX_SPAN_LOCAL_CAP &&
-                   HELIX_SPAN_SPILL_MAX <= HELIX_SPAN_OVERFLOW_CHUNK_SIZE,
+                   HELIX_SPAN_SPILL_MAX <= HELIX_SPAN_OVERFLOW_CHUNK_SIZE &&
+                   (uint64_t)HELIX_SPAN_OVERFLOW_CHUNK_SIZE <=
+                       (uint64_t)UINT16_MAX,
                "HelixSpanRing spill/steal bounds must stay homomorphic to "
-               "production ring capacities");
+               "production ring capacities and fit uint16_t head/tail cursors");
 
 typedef struct HelixSpanOverflowChunk {
     uint32_t spans[HELIX_SPAN_OVERFLOW_CHUNK_SIZE];
-    size_t count;
+    uint16_t head;
+    uint16_t tail;
     struct HelixSpanOverflowChunk *next;
 } HelixSpanOverflowChunk;
+
+static inline uint32_t
+HelixSpanOverflowChunk_Count(const HelixSpanOverflowChunk *c) {
+    assert(c != NULL && c->tail >= c->head);
+    return (uint32_t)(c->tail - c->head);
+}
 
 #ifndef HELIX_SPAN_RING_TEST_OVERRIDES
 _Static_assert(sizeof(HelixSpanOverflowChunk) == 256U,
@@ -200,7 +209,8 @@ helixSpanOverflowAllocChunk(HelixSpanRingPool *pool) {
             abort();
         }
     }
-    c->count = 0U;
+    c->head = 0U;
+    c->tail = 0U;
     c->next = NULL;
     return c;
 }
@@ -208,7 +218,8 @@ helixSpanOverflowAllocChunk(HelixSpanRingPool *pool) {
 static inline void helixSpanOverflowRecycleChunk(HelixSpanRingPool *pool,
                                                  HelixSpanOverflowChunk *c) {
     mutex_lock(&pool->overflowLock);
-    c->count = 0U;
+    c->head = 0U;
+    c->tail = 0U;
     c->next = NULL;
     if (pool->overflowFreeChunks < HELIX_SPAN_OVERFLOW_FREE_CAP) {
         c->next = pool->overflowFreeList;
@@ -232,15 +243,17 @@ static inline void helixSpanOverflowPushArray(HelixSpanRingPool *pool,
     mutex_lock(&pool->overflowLock);
     while (off < count) {
         HelixSpanOverflowChunk *tail = pool->overflowTail;
-        if (tail != NULL && tail->count < HELIX_SPAN_OVERFLOW_CHUNK_SIZE) {
+        if (tail != NULL &&
+            (uint32_t)tail->tail < HELIX_SPAN_OVERFLOW_CHUNK_SIZE) {
             uint32_t room =
-                HELIX_SPAN_OVERFLOW_CHUNK_SIZE - (uint32_t)tail->count;
+                HELIX_SPAN_OVERFLOW_CHUNK_SIZE - (uint32_t)tail->tail;
             uint32_t rem = count - off;
             uint32_t fill = rem < room ? rem : room;
+            uint32_t base = (uint32_t)tail->tail;
             for (uint32_t i = 0U; i < fill; i++) {
-                tail->spans[tail->count + i] = spans[off + i];
+                tail->spans[base + i] = spans[off + i];
             }
-            tail->count += fill;
+            tail->tail = (uint16_t)(base + fill);
             atomic_fetch_add_explicit(&pool->overflowCount, fill,
                                       memory_order_release);
             off += fill;
@@ -268,9 +281,11 @@ static inline void helixSpanOverflowPushArray(HelixSpanRingPool *pool,
             // Re-check tail room in case a sibling appended a fresh chunk
             // while we allocated outside overflowLock.
             if (pool->overflowTail != NULL &&
-                pool->overflowTail->count < HELIX_SPAN_OVERFLOW_CHUNK_SIZE) {
+                (uint32_t)pool->overflowTail->tail <
+                    HELIX_SPAN_OVERFLOW_CHUNK_SIZE) {
                 if (pool->overflowFreeChunks < HELIX_SPAN_OVERFLOW_FREE_CAP) {
-                    c->count = 0U;
+                    c->head = 0U;
+                    c->tail = 0U;
                     c->next = pool->overflowFreeList;
                     pool->overflowFreeList = c;
                     pool->overflowFreeChunks++;
@@ -286,7 +301,8 @@ static inline void helixSpanOverflowPushArray(HelixSpanRingPool *pool,
         for (uint32_t i = 0U; i < batch; i++) {
             c->spans[i] = spans[off + i];
         }
-        c->count = batch;
+        c->head = 0U;
+        c->tail = (uint16_t)batch;
         c->next = NULL;
         if (pool->overflowTail != NULL) {
             pool->overflowTail->next = c;
@@ -320,7 +336,9 @@ helixSpanOverflowPopChunk(HelixSpanRingPool *pool) {
             pool->overflowTail = NULL;
         }
         c->next = NULL;
-        atomic_fetch_sub_explicit(&pool->overflowCount, c->count,
+        assert(c->tail >= c->head);
+        size_t rem = (size_t)(c->tail - c->head);
+        atomic_fetch_sub_explicit(&pool->overflowCount, rem,
                                   memory_order_release);
     }
     mutex_unlock(&pool->overflowLock);
@@ -513,9 +531,8 @@ helixSpanSpmcPopBatch(HelixSpanRingPool *pool, int victimSlot, bool stealHalf,
 
 // Bounded single-span pop for unattached proportional mutator assist: claims at
 // most 1 oldest 8 KiB span from an active SPMC slot lock-free (1 CAS), or falls
-// back to popping 1 element from `overflowHead` without over-stealing a full
-// 60-span overflow chunk. Uses explicit element loop (no variable-length
-// memcpy) so formal model checkers can verify `HelixSpanRing.h` directly.
+// back to popping 1 element in O(1) via `c->head++` from `overflowHead` without
+// over-stealing a full overflow chunk or shifting remaining elements.
 static inline bool HelixSpanRingPool_TryPopOne(HelixSpanRingPool *pool,
                                                uint32_t *outSpanId) {
     if (pool == NULL || outSpanId == NULL) {
@@ -538,17 +555,18 @@ static inline bool HelixSpanRingPool_TryPopOne(HelixSpanRingPool *pool,
     bool got = false;
     mutex_lock(&pool->overflowLock);
     HelixSpanOverflowChunk *c = pool->overflowHead;
-    if (c != NULL && c->count > 0U) {
-        *outSpanId = c->spans[0];
+    if (c != NULL && c->head < c->tail) {
+        *outSpanId = c->spans[c->head++];
         got = true;
         atomic_fetch_sub_explicit(&pool->overflowCount, 1U,
                                   memory_order_release);
-        if (c->count == 1U) {
+        if (c->head == c->tail) {
             pool->overflowHead = c->next;
             if (pool->overflowHead == NULL) {
                 pool->overflowTail = NULL;
             }
-            c->count = 0U;
+            c->head = 0U;
+            c->tail = 0U;
             c->next = NULL;
             if (pool->overflowFreeChunks < HELIX_SPAN_OVERFLOW_FREE_CAP) {
                 c->next = pool->overflowFreeList;
@@ -557,12 +575,6 @@ static inline bool HelixSpanRingPool_TryPopOne(HelixSpanRingPool *pool,
             } else {
                 freeChunk = c;
             }
-        } else {
-            size_t rem = c->count - 1U;
-            for (size_t i = 0U; i < rem; i++) {
-                c->spans[i] = c->spans[i + 1U];
-            }
-            c->count = rem;
         }
     }
     mutex_unlock(&pool->overflowLock);
@@ -901,11 +913,14 @@ static inline bool HelixSpanLocal_Pop(HelixSpanLocal *ls, uint32_t *outSpanId) {
         if (ls->pool != NULL) {
             HelixSpanOverflowChunk *ov = helixSpanOverflowPopChunk(ls->pool);
             if (ov != NULL) {
-                *outSpanId = ov->spans[0];
-                if (ov->count > 1U) {
-                    uint32_t rem = (uint32_t)(ov->count - 1U);
+                assert(ov->head < ov->tail);
+                uint32_t h = (uint32_t)ov->head;
+                uint32_t t = (uint32_t)ov->tail;
+                *outSpanId = ov->spans[h++];
+                if (h < t) {
+                    uint32_t rem = t - h;
                     for (uint32_t i = 0U; i < rem; i++) {
-                        ls->frontBuf[i] = ov->spans[1U + i];
+                        ls->frontBuf[i] = ov->spans[h + i];
                     }
                     ls->frontPos = 0U;
                     ls->frontLen = rem;
@@ -940,8 +955,11 @@ static inline bool HelixSpanLocal_Pop(HelixSpanLocal *ls, uint32_t *outSpanId) {
 
     HelixSpanOverflowChunk *ov = helixSpanOverflowPopChunk(ls->pool);
     if (ov != NULL) {
-        *outSpanId = ov->spans[0];
-        for (size_t i = 1U; i < ov->count; i++) {
+        assert(ov->head < ov->tail);
+        uint32_t h = (uint32_t)ov->head;
+        uint32_t t = (uint32_t)ov->tail;
+        *outSpanId = ov->spans[h++];
+        for (uint32_t i = h; i < t; i++) {
             ls->ring[ls->tail & HELIX_SPAN_LOCAL_MASK] = ov->spans[i];
             ls->tail++;
         }
@@ -962,8 +980,11 @@ static inline bool HelixSpanLocal_Pop(HelixSpanLocal *ls, uint32_t *outSpanId) {
 
     ov = helixSpanOverflowPopChunk(ls->pool);
     if (ov != NULL) {
-        *outSpanId = ov->spans[0];
-        for (size_t i = 1U; i < ov->count; i++) {
+        assert(ov->head < ov->tail);
+        uint32_t h = (uint32_t)ov->head;
+        uint32_t t = (uint32_t)ov->tail;
+        *outSpanId = ov->spans[h++];
+        for (uint32_t i = h; i < t; i++) {
             ls->ring[ls->tail & HELIX_SPAN_LOCAL_MASK] = ov->spans[i];
             ls->tail++;
         }

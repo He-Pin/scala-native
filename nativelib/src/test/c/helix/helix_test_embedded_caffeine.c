@@ -7295,17 +7295,24 @@ NOINLINE void test_green_tea_live_fifo_overflow_pack_and_muzzy_priority(void) {
         }
         if (ring->overflowHead == NULL ||
             ring->overflowHead != ring->overflowTail ||
-            ring->overflowHead->count != HELIX_SPAN_OVERFLOW_CHUNK_SIZE) {
-            fprintf(stderr,
-                    "FAIL [Test 89.2]: PushOne did not pack in-place "
-                    "(head=%p tail=%p headCount=%zu)\n",
-                    (void *)ring->overflowHead, (void *)ring->overflowTail,
-                    ring->overflowHead ? ring->overflowHead->count : (size_t)0);
+            ring->overflowHead->head != 0U ||
+            HelixSpanOverflowChunk_Count(ring->overflowHead) !=
+                HELIX_SPAN_OVERFLOW_CHUNK_SIZE) {
+            fprintf(
+                stderr,
+                "FAIL [Test 89.2]: PushOne did not pack in-place "
+                "(head=%p tail=%p chunkHead=%u chunkCount=%u)\n",
+                (void *)ring->overflowHead, (void *)ring->overflowTail,
+                ring->overflowHead ? (unsigned)ring->overflowHead->head : 0U,
+                ring->overflowHead
+                    ? (unsigned)HelixSpanOverflowChunk_Count(ring->overflowHead)
+                    : 0U);
             abort();
         }
         HelixSpanRingPool_PushOne(ring, 500U + HELIX_SPAN_OVERFLOW_CHUNK_SIZE);
         assert(ring->overflowHead != ring->overflowTail);
-        assert(ring->overflowTail->count == 1U);
+        assert(ring->overflowTail->head == 0U);
+        assert(HelixSpanOverflowChunk_Count(ring->overflowTail) == 1U);
         for (uint32_t expected = 500U;
              expected <= 500U + HELIX_SPAN_OVERFLOW_CHUNK_SIZE; expected++) {
             assert(HelixSpanLocal_Pop(&owner, &got));

@@ -632,6 +632,48 @@ int main(void) {
     const uintptr_t decodeBase = 0x100000000ULL;
     uintptr_t ptrs[16];
     size_t slots[16];
+    // Exhaustive 16-mask (0..15) parity for `InHeapMask4` and
+    // `InHeapMask4Compressed`, plus all 16 single-bit & edge masks for
+    // `InHeapMask16Compressed` and `CrdtNonZeroMask16`.
+    for (uint32_t m4 = 0U; m4 < 16U; m4++) {
+        uintptr_t w4[4];
+        uint32_t c4[4];
+        const size_t span4 = 0x80000000ULL;
+        for (uint32_t k = 0U; k < 4U; k++) {
+            if ((m4 >> k) & 1U) {
+                w4[k] = decodeBase + (size_t)k * 32U;
+                c4[k] = minEnc + k * 7U;
+            } else {
+                w4[k] = (k & 1U) ? 0ULL : (decodeBase + span4 + k * 8U);
+                c4[k] = (k == 0U) ? 0U
+                        : (k == 1U) ? (minEnc - 1U)
+                        : (k == 2U) ? HELIX_COMPRESSED_STATIC_TAG
+                                    : HELIX_COMPRESSED_OFFHEAP_TAG;
+            }
+        }
+        assert(HelixSimd_InHeapMask4(w4, decodeBase, span4) == m4);
+        assert(HelixSimd_InHeapMask4Compressed(c4) == m4);
+    }
+    {
+        static const uint32_t kEdgeMasks16[] = {
+            0x0000U, 0xFFFFU, 0x5555U, 0xAAAAU, 0x00FFU, 0xFF00U,
+            0x0F0FU, 0xF0F0U, 0x8001U, 0x0180U,
+        };
+        uint32_t totalEdge =
+            16U + (uint32_t)(sizeof(kEdgeMasks16) / sizeof(kEdgeMasks16[0]));
+        for (uint32_t e = 0U; e < totalEdge; e++) {
+            uint32_t expM = (e < 16U) ? (1U << e) : kEdgeMasks16[e - 16U];
+            uint32_t c16[16];
+            _Atomic(uint32_t) crdt16[16];
+            for (uint32_t k = 0U; k < 16U; k++) {
+                bool bit = ((expM >> k) & 1U) != 0U;
+                c16[k] = bit ? (minEnc + k) : ((k & 1U) ? 0U : HELIX_COMPRESSED_STATIC_TAG);
+                atomic_init(&crdt16[k], bit ? (0x100U + k) : 0U);
+            }
+            assert(HelixSimd_InHeapMask16Compressed(c16) == expM);
+            assert(HelixSimd_CrdtNonZeroMask16(crdt16) == expM);
+        }
+    }
     for (uint32_t m = 0U; m < 256U; m++) {
         uint32_t gotMask = HelixSimd_InHeapMask16Compressed(lines[m]);
         assert(gotMask == expectedMasks[m]);
