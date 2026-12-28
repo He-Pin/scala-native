@@ -977,4 +977,106 @@ class GarbageCollectorConfigTest {
       )
     }
   }
+
+  @Test def helixNumaMode(): Unit = {
+    import GarbageCollectorConfig.NumaMode
+    assertEquals(NumaMode.Auto, NumaMode("auto"))
+    assertEquals(NumaMode.Preferred, NumaMode("PREFERRED"))
+    assertEquals(NumaMode.Preferred, NumaMode("local"))
+    assertEquals(NumaMode.Preferred, NumaMode("1"))
+    assertEquals(NumaMode.Interleave, NumaMode("  Interleave  "))
+    assertEquals(NumaMode.Off, NumaMode("OFF"))
+    assertEquals(NumaMode.Off, NumaMode("0"))
+    assertEquals(NumaMode.Off, NumaMode("false"))
+    assertThrows(
+      classOf[IllegalArgumentException],
+      () => NumaMode("turbo")
+    )
+
+    val autoRes = resolve(GC.helix)(_.withNumaMode(NumaMode.Auto))
+    assertValid(autoRes)
+    assertEquals(Some(NumaMode.Auto), autoRes.values.numaMode)
+    assertTrue(autoRes.defines.contains("SCALANATIVE_GC_CONFIG_NUMA_MODE=0"))
+
+    val prefRes = resolve(GC.helix)(_.withNumaMode(NumaMode.Preferred))
+    assertValid(prefRes)
+    assertEquals(Some(NumaMode.Preferred), prefRes.values.numaMode)
+    assertTrue(prefRes.defines.contains("SCALANATIVE_GC_CONFIG_NUMA_MODE=1"))
+
+    val interRes = resolve(GC.helix)(_.withNumaMode(NumaMode.Interleave))
+    assertValid(interRes)
+    assertEquals(Some(NumaMode.Interleave), interRes.values.numaMode)
+    assertTrue(interRes.defines.contains("SCALANATIVE_GC_CONFIG_NUMA_MODE=2"))
+
+    val offRes = resolve(GC.helix)(_.withNumaMode(NumaMode.Off))
+    assertValid(offRes)
+    assertEquals(Some(NumaMode.Off), offRes.values.numaMode)
+    assertTrue(offRes.defines.contains("SCALANATIVE_GC_CONFIG_NUMA_MODE=3"))
+
+    // Cross-platform local-compile -> cloud-deploy portability: shared build
+    // configs specifying `withNumaMode(...)` must validate cleanly even on
+    // single-threaded or 32-bit local dev builds.
+    val stRes = resolve(GC.helix, multithreading = false)(
+      _.withNumaMode(NumaMode.Interleave)
+    )
+    assertValid(stRes)
+    assertEquals(Some(NumaMode.Interleave), stRes.values.numaMode)
+
+    val cfg32 = Config.empty
+      .withCompilerConfig(
+        _.withGC(GC.helix)
+          .withTargetTriple("i686-unknown-linux-gnu")
+          .withGarbageCollectorConfig(_.withNumaMode(NumaMode.Preferred))
+      )
+    val res32 = Settings.resolve(cfg32.compilerConfig, Map.empty.get)
+    assertValid(res32)
+    assertEquals(Some(NumaMode.Preferred), res32.values.numaMode)
+
+    // Explicit GarbageCollectorConfig in build.sbt takes precedence over build
+    // shell GC_HELIX_NUMA, while runtime GC_HELIX_NUMA still overrides at launch.
+    val precedenceRes = resolve(
+      GC.helix,
+      env = Map("GC_HELIX_NUMA" -> "off")
+    )(_.withNumaMode(NumaMode.Interleave))
+    assertValid(precedenceRes)
+    assertEquals(Some(NumaMode.Interleave), precedenceRes.values.numaMode)
+
+    val envRes = resolve(
+      GC.helix,
+      env = Map("GC_HELIX_NUMA" -> "  interleave:4 ")
+    )(identity)
+    assertValid(envRes)
+    assertEquals(Some(NumaMode.Interleave), envRes.values.numaMode)
+
+    val nodesOneRes = resolve(
+      GC.helix,
+      env = Map("GC_HELIX_NUMA" -> "nodes:1")
+    )(identity)
+    assertValid(nodesOneRes)
+    assertEquals(Some(NumaMode.Off), nodesOneRes.values.numaMode)
+
+    val badEnvRes = resolve(
+      GC.helix,
+      env = Map("GC_HELIX_NUMA" -> "turbo")
+    )(identity)
+    assertWarning(
+      badEnvRes,
+      "Ignoring environment variable GC_HELIX_NUMA"
+    )
+    assertEquals(None, badEnvRes.values.numaMode)
+
+    val unsupportedEnvRes = resolve(
+      GC.commix,
+      env = Map("GC_HELIX_NUMA" -> "interleave")
+    )(identity)
+    assertValid(unsupportedEnvRes)
+    assertEquals(None, unsupportedEnvRes.values.numaMode)
+
+    for (gc <- Seq(GC.immix, GC.commix, GC.boehm, GC.none)) {
+      assertIssue(
+        resolve(gc)(_.withNumaMode(NumaMode.Interleave)),
+        s"numaMode is not supported by $gc GC"
+      )
+    }
+  }
 }

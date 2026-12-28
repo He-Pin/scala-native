@@ -935,6 +935,47 @@ int main(void) {
             assert(minSt >= 2U && minSt <= effMax);
             assert((minSt & (minSt - 1U)) == 0U);
         }
+
+        // Build-time + runtime NUMA config precedence & CXL/cpuset filtering.
+        int symCompileDef = nondet_int32();
+        HelixNumaResolvedConfig nullCfg =
+            HelixPolicy_ResolveNumaConfig(NULL, symCompileDef);
+        assert(nullCfg.mode <= (uint8_t)HELIX_NUMA_CONFIG_OFF);
+        assert(nullCfg.maxNodesCap == 0U && nullCfg.simNodes == 0U &&
+               nullCfg.envValid == 1U);
+        if (symCompileDef >= (int)HELIX_NUMA_CONFIG_AUTO &&
+            symCompileDef <= (int)HELIX_NUMA_CONFIG_OFF) {
+            assert(nullCfg.mode == (uint8_t)symCompileDef);
+        } else {
+            assert(nullCfg.mode == (uint8_t)HELIX_NUMA_CONFIG_AUTO);
+        }
+        HelixNumaResolvedConfig interCfg =
+            HelixPolicy_ResolveNumaConfig("interleave:4", symCompileDef);
+        assert(interCfg.mode == (uint8_t)HELIX_NUMA_CONFIG_INTERLEAVE &&
+               interCfg.maxNodesCap == 4U && interCfg.envValid == 1U);
+        HelixNumaResolvedConfig capOneCfg =
+            HelixPolicy_ResolveNumaConfig("nodes:1", symCompileDef);
+        assert(capOneCfg.mode == (uint8_t)HELIX_NUMA_CONFIG_OFF &&
+               capOneCfg.maxNodesCap == 1U && capOneCfg.envValid == 1U);
+        HelixNumaResolvedConfig badCfg =
+            HelixPolicy_ResolveNumaConfig("invalid_mode", symCompileDef);
+        assert(badCfg.envValid == 0U && badCfg.mode == nullCfg.mode);
+
+        // CXL CPU-less memory node (`nodeTotalCpus == 0`) & container cpuset
+        // asymmetry (`hasAffinity && usableAffinityCpus == 0`): excluded under
+        // latency-first `AUTO` / `PREFERRED`, included under `INTERLEAVE`.
+        uint32_t symTotCpus = nondet_uint32();
+        uint32_t symUseCpus = nondet_uint32();
+        bool symHasAff = nondet_bool();
+        assert(!HelixPolicy_ShouldIncludeNumaNode(
+            (uint8_t)HELIX_NUMA_CONFIG_OFF, true, symTotCpus, symUseCpus,
+            symHasAff));
+        assert(HelixPolicy_ShouldIncludeNumaNode(
+            (uint8_t)HELIX_NUMA_CONFIG_INTERLEAVE, true, 0U, 0U, true));
+        assert(!HelixPolicy_ShouldIncludeNumaNode(
+            (uint8_t)HELIX_NUMA_CONFIG_AUTO, true, 0U, symUseCpus, symHasAff));
+        assert(!HelixPolicy_ShouldIncludeNumaNode(
+            (uint8_t)HELIX_NUMA_CONFIG_PREFERRED, true, symTotCpus, 0U, true));
     }
 
 #ifdef HELIX_CBMC_BROKEN_MODEL

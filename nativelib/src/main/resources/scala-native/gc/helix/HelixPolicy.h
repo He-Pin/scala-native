@@ -423,6 +423,31 @@ uint32_t HelixPolicy_MinimumActiveStripes(uint32_t maxAllowed,
 uint32_t HelixPolicy_ParseLinuxRangeList(const char *raw, uint32_t maxValExcl,
                                          uint16_t *outIds, uint32_t outCap);
 
+// Build-time (`SCALANATIVE_GC_CONFIG_NUMA_MODE`) and runtime (`GC_HELIX_NUMA`)
+// configuration modes. Encoded integers 0..3 match `GarbageCollectorConfig`.
+typedef enum HelixNumaConfigMode {
+    HELIX_NUMA_CONFIG_AUTO = 0,
+    HELIX_NUMA_CONFIG_PREFERRED = 1,
+    HELIX_NUMA_CONFIG_INTERLEAVE = 2,
+    HELIX_NUMA_CONFIG_OFF = 3
+} HelixNumaConfigMode;
+
+typedef struct HelixNumaResolvedConfig {
+    uint8_t mode;
+    uint8_t maxNodesCap;
+    uint8_t simNodes;
+    uint8_t envValid;
+} HelixNumaResolvedConfig;
+
+HelixNumaResolvedConfig HelixPolicy_ResolveNumaConfig(const char *envVal,
+                                                      int compileDefault);
+
+bool HelixPolicy_ShouldIncludeNumaNode(uint8_t resolvedMode,
+                                       bool anySysfsCpulist,
+                                       uint32_t nodeTotalCpus,
+                                       uint32_t usableAffinityCpus,
+                                       bool hasAffinity);
+
 #ifndef HELIX_POLICY_NO_GROUPING
 // Flat C ABI wrappers directly invoking production `HelixGrouping.c` so Python
 // `ctypes` tests execute the exact compiled grouping implementation.

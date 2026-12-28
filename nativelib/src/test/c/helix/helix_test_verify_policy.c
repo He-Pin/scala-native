@@ -10131,6 +10131,69 @@ NOINLINE void test_numa_striping_large_heap_delta_bundle_and_root_bitmap(void) {
                                     memory_order_relaxed) >
            0ULL);
 
+    // 5. Multi-tier NUMA config resolution (`SCALANATIVE_GC_CONFIG_NUMA_MODE`
+    //    compile-time default + `GC_HELIX_NUMA` runtime override + `nodes:<N>`
+    //    cap + CXL CPU-less / container `cpuset` asymmetry filtering +
+    //    `Auto` vs `Preferred` Humongous interleave differentiation).
+    {
+        HelixNumaResolvedConfig c0 =
+            HelixPolicy_ResolveNumaConfig(NULL, HELIX_NUMA_CONFIG_INTERLEAVE);
+        assert(c0.mode == HELIX_NUMA_CONFIG_INTERLEAVE &&
+               c0.maxNodesCap == 0U && c0.simNodes == 0U && c0.envValid == 1U);
+        HelixNumaResolvedConfig c1 =
+            HelixPolicy_ResolveNumaConfig("   ", HELIX_NUMA_CONFIG_PREFERRED);
+        assert(c1.mode == HELIX_NUMA_CONFIG_PREFERRED && c1.envValid == 1U);
+        HelixNumaResolvedConfig c2 = HelixPolicy_ResolveNumaConfig(
+            "  off ", HELIX_NUMA_CONFIG_INTERLEAVE);
+        assert(c2.mode == HELIX_NUMA_CONFIG_OFF && c2.envValid == 1U);
+        HelixNumaResolvedConfig c3 =
+            HelixPolicy_ResolveNumaConfig("local", HELIX_NUMA_CONFIG_OFF);
+        assert(c3.mode == HELIX_NUMA_CONFIG_PREFERRED && c3.envValid == 1U);
+        HelixNumaResolvedConfig c4 =
+            HelixPolicy_ResolveNumaConfig("nodes:2", HELIX_NUMA_CONFIG_OFF);
+        assert(c4.mode == HELIX_NUMA_CONFIG_AUTO && c4.maxNodesCap == 2U &&
+               c4.envValid == 1U);
+        HelixNumaResolvedConfig c5 =
+            HelixPolicy_ResolveNumaConfig("nodes:1", HELIX_NUMA_CONFIG_AUTO);
+        assert(c5.mode == HELIX_NUMA_CONFIG_OFF && c5.maxNodesCap == 1U &&
+               c5.envValid == 1U);
+        HelixNumaResolvedConfig c6 = HelixPolicy_ResolveNumaConfig(
+            "interleave:64", HELIX_NUMA_CONFIG_AUTO);
+        assert(c6.mode == HELIX_NUMA_CONFIG_INTERLEAVE &&
+               c6.maxNodesCap == HELIX_NUMA_MAX_NODES && c6.envValid == 1U);
+        HelixNumaResolvedConfig c7 =
+            HelixPolicy_ResolveNumaConfig("sim:4", HELIX_NUMA_CONFIG_PREFERRED);
+        assert(c7.mode == HELIX_NUMA_CONFIG_PREFERRED && c7.simNodes == 4U &&
+               c7.envValid == 1U);
+        HelixNumaResolvedConfig c8 = HelixPolicy_ResolveNumaConfig(
+            "bogus", HELIX_NUMA_CONFIG_INTERLEAVE);
+        assert(c8.envValid == 0U && c8.mode == HELIX_NUMA_CONFIG_INTERLEAVE);
+
+        // CXL CPU-less memory node (`nodeTotalCpus == 0`) & container single-
+        // socket cpuset (`usableAffinityCpus == 0`): excluded in
+        // Auto/Preferred, included in Interleave.
+        assert(!HelixPolicy_ShouldIncludeNumaNode(HELIX_NUMA_CONFIG_AUTO, true,
+                                                  0U, 0U, true));
+        assert(!HelixPolicy_ShouldIncludeNumaNode(HELIX_NUMA_CONFIG_PREFERRED,
+                                                  true, 16U, 0U, true));
+        assert(HelixPolicy_ShouldIncludeNumaNode(HELIX_NUMA_CONFIG_AUTO, true,
+                                                 16U, 8U, true));
+        assert(HelixPolicy_ShouldIncludeNumaNode(HELIX_NUMA_CONFIG_INTERLEAVE,
+                                                 true, 0U, 0U, true));
+        assert(HelixPolicy_ShouldIncludeNumaNode(HELIX_NUMA_CONFIG_INTERLEAVE,
+                                                 true, 16U, 0U, true));
+
+        HelixHeap scratchCfg;
+        memset(&scratchCfg, 0, sizeof(scratchCfg));
+        scratchCfg.regionSize = (size_t)2U << 20;
+        HelixHeap_ConfigureSyntheticNumaForTestEx(
+            &scratchCfg, 2U, 8U, (uint8_t)HELIX_NUMA_CONFIG_AUTO);
+        assert(scratchCfg.numaHumongousInterleave == 1U);
+        HelixHeap_ConfigureSyntheticNumaForTestEx(
+            &scratchCfg, 2U, 8U, (uint8_t)HELIX_NUMA_CONFIG_PREFERRED);
+        assert(scratchCfg.numaHumongousInterleave == 0U);
+    }
+
     // Restore single-node baseline and clean up roots/heap before inter-test
     // guard runs.
     helixStoreRef(&numaRoot, NULL);
