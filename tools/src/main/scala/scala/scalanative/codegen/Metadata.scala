@@ -57,6 +57,20 @@ private[scalanative] class Metadata(
   val lockWordType = if (usesLockWords) Some(nir.Type.Ptr) else None
   private[codegen] val lockWordVals = lockWordType.map(_ => nir.Val.Null).toList
 
+  /** Whether an access to a module first reads its `ready` variable in place,
+   *  and calls the `load` function only when that is null.
+   *
+   *  The slot of a module can hold an unfinished instance or the error of its
+   *  constructor, so `load` has to look at the object. `ready` holds nothing
+   *  but a finished instance, which `load` puts there. The instance is in
+   *  memory that is never moved or freed, so the variable is not a root.
+   */
+  final val usesInlineModuleLoads: Boolean =
+    platform.useHelixGCBarriers && !platform.is32Bit &&
+      platform.isMultithreadingEnabled &&
+      config.mode != build.Mode.debug &&
+      config.mode != build.Mode.releaseSize
+
   /** See ClassReference */
   final val usesCompactClassRefs = ClassReference.isUsed(config)
 

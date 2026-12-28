@@ -6,6 +6,7 @@ import java.nio.file.Files
 import org.junit.Assert._
 import org.junit.{Assume, Test}
 
+import scala.scalanative.build.Mode
 import scala.scalanative.codegen.llvm.ir.BitcodeWriterTest.{clang, disassemble}
 
 /** The aarch64 trap-based GC poll must not block hoisting loads out of loops.
@@ -265,6 +266,62 @@ class GCPollMemoryEffectsTest extends CodeGenSpec {
           assertTrue(a, a.contains("nounwind"))
         }
     }
+  }
+
+  /** The poll at the method entry branches. A stack slot behind it would be a
+   *  dynamic allocation, done anew on every execution and never promoted to a
+   *  register.
+   */
+  @Test def helixBranchPollKeepsStackSlotsInTheEntryBlock(): Unit = {
+    val slotSources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.unsafe._
+           |object Main {
+           |  @noinline def read(p: Ptr[Long]): Long = !p
+           |  @noinline def call(f: () => Int): Int = f()
+           |  @noinline def slots(n: Int): Long = {
+           |    var sum = 0L
+           |    if (n > 1) {
+           |      val p = stackalloc[Long](16)
+           |      p(3) = n.toLong
+           |      sum += read(p + 3)
+           |    }
+           |    var i = 0
+           |    while (i < n) { sum += call(() => i); i += 1 }
+           |    sum
+           |  }
+           |  def main(args: Array[String]): Unit = println(slots(args.length))
+           |}""".stripMargin
+    )
+    for (mode <- Seq(Mode.debug, Mode.releaseFast))
+      codegen(
+        entry = "Main",
+        sources = slotSources,
+        setupConfig = _.withTargetTriple("x86_64-unknown-linux-gnu")
+          .withGC(scala.scalanative.build.GC.helix)
+          .withMode(mode)
+          .withMultithreading(true)
+          .withEmitTextualIR(true)
+      ) {
+        case (_, _, outfiles) =>
+          val body = outfiles
+            .map(p => new String(Files.readAllBytes(p), UTF_8))
+            .flatMap(_.linesIterator.toList.tails.collectFirst {
+              case line :: rest
+                  if line.startsWith("define") &&
+                    line.contains("Main$D5slots") =>
+                rest.takeWhile(_ != "}").map(_.trim)
+            })
+            .flatten
+          val (entry, others) = body.span(!_.startsWith("br "))
+          val slots = entry.filter(_.contains(" = alloca "))
+          assertTrue(s"$mode: no stack slots in $entry", slots.nonEmpty)
+          assertEquals(
+            s"$mode: stack slots outside of the entry block",
+            Nil,
+            others.filter(_.contains(" = alloca "))
+          )
+      }
   }
 
   @Test def helixDefaultBranchPollEmitsVolatileMonotonicAndColdSlowPath()

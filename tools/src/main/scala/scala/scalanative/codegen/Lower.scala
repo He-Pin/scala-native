@@ -409,11 +409,6 @@ private[scalanative] object Lower {
         }
       )
 
-      // Polling before `ret` would keep calls out of tail position
-      if (!meta.withoutEntryPoll(defn.name)) {
-        genGCYieldpoint(buf)(defn.pos, nir.ScopeId.TopLevel)
-      }
-
       insts.foreach {
         case inst @ nir.Inst.Let(n, nir.Op.Var(ty), unwind) =>
           buf.let(n, nir.Op.Stackalloc(ty, one), unwind)(inst.pos, inst.scopeId)
@@ -424,42 +419,12 @@ private[scalanative] object Lower {
         buf.let(inst.id, inst.op, nir.Next.None)(inst.pos, inst.scopeId)
       }
 
-      // Stack checks can throw too; use the entry cleanup handler when present.
-      // On Windows the VEH only sets a pending flag; this poll throws so
-      // synchronized/finally cleanup runs outside the vectored-handler context.
-      // The check reads C thread-local state (a call on Darwin), so first poll
-      // a global count of the threads that have a pending overflow or a guard
-      // to protect again, and call into C only when it is non-zero. Emitted
-      // after the stack slots so that their allocas stay in the entry block.
-      if (Lower.shouldGenerateStackOverflowChecks(defn)) {
-        // Explicit position and scope: an implicit ScopeId here would be
-        // ambiguous with `lastScopeId` below on Scala 2.
-        val pos = defn.pos
-        val scopeId = nir.ScopeId.TopLevel
-        ScopedVar.scoped(unwindHandler := getUnwindHandler(nir.Next.None)(pos)) {
-          if (!platform.isMultithreadingEnabled)
-            buf.call(CheckStackOverflowGuardsSig, CheckStackOverflowGuards, Nil, unwind)(pos, scopeId)
-          else {
-            val pendingCount = buf.let(
-              nir.Op.Load(nir.Type.Int, StackOverflowPendingCount, Some(nir.MemoryOrder.Monotonic)),
-              nir.Next.None
-            )(pos, scopeId)
-            val isPending = buf.comp(nir.Comp.Ine, nir.Type.Int, pendingCount, nir.Val.Int(0), nir.Next.None)(pos, scopeId)
-            val pendingL = fresh()
-            val continueL = fresh()
-            buf.branch(isPending, nir.Next(pendingL), nir.Next(continueL))(pos)
-            buf.label(pendingL)(pos)
-            buf.call(CheckStackOverflowGuardsSig, CheckStackOverflowGuards, Nil, unwind)(pos, scopeId)
-            buf.jump(nir.Next(continueL))(pos)
-            buf.label(continueL)(pos)
-          }
-        }
-      }
-
       // Stack slots for lambdas which do not escape this method, see LambdaEscapeAnalysis
       lambdaStackSlots = nir.LocalMap.unallocated
       helixLambdaRootFrames.clear()
       helixLambdaRootFrameInfo.clear()
+      // Fills the root frames of those slots, once every slot is allocated
+      val initLambdaRootFrames = mutable.UnrolledBuffer.empty[() => Unit]
       meta.stackAllocatedLambdas.get(defn.name).foreach { stackAllocated =>
         lambdaStackSlots = nir.LocalMap.empty
         insts.foreach {
@@ -485,33 +450,35 @@ private[scalanative] object Lower {
                   val slotsTy = nir.Type.ArrayValue(nir.Type.Ptr, refFields.size)
                   val frame = buf.let(fresh(), nir.Op.Stackalloc(frameTy, one), nir.Next.None)(pos, topScope)
                   val slots = buf.let(fresh(), nir.Op.Stackalloc(slotsTy, one), nir.Next.None)(pos, topScope)
-                  refFields.zipWithIndex.foreach { case (fld, idx) =>
-                    val FieldRef(fldCls: Class, fldInfo) = fld: @unchecked
-                    val fldLayout = meta.layout(fldCls)
-                    val fldPtr = buf.let(
-                      nir.Op.Elem(
-                        fldLayout.struct,
-                        slot,
-                        Seq(zero, nir.Val.Int(fldLayout.index(fldInfo)))
-                      ),
-                      nir.Next.None
-                    )(pos, topScope)
-                    buf.let(nir.Op.Store(nir.Type.Ptr, fldPtr, nir.Val.Null), nir.Next.None)(pos, topScope)
-                    val elemPtr = buf.let(
-                      nir.Op.Elem(slotsTy, slots, Seq(zero, nir.Val.Int(idx))),
-                      nir.Next.None
-                    )(pos, topScope)
-                    buf.let(nir.Op.Store(nir.Type.Ptr, elemPtr, fldPtr), nir.Next.None)(pos, topScope)
-                  }
                   helixLambdaRootFrames += frame
                   helixLambdaRootFrameInfo(n) = (frame, slots, refFields.size)
-                  if (!meta.usesMultiShotContinuations && !meta.usesOneShotContinuations) {
-                    buf.call(
-                      HelixPushStackRootsSig,
-                      HelixPushStackRoots,
-                      Seq(frame, slots, nir.Val.Long(refFields.size.toLong)),
-                      nir.Next.None
-                    )(pos, topScope)
+                  initLambdaRootFrames += { () =>
+                    refFields.zipWithIndex.foreach { case (fld, idx) =>
+                      val FieldRef(fldCls: Class, fldInfo) = fld: @unchecked
+                      val fldLayout = meta.layout(fldCls)
+                      val fldPtr = buf.let(
+                        nir.Op.Elem(
+                          fldLayout.struct,
+                          slot,
+                          Seq(zero, nir.Val.Int(fldLayout.index(fldInfo)))
+                        ),
+                        nir.Next.None
+                      )(pos, topScope)
+                      buf.let(nir.Op.Store(nir.Type.Ptr, fldPtr, nir.Val.Null), nir.Next.None)(pos, topScope)
+                      val elemPtr = buf.let(
+                        nir.Op.Elem(slotsTy, slots, Seq(zero, nir.Val.Int(idx))),
+                        nir.Next.None
+                      )(pos, topScope)
+                      buf.let(nir.Op.Store(nir.Type.Ptr, elemPtr, fldPtr), nir.Next.None)(pos, topScope)
+                    }
+                    if (!meta.usesMultiShotContinuations && !meta.usesOneShotContinuations) {
+                      buf.call(
+                        HelixPushStackRootsSig,
+                        HelixPushStackRoots,
+                        Seq(frame, slots, nir.Val.Long(refFields.size.toLong)),
+                        nir.Next.None
+                      )(pos, topScope)
+                    }
                   }
                 }
               }
@@ -519,6 +486,48 @@ private[scalanative] object Lower {
           case _ => ()
         }
       }
+
+      // After all the stack slots: the poll and the stack check can branch, and
+      // LLVM treats an alloca behind a branch as a dynamic one. It would move
+      // the stack pointer, keep the slot in memory and address the frame by the
+      // frame pointer, which is stale in the copy of a multi-shot continuation.
+      // Polling before `ret` instead would keep calls out of tail position.
+      if (!meta.withoutEntryPoll(defn.name)) {
+        genGCYieldpoint(buf)(defn.pos, nir.ScopeId.TopLevel)
+      }
+
+      // Stack checks can throw too; use the entry cleanup handler when present.
+      // On Windows the VEH only sets a pending flag; this poll throws so
+      // synchronized/finally cleanup runs outside the vectored-handler context.
+      // The check reads C thread-local state (a call on Darwin), so first poll
+      // a global count of the threads that have a pending overflow or a guard
+      // to protect again, and call into C only when it is non-zero.
+      if (Lower.shouldGenerateStackOverflowChecks(defn)) {
+        // Explicit position and scope: an implicit ScopeId here would be
+        // ambiguous with `lastScopeId` below on Scala 2.
+        val pos = defn.pos
+        val scopeId = nir.ScopeId.TopLevel
+        ScopedVar.scoped(unwindHandler := getUnwindHandler(nir.Next.None)(pos)) {
+          if (!platform.isMultithreadingEnabled)
+            buf.call(CheckStackOverflowGuardsSig, CheckStackOverflowGuards, Nil, unwind)(pos, scopeId)
+          else {
+            val pendingCount = buf.let(
+              nir.Op.Load(nir.Type.Int, StackOverflowPendingCount, Some(nir.MemoryOrder.Monotonic)),
+              nir.Next.None
+            )(pos, scopeId)
+            val isPending = buf.comp(nir.Comp.Ine, nir.Type.Int, pendingCount, nir.Val.Int(0), nir.Next.None)(pos, scopeId)
+            val pendingL = fresh()
+            val continueL = fresh()
+            buf.branch(isPending, nir.Next(pendingL), nir.Next(continueL))(pos)
+            buf.label(pendingL)(pos)
+            buf.call(CheckStackOverflowGuardsSig, CheckStackOverflowGuards, Nil, unwind)(pos, scopeId)
+            buf.jump(nir.Next(continueL))(pos)
+            buf.label(continueL)(pos)
+          }
+        }
+      }
+
+      initLambdaRootFrames.foreach(_.apply())
 
       val nir.Inst.Label(firstLabel, _) = insts.head: @unchecked
       currentBlock = currentDefnGraph.get.block(firstLabel)
@@ -2842,7 +2851,7 @@ private[scalanative] object Lower {
           val load =
             nir.Val.Global(name.member(nir.Sig.Generated("load")), nir.Type.Ptr)
 
-          if (!inlineModuleLoads) buf.let(n, nir.Op.Call(loadSig, load, Seq.empty), unwind)
+          if (!meta.usesInlineModuleLoads) buf.let(n, nir.Op.Call(loadSig, load, Seq.empty), unwind)
           else {
             val moduleTy = nir.Type.Ref(name)
             val ready = nir.Val.Global(name.member(nir.Sig.Generated("ready")), nir.Type.Ptr)
@@ -2872,8 +2881,6 @@ private[scalanative] object Lower {
         genDirectArrayalloc(buf, n, ty, init)
       else genArrayallocByRuntime(buf, n, ty, init, zone)
     }
-
-    private val inlineModuleLoads = HelixStatepointGate.useInlineModuleLoads(meta)
 
     private val helixInlineAllocs = HelixStatepointGate.useInlineAllocs(meta)
 

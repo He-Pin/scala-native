@@ -336,9 +336,9 @@ private[codegen] object Generate {
             )
             val selectSlot = nir.Op.Copy(nir.Val.Global(slotName, nir.Type.Ptr))
 
-            // The finished instance, see HelixStatepointGate.useInlineModuleLoads
+            // The finished instance, see Metadata.usesInlineModuleLoads
             val ready =
-              if (!HelixStatepointGate.useInlineModuleLoads(meta)) None
+              if (!meta.usesInlineModuleLoads) None
               else {
                 val readyName = name.member(nir.Sig.Generated("ready"))
                 buf += nir.Defn.Var(nir.Attrs.None, readyName, nir.Type.Ptr, nir.Val.Null)
