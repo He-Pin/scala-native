@@ -6713,3 +6713,264 @@ NOINLINE void test_young_edge_queue_abort_and_shared_targets(void) {
     printf("  SKIPPED (no threads)\n");
 #endif
 }
+
+// Objects of every kind that a Young GC worker may meet at the end of an edge,
+// small enough or just too large for its short path, some reached twice.
+#define SMALL_KINDS 11U
+#define SMALL_TEST_ROOTS (SMALL_KINDS * 1000U)
+
+typedef struct SmallPlain {
+    ObjectHeader header;
+    uint64_t words[3];
+} SmallPlain;
+
+typedef struct SmallTestRttis {
+    Rtti *inlineNode;
+    Rtti *plain;
+    Rtti *nestedArray;
+} SmallTestRttis;
+
+static SmallTestRttis smallTestRttis(void) {
+#ifdef USES_COMPACT_CLASS_REF
+    extern char __scalanative_class_base[];
+    SmallTestRttis r = {(Rtti *)(__scalanative_class_base + 10752),
+                        (Rtti *)(__scalanative_class_base + 11264),
+                        (Rtti *)(__scalanative_class_base + 11776)};
+#else
+    static Rtti storage[3];
+    SmallTestRttis r = {&storage[0], &storage[1], &storage[2]};
+#endif
+    // `next` and `aux` are the first two reference slots.
+    *r.inlineNode = *nodeRtti;
+    r.inlineNode->rt.flags =
+        RTTI_FLAG_HAS_INLINE_REF_MAP | (3 << RTTI_INLINE_REF_SLOT_SHIFT);
+    memset(r.plain, 0, sizeof(Rtti));
+    r.plain->size = (int32_t)sizeof(SmallPlain);
+    r.plain->rt.flags = RTTI_FLAG_HAS_INLINE_REF_MAP;
+    // The number of dimensions sets a bit that means conservative fields in the
+    // flags of a class.
+    *r.nestedArray = *objArrayRtti;
+    r.nestedArray->rt.flags |= 2 << RTTI_ARRAY_DIMENSIONS_SHIFT;
+    assert(!HelixObject_IsSpecialTracked(r.nestedArray));
+    assert(HelixObject_IsSpecialTracked(blobArrayRtti));
+    return r;
+}
+
+static HelixAtomicRef_t *smallTestSlots(HelixAtomicRef_t *root) {
+    return (HelixAtomicRef_t *)((ArrayHeader *)helixLoadRef(root) + 1);
+}
+
+static NOINLINE void smallTestBuild(HelixAtomicRef_t *root,
+                                    const SmallTestRttis *rttis, uint64_t base,
+                                    int32_t *hashes) {
+    ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, SMALL_TEST_ROOTS, sizeof(HelixRef_t));
+    helixStoreRef(root, arr);
+    for (uint32_t i = 0U; i < SMALL_TEST_ROOTS; i++) {
+        const uint32_t g = i / SMALL_KINDS;
+        const uint32_t first = i - i % SMALL_KINDS;
+        void *obj = NULL;
+        switch (i % SMALL_KINDS) {
+        case 0U:
+            obj = allocNode(base + i);
+            break;
+        case 1U: {
+            TestNode *n = (TestNode *)scalanative_GC_alloc_small(
+                rttis->inlineNode,
+                Helix_AlignUp(sizeof(TestNode), HELIX_ALLOC_ALIGNMENT));
+            assert(n != NULL);
+            n->id = base + i;
+            helixStoreRef(&n->next, helixLoadRef(&smallTestSlots(root)[first]));
+            obj = n;
+            break;
+        }
+        case 2U: {
+            SmallPlain *p = (SmallPlain *)scalanative_GC_alloc_small(
+                rttis->plain,
+                Helix_AlignUp(sizeof(SmallPlain), HELIX_ALLOC_ALIGNMENT));
+            assert(p != NULL);
+            for (uint32_t k = 0U; k < 3U; k++) {
+                p->words[k] = base + i * 8U + k;
+            }
+            obj = p;
+            break;
+        }
+        case 3U:
+            obj = scalanative_GC_alloc_small(
+                emptyObjRtti, Helix_AlignUp((size_t)emptyObjRtti->size,
+                                            HELIX_ALLOC_ALIGNMENT));
+            break;
+        case 4U: {
+            // Up to some 240 bytes, so also larger than the short path takes.
+            ArrayHeader *a = (ArrayHeader *)scalanative_GC_alloc_array(
+                byteArrayRtti, g % 60U * 4U, 1U);
+            for (uint32_t k = 0U; k < g % 60U * 4U; k++) {
+                ((uint8_t *)(a + 1))[k] = (uint8_t)(i + k);
+            }
+            obj = a;
+            break;
+        }
+        case 5U:
+        case 6U: {
+            const uint32_t len = g % 32U;
+            obj = scalanative_GC_alloc_array(
+                i % SMALL_KINDS == 5U ? objArrayRtti : rttis->nestedArray, len,
+                sizeof(HelixRef_t));
+            helixStoreRef(&smallTestSlots(root)[i], obj);
+            for (uint32_t k = 0U; k < len; k++) {
+                helixStoreRef(
+                    &smallTestSlots(&smallTestSlots(root)[i])[k],
+                    helixLoadRef(&smallTestSlots(root)[first + k % 5U]));
+            }
+            continue;
+        }
+        case 7U: {
+            TestRawPtrHolder *h =
+                (TestRawPtrHolder *)scalanative_GC_alloc_small(
+                    rawPtrHolderRtti, Helix_AlignUp(sizeof(TestRawPtrHolder),
+                                                    HELIX_ALLOC_ALIGNMENT));
+            assert(h != NULL);
+            h->rawPtr = NULL;
+            h->tag = base + i;
+            obj = h;
+            break;
+        }
+        case 8U: {
+            TestWeakRef *w = (TestWeakRef *)scalanative_GC_alloc_small(
+                weakRefRtti,
+                Helix_AlignUp(sizeof(TestWeakRef), HELIX_ALLOC_ALIGNMENT));
+            assert(w != NULL);
+            w->tag = base + i;
+            helixStoreRef(&w->referent,
+                          helixLoadRef(&smallTestSlots(root)[first]));
+            obj = w;
+            break;
+        }
+        case 9U:
+            obj = allocNode(base + i);
+            helixStoreRef(&smallTestSlots(root)[i], obj);
+            hashes[g] = scalanative_GC_helix_identity_hash_code(
+                helixLoadRef(&smallTestSlots(root)[i]));
+            continue;
+        default:
+            obj = helixLoadRef(&smallTestSlots(root)[first + 1U]);
+            break;
+        }
+        assert(obj != NULL);
+        helixStoreRef(&smallTestSlots(root)[i], obj);
+    }
+}
+
+static NOINLINE void smallTestCheck(HelixAtomicRef_t *root, uint64_t base,
+                                    const int32_t *hashes) {
+    HelixAtomicRef_t *slots = smallTestSlots(root);
+    for (uint32_t i = 0U; i < SMALL_TEST_ROOTS; i++) {
+        const uint32_t g = i / SMALL_KINDS;
+        const uint32_t first = i - i % SMALL_KINDS;
+        void *obj = helixLoadRef(&slots[i]);
+        assert(obj != NULL);
+        switch (i % SMALL_KINDS) {
+        case 0U:
+            verifyNode((TestNode *)obj, base + i);
+            break;
+        case 1U:
+            assert(((TestNode *)obj)->id == base + i);
+            assert(helixLoadRef(&((TestNode *)obj)->next) ==
+                   helixLoadRef(&slots[first]));
+            assert(helixLoadRef(&((TestNode *)obj)->aux) == NULL);
+            break;
+        case 2U:
+            for (uint32_t k = 0U; k < 3U; k++) {
+                assert(((SmallPlain *)obj)->words[k] == base + i * 8U + k);
+            }
+            break;
+        case 4U:
+            assert(((ArrayHeader *)obj)->length == (int32_t)(g % 60U * 4U));
+            for (uint32_t k = 0U; k < g % 60U * 4U; k++) {
+                assert(((uint8_t *)((ArrayHeader *)obj + 1))[k] ==
+                       (uint8_t)(i + k));
+            }
+            break;
+        case 5U:
+        case 6U:
+            assert(((ArrayHeader *)obj)->length == (int32_t)(g % 32U));
+            for (uint32_t k = 0U; k < g % 32U; k++) {
+                assert(helixLoadRef(&(
+                           (HelixAtomicRef_t *)((ArrayHeader *)obj + 1))[k]) ==
+                       helixLoadRef(&slots[first + k % 5U]));
+            }
+            break;
+        case 7U:
+            assert(((TestRawPtrHolder *)obj)->rawPtr == NULL);
+            assert(((TestRawPtrHolder *)obj)->tag == base + i);
+            break;
+        case 8U:
+            assert(((TestWeakRef *)obj)->tag == base + i);
+            assert(helixLoadRef(&((TestWeakRef *)obj)->referent) ==
+                   helixLoadRef(&slots[first]));
+            break;
+        case 9U:
+            verifyNode((TestNode *)obj, base + i);
+            assert(scalanative_GC_helix_identity_hash_code(obj) == hashes[g]);
+            break;
+        case 10U:
+            assert(obj == helixLoadRef(&slots[first + 1U]));
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+// Remembers where every object is, or counts those that moved since. Holds the
+// complement of each address, lest it be taken for a reference.
+static NOINLINE uint32_t smallTestMoved(HelixAtomicRef_t *root, bool remember) {
+    static uintptr_t places[SMALL_TEST_ROOTS];
+    uint32_t moved = 0U;
+    for (uint32_t i = 0U; i < SMALL_TEST_ROOTS; i++) {
+        const uintptr_t place =
+            ~(uintptr_t)helixLoadRef(&smallTestSlots(root)[i]);
+        if (remember) {
+            places[i] = place;
+        } else if (places[i] != place) {
+            moved++;
+        }
+    }
+    return moved;
+}
+
+NOINLINE void test_young_small_survivors_of_every_kind(void) {
+    printf("Running test_young_small_survivors_of_every_kind...\n");
+    static HelixAtomicRef_t smallRoots[3];
+    static int32_t hashes[3][SMALL_TEST_ROOTS / SMALL_KINDS];
+    const SmallTestRttis rttis = smallTestRttis();
+    scalanative_GC_add_roots((void *)smallRoots, (void *)(smallRoots + 3));
+    (void)HelixCollector_CollectOld(&helixHeap, true);
+    uint32_t moved = 0U;
+    // Every object lives through three collections, or is promoted meanwhile.
+    for (uint32_t round = 0U; round < 24U; round++) {
+        smallTestBuild(&smallRoots[round % 3U], &rttis,
+                       1230000000ULL + round * 100000ULL, hashes[round % 3U]);
+        (void)smallTestMoved(&smallRoots[round % 3U], true);
+        scrubStackFrame();
+        (void)HelixCollector_CollectYoung(&helixHeap, true);
+        moved += smallTestMoved(&smallRoots[round % 3U], false);
+        for (uint32_t k = 0U; k < 3U && k <= round; k++) {
+            smallTestCheck(&smallRoots[(round - k) % 3U],
+                           1230000000ULL + (round - k) * 100000ULL,
+                           hashes[(round - k) % 3U]);
+        }
+    }
+    (void)HelixCollector_CollectOld(&helixHeap, true);
+    for (uint32_t r = 21U; r < 24U; r++) {
+        smallTestCheck(&smallRoots[r % 3U], 1230000000ULL + r * 100000ULL,
+                       hashes[r % 3U]);
+        helixStoreRef(&smallRoots[r % 3U], NULL);
+    }
+    scalanative_GC_remove_roots((void *)smallRoots, (void *)(smallRoots + 3));
+    scrubStackFrame();
+    (void)HelixCollector_CollectOld(&helixHeap, true);
+    printf("  PASS (%u of %u objects moved at once)\n", moved,
+           24U * SMALL_TEST_ROOTS);
+    assert(moved > 0U);
+}
