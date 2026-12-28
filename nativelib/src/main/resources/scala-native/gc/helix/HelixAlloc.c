@@ -978,28 +978,34 @@ static void handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
             // under tight reserve headroom satisfies mutators immediately;
             // multi-region Medium/Humongous stalls wait for enough evacuable
             // Young regions (or 0 free) so Old GC can reclaim contiguous runs.
+            uint32_t commNowO = HelixHeap_CommittedRegions(heap);
+            uint32_t oldNowO = atomic_load_explicit(&heap->oldRegionCount,
+                                                    memory_order_acquire) +
+                               atomic_load_explicit(&heap->humongousRegionCount,
+                                                    memory_order_acquire);
             bool fixedCapOldGroup =
                 atomic_load_explicit(&heap->oldGroupEvacActive,
                                      memory_order_acquire) &&
-                (HelixHeap_CommittedRegions(heap) >= heap->maxRegions);
+                (commNowO >= heap->maxRegions);
             uint32_t skipsNow = atomic_load_explicit(
                 &heap->consecutiveYoungSkips, memory_order_acquire);
+            HelixOldPreemptYoungInput pyIn = {
+                .committed = commNowO,
+                .oldR = oldNowO,
+                .evacY = evacY,
+                .freeR = curFreeR,
+                .reserveR = baseReserveR,
+                .minRegionsNeeded = minRegionsNeeded,
+                .skipsNow = skipsNow,
+                .fixedCapOldGroup = fixedCapOldGroup ? 1U : 0U,
+                .pad = {0U, 0U, 0U},
+            };
             bool canPreemptYoung =
-                fixedCapOldGroup
-                    ? (evacY >= HELIX_YOUNG_STORM_MIN_REGIONS ||
-                       (skipsNow == 0U &&
-                        ((evacY >= 2U && minRegionsNeeded <= evacY) ||
-                         (minRegionsNeeded <= 1U && evacY >= 1U &&
-                          curFreeR <= baseReserveR))))
-                    : ((minRegionsNeeded <= 1U)
-                           ? (evacY >= 2U || curFreeR <= baseReserveR)
-                           : (evacY >= 4U ||
-                              (evacY >= 2U && minRegionsNeeded <= evacY) ||
-                              curFreeR == 0U));
+                HelixPolicy_ShouldPreemptOldForYoungOnStall(&pyIn);
             if (evacY > 0U && canPreemptYoung && yNow != lastNoProgressYoungR &&
                 HelixHeap_HasUnreservedYoungRoom(heap) &&
-                !HelixCollector_IsSparseSurvivorPingPong(
-                    heap, HelixHeap_CommittedRegions(heap), yNow, curFreeR)) {
+                !HelixCollector_IsSparseSurvivorPingPong(heap, commNowO, yNow,
+                                                         curFreeR)) {
                 if (!atomic_load_explicit(&heap->youngGcBlocked,
                                           memory_order_acquire)) {
                     uint64_t yPreCnt = atomic_load_explicit(
@@ -1107,6 +1113,7 @@ static void handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
         };
         bool oldDominatesTinyYoung =
             HelixPolicy_ShouldPreferOldOnStall(&prefIn) ||
+            HelixPolicy_ShouldPreferOldForMultiRunStall(&prefIn) ||
             (!triedFreshOldThisStall &&
              HelixCollector_IsSparseSurvivorPingPong(heap, idleCommR,
                                                      idleYoungR, idleFreeR));

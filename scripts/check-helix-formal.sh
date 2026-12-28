@@ -633,7 +633,12 @@ run_lean_2e_srq() {
     "HelixSuperRegionQuads.broken_unaligned_reclaim_prefix_splits_super_quad_counterexample" \
     "HelixSuperRegionQuads.dekker_skip_trap_arm_preserves_stw_exclusion" \
     "HelixSuperRegionQuads.trySuper_conc_gc_stalls_always_wait_for_span4" \
-    "HelixSuperRegionQuads.trySuper_humongous_fallback_strictly_precedes_full_stw"
+    "HelixSuperRegionQuads.trySuper_humongous_fallback_strictly_precedes_full_stw" \
+    "HelixSuperRegionQuads.numa_super_quad_single_home_node" \
+    "HelixSuperRegionQuads.numa_word_masks_periodic_all_topologies" \
+    "HelixSuperRegionQuads.numa_mask_commutes_with_swar_quad_partition" \
+    "HelixSuperRegionQuads.numa_socket_stripes_disjoint_and_exact_inverse" \
+    "HelixSuperRegionQuads.delta_bundle_skip_zero_missed_cards"
 }
 
 if [[ "$MODE" == "lean-only" ]]; then

@@ -394,18 +394,24 @@ static void helixNumaRestoreRegionPreferred(HelixHeap *heap,
     HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_NUMA_INTERLEAVED);
 }
 
-void HelixHeap_ConfigureSyntheticNumaForTest(HelixHeap *heap,
-                                             uint32_t nodeCount,
-                                             uint32_t cpusPerSocketBlock) {
+void HelixHeap_ConfigureSyntheticNumaForTestEx(HelixHeap *heap,
+                                               uint32_t nodeCount,
+                                               uint32_t cpusPerSocketBlock,
+                                               uint8_t configMode) {
     if (heap == NULL) {
         return;
+    }
+    if (configMode > (uint8_t)HELIX_NUMA_CONFIG_OFF) {
+        configMode = (uint8_t)HELIX_NUMA_CONFIG_AUTO;
     }
     memset(heap->numaCpuToSlot, -1, sizeof(heap->numaCpuToSlot));
     memset(heap->numaCpuLocalRank, 0, sizeof(heap->numaCpuLocalRank));
     memset(heap->numaPhysNodeIds, 0, sizeof(heap->numaPhysNodeIds));
-    if (nodeCount <= 1U) {
+    if (nodeCount <= 1U || configMode == (uint8_t)HELIX_NUMA_CONFIG_OFF) {
         heap->numaNodeCount = 1U;
         heap->numaPolicyMode = HELIX_NUMA_MODE_OFF;
+        heap->numaConfigMode = configMode;
+        heap->numaHumongousInterleave = 0U;
         atomic_store_explicit(&heap->numaMbindSupported, false,
                               memory_order_relaxed);
         heap->numaBlockShift =
@@ -422,6 +428,9 @@ void HelixHeap_ConfigureSyntheticNumaForTest(HelixHeap *heap,
     }
     heap->numaNodeCount = nodeCount;
     heap->numaPolicyMode = HELIX_NUMA_MODE_SIMULATED;
+    heap->numaConfigMode = configMode;
+    heap->numaHumongousInterleave =
+        (configMode == (uint8_t)HELIX_NUMA_CONFIG_AUTO) ? 1U : 0U;
     atomic_store_explicit(&heap->numaMbindSupported, false,
                           memory_order_relaxed);
     heap->numaBlockShift = HelixPolicy_ChooseNumaBlockShift(heap->regionSize);
@@ -442,12 +451,29 @@ void HelixHeap_ConfigureSyntheticNumaForTest(HelixHeap *heap,
                                    heap->numaWordMasks);
 }
 
+void HelixHeap_ConfigureSyntheticNumaForTest(HelixHeap *heap,
+                                             uint32_t nodeCount,
+                                             uint32_t cpusPerSocketBlock) {
+    HelixHeap_ConfigureSyntheticNumaForTestEx(
+        heap, nodeCount, cpusPerSocketBlock, (uint8_t)HELIX_NUMA_CONFIG_AUTO);
+}
+
 static void helixInitNumaTopology(HelixHeap *heap,
                                   const HelixBackingStore *store,
                                   size_t regionSize) {
+#ifdef SCALANATIVE_GC_CONFIG_NUMA_MODE
+    int compileNumaMode = SCALANATIVE_GC_CONFIG_NUMA_MODE;
+#else
+    int compileNumaMode = (int)HELIX_NUMA_CONFIG_AUTO;
+#endif
     heap->numaNodeCount = 1U;
     heap->numaBlockShift = HelixPolicy_ChooseNumaBlockShift(regionSize);
     heap->numaPolicyMode = HELIX_NUMA_MODE_OFF;
+    heap->numaConfigMode = (compileNumaMode >= (int)HELIX_NUMA_CONFIG_AUTO &&
+                            compileNumaMode <= (int)HELIX_NUMA_CONFIG_OFF)
+                               ? (uint8_t)compileNumaMode
+                               : (uint8_t)HELIX_NUMA_CONFIG_AUTO;
+    heap->numaHumongousInterleave = 0U;
     atomic_init(&heap->numaMbindSupported, false);
     memset(heap->numaPhysNodeIds, 0, sizeof(heap->numaPhysNodeIds));
     memset(heap->numaCpuToSlot, -1, sizeof(heap->numaCpuToSlot));
@@ -460,37 +486,29 @@ static void helixInitNumaTopology(HelixHeap *heap,
         return;
     }
     const char *numaEnv = getenv("GC_HELIX_NUMA");
-    bool wantInterleave = false;
-    if (numaEnv != NULL && numaEnv[0] != '\0') {
-        if (strcmp(numaEnv, "0") == 0 || strcmp(numaEnv, "false") == 0 ||
-            strcmp(numaEnv, "FALSE") == 0 || strcmp(numaEnv, "off") == 0 ||
-            strcmp(numaEnv, "OFF") == 0 || strcmp(numaEnv, "none") == 0 ||
-            strcmp(numaEnv, "NONE") == 0) {
-            return;
+    HelixNumaResolvedConfig cfg =
+        HelixPolicy_ResolveNumaConfig(numaEnv, compileNumaMode);
+    heap->numaConfigMode = cfg.mode;
+    if (cfg.envValid == 0U && numaEnv != NULL) {
+        GC_LOG_WARN("Helix GC: ignoring unrecognized GC_HELIX_NUMA='%s', "
+                    "using default mode (%u)",
+                    numaEnv, (unsigned)cfg.mode);
+    }
+    if (cfg.mode == (uint8_t)HELIX_NUMA_CONFIG_OFF) {
+        return;
+    }
+    if (cfg.simNodes >= 2U) {
+        uint32_t clampedN = cfg.simNodes;
+        uint32_t nprocs = (heap->resolvedNprocs > 1)
+                              ? (uint32_t)heap->resolvedNprocs
+                              : (clampedN * 4U);
+        uint32_t blockCpus = nprocs / clampedN;
+        if (blockCpus < 1U) {
+            blockCpus = 1U;
         }
-        if (strncmp(numaEnv, "sim:", 4U) == 0) {
-            char *endp = NULL;
-            unsigned long simN = strtoul(numaEnv + 4U, &endp, 10);
-            if (endp != numaEnv + 4U && simN >= 2UL) {
-                uint32_t clampedN = (simN > (unsigned long)HELIX_NUMA_MAX_NODES)
-                                        ? HELIX_NUMA_MAX_NODES
-                                        : (uint32_t)simN;
-                uint32_t nprocs = (heap->resolvedNprocs > 1)
-                                      ? (uint32_t)heap->resolvedNprocs
-                                      : (clampedN * 4U);
-                uint32_t blockCpus = nprocs / clampedN;
-                if (blockCpus < 1U) {
-                    blockCpus = 1U;
-                }
-                HelixHeap_ConfigureSyntheticNumaForTest(heap, clampedN,
-                                                        blockCpus);
-            }
-            return;
-        }
-        if (strcmp(numaEnv, "interleave") == 0 ||
-            strcmp(numaEnv, "INTERLEAVE") == 0) {
-            wantInterleave = true;
-        }
+        HelixHeap_ConfigureSyntheticNumaForTestEx(heap, clampedN, blockCpus,
+                                                  cfg.mode);
+        return;
     }
 #if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
     uint16_t rawNodes[HELIX_NUMA_MAX_NODES];
@@ -502,11 +520,18 @@ static void helixInitNumaTopology(HelixHeap *heap,
     cpu_set_t affSet;
     CPU_ZERO(&affSet);
     bool hasAff = (sched_getaffinity(0, sizeof(affSet), &affSet) == 0);
-    uint16_t activeNodes[HELIX_NUMA_MAX_NODES];
-    uint32_t activeCount = 0U;
+    uint16_t nodeCpusByRaw[HELIX_NUMA_MAX_NODES][HELIX_NUMA_MAX_CPUS];
+    uint32_t nCpusByRaw[HELIX_NUMA_MAX_NODES];
+    uint32_t usableByRaw[HELIX_NUMA_MAX_NODES];
+    bool hasSysfsByRaw[HELIX_NUMA_MAX_NODES];
+    memset(nCpusByRaw, 0, sizeof(nCpusByRaw));
+    memset(usableByRaw, 0, sizeof(usableByRaw));
+    memset(hasSysfsByRaw, 0, sizeof(hasSysfsByRaw));
+
     bool anySysfsCpulist = false;
-    for (uint32_t i = 0U; i < rawCount && activeCount < HELIX_NUMA_MAX_NODES;
-         i++) {
+    uint32_t scanCount =
+        rawCount > HELIX_NUMA_MAX_NODES ? HELIX_NUMA_MAX_NODES : rawCount;
+    for (uint32_t i = 0U; i < scanCount; i++) {
         uint16_t phys = rawNodes[i];
         char path[128];
         char cpuBuf[2048];
@@ -516,28 +541,41 @@ static void helixInitNumaTopology(HelixHeap *heap,
             continue;
         }
         anySysfsCpulist = true;
-        uint16_t nodeCpus[HELIX_NUMA_MAX_CPUS];
+        hasSysfsByRaw[i] = true;
         uint32_t nCpus = HelixPolicy_ParseLinuxRangeList(
-            cpuBuf, HELIX_NUMA_MAX_CPUS, nodeCpus, HELIX_NUMA_MAX_CPUS);
+            cpuBuf, HELIX_NUMA_MAX_CPUS, nodeCpusByRaw[i], HELIX_NUMA_MAX_CPUS);
+        nCpusByRaw[i] = nCpus;
         uint32_t usableOnNode = 0U;
         for (uint32_t k = 0U; k < nCpus; k++) {
-            uint16_t c = nodeCpus[k];
+            uint16_t c = nodeCpusByRaw[i][k];
             if (!hasAff || (c < CPU_SETSIZE && CPU_ISSET((int)c, &affSet))) {
                 usableOnNode++;
             }
         }
-        if (usableOnNode == 0U && nCpus > 0U && hasAff) {
-            // Container cpuset restricted CPUs to a subset of memory-allowed
-            // nodes: keep memory-allowed nodes that still own physical RAM, or
-            // map physical CPUs unconditionally so cross-socket memory nodes
-            // remain usable if needed.
+        usableByRaw[i] = usableOnNode;
+    }
+
+    uint16_t activeNodes[HELIX_NUMA_MAX_NODES];
+    uint32_t activeCount = 0U;
+    uint32_t maxSlots = HELIX_NUMA_MAX_NODES;
+    if (cfg.maxNodesCap >= 2U && (uint32_t)cfg.maxNodesCap < maxSlots) {
+        maxSlots = (uint32_t)cfg.maxNodesCap;
+    }
+    for (uint32_t i = 0U; i < scanCount && activeCount < maxSlots; i++) {
+        if (anySysfsCpulist && !hasSysfsByRaw[i] &&
+            cfg.mode != (uint8_t)HELIX_NUMA_CONFIG_INTERLEAVE) {
+            continue;
+        }
+        if (!HelixPolicy_ShouldIncludeNumaNode(cfg.mode, anySysfsCpulist,
+                                               nCpusByRaw[i], usableByRaw[i],
+                                               hasAff)) {
             continue;
         }
         uint32_t slot = activeCount++;
-        activeNodes[slot] = phys;
+        activeNodes[slot] = rawNodes[i];
         uint8_t rank = 0U;
-        for (uint32_t k = 0U; k < nCpus; k++) {
-            uint16_t c = nodeCpus[k];
+        for (uint32_t k = 0U; k < nCpusByRaw[i]; k++) {
+            uint16_t c = nodeCpusByRaw[i][k];
             if (c < HELIX_NUMA_MAX_CPUS) {
                 heap->numaCpuToSlot[c] = (int8_t)slot;
                 heap->numaCpuLocalRank[c] = rank;
@@ -545,12 +583,6 @@ static void helixInitNumaTopology(HelixHeap *heap,
                     rank++;
                 }
             }
-        }
-    }
-    if (!anySysfsCpulist) {
-        // Minimal chroot without /sys mounted: retain Mems_allowed_list nodes.
-        for (uint32_t i = 0U; i < rawCount && i < HELIX_NUMA_MAX_NODES; i++) {
-            activeNodes[activeCount++] = rawNodes[i];
         }
     }
     if (activeCount <= 1U) {
@@ -567,14 +599,15 @@ static void helixInitNumaTopology(HelixHeap *heap,
         }
     }
     heap->numaNodeCount = activeCount;
-    heap->numaPolicyMode =
-        wantInterleave ? HELIX_NUMA_MODE_INTERLEAVE : HELIX_NUMA_MODE_PREFERRED;
+    heap->numaPolicyMode = (cfg.mode == (uint8_t)HELIX_NUMA_CONFIG_INTERLEAVE)
+                               ? HELIX_NUMA_MODE_INTERLEAVE
+                               : HELIX_NUMA_MODE_PREFERRED;
+    heap->numaHumongousInterleave =
+        (cfg.mode == (uint8_t)HELIX_NUMA_CONFIG_AUTO) ? 1U : 0U;
     atomic_store_explicit(&heap->numaMbindSupported, allMbindEncodable,
                           memory_order_relaxed);
     HelixPolicy_BuildNumaWordMasks(activeCount, heap->numaBlockShift,
                                    heap->numaWordMasks);
-#else
-    (void)wantInterleave;
 #endif
 #else
     (void)store;
@@ -2289,9 +2322,11 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->specialObjectHashTombstones = 0;
     heap->specialObjectHashSynced = 0;
     heap->specialOldPrefix = 0;
+    heap->stwInitYoungSpecialOldPrefix = SIZE_MAX;
     atomic_init(&heap->specialObjectCountHint, 0U);
     atomic_init(&heap->specialMpscSubmissions, 0ULL);
     atomic_init(&heap->stwResumedSpecials, 0U);
+    atomic_init(&heap->stwResumedOldPrefixSpecials, 0U);
     heap->forkPendingSpecialThreads = NULL;
     atomic_init(&heap->stwRootScanState, NULL);
     atomic_init(&heap->stwRescueState, NULL);
@@ -3093,10 +3128,13 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     HelixHeap_ResetSpecialYoungCleanHandlesLocked(heap);
     heap->specialOldPrefix = 0;
+    heap->stwInitYoungSpecialOldPrefix = SIZE_MAX;
     atomic_store_explicit(&heap->specialObjectCountHint,
                           heap->specialObjectCount, memory_order_relaxed);
     heap->specialObjectHashSynced = SIZE_MAX;
     atomic_store_explicit(&heap->stwResumedSpecials, 0U, memory_order_relaxed);
+    atomic_store_explicit(&heap->stwResumedOldPrefixSpecials, 0U,
+                          memory_order_relaxed);
     atomic_store_explicit(&heap->stwRootScanState, NULL, memory_order_relaxed);
     atomic_store_explicit(&heap->stwRescueState, NULL, memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwSpecialYoungSkipped, 0ULL,
@@ -5258,6 +5296,7 @@ HelixRegion *helix_allocHumongousRegionsMode(HelixHeap *heap, uint32_t span,
             if (span > HELIX_MEDIUM_SUPER_SPAN &&
                 (size_t)span * heap->regionSize >= ((size_t)4U << 20) &&
                 heap->numaPolicyMode == HELIX_NUMA_MODE_PREFERRED &&
+                heap->numaHumongousInterleave != 0U &&
                 helixNumaBindRangeInterleaved(
                     heap,
                     (void *)HelixRegion_Base(heap->heapBase, heap->regionShift,

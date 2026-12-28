@@ -884,8 +884,20 @@ static NOINLINE void helixYieldSlow(uintptr_t callerSite) {
     // Revalidate authoritative state inside the cold slow path rather than
     // acting on the stale fast-path snapshot from `scalanative_GC_yield`.
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
-    if (atomic_load_explicit(&HelixSynchronizer_stopThreads,
-                             memory_order_acquire)) {
+    bool stopping = atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                         memory_order_acquire);
+    if (UNLIKELY(!stopping &&
+                 (atomic_load_explicit(&HelixSynchronizer_safepointAction,
+                                       memory_order_acquire) &
+                  HELIX_SP_ACTION_STOP) != 0U)) {
+        // Handle the narrow window between `SetActionBit(STOP)` and
+        // `stopThreads = true` in `publishStopFlags()` so an inline branch-poll
+        // mutator parks immediately instead of waiting for the next poll.
+        Helix_CpuPause();
+        stopping = atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                        memory_order_acquire);
+    }
+    if (stopping) {
         Synchronizer_yield();
     }
 #endif
@@ -897,6 +909,22 @@ static NOINLINE void helixYieldSlow(uintptr_t callerSite) {
     if (UNLIKELY((actionsNow & HELIX_SP_ACTION_STRESS) != 0U)) {
         HELIX_STRESS_SAFEPOINT(&helixHeap, callerSite);
     }
+}
+
+// Cold PreserveMost entrypoint invoked by Helix inline branch-poll safepoints
+// when `scalanative_GC_helix_safepoint_action != 0`. Calling `helixYieldSlow`
+// (standard C ABI, NOINLINE) forces Clang to spill every `preserve_most` GP
+// register onto this frame above `self->stackTop`, while `Synchronizer_yield`
+// captures standard callee-saved registers before parking.
+HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_yield_slow(void) {
+#if defined(_MSC_VER)
+    uintptr_t callerSite = (uintptr_t)_ReturnAddress();
+#elif defined(__GNUC__) || defined(__clang__)
+    uintptr_t callerSite = (uintptr_t)__builtin_return_address(0);
+#else
+    uintptr_t callerSite = (uintptr_t)&scalanative_GC_helix_yield_slow;
+#endif
+    helixYieldSlow(callerSite);
 }
 
 void scalanative_GC_yield(void) {

@@ -846,6 +846,25 @@ static inline void HelixSpanLocal_ShareIfIdle(HelixSpanLocal *ls) {
 //   3. Owner-private `[256]` ring fast path (0 atomics, 0 shared reads when
 //      `!mayHaveOwnSpill && !mayHaveOwnOverflow`).
 //   4. Shared SPMC / overflow / NUMA-local P2C steal fallback when local empty.
+// Pure read-only chronological FIFO lookahead (0 atomics, 0 compiler prefetch
+// intrinsics, 0 shared reads, 0 state mutation — 100% Layer-6 GenMC Direct-
+// Header safe). Returns true and writes the exact spanId that the very next
+// local `HelixSpanLocal_Pop` will return when either `frontBuf` is non-empty
+// or no older self-spilled/overflow batch sits ahead of `ls->ring`.
+static inline bool HelixSpanLocal_PeekNext(const HelixSpanLocal *ls,
+                                           uint32_t *outSpanId) {
+    if (UNLIKELY(ls->frontPos < ls->frontLen)) {
+        *outSpanId = ls->frontBuf[ls->frontPos];
+        return true;
+    }
+    if (LIKELY(!ls->mayHaveOwnSpill && !ls->mayHaveOwnOverflow &&
+               ls->head != ls->tail)) {
+        *outSpanId = ls->ring[ls->head & HELIX_SPAN_LOCAL_MASK];
+        return true;
+    }
+    return false;
+}
+
 static inline bool HelixSpanLocal_Pop(HelixSpanLocal *ls, uint32_t *outSpanId) {
     if (UNLIKELY(ls->frontPos < ls->frontLen)) {
         *outSpanId = ls->frontBuf[ls->frontPos++];

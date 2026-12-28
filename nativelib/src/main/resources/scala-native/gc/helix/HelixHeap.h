@@ -339,6 +339,8 @@ typedef struct HelixHeap {
     uint32_t numaNodeCount;
     uint32_t numaBlockShift;
     uint8_t numaPolicyMode;
+    uint8_t numaConfigMode;
+    uint8_t numaHumongousInterleave;
     atomic_bool numaMbindSupported;
     uint16_t numaPhysNodeIds[HELIX_NUMA_MAX_NODES];
     int8_t numaCpuToSlot[HELIX_NUMA_MAX_CPUS];
@@ -804,9 +806,11 @@ typedef struct HelixHeap {
     size_t specialObjectHashTombstones;
     size_t specialObjectHashSynced;
     size_t specialOldPrefix;
+    size_t stwInitYoungSpecialOldPrefix;
     atomic_size_t specialObjectCountHint;
     atomic_uint_fast64_t specialMpscSubmissions;
     atomic_size_t stwResumedSpecials;
+    atomic_size_t stwResumedOldPrefixSpecials;
     // Zero-allocation post-fork chain of vanished parent MutatorThreads that
     // still held buffered `specialBuf` entries at fork(); drained outside
     // `afterForkChild()` by `HelixHeap_FlushAllMutatorSpecialBufsSTW`.
@@ -1622,6 +1626,11 @@ static inline void HelixHeap_RehashPoolProbeForHeap(const HelixHeap *heap,
     }
     *probe = next;
 }
+
+void HelixHeap_ConfigureSyntheticNumaForTestEx(HelixHeap *heap,
+                                               uint32_t nodeCount,
+                                               uint32_t cpusPerSocketBlock,
+                                               uint8_t configMode);
 
 void HelixHeap_ConfigureSyntheticNumaForTest(HelixHeap *heap,
                                              uint32_t nodeCount,

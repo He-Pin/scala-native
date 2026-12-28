@@ -215,10 +215,39 @@ typedef struct HelixAllocEscalationInput {
     uint8_t repeatedZeroReclaimOld;
 } HelixAllocEscalationInput;
 
+typedef struct HelixOldPreemptYoungInput {
+    uint32_t committed;
+    uint32_t oldR;
+    uint32_t evacY;
+    uint32_t freeR;
+    uint32_t reserveR;
+    uint32_t minRegionsNeeded;
+    uint32_t skipsNow;
+    uint8_t fixedCapOldGroup;
+    uint8_t pad[3];
+} HelixOldPreemptYoungInput;
+
+typedef struct HelixOldPhase4YoungInput {
+    uint32_t committed;
+    uint32_t oldR;
+    uint32_t evacY;
+    uint32_t freeNow;
+    uint32_t availFreeNow;
+    uint32_t growableNow;
+    uint32_t reserveR;
+    uint32_t skipsNow;
+    uint8_t mutatorStalledAtFloor;
+    uint8_t pad[3];
+} HelixOldPhase4YoungInput;
+
 _Static_assert(sizeof(HelixStallOldPreferenceInput) == 36U,
                "HelixStallOldPreferenceInput must keep deterministic 36B ABI");
 _Static_assert(sizeof(HelixAllocEscalationInput) == 32U,
                "HelixAllocEscalationInput must keep deterministic 32B ABI");
+_Static_assert(sizeof(HelixOldPreemptYoungInput) == 32U,
+               "HelixOldPreemptYoungInput must keep deterministic 32B ABI");
+_Static_assert(sizeof(HelixOldPhase4YoungInput) == 36U,
+               "HelixOldPhase4YoungInput must keep deterministic 36B ABI");
 
 // ABI struct-size & constant probe for Python `ctypes` load-time validation:
 // writes [sizeof(HelixYoungTriggerInput), sizeof(HelixYoungBudgetInput),
@@ -312,6 +341,19 @@ uint32_t HelixPolicy_ComputeStarvedNurseryCap(uint32_t committed,
 uint32_t HelixPolicy_ComputeMaxActiveStalls(uint32_t activeStripes);
 
 bool HelixPolicy_ShouldPreferOldOnStall(const HelixStallOldPreferenceInput *in);
+
+uint32_t
+HelixPolicy_ComputeOldDominatedMultiRunYoungMin(uint32_t committed,
+                                                uint32_t minRegionsNeeded);
+
+bool HelixPolicy_ShouldPreferOldForMultiRunStall(
+    const HelixStallOldPreferenceInput *in);
+
+bool HelixPolicy_ShouldPreemptOldForYoungOnStall(
+    const HelixOldPreemptYoungInput *in);
+
+bool HelixPolicy_ShouldRunPreemptedYoungInOldPhase4(
+    const HelixOldPhase4YoungInput *in);
 
 HelixAllocEscalationAction
 HelixPolicy_ChooseAllocEscalation(const HelixAllocEscalationInput *in);
@@ -422,6 +464,31 @@ uint32_t HelixPolicy_MinimumActiveStripes(uint32_t maxAllowed,
 
 uint32_t HelixPolicy_ParseLinuxRangeList(const char *raw, uint32_t maxValExcl,
                                          uint16_t *outIds, uint32_t outCap);
+
+// Build-time (`SCALANATIVE_GC_CONFIG_NUMA_MODE`) and runtime (`GC_HELIX_NUMA`)
+// configuration modes. Encoded integers 0..3 match `GarbageCollectorConfig`.
+typedef enum HelixNumaConfigMode {
+    HELIX_NUMA_CONFIG_AUTO = 0,
+    HELIX_NUMA_CONFIG_PREFERRED = 1,
+    HELIX_NUMA_CONFIG_INTERLEAVE = 2,
+    HELIX_NUMA_CONFIG_OFF = 3
+} HelixNumaConfigMode;
+
+typedef struct HelixNumaResolvedConfig {
+    uint8_t mode;
+    uint8_t maxNodesCap;
+    uint8_t simNodes;
+    uint8_t envValid;
+} HelixNumaResolvedConfig;
+
+HelixNumaResolvedConfig HelixPolicy_ResolveNumaConfig(const char *envVal,
+                                                      int compileDefault);
+
+bool HelixPolicy_ShouldIncludeNumaNode(uint8_t resolvedMode,
+                                       bool anySysfsCpulist,
+                                       uint32_t nodeTotalCpus,
+                                       uint32_t usableAffinityCpus,
+                                       bool hasAffinity);
 
 #ifndef HELIX_POLICY_NO_GROUPING
 // Flat C ABI wrappers directly invoking production `HelixGrouping.c` so Python

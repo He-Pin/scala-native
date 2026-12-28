@@ -11,23 +11,32 @@
 extern atomic_bool HelixSynchronizer_stopThreads;
 extern atomic_bool HelixSynchronizer_ttspActive;
 
-// Wave K4: Unified single-load safepoint action bitmask polled by
-// `scalanative_GC_yield` (eliminates 3 separate global/TLS loads on No-MMU,
-// 32-bit, Playdate, and non-trap polling builds while multiplexing STW stop,
-// FUGC ragged SATB handshake, and `unique_stack` stress mode).
+// Wave K4 / Round 8: Unified single-load safepoint action bitmask polled by
+// inline branch-poll safepoints (`scalanative_GC_helix_safepoint_action`) and
+// `scalanative_GC_yield` (eliminating mprotect/VirtualProtect TLB shootdowns
+// and SIGSEGV/VEH round-trips across Linux, macOS, Windows, FreeBSD, OpenBSD,
+// NetBSD, 32-bit, and No-MMU targets while multiplexing STW stop, FUGC ragged
+// SATB handshake, and `unique_stack` stress mode).
 #define HELIX_SP_ACTION_STOP (1U << 0)
 #define HELIX_SP_ACTION_SATB (1U << 1)
 #define HELIX_SP_ACTION_STRESS (1U << 2)
-extern _Atomic(uint32_t) HelixSynchronizer_safepointAction;
+// Both symbols are referenced only by code linked into the same image; the
+// compiler declares them `hidden` (`dso_local`) so each poll is a single
+// PC-relative load with no GOT indirection. Keep them `HELIX_INTERNAL` here so
+// the contract holds even if user compile options override `-fvisibility`.
+extern HELIX_INTERNAL _Atomic(uint32_t) scalanative_GC_helix_safepoint_action;
+#define HelixSynchronizer_safepointAction scalanative_GC_helix_safepoint_action
+HELIX_INTERNAL HELIX_BARRIER_SLOW_PATH void
+scalanative_GC_helix_yield_slow(void);
 
 static inline void HelixSynchronizer_SetActionBit(uint32_t bit) {
     atomic_fetch_or_explicit(&HelixSynchronizer_safepointAction, bit,
-                             memory_order_release);
+                             memory_order_seq_cst);
 }
 
 static inline void HelixSynchronizer_ClearActionBit(uint32_t bit) {
     atomic_fetch_and_explicit(&HelixSynchronizer_safepointAction, ~bit,
-                              memory_order_release);
+                              memory_order_seq_cst);
 }
 
 // Wave K4: Zero-allocation always-on seqlock STW pause ring (64 entries x

@@ -298,6 +298,12 @@ static const HelixTestEntry kHelixTests[] = {
     {"verify_policy",
      "test_numa_striping_large_heap_delta_bundle_and_root_bitmap",
      test_numa_striping_large_heap_delta_bundle_and_root_bitmap},
+    {"verify_policy",
+     "test_greentea_peek_simd_prune_and_full_stw_span_unification",
+     test_greentea_peek_simd_prune_and_full_stw_span_unification},
+    {"verify_policy",
+     "test_vt_old_prefix_skip_final_mark_fastpath_and_multirun_preempt",
+     test_vt_old_prefix_skip_final_mark_fastpath_and_multirun_preempt},
 };
 
 static bool g_bootNocacheEnabled = false;

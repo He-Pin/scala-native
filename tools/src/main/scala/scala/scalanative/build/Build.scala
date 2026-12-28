@@ -352,6 +352,7 @@ object Build {
     nir.Versions.current,
     config.compilerConfig,
     GarbageCollectorConfig.Settings.resolve(config.compilerConfig).values,
+    config.useTrapBasedGCYieldPoints,
     Discover.compactUnwindOptOut,
     scalanative.codegen.ClassReference.switches,
     scalanative.codegen.CompressedReferences.switches

@@ -1161,6 +1161,101 @@ bool HelixPolicy_ShouldPreferOldOnStall(
     return false;
 }
 
+uint32_t
+HelixPolicy_ComputeOldDominatedMultiRunYoungMin(uint32_t committed,
+                                                uint32_t minRegionsNeeded) {
+    if (committed == 0U) {
+        return HELIX_YOUNG_STORM_MIN_REGIONS;
+    }
+    uint32_t target = 16U;
+    if (minRegionsNeeded >= 2U) {
+        target = (minRegionsNeeded > 8U) ? 32U : (minRegionsNeeded * 4U);
+    }
+    uint32_t cap = committed >> 2U;
+    if (target > cap) {
+        target = cap;
+    }
+    if (target < HELIX_YOUNG_STORM_MIN_REGIONS) {
+        target = HELIX_YOUNG_STORM_MIN_REGIONS;
+    }
+    return target;
+}
+
+bool HelixPolicy_ShouldPreferOldForMultiRunStall(
+    const HelixStallOldPreferenceInput *in) {
+    if (in == NULL || in->triedFreshOldThisStall != 0U || in->committed == 0U ||
+        in->oldR == 0U || in->repeatedZeroReclaimOld != 0U ||
+        in->minRegionsNeeded < 2U) {
+        return false;
+    }
+    if ((uint64_t)in->oldR * 2ULL < (uint64_t)in->committed) {
+        return false;
+    }
+    uint32_t reserveR = in->baseReserveR;
+    if (reserveR == 0U) {
+        reserveR = HelixPolicy_MinFreeReserveForCommitted(in->committed,
+                                                          in->maxRegions);
+    }
+    if (in->freeR <= reserveR) {
+        return false;
+    }
+    uint32_t minY = HelixPolicy_ComputeOldDominatedMultiRunYoungMin(
+        in->committed, in->minRegionsNeeded);
+    return in->evacYoungR < minY;
+}
+
+bool HelixPolicy_ShouldPreemptOldForYoungOnStall(
+    const HelixOldPreemptYoungInput *in) {
+    if (in == NULL || in->evacY == 0U) {
+        return false;
+    }
+    bool oldDominates = (in->committed > 0U &&
+                         (uint64_t)in->oldR * 2ULL >= (uint64_t)in->committed);
+    if (oldDominates && in->minRegionsNeeded >= 2U &&
+        in->freeR > in->reserveR) {
+        uint32_t stormMin = HelixPolicy_ComputeOldDominatedMultiRunYoungMin(
+            in->committed, in->minRegionsNeeded);
+        return in->evacY >= stormMin;
+    }
+    if (in->fixedCapOldGroup != 0U) {
+        return (in->evacY >= HELIX_YOUNG_STORM_MIN_REGIONS) ||
+               (in->skipsNow == 0U &&
+                ((in->evacY >= 2U && in->minRegionsNeeded <= in->evacY) ||
+                 (in->minRegionsNeeded <= 1U && in->evacY >= 1U &&
+                  in->freeR <= in->reserveR)));
+    }
+    if (in->minRegionsNeeded <= 1U) {
+        return (in->evacY >= 2U) || (in->freeR <= in->reserveR);
+    }
+    return (in->evacY >= HELIX_YOUNG_STORM_MIN_REGIONS) ||
+           (in->evacY >= 2U && in->minRegionsNeeded <= in->evacY) ||
+           (in->freeR == 0U);
+}
+
+bool HelixPolicy_ShouldRunPreemptedYoungInOldPhase4(
+    const HelixOldPhase4YoungInput *in) {
+    if (in == NULL || in->evacY == 0U ||
+        (in->availFreeNow == 0U && in->growableNow == 0U)) {
+        return false;
+    }
+    bool oldDominates = (in->committed > 0U &&
+                         (uint64_t)in->oldR * 2ULL >= (uint64_t)in->committed);
+    if (oldDominates && in->freeNow > in->reserveR &&
+        in->mutatorStalledAtFloor == 0U) {
+        uint32_t stormMin =
+            HelixPolicy_ComputeOldDominatedMultiRunYoungMin(in->committed, 4U);
+        return in->evacY >= stormMin;
+    }
+    if (in->growableNow == 0U) {
+        return (in->evacY >= HELIX_YOUNG_STORM_MIN_REGIONS) ||
+               (in->skipsNow == 0U &&
+                ((in->evacY >= 2U && in->availFreeNow <= 2U) ||
+                 (in->mutatorStalledAtFloor != 0U && in->evacY >= 1U)));
+    }
+    return (in->evacY >= HELIX_YOUNG_STORM_MIN_REGIONS) ||
+           (in->skipsNow == 0U && in->availFreeNow <= in->reserveR);
+}
+
 HelixAllocEscalationAction
 HelixPolicy_ChooseAllocEscalation(const HelixAllocEscalationInput *in) {
     if (in == NULL) {
@@ -2066,6 +2161,183 @@ uint32_t HelixPolicy_ParseLinuxRangeList(const char *raw, uint32_t maxValExcl,
         s++;
     }
     return count;
+}
+
+static char helix_ascii_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static bool helix_span_eq_ci(const char *s, size_t len, const char *lit) {
+    size_t i = 0U;
+    while (i < len && lit[i] != '\0') {
+        if (helix_ascii_lower(s[i]) != lit[i]) {
+            return false;
+        }
+        i++;
+    }
+    return i == len && lit[i] == '\0';
+}
+
+static bool helix_parse_strict_cap_span(const char *s, const char *end,
+                                        uint32_t *outCap) {
+    if (s >= end) {
+        return false;
+    }
+    const char *p = s;
+    uint32_t val = 0U;
+    if (!helix_parse_u32_tok(&p, &val) || p != end) {
+        return false;
+    }
+    *outCap = val;
+    return true;
+}
+
+HelixNumaResolvedConfig HelixPolicy_ResolveNumaConfig(const char *envVal,
+                                                      int compileDefault) {
+    uint8_t baseMode = (compileDefault >= (int)HELIX_NUMA_CONFIG_AUTO &&
+                        compileDefault <= (int)HELIX_NUMA_CONFIG_OFF)
+                           ? (uint8_t)compileDefault
+                           : (uint8_t)HELIX_NUMA_CONFIG_AUTO;
+    HelixNumaResolvedConfig out;
+    out.mode = baseMode;
+    out.maxNodesCap = 0U;
+    out.simNodes = 0U;
+    out.envValid = 1U;
+
+    if (envVal == NULL) {
+        return out;
+    }
+    const char *start = envVal;
+    while (helix_is_space(*start)) {
+        start++;
+    }
+    if (*start == '\0') {
+        return out;
+    }
+    const char *end = start;
+    while (*end != '\0') {
+        end++;
+    }
+    while (end > start && helix_is_space(*(end - 1))) {
+        end--;
+    }
+    size_t len = (size_t)(end - start);
+
+    if (helix_span_eq_ci(start, len, "auto")) {
+        out.mode = (uint8_t)HELIX_NUMA_CONFIG_AUTO;
+        return out;
+    }
+    if (helix_span_eq_ci(start, len, "preferred") ||
+        helix_span_eq_ci(start, len, "local") ||
+        helix_span_eq_ci(start, len, "1") ||
+        helix_span_eq_ci(start, len, "true")) {
+        out.mode = (uint8_t)HELIX_NUMA_CONFIG_PREFERRED;
+        return out;
+    }
+    if (helix_span_eq_ci(start, len, "interleave")) {
+        out.mode = (uint8_t)HELIX_NUMA_CONFIG_INTERLEAVE;
+        return out;
+    }
+    if (helix_span_eq_ci(start, len, "off") ||
+        helix_span_eq_ci(start, len, "0") ||
+        helix_span_eq_ci(start, len, "false") ||
+        helix_span_eq_ci(start, len, "none")) {
+        out.mode = (uint8_t)HELIX_NUMA_CONFIG_OFF;
+        return out;
+    }
+
+    const char *colon = NULL;
+    for (const char *p = start; p < end; p++) {
+        if (*p == ':') {
+            colon = p;
+            break;
+        }
+    }
+    if (colon != NULL) {
+        size_t headLen = (size_t)(colon - start);
+        uint32_t argN = 0U;
+        if (helix_parse_strict_cap_span(colon + 1, end, &argN)) {
+            if (helix_span_eq_ci(start, headLen, "sim")) {
+                if (argN <= 1U) {
+                    out.mode = (uint8_t)HELIX_NUMA_CONFIG_OFF;
+                    out.simNodes = 0U;
+                } else {
+                    if (out.mode == (uint8_t)HELIX_NUMA_CONFIG_OFF) {
+                        out.mode = (uint8_t)HELIX_NUMA_CONFIG_AUTO;
+                    }
+                    out.simNodes = (uint8_t)(argN > HELIX_NUMA_MAX_NODES
+                                                 ? HELIX_NUMA_MAX_NODES
+                                                 : argN);
+                }
+                return out;
+            }
+            bool knownHead = false;
+            uint8_t chosenMode = out.mode;
+            if (helix_span_eq_ci(start, headLen, "nodes")) {
+                knownHead = true;
+                if (chosenMode == (uint8_t)HELIX_NUMA_CONFIG_OFF) {
+                    chosenMode = (uint8_t)HELIX_NUMA_CONFIG_AUTO;
+                }
+            } else if (helix_span_eq_ci(start, headLen, "auto")) {
+                knownHead = true;
+                chosenMode = (uint8_t)HELIX_NUMA_CONFIG_AUTO;
+            } else if (helix_span_eq_ci(start, headLen, "preferred") ||
+                       helix_span_eq_ci(start, headLen, "local")) {
+                knownHead = true;
+                chosenMode = (uint8_t)HELIX_NUMA_CONFIG_PREFERRED;
+            } else if (helix_span_eq_ci(start, headLen, "interleave")) {
+                knownHead = true;
+                chosenMode = (uint8_t)HELIX_NUMA_CONFIG_INTERLEAVE;
+            }
+            if (knownHead) {
+                if (argN == 1U) {
+                    out.mode = (uint8_t)HELIX_NUMA_CONFIG_OFF;
+                    out.maxNodesCap = 1U;
+                } else if (argN == 0U) {
+                    out.mode = chosenMode;
+                    out.maxNodesCap = 0U;
+                } else {
+                    out.mode = chosenMode;
+                    out.maxNodesCap = (uint8_t)(argN > HELIX_NUMA_MAX_NODES
+                                                    ? HELIX_NUMA_MAX_NODES
+                                                    : argN);
+                }
+                return out;
+            }
+        }
+    }
+
+    out.envValid = 0U;
+    return out;
+}
+
+bool HelixPolicy_ShouldIncludeNumaNode(uint8_t resolvedMode,
+                                       bool anySysfsCpulist,
+                                       uint32_t nodeTotalCpus,
+                                       uint32_t usableAffinityCpus,
+                                       bool hasAffinity) {
+    if (resolvedMode == (uint8_t)HELIX_NUMA_CONFIG_OFF) {
+        return false;
+    }
+    if (!anySysfsCpulist) {
+        return true;
+    }
+    if (resolvedMode == (uint8_t)HELIX_NUMA_CONFIG_INTERLEAVE) {
+        // Explicit bandwidth-first interleave spreads pages across all allowed
+        // memory controllers (including CPU-less CXL memory-expander nodes and
+        // sibling sockets when container cpuset restricts execution to 1 node).
+        return true;
+    }
+    // Latency-first socket-local modes (`auto` / `preferred`): exclude CPU-less
+    // memory-only nodes (e.g. CXL tiers) and sockets with zero allowed CPUs in
+    // the process affinity mask so TLAB stripes never bind to remote/CXL DRAM.
+    if (nodeTotalCpus == 0U) {
+        return false;
+    }
+    if (hasAffinity && usableAffinityCpus == 0U) {
+        return false;
+    }
+    return true;
 }
 
 #ifndef HELIX_POLICY_NO_GROUPING

@@ -121,7 +121,8 @@ private[llvm] final class HelixLLVMCodeGen(
       mn == "scalanative_GC_helix_satb_wide_fast" ||
       mn == "scalanative_GC_helix_card_fast" ||
       mn == "scalanative_GC_helix_pin" ||
-      mn == "scalanative_GC_helix_register_raw_ptr_owner"
+      mn == "scalanative_GC_helix_register_raw_ptr_owner" ||
+      mn == "scalanative_GC_helix_yield_slow"
 
   private def isLvbSlowPathSymbol(mn: String): Boolean =
     mn == "scalanative_GC_helix_load_barrier" ||
@@ -161,13 +162,27 @@ private[llvm] final class HelixLLVMCodeGen(
     )
 
   def isWillReturnSymbol(mn: String): Boolean =
-    isNoUnwindSymbol(mn) && mn != "scalanative_GC_helix_register_raw_ptr_owner"
+    isNoUnwindSymbol(mn) &&
+      mn != "scalanative_GC_helix_register_raw_ptr_owner" &&
+      mn != "scalanative_GC_helix_yield_slow"
 
   def callingConvForSymbol(mn: String): ir.CallingConv =
     if ((isVoidSlowPathSymbol(mn) && voidBarrierPreservesMost) ||
         (isLvbSlowPathSymbol(mn) && lvbBarrierPreservesMost))
       ir.CallingConv.PreserveMost
     else ir.CallingConv.C
+
+  // Inline branch-poll safepoint symbols are always defined by the Helix
+  // runtime linked into the same image (nativelib C is compiled with
+  // `-fvisibility=hidden` and the C declarations carry `HELIX_INTERNAL`).
+  // Declaring them `hidden` (implicitly `dso_local`) lets every poll site load
+  // the action word PC-relative in one instruction (`movl sym(%rip)` on
+  // x86_64, `adrp`+`ldr` on AArch64, GOTOFF on i386) instead of first loading
+  // its address from the GOT, and calls the cold slow path without a PLT stub
+  // in shared-library builds. COFF ignores the visibility (already direct).
+  def isImageLocalRuntimeSymbol(mn: String): Boolean =
+    mn == "scalanative_GC_helix_safepoint_action" ||
+      mn == "scalanative_GC_helix_yield_slow"
 
   def gcPollAsmConstraints: String =
     if (useBarriers) "r,~{x16},~{memory}" else "r,~{x16}"
@@ -280,23 +295,28 @@ private[llvm] final class HelixLLVMCodeGen(
     unlikelyCondIds.clear()
   }
 
+  def attachUnlikelyBranchWeights(fb: ir.FunctionBuilder): Unit = {
+    if (!useBarriers) return
+    if (unlikelyBranchWeightsNode.isNone) {
+      unlikelyBranchWeightsNode = moduleBuilder.metadata.tuple(
+        moduleBuilder.metadata.str("branch_weights"),
+        moduleBuilder.metadata.value(
+          ir.Value.const(constants.int(types.i32, 1L))
+        ),
+        moduleBuilder.metadata.value(
+          ir.Value.const(constants.int(types.i32, 2000L))
+        )
+      )
+    }
+    fb.attach(ir.MetadataKind.Prof, unlikelyBranchWeightsNode)
+  }
+
   def attachBranchWeights(fb: ir.FunctionBuilder, cond: nir.Val): Unit = {
     if (!useBarriers) return
     cond match {
       case nir.Val.Local(id, _)
           if unlikelyCondIds.get(id.id) != ir.LongIntMap.Absent =>
-        if (unlikelyBranchWeightsNode.isNone) {
-          unlikelyBranchWeightsNode = moduleBuilder.metadata.tuple(
-            moduleBuilder.metadata.str("branch_weights"),
-            moduleBuilder.metadata.value(
-              ir.Value.const(constants.int(types.i32, 1L))
-            ),
-            moduleBuilder.metadata.value(
-              ir.Value.const(constants.int(types.i32, 2000L))
-            )
-          )
-        }
-        fb.attach(ir.MetadataKind.Prof, unlikelyBranchWeightsNode)
+        attachUnlikelyBranchWeights(fb)
       case _ => ()
     }
   }
@@ -311,6 +331,49 @@ private[llvm] final class HelixLLVMCodeGen(
         fb.attach(ir.MetadataKind.InvariantLoad, invariantLoadNode)
       case _ => ()
     }
+  }
+
+  private lazy val yieldSlowFnTy: ir.TypeId =
+    types.function(types.void, ir.TypeIds.empty, varargs = false)
+  private lazy val yieldSlowCallConv: ir.CallingConv =
+    callingConvForSymbol("scalanative_GC_helix_yield_slow")
+  private lazy val i32ZeroConst: ir.Value =
+    ir.Value.const(constants.int(types.i32, 0L))
+
+  def emitInlineBranchYieldPoint(
+      fb: ir.FunctionBuilder,
+      safepointActionGlobal: ir.Value,
+      yieldSlowGlobal: ir.Value,
+      actLocal: ir.LocalId,
+      hitLocal: ir.LocalId,
+      slowBlock: ir.BlockId,
+      contBlock: ir.BlockId
+  ): Unit = {
+    // Atomic monotonic + volatile: TSan-clean relaxed read AND optimizer-proof
+    // (forbids LICM/GVN/LoopUnswitch from hoisting the poll out of pure loops).
+    // The cold CFG edge through `scalanative_GC_helix_yield_slow` also models
+    // STW memory clobbers for non-invariant state (`evacActive`, `cardTable`,
+    // `cardTableBias`) while keeping `!invariant.load` fields cached.
+    val act = fb.load(
+      types.i32,
+      safepointActionGlobal,
+      actLocal,
+      align = ir.Alignment(4),
+      volatile = true,
+      ordering = ir.AtomicOrdering.Monotonic
+    )
+    val hit = fb.icmp(ir.IntPredicate.Ne, act, i32ZeroConst, hitLocal)
+    fb.condBr(hit, slowBlock, contBlock)
+    attachUnlikelyBranchWeights(fb)
+    fb.startBlock(slowBlock)
+    fb.call(
+      yieldSlowFnTy,
+      yieldSlowGlobal,
+      ir.Values.empty,
+      callingConv = yieldSlowCallConv
+    )
+    fb.br(contBlock)
+    fb.startBlock(contBlock)
   }
 
   def emitYieldPointCompilerFence(fb: ir.FunctionBuilder): Unit = {

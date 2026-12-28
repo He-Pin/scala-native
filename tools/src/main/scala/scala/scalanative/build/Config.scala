@@ -251,7 +251,7 @@ sealed trait Config {
    */
   private[scalanative] lazy val useTrapBasedGCYieldPoints =
     compilerConfig.gc match {
-      case GC.Immix | GC.Commix | GC.Helix | GC.Experimental =>
+      case GC.Immix | GC.Commix | GC.Experimental =>
         compilerConfig.multithreadingSupport && {
           /* GarbageCollectorConfig.trapBasedYieldPoints, else the
            * SCALANATIVE_GC_TRAP_BASED_YIELDPOINTS environment variable.
@@ -261,6 +261,20 @@ sealed trait Config {
             .values
             .trapBasedYieldPoints
             .getOrElse(compilerConfig.mode.isInstanceOf[Mode.Release])
+        }
+      case GC.Helix =>
+        compilerConfig.multithreadingSupport && {
+          // Helix defaults to inline branch-poll safepoints against
+          // `scalanative_GC_helix_safepoint_action` + PreserveMost cold slow
+          // path, eliminating mprotect/VirtualProtect TLB shootdowns and
+          // SIGSEGV/VEH traps across all OSes. Explicit
+          // `trapBasedYieldPoints = true` / `SCALANATIVE_GC_TRAP_BASED_YIELDPOINTS=1`
+          // remains supported as an opt-in override.
+          GarbageCollectorConfig.Settings
+            .resolve(compilerConfig)
+            .values
+            .trapBasedYieldPoints
+            .getOrElse(false)
         }
       case _ => false
     }

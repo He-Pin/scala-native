@@ -317,7 +317,7 @@ visitObjectPreciseSlotsRange(HelixHeap *heap, Object *obj, uintptr_t rangeStart,
                     lastIdx = (size_t)ah->length;
                 HelixAtomicRef_t *elems = (HelixAtomicRef_t *)elemsStart;
                 size_t i = firstIdx;
-#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+#if defined(SCALANATIVE_HELIX_COMPRESSED_REFS) && !defined(HELIX_SIMD_TSAN)
                 for (; i + 16U <= lastIdx; i += 16U) {
                     uint32_t encs[16];
                     for (size_t k = 0U; k < 16U; k++) {
@@ -758,6 +758,7 @@ typedef struct HelixStwRootScanState {
     const uint64_t *youngBits;
     HelixSpecialEntry *specialEntries;
     size_t specialCount;
+    size_t specialOldPrefix;
     size_t rangeChunkCount;
     HelixStwRangeChunk rangeChunks[HELIX_STW_MAX_RANGE_CHUNKS];
 
@@ -947,9 +948,9 @@ HELIX_INTERNAL void HelixRoots_PrimeStackGuardCache(void);
 // Parallel STW root stealing & special-object/VT-stack scanning
 // (HelixStwRoots.c).
 HELIX_INTERNAL void helix_scanSpecialEntrySTW(
-    HelixHeap *heap, HelixSpecialEntry *entry, uint32_t committed,
-    bool pinRegions, bool isOldMarkMode, HelixRootFilter filter,
-    int32_t filterGroupId, uint8_t pinnedTenureAge,
+    HelixHeap *heap, HelixSpecialEntry *entry, bool inOldPrefix,
+    uint32_t committed, bool pinRegions, bool isOldMarkMode,
+    HelixRootFilter filter, int32_t filterGroupId, uint8_t pinnedTenureAge,
     HelixRootObjectCallback onObj, void *userCtx,
     HelixLocalStack *rawYoungStack, uint64_t *outYoungSkipped,
     uint64_t *outScannedBytes, uint64_t *outDynamicTracers);

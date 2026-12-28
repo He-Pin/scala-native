@@ -401,7 +401,8 @@ run_case_gate() {
   fi
 }
 
-SIMD_UNWIND="HelixSimd_SnapDirtyMask64.0:66,HelixSimd_DeltaDirtyMask64.0:66,HelixSimd_SpanPopcount16.0:18,HelixSimd_InHeapMask16Compressed.0:18,HelixSimd_FilterHeapRefs16Compressed.0:18,HelixSwar_InHeapMask8.0:10,HelixSimd_XorDiffOr64.0:13,refPopcount8.0:10,refPopcount64.0:66,main.0:18,main.1:18,main.2:18,main.3:18,main.4:13,main.5:13"
+SIMD_UNWIND="HelixSimd_SnapDirtyMask64.0:66,HelixSimd_DeltaDirtyMask64.0:66,HelixSimd_SpanPopcount16.0:18,HelixSimd_InHeapMask16Compressed.0:18,HelixSimd_FilterHeapRefs16Compressed.0:18,HelixSimd_FilterHeapRefs8.0:10,HelixSimd_DeadAllocMask8.0:10,HelixSimd_IntersectBitmap8STW.0:10,HelixSwar_InHeapMask8.0:10,HelixSimd_XorDiffOr64.0:13,refPopcount8.0:10,refPopcount64.0:66,main.0:18,main.1:18,main.2:18,main.3:18,main.4:13,main.5:13,main.6:10,main.7:10,main.8:10"
+POLICY_CORE_UNWIND="HelixPolicy_ResolveNumaConfig.0:18,HelixPolicy_ResolveNumaConfig.1:18,HelixPolicy_ResolveNumaConfig.2:18,HelixPolicy_ResolveNumaConfig.3:18,helix_span_eq_ci.0:18,helix_parse_u32_tok.0:12"
 SKETCH_UNWIND="refPopcount8.0:10"
 DECAY_CORE_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:5,HelixDecayWheel_NextExpirationDelayNs.0:4,HelixDecayWheel_NextExpirationDelayNs.1:4,refFindNextCyclic.0:65,refCyclicRangeMask.0:65"
 DECAY_M2_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:4,HelixDecayWheel_Advance.0:4,HelixDecayWheel_Advance.1:2,HelixDecayWheel_Advance.2:2"
@@ -419,14 +420,16 @@ register_case 42 0 "HelixLiveBytesCache --64 (64-slot collision & u32 wraparound
 register_case 44 0 "HelixLiveBytesCache --32 (8-slot collision & u32 wraparound)" "cbmc_assist_budget_harness.c" "" --drop-unused-functions -DHELIX_CBMC_LIVE_CACHE_MODEL=1 --32 --arch i386
 register_case 43 0 "HelixPolicy WeightedYoung --64 (split/reserve/abort-survival)" "cbmc_assist_budget_harness.c" "" --drop-unused-functions -DHELIX_CBMC_WEIGHTED_YOUNG_MODEL=1
 register_case 45 0 "HelixPolicy WeightedYoung --32 (32-bit split/reserve/abort-survival)" "cbmc_assist_budget_harness.c" "" --drop-unused-functions -DHELIX_CBMC_WEIGHTED_YOUNG_MODEL=1 --32 --arch i386
-register_case 34 1 "HelixPolicy Core (RegionShift/Gaps/Hysteresis/YoungTrigger/Tenuring)" "cbmc_policy_harness.c" "" --drop-unused-functions
-register_case 36 1 "HelixPolicy Core --32 (32-bit micro-region/Gaps/Hysteresis/Tenuring)" "cbmc_policy_harness.c" "" --drop-unused-functions --32 --arch i386
+register_case 34 1 "HelixPolicy Core (RegionShift/Gaps/Hysteresis/YoungTrigger/Tenuring)" "cbmc_policy_harness.c" "$POLICY_CORE_UNWIND" --drop-unused-functions
+register_case 36 1 "HelixPolicy Core --32 (32-bit micro-region/Gaps/Hysteresis/Tenuring)" "cbmc_policy_harness.c" "$POLICY_CORE_UNWIND" --drop-unused-functions --32 --arch i386
 register_case 38 0 "HelixPolicy WindowClimber --64 (rollback/PROBE/corrupt/monotonicity)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CLIMBER_MODEL=1
 register_case 40 0 "HelixPolicy WindowClimber --32 (rollback/PROBE/corrupt/monotonicity)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CLIMBER_MODEL=1 --32 --arch i386
 register_case 41 0 "HelixPolicy PinnedTenure & StwRootWork --64 (zero-lag parity/overflow)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_STW_ROOT_PIN_MODEL=1
 register_case 42 0 "HelixPolicy PinnedTenure & StwRootWork --32 (32-bit zero-lag parity/overflow)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_STW_ROOT_PIN_MODEL=1 --32 --arch i386
 register_case 43 0 "HelixPolicy PoolFilter & TtspBackoff --64 (zero-FN filter/final-mark/timeout)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_STW_TTSP_FILTER_MODEL=1
 register_case 44 0 "HelixPolicy PoolFilter & TtspBackoff --32 (32-bit zero-FN filter/final-mark/timeout)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_STW_TTSP_FILTER_MODEL=1 --32 --arch i386
+register_case 44 0 "HelixPolicy MultiRunPreempt --64 (Old-dominated multi-run anti-thrash)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_MULTIRUN_PREEMPT_MODEL=1
+register_case 45 0 "HelixPolicy MultiRunPreempt --32 (32-bit Old-dominated multi-run anti-thrash)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_MULTIRUN_PREEMPT_MODEL=1 --32 --arch i386
 register_case 55 0 "HelixBackingStore & Micro-Regions --64 (No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" "" --drop-unused-functions
 register_case 55 0 "HelixBackingStore & Micro-Regions --32 (32-bit No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" "" --drop-unused-functions --32 --arch i386
 register_case 60 0 "HelixMemoryControl (Cgroup/SoftMax/Grow/OldHeadroom/MaxYoung)" "cbmc_memory_control_harness.c" "" --drop-unused-functions

@@ -12,6 +12,8 @@
 //   INITIAL_HEAP_SIZE         GC_INITIAL_HEAP_SIZE          bytes, optional
 //   MAX_HEAP_SIZE             GC_MAXIMUM_HEAP_SIZE          bytes, optional
 //   REGION_SIZE               GC_HELIX_REGION_SIZE           bytes, optional
+//   POWER_MODE                GC_HELIX_POWER_MODE           0..2, optional
+//   NUMA_MODE                 GC_HELIX_NUMA                 0..3, optional
 //   THREAD_HEAP_BLOCK_SIZE    GC_THREAD_HEAP_BLOCK_SIZE     bytes
 //   THREADS                   GC_NPROCS                     int, optional
 //   TIME_RATIO                GC_TIME_RATIO                 double

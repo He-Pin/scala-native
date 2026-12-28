@@ -48,15 +48,18 @@
 #ifdef __CPROVER__
 extern uint32_t nondet_uint32(void);
 #if !defined(HELIX_CBMC_STW_ROOT_PIN_MODEL) &&                                 \
-    !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL)
+    !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL) &&                              \
+    !defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL)
 extern int32_t nondet_int32(void);
 #endif
-#if !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL)
+#if !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL) &&                              \
+    !defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL)
 extern uint8_t nondet_uint8(void);
 #endif
 extern bool nondet_bool(void);
 #if !defined(HELIX_CBMC_CLIMBER_MODEL) &&                                      \
-    !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL)
+    !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL) &&                              \
+    !defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL)
 #ifndef HELIX_CBMC_STW_ROOT_PIN_MODEL
 extern uint64_t nondet_uint64(void);
 #endif
@@ -65,15 +68,18 @@ extern size_t nondet_size(void);
 #else
 static uint32_t nondet_uint32(void) { return 256U; }
 #if !defined(HELIX_CBMC_STW_ROOT_PIN_MODEL) &&                                 \
-    !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL)
+    !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL) &&                              \
+    !defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL)
 static int32_t nondet_int32(void) { return 0; }
 #endif
-#if !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL)
+#if !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL) &&                              \
+    !defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL)
 static uint8_t nondet_uint8(void) { return 2U; }
 #endif
 static bool nondet_bool(void) { return false; }
 #if !defined(HELIX_CBMC_CLIMBER_MODEL) &&                                      \
-    !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL)
+    !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL) &&                              \
+    !defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL)
 #ifndef HELIX_CBMC_STW_ROOT_PIN_MODEL
 static uint64_t nondet_uint64(void) { return 4ULL; }
 #endif
@@ -82,7 +88,128 @@ static size_t nondet_size(void) { return (size_t)64U << 20; }
 #endif
 
 int main(void) {
-#if defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL)
+#if defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL)
+    // 9. Old-dominated multi-region stall/preemption anti-thrash policies
+    //    (`ComputeOldDominatedMultiRunYoungMin`,
+    //    `ShouldPreferOldForMultiRunStall`, `ShouldPreemptOldForYoungOnStall`,
+    //    `ShouldRunPreemptedYoungInOldPhase4`): zero overflow, strict [4, 32]
+    //    bounds, monotonicity, multi-run Old protection above reserve, and
+    //    1-region / reserve-floor safety parity.
+    uint32_t symComm = nondet_uint32();
+    uint32_t symMax = nondet_uint32();
+    uint32_t symOld = nondet_uint32();
+    uint32_t symEvacY = nondet_uint32();
+    uint32_t symFree = nondet_uint32();
+    uint32_t symBaseRes = nondet_uint32();
+    uint32_t symMinReg = nondet_uint32();
+    uint32_t symMinR2 = nondet_uint32();
+    uint32_t symSkips = nondet_uint32();
+    uint32_t symAvailP4 = nondet_uint32();
+    uint32_t symGrowP4 = nondet_uint32();
+    bool symTriedFresh = nondet_bool();
+    bool symRepZero = nondet_bool();
+    bool symFixedP = nondet_bool();
+    bool symFloorStallP4 = nondet_bool();
+
+    uint32_t stormMin1 =
+        HelixPolicy_ComputeOldDominatedMultiRunYoungMin(symComm, symMinReg);
+    uint32_t stormMin2 =
+        HelixPolicy_ComputeOldDominatedMultiRunYoungMin(symComm, symMinR2);
+    assert(stormMin1 >= HELIX_YOUNG_STORM_MIN_REGIONS && stormMin1 <= 32U);
+    assert(stormMin2 >= HELIX_YOUNG_STORM_MIN_REGIONS && stormMin2 <= 32U);
+    if (symMinReg >= 2U && symMinR2 >= symMinReg) {
+        assert(stormMin1 <= stormMin2);
+    }
+    if (symComm >= 64U && symMinReg == 4U) {
+        assert(stormMin1 == 16U);
+    }
+
+    assert(!HelixPolicy_ShouldPreferOldForMultiRunStall(NULL));
+    HelixStallOldPreferenceInput prefIn = {
+        .committed = symComm,
+        .maxRegions = symMax,
+        .oldR = symOld,
+        .evacYoungR = symEvacY,
+        .freeR = symFree,
+        .baseReserveR = symBaseRes,
+        .activeStripes = 4U,
+        .minRegionsNeeded = symMinReg,
+        .forceOld = 0U,
+        .triedFreshOldThisStall = symTriedFresh ? 1U : 0U,
+        .repeatedZeroReclaimOld = symRepZero ? 1U : 0U,
+        .pad = 0U,
+    };
+    bool prefMulti = HelixPolicy_ShouldPreferOldForMultiRunStall(&prefIn);
+    if (symTriedFresh || symComm == 0U || symOld == 0U || symRepZero ||
+        symMinReg < 2U || (uint64_t)symOld * 2ULL < (uint64_t)symComm) {
+        assert(!prefMulti);
+    } else {
+        uint32_t effResM =
+            symBaseRes != 0U
+                ? symBaseRes
+                : HelixPolicy_MinFreeReserveForCommitted(symComm, symMax);
+        assert(prefMulti == (symFree > effResM && symEvacY < stormMin1));
+    }
+
+    assert(!HelixPolicy_ShouldPreemptOldForYoungOnStall(NULL));
+    HelixOldPreemptYoungInput pyIn = {
+        .committed = symComm,
+        .oldR = symOld,
+        .evacY = symEvacY,
+        .freeR = symFree,
+        .reserveR = symBaseRes,
+        .minRegionsNeeded = symMinReg,
+        .skipsNow = symSkips,
+        .fixedCapOldGroup = symFixedP ? 1U : 0U,
+        .pad = {0U, 0U, 0U},
+    };
+    bool canPreemptY = HelixPolicy_ShouldPreemptOldForYoungOnStall(&pyIn);
+    if (symEvacY == 0U) {
+        assert(!canPreemptY);
+    } else if (symComm > 0U && (uint64_t)symOld * 2ULL >= (uint64_t)symComm &&
+               symMinReg >= 2U && symFree > symBaseRes) {
+        assert(canPreemptY == (symEvacY >= stormMin1));
+    } else if (!symFixedP && symMinReg <= 1U &&
+               (symEvacY >= 2U || symFree <= symBaseRes)) {
+        assert(canPreemptY);
+    }
+
+    assert(!HelixPolicy_ShouldRunPreemptedYoungInOldPhase4(NULL));
+    HelixOldPhase4YoungInput p4In = {
+        .committed = symComm,
+        .oldR = symOld,
+        .evacY = symEvacY,
+        .freeNow = symFree,
+        .availFreeNow = symAvailP4,
+        .growableNow = symGrowP4,
+        .reserveR = symBaseRes,
+        .skipsNow = symSkips,
+        .mutatorStalledAtFloor = symFloorStallP4 ? 1U : 0U,
+        .pad = {0U, 0U, 0U},
+    };
+    bool runP4Y = HelixPolicy_ShouldRunPreemptedYoungInOldPhase4(&p4In);
+    if (symEvacY == 0U || (symAvailP4 == 0U && symGrowP4 == 0U)) {
+        assert(!runP4Y);
+    } else if (symComm > 0U && (uint64_t)symOld * 2ULL >= (uint64_t)symComm &&
+               symFree > symBaseRes && !symFloorStallP4) {
+        uint32_t sMin4 =
+            HelixPolicy_ComputeOldDominatedMultiRunYoungMin(symComm, 4U);
+        assert(runP4Y == (symEvacY >= sMin4));
+    } else if (symGrowP4 == 0U && symSkips == 0U && symFloorStallP4 &&
+               symEvacY >= 1U) {
+        assert(runP4Y);
+    }
+
+#ifdef HELIX_CBMC_BROKEN_MODEL
+    // Negative self-test: falsely claim a 256M Old-dominated 4x multi-run stall
+    // with evacY == 4 still preempts Old GC; CBMC must synthesize a
+    // counterexample cleanly.
+    if (symComm == 1024U && symOld == 951U && symEvacY == 4U &&
+        symFree == 66U && symBaseRes == 24U && symMinReg == 4U) {
+        assert(canPreemptY);
+    }
+#endif
+#elif defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL)
     // 8. Active-pool 64-bit region-ID filter (`RegionIdFilterBit`),
     //    Roofline-calibrated Final-Mark STW region worker sizing
     //    (`ComputeFinalMarkRegionUnits`), and bounded TTSP event-wait backoff
@@ -935,6 +1062,47 @@ int main(void) {
             assert(minSt >= 2U && minSt <= effMax);
             assert((minSt & (minSt - 1U)) == 0U);
         }
+
+        // Build-time + runtime NUMA config precedence & CXL/cpuset filtering.
+        int symCompileDef = nondet_int32();
+        HelixNumaResolvedConfig nullCfg =
+            HelixPolicy_ResolveNumaConfig(NULL, symCompileDef);
+        assert(nullCfg.mode <= (uint8_t)HELIX_NUMA_CONFIG_OFF);
+        assert(nullCfg.maxNodesCap == 0U && nullCfg.simNodes == 0U &&
+               nullCfg.envValid == 1U);
+        if (symCompileDef >= (int)HELIX_NUMA_CONFIG_AUTO &&
+            symCompileDef <= (int)HELIX_NUMA_CONFIG_OFF) {
+            assert(nullCfg.mode == (uint8_t)symCompileDef);
+        } else {
+            assert(nullCfg.mode == (uint8_t)HELIX_NUMA_CONFIG_AUTO);
+        }
+        HelixNumaResolvedConfig interCfg =
+            HelixPolicy_ResolveNumaConfig("interleave:4", symCompileDef);
+        assert(interCfg.mode == (uint8_t)HELIX_NUMA_CONFIG_INTERLEAVE &&
+               interCfg.maxNodesCap == 4U && interCfg.envValid == 1U);
+        HelixNumaResolvedConfig capOneCfg =
+            HelixPolicy_ResolveNumaConfig("nodes:1", symCompileDef);
+        assert(capOneCfg.mode == (uint8_t)HELIX_NUMA_CONFIG_OFF &&
+               capOneCfg.maxNodesCap == 1U && capOneCfg.envValid == 1U);
+        HelixNumaResolvedConfig badCfg =
+            HelixPolicy_ResolveNumaConfig("invalid_mode", symCompileDef);
+        assert(badCfg.envValid == 0U && badCfg.mode == nullCfg.mode);
+
+        // CXL CPU-less memory node (`nodeTotalCpus == 0`) & container cpuset
+        // asymmetry (`hasAffinity && usableAffinityCpus == 0`): excluded under
+        // latency-first `AUTO` / `PREFERRED`, included under `INTERLEAVE`.
+        uint32_t symTotCpus = nondet_uint32();
+        uint32_t symUseCpus = nondet_uint32();
+        bool symHasAff = nondet_bool();
+        assert(!HelixPolicy_ShouldIncludeNumaNode(
+            (uint8_t)HELIX_NUMA_CONFIG_OFF, true, symTotCpus, symUseCpus,
+            symHasAff));
+        assert(HelixPolicy_ShouldIncludeNumaNode(
+            (uint8_t)HELIX_NUMA_CONFIG_INTERLEAVE, true, 0U, 0U, true));
+        assert(!HelixPolicy_ShouldIncludeNumaNode(
+            (uint8_t)HELIX_NUMA_CONFIG_AUTO, true, 0U, symUseCpus, symHasAff));
+        assert(!HelixPolicy_ShouldIncludeNumaNode(
+            (uint8_t)HELIX_NUMA_CONFIG_PREFERRED, true, symTotCpus, 0U, true));
     }
 
 #ifdef HELIX_CBMC_BROKEN_MODEL

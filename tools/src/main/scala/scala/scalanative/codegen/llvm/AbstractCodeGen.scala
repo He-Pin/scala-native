@@ -90,6 +90,12 @@ private[codegen] abstract class AbstractCodeGen(
   // Whether the function being generated polls the GC yield point trap
   private var usesGCYieldTrap = false
   private var gcYieldTrap: ir.LocalId = ir.LocalId.None
+  // Helix inline branch-poll safepoints (active when Helix + MT + traps off):
+  // polls `scalanative_GC_helix_safepoint_action` directly and branches coldly
+  // to `scalanative_GC_helix_yield_slow` with zero OS trap-page mprotect IPIs.
+  private val useHelixInlineBranchYieldPoints: Boolean =
+    platform.useHelixGCBarriers && !useGCYieldPointTraps &&
+      platform.isMultithreadingEnabled
 
   // By local id
   private val copies = mutable.LongMap.empty[nir.Val]
@@ -347,10 +353,18 @@ private[codegen] abstract class AbstractCodeGen(
         // Other compilation units use only the address. Hidden: do not load
         // it from the global offset table.
         declare(types.i8, ir.GlobalAttrs(visibility = ir.Visibility.Hidden))
+      case _ if helix.isImageLocalRuntimeSymbol(mn) =>
+        declare(llvmType(ty), imageLocalAttrs)
       case _ =>
         declare(llvmType(ty), ir.GlobalAttrs.default)
     }
   }
+
+  /** Defined by the runtime in the same image, see
+   *  `HelixLLVMCodeGen.isImageLocalRuntimeSymbol`.
+   */
+  private def imageLocalAttrs: ir.GlobalAttrs =
+    ir.GlobalAttrs(visibility = ir.Visibility.Hidden)
 
   private def functionDeclaration(
       mn: String,
@@ -364,7 +378,8 @@ private[codegen] abstract class AbstractCodeGen(
       functionAttrs(mn, attrs, sig.ret, isDecl = true),
       ir.Value.None,
       ir.MetadataRef.None,
-      ir.GlobalAttrs.default,
+      if (helix.isImageLocalRuntimeSymbol(mn)) imageLocalAttrs
+      else ir.GlobalAttrs.default,
       null
     )
 
@@ -1092,6 +1107,8 @@ private[codegen] abstract class AbstractCodeGen(
         ir.GlobalAttrs(
           visibility =
             if (!isDecl && isHidden(name)) ir.Visibility.Hidden
+            else if (isDecl && helix.isImageLocalRuntimeSymbol(mn))
+              ir.Visibility.Hidden
             else ir.Visibility.Default,
           dllStorage = dllStorage
         ),
@@ -1276,13 +1293,32 @@ private[codegen] abstract class AbstractCodeGen(
     }
   }
 
+  private def finalSplitCount(block: Block): Int =
+    if (!useHelixInlineBranchYieldPoints) block.splitCount
+    else {
+      var count = block.splitCount
+      val it = block.insts.iterator
+      while (it.hasNext) {
+        it.next() match {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Call(_, Lower.GCYield, _),
+                nir.Next.None
+              ) =>
+            count += 1
+          case _ => ()
+        }
+      }
+      count
+    }
+
   /** The block an edge comes from, as named in phis. */
   private def predecessor(edge: nir.ControlFlow.Edge): ir.BlockId =
     edge.next match {
       case nir.Next.Unwind(nir.Val.Local(exc, _), _) =>
         landingPadSuccOf(exc)
       case _: nir.Next.Label | nir.Next.Case(_, _: nir.Next.Label) =>
-        blockOf(edge.from.id, edge.from.splitCount)
+        blockOf(edge.from.id, finalSplitCount(edge.from))
       case _ => unreachable
     }
 
@@ -1685,6 +1721,21 @@ private[codegen] abstract class AbstractCodeGen(
           )
           helix.emitYieldPointCompilerFence(functionBuilder)
         }
+
+      case Lower.GCYield
+          if useHelixInlineBranchYieldPoints && unwind == nir.Next.None =>
+        val slowBlock = functionBuilder.newBlock()
+        currentBlockSplit += 1
+        val contBlock = blockOf(currentBlockName, currentBlockSplit)
+        helix.emitInlineBranchYieldPoint(
+          functionBuilder,
+          ir.Value.global(globalRef(HelixBarriers.GCHelixSafepointActionName)),
+          ir.Value.global(globalRef(HelixBarriers.GCHelixYieldSlowName)),
+          freshLocal(types.i32),
+          freshLocal(types.i1),
+          slowBlock,
+          contBlock
+        )
 
       case HelixBarriers.GCHelixPinRefReg |
           HelixBarriers.GCHelixPinRefRegNonNull =>
