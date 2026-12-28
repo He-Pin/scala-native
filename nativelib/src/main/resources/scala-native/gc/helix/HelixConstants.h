@@ -84,6 +84,24 @@
 #define HELIX_LVB_SLOW_PATH __attribute__((cold))
 #endif
 
+// The load barriers `scalanative_GC_helix_load_barrier` and `..._wide` change
+// only %rax and %r11 of the general purpose registers, in every build for
+// x86-64 but Windows. The generated code calls them as `preserve_mostcc`
+// functions there, see `loadBarrierKeepsRegisters` in `HelixLLVMCodeGen`.
+#if (UINTPTR_MAX == UINT64_MAX) && defined(__x86_64__) && !defined(_WIN32) &&  \
+    !defined(__CYGWIN__)
+#define HELIX_LVB_KEEPS_REGISTERS
+#endif
+
+// The definitions have to agree with these calls: an optimizer that sees both,
+// as in LTO, removes calls of another convention. A compiler without the
+// attribute may leave it out, it calls them like any other function.
+#if defined(HELIX_LVB_KEEPS_REGISTERS) && defined(__clang__)
+#define HELIX_LOAD_BARRIER __attribute__((preserve_most, cold))
+#else
+#define HELIX_LOAD_BARRIER HELIX_LVB_SLOW_PATH
+#endif
+
 // Explicit cold-path audit annotation consumed by Static Gate 7
 // (`scripts/check-helix-calls.py`) to mark verified non-fast-path slow/timeout
 // helpers reachable from barrier/state-switch/STW-coordinator roots.

@@ -93,8 +93,8 @@ class GCPollMemoryEffectsTest extends CodeGenSpec {
   }
 
   /** The read barrier and the late helpers of compressed references do not
-   *  touch the heap as far as the optimizer can tell, but stay on their side
-   *  of a safepoint.
+   *  touch the heap as far as the optimizer can tell, but stay on their side of
+   *  a safepoint.
    */
   @Test def helixBarrierAndLateHelpersTouchOnlyInaccessibleMemory(): Unit = {
     Assume.assumeTrue("clang not found", clang.isDefined)
@@ -153,6 +153,57 @@ class GCPollMemoryEffectsTest extends CodeGenSpec {
             a.contains("memory(inaccessiblemem: read)") ||
               (a.contains("inaccessiblememonly") && a.contains("readonly"))
           )
+    }
+  }
+
+  /** Only where the runtime keeps the registers, whatever Clang compiles it. */
+  @Test def helixLoadBarrierKeepsRegisters(): Unit = {
+    Assume.assumeTrue("clang not found", clang.isDefined)
+    val refSources = Map(
+      "Main.scala" ->
+        """|final class Node(var next: Node)
+           |object Main {
+           |  @noinline def skip(n: Node): Node = n.next.next
+           |  def main(args: Array[String]): Unit =
+           |    println(skip(new Node(new Node(null))))
+           |}""".stripMargin
+    )
+    for {
+      (triple, keeps) <- Seq(
+        "x86_64-unknown-linux-gnu" -> true,
+        "x86_64-apple-macosx11.0.0" -> true,
+        "x86_64-pc-windows-msvc" -> false
+      )
+      textual <- Seq(true, false)
+    } codegen(
+      entry = "Main",
+      sources = refSources,
+      setupConfig = _.withTargetTriple(triple)
+        .withGC(scala.scalanative.build.GC.helix)
+        .withMultithreading(true)
+        .withEmitTextualIR(textual)
+    ) {
+      case (_, _, outfiles) =>
+        val lines = outfiles.flatMap { file =>
+          val module =
+            if (textual)
+              if (file.toString.endsWith(".ll"))
+                new String(Files.readAllBytes(file), UTF_8)
+              else ""
+            else if (file.toString.endsWith(".bc")) disassemble(file)
+            else ""
+          module.linesIterator
+            .map(_.replace("\"", ""))
+            .filter(l =>
+              l.contains("@scalanative_GC_helix_load_barrier(") ||
+                l.contains("@scalanative_GC_helix_load_barrier_wide(")
+            )
+        }
+        val (declares, calls) = lines.partition(_.startsWith("declare"))
+        assertTrue(s"$triple: no read barrier", declares.nonEmpty)
+        assertTrue(s"$triple: no call of a read barrier", calls.nonEmpty)
+        for (l <- lines)
+          assertEquals(s"$triple: $l", keeps, l.contains("preserve_mostcc"))
     }
   }
 

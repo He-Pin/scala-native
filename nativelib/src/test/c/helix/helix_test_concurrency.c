@@ -516,11 +516,17 @@ NOINLINE void test_adaptive_young_pacing_and_lvb_mid_path(void) {
 
     // 1. Outlined scalanative_GC_helix_load_barrier fast returns on NULL,
     // off-heap, and non-CSet heap objects.
-    assert(scalanative_GC_helix_load_barrier(NULL, NULL) == NULL);
     static TestNode staticObj;
-    assert(scalanative_GC_helix_load_barrier(&staticObj, NULL) == &staticObj);
     TestNode *liveObj = allocNode(1900001ULL);
-    assert(scalanative_GC_helix_load_barrier(liveObj, NULL) == liveObj);
+#define TEST19_UNCHANGED(barrier, ref)                                         \
+    assert(helixTestCallLoadBarrier(barrier, (ref), NULL) == (void *)(ref))
+    TEST19_UNCHANGED(scalanative_GC_helix_load_barrier, NULL);
+    TEST19_UNCHANGED(scalanative_GC_helix_load_barrier, &staticObj);
+    TEST19_UNCHANGED(scalanative_GC_helix_load_barrier, liveObj);
+    TEST19_UNCHANGED(scalanative_GC_helix_load_barrier_wide, NULL);
+    TEST19_UNCHANGED(scalanative_GC_helix_load_barrier_wide, &staticObj);
+    TEST19_UNCHANGED(scalanative_GC_helix_load_barrier_wide, liveObj);
+#undef TEST19_UNCHANGED
 
     // 2. Adaptive PLAB growth starts small (4KB), grows 1.5x across refills up
     // to 32KB, and resets cleanly on HelixHeap_RetirePlab.

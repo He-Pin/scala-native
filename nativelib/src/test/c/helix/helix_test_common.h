@@ -209,6 +209,46 @@ static inline HelixHeap *helixTestAllocZeroedHeap(void) {
                                                sizeof(HelixHeap));
 }
 
+typedef __typeof__(&scalanative_GC_helix_load_barrier) HelixTestLoadBarrier;
+
+#ifdef HELIX_LVB_KEEPS_REGISTERS
+// Calls a load barrier like the generated code does: only %rax, %r11 and the
+// vector registers may change. The stack is aligned as the ABI wants it.
+static inline void *helixTestCallLoadBarrier(HelixTestLoadBarrier barrier,
+                                             void *ref, void *slot) {
+    void *result;
+    uint64_t rcx = 0x1111111111111111ULL, rdx = 0x2222222222222222ULL;
+    uint64_t rsi = (uint64_t)(uintptr_t)slot, rdi = (uint64_t)(uintptr_t)ref;
+    register uint64_t r8 __asm__("r8") = 0x8888888888888888ULL;
+    register uint64_t r9 __asm__("r9") = 0x9999999999999999ULL;
+    register uint64_t r10 __asm__("r10") = 0xAAAAAAAAAAAAAAAAULL;
+    __asm__ volatile("movq %%rsp, %%r12\n\t"
+                     "subq $128, %%rsp\n\t"
+                     "andq $-16, %%rsp\n\t"
+                     "callq *%%rax\n\t"
+                     "movq %%r12, %%rsp"
+                     : "=a"(result), "+c"(rcx), "+d"(rdx), "+S"(rsi), "+D"(rdi),
+                       "+r"(r8), "+r"(r9), "+r"(r10)
+                     : "0"(barrier)
+                     : "r11", "r12", "cc", "memory", "xmm0", "xmm1", "xmm2",
+                       "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9",
+                       "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+    uint64_t r8After = r8, r9After = r9, r10After = r10;
+    assert(rcx == 0x1111111111111111ULL && rdx == 0x2222222222222222ULL);
+    assert(rsi == (uint64_t)(uintptr_t)slot);
+    assert(rdi == (uint64_t)(uintptr_t)ref);
+    assert(r8After == 0x8888888888888888ULL);
+    assert(r9After == 0x9999999999999999ULL);
+    assert(r10After == 0xAAAAAAAAAAAAAAAAULL);
+    return result;
+}
+#else
+static inline void *helixTestCallLoadBarrier(HelixTestLoadBarrier barrier,
+                                             void *ref, void *slot) {
+    return barrier(ref, slot);
+}
+#endif
+
 // Raw (barrier-free) compressed/wide field slot helpers for STW/setup checks.
 static inline void *helixRawLoadField(const void *slot) {
     return (void *)HelixSlot_Load((void *)slot, false, memory_order_acquire);
