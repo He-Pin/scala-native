@@ -1622,7 +1622,7 @@ def write_jfr(
             p.extend(encode_string_utf8(rec.phase))
             event_blobs.extend(wrap_event_record(EVT_GC_PHASE_CONCURRENT, bytes(p)))
             counts["jdk.GCPhaseConcurrent"] += 1
-        else:
+        elif rec.event_type == "stw_pause":
             cur_gc_id = emit_gc_cycle(st, total_ns, rec.phase)
             coord_tid = cp.intern_thread("Helix GC Coordinator", os_tid=1)
             csv_by_phase.setdefault(rec.phase, []).append((st, total_ns, ttsp_clamped, cur_gc_id))

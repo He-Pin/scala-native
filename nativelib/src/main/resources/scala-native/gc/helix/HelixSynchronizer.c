@@ -532,6 +532,31 @@ uint64_t HelixSynchronizer_DiagSlowStallNs(void) {
     return helixDiagSlowStallNs;
 }
 
+void HelixSynchronizer_ReloadDiagEnv(void) {
+    long diagUs = Parse_Env_Or_Default_Long("GC_HELIX_DIAG_STW_US", 0L);
+    if (diagUs > 0L) {
+        uint64_t diagUsU = (uint64_t)diagUs;
+        helixDiagSlowStwNs = (diagUsU > (UINT64_MAX / 1000ULL))
+                                 ? UINT64_MAX
+                                 : (diagUsU * 1000ULL);
+    } else {
+        helixDiagSlowStwNs = 0ULL;
+    }
+    long stallUs = Parse_Env_Or_Default_Long("GC_HELIX_DIAG_STALL_US", diagUs);
+    if (stallUs > 0L) {
+        uint64_t stallUsU = (uint64_t)stallUs;
+        helixDiagSlowStallNs = (stallUsU > (UINT64_MAX / 1000ULL))
+                                   ? UINT64_MAX
+                                   : (stallUsU * 1000ULL);
+    } else {
+        helixDiagSlowStallNs = 0ULL;
+    }
+    if (helixHeap.initialized) {
+        helixHeap.diagYcAll =
+            (Parse_Env_Or_Default_Long("GC_HELIX_DIAG_YC_ALL", 0L) > 0L);
+    }
+}
+
 static const char *helixStwPhaseName(int phase, bool youngActive,
                                      bool oldActive) {
     if (phase == HELIX_PHASE_FULL_STW)
@@ -591,6 +616,41 @@ void HelixSynchronizer_RecordAllocStall(const char *causeLabel,
     helix_mutex_unlock(&helixStwStatsIoLock);
 }
 
+void HelixSynchronizer_RecordSatbFallback(uint64_t startNs, uint64_t unacked,
+                                          uint64_t unmgdPending,
+                                          uint64_t waitNs) {
+    if (LIKELY(!atomic_load_explicit(&helixStwStatsEnabled,
+                                     memory_order_acquire))) {
+        return;
+    }
+    helix_mutex_lock(&helixStwStatsIoLock);
+    if (helixStwStatsFile != NULL) {
+        fprintf(helixStwStatsFile,
+                "satb_fallback,old_mark_predrain,%llu,%llu,%llu,%llu\n",
+                (unsigned long long)startNs, (unsigned long long)unacked,
+                (unsigned long long)unmgdPending, (unsigned long long)waitNs);
+        fflush(helixStwStatsFile);
+    }
+    helix_mutex_unlock(&helixStwStatsIoLock);
+}
+
+static void helixStwStatsWriteSummaryLocked(FILE *f)
+    HELIX_REQUIRES(helixStwStatsIoLock) {
+    if (f == NULL || !helixHeap.initialized) {
+        return;
+    }
+    uint64_t ycCount =
+        atomic_load_explicit(&helixHeap.youngGcCount, memory_order_relaxed);
+    uint64_t promoBytes = atomic_load_explicit(&helixHeap.totalPromotedBytes,
+                                               memory_order_relaxed);
+    uint64_t satbFallbacks = atomic_load_explicit(
+        &helixHeap.satbRaggedFallbacks, memory_order_relaxed);
+    fprintf(f, "gc_summary,young_gc,%llu,%llu,%llu,%llu\n",
+            (unsigned long long)Time_current_nanos(),
+            (unsigned long long)ycCount, (unsigned long long)promoBytes,
+            (unsigned long long)satbFallbacks);
+}
+
 static void helixStwStatsWriteBatch(const HelixStwRecord *recs, size_t n) {
     if (n == 0)
         return;
@@ -604,6 +664,7 @@ static void helixStwStatsWriteBatch(const HelixStwRecord *recs, size_t n) {
                     (unsigned long long)recs[i].workNs,
                     (unsigned long long)recs[i].totalNs);
         }
+        helixStwStatsWriteSummaryLocked(helixStwStatsFile);
         fflush(helixStwStatsFile);
     }
     helix_mutex_unlock(&helixStwStatsIoLock);
@@ -663,6 +724,7 @@ NOINLINE void HelixSynchronizer_FlushStatsOnExit(void) {
 
     helix_mutex_lock(&helixStwStatsIoLock);
     if (helixStwStatsFile != NULL) {
+        helixStwStatsWriteSummaryLocked(helixStwStatsFile);
         fflush(helixStwStatsFile);
         fclose(helixStwStatsFile);
         helixStwStatsFile = NULL;
@@ -714,6 +776,7 @@ bool HelixSynchronizer_OpenStatsFile(const char *path) {
 
     helix_mutex_lock(&helixStwStatsIoLock);
     if (helixStwStatsFile != NULL) {
+        helixStwStatsWriteSummaryLocked(helixStwStatsFile);
         fflush(helixStwStatsFile);
         fclose(helixStwStatsFile);
     }

@@ -241,6 +241,8 @@ Set `GC_STATS_FILE=target/Debug/gc.csv` to record every STW pause and concurrent
 event_type,phase,start_ns,ttsp_ns,work_ns,time_ns
 stw_pause,young_stw,123456789000,18400,62100,80500
 concurrent_phase,old_crdt,123456900000,0,412000,412000
+satb_fallback,old_mark_predrain,123457000000,1,0,41000
+gc_summary,young_gc,123457100000,145,67371008,1
 ```
 
 ### 4.2 Slow-STW Micro-Breakdown (`GC_HELIX_DIAG_STW_US`)
@@ -248,7 +250,7 @@ concurrent_phase,old_crdt,123456900000,0,412000,412000
 Set `GC_HELIX_DIAG_STW_US=500` (threshold in microseconds; `0` disables) to emit a single structured `[HELIX_DIAG_STW]` stderr line whenever an STW pause exceeds the threshold:
 - **TTSP sub-phases**: `lock` (mutex wait), `mach` (Apple Mach exception-port reset), `arm` (yieldpoint trap arming), `heavy` (asymmetric membarrier/fence), `poll` (mutator safepoint poll loop), `firstAct` (`firstActive/mutatorCount`), `yields`, `maxStrag` (single worst straggler wait in ms).
 - **Work & Resume sub-phases**: `preRel` (actual GC STW work), `disarm`, `wake` (mutator wakeup), `post`, `woke` (woken sleeper count), `wBuckets` (distinct per-CPU/per-thread wakeup buckets woken — `woke >= 2` with `wBuckets == 1` flags same-core mutator stacking), `stwW` (STW parallel worker count), `join` (STW join wait), plus heap pressure (`concW`, `drains`, `steals`, `stalled`, `chase`, `free=free/committed`).
-- **Concurrent Young Hygiene (`[HELIX_DIAG_YC]`) & Alloc Stalls (`[HELIX_DIAG_STALL]`)**: Emitted outside STW whenever `GC_HELIX_DIAG_STW_US > 0` observes partial Young CSets (`partial=1`), card-scan storms (`fullScan`), permanent-pin Old bloat (`permPinOld`), To-Space reserve pinch, slow concurrent Young sweeps, or slow mutator allocation stalls (`GC_HELIX_DIAG_STALL_US`).
+- **Concurrent Young Hygiene (`[HELIX_DIAG_YC]`) & Alloc Stalls (`[HELIX_DIAG_STALL]`)**: Emitted outside STW whenever `GC_HELIX_DIAG_STW_US > 0` observes partial Young CSets (`partial=1`), card-scan storms (`fullScan`), permanent-pin Old bloat (`permPinOld`), To-Space reserve pinch, slow concurrent Young sweeps (`>= 8 ms`), or explicit opt-in `GC_HELIX_DIAG_YC_ALL=1` (all Young cycles; default `0` keeps fast cycles silent on stderr while cumulative `yc_count` and `total_promoted_bytes` are persisted in `GC_STATS_FILE` `gc_summary,young_gc` rows and `yc=`/`totalPromoKB=` fields), plus slow mutator allocation stalls (`GC_HELIX_DIAG_STALL_US`).
 
 For in-process telemetry without file I/O, Scala code can also read the lock-free seqlock pause ring directly via `scala.scalanative.runtime.GC.getPauseInfoCount()` and `GC.getPauseInfo(recentIndex, outFields, fieldCount)`.
 

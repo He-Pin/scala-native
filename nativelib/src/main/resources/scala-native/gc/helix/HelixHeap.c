@@ -2463,8 +2463,11 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->oldReclaimedEver, false);
     atomic_init(&heap->oldLiveBitmapValid, false);
     atomic_init(&heap->youngOldLiveValid, false);
+    heap->diagYcAll =
+        (Parse_Env_Or_Default_Long("GC_HELIX_DIAG_YC_ALL", 0L) > 0L);
     atomic_init(&heap->youngPromotedBytes, 0);
     atomic_init(&heap->youngEvacCopiedBytes, 0);
+    atomic_init(&heap->totalPromotedBytes, 0ULL);
     atomic_init(&heap->weakRefsCollectedPending, false);
     atomic_init(&heap->clearSoftReferences, false);
     atomic_init(&heap->weakRefWakeEpoch, 1ULL);
@@ -2609,6 +2612,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->satbRaggedPreDrainsSaved, 0ULL);
     atomic_init(&heap->satbRaggedMutatorFlushes, 0ULL);
     atomic_init(&heap->satbRaggedMonotonicConverged, 0ULL);
+    atomic_init(&heap->satbRaggedFallbacks, 0ULL);
     heap->activeReclaimIds = NULL;
     heap->activeReclaimCount = 0;
     heap->activeReclaimClearOld = false;
@@ -2958,6 +2962,10 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     atomic_store_explicit(&heap->satbRaggedMutatorFlushes, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->satbRaggedMonotonicConverged, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->satbRaggedFallbacks, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->totalPromotedBytes, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->periodicIdleClean, false,
                           memory_order_relaxed);
@@ -3774,6 +3782,10 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->satbRaggedMutatorFlushes, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->satbRaggedMonotonicConverged, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->satbRaggedFallbacks, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->totalPromotedBytes, 0ULL,
                           memory_order_relaxed);
     if (heap->reclaimNext != NULL) {
         for (uint32_t i = 0U; i < heap->maxRegions; i++) {

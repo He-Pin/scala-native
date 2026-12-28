@@ -51,6 +51,11 @@ Always run benchmarks on a **quiet host** (stop background `sbt` servers first v
 ./bench/helix/suites/sjsonnet.py --tiers 32M,64M,128M,512M,4G --reps 7
 ./bench/helix/suites/http4s_doubling.py --gc both --abba --require-quiet-host --tiers 16M,32M,64M,128M,1G,4G,8G,12G
 ./bench/helix/suites/http4s_doubling.py --gc helix --require-quiet-host --load-tool auto --concurrencies 32,64,128,256 --tiers 1G --duration 60
+# 4b. Low-promotion 60m http4s-wrk soak Old-GC reclamation verification mode
+#     (keeps production 0.65 default intact; lowers --old-trigger-ratio so
+#      ~18 KB/s promotion on 128M exercises concurrent Old GC & RSS sawtooth;
+#      use --periodic-gc-sec for services with idle gaps between bursts)
+./bench/helix/suites/http4s_doubling.py --gc both --load-tool wrk --tiers 128M --duration 3600 --old-trigger-ratio 0.35
 ./bench/helix/suites/stress.py --require-quiet-host --scenes echo,nested,server_stream,bidi_stream,scalafmt --rounds 3 --duration 60 --max-stw-ms 1.0
 ./bench/helix/suites/actor_vt.py --gc both --build --actor-tiers 64M,256M,256M_tight,1G,4G,8G,12G --vt-tiers 64M,256M,1G,4G
 ./bench/helix/suites/medium_buf.py --gc both --tiers 64M,256M,1G,4G
@@ -124,7 +129,9 @@ Each invocation of `./bench/helix/run.py --tag <TAG>` writes to `target/Release/
 
 - **High `WrkMax` + Low `TTSPmx`**: Work inside STW (root scan, SATB final-mark drain, inline reclaim, or `evacAbort` rescue). Check `top_pauses` in `http4s.json` / `stress.json` to identify the exact phase (`young_stw`, `old_mark_stw`, `old_group_stw`, `full_stw`).
 - **Low `WrkMax` + High `TTSPmx`**: A mutator took too long to reach a safepoint (e.g., CPU starvation by chasing concurrent GC workers, long un-polled loop/assist, or OS VM lock contention).
-- **Commix CSV**: Parsed accurately per STW cycle (`gc_thread == -1`: `stop_mutators + wait_sweep + mark + nullify`), excluding concurrent background `concmark`/`concsweep` batches.
+- **Cumulative Young & SATB Telemetry (`gc_summary` & `satb_fallback`)**: `GC_STATS_FILE` emits `satb_fallback,old_mark_predrain,<start_ns>,<unacked>,<unmgd_pending>,<wait_ns>` on ragged SATB handshake bailouts and `gc_summary,young_gc,<now_ns>,<yc_count>,<total_promoted_bytes>,<satb_fallbacks>` on batch/exit flushes so fast `< 8 ms` Young cycles omitted from `[HELIX_DIAG_YC]` are still 100% accounted for without stderr I/O overhead.
+- **Low-Promotion Long-Soak Old-GC Verification**: On `128M` (`512` regions), a low-promotion workload (~`18 KB/s` in `http4s-wrk`) promotes ~`64 MB` (`~51%`) over 60 minutes, remaining below the production `GC_HELIX_OLD_TRIGGER_RATIO=0.65` (`332` regions) threshold. Pass `--old-trigger-ratio 0.35` to `http4s_doubling.py`, `stress.py`, or `run.py` under continuous load (or `--periodic-gc-sec <sec>` when idle gaps occur between traffic bursts, since `GC_HELIX_PERIODIC_GC_SEC` measures idle elapsed time since `lastAnyGcEndNs`) to exercise Old-GC reclamation without altering production defaults.
+- **Commix CSV**: Flushed async-signal-safely across `SIGINT`, `SIGTERM`, and normal `return`, and parsed accurately per STW cycle (`gc_thread == -1`: `stop_mutators + wait_sweep + mark + nullify`), excluding concurrent background `concmark`/`concsweep` batches.
 
 ### Forensic STW/TTSP Classifier & Low-Core Regression Gate (`scripts/check-helix-ttsp-gate.py`)
 

@@ -144,6 +144,7 @@ bool HelixSynchronizer_OpenStatsFile(const char *path);
 void HelixSynchronizer_FlushStatsOnExit(void);
 uint64_t HelixSynchronizer_DiagSlowStwNs(void);
 uint64_t HelixSynchronizer_DiagSlowStallNs(void);
+void HelixSynchronizer_ReloadDiagEnv(void);
 
 // Record a concurrent GC phase duration (e.g. `old_crdt`) into `GC_STATS_FILE`
 // as a `concurrent_phase` CSV row (strictly outside STW; zero overhead when
@@ -158,6 +159,13 @@ void HelixSynchronizer_RecordConcurrentPhase(const char *phaseLabel,
 void HelixSynchronizer_RecordAllocStall(const char *causeLabel,
                                         uint64_t startNs, uint64_t cpuNs,
                                         uint64_t assistNs, uint64_t wallNs);
+
+// Record a ragged SATB pre-drain handshake fallback into `GC_STATS_FILE` as a
+// `satb_fallback` CSV row (strictly outside STW; zero overhead when
+// `GC_STATS_FILE` is disabled).
+void HelixSynchronizer_RecordSatbFallback(uint64_t startNs, uint64_t unacked,
+                                          uint64_t unmgdPending,
+                                          uint64_t waitNs);
 
 // Named Synchronizer_yield so shared/SafepointPollTrampoline.c binds directly.
 void Synchronizer_yield(void);

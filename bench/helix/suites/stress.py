@@ -518,6 +518,9 @@ def summarize_grpc_rounds(rounds: List[Dict[str, Any]]) -> Dict[str, Any]:
     errs = sum(r["load"].get("errors", 0) for r in rounds)
     mism = sum(r["load"].get("mismatches", 0) for r in rounds)
     fulls = sum(r["gc_stats"].get("full_stw_count", 0) for r in rounds)
+    satb_fb = sum(r["gc_stats"].get("satb_fallbacks", 0) for r in rounds)
+    yc_cnts = [r["gc_stats"].get("yc_count", 0) for r in rounds]
+    promo_mbs = [r["gc_stats"].get("total_promoted_mb", 0.0) for r in rounds]
 
     # Aggregate median phase breakdown across rounds
     phase_names = sorted({p for r in rounds for p in r["gc_stats"]["phases"].keys()})
@@ -548,6 +551,9 @@ def summarize_grpc_rounds(rounds: List[Dict[str, Any]]) -> Dict[str, Any]:
         "errors_total": errs,
         "mismatches_total": mism,
         "full_stw_total": fulls,
+        "satb_fallbacks_total": satb_fb,
+        "yc_count_med": int(statistics.median(yc_cnts)),
+        "promoted_mb_med": round(statistics.median(promo_mbs), 3),
         "phases": phases_med,
         "anomalies": [a for r in rounds for a in r["anomalies"]],
     }
@@ -564,6 +570,18 @@ def main() -> int:
     ap.add_argument("--gcs", default="helix,commix")
     ap.add_argument("--max-stw-ms", type=float, default=20.0)
     ap.add_argument(
+        "--old-trigger-ratio",
+        type=float,
+        default=0.0,
+        help="Optional override for GC_HELIX_OLD_TRIGGER_RATIO in [0.05, 1.0) on Helix runs",
+    )
+    ap.add_argument(
+        "--periodic-gc-sec",
+        type=float,
+        default=0.0,
+        help="Optional GC_HELIX_PERIODIC_GC_SEC idle collection interval in seconds on Helix runs",
+    )
+    ap.add_argument(
         "--require-quiet-host",
         action="store_true",
         help=f"Abort with exit {BENCH_EXIT_INCONCLUSIVE} (INCONCLUSIVE) on noisy host",
@@ -576,6 +594,12 @@ def main() -> int:
 
     if args.rounds < 1 or args.warmup < 0 or args.duration < 1:
         print("ERROR: require --rounds >= 1, --warmup >= 0, --duration >= 1", file=sys.stderr)
+        return 2
+    if args.old_trigger_ratio != 0.0 and not (0.05 <= args.old_trigger_ratio < 1.0):
+        print("ERROR: --old-trigger-ratio must be 0 (default) or within [0.05, 1.0)", file=sys.stderr)
+        return 2
+    if args.periodic_gc_sec < 0.0:
+        print("ERROR: --periodic-gc-sec must be >= 0", file=sys.stderr)
         return 2
 
     valid_gcs = {"helix", "commix"}
@@ -737,6 +761,16 @@ def main() -> int:
                     proj = "grpcHelix" if gc == "helix" else "grpcCommix"
                     if proj not in bins:
                         continue
+                    helix_extra_env: Dict[str, str] = {}
+                    if gc == "helix":
+                        if args.old_trigger_ratio > 0.0:
+                            helix_extra_env["GC_HELIX_OLD_TRIGGER_RATIO"] = (
+                                f"{args.old_trigger_ratio:.2f}".rstrip("0").rstrip(".")
+                            )
+                        if args.periodic_gc_sec > 0.0:
+                            helix_extra_env["GC_HELIX_PERIODIC_GC_SEC"] = str(
+                                args.periodic_gc_sec
+                            )
                     rounds = []
                     for r_idx in range(1, args.rounds + 1):
                         res = run_grpc_round(
@@ -752,6 +786,7 @@ def main() -> int:
                             args.duration,
                             r_idx,
                             run_dir,
+                            extra_env=helix_extra_env or None,
                             max_stw_threshold_ms=args.max_stw_ms,
                             preserve_helix_env=args.preserve_helix_env,
                         )

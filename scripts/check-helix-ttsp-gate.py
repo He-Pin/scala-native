@@ -123,6 +123,8 @@ _NUMERIC_DIAG_KEYS: Set[str] = {
     "resY",
     "survPm",
     "edenW",
+    "yc",
+    "totalPromoKB",
     "wall",
     "cpu",
     "wBuckets",
@@ -242,6 +244,8 @@ def _empty_telemetry() -> Dict[str, Any]:
         "yc_max_full_scan": 0,
         "yc_max_perm_pin_old": 0,
         "yc_max_cycle_ms": 0.0,
+        "yc_count_max": 0,
+        "yc_total_promo_kb_max": 0,
         "alloc_stall_count": 0,
         "alloc_stall_sum_ms": 0.0,
         "alloc_stall_max_ms": 0.0,
@@ -296,6 +300,8 @@ def _merge_telemetry(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
         "yc_max_cards",
         "yc_max_full_scan",
         "yc_max_perm_pin_old",
+        "yc_count_max",
+        "yc_total_promo_kb_max",
     ):
         dst[k] = max(int(dst.get(k, 0)), int(src.get(k, 0)))
 
@@ -467,6 +473,13 @@ def parse_diag_stderr(
                 telem["yc_max_full_scan"] = max(telem["yc_max_full_scan"], full_scan)
                 telem["yc_max_perm_pin_old"] = max(
                     telem["yc_max_perm_pin_old"], perm_pin_old
+                )
+                telem["yc_count_max"] = max(
+                    telem["yc_count_max"], _as_int(kv.get("yc", 0))
+                )
+                telem["yc_total_promo_kb_max"] = max(
+                    telem["yc_total_promo_kb_max"],
+                    _as_int(kv.get("totalPromoKB", 0)),
                 )
                 if partial_flag > 0:
                     telem["yc_partial_count"] += 1
@@ -760,7 +773,19 @@ def analyze_artifact_pair(csv_path: Path, stderr_path: Path) -> Dict[str, Any]:
         "storms": storms,
         "stw_diag_count": diag["stw_diag_count"],
         "diag_parse_errors": diag["diag_parse_errors"],
-        "satb_fallbacks": diag["satb_fallback_count"],
+        "satb_fallbacks": max(
+            int(gc_stats.get("satb_fallbacks", 0)),
+            int(diag["satb_fallback_count"]),
+        ),
+        "yc_count": max(
+            int(gc_stats.get("yc_count", 0)),
+            int(diag.get("telemetry", {}).get("yc_count_max", 0)),
+        ),
+        "total_promoted_bytes": max(
+            int(gc_stats.get("total_promoted_bytes", 0)),
+            int(diag.get("telemetry", {}).get("yc_total_promo_kb_max", 0))
+            * 1024,
+        ),
         "causes": dict(causes),
         "telemetry": diag.get("telemetry", _empty_telemetry()),
         "mem_summary": diag.get("mem_summary"),
@@ -798,8 +823,11 @@ def analyze_directory(target_dir: Path) -> Dict[str, Any]:
             except OSError:
                 continue
             if ("event_type" in hdr and "phase" in hdr) or (
-                lname.startswith("helix")
-                and (target_dir / f"{cand.stem}.stderr.log").exists()
+                "helix" in lname
+                and (
+                    (target_dir / f"{cand.stem}.stderr.log").exists()
+                    or (target_dir / f"{cand.stem}_stderr.log").exists()
+                )
             ):
                 csv_files.append(cand)
     per_run: List[Dict[str, Any]] = []
@@ -809,7 +837,21 @@ def analyze_directory(target_dir: Path) -> Dict[str, Any]:
             if csv_p.name.endswith(".gc.csv")
             else csv_p.stem
         )
+        cand_bases = [base]
+        for suf in ("_gc", "_stats", ".gc", ".stats"):
+            if base.endswith(suf) and len(base) > len(suf):
+                cand_bases.append(base[: -len(suf)])
         err_p = target_dir / f"{base}.stderr.log"
+        for cb in cand_bases:
+            found = False
+            for ext in (".stderr.log", "_stderr.log"):
+                cand_err = target_dir / f"{cb}{ext}"
+                if cand_err.exists():
+                    err_p = cand_err
+                    found = True
+                    break
+            if found:
+                break
         per_run.append(analyze_artifact_pair(csv_p, err_p))
     return aggregate_run_items(str(target_dir), per_run)
 
@@ -2172,11 +2214,33 @@ def run_self_test() -> int:
         (ab_dir / "helix_128M.csv").write_text(
             "event_type,phase,start_ns,ttsp_ns,work_ns,time_ns\n"
             "stw_pause,young_stw,1000000000,10000,20000,30000\n"
+            "satb_fallback,old_mark_predrain,1000050000,1,0,41000\n"
+            "gc_summary,young_gc,1000100000,145,67371008,1\n"
         )
-        (ab_dir / "helix_128M.stderr.log").write_text(yc_err.read_text())
+        (ab_dir / "helix_128M.stderr.log").write_text(
+            yc_err.read_text()
+            + "[HELIX_DIAG_SATB] fallback=1 wait=0.041ms unacked=1 unmgdPending=0 passes=1\n"
+        )
+        (ab_dir / "grpc_helix_stats.csv").write_text(
+            "event_type,phase,start_ns,ttsp_ns,work_ns,time_ns\n"
+            "stw_pause,young_stw,2000000000,10000,20000,30000\n"
+        )
+        (ab_dir / "grpc_helix_stderr.log").write_text(
+            "[HELIX_DIAG_SATB] fallback=1 wait=0.041ms unacked=1 unmgdPending=0 passes=1\n"
+            "[HELIX_DIAG_YC] cycle=9.100ms cards=120 copyKB=64 promoKB=32 "
+            "cset=16 partial=0 fullScan=0 pinY=0 permPinOld=0 old=40 "
+            "free=200 resY=32 survPm=250 edenW=500 yc=88 totalPromoKB=4096\n"
+        )
         ab_rep = analyze_directory(ab_dir)
-        assert ab_rep["run_count"] == 1, ab_rep
-        assert ab_rep["runs"][0]["tag"] == "helix_128M", ab_rep
+        assert ab_rep["run_count"] == 2, ab_rep
+        by_tag = {r["tag"]: r for r in ab_rep["runs"]}
+        assert "helix_128M" in by_tag and "grpc_helix_stats" in by_tag, by_tag
+        assert by_tag["helix_128M"]["satb_fallbacks"] == 1, by_tag["helix_128M"]
+        assert by_tag["helix_128M"]["yc_count"] == 145, by_tag["helix_128M"]
+        assert by_tag["helix_128M"]["total_promoted_bytes"] == 67371008, by_tag["helix_128M"]
+        assert by_tag["grpc_helix_stats"]["satb_fallbacks"] == 1, by_tag["grpc_helix_stats"]
+        assert by_tag["grpc_helix_stats"]["yc_count"] == 88, by_tag["grpc_helix_stats"]
+        assert by_tag["grpc_helix_stats"]["total_promoted_bytes"] == 4096 * 1024, by_tag["grpc_helix_stats"]
         assert ab_rep["telemetry"]["yc_reserve_pinch_events"] == 1, ab_rep["telemetry"]
 
         # 8e. Verify Finish-Young special/weak bottleneck, Final-Mark VT stack
