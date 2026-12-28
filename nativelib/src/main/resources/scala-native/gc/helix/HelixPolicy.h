@@ -392,6 +392,37 @@ uint32_t HelixPolicy_ApplyClimberYoungTarget(uint32_t baseTargetRegions,
                                              uint32_t maxYoungRegions,
                                              int32_t offsetPermille);
 
+// =============================================================================
+// Clean-Room Multi-Socket NUMA Block-Cyclic Geometry & Socket-Stripe Partition
+// =============================================================================
+#define HELIX_NUMA_MAX_NODES 16U
+#define HELIX_NUMA_MAX_CPUS 512U
+#define HELIX_NUMA_MIN_BLOCK_SHIFT 2U
+#define HELIX_NUMA_MAX_BLOCK_SHIFT 6U
+#define HELIX_NUMA_TARGET_BLOCK_BYTES ((size_t)16U << 20)
+
+uint32_t HelixPolicy_ChooseNumaBlockShift(size_t regionSize);
+
+uint32_t HelixPolicy_NumaSlotForRegion(uint32_t regionId, uint32_t blockShift,
+                                       uint32_t nodeCount);
+
+void HelixPolicy_BuildNumaWordMasks(
+    uint32_t nodeCount, uint32_t blockShift,
+    uint64_t outMasks[HELIX_NUMA_MAX_NODES][HELIX_NUMA_MAX_NODES]);
+
+uint32_t HelixPolicy_NumaSlotForStripe(uint32_t stripeIdx, uint32_t stripeCount,
+                                       uint32_t nodeCount);
+
+uint32_t HelixPolicy_SelectNumaStripe(int numaSlot, uint32_t localCpuRank,
+                                      uint32_t probe, uint32_t stripeCount,
+                                      uint32_t nodeCount);
+
+uint32_t HelixPolicy_MinimumActiveStripes(uint32_t maxAllowed,
+                                          uint32_t nodeCount);
+
+uint32_t HelixPolicy_ParseLinuxRangeList(const char *raw, uint32_t maxValExcl,
+                                         uint16_t *outIds, uint32_t outCap);
+
 #ifndef HELIX_POLICY_NO_GROUPING
 // Flat C ABI wrappers directly invoking production `HelixGrouping.c` so Python
 // `ctypes` tests execute the exact compiled grouping implementation.

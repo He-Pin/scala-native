@@ -262,9 +262,7 @@ helixLoadBarrierEvacSlow(void *ref, void *slot, uint32_t cset,
                 if (slotSt != HELIX_REGION_YOUNG &&
                     slotSt != HELIX_REGION_YOUNG_SURVIVOR) {
                     size_t sc = HelixHeap_CardIndex(heap, (uintptr_t)slot);
-                    atomic_store_explicit(
-                        (_Atomic(uint8_t) *)&heap->oldDeltaCards[sc],
-                        HELIX_CARD_DIRTY, memory_order_release);
+                    HelixHeap_MarkOldDeltaCard(heap, sc);
                 }
             }
         }

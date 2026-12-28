@@ -2010,7 +2010,7 @@ NOINLINE void test_parallel_deferred_reclaim_and_multitb_region_sizing(void) {
         HelixBitmap_SetAtomic(&helixHeap.scannedBitmap, g0 + 13U);
         helixHeap.cardTable[c0] = 1;
         helixHeap.cardTable[c0 + cardsPerRegion - 1U] = 1;
-        helixHeap.oldDeltaCards[c0 + 3U] = 1;
+        HelixHeap_MarkOldDeltaCard(&helixHeap, c0 + 3U);
         atomic_store_explicit(&helixHeap.spanQueueState[s0],
                               HELIX_SPAN_STATE_MULTI, memory_order_relaxed);
         HelixCRDT_Record(&helixHeap.crdt, c0 + 1U, r->id);

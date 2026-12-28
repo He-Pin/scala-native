@@ -5274,10 +5274,17 @@ NOINLINE void test_finish_group_early_reclaim_and_card_merge_safety(void) {
                    cardsPerRegion);
             memset(&helixHeap.oldGroupCardSnapshot[b], HELIX_CARD_YOUNG_ONLY,
                    cardsPerRegion);
-            memset(&helixHeap.oldDeltaCards[b], HELIX_CARD_DIRTY,
-                   cardsPerRegion);
+            HelixHeap_MarkOldDeltaCardRange(&helixHeap, b, cardsPerRegion);
             memset(&helixHeap.oldGroupDeltaSnap[b], HELIX_CARD_DIRTY,
                    cardsPerRegion);
+            if (helixHeap.oldGroupDeltaBundleSnap.words != NULL &&
+                cardsPerRegion > 0U) {
+                for (size_t cb = b >> 6; cb <= ((b + cardsPerRegion - 1U) >> 6);
+                     cb++) {
+                    HelixBitmap_SetAtomic(&helixHeap.oldGroupDeltaBundleSnap,
+                                          cb);
+                }
+            }
         }
 
         // Seed known cards on surviving Old region `idSurv`.
@@ -5296,6 +5303,10 @@ NOINLINE void test_finish_group_early_reclaim_and_card_merge_safety(void) {
         helixHeap.oldGroupDrainCards[baseSurv + 1U] = HELIX_CARD_DIRTY;
         helixHeap.oldGroupCardSnapshot[baseSurv + 2U] = HELIX_CARD_YOUNG_ONLY;
         helixHeap.oldGroupDeltaSnap[baseSurv + 3U] = HELIX_CARD_DIRTY;
+        if (helixHeap.oldGroupDeltaBundleSnap.words != NULL) {
+            HelixBitmap_SetAtomic(&helixHeap.oldGroupDeltaBundleSnap,
+                                  (baseSurv + 3U) >> 6);
+        }
 
         // Early prefix reclaim of `{idEarly, idEarlyYoung}` BEFORE
         // `OLD_MERGE_CARDS` (`idLate` stays RECLAIMING with dirty snapshots).
@@ -9779,4 +9790,364 @@ void test_ultra_low_surv_weighted_cset_and_alloc_pinned(void) {
 
     printf("  [Test 115] PASS (ultra-low-surv weighted budget, 58%%/65%% "
            "streaming nursery, packed alloc_pinned & per-CPU STW wake OK)\n");
+}
+
+// =============================================================================
+// Test 116: Multi-Socket NUMA Socket-Stripe Disjointness, 196 GiB
+// (6,272-Region)
+//           STW Young Root Bitmap & 64-Card Old Delta Bundle Acceleration
+// =============================================================================
+NOINLINE static void
+test116PopulateCrossGenDeltaGraph(_Atomic(uintptr_t) *holderRoot,
+                                  size_t slotCount) {
+    ArrayHeader *holder = (ArrayHeader *)helixLoadRef(holderRoot);
+    assert(holder != NULL);
+    HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(holder + 1);
+    for (size_t i = 0U; i < slotCount; i++) {
+        TestNode *n = allocNode(1110000ULL + (uint64_t)i);
+        helixStoreRef(&slots[i], n);
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+NOINLINE void test_numa_striping_large_heap_delta_bundle_and_root_bitmap(void) {
+    printf("[Test 116] Multi-Socket NUMA Disjoint Striping, 196 GiB "
+           "(6,272-Region) Root Bitmap & 64-Card Delta Bundle...\n");
+
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    quiesceBgGcBegin();
+
+    // -------------------------------------------------------------------------
+    // 1. Freestanding Linux sysfs/procfs range-list parser & NUMA block/mask
+    //    geometry across 1..16 sockets (incl. non-pow2 3/6-node & 196 GiB 32M).
+    // -------------------------------------------------------------------------
+    {
+        uint16_t ids[16];
+        assert(HelixPolicy_ParseLinuxRangeList("0-1,4,6-7\n", 64U, ids, 16U) ==
+               5U);
+        assert(ids[0] == 0U && ids[1] == 1U && ids[2] == 4U && ids[3] == 6U &&
+               ids[4] == 7U);
+        assert(HelixPolicy_ParseLinuxRangeList("  8, 2-3, 3, 1024-2048 \n",
+                                               512U, ids, 16U) == 3U);
+        assert(ids[0] == 2U && ids[1] == 3U && ids[2] == 8U);
+        assert(HelixPolicy_ParseLinuxRangeList(NULL, 64U, ids, 16U) == 0U);
+        assert(HelixPolicy_ParseLinuxRangeList("   \n", 64U, ids, 16U) == 0U);
+        assert(HelixPolicy_ParseLinuxRangeList("-1", 64U, ids, 16U) == 0U);
+        assert(HelixPolicy_ParseLinuxRangeList("5-2", 64U, ids, 16U) == 0U);
+        assert(HelixPolicy_ParseLinuxRangeList("0,", 64U, ids, 16U) == 0U);
+
+        // 256 KiB -> shift 6 (64 regions = 16 MiB); 2 MiB -> shift 3 (8 = 16M);
+        // 32 MiB (196 GiB heap) -> shift 2 (4 regions = 128 MiB Super-Quad).
+        assert(HelixPolicy_ChooseNumaBlockShift((size_t)256U << 10) == 6U);
+        assert(HelixPolicy_ChooseNumaBlockShift((size_t)2U << 20) == 3U);
+        assert(HelixPolicy_ChooseNumaBlockShift((size_t)32U << 20) == 2U);
+
+        const uint32_t nodeCounts[6] = {1U, 2U, 3U, 4U, 8U, 16U};
+        for (size_t ni = 0U; ni < 6U; ni++) {
+            uint32_t n = nodeCounts[ni];
+            for (uint32_t bShift = 2U; bShift <= 6U; bShift++) {
+                uint64_t masks[HELIX_NUMA_MAX_NODES][HELIX_NUMA_MAX_NODES];
+                HelixPolicy_BuildNumaWordMasks(n, bShift, masks);
+                for (uint32_t w = 0U; w < n * 3U; w++) {
+                    uint32_t p = w % n;
+                    uint64_t unionBits = 0ULL;
+                    for (uint32_t s = 0U; s < n; s++) {
+                        uint64_t m = masks[p][s];
+                        assert((unionBits & m) == 0ULL);
+                        unionBits |= m;
+                        // Every 4-bit Super-Region quad nibble MUST be 0x0 or
+                        // 0xF so NUMA masks commute with SWAR quad classes.
+                        for (uint32_t q = 0U; q < 16U; q++) {
+                            uint64_t nib = (m >> (q * 4U)) & 0xFULL;
+                            assert(nib == 0ULL || nib == 0xFULL);
+                        }
+                        for (uint32_t b = 0U; b < 64U; b++) {
+                            bool inMask = ((m >> b) & 1ULL) != 0ULL;
+                            uint32_t expSlot = HelixPolicy_NumaSlotForRegion(
+                                (w << 6) + b, bShift, n);
+                            assert(inMask == (expSlot == s));
+                        }
+                    }
+                    assert(unionBits == ~0ULL);
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Dual/Tri/Quad-Socket Xeon/EPYC Block CPU Disjointness (`0..31` vs
+    //    `32..63` on 16 stripes): zero cross-socket TLAB/Copy stripe aliasing.
+    // -------------------------------------------------------------------------
+    {
+        HelixHeap fakeNuma;
+        memset(&fakeNuma, 0, sizeof(fakeNuma));
+        fakeNuma.regionSize = (size_t)32U << 20;
+        HelixHeap_ConfigureSyntheticNumaForTest(&fakeNuma, 2U, 32U);
+        assert(fakeNuma.numaNodeCount == 2U);
+        assert(fakeNuma.numaBlockShift == 2U);
+
+        // On block-numbered dual-socket 64C (`Node 0 = 0..31`, `Node 1
+        // = 32..63`), legacy `cpuId % 16` mapped CPU 0 and CPU 32 to identical
+        // stripe 0. Socket-partitioned selection maps Socket 0 strictly into
+        // `[0..8)` and Socket 1 strictly into `[8..16)`, even across collision
+        // rehashes!
+        uint32_t sCpu0 = HelixHeap_SelectStripeForHeapWithProbe(
+            &fakeNuma, 0, 0U, 0x1111U, 16U);
+        uint32_t sCpu32 = HelixHeap_SelectStripeForHeapWithProbe(
+            &fakeNuma, 32, 0U, 0x2222U, 16U);
+        assert(sCpu0 < 8U);
+        assert(sCpu32 >= 8U && sCpu32 < 16U);
+        assert(sCpu0 != sCpu32);
+
+        for (int cpu = 0; cpu < 64; cpu++) {
+            uint32_t probe = 0U;
+            uint32_t expectedSock = (cpu < 32) ? 0U : 1U;
+            uint32_t prevS = HelixHeap_SelectStripeForHeapWithProbe(
+                &fakeNuma, cpu, probe, (uintptr_t)(cpu + 1), 16U);
+            assert(HelixPolicy_NumaSlotForStripe(prevS, 16U, 2U) ==
+                   expectedSock);
+            for (uint32_t step = 1U; step <= 8U; step++) {
+                HelixHeap_RehashPoolProbeForHeap(
+                    &fakeNuma, &probe, cpu, (uintptr_t)(cpu + 1), step, 16U);
+                uint32_t nextS = HelixHeap_SelectStripeForHeapWithProbe(
+                    &fakeNuma, cpu, probe, (uintptr_t)(cpu + 1), 16U);
+                assert(nextS != prevS);
+                assert(HelixPolicy_NumaSlotForStripe(nextS, 16U, 2U) ==
+                       expectedSock);
+                prevS = nextS;
+            }
+        }
+
+        // Non-power-of-two 3-node CXL topology on 16 stripes: `[0..5)`,
+        // `[5..10)`,
+        // `[10..16)` pairwise disjoint with exact `NumaSlotForStripe` inverse.
+        for (uint32_t s = 0U; s < 16U; s++) {
+            uint32_t owner = HelixPolicy_NumaSlotForStripe(s, 16U, 3U);
+            uint32_t lo = (owner * 16U) / 3U;
+            uint32_t hi = ((owner + 1U) * 16U) / 3U;
+            assert(s >= lo && s < hi);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. `196 GiB` (`6,272` Regions @ `32 MiB` > `4,096` Legacy Cliff) STW
+    //    Young Root Bitmap in `O(active Young + RAW_PTR words)`.
+    // -------------------------------------------------------------------------
+    {
+        const uint32_t kRegions196G = 6272U;
+        const uint32_t kWords196G = (kRegions196G + 63U) >> 6; // 98 words
+        HelixRegion *bigRegs = (HelixRegion *)helixTestAlignedCalloc(
+            64U, (size_t)kRegions196G * sizeof(HelixRegion));
+        _Atomic(uint64_t) *bigYoungBm =
+            (_Atomic(uint64_t) *)calloc(kWords196G, sizeof(_Atomic(uint64_t)));
+        _Atomic(uint64_t) *bigRawBm =
+            (_Atomic(uint64_t) *)calloc(kWords196G, sizeof(_Atomic(uint64_t)));
+        uint64_t *bigOutBits = (uint64_t *)calloc(kWords196G, sizeof(uint64_t));
+        assert(bigRegs != NULL && bigYoungBm != NULL && bigRawBm != NULL &&
+               bigOutBits != NULL);
+
+        for (uint32_t i = 0U; i < kRegions196G; i++) {
+            bigRegs[i].id = i;
+            atomic_init(&bigRegs[i].state, HELIX_REGION_OLD);
+        }
+        // Populate interesting regions across [0 .. 6,271], including well
+        // above the old 4,096-region limit:
+        // - 17: unpinned YOUNG -> MUST be set (1)
+        // - 513: permanently pinned YOUNG (non-RAW_PTR) -> MUST be skipped (0)
+        // - 4096: pinned YOUNG + RAW_PTR -> MUST be set (1)
+        // - 5000: unpinned YOUNG_SURVIVOR -> MUST be set (1)
+        // - 6271: tenured OLD + RAW_PTR -> MUST be set (1)
+        const uint32_t rUnpinnedY = 17U;
+        const uint32_t rPinnedY = 513U;
+        const uint32_t rPinnedRawY = 4096U;
+        const uint32_t rUnpinnedSurv = 5000U;
+        const uint32_t rOldRaw = 6271U;
+
+        atomic_store_explicit(&bigRegs[rUnpinnedY].state, HELIX_REGION_YOUNG,
+                              memory_order_relaxed);
+        bigYoungBm[rUnpinnedY >> 6] |= (1ULL << (rUnpinnedY & 63U));
+
+        atomic_store_explicit(&bigRegs[rPinnedY].state, HELIX_REGION_YOUNG,
+                              memory_order_relaxed);
+        atomic_store_explicit(&bigRegs[rPinnedY].permanentPinCount, 1U,
+                              memory_order_relaxed);
+        bigYoungBm[rPinnedY >> 6] |= (1ULL << (rPinnedY & 63U));
+
+        atomic_store_explicit(&bigRegs[rPinnedRawY].state, HELIX_REGION_YOUNG,
+                              memory_order_relaxed);
+        atomic_store_explicit(&bigRegs[rPinnedRawY].permanentPinCount, 1U,
+                              memory_order_relaxed);
+        HelixRegion_SetFlag(&bigRegs[rPinnedRawY], HELIX_REGION_FLAG_RAW_PTR);
+        bigYoungBm[rPinnedRawY >> 6] |= (1ULL << (rPinnedRawY & 63U));
+        bigRawBm[rPinnedRawY >> 6] |= (1ULL << (rPinnedRawY & 63U));
+
+        atomic_store_explicit(&bigRegs[rUnpinnedSurv].state,
+                              HELIX_REGION_YOUNG_SURVIVOR,
+                              memory_order_relaxed);
+        bigYoungBm[rUnpinnedSurv >> 6] |= (1ULL << (rUnpinnedSurv & 63U));
+
+        atomic_store_explicit(&bigRegs[rOldRaw].state, HELIX_REGION_OLD,
+                              memory_order_relaxed);
+        HelixRegion_SetFlag(&bigRegs[rOldRaw], HELIX_REGION_FLAG_RAW_PTR);
+        bigRawBm[rOldRaw >> 6] |= (1ULL << (rOldRaw & 63U));
+
+        HelixHeap bigMock;
+        memset(&bigMock, 0, sizeof(bigMock));
+        bigMock.maxRegions = kRegions196G;
+        bigMock.freeBitmapWords = kWords196G;
+        bigMock.regions = bigRegs;
+        bigMock.youngRegionBitmap = bigYoungBm;
+        bigMock.rawPtrRegionBitmap = bigRawBm;
+        bigMock.stwYoungRootBitmap = bigOutBits;
+
+        memset(bigOutBits, 0xAA, kWords196G * sizeof(uint64_t));
+        HelixRoots_BuildReadOnlyYoungBits(&bigMock, kRegions196G, bigOutBits);
+
+        for (uint32_t i = 0U; i < kRegions196G; i++) {
+            bool got = ((bigOutBits[i >> 6] >> (i & 63U)) & 1ULL) != 0ULL;
+            bool exp = (i == rUnpinnedY || i == rPinnedRawY ||
+                        i == rUnpinnedSurv || i == rOldRaw);
+            assert(got == exp);
+        }
+
+        free(bigOutBits);
+        free(bigRawBm);
+        free(bigYoungBm);
+        free(bigRegs);
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. `HelixSimd_SnapDirtyMask64` Bit-Exactness & End-to-End 2-Socket
+    //    Simulated NUMA + `64-Card` `oldDeltaBundle` Multi-Group Old GC.
+    // -------------------------------------------------------------------------
+    {
+        uint8_t snap64[64];
+        uint8_t zero64[64];
+        memset(zero64, 0, sizeof(zero64));
+        for (uint32_t i = 0U; i < 64U; i++) {
+            snap64[i] = (i % 7U == 0U) ? HELIX_CARD_DIRTY
+                                       : ((i % 3U == 0U) ? HELIX_CARD_YOUNG_ONLY
+                                                         : HELIX_CARD_CLEAN);
+        }
+        uint64_t mSnap = HelixSimd_SnapDirtyMask64(snap64);
+        uint64_t mPair = HelixSimd_DeltaDirtyMask64(snap64, zero64);
+        assert(mSnap == mPair);
+        for (uint32_t i = 0U; i < 64U; i++) {
+            assert((((mSnap >> i) & 1ULL) != 0ULL) == (i % 7U == 0U));
+        }
+    }
+
+    bool savedVerify =
+        atomic_load_explicit(&helixHeap.verifyEnabled, memory_order_acquire);
+    uint32_t savedMaxGroups = helixHeap.maxGroups;
+    atomic_store_explicit(&helixHeap.verifyEnabled, true, memory_order_release);
+    helixHeap.maxGroups = 4U;
+
+    // Enable 2-socket synthetic NUMA topology on live `helixHeap` and run
+    // multi-generation allocation, Young promotions, BoxedPtr RAW_PTR
+    // allocations, 64-card delta bundle marking, and multi-group Old GC.
+    HelixHeap_ConfigureSyntheticNumaForTest(&helixHeap, 2U, 2U);
+    atomic_store_explicit(&helixHeap.numaLocalRegionPops, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&helixHeap.numaFallbackRegionPops, 0ULL,
+                          memory_order_relaxed);
+    quiesceBgGcEnd();
+
+    static _Atomic(uintptr_t) numaRoot;
+    atomic_store_explicit(&numaRoot, 0U, memory_order_release);
+    scalanative_GC_add_roots(&numaRoot, &numaRoot + 1);
+
+    const size_t kSlots = 256U;
+    {
+        ArrayHeader *holder = (ArrayHeader *)scalanative_GC_alloc_array(
+            objArrayRtti, kSlots, sizeof(HelixRef_t));
+        helixStoreRef(&numaRoot, holder);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    }
+    scrubStackFrame();
+    for (int c = 0; c < HELIX_PROMOTION_AGE + 1; c++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+
+    test116PopulateCrossGenDeltaGraph(&numaRoot, kSlots);
+    // Also exercise `activeRawPtrPool` -> `rawPtrRegionBitmap` parity under
+    // `HelixVerify_CheckSTW`.
+    {
+        TestRawPtrHolder *bp = (TestRawPtrHolder *)HelixHeap_AllocRawPtrBox(
+            &helixHeap, rawPtrHolderRtti, sizeof(TestRawPtrHolder));
+        assert(bp != NULL);
+        uint32_t bpR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)bp);
+        assert((atomic_load_explicit(&helixHeap.rawPtrRegionBitmap[bpR >> 6],
+                                     memory_order_acquire) &
+                (1ULL << (bpR & 63U))) != 0ULL);
+    }
+    scrubStackFrame();
+    for (int c = 0; c < HELIX_PROMOTION_AGE + 1; c++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+
+    HelixHeap_EnsureOldMetadata(&helixHeap);
+    assert(helixHeap.oldDeltaBundle.words != NULL);
+    assert(helixHeap.oldGroupDeltaBundleSnap.words != NULL);
+
+    // Mutate scattered cards via `HelixBarrier_MarkCardsRange` while running
+    // Old GC so `oldDeltaBundle` <-> `oldGroupDeltaBundleSnap` swaps, skips
+    // clean 64-card slices, updates moved references, and zeroes post-merge!
+    {
+        ArrayHeader *holder = (ArrayHeader *)helixLoadRef(&numaRoot);
+        HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(holder + 1);
+        for (size_t i = 0U; i < kSlots; i += 17U) {
+            TestNode *fresh = allocNode(1119000ULL + (uint64_t)i);
+            helixStoreRef(&slots[i], fresh);
+            HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&slots[i],
+                                        sizeof(HelixRef_t));
+        }
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    }
+    scrubStackFrame();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
+
+    // Post-Old-GC zero-invariant check: `oldGroupDeltaBundleSnap` MUST be all 0
+    // after `HELIX_TASK_OLD_MERGE_CARDS` + `FinishDeferredReclaim`.
+    {
+        size_t commCards = HelixHeap_CommittedCards(&helixHeap);
+        size_t commBundles = (commCards + 63U) >> 6;
+        for (size_t b = 0U; b < commBundles; b++) {
+            assert(!HelixBitmap_Test(&helixHeap.oldGroupDeltaBundleSnap, b));
+        }
+        ArrayHeader *holder = (ArrayHeader *)helixLoadRef(&numaRoot);
+        HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(holder + 1);
+        for (size_t i = 0U; i < kSlots; i++) {
+            TestNode *n = (TestNode *)helixLoadRef(&slots[i]);
+            uint64_t expId = ((i % 17U) == 0U) ? (1119000ULL + (uint64_t)i)
+                                               : (1110000ULL + (uint64_t)i);
+            verifyNode(n, expId);
+        }
+    }
+    assert(atomic_load_explicit(&helixHeap.numaLocalRegionPops,
+                                memory_order_relaxed) +
+               atomic_load_explicit(&helixHeap.numaFallbackRegionPops,
+                                    memory_order_relaxed) >
+           0ULL);
+
+    // Restore single-node baseline and clean up roots/heap before inter-test
+    // guard runs.
+    helixStoreRef(&numaRoot, NULL);
+    scalanative_GC_remove_roots(&numaRoot, &numaRoot + 1);
+    quiesceBgGcBegin();
+    HelixHeap_ConfigureSyntheticNumaForTest(&helixHeap, 1U, 1U);
+    HelixActivePool_ResetAll(&helixHeap.activeYoungPool);
+    HelixActivePool_ResetAll(&helixHeap.activeOldCopyPool);
+    HelixActivePool_ResetAll(&helixHeap.activeOldLeafCopyPool);
+    HelixActivePool_ResetAll(&helixHeap.activeSurvivorCopyPool);
+    helixHeap.maxGroups = savedMaxGroups;
+    atomic_store_explicit(&helixHeap.verifyEnabled, savedVerify,
+                          memory_order_release);
+    quiesceBgGcEnd();
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    printf("  [Test 116] PASS (NUMA socket-disjoint striping, 6,272-region "
+           "196 GiB STW root bitmap, 64-card delta bundle & Verify OK)\n");
 }

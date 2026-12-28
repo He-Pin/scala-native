@@ -247,6 +247,10 @@ static inline void helixSwapOldDeltaCardsSTW(HelixHeap *heap) {
                           prevDelta, memory_order_release);
     atomic_store_explicit((_Atomic(uint8_t *) *)&heap->oldDeltaCards, nextDelta,
                           memory_order_release);
+    _Atomic(uint64_t) *prevBundle = heap->oldDeltaBundle.words;
+    _Atomic(uint64_t) *nextBundle = heap->oldGroupDeltaBundleSnap.words;
+    heap->oldGroupDeltaBundleSnap.words = prevBundle;
+    heap->oldDeltaBundle.words = nextBundle;
 }
 
 // O(1) swap of the active mutator `cardTable` with the zero-invariant

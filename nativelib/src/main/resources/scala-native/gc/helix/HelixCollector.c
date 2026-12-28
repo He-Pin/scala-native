@@ -825,7 +825,7 @@ static void rescuePinnedCSetSlotVisitor(HelixHeap *heap, void *slot,
     }
     if (ctx->csetTag == HELIX_CSET_OLD) {
         size_t sc = HelixHeap_CardIndex(heap, (uintptr_t)slot);
-        heap->oldDeltaCards[sc] = 1;
+        HelixHeap_MarkOldDeltaCard(heap, sc);
         HelixRegionState resSt = (HelixRegionState)atomic_load_explicit(
             &heap->regions[targetR].state, memory_order_relaxed);
         if (resSt == HELIX_REGION_YOUNG ||

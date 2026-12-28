@@ -2871,6 +2871,39 @@ static void scanCustomRoots(HelixRootScanCtx *ctx) {
 void HelixRoots_BuildReadOnlyYoungBits(HelixHeap *heap, uint32_t committed,
                                        uint64_t *youngBits) {
     size_t nWords = ((size_t)committed + 63u) >> 6;
+    if (LIKELY(heap->youngRegionBitmap != NULL &&
+               heap->rawPtrRegionBitmap != NULL)) {
+        // O(active Young + RAW_PTR words) summary scan: skips 64 clean
+        // Old/Humongous/Free regions per L1 bitmap word load (784 B total at
+        // 196 GiB = 6,272 regions, 0 descriptor cache misses on Old words).
+        for (size_t w = 0U; w < nWords; w++) {
+            uint64_t validMask =
+                HelixSwar_ValidWordMask64(committed, (uint32_t)w);
+            uint64_t cand = (atomic_load_explicit(&heap->youngRegionBitmap[w],
+                                                  memory_order_relaxed) |
+                             atomic_load_explicit(&heap->rawPtrRegionBitmap[w],
+                                                  memory_order_relaxed)) &
+                            validMask;
+            uint64_t outWord = 0ULL;
+            while (cand != 0ULL) {
+                unsigned bit = HelixSwar_Ctz64(cand);
+                cand = HelixSwar_ClearLowestBit64(cand);
+                uint32_t ri = ((uint32_t)w << 6) + (uint32_t)bit;
+                HelixRegion *rr = &heap->regions[ri];
+                HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                    &rr->state, memory_order_relaxed);
+                bool isRaw = HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_RAW_PTR);
+                if (((st == HELIX_REGION_YOUNG ||
+                      st == HELIX_REGION_YOUNG_SURVIVOR) &&
+                     (!HelixRegion_IsPinned(rr) || isRaw)) ||
+                    (st == HELIX_REGION_OLD && isRaw)) {
+                    outWord |= (1ULL << bit);
+                }
+            }
+            youngBits[w] = outWord;
+        }
+        return;
+    }
     memset(youngBits, 0, nWords * sizeof(uint64_t));
     for (uint32_t ri = 0; ri < committed; ri++) {
         HelixRegion *rr = &heap->regions[ri];
@@ -2907,11 +2940,19 @@ void HelixRoots_ScanAllCollectPrecise(HelixHeap *heap, bool pinRegions,
         rawYoungPtr = &rawYoungStack;
     }
     uint32_t committed = HelixHeap_CommittedRegions(heap);
-    uint64_t youngBits[HELIX_YOUNG_BITSET_WORDS];
-    bool useYoungBits = (filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
-                         committed <= HELIX_YOUNG_BITSET_MAX_REGIONS);
+    uint64_t stackYoungBits[HELIX_YOUNG_BITSET_WORDS];
+    uint64_t *youngBitsBuf = NULL;
+    if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+        if (LIKELY(heap->stwYoungRootBitmap != NULL &&
+                   committed <= heap->maxRegions)) {
+            youngBitsBuf = heap->stwYoungRootBitmap;
+        } else if (committed <= HELIX_YOUNG_BITSET_MAX_REGIONS) {
+            youngBitsBuf = stackYoungBits;
+        }
+    }
+    bool useYoungBits = (youngBitsBuf != NULL);
     if (useYoungBits) {
-        HelixRoots_BuildReadOnlyYoungBits(heap, committed, youngBits);
+        HelixRoots_BuildReadOnlyYoungBits(heap, committed, youngBitsBuf);
     }
     bool bdYoung = (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) && helixRootsBDEnabled();
     HelixRootScanCtx ctx = {.heap = heap,
@@ -2924,7 +2965,7 @@ void HelixRoots_ScanAllCollectPrecise(HelixHeap *heap, bool pinRegions,
                        .rawYoungStack = rawYoungPtr,
                        .bdYoung = bdYoung,
                        .useYoungBits = useYoungBits,
-                       .youngBits = useYoungBits ? youngBits : NULL,
+                       .youngBits = youngBitsBuf,
                        .scannedBytes = 0ULL,
                        .preciseOut = preciseOut,
                        .spPreciseDeferred = 0,
@@ -3024,11 +3065,19 @@ void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
         rawYoungPtr = &rawYoungStack;
     }
     uint32_t committed = HelixHeap_CommittedRegions(heap);
-    uint64_t youngBits[HELIX_YOUNG_BITSET_WORDS];
-    bool useYoungBits = (filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
-                         committed <= HELIX_YOUNG_BITSET_MAX_REGIONS);
+    uint64_t stackYoungBits[HELIX_YOUNG_BITSET_WORDS];
+    uint64_t *youngBitsBuf = NULL;
+    if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+        if (LIKELY(heap->stwYoungRootBitmap != NULL &&
+                   committed <= heap->maxRegions)) {
+            youngBitsBuf = heap->stwYoungRootBitmap;
+        } else if (committed <= HELIX_YOUNG_BITSET_MAX_REGIONS) {
+            youngBitsBuf = stackYoungBits;
+        }
+    }
+    bool useYoungBits = (youngBitsBuf != NULL);
     if (useYoungBits) {
-        HelixRoots_BuildReadOnlyYoungBits(heap, committed, youngBits);
+        HelixRoots_BuildReadOnlyYoungBits(heap, committed, youngBitsBuf);
     }
     HelixRootScanCtx ctx = {.heap = heap,
                        .committed = committed,
@@ -3040,7 +3089,7 @@ void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
                        .rawYoungStack = rawYoungPtr,
                        .bdYoung = false,
                        .useYoungBits = useYoungBits,
-                       .youngBits = useYoungBits ? youngBits : NULL,
+                       .youngBits = youngBitsBuf,
                        .scannedBytes = 0ULL};
 
     HelixRootScanCursor cursor;

@@ -1316,6 +1316,18 @@ static int clampUsefulThreads(size_t units) {
                                                 : (int)units;
 }
 
+static inline int helixScaleBwCapForNuma(const HelixHeap *heap, int t,
+                                         int singleNodeCap) {
+    if (LIKELY(heap->numaNodeCount <= 1U)) {
+        return singleNodeCap;
+    }
+    uint32_t scaled = (uint32_t)16U * heap->numaNodeCount;
+    if (scaled > (uint32_t)HELIX_MAX_GC_THREADS) {
+        scaled = (uint32_t)HELIX_MAX_GC_THREADS;
+    }
+    return t > (int)scaled ? (int)scaled : t;
+}
+
 static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
                                    size_t workUnits) {
     switch (task) {
@@ -1372,7 +1384,7 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         if (commBytes <= ((size_t)64U << 20) && t > compactCap) {
             t = compactCap;
         }
-        return t > 16 ? 16 : t;
+        return helixScaleBwCapForNuma(heap, t, t > 16 ? 16 : t);
     }
     case HELIX_TASK_OLD_UPDATE_REFS: {
         // Roofline-calibrated dirty-card pointer update fanout: 64B SIMD
@@ -1428,7 +1440,7 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         }
         int t = clampUsefulThreads(
             effCards > 0U ? ((effCards + 262143U) / 262144U) : 1U);
-        return t > 16 ? 16 : t;
+        return helixScaleBwCapForNuma(heap, t, t > 16 ? 16 : t);
     }
     case HELIX_TASK_OLD_DRAIN_LVB_COPIES: {
         size_t chunks = HelixWorkQueue_ChunkCount(&heap->oldLvbCopyQueue);
@@ -1448,7 +1460,7 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         int t = clampUsefulThreads(
             reclaimBytes > 0U ? ((reclaimBytes + stepBytes - 1U) / stepBytes)
                               : 1U);
-        return t > 16 ? 16 : t;
+        return helixScaleBwCapForNuma(heap, t, t > 16 ? 16 : t);
     }
     case HELIX_TASK_YOUNG_EVAC: {
         // Scale worker count with Young CSet + pinned regions + queued root
@@ -1596,7 +1608,7 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         }
         size_t needed = (size_t)(1ULL + ((weightedBytes - 1ULL) / stepBytes));
         int t = clampUsefulThreads(needed);
-        return t > 16 ? 16 : t;
+        return helixScaleBwCapForNuma(heap, t, t > 16 ? 16 : t);
     }
     case HELIX_TASK_OLD_PRECLEAR_METADATA: {
         // Roofline-calibrated pure DRAM write-BW Old metadata zeroing
@@ -1610,7 +1622,7 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
             return 1;
         }
         int t = clampUsefulThreads((clearBytes + stepBytes - 1U) / stepBytes);
-        return t > 16 ? 16 : t;
+        return helixScaleBwCapForNuma(heap, t, t > 16 ? 16 : t);
     }
     default:
         return HELIX_MAX_GC_THREADS;

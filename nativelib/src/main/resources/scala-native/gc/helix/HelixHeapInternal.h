@@ -230,6 +230,24 @@ static inline void helixUpdateRegionBitmaps(HelixHeap *heap, uint32_t id,
         atomic_fetch_and_explicit(&heap->youngRegionBitmap[w], ~bit,
                                   memory_order_acq_rel);
     }
+    if (LIKELY(heap->rawPtrRegionBitmap != NULL)) {
+        bool isRawPtr = !HelixRegion_IsInactiveState(st) &&
+                        (regionFlags & HELIX_REGION_FLAG_RAW_PTR) != 0U;
+        if (isRawPtr) {
+            atomic_fetch_or_explicit(&heap->rawPtrRegionBitmap[w], bit,
+                                     memory_order_acq_rel);
+        } else {
+            atomic_fetch_and_explicit(&heap->rawPtrRegionBitmap[w], ~bit,
+                                      memory_order_acq_rel);
+        }
+    }
+}
+
+static inline void helixMarkRawPtrRegionBitmap(HelixHeap *heap, uint32_t id) {
+    if (LIKELY(heap->rawPtrRegionBitmap != NULL)) {
+        atomic_fetch_or_explicit(&heap->rawPtrRegionBitmap[id >> 6],
+                                 1ULL << (id & 63U), memory_order_acq_rel);
+    }
 }
 
 // 1-cycle 64-region Fast Gear leap over non-scannable (FREE / RECLAIMING /

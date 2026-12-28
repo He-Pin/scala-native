@@ -1076,6 +1076,70 @@ HelixSimd_FindNextDirtyCardTriple(const uint8_t *a, const uint8_t *b,
 // loads (~6 cycles on the 98% clean-slice case) + a single post-load acquire
 // fence strictly when non-zero (synchronizing with release card writes from
 // concurrent late copies).
+// Single-table 64-card (full 64B cache-line = 32 KiB heap) `HELIX_CARD_DIRTY`
+// SIMD bitmask for Phase 4.3 `workerOldUpdateRefs` when
+// `oldGroupDeltaBundleSnap` proves `oldGroupDeltaSnap[c..c+63]` is all-zero
+// (eliminating 100% of cold delta-table DRAM loads on 196 GiB+ heaps). Returns
+// a 64-bit mask where bit `k` is 1 iff `snap[k] == HELIX_CARD_DIRTY (1)`.
+static inline uint64_t HelixSimd_SnapDirtyMask64(const uint8_t *snap) {
+#if defined(HELIX_SIMD_NEON) &&                                                \
+    (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+    uint8x16_t vOne = vdupq_n_u8(HELIX_CARD_DIRTY);
+    uint8x16_t m0 = vceqq_u8(vld1q_u8(snap + 0U), vOne);
+    uint8x16_t m1 = vceqq_u8(vld1q_u8(snap + 16U), vOne);
+    uint8x16_t m2 = vceqq_u8(vld1q_u8(snap + 32U), vOne);
+    uint8x16_t m3 = vceqq_u8(vld1q_u8(snap + 48U), vOne);
+    uint8x16_t any = vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3));
+    if (vmaxvq_u8(any) == 0U) {
+        return 0ULL;
+    }
+    atomic_thread_fence(memory_order_acquire);
+    static const uint8_t kBitPos[16] = {1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U,
+                                        1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U};
+    uint8x16_t bp = vld1q_u8(kBitPos);
+    uint8x16_t p01 = vpaddq_u8(vandq_u8(m0, bp), vandq_u8(m1, bp));
+    uint8x16_t p23 = vpaddq_u8(vandq_u8(m2, bp), vandq_u8(m3, bp));
+    uint8x16_t q0 = vpaddq_u8(p01, p23);
+    uint8x16_t r0 = vpaddq_u8(q0, q0);
+    return vgetq_lane_u64(vreinterpretq_u64_u8(r0), 0);
+#elif defined(HELIX_SIMD_AVX2)
+    __m256i vOne = _mm256_set1_epi8((char)HELIX_CARD_DIRTY);
+    __m256i s0 = _mm256_loadu_si256((const __m256i *)(snap + 0U));
+    __m256i s1 = _mm256_loadu_si256((const __m256i *)(snap + 32U));
+    uint32_t k0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(s0, vOne));
+    uint32_t k1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(s1, vOne));
+    uint64_t mask = (uint64_t)k0 | ((uint64_t)k1 << 32);
+    if (mask != 0ULL) {
+        atomic_thread_fence(memory_order_acquire);
+    }
+    return mask;
+#elif defined(HELIX_SIMD_SSE2)
+    __m128i vOne = _mm_set1_epi8((char)HELIX_CARD_DIRTY);
+    uint64_t mask = 0ULL;
+    for (uint32_t chunk = 0U; chunk < 4U; chunk++) {
+        size_t off = (size_t)chunk * 16U;
+        __m128i s = _mm_loadu_si128((const __m128i *)(snap + off));
+        uint32_t km =
+            ((uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(s, vOne))) & 0xFFFFU;
+        mask |= ((uint64_t)km) << (chunk * 16U);
+    }
+    if (mask != 0ULL) {
+        atomic_thread_fence(memory_order_acquire);
+    }
+    return mask;
+#else
+    uint64_t mask = 0ULL;
+    for (uint32_t k = 0U; k < 64U; k++) {
+        uint8_t sv = atomic_load_explicit((const _Atomic(uint8_t) *)&snap[k],
+                                          memory_order_acquire);
+        if (sv == HELIX_CARD_DIRTY) {
+            mask |= (1ULL << k);
+        }
+    }
+    return mask;
+#endif
+}
+
 static inline uint64_t HelixSimd_DeltaDirtyMask64(const uint8_t *snap,
                                                   const uint8_t *delta) {
 #if defined(HELIX_SIMD_NEON) &&                                                \

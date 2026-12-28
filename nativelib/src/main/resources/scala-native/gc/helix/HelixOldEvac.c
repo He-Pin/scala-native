@@ -733,33 +733,50 @@ void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
             }
         } else {
             size_t c = cur;
+            const bool hasDeltaBundleSnap =
+                (heap->oldGroupDeltaBundleSnap.words != NULL);
             while (c < sliceEnd) {
                 if ((c & 63U) == 0U && c + 64U <= sliceEnd) {
+                    size_t bundleIdx = c >> 6;
                     uint64_t rsetWord = atomic_load_explicit(
-                        &rset->words[c >> 6], memory_order_relaxed);
-                    if (rsetWord == 0ULL) {
-                        // Phase 4.3 Delta-to-RSet Demotion (64B hardware SIMD):
-                        // evaluate all 64 cards (`oldGroupCardSnapshot == 1 ||
-                        // oldGroupDeltaSnap != 0`) in 4x NEON / 2x AVX2 loads
-                        // (~6 cycles on clean 32 KiB slices, skipping carried-
-                        // over `HELIX_CARD_YOUNG_ONLY (2)` cards) and iterate
-                        // strictly over dirty bit indices via `ctz64`.
-                        uint64_t dirtyMask = HelixSimd_DeltaDirtyMask64(
-                            &heap->oldGroupCardSnapshot[c],
-                            &heap->oldGroupDeltaSnap[c]);
-                        while (dirtyMask != 0ULL) {
-                            unsigned k = HelixSwar_Ctz64(dirtyMask);
-                            dirtyMask = HelixSwar_ClearLowestBit64(dirtyMask);
-                            localCardsScanned++;
+                        &rset->words[bundleIdx], memory_order_relaxed);
+                    bool deltaBundleDirty =
+                        !hasDeltaBundleSnap ||
+                        HelixBitmap_TestRelaxed(&heap->oldGroupDeltaBundleSnap,
+                                                bundleIdx);
+                    // Hierarchical 64-card (32 KiB) delta bundle skip:
+                    // when `oldGroupDeltaBundleSnap[c >> 6] == 0`, skip reading
+                    // `oldGroupDeltaSnap[c..c+63]` from DRAM completely (saving
+                    // 392 MiB/group on 196 GiB heaps) and evaluate all 64 cards
+                    // (`dirtyMask | rsetWord`) in ascending bit order via
+                    // ctz64.
+                    uint64_t dirtyMask =
+                        deltaBundleDirty ? HelixSimd_DeltaDirtyMask64(
+                                               &heap->oldGroupCardSnapshot[c],
+                                               &heap->oldGroupDeltaSnap[c])
+                                         : HelixSimd_SnapDirtyMask64(
+                                               &heap->oldGroupCardSnapshot[c]);
+                    uint64_t unionMask = dirtyMask | rsetWord;
+                    while (unionMask != 0ULL) {
+                        unsigned k = HelixSwar_Ctz64(unionMask);
+                        uint64_t bit = 1ULL << k;
+                        unionMask &= ~bit;
+                        localCardsScanned++;
+                        if ((dirtyMask & bit) != 0ULL) {
                             localDeltaCardsScanned++;
                             scanCardPreciseSlots(
                                 heap, c + (size_t)k, 0, true,
                                 HELIX_VISIT_ALL_REFS_FOR_UPDATE,
                                 updateOldGroupSlotVisitor, &deltaCtx);
+                        } else {
+                            scanCardPreciseSlots(
+                                heap, c + (size_t)k, 0, true,
+                                HELIX_VISIT_ALL_REFS_FOR_UPDATE,
+                                updateOldGroupSlotVisitor, &rsetCtx);
                         }
-                        c += 64U;
-                        continue;
                     }
+                    c += 64U;
+                    continue;
                 }
 
                 uint8_t snapVal = atomic_load_explicit(
@@ -949,23 +966,23 @@ enum {
     HELIX_OLD_MERGE_QUANTUM_CARDS = (1U << HELIX_OLD_MERGE_QUANTUM_SHIFT)
 };
 
-static INLINE void
-processOldMergeCardRange(size_t cStart, size_t cEnd, uint8_t *drainCards,
-                         uint8_t *snapCards, uint8_t *deltaSnapCards,
-                         uint8_t *deltaCards, uint8_t *activeCards,
-                         uint64_t *outCardsScanned) {
-    if (cStart >= cEnd) {
-        return;
-    }
-    *outCardsScanned += (uint64_t)(cEnd - cStart);
+static INLINE void processOldMergeCardSlice(HelixHeap *heap, size_t cStart,
+                                            size_t cEnd, bool hasDeltaInBundle,
+                                            uint8_t *drainCards,
+                                            uint8_t *snapCards,
+                                            uint8_t *deltaSnapCards,
+                                            uint8_t *activeCards) {
     size_t c = cStart;
     while (c < cEnd) {
-        c = HelixSimd_FindNextDirtyCardTriple(drainCards, snapCards,
-                                              deltaSnapCards, c, cEnd);
+        c = hasDeltaInBundle
+                ? HelixSimd_FindNextDirtyCardTriple(drainCards, snapCards,
+                                                    deltaSnapCards, c, cEnd)
+                : HelixSimd_FindNextDirtyCardPair(drainCards, snapCards, c,
+                                                  cEnd);
         if (c >= cEnd) {
             break;
         }
-        if (deltaSnapCards[c] != HELIX_CARD_CLEAN) {
+        if (hasDeltaInBundle && deltaSnapCards[c] != HELIX_CARD_CLEAN) {
             deltaSnapCards[c] = HELIX_CARD_CLEAN;
         }
         bool preserveYoung = false;
@@ -973,8 +990,7 @@ processOldMergeCardRange(size_t cStart, size_t cEnd, uint8_t *drainCards,
         if (dv != HELIX_CARD_CLEAN) {
             drainCards[c] = HELIX_CARD_CLEAN;
             if (dv == HELIX_CARD_DIRTY) {
-                atomic_store_explicit((_Atomic(uint8_t) *)&deltaCards[c],
-                                      HELIX_CARD_DIRTY, memory_order_release);
+                HelixHeap_MarkOldDeltaCard(heap, c);
             }
             preserveYoung = true;
         }
@@ -986,6 +1002,30 @@ processOldMergeCardRange(size_t cStart, size_t cEnd, uint8_t *drainCards,
             HelixBarrier_MarkCardYoungOnly(activeCards, c);
         }
         c++;
+    }
+}
+
+static INLINE void
+processOldMergeCardRange(HelixHeap *heap, size_t cStart, size_t cEnd,
+                         uint8_t *drainCards, uint8_t *snapCards,
+                         uint8_t *deltaSnapCards, uint8_t *deltaCards,
+                         uint8_t *activeCards, uint64_t *outCardsScanned) {
+    (void)deltaCards;
+    if (cStart >= cEnd) {
+        return;
+    }
+    *outCardsScanned += (uint64_t)(cEnd - cStart);
+    const bool hasBundle = (heap->oldGroupDeltaBundleSnap.words != NULL);
+    size_t cur = cStart;
+    while (cur < cEnd) {
+        size_t nextBoundary = (cur & ~(size_t)63U) + 64U;
+        size_t subEnd = (nextBoundary < cEnd) ? nextBoundary : cEnd;
+        bool bundleDirty =
+            !hasBundle ||
+            HelixBitmap_TestRelaxed(&heap->oldGroupDeltaBundleSnap, cur >> 6);
+        processOldMergeCardSlice(heap, cur, subEnd, bundleDirty, drainCards,
+                                 snapCards, deltaSnapCards, activeCards);
+        cur = subEnd;
     }
 }
 
@@ -1025,7 +1065,7 @@ static INLINE void processOldMergeCardsQuantum(
     if (cEnd > regionEndCard) {
         cEnd = regionEndCard;
     }
-    processOldMergeCardRange(cStart, cEnd, drainCards, snapCards,
+    processOldMergeCardRange(heap, cStart, cEnd, drainCards, snapCards,
                              deltaSnapCards, deltaCards, activeCards,
                              outCardsScanned);
 }
@@ -1175,7 +1215,7 @@ void helix_workerOldMergeCards(HelixHeap *heap, int workerId) {
             // a region boundary even on 16–32 KiB micro-regions.
             assert(cur < claimEnd && claimEnd <= regionEndCard &&
                    (((claimEnd - 1U) >> cardsPerRegionShift) == rIdx));
-            processOldMergeCardRange(cur, claimEnd, drainCards, snapCards,
+            processOldMergeCardRange(heap, cur, claimEnd, drainCards, snapCards,
                                      deltaSnapCards, deltaCards, activeCards,
                                      &localCardsScanned);
             continue;
@@ -1421,6 +1461,28 @@ static void helix_clearOldMetadataRegionRange(HelixHeap *heap,
            spans * sizeof(*heap->spanQueueState));
     HelixCRDT_ClearCardRange(&heap->crdt, startC, endC);
     memset(heap->oldGroupDeltaSnap + startC, 0, cards);
+    if (heap->oldDeltaBundle.words != NULL && endC > startC) {
+        // Clear 64-card (32 KiB) bundle bits whose entire 64-card span lies
+        // inside [startC, endC). Exact 1:1 for all regionSize >= 32 KiB; on
+        // 16 KiB micro-regions (32 cards), keeps a shared 2-region bundle bit
+        // conservatively set so an active sibling micro-region never races.
+        size_t alignedStartB = (startC + 63U) >> 6;
+        size_t alignedEndB = endC >> 6;
+        if (alignedStartB < alignedEndB) {
+            if ((alignedStartB & 63U) == 0U && (alignedEndB & 63U) == 0U) {
+                HelixBitmap_ClearAlignedRange(&heap->oldDeltaBundle,
+                                              alignedStartB, alignedEndB);
+                HelixBitmap_ClearAlignedRange(&heap->oldGroupDeltaBundleSnap,
+                                              alignedStartB, alignedEndB);
+            } else {
+                for (size_t b = alignedStartB; b < alignedEndB; b++) {
+                    HelixBitmap_ClearBitAtomic(&heap->oldDeltaBundle, b);
+                    HelixBitmap_ClearBitAtomic(&heap->oldGroupDeltaBundleSnap,
+                                               b);
+                }
+            }
+        }
+    }
     memset(heap->oldGroupDrainCards + startC, 0, cards);
     memset(heap->oldGroupCardSnapshot + startC, 0, cards);
 #if defined(HELIX_SIMD_TSAN)
@@ -2109,6 +2171,14 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
         memset(heap->oldDeltaCards + preCards, 0, committedCards - preCards);
         memset(heap->oldGroupDeltaSnap + preCards, 0,
                committedCards - preCards);
+        if (heap->oldDeltaBundle.words != NULL) {
+            size_t preB = (preCards + 63U) >> 6;
+            size_t commB = (committedCards + 63U) >> 6;
+            for (size_t b = preB; b < commB; b++) {
+                HelixBitmap_ClearBitAtomic(&heap->oldDeltaBundle, b);
+                HelixBitmap_ClearBitAtomic(&heap->oldGroupDeltaBundleSnap, b);
+            }
+        }
         memset(heap->oldGroupDrainCards + preCards, 0,
                committedCards - preCards);
         memset(heap->oldGroupCardSnapshot + preCards, 0,
@@ -3373,8 +3443,8 @@ final_mark_in_stw:;
                             if (usedCards > 0U) {
                                 size_t startCard =
                                     HelixHeap_CardIndex(heap, rBase);
-                                memset(&heap->oldDeltaCards[startCard],
-                                       HELIX_CARD_DIRTY, usedCards);
+                                HelixHeap_MarkOldDeltaCardRange(heap, startCard,
+                                                                usedCards);
                             }
                         }
                     }
@@ -3466,6 +3536,18 @@ final_mark_in_stw:;
                 HelixHeap_FinishDeferredReclaim(
                     heap, heap->oldReclaimIds + earlyGroupReclaim,
                     deferredGroupReclaim - earlyGroupReclaim, true);
+            }
+            if (heap->oldGroupDeltaBundleSnap.words != NULL) {
+                size_t mergedBundleWords =
+                    (((mergeCards + 63U) >> 6) + 63U) >> 6;
+                if (mergedBundleWords >
+                    heap->oldGroupDeltaBundleSnap.wordCount) {
+                    mergedBundleWords = heap->oldGroupDeltaBundleSnap.wordCount;
+                }
+                if (mergedBundleWords > 0U) {
+                    memset((void *)heap->oldGroupDeltaBundleSnap.words, 0,
+                           mergedBundleWords * sizeof(uint64_t));
+                }
             }
             HelixHeap_RefillEmergencyReserve(heap);
             atomic_store_explicit(&heap->oldGroupEvacActive, false,

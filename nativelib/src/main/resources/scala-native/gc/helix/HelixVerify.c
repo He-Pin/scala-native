@@ -1339,10 +1339,16 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             uint64_t yb = atomic_load_explicit(&heap->youngRegionBitmap[w],
                                                memory_order_relaxed) &
                           checkMask;
-            if (sb != 0ULL || yb != 0ULL) {
+            uint64_t rb =
+                (heap->rawPtrRegionBitmap != NULL)
+                    ? (atomic_load_explicit(&heap->rawPtrRegionBitmap[w],
+                                            memory_order_relaxed) &
+                       checkMask)
+                    : 0ULL;
+            if (sb != 0ULL || yb != 0ULL || rb != 0ULL) {
                 regErr = "stale summary bitmap bit >= committedRegions";
                 regErrA = w;
-                regErrB = (uintptr_t)(sb | yb);
+                regErrB = (uintptr_t)(sb | yb | rb);
                 break;
             }
         }
@@ -1364,7 +1370,7 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
         HELIX_REGION_FLAG_LEAF | HELIX_REGION_FLAG_LEAF_HIT |
         HELIX_REGION_FLAG_HAS_FORWARDED | HELIX_REGION_FLAG_SUPER_HEAD |
         HELIX_REGION_FLAG_SUPER_CONT | HELIX_REGION_FLAG_RAW_PTR |
-        HELIX_REGION_FLAG_YOUNG_FULL_SCAN;
+        HELIX_REGION_FLAG_YOUNG_FULL_SCAN | HELIX_REGION_FLAG_NUMA_INTERLEAVED;
 
     for (uint32_t rId = 0U; rId < committed && regErr == NULL; rId++) {
         HelixRegion *r = &heap->regions[rId];
@@ -1394,8 +1400,20 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
         bool inYoungBm = (atomic_load_explicit(&heap->youngRegionBitmap[w],
                                                memory_order_relaxed) &
                           bit) != 0ULL;
+        bool inRawPtrBm = (heap->rawPtrRegionBitmap != NULL) &&
+                          ((atomic_load_explicit(&heap->rawPtrRegionBitmap[w],
+                                                 memory_order_relaxed) &
+                            bit) != 0ULL);
         uint32_t flags =
             atomic_load_explicit(&r->regionFlags, memory_order_relaxed);
+        bool expectRawPtrBm = !HelixRegion_IsInactiveState(st) &&
+                              ((flags & HELIX_REGION_FLAG_RAW_PTR) != 0U);
+        if (heap->rawPtrRegionBitmap != NULL && inRawPtrBm != expectRawPtrBm) {
+            regErr = "rawPtrRegionBitmap parity mismatch with state/RAW_PTR";
+            regErrA = rId;
+            regErrB = flags;
+            break;
+        }
         uint8_t cset = heap->csetTable[rId];
 
         if (rId < activeHumEnd && st != HELIX_REGION_HUMONGOUS_CONT) {
@@ -1782,6 +1800,62 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             }
             if (regErr != NULL) {
                 break;
+            }
+        }
+    }
+
+    // 1e2. 64-card Old delta bundle conservative superset soundness:
+    //      For every active non-inactive region, any non-zero card in
+    //      `oldDeltaCards` (or `oldGroupDeltaSnap`) MUST have its 64-card
+    //      summary bit set in `oldDeltaBundle` (or `oldGroupDeltaBundleSnap`).
+    if (regErr == NULL && HelixHeap_HasOldMetadata(heap)) {
+        const uint32_t cprShift = heap->regionShift - HELIX_CARD_SHIFT;
+        const size_t cardsPerReg = (size_t)1U << cprShift;
+        for (uint32_t rId = 0U; rId < committed && regErr == NULL; rId++) {
+            HelixRegionState rst = (HelixRegionState)atomic_load_explicit(
+                &heap->regions[rId].state, memory_order_relaxed);
+            if (HelixRegion_IsInactiveState(rst) &&
+                (cntReclaiming > 0U || phase != HELIX_VERIFY_FULL_STW)) {
+                continue;
+            }
+            size_t rStartC = (size_t)rId << cprShift;
+            size_t rEndC = rStartC + cardsPerReg;
+            if (heap->oldDeltaCards != NULL &&
+                heap->oldDeltaBundle.words != NULL) {
+                for (size_t c = rStartC; c < rEndC;) {
+                    c = HelixSimd_FindNextDirtyCard(heap->oldDeltaCards, c,
+                                                    rEndC);
+                    if (c >= rEndC) {
+                        break;
+                    }
+                    if (!HelixBitmap_Test(&heap->oldDeltaBundle, c >> 6)) {
+                        regErr =
+                            "dirty oldDeltaCards missing oldDeltaBundle bit";
+                        regErrA = (uint32_t)rId;
+                        regErrB = c;
+                        break;
+                    }
+                    c = (c & ~(size_t)63U) + 64U;
+                }
+            }
+            if (regErr == NULL && heap->oldGroupDeltaSnap != NULL &&
+                heap->oldGroupDeltaBundleSnap.words != NULL) {
+                for (size_t c = rStartC; c < rEndC;) {
+                    c = HelixSimd_FindNextDirtyCard(heap->oldGroupDeltaSnap, c,
+                                                    rEndC);
+                    if (c >= rEndC) {
+                        break;
+                    }
+                    if (!HelixBitmap_Test(&heap->oldGroupDeltaBundleSnap,
+                                          c >> 6)) {
+                        regErr = "dirty oldGroupDeltaSnap missing "
+                                 "oldGroupDeltaBundleSnap bit";
+                        regErrA = (uint32_t)rId;
+                        regErrB = c;
+                        break;
+                    }
+                    c = (c & ~(size_t)63U) + 64U;
+                }
             }
         }
     }

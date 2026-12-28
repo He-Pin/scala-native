@@ -175,11 +175,7 @@ static inline void HelixBarrier_MarkCardsRange(HelixHeap *heap, uintptr_t addr,
     for (size_t c = startCard; c <= endCard; c++) {
         atomic_store_explicit((_Atomic(uint8_t) *)&heap->cardTable[c], 1,
                               memory_order_relaxed);
-        if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
-                                 memory_order_relaxed) == 0) {
-            atomic_store_explicit((_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
-                                  1, memory_order_release);
-        }
+        HelixHeap_MarkOldDeltaCard(heap, c);
     }
 }
 

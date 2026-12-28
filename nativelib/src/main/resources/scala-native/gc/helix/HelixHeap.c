@@ -39,6 +39,9 @@
 #endif
 #ifdef __linux__
 #include <sched.h>
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+#include <sys/syscall.h>
+#endif
 #elif defined(__FreeBSD__)
 #include <sys/param.h>
 #if defined(__FreeBSD_version) && (__FreeBSD_version >= 1301000)
@@ -172,7 +175,457 @@ int HelixHeap_CurrentCpuId(void) {
 #endif
 }
 
+// =============================================================================
+// Clean-Room Zero-LGPL Multi-Socket NUMA Discovery & Raw Linux UAPI SYS_mbind
+// =============================================================================
+// Uses Linux kernel UAPI syscall ABI (`GPL-2.0 WITH Linux-syscall-note`)
+// directly via raw Linux UAPI syscalls without external userspace libraries,
+// respecting container/cgroup `Mems_allowed_list` and degrading cleanly on
+// seccomp `EPERM` or non-Linux OS.
+#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED) &&       \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+#ifndef HELIX_LINUX_MPOL_DEFAULT
+#define HELIX_LINUX_MPOL_DEFAULT 0
+#define HELIX_LINUX_MPOL_PREFERRED 1
+#define HELIX_LINUX_MPOL_INTERLEAVE 3
+#endif
+
+#if !defined(SYS_mbind)
+#if defined(__NR_mbind)
+#define SYS_mbind __NR_mbind
+#elif defined(__x86_64__)
+#define SYS_mbind 237
+#elif defined(__aarch64__) || defined(__riscv)
+#define SYS_mbind 235
+#elif defined(__i386__)
+#define SYS_mbind 274
+#endif
+#endif
+
+static bool helixReadSmallTextFile(const char *path, char *buf, size_t cap) {
+    if (buf == NULL || cap < 2U) {
+        return false;
+    }
+    buf[0] = '\0';
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) {
+        return false;
+    }
+    size_t n = fread(buf, 1U, cap - 1U, fp);
+    fclose(fp);
+    buf[n] = '\0';
+    return n > 0U;
+}
+
+static uint32_t helixDiscoverLinuxAllowedNodes(uint16_t *outNodes,
+                                               uint32_t maxNodes) {
+    char buf[4096];
+    FILE *fp = fopen("/proc/self/status", "r");
+    if (fp != NULL) {
+        while (fgets(buf, (int)sizeof(buf), fp) != NULL) {
+            if (strncmp(buf, "Mems_allowed_list:", 18U) == 0) {
+                fclose(fp);
+                return HelixPolicy_ParseLinuxRangeList(buf + 18U, 64U, outNodes,
+                                                       maxNodes);
+            }
+        }
+        fclose(fp);
+    }
+    if (helixReadSmallTextFile("/sys/devices/system/node/online", buf,
+                               sizeof(buf))) {
+        return HelixPolicy_ParseLinuxRangeList(buf, 64U, outNodes, maxNodes);
+    }
+    return 0U;
+}
+
+static bool helixRawLinuxMbind(HelixHeap *heap, void *addr, size_t len,
+                               int mode, unsigned long nodemask) {
+#if defined(SYS_mbind)
+    if (!atomic_load_explicit(&heap->numaMbindSupported,
+                              memory_order_relaxed) ||
+        addr == NULL || len == 0U) {
+        return false;
+    }
+    size_t pageSize = (size_t)getPageSize();
+    if (pageSize < 4096U) {
+        pageSize = 4096U;
+    }
+    uintptr_t start = Helix_AlignUp((uintptr_t)addr, pageSize);
+    uintptr_t rawEnd = (uintptr_t)addr + len;
+    if (rawEnd <= start) {
+        return false;
+    }
+    uintptr_t end = rawEnd & ~(uintptr_t)(pageSize - 1U);
+    if (end <= start) {
+        return false;
+    }
+    // Linux kernel `mm/mempolicy.c:get_nodes()` decrements `--maxnode` BEFORE
+    // checking `maxnode == 0` and computing `BITS_TO_LONGS(maxnode)`. Passing
+    // `sizeof(unsigned long) * 8` (`64` on LP64, `32` on ILP32) yields
+    // `--maxnode = 63` (or `31`), copying exactly 1 `unsigned long` word from
+    // `&nodemask` with zero `-EINVAL` and zero stack overread.
+    const unsigned long *maskPtr =
+        (mode == HELIX_LINUX_MPOL_DEFAULT) ? NULL : &nodemask;
+    const unsigned long maxNodeArg =
+        (mode == HELIX_LINUX_MPOL_DEFAULT)
+            ? 0UL
+            : (unsigned long)(sizeof(unsigned long) * 8U);
+    int savedErrno = errno;
+    long rc = syscall(SYS_mbind, (void *)start, (unsigned long)(end - start),
+                      mode, maskPtr, maxNodeArg, 0U);
+    int err = errno;
+    errno = savedErrno;
+    if (rc == 0L) {
+        atomic_fetch_add_explicit(&heap->numaMbindCalls, 1ULL,
+                                  memory_order_relaxed);
+        return true;
+    }
+    if (err == EPERM || err == ENOSYS || err == ENOTSUP) {
+        atomic_store_explicit(&heap->numaMbindSupported, false,
+                              memory_order_relaxed);
+    }
+    return false;
+#else
+    (void)heap;
+    (void)addr;
+    (void)len;
+    (void)mode;
+    (void)nodemask;
+    return false;
+#endif
+}
+static unsigned long helixNumaAllNodesMask(const HelixHeap *heap) {
+    unsigned long mask = 0UL;
+    const uint32_t maxBit = (uint32_t)(sizeof(unsigned long) * 8U - 1U);
+    for (uint32_t s = 0U; s < heap->numaNodeCount; s++) {
+        uint16_t phys = heap->numaPhysNodeIds[s];
+        if (phys < maxBit) {
+            mask |= (1UL << phys);
+        }
+    }
+    return mask;
+}
+#endif // __linux__ && MT && !NO_MMU
+
+static bool helixNumaBindRangeInterleaved(HelixHeap *heap, void *addr,
+                                          size_t len) {
+#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED) &&       \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    if (heap == NULL || heap->numaNodeCount <= 1U ||
+        !atomic_load_explicit(&heap->numaMbindSupported,
+                              memory_order_relaxed)) {
+        return false;
+    }
+    unsigned long mask = helixNumaAllNodesMask(heap);
+    if (mask == 0UL) {
+        return false;
+    }
+    return helixRawLinuxMbind(heap, addr, len, HELIX_LINUX_MPOL_INTERLEAVE,
+                              mask);
+#else
+    (void)heap;
+    (void)addr;
+    (void)len;
+    return false;
+#endif
+}
+
+static void helixNumaBindRegionSpan(HelixHeap *heap, uint32_t startRegion,
+                                    uint32_t regionCount) {
+#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED) &&       \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    if (heap == NULL || regionCount == 0U || heap->numaNodeCount <= 1U ||
+        !atomic_load_explicit(&heap->numaMbindSupported,
+                              memory_order_relaxed)) {
+        return;
+    }
+    if (heap->numaPolicyMode == HELIX_NUMA_MODE_INTERLEAVE) {
+        uintptr_t base =
+            HelixRegion_Base(heap->heapBase, heap->regionShift, startRegion);
+        (void)helixNumaBindRangeInterleaved(
+            heap, (void *)base, (size_t)regionCount * heap->regionSize);
+        return;
+    }
+    if (heap->numaPolicyMode != HELIX_NUMA_MODE_PREFERRED) {
+        return;
+    }
+    const uint32_t maxBit = (uint32_t)(sizeof(unsigned long) * 8U - 1U);
+    uint32_t endRegion = startRegion + regionCount;
+    uint32_t cur = startRegion;
+    while (cur < endRegion) {
+        uint32_t slot = HelixPolicy_NumaSlotForRegion(cur, heap->numaBlockShift,
+                                                      heap->numaNodeCount);
+        uint32_t runEnd = cur + 1U;
+        while (runEnd < endRegion &&
+               HelixPolicy_NumaSlotForRegion(runEnd, heap->numaBlockShift,
+                                             heap->numaNodeCount) == slot) {
+            runEnd++;
+        }
+        uint16_t phys = heap->numaPhysNodeIds[slot];
+        if (phys < maxBit) {
+            uintptr_t base =
+                HelixRegion_Base(heap->heapBase, heap->regionShift, cur);
+            size_t bytes = (size_t)(runEnd - cur) * heap->regionSize;
+            if (!helixRawLinuxMbind(heap, (void *)base, bytes,
+                                    HELIX_LINUX_MPOL_PREFERRED,
+                                    (1UL << phys))) {
+                if (!atomic_load_explicit(&heap->numaMbindSupported,
+                                          memory_order_relaxed)) {
+                    break;
+                }
+            }
+        }
+        cur = runEnd;
+    }
+#else
+    (void)heap;
+    (void)startRegion;
+    (void)regionCount;
+#endif
+}
+
+static void helixNumaRestoreRegionPreferred(HelixHeap *heap,
+                                            uint32_t regionId) {
+    HelixRegion *r = &heap->regions[regionId];
+    if (!HelixRegion_HasFlagRelaxed(r, HELIX_REGION_FLAG_NUMA_INTERLEAVED)) {
+        return;
+    }
+    helixNumaBindRegionSpan(heap, regionId, 1U);
+    HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_NUMA_INTERLEAVED);
+}
+
+void HelixHeap_ConfigureSyntheticNumaForTest(HelixHeap *heap,
+                                             uint32_t nodeCount,
+                                             uint32_t cpusPerSocketBlock) {
+    if (heap == NULL) {
+        return;
+    }
+    memset(heap->numaCpuToSlot, -1, sizeof(heap->numaCpuToSlot));
+    memset(heap->numaCpuLocalRank, 0, sizeof(heap->numaCpuLocalRank));
+    memset(heap->numaPhysNodeIds, 0, sizeof(heap->numaPhysNodeIds));
+    if (nodeCount <= 1U) {
+        heap->numaNodeCount = 1U;
+        heap->numaPolicyMode = HELIX_NUMA_MODE_OFF;
+        atomic_store_explicit(&heap->numaMbindSupported, false,
+                              memory_order_relaxed);
+        heap->numaBlockShift =
+            HelixPolicy_ChooseNumaBlockShift(heap->regionSize);
+        HelixPolicy_BuildNumaWordMasks(1U, heap->numaBlockShift,
+                                       heap->numaWordMasks);
+        return;
+    }
+    if (nodeCount > HELIX_NUMA_MAX_NODES) {
+        nodeCount = HELIX_NUMA_MAX_NODES;
+    }
+    if (cpusPerSocketBlock == 0U) {
+        cpusPerSocketBlock = 8U;
+    }
+    heap->numaNodeCount = nodeCount;
+    heap->numaPolicyMode = HELIX_NUMA_MODE_SIMULATED;
+    atomic_store_explicit(&heap->numaMbindSupported, false,
+                          memory_order_relaxed);
+    heap->numaBlockShift = HelixPolicy_ChooseNumaBlockShift(heap->regionSize);
+    for (uint32_t s = 0U; s < nodeCount; s++) {
+        heap->numaPhysNodeIds[s] = (uint16_t)s;
+    }
+    uint8_t rankPerSlot[HELIX_NUMA_MAX_NODES];
+    memset(rankPerSlot, 0, sizeof(rankPerSlot));
+    for (uint32_t c = 0U; c < HELIX_NUMA_MAX_CPUS; c++) {
+        uint32_t slot = (c / cpusPerSocketBlock) % nodeCount;
+        heap->numaCpuToSlot[c] = (int8_t)slot;
+        heap->numaCpuLocalRank[c] = rankPerSlot[slot];
+        if (rankPerSlot[slot] < 255U) {
+            rankPerSlot[slot]++;
+        }
+    }
+    HelixPolicy_BuildNumaWordMasks(nodeCount, heap->numaBlockShift,
+                                   heap->numaWordMasks);
+}
+
+static void helixInitNumaTopology(HelixHeap *heap,
+                                  const HelixBackingStore *store,
+                                  size_t regionSize) {
+    heap->numaNodeCount = 1U;
+    heap->numaBlockShift = HelixPolicy_ChooseNumaBlockShift(regionSize);
+    heap->numaPolicyMode = HELIX_NUMA_MODE_OFF;
+    atomic_init(&heap->numaMbindSupported, false);
+    memset(heap->numaPhysNodeIds, 0, sizeof(heap->numaPhysNodeIds));
+    memset(heap->numaCpuToSlot, -1, sizeof(heap->numaCpuToSlot));
+    memset(heap->numaCpuLocalRank, 0, sizeof(heap->numaCpuLocalRank));
+    HelixPolicy_BuildNumaWordMasks(1U, heap->numaBlockShift,
+                                   heap->numaWordMasks);
+
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    if (store == NULL || !store->supportsVirtualOvercommit) {
+        return;
+    }
+    const char *numaEnv = getenv("GC_HELIX_NUMA");
+    bool wantInterleave = false;
+    if (numaEnv != NULL && numaEnv[0] != '\0') {
+        if (strcmp(numaEnv, "0") == 0 || strcmp(numaEnv, "false") == 0 ||
+            strcmp(numaEnv, "FALSE") == 0 || strcmp(numaEnv, "off") == 0 ||
+            strcmp(numaEnv, "OFF") == 0 || strcmp(numaEnv, "none") == 0 ||
+            strcmp(numaEnv, "NONE") == 0) {
+            return;
+        }
+        if (strncmp(numaEnv, "sim:", 4U) == 0) {
+            char *endp = NULL;
+            unsigned long simN = strtoul(numaEnv + 4U, &endp, 10);
+            if (endp != numaEnv + 4U && simN >= 2UL) {
+                uint32_t clampedN = (simN > (unsigned long)HELIX_NUMA_MAX_NODES)
+                                        ? HELIX_NUMA_MAX_NODES
+                                        : (uint32_t)simN;
+                uint32_t nprocs = (heap->resolvedNprocs > 1)
+                                      ? (uint32_t)heap->resolvedNprocs
+                                      : (clampedN * 4U);
+                uint32_t blockCpus = nprocs / clampedN;
+                if (blockCpus < 1U) {
+                    blockCpus = 1U;
+                }
+                HelixHeap_ConfigureSyntheticNumaForTest(heap, clampedN,
+                                                        blockCpus);
+            }
+            return;
+        }
+        if (strcmp(numaEnv, "interleave") == 0 ||
+            strcmp(numaEnv, "INTERLEAVE") == 0) {
+            wantInterleave = true;
+        }
+    }
+#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+    uint16_t rawNodes[HELIX_NUMA_MAX_NODES];
+    uint32_t rawCount =
+        helixDiscoverLinuxAllowedNodes(rawNodes, HELIX_NUMA_MAX_NODES);
+    if (rawCount <= 1U) {
+        return;
+    }
+    cpu_set_t affSet;
+    CPU_ZERO(&affSet);
+    bool hasAff = (sched_getaffinity(0, sizeof(affSet), &affSet) == 0);
+    uint16_t activeNodes[HELIX_NUMA_MAX_NODES];
+    uint32_t activeCount = 0U;
+    bool anySysfsCpulist = false;
+    for (uint32_t i = 0U; i < rawCount && activeCount < HELIX_NUMA_MAX_NODES;
+         i++) {
+        uint16_t phys = rawNodes[i];
+        char path[128];
+        char cpuBuf[2048];
+        snprintf(path, sizeof(path), "/sys/devices/system/node/node%u/cpulist",
+                 (unsigned)phys);
+        if (!helixReadSmallTextFile(path, cpuBuf, sizeof(cpuBuf))) {
+            continue;
+        }
+        anySysfsCpulist = true;
+        uint16_t nodeCpus[HELIX_NUMA_MAX_CPUS];
+        uint32_t nCpus = HelixPolicy_ParseLinuxRangeList(
+            cpuBuf, HELIX_NUMA_MAX_CPUS, nodeCpus, HELIX_NUMA_MAX_CPUS);
+        uint32_t usableOnNode = 0U;
+        for (uint32_t k = 0U; k < nCpus; k++) {
+            uint16_t c = nodeCpus[k];
+            if (!hasAff || (c < CPU_SETSIZE && CPU_ISSET((int)c, &affSet))) {
+                usableOnNode++;
+            }
+        }
+        if (usableOnNode == 0U && nCpus > 0U && hasAff) {
+            // Container cpuset restricted CPUs to a subset of memory-allowed
+            // nodes: keep memory-allowed nodes that still own physical RAM, or
+            // map physical CPUs unconditionally so cross-socket memory nodes
+            // remain usable if needed.
+            continue;
+        }
+        uint32_t slot = activeCount++;
+        activeNodes[slot] = phys;
+        uint8_t rank = 0U;
+        for (uint32_t k = 0U; k < nCpus; k++) {
+            uint16_t c = nodeCpus[k];
+            if (c < HELIX_NUMA_MAX_CPUS) {
+                heap->numaCpuToSlot[c] = (int8_t)slot;
+                heap->numaCpuLocalRank[c] = rank;
+                if (rank < 255U) {
+                    rank++;
+                }
+            }
+        }
+    }
+    if (!anySysfsCpulist) {
+        // Minimal chroot without /sys mounted: retain Mems_allowed_list nodes.
+        for (uint32_t i = 0U; i < rawCount && i < HELIX_NUMA_MAX_NODES; i++) {
+            activeNodes[activeCount++] = rawNodes[i];
+        }
+    }
+    if (activeCount <= 1U) {
+        memset(heap->numaCpuToSlot, -1, sizeof(heap->numaCpuToSlot));
+        memset(heap->numaCpuLocalRank, 0, sizeof(heap->numaCpuLocalRank));
+        return;
+    }
+    const uint32_t maxMbindBit = (uint32_t)(sizeof(unsigned long) * 8U - 1U);
+    bool allMbindEncodable = true;
+    for (uint32_t s = 0U; s < activeCount; s++) {
+        heap->numaPhysNodeIds[s] = activeNodes[s];
+        if (activeNodes[s] >= maxMbindBit) {
+            allMbindEncodable = false;
+        }
+    }
+    heap->numaNodeCount = activeCount;
+    heap->numaPolicyMode =
+        wantInterleave ? HELIX_NUMA_MODE_INTERLEAVE : HELIX_NUMA_MODE_PREFERRED;
+    atomic_store_explicit(&heap->numaMbindSupported, allMbindEncodable,
+                          memory_order_relaxed);
+    HelixPolicy_BuildNumaWordMasks(activeCount, heap->numaBlockShift,
+                                   heap->numaWordMasks);
+#else
+    (void)wantInterleave;
+#endif
+#else
+    (void)store;
+#endif
+}
+
+static void helixRaiseActivePoolsToNumaFloor(HelixHeap *heap,
+                                             uint32_t committed) {
+    if (heap->numaNodeCount <= 1U) {
+        return;
+    }
+    HelixActiveRegionPool *pools[4] = {
+        &heap->activeYoungPool, &heap->activeOldCopyPool,
+        &heap->activeOldLeafCopyPool, &heap->activeSurvivorCopyPool};
+    for (int i = 0; i < 4; i++) {
+        uint32_t floorStripes =
+            HelixActivePool_MinStripesFor(heap, pools[i], committed);
+        if (floorStripes <= 1U) {
+            continue;
+        }
+        uint32_t cur =
+            atomic_load_explicit(&pools[i]->stripeCount, memory_order_acquire);
+        while (cur < floorStripes) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &pools[i]->stripeCount, &cur, floorStripes,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                break;
+            }
+        }
+    }
+}
+
 uint8_t HelixNuma_CurrentDomain(int slotIdx) {
+    if (UNLIKELY(helixHeap.initialized &&
+                 helixHeap.numaPolicyMode == HELIX_NUMA_MODE_SIMULATED &&
+                 helixHeap.numaNodeCount > 1U)) {
+        int cpu = HelixHeap_CurrentCpuId();
+        uint32_t uSlot = 0U;
+        uint32_t rank = 0U;
+        if (cpu >= 0 && (uint32_t)cpu < HELIX_NUMA_MAX_CPUS &&
+            helixHeap.numaCpuToSlot[cpu] >= 0) {
+            uSlot = (uint32_t)helixHeap.numaCpuToSlot[cpu];
+            rank = (uint32_t)helixHeap.numaCpuLocalRank[cpu];
+        } else {
+            uint32_t s = (slotIdx >= 0) ? (uint32_t)slotIdx : 0U;
+            uSlot = s % helixHeap.numaNodeCount;
+            rank = s / helixHeap.numaNodeCount;
+        }
+        return (uint8_t)(((uSlot << 2) | ((rank >> 2) & 3U)) &
+                         HELIX_NUMA_DOMAIN_MASK);
+    }
 #if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU) &&             \
     defined(__GLIBC__) &&                                                      \
     (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29))
@@ -398,8 +851,12 @@ static void *reserveMetadataOrExit(HelixHeap *heap, size_t size,
 #endif
         useThp = allowThp && heap->thpEnabled;
     }
-    return helixReserveBackingOrExit(heap, size, align, what, useThp, kind,
-                                     category);
+    void *mem = helixReserveBackingOrExit(heap, size, align, what, useThp, kind,
+                                          category);
+    if (size >= ((size_t)2U << 20)) {
+        (void)helixNumaBindRangeInterleaved(heap, mem, size);
+    }
+    return mem;
 }
 
 #if defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
@@ -545,6 +1002,25 @@ static void commitOldMetadataRange(HelixHeap *heap, uint32_t startRegion,
                           sizeof(uint8_t), "old delta cards");
     commitCardRegionRange(heap, heap->oldGroupDeltaSnap, startRegion,
                           regionCount, sizeof(uint8_t), "old group delta snap");
+    if (heap->oldDeltaBundle.words != NULL) {
+        size_t cardsPerRegion = heap->regionSize >> HELIX_CARD_SHIFT;
+        size_t startB = ((size_t)startRegion * cardsPerRegion) >> 6;
+        size_t endB =
+            (((size_t)(startRegion + regionCount) * cardsPerRegion) + 63U) >> 6;
+        size_t startW = startB >> 6;
+        size_t endW = (endB + 63U) >> 6;
+        if (endW > startW) {
+            commitMetadataRange(heap, (void *)heap->oldDeltaBundle.words,
+                                startW * sizeof(_Atomic(uint64_t)),
+                                (endW - startW) * sizeof(_Atomic(uint64_t)),
+                                "old delta bundle");
+            commitMetadataRange(heap,
+                                (void *)heap->oldGroupDeltaBundleSnap.words,
+                                startW * sizeof(_Atomic(uint64_t)),
+                                (endW - startW) * sizeof(_Atomic(uint64_t)),
+                                "old group delta bundle snap");
+        }
+    }
     commitCardRegionRange(heap, heap->oldGroupDrainCards, startRegion,
                           regionCount, sizeof(uint8_t),
                           "old group drain cards");
@@ -633,6 +1109,18 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
         heap->oldGroupDeltaSnap = (uint8_t *)reserveMetadataOrExit(
             heap, heap->cardCount, "helix-old-delta-snap", true,
             HELIX_BACKING_CONC_META, HELIX_BACKING_CAT_CARD_TABLES);
+        size_t deltaBundleCount = (heap->cardCount + 63U) >> 6;
+        size_t deltaBundleBytes = HelixBitmap_RequiredBytes(deltaBundleCount);
+        void *deltaBundleMem = reserveMetadataOrExit(
+            heap, deltaBundleBytes, "helix-old-delta-bundle", false,
+            HELIX_BACKING_CONC_META, HELIX_BACKING_CAT_CARD_TABLES);
+        HelixBitmap_Init(&heap->oldDeltaBundle, deltaBundleMem,
+                         deltaBundleCount);
+        void *deltaBundleSnapMem = reserveMetadataOrExit(
+            heap, deltaBundleBytes, "helix-old-delta-bundle-snap", false,
+            HELIX_BACKING_CONC_META, HELIX_BACKING_CAT_CARD_TABLES);
+        HelixBitmap_Init(&heap->oldGroupDeltaBundleSnap, deltaBundleSnapMem,
+                         deltaBundleCount);
         heap->oldGroupDrainCards = (uint8_t *)reserveMetadataOrExit(
             heap, heap->cardCount, "helix-old-drain-cards", true,
             HELIX_BACKING_CONC_META, HELIX_BACKING_CAT_CARD_TABLES);
@@ -825,17 +1313,48 @@ freeBitmapSelectQuadClassWordLocked(const HelixHeap *heap, uint32_t w,
     return paddedFull;
 }
 
-static inline uint32_t freeHotBitmapPopClassPassLocked(HelixHeap *heap,
-                                                       uint32_t committed,
-                                                       HelixQuadPopClass qCls) {
+static inline uint64_t helixNumaSlotWordFilter(const HelixHeap *heap,
+                                               uint32_t w, int preferredSlot,
+                                               bool localPass) {
+    if (preferredSlot < 0 || heap->numaNodeCount <= 1U) {
+        return localPass ? ~0ULL : 0ULL;
+    }
+    uint32_t uSlot = (uint32_t)preferredSlot % heap->numaNodeCount;
+    uint64_t m = heap->numaWordMasks[w % heap->numaNodeCount][uSlot];
+    return localPass ? m : ~m;
+}
+
+static inline void helixAccountNumaPop(HelixHeap *heap, int preferredSlot,
+                                       uint32_t id) {
+    if (preferredSlot < 0 || heap->numaNodeCount <= 1U) {
+        return;
+    }
+    uint32_t gotSlot = HelixPolicy_NumaSlotForRegion(id, heap->numaBlockShift,
+                                                     heap->numaNodeCount);
+    if (gotSlot == ((uint32_t)preferredSlot % heap->numaNodeCount)) {
+        atomic_fetch_add_explicit(&heap->numaLocalRegionPops, 1ULL,
+                                  memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&heap->numaFallbackRegionPops, 1ULL,
+                                  memory_order_relaxed);
+    }
+}
+
+static inline uint32_t freeHotBitmapPopClassMaskedLocked(HelixHeap *heap,
+                                                         uint32_t committed,
+                                                         HelixQuadPopClass qCls,
+                                                         int preferredSlot,
+                                                         bool localPass) {
     uint32_t wordLimit = (committed + 63U) >> 6;
     for (uint32_t w = 0U; w < wordLimit; w++) {
         uint64_t raw = heap->freeHotBitmap[w];
-        if (raw == 0ULL) {
+        uint64_t filtered =
+            raw & helixNumaSlotWordFilter(heap, w, preferredSlot, localPass);
+        if (filtered == 0ULL) {
             continue;
         }
-        uint64_t cand =
-            freeBitmapSelectQuadClassWordLocked(heap, w, committed, raw, qCls);
+        uint64_t cand = freeBitmapSelectQuadClassWordLocked(heap, w, committed,
+                                                            filtered, qCls);
         if (cand != 0ULL) {
             uint32_t bitIdx = (uint32_t)HelixSwar_Ctz64(cand);
             uint32_t id = (w << 6) + bitIdx;
@@ -844,6 +1363,7 @@ static inline uint32_t freeHotBitmapPopClassPassLocked(HelixHeap *heap,
                 if (heap->decayWheel.nodes != NULL) {
                     HelixDecayWheel_Deschedule(&heap->decayWheel, id);
                 }
+                helixAccountNumaPop(heap, preferredSlot, id);
                 return id;
             }
         }
@@ -851,7 +1371,24 @@ static inline uint32_t freeHotBitmapPopClassPassLocked(HelixHeap *heap,
     return UINT32_MAX;
 }
 
+static inline uint32_t
+freeHotBitmapPopClassPassSlotLocked(HelixHeap *heap, uint32_t committed,
+                                    HelixQuadPopClass qCls, int preferredSlot) {
+    uint32_t id = freeHotBitmapPopClassMaskedLocked(heap, committed, qCls,
+                                                    preferredSlot, true);
+    if (id != UINT32_MAX || preferredSlot < 0 || heap->numaNodeCount <= 1U) {
+        return id;
+    }
+    return freeHotBitmapPopClassMaskedLocked(heap, committed, qCls,
+                                             preferredSlot, false);
+}
+
 #ifndef SCALANATIVE_GC_HELIX_NO_MMU
+static inline uint32_t freeHotBitmapPopClassPassLocked(HelixHeap *heap,
+                                                       uint32_t committed,
+                                                       HelixQuadPopClass qCls) {
+    return freeHotBitmapPopClassPassSlotLocked(heap, committed, qCls, -1);
+}
 static inline uint32_t freeHotBitmapPopLowestLocked(HelixHeap *heap,
                                                     uint32_t committed) {
     uint32_t id = freeHotBitmapPopClassPassLocked(
@@ -900,16 +1437,19 @@ void HelixHeap_DrainHotFreeMagLocked(HelixHeap *heap) {
 }
 
 static inline uint32_t
-freeMuzzyBitmapPopClassPassLocked(HelixHeap *heap, uint32_t committed,
-                                  HelixQuadPopClass qCls) {
+freeMuzzyBitmapPopClassMaskedLocked(HelixHeap *heap, uint32_t committed,
+                                    HelixQuadPopClass qCls, int preferredSlot,
+                                    bool localPass) {
     uint32_t wordLimit = (committed + 63U) >> 6;
     for (uint32_t w = 0U; w < wordLimit; w++) {
         uint64_t raw = heap->freeMuzzyBitmap[w];
-        if (raw == 0ULL) {
+        uint64_t filtered =
+            raw & helixNumaSlotWordFilter(heap, w, preferredSlot, localPass);
+        if (filtered == 0ULL) {
             continue;
         }
-        uint64_t cand =
-            freeBitmapSelectQuadClassWordLocked(heap, w, committed, raw, qCls);
+        uint64_t cand = freeBitmapSelectQuadClassWordLocked(heap, w, committed,
+                                                            filtered, qCls);
         if (cand != 0ULL) {
             uint32_t bitIdx = (uint32_t)HelixSwar_Ctz64(cand);
             uint32_t id = (w << 6) + bitIdx;
@@ -918,6 +1458,7 @@ freeMuzzyBitmapPopClassPassLocked(HelixHeap *heap, uint32_t committed,
                 heap->freeMuzzyBitmap[w] &= ~mask;
                 heap->freeColdBitmap[w] &= ~mask;
                 helixFreeCountAdjustMuzzyLocked(heap, -1);
+                helixAccountNumaPop(heap, preferredSlot, id);
                 return id;
             }
         }
@@ -926,27 +1467,57 @@ freeMuzzyBitmapPopClassPassLocked(HelixHeap *heap, uint32_t committed,
 }
 
 static inline uint32_t
-freeColdBitmapPopClassPassLocked(HelixHeap *heap, uint32_t committed,
-                                 HelixQuadPopClass qCls) {
+freeMuzzyBitmapPopClassPassSlotLocked(HelixHeap *heap, uint32_t committed,
+                                      HelixQuadPopClass qCls,
+                                      int preferredSlot) {
+    uint32_t id = freeMuzzyBitmapPopClassMaskedLocked(heap, committed, qCls,
+                                                      preferredSlot, true);
+    if (id != UINT32_MAX || preferredSlot < 0 || heap->numaNodeCount <= 1U) {
+        return id;
+    }
+    return freeMuzzyBitmapPopClassMaskedLocked(heap, committed, qCls,
+                                               preferredSlot, false);
+}
+
+static inline uint32_t
+freeColdBitmapPopClassMaskedLocked(HelixHeap *heap, uint32_t committed,
+                                   HelixQuadPopClass qCls, int preferredSlot,
+                                   bool localPass) {
     uint32_t wordLimit = (committed + 63U) >> 6;
     for (uint32_t w = 0U; w < wordLimit; w++) {
         uint64_t raw = heap->freeColdBitmap[w];
-        if (raw == 0ULL) {
+        uint64_t filtered =
+            raw & helixNumaSlotWordFilter(heap, w, preferredSlot, localPass);
+        if (filtered == 0ULL) {
             continue;
         }
-        uint64_t cand =
-            freeBitmapSelectQuadClassWordLocked(heap, w, committed, raw, qCls);
+        uint64_t cand = freeBitmapSelectQuadClassWordLocked(heap, w, committed,
+                                                            filtered, qCls);
         if (cand != 0ULL) {
             uint32_t bitIdx = (uint32_t)HelixSwar_Ctz64(cand);
             uint32_t id = (w << 6) + bitIdx;
             if (LIKELY(id < committed)) {
                 heap->freeColdBitmap[w] = raw & ~(1ULL << bitIdx);
                 helixFreeCountAdjustCleanLocked(heap, -1);
+                helixAccountNumaPop(heap, preferredSlot, id);
                 return id;
             }
         }
     }
     return UINT32_MAX;
+}
+
+static inline uint32_t
+freeColdBitmapPopClassPassSlotLocked(HelixHeap *heap, uint32_t committed,
+                                     HelixQuadPopClass qCls,
+                                     int preferredSlot) {
+    uint32_t id = freeColdBitmapPopClassMaskedLocked(heap, committed, qCls,
+                                                     preferredSlot, true);
+    if (id != UINT32_MAX || preferredSlot < 0 || heap->numaNodeCount <= 1U) {
+        return id;
+    }
+    return freeColdBitmapPopClassMaskedLocked(heap, committed, qCls,
+                                              preferredSlot, false);
 }
 
 static inline bool freeBitmapDrainHotMagIfNonEmptyLocked(HelixHeap *heap,
@@ -966,9 +1537,9 @@ static inline bool freeBitmapDrainHotMagIfNonEmptyLocked(HelixHeap *heap,
     return false;
 }
 
-static inline uint32_t freeBitmapPopForStateLocked(HelixHeap *heap,
-                                                   uint32_t committed,
-                                                   HelixRegionState newState) {
+static inline uint32_t
+freeBitmapPopForStateSlotLocked(HelixHeap *heap, uint32_t committed,
+                                HelixRegionState newState, int preferredSlot) {
     const bool longLived = helixIsLongLivedSingleState(newState);
     const HelixQuadPopClass priCls = longLived ? HELIX_QUAD_CLASS_OLD_PARTIAL
                                                : HELIX_QUAD_CLASS_YOUNG_PARTIAL;
@@ -980,22 +1551,21 @@ static inline uint32_t freeBitmapPopForStateLocked(HelixHeap *heap,
     bool magDrained = false;
 
     // 1. Primary generational partial-quad pass on hot DIRTY pages.
-    uint32_t id = freeHotBitmapPopClassPassLocked(heap, committed, priCls);
+    uint32_t id = freeHotBitmapPopClassPassSlotLocked(heap, committed, priCls,
+                                                      preferredSlot);
     if (id != UINT32_MAX) {
         return id;
     }
-    // For long-lived single-region allocations (`OLD` / `RESERVED`), flush any
-    // cached `hotFreeMag` slots before spilling out of `oldPartial` so an idle
-    // magazine slot squatting inside an old-tainted quad is reused instead of
-    // permanently tainting an untainted or full 4-aligned quad.
     if (longLived && freeBitmapDrainHotMagIfNonEmptyLocked(heap, &magDrained)) {
-        id = freeHotBitmapPopClassPassLocked(heap, committed, priCls);
+        id = freeHotBitmapPopClassPassSlotLocked(heap, committed, priCls,
+                                                 preferredSlot);
         if (id != UINT32_MAX) {
             return id;
         }
     }
     if (protectQuads) {
-        id = freeMuzzyBitmapPopClassPassLocked(heap, committed, priCls);
+        id = freeMuzzyBitmapPopClassPassSlotLocked(heap, committed, priCls,
+                                                   preferredSlot);
         if (id != UINT32_MAX) {
             return id;
         }
@@ -1003,22 +1573,26 @@ static inline uint32_t freeBitmapPopForStateLocked(HelixHeap *heap,
 
     // 2. Secondary partial-quad pass across hot DIRTY (and zero-fault MUZZY
     //    when 4x Super-Regions are active) before shattering any full 4-quad.
-    id = freeHotBitmapPopClassPassLocked(heap, committed, secCls);
+    id = freeHotBitmapPopClassPassSlotLocked(heap, committed, secCls,
+                                             preferredSlot);
     if (id != UINT32_MAX) {
         return id;
     }
     if (freeBitmapDrainHotMagIfNonEmptyLocked(heap, &magDrained)) {
-        id = freeHotBitmapPopClassPassLocked(heap, committed, priCls);
+        id = freeHotBitmapPopClassPassSlotLocked(heap, committed, priCls,
+                                                 preferredSlot);
         if (id != UINT32_MAX) {
             return id;
         }
-        id = freeHotBitmapPopClassPassLocked(heap, committed, secCls);
+        id = freeHotBitmapPopClassPassSlotLocked(heap, committed, secCls,
+                                                 preferredSlot);
         if (id != UINT32_MAX) {
             return id;
         }
     }
     if (protectQuads) {
-        id = freeMuzzyBitmapPopClassPassLocked(heap, committed, secCls);
+        id = freeMuzzyBitmapPopClassPassSlotLocked(heap, committed, secCls,
+                                                   preferredSlot);
         if (id != UINT32_MAX) {
             return id;
         }
@@ -1026,36 +1600,40 @@ static inline uint32_t freeBitmapPopForStateLocked(HelixHeap *heap,
 
     // 3. No hot/muzzy partial quads remain: break the lowest-address full
     //    4-aligned quad on hot DIRTY pages first, then MUZZY, then CLEAN.
-    id = freeHotBitmapPopClassPassLocked(heap, committed,
-                                         HELIX_QUAD_CLASS_PADDED_FULL);
+    id = freeHotBitmapPopClassPassSlotLocked(
+        heap, committed, HELIX_QUAD_CLASS_PADDED_FULL, preferredSlot);
     if (id != UINT32_MAX) {
         return id;
     }
 
-    id = freeMuzzyBitmapPopClassPassLocked(heap, committed, priCls);
+    id = freeMuzzyBitmapPopClassPassSlotLocked(heap, committed, priCls,
+                                               preferredSlot);
     if (id != UINT32_MAX) {
         return id;
     }
-    id = freeMuzzyBitmapPopClassPassLocked(heap, committed, secCls);
+    id = freeMuzzyBitmapPopClassPassSlotLocked(heap, committed, secCls,
+                                               preferredSlot);
     if (id != UINT32_MAX) {
         return id;
     }
-    id = freeMuzzyBitmapPopClassPassLocked(heap, committed,
-                                           HELIX_QUAD_CLASS_PADDED_FULL);
+    id = freeMuzzyBitmapPopClassPassSlotLocked(
+        heap, committed, HELIX_QUAD_CLASS_PADDED_FULL, preferredSlot);
     if (id != UINT32_MAX) {
         return id;
     }
 
-    id = freeColdBitmapPopClassPassLocked(heap, committed, priCls);
+    id = freeColdBitmapPopClassPassSlotLocked(heap, committed, priCls,
+                                              preferredSlot);
     if (id != UINT32_MAX) {
         return id;
     }
-    id = freeColdBitmapPopClassPassLocked(heap, committed, secCls);
+    id = freeColdBitmapPopClassPassSlotLocked(heap, committed, secCls,
+                                              preferredSlot);
     if (id != UINT32_MAX) {
         return id;
     }
-    return freeColdBitmapPopClassPassLocked(heap, committed,
-                                            HELIX_QUAD_CLASS_PADDED_FULL);
+    return freeColdBitmapPopClassPassSlotLocked(
+        heap, committed, HELIX_QUAD_CLASS_PADDED_FULL, preferredSlot);
 }
 
 // SIMD + 64-bit aligned run search for power-of-2 spans (2 or 4 regions):
@@ -1216,8 +1794,41 @@ static uint32_t freeBitmapFindRunInMaskLocked(const HelixHeap *heap,
 //   2. Hot unaligned (zero page faults);
 //   3. Combined (Hot | Cold) + power-of-2 aligned;
 //   4. Combined (Hot | Cold) general LAFF fallback (preserves tail shrink).
-static uint32_t freeBitmapFindRunLocked(const HelixHeap *heap,
-                                        uint32_t committed, uint32_t span) {
+static uint32_t freeBitmapFindAlignedRunForSlotLocked(const HelixHeap *heap,
+                                                      uint32_t committed,
+                                                      uint32_t span,
+                                                      HelixFreeRunTier tier,
+                                                      int preferredSlot) {
+    if (preferredSlot < 0 || heap->numaNodeCount <= 1U ||
+        (span != 2U && span != 4U)) {
+        return freeBitmapFindAlignedRunInMaskLocked(heap, committed, span,
+                                                    tier);
+    }
+    uint32_t wordLimit = (committed + 63U) >> 6;
+    for (uint32_t w = 0U; w < wordLimit; w++) {
+        uint64_t avail = freeBitmapTierWordLocked(heap, w, tier) &
+                         HelixSwar_ValidWordMask64(committed, w) &
+                         helixNumaSlotWordFilter(heap, w, preferredSlot, true);
+        if (avail == 0ULL) {
+            continue;
+        }
+        uint64_t m;
+        if (span == 4U) {
+            uint64_t p2 = avail & (avail >> 1);
+            m = p2 & (p2 >> 2) & 0x1111111111111111ULL;
+        } else {
+            m = avail & (avail >> 1) & 0x5555555555555555ULL;
+        }
+        if (m != 0ULL) {
+            return (w << 6) + (uint32_t)HelixSwar_Ctz64(m);
+        }
+    }
+    return freeBitmapFindAlignedRunInMaskLocked(heap, committed, span, tier);
+}
+
+static uint32_t freeBitmapFindRunSlotLocked(const HelixHeap *heap,
+                                            uint32_t committed, uint32_t span,
+                                            int preferredSlot) {
     if (span == 0U || span > committed) {
         return UINT32_MAX;
     }
@@ -1225,8 +1836,8 @@ static uint32_t freeBitmapFindRunLocked(const HelixHeap *heap,
          t++) {
         HelixFreeRunTier tier = (HelixFreeRunTier)t;
         if (span == 2U || span == 4U) {
-            uint32_t rAligned = freeBitmapFindAlignedRunInMaskLocked(
-                heap, committed, span, tier);
+            uint32_t rAligned = freeBitmapFindAlignedRunForSlotLocked(
+                heap, committed, span, tier, preferredSlot);
             if (rAligned != UINT32_MAX) {
                 return rAligned;
             }
@@ -1238,6 +1849,11 @@ static uint32_t freeBitmapFindRunLocked(const HelixHeap *heap,
         }
     }
     return UINT32_MAX;
+}
+
+static uint32_t freeBitmapFindRunLocked(const HelixHeap *heap,
+                                        uint32_t committed, uint32_t span) {
+    return freeBitmapFindRunSlotLocked(heap, committed, span, -1);
 }
 
 void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
@@ -1629,6 +2245,11 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
         atomic_init(&heap->backingCategoryBytes[c], 0ULL);
     }
 
+    atomic_init(&heap->numaLocalRegionPops, 0ULL);
+    atomic_init(&heap->numaFallbackRegionPops, 0ULL);
+    atomic_init(&heap->numaMbindCalls, 0ULL);
+    helixInitNumaTopology(heap, store, regionSize);
+
     heap->heapBase = (uintptr_t)helixReserveBackingOrExit(
         heap, maxHeapSize, heapAlign, "helix-heap", heap->thpEnabled,
         HELIX_BACKING_HEAP, HELIX_BACKING_CAT_HEAP_DATA);
@@ -1637,6 +2258,8 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
         GC_LOG_ERROR("Helix GC: failed to commit initial heap");
         _Exit(1);
     }
+    heap->numaBoundHighWater = initRegions;
+    helixNumaBindRegionSpan(heap, 0U, initRegions);
 
     // Allocate region descriptors (demand-zeroed; only [0..initRegions) are
     // touched at startup) and mutator fast-path barrier/lookup tables.
@@ -1736,9 +2359,16 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->youngRegionBitmap = (_Atomic(uint64_t) *)HelixFootprint_Calloc(
         HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->freeBitmapWords,
         sizeof(_Atomic(uint64_t)));
+    heap->rawPtrRegionBitmap = (_Atomic(uint64_t) *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->freeBitmapWords,
+        sizeof(_Atomic(uint64_t)));
+    heap->stwYoungRootBitmap = (uint64_t *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->freeBitmapWords,
+        sizeof(uint64_t));
     if (heap->freeHotBitmap == NULL || heap->freeMuzzyBitmap == NULL ||
         heap->freeColdBitmap == NULL || heap->scannableRegionBitmap == NULL ||
-        heap->youngRegionBitmap == NULL) {
+        heap->youngRegionBitmap == NULL || heap->rawPtrRegionBitmap == NULL ||
+        heap->stwYoungRootBitmap == NULL) {
         GC_LOG_ERROR("Helix GC: failed to allocate region bitmaps");
         _Exit(1);
     }
@@ -1765,6 +2395,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     }
     HelixActivePool_InitPinned(&heap->activePinnedPool);
     HelixActivePool_InitRawPtr(&heap->activeRawPtrPool);
+    helixRaiseActivePoolsToNumaFloor(heap, initRegions);
     HelixMediumPool_Init(&heap->activeMediumPool);
     HelixMediumPool_Init(&heap->activeMediumLeafPool);
     heap->recycledGaps = NULL;
@@ -2215,11 +2846,17 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
                         heap->scannableRegionBitmap, atomicBmBytes);
     HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
                         heap->youngRegionBitmap, atomicBmBytes);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                        heap->rawPtrRegionBitmap, atomicBmBytes);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                        heap->stwYoungRootBitmap, freeBmBytes);
     heap->freeHotBitmap = NULL;
     heap->freeMuzzyBitmap = NULL;
     heap->freeColdBitmap = NULL;
     heap->scannableRegionBitmap = NULL;
     heap->youngRegionBitmap = NULL;
+    heap->rawPtrRegionBitmap = NULL;
+    heap->stwYoungRootBitmap = NULL;
     atomic_store_explicit(&heap->freeMuzzyRegionCount, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->freeCleanRegionCount, 0U,
@@ -2380,6 +3017,8 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     heap->cardSnapshot = NULL;
     heap->oldDeltaCards = NULL;
     heap->oldGroupDeltaSnap = NULL;
+    heap->oldDeltaBundle.words = NULL;
+    heap->oldGroupDeltaBundleSnap.words = NULL;
     heap->oldGroupDrainCards = NULL;
     heap->oldGroupCardSnapshot = NULL;
     heap->oldPhase4YoungLimitOff = NULL;
@@ -2697,6 +3336,11 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     atomic_store_explicit(&heap->allocStallAssistNs, 0ULL,
                           memory_order_relaxed);
+    atomic_store_explicit(&heap->numaLocalRegionPops, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->numaFallbackRegionPops, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->numaMbindCalls, 0ULL, memory_order_relaxed);
     atomic_store_explicit(
         &heap->emergencyClaimed,
         atomic_load_explicit(&heap->emergencyRegionId, memory_order_relaxed) ==
@@ -2751,6 +3395,23 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                         heap->oldGroupDeltaSnap[c] = 0;
                     }
                 }
+            }
+            size_t forkBundleWords = (((activeCards + 63U) >> 6) + 63U) >> 6;
+            if (heap->oldDeltaBundle.words != NULL && forkBundleWords > 0U) {
+                size_t wCap = forkBundleWords < heap->oldDeltaBundle.wordCount
+                                  ? forkBundleWords
+                                  : heap->oldDeltaBundle.wordCount;
+                memset((void *)heap->oldDeltaBundle.words, 0,
+                       wCap * sizeof(uint64_t));
+            }
+            if (heap->oldGroupDeltaBundleSnap.words != NULL &&
+                forkBundleWords > 0U) {
+                size_t wCap =
+                    forkBundleWords < heap->oldGroupDeltaBundleSnap.wordCount
+                        ? forkBundleWords
+                        : heap->oldGroupDeltaBundleSnap.wordCount;
+                memset((void *)heap->oldGroupDeltaBundleSnap.words, 0,
+                       wCap * sizeof(uint64_t));
             }
             if (heap->oldGroupCardSnapshot != NULL) {
                 for (size_t c = 0; c < activeCards; c++) {
@@ -2830,6 +3491,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     HelixHeap_ResetSurvivorAgeSlots(heap);
     HelixActivePool_ResetAll(&heap->activePinnedPool);
     HelixActivePool_ResetAll(&heap->activeRawPtrPool);
+    helixRaiseActivePoolsToNumaFloor(heap, HelixHeap_CommittedRegions(heap));
     atomic_store_explicit(&heap->consecutiveYoungSkips, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastOldGcCountOnYoungSkip, UINT64_MAX,
@@ -3017,6 +3679,10 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
             liveRt += (uint64_t)atomicBmB;
         if (heap->youngRegionBitmap != NULL)
             liveRt += (uint64_t)atomicBmB;
+        if (heap->rawPtrRegionBitmap != NULL)
+            liveRt += (uint64_t)atomicBmB;
+        if (heap->stwYoungRootBitmap != NULL)
+            liveRt += (uint64_t)freeBmB;
         size_t reclaimB = (size_t)heap->maxRegions * sizeof(uint32_t);
         if (heap->youngReclaimIds != NULL)
             liveRt += (uint64_t)reclaimB;
@@ -3155,7 +3821,13 @@ static void helixLogHeapGrewDebugSafe(uint32_t add, size_t nextBytes) {
 }
 
 static bool tryGrowLocked(HelixHeap *heap, uint32_t additionalRegions,
-                          uint32_t *outAdded, size_t *outNextBytes) {
+                          uint32_t *outAdded, size_t *outNextBytes,
+                          uint32_t *outNumaBindStart,
+                          uint32_t *outNumaBindCount) {
+    if (outNumaBindStart != NULL)
+        *outNumaBindStart = 0U;
+    if (outNumaBindCount != NULL)
+        *outNumaBindCount = 0U;
     uint32_t cur =
         atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
     if (cur >= heap->maxRegions) {
@@ -3217,6 +3889,15 @@ static bool tryGrowLocked(HelixHeap *heap, uint32_t additionalRegions,
     if (nextCommitted > heap->highWaterCommitted) {
         heap->highWaterCommitted = nextCommitted;
     }
+    if (nextCommitted > heap->numaBoundHighWater) {
+        uint32_t prevBind = heap->numaBoundHighWater;
+        heap->numaBoundHighWater = nextCommitted;
+        if (outNumaBindStart != NULL)
+            *outNumaBindStart = prevBind;
+        if (outNumaBindCount != NULL)
+            *outNumaBindCount = nextCommitted - prevBind;
+    }
+    helixRaiseActivePoolsToNumaFloor(heap, nextCommitted);
     size_t nextBytes = (size_t)nextCommitted * heap->regionSize;
     atomic_store_explicit(&heap->heapCommittedBytes, nextBytes,
                           memory_order_release);
@@ -3263,9 +3944,15 @@ static bool tryGrowLocked(HelixHeap *heap, uint32_t additionalRegions,
 bool HelixHeap_TryGrow(HelixHeap *heap, uint32_t additionalRegions) {
     uint32_t added = 0U;
     size_t nextBytes = 0U;
+    uint32_t bindStart = 0U;
+    uint32_t bindCount = 0U;
     mutex_lock(&heap->regionLock);
-    bool ok = tryGrowLocked(heap, additionalRegions, &added, &nextBytes);
+    bool ok = tryGrowLocked(heap, additionalRegions, &added, &nextBytes,
+                            &bindStart, &bindCount);
     mutex_unlock(&heap->regionLock);
+    if (UNLIKELY(bindCount > 0U)) {
+        helixNumaBindRegionSpan(heap, bindStart, bindCount);
+    }
     if (ok) {
         helixLogHeapGrewDebugSafe(added, nextBytes);
     }
@@ -3731,10 +4418,40 @@ helixTryAllocRegionFromHotMag(HelixHeap *heap, HelixActiveRegionPool *pool,
         return NULL;
     }
 
+    int preferredSlot = -1;
+    if (heap->numaNodeCount > 1U) {
+        if (pool != NULL) {
+            uint32_t curStripes =
+                atomic_load_explicit(&pool->stripeCount, memory_order_relaxed);
+            preferredSlot = (int)HelixPolicy_NumaSlotForStripe(
+                stripeIdx, curStripes, heap->numaNodeCount);
+        } else {
+            preferredSlot =
+                HelixHeap_CurrentNumaSlot(heap, (uintptr_t)&preferredSlot);
+        }
+    }
     uint32_t startSlot = (uint32_t)(((uintptr_t)&startSlot >> 6) ^
                                     ((uintptr_t)pool >> 7) ^ (stripeIdx * 7U)) &
                          (HELIX_HOT_FREE_MAG_CAP - 1U);
     uint32_t id = UINT32_MAX;
+    if (preferredSlot >= 0) {
+        uint32_t wantSlot = (uint32_t)preferredSlot % heap->numaNodeCount;
+        for (uint32_t k = 0U; k < HELIX_HOT_FREE_MAG_CAP; k++) {
+            uint32_t idx = (startSlot + k) & (HELIX_HOT_FREE_MAG_CAP - 1U);
+            uint32_t peek =
+                atomic_load_explicit(&mag->slots[idx], memory_order_acquire);
+            if (peek != UINT32_MAX && HelixPolicy_NumaSlotForRegion(
+                                          peek, heap->numaBlockShift,
+                                          heap->numaNodeCount) == wantSlot) {
+                if (atomic_compare_exchange_strong_explicit(
+                        &mag->slots[idx], &peek, UINT32_MAX,
+                        memory_order_acq_rel, memory_order_relaxed)) {
+                    id = peek;
+                    break;
+                }
+            }
+        }
+    }
     // Guaranteed bounded convergence: holding a `mag->count` ticket while
     // `activePoppers >= 1` blocks `Drain`, and `Refill` publishes `slots[s]`
     // before incrementing `count`, so >= 1 occupied slot always remains.
@@ -3752,6 +4469,7 @@ helixTryAllocRegionFromHotMag(HelixHeap *heap, HelixActiveRegionPool *pool,
             }
         }
     }
+    helixAccountNumaPop(heap, preferredSlot, id);
 
     HelixRegion *r = &heap->regions[id];
     uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, id);
@@ -3814,9 +4532,23 @@ HelixRegion *helix_allocRegionForPoolModeEx(
     if (LIKELY(fastRegion != NULL)) {
         return fastRegion;
     }
+    int preferredSlot = -1;
+    if (heap->numaNodeCount > 1U) {
+        if (pool != NULL) {
+            uint32_t curStripes =
+                atomic_load_explicit(&pool->stripeCount, memory_order_relaxed);
+            preferredSlot = (int)HelixPolicy_NumaSlotForStripe(
+                stripeIdx, curStripes, heap->numaNodeCount);
+        } else {
+            preferredSlot =
+                HelixHeap_CurrentNumaSlot(heap, (uintptr_t)&preferredSlot);
+        }
+    }
     bool kickOldAfterUnlock = false;
     uint32_t grownAdded = 0U;
     size_t grownNextBytes = 0U;
+    uint32_t numaBindStart = 0U;
+    uint32_t numaBindCount = 0U;
     bool waitedForYoung = false;
     bool retriedHotMagRace = false;
     bool fromReclaimSteal = false;
@@ -3824,6 +4556,8 @@ HelixRegion *helix_allocRegionForPoolModeEx(
 retry_alloc_region:
     grownAdded = 0U;
     grownNextBytes = 0U;
+    numaBindStart = 0U;
+    numaBindCount = 0U;
     fromReclaimSteal = false;
     mutex_lock(&heap->regionLock);
     // Anti-Orphan Region Race guard: re-check the target active stripe under
@@ -4016,12 +4750,22 @@ retry_alloc_region:
         };
         uint32_t growBy = HelixMemoryControl_ComputeGrowRegions(&gIn);
         if (growBy == 0U ||
-            !tryGrowLocked(heap, growBy, &grownAdded, &grownNextBytes)) {
+            !tryGrowLocked(heap, growBy, &grownAdded, &grownNextBytes,
+                           &numaBindStart, &numaBindCount)) {
             mutex_unlock(&heap->regionLock);
+            if (UNLIKELY(numaBindCount > 0U)) {
+                helixNumaBindRegionSpan(heap, numaBindStart, numaBindCount);
+            }
             if (kickOldAfterUnlock) {
                 HelixHeap_RequestAsyncGC(heap, false, true);
             }
             return NULL;
+        }
+        if (pool != NULL && heap->numaNodeCount > 1U) {
+            uint32_t curStripes =
+                atomic_load_explicit(&pool->stripeCount, memory_order_relaxed);
+            preferredSlot = (int)HelixPolicy_NumaSlotForStripe(
+                stripeIdx, curStripes, heap->numaNodeCount);
         }
         freeCount =
             atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
@@ -4032,6 +4776,9 @@ retry_alloc_region:
                       : HelixHeap_EffectiveMutatorMinFree(heap);
         if (freeCount <= minFree) {
             mutex_unlock(&heap->regionLock);
+            if (UNLIKELY(numaBindCount > 0U)) {
+                helixNumaBindRegionSpan(heap, numaBindStart, numaBindCount);
+            }
             if (grownAdded > 0U) {
                 helixLogHeapGrewDebugSafe(grownAdded, grownNextBytes);
             }
@@ -4044,17 +4791,24 @@ retry_alloc_region:
 
     uint32_t curCommitted =
         atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
-    id = freeBitmapPopForStateLocked(heap, curCommitted, newState);
+    id = freeBitmapPopForStateSlotLocked(heap, curCommitted, newState,
+                                         preferredSlot);
     if (UNLIKELY(id == UINT32_MAX)) {
         if (!retriedHotMagRace) {
             retriedHotMagRace = true;
             mutex_unlock(&heap->regionLock);
+            if (UNLIKELY(numaBindCount > 0U)) {
+                helixNumaBindRegionSpan(heap, numaBindStart, numaBindCount);
+            }
             if (grownAdded > 0U) {
                 helixLogHeapGrewDebugSafe(grownAdded, grownNextBytes);
             }
             goto retry_alloc_region;
         }
         mutex_unlock(&heap->regionLock);
+        if (UNLIKELY(numaBindCount > 0U)) {
+            helixNumaBindRegionSpan(heap, numaBindStart, numaBindCount);
+        }
         if (grownAdded > 0U) {
             helixLogHeapGrewDebugSafe(grownAdded, grownNextBytes);
         }
@@ -4079,6 +4833,9 @@ activate_region_locked:;
             helixFreeBitmapAddLocked(heap, id);
         }
         mutex_unlock(&heap->regionLock);
+        if (UNLIKELY(numaBindCount > 0U)) {
+            helixNumaBindRegionSpan(heap, numaBindStart, numaBindCount);
+        }
         return NULL;
     }
     HelixFreqSketch_Increment(&heap->decayChurnSketch, id);
@@ -4141,6 +4898,9 @@ activate_region_locked:;
     }
 
     mutex_unlock(&heap->regionLock);
+    if (UNLIKELY(numaBindCount > 0U)) {
+        helixNumaBindRegionSpan(heap, numaBindStart, numaBindCount);
+    }
     if (UNLIKELY(grownAdded > 0U)) {
         helixLogHeapGrewDebugSafe(grownAdded, grownNextBytes);
     }
@@ -4459,8 +5219,11 @@ HelixRegion *helix_allocHumongousRegionsMode(HelixHeap *heap, uint32_t span,
                                : HelixHeap_EffectiveMutatorMinFree(heap);
         bool hasReserveHeadroom =
             (freeCount >= span && (freeCount - span) >= minFree);
+        int medNumaSlot =
+            HelixHeap_CurrentNumaSlot(heap, (uintptr_t)&flushedQuarantine);
         uint32_t runStart = hasReserveHeadroom
-                                ? freeBitmapFindRunLocked(heap, committed, span)
+                                ? freeBitmapFindRunSlotLocked(heap, committed,
+                                                              span, medNumaSlot)
                                 : UINT32_MAX;
         if (runStart != UINT32_MAX) {
             bool anyClean = false;
@@ -4525,6 +5288,19 @@ HelixRegion *helix_allocHumongousRegionsMode(HelixHeap *heap, uint32_t span,
             }
             HelixRegion *head = &heap->regions[runStart];
             mutex_unlock(&heap->regionLock);
+            if (span > HELIX_MEDIUM_SUPER_SPAN &&
+                (size_t)span * heap->regionSize >= ((size_t)4U << 20) &&
+                heap->numaPolicyMode == HELIX_NUMA_MODE_PREFERRED &&
+                helixNumaBindRangeInterleaved(
+                    heap,
+                    (void *)HelixRegion_Base(heap->heapBase, heap->regionShift,
+                                             runStart),
+                    (size_t)span * heap->regionSize)) {
+                for (uint32_t k = 0U; k < span; k++) {
+                    HelixRegion_SetFlag(&heap->regions[runStart + k],
+                                        HELIX_REGION_FLAG_NUMA_INTERLEAVED);
+                }
+            }
             // Switch to Unmanaged via a 3-level NOINLINE stack boundary across
             // MADV_FREE_REUSE + zeroing of recycled dirty prefixes (`r->top ==
             // base` shields this initializing span from every STW phase):
@@ -5096,6 +5872,10 @@ void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
     }
     HelixRegion_ResetLifecycleFlags(
         &heap->regions[regionId], HELIX_REGION_FLAG_NONE, memory_order_release);
+    if (UNLIKELY(HelixRegion_HasFlagRelaxed(
+            &heap->regions[regionId], HELIX_REGION_FLAG_NUMA_INTERLEAVED))) {
+        helixNumaRestoreRegionPreferred(heap, regionId);
+    }
     uint8_t *activeCards = atomic_load_explicit(
         (_Atomic(uint8_t *) *)&heap->cardTable, memory_order_acquire);
     if (activeCards != NULL) {

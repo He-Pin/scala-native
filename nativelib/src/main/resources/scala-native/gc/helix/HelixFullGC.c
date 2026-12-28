@@ -344,8 +344,9 @@ static uint32_t sweepAndRecyclePinnedRegionsSTW(HelixHeap *heap,
         atomic_store_explicit(&r->tams, base, memory_order_release);
         atomic_store_explicit(&r->bitmapState, HELIX_BM_ANCHORS_ONLY,
                               memory_order_release);
-        helixUpdateRegionBitmaps(heap, i, HELIX_REGION_YOUNG,
-                                 HELIX_REGION_FLAG_NONE);
+        helixUpdateRegionBitmaps(
+            heap, i, HELIX_REGION_YOUNG,
+            atomic_load_explicit(&r->regionFlags, memory_order_relaxed));
         if (st != HELIX_REGION_YOUNG) {
             if (st != HELIX_REGION_YOUNG_SURVIVOR) {
                 convertedNonYoungToYoung = true;
@@ -569,6 +570,22 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     memset(heap->cardTable, 0, committedCards);
     memset(heap->oldDeltaCards, 0, committedCards);
     memset(heap->oldGroupDeltaSnap, 0, committedCards);
+    size_t committedBundleWords = (((committedCards + 63U) >> 6) + 63U) >> 6;
+    if (heap->oldDeltaBundle.words != NULL && committedBundleWords > 0U) {
+        size_t wCap = committedBundleWords < heap->oldDeltaBundle.wordCount
+                          ? committedBundleWords
+                          : heap->oldDeltaBundle.wordCount;
+        memset((void *)heap->oldDeltaBundle.words, 0, wCap * sizeof(uint64_t));
+    }
+    if (heap->oldGroupDeltaBundleSnap.words != NULL &&
+        committedBundleWords > 0U) {
+        size_t wCap =
+            committedBundleWords < heap->oldGroupDeltaBundleSnap.wordCount
+                ? committedBundleWords
+                : heap->oldGroupDeltaBundleSnap.wordCount;
+        memset((void *)heap->oldGroupDeltaBundleSnap.words, 0,
+               wCap * sizeof(uint64_t));
+    }
     memset(heap->oldGroupDrainCards, 0, committedCards);
     memset(heap->oldGroupCardSnapshot, 0, committedCards);
     for (uint32_t g = 0; g < HELIX_MAX_GROUPS; g++) {
