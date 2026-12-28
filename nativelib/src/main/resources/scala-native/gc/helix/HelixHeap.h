@@ -269,19 +269,35 @@ _Static_assert(
     "HelixHotFreeMag must be cache-line padded to prevent false sharing");
 
 // Multi-slot best-fit cache for 4x Logical Medium Super-Regions (`[h..h+3]`,
-// all `HELIX_REGION_OLD`, pre-zeroed under RECLAIMING shield before
-// installation so Managed bumps hold `lock` for ~20 ns with zero safepoints
-// and advance constituent `r->top` monotonically within `[base_k, end_k]`).
+// all `HELIX_REGION_OLD`). Managed bumps hold `lock` for ~20 ns with zero
+// safepoints and advance constituent `r->top` monotonically within
+// `[base_k, end_k]`. `HelixMediumFill` says who zeroes the memory.
 // Keeping 4 open slots scanned best-fit (extent tail packing + multi-slot
 // medium super-region cache) prevents bimodal medium sizes (e.g. 140 KiB + 400
 // KiB) from stranding usable tails on a single oversized request.
 #define HELIX_MEDIUM_POOL_SLOTS 4U
+// Heaps whose largest medium object is at most this large zero primitive
+// arrays one by one, by the allocating thread in Managed state: the limit
+// bounds what a safepoint may have to wait for.
+#define HELIX_MEDIUM_LAZY_ZERO_MAX ((size_t)2U << 20)
+
+// Who writes the bytes that a medium object covers. An allocation may bump into
+// a super-region that was opened with the same or a smaller value.
+typedef enum HelixMediumFill {
+    // The whole super-region is zeroed when it is opened.
+    HELIX_MEDIUM_FILL_PREZERO = 0,
+    // The caller zeroes its own object below `dirtyLimit`.
+    HELIX_MEDIUM_FILL_LAZY_ZERO = 1,
+    // The caller overwrites the whole object with a copy. The super-regions
+    // that copies open belong to the evacuation reserve: mutators stay out.
+    HELIX_MEDIUM_FILL_COPY = 2
+} HelixMediumFill;
 
 typedef struct HelixMediumSuperSlot {
     _Atomic(uint32_t) headId;
     uintptr_t cursor;
     uintptr_t limit;
-    bool preZeroed;
+    HelixMediumFill fill;
 } HelixMediumSuperSlot;
 
 typedef struct HelixMediumSuperPool {
@@ -2153,7 +2169,7 @@ static inline void HelixMediumPool_Init(HelixMediumSuperPool *pool) {
     for (uint32_t i = 0U; i < HELIX_MEDIUM_POOL_SLOTS; i++) {
         pool->slots[i].cursor = 0U;
         pool->slots[i].limit = 0U;
-        pool->slots[i].preZeroed = false;
+        pool->slots[i].fill = HELIX_MEDIUM_FILL_COPY;
         atomic_init(&pool->slots[i].headId, UINT32_MAX);
     }
 }
@@ -2164,7 +2180,7 @@ static inline void HelixMediumPool_AfterForkChild(HelixMediumSuperPool *pool) {
     for (uint32_t i = 0U; i < HELIX_MEDIUM_POOL_SLOTS; i++) {
         pool->slots[i].cursor = 0U;
         pool->slots[i].limit = 0U;
-        pool->slots[i].preZeroed = false;
+        pool->slots[i].fill = HELIX_MEDIUM_FILL_COPY;
         atomic_store_explicit(&pool->slots[i].headId, UINT32_MAX,
                               memory_order_relaxed);
     }
@@ -2178,7 +2194,7 @@ static inline void HelixMediumPool_Reset(HelixMediumSuperPool *pool) {
     for (uint32_t i = 0U; i < HELIX_MEDIUM_POOL_SLOTS; i++) {
         pool->slots[i].cursor = 0U;
         pool->slots[i].limit = 0U;
-        pool->slots[i].preZeroed = false;
+        pool->slots[i].fill = HELIX_MEDIUM_FILL_COPY;
         atomic_store_explicit(&pool->slots[i].headId, UINT32_MAX,
                               memory_order_release);
     }
@@ -2213,7 +2229,7 @@ static inline void HelixMediumPool_ClearRegion(HelixMediumSuperPool *pool,
             regionId < curLocked + HELIX_MEDIUM_SUPER_SPAN) {
             pool->slots[i].cursor = 0U;
             pool->slots[i].limit = 0U;
-            pool->slots[i].preZeroed = false;
+            pool->slots[i].fill = HELIX_MEDIUM_FILL_COPY;
             atomic_store_explicit(&pool->slots[i].headId, UINT32_MAX,
                                   memory_order_release);
         } else if (curLocked != UINT32_MAX) {

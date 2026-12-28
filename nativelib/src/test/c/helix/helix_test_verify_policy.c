@@ -4320,8 +4320,9 @@ test_wave31_near_cap_young_reserve_decay_guard_and_medium_copy_isolation(void) {
         quiesceBgGcEnd();
     }
 
-    // 3. Medium Super-Region `preZeroed` slot isolation (non-vacuous):
-    //    Reset `activeMediumLeafPool` so `HelixHeap_AllocMediumCopy` opens a
+    // 3. Medium Super-Region `preZeroed` slot isolation for objects with
+    //    references (non-vacuous):
+    //    Reset `activeMediumPool` so `HelixHeap_AllocMediumCopy` opens a
     //    brand-new `preZeroed == false` evacuation slot; poison the adjacent
     //    tail inside that super-region; verify mutator
     //    `helix_allocMediumObjectMode` refuses to bump from the `preZeroed ==
@@ -4331,21 +4332,22 @@ test_wave31_near_cap_young_reserve_decay_guard_and_medium_copy_isolation(void) {
         size_t medSz = (helixHeap.regionSize >> 1) + 64U;
         if (HelixHeap_IsMediumSuperEligibleSize(&helixHeap, medSz)) {
             quiesceBgGcBegin();
-            HelixMediumPool_Reset(&helixHeap.activeMediumLeafPool);
+            HelixMediumPool_Reset(&helixHeap.activeMediumPool);
             void *copyPtr =
-                HelixHeap_AllocMediumCopy(&helixHeap, medSz, true, true);
+                HelixHeap_AllocMediumCopy(&helixHeap, medSz, false, true);
             assert(copyPtr != NULL);
             uint32_t copyHead = HelixHeap_SuperHeadId(
                 &helixHeap,
                 HelixHeap_RegionIndex(&helixHeap, (uintptr_t)copyPtr));
-            // Confirm `copyHead` was installed in `activeMediumLeafPool` with
+            // Confirm `copyHead` was installed in `activeMediumPool` with
             // `preZeroed == false`.
             bool sawCopySlotNotPreZeroed = false;
             for (uint32_t si = 0U; si < HELIX_MEDIUM_POOL_SLOTS; si++) {
                 if (atomic_load_explicit(
-                        &helixHeap.activeMediumLeafPool.slots[si].headId,
+                        &helixHeap.activeMediumPool.slots[si].headId,
                         memory_order_acquire) == copyHead) {
-                    assert(!helixHeap.activeMediumLeafPool.slots[si].preZeroed);
+                    assert(helixHeap.activeMediumPool.slots[si].fill ==
+                           HELIX_MEDIUM_FILL_COPY);
                     sawCopySlotNotPreZeroed = true;
                 }
             }
@@ -4364,7 +4366,7 @@ test_wave31_near_cap_young_reserve_decay_guard_and_medium_copy_isolation(void) {
             }
             HelixHeap_UndoCopy(&helixHeap, NULL, copyPtr, medSz);
 
-            void *mutPtr = helix_allocMediumObjectMode(&helixHeap, medSz, true,
+            void *mutPtr = helix_allocMediumObjectMode(&helixHeap, medSz, false,
                                                        HELIX_RESERVE_GC);
             assert(mutPtr != NULL);
             uint32_t mutHead = HelixHeap_SuperHeadId(
@@ -4383,7 +4385,97 @@ test_wave31_near_cap_young_reserve_decay_guard_and_medium_copy_isolation(void) {
         }
     }
 
-    // 4. After an Old GC the free regions are released at once, unless it was
+    // 4. Primitive arrays are zeroed one by one on heaps with small regions:
+    //    their payload is all zero in a dirty super-region too, also across a
+    //    region boundary. They stay out of the super-regions of copies.
+    {
+        size_t medSz = (helixHeap.regionSize >> 1) + 64U;
+        if (HelixHeap_IsMediumSuperEligibleSize(&helixHeap, medSz) &&
+            (helixHeap.regionSize << 1) <= HELIX_MEDIUM_LAZY_ZERO_MAX) {
+            quiesceBgGcBegin();
+            HelixMediumPool_Reset(&helixHeap.activeMediumLeafPool);
+            void *copyPtr =
+                HelixHeap_AllocMediumCopy(&helixHeap, medSz, true, true);
+            assert(copyPtr != NULL);
+            uint32_t copyHead = HelixHeap_SuperHeadId(
+                &helixHeap,
+                HelixHeap_RegionIndex(&helixHeap, (uintptr_t)copyPtr));
+            uint8_t *opener = (uint8_t *)helix_allocMediumObjectMode(
+                &helixHeap, medSz, true, HELIX_RESERVE_GC);
+            assert(opener != NULL);
+            uint32_t dirtyHead =
+                HelixHeap_RegionIndex(&helixHeap, (uintptr_t)opener);
+            assert(HelixHeap_SuperHeadId(&helixHeap, dirtyHead) == dirtyHead);
+            assert(dirtyHead != copyHead);
+            HelixHeap_UndoCopy(&helixHeap, NULL, copyPtr, medSz);
+            for (uint32_t k = 0U; k < HELIX_MEDIUM_SUPER_SPAN; k++) {
+                HelixRegion *rk = &helixHeap.regions[dirtyHead + k];
+                uintptr_t base = HelixRegion_Base(
+                    helixHeap.heapBase, helixHeap.regionShift, rk->id);
+                memset((void *)base, 0xA5, helixHeap.regionSize);
+                atomic_store_explicit(&rk->dirtyLimit,
+                                      base + helixHeap.regionSize,
+                                      memory_order_release);
+            }
+
+            uint32_t crossing = 0U;
+            uint8_t *prev = opener;
+            for (uint32_t n = 0U; n < 3U; n++) {
+                uint8_t *arr = (uint8_t *)helix_allocMediumObjectMode(
+                    &helixHeap, medSz, true, HELIX_RESERVE_GC);
+                assert(arr == prev + medSz);
+                crossing += HelixHeap_RegionIndex(&helixHeap, (uintptr_t)arr) !=
+                            HelixHeap_RegionIndex(&helixHeap,
+                                                  (uintptr_t)arr + medSz - 1U);
+                for (size_t off = 0U; off < medSz; off++) {
+                    assert(arr[off] == 0U);
+                }
+                // The neighbors keep their bytes.
+                assert(arr[-1] == 0xA5U && arr[medSz] == 0xA5U);
+                memset(arr, 0xA5, medSz);
+                prev = arr;
+            }
+            assert(crossing > 0U);
+            // Leave no unpublished bytes behind.
+            memset(opener, 0, medSz * 4U);
+
+            // A super-region that such an array opens: only what lies below the
+            // dirty limit of a region is zeroed, and only for the object that
+            // covers it.
+            HelixMediumPool_Reset(&helixHeap.activeMediumLeafPool);
+            uint8_t *head = (uint8_t *)helix_allocMediumObjectMode(
+                &helixHeap, medSz, true, HELIX_RESERVE_GC);
+            assert(head != NULL);
+            uint32_t lazyHead =
+                HelixHeap_RegionIndex(&helixHeap, (uintptr_t)head);
+            assert(HelixHeap_SuperHeadId(&helixHeap, lazyHead) == lazyHead);
+            HelixRegion *second = &helixHeap.regions[lazyHead + 1U];
+            uintptr_t secondBase = HelixRegion_Base(
+                helixHeap.heapBase, helixHeap.regionShift, second->id);
+            uint8_t *dirtyEnd = (uint8_t *)(secondBase + 32U);
+            uint8_t *tail = head + medSz;
+            memset(tail, 0, medSz);
+            memset((void *)secondBase, 0xA5, 32U);
+            atomic_store_explicit(&second->dirtyLimit, (uintptr_t)dirtyEnd,
+                                  memory_order_release);
+            dirtyEnd[0] = 0x77U; // Above the limit: must be left alone.
+            uint8_t *next = (uint8_t *)helix_allocMediumObjectMode(
+                &helixHeap, medSz, true, HELIX_RESERVE_GC);
+            assert(next == tail);
+            assert(next < dirtyEnd && dirtyEnd < next + medSz);
+            for (uint8_t *b = (uint8_t *)secondBase; b < dirtyEnd; b++) {
+                assert(*b == 0U);
+            }
+            assert(dirtyEnd[0] == 0x77U);
+            dirtyEnd[0] = 0U;
+            atomic_store_explicit(&second->dirtyLimit,
+                                  secondBase + helixHeap.regionSize,
+                                  memory_order_release);
+            quiesceBgGcEnd();
+        }
+    }
+
+    // 5. After an Old GC the free regions are released at once, unless it was
     //    a background cycle soon after the last one: then only at a set time.
     {
         quiesceBgGcBegin();
