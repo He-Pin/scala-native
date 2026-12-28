@@ -147,6 +147,14 @@ typedef struct TestWeakRef {
     uint64_t tag;
 } TestWeakRef;
 
+typedef struct TestQueuedRef {
+    ObjectHeader header;
+    HelixRef_t referent;
+    HelixRef_t nextReference;
+    HelixRef_t payloadNode;
+    uint64_t cleanId;
+} TestQueuedRef;
+
 typedef struct TestRawPtrHolder {
     ObjectHeader header;
     void *rawPtr;
@@ -174,6 +182,8 @@ extern Rtti *objArrayRtti;
 extern Rtti *byteArrayRtti;
 extern Rtti *blobArrayRtti;
 extern Rtti *weakRefRtti;
+extern Rtti *softRefRtti;
+extern Rtti *phantomRefRtti;
 extern Rtti *humongousWeakRefRtti;
 extern Rtti *rawPtrHolderRtti;
 extern Rtti *suspendedStacksRtti;
@@ -476,6 +486,7 @@ void test_numa_striping_large_heap_delta_bundle_and_root_bitmap(void);
 void test_greentea_peek_simd_prune_and_full_stw_span_unification(void);
 void test_vt_old_prefix_skip_final_mark_fastpath_and_multirun_preempt(void);
 void test_old_region_bitmap_fastpath_sparse_lookahead_and_range_simd(void);
+void test_soft_phantom_cleaner_references_and_free_heapsize_clamp(void);
 
 typedef struct HelixTestMockFrame {
     size_t pc;

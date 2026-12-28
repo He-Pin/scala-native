@@ -11502,3 +11502,369 @@ test_old_region_bitmap_fastpath_sparse_lookahead_and_range_simd(void) {
            "liveBitmap short-circuit, sparse cross-word 2-ahead lookahead & "
            "64-bit/inline-RTTI range SIMD OK)\n");
 }
+
+// =============================================================================
+// Test 120: SoftReference, PhantomReference / Cleaner Lifecycle & 32-Bit
+//           scalanative_GC_get_free_heapsize Wraparound Clamp
+// =============================================================================
+static _Atomic(uintptr_t) test120Roots[8];
+static atomic_uint_fast32_t test120CleanerFired[3];
+static atomic_bool test120CleanerDoneMask[3];
+
+static NOINLINE void test120SetupSoftRefs(void) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    // Place softOnlyTarget in its own dedicated region so no co-resident
+    // root object can conservatively pin its region.
+    TestNode *softOnlyTarget = allocNode(118001ULL);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+
+    TestNode *softPayload0 = allocNode(118011ULL);
+    TestQueuedRef *sr0 = (TestQueuedRef *)scalanative_GC_alloc(
+        softRefRtti, sizeof(TestQueuedRef));
+    assert(sr0 != NULL);
+    helixStoreRef(&sr0->referent, softOnlyTarget);
+    helixStoreRef(&sr0->nextReference, NULL);
+    helixStoreRef(&sr0->payloadNode, softPayload0);
+    sr0->cleanId = 0ULL;
+
+    TestNode *strongSoftTarget = allocNode(118002ULL);
+    TestNode *softPayload1 = allocNode(118012ULL);
+    TestQueuedRef *sr1 = (TestQueuedRef *)scalanative_GC_alloc(
+        softRefRtti, sizeof(TestQueuedRef));
+    assert(sr1 != NULL);
+    helixStoreRef(&sr1->referent, strongSoftTarget);
+    helixStoreRef(&sr1->nextReference, sr0);
+    helixStoreRef(&sr1->payloadNode, softPayload1);
+    sr1->cleanId = 1ULL;
+
+    helixStoreRef(&test120Roots[0], sr0);
+    helixStoreRef(&test120Roots[1], sr1);
+    helixStoreRef(&test120Roots[2], strongSoftTarget);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static NOINLINE void test120VerifySoftSurvivedPreClear(void) {
+    TestQueuedRef *sr0 = (TestQueuedRef *)helixLoadRef(&test120Roots[0]);
+    TestQueuedRef *sr1 = (TestQueuedRef *)helixLoadRef(&test120Roots[1]);
+    assert(sr0 != NULL && sr1 != NULL);
+    TestNode *t0 =
+        (TestNode *)scalanative_GC_helix_weak_ref_get(&sr0->referent);
+    assert(t0 != NULL);
+    verifyNode(t0, 118001ULL);
+    assert(scalanative_GC_helix_weak_ref_refers_to(&sr0->referent, t0));
+    assert(!scalanative_GC_helix_weak_ref_refers_to(&sr0->referent, NULL));
+    verifyNode((TestNode *)helixLoadRef(&sr0->payloadNode), 118011ULL);
+}
+
+static NOINLINE void test120SetupPhantomCleanerRefs(void) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    TestNode *cleanAction0 = allocNode(118200ULL);
+    TestQueuedRef *pr0 = (TestQueuedRef *)scalanative_GC_alloc(
+        phantomRefRtti, sizeof(TestQueuedRef));
+    assert(pr0 != NULL);
+    helixStoreRef(&pr0->nextReference, NULL);
+    helixStoreRef(&pr0->payloadNode, cleanAction0);
+    pr0->cleanId = 0ULL;
+
+    TestNode *cleanAction1 = allocNode(118201ULL);
+    TestQueuedRef *pr1 = (TestQueuedRef *)scalanative_GC_alloc(
+        phantomRefRtti, sizeof(TestQueuedRef));
+    assert(pr1 != NULL);
+    helixStoreRef(&pr1->nextReference, pr0);
+    helixStoreRef(&pr1->payloadNode, cleanAction1);
+    pr1->cleanId = 1ULL;
+
+    TestNode *strongPhantomTarget = allocNode(118102ULL);
+    TestNode *cleanAction2 = allocNode(118202ULL);
+    TestQueuedRef *pr2 = (TestQueuedRef *)scalanative_GC_alloc(
+        phantomRefRtti, sizeof(TestQueuedRef));
+    assert(pr2 != NULL);
+    helixStoreRef(&pr2->referent, strongPhantomTarget);
+    helixStoreRef(&pr2->nextReference, pr1);
+    helixStoreRef(&pr2->payloadNode, cleanAction2);
+    pr2->cleanId = 2ULL;
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+
+    // Place youngDyingTarget and oldDyingTarget in dedicated unpinned Young
+    // regions (plus ephemeral Young regions) so background Young GC always
+    // forms a non-empty Young CSet without conservative co-resident pins.
+    TestNode *youngDyingTarget = allocNode(118100ULL);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    helixRawStoreField(&pr0->referent, youngDyingTarget);
+    assert(scalanative_GC_helix_weak_ref_refers_to(&pr0->referent,
+                                                   youngDyingTarget));
+    assert(!scalanative_GC_helix_weak_ref_refers_to(&pr0->referent, NULL));
+
+    TestNode *oldDyingTarget = allocNode(118101ULL);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    helixStoreRef(&pr1->referent, oldDyingTarget);
+
+    for (int i = 0; i < 3; i++) {
+        (void)allocNode((uint64_t)(118300 + i));
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    }
+
+    helixStoreRef(&test120Roots[3], pr2);
+    helixStoreRef(&test120Roots[4], oldDyingTarget);
+    helixStoreRef(&test120Roots[5], strongPhantomTarget);
+}
+
+static NOINLINE void test120ScanPhantomCleanerRegistry(void) {
+    TestQueuedRef *cur = (TestQueuedRef *)helixLoadRef(&test120Roots[3]);
+    while (cur != NULL) {
+        uint64_t cid = cur->cleanId;
+        assert(cid < 3ULL);
+        TestNode *actionNode = (TestNode *)helixLoadRef(&cur->payloadNode);
+        verifyNode(actionNode, 118200ULL + cid);
+        if (scalanative_GC_helix_weak_ref_refers_to(&cur->referent, NULL)) {
+            bool expected = false;
+            if (atomic_compare_exchange_strong_explicit(
+                    &test120CleanerDoneMask[cid], &expected, true,
+                    memory_order_acq_rel, memory_order_relaxed)) {
+                atomic_fetch_add_explicit(&test120CleanerFired[cid], 1U,
+                                          memory_order_acq_rel);
+            }
+        }
+        cur = (TestQueuedRef *)helixLoadRef(&cur->nextReference);
+    }
+}
+
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED) &&                             \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+typedef struct Test120CleanerDaemonCtx {
+    uint64_t startEpoch;
+    atomic_bool parked;
+    atomic_bool stop;
+} Test120CleanerDaemonCtx;
+
+static void *test120CleanerDaemonEntry(void *arg) {
+    Test120CleanerDaemonCtx *ctx = (Test120CleanerDaemonCtx *)arg;
+    word_t *stackMarker = NULL;
+    assert(HelixMutatorThread_Init(&stackMarker));
+    uint64_t epoch = ctx->startEpoch;
+    for (;;) {
+        test120ScanPhantomCleanerRegistry();
+        scrubStackFrame();
+        if (atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+            break;
+        }
+        HelixMutatorThread_SwitchState(currentMutatorThread,
+                                       GC_MutatorThreadState_Unmanaged);
+        atomic_store_explicit(&ctx->parked, true, memory_order_release);
+        uint64_t nextEpoch = scalanative_GC_wait_weak_refs_collected(epoch);
+        HelixMutatorThread_Admit(currentMutatorThread);
+        if (nextEpoch != 0ULL) {
+            epoch = nextEpoch;
+        }
+        if (atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+            test120ScanPhantomCleanerRegistry();
+            break;
+        }
+    }
+    HelixMutatorThread_Delete(currentMutatorThread);
+    return NULL;
+}
+#endif
+
+NOINLINE void
+test_soft_phantom_cleaner_references_and_free_heapsize_clamp(void) {
+    printf("[Test 120] SoftReference survival/OOM-clear, PhantomReference/"
+           "Cleaner wakeup & 32-bit get_free_heapsize clamp...\n");
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    quiesceBgGcBegin();
+
+    // 1. Verify `scalanative_GC_get_free_heapsize()` clamps
+    // `freeRegionCount *
+    //    regionSize` in 64-bit arithmetic BEFORE casting to `size_t`.
+    {
+        size_t realTotal = scalanative_GC_get_total_heapsize();
+        size_t realFree = scalanative_GC_get_free_heapsize();
+        assert(realTotal > 0U && realFree <= realTotal);
+        assert(helixHeap.regionSize > 0U &&
+               ((1ULL << 32) % (uint64_t)helixHeap.regionSize) == 0ULL);
+        uint64_t savedFreeRegions = atomic_load_explicit(
+            &helixHeap.freeRegionCount, memory_order_relaxed);
+        uint64_t wrapRegions = (1ULL << 32) / (uint64_t)helixHeap.regionSize;
+        atomic_store_explicit(&helixHeap.freeRegionCount, wrapRegions,
+                              memory_order_relaxed);
+        size_t clampedFree = scalanative_GC_get_free_heapsize();
+        atomic_store_explicit(&helixHeap.freeRegionCount, savedFreeRegions,
+                              memory_order_relaxed);
+        assert(clampedFree == realTotal);
+    }
+    quiesceBgGcEnd();
+
+    for (int i = 0; i < 8; i++) {
+        atomic_store_explicit(&test120Roots[i], 0U, memory_order_relaxed);
+    }
+    for (int i = 0; i < 3; i++) {
+        atomic_store_explicit(&test120CleanerFired[i], 0U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&test120CleanerDoneMask[i], false,
+                              memory_order_relaxed);
+    }
+    scalanative_GC_add_roots(&test120Roots[0], &test120Roots[8]);
+
+    // 2. SoftReference (`RTTI_REFERENCE_KIND_SOFT`) contract:
+    test120SetupSoftRefs();
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    scrubStackFrame();
+
+    uint32_t maxAge = atomic_load_explicit(&helixHeap.tenuringThreshold,
+                                           memory_order_relaxed);
+    for (uint32_t c = 0U; c <= maxAge; c++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    HelixCollector_CollectOld(&helixHeap, true);
+    HelixCollector_CollectFullSTW(&helixHeap, true,
+                                  /*clearSoftRefs=*/false);
+
+    test120VerifySoftSurvivedPreClear();
+    scrubStackFrame();
+
+    uint64_t epochBeforeSoftClear =
+        atomic_load_explicit(&helixHeap.weakRefWakeEpoch, memory_order_acquire);
+    atomic_store_explicit(&helixHeap.weakRefsCollectedPending, false,
+                          memory_order_release);
+    HelixCollector_CollectFullSTW(&helixHeap, true, /*clearSoftRefs=*/true);
+
+    {
+        TestQueuedRef *sr0 = (TestQueuedRef *)helixLoadRef(&test120Roots[0]);
+        TestQueuedRef *sr1 = (TestQueuedRef *)helixLoadRef(&test120Roots[1]);
+        TestNode *strong1 = (TestNode *)helixLoadRef(&test120Roots[2]);
+        assert(sr0 != NULL && sr1 != NULL && strong1 != NULL);
+        verifyNode(strong1, 118002ULL);
+        assert(helixRawLoadField(&sr0->referent) == NULL);
+        assert(scalanative_GC_helix_weak_ref_get(&sr0->referent) == NULL);
+        assert(scalanative_GC_helix_weak_ref_refers_to(&sr0->referent, NULL));
+        verifyNode((TestNode *)helixLoadRef(&sr0->payloadNode), 118011ULL);
+        assert(scalanative_GC_helix_weak_ref_get(&sr1->referent) == strong1);
+        assert(
+            scalanative_GC_helix_weak_ref_refers_to(&sr1->referent, strong1));
+        verifyNode((TestNode *)helixLoadRef(&sr1->payloadNode), 118012ULL);
+        assert(atomic_load_explicit(&helixHeap.weakRefWakeEpoch,
+                                    memory_order_acquire) >
+                   epochBeforeSoftClear ||
+               atomic_load_explicit(&helixHeap.weakRefsCollectedPending,
+                                    memory_order_acquire));
+    }
+
+    // 3. PhantomReference (`RTTI_REFERENCE_KIND_PHANTOM`) + Cleaner daemon
+    //    registry across background Young GC and Concurrent Old GC:
+    test120SetupPhantomCleanerRefs();
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    scrubStackFrame();
+
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED) &&                             \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    quiesceBgGcBegin();
+    Test120CleanerDaemonCtx cleanerCtx = {
+        .startEpoch = atomic_load_explicit(&helixHeap.weakRefWakeEpoch,
+                                           memory_order_acquire),
+        .parked = false,
+        .stop = false,
+    };
+    pthread_t cleanerThread;
+    assert(pthread_create(&cleanerThread, NULL, test120CleanerDaemonEntry,
+                          &cleanerCtx) == 0);
+    uint64_t waitNs = Time_current_nanos();
+    while (!atomic_load_explicit(&cleanerCtx.parked, memory_order_acquire) ||
+           atomic_load_explicit(&helixHeap.weakRefWaiters,
+                                memory_order_acquire) == 0U) {
+        assert(Time_current_nanos() - waitNs < 5000000000ULL);
+        Helix_MicroYield();
+    }
+    quiesceBgGcEnd();
+
+    HelixMutatorThread_SwitchState(currentMutatorThread,
+                                   GC_MutatorThreadState_Unmanaged);
+    bool ranYoung =
+        HelixCollector_CollectYoung(&helixHeap, /*callerIsMutator=*/false);
+    HelixMutatorThread_Admit(currentMutatorThread);
+    assert(ranYoung);
+
+    waitNs = Time_current_nanos();
+    while (atomic_load_explicit(&test120CleanerFired[0],
+                                memory_order_acquire) == 0U) {
+        assert(Time_current_nanos() - waitNs < 5000000000ULL);
+        Helix_MicroYield();
+    }
+    assert(atomic_load_explicit(&test120CleanerFired[0],
+                                memory_order_acquire) == 1U);
+    assert(atomic_load_explicit(&test120CleanerFired[1],
+                                memory_order_acquire) == 0U);
+    assert(atomic_load_explicit(&test120CleanerFired[2],
+                                memory_order_acquire) == 0U);
+
+    for (uint32_t c = 0U; c <= maxAge; c++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    atomic_store_explicit(&test120Roots[4], 0U, memory_order_release);
+    scrubStackFrame();
+    HelixCollector_CollectOld(&helixHeap, true);
+
+    waitNs = Time_current_nanos();
+    while (atomic_load_explicit(&test120CleanerFired[1],
+                                memory_order_acquire) == 0U) {
+        assert(Time_current_nanos() - waitNs < 5000000000ULL);
+        Helix_MicroYield();
+    }
+    assert(atomic_load_explicit(&test120CleanerFired[0],
+                                memory_order_acquire) == 1U);
+    assert(atomic_load_explicit(&test120CleanerFired[1],
+                                memory_order_acquire) == 1U);
+    assert(atomic_load_explicit(&test120CleanerFired[2],
+                                memory_order_acquire) == 0U);
+
+    atomic_store_explicit(&cleanerCtx.stop, true, memory_order_release);
+    scalanative_GC_notify_weak_refs_collected();
+    assert(pthread_join(cleanerThread, NULL) == 0);
+#else
+    HelixCollector_CollectYoung(&helixHeap, true);
+    test120ScanPhantomCleanerRegistry();
+    assert(atomic_load_explicit(&test120CleanerFired[0],
+                                memory_order_acquire) == 1U);
+    assert(atomic_load_explicit(&test120CleanerFired[1],
+                                memory_order_acquire) == 0U);
+    assert(atomic_load_explicit(&test120CleanerFired[2],
+                                memory_order_acquire) == 0U);
+    for (uint32_t c = 0U; c <= maxAge; c++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    atomic_store_explicit(&test120Roots[4], 0U, memory_order_release);
+    scrubStackFrame();
+    HelixCollector_CollectOld(&helixHeap, true);
+    test120ScanPhantomCleanerRegistry();
+    assert(atomic_load_explicit(&test120CleanerFired[0],
+                                memory_order_acquire) == 1U);
+    assert(atomic_load_explicit(&test120CleanerFired[1],
+                                memory_order_acquire) == 1U);
+    assert(atomic_load_explicit(&test120CleanerFired[2],
+                                memory_order_acquire) == 0U);
+#endif
+
+    {
+        TestQueuedRef *pr2 = (TestQueuedRef *)helixLoadRef(&test120Roots[3]);
+        TestNode *strong2 = (TestNode *)helixLoadRef(&test120Roots[5]);
+        assert(pr2 != NULL && strong2 != NULL);
+        verifyNode(strong2, 118102ULL);
+        assert(
+            scalanative_GC_helix_weak_ref_refers_to(&pr2->referent, strong2));
+        assert(atomic_load_explicit(&test120CleanerFired[2],
+                                    memory_order_acquire) == 0U);
+    }
+
+    for (int i = 0; i < 8; i++) {
+        atomic_store_explicit(&test120Roots[i], 0U, memory_order_release);
+    }
+    scalanative_GC_remove_roots(&test120Roots[0], &test120Roots[8]);
+    scalanative_GC_set_weak_references_collected_callback(NULL);
+    atomic_store_explicit(&helixHeap.weakRefsCollectedPending, false,
+                          memory_order_release);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    printf("  [Test 120] PASS (SoftReference survival/OOM-clear, "
+           "PhantomReference/Cleaner Young+Old wakeup & 32-bit "
+           "get_free_heapsize clamp OK)\n");
+}
