@@ -110,6 +110,22 @@ _NUMERIC_DIAG_KEYS: Set[str] = {
     "defCount",
     "fmUnits",
     "empty",
+    "cycle",
+    "cards",
+    "copyKB",
+    "promoKB",
+    "partial",
+    "fullScan",
+    "pinY",
+    "permPinOld",
+    "old",
+    "free",
+    "resY",
+    "survPm",
+    "edenW",
+    "wall",
+    "cpu",
+    "wBuckets",
 }
 _COMPATIBLE_SUB_TAGS: Dict[str, Set[str]] = {
     "young_stw": {"HELIX_DIAG_IY", "HELIX_DIAG_FY", "HELIX_DIAG_RY"},
@@ -217,6 +233,19 @@ def _empty_telemetry() -> Dict[str, Any]:
         "card_scan_skew_events": 0,
         "skew_max_if": 0.0,
         "skew_max_worker_cards": 0,
+        "yc_diag_count": 0,
+        "yc_partial_count": 0,
+        "yc_card_storm_count": 0,
+        "yc_pinned_old_bloat_events": 0,
+        "yc_reserve_pinch_events": 0,
+        "yc_max_cards": 0,
+        "yc_max_full_scan": 0,
+        "yc_max_perm_pin_old": 0,
+        "yc_max_cycle_ms": 0.0,
+        "alloc_stall_count": 0,
+        "alloc_stall_sum_ms": 0.0,
+        "alloc_stall_max_ms": 0.0,
+        "same_bucket_stack_events": 0,
     }
 
 
@@ -229,9 +258,24 @@ def _merge_telemetry(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
         "em_pin_events",
         "parallel_skew_events",
         "card_scan_skew_events",
+        "yc_diag_count",
+        "yc_partial_count",
+        "yc_card_storm_count",
+        "yc_pinned_old_bloat_events",
+        "yc_reserve_pinch_events",
+        "alloc_stall_count",
+        "same_bucket_stack_events",
     ):
         dst[k] = int(dst.get(k, 0)) + int(src.get(k, 0))
-    for k in ("arm_sum_ms", "heavy_sum_ms", "disarm_sum_ms", "poll_sum_ms", "work_sum_ms", "rescue_sum_ms"):
+    for k in (
+        "arm_sum_ms",
+        "heavy_sum_ms",
+        "disarm_sum_ms",
+        "poll_sum_ms",
+        "work_sum_ms",
+        "rescue_sum_ms",
+        "alloc_stall_sum_ms",
+    ):
         dst[k] = round(float(dst.get(k, 0.0)) + float(src.get(k, 0.0)), 6)
     for k in (
         "arm_max_ms",
@@ -242,13 +286,18 @@ def _merge_telemetry(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
         "rescue_max_ms",
         "roots_max_ms",
         "skew_max_if",
+        "yc_max_cycle_ms",
+        "alloc_stall_max_ms",
     ):
         dst[k] = max(float(dst.get(k, 0.0)), float(src.get(k, 0.0)))
-    dst["em_pin_max"] = max(int(dst.get("em_pin_max", 0)), int(src.get("em_pin_max", 0)))
-    dst["skew_max_worker_cards"] = max(
-        int(dst.get("skew_max_worker_cards", 0)),
-        int(src.get("skew_max_worker_cards", 0)),
-    )
+    for k in (
+        "em_pin_max",
+        "skew_max_worker_cards",
+        "yc_max_cards",
+        "yc_max_full_scan",
+        "yc_max_perm_pin_old",
+    ):
+        dst[k] = max(int(dst.get(k, 0)), int(src.get(k, 0)))
 
 
 def parse_diag_stderr(
@@ -303,6 +352,11 @@ def parse_diag_stderr(
             telem["first_act_zero"] += 1
             if arm_ms > 0.0:
                 telem["first_act_zero_armed"] += 1
+        woke_cnt = _as_int(ev.get("woke", 0))
+        woke_buckets = _as_int(ev.get("wBuckets", 0))
+        if woke_cnt >= 2 and woke_buckets == 1:
+            telem["same_bucket_stack_events"] += 1
+            causes["SCHED_SAME_CPU_MUTATOR_STACKING"] += 1
         telem["arm_sum_ms"] = round(telem["arm_sum_ms"] + arm_ms, 6)
         telem["arm_max_ms"] = max(telem["arm_max_ms"], arm_ms)
         telem["heavy_sum_ms"] = round(telem["heavy_sum_ms"] + heavy_ms, 6)
@@ -399,6 +453,45 @@ def parse_diag_stderr(
                 pending_by_phase[phase] = kv
             elif tag == "HELIX_DIAG_SATB":
                 satb_fallbacks += 1
+            elif tag == "HELIX_DIAG_YC":
+                telem["yc_diag_count"] += 1
+                cyc_ms = _as_float(kv.get("cycle", 0.0))
+                cards = _as_int(kv.get("cards", 0))
+                copy_kb = _as_int(kv.get("copyKB", 0))
+                partial_flag = _as_int(kv.get("partial", 0))
+                full_scan = _as_int(kv.get("fullScan", 0))
+                perm_pin_old = _as_int(kv.get("permPinOld", 0))
+                old_cnt = _as_int(kv.get("old", 0))
+                telem["yc_max_cycle_ms"] = max(telem["yc_max_cycle_ms"], cyc_ms)
+                telem["yc_max_cards"] = max(telem["yc_max_cards"], cards)
+                telem["yc_max_full_scan"] = max(telem["yc_max_full_scan"], full_scan)
+                telem["yc_max_perm_pin_old"] = max(
+                    telem["yc_max_perm_pin_old"], perm_pin_old
+                )
+                if partial_flag > 0:
+                    telem["yc_partial_count"] += 1
+                    causes["CONC_PARTIAL_YOUNG_CSET"] += 1
+                if cards >= 4096 and copy_kb < 64:
+                    telem["yc_card_storm_count"] += 1
+                    causes["CONC_YOUNG_CARD_STORM"] += 1
+                if perm_pin_old >= 8 and old_cnt > 0 and perm_pin_old * 4 >= old_cnt:
+                    telem["yc_pinned_old_bloat_events"] += 1
+                    causes["REGION_PERMANENT_PIN_OLD_BLOAT"] += 1
+                free_r = _as_int(kv.get("free", -1))
+                res_y = _as_int(kv.get("resY", 0))
+                if free_r >= 0 and res_y > 0 and free_r <= res_y + 8:
+                    telem["yc_reserve_pinch_events"] += 1
+                    causes["CONC_YOUNG_RESERVE_PINCH"] += 1
+            elif tag == "HELIX_DIAG_STALL":
+                wall_ms = _as_float(kv.get("wall", 0.0))
+                telem["alloc_stall_count"] += 1
+                telem["alloc_stall_sum_ms"] = round(
+                    telem["alloc_stall_sum_ms"] + wall_ms, 6
+                )
+                telem["alloc_stall_max_ms"] = max(
+                    telem["alloc_stall_max_ms"], wall_ms
+                )
+                causes["MUTATOR_ALLOC_STALL"] += 1
             else:
                 sub_total += 1
                 for ph, cand in reversed(list(pending_by_phase.items())):
@@ -675,9 +768,28 @@ def aggregate_run_items(label: str, items: List[Dict[str, Any]]) -> Dict[str, An
 
 def analyze_directory(target_dir: Path) -> Dict[str, Any]:
     csv_files = sorted(target_dir.glob("*.gc.csv"))
+    if not csv_files:
+        for cand in sorted(target_dir.glob("*.csv")):
+            lname = cand.name.lower()
+            if lname.startswith(("commix_", "immix_", "boehm_")):
+                continue
+            try:
+                with cand.open("r", encoding="utf-8-sig", errors="replace") as f:
+                    hdr = f.readline()
+            except OSError:
+                continue
+            if ("event_type" in hdr and "phase" in hdr) or (
+                lname.startswith("helix")
+                and (target_dir / f"{cand.stem}.stderr.log").exists()
+            ):
+                csv_files.append(cand)
     per_run: List[Dict[str, Any]] = []
     for csv_p in csv_files:
-        base = csv_p.name[: -len(".gc.csv")]
+        base = (
+            csv_p.name[: -len(".gc.csv")]
+            if csv_p.name.endswith(".gc.csv")
+            else csv_p.stem
+        )
         err_p = target_dir / f"{base}.stderr.log"
         per_run.append(analyze_artifact_pair(csv_p, err_p))
     return aggregate_run_items(str(target_dir), per_run)
@@ -700,6 +812,11 @@ def print_analysis_summary(report: Dict[str, Any]) -> None:
             f"poll_max={telem.get('poll_max_ms', 0.0):.3f}ms work_max={telem.get('work_max_ms', 0.0):.3f}ms "
             f"roots_max={telem.get('roots_max_ms', 0.0):.3f}ms "
             f"emPin={telem.get('em_pin_events', 0)}(max={telem.get('em_pin_max', 0)},rescue_max={telem.get('rescue_max_ms', 0.0):.3f}ms)"
+            + (
+                f" sameBucketStack={telem.get('same_bucket_stack_events', 0)}"
+                if telem.get("same_bucket_stack_events", 0) > 0
+                else ""
+            )
         )
     if isinstance(telem, dict) and (
         telem.get("parallel_skew_events", 0) > 0 or telem.get("card_scan_skew_events", 0) > 0
@@ -709,6 +826,21 @@ def print_analysis_summary(report: Dict[str, Any]) -> None:
             f"card_scan={telem.get('card_scan_skew_events', 0)} "
             f"max_IF={telem.get('skew_max_if', 0.0):.2f} "
             f"max_worker_cards={telem.get('skew_max_worker_cards', 0)}"
+        )
+    if isinstance(telem, dict) and (
+        telem.get("yc_diag_count", 0) > 0 or telem.get("alloc_stall_count", 0) > 0
+    ):
+        print(
+            f"Concurrent / Region Hygiene Telemetry: yc_anomalies={telem.get('yc_diag_count', 0)} "
+            f"(partial={telem.get('yc_partial_count', 0)}, card_storm={telem.get('yc_card_storm_count', 0)}, "
+            f"pinned_old_bloat={telem.get('yc_pinned_old_bloat_events', 0)}, "
+            f"reserve_pinch={telem.get('yc_reserve_pinch_events', 0)}, "
+            f"max_cards={telem.get('yc_max_cards', 0)}, max_fullScan={telem.get('yc_max_full_scan', 0)}, "
+            f"max_permPinOld={telem.get('yc_max_perm_pin_old', 0)}, "
+            f"max_cycle={telem.get('yc_max_cycle_ms', 0.0):.3f}ms) "
+            f"alloc_stalls={telem.get('alloc_stall_count', 0)} "
+            f"(sum={telem.get('alloc_stall_sum_ms', 0.0):.2f}ms, "
+            f"max={telem.get('alloc_stall_max_ms', 0.0):.3f}ms)"
         )
     ranking = report.get("cause_ranking", {})
     if ranking:
@@ -801,6 +933,19 @@ def compare_reports(
             f"work_max_ms={b_t.get('work_max_ms', 0.0):.3f}->{a_t.get('work_max_ms', 0.0):.3f} "
             f"emPin={b_t.get('em_pin_events', 0)}->{a_t.get('em_pin_events', 0)}"
         )
+        if any(
+            int(t.get(k, 0)) > 0
+            for t in (b_t, a_t)
+            for k in ("yc_diag_count", "alloc_stall_count")
+        ):
+            lines.append(
+                f"  yc_partial={b_t.get('yc_partial_count', 0)}->{a_t.get('yc_partial_count', 0)} "
+                f"card_storm={b_t.get('yc_card_storm_count', 0)}->{a_t.get('yc_card_storm_count', 0)} "
+                f"pin_old_bloat={b_t.get('yc_pinned_old_bloat_events', 0)}->{a_t.get('yc_pinned_old_bloat_events', 0)} "
+                f"reserve_pinch={b_t.get('yc_reserve_pinch_events', 0)}->{a_t.get('yc_reserve_pinch_events', 0)} "
+                f"alloc_stalls={b_t.get('alloc_stall_count', 0)}->{a_t.get('alloc_stall_count', 0)} "
+                f"(sum={b_t.get('alloc_stall_sum_ms', 0.0):.2f}->{a_t.get('alloc_stall_sum_ms', 0.0):.2f}ms)"
+            )
     return "\n".join(lines)
 
 
@@ -1962,6 +2107,58 @@ def run_self_test() -> int:
         assert fm_diag["causes"].get("WORK_INIT_YOUNG_PREP") == 1, fm_diag["causes"]
         fm_sub = [e["sub"] for e in fm_diag["stw_diags"] if e.get("sub", {}).get("tag") == "HELIX_DIAG_FM"]
         assert len(fm_sub) == 1 and fm_sub[0]["defCount"] == 640 and abs(fm_sub[0]["defer"] - 0.37) < 1e-6, fm_sub
+
+        # 8d. Verify [HELIX_DIAG_YC] concurrent Young cycle & region-hygiene
+        #     diagnostics (partial CSet, card storm, permanent-pin Old bloat,
+        #     reserve pinch) plus [HELIX_DIAG_STALL] and *.csv fallback.
+        yc_err = tdir / "yc_hygiene.stderr.log"
+        yc_err.write_text(
+            "[HELIX_DIAG_STW] phase=young_stw total=0.260ms ttsp=0.220ms work=0.040ms "
+            "(preRel=0.030 disarm=0.010 wake=0.000 post=0.000 woke=2 wBuckets=1 | "
+            "arm=0.015 heavy=0.000 poll=0.200 firstAct=2/4 yields=1 maxStrag=0.190)\n"
+            "[HELIX_DIAG_STW] phase=young_stw total=0.180ms ttsp=0.140ms work=0.040ms "
+            "(preRel=0.030 disarm=0.010 wake=0.000 post=0.000 woke=2 wBuckets=2 | "
+            "arm=0.015 heavy=0.000 poll=0.120 firstAct=2/4 yields=1 maxStrag=0.110)\n"
+            "[HELIX_DIAG_YC] cycle=9.210ms cards=20071 copyKB=2 promoKB=0 "
+            "cset=201 partial=1 fullScan=37 pinY=1 permPinOld=67 old=131 "
+            "free=140 resY=66 survPm=8 edenW=200\n"
+            "[HELIX_DIAG_YC] cycle=8.450ms cards=128 copyKB=120 promoKB=0 "
+            "cset=310 partial=0 fullScan=0 pinY=0 permPinOld=3 old=64 "
+            "free=72 resY=72 survPm=4 edenW=150\n"
+            "[HELIX_DIAG_STALL] cause=young_evac wall=4.500ms cpu=0.120ms "
+            "free=14 res=66 old=131 young=240\n"
+        )
+        yc_diag = parse_diag_stderr(yc_err)
+        assert yc_diag["diag_parse_errors"] == 0, yc_diag
+        assert yc_diag["sub_diag_count"] == 0, yc_diag
+        assert yc_diag["causes"].get("CONC_PARTIAL_YOUNG_CSET") == 1, yc_diag["causes"]
+        assert yc_diag["causes"].get("CONC_YOUNG_CARD_STORM") == 1, yc_diag["causes"]
+        assert yc_diag["causes"].get("REGION_PERMANENT_PIN_OLD_BLOAT") == 1, yc_diag["causes"]
+        assert yc_diag["causes"].get("CONC_YOUNG_RESERVE_PINCH") == 1, yc_diag["causes"]
+        assert yc_diag["causes"].get("MUTATOR_ALLOC_STALL") == 1, yc_diag["causes"]
+        assert yc_diag["causes"].get("SCHED_SAME_CPU_MUTATOR_STACKING") == 1, yc_diag["causes"]
+        yc_t = yc_diag["telemetry"]
+        assert yc_t["same_bucket_stack_events"] == 1, yc_t
+        assert yc_t["yc_diag_count"] == 2 and yc_t["yc_partial_count"] == 1, yc_t
+        assert yc_t["yc_card_storm_count"] == 1 and yc_t["yc_pinned_old_bloat_events"] == 1, yc_t
+        assert yc_t["yc_reserve_pinch_events"] == 1, yc_t
+        assert yc_t["yc_max_cards"] == 20071 and yc_t["yc_max_full_scan"] == 37, yc_t
+        assert yc_t["yc_max_perm_pin_old"] == 67 and abs(yc_t["yc_max_cycle_ms"] - 9.21) < 1e-6, yc_t
+        assert yc_t["alloc_stall_count"] == 1 and abs(yc_t["alloc_stall_max_ms"] - 4.5) < 1e-6, yc_t
+
+        # Mixed A/B benchmark directory fallback (*.csv without *.gc.csv suffix)
+        ab_dir = tdir / "ab_mixed"
+        ab_dir.mkdir()
+        (ab_dir / "commix_128M.csv").write_text("collection_type,time_ns\nminor,500000\n")
+        (ab_dir / "helix_128M.csv").write_text(
+            "event_type,phase,start_ns,ttsp_ns,work_ns,time_ns\n"
+            "stw_pause,young_stw,1000000000,10000,20000,30000\n"
+        )
+        (ab_dir / "helix_128M.stderr.log").write_text(yc_err.read_text())
+        ab_rep = analyze_directory(ab_dir)
+        assert ab_rep["run_count"] == 1, ab_rep
+        assert ab_rep["runs"][0]["tag"] == "helix_128M", ab_rep
+        assert ab_rep["telemetry"]["yc_reserve_pinch_events"] == 1, ab_rep["telemetry"]
 
         # 9. On Linux, verify LD_PRELOAD sysconf + sched_getaffinity shim live
         if sys.platform.startswith("linux") and (
