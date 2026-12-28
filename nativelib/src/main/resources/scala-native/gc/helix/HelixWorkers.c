@@ -341,6 +341,7 @@ static void resolveThreadCountsLocked(HelixHeap *heap) {
     if (heap->envGcThreads == 0 && heap->envNprocsCap > 0 &&
         heap->envNprocsCap < nprocs) {
         nprocs = heap->envNprocsCap;
+        HelixMemoryControl_ApplyNprocsCapLocked(heap, heap->envNprocsCap);
     }
     heap->resolvedNprocs = nprocs;
     int perfProcs = getPerformanceCoreCount(rawProcs);
@@ -356,8 +357,12 @@ static void resolveThreadCountsLocked(HelixHeap *heap) {
 #else
     int compileThreads = 0;
 #endif
-    HelixPlatform_ComputeThreadBudget(
-        heap->platform, nprocs, perfProcs, isEco, heap->envGcThreads,
+    // Continuous CPU-capacity thread budgeting (Law 0): derive normal/chasing
+    // ceilings from continuous `quotaCpuMilli` (50..64000 mCPU) so 0.25c..1.0c
+    // containers spawn 0 helper threads while multi-core hosts scale smoothly.
+    uint32_t quotaCpuMilli = HelixMemoryControl_QuotaCpuMilli(&heap->memCtrl);
+    HelixPlatform_ComputeThreadBudgetForCpuMilli(
+        heap->platform, quotaCpuMilli, perfProcs, isEco, heap->envGcThreads,
         compileThreads, &heap->normalGcThreads, &heap->chasingGcThreads);
 #else
     heap->resolvedNprocs = 1;
@@ -384,7 +389,8 @@ void HelixHeap_EnsureThreadCountsResolved(HelixHeap *heap) {
 }
 
 // OWST/Rayon bounded spin-park iteration safety caps (actual nanosecond caps
-// come from `HelixPlatform_WorkerSpinParkNs` / `HelixPlatform_StwJoinSpinNs`).
+// come from `HelixPlatform_WorkerSpinParkNsForCpuMilli` and
+// `HelixPlatform_StwJoinSpinNsForCpuMilli`).
 // Keep iteration caps large enough (`65536`) that 1-cycle ARM64 `yield` NOPs
 // are governed by the nanosecond wall-clock caps rather than terminating
 // prematurely after ~0.5 us.
@@ -414,12 +420,17 @@ static ThreadRoutineReturnType WINAPI helixWorkerLoop(void *rawArg) {
         bool ecoMode = (heap->powerMode == HELIX_POWER_MODE_ECO);
         bool ecoBoost = ecoMode && HelixHeap_IsEcoInteractiveBoostActive(
                                        heap, Time_current_nanos());
-        uint64_t spinBudgetNs =
-            seenEpoch > 0ULL
-                ? HelixPlatform_WorkerSpinParkNs(
-                      heap->platform, ecoMode, ecoBoost, id,
-                      heap->normalGcThreads, heap->chasingGcThreads)
-                : 0ULL;
+        // Law 1: Gate worker spin-park continuously by live effective CPU
+        // capacity (strictly 0 ns when effective capacity <= 2.0 cores, linear
+        // ramp on (2.0c, 4.0c), full strategy budget at >= 4.0c).
+        uint32_t effCpuMilli =
+            HelixMemoryControl_EffectiveCpuMilli(&heap->memCtrl);
+        uint64_t spinBudgetNs = seenEpoch > 0ULL
+                                    ? HelixPlatform_WorkerSpinParkNsForCpuMilli(
+                                          heap->platform, ecoMode, ecoBoost, id,
+                                          heap->normalGcThreads,
+                                          heap->chasingGcThreads, effCpuMilli)
+                                    : 0ULL;
         if (spinBudgetNs > 0ULL) {
             uint64_t spinStartNs = Time_current_nanos();
             for (uint32_t iter = 0U; iter < HELIX_WORKER_SPIN_PARK_MAX_ITERS;
@@ -995,7 +1006,30 @@ helixOldBackgroundCoordinator(void *rawArg) {
         } else if (doIdleDecay) {
             if (mutex_tryLock(&heap->gcCycleLock)) {
                 HelixMemoryControl_OnIdleTick(heap);
-                if (HelixHeap_HasDecayableFreeRegions(heap)) {
+                // Law 8 (Background Overhead Deferral): when free RAM is
+                // healthy (>= 35%), defer non-urgent idle decay while the
+                // container is actively CFS-throttled or severely
+                // oversubscribed, or while a Young GC is concurrently active on
+                // <= 1.0 effective core (avoiding madvise mmap_lock / CFS
+                // contention with STW pauses). Under real memory pressure,
+                // decay always runs immediately.
+                uint32_t effCpuMilli =
+                    HelixMemoryControl_EffectiveCpuMilli(&heap->memCtrl);
+                uint32_t freePm =
+                    HelixMemoryControl_QueryFreeHostMemPermille(heap);
+                bool deferIdleDecay = HelixPolicy_ShouldDeferBackgroundOverhead(
+                    HelixMemoryControl_CfsThrottlePermille(&heap->memCtrl),
+                    HelixMemoryControl_OversubPenaltyPermille(&heap->memCtrl),
+                    freePm, HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE);
+                if (!deferIdleDecay &&
+                    effCpuMilli <= HELIX_CPU_MILLI_PER_CORE &&
+                    freePm >= HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE &&
+                    atomic_load_explicit(&heap->youngGcActive,
+                                         memory_order_acquire)) {
+                    deferIdleDecay = true;
+                }
+                if (!deferIdleDecay &&
+                    HelixHeap_HasDecayableFreeRegions(heap)) {
                     HelixHeap_DecayFreeRegionsMode(heap, false);
                 }
                 (void)HelixMemoryControl_PretouchStep(heap, 2U);
@@ -1971,11 +2005,34 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
     int desired = (genuineChasing || ecoInteractive) ? heap->chasingGcThreads
                                                      : heap->normalGcThreads;
 #ifdef SCALANATIVE_GC_CONFIG_THREADS
+    int compileThreads = SCALANATIVE_GC_CONFIG_THREADS;
     bool hasExplicitOverride =
         ((SCALANATIVE_GC_CONFIG_THREADS) > 0) || (heap->envGcThreads > 0);
 #else
+    int compileThreads = 0;
     bool hasExplicitOverride = (heap->envGcThreads > 0);
 #endif
+    // Law 0 (Live Dynamic CPU-Capacity Attenuation): if container CPU quota
+    // shrinks in-place (e.g. Kubernetes vertical pod resize) or severe
+    // oversubscription reduces `effectiveCpuMilli`, bound automatic worker
+    // dispatch dynamically without tearing down spawned threads. Quiet
+    // personal machines observe `effectiveCpuMilli == quotaCpuMilli` (no-op).
+    if (!hasExplicitOverride &&
+        atomic_load_explicit(&heap->memCtrl.quotaCpuMilli,
+                             memory_order_relaxed) >= HELIX_CPU_MILLI_MIN) {
+        int dynNormal = heap->normalGcThreads;
+        int dynChasing = heap->chasingGcThreads;
+        uint32_t effCpuMilli =
+            HelixMemoryControl_EffectiveCpuMilli(&heap->memCtrl);
+        HelixPlatform_ComputeThreadBudgetForCpuMilli(
+            heap->platform, effCpuMilli, heap->perfCoreCount, isEcoMode,
+            heap->envGcThreads, compileThreads, &dynNormal, &dynChasing);
+        int dynDesired =
+            (genuineChasing || ecoInteractive) ? dynChasing : dynNormal;
+        if (dynDesired < desired) {
+            desired = dynDesired;
+        }
+    }
     bool frameActive =
         hasFrameLoop && HelixFramePacing_IsActive(heap, dispatchNowNs);
     desired = HelixFramePacing_ApplyRenderCoreReservation(
@@ -1991,12 +2048,19 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
                               memory_order_release);
         memset(&heap->workerMetrics[HELIX_WORKER_ID_COORDINATOR], 0,
                sizeof(HelixWorkerMetrics));
+        uint64_t wallT0 = Time_current_nanos();
         uint64_t cpuT0 = HelixMemoryControl_ThreadCpuTimeNs();
         HelixCollector_ExecuteWorkerTask(heap, HELIX_WORKER_ID_COORDINATOR,
                                          task);
         uint64_t cpuT1 = HelixMemoryControl_ThreadCpuTimeNs();
-        if (cpuT1 > cpuT0) {
-            HelixMemoryControl_AddGcCpuTimeNs(&heap->memCtrl, cpuT1 - cpuT0);
+        uint64_t wallT1 = Time_current_nanos();
+        uint64_t cpuDelta = cpuT1 > cpuT0 ? (cpuT1 - cpuT0) : 0ULL;
+        if (cpuDelta > 0ULL) {
+            HelixMemoryControl_AddGcCpuTimeNs(&heap->memCtrl, cpuDelta);
+        }
+        if (wallT1 > wallT0) {
+            HelixMemoryControl_ObservePhaseEfficiency(heap, wallT1 - wallT0,
+                                                      cpuDelta, 1);
         }
         helix_aggregateTaskSkewReport(
             heap, task, 1, 0, HELIX_WORKER_ID_COORDINATOR, false, outWarn);
@@ -2016,12 +2080,19 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
                               memory_order_release);
         memset(&heap->workerMetrics[HELIX_WORKER_ID_COORDINATOR], 0,
                sizeof(HelixWorkerMetrics));
+        uint64_t wallT0 = Time_current_nanos();
         uint64_t cpuT0 = HelixMemoryControl_ThreadCpuTimeNs();
         HelixCollector_ExecuteWorkerTask(heap, HELIX_WORKER_ID_COORDINATOR,
                                          task);
         uint64_t cpuT1 = HelixMemoryControl_ThreadCpuTimeNs();
-        if (cpuT1 > cpuT0) {
-            HelixMemoryControl_AddGcCpuTimeNs(&heap->memCtrl, cpuT1 - cpuT0);
+        uint64_t wallT1 = Time_current_nanos();
+        uint64_t cpuDelta = cpuT1 > cpuT0 ? (cpuT1 - cpuT0) : 0ULL;
+        if (cpuDelta > 0ULL) {
+            HelixMemoryControl_AddGcCpuTimeNs(&heap->memCtrl, cpuDelta);
+        }
+        if (wallT1 > wallT0) {
+            HelixMemoryControl_ObservePhaseEfficiency(heap, wallT1 - wallT0,
+                                                      cpuDelta, 1);
         }
         helix_aggregateTaskSkewReport(
             heap, task, 1, 0, HELIX_WORKER_ID_COORDINATOR, false, outWarn);
@@ -2110,23 +2181,29 @@ void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
         int desired = availHelpers + 1;
         if (atomic_load_explicit(&heap->threadCountsResolved,
                                  memory_order_acquire)) {
-            // On <=2-vCPU hosts without an explicit `GC_HELIX_THREADS > 1`
-            // override, keep STW sub-tasks on the already-running coordinator
-            // (`normalGcThreads == 1`) so STW never blocks in `cond_wait` on a
-            // cold helper preempted by Linux CFS on the 2nd vCPU.
+            // Law 7 (STW Helper Wakeup Gating): derive parallel STW helper
+            // eligibility from continuous `effectiveCpuMilli` (never a
+            // hardcoded core constant) so fractional/single-core and heavily
+            // oversubscribed containers never block STW in `cond_wait` on a
+            // preempted helper.
             bool heavyStwRescueOrScrub =
                 ((task == HELIX_TASK_STW_RESCUE_PINNED ||
                   task == HELIX_TASK_STW_SCRUB_PINNED) &&
                  workUnits >= 4U);
-            bool lowCoreStw =
-                (!heavyStwRescueOrScrub && heap->resolvedNprocs <= 2 &&
-                 heap->normalGcThreads <= 1 && heap->envGcThreads <= 1);
-            desired =
-                (!lowCoreStw && (useChasingThreads ||
-                                 atomic_load_explicit(&heap->chasingMode,
-                                                      memory_order_acquire)))
-                    ? heap->chasingGcThreads
-                    : heap->normalGcThreads;
+            uint32_t effCpuMilli =
+                HelixMemoryControl_EffectiveCpuMilli(&heap->memCtrl);
+            bool allowStwParallel = HelixPolicy_ShouldRunStwParallelHelpers(
+                effCpuMilli, heap->normalGcThreads, heap->envGcThreads,
+                heavyStwRescueOrScrub);
+            if (!allowStwParallel) {
+                desired = 1;
+            } else {
+                desired = (useChasingThreads ||
+                           atomic_load_explicit(&heap->chasingMode,
+                                                memory_order_acquire))
+                              ? heap->chasingGcThreads
+                              : heap->normalGcThreads;
+            }
         }
         int maxUseful = maxUsefulThreadsForTask(heap, task, workUnits);
         if (desired > maxUseful) {
@@ -2177,6 +2254,7 @@ void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
     uint64_t diagJoinStartNs = 0ULL;
     // Bounded spin-join outside workerLock so sub-30us STW helper completions
     // join immediately without kernel condvar wakeup latency.
+    // Law 1: Strictly 0 ns spin when `effectiveCpuMilli <= 1000`.
     if (atomic_load_explicit(&heap->runningWorkersHint, memory_order_acquire) >
         0) {
         uint64_t joinStartNs = Time_current_nanos();
@@ -2186,8 +2264,10 @@ void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
         bool ecoMode = (heap->powerMode == HELIX_POWER_MODE_ECO);
         bool ecoBoost =
             ecoMode && HelixHeap_IsEcoInteractiveBoostActive(heap, joinStartNs);
-        uint64_t joinSpinNs =
-            HelixPlatform_StwJoinSpinNs(heap->platform, ecoMode, ecoBoost);
+        uint32_t joinEffCpuMilli =
+            HelixMemoryControl_EffectiveCpuMilli(&heap->memCtrl);
+        uint64_t joinSpinNs = HelixPlatform_StwJoinSpinNsForCpuMilli(
+            heap->platform, ecoMode, ecoBoost, joinEffCpuMilli);
         for (uint32_t iter = 0U;
              joinSpinNs > 0ULL && iter < HELIX_STW_JOIN_SPIN_MAX_ITERS;
              iter++) {
@@ -2200,8 +2280,8 @@ void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
                 if (ecoMode && !ecoBoost &&
                     HelixHeap_IsEcoInteractiveBoostActive(heap, nowJoinNs)) {
                     ecoBoost = true;
-                    joinSpinNs = HelixPlatform_StwJoinSpinNs(heap->platform,
-                                                             ecoMode, true);
+                    joinSpinNs = HelixPlatform_StwJoinSpinNsForCpuMilli(
+                        heap->platform, ecoMode, true, joinEffCpuMilli);
                 }
                 if ((nowJoinNs - joinStartNs) >= joinSpinNs) {
                     break;

@@ -17,22 +17,25 @@
 #define HELIX_ASSIST_WINDOW_NS 10000000ULL          // 10 ms
 #define HELIX_ASSIST_TICK_NS 100ULL                 // 100 ns tick granularity
 #define HELIX_ASSIST_BUDGET_TICKS_PER_CORE 50000ULL // 5 ms = 50,000 x 100 ns
+#define HELIX_ASSIST_MIN_WINDOW_TICKS 2500ULL       // 0.25 ms liveness floor
 
 static inline uint32_t assistWindowEpoch(uint64_t nowNs) {
     uint32_t ep = (uint32_t)(nowNs / HELIX_ASSIST_WINDOW_NS);
     return ep == 0U ? 1U : ep;
 }
 
-static inline uint32_t assistEffectiveCores(const HelixHeap *heap) {
-    if (!atomic_load_explicit(&heap->threadCountsResolved,
-                              memory_order_acquire)) {
-        return 1U;
+static inline uint64_t assistWindowBudgetTicks(const HelixHeap *heap) {
+    // Law 4: Scale the 10ms assist CPU leaky bucket linearly by continuous
+    // `effectiveCpuMilli / 1000` so fractional containers (e.g. 0.25 vCPU ->
+    // 1.25ms/10ms) and oversubscribed hosts never over-issue assist CPU past
+    // 50% of real container quota.
+    if (heap == NULL || !atomic_load_explicit(&heap->threadCountsResolved,
+                                              memory_order_acquire)) {
+        return HELIX_ASSIST_BUDGET_TICKS_PER_CORE;
     }
-    int c = heap->chasingGcThreads;
-    if (c <= 1 && heap->normalGcThreads > 1) {
-        c = heap->normalGcThreads;
-    }
-    return c > 1 ? (uint32_t)c : 1U;
+    return HelixPolicy_ComputeAssistWindowBudgetTicks(
+        HelixMemoryControl_EffectiveCpuMilli(&heap->memCtrl),
+        HELIX_ASSIST_BUDGET_TICKS_PER_CORE, HELIX_ASSIST_MIN_WINDOW_TICKS);
 }
 
 static inline uint32_t assistNormalWorkers(const HelixHeap *heap) {
@@ -45,8 +48,7 @@ static inline uint32_t assistNormalWorkers(const HelixHeap *heap) {
 
 static bool assistCpuAllowed(HelixHeap *heap, uint64_t nowNs) {
     uint32_t curEp = assistWindowEpoch(nowNs);
-    uint64_t budgetTicks = HELIX_ASSIST_BUDGET_TICKS_PER_CORE *
-                           (uint64_t)assistEffectiveCores(heap);
+    uint64_t budgetTicks = assistWindowBudgetTicks(heap);
     uint64_t state =
         atomic_load_explicit(&heap->assistWindowState, memory_order_acquire);
     for (;;) {
@@ -286,8 +288,13 @@ static inline uint32_t assistMaxCopyMutators(const HelixHeap *heap) {
         // counts helpers only: `chasingGcThreads - 1`).
         activeGcThreads += 1U;
     }
-    return HelixPolicy_MaxConcurrentCopyAssist(heap->resolvedNprocs,
-                                               activeGcThreads, chasing);
+    // Law 5 (Core-Headroom-Conserving Copy-Assist Cap):
+    // Pass continuous `effectiveCpuMilli` so <= 1.0 vCPU (0.25c..1.0c) and
+    // oversubscribed containers never add competing copy-assist threads once
+    // the background coordinator already saturates available CPU/quota.
+    uint32_t effCpuMilli = HelixMemoryControl_EffectiveCpuMilli(&heap->memCtrl);
+    return HelixPolicy_ComputeMaxConcurrentCopyAssistForCpuMilli(
+        effCpuMilli, activeGcThreads, chasing);
 }
 
 // =============================================================================
@@ -580,8 +587,7 @@ bool HelixAssist_CanAcceptMutatorAssist(const HelixHeap *heap) {
     uint64_t state =
         atomic_load_explicit(&heap->assistWindowState, memory_order_acquire);
     if ((uint32_t)(state >> 32) == curEp) {
-        uint64_t budgetTicks = HELIX_ASSIST_BUDGET_TICKS_PER_CORE *
-                               (uint64_t)assistEffectiveCores(heap);
+        uint64_t budgetTicks = assistWindowBudgetTicks(heap);
         if ((state & 0xFFFFFFFFULL) >= budgetTicks) {
             return false;
         }

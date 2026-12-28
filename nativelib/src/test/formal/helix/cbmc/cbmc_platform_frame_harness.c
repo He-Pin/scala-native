@@ -141,6 +141,42 @@ int main(void) {
         assert(HelixPlatform_StwJoinSpinNs(strat, isEco, ecoBoost) == 0ULL);
     }
 
+    // 2b. Continuous millicore thread budget & Law 1 spin scaling.
+    uint32_t cpuMilli1 = nondet_uint32();
+    uint32_t cpuMilli2 = nondet_uint32();
+#ifdef __CPROVER__
+    __CPROVER_assume(cpuMilli1 <= cpuMilli2);
+#else
+    cpuMilli1 = 250U;
+    cpuMilli2 = 4000U;
+#endif
+    int mNormal = 0, mChasing = 0;
+    HelixPlatform_ComputeThreadBudgetForCpuMilli(
+        strat, cpuMilli1, perfProcs, isEco, envThreads, compileThreads,
+        &mNormal, &mChasing);
+    assert(mNormal >= 1 && mChasing >= mNormal);
+    if (cpuMilli1 <= 1000U && envThreads <= 0 && compileThreads <= 0) {
+        assert(mNormal == 1 && mChasing == 1);
+    }
+
+    uint64_t wsp1 = HelixPlatform_WorkerSpinParkNsForCpuMilli(
+        strat, isEco, ecoBoost, workerId, normal, chasing, cpuMilli1);
+    uint64_t wsp2 = HelixPlatform_WorkerSpinParkNsForCpuMilli(
+        strat, isEco, ecoBoost, workerId, normal, chasing, cpuMilli2);
+    assert(wsp1 <= wsp2);
+    if (cpuMilli1 <= 2000U) {
+        assert(wsp1 == 0ULL);
+    }
+
+    uint64_t jsp1 = HelixPlatform_StwJoinSpinNsForCpuMilli(strat, isEco,
+                                                           ecoBoost, cpuMilli1);
+    uint64_t jsp2 = HelixPlatform_StwJoinSpinNsForCpuMilli(strat, isEco,
+                                                           ecoBoost, cpuMilli2);
+    assert(jsp1 <= jsp2);
+    if (cpuMilli1 <= 1000U) {
+        assert(jsp1 == 0ULL);
+    }
+
     // 3. Decay warm floor & tail-shrink target overflow & boundary invariants.
     bool aggressive = nondet_bool();
     bool isFixedCap = nondet_bool();

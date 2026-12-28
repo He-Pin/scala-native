@@ -321,6 +321,9 @@ static const HelixTestEntry kHelixTests[] = {
     {"verify_policy",
      "test_span_overflow_o1_pop_stw_relaxed_mark_and_neon_masks",
      test_span_overflow_o1_pop_stw_relaxed_mark_and_neon_masks},
+    {"verify_policy",
+     "test_continuous_cpu_capacity_and_oversubscription_scaling",
+     test_continuous_cpu_capacity_and_oversubscription_scaling},
 };
 
 static bool g_bootNocacheEnabled = false;

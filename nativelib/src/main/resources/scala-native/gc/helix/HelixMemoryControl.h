@@ -97,24 +97,84 @@ typedef struct HelixMemoryController {
     // Single 64-bit atomic prevents torn lock-free snapshot reads.
     _Atomic(uint64_t) pretouchPendingRange;
 
-    // Cached read-only Linux cgroup fds (-1 when closed/unused; lazily opened
-    // off the 22 us startup path and closed in Shutdown & AfterForkChild).
-    // `cgroupMemInitState`: 0=uninit, 1=probing, 2=published, 3=shutdown
-    // (acquire/release guards `containerMemLimitBytes`, `cgroupMemCurFd`,
-    // `cgroupMemStatFd`, and `cgroupMemIsV2`).
+    // Continuous CPU capacity & oversubscription telemetry (lock-free hot
+    // reads across STW synchronizer, assist leaky bucket, active pool stripe
+    // caps, and GC-intensity closed-loop controller).
+    _Atomic(uint32_t) quotaCpuMilli;
+    _Atomic(uint32_t) oversubPenaltyPermille;
+    _Atomic(uint32_t) effectiveCpuMilli;
+    _Atomic(uint32_t) cfsThrottlePermille;
+    _Atomic(uint32_t) stealPermille;
+    _Atomic(uint32_t) starveEwmaPermille;
+    _Atomic(bool) hasCfsBandwidthQuota;
+    _Atomic(bool) cpuOversubBusy;
+    _Atomic(uint64_t) lastCpuQuotaProbeNs;
+    _Atomic(uint64_t) lastOversubProbeNs;
+    _Atomic(uint64_t) lastProcStatProbeNs;
+
+    // Cached read-only Linux cgroup & /proc fds (-1 when closed/unused; lazily
+    // opened off the 22 us startup path and closed in Shutdown &
+    // AfterForkChild). `cgroupMemInitState`: 0=uninit, 1=probing, 2=published,
+    // 3=shutdown (acquire/release guards `containerMemLimitBytes`,
+    // `cgroupMemCurFd`, `cgroupMemStatFd`, and `cgroupMemIsV2`).
     int cgroupCpuMaxFd;
     int cgroupCpuQuotaFd;
     int cgroupCpuPeriodFd;
+    int cgroupCpuStatFd;
+    int procStatFd;
     int cgroupMemCurFd;
     int cgroupMemStatFd;
+    int rawAffinityProcs;
     bool cgroupCpuIsV2;
     bool cgroupCpuProbed;
+    bool procStatProbed;
     bool cgroupMemIsV2;
     _Atomic(int) cgroupMemInitState;
-    uint64_t lastCpuQuotaProbeNs;
     double cachedCpuQuotaCores;
     bool hasCachedCpuQuota;
+    uint64_t prevCfsThrottledNs;
+    uint64_t prevCfsWallNs;
+    bool hasPrevCfsSample;
+    uint64_t prevProcStealTicks;
+    uint64_t prevProcTotalTicks;
+    bool hasPrevProcStatSample;
 } HelixMemoryController;
+
+static inline uint32_t
+HelixMemoryControl_EffectiveCpuMilli(const HelixMemoryController *mc) {
+    if (mc == NULL) {
+        return HELIX_CPU_MILLI_PER_CORE;
+    }
+    uint32_t m =
+        atomic_load_explicit(&mc->effectiveCpuMilli, memory_order_relaxed);
+    return m >= HELIX_CPU_MILLI_MIN ? m : HELIX_CPU_MILLI_PER_CORE;
+}
+
+static inline uint32_t
+HelixMemoryControl_QuotaCpuMilli(const HelixMemoryController *mc) {
+    if (mc == NULL) {
+        return HELIX_CPU_MILLI_PER_CORE;
+    }
+    uint32_t m = atomic_load_explicit(&mc->quotaCpuMilli, memory_order_relaxed);
+    return m >= HELIX_CPU_MILLI_MIN ? m : HELIX_CPU_MILLI_PER_CORE;
+}
+
+static inline uint32_t
+HelixMemoryControl_OversubPenaltyPermille(const HelixMemoryController *mc) {
+    if (mc == NULL) {
+        return 0U;
+    }
+    return atomic_load_explicit(&mc->oversubPenaltyPermille,
+                                memory_order_relaxed);
+}
+
+static inline uint32_t
+HelixMemoryControl_CfsThrottlePermille(const HelixMemoryController *mc) {
+    if (mc == NULL) {
+        return 0U;
+    }
+    return atomic_load_explicit(&mc->cfsThrottlePermille, memory_order_relaxed);
+}
 
 static inline uint64_t HelixMemoryControl_PackPretouchRange(uint32_t start,
                                                             uint32_t end) {
@@ -218,11 +278,31 @@ bool HelixMemoryControl_ParseCgroupV2InactiveFile(const char *buf, size_t len,
                                                   uint64_t *outBytes);
 bool HelixMemoryControl_ParseCgroupV2CpuMax(const char *buf, size_t len,
                                             double *outCores);
+bool HelixMemoryControl_ParseCgroupV2CpuMaxMilli(const char *buf, size_t len,
+                                                 uint64_t *outQuotaUs,
+                                                 uint64_t *outPeriodUs,
+                                                 uint32_t *outCpuMilli);
 bool HelixMemoryControl_ParseCgroupV1CpuQuota(const char *quotaBuf,
                                               size_t quotaLen,
                                               const char *periodBuf,
                                               size_t periodLen,
                                               double *outCores);
+bool HelixMemoryControl_ParseCgroupV1CpuQuotaMilli(
+    const char *quotaBuf, size_t quotaLen, const char *periodBuf,
+    size_t periodLen, uint64_t *outQuotaUs, uint64_t *outPeriodUs,
+    uint32_t *outCpuMilli);
+bool HelixMemoryControl_ParseCgroupCpuStatThrottledNs(const char *buf,
+                                                      size_t len, bool isV2,
+                                                      uint64_t *outThrottledNs);
+bool HelixMemoryControl_ParseLinuxProcStatSteal(const char *buf, size_t len,
+                                                uint64_t *outStealTicks,
+                                                uint64_t *outTotalTicks);
+uint32_t HelixMemoryControl_ComputeQuotaCpuMilli(int affinityProcs,
+                                                 uint32_t quotaCpuMilli,
+                                                 bool hasQuota);
+uint32_t HelixMemoryControl_ComputeDeltaPermille(uint64_t deltaNum,
+                                                 uint64_t deltaDen,
+                                                 uint32_t capPermille);
 size_t HelixMemoryControl_ComputeContainerHeapLimit(
     size_t hostMemBytes, uint64_t cgroupMemLimitBytes, bool hasCgroupLimit);
 int HelixMemoryControl_ClampThreadsToCpuQuota(int affinityProcs,
@@ -258,10 +338,30 @@ void HelixMemoryControl_Shutdown(struct HelixHeap *heap);
 // Async-signal-safe post-fork reset (closes inherited fds via raw close()).
 void HelixMemoryControl_AfterForkChild(struct HelixHeap *heap);
 
-// Lazily open cached Linux cgroup CPU quota fd(s) and clamp `affinityProcs` to
-// `min(affinityProcs, ceil(quota / period))`. Called under `workerSpawnLock`.
+// Lazily open cached Linux cgroup CPU quota & cpu.stat fd(s) (or query Windows
+// Job Object CPU rate caps), publish exact continuous `quotaCpuMilli` and
+// `effectiveCpuMilli`, and return `min(affinityProcs, ceil(quota / period))`.
+// Called under `workerSpawnLock`.
 int HelixMemoryControl_ResolveEffectiveProcsLocked(struct HelixHeap *heap,
                                                    int affinityProcs);
+
+// Apply an explicit `GC_NPROCS` upper cap onto published `quotaCpuMilli` and
+// `effectiveCpuMilli` during thread resolution.
+void HelixMemoryControl_ApplyNprocsCapLocked(struct HelixHeap *heap,
+                                             int nprocsCap);
+
+// Refresh live container CPU quota (every 2s for in-place pod resize) and
+// sample Linux cgroup `cpu.stat` throttling (50ms) + `/proc/stat` hypervisor
+// steal (500ms). Strictly non-blocking (`cpuOversubBusy` try-guard).
+void HelixMemoryControl_RefreshCpuCapacity(struct HelixHeap *heap,
+                                           bool isIdleTick);
+
+// Feed a single-thread non-blocking GC compute phase's wall vs thread-CPU
+// durations into the cross-OS execution-starvation EWMA (works on Linux,
+// macOS, Windows, FreeBSD/OpenBSD/NetBSD; quiet personal devices stay at 0).
+void HelixMemoryControl_ObservePhaseEfficiency(struct HelixHeap *heap,
+                                               uint64_t wallNs, uint64_t cpuNs,
+                                               int workerCount);
 
 // Per-thread CPU time clock (CLOCK_THREAD_CPUTIME_ID / GetThreadTimes).
 uint64_t HelixMemoryControl_ThreadCpuTimeNs(void);
@@ -310,6 +410,10 @@ void HelixMemoryControl_SetEpsilonMode(struct HelixHeap *heap, bool enabled);
 void HelixMemoryControl_SetPretouchEnabled(struct HelixHeap *heap,
                                            bool enabled);
 void HelixMemoryControl_SetMuzzyDecayMode(struct HelixHeap *heap, int mode);
+void HelixMemoryControl_SetSyntheticCpuCapacity(struct HelixHeap *heap,
+                                                uint32_t quotaCpuMilli,
+                                                uint32_t oversubPenaltyPermille,
+                                                uint32_t cfsThrottlePermille);
 
 #endif // defined(SCALANATIVE_GC_HELIX)
 #endif // HELIX_MEMORY_CONTROL_H

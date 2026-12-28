@@ -53,7 +53,8 @@ extern uint32_t nondet_uint32(void);
 extern int32_t nondet_int32(void);
 #endif
 #if !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL) &&                              \
-    !defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL)
+    !defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL) &&                             \
+    !defined(HELIX_CBMC_CPU_SCALING_MODEL)
 extern uint8_t nondet_uint8(void);
 #endif
 extern bool nondet_bool(void);
@@ -73,7 +74,8 @@ static uint32_t nondet_uint32(void) { return 256U; }
 static int32_t nondet_int32(void) { return 0; }
 #endif
 #if !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL) &&                              \
-    !defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL)
+    !defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL) &&                             \
+    !defined(HELIX_CBMC_CPU_SCALING_MODEL)
 static uint8_t nondet_uint8(void) { return 2U; }
 #endif
 static bool nondet_bool(void) { return false; }
@@ -88,7 +90,264 @@ static size_t nondet_size(void) { return (size_t)64U << 20; }
 #endif
 
 int main(void) {
-#if defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL)
+#if defined(HELIX_CBMC_CPU_SCALING_MODEL)
+    // 10. Continuous CPU-Capacity, Container-Quota & Oversubscription Scaling
+    //     Engine (Laws 0-8): bit-precise 64-bit & 32-bit verification of zero
+    //     overflow, exact bounds, monotonicity, personal-device zero-penalty
+    //     identity, <= 1.0c busy-spin elimination, fractional 0.25c exactness,
+    //     and memory-pressure liveness override.
+    uint32_t q1 = nondet_uint32();
+    uint32_t q2 = nondet_uint32();
+    uint32_t p1 = nondet_uint32();
+    uint32_t p2 = nondet_uint32();
+    uint32_t cfsPm = nondet_uint32();
+    uint32_t stealPm = nondet_uint32();
+    uint32_t starvePm = nondet_uint32();
+    uint64_t wallNs = nondet_uint64();
+    uint64_t cpuNs = nondet_uint64();
+    uint64_t dGcNs = nondet_uint64();
+    uint64_t dWallNs = nondet_uint64();
+    size_t actMut = nondet_size();
+    uint32_t m1 = nondet_uint32();
+    uint32_t m2 = nondet_uint32();
+    uint32_t yields1 = nondet_uint32();
+    uint32_t yields2 = nondet_uint32();
+    uint64_t twoSpin = nondet_uint64();
+    uint64_t fullSpin = nondet_uint64();
+    uint64_t ticksPerCore = nondet_uint64();
+    uint64_t minTicks = nondet_uint64();
+    uint32_t actWorkers = nondet_uint32();
+    int32_t normT = nondet_int32();
+    int32_t envT = nondet_int32();
+    bool chasing = nondet_bool();
+    bool isCopyPool = nondet_bool();
+    bool heavyStw = nondet_bool();
+    uint32_t freeRamPm = nondet_uint32();
+    uint32_t floorRamPm = nondet_uint32();
+#ifdef __CPROVER__
+    __CPROVER_assume(q1 <= 65000U);
+    __CPROVER_assume(q2 == 50U || q2 == 250U || q2 == 1000U || q2 == 2000U ||
+                     q2 == 4000U || q2 == 64000U);
+    __CPROVER_assume(q1 <= q2);
+    __CPROVER_assume(p1 <= 1000U);
+    __CPROVER_assume(p2 == 0U || p2 == 250U || p2 == 500U || p2 == 750U);
+    __CPROVER_assume(p1 <= p2);
+    __CPROVER_assume(m1 <= 65000U);
+    __CPROVER_assume(m2 == 50U || m2 == 250U || m2 == 500U || m2 == 1000U ||
+                     m2 == 1500U || m2 == 2000U || m2 == 3000U || m2 == 4000U ||
+                     m2 == 64000U);
+    __CPROVER_assume(m1 <= m2);
+    __CPROVER_assume(yields1 <= 8U && yields2 <= 8U && yields1 <= yields2);
+    __CPROVER_assume(wallNs == 400000ULL || wallNs == 1000000ULL ||
+                     wallNs == 10000000ULL);
+    __CPROVER_assume(cpuNs <= wallNs + 100000ULL);
+    __CPROVER_assume(dWallNs == 0ULL || dWallNs == 100000000ULL);
+    __CPROVER_assume(dGcNs <= 200000000ULL);
+    __CPROVER_assume(twoSpin == 10000ULL);
+    __CPROVER_assume(fullSpin == 35000ULL);
+    __CPROVER_assume(ticksPerCore == 50000ULL);
+    __CPROVER_assume(minTicks == 12500ULL);
+#else
+    q1 = 250U;
+    q2 = 4000U;
+    p1 = 0U;
+    p2 = 500U;
+    cfsPm = 0U;
+    stealPm = 0U;
+    starvePm = 0U;
+    wallNs = 1000000ULL;
+    cpuNs = 900000ULL;
+    dGcNs = 10000000ULL;
+    dWallNs = 100000000ULL;
+    actMut = 1U;
+    m1 = 250U;
+    m2 = 2000U;
+    yields1 = 0U;
+    yields2 = 2U;
+    twoSpin = 10000ULL;
+    fullSpin = 35000ULL;
+    ticksPerCore = 50000ULL;
+    minTicks = 12500ULL;
+    actWorkers = 1U;
+    normT = 1;
+    envT = 0;
+    chasing = false;
+    isCopyPool = false;
+    heavyStw = false;
+    freeRamPm = 500U;
+    floorRamPm = 350U;
+#endif
+
+    // Law 0: Effective CPU capacity & oversubscription penalty.
+    uint32_t pen =
+        HelixPolicy_ComputeOversubPenaltyPermille(cfsPm, stealPm, starvePm);
+    assert(pen <= HELIX_OVERSUB_MAX_PENALTY_PERMILLE);
+    if (cfsPm == 0U && stealPm == 0U && starvePm == 0U) {
+        assert(pen == 0U);
+    }
+
+    uint32_t effQ1P1 = HelixPolicy_ComputeEffectiveCpuMilli(q1, p1);
+    uint32_t effQ2P1 = HelixPolicy_ComputeEffectiveCpuMilli(q2, p1);
+    uint32_t effQ1P2 = HelixPolicy_ComputeEffectiveCpuMilli(q1, p2);
+    assert(effQ1P1 >= HELIX_CPU_MILLI_MIN && effQ1P1 <= HELIX_CPU_MILLI_MAX);
+    assert(effQ2P1 >= HELIX_CPU_MILLI_MIN && effQ2P1 <= HELIX_CPU_MILLI_MAX);
+    assert(effQ1P2 >= HELIX_CPU_MILLI_MIN && effQ1P2 <= HELIX_CPU_MILLI_MAX);
+    assert(effQ1P1 <= effQ2P1); // monotonic vs regime upper bound
+    assert(effQ1P2 <= effQ1P1); // anti-monotonic in penalty
+    // Personal-device zero-penalty exact identity.
+    if (p1 == 0U && q1 >= HELIX_CPU_MILLI_MIN && q1 <= HELIX_CPU_MILLI_MAX) {
+        assert(effQ1P1 == q1);
+    }
+
+    // Execution-starvation sensor: 200 permille deadband & 500 us floor.
+    uint32_t starve = HelixPolicy_ComputeExecutionStarvePermille(wallNs, cpuNs);
+    assert(starve <= HELIX_OVERSUB_MAX_PENALTY_PERMILLE);
+    if (wallNs < 500000ULL || cpuNs >= wallNs) {
+        assert(starve == 0U);
+    }
+    if (wallNs >= 500000ULL && wallNs <= (UINT64_MAX / 1000ULL) &&
+        cpuNs <= wallNs && (wallNs - cpuNs) * 1000ULL <= wallNs * 200ULL) {
+        assert(starve == 0U);
+    }
+
+    // Law 1: Busy-spin elimination on <= 1.0c & monotonic linear ramp.
+    uint64_t spin1 = HelixPolicy_ComputeSpinBudgetNs(m1, twoSpin, fullSpin);
+    uint64_t spin2 = HelixPolicy_ComputeSpinBudgetNs(m2, twoSpin, fullSpin);
+    assert(spin1 <= fullSpin && spin2 <= fullSpin);
+    assert(spin1 <= spin2);
+    if (m1 <= HELIX_CPU_MILLI_PER_CORE) {
+        assert(spin1 == 0ULL);
+    }
+    assert(HelixPolicy_ComputeSpinBudgetNs(250U, 10000ULL, 35000ULL) == 0ULL);
+    assert(HelixPolicy_ComputeSpinBudgetNs(1000U, 10000ULL, 35000ULL) == 0ULL);
+    assert(HelixPolicy_ComputeSpinBudgetNs(2000U, 10000ULL, 35000ULL) ==
+           10000ULL);
+    assert(HelixPolicy_ComputeSpinBudgetNs(4000U, 10000ULL, 35000ULL) ==
+           35000ULL);
+
+    // Law 2: Continuous TTSP event-wait timeout (monotonic in yields,
+    // anti-monotonic in effectiveCpuMilli).
+    uint64_t ttsp1 =
+        HelixPolicy_ComputeTtspWaitTimeoutNsForCpuMilli(yields1, m1);
+    uint64_t ttsp2 =
+        HelixPolicy_ComputeTtspWaitTimeoutNsForCpuMilli(yields2, m1);
+    uint64_t ttspM2 =
+        HelixPolicy_ComputeTtspWaitTimeoutNsForCpuMilli(yields1, m2);
+    assert(ttsp1 >= 50000ULL && ttsp1 <= 160000ULL);
+    assert(ttsp1 <= ttsp2);
+    assert(ttspM2 <= ttsp1);
+    assert(HelixPolicy_ComputeTtspWaitTimeoutNsForCpuMilli(0U, 250U) ==
+           65000ULL);
+    assert(HelixPolicy_ComputeTtspWaitTimeoutNsForCpuMilli(2U, 250U) ==
+           160000ULL);
+    assert(HelixPolicy_ComputeTtspWaitTimeoutNsForCpuMilli(0U, 2000U) ==
+           60000ULL);
+    assert(HelixPolicy_ComputeTtspWaitTimeoutNsForCpuMilli(2U, 2000U) ==
+           150000ULL);
+    assert(HelixPolicy_ComputeTtspWaitTimeoutNsForCpuMilli(0U, 4000U) ==
+           50000ULL);
+    assert(HelixPolicy_ComputeTtspWaitTimeoutNsForCpuMilli(2U, 4000U) ==
+           120000ULL);
+
+    // Law 3: Fractional-core-exact GC CPU intensity closed loop.
+    // Representative symbolic scales keep 64-bit MiniSAT bit-blasting fast
+    // while `HelixCpuScaling.smt2` proves the unbounded arbitrary-m theorem.
+    uint32_t mGc = nondet_uint32();
+#ifdef __CPROVER__
+    __CPROVER_assume(mGc == 50U || mGc == 250U || mGc == 500U || mGc == 1000U ||
+                     mGc == 2000U || mGc == 4000U || mGc == 64000U);
+    __CPROVER_assume(actMut == 0U || actMut == 1U || actMut == 2U ||
+                     actMut == 4U || actMut == 64U);
+#else
+    mGc = 250U;
+#endif
+    uint32_t gcInt1 =
+        HelixPolicy_ComputeGcIntensityPermille(dGcNs, dWallNs, actMut, mGc);
+    assert(gcInt1 <= 1000U);
+    if (dGcNs == 0ULL) {
+        assert(gcInt1 == 0U);
+    }
+    // Concrete 0.25 vCPU vs 1.0 vCPU exact 4x sensitivity proof:
+    // 10 ms GC CPU in 100 ms wall = 400 permille on 0.25c, 100 permille on 1c.
+    assert(HelixPolicy_ComputeGcIntensityPermille(10000000ULL, 100000000ULL, 1U,
+                                                  250U) == 400U);
+    assert(HelixPolicy_ComputeGcIntensityPermille(10000000ULL, 100000000ULL, 1U,
+                                                  1000U) == 100U);
+    assert(HelixPolicy_ComputeGcIntensityPermille(10000000ULL, 100000000ULL, 4U,
+                                                  250U) == 400U);
+
+    // Law 4: CPU-proportional assist leaky-bucket window (+ UINT64_MAX branch).
+    uint64_t ast1 =
+        HelixPolicy_ComputeAssistWindowBudgetTicks(m1, ticksPerCore, minTicks);
+    uint64_t ast2 =
+        HelixPolicy_ComputeAssistWindowBudgetTicks(m2, ticksPerCore, minTicks);
+    assert(ast1 >= minTicks && ast2 >= minTicks);
+    assert(ast1 <= ast2);
+    assert(HelixPolicy_ComputeAssistWindowBudgetTicks(250U, 50000ULL,
+                                                      12500ULL) == 12500ULL);
+    assert(HelixPolicy_ComputeAssistWindowBudgetTicks(500U, 50000ULL,
+                                                      12500ULL) == 25000ULL);
+    assert(HelixPolicy_ComputeAssistWindowBudgetTicks(1000U, 50000ULL,
+                                                      12500ULL) == 50000ULL);
+    assert(HelixPolicy_ComputeAssistWindowBudgetTicks(250U, UINT64_MAX,
+                                                      12500ULL) >= 12500ULL);
+    assert(HelixPolicy_ComputeAssistWindowBudgetTicks(64000U, UINT64_MAX,
+                                                      12500ULL) == UINT64_MAX);
+    assert(HelixPolicy_ComputeGcIntensityPermille(UINT64_MAX, UINT64_MAX, 1U,
+                                                  250U) <= 1000U);
+    assert(HelixPolicy_ComputeGcIntensityPermille(UINT64_MAX, UINT64_MAX, 64U,
+                                                  64000U) <= 1000U);
+    assert(HelixPolicy_ComputeExecutionStarvePermille(UINT64_MAX,
+                                                      UINT64_MAX / 2ULL) <=
+           HELIX_OVERSUB_MAX_PENALTY_PERMILLE);
+
+    // Law 5: Copy-assist concurrency cap (liveness + <=1.0c zero-contention).
+    uint32_t copyCap = HelixPolicy_ComputeMaxConcurrentCopyAssistForCpuMilli(
+        m1, actWorkers, chasing);
+    assert(copyCap <= HELIX_ASSIST_MAX_CONCURRENT_COPY_MUTATORS);
+    if (actWorkers == 0U) {
+        assert(copyCap == 1U);
+    } else if (m1 <= HELIX_CPU_MILLI_PER_CORE) {
+        assert(copyCap == 0U);
+    }
+
+    // Law 6: Active pool physical-concurrency stripe ceiling.
+    uint32_t stCap1 = HelixPolicy_ComputeCpuStripeCap(m1, isCopyPool);
+    uint32_t stCap2 = HelixPolicy_ComputeCpuStripeCap(m2, isCopyPool);
+    assert(stCap1 >= 1U && stCap1 <= HELIX_ACTIVE_REGION_STRIPES);
+    assert((stCap1 & (stCap1 - 1U)) == 0U); // exact power of 2
+    assert(stCap1 <= stCap2);
+    if (m1 <= HELIX_CPU_MILLI_PER_CORE) {
+        assert(stCap1 == 1U);
+    }
+
+    // Law 7: STW parallel helper gating.
+    bool stwPar =
+        HelixPolicy_ShouldRunStwParallelHelpers(m1, normT, envT, heavyStw);
+    if (envT > 1) {
+        assert(stwPar);
+    } else if (m1 <= HELIX_CPU_MILLI_PER_CORE) {
+        assert(!stwPar);
+    }
+
+    // Law 8: CFS-throttle & severe-oversubscription background deferral.
+    bool deferBg = HelixPolicy_ShouldDeferBackgroundOverhead(
+        cfsPm, pen, freeRamPm, floorRamPm);
+    if (freeRamPm < floorRamPm) {
+        assert(!deferBg); // memory safety unconditionally overrides deferral
+    } else if (cfsPm == 0U && pen == 0U) {
+        assert(!deferBg); // quiet personal device never defers
+    } else if (cfsPm > 0U || pen >= 350U) {
+        assert(deferBg);
+    }
+
+#ifdef HELIX_CBMC_BROKEN_MODEL
+    // Gate A negative self-test: falsely assert legacy integer 0.25c intensity
+    // distortion (100 permille instead of true 400 permille). CBMC MUST fail.
+    assert(HelixPolicy_ComputeGcIntensityPermille(10000000ULL, 100000000ULL, 1U,
+                                                  250U) == 100U);
+#endif
+#elif defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL)
     // 9. Old-dominated multi-region stall/preemption anti-thrash policies
     //    (`ComputeOldDominatedMultiRunYoungMin`,
     //    `ShouldPreferOldForMultiRunStall`, `ShouldPreemptOldForYoungOnStall`,

@@ -371,6 +371,130 @@ def check_compat_markers_in_comments(
     return checked, errors
 
 
+_POLICY_CENTRALIZED_FILES = frozenset(
+    {
+        "HelixPolicy.c",
+        "HelixPolicy.h",
+        "HelixPlatformPolicy.c",
+        "HelixPlatformPolicy.h",
+    }
+)
+
+_HARDCODED_CORE_THRESHOLD_RULES: Tuple[Tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "resolvedNprocs-threshold",
+        re.compile(
+            r"\bresolvedNprocs\s*(?:<=|>=|<|>|==|!=)\s*[2-9]\d*\b"
+            r"|\b[2-9]\d*\s*(?:<=|>=|<|>|==|!=)\s*resolvedNprocs\b"
+            r"|\bresolvedNprocs\s*(?:<=|==)\s*1\b"
+            r"|\b1\s*(?:>=|==)\s*resolvedNprocs\b"
+        ),
+        "hardcoded `resolvedNprocs` core cutoff; route through `HelixMemoryControl_EffectiveCpuMilli` + `HelixPolicy.h` continuous millicore laws",
+    ),
+    (
+        "nprocs-threshold",
+        re.compile(
+            r"\b(?:nprocs|rawProcs|affinityProcs)\s*(?:<=|>=|<|>|==|!=)\s*[2-9]\d*\b"
+            r"|\b[2-9]\d*\s*(?:<=|>=|<|>|==|!=)\s*(?:nprocs|rawProcs|affinityProcs)\b"
+            r"|\bgetProcessorCount\s*\(\s*\)\s*(?:<=|>=|<|>|==|!=)\s*[1-9]\d*\b"
+        ),
+        "hardcoded core-count threshold; route through `HelixMemoryControl_EffectiveCpuMilli` + `HelixPolicy.h` continuous millicore laws",
+    ),
+    (
+        "chasing-threads-threshold",
+        re.compile(
+            r"\bchasingGcThreads\s*(?:<=|>=|<|>|==|!=)\s*[2-9]\d*\b"
+            r"|\b[2-9]\d*\s*(?:<=|>=|<|>|==|!=)\s*chasingGcThreads\b"
+        ),
+        "hardcoded `chasingGcThreads` core cutoff; use `HelixMemoryControl_EffectiveCpuMilli`",
+    ),
+    (
+        "legacy-low-core-flag",
+        re.compile(
+            r"\b(?:helixStwIsLowCore|lowCoreStw|isLowCore|assistEffectiveCores)\b"
+        ),
+        "legacy discrete low-core / integer-core flag; use continuous `effectiveCpuMilli`",
+    ),
+    (
+        "legacy-discrete-policy-call",
+        re.compile(
+            r"\b(?:HelixPolicy_ComputeTtspWaitTimeoutNs"
+            r"|HelixPolicy_MaxConcurrentCopyAssist"
+            r"|HelixPlatform_WorkerSpinParkNs"
+            r"|HelixPlatform_StwJoinSpinNs)\s*\("
+        ),
+        "legacy non-millicore policy wrapper called in production code; call the `*ForCpuMilli` continuous API instead",
+    ),
+)
+
+
+def strip_c_comments_and_strings(text: str) -> str:
+    """Strip C comments and string/char literals while preserving line numbers."""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            out.append(" ")
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i < n:
+                if text[i] == "\n":
+                    out.append("\n")
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    i += 2
+                    break
+                i += 1
+            out.append(" ")
+        elif ch in ('"', "'"):
+            quote = ch
+            i += 1
+            out.append(" ")
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    if text[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                    continue
+                if text[i] == "\n":
+                    out.append("\n")
+                if text[i] == quote:
+                    i += 1
+                    break
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def check_no_hardcoded_core_thresholds(
+    c_files: Iterable[Path],
+    root: Optional[Path] = None,
+) -> List[str]:
+    """Fail closed if any runtime Helix C/H file introduces hardcoded core-count cutoffs."""
+    errors: List[str] = []
+    for p in c_files:
+        if p.name in _POLICY_CENTRALIZED_FILES:
+            continue
+        stripped = strip_c_comments_and_strings(
+            p.read_text(encoding="utf-8", errors="replace")
+        )
+        label = str(p.relative_to(root)) if root is not None else p.name
+        for line_no, raw_ln in enumerate(stripped.splitlines(), start=1):
+            for rule_name, pat, msg in _HARDCODED_CORE_THRESHOLD_RULES:
+                m = pat.search(raw_ln)
+                if m:
+                    errors.append(
+                        f"{label}:{line_no}: [{rule_name}] {msg} (matched {m.group(0)!r})"
+                    )
+    return errors
+
+
 def check_repo_hygiene(root: Path, today: dt.date) -> Tuple[int, int, List[str]]:
     helix_dir = root / "nativelib" / "src" / "main" / "resources" / "scala-native" / "gc" / "helix"
     c_files = sorted(list(helix_dir.glob("*.c")) + list(helix_dir.glob("*.h")))
@@ -378,6 +502,7 @@ def check_repo_hygiene(root: Path, today: dt.date) -> Tuple[int, int, List[str]]
         return 0, 0, [f"no Helix C/H files found under {helix_dir}"]
 
     errors = check_env_registry_parity(c_files, REGISTERED_HELIX_ENV_VARS)
+    errors.extend(check_no_hardcoded_core_thresholds(c_files, root=root))
     compat_count = 0
     this_script = Path(__file__).resolve()
 
@@ -432,11 +557,47 @@ def run_self_tests(root: Path, today_override: Optional[dt.date] = None) -> int:
     assert env_cnt == 51, f"expected 51 registered GC_HELIX_* vars, got {env_cnt}"
     print(
         f"  [PASS] Helix hygiene gate verified 1:1 registry for {env_cnt} GC_HELIX_* "
-        f"env vars and {compat_cnt} active compat expiry markers (today={live_today.isoformat()})."
+        f"env vars, zero hardcoded core-count thresholds in runtime C/H, and "
+        f"{compat_cnt} active compat expiry markers (today={live_today.isoformat()})."
     )
 
     with tempfile.TemporaryDirectory(dir=str(tmp_base), prefix="helix_hygiene_selftest.") as td:
         tdir = Path(td)
+
+        # 1b. Gate A0 / B0: Hardcoded core-count threshold & legacy discrete API ban.
+        bad_core_c = tdir / "FakeRuntime.c"
+        bad_core_c.write_text(
+            "/* comment mentioning resolvedNprocs <= 2 must be ignored */\n"
+            'const char *msg = "chasingGcThreads <= 2 in string ignored";\n'
+            "int f(int resolvedNprocs, int chasingGcThreads, int nprocs) {\n"
+            "  if (resolvedNprocs <= 2) return 1;\n"
+            "  if (chasingGcThreads <= 2) return 2;\n"
+            "  if (nprocs <= 4) return 3;\n"
+            "  bool lowCoreStw = false;\n"
+            "  uint64_t t = HelixPolicy_ComputeTtspWaitTimeoutNs(0, false);\n"
+            "  uint64_t s = HelixPlatform_StwJoinSpinNs(NULL, false, false);\n"
+            "  return (int)(t + s + (uint64_t)lowCoreStw);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        errs_core = check_no_hardcoded_core_thresholds([bad_core_c])
+        assert len(errs_core) == 7, f"expected 7 hardcoded-core violations, got {errs_core}"
+        assert any("resolvedNprocs-threshold" in e for e in errs_core), errs_core
+        assert any("chasing-threads-threshold" in e for e in errs_core), errs_core
+        assert any("nprocs-threshold" in e for e in errs_core), errs_core
+        assert any("legacy-low-core-flag" in e for e in errs_core), errs_core
+        assert sum("legacy-discrete-policy-call" in e for e in errs_core) == 2, errs_core
+
+        good_core_c = tdir / "GoodRuntime.c"
+        good_core_c.write_text(
+            "uint64_t g(uint32_t effCpuMilli) {\n"
+            "  return HelixPolicy_ComputeTtspWaitTimeoutNsForCpuMilli(0, effCpuMilli) +\n"
+            "         HelixPlatform_StwJoinSpinNsForCpuMilli(NULL, false, false, effCpuMilli);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        errs_good_core = check_no_hardcoded_core_thresholds([good_core_c])
+        assert not errs_good_core, errs_good_core
 
         # 2. Gate A1: Unregistered C env var (including C11 adjacent literal concatenation) & stale registry MUST fail.
         fake_c = tdir / "FakeHelix.c"
