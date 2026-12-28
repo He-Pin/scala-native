@@ -3,8 +3,8 @@ package org.scalanative.testsuite
 import org.junit.Assert._
 import org.junit.Test
 
-import scala.scalanative.runtime.{Intrinsics, fromRawPtr, toRawPtr}
-import scala.scalanative.unsafe._
+import _root_.scala.scalanative.runtime.{Intrinsics, fromRawPtr, toRawPtr}
+import _root_.scala.scalanative.unsafe._
 
 /** The address of an object given to a library that keeps it stays valid for as
  *  long as the object is reachable, also when the collector moves objects.
