@@ -1768,11 +1768,24 @@ private[scalanative] object Lower {
               } else body
             }
 
-            maybeCarrierCompensateBlockingExtern {
-              maybeSwitchThreadState {
-                genCall()
+            if (global.sig.isExtern && args.exists(helixLowering.isKeptByForeignFunction(global, _))) {
+              val loweredArgs = args.map { arg =>
+                val lowered = genVal(buf, arg)
+                if (helixLowering.isKeptByForeignFunction(global, arg))
+                  helixLowering.genForeignArgument(buf, arg.ty, lowered)(fresh.get, srcPosition, scopeId)
+                else lowered
               }
-            }
+              maybeCarrierCompensateBlockingExtern {
+                maybeSwitchThreadState {
+                  buf.let(n, nir.Op.Call(ty, genVal(buf, ptr), loweredArgs), callUnwind)
+                }
+              }
+            } else
+              maybeCarrierCompensateBlockingExtern {
+                maybeSwitchThreadState {
+                  genCall()
+                }
+              }
           }
 
         case _ => genCall()
@@ -2411,6 +2424,16 @@ private[scalanative] object Lower {
             buf.let(n, nir.Op.Copy(v), unwind)
           else
             buf.let(n, nir.Op.Conv(conv, toty, v), unwind)
+
+        case nir.Op.Conv(nir.Conv.Bitcast, nir.Type.Ptr, obj)
+            if platform.useHelixGCBarriers &&
+              helixLowering.isEscapingObjectAddress(n) =>
+          helixLowering.genEscapingObjectAddress(
+            buf,
+            n,
+            obj,
+            genVal(buf, obj)
+          )(fresh.get, srcPosition, scopeId)
 
         case nir.Op.Conv(
               conv @ (nir.Conv.Bitcast | nir.Conv.Inttoptr),

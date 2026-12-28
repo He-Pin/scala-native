@@ -6068,7 +6068,7 @@ class HelixLoweringTest extends CodeGenSpec {
            |    val s = stackalloc[Ptr[Byte]]()
            |    string.memset(s.asInstanceOf[Ptr[Byte]], 0, sizeof[Ptr[Byte]])
            |    !s = fromRawPtr[Byte](Intrinsics.castObjectToRawPtr(obj))
-           |    (!s).toLong
+           |    (!s).toLong & 7L
            |  }
            |
            |  @noinline def storeNormalHeapFields(
@@ -6171,6 +6171,215 @@ class HelixLoweringTest extends CodeGenSpec {
             pinRawCalls("storeNormalHeapFields")
           )
       }
+    }
+  }
+
+  @Test def helixPinsObjectAddressesKeptByForeignFunctions(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.annotation.alwaysinline
+           |import scala.scalanative.libc.string
+           |import scala.scalanative.runtime.{Intrinsics, fromRawPtr}
+           |import scala.scalanative.unsafe._
+           |import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
+           |
+           |@extern object Library {
+           |  def set_context(connection: Ptr[Byte], context: Ptr[Byte]): Int = extern
+           |  def set_data(connection: Ptr[Byte], data: Long): Int = extern
+           |  def set_object(connection: Ptr[Byte], context: Context): Int = extern
+           |}
+           |final class Context(var value: Int)
+           |// The only task: the optimizer puts its body in a method of the library
+           |final class Task(x: Context) extends java.util.TimerTask {
+           |  def run(): Unit =
+           |    Main.keep(Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(x)))
+           |}
+           |
+           |object Main {
+           |  @noinline def keep(address: Long): Unit =
+           |    Library.set_data(null, address)
+           |
+           |  @alwaysinline def toPtr(a: AnyRef): Ptr[Byte] =
+           |    fromRawPtr[Byte](Intrinsics.castObjectToRawPtr(a))
+           |
+           |  @noinline def direct(c: Ptr[Byte], x: Context): Int =
+           |    Library.set_context(c, fromRawPtr[Byte](Intrinsics.castObjectToRawPtr(x)))
+           |
+           |  @noinline def viaHelper(c: Ptr[Byte], x: Context): Int =
+           |    Library.set_context(c, toPtr(x))
+           |
+           |  @noinline def chosen(c: Ptr[Byte], x: Context, y: Context): Int = {
+           |    val p = if (x.value > y.value) toPtr(x) else toPtr(y)
+           |    Library.set_context(c, p)
+           |  }
+           |
+           |  @noinline def boxed(x: Context): Ptr[Byte] = toPtr(x)
+           |
+           |  @noinline def tagged(c: Ptr[Byte], x: Context): Int =
+           |    Library.set_data(c, toPtr(x).toLong | 1L)
+           |
+           |  @noinline def viaStack(c: Ptr[Byte], x: Context): Int = {
+           |    val slot = stackalloc[Ptr[Byte]](2)
+           |    slot(1) = toPtr(x)
+           |    Library.set_context(c, slot(1))
+           |  }
+           |
+           |  @noinline def viaStackLoop(c: Ptr[Byte], x: Context, n: Int): Int = {
+           |    val slots = stackalloc[Ptr[Byte]](4)
+           |    var i = 0
+           |    while (i < 4) { slots(i) = c; i += 1 }
+           |    slots(n) = toPtr(x)
+           |    var p = slots
+           |    var sum = 0
+           |    while (i > 0) { sum += Library.set_context(c, !p); p += 1; i -= 1 }
+           |    sum
+           |  }
+           |
+           |  @noinline def inArray(addresses: Array[Long], x: Context): Unit =
+           |    addresses(0) = Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(x))
+           |
+           |  @noinline def inAtomic(address: AtomicLong, x: Context): Unit =
+           |    address.set(Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(x)))
+           |
+           |  @noinline def swapped(ref: AtomicReference[Context], x: Context, y: Context): Boolean =
+           |    ref.compareAndSet(x, y)
+           |
+           |  @noinline def captured(c: Ptr[Byte], x: Context): () => Int = {
+           |    val address = Intrinsics.castObjectToRawPtr(x)
+           |    () => Library.set_context(c, fromRawPtr[Byte](address))
+           |  }
+           |
+           |  @noinline def asReference(c: Ptr[Byte], x: Context): Int =
+           |    Library.set_object(c, x)
+           |
+           |  @noinline def shifted(c: Ptr[Byte], x: Context): Int =
+           |    Library.set_data(c, Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(x)) >>> 3)
+           |
+           |  @noinline def element(c: Ptr[Byte], a: Array[Byte]): Int =
+           |    Library.set_context(c, a.at(0))
+           |
+           |  @noinline def copied(c: Ptr[Byte], x: Context): Unit =
+           |    string.memcpy(c, fromRawPtr[Byte](Intrinsics.castObjectToRawPtr(x)), sizeof[Long])
+           |
+           |  @noinline def compared(x: Context, y: Context): Boolean =
+           |    Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(x)) <
+           |      Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(y))
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val c = stackalloc[Byte](8)
+           |    val x = new Context(args.length)
+           |    val y = new Context(1)
+           |    copied(c, x)
+           |    println(direct(c, x) + viaHelper(c, x) + chosen(c, x, y) + element(c, new Array[Byte](3)))
+           |    println(s"${compared(x, y)} ${System.identityHashCode(y)} ${boxed(y)}")
+           |    println(tagged(c, x) + viaStack(c, x) + captured(c, x)())
+           |    val addresses = new Array[Long](1)
+           |    inArray(addresses, x)
+           |    val address = new AtomicLong()
+           |    inAtomic(address, y)
+           |    println(viaStackLoop(c, x, args.length) + addresses(0) + address.get())
+           |    println(swapped(new AtomicReference(x), x, y))
+           |    println(asReference(c, x) + shifted(c, x))
+           |    new java.util.Timer(true).schedule(new Task(y), 1L)
+           |  }
+           |}
+           |""".stripMargin
+    )
+
+    for {
+      release <- Seq(true, false)
+      compressed <- Seq(false, true)
+    } optimize(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(if (release) build.Mode.releaseFast else build.Mode.debug)
+        .withMultithreading(true)
+        .withOptimize(release)
+        .withGarbageCollectorConfig(_.withCompressedReferences(compressed))
+    ) {
+      case (config, optimized) =>
+        import scala.concurrent.Await
+        import scala.concurrent.ExecutionContext.Implicits.global
+        import scala.concurrent.duration._
+
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        val proxies =
+          GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+        implicit val meta: Metadata = new Metadata(optimized, config, proxies)
+        implicit val logger: build.Logger = config.logger
+        val defns = Generate(
+          build.ScalaNative.encodedMainClass(config),
+          optimized.defns ++ proxies
+        )
+        val lowered = Await.result(llvm.CodeGen.lower(defns), 1.minute)
+
+        def pins(defn: nir.Defn.Define): Int = defn.insts.count {
+          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _) =>
+            g.mangle.contains("scalanative_GC_helix_pin_raw_ptr")
+          case _ => false
+        }
+        def pinsIn(method: String): Int =
+          lowered.collectFirst {
+            case d: nir.Defn.Define
+                if d.name.top == nir.Global.Top("Main$") &&
+                  (d.name.sig.unmangled match {
+                    case nir.Sig.Method(`method`, _, _) => true
+                    case _                              => false
+                  }) =>
+              pins(d)
+          }.getOrElse(sys.error(s"missing lowered method $method"))
+
+        val setup = s"release=$release, compressed=$compressed"
+        val keeping = lowered.collect {
+          case d: nir.Defn.Define if d.insts.exists {
+                case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(nir.Global.Member(_, sig), _), _), _) =>
+                  sig.unmangled match {
+                    case nir.Sig.Method("keep", _, _) => true
+                    case _                            => false
+                  }
+                case _ => false
+              } =>
+            d
+        }
+        // Debug builds look the method up first
+        assertEquals(s"$setup: callers of keep", release, keeping.nonEmpty)
+        keeping.foreach(d => assertEquals(s"$setup: ${d.name.show}", 1, pins(d)))
+        // Where the address is taken: debug builds do not inline the helper
+        val expected =
+          if (release)
+            Seq(
+              "direct" -> 1,
+              "viaHelper" -> 1,
+              "chosen" -> 2,
+              "boxed" -> 1,
+              "tagged" -> 1,
+              "viaStack" -> 1,
+              "viaStackLoop" -> 1,
+              "inArray" -> 1,
+              "inAtomic" -> 1,
+              "asReference" -> 1,
+              "shifted" -> 1,
+              "captured" -> 1
+            )
+          else
+            Seq(
+              "direct" -> 1,
+              "toPtr" -> 1,
+              "inArray" -> 1,
+              "inAtomic" -> 1,
+              "asReference" -> 1,
+              "shifted" -> 1,
+              "captured" -> 1
+            )
+        expected.foreach {
+          case (method, count) => assertEquals(s"$method, $setup", count, pinsIn(method))
+        }
+        // Without inlining, the address passed to `memcpy` leaves in a `Ptr`
+        val unaffected = Seq("element", "compared", "swapped") ++ (if (release) Some("copied") else None)
+        unaffected.foreach { method =>
+          assertEquals(s"$method, $setup", 0, pinsIn(method))
+        }
     }
   }
 }
