@@ -10,6 +10,9 @@
 #endif
 
 #include "HelixStackFrame.h"
+#if defined(SCALANATIVE_GC_HELIX)
+#include "HelixFootprint.h"
+#endif
 
 #if defined(SCALANATIVE_HELIX_STACKFRAME)
 
@@ -76,8 +79,7 @@ const HelixStackFrameState *HelixStackFrame_GetActiveState(void) {
 
 static bool parseStackMapWithCfi(HelixStackFrameState *st,
                                  const uint8_t *stackmapRaw,
-                                 size_t stackmapSize,
-                                 uintptr_t pieSlide) {
+                                 size_t stackmapSize, uintptr_t pieSlide) {
     if (st == NULL || stackmapRaw == NULL || stackmapSize == 0) {
         return false;
     }
@@ -107,13 +109,11 @@ static bool parseStackMapWithCfi(HelixStackFrameState *st,
 }
 
 bool HelixStackFrame_InitFromBuffers(HelixStackFrameState *st,
-                                       const uint8_t *stackmapRaw,
-                                       size_t stackmapSize,
-                                       const uint8_t *ehFrameRaw,
-                                       size_t ehFrameSize,
-                                       uint64_t ehFrameVAddr,
-                                       uintptr_t pieSlide,
-                                       CfiArch arch) {
+                                     const uint8_t *stackmapRaw,
+                                     size_t stackmapSize,
+                                     const uint8_t *ehFrameRaw,
+                                     size_t ehFrameSize, uint64_t ehFrameVAddr,
+                                     uintptr_t pieSlide, CfiArch arch) {
     if (st == NULL) {
         return false;
     }
@@ -147,13 +147,52 @@ bool HelixStackFrame_InitFromBuffers(HelixStackFrameState *st,
         HelixStackFrame_Destroy(st);
         return false;
     }
+    size_t total = 0U;
+    if (st->ehFrameOwned != NULL) {
+        total += st->ehFrameSize;
+    }
+    if (st->smReady) {
+        if (st->smIndex.pool != NULL) {
+            total += (size_t)st->smIndex.poolSize;
+        }
+        if (st->smIndex.pcs != NULL) {
+            total += (size_t)st->smIndex.count * sizeof(uintptr_t);
+        }
+        if (st->smIndex.frames != NULL) {
+            total += (size_t)st->smIndex.count * sizeof(SafepointFrameInfo);
+        }
+        if (st->smIndex.hashSlots != NULL) {
+            total += ((size_t)st->smIndex.hashMask + 1U) * sizeof(uint32_t);
+        }
+    }
+    if (st->cfiReady) {
+        if (st->cfiIndex.cies != NULL) {
+            total += (size_t)st->cfiIndex.cieCount * sizeof(CfiCie);
+        }
+        if (st->cfiIndex.fdes != NULL) {
+            total += (size_t)st->cfiIndex.fdeCount * sizeof(CfiFde);
+        }
+    }
+    st->accountedBytes = total;
+#if defined(SCALANATIVE_GC_HELIX) && !defined(HELIX_FOOTPRINT_DISABLED)
+    if (total > 0U) {
+        HelixFootprint_Add(HELIX_FOOTPRINT_RUNTIME_BUFFERS, total);
+    }
+#endif
     return true;
+}
+
+size_t HelixStackFrame_AccountedBytes(const HelixStackFrameState *st) {
+    return st != NULL ? st->accountedBytes : 0U;
 }
 
 void HelixStackFrame_Destroy(HelixStackFrameState *st) {
     if (st == NULL) {
         return;
     }
+#if defined(SCALANATIVE_GC_HELIX) && !defined(HELIX_FOOTPRINT_DISABLED)
+    size_t accounted = st->accountedBytes;
+#endif
     if (st->smReady) {
         StackMap_Destroy(&st->smIndex);
     }
@@ -163,17 +202,22 @@ void HelixStackFrame_Destroy(HelixStackFrameState *st) {
     if (st->ehFrameOwned != NULL) {
         free(st->ehFrameOwned);
     }
+#if defined(SCALANATIVE_GC_HELIX) && !defined(HELIX_FOOTPRINT_DISABLED)
+    if (accounted > 0U) {
+        HelixFootprint_Sub(HELIX_FOOTPRINT_RUNTIME_BUFFERS, accounted);
+    }
+#endif
     memset(st, 0, sizeof(*st));
 }
 
-StackFrameLookupStatus HelixStackFrame_Lookup(
-    const HelixStackFrameState *st, uintptr_t runtimeIP,
-    SafepointFrameInfo *outInfo) {
+StackFrameLookupStatus HelixStackFrame_Lookup(const HelixStackFrameState *st,
+                                              uintptr_t runtimeIP,
+                                              SafepointFrameInfo *outInfo) {
     if (st == NULL || !st->smReady || outInfo == NULL) {
         return SFS_LOOKUP_UNKNOWN;
     }
     return StackMap_LookupWithSlide(&st->smIndex, runtimeIP, st->pieSlide,
-                                      outInfo);
+                                    outInfo);
 }
 
 #if defined(__APPLE__) && defined(__MACH__)
@@ -197,11 +241,11 @@ bool HelixStackFrame_LoadSelf(HelixStackFrameState *st) {
     unsigned long smSize = 0;
     unsigned long ehSize = 0;
 #if defined(__LP64__)
-    const uint8_t *smData = getsectiondata(
-        (const struct mach_header_64 *)hdr, "__LLVM_STACKMAPS",
-        "__llvm_stackmaps", &smSize);
-    const uint8_t *ehData = getsectiondata(
-        (const struct mach_header_64 *)hdr, "__TEXT", "__eh_frame", &ehSize);
+    const uint8_t *smData =
+        getsectiondata((const struct mach_header_64 *)hdr, "__LLVM_STACKMAPS",
+                       "__llvm_stackmaps", &smSize);
+    const uint8_t *ehData = getsectiondata((const struct mach_header_64 *)hdr,
+                                           "__TEXT", "__eh_frame", &ehSize);
 #else
     const uint8_t *smData =
         getsectiondata(hdr, "__LLVM_STACKMAPS", "__llvm_stackmaps", &smSize);
@@ -216,11 +260,11 @@ bool HelixStackFrame_LoadSelf(HelixStackFrameState *st) {
     uint64_t ehVAddr =
         (ehData != NULL) ? (uint64_t)((uintptr_t)ehData - slide) : 0ULL;
     return HelixStackFrame_InitFromBuffers(st, smData, (size_t)smSize, ehData,
-                                             (size_t)ehSize, ehVAddr, slide,
-                                             CFI_ARCH_HOST);
+                                           (size_t)ehSize, ehVAddr, slide,
+                                           CFI_ARCH_HOST);
 }
 
-#elif defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || \
+#elif defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) ||     \
     defined(__OpenBSD__)
 #include <elf.h>
 #include <fcntl.h>
@@ -259,11 +303,11 @@ bool HelixStackFrame_LoadSelf(HelixStackFrameState *st) {
     uintptr_t slide = helixSfQuerySlide();
     const uint8_t *smLinkerData = NULL;
     size_t smLinkerSize = 0;
-    if (__start___llvm_stackmaps != NULL && __stop___llvm_stackmaps != NULL &&
-        __stop___llvm_stackmaps > __start___llvm_stackmaps) {
+    uintptr_t smStart = (uintptr_t)__start___llvm_stackmaps;
+    uintptr_t smStop = (uintptr_t)__stop___llvm_stackmaps;
+    if (smStart != 0u && smStop > smStart) {
         smLinkerData = __start___llvm_stackmaps;
-        smLinkerSize =
-            (size_t)(__stop___llvm_stackmaps - __start___llvm_stackmaps);
+        smLinkerSize = (size_t)(smStop - smStart);
     }
 
     int fd = open("/proc/self/exe", O_RDONLY);
@@ -289,10 +333,8 @@ bool HelixStackFrame_LoadSelf(HelixStackFrameState *st) {
         const uint8_t *buf = (const uint8_t *)mapped;
         const Elf64_Ehdr *eh = (const Elf64_Ehdr *)buf;
         if (memcmp(eh->e_ident, ELFMAG, SELFMAG) == 0 &&
-            eh->e_ident[EI_CLASS] == ELFCLASS64 &&
-            eh->e_shoff != 0 &&
-            (eh->e_shoff % _Alignof(Elf64_Shdr)) == 0 &&
-            eh->e_shoff <= fsize &&
+            eh->e_ident[EI_CLASS] == ELFCLASS64 && eh->e_shoff != 0 &&
+            (eh->e_shoff % _Alignof(Elf64_Shdr)) == 0 && eh->e_shoff <= fsize &&
             eh->e_shentsize == sizeof(Elf64_Shdr) &&
             sizeof(Elf64_Shdr) <= fsize - eh->e_shoff) {
             const Elf64_Shdr *sh = (const Elf64_Shdr *)(buf + eh->e_shoff);
@@ -306,8 +348,7 @@ bool HelixStackFrame_LoadSelf(HelixStackFrameState *st) {
                 shstrndx < shnum) {
                 isPie = (eh->e_type == ET_DYN);
                 const Elf64_Shdr *strSh = &sh[shstrndx];
-                if (strSh->sh_type != SHT_NOBITS &&
-                    strSh->sh_offset <= fsize &&
+                if (strSh->sh_type != SHT_NOBITS && strSh->sh_offset <= fsize &&
                     strSh->sh_size <= fsize - strSh->sh_offset) {
                     const char *shstr = (const char *)(buf + strSh->sh_offset);
                     for (size_t i = 0; i < shnum; i++) {
@@ -353,7 +394,7 @@ bool HelixStackFrame_LoadSelf(HelixStackFrameState *st) {
                     unsigned long start = 0, offset = 0;
                     char perms[8] = {0};
                     char mapPath[4096] = {0};
-                    int n = sscanf(line, "%lx-%*lx %7s %lx %*s %*s %4095s",
+                    int n = sscanf(line, "%lx-%*x %7s %lx %*s %*s %4095s",
                                    &start, perms, &offset, mapPath);
                     if (n == 4 && offset == 0 && offset <= start &&
                         strcmp(mapPath, exePath) == 0) {
@@ -371,8 +412,8 @@ bool HelixStackFrame_LoadSelf(HelixStackFrameState *st) {
     bool ok = false;
     if (smData != NULL && smSize > 0) {
         ok = HelixStackFrame_InitFromBuffers(st, smData, smSize, ehFileData,
-                                               ehFileSize, ehVAddr, slide,
-                                               CFI_ARCH_HOST);
+                                             ehFileSize, ehVAddr, slide,
+                                             CFI_ARCH_HOST);
     }
     if (mapped != MAP_FAILED) {
         munmap(mapped, fsize);
@@ -402,8 +443,8 @@ typedef struct HelixSfWalkCtx {
     bool sawUnsupportedNarrow;
 } HelixSfWalkCtx;
 
-static void helixSfSlotAdapter(void *slotPtr, int32_t location,
-                                 bool isNarrow, bool isReg, void *rawCtx) {
+static void helixSfSlotAdapter(void *slotPtr, int32_t location, bool isNarrow,
+                               bool isReg, void *rawCtx) {
     (void)location;
     (void)isReg;
     HelixSfWalkCtx *wctx = (HelixSfWalkCtx *)rawCtx;
@@ -419,8 +460,8 @@ static void helixSfSlotAdapter(void *slotPtr, int32_t location,
 }
 
 static void helixSfRejectNarrowOnlyAdapter(void *slotPtr, int32_t location,
-                                             bool isNarrow, bool isReg,
-                                             void *rawCtx) {
+                                           bool isNarrow, bool isReg,
+                                           void *rawCtx) {
     (void)slotPtr;
     (void)location;
     (void)isReg;
@@ -431,7 +472,7 @@ static void helixSfRejectNarrowOnlyAdapter(void *slotPtr, int32_t location,
 }
 
 static void helixSfBatchAdapter(void **const *slotPtrs, size_t count,
-                                  bool isNarrow, void *rawCtx) {
+                                bool isNarrow, void *rawCtx) {
     HelixSfWalkCtx *wctx = (HelixSfWalkCtx *)rawCtx;
     if (isNarrow) {
         /* Fail closed: HelixStatepoint expects full-width 64-bit slots. */
@@ -452,9 +493,8 @@ static void helixSfBatchAdapter(void **const *slotPtrs, size_t count,
 }
 
 static void helixSfRejectNarrowOnlyBatchAdapter(void **const *slotPtrs,
-                                                    size_t count,
-                                                    bool isNarrow,
-                                                    void *rawCtx) {
+                                                size_t count, bool isNarrow,
+                                                void *rawCtx) {
     (void)slotPtrs;
     (void)count;
     if (isNarrow) {
@@ -464,9 +504,9 @@ static void helixSfRejectNarrowOnlyBatchAdapter(void **const *slotPtrs,
 }
 
 static void helixSfDerivedAdapter(void *derivedSlotPtr, void *baseSlotPtr,
-                                    int32_t derivedLocation, bool derivedIsReg,
-                                    int32_t baseLocation, bool baseIsReg,
-                                    void *rawCtx) {
+                                  int32_t derivedLocation, bool derivedIsReg,
+                                  int32_t baseLocation, bool baseIsReg,
+                                  void *rawCtx) {
     (void)derivedLocation;
     (void)derivedIsReg;
     (void)baseLocation;
@@ -480,7 +520,7 @@ static void helixSfDerivedAdapter(void *derivedSlotPtr, void *baseSlotPtr,
 }
 
 static int helixSfFallbackAdapter(uintptr_t curSp, uint32_t remainingBytes,
-                                    uintptr_t curIP, void *rawCtx) {
+                                  uintptr_t curIP, void *rawCtx) {
     HelixSfWalkCtx *wctx = (HelixSfWalkCtx *)rawCtx;
     wctx->fallbackFrames++;
     wctx->fellBack = true;
@@ -490,13 +530,10 @@ static int helixSfFallbackAdapter(uintptr_t curSp, uint32_t remainingBytes,
     return wctx->fallbackFn(curSp, remainingBytes, curIP, wctx->userCtx);
 }
 
-bool HelixStackFrame_WalkCarrierStackSTW(const HelixStackFrameState *st,
-                                           uintptr_t curIP, uintptr_t curSp,
-                                           uintptr_t stackEnd,
-                                           HelixSfSlotFn slotFn,
-                                           HelixSfFallbackFn fallbackFn,
-                                           void *ctx,
-                                           HelixSfWalkResult *outResult) {
+bool HelixStackFrame_WalkCarrierStackSTW(
+    const HelixStackFrameState *st, uintptr_t curIP, uintptr_t curSp,
+    uintptr_t stackEnd, HelixSfSlotFn slotFn, HelixSfFallbackFn fallbackFn,
+    void *ctx, HelixSfWalkResult *outResult) {
     if (outResult != NULL) {
         memset(outResult, 0, sizeof(*outResult));
     }
@@ -533,8 +570,8 @@ bool HelixStackFrame_WalkCarrierStackSTW(const HelixStackFrameState *st,
         (slotFn != NULL) ? helixSfDerivedAdapter : NULL;
     int rc = StackFrameSlice_ScanChainSTWBatch(
         &slice, st->smIndex.pool, st->smIndex.poolSize, StackMap_Lookup,
-        (void *)&st->smIndex, helixSfFallbackAdapter, &wctx,
-        batchVis, NULL, derVis, &wctx, &framesWalked);
+        (void *)&st->smIndex, helixSfFallbackAdapter, &wctx, batchVis, NULL,
+        derVis, &wctx, &framesWalked);
 
     if (wctx.sawUnsupportedNarrow) {
         rc = REFMAP_ERR_FORMAT;
@@ -550,8 +587,7 @@ bool HelixStackFrame_WalkCarrierStackSTW(const HelixStackFrameState *st,
     return (rc == REFMAP_OK);
 }
 
-void HelixStackFrame_RegisterOneshotChainVisitor(
-    HelixSfVisitHandleChainFn fn) {
+void HelixStackFrame_RegisterOneshotChainVisitor(HelixSfVisitHandleChainFn fn) {
     if (atomic_load_explicit(&g_oneshotChainVisitor, memory_order_relaxed) !=
         fn) {
         atomic_store_explicit(&g_oneshotChainVisitor, fn, memory_order_release);
@@ -596,7 +632,7 @@ static bool consumeSlicePhaseDirty(void *sfs, void *rawPhaseBit) {
 }
 
 bool HelixStackFrame_ConsumeDirtyForHandle(void *suspendedStackHandle,
-                                             HelixSfDirtyPhase phase) {
+                                           HelixSfDirtyPhase phase) {
     if (suspendedStackHandle == NULL) {
         return false;
     }
@@ -612,8 +648,7 @@ bool HelixStackFrame_ConsumeDirtyForHandle(void *suspendedStackHandle,
 }
 
 bool HelixStackFrame_VisitOneshotChain(void *suspendedStackHandle,
-                                       HelixSfVisitSliceFn visitFn,
-                                       void *ctx) {
+                                       HelixSfVisitSliceFn visitFn, void *ctx) {
     if (suspendedStackHandle == NULL || visitFn == NULL) {
         return false;
     }
@@ -661,8 +696,7 @@ bool HelixStackFrame_WalkOneshotSliceSTW(
     int rc = StackFrameSlice_ScanChainSTWBatch(
         slice, st->smIndex.pool, st->smIndex.poolSize, StackMap_Lookup,
         (void *)&st->smIndex, StackSliceDelimccOneshot_GuardSkippingFallback,
-        &guardCtx, batchVis, NULL, derVis, &wctx,
-        &framesWalked);
+        &guardCtx, batchVis, NULL, derVis, &wctx, &framesWalked);
 
     if (wctx.sawUnsupportedNarrow) {
         rc = REFMAP_ERR_FORMAT;
@@ -704,14 +738,11 @@ void scalanative_helix_oneshot_sfs_destroy(void *sfs) {
     StackSliceDelimccOneshot_Destroy(slice);
 }
 
-bool scalanative_helix_oneshot_sfs_park_ex(void *sfs, void *rawSp,
-                                           size_t switchFrameBytes,
-                                           void *stackBottom, void *returnIP,
-                                           void *guardPage,
-                                           size_t guardPageSize,
-                                           uint16_t *outCsrAddrMask,
-                                           uintptr_t *outCsrSaveAddrs,
-                                           uintptr_t *outOrigCsrVals) {
+bool scalanative_helix_oneshot_sfs_park_ex(
+    void *sfs, void *rawSp, size_t switchFrameBytes, void *stackBottom,
+    void *returnIP, void *guardPage, size_t guardPageSize,
+    uint16_t *outCsrAddrMask, uintptr_t *outCsrSaveAddrs,
+    uintptr_t *outOrigCsrVals) {
     if (outCsrAddrMask != NULL) {
         *outCsrAddrMask = 0U;
     }
@@ -742,10 +773,10 @@ bool scalanative_helix_oneshot_sfs_park_ex(void *sfs, void *rawSp,
         memset(strippedSlots, 0, sizeof(strippedSlots));
         memset(strippedAddrs, 0, sizeof(strippedAddrs));
         if (StackSliceDelimccOneshot_StripCShimFrames(
-                adjustedTopSp, (uintptr_t)stackBottom, (uintptr_t)returnIP,
-                0U, NULL, StackMap_Lookup, (void *)&st->smIndex,
-                SFS_C_SHIM_MAX_FRAMES, &strippedSp, &strippedIP,
-                &strippedMask, strippedSlots, strippedAddrs)) {
+                adjustedTopSp, (uintptr_t)stackBottom, (uintptr_t)returnIP, 0U,
+                NULL, StackMap_Lookup, (void *)&st->smIndex,
+                SFS_C_SHIM_MAX_FRAMES, &strippedSp, &strippedIP, &strippedMask,
+                strippedSlots, strippedAddrs)) {
             parkTopSp = strippedSp;
             parkIP = strippedIP;
             parkCsrMask = strippedMask;
@@ -762,8 +793,8 @@ bool scalanative_helix_oneshot_sfs_park_ex(void *sfs, void *rawSp,
         (cur & SFS_FLAG_IMMUTABLE) != 0U) {
         return false;
     }
-    (void)SFS_FETCH_OR_ACQ_REL(
-        &slice->flags, HELIX_SFS_FLAG_DIRTY_YOUNG | HELIX_SFS_FLAG_DIRTY_OLD);
+    (void)SFS_FETCH_OR_ACQ_REL(&slice->flags, HELIX_SFS_FLAG_DIRTY_YOUNG |
+                                                  HELIX_SFS_FLAG_DIRTY_OLD);
     size_t effGuardSize = (guardPage != NULL) ? guardPageSize : 0U;
     int rc = StackSliceDelimccOneshot_Park(
         slice, parkTopSp, (uintptr_t)stackBottom, parkIP, parkCsrMask,
@@ -772,9 +803,8 @@ bool scalanative_helix_oneshot_sfs_park_ex(void *sfs, void *rawSp,
     if (rc != REFMAP_OK) {
         if (rc != SFS_ERR_BUSY) {
             (void)SFS_FETCH_AND_ACQ_REL(
-                &slice->flags,
-                (uint32_t)(~(HELIX_SFS_FLAG_DIRTY_YOUNG |
-                             HELIX_SFS_FLAG_DIRTY_OLD)));
+                &slice->flags, (uint32_t)(~(HELIX_SFS_FLAG_DIRTY_YOUNG |
+                                            HELIX_SFS_FLAG_DIRTY_OLD)));
         }
         return false;
     }
@@ -817,7 +847,8 @@ void scalanative_helix_oneshot_sfs_resume_ex(void *sfs, uint16_t csrAddrMask,
             uint16_t writeMask = (uint16_t)(relocMask & csrAddrMask);
             for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
                 uint16_t bit = (uint16_t)(1U << r);
-                if ((writeMask & bit) != 0U && csrSaveAddrs[r] != (uintptr_t)0U) {
+                if ((writeMask & bit) != 0U &&
+                    csrSaveAddrs[r] != (uintptr_t)0U) {
                     uintptr_t nextVal = relocRegs[r];
                     if (origCsrVals != NULL && nextVal == origCsrVals[r]) {
                         continue;
@@ -826,10 +857,9 @@ void scalanative_helix_oneshot_sfs_resume_ex(void *sfs, uint16_t csrAddrMask,
                 }
             }
         }
-        (void)SFS_FETCH_AND_ACQ_REL(
-            &slice->flags,
-            (uint32_t)(~(HELIX_SFS_FLAG_DIRTY_YOUNG |
-                         HELIX_SFS_FLAG_DIRTY_OLD)));
+        (void)SFS_FETCH_AND_ACQ_REL(&slice->flags,
+                                    (uint32_t)(~(HELIX_SFS_FLAG_DIRTY_YOUNG |
+                                                 HELIX_SFS_FLAG_DIRTY_OLD)));
     }
 }
 
@@ -840,9 +870,11 @@ void scalanative_helix_oneshot_sfs_resume(void *sfs) {
 /* ============================================================================
  * Stage 3: Multi-shot continuation inline-payload StackFrameSlice bridge
  * Verified against nativelib/src/main/resources/scala-native/delimcc/setjmp.S
- * ============================================================================ */
+ * ============================================================================
+ */
 
-#if !defined(_WIN32) && (UINTPTR_MAX == UINT64_MAX) &&     (defined(__x86_64__) || defined(__aarch64__))
+#if !defined(_WIN32) && (UINTPTR_MAX == UINT64_MAX) &&                         \
+    (defined(__x86_64__) || defined(__aarch64__))
 #define HELIX_MS_HAVE_JMPBUF_LAYOUT 1
 #if defined(__x86_64__)
 /* x86_64 SysV lh_jmp_buf (72 bytes):
@@ -891,8 +923,9 @@ typedef struct HelixMsLookupCtx {
     bool sawUnknown;
 } HelixMsLookupCtx;
 
-static StackFrameLookupStatus helixMsStrictLookup(
-    uintptr_t strippedIP, SafepointFrameInfo *outInfo, void *rawCtx) {
+static StackFrameLookupStatus helixMsStrictLookup(uintptr_t strippedIP,
+                                                  SafepointFrameInfo *outInfo,
+                                                  void *rawCtx) {
     HelixMsLookupCtx *lctx = (HelixMsLookupCtx *)rawCtx;
     StackFrameLookupStatus status =
         StackMap_Lookup(strippedIP, outInfo, (void *)lctx->smIndex);
@@ -904,10 +937,12 @@ static StackFrameLookupStatus helixMsStrictLookup(
     return status;
 }
 
-bool HelixStackFrame_WalkMultishotSliceSTW(
-    const HelixStackFrameState *st, StackFrameSlice *slice, bool relocate,
-    HelixSfSlotFn slotFn, HelixSfFallbackFn fallbackFn, void *ctx,
-    HelixSfWalkResult *outResult) {
+bool HelixStackFrame_WalkMultishotSliceSTW(const HelixStackFrameState *st,
+                                           StackFrameSlice *slice,
+                                           bool relocate, HelixSfSlotFn slotFn,
+                                           HelixSfFallbackFn fallbackFn,
+                                           void *ctx,
+                                           HelixSfWalkResult *outResult) {
     if (outResult != NULL) {
         memset(outResult, 0, sizeof(*outResult));
     }
@@ -946,19 +981,18 @@ bool HelixStackFrame_WalkMultishotSliceSTW(
         (slotFn != NULL) ? helixSfBatchAdapter
                          : helixSfRejectNarrowOnlyBatchAdapter;
     ReferenceMapSlotVisitor slotVis =
-        (slotFn != NULL) ? helixSfSlotAdapter
-                         : helixSfRejectNarrowOnlyAdapter;
+        (slotFn != NULL) ? helixSfSlotAdapter : helixSfRejectNarrowOnlyAdapter;
     ReferenceMapDerivedObserver derVis =
         (slotFn != NULL) ? helixSfDerivedAdapter : NULL;
     int rc = relocate
-        ? StackSliceDelimccMultishot_RelocateSTW(
-              slice, st->smIndex.pool, st->smIndex.poolSize,
-              helixMsStrictLookup, &lctx, helixSfFallbackAdapter, &wctx,
-              slotVis, derVis, &wctx, &framesWalked)
-        : StackFrameSlice_ScanChainSTWBatch(
-              slice, st->smIndex.pool, st->smIndex.poolSize,
-              helixMsStrictLookup, &lctx, helixSfFallbackAdapter, &wctx,
-              batchVis, NULL, derVis, &wctx, &framesWalked);
+                 ? StackSliceDelimccMultishot_RelocateSTW(
+                       slice, st->smIndex.pool, st->smIndex.poolSize,
+                       helixMsStrictLookup, &lctx, helixSfFallbackAdapter,
+                       &wctx, slotVis, derVis, &wctx, &framesWalked)
+                 : StackFrameSlice_ScanChainSTWBatch(
+                       slice, st->smIndex.pool, st->smIndex.poolSize,
+                       helixMsStrictLookup, &lctx, helixSfFallbackAdapter,
+                       &wctx, batchVis, NULL, derVis, &wctx, &framesWalked);
 
     if (wctx.sawUnsupportedNarrow) {
         rc = REFMAP_ERR_FORMAT;
@@ -988,13 +1022,13 @@ size_t scalanative_helix_multishot_sfs_buffer_size(size_t stackSize) {
     return StackSliceDelimccMultishot_CalcBufferSize((uint32_t)stackSize, 0U);
 }
 
-bool scalanative_helix_multishot_sfs_capture(
-    void *sfs, const void *payload, size_t stackSize,
-    const void *jmpbuf, size_t jmpbufSize) {
+bool scalanative_helix_multishot_sfs_capture(void *sfs, const void *payload,
+                                             size_t stackSize,
+                                             const void *jmpbuf,
+                                             size_t jmpbufSize) {
 #if HELIX_MS_HAVE_JMPBUF_LAYOUT
-    if (sfs == NULL || payload == NULL || jmpbuf == NULL ||
-        stackSize == 0U || stackSize > (size_t)UINT32_MAX ||
-        jmpbufSize < HELIX_MS_JMPBUF_SIZE) {
+    if (sfs == NULL || payload == NULL || jmpbuf == NULL || stackSize == 0U ||
+        stackSize > (size_t)UINT32_MAX || jmpbufSize < HELIX_MS_JMPBUF_SIZE) {
         return false;
     }
     const uint8_t *jb = (const uint8_t *)jmpbuf;
@@ -1055,18 +1089,23 @@ bool scalanative_helix_multishot_sfs_capture(
     memcpy(slice->strippedCsrRelOffsets, capCsrRelOffsets,
            sizeof(slice->strippedCsrRelOffsets));
     int rc = StackSliceDelimccMultishot_CaptureAfterMemcpy(
-        slice, capPayload, capSize,
-        capIP, capMask, capSlots, NULL, NULL, NULL);
+        slice, capPayload, capSize, capIP, capMask, capSlots, NULL, NULL, NULL);
     return (rc == REFMAP_OK);
 #else
-    (void)sfs; (void)payload; (void)stackSize; (void)jmpbuf; (void)jmpbufSize;
+    (void)sfs;
+    (void)payload;
+    (void)stackSize;
+    (void)jmpbuf;
+    (void)jmpbufSize;
     return false;
 #endif
 }
 
-bool scalanative_helix_multishot_sfs_begin_resume_copy(
-    void *sfs, const void **outPayload,
-    const void *origJmpbuf, void *outJmpbuf, size_t jmpbufSize) {
+bool scalanative_helix_multishot_sfs_begin_resume_copy(void *sfs,
+                                                       const void **outPayload,
+                                                       const void *origJmpbuf,
+                                                       void *outJmpbuf,
+                                                       size_t jmpbufSize) {
 #if HELIX_MS_HAVE_JMPBUF_LAYOUT
     if (sfs == NULL || outPayload == NULL) {
         return false;
@@ -1141,7 +1180,10 @@ bool scalanative_helix_multishot_sfs_begin_resume_copy(
     *outPayload = (const void *)livePayload;
     return true;
 #else
-    (void)sfs; (void)outPayload; (void)origJmpbuf; (void)outJmpbuf;
+    (void)sfs;
+    (void)outPayload;
+    (void)origJmpbuf;
+    (void)outJmpbuf;
     (void)jmpbufSize;
     return false;
 #endif
@@ -1180,8 +1222,7 @@ void scalanative_helix_multishot_sfs_end_resume_copy(void *sfs) {
     (void)StackSliceDelimccMultishot_EndResumeCopy((StackFrameSlice *)sfs);
 }
 
-void HelixStackFrame_RegisterMultishotBlobResolver(
-    HelixSfResolveBlobFn fn) {
+void HelixStackFrame_RegisterMultishotBlobResolver(HelixSfResolveBlobFn fn) {
     if (atomic_load_explicit(&g_multishotBlobResolver, memory_order_relaxed) !=
         fn) {
         atomic_store_explicit(&g_multishotBlobResolver, fn,
@@ -1190,7 +1231,7 @@ void HelixStackFrame_RegisterMultishotBlobResolver(
 }
 
 void *HelixStackFrame_ResolveMultishotSliceForBlob(const void *blobPayload,
-                                                     size_t byteLength) {
+                                                   size_t byteLength) {
     if (blobPayload == NULL || byteLength == 0U) {
         return NULL;
     }
@@ -1231,9 +1272,10 @@ static void helixSfRelocSlotAdapter(void *slotPtr, int32_t location,
     rctx->slotsVisited++;
 }
 
-bool HelixStackFrame_RelocateSliceSTW(
-    const HelixStackFrameState *st, StackFrameSlice *slice,
-    HelixSfForwardFn forwardFn, void *ctx, HelixSfWalkResult *outResult) {
+bool HelixStackFrame_RelocateSliceSTW(const HelixStackFrameState *st,
+                                      StackFrameSlice *slice,
+                                      HelixSfForwardFn forwardFn, void *ctx,
+                                      HelixSfWalkResult *outResult) {
     if (outResult != NULL) {
         memset(outResult, 0, sizeof(*outResult));
     }
@@ -1252,8 +1294,8 @@ bool HelixStackFrame_RelocateSliceSTW(
     uint32_t framesWalked = 0U;
     int rc = StackFrameSlice_RelocateChainSTW(
         slice, st->smIndex.pool, st->smIndex.poolSize, StackMap_Lookup,
-        (void *)&st->smIndex, NULL, NULL, helixSfRelocSlotAdapter, NULL,
-        &rctx, &framesWalked);
+        (void *)&st->smIndex, NULL, NULL, helixSfRelocSlotAdapter, NULL, &rctx,
+        &framesWalked);
 
     if (rc == REFMAP_OK && slice->strippedCsrAddrMask != 0U) {
         uintptr_t strippedBase = StackFrameSlice_PayloadBase(slice);

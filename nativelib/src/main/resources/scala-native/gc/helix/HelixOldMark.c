@@ -84,9 +84,9 @@ void helix_resumeOldMarkWorkers(HelixHeap *heap)
 // with Green Tea 8 KiB Page-Centric + SIMD Marking
 // =============================================================================
 
-static INLINE void helixEnqueueOldSpan(HelixHeap *heap, uint32_t spanId,
-                                       size_t granule,
-                                       HelixSpanLocal *localSpans) {
+static inline INLINE void helixEnqueueOldSpan(HelixHeap *heap, uint32_t spanId,
+                                              size_t granule,
+                                              HelixSpanLocal *localSpans) {
     // Packed Green Tea representative+hit state machine:
     // - IDLE -> SINGLE|rep: record 10-bit granule offset and enqueue spanId.
     // - SINGLE -> MULTI:    second hit arrived while queued/scanning; upgrade
@@ -133,8 +133,8 @@ static INLINE void helixEnqueueOldSpan(HelixHeap *heap, uint32_t spanId,
 //   guarantee zero `0b11` headers, `HELIX_BM_FULL`, and `tams == top`).
 //   NEVER returns true for Young/Survivor during concurrent Old Phase 1 Mark so
 //   co-running Young GC evacuation keeps full control over `oldMarkYoungQueue`.
-static INLINE bool helixRegionUsesGreenTeaSpan(const HelixHeap *heap,
-                                               HelixRegionState st) {
+static inline INLINE bool helixRegionUsesGreenTeaSpan(const HelixHeap *heap,
+                                                      HelixRegionState st) {
     if (LIKELY(st == HELIX_REGION_OLD)) {
         return true;
     }
@@ -152,8 +152,8 @@ static INLINE bool helixRegionUsesGreenTeaSpan(const HelixHeap *heap,
 //   load.
 // - Full STW fallback: only when `oldRegionBitmap` is 0 does it check whether
 //   `HELIX_PHASE_FULL_STW` is active and the region is in `youngRegionBitmap`.
-static INLINE bool helixRegionInGreenTeaBitmap(const HelixHeap *heap,
-                                               uint32_t rIdx) {
+static inline INLINE bool
+helixRegionInGreenTeaBitmap(const HelixHeap *heap, uint32_t rIdx) {
     uint32_t w = rIdx >> 6;
     uint64_t bit = 1ULL << (rIdx & 63U);
     if (LIKELY((atomic_load_explicit(&heap->oldRegionBitmap[w],
@@ -169,13 +169,12 @@ static INLINE bool helixRegionInGreenTeaBitmap(const HelixHeap *heap,
             bit) != 0ULL;
 }
 
-static INLINE Object *markObjectLiveResolve(HelixHeap *heap, Object *obj,
-                                            HelixLocalStack *stack,
-                                            HelixLocalStack *youngStack,
-                                            HelixLocalStack *oldWeakStack,
-                                            HelixSpanLocal *localSpans,
-                                            HelixLiveBytesCache *liveCache,
-                                            bool verifiedObjectStart) {
+static inline INLINE Object *
+markObjectLiveResolve(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
+                      HelixLocalStack *youngStack,
+                      HelixLocalStack *oldWeakStack, HelixSpanLocal *localSpans,
+                      HelixLiveBytesCache *liveCache,
+                      bool verifiedObjectStart) {
     if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
         return NULL;
     uintptr_t rawAddr = (uintptr_t)obj;
@@ -366,8 +365,10 @@ typedef struct HelixCrdtCache {
     bool overflowed;
 } HelixCrdtCache;
 
-static INLINE void helixCrdtRecordCached(HelixHeap *heap, HelixCrdtCache *cache,
-                                         size_t srcCard, uint32_t dstRegion) {
+static inline INLINE void helixCrdtRecordCached(HelixHeap *heap,
+                                                HelixCrdtCache *cache,
+                                                size_t srcCard,
+                                                uint32_t dstRegion) {
     if (cache != NULL) {
         if (srcCard == cache->lastCard) {
             if (cache->overflowed || dstRegion == cache->reg0 ||
@@ -389,7 +390,7 @@ static INLINE void helixCrdtRecordCached(HelixHeap *heap, HelixCrdtCache *cache,
     HelixCRDT_Record(&heap->crdt, srcCard, dstRegion);
 }
 
-static INLINE void
+static inline INLINE void
 oldMarkProcessRef(HelixHeap *heap, void *slot, uintptr_t val,
                   HelixLocalStack *stack, HelixLocalStack *youngStack,
                   HelixLocalStack *weakStack, HelixSpanLocal *localSpans,
@@ -508,10 +509,10 @@ oldMarkProcessRef(HelixHeap *heap, void *slot, uintptr_t val,
 // preserving `HelixBitmap_SetAtomicSeqCst`'s test-and-test-and-set read-only
 // Shared state on already-marked objects and `MULTI` spans (zero cross-core
 // RFO ping-pong under multi-core fan-out).
-static INLINE void helixOldMarkPrefetchInHeapEdge(const HelixHeap *heap,
-                                                  uintptr_t pfAddr,
-                                                  bool hasLiveBm,
-                                                  bool hasSpanState) {
+static inline INLINE void helixOldMarkPrefetchInHeapEdge(const HelixHeap *heap,
+                                                         uintptr_t pfAddr,
+                                                         bool hasLiveBm,
+                                                         bool hasSpanState) {
     if (hasLiveBm) {
         size_t pfG = HelixHeap_GranuleIndex(heap, pfAddr);
         HelixSwar_PrefetchReadL1(&heap->liveBitmap.words[pfG >> 6]);
@@ -531,7 +532,7 @@ typedef struct HelixOldMarkEdgeBuf {
     uint32_t count;
 } HelixOldMarkEdgeBuf;
 
-static INLINE void helixOldMarkEdgeBufDrain(
+static inline INLINE void helixOldMarkEdgeBufDrain(
     HelixHeap *heap, HelixOldMarkEdgeBuf *buf, HelixLocalStack *stack,
     HelixLocalStack *youngStack, HelixLocalStack *weakStack,
     HelixSpanLocal *localSpans, HelixLiveBytesCache *liveCache,
@@ -554,7 +555,7 @@ static INLINE void helixOldMarkEdgeBufDrain(
     buf->count = 0U;
 }
 
-static INLINE void helixOldMarkEdgeBufPushInHeap(
+static inline INLINE void helixOldMarkEdgeBufPushInHeap(
     HelixHeap *heap, HelixOldMarkEdgeBuf *buf, void *slot, uintptr_t val,
     HelixLocalStack *stack, HelixLocalStack *youngStack,
     HelixLocalStack *weakStack, HelixSpanLocal *localSpans,
@@ -572,7 +573,7 @@ static INLINE void helixOldMarkEdgeBufPushInHeap(
     }
 }
 
-static INLINE void helixOldMarkEdgeBufPush(
+static inline INLINE void helixOldMarkEdgeBufPush(
     HelixHeap *heap, HelixOldMarkEdgeBuf *buf, void *slot, uintptr_t val,
     HelixLocalStack *stack, HelixLocalStack *youngStack,
     HelixLocalStack *weakStack, HelixSpanLocal *localSpans,
@@ -586,7 +587,7 @@ static INLINE void helixOldMarkEdgeBufPush(
                                   recordCRDT, srcRegion);
 }
 
-static INLINE void
+static inline INLINE void
 oldMarkVisitArrayRange(HelixHeap *heap, ArrayHeader *ah, size_t startIdx,
                        size_t endIdx, HelixLocalStack *stack,
                        HelixLocalStack *youngStack, HelixLocalStack *weakStack,
@@ -847,7 +848,7 @@ oldMarkVisitArrayRange(HelixHeap *heap, ArrayHeader *ah, size_t startIdx,
 // conservative array payload (`RTTI_ARRAY_SCAN_CONSERVATIVE`) or a non-empty
 // raw-pointer second section (`offsets[i + 1] != LAST_FIELD_OFFSET`), allowing
 // 99.9% of ordinary objects to skip the cross-TU conservative scan call.
-static INLINE bool oldMarkVisitObjectPrecise(
+static inline INLINE bool oldMarkVisitObjectPrecise(
     HelixHeap *heap, Object *obj, Rtti *rtti, bool includeSoftReferent,
     HelixLocalStack *stack, HelixLocalStack *youngStack,
     HelixLocalStack *weakStack, HelixSpanLocal *localSpans,
@@ -1127,7 +1128,7 @@ static INLINE bool oldMarkVisitObjectPrecise(
     return hasRawPtrSection;
 }
 
-static INLINE size_t scanOldMarkObject(
+static inline INLINE size_t scanOldMarkObject(
     HelixHeap *heap, uintptr_t objAddr, uint32_t rIdx, HelixLocalStack *stack,
     HelixLocalStack *youngStack, HelixLocalStack *weakStack,
     HelixSpanLocal *localSpans, HelixCrdtCache *crdtCache,
@@ -2344,9 +2345,9 @@ void helix_workerOldAccountLeafBytes(HelixHeap *heap, int workerId) {
                                   0ULL);
 }
 
-static INLINE void processBuildRSetCard(HelixHeap *heap, size_t c,
-                                        uint32_t srcRegion, uint32_t committed,
-                                        uintptr_t scanLimit, uint32_t entry) {
+static inline INLINE void
+processBuildRSetCard(HelixHeap *heap, size_t c, uint32_t srcRegion,
+                     uint32_t committed, uintptr_t scanLimit, uint32_t entry) {
     if (entry != HELIX_CRDT_OVERFLOW) {
         uint16_t lane0 = (uint16_t)(entry & 0xFFFFU);
         uint16_t lane1 = (uint16_t)(entry >> 16);
@@ -2378,11 +2379,10 @@ static INLINE void processBuildRSetCard(HelixHeap *heap, size_t c,
     }
 }
 
-static INLINE void processBuildRSetCardRange(HelixHeap *heap, size_t cStart,
-                                             size_t cEnd, uint32_t srcRegion,
-                                             uint32_t committed,
-                                             uintptr_t scanLimit,
-                                             uint64_t *outCardsScanned) {
+static inline INLINE void
+processBuildRSetCardRange(HelixHeap *heap, size_t cStart, size_t cEnd,
+                          uint32_t srcRegion, uint32_t committed,
+                          uintptr_t scanLimit, uint64_t *outCardsScanned) {
     if (cStart >= cEnd) {
         return;
     }
@@ -2412,11 +2412,11 @@ static INLINE void processBuildRSetCardRange(HelixHeap *heap, size_t cStart,
     }
 }
 
-static INLINE void processBuildRSetQuantum(HelixHeap *heap, uint32_t q,
-                                           uint32_t cardsPerRegionShift,
-                                           size_t totalCards,
-                                           uint32_t committed,
-                                           uint64_t *outCardsScanned) {
+static inline INLINE void processBuildRSetQuantum(HelixHeap *heap, uint32_t q,
+                                                  uint32_t cardsPerRegionShift,
+                                                  size_t totalCards,
+                                                  uint32_t committed,
+                                                  uint64_t *outCardsScanned) {
     _Static_assert(
         HELIX_CARD_FINE_BATCH == 64U,
         "ForkJoin BuildRSet quanta assume 64-card Fine Gear batches");

@@ -353,7 +353,7 @@ int main(void) {
 EOF
   sed -E 's/@(roots|inside|several|grows|no_calls|start)/@more_\1/' \
     "$WORK_DIR/body.ll" > "$WORK_DIR/more.ll"
-  "$CLANG" -O1 -w -D_GNU_SOURCE -DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_STATEPOINT \
+  "$CLANG" -O1 -w -D_GNU_SOURCE -DSCALANATIVE_GC_HELIX -DHELIX_FOOTPRINT_DISABLED=1 -DSCALANATIVE_HELIX_STATEPOINT \
     -I"$RUNTIME" -I"$RUNTIME/gc" -I"$RUNTIME/gc/helix" -fno-pic \
     -c "$WORK_DIR/reader.c" -o "$WORK_DIR/reader.o"
   target="x86_64-unknown-linux-gnu"

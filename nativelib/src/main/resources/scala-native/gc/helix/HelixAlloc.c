@@ -3071,15 +3071,19 @@ NOINLINE void *HelixHeap_AllocPinned(HelixHeap *heap, Rtti *rtti,
 
 HELIX_ALLOC_SLOW_PATH NOINLINE void *
 HelixHeap_AllocSmallSlow(Rtti *rtti, size_t alignedSize) {
+#if HELIX_HAS_MUSTTAIL
     HELIX_MANAGED_ENTRY(currentMutatorThread);
     HELIX_MANAGED_ENTRY_SET_FLOOR(HELIX_MANAGED_ENTRY_OWNER());
+#endif
     return HelixHeap_AllocSmall(&helixHeap, rtti, alignedSize);
 }
 
 HELIX_ALLOC_SLOW_PATH NOINLINE void *HelixHeap_AllocSlow(Rtti *rtti,
                                                          size_t alignedSize) {
+#if HELIX_HAS_MUSTTAIL
     HELIX_MANAGED_ENTRY(currentMutatorThread);
     HELIX_MANAGED_ENTRY_SET_FLOOR(HELIX_MANAGED_ENTRY_OWNER());
+#endif
     if (alignedSize > helixHeap.regionSize / 2) {
         return HelixHeap_AllocLarge(&helixHeap, rtti, alignedSize);
     }
@@ -3088,8 +3092,10 @@ HELIX_ALLOC_SLOW_PATH NOINLINE void *HelixHeap_AllocSlow(Rtti *rtti,
 
 HELIX_ALLOC_SLOW_PATH NOINLINE void *
 HelixHeap_AllocArraySlow(Rtti *rtti, size_t length, size_t stride) {
+#if HELIX_HAS_MUSTTAIL
     HELIX_MANAGED_ENTRY(currentMutatorThread);
     HELIX_MANAGED_ENTRY_SET_FLOOR(HELIX_MANAGED_ENTRY_OWNER());
+#endif
     size_t size;
     if (UNLIKELY(__builtin_mul_overflow(length, stride, &size) ||
                  __builtin_add_overflow(size, (size_t)rtti->size, &size) ||
@@ -3106,7 +3112,9 @@ HelixHeap_AllocArraySlow(Rtti *rtti, size_t length, size_t stride) {
 HELIX_ALLOC_SLOW_PATH NOINLINE void *
 HelixHeap_CopyOfRefsSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
                          size_t copyLen, size_t newLen) {
+#if HELIX_HAS_MUSTTAIL
     HELIX_MANAGED_ENTRY(currentMutatorThread);
+#endif
     // Keep srcObj on the C stack across HelixHeap_AllocArraySlow (which may
     // trigger a Young or Full GC) so conservative stack scanning pins srcObj's
     // region, and resolve any prior forwarding word afterward.

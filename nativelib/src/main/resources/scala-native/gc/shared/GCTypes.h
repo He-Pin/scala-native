@@ -6,6 +6,11 @@
 #define NO_OPTIMIZE __attribute__((optnone))
 #define NOINLINE __attribute__((noinline))
 #define INLINE __attribute__((always_inline))
+#ifdef __clang__
+#define LTO_INLINE INLINE
+#else
+#define LTO_INLINE
+#endif
 
 // LTO decides whether to inline the allocation of small objects into Scala
 // code, unless the build optimizes for size

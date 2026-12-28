@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <limits.h>
 
-INLINE
+LTO_INLINE
 bool thread_create(thread_t *ref, routine_fn routine, void *data) {
 #ifdef _WIN32
     *ref =
@@ -13,14 +13,14 @@ bool thread_create(thread_t *ref, routine_fn routine, void *data) {
 #endif
 }
 
-INLINE thread_id thread_getid() {
+LTO_INLINE thread_id thread_getid() {
 #ifdef _WIN32
     return GetCurrentThreadId();
 #else
     return pthread_self();
 #endif
 }
-INLINE bool thread_equals(thread_id l, thread_id r) {
+LTO_INLINE bool thread_equals(thread_id l, thread_id r) {
 #ifdef _WIN32
     return l == r;
 #else
@@ -28,7 +28,7 @@ INLINE bool thread_equals(thread_id l, thread_id r) {
 #endif
 }
 
-INLINE
+LTO_INLINE
 void thread_yield() {
 #ifdef _WIN32
     SwitchToThread();
@@ -37,7 +37,7 @@ void thread_yield() {
 #endif
 }
 
-INLINE
+LTO_INLINE
 pid_t process_getid() {
 #ifdef _WIN32
     return (pid_t)GetCurrentProcessId();
@@ -46,7 +46,7 @@ pid_t process_getid() {
 #endif
 }
 
-INLINE
+LTO_INLINE
 bool mutex_init(mutex_t *ref) {
 #ifdef _WIN32
     *ref = CreateMutex(NULL, FALSE, NULL);
@@ -59,7 +59,7 @@ bool mutex_init(mutex_t *ref) {
 #endif
 }
 
-INLINE
+LTO_INLINE
 bool mutex_lock(mutex_t *ref) {
 #ifdef _WIN32
     return WaitForSingleObject(*ref, INFINITE) == WAIT_OBJECT_0;
@@ -68,7 +68,7 @@ bool mutex_lock(mutex_t *ref) {
 #endif
 }
 
-INLINE
+LTO_INLINE
 bool mutex_tryLock(mutex_t *ref) {
 #ifdef _WIN32
     return WaitForSingleObject(*ref, 0) == WAIT_OBJECT_0;
@@ -77,7 +77,7 @@ bool mutex_tryLock(mutex_t *ref) {
 #endif
 }
 
-INLINE
+LTO_INLINE
 bool mutex_unlock(mutex_t *ref) {
 #ifdef _WIN32
     return ReleaseMutex(*ref);
@@ -86,7 +86,7 @@ bool mutex_unlock(mutex_t *ref) {
 #endif
 }
 
-INLINE
+LTO_INLINE
 bool semaphore_open(semaphore_t *ref, char *name, unsigned int initValue) {
 #ifdef _WIN32
     HANDLE sem = CreateSemaphore(NULL, initValue, LONG_MAX, NULL);
@@ -99,7 +99,7 @@ bool semaphore_open(semaphore_t *ref, char *name, unsigned int initValue) {
 #endif
 }
 
-INLINE
+LTO_INLINE
 bool semaphore_wait(semaphore_t ref) {
 #ifdef _WIN32
     return WaitForSingleObject(ref, INFINITE) == WAIT_OBJECT_0;
@@ -108,7 +108,7 @@ bool semaphore_wait(semaphore_t ref) {
 #endif
 }
 
-INLINE
+LTO_INLINE
 bool semaphore_unlock(semaphore_t ref) {
 #ifdef _WIN32
     return ReleaseSemaphore(ref, 1, NULL);

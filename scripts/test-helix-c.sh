@@ -578,7 +578,7 @@ if [[ "$STACKFRAME" -eq 1 ]]; then
   echo "Building helix_stack_frame_test ($LABEL) with $CC..."
   "$CC" "${SAN_FLAGS[@]}" \
     -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
-    -DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_STATEPOINT -DSCALANATIVE_HELIX_STACKFRAME \
+    -DSCALANATIVE_GC_HELIX -DHELIX_FOOTPRINT_DISABLED=1 -DSCALANATIVE_HELIX_STATEPOINT -DSCALANATIVE_HELIX_STACKFRAME \
     "-I$ROOT/nativelib/src/main/resources/scala-native" \
     "-I$ROOT/nativelib/src/main/resources/scala-native/gc" \
     "-I$ROOT/nativelib/src/main/resources/scala-native/gc/helix" \

@@ -236,7 +236,7 @@ static const HelixTestEntry kHelixTests[] = {
      "test_live_bytes_cache_lsd_grouping_and_parallel_special_prune",
      test_live_bytes_cache_lsd_grouping_and_parallel_special_prune},
 
-    // Statepoint & precise-stack suite (helix-directbc)
+// Statepoint & precise-stack suite (helix-directbc)
 #if UINTPTR_MAX == UINT64_MAX // stack map slots are 8 bytes
     {"statepoint", "test_derived_pointer_pairing_and_zero_pin_relocation",
      test_derived_pointer_pairing_and_zero_pin_relocation},
@@ -246,6 +246,8 @@ static const HelixTestEntry kHelixTests[] = {
     {"statepoint", "test_stackmap_large_record_decoded_early",
      test_stackmap_large_record_decoded_early},
     {"statepoint", "test_stackmap_used_in_place", test_stackmap_used_in_place},
+    {"statepoint", "test_stackmap_elf64_bounds_and_footprint_lifecycle",
+     test_stackmap_elf64_bounds_and_footprint_lifecycle},
 #if defined(SCALANATIVE_MULTITHREADING_ENABLED)
     {"statepoint", "test_stackmap_records_decoded_in_parallel",
      test_stackmap_records_decoded_in_parallel},

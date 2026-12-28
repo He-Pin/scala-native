@@ -66,7 +66,8 @@ MutatorThread *HelixRootScanCursor_Claim(HelixRootScanCursor *cursor);
 
 // Worker entry point for parallel thread-stack stealing during STW when
 // `onRoot == NULL`. Each worker claims threads atomically from `cursor` and
-// appends any precise stack slots into its caller-owned `preciseOut` (optional).
+// appends any precise stack slots into its caller-owned `preciseOut`
+// (optional).
 void HelixRoots_ScanThreadsStealing(HelixHeap *heap, uint32_t committed,
                                     bool pinRegions, HelixRootFilter filter,
                                     int32_t filterGroupId,
@@ -167,6 +168,11 @@ size_t HelixRoots_ScanStackPrecise(HelixHeap *heap, uintptr_t returnAddr,
 void HelixRoots_DisarmWatermarkForCurrentThread(void);
 #endif
 
+// Release global stackmap and stackframe indexes when the last HelixHeap shuts
+// down, and report surviving accounted bytes across fork() child resets.
+void HelixRoots_ShutdownStackMap(void);
+uint64_t HelixRoots_SurvivingStackMapBytes(void);
+
 // Disarm watermark traps and clear cached frame pointers across continuation
 // or virtual-thread stack switches.
 void scalanative_helix_on_stack_switch(void);
@@ -216,9 +222,11 @@ bool HelixRoots_RelocateStackFrameSliceWithStateSTW(
     struct StackFrameSlice *slice, uint8_t csetTag,
     struct HelixSfWalkResult *outResult, size_t *outForwarded);
 
-bool HelixRoots_RelocateStackFrameSliceSTW(
-    HelixHeap *heap, struct StackFrameSlice *slice, uint8_t csetTag,
-    struct HelixSfWalkResult *outResult, size_t *outForwarded);
+bool HelixRoots_RelocateStackFrameSliceSTW(HelixHeap *heap,
+                                           struct StackFrameSlice *slice,
+                                           uint8_t csetTag,
+                                           struct HelixSfWalkResult *outResult,
+                                           size_t *outForwarded);
 
 /* Read-only pre-CSet relocatability check for a parked StackFrameSlice.
  * Returns true ONLY if the slice is a valid, published, non-immutable,

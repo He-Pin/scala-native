@@ -418,13 +418,21 @@ static inline void HelixManagedEntry_KeepFrames(MutatorThread *self) {
 // starts would scan the thread conservatively. A compiler without the
 // attribute records in the entry.
 #if !defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+#define HELIX_HAS_MUSTTAIL 0
 #define HELIX_MANAGED_ENTRY_TAIL(self) ((void)0)
+#define HELIX_MANAGED_ENTRY_NO_REFS_TAIL(self) ((void)0)
 #define HELIX_TAIL_CALL
 #elif defined(__clang__) && __has_attribute(musttail)
+#define HELIX_HAS_MUSTTAIL 1
 #define HELIX_MANAGED_ENTRY_TAIL(self) ((void)0)
+#define HELIX_MANAGED_ENTRY_NO_REFS_TAIL(self) ((void)0)
 #define HELIX_TAIL_CALL __attribute__((musttail))
 #else
+#define HELIX_HAS_MUSTTAIL 0
 #define HELIX_MANAGED_ENTRY_TAIL(self) HELIX_MANAGED_ENTRY(self)
+#define HELIX_MANAGED_ENTRY_NO_REFS_TAIL(self)                                 \
+    HELIX_MANAGED_ENTRY(self);                                                 \
+    HELIX_MANAGED_ENTRY_SET_FLOOR(HELIX_MANAGED_ENTRY_OWNER())
 #define HELIX_TAIL_CALL
 #endif
 extern MutatorThread *helixMutatorThreads;

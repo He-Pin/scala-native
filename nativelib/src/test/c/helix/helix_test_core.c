@@ -1034,7 +1034,7 @@ NOINLINE void test_virtual_thread_support(void) {
 
     // Unmount virtual thread & drop owner -> next Old GC does NOT mark it!
     mockCurrentThread = NULL;
-    atomic_store(&vtOwnerRoot, 0);
+    atomic_store_explicit(&vtOwnerRoot, 0, memory_order_release);
     scalanative_GC_remove_roots(&vtOwnerRoot, &vtOwnerRoot + 1);
     scrubStackFrame();
     HelixCollector_CollectOld(&helixHeap, true);

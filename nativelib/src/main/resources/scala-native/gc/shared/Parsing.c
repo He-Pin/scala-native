@@ -159,4 +159,5 @@ size_t Choose_IF(size_t left, qualifier qualifier, size_t right) {
             return right;
         }
     }
+    return left;
 }
