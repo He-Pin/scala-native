@@ -11109,3 +11109,396 @@ void test_vt_old_prefix_skip_final_mark_fastpath_and_multirun_preempt(void) {
            "Final-Mark O(1) zero-RTTI VT fast path & Old-dominated "
            "multi-region preemption policy OK)\n");
 }
+
+// ============================================================================
+// Test 119: Formally Verified Green Tea Fast Path — oldRegionBitmap +
+//           liveBitmap Duplicate-Edge Short-Circuit, Pinned In-Place Promotion
+//           & Late-Pin Scrub Publication, Sparse Cross-Word Span Lookahead,
+//           and 64-bit / 0x0F visitObjectPreciseSlotsRange SIMD
+// ============================================================================
+
+static _Atomic(uintptr_t) test119Roots[8];
+
+typedef struct Test119VisitMaskCtx {
+    uintptr_t baseAddr;
+    uint64_t highMask;
+    uint64_t lowMask;
+    uint32_t count;
+} Test119VisitMaskCtx;
+
+static void test119RecordSlotVisitor(HelixHeap *heap, void *slot, bool isWide,
+                                     Object *owner, void *rawCtx) {
+    (void)owner;
+    Test119VisitMaskCtx *vctx = (Test119VisitMaskCtx *)rawCtx;
+    uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_acquire);
+    if (val == 0U || !HelixHeap_ContainsAddr(heap, val)) {
+        return;
+    }
+    size_t idx = ((uintptr_t)slot - vctx->baseAddr) / sizeof(HelixRef_t);
+    assert(idx < 128U);
+    if (idx < 64U) {
+        vctx->lowMask |= (1ULL << idx);
+    } else {
+        vctx->highMask |= (1ULL << (idx - 64U));
+    }
+    vctx->count++;
+}
+
+static NOINLINE void
+test119VerifyRangeSimdAndInlineBoundaries(Rtti *quintRtti) {
+    ArrayHeader *holder = (ArrayHeader *)atomic_load_explicit(
+        &test119Roots[0], memory_order_acquire);
+    assert(holder != NULL);
+    HelixRef_t *hSlots = (HelixRef_t *)(holder + 1);
+
+    // 1. 75-element Object[] testing 8-lane wide / 16-lane compressed SIMD
+    // +
+    //    unaligned sub-range [startIdx=3, endIdx=59) + UINTPTR_MAX full
+    //    range.
+    ArrayHeader *arr75 = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, 75, sizeof(HelixRef_t));
+    assert(arr75 != NULL);
+    HelixSlot_Store(&hSlots[4], false, (uintptr_t)arr75, memory_order_release);
+    HelixRef_t *elems = (HelixRef_t *)(arr75 + 1);
+    uint64_t expFullLow = 0ULL;
+    uint64_t expFullHigh = 0ULL;
+    uint64_t expSubLow = 0ULL;
+    uint64_t expSubHigh = 0ULL;
+    for (uint32_t i = 0U; i < 75U; i++) {
+        bool liveSlot = ((i % 5U) != 1U) && ((i % 11U) != 0U);
+        if (liveSlot) {
+            TestNode *n = allocNode(119500ULL + i);
+            assert(n != NULL);
+            HelixSlot_Store(&elems[i], false, (uintptr_t)n,
+                            memory_order_release);
+            if (i < 64U) {
+                expFullLow |= (1ULL << i);
+                if (i >= 3U && i < 59U) {
+                    expSubLow |= (1ULL << i);
+                }
+            } else {
+                expFullHigh |= (1ULL << (i - 64U));
+            }
+        } else {
+            HelixSlot_Store(&elems[i], false, 0U, memory_order_release);
+        }
+    }
+
+    Test119VisitMaskCtx fullCtx = {(uintptr_t)elems, 0ULL, 0ULL, 0U};
+    visitObjectPreciseSlotsRange(&helixHeap, (Object *)arr75, 0U, UINTPTR_MAX,
+                                 true, HELIX_VISIT_STRONG,
+                                 test119RecordSlotVisitor, &fullCtx);
+    assert(fullCtx.lowMask == expFullLow);
+    assert(fullCtx.highMask == expFullHigh);
+
+    Test119VisitMaskCtx subCtx = {(uintptr_t)elems, 0ULL, 0ULL, 0U};
+    uintptr_t subLo = (uintptr_t)elems + 3U * sizeof(HelixRef_t);
+    uintptr_t subHi = (uintptr_t)elems + 59U * sizeof(HelixRef_t);
+    visitObjectPreciseSlotsRange(&helixHeap, (Object *)arr75, subLo, subHi,
+                                 true, HELIX_VISIT_YOUNG_CARD,
+                                 test119RecordSlotVisitor, &subCtx);
+    assert(subCtx.lowMask == expSubLow);
+    assert(subCtx.highMask == expSubHigh);
+
+    // 2. 5-slot inline-RTTI (`mask = 0x1F`) across full `[0, UINTPTR_MAX)`,
+    //    `[base, base + 4*ref)` (0x0F SIMD fast path with slot 4 excluded
+    //    by rangeEnd), and `[base + ref, base + 5*ref)` (scalar fallback
+    //    with slot 0 excluded by rangeStart).
+    size_t quintSz =
+        Helix_AlignUp(sizeof(Test117QuintObj), HELIX_ALLOC_ALIGNMENT);
+    Test117QuintObj *quint =
+        (Test117QuintObj *)HelixHeap_AllocSmall(&helixHeap, quintRtti, quintSz);
+    assert(quint != NULL);
+    HelixSlot_Store(&hSlots[5], false, (uintptr_t)quint, memory_order_release);
+    quint->tag = 0x119001FULL;
+    for (uint32_t k = 0U; k < 5U; k++) {
+        if (k == 2U) {
+            HelixSlot_Store(&quint->slots[k], false, 0U, memory_order_release);
+        } else {
+            TestNode *n = allocNode(119700ULL + k);
+            assert(n != NULL);
+            HelixSlot_Store(&quint->slots[k], false, (uintptr_t)n,
+                            memory_order_release);
+        }
+    }
+    uintptr_t qBase = (uintptr_t)quint + sizeof(ObjectHeader);
+    Test119VisitMaskCtx qFull = {qBase, 0ULL, 0ULL, 0U};
+    visitObjectPreciseSlotsRange(&helixHeap, (Object *)quint, 0U, UINTPTR_MAX,
+                                 true, HELIX_VISIT_ALL_REFS_FOR_UPDATE,
+                                 test119RecordSlotVisitor, &qFull);
+    // Slots {0, 1, 3, 4} non-null -> 0b11011 = 0x1BU
+    assert(qFull.lowMask == 0x1BULL && qFull.count == 4U);
+
+    Test119VisitMaskCtx qLow4 = {qBase, 0ULL, 0ULL, 0U};
+    visitObjectPreciseSlotsRange(
+        &helixHeap, (Object *)quint, qBase, qBase + 4U * sizeof(HelixRef_t),
+        true, HELIX_VISIT_YOUNG_CARD, test119RecordSlotVisitor, &qLow4);
+    // Slot 4 excluded by rangeEnd -> {0, 1, 3} = 0b01011 = 0x0BU
+    assert(qLow4.lowMask == 0x0BULL && qLow4.count == 3U);
+
+    Test119VisitMaskCtx qTail4 = {qBase, 0ULL, 0ULL, 0U};
+    visitObjectPreciseSlotsRange(
+        &helixHeap, (Object *)quint, qBase + sizeof(HelixRef_t),
+        qBase + 5U * sizeof(HelixRef_t), true, HELIX_VISIT_YOUNG_CARD,
+        test119RecordSlotVisitor, &qTail4);
+    // Slot 0 excluded by rangeStart -> {1, 3, 4} = 0b11010 = 0x1AU
+    assert(qTail4.lowMask == 0x1AULL && qTail4.count == 3U);
+}
+
+static const uintptr_t kTest119ObfMask = (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
+
+static NOINLINE uint32_t test119SeedGraphAndPinOne(uintptr_t *outPinnedObf) {
+    // 1. Pinned Young object in its own isolated region that will tenure
+    //    in-place to HELIX_REGION_OLD, verifying `oldRegionBitmap`
+    //    transitions `0 -> 1` before `r->state` and `1 -> 0` upon region
+    //    reclamation.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *pinnedNode = allocNode(1190001ULL);
+    assert(pinnedNode != NULL);
+    scalanative_GC_helix_pin(pinnedNode);
+    uint32_t pinR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)pinnedNode);
+    assert(((atomic_load_explicit(&helixHeap.oldRegionBitmap[pinR >> 6],
+                                  memory_order_acquire) >>
+             (pinR & 63U)) &
+            1ULL) == 0ULL);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+
+    ArrayHeader *holder = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, 8, sizeof(HelixRef_t));
+    assert(holder != NULL);
+    atomic_store_explicit(&test119Roots[0], (uintptr_t)holder,
+                          memory_order_release);
+    HelixRef_t *hSlots = (HelixRef_t *)(holder + 1);
+    HelixSlot_Store(&hSlots[0], false, (uintptr_t)pinnedNode,
+                    memory_order_release);
+    // Isolate `holder` (conservatively scanned via `test119Roots[0]`) from
+    // the movable DAG + sparse-span regions so Young GC genuinely evacuates
+    // them.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+
+    // 2. High-fan-in duplicate-edge hub DAG (16 shared target nodes
+    // referenced
+    //    across 24 hub arrays = 384 duplicate edges) exercising P1-A
+    //    `oldRegionBitmap` + `liveBitmap` pre-TAMS short-circuit + CRDT
+    //    cache.
+    ArrayHeader *targets = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, 16, sizeof(HelixRef_t));
+    assert(targets != NULL);
+    HelixRef_t *tSlots = (HelixRef_t *)(targets + 1);
+    for (uint32_t t = 0U; t < 16U; t++) {
+        TestNode *tn = allocNode(119100ULL + t);
+        assert(tn != NULL);
+        HelixSlot_Store(&tSlots[t], false, (uintptr_t)tn, memory_order_release);
+    }
+    ArrayHeader *hubs = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, 24, sizeof(HelixRef_t));
+    assert(hubs != NULL);
+    HelixRef_t *hubSlots = (HelixRef_t *)(hubs + 1);
+    for (uint32_t h = 0U; h < 24U; h++) {
+        ArrayHeader *fan = (ArrayHeader *)scalanative_GC_alloc_array(
+            objArrayRtti, 16, sizeof(HelixRef_t));
+        assert(fan != NULL);
+        HelixRef_t *fSlots = (HelixRef_t *)(fan + 1);
+        for (uint32_t t = 0U; t < 16U; t++) {
+            uintptr_t tv = HelixSlot_Load(&tSlots[(h + t) & 15U], false,
+                                          memory_order_acquire);
+            HelixSlot_Store(&fSlots[t], false, tv, memory_order_release);
+        }
+        HelixSlot_Store(&hubSlots[h], false, (uintptr_t)fan,
+                        memory_order_release);
+    }
+    HelixSlot_Store(&hSlots[1], false, (uintptr_t)targets,
+                    memory_order_release);
+    HelixSlot_Store(&hSlots[2], false, (uintptr_t)hubs, memory_order_release);
+
+    // 3. Sparse cross-word Green-Tea span chain: 12 live nodes separated by
+    //    ~544B unreferenced byte[] spacers so live objects land in distinct
+    //    512B bitmap words (< 32 live objects per 8 KiB span -> P1-C flat
+    //    2-ahead L1 lookahead).
+    ArrayHeader *sparseChain = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, 12, sizeof(HelixRef_t));
+    assert(sparseChain != NULL);
+    HelixRef_t *scSlots = (HelixRef_t *)(sparseChain + 1);
+    for (uint32_t s = 0U; s < 12U; s++) {
+        TestNode *sn = allocNode(119200ULL + s);
+        assert(sn != NULL);
+        HelixSlot_Store(&scSlots[s], false, (uintptr_t)sn,
+                        memory_order_release);
+        ArrayHeader *pad = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, 520, sizeof(int8_t));
+        assert(pad != NULL);
+    }
+    HelixSlot_Store(&hSlots[3], false, (uintptr_t)sparseChain,
+                    memory_order_release);
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)hSlots,
+                                8U * sizeof(HelixRef_t));
+    *outPinnedObf = (uintptr_t)pinnedNode ^ kTest119ObfMask;
+    return pinR;
+}
+
+static NOINLINE void test119AttachFreshYoungEdge(void) {
+    ArrayHeader *holder = (ArrayHeader *)atomic_load_explicit(
+        &test119Roots[0], memory_order_acquire);
+    assert(holder != NULL);
+    HelixRef_t *hSlots = (HelixRef_t *)(holder + 1);
+    TestNode *freshY = allocNode(119999ULL);
+    assert(freshY != NULL);
+    HelixSlot_Store(&hSlots[6], false, (uintptr_t)freshY, memory_order_release);
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&hSlots[6],
+                                sizeof(HelixRef_t));
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static NOINLINE void test119VerifyGraph(uintptr_t expectedPinnedObf,
+                                        bool checkPinnedOldBitmap,
+                                        bool checkFreshYoung) {
+    ArrayHeader *holder = (ArrayHeader *)atomic_load_explicit(
+        &test119Roots[0], memory_order_acquire);
+    assert(holder != NULL);
+    HelixRef_t *hSlots = (HelixRef_t *)(holder + 1);
+
+    TestNode *pinnedNode =
+        (TestNode *)HelixSlot_Load(&hSlots[0], false, memory_order_acquire);
+    verifyNode(pinnedNode, 1190001ULL);
+    assert(((uintptr_t)pinnedNode ^ kTest119ObfMask) == expectedPinnedObf);
+
+    if (checkPinnedOldBitmap) {
+        uint32_t pinR =
+            HelixHeap_RegionIndex(&helixHeap, (uintptr_t)pinnedNode);
+        HelixRegionState pinSt = (HelixRegionState)atomic_load_explicit(
+            &helixHeap.regions[pinR].state, memory_order_acquire);
+        assert(pinSt == HELIX_REGION_OLD);
+        assert(((atomic_load_explicit(&helixHeap.oldRegionBitmap[pinR >> 6],
+                                      memory_order_acquire) >>
+                 (pinR & 63U)) &
+                1ULL) == 1ULL);
+        assert(((atomic_load_explicit(&helixHeap.youngRegionBitmap[pinR >> 6],
+                                      memory_order_acquire) >>
+                 (pinR & 63U)) &
+                1ULL) == 0ULL);
+    }
+
+    ArrayHeader *hubs =
+        (ArrayHeader *)HelixSlot_Load(&hSlots[2], false, memory_order_acquire);
+    assert(hubs != NULL && hubs->length == 24);
+    HelixRef_t *hubSlots = (HelixRef_t *)(hubs + 1);
+    for (uint32_t h = 0U; h < 24U; h++) {
+        ArrayHeader *fan = (ArrayHeader *)HelixSlot_Load(&hubSlots[h], false,
+                                                         memory_order_acquire);
+        assert(fan != NULL && fan->length == 16);
+        HelixRef_t *fSlots = (HelixRef_t *)(fan + 1);
+        for (uint32_t t = 0U; t < 16U; t++) {
+            TestNode *tn = (TestNode *)HelixSlot_Load(&fSlots[t], false,
+                                                      memory_order_acquire);
+            verifyNode(tn, 119100ULL + ((h + t) & 15U));
+        }
+    }
+
+    ArrayHeader *sparseChain =
+        (ArrayHeader *)HelixSlot_Load(&hSlots[3], false, memory_order_acquire);
+    assert(sparseChain != NULL && sparseChain->length == 12);
+    HelixRef_t *scSlots = (HelixRef_t *)(sparseChain + 1);
+    for (uint32_t s = 0U; s < 12U; s++) {
+        TestNode *sn = (TestNode *)HelixSlot_Load(&scSlots[s], false,
+                                                  memory_order_acquire);
+        verifyNode(sn, 119200ULL + s);
+    }
+
+    if (checkFreshYoung) {
+        TestNode *freshY =
+            (TestNode *)HelixSlot_Load(&hSlots[6], false, memory_order_acquire);
+        verifyNode(freshY, 119999ULL);
+    }
+}
+
+NOINLINE void
+test_old_region_bitmap_fastpath_sparse_lookahead_and_range_simd(void) {
+    printf("[Test 119] Cache-isolated oldRegionBitmap liveBitmap fast path, "
+           "cross-word sparse lookahead & 64-bit range SIMD...\n");
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    quiesceBgGcBegin();
+    quiesceBgGcEnd();
+
+#ifdef USES_COMPACT_CLASS_REF
+    extern char __scalanative_class_base[];
+    Rtti *quintRtti = (Rtti *)(__scalanative_class_base + 9728);
+#else
+    static Rtti sQuint119Rtti;
+    Rtti *quintRtti = &sQuint119Rtti;
+#endif
+    memset(quintRtti, 0, sizeof(Rtti));
+    quintRtti->size = (int32_t)sizeof(Test117QuintObj);
+    quintRtti->refFieldOffsets = NULL;
+    quintRtti->rt.flags = (int32_t)(0x1195U << RTTI_CLASS_KEY_SHIFT) |
+                          RTTI_FLAG_HAS_INLINE_REF_MAP |
+                          (int32_t)(0x1FU << RTTI_INLINE_REF_SLOT_SHIFT);
+
+    for (int i = 0; i < 8; i++) {
+        atomic_store_explicit(&test119Roots[i], 0U, memory_order_release);
+    }
+    scalanative_GC_add_roots(&test119Roots[0], &test119Roots[8]);
+
+    uintptr_t pinnedObf = 0U;
+    uint32_t pinR = test119SeedGraphAndPinOne(&pinnedObf);
+    test119VerifyRangeSimdAndInlineBoundaries(quintRtti);
+
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    scrubStackFrame();
+
+    bool prevVerify =
+        atomic_load_explicit(&helixHeap.verifyEnabled, memory_order_acquire);
+    bool prevCheckmark =
+        atomic_load_explicit(&helixHeap.checkmarkEnabled, memory_order_acquire);
+    HelixVerify_SetEnabled(&helixHeap, true);
+    atomic_store_explicit(&helixHeap.checkmarkEnabled, true,
+                          memory_order_release);
+
+    // Promote unpinned hubs/sparseChain via Young evac and tenure
+    // pinnedNode in-place to HELIX_REGION_OLD (testing HelixYoungGC.c
+    // bitmap-before-state publication and HelixVerify oldRegionBitmap
+    // parity across every cycle).
+    for (int cyc = 0; cyc < HELIX_PROMOTION_AGE + 6; cyc++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+
+    // Seed fresh Young cross-gen edge from an Old hub into Young before Old
+    // GC so Old Phase 1 Mark simultaneously exercises `oldRegionBitmap`
+    // duplicate short-circuiting, non-Old Young fallback, and sparse
+    // cross-word spans.
+    test119AttachFreshYoungEdge();
+    scrubStackFrame();
+
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    test119VerifyGraph(pinnedObf, true, true);
+    scrubStackFrame();
+
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    test119VerifyGraph(pinnedObf, true, true);
+    scrubStackFrame();
+
+    for (int i = 0; i < 8; i++) {
+        atomic_store_explicit(&test119Roots[i], 0U, memory_order_release);
+    }
+    scalanative_GC_remove_roots(&test119Roots[0], &test119Roots[8]);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    assert((HelixRegionState)atomic_load_explicit(
+               &helixHeap.regions[pinR].state, memory_order_acquire) ==
+           HELIX_REGION_FREE);
+    assert(((atomic_load_explicit(&helixHeap.oldRegionBitmap[pinR >> 6],
+                                  memory_order_acquire) >>
+             (pinR & 63U)) &
+            1ULL) == 0ULL);
+
+    atomic_store_explicit(&helixHeap.checkmarkEnabled, prevCheckmark,
+                          memory_order_release);
+    HelixVerify_SetEnabled(&helixHeap, prevVerify);
+
+    printf("  [Test 119] PASS (oldRegionBitmap 1:1 parity, duplicate-edge "
+           "liveBitmap short-circuit, sparse cross-word 2-ahead lookahead & "
+           "64-bit/inline-RTTI range SIMD OK)\n");
+}

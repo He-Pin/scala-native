@@ -142,6 +142,30 @@ static INLINE bool helixRegionUsesGreenTeaSpan(const HelixHeap *heap,
            HELIX_PHASE_FULL_STW;
 }
 
+// 1-bit-per-region cache-isolated Green Tea membership check (512 regions per
+// 64B line, isolated from per-region `liveBytes` & `top` updates):
+// - Fast path: `oldRegionBitmap` hit returns immediately with ZERO
+// `heap->phase`
+//   load.
+// - Full STW fallback: only when `oldRegionBitmap` is 0 does it check whether
+//   `HELIX_PHASE_FULL_STW` is active and the region is in `youngRegionBitmap`.
+static INLINE bool helixRegionInGreenTeaBitmap(const HelixHeap *heap,
+                                               uint32_t rIdx) {
+    uint32_t w = rIdx >> 6;
+    uint64_t bit = 1ULL << (rIdx & 63U);
+    if (LIKELY((atomic_load_explicit(&heap->oldRegionBitmap[w],
+                                     memory_order_relaxed) &
+                bit) != 0ULL)) {
+        return true;
+    }
+    return UNLIKELY(atomic_load_explicit(&heap->phase, memory_order_relaxed) ==
+                    HELIX_PHASE_FULL_STW) &&
+           heap->youngRegionBitmap != NULL &&
+           (atomic_load_explicit(&heap->youngRegionBitmap[w],
+                                 memory_order_relaxed) &
+            bit) != 0ULL;
+}
+
 static INLINE Object *markObjectLiveResolve(HelixHeap *heap, Object *obj,
                                             HelixLocalStack *stack,
                                             HelixLocalStack *youngStack,
@@ -155,11 +179,20 @@ static INLINE Object *markObjectLiveResolve(HelixHeap *heap, Object *obj,
     if ((rawAddr & (HELIX_ALLOC_ALIGNMENT - 1)) != 0)
         return NULL;
     uint32_t rawRIdx = HelixHeap_RegionIndex(heap, rawAddr);
+    if (UNLIKELY(rawRIdx >= HelixHeap_CommittedRegions(heap)))
+        return obj;
+    size_t rawGranule = HelixHeap_GranuleIndex(heap, rawAddr);
+    const bool rawAlreadyMarked =
+        LIKELY(heap->liveBitmap.words != NULL) &&
+        HelixBitmap_TestRelaxed(&heap->liveBitmap, rawGranule);
+    if (rawAlreadyMarked && LIKELY(heap->oldRegionBitmap != NULL) &&
+        helixRegionInGreenTeaBitmap(heap, rawRIdx)) {
+        return obj;
+    }
     // SATB Allocate-Black: objects at or above TAMS are implicitly live and
     // may belong to active mutator TLABs; return before reading header or
     // allocBitmap.
-    if (rawRIdx >= HelixHeap_CommittedRegions(heap) ||
-        rawAddr >= atomic_load_explicit(&heap->regions[rawRIdx].tams,
+    if (rawAddr >= atomic_load_explicit(&heap->regions[rawRIdx].tams,
                                         memory_order_acquire))
         return obj;
 
@@ -173,15 +206,15 @@ static INLINE Object *markObjectLiveResolve(HelixHeap *heap, Object *obj,
     // - Pointer-bearing OLD: record hit in liveBitmap (`seq_cst`) and enqueue
     //   the 8 KiB span via pure address arithmetic.
     HelixRegionState rawSt = (HelixRegionState)atomic_load_explicit(
-        &heap->regions[rawRIdx].state, memory_order_relaxed);
+        &heap->regions[rawRIdx].state, memory_order_acquire);
     if (LIKELY(helixRegionUsesGreenTeaSpan(heap, rawSt))) {
         if (UNLIKELY(atomic_load_explicit(&heap->regions[rawRIdx].bitmapState,
                                           memory_order_acquire) !=
                      HELIX_BM_FULL)) {
             HelixHeap_EnsureRegionBitmapMaterialized(heap, rawRIdx);
         }
-        size_t granule = HelixHeap_GranuleIndex(heap, rawAddr);
-        if (HelixBitmap_TestRelaxed(&heap->liveBitmap, granule)) {
+        size_t granule = rawGranule;
+        if (rawAlreadyMarked) {
             return obj;
         }
         if (!verifiedObjectStart &&
@@ -201,8 +234,6 @@ static INLINE Object *markObjectLiveResolve(HelixHeap *heap, Object *obj,
         }
         return obj;
     }
-
-    size_t rawGranule = HelixHeap_GranuleIndex(heap, rawAddr);
     if (!verifiedObjectStart &&
         !HelixHeap_IsValidRetiredObjectStart(heap, rawRIdx, obj))
         return NULL;
@@ -369,8 +400,31 @@ oldMarkProcessRef(HelixHeap *heap, void *slot, uintptr_t val,
     uint32_t targetRIdx = HelixHeap_RegionIndex(heap, val);
     if (UNLIKELY(targetRIdx >= HelixHeap_CommittedRegions(heap)))
         return;
+
+    size_t granule = HelixHeap_GranuleIndex(heap, val);
+    // Test L1d-prefetched `liveBitmap` FIRST, then confirm `oldRegionBitmap`
+    // (formally proven equivalent in `HelixGreenTeaFastPath.{lean,tla}`):
+    // - Unique / first-time edges (`alreadyMarked == false`) touch neither
+    //   `oldRegionBitmap` nor a second `liveBitmap` load below, avoiding any
+    //   static branch-bias penalty on 0%-duplicate tree workloads (`T1`).
+    // - Duplicate Old edges (`alreadyMarked == true`) verify `oldRegionBitmap`
+    //   from L1d and bypass the 64B `HelixRegion` descriptor (`state`, `tams`,
+    //   `bitmapState`, `regionFlags`) and `allocBitmap` completely.
+    const bool alreadyMarked =
+        LIKELY(heap->liveBitmap.words != NULL) &&
+        HelixBitmap_TestRelaxed(&heap->liveBitmap, granule);
+    if (alreadyMarked &&
+        LIKELY(heap->oldRegionBitmap != NULL &&
+               helixRegionInGreenTeaBitmap(heap, targetRIdx))) {
+        if (recordCRDT && srcRegion != targetRIdx && srcRegion != UINT32_MAX) {
+            size_t srcCard = HelixHeap_CardIndex(heap, (uintptr_t)slot);
+            helixCrdtRecordCached(heap, crdtCache, srcCard, targetRIdx);
+        }
+        return;
+    }
+
     HelixRegionState targetSt = (HelixRegionState)atomic_load_explicit(
-        &heap->regions[targetRIdx].state, memory_order_relaxed);
+        &heap->regions[targetRIdx].state, memory_order_acquire);
 
     if (LIKELY(helixRegionUsesGreenTeaSpan(heap, targetSt))) {
         // Fast Old-to-Old/Young-to-Old path: Old objects never move during
@@ -383,8 +437,7 @@ oldMarkProcessRef(HelixHeap *heap, void *slot, uintptr_t val,
                              memory_order_acquire) != HELIX_BM_FULL)) {
                 HelixHeap_EnsureRegionBitmapMaterialized(heap, targetRIdx);
             }
-            size_t granule = HelixHeap_GranuleIndex(heap, val);
-            if (!HelixBitmap_TestRelaxed(&heap->liveBitmap, granule) &&
+            if (!alreadyMarked &&
                 LIKELY(HelixBitmap_TestRelaxed(&heap->allocBitmap, granule))) {
                 if (HelixRegion_HasFlagRelaxed(&heap->regions[targetRIdx],
                                                HELIX_REGION_FLAG_LEAF)) {
@@ -1239,32 +1292,37 @@ static void sweepOldSpan(HelixHeap *heap, uint32_t spanId,
                 }
             }
         } else {
-            for (size_t w = 0; w < HELIX_SPAN_WORDS; w++) {
+            uintptr_t sparseAddrs[HELIX_SPAN_DENSE_THRESHOLD];
+            size_t n = 0U;
+            for (size_t w = 0U; w < HELIX_SPAN_WORDS; w++) {
                 uint64_t word = diff[w];
+                size_t wordBaseGranule = w << 6;
                 while (word != 0ULL) {
                     unsigned bit = (unsigned)__builtin_ctzll(word);
                     word &= word - 1ULL;
-                    if (word != 0ULL) {
-                        unsigned nextBit = (unsigned)__builtin_ctzll(word);
-                        uintptr_t nextAddr =
-                            spanBase + (((w << 6) | (size_t)nextBit)
-                                        << HELIX_BITMAP_GRANULARITY_SHIFT);
-                        __builtin_prefetch((const void *)nextAddr, 0, 1);
-                    }
-                    uintptr_t objAddr =
-                        spanBase + (((w << 6) | (size_t)bit)
+                    assert(n < HELIX_SPAN_DENSE_THRESHOLD);
+                    sparseAddrs[n++] =
+                        spanBase + ((wordBaseGranule | (size_t)bit)
                                     << HELIX_BITMAP_GRANULARITY_SHIFT);
-                    size_t scannedSz = 0U;
-                    size_t objSz = scanOldMarkObject(
-                        heap, objAddr, rIdx, stack, youngStack, weakStack,
-                        localSpans, crdtCache, &rootCtx, &edgeBuf, recordCRDT,
-                        allowObjectTracer, pinConservative, isConcurrent,
-                        isParallel, sliceLargeArrays, &scannedSz);
-                    localLiveBytes += objSz;
-                    if (objSz > 0U) {
-                        *outObjsScanned += 1ULL;
-                        *outBytesScanned += (uint64_t)scannedSz;
-                    }
+                }
+            }
+            if (n > 1U) {
+                HelixSwar_PrefetchReadL1((const void *)sparseAddrs[1U]);
+            }
+            for (size_t k = 0U; k < n; k++) {
+                if (k + 2U < n) {
+                    HelixSwar_PrefetchReadL1((const void *)sparseAddrs[k + 2U]);
+                }
+                size_t scannedSz = 0U;
+                size_t objSz = scanOldMarkObject(
+                    heap, sparseAddrs[k], rIdx, stack, youngStack, weakStack,
+                    localSpans, crdtCache, &rootCtx, &edgeBuf, recordCRDT,
+                    allowObjectTracer, pinConservative, isConcurrent,
+                    isParallel, sliceLargeArrays, &scannedSz);
+                localLiveBytes += objSz;
+                if (objSz > 0U) {
+                    *outObjsScanned += 1ULL;
+                    *outBytesScanned += (uint64_t)scannedSz;
                 }
             }
         }

@@ -1328,9 +1328,9 @@ void helix_scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
                         uint64_t liveWord = atomic_load_explicit(
                             &heap->liveBitmap.words[w], memory_order_relaxed);
                         if ((liveWord & clearMask) != 0ULL) {
-                            atomic_store_explicit(&heap->liveBitmap.words[w],
-                                                  liveWord & ~clearMask,
-                                                  memory_order_relaxed);
+                            atomic_fetch_and_explicit(
+                                &heap->liveBitmap.words[w], ~clearMask,
+                                memory_order_release);
                         }
                     }
                 }

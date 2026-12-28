@@ -230,6 +230,15 @@ static inline void helixUpdateRegionBitmaps(HelixHeap *heap, uint32_t id,
         atomic_fetch_and_explicit(&heap->youngRegionBitmap[w], ~bit,
                                   memory_order_acq_rel);
     }
+    if (LIKELY(heap->oldRegionBitmap != NULL)) {
+        if (st == HELIX_REGION_OLD) {
+            atomic_fetch_or_explicit(&heap->oldRegionBitmap[w], bit,
+                                     memory_order_acq_rel);
+        } else {
+            atomic_fetch_and_explicit(&heap->oldRegionBitmap[w], ~bit,
+                                      memory_order_acq_rel);
+        }
+    }
     if (LIKELY(heap->rawPtrRegionBitmap != NULL)) {
         bool isRawPtr = !HelixRegion_IsInactiveState(st) &&
                         (regionFlags & HELIX_REGION_FLAG_RAW_PTR) != 0U;

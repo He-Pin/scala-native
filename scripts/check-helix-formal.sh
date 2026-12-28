@@ -162,6 +162,9 @@ BARRIER_LEAN_SPEC="$FORMAL_DIR/HelixBarrierSoundness.lean"
 SRQ_LEAN_SPEC="$FORMAL_DIR/HelixSuperRegionQuads.lean"
 SRQ_TLA_SPEC="$FORMAL_DIR/HelixSuperRegionQuads.tla"
 SRQ_TLA_CFG="$FORMAL_DIR/HelixSuperRegionQuads.cfg"
+GTFAST_LEAN_SPEC="$FORMAL_DIR/HelixGreenTeaFastPath.lean"
+GTFAST_TLA_SPEC="$FORMAL_DIR/HelixGreenTeaFastPath.tla"
+GTFAST_TLA_CFG="$FORMAL_DIR/HelixGreenTeaFastPath.cfg"
 WS_PY_GATE="$ROOT/scripts/check-helix-workspan.py"
 PACING_PY_GATE="$ROOT/scripts/check-helix-pacing.py"
 ROOFLINE_PY_GATE="$ROOT/scripts/check-helix-roofline.py"
@@ -641,6 +644,29 @@ run_lean_2e_srq() {
     "HelixSuperRegionQuads.delta_bundle_skip_zero_missed_cards"
 }
 
+run_lean_2f_gtfast() {
+  verify_lean_spec \
+    "=== [2f/5] Lean 4 Unbounded Green-Tea Fast-Path Soundness & Quantitative Headroom Proof (HelixGreenTeaFastPath.lean) ===" \
+    "0" \
+    "$GTFAST_LEAN_SPEC" \
+    "Lean 4 Green-Tea Fast-Path proof PASSED (zero sorry, constructive Core/Std axioms only)." \
+    "HelixGreenTeaFastPath.greenTea_bitmap_iff_usesGreenTeaSpan" \
+    "HelixGreenTeaFastPath.old_leaf_iff_old_and_not_scannable" \
+    "HelixGreenTeaFastPath.reachable_inv" \
+    "HelixGreenTeaFastPath.reachable_fastPath_eq_baseline" \
+    "HelixGreenTeaFastPath.broken_unfiltered_live_shortcircuit_counterexample" \
+    "HelixGreenTeaFastPath.broken_reclaim_without_live_clear_counterexample" \
+    "HelixGreenTeaFastPath.full_concurrent_fastpath_witness" \
+    "HelixGreenTeaFastPath.visitRange_simd8_eq_scalar" \
+    "HelixGreenTeaFastPath.inlineRtti_fast4_eq_scalar" \
+    "HelixGreenTeaFastPath.sparseSpan_flat_eq_nested" \
+    "HelixGreenTeaFastPath.strict_duplicate_edge_load_reduction" \
+    "HelixGreenTeaFastPath.strict_region_working_set_compression" \
+    "HelixGreenTeaFastPath.strict_simd8_visitor_call_reduction" \
+    "HelixGreenTeaFastPath.strict_sparse_cross_word_prefetch_headroom" \
+    "HelixGreenTeaFastPath.liveFirstFastGuard_eq_bitmapFirst"
+}
+
 if [[ "$MODE" == "lean-only" ]]; then
   if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
     run_lean_1_safety
@@ -649,8 +675,9 @@ if [[ "$MODE" == "lean-only" ]]; then
     run_lean_2c_delta
     run_lean_2d_barriers
     run_lean_2e_srq
+    run_lean_2f_gtfast
   else
-    LEAN_FUNCS=(run_lean_1_safety run_lean_2_workspan run_lean_2b_pin run_lean_2c_delta run_lean_2d_barriers run_lean_2e_srq)
+    LEAN_FUNCS=(run_lean_1_safety run_lean_2_workspan run_lean_2b_pin run_lean_2c_delta run_lean_2d_barriers run_lean_2e_srq run_lean_2f_gtfast)
     ACTIVE_SLOTS=()
     NEXT_LI=0
     FINISHED_LI=0
@@ -1185,6 +1212,28 @@ run_stage_5k_srq_sim() {
     "$SRQ_TLA_SPEC"
 }
 
+run_stage_5l_gtfast_check() {
+  echo "=== [5l/5] Apalache Symbolic Green-Tea Fast-Path Equivalence & Quantitative Dominance Check (length=$APALACHE_LENGTH) ==="
+  run_apalache_typecheck --out-dir="$FORMAL_RUN_DIR/gtfast-typecheck" "$GTFAST_TLA_SPEC"
+  run_apalache_model_check check 1 "$APALACHE_LENGTH" \
+    --out-dir="$FORMAL_RUN_DIR/gtfast-check" \
+    --config="$GTFAST_TLA_CFG" \
+    --smt-encoding=arrays \
+    --length="$APALACHE_LENGTH" \
+    "$GTFAST_TLA_SPEC"
+}
+
+run_stage_5m_gtfast_sim() {
+  echo "=== [5m/5] Apalache Randomized Green-Tea Fast-Path Simulation (length=20, max-run=30) ==="
+  run_apalache_model_check simulate 30 20 \
+    --out-dir="$FORMAL_RUN_DIR/gtfast-simulate" \
+    --config="$GTFAST_TLA_CFG" \
+    --smt-encoding=arrays \
+    --length=20 \
+    --max-run=30 \
+    "$GTFAST_TLA_SPEC"
+}
+
 # Sequential execution fallback (`--serial` / `FORMAL_SERIAL=1` / `FORMAL_JOBS=1`)
 if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
   run_lean_1_safety
@@ -1193,6 +1242,7 @@ if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
   run_lean_2c_delta
   run_lean_2d_barriers
   run_lean_2e_srq
+  run_lean_2f_gtfast
   run_stage_3_workspan
   run_stage_4_pacing
   run_stage_4b_roofline
@@ -1216,6 +1266,8 @@ if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
   run_stage_5i_seplw_sim
   run_stage_5j_srq_check
   run_stage_5k_srq_sim
+  run_stage_5l_gtfast_check
+  run_stage_5m_gtfast_sim
 else
   # Register DAG tasks in canonical display order [1/5 .. 5g/5], then execute
   # in priority order under a weighted CPU budget + bounded concurrent JVM cap.
@@ -1260,6 +1312,7 @@ else
   register_dag_task "2c_lean_delta"      33 1 0 run_lean_2c_delta
   register_dag_task "2d_lean_barriers"   33 1 0 run_lean_2d_barriers
   register_dag_task "2e_lean_srq"        33 1 0 run_lean_2e_srq
+  register_dag_task "2f_lean_gtfast"     33 1 0 run_lean_2f_gtfast
   register_dag_task "3_workspan_z3"      26 1 0 run_stage_3_workspan
   register_dag_task "4_pacing_des"       28 "$PACING_WEIGHT" 0 run_stage_4_pacing
   register_dag_task "4b_roofline"        27 1 0 run_stage_4b_roofline
@@ -1305,6 +1358,8 @@ else
   register_dag_task "5i_tla_seplw_sim"    46 1 1 run_stage_5i_seplw_sim
   register_dag_task "5j_tla_srq_chk"      24 1 1 run_stage_5j_srq_check
   register_dag_task "5k_tla_srq_sim"      47 1 1 run_stage_5k_srq_sim
+  register_dag_task "5l_tla_gtfast_chk"   24 1 1 run_stage_5l_gtfast_check
+  register_dag_task "5m_tla_gtfast_sim"   48 1 1 run_stage_5m_gtfast_sim
 
   if [[ "$DAG_COUNT" -le 0 ]]; then
     echo "ERROR: zero formal DAG tasks registered!" >&2

@@ -335,6 +335,27 @@ visitObjectPreciseSlotsRange(HelixHeap *heap, Object *obj, uintptr_t rangeStart,
                         }
                     }
                 }
+#elif !defined(HELIX_SIMD_TSAN)
+                const uintptr_t heapBase = heap->heapBase;
+                const size_t heapSpan = heap->heapMaxBytes;
+                for (; i + 8U <= lastIdx; i += 8U) {
+                    uintptr_t vals[8];
+                    for (size_t k = 0U; k < 8U; k++) {
+                        vals[k] = atomic_load_explicit(&elems[i + k],
+                                                       memory_order_relaxed);
+                    }
+                    uint32_t mask =
+                        HelixSimd_InHeapMask8(vals, heapBase, heapSpan);
+                    if (mask != 0U) {
+                        atomic_thread_fence(memory_order_acquire);
+                        while (mask != 0U) {
+                            unsigned lane = HelixSwar_Ctz32(mask);
+                            mask = HelixSwar_ClearLowestBit32(mask);
+                            visitor(heap, (void *)&elems[i + lane], false, obj,
+                                    ctx);
+                        }
+                    }
+                }
 #endif
                 for (; i < lastIdx; i++) {
                     visitor(heap, (void *)&elems[i], false, obj, ctx);
@@ -348,12 +369,79 @@ visitObjectPreciseSlotsRange(HelixHeap *heap, Object *obj, uintptr_t rangeStart,
     if (LIKELY(HelixRtti_HasInlineRefMap(flags))) {
         uint32_t mask = HelixRtti_InlineRefSlotMask(flags);
         uintptr_t base = (uintptr_t)obj + sizeof(ObjectHeader);
-        while (mask != 0U) {
-            unsigned k = HelixSwar_Ctz32(mask);
-            mask &= mask - 1U;
-            uintptr_t slotAddr = base + (size_t)k * sizeof(HelixRef_t);
-            if (slotAddr >= rangeStart && slotAddr < rangeEnd) {
-                visitor(heap, (void *)slotAddr, false, obj, ctx);
+#if !defined(HELIX_SIMD_TSAN)
+        if ((mask & 0x0FU) == 0x0FU && base >= rangeStart && base < rangeEnd &&
+            (rangeEnd - base) > 3U * sizeof(HelixRef_t)) {
+            assert((size_t)rtti->size >=
+                   sizeof(ObjectHeader) + 4U * sizeof(HelixRef_t));
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+            const _Atomic(uint32_t) *slots = (const _Atomic(uint32_t) *)base;
+            uint32_t encs[4];
+            encs[0] = atomic_load_explicit(&slots[0], memory_order_relaxed);
+            encs[1] = atomic_load_explicit(&slots[1], memory_order_relaxed);
+            encs[2] = atomic_load_explicit(&slots[2], memory_order_relaxed);
+            encs[3] = atomic_load_explicit(&slots[3], memory_order_relaxed);
+            uint32_t hit = HelixSimd_InHeapMask4Compressed(encs);
+            bool hit4 = false;
+            if ((mask & 0x10U) != 0U &&
+                (rangeEnd - base) > 4U * sizeof(HelixRef_t)) {
+                assert((size_t)rtti->size >=
+                       sizeof(ObjectHeader) + 5U * sizeof(HelixRef_t));
+                uint32_t enc4 =
+                    atomic_load_explicit(&slots[4], memory_order_relaxed);
+                hit4 = HelixCompressed_IsHeapEnc(enc4);
+            }
+            if ((hit != 0U) || hit4) {
+                atomic_thread_fence(memory_order_acquire);
+                while (hit != 0U) {
+                    unsigned k = HelixSwar_Ctz32(hit);
+                    hit = HelixSwar_ClearLowestBit32(hit);
+                    visitor(heap, (void *)&slots[k], false, obj, ctx);
+                }
+                if (hit4) {
+                    visitor(heap, (void *)&slots[4], false, obj, ctx);
+                }
+            }
+#else
+            const _Atomic(uintptr_t) *slots = (const _Atomic(uintptr_t) *)base;
+            uintptr_t vals[4];
+            vals[0] = atomic_load_explicit(&slots[0], memory_order_relaxed);
+            vals[1] = atomic_load_explicit(&slots[1], memory_order_relaxed);
+            vals[2] = atomic_load_explicit(&slots[2], memory_order_relaxed);
+            vals[3] = atomic_load_explicit(&slots[3], memory_order_relaxed);
+            uint32_t hit =
+                HelixSimd_InHeapMask4(vals, heap->heapBase, heap->heapMaxBytes);
+            bool hit4 = false;
+            if ((mask & 0x10U) != 0U &&
+                (rangeEnd - base) > 4U * sizeof(HelixRef_t)) {
+                assert((size_t)rtti->size >=
+                       sizeof(ObjectHeader) + 5U * sizeof(HelixRef_t));
+                uintptr_t val4 =
+                    atomic_load_explicit(&slots[4], memory_order_relaxed);
+                hit4 = HelixHeap_ContainsAddr(heap, val4);
+            }
+            if ((hit != 0U) || hit4) {
+                atomic_thread_fence(memory_order_acquire);
+                while (hit != 0U) {
+                    unsigned k = HelixSwar_Ctz32(hit);
+                    hit = HelixSwar_ClearLowestBit32(hit);
+                    visitor(heap, (void *)&slots[k], false, obj, ctx);
+                }
+                if (hit4) {
+                    visitor(heap, (void *)&slots[4], false, obj, ctx);
+                }
+            }
+#endif
+        } else
+#endif
+        {
+            while (mask != 0U) {
+                unsigned k = HelixSwar_Ctz32(mask);
+                mask &= mask - 1U;
+                uintptr_t slotAddr = base + (size_t)k * sizeof(HelixRef_t);
+                if (slotAddr >= rangeStart && slotAddr < rangeEnd) {
+                    visitor(heap, (void *)slotAddr, false, obj, ctx);
+                }
             }
         }
     } else {
