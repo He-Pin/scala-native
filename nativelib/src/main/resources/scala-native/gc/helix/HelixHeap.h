@@ -442,8 +442,14 @@ typedef struct HelixHeap {
     // - scannableRegionBitmap: 1 for YOUNG, SURVIVOR, non-leaf OLD, HUMONGOUS;
     //                          0 for FREE, RESERVED, RECLAIMING, OLD_LEAF.
     // - youngRegionBitmap:     1 for YOUNG and SURVIVOR; 0 otherwise.
+    // - oldRegionBitmap:       1 for OLD (both pointer-bearing and OLD_LEAF);
+    //                          0 otherwise. Isolates 512 regions per 64B line
+    //                          from per-region `liveBytes`/`top` updates so
+    //                          Old Mark short-circuits duplicate `liveBitmap`
+    //                          hits without touching 64B `HelixRegion` lines.
     _Atomic(uint64_t) *scannableRegionBitmap;
     _Atomic(uint64_t) *youngRegionBitmap;
+    _Atomic(uint64_t) *oldRegionBitmap;
     // 1 for active YOUNG/SURVIVOR/OLD regions carrying
     // HELIX_REGION_FLAG_RAW_PTR so STW Young root bitmaps build in O(active
     // Young + RAW_PTR words) across all committed <= maxRegions (up to 65,534

@@ -370,6 +370,9 @@ static const HelixTestEntry kHelixTests[] = {
     {"verify_policy",
      "test_vt_old_prefix_skip_final_mark_fastpath_and_multirun_preempt",
      test_vt_old_prefix_skip_final_mark_fastpath_and_multirun_preempt},
+    {"verify_policy",
+     "test_old_region_bitmap_fastpath_sparse_lookahead_and_range_simd",
+     test_old_region_bitmap_fastpath_sparse_lookahead_and_range_simd},
 };
 
 static bool g_bootNocacheEnabled = false;

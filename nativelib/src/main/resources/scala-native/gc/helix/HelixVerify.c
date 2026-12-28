@@ -1339,16 +1339,21 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             uint64_t yb = atomic_load_explicit(&heap->youngRegionBitmap[w],
                                                memory_order_relaxed) &
                           checkMask;
+            uint64_t ob = (heap->oldRegionBitmap != NULL)
+                              ? (atomic_load_explicit(&heap->oldRegionBitmap[w],
+                                                      memory_order_relaxed) &
+                                 checkMask)
+                              : 0ULL;
             uint64_t rb =
                 (heap->rawPtrRegionBitmap != NULL)
                     ? (atomic_load_explicit(&heap->rawPtrRegionBitmap[w],
                                             memory_order_relaxed) &
                        checkMask)
                     : 0ULL;
-            if (sb != 0ULL || yb != 0ULL || rb != 0ULL) {
+            if (sb != 0ULL || yb != 0ULL || ob != 0ULL || rb != 0ULL) {
                 regErr = "stale summary bitmap bit >= committedRegions";
                 regErrA = w;
-                regErrB = (uintptr_t)(sb | yb | rb);
+                regErrB = (uintptr_t)(sb | yb | ob | rb);
                 break;
             }
         }
@@ -1400,10 +1405,21 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
         bool inYoungBm = (atomic_load_explicit(&heap->youngRegionBitmap[w],
                                                memory_order_relaxed) &
                           bit) != 0ULL;
+        bool inOldBm = (heap->oldRegionBitmap != NULL) &&
+                       ((atomic_load_explicit(&heap->oldRegionBitmap[w],
+                                              memory_order_relaxed) &
+                         bit) != 0ULL);
         bool inRawPtrBm = (heap->rawPtrRegionBitmap != NULL) &&
                           ((atomic_load_explicit(&heap->rawPtrRegionBitmap[w],
                                                  memory_order_relaxed) &
                             bit) != 0ULL);
+        if (heap->oldRegionBitmap != NULL &&
+            inOldBm != (st == HELIX_REGION_OLD)) {
+            regErr = "oldRegionBitmap parity mismatch with HELIX_REGION_OLD";
+            regErrA = rId;
+            regErrB = (uintptr_t)st;
+            break;
+        }
         uint32_t flags =
             atomic_load_explicit(&r->regionFlags, memory_order_relaxed);
         bool expectRawPtrBm = !HelixRegion_IsInactiveState(st) &&
