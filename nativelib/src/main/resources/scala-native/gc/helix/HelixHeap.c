@@ -1842,6 +1842,8 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->lastYoungPostRegions, 0U);
     atomic_init(&heap->youngSurvivalPermille, 800ULL);
     atomic_init(&heap->youngSurvivalPeakPermille, 800ULL);
+    atomic_init(&heap->youngSurvRetentionPermille, 750ULL);
+    atomic_init(&heap->youngSurvRetentionPeakPermille, 800ULL);
     atomic_init(&heap->youngAllocRateBps, 0ULL);
     atomic_init(&heap->estimatedYoungGcNs, 1000000ULL);
     atomic_init(&heap->maxRecentYoungGcNs, 1000000ULL);

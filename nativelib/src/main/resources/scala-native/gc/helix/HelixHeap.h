@@ -656,6 +656,8 @@ typedef struct HelixHeap {
     // velocity (bytes/sec), and recent Young GC cycle duration (ns).
     atomic_uint_fast64_t youngSurvivalPermille;
     atomic_uint_fast64_t youngSurvivalPeakPermille;
+    atomic_uint_fast64_t youngSurvRetentionPermille;
+    atomic_uint_fast64_t youngSurvRetentionPeakPermille;
     atomic_uint_fast64_t youngAllocRateBps;
     atomic_uint_fast64_t estimatedYoungGcNs;
     atomic_uint_fast64_t maxRecentYoungGcNs;

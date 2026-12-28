@@ -458,5 +458,6 @@ void test_starved_nursery_old_escalation_and_oom_bounds(void);
 void test_lockdep_detects_cycles_recursion_and_boundary_leaks(void);
 void test_nocache_slow_path_direct_through_concurrent(void);
 void test_super_region_quad_swar_and_reclaim_contiguity(void);
+void test_weighted_young_budget_and_fast_stw_rescue_scrub(void);
 
 #endif // HELIX_TEST_COMMON_H

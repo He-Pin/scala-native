@@ -2084,9 +2084,13 @@ void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
             // override, keep STW sub-tasks on the already-running coordinator
             // (`normalGcThreads == 1`) so STW never blocks in `cond_wait` on a
             // cold helper preempted by Linux CFS on the 2nd vCPU.
+            bool heavyStwRescueOrScrub =
+                ((task == HELIX_TASK_STW_RESCUE_PINNED ||
+                  task == HELIX_TASK_STW_SCRUB_PINNED) &&
+                 workUnits >= 4U);
             bool lowCoreStw =
-                (heap->resolvedNprocs <= 2 && heap->normalGcThreads <= 1 &&
-                 heap->envGcThreads <= 1);
+                (!heavyStwRescueOrScrub && heap->resolvedNprocs <= 2 &&
+                 heap->normalGcThreads <= 1 && heap->envGcThreads <= 1);
             desired =
                 (!lowCoreStw && (useChasingThreads ||
                                  atomic_load_explicit(&heap->chasingMode,

@@ -7069,3 +7069,393 @@ void test_super_region_quad_swar_and_reclaim_contiguity(void) {
            "guard, zero-active-mutator STW elision & 0-Full-GC bimodal 4x "
            "Super-Region churn OK)\n");
 }
+
+// =============================================================================
+// Test 107: Generation-Weighted Young CSet Budget / To-Space Reserve,
+// Abort-Aware Survival Metrics, and Word-Batched STW Rescue & Scrub
+// =============================================================================
+static _Atomic(uintptr_t) test107Roots[4];
+
+void test_weighted_young_budget_and_fast_stw_rescue_scrub(void) {
+    printf("[Test 107] Generation-Weighted Young Budget, Abort-Aware Survival, "
+           "& Word-Batched STW Rescue/Scrub...\n");
+
+    // 1. Tight fixed-cap high-retention aged-Survivor burst profile (512R,
+    //    freeNow=89, reserveR=32, 57 aged Survivors + 35 Edens) vs low-
+    //    retention ephemeral age-1 Survivor streaming profile (126 Edens + 28
+    //    age-1 Survivors fitting in a single Young GC without partial CSet):
+    {
+        HelixYoungBudgetInput bin = {0};
+        bin.committed = 512U;
+        bin.freeNow = 89U;
+        bin.growableR = 0U;
+        bin.reserveR = 32U;
+        bin.youngSurvivalPermille = 350U;
+        bin.youngSurvivalPeakPermille = 450U;
+        bin.youngGcCount = 20ULL;
+        bin.normalWorkers = 1U;
+        bin.maxPromotionAge = 8U;
+
+        HelixYoungBudgetOutput bout = {0};
+        HelixPolicy_ComputeYoungCSetBudget(&bin, &bout);
+        HelixYoungWeightedBudget wb = {0};
+        HelixPolicy_ComputeYoungWeightedBudget(&bin, &bout, 850U, 950U, &wb);
+
+        assert(bout.toSpaceBudgetCap == 70U);
+        assert(wb.applyWeightedCap == 1U);
+        assert(wb.survivorAge1WeightPm == 1000U);
+        assert(wb.survivorAgedWeightPm == 1000U);
+        assert(wb.resSurvAge1WeightPm == 1000U);
+        assert(wb.resSurvAgedWeightPm == 1000U);
+        assert(wb.edenWeightPm >= 500U && wb.edenWeightPm <= 550U);
+        assert(wb.resEdenWeightPm >= 525U);
+        assert(wb.plabSlack == 9U);
+        assert(wb.usableToSpaceRegions == 61U);
+        assert(wb.usableToSpaceMilliR == 61000ULL);
+
+        const size_t regSz = (size_t)256U << 10;
+        uint32_t edenUnit =
+            HelixPolicy_RegionWeightedMilliR(regSz, regSz, wb.edenWeightPm);
+        uint32_t survUnit = HelixPolicy_RegionWeightedMilliR(
+            regSz, regSz, wb.survivorAgedWeightPm);
+        assert(edenUnit == wb.edenWeightPm);
+        assert(survUnit == 1000U);
+
+        uint64_t totalEdenDemand = 35ULL * (uint64_t)edenUnit;
+        uint64_t totalSurvDemand = 57ULL * (uint64_t)survUnit;
+        uint64_t edenB = 0ULL;
+        uint64_t survB = 0ULL;
+        HelixPolicy_SplitYoungWeightedBudget(wb.usableToSpaceMilliR,
+                                             totalEdenDemand, totalSurvDemand,
+                                             &edenB, &survB);
+        assert(edenB == totalEdenDemand);
+        assert(survB == wb.usableToSpaceMilliR - totalEdenDemand);
+        assert(edenB + survB == wb.usableToSpaceMilliR);
+        uint32_t admittedSurv = (uint32_t)(survB / survUnit);
+        assert(admittedSurv >= 41U && admittedSurv <= 43U);
+
+        uint64_t csetResMilliR =
+            35ULL * (uint64_t)HelixPolicy_RegionWeightedMilliR(
+                        regSz, regSz, wb.resEdenWeightPm) +
+            (uint64_t)admittedSurv * (uint64_t)HelixPolicy_RegionWeightedMilliR(
+                                         regSz, regSz, wb.resSurvAgedWeightPm);
+        HelixYoungToSpaceReserveInput rin = {0};
+        rin.committed = bin.committed;
+        rin.freeNow = bin.freeNow;
+        rin.growableR = bin.growableR;
+        rin.reserveR = bin.reserveR;
+        rin.csetCount = 35U + admittedSurv;
+        rin.estSurv = bout.estSurv;
+        rin.toSpaceBudgetCap = bout.toSpaceBudgetCap;
+        rin.youngSurvivalPermille = bin.youngSurvivalPermille;
+        rin.youngSurvivalPeakPermille = bin.youngSurvivalPeakPermille;
+        rin.youngGcCount = bin.youngGcCount;
+        rin.normalWorkers = bin.normalWorkers;
+        rin.maxPromotionAge = bin.maxPromotionAge;
+        uint32_t weightedRes =
+            HelixPolicy_ComputeYoungToSpaceReserveWeighted(&rin, csetResMilliR);
+        assert(weightedRes == 70U);
+
+        // Unconstrained dynamic heap still returns 0 reserve.
+        rin.growableR = 2048U;
+        assert(HelixPolicy_ComputeYoungToSpaceReserveWeighted(
+                   &rin, csetResMilliR) == 0U);
+
+        // Ephemeral streaming profile (low overall survival & low Survivor
+        // cohort retention): age-1 Survivors track measured retention instead
+        // of forcing premature partial CSets, while aged (age >= 2) Survivors
+        // remain conservatively protected (>= 900 permille).
+        HelixYoungBudgetInput streamIn = bin;
+        streamIn.freeNow = 100U;
+        streamIn.youngSurvivalPermille = 180U;
+        streamIn.youngSurvivalPeakPermille = 300U;
+        HelixYoungBudgetOutput streamOut = {0};
+        HelixPolicy_ComputeYoungCSetBudget(&streamIn, &streamOut);
+        HelixYoungWeightedBudget streamWb = {0};
+        HelixPolicy_ComputeYoungWeightedBudget(&streamIn, &streamOut, 250U,
+                                               350U, &streamWb);
+        assert(streamWb.edenWeightPm == 350U);
+        assert(streamWb.survivorAge1WeightPm == 450U);
+        assert(streamWb.survivorAgedWeightPm == 900U);
+        assert(streamWb.resEdenWeightPm == 400U);
+        assert(streamWb.resSurvAge1WeightPm == 500U);
+        assert(streamWb.resSurvAgedWeightPm == 950U);
+        uint64_t streamDemand = 126ULL * (uint64_t)streamWb.edenWeightPm +
+                                28ULL * (uint64_t)streamWb.survivorAge1WeightPm;
+        assert(streamDemand <= streamWb.usableToSpaceMilliR);
+    }
+
+    // 2. Anti-starvation (>= 25% Survivor floor at usable >= 4R) & tiny-budget
+    //    liveness (no sub-region split below 1000 mR at usable < 4R):
+    {
+        uint64_t edenB = 0ULL;
+        uint64_t survB = 0ULL;
+        HelixPolicy_SplitYoungWeightedBudget(6000ULL, 50000ULL, 50000ULL,
+                                             &edenB, &survB);
+        assert(edenB == 4500ULL && survB == 1500ULL);
+        HelixPolicy_SplitYoungWeightedBudget(1000ULL, 1000ULL, 1000ULL, &edenB,
+                                             &survB);
+        assert(edenB == 1000ULL && survB == 0ULL);
+        HelixPolicy_SplitYoungWeightedBudget(1000ULL, 0ULL, 1000ULL, &edenB,
+                                             &survB);
+        assert(edenB == 0ULL && survB == 1000ULL);
+    }
+
+    // 3. Abort-aware survival metrics, mini-GC peak non-erosion, & empirical
+    //    Survivor cohort retention decay/abort-snap:
+    {
+        const size_t regSz = (size_t)256U << 10;
+        uint32_t instPm = 0U;
+        uint64_t nextEwma = 0ULL;
+        uint64_t nextPeak = 0ULL;
+        HelixPolicy_UpdateYoungSurvivalMetrics(
+            10ULL, 400ULL, 500ULL, 87U, regSz, (uint64_t)15879U << 10, 47U,
+            47ULL * (uint64_t)regSz, &instPm, &nextEwma, &nextPeak);
+        assert(instPm == 1000U);
+        assert(nextPeak == 1000U);
+        assert(nextEwma == 700ULL);
+
+        // Preemptive mini-GC (< 4 regions, zero abort) keeps peak >= prevPeak.
+        HelixPolicy_UpdateYoungSurvivalMetrics(10ULL, 600ULL, 800ULL, 2U, regSz,
+                                               0ULL, 0U, 0ULL, &instPm,
+                                               &nextEwma, &nextPeak);
+        assert(instPm == 0U);
+        assert(nextPeak == 800ULL);
+        assert(nextEwma == 450ULL);
+
+        // Survivor cohort retention decays smoothly on low-retention cohorts,
+        // ignores sub-region noise, and snaps to 1000 on any evacuation abort.
+        uint64_t retEwma = 750ULL;
+        uint64_t retPeak = 800ULL;
+        HelixPolicy_UpdateSurvivorRetentionMetrics(retEwma, retPeak, regSz,
+                                                   (uint64_t)regSz / 2ULL, 0ULL,
+                                                   0U, &retEwma, &retPeak);
+        assert(retEwma == 750ULL && retPeak == 800ULL);
+        HelixPolicy_UpdateSurvivorRetentionMetrics(
+            retEwma, retPeak, regSz, 10ULL * (uint64_t)regSz,
+            2ULL * (uint64_t)regSz, 0U, &retEwma, &retPeak);
+        assert(retEwma == 475ULL && retPeak == 680ULL);
+        HelixPolicy_UpdateSurvivorRetentionMetrics(
+            retEwma, retPeak, regSz, 10ULL * (uint64_t)regSz,
+            2ULL * (uint64_t)regSz, 1U, &retEwma, &retPeak);
+        assert(retEwma == 1000ULL && retPeak == 1000ULL);
+    }
+
+    // 4. Live-heap word-batched STW rescue & scrub across multiple 64-bit
+    //    bitmap words with interleaved pointer-free leaf arrays, forwarded
+    //    shells, surviving objects in the same bitmap word, transitive pin, and
+    //    unreferenced-region negative control:
+    {
+        quiesceBgGcBegin();
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+
+        // Region Dest (non-CSet): holds canonical To-Space targets.
+        TestNode *destA = allocNode(103001ULL);
+        TestNode *destB = allocNode(103002ULL);
+        uint32_t destRegId =
+            HelixHeap_RegionIndex(&helixHeap, (uintptr_t)destA);
+        HelixHeap_EnsureRegionBitmapMaterialized(&helixHeap, destRegId);
+
+        // Region C (CSet, unreferenced negative control).
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        TestNode *regCObj = allocNode(103003ULL);
+        uint32_t regCId = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)regCObj);
+
+        // Region B (CSet): one forwarded shell -> destB, one unforwarded live
+        // node that regA points to (forcing transitive cycle-pin of regB).
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        TestNode *regBFwdShell = allocNode(103004ULL);
+        TestNode *regBLivePeer = allocNode(103005ULL);
+        uint32_t regBId =
+            HelixHeap_RegionIndex(&helixHeap, (uintptr_t)regBFwdShell);
+        assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)regBLivePeer) ==
+               regBId);
+
+        // Region A (CSet, emergency-pinned): mix > 24 objects spanning >= 2
+        // 64-bit allocBitmap words: pointer-free char[] leaves, forwarded
+        // shells -> destA, and surviving nodes interleaved in the same words.
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        TestNode *regALive[16];
+        TestNode *regAFwd[16];
+        ArrayHeader *regALeaves[8];
+        for (int i = 0; i < 16; i++) {
+            regALive[i] = allocNode(103100ULL + (uint64_t)i);
+            regAFwd[i] = allocNode(103200ULL + (uint64_t)i);
+            if ((i & 1) == 0) {
+                ArrayHeader *leaf = (ArrayHeader *)HelixHeap_AllocSmall(
+                    &helixHeap, charArrayRtti,
+                    Helix_AlignUp(sizeof(ArrayHeader) + 32U,
+                                  HELIX_ALLOC_ALIGNMENT));
+                assert(leaf != NULL);
+                leaf->length = 16;
+                leaf->stride = 2;
+                regALeaves[i >> 1] = leaf;
+            }
+        }
+        uint32_t regAId =
+            HelixHeap_RegionIndex(&helixHeap, (uintptr_t)regALive[0]);
+        assert(regAId != regBId && regAId != regCId && regAId != destRegId &&
+               regBId != regCId && regBId != destRegId && regCId != destRegId);
+        for (int i = 0; i < 16; i++) {
+            assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)regALive[i]) ==
+                   regAId);
+            assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)regAFwd[i]) ==
+                   regAId);
+        }
+
+        // Wire live references out of regA into regB (forwarded + unforwarded).
+        helixRawStoreField(&regALive[0]->next, regBFwdShell);
+        helixRawStoreField(&regALive[1]->next, regBLivePeer);
+
+        // Forward regBFwdShell -> destB and all regAFwd[i] -> destA.
+        uintptr_t hB = HelixObject_LoadHeaderRelaxed((Object *)regBFwdShell);
+        assert(HelixObject_TryInstallForwarding((Object *)regBFwdShell, &hB,
+                                                (Object *)destB));
+        for (int i = 0; i < 16; i++) {
+            uintptr_t hA = HelixObject_LoadHeaderRelaxed((Object *)regAFwd[i]);
+            assert(HelixObject_TryInstallForwarding((Object *)regAFwd[i], &hA,
+                                                    (Object *)destA));
+        }
+        HelixRegion_SetFlag(&helixHeap.regions[regAId],
+                            HELIX_REGION_FLAG_HAS_FORWARDED);
+        HelixRegion_SetFlag(&helixHeap.regions[regBId],
+                            HELIX_REGION_FLAG_HAS_FORWARDED);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+
+        // Also seed one liveBitmap bit on regAFwd[0] (if liveBitmap is mapped)
+        // to verify lazy word-batched liveBitmap clearing.
+        size_t fwd0Gran =
+            HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)regAFwd[0]);
+        bool hadLiveBm = HelixHeap_HasOldMetadata(&helixHeap) &&
+                         (helixHeap.liveBitmap.words != NULL);
+        if (hadLiveBm) {
+            HelixBitmap_SetAtomic(&helixHeap.liveBitmap, fwd0Gran);
+        }
+
+        atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[regAId],
+                              HELIX_CSET_YOUNG, memory_order_release);
+        atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[regBId],
+                              HELIX_CSET_YOUNG, memory_order_release);
+        atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[regCId],
+                              HELIX_CSET_YOUNG, memory_order_release);
+        HelixRegion_SetCyclePinMask(&helixHeap.regions[regAId],
+                                    HELIX_CYCLE_PIN_YOUNG);
+        HelixRegion_ClearCyclePinMask(&helixHeap.regions[regBId],
+                                      HELIX_CYCLE_PIN_YOUNG);
+        HelixRegion_ClearCyclePinMask(&helixHeap.regions[regCId],
+                                      HELIX_CYCLE_PIN_YOUNG);
+
+        uint32_t rescueIds[3] = {regAId, regBId, regCId};
+        helix_rescuePinnedCSetRegionsSTW(&helixHeap, HELIX_CSET_YOUNG,
+                                         rescueIds, 3U);
+
+        // Slot to forwarded regBFwdShell must be healed to destB; regB must be
+        // transitively cycle-pinned; unreferenced regC must stay unpinned.
+        assert(helixRawLoadField(&regALive[0]->next) == (void *)destB);
+        assert(helixRawLoadField(&regALive[1]->next) == (void *)regBLivePeer);
+        assert(HelixRegion_IsPinnedForDomain(&helixHeap.regions[regBId],
+                                             HELIX_CYCLE_PIN_YOUNG));
+        assert(!HelixRegion_IsPinnedForDomain(&helixHeap.regions[regCId],
+                                              HELIX_CYCLE_PIN_YOUNG));
+
+        // Word-batched STW scrub across both pinned regions (exercises parallel
+        // STW scrub dispatch when regionCount >= 2).
+        uint32_t scrubIds[2] = {regAId, regBId};
+        helix_scrubPinnedCSetRegionsSTW(&helixHeap, scrubIds, 2U);
+
+        assert(!HelixRegion_HasFlag(&helixHeap.regions[regAId],
+                                    HELIX_REGION_FLAG_HAS_FORWARDED));
+        assert(!HelixRegion_HasFlag(&helixHeap.regions[regBId],
+                                    HELIX_REGION_FLAG_HAS_FORWARDED));
+        for (int i = 0; i < 16; i++) {
+            // Forwarded shells must have zeroed header and cleared allocBitmap.
+            assert(HelixObject_LoadHeaderRelaxed((Object *)regAFwd[i]) == 0U);
+            size_t fg =
+                HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)regAFwd[i]);
+            assert(!HelixBitmap_Test(&helixHeap.allocBitmap, fg));
+            // Adjacent surviving objects in the same 64-bit words must stay
+            // completely intact!
+            assert(HelixObject_LoadHeaderRelaxed((Object *)regALive[i]) != 0U);
+            size_t lg =
+                HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)regALive[i]);
+            assert(HelixBitmap_Test(&helixHeap.allocBitmap, lg));
+            assert(regALive[i]->id == 103100ULL + (uint64_t)i);
+        }
+        for (int i = 0; i < 8; i++) {
+            size_t leafG =
+                HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)regALeaves[i]);
+            assert(HelixBitmap_Test(&helixHeap.allocBitmap, leafG));
+            assert(HelixObject_LoadHeaderRelaxed((Object *)regALeaves[i]) ==
+                   (uintptr_t)charArrayRtti);
+        }
+        assert(HelixObject_LoadHeaderRelaxed((Object *)regBFwdShell) == 0U);
+        assert(!HelixBitmap_Test(
+            &helixHeap.allocBitmap,
+            HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)regBFwdShell)));
+        assert(HelixBitmap_Test(
+            &helixHeap.allocBitmap,
+            HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)regBLivePeer)));
+        if (hadLiveBm) {
+            assert(!HelixBitmap_Test(&helixHeap.liveBitmap, fwd0Gran));
+        }
+
+        // Clean up manual CSet/pin state and verify full heap soundness under
+        // HelixVerify across real Young + Old collections.
+        atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[regAId],
+                              HELIX_CSET_NONE, memory_order_release);
+        atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[regBId],
+                              HELIX_CSET_NONE, memory_order_release);
+        atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[regCId],
+                              HELIX_CSET_NONE, memory_order_release);
+        HelixRegion_ClearCyclePinMask(&helixHeap.regions[regAId],
+                                      HELIX_CYCLE_PIN_YOUNG);
+        HelixRegion_ClearCyclePinMask(&helixHeap.regions[regBId],
+                                      HELIX_CYCLE_PIN_YOUNG);
+        HelixRegion_ClearCyclePinMask(&helixHeap.regions[regCId],
+                                      HELIX_CYCLE_PIN_YOUNG);
+
+        atomic_store_explicit(&test107Roots[0], (uintptr_t)regALive[0],
+                              memory_order_release);
+        atomic_store_explicit(&test107Roots[1], (uintptr_t)regALive[1],
+                              memory_order_release);
+        atomic_store_explicit(&test107Roots[2], (uintptr_t)destA,
+                              memory_order_release);
+        atomic_store_explicit(&test107Roots[3], (uintptr_t)destB,
+                              memory_order_release);
+        scalanative_GC_add_roots(&test107Roots[0], &test107Roots[4]);
+        quiesceBgGcEnd();
+
+        bool prevVerify = atomic_load_explicit(&helixHeap.verifyEnabled,
+                                               memory_order_acquire);
+        HelixVerify_SetEnabled(&helixHeap, true);
+        scrubStackFrame();
+        HelixCollector_CollectYoung(&helixHeap, true);
+        HelixCollector_CollectOld(&helixHeap, true);
+        HelixVerify_SetEnabled(&helixHeap, prevVerify);
+
+        TestNode *live0After = (TestNode *)atomic_load_explicit(
+            &test107Roots[0], memory_order_acquire);
+        TestNode *live1After = (TestNode *)atomic_load_explicit(
+            &test107Roots[1], memory_order_acquire);
+        assert(live0After != NULL && live0After->id == 103100ULL);
+        assert(live1After != NULL && live1After->id == 103101ULL);
+        TestNode *peerB =
+            (TestNode *)helixLoadRef((HelixAtomicRef_t *)&live1After->next);
+        assert(peerB != NULL && peerB->id == 103005ULL);
+
+        for (int i = 0; i < 4; i++) {
+            atomic_store_explicit(&test107Roots[i], 0U, memory_order_release);
+        }
+        scalanative_GC_remove_roots(&test107Roots[0], &test107Roots[4]);
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    }
+
+    printf("  [Test 107] PASS (generation-weighted Young budget & reserve, "
+           "abort-aware survival metrics, & word-batched STW rescue/scrub "
+           "OK)\n");
+}

@@ -417,6 +417,8 @@ register_case 30 1 "HelixAssist (Young CSet/Reserve/OldTrigger)" "cbmc_assist_bu
 register_case 32 1 "HelixAssist --32 (32-bit Young CSet/Reserve/OldTrigger)" "cbmc_assist_budget_harness.c" "" --drop-unused-functions --32 --arch i386
 register_case 42 0 "HelixLiveBytesCache --64 (64-slot collision & u32 wraparound)" "cbmc_assist_budget_harness.c" "" --drop-unused-functions -DHELIX_CBMC_LIVE_CACHE_MODEL=1
 register_case 44 0 "HelixLiveBytesCache --32 (8-slot collision & u32 wraparound)" "cbmc_assist_budget_harness.c" "" --drop-unused-functions -DHELIX_CBMC_LIVE_CACHE_MODEL=1 --32 --arch i386
+register_case 43 0 "HelixPolicy WeightedYoung --64 (split/reserve/abort-survival)" "cbmc_assist_budget_harness.c" "" --drop-unused-functions -DHELIX_CBMC_WEIGHTED_YOUNG_MODEL=1
+register_case 45 0 "HelixPolicy WeightedYoung --32 (32-bit split/reserve/abort-survival)" "cbmc_assist_budget_harness.c" "" --drop-unused-functions -DHELIX_CBMC_WEIGHTED_YOUNG_MODEL=1 --32 --arch i386
 register_case 34 1 "HelixPolicy Core (RegionShift/Gaps/Hysteresis/YoungTrigger/Tenuring)" "cbmc_policy_harness.c" "" --drop-unused-functions
 register_case 36 1 "HelixPolicy Core --32 (32-bit micro-region/Gaps/Hysteresis/Tenuring)" "cbmc_policy_harness.c" "" --drop-unused-functions --32 --arch i386
 register_case 38 0 "HelixPolicy WindowClimber --64 (rollback/PROBE/corrupt/monotonicity)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CLIMBER_MODEL=1

@@ -105,12 +105,11 @@ static void assistRecordCpu(HelixHeap *heap, uint64_t startNs) {
 // =============================================================================
 // Phase-Transition-Safe Young CSet Sizing & To-Space Reserve
 // =============================================================================
-void HelixAssist_ComputeYoungCSetBudget(const HelixHeap *heap,
-                                        uint32_t committed, uint32_t freeNow,
-                                        uint32_t growableR, uint32_t reserveR,
-                                        uint32_t *outMaxYoungCSet,
-                                        double *outEstSurv,
-                                        uint32_t *outToSpaceBudgetCap) {
+void HelixAssist_ComputeYoungWeightedBudget(
+    const HelixHeap *heap, uint32_t committed, uint32_t freeNow,
+    uint32_t growableR, uint32_t reserveR, uint32_t *outMaxYoungCSet,
+    double *outEstSurv, uint32_t *outToSpaceBudgetCap,
+    HelixYoungWeightedBudget *outWeighted) {
     HelixYoungBudgetInput in = {
         .committed = committed,
         .freeNow = freeNow,
@@ -127,9 +126,34 @@ void HelixAssist_ComputeYoungCSetBudget(const HelixHeap *heap,
     };
     HelixYoungBudgetOutput out = {0};
     HelixPolicy_ComputeYoungCSetBudget(&in, &out);
-    *outMaxYoungCSet = out.maxYoungCSet;
-    *outEstSurv = out.estSurv;
-    *outToSpaceBudgetCap = out.toSpaceBudgetCap;
+    if (outMaxYoungCSet != NULL) {
+        *outMaxYoungCSet = out.maxYoungCSet;
+    }
+    if (outEstSurv != NULL) {
+        *outEstSurv = out.estSurv;
+    }
+    if (outToSpaceBudgetCap != NULL) {
+        *outToSpaceBudgetCap = out.toSpaceBudgetCap;
+    }
+    if (outWeighted != NULL) {
+        uint32_t survRetEwma = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvRetentionPermille, memory_order_relaxed);
+        uint32_t survRetPeak = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvRetentionPeakPermille, memory_order_relaxed);
+        HelixPolicy_ComputeYoungWeightedBudget(&in, &out, survRetEwma,
+                                               survRetPeak, outWeighted);
+    }
+}
+
+void HelixAssist_ComputeYoungCSetBudget(const HelixHeap *heap,
+                                        uint32_t committed, uint32_t freeNow,
+                                        uint32_t growableR, uint32_t reserveR,
+                                        uint32_t *outMaxYoungCSet,
+                                        double *outEstSurv,
+                                        uint32_t *outToSpaceBudgetCap) {
+    HelixAssist_ComputeYoungWeightedBudget(
+        heap, committed, freeNow, growableR, reserveR, outMaxYoungCSet,
+        outEstSurv, outToSpaceBudgetCap, NULL);
 }
 
 uint32_t HelixAssist_ComputeYoungToSpaceReserve(
@@ -154,6 +178,31 @@ uint32_t HelixAssist_ComputeYoungToSpaceReserve(
         .maxPromotionAge = heap->maxPromotionAge,
     };
     return HelixPolicy_ComputeYoungToSpaceReserve(&in);
+}
+
+uint32_t HelixAssist_ComputeYoungToSpaceReserveWeighted(
+    const HelixHeap *heap, uint32_t committed, uint32_t freeNow,
+    uint32_t growableR, uint32_t reserveR, uint32_t csetCount, double estSurv,
+    uint32_t toSpaceBudgetCap, uint64_t csetResWeightedMilliR) {
+    HelixYoungToSpaceReserveInput in = {
+        .committed = committed,
+        .freeNow = freeNow,
+        .growableR = growableR,
+        .reserveR = reserveR,
+        .csetCount = csetCount,
+        .estSurv = estSurv,
+        .toSpaceBudgetCap = toSpaceBudgetCap,
+        .youngSurvivalPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPermille, memory_order_relaxed),
+        .youngSurvivalPeakPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPeakPermille, memory_order_relaxed),
+        .youngGcCount =
+            atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed),
+        .normalWorkers = assistNormalWorkers(heap),
+        .maxPromotionAge = heap->maxPromotionAge,
+    };
+    return HelixPolicy_ComputeYoungToSpaceReserveWeighted(
+        &in, csetResWeightedMilliR);
 }
 
 // =============================================================================

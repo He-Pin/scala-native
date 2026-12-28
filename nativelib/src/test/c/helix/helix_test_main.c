@@ -275,6 +275,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_starved_nursery_old_escalation_and_oom_bounds},
     {"verify_policy", "test_super_region_quad_swar_and_reclaim_contiguity",
      test_super_region_quad_swar_and_reclaim_contiguity},
+    {"verify_policy", "test_weighted_young_budget_and_fast_stw_rescue_scrub",
+     test_weighted_young_budget_and_fast_stw_rescue_scrub},
 };
 
 static bool g_bootNocacheEnabled = false;

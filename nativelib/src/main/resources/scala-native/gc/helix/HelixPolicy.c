@@ -439,6 +439,280 @@ void HelixPolicy_ComputeYoungCSetBudget(const HelixYoungBudgetInput *in,
     out->toSpaceBudgetCap = toSpaceBudget;
 }
 
+static double helixYoungReserveSpikeFloor(uint32_t committed,
+                                          uint8_t maxPromotionAge,
+                                          uint64_t youngGcCount,
+                                          double ewmaSurv, double peakSurv) {
+    if (committed <= 512U && maxPromotionAge <= 2U && youngGcCount >= 4ULL &&
+        peakSurv < 0.25 && ewmaSurv < 0.15) {
+        return 0.24;
+    }
+    if (committed <= 512U && maxPromotionAge <= 2U && youngGcCount >= 4ULL &&
+        peakSurv < 0.35) {
+        return 0.40;
+    }
+    if (committed <= 2048U) {
+        return 0.55;
+    }
+    return 0.35;
+}
+
+void HelixPolicy_ComputeYoungWeightedBudget(
+    const HelixYoungBudgetInput *in, const HelixYoungBudgetOutput *baseOut,
+    uint32_t survRetentionPermille, uint32_t survRetentionPeakPermille,
+    HelixYoungWeightedBudget *out) {
+    if (out == NULL) {
+        return;
+    }
+    out->edenWeightPm = 1000U;
+    out->survivorAge1WeightPm = 1000U;
+    out->survivorAgedWeightPm = 1000U;
+    out->resEdenWeightPm = 1000U;
+    out->resSurvAge1WeightPm = 1000U;
+    out->resSurvAgedWeightPm = 1000U;
+    out->plabSlack = 0U;
+    out->plabSlackRaw = 0U;
+    out->usableToSpaceRegions = 0U;
+    out->minCSet = 0U;
+    out->usableToSpaceMilliR = 0ULL;
+    out->applyWeightedCap = 0U;
+    if (in == NULL || baseOut == NULL) {
+        return;
+    }
+
+    uint64_t totalFreeHeadroom64 =
+        (uint64_t)in->freeNow + (uint64_t)in->growableR;
+    uint32_t totalFreeHeadroom = totalFreeHeadroom64 > (uint64_t)UINT32_MAX
+                                     ? UINT32_MAX
+                                     : (uint32_t)totalFreeHeadroom64;
+    if (totalFreeHeadroom == 0U) {
+        return;
+    }
+
+    bool nearMaxCap = (in->growableR == 0U) || ((uint64_t)in->growableR <
+                                                ((uint64_t)in->committed >> 2));
+    uint32_t ewmaPm =
+        in->youngSurvivalPermille > 1000U ? 1000U : in->youngSurvivalPermille;
+    uint32_t peakPm = in->youngSurvivalPeakPermille > 1000U
+                          ? 1000U
+                          : in->youngSurvivalPeakPermille;
+    uint32_t edenRawPm = (ewmaPm * 3U + 1U) >> 1;
+    if (peakPm > edenRawPm) {
+        edenRawPm = peakPm;
+    }
+    if (edenRawPm > 1000U) {
+        edenRawPm = 1000U;
+    }
+
+    // Because Survivors are now priced explicitly by age tier and measured
+    // cohort retention, Eden does not need to carry the blended-Survivor 0.50
+    // worst-case floor when recent Young survival is demonstrably low.
+    uint32_t edenFloorPm;
+    if (in->youngGcCount == 0ULL) {
+        edenFloorPm = 550U;
+    } else if (nearMaxCap && in->committed <= 512U &&
+               in->youngGcCount >= 4ULL && peakPm < 250U && ewmaPm < 150U) {
+        edenFloorPm = 200U;
+    } else if (nearMaxCap && in->committed <= 512U &&
+               in->youngGcCount >= 4ULL && peakPm < 350U) {
+        edenFloorPm = 350U;
+    } else if (nearMaxCap && in->committed <= 2048U) {
+        edenFloorPm = 450U;
+    } else if (nearMaxCap) {
+        edenFloorPm = 300U;
+    } else {
+        edenFloorPm = 150U;
+    }
+    uint32_t edenPm = edenRawPm > edenFloorPm ? edenRawPm : edenFloorPm;
+    if (edenPm < 150U) {
+        edenPm = 150U;
+    }
+    if (edenPm > 1000U) {
+        edenPm = 1000U;
+    }
+
+    uint32_t resEdenFloorPm;
+    if (in->committed <= 512U && in->youngGcCount >= 4ULL && peakPm < 250U &&
+        ewmaPm < 150U) {
+        resEdenFloorPm = 240U;
+    } else if (in->committed <= 512U && in->youngGcCount >= 4ULL &&
+               peakPm < 350U) {
+        resEdenFloorPm = 400U;
+    } else if (in->committed <= 2048U) {
+        resEdenFloorPm = 500U;
+    } else {
+        resEdenFloorPm = 350U;
+    }
+    uint32_t resEdenPm = edenPm > resEdenFloorPm ? edenPm : resEdenFloorPm;
+    if (resEdenPm > 1000U) {
+        resEdenPm = 1000U;
+    }
+
+    uint32_t survRetEwma =
+        survRetentionPermille > 1000U ? 1000U : survRetentionPermille;
+    uint32_t survRetPeak =
+        survRetentionPeakPermille > 1000U ? 1000U : survRetentionPeakPermille;
+    uint32_t retBurst = (survRetEwma * 5U + 3U) / 4U;
+    if (retBurst > 1000U) {
+        retBurst = 1000U;
+    }
+    uint32_t estSurvRetPm = survRetPeak > retBurst ? survRetPeak : retBurst;
+
+    // Age-1 Survivors often hold short request-scoped cohorts whose survival
+    // tracks measured cohort retention (`estSurvRetPm`), avoiding premature
+    // partial CSets and reserve inflation on streaming workloads. Aged
+    // Survivors (`age >= 2`) have already survived two Young collections and
+    // routinely retain 90-100% occupancy into promotion, so budget them
+    // conservatively on near-cap heaps to prevent To-Space evacuation aborts.
+    uint32_t age1Floor = nearMaxCap ? 450U : 400U;
+    uint32_t survAge1Pm = estSurvRetPm > age1Floor ? estSurvRetPm : age1Floor;
+    if (survAge1Pm < edenPm) {
+        survAge1Pm = edenPm;
+    }
+    if (survAge1Pm > 1000U) {
+        survAge1Pm = 1000U;
+    }
+    uint32_t resAge1Floor = nearMaxCap ? 500U : 450U;
+    uint32_t resSurvAge1Pm =
+        estSurvRetPm > resAge1Floor ? estSurvRetPm : resAge1Floor;
+    if (resSurvAge1Pm < resEdenPm) {
+        resSurvAge1Pm = resEdenPm;
+    }
+    if (resSurvAge1Pm < survAge1Pm) {
+        resSurvAge1Pm = survAge1Pm;
+    }
+    if (resSurvAge1Pm > 1000U) {
+        resSurvAge1Pm = 1000U;
+    }
+
+    uint32_t agedFloor =
+        nearMaxCap ? (estSurvRetPm >= 750U ? 1000U : 900U) : 800U;
+    uint32_t survAgedPm = survAge1Pm > agedFloor ? survAge1Pm : agedFloor;
+    if (survAgedPm > 1000U) {
+        survAgedPm = 1000U;
+    }
+    uint32_t resAgedFloor =
+        nearMaxCap ? (estSurvRetPm >= 750U ? 1000U : 950U) : 850U;
+    uint32_t resSurvAgedPm =
+        resSurvAge1Pm > resAgedFloor ? resSurvAge1Pm : resAgedFloor;
+    if (resSurvAgedPm < survAgedPm) {
+        resSurvAgedPm = survAgedPm;
+    }
+    if (resSurvAgedPm > 1000U) {
+        resSurvAgedPm = 1000U;
+    }
+
+    uint32_t workers = in->normalWorkers > 0U ? in->normalWorkers : 1U;
+    uint32_t ageSlack =
+        in->maxPromotionAge > 2U ? (uint32_t)(in->maxPromotionAge - 2U) : 0U;
+    uint64_t rawSlack64 = (uint64_t)workers + (uint64_t)ageSlack + 2ULL;
+    uint32_t plabSlackRaw =
+        rawSlack64 > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)rawSlack64;
+    uint32_t plabSlack = 0U;
+    if (nearMaxCap && baseOut->toSpaceBudgetCap >= 8U) {
+        uint32_t maxSlack = baseOut->toSpaceBudgetCap >> 2;
+        plabSlack = rawSlack64 > (uint64_t)maxSlack ? maxSlack : plabSlackRaw;
+    }
+    uint32_t usableR = baseOut->toSpaceBudgetCap > plabSlack
+                           ? (baseOut->toSpaceBudgetCap - plabSlack)
+                           : 0U;
+
+    out->edenWeightPm = edenPm;
+    out->survivorAge1WeightPm = survAge1Pm;
+    out->survivorAgedWeightPm = survAgedPm;
+    out->resEdenWeightPm = resEdenPm;
+    out->resSurvAge1WeightPm = resSurvAge1Pm;
+    out->resSurvAgedWeightPm = resSurvAgedPm;
+    out->plabSlack = plabSlack;
+    out->plabSlackRaw = plabSlackRaw;
+    out->usableToSpaceRegions = usableR;
+    out->minCSet = totalFreeHeadroom >= 4U ? 4U : totalFreeHeadroom;
+    out->usableToSpaceMilliR = (uint64_t)usableR * 1000ULL;
+    out->applyWeightedCap =
+        (nearMaxCap && totalFreeHeadroom < in->committed) ? 1U : 0U;
+}
+
+uint32_t HelixPolicy_RegionWeightedMilliR(size_t usedBytes, size_t regionSize,
+                                          uint32_t weightPm) {
+    if (usedBytes == 0U || regionSize == 0U || weightPm == 0U) {
+        return 0U;
+    }
+    if (weightPm > 1000U) {
+        weightPm = 1000U;
+    }
+    uint32_t usedMilliR;
+    if (usedBytes >= regionSize) {
+        usedMilliR = 1000U;
+    } else {
+        uint64_t u64 = (uint64_t)usedBytes;
+        uint64_t r64 = (uint64_t)regionSize;
+        if (u64 <= (UINT64_MAX - r64) / 1000ULL) {
+            usedMilliR = (uint32_t)((u64 * 1000ULL + r64 - 1ULL) / r64);
+        } else {
+            usedMilliR = 1000U;
+        }
+        if (usedMilliR == 0U) {
+            usedMilliR = 1U;
+        }
+        if (usedMilliR > 1000U) {
+            usedMilliR = 1000U;
+        }
+    }
+    uint32_t cost = (usedMilliR * weightPm + 999U) / 1000U;
+    if (cost == 0U) {
+        cost = 1U;
+    }
+    return cost <= 1000U ? cost : 1000U;
+}
+
+void HelixPolicy_SplitYoungWeightedBudget(uint64_t usableToSpaceMilliR,
+                                          uint64_t totalEdenDemandMilliR,
+                                          uint64_t totalSurvDemandMilliR,
+                                          uint64_t *outEdenBudgetMilliR,
+                                          uint64_t *outSurvBudgetMilliR) {
+    uint64_t edenB = 0ULL;
+    uint64_t survB = 0ULL;
+    if (usableToSpaceMilliR > 0ULL) {
+        if (totalEdenDemandMilliR <= usableToSpaceMilliR &&
+            totalSurvDemandMilliR <=
+                usableToSpaceMilliR - totalEdenDemandMilliR) {
+            // Everything fits safely within To-Space headroom.
+            edenB = totalEdenDemandMilliR;
+            survB = totalSurvDemandMilliR;
+        } else if (totalSurvDemandMilliR == 0ULL) {
+            edenB = usableToSpaceMilliR;
+        } else if (totalEdenDemandMilliR == 0ULL) {
+            survB = usableToSpaceMilliR;
+        } else if (usableToSpaceMilliR < 4000ULL) {
+            // Very tight headroom (< 4 regions): avoid splitting a single
+            // region below 1000 milliregions so at least one whole region can
+            // always be admitted.
+            edenB = totalEdenDemandMilliR < usableToSpaceMilliR
+                        ? totalEdenDemandMilliR
+                        : usableToSpaceMilliR;
+            survB = usableToSpaceMilliR - edenB;
+        } else {
+            // Prioritize high-yield Eden reclamation while reserving at least
+            // 25% (>= 1 full region) for Survivor forward progress so aged
+            // Survivors never starve across consecutive partial Young GCs.
+            uint64_t survFloor = usableToSpaceMilliR >> 2;
+            if (totalSurvDemandMilliR < survFloor) {
+                survFloor = totalSurvDemandMilliR;
+            }
+            uint64_t maxEden = usableToSpaceMilliR - survFloor;
+            edenB = totalEdenDemandMilliR < maxEden ? totalEdenDemandMilliR
+                                                    : maxEden;
+            survB = usableToSpaceMilliR - edenB;
+        }
+    }
+    if (outEdenBudgetMilliR != NULL) {
+        *outEdenBudgetMilliR = edenB;
+    }
+    if (outSurvBudgetMilliR != NULL) {
+        *outSurvBudgetMilliR = survB;
+    }
+}
+
 uint32_t HelixPolicy_ComputeYoungToSpaceReserve(
     const HelixYoungToSpaceReserveInput *in) {
     if (in->toSpaceBudgetCap <= in->reserveR || in->csetCount == 0U) {
@@ -446,18 +720,9 @@ uint32_t HelixPolicy_ComputeYoungToSpaceReserve(
     }
     double ewmaSurvRes = (double)in->youngSurvivalPermille / 1000.0;
     double peakSurvRes = (double)in->youngSurvivalPeakPermille / 1000.0;
-    double spikeFloor;
-    if (in->committed <= 512U && in->maxPromotionAge <= 2U &&
-        in->youngGcCount >= 4ULL && peakSurvRes < 0.25 && ewmaSurvRes < 0.15) {
-        spikeFloor = 0.24;
-    } else if (in->committed <= 512U && in->maxPromotionAge <= 2U &&
-               in->youngGcCount >= 4ULL && peakSurvRes < 0.35) {
-        spikeFloor = 0.40;
-    } else if (in->committed <= 2048U) {
-        spikeFloor = 0.55;
-    } else {
-        spikeFloor = 0.35;
-    }
+    double spikeFloor =
+        helixYoungReserveSpikeFloor(in->committed, in->maxPromotionAge,
+                                    in->youngGcCount, ewmaSurvRes, peakSurvRes);
     double resSurv = in->estSurv > spikeFloor ? in->estSurv : spikeFloor;
     if (resSurv > 1.0) {
         resSurv = 1.0;
@@ -495,6 +760,202 @@ uint32_t HelixPolicy_ComputeYoungToSpaceReserve(
     }
     uint32_t neededReserve = (uint32_t)neededReserve64;
     return neededReserve > in->reserveR ? neededReserve : 0U;
+}
+
+uint32_t HelixPolicy_ComputeYoungToSpaceReserveWeighted(
+    const HelixYoungToSpaceReserveInput *in, uint64_t csetResWeightedMilliR) {
+    if (in == NULL || in->toSpaceBudgetCap <= in->reserveR ||
+        in->csetCount == 0U) {
+        return 0U;
+    }
+    uint64_t ceilNeed = (csetResWeightedMilliR <= UINT64_MAX - 999ULL)
+                            ? ((csetResWeightedMilliR + 999ULL) / 1000ULL)
+                            : (csetResWeightedMilliR / 1000ULL);
+    uint32_t workers = in->normalWorkers > 0U ? in->normalWorkers : 1U;
+    uint32_t ageSlack =
+        in->maxPromotionAge > 2U ? (uint32_t)(in->maxPromotionAge - 2U) : 0U;
+    uint64_t slack = (uint64_t)workers + (uint64_t)ageSlack + 2ULL;
+    uint64_t neededReserve64 =
+        (ceilNeed <= UINT64_MAX - slack) ? (ceilNeed + slack) : UINT64_MAX;
+
+    if (in->growableR > 0U &&
+        neededReserve64 <= UINT64_MAX - (uint64_t)in->csetCount &&
+        (uint64_t)in->growableR >= neededReserve64 + (uint64_t)in->csetCount) {
+        return 0U;
+    }
+
+    if (neededReserve64 > (uint64_t)in->toSpaceBudgetCap) {
+        neededReserve64 = (uint64_t)in->toSpaceBudgetCap;
+    }
+    if (neededReserve64 > (uint64_t)in->freeNow) {
+        neededReserve64 = (uint64_t)in->freeNow;
+    }
+    uint32_t neededReserve = (uint32_t)neededReserve64;
+    return neededReserve > in->reserveR ? neededReserve : 0U;
+}
+
+void HelixPolicy_UpdateYoungSurvivalMetrics(
+    uint64_t prevYoungCount, uint64_t prevEwma, uint64_t prevPeak,
+    uint32_t csetCount, size_t regionSize, uint64_t copiedBytes,
+    uint32_t emergencyPinnedYoung, uint64_t emergencyPinnedUsedBytes,
+    uint32_t *outInstPermille, uint64_t *outNextEwma, uint64_t *outNextPeak) {
+    if (prevEwma > 1000ULL) {
+        prevEwma = 1000ULL;
+    }
+    if (prevPeak > 1000ULL) {
+        prevPeak = 1000ULL;
+    }
+    if (csetCount == 0U || regionSize == 0U) {
+        if (outInstPermille != NULL) {
+            *outInstPermille = 0U;
+        }
+        if (outNextEwma != NULL) {
+            *outNextEwma = prevEwma;
+        }
+        if (outNextPeak != NULL) {
+            *outNextPeak = prevPeak;
+        }
+        return;
+    }
+
+    uint64_t rSz = (uint64_t)regionSize;
+    uint64_t csetBytes = ((uint64_t)csetCount <= UINT64_MAX / rSz)
+                             ? ((uint64_t)csetCount * rSz)
+                             : UINT64_MAX;
+    uint64_t effectiveBytes = copiedBytes;
+    if (emergencyPinnedYoung > 0U) {
+        // An aborted Young evacuation leaves uncopied live objects in
+        // emergency-pinned regions; include their occupied bytes so survival
+        // telemetry never under-reports after an OOM abort.
+        if (emergencyPinnedUsedBytes >= csetBytes ||
+            effectiveBytes >= csetBytes - emergencyPinnedUsedBytes) {
+            effectiveBytes = csetBytes;
+        } else {
+            effectiveBytes += emergencyPinnedUsedBytes;
+        }
+    }
+
+    uint32_t instPm;
+    if (effectiveBytes >= csetBytes) {
+        instPm = 1000U;
+    } else {
+        uint64_t half = csetBytes >> 1;
+        if (effectiveBytes <= (UINT64_MAX - half) / 1000ULL) {
+            instPm = (uint32_t)((effectiveBytes * 1000ULL + half) / csetBytes);
+        } else {
+            uint64_t effScaled = effectiveBytes >> 10;
+            uint64_t denomScaled = csetBytes >> 10;
+            if (denomScaled == 0ULL) {
+                instPm = 1000U;
+            } else {
+                uint64_t halfScaled = denomScaled >> 1;
+                instPm = (uint32_t)((effScaled * 1000ULL + halfScaled) /
+                                    denomScaled);
+            }
+        }
+        if (instPm > 1000U) {
+            instPm = 1000U;
+        }
+    }
+
+    uint64_t nextEwma;
+    uint64_t nextPeak;
+    if (prevYoungCount == 0ULL) {
+        nextEwma = (uint64_t)instPm;
+        nextPeak = (uint64_t)instPm;
+    } else if (csetCount < HELIX_YOUNG_STORM_MIN_REGIONS &&
+               emergencyPinnedYoung == 0U) {
+        // Tiny preemptive mini-collections (< 4 regions during tight Old GC)
+        // dampen EWMA drift and never decay `youngSurvivalPeakPermille`
+        // downward so subsequent full-sized Young GCs keep accurate burst
+        // headroom protection.
+        nextEwma = (prevEwma * 3ULL + (uint64_t)instPm) / 4ULL;
+        nextPeak = (uint64_t)instPm > prevPeak ? (uint64_t)instPm : prevPeak;
+    } else {
+        nextEwma = (prevEwma + (uint64_t)instPm) / 2ULL;
+        uint64_t decayedPeak = (prevPeak * 85ULL) / 100ULL;
+        nextPeak =
+            (uint64_t)instPm > decayedPeak ? (uint64_t)instPm : decayedPeak;
+    }
+    if (nextEwma > 1000ULL) {
+        nextEwma = 1000ULL;
+    }
+    if (nextPeak > 1000ULL) {
+        nextPeak = 1000ULL;
+    }
+
+    if (outInstPermille != NULL) {
+        *outInstPermille = instPm;
+    }
+    if (outNextEwma != NULL) {
+        *outNextEwma = nextEwma;
+    }
+    if (outNextPeak != NULL) {
+        *outNextPeak = nextPeak;
+    }
+}
+
+void HelixPolicy_UpdateSurvivorRetentionMetrics(
+    uint64_t prevEwma, uint64_t prevPeak, size_t regionSize,
+    uint64_t csetSurvInputBytes, uint64_t cohortSurvOutputBytes,
+    uint32_t emergencyPinnedYoung, uint64_t *outNextEwma,
+    uint64_t *outNextPeak) {
+    if (prevEwma > 1000ULL) {
+        prevEwma = 1000ULL;
+    }
+    if (prevPeak > 1000ULL) {
+        prevPeak = 1000ULL;
+    }
+    uint64_t nextEwma = prevEwma;
+    uint64_t nextPeak = prevPeak;
+
+    if (emergencyPinnedYoung > 0U) {
+        // Any Young evacuation abort immediately snaps Survivor retention
+        // protection to 100% until subsequent clean cycles prove lower demand.
+        nextEwma = 1000ULL;
+        nextPeak = 1000ULL;
+    } else if (regionSize > 0U && csetSurvInputBytes >= (uint64_t)regionSize) {
+        uint32_t instPm;
+        if (cohortSurvOutputBytes >= csetSurvInputBytes) {
+            instPm = 1000U;
+        } else {
+            uint64_t half = csetSurvInputBytes >> 1;
+            if (cohortSurvOutputBytes <= (UINT64_MAX - half) / 1000ULL) {
+                instPm = (uint32_t)((cohortSurvOutputBytes * 1000ULL + half) /
+                                    csetSurvInputBytes);
+            } else {
+                uint64_t outScaled = cohortSurvOutputBytes >> 10;
+                uint64_t inScaled = csetSurvInputBytes >> 10;
+                if (inScaled == 0ULL) {
+                    instPm = 1000U;
+                } else {
+                    uint64_t halfScaled = inScaled >> 1;
+                    instPm = (uint32_t)((outScaled * 1000ULL + halfScaled) /
+                                        inScaled);
+                }
+            }
+            if (instPm > 1000U) {
+                instPm = 1000U;
+            }
+        }
+        nextEwma = (prevEwma + (uint64_t)instPm) / 2ULL;
+        uint64_t decayedPeak = (prevPeak * 85ULL) / 100ULL;
+        nextPeak =
+            (uint64_t)instPm > decayedPeak ? (uint64_t)instPm : decayedPeak;
+        if (nextEwma > 1000ULL) {
+            nextEwma = 1000ULL;
+        }
+        if (nextPeak > 1000ULL) {
+            nextPeak = 1000ULL;
+        }
+    }
+
+    if (outNextEwma != NULL) {
+        *outNextEwma = nextEwma;
+    }
+    if (outNextPeak != NULL) {
+        *outNextPeak = nextPeak;
+    }
 }
 
 uint32_t HelixPolicy_ComputeOldTriggerRegions(const HelixOldTriggerInput *in) {

@@ -19,10 +19,21 @@ void HelixAssist_ComputeYoungCSetBudget(const HelixHeap *heap,
                                         double *outEstSurv,
                                         uint32_t *outToSpaceBudgetCap);
 
+void HelixAssist_ComputeYoungWeightedBudget(
+    const HelixHeap *heap, uint32_t committed, uint32_t freeNow,
+    uint32_t growableR, uint32_t reserveR, uint32_t *outMaxYoungCSet,
+    double *outEstSurv, uint32_t *outToSpaceBudgetCap,
+    HelixYoungWeightedBudget *outWeighted);
+
 uint32_t HelixAssist_ComputeYoungToSpaceReserve(
     const HelixHeap *heap, uint32_t committed, uint32_t freeNow,
     uint32_t growableR, uint32_t reserveR, uint32_t csetCount, double estSurv,
     uint32_t toSpaceBudgetCap);
+
+uint32_t HelixAssist_ComputeYoungToSpaceReserveWeighted(
+    const HelixHeap *heap, uint32_t committed, uint32_t freeNow,
+    uint32_t growableR, uint32_t reserveR, uint32_t csetCount, double estSurv,
+    uint32_t toSpaceBudgetCap, uint64_t csetResWeightedMilliR);
 
 // Predictive allocation-rate Old GC trigger (regions) factoring both measured
 // promotion velocity and live young-allocation-rate × survival pressure so Old

@@ -2389,15 +2389,76 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     uint32_t reserveR = HelixHeap_MinFreeReserveRegions(heap);
     double estSurvForReserve = 0.0;
     uint32_t toSpaceBudgetCap = 0U;
-    HelixAssist_ComputeYoungCSetBudget(heap, committed, availFreeNow, growableR,
-                                       reserveR, &maxYoungCSet,
-                                       &estSurvForReserve, &toSpaceBudgetCap);
+    HelixYoungWeightedBudget weightedBudget = {0};
+    HelixAssist_ComputeYoungWeightedBudget(
+        heap, committed, availFreeNow, growableR, reserveR, &maxYoungCSet,
+        &estSurvForReserve, &toSpaceBudgetCap, &weightedBudget);
+
+    bool needPartialWeighted = false;
+    uint64_t edenBudgetMilliR = 0ULL;
+    uint64_t survBudgetMilliR = 0ULL;
+    if (weightedBudget.applyWeightedCap && maxYoungCSet > 0U) {
+        uint64_t totalEdenDemandMilliR = 0ULL;
+        uint64_t totalSurvDemandMilliR = 0ULL;
+        uint32_t unpinnedCandidates = 0U;
+        for (uint32_t w = 0U; w < youngWordLimit; w++) {
+            uint64_t bits = atomic_load_explicit(&heap->youngRegionBitmap[w],
+                                                 memory_order_relaxed);
+            while (bits != 0ULL) {
+                uint32_t i = (w << 6) + (uint32_t)__builtin_ctzll(bits);
+                bits &= bits - 1ULL;
+                if (i >= committed)
+                    break;
+                HelixRegion *r = &heap->regions[i];
+                HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                    &r->state, memory_order_relaxed);
+                if (st != HELIX_REGION_YOUNG &&
+                    st != HELIX_REGION_YOUNG_SURVIVOR)
+                    continue;
+                size_t usedBytes =
+                    HelixRegion_UsedBytes(r, heap->heapBase, heap->regionShift);
+                if (usedBytes == 0U || HelixRegion_IsPinned(r))
+                    continue;
+                unpinnedCandidates++;
+                if (st == HELIX_REGION_YOUNG) {
+                    totalEdenDemandMilliR +=
+                        (uint64_t)HelixPolicy_RegionWeightedMilliR(
+                            usedBytes, heap->regionSize,
+                            weightedBudget.edenWeightPm);
+                } else {
+                    uint8_t rAge =
+                        atomic_load_explicit(&r->age, memory_order_relaxed);
+                    uint32_t survWPm =
+                        (rAge >= 2U) ? weightedBudget.survivorAgedWeightPm
+                                     : weightedBudget.survivorAge1WeightPm;
+                    totalSurvDemandMilliR +=
+                        (uint64_t)HelixPolicy_RegionWeightedMilliR(
+                            usedBytes, heap->regionSize, survWPm);
+                }
+            }
+        }
+        bool fitsWeighted =
+            (totalEdenDemandMilliR <= weightedBudget.usableToSpaceMilliR) &&
+            (totalSurvDemandMilliR <=
+             weightedBudget.usableToSpaceMilliR - totalEdenDemandMilliR);
+        if (!fitsWeighted || unpinnedCandidates > maxYoungCSet) {
+            needPartialWeighted = true;
+            HelixPolicy_SplitYoungWeightedBudget(
+                weightedBudget.usableToSpaceMilliR, totalEdenDemandMilliR,
+                totalSurvDemandMilliR, &edenBudgetMilliR, &survBudgetMilliR);
+        }
+    }
+
     uint32_t csetCount = 0;
     uint32_t pinnedYoungCount = 0;
     uint32_t remainingPinnedYoung = 0;
     uint32_t emptyYoungCount = 0;
     bool partialYoungCSet = false;
     size_t csetSurvInputBytes = 0U;
+    uint64_t skippedUnpinnedSurvAge2PlusBytes = 0ULL;
+    uint64_t edenAdmittedMilliR = 0ULL;
+    uint64_t survAdmittedMilliR = 0ULL;
+    uint64_t csetResWeightedMilliR = 0ULL;
     for (uint32_t w = 0U; w < youngWordLimit; w++) {
         uint64_t bits = atomic_load_explicit(&heap->youngRegionBitmap[w],
                                              memory_order_relaxed);
@@ -2418,9 +2479,44 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 continue;
             }
             bool isPinned = HelixRegion_IsPinned(r);
-            if (isPinned || csetCount >= maxYoungCSet) {
+            uint8_t rAge =
+                (st == HELIX_REGION_YOUNG_SURVIVOR)
+                    ? atomic_load_explicit(&r->age, memory_order_relaxed)
+                    : 0U;
+            uint32_t costMilliR = 0U;
+            bool overWeightedBudget = false;
+            if (!isPinned) {
+                uint32_t wPm =
+                    (st == HELIX_REGION_YOUNG)
+                        ? weightedBudget.edenWeightPm
+                        : ((rAge >= 2U) ? weightedBudget.survivorAgedWeightPm
+                                        : weightedBudget.survivorAge1WeightPm);
+                costMilliR = HelixPolicy_RegionWeightedMilliR(
+                    usedBytes, heap->regionSize, wPm);
+                if (needPartialWeighted) {
+                    if (st == HELIX_REGION_YOUNG) {
+                        overWeightedBudget =
+                            (edenAdmittedMilliR + (uint64_t)costMilliR >
+                             edenBudgetMilliR);
+                    } else {
+                        overWeightedBudget =
+                            (survAdmittedMilliR + (uint64_t)costMilliR >
+                             survBudgetMilliR);
+                    }
+                    if (overWeightedBudget && csetCount == 0U &&
+                        (weightedBudget.usableToSpaceMilliR < 1000ULL ||
+                         (uint64_t)costMilliR <=
+                             weightedBudget.usableToSpaceMilliR)) {
+                        overWeightedBudget = false;
+                    }
+                }
+            }
+            if (isPinned || csetCount >= maxYoungCSet || overWeightedBudget) {
                 if (!isPinned) {
                     partialYoungCSet = true;
+                    if (st == HELIX_REGION_YOUNG_SURVIVOR && rAge >= 2U) {
+                        skippedUnpinnedSurvAge2PlusBytes += (uint64_t)usedBytes;
+                    }
                 }
                 uintptr_t base =
                     HelixRegion_Base(heap->heapBase, heap->regionShift, i);
@@ -2518,9 +2614,23 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 remainingPinnedYoung++;
                 continue;
             }
-            if (st == HELIX_REGION_YOUNG_SURVIVOR &&
-                atomic_load_explicit(&r->age, memory_order_relaxed) >= 1U) {
-                csetSurvInputBytes += usedBytes;
+            if (st == HELIX_REGION_YOUNG) {
+                edenAdmittedMilliR += (uint64_t)costMilliR;
+                csetResWeightedMilliR +=
+                    (uint64_t)HelixPolicy_RegionWeightedMilliR(
+                        usedBytes, heap->regionSize,
+                        weightedBudget.resEdenWeightPm);
+            } else {
+                survAdmittedMilliR += (uint64_t)costMilliR;
+                uint32_t resSurvWPm = (rAge >= 2U)
+                                          ? weightedBudget.resSurvAgedWeightPm
+                                          : weightedBudget.resSurvAge1WeightPm;
+                csetResWeightedMilliR +=
+                    (uint64_t)HelixPolicy_RegionWeightedMilliR(
+                        usedBytes, heap->regionSize, resSurvWPm);
+                if (rAge >= 1U) {
+                    csetSurvInputBytes += usedBytes;
+                }
             }
             csetCount++;
         }
@@ -2584,9 +2694,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     atomic_store_explicit(&heap->lastOldGcCountOnYoungSkip, UINT64_MAX,
                           memory_order_relaxed);
 
-    uint32_t youngReserve = HelixAssist_ComputeYoungToSpaceReserve(
+    uint32_t youngReserve = HelixAssist_ComputeYoungToSpaceReserveWeighted(
         heap, committed, availFreeNow, growableR, reserveR, csetCount,
-        estSurvForReserve, toSpaceBudgetCap);
+        estSurvForReserve, toSpaceBudgetCap, csetResWeightedMilliR);
     atomic_store_explicit(&heap->activeYoungToSpaceReserve, youngReserve,
                           memory_order_release);
 
@@ -2818,6 +2928,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     uint32_t reclaimed = 0;
     uint32_t deferredYoungReclaim = 0;
     uint32_t emergencyPinnedYoung = 0;
+    uint64_t emergencyPinnedUsedBytes = 0ULL;
     size_t survAgeBytes[HELIX_MAX_PROMOTION_AGE + 1];
     size_t unpinnedSurvAgeBytes[HELIX_MAX_PROMOTION_AGE + 1];
     uint32_t survAgeRegions[HELIX_MAX_PROMOTION_AGE + 1];
@@ -2853,6 +2964,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                     reclaimed++;
                 } else {
                     emergencyPinnedYoung++;
+                    emergencyPinnedUsedBytes += (uint64_t)HelixRegion_UsedBytes(
+                        &heap->regions[i], heap->heapBase, heap->regionShift);
                     atomic_store_explicit(&heap->oldReclaimedEver, true,
                                           memory_order_release);
                     if (scrubCount == scrubCap) {
@@ -3015,30 +3128,53 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         memory_order_release);
     uint32_t instSurvPermille = 0U;
     if (csetCount > 0U) {
-        double csetBytes = (double)csetCount * (double)heap->regionSize;
-        double instSurv = (double)copiedBytes / csetBytes;
-        if (instSurv > 1.0)
-            instSurv = 1.0;
-        uint64_t instPermille = (uint64_t)(instSurv * 1000.0 + 0.5);
-        if (instPermille > 1000ULL)
-            instPermille = 1000ULL;
-        instSurvPermille = (uint32_t)instPermille;
         uint64_t prevEwma = atomic_load_explicit(&heap->youngSurvivalPermille,
                                                  memory_order_relaxed);
         uint64_t prevPeak = atomic_load_explicit(
             &heap->youngSurvivalPeakPermille, memory_order_relaxed);
-        uint64_t nextEwma = prevYoungCount == 0
-                                ? instPermille
-                                : ((prevEwma + instPermille) / 2ULL);
-        uint64_t decayedPeak = (prevPeak * 85ULL) / 100ULL;
-        uint64_t nextPeak =
-            prevYoungCount == 0
-                ? instPermille
-                : (instPermille > decayedPeak ? instPermille : decayedPeak);
+        uint64_t nextEwma = prevEwma;
+        uint64_t nextPeak = prevPeak;
+        HelixPolicy_UpdateYoungSurvivalMetrics(
+            prevYoungCount, prevEwma, prevPeak, csetCount, heap->regionSize,
+            copiedBytes, emergencyPinnedYoung, emergencyPinnedUsedBytes,
+            &instSurvPermille, &nextEwma, &nextPeak);
         atomic_store_explicit(&heap->youngSurvivalPermille, nextEwma,
                               memory_order_relaxed);
         atomic_store_explicit(&heap->youngSurvivalPeakPermille, nextPeak,
                               memory_order_relaxed);
+
+        uint64_t cohortSurvOut = 0ULL;
+        for (uint8_t a = 2U; a <= (uint8_t)HELIX_MAX_PROMOTION_AGE; a++) {
+            uint64_t add = (uint64_t)unpinnedSurvAgeBytes[a];
+            cohortSurvOut = (UINT64_MAX - cohortSurvOut < add)
+                                ? UINT64_MAX
+                                : (cohortSurvOut + add);
+        }
+        if (cohortSurvOut > skippedUnpinnedSurvAge2PlusBytes) {
+            cohortSurvOut -= skippedUnpinnedSurvAge2PlusBytes;
+        } else {
+            cohortSurvOut = 0ULL;
+        }
+        if (atomic_load_explicit(&heap->tenuringThreshold,
+                                 memory_order_relaxed) >= 2U) {
+            cohortSurvOut = (UINT64_MAX - cohortSurvOut < promotedBytes)
+                                ? UINT64_MAX
+                                : (cohortSurvOut + promotedBytes);
+        }
+        uint64_t prevSurvRetEwma = atomic_load_explicit(
+            &heap->youngSurvRetentionPermille, memory_order_relaxed);
+        uint64_t prevSurvRetPeak = atomic_load_explicit(
+            &heap->youngSurvRetentionPeakPermille, memory_order_relaxed);
+        uint64_t nextSurvRetEwma = prevSurvRetEwma;
+        uint64_t nextSurvRetPeak = prevSurvRetPeak;
+        HelixPolicy_UpdateSurvivorRetentionMetrics(
+            prevSurvRetEwma, prevSurvRetPeak, heap->regionSize,
+            (uint64_t)csetSurvInputBytes, cohortSurvOut, emergencyPinnedYoung,
+            &nextSurvRetEwma, &nextSurvRetPeak);
+        atomic_store_explicit(&heap->youngSurvRetentionPermille,
+                              nextSurvRetEwma, memory_order_relaxed);
+        atomic_store_explicit(&heap->youngSurvRetentionPeakPermille,
+                              nextSurvRetPeak, memory_order_relaxed);
     }
 
     // Dynamic Tenuring Threshold (age HELIX_PROMOTION_AGE..maxPromotionAge):
