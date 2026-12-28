@@ -305,6 +305,150 @@ else
 fi
 
 echo ""
+echo "=== [Static Gate 6b2] Async-Signal-Safe StackTrace & SymbolTable Whitebox Check ==="
+if [[ "$HOST_OS" == "windows" ]]; then
+  echo "  [INFO] Skipping POSIX libunwind stacktrace_signal_test on Windows host."
+else
+  ST_DIR="$TMPWORK/stacktrace_gate"
+  mkdir -p "$ST_DIR"
+  CXX_CAND="${CXX:-}"
+  if [[ -z "$CXX_CAND" ]]; then
+    CC_BASE="$(basename "$CC")"
+    CXX_TRY=""
+    case "$CC_BASE" in
+      *clang*) CXX_TRY="$(dirname "$CC")/${CC_BASE/clang/clang++}" ;;
+      *gcc*)   CXX_TRY="$(dirname "$CC")/${CC_BASE/gcc/g++}" ;;
+    esac
+    if [[ -n "$CXX_TRY" && "$CXX_TRY" != "$CC" && -x "$CXX_TRY" ]]; then
+      CXX_CAND="$CXX_TRY"
+    else
+      CXX_CAND="$(command -v clang++ || command -v g++ || command -v c++ || true)"
+    fi
+  fi
+  if [[ -z "$CXX_CAND" ]]; then
+    echo "FAIL [Static Gate 6b2]: C++ compiler (clang++/c++) required to build vendored libunwind." >&2
+    exit 1
+  fi
+  ST_CFLAGS=(
+    -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -fno-omit-frame-pointer
+    -D_LIBUNWIND_IS_NATIVE_ONLY -DSCALANATIVE_MULTITHREADING_ENABLED
+    -I"$ROOT/nativelib/src/main/resources/scala-native"
+    -I"$ROOT/nativelib/src/main/resources/scala-native/gc"
+    -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind"
+  )
+  "$CC" "${ST_CFLAGS[@]}" -c "$ROOT/nativelib/src/main/resources/scala-native/StackTrace.c" -o "$ST_DIR/StackTrace.o"
+  "$CC" "${ST_CFLAGS[@]}" -c "$ROOT/nativelib/src/main/resources/scala-native/symbolTable.c" -o "$ST_DIR/symbolTable.o"
+  "$CC" "${ST_CFLAGS[@]}" -c "$ROOT/nativelib/src/main/resources/scala-native/platform/posix/unwind.c" -o "$ST_DIR/unwind.o"
+  "$CC" "${ST_CFLAGS[@]}" -c "$ROOT/nativelib/src/main/resources/scala-native/stackOverflowGuards.c" -o "$ST_DIR/stackOverflowGuards.o"
+  "$CC" "${ST_CFLAGS[@]}" -S -emit-llvm "$ROOT/nativelib/src/main/resources/scala-native/stackOverflowGuards.c" -o "$ST_DIR/stackOverflowGuards.ll"
+
+  SYM_P=""
+  if [[ "$HOST_OS" == "darwin" ]]; then
+    SYM_P="_"
+  fi
+  ST_NM_OUT="$("$NM_BIN" -u "$ST_DIR/StackTrace.o" "$ST_DIR/symbolTable.o" "$ST_DIR/unwind.o")"
+  ST_FORBIDDEN="$(printf '%s\n' "$ST_NM_OUT" | grep -E "(^|[[:space:]])${SYM_P}((v?f|v?sn|v?s|v?d)?printf|puts|fputs|fputc|putc|fwrite|fflush|flockfile|perror|malloc|calloc|realloc|free|exit|pthread_(mutex|rwlock|once)[A-Za-z0-9_]*)(@|$)" || true)"
+  if [[ -n "$ST_FORBIDDEN" ]]; then
+    echo "FAIL [Static Gate 6b2]: Non-async-signal-safe symbols in StackTrace/symbolTable/unwind objects:" >&2
+    echo "$ST_FORBIDDEN" >&2
+    exit 1
+  fi
+
+  # Transitive LLVM IR call-graph check on @stackOverflowHandler in stackOverflowGuards.c
+  # (isolating the signal handler closure from non-signal startup/close malloc/free/perror/exit).
+  "$PYTHON" - "$ST_DIR/stackOverflowGuards.ll" <<'PY'
+import re, sys
+from collections import deque
+from pathlib import Path
+
+ir = Path(sys.argv[1]).read_text()
+defs = {}
+cur_fn = None
+def_re = re.compile(r"^define\b[^@]*@([A-Za-z0-9_.$]+)\(")
+call_re = re.compile(r'\bcall\b[^@]*@"?(?:\\01_?)?([A-Za-z0-9_.$]+)"?\(')
+for line in ir.splitlines():
+    m = def_re.match(line)
+    if m:
+        cur_fn = m.group(1)
+        defs.setdefault(cur_fn, set())
+        continue
+    if cur_fn is not None:
+        if line.startswith("}"):
+            cur_fn = None
+            continue
+        for cm in call_re.finditer(line):
+            defs[cur_fn].add(cm.group(1))
+
+if "stackOverflowHandler" not in defs:
+    sys.stderr.write("FAIL [Static Gate 6b2]: @stackOverflowHandler not found in stackOverflowGuards.ll\n")
+    sys.exit(1)
+
+forbidden_re = re.compile(
+    r"^((v?f|v?sn|v?s|v?d)?printf|puts|fputs|fputc|putc|fwrite|fflush|flockfile|"
+    r"perror|malloc|calloc|realloc|free|exit|pthread_(mutex|rwlock|once)[A-Za-z0-9_]*)$"
+)
+seen = {"stackOverflowHandler"}
+q = deque(["stackOverflowHandler"])
+bad = []
+while q:
+    fn = q.popleft()
+    for callee in sorted(defs.get(fn, ())):
+        clean = callee
+        if forbidden_re.match(clean):
+            bad.append(f"{fn} -> {callee}")
+        if callee in defs and callee not in seen:
+            seen.add(callee)
+            q.append(callee)
+if bad:
+    sys.stderr.write("FAIL [Static Gate 6b2]: Non-async-signal-safe call(s) reachable from stackOverflowHandler:\n")
+    for b in bad:
+        sys.stderr.write("  " + b + "\n")
+    sys.exit(1)
+PY
+
+  "$CXX_CAND" -std=c++14 -O2 -fno-exceptions -fno-rtti -fno-omit-frame-pointer \
+    -D_LIBUNWIND_IS_NATIVE_ONLY \
+    -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
+    -c "$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind/libunwind.cpp" \
+    -o "$ST_DIR/libunwind.o"
+  "$CXX_CAND" -std=c++14 -O2 -fno-exceptions -fno-rtti -fno-omit-frame-pointer \
+    -D_LIBUNWIND_IS_NATIVE_ONLY \
+    -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
+    -c "$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind/Unwind-EHABI.cpp" \
+    -o "$ST_DIR/Unwind-EHABI.o"
+  "$CC" -std=gnu11 -O2 -fno-omit-frame-pointer -D_LIBUNWIND_IS_NATIVE_ONLY \
+    -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
+    -c "$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind/UnwindLevel1.c" \
+    -o "$ST_DIR/UnwindLevel1.o"
+  "$CC" -O2 -fno-omit-frame-pointer -D_LIBUNWIND_IS_NATIVE_ONLY \
+    -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
+    -c "$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind/UnwindRegistersSave.S" \
+    -o "$ST_DIR/UnwindRegistersSave.o"
+  "$CC" -O2 -fno-omit-frame-pointer -D_LIBUNWIND_IS_NATIVE_ONLY \
+    -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
+    -c "$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind/UnwindRegistersRestore.S" \
+    -o "$ST_DIR/UnwindRegistersRestore.o"
+
+  ST_EXPORT_FLAGS=(-rdynamic)
+  if [[ "$HOST_OS" == "darwin" ]]; then
+    ST_EXPORT_FLAGS=(-Wl,-export_dynamic)
+  fi
+  ST_LINK_LOG="$ST_DIR/st_link.log"
+  ST_BIN="$ST_DIR/stacktrace_signal_test"
+  if ! "$CC" "${ST_CFLAGS[@]}" "${ST_EXPORT_FLAGS[@]}" \
+    "$ROOT/nativelib/src/test/c/stacktrace_signal_test.c" \
+    "$ST_DIR/StackTrace.o" "$ST_DIR/symbolTable.o" "$ST_DIR/unwind.o" \
+    "$ST_DIR/libunwind.o" "$ST_DIR/Unwind-EHABI.o" "$ST_DIR/UnwindLevel1.o" \
+    "$ST_DIR/UnwindRegistersSave.o" "$ST_DIR/UnwindRegistersRestore.o" \
+    -ldl -lpthread -o "$ST_BIN" >"$ST_LINK_LOG" 2>&1; then
+    cat "$ST_LINK_LOG" >&2
+    exit 1
+  fi
+  helix_check_linker_warnings "$ST_LINK_LOG" "stacktrace_signal_test"
+  "$ST_BIN"
+fi
+
+echo ""
 echo "=== [Static Gate 6c] STW/TTSP Forensic Classifier & Regression Gate Self-Test ==="
 "$PYTHON" "$ROOT/scripts/check-helix-ttsp-gate.py" --self-test
 

@@ -13,7 +13,6 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 
 #include "symbolTable.h"
@@ -160,21 +159,40 @@ static bool exportedCloser(const Dl_info *info, size_t ip, size_t tableOffset) {
                ip - tableOffset;
 }
 
-// Names ip as <file>+0x<offset>
+// Names ip as <file>+0x<offset> without stdio/snprintf (async-signal-safe).
 static int moduleOffsetName(const Dl_info *info, size_t ip, char *buffer,
                             size_t length, size_t *offset) {
+    if (length == 0) {
+        return UNW_EINVAL;
+    }
     buffer[0] = '\0';
-    if (info->dli_fname == NULL || info->dli_fbase == NULL) {
+    if (info->dli_fname == NULL || info->dli_fbase == NULL ||
+        ip < (size_t)(uintptr_t)info->dli_fbase) {
         return UNW_ENOINFO;
     }
     const char *name = strrchr(info->dli_fname, '/');
     name = name != NULL ? name + 1 : info->dli_fname;
-    int len = snprintf(buffer, length, "%s+0x%zx", name,
-                       (size_t)(ip - (uintptr_t)info->dli_fbase));
-    if (len < 0 || (size_t)len >= length) {
+    size_t nameLen = strlen(name);
+    size_t rva = ip - (size_t)(uintptr_t)info->dli_fbase;
+    static const char kHex[16] = {'0', '1', '2', '3', '4', '5', '6', '7',
+                                  '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
+    char hexDigits[sizeof(size_t) * 2];
+    size_t hexLen = 0;
+    do {
+        hexDigits[sizeof(hexDigits) - 1 - hexLen] = kHex[rva & 0xFU];
+        rva >>= 4;
+        hexLen++;
+    } while (rva != 0);
+
+    if (nameLen >= length || 3 + hexLen >= length - nameLen) {
         buffer[0] = '\0';
         return UNW_ENOINFO;
     }
+    memcpy(buffer, name, nameLen);
+    memcpy(buffer + nameLen, "+0x", 3);
+    memcpy(buffer + nameLen + 3, hexDigits + (sizeof(hexDigits) - hexLen),
+           hexLen);
+    buffer[nameLen + 3 + hexLen] = '\0';
     if (offset != NULL) {
         *offset = 0;
     }

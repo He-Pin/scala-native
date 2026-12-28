@@ -473,4 +473,22 @@ void test_young_full_scan_flag_and_cold_start_budget_safety(void);
 void test_pinned_vt_convergence_root_gate_and_pthread_handoff(void);
 void test_sched_seed_deterministic_tape_and_concurrent_gc(void);
 
+typedef struct HelixTestMockFrame {
+    size_t pc;
+    int byIpRc;
+    const char *byIpSym;
+    size_t byIpOffset;
+    int procNameRc;
+    const char *procNameSym;
+    size_t procNameOffset;
+} HelixTestMockFrame;
+
+typedef void (*HelixTestUnwindStepHookFn)(int stepIndex);
+
+void helixTestConfigureMockUnwind(const HelixTestMockFrame *frames,
+                                  int frameCount,
+                                  HelixTestUnwindStepHookFn stepHook);
+
+void test_stacktrace_signal_safe_formatter_and_fallback(void);
+
 #endif // HELIX_TEST_COMMON_H

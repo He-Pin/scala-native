@@ -284,6 +284,8 @@ static const HelixTestEntry kHelixTests[] = {
     {"verify_policy",
      "test_pinned_vt_convergence_root_gate_and_pthread_handoff",
      test_pinned_vt_convergence_root_gate_and_pthread_handoff},
+    {"verify_policy", "test_stacktrace_signal_safe_formatter_and_fallback",
+     test_stacktrace_signal_safe_formatter_and_fallback},
 };
 
 static bool g_bootNocacheEnabled = false;

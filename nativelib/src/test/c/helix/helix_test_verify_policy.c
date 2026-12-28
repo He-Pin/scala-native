@@ -8109,6 +8109,7 @@ NOINLINE void test_pinned_vt_convergence_root_gate_and_pthread_handoff(void) {
         &helixHeap.oldTriggerMinRegions, memory_order_acquire);
     GC_ObjectTracerFn *savedTracer =
         atomic_load_explicit(&helixHeap.objectTracer, memory_order_acquire);
+    atomic_store_explicit(&helixHeap.objectTracer, NULL, memory_order_release);
     helixHeap.maxPromotionAge = 8U;
     atomic_store_explicit(&helixHeap.tenuringThreshold, 8U,
                           memory_order_release);
@@ -8373,4 +8374,198 @@ NOINLINE void test_pinned_vt_convergence_root_gate_and_pthread_handoff(void) {
     printf("  [Test 109] PASS (pinned-Young 3-cycle convergence, zero-lag "
            "youngCleanHandle fast path, runtimeClassPool clamping, STW root "
            "gate & movable StableRef pthread handoff OK)\n");
+}
+
+// =============================================================================
+// Test 111: Lock-Free Async-Signal-Safe StackTrace Formatter, 3-Tier Symbol
+//           Fallback (Zero Dropped Frames), Reentrancy Guard & 4-Thread TSan
+// =============================================================================
+#include "StackTrace.h"
+
+#ifndef _WIN32
+static SN_ThreadLocal int test111ReentrantFd = -1;
+static SN_ThreadLocal int test111ReentrantHookHits = 0;
+
+static void test111ReentrantStepHook(int stepIndex) {
+    if (stepIndex == 1 && test111ReentrantFd >= 0) {
+        test111ReentrantHookHits++;
+        int savedErr = errno;
+        errno = EBUSY;
+        // Simulate nested signal handler re-entering StackTrace on same thread:
+        // must detect g_stackTraceOwner == selfTag immediately, write 0 bytes,
+        // preserve errno, and leave outer walk intact.
+        StackTrace_PrintStackTraceToFd(test111ReentrantFd);
+        assert(errno == EBUSY);
+        errno = savedErr;
+    }
+}
+
+static size_t test111ReadAllFd(int fd, char *buf, size_t cap) {
+    assert(lseek(fd, 0, SEEK_SET) == 0);
+    size_t total = 0U;
+    while (total + 1U < cap) {
+        ssize_t n = read(fd, buf + total, cap - 1U - total);
+        if (n > 0) {
+            total += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    buf[total] = '\0';
+    return total;
+}
+
+static size_t test111CountSubstr(const char *hay, const char *needle) {
+    size_t c = 0U;
+    size_t nlen = strlen(needle);
+    const char *p = hay;
+    while ((p = strstr(p, needle)) != NULL) {
+        c++;
+        p += nlen;
+    }
+    return c;
+}
+
+static void *test111ConcurrentWorker(void *arg) {
+    int fd = *(const int *)arg;
+    HelixTestMockFrame localFrames[4] = {
+        {0x401000U, 0, "_SM11app.Worker$D4stepE", 0x18U, -1, NULL, 0U},
+        {0x402000U, 0, "app_bin+0x2000", 0U, -1, NULL, 0U},
+        {0x403000U, -1, NULL, 0U, 0, "c_runtime_entry", 0x44U},
+        {0x404abcU, -1, NULL, 0U, -1, NULL, 0U},
+    };
+    helixTestConfigureMockUnwind(localFrames, 4, NULL);
+    for (int iter = 0; iter < 24; iter++) {
+        StackTrace_PrintStackTraceToFd(fd);
+    }
+    helixTestConfigureMockUnwind(NULL, 0, NULL);
+    return NULL;
+}
+#endif
+
+NOINLINE void test_stacktrace_signal_safe_formatter_and_fallback(void) {
+    printf("[Test 111] Lock-Free Async-Signal-Safe StackTrace Formatter, "
+           "3-Tier Fallback & Reentrancy Guard...\n");
+#ifdef _WIN32
+    StackTrace_PrintStackTraceToFd(-1);
+    printf("  [Test 111] PASS (Windows negative-fd guard OK)\n");
+#else
+    // 1. 3-tier resolution + same-thread signal reentrancy + errno
+    // preservation:
+    //    - Frame 0: SCALANATIVE_SYMBOL_TABLE hit with non-zero offset
+    //    - Frame 1: module+0x<rva> hit with offset == 0 + nested reentrancy!
+    //    - Frame 2: get_proc_name_by_ip miss -> cursor get_proc_name fallback
+    //    - Frame 3: both miss -> raw 0x<hex_pc> fallback (ZERO dropped frames!)
+    {
+        HelixTestMockFrame frames[4] = {
+            {0x550010U, 0, "_SM16scala.AppObject$D4mainE", 0x2cU, -1, NULL, 0U},
+            {0x550080U, 0, "my_service+0x8080", 0U, -1, NULL, 0U},
+            {0x550120U, -1, NULL, 0U, 0, "dladdr_cursor_fallback", 0xcU},
+            {0x7f00deadU, -1, NULL, 0U, -1, NULL, 0U},
+        };
+        FILE *outerTmp = tmpfile();
+        FILE *innerTmp = tmpfile();
+        assert(outerTmp != NULL && innerTmp != NULL);
+        int outerFd = fileno(outerTmp);
+        int innerFd = fileno(innerTmp);
+        test111ReentrantFd = innerFd;
+        test111ReentrantHookHits = 0;
+
+        helixTestConfigureMockUnwind(frames, 4, test111ReentrantStepHook);
+        errno = EAGAIN;
+        StackTrace_PrintStackTraceToFd(outerFd);
+        assert(errno == EAGAIN);
+        assert(test111ReentrantHookHits == 1);
+        test111ReentrantFd = -1;
+        helixTestConfigureMockUnwind(NULL, 0, NULL);
+
+        char innerBuf[128];
+        assert(test111ReadAllFd(innerFd, innerBuf, sizeof(innerBuf)) == 0U);
+
+        char outerBuf[2048];
+        size_t n = test111ReadAllFd(outerFd, outerBuf, sizeof(outerBuf));
+        assert(n > 0U);
+        const char *expected = "\tat _SM16scala.AppObject$D4mainE+0x2c\n"
+                               "\tat my_service+0x8080\n"
+                               "\tat dladdr_cursor_fallback+0xc\n"
+                               "\tat 0x7f00dead\n";
+        assert(strcmp(outerBuf, expected) == 0);
+        fclose(innerTmp);
+        fclose(outerTmp);
+    }
+
+    // 2. Exact MaxFrames (128) boundary, 131-frame summary, and 5000-step
+    //    runaway cycle cap (4096 -> "... and 3968+ more").
+    {
+        FILE *tmp128 = tmpfile();
+        assert(tmp128 != NULL);
+        helixTestConfigureMockUnwind(NULL, 128, NULL);
+        StackTrace_PrintStackTraceToFd(fileno(tmp128));
+        char *buf = (char *)malloc(65536U);
+        assert(buf != NULL);
+        assert(test111ReadAllFd(fileno(tmp128), buf, 65536U) > 0U);
+        assert(test111CountSubstr(buf, "\tat ") == 128U);
+        assert(strstr(buf, "... and ") == NULL);
+        fclose(tmp128);
+
+        FILE *tmp131 = tmpfile();
+        assert(tmp131 != NULL);
+        helixTestConfigureMockUnwind(NULL, 131, NULL);
+        StackTrace_PrintStackTraceToFd(fileno(tmp131));
+        assert(test111ReadAllFd(fileno(tmp131), buf, 65536U) > 0U);
+        assert(test111CountSubstr(buf, "\tat ") == 128U);
+        assert(strstr(buf, "\t... and 3 more\n") != NULL);
+        fclose(tmp131);
+
+        FILE *tmp5000 = tmpfile();
+        assert(tmp5000 != NULL);
+        helixTestConfigureMockUnwind(NULL, 5000, NULL);
+        StackTrace_PrintStackTraceToFd(fileno(tmp5000));
+        assert(test111ReadAllFd(fileno(tmp5000), buf, 65536U) > 0U);
+        assert(test111CountSubstr(buf, "\tat ") == 128U);
+        assert(strstr(buf, "\t... and 3968+ more\n") != NULL);
+        fclose(tmp5000);
+
+        helixTestConfigureMockUnwind(NULL, 0, NULL);
+        free(buf);
+    }
+
+    // 3. 4-thread TSan concurrent contention on shared fd: zero torn lines.
+    {
+        FILE *tmpMt = tmpfile();
+        assert(tmpMt != NULL);
+        int fd = fileno(tmpMt);
+        pthread_t th[4];
+        for (int i = 0; i < 4; i++) {
+            assert(pthread_create(&th[i], NULL, test111ConcurrentWorker, &fd) ==
+                   0);
+        }
+        for (int i = 0; i < 4; i++) {
+            assert(pthread_join(th[i], NULL) == 0);
+        }
+        char *buf = (char *)malloc(65536U);
+        assert(buf != NULL);
+        size_t n = test111ReadAllFd(fd, buf, 65536U);
+        fclose(tmpMt);
+        assert(n > 0U && buf[n - 1U] == '\n');
+        size_t lineCount = 0U;
+        const char *p = buf;
+        while (*p != '\0') {
+            assert(*p == '\t');
+            const char *nl = strchr(p, '\n');
+            assert(nl != NULL);
+            for (const char *c = p + 1; c < nl; c++) {
+                assert(*c != '\t');
+            }
+            lineCount++;
+            p = nl + 1;
+        }
+        assert(lineCount == 4U * 24U * 4U);
+        free(buf);
+    }
+    printf("  [Test 111] PASS (3-tier symbol/PC fallback, 0 dropped frames, "
+           "reentrancy guard, 128/4096 caps & 4-thread TSan contention OK)\n");
+#endif
 }
