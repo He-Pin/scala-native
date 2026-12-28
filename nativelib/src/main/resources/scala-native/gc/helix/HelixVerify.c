@@ -98,6 +98,7 @@ static inline void verifySyncStressActionBit(const HelixHeap *heap,
 
 void HelixVerify_InitFromEnv(HelixHeap *heap) {
     HelixLockdep_InitFromEnv();
+    HelixSched_InitFromEnv();
     HelixStressMode stressMode = verifyParseStressEnv();
     uint32_t qCap =
         verifyParseU32Env("GC_HELIX_QUARANTINE", HELIX_QUARANTINE_MAX_CAP);
@@ -578,9 +579,16 @@ void HelixVerify_EnsureRegionWritable(const HelixHeap *heap,
 }
 
 void HelixVerify_RacePointSlow(HelixHeap *heap) {
-    uint64_t n = atomic_fetch_add_explicit(&heap->racePointsHit, 1ULL,
-                                           memory_order_relaxed) +
-                 1ULL;
+    uint64_t n = 0ULL;
+    if (heap != NULL) {
+        n = atomic_fetch_add_explicit(&heap->racePointsHit, 1ULL,
+                                      memory_order_relaxed) +
+            1ULL;
+    }
+    if (HelixSched_IsEnabled()) {
+        HelixSched_PerturbSlow(HELIX_SCHED_SITE_RACE_POINT);
+        return;
+    }
     if ((n & 7ULL) == 0ULL) {
         Helix_MicroYield();
     }

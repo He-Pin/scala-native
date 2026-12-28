@@ -7,6 +7,7 @@
 #if HELIX_LOCKDEP_ACTIVE
 
 #include "HelixConstants.h"
+#include "HelixSwar.h"
 #include "HelixSyncPrimitives.h"
 #include <stdatomic.h>
 #include <stdio.h>
@@ -34,6 +35,7 @@ typedef struct HelixLockdepTls {
     uint8_t heldIds[HELIX_LOCKDEP_MAX_HELD];
     uint8_t heldShared[HELIX_LOCKDEP_MAX_HELD];
     uint8_t heldRecur[HELIX_LOCKDEP_MAX_HELD];
+    uint32_t rawHeldCount;
     uint8_t depth;
     bool expectViolation;
     HelixLockdepError lastError;
@@ -109,10 +111,7 @@ helixLockdepFailCold(HelixLockdepError err, const char *msg, const void *lockA,
 }
 
 static inline uint32_t helixLockdepHashKey(uintptr_t key) {
-    uint64_t x = (uint64_t)key >> 3U;
-    x ^= x >> 33U;
-    x *= 0xFF51AFD7ED558CCDULL;
-    x ^= x >> 33U;
+    uint64_t x = HelixSwar_MixPtr((const void *)key);
     return (uint32_t)(x % (HELIX_LOCKDEP_SLOTS - 1U)) + 1U;
 }
 
@@ -218,6 +217,7 @@ void HELIX_CALLS_CHECKED HelixLockdep_AfterForkChild(void) {
                                   memory_order_relaxed);
         }
     }
+    g_lockdepTls.rawHeldCount = 0U;
     g_lockdepTls.depth = 0U;
     g_lockdepTls.expectViolation = false;
     g_lockdepTls.lastError = HELIX_LOCKDEP_OK;
@@ -351,11 +351,18 @@ void HELIX_CALLS_CHECKED HelixLockdep_AfterLock(const void *lockPtr,
                                                 bool isSharedRead,
                                                 bool allowRecursive) {
     (void)isTryLock;
-    uint32_t mode = helixLockdepGetMode();
-    if (mode == HELIX_LD_MODE_OFF || lockPtr == NULL) {
+    if (lockPtr == NULL) {
         return;
     }
     HelixLockdepTls *tls = &g_lockdepTls;
+    // Physical OS lock acquisition already succeeded before `AfterLock` was
+    // entered; count it unconditionally so `rawHeldCount` never underflows or
+    // reports 0 locks held even if `WARN` or `expectViolation` returns early.
+    tls->rawHeldCount++;
+    uint32_t mode = helixLockdepGetMode();
+    if (mode == HELIX_LD_MODE_OFF) {
+        return;
+    }
     for (uint8_t i = 0U; i < tls->depth; i++) {
         if (tls->heldPtrs[i] == lockPtr) {
             if (!helixLockdepCanReenterSlot(tls, i, isSharedRead,
@@ -391,15 +398,24 @@ void HELIX_CALLS_CHECKED HelixLockdep_AfterLock(const void *lockPtr,
 }
 
 bool HELIX_CALLS_CHECKED HelixLockdep_BeforeUnlock(const void *lockPtr) {
-    uint32_t mode = helixLockdepGetMode();
-    if (mode == HELIX_LD_MODE_OFF || lockPtr == NULL) {
+    if (lockPtr == NULL) {
         return true;
     }
     HelixLockdepTls *tls = &g_lockdepTls;
+    uint32_t mode = helixLockdepGetMode();
+    if (mode == HELIX_LD_MODE_OFF) {
+        if (tls->rawHeldCount > 0U) {
+            tls->rawHeldCount--;
+        }
+        return true;
+    }
     for (int i = (int)tls->depth - 1; i >= 0; i--) {
         if (tls->heldPtrs[i] == lockPtr) {
             if (tls->heldRecur[i] > 1U) {
                 tls->heldRecur[i]--;
+                if (tls->rawHeldCount > 0U) {
+                    tls->rawHeldCount--;
+                }
                 return true;
             }
             for (uint8_t j = (uint8_t)i; j + 1U < tls->depth; j++) {
@@ -409,6 +425,9 @@ bool HELIX_CALLS_CHECKED HelixLockdep_BeforeUnlock(const void *lockPtr) {
                 tls->heldRecur[j] = tls->heldRecur[j + 1U];
             }
             tls->depth--;
+            if (tls->rawHeldCount > 0U) {
+                tls->rawHeldCount--;
+            }
             return true;
         }
     }
@@ -419,11 +438,17 @@ bool HELIX_CALLS_CHECKED HelixLockdep_BeforeUnlock(const void *lockPtr) {
 }
 
 bool HELIX_CALLS_CHECKED HelixLockdep_BeforeCondWait(const void *lockPtr) {
-    uint32_t mode = helixLockdepGetMode();
-    if (mode == HELIX_LD_MODE_OFF || lockPtr == NULL) {
+    if (lockPtr == NULL) {
         return true;
     }
     HelixLockdepTls *tls = &g_lockdepTls;
+    uint32_t mode = helixLockdepGetMode();
+    if (mode == HELIX_LD_MODE_OFF) {
+        if (tls->rawHeldCount > 0U) {
+            tls->rawHeldCount--;
+        }
+        return true;
+    }
     for (int i = (int)tls->depth - 1; i >= 0; i--) {
         if (tls->heldPtrs[i] == lockPtr) {
             if (UNLIKELY(tls->heldRecur[i] > 1U || tls->heldShared[i] != 0U)) {
@@ -462,6 +487,9 @@ bool HELIX_CALLS_CHECKED HelixLockdep_BeforeCondWait(const void *lockPtr) {
                 tls->depth++;
                 return false;
             }
+            if (tls->rawHeldCount > 0U) {
+                tls->rawHeldCount--;
+            }
             return true;
         }
     }
@@ -472,8 +500,7 @@ bool HELIX_CALLS_CHECKED HelixLockdep_BeforeCondWait(const void *lockPtr) {
 }
 
 void HELIX_CALLS_CHECKED HelixLockdep_AfterCondWait(const void *lockPtr) {
-    uint32_t mode = helixLockdepGetMode();
-    if (mode == HELIX_LD_MODE_OFF || lockPtr == NULL) {
+    if (lockPtr == NULL) {
         return;
     }
     HelixLockdep_AfterLock(lockPtr, false, false, false);
@@ -559,6 +586,14 @@ void HELIX_CALLS_CHECKED HelixLockdep_AssertNoLocksHeld(const char *site) {
 
 uint32_t HELIX_CALLS_CHECKED HelixLockdep_HeldDepth(void) {
     return (uint32_t)g_lockdepTls.depth;
+}
+
+uint32_t HELIX_CALLS_CHECKED HelixLockdep_RawHeldCount(void) {
+    return g_lockdepTls.rawHeldCount;
+}
+
+bool HELIX_CALLS_CHECKED HelixLockdep_IsExpectingViolation(void) {
+    return g_lockdepTls.expectViolation;
 }
 
 bool HELIX_CALLS_CHECKED HelixLockdep_BeginExpectViolation(void) {

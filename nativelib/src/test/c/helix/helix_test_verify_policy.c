@@ -1286,7 +1286,8 @@ test_wave2b1_memory_control_cgroup_softmax_pretouch_and_epsilon(void) {
 
         uint32_t hostPm =
             HelixMemoryControl_QueryFreeHostMemPermille(&helixHeap);
-        assert(hostPm > 0U && hostPm <= 1000U);
+        // 0 is a valid answer on a host that is almost out of memory.
+        assert(hostPm <= 1000U);
 
         // Compact + shrink tail first so TryGrow(8U) has guaranteed headroom.
         HelixCollector_CollectFullSTW(&helixHeap, true, false);

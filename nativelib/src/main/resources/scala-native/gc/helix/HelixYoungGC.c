@@ -929,7 +929,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                     }
                 }
 
-            scan_card_now: {
+            scan_card_now : {
                 uint8_t snapVal = heap->cardSnapshot[c];
                 if (snapVal != HELIX_CARD_CLEAN) {
                     heap->cardSnapshot[c] = HELIX_CARD_CLEAN;

@@ -6187,3 +6187,293 @@ NOINLINE void test_nocache_slow_path_direct_through_concurrent(void) {
            "verified across concurrent Young+Old GC)\n",
            (unsigned long long)slow0, (unsigned long long)slowEnd);
 }
+
+// =============================================================================
+// Test 110: Seeded Concurrency Schedule Perturbation (`GC_HELIX_SCHED_SEED`) &
+//           Bijective `HelixSwar_Mix64` Avalanche
+// =============================================================================
+#if HELIX_SCHED_ACTIVE
+typedef struct SchedSeedWorkerCtx {
+    uint32_t workerIdx;
+    helix_mutex_t *sharedLock;
+    helix_cond_t *sharedCond;
+    uint32_t *readyCount;
+    _Atomic(uint32_t) *goFlag;
+    HelixAtomicRef_t *rootHead;
+    HelixAtomicRef_t *rootArr;
+    atomic_bool done;
+} SchedSeedWorkerCtx;
+
+static NOINLINE void *schedSeedMutatorMain(void *arg) {
+    SchedSeedWorkerCtx *ctx = (SchedSeedWorkerCtx *)arg;
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    helix_mutex_lock(ctx->sharedLock);
+    ctx->readyCount[0]++;
+    if (ctx->readyCount[0] == 4U) {
+        helix_cond_broadcast(ctx->sharedCond);
+    }
+    while (atomic_load_explicit(ctx->goFlag, memory_order_acquire) == 0U) {
+        helix_cond_timedwait_ns(ctx->sharedCond, ctx->sharedLock, 2000000ULL);
+    }
+    helix_mutex_unlock(ctx->sharedLock);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+
+    const uint64_t idBase = 1070000ULL + (uint64_t)ctx->workerIdx * 10000ULL;
+    for (uint32_t i = 0U; i < 128U; i++) {
+        TestNode *n = allocNode(idBase + i);
+        TestNode *prev = (TestNode *)helixLoadRef(ctx->rootHead);
+        if (prev != NULL && (i % 5U) != 0U) {
+            helixStoreRef(&n->next, prev);
+        }
+        ArrayHeader *leaf = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, 32U + (i % 7U) * 16U, 1U);
+        ((uint8_t *)(leaf + 1))[0] = (uint8_t)(0x5CU ^ (uint8_t)ctx->workerIdx);
+        helixStoreRef(&n->aux, leaf);
+        helixStoreRef(ctx->rootHead, n);
+
+        if ((i & 3U) == 0U) {
+            scalanative_GC_set_mutator_thread_state(
+                GC_MutatorThreadState_Unmanaged);
+            helix_mutex_lock(ctx->sharedLock);
+            helix_cond_signal(ctx->sharedCond);
+            helix_mutex_unlock(ctx->sharedLock);
+            scalanative_GC_set_mutator_thread_state(
+                GC_MutatorThreadState_Managed);
+            HELIX_RACE_POINT(&helixHeap);
+        }
+        if ((i & 7U) == 0U) {
+            ArrayHeader *oa = (ArrayHeader *)scalanative_GC_alloc_array(
+                objArrayRtti, 4U, sizeof(HelixRef_t));
+            HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(oa + 1);
+            helixStoreRef(&slots[0], n);
+            helixStoreRef(ctx->rootArr, oa);
+            HELIX_RACE_POINT(&helixHeap);
+        }
+        if ((i % 16U) == 0U) {
+            scalanative_GC_yield();
+        }
+    }
+    atomic_store_explicit(&ctx->done, true, memory_order_release);
+    return NULL;
+}
+#endif
+
+NOINLINE void test_sched_seed_deterministic_tape_and_concurrent_gc(void) {
+    printf("[Test 110] Seeded Concurrency Schedule Perturbation "
+           "(HelixSched + HelixSwar_Mix64)...\n");
+
+    // 1. Verify `HelixSwar_Mix64` fixed-point zero & 64-bit single-bit flip
+    //    avalanche across all 64 bit positions (including low-order mask bits).
+    assert(HelixSwar_Mix64(0ULL) == 0ULL);
+    const uint64_t baseWord = 0x123456789ABCDEF0ULL;
+    const uint64_t baseMix = HelixSwar_Mix64(baseWord);
+    assert(baseMix != 0ULL && baseMix != baseWord);
+    for (uint32_t bit = 0U; bit < 64U; bit++) {
+        uint64_t flipped = HelixSwar_Mix64(baseWord ^ (1ULL << bit));
+        uint64_t diff = baseMix ^ flipped;
+        assert(diff != 0ULL);
+        uint32_t changedBits = HelixSwar_Popcount64(diff);
+        assert(changedBits >= 16U);
+    }
+    const void *pA = (const void *)(uintptr_t)0x10000008ULL;
+    const void *pB = (const void *)(uintptr_t)0x10000010ULL;
+    assert((HelixSwar_MixPtr(pA) & 63ULL) != (HelixSwar_MixPtr(pB) & 63ULL));
+
+#if HELIX_SCHED_ACTIVE
+    const uint64_t savedSeed = HelixSched_GetSeed();
+    assert(HelixLockdep_HeldDepth() == 0U);
+    assert(HelixLockdep_RawHeldCount() == 0U);
+
+    // 2. Verify `HelixLockdep_RawHeldCount` tracks standard, recursive, and
+    //    rwlock acquisitions accurately so `HelixSched` never yields under a
+    //    held lock.
+    helix_mutex_t mPlain;
+    mutex_t mRec;
+    helix_mutex_init(&mPlain);
+    assert(mutex_init(&mRec));
+    helix_mutex_lock(&mPlain);
+    assert(HelixLockdep_RawHeldCount() == 1U);
+    assert(mutex_lock(&mRec));
+    assert(HelixLockdep_RawHeldCount() == 2U);
+    assert(mutex_lock(&mRec));
+    assert(HelixLockdep_RawHeldCount() == 3U);
+    assert(mutex_unlock(&mRec));
+    assert(HelixLockdep_RawHeldCount() == 2U);
+    assert(mutex_unlock(&mRec));
+    assert(HelixLockdep_RawHeldCount() == 1U);
+    helix_mutex_unlock(&mPlain);
+    assert(HelixLockdep_RawHeldCount() == 0U);
+    (void)HelixLockdep_RetireLock((const void *)&mRec);
+#ifdef _WIN32
+    CloseHandle(mRec);
+#else
+    pthread_mutex_destroy(&mRec);
+#endif
+    helix_mutex_destroy(&mPlain);
+
+    // 3. Deterministic test-name-addressed PRNG tape (`--filter` invariance):
+    //    `BeginTest("alpha")` must yield the exact same sequence regardless of
+    //    intervening tests, while a different seed yields a distinct tape.
+    HelixSched_SetSeed(0ULL);
+    assert(!HelixSched_IsEnabled());
+    assert(HelixSched_NextDraw(HELIX_SCHED_SITE_PRE_LOCK) == 0ULL);
+
+    HelixSched_SetSeed(0x5EED1234ABCD0001ULL);
+    assert(HelixSched_IsEnabled());
+    HelixSched_BeginTest("sched_tape_alpha");
+    const uint64_t epochAlpha1 = HelixSched_GetEpochSeed();
+    assert(epochAlpha1 != 0ULL);
+    uint64_t tape1[16];
+    for (uint32_t i = 0U; i < 16U; i++) {
+        tape1[i] = HelixSched_NextDraw((HelixSchedSite)(i % 5U));
+        assert(tape1[i] != 0ULL);
+    }
+
+    HelixSched_BeginTest("sched_tape_intervening_beta");
+    assert(HelixSched_GetEpochSeed() != epochAlpha1);
+    for (uint32_t i = 0U; i < 53U; i++) {
+        (void)HelixSched_NextDraw(HELIX_SCHED_SITE_POST_UNLOCK);
+    }
+
+    HelixSched_BeginTest("sched_tape_alpha");
+    assert(HelixSched_GetEpochSeed() == epochAlpha1);
+    for (uint32_t i = 0U; i < 16U; i++) {
+        uint64_t d2 = HelixSched_NextDraw((HelixSchedSite)(i % 5U));
+        assert(d2 == tape1[i]);
+    }
+
+    HelixSched_SetSeed(0x5EED1234ABCD0002ULL);
+    HelixSched_BeginTest("sched_tape_alpha");
+    assert(HelixSched_GetEpochSeed() != epochAlpha1);
+    bool anyDiff = false;
+    for (uint32_t i = 0U; i < 16U; i++) {
+        if (HelixSched_NextDraw((HelixSchedSite)(i % 5U)) != tape1[i]) {
+            anyDiff = true;
+        }
+    }
+    assert(anyDiff);
+
+    // 4. Live 4-thread concurrent Young + Old GC + condvar/mutex handoff under
+    //    seeded schedule perturbation (+ replay banner output check).
+    HelixSched_SetSeed(0x9E3779B97F4A7C15ULL);
+    HelixSched_BeginTest("test_sched_seed_live_concurrent");
+#ifndef _WIN32
+    {
+        int pfd[2] = {-1, -1};
+        assert(pipe(pfd) == 0);
+        HelixSched_WriteReplayBannerFd(pfd[1]);
+        close(pfd[1]);
+        char banner[256];
+        ssize_t nRead = read(pfd[0], banner, sizeof(banner) - 1U);
+        close(pfd[0]);
+        assert(nRead > 0);
+        banner[nRead] = '\0';
+        assert(strstr(banner, "GC_HELIX_SCHED_SEED=0x9e3779b97f4a7c15 "
+                              "./scripts/test-helix-c.sh --filter "
+                              "test_sched_seed_live_concurrent") != NULL);
+    }
+#endif
+    helix_mutex_t sharedLock;
+    helix_cond_t sharedCond;
+    uint32_t readyCount = 0U;
+    _Atomic(uint32_t) goFlag = 0U;
+    helix_mutex_init(&sharedLock);
+    helix_cond_init(&sharedCond);
+
+    HelixAtomicRef_t workerRoots[4][2];
+    SchedSeedWorkerCtx workers[4];
+    pthread_t tids[4];
+    memset(workerRoots, 0, sizeof(workerRoots));
+    memset(workers, 0, sizeof(workers));
+    // Register ONLY the genuine GC reference words (never non-GC integers or
+    // stack control pointers inside `SchedSeedWorkerCtx`).
+    scalanative_GC_add_roots(&workerRoots[0][0], &workerRoots[4][0]);
+    for (uint32_t w = 0U; w < 4U; w++) {
+        workers[w].workerIdx = w;
+        workers[w].sharedLock = &sharedLock;
+        workers[w].sharedCond = &sharedCond;
+        workers[w].readyCount = &readyCount;
+        workers[w].goFlag = &goFlag;
+        workers[w].rootHead = &workerRoots[w][0];
+        workers[w].rootArr = &workerRoots[w][1];
+        int rc = scalanative_GC_pthread_create(
+            &tids[w], NULL, schedSeedMutatorMain, &workers[w]);
+        assert(rc == 0);
+    }
+
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    helix_mutex_lock(&sharedLock);
+    while (readyCount < 4U) {
+        helix_cond_timedwait_ns(&sharedCond, &sharedLock, 2000000ULL);
+    }
+    atomic_store_explicit(&goFlag, 1U, memory_order_release);
+    helix_cond_broadcast(&sharedCond);
+    helix_mutex_unlock(&sharedLock);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+
+    bool allDone = false;
+    while (!allDone) {
+        (void)HelixCollector_CollectYoung(&helixHeap, true);
+        (void)HelixCollector_CollectOld(&helixHeap, true);
+        HELIX_RACE_POINT(&helixHeap);
+        allDone = true;
+        for (uint32_t w = 0U; w < 4U; w++) {
+            if (!atomic_load_explicit(&workers[w].done, memory_order_acquire)) {
+                allDone = false;
+            }
+        }
+    }
+
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    for (uint32_t w = 0U; w < 4U; w++) {
+        pthread_join(tids[w], NULL);
+    }
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+
+    (void)HelixCollector_CollectYoung(&helixHeap, true);
+    (void)HelixCollector_CollectOld(&helixHeap, true);
+
+    for (uint32_t w = 0U; w < 4U; w++) {
+        TestNode *head = (TestNode *)helixLoadRef(&workerRoots[w][0]);
+        assert(head != NULL);
+        verifyNode(head, 1070000ULL + (uint64_t)w * 10000ULL + 127ULL);
+        ArrayHeader *leaf = (ArrayHeader *)helixLoadRef(&head->aux);
+        assert(leaf != NULL);
+        assert(((uint8_t *)(leaf + 1))[0] == (uint8_t)(0x5CU ^ (uint8_t)w));
+
+        ArrayHeader *arr = (ArrayHeader *)helixLoadRef(&workerRoots[w][1]);
+        assert(arr != NULL);
+        TestNode *slot0 =
+            (TestNode *)helixLoadRef(&((HelixAtomicRef_t *)(arr + 1))[0]);
+        assert(slot0 != NULL);
+        verifyNode(slot0, 1070000ULL + (uint64_t)w * 10000ULL + 120ULL);
+
+        helixStoreRef(&workerRoots[w][0], NULL);
+        helixStoreRef(&workerRoots[w][1], NULL);
+    }
+    scalanative_GC_remove_roots(&workerRoots[0][0], &workerRoots[4][0]);
+    helix_cond_destroy(&sharedCond);
+    helix_mutex_destroy(&sharedLock);
+
+    const uint64_t totalSteps = HelixSched_GetPerturbSteps();
+    const uint64_t totalYields = HelixSched_GetYieldCount();
+    assert(totalSteps > 64ULL);
+    assert(totalYields > 0ULL);
+    assert(HelixLockdep_HeldDepth() == 0U);
+    assert(HelixLockdep_RawHeldCount() == 0U);
+
+    HelixSched_SetSeed(savedSeed);
+    if (savedSeed != 0ULL) {
+        HelixSched_BeginTest(
+            "test_sched_seed_deterministic_tape_and_concurrent_gc");
+    }
+    assert(HelixSched_GetSeed() == savedSeed);
+    scrubStackFrame();
+    printf("  PASS (Swar_Mix64 avalanche, filter-invariant PRNG tape, "
+           "perturbSteps=%llu, yields=%llu verified)\n",
+           (unsigned long long)totalSteps, (unsigned long long)totalYields);
+#else
+    printf("  PASS (HelixSwar_Mix64 verified; HelixSched compiled out to "
+           "0-overhead stubs)\n");
+#endif
+}

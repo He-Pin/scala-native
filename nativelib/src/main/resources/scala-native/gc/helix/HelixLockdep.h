@@ -42,6 +42,8 @@ void HelixLockdep_AfterCondWait(const void *lockPtr);
 bool HelixLockdep_RetireLock(const void *lockPtr);
 void HelixLockdep_AssertNoLocksHeld(const char *site);
 uint32_t HelixLockdep_HeldDepth(void);
+uint32_t HelixLockdep_RawHeldCount(void);
+bool HelixLockdep_IsExpectingViolation(void);
 
 // In-process negative self-test hooks (intercept expected violations on the
 // calling thread without aborting or deadlocking the OS mutex).
@@ -91,6 +93,8 @@ static inline void HelixLockdep_AssertNoLocksHeld(const char *site) {
     (void)site;
 }
 static inline uint32_t HelixLockdep_HeldDepth(void) { return 0U; }
+static inline uint32_t HelixLockdep_RawHeldCount(void) { return 0U; }
+static inline bool HelixLockdep_IsExpectingViolation(void) { return false; }
 static inline bool HelixLockdep_BeginExpectViolation(void) { return false; }
 static inline HelixLockdepError HelixLockdep_EndExpectViolation(void) {
     return HELIX_LOCKDEP_OK;

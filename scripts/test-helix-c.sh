@@ -9,6 +9,7 @@ PRECISE_STACK=0
 EXEC_MODE="auto"
 USE_CACHE=1
 NOCACHE=0
+SCHED_SEED=""
 HAS_SUITE=0
 HAS_FILTER=0
 HAS_PROFILE=0
@@ -28,6 +29,11 @@ while [[ $# -gt 0 ]]; do
     --sequential)        EXEC_MODE="sequential"; shift ;;
     --no-cache)          USE_CACHE=0; shift ;;
     --nocache)           NOCACHE=1; shift ;;
+    --sched-seed)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "Missing value for --sched-seed" >&2; exit 2; }
+      SCHED_SEED="$2"
+      shift 2
+      ;;
     --profile)
       HAS_PROFILE=1
       TEST_ARGS+=(--profile)
@@ -46,12 +52,12 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe] [--precise-stack] [--nocache] [--parallel | --sequential] [--suite <name>] [--filter <substr>] [--profile] [--no-cache]"
+      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe] [--precise-stack] [--nocache] [--sched-seed <seed|auto>] [--parallel | --sequential] [--suite <name>] [--filter <substr>] [--profile] [--no-cache]"
       exit 0
       ;;
     *)
       echo "Unknown option: $1" >&2
-      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe] [--precise-stack] [--nocache] [--parallel | --sequential] [--suite <name>] [--filter <substr>] [--profile] [--no-cache]" >&2
+      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe] [--precise-stack] [--nocache] [--sched-seed <seed|auto>] [--parallel | --sequential] [--suite <name>] [--filter <substr>] [--profile] [--no-cache]" >&2
       exit 2
       ;;
   esac
@@ -124,6 +130,26 @@ trap 'cleanup_test_helix; exit 143' TERM
 if [[ "$NOCACHE" -eq 1 ]]; then
   export GC_HELIX_NOCACHE=1
 fi
+if [[ -n "$SCHED_SEED" ]]; then
+  export GC_HELIX_SCHED_SEED="$SCHED_SEED"
+fi
+SCHED_SEED_LC="$(printf '%s' "${GC_HELIX_SCHED_SEED:-}" | tr '[:upper:]' '[:lower:]')"
+case "$SCHED_SEED_LC" in
+  auto|random)
+    RESOLVED_SEED=""
+    if [[ -r /dev/urandom ]] && command -v od >/dev/null 2>&1; then
+      RAW_HEX="$(od -An -tx1 -N8 /dev/urandom 2>/dev/null | tr -d ' \n\t\r' || true)"
+      if [[ "$RAW_HEX" =~ ^[0-9a-fA-F]{16}$ && "$RAW_HEX" != "0000000000000000" ]]; then
+        RESOLVED_SEED="0x${RAW_HEX}"
+      fi
+    fi
+    if [[ -z "$RESOLVED_SEED" ]]; then
+      RESOLVED_SEED="$(printf '0x%08x%08x' "$(date +%s)" "$$")"
+    fi
+    export GC_HELIX_SCHED_SEED="$RESOLVED_SEED"
+    SCHED_SEED_LC="$(printf '%s' "$RESOLVED_SEED" | tr '[:upper:]' '[:lower:]')"
+    ;;
+esac
 
 SAN_FLAGS=()
 LINK_FLAGS=()
@@ -291,6 +317,10 @@ fi
 if [[ "$NOCACHE" -eq 1 || "${GC_HELIX_NOCACHE:-0}" == "1" ]]; then
   LABEL="${LABEL}+nocache"
 fi
+case "$SCHED_SEED_LC" in
+  ""|0|0x0|0x0000000000000000|off|false|none) ;;
+  *) LABEL="${LABEL}+sched(${GC_HELIX_SCHED_SEED})" ;;
+esac
 
 OBJS=()
 TO_COMPILE_SRCS=()

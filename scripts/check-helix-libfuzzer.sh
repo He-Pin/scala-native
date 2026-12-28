@@ -301,7 +301,7 @@ if ! grep -qE '^\[HelixFuzzReach\] ' "$FUZZ_LOG"; then
   echo "FAIL [libFuzzer Gate ($LABEL)]: missing [HelixFuzzReach] summary line!" >&2
   exit 1
 fi
-if [[ "$REQUIRE_REACH" == "1" ]] && grep -E '^\[HelixFuzzReach\] ' "$FUZZ_LOG" | grep -qE ' (inputs|ops|young|old|full|barriers|large|weak_pin|nocache)=0([[:space:]]|$)'; then
+if [[ "$REQUIRE_REACH" == "1" ]] && grep -E '^\[HelixFuzzReach\] ' "$FUZZ_LOG" | grep -qE ' (inputs|ops|young|old|full|barriers|large|weak_pin|nocache|sched)=0([[:space:]]|$)'; then
   echo "FAIL [libFuzzer Gate ($LABEL)]: vacuous milestone (=0) detected in [HelixFuzzReach]!" >&2
   exit 1
 fi

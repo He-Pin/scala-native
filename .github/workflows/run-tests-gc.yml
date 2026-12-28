@@ -51,10 +51,12 @@ jobs:
       - uses: ./.github/actions/linux-setup-env
         with:
           scala-version: "3"
-      - name: Helix GC C Matrix (default, compressed, LSan, UBSan, TSan)
-        timeout-minutes: 15
+      - name: Helix GC C Matrix (default, nocache, sched-seed, compressed, LSan, UBSan, TSan)
+        timeout-minutes: 25
         run: |
           ./scripts/test-helix-c.sh
+          ./scripts/test-helix-c.sh --nocache
+          ./scripts/test-helix-c.sh --sched-seed 0x20261228
           ./scripts/test-helix-c.sh --compressed
           ./scripts/test-helix-c.sh --compressed-shift4
           ./scripts/test-helix-c.sh --lsan

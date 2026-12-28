@@ -429,7 +429,7 @@ def run_self_tests(root: Path, today_override: Optional[dt.date] = None) -> int:
     # 1. Live repository Gate B check using real UTC date (never frozen).
     env_cnt, compat_cnt, live_errs = check_repo_hygiene(root, live_today)
     assert not live_errs, f"live repo hygiene failed: {live_errs}"
-    assert env_cnt == 48, f"expected 48 registered GC_HELIX_* vars, got {env_cnt}"
+    assert env_cnt == 49, f"expected 49 registered GC_HELIX_* vars, got {env_cnt}"
     print(
         f"  [PASS] Helix hygiene gate verified 1:1 registry for {env_cnt} GC_HELIX_* "
         f"env vars and {compat_cnt} active compat expiry markers (today={live_today.isoformat()})."
@@ -675,6 +675,10 @@ fi
         assert partial_sum["pairs"] == 1, partial_sum
         assert partial_sum["pair_ratios"] == [round(13.0 / 12.0, 6)], partial_sum
         assert partial_sum["tetrad_ratios"] == [], partial_sum
+
+        assert "GC_HELIX_SCHED_SEED" in REGISTERED_HELIX_ENV_VARS
+        clean_sched, scrubbed_sched = sanitize_helix_bench_env({"GC_HELIX_SCHED_SEED": "0x1234", "PATH": "/usr/bin"})
+        assert "GC_HELIX_SCHED_SEED" not in clean_sched and scrubbed_sched == ["GC_HELIX_SCHED_SEED"]
 
         # 6. Quiet-host `exit 3` (`BENCH_EXIT_INCONCLUSIVE`) check across all standalone runners,
         # plus top-CPU culprit parsing, FD limit helper, skew/footprint parsers, and wrk output parsing.
