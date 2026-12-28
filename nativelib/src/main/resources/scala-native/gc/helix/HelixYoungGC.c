@@ -3267,6 +3267,14 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         atomic_load_explicit(&heap->youngEvacCopiedBytes, memory_order_relaxed);
     uint64_t promotedBytes =
         atomic_load_explicit(&heap->youngPromotedBytes, memory_order_relaxed);
+    uint64_t totalPromotedAfter =
+        atomic_load_explicit(&heap->totalPromotedBytes, memory_order_relaxed);
+    if (promotedBytes > 0ULL) {
+        totalPromotedAfter =
+            atomic_fetch_add_explicit(&heap->totalPromotedBytes, promotedBytes,
+                                      memory_order_relaxed) +
+            promotedBytes;
+    }
     if (elapsedSec > 1e-6) {
         double instPromo = (double)promotedBytes / elapsedSec;
         uint64_t prevDirectNs = atomic_load_explicit(
@@ -3489,7 +3497,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                               memory_order_release);
     }
 
-    atomic_fetch_add_explicit(&heap->youngGcCount, 1, memory_order_release);
+    uint64_t curYoungGcCount = atomic_fetch_add_explicit(&heap->youngGcCount, 1,
+                                                         memory_order_release) +
+                               1ULL;
     atomic_store_explicit(&heap->lastAnyGcEndNs, nowNs, memory_order_release);
     uint64_t fyT5 = dbgTiming ? Time_current_nanos() : 0ULL;
     HelixSynchronizer_Release(callerIsMutator);
@@ -3563,12 +3573,13 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         bool reservePinch =
             (youngReserve > 0U && freeNowPost <= youngReserve + 8U);
         bool slowConc = (cycleNs >= 8000000ULL);
-        if (partialYoungCSet || cardStorm || pinnedOldBloat || reservePinch ||
-            slowConc) {
+        if (heap->diagYcAll || partialYoungCSet || cardStorm ||
+            pinnedOldBloat || reservePinch || slowConc) {
             fprintf(stderr,
                     "[HELIX_DIAG_YC] cycle=%.3fms cards=%zu copyKB=%llu "
                     "promoKB=%llu cset=%u partial=%d fullScan=%u pinY=%u "
-                    "permPinOld=%u old=%u free=%u resY=%u survPm=%u edenW=%u\n",
+                    "permPinOld=%u old=%u free=%u resY=%u survPm=%u edenW=%u "
+                    "yc=%llu totalPromoKB=%llu\n",
                     (double)cycleNs / 1e6, cardsScanned,
                     (unsigned long long)(copiedBytes >> 10),
                     (unsigned long long)(promotedBytes >> 10), csetCount,
@@ -3577,7 +3588,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                     youngReserve,
                     (unsigned)atomic_load_explicit(&heap->youngSurvivalPermille,
                                                    memory_order_relaxed),
-                    weightedBudget.edenWeightPm);
+                    weightedBudget.edenWeightPm,
+                    (unsigned long long)curYoungGcCount,
+                    (unsigned long long)(totalPromotedAfter >> 10));
         }
     }
     if (deferredYoungReclaim > 0U) {

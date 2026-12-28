@@ -11359,3 +11359,257 @@ NOINLINE void test_demand_trap_arm_sse2_filter_and_young_oom_abort(void) {
            "demand-armed STW trap quiescent/active exclusion + Young-GC-"
            "draining OOM Full-STW abort OK)\n");
 }
+
+// =============================================================================
+// Test 121: SATB Ragged-Handshake Fallback CSV/Stderr Parity & Cumulative
+//           Young-GC Promotion Summary Telemetry (`satb_fallback`,
+//           `gc_summary`)
+// =============================================================================
+static NOINLINE void test121BuildUnpinnedChain(_Atomic(uintptr_t) *holderSlot) {
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    HelixMutatorThread_RetireBuffers(self);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *holder = allocNode(121000ULL);
+    atomic_store(holderSlot, (uintptr_t)holder);
+    HelixMutatorThread_RetireBuffers(self);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *prev = holder;
+    for (int c = 0; c < 32; c++) {
+        TestNode *child = allocNode(121010ULL + (uint64_t)c);
+        helixStoreRef(&prev->next, child);
+        scalanative_GC_helix_card_fast(&prev->next);
+        prev = child;
+    }
+    HelixMutatorThread_RetireBuffers(self);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+}
+
+NOINLINE void test_satb_fallback_and_cumulative_yc_csv_telemetry(void) {
+    printf("[Test 122] SATB fallback CSV/stderr parity & cumulative Young "
+           "promotion telemetry...\n");
+    if (getenv("GC_STATS_FILE") != NULL) {
+        printf("  SKIP (GC_STATS_FILE is set in environment)\n");
+        return;
+    }
+
+    const char *tmpDir = getenv("TMPDIR");
+    if (tmpDir == NULL || tmpDir[0] == '\0') {
+        tmpDir = "target/Debug";
+    }
+    char csvPath[512];
+    char errPath[512];
+    snprintf(csvPath, sizeof(csvPath), "%s/helix_test121_stats_%lu.csv", tmpDir,
+             (unsigned long)process_getid());
+    snprintf(errPath, sizeof(errPath), "%s/helix_test121_stderr_%lu.log",
+             tmpDir, (unsigned long)process_getid());
+
+    uint64_t ycBefore =
+        atomic_load_explicit(&helixHeap.youngGcCount, memory_order_acquire);
+    uint64_t promoBefore = atomic_load_explicit(&helixHeap.totalPromotedBytes,
+                                                memory_order_acquire);
+    uint64_t fbBefore = atomic_load_explicit(&helixHeap.satbRaggedFallbacks,
+                                             memory_order_acquire);
+
+    assert(HelixSynchronizer_OpenStatsFile(csvPath));
+
+    static _Atomic(uintptr_t) t121Roots[4];
+    for (int i = 0; i < 4; i++) {
+        atomic_store(&t121Roots[i], 0U);
+    }
+    scalanative_GC_add_roots(&t121Roots[0], &t121Roots[4]);
+
+#ifndef _WIN32
+    char savedDiagUs[64] = {0};
+    char savedYcAll[64] = {0};
+    bool hadDiagUs = false;
+    bool hadYcAll = false;
+    const char *prevDiagUs = getenv("GC_HELIX_DIAG_STW_US");
+    if (prevDiagUs != NULL) {
+        hadDiagUs = true;
+        snprintf(savedDiagUs, sizeof(savedDiagUs), "%s", prevDiagUs);
+    }
+    const char *prevYcAll = getenv("GC_HELIX_DIAG_YC_ALL");
+    if (prevYcAll != NULL) {
+        hadYcAll = true;
+        snprintf(savedYcAll, sizeof(savedYcAll), "%s", prevYcAll);
+    }
+
+    fflush(stderr);
+    int savedStderrFd = dup(STDERR_FILENO);
+    assert(savedStderrFd >= 0);
+    int capFd = open(errPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    assert(capFd >= 0);
+    assert(dup2(capFd, STDERR_FILENO) >= 0);
+    close(capFd);
+
+    // Enable diagnostic gate with a high STW threshold (1000 ms) and default
+    // GC_HELIX_DIAG_YC_ALL=0 so fast Young cycles remain quiet while SATB
+    // fallback diagnostics remain active.
+    assert(setenv("GC_HELIX_DIAG_STW_US", "1000000", 1) == 0);
+    assert(setenv("GC_HELIX_DIAG_YC_ALL", "0", 1) == 0);
+    HelixSynchronizer_ReloadDiagEnv();
+#endif
+
+    // 1. Allocate a rooted holder in its own region, retire TLAB, and link an
+    //    unpinned child chain in a fresh Young region so Young GCs evacuate
+    //    and copy-promote the unpinned children into Old regions.
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    test121BuildUnpinnedChain(&t121Roots[0]);
+    scrubStackFrame();
+    for (int y = 0; y < 5; y++) {
+        HelixMutatorThread_RetireBuffers(self);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        (void)allocNode(121100ULL + (uint64_t)y);
+        HelixMutatorThread_RetireBuffers(self);
+        scrubStackFrame();
+        assert(HelixCollector_CollectYoung(&helixHeap, true));
+    }
+
+#ifndef _WIN32
+    // 2. Enable explicit opt-in GC_HELIX_DIAG_YC_ALL=1 for 1 fast Young cycle
+    //    and verify [HELIX_DIAG_YC] emits cumulative yc= & totalPromoKB=.
+    assert(setenv("GC_HELIX_DIAG_YC_ALL", "1", 1) == 0);
+    HelixSynchronizer_ReloadDiagEnv();
+    HelixMutatorThread_RetireBuffers(self);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    (void)allocNode(121200ULL);
+    HelixMutatorThread_RetireBuffers(self);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(setenv("GC_HELIX_DIAG_YC_ALL", "0", 1) == 0);
+    HelixSynchronizer_ReloadDiagEnv();
+#endif
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // 3. Deterministically trigger 1 ragged SATB handshake fallback via an
+    //    already-Unmanaged mutator holding a pending SATB entry.
+    quiesceBgGcBegin();
+    uintptr_t liveMasked =
+        test83PrepareMaskedOldWeakTarget(&t121Roots[2], 121300ULL);
+    scrubStackFrame();
+
+    Test83UnmgdSatbCtx uCtx;
+    uCtx.maskedTarget = liveMasked;
+    uCtx.peerThread = NULL;
+    atomic_init(&uCtx.parked, false);
+    atomic_init(&uCtx.release, false);
+    pthread_t uThread;
+    assert(pthread_create(&uThread, NULL, test83UnmanagedSatbThread, &uCtx) ==
+           0);
+    while (!atomic_load_explicit(&uCtx.parked, memory_order_acquire)) {
+        Helix_MicroYield();
+    }
+    quiesceBgGcEnd();
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    atomic_store_explicit(&uCtx.release, true, memory_order_release);
+    assert(pthread_join(uThread, NULL) == 0);
+#endif
+
+    HelixSynchronizer_FlushStatsOnExit();
+    HelixMutatorThread_Admit(currentMutatorThread);
+
+#ifndef _WIN32
+    fflush(stderr);
+    assert(dup2(savedStderrFd, STDERR_FILENO) >= 0);
+    close(savedStderrFd);
+    if (hadDiagUs) {
+        (void)setenv("GC_HELIX_DIAG_STW_US", savedDiagUs, 1);
+    } else {
+        (void)unsetenv("GC_HELIX_DIAG_STW_US");
+    }
+    if (hadYcAll) {
+        (void)setenv("GC_HELIX_DIAG_YC_ALL", savedYcAll, 1);
+    } else {
+        (void)unsetenv("GC_HELIX_DIAG_YC_ALL");
+    }
+    HelixSynchronizer_ReloadDiagEnv();
+#endif
+
+    uint64_t ycAfter =
+        atomic_load_explicit(&helixHeap.youngGcCount, memory_order_acquire);
+    uint64_t promoAfter = atomic_load_explicit(&helixHeap.totalPromotedBytes,
+                                               memory_order_acquire);
+    uint64_t fbAfter = atomic_load_explicit(&helixHeap.satbRaggedFallbacks,
+                                            memory_order_acquire);
+    assert(ycAfter >= ycBefore + 4ULL);
+    assert(promoAfter > promoBefore);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    assert(fbAfter == fbBefore + 1ULL);
+#endif
+
+    // Verify CSV contains matching satb_fallback and gc_summary,young_gc rows.
+    FILE *cf = fopen(csvPath, "r");
+    assert(cf != NULL);
+    size_t csvSatbRows = 0U;
+    bool sawSummary = false;
+    unsigned long long sumYc = 0ULL;
+    unsigned long long sumPromo = 0ULL;
+    unsigned long long sumFb = 0ULL;
+    char line[512];
+    while (fgets(line, sizeof(line), cf) != NULL) {
+        if (strncmp(line, "satb_fallback,old_mark_predrain,", 32) == 0) {
+            csvSatbRows++;
+        } else if (strncmp(line, "gc_summary,young_gc,", 20) == 0) {
+            unsigned long long ts = 0ULL, c1 = 0ULL, c2 = 0ULL, c3 = 0ULL;
+            int matched =
+                sscanf(line + 20, "%llu,%llu,%llu,%llu", &ts, &c1, &c2, &c3);
+            assert(matched == 4);
+            sawSummary = true;
+            if (c1 > sumYc)
+                sumYc = c1;
+            if (c2 > sumPromo)
+                sumPromo = c2;
+            if (c3 > sumFb)
+                sumFb = c3;
+        }
+    }
+    fclose(cf);
+    remove(csvPath);
+
+    assert(sawSummary);
+    assert(sumYc == (unsigned long long)ycAfter);
+    assert(sumPromo == (unsigned long long)promoAfter);
+    assert(sumFb == (unsigned long long)fbAfter);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    assert(csvSatbRows == 1U);
+#endif
+
+#ifndef _WIN32
+    FILE *ef = fopen(errPath, "r");
+    assert(ef != NULL);
+    size_t stderrSatbRows = 0U;
+    size_t stderrYcRows = 0U;
+    bool sawYcCumulativeFields = false;
+    while (fgets(line, sizeof(line), ef) != NULL) {
+        if (strstr(line, "[HELIX_DIAG_SATB] fallback=1") != NULL) {
+            stderrSatbRows++;
+        }
+        if (strstr(line, "[HELIX_DIAG_YC]") != NULL) {
+            stderrYcRows++;
+            if (strstr(line, "yc=") != NULL &&
+                strstr(line, "totalPromoKB=") != NULL) {
+                sawYcCumulativeFields = true;
+            }
+        }
+    }
+    fclose(ef);
+    remove(errPath);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    assert(stderrSatbRows == csvSatbRows);
+#endif
+    assert(stderrYcRows >= 1U);
+    assert(sawYcCumulativeFields);
+#endif
+
+    for (int i = 0; i < 4; i++) {
+        atomic_store(&t121Roots[i], 0U);
+    }
+    scalanative_GC_remove_roots(&t121Roots[0], &t121Roots[4]);
+    scrubStackFrame();
+
+    printf("  [Test 122] PASS (CSV satb_fallbacks=%zu == stderr, gc_summary "
+           "yc=%llu totalPromotedBytes=%llu verified)\n",
+           csvSatbRows, sumYc, sumPromo);
+}

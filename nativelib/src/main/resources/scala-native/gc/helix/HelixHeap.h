@@ -378,6 +378,7 @@ typedef struct HelixHeap {
     bool maxYoungRatioExplicit;
     bool thpEnabled;
     bool thpCoalesceEnabled;
+    bool diagYcAll;
     uint32_t maxGroups;
     uint8_t maxPromotionAge;
     _Atomic(uint8_t) tenuringThreshold;
@@ -719,6 +720,7 @@ typedef struct HelixHeap {
     // -------------------------------------------------------------------------
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t youngPromotedBytes;
     atomic_uint_fast64_t youngEvacCopiedBytes;
+    atomic_uint_fast64_t totalPromotedBytes;
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t directOldAllocBytes;
     atomic_uint_fast64_t lastDirectOldSampleNs;
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t youngAllocatedRegions;
@@ -990,6 +992,7 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t satbRaggedPreDrainsSaved;
     atomic_uint_fast64_t satbRaggedMutatorFlushes;
     atomic_uint_fast64_t satbRaggedMonotonicConverged;
+    atomic_uint_fast64_t satbRaggedFallbacks;
 
     // Bitmap-segmented movable indirect GC root handles (`StableRef[T]`).
     HelixStableRefRegistry stableRefs;

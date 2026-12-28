@@ -806,6 +806,18 @@ def main() -> int:
     ap.add_argument("--http4s-commix-bin", default=None)
     ap.add_argument("--http4s-gc", choices=["helix", "commix", "both"], default="helix")
     ap.add_argument("--http4s-tiers", default="")
+    ap.add_argument(
+        "--old-trigger-ratio",
+        type=float,
+        default=0.0,
+        help="Optional GC_HELIX_OLD_TRIGGER_RATIO override forwarded to http4s and stress suites",
+    )
+    ap.add_argument(
+        "--periodic-gc-sec",
+        type=float,
+        default=0.0,
+        help="Optional GC_HELIX_PERIODIC_GC_SEC override forwarded to http4s and stress suites",
+    )
     ap.add_argument("--sjsonnet-tiers", default="")
     ap.add_argument("--actor-vt-gc", choices=["helix", "commix", "both"], default="helix")
     ap.add_argument("--actor-tiers", default="")
@@ -846,6 +858,12 @@ def main() -> int:
 
     if args.step_timeout_sec <= 0:
         print("ERROR: --step-timeout-sec must be > 0", file=sys.stderr)
+        return 2
+    if args.old_trigger_ratio != 0.0 and not (0.05 <= args.old_trigger_ratio < 1.0):
+        print("ERROR: --old-trigger-ratio must be 0 (default) or within [0.05, 1.0)", file=sys.stderr)
+        return 2
+    if args.periodic_gc_sec < 0.0:
+        print("ERROR: --periodic-gc-sec must be >= 0", file=sys.stderr)
         return 2
 
     if args.suites:
@@ -984,6 +1002,10 @@ def main() -> int:
             cmd += ["--tiers", args.http4s_tiers]
         elif args.preset == "quick":
             cmd += ["--tiers", "16M,32M,64M,128M,4G,12G"]
+        if args.old_trigger_ratio > 0.0:
+            cmd += ["--old-trigger-ratio", str(args.old_trigger_ratio)]
+        if args.periodic_gc_sec > 0.0:
+            cmd += ["--periodic-gc-sec", str(args.periodic_gc_sec)]
         rcs["http4s"] = run_step("http4s", cmd, out_dir / "http4s.log", env, args.step_timeout_sec, args.compact)
 
     stress_scenes = []
@@ -1001,6 +1023,10 @@ def main() -> int:
         ]
         if args.preserve_helix_env:
             cmd.append("--preserve-helix-env")
+        if args.old_trigger_ratio > 0.0:
+            cmd += ["--old-trigger-ratio", str(args.old_trigger_ratio)]
+        if args.periodic_gc_sec > 0.0:
+            cmd += ["--periodic-gc-sec", str(args.periodic_gc_sec)]
         if args.preset == "quick":
             cmd += ["--rounds", "1", "--warmup", "5", "--duration", "60", "--gcs", "helix"]
         rcs["stress"] = run_step("stress", cmd, out_dir / "stress.log", env, args.step_timeout_sec, args.compact)

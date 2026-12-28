@@ -2783,11 +2783,17 @@ static size_t verifyStatsCsvFile(const char *path) {
     assert(strcmp(line,
                   "event_type,phase,start_ns,ttsp_ns,work_ns,time_ns\n") == 0);
     size_t stwRows = 0;
+    size_t summaryRows = 0;
     while (fgets(line, sizeof(line), f) != NULL) {
-        assert(strncmp(line, "stw_pause,", 10) == 0);
-        stwRows++;
+        if (strncmp(line, "stw_pause,", 10) == 0) {
+            stwRows++;
+        } else {
+            assert(strncmp(line, "gc_summary,young_gc,", 20) == 0);
+            summaryRows++;
+        }
     }
     fclose(f);
+    assert(summaryRows >= 1);
     return stwRows;
 }
 

@@ -259,6 +259,7 @@ def run_tier(
     json_dur=5,
     wrk_threads=4,
     run_suffix="",
+    periodic_gc_sec=0.0,
 ):
     port = pick_free_port()
     wd = Path(work_dir)
@@ -279,6 +280,8 @@ def run_tier(
     env["GC_MAXIMUM_HEAP_SIZE"] = heap_sz
     if gc_kind == "helix":
         env["GC_HELIX_OLD_TRIGGER_RATIO"] = old_trig
+        if periodic_gc_sec > 0.0:
+            env["GC_HELIX_PERIODIC_GC_SEC"] = str(periodic_gc_sec)
         env["GC_HELIX_MEMORY_SUMMARY_ON_EXIT"] = "1"
     env["GC_STATS_FILE"] = str(csv_path)
     env["SCALANATIVE_GC_LOG_LEVEL"] = "WARNING"
@@ -310,6 +313,10 @@ def run_tier(
         "mark_max": 0.0,
         "grp_cnt": 0,
         "grp_max": 0.0,
+        "satb_fallbacks": 0,
+        "yc_count": 0,
+        "total_promoted_bytes": 0,
+        "total_promoted_mb": 0.0,
         "top_pauses": [],
         "skew_count": 0,
         "skew_max_if": 0.0,
@@ -478,6 +485,10 @@ def run_tier(
     metrics["mark_max"] = gc["mark_max_ms"]
     metrics["grp_cnt"] = gc["grp_cnt"]
     metrics["grp_max"] = gc["grp_max_ms"]
+    metrics["satb_fallbacks"] = gc.get("satb_fallbacks", 0)
+    metrics["yc_count"] = gc.get("yc_count", 0)
+    metrics["total_promoted_bytes"] = gc.get("total_promoted_bytes", 0)
+    metrics["total_promoted_mb"] = gc.get("total_promoted_mb", 0.0)
     metrics["top_pauses"] = gc["top_pauses"]
     skew = parse_helix_skew_warnings(err)
     metrics["skew_count"] = skew["total"]
@@ -539,6 +550,10 @@ def _skip_row(gc_kind, heap_sz, cache_sz, tool_name="http_load_bench"):
         "mark_max": 0.0,
         "grp_cnt": 0,
         "grp_max": 0.0,
+        "satb_fallbacks": 0,
+        "yc_count": 0,
+        "total_promoted_bytes": 0,
+        "total_promoted_mb": 0.0,
         "top_pauses": [],
         "skew_count": 0,
         "skew_max_if": 0.0,
@@ -586,6 +601,14 @@ def _aggregate_abba_rows(rows, gc_kind, max_stw_ms):
     first["mark_max"] = round(max(r.get("mark_max", 0.0) for r in rows), 3)
     first["grp_cnt"] = sum(r.get("grp_cnt", 0) for r in rows)
     first["grp_max"] = round(max(r.get("grp_max", 0.0) for r in rows), 3)
+    first["satb_fallbacks"] = sum(r.get("satb_fallbacks", 0) for r in rows)
+    first["yc_count"] = sum(r.get("yc_count", 0) for r in rows)
+    first["total_promoted_bytes"] = sum(
+        r.get("total_promoted_bytes", 0) for r in rows
+    )
+    first["total_promoted_mb"] = round(
+        first["total_promoted_bytes"] / (1024.0 * 1024.0), 3
+    )
     all_pauses = [p for r in rows for p in (r.get("top_pauses") or [])]
     all_pauses.sort(key=lambda p: float(p.get("total_ms", 0.0)), reverse=True)
     first["top_pauses"] = all_pauses[:5]
@@ -617,6 +640,7 @@ def run_suite(
     concurrencies,
     json_dur,
     wrk_threads,
+    periodic_gc_sec=0.0,
 ):
     print(f"\n=== {gc_kind.upper()} Full Doubling-Ladder Sweep ({tiers[0][0]} -> {tiers[-1][0]}, tool={tool_name}, conns={concurrencies}) ===")
     print(f"Binary: {srv_bin}")
@@ -652,6 +676,7 @@ def run_suite(
             concurrencies=concurrencies,
             json_dur=json_dur,
             wrk_threads=wrk_threads,
+            periodic_gc_sec=periodic_gc_sec,
         )
         _apply_tier_status(m, gc_kind, max_stw_ms)
         results.append(m)
@@ -698,6 +723,7 @@ def run_abba_both(
     concurrencies,
     json_dur,
     wrk_threads,
+    periodic_gc_sec=0.0,
 ):
     """Run Helix vs Commix in counterbalanced ABBA paired blocks per tier."""
     schedule = build_abba_schedule("helix", "commix", pairs)
@@ -731,6 +757,7 @@ def run_abba_both(
                 json_dur=json_dur,
                 wrk_threads=wrk_threads,
                 run_suffix=f"_p{pair_idx}_s{slot_idx}",
+                periodic_gc_sec=periodic_gc_sec,
             )
             _apply_tier_status(m, gc_k, max_stw_ms)
             print(
@@ -781,8 +808,20 @@ def main() -> int:
     ap.add_argument("--work-dir", default=str(DEFAULT_WORK_DIR))
     ap.add_argument("--tiers", default="", help="Comma-separated subset, e.g. 16M,32M,128M,4G,12G")
     ap.add_argument("--duration", type=int, default=0, help="Override per-phase service duration seconds (0 = tier default 60s)")
+    ap.add_argument(
+        "--old-trigger-ratio",
+        type=float,
+        default=0.0,
+        help="Optional override for GC_HELIX_OLD_TRIGGER_RATIO in [0.05, 1.0) (e.g. 0.35 to verify Old GC reclamation on low-promotion wrk soaks without changing production 0.65 default)",
+    )
+    ap.add_argument(
+        "--periodic-gc-sec",
+        type=float,
+        default=0.0,
+        help="Optional GC_HELIX_PERIODIC_GC_SEC idle collection interval in seconds (0 = disabled)",
+    )
     ap.add_argument("--max-stw-ms", type=float, default=1.0)
-    ap.add_argument("--allow-oversubscribe", action="store_true", help="Allow tiers exceeding 85% of effective RAM")
+    ap.add_argument("--allow-oversubscribe", action="store_true", help="Allow tiers exceeding 85%% of effective RAM")
     ap.add_argument("--fail-on-anomaly", action="store_true")
     ap.add_argument("--abba", action="store_true", help="Use counterbalanced ABBA interleaving when --gc both")
     ap.add_argument("--pairs", type=int, default=2, help="Number of ABBA pairs per tier when --abba is set (default: 2 = 4-slot tetrad)")
@@ -799,6 +838,12 @@ def main() -> int:
 
     if args.duration < 0 or args.json_duration < 1 or args.wrk_threads < 1 or args.pairs < 1:
         print("ERROR: require --duration >= 0, --json-duration >= 1, --wrk-threads >= 1, --pairs >= 1", file=sys.stderr)
+        return 2
+    if args.old_trigger_ratio != 0.0 and not (0.05 <= args.old_trigger_ratio < 1.0):
+        print("ERROR: --old-trigger-ratio must be 0 (default) or within [0.05, 1.0)", file=sys.stderr)
+        return 2
+    if args.periodic_gc_sec < 0.0:
+        print("ERROR: --periodic-gc-sec must be >= 0", file=sys.stderr)
         return 2
     try:
         concurrencies = tuple(int(c.strip()) for c in args.concurrencies.split(",") if c.strip())
@@ -818,6 +863,9 @@ def main() -> int:
             return 2
     if args.duration > 0:
         tiers = [(h, s, args.duration, r) for (h, s, _, r) in tiers]
+    if args.old_trigger_ratio > 0.0:
+        ot_str = f"{args.old_trigger_ratio:.2f}".rstrip("0").rstrip(".")
+        tiers = [(h, s, d, ot_str) for (h, s, d, _) in tiers]
 
     cpu_budget = probe_host_cpu_budget()
     is_quiet, quiet_reason, quiet_details = check_quiet_host(
@@ -922,6 +970,7 @@ def main() -> int:
             concurrencies,
             args.json_duration,
             args.wrk_threads,
+            periodic_gc_sec=args.periodic_gc_sec,
         )
     else:
         if args.gc in ("helix", "both"):
@@ -939,6 +988,7 @@ def main() -> int:
                 concurrencies,
                 args.json_duration,
                 args.wrk_threads,
+                periodic_gc_sec=args.periodic_gc_sec,
             )
         if args.gc in ("commix", "both"):
             res["commix"] = run_suite(
@@ -955,6 +1005,7 @@ def main() -> int:
                 concurrencies,
                 args.json_duration,
                 args.wrk_threads,
+                periodic_gc_sec=args.periodic_gc_sec,
             )
 
     if "helix" in res and "commix" in res:

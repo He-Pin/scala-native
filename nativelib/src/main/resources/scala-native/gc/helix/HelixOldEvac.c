@@ -1591,6 +1591,10 @@ static bool helix_runRaggedSatbPreDrain(HelixHeap *heap, bool callerIsMutator) {
                                   memory_order_relaxed);
         return true;
     }
+    atomic_fetch_add_explicit(&heap->satbRaggedFallbacks, 1ULL,
+                              memory_order_relaxed);
+    HelixSynchronizer_RecordSatbFallback(Time_current_nanos(), 0ULL, 0ULL,
+                                         0ULL);
     return false;
 #else
     bool sw = helix_enterUnmanagedForGcWork(callerIsMutator);
@@ -1602,7 +1606,7 @@ static bool helix_runRaggedSatbPreDrain(HelixHeap *heap, bool callerIsMutator) {
                                 ? HELIX_SATB_RAGGED_WAIT_BUDGET_LOW_CORE_NS
                                 : HELIX_SATB_RAGGED_WAIT_BUDGET_NS;
     uint64_t diagThreshSatb = HelixSynchronizer_DiagSlowStwNs();
-    uint64_t diagStartNs = diagThreshSatb > 0ULL ? Time_current_nanos() : 0ULL;
+    uint64_t diagStartNs = Time_current_nanos();
     uint32_t lastUnacked = 0U;
     uint32_t unmanagedPending = 0U;
     int passesRun = 0;
@@ -1722,20 +1726,27 @@ static bool helix_runRaggedSatbPreDrain(HelixHeap *heap, bool callerIsMutator) {
     }
 
     HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_SATB);
-    helix_leaveUnmanagedForGcWork(sw);
     if (fullyDrained) {
         atomic_fetch_add_explicit(&heap->satbRaggedPreDrainsSaved, 1ULL,
                                   memory_order_relaxed);
-    } else if (UNLIKELY(diagThreshSatb > 0ULL)) {
+    } else {
         uint64_t diagEndNs = Time_current_nanos();
-        fprintf(stderr,
-                "[HELIX_DIAG_SATB] fallback=1 wait=%.3fms unacked=%u "
-                "unmgdPending=%u passes=%d\n",
-                diagEndNs >= diagStartNs
-                    ? (double)(diagEndNs - diagStartNs) / 1e6
-                    : 0.0,
-                lastUnacked, unmanagedPending, passesRun);
+        uint64_t raggedWaitNs =
+            diagEndNs >= diagStartNs ? (diagEndNs - diagStartNs) : 0ULL;
+        atomic_fetch_add_explicit(&heap->satbRaggedFallbacks, 1ULL,
+                                  memory_order_relaxed);
+        HelixSynchronizer_RecordSatbFallback(diagStartNs, (uint64_t)lastUnacked,
+                                             (uint64_t)unmanagedPending,
+                                             raggedWaitNs);
+        if (UNLIKELY(diagThreshSatb > 0ULL)) {
+            fprintf(stderr,
+                    "[HELIX_DIAG_SATB] fallback=1 wait=%.3fms unacked=%u "
+                    "unmgdPending=%u passes=%d\n",
+                    (double)raggedWaitNs / 1e6, lastUnacked, unmanagedPending,
+                    passesRun);
+        }
     }
+    helix_leaveUnmanagedForGcWork(sw);
     return fullyDrained;
 #endif
 }

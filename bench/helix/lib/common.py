@@ -43,6 +43,7 @@ REGISTERED_HELIX_ENV_VARS: FrozenSet[str] = frozenset(
         "GC_HELIX_CHECKMARK",
         "GC_HELIX_DIAG_STALL_US",
         "GC_HELIX_DIAG_STW_US",
+        "GC_HELIX_DIAG_YC_ALL",
         "GC_HELIX_DUMP_FLAGS",
         "GC_HELIX_DUMP_ON_OOM",
         "GC_HELIX_EXPLAIN_REGION",
@@ -932,6 +933,10 @@ def parse_gc_stats_csv(path: Path, gc: str) -> Dict[str, Any]:
         "grp_cnt": 0,
         "grp_max_ms": 0.0,
         "full_max_ms": 0.0,
+        "satb_fallbacks": 0,
+        "yc_count": 0,
+        "total_promoted_bytes": 0,
+        "total_promoted_mb": 0.0,
         "malformed_rows": 0,
         "top_pauses": [],
     }
@@ -945,12 +950,22 @@ def parse_gc_stats_csv(path: Path, gc: str) -> Dict[str, Any]:
         conc_total: Dict[str, List[float]] = defaultdict(list)
         conc_work: Dict[str, List[float]] = defaultdict(list)
         top_events: List[Tuple[float, float, float, str]] = []
+        satb_fallback_rows = 0
+        summary_yc_count = 0
+        summary_promoted_bytes = 0
+        summary_satb_fallbacks = 0
         with path.open("r", errors="replace") as f:
             for row in csv.reader(f):
                 if not row:
                     continue
                 ev_type = row[0].strip()
-                if ev_type not in ("stw_pause", "concurrent_phase"):
+                if ev_type not in (
+                    "stw_pause",
+                    "concurrent_phase",
+                    "satb_fallback",
+                    "gc_summary",
+                    "alloc_stall",
+                ):
                     continue
                 if len(row) < 6:
                     out["malformed_rows"] += 1
@@ -965,6 +980,21 @@ def parse_gc_stats_csv(path: Path, gc: str) -> Dict[str, Any]:
                     continue
                 if tot_ns < 0 or work_ns < 0 or ttsp_ns < 0:
                     out["malformed_rows"] += 1
+                    continue
+                if ev_type == "satb_fallback":
+                    satb_fallback_rows += 1
+                    continue
+                if ev_type == "gc_summary":
+                    if phase == "young_gc":
+                        summary_yc_count = max(summary_yc_count, ttsp_ns)
+                        summary_promoted_bytes = max(
+                            summary_promoted_bytes, work_ns
+                        )
+                        summary_satb_fallbacks = max(
+                            summary_satb_fallbacks, tot_ns
+                        )
+                    continue
+                if ev_type == "alloc_stall":
                     continue
                 if ev_type == "concurrent_phase":
                     conc_work[phase].append(work_ns / 1e6)
@@ -1027,6 +1057,12 @@ def parse_gc_stats_csv(path: Path, gc: str) -> Dict[str, Any]:
         out["grp_max_ms"] = round(max(g_vals), 3) if g_vals else 0.0
         out["full_stw_count"] = len(f_vals)
         out["full_max_ms"] = round(max(f_vals), 3) if f_vals else 0.0
+        out["satb_fallbacks"] = max(satb_fallback_rows, summary_satb_fallbacks)
+        out["yc_count"] = summary_yc_count
+        out["total_promoted_bytes"] = summary_promoted_bytes
+        out["total_promoted_mb"] = round(
+            summary_promoted_bytes / (1024.0 * 1024.0), 3
+        )
         out["concurrent_phases"] = {}
         for cp_name in sorted(conc_total.keys()):
             ctvals = conc_total[cp_name]
