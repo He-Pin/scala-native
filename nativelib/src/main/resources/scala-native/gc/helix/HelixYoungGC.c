@@ -319,7 +319,7 @@ youngVisitHeapTarget(HelixHeap *heap, void *slot, bool isWide, uintptr_t val,
     }
 }
 
-// Atomic, because the Old GC may still sample the table swapped out last.
+// Atomic, because an active Old GC may still sample the table swapped out last.
 static inline INLINE void youngCleanSnapshotCard(HelixHeap *heap, size_t c) {
     atomic_store_explicit((_Atomic(uint8_t) *)&heap->cardSnapshot[c],
                           HELIX_CARD_CLEAN, memory_order_relaxed);
@@ -343,16 +343,6 @@ static NOINLINE void youngEvacuateOldestEdge(HelixHeap *heap,
     if (q->heldLeft == 0U || --q->heldLeft == 0U) {
         HelixYoungEdgeQueue_LeaveStripe(q);
     }
-}
-
-// Before the worker may stop for a pause or go idle.
-static inline INLINE void youngDrainEdges(HelixHeap *heap,
-                                          HelixYoungEdgeQueue *q) {
-    while (q->count > 0U) {
-        youngEvacuateOldestEdge(heap, q);
-    }
-    HelixYoungEdgeQueue_LeaveStripe(q);
-    q->ctx.lastDirtyCard = SIZE_MAX;
 }
 
 static inline INLINE void youngVisitSlotWithVal(HelixHeap *heap, void *slot,
@@ -434,8 +424,11 @@ static INLINE void youngVisitArrayRange(HelixHeap *heap, ArrayHeader *ah,
             }
             bufCount = 0U;
         }
-        if (isParallel && UNLIKELY((++iter16 & 15U) == 0U)) {
-            HelixLocalStack_ShareHalf(local);
+        if (UNLIKELY((++iter16 & 15U) == 0U)) {
+            HelixYoungEdgeQueue_LeaveStripe(sctx->edges);
+            if (isParallel) {
+                HelixLocalStack_ShareHalf(local);
+            }
         }
     }
     if (bufCount > 0U) {
@@ -493,8 +486,11 @@ static INLINE void youngVisitArrayRange(HelixHeap *heap, ArrayHeader *ah,
             }
             bufCount = 0U;
         }
-        if (isParallel && UNLIKELY((++iter8 & 31U) == 0U)) {
-            HelixLocalStack_ShareHalf(local);
+        if (UNLIKELY((++iter8 & 31U) == 0U)) {
+            HelixYoungEdgeQueue_LeaveStripe(sctx->edges);
+            if (isParallel) {
+                HelixLocalStack_ShareHalf(local);
+            }
         }
     }
     if (bufCount > 0U) {
@@ -529,7 +525,11 @@ helixYoungYieldIfStopPending(HelixHeap *heap, HelixYoungEdgeQueue *edges,
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                       memory_order_relaxed))) {
-        youngDrainEdges(heap, edges);
+        while (edges->count > 0U) {
+            youngEvacuateOldestEdge(heap, edges);
+        }
+        HelixYoungEdgeQueue_LeaveStripe(edges);
+        edges->ctx.lastDirtyCard = SIZE_MAX;
         HelixSpecialBatch_Flush(heap, specialBatch);
         HelixLiveBytesCache_Flush(heap, oldLiveCache);
         HelixSynchronizer_YieldForPendingStw();
@@ -686,6 +686,9 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     uint64_t localStallSpins = 0ULL;
 
     for (;;) {
+        // A sweep of clean cards evacuates nothing and would let an aborting
+        // thread wait.
+        HelixYoungEdgeQueue_LeaveStripe(&edges);
         if (isParallel) {
             helixYoungYieldIfStopPending(heap, &edges, &specialBatch,
                                          &coOldLiveCache);
@@ -1013,6 +1016,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                             }
                         }
                         if (deferredCount >= 4U || alreadyDeferredRegion) {
+                            HelixYoungEdgeQueue_LeaveStripe(&edges);
                             HelixHeap_EnsureRegionBitmapMaterialized(heap,
                                                                      rIdx);
                             goto scan_card_now;
@@ -1310,6 +1314,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                     if (UNLIKELY(atomic_load_explicit(
                                      &heap->regions[rIdx].bitmapState,
                                      memory_order_acquire) != HELIX_BM_FULL)) {
+                        HelixYoungEdgeQueue_LeaveStripe(&edges);
                         HelixHeap_EnsureRegionBitmapMaterialized(heap, rIdx);
                     }
                     bool cardVerified = (st == HELIX_REGION_HUMONGOUS_START ||

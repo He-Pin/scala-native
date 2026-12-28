@@ -69,6 +69,8 @@ helixCurrentEvacStripe(HelixHeap *heap, uint32_t evacDomain) {
 
 // Distance ahead of an evacuated copy at which to-space is fetched.
 #define HELIX_COPY_PREFETCH_BYTES 192U
+// Copying more than this takes so long that an aborting thread should not wait.
+#define HELIX_COPY_HELD_STRIPE_MAX_BYTES 4096U
 
 void HelixYoungEdgeQueue_EnterStripe(HelixHeap *heap, HelixYoungEdgeQueue *q) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
@@ -107,8 +109,8 @@ static NOINLINE void triggerEvacAbortQuiesce(HelixHeap *heap,
         atomic_store_explicit(&heap->evacAbortState[evacDomain],
                               HELIX_EVAC_ABORTING, memory_order_seq_cst);
         // Phase 2: wait for every thread already inside this domain's
-        // 3-instruction TryInstallForwarding critical section to finish
-        // (~10ns).
+        // TryInstallForwarding critical section: 3 instructions, or for a Young
+        // GC worker a short batch of evacuations.
         for (uint32_t i = 0; i < HELIX_EVAC_COPIER_STRIPES; i++) {
             uint32_t spins = 0U;
             while (atomic_load_explicit(
@@ -351,6 +353,9 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
     const size_t bodyOff = sizeof(uintptr_t);
 #endif
     if (size > bodyOff) {
+        if (UNLIKELY(size > HELIX_COPY_HELD_STRIPE_MAX_BYTES)) {
+            helixLeaveHeldStripe(youngCtx);
+        }
         if (LIKELY(size <= 64U && (size & (sizeof(uintptr_t) - 1U)) == 0U)) {
             // Strict-aliasing-safe inline word copy loop for small objects
             // (<= 64B, >90% of Scala objects) avoids memcpy PLT/branch
