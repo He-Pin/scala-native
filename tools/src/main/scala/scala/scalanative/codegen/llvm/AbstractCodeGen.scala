@@ -1618,6 +1618,11 @@ private[codegen] abstract class AbstractCodeGen(
       }
       add(ir.AttributeKind.NoUnwind)
       add(ir.AttributeKind.WillReturn)
+    } else if (isDecl && helix.isNoUnwindSymbol(mn)) {
+      add(ir.AttributeKind.NoUnwind)
+      if (helix.isWillReturnSymbol(mn)) {
+        add(ir.AttributeKind.WillReturn)
+      }
     }
     // `memory(inaccessiblemem: readwrite)`: the slow path of the read barrier
     // may copy the object, which is then only reached through the result, and

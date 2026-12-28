@@ -183,6 +183,20 @@ scalanative_GC_helix_alloc_immortal(void *info, size_t size) {
 }
 
 HELIX_ALLOC_MAYBE_NOINLINE void *
+scalanative_GC_helix_alloc_pinned(void *info, size_t size) {
+    if (UNLIKELY(size > SIZE_MAX - (HELIX_ALLOC_ALIGNMENT - 1U))) {
+        HelixHeap_ThrowOutOfMemory(&helixHeap);
+    }
+    size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);
+    if (UNLIKELY(size < HELIX_ALLOC_ALIGNMENT)) {
+        size = HELIX_ALLOC_ALIGNMENT;
+    }
+    HELIX_MANAGED_ENTRY(currentMutatorThread);
+    HELIX_MANAGED_ENTRY_SET_FLOOR(HELIX_MANAGED_ENTRY_OWNER());
+    return HelixHeap_AllocPinned(&helixHeap, (Rtti *)info, size);
+}
+
+HELIX_ALLOC_MAYBE_NOINLINE void *
 scalanative_GC_helix_alloc_raw_ptr_box(void *info, size_t size) {
     if (UNLIKELY(size > SIZE_MAX - (HELIX_ALLOC_ALIGNMENT - 1U))) {
         HelixHeap_ThrowOutOfMemory(&helixHeap);

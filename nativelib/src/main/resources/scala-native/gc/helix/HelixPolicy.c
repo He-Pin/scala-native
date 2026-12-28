@@ -278,7 +278,13 @@ bool HelixPolicy_ShouldTriggerYoungGC(const HelixYoungTriggerInput *in) {
         return false;
     }
     bool ephemeralSteady = (ewmaSurv < 0.20 && peakSurv < 0.35);
-    double rawMaxYoung = (double)evacAvailR64 * in->maxYoungRatio;
+    double effMaxYoungRatio = in->maxYoungRatio;
+    if (!hasGrowthHeadroom && in->maxYoungRatioExplicit == 0U &&
+        in->youngGcCount >= 4ULL && ewmaSurv < 0.025 && peakSurv < 0.05 &&
+        effMaxYoungRatio >= 0.50 && effMaxYoungRatio < 0.58) {
+        effMaxYoungRatio = 0.58;
+    }
+    double rawMaxYoung = (double)evacAvailR64 * effMaxYoungRatio;
     uint32_t maxYoungR =
         !(rawMaxYoung > 0.0)
             ? 0U
@@ -298,6 +304,18 @@ bool HelixPolicy_ShouldTriggerYoungGC(const HelixYoungTriggerInput *in) {
             if (safeHeadroom64 < (uint64_t)climbMax) {
                 climbMax = safeHeadroom64 > (uint64_t)climbMin
                                ? (uint32_t)safeHeadroom64
+                               : climbMin;
+            }
+        }
+        // On capped heaps (`!hasGrowthHeadroom`), keep climber-expanded nursery
+        // <= 65% of available non-Old space so at least 35% remains free at
+        // trigger (covering `activeYoungToSpaceReserve` + concurrent mutator
+        // allocation runway without triggering `young_gc` allocation stalls).
+        if (effMaxYoungRatio <= 0.65) {
+            uint64_t runwayCap64 = (evacAvailR64 * 65ULL) / 100ULL;
+            if (runwayCap64 < (uint64_t)climbMax) {
+                climbMax = runwayCap64 > (uint64_t)climbMin
+                               ? (uint32_t)runwayCap64
                                : climbMin;
             }
         }
@@ -541,10 +559,13 @@ void HelixPolicy_ComputeYoungWeightedBudget(
     uint32_t edenFloorPm;
     if (in->youngGcCount == 0ULL) {
         edenFloorPm = nearMaxCap ? 1000U : 550U;
-    } else if (nearMaxCap && in->committed <= 512U &&
-               in->youngGcCount >= 4ULL && peakPm < 250U && ewmaPm < 150U) {
+    } else if (nearMaxCap && in->youngGcCount >= 4ULL && peakPm < 50U &&
+               ewmaPm < 25U) {
+        edenFloorPm = 150U;
+    } else if (nearMaxCap && in->youngGcCount >= 4ULL && peakPm < 250U &&
+               ewmaPm < 150U) {
         edenFloorPm = 200U;
-    } else if (nearMaxCap && in->committed <= 512U &&
+    } else if (nearMaxCap && in->committed <= 2048U &&
                in->youngGcCount >= 4ULL && peakPm < 350U) {
         edenFloorPm = 350U;
     } else if (nearMaxCap && in->committed <= 2048U) {
@@ -563,10 +584,11 @@ void HelixPolicy_ComputeYoungWeightedBudget(
     }
 
     uint32_t resEdenFloorPm;
-    if (in->committed <= 512U && in->youngGcCount >= 4ULL && peakPm < 250U &&
-        ewmaPm < 150U) {
+    if (in->youngGcCount >= 4ULL && peakPm < 50U && ewmaPm < 25U) {
+        resEdenFloorPm = 180U;
+    } else if (in->youngGcCount >= 4ULL && peakPm < 250U && ewmaPm < 150U) {
         resEdenFloorPm = 240U;
-    } else if (in->committed <= 512U && in->youngGcCount >= 4ULL &&
+    } else if (in->committed <= 2048U && in->youngGcCount >= 4ULL &&
                peakPm < 350U) {
         resEdenFloorPm = 400U;
     } else if (in->committed <= 2048U) {

@@ -247,13 +247,14 @@ concurrent_phase,old_crdt,123456900000,0,412000,412000
 
 Set `GC_HELIX_DIAG_STW_US=500` (threshold in microseconds; `0` disables) to emit a single structured `[HELIX_DIAG_STW]` stderr line whenever an STW pause exceeds the threshold:
 - **TTSP sub-phases**: `lock` (mutex wait), `mach` (Apple Mach exception-port reset), `arm` (yieldpoint trap arming), `heavy` (asymmetric membarrier/fence), `poll` (mutator safepoint poll loop), `firstAct` (`firstActive/mutatorCount`), `yields`, `maxStrag` (single worst straggler wait in ms).
-- **Work & Resume sub-phases**: `preRel` (actual GC STW work), `disarm`, `wake` (mutator wakeup), `post`, `woke` (woken sleeper count), `stwW` (STW parallel worker count), `join` (STW join wait), plus heap pressure (`concW`, `drains`, `steals`, `stalled`, `chase`, `free=free/committed`).
+- **Work & Resume sub-phases**: `preRel` (actual GC STW work), `disarm`, `wake` (mutator wakeup), `post`, `woke` (woken sleeper count), `wBuckets` (distinct per-CPU/per-thread wakeup buckets woken — `woke >= 2` with `wBuckets == 1` flags same-core mutator stacking), `stwW` (STW parallel worker count), `join` (STW join wait), plus heap pressure (`concW`, `drains`, `steals`, `stalled`, `chase`, `free=free/committed`).
+- **Concurrent Young Hygiene (`[HELIX_DIAG_YC]`) & Alloc Stalls (`[HELIX_DIAG_STALL]`)**: Emitted outside STW whenever `GC_HELIX_DIAG_STW_US > 0` observes partial Young CSets (`partial=1`), card-scan storms (`fullScan`), permanent-pin Old bloat (`permPinOld`), To-Space reserve pinch, slow concurrent Young sweeps, or slow mutator allocation stalls (`GC_HELIX_DIAG_STALL_US`).
 
 For in-process telemetry without file I/O, Scala code can also read the lock-free seqlock pause ring directly via `scala.scalanative.runtime.GC.getPauseInfoCount()` and `GC.getPauseInfo(recentIndex, outFields, fieldCount)`.
 
 ### 4.3 Forensic Analyzer & Regression Gate (`scripts/check-helix-ttsp-gate.py`)
 
-[`scripts/check-helix-ttsp-gate.py`](../../scripts/check-helix-ttsp-gate.py) parses `*.gc.csv` + `*.stderr.log`, classifies every slow STW into concrete root causes (`TTSP_POLL_STRAGGLER`, `TTSP_ARM_OR_BARRIER`, `WORK_INIT_YOUNG_PREP`, `WORK_ROOT_SCAN`, `ANOMALY_ZERO_CSET_STORM`, etc.), and enforces the mandatory **>= 60-second** pre-push performance gate:
+[`scripts/check-helix-ttsp-gate.py`](../../scripts/check-helix-ttsp-gate.py) parses `*.gc.csv` / `*.csv` + `*.stderr.log`, classifies every slow STW, concurrent hygiene anomaly, and scheduler wakeup anomaly into concrete root causes (`TTSP_POLL_STRAGGLER`, `TTSP_ARM_OR_BARRIER`, `WORK_INIT_YOUNG_PREP`, `WORK_ROOT_SCAN`, `ANOMALY_ZERO_CSET_STORM`, `SCHED_SAME_CPU_MUTATOR_STACKING`, `CONC_PARTIAL_YOUNG_CSET`, `CONC_YOUNG_CARD_STORM`, `REGION_PERMANENT_PIN_OLD_BLOAT`, `CONC_YOUNG_RESERVE_PINCH`, `MUTATOR_ALLOC_STALL`), and enforces the mandatory **>= 60-second** pre-push performance gate:
 
 ```bash
 # Offline analysis of an existing log/CSV directory

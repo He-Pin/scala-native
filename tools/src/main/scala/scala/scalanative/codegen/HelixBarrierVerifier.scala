@@ -1016,7 +1016,10 @@ private[scalanative] object HelixBarrierVerifier {
     ): (Boolean, Boolean) = {
       val (allocSatb, allocYoung) = HelixLoweringAnalysis.allocCallFreshness(callee, args)
       if (allocSatb) (true, allocYoung)
-      else if (externName(callee).contains("scalanative_GC_helix_alloc_immortal")) (true, false)
+      else if (externName(callee).exists(nm =>
+            nm == "scalanative_GC_helix_alloc_immortal" ||
+              nm == "scalanative_GC_helix_alloc_pinned"
+          )) (true, false)
       else if (HeapArrayAllocMethods.contains(callee)) (true, true)
       else if (progAnalysis.freshSatbFreeReturnMethods.contains(callee))
         (true, progAnalysis.freshYoungReturnMethods.contains(callee))
@@ -2138,6 +2141,7 @@ private[scalanative] object HelixBarrierVerifier {
                       }) ||
                       externName(callee).exists { nm =>
                         nm == "scalanative_GC_helix_alloc_immortal" ||
+                        nm == "scalanative_GC_helix_alloc_pinned" ||
                         nm == GCHelixWeakRefGetName ||
                         RawAtomicLoadOrExchangeExterns.contains(nm) ||
                         HelixResolvedAtomicRefLoadExterns.contains(nm)
@@ -2277,6 +2281,7 @@ private[scalanative] object HelixBarrierVerifier {
                         }) ||
                         externName(callee).exists { nm =>
                           nm == "scalanative_GC_helix_alloc_immortal" ||
+                          nm == "scalanative_GC_helix_alloc_pinned" ||
                           nm == GCHelixWeakRefGetName ||
                           RawAtomicLoadOrExchangeExterns.contains(nm) ||
                           HelixResolvedAtomicRefLoadExterns.contains(nm)

@@ -358,6 +358,8 @@ static const HelixTestEntry kHelixTests[] = {
     {"verify_policy",
      "test_live_filtered_verified_card_scan_and_fast_slice_walk",
      test_live_filtered_verified_card_scan_and_fast_slice_walk},
+    {"verify_policy", "test_ultra_low_surv_weighted_cset_and_alloc_pinned",
+     test_ultra_low_surv_weighted_cset_and_alloc_pinned},
 };
 
 static bool g_bootNocacheEnabled = false;

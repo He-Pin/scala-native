@@ -529,9 +529,12 @@ void helixTestConfigureMockUnwind(const HelixTestMockFrame *frames,
                                   int frameCount,
                                   HelixTestUnwindStepHookFn stepHook);
 
+extern void *scalanative_GC_helix_alloc_pinned(void *info, size_t size);
+
 void test_stacktrace_signal_safe_formatter_and_fallback(void);
 void test_pool_filter_recycled_gap_fastpath_and_ttsp_policy(void);
 void test_offheap_raw_ptr_pin_evacuate_and_auto_unpin(void);
 void test_live_filtered_verified_card_scan_and_fast_slice_walk(void);
+void test_ultra_low_surv_weighted_cset_and_alloc_pinned(void);
 
 #endif // HELIX_TEST_COMMON_H

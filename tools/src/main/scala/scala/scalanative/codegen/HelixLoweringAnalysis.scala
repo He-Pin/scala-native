@@ -38,13 +38,17 @@ private[scalanative] final class HelixLoweringAnalysis(
     val freshSatbFreeReturnMethods: Set[nir.Global],
     val freshYoungReturnMethods: Set[nir.Global],
     val definitelyNonNullFields: Set[nir.Global.Member],
-    val nonEscapingBoxedPtrRetMethods: Set[nir.Global]
+    val nonEscapingBoxedPtrRetMethods: Set[nir.Global],
+    val offHeapRawPtrEscapingClasses: Set[nir.Global]
 ) {
   def isDefinitelyNonNullField(field: nir.Global.Member): Boolean =
     definitelyNonNullFields.contains(field)
 
   def isNonEscapingBoxedPtrRetMethod(method: nir.Global): Boolean =
     nonEscapingBoxedPtrRetMethods.contains(method)
+
+  def isOffHeapPinnedClass(clsName: nir.Global): Boolean =
+    offHeapRawPtrEscapingClasses.contains(clsName)
 
   def isSafepointFreeCallee(callee: nir.Global): Boolean =
     HelixLoweringAnalysis.isSafepointFreeIntrinsic(callee) ||
@@ -157,7 +161,8 @@ private[scalanative] object HelixLoweringAnalysis {
     freshSatbFreeReturnMethods = Set.empty,
     freshYoungReturnMethods = Set.empty,
     definitelyNonNullFields = Set.empty,
-    nonEscapingBoxedPtrRetMethods = Set.empty
+    nonEscapingBoxedPtrRetMethods = Set.empty,
+    offHeapRawPtrEscapingClasses = Set.empty
   )
 
   def allocCallFreshness(
@@ -698,6 +703,577 @@ private[scalanative] object HelixLoweringAnalysis {
       }
     }
 
+    // Identify concrete leaf classes whose instances are bitcast to a raw
+    // pointer and stored into off-heap / raw memory (e.g. epoll_event.data or
+    // kevent.udata handles). Routing their `Classalloc` directly to
+    // `scalanative_GC_helix_alloc_pinned` packs all live handles into
+    // `activePinnedPool` (Old) instead of permanently pinning one ephemeral
+    // Young region per handle.
+    val offHeapPinnedClasses = mutable.Set.empty[nir.Global]
+    if (meta.platform.useHelixGCBarriers) {
+      val stringName = nir.Global.Top("java.lang.String")
+      val ptrCarrierIntTy: nir.Type =
+        if (meta.platform.is32Bit) nir.Type.Int else nir.Type.Long
+      def isRawStoreValTy(ty: nir.Type): Boolean =
+        ty == nir.Type.Ptr || ty == nir.Type.Size || ty == ptrCarrierIntTy
+      def isBoxedPtrTyLocal(ty: nir.Type): Boolean = ty match {
+        case nir.Type.Ref(name, _, _) => name == nir.Rt.BoxedPtr.name
+        case _                        => false
+      }
+      def isEligiblePinnedClass(clsName: nir.Global): Boolean =
+        meta.analysis.infos.get(clsName) match {
+          case Some(cls: Class) =>
+            !cls.isModule &&
+              !cls.isSyntheticArray &&
+              cls.subclasses.isEmpty &&
+              !cls.hasRuntimeSubclasses &&
+              cls.name != nir.Rt.Object.name &&
+              cls.name != nir.Rt.BoxedPtr.name &&
+              cls.name != stringName &&
+              !cloneable.contains(cls.name) &&
+              !nonHeap.contains(cls.name) &&
+              !meta.layout(cls).hasConservativeFields
+          case _ => false
+        }
+      def resolveMonomorphicTarget(
+          calleeVal: nir.Val,
+          methodTargets: mutable.Map[Long, nir.Global]
+      ): Option[nir.Global] = calleeVal match {
+        case nir.Val.Global(g, _) => Some(g)
+        case nir.Val.Local(id, _) => methodTargets.get(id.id)
+        case _                    => None
+      }
+      def resolveLeafMethod(recv: nir.Val, sig: nir.Sig): Option[nir.Global] =
+        recv.ty match {
+          case nir.Type.Ref(clsName, _, _) =>
+            meta.analysis.infos.get(clsName) match {
+              case Some(cls: Class) if cls.subclasses.isEmpty && !cls.hasRuntimeSubclasses =>
+                cls.resolve(sig)
+              case _ => None
+            }
+          case _ => None
+        }
+      def isBoxedPtrPassThroughCall(
+          callee: nir.Global,
+          retTy: nir.Type
+      ): Boolean = callee match {
+        case nir.Global.Member(owner, sig) =>
+          if (owner == nir.Rt.BoxedPtr.name) {
+            !sig.isCtor && (isBoxedPtrTyLocal(retTy) ||
+            retTy == nir.Type.Ptr || retTy == nir.Type.Size ||
+            retTy == ptrCarrierIntTy)
+          } else {
+            sig.unmangled match {
+              case nir.Sig.Method("fromRawPtr" | "boxToPtr", _, _) =>
+                isBoxedPtrTyLocal(retTy)
+              case nir.Sig.Method("toRawPtr" | "unboxToPtr", _, _) =>
+                retTy == nir.Type.Ptr
+              case _ => false
+            }
+          }
+        case _ => false
+      }
+      def isBoxedPtrCtorCall(callee: nir.Global): Boolean = callee match {
+        case nir.Global.Member(owner, sig) =>
+          owner == nir.Rt.BoxedPtr.name && sig.isCtor
+        case _ => false
+      }
+
+      val nonExternDefns = mutable.ArrayBuffer.empty[nir.Defn.Define]
+      meta.analysis.defns.foreach {
+        case d: nir.Defn.Define if !d.attrs.isExtern && !d.attrs.isStub && d.insts.nonEmpty =>
+          nonExternDefns += d
+        case _ => ()
+      }
+
+      def isExternalNonIntrinsicExtern(callee: nir.Global): Boolean =
+        externName(callee).exists { nm =>
+          !nm.startsWith("llvm.") &&
+          !nm.startsWith("scalanative_atomic_") &&
+          !nm.startsWith("scalanative_GC_") &&
+          nm != "memcpy" && nm != "memmove" && nm != "memset" && nm != "memcmp"
+        }
+
+      def computeIgnoredStoreDests(
+          d: nir.Defn.Define,
+          methodTargets: mutable.Map[Long, nir.Global]
+      ): Set[Long] = {
+        val inHeapFieldDests = mutable.Set.empty[Long]
+        val stackRootOf = mutable.Map.empty[Long, Long]
+        val externEscapingRoots = mutable.Set.empty[Long]
+        def rootOf(v: nir.Val): Option[Long] = v match {
+          case nir.Val.Local(id, _) => stackRootOf.get(id.id)
+          case _                    => None
+        }
+        def isFieldDest(v: nir.Val): Boolean = v match {
+          case nir.Val.Local(id, _) => inHeapFieldDests.contains(id.id)
+          case _                    => false
+        }
+        var iter = 0
+        var changed = true
+        while (changed && iter < 4) {
+          changed = false
+          iter += 1
+          d.insts.foreach {
+            case nir.Inst.Let(id, op, _) =>
+              op match {
+                case _: nir.Op.Field =>
+                  if (inHeapFieldDests.add(id.id)) changed = true
+                case _: nir.Op.Stackalloc =>
+                  if (!stackRootOf.contains(id.id)) {
+                    stackRootOf(id.id) = id.id
+                    changed = true
+                  }
+                case nir.Op.Elem(_, src, _) =>
+                  if (isFieldDest(src) && inHeapFieldDests.add(id.id))
+                    changed = true
+                  rootOf(src).foreach { r =>
+                    if (!stackRootOf.contains(id.id)) {
+                      stackRootOf(id.id) = r
+                      changed = true
+                    }
+                  }
+                case nir.Op.Copy(src) =>
+                  if (isFieldDest(src) && inHeapFieldDests.add(id.id))
+                    changed = true
+                  rootOf(src).foreach { r =>
+                    if (!stackRootOf.contains(id.id)) {
+                      stackRootOf(id.id) = r
+                      changed = true
+                    }
+                  }
+                case nir.Op.Conv(
+                      nir.Conv.Bitcast | nir.Conv.Ptrtoint | nir.Conv.Inttoptr | nir.Conv.ZSizeCast | nir.Conv.SSizeCast,
+                      _,
+                      src
+                    ) =>
+                  if (isFieldDest(src) && inHeapFieldDests.add(id.id))
+                    changed = true
+                  rootOf(src).foreach { r =>
+                    if (!stackRootOf.contains(id.id)) {
+                      stackRootOf(id.id) = r
+                      changed = true
+                    }
+                  }
+                case nir.Op.Box(boxTy, src) if isBoxedPtrTyLocal(boxTy) =>
+                  if (isFieldDest(src) && inHeapFieldDests.add(id.id))
+                    changed = true
+                  rootOf(src).foreach { r =>
+                    if (!stackRootOf.contains(id.id)) {
+                      stackRootOf(id.id) = r
+                      changed = true
+                    }
+                  }
+                case nir.Op.Unbox(boxTy, src) if isBoxedPtrTyLocal(boxTy) =>
+                  if (isFieldDest(src) && inHeapFieldDests.add(id.id))
+                    changed = true
+                  rootOf(src).foreach { r =>
+                    if (!stackRootOf.contains(id.id)) {
+                      stackRootOf(id.id) = r
+                      changed = true
+                    }
+                  }
+                case nir.Op.Fieldload(nir.Type.Ptr, src, _) if isBoxedPtrTyLocal(src.ty) =>
+                  if (isFieldDest(src) && inHeapFieldDests.add(id.id))
+                    changed = true
+                  rootOf(src).foreach { r =>
+                    if (!stackRootOf.contains(id.id)) {
+                      stackRootOf(id.id) = r
+                      changed = true
+                    }
+                  }
+                case nir.Op.Call(
+                      nir.Type.Function(_, retTy),
+                      calleeVal,
+                      args
+                    ) =>
+                  resolveMonomorphicTarget(calleeVal, methodTargets).foreach { callee =>
+                    if (isBoxedPtrPassThroughCall(callee, retTy)) {
+                      if (args.exists(isFieldDest) &&
+                          inHeapFieldDests.add(id.id)) changed = true
+                      args.foreach(a =>
+                        rootOf(a).foreach { r =>
+                          if (!stackRootOf.contains(id.id)) {
+                            stackRootOf(id.id) = r
+                            changed = true
+                          }
+                        }
+                      )
+                    } else if (isExternalNonIntrinsicExtern(callee)) {
+                      args.foreach(a => rootOf(a).foreach(externEscapingRoots.add))
+                    }
+                  }
+                case _ => ()
+              }
+            case _ => ()
+          }
+        }
+        val ignored = mutable.Set.empty[Long]
+        ignored ++= inHeapFieldDests
+        stackRootOf.foreach {
+          case (lid, root) =>
+            if (!externEscapingRoots.contains(root)) ignored += lid
+        }
+        ignored.toSet
+      }
+
+      def isNonAtomicOrder(memOrder: Option[nir.MemoryOrder]): Boolean =
+        memOrder.isEmpty || memOrder.contains(nir.MemoryOrder.Unordered)
+
+      def isOffHeapRawStoreSink(
+          stTy: nir.Type,
+          destPtr: nir.Val,
+          memOrder: Option[nir.MemoryOrder],
+          ignoredDests: Set[Long]
+      ): Boolean =
+        isNonAtomicOrder(memOrder) && isRawStoreValTy(stTy) && (destPtr match {
+          case _: nir.Val.Global    => false
+          case nir.Val.Local(id, _) => !ignoredDests.contains(id.id)
+          case _                    => true
+        })
+
+      // Pass A: compute bitmask of formal parameters (0..63) per method that
+      // flow into an off-heap non-atomic raw pointer/word `Op.Store`, up to 4
+      // call-graph hops.
+      val storeParamMask = mutable.Map.empty[nir.Global, Long]
+      locally {
+        def analyzeMethodStoreParams(d: nir.Defn.Define): Long = {
+          val entryParams = d.insts.headOption match {
+            case Some(nir.Inst.Label(_, params)) if params.nonEmpty => params
+            case _                                                  => return 0L
+          }
+          val labelParams = mutable.Map.empty[Long, Seq[Long]]
+          val methodTargets = mutable.Map.empty[Long, nir.Global]
+          var hasSinkCandidate = false
+          d.insts.foreach {
+            case nir.Inst.Label(lid, ps) =>
+              if (ps.nonEmpty) labelParams(lid.id) = ps.map(_.id.id)
+            case nir.Inst.Let(id, nir.Op.Method(recv, sig), _) =>
+              resolveLeafMethod(recv, sig).foreach(methodTargets(id.id) = _)
+            case nir.Inst.Let(_, nir.Op.Store(stTy, _, _, memOrder, _), _) if isNonAtomicOrder(memOrder) && isRawStoreValTy(stTy) =>
+              hasSinkCandidate = true
+            case nir.Inst.Let(_, nir.Op.Call(_, calleeVal, _), _) if !hasSinkCandidate =>
+              if (resolveMonomorphicTarget(calleeVal, methodTargets)
+                    .exists(storeParamMask.contains)) {
+                hasSinkCandidate = true
+              }
+            case _ => ()
+          }
+          if (!hasSinkCandidate) return 0L
+
+          val ignoredDests = computeIgnoredStoreDests(d, methodTargets)
+          val masks = mutable.Map.empty[Long, Long]
+          var pi = 0
+          while (pi < entryParams.length && pi < 64) {
+            masks(entryParams(pi).id.id) = 1L << pi
+            pi += 1
+          }
+          def maskOf(v: nir.Val): Long = v match {
+            case nir.Val.Local(id, _) => masks.getOrElse(id.id, 0L)
+            case _                    => 0L
+          }
+          def addMask(id: Long, m: Long): Boolean =
+            if (m == 0L) false
+            else {
+              val prev = masks.getOrElse(id, 0L)
+              val next = prev | m
+              if (next != prev) {
+                masks(id) = next
+                true
+              } else false
+            }
+          def propagateNext(next: nir.Next): Boolean = next match {
+            case nir.Next.Label(target, args) if args.nonEmpty =>
+              var ch = false
+              labelParams.get(target.id).foreach { ps =>
+                val len = Math.min(ps.length, args.length)
+                var k = 0
+                while (k < len) {
+                  if (addMask(ps(k), maskOf(args(k)))) ch = true
+                  k += 1
+                }
+              }
+              ch
+            case nir.Next.Unwind(_, inner) => propagateNext(inner)
+            case nir.Next.Case(_, inner)   => propagateNext(inner)
+            case _                         => false
+          }
+
+          var sinkMask = 0L
+          var iter = 0
+          var changed = true
+          while (changed && iter < 8) {
+            changed = false
+            iter += 1
+            val it = d.insts.iterator
+            while (it.hasNext) {
+              it.next() match {
+                case nir.Inst.Let(id, op, unw) =>
+                  if (unw != nir.Next.None && propagateNext(unw)) changed = true
+                  op match {
+                    case nir.Op.Copy(v) =>
+                      if (addMask(id.id, maskOf(v))) changed = true
+                    case nir.Op.Conv(
+                          nir.Conv.Bitcast | nir.Conv.Ptrtoint | nir.Conv.Inttoptr | nir.Conv.ZSizeCast | nir.Conv.SSizeCast,
+                          _,
+                          v
+                        ) =>
+                      if (addMask(id.id, maskOf(v))) changed = true
+                    case nir.Op.As(_, v) =>
+                      if (addMask(id.id, maskOf(v))) changed = true
+                    case nir.Op.Box(boxTy, v) if isBoxedPtrTyLocal(boxTy) =>
+                      if (addMask(id.id, maskOf(v))) changed = true
+                    case nir.Op.Unbox(boxTy, v) if isBoxedPtrTyLocal(boxTy) =>
+                      if (addMask(id.id, maskOf(v))) changed = true
+                    case nir.Op.Fieldload(nir.Type.Ptr, box, _) if isBoxedPtrTyLocal(box.ty) =>
+                      if (addMask(id.id, maskOf(box))) changed = true
+                    case nir.Op.Call(
+                          nir.Type.Function(_, retTy),
+                          calleeVal,
+                          args
+                        ) =>
+                      resolveMonomorphicTarget(calleeVal, methodTargets)
+                        .foreach { callee =>
+                          if (isBoxedPtrCtorCall(callee)) {
+                            args match {
+                              case Seq(nir.Val.Local(boxId, _), rawArg) =>
+                                if (addMask(boxId.id, maskOf(rawArg)))
+                                  changed = true
+                              case _ => ()
+                            }
+                          } else if (isBoxedPtrPassThroughCall(callee, retTy)) {
+                            var combined = 0L
+                            val ait = args.iterator
+                            while (ait.hasNext) combined |= maskOf(ait.next())
+                            if (addMask(id.id, combined)) changed = true
+                          }
+                          storeParamMask.get(callee).foreach { cm =>
+                            val lim = Math.min(args.length, 64)
+                            var k = 0
+                            while (k < lim) {
+                              if ((cm & (1L << k)) != 0L) {
+                                sinkMask |= maskOf(args(k))
+                              }
+                              k += 1
+                            }
+                          }
+                        }
+                    case nir.Op.Store(stTy, destPtr, storeVal, memOrder, _)
+                        if isOffHeapRawStoreSink(
+                          stTy,
+                          destPtr,
+                          memOrder,
+                          ignoredDests
+                        ) =>
+                      sinkMask |= maskOf(storeVal)
+                    case _ => ()
+                  }
+                case nir.Inst.Jump(next) =>
+                  if (propagateNext(next)) changed = true
+                case nir.Inst.If(_, t1, t2) =>
+                  if (propagateNext(t1)) changed = true
+                  if (propagateNext(t2)) changed = true
+                case nir.Inst.Switch(_, defN, cases) =>
+                  if (propagateNext(defN)) changed = true
+                  cases.foreach(c => if (propagateNext(c)) changed = true)
+                case _ => ()
+              }
+            }
+          }
+          sinkMask
+        }
+
+        var round = 0
+        var roundChanged = true
+        while (roundChanged && round < 4) {
+          roundChanged = false
+          round += 1
+          nonExternDefns.foreach { d =>
+            val prev = storeParamMask.getOrElse(d.name, 0L)
+            val next = prev | analyzeMethodStoreParams(d)
+            if (next != prev) {
+              storeParamMask(d.name) = next
+              roundChanged = true
+            }
+          }
+        }
+      }
+
+      // Pass B: find eligible leaf classes bitcast/ptrtoint'd to raw pointer
+      // and flowing into a direct off-heap non-atomic `Op.Store` or a helper
+      // parameter in `storeParamMask`.
+      nonExternDefns.foreach { d =>
+        var hasRawLeafConv = false
+        val concreteCls = mutable.Map.empty[Long, nir.Global]
+        def refLeafOf(ty: nir.Type): Option[nir.Global] = ty match {
+          case nir.Type.Ref(clsName, _, _) if isEligiblePinnedClass(clsName) =>
+            Some(clsName)
+          case _ => None
+        }
+        def leafOfVal(v: nir.Val): Option[nir.Global] = v match {
+          case nir.Val.Local(id, ty) =>
+            concreteCls.get(id.id).orElse(refLeafOf(ty))
+          case _ => refLeafOf(v.ty)
+        }
+        d.insts.foreach {
+          case nir.Inst.Label(_, ps) =>
+            ps.foreach(p => refLeafOf(p.ty).foreach(concreteCls(p.id.id) = _))
+          case nir.Inst.Let(id, op, _) =>
+            op match {
+              case nir.Op.Classalloc(clsName, _) if isEligiblePinnedClass(clsName) =>
+                concreteCls(id.id) = clsName
+              case nir.Op.Copy(v) =>
+                leafOfVal(v).foreach(concreteCls(id.id) = _)
+              case nir.Op.As(dstTy, v) =>
+                refLeafOf(dstTy)
+                  .orElse(leafOfVal(v))
+                  .foreach(concreteCls(id.id) = _)
+              case nir.Op.Conv(nir.Conv.Bitcast, nir.Type.Ptr, v) =>
+                if (leafOfVal(v).isDefined) hasRawLeafConv = true
+              case nir.Op.Conv(nir.Conv.Ptrtoint, _, v) =>
+                if (leafOfVal(v).isDefined) hasRawLeafConv = true
+              case _ =>
+                refLeafOf(op.resty).foreach(concreteCls(id.id) = _)
+            }
+          case _ => ()
+        }
+
+        if (hasRawLeafConv) {
+          val labelParams = mutable.Map.empty[Long, Seq[Long]]
+          val methodTargets = mutable.Map.empty[Long, nir.Global]
+          d.insts.foreach {
+            case nir.Inst.Label(lid, ps) =>
+              if (ps.nonEmpty) labelParams(lid.id) = ps.map(_.id.id)
+            case nir.Inst.Let(id, nir.Op.Method(recv, sig), _) =>
+              resolveLeafMethod(recv, sig).foreach(methodTargets(id.id) = _)
+            case _ => ()
+          }
+          val ignoredDests = computeIgnoredStoreDests(d, methodTargets)
+
+          val origins = mutable.Map.empty[Long, mutable.Set[nir.Global]]
+          def originsOf(v: nir.Val): Option[mutable.Set[nir.Global]] = v match {
+            case nir.Val.Local(id, _) => origins.get(id.id)
+            case _                    => None
+          }
+          def addOrigin(id: Long, clsName: nir.Global): Boolean =
+            origins
+              .getOrElseUpdate(id, mutable.Set.empty[nir.Global])
+              .add(clsName)
+          def addOrigins(id: Long, src: mutable.Set[nir.Global]): Boolean = {
+            val dst = origins.getOrElseUpdate(id, mutable.Set.empty[nir.Global])
+            var ch = false
+            src.foreach(c => if (dst.add(c)) ch = true)
+            ch
+          }
+          def propagateNext(next: nir.Next): Boolean = next match {
+            case nir.Next.Label(target, args) if args.nonEmpty =>
+              var ch = false
+              labelParams.get(target.id).foreach { ps =>
+                val len = Math.min(ps.length, args.length)
+                var k = 0
+                while (k < len) {
+                  originsOf(args(k)).foreach { s =>
+                    if (addOrigins(ps(k), s)) ch = true
+                  }
+                  k += 1
+                }
+              }
+              ch
+            case nir.Next.Unwind(_, inner) => propagateNext(inner)
+            case nir.Next.Case(_, inner)   => propagateNext(inner)
+            case _                         => false
+          }
+
+          var iter = 0
+          var changed = true
+          while (changed && iter < 8) {
+            changed = false
+            iter += 1
+            val it = d.insts.iterator
+            while (it.hasNext) {
+              it.next() match {
+                case nir.Inst.Let(id, op, unw) =>
+                  if (unw != nir.Next.None && propagateNext(unw)) changed = true
+                  op match {
+                    case nir.Op.Conv(nir.Conv.Bitcast, nir.Type.Ptr, v) =>
+                      leafOfVal(v).foreach(c => if (addOrigin(id.id, c)) changed = true)
+                      originsOf(v).foreach(s => if (addOrigins(id.id, s)) changed = true)
+                    case nir.Op.Conv(nir.Conv.Ptrtoint, _, v) =>
+                      leafOfVal(v).foreach(c => if (addOrigin(id.id, c)) changed = true)
+                      originsOf(v).foreach(s => if (addOrigins(id.id, s)) changed = true)
+                    case nir.Op.Conv(
+                          nir.Conv.Bitcast | nir.Conv.Inttoptr | nir.Conv.ZSizeCast | nir.Conv.SSizeCast,
+                          _,
+                          v
+                        ) =>
+                      originsOf(v).foreach(s => if (addOrigins(id.id, s)) changed = true)
+                    case nir.Op.Copy(v) =>
+                      originsOf(v).foreach(s => if (addOrigins(id.id, s)) changed = true)
+                    case nir.Op.As(_, v) =>
+                      originsOf(v).foreach(s => if (addOrigins(id.id, s)) changed = true)
+                    case nir.Op.Box(boxTy, v) if isBoxedPtrTyLocal(boxTy) =>
+                      originsOf(v).foreach(s => if (addOrigins(id.id, s)) changed = true)
+                    case nir.Op.Unbox(boxTy, v) if isBoxedPtrTyLocal(boxTy) =>
+                      originsOf(v).foreach(s => if (addOrigins(id.id, s)) changed = true)
+                    case nir.Op.Fieldload(nir.Type.Ptr, box, _) if isBoxedPtrTyLocal(box.ty) =>
+                      originsOf(box).foreach(s => if (addOrigins(id.id, s)) changed = true)
+                    case nir.Op.Call(
+                          nir.Type.Function(_, retTy),
+                          calleeVal,
+                          args
+                        ) =>
+                      resolveMonomorphicTarget(calleeVal, methodTargets)
+                        .foreach { callee =>
+                          if (isBoxedPtrCtorCall(callee)) {
+                            args match {
+                              case Seq(nir.Val.Local(boxId, _), rawArg) =>
+                                originsOf(rawArg).foreach(s => if (addOrigins(boxId.id, s)) changed = true)
+                              case _ => ()
+                            }
+                          } else if (isBoxedPtrPassThroughCall(callee, retTy)) {
+                            args.foreach(a => originsOf(a).foreach(s => if (addOrigins(id.id, s)) changed = true))
+                          }
+                          storeParamMask.get(callee).foreach { cm =>
+                            val lim = Math.min(args.length, 64)
+                            var k = 0
+                            while (k < lim) {
+                              if ((cm & (1L << k)) != 0L) {
+                                originsOf(args(k)).foreach { s =>
+                                  offHeapPinnedClasses ++= s
+                                }
+                              }
+                              k += 1
+                            }
+                          }
+                        }
+                    case nir.Op.Store(stTy, destPtr, storeVal, memOrder, _)
+                        if isOffHeapRawStoreSink(
+                          stTy,
+                          destPtr,
+                          memOrder,
+                          ignoredDests
+                        ) =>
+                      originsOf(storeVal).foreach { s =>
+                        offHeapPinnedClasses ++= s
+                      }
+                    case _ => ()
+                  }
+                case nir.Inst.Jump(next) =>
+                  if (propagateNext(next)) changed = true
+                case nir.Inst.If(_, t1, t2) =>
+                  if (propagateNext(t1)) changed = true
+                  if (propagateNext(t2)) changed = true
+                case nir.Inst.Switch(_, defN, cases) =>
+                  if (propagateNext(defN)) changed = true
+                  cases.foreach(c => if (propagateNext(c)) changed = true)
+                case _ => ()
+              }
+            }
+          }
+        }
+      }
+    }
+
     // Bottom-up inter-procedural fresh-return fixpoint: proves methods
     // whose every reachable `Ret` returns a freshly allocated (`>= TAMS`)
     // object/array with no intervening safepoint (e.g. `Arrays.copyOf` ->
@@ -761,7 +1337,8 @@ private[scalanative] object HelixLoweringAnalysis {
                   curSatb.clear()
                   curYoung.clear()
                   curSatb += n
-                  if (!isModuleLoadClassAlloc(cls, d.name))
+                  if (!isModuleLoadClassAlloc(cls, d.name) &&
+                      !offHeapPinnedClasses.contains(cls.name))
                     curYoung += n
                 case arrOp: nir.Op.Arrayalloc =>
                   curSatb.clear()
@@ -2224,7 +2801,8 @@ private[scalanative] object HelixLoweringAnalysis {
       freshSatbFreeReturnMethods = freshSatbRet.toSet,
       freshYoungReturnMethods = freshYoungRet.toSet,
       definitelyNonNullFields = nonNullFields.toSet,
-      nonEscapingBoxedPtrRetMethods = nonEscapingBoxedPtrRet.toSet
+      nonEscapingBoxedPtrRetMethods = nonEscapingBoxedPtrRet.toSet,
+      offHeapRawPtrEscapingClasses = offHeapPinnedClasses.toSet
     )
   }
 }

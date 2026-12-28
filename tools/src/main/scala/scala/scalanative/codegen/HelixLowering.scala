@@ -1377,7 +1377,8 @@ private[scalanative] final class HelixLowering(
       case nir.Op.Classalloc(ClassRef(cls), None) =>
         clearSafepointState()
         freshSatbFreeObjects += n
-        if (!HelixLoweringAnalysis.isModuleLoadClassAlloc(cls, currentDefnName)) {
+        if (!HelixLoweringAnalysis.isModuleLoadClassAlloc(cls, currentDefnName) &&
+            !programAnalysis.isOffHeapPinnedClass(cls.name)) {
           // Non-TLAB large Classalloc pre-dirties cards in
           // `recordAllocationPublish` before returning, so initializing stores
           // prior to the next safepoint safely elide post-write card marks.
@@ -1444,6 +1445,7 @@ private[scalanative] final class HelixLowering(
               }) ||
               externName(callee).exists { nm =>
                 nm == "scalanative_GC_helix_alloc_immortal" ||
+                nm == "scalanative_GC_helix_alloc_pinned" ||
                 nm == GCHelixWeakRefGetName ||
                 HelixAtomicLoadNames.contains(nm) ||
                 HelixAtomicExchangeNames.contains(nm) ||

@@ -2264,6 +2264,10 @@ private[scalanative] object Lower {
                 meta.layout(cls).hasConservativeFields &&
                 size < LARGE_OBJECT_MIN_SIZE)
               HelixBarriers.GCHelixAllocRawPtrBox
+            else if (platform.useHelixGCBarriers &&
+                size < LARGE_OBJECT_MIN_SIZE &&
+                meta.helixLoweringAnalysis.isOffHeapPinnedClass(cls.name))
+              HelixBarriers.GCHelixAllocPinned
             else if (size < LARGE_OBJECT_MIN_SIZE) alloc
             else largeAlloc
           buf.let(

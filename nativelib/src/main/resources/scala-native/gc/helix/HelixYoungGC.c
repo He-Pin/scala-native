@@ -2464,7 +2464,6 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     if (weightedBudget.applyWeightedCap && maxYoungCSet > 0U) {
         uint64_t totalEdenDemandMilliR = 0ULL;
         uint64_t totalSurvDemandMilliR = 0ULL;
-        uint32_t unpinnedCandidates = 0U;
         for (uint32_t w = 0U; w < youngWordLimit; w++) {
             uint64_t bits = atomic_load_explicit(&heap->youngRegionBitmap[w],
                                                  memory_order_relaxed);
@@ -2483,7 +2482,6 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                     HelixRegion_UsedBytes(r, heap->heapBase, heap->regionShift);
                 if (usedBytes == 0U || HelixRegion_IsPinned(r))
                     continue;
-                unpinnedCandidates++;
                 if (st == HELIX_REGION_YOUNG) {
                     totalEdenDemandMilliR +=
                         (uint64_t)HelixPolicy_RegionWeightedMilliR(
@@ -2505,7 +2503,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             (totalEdenDemandMilliR <= weightedBudget.usableToSpaceMilliR) &&
             (totalSurvDemandMilliR <=
              weightedBudget.usableToSpaceMilliR - totalEdenDemandMilliR);
-        if (!fitsWeighted || unpinnedCandidates > maxYoungCSet) {
+        if (!fitsWeighted) {
             needPartialWeighted = true;
             HelixPolicy_SplitYoungWeightedBudget(
                 weightedBudget.usableToSpaceMilliR, totalEdenDemandMilliR,
@@ -2576,7 +2574,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                     }
                 }
             }
-            if (isPinned || csetCount >= maxYoungCSet || overWeightedBudget) {
+            bool hitLegacyCap =
+                (!weightedBudget.applyWeightedCap && csetCount >= maxYoungCSet);
+            if (isPinned || hitLegacyCap || overWeightedBudget) {
                 if (!isPinned) {
                     partialYoungCSet = true;
                     if (st == HELIX_REGION_YOUNG_SURVIVOR && rAge >= 2U) {
@@ -2859,7 +2859,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 "[HELIX_DIAG_IY] total=%.3fms prep=%.3fms roots=%.3fms "
                 "cset=%.3fms csetCount=%u free=%u maxCSet=%u spec=%zu "
                 "skip=%llu res=%zu stkKB=%llu custKB=%llu specKB=%llu "
-                "dynKB=%llu dyn=%.3fms\n",
+                "dynKB=%llu dyn=%.3fms partial=%d fullScan=%u edenW=%u "
+                "weighted=%u\n",
                 (double)(iyT4 - iyT0) / 1e6, (double)(iyT1 - iyT0) / 1e6,
                 (double)(iyT2 - iyT1) / 1e6, (double)(iyT4 - iyT3) / 1e6,
                 csetCount, freeNow, maxYoungCSet, heap->specialObjectCount,
@@ -2885,7 +2886,10 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                                      10),
                 (double)atomic_load_explicit(&heap->lastStwDiagDynNs,
                                              memory_order_relaxed) /
-                    1e6);
+                    1e6,
+                (int)partialYoungCSet, youngFullScanCount,
+                weightedBudget.edenWeightPm,
+                (unsigned)weightedBudget.applyWeightedCap);
         } else {
             GC_LOG_DEBUG(
                 "Helix Init-Young STW slow (%.3fms): prep=%.3fms "
@@ -3522,6 +3526,47 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                          "emPin=%u reclaimed=%u scrub=%u",
                          (double)(fyT5 - ryT0) / 1e6, (int)coRunningOldMark,
                          emergencyPinnedYoung, reclaimed, scrubCount);
+        }
+    }
+    if (UNLIKELY(diagThreshY > 0ULL)) {
+        size_t cardsScanned = atomic_load_explicit(
+            &heap->lastYoungCardTotalScanned, memory_order_relaxed);
+        uint32_t oldNow =
+            atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed);
+        uint32_t freeNowPost =
+            atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+        uint32_t commDiag = HelixHeap_CommittedRegions(heap);
+        uint32_t permPinOld = 0U;
+        for (uint32_t di = 0U; di < commDiag; di++) {
+            HelixRegion *dr = &heap->regions[di];
+            if (atomic_load_explicit(&dr->state, memory_order_relaxed) ==
+                    HELIX_REGION_OLD &&
+                atomic_load_explicit(&dr->permanentPinCount,
+                                     memory_order_relaxed) > 0U) {
+                permPinOld++;
+            }
+        }
+        bool cardStorm =
+            (cardsScanned >= 4096U && copiedBytes < ((uint64_t)64U << 10));
+        bool pinnedOldBloat = (permPinOld >= 8U && permPinOld * 4U >= oldNow);
+        bool reservePinch =
+            (youngReserve > 0U && freeNowPost <= youngReserve + 8U);
+        bool slowConc = (cycleNs >= 8000000ULL);
+        if (partialYoungCSet || cardStorm || pinnedOldBloat || reservePinch ||
+            slowConc) {
+            fprintf(stderr,
+                    "[HELIX_DIAG_YC] cycle=%.3fms cards=%zu copyKB=%llu "
+                    "promoKB=%llu cset=%u partial=%d fullScan=%u pinY=%u "
+                    "permPinOld=%u old=%u free=%u resY=%u survPm=%u edenW=%u\n",
+                    (double)cycleNs / 1e6, cardsScanned,
+                    (unsigned long long)(copiedBytes >> 10),
+                    (unsigned long long)(promotedBytes >> 10), csetCount,
+                    (int)partialYoungCSet, youngFullScanCount,
+                    remainingPinnedYoung, permPinOld, oldNow, freeNowPost,
+                    youngReserve,
+                    (unsigned)atomic_load_explicit(&heap->youngSurvivalPermille,
+                                                   memory_order_relaxed),
+                    weightedBudget.edenWeightPm);
         }
     }
     if (deferredYoungReclaim > 0U) {

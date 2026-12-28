@@ -457,6 +457,9 @@ int main(void) {
             (uint64_t)growableR < ((uint64_t)committed >> 2)) {
             assert(wb.survivorAgedWeightPm >= 900U &&
                    wb.resSurvAgedWeightPm >= 950U);
+            if (yDone >= 4ULL && peakPm < 50U && survPm < 25U) {
+                assert(wb.edenWeightPm == 150U && wb.resEdenWeightPm == 180U);
+            }
         }
     }
 

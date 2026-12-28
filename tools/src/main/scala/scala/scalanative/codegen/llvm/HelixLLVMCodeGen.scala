@@ -186,6 +186,29 @@ private[llvm] final class HelixLLVMCodeGen(
       mn == "scalanative_GC_helix_decompress_offheap" ||
       mn == "scalanative_GC_helix_pin_raw_ptr"
 
+  // Non-allocating Helix runtime barrier, pinning, atomic, and identity-hash
+  // helpers never unwind Scala/C++ exceptions. Marking them `nounwind` lets
+  // LLVM downgrade `invoke` to plain `call` inside exception-heavy frames and
+  // prune dead unwind landing pads; `willreturn` is additionally added strictly
+  // to helpers that cannot call `abort()`/`exit()`. `nosync` and `readnone`
+  // are intentionally omitted because these helpers interact with concurrent GC
+  // metadata or C11 atomics.
+  def isNoUnwindSymbol(mn: String): Boolean =
+    useBarriers && (
+      isColdSlowPathSymbol(mn) ||
+      mn == "scalanative_GC_helix_atomic_cas_intptr" ||
+      mn == "scalanative_GC_helix_atomic_load_ref" ||
+      mn == "scalanative_GC_helix_atomic_store_ref" ||
+      mn == "scalanative_GC_helix_atomic_exchange_ref" ||
+      mn == "scalanative_GC_helix_atomic_cas_ref" ||
+      mn == "scalanative_GC_helix_identity_hash_code" ||
+      mn == "scalanative_GC_helix_clone_barrier" ||
+      mn == "scalanative_GC_helix_arraycopy_refs"
+    )
+
+  def isWillReturnSymbol(mn: String): Boolean =
+    isNoUnwindSymbol(mn) && mn != "scalanative_GC_helix_register_raw_ptr_owner"
+
   def callingConvForSymbol(mn: String): ir.CallingConv =
     if ((isVoidSlowPathSymbol(mn) && voidBarrierPreservesMost) ||
         (isLvbSlowPathSymbol(mn) && lvbBarrierPreservesMost) ||

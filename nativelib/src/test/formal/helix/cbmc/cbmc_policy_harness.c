@@ -561,6 +561,59 @@ int main(void) {
         assert(trigY);
     }
 
+    // 4a. Ultra-low-survival streaming nursery boost (<2.5% EWMA, <5% peak,
+    //     >=4 cycles, capped heap, implicit maxYoungRatio) allows nursery to
+    //     grow to 58% base (capped at 65% even with positive climber offset so
+    //     >=35% remains free for To-Space reserve + concurrent mutators) while
+    //     preserving 50% at 5%/8% survival, explicit overrides, and <0.50 ECO.
+    {
+        HelixYoungTriggerInput sIn = yIn;
+        sIn.committed = 512U;
+        sIn.maxRegions = 512U;
+        sIn.minRegions = 512U;
+        sIn.softMaxCeiling = 0U;
+        sIn.maxYoungCapRegions = 0U;
+        sIn.youngR = 220U;
+        sIn.freeR = 180U; // 55.0% (>50%, <58%)
+        sIn.pinnedYoung = 0U;
+        sIn.consecutiveYoungSkips = 0U;
+        sIn.youngGcCount = 6ULL;
+        sIn.youngSurvivalPermille = 10U;
+        sIn.youngSurvivalPeakPermille = 20U;
+        sIn.estimatedYoungGcNs = 2000000ULL;
+        sIn.maxRecentYoungGcNs = 2000000ULL;
+        sIn.youngAllocRateBps = (uint64_t)100U << 20;
+        sIn.maxYoungRatio = 0.50;
+        sIn.maxYoungRatioExplicit = 0U;
+        sIn.hasUsableRecycledGaps = 0U;
+        sIn.stressEvacEnabled = 0U;
+        sIn.climberOffsetPermille = 0;
+        assert(!HelixPolicy_ShouldTriggerYoungGC(&sIn));
+        sIn.youngR = 232U;
+        sIn.freeR = 168U; // 58.0%
+        assert(HelixPolicy_ShouldTriggerYoungGC(&sIn));
+        // Positive climber offset cannot push capped-heap nursery past 65%.
+        sIn.climberOffsetPermille = 200;
+        sIn.youngR = 260U;
+        sIn.freeR = 140U; // 65.0%
+        assert(HelixPolicy_ShouldTriggerYoungGC(&sIn));
+        sIn.climberOffsetPermille = 0;
+        sIn.youngR = 220U;
+        sIn.freeR = 180U;
+        sIn.maxYoungRatioExplicit = 1U;
+        assert(HelixPolicy_ShouldTriggerYoungGC(&sIn));
+        sIn.maxYoungRatioExplicit = 0U;
+        sIn.youngSurvivalPermille = 50U;
+        sIn.youngSurvivalPeakPermille = 80U;
+        assert(HelixPolicy_ShouldTriggerYoungGC(&sIn));
+        sIn.youngSurvivalPermille = 10U;
+        sIn.youngSurvivalPeakPermille = 20U;
+        sIn.maxYoungRatio = 0.35;
+        sIn.youngR = 140U;
+        sIn.freeR = 260U;
+        assert(HelixPolicy_ShouldTriggerYoungGC(&sIn));
+    }
+
     // 4b. Cold-start near-cap Young CSet budget & proportional PLAB slack
     //     safety (`youngGcCount == 0 && nearMaxCap` -> `estSurv == 1.0`,
     //     `plabSlack <= toSpaceBudget / 4`, and `ComputeYoungToSpaceReserve`
