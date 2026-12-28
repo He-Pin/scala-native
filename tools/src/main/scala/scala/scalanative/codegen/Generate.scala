@@ -336,6 +336,15 @@ private[codegen] object Generate {
             )
             val selectSlot = nir.Op.Copy(nir.Val.Global(slotName, nir.Type.Ptr))
 
+            // The finished instance, see Metadata.usesInlineModuleLoads
+            val ready =
+              if (!meta.usesInlineModuleLoads) None
+              else {
+                val readyName = name.member(nir.Sig.Generated("ready"))
+                buf += nir.Defn.Var(nir.Attrs.None, readyName, nir.Type.Ptr, nir.Val.Null)
+                Some(nir.Val.Global(readyName, nir.Type.Ptr))
+              }
+
             /*  singlethreaded module load
              *  Uses simplified algorithm with lower overhead
              *  val instance = module$slot
@@ -443,7 +452,13 @@ private[codegen] object Generate {
                   nir.Next.None
                 ),
                 nir.Inst.If(rttiOk, nir.Next(existing), nir.Next(slow)),
-                nir.Inst.Label(existing, Seq.empty),
+                nir.Inst.Label(existing, Seq.empty)
+              ) ++ ready.map { ready =>
+                nir.Inst.Let(
+                  nir.Op.Store(clsTy, ready, self, Some(nir.MemoryOrder.Release)),
+                  nir.Next.None
+                )
+              } ++ Seq(
                 nir.Inst.Ret(self),
                 nir.Inst.Label(slow, Seq.empty),
                 nir.Inst.Let(
