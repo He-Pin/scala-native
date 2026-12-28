@@ -9,11 +9,6 @@ package java.util
 
 import scala.scalanative.annotation.alwaysinline
 
-import scala.scalanative.libc
-
-import scala.scalanative.unsafe.UnsafeRichArray
-import scala.scalanative.unsafe.Size.intToSize
-
 import java.{lang => jl}
 import java.{util => ju}
 
@@ -26,6 +21,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
    */
 
   private final val cmpIsNullMsg = "cmp must not be null"
+
+  @alwaysinline private def requireArray(array: AnyRef, stem: String): Unit =
+    if (array == null) throw new NullPointerException(noArrayLengthMsg(stem))
 
   // Soft attempt at matching JVM message. Java 24 uses this.
   private def noArrayLengthMsg(stem: String): String = {
@@ -125,10 +123,10 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
     // JVM checks cmp first, before checking for null Array args.
     Objects.requireNonNull(cmp, cmpIsNullMsg)
 
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
 
-    Objects.requireNonNull(a, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
 
     compareImplCore[T](
@@ -171,7 +169,7 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       b: Array[T],
       bFromIndex: Int,
       bToIndex: Int,
-      stride: Int
+      log2ElemSize: Int
   ): Boolean = {
     Objects.requireNonNull(a)
     validateFromToIndex(aFromIndex, aToIndex, a.length)
@@ -184,14 +182,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
 
     if (aCount != bCount) false
     else if (aCount == 0) true
-    else {
-      val memcmpCount = aCount * stride // in Bytes
-      libc.string.memcmp(
-        a.at(aFromIndex),
-        b.at(bFromIndex),
-        memcmpCount.toCSize
-      ) == 0
-    }
+    else
+      jl.BulkOps
+        .sameBits(a, aFromIndex, b, bFromIndex, aCount, log2ElemSize)
   }
 
   @alwaysinline
@@ -200,8 +193,8 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       b: Array[T],
       cmp: => ju.function.BiFunction[T, T, Int]
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
-    Objects.requireNonNull(a, noArrayLengthMsg("b"))
+    requireArray(a, "a")
+    requireArray(b, "b")
 
     mismatchImplCore(a, 0, a.length, b, 0, b.length, cmp)
   }
@@ -216,10 +209,10 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bToIndex: Int,
       cmp: => ju.function.BiFunction[T, T, Int]
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
 
-    Objects.requireNonNull(a, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
 
     mismatchImplCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex, cmp)
@@ -272,6 +265,10 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
     val bRangeLen = bToIndex - bFromIndex
     val matchLen = Math.min(aRangeLen, bRangeLen)
     var i = 0
+    if (matchLen >= jl.BulkOps.MinBytes / 1 &&
+        a(aFromIndex) == b(bFromIndex))
+      i = jl.BulkOps
+        .mismatch(a, aFromIndex, b, bFromIndex, matchLen, 0)
     while (i < matchLen && a(aFromIndex + i) == b(bFromIndex + i))
       i += 1
     if (i < matchLen) i
@@ -309,9 +306,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     compareCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }
@@ -360,8 +357,8 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
   /** @since JDK 9 */
   @noinline
   def mismatch(a: Array[scala.Boolean], b: Array[scala.Boolean]): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(a, "a")
+    requireArray(b, "b")
     mismatchCore(a, 0, a.length, b, 0, b.length)
   }
 
@@ -375,9 +372,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     mismatchCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }
@@ -399,6 +396,10 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
     val bRangeLen = bToIndex - bFromIndex
     val matchLen = Math.min(aRangeLen, bRangeLen)
     var i = 0
+    if (matchLen >= jl.BulkOps.MinBytes / 1 &&
+        a(aFromIndex) == b(bFromIndex))
+      i = jl.BulkOps
+        .mismatch(a, aFromIndex, b, bFromIndex, matchLen, 0)
     while (i < matchLen && a(aFromIndex + i) == b(bFromIndex + i))
       i += 1
     if (i < matchLen) i
@@ -436,9 +437,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     compareCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }
@@ -473,9 +474,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     compareUnsignedCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }
@@ -495,7 +496,7 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       b,
       bFromIndex,
       bToIndex,
-      jl.Byte.BYTES
+      0
     )
   }
 
@@ -503,8 +504,8 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
   /** @since JDK 9 */
   @noinline
   def mismatch(a: Array[scala.Byte], b: Array[scala.Byte]): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(a, "a")
+    requireArray(b, "b")
     mismatchCore(a, 0, a.length, b, 0, b.length)
   }
 
@@ -518,9 +519,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     mismatchCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }
@@ -542,6 +543,10 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
     val bRangeLen = bToIndex - bFromIndex
     val matchLen = Math.min(aRangeLen, bRangeLen)
     var i = 0
+    if (matchLen >= jl.BulkOps.MinBytes / 2 &&
+        a(aFromIndex) == b(bFromIndex))
+      i = jl.BulkOps
+        .mismatch(a, aFromIndex, b, bFromIndex, matchLen, 1)
     while (i < matchLen && a(aFromIndex + i) == b(bFromIndex + i))
       i += 1
     if (i < matchLen) i
@@ -579,9 +584,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     compareCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }
@@ -601,7 +606,7 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       b,
       bFromIndex,
       bToIndex,
-      jl.Character.BYTES
+      1
     )
   }
 
@@ -609,8 +614,8 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
   /** @since JDK 9 */
   @noinline
   def mismatch(a: Array[scala.Char], b: Array[scala.Char]): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(a, "a")
+    requireArray(b, "b")
     mismatchCore(a, 0, a.length, b, 0, b.length)
   }
 
@@ -624,9 +629,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     mismatchCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }
@@ -648,6 +653,11 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
     val bRangeLen = bToIndex - bFromIndex
     val matchLen = Math.min(aRangeLen, bRangeLen)
     var i = 0
+    if (matchLen >= jl.BulkOps.MinBytes / 8 &&
+        jl.Double.compare(a(aFromIndex), b(bFromIndex)) == 0)
+      i = jl.BulkOps
+        .mismatch(a, aFromIndex, b, bFromIndex, matchLen, 3)
+    // Elements with different bits are equal if both are NaN
     while (i < matchLen &&
         jl.Double.compare(a(aFromIndex + i), b(bFromIndex + i)) == 0)
       i += 1
@@ -686,9 +696,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     compareCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }
@@ -737,8 +747,8 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
   /** @since JDK 9 */
   @noinline
   def mismatch(a: Array[scala.Double], b: Array[scala.Double]): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(a, "a")
+    requireArray(b, "b")
     mismatchCore(a, 0, a.length, b, 0, b.length)
   }
 
@@ -752,9 +762,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     mismatchCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }
@@ -776,6 +786,11 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
     val bRangeLen = bToIndex - bFromIndex
     val matchLen = Math.min(aRangeLen, bRangeLen)
     var i = 0
+    if (matchLen >= jl.BulkOps.MinBytes / 4 &&
+        jl.Float.compare(a(aFromIndex), b(bFromIndex)) == 0)
+      i = jl.BulkOps
+        .mismatch(a, aFromIndex, b, bFromIndex, matchLen, 2)
+    // Elements with different bits are equal if both are NaN
     while (i < matchLen &&
         jl.Float.compare(a(aFromIndex + i), b(bFromIndex + i)) == 0)
       i += 1
@@ -814,9 +829,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     compareCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }
@@ -865,8 +880,8 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
   /** @since JDK 9 */
   @noinline
   def mismatch(a: Array[scala.Float], b: Array[scala.Float]): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(a, "a")
+    requireArray(b, "b")
     mismatchCore(a, 0, a.length, b, 0, b.length)
   }
 
@@ -880,9 +895,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     mismatchCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }
@@ -904,6 +919,10 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
     val bRangeLen = bToIndex - bFromIndex
     val matchLen = Math.min(aRangeLen, bRangeLen)
     var i = 0
+    if (matchLen >= jl.BulkOps.MinBytes / 4 &&
+        a(aFromIndex) == b(bFromIndex))
+      i = jl.BulkOps
+        .mismatch(a, aFromIndex, b, bFromIndex, matchLen, 2)
     while (i < matchLen && a(aFromIndex + i) == b(bFromIndex + i))
       i += 1
     if (i < matchLen) i
@@ -941,9 +960,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     compareCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }
@@ -978,9 +997,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     compareUnsignedCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }
@@ -1000,7 +1019,7 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       b,
       bFromIndex,
       bToIndex,
-      jl.Integer.BYTES
+      2
     )
   }
 
@@ -1008,8 +1027,8 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
   /** @since JDK 9 */
   @noinline
   def mismatch(a: Array[scala.Int], b: Array[scala.Int]): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(a, "a")
+    requireArray(b, "b")
     mismatchCore(a, 0, a.length, b, 0, b.length)
   }
 
@@ -1023,9 +1042,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     mismatchCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }
@@ -1047,6 +1066,10 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
     val bRangeLen = bToIndex - bFromIndex
     val matchLen = Math.min(aRangeLen, bRangeLen)
     var i = 0
+    if (matchLen >= jl.BulkOps.MinBytes / 8 &&
+        a(aFromIndex) == b(bFromIndex))
+      i = jl.BulkOps
+        .mismatch(a, aFromIndex, b, bFromIndex, matchLen, 3)
     while (i < matchLen && a(aFromIndex + i) == b(bFromIndex + i))
       i += 1
     if (i < matchLen) i
@@ -1084,9 +1107,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     compareCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }
@@ -1121,9 +1144,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     compareUnsignedCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }
@@ -1143,7 +1166,7 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       b,
       bFromIndex,
       bToIndex,
-      jl.Long.BYTES
+      3
     )
   }
 
@@ -1151,8 +1174,8 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
   /** @since JDK 9 */
   @noinline
   def mismatch(a: Array[scala.Long], b: Array[scala.Long]): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(a, "a")
+    requireArray(b, "b")
     mismatchCore(a, 0, a.length, b, 0, b.length)
   }
 
@@ -1166,9 +1189,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     mismatchCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }
@@ -1190,6 +1213,10 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
     val bRangeLen = bToIndex - bFromIndex
     val matchLen = Math.min(aRangeLen, bRangeLen)
     var i = 0
+    if (matchLen >= jl.BulkOps.MinBytes / 2 &&
+        a(aFromIndex) == b(bFromIndex))
+      i = jl.BulkOps
+        .mismatch(a, aFromIndex, b, bFromIndex, matchLen, 1)
     while (i < matchLen && a(aFromIndex + i) == b(bFromIndex + i))
       i += 1
     if (i < matchLen) i
@@ -1227,9 +1254,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     compareCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }
@@ -1264,9 +1291,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     compareUnsignedCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }
@@ -1286,7 +1313,7 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       b,
       bFromIndex,
       bToIndex,
-      jl.Short.BYTES
+      1
     )
   }
 
@@ -1294,8 +1321,8 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
   /** @since JDK 9 */
   @noinline
   def mismatch(a: Array[scala.Short], b: Array[scala.Short]): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(a, "a")
+    requireArray(b, "b")
     mismatchCore(a, 0, a.length, b, 0, b.length)
   }
 
@@ -1309,9 +1336,9 @@ private[util] trait ArraysJDK9Methods { self: Arrays.type =>
       bFromIndex: Int,
       bToIndex: Int
   ): Int = {
-    Objects.requireNonNull(a, noArrayLengthMsg("a"))
+    requireArray(a, "a")
     validateFromToIndex(aFromIndex, aToIndex, a.length)
-    Objects.requireNonNull(b, noArrayLengthMsg("b"))
+    requireArray(b, "b")
     validateFromToIndex(bFromIndex, bToIndex, b.length)
     mismatchCore(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)
   }

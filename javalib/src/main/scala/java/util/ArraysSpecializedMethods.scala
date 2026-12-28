@@ -126,9 +126,19 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (a == null) {
       0
     } else {
+      val len = a.length
       var acc = 1
       var i = 0
-      while (i != a.length) {
+      // Four elements per step: only one product waits for the last step
+      while (i <= len - 4) {
+        acc = acc * (31 * 31 * 31 * 31) +
+          jl.Boolean.hashCode(a(i)) * (31 * 31 * 31) +
+          jl.Boolean.hashCode(a(i + 1)) * (31 * 31) +
+          jl.Boolean.hashCode(a(i + 2)) * 31 +
+          jl.Boolean.hashCode(a(i + 3))
+        i += 4
+      }
+      while (i != len) {
         acc = 31 * acc + jl.Boolean.hashCode(a(i))
         i += 1
       }
@@ -168,6 +178,9 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
+    if (len >= jl.BulkOps.MinBytes / 1)
+      return a(0) == b(0) &&
+        jl.BulkOps.sameBits(a, 0, b, 0, len, 0)
     var i = 0
     while (i != len) {
       if (a(i) != b(i))
@@ -226,9 +239,21 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (a == null) {
       0
     } else {
+      val len = a.length
+      if (len >= jl.BulkOps.MinBytes / 1)
+        return jl.BulkOps.hash(a, 0, len, 1, jl.BulkOps.Bytes)
       var acc = 1
       var i = 0
-      while (i != a.length) {
+      // Four elements per step: only one product waits for the last step
+      while (i <= len - 4) {
+        acc = acc * (31 * 31 * 31 * 31) +
+          jl.Byte.hashCode(a(i)) * (31 * 31 * 31) +
+          jl.Byte.hashCode(a(i + 1)) * (31 * 31) +
+          jl.Byte.hashCode(a(i + 2)) * 31 +
+          jl.Byte.hashCode(a(i + 3))
+        i += 4
+      }
+      while (i != len) {
         acc = 31 * acc + jl.Byte.hashCode(a(i))
         i += 1
       }
@@ -268,6 +293,9 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
+    if (len >= jl.BulkOps.MinBytes / 1)
+      return a(0) == b(0) &&
+        jl.BulkOps.sameBits(a, 0, b, 0, len, 0)
     var i = 0
     while (i != len) {
       if (a(i) != b(i))
@@ -791,9 +819,21 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (a == null) {
       0
     } else {
+      val len = a.length
+      if (len >= jl.BulkOps.MinBytes / 2)
+        return jl.BulkOps.hash(a, 0, len, 1, jl.BulkOps.Chars)
       var acc = 1
       var i = 0
-      while (i != a.length) {
+      // Four elements per step: only one product waits for the last step
+      while (i <= len - 4) {
+        acc = acc * (31 * 31 * 31 * 31) +
+          jl.Character.hashCode(a(i)) * (31 * 31 * 31) +
+          jl.Character.hashCode(a(i + 1)) * (31 * 31) +
+          jl.Character.hashCode(a(i + 2)) * 31 +
+          jl.Character.hashCode(a(i + 3))
+        i += 4
+      }
+      while (i != len) {
         acc = 31 * acc + jl.Character.hashCode(a(i))
         i += 1
       }
@@ -833,6 +873,9 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
+    if (len >= jl.BulkOps.MinBytes / 2)
+      return a(0) == b(0) &&
+        jl.BulkOps.sameBits(a, 0, b, 0, len, 1)
     var i = 0
     while (i != len) {
       if (a(i) != b(i))
@@ -1356,9 +1399,19 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (a == null) {
       0
     } else {
+      val len = a.length
       var acc = 1
       var i = 0
-      while (i != a.length) {
+      // Four elements per step: only one product waits for the last step
+      while (i <= len - 4) {
+        acc = acc * (31 * 31 * 31 * 31) +
+          jl.Double.hashCode(a(i)) * (31 * 31 * 31) +
+          jl.Double.hashCode(a(i + 1)) * (31 * 31) +
+          jl.Double.hashCode(a(i + 2)) * 31 +
+          jl.Double.hashCode(a(i + 3))
+        i += 4
+      }
+      while (i != len) {
         acc = 31 * acc + jl.Double.hashCode(a(i))
         i += 1
       }
@@ -1937,9 +1990,19 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (a == null) {
       0
     } else {
+      val len = a.length
       var acc = 1
       var i = 0
-      while (i != a.length) {
+      // Four elements per step: only one product waits for the last step
+      while (i <= len - 4) {
+        acc = acc * (31 * 31 * 31 * 31) +
+          jl.Float.hashCode(a(i)) * (31 * 31 * 31) +
+          jl.Float.hashCode(a(i + 1)) * (31 * 31) +
+          jl.Float.hashCode(a(i + 2)) * 31 +
+          jl.Float.hashCode(a(i + 3))
+        i += 4
+      }
+      while (i != len) {
         acc = 31 * acc + jl.Float.hashCode(a(i))
         i += 1
       }
@@ -2518,9 +2581,21 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (a == null) {
       0
     } else {
+      val len = a.length
+      if (len >= jl.BulkOps.MinBytes / 4)
+        return jl.BulkOps.hash(a, 0, len, 1, jl.BulkOps.Ints)
       var acc = 1
       var i = 0
-      while (i != a.length) {
+      // Four elements per step: only one product waits for the last step
+      while (i <= len - 4) {
+        acc = acc * (31 * 31 * 31 * 31) +
+          jl.Integer.hashCode(a(i)) * (31 * 31 * 31) +
+          jl.Integer.hashCode(a(i + 1)) * (31 * 31) +
+          jl.Integer.hashCode(a(i + 2)) * 31 +
+          jl.Integer.hashCode(a(i + 3))
+        i += 4
+      }
+      while (i != len) {
         acc = 31 * acc + jl.Integer.hashCode(a(i))
         i += 1
       }
@@ -2560,6 +2635,9 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
+    if (len >= jl.BulkOps.MinBytes / 4)
+      return a(0) == b(0) &&
+        jl.BulkOps.sameBits(a, 0, b, 0, len, 2)
     var i = 0
     while (i != len) {
       if (a(i) != b(i))
@@ -3083,9 +3161,19 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (a == null) {
       0
     } else {
+      val len = a.length
       var acc = 1
       var i = 0
-      while (i != a.length) {
+      // Four elements per step: only one product waits for the last step
+      while (i <= len - 4) {
+        acc = acc * (31 * 31 * 31 * 31) +
+          jl.Long.hashCode(a(i)) * (31 * 31 * 31) +
+          jl.Long.hashCode(a(i + 1)) * (31 * 31) +
+          jl.Long.hashCode(a(i + 2)) * 31 +
+          jl.Long.hashCode(a(i + 3))
+        i += 4
+      }
+      while (i != len) {
         acc = 31 * acc + jl.Long.hashCode(a(i))
         i += 1
       }
@@ -3125,6 +3213,9 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
+    if (len >= jl.BulkOps.MinBytes / 8)
+      return a(0) == b(0) &&
+        jl.BulkOps.sameBits(a, 0, b, 0, len, 3)
     var i = 0
     while (i != len) {
       if (a(i) != b(i))
@@ -3648,9 +3739,21 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (a == null) {
       0
     } else {
+      val len = a.length
+      if (len >= jl.BulkOps.MinBytes / 2)
+        return jl.BulkOps.hash(a, 0, len, 1, jl.BulkOps.Shorts)
       var acc = 1
       var i = 0
-      while (i != a.length) {
+      // Four elements per step: only one product waits for the last step
+      while (i <= len - 4) {
+        acc = acc * (31 * 31 * 31 * 31) +
+          jl.Short.hashCode(a(i)) * (31 * 31 * 31) +
+          jl.Short.hashCode(a(i + 1)) * (31 * 31) +
+          jl.Short.hashCode(a(i + 2)) * 31 +
+          jl.Short.hashCode(a(i + 3))
+        i += 4
+      }
+      while (i != len) {
         acc = 31 * acc + jl.Short.hashCode(a(i))
         i += 1
       }
@@ -3690,6 +3793,9 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
+    if (len >= jl.BulkOps.MinBytes / 2)
+      return a(0) == b(0) &&
+        jl.BulkOps.sameBits(a, 0, b, 0, len, 1)
     var i = 0
     while (i != len) {
       if (a(i) != b(i))
@@ -4226,9 +4332,10 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (a == null) {
       0
     } else {
+      val len = a.length
       var acc = 1
       var i = 0
-      while (i != a.length) {
+      while (i != len) {
         acc = 31 * acc + Objects.hashCode(a(i))
         i += 1
       }

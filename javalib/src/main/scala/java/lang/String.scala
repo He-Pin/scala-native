@@ -316,10 +316,13 @@ final class _String()
     val len = Math.min(count, string.count)
     var i = 0
     if (coder == string.coder) {
+      // Most strings that differ do so in their first chars. Longer ones are
+      // left to a call once those are equal.
+      val first = if (len <= 16) len else 8
       if (coder == LATIN1) {
         val p1 = latin1Raw(offset)
         val p2 = string.latin1Raw(string.offset)
-        while (i < len) {
+        while (i < first) {
           val b1 = _String.latin1At(p1, i)
           val b2 = _String.latin1At(p2, i)
           if (b1 != b2) return b1 - b2
@@ -328,12 +331,23 @@ final class _String()
       } else {
         val p1 = utf16Raw(offset)
         val p2 = string.utf16Raw(string.offset)
-        while (i < len) {
+        while (i < first) {
           val c1 = Intrinsics.loadChar(_String.charPtr(p1, i))
           val c2 = Intrinsics.loadChar(_String.charPtr(p2, i))
           if (c1 != c2) return c1 - c2
           i += 1
         }
+      }
+      if (i < len) {
+        i += BulkOps.mismatch(
+          value,
+          offset + i,
+          string.value,
+          string.offset + i,
+          len - i,
+          coder
+        )
+        if (i < len) return at(offset + i) - string.at(string.offset + i)
       }
     } else {
       i = mixedMismatch(offset, string, string.offset, len)
@@ -725,20 +739,47 @@ final class _String()
       if (count == 0) {
         0
       } else {
+        // Four chars per step: only one product waits for the last step
+        @alwaysinline def next4(hash: Int, a: Int, b: Int, c: Int, d: Int) =
+          hash * (31 * 31 * 31 * 31) + a * (31 * 31 * 31) + b * (31 * 31) +
+            c * 31 + d
+        val count = this.count
         var hash = 0
         var i = 0
-        if (coder == LATIN1) {
+        if (count >= (BulkOps.MinBytes >> coder)) {
+          hash = BulkOps.hash(
+            value,
+            offset,
+            count,
+            0,
+            if (coder == LATIN1) BulkOps.Latin1 else BulkOps.Chars
+          )
+        } else if (coder == LATIN1) {
           val data = latin1Raw(offset)
+          while (i <= count - 4) {
+            hash = next4(
+              hash,
+              _String.latin1At(data, i),
+              _String.latin1At(data, i + 1),
+              _String.latin1At(data, i + 2),
+              _String.latin1At(data, i + 3)
+            )
+            i += 4
+          }
           while (i < count) {
-            val b = _String.latin1At(data, i)
-            hash = b + ((hash << 5) - hash)
+            hash = _String.latin1At(data, i) + ((hash << 5) - hash)
             i += 1
           }
         } else {
           val data = utf16Raw(offset)
+          @alwaysinline def char(i: Int): Int =
+            Intrinsics.loadChar(_String.charPtr(data, i))
+          while (i <= count - 4) {
+            hash = next4(hash, char(i), char(i + 1), char(i + 2), char(i + 3))
+            i += 4
+          }
           while (i < count) {
-            val c = Intrinsics.loadChar(_String.charPtr(data, i))
-            hash = c + ((hash << 5) - hash)
+            hash = char(i) + ((hash << 5) - hash)
             i += 1
           }
         }
@@ -938,23 +979,31 @@ final class _String()
     }
   }
 
-  // Both Latin1: finds the first byte, checks the second, then the rest
+  // Both Latin1: finds the first byte, checks the second, then the rest. After
+  // a miss, looks nearby for a place where the last byte matches too: that skips
+  // over a first byte that is common, while a rare one is found faster alone.
   private def indexOfLatin1Str(str: _String, beginIndex: Int, endIndex: Int) = {
     val n = str.count
     val needle = str.latin1Raw(str.offset)
     val first = _String.latin1At(needle, 0)
-    val lastStart = endIndex - n
+    val endStart = endIndex - n + 1
     var found = -1
-    var i = beginIndex
-    while (found < 0 && i <= lastStart) {
-      i = indexOfLatin1(first, i, lastStart + 1)
-      if (i < 0) i = lastStart + 1
+    var i = indexOfLatin1(first, beginIndex, endStart)
+    while (found < 0 && i >= 0 && i < endStart) {
+      val at = latin1Raw(offset + i + 1)
+      if (n == 1 || (_String.latin1At(at, 0) == _String.latin1At(needle, 1) &&
+          _String.bytesEqual(at, Intrinsics.elemRawPtr(needle, 1), n - 1)))
+        found = i
       else {
-        val at = latin1Raw(offset + i + 1)
-        if (n == 1 || (_String.latin1At(at, 0) == _String.latin1At(needle, 1) &&
-            _String.bytesEqual(at, Intrinsics.elemRawPtr(needle, 1), n - 1)))
-          found = i
-        else i += 1
+        i += 1
+        if (endStart - i >= _String.BulkThreshold) {
+          val until = Math.min(i + 4096, endStart)
+          val last = _String.latin1At(needle, n - 1)
+          i = BulkOps
+            .findEnds(value, offset + i, offset + until, n - 1, first, last) -
+            offset
+          if (i == until) i = indexOfLatin1(first, i, endStart)
+        } else i = indexOfLatin1(first, i, endStart)
       }
     }
     found
