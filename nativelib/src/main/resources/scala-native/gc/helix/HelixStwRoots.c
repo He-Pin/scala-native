@@ -1180,6 +1180,24 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
     uint64_t localDynNs = 0ULL;
     const bool hasChunkedRanges = (st->rangeChunkCount > 0U);
 
+    // -1. Coordinator-only GCHooks dynamic root scan (waiting coroutine stacks
+    //     & in-flight exception roots): run FIRST (longest-processing-time
+    //     first) so parallel helper workers immediately race into Steps 0-3 at
+    //     t = 0 instead of finishing early and stalling at the STW barrier
+    //     while the coordinator runs this serial scan alone.
+    if (workerId == HELIX_WORKER_ID_COORDINATOR ||
+        workerId == HELIX_WORKER_ID_FALLBACK) {
+        uint64_t b0 = ctx.scannedBytes;
+        uint64_t tDyn0 =
+            UNLIKELY(st->diagBreakdown) ? Time_current_nanos() : 0ULL;
+        GCHooks_scanDynamicRoots(HelixRoots_DynamicRootScanAdapter, &ctx);
+        if (UNLIKELY(st->diagBreakdown)) {
+            uint64_t tDyn1 = Time_current_nanos();
+            localDynNs = tDyn1 >= tDyn0 ? (tDyn1 - tDyn0) : 0ULL;
+        }
+        localDynBytes = ctx.scannedBytes - b0;
+    }
+
     // 0. Steal 32 KiB chunks split from deep mutator stacks & large custom root
     //    ranges first so even a single 256 KiB recursive stack fans out across
     //    all warm GC workers at t = 0.
@@ -1250,12 +1268,10 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
     }
 
     // 3. Steal specialObjects (BlobArrays, BoxedPtrs & SuspendedStacks VT
-    //    stacks) lock-free in disjoint batches of 64 via `st->specialCursor`
-    //    (`specialObjectsLock` was already released after snapshotting
-    //    `specialEntries`). Accumulate scanned bytes per worker and charge at
-    //    4 KiB/unit (`HELIX_STW_SPECIAL_EST_BYTES`) so tiny BoxedPtr batches do
-    //    not suffer per-batch ceiling inflation while 4 KiB VT stacks preserve
-    //    1 unit/VT.
+    //    stacks) lock-free via adaptive prefix/suffix batches: 64-entry chunks
+    //    across the fast-skipped `[0..specialOldPrefix)` prefix and 16-entry
+    //    chunks across the active `[specialOldPrefix..specialCount)` suffix to
+    //    eliminate multi-worker tail skew without straddling the boundary.
     uint64_t localYoungSkipped = 0ULL;
     uint64_t localDynamicTracers = 0ULL;
     uint64_t localSpecialBytes = 0ULL;
@@ -1263,15 +1279,33 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
     HelixSpecialEntry *specialEntries = st->specialEntries;
     if (st->scanSpecials && specialEntries != NULL) {
         for (;;) {
-            size_t start = atomic_fetch_add_explicit(&st->specialCursor,
-                                                     HELIX_STW_SPECIAL_BATCH,
-                                                     memory_order_relaxed);
+            size_t cur =
+                atomic_load_explicit(&st->specialCursor, memory_order_relaxed);
+            size_t start;
+            size_t end;
+            for (;;) {
+                if (cur >= st->specialCount) {
+                    start = st->specialCount;
+                    end = st->specialCount;
+                    break;
+                }
+                size_t step = HelixPolicy_ComputeStwSpecialBatch(
+                    cur, st->specialOldPrefix, st->specialCount);
+                if (step == 0U) {
+                    start = st->specialCount;
+                    end = st->specialCount;
+                    break;
+                }
+                end = cur + step;
+                if (atomic_compare_exchange_weak_explicit(
+                        &st->specialCursor, &cur, end, memory_order_relaxed,
+                        memory_order_relaxed)) {
+                    start = cur;
+                    break;
+                }
+            }
             if (start >= st->specialCount) {
                 break;
-            }
-            size_t end = start + HELIX_STW_SPECIAL_BATCH;
-            if (end > st->specialCount) {
-                end = st->specialCount;
             }
             uint64_t bytesBefore = ctx.scannedBytes;
             if (st->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
@@ -1309,20 +1343,6 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
                 HELIX_STW_SPECIAL_EST_BYTES;
         }
         localWorkUnits += localZeroSpecialBatches / 16ULL;
-    }
-
-    // 4. Coordinator-only GCHooks dynamic root scan (waiting coroutine stacks).
-    if (workerId == HELIX_WORKER_ID_COORDINATOR ||
-        workerId == HELIX_WORKER_ID_FALLBACK) {
-        uint64_t b0 = ctx.scannedBytes;
-        uint64_t tDyn0 =
-            UNLIKELY(st->diagBreakdown) ? Time_current_nanos() : 0ULL;
-        GCHooks_scanDynamicRoots(HelixRoots_DynamicRootScanAdapter, &ctx);
-        if (UNLIKELY(st->diagBreakdown)) {
-            uint64_t tDyn1 = Time_current_nanos();
-            localDynNs = tDyn1 >= tDyn0 ? (tDyn1 - tDyn0) : 0ULL;
-        }
-        localDynBytes = ctx.scannedBytes - b0;
     }
 
     if (localYoungSkipped > 0ULL) {

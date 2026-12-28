@@ -52,10 +52,42 @@ private[linker] trait LinktimeValueResolver { self: Reach =>
       s"$linktimeInfo.target.vendor" -> triple.vendor,
       s"$linktimeInfo.target.os" -> triple.os,
       s"$linktimeInfo.target.env" -> triple.env,
-      contendedPaddingWidth -> 64 // bytes; can be overriten
+      contendedPaddingWidth -> defaultContendedPaddingWidth(
+        triple,
+        conf.configuredOrDetectedTripleName
+      ) // bytes; can be overridden
     )
     NativeConfig.checkLinktimeProperties(predefined)
     predefined ++ conf.linktimeProperties
+  }
+
+  private def defaultContendedPaddingWidth(
+      triple: TargetTriple,
+      rawTripleName: Option[String]
+  ): Int = {
+    import TargetTriple.{Arch, OS, Vendor}
+    val isAppleOs = triple.vendor == Vendor.Apple || (triple.os match {
+      case OS.Darwin | OS.MacOSX | OS.IOS | OS.TvOS | OS.WatchOS | OS.XROS |
+          OS.DriverKit =>
+        true
+      case _ => false
+    })
+    val rawArch = rawTripleName
+      .map(_.takeWhile(_ != '-').toLowerCase(java.util.Locale.ROOT))
+      .getOrElse("")
+    val isCortexM =
+      rawArch.startsWith("armv6m") || rawArch.startsWith("armv7m") ||
+        rawArch.startsWith("armv7em") || rawArch.startsWith("armv8m") ||
+        rawArch.startsWith("armv8.1m") || rawArch.startsWith("thumbv6m") ||
+        rawArch.startsWith("thumbv7m") || rawArch.startsWith("thumbv7em") ||
+        rawArch.startsWith("thumbv8m") || rawArch.startsWith("thumbv8.1m")
+    triple.arch match {
+      case Arch.systemz                                => 256
+      case Arch.aarch64 | Arch.aarch64_32 if isAppleOs => 128
+      case Arch.ppc64 | Arch.ppc64le                   => 128
+      case _ if isCortexM                              => 32
+      case _                                           => 64
+    }
   }
 
   private val resolvedValues = mutable.Map.empty[String, LinktimeValue]

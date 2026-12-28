@@ -96,6 +96,14 @@ bool HelixCollector_IsSparseSurvivorPingPong(const HelixHeap *heap,
                                              uint32_t committed,
                                              uint32_t youngR, uint32_t freeR);
 
+// Return true when an Old-dominated heap with headroom above the reserve floor
+// should suppress a proactive tiny-Young GC rather than scanning a full Old
+// card table for only a handful of Young regions.
+bool HelixCollector_ShouldSuppressProactiveTinyYoung(const HelixHeap *heap,
+                                                     uint32_t committed,
+                                                     uint32_t youngR,
+                                                     uint32_t freeR);
+
 // Compute dynamic Old GC trigger threshold (in regions) for `committed`.
 uint32_t HelixCollector_ComputeBaseOldTriggerRegions(const HelixHeap *heap,
                                                      uint32_t committed);

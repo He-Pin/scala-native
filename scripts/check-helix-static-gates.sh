@@ -180,9 +180,59 @@ cat > "$M7_PROBE" <<'EOF'
 uint32_t m7_probe_check(const uint8_t *cards, size_t start, size_t end) {
     return (uint32_t)HelixSimd_FindNextDirtyCard(cards, start, end);
 }
+_Static_assert(HELIX_CACHE_LINE_SIZE == 32,
+               "Playdate Cortex-M7 must select 32-byte L1D cache line");
 EOF
 "$CC" "${M7_FLAGS[@]}" "$M7_PROBE"
-echo "  [PASS] Bare-metal Playdate ARM Cortex-M7 freestanding check (HelixPolicy, HelixPlatformPolicy, Bitmap/FreqSketch/DecayWheel/Simd)."
+
+CL_PROBE="$TMPWORK/cacheline_matrix_probe.c"
+cat > "$CL_PROBE" <<'EOF'
+#include "HelixCacheLine.h"
+_Static_assert(HELIX_CACHE_LINE_SIZE == EXPECTED_HELIX_CL,
+               "Target CPU HELIX_CACHE_LINE_SIZE mismatch");
+EOF
+CL_PROBED=0
+for spec in \
+  "x86_64-unknown-linux-gnu:64" \
+  "i686-unknown-linux-gnu:64" \
+  "aarch64-unknown-linux-gnu:64" \
+  "armv7-unknown-linux-gnueabihf:64" \
+  "riscv64-unknown-linux-gnu:64" \
+  "loongarch64-unknown-linux-gnu:64" \
+  "x86_64-pc-windows-msvc:64" \
+  "aarch64-pc-windows-msvc:64" \
+  "x86_64-unknown-freebsd:64" \
+  "x86_64-apple-darwin:64" \
+  "arm64-apple-darwin:128" \
+  "arm64_32-apple-watchos8.0:128" \
+  "armv7k-apple-watchos8.0:64" \
+  "powerpc64-unknown-linux-gnu:128" \
+  "powerpc64le-unknown-linux-gnu:128" \
+  "s390x-unknown-linux-gnu:256" \
+  "armv6m-none-eabi:32" \
+  "armv7em-none-eabi:32" \
+  "thumbv7em-none-eabi:32" \
+  "armv8m.main-none-eabi:32"; do
+  tgt="${spec%%:*}"
+  exp_cl="${spec##*:}"
+  if [[ "$tgt" == loongarch64-* ]] && \
+     ! "$CC" -target "$tgt" -ffreestanding -fsyntax-only -x c /dev/null 2>/dev/null; then
+    continue
+  fi
+  extra_flags=()
+  if [[ "$tgt" == "armv6m-none-eabi" ]]; then
+    extra_flags=(-mcpu=cortex-m0 -mthumb)
+  elif [[ "$tgt" == "armv7em-none-eabi" || "$tgt" == "thumbv7em-none-eabi" ]]; then
+    extra_flags=(-mcpu=cortex-m7 -mthumb)
+  elif [[ "$tgt" == "armv8m.main-none-eabi" ]]; then
+    extra_flags=(-mcpu=cortex-m33 -mthumb)
+  fi
+  "$CC" -target "$tgt" ${extra_flags[@]+"${extra_flags[@]}"} -ffreestanding -fsyntax-only \
+    -Wno-incompatible-sysroot -std=c11 -Wall -Wextra -Werror \
+    -DSCALANATIVE_GC_HELIX "-DEXPECTED_HELIX_CL=$exp_cl" "-I$HELIX_DIR" "$CL_PROBE"
+  CL_PROBED=$((CL_PROBED + 1))
+done
+echo "  [PASS] Bare-metal Playdate ARM Cortex-M7 freestanding check + ${CL_PROBED}-CPU HELIX_CACHE_LINE_SIZE dispatch matrix (32/64/128/256B)."
 
 if [[ "$HOST_OS" == "darwin" ]]; then
   PIDS=()

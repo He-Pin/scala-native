@@ -42,7 +42,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HELIX_DIR = os.path.join(
@@ -501,6 +501,7 @@ def run_gate_b_cache_line_audit() -> ParsedHelixGeometry:
 #include <stdint.h>
 #include <stdio.h>
 #include "HelixHeap.h"
+#include "HelixCollectorInternal.h"
 
 int main(void) {
     printf("CACHE_LINE=%zu\n", (size_t)HELIX_CACHE_LINE_SIZE);
@@ -508,6 +509,7 @@ int main(void) {
     printf("SPAN_SHIFT=%zu\n", (size_t)HELIX_SPAN_SHIFT);
     printf("SIZE_BARRIER_STATE=%zu\n", sizeof(HelixBarrierState));
     printf("SIZE_REGION=%zu\n", sizeof(HelixRegion));
+    printf("SIZE_MUTATOR=%zu\n", sizeof(HelixMutatorThread));
     printf("SIZE_WORKER_METRICS=%zu\n", sizeof(HelixWorkerMetrics));
     printf("SIZE_ACTIVE_POOL=%zu\n", sizeof(HelixActiveRegionPool));
     printf("SIZE_MEDIUM_POOL=%zu\n", sizeof(HelixMediumSuperPool));
@@ -539,6 +541,9 @@ int main(void) {
     PROBE_FIELD(directOldAllocBytes);
     PROBE_FIELD(youngAllocatedRegions);
     PROBE_FIELD(promotionRateBps);
+    PROBE_FIELD(workerSignalEpoch);
+    PROBE_FIELD(runningWorkersHint);
+    PROBE_FIELD(workerSlots);
     PROBE_FIELD(evacCopierStripes);
     PROBE_FIELD(evacAbortState);
     PROBE_FIELD(youngAssistInFlight);
@@ -556,6 +561,36 @@ int main(void) {
     PROBE_FIELD(taskSkewReports);
     PROBE_FIELD(bgInitState);
 #undef PROBE_FIELD
+#define PROBE_GROUP(g, ty, f) \
+    printf("GRP_%s:%s=%zu,%zu\n", g, #f, offsetof(ty, f), sizeof(((ty *)0)->f))
+    PROBE_GROUP("Mutator", HelixMutatorThread, tlab);
+    PROBE_GROUP("Mutator", HelixMutatorThread, state);
+    PROBE_GROUP("Mutator", HelixMutatorThread, satbAckEpoch);
+    PROBE_GROUP("ActivePool", HelixActiveRegionPool, slots);
+    PROBE_GROUP("ActivePool", HelixActiveRegionPool, stripeRefillMask);
+    printf("APOOL_STRIPE_COUNT=%zu,%zu\n",
+           offsetof(HelixActiveRegionPool, stripeCount),
+           sizeof(((HelixActiveRegionPool *)0)->stripeCount));
+    PROBE_GROUP("StwRootScan", HelixStwRootScanState, committed);
+    PROBE_GROUP("StwRootScan", HelixStwRootScanState, mutatorCursor);
+    PROBE_GROUP("StwRootScan", HelixStwRootScanState, customRootCursor);
+    PROBE_GROUP("StwRootScan", HelixStwRootScanState, specialCursor);
+    PROBE_GROUP("StwRootScan", HelixStwRootScanState, rangeChunkCursor);
+    PROBE_GROUP("StwRootScan", HelixStwRootScanState, specialYoungSkipped);
+    PROBE_GROUP("StwRescue", HelixStwRescueState, regionIds);
+    PROBE_GROUP("StwRescue", HelixStwRescueState, cursor);
+    PROBE_GROUP("StwRescue", HelixStwRescueState, pinnedNewRegion);
+    PROBE_GROUP("StwScrub", HelixStwScrubState, regionIds);
+    PROBE_GROUP("StwScrub", HelixStwScrubState, cursor);
+    PROBE_GROUP("StwPrune", HelixStwPruneSpecialsState, entries);
+    PROBE_GROUP("StwPrune", HelixStwPruneSpecialsState, cursor);
+    PROBE_GROUP("StwTraceVt", HelixStwTraceVtState, trace);
+    PROBE_GROUP("StwTraceVt", HelixStwTraceVtState, specialCursor);
+    PROBE_GROUP("StwTraceVt", HelixStwTraceVtState, vtSkipped);
+    PROBE_GROUP("StwFinalMark", HelixStwFinalMarkRegionsState, committed);
+    PROBE_GROUP("StwFinalMark", HelixStwFinalMarkRegionsState, cursor);
+    PROBE_GROUP("StwFinalMark", HelixStwFinalMarkRegionsState, reclaimCount);
+#undef PROBE_GROUP
     return 0;
 }
 """
@@ -567,62 +602,105 @@ int main(void) {
         or shutil.which("gcc")
         or "cc"
     )
-    cmd = [
-        cc,
-        "-std=c11",
-        "-O2",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-Wno-unused-function",
-        "-DSCALANATIVE_GC_HELIX",
-        "-DSCALANATIVE_MULTITHREADING_ENABLED",
-        f"-I{NATIVELIB_INC}",
-        f"-I{GC_DIR}",
-        f"-I{HELIX_DIR}",
-        c_src,
-        "-o",
-        bin_path,
-    ]
     run_env = dict(os.environ)
     run_env["TMPDIR"] = RUN_DIR
-    subprocess.run(cmd, check=True, env=run_env)
-    out = subprocess.check_output([bin_path], text=True, env=run_env)
-    vals: Dict[str, int] = {}
-    hot_extents: Dict[str, Tuple[int, int]] = {}
-    for line in out.strip().splitlines():
-        k, v = line.split("=", 1)
-        k = k.strip()
-        v = v.strip()
-        if k.startswith("EXT_"):
-            off_s, sz_s = v.split(",", 1)
-            hot_extents[k[4:]] = (int(off_s), int(sz_s))
-        else:
-            vals[k] = int(v)
 
+    def _run_abi_probe(
+        override_cl: Optional[int],
+    ) -> Tuple[
+        Dict[str, int],
+        Dict[str, Tuple[int, int]],
+        Dict[str, Dict[str, Tuple[int, int]]],
+    ]:
+        cmd = [
+            cc,
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-unused-function",
+            "-DSCALANATIVE_GC_HELIX",
+            "-DSCALANATIVE_MULTITHREADING_ENABLED",
+            f"-I{NATIVELIB_INC}",
+            f"-I{GC_DIR}",
+            f"-I{HELIX_DIR}",
+        ]
+        if override_cl is not None:
+            cmd.append(f"-DHELIX_CACHE_LINE_SIZE={override_cl}")
+        cmd.extend([c_src, "-o", bin_path])
+        subprocess.run(cmd, check=True, env=run_env)
+        out = subprocess.check_output([bin_path], text=True, env=run_env)
+        vals_map: Dict[str, int] = {}
+        heap_extents: Dict[str, Tuple[int, int]] = {}
+        group_extents: Dict[str, Dict[str, Tuple[int, int]]] = {}
+        apool_sc: Optional[Tuple[int, int]] = None
+        for line in out.strip().splitlines():
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k.startswith("EXT_"):
+                off_s, sz_s = v.split(",", 1)
+                heap_extents[k[4:]] = (int(off_s), int(sz_s))
+            elif k.startswith("GRP_"):
+                grp, fld = k[4:].split(":", 1)
+                off_s, sz_s = v.split(",", 1)
+                group_extents.setdefault(grp, {})[fld] = (int(off_s), int(sz_s))
+            elif k == "APOOL_STRIPE_COUNT":
+                off_s, sz_s = v.split(",", 1)
+                apool_sc = (int(off_s), int(sz_s))
+            else:
+                vals_map[k] = int(v)
+
+        cur_cl = vals_map["CACHE_LINE"]
+        if override_cl is not None:
+            assert cur_cl == override_cl, (
+                f"Expected override HELIX_CACHE_LINE_SIZE={override_cl}, got {cur_cl}"
+            )
+        assert cur_cl in (32, 64, 128, 256), f"Unexpected HELIX_CACHE_LINE_SIZE={cur_cl}"
+        g_shift = vals_map["GRANULE_SHIFT"]
+        s_shift = vals_map["SPAN_SHIFT"]
+        assert g_shift in (3, 4), f"Unexpected HELIX_BITMAP_GRANULARITY_SHIFT={g_shift}"
+        assert s_shift == 10 + g_shift, (
+            f"Unexpected HELIX_SPAN_SHIFT={s_shift} for granule_shift={g_shift}"
+        )
+        assert vals_map["SIZE_BARRIER_STATE"] <= 64
+        assert vals_map["SIZE_REGION"] == 64
+        assert (vals_map["SIZE_MUTATOR"] % cur_cl) == 0
+        assert (vals_map["SIZE_WORKER_METRICS"] % cur_cl) == 0
+        assert (vals_map["SIZE_ACTIVE_POOL"] % cur_cl) == 0
+        assert (vals_map["SIZE_MEDIUM_POOL"] % cur_cl) == 0
+        assert (vals_map["SIZE_HOT_FREE_MAG"] % cur_cl) == 0
+        assert (vals_map["SIZE_COPIER_STRIPE"] % cur_cl) == 0
+        _check_offset_isolation(heap_extents, cache_line=cur_cl)
+        for grp_name, grp_map in group_extents.items():
+            _check_offset_isolation(grp_map, cache_line=cur_cl)
+        assert apool_sc is not None
+        refill_off = group_extents["ActivePool"]["stripeRefillMask"][0]
+        assert (refill_off // cur_cl) > ((apool_sc[0] + apool_sc[1] - 1) // cur_cl), (
+            f"HelixActiveRegionPool.stripeCount {apool_sc} shares {cur_cl}B line with stripeRefillMask@{refill_off}"
+        )
+        return vals_map, heap_extents, group_extents
+
+    vals, hot_extents, group_extents = _run_abi_probe(None)
     cl = vals["CACHE_LINE"]
     granule_shift = vals["GRANULE_SHIFT"]
     span_shift = vals["SPAN_SHIFT"]
-    assert cl in (64, 128), f"Unexpected HELIX_CACHE_LINE_SIZE={cl}"
-    assert granule_shift in (3, 4), f"Unexpected HELIX_BITMAP_GRANULARITY_SHIFT={granule_shift}"
-    assert span_shift == 10 + granule_shift, (
-        f"Unexpected HELIX_SPAN_SHIFT={span_shift} for granule_shift={granule_shift}"
-    )
-    assert vals["SIZE_BARRIER_STATE"] <= 64
-    assert vals["SIZE_REGION"] == 64
-    assert (vals["SIZE_WORKER_METRICS"] % cl) == 0
-    assert (vals["SIZE_ACTIVE_POOL"] % cl) == 0
-    assert (vals["SIZE_MEDIUM_POOL"] % cl) == 0
-    assert (vals["SIZE_HOT_FREE_MAG"] % cl) == 0
-    assert (vals["SIZE_COPIER_STRIPE"] % cl) == 0
+    # Also verify multi-CPU compile-time cache-line profiles (64B x86/ARM64/RISC-V,
+    # 128B Apple Silicon/POWER64, 256B IBM Z s390x) stay strictly isolated.
+    tested_cls = [cl]
+    for alt_cl in (64, 128, 256):
+        if alt_cl != cl:
+            _run_abi_probe(alt_cl)
+            tested_cls.append(alt_cl)
 
-    _check_offset_isolation(hot_extents, cache_line=cl)
-
+    profiles_str = "/".join(str(x) for x in sorted(tested_cls)) + "B"
     print(
-        f"  [Gate B PASS] Host ABI verified (cacheLine={cl}B, sizeof(HelixRegion)=64B, "
+        f"  [Gate B PASS] Host ABI verified (cacheLine={cl}B, multi-CPU profiles={profiles_str}, "
+        f"sizeof(HelixRegion)=64B, sizeof(HelixMutatorThread)={vals['SIZE_MUTATOR']}B, "
         f"sizeof(HelixWorkerMetrics)={vals['SIZE_WORKER_METRICS']}B, "
         f"sizeof(HelixActiveRegionPool)={vals['SIZE_ACTIVE_POOL']}B, "
-        f"{len(hot_extents)} hot concurrent field extents strictly isolated across disjoint lines; "
+        f"{len(hot_extents)} HelixHeap extents + {len(group_extents)} struct groups strictly isolated; "
         f"fineBatch={fine_batch}, mergeBatches={merge_batches})."
     )
     return ParsedHelixGeometry(

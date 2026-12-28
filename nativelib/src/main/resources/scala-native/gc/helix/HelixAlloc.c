@@ -1113,7 +1113,7 @@ static void handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
         };
         bool oldDominatesTinyYoung =
             HelixPolicy_ShouldPreferOldOnStall(&prefIn) ||
-            HelixPolicy_ShouldPreferOldForMultiRunStall(&prefIn) ||
+            HelixPolicy_ShouldSkipIdleYoungOnMultiRunStall(&prefIn) ||
             (!triedFreshOldThisStall &&
              HelixCollector_IsSparseSurvivorPingPong(heap, idleCommR,
                                                      idleYoungR, idleFreeR));

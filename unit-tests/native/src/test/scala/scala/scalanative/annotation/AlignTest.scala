@@ -143,13 +143,14 @@ class AlignTest {
 
   @Test def allignAllDynamic(): Unit = {
     val obj = new AlignAllDynamic()
-    assumeTrue(
-      "non default contention padding width",
-      64 == LinktimeInfo.contendedPaddingWidth
+    val w = LinktimeInfo.contendedPaddingWidth
+    assertTrue(
+      s"invalid contendedPaddingWidth=$w",
+      w >= 32 && (w & (w - 1)) == 0
     )
-    checkClassSize(320, sizeOf[AlignAllDynamic])
+    checkClassSize(5 * w, sizeOf[AlignAllDynamic])
     checkOffsets(
-      expected = Seq(64, 128, 192, 256),
+      expected = Seq(w, 2 * w, 3 * w, 4 * w),
       basePointer = fromRawPtr(castObjectToRawPtr(obj)),
       fieldPointers = Seq(
         fromRawPtr(classFieldRawPtr(obj, "a")),

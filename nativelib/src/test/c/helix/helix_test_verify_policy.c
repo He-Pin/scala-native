@@ -10904,8 +10904,8 @@ void test_vt_old_prefix_skip_final_mark_fastpath_and_multirun_preempt(void) {
         .committed = 1024U,
         .oldR = 951U,
         .evacY = 4U,
-        .freeR = 66U,
-        .reserveR = 24U,
+        .freeR = 64U,
+        .reserveR = 64U,
         .minRegionsNeeded = 4U,
         .skipsNow = 0U,
         .fixedCapOldGroup = 1U,
@@ -10918,14 +10918,15 @@ void test_vt_old_prefix_skip_final_mark_fastpath_and_multirun_preempt(void) {
     assert(!HelixPolicy_ShouldPreemptOldForYoungOnStall(&pyIn));
     pyIn.evacY = 16U;
     assert(HelixPolicy_ShouldPreemptOldForYoungOnStall(&pyIn));
-    // 1-region TLAB stall or reserve-floor stall still preempts promptly.
+    // 1-region TLAB stall or critical-floor stall (`freeR <= reserveR >> 1`)
+    // still preempts promptly.
     pyIn.evacY = 4U;
     pyIn.minRegionsNeeded = 1U;
     assert(HelixPolicy_ShouldPreemptOldForYoungOnStall(&pyIn));
     pyIn.minRegionsNeeded = 4U;
-    pyIn.freeR = 24U; // at reserve floor
+    pyIn.freeR = 32U; // at critical floor (`reserveR >> 1`)
     assert(HelixPolicy_ShouldPreemptOldForYoungOnStall(&pyIn));
-    pyIn.freeR = 66U;
+    pyIn.freeR = 64U;
     pyIn.oldR = 300U; // Young-heavy heap
     assert(HelixPolicy_ShouldPreemptOldForYoungOnStall(&pyIn));
 
@@ -10933,12 +10934,12 @@ void test_vt_old_prefix_skip_final_mark_fastpath_and_multirun_preempt(void) {
         .committed = 1024U,
         .oldR = 951U,
         .evacY = 4U,
-        .freeNow = 66U,
-        .availFreeNow = 2U,
+        .freeNow = 64U,
+        .availFreeNow = 8U,
         .growableNow = 0U,
-        .reserveR = 24U,
+        .reserveR = 64U,
         .skipsNow = 0U,
-        .mutatorStalledAtFloor = 0U,
+        .mutatorStalledAtFloor = 1U,
         .pad = {0U, 0U, 0U},
     };
     assert(!HelixPolicy_ShouldRunPreemptedYoungInOldPhase4(&p4In));
@@ -10947,7 +10948,8 @@ void test_vt_old_prefix_skip_final_mark_fastpath_and_multirun_preempt(void) {
     p4In.evacY = 16U;
     assert(HelixPolicy_ShouldRunPreemptedYoungInOldPhase4(&p4In));
     p4In.evacY = 1U;
-    p4In.freeNow = 24U;
+    p4In.freeNow = 32U;
+    p4In.availFreeNow = 2U;
     p4In.mutatorStalledAtFloor = 1U;
     assert(HelixPolicy_ShouldRunPreemptedYoungInOldPhase4(&p4In));
 
@@ -11866,4 +11868,248 @@ test_soft_phantom_cleaner_references_and_free_heapsize_clamp(void) {
     printf("  [Test 120] PASS (SoftReference survival/OOM-clear, "
            "PhantomReference/Cleaner Young+Old wakeup & 32-bit "
            "get_free_heapsize clamp OK)\n");
+}
+
+// =============================================================================
+// Test 121: STW LPT Dynamic-Root Overlap, Adaptive Prefix/Suffix Special Batch
+// & Old-Dominated Proactive Tiny-Young Anti-Thrash Policy
+// =============================================================================
+static _Atomic(uintptr_t) test121Roots[160];
+
+void test_stw_lpt_special_batch_and_proactive_tiny_young_guard(void) {
+    printf("[Test 121] STW LPT dynamic-root overlap, adaptive special batch & "
+           "Old-dominated proactive tiny-Young guard...\n");
+
+    // 1. Pure `HelixPolicy_ComputeStwSpecialBatch` exact partition invariants:
+    //    - 64-entry prefix batches snap cleanly at `specialOldPrefix`
+    //    - 16-entry suffix batches partition `[specialOldPrefix..specialCount)`
+    //    - Zero boundary crossing, zero gaps, zero overflow.
+    {
+        static const struct {
+            size_t pref;
+            size_t cnt;
+        } kCases[] = {
+            {0U, 0U},    {0U, 1U},     {0U, 15U},      {0U, 16U},
+            {0U, 17U},   {0U, 100U},   {10U, 10U},     {10U, 45U},
+            {64U, 100U}, {100U, 200U}, {3744U, 4363U}, {999U, 100U},
+        };
+        for (size_t c = 0U; c < sizeof(kCases) / sizeof(kCases[0]); c++) {
+            size_t pref = kCases[c].pref;
+            size_t cnt = kCases[c].cnt;
+            size_t cur = 0U;
+            size_t iters = 0U;
+            while (cur < cnt) {
+                size_t step =
+                    HelixPolicy_ComputeStwSpecialBatch(cur, pref, cnt);
+                assert(step >= 1U && step <= (cnt - cur));
+                if (pref <= cnt && cur < pref) {
+                    assert(step <= HELIX_STW_SPECIAL_PREFIX_BATCH);
+                    assert(cur + step <= pref);
+                } else {
+                    assert(step <= HELIX_STW_SPECIAL_SUFFIX_BATCH);
+                }
+                cur += step;
+                iters++;
+                assert(iters <= cnt);
+            }
+            assert(cur == cnt);
+            assert(HelixPolicy_ComputeStwSpecialBatch(cnt, pref, cnt) == 0U);
+            assert(HelixPolicy_ComputeStwSpecialBatch(cnt + 7U, pref, cnt) ==
+                   0U);
+        }
+    }
+
+    // 2. Pure `HelixPolicy_ShouldSuppressProactiveTinyYoung` contracts:
+    {
+        assert(!HelixPolicy_ShouldSuppressProactiveTinyYoung(NULL));
+        // 256M fixed-cap Medium-super active Old-dominated heap
+        // (`old=950/1024`, `reserve=64`, `critFloor=32`): suppress tiny
+        // `evacY=4..15` right at `free=64..65`, allow `16`, and never suppress
+        // at `free<=32`.
+        HelixProactiveYoungGuardInput medIn = {
+            .committed = 1024U,
+            .maxRegions = 1024U,
+            .oldR = 950U,
+            .evacY = 4U,
+            .freeR = 64U,
+            .reserveR = 64U,
+            .oldGcActive = 0U,
+            .mediumSuperActive = 1U,
+            .youngTriggerExplicit = 0U,
+            .stressEvacEnabled = 0U,
+            .hasYoungGcCompleted = 1U,
+            .pad = {0U, 0U, 0U},
+        };
+        assert(HelixPolicy_ShouldSuppressProactiveTinyYoung(&medIn));
+        medIn.evacY = 15U;
+        assert(HelixPolicy_ShouldSuppressProactiveTinyYoung(&medIn));
+        medIn.evacY = 16U;
+        assert(!HelixPolicy_ShouldSuppressProactiveTinyYoung(&medIn));
+        // Critical-floor safety (`freeR <= reserveR >> 1 = 32`): NEVER
+        // suppress!
+        medIn.evacY = 4U;
+        medIn.freeR = 32U;
+        assert(!HelixPolicy_ShouldSuppressProactiveTinyYoung(&medIn));
+        medIn.freeR = 64U;
+        // Explicit trigger, stress mode, cold start (`hasYoungGcCompleted==0`),
+        // and non-Old-dominated heaps must NEVER suppress!
+        medIn.youngTriggerExplicit = 1U;
+        assert(!HelixPolicy_ShouldSuppressProactiveTinyYoung(&medIn));
+        medIn.youngTriggerExplicit = 0U;
+        medIn.stressEvacEnabled = 1U;
+        assert(!HelixPolicy_ShouldSuppressProactiveTinyYoung(&medIn));
+        medIn.stressEvacEnabled = 0U;
+        medIn.hasYoungGcCompleted = 0U;
+        assert(!HelixPolicy_ShouldSuppressProactiveTinyYoung(&medIn));
+        medIn.hasYoungGcCompleted = 1U;
+        medIn.oldR = 400U;
+        assert(!HelixPolicy_ShouldSuppressProactiveTinyYoung(&medIn));
+
+        // 128M non-medium Old-dominated heap (`old=450/512`, `free=32 > 16+4`):
+        // suppress tiny `evacY=4..11`, allow `12`, never suppress at
+        // `free<=20`.
+        HelixProactiveYoungGuardInput nmIn = {
+            .committed = 512U,
+            .maxRegions = 512U,
+            .oldR = 450U,
+            .evacY = 8U,
+            .freeR = 32U,
+            .reserveR = 16U,
+            .oldGcActive = 0U,
+            .mediumSuperActive = 0U,
+            .youngTriggerExplicit = 0U,
+            .stressEvacEnabled = 0U,
+            .hasYoungGcCompleted = 1U,
+            .pad = {0U, 0U, 0U},
+        };
+        assert(HelixPolicy_ShouldSuppressProactiveTinyYoung(&nmIn));
+        nmIn.evacY = 12U;
+        assert(!HelixPolicy_ShouldSuppressProactiveTinyYoung(&nmIn));
+        nmIn.evacY = 8U;
+        nmIn.freeR = 20U;
+        assert(!HelixPolicy_ShouldSuppressProactiveTinyYoung(&nmIn));
+        // Moderately Old-dominated (60% Old) with Old GC idle: do NOT suppress.
+        nmIn.freeR = 60U;
+        nmIn.oldR = 307U;
+        nmIn.oldGcActive = 0U;
+        assert(!HelixPolicy_ShouldSuppressProactiveTinyYoung(&nmIn));
+        // Same 60% Old while Old GC is actively running: suppress tiny Young.
+        nmIn.oldGcActive = 1U;
+        assert(HelixPolicy_ShouldSuppressProactiveTinyYoung(&nmIn));
+
+        // Multi-run idle-stall Young skip persists even after
+        // `triedFreshOldThisStall == 1U` at fixed-cap `freeR == reserveR (64)`
+        // (`> critFloor=32`) while `evacY < stormMin`, but still allows Young
+        // GC at `freeR <= critFloor`.
+        HelixStallOldPreferenceInput mrIn = {
+            .committed = 1024U,
+            .maxRegions = 1024U,
+            .oldR = 951U,
+            .evacYoungR = 5U,
+            .freeR = 64U,
+            .baseReserveR = 64U,
+            .activeStripes = 4U,
+            .minRegionsNeeded = 4U,
+            .forceOld = 0U,
+            .triedFreshOldThisStall = 1U,
+            .repeatedZeroReclaimOld = 0U,
+            .pad = 0U,
+        };
+        assert(!HelixPolicy_ShouldPreferOldForMultiRunStall(&mrIn));
+        assert(HelixPolicy_ShouldSkipIdleYoungOnMultiRunStall(&mrIn));
+        mrIn.freeR = 32U;
+        assert(!HelixPolicy_ShouldSkipIdleYoungOnMultiRunStall(&mrIn));
+        mrIn.freeR = 64U;
+        mrIn.evacYoungR = 16U;
+        assert(!HelixPolicy_ShouldSkipIdleYoungOnMultiRunStall(&mrIn));
+    }
+
+    // 3. Live parallel STW root-scan verification across > 128 mixed Old-prefix
+    //    + Young-suffix special objects (`specialOldPrefix` boundary split)
+    //    under online `HelixVerify`: zero missed roots, zero corruption.
+    {
+        for (int i = 0; i < 160; i++) {
+            atomic_store_explicit(&test121Roots[i], 0U, memory_order_release);
+        }
+        scalanative_GC_add_roots(&test121Roots[0], &test121Roots[160]);
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        bool prevVerify = atomic_load_explicit(&helixHeap.verifyEnabled,
+                                               memory_order_acquire);
+        HelixVerify_SetEnabled(&helixHeap, true);
+
+        // Allocate 90 raw-ptr special objects & promote to Old prefix (> 64 so
+        // prefix spans multiple 64-entry batches and a partial tail < 64).
+        // Separate payload allocations from holder allocations across retired
+        // TLAB/pool boundaries so conservative pinning of payload regions does
+        // not pin the holder region and prevent Old promotion.
+        TestNode *prefixPayloads[90];
+        for (int i = 0; i < 90; i++) {
+            prefixPayloads[i] = allocNode(121000ULL + (uint64_t)i);
+            assert(prefixPayloads[i] != NULL);
+        }
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        for (int i = 0; i < 90; i++) {
+            TestRawPtrHolder *box =
+                (TestRawPtrHolder *)scalanative_GC_alloc_small(
+                    rawPtrHolderRtti, sizeof(TestRawPtrHolder));
+            assert(box != NULL);
+            box->rawPtr = (void *)prefixPayloads[i];
+            box->tag = 121000ULL + (uint64_t)i;
+            atomic_store_explicit(&test121Roots[i], (uintptr_t)box,
+                                  memory_order_release);
+        }
+        memset(prefixPayloads, 0, sizeof(prefixPayloads));
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        scrubStackFrame();
+        for (int c = 0; c < 4; c++) {
+            (void)allocNode(121900ULL + (uint64_t)c);
+            HelixMutatorThread_RetireBuffers(currentMutatorThread);
+            HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+            scrubStackFrame();
+            HelixCollector_CollectYoung(&helixHeap, true);
+        }
+
+        // Add 50 Young-suffix raw-ptr special objects (> 3 x 16 suffix chunks).
+        for (int i = 90; i < 140; i++) {
+            TestNode *payload = allocNode(121000ULL + (uint64_t)i);
+            assert(payload != NULL);
+            TestRawPtrHolder *box =
+                (TestRawPtrHolder *)scalanative_GC_alloc_small(
+                    rawPtrHolderRtti, sizeof(TestRawPtrHolder));
+            assert(box != NULL);
+            box->rawPtr = (void *)payload;
+            box->tag = 121000ULL + (uint64_t)i;
+            atomic_store_explicit(&test121Roots[i], (uintptr_t)box,
+                                  memory_order_release);
+        }
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        scrubStackFrame();
+
+        HelixCollector_CollectYoung(&helixHeap, true);
+        HelixCollector_CollectOld(&helixHeap, true);
+
+        for (int i = 0; i < 140; i++) {
+            TestRawPtrHolder *box = (TestRawPtrHolder *)atomic_load_explicit(
+                &test121Roots[i], memory_order_acquire);
+            assert(box != NULL);
+            assert(box->tag == 121000ULL + (uint64_t)i);
+            verifyNode((TestNode *)box->rawPtr, 121000ULL + (uint64_t)i);
+        }
+
+        HelixVerify_SetEnabled(&helixHeap, prevVerify);
+        for (int i = 0; i < 160; i++) {
+            atomic_store_explicit(&test121Roots[i], 0U, memory_order_release);
+        }
+        scalanative_GC_remove_roots(&test121Roots[0], &test121Roots[160]);
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    }
+
+    printf("  [Test 121] PASS (STW LPT dynamic-root overlap, adaptive 64/16 "
+           "prefix/suffix specialObjects batching & Old-dominated proactive "
+           "tiny-Young guard OK)\n");
 }

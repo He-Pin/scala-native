@@ -201,15 +201,19 @@ typedef struct HelixEvacCopierStripe {
 //   4 < 16 GiB, 8 >= 16 GiB) so small heaps never fragment across half-empty
 //   Survivor/Old/Old-Leaf regions.
 typedef struct HelixActiveRegionPool {
+    // Read-mostly active stripe IDs & stripe count (on 128B/256B CPUs, both
+    // `slots[]` and `stripeCount` load in 1 cache line on TLAB/PLAB refills;
+    // on 64B CPUs, `slots[]` fills line 0 and `stripeCount` sits on line 1).
     _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t)
         slots[HELIX_ACTIVE_REGION_STRIPES];
     _Atomic(uint32_t) stripeCount;
-    _Atomic(uint32_t) contentionCounter;
     uint32_t poolClass;
-    // Per-stripe 1-bit try-lock mask serializing concurrent lock-free refills
-    // of the exact same `(pool, stripeIdx)` without contending on global
-    // `heap->regionLock` (disjoint stripes & pools install in full parallel).
-    _Atomic(uint32_t) stripeRefillMask;
+    // Write-hot refill try-lock & contention-adaptation state isolated onto
+    // its own hardware cache line so region rollovers (`stripeRefillMask`) and
+    // `HelixActivePool_NoteContention` writes never invalidate concurrent
+    // readers of `slots[]` or `stripeCount` on 32B/64B/128B/256B CPUs.
+    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) stripeRefillMask;
+    _Atomic(uint32_t) contentionCounter;
     // Bidirectional MIMD stripe-contraction state: zero-RFO TTAS contention
     // epoch bit (marked even at `maxAllowed` to prevent sawtooth contraction)
     // and consecutive zero-contention idle tick counter.
@@ -218,14 +222,23 @@ typedef struct HelixActiveRegionPool {
 } HelixActiveRegionPool;
 
 _Static_assert(
-    (sizeof(HelixActiveRegionPool) % HELIX_CACHE_LINE_SIZE) == 0U,
-    "HelixActiveRegionPool must be cache-line padded to isolate mutator "
-    "Eden refills from GC Survivor/Old PLAB refills");
-#if HELIX_CACHE_LINE_SIZE == 64U
-_Static_assert(sizeof(HelixActiveRegionPool) == 2U * HELIX_CACHE_LINE_SIZE,
-               "HelixActiveRegionPool must fit strictly in two 64B cache "
-               "lines (128 bytes)");
-#endif
+    (sizeof(HelixActiveRegionPool) % HELIX_CACHE_LINE_SIZE) == 0U &&
+        sizeof(HelixActiveRegionPool) <= 4U * HELIX_CACHE_LINE_SIZE,
+    "HelixActiveRegionPool must stay cache-line padded and bounded <= 4 lines");
+_Static_assert(
+    (offsetof(HelixActiveRegionPool, stripeRefillMask) %
+     HELIX_CACHE_LINE_SIZE) == 0U &&
+        (offsetof(HelixActiveRegionPool, stripeRefillMask) /
+         HELIX_CACHE_LINE_SIZE) >
+            (offsetof(HelixActiveRegionPool, stripeCount) /
+             HELIX_CACHE_LINE_SIZE) &&
+        (offsetof(HelixActiveRegionPool, stripeRefillMask) /
+         HELIX_CACHE_LINE_SIZE) >
+            ((offsetof(HelixActiveRegionPool, slots) +
+              sizeof(((HelixActiveRegionPool *)0)->slots) - 1U) /
+             HELIX_CACHE_LINE_SIZE),
+    "HelixActiveRegionPool write-hot control line must stay disjoint from "
+    "read-mostly slots[] and stripeCount");
 
 // Bounded lock-free hot DIRTY free-region magazine (`HELIX_HOT_FREE_MAG_CAP`
 // = 16): batch-refilled up to 8 regions per `regionLock` acquisition on large
@@ -889,10 +902,14 @@ typedef struct HelixHeap {
     // Cache-line isolated OWST spin-park wake signal & active-worker hint:
     // workers briefly spin on `workerSignalEpoch` between consecutive GC phases
     // (~50 us) to wake in ~0.5 us instead of ~200 us OS condvar latency, while
-    // dropping to 0% CPU on idle via `workerWakeCond`.
+    // dropping to 0% CPU on idle via `workerWakeCond`. Keep
+    // `runningWorkersHint` on a separate cache line so early-waking workers
+    // updating `runningWorkersHint` never invalidate `workerSignalEpoch` for
+    // spinning siblings.
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t workerSignalEpoch;
-    atomic_int runningWorkersHint;
-    HelixWorkerSlot workerSlots[HELIX_MAX_GC_THREADS];
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_int runningWorkersHint;
+    _Alignas(HELIX_CACHE_LINE_SIZE)
+        HelixWorkerSlot workerSlots[HELIX_MAX_GC_THREADS];
     thread_t workerThreads[HELIX_MAX_GC_THREADS];
     // Dual-domain cache-line-striped TryInstallForwarding presence counters
     // and emergency evacuation abort handshakes (`copyMem == NULL`), isolated

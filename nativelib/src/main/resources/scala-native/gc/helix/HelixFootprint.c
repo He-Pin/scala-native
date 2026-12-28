@@ -21,6 +21,7 @@
 #ifndef PSAPI_VERSION
 #define PSAPI_VERSION 2
 #endif
+#include <malloc.h>
 #include <windows.h>
 #include <psapi.h>
 #else
@@ -32,17 +33,26 @@
 #include <mach/mach_init.h>
 #include <mach/task.h>
 #include <mach/task_info.h>
+#include <sys/sysctl.h>
+#elif defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) ||   \
+    defined(__DragonFly__)
+#include <sys/sysctl.h>
 #endif
 #endif
 #endif // !SCALANATIVE_GC_HELIX_NO_MMU
 
-_Alignas(64) _Atomic(uint64_t)
+_Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint64_t)
     g_helixFootprintCur[HELIX_FOOTPRINT_BUCKET_COUNT] = {0};
-_Alignas(64) _Atomic(uint64_t)
+_Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint64_t)
     g_helixFootprintPeak[HELIX_FOOTPRINT_BUCKET_COUNT] = {0};
-_Alignas(64) _Atomic(uint64_t) g_helixFootprintRuntimeCombinedPeak = 0ULL;
-_Alignas(64) _Atomic(uint64_t) g_helixFootprintThreadStackBytes = 0ULL;
-_Alignas(64) _Atomic(uint32_t) g_helixFootprintActiveHeaps = 0U;
+_Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint64_t)
+    g_helixFootprintRuntimeCombinedPeak = 0ULL;
+_Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint64_t)
+    g_helixFootprintThreadStackBytes = 0ULL;
+_Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t)
+    g_helixFootprintActiveHeaps = 0U;
+_Alignas(HELIX_CACHE_LINE_SIZE) static _Atomic(size_t)
+    g_helixRuntimeCacheLineSize = 0U;
 
 static _Atomic(bool) g_helixFootprintOomPrinted = false;
 static _Atomic(bool) g_helixFootprintExitPrinted = false;
@@ -104,6 +114,261 @@ static inline int64_t helixClampU64ToI64(uint64_t v) {
 
 static inline uint64_t helixSatAddU64(uint64_t a, uint64_t b) {
     return (b > (UINT64_MAX - a)) ? UINT64_MAX : (a + b);
+}
+
+#if defined(_MSC_VER)
+#define HELIX_FP_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define HELIX_FP_NOINLINE __attribute__((noinline))
+#else
+#define HELIX_FP_NOINLINE
+#endif
+
+static inline bool helixIsValidCacheLine(size_t v) {
+    return v >= 32U && v <= 256U && (v & (v - 1U)) == 0U;
+}
+
+static size_t helixSanitizeAllocAlignment(size_t alignment) {
+    if (alignment > 4096U) {
+        return 0U;
+    }
+    size_t minAlign = sizeof(void *);
+    if (minAlign < (size_t)HELIX_CACHE_LINE_SIZE) {
+        minAlign = (size_t)HELIX_CACHE_LINE_SIZE;
+    }
+    size_t align = minAlign;
+    while (align < alignment) {
+        align <<= 1;
+    }
+    return (align <= 4096U) ? align : 0U;
+}
+
+static HELIX_FP_NOINLINE size_t helixProbeHostCacheLineSizeOnce(void) {
+    size_t probed = 0U;
+#if defined(SCALANATIVE_GC_HELIX_NO_MMU) || defined(TARGET_PLAYDATE) ||        \
+    defined(__wasm__)
+    probed = (size_t)HELIX_CACHE_LINE_SIZE;
+#elif defined(_WIN32)
+    DWORD savedErr = GetLastError();
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION stackBuf[64];
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION *buf = stackBuf;
+    DWORD bufBytes = (DWORD)sizeof(stackBuf);
+    bool heapAlloc = false;
+    BOOL ok = GetLogicalProcessorInformation(buf, &bufBytes);
+    if (!ok && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+        bufBytes > (DWORD)sizeof(stackBuf) && bufBytes <= (DWORD)(1U << 20)) {
+        buf = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION *)malloc((size_t)bufBytes);
+        if (buf != NULL) {
+            heapAlloc = true;
+            ok = GetLogicalProcessorInformation(buf, &bufBytes);
+        }
+    }
+    if (ok && buf != NULL) {
+        DWORD count = bufBytes / (DWORD)sizeof(buf[0]);
+        for (DWORD i = 0U; i < count; i++) {
+            if (buf[i].Relationship == RelationCache &&
+                buf[i].Cache.Level == 1 &&
+                (buf[i].Cache.Type == CacheData ||
+                 buf[i].Cache.Type == CacheUnified)) {
+                size_t line = (size_t)buf[i].Cache.LineSize;
+                if (helixIsValidCacheLine(line) && line > probed) {
+                    probed = line;
+                }
+            }
+        }
+    }
+    if (heapAlloc) {
+        free(buf);
+    }
+    SetLastError(savedErr);
+#else
+    int savedErrno = errno;
+#if defined(__APPLE__)
+    uint64_t val64 = 0ULL;
+    size_t len = sizeof(val64);
+    if (sysctlbyname("hw.cachelinesize", &val64, &len, NULL, 0) == 0 &&
+        len == sizeof(val64) && val64 <= 256ULL &&
+        helixIsValidCacheLine((size_t)val64)) {
+        probed = (size_t)val64;
+    } else {
+        int val32 = 0;
+        len = sizeof(val32);
+        if (sysctlbyname("hw.cachelinesize", &val32, &len, NULL, 0) == 0 &&
+            len == sizeof(val32) && val32 > 0 &&
+            helixIsValidCacheLine((size_t)val32)) {
+            probed = (size_t)val32;
+        }
+    }
+#elif defined(__linux__)
+#ifdef _SC_LEVEL1_DCACHE_LINESIZE
+    long sc = sysconf(_SC_LEVEL1_DCACHE_LINESIZE);
+    if (sc > 0L && sc <= 256L && helixIsValidCacheLine((size_t)sc)) {
+        probed = (size_t)sc;
+    }
+#endif
+    if (probed == 0U) {
+        int fd = open(
+            "/sys/devices/system/cpu/cpu0/cache/index0/coherency_line_size",
+            O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char buf[32];
+            ssize_t n;
+            do {
+                n = read(fd, buf, sizeof(buf) - 1U);
+            } while (n < 0 && errno == EINTR);
+            (void)close(fd);
+            if (n > 0) {
+                buf[(size_t)n] = '\0';
+                size_t val = 0U;
+                bool any = false;
+                for (const char *p = buf; *p >= '0' && *p <= '9'; p++) {
+                    any = true;
+                    val = val * 10U + (size_t)(*p - '0');
+                    if (val > 256U) {
+                        val = 0U;
+                        break;
+                    }
+                }
+                if (any && helixIsValidCacheLine(val)) {
+                    probed = val;
+                }
+            }
+        }
+    }
+#if defined(__aarch64__)
+    if (probed == 0U) {
+        uint64_t ctr = 0ULL;
+        __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+        unsigned dminShift = (unsigned)((ctr >> 16) & 0xFU);
+        unsigned cwgShift = (unsigned)((ctr >> 24) & 0xFU);
+        size_t dminLine = (dminShift >= 3U && dminShift <= 6U)
+                              ? ((size_t)4U << dminShift)
+                              : 0U;
+        size_t cwgLine =
+            (cwgShift >= 3U && cwgShift <= 6U) ? ((size_t)4U << cwgShift) : 0U;
+        size_t armLine = (cwgLine > dminLine) ? cwgLine : dminLine;
+        if (helixIsValidCacheLine(armLine)) {
+            probed = armLine;
+        }
+    }
+#endif
+#elif defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) ||   \
+    defined(__DragonFly__)
+#ifdef _SC_LEVEL1_DCACHE_LINESIZE
+    long sc = sysconf(_SC_LEVEL1_DCACHE_LINESIZE);
+    if (sc > 0L && sc <= 256L && helixIsValidCacheLine((size_t)sc)) {
+        probed = (size_t)sc;
+    }
+#endif
+#if defined(CTL_HW) && defined(HW_CACHELINESIZE)
+    if (probed == 0U) {
+        int mib[2] = {CTL_HW, HW_CACHELINESIZE};
+        int val = 0;
+        size_t len = sizeof(val);
+        if (sysctl(mib, 2U, &val, &len, NULL, 0) == 0 && len == sizeof(val) &&
+            val > 0 && helixIsValidCacheLine((size_t)val)) {
+            probed = (size_t)val;
+        }
+    }
+#endif
+#endif
+    errno = savedErrno;
+#endif
+    size_t result = (size_t)HELIX_CACHE_LINE_SIZE;
+    if (helixIsValidCacheLine(probed) && probed >= result) {
+        result = probed;
+    }
+    return result;
+}
+
+HELIX_INTERNAL size_t HelixFootprint_RuntimeCacheLineSize(void) {
+    // 3-state single-publication CAS latch:
+    //   0 = uninitialized, 1 = probe in progress, >= 32 = published pow2 size.
+    size_t cached = atomic_load_explicit(&g_helixRuntimeCacheLineSize,
+                                         memory_order_relaxed);
+    if (cached >= 32U) {
+        return cached;
+    }
+    for (;;) {
+        size_t expected = 0U;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_helixRuntimeCacheLineSize, &expected, 1U,
+                memory_order_acq_rel, memory_order_acquire)) {
+            size_t detected = helixProbeHostCacheLineSizeOnce();
+            atomic_store_explicit(&g_helixRuntimeCacheLineSize, detected,
+                                  memory_order_release);
+            return detected;
+        }
+        if (expected >= 32U) {
+            return expected;
+        }
+        // Another thread is executing the one-time OS probe; spin briefly
+        // until it publishes the single deterministic value.
+        do {
+            cached = atomic_load_explicit(&g_helixRuntimeCacheLineSize,
+                                          memory_order_acquire);
+        } while (cached == 1U);
+        if (cached >= 32U) {
+            return cached;
+        }
+    }
+}
+
+HELIX_INTERNAL void *HelixFootprint_AlignedCalloc(HelixFootprintBucket bucket,
+                                                  size_t alignment,
+                                                  size_t size) {
+    if (size == 0U) {
+        return NULL;
+    }
+    size_t align = helixSanitizeAllocAlignment(alignment);
+    if (align == 0U) {
+        return NULL;
+    }
+    void *p = NULL;
+#if defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    size_t extra = (align - 1U) + sizeof(void *);
+    if (size > (SIZE_MAX - extra)) {
+        return NULL;
+    }
+    void *raw = calloc(1U, size + extra);
+    if (raw == NULL) {
+        return NULL;
+    }
+    uintptr_t base = (uintptr_t)raw + sizeof(void *);
+    uintptr_t aligned =
+        (base + (uintptr_t)(align - 1U)) & ~((uintptr_t)(align - 1U));
+    ((void **)aligned)[-1] = raw;
+    p = (void *)aligned;
+#elif defined(_WIN32)
+    p = _aligned_malloc(size, align);
+    if (p == NULL) {
+        return NULL;
+    }
+    memset(p, 0, size);
+#else
+    if (posix_memalign(&p, align, size) != 0) {
+        return NULL;
+    }
+    memset(p, 0, size);
+#endif
+    HelixFootprint_Add(bucket, size);
+    return p;
+}
+
+HELIX_INTERNAL void HelixFootprint_AlignedFree(HelixFootprintBucket bucket,
+                                               void *ptr, size_t size) {
+    if (ptr == NULL) {
+        return;
+    }
+#if defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    void *raw = ((void **)ptr)[-1];
+    free(raw);
+#elif defined(_WIN32)
+    _aligned_free(ptr);
+#else
+    free(ptr);
+#endif
+    HelixFootprint_Sub(bucket, size);
 }
 
 #if !defined(SCALANATIVE_GC_HELIX_NO_MMU)

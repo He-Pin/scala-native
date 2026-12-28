@@ -139,17 +139,22 @@ int main(void) {
         .repeatedZeroReclaimOld = symRepZero ? 1U : 0U,
         .pad = 0U,
     };
-    bool prefMulti = HelixPolicy_ShouldPreferOldForMultiRunStall(&prefIn);
-    if (symTriedFresh || symComm == 0U || symOld == 0U || symRepZero ||
-        symMinReg < 2U || (uint64_t)symOld * 2ULL < (uint64_t)symComm) {
-        assert(!prefMulti);
+    assert(!HelixPolicy_ShouldSkipIdleYoungOnMultiRunStall(NULL));
+    bool skipIdleMulti =
+        HelixPolicy_ShouldSkipIdleYoungOnMultiRunStall(&prefIn);
+    if (symComm == 0U || symOld == 0U || symRepZero || symMinReg < 2U ||
+        (uint64_t)symOld * 2ULL < (uint64_t)symComm) {
+        assert(!skipIdleMulti);
     } else {
         uint32_t effResM =
             symBaseRes != 0U
                 ? symBaseRes
                 : HelixPolicy_MinFreeReserveForCommitted(symComm, symMax);
-        assert(prefMulti == (symFree > effResM && symEvacY < stormMin1));
+        uint32_t critM = effResM >> 1U;
+        assert(skipIdleMulti == (symFree > critM && symEvacY < stormMin1));
     }
+    bool prefMulti = HelixPolicy_ShouldPreferOldForMultiRunStall(&prefIn);
+    assert(prefMulti == (!symTriedFresh && skipIdleMulti));
 
     assert(!HelixPolicy_ShouldPreemptOldForYoungOnStall(NULL));
     HelixOldPreemptYoungInput pyIn = {
@@ -164,10 +169,11 @@ int main(void) {
         .pad = {0U, 0U, 0U},
     };
     bool canPreemptY = HelixPolicy_ShouldPreemptOldForYoungOnStall(&pyIn);
+    uint32_t critBase = symBaseRes >> 1U;
     if (symEvacY == 0U) {
         assert(!canPreemptY);
     } else if (symComm > 0U && (uint64_t)symOld * 2ULL >= (uint64_t)symComm &&
-               symMinReg >= 2U && symFree > symBaseRes) {
+               symMinReg >= 2U && symFree > critBase) {
         assert(canPreemptY == (symEvacY >= stormMin1));
     } else if (!symFixedP && symMinReg <= 1U &&
                (symEvacY >= 2U || symFree <= symBaseRes)) {
@@ -191,13 +197,106 @@ int main(void) {
     if (symEvacY == 0U || (symAvailP4 == 0U && symGrowP4 == 0U)) {
         assert(!runP4Y);
     } else if (symComm > 0U && (uint64_t)symOld * 2ULL >= (uint64_t)symComm &&
-               symFree > symBaseRes && !symFloorStallP4) {
+               symFree > critBase && (!symFloorStallP4 || symAvailP4 > 4U)) {
         uint32_t sMin4 =
             HelixPolicy_ComputeOldDominatedMultiRunYoungMin(symComm, 4U);
         assert(runP4Y == (symEvacY >= sMin4));
     } else if (symGrowP4 == 0U && symSkips == 0U && symFloorStallP4 &&
-               symEvacY >= 1U) {
+               symAvailP4 <= 4U && symEvacY >= 1U) {
         assert(runP4Y);
+    }
+
+    // Round 10a: Old-dominated proactive tiny-Young anti-thrash guard
+    // (`ShouldSuppressProactiveTinyYoung`): zero overflow, critical-floor
+    // liveness (`freeR <= reserveR >> 1` never suppressed), explicit/stress/
+    // cold-start non-suppression, and exact threshold parity for both
+    // medium-super active and non-medium Old-dominated heaps.
+    assert(!HelixPolicy_ShouldSuppressProactiveTinyYoung(NULL));
+    bool symOldAct = nondet_bool();
+    bool symMedAct = nondet_bool();
+    bool symExpTrig = nondet_bool();
+    bool symStress = nondet_bool();
+    bool symHasYGc = nondet_bool();
+    HelixProactiveYoungGuardInput pyGuard = {
+        .committed = symComm,
+        .maxRegions = symMax,
+        .oldR = symOld,
+        .evacY = symEvacY,
+        .freeR = symFree,
+        .reserveR = symBaseRes,
+        .oldGcActive = symOldAct ? 1U : 0U,
+        .mediumSuperActive = symMedAct ? 1U : 0U,
+        .youngTriggerExplicit = symExpTrig ? 1U : 0U,
+        .stressEvacEnabled = symStress ? 1U : 0U,
+        .hasYoungGcCompleted = symHasYGc ? 1U : 0U,
+        .pad = {0U, 0U, 0U},
+    };
+    bool supTinyY = HelixPolicy_ShouldSuppressProactiveTinyYoung(&pyGuard);
+    if (symComm == 0U || symExpTrig || symStress || !symHasYGc ||
+        (uint64_t)symOld * 2ULL < (uint64_t)symComm) {
+        assert(!supTinyY);
+    } else {
+        uint32_t effResG =
+            symBaseRes != 0U
+                ? symBaseRes
+                : HelixPolicy_MinFreeReserveForCommitted(symComm, symMax);
+        if (symMedAct) {
+            uint32_t critG = effResG >> 1U;
+            bool aboveFloor = ((uint64_t)symFree > (uint64_t)effResG + 2ULL) ||
+                              (symFree > critG &&
+                               (symOldAct || (uint64_t)symOld * 4ULL >=
+                                                 (uint64_t)symComm * 3ULL));
+            if (!aboveFloor) {
+                assert(!supTinyY);
+            } else {
+                uint32_t mMin = HelixPolicy_ComputeOldDominatedMultiRunYoungMin(
+                    symComm, 4U);
+                uint32_t hCap = symComm >> 4U;
+                if (mMin > hCap) {
+                    mMin = hCap;
+                }
+                if (mMin < HELIX_YOUNG_STORM_MIN_REGIONS) {
+                    mMin = HELIX_YOUNG_STORM_MIN_REGIONS;
+                }
+                assert(mMin >= HELIX_YOUNG_STORM_MIN_REGIONS && mMin <= 16U);
+                assert(supTinyY == (symEvacY < mMin));
+            }
+        } else if ((uint64_t)symFree <= (uint64_t)effResG + 4ULL ||
+                   (!symOldAct &&
+                    (uint64_t)symOld * 4ULL < (uint64_t)symComm * 3ULL)) {
+            assert(!supTinyY);
+        } else {
+            uint32_t nmMin = symComm >> 5U;
+            if (nmMin > 12U) {
+                nmMin = 12U;
+            }
+            if (nmMin < HELIX_YOUNG_STORM_MIN_REGIONS) {
+                nmMin = HELIX_YOUNG_STORM_MIN_REGIONS;
+            }
+            assert(nmMin >= HELIX_YOUNG_STORM_MIN_REGIONS && nmMin <= 12U);
+            assert(supTinyY == (symEvacY < nmMin));
+        }
+    }
+
+    // Round 10b: Adaptive STW specialObjects prefix/suffix batching
+    // (`ComputeStwSpecialBatch`): zero overflow across full `size_t` domain,
+    // strict progress (`1 <= step <= count - cursor`), never straddles the
+    // `specialOldPrefix` boundary, and caps active suffix chunks at `<= 16`.
+    size_t symCur = (size_t)nondet_uint32();
+    size_t symPref = (size_t)nondet_uint32();
+    size_t symCnt = (size_t)nondet_uint32();
+    size_t stepSp = HelixPolicy_ComputeStwSpecialBatch(symCur, symPref, symCnt);
+    if (symCur >= symCnt) {
+        assert(stepSp == 0U);
+    } else {
+        assert(stepSp >= 1U && stepSp <= (symCnt - symCur));
+        assert(symCur + stepSp <= symCnt);
+        if (symPref <= symCnt && symCur < symPref) {
+            assert(stepSp <= HELIX_STW_SPECIAL_PREFIX_BATCH);
+            assert(symCur + stepSp <= symPref);
+        } else {
+            assert(stepSp <= HELIX_STW_SPECIAL_SUFFIX_BATCH);
+        }
     }
 
 #ifdef HELIX_CBMC_BROKEN_MODEL

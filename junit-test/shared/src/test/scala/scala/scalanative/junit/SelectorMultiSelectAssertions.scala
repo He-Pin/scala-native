@@ -219,7 +219,9 @@ class SelectorMultiSelectAssertions {
         )
       )
       val succeeded =
-        byWildcardAndDecoded.events.collect { case (Status.Success, n) => n }.toSet
+        byWildcardAndDecoded.events.collect {
+          case (Status.Success, n) => n
+        }.toSet
       assertEquals(
         Set(
           s"$sampleFqcn.alpha",

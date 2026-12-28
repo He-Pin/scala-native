@@ -9848,14 +9848,84 @@ void test_native_memory_footprint_accounting_and_zero_leak_guard(void) {
                                 memory_order_acquire) == bmClean);
     mutex_unlock(&helixHeap.regionLock);
 
-    // 4. Verify pure-stack text report formatter (both length query and
-    // render).
-    size_t reqLen = scalanative_GC_format_native_memory_summary(NULL, 0U);
-    assert(reqLen > 128U);
+    // 4. Verify pure-stack text report formatter:
+    //    (a) Exact 0-tolerance length-query, buffer-boundary, and zero-overrun
+    //        contracts using `includeExternalProbes=false` while background
+    //        GC, idle decay, and pretouch are quiesced via `gcCycleLock` +
+    //        `youngGcBlocked` + `bgOldRunning == false`.
+    char detReport[2048];
     char report[2048];
+    memset(detReport, 0, sizeof(detReport));
+    memset(report, 0, sizeof(report));
+
+    uint32_t bgWaitIters = 0U;
+    for (;;) {
+        while (atomic_load_explicit(&helixHeap.bgOldRunning,
+                                    memory_order_acquire)) {
+            assert(++bgWaitIters < 1000000U);
+            scalanative_GC_yield();
+            thread_yield();
+        }
+        quiesceBgGcBegin();
+        if (!atomic_load_explicit(&helixHeap.bgOldRunning,
+                                  memory_order_acquire)) {
+            break;
+        }
+        quiesceBgGcEnd();
+        assert(++bgWaitIters < 1000000U);
+        scalanative_GC_yield();
+        thread_yield();
+    }
+
+    size_t detReqLen = HelixFootprint_FormatSummary(NULL, 0U, false);
+    assert(detReqLen > 128U && detReqLen + 2U < sizeof(detReport) &&
+           detReqLen + 2U < sizeof(report));
+    size_t nullCapLen = HelixFootprint_FormatSummary(NULL, 99U, false);
+    assert(nullCapLen == detReqLen);
+    detReport[0] = 'W';
+    size_t zeroCapLen = HelixFootprint_FormatSummary(detReport, 0U, false);
+    assert(zeroCapLen == detReqLen && detReport[0] == 'W');
+
+    size_t detWritten =
+        HelixFootprint_FormatSummary(detReport, sizeof(detReport), false);
+    assert(detWritten == detReqLen);
+    assert(strlen(detReport) == detReqLen);
+    assert(detReport[detReqLen] == '\0');
+
+    // Exact-fit capacity (`detReqLen + 1`) must copy all bytes with no overrun.
+    report[detReqLen + 1U] = 'Z';
+    size_t exactWritten =
+        HelixFootprint_FormatSummary(report, detReqLen + 1U, false);
+    assert(exactWritten == detReqLen);
+    assert(report[detReqLen] == '\0' && report[detReqLen + 1U] == 'Z');
+    assert(memcmp(report, detReport, detReqLen + 1U) == 0);
+
+    // Off-by-one capacity (`detReqLen`) must truncate to `detReqLen - 1` + NUL.
+    report[detReqLen] = 'Q';
+    size_t shortWritten =
+        HelixFootprint_FormatSummary(report, detReqLen, false);
+    assert(shortWritten == detReqLen - 1U);
+    assert(report[detReqLen - 1U] == '\0' && report[detReqLen] == 'Q');
+    assert(memcmp(report, detReport, detReqLen - 1U) == 0);
+
+    // 1-byte buffer must write only NUL and return 0 without touching byte [1].
+    char oneByte[2] = {'X', 'Y'};
+    size_t oneWritten = HelixFootprint_FormatSummary(oneByte, 1U, false);
+    assert(oneWritten == 0U && oneByte[0] == '\0' && oneByte[1] == 'Y');
+
+    quiesceBgGcEnd();
+
+    //    (b) Live public API (`includeExternalProbes=true`): each call takes
+    //        an independent OS RSS / libc snapshot, so assert flake-free
+    //        per-call invariants (valid length query, untruncated exact
+    //        `strlen` parity, required section headers, and truncation /
+    //        zero-overrun safety).
+    size_t reqLen = scalanative_GC_format_native_memory_summary(NULL, 0U);
+    assert(reqLen > 128U && reqLen + 1U < sizeof(report));
     size_t written =
         scalanative_GC_format_native_memory_summary(report, sizeof(report));
-    assert(written > 128U && written == reqLen);
+    assert(written > 128U && written + 1U < sizeof(report));
+    assert(written == strlen(report) && report[written] == '\0');
     assert(strstr(report, "[Helix Memory Footprint]") != NULL);
     assert(strstr(report, "Heap       :") != NULL);
     assert(strstr(report, "Heap Free  :") != NULL);
@@ -9864,11 +9934,15 @@ void test_native_memory_footprint_accounting_and_zero_leak_guard(void) {
     assert(strstr(report, "Zones/Libc :") != NULL);
     assert(strstr(report, "Process OS :") != NULL);
 
-    // Verify truncation safety on tiny buffer.
+    // Verify public-API truncation and 1-byte zero-overrun safety.
     char tiny[16];
     size_t tinyLen =
         scalanative_GC_format_native_memory_summary(tiny, sizeof(tiny));
     assert(tinyLen == sizeof(tiny) - 1U && tiny[sizeof(tiny) - 1U] == '\0');
+    char oneLive[2] = {'A', 'B'};
+    size_t oneLiveWritten =
+        scalanative_GC_format_native_memory_summary(oneLive, 1U);
+    assert(oneLiveWritten == 0U && oneLive[0] == '\0' && oneLive[1] == 'B');
 
     // 5. Verify Perfetto + AllocProfile diagnostics byte rise, Perfetto
     //    `HelixNativeMemory` counter emission, and exact return to baseline on

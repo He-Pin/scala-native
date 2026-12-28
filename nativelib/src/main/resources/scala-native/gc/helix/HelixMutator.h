@@ -89,17 +89,23 @@ typedef struct HelixOldLvbBuffer {
 #define HELIX_MUTATOR_SPECIAL_BUF_CAP 128U
 
 typedef struct HelixMutatorThread {
-    // Hot allocation cache line (bytes 0..63):
+    // Hot allocation cache line (offset 0, isolated from remotely-polled
+    // safepoint coordination fields below so STW TTSP polling never bounces
+    // MESI lines against mutator `tlab.cursor` stores):
     // Young generation TLAB at offset 0 (cursor/limit load in one ldp).
     // Young regions use TLAB-slice anchor bits in allocBitmap so fast-path
     // scalanative_GC_alloc_small performs zero bitmap RMW instructions.
-    HelixAllocBuffer tlab;
+    _Alignas(HELIX_CACHE_LINE_SIZE) HelixAllocBuffer tlab;
     // Per-thread flushed allocated bytes metric (TLAB deltas flushed on
     // refill/retire; exact queries add `tlab.cursor - tlab.spanStart`).
     atomic_uint_least64_t allocatedBytes;
     ThreadInfo *threadInfo;
 
-    _Atomic(GC_MutatorThreadState) state;
+    // Remotely-polled safepoint / STW coordination cache line:
+    // Isolated from `tlab` so STW TTSP loops reading `state`/`stackTop`/
+    // `isWaiting` never false-share with active mutator allocations on 32B,
+    // 64B, 128B, or 256B CPUs.
+    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(GC_MutatorThreadState) state;
     atomic_intptr_t stackTop;
     atomic_bool isWaiting;
     atomic_bool inHost;
@@ -213,13 +219,6 @@ typedef struct HelixMutatorThread {
     // Reusable spare chunk for lock-free MPSC `specialBuf` overflow submission
     // (eliminates per-flush malloc/free churn on steady-state winner drains).
     struct HelixSpecialChunk *specialSpareChunk;
-    // FUGC-inspired deterministic ragged-safepoint SATB soft-handshake state
-    // (cold tail): `satbHasPending` mirrors `satb.count > 0` (owned exclusively
-    // by this mutator outside STW); `satbAckEpoch` records the latest
-    // `heap->satbHandshakeEpoch` acknowledged after flushing `satb` into global
-    // lock-free MPSC `heap->satbQueue`.
-    _Atomic(uint32_t) satbAckEpoch;
-    _Atomic(uint8_t) satbHasPending;
     // Cold-tail TLAB-boundary geometric allocation sampler state (0 fast-path
     // instructions; touched only on ~32 KiB TLAB slow paths or when sampling
     // is explicitly enabled):
@@ -239,6 +238,13 @@ typedef struct HelixMutatorThread {
     // `scalanative_helix_swap_stack_roots`.
     HelixStackRootFrame *stackRootShadow[HELIX_STACK_ROOT_SHADOW_CAP];
     uint32_t stackRootShadowDepth;
+
+    // FUGC-inspired deterministic ragged-safepoint SATB soft-handshake state
+    // isolated onto its own tail cache line so Old GC coordinator polling of
+    // `satbHasPending`/`satbAckEpoch` never false-shares with mutator slow-path
+    // `specialBufCount`/`poolProbe`/sampler writes.
+    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) satbAckEpoch;
+    _Atomic(uint8_t) satbHasPending;
 } HelixMutatorThread;
 
 // HelixAllocInline.h of the statepoint plugin takes small objects and arrays
@@ -256,6 +262,22 @@ _Static_assert(offsetof(ArrayHeader, length) == 8 &&
                    sizeof(ArrayHeader) == 16,
                "Compiled code writes the header of an array");
 #endif
+
+_Static_assert(offsetof(HelixMutatorThread, tlab) == 0U,
+               "HelixMutatorThread.tlab must stay at offset 0");
+_Static_assert(
+    (offsetof(HelixMutatorThread, state) % HELIX_CACHE_LINE_SIZE) == 0U &&
+        (offsetof(HelixMutatorThread, state) / HELIX_CACHE_LINE_SIZE) >
+            ((offsetof(HelixMutatorThread, tlab) +
+              sizeof(((HelixMutatorThread *)0)->tlab) - 1U) /
+             HELIX_CACHE_LINE_SIZE),
+    "HelixMutatorThread.state must occupy a disjoint cache line from tlab");
+_Static_assert((offsetof(HelixMutatorThread, satbAckEpoch) %
+                HELIX_CACHE_LINE_SIZE) == 0U,
+               "HelixMutatorThread.satbAckEpoch must be cache-line isolated");
+_Static_assert(
+    (sizeof(HelixMutatorThread) % HELIX_CACHE_LINE_SIZE) == 0U,
+    "HelixMutatorThread must be padded to a hardware cache-line multiple");
 
 // Alias expected by shared/SafepointPollTrampoline.c
 typedef HelixMutatorThread MutatorThread;

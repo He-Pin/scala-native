@@ -499,6 +499,52 @@ class LinktimeConditionsSpec extends OptimizerSpec {
     }
   }
 
+  @Test def resolvesTargetAwareContendedPaddingWidth(): Unit = {
+    val width = "scala.scalanative.meta.linktimeinfo.contendedPaddingWidth"
+    val sources = Map(
+      "main.scala" ->
+        """|object Main {
+           |  def main(args: Array[String]): Unit = ()
+           |}""".stripMargin
+    )
+    val cases = Seq(
+      "x86_64-unknown-linux-gnu" -> 64,
+      "aarch64-unknown-linux-gnu" -> 64,
+      "armv7-unknown-linux-gnueabihf" -> 64,
+      "riscv64-unknown-linux-gnu" -> 64,
+      "loongarch64-unknown-linux-gnu" -> 64,
+      "x86_64-pc-windows-msvc" -> 64,
+      "aarch64-pc-windows-msvc" -> 64,
+      "x86_64-unknown-freebsd" -> 64,
+      "x86_64-apple-darwin23.0.0" -> 64,
+      "arm64-apple-darwin23.0.0" -> 128,
+      "arm64_32-apple-watchos8.0" -> 128,
+      "armv7k-apple-watchos8.0" -> 64,
+      "powerpc64-unknown-linux-gnu" -> 128,
+      "powerpc64le-unknown-linux-gnu" -> 128,
+      "s390x-unknown-linux-gnu" -> 256,
+      "armv7em-none-eabi" -> 32,
+      "thumbv7em-none-eabi" -> 32,
+      "armv8m.main-none-eabi" -> 32
+    )
+    for ((triple, expected) <- cases) {
+      mayLink(
+        entry,
+        sources,
+        setupConfig = _.withTargetTriple(triple).withLinkStubs(false)
+      ) {
+        case (_, res: ReachabilityAnalysis.Result) =>
+          assertEquals(
+            s"default contendedPaddingWidth for $triple",
+            nir.Val.Int(expected),
+            res.resolvedVals(width)
+          )
+        case _ =>
+          fail(s"Failed to link for target triple $triple")
+      }
+    }
+  }
+
   @Test def reportsInvalidPropertyUsedByCalculatedValue(): Unit = {
     val ex = assertThrows(
       classOf[LinkingException],
