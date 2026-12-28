@@ -74,6 +74,7 @@ private[scalanative] final class HelixLowering(
   private val ptrtointRefLocals = mutable.Set.empty[nir.Local]
   private val precomputedStackLocals = mutable.Set.empty[nir.Local]
   private val externEscapingStackLocals = mutable.Set.empty[nir.Local]
+  private var escapingObjectAddresses: collection.Set[nir.Local] = Set.empty
   private val rawPtrBaseObj = mutable.Map.empty[nir.Local, nir.Val]
   private val knownConstArrayLengths = mutable.LongMap.empty[Int]
 
@@ -113,6 +114,7 @@ private[scalanative] final class HelixLowering(
     ptrtointRefLocals.clear()
     precomputedStackLocals.clear()
     externEscapingStackLocals.clear()
+    escapingObjectAddresses = Set.empty
     rawPtrBaseObj.clear()
     knownConstArrayLengths.clear()
   }
@@ -181,6 +183,12 @@ private[scalanative] final class HelixLowering(
         }
       case _ => ()
     }
+    escapingObjectAddresses = HelixObjectAddresses.escaping(
+      defn.name,
+      cfg,
+      is32Bit = platform.is32Bit,
+      isMovable = !programAnalysis.isImmortalOrOffHeapType(_)
+    )
     val candidates = mutable.Set.empty[nir.Local]
     val nullChecked = mutable.Set.empty[nir.Local]
     val disqualified = mutable.Set.empty[nir.Local]
@@ -1883,6 +1891,57 @@ private[scalanative] final class HelixLowering(
       )
     }
   }
+
+  /** Whether `n` is the address of an object that leaves the method, see [[HelixObjectAddresses]] */
+  def isEscapingObjectAddress(n: nir.Local): Boolean =
+    escapingObjectAddresses.contains(n)
+
+  /** Takes the address of an object that must not move from now on */
+  def genEscapingObjectAddress(
+      buf: nir.InstructionBuilder,
+      n: nir.Local,
+      obj: nir.Val,
+      loweredObj: nir.Val
+  )(implicit
+      fresh: nir.Fresh,
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): Unit = {
+    val pinned = emitOffHeapRawPtrStorePin(
+      buf,
+      obj.ty,
+      slotPtr = nir.Val.Null,
+      storeVal = loweredObj,
+      knownOffHeapDest = true,
+      nir.Next.None
+    )
+    buf.let(n, nir.Op.Conv(nir.Conv.Bitcast, nir.Type.Ptr, pinned), nir.Next.None)
+  }
+
+  /** Whether `arg` is an object that the foreign function `callee` can keep */
+  def isKeptByForeignFunction(callee: nir.Global.Member, arg: nir.Val): Boolean =
+    platform.useHelixGCBarriers && isHelixReferenceType(arg.ty) &&
+      !programAnalysis.isImmortalOrOffHeapType(arg.ty) &&
+      externName(callee).exists(!HelixObjectAddresses.isNonRetaining(_))
+
+  /** Pins an object that is passed to a foreign function as a reference */
+  def genForeignArgument(
+      buf: nir.InstructionBuilder,
+      ty: nir.Type,
+      loweredObj: nir.Val
+  )(implicit
+      fresh: nir.Fresh,
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): nir.Val =
+    emitOffHeapRawPtrStorePin(
+      buf,
+      ty,
+      slotPtr = nir.Val.Null,
+      storeVal = loweredObj,
+      knownOffHeapDest = true,
+      nir.Next.None
+    )
 
   def genRawToRefConv(
       buf: nir.InstructionBuilder,
