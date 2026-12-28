@@ -2612,12 +2612,17 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                             atomic_store_explicit(&r->tams, base,
                                                   memory_order_release);
                         }
-                        atomic_store_explicit(&r->state, HELIX_REGION_OLD,
-                                              memory_order_release);
+                        // Publish summary bitmaps (`oldRegionBitmap` set,
+                        // `youngRegionBitmap` cleared) strictly BEFORE
+                        // `r->state = HELIX_REGION_OLD` so concurrent Old Mark
+                        // fast-path readers always observe `oldRegionBitmap` as
+                        // a superset of `r->state == HELIX_REGION_OLD`.
                         helixUpdateRegionBitmaps(
                             heap, i, HELIX_REGION_OLD,
                             atomic_load_explicit(&r->regionFlags,
                                                  memory_order_acquire));
+                        atomic_store_explicit(&r->state, HELIX_REGION_OLD,
+                                              memory_order_release);
                         HelixHeap_AccountRegionStateChange(heap, st,
                                                            HELIX_REGION_OLD);
                     } else {

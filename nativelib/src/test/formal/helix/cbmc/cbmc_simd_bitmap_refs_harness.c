@@ -745,6 +745,67 @@ int main(void) {
             assert(fOutPtrs[bmLane] == fExpPtrs[bmLane]);
             assert(fOutSlots[bmLane] == fExpSlots[bmLane]);
         }
+
+        // 11b. `visitObjectPreciseSlotsRange` 64-bit 8-lane `InHeapMask8` ->
+        // `Ctz32` visited-lane equivalence and overflow-free `[rangeStart,
+        // rangeEnd)` 4-lane `(slotMask & 0x0F) == 0x0F` inline-RTTI parity
+        // (including `rangeEnd == UINTPTR_MAX`).
+        uint32_t m8Range =
+            HelixSimd_InHeapMask8(filterVals8, fHeapBase, fHeapSize);
+        uint32_t visited8 = 0U;
+        uint32_t tmpM8 = m8Range;
+        for (uint32_t step = 0U; step < 8U && tmpM8 != 0U; step++) {
+            unsigned lane = HelixSwar_Ctz32(tmpM8);
+            tmpM8 = HelixSwar_ClearLowestBit32(tmpM8);
+            visited8 |= (1U << lane);
+        }
+        bool expLaneHit = ((filterVals8[bmLane] - fHeapBase) < fHeapSize);
+        assert((((visited8 >> bmLane) & 1U) != 0U) == expLaneHit);
+
+        uint32_t inlineSlotMask = nondet_uint32() & 0x1FU;
+        uintptr_t objFieldsBase = (uintptr_t)nondet_uint64();
+        uintptr_t rStart = (uintptr_t)nondet_uint64();
+        uintptr_t rEnd = (uintptr_t)nondet_uint64();
+#ifdef __CPROVER__
+        __CPROVER_assume(objFieldsBase <= UINTPTR_MAX - 8U * sizeof(uintptr_t));
+#else
+        objFieldsBase = fHeapBase + 64U;
+        rStart = 0U;
+        rEnd = UINTPTR_MAX;
+#endif
+        uint32_t hit5Mask = 0U;
+        for (uint32_t k = 0U; k < 5U; k++) {
+            if ((filterVals8[k] - fHeapBase) < fHeapSize) {
+                hit5Mask |= (1U << k);
+            }
+        }
+        uint32_t scalarInlineVisited = 0U;
+        for (uint32_t k = 0U; k < 5U; k++) {
+            if (((inlineSlotMask >> k) & 1U) != 0U) {
+                uintptr_t slotAddr =
+                    objFieldsBase + (size_t)k * sizeof(uintptr_t);
+                if (slotAddr >= rStart && slotAddr < rEnd &&
+                    ((hit5Mask >> k) & 1U) != 0U) {
+                    scalarInlineVisited |= (1U << k);
+                }
+            }
+        }
+        uint32_t fastInlineVisited = 0U;
+        if ((inlineSlotMask & 0x0FU) == 0x0FU && objFieldsBase >= rStart &&
+            objFieldsBase < rEnd &&
+            (rEnd - objFieldsBase) > 3U * sizeof(uintptr_t)) {
+            uint32_t low4 =
+                HelixSimd_InHeapMask4(filterVals8, fHeapBase, fHeapSize);
+            fastInlineVisited |= (low4 & 0x0FU);
+            if ((inlineSlotMask & 0x10U) != 0U &&
+                (rEnd - objFieldsBase) > 4U * sizeof(uintptr_t) &&
+                (filterVals8[4] - fHeapBase) < fHeapSize) {
+                fastInlineVisited |= 0x10U;
+            }
+        } else {
+            fastInlineVisited = scalarInlineVisited;
+        }
+        assert(fastInlineVisited == scalarInlineVisited);
     }
 
 #ifdef HELIX_CBMC_BROKEN_MODEL

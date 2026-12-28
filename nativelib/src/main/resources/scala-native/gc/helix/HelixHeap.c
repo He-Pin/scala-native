@@ -2393,6 +2393,9 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->youngRegionBitmap = (_Atomic(uint64_t) *)HelixFootprint_Calloc(
         HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->freeBitmapWords,
         sizeof(_Atomic(uint64_t)));
+    heap->oldRegionBitmap = (_Atomic(uint64_t) *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->freeBitmapWords,
+        sizeof(_Atomic(uint64_t)));
     heap->rawPtrRegionBitmap = (_Atomic(uint64_t) *)HelixFootprint_Calloc(
         HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->freeBitmapWords,
         sizeof(_Atomic(uint64_t)));
@@ -2401,8 +2404,8 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
         sizeof(uint64_t));
     if (heap->freeHotBitmap == NULL || heap->freeMuzzyBitmap == NULL ||
         heap->freeColdBitmap == NULL || heap->scannableRegionBitmap == NULL ||
-        heap->youngRegionBitmap == NULL || heap->rawPtrRegionBitmap == NULL ||
-        heap->stwYoungRootBitmap == NULL) {
+        heap->youngRegionBitmap == NULL || heap->oldRegionBitmap == NULL ||
+        heap->rawPtrRegionBitmap == NULL || heap->stwYoungRootBitmap == NULL) {
         GC_LOG_ERROR("Helix GC: failed to allocate region bitmaps");
         _Exit(1);
     }
@@ -2880,6 +2883,8 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
                         heap->scannableRegionBitmap, atomicBmBytes);
     HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
                         heap->youngRegionBitmap, atomicBmBytes);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->oldRegionBitmap,
+                        atomicBmBytes);
     HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
                         heap->rawPtrRegionBitmap, atomicBmBytes);
     HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
@@ -2889,6 +2894,7 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     heap->freeColdBitmap = NULL;
     heap->scannableRegionBitmap = NULL;
     heap->youngRegionBitmap = NULL;
+    heap->oldRegionBitmap = NULL;
     heap->rawPtrRegionBitmap = NULL;
     heap->stwYoungRootBitmap = NULL;
     atomic_store_explicit(&heap->freeMuzzyRegionCount, 0U,
@@ -3714,6 +3720,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         if (heap->scannableRegionBitmap != NULL)
             liveRt += (uint64_t)atomicBmB;
         if (heap->youngRegionBitmap != NULL)
+            liveRt += (uint64_t)atomicBmB;
+        if (heap->oldRegionBitmap != NULL)
             liveRt += (uint64_t)atomicBmB;
         if (heap->rawPtrRegionBitmap != NULL)
             liveRt += (uint64_t)atomicBmB;
