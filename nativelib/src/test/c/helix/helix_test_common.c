@@ -542,10 +542,11 @@ void verifyStartupLazyInvariantsImmediatelyAfterInit(void) {
                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         bool kernelSupportsAnonVmaName = false;
         if (probe != MAP_FAILED) {
+            const char *probeName = "helix-probe";
             kernelSupportsAnonVmaName =
                 (prctl(PR_SET_VMA, (unsigned long)PR_SET_VMA_ANON_NAME,
                        (unsigned long)(uintptr_t)probe, (unsigned long)pg,
-                       (unsigned long)(uintptr_t) "helix-probe") == 0);
+                       (unsigned long)(uintptr_t)probeName) == 0);
             (void)munmap(probe, pg);
         }
         if (kernelSupportsAnonVmaName) {

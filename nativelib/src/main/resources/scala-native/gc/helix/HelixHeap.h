@@ -615,6 +615,18 @@ typedef struct HelixHeap {
     // every HELIX_REGION_OLD region (valid from Final-Mark / Full STW until
     // the next Old/Full GC clears `liveBitmap` while Young GCs are blocked).
     atomic_bool oldLiveBitmapValid;
+    // Per-Young-GC snapshot of `oldLiveBitmapValid && HasOldMetadata` captured
+    // inside Init-Young STW and release-published before parallel worker
+    // dispatch. Safety rests on the `seq_cst` Dekker pair in the same
+    // `helix_collectYoungImpl` coordinator thread (`CAS(youngGcActive,
+    // false->true, seq_cst)` in program order before `load(oldLiveBitmapValid,
+    // seq_cst)`) vs Old preclear's `exchange(oldLiveBitmapValid, false,
+    // seq_cst)` + `load(youngGcActive, seq_cst)` + `helix_waitYoungGcIdle`.
+    // Drives BOTH pre-TAMS dead-corpse filtering (`filterLiveOld`) and
+    // verified-start card evacuation (`cardVerified`) from a single immutable
+    // boolean with zero TOCTOU race and zero per-card `oldLiveBitmapValid`
+    // loads.
+    atomic_bool youngOldLiveValid;
 
     // -------------------------------------------------------------------------
     // Cache-line isolated parallel work queues (PR #5792: prevent cross-queue

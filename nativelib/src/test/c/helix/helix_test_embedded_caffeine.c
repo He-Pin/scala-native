@@ -8096,22 +8096,12 @@ static NOINLINE void test90SetupCheckmarkFilterRoots(
     (void)scrub[0];
 }
 
-NOINLINE void test_cas_witness_card_corpse_prune_and_special_raw_ptr_pin(void) {
-    printf("[Test 90] Failed CAS Witness Card Mark, Pre-TAMS Corpse Bitmap "
-           "Pruning & Parked/Cross-Domain RAW_PTR Pinning...\n");
-    quiesceBgGcBegin();
-    bool savedVerify =
-        atomic_load_explicit(&helixHeap.verifyEnabled, memory_order_acquire);
-    bool savedYoungBlocked =
-        atomic_load_explicit(&helixHeap.youngGcBlocked, memory_order_acquire);
-    atomic_store_explicit(&helixHeap.verifyEnabled, true, memory_order_release);
-
-    static _Atomic(uintptr_t) t90Roots[4];
-    for (int i = 0; i < 4; i++) {
-        atomic_store(&t90Roots[i], 0U);
-    }
-    scalanative_GC_add_roots(&t90Roots[0], &t90Roots[4]);
-
+// Run Subtests 1–4 in an isolated frame so stack-local structs (`pinCap`,
+// `cInfo`, `vtCap`, `fwdInfo`) and compiler-spilled raw pointers from recycled
+// regions cannot collide conservatively with Subtest 5's `transientScratch`
+// object (especially on 32-bit `i386` with tight register allocation).
+static NOINLINE void
+test90RunPreCheckmarkSubtests(_Atomic(uintptr_t) *t90Roots) {
     // 1. Failed `atomic_cas_intptr` & `atomic_cas_ref` in-heap `expectedPtr`
     //    card-table & delta-card dirtying + Young GC survival under Verify.
     test90RunFailedCasSubtests(t90Roots);
@@ -8325,6 +8315,93 @@ NOINLINE void test_cas_witness_card_corpse_prune_and_special_raw_ptr_pin(void) {
     for (int i = 0; i < 4; i++) {
         atomic_store(&t90Roots[i], 0U);
     }
+}
+
+// Level-2 mutator-GC stack boundary matching `helixEnterMutatorGcBody` so
+// direct STW root-filter checks in `[Test 90]` never scan `AcquireBlocking` /
+// `CheckmarkRecordInitRootsSTW` / `ScanOldMarkRootsSTW`'s own dead stack
+// frames when `HelixVerify_CheckmarkFilterPostInitRootsSTW` runs (which on
+// 32-bit `i386` can otherwise retain `transObj` below the caller frame).
+static NOINLINE NO_SANITIZE_ADDRESS void test90RunCheckmarkFilterStwBody(
+    MutatorThread *self, _Atomic(uintptr_t) *t90Roots, uintptr_t stableMasked,
+    uintptr_t srOnlyMasked, uintptr_t transMasked) {
+    volatile word_t stackTopMark = 0;
+    stackTopMark = (word_t)&stackTopMark;
+    atomic_store_explicit(&self->gcEntryStackTop, (intptr_t)stackTopMark,
+                          memory_order_release);
+
+    HelixSynchronizer_AcquireBlocking(true);
+    uint32_t commNow = HelixHeap_CommittedRegions(&helixHeap);
+    HelixBitmap_ClearAlignedRange(&helixHeap.liveBitmap, 0U,
+                                  HelixHeap_CommittedGranules(&helixHeap));
+    for (uint32_t r = 0U; r < commNow; r++) {
+        uintptr_t rTop = atomic_load_explicit(&helixHeap.regions[r].top,
+                                              memory_order_acquire);
+        atomic_store_explicit(&helixHeap.regions[r].tams, rTop,
+                              memory_order_release);
+    }
+    HelixVerify_CheckmarkRecordInitRootsSTW(&helixHeap);
+    // Simulate an `Unmanaged` thread overwriting its transient C scratch
+    // word below the frozen Scala frame before `ScanOldMarkRootsSTW`.
+    atomic_store(&t90Roots[1], 0U);
+    HelixRoots_ScanOldMarkRootsSTW(
+        &helixHeap, false, true, HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG, false);
+    HelixStableRef_MarkRootsSTW(&helixHeap);
+    HelixVerify_CheckmarkFilterPostInitRootsSTW(&helixHeap);
+
+    bool sawStable = false;
+    bool sawSrOnly = false;
+    bool sawTransient = false;
+    for (size_t k = 0U; k < helixHeap.checkmarkInitRootCount; k++) {
+        if (helixHeap.checkmarkInitRoots[k] == (stableMasked ^ UINTPTR_MAX)) {
+            sawStable = true;
+        }
+        if (helixHeap.checkmarkInitRoots[k] == (srOnlyMasked ^ UINTPTR_MAX)) {
+            sawSrOnly = true;
+        }
+        if (helixHeap.checkmarkInitRoots[k] == (transMasked ^ UINTPTR_MAX)) {
+            sawTransient = true;
+        }
+    }
+    assert(sawStable);
+    assert(sawSrOnly);
+    assert(!sawTransient);
+    (void)sawStable;
+    (void)sawSrOnly;
+    (void)sawTransient;
+
+    helixHeap.checkmarkInitRootCount = 0U;
+    HelixWorkQueue_Clear(&helixHeap.oldMarkQueue);
+    HelixWorkQueue_Clear(&helixHeap.oldMarkYoungQueue);
+    HelixWorkQueue_Clear(&helixHeap.oldMarkRawYoungRoots);
+    HelixSpanRingPool_ResetDomains(helixHeap.oldSpanRing);
+    size_t commSpans = HelixHeap_CommittedSpans(&helixHeap);
+    for (size_t s = 0U; s < commSpans; s++) {
+        atomic_store_explicit(&helixHeap.spanQueueState[s], 0U,
+                              memory_order_relaxed);
+    }
+    atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_release);
+    HelixSynchronizer_Release(true);
+}
+
+NOINLINE void test_cas_witness_card_corpse_prune_and_special_raw_ptr_pin(void) {
+    printf("[Test 90] Failed CAS Witness Card Mark, Pre-TAMS Corpse Bitmap "
+           "Pruning & Parked/Cross-Domain RAW_PTR Pinning...\n");
+    quiesceBgGcBegin();
+    bool savedVerify =
+        atomic_load_explicit(&helixHeap.verifyEnabled, memory_order_acquire);
+    bool savedYoungBlocked =
+        atomic_load_explicit(&helixHeap.youngGcBlocked, memory_order_acquire);
+    atomic_store_explicit(&helixHeap.verifyEnabled, true, memory_order_release);
+
+    static _Atomic(uintptr_t) t90Roots[4];
+    for (int i = 0; i < 4; i++) {
+        atomic_store(&t90Roots[i], 0U);
+    }
+    scalanative_GC_add_roots(&t90Roots[0], &t90Roots[4]);
+
+    test90RunPreCheckmarkSubtests(t90Roots);
+    scrubStackFrame();
 
     // 5. `HelixVerify_CheckmarkFilterPostInitRootsSTW` (`R_pre ∩ R_post`)
     //    prunes transient `Unmanaged` C-frame words mutated during
@@ -8343,61 +8420,13 @@ NOINLINE void test_cas_witness_card_corpse_prune_and_special_raw_ptr_pin(void) {
         bool prevCm = atomic_load_explicit(&helixHeap.checkmarkEnabled,
                                            memory_order_acquire);
         HelixVerify_SetCheckmark(&helixHeap, true);
-        HelixSynchronizer_AcquireBlocking(true);
-        uint32_t commNow = HelixHeap_CommittedRegions(&helixHeap);
-        HelixBitmap_ClearAlignedRange(&helixHeap.liveBitmap, 0U,
-                                      HelixHeap_CommittedGranules(&helixHeap));
-        for (uint32_t r = 0U; r < commNow; r++) {
-            uintptr_t rTop = atomic_load_explicit(&helixHeap.regions[r].top,
-                                                  memory_order_acquire);
-            atomic_store_explicit(&helixHeap.regions[r].tams, rTop,
-                                  memory_order_release);
-        }
-        HelixVerify_CheckmarkRecordInitRootsSTW(&helixHeap);
-        // Simulate an `Unmanaged` thread overwriting its transient C scratch
-        // word below the frozen Scala frame before `ScanOldMarkRootsSTW`.
-        atomic_store(&t90Roots[1], 0U);
-        HelixRoots_ScanOldMarkRootsSTW(&helixHeap, false, true,
-                                       HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG,
-                                       false);
-        HelixStableRef_MarkRootsSTW(&helixHeap);
-        HelixVerify_CheckmarkFilterPostInitRootsSTW(&helixHeap);
-
-        bool sawStable = false;
-        bool sawSrOnly = false;
-        bool sawTransient = false;
-        for (size_t k = 0U; k < helixHeap.checkmarkInitRootCount; k++) {
-            if (helixHeap.checkmarkInitRoots[k] ==
-                (stableMasked ^ UINTPTR_MAX)) {
-                sawStable = true;
-            }
-            if (helixHeap.checkmarkInitRoots[k] ==
-                (srOnlyMasked ^ UINTPTR_MAX)) {
-                sawSrOnly = true;
-            }
-            if (helixHeap.checkmarkInitRoots[k] ==
-                (transMasked ^ UINTPTR_MAX)) {
-                sawTransient = true;
-            }
-        }
-        assert(sawStable);
-        assert(sawSrOnly);
-        assert(!sawTransient);
-        (void)sawStable;
-        (void)sawSrOnly;
-        (void)sawTransient;
-
-        helixHeap.checkmarkInitRootCount = 0U;
-        HelixWorkQueue_Clear(&helixHeap.oldMarkQueue);
-        HelixWorkQueue_Clear(&helixHeap.oldMarkYoungQueue);
-        HelixWorkQueue_Clear(&helixHeap.oldMarkRawYoungRoots);
-        HelixSpanRingPool_ResetDomains(helixHeap.oldSpanRing);
-        size_t commSpans = HelixHeap_CommittedSpans(&helixHeap);
-        for (size_t s = 0U; s < commSpans; s++) {
-            atomic_store_explicit(&helixHeap.spanQueueState[s], 0U,
-                                  memory_order_relaxed);
-        }
-        HelixSynchronizer_Release(true);
+        MutatorThread *self = currentMutatorThread;
+        assert(self != NULL);
+        SpillCalleeSavedRegisters();
+        RegistersCapture(self->gcEntryRegisters);
+        test90RunCheckmarkFilterStwBody(self, t90Roots, stableMasked,
+                                        srOnlyMasked, transMasked);
+        memset(&self->gcEntryRegisters, 0, sizeof(self->gcEntryRegisters));
         HelixVerify_SetCheckmark(&helixHeap, prevCm);
         scalanative_GC_stable_ref_dispose(srOnlyHandle);
         atomic_store(&t90Roots[0], 0U);

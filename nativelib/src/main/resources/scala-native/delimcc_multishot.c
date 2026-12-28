@@ -329,9 +329,22 @@ scalanative_continuation_exception_handler() {
 
 extern void *scalanative_continuation_exception_to_failure(Exception exception);
 
+bool scalanative_continuation_has_boundary_escape(void) {
+    Handler *head = handlers_load();
+    return head != NULL && (head->stack_btm != NULL || head->result != NULL);
+}
+
+bool scalanative_continuation_has_escape_target(void) {
+    if (continuation_exception_handler.env != NULL &&
+        continuation_exception_handler.exception_slot != NULL) {
+        return true;
+    }
+    return scalanative_continuation_has_boundary_escape();
+}
+
 int scalanative_continuation_exception_escape(Exception exception) {
     Handler *head = handlers_load();
-    if (head == NULL)
+    if (head == NULL || (head->stack_btm == NULL && head->result == NULL))
         return 0;
 
     void *failure = scalanative_continuation_exception_to_failure(exception);

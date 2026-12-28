@@ -2172,4 +2172,551 @@ theorem skip_cset_zero_tenured_old_card_safety :
     have hStep := YfsStep.nextYoungGCAfterRecover sBroken rfl
     exact ⟨sBroken, _, rfl, hStep, rfl, rfl⟩
 
+/-!
+## 8. Unbounded Live-Filtered Verified-Start Card Scan & Dekker Snapshot Proof
+
+Models the exact synchronization and safety invariant enabling `verifiedObjectStart = true`
+during `helix_workerYoungEvac` Step 1 (`scanCardPreciseSlotsEx` /
+`helix_scanYoungRangePreciseSlotsEx`) and Step 2 (`HELIX_YOUNG_ITEM_VERIFIED_TAG`)
+whenever `youngOldLiveValid` (snapshotted inside `Init-Young STW` while `youngGcActive = true`)
+is `true`:
+
+1. **Dekker Exclusion (`HelixYoungGC.c` ↔ `HelixOldEvac.c`)**:
+   - `CollectYoung` executes `CAS(youngGcActive, false -> true, seq_cst)` BEFORE
+     snapshotting `youngOldLiveValid := load(oldLiveBitmapValid, seq_cst)`.
+   - `CollectOld` executes `wasValid := exchange(oldLiveBitmapValid, false, seq_cst)`
+     and if `wasValid && load(youngGcActive, seq_cst)`, blocks in `helix_waitYoungGcIdle`
+     until `youngGcActive == false` BEFORE zeroing `liveBitmap`.
+   - Therefore, whenever `youngOldLiveValid == true`, `liveBitmap` remains immutable and
+     authoritative for the entire duration of the in-flight Young GC (even if a concurrent
+     Old GC invalidates `oldLiveBitmapValid` mid-cycle and waits to preclear).
+
+2. **Zero-TOCTOU Coupling (`filterLiveOld ↔ cardVerified`)**:
+   - Passing the single snapshotted `youngOldLiveValid` boolean into BOTH the pre-TAMS
+     `liveBitmap` filter (`filterLiveOld`) AND `sctx.verifiedObjectStart` (`cardVerified`)
+     guarantees that dead pre-TAMS corpses (which may hold stale interior pointers into
+     recycled `HELIX_BM_ANCHORS_ONLY` Young CSet regions) are NEVER visited with
+     `verifiedObjectStart = true`.
+   - Meanwhile, all live pre-TAMS (`liveBitmap == 1`) and post-TAMS (`addr >= tams`) Old
+     and pinned-Young parents pass `verifiedObjectStart = true`, eliminating
+     `VerifyAndMaterializeObjectStartInSlice` linear dead-TLAB walks in BOTH Step 1 and
+     transitive Step 2 (`HELIX_YOUNG_ITEM_VERIFIED_TAG`) during steady-state Young GCs.
+   - When `youngOldLiveValid == false` (co-running Old Phase 1 Mark, post-`fork()` recovery),
+     `cardVerified` falls back to `!oldReclaimedEver`, keeping unverified corpses strictly
+     quarantined.
+-/
+
+structure VcsState where
+  oldReclaimedEver     : Bool
+  oldLiveBitmapValid   : Bool
+  liveBitmapZeroed     : Bool
+  youngGcActive        : Bool
+  youngSnapshotTaken   : Bool
+  youngOldLiveSnap     : Bool
+  oldWaitingYoung      : Bool
+  -- Whether dead pre-TAMS Old/Pinned-Young corpses hold stale interior pointers
+  -- into recycled `HELIX_BM_ANCHORS_ONLY` Young CSet regions.
+  deadCorpseHasStale   : Bool
+  -- Whether this Young GC cycle has scanned Step 1 & Step 2, whether Step 1
+  -- visited a dead pre-TAMS corpse holding a stale interior pointer, and
+  -- whether Step 2 items carry `HELIX_YOUNG_ITEM_VERIFIED_TAG`.
+  step1Scanned         : Bool
+  step1VisitedCorpse   : Bool
+  step2Drained         : Bool
+  step2VerifiedTag     : Bool
+  -- Telemetry: number of `VerifyAndMaterializeObjectStartInSlice` walks performed
+  -- on valid live targets in the current/last Young GC.
+  sliceWalkCalls       : Nat
+  -- Safety oracles (must stay `false` on every reachable state).
+  interiorCorrupted    : Bool
+  liveBitmapUseAfter0  : Bool
+  liveEdgeMissed       : Bool
+  deriving DecidableEq, Repr
+
+def vcsInit : VcsState :=
+  { oldReclaimedEver    := false
+    oldLiveBitmapValid  := false
+    liveBitmapZeroed    := true
+    youngGcActive       := false
+    youngSnapshotTaken  := false
+    youngOldLiveSnap    := false
+    oldWaitingYoung     := false
+    deadCorpseHasStale  := false
+    step1Scanned        := false
+    step1VisitedCorpse  := false
+    step2Drained        := false
+    step2VerifiedTag    := false
+    sliceWalkCalls      := 0
+    interiorCorrupted   := false
+    liveBitmapUseAfter0 := false
+    liveEdgeMissed      := false }
+
+/-- Exact runtime rule for whether `scanCardPreciseSlotsEx` /
+    `helix_scanYoungRangePreciseSlotsEx` may set `cardVerified = true`. -/
+def vcsCardVerified (oldReclaimedEver filterLiveOld : Bool) : Bool :=
+  (!oldReclaimedEver) || filterLiveOld
+
+/-- Exact runtime rule for Step 2 (`HELIX_YOUNG_ITEM_VERIFIED_TAG`). -/
+def vcsStep2Verified (oldReclaimedEver itemTag : Bool) : Bool :=
+  (!oldReclaimedEver) || itemTag
+
+def vcsStep1Next (s : VcsState) : VcsState :=
+  let filter := s.youngOldLiveSnap
+  let cv := vcsCardVerified s.oldReclaimedEver filter
+  let readZeroed := filter && s.liveBitmapZeroed
+  let corpseVisited := (!filter) && s.deadCorpseHasStale
+  let badInterior := corpseVisited && cv
+  let walks := s.sliceWalkCalls + (if cv then 0 else 1)
+  { s with
+    step1Scanned        := true
+    step1VisitedCorpse  := corpseVisited
+    step2VerifiedTag    := cv
+    sliceWalkCalls      := walks
+    interiorCorrupted   := s.interiorCorrupted || badInterior
+    liveBitmapUseAfter0 := s.liveBitmapUseAfter0 || readZeroed
+    -- Scanning pre-TAMS live Old objects with `filter = true` against a zeroed
+    -- `liveBitmap` treats live Old parents as dead and drops live Old->Young edges.
+    liveEdgeMissed      := s.liveEdgeMissed || readZeroed }
+
+def vcsStep2Next (s : VcsState) : VcsState :=
+  let iv := vcsStep2Verified s.oldReclaimedEver s.step2VerifiedTag
+  let badStep2 := s.step1VisitedCorpse && iv
+  let walks := s.sliceWalkCalls + (if iv then 0 else 1)
+  { s with
+    step2Drained      := true
+    sliceWalkCalls    := walks
+    interiorCorrupted := s.interiorCorrupted || badStep2 }
+
+inductive VcsStep : VcsState → VcsState → Prop where
+  /-- Old GC Final-Mark (or Full STW) publishes valid `liveBitmap`, flips
+      `oldReclaimedEver = true`, `oldLiveBitmapValid = true`, and dead pre-TAMS
+      corpses may now hold stale interior pointers into future recycled CSet
+      regions. Runtime guard (`HelixOldEvac.c` `helix_collectOldImpl`):
+      `youngGcBlocked = true` and `helix_waitYoungGcIdle` strictly precede
+      Final-Mark STW under `gcCycleLock`, guaranteeing `youngGcActive = false`
+      and `oldWaitingYoung = false` at publication. -/
+  | finalMarkPublish (s : VcsState)
+      (hIdle : s.youngGcActive = false)
+      (hNotWait : s.oldWaitingYoung = false) :
+      VcsStep s
+        { s with
+          oldReclaimedEver   := true
+          oldLiveBitmapValid := true
+          liveBitmapZeroed   := false
+          youngSnapshotTaken := false
+          youngOldLiveSnap   := false
+          deadCorpseHasStale := true
+          step1Scanned       := false
+          step1VisitedCorpse := false
+          step2Drained       := false }
+
+  /-- `helix_collectYoungImpl` executes `CAS(youngGcActive, false -> true, seq_cst)`
+      outside STW. Deliberately has NO `oldWaitingYoung = false` guard: during
+      Old preclear drain before `youngGcBlocked` is armed, another Young GC may
+      claim `youngGcActive` and later snapshot `oldLiveBitmapValid = false`. -/
+  | youngClaimActive (s : VcsState)
+      (hIdle : s.youngGcActive = false) :
+      VcsStep s
+        { s with
+          youngGcActive      := true
+          youngSnapshotTaken := false
+          youngOldLiveSnap   := false
+          step1Scanned       := false
+          step1VisitedCorpse := false
+          step2Drained       := false
+          step2VerifiedTag   := false
+          sliceWalkCalls     := 0 }
+
+  /-- `helix_collectYoungImpl` captures `youngOldLiveSnap := load(oldLiveBitmapValid, seq_cst)`
+      inside Init-Young STW. Separated from `youngClaimActive` so
+      `oldInvalidateWhileYoungActive` can interleave between CAS and Init-Young STW. -/
+  | youngInitStwSnapshot (s : VcsState)
+      (hYoung : s.youngGcActive = true)
+      (hNoSnap : s.youngSnapshotTaken = false) :
+      VcsStep s
+        { s with
+          youngSnapshotTaken := true
+          youngOldLiveSnap   := s.oldLiveBitmapValid }
+
+  /-- `helix_collectYoungImpl` early abort before Step 1/2: clears
+      `youngGcActive` and `youngOldLiveSnap`. -/
+  | youngAbortEarly (s : VcsState)
+      (hYoung : s.youngGcActive = true)
+      (hNotS1 : s.step1Scanned = false) :
+      VcsStep s
+        { s with
+          youngGcActive      := false
+          youngSnapshotTaken := false
+          youngOldLiveSnap   := false
+          step1VisitedCorpse := false }
+
+  /-- Mid-evacuation abort/rescue after Step 1 (`evacAbortState != NORMAL`,
+      worker join + emergency-pin rescue in Finish-Young STW before Step 2
+      drains): flips `oldReclaimedEver := true`, `deadCorpseHasStale := true`,
+      and clears `youngGcActive` / `youngOldLiveSnap`. -/
+  | youngAbortAfterStep1 (s : VcsState)
+      (hYoung : s.youngGcActive = true)
+      (hS1 : s.step1Scanned = true)
+      (hNotS2 : s.step2Drained = false) :
+      VcsStep s
+        { s with
+          oldReclaimedEver   := true
+          deadCorpseHasStale := true
+          youngGcActive      := false
+          youngSnapshotTaken := false
+          youngOldLiveSnap   := false
+          step1VisitedCorpse := false }
+
+  /-- Concurrent `helix_collectOldImpl` (serialized by `gcCycleLock`, hence
+      `oldWaitingYoung = false`) executes
+      `wasValid := exchange(oldLiveBitmapValid, false, seq_cst)`.
+      Case A: `wasValid && youngGcActive` → MUST wait in `helix_waitYoungGcIdle`
+      (leaves `liveBitmapZeroed = false` until `youngGcActive = false`). -/
+  | oldInvalidateWhileYoungActive (s : VcsState)
+      (hNotWait : s.oldWaitingYoung = false)
+      (hYoung : s.youngGcActive = true)
+      (hValid : s.oldLiveBitmapValid = true) :
+      VcsStep s
+        { s with
+          oldLiveBitmapValid := false
+          oldWaitingYoung    := true }
+
+  /-- Concurrent `helix_collectOldImpl` (serialized by `gcCycleLock`, hence
+      `oldWaitingYoung = false`) invalidates `oldLiveBitmapValid` when
+      `!(wasValid && youngGcActive)` (`hNoConflict`) and immediately zeros
+      `liveBitmap` for Old Phase 1 Mark. Notice there is NO guard on
+      `youngOldLiveSnap` — non-interference with any in-flight Young GC is
+      proved purely from `gcCycleLock` (`hNotWait`) + Dekker check (`hNoConflict`). -/
+  | oldInvalidateAndZeroIdle (s : VcsState)
+      (hNotWait : s.oldWaitingYoung = false)
+      (hNoConflict : s.youngGcActive = false ∨ s.oldLiveBitmapValid = false) :
+      VcsStep s
+        { s with
+          oldLiveBitmapValid := false
+          liveBitmapZeroed   := true
+          oldWaitingYoung    := false }
+
+  /-- `helix_workerYoungEvac` Step 1 card scan using the SINGLE snapshotted boolean
+      `filter := s.youngOldLiveSnap` for BOTH `filterLiveOld` and `cardVerified`. -/
+  | youngStep1Scan (s : VcsState)
+      (hYoung : s.youngGcActive = true)
+      (hSnap : s.youngSnapshotTaken = true)
+      (hNotYet : s.step1Scanned = false) :
+      VcsStep s (vcsStep1Next s)
+
+  /-- `helix_workerYoungEvac` Step 2 draining evacuated To-Space items with
+      `HELIX_YOUNG_ITEM_VERIFIED_TAG` propagation and corpse-reachability check. -/
+  | youngStep2Drain (s : VcsState)
+      (hYoung : s.youngGcActive = true)
+      (hS1 : s.step1Scanned = true)
+      (hNotYet : s.step2Drained = false) :
+      VcsStep s (vcsStep2Next s)
+
+  /-- `Finish-Young` completes normally: clears `youngGcActive := false` and
+      `youngOldLiveSnap := false`. If `oldWaitingYoung = true`, Old GC #2 can
+      now proceed to zero `liveBitmap`. -/
+  | youngFinish (s : VcsState)
+      (hYoung : s.youngGcActive = true)
+      (hS2 : s.step2Drained = true) :
+      VcsStep s
+        { s with
+          youngGcActive      := false
+          youngSnapshotTaken := false
+          youngOldLiveSnap   := false
+          step1VisitedCorpse := false }
+
+  /-- `Finish-Young` with emergency-pin rescue (`helix_rescuePinnedCSetRegionsSTW`):
+      flips `oldReclaimedEver := true` (and `deadCorpseHasStale := true` for
+      rescued pinned regions) even before Old GC #1 completes
+      (`oldLiveBitmapValid = false`). -/
+  | youngFinishEmergencyPin (s : VcsState)
+      (hYoung : s.youngGcActive = true)
+      (hS2 : s.step2Drained = true) :
+      VcsStep s
+        { s with
+          oldReclaimedEver   := true
+          deadCorpseHasStale := true
+          youngGcActive      := false
+          youngSnapshotTaken := false
+          youngOldLiveSnap   := false
+          step1VisitedCorpse := false }
+
+  /-- Waiting Old GC #2 wakes from `helix_waitYoungGcIdle` once `youngGcActive = false`
+      and safely zeros `liveBitmap`. -/
+  | oldDrainCompleteAndZero (s : VcsState)
+      (hWait : s.oldWaitingYoung = true)
+      (hIdle : s.youngGcActive = false) :
+      VcsStep s
+        { s with
+          liveBitmapZeroed   := true
+          oldWaitingYoung    := false }
+
+  /-- Post-`fork()` child recovery (`HelixHeap_AfterForkChild`): single-threaded
+      reset clears `oldLiveBitmapValid = false` and `youngGcActive = false`. -/
+  | forkRecoverChild (s : VcsState) :
+      VcsStep s
+        { s with
+          oldLiveBitmapValid := false
+          liveBitmapZeroed   := true
+          youngGcActive      := false
+          youngSnapshotTaken := false
+          youngOldLiveSnap   := false
+          oldWaitingYoung    := false
+          step1Scanned       := false
+          step1VisitedCorpse := false
+          step2Drained       := false }
+
+inductive VcsReachable : VcsState → Prop where
+  | init : VcsReachable vcsInit
+  | step {s s' : VcsState} : VcsReachable s → VcsStep s s' → VcsReachable s'
+
+def VcsInv (s : VcsState) : Prop :=
+  s.interiorCorrupted = false ∧
+  s.liveBitmapUseAfter0 = false ∧
+  s.liveEdgeMissed = false ∧
+  (s.deadCorpseHasStale = true → s.oldReclaimedEver = true) ∧
+  (s.oldLiveBitmapValid = true → s.liveBitmapZeroed = false) ∧
+  (s.youngOldLiveSnap = true →
+    s.youngGcActive = true ∧
+    s.liveBitmapZeroed = false ∧
+    (s.oldLiveBitmapValid = true ∨ s.oldWaitingYoung = true)) ∧
+  (s.oldWaitingYoung = true → s.oldLiveBitmapValid = false) ∧
+  (s.step1VisitedCorpse = true → s.oldReclaimedEver = true ∧ s.step2VerifiedTag = false)
+
+private theorem vcsInv_init : VcsInv vcsInit := by
+  refine ⟨rfl, rfl, rfl, ?_, ?_, ?_, ?_, ?_⟩ <;> intro h <;> cases h
+
+private theorem vcsInv_step {s s' : VcsState} (hi : VcsInv s) (hs : VcsStep s s') :
+    VcsInv s' := by
+  rcases hi with ⟨hInt, hUaz, hMiss, hCorpse, hValidLive, hSnapLive, hWaitValid, hStep2Corpse⟩
+  cases hs with
+  | finalMarkPublish _ hNotWait =>
+    refine ⟨hInt, hUaz, hMiss, fun _ => rfl, fun _ => rfl, ?_, ?_, ?_⟩
+    · intro h; cases h
+    · intro h; rw [hNotWait] at h; cases h
+    · intro h; cases h
+  | youngClaimActive _ =>
+    refine ⟨hInt, hUaz, hMiss, hCorpse, hValidLive, ?_, hWaitValid, ?_⟩
+    · intro h; cases h
+    · intro h; cases h
+  | youngInitStwSnapshot hYoung _ =>
+    refine ⟨hInt, hUaz, hMiss, hCorpse, hValidLive, ?_, hWaitValid, hStep2Corpse⟩
+    intro hSnap
+    exact ⟨hYoung, hValidLive hSnap, Or.inl hSnap⟩
+  | youngAbortEarly _ _ =>
+    refine ⟨hInt, hUaz, hMiss, hCorpse, hValidLive, ?_, hWaitValid, ?_⟩
+    · intro h; cases h
+    · intro h; cases h
+  | youngAbortAfterStep1 _ _ _ =>
+    refine ⟨hInt, hUaz, hMiss, fun _ => rfl, hValidLive, ?_, hWaitValid, ?_⟩
+    · intro h; cases h
+    · intro h; cases h
+  | oldInvalidateWhileYoungActive _ _ _ =>
+    refine ⟨hInt, hUaz, hMiss, hCorpse, ?_, ?_, fun _ => rfl, hStep2Corpse⟩
+    · intro h; cases h
+    · intro hSnap
+      have hS := hSnapLive hSnap
+      exact ⟨hS.1, hS.2.1, Or.inr rfl⟩
+  | oldInvalidateAndZeroIdle hNotWait hNoConflict =>
+    refine ⟨hInt, hUaz, hMiss, hCorpse, ?_, ?_, ?_, hStep2Corpse⟩
+    · intro h; cases h
+    · intro hSnap
+      have hS := hSnapLive hSnap
+      have hVal : s.oldLiveBitmapValid = true := by
+        rcases hS.2.2 with hV | hW
+        · exact hV
+        · rw [hNotWait] at hW; cases hW
+      rcases hNoConflict with hIdle | hInv
+      · rw [hIdle] at hS; cases hS.1
+      · rw [hInv] at hVal; cases hVal
+    · intro h; cases h
+  | youngStep1Scan _ _ _ =>
+    have hBad : ((!s.youngOldLiveSnap && s.deadCorpseHasStale) &&
+                 vcsCardVerified s.oldReclaimedEver s.youngOldLiveSnap) = false := by
+      cases hSnap : s.youngOldLiveSnap with
+      | true => rfl
+      | false =>
+        cases hStale : s.deadCorpseHasStale with
+        | false => rfl
+        | true =>
+          have hOld := hCorpse hStale
+          simp [vcsCardVerified, hOld]
+    have hRead0 : (s.youngOldLiveSnap && s.liveBitmapZeroed) = false := by
+      cases hSnap : s.youngOldLiveSnap with
+      | false => rfl
+      | true =>
+        have hNz := (hSnapLive hSnap).2.1
+        simp [hNz]
+    refine ⟨?_, ?_, ?_, hCorpse, hValidLive, hSnapLive, hWaitValid, ?_⟩
+    · simp only [vcsStep1Next, hInt, hBad]; rfl
+    · simp only [vcsStep1Next, hUaz, hRead0]; rfl
+    · simp only [vcsStep1Next, hMiss, hRead0]; rfl
+    · intro hCv
+      simp only [vcsStep1Next] at hCv ⊢
+      cases hSnap : s.youngOldLiveSnap with
+      | true => simp [hSnap] at hCv
+      | false =>
+        cases hStale : s.deadCorpseHasStale with
+        | false => simp [hSnap, hStale] at hCv
+        | true =>
+          have hOld := hCorpse hStale
+          exact ⟨hOld, by simp [vcsCardVerified, hOld, hSnap]⟩
+  | youngStep2Drain _ _ _ =>
+    have hBad2 : (s.step1VisitedCorpse &&
+                  vcsStep2Verified s.oldReclaimedEver s.step2VerifiedTag) = false := by
+      cases hC : s.step1VisitedCorpse with
+      | false => rfl
+      | true =>
+        have ⟨hOld, hTag⟩ := hStep2Corpse hC
+        simp [vcsStep2Verified, hOld, hTag]
+    refine ⟨?_, hUaz, hMiss, hCorpse, hValidLive, hSnapLive, hWaitValid, hStep2Corpse⟩
+    simp only [vcsStep2Next, hInt, hBad2]; rfl
+  | youngFinish _ _ =>
+    refine ⟨hInt, hUaz, hMiss, hCorpse, hValidLive, ?_, hWaitValid, ?_⟩
+    · intro h; cases h
+    · intro h; cases h
+  | youngFinishEmergencyPin _ _ =>
+    refine ⟨hInt, hUaz, hMiss, fun _ => rfl, hValidLive, ?_, hWaitValid, ?_⟩
+    · intro h; cases h
+    · intro h; cases h
+  | oldDrainCompleteAndZero hWait hIdle =>
+    refine ⟨hInt, hUaz, hMiss, hCorpse, ?_, ?_, ?_, hStep2Corpse⟩
+    · intro hV
+      exact absurd hV (by rw [hWaitValid hWait]; decide)
+    · intro hSnap
+      have hY := (hSnapLive hSnap).1
+      rw [hIdle] at hY
+      cases hY
+    · intro h; cases h
+  | forkRecoverChild =>
+    refine ⟨hInt, hUaz, hMiss, hCorpse, ?_, ?_, ?_, ?_⟩ <;> intro h <;> cases h
+
+/-- Theorem 1 (Unbounded Safety): Across ALL reachable interleavings of Old GC Final-Mark,
+    concurrent Old GC preclear invalidation, split `youngClaimActive` / `youngInitStwSnapshot`,
+    `youngAbortEarly`, `youngAbortAfterStep1`, `youngFinishEmergencyPin`, steady-state &
+    co-running Young GCs, and `fork()` child recovery:
+    1. `evacuateObjectCore` NEVER skips object-start verification on a stale interior
+       pointer in either Step 1 or Step 2 (`interiorCorrupted = false`);
+    2. Young card scanning NEVER reads a zeroed `liveBitmap` (`liveBitmapUseAfter0 = false`);
+    3. Live pre-TAMS Old->Young edges are NEVER dropped (`liveEdgeMissed = false`);
+    4. Whenever `youngOldLiveSnap = true`, `liveBitmapZeroed = false`. -/
+theorem verified_card_scan_reachable_safe {s : VcsState} (hr : VcsReachable s) :
+    s.interiorCorrupted = false ∧
+    s.liveBitmapUseAfter0 = false ∧
+    s.liveEdgeMissed = false ∧
+    (s.youngOldLiveSnap = true → s.liveBitmapZeroed = false) := by
+  have hi : VcsInv s := by
+    induction hr with
+    | init => exact vcsInv_init
+    | step _ hs ih => exact vcsInv_step ih hs
+  exact ⟨hi.1, hi.2.1, hi.2.2.1, fun h => (hi.2.2.2.2.2.1 h).2.1⟩
+
+/-- Theorem 2 (Zero Steady-State Slice Walks + Mid-Flight Dekker Drain Witness):
+    Witnesses a reachable steady-state execution after Old GC #1 publishes
+    `oldLiveBitmapValid = true` (`oldReclaimedEver = true`, `deadCorpseHasStale = true`),
+    where a Young GC racing concurrent Old GC #2 `oldInvalidateWhileYoungActive`
+    completes BOTH Step 1 and Step 2 with **0** `VerifyAndMaterializeObjectStartInSlice`
+    calls (`sliceWalkCalls = 0`), propagates `HELIX_YOUNG_ITEM_VERIFIED_TAG`
+    (`step2VerifiedTag = true`), keeps `interiorCorrupted = false`,
+    `liveBitmapUseAfter0 = false`, and `liveEdgeMissed = false`, and where Old GC #2
+    zeros `liveBitmap` after `youngFinish` (universal exclusion is proved in Theorem 1). -/
+theorem verified_card_scan_steady_state_zero_walks :
+    ∃ sMid sFinal : VcsState,
+      VcsReachable sMid ∧
+      VcsReachable sFinal ∧
+      sMid.oldReclaimedEver = true ∧
+      sMid.deadCorpseHasStale = true ∧
+      sMid.youngOldLiveSnap = true ∧
+      sMid.oldLiveBitmapValid = false ∧
+      sMid.oldWaitingYoung = true ∧
+      sMid.liveBitmapZeroed = false ∧
+      sMid.step2Drained = true ∧
+      sMid.step2VerifiedTag = true ∧
+      sMid.sliceWalkCalls = 0 ∧
+      sMid.interiorCorrupted = false ∧
+      sMid.liveBitmapUseAfter0 = false ∧
+      sMid.liveEdgeMissed = false ∧
+      sFinal.youngGcActive = false ∧
+      sFinal.liveBitmapZeroed = true ∧
+      sFinal.oldWaitingYoung = false := by
+  have r0 : VcsReachable vcsInit := .init
+  have r1 := VcsReachable.step r0 (VcsStep.finalMarkPublish _ rfl rfl)
+  have r2 := VcsReachable.step r1 (VcsStep.youngClaimActive _ rfl)
+  have r3 := VcsReachable.step r2 (VcsStep.youngInitStwSnapshot _ rfl rfl)
+  have r4 := VcsReachable.step r3 (VcsStep.oldInvalidateWhileYoungActive _ rfl rfl rfl)
+  have r5 := VcsReachable.step r4 (VcsStep.youngStep1Scan _ rfl rfl rfl)
+  have r6 := VcsReachable.step r5 (VcsStep.youngStep2Drain _ rfl rfl rfl)
+  have r7 := VcsReachable.step r6 (VcsStep.youngFinish _ rfl rfl)
+  have r8 := VcsReachable.step r7 (VcsStep.oldDrainCompleteAndZero _ rfl rfl)
+  exact ⟨_, _, r6, r8, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Theorem 3 (Co-Running Old Phase 1 Quarantine Witness):
+    Once Old GC #2 has invalidated `oldLiveBitmapValid = false` and zeroed `liveBitmap`,
+    a co-running Young GC observes `youngOldLiveSnap = false`, keeps `cardVerified = false`
+    and `step2VerifiedTag = false`, safely rejects stale interior pointers from dead
+    pre-TAMS corpses in both Step 1 and Step 2 (`interiorCorrupted = false`), and never
+    reads the zeroed `liveBitmap` (`liveBitmapUseAfter0 = false`, `liveEdgeMissed = false`). -/
+theorem verified_card_scan_corunning_quarantine_witness :
+    ∃ s : VcsState,
+      VcsReachable s ∧
+      s.oldReclaimedEver = true ∧
+      s.oldLiveBitmapValid = false ∧
+      s.liveBitmapZeroed = true ∧
+      s.youngOldLiveSnap = false ∧
+      s.step1VisitedCorpse = true ∧
+      s.step2Drained = true ∧
+      s.step2VerifiedTag = false ∧
+      s.sliceWalkCalls = 2 ∧
+      s.interiorCorrupted = false ∧
+      s.liveBitmapUseAfter0 = false ∧
+      s.liveEdgeMissed = false := by
+  have r0 : VcsReachable vcsInit := .init
+  have r1 := VcsReachable.step r0 (VcsStep.finalMarkPublish _ rfl rfl)
+  have r2 := VcsReachable.step r1 (VcsStep.oldInvalidateAndZeroIdle _ rfl (Or.inl rfl))
+  have r3 := VcsReachable.step r2 (VcsStep.youngClaimActive _ rfl)
+  have r4 := VcsReachable.step r3 (VcsStep.youngInitStwSnapshot _ rfl rfl)
+  have r5 := VcsReachable.step r4 (VcsStep.youngStep1Scan _ rfl rfl rfl)
+  have r6 := VcsReachable.step r5 (VcsStep.youngStep2Drain _ rfl rfl rfl)
+  exact ⟨_, r6, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Theorem 4 (Constructive Negative Counterexample #1 — TOCTOU Split from Reachable Pre-State):
+    From a provably reachable state `sMid` where an in-flight Young GC snapshotted
+    `youngOldLiveSnap = true` and concurrent Old GC #2 flipped `oldLiveBitmapValid = false`,
+    if `cardVerified` uses `youngOldLiveSnap = true` while `scanCardPreciseSlots` re-reads
+    `oldLiveBitmapValid = false` (`brokenFilter = false`), a dead pre-TAMS corpse holding
+    a stale interior pointer is visited with `cardVerified = true`, immediately triggering
+    `interiorCorrupted = true`! -/
+theorem broken_toctou_mismatch_corrupts_interior :
+    ∃ sMid : VcsState,
+      VcsReachable sMid ∧
+      let brokenFilter := sMid.oldLiveBitmapValid
+      let brokenCv := vcsCardVerified sMid.oldReclaimedEver sMid.youngOldLiveSnap
+      let corpseVisited := (!brokenFilter) && sMid.deadCorpseHasStale
+      let interiorCorrupted := corpseVisited && brokenCv
+      interiorCorrupted = true := by
+  have r0 : VcsReachable vcsInit := .init
+  have r1 := VcsReachable.step r0 (VcsStep.finalMarkPublish _ rfl rfl)
+  have r2 := VcsReachable.step r1 (VcsStep.youngClaimActive _ rfl)
+  have r3 := VcsReachable.step r2 (VcsStep.youngInitStwSnapshot _ rfl rfl)
+  have r4 := VcsReachable.step r3 (VcsStep.oldInvalidateWhileYoungActive _ rfl rfl rfl)
+  exact ⟨_, r4, rfl⟩
+
+/-- Theorem 5 (Constructive Negative Counterexample #2 — Missing Dekker Drain from Reachable Pre-State):
+    From a provably reachable state `sPre` where an in-flight Young GC snapshotted
+    `youngOldLiveSnap = true`, if Old GC #2 violates Dekker drain and clears `liveBitmap`
+    immediately without waiting for `youngGcActive = false`, then `vcsStep1Next` immediately
+    triggers BOTH `liveBitmapUseAfter0 = true` AND `liveEdgeMissed = true`! -/
+theorem broken_unpaired_zero_without_wait_reads_zeroed_bitmap :
+    ∃ sPre : VcsState,
+      VcsReachable sPre ∧
+      let sBroken : VcsState :=
+        { sPre with oldLiveBitmapValid := false, liveBitmapZeroed := true }
+      let sAfter := vcsStep1Next sBroken
+      sAfter.liveBitmapUseAfter0 = true ∧ sAfter.liveEdgeMissed = true := by
+  have r0 : VcsReachable vcsInit := .init
+  have r1 := VcsReachable.step r0 (VcsStep.finalMarkPublish _ rfl rfl)
+  have r2 := VcsReachable.step r1 (VcsStep.youngClaimActive _ rfl)
+  have r3 := VcsReachable.step r2 (VcsStep.youngInitStwSnapshot _ rfl rfl)
+  exact ⟨_, r3, rfl, rfl⟩
+
 end HelixDeltaDemotion

@@ -384,29 +384,6 @@ class MissingSymbolsTest extends LinkerSpec {
           }
           .getOrElse(fail("Not found required unreachable symbol"))
     }
-    // Dead linktime-guarded unsupported feature must be pruned and link cleanly
-    link(
-      entry = mainClass,
-      Map(
-        sourceFile ->
-          s"""|
-              |object $mainClass{
-              |  import scala.scalanative.meta.LinktimeInfo._
-              |  def doUnsupported() = {
-              |    if (isWindows && isLinux && isMac) // mutual exclusion, pruned at linktime
-              |      scala.scalanative.runtime.UnsupportedFeature.threads
-              |    println("reachable")
-              |  }
-              |  def main(args: Array[String]): Unit = {
-              |    doUnsupported()
-              |  }
-              |}
-              |""".stripMargin
-      )
-    ) {
-      case (_, result) =>
-        assertTrue(result.isSuccessful)
-    }
   }
 
   @Test def unsupportedFeatureInDeadLinktimeBranchLinks(): Unit = {

@@ -355,6 +355,9 @@ static const HelixTestEntry kHelixTests[] = {
      test_pool_filter_recycled_gap_fastpath_and_ttsp_policy},
     {"verify_policy", "test_offheap_raw_ptr_pin_evacuate_and_auto_unpin",
      test_offheap_raw_ptr_pin_evacuate_and_auto_unpin},
+    {"verify_policy",
+     "test_live_filtered_verified_card_scan_and_fast_slice_walk",
+     test_live_filtered_verified_card_scan_and_fast_slice_walk},
 };
 
 static bool g_bootNocacheEnabled = false;

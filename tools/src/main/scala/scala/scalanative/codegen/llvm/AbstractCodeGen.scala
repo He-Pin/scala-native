@@ -1642,16 +1642,7 @@ private[codegen] abstract class AbstractCodeGen(
           case _                     => ()
         }
     }
-    if (!isDecl) {
-      fn ++= definitionAttrs
-      config.sanitizer match {
-        case Some(Sanitizer.AddressSanitizer) =>
-          add(ir.AttributeKind.SanitizeAddress)
-        case Some(Sanitizer.ThreadSanitizer) =>
-          add(ir.AttributeKind.SanitizeThread)
-        case None | Some(Sanitizer.UndefinedBehaviourSanitizer) => ()
-      }
-    }
+    if (!isDecl) fn ++= definitionAttrs
     if (helixLegacyStatepointEnabled && isDecl &&
         helixGcLeafCallees.contains(mn))
       fn += ir.Attribute.Str("gc-leaf-function", "")
@@ -1717,17 +1708,24 @@ private[codegen] abstract class AbstractCodeGen(
   }
 
   /** Attributes of every function definition: frame pointers (see
-   *  Metadata.keepFramePointers and LLVM.scala framePointerFlags) and target
-   *  attributes.
+   *  Metadata.keepFramePointers and LLVM.scala framePointerFlags), sanitizer
+   *  instrumentation attributes, and target attributes.
    */
   private lazy val definitionAttrs: Seq[ir.Attribute] = {
     val framePointer =
       if (meta.keepFramePointers || config.sanitizer.nonEmpty)
         Seq("frame-pointer" -> "non-leaf")
       else Nil
+    val sanitizer = config.sanitizer match {
+      case Some(Sanitizer.AddressSanitizer) =>
+        Seq(ir.Attribute.Enum(ir.AttributeKind.SanitizeAddress))
+      case Some(Sanitizer.ThreadSanitizer) =>
+        Seq(ir.Attribute.Enum(ir.AttributeKind.SanitizeThread))
+      case None | Some(Sanitizer.UndefinedBehaviourSanitizer) => Nil
+    }
     (framePointer ++ meta.targetFunctionAttributes).map {
       case (k, v) => ir.Attribute.Str(k, v)
-    }
+    } ++ sanitizer
   }
 
   /** `nonnull` and `dereferenceable` of a reference result. */

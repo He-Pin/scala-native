@@ -1943,12 +1943,10 @@ HelixCollector_InvokePendingWeakRefCallback(HelixHeap *heap,
     }
 }
 
-void helix_scanYoungRangePreciseSlots(HelixHeap *heap, uint32_t rIdx,
-                                      uintptr_t rangeStart, uintptr_t rangeEnd,
-                                      uintptr_t scanLimit,
-                                      bool includeSoftReferent,
-                                      HelixSlotVisitMode mode,
-                                      HelixSlotVisitor visitor, void *ctx) {
+void helix_scanYoungRangePreciseSlotsEx(
+    HelixHeap *heap, uint32_t rIdx, uintptr_t rangeStart, uintptr_t rangeEnd,
+    uintptr_t scanLimit, bool includeSoftReferent, HelixSlotVisitMode mode,
+    bool oldLiveValid, HelixSlotVisitor visitor, void *ctx) {
     HelixRegion *r = &heap->regions[rIdx];
     uintptr_t regionBase =
         HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
@@ -1960,15 +1958,14 @@ void helix_scanYoungRangePreciseSlots(HelixHeap *heap, uint32_t rIdx,
     if (rangeEnd > regionTop)
         rangeEnd = regionTop;
 
-    // When `oldLiveBitmapValid` is published and this pinned ANCHORS_ONLY Young
-    // region predates the last Mark-Start (`r->tams > regionBase`), skip dead
-    // pre-TAMS corpses (`liveBitmap == 0`) while still advancing `p` across
-    // their intact object headers.
-    bool filterLivePreTams =
-        (mode == HELIX_VISIT_YOUNG_CARD ||
-         mode == HELIX_VISIT_ALL_REFS_FOR_UPDATE) &&
-        atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_acquire) &&
-        HelixHeap_HasOldMetadata(heap) && heap->liveBitmap.words != NULL;
+    // When `oldLiveValid` is true and this pinned ANCHORS_ONLY Young region
+    // predates the last Mark-Start (`r->tams > regionBase`), skip dead pre-TAMS
+    // corpses (`liveBitmap == 0`) while still advancing `p` across their intact
+    // object headers.
+    bool filterLivePreTams = (mode == HELIX_VISIT_YOUNG_CARD ||
+                              mode == HELIX_VISIT_ALL_REFS_FOR_UPDATE) &&
+                             oldLiveValid && HelixHeap_HasOldMetadata(heap) &&
+                             heap->liveBitmap.words != NULL;
     uintptr_t preTams =
         filterLivePreTams ? atomic_load_explicit(&r->tams, memory_order_acquire)
                           : 0U;
@@ -2039,6 +2036,20 @@ void helix_scanYoungRangePreciseSlots(HelixHeap *heap, uint32_t rIdx,
         haveAnchor = HelixBitmap_FindNextSet(&heap->allocBitmap, nextG,
                                              endGranule, &anchorGranule);
     }
+}
+
+void helix_scanYoungRangePreciseSlots(HelixHeap *heap, uint32_t rIdx,
+                                      uintptr_t rangeStart, uintptr_t rangeEnd,
+                                      uintptr_t scanLimit,
+                                      bool includeSoftReferent,
+                                      HelixSlotVisitMode mode,
+                                      HelixSlotVisitor visitor, void *ctx) {
+    bool oldLiveValid =
+        atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_acquire) &&
+        HelixHeap_HasOldMetadata(heap) && heap->liveBitmap.words != NULL;
+    helix_scanYoungRangePreciseSlotsEx(heap, rIdx, rangeStart, rangeEnd,
+                                       scanLimit, includeSoftReferent, mode,
+                                       oldLiveValid, visitor, ctx);
 }
 
 #endif // defined(SCALANATIVE_GC_HELIX)

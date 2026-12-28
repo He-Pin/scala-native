@@ -905,9 +905,53 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
             }
         }
 
-        // 2. Publish permanent pin BEFORE Dekker seq_cst re-check of
-        //    `csetTable[rIdx]`, pairing with Init-Young / Init-Group STW.
+        // 2. Acquire transient pin BEFORE Dekker seq_cst re-check of
+        //    `csetTable[rIdx]`, pairing with Init-Young / Init-Group STW
+        //    (`csetTable = CSET (seq_cst) -> load(transientPinCount ||
+        //    permanentPinCount, seq_cst)`). Never stamp `pinBitmap` or
+        //    `PIN_BITMAP_DIRTY` until non-CSet residence is confirmed so a
+        //    concurrent-CSet retry never self-sabotages Step 1 evacuation.
         HelixRegion *r = &heap->regions[rIdx];
+        HelixRegion_AddTransientPin(r);
+        uint8_t csetAfter = atomic_load_explicit(
+            (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_seq_cst);
+        if (LIKELY(csetAfter == HELIX_CSET_NONE)) {
+            size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)base);
+            HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
+            if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
+                HelixRegion_AddPermanentPin(r);
+                if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
+                                         memory_order_relaxed) < 65536U) {
+                    atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions,
+                                              1U, memory_order_relaxed);
+                }
+            }
+            // Ensure `permanentPinCount` is globally visible before releasing
+            // `transientPinCount` so a subsequent Init-STW sees >= 1 pin.
+            atomic_thread_fence(memory_order_seq_cst);
+            HelixRegion_ReleaseTransientPin(r);
+            return (void *)((uint8_t *)base + interiorOff);
+        }
+
+        // 3. `rIdx` is armed in an active CSet: release transient pin without
+        //    polluting `pinBitmap`, follow forwarding if copied, or retry
+        //    Step 1 to evacuate cleanly to To-Space.
+        uintptr_t hdr = HelixObject_LoadHeaderAcquire(base);
+        if (HelixObject_IsForwardedWord(hdr)) {
+            HelixRegion_ReleaseTransientPin(r);
+            Object *fwd =
+                HelixObject_ResolveForwarded(HelixObject_ForwardedAddr(hdr));
+            cur = (void *)((uint8_t *)fwd + interiorOff);
+            continue;
+        }
+        if (csetBefore == HELIX_CSET_NONE) {
+            HelixRegion_ReleaseTransientPin(r);
+            continue;
+        }
+        // `csetBefore != NONE`, Step 1 LVB already returned `base` unchanged
+        // (evacAbort quiesced, or `base` is intrinsic/already permanently
+        // pinned), and `base` is not forwarded: promote to permanent pin while
+        // still holding `transientPinCount`, then release `transientPinCount`.
         size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)base);
         HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
         if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
@@ -915,28 +959,11 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
             if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
                                      memory_order_relaxed) < 65536U) {
                 atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions, 1U,
-                                          memory_order_release);
+                                          memory_order_relaxed);
             }
         }
         atomic_thread_fence(memory_order_seq_cst);
-        uint8_t csetAfter = atomic_load_explicit(
-            (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_seq_cst);
-        if (LIKELY(csetAfter == HELIX_CSET_NONE)) {
-            return (void *)((uint8_t *)base + interiorOff);
-        }
-
-        // 3. `rIdx` was armed in an active CSet concurrently: follow forwarding
-        //    if copied, or retry Step 1 to evacuate cleanly to To-Space.
-        uintptr_t hdr = HelixObject_LoadHeaderAcquire(base);
-        if (HelixObject_IsForwardedWord(hdr)) {
-            Object *fwd =
-                HelixObject_ResolveForwarded(HelixObject_ForwardedAddr(hdr));
-            cur = (void *)((uint8_t *)fwd + interiorOff);
-            continue;
-        }
-        if (csetBefore == HELIX_CSET_NONE) {
-            continue;
-        }
+        HelixRegion_ReleaseTransientPin(r);
         return (void *)((uint8_t *)base + interiorOff);
     }
 }

@@ -10,6 +10,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <utility>
 #define SCALANATIVE_EXCEPTIONS_EXPORT
 #include "exceptions.h"
 #include "externalThreads.h"
@@ -22,6 +23,9 @@ void scalanative_externalGC_admit(void);
 char *scalanative_Throwable_describe(void *exception, int withStackTrace);
 #if defined(SCALANATIVE_GC_HELIX)
 void scalanative_helix_prune_stack_roots_below(uintptr_t floorSp);
+#endif
+#if !defined(_WIN32)
+void __cxa_end_catch(void);
 #endif
 }
 
@@ -74,21 +78,35 @@ __attribute__((used)) static void *const scalanative_unwind_api =
 #endif
 
 namespace scalanative {
+// Layout contract: `Exception obj` MUST remain the first member after
+// `std::exception` so LLVM landing pads in `OsCompat` / `WindowsCompat` load it
+// at pointer index 1 (`((void **)wrapper)[1]`).
 class ExceptionWrapper : public std::exception {
   public:
-    ExceptionWrapper(Exception _obj) : obj(_obj) {}
-    ExceptionWrapper(Exception _obj, bool root) : obj(_obj), rooted(root) {
+    explicit ExceptionWrapper(Exception _obj) : obj(_obj) {}
+    ExceptionWrapper(scalanative_thread_scope_t scope, Exception _obj)
+        : obj(_obj), rooted(true) {
+        // Register `&obj` (constructed in-place inside
+        // `__cxa_allocate_exception` storage) BEFORE `captureMessage()` so any
+        // moving GC triggered while formatting the message relocates `obj` in
+        // place, and leave Managed only after both root registration and
+        // message capture complete.
         addRoot();
+        captureMessage();
+        scalanative_leave_managed(scope);
     }
     ExceptionWrapper(const ExceptionWrapper &other)
-        : std::exception(other), obj(other.obj), rooted(other.rooted),
+        : std::exception(other), obj(other.loadObj()), rooted(other.rooted),
           message(other.message) {
         addRoot();
     }
-    ~ExceptionWrapper() override {
-        if (rooted)
-            scalanative_GC_remove_roots(&obj, &obj + 1);
+    ExceptionWrapper(ExceptionWrapper &&other) noexcept
+        : std::exception(other), obj(other.loadObj()), rooted(other.rooted),
+          message(std::move(other.message)) {
+        addRoot();
+        other.releaseRoot();
     }
+    ~ExceptionWrapper() override { releaseRoot(); }
 
     // The Throwable's toString() once the exception left Scala code (#3595)
     const char *what() const noexcept override {
@@ -99,7 +117,7 @@ class ExceptionWrapper : public std::exception {
     // Must be called in managed state, what() may be called outside of it
     void captureMessage() noexcept {
         try {
-            message.reset(scalanative_Throwable_describe(obj, 0), free);
+            message.reset(scalanative_Throwable_describe(loadObj(), 0), free);
         } catch (...) {
             // Out of memory, what() stays generic
         }
@@ -107,6 +125,17 @@ class ExceptionWrapper : public std::exception {
 
     // Only exceptions leaving Scala code through a guarded entry are rooted
     bool leftManaged() const noexcept { return rooted; }
+
+    Exception loadObj() const noexcept {
+        return __atomic_load_n(&obj, __ATOMIC_ACQUIRE);
+    }
+
+    void releaseRoot() noexcept {
+        if (rooted) {
+            rooted = false;
+            scalanative_GC_remove_roots(&obj, &obj + 1);
+        }
+    }
 
     Exception obj;
 
@@ -171,7 +200,7 @@ static void report_uncaught_exception(scalanative::ExceptionWrapper &e) {
     bool enter = e.leftManaged();
     scalanative_thread_scope_t scope =
         enter ? scalanative_enter_managed_automatic() : 0;
-    char *trace = scalanative_Throwable_describe(e.obj, 1);
+    char *trace = scalanative_Throwable_describe(e.loadObj(), 1);
     if (enter)
         scalanative_leave_managed(scope);
 
@@ -186,32 +215,65 @@ static void report_uncaught_exception(scalanative::ExceptionWrapper &e) {
 }
 
 static void scalanative_terminate_handler() {
-    std::exception_ptr eptr = std::current_exception();
-    if (eptr != nullptr) {
-        try {
-            std::rethrow_exception(eptr);
-        } catch (scalanative::ExceptionWrapper &e) {
 #if defined(__SCALANATIVE_DELIMCC_MULTISHOT)
-            ContinuationExceptionHandler ceh =
-                scalanative_continuation_exception_handler();
-            if (ceh.env != NULL && ceh.exception_slot != NULL) {
-                scalanative_externalGC_admit();
-                jmp_buf *env = ceh.env;
-                *ceh.exception_slot = e.obj;
-                scalanative_continuation_exception_handler_clear();
-#if defined(SCALANATIVE_GC_HELIX)
-                scalanative_helix_prune_stack_roots_below((uintptr_t)env);
+    ContinuationExceptionHandler ceh =
+        scalanative_continuation_exception_handler();
+    bool hasResumer = ceh.env != NULL && ceh.exception_slot != NULL;
+    bool hasBoundary =
+        !hasResumer && scalanative_continuation_has_boundary_escape();
+    volatile Exception escapedObj = nullptr;
+    bool shouldEscape = false;
 #endif
-                SN_CONTINUATION_LONGJMP(*env, 1);
+    {
+        std::exception_ptr eptr = std::current_exception();
+        if (eptr != nullptr) {
+            try {
+                std::rethrow_exception(eptr);
+            } catch (scalanative::ExceptionWrapper &e) {
+#if defined(__SCALANATIVE_DELIMCC_MULTISHOT)
+                if (hasResumer || hasBoundary) {
+                    // Re-enter Managed BEFORE reading `e.obj` or unrooting `e`
+                    // so any moving GC observed during admission relocates
+                    // `e.obj` in place first.
+                    scalanative_externalGC_admit();
+                    escapedObj = e.loadObj();
+                    e.releaseRoot();
+                    shouldEscape = true;
+                } else
+#endif
+                {
+                    report_uncaught_exception(e);
+                }
+            } catch (...) {
+                /* not our exception, fall through */
             }
-            if (scalanative_continuation_exception_escape(e.obj))
-                __builtin_unreachable();
-#endif
-            report_uncaught_exception(e);
-        } catch (...) {
-            /* not our exception, fall through */
         }
     }
+#if defined(__SCALANATIVE_DELIMCC_MULTISHOT)
+    if (shouldEscape) {
+#if !defined(_WIN32)
+        // `__cxa_throw` entered `__cxa_begin_catch` before calling
+        // `std::terminate`. Balance it after `eptr` and the inner `catch` have
+        // exited so the primary exception storage is freed and
+        // `std::current_exception()` returns `nullptr` after `longjmp`.
+        if (std::current_exception() != nullptr) {
+            __cxa_end_catch();
+        }
+#endif
+        Exception targetObj = const_cast<Exception>(escapedObj);
+        if (hasResumer) {
+            jmp_buf *env = ceh.env;
+            *ceh.exception_slot = targetObj;
+            scalanative_continuation_exception_handler_clear();
+#if defined(SCALANATIVE_GC_HELIX)
+            scalanative_helix_prune_stack_roots_below((uintptr_t)env);
+#endif
+            SN_CONTINUATION_LONGJMP(*env, 1);
+        }
+        if (scalanative_continuation_exception_escape(targetObj))
+            __builtin_unreachable();
+    }
+#endif
     // A chained handler may chain back to us, do not loop
     static thread_local bool chaining = false;
     std::terminate_handler previous = previous_terminate_handler.load();
@@ -226,10 +288,7 @@ void scalanative_throw(void *obj) { throw scalanative::ExceptionWrapper(obj); }
 [[noreturn]] void
 scalanative_leave_managed_and_throw(scalanative_thread_scope_t scope,
                                     void *obj) {
-    scalanative::ExceptionWrapper exception(obj, true);
-    exception.captureMessage();
-    scalanative_leave_managed(scope);
-    throw exception;
+    throw scalanative::ExceptionWrapper(scope, obj);
 }
 // Part of the public API (exceptions.h), exported by its declaration
 void *scalanative_current_exception(void) {
@@ -239,7 +298,7 @@ void *scalanative_current_exception(void) {
     try {
         std::rethrow_exception(eptr);
     } catch (scalanative::ExceptionWrapper &e) {
-        return e.obj;
+        return e.loadObj();
     } catch (...) {
     }
     return nullptr;

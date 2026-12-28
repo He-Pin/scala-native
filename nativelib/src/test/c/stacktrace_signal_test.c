@@ -272,6 +272,12 @@ static void test_direct_and_signal_altstack_unwinding(void) {
     assert(countSubstring(out, "\tat ") >= 4U);
 
     assert(sigaction(SIGUSR1, &oldSa, NULL) == 0);
+    // Darwin XNU checks `ss_size >= MINSIGSTKSZ` before honoring `SS_DISABLE`
+    // (when no prior altstack existed, `oldSs` has `SS_DISABLE` and `ss_size ==
+    // 0`).
+    if ((oldSs.ss_flags & SS_DISABLE) != 0 && oldSs.ss_size < altSz) {
+        oldSs.ss_size = altSz;
+    }
     assert(sigaltstack(&oldSs, NULL) == 0);
     free(altMem);
 }

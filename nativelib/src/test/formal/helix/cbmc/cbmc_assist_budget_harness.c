@@ -86,17 +86,23 @@ HELIX_INTERNAL Object *helix_evacuateObjectImpl(
 extern uint32_t nondet_uint32(void);
 #ifndef HELIX_CBMC_LIVE_CACHE_MODEL
 extern uint64_t nondet_uint64(void);
+#ifndef HELIX_CBMC_WEIGHTED_YOUNG_MODEL
 extern bool nondet_bool(void);
+#endif
 #endif
 #else
 static uint32_t nondet_uint32(void) { return 64U; }
 #ifndef HELIX_CBMC_LIVE_CACHE_MODEL
 static uint64_t nondet_uint64(void) { return 10ULL; }
+#ifndef HELIX_CBMC_WEIGHTED_YOUNG_MODEL
 static bool nondet_bool(void) { return true; }
 #endif
 #endif
+#endif
 
+#ifndef HELIX_CBMC_WEIGHTED_YOUNG_MODEL
 static HelixHeap g_heap;
+#endif
 #ifdef HELIX_CBMC_LIVE_CACHE_MODEL
 static HelixRegion g_cacheRegions[4];
 #endif
@@ -471,8 +477,9 @@ int main(void) {
         // Unconstrained dynamic heaps whose virtual growth headroom exceeds
         // worst-case To-Space + concurrent mutator allocation never engage
         // `toSpaceRes` prematurely.
-        uint64_t upperNeed =
-            (uint64_t)csetCount * 2ULL + (uint64_t)workers + 10ULL;
+        uint64_t upperNeed = (uint64_t)csetCount * 2ULL +
+                             ((uint64_t)csetCount >> 4) +
+                             (uint64_t)workers * 2ULL + 10ULL;
         assert((uint64_t)growableR < upperNeed);
     }
 

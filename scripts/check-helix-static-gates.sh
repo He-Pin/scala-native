@@ -289,53 +289,29 @@ else
   if [[ "$HOST_OS" == "linux" ]]; then
     EH_LINK_FLAGS=(-ffunction-sections -Wl,--gc-sections)
   fi
-  if ! "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
-    "${EH_LINK_FLAGS[@]+"${EH_LINK_FLAGS[@]}"}" \
-    -I"$ROOT/nativelib/src/main/resources/scala-native" \
-    -I"$ROOT/nativelib/src/main/resources/scala-native/gc" \
-    -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
-    "$ROOT/nativelib/src/test/c/eh_inflight_root_test.c" \
-    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/GCHooks.c" \
-    -lpthread -o "$EH_BIN" >"$EH_LINK_LOG" 2>&1; then
-    cat "$EH_LINK_LOG" >&2
-    exit 1
-  fi
-  helix_check_linker_warnings "$EH_LINK_LOG" "eh_inflight_root_test"
-  "$EH_BIN"
-
-  EH_HELIX_BIN="$TMPWORK/eh_inflight_root_test_helix"
-  EH_HELIX_LINK_LOG="$TMPWORK/eh_helix_link.log"
-  if ! "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
-    -DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_POST_OPT_SP \
-    "${EH_LINK_FLAGS[@]+"${EH_LINK_FLAGS[@]}"}" \
-    -I"$ROOT/nativelib/src/main/resources/scala-native" \
-    -I"$ROOT/nativelib/src/main/resources/scala-native/gc" \
-    -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
-    "$ROOT/nativelib/src/test/c/eh_inflight_root_test.c" \
-    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/GCHooks.c" \
-    -lpthread -o "$EH_HELIX_BIN" >"$EH_HELIX_LINK_LOG" 2>&1; then
-    cat "$EH_HELIX_LINK_LOG" >&2
-    exit 1
-  fi
-  helix_check_linker_warnings "$EH_HELIX_LINK_LOG" "eh_inflight_root_test_helix"
-  "$EH_HELIX_BIN"
-
-  EH_TOKEN_BIN="$TMPWORK/eh_inflight_root_test_token_lp"
-  EH_TOKEN_LINK_LOG="$TMPWORK/eh_token_lp_link.log"
-  if ! "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
-    -DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_TOKEN_LP -DSCALANATIVE_HELIX_POST_OPT_SP \
-    "${EH_LINK_FLAGS[@]+"${EH_LINK_FLAGS[@]}"}" \
-    -I"$ROOT/nativelib/src/main/resources/scala-native" \
-    -I"$ROOT/nativelib/src/main/resources/scala-native/gc" \
-    -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
-    "$ROOT/nativelib/src/test/c/eh_inflight_root_test.c" \
-    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/GCHooks.c" \
-    -lpthread -o "$EH_TOKEN_BIN" >"$EH_TOKEN_LINK_LOG" 2>&1; then
-    cat "$EH_TOKEN_LINK_LOG" >&2
-    exit 1
-  fi
-  helix_check_linker_warnings "$EH_TOKEN_LINK_LOG" "eh_inflight_root_test_token_lp"
-  "$EH_TOKEN_BIN"
+  # Without Helix, with Helix, and with the exception handed over at the landing
+  # pad; each with and without multi-shot continuations.
+  for eh_defs in "" \
+    "-DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_POST_OPT_SP" \
+    "-DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_POST_OPT_SP -DSCALANATIVE_HELIX_TOKEN_LP"; do
+    for eh_extra_def in "" "-D__SCALANATIVE_DELIMCC_MULTISHOT"; do
+      read -r -a eh_def_arr <<<"$eh_defs $eh_extra_def"
+      if ! "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+        "${eh_def_arr[@]+"${eh_def_arr[@]}"}" \
+        "${EH_LINK_FLAGS[@]+"${EH_LINK_FLAGS[@]}"}" \
+        -I"$ROOT/nativelib/src/main/resources/scala-native" \
+        -I"$ROOT/nativelib/src/main/resources/scala-native/gc" \
+        -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
+        "$ROOT/nativelib/src/test/c/eh_inflight_root_test.c" \
+        "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/GCHooks.c" \
+        -lpthread -o "$EH_BIN" >"$EH_LINK_LOG" 2>&1; then
+        cat "$EH_LINK_LOG" >&2
+        exit 1
+      fi
+      helix_check_linker_warnings "$EH_LINK_LOG" "eh_inflight_root_test"
+      "$EH_BIN"
+    done
+  done
 fi
 
 echo ""
@@ -494,6 +470,37 @@ PY
   fi
   helix_check_linker_warnings "$ST_LINK_LOG" "stacktrace_signal_test"
   "$ST_BIN"
+
+  # Verify C++ exception backend (`eh.cpp`) under -Wall -Wextra -Werror (with
+  # and without multishot continuations) and run its continuation-escape root &
+  # ABI whitebox test.
+  for cxx_eh_def in "" "-D__SCALANATIVE_DELIMCC_MULTISHOT"; do
+    cxx_def_arr=()
+    if [[ -n "$cxx_eh_def" ]]; then
+      cxx_def_arr=("$cxx_eh_def")
+    fi
+    "$CXX_CAND" -std=c++14 -fsyntax-only -Wall -Wextra -Werror \
+      -DSCALANATIVE_USING_CPP_EXCEPTIONS \
+      "${cxx_def_arr[@]+"${cxx_def_arr[@]}"}" \
+      -I"$ROOT/nativelib/src/main/resources/scala-native" \
+      -I"$ROOT/nativelib/src/main/resources/scala-native/gc" \
+      -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
+      "$ROOT/nativelib/src/main/resources/scala-native/eh.cpp"
+  done
+  EH_CPP_BIN="$ST_DIR/eh_cpp_escape_test"
+  EH_CPP_LOG="$ST_DIR/eh_cpp_link.log"
+  if ! "$CXX_CAND" -std=c++14 -O2 -Wall -Wextra -Werror \
+    "${EH_LINK_FLAGS[@]+"${EH_LINK_FLAGS[@]}"}" \
+    -I"$ROOT/nativelib/src/main/resources/scala-native" \
+    -I"$ROOT/nativelib/src/main/resources/scala-native/gc" \
+    -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
+    "$ROOT/nativelib/src/test/c/eh_cpp_escape_test.cpp" \
+    -lpthread -o "$EH_CPP_BIN" >"$EH_CPP_LOG" 2>&1; then
+    cat "$EH_CPP_LOG" >&2
+    exit 1
+  fi
+  helix_check_linker_warnings "$EH_CPP_LOG" "eh_cpp_escape_test"
+  "$EH_CPP_BIN"
 fi
 
 echo ""
