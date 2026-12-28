@@ -130,22 +130,34 @@ class HelixGCVirtualThreadStressTest {
 
     val strong = new PayloadNode(777, "strong", null)
     val wrStrong = new WeakReference(strong)
-    val wrWeak = makeWeakNode()
-    System.gc()
-    System.gc()
+    val wrWeak = makeWeakNodeOnFinishedThread()
+    var collections = 0
+    while (collections < 2 || (wrWeak.get() != null && collections < 20)) {
+      System.gc()
+      collections += 1
+    }
 
     assertSame(strong, wrStrong.get())
     // String.intern must work cleanly with Helix GC
     val s1 = new String(scala.Array('j', 'a', 'd', 'e', '_', 'g', 'c')).intern()
     val s2 = new String(scala.Array('j', 'a', 'd', 'e', '_', 'g', 'c')).intern()
     assertTrue("interned strings share identity", s1 eq s2)
-    // Weakly held node created in separate frame should be cleared
     assertNull("weakly referenced object should be cleared", wrWeak.get())
     GC.reachabilityFence(strong)
   }
 
-  @noinline private def makeWeakNode(): WeakReference[PayloadNode] = {
-    new WeakReference(new PayloadNode(888, "ephemeral", null))
+  // Stacks are scanned conservatively, so a word left behind by a frame that has
+  // already returned can keep the node alive. The node is therefore created on a
+  // thread which has finished, and whose stack is gone, before the collections.
+  private def makeWeakNodeOnFinishedThread(): WeakReference[PayloadNode] = {
+    val result = new AtomicReference[WeakReference[PayloadNode]]()
+    val thread = new Thread(new Runnable {
+      override def run(): Unit =
+        result.set(new WeakReference(new PayloadNode(888, "ephemeral", null)))
+    })
+    thread.start()
+    thread.join()
+    result.get()
   }
 
   @Test def compactObjectHeadersAndContendedLazyValsUnderHelix(): Unit = {
