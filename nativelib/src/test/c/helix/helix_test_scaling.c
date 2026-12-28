@@ -5980,17 +5980,30 @@ NOINLINE void test_compressed_references_end_to_end(void) {
     assert(sizeof(HelixBarrierState) <= 64U);
     assert(offsetof(HelixBarrierState, heapBase) == sizeof(uintptr_t));
 #if UINTPTR_MAX == UINT64_MAX
+#ifdef SCALANATIVE_HELIX_COMPRESSED_ZERO_BASE
+    // The low bits of the address, whatever it refers to.
+    assert(scalanative_GC_helix_heap_decode_base == 0U);
+    assert(scalanative_GC_helix_static_decode_base == 0U);
+    assert(helixHeap.heapBase >= HELIX_COMPRESSED_HEAP_MIN_ADDR);
+    assert(helixHeap.heapBase + helixHeap.heapMaxBytes <=
+           (uintptr_t)HELIX_COMPRESSED_HEAP_END_ENC << HELIX_COMPRESSED_SHIFT);
+    assert(helixHeap.staticSize != 0U);
+    assert(helixHeap.staticBase + helixHeap.staticSize <=
+           HELIX_COMPRESSED_HEAP_MIN_ADDR);
+    assert(HelixCompressed_Encode(helixHeap.staticBase) ==
+           (uint32_t)(helixHeap.staticBase >> HELIX_COMPRESSED_SHIFT));
+#else
     assert(scalanative_GC_helix_heap_decode_base ==
            helixHeap.heapBase - ((uintptr_t)HELIX_COMPRESSED_HEAP_MIN_ENC
                                  << HELIX_COMPRESSED_SHIFT));
+#endif
     {
         uint32_t testVals[4] = {0U, HELIX_COMPRESSED_HEAP_MIN_ENC,
-                                HELIX_COMPRESSED_STATIC_TAG - 1U,
-                                HELIX_COMPRESSED_STATIC_TAG};
+                                HELIX_COMPRESSED_HEAP_END_ENC - 1U,
+                                HELIX_COMPRESSED_HEAP_END_ENC};
         uint32_t mask = HelixSimd_InHeapMask4Compressed(testVals);
-        assert(
-            mask ==
-            0x6U); // lanes 1 and 2 are in-heap; 0 (null) and 3 (static) are not
+        assert(mask == 0x6U); // lanes 1 and 2 are in-heap; 0 (null) and 3 (past
+                              // it) are not
         uint32_t guardBand[4] = {1U, 0x00006000U,
                                  HELIX_COMPRESSED_HEAP_MIN_ENC - 1U,
                                  HELIX_COMPRESSED_OFFHEAP_TAG};
@@ -5999,10 +6012,59 @@ NOINLINE void test_compressed_references_end_to_end(void) {
         assert(!HelixCompressed_IsHeapEnc(1U));
         assert(!HelixCompressed_IsHeapEnc(HELIX_COMPRESSED_HEAP_MIN_ENC - 1U));
         assert(HelixCompressed_IsHeapEnc(HELIX_COMPRESSED_HEAP_MIN_ENC));
-        uint32_t allOff[4] = {0U, HELIX_COMPRESSED_STATIC_TAG,
+        uint32_t allOff[4] = {0U, HELIX_COMPRESSED_HEAP_END_ENC,
                               HELIX_COMPRESSED_OFFHEAP_TAG, 0xFFFFFFFFU};
         assert(HelixSimd_InHeapMask4Compressed(allOff) == 0U);
     }
+
+#ifdef SCALANATIVE_HELIX_COMPRESSED_ZERO_BASE
+    // Heap memory is found in reach of the references also where the lowest
+    // part of the range is taken, as it is by the heap of this process.
+    {
+        const HelixBackingStore *os = HelixBackingStore_DefaultOS();
+        const size_t bytes = (size_t)96U << 20U;
+        const size_t align = (size_t)1U << 25U;
+        void *handles[3];
+        size_t sizes[3];
+        uintptr_t starts[3];
+        for (int i = 0; i < 3; i++) {
+            void *mem = os->reserve(os->ctx, bytes, align, HELIX_BACKING_HEAP,
+                                    false, "test", &handles[i], &sizes[i]);
+            assert(mem != NULL);
+            starts[i] = (uintptr_t)mem;
+            assert((starts[i] & (align - 1U)) == 0U);
+            assert(starts[i] >= HELIX_COMPRESSED_HEAP_MIN_ADDR);
+            assert(starts[i] + bytes <= (uintptr_t)HELIX_COMPRESSED_HEAP_END_ENC
+                                            << HELIX_COMPRESSED_SHIFT);
+            assert(starts[i] >= helixHeap.heapBase + helixHeap.heapMaxBytes ||
+                   starts[i] + bytes <= helixHeap.heapBase);
+            for (int j = 0; j < i; j++) {
+                assert(starts[i] >= starts[j] + bytes ||
+                       starts[i] + bytes <= starts[j]);
+            }
+            *(volatile char *)mem = 1;
+            ((volatile char *)mem)[bytes - 1U] = 1;
+        }
+        // More than the references reach is refused, not placed elsewhere.
+        void *handle = NULL;
+        size_t size = 0U;
+        assert(os->reserve(os->ctx, (size_t)1U << 37U, align,
+                           HELIX_BACKING_HEAP, false, "test", &handle,
+                           &size) == NULL);
+        // A size that is chosen for the user is lowered to what is free.
+        const size_t reach = (size_t)HELIX_COMPRESSED_MAX_HEAP_BYTES;
+        assert(HelixBackingStore_FitHeap(os, bytes, align) == bytes);
+        const size_t fit = HelixBackingStore_FitHeap(os, reach, align);
+        assert(fit < reach && fit > reach / 2U);
+        void *big = os->reserve(os->ctx, fit, align, HELIX_BACKING_HEAP, false,
+                                "test", &handle, &size);
+        assert(big != NULL);
+        os->unmap(os->ctx, big, fit, handle, size);
+        for (int i = 0; i < 3; i++) {
+            os->unmap(os->ctx, (void *)starts[i], bytes, handles[i], sizes[i]);
+        }
+    }
+#endif
 
     // 2. Encode/decode exact round-trip for NULL, heap, static (when present),
     //    and concurrent multi-threaded off-heap 2-level radix fallback table.
@@ -6018,8 +6080,7 @@ NOINLINE void test_compressed_references_end_to_end(void) {
     if (helixHeap.staticSize >= HELIX_ALLOC_ALIGNMENT) {
         uintptr_t staticAddr = helixHeap.staticBase;
         uint32_t staticEnc = HelixCompressed_Encode(staticAddr);
-        assert(staticEnc >= HELIX_COMPRESSED_STATIC_TAG &&
-               staticEnc < HELIX_COMPRESSED_OFFHEAP_TAG);
+        assert(helixTestIsStaticEnc(staticEnc));
         assert(HelixCompressed_Decode(staticEnc) == staticAddr);
     }
 #else
@@ -6045,8 +6106,7 @@ NOINLINE void test_compressed_references_end_to_end(void) {
         for (int p = 0; p < 2; p++) {
             uint32_t enc = HelixCompressed_Encode(probes[p]);
             assert(!HelixCompressed_IsHeapEnc(enc));
-            assert(enc >= HELIX_COMPRESSED_STATIC_TAG &&
-                   enc < HELIX_COMPRESSED_OFFHEAP_TAG);
+            assert(helixTestIsStaticEnc(enc));
             assert(HelixCompressed_Decode(enc) == probes[p]);
         }
         assert(atomic_load_explicit(&helixHeap.offheapRefCount,

@@ -63,16 +63,27 @@ void HelixCompressedRefs_InitStaticSpan(HelixHeap *heap) {
         sMax = Helix_AlignUp(sMax, HELIX_ALLOC_ALIGNMENT);
         size_t span = (size_t)(sMax - sMin);
         if (span <= HELIX_COMPRESSED_MAX_STATIC_BYTES &&
+#ifdef SCALANATIVE_HELIX_COMPRESSED_ZERO_BASE
+            sMax <= HELIX_COMPRESSED_HEAP_MIN_ADDR) {
+#else
             (sMax <= heap->heapBase ||
              sMin >= heap->heapBase + heap->heapMaxBytes)) {
+#endif
             heap->staticBase = sMin;
             heap->staticSize = span;
         } else {
 #ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+#ifdef SCALANATIVE_HELIX_COMPRESSED_ZERO_BASE
+            GC_LOG_ERROR("Helix GC: static sections end at %p, beyond the 2 "
+                         "GiB that zero-based references need; rebuild with "
+                         "GC_HELIX_ZERO_BASED_REFS=0",
+                         (void *)sMax);
+#else
             GC_LOG_ERROR("Helix GC: static section span (%zu bytes) exceeds "
                          "compressed-ref limit (%zu bytes) or overlaps heap; "
                          "rebuild with GC_HELIX_COMPRESSED_REFS=0",
                          span, (size_t)HELIX_COMPRESSED_MAX_STATIC_BYTES);
+#endif
             _Exit(1);
 #else
             heap->staticBase = sMin;

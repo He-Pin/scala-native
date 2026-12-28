@@ -425,6 +425,69 @@ merge2:
   ret i64 %sum
 }
 
+; 13b. Positive: zero-based compressed ref, which has no base and no null test
+define i64 @lb_cref_zero_base_dup_pos(ptr %slot, i32 %other) gc "statepoint-example" {
+entry:
+  %r1 = load i32, ptr %slot, align 4
+  %z1 = zext i32 %r1 to i64
+  %s1 = shl nuw nsw i64 %z1, 3
+  %d1 = inttoptr i64 %s1 to ptr
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold1, label %merge1
+cold1:
+  %fwd1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot)
+  br label %merge1
+merge1:
+  %m1 = phi ptr [ %d1, %entry ], [ %fwd1, %cold1 ]
+  %r2 = load i32, ptr %slot, align 4
+  %z2 = zext i32 %r2 to i64
+  %s2 = shl nuw nsw i64 %z2, 3
+  %d2 = inttoptr i64 %s2 to ptr
+  br i1 %cond, label %cold2, label %merge2
+cold2:
+  %fwd2 = call ptr @scalanative_GC_helix_load_barrier(ptr %d2, ptr nonnull %slot)
+  br label %merge2
+merge2:
+  %m2 = phi ptr [ %d2, %merge1 ], [ %fwd2, %cold2 ]
+  %val1 = load i64, ptr %m1, align 8
+  %val2 = load i64, ptr %m2, align 8
+  %sum = add i64 %val1, %val2
+  ret i64 %sum
+}
+
+; 13c. Negative: the same with a store to the slot in between
+define i64 @lb_cref_zero_base_store_neg(ptr %slot, i32 %other) gc "statepoint-example" {
+entry:
+  %r1 = load i32, ptr %slot, align 4
+  %z1 = zext i32 %r1 to i64
+  %s1 = shl nuw nsw i64 %z1, 3
+  %d1 = inttoptr i64 %s1 to ptr
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold1, label %merge1
+cold1:
+  %fwd1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot)
+  br label %merge1
+merge1:
+  %m1 = phi ptr [ %d1, %entry ], [ %fwd1, %cold1 ]
+  store i32 %other, ptr %slot, align 4
+  %r2 = load i32, ptr %slot, align 4
+  %z2 = zext i32 %r2 to i64
+  %s2 = shl nuw nsw i64 %z2, 3
+  %d2 = inttoptr i64 %s2 to ptr
+  br i1 %cond, label %cold2, label %merge2
+cold2:
+  %fwd2 = call ptr @scalanative_GC_helix_load_barrier(ptr %d2, ptr nonnull %slot)
+  br label %merge2
+merge2:
+  %m2 = phi ptr [ %d2, %merge1 ], [ %fwd2, %cold2 ]
+  %val1 = load i64, ptr %m1, align 8
+  %val2 = load i64, ptr %m2, align 8
+  %sum = add i64 %val1, %val2
+  ret i64 %sum
+}
+
 ; 14. Positive: Compressed-ref null-check-only LB
 define i1 @lb_cref_nullcheck_pos(ptr %slot) gc "statepoint-example" {
 entry:
@@ -1095,6 +1158,8 @@ check_eq lb_escaping_cmp_neg           "$(count_calls lb_escaping_cmp_neg)"     
 check_eq lb_3pred_real_use_neg         "$(count_calls lb_3pred_real_use_neg)"         2
 check_eq lb_cref_select_dup_pos        "$(count_calls lb_cref_select_dup_pos)"        1
 check_eq lb_cref_and_sext_dup_pos      "$(count_calls lb_cref_and_sext_dup_pos)"      1
+check_eq lb_cref_zero_base_dup_pos     "$(count_calls lb_cref_zero_base_dup_pos)"     1
+check_eq lb_cref_zero_base_store_neg   "$(count_calls lb_cref_zero_base_store_neg)"   2
 check_eq lb_cref_nullcheck_pos         "$(count_calls lb_cref_nullcheck_pos)"         0
 check_eq lb_cref_dup_safepoint_neg     "$(count_calls lb_cref_dup_safepoint_neg)"     2
 check_eq lb_cref_dup_store_neg         "$(count_calls lb_cref_dup_store_neg)"         2
@@ -1115,7 +1180,7 @@ check_eq lb_cref_nullcheck_pin_pos         "$(count_calls lb_cref_nullcheck_pin_
 
 grep -q 'VERIFY FAIL' "$TMP_DIR/stats.txt" && { echo "FAIL: verifier error" >&2; exit 1; }
 grep -q 'lb_elided_nullcheck=4' "$TMP_DIR/stats.txt" || { echo "FAIL: expected lb_elided_nullcheck=4" >&2; exit 1; }
-grep -q 'lb_elided_dup=6' "$TMP_DIR/stats.txt" || { echo "FAIL: expected lb_elided_dup=6" >&2; exit 1; }
+grep -q 'lb_elided_dup=7' "$TMP_DIR/stats.txt" || { echo "FAIL: expected lb_elided_dup=6" >&2; exit 1; }
 
 echo "ALL PASS"
 

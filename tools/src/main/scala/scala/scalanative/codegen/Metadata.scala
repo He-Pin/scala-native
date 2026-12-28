@@ -36,6 +36,7 @@ private[scalanative] class Metadata(
       usesCompactClassRefs,
       usesCompactHeaders,
       compressedRefShiftOpt,
+      usesZeroBasedRefs,
       listsStringLiterals,
       usesMultiShotContinuations,
       config.sanitizer
@@ -64,6 +65,10 @@ private[scalanative] class Metadata(
   final val usesCompressedRefs: Boolean = compressedRefShiftOpt.isDefined
   final val compressedRefShift: Int =
     compressedRefShiftOpt.getOrElse(CompressedReferences.DefaultShift)
+
+  /** See `build.HelixLLVMConfig.usesZeroBasedRefs` */
+  final val usesZeroBasedRefs: Boolean =
+    usesCompressedRefs && build.HelixLLVMConfig.usesZeroBasedRefs(buildConfig)
   final val compressedRefAlignBytes: Int =
     if (usesCompressedRefs) 1 << compressedRefShift
     else platform.sizeOfPtr.toInt

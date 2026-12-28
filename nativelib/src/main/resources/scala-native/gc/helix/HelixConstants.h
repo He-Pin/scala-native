@@ -137,15 +137,40 @@
 #define SCALANATIVE_HELIX_COMPRESSED_SHIFT 3U
 #endif
 #define HELIX_COMPRESSED_SHIFT ((uint32_t)SCALANATIVE_HELIX_COMPRESSED_SHIFT)
-#define HELIX_COMPRESSED_HEAP_MIN_ENC ((uint32_t)0x00100000U)
 #define HELIX_COMPRESSED_STATIC_TAG ((uint32_t)0xF8000000U)
 #define HELIX_COMPRESSED_OFFHEAP_TAG ((uint32_t)0xFFF00000U)
-#define HELIX_COMPRESSED_MAX_HEAP_BYTES                                        \
-    ((uint64_t)(HELIX_COMPRESSED_STATIC_TAG - HELIX_COMPRESSED_HEAP_MIN_ENC)   \
+#ifdef SCALANATIVE_HELIX_COMPRESSED_ZERO_BASE
+// Zero-based references (`codegen.CompressedReferences`): both decode bases
+// are 0, so a reference decodes to `enc << shift` without a load, whatever it
+// refers to, and null needs no test. The sections of a position dependent
+// executable lie below 2 GiB, and the heap is reserved above:
+//   - 0x00000000           : NULL
+//   - .. below 2 GiB       : static binary sections
+//   - 2 GiB .. OFFHEAP_TAG : GC heap (up to ~30 GiB / ~62 GiB)
+//   - 0xFFF00000..         : off-heap dynamic table, as above
+#define HELIX_COMPRESSED_HEAP_MIN_ADDR ((uintptr_t)1U << 31U)
+#define HELIX_COMPRESSED_HEAP_MIN_ENC                                          \
+    ((uint32_t)(HELIX_COMPRESSED_HEAP_MIN_ADDR >> HELIX_COMPRESSED_SHIFT))
+#define HELIX_COMPRESSED_HEAP_END_ENC HELIX_COMPRESSED_OFFHEAP_TAG
+#define HELIX_COMPRESSED_MAX_STATIC_BYTES HELIX_COMPRESSED_HEAP_MIN_ADDR
+// What references with bases reach. A larger heap size that was asked for is
+// an error, one between the two limits is lowered to what is in reach here.
+#define HELIX_COMPRESSED_MAX_ASKED_HEAP_BYTES                                  \
+    ((uint64_t)(HELIX_COMPRESSED_STATIC_TAG - (uint32_t)0x00100000U)           \
      << HELIX_COMPRESSED_SHIFT)
+#else
+#define HELIX_COMPRESSED_HEAP_MIN_ENC ((uint32_t)0x00100000U)
+#define HELIX_COMPRESSED_HEAP_END_ENC HELIX_COMPRESSED_STATIC_TAG
 #define HELIX_COMPRESSED_MAX_STATIC_BYTES                                      \
     ((uint64_t)(HELIX_COMPRESSED_OFFHEAP_TAG - HELIX_COMPRESSED_STATIC_TAG)    \
      << HELIX_COMPRESSED_SHIFT)
+#endif
+#define HELIX_COMPRESSED_MAX_HEAP_BYTES                                        \
+    ((uint64_t)(HELIX_COMPRESSED_HEAP_END_ENC - HELIX_COMPRESSED_HEAP_MIN_ENC) \
+     << HELIX_COMPRESSED_SHIFT)
+#ifndef HELIX_COMPRESSED_MAX_ASKED_HEAP_BYTES
+#define HELIX_COMPRESSED_MAX_ASKED_HEAP_BYTES HELIX_COMPRESSED_MAX_HEAP_BYTES
+#endif
 #define HELIX_COMPRESSED_OFFHEAP_MAX_SLOTS                                     \
     ((size_t)(0x100000000ULL - (uint64_t)HELIX_COMPRESSED_OFFHEAP_TAG))
 #define HELIX_REF_OFFSET_WIDE_BIT ((int32_t)0x40000000)

@@ -59,6 +59,8 @@ jobs:
           ./scripts/test-helix-c.sh --sched-seed 0x20261228
           ./scripts/test-helix-c.sh --compressed
           ./scripts/test-helix-c.sh --compressed-shift4
+          ./scripts/test-helix-c.sh --compressed --zero-based
+          ./scripts/test-helix-c.sh --compressed-shift4 --zero-based
           ./scripts/test-helix-c.sh --lsan
           ./scripts/test-helix-c.sh --lsan --compressed
           ./scripts/test-helix-c.sh --ubsan

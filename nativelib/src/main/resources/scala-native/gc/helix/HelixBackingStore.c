@@ -118,6 +118,39 @@ static void *helixBsMapTagged(size_t size, HelixBackingKind kind) {
     return (void *)memoryMap(size);
 }
 
+#ifdef SCALANATIVE_HELIX_COMPRESSED_ZERO_BASE
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+// Maps the heap where zero-based references reach it: at the lowest free
+// range from 2 GiB up. In a position dependent process nothing else is mapped
+// there, because the kernel places libraries and stacks far above.
+static void *helixBsMapLowHeap(size_t size, size_t alignment) {
+    const uintptr_t end = (uintptr_t)HELIX_COMPRESSED_HEAP_END_ENC
+                          << HELIX_COMPRESSED_SHIFT;
+    const uintptr_t minStep = (uintptr_t)64U << 20U;
+    const uintptr_t step = alignment > minStep ? alignment : minStep;
+    int savedErrno = errno;
+    for (uintptr_t at = Helix_AlignUp(HELIX_COMPRESSED_HEAP_MIN_ADDR, step);
+         at < end && size <= end - at; at += step) {
+        void *mem = mmap((void *)at, size, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE |
+                             MAP_FIXED_NOREPLACE,
+                         -1, 0);
+        if (mem == (void *)at) {
+            errno = savedErrno;
+            return mem;
+        }
+        // Kernels before 4.17 take the address as a hint only.
+        if (mem != MAP_FAILED) {
+            (void)munmap(mem, size);
+        }
+    }
+    errno = savedErrno;
+    return NULL;
+}
+#endif
+
 static void *helixOsReserve(void *ctx, size_t size, size_t alignment,
                             HelixBackingKind kind, bool thpEnabled,
                             const char *tag, void **outRawHandle,
@@ -134,6 +167,30 @@ static void *helixOsReserve(void *ctx, size_t size, size_t alignment,
                                      &rounded, &effAlign, &thpLen)) {
         return NULL;
     }
+#ifdef SCALANATIVE_HELIX_COMPRESSED_ZERO_BASE
+    if (kind == HELIX_BACKING_HEAP) {
+        void *mem = helixBsMapLowHeap(rounded, effAlign);
+        if (mem == NULL) {
+            GC_LOG_ERROR(
+                "Helix GC: no free range of %zu MiB between 2 and %zu GiB for "
+                "a heap with zero-based references; lower "
+                "GC_MAXIMUM_HEAP_SIZE or rebuild with "
+                "GC_HELIX_ZERO_BASED_REFS=0 (needed with a sanitizer)",
+                rounded >> 20,
+                ((size_t)HELIX_COMPRESSED_HEAP_END_ENC
+                 << HELIX_COMPRESSED_SHIFT) >>
+                    30);
+            return NULL;
+        }
+        helixBsTagAnonVma(mem, rounded, tag);
+        helixBsHintHugePages(mem, thpLen);
+        if (outRawHandle != NULL)
+            *outRawHandle = mem;
+        if (outRawSize != NULL)
+            *outRawSize = rounded;
+        return mem;
+    }
+#endif
     if (effAlign <= pageSize) {
         void *mem = helixBsMapTagged(rounded, kind);
         if (mem == NULL) {
@@ -472,6 +529,31 @@ const HelixBackingStore *HelixBackingStore_DefaultOS(void) {
     return &helixOsBackingStore;
 #endif
 }
+
+#ifdef SCALANATIVE_HELIX_COMPRESSED_ZERO_BASE
+size_t HelixBackingStore_FitHeap(const HelixBackingStore *store, size_t size,
+                                 size_t alignment) {
+    if (store == NULL || store->reserve != helixOsReserve) {
+        return size;
+    }
+    const size_t smallest = (size_t)64U << 20;
+    for (size_t fit = size; fit >= smallest; fit -= fit / 8U) {
+        const size_t rounded = Helix_AlignUp(fit, alignment);
+        void *mem = helixBsMapLowHeap(rounded, alignment);
+        if (mem != NULL) {
+            (void)munmap(mem, rounded);
+            if (fit != size) {
+                GC_LOG_WARN("Helix GC: maximum heap size lowered from %zu to "
+                            "%zu MiB, the largest free range in the reach of "
+                            "zero-based references",
+                            size >> 20, fit >> 20);
+            }
+            return fit;
+        }
+    }
+    return size;
+}
+#endif
 
 void HelixBackingStore_SetDefault(const HelixBackingStore *store) {
     atomic_store_explicit(&helixActiveBackingStore, store,

@@ -1837,7 +1837,7 @@ NOINLINE void test_wave2b2_span_ring_simd_filter_checkmark_and_histogram(void) {
     {
         uint64_t rng = 0x58B22B2ULL;
         const uint32_t minEnc = HELIX_COMPRESSED_HEAP_MIN_ENC;
-        const uint32_t limit = HELIX_COMPRESSED_STATIC_TAG - minEnc;
+        const uint32_t limit = HELIX_COMPRESSED_HEAP_END_ENC - minEnc;
 #if UINTPTR_MAX == UINT64_MAX
         const uintptr_t fakeDecodeBase = 0x100000000ULL;
 #else
@@ -1857,7 +1857,7 @@ NOINLINE void test_wave2b2_span_ring_simd_filter_checkmark_and_histogram(void) {
                     uint32_t kind = (uint32_t)((x >> 8) & 3U);
                     line[k] = (kind == 0U)   ? 0U
                               : (kind == 1U) ? (minEnc - 1U)
-                              : (kind == 2U) ? HELIX_COMPRESSED_STATIC_TAG
+                              : (kind == 2U) ? HELIX_COMPRESSED_HEAP_END_ENC
                                              : HELIX_COMPRESSED_OFFHEAP_TAG;
                 }
             }
@@ -3255,8 +3255,7 @@ NOINLINE void test_pr5430_runtime_class_pool_compressed_refs_and_roots(void) {
     uint32_t offheapBefore =
         atomic_load_explicit(&heap->offheapRefCount, memory_order_acquire);
     uint32_t enc = HelixCompressed_Encode(rtAddr);
-    assert(enc >= HELIX_COMPRESSED_STATIC_TAG &&
-           enc < HELIX_COMPRESSED_OFFHEAP_TAG);
+    assert(helixTestIsStaticEnc(enc));
     assert(HelixCompressed_Decode(enc) == rtAddr);
     assert(atomic_load_explicit(&heap->offheapRefCount, memory_order_acquire) ==
            offheapBefore);

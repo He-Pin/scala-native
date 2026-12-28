@@ -232,6 +232,7 @@ class LLVMOptionsTest {
       "GC_HELIX_LOOP_RAW_ADDRESSES" -> "0",
       "GC_HELIX_IMPLICIT_NULL_CHECKS" -> "0",
       "GC_HELIX_COMPACT_STACK_MAPS" -> "0",
+      "GC_HELIX_ZERO_BASED_REFS" -> "0",
       "HELIX_SP_LATE_CSE" -> "0",
       "HELIX_SP_DECODE_FOLD" -> "0",
       "HELIX_SP_FRESH_FOLD" -> "0",
@@ -617,6 +618,74 @@ class LLVMOptionsTest {
         on
       )
     )
+  }
+
+  @Test def zeroBasedReferencesOnlyInPositionDependentLinuxExecutables(): Unit = {
+    import scala.scalanative.codegen.CompressedReferences
+    def app(triple: String)(f: NativeConfig => NativeConfig) =
+      config(c => f(c.withGC(GC.helix).withTargetTriple(triple)))
+    def linuxWith(f: NativeConfig => NativeConfig) =
+      app("x86_64-unknown-linux-gnu")(f)
+    val linux = linuxWith(identity)
+    val postOpt = "GC_HELIX_POST_OPT_SP" -> "1"
+    val byDefault = envOf(postOpt)
+    def uses(c: Config, env: String => Option[String]) = {
+      val used = HelixLLVMConfig.usesZeroBasedRefs(c, env)
+      // The runtime places the heap for them exactly when code relies on it.
+      assertEquals(
+        used,
+        HelixLLVMConfig
+          .cLangOptions(c, env)
+          .contains(s"-D${CompressedReferences.CZeroBaseDefine}")
+      )
+      if (used)
+        assertTrue(LLVM.platformLinkFlags(c, env).contains("-no-pie"))
+      used
+    }
+
+    assertTrue(uses(linux, byDefault))
+    assertTrue(uses(app("aarch64-unknown-linux-gnu")(identity), byDefault))
+    assertTrue(uses(linux, envOf(postOpt, "GC_HELIX_ZERO_BASED_REFS" -> "1")))
+    assertFalse(uses(linux, envOf(postOpt, "GC_HELIX_ZERO_BASED_REFS" -> "0")))
+    // An executable that may be linked elsewhere, and one of another system.
+    assertFalse(uses(linux, envOf()))
+    assertFalse(uses(app("arm64-apple-macosx11.0.0")(identity), byDefault))
+    assertFalse(uses(config(_.withGC(GC.immix)), byDefault))
+    Seq(BuildTarget.LibraryDynamic, BuildTarget.LibraryStatic).foreach {
+      target =>
+        assertFalse(uses(linuxWith(_.withBuildTarget(target)), byDefault))
+    }
+    Seq("-pie", "-static-pie", "-Wl,-pie", "-Wl,-z,now,--pie").foreach { pie =>
+      assertFalse(uses(linuxWith(_.withLinkingOptions(Seq(pie))), byDefault))
+    }
+    // The shadow memory of a sanitizer is where the heap would be.
+    assertFalse(
+      uses(linuxWith(_.withSanitizer(Sanitizer.AddressSanitizer)), byDefault)
+    )
+    for (f <- Seq("-fsanitize=address", "-fsanitize=undefined,thread")) {
+      assertFalse(uses(linuxWith(_.withCompileOptions(Seq(f))), byDefault))
+      assertFalse(uses(linuxWith(_.withLinkingOptions(Seq(f))), byDefault))
+    }
+    // A heap that the references would not reach.
+    def heapOf(size: MemorySize) =
+      linuxWith(_.withGarbageCollectorConfig(_.withMaxHeapSize(size)))
+    assertTrue(uses(heapOf(MemorySize.gb(29)), byDefault))
+    assertFalse(uses(heapOf(MemorySize.gb(30)), byDefault))
+    // Without compressed references there is nothing to base.
+    assertFalse(
+      uses(linux, envOf(postOpt, "GC_HELIX_COMPRESSED_REFS" -> "0"))
+    )
+
+    // The heap ends where the entries of the off-heap table begin.
+    for (shift <- Seq(3, 4)) {
+      val reach = CompressedReferences.maxZeroBasedHeapBytes(shift)
+      assertTrue(reach > 0L)
+      assertTrue(reach <= CompressedReferences.maxHeapBytesForShift(shift))
+      assertEquals(
+        CompressedReferences.OffheapTag,
+        ((CompressedReferences.ZeroBasedHeapMinAddress + reach) >>> shift).toInt
+      )
+    }
   }
 
   @Test def postOptStatepointAllowsLtoWithLldOnLinux(): Unit = {

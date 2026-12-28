@@ -196,6 +196,19 @@ void quiesceBgGcEnd(void);
 void dirtyAndDiscardLifecycles(void);
 void verifyStartupLazyInvariantsImmediatelyAfterInit(void);
 
+#if UINTPTR_MAX == UINT64_MAX
+// Whether `enc` refers to a static object: neither to the heap nor to an entry
+// of the off-heap table.
+static inline bool helixTestIsStaticEnc(uint32_t enc) {
+#ifdef SCALANATIVE_HELIX_COMPRESSED_ZERO_BASE
+    return enc != 0U && enc < HELIX_COMPRESSED_HEAP_MIN_ENC;
+#else
+    return enc >= HELIX_COMPRESSED_STATIC_TAG &&
+           enc < HELIX_COMPRESSED_OFFHEAP_TAG;
+#endif
+}
+#endif
+
 static inline void *helixTestAlignedCalloc(size_t align, size_t bytes) {
     const size_t rounded = ((bytes + align - 1U) / align) * align;
     void *p = aligned_alloc(align, rounded);

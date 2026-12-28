@@ -390,13 +390,13 @@ static inline uint32_t HelixSimd_InHeapMask4(const uintptr_t vals[4],
 
 // 4-wide 32-bit compressed reference filter: returns a 4-bit mask where bit `k`
 // is 1 iff `HELIX_COMPRESSED_HEAP_MIN_ENC <= vals[k] <
-// HELIX_COMPRESSED_STATIC_TAG` (i.e. non-null GC heap reference). Runs in a
+// HELIX_COMPRESSED_HEAP_END_ENC` (i.e. non-null GC heap reference). Runs in a
 // single 128-bit NEON / SSE2 register with zero base/size loads (2x fewer DRAM
 // cache lines than wide 64-bit Object[] marking).
 static inline uint32_t HelixSimd_InHeapMask4Compressed(const uint32_t vals[4]) {
     const uint32_t minEnc = HELIX_COMPRESSED_HEAP_MIN_ENC;
     const uint32_t limit =
-        HELIX_COMPRESSED_STATIC_TAG - HELIX_COMPRESSED_HEAP_MIN_ENC;
+        HELIX_COMPRESSED_HEAP_END_ENC - HELIX_COMPRESSED_HEAP_MIN_ENC;
 #if defined(HELIX_SIMD_NEON)
     uint32x4_t v = vld1q_u32(vals);
     uint32x4_t base = vdupq_n_u32(minEnc);
@@ -433,7 +433,7 @@ static inline uint32_t HelixSimd_InHeapMask4Compressed(const uint32_t vals[4]) {
 // 16-wide full 64B cache-line 32-bit compressed reference FilterNil:
 // returns a 16-bit mask where bit `k` is 1 iff `vals[k]` is an in-heap non-null
 // compressed reference (`HELIX_COMPRESSED_HEAP_MIN_ENC <= vals[k] <
-// HELIX_COMPRESSED_STATIC_TAG`). Processes 16 compressed refs (64 bytes) per
+// HELIX_COMPRESSED_HEAP_END_ENC`). Processes 16 compressed refs (64 bytes) per
 // cycle group:
 //   - ARM64 NEON: 4 x uint32x4_t loads + zero-hit early exit (`vmaxvq_u32`) +
 //     `vuzp1q_u16` narrowing bitmask extraction (0 cross-bank GPR transfers on
@@ -444,7 +444,7 @@ static inline uint32_t
 HelixSimd_InHeapMask16Compressed(const uint32_t vals[16]) {
     const uint32_t minEnc = HELIX_COMPRESSED_HEAP_MIN_ENC;
     const uint32_t limit =
-        HELIX_COMPRESSED_STATIC_TAG - HELIX_COMPRESSED_HEAP_MIN_ENC;
+        HELIX_COMPRESSED_HEAP_END_ENC - HELIX_COMPRESSED_HEAP_MIN_ENC;
 #if defined(HELIX_SIMD_NEON)
     uint32x4_t v0 = vld1q_u32(vals + 0U);
     uint32x4_t v1 = vld1q_u32(vals + 4U);

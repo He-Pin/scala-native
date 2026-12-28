@@ -4,9 +4,10 @@ package build
 import java.nio.file.{Files, Path, Paths}
 
 import scala.scalanative.build.IO.RichPath
+import scala.scalanative.codegen.CompressedReferences
 
 /** Helix, precise-stack, and statepoint compile/link flags and cache keys. */
-private[build] object HelixLLVMConfig {
+private[scalanative] object HelixLLVMConfig {
 
   val stackFrameBundledRelDir: Path =
     Paths.get("gc", "shared", "stackslice")
@@ -257,6 +258,7 @@ private[build] object HelixLLVMConfig {
       if (config.gc == GC.helix)
         // The null checks also depend on how the program is linked.
         Some(usesImplicitNullChecks(config, env).toString) +:
+        Some(usesZeroBasedRefs(config, env).toString) +:
           helixTuningEnvNames.map(env(_).map(_.trim))
       else Nil
     (postOpt, sp, sf, sfsDir, optimizer, spPlugin, optPlugin, tuning)
@@ -273,6 +275,7 @@ private[build] object HelixLLVMConfig {
     "GC_HELIX_LOOP_RAW_ADDRESSES",
     "GC_HELIX_IMPLICIT_NULL_CHECKS",
     "GC_HELIX_COMPACT_STACK_MAPS",
+    "GC_HELIX_ZERO_BASED_REFS",
     "HELIX_SP_LATE_CSE",
     "HELIX_SP_DECODE_FOLD",
     "HELIX_SP_FRESH_FOLD",
@@ -406,19 +409,62 @@ private[build] object HelixLLVMConfig {
       isHelixPostOptStatepointEnabled(config, env) &&
       compilerConfig.buildTarget == BuildTarget.Application &&
       compilerConfig.lto == LTO.None &&
-      compilerConfig.sanitizer.isEmpty &&
+      !usesSanitizer(config) &&
       !config.linkingOptions.exists(losesFaultMaps)
   }
+
+  /** Whether compressed references are zero-based: the address of an object,
+   *  shifted, for static objects as well as for those in the heap.
+   *
+   *  Reading one is then a shift, with no base to load and add, no range to
+   *  tell static objects by, and no test for null. The runtime reserves the
+   *  heap at a low address for it, see `codegen.CompressedReferences`. That
+   *  needs an executable whose own sections are below the heap, which is one
+   *  that is linked with `-no-pie`, and an address space without a sanitizer's
+   *  shadow memory in that place.
+   *
+   *  `GC_HELIX_ZERO_BASED_REFS=0` keeps the bases.
+   */
+  def usesZeroBasedRefs(
+      config: Config,
+      env: String => Option[String] = sys.env.get
+  ): Boolean = {
+    val compilerConfig = config.compilerConfig
+    def heapIsInReach(shift: Int): Boolean =
+      GarbageCollectorConfig.Settings
+        .resolve(compilerConfig, env)
+        .values
+        .maxHeapSize
+        .forall(_.bytes <= CompressedReferences.maxZeroBasedHeapBytes(shift))
+    env("GC_HELIX_ZERO_BASED_REFS").map(_.trim).forall { v =>
+      v.isEmpty || isTruthyEnv(v)
+    } &&
+      config.targetsLinux &&
+      isHelixPostOptStatepointEnabled(config, env) &&
+      compilerConfig.buildTarget == BuildTarget.Application &&
+      !usesSanitizer(config) &&
+      !config.linkingOptions.exists(isPieOption) &&
+      CompressedReferences.shiftFor(compilerConfig, env).exists(heapIsInReach)
+  }
+
+  private def usesSanitizer(config: Config): Boolean =
+    config.compilerConfig.sanitizer.nonEmpty ||
+      (config.compileOptions ++ config.linkingOptions)
+        .exists(_.startsWith("-fsanitize="))
 
   // LLVM lists the accesses with absolute addresses in a section that is not
   // writable, which older linkers leave unrelocated in a position independent
   // executable.
   private def losesFaultMaps(linkingOption: String): Boolean =
     linkingOption.contains("gc-sections") ||
-      linkingOption.contains("dead_strip") ||
-      linkingOption == "-pie" || linkingOption == "-static-pie" ||
+      linkingOption.contains("dead_strip") || isPieOption(linkingOption)
+
+  private def isPieOption(linkingOption: String): Boolean =
+    linkingOption == "-pie" || linkingOption == "-static-pie" ||
       linkingOption.startsWith("-Wl,") &&
-        linkingOption.split(',').exists(o => o == "-pie" || o == "--pie")
+        linkingOption.split(',').exists { o =>
+          o == "-pie" || o == "--pie" || o == "--pic-executable"
+        }
 
   /** Pass-plugin and code generation flags for LLVM IR compilation when stack
    *  maps are enabled.
@@ -469,7 +515,11 @@ private[build] object HelixLLVMConfig {
       if (usesImplicitNullChecks(config, env))
         Seq("-DSCALANATIVE_IMPLICIT_NULL_CHECKS")
       else Nil
-    spFlags ++ sfDefine ++ nullCheckDefine ++
+    val zeroBaseDefine =
+      if (usesZeroBasedRefs(config, env))
+        Seq(s"-D${CompressedReferences.CZeroBaseDefine}")
+      else Nil
+    spFlags ++ sfDefine ++ nullCheckDefine ++ zeroBaseDefine ++
       preciseStackCompileFlags(config, env)
   }
 

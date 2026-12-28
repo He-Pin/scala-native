@@ -311,7 +311,7 @@ private:
   }
 
   // The 32-bit values that a reference is encoded into, and those that are
-  // decoded: `base + (zext(ref) << 3)`.
+  // decoded: `base + (zext(ref) << 3)`, or without a base.
   void followCompressed() {
     using namespace llvm;
     using namespace llvm::PatternMatch;
@@ -334,8 +334,23 @@ private:
     for (Instruction &I : instructions(F)) {
       if (!Reachable.count(I.getParent())) continue;
       Value *L, *R, *Ref;
-      if (!match(&I, m_Add(m_Value(L), m_Value(R)))) continue;
       auto Decoded = m_Shl(m_ZExt(m_Value(Ref)), m_SpecificInt(3));
+      if (isa<IntToPtrInst>(I)) {
+        // A zero-based reference: the shift can be merged with others.
+        SmallVector<Value *, 4> Addresses{I.getOperand(0)};
+        SmallPtrSet<Value *, 8> Merged;
+        while (!Addresses.empty()) {
+          Value *A = Addresses.pop_back_val();
+          if (match(A, Decoded)) {
+            Work.push_back(Ref);
+          } else if (auto *M = dyn_cast<Instruction>(A);
+                     M && isMerge(M) && Merged.insert(M).second) {
+            addressOperands(M, Addresses);
+          }
+        }
+        continue;
+      }
+      if (!match(&I, m_Add(m_Value(L), m_Value(R)))) continue;
       if ((isHeapBase(L) && match(R, Decoded)) ||
           (isHeapBase(R) && match(L, Decoded))) {
         Work.push_back(Ref);

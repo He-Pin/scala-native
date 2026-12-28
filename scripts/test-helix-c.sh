@@ -4,6 +4,7 @@ set -euo pipefail
 MODE="default"
 COMPRESSED=0
 COMPRESSED_SHIFT=3
+COMPRESSED_ZERO_BASE=0
 STACKFRAME=0
 PRECISE_STACK=0
 EXEC_MODE="auto"
@@ -23,6 +24,7 @@ while [[ $# -gt 0 ]]; do
     --ubsan)             MODE="ubsan"; shift ;;
     --compressed)        COMPRESSED=1; COMPRESSED_SHIFT=3; shift ;;
     --compressed-shift4) COMPRESSED=1; COMPRESSED_SHIFT=4; shift ;;
+    --zero-based)        COMPRESSED_ZERO_BASE=1; shift ;;
     --stackframe)        STACKFRAME=1; shift ;;
     --precise-stack)     PRECISE_STACK=1; shift ;;
     --parallel)          EXEC_MODE="parallel"; shift ;;
@@ -225,6 +227,17 @@ fi
 if [[ "$COMPRESSED" -eq 1 ]]; then
   CFG_FLAGS+=(-DSCALANATIVE_HELIX_COMPRESSED_REFS=1 "-DSCALANATIVE_HELIX_COMPRESSED_SHIFT=${COMPRESSED_SHIFT}")
 fi
+if [[ "$COMPRESSED_ZERO_BASE" -eq 1 ]]; then
+  # The heap is at a low address, where sanitizers keep their shadow memory,
+  # and above the sections of a position dependent executable.
+  if [[ "$COMPRESSED" -eq 0 || "$(uname -s)" != "Linux" ]] ||
+     [[ "$MODE" != "default" && "$MODE" != "ubsan" ]]; then
+    echo "ERROR: --zero-based needs --compressed or --compressed-shift4, Linux, and no address space sanitizer" >&2
+    exit 2
+  fi
+  CFG_FLAGS+=(-DSCALANATIVE_HELIX_COMPRESSED_ZERO_BASE=1)
+  LINK_FLAGS+=(-no-pie)
+fi
 if [[ "$STACKFRAME" -eq 1 ]]; then
   CFG_FLAGS+=(
     -DSCALANATIVE_HELIX_STATEPOINT
@@ -284,7 +297,7 @@ if [[ "$USE_CACHE" -eq 1 ]]; then
   else
     CFG_HASH="$(printf '%s' "$KEY_RAW" | cksum | awk '{print $1}')"
   fi
-  OBJDIR="$BUILD_TMP_BASE/helix_c_cache/${MODE}_c${COMPRESSED}s${COMPRESSED_SHIFT}f${STACKFRAME}p${PRECISE_STACK}_${CFG_HASH}"
+  OBJDIR="$BUILD_TMP_BASE/helix_c_cache/${MODE}_c${COMPRESSED}s${COMPRESSED_SHIFT}z${COMPRESSED_ZERO_BASE}f${STACKFRAME}p${PRECISE_STACK}_${CFG_HASH}"
 else
   OBJDIR="$TMPWORK/obj"
 fi
@@ -309,6 +322,9 @@ obj_is_fresh() {
 LABEL="$MODE"
 if [[ "$COMPRESSED" -eq 1 ]]; then
   LABEL="${LABEL}+compressed(shift=${COMPRESSED_SHIFT})"
+fi
+if [[ "$COMPRESSED_ZERO_BASE" -eq 1 ]]; then
+  LABEL="${LABEL}+zero-based"
 fi
 if [[ "$STACKFRAME" -eq 1 ]]; then
   LABEL="${LABEL}+stackframe"

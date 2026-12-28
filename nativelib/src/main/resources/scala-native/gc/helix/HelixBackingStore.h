@@ -124,6 +124,12 @@ const HelixBackingStore *HelixBackingStore_DefaultOS(void);
 
 // Override or restore (`store == NULL`) the active backing store used by
 // subsequent `HelixHeap_Init()` calls.
+#ifdef SCALANATIVE_HELIX_COMPRESSED_ZERO_BASE
+// The part of `size` for which the operating system has a free range that
+// zero-based references reach. Other stores place the heap themselves.
+size_t HelixBackingStore_FitHeap(const HelixBackingStore *store, size_t size,
+                                 size_t alignment);
+#endif
 void HelixBackingStore_SetDefault(const HelixBackingStore *store);
 const HelixBackingStore *HelixBackingStore_GetDefault(void);
 

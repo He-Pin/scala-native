@@ -8,17 +8,21 @@ package codegen
 private[scalanative] final class HelixCompressedLowering(
     meta: Metadata,
     programAnalysis: () => HelixLoweringAnalysis,
-    lateCompressedRefsOverride: Option[Boolean] = None
+    lateCompressedRefsOverride: Option[Boolean] = None,
+    zeroBasedRefsOverride: Option[Boolean] = None
 ) {
   import HelixBarriers._
 
   private val elidePinRefReg: Boolean = HelixStatepointGate.shouldElidePinRefReg(meta)
 
-  /** Boundaries that would be pinned call a late helper instead, see [[HelixStatepointGate.useLateCompressedRefs]]. The override exists for unit tests, which
+  /** Boundaries that would be pinned call a late helper instead, see [[HelixStatepointGate.useLateCompressedRefs]]. The overrides exist for unit tests, which
    *  cannot set the process environment.
    */
   private val lateCompressedRefs: Boolean =
     lateCompressedRefsOverride.getOrElse(HelixStatepointGate.useLateCompressedRefs(meta))
+
+  private val zeroBasedRefs: Boolean =
+    zeroBasedRefsOverride.getOrElse(meta.usesZeroBasedRefs)
 
   /** Lowers managed-reference atomic intrinsics (`atomic_{load,store,exchange,compare_exchange}_*_ref`) directly to the compressed-slot runtime entrypoints
    *  when compressed references are enabled. Returns `true` if handled.
@@ -341,10 +345,20 @@ private[scalanative] final class HelixCompressedLowering(
       conv(nir.Conv.Inttoptr, nir.Type.Ptr, finalAddr, unwind)
     }
 
-    if (shape == LateRefHelper.HeapOnly) {
-      decodeHeapOnly()
-    } else if (shape == LateRefHelper.HeapOrStatic) {
-      decodeHeapOrStatic()
+    // The shift of a zero-based reference. Null decodes to null, and no bit of
+    // the reference is lost.
+    def decodeZeroBased(): nir.Val = {
+      val enc64 = conv(nir.Conv.Zext, sizeTy, enc, unwind)
+      conv(nir.Conv.Inttoptr, nir.Type.Ptr, bin(nir.Bin.Shl, sizeTy, enc64, shiftVal, unwind), unwind)
+    }
+
+    def decodeInReach(): nir.Val =
+      if (zeroBasedRefs) decodeZeroBased()
+      else if (shape == LateRefHelper.HeapOnly) decodeHeapOnly()
+      else decodeHeapOrStatic()
+
+    if (shape != LateRefHelper.Any) {
+      decodeInReach()
     } else {
       val isOffheap = comp(
         nir.Comp.Uge,
@@ -360,7 +374,7 @@ private[scalanative] final class HelixCompressedLowering(
       branch(isOffheap, nir.Next(slowL), nir.Next(fastL))
 
       label(fastL)
-      val fastPtr = decodeHeapOrStatic()
+      val fastPtr = decodeInReach()
       jump(nir.Next.Label(doneL, Seq(fastPtr)))
 
       label(slowL)
@@ -461,6 +475,7 @@ private[scalanative] final class HelixCompressedLowering(
       if (storeVal.ty == nir.Type.Ptr) storeVal
       else conv(nir.Conv.Bitcast, nir.Type.Ptr, storeVal, unwind)
     val addr = conv(nir.Conv.Ptrtoint, sizeTy, rawPtr, unwind)
+    if (zeroBasedRefs) return genEncodeZeroBased(buf, addr, unwind)
     val staticDecBase = load(
       sizeTy,
       genHelixStateFieldPtr(buf, GCHelixStateStaticDecodeBaseIdx, unwind),
@@ -476,6 +491,20 @@ private[scalanative] final class HelixCompressedLowering(
         unwind
       )
     conv(nir.Conv.Trunc, nir.Type.Int, shifted, unwind)
+  }
+
+  /** The encode of any address in reach of zero-based references, null included. */
+  private def genEncodeZeroBased(
+      buf: nir.InstructionBuilder,
+      addr: nir.Val,
+      unwind: => nir.Next
+  )(implicit
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): nir.Val = {
+    val shifted =
+      buf.bin(nir.Bin.Lshr, nir.Type.Size, addr, nir.Val.Size(meta.compressedRefShift), unwind)
+    buf.conv(nir.Conv.Trunc, nir.Type.Int, shifted, unwind)
   }
 
   /** The encode itself, `Ptr -> uint32_t`, of a reference of the given [[HelixBarriers.LateRefHelper]] shape. */
@@ -510,7 +539,9 @@ private[scalanative] final class HelixCompressedLowering(
 
     val addr = conv(nir.Conv.Ptrtoint, sizeTy, rawPtr, unwind)
 
-    if (shape == LateRefHelper.HeapOnly) {
+    if (zeroBasedRefs && shape != LateRefHelper.Any) {
+      genEncodeZeroBased(buf, addr, unwind)
+    } else if (shape == LateRefHelper.HeapOnly) {
       val heapDecBase = loadHeapDecBase()
       val diff = bin(nir.Bin.Isub, sizeTy, addr, heapDecBase, unwind)
       val shifted = bin(nir.Bin.Lshr, sizeTy, diff, shiftVal, unwind)
@@ -570,10 +601,14 @@ private[scalanative] final class HelixCompressedLowering(
       branch(inHeap, nir.Next(fastL), nir.Next(nonHeapL))
 
       label(fastL)
-      val heapDecBase = loadHeapDecBase()
-      val diff = bin(nir.Bin.Isub, sizeTy, addr, heapDecBase, unwind)
-      val shifted = bin(nir.Bin.Lshr, sizeTy, diff, shiftVal, unwind)
-      val fastEnc = conv(nir.Conv.Trunc, nir.Type.Int, shifted, unwind)
+      val fastEnc =
+        if (zeroBasedRefs) genEncodeZeroBased(buf, addr, unwind)
+        else {
+          val heapDecBase = loadHeapDecBase()
+          val diff = bin(nir.Bin.Isub, sizeTy, addr, heapDecBase, unwind)
+          val shifted = bin(nir.Bin.Lshr, sizeTy, diff, shiftVal, unwind)
+          conv(nir.Conv.Trunc, nir.Type.Int, shifted, unwind)
+        }
       jump(nir.Next.Label(doneL, Seq(fastEnc)))
 
       label(nonHeapL)

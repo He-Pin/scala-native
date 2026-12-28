@@ -175,6 +175,41 @@ define i64 @decode_left(ptr %slot) gc "statepoint-example" {
   ret i64 %v
 }
 
+; The same with zero-based references, whose address is only shifted.
+define i64 @decode_zero_left(ptr %slot) gc "statepoint-example" {
+  %n = load i32, ptr %slot
+  %t = call token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 0, i32 0, ptr elementtype(void ()) @stop, i32 0, i32 0, i32 0, i32 0)
+  %w = zext i32 %n to i64
+  %s = shl i64 %w, 3
+  %p = inttoptr i64 %s to ptr
+  %v = load i64, ptr %p
+  ret i64 %v
+}
+
+define i64 @decode_zero_merged(ptr %slot, i1 %c, i64 %plain) gc "statepoint-example" {
+  %n = load i32, ptr %slot
+  %t = call token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 0, i32 0, ptr elementtype(void ()) @stop, i32 0, i32 0, i32 0, i32 0)
+  br i1 %c, label %yes, label %done
+yes:
+  %w = zext i32 %n to i64
+  %s = shl i64 %w, 3
+  br label %done
+done:
+  %a = phi i64 [ %plain, %0 ], [ %s, %yes ]
+  %p = inttoptr i64 %a to ptr
+  %v = load i64, ptr %p
+  ret i64 %v
+}
+
+define void @encode_zero_left(ptr addrspace(1) %o, ptr %slot) gc "statepoint-example" {
+  %i = ptrtoint ptr addrspace(1) %o to i64
+  %s = lshr i64 %i, 3
+  %n = trunc i64 %s to i32
+  %t = call token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 0, i32 0, ptr elementtype(void ()) @stop, i32 0, i32 0, i32 0, i32 0)
+  store i32 %n, ptr %slot
+  ret void
+}
+
 ; Encoded before the statepoint and stored after it.
 define void @encode_left(ptr addrspace(1) %o, ptr %slot) gc "statepoint-example" {
   %base = load i64, ptr getelementptr (%state, ptr @scalanative_GC_helix_state, i64 0, i32 2)
@@ -325,6 +360,9 @@ expect_kinds by_hand plain_other_pinned ref
 expect_kinds by_hand int_left raw
 expect_kinds by_hand int_compared ""
 expect_kinds by_hand decode_left i32
+expect_kinds by_hand decode_zero_left i32
+expect_kinds by_hand decode_zero_merged i32
+expect_kinds by_hand encode_zero_left i32
 expect_kinds by_hand encode_left i32
 expect_kinds by_hand encode_static ""
 expect_kinds by_hand raw_half_pinned raw

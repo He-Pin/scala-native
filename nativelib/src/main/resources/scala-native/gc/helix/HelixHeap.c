@@ -1910,12 +1910,12 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     // (`maxHeapSize == 0` or default `getMemorySize()`).
 #ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
     const bool explicitOverCompressedLimit =
-        (maxHeapSize > HELIX_COMPRESSED_MAX_HEAP_BYTES) &&
+        (maxHeapSize > HELIX_COMPRESSED_MAX_ASKED_HEAP_BYTES) &&
         ((Parse_Env_Or_Default("GC_MAXIMUM_HEAP_SIZE", 0) >
-          HELIX_COMPRESSED_MAX_HEAP_BYTES)
+          HELIX_COMPRESSED_MAX_ASKED_HEAP_BYTES)
 #ifdef SCALANATIVE_GC_CONFIG_MAX_HEAP_SIZE
          || ((size_t)SCALANATIVE_GC_CONFIG_MAX_HEAP_SIZE >
-             HELIX_COMPRESSED_MAX_HEAP_BYTES)
+             HELIX_COMPRESSED_MAX_ASKED_HEAP_BYTES)
 #endif
         );
 #endif
@@ -1941,7 +1941,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
                 "reference limit (shift=%u); rebuild with %s"
                 "withCompressedReferences(false) / GC_HELIX_COMPRESSED_REFS=0",
                 maxHeapSize >> 20,
-                (size_t)(HELIX_COMPRESSED_MAX_HEAP_BYTES >> 20),
+                (size_t)(HELIX_COMPRESSED_MAX_ASKED_HEAP_BYTES >> 20),
                 (unsigned)HELIX_COMPRESSED_SHIFT,
                 (HELIX_COMPRESSED_SHIFT == 3U)
                     ? "withCompressedReferencesShift(4) or "
@@ -2019,6 +2019,15 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
         }
     }
 
+#ifdef SCALANATIVE_HELIX_COMPRESSED_ZERO_BASE
+    // A size that nobody asked for must not keep the process from starting
+    // when something else is mapped in the reach of the references.
+#ifndef SCALANATIVE_GC_CONFIG_MAX_HEAP_SIZE
+    if (Parse_Env_Or_Default("GC_MAXIMUM_HEAP_SIZE", 0) == 0U) {
+        maxHeapSize = HelixBackingStore_FitHeap(store, maxHeapSize, regionSize);
+    }
+#endif
+#endif
     // Align sizes to whole regions.
     maxHeapSize = (maxHeapSize / regionSize) * regionSize;
     if (maxHeapSize < 4 * regionSize) {

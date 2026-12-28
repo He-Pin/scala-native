@@ -2808,13 +2808,13 @@ NO_SANITIZE void HelixRoots_ScanCustomRootRange(HelixRootScanCtx *ctx,
         return;
     }
     HelixHeap *const heap = ctx->heap;
-    size_t committedEnc =
-        ((size_t)ctx->committed << heap->regionShift) >> HELIX_COMPRESSED_SHIFT;
-    size_t maxEnc = (size_t)HELIX_COMPRESSED_HEAP_MIN_ENC + committedEnc;
-    if (maxEnc > (size_t)HELIX_COMPRESSED_STATIC_TAG) {
-        maxEnc = (size_t)HELIX_COMPRESSED_STATIC_TAG;
-    }
     const uintptr_t decodeBase = scalanative_GC_helix_heap_decode_base;
+    size_t maxEnc = (heap->heapBase - decodeBase +
+                     ((size_t)ctx->committed << heap->regionShift)) >>
+                    HELIX_COMPRESSED_SHIFT;
+    if (maxEnc > (size_t)HELIX_COMPRESSED_HEAP_END_ENC) {
+        maxEnc = (size_t)HELIX_COMPRESSED_HEAP_END_ENC;
+    }
     uintptr_t cur = ((uintptr_t)low + 3U) & ~(uintptr_t)3U;
     uintptr_t end = (uintptr_t)high & ~(uintptr_t)3U;
     if (end > cur) {

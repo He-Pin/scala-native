@@ -25,12 +25,27 @@ void HelixBarrier_Init(HelixHeap *heap) {
     }
     scalanative_GC_helix_heap_base = heap->heapBase;
     scalanative_GC_helix_heap_size = heap->heapMaxBytes;
+#ifdef SCALANATIVE_HELIX_COMPRESSED_ZERO_BASE
+    // Generated code relies on it, so a heap out of range is no option.
+    if (UNLIKELY(heap->heapBase < HELIX_COMPRESSED_HEAP_MIN_ADDR ||
+                 heap->heapBase + heap->heapMaxBytes >
+                     ((uintptr_t)HELIX_COMPRESSED_HEAP_END_ENC
+                      << HELIX_COMPRESSED_SHIFT))) {
+        GC_LOG_ERROR("Helix GC: heap at %p is out of reach of zero-based "
+                     "references; rebuild with GC_HELIX_ZERO_BASED_REFS=0",
+                     (void *)heap->heapBase);
+        _Exit(1);
+    }
+    scalanative_GC_helix_heap_decode_base = 0U;
+    scalanative_GC_helix_static_decode_base = 0U;
+#else
     scalanative_GC_helix_heap_decode_base =
         heap->heapBase -
         ((uintptr_t)HELIX_COMPRESSED_HEAP_MIN_ENC << HELIX_COMPRESSED_SHIFT);
     scalanative_GC_helix_static_decode_base =
         heap->staticBase -
         ((uintptr_t)HELIX_COMPRESSED_STATIC_TAG << HELIX_COMPRESSED_SHIFT);
+#endif
     scalanative_GC_helix_cset_table = heap->csetTable;
     scalanative_GC_helix_card_table = heap->cardTable;
     scalanative_GC_helix_card_table_bias =

@@ -22,6 +22,11 @@ package codegen
  *    - `0xFFF00000 .. 0xFFFFFFFF` -> cold 2-level radix off-heap fallback table
  *      (1M slots)
  *
+ *  Zero-based references (`build.HelixLLVMConfig.usesZeroBasedRefs`) of a
+ *  position dependent executable have no bases: an object is `enc << shift`,
+ *  below 2 GiB in a static section and above in the heap. The off-heap table
+ *  stays where it is.
+ *
  *  Must stay strictly in sync with `HELIX_COMPRESSED_*` in
  *  `nativelib/src/main/resources/scala-native/gc/helix/HelixConstants.h`.
  */
@@ -50,6 +55,16 @@ private[scalanative] object CompressedReferences {
       java.lang.Integer.toUnsignedLong(HeapMinEnc)) << shift
   }
 
+  /** Lowest address of the heap under zero-based references. The sections of a
+   *  position dependent executable lie below.
+   */
+  final val ZeroBasedHeapMinAddress: Long = 1L << 31
+
+  /** The largest heap that zero-based references reach. */
+  def maxZeroBasedHeapBytes(shift: Int): Long =
+    (java.lang.Integer.toUnsignedLong(OffheapTag) << shift) -
+      ZeroBasedHeapMinAddress
+
   /** Maximum GC heap size addressable with Shift=3 (31 GiB - 8 MiB). */
   final val MaxHeapBytesShift3: Long = maxHeapBytesForShift(DefaultShift)
 
@@ -65,6 +80,7 @@ private[scalanative] object CompressedReferences {
 
   final val CDefine = "SCALANATIVE_HELIX_COMPRESSED_REFS"
   final val CShiftDefine = "SCALANATIVE_HELIX_COMPRESSED_SHIFT"
+  final val CZeroBaseDefine = "SCALANATIVE_HELIX_COMPRESSED_ZERO_BASE"
 
   /** True iff fields/array elements of `ty` are stored as 32-bit compressed
    *  references when compressed references are enabled. Matches every type

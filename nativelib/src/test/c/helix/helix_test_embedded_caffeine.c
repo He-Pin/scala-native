@@ -23,6 +23,34 @@
 #endif
 #endif
 
+// Memory that a test hands to the collector as the heap of a device.
+#ifdef SCALANATIVE_HELIX_COMPRESSED_ZERO_BASE
+// It has to be in reach of the references.
+#define DEVICE_MEMORY_HEADER ((size_t)64U << 10U)
+
+static void *deviceMemoryAlloc(size_t size) {
+    const HelixBackingStore *os = HelixBackingStore_DefaultOS();
+    void *raw = NULL;
+    size_t rawSize = 0U;
+    uint8_t *mem = (uint8_t *)os->reserve(
+        os->ctx, size + DEVICE_MEMORY_HEADER, HELIX_ALLOC_ALIGNMENT,
+        HELIX_BACKING_HEAP, false, "device memory", &raw, &rawSize);
+    assert(mem != NULL && mem == raw);
+    *(size_t *)mem = rawSize;
+    return mem + DEVICE_MEMORY_HEADER;
+}
+
+static void deviceMemoryFree(void *ptr) {
+    const HelixBackingStore *os = HelixBackingStore_DefaultOS();
+    void *raw = (uint8_t *)ptr - DEVICE_MEMORY_HEADER;
+    const size_t rawSize = *(size_t *)raw;
+    os->unmap(os->ctx, raw, rawSize, raw, rawSize);
+}
+#else
+static void *deviceMemoryAlloc(size_t size) { return malloc(size); }
+static void deviceMemoryFree(void *ptr) { free(ptr); }
+#endif
+
 // =============================================================================
 // Test 66: Wave 3.2 Pluggable No-MMU Backing Store (Contiguous SRAM Arena &
 // Playdate-Style Universal realloc(ptr, size) Adapter)
@@ -41,12 +69,13 @@ static void *test66PlaydateRealloc(void *userCtx, void *ptr, size_t size) {
     }
     if (size == 0U) {
         st->freeCalls++;
-        free(ptr);
+        deviceMemoryFree(ptr);
         return NULL;
     }
     st->allocCalls++;
-    void *mem = realloc(ptr, size);
-    if (mem != NULL && ptr == NULL) {
+    assert(ptr == NULL); // The collector never resizes a slice
+    void *mem = deviceMemoryAlloc(size);
+    if (mem != NULL) {
         // Poison freshly returned SRAM to prove HelixBackingStore zeroes every
         // reserved slice before HelixHeap_Init / Ensure*Metadata consumes it.
         memset(mem, 0x5A, size);
@@ -217,7 +246,7 @@ NOINLINE void test_wave32_nommu_backing_store_arena_and_playdate_realloc(void) {
 
     // 2. Contiguous 12 MiB Playdate-sized No-MMU SRAM Arena end-to-end.
     const size_t arenaCap = (size_t)12U << 20;
-    void *sramBuf = malloc(arenaCap);
+    void *sramBuf = deviceMemoryAlloc(arenaCap);
     assert(sramBuf != NULL);
     memset(sramBuf, 0xA5, arenaCap); // dirty SRAM proves zero-init invariant
 
@@ -291,7 +320,7 @@ NOINLINE void test_wave32_nommu_backing_store_arena_and_playdate_realloc(void) {
     assert(arena.peakUsedBytes > 0U && arena.peakUsedBytes <= arenaCap);
     assert(arena.totalReserves == arena.totalUnmaps &&
            arena.totalReserves >= 6U);
-    free(sramBuf);
+    deviceMemoryFree(sramBuf);
 
     // 3. Playdate universal `realloc(ptr, size)` adapter with 8 MiB budget cap.
     Test66PlaydateReallocState pdState = {0, 0, 0};
@@ -490,7 +519,7 @@ NOINLINE void test_wave32_micro_regions_16k_32k_and_odd_rset_cards(void) {
     //    - Young/OldBuildRSet/OldMergeCards < 64 / < 128-card micro paths
     //    - 4x Medium Super-Region (64 KiB) on 16 KiB micro-regions
     const size_t arena16Cap = (size_t)2U << 20;
-    void *buf16 = malloc(arena16Cap);
+    void *buf16 = deviceMemoryAlloc(arena16Cap);
     assert(buf16 != NULL);
     memset(buf16, 0xCC, arena16Cap);
     HelixBackingStore store16;
@@ -548,11 +577,11 @@ NOINLINE void test_wave32_micro_regions_16k_32k_and_odd_rset_cards(void) {
     scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
     HelixHeap_Shutdown(&helixHeap);
     assert(arena16.activeAllocCount == 0U && arena16.usedBytes == 0U);
-    free(buf16);
+    deviceMemoryFree(buf16);
 
     // 3. Real 32 KiB Micro-Regions (64 cards/region) end-to-end check.
     const size_t arena32Cap = (size_t)4U << 20;
-    void *buf32 = malloc(arena32Cap);
+    void *buf32 = deviceMemoryAlloc(arena32Cap);
     assert(buf32 != NULL);
     HelixBackingStore store32;
     HelixBackingArena arena32;
@@ -593,7 +622,7 @@ NOINLINE void test_wave32_micro_regions_16k_32k_and_odd_rset_cards(void) {
     scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
     HelixHeap_Shutdown(&helixHeap);
     assert(arena32.activeAllocCount == 0U && arena32.usedBytes == 0U);
-    free(buf32);
+    deviceMemoryFree(buf32);
 
     // Restore default OS VM heap cleanly.
     setenv("GC_HELIX_REGION_SIZE", "256K", 1);
@@ -9926,7 +9955,7 @@ void test_native_memory_footprint_accounting_and_zero_leak_guard(void) {
 
     // Also verify No-MMU SRAM Arena backing compatibility for metadata ledger.
     const size_t arenaCap = (size_t)4U << 20;
-    void *arenaBuf = malloc(arenaCap);
+    void *arenaBuf = deviceMemoryAlloc(arenaCap);
     assert(arenaBuf != NULL);
     HelixBackingStore arenaStore;
     HelixBackingArena arena;
@@ -9946,7 +9975,7 @@ void test_native_memory_footprint_accounting_and_zero_leak_guard(void) {
            0ULL);
     assert(HelixFootprint_BucketCurrentBytes(
                HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS) == 0ULL);
-    free(arenaBuf);
+    deviceMemoryFree(arenaBuf);
 
     // Restore default OS VM 8M..32M test heap cleanly.
     HelixBackingStore_SetDefault(NULL);

@@ -4027,7 +4027,7 @@ explainScanConservativeRange(ExplainRetentionCtx *ectx, const char *kind,
             uint32_t lo32 = (uint32_t)val;
             uint32_t hi32 = (uint32_t)(val >> 32U);
             if (lo32 >= HELIX_COMPRESSED_HEAP_MIN_ENC &&
-                lo32 < HELIX_COMPRESSED_STATIC_TAG) {
+                lo32 < HELIX_COMPRESSED_HEAP_END_ENC) {
                 uintptr_t d0 =
                     decBase + ((uintptr_t)lo32 << HELIX_COMPRESSED_SHIFT);
                 if (explainMatchesAddr(ectx, d0)) {
@@ -4036,7 +4036,7 @@ explainScanConservativeRange(ExplainRetentionCtx *ectx, const char *kind,
                 }
             }
             if (hi32 >= HELIX_COMPRESSED_HEAP_MIN_ENC &&
-                hi32 < HELIX_COMPRESSED_STATIC_TAG) {
+                hi32 < HELIX_COMPRESSED_HEAP_END_ENC) {
                 uintptr_t d1 =
                     decBase + ((uintptr_t)hi32 << HELIX_COMPRESSED_SHIFT);
                 if (explainMatchesAddr(ectx, d1)) {

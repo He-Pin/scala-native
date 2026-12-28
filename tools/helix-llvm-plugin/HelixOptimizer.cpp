@@ -51,6 +51,7 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Statepoint.h"
 #include "llvm/IR/Verifier.h"
@@ -1631,6 +1632,8 @@ static bool matchCrefBase(Value *BaseVal, const Value *RefVal,
 //     select (icmp ne %r, 0), inttoptr (add (shl (zext %r), S), %base), null
 //   Form B (and + sext):
 //     inttoptr (and (add (shl (zext %r), S), %base), (sext (icmp ne %r, 0)))
+//   Form C (zero-based references, which have no base and need no null test):
+//     inttoptr (shl (zext %r), S)
 // Both operand orders for `add`, `and`, and `icmp eq/ne 0, %r` are accepted.
 // Requires `%r` to be a non-atomic, non-volatile integer load.
 static bool matchCompressedRefDecode(Value *V, const DataLayout &DL,
@@ -1657,6 +1660,20 @@ static bool matchCompressedRefDecode(Value *V, const DataLayout &DL,
     if (!ITP) return false;
     SumVal = ITP->getOperand(0);
   } else if (auto *ITP = dyn_cast<IntToPtrInst>(V)) {
+    using namespace PatternMatch;
+    Value *Ref = nullptr;
+    if (match(ITP->getOperand(0), m_Shl(m_ZExt(m_Value(Ref)), m_SpecificInt(3)))) {
+      auto *SlotLoad = dyn_cast<LoadInst>(Ref);
+      if (!SlotLoad || !SlotLoad->isSimple() || !SlotLoad->getType()->isIntegerTy(32)) {
+        return false;
+      }
+      Out.SlotLoad = SlotLoad;
+      Out.Slot = stripPureCastsAndZeroGEPs(SlotLoad->getPointerOperand());
+      Out.CanonBase = nullptr;
+      Out.Shift = 3;
+      Out.IsDynamicStaticOrHeap = true;
+      return Out.Slot != nullptr;
+    }
     auto *And = dyn_cast<BinaryOperator>(ITP->getOperand(0));
     if (!And || And->getOpcode() != Instruction::And) return false;
     Value *Op0 = And->getOperand(0);

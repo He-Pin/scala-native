@@ -29,15 +29,24 @@ NOINLINE void *scalanative_GC_helix_decompress_offheap(uint32_t enc);
 #if UINTPTR_MAX == UINT64_MAX
 static inline bool HelixCompressed_IsHeapEnc(uint32_t enc) {
     return (enc - HELIX_COMPRESSED_HEAP_MIN_ENC) <
-           (HELIX_COMPRESSED_STATIC_TAG - HELIX_COMPRESSED_HEAP_MIN_ENC);
+           (HELIX_COMPRESSED_HEAP_END_ENC - HELIX_COMPRESSED_HEAP_MIN_ENC);
 }
 
 static inline uintptr_t HelixCompressed_DecodeHeap(uint32_t enc) {
+#ifdef SCALANATIVE_HELIX_COMPRESSED_ZERO_BASE
+    return (uintptr_t)enc << HELIX_COMPRESSED_SHIFT;
+#else
     return scalanative_GC_helix_heap_decode_base +
            ((uintptr_t)enc << HELIX_COMPRESSED_SHIFT);
+#endif
 }
 
 static inline uintptr_t HelixCompressed_Decode(uint32_t enc) {
+#ifdef SCALANATIVE_HELIX_COMPRESSED_ZERO_BASE
+    if (LIKELY(enc < HELIX_COMPRESSED_OFFHEAP_TAG)) {
+        return (uintptr_t)enc << HELIX_COMPRESSED_SHIFT;
+    }
+#else
     if (enc == 0U) {
         return 0U;
     }
@@ -49,6 +58,7 @@ static inline uintptr_t HelixCompressed_Decode(uint32_t enc) {
         return scalanative_GC_helix_static_decode_base +
                ((uintptr_t)enc << HELIX_COMPRESSED_SHIFT);
     }
+#endif
     return (uintptr_t)scalanative_GC_helix_decompress_offheap(enc);
 }
 

@@ -2178,6 +2178,13 @@ class HelixLoweringTest extends CodeGenSpec {
       CompressedReferences.OffheapTag,
       parseHexDefine("HELIX_COMPRESSED_OFFHEAP_TAG")
     )
+    val zeroBasedMinRx =
+      """(?m)^#define\s+HELIX_COMPRESSED_HEAP_MIN_ADDR\s+\(\(uintptr_t\)1U << (\d+)U\)""".r
+    assertEquals(
+      "HELIX_COMPRESSED_HEAP_MIN_ADDR mismatch between Scala and HelixConstants.h",
+      Some(CompressedReferences.ZeroBasedHeapMinAddress),
+      zeroBasedMinRx.findFirstMatchIn(text).map(m => 1L << m.group(1).toInt)
+    )
     assertEquals(
       "HELIX_REF_OFFSET_WIDE_BIT mismatch between Scala and HelixConstants.h",
       CompressedReferences.WideRefOffsetBit,
@@ -2783,11 +2790,15 @@ class HelixLoweringTest extends CodeGenSpec {
         def convs(insts: Seq[nir.Inst]): Seq[nir.Conv] = insts.collect {
           case nir.Inst.Let(_, nir.Op.Conv(conv, _, _), _) => conv
         }
-        def lowering(late: Boolean): HelixCompressedLowering =
+        def lowering(
+            late: Boolean,
+            zeroBased: Boolean = false
+        ): HelixCompressedLowering =
           new HelixCompressedLowering(
             meta,
             () => meta.helixLoweringAnalysis,
-            lateCompressedRefsOverride = Some(late)
+            lateCompressedRefsOverride = Some(late),
+            zeroBasedRefsOverride = Some(zeroBased)
           )
         def decode(
             late: Boolean,
@@ -2928,6 +2939,36 @@ class HelixLoweringTest extends CodeGenSpec {
             if (helper.isDecode) nir.Conv.Inttoptr else nir.Conv.Ptrtoint
           if (helper.shape != LateRefHelper.Any)
             assertTrue(what, convs(defn.insts).contains(expectedConv))
+
+          // A zero-based reference is the shifted address: no base to load, no
+          // test for null, and one path for objects of the heap and of the
+          // executable. Only an entry of the off-heap table takes another.
+          val zeroBased =
+            lowering(late = true, zeroBased = true).lateRefHelperDefn(helper)
+          val ops = zeroBased.insts.collect {
+            case nir.Inst.Let(_, op, _) => op
+          }
+          val shifts = ops.collect {
+            case nir.Op.Bin(bin, _, _, nir.Val.Size(n)) => (bin, n)
+          }
+          val shift = meta.compressedRefShift.toLong
+          val expectedShift =
+            (if (helper.isDecode) nir.Bin.Shl else nir.Bin.Lshr) -> shift
+          assertTrue(what, convs(zeroBased.insts).contains(expectedConv))
+          assertEquals(what, 1, shifts.count(_ == expectedShift))
+          if (helper.shape != LateRefHelper.Any) {
+            assertEquals(what, Seq(expectedShift), shifts)
+            assertFalse(what, ops.exists(_.isInstanceOf[nir.Op.Load]))
+            assertTrue(
+              what,
+              zeroBased.insts.forall {
+                case _: nir.Inst.If => false
+                case _              => true
+              }
+            )
+          } else if (helper.isDecode) {
+            assertFalse(what, ops.exists(_.isInstanceOf[nir.Op.Load]))
+          }
         }
     }
   }
