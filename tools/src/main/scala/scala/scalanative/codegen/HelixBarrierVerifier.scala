@@ -98,6 +98,7 @@ private[scalanative] object HelixBarrierVerifier {
         CardFastExternName,
         RegisterRawPtrOwnerExternName,
         "scalanative_GC_helix_pin",
+        "scalanative_GC_helix_pin_raw_ptr",
         "scalanative_GC_helix_compress_offheap",
         "scalanative_GC_helix_decompress_offheap",
         "scalanative_GC_helix_atomic_cas_intptr",

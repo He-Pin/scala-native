@@ -288,6 +288,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_stacktrace_signal_safe_formatter_and_fallback},
     {"verify_policy", "test_pool_filter_recycled_gap_fastpath_and_ttsp_policy",
      test_pool_filter_recycled_gap_fastpath_and_ttsp_policy},
+    {"verify_policy", "test_offheap_raw_ptr_pin_evacuate_and_auto_unpin",
+     test_offheap_raw_ptr_pin_evacuate_and_auto_unpin},
 };
 
 static bool g_bootNocacheEnabled = false;

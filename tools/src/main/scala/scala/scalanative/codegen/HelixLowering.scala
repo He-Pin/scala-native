@@ -73,6 +73,7 @@ private[scalanative] final class HelixLowering(
   private val sameBlockSafepointFreeLocals = mutable.Set.empty[nir.Local]
   private val ptrtointRefLocals = mutable.Set.empty[nir.Local]
   private val precomputedStackLocals = mutable.Set.empty[nir.Local]
+  private val externEscapingStackLocals = mutable.Set.empty[nir.Local]
   private val rawPtrBaseObj = mutable.Map.empty[nir.Local, nir.Val]
 
   private def isPointerSizedIntType(ty: nir.Type): Boolean = ty match {
@@ -110,6 +111,7 @@ private[scalanative] final class HelixLowering(
     sameBlockSafepointFreeLocals.clear()
     ptrtointRefLocals.clear()
     precomputedStackLocals.clear()
+    externEscapingStackLocals.clear()
     rawPtrBaseObj.clear()
   }
 
@@ -875,6 +877,224 @@ private[scalanative] final class HelixLowering(
               }
             case _ => ()
           }
+        }
+      }
+    }
+
+    // Track stackallocs that both receive raw pointer/address stores and escape
+    // to external C/OS calls (e.g., `epoll_event` passed to `epoll_ctl` after
+    // inlining `epoll_eventOps.data_=`). Runtime-internal stackallocs passed
+    // solely to `scalanative_atomic_*` / `scalanative_GC_helix_*` (such as
+    // `ObjectMonitor`'s CAS expected slots) stay excluded for zero overhead.
+    var hasStackalloc = false
+    var hasRawPtrOrCarrierStore = false
+    insts.foreach {
+      case nir.Inst.Let(_, _: nir.Op.Stackalloc, _) =>
+        hasStackalloc = true
+      case nir.Inst.Let(_, nir.Op.Store(ty, _, _, _, _), _)
+          if ty == nir.Type.Ptr || isPointerSizedIntType(ty) =>
+        hasRawPtrOrCarrierStore = true
+      case _ => ()
+    }
+    if (hasStackalloc && hasRawPtrOrCarrierStore) {
+      val stackRootOfLocal = mutable.LongMap.empty[nir.Local]
+      val escapingRoots = mutable.Set.empty[nir.Local]
+      def rootOf(v: nir.Val): Option[nir.Local] = v match {
+        case nir.Val.Local(id, _) => stackRootOfLocal.get(id.id)
+        case _                    => None
+      }
+      def isBoxedPtrHelperTarget(owner: nir.Global.Top, sig: nir.Sig): Boolean =
+        owner == nir.Rt.BoxedPtr.name || (sig.unmangled match {
+          case nir.Sig.Method(
+                "fromRawPtr" | "boxToPtr" | "toRawPtr" | "unboxToPtr",
+                _,
+                _
+              ) =>
+            true
+          case _ =>
+            false
+        })
+      def isNonEscapingStackCallee(fnPtr: nir.Val): Boolean = fnPtr match {
+        case nir.Val.Global(g @ nir.Global.Member(owner: nir.Global.Top, sig), _) =>
+          externName(g) match {
+            case Some(ext) =>
+              ext.startsWith("scalanative_atomic_") ||
+              ext.startsWith("scalanative_GC_helix_") ||
+              ext.startsWith("scalanative_continuation_") ||
+              ext.startsWith("llvm.") ||
+              ext == "memcpy" || ext == "memmove" || ext == "memset" ||
+              ext == "memcmp" || ext == "strlen"
+            case None =>
+              isBoxedPtrHelperTarget(owner, sig)
+          }
+        case _ => false
+      }
+      def propagateStackNext(next: nir.Next): Boolean = next match {
+        case nir.Next.Label(target, args) =>
+          var added = false
+          cfg.blockOption(target).foreach { targetBlk =>
+            val pit = targetBlk.params.iterator
+            val ait = args.iterator
+            while (pit.hasNext && ait.hasNext) {
+              val param = pit.next()
+              val arg = ait.next()
+              rootOf(arg).foreach { r =>
+                if (!stackRootOfLocal.contains(param.id.id)) {
+                  stackRootOfLocal(param.id.id) = r
+                  added = true
+                }
+              }
+            }
+          }
+          added
+        case _ => false
+      }
+      var stackChanged = true
+      while (stackChanged) {
+        stackChanged = false
+        cfg.all.foreach { blk =>
+          blk.insts.foreach {
+            case nir.Inst.Let(id, op, _) =>
+              op match {
+                case _: nir.Op.Stackalloc =>
+                  if (!stackRootOfLocal.contains(id.id)) {
+                    stackRootOfLocal(id.id) = id
+                    stackChanged = true
+                  }
+                case nir.Op.Copy(src) =>
+                  rootOf(src).foreach { r =>
+                    if (!stackRootOfLocal.contains(id.id)) {
+                      stackRootOfLocal(id.id) = r
+                      stackChanged = true
+                    }
+                  }
+                case nir.Op.Conv(nir.Conv.Bitcast, _, src) =>
+                  rootOf(src).foreach { r =>
+                    if (!stackRootOfLocal.contains(id.id)) {
+                      stackRootOfLocal(id.id) = r
+                      stackChanged = true
+                    }
+                  }
+                case nir.Op.As(_, src) =>
+                  rootOf(src).foreach { r =>
+                    if (!stackRootOfLocal.contains(id.id)) {
+                      stackRootOfLocal(id.id) = r
+                      stackChanged = true
+                    }
+                  }
+                case nir.Op.Field(src, _) =>
+                  rootOf(src).foreach { r =>
+                    if (!stackRootOfLocal.contains(id.id)) {
+                      stackRootOfLocal(id.id) = r
+                      stackChanged = true
+                    }
+                  }
+                case nir.Op.Elem(_, src, _) =>
+                  rootOf(src).foreach { r =>
+                    if (!stackRootOfLocal.contains(id.id)) {
+                      stackRootOfLocal(id.id) = r
+                      stackChanged = true
+                    }
+                  }
+                case nir.Op.Box(boxTy, src) if isBoxedPtrType(boxTy) =>
+                  rootOf(src).foreach { r =>
+                    if (!stackRootOfLocal.contains(id.id)) {
+                      stackRootOfLocal(id.id) = r
+                      stackChanged = true
+                    }
+                  }
+                case nir.Op.Unbox(boxTy, src) if isBoxedPtrType(boxTy) =>
+                  rootOf(src).foreach { r =>
+                    if (!stackRootOfLocal.contains(id.id)) {
+                      stackRootOfLocal(id.id) = r
+                      stackChanged = true
+                    }
+                  }
+                case nir.Op.Fieldload(nir.Type.Ptr, src, _) =>
+                  rootOf(src).foreach { r =>
+                    if (!stackRootOfLocal.contains(id.id)) {
+                      stackRootOfLocal(id.id) = r
+                      stackChanged = true
+                    }
+                  }
+                case nir.Op.Varstore(nir.Val.Local(slot, _), v) =>
+                  rootOf(v).foreach { r =>
+                    if (!stackRootOfLocal.contains(slot.id)) {
+                      stackRootOfLocal(slot.id) = r
+                      stackChanged = true
+                    }
+                  }
+                case nir.Op.Varload(nir.Val.Local(slot, _)) =>
+                  stackRootOfLocal.get(slot.id).foreach { r =>
+                    if (!stackRootOfLocal.contains(id.id)) {
+                      stackRootOfLocal(id.id) = r
+                      stackChanged = true
+                    }
+                  }
+                case nir.Op.Call(_, fnPtr, args) =>
+                  fnPtr match {
+                    case nir.Val.Global(nir.Global.Member(owner: nir.Global.Top, sig), _)
+                        if owner == nir.Rt.BoxedPtr.name && sig.isCtor =>
+                      args match {
+                        case Seq(nir.Val.Local(boxId, _), rawArg) =>
+                          rootOf(rawArg).foreach { r =>
+                            if (!stackRootOfLocal.contains(boxId.id)) {
+                              stackRootOfLocal(boxId.id) = r
+                              stackChanged = true
+                            }
+                          }
+                        case _ => ()
+                      }
+                    case nir.Val.Global(nir.Global.Member(owner: nir.Global.Top, sig), _)
+                        if isBoxedPtrHelperTarget(owner, sig) =>
+                      var foundRoot: Option[nir.Local] = None
+                      val ait = args.iterator
+                      while (ait.hasNext && foundRoot.isEmpty) {
+                        foundRoot = rootOf(ait.next())
+                      }
+                      foundRoot.foreach { r =>
+                        if (!stackRootOfLocal.contains(id.id)) {
+                          stackRootOfLocal(id.id) = r
+                          stackChanged = true
+                        }
+                      }
+                    case _ => ()
+                  }
+                  if (!isNonEscapingStackCallee(fnPtr)) {
+                    args.foreach(a => rootOf(a).foreach(escapingRoots += _))
+                  }
+                case nir.Op.Store(_, _, value, _, _) =>
+                  rootOf(value).foreach(escapingRoots += _)
+                case nir.Op.Fieldstore(_, _, _, value) =>
+                  rootOf(value).foreach(escapingRoots += _)
+                case nir.Op.Arraystore(_, _, _, value) =>
+                  rootOf(value).foreach(escapingRoots += _)
+                case _ => ()
+              }
+            case nir.Inst.Ret(v) =>
+              rootOf(v).foreach(escapingRoots += _)
+            case nir.Inst.Jump(next) =>
+              if (propagateStackNext(next)) stackChanged = true
+            case nir.Inst.If(_, thenp, elsep) =>
+              if (propagateStackNext(thenp)) stackChanged = true
+              if (propagateStackNext(elsep)) stackChanged = true
+            case nir.Inst.Switch(_, default, cases) =>
+              if (propagateStackNext(default)) stackChanged = true
+              cases.foreach {
+                case nir.Next.Case(_, next) =>
+                  if (propagateStackNext(next)) stackChanged = true
+                case _ => ()
+              }
+            case _ => ()
+          }
+        }
+      }
+      if (escapingRoots.nonEmpty) {
+        stackRootOfLocal.foreach {
+          case (locId, root) =>
+            if (escapingRoots.contains(root)) {
+              externEscapingStackLocals += nir.Local(locId)
+            }
         }
       }
     }
@@ -1772,10 +1992,40 @@ private[scalanative] final class HelixLowering(
       isStackallocSlot || elideSatb || effElideCardMark || derivedFreshSatb
     val effGuaranteedInHeap =
       !isStackallocSlot && (guaranteedInHeap || derivedGuaranteedInHeap)
-    val isPtrtointRefStore =
-      !isTypedFieldOrArray && !isModuleSlot && !isStackallocSlot &&
+    val isPtrtointVal =
+      !isTypedFieldOrArray && !isModuleSlot &&
         isPointerSizedIntType(ty) &&
         canonLocal(origValue).exists(ptrtointRefLocals.contains)
+    val isPtrtointRefStore = !isStackallocSlot && isPtrtointVal
+    val isStackallocVal =
+      canonLocal(origValue).exists(loc =>
+        stackallocAliases.contains(loc) || precomputedStackLocals.contains(loc)
+      )
+    val isEscapingStackallocSlot =
+      isStackallocSlot && (origPtr match {
+        case nir.Val.Local(id, _) =>
+          externEscapingStackLocals.contains(id) ||
+            localAliases.get(id).exists(externEscapingStackLocals.contains)
+        case _ => false
+      })
+    val shouldPinOffHeapRawStore =
+      !isTypedFieldOrArray && !isModuleSlot && !effGuaranteedInHeap &&
+        !isNonHeapOrImmortalVal && !isStackallocVal &&
+        (ty == nir.Type.Ptr || isPtrtointVal) &&
+        (!isStackallocSlot || isEscapingStackallocSlot)
+    val effStoreVal =
+      if (shouldPinOffHeapRawStore) {
+        emitOffHeapRawPtrStorePin(
+          buf,
+          ty,
+          slotPtr,
+          storeVal,
+          knownOffHeapDest = isStackallocSlot,
+          unwind
+        )
+      } else {
+        storeVal
+      }
     val isRefSlot =
       !isStackallocSlot &&
         (isPtrtointRefStore ||
@@ -1796,7 +2046,7 @@ private[scalanative] final class HelixLowering(
       val encoded = compressedLowering.genEncodeCompressedRef(
         buf,
         origValue,
-        storeVal,
+        effStoreVal,
         ty,
         unwind,
         knownNonNull = knownNonNullEncode,
@@ -1824,7 +2074,7 @@ private[scalanative] final class HelixLowering(
         else memoryOrder
       buf.let(
         n,
-        nir.Op.Store(ty, slotPtr, storeVal, effectiveOrder, access),
+        nir.Op.Store(ty, slotPtr, effStoreVal, effectiveOrder, access),
         unwind
       )
     }
@@ -1833,7 +2083,7 @@ private[scalanative] final class HelixLowering(
       genCardPostWrite(
         buf,
         slotPtr,
-        storeVal,
+        effStoreVal,
         unwind,
         guaranteedInHeap = effGuaranteedInHeap
       )
@@ -2686,6 +2936,79 @@ private[scalanative] final class HelixLowering(
     )
     jump(nir.Next(doneL))
     label(doneL)
+  }
+
+  /** Evacuates-and-pins a heap pointer before storing it into off-heap C/OS
+   *  memory (e.g. `epoll_event.data`, `kevent.udata`, native structs, or
+   *  extern-escaping `stackalloc` structs) so concurrent moving collections
+   *  never relocate the object behind the kernel or native library's back.
+   *  In-heap destinations and non-heap stored values skip the cold C helper
+   *  via unsigned range checks `(addr - heapBase) <_u heapSize`.
+   */
+  private def emitOffHeapRawPtrStorePin(
+      buf: nir.InstructionBuilder,
+      ty: nir.Type,
+      slotPtr: nir.Val,
+      storeVal: nir.Val,
+      knownOffHeapDest: Boolean,
+      unwind: => nir.Next
+  )(implicit
+      fresh: nir.Fresh,
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): nir.Val = {
+    import buf._
+    val sizeTy = nir.Type.Size
+    val heapBase = load(
+      sizeTy,
+      genHelixStateFieldPtr(buf, GCHelixStateHeapBaseIdx, unwind),
+      unwind
+    )
+    val heapSize = load(
+      sizeTy,
+      genHelixStateFieldPtr(buf, GCHelixStateHeapSizeIdx, unwind),
+      unwind
+    )
+    val doneL = fresh()
+    val mergedVal = nir.Val.Local(fresh(), ty)
+    if (!knownOffHeapDest) {
+      val checkValL = fresh()
+      val slotInt = conv(nir.Conv.Ptrtoint, sizeTy, slotPtr, unwind)
+      val slotOff = bin(nir.Bin.Isub, sizeTy, slotInt, heapBase, unwind)
+      val slotOffHeap = comp(nir.Comp.Uge, sizeTy, slotOff, heapSize, unwind)
+      branch(
+        slotOffHeap,
+        nir.Next(checkValL),
+        nir.Next.Label(doneL, Seq(storeVal))
+      )
+      label(checkValL)
+    }
+    val valInt =
+      if (ty == nir.Type.Ptr) conv(nir.Conv.Ptrtoint, sizeTy, storeVal, unwind)
+      else if (ty == sizeTy) storeVal
+      else conv(nir.Conv.ZSizeCast, sizeTy, storeVal, unwind)
+    val valOff = bin(nir.Bin.Isub, sizeTy, valInt, heapBase, unwind)
+    val valInHeap = comp(nir.Comp.Ult, sizeTy, valOff, heapSize, unwind)
+    val pinL = fresh()
+    branch(valInHeap, nir.Next(pinL), nir.Next.Label(doneL, Seq(storeVal)))
+
+    label(pinL)
+    val rawPtrArg =
+      if (ty == nir.Type.Ptr) storeVal
+      else conv(nir.Conv.Inttoptr, nir.Type.Ptr, storeVal, unwind)
+    val pinnedPtr = call(
+      GCHelixPinRawPtrSig,
+      GCHelixPinRawPtr,
+      Seq(rawPtrArg),
+      nir.Next.None
+    )
+    val pinnedTyped =
+      if (ty == nir.Type.Ptr) pinnedPtr
+      else conv(nir.Conv.Ptrtoint, ty, pinnedPtr, unwind)
+    jump(nir.Next.Label(doneL, Seq(pinnedTyped)))
+
+    label(doneL, Seq(mergedVal))
+    mergedVal
   }
 }
 

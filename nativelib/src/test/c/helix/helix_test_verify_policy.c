@@ -8877,3 +8877,131 @@ NOINLINE void test_pool_filter_recycled_gap_fastpath_and_ttsp_policy(void) {
            "zero-gap ClearRecycledGaps, Final-Mark sizing, RetireBuffersEx & "
            "TTSP policy OK)\n");
 }
+
+static _Atomic(uintptr_t) test113PinRoot = 0;
+
+static NOINLINE uintptr_t test113_allocAndPinYoungInterior(uint64_t magic) {
+    TestNode *n = allocNode(magic);
+    assert(n != NULL);
+    helixStoreRef(&test113PinRoot, n);
+    void *interior = (void *)((uint8_t *)n + offsetof(TestNode, id));
+    void *pinned = scalanative_GC_helix_pin_raw_ptr(interior);
+    assert(pinned == interior);
+    uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)n);
+    HelixRegion *r = &helixHeap.regions[rIdx];
+    assert(HelixRegion_HasFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY));
+    size_t granule = HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)n);
+    assert(HelixBitmap_Test(&helixHeap.pinBitmap, granule));
+    assert(atomic_load_explicit(&r->permanentPinCount, memory_order_acquire) >=
+           1U);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    return (uintptr_t)n ^ (uintptr_t)0x5A5A5A5AU;
+}
+
+static NOINLINE uintptr_t test113_evacuateActiveCSetAndPin(uint64_t magic) {
+    quiesceBgGcBegin();
+    TestNode *n = allocNode(magic);
+    assert(n != NULL);
+    uintptr_t origHdr = HelixObject_LoadHeaderAcquire((Object *)n);
+    uint32_t srcIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)n);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+
+    // Arm synthetic active Young CSet so `scalanative_GC_helix_pin_raw_ptr`
+    // MUST evacuate `n` to non-CSet To-Space before pinning.
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[srcIdx],
+                          HELIX_CSET_YOUNG, memory_order_seq_cst);
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_state.evacActive, 1U,
+        memory_order_seq_cst);
+
+    void *interior = (void *)((uint8_t *)n + offsetof(TestNode, id));
+    void *pinnedInterior = scalanative_GC_helix_pin_raw_ptr(interior);
+    assert(pinnedInterior != NULL);
+    assert(pinnedInterior != interior);
+    assert(*(uint64_t *)pinnedInterior == magic);
+
+    TestNode *dst =
+        (TestNode *)((uint8_t *)pinnedInterior - offsetof(TestNode, id));
+    uint32_t dstIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)dst);
+    assert(dstIdx != srcIdx);
+    assert(
+        atomic_load_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[dstIdx],
+                             memory_order_acquire) == HELIX_CSET_NONE);
+    HelixRegion *dstR = &helixHeap.regions[dstIdx];
+    assert(HelixRegion_HasFlag(dstR, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY));
+    size_t dstGranule = HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)dst);
+    assert(HelixBitmap_Test(&helixHeap.pinBitmap, dstGranule));
+    assert(atomic_load_explicit(&dstR->permanentPinCount,
+                                memory_order_acquire) >= 1U);
+    assert(HelixObject_IsForwardedWord(
+        HelixObject_LoadHeaderAcquire((Object *)n)));
+
+    // Restore synthetic test state so heap stays 100% consistent for Verify.
+    HelixObject_StoreHeaderRelaxed((Object *)n, origHdr);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[srcIdx],
+                          HELIX_CSET_NONE, memory_order_seq_cst);
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_state.evacActive, 0U,
+        memory_order_seq_cst);
+
+    helixStoreRef(&test113PinRoot, dst);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    quiesceBgGcEnd();
+    return (uintptr_t)dst ^ (uintptr_t)0x5A5A5A5AU;
+}
+
+static NOINLINE void test113_assertRootEquals(uintptr_t maskedAddr,
+                                              uint64_t expectedMagic) {
+    TestNode *cur = (TestNode *)helixLoadRef(&test113PinRoot);
+    assert(cur != NULL);
+    assert(((uintptr_t)cur ^ (uintptr_t)0x5A5A5A5AU) == maskedAddr);
+    assert(cur->id == expectedMagic);
+}
+
+void test_offheap_raw_ptr_pin_evacuate_and_auto_unpin(void) {
+    printf("[Test 113] Off-heap raw-pointer pin (evacuate-before-pin, "
+           "interior offset, Young immovability, Old auto-unpin)...\n");
+
+    // 1. NULL and off-heap stack pointer passthrough.
+    uint64_t stackWord = 0x113113ULL;
+    assert(scalanative_GC_helix_pin_raw_ptr(NULL) == NULL);
+    assert(scalanative_GC_helix_pin_raw_ptr(&stackWord) == (void *)&stackWord);
+
+    // Baseline pinned-region count.
+    scrubStackFrame();
+    HelixCollector_CollectOld(&helixHeap, true);
+    uint32_t pinsBefore = atomic_load_explicit(
+        &helixHeap.lastFinalMarkPinnedRegions, memory_order_acquire);
+
+    atomic_store_explicit(&test113PinRoot, 0U, memory_order_release);
+    scalanative_GC_add_roots(&test113PinRoot, &test113PinRoot + 1);
+
+    // 2. Normal Young object interior pin stays immovable across Young GCs.
+    uintptr_t maskedYoung = test113_allocAndPinYoungInterior(113001ULL);
+    scrubStackFrame();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    test113_assertRootEquals(maskedYoung, 113001ULL);
+
+    // 3. Active-CSet object evacuates to non-CSet To-Space before pinning,
+    //    preserving interior offset and remaining immovable thereafter.
+    uintptr_t maskedEvac = test113_evacuateActiveCSetAndPin(113002ULL);
+    scrubStackFrame();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
+    test113_assertRootEquals(maskedEvac, 113002ULL);
+
+    // 4. Dropping root + Old GC clears permanent pins cleanly back to baseline.
+    atomic_store_explicit(&test113PinRoot, 0U, memory_order_release);
+    scalanative_GC_remove_roots(&test113PinRoot, &test113PinRoot + 1);
+    scrubStackFrame();
+    HelixCollector_CollectOld(&helixHeap, true);
+    assert(atomic_load_explicit(&helixHeap.lastFinalMarkPinnedRegions,
+                                memory_order_acquire) == pinsBefore);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    printf("  [Test 113] PASS (off-heap raw-pointer pin, CSet evac-before-pin, "
+           "interior offset & Old GC auto-unpin OK)\n");
+}
