@@ -1181,11 +1181,10 @@ HelixPolicy_ComputeOldDominatedMultiRunYoungMin(uint32_t committed,
     return target;
 }
 
-bool HelixPolicy_ShouldPreferOldForMultiRunStall(
+bool HelixPolicy_ShouldSkipIdleYoungOnMultiRunStall(
     const HelixStallOldPreferenceInput *in) {
-    if (in == NULL || in->triedFreshOldThisStall != 0U || in->committed == 0U ||
-        in->oldR == 0U || in->repeatedZeroReclaimOld != 0U ||
-        in->minRegionsNeeded < 2U) {
+    if (in == NULL || in->committed == 0U || in->oldR == 0U ||
+        in->repeatedZeroReclaimOld != 0U || in->minRegionsNeeded < 2U) {
         return false;
     }
     if ((uint64_t)in->oldR * 2ULL < (uint64_t)in->committed) {
@@ -1196,12 +1195,21 @@ bool HelixPolicy_ShouldPreferOldForMultiRunStall(
         reserveR = HelixPolicy_MinFreeReserveForCommitted(in->committed,
                                                           in->maxRegions);
     }
-    if (in->freeR <= reserveR) {
+    uint32_t critFloor = reserveR >> 1U;
+    if (in->freeR <= critFloor) {
         return false;
     }
     uint32_t minY = HelixPolicy_ComputeOldDominatedMultiRunYoungMin(
         in->committed, in->minRegionsNeeded);
     return in->evacYoungR < minY;
+}
+
+bool HelixPolicy_ShouldPreferOldForMultiRunStall(
+    const HelixStallOldPreferenceInput *in) {
+    if (in == NULL || in->triedFreshOldThisStall != 0U) {
+        return false;
+    }
+    return HelixPolicy_ShouldSkipIdleYoungOnMultiRunStall(in);
 }
 
 bool HelixPolicy_ShouldPreemptOldForYoungOnStall(
@@ -1211,8 +1219,8 @@ bool HelixPolicy_ShouldPreemptOldForYoungOnStall(
     }
     bool oldDominates = (in->committed > 0U &&
                          (uint64_t)in->oldR * 2ULL >= (uint64_t)in->committed);
-    if (oldDominates && in->minRegionsNeeded >= 2U &&
-        in->freeR > in->reserveR) {
+    uint32_t critFloor = in->reserveR >> 1U;
+    if (oldDominates && in->minRegionsNeeded >= 2U && in->freeR > critFloor) {
         uint32_t stormMin = HelixPolicy_ComputeOldDominatedMultiRunYoungMin(
             in->committed, in->minRegionsNeeded);
         return in->evacY >= stormMin;
@@ -1240,8 +1248,9 @@ bool HelixPolicy_ShouldRunPreemptedYoungInOldPhase4(
     }
     bool oldDominates = (in->committed > 0U &&
                          (uint64_t)in->oldR * 2ULL >= (uint64_t)in->committed);
-    if (oldDominates && in->freeNow > in->reserveR &&
-        in->mutatorStalledAtFloor == 0U) {
+    uint32_t critFloor = in->reserveR >> 1U;
+    if (oldDominates && in->freeNow > critFloor &&
+        (in->mutatorStalledAtFloor == 0U || in->availFreeNow > 4U)) {
         uint32_t stormMin =
             HelixPolicy_ComputeOldDominatedMultiRunYoungMin(in->committed, 4U);
         return in->evacY >= stormMin;
@@ -1254,6 +1263,79 @@ bool HelixPolicy_ShouldRunPreemptedYoungInOldPhase4(
     }
     return (in->evacY >= HELIX_YOUNG_STORM_MIN_REGIONS) ||
            (in->skipsNow == 0U && in->availFreeNow <= in->reserveR);
+}
+
+bool HelixPolicy_ShouldSuppressProactiveTinyYoung(
+    const HelixProactiveYoungGuardInput *in) {
+    if (in == NULL || in->committed == 0U || in->youngTriggerExplicit != 0U ||
+        in->stressEvacEnabled != 0U || in->hasYoungGcCompleted == 0U) {
+        return false;
+    }
+    if ((uint64_t)in->oldR * 2ULL < (uint64_t)in->committed) {
+        return false;
+    }
+    uint32_t reserveR = in->reserveR;
+    if (reserveR == 0U) {
+        reserveR = HelixPolicy_MinFreeReserveForCommitted(in->committed,
+                                                          in->maxRegions);
+    }
+    if (in->mediumSuperActive != 0U) {
+        uint32_t critFloor = reserveR >> 1U;
+        bool aboveFloor =
+            ((uint64_t)in->freeR > (uint64_t)reserveR + 2ULL) ||
+            (in->freeR > critFloor &&
+             (in->oldGcActive != 0U ||
+              (uint64_t)in->oldR * 4ULL >= (uint64_t)in->committed * 3ULL));
+        if (!aboveFloor) {
+            return false;
+        }
+        uint32_t minBatch =
+            HelixPolicy_ComputeOldDominatedMultiRunYoungMin(in->committed, 4U);
+        uint32_t heapCap = in->committed >> 4U;
+        if (minBatch > heapCap) {
+            minBatch = heapCap;
+        }
+        if (minBatch < HELIX_YOUNG_STORM_MIN_REGIONS) {
+            minBatch = HELIX_YOUNG_STORM_MIN_REGIONS;
+        }
+        return in->evacY < minBatch;
+    }
+    if ((uint64_t)in->freeR <= (uint64_t)reserveR + 4ULL) {
+        return false;
+    }
+    bool veryOldHeavy =
+        (in->oldGcActive != 0U) ||
+        ((uint64_t)in->oldR * 4ULL >= (uint64_t)in->committed * 3ULL);
+    if (!veryOldHeavy) {
+        return false;
+    }
+    uint32_t minBatch = in->committed >> 5U;
+    if (minBatch > 12U) {
+        minBatch = 12U;
+    }
+    if (minBatch < HELIX_YOUNG_STORM_MIN_REGIONS) {
+        minBatch = HELIX_YOUNG_STORM_MIN_REGIONS;
+    }
+    return in->evacY < minBatch;
+}
+
+size_t HelixPolicy_ComputeStwSpecialBatch(size_t cursor,
+                                          size_t specialOldPrefix,
+                                          size_t specialCount) {
+    if (cursor >= specialCount) {
+        return 0U;
+    }
+    size_t remTotal = specialCount - cursor;
+    if (specialOldPrefix <= specialCount && cursor < specialOldPrefix) {
+        size_t remPrefix = specialOldPrefix - cursor;
+        size_t step = remPrefix < HELIX_STW_SPECIAL_PREFIX_BATCH
+                          ? remPrefix
+                          : HELIX_STW_SPECIAL_PREFIX_BATCH;
+        return step < remTotal ? step : remTotal;
+    }
+    return remTotal < HELIX_STW_SPECIAL_SUFFIX_BATCH
+               ? remTotal
+               : HELIX_STW_SPECIAL_SUFFIX_BATCH;
 }
 
 HelixAllocEscalationAction

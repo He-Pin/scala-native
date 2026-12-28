@@ -487,6 +487,7 @@ void test_greentea_peek_simd_prune_and_full_stw_span_unification(void);
 void test_vt_old_prefix_skip_final_mark_fastpath_and_multirun_preempt(void);
 void test_old_region_bitmap_fastpath_sparse_lookahead_and_range_simd(void);
 void test_soft_phantom_cleaner_references_and_free_heapsize_clamp(void);
+void test_stw_lpt_special_batch_and_proactive_tiny_young_guard(void);
 
 typedef struct HelixTestMockFrame {
     size_t pc;

@@ -479,9 +479,19 @@ def parse_diag_stderr(
                     causes["REGION_PERMANENT_PIN_OLD_BLOAT"] += 1
                 free_r = _as_int(kv.get("free", -1))
                 res_y = _as_int(kv.get("resY", 0))
+                cset_cnt = _as_int(kv.get("cset", 0))
                 if free_r >= 0 and res_y > 0 and free_r <= res_y + 8:
                     telem["yc_reserve_pinch_events"] += 1
                     causes["CONC_YOUNG_RESERVE_PINCH"] += 1
+                if (
+                    old_cnt > 0
+                    and cset_cnt > 0
+                    and cset_cnt <= 6
+                    and cards >= 10000
+                    and free_r > 24
+                    and old_cnt * 2 >= (old_cnt + free_r + cset_cnt)
+                ):
+                    causes["CONC_OLD_DOMINATED_TINY_YOUNG_THRASH"] += 1
             elif tag == "HELIX_DIAG_STALL":
                 wall_ms = _as_float(kv.get("wall", 0.0))
                 telem["alloc_stall_count"] += 1
@@ -557,10 +567,13 @@ def classify_diag_event(ev: Dict[str, Any]) -> str:
         em_pin = _as_int(sub.get("emPin", 0))
         rescue_ms = _as_float(sub.get("rescue", 0.0))
         evac_ms = _as_float(sub.get("evac", 0.0))
+        weak_ms = _as_float(sub.get("weak", 0.0))
         if em_pin > 0 or rescue_ms >= 0.40:
             return "WORK_YOUNG_EVAC_ABORT_RESCUE"
         if evac_ms >= 0.40:
             return "WORK_YOUNG_FINISH_EVAC"
+        if weak_ms >= 0.08 and weak_ms >= 0.45 * max(work, 0.001):
+            return "WORK_YOUNG_FINISH_SPECIAL_WEAK"
         return "WORK_YOUNG_FINISH_OTHER"
 
     if sub_tag == "HELIX_DIAG_IY":
@@ -577,7 +590,13 @@ def classify_diag_event(ev: Dict[str, Any]) -> str:
             return "WORK_OLD_GROUP_ABORT_RESCUE"
         return "WORK_OLD_GROUP_FINISH"
 
-    if sub_tag in ("HELIX_DIAG_IM", "HELIX_DIAG_FM") or phase == "old_mark_stw":
+    if sub_tag == "HELIX_DIAG_FM":
+        vt_ms = _as_float(sub.get("vt", 0.0))
+        if vt_ms >= 0.08 and vt_ms >= 0.45 * max(work, 0.001):
+            return "WORK_FINAL_MARK_VT_STACKS"
+        return "WORK_OLD_MARK_STW"
+
+    if sub_tag == "HELIX_DIAG_IM" or phase == "old_mark_stw":
         return "WORK_OLD_MARK_STW"
 
     return "WORK_OTHER_STW"
@@ -2159,6 +2178,24 @@ def run_self_test() -> int:
         assert ab_rep["run_count"] == 1, ab_rep
         assert ab_rep["runs"][0]["tag"] == "helix_128M", ab_rep
         assert ab_rep["telemetry"]["yc_reserve_pinch_events"] == 1, ab_rep["telemetry"]
+
+        # 8e. Verify Finish-Young special/weak bottleneck, Final-Mark VT stack
+        #     trace bottleneck, and Old-dominated tiny-Young card-thrash causes.
+        r10_err = tdir / "r10_forensic.stderr.log"
+        r10_err.write_text(
+            "[HELIX_DIAG_STW] phase=young_stw total=0.199ms ttsp=0.003ms work=0.196ms "
+            "(preRel=0.195 disarm=0.000 wake=0.000 post=0.001 woke=2 | arm=0.000 heavy=0.000 poll=0.002 firstAct=0/4)\n"
+            "[HELIX_DIAG_FY] total=0.195ms evac=0.001ms rescue=0.003ms weak=0.172ms coOld=0.000ms reclaim=0.019ms emPin=0\n"
+            "[HELIX_DIAG_STW] phase=old_mark_stw total=0.224ms ttsp=0.001ms work=0.223ms "
+            "(preRel=0.223 disarm=0.000 wake=0.000 post=0.000 woke=0 | arm=0.000 heavy=0.000 poll=0.001 firstAct=0/4)\n"
+            "[HELIX_DIAG_FM] total=0.223ms satb=0.000ms vt=0.164ms weak=0.059ms regions=0.000ms defer=0.000ms\n"
+            "[HELIX_DIAG_YC] cycle=4.225ms cards=64296 copyKB=37 promoKB=0 cset=4 partial=0 fullScan=2 pinY=2 permPinOld=2 old=951 free=65 resY=0 survPm=49 edenW=200\n"
+        )
+        r10_diag = parse_diag_stderr(r10_err)
+        assert r10_diag["diag_parse_errors"] == 0, r10_diag
+        assert r10_diag["causes"].get("WORK_YOUNG_FINISH_SPECIAL_WEAK") == 1, r10_diag["causes"]
+        assert r10_diag["causes"].get("WORK_FINAL_MARK_VT_STACKS") == 1, r10_diag["causes"]
+        assert r10_diag["causes"].get("CONC_OLD_DOMINATED_TINY_YOUNG_THRASH") == 1, r10_diag["causes"]
 
         # 9. On Linux, verify LD_PRELOAD sysconf + sched_getaffinity shim live
         if sys.platform.startswith("linux") and (

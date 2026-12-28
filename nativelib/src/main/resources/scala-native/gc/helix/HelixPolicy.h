@@ -240,6 +240,21 @@ typedef struct HelixOldPhase4YoungInput {
     uint8_t pad[3];
 } HelixOldPhase4YoungInput;
 
+typedef struct HelixProactiveYoungGuardInput {
+    uint32_t committed;
+    uint32_t maxRegions;
+    uint32_t oldR;
+    uint32_t evacY;
+    uint32_t freeR;
+    uint32_t reserveR;
+    uint8_t oldGcActive;
+    uint8_t mediumSuperActive;
+    uint8_t youngTriggerExplicit;
+    uint8_t stressEvacEnabled;
+    uint8_t hasYoungGcCompleted;
+    uint8_t pad[3];
+} HelixProactiveYoungGuardInput;
+
 _Static_assert(sizeof(HelixStallOldPreferenceInput) == 36U,
                "HelixStallOldPreferenceInput must keep deterministic 36B ABI");
 _Static_assert(sizeof(HelixAllocEscalationInput) == 32U,
@@ -248,6 +263,8 @@ _Static_assert(sizeof(HelixOldPreemptYoungInput) == 32U,
                "HelixOldPreemptYoungInput must keep deterministic 32B ABI");
 _Static_assert(sizeof(HelixOldPhase4YoungInput) == 36U,
                "HelixOldPhase4YoungInput must keep deterministic 36B ABI");
+_Static_assert(sizeof(HelixProactiveYoungGuardInput) == 32U,
+               "HelixProactiveYoungGuardInput must keep deterministic 32B ABI");
 
 // ABI struct-size & constant probe for Python `ctypes` load-time validation:
 // writes [sizeof(HelixYoungTriggerInput), sizeof(HelixYoungBudgetInput),
@@ -349,11 +366,24 @@ HelixPolicy_ComputeOldDominatedMultiRunYoungMin(uint32_t committed,
 bool HelixPolicy_ShouldPreferOldForMultiRunStall(
     const HelixStallOldPreferenceInput *in);
 
+bool HelixPolicy_ShouldSkipIdleYoungOnMultiRunStall(
+    const HelixStallOldPreferenceInput *in);
+
 bool HelixPolicy_ShouldPreemptOldForYoungOnStall(
     const HelixOldPreemptYoungInput *in);
 
 bool HelixPolicy_ShouldRunPreemptedYoungInOldPhase4(
     const HelixOldPhase4YoungInput *in);
+
+bool HelixPolicy_ShouldSuppressProactiveTinyYoung(
+    const HelixProactiveYoungGuardInput *in);
+
+#define HELIX_STW_SPECIAL_PREFIX_BATCH ((size_t)64U)
+#define HELIX_STW_SPECIAL_SUFFIX_BATCH ((size_t)16U)
+
+size_t HelixPolicy_ComputeStwSpecialBatch(size_t cursor,
+                                          size_t specialOldPrefix,
+                                          size_t specialCount);
 
 HelixAllocEscalationAction
 HelixPolicy_ChooseAllocEscalation(const HelixAllocEscalationInput *in);
