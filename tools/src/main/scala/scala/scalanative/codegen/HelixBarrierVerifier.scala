@@ -2412,9 +2412,24 @@ private[scalanative] object HelixBarrierVerifier {
           }
         }
 
+      // The failure block of a cast takes the object only to load its class,
+      // for the name in the exception. Nothing keeps the object there.
+      def isClassCastFailure(block: Block): Boolean = {
+        var throws = false
+        block.insts.forall {
+          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(Lower.throwClassCast, _), args), _) =>
+            throws = true
+            !args.exists(a => canonValId(a).exists(id => block.params.headOption.exists(p => canonId(p.id.id) == id)))
+          case nir.Inst.Let(_, _: nir.Op.Elem | _: nir.Op.Load | _: nir.Op.Conv | _: nir.Op.Bin, _) => true
+          case cf => cf.isInstanceOf[nir.Inst.Unreachable]
+        } && throws
+      }
+
       def checkNextBoxedPtrEscapes(next: nir.Next): Unit = next match {
         case nir.Next.Unwind(_, inner)                     => checkNextBoxedPtrEscapes(inner)
         case nir.Next.Case(_, inner)                       => checkNextBoxedPtrEscapes(inner)
+        case nir.Next.Label(target, _) if loweredCfg.blockOption(target).exists(isClassCastFailure) =>
+          ()
         case nir.Next.Label(target, args) if args.nonEmpty =>
           loweredCfg.blockOption(target).foreach { tBlk =>
             args.zip(tBlk.params).foreach {

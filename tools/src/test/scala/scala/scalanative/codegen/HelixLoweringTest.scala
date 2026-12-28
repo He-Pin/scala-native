@@ -5388,6 +5388,63 @@ class HelixLoweringTest extends CodeGenSpec {
           )
         }
 
+        // 6b. A cast of a `BoxedPtr` that cannot succeed jumps to the block that
+        //     throws before it registers anything. That block reads the class of
+        //     the object and must pass, unless it hands on the object itself.
+        def withFailedCast(passObject: Boolean): Seq[nir.Inst] = {
+          val entry = esc2Low.insts.head
+          val pos = entry.pos
+          val scope = nir.ScopeId.TopLevel
+          def let(id: Long, op: nir.Op): nir.Inst =
+            nir.Inst.Let(nir.Local(id), op, nir.Next.None)(pos, scope)
+          val failL = nir.Local(990401L)
+          val restL = nir.Local(990402L)
+          val obj = nir.Val.Local(nir.Local(990403L), nir.Type.Ptr)
+          val cls = nir.Val.Local(nir.Local(990404L), nir.Type.Ptr)
+          val from = nir.Val.Local(nir.Local(990405L), nir.Type.Ptr)
+          val isNull = nir.Val.Local(nir.Local(990406L), nir.Type.Bool)
+          Seq(
+            entry,
+            let(
+              990406L,
+              nir.Op.Comp(nir.Comp.Ieq, nir.Type.Ptr, b2Param, nir.Val.Null)
+            ),
+            nir.Inst.If(
+              isNull,
+              nir.Next(restL),
+              nir.Next.Label(failL, Seq(b2Param, nir.Val.Null))
+            )(pos),
+            nir.Inst.Label(restL, Seq.empty)(pos)
+          ) ++ esc2Low.insts.tail ++ Seq(
+            nir.Inst.Label(failL, Seq(obj, cls))(pos),
+            let(990405L, nir.Op.Load(nir.Type.Ptr, obj)),
+            let(
+              990407L,
+              nir.Op.Call(
+                Lower.throwClassCastTy,
+                Lower.throwClassCastVal,
+                Seq(nir.Val.Null, if (passObject) obj else from, cls)
+              )
+            ),
+            nir.Inst.Unreachable(nir.Next.None)(pos)
+          )
+        }
+        HelixBarrierVerifier.verify(
+          esc2Low,
+          esc2Orig.insts,
+          withFailedCast(passObject = false)
+        )
+        expectRuleFailure(
+          "V5",
+          "A failed cast that hands on an unregistered BoxedPtr must fail V5"
+        ) {
+          HelixBarrierVerifier.verify(
+            esc2Low,
+            esc2Orig.insts,
+            withFailedCast(passObject = true)
+          )
+        }
+
         // 7. Regression: storing a downcast immortal subtype (`As`/`Bitcast` lowered
         //    to `Op.Copy(%x : Object)`) into a post-safepoint formerly-fresh object
         //    must emit SATB, elide the post-write card mark, and PASS verification
