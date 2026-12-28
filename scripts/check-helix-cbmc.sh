@@ -228,6 +228,13 @@ LOG_DIR="$(mktemp -d "$ROOT/target/Debug/formal-runs/cbmc_logs.XXXXXX")"
 mkdir -p "$LOG_DIR/tmp_main"
 export TMPDIR="$LOG_DIR/tmp_main"
 
+LINUX_32BIT_ASM_INC=()
+if [[ "$(uname -s)" == "Linux" && ! -d /usr/include/asm && ! -d /usr/include/i386-linux-gnu/asm && -d /usr/include/x86_64-linux-gnu/asm ]]; then
+  mkdir -p "$LOG_DIR/inc32"
+  ln -sfn /usr/include/x86_64-linux-gnu/asm "$LOG_DIR/inc32/asm"
+  LINUX_32BIT_ASM_INC=("-I$LOG_DIR/inc32")
+fi
+
 SOLVER_FLAGS=()
 probe_c="$LOG_DIR/solver_probe.c"
 printf 'int main(void) { return 0; }\n' > "$probe_c"
@@ -270,6 +277,7 @@ COMMON_FLAGS=(
   -DSCALANATIVE_GC_CONFIG_SYNC_WARNING_INTERVAL_MS=1000
   -DSCALANATIVE_GC_CONFIG_STATS_ENABLED=1
   -DSCALANATIVE_GC_CONFIG_METRICS_ENABLED=1
+  ${LINUX_32BIT_ASM_INC[@]+"${LINUX_32BIT_ASM_INC[@]}"}
   "-I$CBMC_DIR"
   "-I$ROOT/nativelib/src/main/resources/scala-native"
   "-I$ROOT/nativelib/src/main/resources/scala-native/gc"

@@ -11,7 +11,7 @@ SN_ThreadLocal ThreadInfo currentThreadInfo = {0};
 #ifdef USES_COMPACT_CLASS_REF
 // Static buffer hosting test RTTIs so signed 32-bit offsets from
 // __scalanative_class_base stay tiny and valid.
-char __scalanative_class_base[9728] __attribute__((aligned(64)));
+char __scalanative_class_base[10752] __attribute__((aligned(64)));
 #endif
 
 void scalanative_StackOverflowGuards_close(void) {}
@@ -201,6 +201,11 @@ static int32_t nodeRefOffsets[] = {(int32_t)offsetof(TestNode, next),
 
 static int32_t weakRefOffsets[] = {LAST_FIELD_OFFSET, LAST_FIELD_OFFSET};
 
+static int32_t queuedRefOffsets[] = {
+    (int32_t)offsetof(TestQueuedRef, nextReference),
+    (int32_t)offsetof(TestQueuedRef, payloadNode), LAST_FIELD_OFFSET,
+    LAST_FIELD_OFFSET};
+
 static int32_t rawPtrHolderOffsets[] = {
     LAST_FIELD_OFFSET, (int32_t)offsetof(TestRawPtrHolder, rawPtr),
     LAST_FIELD_OFFSET};
@@ -215,6 +220,8 @@ Rtti *objArrayRtti = NULL;
 Rtti *byteArrayRtti = NULL;
 Rtti *blobArrayRtti = NULL;
 Rtti *weakRefRtti = NULL;
+Rtti *softRefRtti = NULL;
+Rtti *phantomRefRtti = NULL;
 Rtti *humongousWeakRefRtti = NULL;
 Rtti *rawPtrHolderRtti = NULL;
 Rtti *suspendedStacksRtti = NULL;
@@ -245,15 +252,20 @@ void initTestRttis(void) {
     blobArrayRtti = (Rtti *)(__scalanative_class_base + 4096);
     rawPtrHolderRtti = (Rtti *)(__scalanative_class_base + 4608);
     // +5120 is reserved for Test 53 `mixedRtti`; +5632/+6144 for Test 59
-    // `d2BaseRtti`/`d2SubRtti`; +7680 (+0x1E00) for `boxedPtrRtti`.
+    // `d2BaseRtti`/`d2SubRtti`; +7680 (+0x1E00) for `boxedPtrRtti`;
+    // +8192/+8704/+9216 for Test 117 RTTIs.
     humongousWeakRefRtti = (Rtti *)(__scalanative_class_base + 6656);
+    softRefRtti = (Rtti *)(__scalanative_class_base + 9728);
+    phantomRefRtti = (Rtti *)(__scalanative_class_base + 10240);
 #else
-    static Rtti rNode, rObjArr, rByteArr, rWeak, rHumWeak, rSusp, rEmpty,
-        rCharArr, rBlobArr, rRawHolder;
+    static Rtti rNode, rObjArr, rByteArr, rWeak, rSoft, rPhantom, rHumWeak,
+        rSusp, rEmpty, rCharArr, rBlobArr, rRawHolder;
     nodeRtti = &rNode;
     objArrayRtti = &rObjArr;
     byteArrayRtti = &rByteArr;
     weakRefRtti = &rWeak;
+    softRefRtti = &rSoft;
+    phantomRefRtti = &rPhantom;
     humongousWeakRefRtti = &rHumWeak;
     suspendedStacksRtti = &rSusp;
     emptyObjRtti = &rEmpty;
@@ -264,6 +276,8 @@ void initTestRttis(void) {
     memset(objArrayRtti, 0, sizeof(Rtti));
     memset(byteArrayRtti, 0, sizeof(Rtti));
     memset(weakRefRtti, 0, sizeof(Rtti));
+    memset(softRefRtti, 0, sizeof(Rtti));
+    memset(phantomRefRtti, 0, sizeof(Rtti));
     memset(humongousWeakRefRtti, 0, sizeof(Rtti));
     memset(suspendedStacksRtti, 0, sizeof(Rtti));
     memset(emptyObjRtti, 0, sizeof(Rtti));
@@ -287,6 +301,14 @@ void initTestRttis(void) {
     weakRefRtti->rt.flags = RTTI_REFERENCE_KIND_WEAK;
     weakRefRtti->size = (int32_t)sizeof(TestWeakRef);
     weakRefRtti->refFieldOffsets = weakRefOffsets;
+
+    softRefRtti->rt.flags = RTTI_REFERENCE_KIND_SOFT;
+    softRefRtti->size = (int32_t)sizeof(TestQueuedRef);
+    softRefRtti->refFieldOffsets = queuedRefOffsets;
+
+    phantomRefRtti->rt.flags = RTTI_REFERENCE_KIND_PHANTOM;
+    phantomRefRtti->size = (int32_t)sizeof(TestQueuedRef);
+    phantomRefRtti->refFieldOffsets = queuedRefOffsets;
 
     // Large Reference subclass (> 2 * 256 KiB = 512 KiB) guaranteed to bypass
     // Medium Super-Region single-object eligibility (`<= 2 * regionSize`) and
