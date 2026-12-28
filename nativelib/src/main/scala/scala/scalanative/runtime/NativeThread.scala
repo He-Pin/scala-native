@@ -362,7 +362,7 @@ object NativeThread {
       case _: jl.Throwable => 1
     }
 
-  def onSpinWait(): Unit = LLVMIntrinsics.`llvm.donothing`
+  def onSpinWait(): Unit = SpinWait.pause()
 
   /** Always false without multithreading, where monitors are elided. */
   @inline def holdsLock(obj: Object): Boolean = {
@@ -417,6 +417,12 @@ object NativeThread {
   }
 
   def threadRoutine: ThreadStartRoutine = NativeThreadStart.fn()
+
+  @extern
+  private object SpinWait {
+    @name("scalanative_spin_wait")
+    def pause(): Unit = extern
+  }
 
   @extern
   private[scalanative] object NativeThreadStart {

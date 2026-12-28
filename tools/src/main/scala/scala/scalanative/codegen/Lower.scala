@@ -1643,7 +1643,8 @@ private[scalanative] object Lower {
         "scalanative_GC_alloc_array",
         "memcpy",
         "memmove",
-        "errno"
+        "errno",
+        "scalanative_spin_wait"
       ).map(nir.Sig.Extern(_).mangled)
       nonBlocking ++= Set(
         GCYieldName.sig,
