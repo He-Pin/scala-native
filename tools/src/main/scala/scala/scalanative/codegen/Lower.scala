@@ -407,9 +407,6 @@ private[scalanative] object Lower {
         }
       )
 
-      // Polling before `ret` would keep calls out of tail position
-      genGCYieldpoint(buf)(defn.pos, nir.ScopeId.TopLevel)
-
       insts.foreach {
         case inst @ nir.Inst.Let(n, nir.Op.Var(ty), unwind) =>
           buf.let(n, nir.Op.Stackalloc(ty, one), unwind)(inst.pos, inst.scopeId)
@@ -420,13 +417,36 @@ private[scalanative] object Lower {
         buf.let(inst.id, inst.op, nir.Next.None)(inst.pos, inst.scopeId)
       }
 
+      // Stack slots for lambdas which do not escape this method, see LambdaEscapeAnalysis
+      lambdaStackSlots = nir.LocalMap.unallocated
+      meta.stackAllocatedLambdas.get(defn.name).foreach { stackAllocated =>
+        lambdaStackSlots = nir.LocalMap.empty
+        insts.foreach {
+          case inst @ nir.Inst.Let(n, _: nir.Op.Lambda, _) =>
+            val cls = stackAllocated.getOrNull(n)
+            if (cls != null) {
+              val struct = meta.layout(cls).struct
+              val slotVal = buf.let(fresh(), nir.Op.Stackalloc(struct, one), nir.Next.None)(inst.pos, nir.ScopeId.TopLevel)
+              lambdaStackSlots(n) = slotVal
+              helixLowering.registerStackallocAlias(slotVal.id)
+            }
+          case _ => ()
+        }
+      }
+
+      // After all the stack slots: the poll and the stack check can branch, and
+      // LLVM treats an alloca behind a branch as a dynamic one. It would move
+      // the stack pointer, keep the slot in memory and address the frame by the
+      // frame pointer, which is stale in the copy of a multi-shot continuation.
+      // Polling before `ret` instead would keep calls out of tail position.
+      genGCYieldpoint(buf)(defn.pos, nir.ScopeId.TopLevel)
+
       // Stack checks can throw too; use the entry cleanup handler when present.
       // On Windows the VEH only sets a pending flag; this poll throws so
       // synchronized/finally cleanup runs outside the vectored-handler context.
       // The check reads C thread-local state (a call on Darwin), so first poll
       // a global count of the threads that have a pending overflow or a guard
-      // to protect again, and call into C only when it is non-zero. Emitted
-      // after the stack slots so that their allocas stay in the entry block.
+      // to protect again, and call into C only when it is non-zero.
       if (Lower.shouldGenerateStackOverflowChecks(defn)) {
         // Explicit position and scope: an implicit ScopeId here would be
         // ambiguous with `lastScopeId` below on Scala 2.
@@ -449,23 +469,6 @@ private[scalanative] object Lower {
             buf.jump(nir.Next(continueL))(pos)
             buf.label(continueL)(pos)
           }
-        }
-      }
-
-      // Stack slots for lambdas which do not escape this method, see LambdaEscapeAnalysis
-      lambdaStackSlots = nir.LocalMap.unallocated
-      meta.stackAllocatedLambdas.get(defn.name).foreach { stackAllocated =>
-        lambdaStackSlots = nir.LocalMap.empty
-        insts.foreach {
-          case inst @ nir.Inst.Let(n, _: nir.Op.Lambda, _) =>
-            val cls = stackAllocated.getOrNull(n)
-            if (cls != null) {
-              val struct = meta.layout(cls).struct
-              val slotVal = buf.let(fresh(), nir.Op.Stackalloc(struct, one), nir.Next.None)(inst.pos, nir.ScopeId.TopLevel)
-              lambdaStackSlots(n) = slotVal
-              helixLowering.registerStackallocAlias(slotVal.id)
-            }
-          case _ => ()
         }
       }
 
