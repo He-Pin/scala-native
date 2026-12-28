@@ -474,10 +474,14 @@ PY
   # Verify C++ exception backend (`eh.cpp`) under -Wall -Wextra -Werror (with
   # and without multishot continuations) and run its continuation-escape root &
   # ABI whitebox test.
-  for cxx_eh_def in "" "-D__SCALANATIVE_DELIMCC_MULTISHOT"; do
+  for cxx_eh_def in \
+    "" \
+    "-D__SCALANATIVE_DELIMCC_MULTISHOT" \
+    "-DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_TOKEN_LP -DSCALANATIVE_HELIX_POST_OPT_SP" \
+    "-DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_TOKEN_LP -DSCALANATIVE_HELIX_POST_OPT_SP -D__SCALANATIVE_DELIMCC_MULTISHOT"; do
     cxx_def_arr=()
     if [[ -n "$cxx_eh_def" ]]; then
-      cxx_def_arr=("$cxx_eh_def")
+      read -r -a cxx_def_arr <<<"$cxx_eh_def"
     fi
     "$CXX_CAND" -std=c++14 -fsyntax-only -Wall -Wextra -Werror \
       -DSCALANATIVE_USING_CPP_EXCEPTIONS \
@@ -489,18 +493,25 @@ PY
   done
   EH_CPP_BIN="$ST_DIR/eh_cpp_escape_test"
   EH_CPP_LOG="$ST_DIR/eh_cpp_link.log"
-  if ! "$CXX_CAND" -std=c++14 -O2 -Wall -Wextra -Werror \
-    "${EH_LINK_FLAGS[@]+"${EH_LINK_FLAGS[@]}"}" \
-    -I"$ROOT/nativelib/src/main/resources/scala-native" \
-    -I"$ROOT/nativelib/src/main/resources/scala-native/gc" \
-    -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
-    "$ROOT/nativelib/src/test/c/eh_cpp_escape_test.cpp" \
-    -lpthread -o "$EH_CPP_BIN" >"$EH_CPP_LOG" 2>&1; then
-    cat "$EH_CPP_LOG" >&2
-    exit 1
-  fi
-  helix_check_linker_warnings "$EH_CPP_LOG" "eh_cpp_escape_test"
-  "$EH_CPP_BIN"
+  for cpp_test_def in "" "-DSCALANATIVE_GC_HELIX"; do
+    cpp_test_arr=()
+    if [[ -n "$cpp_test_def" ]]; then
+      cpp_test_arr=("$cpp_test_def")
+    fi
+    if ! "$CXX_CAND" -std=c++14 -O2 -Wall -Wextra -Werror \
+      "${cpp_test_arr[@]+"${cpp_test_arr[@]}"}" \
+      "${EH_LINK_FLAGS[@]+"${EH_LINK_FLAGS[@]}"}" \
+      -I"$ROOT/nativelib/src/main/resources/scala-native" \
+      -I"$ROOT/nativelib/src/main/resources/scala-native/gc" \
+      -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
+      "$ROOT/nativelib/src/test/c/eh_cpp_escape_test.cpp" \
+      -lpthread -o "$EH_CPP_BIN" >"$EH_CPP_LOG" 2>&1; then
+      cat "$EH_CPP_LOG" >&2
+      exit 1
+    fi
+    helix_check_linker_warnings "$EH_CPP_LOG" "eh_cpp_escape_test"
+    "$EH_CPP_BIN"
+  done
 fi
 
 echo ""

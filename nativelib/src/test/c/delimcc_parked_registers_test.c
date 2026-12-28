@@ -193,6 +193,9 @@ size_t scalanative_StackOverflowGuards_size(void) {
 size_t scalanative_page_size(void) { return (size_t)sysconf(_SC_PAGESIZE); }
 ThreadInfo *scalanative_currentThreadInfo(void) { return &threadInfo; }
 void scalanative_helix_on_stack_switch(void) {}
+void scalanative_helix_prune_stack_roots_below(uintptr_t floorSp) {
+    (void)floorSp;
+}
 void *scalanative_helix_swap_stack_roots(void *head) { return head; }
 void scalanative_helix_scan_suspended_stack_roots(
     void *head, void (*scan)(void *ctx, void *low, void *high), void *ctx) {

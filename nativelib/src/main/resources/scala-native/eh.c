@@ -754,8 +754,9 @@ static inline void prepareLandingPad(_Unwind_Exception *unwindException,
     (void)landingPadSp;
 #endif
     ExceptionWrapper *wrapper = GetExceptionWrapper(unwindException);
+    InFlightExceptionSlot *slot = findMatchingTopInFlightSlot(wrapper);
     scalanative_helix_set_current_exception(
-        atomic_load_explicit(&wrapper->obj, memory_order_acquire), wrapper);
+        loadInFlightExceptionObj(wrapper, slot), wrapper);
 #elif defined(SCALANATIVE_GC_HELIX)
     (void)unwindException;
     scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);

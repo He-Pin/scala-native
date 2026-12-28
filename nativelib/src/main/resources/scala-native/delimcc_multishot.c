@@ -1,6 +1,9 @@
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
+extern void scalanative_helix_prune_stack_roots_below(uintptr_t floorSp);
+#if (UINTPTR_MAX == UINT64_MAX)
 extern void scalanative_helix_on_stack_switch(void);
+#endif
 #endif
 #if defined(SCALANATIVE_GC_HELIX) && defined(SCALANATIVE_HELIX_STACKFRAME) &&     !defined(_WIN32) && (UINTPTR_MAX == UINT64_MAX) &&                             (defined(__x86_64__) || defined(__aarch64__))
 #define HELIX_MULTISHOT_SF 1
@@ -306,8 +309,11 @@ handler_head_longjmp(int arg, ContinuationBoundaryLabel expected) {
             cur == NULL ? 0UL : (unsigned long)cur->id,
             cur == NULL ? NULL : cur->stack_btm);
     }
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
+    scalanative_helix_prune_stack_roots_below((uintptr_t)&cur->buf);
+#if (UINTPTR_MAX == UINT64_MAX)
     scalanative_helix_on_stack_switch();
+#endif
 #endif
     return _lh_longjmp(cur->buf, arg);
 }
@@ -361,8 +367,11 @@ int scalanative_continuation_exception_escape(Exception exception) {
         handlers_store(head->next);
     }
 
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
+    scalanative_helix_prune_stack_roots_below((uintptr_t)&head->buf);
+#if (UINTPTR_MAX == UINT64_MAX)
     scalanative_helix_on_stack_switch();
+#endif
 #endif
     _lh_longjmp(head->buf, 1);
     __builtin_unreachable();
@@ -899,8 +908,11 @@ void *scalanative_continuation_multishot_suspend(ContinuationBoundaryLabel b,
 
         debug_printf("Putting result %p to slot %p, header = %p\n",
                      tail->result, tail->result, tail);
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
-    scalanative_helix_on_stack_switch();
+#if defined(SCALANATIVE_GC_HELIX)
+        scalanative_helix_prune_stack_roots_below((uintptr_t)&tail->buf);
+#if (UINTPTR_MAX == UINT64_MAX)
+        scalanative_helix_on_stack_switch();
+#endif
 #endif
         return _lh_longjmp(tail->buf, 1);
     } else {

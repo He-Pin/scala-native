@@ -687,6 +687,26 @@ static void test_admit_and_alloc_relocation_of_embedded_wrapper(void) {
     assert(threadInFlightHead == NULL);
     assert(runDynamicRootScan(NULL, NULL).totalNonNull == 0);
 
+#if defined(SCALANATIVE_HELIX_TOKEN_LP)
+    // 2b. Token landing-pad admission relocation: moving GC during
+    //     `prepareLandingPad` moves `slot->roots[0]` from `&v2` to `&v3`
+    //     without rewriting `pinnedBlob`'s interior `w->obj`;
+    //     `scalanative_take_current_exception()` must observe `&v3`!
+    w = simulateThrowSetup(&v2);
+    g_tlsMutatorState = GC_MutatorThreadState_Unmanaged;
+    g_tlsRelocFrom = &v2;
+    g_tlsRelocTo = &v3;
+    volatile uintptr_t lpSpAnchor = 0U;
+    prepareLandingPad(&w->unwindException, (uintptr_t)&lpSpAnchor);
+    g_tlsRelocFrom = NULL;
+    g_tlsRelocTo = NULL;
+    assert(g_tlsMutatorState == GC_MutatorThreadState_Managed);
+    Exception tokenCaught = scalanative_take_current_exception();
+    assert(tokenCaught == (Exception)&v3);
+    assert(threadInFlightHead == NULL);
+    assert(runDynamicRootScan(NULL, NULL).totalNonNull == 0);
+#endif
+
 #if defined(__SCALANATIVE_DELIMCC_MULTISHOT)
     // 3a. Fast-exit when no continuation handler or boundary is active:
     //     `escapeToContinuation` must return `false` without popping `slot`

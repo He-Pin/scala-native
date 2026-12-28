@@ -41,6 +41,10 @@ static ContinuationExceptionHandler g_ceh = {nullptr, nullptr};
 static bool g_boundaryActive = false;
 static jmp_buf g_boundaryEnv;
 static Exception g_boundaryEscapedObj = nullptr;
+#if defined(SCALANATIVE_GC_HELIX)
+static unsigned g_cppPruneCalls = 0U;
+static uintptr_t g_cppLastPruneFloor = 0U;
+#endif
 
 static void simulateMovingGcOnCustomRoots() {
     if (g_relocFrom == nullptr || g_relocTo == nullptr)
@@ -59,6 +63,15 @@ static void simulateMovingGcOnCustomRoots() {
 } // namespace
 
 extern "C" {
+#if defined(SCALANATIVE_GC_HELIX)
+void scalanative_helix_prune_stack_roots_below(uintptr_t floorSp) {
+    assert(g_isManaged);
+    assert(floorSp != 0U);
+    g_cppLastPruneFloor = floorSp;
+    g_cppPruneCalls++;
+}
+#endif
+
 bool scalanative_externalGC_addRoots(void *low, void *high) {
     assert(low != nullptr && high > low);
     auto ins = g_customRoots.insert(RootRange{low, high});
@@ -130,6 +143,10 @@ int scalanative_continuation_exception_escape(Exception exception) {
     assert(g_isManaged);
     g_boundaryEscapedObj = exception;
     g_boundaryActive = false;
+#if defined(SCALANATIVE_GC_HELIX)
+    scalanative_helix_prune_stack_roots_below(
+        reinterpret_cast<uintptr_t>(&g_boundaryEnv));
+#endif
     SN_CONTINUATION_LONGJMP(g_boundaryEnv, 1);
     __builtin_unreachable();
 }
@@ -170,6 +187,9 @@ int main() {
         }
         assert(g_isManaged);
         assert(caughtSlot == &v2);
+#if defined(SCALANATIVE_GC_HELIX)
+        assert(g_cppLastPruneFloor == reinterpret_cast<uintptr_t>(&env));
+#endif
         assert(g_customRoots.empty());
         assert(scalanative_current_exception() == nullptr);
         assert(std::current_exception() == nullptr);
@@ -210,6 +230,10 @@ int main() {
             }
             assert(g_isManaged);
             assert(g_boundaryEscapedObj == &v3);
+#if defined(SCALANATIVE_GC_HELIX)
+            assert(g_cppLastPruneFloor ==
+                   reinterpret_cast<uintptr_t>(&g_boundaryEnv));
+#endif
         }
         assert(g_customRoots.empty());
         assert(scalanative_current_exception() == nullptr);
