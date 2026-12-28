@@ -9545,3 +9545,238 @@ NOINLINE void test_offheap_raw_ptr_pin_evacuate_and_auto_unpin(void) {
     printf("  [Test 113] PASS (off-heap raw-pointer pin, CSet evac-before-pin, "
            "interior offset & Old GC auto-unpin OK)\n");
 }
+
+// ============================================================================
+// [Test 115] Ultra-low-survival weighted Young CSet budget + streaming nursery
+//            + scalanative_GC_helix_alloc_pinned activePinnedPool packing
+// ============================================================================
+static _Atomic(uintptr_t) test115PinnedRoots[16];
+
+static NOINLINE uint32_t test115_allocPackedPinnedHandles(uintptr_t *maskedOut,
+                                                          uint32_t count) {
+    uint32_t firstRegion = UINT32_MAX;
+    for (uint32_t i = 0U; i < count; i++) {
+        TestNode *n = (TestNode *)scalanative_GC_helix_alloc_pinned(
+            nodeRtti, sizeof(TestNode));
+        assert(n != NULL);
+        n->id = 115000ULL + (uint64_t)i;
+        uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)n);
+        assert(rIdx < HelixHeap_CommittedRegions(&helixHeap));
+        HelixRegion *r = &helixHeap.regions[rIdx];
+        assert(atomic_load_explicit(&r->state, memory_order_acquire) ==
+               HELIX_REGION_OLD);
+        assert(HelixRegion_HasFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY));
+        size_t granule = HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)n);
+        assert(HelixBitmap_Test(&helixHeap.pinBitmap, granule));
+        assert(atomic_load_explicit(&r->permanentPinCount,
+                                    memory_order_acquire) >= 1U);
+        if (firstRegion == UINT32_MAX) {
+            firstRegion = rIdx;
+        } else {
+            assert(rIdx == firstRegion);
+        }
+        // Idempotent O(1) pin_raw_ptr on an already-pinned Old handle returns
+        // the exact same address without inflating permanentPinCount.
+        uint32_t pinsBeforeCall =
+            atomic_load_explicit(&r->permanentPinCount, memory_order_acquire);
+        void *again = scalanative_GC_helix_pin_raw_ptr((void *)n);
+        assert(again == (void *)n);
+        assert(atomic_load_explicit(&r->permanentPinCount,
+                                    memory_order_acquire) == pinsBeforeCall);
+        helixStoreRef(&test115PinnedRoots[i], n);
+        maskedOut[i] = (uintptr_t)n ^ (uintptr_t)0xA5A5A5A5U;
+    }
+    return firstRegion;
+}
+
+static NOINLINE void test115_verifyPackedHandles(const uintptr_t *maskedAddrs,
+                                                 uint32_t count) {
+    for (uint32_t i = 0U; i < count; i++) {
+        TestNode *cur = (TestNode *)helixLoadRef(&test115PinnedRoots[i]);
+        assert(cur != NULL);
+        assert(((uintptr_t)cur ^ (uintptr_t)0xA5A5A5A5U) == maskedAddrs[i]);
+        assert(cur->id == 115000ULL + (uint64_t)i);
+    }
+}
+
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED) && !defined(_WIN32)
+typedef struct Test115StwCtx {
+    _Atomic(bool) stop;
+    _Atomic(uint32_t) ready;
+    _Atomic(uint32_t) yieldIters;
+} Test115StwCtx;
+
+static void *test115_stwResumeWorker(void *arg) {
+    Test115StwCtx *ctx = (Test115StwCtx *)arg;
+    atomic_fetch_add_explicit(&ctx->ready, 1U, memory_order_release);
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+        scalanative_GC_yield();
+        atomic_fetch_add_explicit(&ctx->yieldIters, 1U, memory_order_relaxed);
+        Helix_MicroYield();
+    }
+    return NULL;
+}
+#endif
+
+void test_ultra_low_surv_weighted_cset_and_alloc_pinned(void) {
+    printf("[Test 115] Ultra-low-survival weighted Young budget, streaming "
+           "nursery & alloc_pinned packing...\n");
+
+    // 1. Weighted Young CSet ultra-low-survival tier across 512..4096 regions
+    //    (scale-invariant, zero 512-region cliff, aged Survivors protected).
+    const uint32_t commSizes[4] = {512U, 1024U, 2048U, 4096U};
+    for (uint32_t ci = 0U; ci < 4U; ci++) {
+        HelixYoungBudgetInput in = {0};
+        in.committed = commSizes[ci];
+        in.freeNow = commSizes[ci] / 4U;
+        in.growableR = 0U;
+        in.reserveR = HelixPolicy_MinFreeReserveForCommitted(commSizes[ci],
+                                                             commSizes[ci]);
+        in.youngSurvivalPermille = 8U;
+        in.youngSurvivalPeakPermille = 15U;
+        in.youngGcCount = 6ULL;
+        in.normalWorkers = 2U;
+        in.maxPromotionAge = 8U;
+
+        HelixYoungBudgetOutput baseOut = {0};
+        HelixPolicy_ComputeYoungCSetBudget(&in, &baseOut);
+        HelixYoungWeightedBudget wb = {0};
+        HelixPolicy_ComputeYoungWeightedBudget(&in, &baseOut, 100U, 200U, &wb);
+        assert(wb.applyWeightedCap == 1U);
+        assert(wb.edenWeightPm == 150U);
+        assert(wb.resEdenWeightPm == 180U);
+        assert(wb.survivorAgedWeightPm >= 900U);
+        assert(wb.resSurvAgedWeightPm >= 950U);
+
+        // Cold-start cycle #0 stays at 1000 permille even with 0% survival.
+        in.youngGcCount = 0ULL;
+        HelixPolicy_ComputeYoungCSetBudget(&in, &baseOut);
+        HelixPolicy_ComputeYoungWeightedBudget(&in, &baseOut, 0U, 0U, &wb);
+        assert(wb.edenWeightPm == 1000U && wb.resEdenWeightPm == 1000U);
+    }
+
+    // 2. Streaming nursery ceiling boost to 58% (capped at 65% with climber so
+    //    >=35% remains free for To-Space reserve + concurrent mutator runway)
+    //    strictly on capped heaps after >=4 Young GCs with <2.5% EWMA & <5%
+    //    peak.
+    {
+        HelixYoungTriggerInput yIn = {0};
+        yIn.committed = 512U;
+        yIn.maxRegions = 512U;
+        yIn.minRegions = 512U;
+        yIn.regionShift = 18U;
+        yIn.regionSize = (size_t)256U << 10;
+        yIn.heapMaxBytes = (size_t)128U << 20;
+        yIn.youngR = 220U;
+        yIn.freeR = 180U; // 55.0% of non-Old space
+        yIn.youngGcCount = 8ULL;
+        yIn.youngSurvivalPermille = 8U;
+        yIn.youngSurvivalPeakPermille = 18U;
+        yIn.estimatedYoungGcNs = 2000000ULL;
+        yIn.maxRecentYoungGcNs = 2000000ULL;
+        yIn.youngAllocRateBps = (uint64_t)120U << 20;
+        yIn.youngTriggerRatio = 0.25;
+        yIn.minYoungRatio = 0.25;
+        yIn.maxYoungRatio = 0.50;
+        assert(!HelixPolicy_ShouldTriggerYoungGC(&yIn));
+        yIn.youngR = 232U;
+        yIn.freeR = 168U; // 58.0%
+        assert(HelixPolicy_ShouldTriggerYoungGC(&yIn));
+        // Positive climber offset stays capped at 65% runway limit.
+        yIn.climberOffsetPermille = 200;
+        yIn.youngR = 260U;
+        yIn.freeR = 140U; // 65.0%
+        assert(HelixPolicy_ShouldTriggerYoungGC(&yIn));
+        yIn.climberOffsetPermille = 0;
+        // Higher survival (5%/8%) keeps the 50% ceiling unchanged.
+        yIn.youngR = 220U;
+        yIn.freeR = 180U;
+        yIn.youngSurvivalPermille = 50U;
+        yIn.youngSurvivalPeakPermille = 80U;
+        assert(HelixPolicy_ShouldTriggerYoungGC(&yIn));
+        // Lower ECO/custom maxYoungRatio (<0.50) is never overridden.
+        yIn.youngSurvivalPermille = 8U;
+        yIn.youngSurvivalPeakPermille = 18U;
+        yIn.maxYoungRatio = 0.35;
+        yIn.youngR = 140U;
+        yIn.freeR = 260U; // 35.0%
+        assert(HelixPolicy_ShouldTriggerYoungGC(&yIn));
+    }
+
+    // 3. `scalanative_GC_helix_alloc_pinned` packs 16 handles densely into one
+    //    `activePinnedPool` Old region, stays immovable across Young/Old GCs,
+    //    and auto-unpins cleanly once unreachable.
+    scrubStackFrame();
+    HelixCollector_CollectOld(&helixHeap, true);
+    uint32_t pinsBefore = atomic_load_explicit(
+        &helixHeap.lastFinalMarkPinnedRegions, memory_order_acquire);
+
+    for (uint32_t i = 0U; i < 16U; i++) {
+        atomic_store_explicit(&test115PinnedRoots[i], 0U, memory_order_release);
+    }
+    scalanative_GC_add_roots(&test115PinnedRoots[0], &test115PinnedRoots[16]);
+
+    uintptr_t maskedAddrs[16];
+    uint32_t packedRegion = test115_allocPackedPinnedHandles(maskedAddrs, 16U);
+    assert(packedRegion != UINT32_MAX);
+    assert(
+        atomic_load_explicit(&helixHeap.regions[packedRegion].permanentPinCount,
+                             memory_order_acquire) >= 16U);
+
+    scrubStackFrame();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
+    test115_verifyPackedHandles(maskedAddrs, 16U);
+
+    for (uint32_t i = 0U; i < 16U; i++) {
+        atomic_store_explicit(&test115PinnedRoots[i], 0U, memory_order_release);
+    }
+    scalanative_GC_remove_roots(&test115PinnedRoots[0],
+                                &test115PinnedRoots[16]);
+    scrubStackFrame();
+    HelixCollector_CollectOld(&helixHeap, true);
+    assert(atomic_load_explicit(&helixHeap.lastFinalMarkPinnedRegions,
+                                memory_order_acquire) == pinsBefore);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED) && !defined(_WIN32)
+    // 4. Multi-threaded back-to-back STW resume stress across 4 mutators to
+    //    exercise per-CPU/per-thread 64-bucket futex / umtx / os_sync wakeups
+    //    under TSan/ASan/UBSan with zero lost wakeups.
+    {
+        Test115StwCtx ctx;
+        atomic_init(&ctx.stop, false);
+        atomic_init(&ctx.ready, 0U);
+        atomic_init(&ctx.yieldIters, 0U);
+
+        pthread_t workers[4];
+        for (uint32_t t = 0U; t < 4U; t++) {
+            assert(scalanative_GC_pthread_create(
+                       &workers[t], NULL, test115_stwResumeWorker, &ctx) == 0);
+        }
+        scalanative_GC_set_mutator_thread_state(
+            GC_MutatorThreadState_Unmanaged);
+        while (atomic_load_explicit(&ctx.ready, memory_order_acquire) < 4U) {
+            Helix_MicroYield();
+        }
+        scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+        for (uint32_t r = 0U; r < 40U; r++) {
+            HelixSynchronizer_AcquireBlocking(true);
+            HelixSynchronizer_Release(true);
+        }
+        atomic_store_explicit(&ctx.stop, true, memory_order_release);
+        scalanative_GC_set_mutator_thread_state(
+            GC_MutatorThreadState_Unmanaged);
+        for (uint32_t t = 0U; t < 4U; t++) {
+            assert(pthread_join(workers[t], NULL) == 0);
+        }
+        scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+        assert(atomic_load_explicit(&ctx.yieldIters, memory_order_acquire) >=
+               4U);
+    }
+#endif
+
+    printf("  [Test 115] PASS (ultra-low-surv weighted budget, 58%%/65%% "
+           "streaming nursery, packed alloc_pinned & per-CPU STW wake OK)\n");
+}

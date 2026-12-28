@@ -2996,23 +2996,19 @@ NOINLINE void *HelixHeap_AllocRawPtrBox(HelixHeap *heap, Rtti *rtti,
     return (void *)obj;
 }
 
-NOINLINE void *HelixHeap_AllocImmortal(HelixHeap *heap, Rtti *rtti,
-                                       size_t alignedSize) {
-    // Pack immortal Scala `object` singletons (rooted forever in __sn_globals)
-    // densely into stripe 0 of `activePinnedPool` (Old) instead of scattering
-    // them across multiple permanently non-compactable pinned regions or
-    // ephemeral Young TLAB regions.
+static NOINLINE void *allocPinnedObject(HelixHeap *heap, Rtti *rtti,
+                                        size_t alignedSize, bool forceStripe0) {
     if (UNLIKELY(atomic_load_explicit(&heap->weakRefsCollectedPending,
                                       memory_order_relaxed))) {
         HelixCollector_InvokePendingWeakRefCallback(heap, true);
     }
-    Object *obj = (Object *)allocPinnedMemory(heap, alignedSize, true);
+    Object *obj = (Object *)allocPinnedMemory(heap, alignedSize, forceStripe0);
     // Pin-before-publish: mark pinBitmap & increment permanentPinCount BEFORE
     // publishing RTTI/allocBitmap so activePinnedPool stays pinned across
-    // Old GC Final-Mark and Phase 2 Grouping skips it in O(1); if two threads
-    // race in __scalanative_startAndWaitForModuleInitialization and one
-    // instance loses CAS, Final-Mark `helix_recomputeRegionPermanentPinsSTW`
-    // ignores unmarked dead objects and reclaims the pin automatically.
+    // Old GC Final-Mark and Phase 2 Grouping skips it in O(1); when an object
+    // becomes unreachable (e.g. closed handle or lost module-init CAS race),
+    // Final-Mark `helix_recomputeRegionPermanentPinsSTW` ignores unmarked dead
+    // objects and reclaims the pin automatically.
     if (LIKELY(alignedSize <= heap->regionSize / 2 &&
                !HelixObject_IsIntrinsicPinned(rtti))) {
         uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
@@ -3021,11 +3017,33 @@ NOINLINE void *HelixHeap_AllocImmortal(HelixHeap *heap, Rtti *rtti,
                             HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
         if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
             HelixRegion_AddPermanentPin(&heap->regions[rIdx]);
+            if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
+                                     memory_order_relaxed) < 65536U) {
+                atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions, 1U,
+                                          memory_order_release);
+            }
         }
     }
     recordAllocationPublish(heap, currentMutatorThread, obj, rtti, alignedSize,
                             false);
     return (void *)obj;
+}
+
+NOINLINE void *HelixHeap_AllocImmortal(HelixHeap *heap, Rtti *rtti,
+                                       size_t alignedSize) {
+    // Pack immortal Scala `object` singletons (rooted forever in __sn_globals)
+    // densely into stripe 0 of `activePinnedPool` (Old) instead of scattering
+    // them across multiple permanently non-compactable pinned regions or
+    // ephemeral Young TLAB regions.
+    return allocPinnedObject(heap, rtti, alignedSize, true);
+}
+
+NOINLINE void *HelixHeap_AllocPinned(HelixHeap *heap, Rtti *rtti,
+                                     size_t alignedSize) {
+    // Pack concrete off-heap-escaping handle objects (e.g. epoll/kqueue
+    // userdata handles) densely into `activePinnedPool` (Old) instead of
+    // pinning individual ephemeral Young TLAB regions in-place.
+    return allocPinnedObject(heap, rtti, alignedSize, false);
 }
 
 HELIX_ALLOC_SLOW_PATH NOINLINE void *

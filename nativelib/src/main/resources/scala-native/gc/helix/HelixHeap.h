@@ -2171,6 +2171,7 @@ HelixHeap_CopyOfRefsSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
                          size_t copyLen, size_t newLen);
 void *HelixHeap_AllocSmall(HelixHeap *heap, Rtti *rtti, size_t alignedSize);
 void *HelixHeap_AllocImmortal(HelixHeap *heap, Rtti *rtti, size_t alignedSize);
+void *HelixHeap_AllocPinned(HelixHeap *heap, Rtti *rtti, size_t alignedSize);
 void *HelixHeap_AllocRawPtrBox(HelixHeap *heap, Rtti *rtti, size_t alignedSize);
 void *HelixHeap_AllocLarge(HelixHeap *heap, Rtti *rtti, size_t alignedSize);
 void *HelixHeap_AllocArray(HelixHeap *heap, Rtti *rtti, size_t length,
