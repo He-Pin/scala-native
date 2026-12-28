@@ -29,6 +29,14 @@ private[llvm] final class HelixLLVMCodeGen(
     meta.buildConfig.helixPreserveMostSupported &&
       meta.buildConfig.targetsAarch64
 
+  // On x86-64 the runtime implements these two in assembly, whatever Clang
+  // compiles it, see `HELIX_LVB_KEEPS_REGISTERS` in `HelixConstants.h`.
+  private lazy val loadBarrierKeepsRegisters: Boolean =
+    useBarriers &&
+      meta.buildConfig.targetsX86_64 &&
+      !meta.buildConfig.compilerConfig.is32BitPlatform &&
+      !meta.buildConfig.targetsWindows
+
   private val flagPtrIds: ir.LongIntMap =
     if (useBarriers) new ir.LongIntMap(32) else null
   private val invariantPtrIds: ir.LongIntMap =
@@ -168,7 +176,10 @@ private[llvm] final class HelixLLVMCodeGen(
 
   def callingConvForSymbol(mn: String): ir.CallingConv =
     if ((isVoidSlowPathSymbol(mn) && voidBarrierPreservesMost) ||
-        (isLvbSlowPathSymbol(mn) && lvbBarrierPreservesMost))
+        (isLvbSlowPathSymbol(mn) && lvbBarrierPreservesMost) ||
+        (loadBarrierKeepsRegisters &&
+        (mn == "scalanative_GC_helix_load_barrier" ||
+        mn == "scalanative_GC_helix_load_barrier_wide")))
       ir.CallingConv.PreserveMost
     else ir.CallingConv.C
 

@@ -64,12 +64,14 @@ void HelixBarrier_FlushAllMutatorOldLvb(HelixHeap *heap);
 // aarch64/x86_64; HELIX_LVB_SLOW_PATH (non-void read barriers) uses
 // preserve_most + cold on POSIX aarch64 only so .bc/.c match across Clang
 // 15-22.
+// On x86-64 `..._load_barrier` and `..._load_barrier_wide` are written in
+// assembly and keep the registers as well, see `HELIX_LVB_KEEPS_REGISTERS`.
 
-HELIX_LVB_SLOW_PATH NOINLINE void *
-scalanative_GC_helix_load_barrier(void *ref, void *slot);
+HELIX_LOAD_BARRIER NOINLINE void *scalanative_GC_helix_load_barrier(void *ref,
+                                                                    void *slot);
 HELIX_LVB_SLOW_PATH NOINLINE void *
 scalanative_GC_helix_load_barrier_fast(void *ref, void *slot);
-HELIX_LVB_SLOW_PATH NOINLINE void *
+HELIX_LOAD_BARRIER NOINLINE void *
 scalanative_GC_helix_load_barrier_wide(void *ref, void *slot);
 HELIX_LVB_SLOW_PATH NOINLINE void *
 scalanative_GC_helix_load_barrier_wide_fast(void *ref, void *slot);

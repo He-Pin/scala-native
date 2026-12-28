@@ -1143,7 +1143,8 @@ _Static_assert(offsetof(HelixBarrierState, evacActive) == 0 &&
 _Static_assert(offsetof(HelixBarrierState, heapBase) == sizeof(uintptr_t),
                "HelixBarrierState layout must match NIR StructValue ABI");
 
-extern HelixBarrierState scalanative_GC_helix_state;
+// Hidden, so that the load barriers in assembly can address it directly.
+extern HELIX_INTERNAL HelixBarrierState scalanative_GC_helix_state;
 
 #define scalanative_GC_helix_evac_active (scalanative_GC_helix_state.evacActive)
 #define scalanative_GC_helix_marking_active                                    \

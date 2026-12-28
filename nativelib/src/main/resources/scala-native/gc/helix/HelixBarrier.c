@@ -207,7 +207,12 @@ static inline void HelixBarrier_EnqueueSatbRef(HelixHeap *heap, void *ref) {
 // Loaded Value Barrier (LVB) middle-path stub & evacuation slow path
 // =============================================================================
 static HELIX_LVB_SLOW_PATH NOINLINE void *
-helixLoadBarrierEvacSlow(void *ref, void *slot, uint8_t cset, bool isWideSlot) {
+helixLoadBarrierEvacSlow(void *ref, void *slot, uint32_t cset,
+                         uint32_t isWideSlot) {
+#if defined(HELIX_LVB_KEEPS_REGISTERS) && defined(GC_ASSERTIONS)
+    // The stubs below have to align the stack themselves.
+    assert((uintptr_t)__builtin_frame_address(0) % 16U == 0U);
+#endif
     HelixHeap *heap = &helixHeap;
     Object *result = (Object *)ref;
     if (cset == HELIX_CSET_YOUNG &&
@@ -266,7 +271,79 @@ helixLoadBarrierEvacSlow(void *ref, void *slot, uint8_t cset, bool isWideSlot) {
     return (void *)result;
 }
 
-HELIX_LVB_SLOW_PATH NOINLINE void *
+#ifdef HELIX_LVB_KEEPS_REGISTERS
+
+static_assert(offsetof(HelixBarrierState, csetTable) % sizeof(void *) == 0,
+              "The stubs load the table with one move");
+
+// Called for every reference that is loaded while objects are moved, and
+// almost always returns it unchanged. So the check changes no register but
+// %rax and %r11, and only a reference into the collection set pays for saving
+// the others. The callers rely on it, see `HELIX_LVB_KEEPS_REGISTERS`.
+//
+// The stubs are written in assembly because Clang < 17 restores %rax, and
+// with it the wrong result, in functions of that calling convention.
+#ifdef __GCC_HAVE_DWARF2_CFI_ASM
+#define HELIX_CFI(directive) directive "\n\t"
+#else
+#define HELIX_CFI(directive)
+#endif
+#define HELIX_PUSH(reg)                                                        \
+    "pushq %%" reg "\n\t" HELIX_CFI(".cfi_adjust_cfa_offset 8")
+#define HELIX_POP(reg)                                                         \
+    "popq %%" reg "\n\t" HELIX_CFI(".cfi_adjust_cfa_offset -8")
+
+// clang-format off
+#define HELIX_DEFINE_LOAD_BARRIER(name, isWideSlot)                            \
+    HELIX_LOAD_BARRIER __attribute__((naked, aligned(32))) NOINLINE void *     \
+    name(void *ref, void *slot) {                                              \
+        __asm__("movq %%rdi, %%rax\n\t"                                        \
+                "subq %c[state]+%c[heapBase](%%rip), %%rax\n\t"                \
+                "cmpq %c[state]+%c[heapSize](%%rip), %%rax\n\t"                \
+                "jae 1f\n\t"                                                   \
+                "movq %%rcx, %%r11\n\t"                                        \
+                "movzbl %c[state]+%c[regionShift](%%rip), %%ecx\n\t"           \
+                "shrq %%cl, %%rax\n\t"                                         \
+                "movq %%r11, %%rcx\n\t"                                        \
+                "movq %c[state]+%c[csetTable](%%rip), %%r11\n\t"               \
+                "movzbl (%%r11,%%rax), %%eax\n\t"                              \
+                "testl %%eax, %%eax\n\t"                                       \
+                "jne 2f\n\t"                                                   \
+                "1:\n\t"                                                       \
+                "movq %%rdi, %%rax\n\t"                                        \
+                "retq\n\t"                                                     \
+                /* A frame of its own keeps the caller in the frame chain. */  \
+                /* With %r11, eight registers keep the stack aligned.      */  \
+                "2:\n\t" HELIX_PUSH("rbp") HELIX_CFI(".cfi_rel_offset %%rbp, 0") \
+                "movq %%rsp, %%rbp\n\t"                                        \
+                HELIX_PUSH("r11") HELIX_PUSH("rcx") HELIX_PUSH("rdx")          \
+                HELIX_PUSH("rsi") HELIX_PUSH("rdi") HELIX_PUSH("r8")           \
+                HELIX_PUSH("r9") HELIX_PUSH("r10")                             \
+                "movl %%eax, %%edx\n\t"                                        \
+                "movl %[wide], %%ecx\n\t"                                      \
+                "callq %c[evacuate]\n\t"                                       \
+                HELIX_POP("r10") HELIX_POP("r9") HELIX_POP("r8")               \
+                HELIX_POP("rdi") HELIX_POP("rsi") HELIX_POP("rdx")             \
+                HELIX_POP("rcx") HELIX_POP("r11") HELIX_POP("rbp")             \
+                HELIX_CFI(".cfi_restore %%rbp")                                \
+                "retq"                                                         \
+                :                                                              \
+                : [state] "i"(&scalanative_GC_helix_state),                    \
+                  [heapBase] "i"(offsetof(HelixBarrierState, heapBase)),       \
+                  [heapSize] "i"(offsetof(HelixBarrierState, heapSize)),       \
+                  [regionShift] "i"(offsetof(HelixBarrierState, regionShift)), \
+                  [csetTable] "i"(offsetof(HelixBarrierState, csetTable)),     \
+                  [evacuate] "i"(helixLoadBarrierEvacSlow),                    \
+                  [wide] "i"(isWideSlot));                                     \
+    }
+// clang-format on
+
+HELIX_DEFINE_LOAD_BARRIER(scalanative_GC_helix_load_barrier, 0)
+HELIX_DEFINE_LOAD_BARRIER(scalanative_GC_helix_load_barrier_wide, 1)
+
+#else // !HELIX_LVB_KEEPS_REGISTERS
+
+HELIX_LOAD_BARRIER NOINLINE void *
 scalanative_GC_helix_load_barrier(void *ref, void *slot) {
     const HelixBarrierState *st = &scalanative_GC_helix_state;
     uintptr_t off = (uintptr_t)ref - st->heapBase;
@@ -284,6 +361,24 @@ scalanative_GC_helix_load_barrier(void *ref, void *slot) {
     return helixLoadBarrierEvacSlow(ref, slot, cset, false);
 }
 
+HELIX_LOAD_BARRIER NOINLINE void *
+scalanative_GC_helix_load_barrier_wide(void *ref, void *slot) {
+    const HelixBarrierState *st = &scalanative_GC_helix_state;
+    uintptr_t off = (uintptr_t)ref - st->heapBase;
+    if (LIKELY(off >= st->heapSize)) {
+        return ref;
+    }
+    size_t regionIdx = off >> st->regionShift;
+    uint8_t cset = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&st->csetTable[regionIdx], memory_order_relaxed);
+    if (LIKELY(cset == HELIX_CSET_NONE)) {
+        return ref;
+    }
+    return helixLoadBarrierEvacSlow(ref, slot, cset, true);
+}
+
+#endif // HELIX_LVB_KEEPS_REGISTERS
+
 HELIX_LVB_SLOW_PATH NOINLINE void *
 scalanative_GC_helix_load_barrier_fast(void *ref, void *slot) {
     const HelixBarrierState *st = &scalanative_GC_helix_state;
@@ -300,22 +395,6 @@ scalanative_GC_helix_load_barrier_fast(void *ref, void *slot) {
         }
     }
     return ref;
-}
-
-HELIX_LVB_SLOW_PATH NOINLINE void *
-scalanative_GC_helix_load_barrier_wide(void *ref, void *slot) {
-    const HelixBarrierState *st = &scalanative_GC_helix_state;
-    uintptr_t off = (uintptr_t)ref - st->heapBase;
-    if (LIKELY(off >= st->heapSize)) {
-        return ref;
-    }
-    size_t regionIdx = off >> st->regionShift;
-    uint8_t cset = atomic_load_explicit(
-        (_Atomic(uint8_t) *)&st->csetTable[regionIdx], memory_order_relaxed);
-    if (LIKELY(cset == HELIX_CSET_NONE)) {
-        return ref;
-    }
-    return helixLoadBarrierEvacSlow(ref, slot, cset, true);
 }
 
 HELIX_LVB_SLOW_PATH NOINLINE void *
