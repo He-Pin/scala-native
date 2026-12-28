@@ -6500,3 +6500,163 @@ NOINLINE void test_sched_seed_deterministic_tape_and_concurrent_gc(void) {
            "0-overhead stubs)\n");
 #endif
 }
+
+// =============================================================================
+// Young workers evacuate queued edges and keep a copier stripe entered over
+// several evacuations: an abort at any time must neither hang nor lose or
+// duplicate an object.
+// =============================================================================
+#define EDGE_TEST_ROOTS 12000U
+#define EDGE_TEST_SHARED 40U
+
+typedef struct EdgeAbortCtx {
+    _Atomic(bool) stop;
+    _Atomic(uint32_t) aborts;
+} EdgeAbortCtx;
+
+static bool edgeTestStripeEntered(void) {
+    for (uint32_t s = 0U; s < HELIX_EVAC_COPIER_STRIPES; s++) {
+        if (atomic_load_explicit(
+                &helixHeap.evacCopierStripes[HELIX_EVAC_DOMAIN_YOUNG][s].count,
+                memory_order_relaxed) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Announces an abort in the way of an evacuation that found no memory.
+static NOINLINE void *edgeAbortMain(void *arg) {
+    EdgeAbortCtx *ctx = (EdgeAbortCtx *)arg;
+    _Atomic(uint8_t) *state =
+        (_Atomic(uint8_t) *)&helixHeap.evacAbortState[HELIX_EVAC_DOMAIN_YOUNG];
+    uint32_t delay = 0U;
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+        if (!atomic_load_explicit(&helixHeap.youngGcActive,
+                                  memory_order_acquire)) {
+            Helix_CpuPause();
+            continue;
+        }
+        // Every other time start while a worker is between two evacuations.
+        delay = (delay * 5U + 37U) & 1023U;
+        if ((delay & 1U) != 0U) {
+            while (!edgeTestStripeEntered() &&
+                   atomic_load_explicit(&helixHeap.youngGcActive,
+                                        memory_order_acquire)) {
+                Helix_CpuPause();
+            }
+            delay &= 31U;
+        }
+        for (uint32_t i = 0U; i < delay; i++) {
+            Helix_CpuPause();
+        }
+        mutex_lock(&helixHeap.evacAbortLock[HELIX_EVAC_DOMAIN_YOUNG]);
+        uint8_t expected = HELIX_EVAC_NORMAL;
+        if (atomic_load_explicit(&helixHeap.youngGcActive,
+                                 memory_order_acquire) &&
+            atomic_compare_exchange_strong(state, &expected,
+                                           HELIX_EVAC_ABORTING)) {
+            for (uint32_t s = 0U; s < HELIX_EVAC_COPIER_STRIPES; s++) {
+                while (
+                    atomic_load_explicit(
+                        &helixHeap.evacCopierStripes[HELIX_EVAC_DOMAIN_YOUNG][s]
+                             .count,
+                        memory_order_seq_cst) != 0) {
+                    Helix_MicroYield();
+                }
+            }
+            // The cycle may have ended and reset the state meanwhile.
+            expected = HELIX_EVAC_ABORTING;
+            if (atomic_compare_exchange_strong(state, &expected,
+                                               HELIX_EVAC_QUIESCED)) {
+                atomic_fetch_add_explicit(&ctx->aborts, 1U,
+                                          memory_order_relaxed);
+            }
+        }
+        mutex_unlock(&helixHeap.evacAbortLock[HELIX_EVAC_DOMAIN_YOUNG]);
+        while (atomic_load_explicit(&helixHeap.youngGcActive,
+                                    memory_order_acquire) &&
+               !atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+            Helix_CpuPause();
+        }
+    }
+    return NULL;
+}
+
+static NOINLINE void edgeTestBuild(HelixAtomicRef_t *root, uint64_t idBase) {
+    ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, EDGE_TEST_ROOTS, sizeof(HelixRef_t));
+    helixStoreRef(root, arr);
+    for (uint32_t i = 0U; i < EDGE_TEST_ROOTS; i++) {
+        TestNode *n = allocNode(idBase + i);
+        if (i >= EDGE_TEST_SHARED) {
+            ArrayHeader *a = (ArrayHeader *)helixLoadRef(root);
+            HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(a + 1);
+            helixStoreRef(&n->aux, helixLoadRef(&slots[i % EDGE_TEST_SHARED]));
+            helixStoreRef(&n->next, helixLoadRef(&slots[i - 1U]));
+        }
+        ArrayHeader *a = (ArrayHeader *)helixLoadRef(root);
+        helixStoreRef(&((HelixAtomicRef_t *)(a + 1))[i], n);
+    }
+}
+
+static NOINLINE void edgeTestCheck(HelixAtomicRef_t *root, uint64_t idBase) {
+    ArrayHeader *arr = (ArrayHeader *)helixLoadRef(root);
+    HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(arr + 1);
+    for (uint32_t i = 0U; i < EDGE_TEST_ROOTS; i++) {
+        TestNode *n = (TestNode *)helixLoadRef(&slots[i]);
+        verifyNode(n, idBase + i);
+        if (i >= EDGE_TEST_SHARED) {
+            assert(helixLoadRef(&n->aux) ==
+                   helixLoadRef(&slots[i % EDGE_TEST_SHARED]));
+            assert(helixLoadRef(&n->next) == helixLoadRef(&slots[i - 1U]));
+        }
+    }
+}
+
+NOINLINE void test_young_edge_queue_abort_and_shared_targets(void) {
+    printf("Running test_young_edge_queue_abort_and_shared_targets...\n");
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    static HelixAtomicRef_t edgeRoots[4];
+    scalanative_GC_add_roots((void *)edgeRoots, (void *)(edgeRoots + 4));
+    EdgeAbortCtx ctx;
+    atomic_init(&ctx.stop, false);
+    atomic_init(&ctx.aborts, 0U);
+    pthread_t tid;
+    int rc = pthread_create(&tid, NULL, edgeAbortMain, &ctx);
+    assert(rc == 0);
+    (void)rc;
+    for (uint32_t round = 0U; round < 40U; round++) {
+        uint32_t r = round & 3U;
+        edgeTestBuild(&edgeRoots[r], 1220000000ULL + round * 100000ULL);
+        (void)HelixCollector_CollectYoung(&helixHeap, true);
+        for (uint32_t k = 0U; k < 4U && k <= round; k++) {
+            uint32_t built = round - k;
+            edgeTestCheck(&edgeRoots[built & 3U],
+                          1220000000ULL + built * 100000ULL);
+        }
+    }
+    atomic_store_explicit(&ctx.stop, true, memory_order_release);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    pthread_join(tid, NULL);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+    // Without an abort every survivor moves.
+    (void)HelixCollector_CollectYoung(&helixHeap, true);
+    edgeTestCheck(&edgeRoots[3], 1220000000ULL + 39ULL * 100000ULL);
+    for (uint32_t s = 0U; s < HELIX_EVAC_COPIER_STRIPES; s++) {
+        assert(
+            atomic_load(&helixHeap.evacCopierStripes[HELIX_EVAC_DOMAIN_YOUNG][s]
+                             .count) == 0);
+    }
+    for (uint32_t r = 0U; r < 4U; r++) {
+        helixStoreRef(&edgeRoots[r], NULL);
+    }
+    scalanative_GC_remove_roots((void *)edgeRoots, (void *)(edgeRoots + 4));
+    scrubStackFrame();
+    (void)HelixCollector_CollectOld(&helixHeap, true);
+    printf("  PASS (%u aborts)\n",
+           (unsigned)atomic_load_explicit(&ctx.aborts, memory_order_relaxed));
+#else
+    printf("  SKIPPED (no threads)\n");
+#endif
+}
