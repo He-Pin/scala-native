@@ -254,6 +254,72 @@ int main(void) {
         assert(bypassMode == bypassAuto);
     }
 
+    // 8. Continuous millicore CPU quota, overflow-free delta permille, and
+    //    cgroup / /proc/stat pure integer parsers.
+    uint32_t symQuotaMilli = nondet_uint32();
+    bool hasCpuQ = nondet_bool();
+    uint32_t resQuotaMilli = HelixMemoryControl_ComputeQuotaCpuMilli(
+        affProcs, symQuotaMilli, hasCpuQ);
+    assert(resQuotaMilli >= HELIX_CPU_MILLI_MIN &&
+           resQuotaMilli <= HELIX_CPU_MILLI_MAX);
+    int clampedAff = affProcs < 1 ? 1 : (affProcs > 64 ? 64 : affProcs);
+    uint32_t affMilli = (uint32_t)clampedAff * HELIX_CPU_MILLI_PER_CORE;
+    assert(resQuotaMilli <= affMilli);
+    if (!hasCpuQ) {
+        assert(resQuotaMilli == affMilli);
+    }
+
+    uint64_t dNum = nondet_uint64();
+    uint64_t dDen = nondet_uint64();
+    uint32_t capPm = nondet_uint32();
+#ifdef __CPROVER__
+    __CPROVER_assume(dDen == 0ULL || dDen == 1000ULL || dDen == 1000000ULL);
+    __CPROVER_assume(dNum <= 2000000ULL);
+    __CPROVER_assume(capPm <= 1000U);
+#else
+    capPm = 750U;
+#endif
+    uint32_t dPm = HelixMemoryControl_ComputeDeltaPermille(dNum, dDen, capPm);
+    assert(dPm <= capPm);
+    if (dDen == 0ULL || dNum == 0ULL) {
+        assert(dPm == 0U);
+    }
+    assert(HelixMemoryControl_ComputeDeltaPermille(UINT64_MAX, UINT64_MAX,
+                                                   capPm) <= capPm);
+
+    // Pure parser boundary proofs (0.25c cgroup v2/v1, cpu.stat v2/v1, steal).
+    uint64_t pQ = 0ULL, pP = 0ULL, pThr = 0ULL, pSteal = 0ULL, pTot = 0ULL;
+    uint32_t pMilli = 0U;
+    static const char v2Quarter[] = "25000 100000\n";
+    assert(HelixMemoryControl_ParseCgroupV2CpuMaxMilli(
+        v2Quarter, sizeof(v2Quarter) - 1U, &pQ, &pP, &pMilli));
+    assert(pQ == 25000ULL && pP == 100000ULL && pMilli == 250U);
+
+    static const char v2Max[] = "max 100000\n";
+    assert(!HelixMemoryControl_ParseCgroupV2CpuMaxMilli(
+        v2Max, sizeof(v2Max) - 1U, &pQ, &pP, &pMilli));
+
+    static const char v1Q[] = "25000\n";
+    static const char v1P[] = "100000\n";
+    assert(HelixMemoryControl_ParseCgroupV1CpuQuotaMilli(
+        v1Q, sizeof(v1Q) - 1U, v1P, sizeof(v1P) - 1U, &pQ, &pP, &pMilli));
+    assert(pMilli == 250U);
+
+    static const char statV2[] = "usage_usec 9000\nthrottled_usec 4200\n";
+    assert(HelixMemoryControl_ParseCgroupCpuStatThrottledNs(
+        statV2, sizeof(statV2) - 1U, true, &pThr));
+    assert(pThr == 4200000ULL);
+
+    static const char statV1[] = "nr_periods 10\nthrottled_time 7500000\n";
+    assert(HelixMemoryControl_ParseCgroupCpuStatThrottledNs(
+        statV1, sizeof(statV1) - 1U, false, &pThr));
+    assert(pThr == 7500000ULL);
+
+    static const char procCloud[] = "cpu  100 0 50 600 0 0 0 250 0 0\n";
+    assert(HelixMemoryControl_ParseLinuxProcStatSteal(
+        procCloud, sizeof(procCloud) - 1U, &pSteal, &pTot));
+    assert(pSteal == 250ULL && pTot == 1000ULL);
+
 #ifdef HELIX_CBMC_BROKEN_MODEL
     // Negative self-test specifically targeting Good-Neighbor backoff
     // (excluding idle decay): falsely assert Good-Neighbor never reduces

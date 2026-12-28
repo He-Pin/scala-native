@@ -146,9 +146,40 @@ bool HelixMemoryControl_ParseCgroupV2InactiveFile(const char *buf, size_t len,
     return false;
 }
 
-bool HelixMemoryControl_ParseCgroupV2CpuMax(const char *buf, size_t len,
-                                            double *outCores) {
-    if (buf == NULL || len == 0U || outCores == NULL) {
+static uint32_t mcQuotaPeriodToMilli(uint64_t quota, uint64_t period) {
+    if (quota == 0ULL || period == 0ULL) {
+        return HELIX_CPU_MILLI_MIN;
+    }
+    uint64_t whole = quota / period;
+    if (whole >= (uint64_t)HELIX_MAX_GC_THREADS) {
+        return HELIX_CPU_MILLI_MAX;
+    }
+    uint64_t rem = quota % period;
+    uint64_t fracMilli;
+    if (rem <= (UINT64_MAX / (uint64_t)HELIX_CPU_MILLI_PER_CORE)) {
+        fracMilli = (rem * (uint64_t)HELIX_CPU_MILLI_PER_CORE) / period;
+    } else {
+        uint64_t den = period / (uint64_t)HELIX_CPU_MILLI_PER_CORE;
+        fracMilli = den > 0ULL ? (rem / den) : 0ULL;
+        if (fracMilli >= (uint64_t)HELIX_CPU_MILLI_PER_CORE) {
+            fracMilli = (uint64_t)HELIX_CPU_MILLI_PER_CORE - 1ULL;
+        }
+    }
+    uint64_t milli = whole * (uint64_t)HELIX_CPU_MILLI_PER_CORE + fracMilli;
+    if (milli < (uint64_t)HELIX_CPU_MILLI_MIN) {
+        return HELIX_CPU_MILLI_MIN;
+    }
+    if (milli > (uint64_t)HELIX_CPU_MILLI_MAX) {
+        return HELIX_CPU_MILLI_MAX;
+    }
+    return (uint32_t)milli;
+}
+
+bool HelixMemoryControl_ParseCgroupV2CpuMaxMilli(const char *buf, size_t len,
+                                                 uint64_t *outQuotaUs,
+                                                 uint64_t *outPeriodUs,
+                                                 uint32_t *outCpuMilli) {
+    if (buf == NULL || len == 0U || outCpuMilli == NULL) {
         return false;
     }
     size_t pos = 0U;
@@ -171,17 +202,38 @@ bool HelixMemoryControl_ParseCgroupV2CpuMax(const char *buf, size_t len,
     if (pos != len || quota == 0ULL || period == 0ULL) {
         return false;
     }
+    if (outQuotaUs != NULL) {
+        *outQuotaUs = quota;
+    }
+    if (outPeriodUs != NULL) {
+        *outPeriodUs = period;
+    }
+    *outCpuMilli = mcQuotaPeriodToMilli(quota, period);
+    return true;
+}
+
+bool HelixMemoryControl_ParseCgroupV2CpuMax(const char *buf, size_t len,
+                                            double *outCores) {
+    if (outCores == NULL) {
+        return false;
+    }
+    uint64_t quota = 0ULL;
+    uint64_t period = 0ULL;
+    uint32_t milli = 0U;
+    if (!HelixMemoryControl_ParseCgroupV2CpuMaxMilli(buf, len, &quota, &period,
+                                                     &milli)) {
+        return false;
+    }
     *outCores = (double)quota / (double)period;
     return true;
 }
 
-bool HelixMemoryControl_ParseCgroupV1CpuQuota(const char *quotaBuf,
-                                              size_t quotaLen,
-                                              const char *periodBuf,
-                                              size_t periodLen,
-                                              double *outCores) {
+bool HelixMemoryControl_ParseCgroupV1CpuQuotaMilli(
+    const char *quotaBuf, size_t quotaLen, const char *periodBuf,
+    size_t periodLen, uint64_t *outQuotaUs, uint64_t *outPeriodUs,
+    uint32_t *outCpuMilli) {
     if (quotaBuf == NULL || quotaLen == 0U || periodBuf == NULL ||
-        periodLen == 0U || outCores == NULL) {
+        periodLen == 0U || outCpuMilli == NULL) {
         return false;
     }
     size_t qPos = 0U;
@@ -206,8 +258,172 @@ bool HelixMemoryControl_ParseCgroupV1CpuQuota(const char *quotaBuf,
     if (pPos != periodLen || period == 0ULL) {
         return false;
     }
+    if (outQuotaUs != NULL) {
+        *outQuotaUs = (uint64_t)quota;
+    }
+    if (outPeriodUs != NULL) {
+        *outPeriodUs = period;
+    }
+    *outCpuMilli = mcQuotaPeriodToMilli((uint64_t)quota, period);
+    return true;
+}
+
+bool HelixMemoryControl_ParseCgroupV1CpuQuota(const char *quotaBuf,
+                                              size_t quotaLen,
+                                              const char *periodBuf,
+                                              size_t periodLen,
+                                              double *outCores) {
+    if (outCores == NULL) {
+        return false;
+    }
+    uint64_t quota = 0ULL;
+    uint64_t period = 0ULL;
+    uint32_t milli = 0U;
+    if (!HelixMemoryControl_ParseCgroupV1CpuQuotaMilli(
+            quotaBuf, quotaLen, periodBuf, periodLen, &quota, &period,
+            &milli)) {
+        return false;
+    }
     *outCores = (double)quota / (double)period;
     return true;
+}
+
+static inline const char *mcFindNewline(const char *p, const char *end) {
+    while (p < end) {
+        if (*p == '\n') {
+            return p;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+static inline bool mcBytesEq(const char *a, const char *b, size_t n) {
+    for (size_t i = 0U; i < n; i++) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool HelixMemoryControl_ParseCgroupCpuStatThrottledNs(
+    const char *buf, size_t len, bool isV2, uint64_t *outThrottledNs) {
+    if (buf == NULL || len == 0U || outThrottledNs == NULL) {
+        return false;
+    }
+    const char *key = isV2 ? "throttled_usec " : "throttled_time ";
+    const size_t keyLen = 15U; // both literals are 15 chars
+    const char *p = buf;
+    const char *end = buf + len;
+    while (p < end) {
+        const char *nl = mcFindNewline(p, end);
+        size_t lLen = (nl != NULL) ? (size_t)(nl - p) : (size_t)(end - p);
+        if (lLen > keyLen && mcBytesEq(p, key, keyLen)) {
+            size_t pos = keyLen;
+            uint64_t val = 0ULL;
+            if (mcParseU64Span(p, lLen, &pos, &val)) {
+                while (pos < lLen && mcIsSpace(p[pos])) {
+                    pos++;
+                }
+                if (pos == lLen) {
+                    if (isV2) {
+                        *outThrottledNs = (val > (UINT64_MAX / 1000ULL))
+                                              ? UINT64_MAX
+                                              : (val * 1000ULL);
+                    } else {
+                        *outThrottledNs = val;
+                    }
+                    return true;
+                }
+            }
+        }
+        if (nl == NULL) {
+            break;
+        }
+        p = nl + 1;
+    }
+    return false;
+}
+
+bool HelixMemoryControl_ParseLinuxProcStatSteal(const char *buf, size_t len,
+                                                uint64_t *outStealTicks,
+                                                uint64_t *outTotalTicks) {
+    // Parse `/proc/stat` aggregate first line:
+    //   cpu  user nice system idle iowait irq softirq steal [guest guest_nice]
+    // Field index 7 is hypervisor CPU steal time in USER_HZ ticks.
+    if (buf == NULL || len < 5U || outStealTicks == NULL ||
+        outTotalTicks == NULL) {
+        return false;
+    }
+    const char *nl = mcFindNewline(buf, buf + len);
+    size_t lineLen = (nl != NULL) ? (size_t)(nl - buf) : len;
+    if (lineLen < 5U || !mcBytesEq(buf, "cpu ", 4U)) {
+        return false;
+    }
+    size_t pos = 4U;
+    uint64_t total = 0ULL;
+    uint64_t steal = 0ULL;
+    for (int col = 0; col < 8; col++) {
+        uint64_t v = 0ULL;
+        if (!mcParseU64Span(buf, lineLen, &pos, &v)) {
+            return false;
+        }
+        if (total > UINT64_MAX - v) {
+            total = UINT64_MAX;
+        } else {
+            total += v;
+        }
+        if (col == 7) {
+            steal = v;
+        }
+    }
+    *outStealTicks = steal;
+    *outTotalTicks = total;
+    return true;
+}
+
+uint32_t HelixMemoryControl_ComputeQuotaCpuMilli(int affinityProcs,
+                                                 uint32_t quotaCpuMilli,
+                                                 bool hasQuota) {
+    int n = affinityProcs;
+    if (n < 1) {
+        n = 1;
+    }
+    if (n > HELIX_MAX_GC_THREADS) {
+        n = HELIX_MAX_GC_THREADS;
+    }
+    uint32_t affMilli = (uint32_t)n * HELIX_CPU_MILLI_PER_CORE;
+    if (!hasQuota || quotaCpuMilli == 0U) {
+        return affMilli;
+    }
+    uint32_t q = quotaCpuMilli;
+    if (q < HELIX_CPU_MILLI_MIN) {
+        q = HELIX_CPU_MILLI_MIN;
+    } else if (q > HELIX_CPU_MILLI_MAX) {
+        q = HELIX_CPU_MILLI_MAX;
+    }
+    return q < affMilli ? q : affMilli;
+}
+
+uint32_t HelixMemoryControl_ComputeDeltaPermille(uint64_t deltaNum,
+                                                 uint64_t deltaDen,
+                                                 uint32_t capPermille) {
+    if (deltaNum == 0ULL || deltaDen == 0ULL || capPermille == 0U) {
+        return 0U;
+    }
+    uint32_t cap = capPermille > 1000U ? 1000U : capPermille;
+    if (deltaNum >= deltaDen) {
+        return cap;
+    }
+    uint64_t pm;
+    if (deltaNum <= (UINT64_MAX / 1000ULL)) {
+        pm = (deltaNum * 1000ULL) / deltaDen;
+    } else {
+        uint64_t dDiv = deltaDen / 1000ULL;
+        pm = dDiv > 0ULL ? (deltaNum / dDiv) : 1000ULL;
+    }
+    return pm > (uint64_t)cap ? cap : (uint32_t)pm;
 }
 
 size_t HelixMemoryControl_ComputeContainerHeapLimit(
@@ -1033,6 +1249,7 @@ static bool mcEnsureCgroupMemCurrentReady(HelixMemoryController *mc) {
     return true;
 }
 
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
 static void mcOpenCgroupCpuOnceLocked(HelixMemoryController *mc) {
     if (mc->cgroupCpuProbed) {
         return;
@@ -1040,10 +1257,13 @@ static void mcOpenCgroupCpuOnceLocked(HelixMemoryController *mc) {
     mc->cgroupCpuProbed = true;
     char rel[512];
     char path[768];
+    char bestDir[640];
     char buf[128];
+    bestDir[0] = '\0';
 
     // 1. Cgroup v2: find the tightest non-"max" `cpu.max` along the hierarchy
-    //    and keep its read-only fd open for zero-allocation `pread`.
+    //    and keep its read-only fd (plus sibling `cpu.stat` fd) open for
+    //    zero-allocation `pread`.
     if (mcFindProcCgroupPath(NULL, rel, sizeof(rel))) {
         int bestFd = -1;
         double bestCores = 0.0;
@@ -1062,6 +1282,12 @@ static void mcOpenCgroupCpuOnceLocked(HelixMemoryController *mc) {
                             }
                             bestFd = fd;
                             bestCores = c;
+                            size_t dLen =
+                                strlen(path) - (sizeof("/cpu.max") - 1U);
+                            if (dLen < sizeof(bestDir)) {
+                                memcpy(bestDir, path, dLen);
+                                bestDir[dLen] = '\0';
+                            }
                             fd = -1;
                         }
                     }
@@ -1089,6 +1315,10 @@ static void mcOpenCgroupCpuOnceLocked(HelixMemoryController *mc) {
             mc->cgroupCpuIsV2 = true;
             mc->cachedCpuQuotaCores = bestCores;
             mc->hasCachedCpuQuota = true;
+            if (bestDir[0] != '\0' &&
+                mcJoinPath(path, sizeof(path), bestDir, NULL, "cpu.stat")) {
+                mc->cgroupCpuStatFd = mcOpenReadOnly(path);
+            }
             return;
         }
     }
@@ -1105,17 +1335,21 @@ static void mcOpenCgroupCpuOnceLocked(HelixMemoryController *mc) {
                 mc->cgroupCpuIsV2 = true;
                 mc->cachedCpuQuotaCores = c;
                 mc->hasCachedCpuQuota = true;
+                mc->cgroupCpuStatFd = mcOpenReadOnly("/sys/fs/cgroup/cpu.stat");
                 return;
             }
             close(fd);
         }
     }
 
-    // 2. Cgroup v1 fallback (`cpu.cfs_quota_us` + `cpu.cfs_period_us`).
+    // 2. Cgroup v1 fallback (`cpu.cfs_quota_us` + `cpu.cfs_period_us` +
+    //    sibling `cpu.stat`).
     const char *qPaths[2] = {NULL, "/sys/fs/cgroup/cpu/cpu.cfs_quota_us"};
     const char *pPaths[2] = {NULL, "/sys/fs/cgroup/cpu/cpu.cfs_period_us"};
+    const char *sPaths[2] = {NULL, "/sys/fs/cgroup/cpu/cpu.stat"};
     char qBufPath[768];
     char pBufPath[768];
+    char sBufPath[768];
     if (mcFindProcCgroupPath("cpu", rel, sizeof(rel))) {
         if (mcJoinPath(qBufPath, sizeof(qBufPath), "/sys/fs/cgroup/cpu", rel,
                        "cpu.cfs_quota_us") &&
@@ -1123,6 +1357,10 @@ static void mcOpenCgroupCpuOnceLocked(HelixMemoryController *mc) {
                        "cpu.cfs_period_us")) {
             qPaths[0] = qBufPath;
             pPaths[0] = pBufPath;
+            if (mcJoinPath(sBufPath, sizeof(sBufPath), "/sys/fs/cgroup/cpu",
+                           rel, "cpu.stat")) {
+                sPaths[0] = sBufPath;
+            }
         }
     }
     for (int i = 0; i < 2; i++) {
@@ -1145,6 +1383,9 @@ static void mcOpenCgroupCpuOnceLocked(HelixMemoryController *mc) {
                 mc->cgroupCpuIsV2 = false;
                 mc->cachedCpuQuotaCores = c;
                 mc->hasCachedCpuQuota = true;
+                if (sPaths[i] != NULL) {
+                    mc->cgroupCpuStatFd = mcOpenReadOnly(sPaths[i]);
+                }
                 return;
             }
         }
@@ -1156,7 +1397,113 @@ static void mcOpenCgroupCpuOnceLocked(HelixMemoryController *mc) {
         }
     }
 }
+#endif // !SCALANATIVE_GC_HELIX_NO_MMU
 #endif // __linux__
+
+static void mcPublishCpuCapacity(HelixMemoryController *mc,
+                                 uint32_t quotaMilli) {
+    uint32_t pen = HelixPolicy_ComputeOversubPenaltyPermille(
+        atomic_load_explicit(&mc->cfsThrottlePermille, memory_order_relaxed),
+        atomic_load_explicit(&mc->stealPermille, memory_order_relaxed),
+        atomic_load_explicit(&mc->starveEwmaPermille, memory_order_relaxed));
+    uint32_t eff = HelixPolicy_ComputeEffectiveCpuMilli(quotaMilli, pen);
+    atomic_store_explicit(&mc->quotaCpuMilli, quotaMilli, memory_order_relaxed);
+    atomic_store_explicit(&mc->oversubPenaltyPermille, pen,
+                          memory_order_relaxed);
+    atomic_store_explicit(&mc->effectiveCpuMilli, eff, memory_order_release);
+}
+
+static uint32_t mcProbeQuotaCpuMilliLocked(HelixMemoryController *mc,
+                                           int affinityProcs,
+                                           bool *outHasBandwidthCap) {
+    if (outHasBandwidthCap != NULL) {
+        *outHasBandwidthCap = false;
+    }
+#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    mcOpenCgroupCpuOnceLocked(mc);
+    if (mc->cgroupCpuMaxFd >= 0) {
+        char buf[128];
+        ssize_t n = mcPreadSmall(mc->cgroupCpuMaxFd, buf, sizeof(buf));
+        uint64_t qUs = 0ULL;
+        uint64_t pUs = 0ULL;
+        uint32_t qMilli = 0U;
+        if (n > 0 && HelixMemoryControl_ParseCgroupV2CpuMaxMilli(
+                         buf, (size_t)n, &qUs, &pUs, &qMilli)) {
+            mc->cachedCpuQuotaCores = (double)qUs / (double)pUs;
+            mc->hasCachedCpuQuota = true;
+            if (outHasBandwidthCap != NULL) {
+                *outHasBandwidthCap = true;
+            }
+            return HelixMemoryControl_ComputeQuotaCpuMilli(affinityProcs,
+                                                           qMilli, true);
+        }
+        mc->hasCachedCpuQuota = false;
+    } else if (mc->cgroupCpuQuotaFd >= 0 && mc->cgroupCpuPeriodFd >= 0) {
+        char qBuf[64];
+        char pBuf[64];
+        ssize_t qn = mcPreadSmall(mc->cgroupCpuQuotaFd, qBuf, sizeof(qBuf));
+        ssize_t pn = mcPreadSmall(mc->cgroupCpuPeriodFd, pBuf, sizeof(pBuf));
+        uint64_t qUs = 0ULL;
+        uint64_t pUs = 0ULL;
+        uint32_t qMilli = 0U;
+        if (qn > 0 && pn > 0 &&
+            HelixMemoryControl_ParseCgroupV1CpuQuotaMilli(
+                qBuf, (size_t)qn, pBuf, (size_t)pn, &qUs, &pUs, &qMilli)) {
+            mc->cachedCpuQuotaCores = (double)qUs / (double)pUs;
+            mc->hasCachedCpuQuota = true;
+            if (outHasBandwidthCap != NULL) {
+                *outHasBandwidthCap = true;
+            }
+            return HelixMemoryControl_ComputeQuotaCpuMilli(affinityProcs,
+                                                           qMilli, true);
+        }
+        mc->hasCachedCpuQuota = false;
+    }
+#elif defined(_WIN32) && defined(JOB_OBJECT_CPU_RATE_CONTROL_ENABLE)
+    // Query Windows container / Job Object CPU rate caps (e.g. Windows Server
+    // & AKS pods) without requiring elevated privileges.
+    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION rateInfo;
+    memset(&rateInfo, 0, sizeof(rateInfo));
+    if (QueryInformationJobObject(NULL, JobObjectCpuRateControlInformation,
+                                  &rateInfo, (DWORD)sizeof(rateInfo), NULL) &&
+        (rateInfo.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_ENABLE) != 0U) {
+        DWORD rate = 0U;
+        if ((rateInfo.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP) !=
+            0U) {
+            rate = rateInfo.CpuRate;
+        }
+#ifdef JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE
+        else if ((rateInfo.ControlFlags &
+                  JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE) != 0U) {
+            rate = rateInfo.MaxRate;
+        }
+#endif
+        if (rate > 0U && rate <= 10000U) {
+            SYSTEM_INFO si;
+            GetSystemInfo(&si);
+            uint64_t sysProcs = si.dwNumberOfProcessors > 0
+                                    ? (uint64_t)si.dwNumberOfProcessors
+                                    : 1ULL;
+            uint64_t qMilli64 = ((uint64_t)rate * sysProcs) / 10ULL;
+            if (qMilli64 < (uint64_t)HELIX_CPU_MILLI_MIN) {
+                qMilli64 = HELIX_CPU_MILLI_MIN;
+            } else if (qMilli64 > (uint64_t)HELIX_CPU_MILLI_MAX) {
+                qMilli64 = HELIX_CPU_MILLI_MAX;
+            }
+            mc->cachedCpuQuotaCores = (double)qMilli64 / 1000.0;
+            mc->hasCachedCpuQuota = true;
+            if (outHasBandwidthCap != NULL) {
+                *outHasBandwidthCap = true;
+            }
+            return HelixMemoryControl_ComputeQuotaCpuMilli(
+                affinityProcs, (uint32_t)qMilli64, true);
+        }
+    }
+#else
+    (void)mc;
+#endif
+    return HelixMemoryControl_ComputeQuotaCpuMilli(affinityProcs, 0U, false);
+}
 
 size_t HelixMemoryControl_ProbeContainerHeapLimit(size_t hostMemBytes) {
 #ifdef __linux__
@@ -1175,39 +1522,195 @@ int HelixMemoryControl_ResolveEffectiveProcsLocked(HelixHeap *heap,
         return HelixMemoryControl_ClampThreadsToCpuQuota(affinityProcs, 0.0,
                                                          false);
     }
-#ifdef __linux__
     HelixMemoryController *mc = &heap->memCtrl;
-    mcOpenCgroupCpuOnceLocked(mc);
-    if (mc->cgroupCpuMaxFd >= 0) {
-        char buf[128];
-        ssize_t n = mcPreadSmall(mc->cgroupCpuMaxFd, buf, sizeof(buf));
-        double c = 0.0;
-        if (n > 0 &&
-            HelixMemoryControl_ParseCgroupV2CpuMax(buf, (size_t)n, &c)) {
-            mc->cachedCpuQuotaCores = c;
-            mc->hasCachedCpuQuota = true;
-            return HelixMemoryControl_ClampThreadsToCpuQuota(affinityProcs, c,
-                                                             true);
+    int clampedAff = affinityProcs < 1 ? 1
+                                       : (affinityProcs > HELIX_MAX_GC_THREADS
+                                              ? HELIX_MAX_GC_THREADS
+                                              : affinityProcs);
+    mc->rawAffinityProcs = clampedAff;
+    bool hasBwCap = false;
+    uint32_t quotaMilli = mcProbeQuotaCpuMilliLocked(mc, clampedAff, &hasBwCap);
+    atomic_store_explicit(&mc->hasCfsBandwidthQuota, hasBwCap,
+                          memory_order_relaxed);
+    atomic_store_explicit(&mc->lastCpuQuotaProbeNs, Time_current_nanos(),
+                          memory_order_relaxed);
+    mcPublishCpuCapacity(mc, quotaMilli);
+    if (mc->hasCachedCpuQuota && mc->cachedCpuQuotaCores > 0.0) {
+        return HelixMemoryControl_ClampThreadsToCpuQuota(
+            clampedAff, mc->cachedCpuQuotaCores, true);
+    }
+    return HelixMemoryControl_ClampThreadsToCpuQuota(clampedAff, 0.0, false);
+}
+
+void HelixMemoryControl_ApplyNprocsCapLocked(HelixHeap *heap, int nprocsCap) {
+    if (heap == NULL || nprocsCap <= 0) {
+        return;
+    }
+    HelixMemoryController *mc = &heap->memCtrl;
+    if (nprocsCap < mc->rawAffinityProcs || mc->rawAffinityProcs <= 0) {
+        mc->rawAffinityProcs =
+            nprocsCap > HELIX_MAX_GC_THREADS ? HELIX_MAX_GC_THREADS : nprocsCap;
+    }
+    uint32_t capMilli =
+        (uint32_t)(nprocsCap > HELIX_MAX_GC_THREADS ? HELIX_MAX_GC_THREADS
+                                                    : nprocsCap) *
+        HELIX_CPU_MILLI_PER_CORE;
+    uint32_t curQuota = HelixMemoryControl_QuotaCpuMilli(mc);
+    if (capMilli < curQuota) {
+        mcPublishCpuCapacity(mc, capMilli);
+    }
+}
+
+void HelixMemoryControl_RefreshCpuCapacity(HelixHeap *heap, bool isIdleTick) {
+    if (heap == NULL || !atomic_load_explicit(&heap->threadCountsResolved,
+                                              memory_order_acquire)) {
+        return;
+    }
+    HelixMemoryController *mc = &heap->memCtrl;
+    uint64_t nowNs = Time_current_nanos();
+    uint64_t lastProbe =
+        atomic_load_explicit(&mc->lastOversubProbeNs, memory_order_acquire);
+    if (!isIdleTick && lastProbe != 0ULL && nowNs >= lastProbe &&
+        (nowNs - lastProbe) < HELIX_OVERSUB_PROBE_INTERVAL_NS) {
+        return;
+    }
+    if (atomic_exchange_explicit(&mc->cpuOversubBusy, true,
+                                 memory_order_acq_rel)) {
+        return;
+    }
+    atomic_store_explicit(&mc->lastOversubProbeNs, nowNs, memory_order_relaxed);
+
+    uint32_t quotaMilli = HelixMemoryControl_QuotaCpuMilli(mc);
+
+    // 1. Live container CPU quota re-probe every >= 2s (supports Kubernetes
+    //    in-place pod vertical scaling without process restarts).
+    uint64_t lastQuotaNs =
+        atomic_load_explicit(&mc->lastCpuQuotaProbeNs, memory_order_relaxed);
+    if (lastQuotaNs == 0ULL || nowNs < lastQuotaNs ||
+        (nowNs - lastQuotaNs) >= HELIX_CPU_QUOTA_REPROBE_INTERVAL_NS) {
+        bool hasBwCap = false;
+        int aff = mc->rawAffinityProcs > 0 ? mc->rawAffinityProcs : 1;
+        quotaMilli = mcProbeQuotaCpuMilliLocked(mc, aff, &hasBwCap);
+        atomic_store_explicit(&mc->hasCfsBandwidthQuota, hasBwCap,
+                              memory_order_relaxed);
+        atomic_store_explicit(&mc->lastCpuQuotaProbeNs, nowNs,
+                              memory_order_relaxed);
+    }
+
+#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    // 2. Linux cgroup CFS bandwidth throttling (`cpu.stat` `throttled_usec` /
+    //    `throttled_time`) -> zero-alloc `pread` delta over elapsed wall time.
+    if (mc->cgroupCpuStatFd >= 0) {
+        char sBuf[1024];
+        ssize_t sn = mcPreadSmall(mc->cgroupCpuStatFd, sBuf, sizeof(sBuf));
+        uint64_t thrNs = 0ULL;
+        if (sn > 0 && HelixMemoryControl_ParseCgroupCpuStatThrottledNs(
+                          sBuf, (size_t)sn, mc->cgroupCpuIsV2, &thrNs)) {
+            if (mc->hasPrevCfsSample && nowNs > mc->prevCfsWallNs) {
+                uint64_t dWall = nowNs - mc->prevCfsWallNs;
+                uint64_t dThr = thrNs >= mc->prevCfsThrottledNs
+                                    ? (thrNs - mc->prevCfsThrottledNs)
+                                    : 0ULL;
+                uint32_t instCfsPm = HelixMemoryControl_ComputeDeltaPermille(
+                    dThr, dWall, HELIX_OVERSUB_MAX_PENALTY_PERMILLE);
+                uint32_t prevCfsPm = atomic_load_explicit(
+                    &mc->cfsThrottlePermille, memory_order_relaxed);
+                uint32_t nextCfsPm = instCfsPm > prevCfsPm
+                                         ? ((prevCfsPm + instCfsPm + 1U) >> 1)
+                                         : ((prevCfsPm * 3U + instCfsPm) >> 2);
+                atomic_store_explicit(&mc->cfsThrottlePermille, nextCfsPm,
+                                      memory_order_relaxed);
+            }
+            mc->prevCfsThrottledNs = thrNs;
+            mc->prevCfsWallNs = nowNs;
+            mc->hasPrevCfsSample = true;
         }
-        mc->hasCachedCpuQuota = false;
-    } else if (mc->cgroupCpuQuotaFd >= 0 && mc->cgroupCpuPeriodFd >= 0) {
-        char qBuf[64];
-        char pBuf[64];
-        ssize_t qn = mcPreadSmall(mc->cgroupCpuQuotaFd, qBuf, sizeof(qBuf));
-        ssize_t pn = mcPreadSmall(mc->cgroupCpuPeriodFd, pBuf, sizeof(pBuf));
-        double c = 0.0;
-        if (qn > 0 && pn > 0 &&
-            HelixMemoryControl_ParseCgroupV1CpuQuota(qBuf, (size_t)qn, pBuf,
-                                                     (size_t)pn, &c)) {
-            mc->cachedCpuQuotaCores = c;
-            mc->hasCachedCpuQuota = true;
-            return HelixMemoryControl_ClampThreadsToCpuQuota(affinityProcs, c,
-                                                             true);
+    }
+
+    // 3. Linux hypervisor CPU steal time (`/proc/stat` field 8) sampled every
+    //    >= 500 ms. Quiet bare-metal / personal Linux hosts report 0 steal.
+    uint64_t lastStatNs =
+        atomic_load_explicit(&mc->lastProcStatProbeNs, memory_order_relaxed);
+    if (lastStatNs == 0ULL || nowNs < lastStatNs ||
+        (nowNs - lastStatNs) >= HELIX_PROC_STAT_PROBE_INTERVAL_NS) {
+        atomic_store_explicit(&mc->lastProcStatProbeNs, nowNs,
+                              memory_order_relaxed);
+        if (!mc->procStatProbed) {
+            mc->procStatProbed = true;
+            mc->procStatFd = mcOpenReadOnly("/proc/stat");
         }
-        mc->hasCachedCpuQuota = false;
+        if (mc->procStatFd >= 0) {
+            char pBuf[256];
+            ssize_t pn = mcPreadSmall(mc->procStatFd, pBuf, sizeof(pBuf));
+            uint64_t stealT = 0ULL;
+            uint64_t totalT = 0ULL;
+            if (pn > 0 && HelixMemoryControl_ParseLinuxProcStatSteal(
+                              pBuf, (size_t)pn, &stealT, &totalT)) {
+                if (mc->hasPrevProcStatSample &&
+                    totalT > mc->prevProcTotalTicks) {
+                    uint64_t dTotal = totalT - mc->prevProcTotalTicks;
+                    uint64_t dSteal = stealT >= mc->prevProcStealTicks
+                                          ? (stealT - mc->prevProcStealTicks)
+                                          : 0ULL;
+                    uint32_t instStealPm =
+                        HelixMemoryControl_ComputeDeltaPermille(
+                            dSteal, dTotal, HELIX_OVERSUB_MAX_PENALTY_PERMILLE);
+                    uint32_t prevStealPm = atomic_load_explicit(
+                        &mc->stealPermille, memory_order_relaxed);
+                    uint32_t nextStealPm =
+                        instStealPm > prevStealPm
+                            ? ((prevStealPm + instStealPm + 1U) >> 1)
+                            : ((prevStealPm * 3U + instStealPm) >> 2);
+                    atomic_store_explicit(&mc->stealPermille, nextStealPm,
+                                          memory_order_relaxed);
+                }
+                mc->prevProcStealTicks = stealT;
+                mc->prevProcTotalTicks = totalT;
+                mc->hasPrevProcStatSample = true;
+            }
+        }
     }
 #endif
-    return HelixMemoryControl_ClampThreadsToCpuQuota(affinityProcs, 0.0, false);
+
+    // 4. Decay transient execution-starvation EWMA smoothly back to 0 during
+    //    quiet idle ticks so temporary spikes on personal devices never stick.
+    if (isIdleTick) {
+        uint32_t curStarve =
+            atomic_load_explicit(&mc->starveEwmaPermille, memory_order_relaxed);
+        if (curStarve > 0U) {
+            atomic_store_explicit(&mc->starveEwmaPermille, curStarve >> 1,
+                                  memory_order_relaxed);
+        }
+    }
+
+    mcPublishCpuCapacity(mc, quotaMilli);
+    atomic_store_explicit(&mc->cpuOversubBusy, false, memory_order_release);
+}
+
+void HelixMemoryControl_ObservePhaseEfficiency(HelixHeap *heap, uint64_t wallNs,
+                                               uint64_t cpuNs,
+                                               int workerCount) {
+    // Only sample single-thread non-blocking coordinator compute phases so
+    // `cond_wait` synchronization stalls never masquerade as CPU starvation.
+    if (heap == NULL || workerCount != 1 || wallNs < 500000ULL ||
+        cpuNs == 0ULL) {
+        return;
+    }
+    HelixMemoryController *mc = &heap->memCtrl;
+    uint32_t instPm = HelixPolicy_ComputeExecutionStarvePermille(wallNs, cpuNs);
+    uint32_t prev =
+        atomic_load_explicit(&mc->starveEwmaPermille, memory_order_relaxed);
+    uint32_t next;
+    if (instPm > prev) {
+        next = (prev + instPm + 1U) >> 1; // fast attack
+    } else {
+        next = (prev * 3U + instPm) >> 2; // smooth decay
+    }
+    if (next != prev) {
+        atomic_store_explicit(&mc->starveEwmaPermille, next,
+                              memory_order_relaxed);
+        mcPublishCpuCapacity(mc, HelixMemoryControl_QuotaCpuMilli(mc));
+    }
 }
 
 // =============================================================================
@@ -1257,8 +1760,11 @@ void HelixMemoryControl_InitFromEnv(HelixHeap *heap) {
     mc->cgroupCpuMaxFd = -1;
     mc->cgroupCpuQuotaFd = -1;
     mc->cgroupCpuPeriodFd = -1;
+    mc->cgroupCpuStatFd = -1;
+    mc->procStatFd = -1;
     mc->cgroupMemCurFd = -1;
     mc->cgroupMemStatFd = -1;
+    mc->rawAffinityProcs = 1;
 
     bool epsMode = mcParseModeNoneEnv();
     atomic_init(&mc->epsilonMode, epsMode);
@@ -1334,6 +1840,17 @@ void HelixMemoryControl_InitFromEnv(HelixHeap *heap) {
     atomic_init(&mc->goodNeighborBackoffs, 0ULL);
     atomic_init(&mc->pretouchPendingRange,
                 HelixMemoryControl_PackPretouchRange(initRegions, initRegions));
+    atomic_init(&mc->quotaCpuMilli, HELIX_CPU_MILLI_PER_CORE);
+    atomic_init(&mc->oversubPenaltyPermille, 0U);
+    atomic_init(&mc->effectiveCpuMilli, HELIX_CPU_MILLI_PER_CORE);
+    atomic_init(&mc->cfsThrottlePermille, 0U);
+    atomic_init(&mc->stealPermille, 0U);
+    atomic_init(&mc->starveEwmaPermille, 0U);
+    atomic_init(&mc->hasCfsBandwidthQuota, false);
+    atomic_init(&mc->cpuOversubBusy, false);
+    atomic_init(&mc->lastCpuQuotaProbeNs, 0ULL);
+    atomic_init(&mc->lastOversubProbeNs, 0ULL);
+    atomic_init(&mc->lastProcStatProbeNs, 0ULL);
     atomic_init(&mc->cgroupMemInitState, 0);
 }
 
@@ -1351,6 +1868,14 @@ static void mcCloseCachedFds(HelixMemoryController *mc, int finalMemState) {
         close(mc->cgroupCpuPeriodFd);
         mc->cgroupCpuPeriodFd = -1;
     }
+    if (mc->cgroupCpuStatFd >= 0) {
+        close(mc->cgroupCpuStatFd);
+        mc->cgroupCpuStatFd = -1;
+    }
+    if (mc->procStatFd >= 0) {
+        close(mc->procStatFd);
+        mc->procStatFd = -1;
+    }
     if (mc->cgroupMemCurFd >= 0) {
         close(mc->cgroupMemCurFd);
         mc->cgroupMemCurFd = -1;
@@ -1363,7 +1888,10 @@ static void mcCloseCachedFds(HelixMemoryController *mc, int finalMemState) {
     (void)mc;
 #endif
     mc->cgroupCpuProbed = false;
+    mc->procStatProbed = false;
     mc->hasCachedCpuQuota = false;
+    mc->hasPrevCfsSample = false;
+    mc->hasPrevProcStatSample = false;
     atomic_store_explicit(&mc->cgroupMemInitState, finalMemState,
                           memory_order_release);
 }
@@ -1388,6 +1916,18 @@ void HelixMemoryControl_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&mc->lastControlWallNs, nowNs, memory_order_relaxed);
     atomic_store_explicit(&mc->lastControlGcCpuNs, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&mc->controlMetricsBusy, false, memory_order_relaxed);
+    atomic_store_explicit(&mc->cpuOversubBusy, false, memory_order_relaxed);
+    atomic_store_explicit(&mc->oversubPenaltyPermille, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&mc->cfsThrottlePermille, 0U, memory_order_relaxed);
+    atomic_store_explicit(&mc->stealPermille, 0U, memory_order_relaxed);
+    atomic_store_explicit(&mc->starveEwmaPermille, 0U, memory_order_relaxed);
+    atomic_store_explicit(&mc->lastCpuQuotaProbeNs, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&mc->lastOversubProbeNs, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&mc->lastProcStatProbeNs, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&mc->effectiveCpuMilli,
+                          HelixMemoryControl_QuotaCpuMilli(mc),
+                          memory_order_relaxed);
     atomic_store_explicit(&mc->lastSoftMaxOldGcCount, UINT64_MAX,
                           memory_order_relaxed);
     atomic_store_explicit(&mc->softMaxOldRetryMinRegions, 0U,
@@ -1604,6 +2144,7 @@ void HelixMemoryControl_OnGcCycleEnd(HelixHeap *heap, bool isOldGc,
         return;
     }
     HelixMemoryController *mc = &heap->memCtrl;
+    HelixMemoryControl_RefreshCpuCapacity(heap, false);
     uint32_t nextEwma =
         atomic_load_explicit(&mc->gcCpuIntensityPermille, memory_order_acquire);
     if (!atomic_exchange_explicit(&mc->controlMetricsBusy, true,
@@ -1638,34 +2179,22 @@ void HelixMemoryControl_OnGcCycleEnd(HelixHeap *heap, bool isOldGc,
                     ? ((curCpuNs > prevCpuNs) ? (curCpuNs - prevCpuNs) : 0ULL)
                     : cycleWallNs;
 
-            // Scale wall-clock denominator by active mutator thread count
-            // (clamped to [1, chasingGcThreads]) so a 1-thread CLI sees its
-            // true GC wall fraction while an N-thread server sees its true
-            // fraction of process CPU time.
+            // Law 3 (Fractional-Core-Exact GC CPU Intensity):
+            // Measure GC CPU share against `min(activeMutators, m_eff / 1000)`
+            // so 0.25 vCPU containers and oversubscribed hosts see their true
+            // GC CPU fraction and auto-expand `softMaxRegions` within safe RAM.
             size_t mutCount = atomic_load_explicit(&heap->lastStwMutatorCount,
                                                    memory_order_relaxed);
-            uint64_t effMutators = mutCount > 0U ? (uint64_t)mutCount : 1ULL;
-            int maxProcs =
-                heap->chasingGcThreads > 0 ? heap->chasingGcThreads : 1;
-            if (effMutators > (uint64_t)maxProcs) {
-                effMutators = (uint64_t)maxProcs;
-            }
-            uint64_t denomNs = (deltaWallNs > (UINT64_MAX / effMutators))
-                                   ? UINT64_MAX
-                                   : (deltaWallNs * effMutators);
-            uint64_t instPm64 = (deltaCpuNs > (UINT64_MAX / 1000ULL))
-                                    ? 1000ULL
-                                    : ((deltaCpuNs * 1000ULL) /
-                                       (denomNs > 0ULL ? denomNs : 1ULL));
-            if (instPm64 > 1000ULL) {
-                instPm64 = 1000ULL;
-            }
+            uint32_t effCpuMilli = HelixMemoryControl_EffectiveCpuMilli(mc);
+            uint32_t instPm = HelixPolicy_ComputeGcIntensityPermille(
+                deltaCpuNs, deltaWallNs, mutCount, effCpuMilli);
             uint32_t prevEwma = atomic_load_explicit(
                 &mc->gcCpuIntensityPermille, memory_order_relaxed);
-            nextEwma =
-                (prevEwma == 0U)
-                    ? (uint32_t)instPm64
-                    : (uint32_t)(((uint64_t)prevEwma * 3ULL + instPm64) >> 2);
+            nextEwma = (prevEwma == 0U)
+                           ? instPm
+                           : (uint32_t)(((uint64_t)prevEwma * 3ULL +
+                                         (uint64_t)instPm) >>
+                                        2);
             atomic_store_explicit(&mc->gcCpuIntensityPermille, nextEwma,
                                   memory_order_release);
         }
@@ -1758,6 +2287,7 @@ void HelixMemoryControl_OnIdleTick(HelixHeap *heap) {
     if (heap == NULL || HelixMemoryControl_IsEpsilon(&heap->memCtrl)) {
         return;
     }
+    HelixMemoryControl_RefreshCpuCapacity(heap, true);
     HelixMemoryController *mc = &heap->memCtrl;
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     uint32_t minR = (uint32_t)(heap->minHeapSize >> heap->regionShift);
@@ -1932,8 +2462,17 @@ uint32_t HelixMemoryControl_PretouchStep(HelixHeap *heap,
     if (!HelixMemoryControl_HasPendingPretouch(&heap->memCtrl)) {
         return 0U;
     }
-    if (HelixMemoryControl_QueryFreeHostMemPermille(heap) <
-        HELIX_GOOD_NEIGHBOR_FREE_PERMILLE) {
+    uint32_t freeHostPm = HelixMemoryControl_QueryFreeHostMemPermille(heap);
+    if (freeHostPm < HELIX_GOOD_NEIGHBOR_FREE_PERMILLE) {
+        return 0U;
+    }
+    // Law 8: Never burn scarce CFS burst tokens or oversubscribed CPU cycles
+    // speculatively faulting zero pages while the container is actively
+    // throttled or severely oversubscribed.
+    if (HelixPolicy_ShouldDeferBackgroundOverhead(
+            HelixMemoryControl_CfsThrottlePermille(&heap->memCtrl),
+            HelixMemoryControl_OversubPenaltyPermille(&heap->memCtrl),
+            freeHostPm, HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE)) {
         return 0U;
     }
 
@@ -2273,6 +2812,45 @@ void HelixMemoryControl_SetMuzzyDecayMode(HelixHeap *heap, int mode) {
         (mode < 0) ? (int8_t)-1 : ((mode == 0) ? (int8_t)0 : (int8_t)1);
     atomic_store_explicit(&heap->memCtrl.muzzyDecayMode, norm,
                           memory_order_release);
+}
+
+void HelixMemoryControl_SetSyntheticCpuCapacity(HelixHeap *heap,
+                                                uint32_t quotaCpuMilli,
+                                                uint32_t oversubPenaltyPermille,
+                                                uint32_t cfsThrottlePermille) {
+    if (heap == NULL) {
+        return;
+    }
+    HelixMemoryController *mc = &heap->memCtrl;
+    uint32_t clampedQuota =
+        HelixPolicy_ComputeEffectiveCpuMilli(quotaCpuMilli, 0U);
+    uint32_t clampedCfs =
+        cfsThrottlePermille > HELIX_OVERSUB_MAX_PENALTY_PERMILLE
+            ? HELIX_OVERSUB_MAX_PENALTY_PERMILLE
+            : cfsThrottlePermille;
+    uint32_t clampedPen =
+        oversubPenaltyPermille > HELIX_OVERSUB_MAX_PENALTY_PERMILLE
+            ? HELIX_OVERSUB_MAX_PENALTY_PERMILLE
+            : oversubPenaltyPermille;
+    if (clampedCfs > clampedPen) {
+        clampedPen = clampedCfs;
+    }
+    uint32_t eff =
+        HelixPolicy_ComputeEffectiveCpuMilli(clampedQuota, clampedPen);
+    uint64_t nowNs = Time_current_nanos();
+    atomic_store_explicit(&mc->lastCpuQuotaProbeNs, nowNs,
+                          memory_order_relaxed);
+    atomic_store_explicit(&mc->lastOversubProbeNs, nowNs, memory_order_relaxed);
+    atomic_store_explicit(&mc->quotaCpuMilli, clampedQuota,
+                          memory_order_relaxed);
+    atomic_store_explicit(&mc->cfsThrottlePermille, clampedCfs,
+                          memory_order_relaxed);
+    atomic_store_explicit(&mc->stealPermille, 0U, memory_order_relaxed);
+    atomic_store_explicit(&mc->starveEwmaPermille, clampedPen,
+                          memory_order_relaxed);
+    atomic_store_explicit(&mc->oversubPenaltyPermille, clampedPen,
+                          memory_order_relaxed);
+    atomic_store_explicit(&mc->effectiveCpuMilli, eff, memory_order_release);
 }
 
 #endif // !HELIX_MEMORY_CONTROL_PURE_ONLY

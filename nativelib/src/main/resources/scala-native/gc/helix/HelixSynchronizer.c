@@ -1693,31 +1693,30 @@ void HelixSynchronizer_Init(void) {
 }
 
 // Bounded spin counts & microsecond backoff before OS sleep:
-// - HELIX_STW_RESUME_SPIN_ITERS: mutator spin before registering as a
-//   futex/umtx/condvar waiter (~3-5 us on >2-core hosts; skipped completely
-//   while TTSP is still active and capped to 32 iters on <=2-vCPU hosts so
-//   early arrivals immediately yield vCPUs to straggler mutators).
-// - HELIX_STW_POLL_SPIN_*: coordinator TTSP spin before event wait (250 us on
-//   >2-core Darwin/condvar hosts to avoid XNU timer slop; 15 us / 30 us on
-//   >2-core futex/umtx hosts where targeted wake returns in microseconds
-//   without starving preempted mutators; 5 us / 15 us on <=2-vCPU containers).
-// - Event-wait safety-net timeout is computed via
-//   `HelixPolicy_ComputeTtspWaitTimeoutNs` (50-60 us base, backing off up to
-//   120-150 us).
-#define HELIX_STW_RESUME_SPIN_ITERS 512U
-#define HELIX_STW_RESUME_SPIN_LOW_CORE_ITERS 32U
-#define HELIX_STW_POLL_SPIN_SMALL_NS 5000ULL
-#define HELIX_STW_POLL_SPIN_SMALL_TOTAL_CAP_NS 15000ULL
+// All spin durations are scaled continuously by `effectiveCpuMilli` via
+// `HelixPolicy_ComputeSpinBudgetNs` (Law 1 — Busy-Spin Elimination Without
+// Parallel Partner):
+//   - m_eff <= 1000 (0.25c..1.0c or severely oversubscribed): strictly 0 spin
+//     (immediate targeted futex/umtx/os_sync_wait handover; zero CFS burn).
+//   - 1000 < m_eff <= 2000: linear ramp `0 -> twoCoreBudget`.
+//   - 2000 < m_eff < 4000: linear ramp `twoCoreBudget -> fullCoreBudget`.
+//   - m_eff >= 4000: full strategy budget.
+#define HELIX_STW_RESUME_SPIN_ITERS 512ULL
+#define HELIX_STW_RESUME_SPIN_TWO_CORE_ITERS 32ULL
+#define HELIX_STW_POLL_SPIN_TWO_CORE_NS 5000ULL
+#define HELIX_STW_POLL_SPIN_TWO_CORE_TOTAL_CAP_NS 15000ULL
 #define HELIX_STW_POLL_SPIN_LINUX_NS 15000ULL
 #define HELIX_STW_POLL_SPIN_LINUX_TOTAL_CAP_NS 30000ULL
 #define HELIX_STW_POLL_SPIN_NS 250000ULL
 #define HELIX_STW_POLL_SPIN_MAX_ITERS 65536U
 #define HELIX_STW_BACKOFF_SLEEP_NS 10000L
 
-static inline bool helixStwIsLowCore(void) {
-    return atomic_load_explicit(&helixHeap.threadCountsResolved,
-                                memory_order_acquire) &&
-           helixHeap.resolvedNprocs <= 2;
+static inline uint32_t helixStwEffectiveCpuMilli(void) {
+    if (!atomic_load_explicit(&helixHeap.threadCountsResolved,
+                              memory_order_acquire)) {
+        return HELIX_CPU_MILLI_PER_CORE;
+    }
+    return HelixMemoryControl_EffectiveCpuMilli(&helixHeap.memCtrl);
 }
 
 void HelixSynchronizer_NotifyMutatorSafepoint(const void *mutatorThread) {
@@ -1860,10 +1859,10 @@ NOINLINE void Synchronizer_yield(void) {
     // edge with HelixSynchronizer_Release's release store.
     if (!atomic_load_explicit(&HelixSynchronizer_ttspActive,
                               memory_order_relaxed)) {
-        uint32_t spinIters = helixStwIsLowCore()
-                                 ? HELIX_STW_RESUME_SPIN_LOW_CORE_ITERS
-                                 : HELIX_STW_RESUME_SPIN_ITERS;
-        for (uint32_t spin = 0; spin < spinIters; spin++) {
+        uint32_t spinIters = (uint32_t)HelixPolicy_ComputeSpinBudgetNs(
+            helixStwEffectiveCpuMilli(), HELIX_STW_RESUME_SPIN_TWO_CORE_ITERS,
+            HELIX_STW_RESUME_SPIN_ITERS);
+        for (uint32_t spin = 0U; spin < spinIters; spin++) {
             if (!atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                       memory_order_acquire)) {
                 goto resumed;
@@ -1915,10 +1914,10 @@ NOINLINE void HelixSynchronizer_WaitWhileStopped(void *mutatorThread) {
                               memory_order_relaxed);
     if (!atomic_load_explicit(&HelixSynchronizer_ttspActive,
                               memory_order_relaxed)) {
-        uint32_t spinIters = helixStwIsLowCore()
-                                 ? HELIX_STW_RESUME_SPIN_LOW_CORE_ITERS
-                                 : HELIX_STW_RESUME_SPIN_ITERS;
-        for (uint32_t spin = 0; spin < spinIters; spin++) {
+        uint32_t spinIters = (uint32_t)HelixPolicy_ComputeSpinBudgetNs(
+            helixStwEffectiveCpuMilli(), HELIX_STW_RESUME_SPIN_TWO_CORE_ITERS,
+            HELIX_STW_RESUME_SPIN_ITERS);
+        for (uint32_t spin = 0U; spin < spinIters; spin++) {
             if (!atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                       memory_order_acquire)) {
                 goto wait_stopped_done;
@@ -1951,9 +1950,14 @@ wait_stopped_done:
     atomic_thread_fence(memory_order_seq_cst);
 }
 
-static inline uint64_t helixStwPollSpinLimitNs(void) {
-    return helixStwIsLowCore() ? HELIX_STW_POLL_SPIN_SMALL_NS
-                               : HELIX_STW_POLL_SPIN_NS;
+static inline uint64_t helixStwPollSpinLimitNs(uint32_t effCpuMilli) {
+#if defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
+    uint64_t fullNs = HELIX_STW_POLL_SPIN_LINUX_NS;
+#else
+    uint64_t fullNs = HELIX_STW_POLL_SPIN_NS;
+#endif
+    return HelixPolicy_ComputeSpinBudgetNs(
+        effCpuMilli, HELIX_STW_POLL_SPIN_TWO_CORE_NS, fullNs);
 }
 
 static void awaitLifecycleWaiters(void) {
@@ -1961,18 +1965,20 @@ static void awaitLifecycleWaiters(void) {
                                     memory_order_acquire) <= 0)) {
         return;
     }
-    uint64_t spinLimitNs = helixStwPollSpinLimitNs();
-    uint64_t spinStartNs = Time_current_nanos();
-    for (uint32_t spin = 0; spin < HELIX_STW_POLL_SPIN_MAX_ITERS; spin++) {
-        if (atomic_load_explicit(&HelixSynchronizer_lifecycleWaiters,
-                                 memory_order_acquire) <= 0) {
-            return;
+    uint64_t spinLimitNs = helixStwPollSpinLimitNs(helixStwEffectiveCpuMilli());
+    if (spinLimitNs > 0ULL) {
+        uint64_t spinStartNs = Time_current_nanos();
+        for (uint32_t spin = 0; spin < HELIX_STW_POLL_SPIN_MAX_ITERS; spin++) {
+            if (atomic_load_explicit(&HelixSynchronizer_lifecycleWaiters,
+                                     memory_order_acquire) <= 0) {
+                return;
+            }
+            if ((spin & 63U) == 63U &&
+                (Time_current_nanos() - spinStartNs) >= spinLimitNs) {
+                break;
+            }
+            Helix_CpuPause();
         }
-        if ((spin & 63U) == 63U &&
-            (Time_current_nanos() - spinStartNs) >= spinLimitNs) {
-            break;
-        }
-        Helix_CpuPause();
     }
     if (atomic_load_explicit(&HelixSynchronizer_lifecycleWaiters,
                              memory_order_acquire) <= 0) {
@@ -2071,18 +2077,28 @@ static void acquireCommonLocked(bool callerIsMutator)
     uint32_t dFreeR = 0U;
     uint32_t dCommR = 0U;
 
-    bool lowCore = helixStwIsLowCore();
+    uint32_t effCpuMilli = helixStwEffectiveCpuMilli();
 #if defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
-    uint64_t spinLimitNs =
-        lowCore ? HELIX_STW_POLL_SPIN_SMALL_NS : HELIX_STW_POLL_SPIN_LINUX_NS;
-    uint64_t totalSpinCapNs = lowCore ? HELIX_STW_POLL_SPIN_SMALL_TOTAL_CAP_NS
-                                      : HELIX_STW_POLL_SPIN_LINUX_TOTAL_CAP_NS;
+    uint64_t spinLimitNs = HelixPolicy_ComputeSpinBudgetNs(
+        effCpuMilli, HELIX_STW_POLL_SPIN_TWO_CORE_NS,
+        HELIX_STW_POLL_SPIN_LINUX_NS);
+    uint64_t totalSpinCapNs = HelixPolicy_ComputeSpinBudgetNs(
+        effCpuMilli, HELIX_STW_POLL_SPIN_TWO_CORE_TOTAL_CAP_NS,
+        HELIX_STW_POLL_SPIN_LINUX_TOTAL_CAP_NS);
 #else
-    uint64_t spinLimitNs =
-        lowCore ? HELIX_STW_POLL_SPIN_SMALL_NS : HELIX_STW_POLL_SPIN_NS;
-    uint64_t totalSpinCapNs = lowCore ? HELIX_STW_POLL_SPIN_SMALL_TOTAL_CAP_NS
-                                      : HELIX_STW_POLL_SPIN_NS;
+    uint64_t spinLimitNs = HelixPolicy_ComputeSpinBudgetNs(
+        effCpuMilli, HELIX_STW_POLL_SPIN_TWO_CORE_NS, HELIX_STW_POLL_SPIN_NS);
+    uint64_t totalSpinCapNs = HelixPolicy_ComputeSpinBudgetNs(
+        effCpuMilli, HELIX_STW_POLL_SPIN_TWO_CORE_TOTAL_CAP_NS,
+        HELIX_STW_POLL_SPIN_NS);
 #endif
+    // Law 1: When `spinLimitNs == 0` (`m_eff <= 1000`, i.e. 0.25c..1.0c or
+    // severely oversubscribed), start `pollSpins` saturated so the coordinator
+    // yields immediately into targeted `futex_wait` / `umtx` / `os_sync_wait`
+    // with strictly zero wasted busy-spin iterations.
+    pollSpins = (spinLimitNs > 0ULL && totalSpinCapNs > 0ULL)
+                    ? 0U
+                    : HELIX_STW_POLL_SPIN_MAX_ITERS;
     atomic_store_explicit(&helixHeap.lastStwJoinWaitNs, 0ULL,
                           memory_order_relaxed);
     if (UNLIKELY(diag)) {
@@ -2154,9 +2170,10 @@ static void acquireCommonLocked(bool callerIsMutator)
             // (bounded by `totalSpinCapNs` across the STW handshake) so a 2nd
             // or 3rd straggler finishing within a few microseconds never pays
             // a cold kernel futex / XNU timer-coalescing penalty.
-            pollSpins = (totalSpinAccumNs < totalSpinCapNs)
-                            ? 0U
-                            : HELIX_STW_POLL_SPIN_MAX_ITERS;
+            pollSpins =
+                (spinLimitNs > 0ULL && totalSpinAccumNs < totalSpinCapNs)
+                    ? 0U
+                    : HELIX_STW_POLL_SPIN_MAX_ITERS;
             targetYields = 0U;
             scanCursor = scanCursor->next;
             continue;
@@ -2166,11 +2183,14 @@ static void acquireCommonLocked(bool callerIsMutator)
             // Brief ~100ns grace before paying an OS
             // `mprotect`/`VirtualProtect` TLB shootdown IPI so mutators
             // mid-`Admit` rollback or exiting to Unmanaged finish without
-            // touching kernel VM locks.
-            for (uint32_t g = 0U; g < 8U; g++) {
-                Helix_CpuPause();
-                if (HelixMutatorThread_IsAtSafepoint(scanCursor)) {
-                    goto cursor_at_safepoint;
+            // touching kernel VM locks (skipped on <= 1.0 effective core where
+            // no parallel peer is executing concurrently).
+            if (spinLimitNs > 0ULL) {
+                for (uint32_t g = 0U; g < 8U; g++) {
+                    Helix_CpuPause();
+                    if (HelixMutatorThread_IsAtSafepoint(scanCursor)) {
+                        goto cursor_at_safepoint;
+                    }
                 }
             }
             armYieldPointTrap(diag ? &dMachNs : NULL, diag ? &dArmNs : NULL);
@@ -2310,7 +2330,8 @@ static void acquireCommonLocked(bool callerIsMutator)
                         }
                         pollSpinStartNs = 0ULL;
                     }
-                    pollSpins = (totalSpinAccumNs < totalSpinCapNs)
+                    pollSpins = (spinLimitNs > 0ULL &&
+                                 totalSpinAccumNs < totalSpinCapNs)
                                     ? 0U
                                     : HELIX_STW_POLL_SPIN_MAX_ITERS;
                     targetYields = 0U;
@@ -2318,7 +2339,8 @@ static void acquireCommonLocked(bool callerIsMutator)
                     continue;
                 }
                 uint64_t waitTimeoutNs =
-                    HelixPolicy_ComputeTtspWaitTimeoutNs(targetYields, lowCore);
+                    HelixPolicy_ComputeTtspWaitTimeoutNsForCpuMilli(
+                        targetYields, effCpuMilli);
 #if defined(HELIX_SYNC_BUCKET_WAIT_ALWAYS)
                 struct timespec ts = {0, (long)waitTimeoutNs};
                 int savedErrno = errno;

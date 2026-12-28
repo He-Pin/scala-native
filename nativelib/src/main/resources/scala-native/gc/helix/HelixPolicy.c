@@ -1372,6 +1372,325 @@ bool HelixPolicy_CanUseIncrementalSpecialHash(size_t startIdx, size_t oldCount,
     return true;
 }
 
+static inline uint32_t helixClampCpuMilli(uint32_t cpuMilli) {
+    if (cpuMilli < HELIX_CPU_MILLI_MIN) {
+        return HELIX_CPU_MILLI_MIN;
+    }
+    if (cpuMilli > HELIX_CPU_MILLI_MAX) {
+        return HELIX_CPU_MILLI_MAX;
+    }
+    return cpuMilli;
+}
+
+static inline uint64_t helixMulDivFloorU64(uint64_t val, uint64_t num,
+                                           uint64_t den) {
+    // Exact floor((val * num) / den) for 0 <= num <= den without uint64_t
+    // overflow (safe across 32-bit, 64-bit, MSVC, and freestanding Cortex-M7).
+    if (val <= (UINT64_MAX / 2000ULL) && num <= 2000ULL) {
+        return (val * num) / den;
+    }
+    uint64_t q = val / den;
+    uint64_t r = val % den;
+    return q * num + (r * num) / den;
+}
+
+uint32_t HelixPolicy_ComputeEffectiveCpuMilli(uint32_t quotaCpuMilli,
+                                              uint32_t oversubPenaltyPermille) {
+    uint32_t q = helixClampCpuMilli(quotaCpuMilli);
+    uint32_t pen = oversubPenaltyPermille;
+    if (pen > HELIX_OVERSUB_MAX_PENALTY_PERMILLE) {
+        pen = HELIX_OVERSUB_MAX_PENALTY_PERMILLE;
+    }
+    if (pen == 0U) {
+        return q;
+    }
+    // `q <= 64000` and `(1000 - pen) <= 1000`, so product `<= 64,000,000` fits
+    // strictly inside `uint32_t` (avoiding 64-bit software division on 32-bit
+    // Cortex-M7).
+    uint32_t scaled = (q * (1000U - pen)) / 1000U;
+    if (scaled < HELIX_CPU_MILLI_MIN) {
+        return HELIX_CPU_MILLI_MIN;
+    }
+    return scaled;
+}
+
+uint32_t
+HelixPolicy_ComputeOversubPenaltyPermille(uint32_t cfsThrottlePermille,
+                                          uint32_t stealPermille,
+                                          uint32_t starveEwmaPermille) {
+    uint32_t p = cfsThrottlePermille;
+    if (stealPermille > p) {
+        p = stealPermille;
+    }
+    if (starveEwmaPermille > p) {
+        p = starveEwmaPermille;
+    }
+    if (p > HELIX_OVERSUB_MAX_PENALTY_PERMILLE) {
+        p = HELIX_OVERSUB_MAX_PENALTY_PERMILLE;
+    }
+    return p;
+}
+
+uint32_t HelixPolicy_ComputeExecutionStarvePermille(uint64_t wallNs,
+                                                    uint64_t cpuNs) {
+    // Only sample non-trivial compute intervals (>= 500 us) so coarse kernel
+    // thread-CPU clock ticks never produce false starvation readings.
+    if (wallNs < 500000ULL || cpuNs >= wallNs) {
+        return 0U;
+    }
+    uint64_t lostNs = wallNs - cpuNs;
+    uint64_t rawLossPm;
+    if (lostNs <= (UINT64_MAX / 1000ULL)) {
+        rawLossPm = (lostNs * 1000ULL) / wallNs;
+    } else {
+        uint64_t denom = wallNs / 1000ULL;
+        rawLossPm = denom > 0ULL ? (lostNs / denom) : 1000ULL;
+    }
+    if (rawLossPm <= (uint64_t)HELIX_STARVE_DEADBAND_PERMILLE) {
+        return 0U;
+    }
+    uint64_t pen = rawLossPm - (uint64_t)HELIX_STARVE_DEADBAND_PERMILLE;
+    if (pen > (uint64_t)HELIX_OVERSUB_MAX_PENALTY_PERMILLE) {
+        pen = (uint64_t)HELIX_OVERSUB_MAX_PENALTY_PERMILLE;
+    }
+    return (uint32_t)pen;
+}
+
+uint64_t HelixPolicy_ComputeSpinBudgetNs(uint32_t effectiveCpuMilli,
+                                         uint64_t twoCoreBudget,
+                                         uint64_t fullCoreBudget) {
+    // Law 1 (Busy-Spin Elimination Without Parallel Partner):
+    // When `m_eff <= 1000` (<= 1.0 vCPU), no sibling core exists to advance a
+    // waiting peer concurrently; spinning strictly degrades TTSP and burns CFS
+    // quota with 0 probability of earlier wakeup.
+    if (fullCoreBudget < twoCoreBudget) {
+        fullCoreBudget = twoCoreBudget;
+    }
+    if (effectiveCpuMilli <= HELIX_CPU_MILLI_PER_CORE) {
+        return 0ULL;
+    }
+    if (effectiveCpuMilli <= 2U * HELIX_CPU_MILLI_PER_CORE) {
+        uint64_t delta =
+            (uint64_t)(effectiveCpuMilli - HELIX_CPU_MILLI_PER_CORE);
+        return helixMulDivFloorU64(twoCoreBudget, delta,
+                                   (uint64_t)HELIX_CPU_MILLI_PER_CORE);
+    }
+    if (effectiveCpuMilli < 4U * HELIX_CPU_MILLI_PER_CORE) {
+        uint64_t delta =
+            (uint64_t)(effectiveCpuMilli - 2U * HELIX_CPU_MILLI_PER_CORE);
+        uint64_t span = fullCoreBudget - twoCoreBudget;
+        return twoCoreBudget +
+               helixMulDivFloorU64(span, delta,
+                                   (uint64_t)(2U * HELIX_CPU_MILLI_PER_CORE));
+    }
+    return fullCoreBudget;
+}
+
+uint64_t
+HelixPolicy_ComputeTtspWaitTimeoutNsForCpuMilli(uint32_t targetYields,
+                                                uint32_t effectiveCpuMilli) {
+    // Law 2: Continuously interpolate safety-net event-wait timeout across
+    // effective CPU capacity:
+    //   m <= 1000 (0.25c..1c) : base=65 us, max=160 us (minimal hrtimer churn)
+    //   m == 2000 (2c)        : base=60 us, max=150 us
+    //   m >= 4000 (4c+)       : base=50 us, max=120 us
+    uint64_t baseNs;
+    uint64_t maxNs;
+    if (effectiveCpuMilli <= HELIX_CPU_MILLI_PER_CORE) {
+        baseNs = 65000ULL;
+        maxNs = 160000ULL;
+    } else if (effectiveCpuMilli <= 2U * HELIX_CPU_MILLI_PER_CORE) {
+        uint64_t delta =
+            (uint64_t)(effectiveCpuMilli - HELIX_CPU_MILLI_PER_CORE);
+        baseNs = 65000ULL - (5000ULL * delta) / 1000ULL;
+        maxNs = 160000ULL - (10000ULL * delta) / 1000ULL;
+    } else if (effectiveCpuMilli < 4U * HELIX_CPU_MILLI_PER_CORE) {
+        uint64_t delta =
+            (uint64_t)(effectiveCpuMilli - 2U * HELIX_CPU_MILLI_PER_CORE);
+        baseNs = 60000ULL - (10000ULL * delta) / 2000ULL;
+        maxNs = 150000ULL - (30000ULL * delta) / 2000ULL;
+    } else {
+        baseNs = 50000ULL;
+        maxNs = 120000ULL;
+    }
+    uint32_t shift = targetYields > 2U ? 2U : targetYields;
+    uint64_t timeoutNs = baseNs << shift;
+    if (timeoutNs > maxNs) {
+        timeoutNs = maxNs;
+    }
+    return timeoutNs;
+}
+
+uint32_t HelixPolicy_ComputeGcIntensityPermille(uint64_t deltaGcCpuNs,
+                                                uint64_t deltaWallNs,
+                                                size_t activeMutators,
+                                                uint32_t effectiveCpuMilli) {
+    // Law 3: Measure GC CPU share against the TRUE continuous process CPU
+    // capacity `min(activeMutators * 1000, effectiveCpuMilli) / 1000`, so a
+    // 0.25 vCPU container (250 mCPU) sees exact 4x-higher CPU pressure instead
+    // of mis-estimating 1.0 full core.
+    if (deltaGcCpuNs == 0ULL) {
+        return 0U;
+    }
+    if (deltaWallNs == 0ULL) {
+        return 1000U;
+    }
+    uint32_t effCapMilli = helixClampCpuMilli(effectiveCpuMilli);
+    uint64_t mutCount = activeMutators > 0U ? (uint64_t)activeMutators : 1ULL;
+    if (mutCount > (uint64_t)HELIX_MAX_GC_THREADS) {
+        mutCount = (uint64_t)HELIX_MAX_GC_THREADS;
+    }
+    uint32_t mutMilli =
+        (uint32_t)(mutCount * (uint64_t)HELIX_CPU_MILLI_PER_CORE);
+    uint32_t denomMilli = mutMilli < effCapMilli ? mutMilli : effCapMilli;
+
+    uint64_t denomNs;
+    if (deltaWallNs <= (UINT64_MAX / (uint64_t)HELIX_CPU_MILLI_MAX)) {
+        denomNs = (deltaWallNs * (uint64_t)denomMilli) /
+                  (uint64_t)HELIX_CPU_MILLI_PER_CORE;
+    } else {
+        uint64_t wallDiv = deltaWallNs / (uint64_t)HELIX_CPU_MILLI_PER_CORE;
+        if (denomMilli > HELIX_CPU_MILLI_PER_CORE &&
+            wallDiv > (UINT64_MAX / (uint64_t)HELIX_CPU_MILLI_MAX)) {
+            denomNs = UINT64_MAX;
+        } else {
+            denomNs = wallDiv * (uint64_t)denomMilli;
+        }
+    }
+    if (denomNs == 0ULL || deltaGcCpuNs >= denomNs) {
+        return 1000U;
+    }
+    uint64_t pm;
+    if (deltaGcCpuNs <= (UINT64_MAX / 1000ULL)) {
+        pm = (deltaGcCpuNs * 1000ULL) / denomNs;
+    } else {
+        uint64_t dScaled = denomNs / 1000ULL;
+        pm = dScaled > 0ULL ? (deltaGcCpuNs / dScaled) : 1000ULL;
+    }
+    return pm > 1000ULL ? 1000U : (uint32_t)pm;
+}
+
+uint64_t HelixPolicy_ComputeAssistWindowBudgetTicks(uint32_t effectiveCpuMilli,
+                                                    uint64_t ticksPerCore,
+                                                    uint64_t minTicks) {
+    // Law 4: Scale the 10ms assist leaky-bucket window linearly with continuous
+    // `effectiveCpuMilli / 1000` so 0.25 vCPU receives 1.25ms/10ms (50% of its
+    // true 2.5ms quota) rather than 5.0ms/10ms (200% of container quota).
+    uint32_t m = helixClampCpuMilli(effectiveCpuMilli);
+    uint64_t scaled;
+    if (ticksPerCore <= (UINT64_MAX / (uint64_t)HELIX_CPU_MILLI_MAX)) {
+        scaled =
+            (ticksPerCore * (uint64_t)m) / (uint64_t)HELIX_CPU_MILLI_PER_CORE;
+    } else {
+        uint64_t q = ticksPerCore / (uint64_t)HELIX_CPU_MILLI_PER_CORE;
+        uint64_t r = ticksPerCore % (uint64_t)HELIX_CPU_MILLI_PER_CORE;
+        if (m > HELIX_CPU_MILLI_PER_CORE &&
+            q > (UINT64_MAX / (uint64_t)HELIX_CPU_MILLI_MAX)) {
+            scaled = UINT64_MAX;
+        } else {
+            uint64_t lo =
+                (r * (uint64_t)m) / (uint64_t)HELIX_CPU_MILLI_PER_CORE;
+            uint64_t hi = q * (uint64_t)m;
+            scaled = (hi > UINT64_MAX - lo) ? UINT64_MAX : (hi + lo);
+        }
+    }
+    return scaled < minTicks ? minTicks : scaled;
+}
+
+uint32_t HelixPolicy_ComputeMaxConcurrentCopyAssistForCpuMilli(
+    uint32_t effectiveCpuMilli, uint32_t activeWorkers, bool chasingMode) {
+    // Law 5 (Core-Headroom-Conserving Copy-Assist Cap):
+    // Always permit 1 assister when no background worker is running (liveness).
+    // When `m_eff <= 1000` (<= 1.0 vCPU), the single active GC thread already
+    // saturates 100% of available CPU/quota, so adding mutator copy-assisters
+    // only increases preemption and CFS burst burn.
+    if (activeWorkers == 0U) {
+        return 1U;
+    }
+    uint32_t m = helixClampCpuMilli(effectiveCpuMilli);
+    if (m <= HELIX_CPU_MILLI_PER_CORE) {
+        return 0U;
+    }
+    if (chasingMode) {
+        uint64_t workerMilli =
+            (uint64_t)activeWorkers * (uint64_t)HELIX_CPU_MILLI_PER_CORE;
+        if (workerMilli >= (uint64_t)m) {
+            return 0U;
+        }
+        uint64_t spareMilli = (uint64_t)m - workerMilli;
+        uint64_t spareSlots = (spareMilli + HELIX_CPU_MILLI_PER_CORE - 1ULL) /
+                              HELIX_CPU_MILLI_PER_CORE;
+        if (spareSlots > (uint64_t)HELIX_ASSIST_MAX_CONCURRENT_COPY_MUTATORS) {
+            return HELIX_ASSIST_MAX_CONCURRENT_COPY_MUTATORS;
+        }
+        return (uint32_t)spareSlots;
+    }
+    // Non-chasing multi-core path: ramp smoothly 1 -> 2 across (1.0c, 1.5c+].
+    if (m < 1500U) {
+        return 1U;
+    }
+    return HELIX_ASSIST_MAX_CONCURRENT_COPY_MUTATORS;
+}
+
+uint32_t HelixPolicy_ComputeCpuStripeCap(uint32_t effectiveCpuMilli,
+                                         bool isGcCopyPool) {
+    // Law 6 (Active Pool Physical Concurrency Coupling):
+    // On `m_eff <= 1000` (0.25c..1.0c), at most 1 CPU can execute a CAS at any
+    // instant; capping stripes to 1 eliminates 4-8x active tail fragmentation.
+    // Above 1.0c, scale stripes to next power-of-2 of ceil(m_eff / 1000),
+    // clamped to [1, HELIX_ACTIVE_REGION_STRIPES].
+    uint32_t m = helixClampCpuMilli(effectiveCpuMilli);
+    if (m <= HELIX_CPU_MILLI_PER_CORE) {
+        return 1U;
+    }
+    uint32_t wholeCores =
+        (m + HELIX_CPU_MILLI_PER_CORE - 1U) / HELIX_CPU_MILLI_PER_CORE;
+    uint32_t cap = 1U;
+    while (cap < wholeCores && cap < HELIX_ACTIVE_REGION_STRIPES) {
+        cap <<= 1U;
+    }
+    if (isGcCopyPool && cap > 8U && wholeCores <= 8U) {
+        cap = 8U;
+    }
+    return cap;
+}
+
+bool HelixPolicy_ShouldRunStwParallelHelpers(uint32_t effectiveCpuMilli,
+                                             int normalGcThreads,
+                                             int envGcThreads,
+                                             bool heavyRescueOrScrub) {
+    // Law 7: Explicit `GC_HELIX_THREADS > 1` always wins. On `<= 1.0` effective
+    // core, waking a helper cannot speed STW and only risks preemption. Between
+    // 1.0c and 2.0c with single-thread normal mode, keep lightweight STW phases
+    // inline on the coordinator unless rescuing/scrubbing >= 4 pinned regions.
+    if (envGcThreads > 1) {
+        return true;
+    }
+    if (effectiveCpuMilli <= HELIX_CPU_MILLI_PER_CORE) {
+        return false;
+    }
+    if (!heavyRescueOrScrub && normalGcThreads <= 1 &&
+        effectiveCpuMilli <= 2U * HELIX_CPU_MILLI_PER_CORE) {
+        return false;
+    }
+    return true;
+}
+
+bool HelixPolicy_ShouldDeferBackgroundOverhead(uint32_t cfsThrottlePermille,
+                                               uint32_t oversubPenaltyPermille,
+                                               uint32_t freeHostMemPermille,
+                                               uint32_t memoryPressureFloorPm) {
+    // Law 8: Never suppress background reclamation under genuine memory
+    // pressure (`freeHostMemPermille < memoryPressureFloorPm`). When RAM is
+    // healthy, defer speculative pre-touch / non-urgent decay while the
+    // container is actively hitting CFS bandwidth throttling or severe
+    // host oversubscription (`>= 35%` penalty).
+    if (freeHostMemPermille < memoryPressureFloorPm) {
+        return false;
+    }
+    return cfsThrottlePermille > 0U || oversubPenaltyPermille >= 350U;
+}
+
 uint32_t HelixPolicy_MaxConcurrentCopyAssist(int resolvedNprocs,
                                              uint32_t activeWorkers,
                                              bool chasingMode) {
@@ -2067,14 +2386,9 @@ uint32_t HelixPolicy_ComputeFinalMarkRegionUnits(uint32_t committed,
 
 uint64_t HelixPolicy_ComputeTtspWaitTimeoutNs(uint32_t targetYields,
                                               bool lowCore) {
-    const uint64_t baseNs = lowCore ? 60000ULL : 50000ULL;
-    const uint64_t maxNs = lowCore ? 150000ULL : 120000ULL;
-    uint32_t shift = targetYields > 2U ? 2U : targetYields;
-    uint64_t timeoutNs = baseNs << shift;
-    if (timeoutNs > maxNs) {
-        timeoutNs = maxNs;
-    }
-    return timeoutNs;
+    return HelixPolicy_ComputeTtspWaitTimeoutNsForCpuMilli(
+        targetYields, lowCore ? (2U * HELIX_CPU_MILLI_PER_CORE)
+                              : (4U * HELIX_CPU_MILLI_PER_CORE));
 }
 
 uint32_t HelixPolicy_ChooseNumaBlockShift(size_t regionSize) {

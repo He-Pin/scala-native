@@ -12995,3 +12995,284 @@ NOINLINE void test_span_overflow_o1_pop_stw_relaxed_mark_and_neon_masks(void) {
     printf("  [Test 124] PASS (HelixSpanOverflowChunk O(1) head/tail pop & "
            "takeover, STW relaxed mark & 4/8/16-wide SIMD masks OK)\n");
 }
+
+void test_continuous_cpu_capacity_and_oversubscription_scaling(void) {
+    printf("  [Test 125] Continuous CPU-capacity, container-quota & "
+           "oversubscription scaling laws...\n");
+
+    // 1. Pure container quota, CFS throttling & hypervisor steal parsers.
+    {
+        uint64_t qUs = 0ULL, pUs = 0ULL, thrNs = 0ULL, stealT = 0ULL,
+                 totT = 0ULL;
+        uint32_t milli = 0U;
+
+        const char *v2Quarter = "25000 100000\n";
+        assert(HelixMemoryControl_ParseCgroupV2CpuMaxMilli(
+            v2Quarter, strlen(v2Quarter), &qUs, &pUs, &milli));
+        assert(qUs == 25000ULL && pUs == 100000ULL && milli == 250U);
+
+        const char *v2Half = "50000 100000\n";
+        assert(HelixMemoryControl_ParseCgroupV2CpuMaxMilli(
+            v2Half, strlen(v2Half), &qUs, &pUs, &milli));
+        assert(milli == 500U);
+
+        const char *v2One = "100000 100000\n";
+        assert(HelixMemoryControl_ParseCgroupV2CpuMaxMilli(v2One, strlen(v2One),
+                                                           &qUs, &pUs, &milli));
+        assert(milli == 1000U);
+
+        const char *v2TwoHalf = "250000 100000\n";
+        assert(HelixMemoryControl_ParseCgroupV2CpuMaxMilli(
+            v2TwoHalf, strlen(v2TwoHalf), &qUs, &pUs, &milli));
+        assert(milli == 2500U);
+
+        const char *v2Tiny = "1000 100000\n";
+        assert(HelixMemoryControl_ParseCgroupV2CpuMaxMilli(
+            v2Tiny, strlen(v2Tiny), &qUs, &pUs, &milli));
+        assert(milli == HELIX_CPU_MILLI_MIN);
+
+        const char *v2Max = "max 100000\n";
+        assert(!HelixMemoryControl_ParseCgroupV2CpuMaxMilli(
+            v2Max, strlen(v2Max), &qUs, &pUs, &milli));
+
+        const char *v1Q = "25000\n";
+        const char *v1P = "100000\n";
+        assert(HelixMemoryControl_ParseCgroupV1CpuQuotaMilli(
+            v1Q, strlen(v1Q), v1P, strlen(v1P), &qUs, &pUs, &milli));
+        assert(milli == 250U);
+
+        const char *v1Unl = "-1\n";
+        assert(!HelixMemoryControl_ParseCgroupV1CpuQuotaMilli(
+            v1Unl, strlen(v1Unl), v1P, strlen(v1P), &qUs, &pUs, &milli));
+
+        const char *statV2 =
+            "usage_usec 120000\nnr_throttled 3\nthrottled_usec 4200\n";
+        assert(HelixMemoryControl_ParseCgroupCpuStatThrottledNs(
+            statV2, strlen(statV2), true, &thrNs));
+        assert(thrNs == 4200000ULL);
+
+        const char *statV1 = "nr_periods 10\nthrottled_time 7500000\n";
+        assert(HelixMemoryControl_ParseCgroupCpuStatThrottledNs(
+            statV1, strlen(statV1), false, &thrNs));
+        assert(thrNs == 7500000ULL);
+
+        const char *procQuiet = "cpu  500 0 100 1400 0 0 0 0 0 0\n";
+        assert(HelixMemoryControl_ParseLinuxProcStatSteal(
+            procQuiet, strlen(procQuiet), &stealT, &totT));
+        assert(stealT == 0ULL && totT == 2000ULL);
+
+        const char *procCloud = "cpu  200 0 50 500 0 0 0 250 0 0\n";
+        assert(HelixMemoryControl_ParseLinuxProcStatSteal(
+            procCloud, strlen(procCloud), &stealT, &totT));
+        assert(stealT == 250ULL && totT == 1000ULL);
+        assert(HelixMemoryControl_ComputeDeltaPermille(stealT, totT, 750U) ==
+               250U);
+
+        assert(HelixMemoryControl_ComputeQuotaCpuMilli(4, 250U, true) == 250U);
+        assert(HelixMemoryControl_ComputeQuotaCpuMilli(1, 4000U, true) ==
+               1000U);
+        assert(HelixMemoryControl_ComputeQuotaCpuMilli(4, 250U, false) ==
+               4000U);
+    }
+
+    // 2. Laws 0-8 continuous mathematical sweeps across [50..64000] mCPU.
+    {
+        // Law 0: personal-device zero-penalty exact identity & attenuation.
+        assert(HelixPolicy_ComputeOversubPenaltyPermille(0U, 0U, 0U) == 0U);
+        assert(HelixPolicy_ComputeEffectiveCpuMilli(250U, 0U) == 250U);
+        assert(HelixPolicy_ComputeEffectiveCpuMilli(1000U, 0U) == 1000U);
+        assert(HelixPolicy_ComputeEffectiveCpuMilli(8000U, 0U) == 8000U);
+        assert(HelixPolicy_ComputeEffectiveCpuMilli(2000U, 500U) == 1000U);
+        assert(HelixPolicy_ComputeEffectiveCpuMilli(1000U, 999U) == 250U);
+        assert(HelixPolicy_ComputeEffectiveCpuMilli(100U, 750U) ==
+               HELIX_CPU_MILLI_MIN);
+
+        // Law 0b: 200 permille quiet-device deadband + 500 us noise floor.
+        assert(HelixPolicy_ComputeExecutionStarvePermille(400000ULL, 0ULL) ==
+               0U);
+        assert(HelixPolicy_ComputeExecutionStarvePermille(1000000ULL,
+                                                          950000ULL) == 0U);
+        assert(HelixPolicy_ComputeExecutionStarvePermille(1000000ULL,
+                                                          800000ULL) == 0U);
+        assert(HelixPolicy_ComputeExecutionStarvePermille(10000000ULL,
+                                                          3000000ULL) == 500U);
+
+        // Law 1: strict 0 busy-spin on <= 1.0c, linear ramp (1.0c..4.0c].
+        assert(HelixPolicy_ComputeSpinBudgetNs(50U, 10000ULL, 35000ULL) ==
+               0ULL);
+        assert(HelixPolicy_ComputeSpinBudgetNs(250U, 10000ULL, 35000ULL) ==
+               0ULL);
+        assert(HelixPolicy_ComputeSpinBudgetNs(1000U, 10000ULL, 35000ULL) ==
+               0ULL);
+        assert(HelixPolicy_ComputeSpinBudgetNs(1500U, 10000ULL, 35000ULL) ==
+               5000ULL);
+        assert(HelixPolicy_ComputeSpinBudgetNs(2000U, 10000ULL, 35000ULL) ==
+               10000ULL);
+        assert(HelixPolicy_ComputeSpinBudgetNs(3000U, 10000ULL, 35000ULL) ==
+               22500ULL);
+        assert(HelixPolicy_ComputeSpinBudgetNs(4000U, 10000ULL, 35000ULL) ==
+               35000ULL);
+
+        // Law 2: continuous TTSP wait timeout monotonic in yields,
+        // anti-monotonic in effectiveCpuMilli.
+        static const uint32_t kScales[] = {50U,   250U,  500U,  1000U,  1500U,
+                                           2000U, 3000U, 4000U, 16000U, 64000U};
+        uint64_t prevT0 = UINT64_MAX;
+        uint64_t prevSpin = 0ULL;
+        uint64_t prevAssist = 0ULL;
+        uint32_t prevStripe = 0U;
+        for (size_t i = 0U; i < sizeof(kScales) / sizeof(kScales[0]); i++) {
+            uint32_t m = kScales[i];
+            uint64_t t0 =
+                HelixPolicy_ComputeTtspWaitTimeoutNsForCpuMilli(0U, m);
+            uint64_t t2 =
+                HelixPolicy_ComputeTtspWaitTimeoutNsForCpuMilli(2U, m);
+            assert(t0 >= 50000ULL && t0 <= t2 && t2 <= 160000ULL);
+            assert(t0 <= prevT0);
+            prevT0 = t0;
+
+            uint64_t sp =
+                HelixPolicy_ComputeSpinBudgetNs(m, 10000ULL, 35000ULL);
+            assert(sp >= prevSpin);
+            prevSpin = sp;
+
+            uint64_t ast = HelixPolicy_ComputeAssistWindowBudgetTicks(
+                m, 50000ULL, 12500ULL);
+            assert(ast >= prevAssist);
+            prevAssist = ast;
+
+            uint32_t sc = HelixPolicy_ComputeCpuStripeCap(m, false);
+            assert(sc >= prevStripe && sc >= 1U &&
+                   sc <= HELIX_ACTIVE_REGION_STRIPES);
+            assert((sc & (sc - 1U)) == 0U);
+            prevStripe = sc;
+        }
+
+        // Law 3: fractional 0.25c exact 4x GC intensity (no ceil(0.25)=1 bug).
+        assert(HelixPolicy_ComputeGcIntensityPermille(10000000ULL, 100000000ULL,
+                                                      1U, 250U) == 400U);
+        assert(HelixPolicy_ComputeGcIntensityPermille(10000000ULL, 100000000ULL,
+                                                      1U, 500U) == 200U);
+        assert(HelixPolicy_ComputeGcIntensityPermille(10000000ULL, 100000000ULL,
+                                                      1U, 1000U) == 100U);
+        assert(HelixPolicy_ComputeGcIntensityPermille(10000000ULL, 100000000ULL,
+                                                      2U, 2000U) == 50U);
+
+        // Law 4 & Law 5: assist leaky-bucket window & copy-assist cap.
+        assert(HelixPolicy_ComputeAssistWindowBudgetTicks(
+                   250U, 50000ULL, 12500ULL) == 12500ULL);
+        assert(HelixPolicy_ComputeAssistWindowBudgetTicks(
+                   1000U, 50000ULL, 12500ULL) == 50000ULL);
+        assert(HelixPolicy_ComputeMaxConcurrentCopyAssistForCpuMilli(
+                   250U, 0U, true) == 1U);
+        assert(HelixPolicy_ComputeMaxConcurrentCopyAssistForCpuMilli(
+                   250U, 1U, false) == 0U);
+        assert(HelixPolicy_ComputeMaxConcurrentCopyAssistForCpuMilli(
+                   1000U, 1U, false) == 0U);
+        assert(HelixPolicy_ComputeMaxConcurrentCopyAssistForCpuMilli(
+                   1250U, 1U, false) == 1U);
+        assert(HelixPolicy_ComputeMaxConcurrentCopyAssistForCpuMilli(
+                   2000U, 2U, true) == 0U);
+        assert(HelixPolicy_ComputeMaxConcurrentCopyAssistForCpuMilli(
+                   2000U, 1U, true) == 1U);
+
+        // Law 6, Law 7 & Law 8.
+        assert(HelixPolicy_ComputeCpuStripeCap(250U, false) == 1U);
+        assert(HelixPolicy_ComputeCpuStripeCap(1000U, false) == 1U);
+        assert(HelixPolicy_ComputeCpuStripeCap(2000U, false) == 2U);
+        assert(HelixPolicy_ComputeCpuStripeCap(4000U, false) == 4U);
+        assert(!HelixPolicy_ShouldRunStwParallelHelpers(250U, 2, 0, true));
+        assert(!HelixPolicy_ShouldRunStwParallelHelpers(1000U, 2, 0, true));
+        assert(HelixPolicy_ShouldRunStwParallelHelpers(250U, 1, 2, false));
+        assert(!HelixPolicy_ShouldRunStwParallelHelpers(2000U, 1, 0, false));
+        assert(HelixPolicy_ShouldRunStwParallelHelpers(2000U, 1, 0, true));
+        assert(HelixPolicy_ShouldRunStwParallelHelpers(4000U, 2, 0, false));
+        assert(!HelixPolicy_ShouldDeferBackgroundOverhead(0U, 0U, 800U, 350U));
+        assert(HelixPolicy_ShouldDeferBackgroundOverhead(10U, 0U, 800U, 350U));
+        assert(
+            !HelixPolicy_ShouldDeferBackgroundOverhead(10U, 500U, 200U, 350U));
+        assert(HelixPolicy_ShouldDeferBackgroundOverhead(0U, 350U, 800U, 350U));
+
+        // Platform continuous millicore thread & spin budgets across all 6
+        // OSes.
+        for (int k = 0; k < (int)HELIX_PLATFORM_COUNT; k++) {
+            const HelixPlatformStrategy *st =
+                HelixPlatform_StrategyForKind((HelixPlatformKind)k);
+            int n250 = 0, c250 = 0, n1000 = 0, c1000 = 0;
+            HelixPlatform_ComputeThreadBudgetForCpuMilli(st, 250U, 1, false, 0,
+                                                         0, &n250, &c250);
+            HelixPlatform_ComputeThreadBudgetForCpuMilli(st, 1000U, 1, false, 0,
+                                                         0, &n1000, &c1000);
+            assert(n250 == 1 && c250 == 1);
+            assert(n1000 == 1 && c1000 == 1);
+            assert(HelixPlatform_WorkerSpinParkNsForCpuMilli(
+                       st, false, false, 0, 2, 4, 2000U) == 0ULL);
+            assert(HelixPlatform_StwJoinSpinNsForCpuMilli(st, false, false,
+                                                          1000U) == 0ULL);
+        }
+    }
+
+    // 3. Live runtime integration: 0.25 vCPU stripe cap, single-thread STW,
+    //    CFS-throttled pretouch deferral, and cross-OS starvation deadband.
+    {
+        HelixHeap_EnsureThreadCountsResolved(&helixHeap);
+        uint32_t savedQuota =
+            HelixMemoryControl_QuotaCpuMilli(&helixHeap.memCtrl);
+        uint32_t savedPen =
+            HelixMemoryControl_OversubPenaltyPermille(&helixHeap.memCtrl);
+        uint32_t savedCfs =
+            HelixMemoryControl_CfsThrottlePermille(&helixHeap.memCtrl);
+
+        // 3a. Simulate 0.25 vCPU AWS container.
+        HelixMemoryControl_SetSyntheticCpuCapacity(&helixHeap, 250U, 0U, 0U);
+        assert(HelixMemoryControl_EffectiveCpuMilli(&helixHeap.memCtrl) ==
+               250U);
+        if (helixHeap.numaNodeCount <= 1U) {
+            assert(HelixActivePool_MaxStripesFor(
+                       &helixHeap, &helixHeap.activeYoungPool, 1024U) == 1U);
+        }
+        (void)allocNode(124001ULL);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        scrubStackFrame();
+        HelixCollector_CollectYoung(&helixHeap, true);
+        assert(atomic_load_explicit(&helixHeap.lastStwRootWorkers,
+                                    memory_order_acquire) == 1U);
+
+        // 3b. Simulate 2.0 vCPU container under 50% oversub + 30% CFS throttle
+        //     -> effective 1000 mCPU + Law 8 pretouch deferral when RAM >= 35%.
+        HelixMemoryControl_SetSyntheticCpuCapacity(&helixHeap, 2000U, 500U,
+                                                   300U);
+        assert(HelixMemoryControl_EffectiveCpuMilli(&helixHeap.memCtrl) ==
+               1000U);
+        if (HelixMemoryControl_QueryFreeHostMemPermille(&helixHeap) >=
+            HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE) {
+            assert(HelixMemoryControl_PretouchStep(&helixHeap, 2U) == 0U);
+        }
+
+        // 3c. Cross-OS execution-starvation EWMA: quiet personal device (10%
+        //     jitter < 200 permille deadband) keeps penalty at 0; severe 80%
+        //     starvation raises penalty and attenuates effectiveCpuMilli.
+        HelixMemoryControl_SetSyntheticCpuCapacity(&helixHeap, 4000U, 0U, 0U);
+        HelixMemoryControl_ObservePhaseEfficiency(&helixHeap, 10000000ULL,
+                                                  9000000ULL, 1);
+        assert(HelixMemoryControl_OversubPenaltyPermille(&helixHeap.memCtrl) ==
+               0U);
+        assert(HelixMemoryControl_EffectiveCpuMilli(&helixHeap.memCtrl) ==
+               4000U);
+
+        HelixMemoryControl_ObservePhaseEfficiency(&helixHeap, 10000000ULL,
+                                                  2000000ULL, 1);
+        assert(HelixMemoryControl_OversubPenaltyPermille(&helixHeap.memCtrl) >
+               0U);
+        assert(HelixMemoryControl_EffectiveCpuMilli(&helixHeap.memCtrl) <
+               4000U);
+
+        // Restore live host capacity cleanly for subsequent tests.
+        HelixMemoryControl_SetSyntheticCpuCapacity(&helixHeap, savedQuota,
+                                                   savedPen, savedCfs);
+    }
+
+    printf("  [Test 125] PASS (continuous 50m..64000m CPU capacity, container "
+           "quota, oversubscription & quiet-host deadband OK)\n");
+}

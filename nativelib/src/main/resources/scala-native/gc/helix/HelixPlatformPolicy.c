@@ -363,33 +363,88 @@ void HelixPlatform_ComputeThreadBudget(const HelixPlatformStrategy *strategy,
     }
 }
 
-uint64_t HelixPlatform_WorkerSpinParkNs(const HelixPlatformStrategy *strategy,
-                                        bool isEco, bool ecoBoostActive,
-                                        int workerId, int normalGcThreads,
-                                        int chasingGcThreads) {
+void HelixPlatform_ComputeThreadBudgetForCpuMilli(
+    const HelixPlatformStrategy *strategy, uint32_t cpuMilli, int perfProcs,
+    bool isEco, int envGcThreads, int compileGcThreads, int *outNormalThreads,
+    int *outChasingThreads) {
+    uint32_t clamped = cpuMilli;
+    if (clamped < 50U) {
+        clamped = 50U;
+    } else if (clamped > 64000U) {
+        clamped = 64000U;
+    }
+    int nprocs = (int)((clamped + 999U) / 1000U);
+    if (nprocs < 1) {
+        nprocs = 1;
+    } else if (nprocs > 64) {
+        nprocs = 64;
+    }
+    HelixPlatform_ComputeThreadBudget(strategy, nprocs, perfProcs, isEco,
+                                      envGcThreads, compileGcThreads,
+                                      outNormalThreads, outChasingThreads);
+}
+
+uint64_t HelixPlatform_WorkerSpinParkNsForCpuMilli(
+    const HelixPlatformStrategy *strategy, bool isEco, bool ecoBoostActive,
+    int workerId, int normalGcThreads, int chasingGcThreads,
+    uint32_t effectiveCpuMilli) {
     if (strategy == NULL) {
         strategy = HelixPlatform_CurrentStrategy();
     }
     if (workerId < 0 || workerId >= normalGcThreads - 1 ||
-        chasingGcThreads <= 2) {
+        chasingGcThreads <= 1 || effectiveCpuMilli <= 2000U) {
         return 0ULL;
     }
-    if (isEco) {
-        return ecoBoostActive ? strategy->workerSpinParkEcoBoostNs
-                              : strategy->workerSpinParkEcoIdleNs;
+    uint64_t baseNs = isEco
+                          ? (ecoBoostActive ? strategy->workerSpinParkEcoBoostNs
+                                            : strategy->workerSpinParkEcoIdleNs)
+                          : strategy->workerSpinParkPerfNs;
+    if (baseNs == 0ULL || effectiveCpuMilli >= 4000U) {
+        return baseNs;
     }
-    return strategy->workerSpinParkPerfNs;
+    uint64_t delta = (uint64_t)(effectiveCpuMilli - 2000U);
+    return (baseNs / 2000ULL) * delta + ((baseNs % 2000ULL) * delta) / 2000ULL;
+}
+
+uint64_t HelixPlatform_WorkerSpinParkNs(const HelixPlatformStrategy *strategy,
+                                        bool isEco, bool ecoBoostActive,
+                                        int workerId, int normalGcThreads,
+                                        int chasingGcThreads) {
+    uint32_t synthMilli =
+        chasingGcThreads <= 2
+            ? 2000U
+            : (chasingGcThreads >= 4 ? 4000U
+                                     : (uint32_t)chasingGcThreads * 1000U);
+    return HelixPlatform_WorkerSpinParkNsForCpuMilli(
+        strategy, isEco, ecoBoostActive, workerId, normalGcThreads,
+        chasingGcThreads, synthMilli);
+}
+
+uint64_t
+HelixPlatform_StwJoinSpinNsForCpuMilli(const HelixPlatformStrategy *strategy,
+                                       bool isEco, bool ecoBoostActive,
+                                       uint32_t effectiveCpuMilli) {
+    if (strategy == NULL) {
+        strategy = HelixPlatform_CurrentStrategy();
+    }
+    // Law 1: Zero STW join spin on <= 1.0 effective core (no sibling core).
+    if (effectiveCpuMilli <= 1000U) {
+        return 0ULL;
+    }
+    uint64_t baseNs = (isEco && !ecoBoostActive)
+                          ? strategy->stwJoinSpinEcoIdleNs
+                          : strategy->stwJoinSpinPerfNs;
+    if (baseNs == 0ULL || effectiveCpuMilli >= 2000U) {
+        return baseNs;
+    }
+    uint64_t delta = (uint64_t)(effectiveCpuMilli - 1000U);
+    return (baseNs / 1000ULL) * delta + ((baseNs % 1000ULL) * delta) / 1000ULL;
 }
 
 uint64_t HelixPlatform_StwJoinSpinNs(const HelixPlatformStrategy *strategy,
                                      bool isEco, bool ecoBoostActive) {
-    if (strategy == NULL) {
-        strategy = HelixPlatform_CurrentStrategy();
-    }
-    if (isEco && !ecoBoostActive) {
-        return strategy->stwJoinSpinEcoIdleNs;
-    }
-    return strategy->stwJoinSpinPerfNs;
+    return HelixPlatform_StwJoinSpinNsForCpuMilli(strategy, isEco,
+                                                  ecoBoostActive, 4000U);
 }
 
 uint32_t HelixPlatform_ComputeDecayWarmFloor(

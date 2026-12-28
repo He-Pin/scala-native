@@ -1601,12 +1601,15 @@ static bool helix_runRaggedSatbPreDrain(HelixHeap *heap, bool callerIsMutator) {
 #else
     bool sw = helix_enterUnmanagedForGcWork(callerIsMutator);
     bool fullyDrained = false;
-    bool lowCoreSatb = atomic_load_explicit(&heap->threadCountsResolved,
-                                            memory_order_acquire) &&
-                       heap->resolvedNprocs <= 2;
-    uint64_t waitBudgetNs = lowCoreSatb
-                                ? HELIX_SATB_RAGGED_WAIT_BUDGET_LOW_CORE_NS
-                                : HELIX_SATB_RAGGED_WAIT_BUDGET_NS;
+    // Law 1 (Busy-Spin Elimination Without Parallel Partner):
+    // Scale the ragged SATB soft-wait budget continuously by effective CPU
+    // capacity: strictly 0 ns on <= 1.0 vCPU (one zero-spin probe succeeds if
+    // already clean, else immediately falls back to Final-Mark STW without
+    // burning CFS quota in micro-yield loops), 40 us at 2.0 vCPU, 250 us at 4+.
+    uint32_t effCpuMilli = HelixMemoryControl_EffectiveCpuMilli(&heap->memCtrl);
+    uint64_t waitBudgetNs = HelixPolicy_ComputeSpinBudgetNs(
+        effCpuMilli, HELIX_SATB_RAGGED_WAIT_BUDGET_LOW_CORE_NS,
+        HELIX_SATB_RAGGED_WAIT_BUDGET_NS);
     uint64_t diagThreshSatb = HelixSynchronizer_DiagSlowStwNs();
     uint64_t diagStartNs = Time_current_nanos();
     uint32_t lastUnacked = 0U;
@@ -1682,7 +1685,8 @@ static bool helix_runRaggedSatbPreDrain(HelixHeap *heap, bool callerIsMutator) {
             }
             HelixMutatorThreads_UnlockRead();
 
-            if (unackedPending == 0U || unmanagedPending > 0U) {
+            if (unackedPending == 0U || unmanagedPending > 0U ||
+                waitBudgetNs == 0ULL) {
                 break;
             }
             bool budgetExpired =

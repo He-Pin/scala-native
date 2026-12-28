@@ -438,10 +438,12 @@ register_case 43 0 "HelixPolicy PoolFilter & TtspBackoff --64 (zero-FN filter/fi
 register_case 44 0 "HelixPolicy PoolFilter & TtspBackoff --32 (32-bit zero-FN filter/final-mark/timeout)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_STW_TTSP_FILTER_MODEL=1 --32 --arch i386
 register_case 44 0 "HelixPolicy MultiRunPreempt --64 (Old-dominated multi-run anti-thrash)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_MULTIRUN_PREEMPT_MODEL=1
 register_case 45 0 "HelixPolicy MultiRunPreempt --32 (32-bit Old-dominated multi-run anti-thrash)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_MULTIRUN_PREEMPT_MODEL=1 --32 --arch i386
+register_case 46 0 "HelixPolicy CpuScaling --64 (Laws 0-8 continuous millicore & oversub)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CPU_SCALING_MODEL=1
+register_case 47 0 "HelixPolicy CpuScaling --32 (32-bit Laws 0-8 continuous millicore & oversub)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CPU_SCALING_MODEL=1 --32 --arch i386
 register_case 55 0 "HelixBackingStore & Micro-Regions --64 (No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" "" --drop-unused-functions
 register_case 55 0 "HelixBackingStore & Micro-Regions --32 (32-bit No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" "" --drop-unused-functions --32 --arch i386
-register_case 60 0 "HelixMemoryControl (Cgroup/SoftMax/Grow/OldHeadroom/MaxYoung)" "cbmc_memory_control_harness.c" "" --drop-unused-functions
-register_case 60 0 "HelixPlatformPolicy & HelixFramePacing (6 platforms/budgets/VSync)" "cbmc_platform_frame_harness.c" "" --drop-unused-functions
+register_case 60 0 "HelixMemoryControl (Cgroup/SoftMax/Grow/OldHeadroom/MaxYoung/CpuMilli)" "cbmc_memory_control_harness.c" "" --drop-unused-functions
+register_case 60 0 "HelixPlatformPolicy & HelixFramePacing (6 platforms/budgets/CpuMilli/VSync)" "cbmc_platform_frame_harness.c" "" --drop-unused-functions
 register_case 26 1 "HelixSimd/Bitmap/CompressedRefs/LockWord (Shift=3, 8B)" "cbmc_simd_bitmap_refs_harness.c" "$SIMD_UNWIND" --drop-unused-functions -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=3
 register_case 26 1 "HelixSimd/Bitmap/CompressedRefs/LockWord (Shift=4, 16B)" "cbmc_simd_bitmap_refs_harness.c" "$SIMD_UNWIND" --drop-unused-functions -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=4
 register_case 29 1 "HelixFreqSketch & SketchHalve64B (256B/64B aging & saturation)" "cbmc_simd_bitmap_refs_harness.c" "$SKETCH_UNWIND" --drop-unused-functions -DHELIX_CBMC_SKETCH_MODEL=1 -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=3

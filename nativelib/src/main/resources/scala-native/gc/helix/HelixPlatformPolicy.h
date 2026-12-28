@@ -93,13 +93,38 @@ void HelixPlatform_ComputeThreadBudget(const HelixPlatformStrategy *strategy,
                                        int *outNormalThreads,
                                        int *outChasingThreads);
 
+// Continuous millicore-parameterized thread budget (`cpuMilli in [50..64000]`).
+// Guarantees `normal == chasing == 1` (zero helper spawns) whenever
+// `cpuMilli <= 1000` (0.25c..1.0c) without explicit overrides.
+void HelixPlatform_ComputeThreadBudgetForCpuMilli(
+    const HelixPlatformStrategy *strategy, uint32_t cpuMilli, int perfProcs,
+    bool isEco, int envGcThreads, int compileGcThreads, int *outNormalThreads,
+    int *outChasingThreads);
+
 uint64_t HelixPlatform_WorkerSpinParkNs(const HelixPlatformStrategy *strategy,
                                         bool isEco, bool ecoBoostActive,
                                         int workerId, int normalGcThreads,
                                         int chasingGcThreads);
 
+// Continuous millicore worker spin-park budget: strictly 0 ns for
+// `effectiveCpuMilli <= 2000` (<= 2.0 effective cores), ramping linearly across
+// `(2000, 4000)` to full strategy budget at `>= 4000` so oversubscribed or
+// fractional-core containers never burn CPU spinning between GC phases.
+uint64_t HelixPlatform_WorkerSpinParkNsForCpuMilli(
+    const HelixPlatformStrategy *strategy, bool isEco, bool ecoBoostActive,
+    int workerId, int normalGcThreads, int chasingGcThreads,
+    uint32_t effectiveCpuMilli);
+
 uint64_t HelixPlatform_StwJoinSpinNs(const HelixPlatformStrategy *strategy,
                                      bool isEco, bool ecoBoostActive);
+
+// Continuous millicore STW helper join spin budget: strictly 0 ns for
+// `effectiveCpuMilli <= 1000` (Law of Busy-Spin Elimination), ramping linearly
+// across `(1000, 2000)` to full strategy budget at `>= 2000`.
+uint64_t
+HelixPlatform_StwJoinSpinNsForCpuMilli(const HelixPlatformStrategy *strategy,
+                                       bool isEco, bool ecoBoostActive,
+                                       uint32_t effectiveCpuMilli);
 
 uint32_t HelixPlatform_ComputeDecayWarmFloor(
     const HelixPlatformStrategy *strategy, bool isEco, bool aggressive,

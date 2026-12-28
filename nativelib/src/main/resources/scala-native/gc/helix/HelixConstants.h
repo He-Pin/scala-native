@@ -403,6 +403,25 @@ _Static_assert(
 // Maximum GC workers (including chasing mode burst workers).
 #define HELIX_MAX_GC_THREADS 64
 
+// Continuous CPU capacity representation in millicores (1 core = 1000 mCPU)
+// so fractional container quotas (e.g. 0.25 vCPU = 250 mCPU) and dynamic
+// oversubscription attenuation scale smoothly without ad-hoc integer
+// thresholds.
+#define HELIX_CPU_MILLI_PER_CORE 1000U
+#define HELIX_CPU_MILLI_MIN 50U // 0.05 vCPU liveness floor (prevents div-by-0)
+#define HELIX_CPU_MILLI_MAX                                                    \
+    ((uint32_t)HELIX_MAX_GC_THREADS * HELIX_CPU_MILLI_PER_CORE)
+// Cap oversubscription attenuation at 75% (retaining >= 25% of quota or
+// HELIX_CPU_MILLI_MIN) so extreme noisy-neighbor spikes never stall liveness.
+#define HELIX_OVERSUB_MAX_PENALTY_PERMILLE 750U
+// Ignore <= 20% single-phase CPU-vs-wall variance so quiet personal devices
+// experience strictly 0 oversubscription penalty (zero false throttling).
+#define HELIX_STARVE_DEADBAND_PERMILLE 200U
+// Live container CPU quota re-probe & oversubscription sampling cadences (ns).
+#define HELIX_CPU_QUOTA_REPROBE_INTERVAL_NS 2000000000ULL // 2.0 s
+#define HELIX_OVERSUB_PROBE_INTERVAL_NS 50000000ULL       // 50 ms (cpu.stat)
+#define HELIX_PROC_STAT_PROBE_INTERVAL_NS 500000000ULL    // 500 ms (/proc/stat)
+
 // Minimum free regions kept reserved for emergency copying/promotion.
 #define HELIX_MIN_FREE_RESERVE_REGIONS 2
 

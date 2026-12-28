@@ -395,6 +395,110 @@ uint32_t HelixPolicy_MaxConcurrentCopyAssist(int resolvedNprocs,
                                              uint32_t activeWorkers,
                                              bool chasingMode);
 
+// =============================================================================
+// Continuous CPU-Capacity, Container-Quota & Oversubscription Scaling Engine
+// =============================================================================
+// Single pure-integer source of truth replacing scattered hardcoded core-count
+// thresholds across Helix GC. Parameterized by effective CPU capacity in
+// millicores `m in [HELIX_CPU_MILLI_MIN (50), HELIX_CPU_MILLI_MAX (64000)]`
+// (1000 mCPU = 1.0 vCPU; e.g. 250 = 0.25 vCPU container, 1000 = 1 vCPU VM,
+// 64000 = 64-core server), attenuated smoothly by live container CFS
+// throttling, hypervisor steal time, and cross-OS execution starvation.
+//
+// All functions are pure integer arithmetic (zero floats, zero OS calls, zero
+// locks), bit-precisely verified on 32-bit and 64-bit via CBMC and proved
+// unboundedly in Lean 4 (`HelixCpuScaling.lean`).
+
+// Law 0 (Effective Capacity Attenuation):
+//   m_eff = max(HELIX_CPU_MILLI_MIN,
+//               clamp(quotaMilli, 50, 64000) * (1000 - clamp(penaltyPm, 0,
+//               750)) / 1000)
+// Quiet personal devices observe `penaltyPm == 0` -> exact identity
+// `m_eff == quotaMilli` (zero overhead, zero false throttling).
+uint32_t HelixPolicy_ComputeEffectiveCpuMilli(uint32_t quotaCpuMilli,
+                                              uint32_t oversubPenaltyPermille);
+
+// Combines container CFS throttle, hypervisor steal, and execution-starvation
+// EWMA into a single bounded oversubscription penalty in `[0, 750]`.
+uint32_t HelixPolicy_ComputeOversubPenaltyPermille(uint32_t cfsThrottlePermille,
+                                                   uint32_t stealPermille,
+                                                   uint32_t starveEwmaPermille);
+
+// Universal cross-OS execution-starvation sensor from a non-blocking
+// single-thread phase's wall vs thread-CPU durations, with a 200 permille
+// deadband so normal personal-device jitter yields strictly 0 penalty.
+uint32_t HelixPolicy_ComputeExecutionStarvePermille(uint64_t wallNs,
+                                                    uint64_t cpuNs);
+
+// Law 1 (Busy-Spin Elimination Without Parallel Partner):
+//   - m <= 1000 (<= 1.0 vCPU): strictly 0 (no second core exists to make
+//     partner progress; spinning wastes CPU/CFS quota and inflates TTSP).
+//   - 1000 < m <= 2000: linear ramp `0 -> twoCoreBudget`.
+//   - 2000 < m < 4000: linear ramp `twoCoreBudget -> fullCoreBudget`.
+//   - m >= 4000: `fullCoreBudget`.
+uint64_t HelixPolicy_ComputeSpinBudgetNs(uint32_t effectiveCpuMilli,
+                                         uint64_t twoCoreBudget,
+                                         uint64_t fullCoreBudget);
+
+// Law 2 (Continuous TTSP Event-Wait Safety-Net Timeout):
+// Smoothly interpolates base/max timeout across `effectiveCpuMilli` (giving
+// single/fractional-core mutators wider preemption headroom without hrtimer
+// storms, and tightening smoothly above 2.0 vCPUs).
+uint64_t
+HelixPolicy_ComputeTtspWaitTimeoutNsForCpuMilli(uint32_t targetYields,
+                                                uint32_t effectiveCpuMilli);
+
+// Law 3 (Fractional-Core-Exact GC CPU Intensity Closed Loop):
+// Computes `deltaGcCpuNs / (deltaWallNs * min(activeMutators, m_eff/1000))`
+// in permille [0..1000] with overflow-safe 64-bit math, fixing the 4x
+// denominator distortion on 0.25 vCPU containers.
+uint32_t HelixPolicy_ComputeGcIntensityPermille(uint64_t deltaGcCpuNs,
+                                                uint64_t deltaWallNs,
+                                                size_t activeMutators,
+                                                uint32_t effectiveCpuMilli);
+
+// Law 4 (CPU-Proportional Mutator Assist Leaky-Bucket Window):
+// Scales per-10ms assist CPU window linearly by `effectiveCpuMilli / 1000`
+// with a bounded liveness floor (`minTicks`) so fractional containers never
+// over-issue assist CPU past 50% of their real quota.
+uint64_t HelixPolicy_ComputeAssistWindowBudgetTicks(uint32_t effectiveCpuMilli,
+                                                    uint64_t ticksPerCore,
+                                                    uint64_t minTicks);
+
+// Law 5 (Core-Headroom-Conserving Concurrent Copy-Assist Cap):
+//   - `activeWorkers == 0` -> 1 (liveness guarantee).
+//   - `effectiveCpuMilli <= 1000` -> 0 (single GC thread already saturates
+//     100% of available CPU/quota; extra copy-assisters amplify context
+//     switches and CFS multi-thread burst-burn).
+//   - `chasingMode` -> spare cores above `activeWorkers`, capped at 2.
+//   - `!chasingMode` and `m > 1000` -> 1 on (1.0c, 1.5c), 2 on >= 1.5c.
+uint32_t HelixPolicy_ComputeMaxConcurrentCopyAssistForCpuMilli(
+    uint32_t effectiveCpuMilli, uint32_t activeWorkers, bool chasingMode);
+
+// Law 6 (Active Region Pool Physical Concurrency Stripe Ceiling):
+// Bounds contention-adaptive pool stripes to physical parallel CAS actors
+// (`1` on `m <= 1000`, next-pow2(`ceil(m/1000)`) up to 16), eliminating
+// multi-stripe tail fragmentation on 0.25c-1c containers.
+uint32_t HelixPolicy_ComputeCpuStripeCap(uint32_t effectiveCpuMilli,
+                                         bool isGcCopyPool);
+
+// Law 7 (STW Helper Wakeup Gating Under Low Effective Capacity):
+// Prevents STW phases from blocking in `cond_wait` on a CFS-preempted cold
+// helper when effective capacity cannot sustain parallel STW dispatch.
+bool HelixPolicy_ShouldRunStwParallelHelpers(uint32_t effectiveCpuMilli,
+                                             int normalGcThreads,
+                                             int envGcThreads,
+                                             bool heavyRescueOrScrub);
+
+// Law 8 (CFS-Throttle & Severe-Oversubscription Background Overhead Deferral):
+// Defers speculative zero-page pre-touch and non-urgent idle decay while the
+// container is actively CFS-throttled (`cfsThrottlePm > 0`) or severely
+// oversubscribed (`oversubPm >= 350`) AND memory headroom is healthy.
+bool HelixPolicy_ShouldDeferBackgroundOverhead(uint32_t cfsThrottlePermille,
+                                               uint32_t oversubPenaltyPermille,
+                                               uint32_t freeHostMemPermille,
+                                               uint32_t memoryPressureFloorPm);
+
 bool HelixPolicy_IsAgedOrPromotingSurvivor(uint8_t regionAge,
                                            uint8_t tenuringThreshold,
                                            uint32_t edenWeightPm);
@@ -446,10 +550,9 @@ static inline uint64_t HelixPolicy_RegionIdFilterBit(uint32_t regionId) {
 uint32_t HelixPolicy_ComputeFinalMarkRegionUnits(uint32_t committed,
                                                  uint32_t pinnedRegions);
 
-// Bounded event-wait safety-net timeout (ns) for TTSP straggler parking:
-// starts at 50 us (60 us on <=2-vCPU hosts) and backs off gently up to 120 us
-// (150 us on <=2-vCPU hosts) so periodic hrtimer wakeups do not steal slices
-// from CFS-preempted mutators without introducing long tail timeout stalls.
+// Legacy boolean-parameter wrapper delegating to
+// `HelixPolicy_ComputeTtspWaitTimeoutNsForCpuMilli` (preserved for unit/CBMC
+// compatibility; production callers MUST pass continuous `effectiveCpuMilli`).
 uint64_t HelixPolicy_ComputeTtspWaitTimeoutNs(uint32_t targetYields,
                                               bool lowCore);
 

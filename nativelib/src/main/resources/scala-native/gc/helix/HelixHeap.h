@@ -1725,6 +1725,25 @@ HelixActivePool_MaxStripesFor(const HelixHeap *heap,
     if (maxAllowed > HELIX_ACTIVE_REGION_STRIPES) {
         maxAllowed = HELIX_ACTIVE_REGION_STRIPES;
     }
+    // Law 6 (Active Pool Physical Concurrency Coupling):
+    // Once host/container CPU capacity is resolved, cap active pool stripes to
+    // physical parallel CAS actors (e.g. 1 stripe on 0.25c..1.0c containers,
+    // eliminating 4-8x active-region tail fragmentation), while never dropping
+    // below the active NUMA socket floor (`numaNodeCount`).
+    if (heap != NULL && atomic_load_explicit(&heap->threadCountsResolved,
+                                             memory_order_acquire)) {
+        uint32_t cpuCap = HelixPolicy_ComputeCpuStripeCap(
+            HelixMemoryControl_EffectiveCpuMilli(&heap->memCtrl),
+            pool->poolClass == HELIX_POOL_CLASS_GC_COPY);
+        uint32_t numaFloor =
+            heap->numaNodeCount > 1U ? heap->numaNodeCount : 1U;
+        if (cpuCap < numaFloor) {
+            cpuCap = numaFloor;
+        }
+        if (maxAllowed > cpuCap) {
+            maxAllowed = cpuCap;
+        }
+    }
     return maxAllowed;
 }
 
