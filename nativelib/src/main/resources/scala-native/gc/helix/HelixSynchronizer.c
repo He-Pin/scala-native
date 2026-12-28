@@ -1645,7 +1645,9 @@ void HelixSynchronizer_Init(void) {
 //   >2-core non-Linux hosts to avoid Darwin XNU timer slop; 15 us / 30 us on
 //   >2-core Linux where targeted FUTEX_WAKE wakes in microseconds without
 //   starving CFS-preempted mutators; 5 us / 15 us on <=2-vCPU containers).
-// - HELIX_STW_TTSP_WAIT_TIMEOUT_*: safety-net event-wait timeout.
+// - Event-wait safety-net timeout is computed via
+//   `HelixPolicy_ComputeTtspWaitTimeoutNs` (50-60 us base, backing off up to
+//   120-150 us).
 #define HELIX_STW_RESUME_SPIN_ITERS 512U
 #define HELIX_STW_RESUME_SPIN_LOW_CORE_ITERS 32U
 #define HELIX_STW_POLL_SPIN_SMALL_NS 5000ULL
@@ -1655,8 +1657,6 @@ void HelixSynchronizer_Init(void) {
 #define HELIX_STW_POLL_SPIN_NS 250000ULL
 #define HELIX_STW_POLL_SPIN_MAX_ITERS 65536U
 #define HELIX_STW_BACKOFF_SLEEP_NS 10000L
-#define HELIX_STW_TTSP_WAIT_TIMEOUT_NS 50000ULL
-#define HELIX_STW_TTSP_WAIT_TIMEOUT_LOW_CORE_NS 60000ULL
 
 static inline bool helixStwIsLowCore(void) {
     return atomic_load_explicit(&helixHeap.threadCountsResolved,
@@ -1741,6 +1741,34 @@ void HelixSynchronizer_YieldForPendingStw(void) {
         thread_yield();
 #else
         struct timespec ts = {0, 100000L};
+        (void)nanosleep(&ts, NULL);
+#endif
+    }
+#endif
+}
+
+void HelixSynchronizer_YieldWhileStwActive(void) {
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    MutatorThread *self = currentMutatorThread;
+    if (self != NULL &&
+        atomic_load_explicit(&self->state, memory_order_relaxed) ==
+            GC_MutatorThreadState_Managed) {
+        scalanative_GC_yield();
+        return;
+    }
+    // Non-STW background VM operations (e.g. physical-page decay `madvise`)
+    // hold zero locks and pause briefly in 50 us slices (bounded to 4 ms)
+    // while `stopThreads == true` so they do not contend on the OS kernel VM
+    // lock against STW `YieldPointTrap_arm` / `YieldPointTrap_disarm`.
+    for (uint32_t step = 0U; step < 80U; step++) {
+        if (!atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                  memory_order_acquire)) {
+            break;
+        }
+#if defined(_WIN32)
+        thread_yield();
+#else
+        struct timespec ts = {0, 50000L};
         (void)nanosleep(&ts, NULL);
 #endif
     }
@@ -1970,6 +1998,7 @@ static void acquireCommonLocked(bool callerIsMutator)
     uint64_t lastReap = 0;
     uint32_t pollSpins = 0U;
     uint32_t pollYields = 0U;
+    uint32_t targetYields = 0U;
     uint32_t firstActive = 0U;
     uint32_t mutatorCount = 0U;
     uint64_t pollSpinStartNs = 0ULL;
@@ -1997,12 +2026,6 @@ static void acquireCommonLocked(bool callerIsMutator)
         lowCore ? HELIX_STW_POLL_SPIN_SMALL_NS : HELIX_STW_POLL_SPIN_NS;
     uint64_t totalSpinCapNs = lowCore ? HELIX_STW_POLL_SPIN_SMALL_TOTAL_CAP_NS
                                       : HELIX_STW_POLL_SPIN_NS;
-#endif
-#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) &&                            \
-    (defined(__linux__) || defined(HELIX_APPLE_HAS_OS_SYNC_WAIT))
-    uint64_t ttspWaitTimeoutNs = lowCore
-                                     ? HELIX_STW_TTSP_WAIT_TIMEOUT_LOW_CORE_NS
-                                     : HELIX_STW_TTSP_WAIT_TIMEOUT_NS;
 #endif
     atomic_store_explicit(&helixHeap.lastStwJoinWaitNs, 0ULL,
                           memory_order_relaxed);
@@ -2077,6 +2100,7 @@ static void acquireCommonLocked(bool callerIsMutator)
             pollSpins = (totalSpinAccumNs < totalSpinCapNs)
                             ? 0U
                             : HELIX_STW_POLL_SPIN_MAX_ITERS;
+            targetYields = 0U;
             scanCursor = scanCursor->next;
             continue;
         }
@@ -2153,6 +2177,7 @@ static void acquireCommonLocked(bool callerIsMutator)
                 HelixSynchronizer_AsymmetricHeavyBarrier();
                 timedTarget = NULL;
                 curTargetStartNs = 0ULL;
+                targetYields = 0U;
                 scanCursor = helixMutatorThreads;
                 continue;
             }
@@ -2231,11 +2256,14 @@ static void acquireCommonLocked(bool callerIsMutator)
                     pollSpins = (totalSpinAccumNs < totalSpinCapNs)
                                     ? 0U
                                     : HELIX_STW_POLL_SPIN_MAX_ITERS;
+                    targetYields = 0U;
                     scanCursor = target->next;
                     continue;
                 }
+                uint64_t waitTimeoutNs =
+                    HelixPolicy_ComputeTtspWaitTimeoutNs(targetYields, lowCore);
 #if defined(__linux__)
-                struct timespec ts = {0, (long)ttspWaitTimeoutNs};
+                struct timespec ts = {0, (long)waitTimeoutNs};
                 int savedErrno = errno;
                 (void)syscall(SYS_futex, &g_helixTtspEpoch, FUTEX_WAIT_PRIVATE,
                               ttspEpoch, &ts, NULL, 0);
@@ -2248,7 +2276,7 @@ static void acquireCommonLocked(bool callerIsMutator)
                     (void)os_sync_wait_on_address_with_timeout(
                         (void *)&g_helixTtspEpoch, (uint64_t)ttspEpoch,
                         sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE,
-                        OS_CLOCK_MACH_ABSOLUTE_TIME, ttspWaitTimeoutNs);
+                        OS_CLOCK_MACH_ABSOLUTE_TIME, waitTimeoutNs);
                     errno = savedErrno;
                     didEventWait = true;
                 }
@@ -2258,11 +2286,13 @@ static void acquireCommonLocked(bool callerIsMutator)
             }
             if (didEventWait) {
                 pollYields++;
+                targetYields++;
             } else {
                 helixStwShortBackoff(pollYields++);
             }
         }
 #else
+        (void)targetYields;
         helixStwShortBackoff(pollYields++);
 #endif
     }
@@ -2581,6 +2611,7 @@ void HelixSynchronizer_NotifyMutatorSafepoint(const void *mutatorThread) {
     (void)mutatorThread;
 }
 void HelixSynchronizer_YieldForPendingStw(void) {}
+void HelixSynchronizer_YieldWhileStwActive(void) {}
 
 static void stAcquireTraceBeginLocked(void) HELIX_REQUIRES(synchronizerLock) {
     if (UNLIKELY(HelixTrace_IsRecording())) {

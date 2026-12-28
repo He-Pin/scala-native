@@ -832,6 +832,7 @@ typedef struct HelixStwFinalMarkRegionsState {
     atomic_uint_fast32_t reclaimCount;
     atomic_uint_fast32_t emptyReclaimed;
     atomic_uint_fast32_t leafHitRegions;
+    atomic_uint_fast32_t pinnedRegions;
 } HelixStwFinalMarkRegionsState;
 
 static inline void helix_lockWeakSlots(HelixHeap *heap) {

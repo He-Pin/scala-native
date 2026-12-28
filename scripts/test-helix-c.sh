@@ -247,6 +247,7 @@ done < <(
   echo "$ROOT/nativelib/src/main/resources/scala-native/staticSections.c"
   echo "$ROOT/nativelib/src/main/resources/scala-native/externalThreadStack.c"
   echo "$ROOT/nativelib/src/main/resources/scala-native/nativeMemory.c"
+  echo "$ROOT/nativelib/src/main/resources/scala-native/StackTrace.c"
   find "$ROOT/nativelib/src/main/resources/scala-native/gc/helix" \
        "$ROOT/nativelib/src/main/resources/scala-native/gc/shared" \
        -name '*.c' | grep -v 'SafepointPollTrampoline' | sort

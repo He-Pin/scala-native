@@ -1857,6 +1857,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->youngClimberOffsetPermille, 0);
     atomic_init(&heap->lastYoungPinnedRegions, 0U);
     atomic_init(&heap->lastYoungEmptyRegions, 0U);
+    atomic_init(&heap->lastFinalMarkPinnedRegions, 0U);
     atomic_init(&heap->activeYoungToSpaceReserve, 0U);
     atomic_init(&heap->activeOldGroupToSpaceReserve, 0U);
     atomic_init(&heap->youngFallbackPromoted, false);
@@ -2510,6 +2511,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->lastYoungPinnedRegions, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastYoungEmptyRegions, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastFinalMarkPinnedRegions, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastYoungAllocatedRegions,
                           atomic_load_explicit(&heap->youngAllocatedRegions,
@@ -5264,6 +5267,50 @@ void HelixHeap_DeferFreeYoungBatchSTW(HelixHeap *heap,
     mutex_unlock(&heap->regionLock);
 }
 
+static uint64_t helixCollectActivePoolSlotMask(const HelixHeap *heap) {
+    uint64_t mask = 0ULL;
+    const HelixActiveRegionPool *pools[5] = {
+        &heap->activeOldCopyPool, &heap->activeOldLeafCopyPool,
+        &heap->activeSurvivorCopyPool, &heap->activePinnedPool,
+        &heap->activeRawPtrPool};
+    for (uint32_t p = 0U; p < 5U; p++) {
+        for (uint32_t s = 0U; s < HELIX_ACTIVE_REGION_STRIPES; s++) {
+            uint32_t rid =
+                atomic_load_explicit(&pools[p]->slots[s], memory_order_acquire);
+            if (rid != UINT32_MAX) {
+                mask |= HelixPolicy_RegionIdFilterBit(rid);
+            }
+        }
+    }
+    for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
+        uint32_t rid = atomic_load_explicit(&heap->activeSurvivorByAge[a],
+                                            memory_order_acquire);
+        if (rid != UINT32_MAX) {
+            mask |= HelixPolicy_RegionIdFilterBit(rid);
+        }
+    }
+    const HelixMediumSuperPool *medPools[2] = {&heap->activeMediumPool,
+                                               &heap->activeMediumLeafPool};
+    for (uint32_t p = 0U; p < 2U; p++) {
+        if (atomic_load_explicit(&medPools[p]->activeMask,
+                                 memory_order_acquire) == 0U) {
+            continue;
+        }
+        for (uint32_t s = 0U; s < HELIX_MEDIUM_POOL_SLOTS; s++) {
+            uint32_t headId = atomic_load_explicit(
+                &medPools[p]->slots[s].headId, memory_order_acquire);
+            if (headId != UINT32_MAX) {
+                for (uint32_t off = 0U; off < HELIX_MEDIUM_SUPER_SPAN; off++) {
+                    if (headId <= UINT32_MAX - off) {
+                        mask |= HelixPolicy_RegionIdFilterBit(headId + off);
+                    }
+                }
+            }
+        }
+    }
+    return mask;
+}
+
 void HelixHeap_DeferFreeOldBatchSTW(HelixHeap *heap, const uint32_t *regionIds,
                                     uint32_t count) {
     if (count == 0U || regionIds == NULL) {
@@ -5271,18 +5318,28 @@ void HelixHeap_DeferFreeOldBatchSTW(HelixHeap *heap, const uint32_t *regionIds,
     }
     // Clear active copy/medium/pinned/raw-ptr pool slots BEFORE acquiring
     // `regionLock` (matching `HelixHeap_DeferFreeRegionSTW` lock ordering).
+    // Pre-index currently occupied pool slots into a zero-false-negative
+    // 64-bit filter so multi-hundred-region Final-Mark STW batches avoid
+    // scanning all 8 pools per region.
+    uint64_t activePoolMask =
+        (count > 1U) ? helixCollectActivePoolSlotMask(heap) : ~0ULL;
     for (uint32_t k = 0U; k < count; k++) {
         uint32_t regionId = regionIds[k];
         atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[regionId],
                               HELIX_CSET_NONE, memory_order_release);
-        HelixActivePool_ClearRegion(&heap->activeOldCopyPool, regionId);
-        HelixActivePool_ClearRegion(&heap->activeOldLeafCopyPool, regionId);
-        HelixActivePool_ClearRegion(&heap->activeSurvivorCopyPool, regionId);
-        HelixMediumPool_ClearRegion(&heap->activeMediumPool, regionId);
-        HelixMediumPool_ClearRegion(&heap->activeMediumLeafPool, regionId);
-        HelixHeap_ClearSurvivorAgeRegion(heap, regionId);
-        HelixActivePool_ClearRegion(&heap->activePinnedPool, regionId);
-        HelixActivePool_ClearRegion(&heap->activeRawPtrPool, regionId);
+        if (UNLIKELY(activePoolMask != 0ULL &&
+                     (activePoolMask &
+                      HelixPolicy_RegionIdFilterBit(regionId)) != 0ULL)) {
+            HelixActivePool_ClearRegion(&heap->activeOldCopyPool, regionId);
+            HelixActivePool_ClearRegion(&heap->activeOldLeafCopyPool, regionId);
+            HelixActivePool_ClearRegion(&heap->activeSurvivorCopyPool,
+                                        regionId);
+            HelixMediumPool_ClearRegion(&heap->activeMediumPool, regionId);
+            HelixMediumPool_ClearRegion(&heap->activeMediumLeafPool, regionId);
+            HelixHeap_ClearSurvivorAgeRegion(heap, regionId);
+            HelixActivePool_ClearRegion(&heap->activePinnedPool, regionId);
+            HelixActivePool_ClearRegion(&heap->activeRawPtrPool, regionId);
+        }
     }
 
     uint32_t oldDec = 0U;

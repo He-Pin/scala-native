@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <malloc.h>
 #else // Unix
+#include <errno.h>
 #include <sys/resource.h>
 #include <sys/mman.h>
 #include <signal.h>
@@ -149,6 +150,82 @@ void scalanative_StackOverflowGuards_reset() {
 }
 
 #else // Unix
+
+static void writeStderrBytes(const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(STDERR_FILENO, buf + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+static size_t appendSigStr(char *buf, size_t cap, size_t pos, const char *str) {
+    size_t len = strlen(str);
+    if (pos >= cap || len == 0) {
+        return pos;
+    }
+    size_t avail = cap - pos;
+    size_t copyLen = len < avail ? len : avail;
+    memcpy(buf + pos, str, copyLen);
+    return pos + copyLen;
+}
+
+static size_t appendSigUnsigned(char *buf, size_t cap, size_t pos,
+                                size_t value) {
+    char digits[24];
+    size_t n = 0;
+    do {
+        digits[sizeof(digits) - 1 - n] = (char)('0' + (value % 10));
+        value /= 10;
+        n++;
+    } while (value != 0 && n < sizeof(digits));
+    if (pos >= cap) {
+        return pos;
+    }
+    size_t avail = cap - pos;
+    size_t copyLen = n < avail ? n : avail;
+    memcpy(buf + pos, digits + (sizeof(digits) - n), copyLen);
+    return pos + copyLen;
+}
+
+static size_t appendSigSigned(char *buf, size_t cap, size_t pos, int value) {
+    unsigned int mag;
+    if (value < 0) {
+        pos = appendSigStr(buf, cap, pos, "-");
+        mag = (unsigned int)(-(value + 1)) + 1U;
+    } else {
+        mag = (unsigned int)value;
+    }
+    return appendSigUnsigned(buf, cap, pos, (size_t)mag);
+}
+
+static size_t appendSigPtr(char *buf, size_t cap, size_t pos, const void *ptr) {
+    uintptr_t value = (uintptr_t)ptr;
+    static const char kHex[16] = {'0', '1', '2', '3', '4', '5', '6', '7',
+                                  '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
+    char digits[sizeof(uintptr_t) * 2];
+    size_t n = 0;
+    do {
+        digits[sizeof(digits) - 1 - n] = kHex[value & 0xFU];
+        value >>= 4;
+        n++;
+    } while (value != 0);
+    pos = appendSigStr(buf, cap, pos, "0x");
+    if (pos >= cap) {
+        return pos;
+    }
+    size_t avail = cap - pos;
+    size_t copyLen = n < avail ? n : avail;
+    memcpy(buf + pos, digits + (sizeof(digits) - n), copyLen);
+    return pos + copyLen;
+}
+
 static struct sigaction *resolvePreviousSignalHandler(int sig) {
     static struct sigaction previousSignalHandlers[2];
     switch (sig) {
@@ -156,12 +233,18 @@ static struct sigaction *resolvePreviousSignalHandler(int sig) {
         return &previousSignalHandlers[0];
     case SIGBUS:
         return &previousSignalHandlers[1];
-    default:
-        fprintf(stderr,
-                "%s StackOverflowHandler does not define handler "
-                "for %d signal\n",
-                SN_ERROR_PREFIX, sig);
+    default: {
+        char msg[160];
+        size_t pos = 0;
+        pos = appendSigStr(msg, sizeof(msg), pos, SN_ERROR_PREFIX);
+        pos =
+            appendSigStr(msg, sizeof(msg), pos,
+                         " StackOverflowHandler does not define handler for ");
+        pos = appendSigSigned(msg, sizeof(msg), pos, sig);
+        pos = appendSigStr(msg, sizeof(msg), pos, " signal\n");
+        writeStderrBytes(msg, pos);
         _exit(sig);
+    }
     }
 }
 
@@ -186,8 +269,15 @@ static void protectStackGuardPage() {
     // They fault as soon as it is closed, and the handler opens it again.
     scalanative_StackOverflowGuards_setGuardOpen(&currentThreadInfo, false);
     if (mprotect(stackGuardStart(), stackGuardLength(), PROT_NONE) == -1) {
-        perror(SN_FATAL_ERROR_MSG("StackOverflowHandler guard "
-                                  "protection failed"));
+        int err = errno;
+        char msg[160];
+        size_t pos = 0;
+        pos = appendSigStr(msg, sizeof(msg), pos,
+                           SN_FATAL_ERROR_MSG("StackOverflowHandler guard "
+                                              "protection failed (errno="));
+        pos = appendSigSigned(msg, sizeof(msg), pos, err);
+        pos = appendSigStr(msg, sizeof(msg), pos, ")\n");
+        writeStderrBytes(msg, pos);
         // _exit rather than exit: reachable from the signal handler.
         _exit(EXIT_FAILURE);
     }
@@ -197,8 +287,15 @@ static void unprotectStackGuardPage() {
         return;
     if (mprotect(stackGuardStart(), stackGuardLength(),
                  PROT_READ | PROT_WRITE) == -1) {
-        perror(SN_FATAL_ERROR_MSG("StackOverflowHandler guard "
-                                  "unprotection failed"));
+        int err = errno;
+        char msg[160];
+        size_t pos = 0;
+        pos = appendSigStr(msg, sizeof(msg), pos,
+                           SN_FATAL_ERROR_MSG("StackOverflowHandler guard "
+                                              "unprotection failed (errno="));
+        pos = appendSigSigned(msg, sizeof(msg), pos, err);
+        pos = appendSigStr(msg, sizeof(msg), pos, ")\n");
+        writeStderrBytes(msg, pos);
         // _exit rather than exit: reachable from the signal handler.
         _exit(EXIT_FAILURE);
     }
@@ -240,8 +337,9 @@ static void setupStackOverflowGuards() {
         if (tryGrowStack()) {
             return setupStackOverflowGuards();
         } else {
-            fprintf(stderr, "%s Cannot setup StackOverflowGuards handler\n",
-                    SN_ERROR_PREFIX);
+            const char *msg =
+                SN_ERROR_PREFIX " Cannot setup StackOverflowGuards handler\n";
+            writeStderrBytes(msg, strlen(msg));
             // _exit rather than exit: reachable from the signal handler.
             _exit(EXIT_FAILURE);
         }
@@ -253,10 +351,15 @@ static void setupStackOverflowGuards() {
 }
 
 static void stackOverflowHandler(int sig, siginfo_t *info, void *context) {
-    if (isSelfSentSignal(info))
+    int savedErrno = errno;
+    if (isSelfSentSignal(info)) {
+        errno = savedErrno;
         return;
-    if (scalanative_ImplicitNullChecks_handle(info, context))
+    }
+    if (scalanative_ImplicitNullChecks_handle(info, context)) {
+        errno = savedErrno;
         return;
+    }
     ThreadInfo threadInfo = currentThreadInfo;
     bool threadInfoInitialized = threadInfo.stackSize != 0 &&
                                  threadInfo.stackBottom && threadInfo.stackTop;
@@ -266,7 +369,7 @@ static void stackOverflowHandler(int sig, siginfo_t *info, void *context) {
     switch (sig) {
     case SIGSEGV:
     case SIGBUS:;
-        void *faultAddr = info->si_addr;
+        void *faultAddr = info != NULL ? info->si_addr : NULL;
         /* Fault outside this thread's stack (e.g. in delimcc heap fragment or
          * allocator) must not be treated as stack overflow. Otherwise we
          * mis-report "Unrecoverable StackOverflow" and exit.
@@ -310,11 +413,13 @@ static void stackOverflowHandler(int sig, siginfo_t *info, void *context) {
             if (threadInfo.stackSize < threadInfo.maxStackSize) {
                 if (tryGrowStack()) {
                     setupStackOverflowGuards();
+                    errno = savedErrno;
                     return;
                 }
             }
             // Let the exception be thrown after polling
             setPendingStackOverflow(true);
+            errno = savedErrno;
             return;
         } else if (isInRange(faultAddr, threadInfo.stackGuardPage,
                              (void *)(char *)threadInfo.stackTop -
@@ -322,18 +427,30 @@ static void stackOverflowHandler(int sig, siginfo_t *info, void *context) {
                    currentThreadInfo.pendingStackOverflowException) {
             // Unrecoverable if stack overflow is detected somewhere above
             // current stack top
-            fprintf(stderr,
-                    "%s Unrecoverable StackOverflow error in %s "
-                    "thread, stack size = %zuKB\n",
-                    SN_ERROR_PREFIX, threadInfo.isMainThread ? "main" : "user",
-                    threadInfo.stackSize / 1024);
+            char msg[192];
+            size_t pos = 0;
+            pos = appendSigStr(msg, sizeof(msg), pos, SN_ERROR_PREFIX);
+            pos = appendSigStr(msg, sizeof(msg), pos,
+                               " Unrecoverable StackOverflow error in ");
+            pos = appendSigStr(msg, sizeof(msg), pos,
+                               threadInfo.isMainThread ? "main" : "user");
+            pos = appendSigStr(msg, sizeof(msg), pos, " thread, stack size = ");
+            pos = appendSigUnsigned(msg, sizeof(msg), pos,
+                                    threadInfo.stackSize / 1024);
+            pos = appendSigStr(msg, sizeof(msg), pos, "KB\n");
+            writeStderrBytes(msg, pos);
             StackTrace_PrintStackTrace();
             _exit(sig);
         } else if (faultAddr == NULL) {
-            fprintf(stderr,
-                    "%s Unrecoverable NullPointerException in %s "
-                    "thread\n",
-                    SN_ERROR_PREFIX, threadInfo.isMainThread ? "main" : "user");
+            char msg[160];
+            size_t pos = 0;
+            pos = appendSigStr(msg, sizeof(msg), pos, SN_ERROR_PREFIX);
+            pos = appendSigStr(msg, sizeof(msg), pos,
+                               " Unrecoverable NullPointerException in ");
+            pos = appendSigStr(msg, sizeof(msg), pos,
+                               threadInfo.isMainThread ? "main" : "user");
+            pos = appendSigStr(msg, sizeof(msg), pos, " thread\n");
+            writeStderrBytes(msg, pos);
             StackTrace_PrintStackTrace();
             _exit(sig);
         }
@@ -348,6 +465,7 @@ static void stackOverflowHandler(int sig, siginfo_t *info, void *context) {
                                 : (void *)previousSignalHandler->sa_handler;
             if (handler != SIG_DFL && handler != SIG_IGN &&
                 handler != SIG_ERR && handler != stackOverflowHandler) {
+                errno = savedErrno;
                 if (isSigAction) {
                     return previousSignalHandler->sa_sigaction(sig, info,
                                                                context);
@@ -356,8 +474,18 @@ static void stackOverflowHandler(int sig, siginfo_t *info, void *context) {
                 }
             }
         }
-        fprintf(stderr, "%s Unhandled signal %d, si_addr=%p\n", SN_ERROR_PREFIX,
-                sig, info->si_addr);
+        {
+            char msg[160];
+            size_t pos = 0;
+            pos = appendSigStr(msg, sizeof(msg), pos, SN_ERROR_PREFIX);
+            pos = appendSigStr(msg, sizeof(msg), pos, " Unhandled signal ");
+            pos = appendSigSigned(msg, sizeof(msg), pos, sig);
+            pos = appendSigStr(msg, sizeof(msg), pos, ", si_addr=");
+            pos = appendSigPtr(msg, sizeof(msg), pos,
+                               info != NULL ? info->si_addr : NULL);
+            pos = appendSigStr(msg, sizeof(msg), pos, "\n");
+            writeStderrBytes(msg, pos);
+        }
         StackTrace_PrintStackTrace();
         // _exit rather than exit: exit() is not async-signal-safe, and would
         // run shutdown hooks on a spawned thread that can deadlock on a GC lock
@@ -373,7 +501,9 @@ static size_t sigHandlerStackSize() {
     // accommodate XSAVE-class CPU state; modern libcs expose this via
     // `sysconf(_SC_SIGSTKSZ)`. Use whichever is larger so `sigaltstack`
     // does not return `ENOMEM`.
-    size_t size = (size_t)SIGSTKSZ;
+    const size_t minAltStack = 32768U;
+    size_t size =
+        (size_t)SIGSTKSZ > minAltStack ? (size_t)SIGSTKSZ : minAltStack;
 #ifdef _SC_SIGSTKSZ
     long runtimeSize = sysconf(_SC_SIGSTKSZ);
     if (runtimeSize > 0 && (size_t)runtimeSize > size) {

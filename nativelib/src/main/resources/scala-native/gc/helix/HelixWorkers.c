@@ -1564,13 +1564,8 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
     case HELIX_TASK_STW_SCRUB_PINNED:
     case HELIX_TASK_STW_PRUNE_SPECIALS:
     case HELIX_TASK_STW_RELOCATE_ROOTS:
+    case HELIX_TASK_STW_FINAL_MARK_REGIONS:
         return clampUsefulThreads(workUnits);
-    case HELIX_TASK_STW_FINAL_MARK_REGIONS: {
-        // 128 regions per STW worker balances parallel descriptor & pinBitmap
-        // scanning against OS wakeup latency on large multi-GiB heaps.
-        size_t units = workUnits > 0U ? ((workUnits + 127U) / 128U) : 1U;
-        return clampUsefulThreads(units);
-    }
     case HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES: {
         // Post-Final-Mark pre-TAMS `allocBitmap &= liveBitmap` pruning across
         // Old + surviving Young/Survivor regions + sequential SIMD

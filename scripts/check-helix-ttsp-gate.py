@@ -104,6 +104,12 @@ _NUMERIC_DIAG_KEYS: Set[str] = {
     "abort",
     "drains",
     "steals",
+    "satb",
+    "vt",
+    "defer",
+    "defCount",
+    "fmUnits",
+    "empty",
 }
 _COMPATIBLE_SUB_TAGS: Dict[str, Set[str]] = {
     "young_stw": {"HELIX_DIAG_IY", "HELIX_DIAG_FY", "HELIX_DIAG_RY"},
@@ -466,7 +472,8 @@ def classify_diag_event(ev: Dict[str, Any]) -> str:
 
     if sub_tag == "HELIX_DIAG_IY":
         roots_ms = _as_float(sub.get("roots", 0.0))
-        if roots_ms >= 0.40:
+        prep_ms = _as_float(sub.get("prep", 0.0))
+        if roots_ms >= 0.40 or (roots_ms > prep_ms and roots_ms >= 0.05):
             return "WORK_INIT_YOUNG_ROOTS"
         return "WORK_INIT_YOUNG_PREP"
 
@@ -1932,6 +1939,29 @@ def run_self_test() -> int:
         assert ms["heap_free_clean_bytes"] == 16777216, ms
         assert ms["runtime_buffers_bytes"] == 480160 and ms["runtime_buffers_peak_bytes"] == 481280, ms
         assert ms["process_rss_bytes"] == 2527404032 and ms["other_native_bytes"] == 0, ms
+
+        # 8c. Verify [HELIX_DIAG_FM] parsing and sub-0.40ms [HELIX_DIAG_IY]
+        #     roots-vs-prep attribution.
+        fm_err = tdir / "fm_iy.stderr.log"
+        fm_err.write_text(
+            "[HELIX_DIAG_STW] phase=old_mark_stw total=0.420ms ttsp=0.002ms work=0.418ms "
+            "(preRel=0.418 disarm=0.000 wake=0.000 post=0.000 woke=0 | arm=0.000 heavy=0.000 poll=0.001 firstAct=0/4)\n"
+            "[HELIX_DIAG_FM] total=0.415ms satb=0.010ms vt=0.002ms weak=0.003ms "
+            "regions=0.030ms defer=0.370ms fmUnits=2 defCount=640 empty=640 committed=1024\n"
+            "[HELIX_DIAG_STW] phase=young_stw total=0.230ms ttsp=0.010ms work=0.220ms "
+            "(preRel=0.220 disarm=0.000 wake=0.000 post=0.000 woke=2 | arm=0.000 heavy=0.000 poll=0.009 firstAct=0/8)\n"
+            "[HELIX_DIAG_IY] total=0.218ms prep=0.008ms roots=0.205ms cset=0.005ms\n"
+            "[HELIX_DIAG_STW] phase=young_stw total=0.250ms ttsp=0.010ms work=0.240ms "
+            "(preRel=0.240 disarm=0.000 wake=0.000 post=0.000 woke=2 | arm=0.000 heavy=0.000 poll=0.009 firstAct=0/8)\n"
+            "[HELIX_DIAG_IY] total=0.238ms prep=0.180ms roots=0.054ms cset=0.004ms\n"
+        )
+        fm_diag = parse_diag_stderr(fm_err)
+        assert fm_diag["diag_parse_errors"] == 0, fm_diag
+        assert fm_diag["causes"].get("WORK_OLD_MARK_STW") == 1, fm_diag["causes"]
+        assert fm_diag["causes"].get("WORK_INIT_YOUNG_ROOTS") == 1, fm_diag["causes"]
+        assert fm_diag["causes"].get("WORK_INIT_YOUNG_PREP") == 1, fm_diag["causes"]
+        fm_sub = [e["sub"] for e in fm_diag["stw_diags"] if e.get("sub", {}).get("tag") == "HELIX_DIAG_FM"]
+        assert len(fm_sub) == 1 and fm_sub[0]["defCount"] == 640 and abs(fm_sub[0]["defer"] - 0.37) < 1e-6, fm_sub
 
         # 9. On Linux, verify LD_PRELOAD sysconf + sched_getaffinity shim live
         if sys.platform.startswith("linux") and (

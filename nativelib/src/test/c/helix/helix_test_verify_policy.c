@@ -8109,6 +8109,7 @@ NOINLINE void test_pinned_vt_convergence_root_gate_and_pthread_handoff(void) {
         &helixHeap.oldTriggerMinRegions, memory_order_acquire);
     GC_ObjectTracerFn *savedTracer =
         atomic_load_explicit(&helixHeap.objectTracer, memory_order_acquire);
+    atomic_store_explicit(&helixHeap.objectTracer, NULL, memory_order_release);
     helixHeap.maxPromotionAge = 8U;
     atomic_store_explicit(&helixHeap.tenuringThreshold, 8U,
                           memory_order_release);
@@ -8373,4 +8374,506 @@ NOINLINE void test_pinned_vt_convergence_root_gate_and_pthread_handoff(void) {
     printf("  [Test 109] PASS (pinned-Young 3-cycle convergence, zero-lag "
            "youngCleanHandle fast path, runtimeClassPool clamping, STW root "
            "gate & movable StableRef pthread handoff OK)\n");
+}
+
+// =============================================================================
+// Test 111: Lock-Free Async-Signal-Safe StackTrace Formatter, 3-Tier Symbol
+//           Fallback (Zero Dropped Frames), Reentrancy Guard & 4-Thread TSan
+// =============================================================================
+#include "StackTrace.h"
+
+#ifndef _WIN32
+static SN_ThreadLocal int test111ReentrantFd = -1;
+static SN_ThreadLocal int test111ReentrantHookHits = 0;
+
+static void test111ReentrantStepHook(int stepIndex) {
+    if (stepIndex == 1 && test111ReentrantFd >= 0) {
+        test111ReentrantHookHits++;
+        int savedErr = errno;
+        errno = EBUSY;
+        // Simulate nested signal handler re-entering StackTrace on same thread:
+        // must detect g_stackTraceOwner == selfTag immediately, write 0 bytes,
+        // preserve errno, and leave outer walk intact.
+        StackTrace_PrintStackTraceToFd(test111ReentrantFd);
+        assert(errno == EBUSY);
+        errno = savedErr;
+    }
+}
+
+static size_t test111ReadAllFd(int fd, char *buf, size_t cap) {
+    assert(lseek(fd, 0, SEEK_SET) == 0);
+    size_t total = 0U;
+    while (total + 1U < cap) {
+        ssize_t n = read(fd, buf + total, cap - 1U - total);
+        if (n > 0) {
+            total += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    buf[total] = '\0';
+    return total;
+}
+
+static size_t test111CountSubstr(const char *hay, const char *needle) {
+    size_t c = 0U;
+    size_t nlen = strlen(needle);
+    const char *p = hay;
+    while ((p = strstr(p, needle)) != NULL) {
+        c++;
+        p += nlen;
+    }
+    return c;
+}
+
+static void *test111ConcurrentWorker(void *arg) {
+    int fd = *(const int *)arg;
+    HelixTestMockFrame localFrames[4] = {
+        {0x401000U, 0, "_SM11app.Worker$D4stepE", 0x18U, -1, NULL, 0U},
+        {0x402000U, 0, "app_bin+0x2000", 0U, -1, NULL, 0U},
+        {0x403000U, -1, NULL, 0U, 0, "c_runtime_entry", 0x44U},
+        {0x404abcU, -1, NULL, 0U, -1, NULL, 0U},
+    };
+    helixTestConfigureMockUnwind(localFrames, 4, NULL);
+    for (int iter = 0; iter < 24; iter++) {
+        StackTrace_PrintStackTraceToFd(fd);
+    }
+    helixTestConfigureMockUnwind(NULL, 0, NULL);
+    return NULL;
+}
+#endif
+
+NOINLINE void test_stacktrace_signal_safe_formatter_and_fallback(void) {
+    printf("[Test 111] Lock-Free Async-Signal-Safe StackTrace Formatter, "
+           "3-Tier Fallback & Reentrancy Guard...\n");
+#ifdef _WIN32
+    StackTrace_PrintStackTraceToFd(-1);
+    printf("  [Test 111] PASS (Windows negative-fd guard OK)\n");
+#else
+    // 1. 3-tier resolution + same-thread signal reentrancy + errno
+    // preservation:
+    //    - Frame 0: SCALANATIVE_SYMBOL_TABLE hit with non-zero offset
+    //    - Frame 1: module+0x<rva> hit with offset == 0 + nested reentrancy!
+    //    - Frame 2: get_proc_name_by_ip miss -> cursor get_proc_name fallback
+    //    - Frame 3: both miss -> raw 0x<hex_pc> fallback (ZERO dropped frames!)
+    {
+        HelixTestMockFrame frames[4] = {
+            {0x550010U, 0, "_SM16scala.AppObject$D4mainE", 0x2cU, -1, NULL, 0U},
+            {0x550080U, 0, "my_service+0x8080", 0U, -1, NULL, 0U},
+            {0x550120U, -1, NULL, 0U, 0, "dladdr_cursor_fallback", 0xcU},
+            {0x7f00deadU, -1, NULL, 0U, -1, NULL, 0U},
+        };
+        FILE *outerTmp = tmpfile();
+        FILE *innerTmp = tmpfile();
+        assert(outerTmp != NULL && innerTmp != NULL);
+        int outerFd = fileno(outerTmp);
+        int innerFd = fileno(innerTmp);
+        test111ReentrantFd = innerFd;
+        test111ReentrantHookHits = 0;
+
+        helixTestConfigureMockUnwind(frames, 4, test111ReentrantStepHook);
+        errno = EAGAIN;
+        StackTrace_PrintStackTraceToFd(outerFd);
+        assert(errno == EAGAIN);
+        assert(test111ReentrantHookHits == 1);
+        test111ReentrantFd = -1;
+        helixTestConfigureMockUnwind(NULL, 0, NULL);
+
+        char innerBuf[128];
+        assert(test111ReadAllFd(innerFd, innerBuf, sizeof(innerBuf)) == 0U);
+
+        char outerBuf[2048];
+        size_t n = test111ReadAllFd(outerFd, outerBuf, sizeof(outerBuf));
+        assert(n > 0U);
+        const char *expected = "\tat _SM16scala.AppObject$D4mainE+0x2c\n"
+                               "\tat my_service+0x8080\n"
+                               "\tat dladdr_cursor_fallback+0xc\n"
+                               "\tat 0x7f00dead\n";
+        assert(strcmp(outerBuf, expected) == 0);
+        fclose(innerTmp);
+        fclose(outerTmp);
+    }
+
+    // 2. Exact MaxFrames (128) boundary, 131-frame summary, and 5000-step
+    //    runaway cycle cap (4096 -> "... and 3968+ more").
+    {
+        FILE *tmp128 = tmpfile();
+        assert(tmp128 != NULL);
+        helixTestConfigureMockUnwind(NULL, 128, NULL);
+        StackTrace_PrintStackTraceToFd(fileno(tmp128));
+        char *buf = (char *)malloc(65536U);
+        assert(buf != NULL);
+        assert(test111ReadAllFd(fileno(tmp128), buf, 65536U) > 0U);
+        assert(test111CountSubstr(buf, "\tat ") == 128U);
+        assert(strstr(buf, "... and ") == NULL);
+        fclose(tmp128);
+
+        FILE *tmp131 = tmpfile();
+        assert(tmp131 != NULL);
+        helixTestConfigureMockUnwind(NULL, 131, NULL);
+        StackTrace_PrintStackTraceToFd(fileno(tmp131));
+        assert(test111ReadAllFd(fileno(tmp131), buf, 65536U) > 0U);
+        assert(test111CountSubstr(buf, "\tat ") == 128U);
+        assert(strstr(buf, "\t... and 3 more\n") != NULL);
+        fclose(tmp131);
+
+        FILE *tmp5000 = tmpfile();
+        assert(tmp5000 != NULL);
+        helixTestConfigureMockUnwind(NULL, 5000, NULL);
+        StackTrace_PrintStackTraceToFd(fileno(tmp5000));
+        assert(test111ReadAllFd(fileno(tmp5000), buf, 65536U) > 0U);
+        assert(test111CountSubstr(buf, "\tat ") == 128U);
+        assert(strstr(buf, "\t... and 3968+ more\n") != NULL);
+        fclose(tmp5000);
+
+        helixTestConfigureMockUnwind(NULL, 0, NULL);
+        free(buf);
+    }
+
+    // 3. 4-thread TSan concurrent contention on shared fd: zero torn lines.
+    {
+        FILE *tmpMt = tmpfile();
+        assert(tmpMt != NULL);
+        int fd = fileno(tmpMt);
+        pthread_t th[4];
+        for (int i = 0; i < 4; i++) {
+            assert(pthread_create(&th[i], NULL, test111ConcurrentWorker, &fd) ==
+                   0);
+        }
+        for (int i = 0; i < 4; i++) {
+            assert(pthread_join(th[i], NULL) == 0);
+        }
+        char *buf = (char *)malloc(65536U);
+        assert(buf != NULL);
+        size_t n = test111ReadAllFd(fd, buf, 65536U);
+        fclose(tmpMt);
+        assert(n > 0U && buf[n - 1U] == '\n');
+        size_t lineCount = 0U;
+        const char *p = buf;
+        while (*p != '\0') {
+            assert(*p == '\t');
+            const char *nl = strchr(p, '\n');
+            assert(nl != NULL);
+            for (const char *c = p + 1; c < nl; c++) {
+                assert(*c != '\t');
+            }
+            lineCount++;
+            p = nl + 1;
+        }
+        assert(lineCount == 4U * 24U * 4U);
+        free(buf);
+    }
+    printf("  [Test 111] PASS (3-tier symbol/PC fallback, 0 dropped frames, "
+           "reentrancy guard, 128/4096 caps & 4-thread TSan contention OK)\n");
+#endif
+}
+
+// =============================================================================
+// [Test 112] Active-pool 64-bit filter zero-false-negative clearing, TTAS
+//            pool clears, lock-free zero-gap `HelixHeap_ClearRecycledGaps`,
+//            `RetireBuffersEx`, `YieldWhileStwActive`, Final-Mark region
+//            worker sizing, and bounded TTSP timeout policy verification
+// =============================================================================
+static _Atomic(uintptr_t) test110PinRoot = 0U;
+
+static NOINLINE void test110_allocAndPinIntoRoot(void) {
+    TestNode *pNode = allocNode(11001ULL);
+    assert(pNode != NULL);
+    scalanative_GC_helix_pin(pNode);
+    atomic_store_explicit(&test110PinRoot, (uintptr_t)pNode,
+                          memory_order_release);
+}
+
+static NOINLINE void test110_verifyPoolFilterAndGaps(void) {
+    // 3. `HelixHeap_DeferFreeOldBatchSTW` active-pool 64-bit filter soundness
+    //    across all 8 pools including 4x Medium Super-Region interior
+    //    constituents (on a clean isolated live Old/Medium region batch).
+    quiesceBgGcBegin();
+    {
+        HelixRegion *oldA =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_OLD, 0U, true);
+        HelixRegion *oldB =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_OLD, 0U, true);
+        HelixRegion *oldKeep =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_OLD, 0U, true);
+        HelixRegion *medHead = HelixHeap_AllocHumongousRegions(
+            &helixHeap, HELIX_MEDIUM_SUPER_SPAN);
+        assert(oldA != NULL && oldB != NULL && oldKeep != NULL &&
+               medHead != NULL);
+
+        uint32_t idA = oldA->id;
+        uint32_t idB = oldB->id;
+        uint32_t idKeep = oldKeep->id;
+        uint32_t idMedHead = medHead->id;
+        uint32_t idMedConstituent = idMedHead + 2U;
+
+        // Place test IDs into active copy/survivor/pinned/raw/medium slots.
+        atomic_store_explicit(&helixHeap.activeOldCopyPool.slots[1], idA,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.activeOldCopyPool.slots[2], idKeep,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.activeOldLeafCopyPool.slots[3], idB,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.activeSurvivorCopyPool.slots[4], idA,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.activePinnedPool.slots[5], idB,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.activeRawPtrPool.slots[6], idA,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.activeSurvivorByAge[2], idB,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.activeSurvivorByAge[3], idKeep,
+                              memory_order_release);
+
+        mutex_lock(&helixHeap.activeMediumPool.lock);
+        helixHeap.activeMediumPool.slots[0].cursor = HelixRegion_Base(
+            helixHeap.heapBase, helixHeap.regionShift, idMedHead);
+        helixHeap.activeMediumPool.slots[0].limit =
+            helixHeap.activeMediumPool.slots[0].cursor +
+            (size_t)HELIX_MEDIUM_SUPER_SPAN * helixHeap.regionSize;
+        atomic_store_explicit(&helixHeap.activeMediumPool.slots[0].headId,
+                              idMedHead, memory_order_release);
+        atomic_fetch_or_explicit(&helixHeap.activeMediumPool.activeMask, 1U,
+                                 memory_order_release);
+        mutex_unlock(&helixHeap.activeMediumPool.lock);
+
+        // Defer-free batch includes `idA`, `idB`, and ALL 4 constituents of
+        // `medHead` (specifically testing constituent-based medium clear too).
+        uint32_t batch[2 + HELIX_MEDIUM_SUPER_SPAN];
+        batch[0] = idA;
+        batch[1] = idB;
+        batch[2] = idMedConstituent; // put interior constituent first!
+        uint32_t bPos = 3U;
+        for (uint32_t k = 0U; k < HELIX_MEDIUM_SUPER_SPAN; k++) {
+            if (idMedHead + k != idMedConstituent) {
+                batch[bPos++] = idMedHead + k;
+            }
+        }
+        assert(bPos == 2U + HELIX_MEDIUM_SUPER_SPAN);
+
+        HelixHeap_DeferFreeOldBatchSTW(&helixHeap, batch, bPos);
+
+        // Every deferred region MUST be cleared from every active pool, while
+        // `idKeep` (not in batch) MUST remain untouched.
+        assert(atomic_load_explicit(&helixHeap.activeOldCopyPool.slots[1],
+                                    memory_order_acquire) == UINT32_MAX);
+        assert(atomic_load_explicit(&helixHeap.activeOldCopyPool.slots[2],
+                                    memory_order_acquire) == idKeep);
+        assert(atomic_load_explicit(&helixHeap.activeOldLeafCopyPool.slots[3],
+                                    memory_order_acquire) == UINT32_MAX);
+        assert(atomic_load_explicit(&helixHeap.activeSurvivorCopyPool.slots[4],
+                                    memory_order_acquire) == UINT32_MAX);
+        assert(atomic_load_explicit(&helixHeap.activePinnedPool.slots[5],
+                                    memory_order_acquire) == UINT32_MAX);
+        assert(atomic_load_explicit(&helixHeap.activeRawPtrPool.slots[6],
+                                    memory_order_acquire) == UINT32_MAX);
+        assert(atomic_load_explicit(&helixHeap.activeSurvivorByAge[2],
+                                    memory_order_acquire) == UINT32_MAX);
+        assert(atomic_load_explicit(&helixHeap.activeSurvivorByAge[3],
+                                    memory_order_acquire) == idKeep);
+        assert(atomic_load_explicit(&helixHeap.activeMediumPool.slots[0].headId,
+                                    memory_order_acquire) == UINT32_MAX);
+        assert(atomic_load_explicit(&helixHeap.activeMediumPool.activeMask,
+                                    memory_order_acquire) == 0U);
+
+        // Clean up `idKeep` and return all deferred test regions cleanly.
+        HelixActivePool_ClearRegion(&helixHeap.activeOldCopyPool, idKeep);
+        HelixHeap_ClearSurvivorAgeRegion(&helixHeap, idKeep);
+        HelixHeap_DeferFreeOldBatchSTW(&helixHeap, &idKeep, 1U);
+        HelixHeap_FinishDeferredReclaim(&helixHeap, batch, bPos, true);
+        HelixHeap_FinishDeferredReclaim(&helixHeap, &idKeep, 1U, true);
+    }
+
+    // 4. `HelixHeap_ClearRecycledGaps` lock-free zero-gap fast path & slow
+    //    clear path + `RetireBuffersEx` + `YieldWhileStwActive` smoke check.
+    {
+        HelixHeap_ClearRecycledGaps(&helixHeap);
+        assert(atomic_load_explicit(&helixHeap.recycledGapHint,
+                                    memory_order_acquire) == 0U);
+        assert(atomic_load_explicit(&helixHeap.recycledGapBytes,
+                                    memory_order_acquire) == 0U);
+        assert(atomic_load_explicit(&helixHeap.recycledGapMisses,
+                                    memory_order_acquire) == 0U);
+        // Second call hits the lock-free zero-gap fast path cleanly.
+        HelixHeap_ClearRecycledGaps(&helixHeap);
+
+        // Push a real gap on a live region and verify ClearRecycledGaps wipes
+        // all 4 indicators when non-empty.
+        HelixRegion *gapReg =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_YOUNG, 0U, true);
+        assert(gapReg != NULL);
+        uintptr_t gBase = HelixRegion_Base(helixHeap.heapBase,
+                                           helixHeap.regionShift, gapReg->id);
+        assert(HelixHeap_PushRecycledGapSTW(
+            &helixHeap, gapReg->id, gBase,
+            gBase + helixHeap.tlabMinRefillSize * 2U));
+        atomic_store_explicit(&helixHeap.recycledGapMisses, 2U,
+                              memory_order_release);
+        assert(atomic_load_explicit(&helixHeap.recycledGapHint,
+                                    memory_order_acquire) >= 1U);
+        HelixHeap_ClearRecycledGaps(&helixHeap);
+        assert(helixHeap.recycledGapCount == 0U);
+        assert(atomic_load_explicit(&helixHeap.recycledGapHint,
+                                    memory_order_acquire) == 0U);
+        assert(atomic_load_explicit(&helixHeap.recycledGapBytes,
+                                    memory_order_acquire) == 0U);
+        assert(atomic_load_explicit(&helixHeap.recycledGapMisses,
+                                    memory_order_acquire) == 0U);
+        HelixHeap_DeferFreeRegionSTW(&helixHeap, gapReg->id);
+        HelixHeap_FinishDeferredReclaim(&helixHeap, &gapReg->id, 1U, false);
+
+        // `RetireBuffersEx(self, false)` preserves activeYoungPool slot while
+        // retiring thread-local TLAB; `RetireBuffersEx(self, true)` clears it.
+        if (currentMutatorThread != NULL) {
+            uint32_t sentinelRid = 4242U;
+            atomic_store_explicit(&helixHeap.activeYoungPool.slots[0],
+                                  sentinelRid, memory_order_release);
+            currentMutatorThread->tlab.regionId = sentinelRid;
+            currentMutatorThread->tlab.spanStart = 0U;
+            currentMutatorThread->tlab.cursor = 0U;
+            currentMutatorThread->tlab.limit = 0U;
+            HelixMutatorThread_RetireBuffersEx(currentMutatorThread, false);
+            assert(currentMutatorThread->tlab.regionId == UINT32_MAX);
+            assert(atomic_load_explicit(&helixHeap.activeYoungPool.slots[0],
+                                        memory_order_acquire) == sentinelRid);
+
+            currentMutatorThread->tlab.regionId = sentinelRid;
+            HelixMutatorThread_RetireBuffersEx(currentMutatorThread, true);
+            assert(currentMutatorThread->tlab.regionId == UINT32_MAX);
+            assert(atomic_load_explicit(&helixHeap.activeYoungPool.slots[0],
+                                        memory_order_acquire) == UINT32_MAX);
+        }
+
+        // Non-STW `YieldWhileStwActive` returns immediately when !stopThreads.
+        HelixSynchronizer_YieldIfStwActive();
+        HelixSynchronizer_YieldWhileStwActive();
+    }
+    quiesceBgGcEnd();
+}
+
+NOINLINE void test_pool_filter_recycled_gap_fastpath_and_ttsp_policy(void) {
+    printf("[Test 112] Active-pool filter, TTAS pool clear, zero-gap "
+           "ClearRecycledGaps, Final-Mark sizing & TTSP backoff policy...\n");
+
+    // 1. Pure policy verification: RegionIdFilterBit,
+    //    ComputeFinalMarkRegionUnits, and TtspWaitTimeoutNs across edge ranges.
+    {
+        uint64_t mask = 0ULL;
+        for (uint32_t id = 0U; id < 1024U; id += 17U) {
+            uint64_t bit = HelixPolicy_RegionIdFilterBit(id);
+            assert(bit != 0ULL && (bit & (bit - 1ULL)) == 0ULL);
+            mask |= bit;
+        }
+        for (uint32_t id = 0U; id < 1024U; id += 17U) {
+            assert((mask & HelixPolicy_RegionIdFilterBit(id)) != 0ULL);
+        }
+        // Boundary super-region head near UINT32_MAX must not wrap or miss.
+        uint32_t hiHead = UINT32_MAX - 3U;
+        uint64_t hiMask = 0ULL;
+        for (uint32_t off = 0U; off < HELIX_MEDIUM_SUPER_SPAN; off++) {
+            if (hiHead <= UINT32_MAX - off) {
+                hiMask |= HelixPolicy_RegionIdFilterBit(hiHead + off);
+            }
+        }
+        for (uint32_t off = 0U; off < HELIX_MEDIUM_SUPER_SPAN; off++) {
+            if (hiHead <= UINT32_MAX - off) {
+                assert((hiMask & HelixPolicy_RegionIdFilterBit(hiHead + off)) !=
+                       0ULL);
+            }
+        }
+
+        // Roofline-calibrated Final-Mark STW region worker sizing.
+        assert(HelixPolicy_ComputeFinalMarkRegionUnits(0U, 0U) == 0U);
+        assert(HelixPolicy_ComputeFinalMarkRegionUnits(0U, 100U) == 0U);
+        assert(HelixPolicy_ComputeFinalMarkRegionUnits(1U, 0U) == 1U);
+        assert(HelixPolicy_ComputeFinalMarkRegionUnits(1024U, 0U) == 1U);
+        assert(HelixPolicy_ComputeFinalMarkRegionUnits(1024U, 1U) == 1U);
+        assert(HelixPolicy_ComputeFinalMarkRegionUnits(1024U, 16U) == 1U);
+        assert(HelixPolicy_ComputeFinalMarkRegionUnits(1024U, 256U) == 3U);
+        assert(HelixPolicy_ComputeFinalMarkRegionUnits(1024U, 1024U) == 9U);
+        assert(HelixPolicy_ComputeFinalMarkRegionUnits(4095U, 0U) == 1U);
+        assert(HelixPolicy_ComputeFinalMarkRegionUnits(4096U, 0U) == 2U);
+        assert(HelixPolicy_ComputeFinalMarkRegionUnits(8192U, 0U) == 4U);
+        assert(HelixPolicy_ComputeFinalMarkRegionUnits(256U, 256U) == 3U);
+        assert(HelixPolicy_ComputeFinalMarkRegionUnits(UINT32_MAX, 0U) ==
+               2097152U);
+        assert(HelixPolicy_ComputeFinalMarkRegionUnits(
+                   UINT32_MAX, UINT32_MAX) == 35651584U);
+
+        // Bounded TTSP futex safety-net timeout schedule and saturation.
+        const uint64_t expectedMulti[5] = {50000ULL, 100000ULL, 120000ULL,
+                                           120000ULL, 120000ULL};
+        const uint64_t expectedLow[5] = {60000ULL, 120000ULL, 150000ULL,
+                                         150000ULL, 150000ULL};
+        for (uint32_t y = 0U; y < 5U; y++) {
+            assert(HelixPolicy_ComputeTtspWaitTimeoutNs(y, false) ==
+                   expectedMulti[y]);
+            assert(HelixPolicy_ComputeTtspWaitTimeoutNs(y, true) ==
+                   expectedLow[y]);
+        }
+        assert(HelixPolicy_ComputeTtspWaitTimeoutNs(UINT32_MAX, false) ==
+               120000ULL);
+        assert(HelixPolicy_ComputeTtspWaitTimeoutNs(UINT32_MAX, true) ==
+               150000ULL);
+    }
+
+    // 2. TTAS load-before-CAS `HelixActivePool_ClearRegion` &
+    //    `HelixHeap_ClearSurvivorAgeRegion`: exact match clearing without
+    //    perturbing unrelated slots.
+    {
+        HelixActiveRegionPool pool;
+        HelixActivePool_Init(&pool);
+        atomic_store_explicit(&pool.slots[0], 11U, memory_order_release);
+        atomic_store_explicit(&pool.slots[5], 22U, memory_order_release);
+        atomic_store_explicit(&pool.slots[15], 11U, memory_order_release);
+        HelixActivePool_ClearRegion(&pool, 99U); // miss
+        assert(atomic_load_explicit(&pool.slots[0], memory_order_acquire) ==
+               11U);
+        assert(atomic_load_explicit(&pool.slots[5], memory_order_acquire) ==
+               22U);
+        assert(atomic_load_explicit(&pool.slots[15], memory_order_acquire) ==
+               11U);
+        HelixActivePool_ClearRegion(&pool, 11U); // hit 2 slots
+        assert(atomic_load_explicit(&pool.slots[0], memory_order_acquire) ==
+               UINT32_MAX);
+        assert(atomic_load_explicit(&pool.slots[5], memory_order_acquire) ==
+               22U);
+        assert(atomic_load_explicit(&pool.slots[15], memory_order_acquire) ==
+               UINT32_MAX);
+    }
+
+    test110_verifyPoolFilterAndGaps();
+
+    // 5. End-to-end Old GC Final-Mark pinned-region hint roundtrip:
+    //    baseline -> pin stamps hint -> live Old GC preserves >= 1 -> dropping
+    //    root + Old GC clears back to baseline.
+    scrubStackFrame();
+    HelixCollector_CollectOld(&helixHeap, true);
+    uint32_t pinsBefore = atomic_load_explicit(
+        &helixHeap.lastFinalMarkPinnedRegions, memory_order_acquire);
+
+    atomic_store_explicit(&test110PinRoot, 0U, memory_order_release);
+    scalanative_GC_add_roots(&test110PinRoot, &test110PinRoot + 1);
+    test110_allocAndPinIntoRoot();
+    assert(atomic_load_explicit(&helixHeap.lastFinalMarkPinnedRegions,
+                                memory_order_acquire) >= 1U);
+    scrubStackFrame();
+    HelixCollector_CollectOld(&helixHeap, true);
+    assert(atomic_load_explicit(&helixHeap.lastFinalMarkPinnedRegions,
+                                memory_order_acquire) >= 1U);
+
+    atomic_store_explicit(&test110PinRoot, 0U, memory_order_release);
+    scalanative_GC_remove_roots(&test110PinRoot, &test110PinRoot + 1);
+    scrubStackFrame();
+    HelixCollector_CollectOld(&helixHeap, true);
+    assert(atomic_load_explicit(&helixHeap.lastFinalMarkPinnedRegions,
+                                memory_order_acquire) == pinsBefore);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    printf("  [Test 112] PASS (active-pool 64-bit filter, TTAS pool clear, "
+           "zero-gap ClearRecycledGaps, Final-Mark sizing, RetireBuffersEx & "
+           "TTSP policy OK)\n");
 }

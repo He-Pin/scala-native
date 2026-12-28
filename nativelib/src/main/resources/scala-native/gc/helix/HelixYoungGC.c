@@ -2367,7 +2367,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     // Retire mutator TLABs so new allocations go to fresh non-CSet Young
     // regions, and clear stale shared Survivor To-Space region before CSet
     // selection.
-    HelixMutatorThreads_ForEach(t) { HelixMutatorThread_RetireBuffers(t); }
+    HelixMutatorThreads_ForEach(t) {
+        HelixMutatorThread_RetireBuffersEx(t, false);
+    }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
     HelixActivePool_ResetSlots(&heap->activeRawPtrPool);
     HelixActivePool_ResetSlots(&heap->activeSurvivorCopyPool);

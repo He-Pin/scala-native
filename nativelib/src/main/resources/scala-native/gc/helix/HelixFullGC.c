@@ -534,7 +534,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     GCHooks_markStarted();
 
     HelixMutatorThreads_ForEach(t) {
-        HelixMutatorThread_RetireBuffers(t);
+        HelixMutatorThread_RetireBuffersEx(t, false);
         HelixBarrier_FlushMutatorSatb(heap, t);
         t->oldLvbBuf.count = 0U;
     }

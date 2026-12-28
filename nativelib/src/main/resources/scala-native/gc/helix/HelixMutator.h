@@ -484,6 +484,8 @@ void HelixMutatorThread_Reap(MutatorThread *thread);
 void HelixMutatorThread_FlushTlabMetrics(MutatorThread *thread);
 uintptr_t HelixMutatorThread_AlignTlabForSnapshot(MutatorThread *thread,
                                                   size_t alignment);
+void HelixMutatorThread_RetireBuffersEx(MutatorThread *thread,
+                                        bool clearActiveYoungPool);
 void HelixMutatorThread_RetireBuffers(MutatorThread *thread);
 uint64_t HelixMutatorThread_AllocatedBytesExact(const MutatorThread *thread);
 uint64_t HelixMutatorThread_AllocatedBytesRacy(const MutatorThread *thread);

@@ -4,7 +4,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 #include <wchar.h>
 #include "platform/unwind.h"
@@ -24,9 +23,14 @@
 // `<module>+0x<rva>`, which can be resolved offline, e.g. with the PDB.
 static int moduleOffsetName(DWORD64 ip, char *buffer, size_t length,
                             size_t *offset) {
+    if (length == 0) {
+        return -1;
+    }
+    buffer[0] = '\0';
     WCHAR path[MAX_PATH];
     PVOID module = NULL;
-    if (RtlPcToFileHeader((PVOID)(uintptr_t)ip, &module) == NULL) {
+    if (RtlPcToFileHeader((PVOID)(uintptr_t)ip, &module) == NULL ||
+        ip < (DWORD64)(uintptr_t)module) {
         return -1;
     }
     DWORD pathLen = GetModuleFileNameW((HMODULE)module, path, MAX_PATH);
@@ -48,11 +52,27 @@ static int moduleOffsetName(DWORD64 ip, char *buffer, size_t length,
                             NULL, NULL) == 0) {
         return -1;
     }
-    int len = snprintf(buffer, length, "%s+0x%llx", utf8Name,
-                       (unsigned long long)(ip - (uintptr_t)module));
-    if (len < 0 || (size_t)len >= length) {
+    size_t nameLen = strlen(utf8Name);
+    uint64_t rva = (uint64_t)(ip - (DWORD64)(uintptr_t)module);
+    static const char kHex[16] = {'0', '1', '2', '3', '4', '5', '6', '7',
+                                  '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
+    char hexDigits[16];
+    size_t hexLen = 0;
+    do {
+        hexDigits[sizeof(hexDigits) - 1 - hexLen] = kHex[rva & 0xFU];
+        rva >>= 4;
+        hexLen++;
+    } while (rva != 0);
+
+    if (nameLen >= length || 3 + hexLen >= length - nameLen) {
+        buffer[0] = '\0';
         return -1;
     }
+    memcpy(buffer, utf8Name, nameLen);
+    memcpy(buffer + nameLen, "+0x", 3);
+    memcpy(buffer + nameLen + 3, hexDigits + (sizeof(hexDigits) - hexLen),
+           hexLen);
+    buffer[nameLen + 3 + hexLen] = '\0';
     if (offset != NULL) {
         *offset = 0;
     }
@@ -170,9 +190,8 @@ int scalanative_unwind_get_proc_name(void *cursor, char *buffer, size_t length,
     UnwindContext *ucontext = *(UnwindContext **)cursor;
     if (ucontext->cursor < ucontext->frames) {
         void *address = ucontext->stack[ucontext->cursor];
-        size_t unused = 0;
         return symLookupByIp((DWORD64)address, buffer, length,
-                             offset != NULL ? &unused : NULL);
+                             (size_t *)offset);
     }
     buffer[0] = '\0';
     return -1;

@@ -4,7 +4,6 @@
 
 #include <stdatomic.h>
 #include <stdbool.h>
-#include <stdio.h>
 #include <string.h>
 
 #if defined(_WIN32)
@@ -130,8 +129,23 @@ static SortedEntry *buildIndex(const SymbolTableHeader *header) {
     return index;
 }
 
+// Async-signal-safe decimal formatter (zero stdio / locale dependency).
+static size_t formatDecimalSize(size_t value, char digits[24]) {
+    size_t n = 0;
+    do {
+        digits[23 - n] = (char)('0' + (value % 10));
+        value /= 10;
+        n++;
+    } while (value != 0 && n < 24);
+    return n;
+}
+
 int scalanative_symbol_table_lookup(uintptr_t ip, uintptr_t start, char *buffer,
                                     size_t length, size_t *offset) {
+    if (buffer == NULL || length == 0) {
+        return -1;
+    }
+    buffer[0] = '\0';
     const SymbolTableHeader *header = findTable();
     if (header == NULL) {
         return -1;
@@ -194,12 +208,41 @@ int scalanative_symbol_table_lookup(uintptr_t ip, uintptr_t start, char *buffer,
     const char *strings = (const char *)header + header->stringsOffset;
     const char *owner = strings + entries[bestIndex].owner;
     const char *method = strings + entries[bestIndex].method;
-    int len = owner[0] == '\0'
-                  ? snprintf(buffer, length, "%s", method)
-                  : snprintf(buffer, length, "_SM%zu%sD%zu%sE", strlen(owner),
-                             owner, strlen(method), method);
-    if (len < 0 || (size_t)len >= length) {
-        return -1;
+    size_t methodLen = strlen(method);
+    if (owner[0] == '\0') {
+        if (methodLen >= length) {
+            buffer[0] = '\0';
+            return -1;
+        }
+        memcpy(buffer, method, methodLen + 1);
+    } else {
+        size_t ownerLen = strlen(owner);
+        char ownerDigits[24];
+        char methodDigits[24];
+        size_t ownerDigitsLen = formatDecimalSize(ownerLen, ownerDigits);
+        size_t methodDigitsLen = formatDecimalSize(methodLen, methodDigits);
+        size_t fixedAndDigits = 3 + ownerDigitsLen + 1 + methodDigitsLen + 1;
+        if (fixedAndDigits >= length || ownerLen >= length - fixedAndDigits ||
+            methodLen >= length - fixedAndDigits - ownerLen) {
+            buffer[0] = '\0';
+            return -1;
+        }
+        size_t pos = 0;
+        memcpy(buffer + pos, "_SM", 3);
+        pos += 3;
+        memcpy(buffer + pos, ownerDigits + (24 - ownerDigitsLen),
+               ownerDigitsLen);
+        pos += ownerDigitsLen;
+        memcpy(buffer + pos, owner, ownerLen);
+        pos += ownerLen;
+        buffer[pos++] = 'D';
+        memcpy(buffer + pos, methodDigits + (24 - methodDigitsLen),
+               methodDigitsLen);
+        pos += methodDigitsLen;
+        memcpy(buffer + pos, method, methodLen);
+        pos += methodLen;
+        buffer[pos++] = 'E';
+        buffer[pos] = '\0';
     }
     if (offset != NULL) {
         *offset = ip - ((uintptr_t)header + (intptr_t)best);
