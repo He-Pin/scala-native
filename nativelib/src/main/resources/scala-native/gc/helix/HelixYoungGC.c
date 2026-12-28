@@ -3701,7 +3701,51 @@ bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
         .climberOffsetPermille = atomic_load_explicit(
             &heap->youngClimberOffsetPermille, memory_order_relaxed),
     };
-    return HelixPolicy_ShouldTriggerYoungGC(&in);
+    if (!HelixPolicy_ShouldTriggerYoungGC(&in)) {
+        return false;
+    }
+    return !HelixCollector_ShouldSuppressProactiveTinyYoung(heap, committed,
+                                                            youngR, freeR);
+}
+
+bool HelixCollector_ShouldSuppressProactiveTinyYoung(const HelixHeap *heap,
+                                                     uint32_t committed,
+                                                     uint32_t youngR,
+                                                     uint32_t freeR) {
+    if (heap == NULL || committed == 0U) {
+        return false;
+    }
+    uint32_t pinnedY = HelixHeap_LastNonEvacuableYoungRegions(heap);
+    uint32_t evacY = youngR > pinnedY ? (youngR - pinnedY) : 0U;
+    uint32_t oldR =
+        atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
+        atomic_load_explicit(&heap->humongousRegionCount, memory_order_relaxed);
+    uint32_t reserveR = HelixHeap_MinFreeReserveForCommitted(heap, committed);
+    bool medActive = atomic_load_explicit(&heap->mediumSuperRegionsOpened,
+                                          memory_order_relaxed) > 0ULL;
+    HelixProactiveYoungGuardInput gin = {
+        .committed = committed,
+        .maxRegions = heap->maxRegions,
+        .oldR = oldR,
+        .evacY = evacY,
+        .freeR = freeR,
+        .reserveR = reserveR,
+        .oldGcActive =
+            atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed) ? 1U
+                                                                           : 0U,
+        .mediumSuperActive = medActive ? 1U : 0U,
+        .youngTriggerExplicit = heap->youngTriggerExplicit ? 1U : 0U,
+        .stressEvacEnabled =
+            atomic_load_explicit(&heap->stressEvacEnabled, memory_order_relaxed)
+                ? 1U
+                : 0U,
+        .hasYoungGcCompleted = atomic_load_explicit(&heap->youngGcCount,
+                                                    memory_order_relaxed) > 0ULL
+                                   ? 1U
+                                   : 0U,
+        .pad = {0U, 0U, 0U},
+    };
+    return HelixPolicy_ShouldSuppressProactiveTinyYoung(&gin);
 }
 
 void helix_servicePendingYoungDuringOld(HelixHeap *heap, bool callerIsMutator) {
@@ -3712,8 +3756,11 @@ void helix_servicePendingYoungDuringOld(HelixHeap *heap, bool callerIsMutator) {
         atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
     uint32_t freeR =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
-    if ((requested && !HelixCollector_IsSparseSurvivorPingPong(
-                          heap, committed, youngR, freeR)) ||
+    if ((requested &&
+         !HelixCollector_IsSparseSurvivorPingPong(heap, committed, youngR,
+                                                  freeR) &&
+         !HelixCollector_ShouldSuppressProactiveTinyYoung(heap, committed,
+                                                          youngR, freeR)) ||
         helix_shouldTriggerYoungGC(heap, committed, youngR, freeR)) {
         HelixCollector_CollectYoung(heap, callerIsMutator);
     }

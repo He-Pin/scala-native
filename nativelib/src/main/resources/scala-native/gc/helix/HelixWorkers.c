@@ -242,6 +242,7 @@ static void setupInternalGCThread(const HelixHeap *heap, bool preferPerfCluster,
                                   const char *threadName) {
     HelixMutator_MarkInternalGCThread();
     bool isEco = (heap != NULL && heap->powerMode == HELIX_POWER_MODE_ECO);
+    (void)isEco;
 #ifndef _WIN32
     // Background GC workers are internal C pthreads (not managed mutators).
     // Block all JVM shutdown signals (SIGINT, SIGTERM, SIGHUP, see PR #5809)
@@ -665,13 +666,16 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
         helix_mutex_unlock(&heap->bgLock);
 
         if (doYoung) {
+            uint32_t bgComm = HelixHeap_CommittedRegions(heap);
+            uint32_t bgYoung = atomic_load_explicit(&heap->youngRegionCount,
+                                                    memory_order_acquire);
+            uint32_t bgFree = atomic_load_explicit(&heap->freeRegionCount,
+                                                   memory_order_acquire);
             if (!HelixHeap_HasUsableRecycledGapHeadroom(heap) &&
-                !HelixCollector_IsSparseSurvivorPingPong(
-                    heap, HelixHeap_CommittedRegions(heap),
-                    atomic_load_explicit(&heap->youngRegionCount,
-                                         memory_order_acquire),
-                    atomic_load_explicit(&heap->freeRegionCount,
-                                         memory_order_acquire))) {
+                !HelixCollector_IsSparseSurvivorPingPong(heap, bgComm, bgYoung,
+                                                         bgFree) &&
+                !HelixCollector_ShouldSuppressProactiveTinyYoung(
+                    heap, bgComm, bgYoung, bgFree)) {
                 HelixCollector_CollectYoung(heap, false);
             }
             if (HelixHeap_HasDecayableFreeRegions(heap)) {

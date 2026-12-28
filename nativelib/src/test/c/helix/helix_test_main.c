@@ -310,6 +310,9 @@ static const HelixTestEntry kHelixTests[] = {
     {"verify_policy",
      "test_soft_phantom_cleaner_references_and_free_heapsize_clamp",
      test_soft_phantom_cleaner_references_and_free_heapsize_clamp},
+    {"verify_policy",
+     "test_stw_lpt_special_batch_and_proactive_tiny_young_guard",
+     test_stw_lpt_special_batch_and_proactive_tiny_young_guard},
 };
 
 static bool g_bootNocacheEnabled = false;

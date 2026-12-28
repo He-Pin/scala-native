@@ -1995,14 +1995,18 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                 helix_waitYoungGcIdle(heap, callerIsMutator);
             } else if (atomic_exchange_explicit(&heap->bgRequestYoung, false,
                                                 memory_order_acq_rel) &&
-                       !HelixHeap_HasUsableRecycledGapHeadroom(heap) &&
-                       !HelixCollector_IsSparseSurvivorPingPong(
-                           heap, HelixHeap_CommittedRegions(heap),
-                           atomic_load_explicit(&heap->youngRegionCount,
-                                                memory_order_acquire),
-                           atomic_load_explicit(&heap->freeRegionCount,
-                                                memory_order_acquire))) {
-                HelixCollector_CollectYoung(heap, callerIsMutator);
+                       !HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
+                uint32_t pComm = HelixHeap_CommittedRegions(heap);
+                uint32_t pYoung = atomic_load_explicit(&heap->youngRegionCount,
+                                                       memory_order_acquire);
+                uint32_t pFree = atomic_load_explicit(&heap->freeRegionCount,
+                                                      memory_order_acquire);
+                if (!HelixCollector_IsSparseSurvivorPingPong(heap, pComm,
+                                                             pYoung, pFree) &&
+                    !HelixCollector_ShouldSuppressProactiveTinyYoung(
+                        heap, pComm, pYoung, pFree)) {
+                    HelixCollector_CollectYoung(heap, callerIsMutator);
+                }
             }
             if (++preclearYields >= 4U) {
                 break;
@@ -2035,14 +2039,18 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                 helix_waitYoungGcIdle(heap, callerIsMutator);
             } else if (atomic_exchange_explicit(&heap->bgRequestYoung, false,
                                                 memory_order_acq_rel) &&
-                       !HelixHeap_HasUsableRecycledGapHeadroom(heap) &&
-                       !HelixCollector_IsSparseSurvivorPingPong(
-                           heap, HelixHeap_CommittedRegions(heap),
-                           atomic_load_explicit(&heap->youngRegionCount,
-                                                memory_order_acquire),
-                           atomic_load_explicit(&heap->freeRegionCount,
-                                                memory_order_acquire))) {
-                HelixCollector_CollectYoung(heap, callerIsMutator);
+                       !HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
+                uint32_t pComm = HelixHeap_CommittedRegions(heap);
+                uint32_t pYoung = atomic_load_explicit(&heap->youngRegionCount,
+                                                       memory_order_acquire);
+                uint32_t pFree = atomic_load_explicit(&heap->freeRegionCount,
+                                                      memory_order_acquire);
+                if (!HelixCollector_IsSparseSurvivorPingPong(heap, pComm,
+                                                             pYoung, pFree) &&
+                    !HelixCollector_ShouldSuppressProactiveTinyYoung(
+                        heap, pComm, pYoung, pFree)) {
+                    HelixCollector_CollectYoung(heap, callerIsMutator);
+                }
             }
             if (++preclearYields >= 4U) {
                 break;
@@ -2283,14 +2291,18 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                 helix_waitYoungGcIdle(heap, callerIsMutator);
             } else if (atomic_exchange_explicit(&heap->bgRequestYoung, false,
                                                 memory_order_acq_rel) &&
-                       !HelixHeap_HasUsableRecycledGapHeadroom(heap) &&
-                       !HelixCollector_IsSparseSurvivorPingPong(
-                           heap, HelixHeap_CommittedRegions(heap),
-                           atomic_load_explicit(&heap->youngRegionCount,
-                                                memory_order_acquire),
-                           atomic_load_explicit(&heap->freeRegionCount,
-                                                memory_order_acquire))) {
-                HelixCollector_CollectYoung(heap, callerIsMutator);
+                       !HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
+                uint32_t mComm = HelixHeap_CommittedRegions(heap);
+                uint32_t mYoung = atomic_load_explicit(&heap->youngRegionCount,
+                                                       memory_order_acquire);
+                uint32_t mFree = atomic_load_explicit(&heap->freeRegionCount,
+                                                      memory_order_acquire);
+                if (!HelixCollector_IsSparseSurvivorPingPong(heap, mComm,
+                                                             mYoung, mFree) &&
+                    !HelixCollector_ShouldSuppressProactiveTinyYoung(
+                        heap, mComm, mYoung, mFree)) {
+                    HelixCollector_CollectYoung(heap, callerIsMutator);
+                }
             }
             continue;
         }
@@ -2323,14 +2335,18 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                 helix_waitYoungGcIdle(heap, callerIsMutator);
             } else if (atomic_exchange_explicit(&heap->bgRequestYoung, false,
                                                 memory_order_acq_rel) &&
-                       !HelixHeap_HasUsableRecycledGapHeadroom(heap) &&
-                       !HelixCollector_IsSparseSurvivorPingPong(
-                           heap, HelixHeap_CommittedRegions(heap),
-                           atomic_load_explicit(&heap->youngRegionCount,
-                                                memory_order_acquire),
-                           atomic_load_explicit(&heap->freeRegionCount,
-                                                memory_order_acquire))) {
-                HelixCollector_CollectYoung(heap, callerIsMutator);
+                       !HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
+                uint32_t mComm = HelixHeap_CommittedRegions(heap);
+                uint32_t mYoung = atomic_load_explicit(&heap->youngRegionCount,
+                                                       memory_order_acquire);
+                uint32_t mFree = atomic_load_explicit(&heap->freeRegionCount,
+                                                      memory_order_acquire);
+                if (!HelixCollector_IsSparseSurvivorPingPong(heap, mComm,
+                                                             mYoung, mFree) &&
+                    !HelixCollector_ShouldSuppressProactiveTinyYoung(
+                        heap, mComm, mYoung, mFree)) {
+                    HelixCollector_CollectYoung(heap, callerIsMutator);
+                }
             }
             continue;
         }
