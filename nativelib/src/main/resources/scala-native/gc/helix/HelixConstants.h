@@ -55,7 +55,7 @@
 #if defined(SN_THREAD_LOCALS_OUT_OF_LINE) || defined(__OPTIMIZE_SIZE__)
 #define HELIX_GC_ALLOC_INLINE NOINLINE
 #else
-#define HELIX_GC_ALLOC_INLINE INLINE
+#define HELIX_GC_ALLOC_INLINE LTO_INLINE
 #endif
 
 // Cold slow-path calling conventions for allocation & barrier fast paths:

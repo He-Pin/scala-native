@@ -8,6 +8,7 @@ void test_stackmap_raw_stack_slot_words(void);
 void test_stackmap_cut_section(void);
 void test_stackmap_large_record_decoded_early(void);
 void test_stackmap_used_in_place(void);
+void test_stackmap_elf64_bounds_and_footprint_lifecycle(void);
 void test_stackmap_register_loc_and_callee_saved_relocation(void);
 void test_stackmap_fp_indirect_relocation_and_fallback(void);
 #if defined(SCALANATIVE_MULTITHREADING_ENABLED)

@@ -136,7 +136,7 @@ HELIX_GC_ALLOC_INLINE void *scalanative_GC_alloc_small(Rtti *info,
             return (void *)obj;
         }
     }
-    HELIX_MANAGED_ENTRY_TAIL(self);
+    HELIX_MANAGED_ENTRY_NO_REFS_TAIL(self);
     HELIX_TAIL_CALL
     return HelixHeap_AllocSmallSlow(info, size);
 }
@@ -155,7 +155,7 @@ HELIX_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc(Rtti *info, size_t size) {
             return (void *)obj;
         }
     }
-    HELIX_MANAGED_ENTRY_TAIL(self);
+    HELIX_MANAGED_ENTRY_NO_REFS_TAIL(self);
     HELIX_TAIL_CALL
     return HelixHeap_AllocSlow(info, size);
 }
@@ -238,7 +238,7 @@ scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
             }
         }
     }
-    HELIX_MANAGED_ENTRY_TAIL(currentMutatorThread);
+    HELIX_MANAGED_ENTRY_NO_REFS_TAIL(currentMutatorThread);
     HELIX_TAIL_CALL
     return HelixHeap_AllocArraySlow(info, length, stride);
 }

@@ -48,8 +48,9 @@ typedef enum HelixStackMapLocType {
 // writes the same bytes.
 typedef struct HelixStackMapLocation {
     int32_t offset;
-    uint16_t baseLocIndex; // index in this record's kept locations; HELIX_SM_NO_BASE
-                           // for a base, and for a raw stack slot word
+    uint16_t
+        baseLocIndex; // index in this record's kept locations; HELIX_SM_NO_BASE
+                      // for a base, and for a raw stack slot word
     uint8_t dwarfRegNum;
     uint8_t isDerived : 1;
     uint8_t locType : 7; // HELIX_SM_LOC_INDIRECT (3) or HELIX_SM_LOC_REGISTER
@@ -89,8 +90,8 @@ typedef struct HelixStackMap {
     uintptr_t *returnAddrs;      // in section order, parallel to entries
     HelixStackMapEntry *entries; // only for entries from FindRecord
     size_t entryCount;
-    uint32_t *hashSlots;         // power-of-2 open-addressing table -> entryIdx
-    uint32_t hashMask;           // tableSize - 1
+    uint32_t *hashSlots; // power-of-2 open-addressing table -> entryIdx
+    uint32_t hashMask;   // tableSize - 1
     HelixStackMapLocation *locations; // of the records decoded so far
     // Only for the format of the plugin, which has none of the tables above.
     const HelixStackMapFunction *functions;
@@ -121,6 +122,14 @@ bool HelixStackMap_LoadInPlace(HelixStackMap *map,
 
 // The number of records. Takes a while for stack maps that are used in place.
 size_t HelixStackMap_CountRecords(const HelixStackMap *map);
+
+// Parse a 64-bit ELF image buffer containing `.shstrtab`, `.llvm_stackmaps`,
+// and optional `.text`. `buf` must remain valid until HelixStackMap_Destroy.
+bool HelixStackMap_ParseElf64(HelixStackMap *map, const uint8_t *buf,
+                              size_t fsize, bool *outIsPie);
+
+// Dynamic heap + mmap bytes currently owned by `map`.
+size_t HelixStackMap_AccountedBytes(const HelixStackMap *map);
 
 // Release what HelixStackMap_Parse or HelixStackMap_LoadFromSelfElf holds.
 void HelixStackMap_Destroy(HelixStackMap *map);

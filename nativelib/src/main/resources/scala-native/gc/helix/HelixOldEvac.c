@@ -25,7 +25,10 @@ void helix_updateWeakRefsAfterGroupEvacSTW(HelixHeap *heap,
                 HelixSwar_PrefetchReadNT(&slots[i + 32U]);
             }
             uintptr_t vals[8];
-            HELIX_SWAR_MEMCPY(vals, &slots[i], sizeof(vals));
+            for (unsigned lane = 0U; lane < 8U; lane++) {
+                vals[lane] = (uintptr_t)__atomic_load_n(&slots[i + lane],
+                                                        __ATOMIC_RELAXED);
+            }
             uint32_t mask = HelixSimd_InHeapMask8(vals, heapBase, heapSpan);
             while (mask != 0U) {
                 unsigned lane = HelixSwar_Ctz32(mask);
@@ -36,15 +39,18 @@ void helix_updateWeakRefsAfterGroupEvacSTW(HelixHeap *heap,
                     continue;
                 uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
                 if (HelixObject_IsForwardedWord(h)) {
-                    slots[i + lane] = (void *)HelixObject_ForwardedAddr(h);
+                    __atomic_store_n(&slots[i + lane],
+                                     (void *)HelixObject_ForwardedAddr(h),
+                                     __ATOMIC_RELEASE);
                 } else if (!HelixRegion_IsPinnedForDomain(&heap->regions[rIdx],
                                                           pinDomainMask)) {
-                    slots[i + lane] = NULL;
+                    __atomic_store_n(&slots[i + lane], NULL, __ATOMIC_RELEASE);
                 }
             }
         }
         for (; i < count; i++) {
-            uintptr_t val = (uintptr_t)slots[i];
+            uintptr_t val =
+                (uintptr_t)__atomic_load_n(&slots[i], __ATOMIC_RELAXED);
             if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
                 continue;
             uint32_t rIdx = HelixHeap_RegionIndex(heap, val);
@@ -52,10 +58,12 @@ void helix_updateWeakRefsAfterGroupEvacSTW(HelixHeap *heap,
                 continue;
             uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
             if (HelixObject_IsForwardedWord(h)) {
-                slots[i] = (void *)HelixObject_ForwardedAddr(h);
+                __atomic_store_n(&slots[i],
+                                 (void *)HelixObject_ForwardedAddr(h),
+                                 __ATOMIC_RELEASE);
             } else if (!HelixRegion_IsPinnedForDomain(&heap->regions[rIdx],
                                                       pinDomainMask)) {
-                slots[i] = NULL;
+                __atomic_store_n(&slots[i], NULL, __ATOMIC_RELEASE);
             }
         }
     }
@@ -150,7 +158,10 @@ void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap) {
                 HelixSwar_PrefetchReadNT(&slots[i + 32U]);
             }
             uintptr_t vals[8];
-            HELIX_SWAR_MEMCPY(vals, &slots[i], sizeof(vals));
+            for (unsigned lane = 0U; lane < 8U; lane++) {
+                vals[lane] = (uintptr_t)__atomic_load_n(&slots[i + lane],
+                                                        __ATOMIC_RELAXED);
+            }
             uint32_t mask = HelixSimd_InHeapMask8(vals, heapBase, heapSpan);
             while (mask != 0U) {
                 unsigned lane = HelixSwar_Ctz32(mask);
@@ -158,21 +169,23 @@ void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap) {
                 uintptr_t val = vals[lane];
                 Object *target = HelixObject_ResolveForwarded((Object *)val);
                 if (!HelixCollector_IsObjectLiveAfterOldMark(heap, target)) {
-                    slots[i + lane] = NULL;
+                    __atomic_store_n(&slots[i + lane], NULL, __ATOMIC_RELEASE);
                 } else if (target != (Object *)val) {
-                    slots[i + lane] = (void *)target;
+                    __atomic_store_n(&slots[i + lane], (void *)target,
+                                     __ATOMIC_RELEASE);
                 }
             }
         }
         for (; i < count; i++) {
-            uintptr_t val = (uintptr_t)slots[i];
+            uintptr_t val =
+                (uintptr_t)__atomic_load_n(&slots[i], __ATOMIC_RELAXED);
             if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
                 continue;
             Object *target = HelixObject_ResolveForwarded((Object *)val);
             if (!HelixCollector_IsObjectLiveAfterOldMark(heap, target)) {
-                slots[i] = NULL;
+                __atomic_store_n(&slots[i], NULL, __ATOMIC_RELEASE);
             } else if (target != (Object *)val) {
-                slots[i] = (void *)target;
+                __atomic_store_n(&slots[i], (void *)target, __ATOMIC_RELEASE);
             }
         }
     }
@@ -966,12 +979,11 @@ enum {
     HELIX_OLD_MERGE_QUANTUM_CARDS = (1U << HELIX_OLD_MERGE_QUANTUM_SHIFT)
 };
 
-static INLINE void processOldMergeCardSlice(HelixHeap *heap, size_t cStart,
-                                            size_t cEnd, bool hasDeltaInBundle,
-                                            uint8_t *drainCards,
-                                            uint8_t *snapCards,
-                                            uint8_t *deltaSnapCards,
-                                            uint8_t *activeCards) {
+static inline INLINE void
+processOldMergeCardSlice(HelixHeap *heap, size_t cStart, size_t cEnd,
+                         bool hasDeltaInBundle, uint8_t *drainCards,
+                         uint8_t *snapCards, uint8_t *deltaSnapCards,
+                         uint8_t *activeCards) {
     size_t c = cStart;
     while (c < cEnd) {
         c = hasDeltaInBundle
@@ -1005,7 +1017,7 @@ static INLINE void processOldMergeCardSlice(HelixHeap *heap, size_t cStart,
     }
 }
 
-static INLINE void
+static inline INLINE void
 processOldMergeCardRange(HelixHeap *heap, size_t cStart, size_t cEnd,
                          uint8_t *drainCards, uint8_t *snapCards,
                          uint8_t *deltaSnapCards, uint8_t *deltaCards,
@@ -1029,7 +1041,7 @@ processOldMergeCardRange(HelixHeap *heap, size_t cStart, size_t cEnd,
     }
 }
 
-static INLINE void processOldMergeCardsQuantum(
+static inline INLINE void processOldMergeCardsQuantum(
     HelixHeap *heap, uint32_t q, uint32_t cardsPerRegionShift,
     size_t totalCards, uint32_t committed, uint8_t *drainCards,
     uint8_t *snapCards, uint8_t *deltaSnapCards, uint8_t *deltaCards,

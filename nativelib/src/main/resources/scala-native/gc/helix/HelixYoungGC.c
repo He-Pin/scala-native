@@ -106,7 +106,10 @@ void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
                 HelixSwar_PrefetchReadNT(&slots[i + 32U]);
             }
             uintptr_t vals[8];
-            HELIX_SWAR_MEMCPY(vals, &slots[i], sizeof(vals));
+            for (unsigned lane = 0U; lane < 8U; lane++) {
+                vals[lane] = (uintptr_t)__atomic_load_n(&slots[i + lane],
+                                                        __ATOMIC_RELAXED);
+            }
             uint32_t mask = HelixSimd_InHeapMask8(vals, heapBase, heapSpan);
             while (mask != 0U) {
                 unsigned lane = HelixSwar_Ctz32(mask);
@@ -117,22 +120,28 @@ void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
                 if (cset == HELIX_CSET_YOUNG) {
                     uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
                     if (HelixObject_IsForwardedWord(h)) {
-                        slots[i + lane] = (void *)HelixObject_ForwardedAddr(h);
+                        __atomic_store_n(&slots[i + lane],
+                                         (void *)HelixObject_ForwardedAddr(h),
+                                         __ATOMIC_RELEASE);
                     } else if (!HelixRegion_IsPinnedForDomain(
                                    &heap->regions[rIdx],
                                    HELIX_CYCLE_PIN_YOUNG)) {
-                        slots[i + lane] = NULL;
+                        __atomic_store_n(&slots[i + lane], NULL,
+                                         __ATOMIC_RELEASE);
                     }
                 } else if (UNLIKELY(cset == HELIX_CSET_OLD)) {
                     uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
                     if (HelixObject_IsForwardedWord(h)) {
-                        slots[i + lane] = (void *)HelixObject_ForwardedAddr(h);
+                        __atomic_store_n(&slots[i + lane],
+                                         (void *)HelixObject_ForwardedAddr(h),
+                                         __ATOMIC_RELEASE);
                     }
                 }
             }
         }
         for (; i < count; i++) {
-            uintptr_t val = (uintptr_t)slots[i];
+            uintptr_t val =
+                (uintptr_t)__atomic_load_n(&slots[i], __ATOMIC_RELAXED);
             if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
                 continue;
             uint32_t rIdx = HelixHeap_RegionIndex(heap, val);
@@ -140,15 +149,19 @@ void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
             if (cset == HELIX_CSET_YOUNG) {
                 uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
                 if (HelixObject_IsForwardedWord(h)) {
-                    slots[i] = (void *)HelixObject_ForwardedAddr(h);
+                    __atomic_store_n(&slots[i],
+                                     (void *)HelixObject_ForwardedAddr(h),
+                                     __ATOMIC_RELEASE);
                 } else if (!HelixRegion_IsPinnedForDomain(
                                &heap->regions[rIdx], HELIX_CYCLE_PIN_YOUNG)) {
-                    slots[i] = NULL;
+                    __atomic_store_n(&slots[i], NULL, __ATOMIC_RELEASE);
                 }
             } else if (UNLIKELY(cset == HELIX_CSET_OLD)) {
                 uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
                 if (HelixObject_IsForwardedWord(h)) {
-                    slots[i] = (void *)HelixObject_ForwardedAddr(h);
+                    __atomic_store_n(&slots[i],
+                                     (void *)HelixObject_ForwardedAddr(h),
+                                     __ATOMIC_RELEASE);
                 }
             }
         }
@@ -159,9 +172,9 @@ void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
 // =============================================================================
 // Phase Implementation: Single-Phase Concurrent Young GC
 // =============================================================================
-static INLINE void youngVisitSlotWithVal(HelixHeap *heap, void *slot,
-                                         bool isWide, uintptr_t val,
-                                         YoungSlotCtx *ctx) {
+static inline INLINE void youngVisitSlotWithVal(HelixHeap *heap, void *slot,
+                                                bool isWide, uintptr_t val,
+                                                YoungSlotCtx *ctx) {
     if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
         return;
 
@@ -327,8 +340,9 @@ static INLINE void youngVisitSlotWithVal(HelixHeap *heap, void *slot,
     }
 }
 
-static INLINE void youngVisitSlot(HelixHeap *heap, void *slot, bool isWide,
-                                  Object *owner, void *rawCtx) {
+static inline INLINE void youngVisitSlot(HelixHeap *heap, void *slot,
+                                         bool isWide, Object *owner,
+                                         void *rawCtx) {
     (void)owner;
     YoungSlotCtx *ctx = (YoungSlotCtx *)rawCtx;
     uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_acquire);
@@ -337,11 +351,11 @@ static INLINE void youngVisitSlot(HelixHeap *heap, void *slot, bool isWide,
 
 // 16-slot (64B cache-line) NEON/AVX2 FilterNil -> `ptrBuf[64]` array scanner
 // for Young GC Step 2 large/bisected `Object[]` evacuation.
-static INLINE void youngVisitArrayRange(HelixHeap *heap, ArrayHeader *ah,
-                                        size_t startIdx, size_t endIdx,
-                                        YoungSlotCtx *sctx,
-                                        HelixLocalStack *local,
-                                        bool isParallel) {
+static inline INLINE void youngVisitArrayRange(HelixHeap *heap, ArrayHeader *ah,
+                                               size_t startIdx, size_t endIdx,
+                                               YoungSlotCtx *sctx,
+                                               HelixLocalStack *local,
+                                               bool isParallel) {
 #ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
     _Atomic(uint32_t) *elems = (_Atomic(uint32_t) *)(ah + 1);
     const uintptr_t heapDecodeBase = scalanative_GC_helix_heap_decode_base;
@@ -1385,8 +1399,9 @@ static void spliceChunkList(HelixWorkQueue *dst, HelixWorkChunk *head) {
 
 // Fast object-start check strictly for retired HELIX_CSET_YOUNG regions (all
 // mutator TLABs were retired at Init-Young STW, so slice layouts are frozen).
-static INLINE bool satbBridgeIsValidObjectStart(HelixHeap *heap, uint32_t rIdx,
-                                                const Object *obj) {
+static inline INLINE bool satbBridgeIsValidObjectStart(HelixHeap *heap,
+                                                       uint32_t rIdx,
+                                                       const Object *obj) {
     return HelixHeap_IsValidRetiredObjectStart(heap, rIdx, obj);
 }
 
@@ -3130,9 +3145,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                             (HelixRegionState)atomic_load_explicit(
                                 &yr->state, memory_order_relaxed);
                         if (yst == HELIX_REGION_YOUNG) {
-                            if (atomic_load_explicit(&yr->age,
-                                                     memory_order_relaxed) ==
-                                0U) {
+                            if (atomic_load_explicit(
+                                    &yr->age, memory_order_relaxed) == 0U) {
                                 atomic_store_explicit(&yr->age, 1U,
                                                       memory_order_relaxed);
                             }
@@ -3177,21 +3191,23 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             } else {
                 HelixRegionState st = (HelixRegionState)atomic_load_explicit(
                     &heap->regions[i].state, memory_order_relaxed);
-                if (st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) {
+                if (st == HELIX_REGION_YOUNG ||
+                    st == HELIX_REGION_YOUNG_SURVIVOR) {
                     bool wasYoungPinned = HelixRegion_IsPinnedForDomain(
                         &heap->regions[i], HELIX_CYCLE_PIN_YOUNG);
                     HelixRegion_ClearCyclePinMask(&heap->regions[i],
                                                   HELIX_CYCLE_PIN_YOUNG);
                     if (st == HELIX_REGION_YOUNG_SURVIVOR) {
-                        uint8_t age = atomic_load_explicit(&heap->regions[i].age,
-                                                           memory_order_relaxed);
+                        uint8_t age = atomic_load_explicit(
+                            &heap->regions[i].age, memory_order_relaxed);
                         if (age >= 1U) {
-                            uint8_t bucket = (age <= HELIX_MAX_PROMOTION_AGE)
-                                                 ? age
-                                                 : (uint8_t)HELIX_MAX_PROMOTION_AGE;
-                            size_t used = HelixRegion_UsedBytes(&heap->regions[i],
-                                                                heap->heapBase,
-                                                                heap->regionShift);
+                            uint8_t bucket =
+                                (age <= HELIX_MAX_PROMOTION_AGE)
+                                    ? age
+                                    : (uint8_t)HELIX_MAX_PROMOTION_AGE;
+                            size_t used = HelixRegion_UsedBytes(
+                                &heap->regions[i], heap->heapBase,
+                                heap->regionShift);
                             survAgeBytes[bucket] += used;
                             survAgeRegions[bucket]++;
                             if (!wasYoungPinned) {
