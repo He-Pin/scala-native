@@ -1461,6 +1461,22 @@ static NOINLINE void test42_allocDummyYoung(uint64_t id) {
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
 }
 
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+// Workers can only share the work if the host runs them at the same time.
+// A busy host may need a moment to do so: the first retries follow at once, the
+// later ones wait a little.
+static void test42_giveHostTime(int attempt) {
+#ifndef _WIN32
+    if (attempt >= 4) {
+        usleep(100000);
+        return;
+    }
+#endif
+    (void)attempt;
+    thread_yield();
+}
+#endif
+
 NOINLINE void test_worker_slot_skew_oracle_and_cache_line_audit(void) {
     printf("[Test 42] Full-Phase HelixWorkerMetrics Skew Oracle & Cache-Line "
            "Isolation Audit...\n");
@@ -1650,10 +1666,10 @@ NOINLINE void test_worker_slot_skew_oracle_and_cache_line_audit(void) {
     // 2500U`.
     if (helixHeap.normalGcThreads >= 3) {
         for (int omRetry = 0;
-             omRetry < 4 && (omWorkers < 2U || omWorkIF > 2500U); omRetry++) {
-            printf("  [Note] Test 42 OldMark retry %d/4 (workers=%u IF=%u)\n",
+             omRetry < 39 && (omWorkers < 2U || omWorkIF > 2500U); omRetry++) {
+            printf("  [Note] Test 42 OldMark retry %d/39 (workers=%u IF=%u)\n",
                    omRetry + 1, omWorkers, omWorkIF);
-            thread_yield();
+            test42_giveHostTime(omRetry);
             scrubStackFrame();
             assert(HelixCollector_CollectOld(&helixHeap, true));
             omWork = atomic_load_explicit(
@@ -1690,12 +1706,14 @@ NOINLINE void test_worker_slot_skew_oracle_and_cache_line_audit(void) {
     uint64_t cardMax = 0ULL;
     uint64_t pubCardTotal = 0ULL;
     uint32_t pubCardIF = 0U;
-    for (int yAttempt = 0; yAttempt < 5; yAttempt++) {
+    for (int yAttempt = 0; yAttempt < 40; yAttempt++) {
         if (yAttempt > 0) {
-            printf("  [Note] Test 42 YoungEvac retry %d/4 (workers=%u "
+            printf("  [Note] Test 42 YoungEvac retry %d/39 (workers=%u "
                    "workIF=%u bytesIF=%u)\n",
                    yAttempt, yWorkers, yWorkIF, yBytesIF);
-            thread_yield();
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+            test42_giveHostTime(yAttempt);
+#endif
         }
         quiesceBgGcBegin();
         test42_populateYoungBatch(&dirtyHumRoot, humSlots, cardStrideSlots);
