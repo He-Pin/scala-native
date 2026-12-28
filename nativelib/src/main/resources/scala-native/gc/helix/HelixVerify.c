@@ -1576,6 +1576,10 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
                     regErr = "Full STW left HAS_FORWARDED flag on region";
                     regErrA = rId;
                     regErrB = flags;
+                } else if ((flags & HELIX_REGION_FLAG_LEAF_HIT) != 0U) {
+                    regErr = "Full STW left LEAF_HIT flag on region";
+                    regErrA = rId;
+                    regErrB = flags;
                 } else if (st == HELIX_REGION_HUMONGOUS_START && top > base &&
                            !HelixBitmap_Test(
                                &heap->liveBitmap,
@@ -1855,6 +1859,42 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
                         break;
                     }
                     c = (c & ~(size_t)63U) + 64U;
+                }
+            }
+        }
+    }
+
+    // 1e3. Full-STW Green Tea exit hygiene: `oldSpanRing` must be empty,
+    //      `scannedBitmap` must be completely zeroed across `[0,
+    //      committedGranules)`, and every committed `spanQueueState` slot must
+    //      be `IDLE`.
+    if (regErr == NULL && phase == HELIX_VERIFY_FULL_STW &&
+        HelixHeap_HasOldMetadata(heap)) {
+        size_t dirtyScannedG = 0U;
+        if (heap->oldSpanRing != NULL &&
+            !HelixSpanRingPool_IsEmpty(heap->oldSpanRing)) {
+            regErr = "Full STW left non-empty oldSpanRing";
+            regErrA = committed;
+            regErrB = HelixSpanRingPool_EstimateWorkUnits(heap->oldSpanRing);
+        } else if (heap->scannedBitmap.words != NULL &&
+                   HelixBitmap_FindNextSet(&heap->scannedBitmap, 0U,
+                                           HelixHeap_CommittedGranules(heap),
+                                           &dirtyScannedG)) {
+            regErr = "Full STW left non-zero bit in scannedBitmap";
+            regErrA =
+                (uint32_t)(dirtyScannedG >>
+                           (heap->regionShift - HELIX_ALLOC_ALIGNMENT_SHIFT));
+            regErrB = dirtyScannedG;
+        } else if (heap->spanQueueState != NULL) {
+            size_t cSpans = HelixHeap_CommittedSpans(heap);
+            for (size_t s = 0U; s < cSpans; s++) {
+                uint16_t stWord = atomic_load_explicit(&heap->spanQueueState[s],
+                                                       memory_order_relaxed);
+                if (stWord != HELIX_SPAN_STATE_IDLE) {
+                    regErr = "Full STW left non-IDLE spanQueueState entry";
+                    regErrA = (uint32_t)s;
+                    regErrB = stWord;
+                    break;
                 }
             }
         }

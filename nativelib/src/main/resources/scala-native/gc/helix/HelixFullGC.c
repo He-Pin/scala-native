@@ -223,7 +223,12 @@ static uint32_t sweepAndRecyclePinnedRegionsSTW(HelixHeap *heap,
         size_t gEnd = HelixHeap_GranuleIndex(heap, oldTop);
         size_t wStart = gStart >> 6;
         size_t wEnd = (gEnd + 63U) >> 6;
-        for (size_t w = wStart; w < wEnd; w++) {
+        size_t w = wStart;
+        for (; w + 8U <= wEnd; w += 8U) {
+            (void)HelixSimd_IntersectBitmap8STW(&heap->allocBitmap.words[w],
+                                                &heap->liveBitmap.words[w]);
+        }
+        for (; w < wEnd; w++) {
             uint64_t a = atomic_load_explicit(&heap->allocBitmap.words[w],
                                               memory_order_relaxed);
             uint64_t l = atomic_load_explicit(&heap->liveBitmap.words[w],
@@ -653,6 +658,11 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
 
     HelixHeap_RunParallelTask(heap, HELIX_TASK_FULL_MARK, 1,
                               /*useChasingThreads=*/true);
+    assert(heap->oldSpanRing == NULL ||
+           HelixSpanRingPool_IsEmpty(heap->oldSpanRing));
+    assert(HelixWorkQueue_IsEmpty(&heap->oldMarkQueue));
+    assert(HelixWorkQueue_IsEmpty(&heap->oldMarkYoungQueue));
+    assert(HelixArraySliceQueue_Count(&heap->oldMarkArraySliceQueue) == 0U);
 
     helix_workerOldWeakProc(heap);
     helix_processOldWeakSlotsAndSpecialsSTW(heap);
@@ -1247,6 +1257,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                     atomic_load_explicit(&r->liveBytes, memory_order_relaxed);
             }
         }
+        HelixRegion_ClearFlag(&heap->regions[i], HELIX_REGION_FLAG_LEAF_HIT);
         HelixRegion_SetCyclePinned(&heap->regions[i], false);
     }
 
@@ -1328,6 +1339,14 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwSpecialCount, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwMutatorCount, 0U, memory_order_relaxed);
+    // Clear `scannedBitmap` across pre-shrink `committedGranules` strictly
+    // BEFORE `HelixHeap_TryShrinkTail` can lower `committedRegions`, so no
+    // stale bits from Young/Survivor Green Tea spans or conservative pin marks
+    // ever survive in `[newCommitted, oldCommitted)` across a later `TryGrow`.
+    if (heap->scannedBitmap.words != NULL) {
+        HelixBitmap_ClearAlignedRange(&heap->scannedBitmap, 0U,
+                                      HelixHeap_CommittedGranules(heap));
+    }
     HelixHeap_TryShrinkTail(heap);
     if (HelixHeap_CommittedRegions(heap) < 64U) {
         uint8_t minAge = (heap->maxPromotionAge < (uint8_t)HELIX_PROMOTION_AGE)

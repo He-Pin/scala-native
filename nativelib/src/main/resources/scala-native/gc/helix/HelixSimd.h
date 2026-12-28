@@ -609,6 +609,25 @@ static inline uint32_t HelixSimd_InHeapMask8(const uintptr_t vals[8],
 #endif
 }
 
+// Compact FilterNil + branchless extraction of 8 wide 64-bit refs (one 64B
+// cache line) into caller-provided `outPtrs` / `outSlotIndices`, returning the
+// count of non-null in-heap references extracted (0..8).
+static inline size_t
+HelixSimd_FilterHeapRefs8(const uintptr_t vals[8], uintptr_t heapBase,
+                          size_t heapSize, uintptr_t *outPtrs,
+                          size_t *outSlotIndices, size_t baseSlotIdx) {
+    uint32_t mask = HelixSimd_InHeapMask8(vals, heapBase, heapSize);
+    size_t n = 0U;
+    while (mask != 0U) {
+        unsigned k = HelixSwar_Ctz32(mask);
+        mask = HelixSwar_ClearLowestBit32(mask);
+        outPtrs[n] = vals[k];
+        outSlotIndices[n] = baseSlotIdx + (size_t)k;
+        n++;
+    }
+    return n;
+}
+
 // Unified 8-wide 64B cache-line SIMD + streaming prefetch + 4-wide tail +
 // scalar tail scanner over word-aligned conservative memory ranges. Expands
 // inline to hoist loop-invariant SIMD vectors out of the loop; note that
@@ -1330,6 +1349,195 @@ static inline bool HelixSimd_IsZeroWords8(const _Atomic(uint64_t) *words) {
         }
     }
     return true;
+#endif
+}
+
+// 64-byte (8 x uint64_t = 512 granules = 4 KiB heap) dead-alloc word detector:
+// returns an 8-bit mask where bit `k` is 1 iff
+// `(allocWords[k] & ~liveWords[k]) != 0ULL`. Uses unaligned vector loads across
+// NEON / AVX2 / pure SSE2 (relying on Helix's `-fno-strict-aliasing`, naturally
+// 8B-aligned 64-bit word non-tearing on x86_64/AArch64, and caller re-load +
+// `atomic_fetch_and_explicit` on every positive bit `k`) and falls back to
+// `atomic_load_explicit(..., memory_order_relaxed)` under TSan / CBMC.
+static inline uint32_t
+HelixSimd_DeadAllocMask8(const _Atomic(uint64_t) *allocWords,
+                         const _Atomic(uint64_t) *liveWords) {
+#if defined(HELIX_SIMD_NEON)
+    const uint64_t *a = (const uint64_t *)allocWords;
+    const uint64_t *l = (const uint64_t *)liveWords;
+    uint64x2_t d01 = vbicq_u64(vld1q_u64(a + 0U), vld1q_u64(l + 0U));
+    uint64x2_t d23 = vbicq_u64(vld1q_u64(a + 2U), vld1q_u64(l + 2U));
+    uint64x2_t d45 = vbicq_u64(vld1q_u64(a + 4U), vld1q_u64(l + 4U));
+    uint64x2_t d67 = vbicq_u64(vld1q_u64(a + 6U), vld1q_u64(l + 6U));
+    uint64x2_t any = vorrq_u64(vorrq_u64(d01, d23), vorrq_u64(d45, d67));
+    if (vmaxvq_u32(vreinterpretq_u32_u64(any)) == 0U) {
+        return 0U;
+    }
+    uint32x4_t n03 =
+        vuzp1q_u32(vreinterpretq_u32_u64(vorrq_u64(d01, vshrq_n_u64(d01, 32))),
+                   vreinterpretq_u32_u64(vorrq_u64(d23, vshrq_n_u64(d23, 32))));
+    uint32x4_t n47 =
+        vuzp1q_u32(vreinterpretq_u32_u64(vorrq_u64(d45, vshrq_n_u64(d45, 32))),
+                   vreinterpretq_u32_u64(vorrq_u64(d67, vshrq_n_u64(d67, 32))));
+    uint32x4_t m03 = vtstq_u32(n03, n03);
+    uint32x4_t m47 = vtstq_u32(n47, n47);
+    static const uint32_t kBits03[4] = {1U, 2U, 4U, 8U};
+    static const uint32_t kBits47[4] = {16U, 32U, 64U, 128U};
+    uint32x4_t bits = vorrq_u32(vandq_u32(m03, vld1q_u32(kBits03)),
+                                vandq_u32(m47, vld1q_u32(kBits47)));
+    return vaddvq_u32(bits);
+#elif defined(HELIX_SIMD_AVX2)
+    const uint64_t *a = (const uint64_t *)allocWords;
+    const uint64_t *l = (const uint64_t *)liveWords;
+    __m256i d03 =
+        _mm256_andnot_si256(_mm256_loadu_si256((const __m256i *)(l + 0U)),
+                            _mm256_loadu_si256((const __m256i *)(a + 0U)));
+    __m256i d47 =
+        _mm256_andnot_si256(_mm256_loadu_si256((const __m256i *)(l + 4U)),
+                            _mm256_loadu_si256((const __m256i *)(a + 4U)));
+    __m256i any = _mm256_or_si256(d03, d47);
+    if (_mm256_testz_si256(any, any) != 0) {
+        return 0U;
+    }
+    __m256i zero = _mm256_setzero_si256();
+    uint32_t m0 = (~(uint32_t)_mm256_movemask_pd(
+                      _mm256_castsi256_pd(_mm256_cmpeq_epi64(d03, zero)))) &
+                  0xFU;
+    uint32_t m1 = (~(uint32_t)_mm256_movemask_pd(
+                      _mm256_castsi256_pd(_mm256_cmpeq_epi64(d47, zero)))) &
+                  0xFU;
+    return m0 | (m1 << 4);
+#elif defined(HELIX_SIMD_SSE2)
+    const uint64_t *a = (const uint64_t *)allocWords;
+    const uint64_t *l = (const uint64_t *)liveWords;
+    __m128i d01 = _mm_andnot_si128(_mm_loadu_si128((const __m128i *)(l + 0U)),
+                                   _mm_loadu_si128((const __m128i *)(a + 0U)));
+    __m128i d23 = _mm_andnot_si128(_mm_loadu_si128((const __m128i *)(l + 2U)),
+                                   _mm_loadu_si128((const __m128i *)(a + 2U)));
+    __m128i d45 = _mm_andnot_si128(_mm_loadu_si128((const __m128i *)(l + 4U)),
+                                   _mm_loadu_si128((const __m128i *)(a + 4U)));
+    __m128i d67 = _mm_andnot_si128(_mm_loadu_si128((const __m128i *)(l + 6U)),
+                                   _mm_loadu_si128((const __m128i *)(a + 6U)));
+    __m128i any = _mm_or_si128(_mm_or_si128(d01, d23), _mm_or_si128(d45, d67));
+    __m128i zero = _mm_setzero_si128();
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, zero)) == 0xFFFF) {
+        return 0U;
+    }
+    __m128i f01 = _mm_or_si128(d01, _mm_srli_epi64(d01, 32));
+    __m128i f23 = _mm_or_si128(d23, _mm_srli_epi64(d23, 32));
+    __m128i f45 = _mm_or_si128(d45, _mm_srli_epi64(d45, 32));
+    __m128i f67 = _mm_or_si128(d67, _mm_srli_epi64(d67, 32));
+    __m128 p03 = _mm_shuffle_ps(_mm_castsi128_ps(f01), _mm_castsi128_ps(f23),
+                                _MM_SHUFFLE(2, 0, 2, 0));
+    __m128 p47 = _mm_shuffle_ps(_mm_castsi128_ps(f45), _mm_castsi128_ps(f67),
+                                _MM_SHUFFLE(2, 0, 2, 0));
+    uint32_t m0 = (~(uint32_t)_mm_movemask_ps(_mm_castsi128_ps(
+                      _mm_cmpeq_epi32(_mm_castps_si128(p03), zero)))) &
+                  0xFU;
+    uint32_t m1 = (~(uint32_t)_mm_movemask_ps(_mm_castsi128_ps(
+                      _mm_cmpeq_epi32(_mm_castps_si128(p47), zero)))) &
+                  0xFU;
+    return m0 | (m1 << 4);
+#else
+    uint32_t mask = 0U;
+    for (uint32_t k = 0U; k < 8U; k++) {
+        uint64_t a = atomic_load_explicit(&allocWords[k], memory_order_relaxed);
+        if (a != 0ULL) {
+            uint64_t l =
+                atomic_load_explicit(&liveWords[k], memory_order_relaxed);
+            if ((a & ~l) != 0ULL) {
+                mask |= (1U << k);
+            }
+        }
+    }
+    return mask;
+#endif
+}
+
+// Region-exclusive STW 64-byte (8 x uint64_t) `allocBitmap &= liveBitmap`:
+// skips writeback completely if `(a & ~l) == 0` across all 8 words (preserving
+// MESI Shared cache lines); otherwise writes `a & l` via unaligned vector
+// stores with zero locked RMW instructions.
+static inline bool
+HelixSimd_IntersectBitmap8STW(_Atomic(uint64_t) *allocWords,
+                              const _Atomic(uint64_t) *liveWords) {
+#if defined(HELIX_SIMD_NEON)
+    uint64_t *a = (uint64_t *)allocWords;
+    const uint64_t *l = (const uint64_t *)liveWords;
+    uint64x2_t a01 = vld1q_u64(a + 0U);
+    uint64x2_t a23 = vld1q_u64(a + 2U);
+    uint64x2_t a45 = vld1q_u64(a + 4U);
+    uint64x2_t a67 = vld1q_u64(a + 6U);
+    uint64x2_t l01 = vld1q_u64(l + 0U);
+    uint64x2_t l23 = vld1q_u64(l + 2U);
+    uint64x2_t l45 = vld1q_u64(l + 4U);
+    uint64x2_t l67 = vld1q_u64(l + 6U);
+    uint64x2_t d01 = vbicq_u64(a01, l01);
+    uint64x2_t d23 = vbicq_u64(a23, l23);
+    uint64x2_t d45 = vbicq_u64(a45, l45);
+    uint64x2_t d67 = vbicq_u64(a67, l67);
+    uint64x2_t any = vorrq_u64(vorrq_u64(d01, d23), vorrq_u64(d45, d67));
+    if (vmaxvq_u32(vreinterpretq_u32_u64(any)) == 0U) {
+        return false;
+    }
+    vst1q_u64(a + 0U, vandq_u64(a01, l01));
+    vst1q_u64(a + 2U, vandq_u64(a23, l23));
+    vst1q_u64(a + 4U, vandq_u64(a45, l45));
+    vst1q_u64(a + 6U, vandq_u64(a67, l67));
+    return true;
+#elif defined(HELIX_SIMD_AVX2)
+    uint64_t *a = (uint64_t *)allocWords;
+    const uint64_t *l = (const uint64_t *)liveWords;
+    __m256i a03 = _mm256_loadu_si256((const __m256i *)(a + 0U));
+    __m256i a47 = _mm256_loadu_si256((const __m256i *)(a + 4U));
+    __m256i l03 = _mm256_loadu_si256((const __m256i *)(l + 0U));
+    __m256i l47 = _mm256_loadu_si256((const __m256i *)(l + 4U));
+    __m256i d03 = _mm256_andnot_si256(l03, a03);
+    __m256i d47 = _mm256_andnot_si256(l47, a47);
+    __m256i any = _mm256_or_si256(d03, d47);
+    if (_mm256_testz_si256(any, any) != 0) {
+        return false;
+    }
+    _mm256_storeu_si256((__m256i *)(a + 0U), _mm256_and_si256(a03, l03));
+    _mm256_storeu_si256((__m256i *)(a + 4U), _mm256_and_si256(a47, l47));
+    return true;
+#elif defined(HELIX_SIMD_SSE2)
+    uint64_t *a = (uint64_t *)allocWords;
+    const uint64_t *l = (const uint64_t *)liveWords;
+    __m128i a01 = _mm_loadu_si128((const __m128i *)(a + 0U));
+    __m128i a23 = _mm_loadu_si128((const __m128i *)(a + 2U));
+    __m128i a45 = _mm_loadu_si128((const __m128i *)(a + 4U));
+    __m128i a67 = _mm_loadu_si128((const __m128i *)(a + 6U));
+    __m128i l01 = _mm_loadu_si128((const __m128i *)(l + 0U));
+    __m128i l23 = _mm_loadu_si128((const __m128i *)(l + 2U));
+    __m128i l45 = _mm_loadu_si128((const __m128i *)(l + 4U));
+    __m128i l67 = _mm_loadu_si128((const __m128i *)(l + 6U));
+    __m128i d01 = _mm_andnot_si128(l01, a01);
+    __m128i d23 = _mm_andnot_si128(l23, a23);
+    __m128i d45 = _mm_andnot_si128(l45, a45);
+    __m128i d67 = _mm_andnot_si128(l67, a67);
+    __m128i any = _mm_or_si128(_mm_or_si128(d01, d23), _mm_or_si128(d45, d67));
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, _mm_setzero_si128())) == 0xFFFF) {
+        return false;
+    }
+    _mm_storeu_si128((__m128i *)(a + 0U), _mm_and_si128(a01, l01));
+    _mm_storeu_si128((__m128i *)(a + 2U), _mm_and_si128(a23, l23));
+    _mm_storeu_si128((__m128i *)(a + 4U), _mm_and_si128(a45, l45));
+    _mm_storeu_si128((__m128i *)(a + 6U), _mm_and_si128(a67, l67));
+    return true;
+#else
+    bool changed = false;
+    for (size_t k = 0U; k < 8U; k++) {
+        uint64_t aw =
+            atomic_load_explicit(&allocWords[k], memory_order_relaxed);
+        uint64_t lw = atomic_load_explicit(&liveWords[k], memory_order_relaxed);
+        uint64_t kept = aw & lw;
+        if (kept != aw) {
+            atomic_store_explicit(&allocWords[k], kept, memory_order_relaxed);
+            changed = true;
+        }
+    }
+    return changed;
 #endif
 }
 
