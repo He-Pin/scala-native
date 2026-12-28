@@ -106,15 +106,28 @@ class HelixStackTracePinTest {
       // NativeThread frames are scrubbed; query heap-wide explicit permanent +
       // transient scoped pins directly so transient conservative/raw-ptr cycle
       // pins from other test threads never contaminate the measurement.
-      System.gc()
-      System.gc()
       val base = baselinePins.getOrElse {
         fail("Expected explicitPinnedRegions support on Helix GC")
         null
       }
-      val after = GCDiagnostics.explicitPinnedRegions().getOrElse {
-        fail("Expected explicitPinnedRegions support on Helix GC")
-        null
+      def collectAndCount(): GCDiagnostics.ExplicitPinSnapshot = {
+        System.gc()
+        System.gc()
+        GCDiagnostics.explicitPinnedRegions().getOrElse {
+          fail("Expected explicitPinnedRegions support on Helix GC")
+          null
+        }
+      }
+      // `join` returns before the native thread has left its start routine.
+      // Until then its stack keeps the (pinned) NativeThread reachable, so on a
+      // busy host the first count can still be higher: only a count that stays
+      // higher is a permanent pin.
+      val deadline = System.nanoTime() + 10000000000L
+      var after = collectAndCount()
+      while (after.permanentRegions > base.permanentRegions &&
+          System.nanoTime() - deadline < 0L) {
+        Thread.sleep(20)
+        after = collectAndCount()
       }
       assertTrue(
         s"Permanent pinned regions grew across $threadCount threads: " +
