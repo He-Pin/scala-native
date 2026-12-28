@@ -66,6 +66,7 @@ class LinktimeConditionsSpec extends OptimizerSpec {
       s"$linktimeInfo.is32BitPlatform",
       s"$linktimeInfo.isMultithreadingEnabled",
       s"$linktimeInfo.isCompactObjectHeadersEnabled",
+      s"$linktimeInfo.isCompressedRefsEnabled",
       s"$linktimeInfo.isWeakReferenceSupported",
       s"$linktimeInfo.target.arch",
       s"$linktimeInfo.target.vendor",
@@ -75,6 +76,7 @@ class LinktimeConditionsSpec extends OptimizerSpec {
       s"$linktimeInfo.gc.isBoehm",
       s"$linktimeInfo.gc.isImmix",
       s"$linktimeInfo.gc.isCommix",
+      s"$linktimeInfo.gc.isHelix",
       s"$linktimeInfo.gc.isNone",
       s"$linktimeInfo.contendedPaddingWidth"
     )

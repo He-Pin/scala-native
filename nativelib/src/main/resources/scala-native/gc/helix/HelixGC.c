@@ -121,7 +121,8 @@ NOINLINE void scalanative_GC_shutdown(void) {
 #define HELIX_ALLOC_MAYBE_NOINLINE
 #endif
 
-GC_ALLOC_INLINE void *scalanative_GC_alloc_small(Rtti *info, size_t size) {
+HELIX_GC_ALLOC_INLINE void *scalanative_GC_alloc_small(Rtti *info,
+                                                       size_t size) {
     size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);
     MutatorThread *self = currentMutatorThread;
     if (LIKELY(self != NULL)) {
@@ -216,7 +217,7 @@ scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
     return HelixHeap_AllocArraySlow(info, length, stride);
 }
 
-GC_ALLOC_INLINE void *
+HELIX_GC_ALLOC_INLINE void *
 scalanative_GC_helix_copy_of_refs(Rtti *arrcls, void *srcObj, size_t srcPos,
                                   size_t copyLen, size_t newLen) {
     // Fused fast path for Arrays.copyOf / copyOfRange on ObjectArray:

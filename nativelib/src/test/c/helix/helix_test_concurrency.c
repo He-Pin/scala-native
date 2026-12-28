@@ -6387,7 +6387,7 @@ NOINLINE void test_sched_seed_deterministic_tape_and_concurrent_gc(void) {
     memset(workers, 0, sizeof(workers));
     // Register ONLY the genuine GC reference words (never non-GC integers or
     // stack control pointers inside `SchedSeedWorkerCtx`).
-    scalanative_GC_add_roots(&workerRoots[0][0], &workerRoots[4][0]);
+    scalanative_GC_add_roots((void *)workerRoots, (void *)(workerRoots + 4));
     for (uint32_t w = 0U; w < 4U; w++) {
         workers[w].workerIdx = w;
         workers[w].sharedLock = &sharedLock;
@@ -6451,7 +6451,7 @@ NOINLINE void test_sched_seed_deterministic_tape_and_concurrent_gc(void) {
         helixStoreRef(&workerRoots[w][0], NULL);
         helixStoreRef(&workerRoots[w][1], NULL);
     }
-    scalanative_GC_remove_roots(&workerRoots[0][0], &workerRoots[4][0]);
+    scalanative_GC_remove_roots((void *)workerRoots, (void *)(workerRoots + 4));
     helix_cond_destroy(&sharedCond);
     helix_mutex_destroy(&sharedLock);
 

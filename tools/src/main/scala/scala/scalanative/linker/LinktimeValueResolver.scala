@@ -26,9 +26,12 @@ private[linker] trait LinktimeValueResolver { self: Reach =>
       s"$linktimeInfo.isMultithreadingEnabled" -> conf.multithreadingSupport,
       s"$linktimeInfo.isCompactObjectHeadersEnabled" -> codegen.ClassReference
         .usesCompactHeaders(conf),
+      s"$linktimeInfo.isCompressedRefsEnabled" -> codegen.CompressedReferences
+        .isUsed(conf),
       s"$linktimeInfo.isWeakReferenceSupported" -> {
         conf.gc == GC.Immix ||
         conf.gc == GC.Commix ||
+        conf.gc == GC.Helix ||
         conf.gc == GC.Boehm
       },
       s"$linktimeInfo.isGCMetricsEnabled" -> GarbageCollectorConfig.Settings
