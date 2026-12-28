@@ -2739,7 +2739,7 @@ final_mark_in_stw:;
             HelixPreciseRootList_Init(&preciseOldRoots);
             HelixRoots_ScanAllAndSpecialsSTWCollectPrecise(
                 heap, /*pinRegions=*/true, HELIX_ROOT_FILTER_OLD_GROUP,
-                (int32_t)g, &preciseOldRoots);
+                (int32_t)g, 0U, &preciseOldRoots);
 #else
             HelixRoots_ScanAllAndSpecialsSTW(heap, /*pinRegions=*/true,
                                              HELIX_ROOT_FILTER_OLD_GROUP,

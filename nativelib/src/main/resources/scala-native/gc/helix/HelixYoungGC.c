@@ -2393,19 +2393,33 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     }
     uint64_t iyT1 = dbgTiming ? Time_current_nanos() : 0ULL;
 
+    bool oldActive =
+        atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
+    uint8_t curTenuring =
+        atomic_load_explicit(&heap->tenuringThreshold, memory_order_relaxed);
+    uint8_t vtPinnedPromoAge = HelixPolicy_ComputePinnedYoungPromoAge(
+        curTenuring, heap->maxPromotionAge, true);
+    uint8_t normalPinnedPromoAge = HelixPolicy_ComputePinnedYoungPromoAge(
+        curTenuring, heap->maxPromotionAge, false);
+
     // Fused parallel STW root + specialObjects scan: steals mutator thread
     // stacks, custom roots, and specialObjects (BlobArrays & SuspendedStacks
     // with O(1) youngCleanHandle skipping) across already-spawned GC workers
     // using 8-wide 64B SIMD in-heap filtering + O(1) word < r->top pinning.
+    // Pass `vtPinnedPromoAge` when `!oldActive` so regions pinned by dormant
+    // VT stacks (`HELIX_REGION_FLAG_YOUNG_VT_PIN`) and guaranteed to tenure
+    // in-place to OLD before this STW releases cache `youngCleanHandle` on the
+    // exact same cycle (zero extra rescan cycle).
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
     HelixPreciseRootList preciseYoungRoots;
     HelixPreciseRootList_Init(&preciseYoungRoots);
     HelixRoots_ScanAllAndSpecialsSTWCollectPrecise(
         heap, /*pinRegions=*/true, HELIX_ROOT_FILTER_YOUNG_ONLY, -1,
-        &preciseYoungRoots);
+        oldActive ? 0U : vtPinnedPromoAge, &preciseYoungRoots);
 #else
-    HelixRoots_ScanAllAndSpecialsSTW(heap, /*pinRegions=*/true,
-                                     HELIX_ROOT_FILTER_YOUNG_ONLY, -1);
+    HelixRoots_ScanAllAndSpecialsSTWEx(heap, /*pinRegions=*/true,
+                                       HELIX_ROOT_FILTER_YOUNG_ONLY, -1,
+                                       oldActive ? 0U : vtPinnedPromoAge);
 #endif
     uint64_t iyT2 = dbgTiming ? Time_current_nanos() : 0ULL;
     uint64_t iyT3 = iyT2;
@@ -2413,8 +2427,6 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     // Populate Young CSet (all non-empty, unpinned Young/Survivor regions) via
     // phase-transition-safe sizing (`HelixAssist_ComputeYoungCSetBudget`) and
     // O(YoungRegions) `youngRegionBitmap` traversal.
-    bool oldActive =
-        atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
     uint32_t freeNow =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
     uint32_t oldGroupRes = atomic_load_explicit(
@@ -2574,19 +2586,18 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                         curAge < 255U ? (uint8_t)(curAge + 1U) : 255U;
                     atomic_store_explicit(&r->age, nextAge,
                                           memory_order_relaxed);
-                    uint8_t promoAge = atomic_load_explicit(
-                        &heap->tenuringThreshold, memory_order_relaxed);
-                    uint8_t floorAge =
-                        heap->maxPromotionAge < (uint8_t)HELIX_PROMOTION_AGE
-                            ? heap->maxPromotionAge
-                            : (uint8_t)HELIX_PROMOTION_AGE;
-                    if (promoAge < floorAge) {
-                        promoAge = floorAge;
+                    uint32_t permPins = atomic_load_explicit(
+                        &r->permanentPinCount, memory_order_relaxed);
+                    bool vtPinned =
+                        HelixRegion_HasFlag(r, HELIX_REGION_FLAG_YOUNG_VT_PIN);
+                    if (vtPinned) {
+                        HelixRegion_ClearFlag(r,
+                                              HELIX_REGION_FLAG_YOUNG_VT_PIN);
                     }
-                    if (!oldActive &&
-                        (nextAge >= promoAge ||
-                         atomic_load_explicit(&r->permanentPinCount,
-                                              memory_order_relaxed) > 0U)) {
+                    uint8_t effPromoAge =
+                        vtPinned ? vtPinnedPromoAge : normalPinnedPromoAge;
+                    if (HelixPolicy_WillPinnedRegionTenureThisStw(
+                            oldActive, curAge, effPromoAge, permPins, false)) {
                         // Clear Young cycle pin immediately before tenuring to
                         // OLD (which clears this region from
                         // youngRegionBitmap).
@@ -2810,12 +2821,38 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                  (iyT4 - iyT0) >=
                      (diagThreshY > 0ULL ? diagThreshY : 500000ULL))) {
         if (diagThreshY > 0ULL) {
-            fprintf(stderr,
-                    "[HELIX_DIAG_IY] total=%.3fms prep=%.3fms roots=%.3fms "
-                    "cset=%.3fms csetCount=%u free=%u maxCSet=%u spec=%zu\n",
-                    (double)(iyT4 - iyT0) / 1e6, (double)(iyT1 - iyT0) / 1e6,
-                    (double)(iyT2 - iyT1) / 1e6, (double)(iyT4 - iyT3) / 1e6,
-                    csetCount, freeNow, maxYoungCSet, heap->specialObjectCount);
+            fprintf(
+                stderr,
+                "[HELIX_DIAG_IY] total=%.3fms prep=%.3fms roots=%.3fms "
+                "cset=%.3fms csetCount=%u free=%u maxCSet=%u spec=%zu "
+                "skip=%llu res=%zu stkKB=%llu custKB=%llu specKB=%llu "
+                "dynKB=%llu dyn=%.3fms\n",
+                (double)(iyT4 - iyT0) / 1e6, (double)(iyT1 - iyT0) / 1e6,
+                (double)(iyT2 - iyT1) / 1e6, (double)(iyT4 - iyT3) / 1e6,
+                csetCount, freeNow, maxYoungCSet, heap->specialObjectCount,
+                (unsigned long long)atomic_load_explicit(
+                    &heap->lastStwSpecialYoungSkipped, memory_order_relaxed),
+                atomic_load_explicit(&heap->stwResumedSpecials,
+                                     memory_order_relaxed),
+                (unsigned long long)(atomic_load_explicit(
+                                         &heap->lastStwDiagStackBytes,
+                                         memory_order_relaxed) >>
+                                     10),
+                (unsigned long long)(atomic_load_explicit(
+                                         &heap->lastStwDiagCustomBytes,
+                                         memory_order_relaxed) >>
+                                     10),
+                (unsigned long long)(atomic_load_explicit(
+                                         &heap->lastStwDiagSpecialBytes,
+                                         memory_order_relaxed) >>
+                                     10),
+                (unsigned long long)(atomic_load_explicit(
+                                         &heap->lastStwDiagDynBytes,
+                                         memory_order_relaxed) >>
+                                     10),
+                (double)atomic_load_explicit(&heap->lastStwDiagDynNs,
+                                             memory_order_relaxed) /
+                    1e6);
         } else {
             GC_LOG_DEBUG(
                 "Helix Init-Young STW slow (%.3fms): prep=%.3fms "

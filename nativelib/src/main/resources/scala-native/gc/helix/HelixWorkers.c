@@ -1375,11 +1375,12 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         return t > 16 ? 16 : t;
     }
     case HELIX_TASK_OLD_UPDATE_REFS: {
-        // Match Young card-scan 2 MiB/worker (4,096 cards) floor for
-        // latency-bound dirty-card pointer updates, bounded by scannable
-        // non-leaf Old/Humongous + Young cards so `OLD_LEAF`-heavy heaps do
-        // not wake excess workers for tiny card sets, and capped at 2 workers
-        // on <= 32 MiB heaps and 4 homogeneous P-cores on 64 MiB heaps.
+        // Roofline-calibrated dirty-card pointer update fanout: 64B SIMD
+        // clean-card skipping sweeps 16,384 cards (8 MiB scannable Old+Young)
+        // in ~30-50 us on 1 core (matching OS condvar wakeup latency), bounded
+        // by scannable non-leaf Old/Humongous + Young cards so `OLD_LEAF`-heavy
+        // heaps never wake excess helpers for tiny card sets, and capped at 2
+        // workers on <= 32 MiB heaps and 4 homogeneous P-cores on 64 MiB heaps.
         uint32_t committed = HelixHeap_CommittedRegions(heap);
         size_t effCards = workUnits;
         if (heap->scannableRegionBitmap != NULL &&
@@ -1393,8 +1394,11 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
                 effCards = boundCards;
             }
         }
-        int t = clampUsefulThreads(effCards > 0U ? ((effCards + 4095U) / 4096U)
-                                                 : 1U);
+        if (effCards <= 16384U) {
+            return 1;
+        }
+        int t = clampUsefulThreads(
+            effCards > 0U ? ((effCards + 16383U) / 16384U) : 1U);
         size_t commBytes = (size_t)committed << heap->regionShift;
         int compactCap = (commBytes <= ((size_t)32U << 20)) ? 2 : 4;
         if (commBytes <= ((size_t)64U << 20) && t > compactCap) {
@@ -1661,14 +1665,25 @@ static const char *helix_taskName(HelixWorkerTask task) {
     }
 }
 
-static uint64_t helix_minWorkForSkewCheck(HelixWorkerTask task, int workers) {
+static uint64_t helix_minWorkForSkewCheck(const HelixHeap *heap,
+                                          HelixWorkerTask task, int workers) {
     uint64_t p = (uint64_t)workers;
     switch (task) {
     case HELIX_TASK_YOUNG_EVAC:
         return p * 4ULL * (uint64_t)HELIX_CARD_FINE_BATCH;
     case HELIX_TASK_OLD_BUILD_RSET:
-    case HELIX_TASK_OLD_UPDATE_REFS:
-        return p * 16ULL * (uint64_t)HELIX_CARD_FINE_BATCH;
+    case HELIX_TASK_OLD_UPDATE_REFS: {
+        uint64_t perWorker = 16ULL * (uint64_t)HELIX_CARD_FINE_BATCH;
+        if (atomic_load_explicit(&heap->mediumSuperRegionsOpened,
+                                 memory_order_relaxed) > 0ULL) {
+            uint64_t medCards =
+                (8ULL * (uint64_t)heap->regionSize) >> HELIX_CARD_SHIFT;
+            if (medCards > perWorker) {
+                perWorker = medCards;
+            }
+        }
+        return p * perWorker;
+    }
     case HELIX_TASK_OLD_MERGE_CARDS:
         return p * 16384ULL;
     case HELIX_TASK_OLD_MARK:
@@ -1835,7 +1850,8 @@ static void helix_aggregateTaskSkewReport(HelixHeap *heap, HelixWorkerTask task,
 
     uint64_t minBytes = helix_minBytesForSkewCheck(heap, task, workers);
     uint32_t workIF = helix_computeImbalancePermille(
-        workers, maxWork, totalWork, helix_minWorkForSkewCheck(task, workers));
+        workers, maxWork, totalWork,
+        helix_minWorkForSkewCheck(heap, task, workers));
     uint32_t bytesIF =
         helix_computeImbalancePermille(workers, maxBytes, totalBytes, minBytes);
 
@@ -1851,10 +1867,11 @@ static void helix_aggregateTaskSkewReport(HelixHeap *heap, HelixWorkerTask task,
     atomic_store_explicit(&rep->lastWorkImbalancePermille, workIF,
                           memory_order_release);
 
-    // For mark (`OLD_MARK` / `FULL_MARK`) and group-evac (`OLD_EVAC_GROUP`)
-    // tasks, require `totalBytes >= minBytes` before firing on `workIF` so a
-    // tiny root chunk or sparse mostly-empty chunk sweep (where `bytesIF ==
-    // 1.00`) never emits a spurious skew alarm.
+    // For mark (`OLD_MARK` / `FULL_MARK`), group-evac (`OLD_EVAC_GROUP`), and
+    // card-sweep (`OLD_BUILD_RSET` / `OLD_UPDATE_REFS`) tasks, require
+    // `totalBytes >= minBytes` before firing on `workIF` so a tiny root chunk
+    // or sparse mostly-empty chunk sweep (where `bytesIF == 1.00`) never emits
+    // a spurious skew alarm.
     // Similarly, for `STW_SCAN_ROOTS` / `STW_TRACE_VT_STACKS`, O(1) zero-byte
     // dormant-VT skipping finishes 500+ entries in ~1-8 us before OS helper
     // wakeup; only warn on `workIF` when substantial root/stack bytes
@@ -1863,6 +1880,8 @@ static void helix_aggregateTaskSkewReport(HelixHeap *heap, HelixWorkerTask task,
         (workIF > 2500U && task != HELIX_TASK_YOUNG_EVAC &&
          ((task != HELIX_TASK_OLD_MARK && task != HELIX_TASK_FULL_MARK &&
            task != HELIX_TASK_OLD_EVAC_GROUP &&
+           task != HELIX_TASK_OLD_BUILD_RSET &&
+           task != HELIX_TASK_OLD_UPDATE_REFS &&
            task != HELIX_TASK_OLD_PRECLEAR_METADATA &&
            task != HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES) ||
           totalBytes >= minBytes) &&

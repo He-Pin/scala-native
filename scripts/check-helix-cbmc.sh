@@ -423,6 +423,8 @@ register_case 34 1 "HelixPolicy Core (RegionShift/Gaps/Hysteresis/YoungTrigger/T
 register_case 36 1 "HelixPolicy Core --32 (32-bit micro-region/Gaps/Hysteresis/Tenuring)" "cbmc_policy_harness.c" "" --drop-unused-functions --32 --arch i386
 register_case 38 0 "HelixPolicy WindowClimber --64 (rollback/PROBE/corrupt/monotonicity)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CLIMBER_MODEL=1
 register_case 40 0 "HelixPolicy WindowClimber --32 (rollback/PROBE/corrupt/monotonicity)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CLIMBER_MODEL=1 --32 --arch i386
+register_case 41 0 "HelixPolicy PinnedTenure & StwRootWork --64 (zero-lag parity/overflow)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_STW_ROOT_PIN_MODEL=1
+register_case 42 0 "HelixPolicy PinnedTenure & StwRootWork --32 (32-bit zero-lag parity/overflow)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_STW_ROOT_PIN_MODEL=1 --32 --arch i386
 register_case 55 0 "HelixBackingStore & Micro-Regions --64 (No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" "" --drop-unused-functions
 register_case 55 0 "HelixBackingStore & Micro-Regions --32 (32-bit No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" "" --drop-unused-functions --32 --arch i386
 register_case 60 0 "HelixMemoryControl (Cgroup/SoftMax/Grow/OldHeadroom/MaxYoung)" "cbmc_memory_control_harness.c" "" --drop-unused-functions

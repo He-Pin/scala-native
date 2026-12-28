@@ -1242,6 +1242,86 @@ uint8_t HelixPolicy_ComputeNextTenuringThreshold(const HelixTenuringInput *in) {
     return nextThresh;
 }
 
+uint8_t HelixPolicy_ComputePinnedYoungPromoAge(uint8_t tenuringThreshold,
+                                               uint8_t maxPromotionAge,
+                                               bool hasSuspendedStackPin) {
+    uint8_t maxPromo = maxPromotionAge;
+    if (maxPromo < (uint8_t)HELIX_MIN_PROMOTION_AGE) {
+        maxPromo = (uint8_t)HELIX_MIN_PROMOTION_AGE;
+    }
+    if (maxPromo > (uint8_t)HELIX_MAX_PROMOTION_AGE) {
+        maxPromo = (uint8_t)HELIX_MAX_PROMOTION_AGE;
+    }
+    uint8_t floorAge = (maxPromo < (uint8_t)HELIX_PROMOTION_AGE)
+                           ? maxPromo
+                           : (uint8_t)HELIX_PROMOTION_AGE;
+    uint8_t promoAge = tenuringThreshold;
+    if (promoAge < floorAge) {
+        promoAge = floorAge;
+    }
+    if (promoAge > maxPromo) {
+        promoAge = maxPromo;
+    }
+    if (hasSuspendedStackPin &&
+        promoAge > (uint8_t)HELIX_PINNED_YOUNG_MAX_PROMOTION_AGE) {
+        promoAge = (uint8_t)HELIX_PINNED_YOUNG_MAX_PROMOTION_AGE;
+    }
+    return promoAge;
+}
+
+bool HelixPolicy_WillPinnedRegionTenureThisStw(bool oldActive, uint8_t curAge,
+                                               uint8_t pinnedPromoAge,
+                                               uint32_t permanentPinCount,
+                                               bool isRawPtrRegion) {
+    if (oldActive || isRawPtrRegion || pinnedPromoAge == 0U) {
+        return false;
+    }
+    uint8_t nextAge = curAge < 255U ? (uint8_t)(curAge + 1U) : 255U;
+    return (nextAge >= pinnedPromoAge) || (permanentPinCount > 0U);
+}
+
+size_t HelixPolicy_ComputeStwRootWorkUnits(
+    size_t actualStackBytes, size_t customBytes, size_t specialCount,
+    size_t prevScanBytes, size_t prevSpecialCount, size_t maxStealable,
+    bool scanSpecials, size_t wakeupBytes, size_t specialEstBytes) {
+    if (maxStealable == 0U || wakeupBytes == 0U) {
+        return 0U;
+    }
+    size_t baseBytes = (SIZE_MAX - actualStackBytes < customBytes)
+                           ? SIZE_MAX
+                           : (actualStackBytes + customBytes);
+    size_t estScanBytes = baseBytes;
+    if (scanSpecials) {
+        if (prevScanBytes > 0U && specialCount <= prevSpecialCount) {
+            if (prevScanBytes > estScanBytes) {
+                estScanBytes = prevScanBytes;
+            }
+        } else if (specialCount > 0U && specialEstBytes > 0U) {
+            size_t specEst = (specialCount > SIZE_MAX / specialEstBytes)
+                                 ? SIZE_MAX
+                                 : (specialCount * specialEstBytes);
+            estScanBytes = (SIZE_MAX - estScanBytes < specEst)
+                               ? SIZE_MAX
+                               : (estScanBytes + specEst);
+        }
+    }
+    size_t units;
+    if (estScanBytes == 0U) {
+        units = 1U;
+    } else if (estScanBytes > SIZE_MAX - (wakeupBytes - 1U)) {
+        units = maxStealable;
+    } else {
+        units = (estScanBytes + (wakeupBytes - 1U)) / wakeupBytes;
+    }
+    if (units == 0U) {
+        units = 1U;
+    }
+    if (units > maxStealable) {
+        units = maxStealable;
+    }
+    return units;
+}
+
 static uint32_t helix_climber_score(uint32_t surv, uint32_t promo,
                                     uint32_t pauseOv) {
     // Linear weighted fixed-point objective in [0, 1000] (higher is better):

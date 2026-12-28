@@ -1710,7 +1710,7 @@ NOINLINE void test_db08_vt_zero_pin_real_gc_cycle(void) {
     uint64_t ySkipped = 0, yBytes = 0, yDyn = 0;
     helix_scanSpecialEntrySTW(&helixHeap, &youngEntry, committed,
                               /*pinRegions=*/true, /*isOldMarkMode=*/false,
-                              HELIX_ROOT_FILTER_YOUNG_ONLY, -1, NULL, NULL,
+                              HELIX_ROOT_FILTER_YOUNG_ONLY, -1, 0U, NULL, NULL,
                               NULL, &ySkipped, &yBytes, &yDyn, &preciseYoung);
 
     assert(g_db08Tracer.traceCalls == 1);
@@ -1793,7 +1793,7 @@ NOINLINE void test_db08_vt_zero_pin_real_gc_cycle(void) {
     uint64_t oSkipped = 0, oBytes = 0, oDyn = 0;
     helix_scanSpecialEntrySTW(&helixHeap, &oldEntry, committed,
                               /*pinRegions=*/true, /*isOldMarkMode=*/false,
-                              HELIX_ROOT_FILTER_OLD_GROUP, 0, NULL, NULL,
+                              HELIX_ROOT_FILTER_OLD_GROUP, 0, 0U, NULL, NULL,
                               NULL, &oSkipped, &oBytes, &oDyn, &preciseOld);
 
     assert(g_db08Tracer.traceCalls == 1);
@@ -1862,7 +1862,7 @@ NOINLINE void test_db08_vt_zero_pin_real_gc_cycle(void) {
     uint64_t fSkipped = 0, fBytes = 0, fDyn = 0;
     helix_scanSpecialEntrySTW(&helixHeap, &pinEntry, committed,
                               /*pinRegions=*/true, /*isOldMarkMode=*/false,
-                              HELIX_ROOT_FILTER_YOUNG_ONLY, -1, NULL, NULL,
+                              HELIX_ROOT_FILTER_YOUNG_ONLY, -1, 0U, NULL, NULL,
                               NULL, &fSkipped, &fBytes, &fDyn, &preciseFail);
     assert(preciseFail.count == 0u);
     HelixPreciseRootList_Destroy(&preciseFail);
@@ -2012,7 +2012,7 @@ NOINLINE void test_db08_orchestrator_vt_zero_pin(void) {
     HelixPreciseRootList_Init(&preciseYoung);
     HelixSynchronizer_AcquireBlocking(true);
     HelixRoots_ScanAllAndSpecialsSTWCollectPrecise(
-        &helixHeap, /*pinRegions=*/true, HELIX_ROOT_FILTER_YOUNG_ONLY, -1,
+        &helixHeap, /*pinRegions=*/true, HELIX_ROOT_FILTER_YOUNG_ONLY, -1, 0U,
         &preciseYoung);
     HelixSynchronizer_Release(true);
 
@@ -2070,7 +2070,7 @@ NOINLINE void test_db08_orchestrator_vt_zero_pin(void) {
     HelixPreciseRootList_Init(&preciseOld);
     HelixSynchronizer_AcquireBlocking(true);
     HelixRoots_ScanAllAndSpecialsSTWCollectPrecise(
-        &helixHeap, /*pinRegions=*/true, HELIX_ROOT_FILTER_OLD_GROUP, 0,
+        &helixHeap, /*pinRegions=*/true, HELIX_ROOT_FILTER_OLD_GROUP, 0, 0U,
         &preciseOld);
     HelixSynchronizer_Release(true);
 
@@ -2202,7 +2202,7 @@ NOINLINE void test_db08_multishot_has_live_collector_guard(void) {
     uint64_t skipped = 0, bytes = 0, dyn = 0;
     helix_scanSpecialEntrySTW(&helixHeap, &entry, committed,
                               /*pinRegions=*/true, /*isOldMarkMode=*/false,
-                              HELIX_ROOT_FILTER_YOUNG_ONLY, -1, NULL, NULL,
+                              HELIX_ROOT_FILTER_YOUNG_ONLY, -1, 0U, NULL, NULL,
                               NULL, &skipped, &bytes, &dyn, &precise);
 
     assert(g_stage14BlobResolverCalls >= 1u);
@@ -2225,7 +2225,7 @@ NOINLINE void test_db08_multishot_has_live_collector_guard(void) {
     dyn = 0;
     helix_scanSpecialEntrySTW(&helixHeap, &entry, committed,
                               /*pinRegions=*/true, /*isOldMarkMode=*/false,
-                              HELIX_ROOT_FILTER_YOUNG_ONLY, -1, NULL, NULL,
+                              HELIX_ROOT_FILTER_YOUNG_ONLY, -1, 0U, NULL, NULL,
                               NULL, &skipped, &bytes, &dyn, NULL);
 
     assert(g_stage14BlobResolverCalls >= 1u);

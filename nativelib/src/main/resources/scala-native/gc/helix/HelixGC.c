@@ -613,6 +613,8 @@ void scalanative_GC_remove_roots(void *addr_low, void *addr_high) {
 typedef struct HelixWrappedThreadArgs {
     ThreadStartRoutine fn;
     RoutineArgs args;
+    void *argsStableRef;
+    size_t argsInteriorOff;
 } HelixWrappedThreadArgs;
 
 extern void scalanative_StackOverflowGuards_close(void);
@@ -653,10 +655,17 @@ static ThreadRoutineReturnType WINAPI helixProxyThreadStart(void *args) {
     HelixWrappedThreadArgs *wrapped = (HelixWrappedThreadArgs *)args;
     ThreadStartRoutine fn = wrapped->fn;
     RoutineArgs origArgs = wrapped->args;
+    void *argsStableRef = wrapped->argsStableRef;
+    size_t argsInteriorOff = wrapped->argsInteriorOff;
     HelixFootprint_Free(HELIX_FOOTPRINT_MUTATOR_NODES, args,
                         sizeof(HelixWrappedThreadArgs));
     if (!HelixMutatorThread_Init((word_t **)stackBottom))
         abort();
+    if (argsStableRef != NULL) {
+        uint8_t *base = (uint8_t *)scalanative_GC_stable_ref_get(argsStableRef);
+        origArgs = base != NULL ? (RoutineArgs)(base + argsInteriorOff) : NULL;
+        scalanative_GC_stable_ref_dispose(argsStableRef);
+    }
     if (!InitOnceExecuteOnce(&helixProxyThreadKeyOnce, helixProxyThreadKeyInit,
                              NULL, NULL) ||
         !FlsSetValue(helixProxyThreadKey, currentMutatorThread))
@@ -672,19 +681,51 @@ HANDLE scalanative_GC_CreateThread(LPSECURITY_ATTRIBUTES threadAttributes,
                                    SIZE_T stackSize, ThreadStartRoutine routine,
                                    RoutineArgs args, DWORD creationFlags,
                                    DWORD *threadId) {
+    volatile RoutineArgs pinnedArg = args;
+    MutatorThread *self = currentMutatorThread;
+    bool wasManaged =
+        (self != NULL &&
+         atomic_load_explicit(&self->state, memory_order_relaxed) ==
+             GC_MutatorThreadState_Managed);
+    void *argsStableRef = NULL;
+    size_t argsInteriorOff = 0U;
+    if (wasManaged && args != NULL && helixHeap.initialized &&
+        HelixHeap_ContainsPtr(&helixHeap, args)) {
+        Object *baseObj =
+            HelixHeap_FindObjectContaining(&helixHeap, (uintptr_t)args);
+        if (baseObj != NULL) {
+            argsInteriorOff = (size_t)((uintptr_t)args - (uintptr_t)baseObj);
+            argsStableRef = scalanative_GC_stable_ref_create(baseObj);
+            if (argsStableRef != NULL) {
+                pinnedArg = NULL;
+            }
+        }
+    }
+    if (wasManaged) {
+        HelixMutatorThread_PreFlushSatb(self);
+        HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
+    }
     HelixWrappedThreadArgs *proxyArgs =
         (HelixWrappedThreadArgs *)HelixFootprint_Malloc(
             HELIX_FOOTPRINT_MUTATOR_NODES, sizeof(HelixWrappedThreadArgs));
-    if (proxyArgs == NULL) {
-        return NULL;
+    HANDLE h = NULL;
+    if (proxyArgs != NULL) {
+        proxyArgs->fn = routine;
+        proxyArgs->args = argsStableRef != NULL ? NULL : (RoutineArgs)pinnedArg;
+        proxyArgs->argsStableRef = argsStableRef;
+        proxyArgs->argsInteriorOff = argsInteriorOff;
+        h = CreateThread(threadAttributes, stackSize, &helixProxyThreadStart,
+                         (RoutineArgs)proxyArgs, creationFlags, threadId);
+        if (h == NULL) {
+            HelixFootprint_Free(HELIX_FOOTPRINT_MUTATOR_NODES, proxyArgs,
+                                sizeof(HelixWrappedThreadArgs));
+        }
     }
-    proxyArgs->fn = routine;
-    proxyArgs->args = args;
-    HANDLE h = CreateThread(threadAttributes, stackSize, &helixProxyThreadStart,
-                            (RoutineArgs)proxyArgs, creationFlags, threadId);
-    if (h == NULL) {
-        HelixFootprint_Free(HELIX_FOOTPRINT_MUTATOR_NODES, proxyArgs,
-                            sizeof(HelixWrappedThreadArgs));
+    if (wasManaged) {
+        HelixMutatorThread_Admit(self);
+    }
+    if (h == NULL && argsStableRef != NULL) {
+        scalanative_GC_stable_ref_dispose(argsStableRef);
     }
     return h;
 }
@@ -727,14 +768,26 @@ static ThreadRoutineReturnType helixProxyThreadStart(void *args) {
     HelixWrappedThreadArgs *wrapped = (HelixWrappedThreadArgs *)args;
     ThreadStartRoutine fn = wrapped->fn;
     RoutineArgs origArgs = wrapped->args;
+    void *argsStableRef = wrapped->argsStableRef;
+    size_t argsInteriorOff = wrapped->argsInteriorOff;
     HelixFootprint_Free(HELIX_FOOTPRINT_MUTATOR_NODES, args,
                         sizeof(HelixWrappedThreadArgs));
-    if (!HelixMutatorThread_Init((word_t **)stackBottom))
-        abort();
 #ifdef __GLIBC__
+    // Initialize the thread-exit TLS key BEFORE attaching as a Managed mutator
+    // so glibc pthread_once / pthread_setspecific never run inside a Managed
+    // TTSP window.
     pthread_once(&helixProxyThreadKeyOnce, helixProxyThreadKeyInit);
     if (pthread_setspecific(helixProxyThreadKey, &helixProxyThreadKey) != 0)
         abort();
+#endif
+    if (!HelixMutatorThread_Init((word_t **)stackBottom))
+        abort();
+    if (argsStableRef != NULL) {
+        uint8_t *base = (uint8_t *)scalanative_GC_stable_ref_get(argsStableRef);
+        origArgs = base != NULL ? (RoutineArgs)(base + argsInteriorOff) : NULL;
+        scalanative_GC_stable_ref_dispose(argsStableRef);
+    }
+#ifdef __GLIBC__
     fn(origArgs);
     pthread_setspecific(helixProxyThreadKey, NULL);
     helixProxyThreadCleanup(NULL);
@@ -749,19 +802,56 @@ static ThreadRoutineReturnType helixProxyThreadStart(void *args) {
 int scalanative_GC_pthread_create(pthread_t *thread, pthread_attr_t *attr,
                                   ThreadStartRoutine routine,
                                   RoutineArgs args) {
+    // Keep managed thread-routine arguments (e.g. NativeThread) moving-GC safe
+    // via a lock-free StableRef handle across the parent->child spawn handoff,
+    // and transition a Managed caller to Unmanaged around `pthread_create` so
+    // kernel stack `mmap`/`mprotect`/`clone` never stalls STW TTSP or contends
+    // on process-wide VM locks while Managed.
+    volatile RoutineArgs pinnedArg = args;
+    MutatorThread *self = currentMutatorThread;
+    bool wasManaged =
+        (self != NULL &&
+         atomic_load_explicit(&self->state, memory_order_relaxed) ==
+             GC_MutatorThreadState_Managed);
+    void *argsStableRef = NULL;
+    size_t argsInteriorOff = 0U;
+    if (wasManaged && args != NULL && helixHeap.initialized &&
+        HelixHeap_ContainsPtr(&helixHeap, args)) {
+        Object *baseObj =
+            HelixHeap_FindObjectContaining(&helixHeap, (uintptr_t)args);
+        if (baseObj != NULL) {
+            argsInteriorOff = (size_t)((uintptr_t)args - (uintptr_t)baseObj);
+            argsStableRef = scalanative_GC_stable_ref_create(baseObj);
+            if (argsStableRef != NULL) {
+                pinnedArg = NULL;
+            }
+        }
+    }
+    if (wasManaged) {
+        HelixMutatorThread_PreFlushSatb(self);
+        HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
+    }
     HelixWrappedThreadArgs *proxyArgs =
         (HelixWrappedThreadArgs *)HelixFootprint_Malloc(
             HELIX_FOOTPRINT_MUTATOR_NODES, sizeof(HelixWrappedThreadArgs));
-    if (proxyArgs == NULL) {
-        return ENOMEM;
-    }
-    proxyArgs->fn = routine;
-    proxyArgs->args = args;
-    int rc = pthread_create(thread, attr, &helixProxyThreadStart,
+    int rc = ENOMEM;
+    if (proxyArgs != NULL) {
+        proxyArgs->fn = routine;
+        proxyArgs->args = argsStableRef != NULL ? NULL : (RoutineArgs)pinnedArg;
+        proxyArgs->argsStableRef = argsStableRef;
+        proxyArgs->argsInteriorOff = argsInteriorOff;
+        rc = pthread_create(thread, attr, &helixProxyThreadStart,
                             (RoutineArgs)proxyArgs);
-    if (rc != 0) {
-        HelixFootprint_Free(HELIX_FOOTPRINT_MUTATOR_NODES, proxyArgs,
-                            sizeof(HelixWrappedThreadArgs));
+        if (rc != 0) {
+            HelixFootprint_Free(HELIX_FOOTPRINT_MUTATOR_NODES, proxyArgs,
+                                sizeof(HelixWrappedThreadArgs));
+        }
+    }
+    if (wasManaged) {
+        HelixMutatorThread_Admit(self);
+    }
+    if (rc != 0 && argsStableRef != NULL) {
+        scalanative_GC_stable_ref_dispose(argsStableRef);
     }
     return rc;
 }

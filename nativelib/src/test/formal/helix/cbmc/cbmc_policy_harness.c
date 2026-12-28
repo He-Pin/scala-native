@@ -44,26 +44,217 @@
 
 #ifdef __CPROVER__
 extern uint32_t nondet_uint32(void);
+#ifndef HELIX_CBMC_STW_ROOT_PIN_MODEL
 extern int32_t nondet_int32(void);
+#endif
 extern uint8_t nondet_uint8(void);
 extern bool nondet_bool(void);
 #ifndef HELIX_CBMC_CLIMBER_MODEL
+#ifndef HELIX_CBMC_STW_ROOT_PIN_MODEL
 extern uint64_t nondet_uint64(void);
+#endif
 extern size_t nondet_size(void);
 #endif
 #else
 static uint32_t nondet_uint32(void) { return 256U; }
+#ifndef HELIX_CBMC_STW_ROOT_PIN_MODEL
 static int32_t nondet_int32(void) { return 0; }
+#endif
 static uint8_t nondet_uint8(void) { return 2U; }
 static bool nondet_bool(void) { return false; }
 #ifndef HELIX_CBMC_CLIMBER_MODEL
+#ifndef HELIX_CBMC_STW_ROOT_PIN_MODEL
 static uint64_t nondet_uint64(void) { return 4ULL; }
+#endif
 static size_t nondet_size(void) { return (size_t)64U << 20; }
 #endif
 #endif
 
 int main(void) {
-#ifndef HELIX_CBMC_CLIMBER_MODEL
+#if defined(HELIX_CBMC_STW_ROOT_PIN_MODEL)
+    // 7. Pinned-Young bounded convergence (`ComputePinnedYoungPromoAge` &
+    //    `WillPinnedRegionTenureThisStw`) + overflow-free STW root Roofline
+    //    wakeup gate (`ComputeStwRootWorkUnits`), verified on both 64-bit and
+    //    32-bit architectures across full unconstrained integer domains.
+    uint8_t tThresh1 = nondet_uint8();
+    uint8_t tThresh2 = nondet_uint8();
+    uint8_t maxPromo = nondet_uint8();
+    uint8_t curAge = nondet_uint8();
+    uint32_t permPins = nondet_uint32();
+    bool oldActive = nondet_bool();
+    bool isRawPtr = nondet_bool();
+#ifdef __CPROVER__
+    __CPROVER_assume(tThresh1 <= tThresh2);
+#else
+    tThresh1 = 4U;
+    tThresh2 = 8U;
+    maxPromo = 8U;
+    curAge = 2U;
+    permPins = 0U;
+    oldActive = false;
+    isRawPtr = false;
+#endif
+    uint8_t pAge1 =
+        HelixPolicy_ComputePinnedYoungPromoAge(tThresh1, maxPromo, true);
+    uint8_t pAge2 =
+        HelixPolicy_ComputePinnedYoungPromoAge(tThresh2, maxPromo, true);
+    uint8_t normAge1 =
+        HelixPolicy_ComputePinnedYoungPromoAge(tThresh1, maxPromo, false);
+    uint8_t normAge2 =
+        HelixPolicy_ComputePinnedYoungPromoAge(tThresh2, maxPromo, false);
+
+    uint8_t effMax = maxPromo;
+    if (effMax < (uint8_t)HELIX_MIN_PROMOTION_AGE) {
+        effMax = (uint8_t)HELIX_MIN_PROMOTION_AGE;
+    }
+    if (effMax > (uint8_t)HELIX_MAX_PROMOTION_AGE) {
+        effMax = (uint8_t)HELIX_MAX_PROMOTION_AGE;
+    }
+    uint8_t floorAge = (effMax < (uint8_t)HELIX_PROMOTION_AGE)
+                           ? effMax
+                           : (uint8_t)HELIX_PROMOTION_AGE;
+    uint8_t capAge = (effMax < (uint8_t)HELIX_PINNED_YOUNG_MAX_PROMOTION_AGE)
+                         ? effMax
+                         : (uint8_t)HELIX_PINNED_YOUNG_MAX_PROMOTION_AGE;
+    assert(pAge1 >= floorAge && pAge1 <= capAge);
+    assert(pAge2 >= floorAge && pAge2 <= capAge);
+    assert(pAge1 <= pAge2);
+    assert(pAge1 <= (uint8_t)HELIX_PINNED_YOUNG_MAX_PROMOTION_AGE);
+    if (tThresh1 >= (uint8_t)HELIX_PINNED_YOUNG_MAX_PROMOTION_AGE &&
+        effMax >= (uint8_t)HELIX_PINNED_YOUNG_MAX_PROMOTION_AGE) {
+        assert(pAge1 == (uint8_t)HELIX_PINNED_YOUNG_MAX_PROMOTION_AGE);
+    }
+    // Non-VT (live OS-thread stack) pins preserve the full dynamic
+    // `tenuringThreshold` in `[floorAge, effMax]` and never prematurely cap
+    // below `effMax` when `tenuringThreshold >= effMax`.
+    assert(normAge1 >= floorAge && normAge1 <= effMax);
+    assert(normAge2 >= floorAge && normAge2 <= effMax);
+    assert(normAge1 <= normAge2);
+    assert(pAge1 <= normAge1);
+    if (tThresh1 >= floorAge && tThresh1 <= effMax) {
+        assert(normAge1 == tThresh1);
+    }
+
+    // Exact 1:1 zero-lag parity between `HelixYoungGC.c` (passes `oldActive`
+    // and `pAge1`) and `HelixStwRoots.c` (passes `false` and
+    // `oldActive ? 0U : pAge1`) for non-RAW_PTR regions.
+    bool willYoung = HelixPolicy_WillPinnedRegionTenureThisStw(
+        oldActive, curAge, pAge1, permPins, false);
+    bool willStwRoots = HelixPolicy_WillPinnedRegionTenureThisStw(
+        false, curAge, oldActive ? 0U : pAge1, permPins, false);
+    assert(willYoung == willStwRoots);
+
+    bool willGen = HelixPolicy_WillPinnedRegionTenureThisStw(
+        oldActive, curAge, pAge1, permPins, isRawPtr);
+    if (oldActive || isRawPtr) {
+        assert(!willGen);
+    }
+    assert(!HelixPolicy_WillPinnedRegionTenureThisStw(false, curAge, 0U,
+                                                      permPins, false));
+    if (!oldActive && !isRawPtr && permPins > 0U) {
+        assert(willGen);
+    }
+    if (!oldActive && !isRawPtr && permPins == 0U) {
+        uint8_t nextAge = curAge < 255U ? (uint8_t)(curAge + 1U) : 255U;
+        assert(willGen == (nextAge >= pAge1));
+    }
+
+    // Bounded <= 3-cycle convergence proof from `age = 0`: whenever
+    // `!oldActive` and `!isRawPtr`, a persistently cycle-pinned Young region
+    // MUST tenure within at most `HELIX_PINNED_YOUNG_MAX_PROMOTION_AGE` (= 3)
+    // Young cycles.
+    bool tenuredBy3 = false;
+    uint8_t simAge = 0U;
+    for (uint8_t cyc = 0U; cyc < (uint8_t)HELIX_PINNED_YOUNG_MAX_PROMOTION_AGE;
+         cyc++) {
+        if (HelixPolicy_WillPinnedRegionTenureThisStw(false, simAge, pAge1,
+                                                      permPins, false)) {
+            tenuredBy3 = true;
+            break;
+        }
+        simAge++;
+    }
+    assert(tenuredBy3);
+
+    // Overflow-free STW root Roofline wakeup gate proof across unconstrained
+    // full-width `size_t` inputs (32-bit and 64-bit).
+    size_t actStk = nondet_size();
+    size_t custB = nondet_size();
+    size_t specCnt = nondet_size();
+    size_t prevScan = nondet_size();
+    size_t prevSpec = nondet_size();
+    size_t maxSteal = nondet_size();
+    size_t wakeB = nondet_size();
+    size_t specEstB = nondet_size();
+    bool scanSpec = nondet_bool();
+#ifndef __CPROVER__
+    actStk = 32768U;
+    custB = 24576U;
+    specCnt = 0U;
+    prevScan = 0U;
+    prevSpec = 0U;
+    maxSteal = 36U;
+    wakeB = 131072U;
+    specEstB = 4096U;
+    scanSpec = true;
+#endif
+    size_t units = HelixPolicy_ComputeStwRootWorkUnits(
+        actStk, custB, specCnt, prevScan, prevSpec, maxSteal, scanSpec, wakeB,
+        specEstB);
+    if (maxSteal == 0U || wakeB == 0U) {
+        assert(units == 0U);
+    } else {
+        assert(units >= 1U && units <= maxSteal);
+    }
+
+    // Small-root single-threaded stability & immediate multi-core fanout under
+    // production Roofline parameters (128 KiB wakeup threshold, 4 KiB/special).
+    const size_t prodWake = (size_t)128U << 10;
+    const size_t prodSpecEst = (size_t)4U << 10;
+    size_t prodUnits = HelixPolicy_ComputeStwRootWorkUnits(
+        actStk, custB, specCnt, prevScan, prevSpec, maxSteal, scanSpec,
+        prodWake, prodSpecEst);
+    if (maxSteal >= 1U) {
+        assert(prodUnits >= 1U && prodUnits <= maxSteal);
+        if (specCnt == 0U && (!scanSpec || prevScan == 0U) &&
+            actStk <= (prodWake >> 1) && custB <= (prodWake >> 1)) {
+            assert(prodUnits == 1U);
+        }
+        if (maxSteal >= 2U) {
+            if (actStk > prodWake || custB > prodWake) {
+                assert(prodUnits >= 2U);
+            }
+            if (scanSpec && prevScan == 0U && specCnt >= 33U) {
+                assert(prodUnits >= 2U);
+            }
+            if (scanSpec && prevScan > prodWake && specCnt <= prevSpec) {
+                assert(prodUnits >= 2U);
+            }
+        }
+    }
+
+    // Monotonicity in actual stack bytes: larger stack span never reduces
+    // scheduled STW root worker units.
+    size_t actStkLarger = nondet_size();
+#ifdef __CPROVER__
+    __CPROVER_assume(actStkLarger >= actStk);
+#else
+    actStkLarger = actStk + prodWake;
+#endif
+    size_t unitsLarger = HelixPolicy_ComputeStwRootWorkUnits(
+        actStkLarger, custB, specCnt, prevScan, prevSpec, maxSteal, scanSpec,
+        prodWake, prodSpecEst);
+    assert(unitsLarger >= prodUnits);
+
+#ifdef HELIX_CBMC_BROKEN_MODEL
+    // Negative self-test: falsely claim a persistently pinned Young region at
+    // `age == 2` never tenures when `pAge1 == 3`; CBMC must synthesize a
+    // counterexample cleanly on this assertion.
+    if (!oldActive && !isRawPtr && curAge == 2U && pAge1 == 3U) {
+        assert(!willYoung);
+    }
+#endif
+#elif !defined(HELIX_CBMC_CLIMBER_MODEL)
     // 1. ChooseRegionShift bounds & compact vs >=32M floor.
     size_t minHeap = nondet_size();
     size_t maxHeap = nondet_size();

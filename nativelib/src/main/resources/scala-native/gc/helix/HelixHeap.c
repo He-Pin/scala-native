@@ -1694,6 +1694,11 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->lastStwRootScanBytes, 0U);
     atomic_init(&heap->lastStwSpecialCount, 0U);
     atomic_init(&heap->lastStwMutatorCount, 0U);
+    atomic_init(&heap->lastStwDiagStackBytes, 0ULL);
+    atomic_init(&heap->lastStwDiagCustomBytes, 0ULL);
+    atomic_init(&heap->lastStwDiagSpecialBytes, 0ULL);
+    atomic_init(&heap->lastStwDiagDynBytes, 0ULL);
+    atomic_init(&heap->lastStwDiagDynNs, 0ULL);
     mutex_init(&heap->customRoots.lock);
     atomic_flag_clear(&heap->weakSlotsLock);
     HelixCompressedRefs_InitStaticSpan(heap);
@@ -2479,6 +2484,15 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwSpecialCount, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwMutatorCount, 0U, memory_order_relaxed);
+    atomic_store_explicit(&heap->lastStwDiagStackBytes, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastStwDiagCustomBytes, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastStwDiagSpecialBytes, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastStwDiagDynBytes, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastStwDiagDynNs, 0ULL, memory_order_relaxed);
     // Discard parent's Init-Old-Mark checkmark snapshot and unique-stack stress
     // table without calling free() in the async-signal-safe fork child.
     heap->checkmarkInitRoots = NULL;
