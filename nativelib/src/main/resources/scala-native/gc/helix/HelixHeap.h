@@ -331,6 +331,8 @@ typedef struct HelixHeap {
     uint32_t numaNodeCount;
     uint32_t numaBlockShift;
     uint8_t numaPolicyMode;
+    uint8_t numaConfigMode;
+    uint8_t numaHumongousInterleave;
     atomic_bool numaMbindSupported;
     uint16_t numaPhysNodeIds[HELIX_NUMA_MAX_NODES];
     int8_t numaCpuToSlot[HELIX_NUMA_MAX_CPUS];
@@ -1616,6 +1618,11 @@ static inline void HelixHeap_RehashPoolProbeForHeap(const HelixHeap *heap,
     }
     *probe = next;
 }
+
+void HelixHeap_ConfigureSyntheticNumaForTestEx(HelixHeap *heap,
+                                               uint32_t nodeCount,
+                                               uint32_t cpusPerSocketBlock,
+                                               uint8_t configMode);
 
 void HelixHeap_ConfigureSyntheticNumaForTest(HelixHeap *heap,
                                              uint32_t nodeCount,

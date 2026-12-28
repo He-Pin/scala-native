@@ -19,7 +19,7 @@ import scala.scalanative.codegen.CompressedReferences
  *  collector, or has an invalid value, fails the build.
  */
 sealed trait GarbageCollectorConfig {
-  import GarbageCollectorConfig.{LogLevel, PowerMode}
+  import GarbageCollectorConfig.{LogLevel, NumaMode, PowerMode}
 
   /** Initial size of the heap.
    *
@@ -101,6 +101,36 @@ sealed trait GarbageCollectorConfig {
    *  Default: [[PowerMode.Auto]]
    */
   def powerMode: Option[PowerMode]
+
+  /** Multi-socket NUMA memory placement and active stripe policy for Helix GC.
+   *
+   *  Topology detection always executes dynamically when the compiled binary
+   *  starts on the deployment host (never locked to the build host), and may be
+   *  overridden at launch via `GC_HELIX_NUMA`:
+   *    - [[NumaMode.Auto]]: enables socket-local preferred placement and
+   *      socket-disjoint active stripes across CPU-bearing NUMA nodes while
+   *      automatically interleaving shared `>= 2 MiB` GC metadata tables and
+   *      `>= 4 MiB` (`> 4`-region) Humongous objects across memory controllers;
+   *      degrades to zero-overhead single-node operation on 1-socket hosts,
+   *      single-node container `cpuset` slices, and UMA targets.
+   *    - [[NumaMode.Preferred]]: keeps all heap regions (including large
+   *      Humongous spans) on their socket-local preferred home node with safe
+   *      kernel fallback, while interleaving shared global GC metadata tables.
+   *    - [[NumaMode.Interleave]]: spreads all heap pages round-robin across all
+   *      allowed memory nodes (including CPU-less CXL memory-expander nodes and
+   *      multi-node container memory allowances) to maximize aggregate memory
+   *      bandwidth for shared read-mostly caches.
+   *    - [[NumaMode.Off]]: disables NUMA topology probing, kernel `mbind`
+   *      placement, and multi-socket stripe floors.
+   *
+   *  Environment variable: `GC_HELIX_NUMA` (`auto`, `preferred`, `interleave`,
+   *  `off`; runtime also accepts `nodes:<N>` node-count caps)
+   *
+   *  Supported by: Helix
+   *
+   *  Default: [[NumaMode.Auto]]
+   */
+  def numaMode: Option[NumaMode]
 
   /** Size of the memory blocks each thread allocates from. A thread maps a new
    *  block when the current one is full, so the size has to be greater than the
@@ -261,6 +291,7 @@ sealed trait GarbageCollectorConfig {
   def withCompressedReferences(value: Boolean): GarbageCollectorConfig
   def withCompressedReferencesShift(value: Int): GarbageCollectorConfig
   def withPowerMode(value: PowerMode): GarbageCollectorConfig
+  def withNumaMode(value: NumaMode): GarbageCollectorConfig
   def withThreadHeapBlockSize(value: MemorySize): GarbageCollectorConfig
   def withThreads(value: Int): GarbageCollectorConfig
   def withTimeRatio(value: Double): GarbageCollectorConfig
@@ -342,6 +373,44 @@ object GarbageCollectorConfig {
       )
   }
 
+  /** Multi-socket NUMA memory placement policy for Helix GC. */
+  sealed abstract class NumaMode private (val name: String) {
+    override def toString: String = name
+  }
+  object NumaMode {
+    case object Auto extends NumaMode("auto")
+    case object Preferred extends NumaMode("preferred")
+    case object Interleave extends NumaMode("interleave")
+    case object Off extends NumaMode("off")
+
+    private[build] val all: Seq[NumaMode] =
+      Seq(Auto, Preferred, Interleave, Off)
+
+    /** Get a NUMA mode with given name ("auto", "preferred", "interleave", or
+     *  "off", plus common aliases "local"/"1"/"true" and "0"/"false"/"none"),
+     *  case-insensitively.
+     */
+    private[build] def tryParse(name: String): Option[NumaMode] = {
+      val normalized = name.trim.toLowerCase(java.util.Locale.ROOT)
+      normalized match {
+        case "auto"                               => Some(Auto)
+        case "preferred" | "local" | "1" | "true" => Some(Preferred)
+        case "interleave"                         => Some(Interleave)
+        case "off" | "0" | "false" | "none"       => Some(Off)
+        case _                                    => None
+      }
+    }
+
+    def apply(name: String): NumaMode =
+      tryParse(name).getOrElse(
+        throw new IllegalArgumentException(
+          s"""GC NUMA mode can be either ${all
+              .map("\"" + _ + "\"")
+              .mkString(", ")}, not: $name"""
+        )
+      )
+  }
+
   private final case class Impl(
       initialHeapSize: Option[MemorySize] = None,
       maxHeapSize: Option[MemorySize] = None,
@@ -349,6 +418,7 @@ object GarbageCollectorConfig {
       compressedReferences: Option[Boolean] = None,
       compressedReferencesShift: Option[Int] = None,
       powerMode: Option[PowerMode] = None,
+      numaMode: Option[NumaMode] = None,
       threadHeapBlockSize: Option[MemorySize] = None,
       threads: Option[Int] = None,
       timeRatio: Option[Double] = None,
@@ -370,6 +440,7 @@ object GarbageCollectorConfig {
     def withCompressedReferences(value: Boolean): GarbageCollectorConfig = copy(compressedReferences = Some(value))
     def withCompressedReferencesShift(value: Int): GarbageCollectorConfig = copy(compressedReferencesShift = Some(value))
     def withPowerMode(value: PowerMode): GarbageCollectorConfig = copy(powerMode = Some(value))
+    def withNumaMode(value: NumaMode): GarbageCollectorConfig = copy(numaMode = Some(value))
     def withThreadHeapBlockSize(value: MemorySize): GarbageCollectorConfig = copy(threadHeapBlockSize = Some(value))
     def withThreads(value: Int): GarbageCollectorConfig = copy(threads = Some(value))
     def withTimeRatio(value: Double): GarbageCollectorConfig = copy(timeRatio = Some(value))
@@ -679,6 +750,45 @@ object GarbageCollectorConfig {
       case PowerMode.Eco         => "2"
     }
 
+    private def parseNumaMode(value: String): Either[String, NumaMode] = {
+      val trimmed = value.trim
+      NumaMode
+        .tryParse(trimmed)
+        .orElse {
+          val colonIdx = trimmed.indexOf(':')
+          if (colonIdx <= 0) None
+          else {
+            val head =
+              trimmed.substring(0, colonIdx).toLowerCase(java.util.Locale.ROOT)
+            val tail = trimmed.substring(colonIdx + 1)
+            if (tail.isEmpty || !tail.forall(_.isDigit)) None
+            else
+              scala.util.Try(tail.toLong).toOption.flatMap { n =>
+                head match {
+                  case "nodes" | "auto" =>
+                    Some(if (n == 1L) NumaMode.Off else NumaMode.Auto)
+                  case "preferred" | "local" =>
+                    Some(if (n == 1L) NumaMode.Off else NumaMode.Preferred)
+                  case "interleave" =>
+                    Some(if (n == 1L) NumaMode.Off else NumaMode.Interleave)
+                  case "sim" =>
+                    Some(if (n <= 1L) NumaMode.Off else NumaMode.Auto)
+                  case _ => None
+                }
+              }
+          }
+        }
+        .toRight(
+          s"'$value' is not a NUMA mode (expected auto, preferred, interleave, or off)"
+        )
+    }
+    private def encodeNumaMode(value: NumaMode) = value match {
+      case NumaMode.Auto       => "0"
+      case NumaMode.Preferred  => "1"
+      case NumaMode.Interleave => "2"
+      case NumaMode.Off        => "3"
+    }
+
     private def parsePath(value: String): Either[String, Path] =
       if (value.isEmpty) Left("it is empty")
       else
@@ -897,6 +1007,18 @@ object GarbageCollectorConfig {
       encode = encodePowerMode
     )
 
+    val numaMode = new Setting[NumaMode](
+      name = "numaMode",
+      envVar = Some("GC_HELIX_NUMA"),
+      define = Some("NUMA_MODE"),
+      supportedBy = Set(GC.helix),
+      default = None,
+      get = _.numaMode,
+      set = (c, v) => edit(c)(_.copy(numaMode = v)),
+      parse = parseNumaMode,
+      encode = encodeNumaMode
+    )
+
     val threadHeapBlockSize = new Setting[MemorySize](
       name = "threadHeapBlockSize",
       envVar = Some("GC_THREAD_HEAP_BLOCK_SIZE"),
@@ -1085,6 +1207,7 @@ object GarbageCollectorConfig {
       compressedReferences,
       compressedReferencesShift,
       powerMode,
+      numaMode,
       threadHeapBlockSize,
       threads,
       timeRatio,
