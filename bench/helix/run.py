@@ -41,6 +41,7 @@ if str(BENCH_ROOT) not in sys.path:
 from lib.common import (
     BENCH_EXIT_INCONCLUSIVE,
     check_quiet_host,
+    newest_helix_source_mtime,
     probe_host_cpu_budget,
     sanitize_helix_bench_env,
 )
@@ -163,38 +164,7 @@ def run_step(
 
 
 def _newest_helix_source_mtime() -> tuple[float, str]:
-    newest_t = 0.0
-    newest_p = ""
-    globs = [
-        REPO_ROOT / "nativelib" / "src" / "main" / "resources" / "scala-native" / "gc" / "helix",
-        REPO_ROOT / "tools" / "src" / "main" / "scala" / "scala" / "scalanative" / "codegen",
-    ]
-    extra_files = [
-        REPO_ROOT / "tools" / "src" / "main" / "scala" / "scala" / "scalanative" / "build" / "GarbageCollectorConfig.scala",
-        REPO_ROOT / "sbt-scala-native" / "src" / "main" / "scala" / "scala" / "scalanative" / "sbtplugin" / "NativeConfigJsonFormats.scala",
-        REPO_ROOT / "tools" / "src" / "main" / "scala" / "scala" / "scalanative" / "codegen" / "Lower.scala",
-    ]
-    for base in globs:
-        if not base.exists():
-            continue
-        for p in base.rglob("*"):
-            if not p.is_file():
-                continue
-            if base.name == "codegen" and "Helix" not in p.name:
-                continue
-            if p.suffix not in (".c", ".h", ".scala"):
-                continue
-            mt = p.stat().st_mtime
-            if mt > newest_t:
-                newest_t = mt
-                newest_p = str(p.relative_to(REPO_ROOT))
-    for p in extra_files:
-        if p.is_file():
-            mt = p.stat().st_mtime
-            if mt > newest_t:
-                newest_t = mt
-                newest_p = str(p.relative_to(REPO_ROOT))
-    return newest_t, newest_p
+    return newest_helix_source_mtime(REPO_ROOT)
 
 
 def _first_exec(candidates: list[Path]) -> Path | None:
@@ -1004,6 +974,8 @@ def main() -> int:
             "--fail-on-anomaly",
             "--out", str(out_dir / "http4s.json"),
         ]
+        if args.preserve_helix_env:
+            cmd.append("--preserve-helix-env")
         if args.http4s_helix_bin:
             cmd += ["--helix-bin", args.http4s_helix_bin]
         if args.http4s_commix_bin:
@@ -1027,6 +999,8 @@ def main() -> int:
             "--max-stw-ms", str(suite_stw_ms),
             "--out", str(out_dir / "stress.json"),
         ]
+        if args.preserve_helix_env:
+            cmd.append("--preserve-helix-env")
         if args.preset == "quick":
             cmd += ["--rounds", "1", "--warmup", "5", "--duration", "60", "--gcs", "helix"]
         rcs["stress"] = run_step("stress", cmd, out_dir / "stress.log", env, args.step_timeout_sec, args.compact)

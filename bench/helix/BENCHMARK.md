@@ -49,8 +49,9 @@ Always run benchmarks on a **quiet host** (stop background `sbt` servers first v
 # 4. Run individual suites directly or via --suites
 ./bench/helix/run.py --suites sjsonnet,http4s --tag my_run
 ./bench/helix/suites/sjsonnet.py --tiers 32M,64M,128M,512M,4G --reps 7
-./bench/helix/suites/http4s_doubling.py --gc both --tiers 16M,32M,64M,128M,1G,4G,8G,12G
-./bench/helix/suites/stress.py --scenes echo,nested,server_stream,bidi_stream,scalafmt --rounds 3 --max-stw-ms 1.0
+./bench/helix/suites/http4s_doubling.py --gc both --abba --require-quiet-host --tiers 16M,32M,64M,128M,1G,4G,8G,12G
+./bench/helix/suites/http4s_doubling.py --gc helix --require-quiet-host --load-tool auto --concurrencies 32,64,128,256 --tiers 1G --duration 60
+./bench/helix/suites/stress.py --require-quiet-host --scenes echo,nested,server_stream,bidi_stream,scalafmt --rounds 3 --duration 60 --max-stw-ms 1.0
 ./bench/helix/suites/actor_vt.py --gc both --build --actor-tiers 64M,256M,256M_tight,1G,4G,8G,12G --vt-tiers 64M,256M,1G,4G
 ./bench/helix/suites/medium_buf.py --gc both --tiers 64M,256M,1G,4G
 ./bench/helix/suites/game_loop.py --profiles helix,helix_eco,commix
@@ -65,8 +66,8 @@ Always run benchmarks on a **quiet host** (stop background `sbt` servers first v
 | Suite / Flag | Script | What It Measures |
 |---|---|---|
 | `sjsonnet` | `suites/sjsonnet.py` | 12-case default-heap suite (`startup/-e1`, `rw/*`, `perf/*`, `go/*`, `Fib(32)`) with SHA-256 verification + `16M -> 12G` 11-tier ladder on `rw/kube-prometheus` & `rw/graalvm` |
-| `http4s` | `suites/http4s_doubling.py` | `16M -> 12G` 11-tier 2× doubling ladder (`/json` c=32, `/service` c=32 & c=64), peak RSS, raw Helix/Commix STW breakdown (`STWp99`, `STWmax`, `WrkMax`, `TTSPmx`), Top-5 pauses & skew warning count |
-| `grpc` | `suites/stress.py` | HTTP/2 + Protobuf Unary (`echo`, `nested`), Server Streaming (`server_stream`), Bidi Streaming (`bidi_stream`) at c=8/16/32 across `64M,256M,1G` (warmup 5s + 15s × 3 rounds median) |
+| `http4s` | `suites/http4s_doubling.py` | `16M -> 12G` 11-tier 2× doubling ladder & high-concurrency keep-alive sweep (`--concurrencies`, `--load-tool auto\|http_load_bench\|wrk`, auto `RLIMIT_NOFILE` elevation, optional `--abba`, continuous RSS steady-state drift + `GC_HELIX_MEMORY_SUMMARY_ON_EXIT=1`), raw Helix/Commix STW breakdown (`STWp99`, `STWmax`, `WrkMax`, `TTSPmx`), Top-5 pauses & parallel/card-scan skew warning count |
+| `grpc` | `suites/stress.py` | HTTP/2 + Protobuf Unary (`echo`, `nested`), Server Streaming (`server_stream`), Bidi Streaming (`bidi_stream`) at c=8/16/32 across `64M,256M,1G` (warmup 5s + 60s × 3 rounds median, ambient `GC_HELIX_*` scrubbing, `--require-quiet-host`) |
 | `scalafmt` | `suites/stress.py` | Multi-threaded `scalafmt --test` over 120 repository `.scala` files at `128M` & `512M`, verifying rc & normalized SHA-256 match |
 | `actor_vt` | `suites/actor_vt.py` | Two strictly separate sub-benchmark processes: (1) Pekko-style MPSC `ActorPingPong` scaling `1M actors / GiB` (`64M -> 64k`, `256M_tight -> 1M`, `1G -> 1M` .. `12G -> 12M`), and (2) real `delimcc_oneshot` parked `VtPingPong` with periodic SATB unpark storms & stack-exclusive anchor checks (RAM/page-size capped) |
 | `medium_buf` | `suites/medium_buf.py` | Bimodal `(0.55R, 0.72R, 1.18R, 1.56R)` Pekko Streams / Kafka / Columnar `Array[Byte]` (`OLD_LEAF`) + `Array[AnyRef]` batch-index buffer pool across `64M, 256M, 1G, 4G` (Helix 4× Logical Medium Super-Regions vs Commix: throughput MB/s, peak RSS, STW/TTSP, zero corruptions) |
@@ -136,8 +137,9 @@ When investigating STW/TTSP outliers or gating low-core (`2 vCPU`, `128M`) strea
 # 2. Offline root-cause attribution over any *.gc.csv + *.stderr.log directory
 ./scripts/check-helix-ttsp-gate.py --analyze-dir target/Release/helix_stress_suite/results/run_xxx
 
-# 3. Live 2-CPU 128M 3-round regression gate (protects echo_c32 QPS + enforces STW/TTSP/zero-storm red lines)
-./scripts/check-helix-ttsp-gate.py --run-gate --heap 128M --nprocs 2 --rounds 3 \
+# 3. Live 2-CPU 128M 3-round 60s regression gate (quiet-host exit 3, ambient env scrub, freshness check, protects echo_c32 QPS + enforces STW/TTSP/zero-storm red lines)
+./scripts/check-helix-ttsp-gate.py --run-gate --require-quiet-host --strict-freshness \
+  --heap 128M --nprocs 2 --rounds 3 --duration 60 \
   --scenes echo,nested,server_stream --concurrencies 8,32 \
   --max-stw-p99-ms 1.5 --max-ttsp-ms 1.5 --max-work-ms 1.5
 ```

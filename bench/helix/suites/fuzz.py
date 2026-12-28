@@ -39,6 +39,7 @@ from lib.common import (
     detect_effective_ram_bytes,
     normalize_scalafmt_stdout_sha,
     parse_gc_stats_csv,
+    parse_helix_skew_warnings,
     parse_size_bytes,
     pick_free_port,
 )
@@ -245,7 +246,7 @@ def _check_gc_anomalies(
     failures: List[str] = []
     if "[ScalaNative GC|Error]" in stderr_txt:
         failures.append("GC_ERROR_LOG")
-    skew_warns = len(re.findall(r"parallel skew detected", stderr_txt))
+    skew_warns = parse_helix_skew_warnings(stderr_txt)["total"]
     if not stw_exempt:
         if not gc_stats.get("exists", False):
             failures.append("MISSING_GC_STATS_CSV")

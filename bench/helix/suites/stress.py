@@ -35,10 +35,17 @@ if str(BENCH_ROOT) not in sys.path:
     sys.path.insert(0, str(BENCH_ROOT))
 
 from lib.common import (
+    BENCH_EXIT_INCONCLUSIVE,
+    check_quiet_host,
+    find_stale_helix_binaries,
     normalize_scalafmt_stdout_sha,
     parse_gc_stats_csv,
+    parse_helix_memory_summary,
+    parse_helix_skew_warnings,
     pick_free_port,
+    probe_host_cpu_budget,
     sample_rss_mb,
+    sanitize_helix_bench_env,
 )
 
 REPO_ROOT = BENCH_ROOT.parent.parent
@@ -197,6 +204,7 @@ def run_grpc_round(
     run_dir: Path,
     extra_env: Optional[Dict[str, str]] = None,
     max_stw_threshold_ms: float = 20.0,
+    preserve_helix_env: bool = False,
 ) -> Dict[str, Any]:
     port = pick_free_port()
     tag = f"{gc}_{mode}_c{concurrency}_{heap_size}_r{round_idx}"
@@ -215,9 +223,14 @@ def run_grpc_round(
         "GC_STATS_FILE": str(stats_file),
         "SCALANATIVE_GC_LOG_LEVEL": "WARNING",
     }
+    if gc == "helix":
+        env_overrides["GC_HELIX_MEMORY_SUMMARY_ON_EXIT"] = "1"
     if extra_env:
         env_overrides.update(extra_env)
-    env = os.environ.copy()
+    if preserve_helix_env:
+        env = os.environ.copy()
+    else:
+        env, _ = sanitize_helix_bench_env(os.environ)
     env.update(env_overrides)
 
     srv_cmd = [str(bin_path), str(port), str(sessions), str(blob_size)]
@@ -324,7 +337,9 @@ def run_grpc_round(
     gc_stats = parse_gc_stats_csv(stats_file, gc)
     crashed = srv_rc not in (0, -signal.SIGINT, 130, -signal.SIGTERM, 143)
     stderr_txt = stderr_file.read_text(errors="replace") if stderr_file.exists() else ""
-    skew_warns = len(re.findall(r"parallel skew detected", stderr_txt))
+    skew_info = parse_helix_skew_warnings(stderr_txt)
+    skew_warns = skew_info["total"]
+    mem_summary = parse_helix_memory_summary(stderr_txt) if gc == "helix" else None
     anomalies: List[str] = list(extra_anomalies)
     if crashed:
         anomalies.append(f"CRASH(rc={srv_rc})")
@@ -353,6 +368,8 @@ def run_grpc_round(
         "load": load_json,
         "gc_stats": gc_stats,
         "skew_warns": skew_warns,
+        "skew_detail": skew_info,
+        "mem_summary": mem_summary,
         "anomalies": anomalies,
         "forensics": forensics,
     }
@@ -380,6 +397,7 @@ def run_scalafmt_round(
     run_dir: Path,
     extra_env: Optional[Dict[str, str]] = None,
     max_stw_threshold_ms: float = 20.0,
+    preserve_helix_env: bool = False,
 ) -> Dict[str, Any]:
     tag = f"{gc}_scalafmt_{heap_size}_r{round_idx}"
     stats_file = run_dir / f"{tag}.gc.csv"
@@ -397,9 +415,14 @@ def run_scalafmt_round(
         "GC_STATS_FILE": str(stats_file),
         "SCALANATIVE_GC_LOG_LEVEL": "WARNING",
     }
+    if gc == "helix":
+        env_overrides["GC_HELIX_MEMORY_SUMMARY_ON_EXIT"] = "1"
     if extra_env:
         env_overrides.update(extra_env)
-    env = os.environ.copy()
+    if preserve_helix_env:
+        env = os.environ.copy()
+    else:
+        env, _ = sanitize_helix_bench_env(os.environ)
     env.update(env_overrides)
 
     cmd = [
@@ -442,7 +465,9 @@ def run_scalafmt_round(
     stderr_txt = stderr_file.read_text(errors="replace")
     stdout_txt = stdout_file.read_text(errors="replace") if stdout_file.exists() else ""
     out_sha256 = normalize_scalafmt_stdout_sha(stdout_txt)
-    skew_warns = len(re.findall(r"parallel skew detected", stderr_txt))
+    skew_info = parse_helix_skew_warnings(stderr_txt)
+    skew_warns = skew_info["total"]
+    mem_summary = parse_helix_memory_summary(stderr_txt) if gc == "helix" else None
     # scalafmt --test returns 0 if all formatted (or 1 if unformatted files exist — consistent across both GCs!)
     crashed = timed_out or rc not in (0, 1)
     anomalies: List[str] = []
@@ -472,6 +497,8 @@ def run_scalafmt_round(
         "peak_rss_mb": round(peak_rss_mb, 2),
         "gc_stats": gc_stats,
         "skew_warns": skew_warns,
+        "skew_detail": skew_info,
+        "mem_summary": mem_summary,
         "anomalies": anomalies,
         "forensics": forensics,
     }
@@ -536,16 +563,20 @@ def main() -> int:
     ap.add_argument("--scenes", default="echo,nested,server_stream,bidi_stream,scalafmt")
     ap.add_argument("--gcs", default="helix,commix")
     ap.add_argument("--max-stw-ms", type=float, default=20.0)
+    ap.add_argument(
+        "--require-quiet-host",
+        action="store_true",
+        help=f"Abort with exit {BENCH_EXIT_INCONCLUSIVE} (INCONCLUSIVE) on noisy host",
+    )
+    ap.add_argument("--max-quiet-load-ratio", type=float, default=0.35)
+    ap.add_argument("--preserve-helix-env", action="store_true", help="Keep ambient GC_HELIX_* env vars")
+    ap.add_argument("--strict-freshness", action="store_true", help="Fail fast (rc=2) if any Helix binary is older than gc/helix sources")
     ap.add_argument("--out", default=str(RESULTS_DIR / "stress_report.json"))
     args = ap.parse_args()
 
     if args.rounds < 1 or args.warmup < 0 or args.duration < 1:
         print("ERROR: require --rounds >= 1, --warmup >= 0, --duration >= 1", file=sys.stderr)
         return 2
-
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    run_dir = RESULTS_DIR / f"run_{int(time.time())}"
-    run_dir.mkdir(parents=True, exist_ok=True)
 
     valid_gcs = {"helix", "commix"}
     valid_scenes = {"echo", "nested", "server_stream", "bidi_stream", "scalafmt"}
@@ -559,6 +590,33 @@ def main() -> int:
         return 2
     heaps = [h.strip() for h in args.heaps.split(",") if h.strip()]
     sfmt_heaps = [h.strip() for h in args.scalafmt_heaps.split(",") if h.strip()]
+
+    cpu_budget = probe_host_cpu_budget()
+    is_quiet, quiet_reason, quiet_details = check_quiet_host(
+        max_load_ratio=args.max_quiet_load_ratio, cpu_budget=cpu_budget
+    )
+    if not is_quiet:
+        if args.require_quiet_host:
+            print(
+                f"[INCONCLUSIVE] Quiet-host gate failed ({quiet_reason}); "
+                f"returning exit {BENCH_EXIT_INCONCLUSIVE} without claiming PASS or regression FAIL.",
+                file=sys.stderr,
+            )
+            return BENCH_EXIT_INCONCLUSIVE
+        print(
+            f"WARNING: noisy host detected ({quiet_reason}); pass --require-quiet-host to enforce exit {BENCH_EXIT_INCONCLUSIVE}.",
+            file=sys.stderr,
+        )
+
+    if args.preserve_helix_env:
+        scrubbed_env: List[str] = []
+    else:
+        _, scrubbed_env = sanitize_helix_bench_env(os.environ)
+        if scrubbed_env:
+            print(
+                f"[env-hygiene] scrubbing ambient GC_HELIX_* vars ({', '.join(scrubbed_env)}) "
+                "from stress subprocesses; pass --preserve-helix-env to retain."
+            )
 
     build_log = SUITE_DIR / "build_metrics.log"
     build_metrics = {}
@@ -593,6 +651,30 @@ def main() -> int:
     if missing:
         print(f"ERROR: missing required stress-suite binaries: {', '.join(missing)}", file=sys.stderr)
         return 2
+
+    if "helix" in gcs:
+        fresh_checks = []
+        if want_grpc and "grpcHelix" in bins:
+            fresh_checks.append(("grpcHelix", bins["grpcHelix"]))
+        if want_sfmt and "scalafmtHelix" in bins:
+            fresh_checks.append(("scalafmtHelix", bins["scalafmtHelix"]))
+        if fresh_checks:
+            _, stale_bins = find_stale_helix_binaries(REPO_ROOT, fresh_checks)
+            if stale_bins:
+                if args.strict_freshness:
+                    print(
+                        f"ERROR: stale Helix binaries detected ({', '.join(stale_bins)}); relink before benchmarking.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                print(
+                    f"WARNING: stale Helix binaries detected ({', '.join(stale_bins)}).",
+                    file=sys.stderr,
+                )
+
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    run_dir = RESULTS_DIR / f"run_{int(time.time())}"
+    run_dir.mkdir(parents=True, exist_ok=True)
 
     print("=== BUILD & ARTIFACT METRICS ===")
     for k, bm in build_metrics.items():
@@ -629,6 +711,9 @@ def main() -> int:
 
     report: Dict[str, Any] = {
         "config": vars(args),
+        "host_cpu_budget": cpu_budget,
+        "quiet_host": {"is_quiet": is_quiet, **quiet_details},
+        "scrubbed_helix_env": scrubbed_env,
         "build_metrics": build_metrics,
         "grpc": [],
         "scalafmt": [],
@@ -668,6 +753,7 @@ def main() -> int:
                             r_idx,
                             run_dir,
                             max_stw_threshold_ms=args.max_stw_ms,
+                            preserve_helix_env=args.preserve_helix_env,
                         )
                         rounds.append(res)
                         if res["anomalies"]:
@@ -703,10 +789,10 @@ def main() -> int:
                 if proj not in bins:
                     continue
                 # 1 untimed warmup run
-                _ = run_scalafmt_round(gc, bins[proj], heap_sz, sfmt_files, 0, run_dir, max_stw_threshold_ms=args.max_stw_ms)
+                _ = run_scalafmt_round(gc, bins[proj], heap_sz, sfmt_files, 0, run_dir, max_stw_threshold_ms=args.max_stw_ms, preserve_helix_env=args.preserve_helix_env)
                 rounds = []
                 for r_idx in range(1, args.rounds + 1):
-                    res = run_scalafmt_round(gc, bins[proj], heap_sz, sfmt_files, r_idx, run_dir, max_stw_threshold_ms=args.max_stw_ms)
+                    res = run_scalafmt_round(gc, bins[proj], heap_sz, sfmt_files, r_idx, run_dir, max_stw_threshold_ms=args.max_stw_ms, preserve_helix_env=args.preserve_helix_env)
                     rounds.append(res)
                     if res["anomalies"]:
                         if gc == "helix" or "helix" not in gcs:

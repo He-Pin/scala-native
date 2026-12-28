@@ -59,7 +59,16 @@ if str(BENCH_ROOT) not in sys.path:
 if str(BENCH_ROOT / "suites") not in sys.path:
     sys.path.append(str(BENCH_ROOT / "suites"))
 
-from lib.common import parse_gc_stats_csv  # noqa: E402
+from lib.common import (  # noqa: E402
+    BENCH_EXIT_INCONCLUSIVE,
+    check_quiet_host,
+    find_stale_helix_binaries,
+    parse_gc_stats_csv,
+    parse_helix_memory_summary,
+    parse_helix_skew_warnings,
+    probe_host_cpu_budget,
+    sanitize_helix_bench_env,
+)
 
 
 _KV_RE = re.compile(r"([A-Za-z0-9_]+)=([^\s\)\],;]+)")
@@ -198,6 +207,10 @@ def _empty_telemetry() -> Dict[str, Any]:
         "rescue_sum_ms": 0.0,
         "rescue_max_ms": 0.0,
         "roots_max_ms": 0.0,
+        "parallel_skew_events": 0,
+        "card_scan_skew_events": 0,
+        "skew_max_if": 0.0,
+        "skew_max_worker_cards": 0,
     }
 
 
@@ -208,13 +221,28 @@ def _merge_telemetry(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
         "first_act_zero_armed",
         "trap_armed",
         "em_pin_events",
+        "parallel_skew_events",
+        "card_scan_skew_events",
     ):
         dst[k] = int(dst.get(k, 0)) + int(src.get(k, 0))
     for k in ("arm_sum_ms", "heavy_sum_ms", "disarm_sum_ms", "poll_sum_ms", "work_sum_ms", "rescue_sum_ms"):
         dst[k] = round(float(dst.get(k, 0.0)) + float(src.get(k, 0.0)), 6)
-    for k in ("arm_max_ms", "heavy_max_ms", "disarm_max_ms", "poll_max_ms", "work_max_ms", "rescue_max_ms", "roots_max_ms"):
+    for k in (
+        "arm_max_ms",
+        "heavy_max_ms",
+        "disarm_max_ms",
+        "poll_max_ms",
+        "work_max_ms",
+        "rescue_max_ms",
+        "roots_max_ms",
+        "skew_max_if",
+    ):
         dst[k] = max(float(dst.get(k, 0.0)), float(src.get(k, 0.0)))
     dst["em_pin_max"] = max(int(dst.get("em_pin_max", 0)), int(src.get("em_pin_max", 0)))
+    dst["skew_max_worker_cards"] = max(
+        int(dst.get("skew_max_worker_cards", 0)),
+        int(src.get("skew_max_worker_cards", 0)),
+    )
 
 
 def parse_diag_stderr(
@@ -242,6 +270,7 @@ def parse_diag_stderr(
             "diag_parse_errors": 0,
             "causes": causes,
             "telemetry": telem,
+            "mem_summary": None,
         }
 
     pending_by_phase: Dict[str, Dict[str, Any]] = {}
@@ -301,8 +330,48 @@ def parse_diag_stderr(
             elif total_ms > worst_heap[0][0]:
                 heapq.heapreplace(worst_heap, entry)
 
+    mem_sections = {"Heap", "Heap Free", "Metadata", "GC Buffers", "Zones/Libc", "Process OS"}
+    mem_block_lines: List[str] = []
+    last_mem_summary: Optional[Dict[str, Any]] = None
+    in_mem_block = False
+
+    def _flush_mem_block() -> None:
+        nonlocal last_mem_summary, mem_block_lines, in_mem_block
+        if mem_block_lines:
+            parsed_m = parse_helix_memory_summary("\n".join(mem_block_lines))
+            if parsed_m is not None:
+                last_mem_summary = parsed_m
+            mem_block_lines = []
+        in_mem_block = False
+
     with stderr_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
         for raw_ln in fh:
+            if "[Helix Memory Footprint]" in raw_ln:
+                _flush_mem_block()
+                mem_block_lines = [raw_ln.rstrip("\r\n")]
+                in_mem_block = True
+                continue
+            if in_mem_block:
+                if (
+                    len(mem_block_lines) < 10
+                    and ":" in raw_ln
+                    and raw_ln.split(":", 1)[0].strip() in mem_sections
+                ):
+                    mem_block_lines.append(raw_ln.rstrip("\r\n"))
+                    continue
+                _flush_mem_block()
+            if "skew detected" in raw_ln:
+                sk = parse_helix_skew_warnings(raw_ln)
+                if sk["parallel_count"] > 0:
+                    telem["parallel_skew_events"] += sk["parallel_count"]
+                    causes["ANOMALY_PARALLEL_SKEW"] += sk["parallel_count"]
+                if sk["card_scan_count"] > 0:
+                    telem["card_scan_skew_events"] += sk["card_scan_count"]
+                    causes["ANOMALY_YOUNG_CARD_SCAN_SKEW"] += sk["card_scan_count"]
+                if sk["max_if"] > telem["skew_max_if"]:
+                    telem["skew_max_if"] = sk["max_if"]
+                if sk["max_worker_cards"] > telem["skew_max_worker_cards"]:
+                    telem["skew_max_worker_cards"] = sk["max_worker_cards"]
             m_tag = _DIAG_TAG_RE.search(raw_ln)
             if not m_tag:
                 continue
@@ -333,10 +402,12 @@ def parse_diag_stderr(
                         _finalize_stw(cand)
                         break
 
+    _flush_mem_block()
     for cand in pending_by_phase.values():
         _finalize_stw(cand)
 
     exemplars = [item[2] for item in sorted(worst_heap, key=lambda x: (-x[0], -x[1]))]
+    mem_summary = last_mem_summary
 
     return {
         "stw_diags": exemplars,
@@ -346,6 +417,7 @@ def parse_diag_stderr(
         "diag_parse_errors": diag_parse_errors,
         "causes": causes,
         "telemetry": telem,
+        "mem_summary": mem_summary,
     }
 
 
@@ -572,6 +644,7 @@ def analyze_artifact_pair(csv_path: Path, stderr_path: Path) -> Dict[str, Any]:
         "satb_fallbacks": diag["satb_fallback_count"],
         "causes": dict(causes),
         "telemetry": diag.get("telemetry", _empty_telemetry()),
+        "mem_summary": diag.get("mem_summary"),
         "events": classified_events,
     }
 
@@ -620,6 +693,15 @@ def print_analysis_summary(report: Dict[str, Any]) -> None:
             f"poll_max={telem.get('poll_max_ms', 0.0):.3f}ms work_max={telem.get('work_max_ms', 0.0):.3f}ms "
             f"roots_max={telem.get('roots_max_ms', 0.0):.3f}ms "
             f"emPin={telem.get('em_pin_events', 0)}(max={telem.get('em_pin_max', 0)},rescue_max={telem.get('rescue_max_ms', 0.0):.3f}ms)"
+        )
+    if isinstance(telem, dict) and (
+        telem.get("parallel_skew_events", 0) > 0 or telem.get("card_scan_skew_events", 0) > 0
+    ):
+        print(
+            f"Skew Telemetry: parallel={telem.get('parallel_skew_events', 0)} "
+            f"card_scan={telem.get('card_scan_skew_events', 0)} "
+            f"max_IF={telem.get('skew_max_if', 0.0):.2f} "
+            f"max_worker_cards={telem.get('skew_max_worker_cards', 0)}"
         )
     ranking = report.get("cause_ranking", {})
     if ranking:
@@ -773,7 +855,7 @@ def evaluate_gate(
             )
         if skew_tot is not None and skew_tot > 0:
             failures.append(
-                f"{key}: parallel GC skew_warns_total={int(skew_tot)} > 0"
+                f"{key}: GC skew_warns_total={int(skew_tot)} > 0"
             )
         if summ.get("fatal_anomalies"):
             failures.append(
@@ -1280,6 +1362,24 @@ def run_live_gate(args: argparse.Namespace) -> int:
         )
         return 2
 
+    cpu_budget = probe_host_cpu_budget()
+    is_quiet, quiet_reason, quiet_details = check_quiet_host(
+        max_load_ratio=args.max_quiet_load_ratio, cpu_budget=cpu_budget
+    )
+    if not is_quiet:
+        if args.require_quiet_host:
+            print(
+                f"[INCONCLUSIVE] Quiet-host gate failed ({quiet_reason}); "
+                f"returning exit {BENCH_EXIT_INCONCLUSIVE} without claiming PASS or regression FAIL.",
+                file=sys.stderr,
+            )
+            return BENCH_EXIT_INCONCLUSIVE
+        print(
+            f"WARNING: noisy host detected ({quiet_reason}); "
+            f"pass --require-quiet-host to enforce exit {BENCH_EXIT_INCONCLUSIVE}.",
+            file=sys.stderr,
+        )
+
     baseline_data = None
     if args.baseline_json:
         try:
@@ -1296,13 +1396,46 @@ def run_live_gate(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+
+    if args.binary:
+        helix_bin = Path(args.binary).expanduser().resolve()
+    else:
+        try:
+            helix_bin = stress.find_native_bin("grpcHelix")
+        except FileNotFoundError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+    if not (helix_bin.is_file() and os.access(helix_bin, os.X_OK)):
+        print(
+            f"ERROR: missing executable grpcHelix binary: {helix_bin}",
+            file=sys.stderr,
+        )
+        return 2
+    _, stale_bins = find_stale_helix_binaries(REPO_ROOT, [("grpcHelix", helix_bin)])
+    if stale_bins:
+        if args.strict_freshness:
+            print(
+                f"ERROR: stale Helix binary detected ({', '.join(stale_bins)}); "
+                "relink before running gate.",
+                file=sys.stderr,
+            )
+            return 2
+        print(
+            f"WARNING: stale Helix binary detected ({', '.join(stale_bins)}).",
+            file=sys.stderr,
+        )
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    helix_bin = (
-        Path(args.binary).resolve()
-        if args.binary
-        else stress.find_native_bin("grpcHelix")
-    )
+    if args.preserve_helix_env:
+        scrubbed_env: List[str] = []
+    else:
+        _, scrubbed_env = sanitize_helix_bench_env(os.environ)
+        if scrubbed_env:
+            print(
+                f"[env-hygiene] scrubbing ambient GC_HELIX_* vars ({', '.join(scrubbed_env)}) "
+                "from gate subprocesses; pass --preserve-helix-env to retain."
+            )
+
     extra_env: Dict[str, str] = {
         "GC_HELIX_DIAG_STW_US": str(args.diag_us),
     }
@@ -1356,6 +1489,7 @@ def run_live_gate(args: argparse.Namespace) -> int:
                     run_dir=out_dir,
                     extra_env=extra_env,
                     max_stw_threshold_ms=20.0,
+                    preserve_helix_env=args.preserve_helix_env,
                 )
                 rounds.append(res)
                 for anom in res.get("anomalies", []):
@@ -1432,6 +1566,9 @@ def run_live_gate(args: argparse.Namespace) -> int:
         "warmup_s": args.warmup,
         "duration_s": args.duration,
         "diag_us": args.diag_us,
+        "host_cpu_budget": cpu_budget,
+        "quiet_host": {"is_quiet": is_quiet, **quiet_details},
+        "scrubbed_helix_env": scrubbed_env,
     }
 
     failures = evaluate_gate(
@@ -1762,6 +1899,40 @@ def run_self_test() -> int:
         )
         assert "+9.5%" in cmp_txt and "-80" in cmp_txt, cmp_txt
 
+        # 8b. Verify parallel + Young card-scan work skew & [Helix Memory Footprint] parsing.
+        sk_csv = tdir / "skew_mem.gc.csv"
+        sk_csv.write_text(
+            "event_type,phase,start_ns,ttsp_ns,work_ns,time_ns\n"
+            "stw_pause,young_stw,1000000000,10000,20000,30000\n"
+        )
+        sk_err = tdir / "skew_mem.stderr.log"
+        sk_err.write_text(
+            "[ScalaNative GC|Warning] Helix GC: Young card-scan work skew detected "
+            "(IF=3.42, workers=8, maxWorkerCards=18939, totalCards=44300)\n"
+            "[ScalaNative GC|Warning] Helix GC: OldMark parallel skew detected "
+            "(workIF=2.85, bytesIF=1.90, workers=4)\n"
+            "[Helix Memory Footprint]\n"
+            "  Heap       : reserved=12884901888 B (12288.0 MiB) committed=11475615744 B (10944.0 MiB) used=11442061312 B (10912.0 MiB)\n"
+            "  Heap Free  : dirty=16777216 B (16.0 MiB) muzzy=0 B clean=16777216 B (16.0 MiB)\n"
+            "  Metadata   : total=137494528 B (131.1 MiB) regions=98304 B (96.0 KiB) cards=25165824 B (24.0 MiB) bitmaps=6291456 B (6.0 MiB) rsets=0 B other=105938944 B (101.0 MiB)\n"
+            "  GC Buffers : runtime=480160 B (468.9 KiB) (peak=481280 B (470.0 KiB)) diagnostics=0 B (peak=0 B)\n"
+            "  Zones/Libc : zones=0 claimed=0 B reserved=0 B libcUsed=17301504 B (16.5 MiB) libcCommitted=25165824 B (24.0 MiB)\n"
+            "  Process OS : rss=2527404032 B (2410.3 MiB) peakRss=3756412928 B (3582.4 MiB) threadStacks=12582912 B (12.0 MiB) otherNative=0 B\n"
+            "[Helix Memory Footprint]\n"
+        )
+        sk_ra = analyze_artifact_pair(sk_csv, sk_err)
+        assert sk_ra["causes"].get("ANOMALY_YOUNG_CARD_SCAN_SKEW") == 1, sk_ra["causes"]
+        assert sk_ra["causes"].get("ANOMALY_PARALLEL_SKEW") == 1, sk_ra["causes"]
+        assert sk_ra["telemetry"]["card_scan_skew_events"] == 1, sk_ra["telemetry"]
+        assert sk_ra["telemetry"]["parallel_skew_events"] == 1, sk_ra["telemetry"]
+        assert sk_ra["telemetry"]["skew_max_if"] == 3.42, sk_ra["telemetry"]
+        assert sk_ra["telemetry"]["skew_max_worker_cards"] == 18939, sk_ra["telemetry"]
+        ms = sk_ra["mem_summary"]
+        assert ms is not None and ms["heap_used_bytes"] == 11442061312, ms
+        assert ms["heap_free_clean_bytes"] == 16777216, ms
+        assert ms["runtime_buffers_bytes"] == 480160 and ms["runtime_buffers_peak_bytes"] == 481280, ms
+        assert ms["process_rss_bytes"] == 2527404032 and ms["other_native_bytes"] == 0, ms
+
         # 9. On Linux, verify LD_PRELOAD sysconf + sched_getaffinity shim live
         if sys.platform.startswith("linux") and (
             os.environ.get("CC")
@@ -1845,6 +2016,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--protect-scenes", default="echo_c32")
     ap.add_argument("--min-qps-ratio", type=float, default=0.95)
+    ap.add_argument(
+        "--require-quiet-host",
+        action="store_true",
+        help=f"Abort with exit {BENCH_EXIT_INCONCLUSIVE} (INCONCLUSIVE) when host load ratio exceeds --max-quiet-load-ratio",
+    )
+    ap.add_argument("--max-quiet-load-ratio", type=float, default=0.35)
+    ap.add_argument(
+        "--preserve-helix-env",
+        action="store_true",
+        help="Keep ambient GC_HELIX_* env vars instead of scrubbing them",
+    )
+    ap.add_argument(
+        "--strict-freshness",
+        action="store_true",
+        help="Fail fast (rc=2) if target grpcHelix binary is older than gc/helix sources",
+    )
     ap.add_argument("--out", default="", help="Optional JSON output report path")
     return ap
 

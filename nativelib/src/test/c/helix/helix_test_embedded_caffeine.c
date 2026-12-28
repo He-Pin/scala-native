@@ -8433,8 +8433,7 @@ NOINLINE void test_cas_witness_card_corpse_prune_and_special_raw_ptr_pin(void) {
            "+ Checkmark R_pre^R_post OK)\n");
 }
 
-#if (defined(__APPLE__) ||                                                     \
-     (defined(__linux__) && (UINTPTR_MAX == UINT64_MAX))) &&                   \
+#if (defined(__APPLE__) || defined(__linux__)) &&                              \
     !defined(SCALANATIVE_GC_HELIX_NO_MMU) &&                                   \
     defined(SCALANATIVE_MULTITHREADING_ENABLED)
 typedef struct T91TraceRaceCtx {
@@ -10208,6 +10207,41 @@ NOINLINE void test_haf_decay_mimd_stripe_contraction_and_pressure_bypass(void) {
         }
         test98AssertFreeBitmapParityLocked(&helixHeap);
         mutex_unlock(&helixHeap.regionLock);
+        // Probe whether this kernel/emulator zeroes anonymous pages on
+        // `MADV_DONTNEED` (mirrors
+        // `HelixDecay.c:helixLinuxMadviseDontNeedZeroes`: true on native
+        // Linux/macOS/Windows; false under `NO_MMU`, `mmap` failure, or
+        // user-mode QEMU where `HelixDecay.c` intentionally preserves
+        // `dirtyLimit` and stays in `MUZZY` for memory safety).
+#if defined(SCALANATIVE_GC_HELIX_NO_MMU)
+        bool osSupportsZeroingClean = false;
+#elif defined(__linux__)
+        bool osSupportsZeroingClean = false;
+        {
+            long ps = sysconf(_SC_PAGESIZE);
+            size_t pageSz =
+                (ps > 0 && (size_t)ps >= sizeof(uint64_t)) ? (size_t)ps : 4096U;
+            size_t probeSz = 2U * pageSz;
+            void *probe = mmap(NULL, probeSz, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (probe != MAP_FAILED) {
+                volatile uint64_t *w = (volatile uint64_t *)probe;
+                size_t pageWords = pageSz / sizeof(uint64_t);
+                size_t lastIdx = (probeSz / sizeof(uint64_t)) - 1U;
+                w[0] = 0xCAFEBABEDEADBEEFULL;
+                w[pageWords - 1U] = 0xCAFEBABEDEADBEEFULL;
+                w[pageWords] = 0xCAFEBABEDEADBEEFULL;
+                w[lastIdx] = 0xCAFEBABEDEADBEEFULL;
+                int mrc = madvise(probe, probeSz, MADV_DONTNEED);
+                osSupportsZeroingClean =
+                    (mrc == 0 && w[0] == 0ULL && w[pageWords - 1U] == 0ULL &&
+                     w[pageWords] == 0ULL && w[lastIdx] == 0ULL);
+                munmap(probe, probeSz);
+            }
+        }
+#else
+        bool osSupportsZeroingClean = true;
+#endif
         if (muzzyCount > 16U) {
             HelixHeap_DecayFreeRegionsMode(&helixHeap, false);
             uint32_t promotedClean = 0U;
@@ -10228,8 +10262,23 @@ NOINLINE void test_haf_decay_mimd_stripe_contraction_and_pressure_bypass(void) {
                     }
                 }
             }
-            assert(promotedClean == 16U);
-            assert(maxStillMuzzy < minPromotedClean);
+            if (osSupportsZeroingClean) {
+                assert(promotedClean == 16U);
+                assert(maxStillMuzzy < minPromotedClean);
+            } else {
+                // Non-zeroing emulator: must stay MUZZY with dirtyLimit intact.
+                assert(promotedClean == 0U);
+                for (uint32_t i = 0U; i < muzzyCount; i++) {
+                    uint32_t id = muzzyIds[i];
+                    uintptr_t base = HelixRegion_Base(
+                        helixHeap.heapBase, helixHeap.regionShift, id);
+                    assert(helixHeap.regions[id].decayState ==
+                           HELIX_REGION_DECAY_MUZZY);
+                    assert(
+                        atomic_load_explicit(&helixHeap.regions[id].dirtyLimit,
+                                             memory_order_acquire) > base);
+                }
+            }
             mutex_lock(&helixHeap.regionLock);
             test98AssertFreeBitmapParityLocked(&helixHeap);
             mutex_unlock(&helixHeap.regionLock);
