@@ -3721,7 +3721,7 @@ final_mark_in_stw:;
     HelixWorkQueue_TrimFreeLists(&heap->oldLvbCopyQueue);
     HelixMemoryControl_OnGcCycleEnd(heap, true, cycleStartNs, endNs,
                                     emptyReclaimed + groupReclaimedTotal);
-    HelixHeap_DecayFreeRegionsMode(heap, true);
+    HelixHeap_DecayAfterOldGC(heap, callerIsMutator, cycleStartNs, endNs);
 
     if (!callerIsMutator) {
         HelixCollector_InvokePendingWeakRefCallback(heap, false);

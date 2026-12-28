@@ -728,6 +728,11 @@ typedef struct HelixHeap {
     _Atomic(uint32_t) lastYoungPostRegions;
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t promotionRateBps;
     atomic_uint_fast64_t estimatedOldGcNs;
+    // End of the last Old GC (0 before the first one), and the time at which
+    // the old-GC coordinator releases the free regions that this cycle kept
+    // resident (0: nothing is pending). See `HelixHeap_DecayAfterOldGC`.
+    atomic_uint_fast64_t lastOldGcEndNs;
+    atomic_uint_fast64_t oldDecayDueNs;
     uint64_t lastYoungGcTimeNs;
     _Atomic(uint32_t) oldTriggerMinRegions;
     // Adaptive Young GC pacing statistics (atomic, lock-free reads from
@@ -2417,6 +2422,12 @@ void HelixHeap_AccountRegionStateChange(HelixHeap *heap,
                                         HelixRegionState newState);
 void HelixHeap_DecayFreeRegions(HelixHeap *heap);
 void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive);
+// Release the free regions after an Old GC that started at `startNs` and ended
+// at `endNs`. A background cycle that follows the last one closely only
+// schedules the release: a program that allocates in Old steadily writes these
+// regions again before the next cycle.
+void HelixHeap_DecayAfterOldGC(HelixHeap *heap, bool callerIsMutator,
+                               uint64_t startNs, uint64_t endNs);
 bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap);
 uint64_t HelixHeap_NextDecayDelayNs(HelixHeap *heap, uint64_t nowNs);
 uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap);

@@ -729,7 +729,10 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
         if (doOldFallback) {
             if (!HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
                 HelixCollector_CollectOld(heap, false);
-                HelixHeap_DecayFreeRegionsMode(heap, true);
+                if (atomic_load_explicit(&heap->oldDecayDueNs,
+                                         memory_order_acquire) == 0ULL) {
+                    HelixHeap_DecayFreeRegionsMode(heap, true);
+                }
             }
             atomic_store_explicit(&heap->bgOldRunning, false,
                                   memory_order_release);
@@ -804,7 +807,10 @@ helixOldBackgroundCoordinator(void *rawArg) {
             HelixActivePool_HasContractibleStripes(
                 &heap->activeSurvivorCopyPool) ||
             HelixActivePool_HasContractibleStripes(&heap->activeRawPtrPool);
-        bool hasIdleWork = hasDecayable || hasPretouch || hasContractiblePools;
+        uint64_t oldDecayDueNs =
+            atomic_load_explicit(&heap->oldDecayDueNs, memory_order_acquire);
+        bool hasIdleWork = hasDecayable || hasPretouch ||
+                           hasContractiblePools || oldDecayDueNs != 0ULL;
         uint64_t idleWaitNs = HELIX_IDLE_DECAY_INTERVAL_NS;
         if (hasDecayable || hasContractiblePools) {
             long long rawIdleNs = Time_current_nanos();
@@ -821,6 +827,11 @@ helixOldBackgroundCoordinator(void *rawArg) {
                 idleWaitNs < HELIX_PACER_ECO_TOLERANCE_NS) {
                 idleWaitNs = HELIX_PACER_ECO_TOLERANCE_NS;
             }
+        }
+        if (oldDecayDueNs != 0ULL &&
+            idleWaitNs > HELIX_IDLE_DECAY_INTERVAL_NS) {
+            // Look at the scheduled release and at the free memory of the host.
+            idleWaitNs = HELIX_IDLE_DECAY_INTERVAL_NS;
         }
         helix_mutex_lock(&heap->bgLock);
         while (
@@ -941,7 +952,10 @@ helixOldBackgroundCoordinator(void *rawArg) {
         if (doOld) {
             if (!HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
                 HelixCollector_CollectOld(heap, false);
-                HelixHeap_DecayFreeRegionsMode(heap, true);
+                if (atomic_load_explicit(&heap->oldDecayDueNs,
+                                         memory_order_acquire) == 0ULL) {
+                    HelixHeap_DecayFreeRegionsMode(heap, true);
+                }
             }
             atomic_store_explicit(&heap->bgOldRunning, false,
                                   memory_order_release);
@@ -1028,8 +1042,15 @@ helixOldBackgroundCoordinator(void *rawArg) {
                                          memory_order_acquire)) {
                     deferIdleDecay = true;
                 }
-                if (!deferIdleDecay &&
-                    HelixHeap_HasDecayableFreeRegions(heap)) {
+                uint64_t dueNs = atomic_load_explicit(&heap->oldDecayDueNs,
+                                                      memory_order_acquire);
+                if (!deferIdleDecay && dueNs != 0ULL &&
+                    ((uint64_t)Time_current_nanos() >= dueNs ||
+                     freePm < HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE)) {
+                    // Clears `oldDecayDueNs` once it has run to the end.
+                    HelixHeap_DecayFreeRegionsMode(heap, true);
+                } else if (!deferIdleDecay &&
+                           HelixHeap_HasDecayableFreeRegions(heap)) {
                     HelixHeap_DecayFreeRegionsMode(heap, false);
                 }
                 (void)HelixMemoryControl_PretouchStep(heap, 2U);
