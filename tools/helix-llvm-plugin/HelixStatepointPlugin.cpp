@@ -1397,9 +1397,15 @@ struct LateRefContext {
       IRBuilder<> B(PN);
       PHINode *NewPN = B.CreatePHI(PtrTy, PN->getNumIncomingValues());
       Decoded[Key] = NewPN;
+      // Every edge gets its entry before any value is made: a value that an
+      // invoke defines splits the invoke's normal edge, which may lead to this
+      // very block, and the split updates the entries of all its PHI nodes.
+      for (BasicBlock *In : PN->blocks()) {
+        NewPN->addIncoming(PoisonValue::get(PtrTy), In);
+      }
       for (unsigned i = 0, n = PN->getNumIncomingValues(); i != n; ++i) {
-        NewPN->addIncoming(materializeDecoded(PN->getIncomingValue(i), Proto),
-                           PN->getIncomingBlock(i));
+        NewPN->setIncomingValue(
+            i, materializeDecoded(PN->getIncomingValue(i), Proto));
       }
       return NewPN;
     }

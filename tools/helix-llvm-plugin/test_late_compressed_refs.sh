@@ -143,6 +143,30 @@ m:
 }
 EOF_T
 
+# 4b. The same where invokes make the inputs, straight on their edges to the
+# PHI node: the decodes go on those edges, which have to be split for them.
+mk decode_phi_invoke << 'EOF_T'
+declare i32 @field(ptr addrspace(1))
+declare i32 @other(ptr addrspace(1))
+define ptr addrspace(1) @t(ptr addrspace(1) %o, i32 %k) gc "statepoint-example" personality ptr @__gxx_personality_v0 {
+entry:
+  switch i32 %k, label %m [ i32 1, label %a
+                            i32 2, label %b ]
+a:
+  %ea = invoke i32 @field(ptr addrspace(1) %o) to label %m unwind label %lp
+b:
+  %eb = invoke i32 @other(ptr addrspace(1) %o) to label %m unwind label %lp
+lp:
+  %l = landingpad { ptr, i32 } cleanup
+  ret ptr addrspace(1) null
+m:
+  %e = phi i32 [ %ea, %a ], [ 0, %entry ], [ %eb, %b ]
+  call void @safepoint()
+  %p = call ptr addrspace(1) @helix_late_decode(i32 %e)
+  ret ptr addrspace(1) %p
+}
+EOF_T
+
 # 5. Encode used by a PHI across an invoke safepoint.
 mk encode_phi_invoke << 'EOF_T'
 define i32 @t(ptr addrspace(1) %v, i1 %c) gc "statepoint-example" personality ptr @__gxx_personality_v0 {
@@ -589,6 +613,10 @@ elif name == 'decode_phi':
     if body.count('inttoptr') != 2: fail("expected one decode per incoming value")
     blk_a = body.split('\na:')[1].split('\nb:')[0]
     if not (blk_a.index('inttoptr') < blk_a.index('gc.statepoint')): fail("decode in block a not before statepoint")
+elif name == 'decode_phi_invoke':
+    if body.count('inttoptr') != 2: fail("expected one decode per invoke")
+    last = body[body.rindex('gc.statepoint'):]
+    if 'inttoptr' in last: fail("decode left after the last safepoint")
 elif name == 'encode_phi_invoke':
     after = body.split('invoke')[1]
     if 'ptrtoint' not in after: fail("encode not recomputed after the invoke")
@@ -681,8 +709,8 @@ run_case() {
 
 run_all() {
   level="$1"
-  for name in decode_sunk encode_hoisted round_trip decode_phi encode_phi_invoke \
-      encode_phi_invoke_single ptr_phi_landingpad encode_phi_landingpad \
+  for name in decode_sunk encode_hoisted round_trip decode_phi decode_phi_invoke \
+      encode_phi_invoke encode_phi_invoke_single ptr_phi_landingpad encode_phi_landingpad \
       encode_phi_landingpad_again encode_phi_landingpad_shared encode_phi_landingpad_two encode_phi_switch \
       loop late_cse late_cse_pin merged_null_test merged_null_test_sunk \
       no_gc; do
