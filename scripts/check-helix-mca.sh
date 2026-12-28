@@ -183,6 +183,26 @@ uint64_t helix_mca_xor_diff_or64(const uint64_t *vals, size_t n) {
     return r;
 }
 
+__attribute__((noinline))
+uint32_t helix_mca_dead_alloc_mask8(const _Atomic(uint64_t) *allocWords,
+                                    const _Atomic(uint64_t) *liveWords) {
+    HELIX_MCA_BEGIN(helix_dead_alloc_mask8);
+    uint32_t r = HelixSimd_DeadAllocMask8(allocWords, liveWords);
+    helixMcaSink = (uint64_t)r;
+    HELIX_MCA_END(helix_dead_alloc_mask8);
+    return r;
+}
+
+__attribute__((noinline))
+bool helix_mca_intersect_bitmap8_stw(_Atomic(uint64_t) *allocWords,
+                                     const _Atomic(uint64_t) *liveWords) {
+    HELIX_MCA_BEGIN(helix_intersect_bitmap8_stw);
+    bool r = HelixSimd_IntersectBitmap8STW(allocWords, liveWords);
+    helixMcaSink = (uint64_t)r;
+    HELIX_MCA_END(helix_intersect_bitmap8_stw);
+    return r;
+}
+
 // Models the LLVM-inlined 2-instruction card-table post-write barrier
 // (`store atomic i8 1, ptr &cardTableBias[slot >> 9] monotonic`, i.e., C11
 // `memory_order_relaxed`).
@@ -261,6 +281,8 @@ expected = {
     "helix_crdt_nonzero_mask16": (64, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_find_aligned_run4": (64, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_sketch_halve64b": (180 if mode == "scalar" else 56, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
+    "helix_dead_alloc_mask8": (64, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
+    "helix_intersect_bitmap8_stw": (64, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_xor_diff_or64": (125, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_span_diff_and_mark": (115, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_find_next_dirty_card": (135, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
@@ -371,6 +393,8 @@ max_rthroughput = {
     "helix_crdt_nonzero_mask16": 30.0,
     "helix_find_aligned_run4": 26.0,
     "helix_sketch_halve64b": 18.0,
+    "helix_dead_alloc_mask8": 32.0,
+    "helix_intersect_bitmap8_stw": 32.0,
     "helix_xor_diff_or64": 45.0,
     "helix_span_diff_and_mark": 45.0,
     "helix_find_next_dirty_card": 60.0,
@@ -625,6 +649,61 @@ int main(void) {
                expectedRunOff[m]);
         assert(HelixSimd_XorDiffOr64(xorBlocks[m], xorLengths[m]) ==
                expectedXorDiff[m]);
+        // Exhaustive 256-mask parity for `HelixSimd_FilterHeapRefs8`,
+        // `HelixSimd_DeadAllocMask8`, and `HelixSimd_IntersectBitmap8STW`
+        // (including bit-0-only, bit-63-only, all-equal, and unaligned +1 word).
+        _Alignas(64) uintptr_t wideLine[9];
+        uintptr_t wideOutP[8];
+        size_t wideOutI[8];
+        const size_t wideSpan = 0x80000000ULL;
+        for (uint32_t k = 0U; k < 8U; k++) {
+            if ((m >> k) & 1U) {
+                wideLine[k + 1U] = decodeBase + ((size_t)k * 64U);
+            } else {
+                wideLine[k + 1U] =
+                    (k & 1U) ? 0ULL : (decodeBase + wideSpan + (size_t)k * 8U);
+            }
+        }
+        size_t wideGotN = HelixSimd_FilterHeapRefs8(
+            wideLine + 1U, decodeBase, wideSpan, wideOutP, wideOutI, 500U);
+        assert(wideGotN == (size_t)__builtin_popcount(m));
+        size_t wPos = 0U;
+        for (uint32_t k = 0U; k < 8U; k++) {
+            if ((m >> k) & 1U) {
+                assert(wideOutP[wPos] == wideLine[k + 1U]);
+                assert(wideOutI[wPos] == 500U + (size_t)k);
+                wPos++;
+            }
+        }
+
+        _Alignas(64) _Atomic(uint64_t) deadA[9];
+        _Alignas(64) _Atomic(uint64_t) deadA2[9];
+        _Alignas(64) _Atomic(uint64_t) deadL[9];
+        for (uint32_t k = 0U; k < 8U; k++) {
+            uint64_t r = nextRng(&rng);
+            uint64_t lv = r;
+            uint64_t av;
+            if ((m >> k) & 1U) {
+                uint64_t diffBit = 1ULL << ((k & 1U) ? 63U : ((k == 2U) ? 0U : (uint32_t)(r & 63U)));
+                av = lv | diffBit;
+                lv &= ~diffBit;
+            } else {
+                av = lv & nextRng(&rng);
+            }
+            atomic_init(&deadA[k + 1U], av);
+            atomic_init(&deadA2[k + 1U], av);
+            atomic_init(&deadL[k + 1U], lv);
+        }
+        assert(HelixSimd_DeadAllocMask8(deadA + 1U, deadL + 1U) == m);
+        bool didChange = HelixSimd_IntersectBitmap8STW(deadA2 + 1U, deadL + 1U);
+        assert(didChange == (m != 0U));
+        for (uint32_t k = 0U; k < 8U; k++) {
+            uint64_t expKept =
+                atomic_load_explicit(&deadA[k + 1U], memory_order_relaxed) &
+                atomic_load_explicit(&deadL[k + 1U], memory_order_relaxed);
+            assert(atomic_load_explicit(&deadA2[k + 1U], memory_order_relaxed) ==
+                   expKept);
+        }
     }
 
     // Exhaustive edge-pattern + randomized parity for `HelixSimd_SketchHalve64B`

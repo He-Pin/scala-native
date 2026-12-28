@@ -679,6 +679,74 @@ int main(void) {
         assert(bitSet == (symSnap[checkLane] == HELIX_CARD_DIRTY));
     }
 
+    // 13. Loop-free universal symbolic equivalence of
+    //     `HelixSimd_DeadAllocMask8`, `HelixSimd_IntersectBitmap8STW`, and
+    //     `HelixSimd_FilterHeapRefs8` across all 2^512 8-word bitmaps /
+    //     reference blocks and universal symbolic lane `bmLane in 0..7`.
+    {
+        _Atomic(uint64_t) deadAlloc8[8];
+        _Atomic(uint64_t) deadLive8[8];
+        uintptr_t filterVals8[8];
+        for (uint32_t k = 0U; k < 8U; k++) {
+            atomic_init(&deadAlloc8[k], nondet_uint64());
+            atomic_init(&deadLive8[k], nondet_uint64());
+            filterVals8[k] = (uintptr_t)nondet_uint64();
+        }
+        uint32_t bmLane = nondet_uint32() & 7U;
+        uint64_t origA =
+            atomic_load_explicit(&deadAlloc8[bmLane], memory_order_relaxed);
+        uint64_t origL =
+            atomic_load_explicit(&deadLive8[bmLane], memory_order_relaxed);
+        bool anyDeadExpected = false;
+        for (uint32_t k = 0U; k < 8U; k++) {
+            uint64_t ak =
+                atomic_load_explicit(&deadAlloc8[k], memory_order_relaxed);
+            uint64_t lk =
+                atomic_load_explicit(&deadLive8[k], memory_order_relaxed);
+            if ((ak & ~lk) != 0ULL) {
+                anyDeadExpected = true;
+            }
+        }
+        uint32_t deadMask8 = HelixSimd_DeadAllocMask8(deadAlloc8, deadLive8);
+        assert((((deadMask8 >> bmLane) & 1U) != 0U) ==
+               ((origA & ~origL) != 0ULL));
+        bool stwChanged = HelixSimd_IntersectBitmap8STW(deadAlloc8, deadLive8);
+        assert(stwChanged == anyDeadExpected);
+        assert(atomic_load_explicit(&deadAlloc8[bmLane],
+                                    memory_order_relaxed) == (origA & origL));
+
+        uintptr_t fHeapBase = (uintptr_t)nondet_uint64();
+        size_t fHeapSize = (size_t)nondet_uint64();
+#ifdef __CPROVER__
+        __CPROVER_assume(fHeapBase >= 4096U);
+        __CPROVER_assume(fHeapSize > 0U &&
+                         fHeapSize <= (UINTPTR_MAX - fHeapBase));
+#else
+        fHeapBase = (uintptr_t)0x0000001000000000ULL;
+        fHeapSize = (size_t)0x0000000400000000ULL;
+#endif
+        size_t fBaseSlot = (size_t)(nondet_uint32() & 0xFFFFU);
+        uintptr_t fOutPtrs[8];
+        size_t fOutSlots[8];
+        size_t fGotCount = HelixSimd_FilterHeapRefs8(
+            filterVals8, fHeapBase, fHeapSize, fOutPtrs, fOutSlots, fBaseSlot);
+        uintptr_t fExpPtrs[8];
+        size_t fExpSlots[8];
+        size_t fExpCount = 0U;
+        for (uint32_t k = 0U; k < 8U; k++) {
+            if ((filterVals8[k] - fHeapBase) < fHeapSize) {
+                fExpPtrs[fExpCount] = filterVals8[k];
+                fExpSlots[fExpCount] = fBaseSlot + (size_t)k;
+                fExpCount++;
+            }
+        }
+        assert(fGotCount == fExpCount);
+        if (bmLane < fExpCount) {
+            assert(fOutPtrs[bmLane] == fExpPtrs[bmLane]);
+            assert(fOutSlots[bmLane] == fExpSlots[bmLane]);
+        }
+    }
+
 #ifdef HELIX_CBMC_BROKEN_MODEL
     // Gate A (placed AFTER ALL `__CPROVER_assume` chains across Sections
     // 1..6, 9, 10 & 11): proves BOTH

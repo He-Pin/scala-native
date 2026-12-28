@@ -317,7 +317,7 @@ visitObjectPreciseSlotsRange(HelixHeap *heap, Object *obj, uintptr_t rangeStart,
                     lastIdx = (size_t)ah->length;
                 HelixAtomicRef_t *elems = (HelixAtomicRef_t *)elemsStart;
                 size_t i = firstIdx;
-#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+#if defined(SCALANATIVE_HELIX_COMPRESSED_REFS) && !defined(HELIX_SIMD_TSAN)
                 for (; i + 16U <= lastIdx; i += 16U) {
                     uint32_t encs[16];
                     for (size_t k = 0U; k < 16U; k++) {
