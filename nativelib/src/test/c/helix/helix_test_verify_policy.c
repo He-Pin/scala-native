@@ -8108,6 +8108,7 @@ NOINLINE void test_pinned_vt_convergence_root_gate_and_pthread_handoff(void) {
         &helixHeap.oldTriggerMinRegions, memory_order_acquire);
     GC_ObjectTracerFn *savedTracer =
         atomic_load_explicit(&helixHeap.objectTracer, memory_order_acquire);
+    atomic_store_explicit(&helixHeap.objectTracer, NULL, memory_order_release);
     helixHeap.maxPromotionAge = 8U;
     atomic_store_explicit(&helixHeap.tenuringThreshold, 8U,
                           memory_order_release);
@@ -8372,4 +8373,535 @@ NOINLINE void test_pinned_vt_convergence_root_gate_and_pthread_handoff(void) {
     printf("  [Test 109] PASS (pinned-Young 3-cycle convergence, zero-lag "
            "youngCleanHandle fast path, runtimeClassPool clamping, STW root "
            "gate & movable StableRef pthread handoff OK)\n");
+}
+
+// =============================================================================
+// Test 110: Live-Filtered Verified-Start Card Scan (`youngOldLiveValid`
+//           Single-Boolean Coupling) & Fast Zero-RFO Slice Materialization
+// =============================================================================
+static _Atomic(uintptr_t) test110OldHolderRoot;
+static _Atomic(uintptr_t) test110CorpseHolderRoot;
+static _Atomic(uintptr_t) test110FwdCopyRoot;
+
+static NOINLINE uintptr_t test110AllocOldHolders(uintptr_t mask) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *holder = allocNode(110001ULL);
+    TestNode *sameCardDead = allocNode(110004ULL);
+    // Advance past `holder`'s 512B card so `corpse` (used in Part 2) lives on
+    // a strictly disjoint Old card from `holder` / `sameCardDead` (Part 1/4).
+    for (uint32_t pad = 0U; pad < 24U; pad++) {
+        (void)allocNode(110050ULL + (uint64_t)pad);
+    }
+    TestNode *corpse = allocNode(110002ULL);
+    TestNode *fwdCopy = allocNode(110003ULL);
+    helixStoreRef(&test110OldHolderRoot, holder);
+    helixStoreRef(&test110CorpseHolderRoot, corpse);
+    helixStoreRef(&test110FwdCopyRoot, fwdCopy);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    return (uintptr_t)sameCardDead ^ mask;
+}
+
+static NOINLINE void test110BuildYoungChainInFreshTlab(
+    uintptr_t mask, uintptr_t *outDeadPrefixXor, uintptr_t *outParentXor,
+    uintptr_t *outChildXor, uint32_t *outYoungRegion) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+
+    // Allocate a multi-object dead prefix in a single fresh ANCHORS_ONLY TLAB
+    // slice before allocating `youngParent -> youngChild`.
+    TestNode *firstDead = allocNode(110010ULL);
+    TestNode *midDead = NULL;
+    for (uint32_t i = 0U; i < 48U; i++) {
+        TestNode *d = allocNode(110011ULL + (uint64_t)i);
+        if (i == 16U) {
+            midDead = d;
+        }
+    }
+    TestNode *youngParent = allocNode(110101ULL);
+    TestNode *youngChild = allocNode(110102ULL);
+    helixStoreRef((HelixAtomicRef_t *)&youngParent->next, youngChild);
+
+    TestNode *holder = (TestNode *)helixLoadRef(&test110OldHolderRoot);
+    assert(holder != NULL);
+    helixStoreRef((HelixAtomicRef_t *)&holder->next, youngParent);
+
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+
+    uint32_t rFirst = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)firstDead);
+    uint32_t rParent =
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)youngParent);
+    uint32_t rChild = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)youngChild);
+    assert(rFirst == rParent && rParent == rChild);
+    (void)rFirst;
+
+    *outDeadPrefixXor = (uintptr_t)midDead ^ mask;
+    *outParentXor = (uintptr_t)youngParent ^ mask;
+    *outChildXor = (uintptr_t)youngChild ^ mask;
+    *outYoungRegion = rParent;
+}
+
+static NOINLINE void test110BuildCoRunProbeTlab(uintptr_t mask,
+                                                uintptr_t *outDeadPrefixXor,
+                                                uintptr_t *outTargetXor,
+                                                uint32_t *outRegion) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+
+    TestNode *midDead = NULL;
+    for (uint32_t i = 0U; i < 32U; i++) {
+        TestNode *d = allocNode(110200ULL + (uint64_t)i);
+        if (i == 12U) {
+            midDead = d;
+        }
+    }
+    TestNode *target = allocNode(110250ULL);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+
+    *outDeadPrefixXor = (uintptr_t)midDead ^ mask;
+    *outTargetXor = (uintptr_t)target ^ mask;
+    *outRegion = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)target);
+}
+
+static NOINLINE void
+test110RunPart1SteadyStateProbe(HelixHeap *heap, uintptr_t mask, bool isNocache,
+                                uintptr_t sameCardDeadXor,
+                                uintptr_t deadPrefixXor, uintptr_t parentXor,
+                                uintptr_t childXor, uint32_t yReg) {
+    quiesceBgGcBegin();
+    TestNode *holder = (TestNode *)helixLoadRef(&test110OldHolderRoot);
+    assert(holder != NULL);
+    assert(atomic_load_explicit(&heap->regions[yReg].bitmapState,
+                                memory_order_acquire) == HELIX_BM_ANCHORS_ONLY);
+    uintptr_t sameCardDeadAddr = sameCardDeadXor ^ mask;
+    uintptr_t deadPrefixAddr = deadPrefixXor ^ mask;
+    uintptr_t parentAddr = parentXor ^ mask;
+    uintptr_t childAddr = childXor ^ mask;
+    size_t deadPrefixG = HelixHeap_GranuleIndex(heap, deadPrefixAddr);
+    size_t parentG = HelixHeap_GranuleIndex(heap, parentAddr);
+    size_t childG = HelixHeap_GranuleIndex(heap, childAddr);
+    bool preDeadBitZero = !HelixBitmap_Test(&heap->allocBitmap, deadPrefixG);
+    bool preParentBitZero = !HelixBitmap_Test(&heap->allocBitmap, parentG);
+    bool preChildBitZero = !HelixBitmap_Test(&heap->allocBitmap, childG);
+    if (!isNocache) {
+        assert(preDeadBitZero);
+        assert(preParentBitZero);
+        assert(preChildBitZero);
+    }
+
+    size_t holderCard = HelixHeap_CardIndex(heap, (uintptr_t)&holder->next);
+    bool savedHasRecycled =
+        atomic_load_explicit(&heap->hasRecycledRegions, memory_order_acquire);
+    uint8_t savedCsetY = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&heap->csetTable[yReg], memory_order_acquire);
+    uint8_t savedSnapCard = heap->cardSnapshot[holderCard];
+    size_t savedCardLimit = heap->youngCardLimit;
+    size_t savedCardCursor =
+        atomic_load_explicit(&heap->youngCardCursor, memory_order_acquire);
+    uintptr_t savedParentHdr =
+        HelixObject_LoadHeaderAcquire((const Object *)parentAddr);
+    uintptr_t savedChildHdr =
+        HelixObject_LoadHeaderAcquire((const Object *)childAddr);
+
+    // Plant a synthetic interior pointer inside the pre-TAMS dead corpse on the
+    // exact same Old card as `holder` (and temporarily re-arm its `allocBitmap`
+    // bit to prove `filterLiveOld` skips it via `liveBitmap == 0` even before
+    // `pruneDeadPreTamsAllocBitmap`).
+    TestNode *sameCardDeadObj = (TestNode *)sameCardDeadAddr;
+    size_t sameCardDeadG = HelixHeap_GranuleIndex(heap, sameCardDeadAddr);
+    assert(HelixHeap_CardIndex(heap, (uintptr_t)&sameCardDeadObj->next) ==
+           holderCard);
+    uintptr_t deadInteriorPtr = parentAddr + offsetof(TestNode, next);
+    helixRawStoreField((void *)&sameCardDeadObj->next, (void *)deadInteriorPtr);
+    bool savedDeadAllocBit =
+        HelixBitmap_Test(&heap->allocBitmap, sameCardDeadG);
+    HelixBitmap_SetAtomic(&heap->allocBitmap, sameCardDeadG);
+
+    atomic_store_explicit(&heap->hasRecycledRegions, true,
+                          memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[yReg],
+                          HELIX_CSET_YOUNG, memory_order_release);
+    heap->cardSnapshot[holderCard] = HELIX_CARD_DIRTY;
+    heap->youngCardLimit = holderCard + 1U;
+    atomic_store_explicit(&heap->youngCardCursor, holderCard,
+                          memory_order_release);
+    atomic_store_explicit(&heap->youngOldLiveValid, true, memory_order_release);
+    atomic_store_explicit(&heap->youngGcActive, true, memory_order_release);
+
+    helix_workerYoungEvac(heap, HELIX_WORKER_ID_FALLBACK);
+
+    atomic_store_explicit(&heap->youngGcActive, false, memory_order_release);
+    atomic_store_explicit(&heap->youngOldLiveValid, false,
+                          memory_order_release);
+    atomic_store_explicit(&heap->youngCardCursor, savedCardCursor,
+                          memory_order_release);
+    heap->youngCardLimit = savedCardLimit;
+    heap->cardSnapshot[holderCard] = savedSnapCard;
+    atomic_store_explicit(&heap->hasRecycledRegions, savedHasRecycled,
+                          memory_order_release);
+    assert((uintptr_t)helixRawLoadField((void *)&sameCardDeadObj->next) ==
+           deadInteriorPtr);
+    helixRawStoreField((void *)&sameCardDeadObj->next, NULL);
+    if (!savedDeadAllocBit) {
+        HelixBitmap_ClearBitAtomic(&heap->allocBitmap, sameCardDeadG);
+    }
+
+    TestNode *newParent = (TestNode *)helixRawLoadField((void *)&holder->next);
+    assert(newParent != NULL && (uintptr_t)newParent != parentAddr);
+    verifyNode(newParent, 110101ULL);
+    TestNode *newChild =
+        (TestNode *)helixRawLoadField((void *)&newParent->next);
+    assert(newChild != NULL && (uintptr_t)newChild != childAddr);
+    verifyNode(newChild, 110102ULL);
+
+    if (!isNocache && preDeadBitZero && preParentBitZero && preChildBitZero) {
+        assert(!HelixBitmap_Test(&heap->allocBitmap, deadPrefixG));
+        assert(!HelixBitmap_Test(&heap->allocBitmap, parentG));
+        assert(!HelixBitmap_Test(&heap->allocBitmap, childG));
+    }
+
+#ifdef USES_SEPARATE_LOCKWORD
+    __atomic_store_n(&((Object *)parentAddr)->header.lockWord, 0U,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&((Object *)childAddr)->header.lockWord, 0U,
+                     __ATOMIC_RELAXED);
+#endif
+    atomic_store_explicit((_Atomic(uintptr_t) *)&((Object *)parentAddr)->header,
+                          savedParentHdr, memory_order_release);
+    atomic_store_explicit((_Atomic(uintptr_t) *)&((Object *)childAddr)->header,
+                          savedChildHdr, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[yReg],
+                          savedCsetY, memory_order_release);
+    HelixRegion_ClearFlag(&heap->regions[yReg],
+                          HELIX_REGION_FLAG_HAS_FORWARDED);
+    quiesceBgGcEnd();
+}
+
+static NOINLINE void test110RunPart2CoRunProbe(HelixHeap *heap, uintptr_t mask,
+                                               bool isNocache,
+                                               uintptr_t dead2Xor,
+                                               uintptr_t target2Xor,
+                                               uint32_t yReg2) {
+    quiesceBgGcBegin();
+    uintptr_t dead2Addr = dead2Xor ^ mask;
+    uintptr_t target2Addr = target2Xor ^ mask;
+    uintptr_t interior2Addr = target2Addr + offsetof(TestNode, next);
+    size_t dead2G = HelixHeap_GranuleIndex(heap, dead2Addr);
+    size_t target2G = HelixHeap_GranuleIndex(heap, target2Addr);
+    assert(atomic_load_explicit(&heap->regions[yReg2].bitmapState,
+                                memory_order_acquire) == HELIX_BM_ANCHORS_ONLY);
+    if (!isNocache) {
+        assert(!HelixBitmap_Test(&heap->allocBitmap, dead2G));
+        assert(!HelixBitmap_Test(&heap->allocBitmap, target2G));
+    }
+
+    TestNode *holder = (TestNode *)helixLoadRef(&test110OldHolderRoot);
+    TestNode *corpseHolder = (TestNode *)helixLoadRef(&test110CorpseHolderRoot);
+    assert(holder != NULL && corpseHolder != NULL);
+    helixRawStoreField((void *)&corpseHolder->next, (void *)interior2Addr);
+    helixRawStoreField((void *)&corpseHolder->aux, (void *)target2Addr);
+
+    size_t holderCard = HelixHeap_CardIndex(heap, (uintptr_t)&holder->next);
+    size_t corpseCard =
+        HelixHeap_CardIndex(heap, (uintptr_t)&corpseHolder->next);
+    size_t corpseAuxCard =
+        HelixHeap_CardIndex(heap, (uintptr_t)&corpseHolder->aux);
+    assert(corpseCard != holderCard && corpseAuxCard != holderCard);
+    size_t scanLo = corpseCard < corpseAuxCard ? corpseCard : corpseAuxCard;
+    size_t scanHi =
+        (corpseCard > corpseAuxCard ? corpseCard : corpseAuxCard) + 1U;
+
+    bool savedOldLiveValid =
+        atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_acquire);
+    uint8_t savedCsetY2 = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&heap->csetTable[yReg2], memory_order_acquire);
+    size_t savedCardLimit = heap->youngCardLimit;
+    size_t savedCardCursor =
+        atomic_load_explicit(&heap->youngCardCursor, memory_order_acquire);
+    uint8_t savedSnapLo = heap->cardSnapshot[corpseCard];
+    uint8_t savedSnapHi = heap->cardSnapshot[corpseAuxCard];
+    uintptr_t savedTarget2Hdr =
+        HelixObject_LoadHeaderAcquire((const Object *)target2Addr);
+
+    atomic_store_explicit(&heap->oldLiveBitmapValid, false,
+                          memory_order_release);
+    atomic_store_explicit(&heap->youngOldLiveValid, false,
+                          memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[yReg2],
+                          HELIX_CSET_YOUNG, memory_order_release);
+    heap->cardSnapshot[corpseCard] = HELIX_CARD_DIRTY;
+    heap->cardSnapshot[corpseAuxCard] = HELIX_CARD_DIRTY;
+    heap->youngCardLimit = scanHi;
+    atomic_store_explicit(&heap->youngCardCursor, scanLo, memory_order_release);
+    atomic_store_explicit(&heap->youngGcActive, true, memory_order_release);
+
+    helix_workerYoungEvac(heap, HELIX_WORKER_ID_FALLBACK);
+
+    atomic_store_explicit(&heap->youngGcActive, false, memory_order_release);
+    atomic_store_explicit(&heap->youngCardCursor, savedCardCursor,
+                          memory_order_release);
+    heap->youngCardLimit = savedCardLimit;
+    heap->cardSnapshot[corpseCard] = savedSnapLo;
+    heap->cardSnapshot[corpseAuxCard] = savedSnapHi;
+    atomic_store_explicit(&heap->oldLiveBitmapValid, savedOldLiveValid,
+                          memory_order_release);
+
+    // Interior pointer MUST have been rejected untouched; valid target MUST
+    // have been verified (`allocBitmap` materialized across the dead prefix)
+    // and evacuated cleanly.
+    assert((uintptr_t)helixRawLoadField((void *)&corpseHolder->next) ==
+           interior2Addr);
+    TestNode *evacTarget2 =
+        (TestNode *)helixRawLoadField((void *)&corpseHolder->aux);
+    assert(evacTarget2 != NULL && (uintptr_t)evacTarget2 != target2Addr);
+    verifyNode(evacTarget2, 110250ULL);
+    assert(HelixBitmap_Test(&heap->allocBitmap, target2G));
+    assert(HelixBitmap_Test(&heap->allocBitmap, dead2G));
+
+    helixRawStoreField((void *)&corpseHolder->next, NULL);
+#ifdef USES_SEPARATE_LOCKWORD
+    __atomic_store_n(&((Object *)target2Addr)->header.lockWord, 0U,
+                     __ATOMIC_RELAXED);
+#endif
+    atomic_store_explicit(
+        (_Atomic(uintptr_t) *)&((Object *)target2Addr)->header, savedTarget2Hdr,
+        memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[yReg2],
+                          savedCsetY2, memory_order_release);
+    HelixRegion_ClearFlag(&heap->regions[yReg2],
+                          HELIX_REGION_FLAG_HAS_FORWARDED);
+    quiesceBgGcEnd();
+}
+
+static NOINLINE void test110RunPart3SliceWalkProbe(HelixHeap *heap,
+                                                   bool isNocache) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *s0 = allocNode(110300ULL);
+    TestNode *s1 = allocNode(110301ULL);
+    TestNode *s2 = allocNode(110302ULL);
+    TestNode *s3 = allocNode(110303ULL);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    uint32_t sReg = HelixHeap_RegionIndex(heap, (uintptr_t)s0);
+    assert(HelixHeap_RegionIndex(heap, (uintptr_t)s3) == sReg);
+
+    quiesceBgGcBegin();
+    TestNode *fwdCopy = (TestNode *)helixLoadRef(&test110FwdCopyRoot);
+    assert(fwdCopy != NULL);
+    uintptr_t savedS1Hdr = HelixObject_LoadHeaderAcquire((const Object *)s1);
+    uintptr_t fwdWord = HelixObject_MakeForwardingWord((Object *)fwdCopy);
+    atomic_store_explicit((_Atomic(uintptr_t) *)&((Object *)s1)->header,
+                          fwdWord, memory_order_release);
+    if (!isNocache) {
+        assert(!HelixBitmap_Test(&heap->allocBitmap,
+                                 HelixHeap_GranuleIndex(heap, (uintptr_t)s3)));
+    }
+    assert(HelixHeap_VerifyAndMaterializeObjectStartInSlice(
+        heap, sReg, (const Object *)s3));
+    assert(HelixHeap_VerifyAndMaterializeObjectStartInSlice(
+        heap, sReg, (const Object *)s3));
+    assert(HelixBitmap_Test(&heap->allocBitmap,
+                            HelixHeap_GranuleIndex(heap, (uintptr_t)s3)));
+    Object *s2Interior = (Object *)((uintptr_t)s2 + offsetof(TestNode, next));
+    assert(!HelixHeap_VerifyAndMaterializeObjectStartInSlice(heap, sReg,
+                                                             s2Interior));
+    atomic_store_explicit((_Atomic(uintptr_t) *)&((Object *)s1)->header,
+                          savedS1Hdr, memory_order_release);
+    quiesceBgGcEnd();
+}
+
+static NOINLINE void test110BuildRealCycleSentinel(HelixHeap *heap,
+                                                   uintptr_t mask,
+                                                   uintptr_t sameCardDeadXor,
+                                                   uintptr_t *outRealParentXor,
+                                                   uintptr_t *outSentinelXor,
+                                                   bool *outSavedDeadBit) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *realParent = allocNode(110401ULL);
+    TestNode *realChild = allocNode(110402ULL);
+    TestNode *sentinel = allocNode(110403ULL);
+    helixStoreRef((HelixAtomicRef_t *)&realParent->next, realChild);
+
+    TestNode *holder = (TestNode *)helixLoadRef(&test110OldHolderRoot);
+    assert(holder != NULL);
+    helixStoreRef((HelixAtomicRef_t *)&holder->next, realParent);
+
+    // Plant `sentinel` ONLY inside the dead pre-TAMS corpse on `holder`'s exact
+    // same Old card (with its `allocBitmap` bit re-armed): a REAL
+    // `CollectYoung` that captures `youngOldLiveValid == true` MUST skip the
+    // dead corpse (leaving `sameCardDeadObj->next == sentinel` untouched),
+    // whereas hardwiring `youngOldLiveValid = false` would evacuate `sentinel`
+    // and rewrite `sameCardDeadObj->next`!
+    uintptr_t sameCardDeadAddr = sameCardDeadXor ^ mask;
+    TestNode *sameCardDeadObj = (TestNode *)sameCardDeadAddr;
+    size_t sameCardDeadG = HelixHeap_GranuleIndex(heap, sameCardDeadAddr);
+    assert(HelixHeap_CardIndex(heap, (uintptr_t)&sameCardDeadObj->next) ==
+           HelixHeap_CardIndex(heap, (uintptr_t)&holder->next));
+    *outSavedDeadBit = HelixBitmap_Test(&heap->allocBitmap, sameCardDeadG);
+    HelixBitmap_SetAtomic(&heap->allocBitmap, sameCardDeadG);
+    helixRawStoreField((void *)&sameCardDeadObj->next, (void *)sentinel);
+
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    *outRealParentXor = (uintptr_t)realParent ^ mask;
+    *outSentinelXor = (uintptr_t)sentinel ^ mask;
+}
+
+static NOINLINE void test110VerifyRealCycleSentinel(
+    HelixHeap *heap, uintptr_t mask, uintptr_t sameCardDeadXor,
+    uintptr_t realParentXor, uintptr_t sentinelXor, bool savedDeadBit) {
+    TestNode *holder = (TestNode *)helixLoadRef(&test110OldHolderRoot);
+    assert(holder != NULL);
+    TestNode *newParent =
+        (TestNode *)helixLoadRef((HelixAtomicRef_t *)&holder->next);
+    assert(newParent != NULL && (uintptr_t)newParent != (realParentXor ^ mask));
+    verifyNode(newParent, 110401ULL);
+    verifyNode((TestNode *)helixLoadRef((HelixAtomicRef_t *)&newParent->next),
+               110402ULL);
+
+    uintptr_t sameCardDeadAddr = sameCardDeadXor ^ mask;
+    TestNode *sameCardDeadObj = (TestNode *)sameCardDeadAddr;
+    assert((uintptr_t)helixRawLoadField((void *)&sameCardDeadObj->next) ==
+           (sentinelXor ^ mask));
+    helixRawStoreField((void *)&sameCardDeadObj->next, NULL);
+    if (!savedDeadBit) {
+        HelixBitmap_ClearBitAtomic(
+            &heap->allocBitmap, HelixHeap_GranuleIndex(heap, sameCardDeadAddr));
+    }
+}
+
+NOINLINE void test_live_filtered_verified_card_scan_and_fast_slice_walk(void) {
+    printf("[Test 110] Live-filtered verified-start card scan "
+           "(youngOldLiveValid coupling) & fast zero-RFO slice walk...\n");
+    HelixHeap *heap = &helixHeap;
+    const uintptr_t mask = (uintptr_t)0x5A5AA5A55A5AA5A5ULL;
+    const bool isNocache = HelixVerify_IsNocache(heap);
+    bool savedVerify =
+        atomic_load_explicit(&heap->verifyEnabled, memory_order_relaxed);
+    bool savedCheckmark =
+        atomic_load_explicit(&heap->checkmarkEnabled, memory_order_relaxed);
+
+    atomic_store_explicit(&test110OldHolderRoot, 0U, memory_order_release);
+    atomic_store_explicit(&test110CorpseHolderRoot, 0U, memory_order_release);
+    atomic_store_explicit(&test110FwdCopyRoot, 0U, memory_order_release);
+    scalanative_GC_add_roots(&test110OldHolderRoot, &test110OldHolderRoot + 1);
+    scalanative_GC_add_roots(&test110CorpseHolderRoot,
+                             &test110CorpseHolderRoot + 1);
+    scalanative_GC_add_roots(&test110FwdCopyRoot, &test110FwdCopyRoot + 1);
+
+    HelixVerify_SetEnabled(heap, true);
+    HelixVerify_SetCheckmark(heap, true);
+
+    uintptr_t sameCardDeadXor = test110AllocOldHolders(mask);
+    scrubStackFrame();
+    uint8_t savedTenuring =
+        atomic_load_explicit(&heap->tenuringThreshold, memory_order_relaxed);
+    atomic_store_explicit(&heap->tenuringThreshold, 1U, memory_order_release);
+    for (int g = 0; g < 6; g++) {
+        HelixCollector_CollectYoung(heap, true);
+    }
+    atomic_store_explicit(&heap->tenuringThreshold, savedTenuring,
+                          memory_order_release);
+    scrubStackFrame();
+    HelixCollector_CollectOld(heap, true);
+    assert(atomic_load_explicit(&heap->oldReclaimedEver, memory_order_acquire));
+    assert(
+        atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_acquire));
+    assert(
+        !atomic_load_explicit(&heap->youngOldLiveValid, memory_order_acquire));
+
+    {
+        TestNode *holder = (TestNode *)helixLoadRef(&test110OldHolderRoot);
+        assert(holder != NULL);
+        uint32_t holderR = HelixHeap_RegionIndex(heap, (uintptr_t)holder);
+        assert(atomic_load_explicit(&heap->regions[holderR].state,
+                                    memory_order_acquire) == HELIX_REGION_OLD);
+        uintptr_t checkAddr = sameCardDeadXor ^ mask;
+        assert(HelixHeap_RegionIndex(heap, checkAddr) == holderR &&
+               checkAddr < atomic_load_explicit(&heap->regions[holderR].tams,
+                                                memory_order_acquire) &&
+               !HelixBitmap_Test(&heap->liveBitmap,
+                                 HelixHeap_GranuleIndex(heap, checkAddr)));
+    }
+    scrubStackFrame();
+
+    // Part 1: Steady-state Old card scan (`youngOldLiveValid == true`) -> 0
+    // dead-prefix `allocBitmap` materialization in Step 1 & Step 2.
+    uintptr_t deadPrefixXor = 0U, parentXor = 0U, childXor = 0U;
+    uint32_t yReg = 0U;
+    test110BuildYoungChainInFreshTlab(mask, &deadPrefixXor, &parentXor,
+                                      &childXor, &yReg);
+    scrubStackFrame();
+    test110RunPart1SteadyStateProbe(heap, mask, isNocache, sameCardDeadXor,
+                                    deadPrefixXor, parentXor, childXor, yReg);
+    scrubStackFrame();
+
+    // Part 2: Co-running Old Phase 1 Mark (`oldLiveBitmapValid == false`) ->
+    // `cardVerified = false`, interior pointer rejected, valid target & dead
+    // prefix materialized on a strictly disjoint Old card.
+    uintptr_t dead2Xor = 0U, target2Xor = 0U;
+    uint32_t yReg2 = 0U;
+    test110BuildCoRunProbeTlab(mask, &dead2Xor, &target2Xor, &yReg2);
+    scrubStackFrame();
+    test110RunPart2CoRunProbe(heap, mask, isNocache, dead2Xor, target2Xor,
+                              yReg2);
+    scrubStackFrame();
+
+    // Part 3: Direct `VerifyAndMaterializeObjectStartInSlice` stepping past
+    // unforwarded + `HelixObject_MakeForwardingWord` shell & interior reject.
+    test110RunPart3SliceWalkProbe(heap, isNocache);
+    scrubStackFrame();
+
+    // Part 4: Real production `HelixCollector_CollectYoung` non-vacuously
+    // proves the set-side (`youngOldLiveValid == true` skips same-card dead
+    // pre-TAMS corpse) AND clear-side (`youngOldLiveValid == false` on exit),
+    // followed by full Old + Young cycles under VERIFY + CHECKMARK.
+    uintptr_t realParentXor = 0U, sentinelXor = 0U;
+    bool savedRealDeadBit = false;
+    test110BuildRealCycleSentinel(heap, mask, sameCardDeadXor, &realParentXor,
+                                  &sentinelXor, &savedRealDeadBit);
+    scrubStackFrame();
+    HelixVerify_SetEnabled(heap, false);
+    HelixCollector_CollectYoung(heap, true);
+    assert(
+        !atomic_load_explicit(&heap->youngOldLiveValid, memory_order_acquire));
+    test110VerifyRealCycleSentinel(heap, mask, sameCardDeadXor, realParentXor,
+                                   sentinelXor, savedRealDeadBit);
+    scrubStackFrame();
+
+    HelixVerify_SetEnabled(heap, true);
+    HelixCollector_CollectOld(heap, true);
+    HelixCollector_CollectYoung(heap, true);
+    assert(
+        !atomic_load_explicit(&heap->youngOldLiveValid, memory_order_acquire));
+    {
+        TestNode *finalHolder = (TestNode *)helixLoadRef(&test110OldHolderRoot);
+        TestNode *finalParent =
+            (TestNode *)helixLoadRef((HelixAtomicRef_t *)&finalHolder->next);
+        verifyNode(finalParent, 110401ULL);
+        verifyNode(
+            (TestNode *)helixLoadRef((HelixAtomicRef_t *)&finalParent->next),
+            110402ULL);
+    }
+
+    scalanative_GC_remove_roots(&test110OldHolderRoot,
+                                &test110OldHolderRoot + 1);
+    scalanative_GC_remove_roots(&test110CorpseHolderRoot,
+                                &test110CorpseHolderRoot + 1);
+    scalanative_GC_remove_roots(&test110FwdCopyRoot, &test110FwdCopyRoot + 1);
+    atomic_store_explicit(&test110OldHolderRoot, 0U, memory_order_release);
+    atomic_store_explicit(&test110CorpseHolderRoot, 0U, memory_order_release);
+    atomic_store_explicit(&test110FwdCopyRoot, 0U, memory_order_release);
+    HelixVerify_SetEnabled(heap, savedVerify);
+    HelixVerify_SetCheckmark(heap, savedCheckmark);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(heap, true, false);
+
+    printf("  [Test 110] PASS (steady-state live-filtered verified card scan "
+           "0-walk Step-1/Step-2 propagation, co-running Phase-1 interior-ptr "
+           "quarantine & fast forwarded-shell slice walk OK)\n");
 }

@@ -588,7 +588,12 @@ run_lean_2c_delta() {
     "HelixDeltaDemotion.young_full_scan_full_witness" \
     "HelixDeltaDemotion.broken_deferred_ignores_full_scan_misses_cset_edge" \
     "HelixDeltaDemotion.broken_young_bitmap_only_clear_leaks_tenured_flag" \
-    "HelixDeltaDemotion.skip_cset_zero_tenured_old_card_safety"
+    "HelixDeltaDemotion.skip_cset_zero_tenured_old_card_safety" \
+    "HelixDeltaDemotion.verified_card_scan_reachable_safe" \
+    "HelixDeltaDemotion.verified_card_scan_steady_state_zero_walks" \
+    "HelixDeltaDemotion.verified_card_scan_corunning_quarantine_witness" \
+    "HelixDeltaDemotion.broken_toctou_mismatch_corrupts_interior" \
+    "HelixDeltaDemotion.broken_unpaired_zero_without_wait_reads_zeroed_bitmap"
 }
 
 run_lean_2d_barriers() {

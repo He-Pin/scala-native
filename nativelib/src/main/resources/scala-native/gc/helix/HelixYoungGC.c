@@ -499,6 +499,14 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
         atomic_load_explicit(&heap->oldMarkingActive, memory_order_acquire);
     const bool oldReclaimed =
         atomic_load_explicit(&heap->oldReclaimedEver, memory_order_acquire);
+    // Single immutable boolean driving BOTH pre-TAMS dead-corpse filtering
+    // (`filterLiveOld`) and `cardVerified` across Step 1 (Dekker-paired with
+    // `HelixOldEvac.c` preclear via `Init-Young STW` `youngOldLiveValid`).
+    // Never fall back to an unprotected live `oldLiveBitmapValid` load when
+    // `youngGcActive == false`: degrade safely to `false`.
+    const bool oldLiveValid =
+        atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) &&
+        atomic_load_explicit(&heap->youngOldLiveValid, memory_order_acquire);
     uint64_t completedYoungGcs =
         atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed);
     // Low-survival workloads (<10% EWMA, or Young GC #1 before history) almost
@@ -876,7 +884,8 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                                 .keepCardDirty = false,
                                 .keepOldDeltaDirty = false,
                                 .markSlotCardDirectly = true,
-                                .verifiedObjectStart = !oldReclaimed,
+                                .verifiedObjectStart =
+                                    !oldReclaimed || oldLiveValid,
                                 .lastDirtyCard = SIZE_MAX,
                                 .oldGcActive = oldActive,
                                 .oldGroupEvacActive = oldGroupActive,
@@ -898,10 +907,10 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                                 .oldLeafPlab = oldLeafPlab,
                                 .specialBatch = &specialBatch,
                             };
-                            helix_scanYoungRangePreciseSlots(
+                            helix_scanYoungRangePreciseSlotsEx(
                                 heap, rIdx, cardStart, rangeEnd, 0,
                                 includeSoftCards, HELIX_VISIT_YOUNG_CARD,
-                                youngVisitSlot, &sctx);
+                                oldLiveValid, youngVisitSlot, &sctx);
                             localDirtyCardsScanned += runLen;
                             c = runEnd;
                             continue;
@@ -941,7 +950,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                 }
                 bool cardVerified = (st == HELIX_REGION_HUMONGOUS_START ||
                                      st == HELIX_REGION_HUMONGOUS_CONT) ||
-                                    !oldReclaimed;
+                                    !oldReclaimed || oldLiveValid;
                 YoungSlotCtx sctx = {
                     .keepCardDirty = false,
                     .keepOldDeltaDirty = false,
@@ -965,9 +974,9 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                     .oldLeafPlab = oldLeafPlab,
                     .specialBatch = &specialBatch,
                 };
-                scanCardPreciseSlots(heap, c, 0, includeSoftCards,
-                                     HELIX_VISIT_YOUNG_CARD, youngVisitSlot,
-                                     &sctx);
+                scanCardPreciseSlotsEx(heap, c, 0, includeSoftCards,
+                                       HELIX_VISIT_YOUNG_CARD, oldLiveValid,
+                                       youngVisitSlot, &sctx);
                 if (UNLIKELY(sctx.keepOldDeltaDirty &&
                              st != HELIX_REGION_YOUNG &&
                              st != HELIX_REGION_YOUNG_SURVIVOR)) {
@@ -1226,7 +1235,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                     }
                     bool cardVerified = (st == HELIX_REGION_HUMONGOUS_START ||
                                          st == HELIX_REGION_HUMONGOUS_CONT) ||
-                                        !oldReclaimed;
+                                        !oldReclaimed || oldLiveValid;
                     YoungSlotCtx sctx = {
                         .keepCardDirty = false,
                         .keepOldDeltaDirty = false,
@@ -1251,9 +1260,9 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                         .oldLeafPlab = oldLeafPlab,
                         .specialBatch = &specialBatch,
                     };
-                    scanCardPreciseSlots(heap, c, 0, includeSoftCards,
-                                         HELIX_VISIT_YOUNG_CARD, youngVisitSlot,
-                                         &sctx);
+                    scanCardPreciseSlotsEx(heap, c, 0, includeSoftCards,
+                                           HELIX_VISIT_YOUNG_CARD, oldLiveValid,
+                                           youngVisitSlot, &sctx);
                     if (UNLIKELY(sctx.keepOldDeltaDirty &&
                                  st != HELIX_REGION_YOUNG &&
                                  st != HELIX_REGION_YOUNG_SURVIVOR)) {
@@ -2782,6 +2791,23 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
 
     atomic_store_explicit(&heap->evacAbortState[HELIX_EVAC_DOMAIN_YOUNG],
                           HELIX_EVAC_NORMAL, memory_order_release);
+    // Snapshot `oldLiveBitmapValid` once inside Init-Young STW (in the same
+    // `helix_collectYoungImpl` thread as `CAS(youngGcActive, false->true,
+    // seq_cst)` above, so program order gives `CAS <_po load` in the `seq_cst`
+    // total order against `HelixOldEvac.c`'s `exchange(oldLiveBitmapValid,
+    // false, seq_cst)` + `load(youngGcActive, seq_cst)` +
+    // `helix_waitYoungGcIdle` drain) and release-publish `youngOldLiveValid`
+    // before parallel worker dispatch. `helix_workerYoungEvac` drives BOTH
+    // pre-TAMS dead-corpse filtering (`filterLiveOld`) and `cardVerified` from
+    // this single immutable boolean with zero TOCTOU race and zero per-card
+    // `oldLiveBitmapValid` loads.
+    assert(
+        !atomic_load_explicit(&heap->youngOldLiveValid, memory_order_relaxed));
+    bool snapOldLiveValid =
+        atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_seq_cst) &&
+        HelixHeap_HasOldMetadata(heap) && heap->liveBitmap.words != NULL;
+    atomic_store_explicit(&heap->youngOldLiveValid, snapOldLiveValid,
+                          memory_order_release);
     // Movable `StableRef[T]` roots: evacuate any Young CSet target directly to
     // To-Space and seed `youngWorkQueue` with zero region pinning.
     HelixStableRef_EvacuateCSetRootsSTW(heap, HELIX_CSET_YOUNG);
@@ -3483,6 +3509,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         spliceChunkList(&heap->oldWeakRefQueue, cleanOldWeakHead);
         helix_resumeOldMarkWorkers(heap);
     }
+    atomic_store_explicit(&heap->youngOldLiveValid, false,
+                          memory_order_release);
     atomic_store_explicit(&heap->bgRequestYoung, false, memory_order_release);
     atomic_store_explicit(&heap->youngGcActive, false, memory_order_release);
     HelixHeap_NotifyGcProgress(heap);

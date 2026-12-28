@@ -442,6 +442,13 @@ static inline INLINE void visitObjectPreciseSlots(HelixHeap *heap, Object *obj,
 // Linear O(N) scan of Young TLAB-slice objects overlapping [rangeStart,
 // rangeEnd) inside a HELIX_REGION_YOUNG region (whose allocBitmap stores
 // 512B-aligned TLAB-slice anchor bits rather than per-object bits).
+// `oldLiveValid` passes the pre-snapshotted `oldLiveBitmapValid` boolean so
+// Young card scans never split `filterLivePreTams` from `verifiedObjectStart`.
+HELIX_INTERNAL void helix_scanYoungRangePreciseSlotsEx(
+    HelixHeap *heap, uint32_t rIdx, uintptr_t rangeStart, uintptr_t rangeEnd,
+    uintptr_t scanLimit, bool includeSoftReferent, HelixSlotVisitMode mode,
+    bool oldLiveValid, HelixSlotVisitor visitor, void *ctx);
+
 HELIX_INTERNAL void helix_scanYoungRangePreciseSlots(
     HelixHeap *heap, uint32_t rIdx, uintptr_t rangeStart, uintptr_t rangeEnd,
     uintptr_t scanLimit, bool includeSoftReferent, HelixSlotVisitMode mode,
@@ -515,9 +522,9 @@ visitCardObjectInOldCSetForYoung(HelixHeap *heap, Object *srcObj,
 // When `scanLimit != 0`, stop scanning at `scanLimit` (e.g. snapshotted `tams`
 // for concurrent Phase 3/4b scanning so active mutator TLABs are never read).
 static inline INLINE void
-scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx, uintptr_t scanLimit,
-                     bool includeSoftReferent, HelixSlotVisitMode mode,
-                     HelixSlotVisitor visitor, void *ctx) {
+scanCardPreciseSlotsEx(HelixHeap *heap, size_t cardIdx, uintptr_t scanLimit,
+                       bool includeSoftReferent, HelixSlotVisitMode mode,
+                       bool oldLiveValid, HelixSlotVisitor visitor, void *ctx) {
     uintptr_t cardStart = HelixHeap_AddrForCard(heap, cardIdx);
     uintptr_t cardEnd = cardStart + HELIX_CARD_SIZE;
     uint32_t rIdx = HelixHeap_RegionIndex(heap, cardStart);
@@ -543,9 +550,9 @@ scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx, uintptr_t scanLimit,
 
     if (atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
         HELIX_BM_FULL) {
-        helix_scanYoungRangePreciseSlots(heap, rIdx, cardStart, cardEnd,
-                                         scanLimit, includeSoftReferent, mode,
-                                         visitor, ctx);
+        helix_scanYoungRangePreciseSlotsEx(heap, rIdx, cardStart, cardEnd,
+                                           scanLimit, includeSoftReferent, mode,
+                                           oldLiveValid, visitor, ctx);
         return;
     }
 
@@ -566,8 +573,8 @@ scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx, uintptr_t scanLimit,
     bool oldLiveValidForFilter =
         (st == HELIX_REGION_OLD || st == HELIX_REGION_YOUNG ||
          st == HELIX_REGION_YOUNG_SURVIVOR) &&
-        atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_acquire) &&
-        HelixHeap_HasOldMetadata(heap) && heap->liveBitmap.words != NULL;
+        oldLiveValid && HelixHeap_HasOldMetadata(heap) &&
+        heap->liveBitmap.words != NULL;
     bool filterLiveOld =
         ((st == HELIX_REGION_OLD) &&
          (mode == HELIX_VISIT_ALL_REFS_FOR_UPDATE || isOldCSetForYoung)) ||
@@ -662,6 +669,16 @@ scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx, uintptr_t scanLimit,
         }
         curGranule = found + 1;
     }
+}
+
+static inline INLINE void
+scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx, uintptr_t scanLimit,
+                     bool includeSoftReferent, HelixSlotVisitMode mode,
+                     HelixSlotVisitor visitor, void *ctx) {
+    bool oldLiveValid =
+        atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_acquire);
+    scanCardPreciseSlotsEx(heap, cardIdx, scanLimit, includeSoftReferent, mode,
+                           oldLiveValid, visitor, ctx);
 }
 
 // =============================================================================

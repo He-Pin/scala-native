@@ -1807,6 +1807,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->hasRecycledRegions, false);
     atomic_init(&heap->oldReclaimedEver, false);
     atomic_init(&heap->oldLiveBitmapValid, false);
+    atomic_init(&heap->youngOldLiveValid, false);
     atomic_init(&heap->youngPromotedBytes, 0);
     atomic_init(&heap->youngEvacCopiedBytes, 0);
     atomic_init(&heap->weakRefsCollectedPending, false);
@@ -2659,6 +2660,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->assistSliceCount, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&heap->oldLiveBitmapValid, false,
                           memory_order_relaxed);
+    atomic_store_explicit(&heap->youngOldLiveValid, false,
+                          memory_order_relaxed);
     atomic_store_explicit(&heap->chasingMode, false, memory_order_relaxed);
     atomic_store_explicit(&heap->stalledMutators, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->allocStallCount, 0ULL, memory_order_relaxed);
@@ -2821,6 +2824,26 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     HelixFreqSketch_Reset(&heap->decayChurnSketch);
     HelixDecayWheel_Reset(&heap->decayWheel, helixMonotonicNowNs());
+    // Reset free bitmaps & muzzy/clean counters before `FlushQuarantine` and
+    // the single-threaded `0..committed` rebuild loop so a parent thread
+    // interrupted mid-transition by `fork()` cannot leave stale bitmap bits or
+    // cause underflow assertions inside `helixFreeBitmapAddLocked`.
+    if (heap->freeBitmapWords > 0U) {
+        size_t freeBmBytes = (size_t)heap->freeBitmapWords * sizeof(uint64_t);
+        if (heap->freeHotBitmap != NULL) {
+            memset(heap->freeHotBitmap, 0, freeBmBytes);
+        }
+        if (heap->freeColdBitmap != NULL) {
+            memset(heap->freeColdBitmap, 0, freeBmBytes);
+        }
+        if (heap->freeMuzzyBitmap != NULL) {
+            memset(heap->freeMuzzyBitmap, 0, freeBmBytes);
+        }
+    }
+    atomic_store_explicit(&heap->freeMuzzyRegionCount, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->freeCleanRegionCount, 0U,
+                          memory_order_relaxed);
     HelixFreqSketch_Reset(&heap->oldCardHotSketch);
     HelixPolicy_ClimberInit(&heap->youngClimber);
     atomic_store_explicit(&heap->youngClimberOffsetPermille, 0,
@@ -5560,31 +5583,51 @@ void HelixHeap_FreeHumongous(HelixHeap *heap, uint32_t startRegionId) {
 // =============================================================================
 // Exact Object Lookup via AllocBitmap (supports conservative interior pointers)
 // =============================================================================
-static inline size_t helixSafeAlignedObjectSize(const HelixHeap *heap,
-                                                const Object *obj,
-                                                uintptr_t h) {
-    size_t sz;
-    if (HelixObject_IsForwardedWord(h)) {
-        Object *first = HelixObject_ForwardedAddr(h);
-        if (UNLIKELY(!HelixHeap_ContainsPtr(heap, first))) {
-            return 0U;
-        }
-        const Object *fwd = (const Object *)HelixObject_ResolveForwarded(first);
-        if (UNLIKELY(!HelixHeap_ContainsPtr(heap, fwd))) {
-            return 0U;
-        }
-        uintptr_t fh = HelixObject_LoadHeaderAcquire(fwd);
-        if (UNLIKELY(fh == 0U || HelixObject_IsForwardedWord(fh))) {
-            return 0U;
-        }
-        sz = HelixObject_SizeFromHeader(fwd, fh);
-    } else {
-        sz = HelixObject_SizeFromHeader(obj, h);
+static NOINLINE size_t helixSafeForwardedObjectSize(const HelixHeap *heap,
+                                                    uintptr_t h) {
+    Object *first = HelixObject_ForwardedAddr(h);
+    if (UNLIKELY(!HelixHeap_ContainsPtr(heap, first))) {
+        return 0U;
     }
+    const Object *fwd = (const Object *)HelixObject_ResolveForwarded(first);
+    if (UNLIKELY(!HelixHeap_ContainsPtr(heap, fwd))) {
+        return 0U;
+    }
+    uintptr_t fh = HelixObject_LoadHeaderAcquire(fwd);
+    if (UNLIKELY(fh == 0U || HelixObject_IsForwardedWord(fh))) {
+        return 0U;
+    }
+    size_t sz = HelixObject_SizeFromHeader(fwd, fh);
     if (sz < sizeof(ObjectHeader)) {
         return 0U;
     }
     return Helix_AlignUp(sz, HELIX_ALLOC_ALIGNMENT);
+}
+
+static inline INLINE size_t helixSafeAlignedObjectSize(const HelixHeap *heap,
+                                                       const Object *obj,
+                                                       uintptr_t h) {
+    if (UNLIKELY(HelixObject_IsForwardedWord(h))) {
+        return helixSafeForwardedObjectSize(heap, h);
+    }
+    size_t sz = HelixObject_SizeFromHeader(obj, h);
+    if (UNLIKELY(sz < sizeof(ObjectHeader))) {
+        return 0U;
+    }
+    return Helix_AlignUp(sz, HELIX_ALLOC_ALIGNMENT);
+}
+
+// Publish monotonic object-start bits into `allocBitmap` without triggering
+// cross-core RFO write-invalidation traffic when sibling workers traverse
+// overlapping TLAB prefixes whose bits are already materialized.
+static inline INLINE void
+helixPublishAllocBitmapWord(HelixHeap *heap, size_t wordIdx, uint64_t mask) {
+    uint64_t prev = atomic_load_explicit(&heap->allocBitmap.words[wordIdx],
+                                         memory_order_acquire);
+    if ((prev & mask) != mask) {
+        atomic_fetch_or_explicit(&heap->allocBitmap.words[wordIdx], mask,
+                                 memory_order_release);
+    }
 }
 
 static void materializeYoungRegionBitmapLocked(HelixHeap *heap,
@@ -5630,9 +5673,7 @@ static void materializeYoungRegionBitmapLocked(HelixHeap *heap,
                 curWordMask |= bit;
             } else {
                 if (curWordMask != 0ULL) {
-                    atomic_fetch_or_explicit(
-                        &heap->allocBitmap.words[curWordIdx], curWordMask,
-                        memory_order_release);
+                    helixPublishAllocBitmapWord(heap, curWordIdx, curWordMask);
                 }
                 curWordIdx = wIdx;
                 curWordMask = bit;
@@ -5644,8 +5685,7 @@ static void materializeYoungRegionBitmapLocked(HelixHeap *heap,
             p += step;
         }
         if (curWordMask != 0ULL) {
-            atomic_fetch_or_explicit(&heap->allocBitmap.words[curWordIdx],
-                                     curWordMask, memory_order_release);
+            helixPublishAllocBitmapWord(heap, curWordIdx, curWordMask);
         }
         if (p >= top)
             break;
@@ -5746,8 +5786,7 @@ bool HelixHeap_VerifyAndMaterializeObjectStartInSlice(HelixHeap *heap,
             curWordMask |= bit;
         } else {
             if (curWordMask != 0ULL) {
-                atomic_fetch_or_explicit(&heap->allocBitmap.words[curWordIdx],
-                                         curWordMask, memory_order_release);
+                helixPublishAllocBitmapWord(heap, curWordIdx, curWordMask);
             }
             curWordIdx = wIdx;
             curWordMask = bit;
@@ -5762,8 +5801,7 @@ bool HelixHeap_VerifyAndMaterializeObjectStartInSlice(HelixHeap *heap,
         }
     }
     if (curWordMask != 0ULL) {
-        atomic_fetch_or_explicit(&heap->allocBitmap.words[curWordIdx],
-                                 curWordMask, memory_order_release);
+        helixPublishAllocBitmapWord(heap, curWordIdx, curWordMask);
     }
     return matched;
 }
