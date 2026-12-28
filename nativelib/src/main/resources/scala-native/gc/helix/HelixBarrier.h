@@ -92,6 +92,7 @@ HELIX_LVB_SLOW_PATH NOINLINE bool
 scalanative_GC_helix_weak_ref_refers_to(void *referentSlot, void *expected);
 NOINLINE int32_t scalanative_GC_helix_identity_hash_code(void *obj);
 HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj);
+NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr);
 void *scalanative_GC_helix_alloc_raw_ptr_box(void *info, size_t size);
 HELIX_BARRIER_SLOW_PATH NOINLINE void
 scalanative_GC_helix_register_raw_ptr_owner(void *obj);

@@ -114,6 +114,7 @@ static bool isKnownSafepointFreeName(StringRef Name) {
   if (Name.starts_with("scalanative_GC_helix_weak_ref_")) return true;
   if (Name.starts_with("scalanative_atomic_")) return true;
   if (Name == "scalanative_GC_helix_pin" ||
+      Name == "scalanative_GC_helix_pin_raw_ptr" ||
       Name == "scalanative_GC_helix_identity_hash_code" ||
       Name == "scalanative_GC_helix_atomic_cas_intptr" ||
       Name == "scalanative_GC_helix_clone_barrier" ||

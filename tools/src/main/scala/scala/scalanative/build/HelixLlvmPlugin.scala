@@ -306,6 +306,7 @@ private[build] object HelixLlvmPlugin {
     "scalanative_GC_helix_satb_keep_alive",
     "scalanative_GC_helix_identity_hash_code",
     "scalanative_GC_helix_pin",
+    "scalanative_GC_helix_pin_raw_ptr",
     "scalanative_GC_helix_clone_barrier",
     "scalanative_GC_helix_atomic_cas_intptr",
     "scalanative_GC_helix_weak_ref_get",

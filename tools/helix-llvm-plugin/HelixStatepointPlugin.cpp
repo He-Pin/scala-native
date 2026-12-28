@@ -129,6 +129,7 @@ static bool isKnownSafepointFreeName(StringRef Name) {
     return true;
   }
   if (Name == "scalanative_GC_helix_pin" ||
+      Name == "scalanative_GC_helix_pin_raw_ptr" ||
       Name == "scalanative_GC_helix_identity_hash_code" ||
       Name == "scalanative_GC_helix_atomic_cas_intptr" ||
       Name == "scalanative_GC_helix_atomic_load_ref" ||
