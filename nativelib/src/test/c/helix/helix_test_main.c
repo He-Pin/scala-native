@@ -324,6 +324,8 @@ static const HelixTestEntry kHelixTests[] = {
     {"verify_policy",
      "test_continuous_cpu_capacity_and_oversubscription_scaling",
      test_continuous_cpu_capacity_and_oversubscription_scaling},
+    {"concurrency", "test_young_small_survivors_of_every_kind",
+     test_young_small_survivors_of_every_kind},
     // Leaves the pacing with other survival rates, so it runs last.
     {"concurrency", "test_young_edge_queue_abort_and_shared_targets",
      test_young_edge_queue_abort_and_shared_targets},

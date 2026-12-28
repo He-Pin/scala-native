@@ -205,6 +205,9 @@ typedef struct YoungSlotCtx {
     HelixYoungEdgeQueue *edges; // NULL: evacuate the target at once
 } YoungSlotCtx;
 
+// Distance ahead of an evacuated copy at which to-space is fetched.
+#define HELIX_COPY_PREFETCH_BYTES 192U
+
 // A slot of a Young GC worker whose target in the collection set is evacuated
 // later, so that the header of the target has time to arrive in the cache.
 typedef struct HelixYoungEdge {
@@ -228,7 +231,7 @@ struct HelixYoungEdgeQueue {
     uint32_t count;
     atomic_int_fast32_t *heldStripe; // of the Young domain, or NULL
     uint32_t heldLeft;
-    YoungSlotCtx ctx; // `promote` stays false: an edge does not carry it
+    YoungSlotCtx ctx;
 };
 
 // An aborting thread waits until every stripe is left: a worker leaves its own
@@ -238,6 +241,27 @@ HelixYoungEdgeQueue_LeaveStripe(HelixYoungEdgeQueue *q) {
     if (q->heldStripe != NULL) {
         atomic_fetch_sub_explicit(q->heldStripe, 1, memory_order_release);
         q->heldStripe = NULL;
+    }
+}
+
+// Defense-in-depth post-CAS pin propagation: if a concurrent pin stamped
+// `srcRegion` between the pre-copy check and the forwarding CAS, propagate the
+// permanent pin bit to the copy (zero cost on unpinned regions; `srcRegion` is
+// already hot in L1).
+static inline INLINE void helix_propagateRacingPin(HelixHeap *heap,
+                                                   HelixRegion *srcRegion,
+                                                   size_t srcGranule,
+                                                   size_t copyGranule) {
+    if (UNLIKELY(HelixRegion_HasFlag(srcRegion,
+                                     HELIX_REGION_FLAG_PIN_BITMAP_DIRTY) &&
+                 HelixBitmap_Test(&heap->pinBitmap, srcGranule))) {
+        HelixRegion *dstRegion =
+            &heap->regions[copyGranule >> (heap->regionShift -
+                                           HELIX_BITMAP_GRANULARITY_SHIFT)];
+        HelixRegion_SetFlag(dstRegion, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
+        if (HelixBitmap_SetAtomic(&heap->pinBitmap, copyGranule)) {
+            HelixRegion_AddPermanentPin(dstRegion);
+        }
     }
 }
 

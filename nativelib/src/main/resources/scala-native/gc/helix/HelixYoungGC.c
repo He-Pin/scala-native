@@ -159,10 +159,76 @@ void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
 // =============================================================================
 // Phase Implementation: Single-Phase Concurrent Young GC
 // =============================================================================
+// `slot` now refers to an object that stays in the Young generation.
+static inline INLINE void youngKeepSlotCard(HelixHeap *heap, void *slot,
+                                            YoungSlotCtx *ctx) {
+    if (!ctx->markSlotCardDirectly) {
+        ctx->keepCardDirty = true;
+        return;
+    }
+    size_t sc = HelixHeap_CardIndex(heap, (uintptr_t)slot);
+    if (sc != ctx->lastDirtyCard) {
+        if (UNLIKELY(ctx->oldGcActive)) {
+            HelixBarrier_MarkCardYoungOnly(heap->cardTable, sc);
+        } else {
+            atomic_store_explicit((_Atomic(uint8_t) *)&heap->cardTable[sc],
+                                  HELIX_CARD_DIRTY, memory_order_release);
+        }
+        ctx->lastDirtyCard = sc;
+    }
+}
+
+// `slot`, now referring to `resolved`, may need its card kept. `casWon`: this
+// thread has just redirected it to an evacuated copy.
+static inline INLINE void youngKeepCardOfTarget(HelixHeap *heap, void *slot,
+                                                Object *resolved, bool casWon,
+                                                YoungSlotCtx *ctx) {
+    // If a Young CSet target was promoted into Old during an active Old GC,
+    // record the source slot's card in `oldDeltaCards`: a carried-over
+    // `HELIX_CARD_YOUNG_ONLY (2)` snapshot card does not propagate to
+    // `oldDeltaCards` on its own, yet Phase 2 Grouping can select the freshly
+    // promoted Old region into a collection group whose Phase 4.3 update scan
+    // must visit this brand-new Old->Old edge.
+    // If the resolved target still resides in Young/Survivor, keep the Old/
+    // Pinned-Young card non-zero in the newly active cardTable. When an Old GC
+    // is active, use `CAS(CLEAN -> YOUNG_ONLY)` so promoted/LVB objects keep
+    // their pre-existing `DIRTY (1)` mark while redirected Phase 4.2 copies &
+    // pinned Young regions avoid poisoning `oldDeltaCards` for Group g+1.
+    if (HelixHeap_ContainsPtr(heap, resolved)) {
+        uint32_t resRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)resolved);
+        HelixRegionState resSt = (HelixRegionState)atomic_load_explicit(
+            &heap->regions[resRIdx].state, memory_order_relaxed);
+        if (UNLIKELY(casWon && ctx->oldGcActive && resSt == HELIX_REGION_OLD)) {
+            if (ctx->markSlotCardDirectly) {
+                if (HelixHeap_ContainsPtr(heap, (const void *)slot)) {
+                    uint32_t slotRIdx =
+                        HelixHeap_RegionIndex(heap, (uintptr_t)slot);
+                    HelixRegionState slotSt =
+                        (HelixRegionState)atomic_load_explicit(
+                            &heap->regions[slotRIdx].state,
+                            memory_order_relaxed);
+                    if (slotSt != HELIX_REGION_YOUNG &&
+                        slotSt != HELIX_REGION_YOUNG_SURVIVOR) {
+                        size_t sc = HelixHeap_CardIndex(heap, (uintptr_t)slot);
+                        HelixHeap_MarkOldDeltaCard(heap, sc);
+                    }
+                }
+            } else {
+                ctx->keepOldDeltaDirty = true;
+            }
+        }
+        if (resSt == HELIX_REGION_YOUNG ||
+            resSt == HELIX_REGION_YOUNG_SURVIVOR) {
+            youngKeepSlotCard(heap, slot, ctx);
+        }
+    }
+}
+
 // `val`, read from `slot`, points into region `targetRegionId`.
-static inline INLINE void
-youngVisitHeapTarget(HelixHeap *heap, void *slot, bool isWide, uintptr_t val,
-                     uint32_t targetRegionId, uint8_t cset, YoungSlotCtx *ctx) {
+static NOINLINE void youngVisitHeapTarget(HelixHeap *heap, void *slot,
+                                          bool isWide, uintptr_t val,
+                                          uint32_t targetRegionId, uint8_t cset,
+                                          YoungSlotCtx *ctx) {
     Object *resolved = (Object *)val;
     bool youngCasWon = false;
     if (cset == HELIX_CSET_YOUNG) {
@@ -263,60 +329,7 @@ youngVisitHeapTarget(HelixHeap *heap, void *slot, bool isWide, uintptr_t val,
         }
     }
 
-    // If a Young CSet target was promoted into Old during an active Old GC,
-    // record the source slot's card in `oldDeltaCards`: a carried-over
-    // `HELIX_CARD_YOUNG_ONLY (2)` snapshot card does not propagate to
-    // `oldDeltaCards` on its own, yet Phase 2 Grouping can select the freshly
-    // promoted Old region into a collection group whose Phase 4.3 update scan
-    // must visit this brand-new Old->Old edge.
-    // If the resolved target still resides in Young/Survivor, keep the Old/
-    // Pinned-Young card non-zero in the newly active cardTable. When an Old GC
-    // is active, use `CAS(CLEAN -> YOUNG_ONLY)` so promoted/LVB objects keep
-    // their pre-existing `DIRTY (1)` mark while redirected Phase 4.2 copies &
-    // pinned Young regions avoid poisoning `oldDeltaCards` for Group g+1.
-    if (HelixHeap_ContainsPtr(heap, resolved)) {
-        uint32_t resRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)resolved);
-        HelixRegionState resSt = (HelixRegionState)atomic_load_explicit(
-            &heap->regions[resRIdx].state, memory_order_relaxed);
-        if (UNLIKELY(youngCasWon && ctx->oldGcActive &&
-                     resSt == HELIX_REGION_OLD)) {
-            if (ctx->markSlotCardDirectly) {
-                if (HelixHeap_ContainsPtr(heap, (const void *)slot)) {
-                    uint32_t slotRIdx =
-                        HelixHeap_RegionIndex(heap, (uintptr_t)slot);
-                    HelixRegionState slotSt =
-                        (HelixRegionState)atomic_load_explicit(
-                            &heap->regions[slotRIdx].state,
-                            memory_order_relaxed);
-                    if (slotSt != HELIX_REGION_YOUNG &&
-                        slotSt != HELIX_REGION_YOUNG_SURVIVOR) {
-                        size_t sc = HelixHeap_CardIndex(heap, (uintptr_t)slot);
-                        HelixHeap_MarkOldDeltaCard(heap, sc);
-                    }
-                }
-            } else {
-                ctx->keepOldDeltaDirty = true;
-            }
-        }
-        if (resSt == HELIX_REGION_YOUNG ||
-            resSt == HELIX_REGION_YOUNG_SURVIVOR) {
-            if (ctx->markSlotCardDirectly) {
-                size_t sc = HelixHeap_CardIndex(heap, (uintptr_t)slot);
-                if (sc != ctx->lastDirtyCard) {
-                    if (UNLIKELY(ctx->oldGcActive)) {
-                        HelixBarrier_MarkCardYoungOnly(heap->cardTable, sc);
-                    } else {
-                        atomic_store_explicit(
-                            (_Atomic(uint8_t) *)&heap->cardTable[sc],
-                            HELIX_CARD_DIRTY, memory_order_release);
-                    }
-                    ctx->lastDirtyCard = sc;
-                }
-            } else {
-                ctx->keepCardDirty = true;
-            }
-        }
-    }
+    youngKeepCardOfTarget(heap, slot, resolved, youngCasWon, ctx);
 }
 
 // Atomic, because an active Old GC may still sample the table swapped out last.
@@ -324,6 +337,149 @@ static inline INLINE void youngCleanSnapshotCard(HelixHeap *heap, size_t c) {
     atomic_store_explicit((_Atomic(uint8_t) *)&heap->cardSnapshot[c],
                           HELIX_CARD_CLEAN, memory_order_relaxed);
 }
+
+#ifndef USES_SEPARATE_LOCKWORD
+// Largest object that youngVisitEasyTarget evacuates.
+#define HELIX_YOUNG_SMALL_COPY_BYTES 128U
+
+// Most targets are forwarded already, or are small and stay in the Young
+// generation. For one of these, does in one go what youngVisitHeapTarget does
+// through helix_evacuateObjectImpl. Returns false for whatever needs more care,
+// which youngVisitHeapTarget can then still handle from the start. Needs the
+// copier stripe held, so that no abort completes before the object is
+// forwarded. That is only so with threads.
+static inline INLINE bool youngVisitEasyTarget(HelixHeap *heap,
+                                               const HelixYoungEdge *e,
+                                               YoungSlotCtx *ctx) {
+    const uintptr_t val = e->val;
+    if (UNLIKELY((val & (HELIX_ALLOC_ALIGNMENT - 1U)) != 0U ||
+                 ctx->youngPlabs == NULL || ctx->youngStack == NULL ||
+                 ctx->stats == NULL)) {
+        return false;
+    }
+    Object *obj = (Object *)val;
+    HelixRegion *srcRegion = &heap->regions[HelixHeap_RegionIndex(heap, val)];
+    const size_t srcGranule = HelixHeap_GranuleIndex(heap, val);
+    if (!e->verifiedObjectStart &&
+        (atomic_load_explicit(&srcRegion->bitmapState, memory_order_acquire) !=
+             HELIX_BM_FULL ||
+         !HelixBitmap_Test(&heap->allocBitmap, srcGranule))) {
+        return false;
+    }
+    uintptr_t header = HelixObject_LoadHeaderAcquire(obj);
+    if (HelixObject_IsForwardedWord(header)) {
+        // About half of the edges lead to an object that others refer to, too.
+        Object *resolved = HelixObject_ForwardedAddr(header);
+        const bool casWon =
+            HelixSlot_CasStrong(e->slot, e->isWide, val, (uintptr_t)resolved,
+                                memory_order_release, memory_order_relaxed);
+        youngKeepCardOfTarget(heap, e->slot, resolved, casWon, ctx);
+        return true;
+    }
+    // The thread that announced an abort waits for this one to leave.
+    if (UNLIKELY(
+            header == 0U ||
+            atomic_load_explicit(&heap->evacAbortState[HELIX_EVAC_DOMAIN_YOUNG],
+                                 memory_order_relaxed) != HELIX_EVAC_NORMAL)) {
+        return false;
+    }
+    HelixObject_AssertLockWords(obj, header);
+    if (UNLIKELY(
+            HelixRegion_HasFlag(srcRegion, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY |
+                                               HELIX_REGION_FLAG_RAW_PTR))) {
+        return false;
+    }
+
+    const Rtti *rtti = HelixObject_RttiFromHeader(header);
+    const int32_t flags = rtti->rt.flags;
+    bool pointerFree;
+    if ((flags & RTTI_FLAG_IS_ARRAY) != 0) {
+        const int32_t scan = flags & RTTI_ARRAY_SCAN_MASK;
+        if (UNLIKELY(scan == RTTI_ARRAY_SCAN_CONSERVATIVE)) {
+            return false;
+        }
+        pointerFree = scan == RTTI_ARRAY_SCAN_NONE;
+    } else {
+        if (UNLIKELY((flags &
+                      (RTTI_REFERENCE_KIND_MASK | RTTI_FLAG_HAS_OBJECT_TRACER |
+                       RTTI_FLAG_HAS_CONSERVATIVE_FIELDS)) != 0)) {
+            return false;
+        }
+        if (LIKELY(HelixRtti_HasInlineRefMap(flags))) {
+            pointerFree = HelixRtti_InlineRefSlotMask(flags) == 0U;
+        } else {
+            // Raw pointer fields that only `refFieldOffsets` tells of matter to
+            // a running Old mark.
+            if (UNLIKELY(atomic_load_explicit(&heap->oldMarkingActive,
+                                              memory_order_acquire))) {
+                return false;
+            }
+            pointerFree = HelixObject_IsPointerFree(rtti);
+        }
+    }
+    const size_t size = HelixObject_SizeFromHeader(obj, header);
+    if (UNLIKELY(size > HELIX_YOUNG_SMALL_COPY_BYTES)) {
+        return false;
+    }
+
+    const uint8_t age =
+        (uint8_t)(atomic_load_explicit(&srcRegion->age, memory_order_relaxed) +
+                  1U);
+    if (age >= atomic_load_explicit(&heap->tenuringThreshold,
+                                    memory_order_relaxed) ||
+        age >= HELIX_MAX_PROMOTION_AGE) {
+        return false;
+    }
+    HelixAllocBuffer *plab = &ctx->youngPlabs->byAge[age];
+    if (plab->regionId == UINT32_MAX || plab->cursor + size > plab->limit) {
+        return false;
+    }
+    HelixRegion *dstRegion = &heap->regions[plab->regionId];
+    if (UNLIKELY(
+            atomic_load_explicit(&dstRegion->state, memory_order_acquire) !=
+                (int)HELIX_REGION_YOUNG_SURVIVOR ||
+            atomic_load_explicit(&dstRegion->age, memory_order_relaxed) !=
+                age ||
+            atomic_load_explicit(
+                (_Atomic(uint8_t) *)&heap->csetTable[plab->regionId],
+                memory_order_relaxed) != HELIX_CSET_NONE)) {
+        return false;
+    }
+
+    Object *copy = (Object *)plab->cursor;
+    plab->cursor += size;
+    HelixSwar_PrefetchWriteL1((const uint8_t *)copy +
+                              HELIX_COPY_PREFETCH_BYTES);
+    HelixObject_StoreHeaderRelaxed(copy, header);
+    for (size_t off = sizeof(uintptr_t); off < size; off += sizeof(uintptr_t)) {
+        uintptr_t w;
+        HELIX_SWAR_MEMCPY(&w, (const uint8_t *)obj + off, sizeof(w));
+        HELIX_SWAR_MEMCPY((uint8_t *)copy + off, &w, sizeof(w));
+    }
+    // Before the object is forwarded, as in evacuateObjectCore.
+    HelixRegion_SetFlag(srcRegion, HELIX_REGION_FLAG_HAS_FORWARDED);
+    if (UNLIKELY(!HelixObject_TryInstallForwarding(obj, &header, copy))) {
+        // Forwarded by another thread, or a new identity hash or lock.
+        HelixHeap_UndoCopy(heap, plab, copy, size);
+        return false;
+    }
+    const size_t copyGranule = HelixHeap_GranuleIndex(heap, (uintptr_t)copy);
+    HelixBitmap_SetAtomic(&heap->allocBitmap, copyGranule);
+    helix_propagateRacingPin(heap, srcRegion, srcGranule, copyGranule);
+    ctx->stats->copiedBytes += size;
+    if (!pointerFree) {
+        HelixLocalStack_Push(
+            ctx->youngStack,
+            e->verifiedObjectStart
+                ? (void *)((uintptr_t)copy | HELIX_YOUNG_ITEM_VERIFIED_TAG)
+                : (void *)copy);
+    }
+    HelixSlot_CasStrong(e->slot, e->isWide, val, (uintptr_t)copy,
+                        memory_order_release, memory_order_relaxed);
+    youngKeepSlotCard(heap, e->slot, ctx);
+    return true;
+}
+#endif
 
 static NOINLINE void youngEvacuateOldestEdge(HelixHeap *heap,
                                              HelixYoungEdgeQueue *q) {
@@ -337,9 +493,17 @@ static NOINLINE void youngEvacuateOldestEdge(HelixHeap *heap,
     ctx->verifiedObjectStart = e.verifiedObjectStart;
     ctx->fromEvacuatedCopy = e.fromEvacuatedCopy;
     ctx->markSlotCardDirectly = e.markSlotCardDirectly;
-    youngVisitHeapTarget(heap, e.slot, e.isWide, e.val,
-                         HelixHeap_RegionIndex(heap, e.val), HELIX_CSET_YOUNG,
-                         ctx);
+#ifndef USES_SEPARATE_LOCKWORD
+    const bool done =
+        q->heldStripe != NULL && youngVisitEasyTarget(heap, &e, ctx);
+#else
+    const bool done = false;
+#endif
+    if (!done) {
+        youngVisitHeapTarget(heap, e.slot, e.isWide, e.val,
+                             HelixHeap_RegionIndex(heap, e.val),
+                             HELIX_CSET_YOUNG, ctx);
+    }
     if (q->heldLeft == 0U || --q->heldLeft == 0U) {
         HelixYoungEdgeQueue_LeaveStripe(q);
     }
@@ -372,6 +536,11 @@ static inline INLINE void youngVisitSlotWithVal(HelixHeap *heap, void *slot,
         // The card of a card sweep is the card of the slot.
         e->markSlotCardDirectly =
             ctx->markSlotCardDirectly || !ctx->fromEvacuatedCopy;
+        return;
+    }
+    if (LIKELY(cset == HELIX_CSET_NONE &&
+               !(ctx->oldMarkingActive && ctx->fromEvacuatedCopy))) {
+        youngKeepCardOfTarget(heap, slot, (Object *)val, false, ctx);
         return;
     }
     youngVisitHeapTarget(heap, slot, isWide, val, targetRegionId, cset, ctx);

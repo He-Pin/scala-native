@@ -67,8 +67,6 @@ helixCurrentEvacStripe(HelixHeap *heap, uint32_t evacDomain) {
 }
 #endif
 
-// Distance ahead of an evacuated copy at which to-space is fetched.
-#define HELIX_COPY_PREFETCH_BYTES 192U
 // Copying more than this takes so long that an aborting thread should not wait.
 #define HELIX_COPY_HELD_STRIPE_MAX_BYTES 4096U
 
@@ -235,8 +233,8 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
     //      only in `HelixHeap_ClearRegionMetadata` (`HelixHeap.c:3501`) after
     //      region reclaim.
     //   3. Defense-in-depth for any raw/synthetic concurrent CSet pin: both
-    //      `HelixBarrier.c:646-656` and the post-CAS check below propagate the
-    //      pin onto `copy` if forwarding raced with pinning.
+    //      `scalanative_GC_helix_pin` and helix_propagateRacingPin below
+    //      propagate the pin onto `copy` if forwarding raced with pinning.
     if (UNLIKELY(HelixRegion_HasFlag(srcRegion,
                                      HELIX_REGION_FLAG_PIN_BITMAP_DIRTY) &&
                  HelixBitmap_Test(&heap->pinBitmap, srcGranule))) {
@@ -468,20 +466,7 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
         // Won the evacuation race: publish copy in allocBitmap.
         size_t copyGranule = HelixHeap_GranuleIndex(heap, (uintptr_t)copy);
         HelixBitmap_SetAtomic(&heap->allocBitmap, copyGranule);
-        // Defense-in-depth post-CAS pin propagation: if a concurrent pin
-        // stamped `srcRegion` between our pre-copy check and forwarding CAS,
-        // propagate the permanent pin bit to `copy` (zero cost on unpinned
-        // regions; `srcRegion` is already hot in L1).
-        if (UNLIKELY(HelixRegion_HasFlag(srcRegion,
-                                         HELIX_REGION_FLAG_PIN_BITMAP_DIRTY) &&
-                     HelixBitmap_Test(&heap->pinBitmap, srcGranule))) {
-            uint32_t dstIdx = HelixHeap_RegionIndex(heap, (uintptr_t)copy);
-            HelixRegion *dstRegion = &heap->regions[dstIdx];
-            HelixRegion_SetFlag(dstRegion, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
-            if (HelixBitmap_SetAtomic(&heap->pinBitmap, copyGranule)) {
-                HelixRegion_AddPermanentPin(dstRegion);
-            }
-        }
+        helix_propagateRacingPin(heap, srcRegion, srcGranule, copyGranule);
 
         if (csetTag == HELIX_CSET_YOUNG) {
             if (UNLIKELY(HelixRegion_HasFlag(srcRegion,
