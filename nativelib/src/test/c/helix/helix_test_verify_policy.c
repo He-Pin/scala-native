@@ -10351,8 +10351,15 @@ static NOINLINE void test117VerifyPeekAndSimdKernels(void) {
     // 3. Direct 256-mask boundary test for HelixSimd_FilterHeapRefs8 across
     //    NULL, heapBase - 1, heapBase, interior, heapEnd - 8, heapEnd, and
     //    UINTPTR_MAX sentinels.
+#if UINTPTR_MAX > UINT32_MAX
     const uintptr_t kSimHeapBase = (uintptr_t)0x0000400000000000ULL;
     const size_t kSimHeapSize = (size_t)0x0000000100000000ULL;
+    const uintptr_t kSimHighOut = (uintptr_t)0x7FFF000000000000ULL;
+#else
+    const uintptr_t kSimHeapBase = (uintptr_t)0x20000000U;
+    const size_t kSimHeapSize = (size_t)0x10000000U;
+    const uintptr_t kSimHighOut = (uintptr_t)0x7FFF0000U;
+#endif
     const uintptr_t kInVals[8] = {
         kSimHeapBase,
         kSimHeapBase + 16U,
