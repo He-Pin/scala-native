@@ -162,6 +162,20 @@ private[scalanative] object HelixStatepointGate {
         .map(_.trim.toLowerCase)
         .exists(v => v == "0" || v == "false")
 
+  /** Returns `true` iff fields that no longer change are read once where
+   *  possible, see [[FrozenFields]]. On in precise-statepoint mode unless
+   *  `GC_HELIX_REUSE_FROZEN_FIELDS=0` (or `false`). In the other mode, each
+   *  reference that a method holds for longer keeps an object from moving.
+   */
+  def reuseFrozenFields(
+      useHelixGCBarriers: Boolean,
+      env: String => Option[String]
+  ): Boolean =
+    isPreciseStatepointMode(useHelixGCBarriers, env) &&
+      !env("GC_HELIX_REUSE_FROZEN_FIELDS")
+        .map(_.trim.toLowerCase)
+        .exists(v => v == "0" || v == "false")
+
   /** Returns `true` iff a lambda that captures references may be allocated in
    *  the frame of the method creating it.
    *

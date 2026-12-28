@@ -229,6 +229,17 @@ private[scalanative] class Metadata(
       )
     else Set.empty
 
+  /** Fields that are read once where possible, see FrozenFields */
+  lazy val frozenFields: Option[FrozenFields] =
+    if (config.optimize && HelixStatepointGate
+          .reuseFrozenFields(platform.useHelixGCBarriers, sys.env.get))
+      Some(
+        FrozenFields(helixLoweringAnalysis.isDefinitelyNonNullField(_))(
+          analysis
+        )
+      )
+    else None
+
   /** Whole-program closed-world Helix GC barrier analysis, computed at most
    *  once per build and shared read-only across all parallel codegen units.
    */

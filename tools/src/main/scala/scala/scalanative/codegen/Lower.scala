@@ -271,7 +271,8 @@ private[scalanative] object Lower {
     }
 
     override def onDefn(defn: nir.Defn): nir.Defn = defn match {
-      case defn: nir.Defn.Define =>
+      case original: nir.Defn.Define =>
+        val defn = meta.frozenFields.fold(original)(_.reuse(original))
         val nir.Type.Function(_, ty) = defn.ty
         val graph = Graph(defn.insts)
         ScopedVar.scoped(
