@@ -7,6 +7,7 @@
 // so correctness invariants remain isolated from optional optimizations.
 
 #include "HelixAllocInline.h"
+#include "HelixChunkLatch.h"
 #include "HelixDecodeFold.h"
 #include "HelixFreshObjects.h"
 #include "HelixImplicitNull.h"
@@ -263,6 +264,7 @@ struct HelixStatepointStats {
   unsigned LateCseFunctions = 0;
   unsigned PollsInlined = 0;
   unsigned AllocsInlined = 0;
+  unsigned ChunkLatches = 0;
 };
 
 // Base pointer derivation with conflict propagation across PHI/Select cycles
@@ -3596,10 +3598,40 @@ struct HelixFreshObjectsPass : public PassInfoMixin<HelixFreshObjectsPass> {
   }
 };
 
+// See HelixChunkLatch.h. `HELIX_SP_CHUNK_LATCH=0` skips the step.
+static unsigned simplifyChunkLatches(Module &M) {
+  unsigned N = 0;
+  for (Function &F : M) {
+    if (F.isDeclaration() || !F.hasGC() ||
+        F.getGC() != "statepoint-example") {
+      continue;
+    }
+    unsigned Changed = helix::ChunkLatches(F).run();
+    N += Changed;
+    if (Changed != 0 && std::getenv("HELIX_SP_VERIFY") &&
+        verifyFunction(F, &errs())) {
+      errs() << "[HelixSP VERIFY FAIL] after chunk latches, fn="
+             << F.getName() << "\n";
+    }
+  }
+  return N;
+}
+
+// `opt -passes=helix-chunk-latch`, for the regression tests.
+struct HelixChunkLatchPass : public PassInfoMixin<HelixChunkLatchPass> {
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
+    return helix::ChunkLatches(F).run() != 0 ? PreservedAnalyses::none()
+                                             : PreservedAnalyses::all();
+  }
+};
+
 struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM) {
     HelixStatepointStats Stats;
     unsigned VarArgThunkCounter = 0;
+    if (lateStepEnabled("HELIX_SP_CHUNK_LATCH")) {
+      Stats.ChunkLatches = simplifyChunkLatches(M);
+    }
     for (Function &F : M) {
       promoteGCAllocas(F, Stats);
     }
@@ -3686,12 +3718,14 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " loop_polls_dropped=" << gLoopPollsDropped.load()
              << " loop_raw_addresses=" << gLoopRawAddresses.load()
              << " range_checks_removed=" << gRangeChecksRemoved.load()
-             << " range_check_copies=" << gRangeCheckCopies.load() << "\n";
+             << " range_check_copies=" << gRangeCheckCopies.load()
+             << " chunk_latches=" << Stats.ChunkLatches << "\n";
     }
     return (Stats.StatepointsEmitted > 0 || Stats.AllocasPromoted > 0 ||
             Stats.LateHelpersInlined > 0 || Stats.PollsInlined > 0 ||
             Stats.AllocsInlined > 0 || Stats.LateDecodesRepaired > 0 ||
-            Stats.LateEncodesRepaired > 0 || Folded.any())
+            Stats.LateEncodesRepaired > 0 || Stats.ChunkLatches > 0 ||
+            Folded.any())
                ? PreservedAnalyses::none()
                : PreservedAnalyses::all();
   }
@@ -3729,12 +3763,16 @@ llvmGetPassPluginInfo() {
                 [](FunctionPassManager &FPM, OptimizationLevel) {
                   FPM.addPass(HelixFreshObjectsPass());
                 });
-            // `opt -passes=helix-loop-poll`, for the regression tests.
+            // `opt -passes=helix-loop-poll` and others, for the tests.
             PB.registerPipelineParsingCallback(
                 [](StringRef Name, FunctionPassManager &FPM,
                    ArrayRef<PassBuilder::PipelineElement>) {
                   if (Name == "helix-fresh-objects") {
                     FPM.addPass(HelixFreshObjectsPass());
+                    return true;
+                  }
+                  if (Name == "helix-chunk-latch") {
+                    FPM.addPass(HelixChunkLatchPass());
                     return true;
                   }
                   if (Name != "helix-loop-poll") return false;

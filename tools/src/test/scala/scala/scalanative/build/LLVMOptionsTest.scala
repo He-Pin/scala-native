@@ -234,7 +234,8 @@ class LLVMOptionsTest {
       "HELIX_SP_LATE_CSE" -> "0",
       "HELIX_SP_DECODE_FOLD" -> "0",
       "HELIX_SP_FRESH_FOLD" -> "0",
-      "HELIX_SP_RANGE_CHECKS" -> "0"
+      "HELIX_SP_RANGE_CHECKS" -> "0",
+      "HELIX_SP_CHUNK_LATCH" -> "0"
     ).foreach { pair =>
       assertNotEquals(
         s"${pair._1} must invalidate cached objects",
@@ -287,6 +288,7 @@ class LLVMOptionsTest {
     val pluginDir = Files.createTempDirectory("sn-helix-plugin-src-")
     val script = pluginDir.resolve("build.sh")
     val allocHeader = pluginDir.resolve("HelixAllocInline.h")
+    val latchHeader = pluginDir.resolve("HelixChunkLatch.h")
     val foldHeader = pluginDir.resolve("HelixDecodeFold.h")
     val freshHeader = pluginDir.resolve("HelixFreshObjects.h")
     val nullHeader = pluginDir.resolve("HelixImplicitNull.h")
@@ -301,6 +303,7 @@ class LLVMOptionsTest {
     try {
       Files.write(script, Array[Byte](1))
       Files.write(allocHeader, Array[Byte](9))
+      Files.write(latchHeader, Array[Byte](2, 2))
       Files.write(foldHeader, Array[Byte](6))
       Files.write(freshHeader, Array[Byte](5))
       Files.write(nullHeader, Array[Byte](3))
@@ -324,6 +327,7 @@ class LLVMOptionsTest {
         Seq(
           script,
           allocHeader,
+          latchHeader,
           foldHeader,
           freshHeader,
           nullHeader,
@@ -354,6 +358,7 @@ class LLVMOptionsTest {
         Seq(
           script,
           allocHeader,
+          latchHeader,
           foldHeader,
           freshHeader,
           nullHeader,
@@ -391,10 +396,14 @@ class LLVMOptionsTest {
       val allocKey = key(basePairs: _*)
       Files.write(freshHeader, Array[Byte](5, 6))
       assertNotEquals(allocKey, key(basePairs: _*))
+      val freshKey = key(basePairs: _*)
+      Files.write(latchHeader, Array[Byte](2, 3))
+      assertNotEquals(freshKey, key(basePairs: _*))
     } finally {
       Seq(
         script,
         allocHeader,
+        latchHeader,
         foldHeader,
         freshHeader,
         nullHeader,

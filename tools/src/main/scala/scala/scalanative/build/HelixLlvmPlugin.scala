@@ -26,6 +26,7 @@ private[build] object HelixLlvmPlugin {
   private val SharedHeaderNames =
     Seq(
       "HelixAllocInline.h",
+      "HelixChunkLatch.h",
       "HelixDecodeFold.h",
       "HelixFreshObjects.h",
       "HelixImplicitNull.h",
