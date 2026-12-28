@@ -107,4 +107,50 @@ sudo perf script > out.perf
     can then increase the sampling frequency to see if more details adds
     interesting information.
 
+## Optimizing with a profile
+
+LLVM can use a profile of an earlier run to decide what to inline and how to
+lay out the code. Programs with many small methods and branches gain the most:
+a JSON template interpreter became 5% faster and 9% smaller. It takes two
+builds. The LLVM installation needs its `compiler-rt` libraries (for example
+the package `libclang-rt-18-dev`) and `llvm-profdata`.
+
+-   Build a program that counts how often its code runs:
+
+``` scala
+nativeConfig ~= {
+  _.withCompileOptions(_ :+ "-fprofile-generate")
+    .withLinkingOptions(_ :+ "-fprofile-generate")
+}
+```
+
+-   Run it with typical input, as often as you like, then merge what it wrote
+    when it exited. Use the `llvm-profdata` of the LLVM that built the program:
+
+``` shell
+LLVM_PROFILE_FILE=/tmp/app-%p.profraw ./target/scala-2.13/scala-native-out
+llvm-profdata merge -o app.profdata /tmp/app-*.profraw
+```
+
+-   Replace the options above and build again:
+
+``` scala
+nativeConfig ~= {
+  _.withCompileOptions(
+    _ ++ Seq(
+      s"-fprofile-use=${file("app.profdata").getAbsolutePath}",
+      // Do not warn about methods that changed since the profile was taken
+      "-Wno-backend-plugin"
+    )
+  )
+}
+```
+
+Use the same mode, garbage collector and settings for both builds. Methods
+that changed since the profile was taken are compiled as if they had none, so
+an old profile costs speed and not correctness. A new `app.profdata`
+recompiles the program. Clang stops the build when it cannot read the profile,
+for example because a newer LLVM wrote it. Delete the `.profraw` files before
+you collect again, or the earlier runs count as well.
+
 Continue to [runtime](./runtime.md).

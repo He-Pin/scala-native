@@ -201,6 +201,23 @@ object ScalaNativePluginInternal {
       }
     }
 
+  /** Other inputs of the generated code that are not a part of `nativeConfig`:
+   *  switches in the environment of the build, LLVM plugins and profiles.
+   */
+  private def codeGenerationInputs(
+      testConfig: Boolean,
+      linkKey: TaskKey[FileRef]
+  ): Def.Initialize[Task[String]] =
+    Def.task {
+      Def.uncached {
+        val config = build.Config.empty
+          .withBaseDir(crossTarget.value.toPath())
+          .withTestConfig(testConfig)
+          .withCompilerConfig((linkKey / nativeConfig).value)
+        interceptBuildException(build.Build.codeGenerationInputs(config))
+      }
+    }
+
   private def nativeLinkCachedTask(
       testConfig: Boolean,
       moduleSuffix: String,
@@ -214,6 +231,7 @@ object ScalaNativePluginInternal {
         val classpath = PluginCompat.toNioPaths(fullClasspath.value)
         val userConfig = (linkKey / nativeConfig).value
         val _ = gcBuildEnvironment.value
+        val _ = codeGenerationInputs(testConfig, linkKey).value
         val sourcesClassPath = resolveSourcesClassPath(
           userConfig,
           dependencyResolution.value,

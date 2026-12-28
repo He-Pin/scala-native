@@ -62,7 +62,13 @@ private[scalanative] object NativeLib {
     val preciseStackCacheKey =
       HelixLLVMConfig.preciseStackCompileCacheKey(projConfig)
     val configHash =
-      (projConfig.compilerConfig, perFileOptions.map(_.rule), helixCacheKey, preciseStackCacheKey).##.toString()
+      (
+        projConfig.compilerConfig,
+        perFileOptions.map(_.rule),
+        helixCacheKey,
+        preciseStackCacheKey,
+        ProfileUse.cacheKey(projConfig)
+      ).##.toString()
     val configHashPath = destPath.resolve(compileConfigHashFile)
     val configChanged =
       IO.readFully(configHashPath).forall(_.trim() != configHash)

@@ -267,6 +267,20 @@ object Build {
       artifact
     }
 
+  /** Identifies what changes the generated code without being a part of the
+   *  config or the class path: switches in the environment of the build, the
+   *  LLVM plugins and the profiles that the compile options name.
+   *
+   *  Build tools that skip the link when its inputs did not change have to
+   *  treat this as one of the inputs.
+   */
+  private[scalanative] def codeGenerationInputs(config: Config): String = (
+    HelixLLVMConfig.helixCompileCacheKey(config),
+    HelixLLVMConfig.preciseStackCompileCacheKey(config),
+    HelixLlvmPlugin.autoBuiltPluginSourcesKey(config),
+    ProfileUse.cacheKey(config)
+  ).toString()
+
   /** Returns a checksum of a compilation pipeline with the given `config`. */
   private def checkSum(config: Config): Int = {
     // skip the whole nativeLink process if the followings are unchanged since the previous build
@@ -277,15 +291,14 @@ object Build {
     // One thing we miss is, we cannot detect changes in c libraries somewhere in `/usr/lib`.
     // - settings of the garbage collector and unwind info in the environment of the build
     // - the sources of the LLVM plugins built for this build
+    // - the profiles that the compile options name
     // - the toolchain version
     // - the internal switches of the object header layout; the target is in the config
     (
       nir.Versions.current,
       config,
       GarbageCollectorConfig.Settings.resolve(config.compilerConfig).values,
-      HelixLLVMConfig.helixCompileCacheKey(config),
-      HelixLLVMConfig.preciseStackCompileCacheKey(config),
-      HelixLlvmPlugin.autoBuiltPluginSourcesKey(config),
+      codeGenerationInputs(config),
       Discover.compactUnwindOptOut,
       scalanative.codegen.ClassReference.switches,
       scalanative.codegen.CompressedReferences.switches,
@@ -351,16 +364,14 @@ object Build {
    * the environment of the build, which are built into the program like the
    * ones of the config, the toolchain version, whose code generation may
    * differ for the same definitions, the sources of the LLVM plugins built
-   * for this build, which rewrite the code of every module, and the object
-   * header layout.
+   * for this build, which rewrite the code of every module, the profiles that
+   * the options name, and the object header layout.
    */
   private def userConfigHash(config: Config): String = (
     nir.Versions.current,
     config.compilerConfig,
     GarbageCollectorConfig.Settings.resolve(config.compilerConfig).values,
-    HelixLLVMConfig.helixCompileCacheKey(config),
-    HelixLLVMConfig.preciseStackCompileCacheKey(config),
-    HelixLlvmPlugin.autoBuiltPluginSourcesKey(config),
+    codeGenerationInputs(config),
     Discover.compactUnwindOptOut,
     scalanative.codegen.ClassReference.switches,
     scalanative.codegen.CompressedReferences.switches
