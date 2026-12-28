@@ -326,4 +326,18 @@ private[scalanative] object HelixStatepointGate {
         meta.config.mode != build.Mode.releaseSize,
       sys.env.get
     )
+
+  /** Whether an access to a module first reads its `ready` variable in place,
+   *  and calls the `load` function only when that is null.
+   *
+   *  The slot of a module can hold an unfinished instance or the error of its
+   *  constructor, so `load` has to look at the object. `ready` holds nothing
+   *  but a finished instance, which `load` puts there. The instance is in
+   *  memory that is never moved or freed, so the variable is not a root.
+   */
+  def useInlineModuleLoads(meta: Metadata): Boolean =
+    meta.platform.useHelixGCBarriers && !meta.platform.is32Bit &&
+      meta.platform.isMultithreadingEnabled &&
+      meta.config.mode != build.Mode.debug &&
+      meta.config.mode != build.Mode.releaseSize
 }

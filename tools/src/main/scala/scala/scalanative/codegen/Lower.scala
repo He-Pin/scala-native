@@ -2825,7 +2825,7 @@ private[scalanative] object Lower {
         buf: nir.InstructionBuilder,
         n: nir.Local,
         op: nir.Op.Module
-    )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId) = {
+    )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): nir.Val = {
       val nir.Op.Module(name) = op
 
       meta.analysis.infos(name) match {
@@ -2842,7 +2842,21 @@ private[scalanative] object Lower {
           val load =
             nir.Val.Global(name.member(nir.Sig.Generated("load")), nir.Type.Ptr)
 
-          buf.let(n, nir.Op.Call(loadSig, load, Seq.empty), unwind)
+          if (!inlineModuleLoads) buf.let(n, nir.Op.Call(loadSig, load, Seq.empty), unwind)
+          else {
+            val moduleTy = nir.Type.Ref(name)
+            val ready = nir.Val.Global(name.member(nir.Sig.Generated("ready")), nir.Type.Ptr)
+            val loadL, doneL = fresh()
+            val instance = buf.let(nir.Op.Load(moduleTy, ready, Some(nir.MemoryOrder.Acquire)), nir.Next.None)
+            val isReady = buf.comp(nir.Comp.Ine, moduleTy, instance, nir.Val.Null, nir.Next.None)
+            buf.branch(isReady, nir.Next.Label(doneL, Seq(instance)), nir.Next(loadL))
+            buf.label(loadL)
+            val loaded = buf.let(nir.Op.Call(loadSig, load, Seq.empty), unwind)
+            buf.jump(doneL, Seq(loaded))
+            val module = nir.Val.Local(n, moduleTy)
+            buf.label(doneL, Seq(module))
+            module
+          }
       }
     }
 
@@ -2858,6 +2872,8 @@ private[scalanative] object Lower {
         genDirectArrayalloc(buf, n, ty, init)
       else genArrayallocByRuntime(buf, n, ty, init, zone)
     }
+
+    private val inlineModuleLoads = HelixStatepointGate.useInlineModuleLoads(meta)
 
     private val helixInlineAllocs = HelixStatepointGate.useInlineAllocs(meta)
 

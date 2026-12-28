@@ -1600,6 +1600,9 @@ private[codegen] abstract class AbstractCodeGen(
       null
     )
 
+  private lazy val inlineModuleLoads =
+    HelixStatepointGate.useInlineModuleLoads(meta)
+
   private def functionAttrs(
       mn: String,
       attrs: nir.Attrs,
@@ -1610,7 +1613,10 @@ private[codegen] abstract class AbstractCodeGen(
     val fn = mutable.ArrayBuffer.empty[ir.Attribute]
     def add(kind: ir.AttributeKind): Unit = fn += ir.Attribute.Enum(kind)
     val isColdThrow = helixDeadAfterThrowCallees.contains(mn)
-    val isColdFn = (isDecl && helix.isColdSlowPathSymbol(mn)) || isColdThrow
+    // Called at most a few times when the instance is read in place
+    val isColdModuleLoad = inlineModuleLoads && mn.endsWith("G4load")
+    val isColdFn = (isDecl && helix.isColdSlowPathSymbol(mn)) || isColdThrow ||
+      isColdModuleLoad
     if (isColdFn) add(ir.AttributeKind.Cold)
     if (isDecl && helix.isPureReadNoneSymbol(mn)) {
       if (!meta.config.emitTextualIR) {
