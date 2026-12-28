@@ -2353,9 +2353,11 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->specialObjectHashTombstones = 0;
     heap->specialObjectHashSynced = 0;
     heap->specialOldPrefix = 0;
+    heap->stwInitYoungSpecialOldPrefix = SIZE_MAX;
     atomic_init(&heap->specialObjectCountHint, 0U);
     atomic_init(&heap->specialMpscSubmissions, 0ULL);
     atomic_init(&heap->stwResumedSpecials, 0U);
+    atomic_init(&heap->stwResumedOldPrefixSpecials, 0U);
     heap->forkPendingSpecialThreads = NULL;
     atomic_init(&heap->stwRootScanState, NULL);
     atomic_init(&heap->stwRescueState, NULL);
@@ -3157,10 +3159,13 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     HelixHeap_ResetSpecialYoungCleanHandlesLocked(heap);
     heap->specialOldPrefix = 0;
+    heap->stwInitYoungSpecialOldPrefix = SIZE_MAX;
     atomic_store_explicit(&heap->specialObjectCountHint,
                           heap->specialObjectCount, memory_order_relaxed);
     heap->specialObjectHashSynced = SIZE_MAX;
     atomic_store_explicit(&heap->stwResumedSpecials, 0U, memory_order_relaxed);
+    atomic_store_explicit(&heap->stwResumedOldPrefixSpecials, 0U,
+                          memory_order_relaxed);
     atomic_store_explicit(&heap->stwRootScanState, NULL, memory_order_relaxed);
     atomic_store_explicit(&heap->stwRescueState, NULL, memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwSpecialYoungSkipped, 0ULL,

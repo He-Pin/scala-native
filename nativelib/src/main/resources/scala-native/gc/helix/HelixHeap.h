@@ -793,9 +793,11 @@ typedef struct HelixHeap {
     size_t specialObjectHashTombstones;
     size_t specialObjectHashSynced;
     size_t specialOldPrefix;
+    size_t stwInitYoungSpecialOldPrefix;
     atomic_size_t specialObjectCountHint;
     atomic_uint_fast64_t specialMpscSubmissions;
     atomic_size_t stwResumedSpecials;
+    atomic_size_t stwResumedOldPrefixSpecials;
     // Zero-allocation post-fork chain of vanished parent MutatorThreads that
     // still held buffered `specialBuf` entries at fork(); drained outside
     // `afterForkChild()` by `HelixHeap_FlushAllMutatorSpecialBufsSTW`.

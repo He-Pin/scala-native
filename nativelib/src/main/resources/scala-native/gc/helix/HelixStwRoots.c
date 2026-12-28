@@ -422,15 +422,13 @@ void helix_scanObjectConservativeFieldsForOldMark(
         onObj, userCtx, NULL, NULL, NULL, NULL);
 }
 
-void helix_scanSpecialEntrySTW(HelixHeap *heap, HelixSpecialEntry *entry,
-                               uint32_t committed, bool pinRegions,
-                               bool isOldMarkMode, HelixRootFilter filter,
-                               int32_t filterGroupId, uint8_t pinnedTenureAge,
-                               HelixRootObjectCallback onObj, void *userCtx,
-                               HelixLocalStack *rawYoungStack,
-                               uint64_t *outYoungSkipped,
-                               uint64_t *outScannedBytes,
-                               uint64_t *outDynamicTracers) {
+void helix_scanSpecialEntrySTW(
+    HelixHeap *heap, HelixSpecialEntry *entry, bool inOldPrefix,
+    uint32_t committed, bool pinRegions, bool isOldMarkMode,
+    HelixRootFilter filter, int32_t filterGroupId, uint8_t pinnedTenureAge,
+    HelixRootObjectCallback onObj, void *userCtx,
+    HelixLocalStack *rawYoungStack, uint64_t *outYoungSkipped,
+    uint64_t *outScannedBytes, uint64_t *outDynamicTracers) {
     const bool isOldMarkSnapshot =
         (isOldMarkMode && onObj != NULL && !pinRegions);
     Object *obj = entry->obj;
@@ -518,6 +516,10 @@ void helix_scanSpecialEntrySTW(HelixHeap *heap, HelixSpecialEntry *entry,
             entry->oldMarkScannedHandle = NULL;
             atomic_fetch_add_explicit(&heap->stwResumedSpecials, 1U,
                                       memory_order_relaxed);
+            if (inOldPrefix) {
+                atomic_fetch_add_explicit(&heap->stwResumedOldPrefixSpecials,
+                                          1U, memory_order_relaxed);
+            }
             return;
         }
         // O(1) Young-clean skip for sleeping one-shot virtual threads: an
@@ -675,8 +677,12 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
     bool skipOldPrefix =
         (csetTag == HELIX_CSET_YOUNG && heap->specialOldPrefix > 0U &&
          heap->specialOldPrefix <= oldCount &&
-         atomic_load_explicit(&heap->stwResumedSpecials,
+         heap->specialOldPrefix == heap->stwInitYoungSpecialOldPrefix &&
+         atomic_load_explicit(&heap->stwResumedOldPrefixSpecials,
                               memory_order_relaxed) == 0U);
+    if (csetTag != HELIX_CSET_YOUNG) {
+        heap->stwInitYoungSpecialOldPrefix = SIZE_MAX;
+    }
     size_t startIdx = skipOldPrefix ? heap->specialOldPrefix : 0U;
     size_t writeIdx = startIdx;
     size_t newOldPrefix = startIdx;
@@ -1017,9 +1023,10 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
                     HelixSwar_PrefetchReadL1(specialEntries[i + 12U].obj);
                 }
                 helix_scanSpecialEntrySTW(
-                    heap, &specialEntries[i], st->committed, st->pinRegions,
-                    st->isOldMarkMode, st->filter, st->filterGroupId,
-                    st->pinnedTenureAge, st->isOldMarkMode ? onRoot : NULL,
+                    heap, &specialEntries[i], i < st->specialOldPrefix,
+                    st->committed, st->pinRegions, st->isOldMarkMode,
+                    st->filter, st->filterGroupId, st->pinnedTenureAge,
+                    st->isOldMarkMode ? onRoot : NULL,
                     st->isOldMarkMode ? userCtx : NULL,
                     st->isOldMarkMode ? rawYoungPtr : NULL, &localYoungSkipped,
                     &ctx.scannedBytes, &localDynamicTracers);
@@ -1131,16 +1138,23 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
 
     HelixSpecialEntry *specialEntries = NULL;
     size_t specialCount = 0U;
+    size_t specialOldPrefix = 0U;
     if (scanSpecials) {
         HelixHeap_FlushAllMutatorSpecialBufsSTW(heap);
         atomic_store_explicit(&heap->stwResumedSpecials, 0U,
                               memory_order_relaxed);
-        // Snapshot `(specialObjects, specialObjectCount)` and immediately
-        // release `specialObjectsLock` before waking parallel STW workers (all
-        // mutators & GC workers are parked at STW).
+        atomic_store_explicit(&heap->stwResumedOldPrefixSpecials, 0U,
+                              memory_order_relaxed);
+        // Snapshot `(specialObjects, specialObjectCount, specialOldPrefix)` and
+        // immediately release `specialObjectsLock` before waking parallel STW
+        // workers (all mutators & GC workers are parked at STW).
         helix_mutex_lock(&heap->specialObjectsLock);
         specialEntries = heap->specialObjects;
         specialCount = heap->specialObjectCount;
+        specialOldPrefix = heap->specialOldPrefix;
+        if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+            heap->stwInitYoungSpecialOldPrefix = specialOldPrefix;
+        }
         helix_mutex_unlock(&heap->specialObjectsLock);
     }
     mutex_lock(&heap->customRoots.lock);
@@ -1170,6 +1184,7 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
     atomic_init(&st.customRootCursor, (uintptr_t)heap->customRoots.head);
     atomic_init(&st.specialCursor, 0U);
     st.specialCount = specialCount;
+    st.specialOldPrefix = specialOldPrefix;
     atomic_init(&st.rangeChunkCursor, 0U);
     st.rangeChunkCount = 0U;
     atomic_init(&st.specialYoungSkipped, 0ULL);

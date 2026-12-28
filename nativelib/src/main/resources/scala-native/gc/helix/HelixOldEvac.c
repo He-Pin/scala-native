@@ -1354,28 +1354,26 @@ static void helix_servicePreemptedYoungInOldPhase4(HelixHeap *heap,
     uint32_t reserveR = HelixHeap_MinFreeReserveRegions(heap);
     uint32_t skipsNow = atomic_load_explicit(&heap->consecutiveYoungSkips,
                                              memory_order_acquire);
-    bool shouldRunYoung;
-    if (growableNow == 0U) {
-        // Fixed-cap ceiling: `oldGroupRes` already protects Group g's To-Space
-        // and leaves only a small mutator slice (`availFreeNow < reserveR`), so
-        // avoid machine-gunning 1-region preemptive Young GCs every ~20 us
-        // while mutators still have TLABs; batch >=2..4 Young regions unless a
-        // mutator is already stalled at `freeNow <= reserveR` with `evacY >=
-        // 1`.
-        bool mutatorStalledAtFloor =
-            (atomic_load_explicit(&heap->stalledMutators,
-                                  memory_order_relaxed) > 0 &&
-             freeNow <= reserveR);
-        shouldRunYoung =
-            (evacY >= HELIX_YOUNG_STORM_MIN_REGIONS) ||
-            (skipsNow == 0U && ((evacY >= 2U && availFreeNow <= 2U) ||
-                                (mutatorStalledAtFloor && evacY >= 1U)));
-    } else {
-        shouldRunYoung =
-            (evacY >= HELIX_YOUNG_STORM_MIN_REGIONS) ||
-            (skipsNow == 0U && evacY > 0U && availFreeNow <= reserveR);
-    }
-    if (!shouldRunYoung) {
+    uint32_t oldNowP4 =
+        atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
+        atomic_load_explicit(&heap->humongousRegionCount, memory_order_relaxed);
+    bool mutatorStalledAtFloor =
+        (atomic_load_explicit(&heap->stalledMutators, memory_order_relaxed) >
+             0 &&
+         freeNow <= reserveR);
+    HelixOldPhase4YoungInput p4In = {
+        .committed = commNow,
+        .oldR = oldNowP4,
+        .evacY = evacY,
+        .freeNow = freeNow,
+        .availFreeNow = availFreeNow,
+        .growableNow = growableNow,
+        .reserveR = reserveR,
+        .skipsNow = skipsNow,
+        .mutatorStalledAtFloor = mutatorStalledAtFloor ? 1U : 0U,
+        .pad = {0U, 0U, 0U},
+    };
+    if (!HelixPolicy_ShouldRunPreemptedYoungInOldPhase4(&p4In)) {
         return;
     }
 
