@@ -163,15 +163,7 @@ typedef uintptr_t HelixRef_t;
 typedef _Atomic(uintptr_t) HelixAtomicRef_t;
 #endif
 
-// Hardware coherence / spatial-prefetcher cache-line isolation size (PR #5792):
-// 128B on Apple Silicon arm64, 64B elsewhere.
-#ifndef HELIX_CACHE_LINE_SIZE
-#if defined(__APPLE__) && defined(__aarch64__)
-#define HELIX_CACHE_LINE_SIZE 128
-#else
-#define HELIX_CACHE_LINE_SIZE 64
-#endif
-#endif
+#include "HelixCacheLine.h"
 
 // Forwarding tag placed in the low 2 bits of the first word of an object
 // header. In Scala Native:

@@ -283,8 +283,8 @@ static void HelixMutatorThread_Dispose(MutatorThread *self) {
     }
 #endif
     HelixFootprint_SubThreadStackBytes(self->stackReservedBytes);
-    HelixFootprint_Free(HELIX_FOOTPRINT_MUTATOR_NODES, self,
-                        sizeof(MutatorThread));
+    HelixFootprint_AlignedFree(HELIX_FOOTPRINT_MUTATOR_NODES, self,
+                               sizeof(MutatorThread));
 }
 
 void HelixMutatorThread_FlushTlabMetrics(MutatorThread *thread) {
@@ -529,8 +529,9 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
     }
     if (currentMutatorThread != NULL)
         return false;
-    MutatorThread *self = (MutatorThread *)HelixFootprint_Calloc(
-        HELIX_FOOTPRINT_MUTATOR_NODES, 1U, sizeof(MutatorThread));
+    MutatorThread *self = (MutatorThread *)HelixFootprint_AlignedCalloc(
+        HELIX_FOOTPRINT_MUTATOR_NODES, HelixFootprint_RuntimeCacheLineSize(),
+        sizeof(MutatorThread));
     if (self == NULL)
         return false;
     self->stackReservedBytes = helixProbeCurrentThreadStackBytes();

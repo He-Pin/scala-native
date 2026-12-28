@@ -610,7 +610,8 @@ NOINLINE void test_v6_fast_alloc_layout_and_exact_metrics(void) {
     printf("[Test 20] V6 Fast-Alloc Cache-Line Layout & Byte-Exact TLAB-Span "
            "Metrics...\n");
 
-    // 1. Verify hot allocation state fits in the first 64-byte cache line.
+    // 1. Verify hot allocation state fits in the first 64-byte cache line and
+    //    is runtime-aligned + isolated from remotely-polled `state`/`stackTop`.
 #if UINTPTR_MAX == UINT64_MAX
     assert(sizeof(HelixAllocBuffer) == 32);
     assert(offsetof(HelixMutatorThread, tlab) == 0);
@@ -621,6 +622,16 @@ NOINLINE void test_v6_fast_alloc_layout_and_exact_metrics(void) {
 #endif
     assert(offsetof(HelixMutatorThread, allocatedBytes) + sizeof(uint64_t) <=
            64);
+    assert(offsetof(HelixMutatorThread, state) >= HELIX_CACHE_LINE_SIZE);
+    assert((offsetof(HelixMutatorThread, state) % HELIX_CACHE_LINE_SIZE) == 0U);
+    assert(offsetof(HelixMutatorThread, stackTop) >= HELIX_CACHE_LINE_SIZE);
+    assert(currentMutatorThread != NULL);
+    {
+        size_t rtCl = HelixFootprint_RuntimeCacheLineSize();
+        assert(rtCl >= (size_t)HELIX_CACHE_LINE_SIZE && rtCl <= 256U &&
+               (rtCl & (rtCl - 1U)) == 0U);
+        assert(((uintptr_t)currentMutatorThread & (rtCl - 1U)) == 0U);
+    }
 
 #if GC_METRICS_ENABLED
     void *handle = scalanative_GC_get_current_thread_handle();

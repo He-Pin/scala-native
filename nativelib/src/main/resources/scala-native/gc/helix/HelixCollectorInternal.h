@@ -742,28 +742,33 @@ typedef struct HelixStwRangeChunk {
 
 // Ephemeral stack-allocated work-stealing descriptor for STW parallel root
 // scanning (`HELIX_TASK_STW_SCAN_ROOTS`, zero malloc inside STW).
+// Read-only inputs, each contended work-stealing cursor, and end-of-phase
+// aggregation counters are isolated across hardware cache lines so STW workers
+// never invalidate sibling cursors or read-only scan parameters.
 typedef struct HelixStwRootScanState {
-    uint32_t committed;
+    _Alignas(HELIX_CACHE_LINE_SIZE) uint32_t committed;
     bool pinRegions;
     bool scanSpecials;
     bool isOldMarkMode;
+    bool diagBreakdown;
+    bool useYoungBits;
+    uint8_t pinnedTenureAge;
     HelixRootFilter filter;
     int32_t filterGroupId;
-    uint8_t pinnedTenureAge;
-    bool useYoungBits;
     const uint64_t *youngBits;
     HelixSpecialEntry *specialEntries;
-    atomic_uintptr_t mutatorCursor;
-    atomic_uintptr_t customRootCursor;
-    atomic_size_t specialCursor;
     size_t specialCount;
-    atomic_size_t rangeChunkCursor;
     size_t rangeChunkCount;
     HelixStwRangeChunk rangeChunks[HELIX_STW_MAX_RANGE_CHUNKS];
-    atomic_uint_fast64_t specialYoungSkipped;
+
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uintptr_t mutatorCursor;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uintptr_t customRootCursor;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t specialCursor;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t rangeChunkCursor;
+
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t specialYoungSkipped;
     atomic_uint_fast64_t totalScannedBytes;
     atomic_uint_fast64_t dynamicTracerCount;
-    bool diagBreakdown;
     atomic_uint_fast64_t stackScannedBytes;
     atomic_uint_fast64_t customScannedBytes;
     atomic_uint_fast64_t specialScannedBytes;
@@ -776,17 +781,17 @@ typedef struct HelixStwRootScanState {
 // (`HELIX_TASK_STW_SCRUB_PINNED`), and lock-free `specialObjects` pre-filter
 // (`HELIX_TASK_STW_PRUNE_SPECIALS`).
 typedef struct HelixStwRescueState {
-    uint8_t csetTag;
-    const uint32_t *regionIds;
+    _Alignas(HELIX_CACHE_LINE_SIZE) const uint32_t *regionIds;
     uint32_t regionCount;
-    atomic_size_t cursor;
-    atomic_bool pinnedNewRegion;
+    uint8_t csetTag;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t cursor;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_bool pinnedNewRegion;
 } HelixStwRescueState;
 
 typedef struct HelixStwScrubState {
-    const uint32_t *regionIds;
+    _Alignas(HELIX_CACHE_LINE_SIZE) const uint32_t *regionIds;
     uint32_t regionCount;
-    atomic_size_t cursor;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t cursor;
 } HelixStwScrubState;
 
 #define HELIX_SPECIAL_PRUNE_NON_YOUNG_TAG ((uintptr_t)1U)
@@ -794,24 +799,24 @@ typedef struct HelixStwScrubState {
 #define HELIX_STW_PRUNE_SPECIALS_BATCH 64U
 
 typedef struct HelixStwPruneSpecialsState {
-    HelixSpecialEntry *entries;
+    _Alignas(HELIX_CACHE_LINE_SIZE) HelixSpecialEntry *entries;
     size_t endIdx;
-    atomic_size_t cursor;
     uint8_t csetTag;
     uint8_t pinDomainMask;
     bool pruneUnforwarded;
     bool isOldMarkPrune;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t cursor;
 } HelixStwPruneSpecialsState;
 
 // Ephemeral stack-allocated work-stealing descriptor for Final-Mark STW
 // parallel suspended virtual-thread stack tracing
 // (`HELIX_TASK_STW_TRACE_VT_STACKS`).
 typedef struct HelixStwTraceVtState {
-    GC_ObjectTracerFn *trace;
+    _Alignas(HELIX_CACHE_LINE_SIZE) GC_ObjectTracerFn *trace;
     HelixSpecialEntry *specialEntries;
     size_t specialCount;
-    atomic_size_t specialCursor;
-    atomic_uint_fast64_t vtSkipped;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t specialCursor;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t vtSkipped;
 } HelixStwTraceVtState;
 
 // Ephemeral stack-allocated work-stealing descriptor for Final-Mark STW
@@ -821,9 +826,9 @@ typedef struct HelixStwTraceVtState {
 #define HELIX_STW_FINAL_MARK_REGIONS_BATCH 32U
 
 typedef struct HelixStwFinalMarkRegionsState {
-    uint32_t committed;
-    atomic_size_t cursor;
-    atomic_uint_fast32_t reclaimCount;
+    _Alignas(HELIX_CACHE_LINE_SIZE) uint32_t committed;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t cursor;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast32_t reclaimCount;
     atomic_uint_fast32_t emptyReclaimed;
     atomic_uint_fast32_t leafHitRegions;
     atomic_uint_fast32_t pinnedRegions;

@@ -5,6 +5,7 @@
 #if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixBackingStore.h"
+#include "HelixCacheLine.h"
 #include <assert.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -144,6 +145,53 @@ static inline void HelixFootprint_Free(HelixFootprintBucket bucket, void *ptr,
     (void)size;
     free(ptr);
 }
+
+static inline size_t HelixFootprint_RuntimeCacheLineSize(void) {
+    return (size_t)HELIX_CACHE_LINE_SIZE;
+}
+
+#if !defined(HELIX_FORMAL_TEST) && !defined(__GENMC__)
+static inline void *HelixFootprint_AlignedCalloc(HelixFootprintBucket bucket,
+                                                 size_t alignment,
+                                                 size_t size) {
+    (void)bucket;
+    if (size == 0U || alignment > 4096U) {
+        return NULL;
+    }
+    size_t align = sizeof(void *);
+    if (align < (size_t)HELIX_CACHE_LINE_SIZE) {
+        align = (size_t)HELIX_CACHE_LINE_SIZE;
+    }
+    while (align < alignment) {
+        align <<= 1;
+    }
+    if (align > 4096U) {
+        return NULL;
+    }
+    size_t extra = (align - 1U) + sizeof(void *);
+    if (size > (SIZE_MAX - extra)) {
+        return NULL;
+    }
+    void *raw = calloc(1U, size + extra);
+    if (raw == NULL) {
+        return NULL;
+    }
+    uintptr_t base = (uintptr_t)raw + sizeof(void *);
+    uintptr_t aligned =
+        (base + (uintptr_t)(align - 1U)) & ~((uintptr_t)(align - 1U));
+    ((void **)aligned)[-1] = raw;
+    return (void *)aligned;
+}
+
+static inline void HelixFootprint_AlignedFree(HelixFootprintBucket bucket,
+                                              void *ptr, size_t size) {
+    (void)bucket;
+    (void)size;
+    if (ptr != NULL) {
+        free(((void **)ptr)[-1]);
+    }
+}
+#endif
 
 static inline uint64_t
 HelixFootprint_BucketCurrentBytes(HelixFootprintBucket bucket) {
@@ -307,6 +355,25 @@ static inline void HelixFootprint_Free(HelixFootprintBucket bucket, void *ptr,
         HelixFootprint_Sub(bucket, size);
     }
 }
+
+// Runtime host hardware cache-line probe (lazy, cached once, strictly
+// >= HELIX_CACHE_LINE_SIZE and power-of-two in [HELIX_CACHE_LINE_SIZE, 256]).
+// Keeps dynamic allocations (HelixMutatorThread, Chase-Lev deque pools, span
+// rings) aligned to the real host CPU line even when a generic 64B binary runs
+// on a 128B/256B CPU.
+HELIX_INTERNAL size_t HelixFootprint_RuntimeCacheLineSize(void);
+
+// Cross-platform cache-line-aligned zeroed allocation & free (POSIX
+// `posix_memalign`, Windows `_aligned_malloc`, and zero-OS-symbol over-aligned
+// `calloc` under `SCALANATIVE_GC_HELIX_NO_MMU`), accounted identically in
+// `HelixFootprint`. Rounds `alignment` up to a power of two in
+// `[HELIX_CACHE_LINE_SIZE, 4096]` and fails closed (`NULL`) if `alignment`
+// exceeds 4096.
+HELIX_INTERNAL void *HelixFootprint_AlignedCalloc(HelixFootprintBucket bucket,
+                                                  size_t alignment,
+                                                  size_t size);
+HELIX_INTERNAL void HelixFootprint_AlignedFree(HelixFootprintBucket bucket,
+                                               void *ptr, size_t size);
 
 static inline uint64_t
 HelixFootprint_BucketCurrentBytes(HelixFootprintBucket bucket) {

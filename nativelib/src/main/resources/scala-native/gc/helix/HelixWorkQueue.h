@@ -13,9 +13,7 @@
 #error "HELIX_WORK_QUEUE_TEST_OVERRIDES is restricted to formal test kernels"
 #endif
 #include <pthread.h>
-#ifndef HELIX_CACHE_LINE_SIZE
-#define HELIX_CACHE_LINE_SIZE 64
-#endif
+#include "HelixCacheLine.h"
 #ifndef HELIX_REQUIRES
 #define HELIX_REQUIRES(...)
 #endif
@@ -135,9 +133,9 @@ typedef struct HelixWorkStripe {
 } HelixWorkStripe;
 
 #ifndef HELIX_WORK_QUEUE_TEST_OVERRIDES
-_Static_assert(
-    offsetof(HelixWorkStripe, lock) == HELIX_CACHE_LINE_SIZE,
-    "HelixWorkStripe producer-hot fields must fit in a single 64B cache line");
+_Static_assert(offsetof(HelixWorkStripe, lock) == HELIX_CACHE_LINE_SIZE,
+               "HelixWorkStripe producer-hot fields must fit in a single "
+               "hardware cache line");
 #endif
 
 typedef struct HelixWorkQueue {

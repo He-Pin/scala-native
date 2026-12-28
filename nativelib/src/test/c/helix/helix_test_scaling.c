@@ -1568,6 +1568,59 @@ NOINLINE void test_worker_slot_skew_oracle_and_cache_line_audit(void) {
                offsetof(HelixHeap, youngAllocatedRegions) >=
            HELIX_CACHE_LINE_SIZE);
 
+    // Multi-CPU cache-line isolation for mutator TLAB vs safepoint state,
+    // ActiveRegionPool read-mostly slots/count vs write-hot refill/contention
+    // line, and workerSignalEpoch vs runningWorkersHint.
+    assert((offsetof(HelixHeap, workerSignalEpoch) % HELIX_CACHE_LINE_SIZE) ==
+           0U);
+    assert((offsetof(HelixHeap, runningWorkersHint) % HELIX_CACHE_LINE_SIZE) ==
+           0U);
+    assert(offsetof(HelixHeap, runningWorkersHint) -
+               offsetof(HelixHeap, workerSignalEpoch) >=
+           HELIX_CACHE_LINE_SIZE);
+    assert((offsetof(HelixHeap, workerSlots) % HELIX_CACHE_LINE_SIZE) == 0U);
+    assert(offsetof(HelixHeap, workerSlots) -
+               offsetof(HelixHeap, runningWorkersHint) >=
+           HELIX_CACHE_LINE_SIZE);
+    assert((offsetof(HelixActiveRegionPool, stripeRefillMask) %
+            HELIX_CACHE_LINE_SIZE) == 0U);
+    assert(
+        (offsetof(HelixActiveRegionPool, stripeRefillMask) /
+         HELIX_CACHE_LINE_SIZE) >
+        (offsetof(HelixActiveRegionPool, stripeCount) / HELIX_CACHE_LINE_SIZE));
+    assert((offsetof(HelixMutatorThread, state) % HELIX_CACHE_LINE_SIZE) == 0U);
+    assert((offsetof(HelixMutatorThread, satbAckEpoch) %
+            HELIX_CACHE_LINE_SIZE) == 0U);
+    {
+        size_t rtCl = HelixFootprint_RuntimeCacheLineSize();
+        assert(rtCl >= (size_t)HELIX_CACHE_LINE_SIZE && rtCl <= 256U &&
+               (rtCl & (rtCl - 1U)) == 0U);
+        assert(((uintptr_t)currentMutatorThread & (rtCl - 1U)) == 0U);
+        assert(HelixFootprint_AlignedCalloc(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS,
+                                            8192U, 512U) == NULL);
+        uint64_t curBefore = HelixFootprint_BucketCurrentBytes(
+            HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS);
+        const size_t probeAligns[4] = {32U, 64U, 128U, 256U};
+        for (size_t ai = 0U; ai < 4U; ai++) {
+            size_t reqAlign = probeAligns[ai];
+            size_t effAlign = reqAlign < (size_t)HELIX_CACHE_LINE_SIZE
+                                  ? (size_t)HELIX_CACHE_LINE_SIZE
+                                  : reqAlign;
+            void *p = HelixFootprint_AlignedCalloc(
+                HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, reqAlign, 512U);
+            assert(p != NULL);
+            assert(((uintptr_t)p & (effAlign - 1U)) == 0U);
+            assert(((const uint8_t *)p)[0] == 0U &&
+                   ((const uint8_t *)p)[511] == 0U);
+            assert(HelixFootprint_BucketCurrentBytes(
+                       HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS) == curBefore + 512U);
+            HelixFootprint_AlignedFree(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, p,
+                                       512U);
+            assert(HelixFootprint_BucketCurrentBytes(
+                       HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS) == curBefore);
+        }
+    }
+
     // 2. Verify HELIX_WORKER_ID_FALLBACK (-1) is a strict no-op on BOTH
     // workerMetrics[0] and workerMetrics[HELIX_WORKER_ID_COORDINATOR] across
     // all 3 counters AND when running real `helix_workerYoungEvac(heap, -1)`.

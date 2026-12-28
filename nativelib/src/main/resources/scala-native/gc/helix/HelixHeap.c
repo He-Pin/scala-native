@@ -649,18 +649,10 @@ uint8_t HelixNuma_CurrentDomain(int slotIdx) {
 }
 
 HelixChunkDequePool *HelixChunkDequePool_Create(void) {
-    HelixChunkDequePool *pool = NULL;
-#if defined(SCALANATIVE_GC_HELIX_NO_MMU)
-    pool = (HelixChunkDequePool *)calloc(1U, sizeof(HelixChunkDequePool));
-#elif defined(_WIN32)
-    pool = (HelixChunkDequePool *)_aligned_malloc(sizeof(HelixChunkDequePool),
-                                                  HELIX_CACHE_LINE_SIZE);
-#else
-    if (posix_memalign((void **)&pool, HELIX_CACHE_LINE_SIZE,
-                       sizeof(HelixChunkDequePool)) != 0) {
-        pool = NULL;
-    }
-#endif
+    HelixChunkDequePool *pool =
+        (HelixChunkDequePool *)HelixFootprint_AlignedCalloc(
+            HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+            HelixFootprint_RuntimeCacheLineSize(), sizeof(HelixChunkDequePool));
     if (pool == NULL) {
         fprintf(stderr,
                 "Helix GC: failed to allocate Chase-Lev deque pool "
@@ -668,8 +660,6 @@ HelixChunkDequePool *HelixChunkDequePool_Create(void) {
                 sizeof(HelixChunkDequePool));
         _Exit(1);
     }
-    HelixFootprint_Add(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
-                       sizeof(HelixChunkDequePool));
     atomic_init(&pool->activeMask, 0ULL);
     for (uint32_t d = 0U; d < HELIX_NUMA_MAX_DOMAINS; d++) {
         atomic_init(&pool->domainMasks[d], 0ULL);
@@ -689,13 +679,8 @@ void HelixChunkDequePool_Destroy(HelixChunkDequePool *pool) {
     if (pool == NULL) {
         return;
     }
-#if defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
-    _aligned_free(pool);
-#else
-    free(pool);
-#endif
-    HelixFootprint_Sub(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
-                       sizeof(HelixChunkDequePool));
+    HelixFootprint_AlignedFree(HELIX_FOOTPRINT_RUNTIME_BUFFERS, pool,
+                               sizeof(HelixChunkDequePool));
 }
 
 static void helixSpanRingPoolInit(HelixSpanRingPool *pool) {
@@ -745,18 +730,9 @@ static void helixSpanRingPoolReleaseOverflowChunks(HelixSpanRingPool *pool) {
 }
 
 HelixSpanRingPool *HelixSpanRingPool_Create(void) {
-    HelixSpanRingPool *pool = NULL;
-#if defined(SCALANATIVE_GC_HELIX_NO_MMU)
-    pool = (HelixSpanRingPool *)calloc(1U, sizeof(HelixSpanRingPool));
-#elif defined(_WIN32)
-    pool = (HelixSpanRingPool *)_aligned_malloc(sizeof(HelixSpanRingPool),
-                                                HELIX_CACHE_LINE_SIZE);
-#else
-    if (posix_memalign((void **)&pool, HELIX_CACHE_LINE_SIZE,
-                       sizeof(HelixSpanRingPool)) != 0) {
-        pool = NULL;
-    }
-#endif
+    HelixSpanRingPool *pool = (HelixSpanRingPool *)HelixFootprint_AlignedCalloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, HelixFootprint_RuntimeCacheLineSize(),
+        sizeof(HelixSpanRingPool));
     if (pool == NULL) {
         fprintf(stderr,
                 "Helix GC: failed to allocate Green Tea span ring pool "
@@ -764,8 +740,6 @@ HelixSpanRingPool *HelixSpanRingPool_Create(void) {
                 sizeof(HelixSpanRingPool));
         _Exit(1);
     }
-    HelixFootprint_Add(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
-                       sizeof(HelixSpanRingPool));
     helixSpanRingPoolInit(pool);
     return pool;
 }
@@ -775,13 +749,8 @@ void HelixSpanRingPool_Destroy(HelixSpanRingPool *pool) {
         return;
     }
     helixSpanRingPoolReleaseOverflowChunks(pool);
-#if defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
-    _aligned_free(pool);
-#else
-    free(pool);
-#endif
-    HelixFootprint_Sub(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
-                       sizeof(HelixSpanRingPool));
+    HelixFootprint_AlignedFree(HELIX_FOOTPRINT_RUNTIME_BUFFERS, pool,
+                               sizeof(HelixSpanRingPool));
 }
 
 // Caller must hold `heap->metadataLock` (or be inside single-threaded
@@ -840,7 +809,7 @@ static void *reserveMetadataOrExit(HelixHeap *heap, size_t size,
                                    HelixBackingKind kind,
                                    HelixBackingCategory category) {
     const HelixBackingStore *store = heap->backingStore;
-    size_t align = HELIX_CACHE_LINE_SIZE;
+    size_t align = HelixFootprint_RuntimeCacheLineSize();
     bool useThp = false;
     if (store != NULL && store->supportsVirtualOvercommit) {
 #if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
