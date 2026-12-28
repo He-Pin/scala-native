@@ -393,6 +393,7 @@ class LLVMOptionsTest {
         foldHeader,
         freshHeader,
         nullHeader,
+        slotsHeader,
         sharedHeader,
         pinsHeader,
         checkHeader,
