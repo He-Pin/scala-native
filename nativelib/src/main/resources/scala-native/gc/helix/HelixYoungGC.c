@@ -2470,8 +2470,10 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                     uint8_t rAge =
                         atomic_load_explicit(&r->age, memory_order_relaxed);
                     uint32_t survWPm =
-                        (rAge >= 2U) ? weightedBudget.survivorAgedWeightPm
-                                     : weightedBudget.survivorAge1WeightPm;
+                        HelixPolicy_IsAgedOrPromotingSurvivor(
+                            rAge, curTenuring, weightedBudget.edenWeightPm)
+                            ? weightedBudget.survivorAgedWeightPm
+                            : weightedBudget.survivorAge1WeightPm;
                     totalSurvDemandMilliR +=
                         (uint64_t)HelixPolicy_RegionWeightedMilliR(
                             usedBytes, heap->regionSize, survWPm);
@@ -2531,8 +2533,10 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 uint32_t wPm =
                     (st == HELIX_REGION_YOUNG)
                         ? weightedBudget.edenWeightPm
-                        : ((rAge >= 2U) ? weightedBudget.survivorAgedWeightPm
-                                        : weightedBudget.survivorAge1WeightPm);
+                        : (HelixPolicy_IsAgedOrPromotingSurvivor(
+                               rAge, curTenuring, weightedBudget.edenWeightPm)
+                               ? weightedBudget.survivorAgedWeightPm
+                               : weightedBudget.survivorAge1WeightPm);
                 costMilliR = HelixPolicy_RegionWeightedMilliR(
                     usedBytes, heap->regionSize, wPm);
                 if (needPartialWeighted) {
@@ -2668,9 +2672,11 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                         weightedBudget.resEdenWeightPm);
             } else {
                 survAdmittedMilliR += (uint64_t)costMilliR;
-                uint32_t resSurvWPm = (rAge >= 2U)
-                                          ? weightedBudget.resSurvAgedWeightPm
-                                          : weightedBudget.resSurvAge1WeightPm;
+                uint32_t resSurvWPm =
+                    HelixPolicy_IsAgedOrPromotingSurvivor(
+                        rAge, curTenuring, weightedBudget.edenWeightPm)
+                        ? weightedBudget.resSurvAgedWeightPm
+                        : weightedBudget.resSurvAge1WeightPm;
                 csetResWeightedMilliR +=
                     (uint64_t)HelixPolicy_RegionWeightedMilliR(
                         usedBytes, heap->regionSize, resSurvWPm);
@@ -3437,6 +3443,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     HelixSynchronizer_Release(callerIsMutator);
 
     bool switchedPostYoung = helix_enterUnmanagedForGcWork(callerIsMutator);
+    HelixHeap_RebuildSpecialHashIfNeeded(heap);
     if (UNLIKELY(dbgTiming && !concurrentYoungWeak &&
                  (fyT5 - fyT0) >=
                      (diagThreshY > 0ULL ? diagThreshY : 500000ULL))) {

@@ -12114,3 +12114,216 @@ void test_stw_lpt_special_batch_and_proactive_tiny_young_guard(void) {
            "prefix/suffix specialObjects batching & Old-dominated proactive "
            "tiny-Young guard OK)\n");
 }
+
+// =============================================================================
+// Test 123: Persistent Unmanaged Stall Wait / Core-Aware Copy-Assist Cap &
+//           STW Incremental/Deferred `specialObjectHash` Rebuild
+// =============================================================================
+static _Atomic(uintptr_t) test123Roots[640];
+static MockCapturedStack test123Stacks[600];
+
+NOINLINE void
+test_stall_unmanaged_assist_cap_and_deferred_special_hash_rebuild(void) {
+    printf("[Test 123] Core-aware copy-assist cap, incremental "
+           "specialObjectHash pre-check & post-STW deferred rebuild...\n");
+
+    // 1. Pure `HelixPolicy_MaxConcurrentCopyAssist` contracts across 0-worker,
+    //    1..2-core normal/chasing, and >2-core hosts.
+    {
+        assert(HelixPolicy_MaxConcurrentCopyAssist(0, 0U, false) == 1U);
+        assert(HelixPolicy_MaxConcurrentCopyAssist(1, 0U, true) == 1U);
+        assert(HelixPolicy_MaxConcurrentCopyAssist(2, 0U, true) == 1U);
+        assert(HelixPolicy_MaxConcurrentCopyAssist(8, 0U, false) == 1U);
+
+        // <=2-core hosts throttle copy-assist only during chasing mode (0 when
+        // chasing workers saturate all effective cores, 1 if spare core), while
+        // non-chasing steady state keeps full 2-slot assist.
+        assert(HelixPolicy_MaxConcurrentCopyAssist(0, 1U, true) == 0U);
+        assert(HelixPolicy_MaxConcurrentCopyAssist(1, 1U, true) == 0U);
+        assert(HelixPolicy_MaxConcurrentCopyAssist(1, 1U, false) ==
+               HELIX_ASSIST_MAX_CONCURRENT_COPY_MUTATORS);
+        assert(HelixPolicy_MaxConcurrentCopyAssist(2, 2U, true) == 0U);
+        assert(HelixPolicy_MaxConcurrentCopyAssist(2, 1U, true) == 1U);
+        assert(HelixPolicy_MaxConcurrentCopyAssist(2, 2U, false) ==
+               HELIX_ASSIST_MAX_CONCURRENT_COPY_MUTATORS);
+
+        // >2-core hosts preserve full 2-slot copy assist.
+        assert(HelixPolicy_MaxConcurrentCopyAssist(3, 3U, true) ==
+               HELIX_ASSIST_MAX_CONCURRENT_COPY_MUTATORS);
+        assert(HelixPolicy_MaxConcurrentCopyAssist(4, 4U, true) ==
+               HELIX_ASSIST_MAX_CONCURRENT_COPY_MUTATORS);
+        assert(HelixPolicy_MaxConcurrentCopyAssist(64, 16U, false) ==
+               HELIX_ASSIST_MAX_CONCURRENT_COPY_MUTATORS);
+
+        // Promoting age-1 survivor tier under high survival (edenW >= 450).
+        assert(!HelixPolicy_IsAgedOrPromotingSurvivor(0U, 2U, 700U));
+        assert(!HelixPolicy_IsAgedOrPromotingSurvivor(1U, 2U, 350U));
+        assert(!HelixPolicy_IsAgedOrPromotingSurvivor(1U, 2U, 449U));
+        assert(HelixPolicy_IsAgedOrPromotingSurvivor(1U, 2U, 450U));
+        assert(HelixPolicy_IsAgedOrPromotingSurvivor(1U, 2U, 588U));
+        assert(!HelixPolicy_IsAgedOrPromotingSurvivor(1U, 3U, 700U));
+        assert(HelixPolicy_IsAgedOrPromotingSurvivor(2U, 5U, 150U));
+    }
+
+    // 2. Pure `HelixPolicy_CanUseIncrementalSpecialHash` contracts (bounds,
+    //    power-of-2 guard, 512-entry suffix cap, exact halfCap - 1 boundary,
+    //    and SIZE_MAX overflow rejection).
+    {
+        assert(!HelixPolicy_CanUseIncrementalSpecialHash(10U, 20U, 0U, 0U));
+        assert(!HelixPolicy_CanUseIncrementalSpecialHash(10U, 20U, 0U, 2U));
+        assert(!HelixPolicy_CanUseIncrementalSpecialHash(10U, 20U, 0U, 6U));
+        assert(!HelixPolicy_CanUseIncrementalSpecialHash(0U, 20U, 0U, 1024U));
+        assert(!HelixPolicy_CanUseIncrementalSpecialHash(20U, 20U, 0U, 1024U));
+        assert(!HelixPolicy_CanUseIncrementalSpecialHash(25U, 20U, 0U, 1024U));
+
+        // Suffix cap boundary: 512 allowed, 513 rejected.
+        assert(
+            HelixPolicy_CanUseIncrementalSpecialHash(1000U, 1512U, 0U, 8192U));
+        assert(
+            !HelixPolicy_CanUseIncrementalSpecialHash(1000U, 1513U, 0U, 8192U));
+
+        // Exact load-factor boundary: hashCap=2048 -> halfCap=1024 ->
+        // limit=1023; startIdx=500, oldCount=700 (oldSuffix=200) ->
+        // 700 + 123 + 200 = 1023 (pass), +1 tombstone -> 1024 (reject).
+        assert(
+            HelixPolicy_CanUseIncrementalSpecialHash(500U, 700U, 123U, 2048U));
+        assert(
+            !HelixPolicy_CanUseIncrementalSpecialHash(500U, 700U, 124U, 2048U));
+
+        // Overflow safety near SIZE_MAX.
+        assert(!HelixPolicy_CanUseIncrementalSpecialHash(
+            SIZE_MAX - 10U, SIZE_MAX, 0U, ((size_t)1U << 16)));
+        assert(!HelixPolicy_CanUseIncrementalSpecialHash(
+            100U, 110U, SIZE_MAX - 5U, ((size_t)1U << 16)));
+    }
+
+    // 3. Read-only `HelixAssist_CanAcceptMutatorAssist` gate checks.
+    {
+        assert(!HelixAssist_CanAcceptMutatorAssist(NULL));
+        quiesceBgGcBegin();
+        assert(!HelixAssist_CanAcceptMutatorAssist(&helixHeap));
+        quiesceBgGcEnd();
+    }
+
+    // 4. Live STW deferred `specialObjectHash` rebuild (>512 suffix) and
+    //    incremental suffix path (<=512 suffix) under online `HelixVerify`.
+    {
+        for (int i = 0; i < 640; i++) {
+            atomic_store_explicit(&test123Roots[i], 0U, memory_order_release);
+        }
+        scalanative_GC_add_roots(&test123Roots[0], &test123Roots[640]);
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        bool prevVerify = atomic_load_explicit(&helixHeap.verifyEnabled,
+                                               memory_order_acquire);
+        HelixVerify_SetEnabled(&helixHeap, true);
+
+        // 4a. Allocate 560 VT tracer-owner special objects (> 512 incremental
+        //     cap) and promote them to Old prefix so STW defers full hash
+        //     rebuild to post-STW `HelixHeap_RebuildSpecialHashIfNeeded`.
+        for (int i = 0; i < 560; i++) {
+            memset(&test123Stacks[i], 0, sizeof(test123Stacks[i]));
+            TestNode *payload = allocNode(123000ULL + (uint64_t)i);
+            assert(payload != NULL);
+            test123Stacks[i].words[0] = (uintptr_t)payload;
+        }
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        for (int i = 0; i < 560; i++) {
+            MockSuspendedStacks *owner =
+                (MockSuspendedStacks *)scalanative_GC_alloc_small(
+                    suspendedStacksRtti, sizeof(MockSuspendedStacks));
+            assert(owner != NULL);
+            owner->capturedStackBuf = (void *)&test123Stacks[i];
+            scalanative_GC_trace_owned(owner, mockVThreadStackTracer,
+                                       mockVThreadStackTracer);
+            helixStoreRef(&test123Roots[i], owner);
+        }
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        scrubStackFrame();
+
+        for (int c = 0; c < 4; c++) {
+            (void)allocNode(123900ULL + (uint64_t)c);
+            HelixMutatorThread_RetireBuffers(currentMutatorThread);
+            HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+            scrubStackFrame();
+            HelixCollector_CollectYoung(&helixHeap, true);
+            assert(
+                !atomic_load_explicit(&helixHeap.specialObjectHashNeedsRebuild,
+                                      memory_order_acquire));
+            helix_mutex_lock(&helixHeap.specialObjectsLock);
+            assert(helixHeap.specialObjectCount >= 560U);
+            assert(helixHeap.specialObjectHash != NULL);
+            assert(helixHeap.specialObjectHashSynced ==
+                   helixHeap.specialObjectCount);
+            helix_mutex_unlock(&helixHeap.specialObjectsLock);
+        }
+        helix_mutex_lock(&helixHeap.specialObjectsLock);
+        assert(helixHeap.specialOldPrefix >= 560U);
+        helix_mutex_unlock(&helixHeap.specialObjectsLock);
+
+        // 4b. Add 40 Young-suffix VT tracer owners (<= 512) on top of the
+        //     >= 560 Old prefix -> exercises the incremental STW suffix hash
+        //     update path with the fixed non-double-counting capacity check.
+        for (int i = 560; i < 600; i++) {
+            memset(&test123Stacks[i], 0, sizeof(test123Stacks[i]));
+            TestNode *p = allocNode(123000ULL + (uint64_t)i);
+            assert(p != NULL);
+            test123Stacks[i].words[0] = (uintptr_t)p;
+            MockSuspendedStacks *owner =
+                (MockSuspendedStacks *)scalanative_GC_alloc_small(
+                    suspendedStacksRtti, sizeof(MockSuspendedStacks));
+            assert(owner != NULL);
+            owner->capturedStackBuf = (void *)&test123Stacks[i];
+            scalanative_GC_trace_owned(owner, mockVThreadStackTracer,
+                                       mockVThreadStackTracer);
+            helixStoreRef(&test123Roots[i], owner);
+        }
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        scrubStackFrame();
+
+        HelixCollector_CollectYoung(&helixHeap, true);
+        assert(!atomic_load_explicit(&helixHeap.specialObjectHashNeedsRebuild,
+                                     memory_order_acquire));
+        helix_mutex_lock(&helixHeap.specialObjectsLock);
+        assert(helixHeap.specialObjectCount >= 600U);
+        assert(helixHeap.specialObjectHashSynced ==
+               helixHeap.specialObjectCount);
+        helix_mutex_unlock(&helixHeap.specialObjectsLock);
+
+        // 4c. Run Old GC (Final-Mark + Finish-Group deferred rebuild) and
+        //     verify every live VT owner + payload survived intact.
+        HelixCollector_CollectOld(&helixHeap, true);
+        assert(!atomic_load_explicit(&helixHeap.specialObjectHashNeedsRebuild,
+                                     memory_order_acquire));
+        helix_mutex_lock(&helixHeap.specialObjectsLock);
+        assert(helixHeap.specialObjectHashSynced ==
+               helixHeap.specialObjectCount);
+        helix_mutex_unlock(&helixHeap.specialObjectsLock);
+
+        for (int i = 0; i < 600; i++) {
+            MockSuspendedStacks *owner =
+                (MockSuspendedStacks *)helixLoadRef(&test123Roots[i]);
+            assert(owner != NULL);
+            assert(owner->capturedStackBuf == (void *)&test123Stacks[i]);
+            verifyNode((TestNode *)test123Stacks[i].words[0],
+                       123000ULL + (uint64_t)i);
+        }
+
+        HelixVerify_SetEnabled(&helixHeap, prevVerify);
+        for (int i = 0; i < 640; i++) {
+            atomic_store_explicit(&test123Roots[i], 0U, memory_order_release);
+        }
+        memset(test123Stacks, 0, sizeof(test123Stacks));
+        scalanative_GC_remove_roots(&test123Roots[0], &test123Roots[640]);
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        assert(!atomic_load_explicit(&helixHeap.specialObjectHashNeedsRebuild,
+                                     memory_order_acquire));
+    }
+
+    printf("  [Test 123] PASS (core-aware copy-assist cap, incremental "
+           "specialObjectHash pre-check & post-STW deferred rebuild OK)\n");
+}

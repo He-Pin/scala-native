@@ -51,6 +51,13 @@ void HelixAssist_CloseOldMark(HelixHeap *heap);
 void HelixAssist_OpenOldEvac(HelixHeap *heap);
 void HelixAssist_CloseOldEvac(HelixHeap *heap);
 
+// Lock-free read-only probe callable from Unmanaged or Managed state to check
+// whether an active GC assist phase is open, has concurrency headroom under
+// `HelixPolicy_MaxConcurrentCopyAssist`, has remaining CPU leaky-bucket budget,
+// and no STW/TTSP handshake is active. Allows stalled mutators to stay
+// Unmanaged across wait slices without bouncing back into Managed state.
+bool HelixAssist_CanAcceptMutatorAssist(const HelixHeap *heap);
+
 // Bounded microsecond proportional mutator assist invoked from TLAB slow-path
 // allocation stalls (`handleAllocationStall`) before sleeping on `bgDoneCond`.
 // Strictly honors STW `stopThreads` (zero TTSP inflation) and a 50% sliding-

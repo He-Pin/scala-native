@@ -270,11 +270,32 @@ void HelixAssist_CloseOldEvac(HelixHeap *heap) {
     closeAssistGate(&heap->oldEvacAssistOpen, &heap->oldEvacAssistInFlight);
 }
 
+static inline uint32_t assistMaxCopyMutators(const HelixHeap *heap) {
+    if (heap == NULL || !atomic_load_explicit(&heap->threadCountsResolved,
+                                              memory_order_acquire)) {
+        return 1U;
+    }
+    bool chasing =
+        atomic_load_explicit(&heap->chasingMode, memory_order_acquire);
+    int totalW =
+        atomic_load_explicit(&heap->totalWorkerCount, memory_order_acquire);
+    uint32_t activeGcThreads = (totalW > 0) ? (uint32_t)totalW : 0U;
+    if (atomic_load_explicit(&heap->bgInitState, memory_order_acquire) ==
+        HELIX_BG_RUNNING) {
+        // Coordinator participates alongside helper workers (`totalWorkerCount`
+        // counts helpers only: `chasingGcThreads - 1`).
+        activeGcThreads += 1U;
+    }
+    return HelixPolicy_MaxConcurrentCopyAssist(heap->resolvedNprocs,
+                                               activeGcThreads, chasing);
+}
+
 // =============================================================================
 // Bounded Microsecond Proportional Mutator Assist
 // =============================================================================
 static bool assistOldMarkSlice(HelixHeap *heap) {
-    if (!atomic_load_explicit(&heap->oldMarkAssistOpen, memory_order_acquire)) {
+    if (!atomic_load_explicit(&heap->oldMarkAssistOpen, memory_order_acquire) ||
+        assistMaxCopyMutators(heap) == 0U) {
         return false;
     }
     atomic_fetch_add_explicit(&heap->oldMarkAssistInFlight, 1,
@@ -342,11 +363,14 @@ static bool assistOldMarkSlice(HelixHeap *heap) {
     return didWork;
 }
 
-#define HELIX_ASSIST_MAX_CONCURRENT_COPY_MUTATORS 2
-
-static bool tryEnterCopyAssistSlot(atomic_int *inFlight) {
+static bool tryEnterCopyAssistSlot(const HelixHeap *heap,
+                                   atomic_int *inFlight) {
+    int maxSlots = (int)assistMaxCopyMutators(heap);
+    if (maxSlots <= 0) {
+        return false;
+    }
     int cur = atomic_load_explicit(inFlight, memory_order_relaxed);
-    while (cur < HELIX_ASSIST_MAX_CONCURRENT_COPY_MUTATORS) {
+    while (cur < maxSlots) {
         if (atomic_compare_exchange_weak_explicit(inFlight, &cur, cur + 1,
                                                   memory_order_seq_cst,
                                                   memory_order_relaxed)) {
@@ -360,7 +384,7 @@ static bool assistOldEvacSlice(HelixHeap *heap) {
     if (!atomic_load_explicit(&heap->oldEvacAssistOpen, memory_order_acquire)) {
         return false;
     }
-    if (!tryEnterCopyAssistSlot(&heap->oldEvacAssistInFlight)) {
+    if (!tryEnterCopyAssistSlot(heap, &heap->oldEvacAssistInFlight)) {
         return false;
     }
     if (!atomic_load_explicit(&heap->oldEvacAssistOpen, memory_order_seq_cst) ||
@@ -500,7 +524,7 @@ static bool assistYoungSlice(HelixHeap *heap) {
     if (!atomic_load_explicit(&heap->youngAssistOpen, memory_order_acquire)) {
         return false;
     }
-    if (!tryEnterCopyAssistSlot(&heap->youngAssistInFlight)) {
+    if (!tryEnterCopyAssistSlot(heap, &heap->youngAssistInFlight)) {
         return false;
     }
     if (!atomic_load_explicit(&heap->youngAssistOpen, memory_order_seq_cst) ||
@@ -516,6 +540,53 @@ static bool assistYoungSlice(HelixHeap *heap) {
     atomic_fetch_sub_explicit(&heap->youngAssistInFlight, 1,
                               memory_order_release);
     return didWork;
+}
+
+bool HelixAssist_CanAcceptMutatorAssist(const HelixHeap *heap) {
+    if (heap == NULL) {
+        return false;
+    }
+    if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                      memory_order_acquire) ||
+                 atomic_load_explicit(&HelixSynchronizer_ttspActive,
+                                      memory_order_acquire))) {
+        return false;
+    }
+    uint32_t maxSlots = assistMaxCopyMutators(heap);
+    if (maxSlots == 0U) {
+        return false;
+    }
+    bool canY =
+        atomic_load_explicit(&heap->youngAssistOpen, memory_order_acquire) &&
+        atomic_load_explicit(&heap->youngAssistInFlight, memory_order_relaxed) <
+            (int)maxSlots;
+    bool canE =
+        atomic_load_explicit(&heap->oldEvacAssistOpen, memory_order_acquire) &&
+        !atomic_load_explicit(&heap->oldPhase4PreemptRequested,
+                              memory_order_relaxed) &&
+        atomic_load_explicit(&heap->oldEvacAssistInFlight,
+                             memory_order_relaxed) < (int)maxSlots;
+    bool canM =
+        atomic_load_explicit(&heap->oldMarkAssistOpen, memory_order_acquire) &&
+        !atomic_load_explicit(&heap->oldMarkPauseRequested,
+                              memory_order_relaxed) &&
+        !atomic_load_explicit(&heap->oldMarkPreemptRequested,
+                              memory_order_relaxed);
+    if (!canY && !canE && !canM) {
+        return false;
+    }
+    uint64_t nowNs = Time_current_nanos();
+    uint32_t curEp = assistWindowEpoch(nowNs);
+    uint64_t state =
+        atomic_load_explicit(&heap->assistWindowState, memory_order_acquire);
+    if ((uint32_t)(state >> 32) == curEp) {
+        uint64_t budgetTicks = HELIX_ASSIST_BUDGET_TICKS_PER_CORE *
+                               (uint64_t)assistEffectiveCores(heap);
+        if ((state & 0xFFFFFFFFULL) >= budgetTicks) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool HelixAssist_TryHelpActiveGC(HelixHeap *heap) {

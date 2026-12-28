@@ -489,6 +489,7 @@ void test_old_region_bitmap_fastpath_sparse_lookahead_and_range_simd(void);
 void test_soft_phantom_cleaner_references_and_free_heapsize_clamp(void);
 void test_stw_lpt_special_batch_and_proactive_tiny_young_guard(void);
 void test_satb_fallback_and_cumulative_yc_csv_telemetry(void);
+void test_stall_unmanaged_assist_cap_and_deferred_special_hash_rebuild(void);
 
 typedef struct HelixTestMockFrame {
     size_t pc;

@@ -1186,6 +1186,8 @@ void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
         }
         heap->specialOldPrefix = 0U;
         heap->specialObjectHashSynced = SIZE_MAX;
+        atomic_store_explicit(&heap->specialObjectHashNeedsRebuild, true,
+                              memory_order_release);
         HelixMutatorThreads_ForEach(t) {
             uint32_t cnt = t->specialBufCount;
             if (cnt > HELIX_MUTATOR_SPECIAL_BUF_CAP) {

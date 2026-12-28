@@ -666,6 +666,8 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
         if (heap->specialObjectHashSynced != 0U) {
             heap->specialObjectHashSynced = SIZE_MAX;
         }
+        atomic_store_explicit(&heap->specialObjectHashNeedsRebuild, false,
+                              memory_order_release);
         atomic_store_explicit(&heap->specialObjectCountHint, 0U,
                               memory_order_relaxed);
         helix_mutex_unlock(&heap->specialObjectsLock);
@@ -688,8 +690,10 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
     size_t newOldPrefix = startIdx;
 
     bool useIncrementalHash =
-        (skipOldPrefix && startIdx < oldCount && hashValid &&
-         (oldCount - startIdx) <= (startIdx * 2U + 64U));
+        (skipOldPrefix && hashValid &&
+         HelixPolicy_CanUseIncrementalSpecialHash(
+             startIdx, oldCount, heap->specialObjectHashTombstones,
+             heap->specialObjectHashCap));
     if (useIncrementalHash) {
         for (size_t i = startIdx; i < oldCount; i++) {
             HelixHeap_SpecialHashDeleteLocked(heap, snapEntries[i].obj);
@@ -793,10 +797,13 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
     heap->specialObjectCount = writeIdx;
 
     if (useIncrementalHash) {
-        size_t suffixLen = writeIdx - startIdx;
-        if ((writeIdx + heap->specialObjectHashTombstones + suffixLen + 1U) *
-                2U <=
-            heap->specialObjectHashCap) {
+        // After deleting `[startIdx..oldCount)`, live hash slots equal
+        // `startIdx` and re-inserting `writeIdx - startIdx` entries yields at
+        // most `writeIdx + specialObjectHashTombstones` occupied/tombstone
+        // slots (never double-counting `suffixLen`).
+        size_t halfCap = heap->specialObjectHashCap >> 1U;
+        if (halfCap > 1U && writeIdx <= (halfCap - 1U) &&
+            heap->specialObjectHashTombstones <= (halfCap - 1U) - writeIdx) {
             // Re-insert [startIdx..writeIdx) BEFORE shrinking
             // specialObjects, deduplicating any forwarded entry also
             // buffered in specialBuf during concurrent Young GC.
@@ -825,17 +832,25 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
             heap->specialOldPrefix = finalOldPrefix;
             heap->specialObjectCount = outIdx;
             heap->specialObjectHashSynced = outIdx;
+            atomic_store_explicit(&heap->specialObjectHashNeedsRebuild, false,
+                                  memory_order_release);
         } else {
-            HelixHeap_RebuildSpecialHashLocked(heap);
+            heap->specialObjectHashSynced = SIZE_MAX;
+            atomic_store_explicit(&heap->specialObjectHashNeedsRebuild, true,
+                                  memory_order_release);
         }
     } else if (skipOldPrefix && startIdx == oldCount && hashValid &&
                flushed == 0U) {
         // Zero Young suffix entries examined and no mutator buffers flushed;
         // hash table already matches.
-    } else if (!skipOldPrefix || startIdx < oldCount || flushed > 0U) {
-        HelixHeap_RebuildSpecialHashLocked(heap);
     } else {
+        // O(1) inside STW: defer full `specialObjectHash` rebuild & dedup to
+        // `HelixHeap_RebuildSpecialHashIfNeeded` outside
+        // `HelixSynchronizer_Release` (or on next concurrent special-object
+        // registration).
         heap->specialObjectHashSynced = SIZE_MAX;
+        atomic_store_explicit(&heap->specialObjectHashNeedsRebuild, true,
+                              memory_order_release);
     }
     HelixHeap_ShrinkSpecialObjectsLocked(heap);
     atomic_store_explicit(&heap->specialObjectCountHint,
