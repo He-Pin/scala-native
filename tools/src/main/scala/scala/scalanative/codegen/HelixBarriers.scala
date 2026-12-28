@@ -44,7 +44,7 @@ private[scalanative] object HelixBarriers {
   // heapSize` + `csetTable[rIdx] != 0` pre-filter directly at each LVB site.
   // Disabled by default (0): wide method-level inlining inflates `.text` and
   // L1 I-Cache pressure on large services, whereas routing through the shared
-  // cold C barrier (`preserve_most` on POSIX aarch64, standard C ABI
+  // cold barrier (`preserve_most` on POSIX aarch64 and x86-64, standard C ABI
   // elsewhere) keeps code compact while preserving `lazySlotPtr` GEP sinking
   // into the cold block. Revisit only with PGO or hot-loop-targeted heuristics.
   final val HelixInlineCsetFilterMaxInsts = 0

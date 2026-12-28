@@ -3433,8 +3433,9 @@ static NOINLINE void test45_runPromoPaths(_Atomic(uintptr_t) *holderRoot,
         (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
         HELIX_EVAC_ACTIVE_YOUNG, memory_order_release);
 
-    TestNode *lvbPromoted = (TestNode *)scalanative_GC_helix_load_barrier(
-        (void *)survQ, (void *)&hSlots[slotLvb]);
+    TestNode *lvbPromoted = (TestNode *)helixTestCallLoadBarrier(
+        scalanative_GC_helix_load_barrier, (void *)survQ,
+        (void *)&hSlots[slotLvb]);
     assert(lvbPromoted != survQ);
     assert((TestNode *)helixRawLoadField(&hSlots[slotLvb]) == lvbPromoted);
     uint32_t lvbR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)lvbPromoted);
@@ -3444,6 +3445,22 @@ static NOINLINE void test45_runPromoPaths(_Atomic(uintptr_t) *holderRoot,
     assert(
         atomic_load_explicit((_Atomic(uint8_t) *)&helixHeap.oldDeltaCards[cLvb],
                              memory_order_acquire) == HELIX_CARD_DIRTY);
+
+    // The same for a slot of 64 bits, for which two compressed slots serve
+    // here. The object has moved already, so the barrier heals the slot only.
+    {
+        _Atomic(uint64_t) *wideSlot =
+            (_Atomic(uint64_t) *)((uintptr_t)&hSlots[slotLvb] & ~(uintptr_t)7U);
+        uint64_t before = atomic_load_explicit(wideSlot, memory_order_relaxed);
+        atomic_store_explicit(wideSlot, (uint64_t)(uintptr_t)survQ,
+                              memory_order_release);
+        assert(helixTestCallLoadBarrier(scalanative_GC_helix_load_barrier_wide,
+                                        (void *)survQ,
+                                        (void *)wideSlot) == lvbPromoted);
+        assert(atomic_load_explicit(wideSlot, memory_order_acquire) ==
+               (uint64_t)(uintptr_t)lvbPromoted);
+        atomic_store_explicit(wideSlot, before, memory_order_release);
+    }
 
     *outMaskedWorker = (uintptr_t)promotedW ^ TEST45_ADDR_MASK;
     *outMaskedLvb = (uintptr_t)lvbPromoted ^ TEST45_ADDR_MASK;
