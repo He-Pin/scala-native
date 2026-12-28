@@ -210,6 +210,16 @@ static inline void HelixSwar_PrefetchReadL1(const void *ptr) {
 #endif
 }
 
+// Temporal L1 write prefetch (ARM64 `prfm pstl1keep` / x86 `prefetchw` where
+// the target has it).
+static inline void HelixSwar_PrefetchWriteL1(const void *ptr) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    HelixSwar_PrefetchReadL1(ptr);
+#else
+    __builtin_prefetch(ptr, 1, 3);
+#endif
+}
+
 // Branchless 4-wide / 8-wide scalar SWAR range filters (used on platforms
 // without 64-bit SIMD compares and under TSan).
 static inline uint32_t HelixSwar_InHeapMask4(const uintptr_t vals[4],

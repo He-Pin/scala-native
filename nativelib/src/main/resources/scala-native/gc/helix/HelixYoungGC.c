@@ -172,18 +172,10 @@ void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
 // =============================================================================
 // Phase Implementation: Single-Phase Concurrent Young GC
 // =============================================================================
-static inline INLINE void youngVisitSlotWithVal(HelixHeap *heap, void *slot,
-                                                bool isWide, uintptr_t val,
-                                                YoungSlotCtx *ctx) {
-    if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
-        return;
-
-    uint32_t targetRegionId = HelixHeap_RegionIndex(heap, val);
-    // csetTable is immutable outside STW, so relaxed loads avoid ARM64 ldaprb.
-    uint8_t cset = atomic_load_explicit(
-        (_Atomic(uint8_t) *)&heap->csetTable[targetRegionId],
-        memory_order_relaxed);
-
+// `val`, read from `slot`, points into region `targetRegionId`.
+static inline INLINE void
+youngVisitHeapTarget(HelixHeap *heap, void *slot, bool isWide, uintptr_t val,
+                     uint32_t targetRegionId, uint8_t cset, YoungSlotCtx *ctx) {
     Object *resolved = (Object *)val;
     bool youngCasWon = false;
     if (cset == HELIX_CSET_YOUNG) {
@@ -340,6 +332,74 @@ static inline INLINE void youngVisitSlotWithVal(HelixHeap *heap, void *slot,
     }
 }
 
+// Atomic, because the Old GC may still sample the table swapped out last.
+static inline INLINE void youngCleanSnapshotCard(HelixHeap *heap, size_t c) {
+    atomic_store_explicit((_Atomic(uint8_t) *)&heap->cardSnapshot[c],
+                          HELIX_CARD_CLEAN, memory_order_relaxed);
+}
+
+static NOINLINE void youngEvacuateOldestEdge(HelixHeap *heap,
+                                             HelixYoungEdgeQueue *q) {
+    const HelixYoungEdge e = q->edges[q->head];
+    q->head = (q->head + 1U) & (HELIX_YOUNG_EDGE_CAPACITY - 1U);
+    q->count--;
+    if (q->heldStripe == NULL) {
+        HelixYoungEdgeQueue_EnterStripe(heap, q);
+    }
+    YoungSlotCtx *ctx = &q->ctx;
+    ctx->verifiedObjectStart = e.verifiedObjectStart;
+    ctx->fromEvacuatedCopy = e.fromEvacuatedCopy;
+    ctx->markSlotCardDirectly = e.markSlotCardDirectly;
+    youngVisitHeapTarget(heap, e.slot, e.isWide, e.val,
+                         HelixHeap_RegionIndex(heap, e.val), HELIX_CSET_YOUNG,
+                         ctx);
+    if (q->heldLeft == 0U || --q->heldLeft == 0U) {
+        HelixYoungEdgeQueue_LeaveStripe(q);
+    }
+}
+
+// Before the worker may stop for a pause or go idle.
+static inline INLINE void youngDrainEdges(HelixHeap *heap,
+                                          HelixYoungEdgeQueue *q) {
+    while (q->count > 0U) {
+        youngEvacuateOldestEdge(heap, q);
+    }
+    HelixYoungEdgeQueue_LeaveStripe(q);
+    q->ctx.lastDirtyCard = SIZE_MAX;
+}
+
+static inline INLINE void youngVisitSlotWithVal(HelixHeap *heap, void *slot,
+                                                bool isWide, uintptr_t val,
+                                                YoungSlotCtx *ctx) {
+    if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
+        return;
+
+    uint32_t targetRegionId = HelixHeap_RegionIndex(heap, val);
+    // csetTable is immutable outside STW, so relaxed loads avoid ARM64 ldaprb.
+    uint8_t cset = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&heap->csetTable[targetRegionId],
+        memory_order_relaxed);
+    HelixYoungEdgeQueue *q = ctx->edges;
+    if (q != NULL && cset == HELIX_CSET_YOUNG) {
+        HelixSwar_PrefetchReadL1((const void *)val);
+        if (q->count == HELIX_YOUNG_EDGE_CAPACITY) {
+            youngEvacuateOldestEdge(heap, q);
+        }
+        HelixYoungEdge *e = &q->edges[(q->head + q->count++) &
+                                      (HELIX_YOUNG_EDGE_CAPACITY - 1U)];
+        e->slot = slot;
+        e->val = val;
+        e->isWide = isWide;
+        e->verifiedObjectStart = ctx->verifiedObjectStart;
+        e->fromEvacuatedCopy = ctx->fromEvacuatedCopy;
+        // The card of a card sweep is the card of the slot.
+        e->markSlotCardDirectly =
+            ctx->markSlotCardDirectly || !ctx->fromEvacuatedCopy;
+        return;
+    }
+    youngVisitHeapTarget(heap, slot, isWide, val, targetRegionId, cset, ctx);
+}
+
 static inline INLINE void youngVisitSlot(HelixHeap *heap, void *slot,
                                          bool isWide, Object *owner,
                                          void *rawCtx) {
@@ -476,18 +536,20 @@ typedef struct HelixDeferredCardRange {
 } HelixDeferredCardRange;
 
 static inline void
-helixYoungYieldIfStopPending(HelixHeap *heap,
+helixYoungYieldIfStopPending(HelixHeap *heap, HelixYoungEdgeQueue *edges,
                              HelixSpecialBatchBuf *specialBatch,
                              HelixLiveBytesCache *oldLiveCache) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                       memory_order_relaxed))) {
+        youngDrainEdges(heap, edges);
         HelixSpecialBatch_Flush(heap, specialBatch);
         HelixLiveBytesCache_Flush(heap, oldLiveCache);
         HelixSynchronizer_YieldForPendingStw();
     }
 #else
     (void)heap;
+    (void)edges;
     (void)specialBatch;
     (void)oldLiveCache;
 #endif
@@ -570,6 +632,30 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     HelixYoungPlabSet *youngPlabs = helixWorkerYoungPlabs();
     HelixAllocBuffer *oldPlab = &(*helixWorkerOldPlab());
     HelixAllocBuffer *oldLeafPlab = &(*helixWorkerOldLeafPlab());
+    HelixYoungEdgeQueue edges;
+    edges.head = 0U;
+    edges.count = 0U;
+    edges.heldStripe = NULL;
+    edges.heldLeft = 0U;
+    edges.ctx = (YoungSlotCtx){
+        .lastDirtyCard = SIZE_MAX,
+        .oldGcActive = oldActive,
+        .oldGroupEvacActive = oldGroupActive,
+        .oldMarkingActive = oldMarking,
+        .youngStack = &local,
+        .youngWeakStack = &youngWeakStack,
+        .stats = &stats,
+        .oldMarkStack = oldMarking ? &coOldStack : NULL,
+        .oldMarkYoungStack = oldMarking ? &coOldYoungStack : NULL,
+        .oldWeakStack = oldMarking ? &coOldWeakStack : NULL,
+        .oldSpanQueue = oldMarking ? &coOldSpans : NULL,
+        .oldLiveCache = oldMarking ? &coOldLiveCache : NULL,
+        .youngPlabs = youngPlabs,
+        .oldPlab = oldPlab,
+        .oldLeafPlab = oldLeafPlab,
+        .specialBatch = &specialBatch,
+        .edges = &edges,
+    };
 
     // Cap private deferred slices at 4 x 64 cards (<= 1 slice per materializing
     // region) so a worker never hoards an entire 8 MB pinned region into its
@@ -614,7 +700,8 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
 
     for (;;) {
         if (isParallel) {
-            helixYoungYieldIfStopPending(heap, &specialBatch, &coOldLiveCache);
+            helixYoungYieldIfStopPending(heap, &edges, &specialBatch,
+                                         &coOldLiveCache);
         }
         size_t cur = 0U;
         size_t scanEnd = 0U;
@@ -776,7 +863,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                         if (k >= scanEnd)
                             break;
                         uint8_t sv = heap->cardSnapshot[k];
-                        heap->cardSnapshot[k] = 0;
+                        youngCleanSnapshotCard(heap, k);
                         if (sv == HELIX_CARD_DIRTY) {
                             HelixHeap_MarkOldDeltaCard(heap, k);
                         }
@@ -883,7 +970,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                                     break;
                                 }
                                 uint8_t sv = heap->cardSnapshot[k];
-                                heap->cardSnapshot[k] = HELIX_CARD_CLEAN;
+                                youngCleanSnapshotCard(heap, k);
                                 if (UNLIKELY(oldActive &&
                                              sv == HELIX_CARD_DIRTY)) {
                                     HelixHeap_MarkOldDeltaCard(heap, k);
@@ -918,6 +1005,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                                 .oldPlab = oldPlab,
                                 .oldLeafPlab = oldLeafPlab,
                                 .specialBatch = &specialBatch,
+                                .edges = &edges,
                             };
                             helix_scanYoungRangePreciseSlotsEx(
                                 heap, rIdx, cardStart, rangeEnd, 0,
@@ -954,7 +1042,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                 {
                     uint8_t snapVal = heap->cardSnapshot[c];
                     if (snapVal != HELIX_CARD_CLEAN) {
-                        heap->cardSnapshot[c] = HELIX_CARD_CLEAN;
+                        youngCleanSnapshotCard(heap, c);
                         if (UNLIKELY(oldActive &&
                                      snapVal == HELIX_CARD_DIRTY)) {
                             HelixHeap_MarkOldDeltaCard(heap, c);
@@ -986,6 +1074,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                         .oldPlab = oldPlab,
                         .oldLeafPlab = oldLeafPlab,
                         .specialBatch = &specialBatch,
+                        .edges = &edges,
                     };
                     scanCardPreciseSlotsEx(heap, c, 0, includeSoftCards,
                                            HELIX_VISIT_YOUNG_CARD, oldLiveValid,
@@ -1026,35 +1115,27 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     // card-aligned binary strip-mining for huge To-Space `Object[]` arrays
     // (`youngEvacArraySliceQueue`), O(log P) half-chunk sharing, and active
     // worker termination rendezvous (`youngEvacWorkingWorkers`).
-    void *pfRing[8];
-    size_t pfHead = 0U;
-    size_t pfCount = 0U;
     uint32_t step2Objs = 0U;
     for (;;) {
         if (isParallel) {
-            helixYoungYieldIfStopPending(heap, &specialBatch, &coOldLiveCache);
+            helixYoungYieldIfStopPending(heap, &edges, &specialBatch,
+                                         &coOldLiveCache);
         }
         for (;;) {
             if (isParallel && UNLIKELY((step2Objs++ & 63U) == 63U)) {
-                helixYoungYieldIfStopPending(heap, &specialBatch,
+                helixYoungYieldIfStopPending(heap, &edges, &specialBatch,
                                              &coOldLiveCache);
             }
-            while (pfCount < 8U) {
-                void *nextRaw = HelixLocalStack_Pop(&local);
-                if (nextRaw == NULL) {
+            // The targets of the slots of an object, not the object itself,
+            // were just prefetched: the copy at the top is still in the cache.
+            void *rawEntry = HelixLocalStack_Pop(&local);
+            if (rawEntry == NULL) {
+                if (edges.count == 0U) {
                     break;
                 }
-                Object *pfObj = (Object *)((uintptr_t)nextRaw &
-                                           ~HELIX_YOUNG_ITEM_VERIFIED_TAG);
-                HelixSwar_PrefetchReadL1(pfObj);
-                pfRing[(pfHead + pfCount++) & 7U] = nextRaw;
+                youngEvacuateOldestEdge(heap, &edges);
+                continue;
             }
-            if (pfCount == 0U) {
-                break;
-            }
-            void *rawEntry = pfRing[pfHead];
-            pfHead = (pfHead + 1U) & 7U;
-            pfCount--;
 
             uintptr_t rawBits = (uintptr_t)rawEntry;
             bool itemVerified =
@@ -1091,6 +1172,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                 .oldPlab = oldPlab,
                 .oldLeafPlab = oldLeafPlab,
                 .specialBatch = &specialBatch,
+                .edges = &edges,
             };
             uintptr_t oh = HelixObject_LoadHeaderAcquire(obj);
             if (UNLIKELY(oh == 0U || HelixObject_IsForwardedWord(oh))) {
@@ -1192,6 +1274,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                 .oldPlab = oldPlab,
                 .oldLeafPlab = oldLeafPlab,
                 .specialBatch = &specialBatch,
+                .edges = &edges,
             };
             youngVisitArrayRange(heap, ah, (size_t)ySlice.startIdx,
                                  (size_t)ySlice.endIdx, &sctx, &local,
@@ -1231,7 +1314,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                         continue;
                     }
                     if (snapVal != HELIX_CARD_CLEAN) {
-                        heap->cardSnapshot[c] = HELIX_CARD_CLEAN;
+                        youngCleanSnapshotCard(heap, c);
                         if (UNLIKELY(oldActive &&
                                      snapVal == HELIX_CARD_DIRTY)) {
                             HelixHeap_MarkOldDeltaCard(heap, c);
@@ -1268,6 +1351,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                         .oldPlab = oldPlab,
                         .oldLeafPlab = oldLeafPlab,
                         .specialBatch = &specialBatch,
+                        .edges = &edges,
                     };
                     scanCardPreciseSlotsEx(heap, c, 0, includeSoftCards,
                                            HELIX_VISIT_YOUNG_CARD, oldLiveValid,
@@ -1302,6 +1386,8 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
         if (!isParallel) {
             break;
         }
+        assert(edges.count == 0U);
+        HelixYoungEdgeQueue_LeaveStripe(&edges);
         HelixLocalStack_Flush(&local);
         if (HelixWorkQueue_ChunkCount(&heap->youngWorkQueue) > 0U ||
             HelixChunkDequePool_HasWork(heap->youngWorkDeque) ||
@@ -1347,6 +1433,8 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
         }
     }
 
+    assert(edges.count == 0U);
+    HelixYoungEdgeQueue_LeaveStripe(&edges);
     HelixLocalStack_Flush(&local);
     HelixLocalStack_Flush(&youngWeakStack);
     HelixLocalStack_Flush(&coOldStack);

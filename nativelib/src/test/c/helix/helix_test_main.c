@@ -110,6 +110,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_nocache_slow_path_direct_through_concurrent},
     {"concurrency", "test_sched_seed_deterministic_tape_and_concurrent_gc",
      test_sched_seed_deterministic_tape_and_concurrent_gc},
+    {"concurrency", "test_young_edge_queue_abort_and_shared_targets",
+     test_young_edge_queue_abort_and_shared_targets},
 
     // Scaling suite (Tests 37-54)
     {"scaling", "test_power_of_2_work_chunks_and_medium_tlab_bypass",

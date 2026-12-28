@@ -178,6 +178,8 @@ static inline void HelixLiveBytesCache_Add(HelixHeap *heap,
     slot->bytes = (uint32_t)sz;
 }
 
+typedef struct HelixYoungEdgeQueue HelixYoungEdgeQueue;
+
 typedef struct YoungSlotCtx {
     bool keepCardDirty;
     bool keepOldDeltaDirty;
@@ -201,7 +203,48 @@ typedef struct YoungSlotCtx {
     HelixAllocBuffer *oldPlab;
     HelixAllocBuffer *oldLeafPlab;
     HelixSpecialBatchBuf *specialBatch;
+    HelixYoungEdgeQueue *edges; // NULL: evacuate the target at once
 } YoungSlotCtx;
+
+// A slot of a Young GC worker whose target in the collection set is evacuated
+// later, so that the header of the target has time to arrive in the cache.
+typedef struct HelixYoungEdge {
+    void *slot;
+    uintptr_t val;
+    bool isWide;
+    bool verifiedObjectStart;
+    bool fromEvacuatedCopy;
+    bool markSlotCardDirectly;
+} HelixYoungEdge;
+
+#define HELIX_YOUNG_EDGE_CAPACITY 16U // a power of two
+// Evacuations for which a worker keeps its copier stripe entered.
+#define HELIX_YOUNG_STRIPE_BATCH 32U
+
+// Private to one Young GC worker. Empty, and its stripe left, whenever the
+// worker may stop for a pause.
+struct HelixYoungEdgeQueue {
+    HelixYoungEdge edges[HELIX_YOUNG_EDGE_CAPACITY];
+    uint32_t head;
+    uint32_t count;
+    atomic_int_fast32_t *heldStripe; // of the Young domain, or NULL
+    uint32_t heldLeft;
+    YoungSlotCtx ctx;
+};
+
+// An aborting thread waits until every stripe is left: a worker leaves its own
+// before it starts or awaits an abort.
+static inline INLINE void
+HelixYoungEdgeQueue_LeaveStripe(HelixYoungEdgeQueue *q) {
+    if (q->heldStripe != NULL) {
+        atomic_fetch_sub_explicit(q->heldStripe, 1, memory_order_release);
+        q->heldStripe = NULL;
+    }
+}
+
+// Enters the calling worker's stripe for a batch of evacuations, unless an
+// abort was announced.
+void HelixYoungEdgeQueue_EnterStripe(HelixHeap *heap, HelixYoungEdgeQueue *q);
 
 // O(1) Double Card Table swap strictly inside STW:
 // exchanges the active mutator `cardTable` with the idle, zero-invariant

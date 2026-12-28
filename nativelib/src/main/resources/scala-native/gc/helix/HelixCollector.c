@@ -67,6 +67,34 @@ helixCurrentEvacStripe(HelixHeap *heap, uint32_t evacDomain) {
 }
 #endif
 
+// Distance ahead of an evacuated copy at which to-space is fetched.
+#define HELIX_COPY_PREFETCH_BYTES 192U
+
+void HelixYoungEdgeQueue_EnterStripe(HelixHeap *heap, HelixYoungEdgeQueue *q) {
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    atomic_int_fast32_t *stripe =
+        helixCurrentEvacStripe(heap, HELIX_EVAC_DOMAIN_YOUNG);
+    atomic_fetch_add_explicit(stripe, 1, memory_order_seq_cst);
+    if (UNLIKELY(
+            atomic_load_explicit(&heap->evacAbortState[HELIX_EVAC_DOMAIN_YOUNG],
+                                 memory_order_seq_cst) != HELIX_EVAC_NORMAL)) {
+        atomic_fetch_sub_explicit(stripe, 1, memory_order_release);
+        return;
+    }
+    q->heldStripe = stripe;
+    q->heldLeft = HELIX_YOUNG_STRIPE_BATCH;
+#else
+    (void)heap;
+    (void)q;
+#endif
+}
+
+static inline INLINE void helixLeaveHeldStripe(YoungSlotCtx *youngCtx) {
+    if (youngCtx != NULL && youngCtx->edges != NULL) {
+        HelixYoungEdgeQueue_LeaveStripe(youngCtx->edges);
+    }
+}
+
 static NOINLINE void triggerEvacAbortQuiesce(HelixHeap *heap,
                                              uint32_t evacDomain) {
     mutex_lock(&heap->evacAbortLock[evacDomain]);
@@ -188,6 +216,7 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
     if (UNLIKELY(atomic_load_explicit(&heap->evacAbortState[evacDomain],
                                       memory_order_acquire) !=
                  HELIX_EVAC_NORMAL)) {
+        helixLeaveHeldStripe(youngCtx);
         return handleEvacAbortReturn(heap, evacDomain, srcRegion, obj);
     }
     HelixObject_AssertLockWords(obj, origHeader);
@@ -300,10 +329,14 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
         // Extreme memory exhaustion during evacuation: quiesce all in-flight
         // forwarders in this domain before returning an un-forwarded pointer
         // so no sibling thread with a non-empty PLAB can later forward `obj`.
+        helixLeaveHeldStripe(youngCtx);
         triggerEvacAbortQuiesce(heap, evacDomain);
         return handleEvacAbortReturn(heap, evacDomain, srcRegion, obj);
     }
 
+    // Copies are laid out one after another: fetch the lines of the next ones.
+    HelixSwar_PrefetchWriteL1((const uint8_t *)copyMem +
+                              HELIX_COPY_PREFETCH_BYTES);
     Object *copy = (Object *)copyMem;
     HelixObject_StoreHeaderRelaxed(copy, origHeader);
     _Static_assert((HELIX_ALLOC_ALIGNMENT & 7U) == 0U,
@@ -360,29 +393,36 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
 
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     atomic_int_fast32_t *evacStripe = helixCurrentEvacStripe(heap, evacDomain);
+    const bool stripeHeld = evacDomain == HELIX_EVAC_DOMAIN_YOUNG &&
+                            youngCtx != NULL && youngCtx->edges != NULL &&
+                            youngCtx->edges->heldStripe != NULL;
 #endif
     bool installed = false;
     bool aborted = false;
     for (;;) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
-        atomic_fetch_add_explicit(evacStripe, 1, memory_order_seq_cst);
-        if (UNLIKELY(atomic_load_explicit(&heap->evacAbortState[evacDomain],
-                                          memory_order_seq_cst) !=
-                     HELIX_EVAC_NORMAL)) {
-            atomic_fetch_sub_explicit(evacStripe, 1, memory_order_release);
-            aborted = true;
-            break;
+        if (!stripeHeld) {
+            atomic_fetch_add_explicit(evacStripe, 1, memory_order_seq_cst);
+            if (UNLIKELY(atomic_load_explicit(&heap->evacAbortState[evacDomain],
+                                              memory_order_seq_cst) !=
+                         HELIX_EVAC_NORMAL)) {
+                atomic_fetch_sub_explicit(evacStripe, 1, memory_order_release);
+                aborted = true;
+                break;
+            }
         }
 #endif
         if (HelixObject_TryInstallForwarding(obj, &origHeader, copy)) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
-            atomic_fetch_sub_explicit(evacStripe, 1, memory_order_release);
+            if (!stripeHeld)
+                atomic_fetch_sub_explicit(evacStripe, 1, memory_order_release);
 #endif
             installed = true;
             break;
         }
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
-        atomic_fetch_sub_explicit(evacStripe, 1, memory_order_release);
+        if (!stripeHeld)
+            atomic_fetch_sub_explicit(evacStripe, 1, memory_order_release);
 #endif
         if (HelixObject_IsForwardedWord(origHeader)) {
             break;
