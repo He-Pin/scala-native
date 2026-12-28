@@ -245,6 +245,7 @@ static const HelixTestEntry kHelixTests[] = {
     {"statepoint", "test_stackmap_cut_section", test_stackmap_cut_section},
     {"statepoint", "test_stackmap_large_record_decoded_early",
      test_stackmap_large_record_decoded_early},
+    {"statepoint", "test_stackmap_used_in_place", test_stackmap_used_in_place},
 #if defined(SCALANATIVE_MULTITHREADING_ENABLED)
     {"statepoint", "test_stackmap_records_decoded_in_parallel",
      test_stackmap_records_decoded_in_parallel},

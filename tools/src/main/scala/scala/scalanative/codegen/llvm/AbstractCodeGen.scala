@@ -358,6 +358,8 @@ private[codegen] abstract class AbstractCodeGen(
       flags += flag(ModFlagMax, "Dwarf Version", DWARF_VERSION)
       flags += flag(ModFlagWarning, "Debug Info Version", DEBUG_INFO_VERSION)
     }
+    if (HelixStatepointGate.useCompactStackMaps(meta))
+      flags += flag(ModFlagMax, HelixStatepointGate.StackMapsFlag, 1)
     val result = flags.result()
     if (result.nonEmpty)
       moduleBuilder.namedMetadata("llvm.module.flags", result: _*)

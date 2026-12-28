@@ -141,6 +141,12 @@ typedef struct HelixStackMapSource {
 // The most words of raw stack slots that one record can list.
 #define HELIX_SM_MAX_RAW_SLOT_WORDS 4096u
 
+// A location holds the number of its register in 8 bits. No register that a
+// walk knows is close to that.
+static inline uint8_t helixRegister(uint16_t reg) {
+    return reg < UINT8_MAX ? (uint8_t)reg : UINT8_MAX;
+}
+
 static inline void helixReadLocation(const uint8_t *loc, uint8_t *type,
                                      uint16_t *reg, int32_t *offset) {
     *type = loc[0];
@@ -239,7 +245,7 @@ static uint16_t helixKeepRawSlotWords(const uint8_t *loc, uint32_t numDeopt,
         for (size_t w = 0; w < run; w++) {
             HelixStackMapLocation *word = &out[kept++];
             word->offset = offset + (int32_t)(w * sizeof(uint64_t));
-            word->dwarfRegNum = reg;
+            word->dwarfRegNum = helixRegister(reg);
             word->isDerived = 1;
             word->baseLocIndex = HELIX_SM_NO_BASE;
             word->locType = HELIX_SM_LOC_INDIRECT;
@@ -254,31 +260,38 @@ static uint16_t helixKeepRawSlotWords(const uint8_t *loc, uint32_t numDeopt,
     return kept;
 }
 
-// Whether the function at fnAddr starts by saving the frame pointer of its
-// caller at the top of the frame.
-static bool helixPrologueSavesFpAtTop(const HelixStackMapSource *src,
-                                      uintptr_t fnAddr, uint32_t stackSize) {
+// Whether a function whose code is at `pro` starts by saving the frame pointer
+// of its caller at the top of the frame.
+static bool helixPrologueSavesFp(const uint8_t *pro, size_t avail,
+                                 uint32_t stackSize) {
 #if defined(__x86_64__) || defined(_M_X64)
     static const uint8_t endbr64[] = {0xf3, 0x0f, 0x1e, 0xfa};
     static const uint8_t pushMov[] = {0x55, 0x48, 0x89, 0xe5};
-    if (src->textData == NULL || stackSize < sizeof(void *) ||
-        stackSize % sizeof(void *) != 0 || fnAddr < src->textVaddr ||
-        fnAddr - src->textVaddr >= src->textSize) {
+    if (stackSize < sizeof(void *) || stackSize % sizeof(void *) != 0) {
         return false;
     }
-    const uint8_t *pro = src->textData + (fnAddr - src->textVaddr);
-    size_t avail = src->textSize - (fnAddr - src->textVaddr);
     if (avail >= 8u && memcmp(pro, endbr64, sizeof(endbr64)) == 0) {
         pro += sizeof(endbr64);
         avail -= sizeof(endbr64);
     }
     return avail >= 4u && memcmp(pro, pushMov, sizeof(pushMov)) == 0;
 #else
-    (void)src;
-    (void)fnAddr;
+    (void)pro;
+    (void)avail;
     (void)stackSize;
     return false;
 #endif
+}
+
+static bool helixPrologueSavesFpAtTop(const HelixStackMapSource *src,
+                                      uintptr_t fnAddr, uint32_t stackSize) {
+    if (src->textData == NULL || fnAddr < src->textVaddr ||
+        fnAddr - src->textVaddr >= src->textSize) {
+        return false;
+    }
+    const size_t at = fnAddr - src->textVaddr;
+    return helixPrologueSavesFp(src->textData + at, src->textSize - at,
+                                stackSize);
 }
 
 // Writes the root locations of the record at `off` to `out`. Returns how many.
@@ -312,7 +325,7 @@ static uint16_t helixDecodeLocations(const HelixStackMapSource *src, size_t off,
             loadU16(loc + 2u) != sizeof(void *)) {
             continue;
         }
-        const uint16_t dwarfReg = loadU16(loc + 4u);
+        const uint8_t dwarfReg = helixRegister(loadU16(loc + 4u));
         const int32_t normOff =
             (locType == HELIX_SM_LOC_REGISTER) ? 0 : (int32_t)loadU32(loc + 8u);
         // Deduplicate identical (locType, dwarfRegNum, offset) tuples once
@@ -342,12 +355,12 @@ static uint16_t helixDecodeLocations(const HelixStackMapSource *src, size_t off,
         if (dup) {
             continue;
         }
-        out[keptLocs].offset = normOff;
-        out[keptLocs].dwarfRegNum = dwarfReg;
-        out[keptLocs].isDerived = isDerived;
-        out[keptLocs].baseLocIndex =
-            isDerived ? lastBaseKeptIdx : HELIX_SM_NO_BASE;
-        out[keptLocs].locType = locType;
+        out[keptLocs] = (HelixStackMapLocation){
+            .offset = normOff,
+            .baseLocIndex = isDerived ? lastBaseKeptIdx : HELIX_SM_NO_BASE,
+            .dwarfRegNum = dwarfReg,
+            .isDerived = isDerived,
+            .locType = locType};
 #if defined(__x86_64__) || defined(_M_X64)
         if (locType == HELIX_SM_LOC_INDIRECT && dwarfReg == 6u) {
             hasFpIndirect = true;
@@ -648,6 +661,200 @@ bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
     return helixStackMapParseImpl(map, base, size, NULL, 0, 0);
 }
 
+// Stack maps of the plugin. The linker puts the functions in the order of their
+// code, so a binary search finds the one that a return address belongs to, and
+// a second one finds the call among those of the function.
+
+_Static_assert(sizeof(HelixStackMapEntry) == 12, "the plugin writes 12 bytes");
+_Static_assert(sizeof(HelixStackMapLocation) == 8, "the plugin writes 8 bytes");
+
+// Stacks return to the same few calls again and again, so the results of
+// searches are kept. A power of two.
+#define HELIX_SM_FOUND_SLOTS 4096u
+
+static inline const HelixStackMapFunction *
+helixFunctionAt(const HelixStackMap *map, uint32_t i) {
+    return &map->functions[map->functionOrder != NULL ? map->functionOrder[i]
+                                                      : i];
+}
+
+static inline uintptr_t helixFirstCall(const HelixStackMapFunction *f) {
+    return (uintptr_t)&f->firstCall + (uintptr_t)(intptr_t)f->firstCall;
+}
+
+static inline const uint32_t *helixCallsOf(const HelixStackMapFunction *f) {
+    return (const uint32_t *)((uintptr_t)&f->calls +
+                              (uintptr_t)(intptr_t)f->calls);
+}
+
+// The last function whose first call returns at or before `returnAddr`, which
+// is not less than minReturnAddr.
+static const HelixStackMapFunction *helixFindFunction(const HelixStackMap *map,
+                                                      uintptr_t returnAddr) {
+    uint32_t low = 0, count = map->numFunctions;
+    while (count > 1) {
+        const uint32_t half = count / 2;
+        if (helixFirstCall(helixFunctionAt(map, low + half)) <= returnAddr) {
+            low += half;
+        }
+        count -= half;
+    }
+    return helixFunctionAt(map, low);
+}
+
+static const HelixStackMapEntry *helixSearchInPlace(const HelixStackMap *map,
+                                                    uintptr_t returnAddr) {
+    const HelixStackMapFunction *f = helixFindFunction(map, returnAddr);
+    const uint32_t *calls = helixCallsOf(f);
+    const uint32_t *offsets = calls + 1;
+    const uint32_t numCalls = calls[0];
+    const uintptr_t offset = returnAddr - helixFirstCall(f) + offsets[0];
+    uint32_t low = 0, count = numCalls;
+    while (count > 1) {
+        const uint32_t half = count / 2;
+        if (offsets[low + half] <= offset) {
+            low += half;
+        }
+        count -= half;
+    }
+    if (offsets[low] != offset) {
+        return NULL;
+    }
+    return (const HelixStackMapEntry *)((const uint8_t *)calls +
+                                        offsets[numCalls + low]);
+}
+
+// A slot holds the distance of the return address from the first one of all,
+// plus one, and in the lower half the distance of the entry from the functions,
+// which is 0 if there is none.
+static const HelixStackMapEntry *helixFindInPlace(const HelixStackMap *map,
+                                                  uintptr_t returnAddr) {
+#if UINTPTR_MAX > UINT32_MAX
+    const uint32_t key = (uint32_t)(returnAddr - map->minReturnAddr) + 1u;
+    uint64_t *slot =
+        &map->found[helixStackMapHash(returnAddr) & (HELIX_SM_FOUND_SLOTS - 1)];
+    const uint64_t known = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    if ((uint32_t)(known >> 32) == key) {
+        const int32_t place = (int32_t)(uint32_t)known;
+        return place == 0
+                   ? NULL
+                   : (const HelixStackMapEntry *)((uintptr_t)map->functions +
+                                                  (uintptr_t)(intptr_t)place);
+    }
+    const HelixStackMapEntry *e = helixSearchInPlace(map, returnAddr);
+    const intptr_t place =
+        e == NULL ? 0 : (intptr_t)((uintptr_t)e - (uintptr_t)map->functions);
+    if (place == (int32_t)place) {
+        __atomic_store_n(slot, (uint64_t)key << 32 | (uint32_t)(int32_t)place,
+                         __ATOMIC_RELAXED);
+    }
+    return e;
+#else
+    return helixSearchInPlace(map, returnAddr);
+#endif
+}
+
+typedef struct HelixStackMapPlace {
+    uintptr_t firstCall;
+    uint32_t index;
+} HelixStackMapPlace;
+
+static int helixComparePlaces(const void *a, const void *b) {
+    const uintptr_t x = ((const HelixStackMapPlace *)a)->firstCall;
+    const uintptr_t y = ((const HelixStackMapPlace *)b)->firstCall;
+    return x < y ? -1 : x > y;
+}
+
+// For linkers that leave the functions in another order.
+static uint32_t *helixOrderFunctions(const HelixStackMapFunction *functions,
+                                     uint32_t count) {
+    HelixStackMapPlace *places =
+        (HelixStackMapPlace *)malloc(count * sizeof(HelixStackMapPlace));
+    uint32_t *order = (uint32_t *)malloc(count * sizeof(uint32_t));
+    if (places != NULL && order != NULL) {
+        for (uint32_t i = 0; i < count; i++) {
+            places[i].firstCall = helixFirstCall(&functions[i]);
+            places[i].index = i;
+        }
+        qsort(places, count, sizeof(HelixStackMapPlace), helixComparePlaces);
+        for (uint32_t i = 0; i < count; i++) {
+            order[i] = places[i].index;
+        }
+    } else {
+        free(order);
+        order = NULL;
+    }
+    free(places);
+    return order;
+}
+
+bool HelixStackMap_LoadInPlace(HelixStackMap *map,
+                               const HelixStackMapFunction *functions,
+                               size_t numFunctions) {
+    if (map == NULL) {
+        return false;
+    }
+    memset(map, 0, sizeof(*map));
+    if (functions == NULL || numFunctions == 0 || numFunctions > INT32_MAX) {
+        return false;
+    }
+    map->functions = functions;
+    map->numFunctions = (uint32_t)numFunctions;
+    for (size_t i = 1; i < numFunctions; i++) {
+        if (helixFirstCall(&functions[i - 1]) >=
+            helixFirstCall(&functions[i])) {
+            map->functionOrder =
+                helixOrderFunctions(functions, (uint32_t)numFunctions);
+            if (map->functionOrder == NULL) {
+                HelixStackMap_Destroy(map);
+                return false;
+            }
+            break;
+        }
+    }
+    const HelixStackMapFunction *last =
+        helixFunctionAt(map, (uint32_t)numFunctions - 1);
+    const uint32_t *lastCalls = helixCallsOf(last);
+    map->minReturnAddr = helixFirstCall(helixFunctionAt(map, 0));
+    map->maxReturnAddr =
+        helixFirstCall(last) + (lastCalls[lastCalls[0]] - lastCalls[1]);
+    map->found = (uint64_t *)calloc(HELIX_SM_FOUND_SLOTS, sizeof(uint64_t));
+    if (map->found == NULL ||
+        map->maxReturnAddr - map->minReturnAddr >= UINT32_MAX) {
+        HelixStackMap_Destroy(map);
+        return false;
+    }
+    return true;
+}
+
+size_t HelixStackMap_CountRecords(const HelixStackMap *map) {
+    size_t records = map->numRecords;
+    if (map->functions != NULL) {
+        for (uint32_t i = 0; i < map->numFunctions; i++) {
+            records += helixCallsOf(&map->functions[i])[0];
+        }
+    }
+    return records;
+}
+
+bool HelixStackMap_ReadsFpAtTop(const HelixStackMap *map,
+                                const HelixStackMapEntry *entry,
+                                uintptr_t returnAddr) {
+    returnAddr = HelixStackMap_StripReturnAddr(returnAddr);
+    if (map->functions == NULL || returnAddr < map->minReturnAddr ||
+        returnAddr > map->maxReturnAddr) {
+        return false;
+    }
+#if defined(__OpenBSD__)
+    return false; // code there can only be executed, not read
+#else
+    const HelixStackMapFunction *f = helixFindFunction(map, returnAddr);
+    const uintptr_t start = helixFirstCall(f) - helixCallsOf(f)[1];
+    return helixPrologueSavesFp((const uint8_t *)start, returnAddr - start,
+                                entry->stackSize);
+#endif
+}
+
 void HelixStackMap_Destroy(HelixStackMap *map) {
     if (map == NULL) {
         return;
@@ -662,15 +869,20 @@ void HelixStackMap_Destroy(HelixStackMap *map) {
     free(map->returnAddrs);
     free(map->entries);
     free(map->locations);
+    free(map->functionOrder);
+    free(map->found);
     memset(map, 0, sizeof(*map));
 }
 
 const HelixStackMapEntry *HelixStackMap_FindRecord(const HelixStackMap *map,
                                                    uintptr_t returnAddr) {
     returnAddr = HelixStackMap_StripReturnAddr(returnAddr);
-    if (map == NULL || map->entryCount == 0 ||
+    if (map == NULL || (map->entryCount == 0 && map->functions == NULL) ||
         returnAddr < map->minReturnAddr || returnAddr > map->maxReturnAddr) {
         return NULL;
+    }
+    if (map->functions != NULL) {
+        return helixFindInPlace(map, returnAddr);
     }
     const uint32_t *slots = map->hashSlots;
     const uintptr_t *addrs = map->returnAddrs;
@@ -736,12 +948,12 @@ size_t HelixStackMap_VisitEntryRootsWithRegs(
 
     // When framePtr == 0 and calleeSavedSlot == NULL, only SP-indirect slots
     // are resolvable, and identical tuples are already deduplicated in
-    // helixDecodeLocations.
+    // helixDecodeLocations or by the statepoint plugin.
     const bool needRuntimeDedup = (framePtr != 0 || calleeSavedSlot != NULL);
     uintptr_t seenInline[64];
     size_t seenCount = 0;
     size_t visited = 0;
-    const HelixStackMapLocation *baseLoc = &map->locations[entry->locOffset];
+    const HelixStackMapLocation *baseLoc = HelixStackMap_Locations(map, entry);
 
     for (uint32_t i = 0; i < entry->numLocations; i++) {
         const HelixStackMapLocation *loc = &baseLoc[i];
@@ -852,6 +1064,13 @@ bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
 #include <sys/stat.h>
 #include <unistd.h>
 
+// The functions with stack maps in the format of the statepoint plugin. Hidden:
+// a library that has none must not find those of the program.
+extern const HelixStackMapFunction __start_helix_sm_index[]
+    __attribute__((weak, visibility("hidden")));
+extern const HelixStackMapFunction __stop_helix_sm_index[]
+    __attribute__((weak, visibility("hidden")));
+
 extern const uint8_t __start___llvm_stackmaps[] __attribute__((weak));
 extern const uint8_t __stop___llvm_stackmaps[] __attribute__((weak));
 
@@ -882,6 +1101,12 @@ bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
     }
     if (outSlide != NULL) {
         *outSlide = 0;
+    }
+
+    if (__stop_helix_sm_index > __start_helix_sm_index) {
+        return HelixStackMap_LoadInPlace(
+            map, __start_helix_sm_index,
+            (size_t)(__stop_helix_sm_index - __start_helix_sm_index));
     }
 
     uintptr_t slide = helixQueryMainImageSlide();

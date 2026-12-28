@@ -7,6 +7,7 @@ void test_derived_pointer_pairing_and_zero_pin_relocation(void);
 void test_stackmap_raw_stack_slot_words(void);
 void test_stackmap_cut_section(void);
 void test_stackmap_large_record_decoded_early(void);
+void test_stackmap_used_in_place(void);
 void test_stackmap_register_loc_and_callee_saved_relocation(void);
 void test_stackmap_fp_indirect_relocation_and_fallback(void);
 #if defined(SCALANATIVE_MULTITHREADING_ENABLED)

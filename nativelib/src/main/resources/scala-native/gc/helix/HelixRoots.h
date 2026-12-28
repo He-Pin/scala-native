@@ -120,7 +120,7 @@ typedef void (*HelixRootSlotCallback)(HelixHeap *heap, void **slot,
                                       bool isDerived, void **baseSlot,
                                       void *ctx);
 
-// Lazy-load `.llvm_stackmaps` from the running executable. Returns true if
+// Lazy-load the stack maps of the running program. Returns true if
 // precise statepoint records are available.
 bool HelixRoots_InitStackMap(void);
 // Load the stack map ahead of a pause that scans thread stacks. The load takes

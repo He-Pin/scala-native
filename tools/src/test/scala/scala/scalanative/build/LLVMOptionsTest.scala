@@ -231,6 +231,7 @@ class LLVMOptionsTest {
       "GC_HELIX_LOOP_POLL_STRIDE" -> "64",
       "GC_HELIX_LOOP_RAW_ADDRESSES" -> "0",
       "GC_HELIX_IMPLICIT_NULL_CHECKS" -> "0",
+      "GC_HELIX_COMPACT_STACK_MAPS" -> "0",
       "HELIX_SP_LATE_CSE" -> "0",
       "HELIX_SP_DECODE_FOLD" -> "0",
       "HELIX_SP_FRESH_FOLD" -> "0",
@@ -296,6 +297,7 @@ class LLVMOptionsTest {
     val pinsHeader = pluginDir.resolve("HelixPins.h")
     val rangeHeader = pluginDir.resolve("HelixRangeChecks.h")
     val checkHeader = pluginDir.resolve("HelixRootCheck.h")
+    val mapsHeader = pluginDir.resolve("HelixStackMapPrinter.h")
     val slotsHeader = pluginDir.resolve("HelixStackSlots.h")
     val statepointSrc = pluginDir.resolve("HelixStatepointPlugin.cpp")
     val optimizerSrc = pluginDir.resolve("HelixOptimizer.cpp")
@@ -311,6 +313,7 @@ class LLVMOptionsTest {
       Files.write(pinsHeader, Array[Byte](8))
       Files.write(rangeHeader, Array[Byte](1, 1))
       Files.write(checkHeader, Array[Byte](4))
+      Files.write(mapsHeader, Array[Byte](3, 3))
       Files.write(slotsHeader, Array[Byte](2))
       Files.write(statepointSrc, Array[Byte](1, 2, 3))
       Files.write(optimizerSrc, Array[Byte](4, 5))
@@ -335,6 +338,7 @@ class LLVMOptionsTest {
           pinsHeader,
           rangeHeader,
           checkHeader,
+          mapsHeader,
           slotsHeader,
           statepointSrc
         ).map(_.toAbsolutePath.normalize().toString),
@@ -366,6 +370,7 @@ class LLVMOptionsTest {
           pinsHeader,
           rangeHeader,
           checkHeader,
+          mapsHeader,
           slotsHeader,
           statepointSrc,
           optimizerSrc
@@ -412,6 +417,7 @@ class LLVMOptionsTest {
         pinsHeader,
         rangeHeader,
         checkHeader,
+        mapsHeader,
         slotsHeader,
         statepointSrc,
         optimizerSrc,

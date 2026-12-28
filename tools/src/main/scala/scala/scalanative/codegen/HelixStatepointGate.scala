@@ -327,6 +327,29 @@ private[scalanative] object HelixStatepointGate {
       sys.env.get
     )
 
+  /** Name of the module flag that has `HelixStatepointPlugin` write stack maps
+   *  in the format that the Helix runtime uses in place, see
+   *  `HelixStackMapPrinter.h`, instead of the one of LLVM.
+   */
+  final val StackMapsFlag = "helix-stack-maps"
+
+  /** On in precise-statepoint mode unless `GC_HELIX_COMPACT_STACK_MAPS=0` (or
+   *  `false`). Targets without ELF keep the format of LLVM either way. So do
+   *  builds with `GC_HELIX_STACKFRAME`, whose second reader knows no other.
+   */
+  def useCompactStackMaps(
+      useHelixGCBarriers: Boolean,
+      env: String => Option[String]
+  ): Boolean =
+    isPreciseStatepointMode(useHelixGCBarriers, env) &&
+      !isTruthy(env("GC_HELIX_STACKFRAME")) &&
+      !env("GC_HELIX_COMPACT_STACK_MAPS")
+        .map(_.trim.toLowerCase)
+        .exists(v => v == "0" || v == "false")
+
+  def useCompactStackMaps(meta: Metadata): Boolean =
+    useCompactStackMaps(meta.platform.useHelixGCBarriers, sys.env.get)
+
   /** Whether an access to a module first reads its `ready` variable in place,
    *  and calls the `load` function only when that is null.
    *

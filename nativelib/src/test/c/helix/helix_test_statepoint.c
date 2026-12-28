@@ -425,6 +425,110 @@ NOINLINE void test_stackmap_large_record_decoded_early(void) {
     printf("  PASS (large record decoded with the index)\n");
 }
 
+// What the statepoint plugin and the linker leave in a program: the code of
+// three functions, the functions, their calls, and the entries.
+typedef struct SmImage {
+    uint8_t code[3][256];
+    HelixStackMapFunction functions[3];
+    uint32_t calls[3][5];
+    struct {
+        HelixStackMapEntry entry;
+        HelixStackMapLocation locations[2];
+    } frames[2];
+} SmImage;
+
+static void smCheckInPlace(SmImage *im, const uint32_t place[3]) {
+    static const uint32_t offsets[3][2] = {{16, 24}, {40, 250}, {8, 9}};
+    for (uint32_t f = 0; f < 3; f++) {
+        HelixStackMapFunction *fn = &im->functions[place[f]];
+        fn->firstCall = (int32_t)((intptr_t)&im->code[f][offsets[f][0]] -
+                                  (intptr_t)&fn->firstCall);
+        fn->calls = (int32_t)((intptr_t)im->calls[f] - (intptr_t)&fn->calls);
+        im->calls[f][0] = 2;
+        for (uint32_t c = 0; c < 2; c++) {
+            im->calls[f][1 + c] = offsets[f][c];
+            im->calls[f][3 + c] =
+                (uint32_t)((uintptr_t)&im->frames[(f + c) % 2] -
+                           (uintptr_t)im->calls[f]);
+        }
+    }
+    HelixStackMap sm;
+    assert(HelixStackMap_LoadInPlace(&sm, im->functions, 3));
+    assert((sm.functionOrder == NULL) == (place[0] == 0));
+    assert(HelixStackMap_CountRecords(&sm) == 6);
+    assert(sm.minReturnAddr == (uintptr_t)&im->code[0][16]);
+    assert(sm.maxReturnAddr == (uintptr_t)&im->code[2][9]);
+    // The second round finds what the first one searched.
+    for (int round = 0; round < 2; round++) {
+        for (uint32_t f = 0; f < 3; f++) {
+            for (uint32_t b = 0; b < sizeof(im->code[f]); b++) {
+                const uintptr_t ret = (uintptr_t)&im->code[f][b];
+                const HelixStackMapEntry *e =
+                    HelixStackMap_FindRecord(&sm, ret);
+                const HelixStackMapEntry *expected =
+                    b == offsets[f][0]   ? &im->frames[f % 2].entry
+                    : b == offsets[f][1] ? &im->frames[(f + 1) % 2].entry
+                                         : NULL;
+                assert(e == expected);
+                if (e == NULL)
+                    continue;
+                assert(HelixStackMap_Locations(&sm, e) ==
+                       im->frames[e == &im->frames[1].entry].locations);
+                bool saves = false;
+#if defined(__x86_64__)
+                saves = f != 1 && e == &im->frames[1].entry;
+#endif
+                assert(HelixStackMap_HasFpAtTop(&sm, e, ret) == saves);
+            }
+        }
+    }
+    assert(HelixStackMap_FindRecord(&sm, sm.minReturnAddr - 1) == NULL);
+    assert(HelixStackMap_FindRecord(&sm, sm.maxReturnAddr + 1) == NULL);
+    HelixStackMap_AfterForkChild(&sm);
+    HelixStackMap_Destroy(&sm);
+}
+
+// The stack maps of the plugin need no decoding, and find their functions also
+// after a linker that did not sort them.
+NOINLINE void test_stackmap_used_in_place(void) {
+    printf("[Regression] StackMap of the plugin used in place...\n");
+    SmImage *im = (SmImage *)calloc(1, sizeof(SmImage));
+    assert(im != NULL);
+    static const uint8_t saveFp[] = {0x55, 0x48, 0x89, 0xe5};
+    static const uint8_t endbr[] = {0xf3, 0x0f, 0x1e, 0xfa};
+    memcpy(im->code[0], endbr, sizeof(endbr));
+    memcpy(im->code[0] + 4, saveFp, sizeof(saveFp));
+    memcpy(im->code[2], saveFp, sizeof(saveFp));
+    const uint8_t sp = 7, fp = 6;
+    for (uint32_t i = 0; i < 2; i++) {
+        im->frames[i].entry = (HelixStackMapEntry){
+            .stackSize = 64,
+            .numLocations = 2,
+            .reserved = (uint16_t)(HELIX_SM_ENTRY_IN_PLACE |
+                                   (i == 1 ? HELIX_SM_ENTRY_USES_FP : 0u))};
+        im->frames[i].locations[0] =
+            (HelixStackMapLocation){.offset = 8,
+                                    .baseLocIndex = HELIX_SM_NO_BASE,
+                                    .dwarfRegNum = i == 1 ? fp : sp,
+                                    .locType = HELIX_SM_LOC_INDIRECT};
+        im->frames[i].locations[1] =
+            (HelixStackMapLocation){.offset = 16,
+                                    .baseLocIndex = 0,
+                                    .dwarfRegNum = sp,
+                                    .isDerived = 1,
+                                    .locType = HELIX_SM_LOC_INDIRECT};
+    }
+    // The bytes that the plugin writes.
+    const uint8_t derived[] = {16, 0, 0, 0, 0, 0, 7, 7};
+    assert(memcmp(&im->frames[0].locations[1], derived, sizeof(derived)) == 0);
+    smCheckInPlace(im, (const uint32_t[]){0, 1, 2});
+    smCheckInPlace(im, (const uint32_t[]){2, 0, 1});
+    HelixStackMap sm;
+    assert(!HelixStackMap_LoadInPlace(&sm, im->functions, 0));
+    free(im);
+    printf("  PASS (stack maps used in place)\n");
+}
+
 #if defined(SCALANATIVE_MULTITHREADING_ENABLED)
 typedef struct SmDecoder {
     const HelixStackMap *sm;

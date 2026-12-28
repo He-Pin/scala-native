@@ -15,6 +15,7 @@
 #include "HelixPins.h"
 #include "HelixRangeChecks.h"
 #include "HelixRootCheck.h"
+#include "HelixStackMapPrinter.h"
 #include "HelixStackSlots.h"
 
 #include "llvm/ADT/DenseMap.h"
@@ -3721,11 +3722,12 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " range_check_copies=" << gRangeCheckCopies.load()
              << " chunk_latches=" << Stats.ChunkLatches << "\n";
     }
+    const bool FormatSelected = helix::selectStackMapFormat(M);
     return (Stats.StatepointsEmitted > 0 || Stats.AllocasPromoted > 0 ||
             Stats.LateHelpersInlined > 0 || Stats.PollsInlined > 0 ||
             Stats.AllocsInlined > 0 || Stats.LateDecodesRepaired > 0 ||
             Stats.LateEncodesRepaired > 0 || Stats.ChunkLatches > 0 ||
-            Folded.any())
+            Folded.any() || FormatSelected)
                ? PreservedAnalyses::none()
                : PreservedAnalyses::all();
   }

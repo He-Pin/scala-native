@@ -1595,8 +1595,8 @@ NO_SANITIZE void *scalanative_helix_scan_parked_frames(
 #endif
     uintptr_t end = 0;
     while (helixAnchorSlotInRange(slotAddr, (uintptr_t)top, hi)) {
-        const HelixStackMapEntry *rec =
-            helixAnchorRecordFor(*(uintptr_t *)slotAddr);
+        const uintptr_t ret = *(uintptr_t *)slotAddr;
+        const HelixStackMapEntry *rec = helixAnchorRecordFor(ret);
         if (rec == NULL || rec->stackSize == 0 ||
             (rec->stackSize % sizeof(void *)) != 0 || sp <= slotAddr ||
             sp > hi || rec->stackSize > hi - sp) {
@@ -1608,13 +1608,15 @@ NO_SANITIZE void *scalanative_helix_scan_parked_frames(
             break;
         }
 #else
-        const bool fpAtTop = (rec->reserved & HELIX_SM_ENTRY_FP_AT_TOP) != 0;
+        const bool fpAtTop = HelixStackMap_HasFpAtTop(
+            &g_rootsStackMap, rec,
+            HelixStackMap_StripReturnAddr(ret) - g_rootsPieSlide);
         if (fp == 0 && fpAtTop) {
             fp = frameEnd - sizeof(void *);
         }
 #endif
         const HelixStackMapLocation *locs =
-            &g_rootsStackMap.locations[rec->locOffset];
+            HelixStackMap_Locations(&g_rootsStackMap, rec);
         void **slots[64];
         if (rec->numLocations > 64) {
             break;
@@ -1914,8 +1916,6 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                             const uintptr_t spHeapSpan =
                                 (uintptr_t)ctx->committed << spRegionShift;
                             const uint64_t *const spYoungBits = ctx->youngBits;
-                            const HelixStackMapLocation *const spLocs =
-                                g_rootsStackMap.locations;
                             uint64_t tW0 = ctx->bdYoung ? Time_current_nanos() : 0ULL;
                             // Tracks saved-slot locations for callee-saved
                             // DWARF registers during exact unwind so
@@ -1965,9 +1965,10 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
 #endif
                                 uintptr_t effFp = curFp;
 #if defined(__x86_64__)
-                                if (effFp == 0 &&
-                                    (rec->reserved & HELIX_SM_ENTRY_FP_AT_TOP) !=
-                                        0 &&
+                                const bool fpAtTop = HelixStackMap_HasFpAtTop(
+                                    &g_rootsStackMap, rec,
+                                    curRet - g_rootsPieSlide);
+                                if (effFp == 0 && fpAtTop &&
                                     rec->stackSize >= sizeof(void *) &&
                                     (rec->stackSize % sizeof(void *)) == 0 &&
                                     rec->stackSize <= (stackEnd - curSp)) {
@@ -1996,7 +1997,8 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                                     // fall back to conservative scan instead of
                                     // silently dropping live roots.
                                     const HelixStackMapLocation *checkLoc =
-                                        &spLocs[rec->locOffset];
+                                        HelixStackMap_Locations(
+                                            &g_rootsStackMap, rec);
                                     void **resolvedSlotsBuf[64];
                                     bool useResolvedBuf = (nLocs <= 64u);
                                     bool allSpRegCheck = true;
@@ -2225,9 +2227,7 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                                 }
                                 uintptr_t nextFp = 0;
 #if defined(__x86_64__)
-                                if ((rec->reserved & HELIX_SM_ENTRY_FP_AT_TOP) !=
-                                        0 &&
-                                    effFp != 0 &&
+                                if (fpAtTop && effFp != 0 &&
                                     (effFp & (sizeof(void *) - 1u)) == 0 &&
                                     effFp + sizeof(void *) <= stackEnd) {
                                     uintptr_t savedFp = *(uintptr_t *)effFp;
@@ -3251,7 +3251,8 @@ bool HelixRoots_InitStackMap(void) {
                     "[HelixStatepoint] init=%d init_ms=%.2f funcs=%u recs=%u "
                     "slide=0x%lx\n",
                     g_smAvailable ? 1 : 0, initMs, g_rootsStackMap.numFunctions,
-                    g_rootsStackMap.numRecords, (unsigned long)g_rootsPieSlide);
+                    (unsigned)HelixStackMap_CountRecords(&g_rootsStackMap),
+                    (unsigned long)g_rootsPieSlide);
         }
         atomic_store_explicit(&g_smInitState, 2, memory_order_release);
     } else {
@@ -3329,8 +3330,9 @@ size_t HelixRoots_ScanStackPrecise(HelixHeap *heap, uintptr_t returnAddr,
         }
         uintptr_t effFp = curFp;
 #if defined(__x86_64__)
-        if (effFp == 0 && (rec->reserved & HELIX_SM_ENTRY_FP_AT_TOP) != 0 &&
-            rec->stackSize >= sizeof(void *) &&
+        const bool fpAtTop =
+            HelixStackMap_HasFpAtTop(&g_rootsStackMap, rec, staticRet);
+        if (effFp == 0 && fpAtTop && rec->stackSize >= sizeof(void *) &&
             (rec->stackSize % sizeof(void *)) == 0) {
             effFp = curSp + (uintptr_t)rec->stackSize - sizeof(void *);
         }
@@ -3345,8 +3347,7 @@ size_t HelixRoots_ScanStackPrecise(HelixHeap *heap, uintptr_t returnAddr,
 #if defined(__x86_64__)
         uintptr_t retSlot = curSp + (uintptr_t)rec->stackSize;
         uintptr_t nextFp = 0;
-        if ((rec->reserved & HELIX_SM_ENTRY_FP_AT_TOP) != 0 && effFp != 0 &&
-            (effFp & (sizeof(void *) - 1u)) == 0) {
+        if (fpAtTop && effFp != 0 && (effFp & (sizeof(void *) - 1u)) == 0) {
             uintptr_t savedFp = *(uintptr_t *)effFp;
             uintptr_t nextSp = retSlot + sizeof(void *);
             if (savedFp != 0 && (savedFp & (sizeof(void *) - 1u)) == 0 &&

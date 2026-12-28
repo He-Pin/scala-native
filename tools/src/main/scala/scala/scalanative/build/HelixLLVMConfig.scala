@@ -251,8 +251,8 @@ private[build] object HelixLLVMConfig {
         )
       else None
     // Switches that change generated code without changing any input file:
-    // the first four are read by the code generator, the rest by the
-    // statepoint plugin while it compiles each module.
+    // some are read by the code generator, the others by the statepoint
+    // plugin while it compiles each module.
     val tuning =
       if (config.gc == GC.helix)
         // The null checks also depend on how the program is linked.
@@ -272,6 +272,7 @@ private[build] object HelixLLVMConfig {
     "GC_HELIX_LOOP_POLL_STRIDE",
     "GC_HELIX_LOOP_RAW_ADDRESSES",
     "GC_HELIX_IMPLICIT_NULL_CHECKS",
+    "GC_HELIX_COMPACT_STACK_MAPS",
     "HELIX_SP_LATE_CSE",
     "HELIX_SP_DECODE_FOLD",
     "HELIX_SP_FRESH_FOLD",
@@ -486,6 +487,10 @@ private[build] object HelixLLVMConfig {
         config.compilerConfig.buildTarget == BuildTarget.Application &&
         (isHelixStatepointEnabled(config, env) || stackMapEnabled)
       ) {
+        // The stack maps of the Helix statepoint plugin refer to each other
+        // by distances and keep what they describe, whatever the options. The
+        // rest is about those in the format of LLVM, for the other targets and
+        // collectors.
         // Note: `.llvm_stackmaps` is referenced by runtime stackmap lookup;
         // if user linkingOptions enable `--gc-sections`, ensure GNU/lld
         // keeps `.llvm_stackmaps` (macOS ld64 does not use `--gc-sections`).
