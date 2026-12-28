@@ -42,6 +42,19 @@ static atomic_int g_admitScanSawWrap = 0;
 static atomic_bool g_probeOnWrapperAlloc = false;
 static atomic_int g_wrapperAllocScanSawObj = 0;
 static atomic_int g_nestedCatchRan = 0;
+static _Thread_local GC_MutatorThreadState g_tlsMutatorState =
+    GC_MutatorThreadState_Managed;
+static _Thread_local void *g_tlsRelocFrom = NULL;
+static _Thread_local void *g_tlsRelocTo = NULL;
+static _Thread_local void **g_tlsCustomRootLow = NULL;
+static _Thread_local void **g_tlsCustomRootHigh = NULL;
+static _Thread_local int g_tlsCustomRootCount = 0;
+#if defined(__SCALANATIVE_DELIMCC_MULTISHOT)
+static _Thread_local ContinuationExceptionHandler g_tlsCeh = {NULL, NULL};
+static _Thread_local bool g_tlsBoundaryActive = false;
+static _Thread_local jmp_buf g_tlsBoundaryEnv;
+static _Thread_local Exception g_tlsBoundaryEscaped = NULL;
+#endif
 
 // =============================================================================
 // Root Scanner Probe (simulates STW GCHooks_scanDynamicRoots without aliasing
@@ -77,8 +90,11 @@ static RootProbeCtx runDynamicRootScan(void *obj, void *wrap) {
     return ctx;
 }
 
+static void simulateStwRelocationOnAllRoots(void);
+
 void *scalanative_Throwable_exceptionWrapper(Exception exception) {
     FakeThrowable *t = (FakeThrowable *)exception;
+    simulateStwRelocationOnAllRoots();
     if (atomic_exchange_explicit(&g_probeOnWrapperAlloc, false,
                                  memory_order_acq_rel)) {
         // Simulate STW GC triggered by `BlobArray.alloc(size)` on first throw:
@@ -117,22 +133,88 @@ void scalanative_GC_add_roots(void *addr_low, void *addr_high) {
     (void)addr_high;
 }
 
+static void relocateRootRange(void *rawCtx, void *low, void *high) {
+    (void)rawCtx;
+    if (g_tlsRelocFrom == NULL || g_tlsRelocTo == NULL)
+        return;
+    _Atomic(void *) *p = (_Atomic(void *) *)low;
+    _Atomic(void *) *end = (_Atomic(void *) *)high;
+    for (; p < end; p++) {
+        void *v = atomic_load_explicit(p, memory_order_acquire);
+        if (v == g_tlsRelocFrom) {
+            atomic_store_explicit(p, g_tlsRelocTo, memory_order_release);
+        }
+    }
+}
+
+static void simulateStwRelocationOnAllRoots(void) {
+    if (g_tlsRelocFrom == NULL || g_tlsRelocTo == NULL)
+        return;
+    GCHooks_scanDynamicRoots(relocateRootRange, NULL);
+    if (g_tlsCustomRootLow != NULL &&
+        g_tlsCustomRootHigh > g_tlsCustomRootLow) {
+        relocateRootRange(NULL, g_tlsCustomRootLow, g_tlsCustomRootHigh);
+    }
+}
+
 void scalanative_GC_remove_roots(void *addr_low, void *addr_high) {
-    (void)addr_low;
-    (void)addr_high;
+    if (g_tlsCustomRootLow == (void **)addr_low &&
+        g_tlsCustomRootHigh == (void **)addr_high) {
+        g_tlsCustomRootLow = NULL;
+        g_tlsCustomRootHigh = NULL;
+        assert(g_tlsCustomRootCount > 0);
+        g_tlsCustomRootCount--;
+    }
 }
 
 bool scalanative_externalGC_addRoots(void *addr_low, void *addr_high) {
-    (void)addr_low;
-    (void)addr_high;
+    g_tlsCustomRootLow = (void **)addr_low;
+    g_tlsCustomRootHigh = (void **)addr_high;
+    g_tlsCustomRootCount++;
     return true;
 }
 
 void scalanative_leave_managed(scalanative_thread_scope_t scope) {
     (void)scope;
+    g_tlsMutatorState = GC_MutatorThreadState_Unmanaged;
 }
 
+#if defined(__SCALANATIVE_DELIMCC_MULTISHOT)
+void scalanative_continuation_exception_handler_set(
+    ContinuationExceptionHandler handler) {
+    g_tlsCeh = handler;
+}
+
+ContinuationExceptionHandler scalanative_continuation_exception_handler(void) {
+    return g_tlsCeh;
+}
+
+bool scalanative_continuation_has_boundary_escape(void) {
+    return g_tlsBoundaryActive;
+}
+
+bool scalanative_continuation_has_escape_target(void) {
+    return (g_tlsCeh.env != NULL && g_tlsCeh.exception_slot != NULL) ||
+           g_tlsBoundaryActive;
+}
+
+int scalanative_continuation_exception_escape(Exception exception) {
+    if (!g_tlsBoundaryActive)
+        return 0;
+    assert(g_tlsMutatorState == GC_MutatorThreadState_Managed);
+    g_tlsBoundaryEscaped = exception;
+    g_tlsBoundaryActive = false;
+    SN_CONTINUATION_LONGJMP(g_tlsBoundaryEnv, 1);
+    __builtin_unreachable();
+}
+#endif
+
 void scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState state) {
+    if (state == GC_MutatorThreadState_Managed &&
+        g_tlsMutatorState != GC_MutatorThreadState_Managed) {
+        simulateStwRelocationOnAllRoots();
+    }
+    g_tlsMutatorState = state;
     if (state == GC_MutatorThreadState_Managed &&
         atomic_exchange_explicit(&g_verifyRootOnAdmit, false,
                                  memory_order_acq_rel)) {
@@ -157,6 +239,7 @@ static NOINLINE ExceptionWrapper *simulateThrowSetup(Exception obj) {
         obj, NULL, (uintptr_t)__builtin_frame_address(0));
     ExceptionWrapper *w = acquireExceptionWrapper(obj);
     assert(w != NULL);
+    obj = atomic_load_explicit(&slot->roots[0], memory_order_acquire);
     slot->cleanupSp = 0U;
     atomic_store_explicit(&w->obj, obj, memory_order_release);
     setInFlightWrapperRoot(slot, w);
@@ -454,6 +537,113 @@ static void test_multithreaded_tsan_stress(void) {
     assert(runDynamicRootScan(NULL, NULL).totalNonNull == 0);
 }
 
+static void test_admit_and_alloc_relocation_of_embedded_wrapper(void) {
+    _Alignas(64) uint8_t pinnedBlob[sizeof(ExceptionWrapper) + 64];
+    memset(pinnedBlob, 0, sizeof(pinnedBlob));
+    FakeThrowable v1, v2, v3;
+    memset(&v1, 0, sizeof(v1));
+    memset(&v2, 0, sizeof(v2));
+    memset(&v3, 0, sizeof(v3));
+    v1.tag = 0xA1ULL;
+    v2.tag = 0xA2ULL;
+    v3.tag = 0xA3ULL;
+    v1.externalWrapperStorage = pinnedBlob;
+    v2.externalWrapperStorage = pinnedBlob;
+    v3.externalWrapperStorage = pinnedBlob;
+
+    // 1. Moving GC during `BlobArray.alloc` (`acquireExceptionWrapper`) moves
+    //    `slot->roots[0]` from `&v1` to `&v2`; `w->obj` must receive `&v2`!
+    g_tlsRelocFrom = &v1;
+    g_tlsRelocTo = &v2;
+    ExceptionWrapper *w = simulateThrowSetup(&v1);
+    g_tlsRelocFrom = NULL;
+    g_tlsRelocTo = NULL;
+    assert(atomic_load_explicit(&w->obj, memory_order_acquire) ==
+           (Exception)&v2);
+
+    // 2. Moving GC during `Managed` admission in `scalanative_catch` moves
+    //    `slot->roots[0]` from `&v2` to `&v3` WITHOUT updating `pinnedBlob`'s
+    //    interior `w->obj`; `scalanative_catch` must return `&v3`!
+    g_tlsMutatorState = GC_MutatorThreadState_Unmanaged;
+    g_tlsRelocFrom = &v2;
+    g_tlsRelocTo = &v3;
+    Exception caught = scalanative_catch(&w->unwindException);
+    g_tlsRelocFrom = NULL;
+    g_tlsRelocTo = NULL;
+    assert(g_tlsMutatorState == GC_MutatorThreadState_Managed);
+    assert(caught == (Exception)&v3);
+    assert(threadInFlightHead == NULL);
+    assert(runDynamicRootScan(NULL, NULL).totalNonNull == 0);
+
+#if defined(__SCALANATIVE_DELIMCC_MULTISHOT)
+    // 3a. Fast-exit when no continuation handler or boundary is active:
+    //     `escapeToContinuation` must return `false` without popping `slot`
+    //     or releasing `w`.
+    scalanative_continuation_exception_handler_clear();
+    g_tlsBoundaryActive = false;
+    w = simulateThrowSetup(&v1);
+    InFlightExceptionSlot *origSlot = threadInFlightHead;
+    assert(origSlot != NULL);
+    assert(!escapeToContinuation(w));
+    assert(threadInFlightHead == origSlot);
+    assert(atomic_load_explicit(&w->inFlight, memory_order_acquire));
+    assert(scalanative_catch(&w->unwindException) == (Exception)&v1);
+    assert(threadInFlightHead == NULL);
+
+    // 3b. Resumer continuation escape from `Unmanaged` with moving-GC
+    //     relocation (`&v1 -> &v2`) during `Managed` admission (embedded).
+    w = simulateThrowSetup(&v1);
+    g_tlsMutatorState = GC_MutatorThreadState_Unmanaged;
+    g_tlsRelocFrom = &v1;
+    g_tlsRelocTo = &v2;
+    jmp_buf resumerEnv;
+    volatile Exception resumerSlot = NULL;
+    ContinuationExceptionHandler ceh = {&resumerEnv, (Exception *)&resumerSlot};
+    scalanative_continuation_exception_handler_set(ceh);
+    if (SN_CONTINUATION_SETJMP(resumerEnv) == 0) {
+        (void)escapeToContinuation(w);
+        assert(!"unreachable: resumer escape must longjmp");
+    }
+    g_tlsRelocFrom = NULL;
+    g_tlsRelocTo = NULL;
+    assert(g_tlsMutatorState == GC_MutatorThreadState_Managed);
+    assert(resumerSlot == (Exception)&v2);
+    assert(threadInFlightHead == NULL);
+    assert(runDynamicRootScan(NULL, NULL).totalNonNull == 0);
+
+    // 3c. Boundary continuation escape from `Unmanaged` `HostException` with
+    //     moving-GC relocation (`&v2 -> &v3`) during `Managed` admission and
+    //     zero leaked `hostExceptions` / `customRoots`.
+    HostException *hostEx = calloc(1, sizeof(HostException));
+    assert(hostEx != NULL);
+    atomic_store_explicit(&hostEx->wrapper.obj, (Exception)&v2,
+                          memory_order_relaxed);
+    assert(scalanative_externalGC_addRoots((void *)&hostEx->wrapper.obj,
+                                           (void *)(&hostEx->wrapper.obj + 1)));
+    hostEx->wrapper.nativeAllocated = true;
+    hostEx->wrapper.hostException = true;
+    hostEx->next = hostExceptions;
+    hostExceptions = hostEx;
+
+    g_tlsMutatorState = GC_MutatorThreadState_Unmanaged;
+    g_tlsRelocFrom = &v2;
+    g_tlsRelocTo = &v3;
+    g_tlsBoundaryActive = true;
+    g_tlsBoundaryEscaped = NULL;
+    if (SN_CONTINUATION_SETJMP(g_tlsBoundaryEnv) == 0) {
+        (void)escapeToContinuation(&hostEx->wrapper);
+        assert(!"unreachable: boundary escape must longjmp");
+    }
+    g_tlsRelocFrom = NULL;
+    g_tlsRelocTo = NULL;
+    assert(g_tlsMutatorState == GC_MutatorThreadState_Managed);
+    assert(g_tlsBoundaryEscaped == (Exception)&v3);
+    assert(hostExceptions == NULL);
+    assert(g_tlsCustomRootCount == 0);
+    assert(scalanative_current_exception() == NULL);
+#endif
+}
+
 int main(void) {
     test_pre_alloc_admit_and_nested_catch();
     test_moving_gc_rethrow_refresh_and_cleanups();
@@ -461,7 +651,8 @@ int main(void) {
     test_deep_nesting_gt_8_unbounded();
     test_overflow_block_gt_64_slots();
     test_multithreaded_tsan_stress();
+    test_admit_and_alloc_relocation_of_embedded_wrapper();
     printf("EH_INFLIGHT_ROOT_TEST_PASS (preAlloc+admit+movingRethrow+"
-           "escapeReclaim+nest12+overflow76+4T_10k=OK)\n");
+           "escapeReclaim+nest12+overflow76+4T_10k+delimccEscape=OK)\n");
     return 0;
 }

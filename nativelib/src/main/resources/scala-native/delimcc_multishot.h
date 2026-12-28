@@ -73,6 +73,14 @@ void scalanative_continuation_exception_handler_set(
     ContinuationExceptionHandler handler);
 ContinuationExceptionHandler scalanative_continuation_exception_handler(void);
 
+/* True when an active multi-shot boundary handler can receive an escaping
+ * exception via `scalanative_continuation_exception_escape`. */
+bool scalanative_continuation_has_boundary_escape(void);
+
+/* True when either a resumed continuation handler or an enclosing multi-shot
+ * boundary handler can receive an escaping exception on the current thread. */
+bool scalanative_continuation_has_escape_target(void);
+
 /* Fallback escape route used by eh.c when _Unwind reaches end-of-stack and no
  * continuation exception handler is installed. Returns non-zero if escape was
  * handled (function does not return in that case), zero otherwise.

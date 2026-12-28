@@ -353,6 +353,23 @@ findMatchingTopInFlightSlot(const void *wrapper) {
     return NULL;
 }
 
+/* Prefer the GC-scanned `InFlightExceptionSlot` handle whenever one owns
+ * `wrapper`: an embedded `ExceptionWrapper` resides inside a raw `BlobArray`
+ * whose interior bytes are not rewritten if a moving GC relocates the owning
+ * `Throwable` independently (e.g. during `Managed` admission). */
+static inline Exception
+loadInFlightExceptionObj(const ExceptionWrapper *wrapper,
+                         const InFlightExceptionSlot *slot) {
+    if (slot != NULL) {
+        Exception rooted =
+            atomic_load_explicit(&slot->roots[0], memory_order_acquire);
+        if (rooted != NULL) {
+            return rooted;
+        }
+    }
+    return atomic_load_explicit(&wrapper->obj, memory_order_acquire);
+}
+
 static void ensureFallbackRootsRegistered(void) {
     int st = atomic_load_explicit(&fallbackRootsState, memory_order_acquire);
     if (st == 2)
@@ -600,8 +617,7 @@ void generic_exception_cleanup(_Unwind_Reason_Code code,
     ExceptionWrapper *exceptionWrapper = GetExceptionWrapper(exception);
     bool nativeAllocated = exceptionWrapper->nativeAllocated;
     InFlightExceptionSlot *slot = findMatchingTopInFlightSlot(exceptionWrapper);
-    Exception obj =
-        atomic_load_explicit(&exceptionWrapper->obj, memory_order_acquire);
+    Exception obj = loadInFlightExceptionObj(exceptionWrapper, slot);
     // Clear `roots[1]` BEFORE releasing/freeing `exceptionWrapper` so GC never
     // observes a freed or recycled wrapper address.
     if (slot != NULL) {
@@ -763,8 +779,7 @@ static inline Exception enterLandingPad(_Unwind_Exception *unwindException,
     scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
     ExceptionWrapper *exceptionWrapper = GetExceptionWrapper(unwindException);
     InFlightExceptionSlot *slot = findMatchingTopInFlightSlot(exceptionWrapper);
-    Exception exception =
-        atomic_load_explicit(&exceptionWrapper->obj, memory_order_acquire);
+    Exception exception = loadInFlightExceptionObj(exceptionWrapper, slot);
     // Clear `roots[1]` BEFORE releasing/freeing `exceptionWrapper`, and anchor
     // `cleanupSp` across `Exception_cleanup` so an escaping throw from
     // `onCatchHandler` is reclaimed cleanly at the outer landing pad.
@@ -812,6 +827,14 @@ static void reportUnhandledException(Exception obj, bool enterManaged,
     free(trace);
 }
 
+static _Unwind_Reason_Code
+unhandledAtEndOfStack(int version, _Unwind_Action actions,
+                      _Unwind_Exception_Class exceptionClass,
+                      _Unwind_Exception *unwindException,
+                      struct _Unwind_Context *context, void *parameter);
+__attribute__((noreturn)) static void
+unhandledException(ExceptionWrapper *exceptionWrapper);
+
 /* The automatic wrapper has already caught this exception while managed.
  * Its native host may retain the foreign exception through further collections.
  * No Scala hook may execute after ownership has been relinquished. The one
@@ -840,9 +863,17 @@ scalanative_leave_managed_and_throw(scalanative_thread_scope_t scope,
     scalanative_leave_managed(scope);
     _Unwind_Reason_Code code =
         _Unwind_RaiseException(&wrapper->unwindException);
+#if defined(__SCALANATIVE_DELIMCC_MULTISHOT)
+    if (code == _URC_END_OF_STACK &&
+        scalanative_continuation_has_escape_target()) {
+        _Unwind_ForcedUnwind(&wrapper->unwindException, unhandledAtEndOfStack,
+                             NULL);
+        unhandledException(wrapper);
+    }
+#endif
     // No host frame caught it, the wrapper still roots obj
     reportUnhandledException(
-        atomic_load_explicit(&wrapper->obj, memory_order_relaxed), true, code);
+        atomic_load_explicit(&wrapper->obj, memory_order_acquire), true, code);
     abort();
 }
 
@@ -850,13 +881,19 @@ scalanative_leave_managed_and_throw(scalanative_thread_scope_t scope,
 /* Escapes to the resumer of a continuation or to its boundary. Returns only if
  * there is no escape target, true if it released the wrapper. */
 static bool escapeToContinuation(ExceptionWrapper *exceptionWrapper) {
-    Exception obj =
-        atomic_load_explicit(&exceptionWrapper->obj, memory_order_acquire);
-    InFlightExceptionSlot *slot = findMatchingTopInFlightSlot(exceptionWrapper);
-    /* Inside a resumed continuation: hand the exception to the resumer. */
     ContinuationExceptionHandler ceh =
         scalanative_continuation_exception_handler();
-    if (ceh.env != NULL && ceh.exception_slot != NULL) {
+    bool hasResumer = ceh.env != NULL && ceh.exception_slot != NULL;
+    if (!hasResumer && !scalanative_continuation_has_boundary_escape()) {
+        return false;
+    }
+    /* Re-enter Managed BEFORE reading the handle or releasing the in-flight /
+     * external root so an STW moving collection observed during admission
+     * relocates the live root slot first. */
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+    InFlightExceptionSlot *slot = findMatchingTopInFlightSlot(exceptionWrapper);
+    Exception obj = loadInFlightExceptionObj(exceptionWrapper, slot);
+    if (hasResumer) {
         jmp_buf *env = ceh.env;
         *ceh.exception_slot = obj;
         scalanative_continuation_exception_handler_clear();
@@ -864,43 +901,43 @@ static bool escapeToContinuation(ExceptionWrapper *exceptionWrapper) {
         if (slot != NULL) {
             popSpecificInFlightSlot(slot);
         }
+        reclaimBypassedInFlightSlots((uintptr_t)env);
         releaseExceptionWrapper(exceptionWrapper);
         // Do not run exception cleanup; we're transferring to the resumer.
         SN_CONTINUATION_LONGJMP(*env, 1);
         __builtin_unreachable();
     }
-    // The escape does not return when a boundary handler exists (it jumps via
-    // `_lh_longjmp` onto a potentially disjoint continuation stack). Pop `slot`
-    // BEFORE calling `scalanative_continuation_exception_escape(obj)` (no
-    // safepoint occurs before entering Scala
-    // `scalanative_continuation_exception_to_failure`, whose stack map roots
-    // `obj`), and re-push `obj` ONLY if it returns 0 into `unhandledException`.
-    bool release = !exceptionWrapper->hostException;
+    // `scalanative_continuation_has_boundary_escape()` confirmed a valid
+    // boundary handler, so `scalanative_continuation_exception_escape(obj)`
+    // allocates `Failure(obj)` in Scala and jumps via `_lh_longjmp`. Release
+    // both `slot` and `exceptionWrapper` (including `HostException`) so no root
+    // or TLS node leaks across the boundary jump.
     if (slot != NULL) {
         popSpecificInFlightSlot(slot);
     }
-    if (release) {
-        releaseExceptionWrapper(exceptionWrapper);
-    }
+    releaseExceptionWrapper(exceptionWrapper);
     if (scalanative_continuation_exception_escape(obj)) {
         __builtin_unreachable();
     }
-    (void)pushInFlightExceptionRoot(obj, NULL,
-                                    (uintptr_t)__builtin_frame_address(0));
-    return release;
+    return true;
 }
 #endif
 
 /* Escapes to a continuation, if there is one, or aborts. */
 __attribute__((noreturn)) static void
 unhandledException(ExceptionWrapper *exceptionWrapper) {
-    Exception obj =
-        atomic_load_explicit(&exceptionWrapper->obj, memory_order_acquire);
+    bool hostException = exceptionWrapper->hostException;
     bool nativeAllocated = exceptionWrapper->nativeAllocated;
     bool released = false;
 #if defined(__SCALANATIVE_DELIMCC_MULTISHOT)
     released = escapeToContinuation(exceptionWrapper);
 #endif
+    InFlightExceptionSlot *slot = findMatchingTopInFlightSlot(exceptionWrapper);
+    Exception obj = loadInFlightExceptionObj(exceptionWrapper, slot);
+    if (hostException) {
+        reportUnhandledException(obj, !released, _URC_END_OF_STACK);
+        abort();
+    }
     // A released wrapper may already belong to another throw or be freed.
     if (!released) {
         generic_exception_cleanup(_URC_END_OF_STACK,
@@ -969,8 +1006,9 @@ throwToFirstHandler(_Unwind_Exception *unwindException) {
             continue;
         if (callSite.handlerType == 0)
             return;
-        unw_word_t sp;
-        unw_get_reg(&cursor, UNW_REG_SP, &sp);
+        unw_word_t sp = 0;
+        if (unw_get_reg(&cursor, UNW_REG_SP, &sp) != UNW_ESUCCESS)
+            return;
         unwindException->private_1 = 0;
         unwindException->private_2 = sp;
         // Only unw_* here: a host's unwinder may provide the _Unwind_* API
@@ -996,6 +1034,7 @@ __attribute__((noreturn)) void scalanative_throw(Exception obj) {
     InFlightExceptionSlot *slot = pushInFlightExceptionRoot(
         obj, NULL, (uintptr_t)__builtin_frame_address(0));
     ExceptionWrapper *exceptionWrapper = acquireExceptionWrapper(obj);
+    obj = atomic_load_explicit(&slot->roots[0], memory_order_acquire);
     slot->cleanupSp = 0U;
     exceptionWrapper->unwindException.exception_cleanup =
         generic_exception_cleanup;
@@ -1046,6 +1085,7 @@ scalanative_rethrow(Exception obj, _Unwind_Exception *unwindException,
     InFlightExceptionSlot *slot = pushInFlightExceptionRoot(
         obj, NULL, (uintptr_t)__builtin_frame_address(0));
     ExceptionWrapper *embedded = embeddedExceptionWrapper(obj);
+    obj = atomic_load_explicit(&slot->roots[0], memory_order_acquire);
     if (embedded == NULL || unwindException != &embedded->unwindException ||
         !atomic_compare_exchange_strong_explicit(
             &embedded->cleanupFrame, &frame, NULL, memory_order_relaxed,
