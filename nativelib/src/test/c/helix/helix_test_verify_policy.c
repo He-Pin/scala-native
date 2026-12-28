@@ -6335,16 +6335,10 @@ NOINLINE void test_rtti_inline_ref_bitmap(void) {
 //           Escalation (8M/1C .. 128G/64C Policy + Live Tight-Heap
 //           Verification)
 // =============================================================================
-NOINLINE static size_t test103PopulateOldBlobs(_Atomic(uintptr_t) *holderRoot,
-                                               size_t blobBytes,
-                                               uint32_t stopFreeR) {
-    const size_t maxSlots = 512U;
-    ArrayHeader *holder = (ArrayHeader *)scalanative_GC_alloc_array(
-        objArrayRtti, maxSlots, sizeof(HelixRef_t));
-    assert(holder != NULL);
-    helixStoreRef(holderRoot, holder);
-
-    size_t filled = 0U;
+NOINLINE static size_t test103TopUpOldBlobs(_Atomic(uintptr_t) *holderRoot,
+                                            size_t filled, size_t maxSlots,
+                                            size_t blobBytes,
+                                            uint32_t stopFreeR) {
     while (filled < maxSlots &&
            atomic_load_explicit(&helixHeap.freeRegionCount,
                                 memory_order_acquire) > stopFreeR) {
@@ -6358,6 +6352,38 @@ NOINLINE static size_t test103PopulateOldBlobs(_Atomic(uintptr_t) *holderRoot,
     }
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
     return filled;
+}
+
+NOINLINE static size_t test103PopulateOldBlobs(_Atomic(uintptr_t) *holderRoot,
+                                               size_t blobBytes,
+                                               uint32_t stopFreeR) {
+    const size_t maxSlots = 512U;
+    ArrayHeader *holder = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, maxSlots, sizeof(HelixRef_t));
+    assert(holder != NULL);
+    helixStoreRef(holderRoot, holder);
+    return test103TopUpOldBlobs(holderRoot, 0U, maxSlots, blobBytes, stopFreeR);
+}
+
+NOINLINE static void
+test103AllocateLiveSmallNursery(_Atomic(uintptr_t) *burstRoot,
+                                uint32_t liveRegions) {
+    const size_t chunkPayload = 4096U;
+    const size_t totalBytes = (size_t)liveRegions * helixHeap.regionSize;
+    const size_t count = (totalBytes / chunkPayload) + 4U;
+    ArrayHeader *holder = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, count, sizeof(HelixRef_t));
+    assert(holder != NULL);
+    helixStoreRef(burstRoot, holder);
+    for (size_t i = 0U; i < count; i++) {
+        ArrayHeader *chunk = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, chunkPayload, 1U);
+        assert(chunk != NULL);
+        ArrayHeader *hCur = (ArrayHeader *)helixLoadRef(burstRoot);
+        HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(hCur + 1);
+        helixStoreRef(&slots[i], chunk);
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
 }
 
 NOINLINE static void test103UnlinkHalfBlobs(_Atomic(uintptr_t) *holderRoot,
@@ -6548,8 +6574,42 @@ NOINLINE void test_starved_nursery_old_escalation_and_oom_bounds(void) {
                           memory_order_release);
     quiesceBgGcEnd();
 
+    // Top up any regions reclaimed by transient setup Old GC so free headroom
+    // above `reserveR` is strictly `<= 2` regions before unlinking half of Old.
+    if (atomic_load_explicit(&helixHeap.freeRegionCount, memory_order_acquire) >
+        reserveR + 2U) {
+        filled = test103TopUpOldBlobs(&t103HolderRoot, filled, 512U,
+                                      oneRegBlobBytes, reserveR + 1U);
+        scrubStackFrame();
+        while (atomic_load_explicit(&helixHeap.youngGcActive,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.bgYoungRunning,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.oldGcActive,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.bgOldRunning,
+                                    memory_order_acquire)) {
+            scalanative_GC_yield();
+            Helix_MicroYield();
+        }
+        quiesceBgGcBegin();
+        atomic_store_explicit(&helixHeap.oldTriggerMinRegions,
+                              helixHeap.maxRegions, memory_order_release);
+        atomic_store_explicit(&helixHeap.bgRequestOld, false,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                              memory_order_release);
+        quiesceBgGcEnd();
+    }
+
+    static _Atomic(uintptr_t) t103BurstRoot = 0;
+    scalanative_GC_add_roots(&t103BurstRoot, &t103BurstRoot + 1);
+
     // Unlink half the Old blobs (~40% dead Old) while leaving free <= reserve+2
-    // and only a tiny nursery, then drive small-TLAB allocations (`minReg==1`).
+    // and only a tiny nursery, then drive live small-TLAB allocations (`3`
+    // regions <= `starveCap`, exceeding the `<= 2`-region headroom above
+    // `reserveR` even when proactive Young GC runs continuously under
+    // `--nocache`) plus retired small-TLAB bursts (`minRegionsNeeded == 1U`).
     test103UnlinkHalfBlobs(&t103HolderRoot, filled);
     scrubStackFrame();
 
@@ -6558,7 +6618,8 @@ NOINLINE void test_starved_nursery_old_escalation_and_oom_bounds(void) {
     const uint64_t fullBefore =
         atomic_load_explicit(&helixHeap.fullGcCount, memory_order_acquire);
 
-    test103AllocateSmallBurst(6U);
+    test103AllocateLiveSmallNursery(&t103BurstRoot, 3U);
+    test103AllocateSmallBurst(2U);
 
     // The allocations need not wait for the collection that they asked for: on
     // a busy machine its thread may not have taken the request yet. Asked in
@@ -6584,6 +6645,8 @@ NOINLINE void test_starved_nursery_old_escalation_and_oom_bounds(void) {
     //    (a) Full-STW reclamation (`HelixFullGC.c`), and
     //    (b) healthy Young GC restoring `freePostY > healthyFloor`
     //        (`HelixYoungGC.c`).
+    atomic_store_explicit(&t103BurstRoot, 0U, memory_order_release);
+    scalanative_GC_remove_roots(&t103BurstRoot, &t103BurstRoot + 1);
     atomic_store_explicit(&t103HolderRoot, 0U, memory_order_release);
     scalanative_GC_remove_roots(&t103HolderRoot, &t103HolderRoot + 1);
     quiesceBgGcBegin();

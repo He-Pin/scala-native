@@ -1,6 +1,7 @@
 #ifndef HELIX_SYNC_PRIMITIVES_H
 #define HELIX_SYNC_PRIMITIVES_H
 
+#include "HelixLockdep.h"
 #include "shared/ThreadUtil.h"
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -96,19 +97,37 @@ helix_mutex_init(helix_mutex_t *m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
 }
 static inline void
 helix_mutex_destroy(helix_mutex_t *m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
-    DeleteCriticalSection(&m->raw);
+    if (HelixLockdep_RetireLock((const void *)m)) {
+        DeleteCriticalSection(&m->raw);
+    }
 }
 static inline void helix_mutex_lock(helix_mutex_t *m)
     HELIX_ACQUIRE(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
-    EnterCriticalSection(&m->raw);
+    if (HelixLockdep_BeforeLock((const void *)m, false, false)) {
+        EnterCriticalSection(&m->raw);
+        HelixLockdep_AfterLock((const void *)m, false, false, false);
+    }
 }
 static inline bool helix_mutex_tryLock(helix_mutex_t *m)
     HELIX_TRY_ACQUIRE(true, m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
-    return TryEnterCriticalSection(&m->raw) != 0;
+    // When `HELIX_LOCKDEP_ACTIVE` is enabled (`GC_HELIX_LOCKDEP != 0`), reject
+    // recursive tryLock on Win32 `CRITICAL_SECTION` (matching POSIX
+    // `pthread_mutex_trylock` `EBUSY`) without adding non-blocking tryLock
+    // edges to the lock-order wait graph.
+    if (HelixLockdep_IsHeld((const void *)m)) {
+        return false;
+    }
+    bool ok = TryEnterCriticalSection(&m->raw) != 0;
+    if (ok) {
+        HelixLockdep_AfterLock((const void *)m, true, false, false);
+    }
+    return ok;
 }
 static inline void helix_mutex_unlock(helix_mutex_t *m)
     HELIX_RELEASE(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
-    LeaveCriticalSection(&m->raw);
+    if (HelixLockdep_BeforeUnlock((const void *)m)) {
+        LeaveCriticalSection(&m->raw);
+    }
 }
 static inline void helix_cond_init(helix_cond_t *c) {
     InitializeConditionVariable(c);
@@ -122,7 +141,10 @@ static inline void helix_cond_broadcast(helix_cond_t *c) {
 }
 static inline void helix_cond_wait(helix_cond_t *c, helix_mutex_t *m)
     HELIX_REQUIRES(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
-    SleepConditionVariableCS(c, &m->raw, INFINITE);
+    if (HelixLockdep_BeforeCondWait((const void *)m)) {
+        SleepConditionVariableCS(c, &m->raw, INFINITE);
+        HelixLockdep_AfterCondWait((const void *)m);
+    }
 }
 static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
                                            uint64_t waitNs)
@@ -135,7 +157,10 @@ static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
                         ((waitNs % 1000000ULL) != 0ULL ? 1ULL : 0ULL);
         ms = ms64 > 0xFFFFFFFEULL ? 0xFFFFFFFEU : (DWORD)ms64;
     }
-    SleepConditionVariableCS(c, &m->raw, ms);
+    if (HelixLockdep_BeforeCondWait((const void *)m)) {
+        SleepConditionVariableCS(c, &m->raw, ms);
+        HelixLockdep_AfterCondWait((const void *)m);
+    }
 }
 static inline void helix_thread_join(thread_t t) {
     if (t != NULL) {
@@ -162,19 +187,30 @@ helix_mutex_init(helix_mutex_t *m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
 }
 static inline void
 helix_mutex_destroy(helix_mutex_t *m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
-    pthread_mutex_destroy(&m->raw);
+    if (HelixLockdep_RetireLock((const void *)m)) {
+        pthread_mutex_destroy(&m->raw);
+    }
 }
 static inline void helix_mutex_lock(helix_mutex_t *m)
     HELIX_ACQUIRE(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
-    pthread_mutex_lock(&m->raw);
+    if (HelixLockdep_BeforeLock((const void *)m, false, false)) {
+        pthread_mutex_lock(&m->raw);
+        HelixLockdep_AfterLock((const void *)m, false, false, false);
+    }
 }
 static inline bool helix_mutex_tryLock(helix_mutex_t *m)
     HELIX_TRY_ACQUIRE(true, m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
-    return pthread_mutex_trylock(&m->raw) == 0;
+    bool ok = pthread_mutex_trylock(&m->raw) == 0;
+    if (ok) {
+        HelixLockdep_AfterLock((const void *)m, true, false, false);
+    }
+    return ok;
 }
 static inline void helix_mutex_unlock(helix_mutex_t *m)
     HELIX_RELEASE(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
-    pthread_mutex_unlock(&m->raw);
+    if (HelixLockdep_BeforeUnlock((const void *)m)) {
+        pthread_mutex_unlock(&m->raw);
+    }
 }
 static inline void helix_cond_init(helix_cond_t *c) {
     memset(c, 0, sizeof(*c));
@@ -191,7 +227,10 @@ static inline void helix_cond_broadcast(helix_cond_t *c) {
 }
 static inline void helix_cond_wait(helix_cond_t *c, helix_mutex_t *m)
     HELIX_REQUIRES(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
-    pthread_cond_wait(c, &m->raw);
+    if (HelixLockdep_BeforeCondWait((const void *)m)) {
+        pthread_cond_wait(c, &m->raw);
+        HelixLockdep_AfterCondWait((const void *)m);
+    }
 }
 static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
                                            uint64_t waitNs)
@@ -210,7 +249,10 @@ static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
         ts.tv_sec += 1;
         ts.tv_nsec -= 1000000000L;
     }
-    pthread_cond_timedwait(c, &m->raw, &ts);
+    if (HelixLockdep_BeforeCondWait((const void *)m)) {
+        pthread_cond_timedwait(c, &m->raw, &ts);
+        HelixLockdep_AfterCondWait((const void *)m);
+    }
 }
 static inline void helix_thread_join(thread_t t) { pthread_join(t, NULL); }
 
@@ -248,5 +290,37 @@ static inline void Helix_MicroYield(void) {
     thread_yield();
 #endif
 }
+
+#if HELIX_LOCKDEP_ACTIVE && !defined(HELIX_LOCKDEP_IMPLEMENTATION)
+// `ThreadUtil.h` `mutex_t` (`gcCycleLock`, `regionLock`, `customRootsLock`,
+// `weakSlotsLock`) is explicitly initialized with `PTHREAD_MUTEX_RECURSIVE` /
+// Win32 `CreateMutex`, so pass `allowRecursive = true`.
+static inline bool helix_tracked_shared_mutex_lock(mutex_t *m) {
+    if (!HelixLockdep_BeforeLock((const void *)m, false, true)) {
+        return false;
+    }
+    bool ok = mutex_lock(m);
+    if (ok) {
+        HelixLockdep_AfterLock((const void *)m, false, false, true);
+    }
+    return ok;
+}
+static inline bool helix_tracked_shared_mutex_tryLock(mutex_t *m) {
+    bool ok = mutex_tryLock(m);
+    if (ok) {
+        HelixLockdep_AfterLock((const void *)m, true, false, true);
+    }
+    return ok;
+}
+static inline bool helix_tracked_shared_mutex_unlock(mutex_t *m) {
+    if (!HelixLockdep_BeforeUnlock((const void *)m)) {
+        return false;
+    }
+    return mutex_unlock(m);
+}
+#define mutex_lock(m) helix_tracked_shared_mutex_lock(m)
+#define mutex_tryLock(m) helix_tracked_shared_mutex_tryLock(m)
+#define mutex_unlock(m) helix_tracked_shared_mutex_unlock(m)
+#endif
 
 #endif // HELIX_SYNC_PRIMITIVES_H

@@ -329,6 +329,10 @@ static void *allocFromBufferOrNewRegion(
 
 static inline size_t helixTlabTargetSize(const HelixHeap *heap,
                                          const HelixAllocBuffer *tlab) {
+    if (UNLIKELY(atomic_load_explicit(&heap->nocacheEnabled,
+                                      memory_order_relaxed))) {
+        return HELIX_ALLOC_BITMAP_WORD_BYTES;
+    }
     size_t target = heap->tlabMinRefillSize;
     if (tlab != NULL && tlab->nextPlabSize >= heap->tlabMinRefillSize) {
         target = tlab->nextPlabSize;
@@ -342,7 +346,8 @@ static inline size_t helixTlabTargetSize(const HelixHeap *heap,
 static inline void helixTlabAdvanceSize(const HelixHeap *heap,
                                         HelixAllocBuffer *tlab,
                                         size_t currentTarget) {
-    if (tlab == NULL)
+    if (tlab == NULL || UNLIKELY(atomic_load_explicit(&heap->nocacheEnabled,
+                                                      memory_order_relaxed)))
         return;
     size_t base = currentTarget < heap->tlabMinRefillSize
                       ? heap->tlabMinRefillSize
@@ -640,6 +645,17 @@ static void recordAllocationPublish(HelixHeap *heap, MutatorThread *self,
     }
     if (UNLIKELY(HelixAllocProfile_IsEnabled())) {
         HelixAllocProfile_OnSlowAlloc(self, obj, rtti, alignedSize, usedTlab);
+    }
+    if (UNLIKELY(atomic_load_explicit(&heap->nocacheEnabled,
+                                      memory_order_relaxed))) {
+        atomic_fetch_add_explicit(&heap->nocacheSlowAllocs, 1ULL,
+                                  memory_order_relaxed);
+        if (self != NULL && self->tlab.limit > self->tlab.cursor) {
+            if (self->tlabSampleEnd < self->tlab.limit) {
+                self->tlabSampleEnd = self->tlab.limit;
+            }
+            self->tlab.limit = self->tlab.cursor;
+        }
     }
 }
 
@@ -1408,6 +1424,7 @@ static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap) {
 }
 
 __attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap) {
+    HelixLockdep_AssertNoLocksHeld("HelixHeap_ThrowOutOfMemory");
     HelixFootprint_MaybePrintOnOom();
     // Managed code runs below this frame from here on.
     if (currentMutatorThread != NULL)
@@ -2016,19 +2033,50 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         tlab->regionId = UINT32_MAX;
     }
 
+    // Wave K3: Zero-fast-path-cost ragged SATB soft-handshake poll on TLAB
+    // refill / clamped slow path. Active Managed mutators drain their local
+    // SATB buffer without global STW / mprotect traps.
+    HelixBarrier_PollSatbHandshake(heap, self);
+
     if (UNLIKELY(self != NULL && self->tlabSampleEnd > tlab->limit)) {
-        void *sampledPtr =
-            HelixAllocProfile_TryAdvanceClampedTlab(heap, self, alignedSize);
-        if (sampledPtr != NULL) {
-            *outUsedTlab = true;
-            return sampledPtr;
+        if (HelixAllocProfile_IsEnabled()) {
+            void *sampledPtr = HelixAllocProfile_TryAdvanceClampedTlab(
+                heap, self, alignedSize);
+            if (sampledPtr != NULL) {
+                if (UNLIKELY(atomic_load_explicit(&heap->nocacheEnabled,
+                                                  memory_order_relaxed))) {
+                    HelixCollector_CheckTriggers(heap);
+                }
+                *outUsedTlab = true;
+                return sampledPtr;
+            }
+        } else {
+            uintptr_t cur = __atomic_load_n(&tlab->cursor, __ATOMIC_RELAXED);
+            uintptr_t realEnd = self->tlabSampleEnd;
+            bool regionOk =
+                (tlab->regionId == UINT32_MAX) ||
+                (atomic_load_explicit(
+                     (_Atomic(uint8_t) *)&heap->csetTable[tlab->regionId],
+                     memory_order_relaxed) == HELIX_CSET_NONE);
+            if (!regionOk || cur == 0U || realEnd <= cur) {
+                self->tlabSampleEnd = 0U;
+            } else if (alignedSize <= (size_t)(realEnd - cur)) {
+                uintptr_t nextCur = cur + alignedSize;
+                __atomic_store_n(&tlab->cursor, nextCur, __ATOMIC_RELAXED);
+                if (UNLIKELY(atomic_load_explicit(&heap->nocacheEnabled,
+                                                  memory_order_relaxed))) {
+                    tlab->limit = nextCur;
+                    self->tlabSampleEnd = realEnd > nextCur ? realEnd : 0U;
+                    HelixCollector_CheckTriggers(heap);
+                } else {
+                    tlab->limit = realEnd;
+                    self->tlabSampleEnd = 0U;
+                }
+                *outUsedTlab = true;
+                return (void *)cur;
+            }
         }
     }
-
-    // Wave K3: Zero-fast-path-cost ragged SATB soft-handshake poll on TLAB
-    // refill slow path (~once per 32 KiB allocation). Active Managed mutators
-    // drain their local SATB buffer without global STW / mprotect traps.
-    HelixBarrier_PollSatbHandshake(heap, self);
 
     size_t baseRefill = heap->tlabRefillSize;
     bool tlabValid = (tlab != NULL && tlab->regionId != UINT32_MAX &&
@@ -2933,6 +2981,11 @@ NOINLINE void *HelixHeap_AllocRawPtrBox(HelixHeap *heap, Rtti *rtti,
     if (UNLIKELY(HelixAllocProfile_IsEnabled())) {
         HelixAllocProfile_OnSlowAlloc(currentMutatorThread, obj, rtti,
                                       alignedSize, false);
+    }
+    if (UNLIKELY(atomic_load_explicit(&heap->nocacheEnabled,
+                                      memory_order_relaxed))) {
+        atomic_fetch_add_explicit(&heap->nocacheSlowAllocs, 1ULL,
+                                  memory_order_relaxed);
     }
     return (void *)obj;
 }

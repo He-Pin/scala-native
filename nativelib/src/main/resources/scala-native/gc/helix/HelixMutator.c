@@ -50,14 +50,29 @@ void HelixMutatorThreads_Init(void) { rwlock_init(&mutatorThreadsLock); }
 void HelixMutator_MarkInternalGCThread(void) { helixIsInternalGCThread = true; }
 
 void HelixMutatorThreads_LockRead(void) {
-    rwlock_lockRead(&mutatorThreadsLock);
+    if (HelixLockdep_BeforeLock((const void *)&mutatorThreadsLock, true,
+                                false)) {
+        bool locked = rwlock_lockRead(&mutatorThreadsLock);
+        (void)locked;
+        assert(locked);
+        HelixLockdep_AfterLock((const void *)&mutatorThreadsLock, false, true,
+                               false);
+    }
 }
 
 void HelixMutatorThreads_UnlockRead(void) {
-    rwlock_unlockRead(&mutatorThreadsLock);
+    if (HelixLockdep_BeforeUnlock((const void *)&mutatorThreadsLock)) {
+        bool unlocked = rwlock_unlockRead(&mutatorThreadsLock);
+        (void)unlocked;
+        assert(unlocked);
+    }
 }
 
 void HelixMutatorThreads_LockWrite(void) {
+    if (!HelixLockdep_BeforeLock((const void *)&mutatorThreadsLock, false,
+                                 false)) {
+        return;
+    }
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     atomic_fetch_add_explicit(&HelixSynchronizer_lifecycleWaiters, 1,
                               memory_order_relaxed);
@@ -65,6 +80,8 @@ void HelixMutatorThreads_LockWrite(void) {
     bool locked = rwlock_lockWrite(&mutatorThreadsLock);
     (void)locked;
     assert(locked);
+    HelixLockdep_AfterLock((const void *)&mutatorThreadsLock, false, false,
+                           false);
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     atomic_fetch_sub_explicit(&HelixSynchronizer_lifecycleWaiters, 1,
                               memory_order_release);
@@ -72,9 +89,11 @@ void HelixMutatorThreads_LockWrite(void) {
 }
 
 void HelixMutatorThreads_UnlockWrite(void) {
-    bool unlocked = rwlock_unlockWrite(&mutatorThreadsLock);
-    (void)unlocked;
-    assert(unlocked);
+    if (HelixLockdep_BeforeUnlock((const void *)&mutatorThreadsLock)) {
+        bool unlocked = rwlock_unlockWrite(&mutatorThreadsLock);
+        (void)unlocked;
+        assert(unlocked);
+    }
 }
 
 void scalanative_helix_push_stack_roots(HelixStackRootFrame *frame,
@@ -407,6 +426,14 @@ uintptr_t HelixMutatorThread_AlignTlabForSnapshot(MutatorThread *thread,
             HelixHeap_GranuleIndex(&helixHeap, aligned));
         if (UNLIKELY(HelixAllocProfile_IsEnabled())) {
             HelixAllocProfile_ClampFreshTlab(thread);
+        }
+        if (UNLIKELY(atomic_load_explicit(&helixHeap.nocacheEnabled,
+                                          memory_order_relaxed)) &&
+            thread->tlab.limit > thread->tlab.cursor) {
+            if (thread->tlabSampleEnd < thread->tlab.limit) {
+                thread->tlabSampleEnd = thread->tlab.limit;
+            }
+            thread->tlab.limit = thread->tlab.cursor;
         }
     }
 #if GC_METRICS_ENABLED
@@ -873,6 +900,7 @@ void HelixMutatorThread_Delete(MutatorThread *self) {
         currentMutatorThread = NULL;
     }
     HelixMutatorThread_Dispose(self);
+    HelixLockdep_AssertNoLocksHeld("HelixMutatorThread_Delete");
 }
 
 // Must stay NOINLINE so LTO never hoists `&sp` above caller register spill

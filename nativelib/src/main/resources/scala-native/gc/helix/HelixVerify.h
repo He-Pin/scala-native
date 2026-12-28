@@ -26,6 +26,10 @@
 //   - GC_HELIX_STRESS_EVAC=1      Aggressive Young/Old concurrent evacuation
 //   - GC_HELIX_RACE_JITTER=1      Opt-in micro-chaos yields at concurrent race
 //                                 windows (`HELIX_RACE_POINT`) for TSan/ASan
+//   - GC_HELIX_NOCACHE=1          Slow-path direct-through stress mode: clamps
+//                                 TLAB fast-path bumps and bypasses hotFreeMag
+//   - GC_HELIX_LOCKDEP=0|1|strict Online transitive lock-order & boundary check
+//                                 (active under -DGC_ASSERTIONS)
 //   - GC_HELIX_STRESS=aggressive  Chaos mode: auto-arms VERIFY + CHECKMARK +
 //                                 QUARANTINE(8, PROT_NONE) + STRESS_EVAC +
 //                                 RACE_JITTER, evacuates all unpinned Old
@@ -66,6 +70,9 @@ size_t HelixVerify_ExplainRegionRetention(HelixHeap *heap, uint32_t regionId,
 void HelixVerify_SetQuarantine(HelixHeap *heap, uint32_t cap, bool protNone);
 void HelixVerify_SetStressEvac(HelixHeap *heap, bool enabled);
 void HelixVerify_SetRaceJitter(HelixHeap *heap, bool enabled);
+void HelixVerify_SetNocache(HelixHeap *heap, bool enabled);
+bool HelixVerify_IsNocache(const HelixHeap *heap);
+uint64_t HelixVerify_GetNocacheSlowAllocs(const HelixHeap *heap);
 void HelixVerify_SetStressMode(HelixHeap *heap, HelixStressMode mode);
 
 // Capture up to `maxFrames` (clamped to 16) call-stack return addresses (mixed

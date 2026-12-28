@@ -980,6 +980,7 @@ typedef struct HelixHeap {
     atomic_bool checkmarkEnabled;
     atomic_bool stressEvacEnabled;
     atomic_bool raceJitterEnabled;
+    atomic_bool nocacheEnabled;
     atomic_bool quarantineProtNone;
     atomic_bool oomHprofDumpTaken;
     _Atomic(uint8_t) stressMode;
@@ -1009,6 +1010,7 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t histogramPrints;
     atomic_uint_fast64_t quarantinePoisonedCount;
     atomic_uint_fast64_t racePointsHit;
+    atomic_uint_fast64_t nocacheSlowAllocs;
     atomic_uint_fast64_t stressUniqueTriggers;
     atomic_uint_fast64_t stressUniqueSkipped;
     atomic_uint_fast32_t stressUniqueOccupied;

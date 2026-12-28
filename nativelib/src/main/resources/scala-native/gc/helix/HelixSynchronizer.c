@@ -1494,6 +1494,7 @@ static void prepareFork(void) {
 static void afterForkParent(void) {}
 
 static void afterForkChild(void) {
+    HelixLockdep_AfterForkChild();
     helix_mutex_init(&synchronizerLock);
     helixStwStatsAfterForkChild();
     HelixTrace_AfterForkChild();

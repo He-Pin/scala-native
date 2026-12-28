@@ -455,5 +455,7 @@ void test_demand_trap_arm_sse2_filter_and_young_oom_abort(void);
 void test_page_centric_edge_buf_and_span_ring_assist(void);
 void test_rtti_inline_ref_bitmap(void);
 void test_starved_nursery_old_escalation_and_oom_bounds(void);
+void test_lockdep_detects_cycles_recursion_and_boundary_leaks(void);
+void test_nocache_slow_path_direct_through_concurrent(void);
 
 #endif // HELIX_TEST_COMMON_H

@@ -6,6 +6,16 @@
 // bytes as randomized allocation, barrier, pinning, leaf, humongous, and
 // multi-phase Young/Old/Full GC state transitions while asserting end-to-end
 // heap & object-graph integrity on every step.
+//
+// Swarm & Non-Vacuous Reachability Invariants:
+// - Each fuzz input derives a deterministic 64-bit `swarmMask` (mixed with
+//   `HELIX_FUZZ_SWARM_SEED` and `inputSeq`, or pinned for exact standalone
+//   single-file crash replay via `HELIX_FUZZ_FIXED_SWARM_MASK=0x...` printed by
+//   `HELIX_FUZZ_LOG_SWARM=1`) that selectively enables/disables optional
+//   feature subsets and slow-path `GC_HELIX_NOCACHE` toggling.
+// - `FuzzReachTracker` records post-initialization execution milestones and
+//   fails closed (`_Exit(86)`) when `HELIX_FUZZ_REQUIRE_REACH=1` if the fuzz
+//   campaign was vacuous or missed required GC/barrier/large/nocache paths.
 // =============================================================================
 
 #define _GNU_SOURCE
@@ -13,6 +23,7 @@
 #undef NDEBUG
 #endif
 #include <assert.h>
+#include <inttypes.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <stdatomic.h>
@@ -30,12 +41,14 @@
 #include "gc/shared/ScalaNativeGC.h"
 #include "gc/shared/GCHooks.h"
 #include "gc/helix/HelixConstants.h"
+#include "gc/helix/HelixLockdep.h"
 #include "gc/helix/HelixObject.h"
 #include "gc/helix/HelixHeap.h"
 #include "gc/helix/HelixBarrier.h"
 #include "gc/helix/HelixMutator.h"
 #include "gc/helix/HelixCollector.h"
 #include "gc/helix/HelixCollectorInternal.h"
+#include "gc/helix/HelixVerify.h"
 
 // Minimal standalone runtime stubs (matching helix/helix_test_common.c)
 SN_ThreadLocal ThreadInfo currentThreadInfo = {0};
@@ -102,6 +115,104 @@ typedef struct FuzzObjArray {
     HelixRef_t data[1];
 } FuzzObjArray;
 
+typedef struct FuzzReachTracker {
+    _Atomic(uint64_t) inputsRun;
+    _Atomic(uint64_t) opsExecuted;
+    _Atomic(uint64_t) youngGcReached;
+    _Atomic(uint64_t) oldGcReached;
+    _Atomic(uint64_t) fullGcReached;
+    _Atomic(uint64_t) barriersReached;
+    _Atomic(uint64_t) largeAllocReached;
+    _Atomic(uint64_t) weakOrPinReached;
+    _Atomic(uint64_t) nocacheReached;
+} FuzzReachTracker;
+
+static FuzzReachTracker g_fuzzReach;
+static uint64_t g_fuzzSwarmSeed = 0x9E3779B97F4A7C15ULL;
+static uint64_t g_fuzzFixedSwarmMask = 0ULL;
+static bool g_fuzzHasFixedSwarmMask = false;
+static bool g_fuzzLogSwarm = false;
+static bool g_fuzzRequireReach = false;
+static bool g_fuzzForceVacuousTest = false;
+static bool g_fuzzBootNocache = false;
+static _Atomic(uint64_t) g_fuzzLastSwarmMask = 0ULL;
+
+static void fuzzResetReachTracker(void) {
+    atomic_store_explicit(&g_fuzzReach.inputsRun, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&g_fuzzReach.opsExecuted, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&g_fuzzReach.youngGcReached, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&g_fuzzReach.oldGcReached, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&g_fuzzReach.fullGcReached, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&g_fuzzReach.barriersReached, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&g_fuzzReach.largeAllocReached, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&g_fuzzReach.weakOrPinReached, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&g_fuzzReach.nocacheReached, 0ULL,
+                          memory_order_relaxed);
+}
+
+static inline uint64_t fuzzSplitMix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31U);
+}
+
+static uint64_t fuzzDeriveSwarmMask(const uint8_t *data, size_t size,
+                                    uint64_t inputSeq) {
+    if (g_fuzzHasFixedSwarmMask) {
+        uint64_t m =
+            g_fuzzFixedSwarmMask | (1ULL << 0U) | (1ULL << 5U) | (1ULL << 9U);
+        if ((m & ((1ULL << 6U) | (1ULL << 7U) | (1ULL << 8U) |
+                  (1ULL << 15U))) == 0ULL) {
+            m |= (1ULL << 6U);
+        }
+        return m;
+    }
+    // Every 8th input enables the full 16-op feature matrix + periodic nocache
+    // so short deterministic CI corpus runs also cover every subsystem, while
+    // the remaining 7/8 inputs apply per-seed 64-bit swarm subset masking.
+    uint64_t h = 0xCBF29CE484222325ULL ^ g_fuzzSwarmSeed;
+    size_t prefix = size < 8U ? size : 8U;
+    for (size_t i = 0U; i < prefix; i++) {
+        h ^= (uint64_t)data[i];
+        h *= 0x100000001B3ULL;
+    }
+    h = fuzzSplitMix64(h ^ (inputSeq * 0xD6E8FEB86659FD93ULL));
+    if ((inputSeq & 7ULL) == 0ULL) {
+        uint64_t full = 0xFFFFULL;
+        if ((inputSeq & 15ULL) == 0ULL) {
+            full |= (1ULL << 16U); // slow-path nocache stress bit
+        }
+        return full | (h & ~0x1FFFFULL);
+    }
+    // Always keep base node alloc (0), root drop (5), root verify (9), and at
+    // least one collection op (6, 7, 8, or 15) active in every swarm
+    // configuration.
+    uint64_t m = h | (1ULL << 0U) | (1ULL << 5U) | (1ULL << 9U);
+    if ((m & ((1ULL << 6U) | (1ULL << 7U) | (1ULL << 8U) | (1ULL << 15U))) ==
+        0ULL) {
+        m |= (1ULL << (6U + (uint32_t)((h >> 20U) % 3U)));
+    }
+    return m;
+}
+
+static inline uint8_t fuzzSelectSwarmOp(uint8_t rawByte, uint64_t swarmMask) {
+    uint8_t base = rawByte & 15U;
+    for (uint8_t step = 0U; step < 16U; step++) {
+        uint8_t cand = (uint8_t)((base + step) & 15U);
+        if ((swarmMask & (1ULL << cand)) != 0ULL) {
+            return cand;
+        }
+    }
+    return 0U;
+}
+
 static SN_ThreadLocal jmp_buf *fuzzOomJmp = NULL;
 void *scalanative_createOutOfMemoryError(void) {
     return scalanative_GC_alloc_small(fuzzNodeRtti, sizeof(FuzzNode));
@@ -151,9 +262,59 @@ static void fuzzShutdownAtExit(void) {
     if (!fuzzInitialized) {
         return;
     }
+    uint64_t inputs =
+        atomic_load_explicit(&g_fuzzReach.inputsRun, memory_order_acquire);
+    uint64_t ops =
+        atomic_load_explicit(&g_fuzzReach.opsExecuted, memory_order_acquire);
+    uint64_t young =
+        atomic_load_explicit(&g_fuzzReach.youngGcReached, memory_order_acquire);
+    uint64_t old =
+        atomic_load_explicit(&g_fuzzReach.oldGcReached, memory_order_acquire);
+    uint64_t full =
+        atomic_load_explicit(&g_fuzzReach.fullGcReached, memory_order_acquire);
+    uint64_t barriers = atomic_load_explicit(&g_fuzzReach.barriersReached,
+                                             memory_order_acquire);
+    uint64_t large = atomic_load_explicit(&g_fuzzReach.largeAllocReached,
+                                          memory_order_acquire);
+    uint64_t weakPin = atomic_load_explicit(&g_fuzzReach.weakOrPinReached,
+                                            memory_order_acquire);
+    uint64_t nocache =
+        atomic_load_explicit(&g_fuzzReach.nocacheReached, memory_order_acquire);
+    uint64_t lastMask =
+        atomic_load_explicit(&g_fuzzLastSwarmMask, memory_order_acquire);
+
+    fprintf(stderr,
+            "[HelixFuzzReach] inputs=%" PRIu64 " ops=%" PRIu64 " young=%" PRIu64
+            " old=%" PRIu64 " full=%" PRIu64 " barriers=%" PRIu64
+            " large=%" PRIu64 " weak_pin=%" PRIu64 " nocache=%" PRIu64
+            " swarm_seed=%" PRIu64 " last_swarm_mask=0x%016" PRIx64 "\n",
+            inputs, ops, young, old, full, barriers, large, weakPin, nocache,
+            g_fuzzSwarmSeed, lastMask);
+    fflush(stderr);
+
     scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
     HelixHeap_Shutdown(&helixHeap);
     fuzzInitialized = false;
+
+    if (g_fuzzRequireReach) {
+        if (g_fuzzForceVacuousTest || inputs == 0ULL || ops == 0ULL ||
+            young == 0ULL || old == 0ULL || full == 0ULL || barriers == 0ULL ||
+            large == 0ULL || weakPin == 0ULL || nocache == 0ULL) {
+            fprintf(stderr,
+                    "FAIL [HelixFuzzReach]: vacuous or incomplete fuzz "
+                    "reachability under HELIX_FUZZ_REQUIRE_REACH=1 "
+                    "(force_vacuous=%d)\n",
+                    (int)g_fuzzForceVacuousTest);
+            fflush(stderr);
+            _Exit(86);
+        }
+    }
+}
+
+static bool fuzzParseBoolEnv(const char *name) {
+    const char *v = getenv(name);
+    return v != NULL && (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 ||
+                         strcmp(v, "TRUE") == 0 || strcmp(v, "yes") == 0);
 }
 
 static void initFuzzRuntimeOnce(void) {
@@ -164,6 +325,28 @@ static void initFuzzRuntimeOnce(void) {
     setenv("GC_MAXIMUM_HEAP_SIZE", "32M", 1);
     setenv("GC_HELIX_REGION_SIZE", "256K", 1);
     setenv("GC_NPROCS", "2", 1);
+
+    const char *seedEnv = getenv("HELIX_FUZZ_SWARM_SEED");
+    if (seedEnv != NULL && seedEnv[0] != '\0') {
+        char *endp = NULL;
+        unsigned long long parsed = strtoull(seedEnv, &endp, 0);
+        if (endp != seedEnv && *endp == '\0') {
+            g_fuzzSwarmSeed = (uint64_t)parsed;
+        }
+    }
+    const char *fixedMaskEnv = getenv("HELIX_FUZZ_FIXED_SWARM_MASK");
+    if (fixedMaskEnv != NULL && fixedMaskEnv[0] != '\0') {
+        char *endp = NULL;
+        unsigned long long parsed = strtoull(fixedMaskEnv, &endp, 0);
+        if (endp != fixedMaskEnv && *endp == '\0') {
+            g_fuzzFixedSwarmMask = (uint64_t)parsed;
+            g_fuzzHasFixedSwarmMask = true;
+        }
+    }
+    g_fuzzLogSwarm = fuzzParseBoolEnv("HELIX_FUZZ_LOG_SWARM");
+    g_fuzzRequireReach = fuzzParseBoolEnv("HELIX_FUZZ_REQUIRE_REACH");
+    g_fuzzForceVacuousTest = fuzzParseBoolEnv("HELIX_FUZZ_FORCE_VACUOUS_TEST");
+    fuzzResetReachTracker();
 
 #ifdef USES_COMPACT_CLASS_REF
     memset(__scalanative_class_base, 0, sizeof(__scalanative_class_base));
@@ -195,6 +378,7 @@ static void initFuzzRuntimeOnce(void) {
     fuzzObjArrRtti->rt.flags = RTTI_FLAG_IS_ARRAY | RTTI_ARRAY_SCAN_REFERENCES;
 
     scalanative_GC_init();
+    g_fuzzBootNocache = HelixVerify_IsNocache(&helixHeap);
     currentThreadInfo.isInitialized = true;
     for (uint32_t i = 0U; i < FUZZ_ROOT_SLOTS; i++) {
         atomic_init(&fuzzRoots[i], 0U);
@@ -236,6 +420,9 @@ int LLVMFuzzerInitialize(int *argc, char ***argv) {
     storeRoot(0U, NULL);
     (void)HelixCollector_CollectFullSTW(&helixHeap, true, false);
     HelixMutatorThread_ReturnToHost(currentMutatorThread);
+    // Reset reachability counters strictly AFTER pre-warm so pre-warm never
+    // satisfies `HELIX_FUZZ_REQUIRE_REACH=1` vacuously.
+    fuzzResetReachTracker();
     return 0;
 }
 
@@ -306,7 +493,29 @@ static void verifyAllRoots(void) {
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     initFuzzRuntimeOnce();
+    uint64_t inputSeq = atomic_fetch_add_explicit(&g_fuzzReach.inputsRun, 1ULL,
+                                                  memory_order_relaxed) +
+                        1ULL;
+    uint64_t swarmMask = fuzzDeriveSwarmMask(data, size, inputSeq);
+    atomic_store_explicit(&g_fuzzLastSwarmMask, swarmMask,
+                          memory_order_release);
+    if (g_fuzzLogSwarm) {
+        fprintf(stderr,
+                "[HelixFuzzReplay] input=%" PRIu64 " swarm_seed=%" PRIu64
+                " HELIX_FUZZ_FIXED_SWARM_MASK=0x%016" PRIx64 "\n",
+                inputSeq, g_fuzzSwarmSeed, swarmMask);
+    }
+
     HelixMutatorThread_Admit(currentMutatorThread);
+    const bool enableInputNocache =
+        g_fuzzBootNocache || ((swarmMask & (1ULL << 16U)) != 0ULL);
+    if (enableInputNocache != HelixVerify_IsNocache(&helixHeap)) {
+        HelixVerify_SetNocache(&helixHeap, enableInputNocache);
+    }
+    if (enableInputNocache) {
+        atomic_fetch_add_explicit(&g_fuzzReach.nocacheReached, 1ULL,
+                                  memory_order_relaxed);
+    }
 
     jmp_buf oomBuf;
     fuzzOomJmp = &oomBuf;
@@ -314,10 +523,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         size_t pos = 0U;
         size_t ops = 0U;
         while (pos + 2U <= size && ops < 80U) {
-            uint8_t op = data[pos++] % 16U;
+            uint8_t op = fuzzSelectSwarmOp(data[pos++], swarmMask);
             uint8_t a = data[pos++] % FUZZ_ROOT_SLOTS;
             uint8_t b = (pos < size) ? (data[pos++] % FUZZ_ROOT_SLOTS) : 0U;
             ops++;
+            atomic_fetch_add_explicit(&g_fuzzReach.opsExecuted, 1ULL,
+                                      memory_order_relaxed);
 
             switch (op) {
             case 0: { // Alloc normal FuzzNode
@@ -342,6 +553,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                     FuzzNode *owner = (FuzzNode *)curA;
                     scalanative_GC_helix_atomic_store_ref(&owner->leaf, ba,
                                                           __ATOMIC_RELEASE);
+                    atomic_fetch_add_explicit(&g_fuzzReach.barriersReached,
+                                              1ULL, memory_order_relaxed);
                 } else {
                     storeRoot(a, ba);
                     fuzzRootTags[a] = 0U;
@@ -356,6 +569,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 ba->data[len - 1U] = 0xA5U;
                 storeRoot(a, ba);
                 fuzzRootTags[a] = 0U;
+                atomic_fetch_add_explicit(&g_fuzzReach.largeAllocReached, 1ULL,
+                                          memory_order_relaxed);
                 break;
             }
             case 3: { // Mutate node->next via real SATB + card write barrier
@@ -369,6 +584,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                     FuzzNode *na = (FuzzNode *)curA;
                     scalanative_GC_helix_atomic_store_ref(&na->next, curB,
                                                           __ATOMIC_RELEASE);
+                    atomic_fetch_add_explicit(&g_fuzzReach.barriersReached,
+                                              1ULL, memory_order_relaxed);
                 }
                 break;
             }
@@ -376,6 +593,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 void *curA = loadRootLvb(a);
                 if (curA != NULL) {
                     scalanative_GC_helix_pin(curA);
+                    atomic_fetch_add_explicit(&g_fuzzReach.weakOrPinReached,
+                                              1ULL, memory_order_relaxed);
                 }
                 break;
             }
@@ -387,16 +606,22 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             case 6: // Trigger Young GC (disarm OOM longjmp around GC entry)
                 fuzzOomJmp = NULL;
                 (void)HelixCollector_CollectYoung(&helixHeap, true);
+                atomic_fetch_add_explicit(&g_fuzzReach.youngGcReached, 1ULL,
+                                          memory_order_relaxed);
                 fuzzOomJmp = &oomBuf;
                 break;
             case 7: // Trigger Old GC
                 fuzzOomJmp = NULL;
                 (void)HelixCollector_CollectOld(&helixHeap, true);
+                atomic_fetch_add_explicit(&g_fuzzReach.oldGcReached, 1ULL,
+                                          memory_order_relaxed);
                 fuzzOomJmp = &oomBuf;
                 break;
             case 8: // Trigger Full STW GC
                 fuzzOomJmp = NULL;
                 HelixCollector_CollectFullSTW(&helixHeap, true, false);
+                atomic_fetch_add_explicit(&g_fuzzReach.fullGcReached, 1ULL,
+                                          memory_order_relaxed);
                 fuzzOomJmp = &oomBuf;
                 break;
             case 9: // Verify all live roots mid-sequence
@@ -411,6 +636,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                                         (const Object *)curB) == fuzzNodeRtti) {
                     scalanative_GC_helix_atomic_store_ref(&oa->data[0], curB,
                                                           __ATOMIC_RELEASE);
+                    atomic_fetch_add_explicit(&g_fuzzReach.barriersReached,
+                                              1ULL, memory_order_relaxed);
                 }
                 storeRoot(a, oa);
                 fuzzRootTags[a] = 0U;
@@ -441,10 +668,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                             &oa->data[0], curB, __ATOMIC_RELEASE);
                         scalanative_GC_helix_atomic_store_ref(
                             &oa->data[elems - 1U], curB, __ATOMIC_RELEASE);
+                        atomic_fetch_add_explicit(&g_fuzzReach.barriersReached,
+                                                  1ULL, memory_order_relaxed);
                     }
                     storeRoot(a, oa);
                     fuzzRootTags[a] = 0U;
                 }
+                atomic_fetch_add_explicit(&g_fuzzReach.largeAllocReached, 1ULL,
+                                          memory_order_relaxed);
                 break;
             }
             case 12: { // Populate or clear weak slot pointing to FuzzNode
@@ -454,6 +685,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                                         (const Object *)curA) == fuzzNodeRtti) {
                     atomic_store_explicit(&fuzzWeakSlots[wIdx], (uintptr_t)curA,
                                           memory_order_release);
+                    atomic_fetch_add_explicit(&g_fuzzReach.weakOrPinReached,
+                                              1ULL, memory_order_relaxed);
                 } else {
                     atomic_store_explicit(&fuzzWeakSlots[wIdx], 0U,
                                           memory_order_release);
@@ -495,6 +728,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                             scalanative_GC_helix_arraycopy_refs(
                                 &dst->data[0], &src->data[0], cnt);
                         }
+                        atomic_fetch_add_explicit(&g_fuzzReach.barriersReached,
+                                                  1ULL, memory_order_relaxed);
                     }
                 }
                 break;
@@ -503,6 +738,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 fuzzOomJmp = NULL;
                 scalanative_GC_collect();
                 (void)HelixHeap_TryShrinkTail(&helixHeap);
+                atomic_fetch_add_explicit(&g_fuzzReach.oldGcReached, 1ULL,
+                                          memory_order_relaxed);
                 fuzzOomJmp = &oomBuf;
                 break;
             }
@@ -520,6 +757,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     }
     atomic_store_explicit(&helixHeap.frameLoopActiveUntilNs, 0ULL,
                           memory_order_relaxed);
+    if (HelixVerify_IsNocache(&helixHeap) != g_fuzzBootNocache) {
+        HelixVerify_SetNocache(&helixHeap, g_fuzzBootNocache);
+    }
+    HelixLockdep_AssertNoLocksHeld("fuzz_input_boundary");
     HelixMutatorThread_ReturnToHost(currentMutatorThread);
     return 0;
 }

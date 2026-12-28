@@ -80,12 +80,13 @@ Any change touching Helix GC concurrency protocols, barriers, card/region parall
 
 ### Layer 7 — Zero-Drift Direct-C, Mixed-Size, Runtime Verifier & Whitebox Coverage-Fuzz Gates
 Directly check real production C11 source files and compiled Helix binaries (zero hand-copied mirror models; wired into `[4d/5]` of `scripts/check-helix-formal.sh`, executed in BOTH `--quick` and full modes; `REQUIRE_ALL_FORMAL=1` fails closed across ALL Layer-6/7 tools):
-- **Clang `-Wthread-safety` & OS Availability Gate (`scripts/check-helix-thread-safety.sh`)**: Gate A rejects 5 injected locking defects (`helix_cond_wait` unlocked, mutex leak, `HELIX_REQUIRES`, `HELIX_EXCLUDES`, `HELIX_GUARDED_BY`); Gate B audits all 27 `gc/helix/*.c` TUs (wide + compressed) with `-Wall -Wextra -Wthread-safety -Werror` (plus `-Wunguarded-availability-new -mmacosx-version-min=10.13` on macOS). Also enforced by default inside `scripts/test-helix-c.sh`.
-- **Compile-Time LLVM IR Transitive Call-Graph Gate (`scripts/check-helix-calls.py`, wired as `[Static Gate 7/7]` in `scripts/check-helix-static-gates.sh`)**: emits LLVM IR (`clang -emit-llvm -S -O1`) across all 27 `gc/helix/*.c` TUs and enforces strictly isolated per-category transitive call-graph contracts (`SIGNAL_HANDLER_ROOTS` strict async-signal-safe allowlist + zero indirect calls + zero annotation bypass, `SWITCH_STATE_AND_BARRIER_FAST_ROOTS` zero heap/stdio/GC-cycle calls outside `HELIX_CALLS_CHECKED`-audited cold helpers, `STW_COORDINATOR_ROOTS` zero `scalanative_GC_yield`/heap/`malloc` outside `HELIX_CALLS_CHECKED`), with 4 built-in Gate A negative self-tests.
+- **Clang `-Wthread-safety` & OS Availability Gate (`scripts/check-helix-thread-safety.sh`)**: Gate A rejects 5 injected locking defects (`helix_cond_wait` unlocked, mutex leak, `HELIX_REQUIRES`, `HELIX_EXCLUDES`, `HELIX_GUARDED_BY`); Gate B audits all `gc/helix/*.c` TUs (wide + compressed) with `-Wall -Wextra -Wthread-safety -Werror` (plus `-Wunguarded-availability-new -mmacosx-version-min=10.13` on macOS). Also enforced by default inside `scripts/test-helix-c.sh`, paired with zero-tolerance linker-warning checks (`helix_check_linker_warnings`).
+- **Env Registry Drift, Compat Expiry & Benchmark Hygiene Gate (`scripts/check-helix-hygiene.py`, wired as `[Static Gate 6d]` in `scripts/check-helix-static-gates.sh`)**: tokenizes all `gc/helix/*.{c,h}` sources to enforce 1:1 registration between runtime `"GC_HELIX_*"` env vars and `REGISTERED_HELIX_ENV_VARS` in `bench/helix/lib/common.py`, fails closed on any expired or triggerless `compat: expires: YYYY-MM-DD (<concrete removal condition>)` marker, and runs Gate A/B `--self-test` covering cgroup `floor(quota/period)` vs `cpuset` `parallelism` / `burst_unbounded`, linker warnings, ambient env scrubbing, `ABBA` thermal-drift cancellation, and quiet-host `exit 3` (`BENCH_EXIT_INCONCLUSIVE`).
+- **Compile-Time LLVM IR Transitive Call-Graph Gate (`scripts/check-helix-calls.py`, wired as `[Static Gate 7/7]` in `scripts/check-helix-static-gates.sh`)**: emits LLVM IR (`clang -emit-llvm -S -O1`) across all `gc/helix/*.c` TUs and enforces strictly isolated per-category transitive call-graph contracts (`SIGNAL_HANDLER_ROOTS` strict async-signal-safe allowlist + zero indirect calls + zero annotation bypass, `SWITCH_STATE_AND_BARRIER_FAST_ROOTS` zero heap/stdio/GC-cycle calls outside `HELIX_CALLS_CHECKED`-audited cold helpers, `STW_COORDINATOR_ROOTS` zero `scalanative_GC_yield`/heap/`malloc` outside `HELIX_CALLS_CHECKED`), with 4 built-in Gate A negative self-tests.
 - **CBMC Real-C Bit-Precise Formal Gate (`scripts/check-helix-cbmc.sh`, `nativelib/src/test/formal/helix/cbmc/`)**: directly compiles 7 production C TUs (`HelixGrouping.c` [256 MiB cap `--64`/`--32`, 4× Medium Super-Region atomicity/pin-closure, & `trackedRegionSortKey` total-order isomorphism `--64`/`--32` proofs], `HelixAssist.c` + split `HelixLiveBytesCache` [`--64`/`--32`], `HelixPolicy.c` Core + split `WindowClimber` [`--64`/`--32`], `HelixBackingStore.c` + `HelixPolicy.c` [`--64`/`--32` No-MMU SRAM arena, Playdate `realloc`, and `16–64 KiB` micro-regions], `HelixMemoryControl.c`, `HelixPlatformPolicy.c` + `HelixFramePacing.c`) + 5 direct-header harnesses (`cbmc_simd_bitmap_refs_harness.c` Shift=3/4 including `HelixSimd_XorDiffOr64` + split `HelixFreqSketch`/`SketchHalve64B`, `cbmc_decay_wheel_harness.c` Mode 1/2/3 `--64`/`--32`, `cbmc_region_conservation_harness.c` 3-way split Mode 1/2/3 `--64`/`--32` including `HelixHotFreeMag` staging/pop/drain, `DeferFreeOldBatchSTW`, & `transientPinCount` conservation/underflow-freedom, `cbmc_stable_ref_harness.c` `--64`/`--32` verifying `HelixStableRef_DecodeHandle`, `activeMask ⊆ claimedMask`, and `activeCount` bounds, and `cbmc_separate_lockword_harness.c` `--64`/`--32` directly `#include`-ing production `objectHeader.h` + `HelixObject.h` to prove `USES_SEPARATE_LOCKWORD` 16B compact-classRef & 8B 32-bit header `0x7U` pre-arm / `0x3U` seal / `UndoCopy` scrub linearizability; **36 proof configurations, each run twice = 72 LPT-parallel runs [36 Gate A SAT mutant counterexamples + 36 Gate B UNSAT proofs]** across `--64` and `--32 --arch i386`; `HelixSimd.h` verified via `-DHELIX_SIMD_TSAN=1` C11 parity + algebraic signed-bias/lane-overflow bounds, paired with `check-helix-mca.sh` Gate 3/3 hardware NEON/AVX2 256-mask parity) with `cbmc --slice-formula --bounds-check --pointer-check --signed-overflow-check --undefined-shift-check` (non-vacuous end-of-`main` Gate A + Gate B `VERIFICATION SUCCESSFUL`).
 - **`herd7` Mixed-Size ARMv8 Weak-Memory Gate (`scripts/check-helix-herd7.sh`, `nativelib/src/test/formal/helix/herd7/`)**: complements GenMC by verifying 10 mixed-size ARMv8 litmus models (`5` negative / `5` positive) under `herd7 -variant mixed -variant neon` (Gate A `*_broken.litmus` -> `Sometimes`; Gate B `*_ok.litmus` -> `Never`): 1B mutator `STRB` dirty marks vs 8B SWAR `LDR X` (offset `+0` & `+3`), true 128-bit NEON `LDR Q0,[X1]` + `MOV X5,V0.D[1]` (`card_1b_offset_16b_neon_{broken,ok}.litmus`), concurrent non-STW 1B `STRB` × adjacent 1B `CASAB(0->2)` + 8B `LDR X` (`card_1b_concurrent_cas_strb_{broken,ok}.litmus`, forbidding all `byte+0 != 1` values `0/2/512/514`), and concurrent non-STW 32-bit compressed 4B `CASAL W` × adjacent 4B `STLR W` + 8B `LDAR X` (`compressed_4b_lvb_cas_store_{broken,ok}.litmus`).
-- **`libFuzzer` In-Process Whitebox State Machine Fuzzer (`scripts/check-helix-libfuzzer.sh`, `nativelib/src/test/formal/helix/fuzz/helix_state_fuzzer.c`)**: links real Helix GC runtime with `-fsanitize=fuzzer,address,undefined -DGC_ASSERTIONS` (Homebrew LLVM on macOS, Clang on Linux) in both wide and `--compressed` modes strictly inside `target/Debug/formal-runs/libfuzzer/` (`-artifact_prefix`, `-len_control=0`, `GC_HELIX_VERIFY=1`, `GC_HELIX_CHECKMARK=1`).
-- **Opt-In Runtime Verifier, Shadow Checkmark, RTTI Histogram, Quarantine Ring & Micro-Chaos (`HelixVerify.{h,c}`, `[Test 56]`, `[Test 58]`)**: `GC_HELIX_VERIFY=1` full-phase STW graph/card/bitmap/copier/`OLD_LEAF`/`specialOldPrefix` invariant checker, `GC_HELIX_CHECKMARK=1` zero-extra-RAM Yuasa-SATB shadow transitive-closure verifier (`HelixVerify_CheckmarkRecordInitRootsSTW` + `HelixVerify_CheckmarkFilterPostInitRootsSTW` $R_{\text{pre}} \cap R_{\text{post}}$ snapshot inside Init-Old-Mark + `HelixRoots_ScanExactRootsSTW` exact TLS/non-Zone `customRoots`/`StableRef` + post-TAMS `ANCHORS_ONLY`/`ObjectTracer` closure reusing idle `scannedBitmap` inside Final-Mark, eliminating stale-stack false positives and verified by `[Test 58]` Gate A1–A4 + B1–B2 and `[Test 90]`; exempt from `< 1.0 ms` STW gate when enabled), `GC_HELIX_HISTOGRAM=1` / `GC_HELIX_HISTOGRAM_TOP=N` opt-in per-class RTTI live heap histogram, `GC_HELIX_QUARANTINE=0..16` + `GC_HELIX_QUARANTINE_PROT=1` FIFO `0xDD`/`PROT_NONE` region quarantine ring, `GC_HELIX_STRESS_EVAC=1` deterministic high-frequency evacuation, and `GC_HELIX_RACE_JITTER=1` (`HELIX_RACE_POINT`) micro-chaos yields for TSan/ASan.
+- **`libFuzzer` In-Process Whitebox Swarm & Reachability Fuzzer (`scripts/check-helix-libfuzzer.sh`, `nativelib/src/test/formal/helix/fuzz/helix_state_fuzzer.c`)**: links real Helix GC runtime with `-fsanitize=fuzzer,address,undefined -DGC_ASSERTIONS` (Homebrew LLVM on macOS, Clang on Linux) in both wide and `--compressed` modes strictly inside `target/Debug/formal-runs/libfuzzer/` (`-artifact_prefix`, `-len_control=0`, `GC_HELIX_VERIFY=1`, `GC_HELIX_CHECKMARK=1`), applying deterministic 64-bit `SwarmMask` feature subsetting (`HELIX_FUZZ_SWARM_SEED` / `HELIX_FUZZ_FIXED_SWARM_MASK`) + periodic `GC_HELIX_NOCACHE` slow-path toggling and failing closed (`_Exit(86)`) via `HELIX_FUZZ_REQUIRE_REACH=1` (`[HelixFuzzReach]`) if any post-prewarm subsystem milestone (`young`, `old`, `full`, `barriers`, `large`, `weak_pin`, `nocache`) is vacuous (`=0`).
+- **Online Lock-Order Verifier, Slow-Path Direct-Through Stress, Shadow Checkmark, Quarantine Ring & Micro-Chaos (`HelixLockdep.{h,c}`, `HelixVerify.{h,c}`, `[Test 56]`, `[Test 58]`, `[Test 104]`, `[Test 105]`)**: `GC_HELIX_LOCKDEP=0|1|strict` zero-malloc 256-bit transitive lock-order & managed-boundary lock-hold verifier (compiled in only under `-DGC_ASSERTIONS` on multithreaded MMU builds; 0 bytes/instructions/symbols in release & `NO_MMU` builds; verified by `[Test 104]`), `GC_HELIX_NOCACHE=1` (`./scripts/test-helix-c.sh --nocache`) zero-fast-path-overhead TLAB clamping (`limit = cursor` over 512B 1-word slices) + `hotFreeMag` bypass forcing 100% of allocations through slow-path handshakes/triggers/locks (verified across all 114 C tests and `[Test 105]`), `GC_HELIX_VERIFY=1` full-phase STW invariant checker, `GC_HELIX_CHECKMARK=1` zero-extra-RAM Yuasa-SATB shadow transitive-closure verifier (reusing idle `scannedBitmap` inside Final-Mark; exempt from `< 1.0 ms` STW gate when enabled), `GC_HELIX_HISTOGRAM=1` / `GC_HELIX_HISTOGRAM_TOP=N`, `GC_HELIX_QUARANTINE=0..16` + `GC_HELIX_QUARANTINE_PROT=1`, `GC_HELIX_STRESS_EVAC=1`, and `GC_HELIX_RACE_JITTER=1`.
 
 ---
 
@@ -97,9 +98,9 @@ Run all commands from the repository root (portable across macOS and Linux):
 # 1. Seven-Layer Formal, Quantitative, Microarchitecture, Weak-Memory & Zero-Drift Gate (fail-closed, LPT-parallel DAG)
 #    Parallelism & fail-closed contract:
 #    - `FORMAL_JOBS`, `APALACHE_JOBS`, `CBMC_JOBS`, `CBMC_HEAVY_JOBS`, `GENMC_JOBS`, `PACING_JOBS`, `HERD7_JOBS`, `HELIX_TSA_JOBS`
-#      accept integers in `1..256` (default: host/cgroup CPU, P-core & physical/cgroup RAM-probed via `scripts/helix-host-resources.sh`,
-#      strictly flooring at `1` on small-RAM CI runners and scaling smoothly up to 196+ GiB servers; optional `HELIX_MEM_LIMIT_GIB` cap);
-#      any empty, non-numeric, or out-of-range override fails closed immediately with `exit 2`.
+#      accept integers in `1..256` (default: host/cgroup `cpuset` parallelism, `floor(quota/period)` CPU quota, P-core & physical/cgroup RAM
+#      probed via `scripts/helix-host-resources.sh`, strictly flooring at `1` on small-RAM CI runners and scaling smoothly up to 196+ GiB servers;
+#      optional `HELIX_MEM_LIMIT_GIB` cap); any empty, non-numeric, or out-of-range override fails closed immediately with `exit 2`.
 #    - `--serial` or `FORMAL_SERIAL=1` forces sequential `jobs=1` execution (and rejects conflicting `--jobs` with `exit 2`).
 #    - `check-helix-pacing.py` runs its 4 stateless gates (`derandomize=True, database=None`, zero mutable C globals) in parallel
 #      without sharding Gate C's trajectory, guaranteeing bit-identical corpus verification between `PACING_JOBS=1` and `PACING_JOBS=N`.
@@ -112,16 +113,18 @@ REQUIRE_ALL_FORMAL=1 ./scripts/check-helix-formal.sh --quick
 ./scripts/check-helix-mca.sh                                 # Layer 4 SIMD / instruction budget + llvm-mca
 REQUIRE_GENMC=1 ./scripts/check-helix-genmc.sh               # Layer 6 all 28 RC11 + ARMv8 DPOR kernels (LPT-parallel)
 ./scripts/check-helix-thread-safety.sh                       # Layer 7 Clang -Wthread-safety + OS availability gate
-./scripts/check-helix-static-gates.sh                        # Unified Static Gates 1-7 (TSA, Roofline, SIMD/MCA, NO_MMU, Playdate M7, CSA, LLVM IR Call-Graph)
+./scripts/check-helix-hygiene.py --self-test                 # Layer 7 GC_HELIX_* 1:1 registry, compat expiry & benchmark hygiene self-test
+./scripts/check-helix-static-gates.sh                        # Unified Static Gates 1-7 (TSA, Roofline, SIMD/MCA, NO_MMU, Playdate M7, CSA, Hygiene, LLVM IR Call-Graph)
 REQUIRE_CBMC=1 ./scripts/check-helix-cbmc.sh                 # Layer 7 CBMC 36 real-C bit-precise configs (72 LPT Gate A SAT + Gate B UNSAT runs: --64 & --32 --arch i386)
 REQUIRE_HERD7=1 ./scripts/check-helix-herd7.sh               # Layer 7 herd7 10 mixed-size ARMv8/NEON proofs (HERD7_JOBS parallel)
-REQUIRE_LIBFUZZER=1 ./scripts/check-helix-libfuzzer.sh       # Layer 7 libFuzzer + ASan/UBSan state-machine fuzzer (wide)
+REQUIRE_LIBFUZZER=1 ./scripts/check-helix-libfuzzer.sh       # Layer 7 libFuzzer + ASan/UBSan swarm/reachability fuzzer (wide)
 REQUIRE_LIBFUZZER=1 ./scripts/check-helix-libfuzzer.sh --compressed  # Layer 7 libFuzzer (32-bit compressed refs)
 
-# 2. Host C Unit & Concurrency Test Matrix (106/106 tests: default, compressed Shift=3/4, sanitizers)
+# 2. Host 7-Config C Unit & Concurrency Test Matrix (114/114 tests: default, --compressed, --compressed-shift4, --nocache, --asan --compressed, --ubsan, --tsan)
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --compressed
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --compressed-shift4
+TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --nocache
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --asan --compressed
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --ubsan
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --tsan
@@ -145,10 +148,10 @@ for tgt in armv7k-apple-watchos8.0 arm64_32-apple-watchos8.0; do
 done
 
 # 4. Real Linux Docker Verification (64-bit x86_64 + 32-bit i386 MT + 32-bit i386 ST No-MMU symbol purity)
-# 4a. Linux 6.8 x86_64 C test suite (106/106 PASS; exercises membarrier=enabled & Linux futex):
+# 4a. Linux 6.8 x86_64 C test suite (114/114 PASS; exercises membarrier=enabled & Linux futex):
 docker run --rm --platform linux/amd64 -v "$PWD:/work" -w /work genmc/genmc:latest bash -c \
   'TMPDIR=/work/target/Debug ./scripts/test-helix-c.sh && rm -rf /work/target/Debug/helix_gc_test* /work/core /work/qemu_helix_gc_test*.core'
-# 4b. Real 32-bit i386/alpine Linux full C test suite (106/106 PASS) + ST No-MMU 0-mmap/0-pthread symbol audit:
+# 4b. Real 32-bit i386/alpine Linux full C test suite (114/114 PASS) + ST No-MMU 0-mmap/0-pthread symbol audit:
 docker run --rm --platform linux/386 -v "$PWD:/work" -w /work helix-i386-dev:local sh -c '
   set -e
   TMPDIR=/work/target/Debug CC=clang ./scripts/test-helix-c.sh
@@ -178,12 +181,13 @@ CLANG_FORMAT_PATH="$CLANG_FORMAT_PATH" CHECK_MODIFIED_ONLY=1 ./scripts/check-lin
 
 ---
 
-## 3. Mandatory Pre-Push Local Performance Gate (>= 60s Sustained, Quiet Host)
+## 3. Mandatory Pre-Push Local Performance Gate (>= 60s Sustained, Quiet-Host `exit 3`, `ABBA` Interleaving)
 
-Before **every** push touching Helix GC C/Scala runtime, lowering, or scheduling paths, relink fresh ReleaseFast binaries and pass the local performance gates on a **100% quiet host** (zero competing builds, Docker containers, or background CPU tasks) with **at least 60 seconds per measurement run** (10s spot-checks are too short to expose sustained drift, leaks, or rare livelocks/hangs):
+Before **every** push touching Helix GC C/Scala runtime, lowering, or scheduling paths, relink fresh ReleaseFast binaries and pass the local performance gates on a **100% quiet host** (enforced via `bench/helix/run.py --require-quiet-host`, which returns **`exit 3` (`BENCH_EXIT_INCONCLUSIVE`)** when 1-minute load ratio exceeds `--max-quiet-load-ratio`, scrubs ambient `GC_HELIX_*` variables unless `--preserve-helix-env` is explicitly passed, and discloses dual-metric `parallelism` vs `floor(quota/period)` `quota_cpus` + `burst_unbounded`) with **at least 60 seconds per measurement run** (10s spot-checks are too short to expose sustained drift, leaks, or rare livelocks/hangs):
 
+- **Counterbalanced `ABBA` Paired Interleaving**: Any head-to-head baseline vs candidate (or Helix vs Commix) measurement must execute in counterbalanced `ABBA` blocks (`A, B, B, A, ...` via `build_abba_schedule` + `summarize_abba_pairs` in `bench/helix/lib/common.py`) rather than `AABB` or un-alternated `ABAB` so first-order thermal/frequency drift cancels to zero.
 - **gRPC STW/TTSP Regression Gate (`scripts/check-helix-ttsp-gate.py --run-gate`)**: default `--duration 60` (`warmup=5s`, `3` rounds, `128M`, `--nprocs 2`, `--diag-us 1000`) across `echo`, `nested`, `server_stream` (`c=8, 32`), verifying zero fatal anomalies/crashes/timeouts, zero `full_stw`, zero zero-CSet storms, zero `old_crdt_stw`, and non-regression against baseline.
-- **Core Sustained & Flagship Suites (`bench/helix/suites/`)**: `medium_buf.py` (`60s/tier`), `game_loop.py` (`60s` real-time frame count per tier: `3000@50fps` / `3600@60fps` / `7200@120fps`), `http4s_doubling.py` (`60s/phase`), paired with `sjsonnet.py` (multi-rep flagship + 2x doubling-ladder SHA-256 bit-identical correctness & latency gate).
+- **Core Sustained & Flagship Suites (`bench/helix/suites/`)**: `medium_buf.py` (`60s/tier`), `game_loop.py` (`60s` real-time frame count per tier: `3000@50fps` / `3600@60fps` / `7200@120fps`), `http4s_doubling.py` (`60s/phase`), paired with `sjsonnet.py` (`ABBA`-interleaved multi-rep flagship + 2x doubling-ladder SHA-256 bit-identical correctness & latency gate).
 
 Whenever changing pacing, region sizing, card sweeping, work stealing, Old Mark / Phase-4 concurrency, or STW root scanning, run the full **2x heap-doubling sweep** rather than spot-checking only 1–2 heap sizes:
 
@@ -200,25 +204,25 @@ Whenever changing pacing, region sizing, card sweeping, work stealing, Old Mark 
 
 ---
 
-## 4. Two-Stage Pre-Commit Adversarial Review Pipeline
+## 4. Two-Stage Pre-Commit Adversarial Review Pipeline & Three-Round Stop Rule
 
 ### Stage 0 — Self-Adversarial Review First (Token-Saving Pre-Gate)
 1. Re-read the full `git diff` and every new/modified file line-by-line across all 6 audit dimensions:
    - Correctness & C/Python/formal formula parity
-   - Concurrency, memory ordering, TSan/ASan/UBSan & IEEE-754/integer overflow UB
-   - GC write/load barriers, pinning, safepoints, fork/shutdown/quiesce lifecycles
-   - ABI (`sizeof(HelixRegion) == 64`, `HelixBarrierState`) & 32-bit compile guards (no platform header like `<intrin.h>` before the 64-bit guard)
-   - Performance regressions, skew/thrashing, and non-vacuous test/fuzzer assertions
-   - Edge cases, error handling & doc/CLI hygiene
-2. Run every applicable verification gate from Section 2 (both `--quick` and full pacing/formal modes, all 4 C configs, cross-platform 32-bit audit, lint) and Section 3 (doubling-ladder benchmark sweep when touching performance/concurrency paths).
+   - Concurrency, memory ordering, lock-order DAG (`HelixLockdep`), TSan/ASan/UBSan & IEEE-754/integer overflow UB
+   - GC write/load barriers, pinning, safepoints, slow-path `--nocache` handshakes, fork/shutdown/quiesce lifecycles
+   - ABI (`sizeof(HelixRegion) == 64`, `HelixBarrierState`) & 32-bit compile guards (no platform header like `<intrin.h>` before the 64-bit guard, zero linker warnings)
+   - Performance regressions, skew/thrashing, and non-vacuous test/fuzzer reachability assertions (`[HelixFuzzReach]`)
+   - Edge cases, `GC_HELIX_*` 1:1 registry / `compat: expires:` hygiene, error handling & doc/CLI hygiene
+2. Run every applicable verification gate from Section 2 (static gates + hygiene self-test, C test matrix including `--nocache`, fuzzer reachability, cross-platform 32-bit audit, lint) and Section 3 (doubling-ladder benchmark sweep when touching performance/concurrency paths).
 3. Fix every self-identifiable defect and re-verify until **0 self-found defects remain**. Never invoke external reviewers on issues catchable locally.
 
-### Stage 1 — Parallel Dual Independent Adversarial Review (Only After Stage 0 Is Clean)
-Run **both** independent reviewers in parallel against the exact diff and verification outputs (never pass the author's reasoning narrative):
+### Stage 1 — Parallel Independent Adversarial Review (Only After Stage 0 Is Clean)
+Run independent blind reviewers in parallel against the exact diff and verification outputs (never pass the author's reasoning narrative):
 
-1. **Persistent Independent Review Subagent** (default model `Gemini Neon (XHigh)`; keep alive and reuse a single read-only `research` subagent across passes & adjacent GC commits via `send_message` to preserve Helix codebase KV Cache; spawn fresh only when none exists, context becomes bloated, or switching subsystems):
+1. **Persistent Independent Review Subagent(s)** (default model `Gemini Neon (XHigh)`; partition across `N >= 2` parallel disjoint tracks when changes span multiple subsystems or when `qodercli` is not installed; keep alive and reuse read-only review subagents across passes via `send_message` to preserve Helix codebase KV Cache; spawn fresh only when none exists or context becomes bloated):
    - Provide ONLY modified file paths / `git diff` and test outputs; request a 6-dimension audit with `file:line` evidence and explicit `BLOCKER / MAJOR / MINOR` counts.
-2. **External `qodercli` Adversarial Review**:
+2. **External `qodercli` Adversarial Review** (run in parallel whenever `qodercli` is installed in the environment):
    - Split diffs into `<= 25 KB` slices (plus full contents of new files) and pipe each slice into single-pass `qodercli` with bounded reasoning to prevent tool/thinking stalls:
      ```bash
      qodercli -p --no-session-persistence --tools "" --disallowed-tools mcp_list \
@@ -227,7 +231,9 @@ Run **both** independent reviewers in parallel against the exact diff and verifi
        < slice.diff
      ```
 
-Every credible `BLOCKER` or `MAJOR` finding from **either** gate must be fixed (or disproved with `file:line` / test / formal proof evidence), re-audited through Stage 0, re-verified across affected gates, and re-confirmed by **both** reviewers until clean (`0 BLOCKERS / 0 MAJORS`).
+Every credible `BLOCKER` or `MAJOR` finding from **either** gate must be fixed (or disproved with `file:line` / test / formal proof evidence), re-audited through Stage 0, re-verified across affected gates, and re-confirmed until clean (`0 BLOCKERS / 0 MAJORS`).
+
+- **Three-Round Review Stop Rule**: Cap iterative automated review-fix cycles on the same diff at **3 rounds**. If an unresolved `BLOCKER` or `MAJOR` disagreement remains after Round 3, stop automated code churn immediately and escalate the exact `file:line` trade-off and empirical/formal evidence to the user for an explicit architectural decision.
 
 ---
 
@@ -237,7 +243,7 @@ Every credible `BLOCKER` or `MAJOR` finding from **either** gate must be fixed (
 - Z3 + Hypothesis Python venv: `target/Debug/formal-tools/z3-venv/bin/python`
 - GenMC `0.20.0` (RC11/ARMv8 DPOR): native `genmc` (`GENMC_BIN` / `PATH`, recommended on Linux) or Docker `genmc/genmc:latest`
 - CBMC `6.11.0` (real-C bounded model checker): `cbmc` on `PATH` (`macOS`: `brew install cbmc`; `Linux`: distro package or upstream release binary via `CBMC_BIN`)
-- Clang with `libFuzzer` + sanitizers: `macOS`: Homebrew LLVM `/opt/homebrew/opt/llvm/bin/clang` (`brew install llvm`, since Apple Clang lacks `libclang_rt.fuzzer_osx.a` & LSan); `Linux`: system `clang` (`clang-17`/`18`/`19`)
+- Clang with `libFuzzer` + sanitizers: `macOS`: Homebrew LLVM `/opt/homebrew/opt/llvm/bin/clang` (`brew install llvm`, since Apple Clang lacks `libclang_rt.fuzzer_osx.a` & LSan); `Linux`: system `clang` (`clang-16`/`17`/`18`/`19`)
 - `herd7` / `litmus7` (`herdtools7`, mixed-size ARMv8): `~/.opam/default/bin/herd7` (`opam install herdtools7`)
 
 ---
@@ -257,7 +263,7 @@ Because Helix GC is actively developed across **both Linux and macOS** machines 
 3. **Portable Shell & Python Tooling (GNU Linux ↔ BSD macOS)**:
    - Never use GNU-only (`sed -i`, `stat -c`, `readlink -f`, `grep -P`, `xargs -r`, `date +%s%N`, `nproc`-only) or macOS-only (`sysctl`-only, `/usr/bin/time -l`, `/Library/Developer/...`, `codesign`-only) commands in `scripts/` without cross-OS fallbacks.
    - Keep all temporary artifacts, compiled binaries, and caches strictly under `target/Debug/` (never `/tmp` or `/var/folders`), and pass `TMPDIR="$PWD/target/Debug"`.
-   - Always probe CPU & RAM portably via `scripts/helix-host-resources.sh` (or the matching Python helpers in `check-helix-pacing.py` / `check-helix-calls.py`), which read `sysctl hw.memsize` (macOS/BSD) or `/proc/meminfo` (Linux), clamp to cgroup v2 (`memory.max`, `cpu.max`) / cgroup v1 (`memory.limit_in_bytes`, `cpu.cfs_quota_us`), and compute MiB via `awk` (32/64-bit shell safe). Concurrency must strictly floor at `1` on small-RAM CI (2–7 GiB) and scale smoothly up to `196+ GiB` servers (with optional `HELIX_MEM_LIMIT_GIB` cap).
+   - Always probe CPU & RAM portably via `scripts/helix-host-resources.sh` (or `probe_host_cpu_budget()` in `bench/helix/lib/common.py`), which read `sysctl hw.memsize` (macOS/BSD) or `/proc/meminfo` (Linux), clamp to cgroup v2 (`memory.max`, `cpu.max`) / cgroup v1 (`memory.limit_in_bytes`, `cpu.cfs_quota_us`) using integer `floor(quota / period)`, track `cpuset` `parallelism` and `burst_unbounded` separately, and compute MiB via `awk` (32/64-bit shell safe). Concurrency must strictly floor at `1` on small-RAM CI (2–7 GiB) and scale smoothly up to `196+ GiB` servers (with optional `HELIX_MEM_LIMIT_GIB` cap).
 4. **Formal & Sanitizer Parity Across OSes**:
    - **GenMC Direct-Header Discipline**: Headers directly `#include`d by Layer-6 GenMC kernels (`HelixSpanRing.h`, `HelixWorkQueue.h`, etc.) must avoid GenMC-unsupported LLVM intrinsics (e.g., variable-length `memcpy`) and update all DPOR kernel call sites when helper signatures change. Always verify with real `REQUIRE_GENMC=1 ./scripts/check-helix-genmc.sh` (native on Linux or Docker on macOS), not just host C/TSan compilation.
    - **Sanitizers & Architecture Coverage**: On Linux, TSan runs under `setarch x86_64 -R` (ASLR disabled, handled automatically by `scripts/test-helix-c.sh`) and ASan enables LSan by default; on macOS, use `--lsan` (Homebrew LLVM) for leak checks and verify Linux `x86_64` + 32-bit `i386/alpine` via Docker (Section 2 Step 4). Conversely, Linux developers modifying SIMD (`HelixSimd.h`), sync primitives (`HelixSyncPrimitives.h`), decay (`HelixDecay.c`), or LLVM IR/call-graph scripts should verify both SSE2/AVX2 and ARM64/NEON + macOS availability/symbol compatibility before pushing.

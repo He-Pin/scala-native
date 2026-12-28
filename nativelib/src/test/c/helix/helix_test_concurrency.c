@@ -4775,12 +4775,14 @@ typedef struct SepLwLiveStressShared {
     int32_t expectedHashes[256];
     atomic_int activeHolders[256];
     uint64_t protectedCounts[256];
-    atomic_int runningWorkers;
+    atomic_int startedWorkers;
+    _Atomic(uint64_t) completedIters;
     atomic_bool stop;
 } SepLwLiveStressShared;
 
 static void *sepLwLiveMutatorWorker(void *raw) {
     SepLwLiveStressShared *s = (SepLwLiveStressShared *)raw;
+    atomic_fetch_add_explicit(&s->startedWorkers, 1, memory_order_acq_rel);
     uint64_t iter = 0;
     while (!atomic_load_explicit(&s->stop, memory_order_acquire)) {
         ArrayHeader *arr = (ArrayHeader *)helixLoadRef(&s->arrRoot);
@@ -4807,12 +4809,10 @@ static void *sepLwLiveMutatorWorker(void *raw) {
         for (int a = 0; a < 16; a++) {
             (void)allocNode(36900000ULL + (iter & 4095ULL));
         }
-        if (iter == 0) {
-            atomic_fetch_add_explicit(&s->runningWorkers, 1,
-                                      memory_order_release);
-        }
         scalanative_GC_yield();
         iter++;
+        atomic_fetch_add_explicit(&s->completedIters, 1ULL,
+                                  memory_order_release);
     }
     return NULL;
 }
@@ -5047,10 +5047,10 @@ NOINLINE void test_separate_lockword_evac_hash_and_lock_linearizability(void) {
                                              sepLwLiveMutatorWorker,
                                              &liveShared) == 0);
     }
-    // On a busy host all collections below can finish before either worker is
-    // first scheduled, which would leave nothing for them to race with.
-    while (atomic_load_explicit(&liveShared.runningWorkers,
-                                memory_order_acquire) < 2) {
+    while (atomic_load_explicit(&liveShared.startedWorkers,
+                                memory_order_acquire) < 2 ||
+           atomic_load_explicit(&liveShared.completedIters,
+                                memory_order_acquire) < 4ULL) {
         scalanative_GC_yield();
         thread_yield();
     }
@@ -5383,7 +5383,8 @@ NOINLINE void test_weakref_callback_outside_gc_entry_stack_boundary(void) {
 #endif
 
     helixStoreRef(&wrRoot, NULL);
-    scalanative_GC_set_weak_references_collected_callback(testWeakCallback);
+    helixStoreRef(&keepOldRoot, NULL);
+    scalanative_GC_set_weak_references_collected_callback(NULL);
     atomic_store_explicit(&helixHeap.weakRefsCollectedPending, false,
                           memory_order_release);
     currentThreadInfo.isInitialized = prevInit;
@@ -5827,4 +5828,362 @@ NOINLINE void test_alloc_stall_telemetry_and_async_old_handoff(void) {
            "CSV/Perfetto verified)\n",
            (unsigned long long)baseStalls, (unsigned long long)afterSnap[0],
            (double)afterSnap[2] / 1e6);
+}
+
+// =============================================================================
+// Test 104: Online Transitive Lock-Order, Self-Deadlock & Boundary Verifier
+// =============================================================================
+NOINLINE void test_lockdep_detects_cycles_recursion_and_boundary_leaks(void)
+    HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    printf("[Test 104] Online Transitive Lock-Order & Boundary-Hold "
+           "Verifier (HelixLockdep)...\n");
+    assert(HelixLockdep_HeldDepth() == 0U);
+#if HELIX_LOCKDEP_ACTIVE
+    if (!HelixLockdep_BeginExpectViolation()) {
+        printf("  PASS (GC_HELIX_LOCKDEP=0 runtime-disabled mode verified)\n");
+        return;
+    }
+    assert(HelixLockdep_EndExpectViolation() == HELIX_LOCKDEP_OK);
+
+    helix_mutex_t m1, m2, m3;
+    helix_cond_t cond;
+    helix_mutex_init(&m1);
+    helix_mutex_init(&m2);
+    helix_mutex_init(&m3);
+    helix_cond_init(&cond);
+
+    // 1. Establish 3-lock transitive order `m1 -> m2 -> m3` across disjoint
+    //    critical sections, and confirm out-of-order `tryLock` does NOT trigger
+    //    a false cycle (non-blocking `tryLock` introduces no wait-for edge).
+    helix_mutex_lock(&m1);
+    helix_mutex_lock(&m2);
+    assert(HelixLockdep_HeldDepth() == 2U);
+    helix_mutex_unlock(&m2);
+    helix_mutex_unlock(&m1);
+
+    helix_mutex_lock(&m2);
+    helix_mutex_lock(&m3);
+    helix_mutex_unlock(&m3);
+    helix_mutex_unlock(&m2);
+    assert(HelixLockdep_HeldDepth() == 0U);
+
+    helix_mutex_lock(&m3);
+    assert(helix_mutex_tryLock(&m1));
+    assert(HelixLockdep_HeldDepth() == 2U);
+    helix_mutex_unlock(&m1);
+    helix_mutex_unlock(&m3);
+    assert(HelixLockdep_HeldDepth() == 0U);
+
+    // 2. Direct AB-BA (`m2 -> m1`) and transitive 3-way (`m3 -> m1`) blocking
+    //    acquisitions must fail with `HELIX_LOCKDEP_ERR_CYCLE`.
+    helix_mutex_lock(&m2);
+    assert(HelixLockdep_BeginExpectViolation());
+    helix_mutex_lock(&m1);
+    assert(HelixLockdep_EndExpectViolation() == HELIX_LOCKDEP_ERR_CYCLE);
+    assert(HelixLockdep_HeldDepth() == 1U);
+    helix_mutex_unlock(&m2);
+
+    helix_mutex_lock(&m3);
+    assert(HelixLockdep_BeginExpectViolation());
+    helix_mutex_lock(&m1);
+    assert(HelixLockdep_EndExpectViolation() == HELIX_LOCKDEP_ERR_CYCLE);
+    assert(HelixLockdep_HeldDepth() == 1U);
+    helix_mutex_unlock(&m3);
+    assert(HelixLockdep_HeldDepth() == 0U);
+
+    // 3. Non-recursive `helix_mutex_t` self-reentry must fail with
+    //    `HELIX_LOCKDEP_ERR_SELF_DEADLOCK` (and `tryLock` returns false), while
+    //    recursive `ThreadUtil.h` `mutex_t` (`PTHREAD_MUTEX_RECURSIVE` / Win32
+    //    `CreateMutex`) tracks balanced recursion depth cleanly.
+    helix_mutex_lock(&m1);
+    assert(!helix_mutex_tryLock(&m1));
+    assert(HelixLockdep_BeginExpectViolation());
+    helix_mutex_lock(&m1);
+    assert(HelixLockdep_EndExpectViolation() ==
+           HELIX_LOCKDEP_ERR_SELF_DEADLOCK);
+    assert(HelixLockdep_HeldDepth() == 1U);
+    helix_mutex_unlock(&m1);
+    assert(HelixLockdep_HeldDepth() == 0U);
+
+    mutex_t rm;
+    assert(mutex_init(&rm));
+    assert(mutex_lock(&rm));
+    assert(HelixLockdep_HeldDepth() == 1U);
+    assert(mutex_lock(&rm));
+    assert(HelixLockdep_HeldDepth() == 1U);
+    assert(mutex_unlock(&rm));
+    assert(HelixLockdep_HeldDepth() == 1U);
+    assert(mutex_unlock(&rm));
+    assert(HelixLockdep_HeldDepth() == 0U);
+    assert(HelixLockdep_RetireLock((const void *)&rm));
+#ifdef _WIN32
+    CloseHandle(rm);
+#else
+    pthread_mutex_destroy(&rm);
+#endif
+
+    // 3b. Shared-read rwlock (`HelixMutatorThreads_LockRead`) permits nested
+    //     shared-read re-entry on the same thread while rejecting read->write
+    //     upgrade self-deadlocks.
+    HelixMutatorThreads_LockRead();
+    assert(HelixLockdep_HeldDepth() == 1U);
+    HelixMutatorThreads_LockRead();
+    assert(HelixLockdep_HeldDepth() == 1U);
+    assert(HelixLockdep_BeginExpectViolation());
+    HelixMutatorThreads_LockWrite();
+    assert(HelixLockdep_EndExpectViolation() ==
+           HELIX_LOCKDEP_ERR_SELF_DEADLOCK);
+    HelixMutatorThreads_UnlockRead();
+    assert(HelixLockdep_HeldDepth() == 1U);
+    HelixMutatorThreads_UnlockRead();
+    assert(HelixLockdep_HeldDepth() == 0U);
+
+    // 4. Pre-sleep `cond_wait` re-acquisition validation: sleeping on outer
+    //    `m1` while still holding inner `m2` would re-acquire `m2 -> m1` on
+    //    wake; `BeforeCondWait` must catch `HELIX_LOCKDEP_ERR_CYCLE` up front
+    //    and preserve the exact `[m1, m2]` TLS lock-hold stack order.
+    helix_mutex_lock(&m1);
+    helix_mutex_lock(&m2);
+    assert(HelixLockdep_BeginExpectViolation());
+    helix_cond_timedwait_ns(&cond, &m1, 1000000ULL);
+    assert(HelixLockdep_EndExpectViolation() == HELIX_LOCKDEP_ERR_CYCLE);
+    assert(HelixLockdep_HeldDepth() == 2U);
+    assert(HelixLockdep_IsHeld(&m1) && HelixLockdep_IsHeld(&m2));
+    // Re-running must detect the exact same `[m1, m2]` stack order (not `[m2,
+    // m1]`).
+    assert(HelixLockdep_BeginExpectViolation());
+    helix_cond_timedwait_ns(&cond, &m1, 1000000ULL);
+    assert(HelixLockdep_EndExpectViolation() == HELIX_LOCKDEP_ERR_CYCLE);
+    helix_mutex_unlock(&m2);
+    helix_mutex_unlock(&m1);
+    assert(HelixLockdep_HeldDepth() == 0U);
+
+    // 5. Unlocking or cond-waiting on an unheld mutex must fail immediately.
+    assert(HelixLockdep_BeginExpectViolation());
+    helix_mutex_unlock(&m3);
+    assert(HelixLockdep_EndExpectViolation() ==
+           HELIX_LOCKDEP_ERR_UNLOCK_UNHELD);
+
+    assert(HelixLockdep_BeginExpectViolation());
+    helix_cond_timedwait_ns(&cond, &m3, 1000000ULL);
+    assert(HelixLockdep_EndExpectViolation() == HELIX_LOCKDEP_ERR_COND_UNHELD);
+
+    // 6. Managed boundary & destroy-while-held checks.
+    helix_mutex_lock(&m1);
+    assert(HelixLockdep_BeginExpectViolation());
+    HelixLockdep_AssertNoLocksHeld("test_managed_callback_boundary");
+    assert(HelixLockdep_EndExpectViolation() ==
+           HELIX_LOCKDEP_ERR_BOUNDARY_HELD);
+
+    assert(HelixLockdep_BeginExpectViolation());
+    helix_mutex_destroy(&m1);
+    assert(HelixLockdep_EndExpectViolation() ==
+           HELIX_LOCKDEP_ERR_BOUNDARY_HELD);
+    helix_mutex_unlock(&m1);
+    assert(HelixLockdep_HeldDepth() == 0U);
+
+    // 7. Lock retirement & tombstone reuse: destroying `m1..m3` must scrub all
+    //    incoming/outgoing reachability bits so re-initialized instances can
+    //    establish `m3 -> m1` cleanly with zero stale cycle edges.
+    helix_mutex_destroy(&m3);
+    helix_mutex_destroy(&m2);
+    helix_mutex_destroy(&m1);
+
+    helix_mutex_init(&m1);
+    helix_mutex_init(&m3);
+    helix_mutex_lock(&m3);
+    helix_mutex_lock(&m1);
+    assert(HelixLockdep_HeldDepth() == 2U);
+    helix_mutex_unlock(&m1);
+    helix_mutex_unlock(&m3);
+    helix_mutex_destroy(&m1);
+    helix_mutex_destroy(&m3);
+    helix_cond_destroy(&cond);
+    assert(HelixLockdep_HeldDepth() == 0U);
+    printf("  PASS (AB-BA + 3-way transitive cycles, self-deadlock vs "
+           "recursive mutex, pre-sleep cond_wait, boundary leak & tombstone "
+           "retirement verified)\n");
+#else
+    printf("  PASS (HelixLockdep compiled out to 0-overhead stubs)\n");
+#endif
+}
+
+// =============================================================================
+// Test 105: GC_HELIX_NOCACHE=1 Slow-Path Direct-Through Concurrent Stress
+// =============================================================================
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct NocacheStressWorkerCtx {
+    uint32_t workerIdx;
+    _Atomic(uintptr_t) rootHead;
+    _Atomic(uintptr_t) rootArr;
+    atomic_bool done;
+} NocacheStressWorkerCtx;
+
+static NOINLINE void *nocacheStressMutatorMain(void *arg) {
+    NocacheStressWorkerCtx *ctx = (NocacheStressWorkerCtx *)arg;
+    const uint64_t idBase = 1090000ULL + (uint64_t)ctx->workerIdx * 10000ULL;
+    for (uint32_t i = 0U; i < 96U; i++) {
+        assert(currentMutatorThread->tlab.limit ==
+               currentMutatorThread->tlab.cursor);
+        TestNode *n = allocNode(idBase + i);
+        TestNode *prev = (TestNode *)helixLoadRef(&ctx->rootHead);
+        if (prev != NULL && (i % 6U) != 0U) {
+            helixStoreRef(&n->next, prev);
+        }
+        ArrayHeader *leaf = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, 48U + (i % 5U) * 32U, 1U);
+        uint8_t *bytes = (uint8_t *)(leaf + 1);
+        bytes[0] = (uint8_t)(0xA0U ^ (uint8_t)ctx->workerIdx);
+        helixStoreRef(&n->aux, leaf);
+        helixStoreRef(&ctx->rootHead, n);
+
+        if ((i % 8U) == 0U) {
+            ArrayHeader *oa = (ArrayHeader *)scalanative_GC_alloc_array(
+                objArrayRtti, 4U, sizeof(HelixRef_t));
+            HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(oa + 1);
+            helixStoreRef(&slots[0], n);
+            helixStoreRef(&ctx->rootArr, oa);
+        }
+        if ((i % 12U) == 0U) {
+            scalanative_GC_yield();
+        }
+    }
+    assert(currentMutatorThread->tlab.limit ==
+           currentMutatorThread->tlab.cursor);
+    atomic_store_explicit(&ctx->done, true, memory_order_release);
+    return NULL;
+}
+#endif
+
+NOINLINE void test_nocache_slow_path_direct_through_concurrent(void) {
+    printf("[Test 105] GC_HELIX_NOCACHE=1 Slow-Path Direct-Through & "
+           "hotFreeMag Bypass...\n");
+    const bool savedNocache = HelixVerify_IsNocache(&helixHeap);
+    HelixVerify_SetNocache(&helixHeap, true);
+    assert(HelixVerify_IsNocache(&helixHeap));
+
+    const uint64_t slow0 = HelixVerify_GetNocacheSlowAllocs(&helixHeap);
+    assert(currentMutatorThread->tlab.limit ==
+           currentMutatorThread->tlab.cursor);
+    assert(atomic_load_explicit(&helixHeap.hotFreeMag.count,
+                                memory_order_acquire) == 0U);
+
+    static _Atomic(uintptr_t) ncMainRoot = 0U;
+    scalanative_GC_add_roots(&ncMainRoot, &ncMainRoot + 1);
+
+    // Every small, reference-array, leaf-array, and rawptr-box allocation must
+    // traverse slow-path allocation (`nocacheSlowAllocs++`) while keeping
+    // `tlab.limit == tlab.cursor` and `hotFreeMag.count == 0`.
+    TestNode *n1 = allocNode(109001ULL);
+    helixStoreRef(&ncMainRoot, n1);
+    const uint64_t slow1 = HelixVerify_GetNocacheSlowAllocs(&helixHeap);
+    assert(slow1 > slow0);
+    assert(currentMutatorThread->tlab.limit ==
+           currentMutatorThread->tlab.cursor);
+
+    ArrayHeader *oa1 = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, 8U, sizeof(HelixRef_t));
+    HelixAtomicRef_t *oa1Slots = (HelixAtomicRef_t *)(oa1 + 1);
+    helixStoreRef(&oa1Slots[0], n1);
+    helixStoreRef(&ncMainRoot, oa1);
+    const uint64_t slow2 = HelixVerify_GetNocacheSlowAllocs(&helixHeap);
+    assert(slow2 > slow1);
+
+    // Medium 64 KiB array overflows/bypasses the 512B clamped TLAB slice and
+    // must STILL leave `tlab.limit == tlab.cursor` clamped afterwards.
+    ArrayHeader *medLeaf =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 65536U, 1U);
+    assert(medLeaf != NULL);
+    ((uint8_t *)(medLeaf + 1))[0] = 0x5AU;
+    assert(currentMutatorThread->tlab.limit ==
+           currentMutatorThread->tlab.cursor);
+
+    TestRawPtrHolder *rph = (TestRawPtrHolder *)HelixHeap_AllocRawPtrBox(
+        &helixHeap, rawPtrHolderRtti, sizeof(TestRawPtrHolder));
+    assert(rph != NULL);
+    rph->rawPtr = NULL;
+    rph->tag = 0x109ULL;
+    const uint64_t slow3 = HelixVerify_GetNocacheSlowAllocs(&helixHeap);
+    assert(slow3 > slow2 + 1ULL);
+    assert(currentMutatorThread->tlab.limit ==
+           currentMutatorThread->tlab.cursor);
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    NocacheStressWorkerCtx workers[4];
+    pthread_t tids[4];
+    memset(workers, 0, sizeof(workers));
+    scalanative_GC_add_roots(&workers[0], &workers[4]);
+    for (uint32_t w = 0U; w < 4U; w++) {
+        workers[w].workerIdx = w;
+        int rc = scalanative_GC_pthread_create(
+            &tids[w], NULL, nocacheStressMutatorMain, &workers[w]);
+        assert(rc == 0);
+    }
+
+    bool allDone = false;
+    while (!allDone) {
+        (void)HelixCollector_CollectYoung(&helixHeap, true);
+        (void)HelixCollector_CollectOld(&helixHeap, true);
+        allDone = true;
+        for (uint32_t w = 0U; w < 4U; w++) {
+            if (!atomic_load_explicit(&workers[w].done, memory_order_acquire)) {
+                allDone = false;
+            }
+        }
+    }
+
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    for (uint32_t w = 0U; w < 4U; w++) {
+        pthread_join(tids[w], NULL);
+    }
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+
+    (void)HelixCollector_CollectYoung(&helixHeap, true);
+    (void)HelixCollector_CollectOld(&helixHeap, true);
+    assert(atomic_load_explicit(&helixHeap.hotFreeMag.count,
+                                memory_order_acquire) == 0U);
+
+    for (uint32_t w = 0U; w < 4U; w++) {
+        TestNode *head = (TestNode *)helixLoadRef(&workers[w].rootHead);
+        assert(head != NULL);
+        verifyNode(head, 1090000ULL + (uint64_t)w * 10000ULL + 95ULL);
+        ArrayHeader *leaf = (ArrayHeader *)helixLoadRef(&head->aux);
+        assert(leaf != NULL);
+        assert(((uint8_t *)(leaf + 1))[0] == (uint8_t)(0xA0U ^ (uint8_t)w));
+
+        ArrayHeader *arr = (ArrayHeader *)helixLoadRef(&workers[w].rootArr);
+        assert(arr != NULL);
+        TestNode *slot0 =
+            (TestNode *)helixLoadRef(&((HelixAtomicRef_t *)(arr + 1))[0]);
+        assert(slot0 != NULL);
+        verifyNode(slot0, slot0->id);
+
+        helixStoreRef(&workers[w].rootHead, NULL);
+        helixStoreRef(&workers[w].rootArr, NULL);
+    }
+    scalanative_GC_remove_roots(&workers[0], &workers[4]);
+#else
+    (void)HelixCollector_CollectYoung(&helixHeap, true);
+    (void)HelixCollector_CollectOld(&helixHeap, true);
+#endif
+
+    ArrayHeader *oaCheck = (ArrayHeader *)helixLoadRef(&ncMainRoot);
+    assert(oaCheck != NULL);
+    TestNode *n1Check =
+        (TestNode *)helixLoadRef(&((HelixAtomicRef_t *)(oaCheck + 1))[0]);
+    verifyNode(n1Check, 109001ULL);
+
+    const uint64_t slowEnd = HelixVerify_GetNocacheSlowAllocs(&helixHeap);
+    assert(slowEnd >= slow3 + 4U);
+    assert(atomic_load_explicit(&helixHeap.hotFreeMag.count,
+                                memory_order_acquire) == 0U);
+
+    helixStoreRef(&ncMainRoot, NULL);
+    scalanative_GC_remove_roots(&ncMainRoot, &ncMainRoot + 1);
+    HelixVerify_SetNocache(&helixHeap, savedNocache);
+    assert(HelixVerify_IsNocache(&helixHeap) == savedNocache);
+    scrubStackFrame();
+    printf("  PASS (nocacheSlowAllocs=%llu->%llu, TLAB clamped & hotFreeMag=0 "
+           "verified across concurrent Young+Old GC)\n",
+           (unsigned long long)slow0, (unsigned long long)slowEnd);
 }

@@ -104,6 +104,10 @@ static const HelixTestEntry kHelixTests[] = {
      test_explicit_pinned_regions_ignores_sibling_cycle_pins},
     {"concurrency", "test_alloc_stall_telemetry_and_async_old_handoff",
      test_alloc_stall_telemetry_and_async_old_handoff},
+    {"concurrency", "test_lockdep_detects_cycles_recursion_and_boundary_leaks",
+     test_lockdep_detects_cycles_recursion_and_boundary_leaks},
+    {"concurrency", "test_nocache_slow_path_direct_through_concurrent",
+     test_nocache_slow_path_direct_through_concurrent},
 
     // Scaling suite (Tests 37-54)
     {"scaling", "test_power_of_2_work_chunks_and_medium_tlab_bypass",
@@ -333,7 +337,25 @@ static const HelixTestEntry kHelixTests[] = {
      test_starved_nursery_old_escalation_and_oom_bounds},
 };
 
+static bool g_bootNocacheEnabled = false;
+
 static void verifyInterTestCleanState(const char *testName, uintptr_t mainSp) {
+    HelixLockdep_AssertNoLocksHeld(testName);
+    if (atomic_load_explicit(&helixHeap.weakRefCallback,
+                             memory_order_acquire) != NULL) {
+        fprintf(stderr,
+                "FAIL [Inter-Test Guard]: %s leaked non-NULL weakRefCallback\n",
+                testName);
+        abort();
+    }
+    if (HelixVerify_IsNocache(&helixHeap) != g_bootNocacheEnabled) {
+        fprintf(stderr,
+                "FAIL [Inter-Test Guard]: %s mutated nocacheEnabled "
+                "(expected %d, got %d)\n",
+                testName, (int)g_bootNocacheEnabled,
+                (int)HelixVerify_IsNocache(&helixHeap));
+        abort();
+    }
     uint32_t committed = HelixHeap_CommittedRegions(&helixHeap);
     for (uint32_t rId = 0U; rId < committed; rId++) {
         uint32_t tpins = atomic_load_explicit(
@@ -422,6 +444,7 @@ int main(int argc, char **argv) {
     assert((uintptr_t)currentMutatorThread->stackBottom >
            (uintptr_t)__builtin_frame_address(0));
 #endif
+    g_bootNocacheEnabled = HelixVerify_IsNocache(&helixHeap);
     verifyStartupLazyInvariantsImmediatelyAfterInit();
     currentThreadInfo.isInitialized = true;
 

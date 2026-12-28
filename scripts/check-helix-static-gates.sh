@@ -11,6 +11,9 @@ set -euo pipefail
 #   4. Host single-threaded `SCALANATIVE_GC_HELIX_NO_MMU=1` build + 0-mmap/0-pthread symbol purity
 #   5. Bare-metal Playdate Cortex-M7 freestanding check (plus Apple WatchOS 32-bit ILP32 on macOS)
 #   6. Clang Static Analyzer (`clang --analyze`) across all `gc/helix/*.c` TUs (0 warnings)
+#   6b/6c/6d. In-flight exception root check (0 linker warnings), STW/TTSP gate self-test,
+#             and `GC_HELIX_*` env registry / compat expiry / benchmark hygiene gate (`check-helix-hygiene.py`)
+#   7. LLVM IR Transitive Call-Graph Gate (`check-helix-calls.py`)
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/helix-host-resources.sh"
@@ -281,24 +284,33 @@ if [[ "$HOST_OS" == "windows" ]]; then
   echo "  [INFO] Skipping POSIX libunwind eh_inflight_root_test on Windows host."
 else
   EH_BIN="$TMPWORK/eh_inflight_root_test"
+  EH_LINK_LOG="$TMPWORK/eh_link.log"
   EH_LINK_FLAGS=()
   if [[ "$HOST_OS" == "linux" ]]; then
     EH_LINK_FLAGS=(-ffunction-sections -Wl,--gc-sections)
   fi
-  "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+  if ! "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
     "${EH_LINK_FLAGS[@]+"${EH_LINK_FLAGS[@]}"}" \
     -I"$ROOT/nativelib/src/main/resources/scala-native" \
     -I"$ROOT/nativelib/src/main/resources/scala-native/gc" \
     -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
     "$ROOT/nativelib/src/test/c/eh_inflight_root_test.c" \
     "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/GCHooks.c" \
-    -lpthread -o "$EH_BIN"
+    -lpthread -o "$EH_BIN" >"$EH_LINK_LOG" 2>&1; then
+    cat "$EH_LINK_LOG" >&2
+    exit 1
+  fi
+  helix_check_linker_warnings "$EH_LINK_LOG" "eh_inflight_root_test"
   "$EH_BIN"
 fi
 
 echo ""
 echo "=== [Static Gate 6c] STW/TTSP Forensic Classifier & Regression Gate Self-Test ==="
 "$PYTHON" "$ROOT/scripts/check-helix-ttsp-gate.py" --self-test
+
+echo ""
+echo "=== [Static Gate 6d] Env Registry Drift, Compat Expiry & Benchmark Hygiene Gate ==="
+"$PYTHON" "$ROOT/scripts/check-helix-hygiene.py" --root "$ROOT" --self-test
 
 echo ""
 echo "=== [Static Gate 7/7] LLVM IR Transitive Call-Graph Gate (Signal / Barrier / STW) ==="

@@ -2,6 +2,7 @@
 #if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixVerify.h"
+#include "HelixAllocProfile.h"
 #include "HelixCollector.h"
 #include "HelixCollectorInternal.h"
 #include "HelixHeapInternal.h"
@@ -96,6 +97,7 @@ static inline void verifySyncStressActionBit(const HelixHeap *heap,
 }
 
 void HelixVerify_InitFromEnv(HelixHeap *heap) {
+    HelixLockdep_InitFromEnv();
     HelixStressMode stressMode = verifyParseStressEnv();
     uint32_t qCap =
         verifyParseU32Env("GC_HELIX_QUARANTINE", HELIX_QUARANTINE_MAX_CAP);
@@ -107,6 +109,7 @@ void HelixVerify_InitFromEnv(HelixHeap *heap) {
     bool checkmarkEn = verifyParseBoolEnv("GC_HELIX_CHECKMARK");
     bool stressEvacEn = verifyParseBoolEnv("GC_HELIX_STRESS_EVAC");
     bool raceJitterEn = verifyParseBoolEnv("GC_HELIX_RACE_JITTER");
+    bool nocacheEn = verifyParseBoolEnv("GC_HELIX_NOCACHE");
     bool qProt = qCap > 0U && verifyParseBoolEnv("GC_HELIX_QUARANTINE_PROT");
     if (stressMode == HELIX_STRESS_AGGRESSIVE) {
         verifyEn = true;
@@ -124,6 +127,7 @@ void HelixVerify_InitFromEnv(HelixHeap *heap) {
     atomic_init(&heap->checkmarkEnabled, checkmarkEn);
     atomic_init(&heap->stressEvacEnabled, stressEvacEn);
     atomic_init(&heap->raceJitterEnabled, raceJitterEn);
+    atomic_init(&heap->nocacheEnabled, nocacheEn);
     atomic_init(&heap->quarantineCap, qCap);
     atomic_init(&heap->histogramTopN, histTop);
     atomic_init(&heap->explainRegionId,
@@ -138,6 +142,7 @@ void HelixVerify_InitFromEnv(HelixHeap *heap) {
     atomic_init(&heap->histogramPrints, 0ULL);
     atomic_init(&heap->quarantinePoisonedCount, 0ULL);
     atomic_init(&heap->racePointsHit, 0ULL);
+    atomic_init(&heap->nocacheSlowAllocs, 0ULL);
     atomic_init(&heap->stressUniqueTriggers, 0ULL);
     atomic_init(&heap->stressUniqueSkipped, 0ULL);
     atomic_init(&heap->stressUniqueOccupied, 0U);
@@ -314,6 +319,64 @@ void HelixVerify_SetStressEvac(HelixHeap *heap, bool enabled) {
 void HelixVerify_SetRaceJitter(HelixHeap *heap, bool enabled) {
     atomic_store_explicit(&heap->raceJitterEnabled, enabled,
                           memory_order_release);
+}
+
+void HelixVerify_SetNocache(HelixHeap *heap, bool enabled) {
+    if (heap == NULL) {
+        return;
+    }
+    if (!heap->initialized) {
+        atomic_store_explicit(&heap->nocacheEnabled, enabled,
+                              memory_order_release);
+        return;
+    }
+    MutatorThread *self = currentMutatorThread;
+    bool callerManaged =
+        (self != NULL &&
+         atomic_load_explicit(&self->state, memory_order_relaxed) ==
+             GC_MutatorThreadState_Managed);
+    HelixSynchronizer_AcquireBlocking(callerManaged);
+    mutex_lock(&heap->regionLock);
+    atomic_store_explicit(&heap->nocacheEnabled, enabled, memory_order_release);
+    if (enabled) {
+        HelixHeap_DrainHotFreeMagLocked(heap);
+    }
+    mutex_unlock(&heap->regionLock);
+    HelixMutatorThreads_ForEach(it) {
+        if (enabled) {
+            if (it->tlab.limit > it->tlab.cursor) {
+                if (it->tlabSampleEnd < it->tlab.limit) {
+                    it->tlabSampleEnd = it->tlab.limit;
+                }
+                it->tlab.limit = it->tlab.cursor;
+            }
+        } else if (!HelixAllocProfile_IsEnabled() &&
+                   it->tlabSampleEnd > it->tlab.limit) {
+            bool regionOk =
+                (it->tlab.regionId != UINT32_MAX &&
+                 it->tlab.regionId < heap->maxRegions &&
+                 it->tlab.cursor != 0U &&
+                 atomic_load_explicit(
+                     (_Atomic(uint8_t) *)&heap->csetTable[it->tlab.regionId],
+                     memory_order_acquire) == HELIX_CSET_NONE);
+            if (regionOk) {
+                it->tlab.limit = it->tlabSampleEnd;
+            }
+            it->tlabSampleEnd = 0U;
+        }
+    }
+    HelixSynchronizer_Release(callerManaged);
+}
+
+bool HelixVerify_IsNocache(const HelixHeap *heap) {
+    return heap != NULL &&
+           atomic_load_explicit(&heap->nocacheEnabled, memory_order_acquire);
+}
+
+uint64_t HelixVerify_GetNocacheSlowAllocs(const HelixHeap *heap) {
+    return heap != NULL ? atomic_load_explicit(&heap->nocacheSlowAllocs,
+                                               memory_order_acquire)
+                        : 0ULL;
 }
 
 static void verifyProtectRegion(const HelixHeap *heap, uint32_t regionId,
