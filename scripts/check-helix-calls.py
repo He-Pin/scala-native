@@ -111,6 +111,7 @@ SWITCH_STATE_AND_BARRIER_FAST_ROOTS = [
     "scalanative_GC_helix_load_barrier_wide",
     "scalanative_GC_helix_satb_barrier",
     "scalanative_GC_helix_satb_barrier_wide",
+    "scalanative_GC_helix_pin_raw_ptr",
 ]
 
 BARRIER_FORBIDDEN_CALLEES = {

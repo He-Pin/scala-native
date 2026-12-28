@@ -137,7 +137,8 @@ private[llvm] final class HelixLLVMCodeGen(
   def isColdSlowPathSymbol(mn: String): Boolean =
     isVoidSlowPathSymbol(mn) || isLvbSlowPathSymbol(mn) ||
       mn == "scalanative_GC_helix_compress_offheap" ||
-      mn == "scalanative_GC_helix_decompress_offheap"
+      mn == "scalanative_GC_helix_decompress_offheap" ||
+      mn == "scalanative_GC_helix_pin_raw_ptr"
 
   def callingConvForSymbol(mn: String): ir.CallingConv =
     if ((isVoidSlowPathSymbol(mn) && voidBarrierPreservesMost) ||

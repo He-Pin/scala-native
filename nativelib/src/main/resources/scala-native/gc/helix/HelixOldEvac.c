@@ -3038,6 +3038,9 @@ final_mark_in_stw:;
                 for (uint32_t k = 0U; k < span; k++) {
                     if (UNLIKELY(atomic_load_explicit(
                                      &heap->regions[rIdx + k].transientPinCount,
+                                     memory_order_seq_cst) > 0U ||
+                                 atomic_load_explicit(
+                                     &heap->regions[rIdx + k].permanentPinCount,
                                      memory_order_seq_cst) > 0U)) {
                         hitTransientPin = true;
                         break;

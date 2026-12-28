@@ -2645,6 +2645,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[i],
                                   HELIX_CSET_YOUNG, memory_order_seq_cst);
             if (UNLIKELY(atomic_load_explicit(&r->transientPinCount,
+                                              memory_order_seq_cst) > 0U ||
+                         atomic_load_explicit(&r->permanentPinCount,
                                               memory_order_seq_cst) > 0U)) {
                 atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[i],
                                       HELIX_CSET_NONE, memory_order_release);

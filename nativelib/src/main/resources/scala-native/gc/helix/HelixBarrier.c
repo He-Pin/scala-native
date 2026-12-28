@@ -790,6 +790,105 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
     }
 }
 
+// Race-free permanent pin for raw heap pointers escaping into off-heap C or
+// OS kernel memory (e.g., `epoll_event.data`, `kevent.udata`, native structs).
+// Evacuates out of any active CSet first so the returned address (preserving
+// any interior byte offset) is guaranteed non-CSet and permanently pinned
+// before the caller writes it into off-heap memory.
+NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
+    HelixHeap *heap = &helixHeap;
+    if (ptr == NULL || !HelixHeap_ContainsPtr(heap, ptr)) {
+        return ptr;
+    }
+
+    void *cur = ptr;
+    for (;;) {
+        Object *base = HelixHeap_FindObjectContaining(heap, (uintptr_t)cur);
+        if (base == NULL) {
+            return cur;
+        }
+        size_t interiorOff = (size_t)((uintptr_t)cur - (uintptr_t)base);
+        uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)base);
+        if (UNLIKELY(rIdx >= HelixHeap_CommittedRegions(heap))) {
+            return cur;
+        }
+
+        // 1. If `base` resides in an active CSet, evacuate it to To-Space FIRST
+        //    so we never publish a From-Space address into off-heap memory.
+        uint8_t csetBefore = atomic_load_explicit(
+            (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_acquire);
+        if (UNLIKELY(csetBefore != HELIX_CSET_NONE)) {
+            Object *evac = (Object *)scalanative_GC_helix_load_barrier_wide(
+                (void *)base, NULL);
+            if (evac != base) {
+                cur = (void *)((uint8_t *)evac + interiorOff);
+                continue;
+            }
+        }
+
+        // 2. Acquire transient pin BEFORE Dekker seq_cst re-check of
+        //    `csetTable[rIdx]`, pairing with Init-Young / Init-Group STW
+        //    (`csetTable = CSET (seq_cst) -> load(transientPinCount ||
+        //    permanentPinCount, seq_cst)`). Never stamp `pinBitmap` or
+        //    `PIN_BITMAP_DIRTY` until non-CSet residence is confirmed so a
+        //    concurrent-CSet retry never self-sabotages Step 1 evacuation.
+        HelixRegion *r = &heap->regions[rIdx];
+        HelixRegion_AddTransientPin(r);
+        uint8_t csetAfter = atomic_load_explicit(
+            (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_seq_cst);
+        if (LIKELY(csetAfter == HELIX_CSET_NONE)) {
+            size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)base);
+            HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
+            if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
+                HelixRegion_AddPermanentPin(r);
+                if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
+                                         memory_order_relaxed) < 65536U) {
+                    atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions,
+                                              1U, memory_order_relaxed);
+                }
+            }
+            // Ensure `permanentPinCount` is globally visible before releasing
+            // `transientPinCount` so a subsequent Init-STW sees >= 1 pin.
+            atomic_thread_fence(memory_order_seq_cst);
+            HelixRegion_ReleaseTransientPin(r);
+            return (void *)((uint8_t *)base + interiorOff);
+        }
+
+        // 3. `rIdx` is armed in an active CSet: release transient pin without
+        //    polluting `pinBitmap`, follow forwarding if copied, or retry
+        //    Step 1 to evacuate cleanly to To-Space.
+        uintptr_t hdr = HelixObject_LoadHeaderAcquire(base);
+        if (HelixObject_IsForwardedWord(hdr)) {
+            HelixRegion_ReleaseTransientPin(r);
+            Object *fwd =
+                HelixObject_ResolveForwarded(HelixObject_ForwardedAddr(hdr));
+            cur = (void *)((uint8_t *)fwd + interiorOff);
+            continue;
+        }
+        if (csetBefore == HELIX_CSET_NONE) {
+            HelixRegion_ReleaseTransientPin(r);
+            continue;
+        }
+        // `csetBefore != NONE`, Step 1 LVB already returned `base` unchanged
+        // (evacAbort quiesced, or `base` is intrinsic/already permanently
+        // pinned), and `base` is not forwarded: promote to permanent pin while
+        // still holding `transientPinCount`, then release `transientPinCount`.
+        size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)base);
+        HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
+        if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
+            HelixRegion_AddPermanentPin(r);
+            if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
+                                     memory_order_relaxed) < 65536U) {
+                atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions, 1U,
+                                          memory_order_relaxed);
+            }
+        }
+        atomic_thread_fence(memory_order_seq_cst);
+        HelixRegion_ReleaseTransientPin(r);
+        return (void *)((uint8_t *)base + interiorOff);
+    }
+}
+
 // Standard C ABI (called directly via @extern from Scala `GC.pinScoped` /
 // `GC.unpinScoped`): must NOT use `HELIX_BARRIER_SLOW_PATH` (`preserve_most`).
 NOINLINE void *scalanative_GC_pin_scoped(void *obj) {

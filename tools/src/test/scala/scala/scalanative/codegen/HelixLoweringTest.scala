@@ -5660,4 +5660,155 @@ class HelixLoweringTest extends CodeGenSpec {
       }
     }
   }
+
+  @Test def helixOffHeapRawPtrStoreEmitsPinAndRespectsEscapeAnalysis(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.libc.string
+           |import scala.scalanative.runtime.{Intrinsics, fromRawPtr}
+           |import scala.scalanative.unsafe._
+           |
+           |@extern object NativeSink {
+           |  def registerEvent(p: Ptr[Ptr[Byte]]): Int = extern
+           |}
+           |final class Holder(var ref: AnyRef)
+           |
+           |object Main {
+           |  @noinline def storeOffHeapPtr(
+           |      dst: Ptr[Ptr[Byte]],
+           |      obj: AnyRef
+           |  ): Unit = {
+           |    !dst = fromRawPtr[Byte](Intrinsics.castObjectToRawPtr(obj))
+           |  }
+           |
+           |  @noinline def storePhiEscapingStackalloc(
+           |      cond: Boolean,
+           |      obj: AnyRef
+           |  ): Int = {
+           |    val s1 = stackalloc[Ptr[Byte]]()
+           |    val s2 = stackalloc[Ptr[Byte]]()
+           |    val raw = fromRawPtr[Byte](Intrinsics.castObjectToRawPtr(obj))
+           |    val chosen = if (cond) s1 else s2
+           |    !s2 = raw
+           |    NativeSink.registerEvent(chosen)
+           |  }
+           |
+           |  @noinline def storeMemcpyEscapingStackalloc(
+           |      offHeapDst: Ptr[Byte],
+           |      obj: AnyRef
+           |  ): Unit = {
+           |    val s = stackalloc[Ptr[Byte]]()
+           |    !s = fromRawPtr[Byte](Intrinsics.castObjectToRawPtr(obj))
+           |    string.memcpy(offHeapDst, s.asInstanceOf[Ptr[Byte]], sizeof[Ptr[Byte]])
+           |  }
+           |
+           |  @noinline def storeNonEscapingStackalloc(obj: AnyRef): Long = {
+           |    val s = stackalloc[Ptr[Byte]]()
+           |    string.memset(s.asInstanceOf[Ptr[Byte]], 0, sizeof[Ptr[Byte]])
+           |    !s = fromRawPtr[Byte](Intrinsics.castObjectToRawPtr(obj))
+           |    (!s).toLong
+           |  }
+           |
+           |  @noinline def storeNormalHeapFields(
+           |      h: Holder,
+           |      arr: Array[AnyRef],
+           |      v: AnyRef
+           |  ): Unit = {
+           |    h.ref = v
+           |    arr(0) = v
+           |  }
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val h = new Holder(null)
+           |    val arr = new Array[AnyRef](2)
+           |    val off = stackalloc[Ptr[Byte]]()
+           |    storeOffHeapPtr(off, h)
+           |    val r1 = storePhiEscapingStackalloc(args.length > 0, h)
+           |    storeMemcpyEscapingStackalloc(off.asInstanceOf[Ptr[Byte]], h)
+           |    val r2 = storeNonEscapingStackalloc(h)
+           |    storeNormalHeapFields(h, arr, h)
+           |    if (r1 == 0 && r2 == 0L && arr(0) == null) println("ok")
+           |  }
+           |}
+           |""".stripMargin
+    )
+
+    for (compressed <- Seq(false, true)) {
+      optimize(
+        entry = "Main",
+        sources = sources,
+        setupConfig = _.withGC(build.GC.helix)
+          .withMode(build.Mode.releaseFast)
+          .withMultithreading(true)
+          .withOptimize(true)
+          .withGarbageCollectorConfig(_.withCompressedReferences(compressed))
+      ) {
+        case (config, optimized) =>
+          import scala.concurrent.Await
+          import scala.concurrent.ExecutionContext.Implicits.global
+          import scala.concurrent.duration._
+
+          implicit val platform: PlatformInfo = PlatformInfo(config)
+          val proxies =
+            GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+          implicit val meta: Metadata = new Metadata(optimized, config, proxies)
+          val origGenerated = Generate(
+            build.ScalaNative.encodedMainClass(config),
+            optimized.defns ++ proxies
+          )
+          implicit val logger: build.Logger = config.logger
+          val loweredDefns =
+            Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
+
+          def pinRawCalls(methodName: String): Int = {
+            val defn = loweredDefns
+              .collectFirst {
+                case d: nir.Defn.Define
+                    if d.name.top == nir.Global.Top("Main$") &&
+                      (d.name
+                        .asInstanceOf[nir.Global.Member]
+                        .sig
+                        .unmangled match {
+                        case nir.Sig.Method(id, _, _) => id == methodName
+                        case _                        => false
+                      }) =>
+                  d
+              }
+              .getOrElse(sys.error(s"missing lowered method $methodName"))
+            defn.insts.count {
+              case nir.Inst.Let(
+                    _,
+                    nir.Op.Call(_, nir.Val.Global(g, _), _),
+                    _
+                  ) =>
+                g.mangle.contains("scalanative_GC_helix_pin_raw_ptr")
+              case _ => false
+            }
+          }
+
+          assertTrue(
+            s"storeOffHeapPtr must emit pin_raw_ptr (compressed=$compressed)",
+            pinRawCalls("storeOffHeapPtr") >= 1
+          )
+          assertTrue(
+            s"storePhiEscapingStackalloc must emit pin_raw_ptr for second phi-merged stackalloc (compressed=$compressed)",
+            pinRawCalls("storePhiEscapingStackalloc") >= 1
+          )
+          assertTrue(
+            s"storeMemcpyEscapingStackalloc must emit pin_raw_ptr for memcpy-escaped stackalloc (compressed=$compressed)",
+            pinRawCalls("storeMemcpyEscapingStackalloc") >= 1
+          )
+          assertEquals(
+            s"storeNonEscapingStackalloc must NOT emit pin_raw_ptr (compressed=$compressed)",
+            0,
+            pinRawCalls("storeNonEscapingStackalloc")
+          )
+          assertEquals(
+            s"storeNormalHeapFields must NOT emit pin_raw_ptr (compressed=$compressed)",
+            0,
+            pinRawCalls("storeNormalHeapFields")
+          )
+      }
+    }
+  }
 }
