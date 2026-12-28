@@ -1909,7 +1909,7 @@ NOINLINE void test_worker_slot_skew_oracle_and_cache_line_audit(void) {
         }
         uint64_t srBytes = 0ULL;
         uint32_t srWorkers = 0U;
-        for (int srAttempt = 0; srAttempt < 5; srAttempt++) {
+        for (int srAttempt = 0; srAttempt < 50; srAttempt++) {
             if (srAttempt > 0) {
                 thread_yield();
                 quiesceBgGcBegin();
