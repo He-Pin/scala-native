@@ -46,49 +46,54 @@ abstract class ByteBuffer private[nio] (
   private[nio] var _isBigEndian: Boolean = true
 
   /** @since JDK 11 */
-  def mismatch(that: ByteBuffer): Int  = {
-    /* Circa SN 0.5.8 and well before, all Scala Native nio.Buffers,
-     * both direct and non-direct, have backing arrays.
-     * When a buffer is ReadOnly, that array is not accessible so one must
-     * compare the long, slow way.
-     */
+  @noinline
+  def mismatch(that: ByteBuffer): Int = {
+    val thisStart = this.position()
+    val thisRemaining = this.limit() - thisStart
+    val thatStart = that.position()
+    val thatRemaining = that.limit() - thatStart
+    val shortestLength = Math.min(thisRemaining, thatRemaining)
+    val i = firstDifference(thisStart, that, thatStart, shortestLength)
+    if (i < shortestLength) i
+    else if (thisRemaining == thatRemaining) -1
+    else shortestLength
+  }
 
-    if (this.hasArray() && that.hasArray()) {
-      ju.Arrays.mismatch(
-        this.array(),
-        this.position(),
-        this.limit(),
-        that.array(),
-        that.position(),
-        that.limit()
-      )
+  /** Index, from the starts, of the first of `len` elements of the buffers that
+   *  differs as by `compareTo`, or `len`. The caller reads each position once,
+   *  so that the ranges are inside the buffers whatever other threads do.
+   */
+  @inline private def firstDifference(
+      thisStart: Int,
+      that: ByteBuffer,
+      thatStart: Int,
+      len: Int
+  ): Int = {
+    val thisArray = this._array // even if read-only
+    val thatArray = that._array
+    var i = 0
+    if (thisArray != null && thatArray != null) {
+      val thisOffset = this._offset + thisStart
+      val thatOffset = that._offset + thatStart
+      if (len >= java.lang.BulkOps.MinBytes / 1 &&
+          ByteBuffer.compareElems(thisArray(thisOffset), thatArray(thatOffset)) == 0)
+        i = java.lang.BulkOps.mismatch(
+          thisArray,
+          thisOffset,
+          thatArray,
+          thatOffset,
+          len,
+          0
+        )
+      while (i < len &&
+          ByteBuffer.compareElems(thisArray(thisOffset + i), thatArray(thatOffset + i)) == 0)
+        i += 1
     } else {
-      val thisStart = this.position()
-      val thisRemaining = this.remaining()
-
-      val thatStart = that.position()
-      val thatRemaining = that.remaining()
-
-      val shortestLength = Math.min(thisRemaining, thatRemaining)
-
-      var mismatchedAt = -1
-
-      try {
-        var j = 0
-        while((j < shortestLength) && (mismatchedAt < 0)) {
-          if (this.get() != that.get())
-            mismatchedAt = j
-          j += 1
-        }
-      } finally {
-        this.position(thisStart)
-        that.position(thatStart)
-      }
-
-      if (mismatchedAt > -1) mismatchedAt
-      else if (thisRemaining == thatRemaining) -1
-      else shortestLength
+      while (i < len &&
+          ByteBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i)) == 0)
+        i += 1
     }
+    i
   }
 
   private def genBuffer = GenBuffer[ByteBuffer](this)
@@ -289,7 +294,8 @@ abstract class ByteBuffer private[nio] (
   }
 
   override def equals(that: Any): Boolean = that match {
-    case that: ByteBuffer => compareTo(that) == 0
+    case that: ByteBuffer =>
+      remaining() == that.remaining() && compareTo(that) == 0
     case _                => false
   }
 
@@ -302,25 +308,9 @@ abstract class ByteBuffer private[nio] (
       val thatStart = that.position()
       val thatRemaining = that.limit() - thatStart
       val shortestLength = Math.min(thisRemaining, thatRemaining)
-
-      var i = 0
-      var cmp = 0
-      val thisArray = this._array // even if read-only
-      val thatArray = that._array
-      if (thisArray != null && thatArray != null) {
-        val thisOffset = this._offset + thisStart
-        val thatOffset = that._offset + thatStart
-        while (cmp == 0 && i != shortestLength) {
-          cmp = ByteBuffer.compareElems(thisArray(thisOffset + i), thatArray(thatOffset + i))
-          i += 1
-        }
-      } else {
-        while (cmp == 0 && i != shortestLength) {
-          cmp = ByteBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i))
-          i += 1
-        }
-      }
-      if (cmp != 0) cmp
+      val i = firstDifference(thisStart, that, thatStart, shortestLength)
+      if (i < shortestLength)
+        ByteBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i))
       else Integer.compare(thisRemaining, thatRemaining)
     }
   }
@@ -558,49 +548,54 @@ abstract class CharBuffer private[nio] (
 
 
   /** @since JDK 11 */
-  def mismatch(that: CharBuffer): Int  = {
-    /* Circa SN 0.5.8 and well before, all Scala Native nio.Buffers,
-     * both direct and non-direct, have backing arrays.
-     * When a buffer is ReadOnly, that array is not accessible so one must
-     * compare the long, slow way.
-     */
+  @noinline
+  def mismatch(that: CharBuffer): Int = {
+    val thisStart = this.position()
+    val thisRemaining = this.limit() - thisStart
+    val thatStart = that.position()
+    val thatRemaining = that.limit() - thatStart
+    val shortestLength = Math.min(thisRemaining, thatRemaining)
+    val i = firstDifference(thisStart, that, thatStart, shortestLength)
+    if (i < shortestLength) i
+    else if (thisRemaining == thatRemaining) -1
+    else shortestLength
+  }
 
-    if (this.hasArray() && that.hasArray()) {
-      ju.Arrays.mismatch(
-        this.array(),
-        this.position(),
-        this.limit(),
-        that.array(),
-        that.position(),
-        that.limit()
-      )
+  /** Index, from the starts, of the first of `len` elements of the buffers that
+   *  differs as by `compareTo`, or `len`. The caller reads each position once,
+   *  so that the ranges are inside the buffers whatever other threads do.
+   */
+  @inline private def firstDifference(
+      thisStart: Int,
+      that: CharBuffer,
+      thatStart: Int,
+      len: Int
+  ): Int = {
+    val thisArray = this._array // even if read-only
+    val thatArray = that._array
+    var i = 0
+    if (thisArray != null && thatArray != null) {
+      val thisOffset = this._offset + thisStart
+      val thatOffset = that._offset + thatStart
+      if (len >= java.lang.BulkOps.MinBytes / 2 &&
+          CharBuffer.compareElems(thisArray(thisOffset), thatArray(thatOffset)) == 0)
+        i = java.lang.BulkOps.mismatch(
+          thisArray,
+          thisOffset,
+          thatArray,
+          thatOffset,
+          len,
+          1
+        )
+      while (i < len &&
+          CharBuffer.compareElems(thisArray(thisOffset + i), thatArray(thatOffset + i)) == 0)
+        i += 1
     } else {
-      val thisStart = this.position()
-      val thisRemaining = this.remaining()
-
-      val thatStart = that.position()
-      val thatRemaining = that.remaining()
-
-      val shortestLength = Math.min(thisRemaining, thatRemaining)
-
-      var mismatchedAt = -1
-
-      try {
-        var j = 0
-        while((j < shortestLength) && (mismatchedAt < 0)) {
-          if (this.get() != that.get())
-            mismatchedAt = j
-          j += 1
-        }
-      } finally {
-        this.position(thisStart)
-        that.position(thatStart)
-      }
-
-      if (mismatchedAt > -1) mismatchedAt
-      else if (thisRemaining == thatRemaining) -1
-      else shortestLength
+      while (i < len &&
+          CharBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i)) == 0)
+        i += 1
     }
+    i
   }
 
   private def genBuffer = GenBuffer[CharBuffer](this)
@@ -823,7 +818,8 @@ abstract class CharBuffer private[nio] (
   }
 
   override def equals(that: Any): Boolean = that match {
-    case that: CharBuffer => compareTo(that) == 0
+    case that: CharBuffer =>
+      remaining() == that.remaining() && compareTo(that) == 0
     case _                => false
   }
 
@@ -836,25 +832,9 @@ abstract class CharBuffer private[nio] (
       val thatStart = that.position()
       val thatRemaining = that.limit() - thatStart
       val shortestLength = Math.min(thisRemaining, thatRemaining)
-
-      var i = 0
-      var cmp = 0
-      val thisArray = this._array // even if read-only
-      val thatArray = that._array
-      if (thisArray != null && thatArray != null) {
-        val thisOffset = this._offset + thisStart
-        val thatOffset = that._offset + thatStart
-        while (cmp == 0 && i != shortestLength) {
-          cmp = CharBuffer.compareElems(thisArray(thisOffset + i), thatArray(thatOffset + i))
-          i += 1
-        }
-      } else {
-        while (cmp == 0 && i != shortestLength) {
-          cmp = CharBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i))
-          i += 1
-        }
-      }
-      if (cmp != 0) cmp
+      val i = firstDifference(thisStart, that, thatStart, shortestLength)
+      if (i < shortestLength)
+        CharBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i))
       else Integer.compare(thisRemaining, thatRemaining)
     }
   }
@@ -971,49 +951,54 @@ abstract class ShortBuffer private[nio] (
 
 
   /** @since JDK 11 */
-  def mismatch(that: ShortBuffer): Int  = {
-    /* Circa SN 0.5.8 and well before, all Scala Native nio.Buffers,
-     * both direct and non-direct, have backing arrays.
-     * When a buffer is ReadOnly, that array is not accessible so one must
-     * compare the long, slow way.
-     */
+  @noinline
+  def mismatch(that: ShortBuffer): Int = {
+    val thisStart = this.position()
+    val thisRemaining = this.limit() - thisStart
+    val thatStart = that.position()
+    val thatRemaining = that.limit() - thatStart
+    val shortestLength = Math.min(thisRemaining, thatRemaining)
+    val i = firstDifference(thisStart, that, thatStart, shortestLength)
+    if (i < shortestLength) i
+    else if (thisRemaining == thatRemaining) -1
+    else shortestLength
+  }
 
-    if (this.hasArray() && that.hasArray()) {
-      ju.Arrays.mismatch(
-        this.array(),
-        this.position(),
-        this.limit(),
-        that.array(),
-        that.position(),
-        that.limit()
-      )
+  /** Index, from the starts, of the first of `len` elements of the buffers that
+   *  differs as by `compareTo`, or `len`. The caller reads each position once,
+   *  so that the ranges are inside the buffers whatever other threads do.
+   */
+  @inline private def firstDifference(
+      thisStart: Int,
+      that: ShortBuffer,
+      thatStart: Int,
+      len: Int
+  ): Int = {
+    val thisArray = this._array // even if read-only
+    val thatArray = that._array
+    var i = 0
+    if (thisArray != null && thatArray != null) {
+      val thisOffset = this._offset + thisStart
+      val thatOffset = that._offset + thatStart
+      if (len >= java.lang.BulkOps.MinBytes / 2 &&
+          ShortBuffer.compareElems(thisArray(thisOffset), thatArray(thatOffset)) == 0)
+        i = java.lang.BulkOps.mismatch(
+          thisArray,
+          thisOffset,
+          thatArray,
+          thatOffset,
+          len,
+          1
+        )
+      while (i < len &&
+          ShortBuffer.compareElems(thisArray(thisOffset + i), thatArray(thatOffset + i)) == 0)
+        i += 1
     } else {
-      val thisStart = this.position()
-      val thisRemaining = this.remaining()
-
-      val thatStart = that.position()
-      val thatRemaining = that.remaining()
-
-      val shortestLength = Math.min(thisRemaining, thatRemaining)
-
-      var mismatchedAt = -1
-
-      try {
-        var j = 0
-        while((j < shortestLength) && (mismatchedAt < 0)) {
-          if (this.get() != that.get())
-            mismatchedAt = j
-          j += 1
-        }
-      } finally {
-        this.position(thisStart)
-        that.position(thatStart)
-      }
-
-      if (mismatchedAt > -1) mismatchedAt
-      else if (thisRemaining == thatRemaining) -1
-      else shortestLength
+      while (i < len &&
+          ShortBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i)) == 0)
+        i += 1
     }
+    i
   }
 
   private def genBuffer = GenBuffer[ShortBuffer](this)
@@ -1214,7 +1199,8 @@ abstract class ShortBuffer private[nio] (
   }
 
   override def equals(that: Any): Boolean = that match {
-    case that: ShortBuffer => compareTo(that) == 0
+    case that: ShortBuffer =>
+      remaining() == that.remaining() && compareTo(that) == 0
     case _                => false
   }
 
@@ -1227,25 +1213,9 @@ abstract class ShortBuffer private[nio] (
       val thatStart = that.position()
       val thatRemaining = that.limit() - thatStart
       val shortestLength = Math.min(thisRemaining, thatRemaining)
-
-      var i = 0
-      var cmp = 0
-      val thisArray = this._array // even if read-only
-      val thatArray = that._array
-      if (thisArray != null && thatArray != null) {
-        val thisOffset = this._offset + thisStart
-        val thatOffset = that._offset + thatStart
-        while (cmp == 0 && i != shortestLength) {
-          cmp = ShortBuffer.compareElems(thisArray(thisOffset + i), thatArray(thatOffset + i))
-          i += 1
-        }
-      } else {
-        while (cmp == 0 && i != shortestLength) {
-          cmp = ShortBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i))
-          i += 1
-        }
-      }
-      if (cmp != 0) cmp
+      val i = firstDifference(thisStart, that, thatStart, shortestLength)
+      if (i < shortestLength)
+        ShortBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i))
       else Integer.compare(thisRemaining, thatRemaining)
     }
   }
@@ -1319,49 +1289,54 @@ abstract class IntBuffer private[nio] (
 
 
   /** @since JDK 11 */
-  def mismatch(that: IntBuffer): Int  = {
-    /* Circa SN 0.5.8 and well before, all Scala Native nio.Buffers,
-     * both direct and non-direct, have backing arrays.
-     * When a buffer is ReadOnly, that array is not accessible so one must
-     * compare the long, slow way.
-     */
+  @noinline
+  def mismatch(that: IntBuffer): Int = {
+    val thisStart = this.position()
+    val thisRemaining = this.limit() - thisStart
+    val thatStart = that.position()
+    val thatRemaining = that.limit() - thatStart
+    val shortestLength = Math.min(thisRemaining, thatRemaining)
+    val i = firstDifference(thisStart, that, thatStart, shortestLength)
+    if (i < shortestLength) i
+    else if (thisRemaining == thatRemaining) -1
+    else shortestLength
+  }
 
-    if (this.hasArray() && that.hasArray()) {
-      ju.Arrays.mismatch(
-        this.array(),
-        this.position(),
-        this.limit(),
-        that.array(),
-        that.position(),
-        that.limit()
-      )
+  /** Index, from the starts, of the first of `len` elements of the buffers that
+   *  differs as by `compareTo`, or `len`. The caller reads each position once,
+   *  so that the ranges are inside the buffers whatever other threads do.
+   */
+  @inline private def firstDifference(
+      thisStart: Int,
+      that: IntBuffer,
+      thatStart: Int,
+      len: Int
+  ): Int = {
+    val thisArray = this._array // even if read-only
+    val thatArray = that._array
+    var i = 0
+    if (thisArray != null && thatArray != null) {
+      val thisOffset = this._offset + thisStart
+      val thatOffset = that._offset + thatStart
+      if (len >= java.lang.BulkOps.MinBytes / 4 &&
+          IntBuffer.compareElems(thisArray(thisOffset), thatArray(thatOffset)) == 0)
+        i = java.lang.BulkOps.mismatch(
+          thisArray,
+          thisOffset,
+          thatArray,
+          thatOffset,
+          len,
+          2
+        )
+      while (i < len &&
+          IntBuffer.compareElems(thisArray(thisOffset + i), thatArray(thatOffset + i)) == 0)
+        i += 1
     } else {
-      val thisStart = this.position()
-      val thisRemaining = this.remaining()
-
-      val thatStart = that.position()
-      val thatRemaining = that.remaining()
-
-      val shortestLength = Math.min(thisRemaining, thatRemaining)
-
-      var mismatchedAt = -1
-
-      try {
-        var j = 0
-        while((j < shortestLength) && (mismatchedAt < 0)) {
-          if (this.get() != that.get())
-            mismatchedAt = j
-          j += 1
-        }
-      } finally {
-        this.position(thisStart)
-        that.position(thatStart)
-      }
-
-      if (mismatchedAt > -1) mismatchedAt
-      else if (thisRemaining == thatRemaining) -1
-      else shortestLength
+      while (i < len &&
+          IntBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i)) == 0)
+        i += 1
     }
+    i
   }
 
   private def genBuffer = GenBuffer[IntBuffer](this)
@@ -1562,7 +1537,8 @@ abstract class IntBuffer private[nio] (
   }
 
   override def equals(that: Any): Boolean = that match {
-    case that: IntBuffer => compareTo(that) == 0
+    case that: IntBuffer =>
+      remaining() == that.remaining() && compareTo(that) == 0
     case _                => false
   }
 
@@ -1575,25 +1551,9 @@ abstract class IntBuffer private[nio] (
       val thatStart = that.position()
       val thatRemaining = that.limit() - thatStart
       val shortestLength = Math.min(thisRemaining, thatRemaining)
-
-      var i = 0
-      var cmp = 0
-      val thisArray = this._array // even if read-only
-      val thatArray = that._array
-      if (thisArray != null && thatArray != null) {
-        val thisOffset = this._offset + thisStart
-        val thatOffset = that._offset + thatStart
-        while (cmp == 0 && i != shortestLength) {
-          cmp = IntBuffer.compareElems(thisArray(thisOffset + i), thatArray(thatOffset + i))
-          i += 1
-        }
-      } else {
-        while (cmp == 0 && i != shortestLength) {
-          cmp = IntBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i))
-          i += 1
-        }
-      }
-      if (cmp != 0) cmp
+      val i = firstDifference(thisStart, that, thatStart, shortestLength)
+      if (i < shortestLength)
+        IntBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i))
       else Integer.compare(thisRemaining, thatRemaining)
     }
   }
@@ -1667,49 +1627,54 @@ abstract class LongBuffer private[nio] (
 
 
   /** @since JDK 11 */
-  def mismatch(that: LongBuffer): Int  = {
-    /* Circa SN 0.5.8 and well before, all Scala Native nio.Buffers,
-     * both direct and non-direct, have backing arrays.
-     * When a buffer is ReadOnly, that array is not accessible so one must
-     * compare the long, slow way.
-     */
+  @noinline
+  def mismatch(that: LongBuffer): Int = {
+    val thisStart = this.position()
+    val thisRemaining = this.limit() - thisStart
+    val thatStart = that.position()
+    val thatRemaining = that.limit() - thatStart
+    val shortestLength = Math.min(thisRemaining, thatRemaining)
+    val i = firstDifference(thisStart, that, thatStart, shortestLength)
+    if (i < shortestLength) i
+    else if (thisRemaining == thatRemaining) -1
+    else shortestLength
+  }
 
-    if (this.hasArray() && that.hasArray()) {
-      ju.Arrays.mismatch(
-        this.array(),
-        this.position(),
-        this.limit(),
-        that.array(),
-        that.position(),
-        that.limit()
-      )
+  /** Index, from the starts, of the first of `len` elements of the buffers that
+   *  differs as by `compareTo`, or `len`. The caller reads each position once,
+   *  so that the ranges are inside the buffers whatever other threads do.
+   */
+  @inline private def firstDifference(
+      thisStart: Int,
+      that: LongBuffer,
+      thatStart: Int,
+      len: Int
+  ): Int = {
+    val thisArray = this._array // even if read-only
+    val thatArray = that._array
+    var i = 0
+    if (thisArray != null && thatArray != null) {
+      val thisOffset = this._offset + thisStart
+      val thatOffset = that._offset + thatStart
+      if (len >= java.lang.BulkOps.MinBytes / 8 &&
+          LongBuffer.compareElems(thisArray(thisOffset), thatArray(thatOffset)) == 0)
+        i = java.lang.BulkOps.mismatch(
+          thisArray,
+          thisOffset,
+          thatArray,
+          thatOffset,
+          len,
+          3
+        )
+      while (i < len &&
+          LongBuffer.compareElems(thisArray(thisOffset + i), thatArray(thatOffset + i)) == 0)
+        i += 1
     } else {
-      val thisStart = this.position()
-      val thisRemaining = this.remaining()
-
-      val thatStart = that.position()
-      val thatRemaining = that.remaining()
-
-      val shortestLength = Math.min(thisRemaining, thatRemaining)
-
-      var mismatchedAt = -1
-
-      try {
-        var j = 0
-        while((j < shortestLength) && (mismatchedAt < 0)) {
-          if (this.get() != that.get())
-            mismatchedAt = j
-          j += 1
-        }
-      } finally {
-        this.position(thisStart)
-        that.position(thatStart)
-      }
-
-      if (mismatchedAt > -1) mismatchedAt
-      else if (thisRemaining == thatRemaining) -1
-      else shortestLength
+      while (i < len &&
+          LongBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i)) == 0)
+        i += 1
     }
+    i
   }
 
   private def genBuffer = GenBuffer[LongBuffer](this)
@@ -1910,7 +1875,8 @@ abstract class LongBuffer private[nio] (
   }
 
   override def equals(that: Any): Boolean = that match {
-    case that: LongBuffer => compareTo(that) == 0
+    case that: LongBuffer =>
+      remaining() == that.remaining() && compareTo(that) == 0
     case _                => false
   }
 
@@ -1923,25 +1889,9 @@ abstract class LongBuffer private[nio] (
       val thatStart = that.position()
       val thatRemaining = that.limit() - thatStart
       val shortestLength = Math.min(thisRemaining, thatRemaining)
-
-      var i = 0
-      var cmp = 0
-      val thisArray = this._array // even if read-only
-      val thatArray = that._array
-      if (thisArray != null && thatArray != null) {
-        val thisOffset = this._offset + thisStart
-        val thatOffset = that._offset + thatStart
-        while (cmp == 0 && i != shortestLength) {
-          cmp = LongBuffer.compareElems(thisArray(thisOffset + i), thatArray(thatOffset + i))
-          i += 1
-        }
-      } else {
-        while (cmp == 0 && i != shortestLength) {
-          cmp = LongBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i))
-          i += 1
-        }
-      }
-      if (cmp != 0) cmp
+      val i = firstDifference(thisStart, that, thatStart, shortestLength)
+      if (i < shortestLength)
+        LongBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i))
       else Integer.compare(thisRemaining, thatRemaining)
     }
   }
@@ -2022,49 +1972,55 @@ abstract class FloatBuffer private[nio] (
 
 
   /** @since JDK 11 */
-  def mismatch(that: FloatBuffer): Int  = {
-    /* Circa SN 0.5.8 and well before, all Scala Native nio.Buffers,
-     * both direct and non-direct, have backing arrays.
-     * When a buffer is ReadOnly, that array is not accessible so one must
-     * compare the long, slow way.
-     */
+  @noinline
+  def mismatch(that: FloatBuffer): Int = {
+    val thisStart = this.position()
+    val thisRemaining = this.limit() - thisStart
+    val thatStart = that.position()
+    val thatRemaining = that.limit() - thatStart
+    val shortestLength = Math.min(thisRemaining, thatRemaining)
+    val i = firstDifference(thisStart, that, thatStart, shortestLength)
+    if (i < shortestLength) i
+    else if (thisRemaining == thatRemaining) -1
+    else shortestLength
+  }
 
-    if (this.hasArray() && that.hasArray()) {
-      ju.Arrays.mismatch(
-        this.array(),
-        this.position(),
-        this.limit(),
-        that.array(),
-        that.position(),
-        that.limit()
-      )
+  /** Index, from the starts, of the first of `len` elements of the buffers that
+   *  differs as by `compareTo`, or `len`. The caller reads each position once,
+   *  so that the ranges are inside the buffers whatever other threads do.
+   */
+  @inline private def firstDifference(
+      thisStart: Int,
+      that: FloatBuffer,
+      thatStart: Int,
+      len: Int
+  ): Int = {
+    val thisArray = this._array // even if read-only
+    val thatArray = that._array
+    var i = 0
+    if (thisArray != null && thatArray != null) {
+      val thisOffset = this._offset + thisStart
+      val thatOffset = that._offset + thatStart
+      if (len >= java.lang.BulkOps.MinBytes / 4 &&
+          FloatBuffer.compareElems(thisArray(thisOffset), thatArray(thatOffset)) == 0)
+        i = java.lang.BulkOps.mismatch(
+          thisArray,
+          thisOffset,
+          thatArray,
+          thatOffset,
+          len,
+          2
+        )
+      // Elements with different bits can be equal
+      while (i < len &&
+          FloatBuffer.compareElems(thisArray(thisOffset + i), thatArray(thatOffset + i)) == 0)
+        i += 1
     } else {
-      val thisStart = this.position()
-      val thisRemaining = this.remaining()
-
-      val thatStart = that.position()
-      val thatRemaining = that.remaining()
-
-      val shortestLength = Math.min(thisRemaining, thatRemaining)
-
-      var mismatchedAt = -1
-
-      try {
-        var j = 0
-        while((j < shortestLength) && (mismatchedAt < 0)) {
-          if (this.get() != that.get())
-            mismatchedAt = j
-          j += 1
-        }
-      } finally {
-        this.position(thisStart)
-        that.position(thatStart)
-      }
-
-      if (mismatchedAt > -1) mismatchedAt
-      else if (thisRemaining == thatRemaining) -1
-      else shortestLength
+      while (i < len &&
+          FloatBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i)) == 0)
+        i += 1
     }
+    i
   }
 
   private def genBuffer = GenBuffer[FloatBuffer](this)
@@ -2265,7 +2221,8 @@ abstract class FloatBuffer private[nio] (
   }
 
   override def equals(that: Any): Boolean = that match {
-    case that: FloatBuffer => compareTo(that) == 0
+    case that: FloatBuffer =>
+      remaining() == that.remaining() && compareTo(that) == 0
     case _                => false
   }
 
@@ -2278,25 +2235,9 @@ abstract class FloatBuffer private[nio] (
       val thatStart = that.position()
       val thatRemaining = that.limit() - thatStart
       val shortestLength = Math.min(thisRemaining, thatRemaining)
-
-      var i = 0
-      var cmp = 0
-      val thisArray = this._array // even if read-only
-      val thatArray = that._array
-      if (thisArray != null && thatArray != null) {
-        val thisOffset = this._offset + thisStart
-        val thatOffset = that._offset + thatStart
-        while (cmp == 0 && i != shortestLength) {
-          cmp = FloatBuffer.compareElems(thisArray(thisOffset + i), thatArray(thatOffset + i))
-          i += 1
-        }
-      } else {
-        while (cmp == 0 && i != shortestLength) {
-          cmp = FloatBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i))
-          i += 1
-        }
-      }
-      if (cmp != 0) cmp
+      val i = firstDifference(thisStart, that, thatStart, shortestLength)
+      if (i < shortestLength)
+        FloatBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i))
       else Integer.compare(thisRemaining, thatRemaining)
     }
   }
@@ -2377,49 +2318,55 @@ abstract class DoubleBuffer private[nio] (
 
 
   /** @since JDK 11 */
-  def mismatch(that: DoubleBuffer): Int  = {
-    /* Circa SN 0.5.8 and well before, all Scala Native nio.Buffers,
-     * both direct and non-direct, have backing arrays.
-     * When a buffer is ReadOnly, that array is not accessible so one must
-     * compare the long, slow way.
-     */
+  @noinline
+  def mismatch(that: DoubleBuffer): Int = {
+    val thisStart = this.position()
+    val thisRemaining = this.limit() - thisStart
+    val thatStart = that.position()
+    val thatRemaining = that.limit() - thatStart
+    val shortestLength = Math.min(thisRemaining, thatRemaining)
+    val i = firstDifference(thisStart, that, thatStart, shortestLength)
+    if (i < shortestLength) i
+    else if (thisRemaining == thatRemaining) -1
+    else shortestLength
+  }
 
-    if (this.hasArray() && that.hasArray()) {
-      ju.Arrays.mismatch(
-        this.array(),
-        this.position(),
-        this.limit(),
-        that.array(),
-        that.position(),
-        that.limit()
-      )
+  /** Index, from the starts, of the first of `len` elements of the buffers that
+   *  differs as by `compareTo`, or `len`. The caller reads each position once,
+   *  so that the ranges are inside the buffers whatever other threads do.
+   */
+  @inline private def firstDifference(
+      thisStart: Int,
+      that: DoubleBuffer,
+      thatStart: Int,
+      len: Int
+  ): Int = {
+    val thisArray = this._array // even if read-only
+    val thatArray = that._array
+    var i = 0
+    if (thisArray != null && thatArray != null) {
+      val thisOffset = this._offset + thisStart
+      val thatOffset = that._offset + thatStart
+      if (len >= java.lang.BulkOps.MinBytes / 8 &&
+          DoubleBuffer.compareElems(thisArray(thisOffset), thatArray(thatOffset)) == 0)
+        i = java.lang.BulkOps.mismatch(
+          thisArray,
+          thisOffset,
+          thatArray,
+          thatOffset,
+          len,
+          3
+        )
+      // Elements with different bits can be equal
+      while (i < len &&
+          DoubleBuffer.compareElems(thisArray(thisOffset + i), thatArray(thatOffset + i)) == 0)
+        i += 1
     } else {
-      val thisStart = this.position()
-      val thisRemaining = this.remaining()
-
-      val thatStart = that.position()
-      val thatRemaining = that.remaining()
-
-      val shortestLength = Math.min(thisRemaining, thatRemaining)
-
-      var mismatchedAt = -1
-
-      try {
-        var j = 0
-        while((j < shortestLength) && (mismatchedAt < 0)) {
-          if (this.get() != that.get())
-            mismatchedAt = j
-          j += 1
-        }
-      } finally {
-        this.position(thisStart)
-        that.position(thatStart)
-      }
-
-      if (mismatchedAt > -1) mismatchedAt
-      else if (thisRemaining == thatRemaining) -1
-      else shortestLength
+      while (i < len &&
+          DoubleBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i)) == 0)
+        i += 1
     }
+    i
   }
 
   private def genBuffer = GenBuffer[DoubleBuffer](this)
@@ -2620,7 +2567,8 @@ abstract class DoubleBuffer private[nio] (
   }
 
   override def equals(that: Any): Boolean = that match {
-    case that: DoubleBuffer => compareTo(that) == 0
+    case that: DoubleBuffer =>
+      remaining() == that.remaining() && compareTo(that) == 0
     case _                => false
   }
 
@@ -2633,25 +2581,9 @@ abstract class DoubleBuffer private[nio] (
       val thatStart = that.position()
       val thatRemaining = that.limit() - thatStart
       val shortestLength = Math.min(thisRemaining, thatRemaining)
-
-      var i = 0
-      var cmp = 0
-      val thisArray = this._array // even if read-only
-      val thatArray = that._array
-      if (thisArray != null && thatArray != null) {
-        val thisOffset = this._offset + thisStart
-        val thatOffset = that._offset + thatStart
-        while (cmp == 0 && i != shortestLength) {
-          cmp = DoubleBuffer.compareElems(thisArray(thisOffset + i), thatArray(thatOffset + i))
-          i += 1
-        }
-      } else {
-        while (cmp == 0 && i != shortestLength) {
-          cmp = DoubleBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i))
-          i += 1
-        }
-      }
-      if (cmp != 0) cmp
+      val i = firstDifference(thisStart, that, thatStart, shortestLength)
+      if (i < shortestLength)
+        DoubleBuffer.compareElems(this.load(thisStart + i), that.load(thatStart + i))
       else Integer.compare(thisRemaining, thatRemaining)
     }
   }
