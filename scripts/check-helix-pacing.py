@@ -3293,16 +3293,37 @@ def run_gate_c2_climber_properties(quick: bool) -> None:
         )
 
     esc_cov = {"prefer_old": 0, "force_old": 0, "full_stw": 0}
+    esc_examples = 500 if quick else 1000
+    esc_settings = settings(
+        max_examples=esc_examples,
+        derandomize=True,
+        database=None,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+        verbosity=Verbosity.quiet,
+    )
 
     @given(
         committed=st.integers(min_value=16, max_value=65536),
         extra_max=st.integers(min_value=0, max_value=4096),
-        old_frac=st.integers(min_value=0, max_value=100),
-        evac_y=st.integers(min_value=0, max_value=24),
-        free_delta=st.integers(min_value=-8, max_value=8),
+        old_frac=st.one_of(
+            st.integers(min_value=0, max_value=100),
+            st.integers(min_value=50, max_value=95),
+        ),
+        evac_y=st.one_of(
+            st.integers(min_value=0, max_value=24),
+            st.integers(min_value=0, max_value=6),
+        ),
+        free_delta=st.one_of(
+            st.integers(min_value=-8, max_value=8),
+            st.integers(min_value=-4, max_value=0),
+        ),
         stripes=st.integers(min_value=0, max_value=64),
         min_reg=st.integers(min_value=1, max_value=4),
-        stalls=st.integers(min_value=0, max_value=24),
+        stalls=st.one_of(
+            st.integers(min_value=0, max_value=24),
+            st.integers(min_value=2, max_value=20),
+        ),
         gc_active=st.sampled_from([False, False, True]),
         forced_old=st.sampled_from([False, False, True]),
         has_gaps=st.sampled_from([False, False, True]),
@@ -3310,7 +3331,7 @@ def run_gate_c2_climber_properties(quick: bool) -> None:
         cur_old=st.integers(min_value=0, max_value=100),
         target_delta=st.sampled_from([0, 1, 1, 2]),
     )
-    @prop_settings
+    @esc_settings
     def prop_stall_escalation_scale_invariants(
         committed: int,
         extra_max: int,
@@ -3410,7 +3431,7 @@ def run_gate_c2_climber_properties(quick: bool) -> None:
     ), f"Gate C2 stall-escalation vacuous: {esc_cov}"
     print(
         f"  [Gate C2 PASS] Hypothesis WindowClimber & Stall-Escalation properties passed "
-        f"(examples={climber_examples}, rollbacks={climber_cov['rollbacks']}, "
+        f"(examples={climber_examples}, escExamples={esc_examples}, rollbacks={climber_cov['rollbacks']}, "
         f"probes={climber_cov['probes']}, phaseRuns={climber_cov['phase_runs']}, "
         f"preferOld={esc_cov['prefer_old']}, forceOld={esc_cov['force_old']}, fullStw={esc_cov['full_stw']})."
     )

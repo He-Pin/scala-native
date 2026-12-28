@@ -246,10 +246,6 @@ fi
 
 echo "=== [libFuzzer Gate ($LABEL)] Running $((10#$FUZZ_RUNS)) coverage-guided iterations (swarm_seed=$SWARM_SEED, require_reach=$REQUIRE_REACH) ==="
 SYM_PATH="$(dirname "$FUZZ_CC")/llvm-symbolizer"
-SYM_ENV=()
-if [[ -x "$SYM_PATH" ]]; then
-  SYM_ENV=(ASAN_SYMBOLIZER_PATH="$SYM_PATH")
-fi
 FUZZ_LEAK_FLAGS=()
 ASAN_LEAK_OPT="$DETECT_LEAKS"
 if [[ "$(uname -s)" == "Darwin" || "$DETECT_LEAKS" == "0" ]]; then
@@ -266,20 +262,27 @@ if [[ "$(uname -s)" == "Darwin" || "$DETECT_LEAKS" == "0" ]]; then
   fi
 fi
 FUZZ_LOG="$LABEL_TMP_DIR/fuzz_run.log"
-env ${SYM_ENV[@]+"${SYM_ENV[@]}"} \
-  GC_HELIX_VERIFY="$VERIFY_FLAG" \
-  GC_HELIX_CHECKMARK="$CHECKMARK_FLAG" \
-  HELIX_FUZZ_SWARM_SEED="$SWARM_SEED" \
-  HELIX_FUZZ_REQUIRE_REACH="$REQUIRE_REACH" \
-  ASAN_OPTIONS="detect_stack_use_after_return=0:detect_leaks=${ASAN_LEAK_OPT}" \
-  "$BIN" "$CORPUS_DIR" \
-  -artifact_prefix="$FUZZ_RUN_DIR/${LABEL}-" \
-  ${FUZZ_LEAK_FLAGS[@]+"${FUZZ_LEAK_FLAGS[@]}"} \
-  -len_control=0 \
-  -rss_limit_mb=4096 \
-  -timeout="$((10#$FUZZ_INPUT_TIMEOUT))" \
-  -runs="$((10#$FUZZ_RUNS))" -max_len=128 -max_total_time="$((10#$FUZZ_MAX_TIME))" -seed="$((10#$FUZZ_SEED))" \
-  >"$FUZZ_LOG" 2>&1 &
+# Export inside a subshell and `exec "$BIN"` directly instead of invoking POSIX
+# `env`: when `$ROOT` contains `=` (e.g. matrix workspaces like `os=linux` or
+# `ttl=63d`), `env` parses `"$BIN"`, `"$CORPUS_DIR"`, and `-flag=val` options
+# as `NAME=VALUE` assignments and exits 0 without executing `$BIN`.
+(
+  if [[ -x "$SYM_PATH" ]]; then
+    export ASAN_SYMBOLIZER_PATH="$SYM_PATH"
+  fi
+  export GC_HELIX_VERIFY="$VERIFY_FLAG" \
+         GC_HELIX_CHECKMARK="$CHECKMARK_FLAG" \
+         HELIX_FUZZ_SWARM_SEED="$SWARM_SEED" \
+         HELIX_FUZZ_REQUIRE_REACH="$REQUIRE_REACH" \
+         ASAN_OPTIONS="detect_stack_use_after_return=0:detect_leaks=${ASAN_LEAK_OPT}"
+  exec "$BIN" "$CORPUS_DIR" \
+    -artifact_prefix="$FUZZ_RUN_DIR/${LABEL}-" \
+    ${FUZZ_LEAK_FLAGS[@]+"${FUZZ_LEAK_FLAGS[@]}"} \
+    -len_control=0 \
+    -rss_limit_mb=4096 \
+    -timeout="$((10#$FUZZ_INPUT_TIMEOUT))" \
+    -runs="$((10#$FUZZ_RUNS))" -max_len=128 -max_total_time="$((10#$FUZZ_MAX_TIME))" -seed="$((10#$FUZZ_SEED))"
+) >"$FUZZ_LOG" 2>&1 &
 FUZZ_PID="$!"
 set +e
 wait "$FUZZ_PID"
