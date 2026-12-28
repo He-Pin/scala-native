@@ -303,12 +303,14 @@ static inline bool HelixObject_HasRawPtrFields(const Rtti *rtti) {
 // Young GC's precise-only slot scanner does not visit.
 static inline bool HelixObject_HasConservativeFields(const Rtti *rtti) {
     int32_t flags = rtti->rt.flags;
+    // First, because an array has its dimensions where a class has some of the
+    // other flags.
+    if (flags & RTTI_FLAG_IS_ARRAY) {
+        return (flags & RTTI_ARRAY_SCAN_MASK) == RTTI_ARRAY_SCAN_CONSERVATIVE;
+    }
     if (UNLIKELY((flags & (RTTI_FLAG_HAS_OBJECT_TRACER |
                            RTTI_FLAG_HAS_CONSERVATIVE_FIELDS)) != 0)) {
         return true;
-    }
-    if (flags & RTTI_FLAG_IS_ARRAY) {
-        return (flags & RTTI_ARRAY_SCAN_MASK) == RTTI_ARRAY_SCAN_CONSERVATIVE;
     }
     return HelixObject_HasRawPtrFields(rtti);
 }
