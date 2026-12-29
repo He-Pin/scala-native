@@ -50,6 +50,17 @@ object FileHelpers {
       else Normal
   }
 
+  /** Reads the next entry of dir into the caller's entry.
+   *
+   *  Unlike posixlib readdir(dir) it allocates nothing, so entry can live on
+   *  the stack.
+   *
+   *  @return
+   *    0 on success, -1 at the end of the directory, an errno otherwise
+   */
+  def readDirEntry(dir: Ptr[DIR], entry: Ptr[dirent]): CInt =
+    scalanative_readdirImpl(dir, entry)
+
   /** Null when the directory cannot be opened. */
   def list[T: ClassTag](
       path: String,

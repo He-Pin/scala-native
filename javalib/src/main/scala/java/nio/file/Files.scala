@@ -1374,12 +1374,14 @@ object Files {
        */
       private def nextEntry(): T = synchronized {
         var found: T = null
+        // On the stack: readdir() of posixlib allocates an array per entry.
+        val entry = stackalloc[dirent]()
         while (found == null && !posixDirClosed) { // Issue #4431
-          val entry = { errno = 0; readdir(posixDir) }
+          val res = FileHelpers.readDirEntry(posixDir, entry)
 
-          if (entry == null) {
-            if (errno != 0)
-              throw new UncheckedIOException(PosixException(dirString, errno))
+          if (res != 0) {
+            if (res > 0) // An errno, -1 is the end of the stream
+              throw new UncheckedIOException(PosixException(dirString, res))
             closeImpl() // End of OS directory stream
           } else {
             /* Skip "." and "..", Java does not want to see them.
@@ -1967,11 +1969,11 @@ object Files {
         }
 
         try
-          readFully(pathSize.toInt) { (ptr, count) =>
+          readFully(pathSize.toInt) { (buf, offset, count) =>
             var read = -1
             while ({
               errno = 0
-              read = unistd.read(fd, ptr, count.toUInt).toInt
+              read = unistd.read(fd, buf.at(offset), count.toUInt).toInt
               read == -1 && errno == EINTR
             }) ()
             if (read == -1) throw UnixException(path.toString, errno)
@@ -1981,9 +1983,14 @@ object Files {
       } else {
         withFileOpen(path.toString, access = FILE_GENERIC_READ) { handle =>
           val bytesRead = stackalloc[DWord]()
-          readFully(pathSize.toInt) { (ptr, count) =>
-            if (!FileApi.ReadFile(handle, ptr, count.toUInt, bytesRead, null))
-              throw WindowsException.onPath(path.toString())
+          readFully(pathSize.toInt) { (buf, offset, count) =>
+            if (!FileApi.ReadFile(
+                  handle,
+                  buf.at(offset),
+                  count.toUInt,
+                  bytesRead,
+                  null
+                )) throw WindowsException.onPath(path.toString())
             (!bytesRead).toInt
           }
         }
@@ -1993,9 +2000,13 @@ object Files {
   /* The reported size is only a hint: files in /proc report 0, files in
    * /sys report 4096 while holding less, FIFOs report 0, and files may grow
    * while open. Read until readOrThrow returns 0. SN Issue #5238.
+   *
+   * readOrThrow takes the array and an offset rather than a Ptr: a Ptr
+   * passed through a function value is boxed, and a box that refers into an
+   * array keeps a moving garbage collector from moving that array.
    */
   private def readFully(sizeHint: Int)(
-      readOrThrow: (Ptr[Byte], Int) => Int
+      readOrThrow: (Array[Byte], Int, Int) => Int
   ): Array[Byte] = {
     val MaxArraySize = Int.MaxValue - 8
     val DefaultBufferSize = 8192
@@ -2008,8 +2019,8 @@ object Files {
       if (offset == buf.length) {
         // Buffer full: probe for more data before growing it, so that
         // files matching their reported size are not copied.
-        val probe = stackalloc[Byte]()
-        if (readOrThrow(probe, 1) == 0) eof = true
+        val probe = new Array[Byte](1)
+        if (readOrThrow(probe, 0, 1) == 0) eof = true
         else {
           if (buf.length >= MaxArraySize)
             throw new OutOfMemoryError("Required array size too large")
@@ -2020,11 +2031,11 @@ object Files {
             )
             .toInt
           buf = Arrays.copyOf(buf, newLength)
-          buf(offset) = !probe
+          buf(offset) = probe(0)
           offset += 1
         }
       } else {
-        val read = readOrThrow(buf.at(offset), buf.length - offset)
+        val read = readOrThrow(buf, offset, buf.length - offset)
         if (read == 0) eof = true
         else offset += read
       }
