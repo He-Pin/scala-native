@@ -162,8 +162,10 @@ NOINLINE void scalanative_GC_shutdown(void) {
             Helix_AlignUp((size_t)(SZ), HELIX_ALLOC_ALIGNMENT)))               \
     HELIX_GC_ALLOC_INLINE void *scalanative_GC_helix_alloc_small_##SZ(         \
         void *info) {                                                          \
-        const size_t alignedSz =                                               \
-            Helix_AlignUp((size_t)(SZ), HELIX_ALLOC_ALIGNMENT);                \
+        const size_t rawSz = (size_t)(SZ) < sizeof(ObjectHeader)               \
+                                 ? sizeof(ObjectHeader)                        \
+                                 : (size_t)(SZ);                               \
+        const size_t alignedSz = Helix_AlignUp(rawSz, HELIX_ALLOC_ALIGNMENT);  \
         HelixAllocBuffer *tlab = HELIX_FAST_CURRENT_TLAB();                    \
         uintptr_t cur = tlab->cursor;                                          \
         uintptr_t limit = tlab->limit;                                         \

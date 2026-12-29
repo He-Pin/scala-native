@@ -3381,6 +3381,9 @@ HelixHeap_CopyOfPrimSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
                         HelixObject_IsPointerFree(arrcls), true, &usedTlab);
     }
 
+    if (triggeredDirectCheck) {
+        HelixObject_ClearUnzeroedHeaderTail((Object *)arr);
+    }
     ArrayHeader_SetDimensions(arr, (int32_t)newLen, (int32_t)stride);
     if (copyBytes > 0U) {
         Object *resolvedSrc =

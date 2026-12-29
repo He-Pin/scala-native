@@ -59,6 +59,27 @@ static inline void HelixObject_StoreHeaderRelaxed(Object *obj,
                           memory_order_relaxed);
 }
 
+// Clear any `ObjectHeader` tail word not written by `Object_SetRtti` when an
+// allocator claims recycled memory without pre-zeroing `ObjectHeader` (such as
+// `HelixHeap_CopyOfPrimSlow`'s direct-Young prefix-skip path under
+// `USES_SEPARATE_LOCKWORD`).
+static inline void HelixObject_ClearUnzeroedHeaderTail(Object *obj) {
+#ifdef USES_SEPARATE_LOCKWORD
+#ifdef __CPROVER__
+    obj->header.lockWord = 0U;
+#else
+    _Static_assert(sizeof(ObjectHeader) - offsetof(ObjectHeader, lockWord) ==
+                       sizeof(word_t),
+                   "Separate lockWord tail must occupy exactly one word");
+    word_t zeroWord = 0U;
+    __builtin_memcpy((char *)&obj->header + offsetof(ObjectHeader, lockWord),
+                     &zeroWord, sizeof(zeroWord));
+#endif
+#else
+    (void)obj;
+#endif
+}
+
 static inline bool HelixObject_IsForwardedWord(uintptr_t headerWord) {
     return (headerWord & HELIX_FORWARDING_TAG) == HELIX_FORWARDING_TAG;
 }

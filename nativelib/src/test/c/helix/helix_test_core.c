@@ -2039,14 +2039,18 @@ NOINLINE void test_size_specialized_alloc_and_copy_of_prim(void) {
     memset(roots, 0, sizeof(roots));
     scalanative_GC_add_roots(&roots[0], &roots[16]);
 
-    // 1. Cold-TLAB slow-path refill + warm-TLAB bump across all 10 sizes.
+    // 1. Cold-TLAB slow-path refill + warm-TLAB bump across all 10 sizes
+    //    (including `small_8` under 16B `USES_SEPARATE_LOCKWORD` headers).
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
-    size_t startIdx = (sizeof(ObjectHeader) > 8U) ? 1U : 0U;
+    size_t startIdx = 0U;
     for (size_t round = 0U; round < 3U; round++) {
         for (size_t i = startIdx; i < 10U; i++) {
             uint8_t *obj = (uint8_t *)kFns[i](szRttis[i]);
             assert(obj != NULL);
             assert(Object_Rtti((const Object *)obj) == szRttis[i]);
+#ifdef USES_LOCKWORD
+            assert(Object_LockWord((const Object *)obj) == 0U);
+#endif
             for (size_t b = sizeof(ObjectHeader); b < kSizes[i]; b++) {
                 assert(obj[b] == 0U);
                 obj[b] = (uint8_t)(0xA0U + i + (b & 7U));
@@ -2125,7 +2129,21 @@ NOINLINE void test_size_specialized_alloc_and_copy_of_prim(void) {
         assert(dstSmallBytes[k] == 0U);
     }
 
-    // Medium direct-Young copy (12 KiB -> 20 KiB) over dirty recycled memory:
+    // Poison recycled Young regions with `0xFF` (whose low 3 bits `0x7` equal
+    // `HELIX_LOCKWORD_EVAC_SYNC`, unlike `0xCD` whose `0x5` matches a valid
+    // contended lightweight lock state) so any skipped `ObjectHeader.lockWord`
+    // clear under `USES_SEPARATE_LOCKWORD` is deterministically caught.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    for (int p = 0; p < 15; p++) {
+        ArrayHeader *poison = (ArrayHeader *)scalanative_GC_helix_alloc_array_1(
+            byteArrayRtti, 8000U);
+        memset(poison + 1, 0xFF, 8000U);
+    }
+    scrubStackFrame();
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    // Medium direct-Young copy (12 KiB -> 20 KiB) over 0xFF-dirty recycled
+    // memory:
     ArrayHeader *srcMed = (ArrayHeader *)scalanative_GC_helix_alloc_array_4(
         byteArrayRtti, 3072U); // 12 KiB payload
     uint32_t *srcMedWords = (uint32_t *)(srcMed + 1);
@@ -2136,6 +2154,10 @@ NOINLINE void test_size_specialized_alloc_and_copy_of_prim(void) {
     ArrayHeader *dstMed = (ArrayHeader *)scalanative_GC_helix_copy_of_prim(
         byteArrayRtti, helixLoadRef(&roots[15]), 128U, 2800U, 5120U, 4U);
     assert(dstMed->length == 5120 && dstMed->stride == 4);
+#ifdef USES_LOCKWORD
+    assert(Object_LockWord((const Object *)dstSmall) == 0U);
+    assert(Object_LockWord((const Object *)dstMed) == 0U);
+#endif
     const uint32_t *dstMedWords = (const uint32_t *)(dstMed + 1);
     for (size_t k = 0U; k < 2800U; k++) {
         assert(dstMedWords[k] == (uint32_t)(0x5A000000U ^ ((k + 128U) * 131U)));
@@ -2147,6 +2169,9 @@ NOINLINE void test_size_specialized_alloc_and_copy_of_prim(void) {
     scrubStackFrame();
     HelixCollector_CollectYoung(&helixHeap, true);
     dstMed = (ArrayHeader *)helixLoadRef(&roots[15]);
+#ifdef USES_LOCKWORD
+    assert(Object_LockWord((const Object *)dstMed) == 0U);
+#endif
     dstMedWords = (const uint32_t *)(dstMed + 1);
     assert(dstMedWords[0] == (uint32_t)(0x5A000000U ^ (128U * 131U)));
     assert(dstMedWords[2799] ==
