@@ -782,6 +782,29 @@ typedef struct HelixWrappedThreadArgs {
     size_t argsInteriorOff;
 } HelixWrappedThreadArgs;
 
+#if defined(_WIN32) || !defined(SCALANATIVE_GC_HELIX_NO_MMU) ||                \
+    defined(SCALANATIVE_MULTITHREADING_ENABLED)
+// The argument of a new thread may be an object. It is not pinned: without a
+// handle it could move before the thread takes it over, so a failure to get one
+// fails the creation. So does a caller that is not Managed: nothing kept the
+// object in place for it.
+static bool helixHoldThreadArgs(RoutineArgs args, bool isManaged,
+                                void **stableRef, size_t *interiorOff) {
+    if (args == NULL || !helixHeap.initialized ||
+        !HelixHeap_ContainsPtr(&helixHeap, args))
+        return true;
+    if (!isManaged)
+        return false;
+    Object *baseObj =
+        HelixHeap_FindObjectContaining(&helixHeap, (uintptr_t)args);
+    if (baseObj == NULL)
+        return false;
+    *interiorOff = (size_t)((uintptr_t)args - (uintptr_t)baseObj);
+    *stableRef = scalanative_GC_stable_ref_create(baseObj);
+    return *stableRef != NULL;
+}
+#endif
+
 extern void scalanative_StackOverflowGuards_close(void);
 
 #ifdef _WIN32
@@ -846,7 +869,7 @@ HANDLE scalanative_GC_CreateThread(LPSECURITY_ATTRIBUTES threadAttributes,
                                    SIZE_T stackSize, ThreadStartRoutine routine,
                                    RoutineArgs args, DWORD creationFlags,
                                    DWORD *threadId) {
-    volatile RoutineArgs pinnedArg = args;
+    volatile RoutineArgs rawArg = args;
     MutatorThread *self = currentMutatorThread;
     bool wasManaged =
         (self != NULL &&
@@ -854,34 +877,30 @@ HANDLE scalanative_GC_CreateThread(LPSECURITY_ATTRIBUTES threadAttributes,
              GC_MutatorThreadState_Managed);
     void *argsStableRef = NULL;
     size_t argsInteriorOff = 0U;
-    if (wasManaged && args != NULL && helixHeap.initialized &&
-        HelixHeap_ContainsPtr(&helixHeap, args)) {
-        Object *baseObj =
-            HelixHeap_FindObjectContaining(&helixHeap, (uintptr_t)args);
-        if (baseObj != NULL) {
-            argsInteriorOff = (size_t)((uintptr_t)args - (uintptr_t)baseObj);
-            argsStableRef = scalanative_GC_stable_ref_create(baseObj);
-            if (argsStableRef != NULL) {
-                pinnedArg = NULL;
-            }
-        }
-    }
+    bool argsHeld =
+        helixHoldThreadArgs(args, wasManaged, &argsStableRef, &argsInteriorOff);
+    if (argsStableRef != NULL)
+        rawArg = NULL;
     if (wasManaged) {
         HelixMutatorThread_PreFlushSatb(self);
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
     }
     HelixWrappedThreadArgs *proxyArgs =
-        (HelixWrappedThreadArgs *)HelixFootprint_Malloc(
-            HELIX_FOOTPRINT_MUTATOR_NODES, sizeof(HelixWrappedThreadArgs));
+        !argsHeld ? NULL
+                  : (HelixWrappedThreadArgs *)HelixFootprint_Malloc(
+                        HELIX_FOOTPRINT_MUTATOR_NODES,
+                        sizeof(HelixWrappedThreadArgs));
     HANDLE h = NULL;
+    DWORD error = ERROR_NOT_ENOUGH_MEMORY;
     if (proxyArgs != NULL) {
         proxyArgs->fn = routine;
-        proxyArgs->args = argsStableRef != NULL ? NULL : (RoutineArgs)pinnedArg;
+        proxyArgs->args = argsStableRef != NULL ? NULL : (RoutineArgs)rawArg;
         proxyArgs->argsStableRef = argsStableRef;
         proxyArgs->argsInteriorOff = argsInteriorOff;
         h = CreateThread(threadAttributes, stackSize, &helixProxyThreadStart,
                          (RoutineArgs)proxyArgs, creationFlags, threadId);
         if (h == NULL) {
+            error = GetLastError();
             HelixFootprint_Free(HELIX_FOOTPRINT_MUTATOR_NODES, proxyArgs,
                                 sizeof(HelixWrappedThreadArgs));
         }
@@ -892,6 +911,8 @@ HANDLE scalanative_GC_CreateThread(LPSECURITY_ATTRIBUTES threadAttributes,
     if (h == NULL && argsStableRef != NULL) {
         scalanative_GC_stable_ref_dispose(argsStableRef);
     }
+    if (h == NULL)
+        SetLastError(error);
     return h;
 }
 #elif defined(SCALANATIVE_GC_HELIX_NO_MMU) &&                                  \
@@ -972,7 +993,7 @@ int scalanative_GC_pthread_create(pthread_t *thread, pthread_attr_t *attr,
     // and transition a Managed caller to Unmanaged around `pthread_create` so
     // kernel stack `mmap`/`mprotect`/`clone` never stalls STW TTSP or contends
     // on process-wide VM locks while Managed.
-    volatile RoutineArgs pinnedArg = args;
+    volatile RoutineArgs rawArg = args;
     MutatorThread *self = currentMutatorThread;
     bool wasManaged =
         (self != NULL &&
@@ -980,29 +1001,23 @@ int scalanative_GC_pthread_create(pthread_t *thread, pthread_attr_t *attr,
              GC_MutatorThreadState_Managed);
     void *argsStableRef = NULL;
     size_t argsInteriorOff = 0U;
-    if (wasManaged && args != NULL && helixHeap.initialized &&
-        HelixHeap_ContainsPtr(&helixHeap, args)) {
-        Object *baseObj =
-            HelixHeap_FindObjectContaining(&helixHeap, (uintptr_t)args);
-        if (baseObj != NULL) {
-            argsInteriorOff = (size_t)((uintptr_t)args - (uintptr_t)baseObj);
-            argsStableRef = scalanative_GC_stable_ref_create(baseObj);
-            if (argsStableRef != NULL) {
-                pinnedArg = NULL;
-            }
-        }
-    }
+    bool argsHeld =
+        helixHoldThreadArgs(args, wasManaged, &argsStableRef, &argsInteriorOff);
+    if (argsStableRef != NULL)
+        rawArg = NULL;
     if (wasManaged) {
         HelixMutatorThread_PreFlushSatb(self);
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
     }
     HelixWrappedThreadArgs *proxyArgs =
-        (HelixWrappedThreadArgs *)HelixFootprint_Malloc(
-            HELIX_FOOTPRINT_MUTATOR_NODES, sizeof(HelixWrappedThreadArgs));
+        !argsHeld ? NULL
+                  : (HelixWrappedThreadArgs *)HelixFootprint_Malloc(
+                        HELIX_FOOTPRINT_MUTATOR_NODES,
+                        sizeof(HelixWrappedThreadArgs));
     int rc = ENOMEM;
     if (proxyArgs != NULL) {
         proxyArgs->fn = routine;
-        proxyArgs->args = argsStableRef != NULL ? NULL : (RoutineArgs)pinnedArg;
+        proxyArgs->args = argsStableRef != NULL ? NULL : (RoutineArgs)rawArg;
         proxyArgs->argsStableRef = argsStableRef;
         proxyArgs->argsInteriorOff = argsInteriorOff;
         rc = pthread_create(thread, attr, &helixProxyThreadStart,

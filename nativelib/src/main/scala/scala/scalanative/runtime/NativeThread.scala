@@ -371,10 +371,11 @@ object NativeThread {
     else false
   }
 
-  def threadRoutineArgs(thread: NativeThread): ThreadRoutineArg = {
-    GC.pin(Intrinsics.castObjectToRawPtr(thread))
-    thread
-  }
+  /** The argument of a new thread. The collector keeps it alive until the new
+   *  thread has taken it over, and hands over its address at that time: a
+   *  moving collector needs no pin.
+   */
+  def threadRoutineArgs(thread: NativeThread): ThreadRoutineArg = thread
 
   object Registry {
     // Replace with ConcurrentHashMap when thread-safe
