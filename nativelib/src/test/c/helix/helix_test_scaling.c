@@ -3088,17 +3088,24 @@ NOINLINE void test_stw_parallel_root_stealing_and_vt_young_clean_skip(void) {
         memory_order_acquire);
     uint64_t finalMarkSkipped = atomic_load_explicit(
         &helixHeap.lastOldFinalMarkVtSkipped, memory_order_acquire);
+    uint64_t oldGroupSkipped = atomic_load_explicit(
+        &helixHeap.lastStwSpecialOldGroupSkipped, memory_order_acquire);
+    // PITFALL: Do NOT read `taskSkewReports[HELIX_TASK_STW_SCAN_ROOTS]
+    // .lastWorkerCount` after `CollectOld`: Init-Group-0 STW runs AFTER
+    // Init-Old-Mark STW and now replays all 516 dormant VTs in ~10us via O(1)
+    // `oldPinR[6]` caching on a single worker (avoiding futex wakeup overhead),
+    // overwriting `lastWorkerCount` with 1. Check `lastOldInitMarkStwWorkers`
+    // for Init-Old-Mark's parallel fanout and `lastStwSpecialOldGroupSkipped`
+    // for Init-Group-0's O(1) replay skip!
     uint32_t stwOldWorkers = atomic_load_explicit(
-        &helixHeap.taskSkewReports[HELIX_TASK_STW_SCAN_ROOTS].lastWorkerCount,
-        memory_order_acquire);
-    // All 512+ dormant VTs were captured in parallel at Init-Old-Mark STW (and
-    // Init-Group-0 STW) and therefore take the O(1) zero-byte `markedIn`-stamp
-    // path in Final-Mark STW (so a single worker can stamp all 516 entries in
-    // ~1us before OS helper wakeup). Verify BOTH Final-Mark O(1) skip AND
-    // multi-worker STW root-stealing fanout across the Old cycle.
+        &helixHeap.lastOldInitMarkStwWorkers, memory_order_acquire);
+    // All 512+ dormant VTs were captured in parallel at Init-Old-Mark STW,
+    // take the O(1) zero-byte `markedIn`-stamp path in Final-Mark STW, and
+    // replay `oldPinR[6]` at O(1) in Init-Group-0 STW. Verify all three!
     assert(vtTraceWork >= nSleepVts);
     assert(vtTraceWorkers >= 1U);
     assert(finalMarkSkipped >= nSleepVts);
+    assert(oldGroupSkipped >= nSleepVts);
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (helixHeap.normalGcThreads >= 2) {
         for (int oldStwRetry = 0; oldStwRetry < 50 && stwOldWorkers < 2U;
@@ -3110,9 +3117,7 @@ NOINLINE void test_stw_parallel_root_stealing_and_vt_young_clean_skip(void) {
             scrubStackFrame();
             assert(HelixCollector_CollectOld(&helixHeap, true));
             stwOldWorkers = atomic_load_explicit(
-                &helixHeap.taskSkewReports[HELIX_TASK_STW_SCAN_ROOTS]
-                     .lastWorkerCount,
-                memory_order_acquire);
+                &helixHeap.lastOldInitMarkStwWorkers, memory_order_acquire);
         }
         assert(stwOldWorkers >= 2U);
     }

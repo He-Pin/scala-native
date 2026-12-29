@@ -530,6 +530,15 @@ size_t HelixPolicy_ComputeStwRootWorkUnits(
     size_t prevScanBytes, size_t prevSpecialCount, size_t maxStealable,
     bool scanSpecials, size_t wakeupBytes, size_t specialEstBytes);
 
+// Discount O(1) cache-skipped and resumed virtual-thread specials when sizing
+// Init-Young / Init-Group-g STW root-scan parallelism and chasing-thread burst,
+// preventing multi-thread futex join tails when 95%+ of specials only touch
+// a single metadata cache line (`~64B` vs `4 KiB` full stack scan).
+size_t HelixPolicy_ComputeEffectiveStwSpecialCount(size_t specialCount,
+                                                   uint64_t prevSkipped,
+                                                   uint64_t prevResumed,
+                                                   bool canSkipCache);
+
 // Single-bit 64-entry multiplicative hash filter for active pool region IDs
 // (zero false negatives when filtering batch STW pool clears).
 static inline uint64_t HelixPolicy_RegionIdFilterBit(uint32_t regionId) {

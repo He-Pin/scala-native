@@ -321,7 +321,13 @@ static void scanCapturedStacks(void **fields, GC_ScanRangeFn *scan, void *ctx) {
     // Empty until the continuation is handed over to its object.
     if (stacks == NULL || stacks->top == NULL)
         return;
-    atomic_store(&stacks->slot->markedIn, scalanative_GC_mark_cycle());
+    // PITFALL: Do not use default `memory_order_seq_cst` here: on x86_64 every
+    // `seq_cst` store emits `LOCK XCHG`, adding 20k serializing atomic locks
+    // inside Final-Mark STW. `scanCapturedStacks` runs inside STW (whose exit
+    // barrier executes a full `seq_cst` fence before `sweepStackSlots` reads
+    // `markedIn`), so `memory_order_release` is strictly sufficient.
+    atomic_store_explicit(&stacks->slot->markedIn, scalanative_GC_mark_cycle(),
+                          memory_order_release);
     for (SuspendedStack *it = stacks; it != NULL; it = it->next) {
         scanStack(scan, ctx, it->top, it->bottom, it->guardPage);
     }
@@ -334,7 +340,8 @@ static void scanAnchoredStacks(void **fields, GC_ScanRangeFn *scan, void *ctx) {
     StackSlot *slot = fields[0];
     if ((uintptr_t)atomic_load(&slot->capture) != (uintptr_t)fields[1])
         return;
-    atomic_store(&slot->markedIn, scalanative_GC_mark_cycle());
+    atomic_store_explicit(&slot->markedIn, scalanative_GC_mark_cycle(),
+                          memory_order_release);
     // The first stack; a SuspendedStack is the start of its coroutine.
     for (SuspendedStack *it = slot->captured; it != NULL; it = it->next) {
         scanStack(scan, ctx, it->top, it->bottom, it->guardPage);
@@ -343,6 +350,8 @@ static void scanAnchoredStacks(void **fields, GC_ScanRangeFn *scan, void *ctx) {
 
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 extern void scalanative_helix_set_handle_prefetcher(
+    void (*prefetch)(void *const *handles, size_t count));
+extern void scalanative_helix_set_slot_prefetcher(
     void (*prefetch)(void *const *handles, size_t count));
 
 // Loads what scanCapturedStacks touches first: the slot that it marks and the
@@ -358,6 +367,18 @@ static void prefetchCapturedStacks(void *const *handles, size_t count) {
             __builtin_prefetch((const char *)stacks->top + line * LINE_BYTES);
     }
 }
+
+// Slot-only write prefetcher for Final-Mark STW dormant-VT `markedIn` stamping
+// (`helix_noopScanRange`): prefetches `stacks->slot` for write without pulling
+// cold stack frames into L1/L2.
+static void prefetchCapturedSlots(void *const *handles, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        const SuspendedStack *stacks = handles[i];
+        if (stacks->top == NULL)
+            continue;
+        __builtin_prefetch(stacks->slot, 1);
+    }
+}
 #endif
 
 static StackSlot *acquireSlot(void) {
@@ -371,8 +392,10 @@ static StackSlot *acquireSlot(void) {
             !scalanative_GC_add_root_provider(scanWaitingStacks, NULL))
             FATAL("cannot register the stacks with the GC");
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
-        if (block == NULL)
+        if (block == NULL) {
             scalanative_helix_set_handle_prefetcher(prefetchCapturedStacks);
+            scalanative_helix_set_slot_prefetcher(prefetchCapturedSlots);
+        }
 #endif
         if (block == NULL || block->used == STACK_SLOTS_PER_BLOCK) {
             block = calloc(1, sizeof(StackSlotBlock));

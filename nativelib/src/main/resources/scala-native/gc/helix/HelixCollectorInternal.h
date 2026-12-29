@@ -888,6 +888,10 @@ typedef struct SpecialScanCtx {
     HelixRootObjectCallback onObj;
     void *userCtx;
     HelixLocalStack *rawYoungStack;
+    // Active per-owner deferred-roots writer during Init-Old-Mark STW for raw
+    // pre-TAMS Old/Humongous word capture (NULL outside deferred Old owners or
+    // when shadow checkmark verification requires eager resolution).
+    HelixDeferredRootsWriter *deferredOldWriter;
     // Read-only L1 bitmap of unpinned Group-g + RAW_PTR regions during
     // `HELIX_ROOT_FILTER_OLD_GROUP` (NULL for other filters).
     const uint64_t *groupBits;
@@ -895,10 +899,14 @@ typedef struct SpecialScanCtx {
     bool scannedAnyRange;
     bool hitYoungGen;
     bool youngPinOverflow;
+    bool recordOldPins;
+    bool oldPinOverflow;
+    uint8_t oldPinCount;
     uint8_t rawPtrFollowDepth;
     uint8_t pinnedTenureAge;
     uint32_t youngPinR0;
     uint32_t youngPinR1;
+    uint32_t oldPinR[HELIX_SPECIAL_OLD_PIN_CACHE_CAP];
     Object *ownerObj;
     Object *lastRawBp;
     uint64_t scannedBytes;
@@ -944,6 +952,7 @@ typedef struct HelixStwRootScanState {
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t rangeChunkCursor;
 
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t specialYoungSkipped;
+    atomic_uint_fast64_t oldPinPopulated;
     atomic_uint_fast64_t totalScannedBytes;
     atomic_uint_fast64_t dynamicTracerCount;
     atomic_uint_fast64_t stackScannedBytes;
@@ -1134,8 +1143,8 @@ HELIX_INTERNAL void helix_scanSpecialEntrySTW(
     uint8_t pinnedTenureAge, const uint64_t *groupBits, uintptr_t *seenWords,
     HelixRootObjectCallback onObj, void *userCtx,
     HelixLocalStack *rawYoungStack, uint64_t *outYoungSkipped,
-    uint64_t *outScannedBytes, uint64_t *outDynamicTracers,
-    HelixDeferredRootsWriter *deferred);
+    uint64_t *outOldPinPopulated, uint64_t *outScannedBytes,
+    uint64_t *outDynamicTracers, HelixDeferredRootsWriter *deferred);
 HELIX_INTERNAL void helix_workerStwScanRoots(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void helix_workerStwPruneSpecials(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void

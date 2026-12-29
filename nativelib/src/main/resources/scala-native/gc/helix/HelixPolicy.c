@@ -1917,6 +1917,33 @@ size_t HelixPolicy_ComputeStwRootWorkUnits(
     return units;
 }
 
+size_t HelixPolicy_ComputeEffectiveStwSpecialCount(size_t specialCount,
+                                                   uint64_t prevSkipped,
+                                                   uint64_t prevResumed,
+                                                   bool canSkipCache) {
+    if (!canSkipCache || specialCount == 0U) {
+        return specialCount;
+    }
+    // PITFALL: Discount O(1) cache-skipped (`youngCleanHandle` /
+    // `oldPinHandle`) and resumed (`curHandle == NULL`) specials ONLY on passes
+    // that actually run O(1) skipping (`canSkipCache == true`). Never discount
+    // `Init-Old-Mark` or `Full-STW`, which must walk every suspended stack.
+    // Each skipped entry reads ~64B of metadata (~1/64 of a 4 KiB full stack
+    // walk); keeping full weight on `unskipped` guarantees immediate burst
+    // wakeup whenever >= 1024 uncached or newly suspended virtual threads
+    // appear.
+    uint64_t fastTotal = (UINT64_MAX - prevSkipped < prevResumed)
+                             ? UINT64_MAX
+                             : (prevSkipped + prevResumed);
+    size_t fastCapped = (fastTotal >= (uint64_t)specialCount)
+                            ? specialCount
+                            : (size_t)fastTotal;
+    size_t unskipped = specialCount - fastCapped;
+    size_t fastEquiv =
+        fastCapped >> 6; // 64B metadata / 4096B full stack = 1/64
+    return unskipped + fastEquiv;
+}
+
 static uint32_t helix_climber_score(uint32_t surv, uint32_t promo,
                                     uint32_t pauseOv) {
     // Linear weighted fixed-point objective in [0, 1000] (higher is better):

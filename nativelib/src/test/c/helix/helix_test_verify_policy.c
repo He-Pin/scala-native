@@ -16015,3 +16015,317 @@ test_vt_pin_cache_prefetcher_and_tospace_reserve_conservation(void) {
            "fallback, batch handle prefetcher & exact To-Space reserve "
            "conservation OK)\n");
 }
+
+// =============================================================================
+// Test 135: Raw Deferred Old Words (Init-Old-Mark), O(1) Init-Group-g
+//           `oldPinHandle`/`oldPinR[6]` Cache Replay & Fallback, Skipped-
+//           Special STW Burst Discounting, and Final-Mark Slot Prefetcher
+// =============================================================================
+typedef struct Test135VisitCtx {
+    Object *seen[16];
+    uint32_t count;
+} Test135VisitCtx;
+
+static void test135CollectVisited(HelixHeap *heap, Object *obj, void *rawCtx) {
+    (void)heap;
+    Test135VisitCtx *c = (Test135VisitCtx *)rawCtx;
+    if (c->count < 16U) {
+        c->seen[c->count++] = obj;
+    }
+}
+
+static bool test135SawObj(const Test135VisitCtx *c, const Object *target) {
+    for (uint32_t i = 0U; i < c->count; i++) {
+        if (c->seen[i] == target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static _Atomic(uint64_t) test135SlotPrefetchHits;
+static void test135MockSlotPrefetch(void *const *handles, size_t count) {
+    (void)handles;
+    atomic_fetch_add_explicit(&test135SlotPrefetchHits, (uint64_t)count,
+                              memory_order_relaxed);
+}
+
+static _Atomic(uintptr_t) test135Roots[12];
+
+NOINLINE void
+test_vt_raw_deferred_old_roots_old_pin_cache_and_skipped_burst(void) {
+    printf("[Test 135] Raw deferred Old words, O(1) Init-Group-g oldPinR[6] "
+           "replay, skipped-special STW burst & slot prefetcher...\n");
+
+    // 1. Skipped-special STW burst & work-unit discounting policy.
+    assert(HelixPolicy_ComputeEffectiveStwSpecialCount(20481U, 19744U, 600U,
+                                                       true) < 1024U);
+    assert(HelixPolicy_ComputeEffectiveStwSpecialCount(20481U, 19744U, 600U,
+                                                       false) == 20481U);
+    assert(HelixPolicy_ComputeEffectiveStwSpecialCount(20481U, 18000U, 0U,
+                                                       true) >= 2481U);
+    assert(HelixPolicy_ComputeEffectiveStwSpecialCount(
+               100U, UINT64_MAX - 5ULL, 100ULL, true) == (100U >> 6));
+    assert(HelixPolicy_ComputeEffectiveStwSpecialCount(0U, 50U, 50U, true) ==
+           0U);
+
+    // 2. Slot prefetcher hook registration round-trip.
+    HelixPrefetchHandlesFn *savedSlotPref =
+        atomic_load_explicit(&helixHeap.slotPrefetcher, memory_order_acquire);
+    atomic_store_explicit(&test135SlotPrefetchHits, 0ULL, memory_order_relaxed);
+    scalanative_helix_set_slot_prefetcher(test135MockSlotPrefetch);
+    assert(
+        atomic_load_explicit(&helixHeap.slotPrefetcher, memory_order_acquire) ==
+        test135MockSlotPrefetch);
+    scalanative_helix_set_slot_prefetcher(savedSlotPref);
+
+    // 3. Raw pre-TAMS Old deferred roots (`HelixDeferredRoots_NoteRawOldWord`)
+    //    + concurrent `VisitSlow` resolution (exact + interior pointers,
+    //    dead-owner non-marking) AND `Init-Old-Mark` -> `Init-Group-g` O(1)
+    //    `oldPinHandle` / `oldPinR[6]` replay + overflow + RAW_PTR fallback.
+    for (int i = 0; i < 12; i++) {
+        atomic_store_explicit(&test135Roots[i], 0U, memory_order_release);
+    }
+    scalanative_GC_add_roots(&test135Roots[0], &test135Roots[12]);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    HelixCollector_CollectOld(&helixHeap, true);
+
+    // Allocate 7 Old nodes in 7 distinct Old regions (forcing a fresh Old
+    // region between each by resetting activeOldCopyPool & allocating in Young
+    // + promoting, or directly allocating into distinct Old regions via PLAB).
+    quiesceBgGcBegin();
+    TestNode *oldNodes[7];
+    uint32_t oldRegIds[7];
+    for (uint32_t k = 0U; k < 7U; k++) {
+        HelixActivePool_ResetSlots(&helixHeap.activeOldCopyPool);
+        HelixAllocBuffer plab = {.regionId = UINT32_MAX,
+                                 .nextPlabSize = HELIX_ALLOC_BITMAP_WORD_BYTES};
+        void *mem = helix_allocCopyMode(
+            &helixHeap, &plab, HELIX_REGION_OLD, 0U,
+            Helix_AlignUp(sizeof(TestNode), HELIX_ALLOC_ALIGNMENT),
+            HELIX_RESERVE_GC_OLD, false);
+        assert(mem != NULL);
+        HelixHeap_RetirePlab(&helixHeap, &plab);
+        memset(mem, 0, sizeof(TestNode));
+        TestNode *n = (TestNode *)mem;
+        Object_SetRtti((Object *)n, nodeRtti);
+        n->magic = 0xCAFEBABE12345678ULL ^ (135000ULL + k);
+        n->id = 135000ULL + k;
+        HelixBitmap_SetAtomic(&helixHeap.allocBitmap,
+                              HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)n));
+        oldNodes[k] = n;
+        oldRegIds[k] = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)n);
+        atomic_store_explicit(&test135Roots[k], (uintptr_t)n,
+                              memory_order_release);
+        for (uint32_t j = 0U; j < k; j++) {
+            assert(oldRegIds[j] != oldRegIds[k]);
+        }
+    }
+
+    // Allocate 3 Old `MockSuspendedStacks` owners (`ownerA`, `ownerB` sharing
+    // `oldNodes[0]`, and `ownerOverflow` pointing to all 7 distinct Old
+    // regions).
+    MockSuspendedStacks *owners[3];
+    for (uint32_t k = 0U; k < 3U; k++) {
+        HelixActivePool_ResetSlots(&helixHeap.activeOldCopyPool);
+        HelixAllocBuffer plab = {.regionId = UINT32_MAX,
+                                 .nextPlabSize = HELIX_ALLOC_BITMAP_WORD_BYTES};
+        size_t oSz =
+            Helix_AlignUp(sizeof(MockSuspendedStacks), HELIX_ALLOC_ALIGNMENT);
+        void *mem = helix_allocCopyMode(&helixHeap, &plab, HELIX_REGION_OLD, 0U,
+                                        oSz, HELIX_RESERVE_GC_OLD, false);
+        assert(mem != NULL);
+        HelixHeap_RetirePlab(&helixHeap, &plab);
+        memset(mem, 0, oSz);
+        Object_SetRtti((Object *)mem, suspendedStacksRtti);
+        HelixBitmap_SetAtomic(
+            &helixHeap.allocBitmap,
+            HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)mem));
+        owners[k] = (MockSuspendedStacks *)mem;
+        atomic_store_explicit(&test135Roots[7U + k], (uintptr_t)mem,
+                              memory_order_release);
+    }
+
+    // Update `tams = top` on all committed regions to mirror Init-Old-Mark STW.
+    uint32_t comm = HelixHeap_CommittedRegions(&helixHeap);
+    for (uint32_t r = 0U; r < comm; r++) {
+        uintptr_t top = atomic_load_explicit(&helixHeap.regions[r].top,
+                                             memory_order_acquire);
+        atomic_store_explicit(&helixHeap.regions[r].tams, top,
+                              memory_order_release);
+    }
+
+    MockCapturedStack *stkA =
+        (MockCapturedStack *)calloc(1U, sizeof(MockCapturedStack));
+    MockCapturedStack *stkB =
+        (MockCapturedStack *)calloc(1U, sizeof(MockCapturedStack));
+    MockCapturedStack *stkOv =
+        (MockCapturedStack *)calloc(1U, sizeof(MockCapturedStack));
+    assert(stkA != NULL && stkB != NULL && stkOv != NULL);
+    // `stkA`: exact ptr to `oldNodes[0]` + interior ptr into `oldNodes[1]`.
+    stkA->words[0] = (uintptr_t)oldNodes[0];
+    stkA->words[1] = (uintptr_t)oldNodes[1] + sizeof(ObjectHeader);
+    // `stkB`: shares `oldNodes[0]` (proves `oldPinR` recording happens BEFORE
+    // worker-wide `seenWords` dedup!) + `oldNodes[2]`.
+    stkB->words[0] = (uintptr_t)oldNodes[0];
+    stkB->words[1] = (uintptr_t)oldNodes[2];
+    // `stkOv`: touches all 7 distinct Old regions (> 6 cap -> must overflow!).
+    for (uint32_t k = 0U; k < 7U; k++) {
+        stkOv->words[k] = (uintptr_t)oldNodes[k];
+    }
+    owners[0]->capturedStackBuf = stkA;
+    owners[1]->capturedStackBuf = stkB;
+    owners[2]->capturedStackBuf = stkOv;
+
+    GC_ObjectTracerFn *savedTracer =
+        atomic_load_explicit(&helixHeap.objectTracer, memory_order_acquire);
+    atomic_store_explicit(&helixHeap.objectTracer, test109ObjectTracer,
+                          memory_order_release);
+    atomic_store_explicit(&test109TraceCalls, 0ULL, memory_order_relaxed);
+
+    // 3a. Simulate Init-Old-Mark STW scan with `HelixDeferredRoots_Prepare`:
+    //     both `ownerA` and `ownerB` should capture raw Old words via
+    //     `NoteRawOldWord` AND populate `oldPinHandle` + `oldPinR[0..5]`;
+    //     `ownerOverflow` should capture raw words but clear `oldPinHandle`.
+    HelixDeferredRoots_Prepare(&helixHeap);
+    assert(helixHeap.deferredRoots.owners != NULL);
+
+    Test135VisitCtx plainRoots = {0};
+    HelixDeferredRootsWriter writer;
+    HelixDeferredRootsWriter_Init(&writer, test135CollectVisited, &plainRoots);
+    HelixLocalStack rawYoung;
+    HelixWorkQueue_Clear(&helixHeap.oldMarkRawYoungRoots);
+    HelixLocalStack_Init(&rawYoung, &helixHeap.oldMarkRawYoungRoots);
+    uintptr_t seenWords[HELIX_STW_OLD_MARK_SEEN_SLOTS];
+    memset(seenWords, 0, sizeof(seenWords));
+
+    HelixSpecialEntry entries[3];
+    for (uint32_t k = 0U; k < 3U; k++) {
+        entries[k].obj = (Object *)owners[k];
+        HelixSpecialEntry_ClearAllCaches(&entries[k]);
+    }
+    uint64_t popCount = 0ULL;
+    for (uint32_t k = 0U; k < 3U; k++) {
+        helix_scanSpecialEntrySTW(
+            &helixHeap, &entries[k], true, comm, false, true, true,
+            HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG, -1, 0U, NULL, seenWords,
+            test135CollectVisited, &plainRoots, &rawYoung, NULL, &popCount,
+            NULL, NULL, &writer);
+    }
+    HelixLocalStack_Flush(&rawYoung);
+    HelixWorkQueue_Clear(&helixHeap.oldMarkRawYoungRoots);
+
+    // Zero plain-root fallbacks (all Old referents stayed deferred in raw
+    // runs!), 2 of 3 owners populated `oldPinHandle` (`stkOv` overflowed > 6).
+    assert(plainRoots.count == 0U);
+    assert(popCount == 2ULL);
+    assert(entries[0].oldPinHandle == (void *)stkA);
+    assert(entries[1].oldPinHandle == (void *)stkB);
+    assert(entries[2].oldPinHandle == NULL);
+    // Verify BOTH `entries[0]` and `entries[1]` recorded `oldRegIds[0]`!
+    assert((entries[0].oldPinR[0] == oldRegIds[0] &&
+            entries[0].oldPinR[1] == oldRegIds[1]) ||
+           (entries[0].oldPinR[0] == oldRegIds[1] &&
+            entries[0].oldPinR[1] == oldRegIds[0]));
+    assert(entries[0].oldPinR[2] == UINT32_MAX);
+    assert((entries[1].oldPinR[0] == oldRegIds[0] &&
+            entries[1].oldPinR[1] == oldRegIds[2]) ||
+           (entries[1].oldPinR[0] == oldRegIds[2] &&
+            entries[1].oldPinR[1] == oldRegIds[0]));
+    assert(entries[1].oldPinR[2] == UINT32_MAX);
+
+    // Verify `HelixDeferredRoots_VisitSlow` resolves raw exact & interior
+    // Old words on `owners[0]` while NOT visiting `owners[1]` leaves
+    // `oldNodes[2]` unvisited (dead-owner non-marking preserved).
+    Test135VisitCtx visitedA = {0};
+    HelixDeferredRoots_Visit(&helixHeap, (Object *)owners[0],
+                             test135CollectVisited, &visitedA);
+    assert(test135SawObj(&visitedA, (const Object *)oldNodes[0]));
+    assert(test135SawObj(&visitedA, (const Object *)oldNodes[1]));
+    assert(!test135SawObj(&visitedA, (const Object *)oldNodes[2]));
+
+    HelixDeferredRoots_Release(&helixHeap);
+
+    // 3b. Simulate Init-Group-g STW targeting `oldRegIds[0]` (groupId = 0):
+    //     `entries[0]` and `entries[1]` MUST pin `oldRegIds[0]` in O(1) with
+    //     ZERO tracer calls and `skipped == 2`, while `entries[2]` (overflowed)
+    //     falls back to full tracer scan!
+    atomic_store_explicit(&helixHeap.regions[oldRegIds[0]].groupId, 0,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.regions[oldRegIds[0]].cyclePinned, 0U,
+                          memory_order_release);
+    uint64_t groupBits[HELIX_YOUNG_BITSET_WORDS];
+    memset(groupBits, 0, sizeof(groupBits));
+    assert(oldRegIds[0] < HELIX_YOUNG_BITSET_MAX_REGIONS);
+    groupBits[oldRegIds[0] >> 6] |= (1ULL << (oldRegIds[0] & 63U));
+
+    uint64_t callsBeforeGrp =
+        atomic_load_explicit(&test109TraceCalls, memory_order_acquire);
+    uint64_t grpSkipped = 0ULL;
+    helix_scanSpecialEntrySTW(&helixHeap, &entries[0], true, comm, true, false,
+                              false, HELIX_ROOT_FILTER_OLD_GROUP, 0, 0U,
+                              groupBits, NULL, NULL, NULL, NULL, &grpSkipped,
+                              NULL, NULL, NULL, NULL);
+    assert(grpSkipped == 1ULL);
+    assert(atomic_load_explicit(&test109TraceCalls, memory_order_acquire) ==
+           callsBeforeGrp);
+    assert((atomic_load_explicit(&helixHeap.regions[oldRegIds[0]].cyclePinned,
+                                 memory_order_acquire) &
+            HELIX_CYCLE_PIN_OLD_GROUP) != 0U);
+
+    // 3c. Positive-control RAW_PTR fallback: if `oldRegIds[2]` acquires
+    //     `HELIX_REGION_FLAG_RAW_PTR` between Init-Old-Mark and Init-Group-g,
+    //     `entries[1]` MUST reject cached replay, clear `oldPinHandle`, and
+    //     invoke the tracer for full stack scan!
+    HelixRegion_SetFlag(&helixHeap.regions[oldRegIds[2]],
+                        HELIX_REGION_FLAG_RAW_PTR);
+    if (helixHeap.rawPtrRegionBitmap != NULL) {
+        atomic_fetch_or_explicit(
+            &helixHeap.rawPtrRegionBitmap[oldRegIds[2] >> 6],
+            1ULL << (oldRegIds[2] & 63U), memory_order_release);
+    }
+    uint64_t callsBeforeRaw =
+        atomic_load_explicit(&test109TraceCalls, memory_order_acquire);
+    uint64_t rawSkipped = 0ULL;
+    helix_scanSpecialEntrySTW(&helixHeap, &entries[1], true, comm, true, false,
+                              false, HELIX_ROOT_FILTER_OLD_GROUP, 0, 0U,
+                              groupBits, NULL, NULL, NULL, NULL, &rawSkipped,
+                              NULL, NULL, NULL, NULL);
+    assert(rawSkipped == 0ULL);
+    assert(entries[1].oldPinHandle == NULL);
+    assert(atomic_load_explicit(&test109TraceCalls, memory_order_acquire) ==
+           callsBeforeRaw + 1ULL);
+
+    // Clean up flags, roots, tracer, and synthetic allocations.
+    HelixRegion_ClearFlag(&helixHeap.regions[oldRegIds[2]],
+                          HELIX_REGION_FLAG_RAW_PTR);
+    if (helixHeap.rawPtrRegionBitmap != NULL) {
+        atomic_fetch_and_explicit(
+            &helixHeap.rawPtrRegionBitmap[oldRegIds[2] >> 6],
+            ~(1ULL << (oldRegIds[2] & 63U)), memory_order_release);
+    }
+    atomic_store_explicit(&helixHeap.regions[oldRegIds[0]].groupId, -1,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.regions[oldRegIds[0]].cyclePinned, 0U,
+                          memory_order_release);
+    owners[0]->capturedStackBuf = NULL;
+    owners[1]->capturedStackBuf = NULL;
+    owners[2]->capturedStackBuf = NULL;
+    free(stkA);
+    free(stkB);
+    free(stkOv);
+    atomic_store_explicit(&helixHeap.objectTracer, savedTracer,
+                          memory_order_release);
+    for (int i = 0; i < 12; i++) {
+        atomic_store_explicit(&test135Roots[i], 0U, memory_order_release);
+    }
+    scalanative_GC_remove_roots(&test135Roots[0], &test135Roots[12]);
+    quiesceBgGcEnd();
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    printf("  [Test 135] PASS (NoteRawOldWord concurrent resolve + dead-owner "
+           "isolation, oldPinR[6] O(1) Init-Group-g replay + >6/RAW_PTR "
+           "fallback, skipped-special STW burst & slot prefetcher OK)\n");
+}

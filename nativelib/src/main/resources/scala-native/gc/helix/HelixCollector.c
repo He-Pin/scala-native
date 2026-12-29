@@ -1216,9 +1216,12 @@ void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
         for (size_t i = 0; i < heap->specialObjectCount; i++) {
             forkChildHealSlotVisitor(heap, (void *)&heap->specialObjects[i].obj,
                                      true, NULL, NULL);
-            HelixSpecialEntry_ClearYoungCache(&heap->specialObjects[i]);
-            heap->specialObjects[i].oldMarkScannedHandle = NULL;
+            HelixSpecialEntry_ClearAllCaches(&heap->specialObjects[i]);
         }
+        atomic_store_explicit(&heap->lastStwSpecialYoungSkipped, 0ULL,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->lastStwSpecialOldGroupSkipped, 0ULL,
+                              memory_order_relaxed);
         heap->specialOldPrefix = 0U;
         heap->specialObjectHashSynced = SIZE_MAX;
         atomic_store_explicit(&heap->specialObjectHashNeedsRebuild, true,
