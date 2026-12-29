@@ -441,5 +441,23 @@ int main(void) {
     stepOnce(&w, h1, h2);
     stepOnce(&w, h1, h2);
 
+    // Direct-Young `copy_of_prim` prefix-skip header initialization proof:
+    // starting from arbitrary recycled dirty bytes in `ArrayHeader` (including
+    // invalid `0x3U`/`0x7U` lock-state tags), `ClearUnzeroedHeaderTail` +
+    // `ArrayHeader_SetDimensions` + `Object_SetRtti` must produce a clean
+    // unlocked header passing `HelixObject_AssertLockWords`.
+    _Alignas(16) ArrayHeader dirtyArr;
+    dirtyArr.header.lockWord = nondet_uint32();
+    dirtyArr.length = (int32_t)nondet_uint32();
+    dirtyArr.stride = (int32_t)nondet_uint32();
+    HelixObject_ClearUnzeroedHeaderTail((Object *)&dirtyArr);
+    ArrayHeader_SetDimensions(&dirtyArr, 5120, 4);
+    Object_SetRtti((Object *)&dirtyArr, &w.dummyRtti);
+    assert(Object_LockWord((const Object *)&dirtyArr) == 0U);
+    assert(dirtyArr.length == 5120 && dirtyArr.stride == 4);
+    HelixObject_AssertLockWords(
+        (const Object *)&dirtyArr,
+        HelixObject_LoadHeaderRelaxed((Object *)&dirtyArr));
+
     return 0;
 }
