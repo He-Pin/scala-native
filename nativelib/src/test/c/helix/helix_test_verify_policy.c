@@ -16827,3 +16827,313 @@ NOINLINE void test_young_full_scan_tenured_old_linear_walk_fastpath(void) {
     printf("  [Test 137] PASS (newly-tenured OLD linear-walk stays "
            "ANCHORS_ONLY, lazy sparse materialization & tams>base guard OK)\n");
 }
+
+// =============================================================================
+// Test 138: Opt C — Zero-Duplicate Header Slot Scanning & Pointer-Free Fast
+//           Skip Across All 6 Mixed RTTI Kinds in an ANCHORS_ONLY Region
+// =============================================================================
+typedef struct Test138PureInlineObj {
+    ObjectHeader header;
+    uint64_t magic;
+    uint64_t tag;
+} Test138PureInlineObj;
+
+typedef struct Test138RefInlineObj {
+    ObjectHeader header;
+    HelixRef_t ref0;
+    HelixRef_t ref1;
+    uint64_t magic;
+} Test138RefInlineObj;
+
+static _Atomic(uintptr_t) test138Roots[16];
+#define TEST138_ADDR_MASK ((uintptr_t)0xA5A5A5A5A5A5A5A5ULL)
+
+static NOINLINE uint32_t test138LinkYoungTargets(uint32_t forbiddenRegion,
+                                                 uintptr_t *oldMaskedOut) {
+    HelixMutatorThread_RetireBuffersEx(currentMutatorThread, false);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    uint32_t yReg = UINT32_MAX;
+
+    // 0, 1: inline-ref-map ref-bearing object's 2 slots
+    Test138RefInlineObj *inlineHolder =
+        (Test138RefInlineObj *)atomic_load_explicit(&test138Roots[2],
+                                                    memory_order_acquire);
+    TestNode *t0 = allocNode(138100ULL);
+    TestNode *t1 = allocNode(138101ULL);
+    assert(t0 != NULL && t1 != NULL);
+    yReg = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)t0);
+    assert(yReg != forbiddenRegion);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)t1) == yReg);
+    helixStoreRef(&inlineHolder->ref0, t0);
+    helixStoreRef(&inlineHolder->ref1, t1);
+    oldMaskedOut[0] = ((uintptr_t)t0) ^ TEST138_ADDR_MASK;
+    oldMaskedOut[1] = ((uintptr_t)t1) ^ TEST138_ADDR_MASK;
+
+    // 2: non-inline TestNode holder
+    TestNode *nodeHolder = (TestNode *)atomic_load_explicit(
+        &test138Roots[3], memory_order_acquire);
+    TestNode *t2 = allocNode(138102ULL);
+    assert(t2 != NULL &&
+           HelixHeap_RegionIndex(&helixHeap, (uintptr_t)t2) == yReg);
+    helixStoreRef(&nodeHolder->next, t2);
+    oldMaskedOut[2] = ((uintptr_t)t2) ^ TEST138_ADDR_MASK;
+
+    // 3..7: Object[] crossing 512B card boundaries (indices 0, 31, 63, 64, 127)
+    static const size_t arrIndices[5] = {0U, 31U, 63U, 64U, 127U};
+    ArrayHeader *objArr = (ArrayHeader *)atomic_load_explicit(
+        &test138Roots[4], memory_order_acquire);
+    HelixRef_t *elems = (HelixRef_t *)(objArr + 1);
+    for (size_t k = 0U; k < 5U; k++) {
+        TestNode *tk = allocNode(138110ULL + k);
+        assert(tk != NULL &&
+               HelixHeap_RegionIndex(&helixHeap, (uintptr_t)tk) == yReg);
+        helixStoreRef(&elems[arrIndices[k]], tk);
+        oldMaskedOut[3U + k] = ((uintptr_t)tk) ^ TEST138_ADDR_MASK;
+    }
+
+    // 8: live WeakReference target (kept strongly reachable via
+    // `nodeHolder->aux`
+    //    so `weakLive` must update its referent to the evacuated address).
+    TestWeakRef *weakLive = (TestWeakRef *)atomic_load_explicit(
+        &test138Roots[5], memory_order_acquire);
+    TestNode *tWeakLive = allocNode(138120ULL);
+    assert(tWeakLive != NULL &&
+           HelixHeap_RegionIndex(&helixHeap, (uintptr_t)tWeakLive) == yReg);
+    helixStoreRef(&nodeHolder->aux, tWeakLive);
+    helixStoreRef(&weakLive->referent, tWeakLive);
+    oldMaskedOut[8] = ((uintptr_t)tWeakLive) ^ TEST138_ADDR_MASK;
+
+    // 9: dead WeakReference target (no strong root -> MUST be cleared to NULL).
+    TestWeakRef *weakDead = (TestWeakRef *)atomic_load_explicit(
+        &test138Roots[6], memory_order_acquire);
+    TestNode *tWeakDead = allocNode(138121ULL);
+    assert(tWeakDead != NULL &&
+           HelixHeap_RegionIndex(&helixHeap, (uintptr_t)tWeakDead) == yReg);
+    helixStoreRef(&weakDead->referent, tWeakDead);
+    oldMaskedOut[9] = ((uintptr_t)tWeakDead) ^ TEST138_ADDR_MASK;
+
+    HelixMutatorThread_RetireBuffersEx(currentMutatorThread, false);
+    return yReg;
+}
+
+NOINLINE void test_precise_range_scan_pointer_free_skip_and_mixed_rtti(void) {
+    printf("[Test 138] Zero-duplicate header slot scan & pointer-free fast "
+           "skip across mixed RTTIs...\n");
+
+    static Rtti pureInlineRtti;
+    memset(&pureInlineRtti, 0, sizeof(pureInlineRtti));
+    pureInlineRtti.size = (int32_t)sizeof(Test138PureInlineObj);
+    pureInlineRtti.refFieldOffsets = NULL;
+    pureInlineRtti.rt.flags = (int32_t)(0x1380U << RTTI_CLASS_KEY_SHIFT) |
+                              RTTI_FLAG_HAS_INLINE_REF_MAP;
+    assert(HelixRtti_HasInlineRefMap(pureInlineRtti.rt.flags));
+    assert(HelixRtti_InlineRefSlotMask(pureInlineRtti.rt.flags) == 0U);
+    assert(HelixObject_IsPointerFree(&pureInlineRtti));
+
+    static Rtti refInlineRtti;
+    memset(&refInlineRtti, 0, sizeof(refInlineRtti));
+    refInlineRtti.size = (int32_t)sizeof(Test138RefInlineObj);
+    refInlineRtti.refFieldOffsets = NULL;
+    refInlineRtti.rt.flags = (int32_t)(0x1381U << RTTI_CLASS_KEY_SHIFT) |
+                             RTTI_FLAG_HAS_INLINE_REF_MAP |
+                             (int32_t)(0x03U << RTTI_INLINE_REF_SLOT_SHIFT);
+    assert(HelixRtti_HasInlineRefMap(refInlineRtti.rt.flags));
+    assert(HelixRtti_InlineRefSlotMask(refInlineRtti.rt.flags) == 0x03U);
+
+    // Inline-ref-map WeakReference with strong `slotMask == 0` and
+    // `RTTI_REFERENCE_KIND_WEAK`: MUST NOT be skipped by the pointer-free
+    // fast path in `helix_scanYoungRangePreciseSlotsEx`.
+    static Rtti weakInlineRtti;
+    memset(&weakInlineRtti, 0, sizeof(weakInlineRtti));
+    weakInlineRtti.size = (int32_t)sizeof(TestWeakRef);
+    weakInlineRtti.refFieldOffsets = NULL;
+    weakInlineRtti.rt.flags = (int32_t)(0x1382U << RTTI_CLASS_KEY_SHIFT) |
+                              RTTI_FLAG_HAS_INLINE_REF_MAP |
+                              RTTI_REFERENCE_KIND_WEAK;
+    assert(HelixRtti_HasInlineRefMap(weakInlineRtti.rt.flags));
+    assert(HelixRtti_InlineRefSlotMask(weakInlineRtti.rt.flags) == 0U);
+    assert(!HelixObject_IsPointerFree(&weakInlineRtti));
+
+    for (uint32_t i = 0U; i < 16U; i++) {
+        atomic_store_explicit(&test138Roots[i], 0U, memory_order_release);
+    }
+    scalanative_GC_add_roots(&test138Roots[0], &test138Roots[16]);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    bool savedVerify =
+        atomic_load_explicit(&helixHeap.verifyEnabled, memory_order_acquire);
+    uint32_t savedSurvPm = atomic_load_explicit(
+        &helixHeap.youngSurvivalPermille, memory_order_acquire);
+    atomic_store_explicit(&helixHeap.verifyEnabled, true, memory_order_release);
+    atomic_store_explicit(&helixHeap.youngSurvivalPermille, 500U,
+                          memory_order_release);
+
+    // Pack all 6 RTTI kinds into ONE pinned ANCHORS_ONLY Young region (`rMix`)
+    // via normal TLAB bump allocation (`alloc_small_*` / `alloc_array_1` keep
+    // small primitive arrays and pure-value objects inside the normal TLAB).
+    HelixMutatorThread_RetireBuffersEx(currentMutatorThread, false);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+
+    TestNode *pinAnchor = allocNode(138000ULL);
+    assert(pinAnchor != NULL);
+    uint32_t rMix = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)pinAnchor);
+    scalanative_GC_helix_pin((void *)pinAnchor);
+
+    // Type A: pointer-free byte[] inside `rMix`
+    ArrayHeader *byteArr =
+        (ArrayHeader *)scalanative_GC_helix_alloc_array_1(byteArrayRtti, 192U);
+    assert(byteArr != NULL);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)byteArr) == rMix);
+    memset((uint8_t *)(byteArr + 1), 0xA5, 192U);
+
+    // Type B: pointer-free inline-ref-map pure-value class inside `rMix`.
+    // PITFALL: `alloc_small_N` MUST match `Helix_AlignUp(rtti->size, align)`
+    // exactly (24B under `--compact-header`, 32B under default/compressed) so
+    // the linear TLAB walker never lands on zero padding between objects.
+    size_t pureAlignedSz =
+        Helix_AlignUp(sizeof(Test138PureInlineObj), HELIX_ALLOC_ALIGNMENT);
+    Test138PureInlineObj *pureObj =
+        (Test138PureInlineObj
+             *)(pureAlignedSz == 24U
+                    ? scalanative_GC_helix_alloc_small_24(&pureInlineRtti)
+                    : (pureAlignedSz == 32U
+                           ? scalanative_GC_helix_alloc_small_32(
+                                 &pureInlineRtti)
+                           : scalanative_GC_helix_alloc_small_40(
+                                 &pureInlineRtti)));
+    assert(pureObj != NULL);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)pureObj) == rMix);
+    pureObj->magic = 0xCAFE1380ULL;
+    pureObj->tag = 138001ULL;
+
+    // Type C: inline-ref-map ref-bearing class inside `rMix`
+    Test138RefInlineObj *inlineHolder =
+        (Test138RefInlineObj *)scalanative_GC_alloc(
+            &refInlineRtti, sizeof(Test138RefInlineObj));
+    assert(inlineHolder != NULL);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)inlineHolder) == rMix);
+    inlineHolder->magic = 0xBEEF1381ULL;
+
+    // Type D: non-inline refFieldOffsets class (`TestNode`) inside `rMix`
+    TestNode *nodeHolder = allocNode(138002ULL);
+    assert(nodeHolder != NULL);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)nodeHolder) == rMix);
+
+    // Type E: cross-card Object[] (128 refs) inside `rMix`
+    ArrayHeader *objArr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, 128, sizeof(HelixRef_t));
+    assert(objArr != NULL);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)objArr) == rMix);
+
+    // Type F1: inline-ref-map WeakReference (`slotMask == 0` + WEAK!)
+    TestWeakRef *weakLive = (TestWeakRef *)scalanative_GC_alloc(
+        &weakInlineRtti, sizeof(TestWeakRef));
+    assert(weakLive != NULL);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)weakLive) == rMix);
+    weakLive->tag = 138003ULL;
+
+    // Type F2: standard non-inline WeakReference (`weakRefRtti`)
+    TestWeakRef *weakDead =
+        (TestWeakRef *)scalanative_GC_alloc(weakRefRtti, sizeof(TestWeakRef));
+    assert(weakDead != NULL);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)weakDead) == rMix);
+    weakDead->tag = 138004ULL;
+
+    atomic_store_explicit(&test138Roots[0], (uintptr_t)byteArr,
+                          memory_order_release);
+    atomic_store_explicit(&test138Roots[1], (uintptr_t)pureObj,
+                          memory_order_release);
+    atomic_store_explicit(&test138Roots[2], (uintptr_t)inlineHolder,
+                          memory_order_release);
+    atomic_store_explicit(&test138Roots[3], (uintptr_t)nodeHolder,
+                          memory_order_release);
+    atomic_store_explicit(&test138Roots[4], (uintptr_t)objArr,
+                          memory_order_release);
+    atomic_store_explicit(&test138Roots[5], (uintptr_t)weakLive,
+                          memory_order_release);
+    atomic_store_explicit(&test138Roots[6], (uintptr_t)weakDead,
+                          memory_order_release);
+    atomic_store_explicit(&test138Roots[7], (uintptr_t)pinAnchor,
+                          memory_order_release);
+    HelixMutatorThread_RetireBuffersEx(currentMutatorThread, false);
+
+    assert(atomic_load_explicit(&helixHeap.regions[rMix].bitmapState,
+                                memory_order_acquire) == HELIX_BM_ANCHORS_ONLY);
+
+    uintptr_t oldMasked[10];
+    uint32_t rYoung = test138LinkYoungTargets(rMix, oldMasked);
+    assert(rYoung != UINT32_MAX && rYoung != rMix);
+
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+
+    // `rMix` must have been swept linearly by
+    // `helix_scanYoungRangePreciseSlotsEx` without materializing
+    // (`HELIX_BM_ANCHORS_ONLY`).
+    assert(atomic_load_explicit(&helixHeap.regions[rMix].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+    assert(atomic_load_explicit(&helixHeap.regions[rMix].bitmapState,
+                                memory_order_acquire) == HELIX_BM_ANCHORS_ONLY);
+
+    // Verify Type A & B payloads untouched
+    const uint8_t *bData = (const uint8_t *)(byteArr + 1);
+    for (size_t i = 0U; i < 192U; i++) {
+        assert(bData[i] == 0xA5);
+    }
+    assert(pureObj->magic == 0xCAFE1380ULL && pureObj->tag == 138001ULL);
+
+    // Verify Type C inline-ref-map slots evacuated
+    assert(inlineHolder->magic == 0xBEEF1381ULL);
+    TestNode *c0 = (TestNode *)helixLoadRef(&inlineHolder->ref0);
+    TestNode *c1 = (TestNode *)helixLoadRef(&inlineHolder->ref1);
+    assert(c0 != NULL && c1 != NULL);
+    assert((((uintptr_t)c0) ^ TEST138_ADDR_MASK) != oldMasked[0]);
+    assert((((uintptr_t)c1) ^ TEST138_ADDR_MASK) != oldMasked[1]);
+    assert(c0->id == 138100ULL && c1->id == 138101ULL);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)c0) != rYoung);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)c1) != rYoung);
+
+    // Verify Type D non-inline TestNode slot evacuated
+    TestNode *c2 = (TestNode *)helixLoadRef(&nodeHolder->next);
+    assert(c2 != NULL);
+    assert((((uintptr_t)c2) ^ TEST138_ADDR_MASK) != oldMasked[2]);
+    assert(c2->id == 138102ULL);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)c2) != rYoung);
+
+    // Verify Type E cross-card Object[] elements evacuated
+    static const size_t arrIndices[5] = {0U, 31U, 63U, 64U, 127U};
+    HelixRef_t *elems = (HelixRef_t *)(objArr + 1);
+    for (size_t k = 0U; k < 5U; k++) {
+        TestNode *ek = (TestNode *)helixLoadRef(&elems[arrIndices[k]]);
+        assert(ek != NULL);
+        assert((((uintptr_t)ek) ^ TEST138_ADDR_MASK) != oldMasked[3U + k]);
+        assert(ek->id == 138110ULL + k);
+        assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)ek) != rYoung);
+    }
+
+    // Verify Type F1 (inline-ref-map slotMask==0 + WEAK) updated to live copy
+    TestNode *strongLive = (TestNode *)helixLoadRef(&nodeHolder->aux);
+    TestNode *weakLiveRef = (TestNode *)helixLoadRef(&weakLive->referent);
+    assert(strongLive != NULL && weakLiveRef == strongLive);
+    assert((((uintptr_t)weakLiveRef) ^ TEST138_ADDR_MASK) != oldMasked[8]);
+    assert(weakLiveRef->id == 138120ULL);
+
+    // Verify Type F2 (dead WeakReference) cleared to NULL
+    assert(helixLoadRef(&weakDead->referent) == NULL);
+
+    atomic_store_explicit(&helixHeap.youngSurvivalPermille, savedSurvPm,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.verifyEnabled, savedVerify,
+                          memory_order_release);
+    for (uint32_t i = 0U; i < 16U; i++) {
+        atomic_store_explicit(&test138Roots[i], 0U, memory_order_release);
+    }
+    scalanative_GC_remove_roots(&test138Roots[0], &test138Roots[16]);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    printf("  [Test 138] PASS (mixed byte[] + pure-inline + ref-inline + "
+           "TestNode + cross-card Object[] + inline-WeakRef ANCHORS_ONLY "
+           "linear scan OK)\n");
+}

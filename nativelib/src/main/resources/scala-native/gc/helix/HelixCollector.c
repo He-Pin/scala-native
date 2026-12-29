@@ -914,9 +914,10 @@ static bool rescueScanGranuleRange(HelixHeap *heap, const HelixBitmap *bm,
             if (HelixObject_IsPointerFree(rtti)) {
                 continue;
             }
-            visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, true,
-                                         HELIX_VISIT_ALL_REFS_FOR_UPDATE,
-                                         rescuePinnedCSetSlotVisitor, &ctx);
+            visitObjectPreciseSlotsRangeWithHeader(
+                heap, obj, h, 0, UINTPTR_MAX, true,
+                HELIX_VISIT_ALL_REFS_FOR_UPDATE, rescuePinnedCSetSlotVisitor,
+                &ctx);
         }
     }
     return ctx.pinnedNewRegion;
@@ -1202,8 +1203,8 @@ void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
                 Object *obj = (Object *)HelixHeap_AddrForGranule(heap, found);
                 uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
                 if (h != 0 && !HelixObject_IsForwardedWord(h)) {
-                    visitObjectPreciseSlotsRange(
-                        heap, obj, 0, UINTPTR_MAX, true,
+                    visitObjectPreciseSlotsRangeWithHeader(
+                        heap, obj, h, 0, UINTPTR_MAX, true,
                         HELIX_VISIT_ALL_REFS_FOR_UPDATE,
                         forkChildHealSlotVisitor, NULL);
                 }
@@ -2048,8 +2049,10 @@ void helix_scanYoungRangePreciseSlotsEx(
             if (h == 0) {
                 break;
             }
+            bool isFwd = HelixObject_IsForwardedWord(h);
+            Rtti *rtti = NULL;
             size_t sz;
-            if (HelixObject_IsForwardedWord(h)) {
+            if (UNLIKELY(isFwd)) {
                 Object *first = HelixObject_ForwardedAddr(h);
                 if (UNLIKELY(!HelixHeap_ContainsPtr(heap, first))) {
                     break;
@@ -2064,18 +2067,49 @@ void helix_scanYoungRangePreciseSlotsEx(
                 }
                 sz = HelixObject_SizeFromHeader(fwd, fh);
             } else {
-                sz = HelixObject_SizeFromHeader(obj, h);
+                rtti = HelixObject_RttiFromHeader(h);
+                size_t rawSize;
+                if (Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY)) {
+                    const ArrayHeader *ah = (const ArrayHeader *)obj;
+                    rawSize = sizeof(ArrayHeader) +
+                              (size_t)ah->length * Array_Stride(ah);
+                } else {
+                    rawSize = (size_t)rtti->size;
+                }
+                if (rawSize < sizeof(ObjectHeader)) {
+                    rawSize = sizeof(ObjectHeader);
+                }
+                sz = Helix_AlignUp(rawSize, HELIX_ALLOC_ALIGNMENT);
             }
             if (sz < sizeof(ObjectHeader))
                 break;
             size_t alignedSz = Helix_AlignUp(sz, HELIX_ALLOC_ALIGNMENT);
-            if (p + alignedSz > rangeStart &&
-                (!filterLivePreTams || p >= preTams ||
-                 HelixBitmap_Test(&heap->liveBitmap,
-                                  HelixHeap_GranuleIndex(heap, p)))) {
-                visitObjectPreciseSlotsRange(heap, obj, rangeStart, rangeEnd,
-                                             includeSoftReferent, mode, visitor,
-                                             ctx);
+            if (!isFwd && p + alignedSz > rangeStart) {
+                // Fast-skip pointer-free objects in-register using the
+                // already-loaded `rtti->rt.flags` before touching `liveBitmap`
+                // or entering `visitObjectPreciseSlotsRangeWithHeader`.
+                // PITFALL: Inline-ref-map classes with `slotMask == 0` can
+                // still be Weak/Soft/Phantom Reference subclasses whose
+                // `referent` is visited via `RTTI_REFERENCE_KIND_MASK`; only
+                // skip when `(flags & RTTI_REFERENCE_KIND_MASK) == 0`.
+                int32_t flags = rtti->rt.flags;
+                bool pointerFree;
+                if (flags & RTTI_FLAG_IS_ARRAY) {
+                    pointerFree = (flags & RTTI_ARRAY_SCAN_MASK) !=
+                                  RTTI_ARRAY_SCAN_REFERENCES;
+                } else {
+                    pointerFree = HelixRtti_HasInlineRefMap(flags) &&
+                                  HelixRtti_InlineRefSlotMask(flags) == 0U &&
+                                  (flags & RTTI_REFERENCE_KIND_MASK) == 0;
+                }
+                if (!pointerFree &&
+                    (!filterLivePreTams || p >= preTams ||
+                     HelixBitmap_Test(&heap->liveBitmap,
+                                      HelixHeap_GranuleIndex(heap, p)))) {
+                    visitObjectPreciseSlotsRangeWithHeader(
+                        heap, obj, h, rangeStart, rangeEnd, includeSoftReferent,
+                        mode, visitor, ctx);
+                }
             }
             p += alignedSz;
         }

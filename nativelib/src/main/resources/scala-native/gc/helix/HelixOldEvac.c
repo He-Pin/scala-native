@@ -938,9 +938,10 @@ void helix_workerOldDrainLvbCopies(HelixHeap *heap, bool isConcurrent) {
             size_t sz = HelixObject_SizeFromHeader(copy, h);
             markCardsInByteTable(heap, heap->oldGroupCardSnapshot,
                                  (uintptr_t)copy, sz);
-            visitObjectPreciseSlotsRange(heap, copy, 0, UINTPTR_MAX, true,
-                                         HELIX_VISIT_ALL_REFS_FOR_UPDATE,
-                                         updateOldGroupSlotVisitor, &lvbCtx);
+            visitObjectPreciseSlotsRangeWithHeader(
+                heap, copy, h, 0, UINTPTR_MAX, true,
+                HELIX_VISIT_ALL_REFS_FOR_UPDATE, updateOldGroupSlotVisitor,
+                &lvbCtx);
             if (UNLIKELY(lateCtx.count > 0)) {
                 drainOldGroupLateCopies(heap, &lvbCtx);
             }

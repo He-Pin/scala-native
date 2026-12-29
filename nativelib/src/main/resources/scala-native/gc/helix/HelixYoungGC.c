@@ -1429,9 +1429,9 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
             }
             bool includeSoft = !helix_shouldDeferReferenceKind(
                 heap, Rtti_ReferenceKind(oRtti));
-            visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, includeSoft,
-                                         HELIX_VISIT_YOUNG_CARD, youngVisitSlot,
-                                         &sctx);
+            visitObjectPreciseSlotsRangeWithHeader(
+                heap, obj, oh, 0, UINTPTR_MAX, includeSoft,
+                HELIX_VISIT_YOUNG_CARD, youngVisitSlot, &sctx);
             if (isParallel) {
                 HelixLocalStack_ShareHalf(&local);
             }
@@ -1950,9 +1950,9 @@ static void drainSatbDyingCSetBridge(HelixHeap *heap,
             HelixLocalStack_Push(bctx->weakStack, (void *)obj);
         }
         bool includeSoft = !deferRef;
-        visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, includeSoft,
-                                     HELIX_VISIT_STRONG, satbBridgeSlotVisitor,
-                                     bctx);
+        visitObjectPreciseSlotsRangeWithHeader(heap, obj, h, 0, UINTPTR_MAX,
+                                               includeSoft, HELIX_VISIT_STRONG,
+                                               satbBridgeSlotVisitor, bctx);
         helix_scanObjectConservativeFields(
             heap, obj, /*pinRegions=*/false, /*allowObjectTracer=*/bctx->isSTW,
             /*skipAboveTams=*/true, HELIX_ROOT_FILTER_ALL, -1, satbBridgeRootCb,
@@ -2425,9 +2425,9 @@ bool helix_assistYoungWorkChunk(HelixHeap *heap) {
             }
             bool includeSoft = !helix_shouldDeferReferenceKind(
                 heap, Rtti_ReferenceKind(oRtti));
-            visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, includeSoft,
-                                         HELIX_VISIT_YOUNG_CARD, youngVisitSlot,
-                                         &sctx);
+            visitObjectPreciseSlotsRangeWithHeader(
+                heap, obj, oh, 0, UINTPTR_MAX, includeSoft,
+                HELIX_VISIT_YOUNG_CARD, youngVisitSlot, &sctx);
         }
         HelixWorkQueue_RecycleChunk(&heap->youngWorkQueue, chunk);
         chunk = NULL;
