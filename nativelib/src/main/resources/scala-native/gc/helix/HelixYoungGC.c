@@ -1132,7 +1132,28 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                 if (UNLIKELY(atomic_load_explicit(&reg->bitmapState,
                                                   memory_order_acquire) !=
                              HELIX_BM_FULL)) {
-                    if (lowSurvival && st != HELIX_REGION_OLD) {
+                    // PITFALL: Newly in-place-tenured OLD regions (promoted
+                    // from pinned Young inside Init-Young STW with
+                    // `HELIX_REGION_FLAG_YOUNG_FULL_SCAN`) still hold
+                    // `HELIX_BM_ANCHORS_ONLY`. Sweeping them linearly avoids
+                    // worker materialization spin-waits and 512+ per-card
+                    // `scanCardPreciseSlotsEx` calls regardless of
+                    // `lowSurvival`. Restrict strictly to `tams <= regionBase`
+                    // (zero pre-TAMS dead corpses) and `cset != HELIX_CSET_OLD`
+                    // (zero Old From-Space forwarded shells); any later cycle
+                    // with sparse dirty cards (`fullYoungScan == false`) lazily
+                    // materializes once to `HELIX_BM_FULL`.
+                    const bool linearFullScanOld =
+                        fullYoungScan && st == HELIX_REGION_OLD &&
+                        atomic_load_explicit(&reg->tams,
+                                             memory_order_acquire) <=
+                            HelixRegion_Base(heap->heapBase, heap->regionShift,
+                                             rIdx) &&
+                        atomic_load_explicit(
+                            (_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                            memory_order_relaxed) != HELIX_CSET_OLD;
+                    if (linearFullScanOld ||
+                        (lowSurvival && st != HELIX_REGION_OLD)) {
                         size_t runEnd = c;
                         if (fullYoungScan) {
                             runEnd = scanEnd;
@@ -1145,7 +1166,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                             }
                         }
                         size_t runLen = runEnd - c;
-                        if (runLen >= 16U ||
+                        if (linearFullScanOld || runLen >= 16U ||
                             (c == cur && runEnd == activeEnd)) {
                             // Clear only non-zero `cardSnapshot` bytes so clean
                             // demand-zero card pages incur 0 write faults, and
