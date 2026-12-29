@@ -81,6 +81,10 @@ private[scalanative] final class HelixLowering(
   private val rawPtrBaseObj = mutable.Map.empty[nir.Local, nir.Val]
   private val wideRefSlotPtrs = mutable.Set.empty[nir.Local]
   private val knownConstArrayLengths = mutable.LongMap.empty[Int]
+  private var loopVersioningResult: HelixLoopVersioning.Result =
+    HelixLoopVersioning.Result.unchanged(Nil)
+  private var inMustNotEvacFastBlock: Boolean = false
+  private val compressedRawEncByLoadId = mutable.Map.empty[nir.Local, nir.Val]
 
   private def isPointerSizedIntType(ty: nir.Type): Boolean = ty match {
     case nir.Type.Size => true
@@ -122,7 +126,113 @@ private[scalanative] final class HelixLowering(
     rawPtrBaseObj.clear()
     wideRefSlotPtrs.clear()
     knownConstArrayLengths.clear()
+    loopVersioningResult = HelixLoopVersioning.Result.unchanged(Nil)
+    inMustNotEvacFastBlock = false
+    compressedRawEncByLoadId.clear()
   }
+
+  def configureLoopVersioning(res: HelixLoopVersioning.Result): Unit = {
+    loopVersioningResult = res
+    inMustNotEvacFastBlock = false
+    compressedRawEncByLoadId.clear()
+  }
+
+  def setMustNotEvacFastBlock(inFast: Boolean): Unit =
+    inMustNotEvacFastBlock = inFast
+
+  def hasDebugLocalName(defn: nir.Defn.Define, id: nir.Local): Boolean =
+    generateLocalVariables && defn.debugInfo.localNames.contains(id)
+
+  def isFastRceArrayLoad(id: nir.Local): Boolean =
+    platform.useHelixGCBarriers && loopVersioningResult.fastRceArrayLoads.contains(id)
+
+  def isSafepointFreeLoopIs(op: nir.Op): Boolean =
+    op.isInstanceOf[nir.Op.Is] && isSafepointFreeIsOrAs(op)
+
+  def wouldEmitLvbForLoopLoad(ty: nir.Type): Boolean =
+    platform.useHelixGCBarriers &&
+      isHelixReferenceType(ty) &&
+      !programAnalysis.isImmortalOrOffHeapType(ty)
+
+  def canDirectCompareCompressedArrayLoad(ty: nir.Type): Boolean =
+    platform.useHelixGCBarriers &&
+      meta.usesCompressedRefs &&
+      !programAnalysis.hasOffHeapDynamicObjects &&
+      CompressedReferences.isCompressedFieldType(ty) &&
+      !programAnalysis.isImmortalOrOffHeapType(ty)
+
+  def emitFastSetupPreEncodesIfAny(
+      buf: nir.InstructionBuilder,
+      blockId: nir.Local,
+      lowerVal: nir.Val => nir.Val
+  )(implicit
+      fresh: nir.Fresh,
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): Unit = {
+    loopVersioningResult.fastSetupPreEncodes.get(blockId).foreach { specs =>
+      specs.foreach { spec =>
+        val loweredTarget = lowerVal(spec.targetVal)
+        val encoded = compressedLowering.genEncodeCompressedRef(
+          buf,
+          spec.targetVal,
+          loweredTarget,
+          spec.slotTy,
+          nir.Next.None,
+          needsPin = true
+        )
+        buf.let(spec.encodedId, nir.Op.Copy(encoded), nir.Next.None)
+      }
+    }
+  }
+
+  def getOrLoadLoopEvacGateCond(buf: nir.InstructionBuilder)(implicit
+      fresh: nir.Fresh,
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): nir.Val =
+    cachedIsEvac.getOrElse {
+      val evacPtr =
+        genHelixStateFieldPtr(buf, GCHelixStateEvacIdx, nir.Next.None)
+      val evac = buf.load(nir.Type.Byte, evacPtr, nir.Next.None)
+      val cond = buf.comp(
+        nir.Comp.Ine,
+        nir.Type.Byte,
+        evac,
+        nir.Val.Byte(0),
+        nir.Next.None
+      )
+      cachedIsEvac = Some(cond)
+      cond
+    }
+
+  def tryGenFastPreEncodedComp(
+      buf: nir.InstructionBuilder,
+      n: nir.Local,
+      unwind: => nir.Next
+  )(implicit
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): Boolean =
+    loopVersioningResult.fastPreEncodedComparisons.get(n) match {
+      case Some(spec) =>
+        compressedRawEncByLoadId.get(spec.fastLoadId) match {
+          case Some(encVal) =>
+            buf.let(
+              n,
+              nir.Op.Comp(
+                spec.comp,
+                nir.Type.Int,
+                encVal,
+                nir.Val.Local(spec.encodedId, nir.Type.Int)
+              ),
+              unwind
+            )
+            true
+          case None => false
+        }
+      case None => false
+    }
 
   def markCurrentBlockReachable(reachable: Boolean): Unit =
     currentBlockReachable = reachable
@@ -235,11 +345,85 @@ private[scalanative] final class HelixLowering(
     insts.foreach(collector.onInst)
     candidates.foreach { id =>
       if (nullChecked.contains(id)) {
-        if (!generateLocalVariables && !disqualified.contains(id) &&
+        if (!hasDebugLocalName(defn, id) && !disqualified.contains(id) &&
             !HelixStatepointGate.isPreciseStatepointMode(meta)) {
           nullCheckOnlyLocals += id
         } else {
           nullComparedLocals += id
+        }
+      }
+    }
+    // Cross-edge pointer-chase pre-decode null fast path: when a loaded
+    // reference (e.g. `cur = cur.next`) flows into a block parameter that is
+    // immediately compared against `null` in the target block header, emit the
+    // pre-decode `enc == 0` branch instead of a 2-cycle `cmovne` on the
+    // serialized pointer-chase critical path.
+    if (candidates.nonEmpty) {
+      val copyMap = mutable.Map.empty[nir.Local, nir.Local]
+      insts.foreach {
+        case nir.Inst.Let(id, nir.Op.Copy(nir.Val.Local(src, _)), nir.Next.None) =>
+          copyMap(id) = src
+        case _ => ()
+      }
+      def chaseCopy(id0: nir.Local): nir.Local = {
+        var cur = id0
+        var steps = 0
+        val maxS = copyMap.size
+        while (steps <= maxS && copyMap.contains(cur) && copyMap(cur) != cur) {
+          cur = copyMap(cur)
+          steps += 1
+        }
+        cur
+      }
+      val nullCheckedParams = mutable.Set.empty[(nir.Local, Int)]
+      cfg.all.foreach { blk =>
+        if (blk.params.nonEmpty) {
+          val paramIdxByRoot =
+            blk.params.zipWithIndex.map { case (p, idx) => p.id -> idx }.toMap
+          blk.insts.foreach {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, lhs, rhs),
+                  _
+                ) if lhs == nir.Val.Null || rhs == nir.Val.Null =>
+              val other = if (lhs == nir.Val.Null) rhs else lhs
+              other match {
+                case nir.Val.Local(oid, _) =>
+                  paramIdxByRoot.get(chaseCopy(oid)).foreach { pIdx =>
+                    nullCheckedParams += ((blk.id, pIdx))
+                  }
+                case _ => ()
+              }
+            case _ => ()
+          }
+        }
+      }
+      if (nullCheckedParams.nonEmpty) {
+        def checkJumpEdge(n: nir.Next): Unit = n match {
+          case nir.Next.Label(targetId, args) if args.nonEmpty =>
+            var pIdx = 0
+            while (pIdx < args.size) {
+              if (nullCheckedParams.contains((targetId, pIdx))) {
+                args(pIdx) match {
+                  case nir.Val.Local(aid, _) =>
+                    val rootAid = chaseCopy(aid)
+                    if (candidates.contains(rootAid) &&
+                        !nullCheckOnlyLocals.contains(rootAid)) {
+                      nullComparedLocals += rootAid
+                    }
+                  case _ => ()
+                }
+              }
+              pIdx += 1
+            }
+          case _ => ()
+        }
+        cfg.all.foreach { blk =>
+          blk.insts.lastOption.foreach {
+            case nir.Inst.Jump(n)       => checkJumpEdge(n)
+            case nir.Inst.If(_, tN, eN) => checkJumpEdge(tN); checkJumpEdge(eN)
+            case _                      => ()
+          }
         }
       }
     }
@@ -377,9 +561,7 @@ private[scalanative] final class HelixLowering(
                 unsafePtrLocals += id.id
               case nir.Op.Conv(conv, _, _) if conv != nir.Conv.Bitcast =>
                 unsafePtrLocals += id.id
-              case nir.Op.Load(nir.Type.Ptr, _, _, _) |
-                  nir.Op.AtomicLoad(nir.Type.Ptr, _, _) |
-                  nir.Op.AtomicUpdate(_, nir.Type.Ptr, _, _, _) =>
+              case nir.Op.Load(nir.Type.Ptr, _, _, _) | nir.Op.AtomicLoad(nir.Type.Ptr, _, _) | nir.Op.AtomicUpdate(_, nir.Type.Ptr, _, _, _) =>
                 unsafePtrLocals += id.id
               case vl: nir.Op.Varload if vl.resty == nir.Type.Ptr =>
                 unsafePtrLocals += id.id
@@ -556,6 +738,9 @@ private[scalanative] final class HelixLowering(
           }
         }
       }
+    }
+    if (loopVersioningResult.iterationConfinedFastRefLoads.nonEmpty) {
+      sameBlockSafepointFreeLocals ++= loopVersioningResult.iterationConfinedFastRefLoads
     }
 
     // Pre-compute intra-method `Ptrtoint` locals derived from managed object
@@ -1318,7 +1503,8 @@ private[scalanative] final class HelixLowering(
                     }
                 case nir.Inst.Jump(nir.Next.Label(target, _)) =>
                   if (hasYieldPoints &&
-                      labelPos.getOrElse(target.id, -1) <= bPos) {
+                      labelPos.getOrElse(target.id, -1) <= bPos &&
+                      !loopVersioningResult.suppressYieldBackedges.contains((b.id, target))) {
                     validLoop = false
                   }
                 case _: nir.Inst.Throw =>
@@ -1884,22 +2070,33 @@ private[scalanative] final class HelixLowering(
     val isCompressedSlot =
       meta.usesCompressedRefs && isHeapOrGlobal && !isModuleSlot &&
         !isWideRefSlot && CompressedReferences.isCompressedFieldType(ty)
-    val needsLvb =
+    val isRefLoadSlot =
       platform.useHelixGCBarriers && isHeapOrGlobal && !isModuleSlot &&
         isHelixReferenceType(ty) && !programAnalysis.isImmortalOrOffHeapType(ty) &&
         !nullCheckOnlyLocals.contains(n)
+    val needsLvb = isRefLoadSlot && !inMustNotEvacFastBlock
+    val isRawPreEncFastEq =
+      isCompressedSlot && inMustNotEvacFastBlock &&
+        loopVersioningResult.fastCompressedRawEncLoads.contains(n)
+    val isPureComparisonOnlyLoad =
+      nullCheckOnlyLocals.contains(n) ||
+        (inMustNotEvacFastBlock &&
+        loopVersioningResult.fastEqOnlyRefLoads.contains(n))
     // Record non-eliminable heap field/array loads for encode-pin elision
     // strictly here (never for `Stackalloc`/`Var`/raw-ptr loads or SROA-able
     // `knownFinalFields` copies) so LLVM cannot hoist a subsequent `encode`
     // above an earlier safepoint.
     if (recordSafeHeapLoad && platform.useHelixGCBarriers && isHeapOrGlobal &&
         !isModuleSlot && isHelixReferenceType(ty) &&
-        !nullCheckOnlyLocals.contains(n)) {
+        !nullCheckOnlyLocals.contains(n) && !isRawPreEncFastEq) {
       safepointFreeLoadedRefs += n
     }
 
     val effectiveLoadOrder =
-      if ((isCompressedSlot || needsLvb) && memoryOrder.isEmpty)
+      if (isPureComparisonOnlyLoad &&
+          memoryOrder.forall(_ == nir.MemoryOrder.Unordered))
+        None
+      else if ((isCompressedSlot || isRefLoadSlot) && memoryOrder.isEmpty)
         Some(nir.MemoryOrder.Unordered)
       else memoryOrder
 
@@ -1908,7 +2105,9 @@ private[scalanative] final class HelixLowering(
         nir.Op.Load(nir.Type.Int, slotPtr, effectiveLoadOrder, access),
         unwind
       )
-      if (nullCheckOnlyLocals.contains(n) &&
+      if (isRawPreEncFastEq) {
+        compressedRawEncByLoadId(n) = enc
+      } else if (nullCheckOnlyLocals.contains(n) &&
           !HelixStatepointGate.isPreciseStatepointMode(meta)) {
         // enc == 0 <=> ptr == null: skip decode and LVB when only compared to null.
         val enc64 = buf.conv(nir.Conv.Zext, nir.Type.Size, enc, unwind)
@@ -2303,9 +2502,7 @@ private[scalanative] final class HelixLowering(
   }
 
   private def isStackallocSlotPtr(origPtr: nir.Val): Boolean =
-    canonLocal(origPtr).exists(loc =>
-      stackallocAliases.contains(loc) || precomputedStackLocals.contains(loc)
-    )
+    canonLocal(origPtr).exists(loc => stackallocAliases.contains(loc) || precomputedStackLocals.contains(loc))
 
   private def isWideRefSlotPtr(origPtr: nir.Val): Boolean =
     canonLocal(origPtr).exists(wideRefSlotPtrs.contains)
@@ -2437,7 +2634,7 @@ private[scalanative] final class HelixLowering(
     val needsLvb =
       !isStackallocSlot && !isModuleSlot && !isNullCheckOnly &&
         (ty == nir.Type.Ptr ||
-          (isHelixReferenceType(ty) && !programAnalysis.isImmortalOrOffHeapType(ty)))
+        (isHelixReferenceType(ty) && !programAnalysis.isImmortalOrOffHeapType(ty)))
 
     if (isCompressedSlot) {
       if (isNullCheckOnly) {
@@ -2592,7 +2789,7 @@ private[scalanative] final class HelixLowering(
       !isModuleSlot && !effGuaranteedInHeap &&
         !isNonHeapOrImmortalVal && !isStackallocVal &&
         (ty == nir.Type.Ptr || isPtrtointVal ||
-          (!isCompressedSlot && isHelixReferenceType(ty))) &&
+        (!isCompressedSlot && isHelixReferenceType(ty))) &&
         (!isStackallocSlot || isEscapingStackallocSlot)
     val effStoreVal =
       if (shouldPinOffHeapRawStore) {
@@ -2663,8 +2860,8 @@ private[scalanative] final class HelixLowering(
       val isRefSlot =
         !isStackallocSlot &&
           (isPtrtointRefStore ||
-            (!isModuleSlot && !isOffHeapSlotType &&
-              (isHelixReferenceType(ty) || ty == nir.Type.Ptr)))
+          (!isModuleSlot && !isOffHeapSlotType &&
+          (isHelixReferenceType(ty) || ty == nir.Type.Ptr)))
       if (isRefSlot && !effElideSatb) {
         genSatbPreWrite(buf, slotPtr, unwind, allowCachedFlag = false, isWide = true)
       }
@@ -2683,8 +2880,8 @@ private[scalanative] final class HelixLowering(
     true
   }
 
-  /** Lowers NIR `Op.AtomicUpdate` on managed references, raw pointers, and pointer-sized `ptrtoint` carriers with Helix SATB, compressed exchange, card
-   *  marks, and LVB. Returns `true` if handled.
+  /** Lowers NIR `Op.AtomicUpdate` on managed references, raw pointers, and pointer-sized `ptrtoint` carriers with Helix SATB, compressed exchange, card marks,
+   *  and LVB. Returns `true` if handled.
    */
   def tryGenAtomicUpdateWithBarriers(
       buf: nir.InstructionBuilder,
@@ -2742,7 +2939,7 @@ private[scalanative] final class HelixLowering(
       !isModuleSlot && !effGuaranteedInHeap &&
         !isNonHeapOrImmortalVal && !isStackallocVal &&
         (ty == nir.Type.Ptr || isPtrtointVal ||
-          (!isCompressedSlot && isHelixReferenceType(ty))) &&
+        (!isCompressedSlot && isHelixReferenceType(ty))) &&
         (!isStackallocSlot || isEscapingStackallocSlot)
     val effStoreVal =
       if (shouldPinOffHeapRawStore) {
@@ -2776,12 +2973,12 @@ private[scalanative] final class HelixLowering(
       val isRefSlot =
         !isStackallocSlot &&
           (isPtrtointRefStore ||
-            (!isModuleSlot && !isOffHeapSlotType &&
-              (isHelixReferenceType(ty) || ty == nir.Type.Ptr)))
+          (!isModuleSlot && !isOffHeapSlotType &&
+          (isHelixReferenceType(ty) || ty == nir.Type.Ptr)))
       val needsLvb =
         !isStackallocSlot && !isModuleSlot &&
           (ty == nir.Type.Ptr ||
-            (isHelixReferenceType(ty) && !programAnalysis.isImmortalOrOffHeapType(ty)))
+          (isHelixReferenceType(ty) && !programAnalysis.isImmortalOrOffHeapType(ty)))
       if (isRefSlot && !effElideSatb) {
         genSatbPreWrite(buf, slotPtr, unwind, allowCachedFlag = false, isWide = true)
       }
@@ -2815,8 +3012,8 @@ private[scalanative] final class HelixLowering(
     true
   }
 
-  /** Lowers NIR `Op.CmpXchg` on managed references, raw pointers, and pointer-sized `ptrtoint` carriers to `scalanative_GC_helix_atomic_cas_{ref,intptr}`
-   *  using a single function-entry-hoisted `expSlot` so From-Space forwarding mismatches self-heal and SATB/card/LVB invariants hold atomically.
+  /** Lowers NIR `Op.CmpXchg` on managed references, raw pointers, and pointer-sized `ptrtoint` carriers to `scalanative_GC_helix_atomic_cas_{ref,intptr}` using
+   *  a single function-entry-hoisted `expSlot` so From-Space forwarding mismatches self-heal and SATB/card/LVB invariants hold atomically.
    */
   def tryGenCmpXchgWithBarriers(
       buf: nir.InstructionBuilder,
@@ -2870,7 +3067,7 @@ private[scalanative] final class HelixLowering(
       !isModuleSlot && !effGuaranteedInHeap &&
         !isNonHeapOrImmortalVal && !isStackallocVal &&
         (ty == nir.Type.Ptr || isPtrtointVal ||
-          (!isCompressedSlot && isHelixReferenceType(ty))) &&
+        (!isCompressedSlot && isHelixReferenceType(ty))) &&
         (!isStackallocSlot || isEscapingStackallocSlot)
     val effDesiredVal =
       if (shouldPinOffHeapRawStore) {
@@ -2887,9 +3084,9 @@ private[scalanative] final class HelixLowering(
       }
 
     def toPtrVal(v: nir.Val): nir.Val = v.ty match {
-      case nir.Type.Ptr          => v
-      case _: nir.Type.RefKind   => buf.conv(nir.Conv.Bitcast, nir.Type.Ptr, v, unwind)
-      case _                     => buf.conv(nir.Conv.Inttoptr, nir.Type.Ptr, v, unwind)
+      case nir.Type.Ptr        => v
+      case _: nir.Type.RefKind => buf.conv(nir.Conv.Bitcast, nir.Type.Ptr, v, unwind)
+      case _                   => buf.conv(nir.Conv.Inttoptr, nir.Type.Ptr, v, unwind)
     }
     def toSizeVal(v: nir.Val): nir.Val = v.ty match {
       case nir.Type.Size                      => v

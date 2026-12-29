@@ -11,8 +11,8 @@
 #include <string.h>
 
 // Single cache-line barrier state read by LLVM-generated fast paths.
-_Alignas(HELIX_CACHE_LINE_SIZE) HelixBarrierState scalanative_GC_helix_state = {
-    0};
+HELIX_INTERNAL _Alignas(HELIX_CACHE_LINE_SIZE)
+    HelixBarrierState scalanative_GC_helix_state = {0};
 
 void HelixBarrier_Init(HelixHeap *heap) {
     // Unsigned `(addr - heapBase) < heapSize` range filters in AOT inline

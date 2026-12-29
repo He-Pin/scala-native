@@ -530,6 +530,14 @@ private[codegen] abstract class AbstractCodeGen(
         // Other compilation units use only the address. Hidden: do not load
         // it from the global offset table.
         declare(types.i8, ir.GlobalAttrs(visibility = ir.Visibility.Hidden))
+      case Lower.GCHelixStateName if platform.useHelixGCBarriers =>
+        declare(
+          llvmType(ty),
+          ir.GlobalAttrs(
+            visibility = ir.Visibility.Hidden,
+            align = ir.Alignment(if (platform.is32Bit) 32 else 64)
+          )
+        )
       case _ if helix.isImageLocalRuntimeSymbol(mn) =>
         declare(llvmType(ty), imageLocalAttrs)
       case _ =>

@@ -231,6 +231,7 @@ private[llvm] final class HelixLLVMCodeGen(
   // in shared-library builds. COFF ignores the visibility (already direct).
   def isImageLocalRuntimeSymbol(mn: String): Boolean =
     useBarriers && (
+      mn == "scalanative_GC_helix_state" ||
       mn == "scalanative_GC_helix_safepoint_action" ||
       mn == "scalanative_GC_helix_yield_slow"
     )
