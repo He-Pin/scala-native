@@ -123,6 +123,8 @@
 extern SN_ThreadLocal jmp_buf *oomCatchBuf;
 extern SN_ThreadLocal void *oomCaughtError;
 extern SN_ThreadLocal bool oomCaughtWasFallback;
+// Runs inside the mock error constructor, after its allocation.
+extern void (*oomWhileCreatingError)(void);
 extern uint64_t mockFallbackOomSentinel;
 
 extern SN_ThreadLocal void *mockCurrentThread;
