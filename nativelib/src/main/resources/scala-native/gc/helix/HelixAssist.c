@@ -754,6 +754,10 @@ uint32_t HelixAssist_PaceRedlineSlowPath(HelixHeap *heap, uint32_t maxSlices) {
             scalanative_GC_yield();
             break;
         }
+        if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_ttspActive,
+                                          memory_order_acquire))) {
+            break;
+        }
         bool yOpen =
             atomic_load_explicit(&heap->youngAssistOpen, memory_order_acquire);
         bool eOpen = atomic_load_explicit(&heap->oldEvacAssistOpen,
@@ -770,11 +774,15 @@ uint32_t HelixAssist_PaceRedlineSlowPath(HelixHeap *heap, uint32_t maxSlices) {
         }
         if (!didWork && eOpen &&
             !UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                           memory_order_acquire) ||
+                      atomic_load_explicit(&HelixSynchronizer_ttspActive,
                                            memory_order_acquire))) {
             didWork = assistOldEvacSlice(heap);
         }
         if (!didWork && mOpen &&
             !UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                           memory_order_acquire) ||
+                      atomic_load_explicit(&HelixSynchronizer_ttspActive,
                                            memory_order_acquire))) {
             didWork = assistOldMarkSlice(heap);
         }

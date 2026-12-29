@@ -21,6 +21,7 @@
 #include <unistd.h>
 #endif
 #if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+#include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
 #include <stdio.h>
@@ -46,11 +47,17 @@ static bool helixReadSysfsText(const char *path, char *buf, size_t bufSize) {
     if (bufSize < 2U) {
         return false;
     }
-    int fd = open(path, O_RDONLY);
+    int fd;
+    do {
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         return false;
     }
-    ssize_t n = read(fd, buf, bufSize - 1U);
+    ssize_t n;
+    do {
+        n = read(fd, buf, bufSize - 1U);
+    } while (n < 0 && errno == EINTR);
     close(fd);
     if (n <= 0) {
         return false;
@@ -603,6 +610,20 @@ void HelixHeap_EnsureWorkersForTask(HelixHeap *heap, bool useChasingThreads) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
 static bool HelixHeap_EnsureOldBgCoordinator(HelixHeap *heap);
 
+static inline void helixBgPacerArmWaitLocked(HelixHeap *heap, uint64_t waitNs)
+    HELIX_REQUIRES(&heap->bgLock) {
+    long long rawSleepNs = Time_current_nanos();
+    uint64_t sleepNowNs = (rawSleepNs > 0LL) ? (uint64_t)rawSleepNs : 0ULL;
+    uint64_t wakeAt =
+        (waitNs > UINT64_MAX - sleepNowNs) ? UINT64_MAX : (sleepNowNs + waitNs);
+    heap->idleDecayPacer.nextFireNs = (wakeAt == 0ULL) ? 1ULL : wakeAt;
+}
+
+static inline bool helixBgPacerHasPendingLocked(const HelixHeap *heap)
+    HELIX_REQUIRES(&heap->bgLock) {
+    return heap->idleDecayPacer.nextFireNs != 0ULL;
+}
+
 static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
     HelixHeap *heap = (HelixHeap *)rawArg;
     ensureThreadCountsResolved(heap);
@@ -689,7 +710,26 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
                     heap, bgComm, bgYoung, bgFree)) {
                 HelixCollector_CollectYoung(heap, false);
             }
-            if (HelixHeap_HasDecayableFreeRegions(heap)) {
+            bool hasDecayableAfterYoung =
+                HelixHeap_HasDecayableFreeRegions(heap);
+            uint32_t postYoungComm = HelixHeap_CommittedRegions(heap);
+            uint32_t postYoungSoftCeil =
+                HelixMemoryControl_SoftMaxCeiling(&heap->memCtrl);
+            uint32_t postYoungMaxEff =
+                (postYoungSoftCeil > 0U && postYoungSoftCeil < heap->maxRegions)
+                    ? postYoungSoftCeil
+                    : heap->maxRegions;
+            uint32_t postYoungFree = atomic_load_explicit(
+                &heap->freeRegionCount, memory_order_relaxed);
+            uint32_t postYoungReserve = HelixHeap_MinFreeReserveRegions(heap);
+            bool needRedlineWake =
+                !HelixMemoryControl_IsEpsilon(&heap->memCtrl) &&
+                !atomic_load_explicit(&heap->redlineReliefLatched,
+                                      memory_order_relaxed) &&
+                HelixPolicy_ComputeMemoryPressurePermille(
+                    postYoungComm, postYoungMaxEff, postYoungFree,
+                    postYoungReserve) >= 900U;
+            if (hasDecayableAfterYoung || needRedlineWake) {
                 if (atomic_load_explicit(&heap->oldBgInitState,
                                          memory_order_acquire) ==
                         HELIX_BG_RUNNING ||
@@ -704,16 +744,32 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
                                                                 wakeNowNs))
                             ? HELIX_PACER_ECO_TOLERANCE_NS
                             : HELIX_PACER_PERF_TOLERANCE_NS;
-                    if (HelixPacer_ShouldSignal(
-                            &heap->idleDecayPacer, wakeNowNs,
-                            HELIX_IDLE_DECAY_INTERVAL_NS, pacerTolNs, NULL)) {
+                    bool oldBgBusy =
+                        atomic_load_explicit(&heap->bgOldRunning,
+                                             memory_order_acquire) ||
+                        atomic_load_explicit(&heap->bgRequestOld,
+                                             memory_order_acquire);
+                    uint64_t redlineDeadlineNs =
+                        (wakeNowNs <= UINT64_MAX - 250000000ULL)
+                            ? (wakeNowNs + 250000000ULL)
+                            : UINT64_MAX;
+                    bool redlineNeedsArm =
+                        needRedlineWake && !oldBgBusy &&
+                        (!helixBgPacerHasPendingLocked(heap) ||
+                         heap->idleDecayPacer.nextFireNs > redlineDeadlineNs);
+                    if (redlineNeedsArm ||
+                        (hasDecayableAfterYoung &&
+                         HelixPacer_ShouldSignal(
+                             &heap->idleDecayPacer, wakeNowNs,
+                             HELIX_IDLE_DECAY_INTERVAL_NS, pacerTolNs, NULL))) {
                         helix_cond_signal(&heap->oldBgWakeCond);
-                    } else {
+                    } else if (hasDecayableAfterYoung) {
                         atomic_fetch_add_explicit(&heap->pacerCoalescedWakeups,
                                                   1ULL, memory_order_relaxed);
                     }
                     helix_mutex_unlock(&heap->bgLock);
-                } else if (mutex_tryLock(&heap->gcCycleLock)) {
+                } else if (hasDecayableAfterYoung &&
+                           mutex_tryLock(&heap->gcCycleLock)) {
                     // Fallback when oldBgThread creation failed under OS
                     // thread pressure so excess committed pages still decay
                     // without racing against Full GC / HeapDump.
@@ -741,20 +797,6 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
         HelixHeap_NotifyGcProgress(heap);
     }
     return (ThreadRoutineReturnType)0;
-}
-
-static inline void helixBgPacerArmWaitLocked(HelixHeap *heap, uint64_t waitNs)
-    HELIX_REQUIRES(&heap->bgLock) {
-    long long rawSleepNs = Time_current_nanos();
-    uint64_t sleepNowNs = (rawSleepNs > 0LL) ? (uint64_t)rawSleepNs : 0ULL;
-    uint64_t wakeAt =
-        (waitNs > UINT64_MAX - sleepNowNs) ? UINT64_MAX : (sleepNowNs + waitNs);
-    heap->idleDecayPacer.nextFireNs = (wakeAt == 0ULL) ? 1ULL : wakeAt;
-}
-
-static inline bool helixBgPacerHasPendingLocked(const HelixHeap *heap)
-    HELIX_REQUIRES(&heap->bgLock) {
-    return heap->idleDecayPacer.nextFireNs != 0ULL;
 }
 
 static uint64_t helixSnapshotAllocFingerprint(const HelixHeap *heap) {
@@ -785,6 +827,69 @@ static uint64_t helixSnapshotAllocFingerprint(const HelixHeap *heap) {
     return fp;
 }
 
+#define HELIX_REDLINE_RELIEF_ENTER_PERMILLE 900U
+#define HELIX_REDLINE_RELIEF_EXIT_PERMILLE 750U
+#define HELIX_REDLINE_RELIEF_MAX_ATTEMPTS 3U
+
+static uint64_t helixRedlineReliefDelayNs(uint32_t attempt) {
+    if (attempt == 0U) {
+        return 250000000ULL;
+    }
+    if (attempt == 1U) {
+        return 1000000000ULL;
+    }
+    return 2000000000ULL;
+}
+
+static uint32_t helixCurrentPressurePermille(HelixHeap *heap) {
+    if (HelixMemoryControl_IsEpsilon(&heap->memCtrl) || !heap->initialized ||
+        heap->maxRegions == 0U) {
+        return 0U;
+    }
+    uint32_t comm = HelixHeap_CommittedRegions(heap);
+    uint32_t softCeil = HelixMemoryControl_SoftMaxCeiling(&heap->memCtrl);
+    uint32_t maxEff = (softCeil > 0U && softCeil < heap->maxRegions)
+                          ? softCeil
+                          : heap->maxRegions;
+    uint32_t freeR =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+    uint32_t reserveR = HelixHeap_MinFreeReserveRegions(heap);
+    return HelixPolicy_ComputeMemoryPressurePermille(comm, maxEff, freeR,
+                                                     reserveR);
+}
+
+static bool helixNeedsRedlineQuiescentRelief(HelixHeap *heap, uint64_t *outFp) {
+    uint32_t pressPm = helixCurrentPressurePermille(heap);
+    if (pressPm < HELIX_REDLINE_RELIEF_ENTER_PERMILLE) {
+        if (atomic_load_explicit(&heap->redlineReliefLatched,
+                                 memory_order_relaxed)) {
+            atomic_store_explicit(&heap->redlineReliefLatched, false,
+                                  memory_order_relaxed);
+        }
+        return false;
+    }
+    uint32_t yR =
+        atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
+    uint32_t oR =
+        atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed);
+    uint32_t hR =
+        atomic_load_explicit(&heap->humongousRegionCount, memory_order_relaxed);
+    if (yR == 0U && oR == 0U && hR == 0U) {
+        return false;
+    }
+    uint64_t curFp = helixSnapshotAllocFingerprint(heap);
+    if (outFp != NULL) {
+        *outFp = curFp;
+    }
+    if (atomic_load_explicit(&heap->redlineReliefLatched,
+                             memory_order_acquire) &&
+        curFp == atomic_load_explicit(&heap->redlineReliefAllocFingerprint,
+                                      memory_order_acquire)) {
+        return false;
+    }
+    return true;
+}
+
 static ThreadRoutineReturnType WINAPI
 helixOldBackgroundCoordinator(void *rawArg) {
     HelixHeap *heap = (HelixHeap *)rawArg;
@@ -792,6 +897,10 @@ helixOldBackgroundCoordinator(void *rawArg) {
     setupInternalGCThread(heap, true, "helix-gc-old");
     HelixHeap_EnsureOldMetadata(heap);
     HelixHeap_EnsureWorkersForTask(heap, false);
+
+    uint64_t redlineQuietFp = 0ULL;
+    uint64_t redlineQuietSinceNs = 0ULL;
+    uint32_t redlineAttempts = 0U;
 
     for (;;) {
         bool doIdleDecay = false;
@@ -807,10 +916,45 @@ helixOldBackgroundCoordinator(void *rawArg) {
             HelixActivePool_HasContractibleStripes(
                 &heap->activeSurvivorCopyPool) ||
             HelixActivePool_HasContractibleStripes(&heap->activeRawPtrPool);
+        uint64_t redlineCurFp = 0ULL;
+        bool hasRedlineRelief =
+            helixNeedsRedlineQuiescentRelief(heap, &redlineCurFp);
+        uint64_t redlineTargetDelayNs =
+            helixRedlineReliefDelayNs(redlineAttempts);
+        uint64_t redlineWaitNs = redlineTargetDelayNs;
+        if (!hasRedlineRelief) {
+            redlineQuietFp = 0ULL;
+            redlineQuietSinceNs = 0ULL;
+            if (helixCurrentPressurePermille(heap) <
+                HELIX_REDLINE_RELIEF_ENTER_PERMILLE) {
+                redlineAttempts = 0U;
+            }
+        } else {
+            long long rawRlNs = Time_current_nanos();
+            uint64_t rlNowNs = (rawRlNs > 0LL) ? (uint64_t)rawRlNs : 0ULL;
+            if (redlineQuietSinceNs == 0ULL || redlineCurFp != redlineQuietFp) {
+                if (redlineQuietSinceNs != 0ULL &&
+                    redlineCurFp != redlineQuietFp) {
+                    redlineAttempts = 0U;
+                    redlineTargetDelayNs = helixRedlineReliefDelayNs(0U);
+                }
+                redlineQuietFp = redlineCurFp;
+                redlineQuietSinceNs = rlNowNs;
+                redlineWaitNs = redlineTargetDelayNs;
+            } else {
+                uint64_t quietElapsedNs = (rlNowNs >= redlineQuietSinceNs)
+                                              ? (rlNowNs - redlineQuietSinceNs)
+                                              : 0ULL;
+                redlineWaitNs = (quietElapsedNs >= redlineTargetDelayNs)
+                                    ? 1000000ULL
+                                    : (redlineTargetDelayNs - quietElapsedNs);
+            }
+        }
         uint64_t oldDecayDueNs =
             atomic_load_explicit(&heap->oldDecayDueNs, memory_order_acquire);
         bool hasIdleWork = hasDecayable || hasPretouch ||
-                           hasContractiblePools || oldDecayDueNs != 0ULL;
+                           hasContractiblePools || hasRedlineRelief ||
+                           oldDecayDueNs != 0ULL;
         uint64_t idleWaitNs = HELIX_IDLE_DECAY_INTERVAL_NS;
         if (hasDecayable || hasContractiblePools) {
             long long rawIdleNs = Time_current_nanos();
@@ -832,6 +976,15 @@ helixOldBackgroundCoordinator(void *rawArg) {
             idleWaitNs > HELIX_IDLE_DECAY_INTERVAL_NS) {
             // Look at the scheduled release and at the free memory of the host.
             idleWaitNs = HELIX_IDLE_DECAY_INTERVAL_NS;
+        }
+        if (hasRedlineRelief && idleWaitNs > redlineWaitNs) {
+            // Bounded quiescent Redline reducer (250 ms -> 1 s -> 2 s ->
+            // latch): if mutators pause allocation under memory-pressure
+            // admission shedding while dead burst garbage keeps pressure >= 900
+            // permille, drive pressure back below the 750 permille hysteresis
+            // exit band via Young + Old reclamation, then hard-latch at 0% idle
+            // CPU if the live working set genuinely remains >= 90%.
+            idleWaitNs = redlineWaitNs;
         }
         helix_mutex_lock(&heap->bgLock);
         while (
@@ -950,6 +1103,9 @@ helixOldBackgroundCoordinator(void *rawArg) {
         helix_mutex_unlock(&heap->bgLock);
 
         if (doOld) {
+            redlineQuietFp = 0ULL;
+            redlineQuietSinceNs = 0ULL;
+            redlineAttempts = 0U;
             if (!HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
                 HelixCollector_CollectOld(heap, false);
                 if (atomic_load_explicit(&heap->oldDecayDueNs,
@@ -961,6 +1117,9 @@ helixOldBackgroundCoordinator(void *rawArg) {
                                   memory_order_release);
             HelixHeap_NotifyGcProgress(heap);
         } else if (doPeriodicGc) {
+            redlineQuietFp = 0ULL;
+            redlineQuietSinceNs = 0ULL;
+            redlineAttempts = 0U;
             if (!HelixMemoryControl_IsEpsilon(&heap->memCtrl) &&
                 !HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
                 uint64_t curFp = helixSnapshotAllocFingerprint(heap);
@@ -1018,6 +1177,74 @@ helixOldBackgroundCoordinator(void *rawArg) {
                                   memory_order_release);
             HelixHeap_NotifyGcProgress(heap);
         } else if (doIdleDecay) {
+            uint64_t postWaitFp = 0ULL;
+            long long rawPostNs = Time_current_nanos();
+            uint64_t postNowNs = (rawPostNs > 0LL) ? (uint64_t)rawPostNs : 0ULL;
+            uint64_t minElapsedNs = (redlineTargetDelayNs > 15000000ULL)
+                                        ? (redlineTargetDelayNs - 15000000ULL)
+                                        : redlineTargetDelayNs;
+            if (hasRedlineRelief && redlineQuietSinceNs != 0ULL &&
+                postNowNs >= redlineQuietSinceNs &&
+                (postNowNs - redlineQuietSinceNs) >= minElapsedNs &&
+                helixNeedsRedlineQuiescentRelief(heap, &postWaitFp) &&
+                postWaitFp == redlineQuietFp &&
+                !atomic_load_explicit(&heap->bgShutdown,
+                                      memory_order_acquire)) {
+                uint32_t freeBefore = atomic_load_explicit(
+                    &heap->freeRegionCount, memory_order_acquire);
+                uint32_t yR = atomic_load_explicit(&heap->youngRegionCount,
+                                                   memory_order_relaxed);
+                if (yR > 0U && !atomic_load_explicit(&heap->bgShutdown,
+                                                     memory_order_acquire)) {
+                    (void)HelixCollector_CollectYoung(heap, false);
+                }
+                // Hysteresis exit band (750 permille): never stop after a Young
+                // sweep that only dips 906 -> 898 permille while Old burst
+                // garbage still pins the heap near the shedding cliff.
+                if (helixCurrentPressurePermille(heap) >=
+                        HELIX_REDLINE_RELIEF_EXIT_PERMILLE &&
+                    !atomic_load_explicit(&heap->bgShutdown,
+                                          memory_order_acquire)) {
+                    uint32_t oR = atomic_load_explicit(&heap->oldRegionCount,
+                                                       memory_order_relaxed);
+                    uint32_t hR = atomic_load_explicit(
+                        &heap->humongousRegionCount, memory_order_relaxed);
+                    if (oR > 0U || hR > 0U) {
+                        (void)HelixCollector_CollectOld(heap, false);
+                    }
+                }
+                if (!atomic_load_explicit(&heap->bgShutdown,
+                                          memory_order_acquire)) {
+                    uint32_t pressAfter = helixCurrentPressurePermille(heap);
+                    uint32_t freeAfter = atomic_load_explicit(
+                        &heap->freeRegionCount, memory_order_acquire);
+                    if (pressAfter < HELIX_REDLINE_RELIEF_ENTER_PERMILLE) {
+                        redlineAttempts = 0U;
+                        atomic_store_explicit(&heap->redlineReliefLatched,
+                                              false, memory_order_release);
+                    } else {
+                        if (freeAfter > freeBefore + 1U) {
+                            redlineAttempts = 1U;
+                        } else if (redlineAttempts <
+                                   HELIX_REDLINE_RELIEF_MAX_ATTEMPTS) {
+                            redlineAttempts++;
+                        }
+                        if (redlineAttempts >=
+                            HELIX_REDLINE_RELIEF_MAX_ATTEMPTS) {
+                            uint64_t doneFp =
+                                helixSnapshotAllocFingerprint(heap);
+                            atomic_store_explicit(
+                                &heap->redlineReliefAllocFingerprint, doneFp,
+                                memory_order_release);
+                            atomic_store_explicit(&heap->redlineReliefLatched,
+                                                  true, memory_order_release);
+                        }
+                    }
+                }
+                redlineQuietFp = 0ULL;
+                redlineQuietSinceNs = 0ULL;
+                HelixHeap_NotifyGcProgress(heap);
+            }
             if (mutex_tryLock(&heap->gcCycleLock)) {
                 HelixMemoryControl_OnIdleTick(heap);
                 // Law 8 (Background Overhead Deferral): when free RAM is

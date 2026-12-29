@@ -50,13 +50,17 @@ static bool nondet_bool(void) { return true; }
 #endif
 
 int main(void) {
-    // 1. Container heap limit bounds, non-zero & reserve invariants.
+    // 1. Container heap limit bounds, non-zero & reserve invariants (64-bit &
+    //    32-bit ILP32 safe, including >= 4 GiB cgroup limits when hostMem==0).
     uint64_t hostMem64 = nondet_uint64();
     uint64_t cgMem = nondet_uint64();
     bool hasCgMem = nondet_bool();
 #ifdef __CPROVER__
+    uint64_t hostMaxCap = ((uint64_t)1024ULL << 30) < (uint64_t)SIZE_MAX
+                              ? ((uint64_t)1024ULL << 30)
+                              : (uint64_t)SIZE_MAX;
     __CPROVER_assume(hostMem64 >= ((uint64_t)64ULL << 20) &&
-                     hostMem64 <= ((uint64_t)1024ULL << 30));
+                     hostMem64 <= hostMaxCap);
     __CPROVER_assume(cgMem <= ((uint64_t)1024ULL << 30));
 #else
     hostMem64 = (uint64_t)16ULL << 30;
@@ -74,6 +78,12 @@ int main(void) {
         cgMem < (uint64_t)hostMem) {
         assert((uint64_t)effMem <= cgMem - ((uint64_t)256ULL << 20));
     }
+    // Explicit ILP32 >= 4 GiB check when host memory probe returns 0: must
+    // saturate at SIZE_MAX without 32-bit truncation wraparound.
+    size_t largeCgZeroHost = HelixMemoryControl_ComputeContainerHeapLimit(
+        0U, (uint64_t)8ULL << 30, true);
+    assert(largeCgZeroHost > 0U);
+    assert((uint64_t)largeCgZeroHost <= ((uint64_t)8ULL << 30));
 
     // 2. CPU quota thread clamping (including multi-core exact ceil bound and
     //    exact pass-through when !hasQuota).
@@ -214,9 +224,12 @@ int main(void) {
     }
 
     // 6. Effective max-young regions lower & upper bounds (symbolic shift).
+    size_t youngHeapCap = ((uint64_t)8ULL << 30) > (uint64_t)SIZE_MAX
+                              ? (size_t)((uint64_t)2ULL << 30)
+                              : (size_t)((uint64_t)8ULL << 30);
     uint32_t maxYoungR = HelixMemoryControl_ComputeEffectiveMaxYoungRegions(
-        (size_t)((uint64_t)8ULL << 30), symRegionSize, regShift, 0U,
-        500000000ULL, 300U, nextSoft);
+        youngHeapCap, symRegionSize, regShift, 0U, 500000000ULL, 300U,
+        nextSoft);
     assert(maxYoungR >= 8U);
     assert(maxYoungR <= (uint32_t)(((uint64_t)2ULL << 30) >> regShift));
 
@@ -254,8 +267,9 @@ int main(void) {
         assert(bypassMode == bypassAuto);
     }
 
-    // 8. Continuous millicore CPU quota, overflow-free delta permille, and
-    //    cgroup / /proc/stat pure integer parsers.
+    // 8. Continuous millicore CPU quota, multi-group Windows Job CpuRate,
+    //    tightest memory.max / memory.high selection, overflow-free delta
+    //    permille, and cgroup / /proc/stat pure integer parsers.
     uint32_t symQuotaMilli = nondet_uint32();
     bool hasCpuQ = nondet_bool();
     uint32_t resQuotaMilli = HelixMemoryControl_ComputeQuotaCpuMilli(
@@ -267,6 +281,39 @@ int main(void) {
     assert(resQuotaMilli <= affMilli);
     if (!hasCpuQ) {
         assert(resQuotaMilli == affMilli);
+    }
+
+    uint32_t winRate = nondet_uint32();
+    uint64_t winSysProcs = nondet_uint64();
+#ifdef __CPROVER__
+    __CPROVER_assume(winRate <= 12000U);
+    __CPROVER_assume(winSysProcs <= 512ULL);
+#else
+    winRate = 250U;
+    winSysProcs = 128ULL;
+#endif
+    uint32_t winMilli = HelixMemoryControl_ComputeWindowsJobCpuMilli(
+        winRate, winSysProcs, affProcs);
+    assert(winMilli >= HELIX_CPU_MILLI_MIN && winMilli <= affMilli);
+    assert(HelixMemoryControl_ComputeWindowsJobCpuMilli(250U, 128ULL, 8) ==
+           3200U);
+    assert(HelixMemoryControl_ComputeWindowsJobCpuMilli(5000U, 128ULL, 4) ==
+           4000U);
+
+    uint64_t symMaxLim = nondet_uint64();
+    uint64_t symHighLim = nondet_uint64();
+    bool symHasMax = nondet_bool();
+    bool symHasHigh = nondet_bool();
+    uint64_t tightLim = HelixMemoryControl_SelectTightestMemLimit(
+        symMaxLim, symHasMax, symHighLim, symHasHigh);
+    if (symHasMax && symMaxLim > 0ULL && symHasHigh && symHighLim > 0ULL) {
+        assert(tightLim == (symHighLim < symMaxLim ? symHighLim : symMaxLim));
+    } else if (symHasMax && symMaxLim > 0ULL) {
+        assert(tightLim == symMaxLim);
+    } else if (symHasHigh && symHighLim > 0ULL) {
+        assert(tightLim == symHighLim);
+    } else {
+        assert(tightLim == 0ULL);
     }
 
     uint64_t dNum = nondet_uint64();

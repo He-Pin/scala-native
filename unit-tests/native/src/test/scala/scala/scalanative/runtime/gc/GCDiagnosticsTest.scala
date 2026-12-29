@@ -214,4 +214,28 @@ class GCDiagnosticsTest {
       assertEquals("", report)
     }
   }
+
+  @Test def memoryPressureGauge(): Unit = {
+    val isHelix = LinktimeInfo.garbageCollector == "helix"
+    assertEquals(900, GCDiagnostics.RedlinePressurePermille)
+    val pressure = GCDiagnostics.memoryPressurePermille()
+    if (isHelix) {
+      assertTrue(
+        s"Expected pressure in [0, 1000], got $pressure",
+        pressure >= 0 && pressure <= 1000
+      )
+      assertEquals(
+        pressure >= GCDiagnostics.RedlinePressurePermille,
+        GCDiagnostics.isMemoryRedline()
+      )
+      assertFalse(GCDiagnostics.isMemoryRedline(1001))
+      if (pressure > 0) {
+        assertTrue(GCDiagnostics.isMemoryRedline(1))
+      }
+    } else {
+      assertEquals(0, pressure)
+      assertFalse(GCDiagnostics.isMemoryRedline())
+      assertFalse(GCDiagnostics.isMemoryRedline(0))
+    }
+  }
 }

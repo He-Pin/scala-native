@@ -1,6 +1,11 @@
 // Helix GC C tests: Wave 2A/2B verifier, policy, memory control, super-regions,
 // Wave 3.1 (Tests 55-65).
 #include "helix_test_common.h"
+#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#endif
 
 // =============================================================================
 // Test 55: Wave 2A — Copy-Pool Stripe Caps, Zero-evacAbort Young/Old Budgets &
@@ -13618,4 +13623,736 @@ void test_elastic_square_wave_pacing_membalancer_pi_and_redline_snapback(void) {
     printf("  [Test 127] PASS (elastic square-wave pulse pacing, MemBalancer "
            "PI, Redline zero-abort CSet, reclaimProgressEpoch & <=99%% "
            "snap-back OK)\n");
+}
+
+void test_elastic_pulse_cross_review_container_and_proportional_redline(void) {
+    printf("  [Test 128] Elastic cross-review fixes, container-unified hold "
+           "floor, scale-invariant burst growth & proportional Redline...\n");
+
+    // 1. Strict-rise pulse envelope: zero-promotion steady state (`0 == 0`)
+    //    must NEVER re-arm `holdTicks` (fixes permanent shrink lockout), and
+    //    valley ticks decrement strictly once per step.
+    {
+        HelixPulseEnvelope zeroEnv = {0ULL, 0U, 0U};
+        HelixPolicy_UpdatePulseEnvelope(&zeroEnv, 0ULL,
+                                        HELIX_PULSE_DEFAULT_HOLD_TICKS, 800U,
+                                        HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE);
+        assert(zeroEnv.envRateBps == 0ULL && zeroEnv.holdTicks == 0U);
+
+        // Flat equal rate (`peak == peak`) decrements holdTicks cleanly rather
+        // than pinning holdTicks at 3 forever.
+        HelixPulseEnvelope flatEnv = {(uint64_t)500ULL << 20, 3U, 0U};
+        HelixPolicy_UpdatePulseEnvelope(&flatEnv, (uint64_t)500ULL << 20, 3U,
+                                        800U,
+                                        HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE);
+        assert(flatEnv.envRateBps == ((uint64_t)500ULL << 20));
+        assert(flatEnv.holdTicks == 2U);
+
+        // Container cgroup floor (350 permille) collapses holdTicks immediately
+        // at 300 permille free container RAM (where bare-host 240 would hold).
+        HelixPulseEnvelope cgEnv = {(uint64_t)1000ULL << 20, 3U, 0U};
+        HelixPolicy_UpdatePulseEnvelope(
+            &cgEnv, 0ULL, 3U, 300U, HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE);
+        assert(cgEnv.holdTicks == 0U &&
+               cgEnv.envRateBps < ((uint64_t)1000ULL << 20));
+    }
+
+    // 2. Dimensionally exact multi-core & fractional-vCPU Stall-Inclusive TCP:
+    //    100% stall across all mutators registers as exact 1000 permille across
+    //    0.25c, 1c, 8c, 32c, and oversubscribed 32t-on-4c (no double-divide).
+    {
+        const uint64_t wall10ms = 10000000ULL;
+        const struct {
+            size_t muts;
+            uint32_t cpuMilli;
+        } cases[] = {
+            {1U, 250U},  {4U, 250U},    {1U, 1000U},  {4U, 4000U},
+            {8U, 8000U}, {32U, 32000U}, {32U, 4000U}, {64U, 4000U},
+        };
+        for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            uint64_t fullStall = wall10ms * (uint64_t)cases[i].muts;
+            uint64_t halfStall = (wall10ms / 2ULL) * (uint64_t)cases[i].muts;
+            uint64_t tcpFull = HelixPolicy_ComputeStallInclusiveTcpWorkNs(
+                0ULL, fullStall, cases[i].muts, cases[i].cpuMilli);
+            uint64_t tcpHalf = HelixPolicy_ComputeStallInclusiveTcpWorkNs(
+                0ULL, halfStall, cases[i].muts, cases[i].cpuMilli);
+            uint32_t pmFull = HelixPolicy_ComputeGcIntensityPermille(
+                tcpFull, wall10ms, cases[i].muts, cases[i].cpuMilli);
+            uint32_t pmHalf = HelixPolicy_ComputeGcIntensityPermille(
+                tcpHalf, wall10ms, cases[i].muts, cases[i].cpuMilli);
+            assert(pmFull == 1000U);
+            assert(pmHalf >= 499U && pmHalf <= 501U);
+        }
+    }
+
+    // 3. MemBalancer UINT64_MAX promo saturation (zero wraparound), tightened
+    //    ceiling memory pressure gauge, tiny-heap 2-region micro-CSet scar
+    //    healing, and byte/consMark-proportional Redline slice sizing.
+    {
+        uint32_t satMb = HelixPolicy_ComputeMemBalancerBaseRegions(
+            64U, UINT64_MAX, (uint64_t)256ULL << 20, 100U, 8U, 16U);
+        assert(satMb > 64U + 8U + 16U);
+
+        // Tightened ceiling (maxEff < committed): 60 used / 80 cap = 750pm,
+        // 83 used / 80 cap = 1000pm.
+        assert(HelixPolicy_ComputeMemoryPressurePermille(100U, 80U, 40U, 8U) ==
+               750U);
+        assert(HelixPolicy_ComputeMemoryPressurePermille(100U, 80U, 17U, 8U) ==
+               1000U);
+
+        // Tight 2-region micro-CSet heals peak survival scar in 2 clean cycles.
+        uint32_t streak = 0U;
+        uint32_t instPm = 0U;
+        uint64_t ewma = 400ULL;
+        uint64_t peak = 900ULL;
+        const size_t regSz = (size_t)256U << 10;
+        for (int c = 0; c < 2; c++) {
+            HelixPolicy_UpdateYoungSurvivalMetricsElastic(
+                6ULL + (uint64_t)c, ewma, peak, &streak, 0U, 2U, regSz,
+                (2ULL * (uint64_t)regSz * 50ULL) / 1000ULL, 0U, 0ULL, &instPm,
+                &ewma, &peak);
+        }
+        assert(streak == 2U && peak < 500ULL);
+
+        // Proportional Redline slices: scales with allocBytes, deep Redline,
+        // and high consMark.
+        assert(HelixPolicy_ComputeRedlinePaceSlices(16384U, 16U, 8U, 250U) ==
+               1U);
+        assert(HelixPolicy_ComputeRedlinePaceSlices(65536U, 16U, 8U, 250U) ==
+               2U);
+        assert(HelixPolicy_ComputeRedlinePaceSlices(131072U, 16U, 8U, 250U) ==
+               4U);
+        assert(HelixPolicy_ComputeRedlinePaceSlices(131072U, 10U, 8U, 250U) ==
+               8U);
+        assert(HelixPolicy_ComputeRedlinePaceSlices(32768U, 16U, 8U, 800U) ==
+               2U);
+    }
+
+    // 4. Scale-invariant relative burst growth (<=500ms heap turnover):
+    //    - 64M heap @ 160 MiB/s (> 128 MiB/s floor) fast-attacks +50%;
+    //    - 16G heap @ 1.2 GiB/s (< 2 GiB/s ceil) stays steady +25%;
+    //    - 16G heap @ 2.5 GiB/s adds bounded 256 MiB bonus over steady +25%.
+    {
+        HelixGrowInput g64 = {
+            .curCommitted = 256U,
+            .softMaxRegions = 256U,
+            .softMaxCeiling = 1024U,
+            .maxRegions = 1024U,
+            .regionSize = (size_t)256U << 10,
+            .youngGcCount = 10ULL,
+            .youngAllocRateBps = (uint64_t)160ULL << 20,
+            .freeHostMemPermille = 700U,
+            .epsilonMode = 0U,
+        };
+        assert(HelixMemoryControl_ComputeGrowRegions(&g64) == 128U); // +50%
+
+        HelixGrowInput g16g = {
+            .curCommitted = 2048U,
+            .softMaxRegions = 2048U,
+            .softMaxCeiling = 4096U,
+            .maxRegions = 4096U,
+            .regionSize = (size_t)8U << 20,
+            .youngGcCount = 10ULL,
+            .youngAllocRateBps = (uint64_t)1200ULL << 20,
+            .freeHostMemPermille = 700U,
+            .epsilonMode = 0U,
+        };
+        assert(HelixMemoryControl_ComputeGrowRegions(&g16g) == 512U); // +25%
+        g16g.youngAllocRateBps = (uint64_t)2560ULL << 20;
+        assert(HelixMemoryControl_ComputeGrowRegions(&g16g) ==
+               544U); // +25% + 256 MiB cap bonus (strictly > steady +25%)
+    }
+
+    // 5. Live runtime mixed small + Humongous pulse: directOldBurstStartNs,
+    //    independent hold-tick release on idle ticks, and
+    //    PulseHoldFloorPermille.
+    {
+        uint32_t floorPm =
+            HelixMemoryControl_PulseHoldFloorPermille(&helixHeap);
+        assert(floorPm == HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE ||
+               floorPm == HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE);
+
+        // Verify independent promo/alloc hold counters decay cleanly to 0 on
+        // idle ticks with zero permanent lockout.
+        atomic_store_explicit(&helixHeap.memCtrl.promoHoldTicks, 2U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.memCtrl.allocHoldTicks, 2U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.memCtrl.pulseHoldTicks, 2U,
+                              memory_order_relaxed);
+        HelixMemoryControl_OnIdleTick(&helixHeap);
+        HelixMemoryControl_OnIdleTick(&helixHeap);
+        assert(HelixMemoryControl_PulseHoldTicks(&helixHeap.memCtrl) == 0U);
+        assert(atomic_load_explicit(&helixHeap.memCtrl.promoHoldTicks,
+                                    memory_order_relaxed) == 0U);
+        assert(atomic_load_explicit(&helixHeap.memCtrl.allocHoldTicks,
+                                    memory_order_relaxed) == 0U);
+
+        // Exercise Humongous + small mixed wave and verify
+        // directOldBurstStartNs gets stamped and cleared cleanly across Young
+        // GC without Full STW.
+        uint64_t fullBefore =
+            atomic_load_explicit(&helixHeap.fullGcCount, memory_order_acquire);
+        size_t humLen = (helixHeap.regionSize * 3U) / 2U;
+        void *humArr = scalanative_GC_alloc_array(byteArrayRtti, humLen, 1U);
+        assert(humArr != NULL);
+        for (int i = 0; i < 256; i++) {
+            assert(allocNode(128000ULL + (uint64_t)i) != NULL);
+        }
+        humArr = NULL;
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        scrubStackFrame();
+        HelixCollector_CollectYoung(&helixHeap, true);
+        assert(atomic_load_explicit(&helixHeap.directOldBurstStartNs,
+                                    memory_order_acquire) == 0ULL);
+        assert(atomic_load_explicit(&helixHeap.fullGcCount,
+                                    memory_order_acquire) == fullBefore);
+    }
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // 6. Redline Quiescent Relief: if mutators stop allocating at >= 900
+    //    permille (e.g. `GCDiagnostics.isMemoryRedline(900)` admission
+    //    shedding) while dead garbage holds the heap in Redline, `oldBgThread`
+    //    must perform one bounded quiescent relief sweep (~250 ms) and latch so
+    //    the service un-sheds automatically without idle spinning.
+    {
+        // Ensure `oldBgThread` is running and quiescent before arming Redline.
+        HelixHeap_RequestAsyncGC(&helixHeap, false, true);
+        for (int w = 0; w < 2000; w++) {
+            scalanative_GC_yield();
+            bool active = atomic_load_explicit(&helixHeap.bgOldRunning,
+                                               memory_order_acquire) ||
+                          atomic_load_explicit(&helixHeap.bgRequestOld,
+                                               memory_order_acquire) ||
+                          atomic_load_explicit(&helixHeap.oldGcActive,
+                                               memory_order_acquire) ||
+                          atomic_load_explicit(&helixHeap.youngGcActive,
+                                               memory_order_acquire);
+            if (!active && atomic_load_explicit(&helixHeap.oldBgInitState,
+                                                memory_order_acquire) ==
+                               HELIX_BG_RUNNING) {
+                break;
+            }
+            struct timespec ts = {0, 2000000};
+            nanosleep(&ts, NULL);
+        }
+        assert(atomic_load_explicit(&helixHeap.oldBgInitState,
+                                    memory_order_acquire) == HELIX_BG_RUNNING);
+
+        // Allocate 3 dead Young regions without triggering Young GC.
+        size_t chunkSz = helixHeap.regionSize / 4U;
+        if (chunkSz < 16384U) {
+            chunkSz = 16384U;
+        }
+        for (int i = 0; i < 3; i++) {
+            (void)scalanative_GC_alloc_array(byteArrayRtti, chunkSz, 1U);
+            HelixMutatorThread_RetireBuffers(currentMutatorThread);
+            HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        }
+        scrubStackFrame();
+
+        uint32_t commNow = HelixHeap_CommittedRegions(&helixHeap);
+        uint32_t freeNow = atomic_load_explicit(&helixHeap.freeRegionCount,
+                                                memory_order_acquire);
+        uint32_t usedNow = (commNow > freeNow) ? (commNow - freeNow) : 0U;
+        uint32_t tightCeil = usedNow;
+        if (tightCeil >= 2U && tightCeil < helixHeap.maxRegions) {
+            uint32_t prevSoftCeil = atomic_load_explicit(
+                &helixHeap.memCtrl.softMaxCeilingRegions, memory_order_acquire);
+            atomic_store_explicit(&helixHeap.redlineReliefLatched, false,
+                                  memory_order_release);
+            atomic_store_explicit(&helixHeap.memCtrl.softMaxCeilingRegions,
+                                  tightCeil, memory_order_release);
+            assert(scalanative_GC_get_memory_pressure_permille() >= 900U);
+
+            uint64_t gcBefore = atomic_load_explicit(&helixHeap.youngGcCount,
+                                                     memory_order_acquire) +
+                                atomic_load_explicit(&helixHeap.oldGcCount,
+                                                     memory_order_acquire);
+            // Wake `oldBgThread` once from idle sleep so it observes Redline
+            // and arms its 250 ms quiescent debounce timer.
+            helix_mutex_lock(&helixHeap.bgLock);
+            helix_cond_signal(&helixHeap.oldBgWakeCond);
+            helix_mutex_unlock(&helixHeap.bgLock);
+
+            bool relieved = false;
+            for (int w = 0; w < 300; w++) {
+                scalanative_GC_yield();
+                uint64_t gcNow = atomic_load_explicit(&helixHeap.youngGcCount,
+                                                      memory_order_acquire) +
+                                 atomic_load_explicit(&helixHeap.oldGcCount,
+                                                      memory_order_acquire);
+                bool latched = atomic_load_explicit(
+                    &helixHeap.redlineReliefLatched, memory_order_acquire);
+                uint32_t pressNow =
+                    scalanative_GC_get_memory_pressure_permille();
+                if (gcNow > gcBefore && (latched || pressNow < 900U)) {
+                    relieved = true;
+                    break;
+                }
+                struct timespec ts = {0, 10000000};
+                nanosleep(&ts, NULL);
+            }
+            assert(relieved);
+
+            // Restore ceiling and wait for any active bg GC to settle cleanly.
+            atomic_store_explicit(&helixHeap.memCtrl.softMaxCeilingRegions,
+                                  prevSoftCeil, memory_order_release);
+            atomic_store_explicit(&helixHeap.redlineReliefLatched, false,
+                                  memory_order_release);
+            for (int w = 0; w < 1000; w++) {
+                scalanative_GC_yield();
+                if (!atomic_load_explicit(&helixHeap.youngGcActive,
+                                          memory_order_acquire) &&
+                    !atomic_load_explicit(&helixHeap.oldGcActive,
+                                          memory_order_acquire)) {
+                    break;
+                }
+                struct timespec ts = {0, 2000000};
+                nanosleep(&ts, NULL);
+            }
+        }
+    }
+#endif
+
+    printf("  [Test 128] PASS (zero-promo non-lockout, exact multi-core/0.25c "
+           "stall TCP, cgroup hold floor, scale-invariant burst, proportional "
+           "Redline & quiescent Redline relief OK)\n");
+}
+
+#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+static void test129WriteTextFile(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    assert(fd >= 0);
+    size_t len = strlen(text);
+    size_t off = 0U;
+    while (off < len) {
+        ssize_t w = write(fd, text + off, len - off);
+        assert(w > 0);
+        off += (size_t)w;
+    }
+    close(fd);
+}
+
+static int test129CountOpenFds(void) {
+    DIR *d = opendir("/proc/self/fd");
+    if (d == NULL) {
+        return -1;
+    }
+    int count = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] != '.') {
+            count++;
+        }
+    }
+    closedir(d);
+    return count;
+}
+#endif
+
+typedef struct Test129ConcurrentCtx {
+    HelixHeap *heap;
+    int role;
+    int iters;
+} Test129ConcurrentCtx;
+
+static void *test129ConcurrentWorker(void *arg) {
+    Test129ConcurrentCtx *ctx = (Test129ConcurrentCtx *)arg;
+    HelixHeap *h = ctx->heap;
+    for (int i = 0; i < ctx->iters; i++) {
+        if (ctx->role == 0 || ctx->role == 1) {
+            int p =
+                HelixMemoryControl_ResolveEffectiveProcsLocked(h, 4 + (i & 3));
+            assert(p >= 1 && p <= HELIX_MAX_GC_THREADS);
+        } else if (ctx->role == 2) {
+            HelixMemoryControl_ApplyNprocsCapLocked(h, 2 + (i & 1));
+        } else if (ctx->role == 3 || ctx->role == 4) {
+            if ((i & 7) == 0) {
+                atomic_store_explicit(&h->memCtrl.lastCpuQuotaProbeNs, 0ULL,
+                                      memory_order_relaxed);
+                atomic_store_explicit(&h->memCtrl.lastOversubProbeNs, 0ULL,
+                                      memory_order_relaxed);
+            }
+            HelixMemoryControl_RefreshCpuCapacity(h, (i & 1) != 0);
+            uint32_t qm = HelixMemoryControl_QuotaCpuMilli(&h->memCtrl);
+            uint32_t em = HelixMemoryControl_EffectiveCpuMilli(&h->memCtrl);
+            assert(qm >= HELIX_CPU_MILLI_MIN && qm <= HELIX_CPU_MILLI_MAX);
+            assert(em >= HELIX_CPU_MILLI_MIN && em <= HELIX_CPU_MILLI_MAX);
+        } else {
+            if ((i & 7) == 0) {
+                atomic_store_explicit(&h->memCtrl.lastHostMemProbeNs, 0ULL,
+                                      memory_order_relaxed);
+                atomic_store_explicit(&h->memCtrl.lastMemLimitProbeNs, 0ULL,
+                                      memory_order_relaxed);
+            }
+            uint32_t pm = HelixMemoryControl_QueryFreeHostMemPermille(h);
+            assert(pm <= 1000U);
+            (void)HelixMemoryControl_HasActiveCgroupMemLimit(h);
+        }
+    }
+    return NULL;
+}
+
+void test_container_awareness_dynamic_quota_ilp32_v1_and_concurrency(void) {
+    printf("  [Test 129] Container awareness: dynamic max->quota, ILP32 "
+           ">=4GiB clamp, v1 nested + cpu,cpuacct, memory.high, >4KB "
+           "memory.stat & concurrent TSan stress...\n");
+
+    // 1. Blocker 2: 64-bit containerMemLimitBytes & ILP32 >= 4 GiB clamp
+    //    (zero 32-bit truncation wraparound).
+    {
+        _Static_assert(sizeof(helixHeap.memCtrl.containerMemLimitBytes) ==
+                           sizeof(uint64_t),
+                       "containerMemLimitBytes must remain 64-bit on ILP32");
+
+        // Host memory = 2 GiB, cgroup limit = 5 GiB (would wrap to 1 GiB if
+        // truncated to 32-bit size_t): must clamp cleanly to hostMem (2 GiB).
+        size_t host2g = (size_t)2U << 30;
+        uint64_t cg5g = (uint64_t)5ULL << 30;
+        uint64_t cg4g = (uint64_t)4ULL << 30;
+        uint64_t cg8g = (uint64_t)8ULL << 30;
+        assert(HelixMemoryControl_ComputeContainerHeapLimit(host2g, cg5g,
+                                                            true) == host2g);
+        assert(HelixMemoryControl_ComputeContainerHeapLimit(host2g, cg4g,
+                                                            true) == host2g);
+
+        // Even when hostMemBytes == 0 (probe failure), >= 4 GiB cgroup limit
+        // must never wrap to 0 or a small remainder.
+        size_t limZeroHost =
+            HelixMemoryControl_ComputeContainerHeapLimit(0U, cg8g, true);
+        assert(limZeroHost >= ((size_t)1U << 30));
+        assert((uint64_t)limZeroHost <= cg8g);
+
+        // SelectTightestMemLimit covers memory.max vs memory.high combinations.
+        assert(HelixMemoryControl_SelectTightestMemLimit(
+                   512ULL << 20, true, 256ULL << 20, true) == (256ULL << 20));
+        assert(HelixMemoryControl_SelectTightestMemLimit(
+                   256ULL << 20, true, 512ULL << 20, true) == (256ULL << 20));
+        assert(HelixMemoryControl_SelectTightestMemLimit(
+                   0ULL, false, 384ULL << 20, true) == (384ULL << 20));
+        assert(HelixMemoryControl_SelectTightestMemLimit(0ULL, false, 0ULL,
+                                                         false) == 0ULL);
+
+        // Major 7: Windows Job Object multi-group (>64 logical CPUs) CpuRate +
+        // affinity upper-bound clamp.
+        assert(HelixMemoryControl_ComputeWindowsJobCpuMilli(250U, 128ULL, 8) ==
+               3200U); // 2.5% of 128 logical CPUs = 3.2 cores <= 8 affinity
+        assert(HelixMemoryControl_ComputeWindowsJobCpuMilli(5000U, 128ULL, 4) ==
+               4000U); // 50% of 128 = 64 cores, clamped to affinity=4
+        assert(HelixMemoryControl_ComputeWindowsJobCpuMilli(100U, 128ULL, 1) ==
+               1000U); // 1% of 128 = 1.28 cores, clamped to affinity=1
+        assert(HelixMemoryControl_ComputeWindowsJobCpuMilli(2500U, 1ULL, 1) ==
+               250U); // 0.25c fractional container
+        assert(HelixMemoryControl_ComputeWindowsJobCpuMilli(0U, 128ULL, 6) ==
+               6000U); // disabled/zero rate -> affinity
+    }
+
+#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    // 2. Blocker 1 + Major 4 + Major 5 + Major 6: Real temp cgroup v2/v1
+    //    hierarchies testing dynamic `"max" -> finite` CPU switching, ancestor
+    //    tightening, v1 nested inheritance + `/cpu,cpuacct` fallback,
+    //    `memory.high < memory.max`, and > 4096B streaming `memory.stat`.
+    {
+        int fdBefore = test129CountOpenFds();
+        char baseDir[128];
+        snprintf(baseDir, sizeof(baseDir), "/tmp/helix_cg129_%ld_%llu",
+                 (long)getpid(), (unsigned long long)Time_current_nanos());
+        assert(mkdir(baseDir, 0700) == 0);
+
+        char v2Root[256], v2Slice[256], v2Pod[256];
+        char p1[320], p2[320], p3[320], p4[320];
+        snprintf(v2Root, sizeof(v2Root), "%s/v2", baseDir);
+        snprintf(v2Slice, sizeof(v2Slice), "%s/v2/slice", baseDir);
+        snprintf(v2Pod, sizeof(v2Pod), "%s/v2/slice/pod", baseDir);
+        assert(mkdir(v2Root, 0700) == 0);
+        assert(mkdir(v2Slice, 0700) == 0);
+        assert(mkdir(v2Pod, 0700) == 0);
+
+        HelixHeap *iso = helixTestAllocZeroedHeap();
+        iso->regionShift = 18U;
+        iso->regionSize = (size_t)1U << 18;
+        iso->maxRegions = 128U;
+        iso->minHeapSize = (size_t)16U << 20;
+        iso->maxHeapSize = (size_t)32U << 20;
+        atomic_init(&iso->committedRegions, 64U);
+        HelixMemoryControl_InitFromEnv(iso);
+
+        // 2a. Initially missing `cpu.max` must NOT permanently lock out
+        //     re-probing (`cgroupCpuProbed` stays false, fd == -1).
+        bool hasCap = true;
+        uint32_t qm = HelixMemoryControl_ProbeLinuxCgroupCpuAtRoots(
+            &iso->memCtrl, v2Root, "/slice/pod", NULL, 0U, NULL, 8, &hasCap);
+        assert(qm == 8000U && !hasCap);
+        assert(iso->memCtrl.cgroupCpuMaxFd < 0);
+        assert(!iso->memCtrl.cgroupCpuProbed);
+
+        // 2b. Initial `"max 100000"` retains leaf `cpu.max` + `cpu.stat` fds
+        //     and later detects dynamic `"max" -> "50000 100000"` + parent
+        //     tightening `"25000 100000"` + lift back to `"max"`.
+        snprintf(p1, sizeof(p1), "%s/cpu.max", v2Slice);
+        snprintf(p2, sizeof(p2), "%s/cpu.max", v2Pod);
+        snprintf(p3, sizeof(p3), "%s/cpu.stat", v2Pod);
+        snprintf(p4, sizeof(p4), "%s/cpu.stat", v2Slice);
+        test129WriteTextFile(p1, "max 100000\n");
+        test129WriteTextFile(p2, "max 100000\n");
+        test129WriteTextFile(p3, "usage_usec 100\nthrottled_usec 50\n");
+        test129WriteTextFile(p4, "usage_usec 200\nthrottled_usec 75\n");
+
+        qm = HelixMemoryControl_ProbeLinuxCgroupCpuAtRoots(
+            &iso->memCtrl, v2Root, "/slice/pod", NULL, 0U, NULL, 8, &hasCap);
+        assert(qm == 8000U && !hasCap);
+        assert(iso->memCtrl.cgroupCpuMaxFd >= 0);
+        assert(iso->memCtrl.cgroupCpuStatFd >= 0);
+        int leafMaxFd = iso->memCtrl.cgroupCpuMaxFd;
+
+        // Dynamic K8s in-place resize: leaf `"max"` -> 0.5c (`50000 100000`).
+        test129WriteTextFile(p2, "50000 100000\n");
+        qm = HelixMemoryControl_ProbeLinuxCgroupCpuAtRoots(
+            &iso->memCtrl, v2Root, "/slice/pod", NULL, 0U, NULL, 8, &hasCap);
+        assert(qm == 500U && hasCap);
+        assert(iso->memCtrl.cgroupCpuMaxFd == leafMaxFd); // same inode kept!
+
+        // Parent slice tightened to 0.25c (`25000 100000`): ancestor wins!
+        test129WriteTextFile(p1, "25000 100000\n");
+        qm = HelixMemoryControl_ProbeLinuxCgroupCpuAtRoots(
+            &iso->memCtrl, v2Root, "/slice/pod", NULL, 0U, NULL, 8, &hasCap);
+        assert(qm == 250U && hasCap);
+
+        // Lift both back to `"max"`: returns to 8000m and retains leaf fd.
+        test129WriteTextFile(p1, "max 100000\n");
+        test129WriteTextFile(p2, "max 100000\n");
+        qm = HelixMemoryControl_ProbeLinuxCgroupCpuAtRoots(
+            &iso->memCtrl, v2Root, "/slice/pod", NULL, 0U, NULL, 8, &hasCap);
+        assert(qm == 8000U && !hasCap);
+        assert(iso->memCtrl.cgroupCpuMaxFd >= 0);
+
+        // 2c. Cgroup v2 `memory.high` < `memory.max` (`min(max, high)`) and
+        //     parent `memory.max` inheritance when child `memory.high` lifted.
+        snprintf(p1, sizeof(p1), "%s/memory.max", v2Slice);
+        snprintf(p2, sizeof(p2), "%s/memory.max", v2Pod);
+        snprintf(p3, sizeof(p3), "%s/memory.high", v2Pod);
+        test129WriteTextFile(p1, "402653184\n"); // 384 MiB on parent
+        test129WriteTextFile(p2, "536870912\n"); // 512 MiB on pod
+        test129WriteTextFile(p3, "268435456\n"); // 256 MiB high on pod
+        uint64_t memLim = 0ULL;
+        char memDir[256];
+        bool isV2 = false;
+        assert(HelixMemoryControl_ProbeLinuxCgroupMemAtRoots(
+            v2Root, "/slice/pod", NULL, NULL, &memLim, memDir, sizeof(memDir),
+            &isV2));
+        assert(isV2 && memLim == (256ULL << 20));
+        assert(strcmp(memDir, v2Pod) == 0);
+
+        // Lift pod memory.high to "max": parent slice 384 MiB wins over pod 512
+        // MiB.
+        test129WriteTextFile(p3, "max\n");
+        assert(HelixMemoryControl_ProbeLinuxCgroupMemAtRoots(
+            v2Root, "/slice/pod", NULL, NULL, &memLim, memDir, sizeof(memDir),
+            &isV2));
+        assert(isV2 && memLim == (384ULL << 20));
+        assert(strcmp(memDir, v2Slice) == 0);
+
+        // 2d. Streaming `memory.stat` > 4096B (and line crossing 2048B chunk
+        //     boundary) finds `inactive_file` with zero truncation.
+        snprintf(p4, sizeof(p4), "%s/memory.stat", v2Pod);
+        {
+            int sfd = open(p4, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            assert(sfd >= 0);
+            const char *padLine = "anon_thp_dummy_counter_line_padding 12345\n";
+            size_t padLen = strlen(padLine);
+            for (int r = 0; r < 130; r++) { // ~5.5 KiB > 4096B
+                assert(write(sfd, padLine, padLen) == (ssize_t)padLen);
+            }
+            const char *target = "inactive_file 134217728\nactive_file 4096\n";
+            assert(write(sfd, target, strlen(target)) ==
+                   (ssize_t)strlen(target));
+            close(sfd);
+
+            int rfd = open(p4, O_RDONLY | O_CLOEXEC);
+            assert(rfd >= 0);
+            uint64_t inact = 0ULL;
+            assert(HelixMemoryControl_ReadCgroupV2InactiveFileFd(rfd, &inact));
+            assert(inact == 134217728ULL);
+            close(rfd);
+        }
+        // Also split "inactive_file 67108864\n" directly across the 2048B chunk
+        // boundary.
+        {
+            int sfd = open(p4, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            assert(sfd >= 0);
+            char fill[2040];
+            memset(fill, 'a', sizeof(fill));
+            fill[sizeof(fill) - 1U] = '\n';
+            assert(write(sfd, fill, sizeof(fill)) == (ssize_t)sizeof(fill));
+            const char *target = "inactive_file 67108864\n";
+            assert(write(sfd, target, strlen(target)) ==
+                   (ssize_t)strlen(target));
+            close(sfd);
+
+            int rfd = open(p4, O_RDONLY | O_CLOEXEC);
+            assert(rfd >= 0);
+            uint64_t inact = 0ULL;
+            assert(HelixMemoryControl_ReadCgroupV2InactiveFileFd(rfd, &inact));
+            assert(inact == 67108864ULL);
+            close(rfd);
+        }
+
+        // 2e. Cgroup v1 nested directory limit inheritance (memory + CPU) and
+        //     `/cpu,cpuacct` mount fallback + dynamic `-1 -> finite` CPU
+        //     switch.
+        char v1MemRoot[256], v1MemParent[256], v1MemPod[256];
+        char v1CpuMissing[256], v1CpuAcctRoot[256], v1CpuParent[256],
+            v1CpuPod[256];
+        snprintf(v1MemRoot, sizeof(v1MemRoot), "%s/v1_mem", baseDir);
+        snprintf(v1MemParent, sizeof(v1MemParent), "%s/v1_mem/kubepods",
+                 baseDir);
+        snprintf(v1MemPod, sizeof(v1MemPod), "%s/v1_mem/kubepods/pod1",
+                 baseDir);
+        assert(mkdir(v1MemRoot, 0700) == 0);
+        assert(mkdir(v1MemParent, 0700) == 0);
+        assert(mkdir(v1MemPod, 0700) == 0);
+        snprintf(p1, sizeof(p1), "%s/memory.limit_in_bytes", v1MemParent);
+        snprintf(p2, sizeof(p2), "%s/memory.limit_in_bytes", v1MemPod);
+        test129WriteTextFile(p1, "268435456\n"); // 256 MiB on ancestor
+        test129WriteTextFile(p2, "9223372036854771712\n"); // unlimited on leaf
+        assert(HelixMemoryControl_ProbeLinuxCgroupMemAtRoots(
+            NULL, NULL, v1MemRoot, "/kubepods/pod1", &memLim, memDir,
+            sizeof(memDir), &isV2));
+        assert(!isV2 && memLim == (256ULL << 20));
+        assert(strcmp(memDir, v1MemParent) == 0);
+
+        snprintf(v1CpuMissing, sizeof(v1CpuMissing), "%s/v1_cpu_absent",
+                 baseDir);
+        snprintf(v1CpuAcctRoot, sizeof(v1CpuAcctRoot), "%s/v1_cpu_cpuacct",
+                 baseDir);
+        snprintf(v1CpuParent, sizeof(v1CpuParent), "%s/v1_cpu_cpuacct/kubepods",
+                 baseDir);
+        snprintf(v1CpuPod, sizeof(v1CpuPod), "%s/v1_cpu_cpuacct/kubepods/pod1",
+                 baseDir);
+        assert(mkdir(v1CpuAcctRoot, 0700) == 0);
+        assert(mkdir(v1CpuParent, 0700) == 0);
+        assert(mkdir(v1CpuPod, 0700) == 0);
+        snprintf(p1, sizeof(p1), "%s/cpu.cfs_quota_us", v1CpuParent);
+        snprintf(p2, sizeof(p2), "%s/cpu.cfs_period_us", v1CpuParent);
+        snprintf(p3, sizeof(p3), "%s/cpu.cfs_quota_us", v1CpuPod);
+        snprintf(p4, sizeof(p4), "%s/cpu.cfs_period_us", v1CpuPod);
+        test129WriteTextFile(p1, "-1\n");
+        test129WriteTextFile(p2, "100000\n");
+        test129WriteTextFile(p3, "-1\n");
+        test129WriteTextFile(p4, "100000\n");
+
+        const char *v1Roots[2] = {v1CpuMissing, v1CpuAcctRoot};
+        // Initial v1 `-1` unlimited keeps leaf fds open and reports affinity.
+        qm = HelixMemoryControl_ProbeLinuxCgroupCpuAtRoots(
+            &iso->memCtrl, NULL, NULL, v1Roots, 2U, "/kubepods/pod1", 8,
+            &hasCap);
+        assert(qm == 8000U && !hasCap);
+        assert(!iso->memCtrl.cgroupCpuIsV2);
+        assert(iso->memCtrl.cgroupCpuQuotaFd >= 0);
+        assert(iso->memCtrl.cgroupCpuPeriodFd >= 0);
+
+        // Parent ancestor switches `-1 -> 75000` (0.75c): inherited via
+        // `/cpu,cpuacct` fallback + parent walk!
+        test129WriteTextFile(p1, "75000\n");
+        qm = HelixMemoryControl_ProbeLinuxCgroupCpuAtRoots(
+            &iso->memCtrl, NULL, NULL, v1Roots, 2U, "/kubepods/pod1", 8,
+            &hasCap);
+        assert(qm == 750U && hasCap);
+        assert(!iso->memCtrl.cgroupCpuIsV2);
+
+        HelixMemoryControl_Shutdown(iso);
+        free(iso);
+
+        // Remove temp files & dirs and verify zero open fd leaks.
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "%s/cpu.max", v2Slice);
+        unlink(cmd);
+        snprintf(cmd, sizeof(cmd), "%s/cpu.max", v2Pod);
+        unlink(cmd);
+        snprintf(cmd, sizeof(cmd), "%s/cpu.stat", v2Slice);
+        unlink(cmd);
+        snprintf(cmd, sizeof(cmd), "%s/cpu.stat", v2Pod);
+        unlink(cmd);
+        snprintf(cmd, sizeof(cmd), "%s/memory.max", v2Slice);
+        unlink(cmd);
+        snprintf(cmd, sizeof(cmd), "%s/memory.max", v2Pod);
+        unlink(cmd);
+        snprintf(cmd, sizeof(cmd), "%s/memory.high", v2Pod);
+        unlink(cmd);
+        snprintf(cmd, sizeof(cmd), "%s/memory.stat", v2Pod);
+        unlink(cmd);
+        rmdir(v2Pod);
+        rmdir(v2Slice);
+        rmdir(v2Root);
+        snprintf(cmd, sizeof(cmd), "%s/memory.limit_in_bytes", v1MemParent);
+        unlink(cmd);
+        snprintf(cmd, sizeof(cmd), "%s/memory.limit_in_bytes", v1MemPod);
+        unlink(cmd);
+        rmdir(v1MemPod);
+        rmdir(v1MemParent);
+        rmdir(v1MemRoot);
+        unlink(p1);
+        unlink(p2);
+        unlink(p3);
+        unlink(p4);
+        rmdir(v1CpuPod);
+        rmdir(v1CpuParent);
+        rmdir(v1CpuAcctRoot);
+        rmdir(baseDir);
+
+        int fdAfter = test129CountOpenFds();
+        if (fdBefore >= 0 && fdAfter >= 0) {
+            assert(fdAfter == fdBefore);
+        }
+    }
+#endif
+
+    // 3. Blocker 3: Multi-threaded concurrent stress hammering
+    //    ResolveEffectiveProcsLocked, ApplyNprocsCapLocked,
+    //    RefreshCpuCapacity, QueryFreeHostMemPermille &
+    //    HasActiveCgroupMemLimit simultaneously (TSan + zero-fd-leak verified).
+    {
+#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+        int fdBefore = test129CountOpenFds();
+#endif
+        HelixHeap *iso = helixTestAllocZeroedHeap();
+        iso->regionShift = 18U;
+        iso->regionSize = (size_t)1U << 18;
+        iso->maxRegions = 128U;
+        iso->minHeapSize = (size_t)16U << 20;
+        iso->maxHeapSize = (size_t)32U << 20;
+        atomic_init(&iso->committedRegions, 64U);
+        HelixMemoryControl_InitFromEnv(iso);
+        atomic_store_explicit(&iso->threadCountsResolved, true,
+                              memory_order_release);
+
+        pthread_t threads[6];
+        Test129ConcurrentCtx ctxs[6];
+        for (int t = 0; t < 6; t++) {
+            ctxs[t].heap = iso;
+            ctxs[t].role = t;
+            ctxs[t].iters = 160;
+            assert(pthread_create(&threads[t], NULL, test129ConcurrentWorker,
+                                  &ctxs[t]) == 0);
+        }
+        for (int t = 0; t < 6; t++) {
+            assert(pthread_join(threads[t], NULL) == 0);
+        }
+        assert(HelixMemoryControl_EffectiveCpuMilli(&iso->memCtrl) <=
+               HelixMemoryControl_QuotaCpuMilli(&iso->memCtrl));
+        HelixMemoryControl_Shutdown(iso);
+        free(iso);
+#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+        int fdAfter = test129CountOpenFds();
+        if (fdBefore >= 0 && fdAfter >= 0) {
+            assert(fdAfter == fdBefore);
+        }
+#endif
+    }
+
+    printf("  [Test 129] PASS (dynamic max->quota & ancestor switch, ILP32 "
+           ">=4GiB clamp, v1 nested + cpu,cpuacct, memory.high, >4KB "
+           "memory.stat, WinJob multi-group & 6T concurrent TSan/0-leak OK)\n");
 }

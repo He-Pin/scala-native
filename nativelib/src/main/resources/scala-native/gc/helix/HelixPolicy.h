@@ -720,6 +720,15 @@ void HelixPolicy_UpdateYoungSurvivalMetricsElastic(
     uint64_t emergencyPinnedUsedBytes, uint32_t *outInstPermille,
     uint64_t *outNextEwma, uint64_t *outNextPeak);
 
+uint64_t HelixPolicy_ComputeStallInclusiveTcpWorkNs(uint64_t deltaGcCpuNs,
+                                                    uint64_t deltaStallNs,
+                                                    size_t activeMutators,
+                                                    uint32_t effectiveCpuMilli);
+
+uint32_t HelixPolicy_ComputeRedlinePaceSlices(size_t allocBytes, uint32_t freeR,
+                                              uint32_t reserveR,
+                                              uint32_t consMarkPermille);
+
 #ifndef HELIX_POLICY_NO_GROUPING
 // Flat C ABI wrappers directly invoking production `HelixGrouping.c` so Python
 // `ctypes` tests execute the exact compiled grouping implementation.

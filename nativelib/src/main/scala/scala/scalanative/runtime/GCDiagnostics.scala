@@ -18,6 +18,11 @@ object GCDiagnostics {
   private final val NativeMemoryFieldCount = 24
   private final val DefaultMaxReportBytes = 8192
 
+  /** Memory pressure threshold in permille (`900` out of `1000`) at which Helix
+   *  GC enters the Redline zone at the active heap ceiling.
+   */
+  final val RedlinePressurePermille: Int = 900
+
   /** Immutable snapshot of the collector's native memory footprint across
    *  managed heap physical page states, mapped metadata categories, internal
    *  runtime/diagnostic buffers, Scala Native zones, C allocator stats, and OS
@@ -207,6 +212,27 @@ object GCDiagnostics {
           assistNanos = fields(6)
         )
       )
+  }
+
+  /** Lock-free heap memory pressure reading in permille (`0..1000`).
+   *
+   *  Under Helix GC, `0..899` covers normal/yellow operation and `900..1000`
+   *  indicates Redline backpressure at the active heap ceiling. Returns `0` on
+   *  collectors without pressure telemetry.
+   */
+  @inline def memoryPressurePermille(): Int =
+    GC.getMemoryPressurePermille()
+
+  /** Returns `true` when [[memoryPressurePermille]] is positive and at or above
+   *  `thresholdPermille` (defaulting to [[RedlinePressurePermille]] = `900`).
+   *  Designed for zero-allocation, lock-free admission control and tiered load
+   *  shedding in latency-sensitive servers.
+   */
+  @inline def isMemoryRedline(
+      thresholdPermille: Int = RedlinePressurePermille
+  ): Boolean = {
+    val pressure = GC.getMemoryPressurePermille()
+    pressure > 0 && pressure >= thresholdPermille
   }
 
   /** Total number of STW pauses observed since process start (`0` if the active
