@@ -415,6 +415,7 @@ typedef struct HelixHeap {
     bool maxYoungRatioExplicit;
     bool thpEnabled;
     bool thpCoalesceEnabled;
+    bool thpExplicitOff;
     bool diagYcAll;
     uint32_t maxGroups;
     uint8_t maxPromotionAge;

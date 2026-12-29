@@ -2549,6 +2549,8 @@ void HelixMemoryControl_InitFromEnv(HelixHeap *heap) {
     atomic_init(&mc->pretouchedRegions, 0ULL);
     atomic_init(&mc->madvCollapseAttempts, 0ULL);
     atomic_init(&mc->madvCollapseSuccesses, 0ULL);
+    atomic_init(&mc->oldThpCollapsedBlocks, 0ULL);
+    atomic_init(&mc->oldThpCollapseCursor, 0U);
     atomic_init(&mc->goodNeighborBackoffs, 0ULL);
     atomic_init(&mc->pretouchPendingRange,
                 HelixMemoryControl_PackPretouchRange(initRegions, initRegions));
@@ -3471,23 +3473,29 @@ void HelixMemoryControl_OnIdleTick(HelixHeap *heap) {
 static _Atomic(int) helixMadvCollapseSupported = 0; // 0=unknown, 1=ok, -1=no
 #endif
 
-static void mcTryBoundedMadvCollapse(HelixHeap *heap, uintptr_t base,
-                                     size_t len) {
+static bool mcTryBoundedMadvCollapseEx(HelixHeap *heap, uintptr_t base,
+                                       size_t len, bool allowBackgroundBypass) {
 #if defined(__linux__) && defined(MADV_COLLAPSE) &&                            \
     !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     if (heap->backingStore != NULL &&
         !heap->backingStore->supportsPageRelease) {
-        return;
+        return false;
     }
-    if ((!heap->thpEnabled && !heap->thpCoalesceEnabled) ||
-        len < HELIX_THP_PAGE_SIZE ||
+    if (allowBackgroundBypass) {
+        if (heap->thpExplicitOff) {
+            return false;
+        }
+    } else if (!heap->thpEnabled && !heap->thpCoalesceEnabled) {
+        return false;
+    }
+    if (len < HELIX_THP_PAGE_SIZE ||
         (base & (HELIX_THP_PAGE_SIZE - 1U)) != 0U) {
-        return;
+        return false;
     }
     int st =
         atomic_load_explicit(&helixMadvCollapseSupported, memory_order_relaxed);
     if (st < 0) {
-        return;
+        return false;
     }
     size_t thpLen = len & ~(HELIX_THP_PAGE_SIZE - 1U);
     int savedErrno = errno;
@@ -3510,9 +3518,10 @@ static void mcTryBoundedMadvCollapse(HelixHeap *heap, uintptr_t base,
             atomic_fetch_add_explicit(&heap->memCtrl.madvCollapseSuccesses,
                                       1ULL, memory_order_relaxed);
             errno = savedErrno;
-            return;
+            return true;
         }
-        if (errno == EINVAL || errno == ENOSYS) {
+        if (errno == EINVAL || errno == ENOSYS || errno == EPERM ||
+            errno == EACCES) {
             atomic_store_explicit(&helixMadvCollapseSupported, -1,
                                   memory_order_relaxed);
             break;
@@ -3522,10 +3531,150 @@ static void mcTryBoundedMadvCollapse(HelixHeap *heap, uintptr_t base,
         }
     }
     errno = savedErrno;
+    return false;
 #else
     (void)heap;
     (void)base;
     (void)len;
+    (void)allowBackgroundBypass;
+    return false;
+#endif
+}
+
+static void mcTryBoundedMadvCollapse(HelixHeap *heap, uintptr_t base,
+                                     size_t len) {
+    (void)mcTryBoundedMadvCollapseEx(heap, base, len, false);
+}
+
+uint32_t HelixMemoryControl_IdleCollapseOldStep(HelixHeap *heap,
+                                                uint32_t maxBlocksPerStep) {
+#if defined(__linux__) && defined(MADV_COLLAPSE) &&                            \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    if (heap == NULL || !heap->initialized || heap->thpExplicitOff ||
+        maxBlocksPerStep == 0U ||
+        HelixMemoryControl_IsEpsilon(&heap->memCtrl)) {
+        return 0U;
+    }
+    if (heap->backingStore != NULL &&
+        !heap->backingStore->supportsPageRelease) {
+        return 0U;
+    }
+    if (heap->maxHeapSize < (64ULL * 1024ULL * 1024ULL)) {
+        return 0U;
+    }
+    if (atomic_load_explicit(&helixMadvCollapseSupported,
+                             memory_order_relaxed) < 0) {
+        return 0U;
+    }
+    if (atomic_load_explicit(&heap->bgShutdown, memory_order_acquire) ||
+        atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
+        atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ||
+        atomic_load_explicit(&heap->youngGcBlocked, memory_order_acquire) ||
+        atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                             memory_order_relaxed)) {
+        return 0U;
+    }
+    uint32_t freeHostPm = HelixMemoryControl_QueryFreeHostMemPermille(heap);
+    if (freeHostPm < HELIX_GOOD_NEIGHBOR_FREE_PERMILLE) {
+        return 0U;
+    }
+    if (HelixPolicy_ShouldDeferBackgroundOverhead(
+            HelixMemoryControl_CfsThrottlePermille(&heap->memCtrl),
+            HelixMemoryControl_OversubPenaltyPermille(&heap->memCtrl),
+            freeHostPm, HELIX_GOOD_NEIGHBOR_FREE_PERMILLE)) {
+        return 0U;
+    }
+    uint32_t committed =
+        atomic_load_explicit(&heap->committedRegions, memory_order_acquire);
+    uint32_t stride =
+        (heap->regionSize >= HELIX_THP_PAGE_SIZE)
+            ? 1U
+            : (uint32_t)(HELIX_THP_PAGE_SIZE >> heap->regionShift);
+    size_t blockBytes = (heap->regionSize >= HELIX_THP_PAGE_SIZE)
+                            ? heap->regionSize
+                            : HELIX_THP_PAGE_SIZE;
+    if (stride == 0U || (blockBytes & (HELIX_THP_PAGE_SIZE - 1U)) != 0U ||
+        committed < stride) {
+        return 0U;
+    }
+    uint32_t totalBlocks = committed / stride;
+    if (totalBlocks == 0U) {
+        return 0U;
+    }
+    uint32_t curBlock =
+        atomic_load_explicit(&heap->memCtrl.oldThpCollapseCursor,
+                             memory_order_relaxed) %
+        totalBlocks;
+    uint32_t scanLimit = (totalBlocks < 64U) ? totalBlocks : 64U;
+    uint32_t collapsed = 0U;
+    const size_t minDenseUsed = heap->regionSize >> 1;
+
+    for (uint32_t scanned = 0U;
+         scanned < scanLimit && collapsed < maxBlocksPerStep; scanned++) {
+        if (atomic_load_explicit(&heap->bgShutdown, memory_order_acquire) ||
+            atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
+            atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ||
+            atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                 memory_order_relaxed) ||
+            atomic_load_explicit(&helixMadvCollapseSupported,
+                                 memory_order_relaxed) < 0) {
+            break;
+        }
+        uint32_t startId = curBlock * stride;
+        curBlock = (curBlock + 1U) % totalBlocks;
+        uintptr_t blkBase =
+            HelixRegion_Base(heap->heapBase, heap->regionShift, startId);
+        if ((blkBase & (HELIX_THP_PAGE_SIZE - 1U)) != 0U) {
+            continue;
+        }
+        bool eligible = true;
+        bool alreadyAllCollapsed = true;
+        for (uint32_t j = 0U; j < stride; j++) {
+            uint32_t rId = startId + j;
+            HelixRegion *r = &heap->regions[rId];
+            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                &r->state, memory_order_acquire);
+            if (st != HELIX_REGION_OLD ||
+                atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rId],
+                                     memory_order_acquire) != HELIX_CSET_NONE) {
+                eligible = false;
+                break;
+            }
+            if (!HelixRegion_HasFlag(r, HELIX_REGION_FLAG_THP_COLLAPSED)) {
+                alreadyAllCollapsed = false;
+            }
+            uintptr_t rBase =
+                HelixRegion_Base(heap->heapBase, heap->regionShift, rId);
+            uintptr_t rTop =
+                atomic_load_explicit(&r->top, memory_order_relaxed);
+            if (rTop <= rBase || (size_t)(rTop - rBase) < minDenseUsed) {
+                eligible = false;
+                break;
+            }
+        }
+        if (!eligible || alreadyAllCollapsed) {
+            continue;
+        }
+        if (mcTryBoundedMadvCollapseEx(heap, blkBase, blockBytes, true)) {
+            for (uint32_t j = 0U; j < stride; j++) {
+                HelixRegion *r = &heap->regions[startId + j];
+                if ((HelixRegionState)atomic_load_explicit(
+                        &r->state, memory_order_acquire) == HELIX_REGION_OLD) {
+                    HelixRegion_SetFlag(r, HELIX_REGION_FLAG_THP_COLLAPSED);
+                }
+            }
+            collapsed++;
+            atomic_fetch_add_explicit(&heap->memCtrl.oldThpCollapsedBlocks,
+                                      1ULL, memory_order_relaxed);
+        }
+    }
+    atomic_store_explicit(&heap->memCtrl.oldThpCollapseCursor, curBlock,
+                          memory_order_relaxed);
+    return collapsed;
+#else
+    (void)heap;
+    (void)maxBlocksPerStep;
+    return 0U;
 #endif
 }
 

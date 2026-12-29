@@ -123,6 +123,8 @@ typedef struct HelixMemoryController {
     _Atomic(uint64_t) pretouchedRegions;
     _Atomic(uint64_t) madvCollapseAttempts;
     _Atomic(uint64_t) madvCollapseSuccesses;
+    _Atomic(uint64_t) oldThpCollapsedBlocks;
+    _Atomic(uint32_t) oldThpCollapseCursor;
     _Atomic(uint64_t) goodNeighborBackoffs;
 
     // Packed newly-grown region range [start, end) queued strictly under
@@ -484,6 +486,14 @@ void HelixMemoryControl_OnIdleTick(struct HelixHeap *heap);
 // immediately yielding on stopThreads == true). Returns regions pre-touched.
 uint32_t HelixMemoryControl_PretouchStep(struct HelixHeap *heap,
                                          uint32_t maxRegionsPerStep);
+
+// Progressive Linux 6.1+ background `MADV_COLLAPSE` on long-lived settled OLD
+// regions outside `gcCycleLock` (strictly off the mutator fault path, even when
+// synchronous THP defrag auto-disabled `MADV_HUGEPAGE`, while honoring explicit
+// `GC_HELIX_THP=0` and fast-disabling on EPERM/ENOSYS/EINVAL). Returns the
+// number of 2 MiB-aligned blocks collapsed in this step.
+uint32_t HelixMemoryControl_IdleCollapseOldStep(struct HelixHeap *heap,
+                                                uint32_t maxBlocksPerStep);
 
 // Runtime test/tuning setters (safe on single-threaded or quiescent heaps).
 void HelixMemoryControl_SetSoftMaxBytes(struct HelixHeap *heap,
