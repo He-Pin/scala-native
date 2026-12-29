@@ -4537,6 +4537,31 @@ test_wave31_near_cap_young_reserve_decay_guard_and_medium_copy_isolation(void) {
         quiesceBgGcEnd();
     }
 
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // 6. The coordinator serves a scheduled release while it is idle.
+    {
+        assert(HELIX_PERIODIC_GC_MIN_NS < 1000000000ULL);
+        uint64_t due = (uint64_t)Time_current_nanos() + 1000000000ULL;
+        atomic_store(&helixHeap.oldDecayDueNs, due);
+        uint64_t before = atomic_load(&helixHeap.periodicGcIntervalNs);
+        bool ticking = true;
+        // Periodic ticks make it look at the schedule.
+        HelixHeap_SetPeriodicGcIntervalNs(&helixHeap, HELIX_PERIODIC_GC_MIN_NS);
+        uint64_t giveUp = due + 60000000000ULL;
+        while (atomic_load(&helixHeap.oldDecayDueNs) != 0ULL) {
+            uint64_t now = (uint64_t)Time_current_nanos();
+            assert(now < giveUp);
+            if (ticking && now + 200000000ULL >= due) {
+                HelixHeap_SetPeriodicGcIntervalNs(&helixHeap, 0ULL);
+                ticking = false;
+            }
+            scalanative_GC_yield();
+            thread_yield();
+        }
+        HelixHeap_SetPeriodicGcIntervalNs(&helixHeap, before);
+    }
+#endif
+
     printf("[Test 65] PASS (Near-cap Young reserve, Decay/Shrink evac guard, "
            "& Medium preZeroed slot isolation OK)\n");
 }

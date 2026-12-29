@@ -1044,17 +1044,24 @@ helixOldBackgroundCoordinator(void *rawArg) {
                 }
                 uint64_t dueNs = atomic_load_explicit(&heap->oldDecayDueNs,
                                                       memory_order_acquire);
-                if (!deferIdleDecay && dueNs != 0ULL &&
+                // A release scheduled by an old GC happens once per schedule,
+                // so throttling doesn't put it off.
+                bool releaseDue =
+                    dueNs != 0ULL &&
                     ((uint64_t)Time_current_nanos() >= dueNs ||
-                     freePm < HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE)) {
-                    // Clears `oldDecayDueNs` once it has run to the end.
-                    HelixHeap_DecayFreeRegionsMode(heap, true);
-                } else if (!deferIdleDecay &&
-                           HelixHeap_HasDecayableFreeRegions(heap)) {
+                     freePm < HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE);
+                if (!releaseDue && !deferIdleDecay &&
+                    HelixHeap_HasDecayableFreeRegions(heap)) {
                     HelixHeap_DecayFreeRegionsMode(heap, false);
                 }
                 (void)HelixMemoryControl_PretouchStep(heap, 2U);
                 mutex_unlock(&heap->gcCycleLock);
+                if (releaseDue) {
+                    // Can take a while, so not under `gcCycleLock`: a mutator
+                    // may need a collection meanwhile. Clears `oldDecayDueNs`
+                    // once it has run to the end.
+                    HelixHeap_DecayFreeRegionsMode(heap, true);
+                }
             }
         }
     }
