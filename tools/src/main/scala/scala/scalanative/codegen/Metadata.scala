@@ -71,6 +71,11 @@ private[scalanative] class Metadata(
       config.mode != build.Mode.debug &&
       config.mode != build.Mode.releaseSize
 
+  /** Aligns elements of arrays to 8 bytes, see ArrayHeader in objectHeader.h */
+  private[codegen] val arrayHeaderPadding: List[nir.Val] =
+    if (platform.is32Bit && !usesLockWords) nir.Val.Int(0) :: Nil
+    else Nil
+
   /** See ClassReference */
   final val usesCompactClassRefs = ClassReference.isUsed(config)
 

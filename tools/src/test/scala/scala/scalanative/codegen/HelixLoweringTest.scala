@@ -6794,4 +6794,271 @@ class HelixLoweringTest extends CodeGenSpec {
       }
     }
   }
+
+  @Test def helixNirAtomicOpsBarriersAndVerifier(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.concurrent.atomic._
+           |import scala.scalanative.runtime.Intrinsics
+           |import scala.scalanative.unsafe._
+           |
+           |final class AtomicCell(var ref: AnyRef, var raw: Ptr[Byte])
+           |
+           |object Main {
+           |  @noinline def atomicLoadConst(c: AtomicCell): AnyRef =
+           |    c.ref.atomic.load(MemoryOrder.Acquire)
+           |
+           |  @noinline def atomicLoadDyn(c: AtomicCell, ord: MemoryOrder): AnyRef =
+           |    c.ref.atomic.load(ord)
+           |
+           |  @noinline def atomicStoreConst(c: AtomicCell, v: AnyRef): Unit =
+           |    c.ref.atomic.store(v, MemoryOrder.Release)
+           |
+           |  @noinline def atomicStoreDyn(c: AtomicCell, v: AnyRef, ord: MemoryOrder): Unit =
+           |    c.ref.atomic.store(v, ord)
+           |
+           |  @noinline def atomicExchangeRef(c: AtomicCell, v: AnyRef): AnyRef =
+           |    c.ref.atomic.exchange(v, MemoryOrder.AcqRel)
+           |
+           |  @noinline def spinCasLoop(c: AtomicCell, v: AnyRef, iters: Int): AnyRef = {
+           |    var i = 0
+           |    var cur = c.ref.atomic.load(MemoryOrder.Acquire)
+           |    while (i < iters) {
+           |      cur = c.ref.atomic.compareAndExchange(cur, v)
+           |      i += 1
+           |    }
+           |    cur
+           |  }
+           |
+           |  @noinline def atomicPtrOps(p: Ptr[Ptr[Byte]], v: Ptr[Byte]): Ptr[Byte] = {
+           |    val prev = (!p).atomic.load(MemoryOrder.Acquire)
+           |    (!p).atomic.store(v, MemoryOrder.Release)
+           |    val ex = (!p).atomic.exchange(prev, MemoryOrder.AcqRel)
+           |    (!p).atomic.compareAndExchange(ex, v)
+           |  }
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val c = new AtomicCell(args, null)
+           |    val ord = if (args.length > 0) MemoryOrder.Acquire else MemoryOrder.SeqCst
+           |    val sord = if (args.length > 0) MemoryOrder.Release else MemoryOrder.SeqCst
+           |    println(atomicLoadConst(c))
+           |    println(atomicLoadDyn(c, ord))
+           |    atomicStoreConst(c, c)
+           |    atomicStoreDyn(c, c, sord)
+           |    println(atomicExchangeRef(c, c))
+           |    println(spinCasLoop(c, c, args.length + 1))
+           |    val slot = stackalloc[Ptr[Byte]]()
+           |    !slot = null
+           |    println(atomicPtrOps(slot, null))
+           |  }
+           |}""".stripMargin
+    )
+
+    def findDefn(defns: Seq[nir.Defn], methodName: String): nir.Defn.Define =
+      defns
+        .collectFirst {
+          case d: nir.Defn.Define
+              if d.name.top == nir.Global.Top("Main$") &&
+                (d.name.asInstanceOf[nir.Global.Member].sig.unmangled match {
+                  case nir.Sig.Method(id, _, _) => id == methodName
+                  case _                        => false
+                }) =>
+            d
+        }
+        .getOrElse(sys.error(s"missing method $methodName"))
+
+    def hasExternCall(insts: Seq[nir.Inst], sym: String): Boolean =
+      insts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+              _
+            ) =>
+          n.sig.unmangled == nir.Sig.Extern(sym)
+        case _ => false
+      }
+
+    def expectRuleFailure(rule: String, desc: String)(body: => Unit): Unit = {
+      try {
+        body
+        fail(s"$desc: expected HelixBarrierVerificationException($rule)")
+      } catch {
+        case ex: HelixBarrierVerificationException =>
+          assertEquals(desc, rule, ex.rule)
+      }
+    }
+
+    Seq(false, true).foreach { compressed =>
+      optimize(
+        entry = "Main",
+        sources = sources,
+        setupConfig = _.withGC(build.GC.helix)
+          .withMode(build.Mode.releaseFast)
+          .withMultithreading(true)
+          .withOptimize(true)
+          .withGarbageCollectorConfig(_.withCompressedReferences(compressed))
+      ) {
+        case (config, optimized) =>
+          import scala.concurrent.Await
+          import scala.concurrent.ExecutionContext.Implicits.global
+          import scala.concurrent.duration._
+
+          implicit val platform: PlatformInfo = PlatformInfo(config)
+          val proxies =
+            GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+          implicit val meta: Metadata = new Metadata(optimized, config, proxies)
+          val origGenerated = Generate(
+            build.ScalaNative.encodedMainClass(config),
+            optimized.defns ++ proxies
+          )
+          implicit val logger: build.Logger = config.logger
+          val loweredDefns =
+            Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
+
+          val spinLow = findDefn(loweredDefns, "spinCasLoop")
+          val expectedCasSym =
+            if (compressed) "scalanative_GC_helix_atomic_cas_ref"
+            else "scalanative_GC_helix_atomic_cas_intptr"
+          assertTrue(
+            s"spinCasLoop must call $expectedCasSym (compressed=$compressed)",
+            hasExternCall(spinLow.insts, expectedCasSym)
+          )
+          assertFalse(
+            s"No surviving RefKind/Ptr Op.CmpXchg allowed in spinCasLoop (compressed=$compressed)",
+            spinLow.insts.exists {
+              case nir.Inst.Let(_, op: nir.Op.CmpXchg, _) =>
+                op.ty.isInstanceOf[nir.Type.RefKind] || op.ty == nir.Type.Ptr
+              case _ => false
+            }
+          )
+          val entryInsts = spinLow.insts.drop(1).takeWhile(!_.isInstanceOf[nir.Inst.Label])
+          val entryPtrAllocs = entryInsts.collect {
+            case nir.Inst.Let(id, nir.Op.Stackalloc(nir.Type.Ptr, nir.Val.Int(1)), _) =>
+              id
+          }
+          val totalPtrAllocs = spinLow.insts.count {
+            case nir.Inst.Let(_, nir.Op.Stackalloc(nir.Type.Ptr, nir.Val.Int(1)), _) =>
+              true
+            case _ => false
+          }
+          assertEquals(
+            s"spinCasLoop must hoist exactly 1 entry-block Ptr Stackalloc (compressed=$compressed)",
+            1,
+            entryPtrAllocs.size
+          )
+          assertEquals(
+            s"spinCasLoop must not emit dynamic Ptr Stackalloc inside loop blocks (compressed=$compressed)",
+            1,
+            totalPtrAllocs
+          )
+          val hoistedId = entryPtrAllocs.head
+          assertTrue(
+            s"spinCasLoop must clear hoisted expected slot to null after CAS (compressed=$compressed)",
+            spinLow.insts.exists {
+              case nir.Inst.Let(
+                    _,
+                    nir.Op.Store(nir.Type.Ptr, nir.Val.Local(id, _), nir.Val.Null, _, _),
+                    _
+                  ) =>
+                id == hoistedId
+              case _ => false
+            }
+          )
+
+          val dynLoadLow = findDefn(loweredDefns, "atomicLoadDyn")
+          val dynStoreLow = findDefn(loweredDefns, "atomicStoreDyn")
+          if (compressed) {
+            assertTrue(
+              "Dynamic-order compressed AtomicLoad must call scalanative_GC_helix_atomic_load_ref",
+              hasExternCall(dynLoadLow.insts, "scalanative_GC_helix_atomic_load_ref")
+            )
+            assertTrue(
+              "Dynamic-order compressed AtomicStore must call scalanative_GC_helix_atomic_store_ref",
+              hasExternCall(dynStoreLow.insts, "scalanative_GC_helix_atomic_store_ref")
+            )
+          } else {
+            // Wide mode negative Gate-A checks on real lowered NIR atomic ops
+            val spinOrig = findDefn(origGenerated, "spinCasLoop")
+            expectRuleFailure(
+              "V1",
+              "Surviving RefKind Op.CmpXchg must fail V1"
+            ) {
+              HelixBarrierVerifier.verify(spinLow, spinOrig.insts, spinOrig.insts)
+            }
+
+            val loadOrig = findDefn(origGenerated, "atomicLoadConst")
+            val loadLow = findDefn(loweredDefns, "atomicLoadConst")
+            val strippedLoad = loadLow.insts.map {
+              case let @ nir.Inst.Let(
+                    id,
+                    nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), args),
+                    unw
+                  )
+                  if n.sig.unmangled == nir.Sig.Extern("scalanative_GC_helix_load_barrier") =>
+                nir.Inst.Let(id, nir.Op.Copy(args.head), unw)(let.pos, let.scopeId)
+              case other => other
+            }
+            expectRuleFailure(
+              "V2",
+              "Stripped LVB on Op.AtomicLoad(RefKind) must fail V2"
+            ) {
+              HelixBarrierVerifier.verify(loadLow, loadOrig.insts, strippedLoad)
+            }
+
+            val exOrig = findDefn(origGenerated, "atomicExchangeRef")
+            val exLow = findDefn(loweredDefns, "atomicExchangeRef")
+            val strippedExLvb = exLow.insts.map {
+              case let @ nir.Inst.Let(
+                    id,
+                    nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), args),
+                    unw
+                  )
+                  if n.sig.unmangled == nir.Sig.Extern("scalanative_GC_helix_load_barrier") =>
+                nir.Inst.Let(id, nir.Op.Copy(args.head), unw)(let.pos, let.scopeId)
+              case other => other
+            }
+            expectRuleFailure(
+              "V2",
+              "Stripped LVB on Op.AtomicUpdate(Exchange, RefKind) must fail V2"
+            ) {
+              HelixBarrierVerifier.verify(exLow, exOrig.insts, strippedExLvb)
+            }
+
+            val storeOrig = findDefn(origGenerated, "atomicStoreConst")
+            val storeLow = findDefn(loweredDefns, "atomicStoreConst")
+            val strippedSatb = storeLow.insts.filterNot {
+              case nir.Inst.Let(
+                    _,
+                    nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+                    _
+                  ) =>
+                n.sig.unmangled == nir.Sig.Extern("scalanative_GC_helix_satb_barrier")
+              case _ => false
+            }
+            expectRuleFailure(
+              "V3",
+              "Stripped SATB on Op.AtomicStore(RefKind) must fail V3"
+            ) {
+              HelixBarrierVerifier.verify(storeLow, storeOrig.insts, strippedSatb)
+            }
+
+            val strippedCard = storeLow.insts.filterNot {
+              case nir.Inst.Let(
+                    _,
+                    nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), Some(nir.MemoryOrder.Monotonic), _),
+                    _
+                  ) =>
+                true
+              case _ => false
+            }
+            expectRuleFailure(
+              "V4",
+              "Stripped card mark on Op.AtomicStore(RefKind) must fail V4"
+            ) {
+              HelixBarrierVerifier.verify(storeLow, storeOrig.insts, strippedCard)
+            }
+          }
+      }
+    }
+  }
 }

@@ -280,6 +280,8 @@ private[codegen] object Generate {
       meta.boxCaches.foreach {
         case (cls, cache) =>
           val boxes = (0 until cache.size).map(i => Lower.cachedBox(cls, cache.min + i))
+          // PITFALL: Keep `boxes.head.ty` rather than `meta.layout(cls).struct`
+          // so Helix compressed-ref tail-padded box structs retain their aligned stride.
           val value = nir.Val.ArrayValue(boxes.head.ty, boxes)
           buf += genStaticInstance(cache.name, value.ty, value)(cls.position)
       }
@@ -513,7 +515,7 @@ private[codegen] object Generate {
       meta.constantLambdas.foreach {
         case (impl, desc, cls) =>
           val layout = meta.layout(cls)
-          val fields = layout.entries.map { fld =>
+          val instance = layout.staticInstance { fld =>
             if (fld.name == desc.implField)
               nir.Val.Global(impl, nir.Type.Ptr)
             else if (layout.usesCompressedRefs &&
@@ -524,7 +526,7 @@ private[codegen] object Generate {
           buf += genStaticInstance(
             nir.LambdaDescriptor.constantInstance(impl),
             layout.struct,
-            nir.Val.StructValue(staticHeader(cls) +: fields)
+            instance
           )(cls.position)
       }
     }

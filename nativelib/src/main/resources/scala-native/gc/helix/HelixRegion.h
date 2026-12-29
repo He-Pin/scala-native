@@ -283,7 +283,10 @@ static inline bool HelixRegion_ReleaseTransientPin(HelixRegion *r) {
 }
 
 static inline void HelixRegion_SetCyclePinMask(HelixRegion *r, uint8_t mask) {
-    atomic_fetch_or_explicit(&r->cyclePinned, mask, memory_order_acq_rel);
+    if (UNLIKELY((atomic_load_explicit(&r->cyclePinned, memory_order_acquire) &
+                  mask) != mask)) {
+        atomic_fetch_or_explicit(&r->cyclePinned, mask, memory_order_acq_rel);
+    }
 }
 
 static inline void HelixRegion_ClearCyclePinMask(HelixRegion *r, uint8_t mask) {

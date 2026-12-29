@@ -4153,10 +4153,19 @@ bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
     size_t explicitMaxYoung =
         HelixMemoryControl_ExplicitMaxYoungBytes(&heap->memCtrl);
     uint32_t maxYoungCapR = 0U;
+    uint64_t yGcCount =
+        atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed);
     bool largeAutoNurseryCap = false;
 #if UINTPTR_MAX == UINT64_MAX
+    // PITFALL: Gate `largeAutoNurseryCap` on `yGcCount > 0ULL` when
+    // `explicitMaxYoung == 0U`. On cycle #0 (`yGcCount == 0ULL`), passing a
+    // non-zero auto `maxYoungCapR` (2 GiB on 4-16 GiB heaps) masks
+    // `HelixPolicy_ShouldTriggerYoungGC`'s `in->maxYoungCapRegions == 0U`
+    // cold-start calibration guard (`autoCapBytes / 2` = 1 GiB), letting
+    // Young GC #0 accumulate 2 GiB of 100%-live prefill before calibrating
+    // survival and dropping `tenuringThreshold` from 2 -> 1.
     largeAutoNurseryCap =
-        (!heap->maxYoungRatioExplicit &&
+        (!heap->maxYoungRatioExplicit && yGcCount > 0ULL &&
          (uint64_t)heap->heapMaxBytes >= ((uint64_t)4ULL << 30));
 #endif
     if (explicitMaxYoung > 0U || largeAutoNurseryCap) {

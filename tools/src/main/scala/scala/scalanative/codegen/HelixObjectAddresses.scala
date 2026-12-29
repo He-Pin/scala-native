@@ -150,8 +150,16 @@ private[codegen] object HelixObjectAddresses {
       expose(value)
     }
 
+    val cmpXchgAddr = mutable.LongMap.empty[nir.Val]
     val inLibrary = isLibrary(defn)
     foreachOp(cfg) {
+      case (id, nir.Op.CmpXchg(_, address, _, desired, _, _, _)) =>
+        cmpXchgAddr(id.id) = address
+        if (!inLibrary && slotsOf(address).isEmpty) leave(desired)
+      case (_, nir.Op.AtomicStore(_, address, value, _)) =>
+        if (!inLibrary && slotsOf(address).isEmpty) leave(value)
+      case (_, nir.Op.AtomicUpdate(_, _, address, value, _)) =>
+        if (!inLibrary && slotsOf(address).isEmpty) leave(value)
       case (_, nir.Op.Call(_, callee, args)) =>
         callee match {
           case nir.Val.Global(g: nir.Global.Member, _) =>
@@ -206,11 +214,25 @@ private[codegen] object HelixObjectAddresses {
                 case nir.Op.Store(_, address, value, _, _)
                     if slotsOf(address).exists(exposed.contains) =>
                   leave(value)
+                case nir.Op.AtomicStore(_, address, value, _)
+                    if slotsOf(address).exists(exposed.contains) =>
+                  leave(value)
+                case nir.Op.AtomicUpdate(_, _, address, value, _)
+                    if slotsOf(address).exists(exposed.contains) =>
+                  leave(value)
+                case nir.Op.CmpXchg(_, address, _, desired, _, _, _)
+                    if slotsOf(address).exists(exposed.contains) =>
+                  leave(desired)
                 case _ if !escaped.contains(id)    => ()
                 case nir.Op.Copy(value)            => escape(value)
                 case nir.Op.Conv(_, _, value)      => escape(value)
                 case nir.Op.Varload(slot)          => escape(slot)
                 case nir.Op.Load(_, address, _, _) => expose(address)
+                case nir.Op.AtomicLoad(_, address, _) => expose(address)
+                case nir.Op.AtomicUpdate(_, _, address, _, _) =>
+                  expose(address)
+                case nir.Op.Extract(nir.Val.Local(aggrId, _), Seq(0)) =>
+                  cmpXchgAddr.get(aggrId.id).foreach(expose)
                 // Tags are added to an address and taken off again
                 case nir.Op.Bin(nir.Bin.And, _, left, right) =>
                   if (!isTagMask(right)) escape(left)

@@ -2,10 +2,10 @@ package scala.scalanative.runtime
 package monitor
 
 import scala.scalanative.annotation.{alwaysinline, nospecialize}
+import scala.scalanative.concurrent.AtomicInt
+import scala.scalanative.concurrent.atomic._
 import scala.scalanative.meta.LinktimeInfo
 import scala.scalanative.runtime.Intrinsics._
-import scala.scalanative.runtime.ffi.stdatomic._
-import scala.scalanative.runtime.ffi.stdatomic.memory_order._
 
 import LockWord._
 
@@ -392,7 +392,7 @@ private[runtime] object BasicMonitor {
 
   @alwaysinline private def stateHintAt(ref: RawPtr): Int =
     (if (LinktimeInfo.gc.isHelix)
-       atomic_load_int(ref, memory_order_relaxed)
+       atomicLoadInt(ref, MemoryOrder.Relaxed)
      else loadInt(ref)) & StateMask
 
   @alwaysinline private def stateHintOf(obj: Object): Int =
@@ -402,7 +402,7 @@ private[runtime] object BasicMonitor {
     if (LinktimeInfo.gc.isHelix)
       HelixRuntime.storeLockStatePreservingHash(ref, StateMask, state)
     else
-      atomic_store_int(ref, state, memory_order_release)
+      atomicStore(ref, state, MemoryOrder.Release)
 
   @alwaysinline private def storeStateOf(obj: Object, state: Int): Unit =
     storeStateAt(LockWord.ref(obj), state)
@@ -419,11 +419,8 @@ private[runtime] object BasicMonitor {
         expected,
         state
       )
-    else {
-      val expectedPtr = stackalloc[Int]()
-      storeInt(expectedPtr, expected)
-      atomic_compare_exchange_int(ref, expectedPtr, state)
-    }
+    else
+      new AtomicInt(ref).compareAndSet(expected, state)
 
   @alwaysinline private def casStateOf(
       obj: Object,

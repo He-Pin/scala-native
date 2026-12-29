@@ -2385,9 +2385,15 @@ private[codegen] abstract class AbstractCodeGen(
           val section = meta.globalSections.forGlobal(name)
           // Of the type of the value, which may not be the declared one
           val init = value(rhs)
+          val baseAlign =
+            MemoryLayout
+              .variableAlignmentOf(rhs.ty)
+              .toInt
+              .max(platform.sizeOfPtr)
           val sectionAlign = ir.Alignment(
-            if (section.exists(_.holdsStaticObjects)) staticObjectAlign
-            else platform.sizeOfPtr
+            if (section.exists(_.holdsStaticObjects))
+              baseAlign.max(staticObjectAlign)
+            else baseAlign
           )
           val globalAttrs = section match {
             case Some(section) if section.anonymous =>
@@ -3082,7 +3088,7 @@ private[codegen] abstract class AbstractCodeGen(
           t,
           result(),
           count = value(n),
-          align = ir.Alignment(platform.sizeOfPtr)
+          align = storageAlignment(ty)
         )
         dbgLocalVariable(inst.id, ty)(inst.pos, inst.scopeId)
 
@@ -3550,8 +3556,82 @@ private[codegen] abstract class AbstractCodeGen(
       functionBuilder.cast(op, srcVal, dstTy, result)
     case nir.Op.Fence(memoryOrder) =>
       functionBuilder.fence(ordering(memoryOrder))
+    case op: nir.Op.AtomicLoad =>
+      functionBuilder.load(
+        llvmType(op.ty),
+        value(op.ptr),
+        result,
+        align = atomicAlignment(op.ty),
+        ordering = atomicOrdering(op.order)
+      )
+    case op: nir.Op.AtomicStore =>
+      functionBuilder.store(
+        atomicOperand(op.value, op.ty),
+        value(op.ptr),
+        align = atomicAlignment(op.ty),
+        ordering = atomicOrdering(op.order)
+      )
+    case op: nir.Op.AtomicUpdate =>
+      val update = op.update match {
+        case nir.AtomicUpdate.Exchange => ir.AtomicRMWOp.Xchg
+        case nir.AtomicUpdate.Add      => ir.AtomicRMWOp.Add
+        case nir.AtomicUpdate.Sub      => ir.AtomicRMWOp.Sub
+        case nir.AtomicUpdate.And      => ir.AtomicRMWOp.And
+        case nir.AtomicUpdate.Or       => ir.AtomicRMWOp.Or
+        case nir.AtomicUpdate.Xor      => ir.AtomicRMWOp.Xor
+      }
+      val align = atomicAlignment(op.ty)
+      val ordering = atomicOrdering(op.order)
+      val v = atomicOperand(op.value, op.ty)
+      if (functionBuilder.typeOf(v) == types.ptr) {
+        // An exchange of pointers, on their addresses
+        val intTy = types.int(platform.sizeOfPtrBits)
+        val i =
+          functionBuilder.cast(ir.CastOp.PtrToInt, v, intTy, freshLocal(intTy))
+        val r = functionBuilder.atomicRMW(
+          update,
+          value(op.ptr),
+          i,
+          freshLocal(intTy),
+          align,
+          ordering
+        )
+        functionBuilder.cast(ir.CastOp.IntToPtr, r, types.ptr, result)
+      } else
+        functionBuilder.atomicRMW(
+          update,
+          value(op.ptr),
+          v,
+          result,
+          align,
+          ordering
+        )
+    case op: nir.Op.CmpXchg =>
+      functionBuilder.cmpXchg(
+        value(op.ptr),
+        atomicOperand(op.expected, op.ty),
+        atomicOperand(op.desired, op.ty),
+        result,
+        atomicAlignment(op.ty),
+        atomicOrdering(op.success),
+        atomicOrdering(op.failure),
+        weak = op.weak
+      )
+    case op: nir.Op.AtomicFence =>
+      val scope =
+        if (op.singleThread) ir.SyncScope.SingleThread
+        else ir.SyncScope.System
+      functionBuilder.fence(atomicOrdering(op.order), scope)
     case op =>
       unsupported(op)
+  }
+
+  /** An operand of an atomic operation on `ty`, a pointer in the address space
+   *  of the type.
+   */
+  private def atomicOperand(v: nir.Val, ty: nir.Type): ir.Value = {
+    val t = llvmType(ty)
+    castAddrSpaceIfNeeded(valueAs(v, t), t)
   }
 
   /** The ordering of an access, not atomic without multithreading. */
@@ -3561,6 +3641,26 @@ private[codegen] abstract class AbstractCodeGen(
     case Some(order) if isMultithreadingEnabled => ordering(order)
     case _                                      => ir.AtomicOrdering.NotAtomic
   }
+
+  /** The order of an atomic operation, a constant after lowering. */
+  private def atomicOrdering(order: nir.Val): ir.AtomicOrdering =
+    order match {
+      case nir.Val.Int(order) =>
+        nir.MemoryOrder
+          .fromValue(order)
+          .map(ordering)
+          .getOrElse(unsupported(order))
+      case _ => unsupported(order)
+    }
+
+  /** Alignment of stack slots and of globals placed in a section */
+  private def storageAlignment(ty: nir.Type): ir.Alignment =
+    ir.Alignment(
+      MemoryLayout.variableAlignmentOf(ty).toInt.max(platform.sizeOfPtr)
+    )
+
+  private def atomicAlignment(ty: nir.Type): ir.Alignment =
+    ir.Alignment(MemoryLayout.sizeOf(ty).toInt)
 
   private def ordering(value: nir.MemoryOrder): ir.AtomicOrdering =
     value match {

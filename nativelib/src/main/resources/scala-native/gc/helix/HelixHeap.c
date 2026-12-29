@@ -42,6 +42,7 @@
 #include <TargetConditionals.h>
 #endif
 #ifdef __linux__
+#include <fcntl.h>
 #include <sched.h>
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
 #include <sys/syscall.h>
@@ -137,6 +138,56 @@ bool HelixHeap_ShouldEnableSubRegionThpCoalesce(size_t maxHeapSize,
     return false;
 #endif
 }
+
+bool HelixHeap_LinuxThpDefragIsSync(const char *buf, size_t len) {
+    if (buf == NULL || len == 0U) {
+        return false;
+    }
+    size_t i = 0U;
+    while (i < len && buf[i] != '[') {
+        i++;
+    }
+    if (i >= len) {
+        return false;
+    }
+    size_t start = i + 1U;
+    size_t end = start;
+    while (end < len && buf[end] != ']') {
+        end++;
+    }
+    if (end >= len || end <= start) {
+        return false;
+    }
+    size_t tokLen = end - start;
+    const char *tok = buf + start;
+    return (tokLen == 7U && memcmp(tok, "madvise", 7U) == 0) ||
+           (tokLen == 6U && memcmp(tok, "always", 6U) == 0) ||
+           (tokLen == 13U && memcmp(tok, "defer+madvise", 13U) == 0);
+}
+
+#if defined(__linux__) && defined(MADV_HUGEPAGE) &&                            \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+static bool helixProbeLinuxThpDefragIsSync(void) {
+    int fd;
+    do {
+        fd = open("/sys/kernel/mm/transparent_hugepage/defrag",
+                  O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        return false;
+    }
+    char buf[128];
+    ssize_t n;
+    do {
+        n = read(fd, buf, sizeof(buf));
+    } while (n < 0 && errno == EINTR);
+    close(fd);
+    if (n <= 0) {
+        return false;
+    }
+    return HelixHeap_LinuxThpDefragIsSync(buf, (size_t)n);
+}
+#endif
 
 #if (defined(__linux__) || defined(HELIX_FREEBSD_HAS_SCHED_GETCPU)) &&         \
     defined(SCALANATIVE_MULTITHREADING_ENABLED) &&                             \
@@ -2235,13 +2286,35 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->oldBgInitState, HELIX_BG_FAILED);
 #endif
 
-    // jemalloc THP alignment guard: only hint 2 MiB Transparent Huge Pages on
-    // large Linux heaps (>= 64 MB) with >= 2 MiB regions so heap regions align
-    // to whole hugepages (zero partial split on MADV_DONTNEED) and dense
-    // >= 2 MiB metadata tables align to 2 MiB for dTLB locality (advising only
-    // the whole 2 MiB prefix), while small/embedded heaps never suffer 2 MiB
+    // THP alignment & Linux sync-defrag guard:
+    // Only hint 2 MiB Transparent Huge Pages on large Linux heaps (>= 64 MB)
+    // with >= 2 MiB regions so heap regions align to whole hugepages (zero
+    // partial split on MADV_DONTNEED) and dense >= 2 MiB metadata tables align
+    // to 2 MiB for dTLB locality, while small/embedded heaps never suffer 2 MiB
     // THP RSS inflation.
+    // PITFALL: On standard Linux distros whose
+    // `/sys/kernel/mm/transparent_hugepage/defrag` is `[madvise]`, `[always]`,
+    // or `[defer+madvise]`, advising `MADV_HUGEPAGE` causes the kernel to run
+    // synchronous direct memory compaction inside the faulting mutator's
+    // `Managed` page-fault handler, stalling single-thread TTSP for 6-15 ms and
+    // slowing cold multi-GB evacuation 4x+. In auto mode
+    // (`GC_HELIX_THP` unset), skip `MADV_HUGEPAGE` when `defrag` is synchronous
+    // while still honoring explicit `GC_HELIX_THP=1` and auto-enabling on
+    // non-blocking `[defer]` / `[never]` kernels.
+    const char *thpRaw = getenv("GC_HELIX_THP");
+    bool thpExplicit = (thpRaw != NULL && thpRaw[0] != '\0');
     long thpEnv = Parse_Env_Or_Default_Long("GC_HELIX_THP", 1L);
+#if defined(__linux__) && defined(MADV_HUGEPAGE) &&                            \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    if (!thpExplicit && thpEnv != 0L && helixProbeLinuxThpDefragIsSync()) {
+        GC_LOG_DEBUG("Helix GC: auto-disabling MADV_HUGEPAGE because Linux "
+                     "THP defrag mode is synchronous (set GC_HELIX_THP=1 to "
+                     "force)");
+        thpEnv = 0L;
+    }
+#else
+    (void)thpExplicit;
+#endif
     heap->thpEnabled =
         !isNoMmu && HelixHeap_ShouldEnableThp(maxHeapSize, regionSize, thpEnv);
     heap->thpCoalesceEnabled =

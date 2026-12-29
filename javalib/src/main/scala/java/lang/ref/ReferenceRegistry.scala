@@ -5,16 +5,9 @@ import java.util.concurrent.locks.LockSupport
 
 import scala.annotation.tailrec
 
-import scala.scalanative.annotation.alwaysinline
-import scala.scalanative.libc.stdatomic._
+import scala.scalanative.concurrent.atomic._
 import scala.scalanative.meta.LinktimeInfo
-import scala.scalanative.runtime.Intrinsics.{
-  castObjectToRawPtr, castRawPtrToObject, classFieldRawPtr, loadRawPtr,
-  stackalloc => rawStackalloc, storeRawPtr
-}
 import scala.scalanative.runtime.javalib.Proxy
-import scala.scalanative.runtime.{RawPtr, fromRawPtr}
-import scala.scalanative.unsafe._
 
 /* Lock-free list of the references with a queue. After a collection that
  * cleared referents, the GC callback enqueues the cleared references. A scan
@@ -22,7 +15,8 @@ import scala.scalanative.unsafe._
  * trigger one from `add`.
  */
 private[java] object ReferenceRegistry {
-  @volatile private var refsHead: Reference[_] = _
+  // The type of the referents does not matter
+  @volatile private var refsHead: Reference[AnyRef] = _
 
   // Heuristics only: listed references, and those cleared by the program
   // since the last scan
@@ -32,17 +26,8 @@ private[java] object ReferenceRegistry {
 
   // Scans requested and not yet run, a single thread scans at a time
   private val scanRequests = new AtomicInteger(0)
-
-  @alwaysinline private def refsHeadPtr = fromRawPtr[Reference[_]](
-    classFieldRawPtr(this, "refsHead")
-  )
-
-  // Raw memory, a Tag would call ClassTag.apply, which creates a WeakReference
-  @alwaysinline private def loadHead(slot: RawPtr): Reference[_] =
-    castRawPtrToObject(loadRawPtr(slot)).asInstanceOf[Reference[_]]
-
   // Last reference kept by the scan, written by the single scanning thread
-  private var scanLast: Reference[_] = _
+  private var scanLast: Reference[AnyRef] = _
 
   // A reference that failed to be enqueued, for lack of memory, stays listed
   private def handleCleared(ref: Reference[_]): Boolean =
@@ -51,10 +36,10 @@ private[java] object ReferenceRegistry {
 
   // Returns the first reference kept, without allocating
   @tailrec private def enqueueCollectedReferences(
-      head: Reference[_],
-      current: Reference[_],
-      prev: Reference[_]
-  ): Reference[_] =
+      head: Reference[AnyRef],
+      current: Reference[AnyRef],
+      prev: Reference[AnyRef]
+  ): Reference[AnyRef] =
     if (current == null) {
       scanLast = if (prev != null) prev else head
       head
@@ -98,19 +83,8 @@ private[java] object ReferenceRegistry {
     // non statically reachable fields or methods.
     // Allocates only before detaching the list, which an OutOfMemoryError
     // must not lose.
-    val detachedHeadSlot = rawStackalloc[RawPtr]()
-    val detachedHeadPtr = fromRawPtr[Reference[_]](detachedHeadSlot)
-    val headPtr = refsHeadPtr
-
     // Detach current refs linked-list to allow for unsynchronized updated
-    storeRawPtr(detachedHeadSlot, castObjectToRawPtr(refsHead))
-    while (!atomic_compare_exchange_strong_ref(
-          headPtr,
-          detachedHeadPtr,
-          null
-        )) {}
-
-    val detachedHead = loadHead(detachedHeadSlot)
+    val detachedHead = refsHead.atomic.exchange(null)
     val newHead = enqueueCollectedReferences(detachedHead, detachedHead, null)
     val newLast = scanLast
     scanLast = null
@@ -118,10 +92,10 @@ private[java] object ReferenceRegistry {
     // Reattach the refs list to the possibly updated head
     if (newHead ne null) {
       assert(newLast ne null)
-      storeRawPtr(detachedHeadSlot, castObjectToRawPtr(refsHead))
       while ({
-        newLast.nextReference = loadHead(detachedHeadSlot)
-        !atomic_compare_exchange_strong_ref(headPtr, detachedHeadPtr, newHead)
+        val head = refsHead
+        newLast.nextReference = head
+        !refsHead.atomic.compareAndSet(head, newHead)
       }) {}
     }
   }
@@ -189,18 +163,15 @@ private[java] object ReferenceRegistry {
     }
   }
 
-  private[ref] def add(ref: Reference[_]): Unit =
+  private[ref] def add(reference: Reference[_]): Unit =
     if (LinktimeInfo.isWeakReferenceSupported) {
+      val ref = reference.asInstanceOf[Reference[AnyRef]]
       assert(ref.nextReference == null)
-      val prevHeadSlot = rawStackalloc[RawPtr]()
-      storeRawPtr(prevHeadSlot, null)
-      while (!atomic_compare_exchange_weak_ref(
-            refsHeadPtr,
-            fromRawPtr[Reference[_]](prevHeadSlot),
-            ref
-          )) {
-        ref.nextReference = loadHead(prevHeadSlot)
-      }
+      while ({
+        val head = refsHead
+        ref.nextReference = head
+        !refsHead.atomic.weakCompareAndSet(head, ref)
+      }) {}
       val count = listed.incrementAndGet()
       val cleared = retired.get()
       if (cleared >= MinRetiredToScan && cleared >= count / 2) requestScan()

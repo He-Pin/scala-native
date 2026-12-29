@@ -3,11 +3,11 @@ package scala.scalanative.runtime
 import scala.runtime.LazyVals.{BITS_PER_LAZY_VAL, STATE}
 
 import scala.scalanative.annotation._
+import scala.scalanative.concurrent.atomic._
+import scala.scalanative.concurrent.{AtomicLong, AtomicRef}
 import scala.scalanative.meta.LinktimeInfo.isMultithreadingEnabled
 import scala.scalanative.runtime.Intrinsics._
 import scala.scalanative.runtime.ffi._
-import scala.scalanative.runtime.ffi.stdatomic._
-import scala.scalanative.runtime.ffi.stdatomic.memory_order._
 
 // Factored out LazyVals immutable state, allowing to treat LazyVals as constant module,
 // alowing to skip loading of the module on each call to its methods
@@ -43,9 +43,7 @@ private object LazyVals {
     val n = (e & mask) | (v.toLong << (ord * BITS_PER_LAZY_VAL))
     if (isMultithreadingEnabled) {
       // multi-threaded
-      val expected = stackalloc[Long]()
-      storeLong(expected, e)
-      atomic_compare_exchange_llong(bitmap, expected, n)
+      new AtomicLong(bitmap).compareAndSet(e, n)
     } else {
       // single-threaded
       if (get(bitmap) != e) false
@@ -59,9 +57,7 @@ private object LazyVals {
   def objCAS(objPtr: RawPtr, exp: Object, n: Object): Boolean = {
     if (isMultithreadingEnabled) {
       // multi-threaded
-      val expected = stackalloc[RawPtr]()
-      storeRawPtr(expected, castObjectToRawPtr(exp))
-      atomic_compare_exchange_ref(objPtr, expected, castObjectToRawPtr(n))
+      new AtomicRef[Object](objPtr).compareAndSet(exp, n)
     } else {
       if (loadObject(objPtr) ne exp) false
       else {
@@ -121,7 +117,7 @@ private object LazyVals {
   @alwaysinline
   def get(bitmap: RawPtr): Long = {
     if (!isMultithreadingEnabled) Intrinsics.loadLong(bitmap)
-    else atomic_load_llong(bitmap, memory_order_acquire)
+    else atomicLoadLong(bitmap, MemoryOrder.Acquire)
   }
 
 }

@@ -38,16 +38,20 @@ private[codegen] final case class MemoryLayout(
   /** Offsets in bytes, from the start of the object, of raw pointer fields. */
   private[codegen] def rawPointerFieldsOffsets: Seq[Int] =
     tys.collect {
-      case MemoryLayout.PositionedType(nir.Type.Ptr, offset) => offset.toInt
+      case MemoryLayout.PositionedType(
+            nir.Type.Ptr |
+            nir.Type.StructValue(
+              nir.Type.Ptr :: nir.Type.ArrayValue(nir.Type.Byte, _) :: Nil
+            ),
+            offset
+          ) =>
+        offset.toInt
     }
 
   /** A list of offsets pointing to all inner reference types excluding object
    *  header from the start of the object address.
    */
-  def fieldOffsets(implicit meta: Metadata): Seq[Long] =
-    tys
-      .dropWhile(_.ty == meta.layouts.ObjectHeader.layout)
-      .map(_.offset)
+  def fieldOffsets: Seq[Long] = tys.drop(1).map(_.offset)
 }
 
 private[scalanative] object MemoryLayout {
@@ -100,6 +104,23 @@ private[scalanative] object MemoryLayout {
         unsupported(s"alignment $ty")
     }
 
+  /** Alignment of fields, array elements and stack slots. Atomic operations
+   *  need 64-bit values to be 8-byte aligned, more than the i386 System V ABI
+   *  does.
+   */
+  def variableAlignmentOf(ty: nir.Type, compressedRefs: Boolean = false)(implicit
+      platform: PlatformInfo
+  ): Long =
+    ty match {
+      case nir.Type.Long | nir.Type.Double => BYTES_IN_LONG
+      case nir.Type.ArrayValue(ty, _) => variableAlignmentOf(ty, compressedRefs)
+      case nir.Type.StructValue(tys)  =>
+        tys.foldLeft(1L)((max, ty) =>
+          max.max(variableAlignmentOf(ty, compressedRefs))
+        )
+      case _ => alignmentOf(ty, compressedRefs)
+    }
+
   /** Alignment assumed by loads and stores, raw pointers to 64-bit values are
    *  not guaranteed to be 8-byte aligned on 32-bit targets.
    */
@@ -135,7 +156,10 @@ private[scalanative] object MemoryLayout {
     MemoryLayout(align(offset, maxAlign), pos.toSeq)
   }
 
-  def ofAlignedFields(
+  /** The layout of an object, padded explicitly where LLVM would align a field
+   *  less than required.
+   */
+  def ofFields(
       fields: Seq[Field],
       compressedRefs: Boolean = false
   )(implicit platform: PlatformInfo, meta: Metadata): MemoryLayout = {
@@ -166,9 +190,9 @@ private[scalanative] object MemoryLayout {
     }
 
     def addField(ty: nir.Type, fieldAlignment: Option[Int] = None): Unit = {
-      val alignment = fieldAlignment
-        .map(_.toLong)
-        .getOrElse(alignmentOf(ty, compressedRefs))
+      val required = variableAlignmentOf(ty, compressedRefs)
+      if (required > alignmentOf(ty, compressedRefs)) addPadding(required.toInt)
+      val alignment = fieldAlignment.fold(required)(required.max(_))
       maxAlign = maxAlign.max(alignment)
 
       offset = align(offset, alignment)
