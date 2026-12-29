@@ -73,6 +73,11 @@ bool scalanative_GC_get_explicit_pinned_regions(uint64_t *outPermanentRegions,
 bool scalanative_GC_get_alloc_stall_summary(uint64_t *outFields,
                                             size_t fieldCount);
 
+// Lock-free 1-ns memory pressure gauge in permille [0..1000] for elastic
+// application admission control (0..899 normal/yellow, 900..1000 Redline at
+// heap ceiling; returns 0 on collectors without pressure telemetry).
+uint32_t scalanative_GC_get_memory_pressure_permille(void);
+
 // Streaming HPROF 1.0.2 binary heap snapshot flags & entry point (supported by
 // Helix GC on MMU platforms; returns false on collectors without HPROF dump
 // support or NO_MMU embedded builds).

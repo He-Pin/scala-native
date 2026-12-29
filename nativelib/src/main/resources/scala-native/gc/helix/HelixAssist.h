@@ -73,4 +73,11 @@ bool HelixAssist_TryHelpActiveGC(HelixHeap *heap);
 // Returns the number of assist slices completed.
 uint32_t HelixAssist_HelpWithinBudget(HelixHeap *heap, uint64_t budgetUs);
 
+// Redline 1:1 Pace-to-Reclaim slow-path mutator assist: bypasses the 50%
+// sliding-window leaky-bucket cap strictly when the heap is at ceiling in
+// `HELIX_PRESSURE_REDLINE` (`growableR == 0 && freeR <= 2 * reserveR`),
+// performing up to `maxSlices` bounded micro-slices while still polling
+// `HelixSynchronizer_stopThreads` every 16 objects (zero TTSP inflation).
+uint32_t HelixAssist_PaceRedlineSlowPath(HelixHeap *heap, uint32_t maxSlices);
+
 #endif // HELIX_ASSIST_H

@@ -534,6 +534,7 @@ void test_satb_fallback_and_cumulative_yc_csv_telemetry(void);
 void test_stall_unmanaged_assist_cap_and_deferred_special_hash_rebuild(void);
 void test_span_overflow_o1_pop_stw_relaxed_mark_and_neon_masks(void);
 void test_continuous_cpu_capacity_and_oversubscription_scaling(void);
+void test_elastic_square_wave_pacing_membalancer_pi_and_redline_snapback(void);
 
 typedef struct HelixTestMockFrame {
     size_t pc;

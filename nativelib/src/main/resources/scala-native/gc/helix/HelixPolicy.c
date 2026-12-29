@@ -2920,4 +2920,300 @@ uint32_t HelixPolicy_ConstructGroupsFlat(
 }
 #endif // !HELIX_POLICY_NO_GROUPING
 
+// =============================================================================
+// Elastic Square-Wave Pacing, MemBalancer PI & Redline Backpressure Policy
+// =============================================================================
+uint64_t HelixPolicy_Isqrt64(uint64_t n) {
+    uint64_t rem = n;
+    uint64_t res = 0ULL;
+    for (int shift = 62; shift >= 0; shift -= 2) {
+        uint64_t bit = 1ULL << (uint32_t)shift;
+        if (rem >= res + bit) {
+            rem -= res + bit;
+            res = (res >> 1) + bit;
+        } else {
+            res >>= 1;
+        }
+    }
+    return res;
+}
+
+uint64_t HelixPolicy_ActiveBurstElapsedNs(uint64_t nowNs, uint64_t lastGcEndNs,
+                                          uint64_t burstStartNs,
+                                          uint64_t minWindowNs) {
+    uint64_t floorWin =
+        minWindowNs > 0ULL ? minWindowNs : HELIX_ELASTIC_MIN_BURST_WINDOW_NS;
+    uint64_t anchor = burstStartNs > lastGcEndNs ? burstStartNs : lastGcEndNs;
+    if (nowNs <= anchor) {
+        return floorWin;
+    }
+    uint64_t elapsed = nowNs - anchor;
+    return elapsed < floorWin ? floorWin : elapsed;
+}
+
+void HelixPolicy_UpdatePulseEnvelope(HelixPulseEnvelope *env,
+                                     uint64_t instRateBps,
+                                     uint32_t holdWindowTicks,
+                                     uint32_t freeHostMemPermille,
+                                     uint32_t muzzyBypassFloorPm) {
+    if (env == NULL) {
+        return;
+    }
+    uint64_t prev = env->envRateBps;
+    if (instRateBps >= prev) {
+        uint64_t diff = instRateBps - prev;
+        uint64_t add = (diff <= (UINT64_MAX / 3ULL))
+                           ? ((diff * 3ULL) >> 2)
+                           : ((diff >> 1) + (diff >> 2));
+        env->envRateBps = prev + add;
+        env->holdTicks =
+            (freeHostMemPermille >= muzzyBypassFloorPm) ? holdWindowTicks : 0U;
+    } else if (freeHostMemPermille < muzzyBypassFloorPm) {
+        env->holdTicks = 0U;
+        uint64_t diff = prev - instRateBps;
+        uint64_t keep = (diff <= (UINT64_MAX / 7ULL)) ? ((diff * 7ULL) >> 3)
+                                                      : (diff - (diff >> 3));
+        env->envRateBps = instRateBps + keep;
+    } else if (env->holdTicks > 0U) {
+        env->holdTicks--;
+    } else {
+        uint64_t diff = prev - instRateBps;
+        uint64_t keep = (diff <= (UINT64_MAX / 7ULL)) ? ((diff * 7ULL) >> 3)
+                                                      : (diff - (diff >> 3));
+        env->envRateBps = instRateBps + keep;
+    }
+}
+
+uint32_t HelixPolicy_RollingMax4U32(uint32_t s0, uint32_t s1, uint32_t s2,
+                                    uint32_t s3) {
+    uint32_t m01 = s0 >= s1 ? s0 : s1;
+    uint32_t m23 = s2 >= s3 ? s2 : s3;
+    return m01 >= m23 ? m01 : m23;
+}
+
+uint32_t HelixPolicy_ComputeMemBalancerBaseRegions(
+    uint32_t liveOldR, uint64_t envPromoBps, uint64_t oldScanRateBps,
+    uint32_t targetCpuPermille, uint32_t reserveR, uint32_t nurseryR) {
+    uint64_t effLive = liveOldR > 4U ? (uint64_t)liveOldR : 4ULL;
+    uint64_t safeScan =
+        oldScanRateBps > 0ULL ? oldScanRateBps : ((uint64_t)256ULL << 20);
+    uint64_t safeTarget =
+        targetCpuPermille > 0U
+            ? (targetCpuPermille <= 1000U ? (uint64_t)targetCpuPermille
+                                          : 1000ULL)
+            : 100ULL;
+    uint64_t scaledPromo = (envPromoBps <= (UINT64_MAX / 1000ULL))
+                               ? (envPromoBps * 1000ULL)
+                               : ((envPromoBps / 1000ULL) * 1000000ULL);
+    uint64_t denom = (safeScan <= (UINT64_MAX / safeTarget))
+                         ? (safeScan * safeTarget)
+                         : UINT64_MAX;
+    if (denom == 0ULL) {
+        denom = 1ULL;
+    }
+    uint64_t liveSq = effLive * effLive;
+    uint64_t q = scaledPromo / denom;
+    uint64_t r = scaledPromo % denom;
+    uint64_t radicand;
+    if (liveSq > 0ULL && q > (UINT64_MAX / liveSq)) {
+        radicand = UINT64_MAX;
+    } else {
+        uint64_t term1 = liveSq * q;
+        uint64_t term2 = (r == 0ULL) ? 0ULL
+                                     : ((liveSq <= (UINT64_MAX / r))
+                                            ? ((liveSq * r) / denom)
+                                            : ((liveSq / denom) * r));
+        radicand = (UINT64_MAX - term1 < term2) ? UINT64_MAX : (term1 + term2);
+    }
+    uint64_t sqrtHeadroom = HelixPolicy_Isqrt64(radicand);
+    uint64_t total = (uint64_t)liveOldR + sqrtHeadroom + (uint64_t)reserveR +
+                     (uint64_t)nurseryR;
+    return total > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)total;
+}
+
+uint32_t HelixPolicy_StepElasticSoftMaxPi(
+    int32_t *ioIntegralPermille, uint32_t baseRegions, uint32_t minRegions,
+    uint32_t ceilingRegions, uint32_t tcpPermille, uint32_t targetPermille) {
+    uint32_t minR = minRegions > 0U ? minRegions : 1U;
+    uint32_t ceilR = ceilingRegions >= minR ? ceilingRegions : minR;
+    int64_t curI =
+        (ioIntegralPermille != NULL) ? (int64_t)(*ioIntegralPermille) : 0LL;
+    if (curI < (int64_t)HELIX_ELASTIC_PI_INTEGRAL_MIN_PM) {
+        curI = (int64_t)HELIX_ELASTIC_PI_INTEGRAL_MIN_PM;
+    } else if (curI > (int64_t)HELIX_ELASTIC_PI_INTEGRAL_MAX_PM) {
+        curI = (int64_t)HELIX_ELASTIC_PI_INTEGRAL_MAX_PM;
+    }
+    uint32_t clampedTcp = tcpPermille > 10000U ? 10000U : tcpPermille;
+    uint32_t clampedTgt =
+        targetPermille == 0U
+            ? 100U
+            : (targetPermille > 1000U ? 1000U : targetPermille);
+    int64_t err = (int64_t)clampedTcp - (int64_t)clampedTgt;
+    int64_t propPm = err / 2LL;
+    if (propPm < -250LL) {
+        propPm = -250LL;
+    } else if (propPm > 1000LL) {
+        propPm = 1000LL;
+    }
+    int64_t candI = curI + (err / 8LL);
+    if (candI < (int64_t)HELIX_ELASTIC_PI_INTEGRAL_MIN_PM) {
+        candI = (int64_t)HELIX_ELASTIC_PI_INTEGRAL_MIN_PM;
+    } else if (candI > (int64_t)HELIX_ELASTIC_PI_INTEGRAL_MAX_PM) {
+        candI = (int64_t)HELIX_ELASTIC_PI_INTEGRAL_MAX_PM;
+    }
+    int64_t gainPm = 1000LL + propPm + candI;
+    if (gainPm < 500LL) {
+        gainPm = 500LL;
+    } else if (gainPm > 2500LL) {
+        gainPm = 2500LL;
+    }
+    uint64_t rawTarget64 = ((uint64_t)baseRegions * (uint64_t)gainPm) / 1000ULL;
+    int64_t nextI;
+    if (minR == ceilR || (rawTarget64 >= (uint64_t)ceilR && err > 0LL) ||
+        (rawTarget64 <= (uint64_t)minR && err < 0LL)) {
+        nextI = curI;
+    } else {
+        nextI = candI;
+    }
+    if (ioIntegralPermille != NULL) {
+        *ioIntegralPermille = (int32_t)nextI;
+    }
+    if (rawTarget64 < (uint64_t)minR) {
+        return minR;
+    }
+    if (rawTarget64 > (uint64_t)ceilR) {
+        return ceilR;
+    }
+    return (uint32_t)rawTarget64;
+}
+
+HelixPressureZone HelixPolicy_ClassifyPressureZone(uint32_t freeR,
+                                                   uint32_t reserveR,
+                                                   uint32_t runwayR,
+                                                   uint32_t growableR) {
+    uint64_t twoRes = (uint64_t)reserveR * 2ULL;
+    if (growableR == 0U && (uint64_t)freeR <= twoRes) {
+        return HELIX_PRESSURE_REDLINE;
+    }
+    uint64_t yellowThresh = (uint64_t)reserveR + (uint64_t)runwayR;
+    if ((uint64_t)freeR <= yellowThresh) {
+        return HELIX_PRESSURE_YELLOW;
+    }
+    return HELIX_PRESSURE_GREEN;
+}
+
+uint32_t HelixPolicy_ComputeMemoryPressurePermille(uint32_t committedR,
+                                                   uint32_t maxEffectiveR,
+                                                   uint32_t freeR,
+                                                   uint32_t reserveR) {
+    uint32_t cap = maxEffectiveR > committedR ? maxEffectiveR : committedR;
+    if (cap == 0U) {
+        return 0U;
+    }
+    uint32_t clampedFree = freeR > committedR ? committedR : freeR;
+    uint32_t usedR = committedR - clampedFree;
+    uint32_t basePm = (uint32_t)(((uint64_t)usedR * 1000ULL) / (uint64_t)cap);
+    if (basePm > 1000U) {
+        basePm = 1000U;
+    }
+    uint32_t growableR =
+        maxEffectiveR > committedR ? (maxEffectiveR - committedR) : 0U;
+    if (growableR == 0U) {
+        uint64_t twoRes = (uint64_t)reserveR * 2ULL;
+        if ((uint64_t)clampedFree <= (uint64_t)reserveR) {
+            return 1000U;
+        }
+        if ((uint64_t)clampedFree <= twoRes && reserveR > 0U) {
+            uint64_t rem = twoRes - (uint64_t)clampedFree;
+            uint32_t redPm =
+                900U + (uint32_t)((rem * 100ULL) / (uint64_t)reserveR);
+            if (redPm > 1000U) {
+                redPm = 1000U;
+            }
+            if (redPm > basePm) {
+                basePm = redPm;
+            }
+        }
+    }
+    return basePm;
+}
+
+uint32_t HelixPolicy_ComputeElasticYoungCSetCap(HelixPressureZone zone,
+                                                uint32_t freeR,
+                                                uint32_t reserveR,
+                                                uint32_t estSurvPermille) {
+    uint32_t usableToSpace = freeR > reserveR ? (freeR - reserveR) : 0U;
+    if (usableToSpace == 0U) {
+        return 0U;
+    }
+    if (zone == HELIX_PRESSURE_REDLINE) {
+        return usableToSpace;
+    }
+    uint32_t surv = estSurvPermille < 100U
+                        ? 100U
+                        : (estSurvPermille > 1000U ? 1000U : estSurvPermille);
+    uint64_t cap64 = ((uint64_t)usableToSpace * 1000ULL) / (uint64_t)surv;
+    return cap64 > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)cap64;
+}
+
+HelixAllocEscalationAction
+HelixPolicy_ChooseElasticAllocEscalation(const HelixAllocEscalationInput *in,
+                                         uint64_t entryReclaimEpoch,
+                                         uint64_t curReclaimEpoch) {
+    if (in == NULL) {
+        return HELIX_ESCALATE_FULL_STW;
+    }
+    HelixAllocEscalationAction baseAct = HelixPolicy_ChooseAllocEscalation(in);
+    if (baseAct == HELIX_ESCALATE_FULL_STW &&
+        curReclaimEpoch > entryReclaimEpoch) {
+        return HELIX_ESCALATE_STALL_NORMAL;
+    }
+    return baseAct;
+}
+
+void HelixPolicy_UpdateYoungSurvivalMetricsElastic(
+    uint64_t prevYoungCount, uint64_t prevEwma, uint64_t prevPeak,
+    uint32_t *ioCleanLowStreak, uint32_t stalledMutators, uint32_t csetCount,
+    size_t regionSize, uint64_t copiedBytes, uint32_t emergencyPinnedYoung,
+    uint64_t emergencyPinnedUsedBytes, uint32_t *outInstPermille,
+    uint64_t *outNextEwma, uint64_t *outNextPeak) {
+    uint32_t instPm = 0U;
+    uint64_t nextEwma = prevEwma;
+    uint64_t nextPeak = prevPeak;
+    HelixPolicy_UpdateYoungSurvivalMetrics(
+        prevYoungCount, prevEwma, prevPeak, csetCount, regionSize, copiedBytes,
+        emergencyPinnedYoung, emergencyPinnedUsedBytes, &instPm, &nextEwma,
+        &nextPeak);
+
+    uint32_t streak = (ioCleanLowStreak != NULL) ? (*ioCleanLowStreak) : 0U;
+    if (emergencyPinnedYoung == 0U && stalledMutators == 0U &&
+        csetCount >= 4U && prevYoungCount > 0ULL &&
+        ((uint64_t)instPm * 2ULL) < prevPeak) {
+        streak = (streak < UINT32_MAX) ? (streak + 1U) : UINT32_MAX;
+        if (streak >= 2U) {
+            uint64_t healed = (prevPeak + (uint64_t)instPm) >> 1;
+            if (healed < (uint64_t)instPm) {
+                healed = (uint64_t)instPm;
+            }
+            if (healed < nextPeak) {
+                nextPeak = healed;
+            }
+        }
+    } else {
+        streak = 0U;
+    }
+    if (ioCleanLowStreak != NULL) {
+        *ioCleanLowStreak = streak;
+    }
+    if (outInstPermille != NULL) {
+        *outInstPermille = instPm;
+    }
+    if (outNextEwma != NULL) {
+        *outNextEwma = nextEwma;
+    }
+    if (outNextPeak != NULL) {
+        *outNextPeak = nextPeak;
+    }
+}
+
 #endif // defined(SCALANATIVE_GC_HELIX)

@@ -3600,6 +3600,47 @@ final_mark_in_stw:;
         nextEstNs = 100000ULL;
     atomic_store_explicit(&heap->estimatedOldGcNs, nextEstNs,
                           memory_order_relaxed);
+    if (elapsedSec > 1e-4) {
+        uint64_t liveOldRNow =
+            atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
+            atomic_load_explicit(&heap->humongousRegionCount,
+                                 memory_order_relaxed);
+        uint64_t rootBytes = atomic_load_explicit(&heap->lastStwRootScanBytes,
+                                                  memory_order_relaxed);
+        uint64_t scannedBytes =
+            liveOldRNow * (uint64_t)heap->regionSize + rootBytes;
+        double instScanBps = (double)scannedBytes / elapsedSec;
+        uint64_t clampedScanBps =
+            instScanBps < (double)((uint64_t)16ULL << 20)
+                ? ((uint64_t)16ULL << 20)
+                : (instScanBps > (double)((uint64_t)64ULL << 30)
+                       ? ((uint64_t)64ULL << 30)
+                       : (uint64_t)instScanBps);
+        uint64_t prevScanBps =
+            atomic_load_explicit(&heap->oldScanRateBps, memory_order_relaxed);
+        uint64_t nextScanBps =
+            completedBefore == 0ULL
+                ? clampedScanBps
+                : ((prevScanBps * 3ULL + clampedScanBps) >> 2);
+        atomic_store_explicit(&heap->oldScanRateBps, nextScanBps,
+                              memory_order_relaxed);
+        uint64_t curPromoBps =
+            atomic_load_explicit(&heap->promotionRateBps, memory_order_relaxed);
+        if (curPromoBps > 0ULL) {
+            uint64_t consPm64 = (curPromoBps * 1000ULL) /
+                                (nextScanBps > 0ULL ? nextScanBps : 1ULL);
+            uint32_t consPm =
+                consPm64 < 50ULL
+                    ? 50U
+                    : (consPm64 > 2000ULL ? 2000U : (uint32_t)consPm64);
+            uint32_t rIdx =
+                atomic_fetch_add_explicit(&heap->memCtrl.consMarkRingIdx, 1U,
+                                          memory_order_relaxed) &
+                3U;
+            atomic_store_explicit(&heap->memCtrl.consMarkRingPm[rIdx], consPm,
+                                  memory_order_relaxed);
+        }
+    }
 
     // Hold youngGcBlocked while shrinking free tail regions so no co-running
     // Young GC observes a concurrently shrinking committedRegions limit.

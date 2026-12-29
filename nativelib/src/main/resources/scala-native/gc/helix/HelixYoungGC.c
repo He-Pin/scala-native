@@ -2699,6 +2699,36 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     HelixAssist_ComputeYoungWeightedBudget(
         heap, committed, availFreeNow, growableR, reserveR, &maxYoungCSet,
         &estSurvForReserve, &toSpaceBudgetCap, &weightedBudget);
+    if (committed >= 16U &&
+        HelixPolicy_ClassifyPressureZone(availFreeNow, reserveR, reserveR,
+                                         growableR) == HELIX_PRESSURE_REDLINE) {
+        uint64_t yCnt =
+            atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed);
+        uint64_t peakSurvPm = atomic_load_explicit(
+            &heap->youngSurvivalPeakPermille, memory_order_relaxed);
+        uint64_t ewmaSurvPm = atomic_load_explicit(&heap->youngSurvivalPermille,
+                                                   memory_order_relaxed);
+        // Engage worst-case 1000-permille Redline micro-CSet strictly on cold
+        // start (`yCnt < 2`) or empirically high-survival / recently-aborted
+        // waves (`peakSurvPm >= 500 || ewmaSurvPm >= 350`), preserving full
+        // dead-nursery sweep throughput on low-survival ephemeral bursts.
+        if (yCnt < 2ULL || peakSurvPm >= 500ULL || ewmaSurvPm >= 350ULL) {
+            uint32_t redCap = HelixPolicy_ComputeElasticYoungCSetCap(
+                HELIX_PRESSURE_REDLINE, availFreeNow, reserveR, 1000U);
+            if (redCap >= 1U && maxYoungCSet > redCap) {
+                maxYoungCSet = redCap;
+            }
+            estSurvForReserve = 1.0;
+            if (weightedBudget.applyWeightedCap) {
+                weightedBudget.edenWeightPm = 1000U;
+                weightedBudget.survivorAge1WeightPm = 1000U;
+                weightedBudget.survivorAgedWeightPm = 1000U;
+                weightedBudget.resEdenWeightPm = 1000U;
+                weightedBudget.resSurvAge1WeightPm = 1000U;
+                weightedBudget.resSurvAgedWeightPm = 1000U;
+            }
+        }
+    }
 
     bool needPartialWeighted = false;
     uint64_t edenBudgetMilliR = 0ULL;
@@ -3455,13 +3485,19 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     uint64_t prevYoungCount =
         atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed);
     uint64_t prevYoungNs = heap->lastYoungGcTimeNs;
+    uint64_t burstStartNs = atomic_exchange_explicit(
+        &heap->youngBurstStartNs, 0ULL, memory_order_acq_rel);
     uint64_t youngIntervalNs =
         (prevYoungCount > 0ULL && prevYoungNs > 0ULL && nowNs > prevYoungNs)
             ? (nowNs - prevYoungNs)
             : UINT64_MAX;
-    double elapsedSec = (prevYoungNs > 0ULL && nowNs > prevYoungNs)
-                            ? ((double)(nowNs - prevYoungNs) / 1e9)
-                            : 0.0;
+    uint64_t activeBurstNs = (prevYoungNs > 0ULL && nowNs > prevYoungNs)
+                                 ? HelixPolicy_ActiveBurstElapsedNs(
+                                       nowNs, prevYoungNs, burstStartNs,
+                                       HELIX_ELASTIC_MIN_BURST_WINDOW_NS)
+                                 : 0ULL;
+    double elapsedSec =
+        activeBurstNs > 0ULL ? ((double)activeBurstNs / 1e9) : 0.0;
     heap->lastYoungGcTimeNs = nowNs;
     HelixHeap_NoteEcoActivity(heap, nowNs, youngIntervalNs, false);
     uint64_t copiedBytes =
@@ -3495,13 +3531,30 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 }
             }
         }
+        uint32_t envFreeHostPm = atomic_load_explicit(
+            &heap->memCtrl.freeHostMemPermille, memory_order_relaxed);
+        uint64_t instPromoU64 = instPromo > 0.0 ? (uint64_t)instPromo : 0ULL;
+        HelixPulseEnvelope promoEnv = {
+            .envRateBps = atomic_load_explicit(&heap->memCtrl.promoEnvRateBps,
+                                               memory_order_relaxed),
+            .holdTicks = atomic_load_explicit(&heap->memCtrl.pulseHoldTicks,
+                                              memory_order_relaxed),
+            .reserved0 = 0U};
+        HelixPolicy_UpdatePulseEnvelope(
+            &promoEnv, instPromoU64, HELIX_PULSE_DEFAULT_HOLD_TICKS,
+            envFreeHostPm, HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE);
+        atomic_store_explicit(&heap->memCtrl.promoEnvRateBps,
+                              promoEnv.envRateBps, memory_order_relaxed);
         double prevRate = (double)atomic_load_explicit(&heap->promotionRateBps,
                                                        memory_order_relaxed);
         double blended = prevYoungCount == 0
                              ? instPromo
                              : (prevRate * 0.7 + instPromo * 0.3);
-        atomic_store_explicit(&heap->promotionRateBps,
-                              blended > 0.0 ? (uint64_t)blended : 0ULL,
+        uint64_t nextPromoBps = blended > 0.0 ? (uint64_t)blended : 0ULL;
+        if (promoEnv.envRateBps > nextPromoBps) {
+            nextPromoBps = promoEnv.envRateBps;
+        }
+        atomic_store_explicit(&heap->promotionRateBps, nextPromoBps,
                               memory_order_relaxed);
 
         uint64_t curAllocR = atomic_load_explicit(&heap->youngAllocatedRegions,
@@ -3513,14 +3566,31 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         if (deltaR > 0ULL) {
             double instAllocBps =
                 (double)deltaR * (double)heap->regionSize / elapsedSec;
+            uint64_t instAllocU64 =
+                instAllocBps > 0.0 ? (uint64_t)instAllocBps : 0ULL;
+            HelixPulseEnvelope allocEnv = {
+                .envRateBps = atomic_load_explicit(
+                    &heap->memCtrl.allocEnvRateBps, memory_order_relaxed),
+                .holdTicks = promoEnv.holdTicks,
+                .reserved0 = 0U};
+            HelixPolicy_UpdatePulseEnvelope(
+                &allocEnv, instAllocU64, HELIX_PULSE_DEFAULT_HOLD_TICKS,
+                envFreeHostPm, HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE);
+            atomic_store_explicit(&heap->memCtrl.allocEnvRateBps,
+                                  allocEnv.envRateBps, memory_order_relaxed);
+            atomic_store_explicit(&heap->memCtrl.pulseHoldTicks,
+                                  allocEnv.holdTicks, memory_order_relaxed);
             double prevAllocBps = (double)atomic_load_explicit(
                 &heap->youngAllocRateBps, memory_order_relaxed);
             double blendedAlloc =
                 prevYoungCount == 0 ? instAllocBps
                                     : (prevAllocBps * 0.6 + instAllocBps * 0.4);
-            atomic_store_explicit(&heap->youngAllocRateBps,
-                                  blendedAlloc > 0.0 ? (uint64_t)blendedAlloc
-                                                     : 0ULL,
+            uint64_t nextAllocBps =
+                blendedAlloc > 0.0 ? (uint64_t)blendedAlloc : 0ULL;
+            if (allocEnv.envRateBps > nextAllocBps) {
+                nextAllocBps = allocEnv.envRateBps;
+            }
+            atomic_store_explicit(&heap->youngAllocRateBps, nextAllocBps,
                                   memory_order_relaxed);
         }
     }
@@ -3543,10 +3613,16 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             &heap->youngSurvivalPeakPermille, memory_order_relaxed);
         uint64_t nextEwma = prevEwma;
         uint64_t nextPeak = prevPeak;
-        HelixPolicy_UpdateYoungSurvivalMetrics(
-            prevYoungCount, prevEwma, prevPeak, csetCount, heap->regionSize,
-            copiedBytes, emergencyPinnedYoung, emergencyPinnedUsedBytes,
-            &instSurvPermille, &nextEwma, &nextPeak);
+        uint32_t cleanLowStreak = atomic_load_explicit(
+            &heap->youngCleanLowSurvStreak, memory_order_relaxed);
+        uint32_t curStalled = (uint32_t)atomic_load_explicit(
+            &heap->stalledMutators, memory_order_relaxed);
+        HelixPolicy_UpdateYoungSurvivalMetricsElastic(
+            prevYoungCount, prevEwma, prevPeak, &cleanLowStreak, curStalled,
+            csetCount, heap->regionSize, copiedBytes, emergencyPinnedYoung,
+            emergencyPinnedUsedBytes, &instSurvPermille, &nextEwma, &nextPeak);
+        atomic_store_explicit(&heap->youngCleanLowSurvStreak, cleanLowStreak,
+                              memory_order_relaxed);
         atomic_store_explicit(&heap->youngSurvivalPermille, nextEwma,
                               memory_order_relaxed);
         atomic_store_explicit(&heap->youngSurvivalPeakPermille, nextPeak,

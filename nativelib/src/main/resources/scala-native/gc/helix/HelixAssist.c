@@ -734,4 +734,61 @@ uint32_t HelixAssist_HelpWithinBudget(HelixHeap *heap, uint64_t budgetUs) {
     return slices;
 }
 
+uint32_t HelixAssist_PaceRedlineSlowPath(HelixHeap *heap, uint32_t maxSlices) {
+    if (heap == NULL || maxSlices == 0U) {
+        return 0U;
+    }
+    MutatorThread *self = currentMutatorThread;
+    if (self == NULL ||
+        atomic_load_explicit(&self->state, memory_order_relaxed) !=
+            GC_MutatorThreadState_Managed) {
+        return 0U;
+    }
+    if (maxSlices > 8U) {
+        maxSlices = 8U;
+    }
+    uint32_t done = 0U;
+    while (done < maxSlices) {
+        if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                          memory_order_acquire))) {
+            scalanative_GC_yield();
+            break;
+        }
+        bool yOpen =
+            atomic_load_explicit(&heap->youngAssistOpen, memory_order_acquire);
+        bool eOpen = atomic_load_explicit(&heap->oldEvacAssistOpen,
+                                          memory_order_acquire);
+        bool mOpen = atomic_load_explicit(&heap->oldMarkAssistOpen,
+                                          memory_order_acquire);
+        if (!yOpen && !eOpen && !mOpen) {
+            break;
+        }
+        uint64_t sliceStartNs = Time_current_nanos();
+        bool didWork = false;
+        if (yOpen) {
+            didWork = assistYoungSlice(heap);
+        }
+        if (!didWork && eOpen &&
+            !UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                           memory_order_acquire))) {
+            didWork = assistOldEvacSlice(heap);
+        }
+        if (!didWork && mOpen &&
+            !UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                           memory_order_acquire))) {
+            didWork = assistOldMarkSlice(heap);
+        }
+        if (!didWork) {
+            break;
+        }
+        assistRecordCpu(heap, sliceStartNs);
+        done++;
+    }
+    if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                      memory_order_acquire))) {
+        scalanative_GC_yield();
+    }
+    return done;
+}
+
 #endif // defined(SCALANATIVE_GC_HELIX)

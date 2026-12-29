@@ -435,6 +435,8 @@ void HelixVerify_ReleaseOrQuarantineBatch(HelixHeap *heap, const uint32_t *ids,
         }
         atomic_fetch_add_explicit(&heap->freeRegionCount, count,
                                   memory_order_release);
+        atomic_fetch_add_explicit(&heap->reclaimProgressEpoch, (uint64_t)count,
+                                  memory_order_release);
         mutex_unlock(&heap->regionLock);
         return;
     }
@@ -500,6 +502,8 @@ void HelixVerify_ReleaseOrQuarantineBatch(HelixHeap *heap, const uint32_t *ids,
             helixFreeBitmapAddLocked(heap, rId);
             atomic_fetch_add_explicit(&heap->freeRegionCount, 1U,
                                       memory_order_release);
+            atomic_fetch_add_explicit(&heap->reclaimProgressEpoch, 1ULL,
+                                      memory_order_release);
         }
         mutex_unlock(&heap->regionLock);
 
@@ -517,6 +521,8 @@ void HelixVerify_ReleaseOrQuarantineBatch(HelixHeap *heap, const uint32_t *ids,
                                   memory_order_release);
             helixFreeBitmapAddLocked(heap, evictedId);
             atomic_fetch_add_explicit(&heap->freeRegionCount, 1U,
+                                      memory_order_release);
+            atomic_fetch_add_explicit(&heap->reclaimProgressEpoch, 1ULL,
                                       memory_order_release);
             mutex_unlock(&heap->regionLock);
         }
@@ -562,6 +568,8 @@ uint32_t HelixVerify_FlushQuarantine(HelixHeap *heap) {
         helixFreeBitmapAddLocked(heap, rId);
     }
     atomic_fetch_add_explicit(&heap->freeRegionCount, n, memory_order_release);
+    atomic_fetch_add_explicit(&heap->reclaimProgressEpoch, (uint64_t)n,
+                              memory_order_release);
     mutex_unlock(&heap->regionLock);
     return n;
 }

@@ -816,10 +816,47 @@ static inline bool helix_hasRepeatedZeroReclaimOld(const HelixHeap *heap) {
                                 memory_order_acquire) >= 2U;
 }
 
+static inline void helix_maybePaceRedlineRefill(HelixHeap *heap) {
+    uint32_t commNow = HelixHeap_CommittedRegions(heap);
+    uint32_t softCeil = HelixMemoryControl_SoftMaxCeiling(&heap->memCtrl);
+    uint32_t maxEff = (softCeil > 0U && softCeil < heap->maxRegions)
+                          ? softCeil
+                          : heap->maxRegions;
+    uint32_t growableR = maxEff > commNow ? (maxEff - commNow) : 0U;
+    if (growableR != 0U) {
+        return;
+    }
+    uint32_t freeNow =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+    uint32_t reserveR = HelixHeap_MinFreeReserveRegions(heap);
+    if (HelixPolicy_ClassifyPressureZone(freeNow, reserveR, reserveR, 0U) ==
+        HELIX_PRESSURE_REDLINE) {
+        // Bypass the 50% leaky-bucket cap strictly in Redline so 120%..200%
+        // bursts pace mutator slow-path refills 1:1 with concurrent reclaim.
+        (void)HelixAssist_PaceRedlineSlowPath(heap, 2U);
+    }
+}
+
 static inline HelixAllocEscalationAction
-helix_chooseAllocEscalation(const HelixHeap *heap, uint32_t stalls,
-                            uint64_t entryOldTarget, bool forcedOldThisAlloc,
-                            bool canUseRecycledGaps) {
+helix_chooseAllocEscalation(const HelixHeap *heap, uint32_t *ioStalls,
+                            uint32_t *ioAttempt, uint64_t *ioLastReclaimEpoch,
+                            uint32_t *ioProgressBudget, uint64_t entryOldTarget,
+                            bool forcedOldThisAlloc, bool canUseRecycledGaps) {
+    uint64_t curReclaimEpoch =
+        atomic_load_explicit(&heap->reclaimProgressEpoch, memory_order_acquire);
+    uint64_t prevEpoch =
+        (ioLastReclaimEpoch != NULL) ? (*ioLastReclaimEpoch) : curReclaimEpoch;
+    if (curReclaimEpoch > prevEpoch && ioProgressBudget != NULL &&
+        *ioProgressBudget > 0U) {
+        (*ioProgressBudget)--;
+        *ioLastReclaimEpoch = curReclaimEpoch;
+        if (ioStalls != NULL && *ioStalls > 0U) {
+            (*ioStalls)--;
+        }
+        if (ioAttempt != NULL && *ioAttempt > 0U) {
+            (*ioAttempt)--;
+        }
+    }
     bool gcActiveOrPending = helix_isGcActiveOrOldPending(heap);
     uint64_t curOldCnt =
         atomic_load_explicit(&heap->oldGcCount, memory_order_acquire);
@@ -831,7 +868,7 @@ helix_chooseAllocEscalation(const HelixHeap *heap, uint32_t stalls,
     HelixAllocEscalationInput in = {
         .entryOldTarget = entryOldTarget,
         .curOldGcCount = curOldCnt,
-        .stalls = stalls,
+        .stalls = (ioStalls != NULL) ? (*ioStalls) : 0U,
         .activeStripes = stripes,
         .oldR = oldR,
         .gcActiveOrPending = gcActiveOrPending ? 1U : 0U,
@@ -843,7 +880,11 @@ helix_chooseAllocEscalation(const HelixHeap *heap, uint32_t stalls,
         .repeatedZeroReclaimOld =
             helix_hasRepeatedZeroReclaimOld(heap) ? 1U : 0U,
     };
-    return HelixPolicy_ChooseAllocEscalation(&in);
+    uint64_t gateEpoch = (ioProgressBudget != NULL && *ioProgressBudget == 0U)
+                             ? curReclaimEpoch
+                             : prevEpoch;
+    return HelixPolicy_ChooseElasticAllocEscalation(&in, gateEpoch,
+                                                    curReclaimEpoch);
 }
 
 static void handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
@@ -2216,7 +2257,11 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         }
 
         uint64_t medEntryOldTarget = helix_computeEntryOldTarget(heap);
+        uint64_t medLastReclaimEpoch = atomic_load_explicit(
+            &heap->reclaimProgressEpoch, memory_order_acquire);
+        uint32_t medProgressBudget = 64U;
         HelixCollector_CheckTriggers(heap);
+        helix_maybePaceRedlineRefill(heap);
         uint32_t medStalls = 0U;
         bool medForcedOld = false;
         int medFullsObserved = 0;
@@ -2240,7 +2285,8 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                 return directMem;
             }
             HelixAllocEscalationAction act = helix_chooseAllocEscalation(
-                heap, medStalls, medEntryOldTarget, medForcedOld, true);
+                heap, &medStalls, &attempt, &medLastReclaimEpoch,
+                &medProgressBudget, medEntryOldTarget, medForcedOld, true);
             if (act == HELIX_ESCALATE_STALL_NORMAL) {
                 medStalls++;
                 handleAllocationStall(heap, 1U, medEntryFull, true);
@@ -2401,7 +2447,11 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
     }
 
     uint64_t smallEntryOldTarget = helix_computeEntryOldTarget(heap);
+    uint64_t smallLastReclaimEpoch =
+        atomic_load_explicit(&heap->reclaimProgressEpoch, memory_order_acquire);
+    uint32_t smallProgressBudget = 64U;
     HelixCollector_CheckTriggers(heap);
+    helix_maybePaceRedlineRefill(heap);
 
     uint32_t smallStalls = 0U;
     bool smallForcedOld = false;
@@ -2435,7 +2485,8 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         }
 
         HelixAllocEscalationAction act = helix_chooseAllocEscalation(
-            heap, smallStalls, smallEntryOldTarget, smallForcedOld, true);
+            heap, &smallStalls, &attempt, &smallLastReclaimEpoch,
+            &smallProgressBudget, smallEntryOldTarget, smallForcedOld, true);
         if (act == HELIX_ESCALATE_STALL_NORMAL) {
             smallStalls++;
             handleAllocationStall(heap, 1U, smallEntryFull, true);
@@ -2704,7 +2755,11 @@ static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize,
     uint64_t pinEntryFull =
         atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
     uint64_t pinEntryOldTarget = helix_computeEntryOldTarget(heap);
+    uint64_t pinLastReclaimEpoch =
+        atomic_load_explicit(&heap->reclaimProgressEpoch, memory_order_acquire);
+    uint32_t pinProgressBudget = 64U;
     HelixCollector_CheckTriggers(heap);
+    helix_maybePaceRedlineRefill(heap);
     uint32_t pinStalls = 0U;
     bool pinForcedOld = false;
     int pinFullsObserved = 0;
@@ -2720,7 +2775,8 @@ static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize,
             return ptr;
 
         HelixAllocEscalationAction act = helix_chooseAllocEscalation(
-            heap, pinStalls, pinEntryOldTarget, pinForcedOld, false);
+            heap, &pinStalls, &attempt, &pinLastReclaimEpoch,
+            &pinProgressBudget, pinEntryOldTarget, pinForcedOld, false);
         if (act == HELIX_ESCALATE_STALL_NORMAL) {
             pinStalls++;
             handleAllocationStall(heap, 1U, pinEntryFull, false);
@@ -2959,7 +3015,11 @@ static void *allocRawPtrBoxMemory(HelixHeap *heap, size_t alignedSize) {
     uint64_t entryFull =
         atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
     uint64_t rawEntryOldTarget = helix_computeEntryOldTarget(heap);
+    uint64_t rawLastReclaimEpoch =
+        atomic_load_explicit(&heap->reclaimProgressEpoch, memory_order_acquire);
+    uint32_t rawProgressBudget = 64U;
     HelixCollector_CheckTriggers(heap);
+    helix_maybePaceRedlineRefill(heap);
     uint32_t stalls = 0U;
     bool rawForcedOld = false;
     int fullsObserved = 0;
@@ -2974,7 +3034,8 @@ static void *allocRawPtrBoxMemory(HelixHeap *heap, size_t alignedSize) {
             return ptr;
 
         HelixAllocEscalationAction act = helix_chooseAllocEscalation(
-            heap, stalls, rawEntryOldTarget, rawForcedOld, false);
+            heap, &stalls, &attempt, &rawLastReclaimEpoch, &rawProgressBudget,
+            rawEntryOldTarget, rawForcedOld, false);
         if (act == HELIX_ESCALATE_STALL_NORMAL) {
             stalls++;
             handleAllocationStall(heap, 1U, entryFull, false);

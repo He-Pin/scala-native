@@ -2507,6 +2507,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->youngAllocatedRegions, 0);
     atomic_init(&heap->lastYoungAllocatedRegions, 0);
     atomic_init(&heap->lastYoungPostRegions, 0U);
+    atomic_init(&heap->youngBurstStartNs, 0ULL);
     atomic_init(&heap->youngSurvivalPermille, 800ULL);
     atomic_init(&heap->youngSurvivalPeakPermille, 800ULL);
     atomic_init(&heap->youngSurvRetentionPermille, 750ULL);
@@ -2514,6 +2515,9 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->youngAllocRateBps, 0ULL);
     atomic_init(&heap->estimatedYoungGcNs, 1000000ULL);
     atomic_init(&heap->maxRecentYoungGcNs, 1000000ULL);
+    atomic_init(&heap->oldScanRateBps, (uint64_t)256ULL << 20);
+    atomic_init(&heap->reclaimProgressEpoch, 0ULL);
+    atomic_init(&heap->youngCleanLowSurvStreak, 0U);
     HelixPolicy_ClimberInit(&heap->youngClimber);
     atomic_init(&heap->youngClimberOffsetPermille, 0);
     atomic_init(&heap->lastYoungPinnedRegions, 0U);
@@ -3205,6 +3209,9 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         &heap->lastYoungPostRegions,
         atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed),
         memory_order_relaxed);
+    atomic_store_explicit(&heap->youngBurstStartNs, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&heap->youngCleanLowSurvStreak, 0U,
+                          memory_order_relaxed);
     atomic_store_explicit(&heap->youngFallbackPromoted, false,
                           memory_order_relaxed);
     uint64_t forkNowNs = Time_current_nanos();
@@ -3939,6 +3946,8 @@ static bool tryGrowLocked(HelixHeap *heap, uint32_t additionalRegions,
                           memory_order_release);
     atomic_fetch_add_explicit(&heap->freeRegionCount, add,
                               memory_order_release);
+    atomic_fetch_add_explicit(&heap->reclaimProgressEpoch, (uint64_t)add,
+                              memory_order_release);
     if (HelixMemoryControl_IsPretouchEnabled(&heap->memCtrl)) {
         uint64_t prevPacked = atomic_load_explicit(
             &heap->memCtrl.pretouchPendingRange, memory_order_relaxed);
@@ -4538,6 +4547,13 @@ helixTryAllocRegionFromHotMag(HelixHeap *heap, HelixActiveRegionPool *pool,
     if (newState == HELIX_REGION_YOUNG) {
         atomic_fetch_add_explicit(&heap->youngAllocatedRegions, 1,
                                   memory_order_relaxed);
+        if (atomic_load_explicit(&heap->youngBurstStartNs,
+                                 memory_order_relaxed) == 0ULL) {
+            uint64_t zeroNs = 0ULL;
+            (void)atomic_compare_exchange_strong_explicit(
+                &heap->youngBurstStartNs, &zeroNs, Time_current_nanos(),
+                memory_order_release, memory_order_relaxed);
+        }
     }
 
     atomic_fetch_sub_explicit(&mag->activePoppers, 1U, memory_order_seq_cst);
@@ -4915,6 +4931,13 @@ activate_region_locked:;
     if (newState == HELIX_REGION_YOUNG) {
         atomic_fetch_add_explicit(&heap->youngAllocatedRegions, 1,
                                   memory_order_relaxed);
+        if (atomic_load_explicit(&heap->youngBurstStartNs,
+                                 memory_order_relaxed) == 0ULL) {
+            uint64_t zeroNs = 0ULL;
+            (void)atomic_compare_exchange_strong_explicit(
+                &heap->youngBurstStartNs, &zeroNs, Time_current_nanos(),
+                memory_order_release, memory_order_relaxed);
+        }
     }
     if (pool != NULL &&
         stripeIdx <

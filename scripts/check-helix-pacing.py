@@ -410,9 +410,89 @@ def _load_helix_policy_lib() -> Tuple[ctypes.CDLL, str]:
     lib.HelixPolicy_ShouldPreferOldOnStall.restype = ctypes.c_bool
 
     lib.HelixPolicy_ChooseAllocEscalation.argtypes = [
-        ctypes.POINTER(_HelixAllocEscalationInputC),
+        ctypes.POINTER(_HelixAllocEscalationInputC)
     ]
     lib.HelixPolicy_ChooseAllocEscalation.restype = ctypes.c_int
+
+    class _HelixPulseEnvelopeC(ctypes.Structure):
+        _fields_ = [
+            ("envRateBps", ctypes.c_uint64),
+            ("holdTicks", ctypes.c_uint32),
+            ("reserved0", ctypes.c_uint32),
+        ]
+
+    lib._HelixPulseEnvelopeC = _HelixPulseEnvelopeC
+    lib.HelixPolicy_Isqrt64.argtypes = [ctypes.c_uint64]
+    lib.HelixPolicy_Isqrt64.restype = ctypes.c_uint64
+    lib.HelixPolicy_ActiveBurstElapsedNs.argtypes = [
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+    ]
+    lib.HelixPolicy_ActiveBurstElapsedNs.restype = ctypes.c_uint64
+    lib.HelixPolicy_UpdatePulseEnvelope.argtypes = [
+        ctypes.POINTER(_HelixPulseEnvelopeC),
+        ctypes.c_uint64,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    lib.HelixPolicy_UpdatePulseEnvelope.restype = None
+    lib.HelixPolicy_ComputeMemBalancerBaseRegions.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    lib.HelixPolicy_ComputeMemBalancerBaseRegions.restype = ctypes.c_uint32
+    lib.HelixPolicy_StepElasticSoftMaxPi.argtypes = [
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    lib.HelixPolicy_StepElasticSoftMaxPi.restype = ctypes.c_uint32
+    lib.HelixPolicy_ClassifyPressureZone.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    lib.HelixPolicy_ClassifyPressureZone.restype = ctypes.c_int
+    lib.HelixPolicy_ComputeElasticYoungCSetCap.argtypes = [
+        ctypes.c_int,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    lib.HelixPolicy_ComputeElasticYoungCSetCap.restype = ctypes.c_uint32
+    lib.HelixPolicy_ChooseElasticAllocEscalation.argtypes = [
+        ctypes.POINTER(_HelixAllocEscalationInputC),
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+    ]
+    lib.HelixPolicy_ChooseElasticAllocEscalation.restype = ctypes.c_int
+    lib.HelixPolicy_UpdateYoungSurvivalMetricsElastic.argtypes = [
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_size_t,
+        ctypes.c_uint64,
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.HelixPolicy_UpdateYoungSurvivalMetricsElastic.restype = None
 
     lib.HelixPolicy_ComputeNextTenuringThreshold.argtypes = [
         ctypes.POINTER(_HelixTenuringInputC)
@@ -2827,10 +2907,95 @@ def run_gate_b_scenarios() -> None:
             f"S10 {lbl}: 100%-live demand {demand} > toSpaceBudget {b_out.toSpaceBudgetCap}"
         )
 
+    # Scenario 11: Multi-Pulse 120%..200% Square-Wave, Post-Idle Dilution
+    # Immunity, Peak-Hold Valley, Redline Zero-Abort & <=99% 2-Cycle Snap-Back
+    assert _POLICY_LIB.HelixPolicy_Isqrt64((1 << 64) - 1) == 0xFFFFFFFF
+    # 30s idle + 100ms pulse: active window must measure 100ms, not 30.1s (301x dilution).
+    act_ns = int(
+        _POLICY_LIB.HelixPolicy_ActiveBurstElapsedNs(
+            30_100_000_000, 0, 30_000_000_000, 100_000
+        )
+    )
+    assert act_ns == 100_000_000, f"S11 active burst window diluted: {act_ns}"
+    env_c = _POLICY_LIB._HelixPulseEnvelopeC(envRateBps=0, holdTicks=0, reserved0=0)
+    pulse_bps = 2_000_000_000  # 2.0 GB/s (200% pulse)
+    _POLICY_LIB.HelixPolicy_UpdatePulseEnvelope(
+        ctypes.byref(env_c), pulse_bps, 3, 600, 240
+    )
+    assert env_c.envRateBps == (pulse_bps * 3) // 4 and env_c.holdTicks == 3
+    _POLICY_LIB.HelixPolicy_UpdatePulseEnvelope(
+        ctypes.byref(env_c), pulse_bps, 3, 600, 240
+    )
+    assert env_c.envRateBps >= (pulse_bps * 15) // 16  # >= 93.75% in 2 YGCs
+    peak_env = int(env_c.envRateBps)
+    # Valley drop with healthy host RAM holds peak across inter-pulse gap:
+    _POLICY_LIB.HelixPolicy_UpdatePulseEnvelope(ctypes.byref(env_c), 0, 3, 600, 240)
+    assert env_c.envRateBps == peak_env and env_c.holdTicks == 2
+    # Tight host RAM (< 240 permille) collapses holdTicks = 0 immediately:
+    _POLICY_LIB.HelixPolicy_UpdatePulseEnvelope(ctypes.byref(env_c), 0, 3, 120, 240)
+    assert env_c.holdTicks == 0 and env_c.envRateBps < peak_env
+    # Anti-windup PI saturation freeze at softMaxCeiling:
+    pi_i = ctypes.c_int32(0)
+    for _ in range(10):
+        sm = int(
+            _POLICY_LIB.HelixPolicy_StepElasticSoftMaxPi(
+                ctypes.byref(pi_i), 180, 32, 200, 350, 50
+            )
+        )
+        assert sm == 200
+    assert pi_i.value == 0, f"S11 anti-windup failed to freeze integral at ceiling: {pi_i.value}"
+    # Redline 1000-permille CSet cap & global reclaimProgressEpoch Full-STW gate:
+    z_red = int(_POLICY_LIB.HelixPolicy_ClassifyPressureZone(14, 8, 24, 0))
+    assert z_red == 2  # HELIX_PRESSURE_REDLINE
+    assert int(_POLICY_LIB.HelixPolicy_ComputeElasticYoungCSetCap(z_red, 14, 8, 150)) == 6
+    esc_prog = _HelixAllocEscalationInputC(
+        entryOldTarget=4,
+        curOldGcCount=5,
+        stalls=32,
+        activeStripes=4,
+        oldR=200,
+        gcActiveOrPending=1,
+        forcedOldThisAlloc=1,
+        hasUsableRecycledGaps=0,
+        repeatedZeroReclaimOld=2,
+    )
+    assert (
+        int(_POLICY_LIB.HelixPolicy_ChooseElasticAllocEscalation(ctypes.byref(esc_prog), 10, 14))
+        == HELIX_ESCALATE_STALL_NORMAL
+    )
+    assert (
+        int(_POLICY_LIB.HelixPolicy_ChooseElasticAllocEscalation(ctypes.byref(esc_prog), 10, 10))
+        == HELIX_ESCALATE_FULL_STW
+    )
+    # 2-cycle clean snap-back heals 850‰ overload scar at <=99% steady load in 4 cycles:
+    streak_c = ctypes.c_uint32(0)
+    inst_c = ctypes.c_uint32(0)
+    ewma_c = ctypes.c_uint64(400)
+    peak_c = ctypes.c_uint64(850)
+    reg_sz = 256 << 10
+    for _ in range(4):
+        _POLICY_LIB.HelixPolicy_UpdateYoungSurvivalMetricsElastic(
+            10,
+            ewma_c.value,
+            peak_c.value,
+            ctypes.byref(streak_c),
+            0,
+            16,
+            reg_sz,
+            (16 * reg_sz * 40) // 1000,
+            0,
+            0,
+            ctypes.byref(inst_c),
+            ctypes.byref(ewma_c),
+            ctypes.byref(peak_c),
+        )
+    assert peak_c.value <= 130, f"S11 scar healing too slow after 4 clean cycles: {peak_c.value}"
+
     print(
         "  [Gate B PASS] All 7 multi-cycle production DES scenarios + Scenario 8 "
         "WindowClimber + Scenario 9 scale-invariant stall escalation (8M/1C..128G/64C) "
-        "+ Scenario 10 large-heap cold-start calibration & To-Space slack (4G..64G) passed "
+        "+ Scenario 10 large-heap cold-start calibration & To-Space slack (4G..64G) "
+        "+ Scenario 11 multi-pulse 120%..200% square-wave & <=99% snap-back passed "
         f"(S2 Phase-4 preemptYGC={s2.preemptive_ygc_during_old_phase4} "
         f"[mark={s2.co_run_ygc_during_old_mark}], "
         f"Phase-4 hum={s2.humongous_during_old_phase4} "
