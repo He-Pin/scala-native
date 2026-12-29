@@ -182,6 +182,80 @@ static inline size_t HelixSwar_FirstNonZeroByte64(uint64_t w) {
 #endif
 }
 
+// Strict-aliasing-safe, endian-normalized 64-bit little-endian load/store:
+//   - Little-endian Clang/GCC/MSVC: lowers to a single unaligned 64-bit
+//     `mov`/`ldr`/`str`.
+//   - Big-endian & CBMC (`__CPROVER__`): packs/unpacks bytes `0..7` into bits
+//     `[8k..8k+7]` without taking `&w` stack addresses (staying well inside
+//     CBMC's default `--object-bits 8` budget while checking all 8 bounds).
+static inline uint64_t HelixSwar_LoadLE64(const uint8_t *p) {
+#if defined(__CPROVER__) ||                                                    \
+    (defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__))
+    return (uint64_t)p[0] | ((uint64_t)p[1] << 8U) | ((uint64_t)p[2] << 16U) |
+           ((uint64_t)p[3] << 24U) | ((uint64_t)p[4] << 32U) |
+           ((uint64_t)p[5] << 40U) | ((uint64_t)p[6] << 48U) |
+           ((uint64_t)p[7] << 56U);
+#else
+    uint64_t w;
+    HELIX_SWAR_MEMCPY(&w, p, sizeof(uint64_t));
+    return w;
+#endif
+}
+
+static inline void HelixSwar_StoreLE64(uint8_t *p, uint64_t w) {
+#if defined(__CPROVER__) ||                                                    \
+    (defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__))
+    p[0] = (uint8_t)w;
+    p[1] = (uint8_t)(w >> 8U);
+    p[2] = (uint8_t)(w >> 16U);
+    p[3] = (uint8_t)(w >> 24U);
+    p[4] = (uint8_t)(w >> 32U);
+    p[5] = (uint8_t)(w >> 40U);
+    p[6] = (uint8_t)(w >> 48U);
+    p[7] = (uint8_t)(w >> 56U);
+#else
+    HELIX_SWAR_MEMCPY(p, &w, sizeof(uint64_t));
+#endif
+}
+
+// Carry-free 64-bit SWAR byte-MSB packer (equivalent to x86 `pmovmskb` on 8
+// bytes): given `hiBits` with `(hiBits & ~0x8080808080808080ULL) == 0ULL`,
+// packs bit `8*k + 7` (`k in 0..7`) into bit `k` of the returned `uint8_t`.
+// Zero-carry invariant: `0x0002040810204081ULL == sum_{j=0..7} 2^{7j}`, and
+// since `gcd(8, 7) == 1`, all 64 partial-product exponents `(8i + 7) + 7j` for
+// `i, j in 0..7` are pairwise distinct, placing `[b_0..b_7]` into bits 56..63.
+static inline uint8_t HelixSwar_PackHighBits64(uint64_t hiBits) {
+    return (uint8_t)((hiBits * 0x0002040810204081ULL) >> 56U);
+}
+
+// Carry-free 64-bit SWAR non-zero byte bitmask: bit `k` (`0..7`) is 1 iff byte
+// `k` (bits `[8k..8k+7]`) of `w` is non-zero (`!= 0x00`).
+static inline uint8_t HelixSwar_ByteNonZeroMask64(uint64_t w) {
+    if (w == 0ULL) {
+        return 0U;
+    }
+    const uint64_t kLo7 = 0x7F7F7F7F7F7F7F7FULL;
+    const uint64_t kHi1 = 0x8080808080808080ULL;
+    uint64_t nzHi = (((w & kLo7) + kLo7) | w) & kHi1;
+    return HelixSwar_PackHighBits64(nzHi);
+}
+
+// Carry-free 64-bit SWAR byte `== 0x01` (`HELIX_CARD_DIRTY`) bitmask: bit `k`
+// (`0..7`) is 1 iff byte `k` (bits `[8k..8k+7]`) of `w` equals `0x01`.
+// Distinguishes `HELIX_CARD_DIRTY (1)` from `HELIX_CARD_CLEAN (0)`,
+// `HELIX_CARD_YOUNG_ONLY (2)`, and all high-bit byte values (`0x80..0xFF`).
+static inline uint8_t HelixSwar_ByteEq1Mask64(uint64_t w) {
+    if (w == 0ULL) {
+        return 0U;
+    }
+    const uint64_t kOnes = 0x0101010101010101ULL;
+    const uint64_t kLo7 = 0x7F7F7F7F7F7F7F7FULL;
+    const uint64_t kHi1 = 0x8080808080808080ULL;
+    uint64_t x = w ^ kOnes;
+    uint64_t neq1Hi = (((x & kLo7) + kLo7) | x) & kHi1;
+    return HelixSwar_PackHighBits64(neq1Hi ^ kHi1);
+}
+
 // Streaming non-temporal read prefetch (ARM64 `prfm pldl1strm` / x86
 // `prefetchnta`): hides DRAM/LLC latency during linear stack & specialObjects
 // scans without polluting L1/L2 mutator working sets.

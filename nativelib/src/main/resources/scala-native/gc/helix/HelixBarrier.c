@@ -564,7 +564,8 @@ scalanative_GC_helix_weak_ref_get(void *referentSlot) {
                 rIdx = HelixHeap_RegionIndex(heap, val);
                 if (UNLIKELY(rIdx >= committed))
                     return (void *)val;
-            } else if (!HelixRegion_IsPinned(&heap->regions[rIdx])) {
+            } else if (!HelixRegion_IsPinnedForDomain(&heap->regions[rIdx],
+                                                      HELIX_CYCLE_PIN_YOUNG)) {
                 // Dying Young referent: clear atomically and refuse
                 // resurrection.
                 if (HelixSlot_CasStrong(referentSlot, false, val, 0,
@@ -663,7 +664,8 @@ scalanative_GC_helix_weak_ref_refers_to(void *referentSlot, void *expectedObj) {
                 rIdx = HelixHeap_RegionIndex(heap, val);
                 if (UNLIKELY(rIdx >= committed))
                     return (void *)val == expectedObj;
-            } else if (!HelixRegion_IsPinned(&heap->regions[rIdx])) {
+            } else if (!HelixRegion_IsPinnedForDomain(&heap->regions[rIdx],
+                                                      HELIX_CYCLE_PIN_YOUNG)) {
                 if (HelixSlot_CasStrong(referentSlot, false, val, 0,
                                         memory_order_release,
                                         memory_order_relaxed)) {
@@ -832,50 +834,75 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
         return;
     }
     // Resolve if already forwarded (defensive: callers normally hold To-Space
-    // ref).
+    // ref, while void return contract requires pinning `target` in-place if not
+    // yet copied so callers retaining `obj` never observe a reclaimed region).
     Object *target = HelixHeap_FindObjectContaining(heap, (uintptr_t)obj);
     if (target == NULL) {
         return;
     }
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
     uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)target);
+    if (UNLIKELY(rIdx >= committed)) {
+        return;
+    }
     bool wasInCSet =
         atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
                              memory_order_acquire) != HELIX_CSET_NONE;
     if (wasInCSet) {
-        // Object's region is currently being evacuated; pin cannot safely keep
-        // a CSet address if already copied, so follow forwarding first.
         target = HelixObject_ResolveForwarded(target);
+        if (!HelixHeap_ContainsPtr(heap, target)) {
+            return;
+        }
         rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)target);
+        if (UNLIKELY(rIdx >= HelixHeap_CommittedRegions(heap))) {
+            return;
+        }
     }
+    HelixRegion *r = &heap->regions[rIdx];
     size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)target);
-    // Conservative superset order: stamp PIN_BITMAP_DIRTY BEFORE setting
-    // `pinBitmap` so ClearRegionMetadata never observes a set pin bit with
-    // PIN_BITMAP_DIRTY clear.
-    HelixRegion_SetFlag(&heap->regions[rIdx],
-                        HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
+    // Dekker `seq_cst` guard (`AddTransientPin` -> `csetTable` load) closes the
+    // TOCTOU window against concurrent Init-Young / Init-Group-g CSet arming
+    // (including duplicate racing callers where `SetAtomic(pinBitmap)` returns
+    // false before `permanentPinCount` is incremented). Stamp PIN_BITMAP_DIRTY
+    // BEFORE `pinBitmap` so ClearRegionMetadata never observes a set pin bit
+    // with PIN_BITMAP_DIRTY clear.
+    HelixRegion_AddTransientPin(r);
+    HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
     if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
-        HelixRegion_AddPermanentPin(&heap->regions[rIdx]);
+        HelixRegion_AddPermanentPin(r);
         if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
                                  memory_order_relaxed) < 65536U) {
             atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions, 1U,
                                       memory_order_release);
         }
     }
-    // Re-check forwarding in case a GC worker copied `target` after we checked
-    // `ResolveForwarded` and before `pinBitmap` became visible.
-    if (wasInCSet) {
-        Object *fwd = HelixObject_ResolveForwarded(target);
+    atomic_thread_fence(memory_order_seq_cst);
+    uint8_t csetAfter = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_seq_cst);
+    HelixRegion_ReleaseTransientPin(r);
+
+    // Linearize on `target->header` whenever `rIdx` was or became armed in an
+    // active CSet, preventing RC11/ARMv8 Store-Buffering lost-pin races against
+    // `TryInstallForwarding` -> `helix_propagateRacingPin` with zero extra
+    // fences on the GC worker evacuation fast path.
+    if (UNLIKELY(wasInCSet || csetAfter != HELIX_CSET_NONE)) {
+        Object *fwd = HelixObject_SynchronizePinHeader(target);
         if (fwd != target && HelixHeap_ContainsPtr(heap, fwd)) {
+            fwd = HelixObject_ResolveForwarded(fwd);
             uint32_t fwdIdx = HelixHeap_RegionIndex(heap, (uintptr_t)fwd);
-            size_t fwdGranule = HelixHeap_GranuleIndex(heap, (uintptr_t)fwd);
-            HelixRegion_SetFlag(&heap->regions[fwdIdx],
-                                HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
-            if (HelixBitmap_SetAtomic(&heap->pinBitmap, fwdGranule)) {
-                HelixRegion_AddPermanentPin(&heap->regions[fwdIdx]);
-                if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
-                                         memory_order_relaxed) < 65536U) {
-                    atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions,
-                                              1U, memory_order_release);
+            if (LIKELY(fwdIdx < HelixHeap_CommittedRegions(heap))) {
+                size_t fwdGranule =
+                    HelixHeap_GranuleIndex(heap, (uintptr_t)fwd);
+                HelixRegion_SetFlag(&heap->regions[fwdIdx],
+                                    HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
+                if (HelixBitmap_SetAtomic(&heap->pinBitmap, fwdGranule)) {
+                    HelixRegion_AddPermanentPin(&heap->regions[fwdIdx]);
+                    if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
+                                             memory_order_relaxed) < 65536U) {
+                        atomic_fetch_add_explicit(
+                            &heap->lastFinalMarkPinnedRegions, 1U,
+                            memory_order_release);
+                    }
                 }
             }
         }

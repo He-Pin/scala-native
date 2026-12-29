@@ -53,13 +53,16 @@
 #endif
 
 #if !defined(HELIX_SIMD_TSAN) && !defined(__CPROVER__) &&                      \
+    !defined(HELIX_SIMD_FORCE_SWAR) &&                                         \
     ((defined(__aarch64__) && defined(__ARM_NEON)) || defined(_M_ARM64))
 #define HELIX_SIMD_NEON 1
 #include <arm_neon.h>
-#elif !defined(HELIX_SIMD_TSAN) && !defined(__CPROVER__) && defined(__AVX2__)
+#elif !defined(HELIX_SIMD_TSAN) && !defined(__CPROVER__) &&                    \
+    !defined(HELIX_SIMD_FORCE_SWAR) && defined(__AVX2__)
 #define HELIX_SIMD_AVX2 1
 #include <immintrin.h>
 #elif !defined(HELIX_SIMD_TSAN) && !defined(__CPROVER__) &&                    \
+    !defined(HELIX_SIMD_FORCE_SWAR) &&                                         \
     (defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64))
 #define HELIX_SIMD_SSE2 1
 #if defined(__SSE4_2__)
@@ -1279,6 +1282,30 @@ static inline uint64_t HelixSimd_SnapDirtyMask64(const uint8_t *snap) {
         atomic_thread_fence(memory_order_acquire);
     }
     return mask;
+#elif !defined(HELIX_SIMD_TSAN) || defined(__CPROVER__)
+    uint64_t s0 = HelixSwar_LoadLE64(snap + 0U);
+    uint64_t s1 = HelixSwar_LoadLE64(snap + 8U);
+    uint64_t s2 = HelixSwar_LoadLE64(snap + 16U);
+    uint64_t s3 = HelixSwar_LoadLE64(snap + 24U);
+    uint64_t s4 = HelixSwar_LoadLE64(snap + 32U);
+    uint64_t s5 = HelixSwar_LoadLE64(snap + 40U);
+    uint64_t s6 = HelixSwar_LoadLE64(snap + 48U);
+    uint64_t s7 = HelixSwar_LoadLE64(snap + 56U);
+    if (((s0 | s1) | (s2 | s3) | (s4 | s5) | (s6 | s7)) == 0ULL) {
+        return 0ULL;
+    }
+    uint64_t mask = ((uint64_t)HelixSwar_ByteEq1Mask64(s0)) |
+                    ((uint64_t)HelixSwar_ByteEq1Mask64(s1) << 8U) |
+                    ((uint64_t)HelixSwar_ByteEq1Mask64(s2) << 16U) |
+                    ((uint64_t)HelixSwar_ByteEq1Mask64(s3) << 24U) |
+                    ((uint64_t)HelixSwar_ByteEq1Mask64(s4) << 32U) |
+                    ((uint64_t)HelixSwar_ByteEq1Mask64(s5) << 40U) |
+                    ((uint64_t)HelixSwar_ByteEq1Mask64(s6) << 48U) |
+                    ((uint64_t)HelixSwar_ByteEq1Mask64(s7) << 56U);
+    if (mask != 0ULL) {
+        atomic_thread_fence(memory_order_acquire);
+    }
+    return mask;
 #else
     uint64_t mask = 0ULL;
     for (uint32_t k = 0U; k < 64U; k++) {
@@ -1352,6 +1379,54 @@ static inline uint64_t HelixSimd_DeltaDirtyMask64(const uint8_t *snap,
             0xFFFFU;
         mask |= ((uint64_t)km) << (chunk * 16U);
     }
+    if (mask != 0ULL) {
+        atomic_thread_fence(memory_order_acquire);
+    }
+    return mask;
+#elif !defined(HELIX_SIMD_TSAN) || defined(__CPROVER__)
+    uint64_t s0 = HelixSwar_LoadLE64(snap + 0U);
+    uint64_t s1 = HelixSwar_LoadLE64(snap + 8U);
+    uint64_t s2 = HelixSwar_LoadLE64(snap + 16U);
+    uint64_t s3 = HelixSwar_LoadLE64(snap + 24U);
+    uint64_t s4 = HelixSwar_LoadLE64(snap + 32U);
+    uint64_t s5 = HelixSwar_LoadLE64(snap + 40U);
+    uint64_t s6 = HelixSwar_LoadLE64(snap + 48U);
+    uint64_t s7 = HelixSwar_LoadLE64(snap + 56U);
+    uint64_t d0 = HelixSwar_LoadLE64(delta + 0U);
+    uint64_t d1 = HelixSwar_LoadLE64(delta + 8U);
+    uint64_t d2 = HelixSwar_LoadLE64(delta + 16U);
+    uint64_t d3 = HelixSwar_LoadLE64(delta + 24U);
+    uint64_t d4 = HelixSwar_LoadLE64(delta + 32U);
+    uint64_t d5 = HelixSwar_LoadLE64(delta + 40U);
+    uint64_t d6 = HelixSwar_LoadLE64(delta + 48U);
+    uint64_t d7 = HelixSwar_LoadLE64(delta + 56U);
+    if ((((s0 | s1) | (s2 | s3) | (s4 | s5) | (s6 | s7)) |
+         ((d0 | d1) | (d2 | d3) | (d4 | d5) | (d6 | d7))) == 0ULL) {
+        return 0ULL;
+    }
+    uint64_t mask = ((uint64_t)(HelixSwar_ByteEq1Mask64(s0) |
+                                HelixSwar_ByteNonZeroMask64(d0))) |
+                    ((uint64_t)(HelixSwar_ByteEq1Mask64(s1) |
+                                HelixSwar_ByteNonZeroMask64(d1))
+                     << 8U) |
+                    ((uint64_t)(HelixSwar_ByteEq1Mask64(s2) |
+                                HelixSwar_ByteNonZeroMask64(d2))
+                     << 16U) |
+                    ((uint64_t)(HelixSwar_ByteEq1Mask64(s3) |
+                                HelixSwar_ByteNonZeroMask64(d3))
+                     << 24U) |
+                    ((uint64_t)(HelixSwar_ByteEq1Mask64(s4) |
+                                HelixSwar_ByteNonZeroMask64(d4))
+                     << 32U) |
+                    ((uint64_t)(HelixSwar_ByteEq1Mask64(s5) |
+                                HelixSwar_ByteNonZeroMask64(d5))
+                     << 40U) |
+                    ((uint64_t)(HelixSwar_ByteEq1Mask64(s6) |
+                                HelixSwar_ByteNonZeroMask64(d6))
+                     << 48U) |
+                    ((uint64_t)(HelixSwar_ByteEq1Mask64(s7) |
+                                HelixSwar_ByteNonZeroMask64(d7))
+                     << 56U);
     if (mask != 0ULL) {
         atomic_thread_fence(memory_order_acquire);
     }
@@ -1781,33 +1856,11 @@ static inline int HelixSimd_FindAlignedRun4In4Words(const uint64_t words[4]) {
 #if !defined(HELIX_SIMD_NEON) && !defined(HELIX_SIMD_AVX2) &&                  \
     !defined(HELIX_SIMD_SSE2)
 static inline uint32_t helixSwarSketchHalveWord(uint8_t *wordPtr) {
-#if defined(__CPROVER__)
-    // Avoid per-word `&w` addressed objects (CBMC default `--object-bits 8`)
-    // and `__builtin_memcpy` while still verifying all 8 byte bounds and the
-    // exact 64-bit SWAR popcount/shift-mask formula.
-    uint64_t w = (uint64_t)wordPtr[0] | ((uint64_t)wordPtr[1] << 8) |
-                 ((uint64_t)wordPtr[2] << 16) | ((uint64_t)wordPtr[3] << 24) |
-                 ((uint64_t)wordPtr[4] << 32) | ((uint64_t)wordPtr[5] << 40) |
-                 ((uint64_t)wordPtr[6] << 48) | ((uint64_t)wordPtr[7] << 56);
+    uint64_t w = HelixSwar_LoadLE64(wordPtr);
     uint32_t odd = HelixSwar_Popcount64(w & 0x1111111111111111ULL);
     w = (w >> 1) & 0x7777777777777777ULL;
-    wordPtr[0] = (uint8_t)w;
-    wordPtr[1] = (uint8_t)(w >> 8);
-    wordPtr[2] = (uint8_t)(w >> 16);
-    wordPtr[3] = (uint8_t)(w >> 24);
-    wordPtr[4] = (uint8_t)(w >> 32);
-    wordPtr[5] = (uint8_t)(w >> 40);
-    wordPtr[6] = (uint8_t)(w >> 48);
-    wordPtr[7] = (uint8_t)(w >> 56);
+    HelixSwar_StoreLE64(wordPtr, w);
     return odd;
-#else
-    uint64_t w;
-    HELIX_SWAR_MEMCPY(&w, wordPtr, sizeof(uint64_t));
-    uint32_t odd = HelixSwar_Popcount64(w & 0x1111111111111111ULL);
-    w = (w >> 1) & 0x7777777777777777ULL;
-    HELIX_SWAR_MEMCPY(wordPtr, &w, sizeof(uint64_t));
-    return odd;
-#endif
 }
 #endif
 
@@ -2257,33 +2310,121 @@ static inline bool HelixSimd_MergeCardLine64(uint8_t drain[64],
     }
     return true;
 #else
-    uint64_t drainMask = 0ULL;
-    uint64_t youngMask = 0ULL;
-    bool any = false;
-    for (uint32_t k = 0U; k < 64U; k++) {
-        uint8_t dv = drain[k];
-        uint8_t sv = snap[k];
-        if (deltaSnapOrNull != NULL && deltaSnapOrNull[k] != HELIX_CARD_CLEAN) {
-            deltaSnapOrNull[k] = HELIX_CARD_CLEAN;
-            any = true;
-        }
-        if (dv != HELIX_CARD_CLEAN) {
-            drain[k] = HELIX_CARD_CLEAN;
-            if (dv == HELIX_CARD_DIRTY) {
-                drainMask |= (1ULL << k);
-            }
-            youngMask |= (1ULL << k);
-            any = true;
-        }
-        if (sv != HELIX_CARD_CLEAN) {
-            snap[k] = HELIX_CARD_CLEAN;
-            youngMask |= (1ULL << k);
-            any = true;
+    uint64_t d0 = HelixSwar_LoadLE64(drain + 0U);
+    uint64_t d1 = HelixSwar_LoadLE64(drain + 8U);
+    uint64_t d2 = HelixSwar_LoadLE64(drain + 16U);
+    uint64_t d3 = HelixSwar_LoadLE64(drain + 24U);
+    uint64_t d4 = HelixSwar_LoadLE64(drain + 32U);
+    uint64_t d5 = HelixSwar_LoadLE64(drain + 40U);
+    uint64_t d6 = HelixSwar_LoadLE64(drain + 48U);
+    uint64_t d7 = HelixSwar_LoadLE64(drain + 56U);
+    uint64_t dOr = (d0 | d1) | (d2 | d3) | (d4 | d5) | (d6 | d7);
+
+    uint64_t s0 = HelixSwar_LoadLE64(snap + 0U);
+    uint64_t s1 = HelixSwar_LoadLE64(snap + 8U);
+    uint64_t s2 = HelixSwar_LoadLE64(snap + 16U);
+    uint64_t s3 = HelixSwar_LoadLE64(snap + 24U);
+    uint64_t s4 = HelixSwar_LoadLE64(snap + 32U);
+    uint64_t s5 = HelixSwar_LoadLE64(snap + 40U);
+    uint64_t s6 = HelixSwar_LoadLE64(snap + 48U);
+    uint64_t s7 = HelixSwar_LoadLE64(snap + 56U);
+    uint64_t sOr = (s0 | s1) | (s2 | s3) | (s4 | s5) | (s6 | s7);
+
+    bool deltaNz = false;
+    if (deltaSnapOrNull != NULL) {
+        uint64_t x0 = HelixSwar_LoadLE64(deltaSnapOrNull + 0U);
+        uint64_t x1 = HelixSwar_LoadLE64(deltaSnapOrNull + 8U);
+        uint64_t x2 = HelixSwar_LoadLE64(deltaSnapOrNull + 16U);
+        uint64_t x3 = HelixSwar_LoadLE64(deltaSnapOrNull + 24U);
+        uint64_t x4 = HelixSwar_LoadLE64(deltaSnapOrNull + 32U);
+        uint64_t x5 = HelixSwar_LoadLE64(deltaSnapOrNull + 40U);
+        uint64_t x6 = HelixSwar_LoadLE64(deltaSnapOrNull + 48U);
+        uint64_t x7 = HelixSwar_LoadLE64(deltaSnapOrNull + 56U);
+        if (((x0 | x1) | (x2 | x3) | (x4 | x5) | (x6 | x7)) != 0ULL) {
+            deltaNz = true;
+            if (x0 != 0ULL)
+                HelixSwar_StoreLE64(deltaSnapOrNull + 0U, 0ULL);
+            if (x1 != 0ULL)
+                HelixSwar_StoreLE64(deltaSnapOrNull + 8U, 0ULL);
+            if (x2 != 0ULL)
+                HelixSwar_StoreLE64(deltaSnapOrNull + 16U, 0ULL);
+            if (x3 != 0ULL)
+                HelixSwar_StoreLE64(deltaSnapOrNull + 24U, 0ULL);
+            if (x4 != 0ULL)
+                HelixSwar_StoreLE64(deltaSnapOrNull + 32U, 0ULL);
+            if (x5 != 0ULL)
+                HelixSwar_StoreLE64(deltaSnapOrNull + 40U, 0ULL);
+            if (x6 != 0ULL)
+                HelixSwar_StoreLE64(deltaSnapOrNull + 48U, 0ULL);
+            if (x7 != 0ULL)
+                HelixSwar_StoreLE64(deltaSnapOrNull + 56U, 0ULL);
         }
     }
-    *outDrainDirtyMask = drainMask;
-    *outPreserveYoungMask = youngMask;
-    return any;
+    if ((dOr | sOr) == 0ULL && !deltaNz) {
+        *outDrainDirtyMask = 0ULL;
+        *outPreserveYoungMask = 0ULL;
+        return false;
+    }
+    if (dOr != 0ULL) {
+        if (d0 != 0ULL)
+            HelixSwar_StoreLE64(drain + 0U, 0ULL);
+        if (d1 != 0ULL)
+            HelixSwar_StoreLE64(drain + 8U, 0ULL);
+        if (d2 != 0ULL)
+            HelixSwar_StoreLE64(drain + 16U, 0ULL);
+        if (d3 != 0ULL)
+            HelixSwar_StoreLE64(drain + 24U, 0ULL);
+        if (d4 != 0ULL)
+            HelixSwar_StoreLE64(drain + 32U, 0ULL);
+        if (d5 != 0ULL)
+            HelixSwar_StoreLE64(drain + 40U, 0ULL);
+        if (d6 != 0ULL)
+            HelixSwar_StoreLE64(drain + 48U, 0ULL);
+        if (d7 != 0ULL)
+            HelixSwar_StoreLE64(drain + 56U, 0ULL);
+        *outDrainDirtyMask = ((uint64_t)HelixSwar_ByteEq1Mask64(d0)) |
+                             ((uint64_t)HelixSwar_ByteEq1Mask64(d1) << 8U) |
+                             ((uint64_t)HelixSwar_ByteEq1Mask64(d2) << 16U) |
+                             ((uint64_t)HelixSwar_ByteEq1Mask64(d3) << 24U) |
+                             ((uint64_t)HelixSwar_ByteEq1Mask64(d4) << 32U) |
+                             ((uint64_t)HelixSwar_ByteEq1Mask64(d5) << 40U) |
+                             ((uint64_t)HelixSwar_ByteEq1Mask64(d6) << 48U) |
+                             ((uint64_t)HelixSwar_ByteEq1Mask64(d7) << 56U);
+    } else {
+        *outDrainDirtyMask = 0ULL;
+    }
+    if (sOr != 0ULL) {
+        if (s0 != 0ULL)
+            HelixSwar_StoreLE64(snap + 0U, 0ULL);
+        if (s1 != 0ULL)
+            HelixSwar_StoreLE64(snap + 8U, 0ULL);
+        if (s2 != 0ULL)
+            HelixSwar_StoreLE64(snap + 16U, 0ULL);
+        if (s3 != 0ULL)
+            HelixSwar_StoreLE64(snap + 24U, 0ULL);
+        if (s4 != 0ULL)
+            HelixSwar_StoreLE64(snap + 32U, 0ULL);
+        if (s5 != 0ULL)
+            HelixSwar_StoreLE64(snap + 40U, 0ULL);
+        if (s6 != 0ULL)
+            HelixSwar_StoreLE64(snap + 48U, 0ULL);
+        if (s7 != 0ULL)
+            HelixSwar_StoreLE64(snap + 56U, 0ULL);
+    }
+    if ((dOr | sOr) != 0ULL) {
+        *outPreserveYoungMask =
+            ((uint64_t)HelixSwar_ByteNonZeroMask64(d0 | s0)) |
+            ((uint64_t)HelixSwar_ByteNonZeroMask64(d1 | s1) << 8U) |
+            ((uint64_t)HelixSwar_ByteNonZeroMask64(d2 | s2) << 16U) |
+            ((uint64_t)HelixSwar_ByteNonZeroMask64(d3 | s3) << 24U) |
+            ((uint64_t)HelixSwar_ByteNonZeroMask64(d4 | s4) << 32U) |
+            ((uint64_t)HelixSwar_ByteNonZeroMask64(d5 | s5) << 40U) |
+            ((uint64_t)HelixSwar_ByteNonZeroMask64(d6 | s6) << 48U) |
+            ((uint64_t)HelixSwar_ByteNonZeroMask64(d7 | s7) << 56U);
+    } else {
+        *outPreserveYoungMask = 0ULL;
+    }
+    return true;
 #endif
 }
 
@@ -2371,20 +2512,43 @@ HelixSimd_ClearSnapAndExtractDirty64(uint8_t snap[64],
     *outDirtyEq1Mask = k0 | (k1 << 16) | (k2 << 32) | (k3 << 48);
     return true;
 #else
-    uint64_t mask = 0ULL;
-    bool any = false;
-    for (uint32_t k = 0U; k < 64U; k++) {
-        uint8_t sv = snap[k];
-        if (sv != HELIX_CARD_CLEAN) {
-            snap[k] = HELIX_CARD_CLEAN;
-            if (sv == HELIX_CARD_DIRTY) {
-                mask |= (1ULL << k);
-            }
-            any = true;
-        }
+    uint64_t s0 = HelixSwar_LoadLE64(snap + 0U);
+    uint64_t s1 = HelixSwar_LoadLE64(snap + 8U);
+    uint64_t s2 = HelixSwar_LoadLE64(snap + 16U);
+    uint64_t s3 = HelixSwar_LoadLE64(snap + 24U);
+    uint64_t s4 = HelixSwar_LoadLE64(snap + 32U);
+    uint64_t s5 = HelixSwar_LoadLE64(snap + 40U);
+    uint64_t s6 = HelixSwar_LoadLE64(snap + 48U);
+    uint64_t s7 = HelixSwar_LoadLE64(snap + 56U);
+    if (((s0 | s1) | (s2 | s3) | (s4 | s5) | (s6 | s7)) == 0ULL) {
+        *outDirtyEq1Mask = 0ULL;
+        return false;
     }
-    *outDirtyEq1Mask = mask;
-    return any;
+    if (s0 != 0ULL)
+        HelixSwar_StoreLE64(snap + 0U, 0ULL);
+    if (s1 != 0ULL)
+        HelixSwar_StoreLE64(snap + 8U, 0ULL);
+    if (s2 != 0ULL)
+        HelixSwar_StoreLE64(snap + 16U, 0ULL);
+    if (s3 != 0ULL)
+        HelixSwar_StoreLE64(snap + 24U, 0ULL);
+    if (s4 != 0ULL)
+        HelixSwar_StoreLE64(snap + 32U, 0ULL);
+    if (s5 != 0ULL)
+        HelixSwar_StoreLE64(snap + 40U, 0ULL);
+    if (s6 != 0ULL)
+        HelixSwar_StoreLE64(snap + 48U, 0ULL);
+    if (s7 != 0ULL)
+        HelixSwar_StoreLE64(snap + 56U, 0ULL);
+    *outDirtyEq1Mask = ((uint64_t)HelixSwar_ByteEq1Mask64(s0)) |
+                       ((uint64_t)HelixSwar_ByteEq1Mask64(s1) << 8U) |
+                       ((uint64_t)HelixSwar_ByteEq1Mask64(s2) << 16U) |
+                       ((uint64_t)HelixSwar_ByteEq1Mask64(s3) << 24U) |
+                       ((uint64_t)HelixSwar_ByteEq1Mask64(s4) << 32U) |
+                       ((uint64_t)HelixSwar_ByteEq1Mask64(s5) << 40U) |
+                       ((uint64_t)HelixSwar_ByteEq1Mask64(s6) << 48U) |
+                       ((uint64_t)HelixSwar_ByteEq1Mask64(s7) << 56U);
+    return true;
 #endif
 }
 
@@ -2436,6 +2600,135 @@ static inline void HelixSimd_StreamZero64B(void *dst, size_t len) {
     }
 #endif
     HELIX_SIMD_MEMSET(dst, 0, len);
+}
+
+// Read-before-write 64-byte SIMD/SWAR cache-line zeroer for sparse GC metadata
+// (`CRDT`, `liveBitmap`, `scannedBitmap`, `groupRSets`, `spanQueueState`, and
+// auxiliary card tables): returns `false` with ZERO stores when all 64 bytes
+// are already 0 (eliminating minor demand-zero page faults, MESI RFO cache-line
+// invalidations, and DRAM write-backs on clean lines), or zeroes the line and
+// returns `true` when dirty.
+static inline bool HelixSimd_ClearIfDirty64B(void *line64) {
+    uint8_t *p = (uint8_t *)line64;
+#if defined(HELIX_SIMD_NEON)
+    uint8x16_t v0 = vld1q_u8(p + 0U);
+    uint8x16_t v1 = vld1q_u8(p + 16U);
+    uint8x16_t v2 = vld1q_u8(p + 32U);
+    uint8x16_t v3 = vld1q_u8(p + 48U);
+    uint8x16_t any = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+    if (vmaxvq_u8(any) == 0U) {
+        return false;
+    }
+    uint8x16_t z = vdupq_n_u8(0U);
+    vst1q_u8(p + 0U, z);
+    vst1q_u8(p + 16U, z);
+    vst1q_u8(p + 32U, z);
+    vst1q_u8(p + 48U, z);
+    return true;
+#elif defined(HELIX_SIMD_AVX2)
+    __m256i v0 = helixSimdLoadu256(p + 0U);
+    __m256i v1 = helixSimdLoadu256(p + 32U);
+    __m256i any = _mm256_or_si256(v0, v1);
+    if (_mm256_testz_si256(any, any) != 0) {
+        return false;
+    }
+    __m256i z = _mm256_setzero_si256();
+    helixSimdStoreu256(p + 0U, z);
+    helixSimdStoreu256(p + 32U, z);
+    return true;
+#elif defined(HELIX_SIMD_SSE2)
+    __m128i z = _mm_setzero_si128();
+    __m128i v0 = helixSimdLoadu128(p + 0U);
+    __m128i v1 = helixSimdLoadu128(p + 16U);
+    __m128i v2 = helixSimdLoadu128(p + 32U);
+    __m128i v3 = helixSimdLoadu128(p + 48U);
+    __m128i any = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, z)) == 0xFFFF) {
+        return false;
+    }
+    helixSimdStoreu128(p + 0U, z);
+    helixSimdStoreu128(p + 16U, z);
+    helixSimdStoreu128(p + 32U, z);
+    helixSimdStoreu128(p + 48U, z);
+    return true;
+#else
+    uint64_t w0 = HelixSwar_LoadLE64(p + 0U);
+    uint64_t w1 = HelixSwar_LoadLE64(p + 8U);
+    uint64_t w2 = HelixSwar_LoadLE64(p + 16U);
+    uint64_t w3 = HelixSwar_LoadLE64(p + 24U);
+    uint64_t w4 = HelixSwar_LoadLE64(p + 32U);
+    uint64_t w5 = HelixSwar_LoadLE64(p + 40U);
+    uint64_t w6 = HelixSwar_LoadLE64(p + 48U);
+    uint64_t w7 = HelixSwar_LoadLE64(p + 56U);
+    if (((w0 | w1) | (w2 | w3) | (w4 | w5) | (w6 | w7)) == 0ULL) {
+        return false;
+    }
+    if (w0 != 0ULL)
+        HelixSwar_StoreLE64(p + 0U, 0ULL);
+    if (w1 != 0ULL)
+        HelixSwar_StoreLE64(p + 8U, 0ULL);
+    if (w2 != 0ULL)
+        HelixSwar_StoreLE64(p + 16U, 0ULL);
+    if (w3 != 0ULL)
+        HelixSwar_StoreLE64(p + 24U, 0ULL);
+    if (w4 != 0ULL)
+        HelixSwar_StoreLE64(p + 32U, 0ULL);
+    if (w5 != 0ULL)
+        HelixSwar_StoreLE64(p + 40U, 0ULL);
+    if (w6 != 0ULL)
+        HelixSwar_StoreLE64(p + 48U, 0ULL);
+    if (w7 != 0ULL)
+        HelixSwar_StoreLE64(p + 56U, 0ULL);
+    return true;
+#endif
+}
+
+// Arbitrary-alignment, arbitrary-length read-before-write zeroer: peels any
+// unaligned head to a 64B cache-line boundary on multi-line spans, sweeps
+// interior 64B cache lines via `HelixSimd_ClearIfDirty64B`, and finishes 8B
+// SWAR words + sub-word byte tails without touching already-zero memory.
+static inline void HelixSimd_ClearIfDirtyRange(void *dst, size_t byteLen) {
+    if (dst == NULL || byteLen == 0U) {
+        return;
+    }
+    uint8_t *p = (uint8_t *)dst;
+    size_t off = 0U;
+#if !defined(__CPROVER__)
+    if (byteLen >= 128U) {
+        size_t mis = (uintptr_t)p & 63U;
+        if (mis != 0U) {
+            size_t peel = 64U - mis;
+            while (off + 8U <= peel) {
+                if (HelixSwar_LoadLE64(p + off) != 0ULL) {
+                    HelixSwar_StoreLE64(p + off, 0ULL);
+                }
+                off += 8U;
+            }
+            while (off < peel) {
+                if (p[off] != 0U) {
+                    p[off] = 0U;
+                }
+                off++;
+            }
+        }
+    }
+#endif
+    while (off + 64U <= byteLen) {
+        (void)HelixSimd_ClearIfDirty64B(p + off);
+        off += 64U;
+    }
+    while (off + 8U <= byteLen) {
+        if (HelixSwar_LoadLE64(p + off) != 0ULL) {
+            HelixSwar_StoreLE64(p + off, 0ULL);
+        }
+        off += 8U;
+    }
+    while (off < byteLen) {
+        if (p[off] != 0U) {
+            p[off] = 0U;
+        }
+        off++;
+    }
 }
 
 #endif // HELIX_SIMD_H

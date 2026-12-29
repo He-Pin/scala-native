@@ -6973,7 +6973,8 @@ class HelixLoweringTest extends CodeGenSpec {
             spinLow.insts.exists {
               case nir.Inst.Let(_, op: nir.Op.CmpXchg, _) =>
                 if (compressed) op.ty == nir.Type.Int
-                else op.ty.isInstanceOf[nir.Type.RefKind] || op.ty == nir.Type.Ptr
+                else
+                  op.ty.isInstanceOf[nir.Type.RefKind] || op.ty == nir.Type.Ptr
               case _ => false
             }
           )
@@ -7221,11 +7222,42 @@ class HelixLoweringTest extends CodeGenSpec {
            |    s
            |  }
            |
+           |  @noinline def indexOfTarget(arr: Array[Item], target: Item): Int = {
+           |    var i = 0
+           |    val len = arr.length
+           |    while (i < len) {
+           |      if (arr(i) eq target) return i
+           |      i += 1
+           |    }
+           |    -1
+           |  }
+           |
+           |  @noinline def sameItems(a: Array[Item], b: Array[Item], n: Int): Boolean = {
+           |    var i = 0
+           |    while (i < n) {
+           |      if (a(i) ne b(i)) return false
+           |      i += 1
+           |    }
+           |    true
+           |  }
+           |
+           |  @noinline def findListTag(head: Item, key: Int): Int = {
+           |    var cur = head
+           |    while (cur != null) {
+           |      if (cur.v == key) return cur.tag
+           |      cur = cur.next
+           |    }
+           |    -1
+           |  }
+           |
            |  def main(args: Array[String]): Unit = {
            |    val a = new Array[Item](16)
+           |    val b = new Array[Item](16)
            |    val t = new Item(1, 2, null)
            |    a(0) = t
-           |    println(countNonNull(a) + countEqTarget(a, t) + sumFields(a) + chaseList(t))
+           |    b(0) = t
+           |    val sFlag = if (sameItems(a, b, 16)) 1 else 0
+           |    println(countNonNull(a) + countEqTarget(a, t) + sumFields(a) + chaseList(t) + indexOfTarget(a, t) + sFlag + findListTag(t, 1))
            |  }
            |}
            |""".stripMargin
@@ -7352,6 +7384,120 @@ class HelixLoweringTest extends CodeGenSpec {
               assertTrue(
                 "Multithreaded chaseList must strip-mine uncounted pointer chase by UncountedStripIters (256)",
                 chaseLow.insts.exists {
+                  case nir.Inst.Jump(nir.Next.Label(_, args)) =>
+                    args.contains(nir.Val.Int(256))
+                  case _ => false
+                }
+              )
+            }
+
+            // Multi-exit early-return search loops (`indexOfTarget`, `sameItems`,
+            // `findListTag`): must unlock counted 1024-elem Strip RCE, raw 32-bit
+            // compressed comparison (including 2-array `a(i) ne b(i)` without
+            // pre-encode pin), and 256-hop uncounted pointer-chase strip-mining.
+            val idxLow = findDefn(loweredDefns, "indexOfTarget")
+            assertTrue(
+              s"indexOfTarget early-return search loop must emit non-atomic vectorizable array load (mt=$multithreading, compressed=$compressed)",
+              idxLow.insts.exists {
+                case nir.Inst.Let(
+                      _,
+                      nir.Op.Load(_, _, None, nir.MemoryAccess.ArrayElement),
+                      _
+                    ) =>
+                  true
+                case _ => false
+              }
+            )
+            if (multithreading) {
+              assertTrue(
+                "Multithreaded indexOfTarget must strip-mine early-return loop by CountedStripElements (1024L)",
+                idxLow.insts.exists {
+                  case nir.Inst.Let(
+                        _,
+                        nir.Op.Comp(
+                          nir.Comp.Sgt,
+                          nir.Type.Long,
+                          _,
+                          nir.Val.Long(1024L)
+                        ),
+                        _
+                      ) =>
+                    true
+                  case _ => false
+                }
+              )
+            }
+            if (compressed) {
+              assertTrue(
+                "Compressed indexOfTarget must pin & pre-encode target outside inner fast search loop",
+                hasExternCall(idxLow.insts, "scalanative_GC_helix_pin_ref_reg")
+              )
+            }
+
+            val sameLow = findDefn(loweredDefns, "sameItems")
+            val sameArrayElemLoads = sameLow.insts.collect {
+              case nir.Inst.Let(
+                    id,
+                    nir.Op.Load(ty, _, None, nir.MemoryAccess.ArrayElement),
+                    _
+                  ) =>
+                (id, ty)
+            }
+            assertTrue(
+              s"sameItems 2-array early-return search loop must emit >= 2 non-atomic vectorizable array loads (got ${sameArrayElemLoads.size}, mt=$multithreading, compressed=$compressed)",
+              sameArrayElemLoads.size >= 2
+            )
+            if (multithreading) {
+              assertTrue(
+                "Multithreaded sameItems must strip-mine 2-array early-return loop by CountedStripElements (1024L)",
+                sameLow.insts.exists {
+                  case nir.Inst.Let(
+                        _,
+                        nir.Op.Comp(
+                          nir.Comp.Sgt,
+                          nir.Type.Long,
+                          _,
+                          nir.Val.Long(1024L)
+                        ),
+                        _
+                      ) =>
+                    true
+                  case _ => false
+                }
+              )
+            }
+            if (compressed) {
+              val rawI32Ids = sameArrayElemLoads.collect {
+                case (id, nir.Type.Int) => id
+              }.toSet
+              assertTrue(
+                "Compressed sameItems must compare two raw 32-bit i32 array loads directly without decode or pin_ref_reg",
+                !hasExternCall(
+                  sameLow.insts,
+                  "scalanative_GC_helix_pin_ref_reg"
+                ) &&
+                  sameLow.insts.exists {
+                    case nir.Inst.Let(
+                          _,
+                          nir.Op.Comp(
+                            nir.Comp.Ieq | nir.Comp.Ine,
+                            nir.Type.Int,
+                            nir.Val.Local(lId, _),
+                            nir.Val.Local(rId, _)
+                          ),
+                          _
+                        ) =>
+                      rawI32Ids.contains(lId) && rawI32Ids.contains(rId)
+                    case _ => false
+                  }
+              )
+            }
+
+            val findTagLow = findDefn(loweredDefns, "findListTag")
+            if (multithreading) {
+              assertTrue(
+                "Multithreaded findListTag early-return pointer chase must strip-mine by UncountedStripIters (256)",
+                findTagLow.insts.exists {
                   case nir.Inst.Jump(nir.Next.Label(_, args)) =>
                     args.contains(nir.Val.Int(256))
                   case _ => false
@@ -7531,7 +7677,8 @@ class HelixLoweringTest extends CodeGenSpec {
               _
             ) if g == Lower.GCHelixStateName && idx == fieldIdx =>
           fieldPtrs += id
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(p, _), _, _), _) if fieldPtrs.contains(p) =>
+        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(p, _), _, _), _)
+            if fieldPtrs.contains(p) =>
           count += 1
         case _ => ()
       }
@@ -7563,7 +7710,8 @@ class HelixLoweringTest extends CodeGenSpec {
           }
         }
       }
-      val defBlock = scala.collection.mutable.Map.empty[nir.Local, (nir.Local, Int)]
+      val defBlock =
+        scala.collection.mutable.Map.empty[nir.Local, (nir.Local, Int)]
       blocks.foreach { b =>
         b.params.foreach(p => defBlock(p.id) = (b.id, -1))
         b.insts.zipWithIndex.foreach {
@@ -7628,21 +7776,33 @@ class HelixLoweringTest extends CodeGenSpec {
             Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
 
           val mixed = findDefn(loweredDefns, "mixedAtomicAndPlain")
-          assertStrictSsaDominance(mixed, s"mixedAtomicAndPlain(compressed=$compressed)")
+          assertStrictSsaDominance(
+            mixed,
+            s"mixedAtomicAndPlain(compressed=$compressed)"
+          )
           assertEquals(
             s"mixedAtomicAndPlain must reuse cached evacActive across inline atomics (compressed=$compressed)",
             1,
-            countStateFieldLoads(mixed.insts, HelixBarriers.GCHelixStateEvacIdx.value)
+            countStateFieldLoads(
+              mixed.insts,
+              HelixBarriers.GCHelixStateEvacIdx.value
+            )
           )
           assertEquals(
             s"mixedAtomicAndPlain must reuse cached markingActive across inline atomics (compressed=$compressed)",
             1,
-            countStateFieldLoads(mixed.insts, HelixBarriers.GCHelixStateMarkingIdx.value)
+            countStateFieldLoads(
+              mixed.insts,
+              HelixBarriers.GCHelixStateMarkingIdx.value
+            )
           )
           assertEquals(
             s"mixedAtomicAndPlain must reuse cached cardTableBias across inline atomics (compressed=$compressed)",
             1,
-            countStateFieldLoads(mixed.insts, HelixBarriers.GCHelixStateCardTableBiasIdx.value)
+            countStateFieldLoads(
+              mixed.insts,
+              HelixBarriers.GCHelixStateCardTableBiasIdx.value
+            )
           )
 
           val atomicFirst = findDefn(loweredDefns, "atomicLoadFirstThenPlain")
@@ -7652,32 +7812,50 @@ class HelixLoweringTest extends CodeGenSpec {
           )
 
           val ex = findDefn(loweredDefns, "wideExchangeKeepsCache")
-          assertStrictSsaDominance(ex, s"wideExchangeKeepsCache(compressed=$compressed)")
+          assertStrictSsaDominance(
+            ex,
+            s"wideExchangeKeepsCache(compressed=$compressed)"
+          )
           if (!compressed) {
             assertEquals(
               "wideExchangeKeepsCache must reuse cached evacActive across wide AtomicUpdate",
               1,
-              countStateFieldLoads(ex.insts, HelixBarriers.GCHelixStateEvacIdx.value)
+              countStateFieldLoads(
+                ex.insts,
+                HelixBarriers.GCHelixStateEvacIdx.value
+              )
             )
             assertEquals(
               "wideExchangeKeepsCache must reuse cached markingActive across wide AtomicUpdate",
               1,
-              countStateFieldLoads(ex.insts, HelixBarriers.GCHelixStateMarkingIdx.value)
+              countStateFieldLoads(
+                ex.insts,
+                HelixBarriers.GCHelixStateMarkingIdx.value
+              )
             )
             assertEquals(
               "wideExchangeKeepsCache must reuse cached cardTableBias across wide AtomicUpdate",
               1,
-              countStateFieldLoads(ex.insts, HelixBarriers.GCHelixStateCardTableBiasIdx.value)
+              countStateFieldLoads(
+                ex.insts,
+                HelixBarriers.GCHelixStateCardTableBiasIdx.value
+              )
             )
           }
 
           val dyn = findDefn(loweredDefns, "dynAtomicLoadClearsCache")
-          assertStrictSsaDominance(dyn, s"dynAtomicLoadClearsCache(compressed=$compressed)")
+          assertStrictSsaDominance(
+            dyn,
+            s"dynAtomicLoadClearsCache(compressed=$compressed)"
+          )
           if (compressed) {
             assertEquals(
               "dynAtomicLoadClearsCache must clear cached evacActive across GCHelixAtomicLoadRef C fallback",
               2,
-              countStateFieldLoads(dyn.insts, HelixBarriers.GCHelixStateEvacIdx.value)
+              countStateFieldLoads(
+                dyn.insts,
+                HelixBarriers.GCHelixStateEvacIdx.value
+              )
             )
           }
       }
@@ -7751,7 +7929,11 @@ class HelixLoweringTest extends CodeGenSpec {
 
     def hasLvbCall(insts: Seq[nir.Inst]): Boolean =
       insts.exists {
-        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+              _
+            ) =>
           n.sig.unmangled match {
             case nir.Sig.Extern(sym) =>
               sym.startsWith("scalanative_GC_helix_load_barrier") ||
@@ -7767,7 +7949,8 @@ class HelixLoweringTest extends CodeGenSpec {
               _,
               nir.Op.Elem(_, nir.Val.Global(g, _), Seq(_, nir.Val.Int(idx))),
               _
-            ) if g == Lower.GCHelixStateName && idx == HelixBarriers.GCHelixStateHeapDecodeBaseIdx.value =>
+            )
+            if g == Lower.GCHelixStateName && idx == HelixBarriers.GCHelixStateHeapDecodeBaseIdx.value =>
           true
         case _ => false
       }
@@ -7820,7 +8003,8 @@ class HelixLoweringTest extends CodeGenSpec {
           )
 
           if (!platform.is32Bit) {
-            val fullP2iLow = findDefn(loweredDefns, "fullWidthPtrtointNullCheck")
+            val fullP2iLow =
+              findDefn(loweredDefns, "fullWidthPtrtointNullCheck")
             assertFalse(
               s"fullWidthPtrtointNullCheck (64-bit Ptrtoint == 0L) must elide LVB (compressed=$compressed)",
               hasLvbCall(fullP2iLow.insts)
@@ -7830,7 +8014,8 @@ class HelixLoweringTest extends CodeGenSpec {
               hasHeapDecodeBaseLoad(fullP2iLow.insts)
             )
 
-            val truncP2iLow = findDefn(loweredDefns, "truncatingPtrtointMustKeepLvb")
+            val truncP2iLow =
+              findDefn(loweredDefns, "truncatingPtrtointMustKeepLvb")
             assertTrue(
               s"truncatingPtrtointMustKeepLvb (64->32 Ptrtoint == 0) MUST keep LVB (compressed=$compressed)",
               hasLvbCall(truncP2iLow.insts)
@@ -7854,7 +8039,8 @@ class HelixLoweringTest extends CodeGenSpec {
           // in both wide and compressed modes!
           val phiOrig = findDefn(origGenerated, "phiNullCheck")
           val mergeParamOpt = phiLow.insts.drop(1).collectFirst {
-            case nir.Inst.Label(_, params) if params.exists(p => p.ty.isInstanceOf[nir.Type.RefKind]) =>
+            case nir.Inst.Label(_, params)
+                if params.exists(p => p.ty.isInstanceOf[nir.Type.RefKind]) =>
               params.find(_.ty.isInstanceOf[nir.Type.RefKind]).get
           }
           assertTrue(
@@ -7868,7 +8054,9 @@ class HelixLoweringTest extends CodeGenSpec {
           }
           try {
             HelixBarrierVerifier.verify(phiLow, phiOrig.insts, mutatedPhiInsts)
-            fail(s"Escaping null-check-only phi parameter must fail HelixBarrierVerifier V2 (compressed=$compressed)")
+            fail(
+              s"Escaping null-check-only phi parameter must fail HelixBarrierVerifier V2 (compressed=$compressed)"
+            )
           } catch {
             case ex: HelixBarrierVerificationException =>
               assertEquals(s"compressed=$compressed", "V2", ex.rule)
@@ -7924,7 +8112,11 @@ class HelixLoweringTest extends CodeGenSpec {
 
     def hasExternCall(insts: Seq[nir.Inst], sym: String): Boolean =
       insts.exists {
-        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+              _
+            ) =>
           n.sig.unmangled == nir.Sig.Extern(sym)
         case _ => false
       }
@@ -7941,7 +8133,13 @@ class HelixLoweringTest extends CodeGenSpec {
       insts.exists {
         case nir.Inst.Let(
               _,
-              nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), Some(nir.MemoryOrder.Monotonic), _),
+              nir.Op.Store(
+                nir.Type.Byte,
+                _,
+                nir.Val.Byte(1),
+                Some(nir.MemoryOrder.Monotonic),
+                _
+              ),
               _
             ) =>
           true
@@ -8029,7 +8227,12 @@ class HelixLoweringTest extends CodeGenSpec {
           val stateMaskIds = casNonNullLow.insts.collect {
             case nir.Inst.Let(
                   id,
-                  nir.Op.Bin(nir.Bin.And, nir.Type.Int, _, nir.Val.Int(0x0000ffff)),
+                  nir.Op.Bin(
+                    nir.Bin.And,
+                    nir.Type.Int,
+                    _,
+                    nir.Val.Int(0x0000ffff)
+                  ),
                   _
                 ) =>
               id
@@ -8037,7 +8240,12 @@ class HelixLoweringTest extends CodeGenSpec {
           val slowCondIds = casNonNullLow.insts.collect {
             case nir.Inst.Let(
                   id,
-                  nir.Op.Comp(nir.Comp.Ine, nir.Type.Int, nir.Val.Local(m, _), nir.Val.Int(0)),
+                  nir.Op.Comp(
+                    nir.Comp.Ine,
+                    nir.Type.Int,
+                    nir.Val.Local(m, _),
+                    nir.Val.Int(0)
+                  ),
                   _
                 ) if stateMaskIds.contains(m) =>
               id
@@ -8047,13 +8255,21 @@ class HelixLoweringTest extends CodeGenSpec {
             case br @ nir.Inst.If(nir.Val.Local(cid, _), thenp, elsep)
                 if !flipped && slowCondIds.contains(cid) =>
               flipped = true
-              nir.Inst.If(nir.Val.Local(cid, nir.Type.Bool), elsep, thenp)(br.pos)
+              nir.Inst.If(nir.Val.Local(cid, nir.Type.Bool), elsep, thenp)(
+                br.pos
+              )
             case other => other
           }
           if (flipped) {
             try {
-              HelixBarrierVerifier.verify(casNonNullLow, casNonNullOrig.insts, flippedGuardInsts)
-              fail(s"Inverted 0x0000FFFF CAS guard must fail V1 (compressed=$compressed)")
+              HelixBarrierVerifier.verify(
+                casNonNullLow,
+                casNonNullOrig.insts,
+                flippedGuardInsts
+              )
+              fail(
+                s"Inverted 0x0000FFFF CAS guard must fail V1 (compressed=$compressed)"
+              )
             } catch {
               case ex: HelixBarrierVerificationException =>
                 assertEquals(s"compressed=$compressed", "V1", ex.rule)
@@ -8065,15 +8281,27 @@ class HelixLoweringTest extends CodeGenSpec {
           val strippedCardInsts = casNonNullLow.insts.filterNot {
             case nir.Inst.Let(
                   _,
-                  nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), Some(nir.MemoryOrder.Monotonic), _),
+                  nir.Op.Store(
+                    nir.Type.Byte,
+                    _,
+                    nir.Val.Byte(1),
+                    Some(nir.MemoryOrder.Monotonic),
+                    _
+                  ),
                   _
                 ) =>
               true
             case _ => false
           }
           try {
-            HelixBarrierVerifier.verify(casNonNullLow, casNonNullOrig.insts, strippedCardInsts)
-            fail(s"Stripped fast-path card mark on inline CmpXchg must fail V4 (compressed=$compressed)")
+            HelixBarrierVerifier.verify(
+              casNonNullLow,
+              casNonNullOrig.insts,
+              strippedCardInsts
+            )
+            fail(
+              s"Stripped fast-path card mark on inline CmpXchg must fail V4 (compressed=$compressed)"
+            )
           } catch {
             case ex: HelixBarrierVerificationException =>
               assertEquals(s"compressed=$compressed", "V4", ex.rule)
@@ -8101,7 +8329,9 @@ class HelixLoweringTest extends CodeGenSpec {
             val hdr = body.linesIterator.next()
             hdr.contains("Main$") && hdr.contains("casNonNull")
           }
-          .getOrElse(sys.error(s"missing casNonNull LLVM IR (compressed=$compressed)"))
+          .getOrElse(
+            sys.error(s"missing casNonNull LLVM IR (compressed=$compressed)")
+          )
         assertTrue(
           s"casNonNull LLVM IR must contain inline cmpxchg (compressed=$compressed)",
           fnBody.contains("cmpxchg ")

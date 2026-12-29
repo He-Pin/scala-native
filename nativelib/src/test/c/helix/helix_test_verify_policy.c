@@ -327,6 +327,7 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
     //    transitive `helix_rescuePinnedCSetRegionsSTW`, and Assist gate
     //    positive-control live SATB draining + Dekker quiesce:
     {
+        quiesceBgGcBegin();
         HelixAssist_OpenYoung(&helixHeap);
         HelixAssist_CloseYoung(&helixHeap);
         HelixAssist_OpenOldMark(&helixHeap);
@@ -436,6 +437,115 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
         assert(atomic_load(&tmpR->state) == HELIX_REGION_YOUNG_SURVIVOR);
         assert(atomic_load(&tmpR->age) == 1U);
         HelixHeap_FreeRegion(&helixHeap, scrubId);
+
+        // Regression checks for:
+        //   (a) Item-count WeakRef concurrent gate (`CountAtLeast(..., 64U)`):
+        //       2 chunks of 1 item each (`ChunkCount == 2`, total = 2 < 64)
+        //       stay below the 64-item concurrent threshold, while 1 chunk of
+        //       64 items (`ChunkCount == 1`, total = 64) meets it.
+        //   (b) Young WeakRef barrier domain-pin isolation
+        //   (`HELIX_CYCLE_PIN_YOUNG`
+        //       vs orthogonal `HELIX_CYCLE_PIN_OLD_GROUP`).
+        //   (c) `scalanative_GC_helix_pin` on an active-CSet object preserves
+        //       the From-Space pin and propagates the permanent pin to To-Space
+        //       when forwarded.
+        {
+            HelixWorkQueue wqTest;
+            HelixWorkQueue_Init(&wqTest);
+            HelixLocalStack sA, sB;
+            HelixLocalStack_Init(&sA, &wqTest);
+            HelixLocalStack_Init(&sB, &wqTest);
+            HelixLocalStack_Push(&sA, (void *)(uintptr_t)0x1000U);
+            HelixLocalStack_Flush(&sA);
+            HelixLocalStack_Push(&sB, (void *)(uintptr_t)0x2000U);
+            HelixLocalStack_Flush(&sB);
+            assert(HelixWorkQueue_ChunkCount(&wqTest) == 2U);
+            assert(!HelixWorkQueue_CountAtLeast(&wqTest, 64U));
+            HelixWorkQueue_Clear(&wqTest);
+            for (size_t wi = 0U; wi < 64U; wi++) {
+                HelixLocalStack_Push(&sA,
+                                     (void *)((uintptr_t)0x10000U + wi * 8U));
+            }
+            HelixLocalStack_Flush(&sA);
+            assert(HelixWorkQueue_ChunkCount(&wqTest) == 1U);
+            assert(HelixWorkQueue_CountAtLeast(&wqTest, 64U));
+            HelixWorkQueue_Clear(&wqTest);
+            HelixWorkQueue_Destroy(&wqTest);
+
+            HelixRegion *wReg =
+                HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_YOUNG, 0U, true);
+            HelixRegion *toReg =
+                HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_OLD, 0U, true);
+            assert(wReg != NULL && toReg != NULL);
+            uintptr_t wBase = HelixRegion_Base(helixHeap.heapBase,
+                                               helixHeap.regionShift, wReg->id);
+            uintptr_t toBase = HelixRegion_Base(
+                helixHeap.heapBase, helixHeap.regionShift, toReg->id);
+            TestNode *dyingObj = (TestNode *)wBase;
+            TestNode *csetObj = (TestNode *)(wBase + 64U);
+            TestNode *toCopy = (TestNode *)toBase;
+            memset(dyingObj, 0, sizeof(TestNode));
+            memset(csetObj, 0, sizeof(TestNode));
+            memset(toCopy, 0, sizeof(TestNode));
+            Object_SetRtti((Object *)dyingObj, nodeRtti);
+            Object_SetRtti((Object *)csetObj, nodeRtti);
+            Object_SetRtti((Object *)toCopy, nodeRtti);
+            atomic_store(&wReg->top, wBase + 128U);
+            atomic_store(&wReg->bitmapState, HELIX_BM_FULL);
+            atomic_store(&toReg->top, toBase + 64U);
+            atomic_store(&toReg->bitmapState, HELIX_BM_FULL);
+            HelixBitmap_SetAtomic(&helixHeap.allocBitmap,
+                                  HelixHeap_GranuleIndex(&helixHeap, wBase));
+            HelixBitmap_SetAtomic(
+                &helixHeap.allocBitmap,
+                HelixHeap_GranuleIndex(&helixHeap, wBase + 64U));
+            HelixBitmap_SetAtomic(&helixHeap.allocBitmap,
+                                  HelixHeap_GranuleIndex(&helixHeap, toBase));
+
+            // Domain-pin check: synthetic `HELIX_CYCLE_PIN_OLD_GROUP` bit on a
+            // `HELIX_CSET_YOUNG` region must NOT trick `weak_ref_get` /
+            // `weak_ref_refers_to` into resurrecting an unforwarded dying Young
+            // referent during `HELIX_WEAK_PROC_YOUNG`.
+            helixHeap.csetTable[wReg->id] = HELIX_CSET_YOUNG;
+            HelixRegion_SetCyclePinMask(wReg, HELIX_CYCLE_PIN_OLD_GROUP);
+            HelixAtomicRef_t refSlot1 = (HelixRef_t)0;
+            HelixAtomicRef_t refSlot2 = (HelixRef_t)0;
+            HelixSlot_Store(&refSlot1, false, (uintptr_t)dyingObj,
+                            memory_order_release);
+            HelixSlot_Store(&refSlot2, false, (uintptr_t)dyingObj,
+                            memory_order_release);
+            atomic_fetch_or_explicit(
+                (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
+                HELIX_WEAK_PROC_YOUNG, memory_order_seq_cst);
+            assert(
+                !scalanative_GC_helix_weak_ref_refers_to(&refSlot1, dyingObj));
+            assert(scalanative_GC_helix_weak_ref_refers_to(&refSlot1, NULL));
+            assert(scalanative_GC_helix_weak_ref_get(&refSlot2) == NULL);
+            atomic_fetch_and_explicit(
+                (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
+                (uint8_t)~HELIX_WEAK_PROC_YOUNG, memory_order_seq_cst);
+            HelixRegion_SetCyclePinned(wReg, false);
+
+            // CSet forwarding pin propagation check on
+            // `scalanative_GC_helix_pin`.
+            uintptr_t expectedHdr =
+                HelixObject_LoadHeaderAcquire((Object *)csetObj);
+            assert(HelixObject_TryInstallForwarding(
+                (Object *)csetObj, &expectedHdr, (Object *)toCopy));
+            scalanative_GC_helix_pin(csetObj);
+            assert(
+                HelixRegion_HasFlag(toReg, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY));
+            assert(
+                HelixBitmap_Test(&helixHeap.pinBitmap,
+                                 HelixHeap_GranuleIndex(&helixHeap, toBase)));
+            assert(atomic_load_explicit(&toReg->permanentPinCount,
+                                        memory_order_acquire) >= 1U);
+
+            helixHeap.csetTable[wReg->id] = HELIX_CSET_NONE;
+            HelixHeap_FreeRegion(&helixHeap, wReg->id);
+            HelixHeap_FreeRegion(&helixHeap, toReg->id);
+        }
+        quiesceBgGcEnd();
     }
 
     // 6. Per-age Young Survivor PLAB set (`HelixYoungPlabSet`) zero ping-pong:

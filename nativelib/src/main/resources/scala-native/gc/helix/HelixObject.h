@@ -147,6 +147,30 @@ static inline Object *HelixObject_ResolveForwarded(Object *obj) {
     return obj;
 }
 
+// Single-variable Modification-Order linearization between concurrent
+// `scalanative_GC_helix_pin` (after publishing `PIN_BITMAP_DIRTY` and
+// `pinBitmap[srcGranule]`) and `HelixObject_TryInstallForwarding`:
+//   - Either this `acq_rel` CAS precedes `TryInstallForwarding` in
+//     `obj->header`'s modification order (forcing the worker's `acq_rel`
+//     forwarding CAS to synchronize-with our `pinBitmap` stores via C11/RC11
+//     release sequences with zero extra fences on the worker copy fast path),
+//   - Or `TryInstallForwarding` precedes this CAS, which immediately observes
+//     the forwarded header word and returns the To-Space copy so the caller
+//     propagates the permanent pin directly.
+static inline Object *HelixObject_SynchronizePinHeader(Object *obj) {
+    _Atomic(uintptr_t) *hdrSlot = (_Atomic(uintptr_t) *)&obj->header;
+    uintptr_t h = atomic_load_explicit(hdrSlot, memory_order_acquire);
+    for (;;) {
+        if (HelixObject_IsForwardedWord(h)) {
+            return HelixObject_ForwardedAddr(h);
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                hdrSlot, &h, h, memory_order_acq_rel, memory_order_acquire)) {
+            return obj;
+        }
+    }
+}
+
 // Debug check under -DGC_ASSERTIONS (PR #5707): verify that the lock words of
 // a non-forwarded object and its class RTTI hold valid 3-bit lock states
 // (bits 3..31 may hold a 29-bit Helix identity hash code).

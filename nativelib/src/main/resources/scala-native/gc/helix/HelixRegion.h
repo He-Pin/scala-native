@@ -91,6 +91,8 @@ typedef enum HelixRegionBitmapState {
 #define HELIX_REGION_FLAG_NONE ((uint32_t)0U)
 #define HELIX_REGION_FLAG_LEAF ((uint32_t)(1U << 0))
 #define HELIX_REGION_FLAG_PIN_BITMAP_DIRTY ((uint32_t)(1U << 1))
+// Reserved for Helix 2.0 `space-pure` immutable Old segregation (not yet
+// wired).
 #define HELIX_REGION_FLAG_PURE ((uint32_t)(1U << 2))
 #define HELIX_REGION_FLAG_LEAF_HIT ((uint32_t)(1U << 3))
 #define HELIX_REGION_FLAG_HAS_FORWARDED ((uint32_t)(1U << 4))

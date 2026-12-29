@@ -30,24 +30,42 @@ static inline void HelixBitmap_Init(HelixBitmap *bm, void *memory,
     bm->wordCount = (bitCount + 63) / 64;
 }
 
-static inline void HelixBitmap_ClearAll(HelixBitmap *bm) {
-    if (bm->words != NULL && bm->wordCount > 0) {
-        memset((void *)bm->words, 0, bm->wordCount * sizeof(uint64_t));
-    }
-}
-
 // Clear an aligned range of bits [startBit, endBit). Both must be multiples
-// of 64.
+// of 64. Uses 64B SIMD/SWAR read-before-write zeroing on production builds so
+// clean demand-zero pages and MESI Shared cache lines never incur minor page
+// faults or RFO writeback traffic.
 static inline void
 HelixBitmap_ClearAlignedRange(HelixBitmap *bm, size_t startBit, size_t endBit) {
+    if (bm->words == NULL) {
+        return;
+    }
     size_t startWord = startBit >> 6;
     size_t endWord = endBit >> 6;
     if (endWord > bm->wordCount) {
         endWord = bm->wordCount;
     }
     if (startWord < endWord) {
+#if defined(__CPROVER__)
         memset((void *)(bm->words + startWord), 0,
                (endWord - startWord) * sizeof(uint64_t));
+#elif defined(HELIX_SIMD_ATOMIC_FALLBACK)
+        for (size_t w = startWord; w < endWord; w++) {
+            if (atomic_load_explicit(&bm->words[w], memory_order_relaxed) !=
+                0ULL) {
+                atomic_store_explicit(&bm->words[w], 0ULL,
+                                      memory_order_relaxed);
+            }
+        }
+#else
+        HelixSimd_ClearIfDirtyRange((void *)(bm->words + startWord),
+                                    (endWord - startWord) * sizeof(uint64_t));
+#endif
+    }
+}
+
+static inline void HelixBitmap_ClearAll(HelixBitmap *bm) {
+    if (bm->words != NULL && bm->wordCount > 0) {
+        HelixBitmap_ClearAlignedRange(bm, 0U, bm->wordCount << 6);
     }
 }
 

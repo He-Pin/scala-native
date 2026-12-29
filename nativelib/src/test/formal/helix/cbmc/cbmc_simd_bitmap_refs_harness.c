@@ -875,6 +875,49 @@ int main(void) {
         HelixSimd_StreamZero64B(dOrig, 0U);
         HelixSimd_StreamZero64B(dOrig, 64U);
         assert(dOrig[cardLane] == 0U);
+
+        // 14b. Universal 64-bit symbolic proof of carry-free SWAR byte-to-bit
+        // primitives (`HelixSwar_ByteNonZeroMask64`, `HelixSwar_ByteEq1Mask64`)
+        // across all 2^64 words (all 256 byte values 0x00..0xFF including 0x01,
+        // 0x02 YOUNG_ONLY, 0x7F, 0x80, 0x81, 0xFF) and symbolic lane `bLane`.
+        uint64_t symSwarW = nondet_uint64();
+        uint32_t bLane = nondet_uint32() & 7U;
+        uint8_t laneByte = (uint8_t)(symSwarW >> (bLane * 8U));
+        uint8_t nzMask8 = HelixSwar_ByteNonZeroMask64(symSwarW);
+        uint8_t eq1Mask8 = HelixSwar_ByteEq1Mask64(symSwarW);
+        assert((((nzMask8 >> bLane) & 1U) != 0U) == (laneByte != 0U));
+        assert((((eq1Mask8 >> bLane) & 1U) != 0U) ==
+               (laneByte == HELIX_CARD_DIRTY));
+        if (symSwarW == 0ULL) {
+            assert(nzMask8 == 0U && eq1Mask8 == 0U);
+        }
+
+        // 14c. Universal 2^512 proof of `HelixSimd_ClearIfDirty64B` and
+        // multi-tier `HelixSimd_ClearIfDirtyRange` (64B + 2*8B + 3*1B = 83B).
+        _Alignas(64) uint8_t cidBuf[83];
+        uint64_t cw[8] = {nondet_uint64(), nondet_uint64(), nondet_uint64(),
+                          nondet_uint64(), nondet_uint64(), nondet_uint64(),
+                          nondet_uint64(), nondet_uint64()};
+        uint64_t cwOr = (cw[0] | cw[1]) | (cw[2] | cw[3]) | (cw[4] | cw[5]) |
+                        (cw[6] | cw[7]);
+        memcpy(cidBuf, cw, 64U);
+        bool wasDirty64 = HelixSimd_ClearIfDirty64B(cidBuf);
+        assert(wasDirty64 == (cwOr != 0ULL));
+        assert(cidBuf[cardLane] == 0U);
+        assert(!HelixSimd_ClearIfDirty64B(cidBuf));
+
+        uint64_t tw[3] = {nondet_uint64(), nondet_uint64(), nondet_uint64()};
+        memcpy(cidBuf + 64U, tw, 19U);
+        cidBuf[cardLane] = nondet_uint8();
+        size_t symRangeIdx = nondet_size();
+#ifdef __CPROVER__
+        __CPROVER_assume(symRangeIdx < 83U);
+#else
+        symRangeIdx = 82U;
+#endif
+        HelixSimd_ClearIfDirtyRange(cidBuf, 0U);
+        HelixSimd_ClearIfDirtyRange(cidBuf, 83U);
+        assert(cidBuf[symRangeIdx] == 0U);
     }
 
 #ifdef HELIX_CBMC_BROKEN_MODEL
