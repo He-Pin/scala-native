@@ -226,7 +226,7 @@ Whenever changing pacing, region sizing, card sweeping, work stealing, Old Mark 
 ### Stage 1 — Parallel Independent Adversarial Review (Only After Stage 0 Is Clean)
 Run independent blind reviewers in parallel against the exact diff and verification outputs (never pass the author's reasoning narrative):
 
-1. **Persistent Independent Review Subagent(s)** (default model `Gemini Neon (XHigh)`; partition across `N >= 2` parallel disjoint tracks when changes span multiple subsystems or when `qodercli` is not installed; keep alive and reuse read-only review subagents across passes via `send_message` to preserve Helix codebase KV Cache; spawn fresh only when none exists or context becomes bloated):
+1. **Persistent Independent Review Subagent(s)** (partition across `N >= 2` parallel disjoint tracks when changes span multiple subsystems or when `qodercli` is not installed; keep alive and reuse read-only review subagents across passes via `send_message` to preserve Helix codebase KV Cache; spawn fresh only when none exists or context becomes bloated):
    - Provide ONLY modified file paths / `git diff` and test outputs; request a 6-dimension audit with `file:line` evidence and explicit `BLOCKER / MAJOR / MINOR` counts.
 2. **External `qodercli` Adversarial Review** (run in parallel whenever `qodercli` is installed in the environment):
    - Split diffs into `<= 25 KB` slices (plus full contents of new files) and pipe each slice into single-pass `qodercli` with bounded reasoning to prevent tool/thinking stalls:
