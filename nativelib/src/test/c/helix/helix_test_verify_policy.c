@@ -14937,8 +14937,13 @@ void test_destructive_stress_simd_idle_prezero_and_clock_align(void) {
             uintptr_t b = HelixRegion_Base(helixHeap.heapBase,
                                            helixHeap.regionShift, wr->id);
             memset((void *)b, 0x5A, dirtyLen);
-            atomic_store_explicit(&wr->dirtyLimit, b + dirtyLen,
-                                  memory_order_release);
+            // Never lower the limit: what an earlier test left above it would
+            // then be handed out as zeroed memory.
+            if (atomic_load_explicit(&wr->dirtyLimit, memory_order_acquire) <
+                b + dirtyLen) {
+                atomic_store_explicit(&wr->dirtyLimit, b + dirtyLen,
+                                      memory_order_release);
+            }
         }
         // Sort ascending so `warmIds[0]` is lowest-address (warm frontier) and
         // `warmIds[11]` is highest-address (excess decay candidate).
