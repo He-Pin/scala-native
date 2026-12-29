@@ -1360,7 +1360,17 @@ test_wave2b1_memory_control_cgroup_softmax_pretouch_and_epsilon(void) {
         assert(HelixMemoryControl_PretouchStep(&helixHeap, 2U) == 0U);
         atomic_store_explicit(&helixHeap.youngGcBlocked, false,
                               memory_order_release);
-        uint32_t touchedNow = HelixMemoryControl_PretouchStep(&helixHeap, 2U);
+        // Pre-touch is skipped while the host is oversubscribed. The idle
+        // coordinator may refresh that signal at any time, so clear it again
+        // when a step was skipped.
+        uint32_t touchedNow = 0U;
+        for (int attempt = 0; attempt < 100 && touchedNow == 0U; attempt++) {
+            atomic_store_explicit(&helixHeap.memCtrl.cfsThrottlePermille, 0U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.memCtrl.oversubPenaltyPermille, 0U,
+                                  memory_order_relaxed);
+            touchedNow = HelixMemoryControl_PretouchStep(&helixHeap, 2U);
+        }
         atomic_store_explicit(&helixHeap.youngGcBlocked, savedBlocked,
                               memory_order_release);
         uint64_t ptAfter = atomic_load_explicit(
