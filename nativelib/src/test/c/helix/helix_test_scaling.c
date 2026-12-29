@@ -1911,7 +1911,9 @@ NOINLINE void test_worker_slot_skew_oracle_and_cache_line_audit(void) {
         uint32_t srWorkers = 0U;
         for (int srAttempt = 0; srAttempt < 50; srAttempt++) {
             if (srAttempt > 0) {
-                thread_yield();
+                // Wait longer each time: the other worker may not have had a
+                // CPU at all.
+                usleep(1000U * (unsigned)srAttempt);
                 quiesceBgGcBegin();
                 ArrayHeader *hArr =
                     (ArrayHeader *)helixLoadRef(&singleRootHolder);
