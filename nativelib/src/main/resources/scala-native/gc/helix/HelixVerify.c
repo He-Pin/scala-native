@@ -3438,6 +3438,10 @@ bool HelixVerify_CheckmarkFinalMarkSTWEx(HelixHeap *heap, bool abortOnFail,
                 /*skipAboveTams=*/false, HELIX_ROOT_FILTER_ALL, -1,
                 checkmarkRootCb, &cctx);
         }
+        if (!cctx.failed) {
+            cctx.curVia = "deferredRoot";
+            HelixDeferredRoots_Visit(heap, obj, checkmarkRootCb, &cctx);
+        }
     }
 
     bool ok = !cctx.failed;

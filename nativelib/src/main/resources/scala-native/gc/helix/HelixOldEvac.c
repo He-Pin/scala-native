@@ -2094,6 +2094,11 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     atomic_store_explicit(&heap->oldMarkPreemptRequested, false,
                           memory_order_release);
 
+    const bool switchedDeferred =
+        helix_enterUnmanagedForGcWork(callerIsMutator);
+    HelixDeferredRoots_Prepare(heap);
+    helix_leaveUnmanagedForGcWork(switchedDeferred);
+
     // Block new Young GCs and wait for any active Young GC to finish so no
     // Young worker holds a pre-TAMS PLAB before snapshotting TAMS.
     atomic_store_explicit(&heap->youngGcBlocked, true, memory_order_seq_cst);
@@ -2155,6 +2160,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                  expectedFullGcCount) &&
             HelixHeap_HasUsableRecycledGapHeadroom(heap))) {
         HelixSynchronizer_Release(callerIsMutator);
+        HelixDeferredRoots_Release(heap);
         atomic_store_explicit(&heap->youngGcBlocked, false,
                               memory_order_release);
         mutex_unlock(&heap->gcCycleLock);
@@ -2485,6 +2491,7 @@ final_mark_in_stw:;
     helix_traceLiveVirtualThreadStacksSTW(heap, true);
     heap->stwFinalMarkAllowTracer = false;
     HelixVerify_CheckmarkFinalMarkSTW(heap);
+    HelixDeferredRoots_DisarmSTW(heap);
     GCHooks_markCompleted();
     uint64_t fmT2 = dbgOld ? Time_current_nanos() : 0ULL;
 
@@ -2672,6 +2679,9 @@ final_mark_in_stw:;
     if (emptyReclaimed > 0) {
         HelixHeap_NotifyGcProgress(heap);
     }
+    const bool switchedRelease = helix_enterUnmanagedForGcWork(callerIsMutator);
+    HelixDeferredRoots_Release(heap);
+    helix_leaveUnmanagedForGcWork(switchedRelease);
     helix_servicePendingYoungDuringOld(heap, callerIsMutator);
 
     // =========================================================================

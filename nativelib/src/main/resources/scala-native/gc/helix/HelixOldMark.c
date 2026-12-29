@@ -1146,6 +1146,21 @@ static inline INLINE bool oldMarkVisitObjectPrecise(
     return hasRawPtrSection;
 }
 
+// Marks what the raw memory of `obj` refers to: what Init-Old-Mark noted, and
+// what is in it now. The stacks of a suspended continuation are only read when
+// `allowObjectTracer` is set.
+static NOINLINE void
+markSpecialObject(HelixHeap *heap, Object *obj, bool hasConservative,
+                  bool pinConservative, bool allowObjectTracer,
+                  bool isConcurrent, OldMarkRootCtx *rootCtx) {
+    HelixDeferredRoots_Visit(heap, obj, helix_oldMarkRootCallback, rootCtx);
+    if (hasConservative || allowObjectTracer) {
+        helix_scanObjectConservativeFieldsForOldMark(
+            heap, obj, pinConservative, allowObjectTracer, isConcurrent,
+            HELIX_ROOT_FILTER_ALL, -1, helix_oldMarkRootCallback, rootCtx);
+    }
+}
+
 static inline INLINE size_t scanOldMarkObject(
     HelixHeap *heap, uintptr_t objAddr, uint32_t rIdx, HelixLocalStack *stack,
     HelixLocalStack *youngStack, HelixLocalStack *weakStack,
@@ -1188,11 +1203,9 @@ static inline INLINE size_t scanOldMarkObject(
         rootCtx->liveCache, crdtCache, edgeBuf, recordCRDT, rIdx, isConcurrent,
         isParallel, sliceLargeArrays, &localArrayEnd);
     if (UNLIKELY(hasConservative ||
-                 (allowObjectTracer &&
-                  Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER)))) {
-        helix_scanObjectConservativeFieldsForOldMark(
-            heap, obj, pinConservative, allowObjectTracer, isConcurrent,
-            HELIX_ROOT_FILTER_ALL, -1, helix_oldMarkRootCallback, rootCtx);
+                 Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER))) {
+        markSpecialObject(heap, obj, hasConservative, pinConservative,
+                          allowObjectTracer, isConcurrent, rootCtx);
     }
     if (outScannedBytes != NULL) {
         if (UNLIKELY(localArrayEnd != SIZE_MAX)) {
@@ -1421,12 +1434,21 @@ void helix_workerOldResolveYoungRoots(HelixHeap *heap) {
     HelixLiveBytesCache liveCache;
     HelixLiveBytesCache_Init(&liveCache);
 
+    uintptr_t lastWord = 0U;
     HelixWorkChunk *chunk;
     while ((chunk = HelixWorkQueue_PopChunk(&heap->oldMarkRawYoungRoots)) !=
            NULL) {
         for (size_t i = 0; i < chunk->count; i++) {
             uintptr_t word = (uintptr_t)chunk->items[i];
-            Object *obj = HelixHeap_FindObjectContaining(heap, word);
+            if (word == lastWord) {
+                continue;
+            }
+            lastWord = word;
+            // The words lie below the TAMS, where no mutator allocates any
+            // more, so the object starts found on the way can be recorded.
+            // Otherwise each lookup would walk its TLAB slice again.
+            Object *obj = HelixHeap_FindObjectContainingEx(
+                heap, word, /*allowAnchorBackfill=*/true);
             if (obj != NULL) {
                 helix_markObjectLive(heap, obj, &stack, &youngStack, &weakStack,
                                      &localSpans, &liveCache, true);
@@ -1554,14 +1576,11 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
                 } else {
                     localBytesScanned += (uint64_t)objSz;
                 }
-                if (UNLIKELY(
-                        hasConservative ||
-                        (allowObjectTracer &&
-                         Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER)))) {
-                    helix_scanObjectConservativeFieldsForOldMark(
-                        heap, obj, pinConservative, allowObjectTracer,
-                        isConcurrent, HELIX_ROOT_FILTER_ALL, -1,
-                        helix_oldMarkRootCallback, &rootCtx);
+                if (UNLIKELY(hasConservative ||
+                             Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER))) {
+                    markSpecialObject(heap, obj, hasConservative,
+                                      pinConservative, allowObjectTracer,
+                                      isConcurrent, &rootCtx);
                 }
                 if (isConcurrent) {
                     uintptr_t hPost = HelixObject_LoadHeaderAcquire(obj);

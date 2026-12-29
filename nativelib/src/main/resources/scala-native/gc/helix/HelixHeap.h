@@ -46,6 +46,32 @@ typedef struct HelixCustomRoots {
 // first fields of owners whose scan is due.
 typedef void HelixPrefetchHandlesFn(void *const *handles, size_t count);
 
+// The tables of HelixDeferredRoots.h. A run of notes in the arena: the arena
+// index of the owner's next run (0 for none), the addresses of the noted
+// referents, then 0.
+typedef struct HelixDeferredOwner {
+    _Atomic(uintptr_t) addr;
+    _Atomic(uintptr_t) firstRun;
+} HelixDeferredOwner;
+
+typedef struct HelixDeferredRoots {
+    // NULL outside of an Old mark, and when the tables could not be mapped.
+    HelixDeferredOwner *owners;
+    uintptr_t *arena;
+    size_t ownerCap;       // Power of two
+    size_t arenaCap;       // In words
+    size_t arenaCommitted; // In words, committed before the pause
+    void *mapping;
+    size_t mappingBytes;
+    // How much of the arena the last cycle used: the part to fault in before
+    // the pause.
+    size_t lastArenaUsed;
+    // Notes of the current cycle that fell back to a plain root.
+    _Atomic(uint64_t) fallbacks;
+    // First free word of the arena, claimed in chunks by the scanning workers.
+    _Atomic(size_t) arenaTop;
+} HelixDeferredRoots;
+
 // Entry in `heap->specialObjects` (BlobArrays & ObjectTracer owners such as
 // one-shot virtual-thread SuspendedStacks). Pairing `obj` with its cached
 // `youngCleanHandle` and `oldMarkScannedHandle` keeps single-realloc
@@ -861,6 +887,9 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t specialMpscSubmissions;
     atomic_size_t stwResumedSpecials;
     atomic_size_t stwResumedOldPrefixSpecials;
+    // Referents of special objects found by Init-Old-Mark and marked only once
+    // the marker reaches the special object (see HelixDeferredRoots.h).
+    HelixDeferredRoots deferredRoots;
     // Zero-allocation post-fork chain of vanished parent MutatorThreads that
     // still held buffered `specialBuf` entries at fork(); drained outside
     // `afterForkChild()` by `HelixHeap_FlushAllMutatorSpecialBufsSTW`.

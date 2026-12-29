@@ -405,6 +405,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_container_awareness_dynamic_quota_ilp32_v1_and_concurrency},
     {"concurrency", "test_young_small_survivors_of_every_kind",
      test_young_small_survivors_of_every_kind},
+    {"concurrency", "test_dead_special_cycles_and_deferred_roots",
+     test_dead_special_cycles_and_deferred_roots},
     {"core", "test_size_specialized_alloc_and_copy_of_prim",
      test_size_specialized_alloc_and_copy_of_prim},
     // Leaves the pacing with other survival rates, so it runs last.

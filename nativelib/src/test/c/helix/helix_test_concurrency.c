@@ -6975,3 +6975,328 @@ NOINLINE void test_young_small_survivors_of_every_kind(void) {
            24U * SMALL_TEST_ROOTS);
     assert(moved > 0U);
 }
+
+// =============================================================================
+// Special objects and the snapshot of the Old mark (HelixDeferredRoots.h)
+// =============================================================================
+#define DEFERRED_TEST_CYCLES 2000U
+#define DEFERRED_TEST_LIVE 64U
+#define DEFERRED_TEST_YOUNG_NODES 3000U
+
+static uintptr_t *blobWords(ArrayHeader *blob) {
+    return (uintptr_t *)(blob + 1);
+}
+
+static ArrayHeader *allocBlobOfWords(uint32_t words) {
+    ArrayHeader *blob = (ArrayHeader *)scalanative_GC_alloc_array(
+        blobArrayRtti, words * (uint32_t)sizeof(uintptr_t), 1U);
+    assert(blob != NULL);
+    return blob;
+}
+
+static bool blobIsAllocated(uintptr_t addr) {
+    return HelixBitmap_Test(&helixHeap.allocBitmap,
+                            HelixHeap_GranuleIndex(&helixHeap, addr));
+}
+
+// Pairs of blobs that only refer to each other and to themselves. Their
+// addresses are kept masked, so that no stack scan finds them.
+static NOINLINE void makeDeadBlobCycles(uintptr_t *masked) {
+    for (uint32_t i = 0U; i < DEFERRED_TEST_CYCLES; i += 2U) {
+        ArrayHeader *a = allocBlobOfWords(6U);
+        ArrayHeader *b = allocBlobOfWords(6U);
+        blobWords(a)[1] = (uintptr_t)a;
+        blobWords(a)[3] = (uintptr_t)b;
+        blobWords(b)[0] = (uintptr_t)a;
+        blobWords(b)[5] = (uintptr_t)b;
+        masked[i] = (uintptr_t)a ^ UINTPTR_MAX;
+        masked[i + 1U] = (uintptr_t)b ^ UINTPTR_MAX;
+    }
+}
+
+static uint32_t countAllocatedBlobs(const uintptr_t *masked, uint32_t count) {
+    uint32_t live = 0U;
+    for (uint32_t i = 0U; i < count; i++) {
+        live += blobIsAllocated(masked[i] ^ UINTPTR_MAX) ? 1U : 0U;
+    }
+    return live;
+}
+
+typedef struct DeferredVisits {
+    Object *seen[8192];
+    uint32_t count;
+} DeferredVisits;
+
+static void recordDeferredVisit(HelixHeap *heap, Object *obj, void *ctx) {
+    (void)heap;
+    DeferredVisits *visits = (DeferredVisits *)ctx;
+    assert(visits->count < 8192U);
+    visits->seen[visits->count++] = obj;
+}
+
+// The table itself: notes come back once, for their owner only, and what does
+// not fit is handed out as a plain root.
+static NOINLINE void checkDeferredRootsTable(_Atomic(uintptr_t) *roots) {
+    static DeferredVisits plain;
+    static DeferredVisits noted;
+    enum { TARGETS = 6000 };
+    HelixDeferredRootsWriter writer;
+    HelixHeap *heap = &helixHeap;
+    ArrayHeader *owner = allocBlobOfWords(2U);
+    ArrayHeader *other = allocBlobOfWords(2U);
+    TestNode *young = allocNode(131000001ULL);
+    ArrayHeader *targets = allocBlobOfWords(TARGETS);
+    atomic_store(&roots[0], (uintptr_t)owner);
+    atomic_store(&roots[1], (uintptr_t)other);
+    atomic_store(&roots[2], (uintptr_t)targets);
+    for (uint32_t i = 0U; i < TARGETS; i++) {
+        blobWords(targets)[i] = (uintptr_t)allocBlobOfWords(1U);
+    }
+
+    quiesceBgGcBegin();
+    HelixDeferredRootsWriter_Init(&writer, recordDeferredVisit, &plain);
+    HelixDeferredRoots_Release(heap);
+    // Without tables nothing is deferred.
+    assert(!HelixDeferredRoots_BeginOwner(heap, (Object *)owner, &writer));
+    HelixDeferredRoots_Visit(heap, (Object *)owner, recordDeferredVisit,
+                             &noted);
+    assert(noted.count == 0U);
+
+    HelixDeferredRoots_Prepare(heap);
+    if (heap->deferredRoots.owners == NULL) {
+        quiesceBgGcEnd();
+        return;
+    }
+    // The marks of an earlier cycle would hide the targets.
+    for (uint32_t i = 0U; i < TARGETS; i++) {
+        HelixBitmap_ClearBitAtomic(
+            &heap->liveBitmap,
+            HelixHeap_GranuleIndex(heap, blobWords(targets)[i]));
+    }
+    HelixBitmap_ClearBitAtomic(&heap->liveBitmap,
+                               HelixHeap_GranuleIndex(heap, (uintptr_t)other));
+    if (HelixHeap_RegionIndex(heap, (uintptr_t)young) <
+            HelixHeap_CommittedRegions(heap) &&
+        atomic_load(
+            &heap->regions[HelixHeap_RegionIndex(heap, (uintptr_t)young)]
+                 .state) != HELIX_REGION_OLD) {
+        // A Young owner may move, so it is never one of the owners.
+        assert(!HelixDeferredRoots_BeginOwner(heap, (Object *)young, &writer));
+        assert(HelixDeferredRoots_BeginOwner(heap, (Object *)owner, &writer));
+        // A Young referent is a plain root.
+        HelixDeferredRoots_NoteCallback(heap, (Object *)young, &writer);
+        assert(plain.count == 1U && plain.seen[0] == (Object *)young);
+        HelixDeferredRoots_EndOwner(heap, &writer);
+        plain.count = 0U;
+    }
+
+    // Two visits of one owner, with more notes than one chunk holds.
+    for (uint32_t part = 0U; part < 2U; part++) {
+        assert(HelixDeferredRoots_BeginOwner(heap, (Object *)owner, &writer));
+        HelixDeferredRoots_NoteCallback(heap, (Object *)owner, &writer);
+        for (uint32_t i = part * (TARGETS / 2U);
+             i < (part + 1U) * (TARGETS / 2U); i++) {
+            Object *target = (Object *)blobWords(targets)[i];
+            HelixDeferredRoots_NoteCallback(heap, target, &writer);
+            HelixDeferredRoots_NoteCallback(heap, target, &writer);
+        }
+        HelixDeferredRoots_EndOwner(heap, &writer);
+    }
+    assert(HelixDeferredRoots_BeginOwner(heap, (Object *)other, &writer));
+    HelixDeferredRoots_NoteCallback(heap, (Object *)blobWords(targets)[7],
+                                    &writer);
+    HelixDeferredRoots_EndOwner(heap, &writer);
+    assert(plain.count == 0U);
+
+    noted.count = 0U;
+    HelixDeferredRoots_Visit(heap, (Object *)targets, recordDeferredVisit,
+                             &noted);
+    assert(noted.count == 0U);
+    HelixDeferredRoots_Visit(heap, (Object *)other, recordDeferredVisit,
+                             &noted);
+    assert(noted.count == 1U &&
+           noted.seen[0] == (Object *)blobWords(targets)[7]);
+    noted.count = 0U;
+    HelixDeferredRoots_Visit(heap, (Object *)owner, recordDeferredVisit,
+                             &noted);
+    assert(noted.count == TARGETS);
+    uint64_t sum = 0U;
+    uint64_t expected = 0U;
+    for (uint32_t i = 0U; i < TARGETS; i++) {
+        sum += (uint64_t)(uintptr_t)noted.seen[i];
+        expected += (uint64_t)blobWords(targets)[i];
+    }
+    assert(sum == expected);
+
+    // A full arena.
+    HelixDeferredRootsWriter late;
+    HelixDeferredRootsWriter_Init(&late, recordDeferredVisit, &plain);
+    const size_t arenaCap = heap->deferredRoots.arenaCap;
+    heap->deferredRoots.arenaCap = atomic_load(&heap->deferredRoots.arenaTop);
+    assert(HelixDeferredRoots_BeginOwner(heap, (Object *)targets, &late));
+    HelixDeferredRoots_NoteCallback(heap, (Object *)other, &late);
+    HelixDeferredRoots_EndOwner(heap, &late);
+    assert(plain.count == 1U && plain.seen[0] == (Object *)other);
+    heap->deferredRoots.arenaCap = arenaCap;
+
+    // A full table of owners.
+    plain.count = 0U;
+    const size_t ownerCap = heap->deferredRoots.ownerCap;
+    HelixDeferredOwner *owners = heap->deferredRoots.owners;
+    HelixDeferredOwner tiny[2];
+    atomic_init(&tiny[0].addr, UINTPTR_MAX);
+    atomic_init(&tiny[1].addr, UINTPTR_MAX);
+    atomic_init(&tiny[0].firstRun, 0U);
+    atomic_init(&tiny[1].firstRun, 0U);
+    heap->deferredRoots.owners = tiny;
+    heap->deferredRoots.ownerCap = 2U;
+    assert(HelixDeferredRoots_BeginOwner(heap, (Object *)targets, &late));
+    for (uint32_t i = 0U; i < 5U; i++) {
+        HelixDeferredRoots_NoteCallback(heap, (Object *)blobWords(targets)[i],
+                                        &late);
+    }
+    HelixDeferredRoots_EndOwner(heap, &late);
+    assert(plain.count == 5U);
+    for (uint32_t i = 0U; i < 5U; i++) {
+        assert(plain.seen[i] == (Object *)blobWords(targets)[i]);
+    }
+    heap->deferredRoots.owners = owners;
+    heap->deferredRoots.ownerCap = ownerCap;
+    assert(atomic_load(&heap->deferredRoots.fallbacks) == 6ULL);
+
+    HelixDeferredRoots_Release(heap);
+    assert(heap->deferredRoots.mapping == NULL);
+    quiesceBgGcEnd();
+}
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct BlobMoverState {
+    _Atomic(uintptr_t) holders[DEFERRED_TEST_LIVE];
+    _Atomic(bool) stop;
+    _Atomic(uint64_t) moves;
+} BlobMoverState;
+
+static BlobMoverState blobMover;
+
+// Takes targets out of raw memory and puts them back, without any barrier, as
+// a resumed continuation does. In between only this stack refers to them.
+static void *blobMoverThread(void *arg) {
+    (void)arg;
+    uint64_t moves = 0U;
+    while (!atomic_load_explicit(&blobMover.stop, memory_order_acquire)) {
+        uintptr_t held[DEFERRED_TEST_LIVE];
+        for (uint32_t i = 0U; i < DEFERRED_TEST_LIVE; i++) {
+            uintptr_t *words =
+                blobWords((ArrayHeader *)atomic_load(&blobMover.holders[i]));
+            _Atomic(uintptr_t) *slot = (_Atomic(uintptr_t) *)&words[i % 4U];
+            held[i] = atomic_exchange(slot, 0U);
+        }
+        for (uint32_t spin = 0U; spin < 20U; spin++) {
+            scalanative_GC_yield();
+            Helix_MicroYield();
+        }
+        for (uint32_t i = 0U; i < DEFERRED_TEST_LIVE; i++) {
+            assert(held[i] != 0U);
+            assert(blobIsAllocated(held[i]));
+            assert(blobWords((ArrayHeader *)held[i])[0] ==
+                   (uintptr_t)(131000 + i));
+            uintptr_t *words =
+                blobWords((ArrayHeader *)atomic_load(&blobMover.holders[i]));
+            atomic_store((_Atomic(uintptr_t) *)&words[i % 4U], held[i]);
+        }
+        moves += DEFERRED_TEST_LIVE;
+        atomic_store(&blobMover.moves, moves);
+        scalanative_GC_yield();
+    }
+    return NULL;
+}
+#endif
+
+NOINLINE void test_dead_special_cycles_and_deferred_roots(void) {
+    printf("Running test_dead_special_cycles_and_deferred_roots...\n");
+    static _Atomic(uintptr_t) roots[4];
+    static uintptr_t masked[DEFERRED_TEST_CYCLES];
+    scalanative_GC_add_roots((void *)roots, (void *)(roots + 4));
+
+    // Maps the live bitmap, which the table check needs.
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    checkDeferredRootsTable(roots);
+    for (uint32_t i = 0U; i < 4U; i++) {
+        atomic_store(&roots[i], 0U);
+    }
+    scrubStackFrame();
+
+    // 1. Blobs that refer to each other are freed once nothing else does.
+    quiesceBgGcBegin();
+    makeDeadBlobCycles(masked);
+    assert(countAllocatedBlobs(masked, DEFERRED_TEST_CYCLES) ==
+           DEFERRED_TEST_CYCLES);
+    scrubStackFrame();
+    quiesceBgGcEnd();
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    const uint32_t left = countAllocatedBlobs(masked, DEFERRED_TEST_CYCLES);
+    // A stale word on a stack may keep a few.
+    assert(!helixHeap.backingStore->supportsVirtualOvercommit ||
+           left < DEFERRED_TEST_CYCLES / 50U);
+
+    // 2. Young objects that only raw memory refers to stay, also through
+    //    interior pointers and several words for one object.
+    ArrayHeader *youngs = allocBlobOfWords(DEFERRED_TEST_YOUNG_NODES * 2U);
+    atomic_store(&roots[0], (uintptr_t)youngs);
+    for (uint32_t i = 0U; i < DEFERRED_TEST_YOUNG_NODES; i++) {
+        TestNode *node = allocNode(131100000ULL + i);
+        blobWords(youngs)[2U * i] = (uintptr_t)node;
+        blobWords(youngs)[2U * i + 1U] = (uintptr_t)&node->payload[2];
+    }
+    for (uint32_t round = 0U; round < 3U; round++) {
+        assert(HelixCollector_CollectOld(&helixHeap, true));
+        (void)HelixCollector_CollectYoung(&helixHeap, true);
+        for (uint32_t i = 0U; i < DEFERRED_TEST_YOUNG_NODES; i++) {
+            verifyNode((TestNode *)blobWords(youngs)[2U * i], 131100000ULL + i);
+        }
+    }
+    atomic_store(&roots[0], 0U);
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // 3. A target that leaves the raw memory during the mark stays alive.
+    scalanative_GC_add_roots((void *)blobMover.holders,
+                             (void *)(blobMover.holders + DEFERRED_TEST_LIVE));
+    for (uint32_t i = 0U; i < DEFERRED_TEST_LIVE; i++) {
+        ArrayHeader *holder = allocBlobOfWords(4U);
+        atomic_store(&blobMover.holders[i], (uintptr_t)holder);
+        ArrayHeader *target = allocBlobOfWords(2U);
+        blobWords(target)[0] = (uintptr_t)(131000 + i);
+        blobWords(holder)[i % 4U] = (uintptr_t)target;
+    }
+    atomic_store(&blobMover.stop, false);
+    atomic_store(&blobMover.moves, 0U);
+    pthread_t mover;
+    assert(scalanative_GC_pthread_create(&mover, NULL, blobMoverThread, NULL) ==
+           0);
+    while (atomic_load(&blobMover.moves) == 0U) {
+        scalanative_GC_yield();
+        Helix_MicroYield();
+    }
+    for (uint32_t round = 0U; round < 40U; round++) {
+        assert(HelixCollector_CollectOld(&helixHeap, true));
+        for (uint32_t i = 0U; i < 200U; i++) {
+            (void)allocBlobOfWords(2U);
+        }
+    }
+    atomic_store_explicit(&blobMover.stop, true, memory_order_release);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    pthread_join(mover, NULL);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+    for (uint32_t i = 0U; i < DEFERRED_TEST_LIVE; i++) {
+        atomic_store(&blobMover.holders[i], 0U);
+    }
+    scalanative_GC_remove_roots(
+        (void *)blobMover.holders,
+        (void *)(blobMover.holders + DEFERRED_TEST_LIVE));
+#endif
+
+    scalanative_GC_remove_roots((void *)roots, (void *)(roots + 4));
+    scrubStackFrame();
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    printf("  PASS (%u of %u dead blobs left)\n", left, DEFERRED_TEST_CYCLES);
+}

@@ -5,6 +5,7 @@
 #include <stdint.h>
 #if defined(SCALANATIVE_GC_HELIX)
 
+#include "HelixDeferredRoots.h"
 #include "HelixHeapInternal.h"
 #include "HelixAllocProfile.h"
 #include "HelixTrace.h"
@@ -2339,6 +2340,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->specialOldPrefix = 0;
     heap->stwInitYoungSpecialOldPrefix = SIZE_MAX;
     atomic_init(&heap->specialObjectCountHint, 0U);
+    memset(&heap->deferredRoots, 0, sizeof(heap->deferredRoots));
     atomic_init(&heap->specialMpscSubmissions, 0ULL);
     atomic_init(&heap->stwResumedSpecials, 0U);
     atomic_init(&heap->stwResumedOldPrefixSpecials, 0U);
@@ -2840,6 +2842,7 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     HelixWorkQueue_Destroy(&heap->oldMarkQueue);
     HelixWorkQueue_Destroy(&heap->oldMarkYoungQueue);
     HelixWorkQueue_Destroy(&heap->oldMarkRawYoungRoots);
+    HelixDeferredRoots_Release(heap);
     HelixWorkQueue_Destroy(&heap->satbQueue);
     HelixWorkQueue_Destroy(&heap->youngWeakRefQueue);
     HelixWorkQueue_Destroy(&heap->oldWeakRefQueue);
@@ -3275,6 +3278,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     HelixWorkQueue_ResetAfterFork(&heap->oldMarkQueue);
     HelixWorkQueue_ResetAfterFork(&heap->oldMarkYoungQueue);
     HelixWorkQueue_ResetAfterFork(&heap->oldMarkRawYoungRoots);
+    // The next cycle unmaps the tables of an interrupted one.
+    HelixDeferredRoots_DisarmSTW(heap);
     HelixSpanRingPool_ResetAfterFork(heap->oldSpanRing);
     HelixWorkQueue_ResetAfterFork(&heap->satbQueue);
     HelixWorkQueue_ResetAfterFork(&heap->youngWeakRefQueue);

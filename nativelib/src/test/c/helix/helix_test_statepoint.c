@@ -2209,7 +2209,8 @@ NOINLINE void test_db08_vt_zero_pin_real_gc_cycle(void) {
     helix_scanSpecialEntrySTW(&helixHeap, &youngEntry, committed,
                               /*pinRegions=*/true, /*isOldMarkMode=*/false,
                               HELIX_ROOT_FILTER_YOUNG_ONLY, -1, 0U, NULL, NULL,
-                              NULL, &ySkipped, &yBytes, &yDyn, &preciseYoung);
+                              NULL, &ySkipped, &yBytes, &yDyn,
+                              /*deferred=*/NULL, &preciseYoung);
 
     assert(g_db08Tracer.traceCalls == 1);
     assert((SFS_LOAD_ACQUIRE(&sfsYoung.flags) & SFS_FLAG_UNPINNED_SCAN) != 0U);
@@ -2295,7 +2296,8 @@ NOINLINE void test_db08_vt_zero_pin_real_gc_cycle(void) {
     helix_scanSpecialEntrySTW(&helixHeap, &oldEntry, committed,
                               /*pinRegions=*/true, /*isOldMarkMode=*/false,
                               HELIX_ROOT_FILTER_OLD_GROUP, 0, 0U, NULL, NULL,
-                              NULL, &oSkipped, &oBytes, &oDyn, &preciseOld);
+                              NULL, &oSkipped, &oBytes, &oDyn,
+                              /*deferred=*/NULL, &preciseOld);
 
     assert(g_db08Tracer.traceCalls == 1);
     assert((SFS_LOAD_ACQUIRE(&sfsOld.flags) & SFS_FLAG_UNPINNED_SCAN) != 0U);
@@ -2366,7 +2368,8 @@ NOINLINE void test_db08_vt_zero_pin_real_gc_cycle(void) {
     helix_scanSpecialEntrySTW(&helixHeap, &pinEntry, committed,
                               /*pinRegions=*/true, /*isOldMarkMode=*/false,
                               HELIX_ROOT_FILTER_YOUNG_ONLY, -1, 0U, NULL, NULL,
-                              NULL, &fSkipped, &fBytes, &fDyn, &preciseFail);
+                              NULL, &fSkipped, &fBytes, &fDyn,
+                              /*deferred=*/NULL, &preciseFail);
     assert(preciseFail.count == 0u);
     HelixPreciseRootList_Destroy(&preciseFail);
 
@@ -2724,7 +2727,8 @@ NOINLINE void test_db08_multishot_has_live_collector_guard(void) {
     helix_scanSpecialEntrySTW(&helixHeap, &entry, committed,
                               /*pinRegions=*/true, /*isOldMarkMode=*/false,
                               HELIX_ROOT_FILTER_YOUNG_ONLY, -1, 0U, NULL, NULL,
-                              NULL, &skipped, &bytes, &dyn, &precise);
+                              NULL, &skipped, &bytes, &dyn, /*deferred=*/NULL,
+                              &precise);
 
     assert(g_stage14BlobResolverCalls >= 1u);
     assert((SFS_LOAD_ACQUIRE(&msSfs->flags) & SFS_FLAG_UNPINNED_SCAN) != 0U);
@@ -2748,7 +2752,8 @@ NOINLINE void test_db08_multishot_has_live_collector_guard(void) {
     helix_scanSpecialEntrySTW(&helixHeap, &entry, committed,
                               /*pinRegions=*/true, /*isOldMarkMode=*/false,
                               HELIX_ROOT_FILTER_YOUNG_ONLY, -1, 0U, NULL, NULL,
-                              NULL, &skipped, &bytes, &dyn, NULL);
+                              NULL, &skipped, &bytes, &dyn, /*deferred=*/NULL,
+                              NULL);
 
     assert(g_stage14BlobResolverCalls >= 1u);
     assert((SFS_LOAD_ACQUIRE(&msSfs->flags) & SFS_FLAG_UNPINNED_SCAN) == 0U);
