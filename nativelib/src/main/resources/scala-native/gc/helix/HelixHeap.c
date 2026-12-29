@@ -5607,10 +5607,10 @@ helix_allocMediumSuperRegionMode(HelixHeap *heap, bool isLeaf,
 #else
                 (void)anyMuzzy;
 #endif
-                // Defer raising `dirtyLimit` until this super-region is
-                // actually installed into `pool` (not returned untouched on
-                // lock contention), preserving `CLEAN` decay state on unused
-                // spans.
+                // For copies, defer raising `dirtyLimit` until this
+                // super-region is actually installed into `pool` (not returned
+                // untouched on lock contention), preserving `CLEAN` decay state
+                // on unused spans.
             }
 
             mutex_lock(&heap->regionLock);

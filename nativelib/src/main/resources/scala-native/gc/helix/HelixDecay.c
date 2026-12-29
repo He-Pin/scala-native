@@ -677,6 +677,8 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
         atomic_load_explicit(&heap->oldGroupEvacActive, memory_order_acquire)) {
         return;
     }
+    uint_fast64_t servedDueNs =
+        atomic_load_explicit(&heap->oldDecayDueNs, memory_order_acquire);
     if (!aggressive) {
         helixEnsureDecayWheel(heap);
     }
@@ -1264,7 +1266,10 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
             break;
     }
     if (aggressive) {
-        atomic_store_explicit(&heap->oldDecayDueNs, 0ULL, memory_order_release);
+        // Keep a release that another cycle has scheduled in the meantime.
+        atomic_compare_exchange_strong_explicit(
+            &heap->oldDecayDueNs, &servedDueNs, 0ULL, memory_order_acq_rel,
+            memory_order_relaxed);
     }
 }
 
