@@ -67,6 +67,182 @@ object Proxy {
       )
       .asInstanceOf[scala.Array[AnyRef]]
   }
+  @alwaysinline def GC_Helix_copyOfBooleanArray(
+      original: scala.Array[scala.Boolean],
+      srcPos: Int,
+      copyLength: Int,
+      newLength: Int
+  ): scala.Array[scala.Boolean] = {
+    if (original == null) throw new NullPointerException()
+    val srcPtr = Intrinsics.castObjectToRawPtr(original)
+    val arrcls = Intrinsics.castObjectToRawPtr(classOf[BooleanArray])
+    Intrinsics
+      .castRawPtrToObject(
+        GC.copyOfPrim(
+          arrcls,
+          srcPtr,
+          Intrinsics.castIntToRawSizeUnsigned(srcPos),
+          Intrinsics.castIntToRawSizeUnsigned(copyLength),
+          Intrinsics.castIntToRawSizeUnsigned(newLength),
+          Intrinsics.castIntToRawSize(1)
+        )
+      )
+      .asInstanceOf[scala.Array[scala.Boolean]]
+  }
+  @alwaysinline def GC_Helix_copyOfByteArray(
+      original: scala.Array[scala.Byte],
+      srcPos: Int,
+      copyLength: Int,
+      newLength: Int
+  ): scala.Array[scala.Byte] = {
+    if (original == null) throw new NullPointerException()
+    val srcPtr = Intrinsics.castObjectToRawPtr(original)
+    val arrcls = Intrinsics.castObjectToRawPtr(classOf[ByteArray])
+    Intrinsics
+      .castRawPtrToObject(
+        GC.copyOfPrim(
+          arrcls,
+          srcPtr,
+          Intrinsics.castIntToRawSizeUnsigned(srcPos),
+          Intrinsics.castIntToRawSizeUnsigned(copyLength),
+          Intrinsics.castIntToRawSizeUnsigned(newLength),
+          Intrinsics.castIntToRawSize(1)
+        )
+      )
+      .asInstanceOf[scala.Array[scala.Byte]]
+  }
+  @alwaysinline def GC_Helix_copyOfCharArray(
+      original: scala.Array[scala.Char],
+      srcPos: Int,
+      copyLength: Int,
+      newLength: Int
+  ): scala.Array[scala.Char] = {
+    if (original == null) throw new NullPointerException()
+    val srcPtr = Intrinsics.castObjectToRawPtr(original)
+    val arrcls = Intrinsics.castObjectToRawPtr(classOf[CharArray])
+    Intrinsics
+      .castRawPtrToObject(
+        GC.copyOfPrim(
+          arrcls,
+          srcPtr,
+          Intrinsics.castIntToRawSizeUnsigned(srcPos),
+          Intrinsics.castIntToRawSizeUnsigned(copyLength),
+          Intrinsics.castIntToRawSizeUnsigned(newLength),
+          Intrinsics.castIntToRawSize(2)
+        )
+      )
+      .asInstanceOf[scala.Array[scala.Char]]
+  }
+  @alwaysinline def GC_Helix_copyOfShortArray(
+      original: scala.Array[scala.Short],
+      srcPos: Int,
+      copyLength: Int,
+      newLength: Int
+  ): scala.Array[scala.Short] = {
+    if (original == null) throw new NullPointerException()
+    val srcPtr = Intrinsics.castObjectToRawPtr(original)
+    val arrcls = Intrinsics.castObjectToRawPtr(classOf[ShortArray])
+    Intrinsics
+      .castRawPtrToObject(
+        GC.copyOfPrim(
+          arrcls,
+          srcPtr,
+          Intrinsics.castIntToRawSizeUnsigned(srcPos),
+          Intrinsics.castIntToRawSizeUnsigned(copyLength),
+          Intrinsics.castIntToRawSizeUnsigned(newLength),
+          Intrinsics.castIntToRawSize(2)
+        )
+      )
+      .asInstanceOf[scala.Array[scala.Short]]
+  }
+  @alwaysinline def GC_Helix_copyOfIntArray(
+      original: scala.Array[scala.Int],
+      srcPos: Int,
+      copyLength: Int,
+      newLength: Int
+  ): scala.Array[scala.Int] = {
+    if (original == null) throw new NullPointerException()
+    val srcPtr = Intrinsics.castObjectToRawPtr(original)
+    val arrcls = Intrinsics.castObjectToRawPtr(classOf[IntArray])
+    Intrinsics
+      .castRawPtrToObject(
+        GC.copyOfPrim(
+          arrcls,
+          srcPtr,
+          Intrinsics.castIntToRawSizeUnsigned(srcPos),
+          Intrinsics.castIntToRawSizeUnsigned(copyLength),
+          Intrinsics.castIntToRawSizeUnsigned(newLength),
+          Intrinsics.castIntToRawSize(4)
+        )
+      )
+      .asInstanceOf[scala.Array[scala.Int]]
+  }
+  @alwaysinline def GC_Helix_copyOfFloatArray(
+      original: scala.Array[scala.Float],
+      srcPos: Int,
+      copyLength: Int,
+      newLength: Int
+  ): scala.Array[scala.Float] = {
+    if (original == null) throw new NullPointerException()
+    val srcPtr = Intrinsics.castObjectToRawPtr(original)
+    val arrcls = Intrinsics.castObjectToRawPtr(classOf[FloatArray])
+    Intrinsics
+      .castRawPtrToObject(
+        GC.copyOfPrim(
+          arrcls,
+          srcPtr,
+          Intrinsics.castIntToRawSizeUnsigned(srcPos),
+          Intrinsics.castIntToRawSizeUnsigned(copyLength),
+          Intrinsics.castIntToRawSizeUnsigned(newLength),
+          Intrinsics.castIntToRawSize(4)
+        )
+      )
+      .asInstanceOf[scala.Array[scala.Float]]
+  }
+  @alwaysinline def GC_Helix_copyOfLongArray(
+      original: scala.Array[scala.Long],
+      srcPos: Int,
+      copyLength: Int,
+      newLength: Int
+  ): scala.Array[scala.Long] = {
+    if (original == null) throw new NullPointerException()
+    val srcPtr = Intrinsics.castObjectToRawPtr(original)
+    val arrcls = Intrinsics.castObjectToRawPtr(classOf[LongArray])
+    Intrinsics
+      .castRawPtrToObject(
+        GC.copyOfPrim(
+          arrcls,
+          srcPtr,
+          Intrinsics.castIntToRawSizeUnsigned(srcPos),
+          Intrinsics.castIntToRawSizeUnsigned(copyLength),
+          Intrinsics.castIntToRawSizeUnsigned(newLength),
+          Intrinsics.castIntToRawSize(8)
+        )
+      )
+      .asInstanceOf[scala.Array[scala.Long]]
+  }
+  @alwaysinline def GC_Helix_copyOfDoubleArray(
+      original: scala.Array[scala.Double],
+      srcPos: Int,
+      copyLength: Int,
+      newLength: Int
+  ): scala.Array[scala.Double] = {
+    if (original == null) throw new NullPointerException()
+    val srcPtr = Intrinsics.castObjectToRawPtr(original)
+    val arrcls = Intrinsics.castObjectToRawPtr(classOf[DoubleArray])
+    Intrinsics
+      .castRawPtrToObject(
+        GC.copyOfPrim(
+          arrcls,
+          srcPtr,
+          Intrinsics.castIntToRawSizeUnsigned(srcPos),
+          Intrinsics.castIntToRawSizeUnsigned(copyLength),
+          Intrinsics.castIntToRawSizeUnsigned(newLength),
+          Intrinsics.castIntToRawSize(8)
+        )
+      )
+      .asInstanceOf[scala.Array[scala.Double]]
+  }
   @alwaysinline def GC_Helix_identityHashCode(obj: AnyRef): Int =
     if (obj == null) 0
     else HelixRuntime.identityHashCode(Intrinsics.castObjectToRawPtr(obj))

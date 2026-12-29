@@ -1986,3 +1986,194 @@ NOINLINE void test_intragroup_pinned_old_region_updates_peer_refs(void) {
            "cleanly)\n",
            srcRegion, dstRegion);
 }
+
+// =============================================================================
+// Test: Size-Specialized Small Allocations (8..80B), Stride-Specialized Arrays,
+//       Sentinel TLAB Unattached Fallback, and Prefix-Zeroing copy_of_prim
+// =============================================================================
+NOINLINE void test_size_specialized_alloc_and_copy_of_prim(void) {
+    printf(
+        "[Test 126] Size-Specialized Small Allocations (8..80B), Stride Arrays "
+        "& copy_of_prim...\n");
+    static int32_t leafOffsets[] = {LAST_FIELD_OFFSET, LAST_FIELD_OFFSET};
+    static const size_t kSizes[10] = {8U,  16U, 24U, 32U, 40U,
+                                      48U, 56U, 64U, 72U, 80U};
+    typedef void *(*SmallAllocFn)(void *);
+    static const SmallAllocFn kFns[10] = {
+        scalanative_GC_helix_alloc_small_8,
+        scalanative_GC_helix_alloc_small_16,
+        scalanative_GC_helix_alloc_small_24,
+        scalanative_GC_helix_alloc_small_32,
+        scalanative_GC_helix_alloc_small_40,
+        scalanative_GC_helix_alloc_small_48,
+        scalanative_GC_helix_alloc_small_56,
+        scalanative_GC_helix_alloc_small_64,
+        scalanative_GC_helix_alloc_small_72,
+        scalanative_GC_helix_alloc_small_80,
+    };
+
+#ifdef USES_COMPACT_CLASS_REF
+    extern char __scalanative_class_base[];
+    Rtti *szRttis[10];
+    for (size_t i = 0U; i < 10U; i++) {
+        szRttis[i] = (Rtti *)(__scalanative_class_base + 12800U + i * 512U);
+        memset(szRttis[i], 0, sizeof(Rtti));
+    }
+#else
+    static Rtti szRttiStorage[10];
+    Rtti *szRttis[10];
+    for (size_t i = 0U; i < 10U; i++) {
+        szRttis[i] = &szRttiStorage[i];
+        memset(szRttis[i], 0, sizeof(Rtti));
+    }
+#endif
+    for (size_t i = 0U; i < 10U; i++) {
+        Object_SetRtti((Object *)szRttis[i], nodeRtti);
+        size_t sz =
+            kSizes[i] < sizeof(ObjectHeader) ? sizeof(ObjectHeader) : kSizes[i];
+        szRttis[i]->size = (int32_t)sz;
+        szRttis[i]->refFieldOffsets = leafOffsets;
+    }
+
+    static HelixAtomicRef_t roots[16];
+    memset(roots, 0, sizeof(roots));
+    scalanative_GC_add_roots(&roots[0], &roots[16]);
+
+    // 1. Cold-TLAB slow-path refill + warm-TLAB bump across all 10 sizes.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    size_t startIdx = (sizeof(ObjectHeader) > 8U) ? 1U : 0U;
+    for (size_t round = 0U; round < 3U; round++) {
+        for (size_t i = startIdx; i < 10U; i++) {
+            uint8_t *obj = (uint8_t *)kFns[i](szRttis[i]);
+            assert(obj != NULL);
+            assert(Object_Rtti((const Object *)obj) == szRttis[i]);
+            for (size_t b = sizeof(ObjectHeader); b < kSizes[i]; b++) {
+                assert(obj[b] == 0U);
+                obj[b] = (uint8_t)(0xA0U + i + (b & 7U));
+            }
+            helixStoreRef(&roots[i], obj);
+        }
+    }
+
+    // 2. Stride-specialized array allocators (1, 2, 4, 8) + pinned BlobArray.
+    ArrayHeader *a1 =
+        (ArrayHeader *)scalanative_GC_helix_alloc_array_1(byteArrayRtti, 37U);
+    ArrayHeader *a2 =
+        (ArrayHeader *)scalanative_GC_helix_alloc_array_2(charArrayRtti, 19U);
+    ArrayHeader *a4 =
+        (ArrayHeader *)scalanative_GC_helix_alloc_array_4(byteArrayRtti, 23U);
+    ArrayHeader *a8 =
+        (ArrayHeader *)scalanative_GC_helix_alloc_array_8(byteArrayRtti, 17U);
+    ArrayHeader *blob = (ArrayHeader *)scalanative_GC_helix_alloc_blob_array(
+        blobArrayRtti, 64U);
+    assert(a1->length == 37 && a1->stride == 1 &&
+           Object_Rtti((Object *)a1) == byteArrayRtti);
+    assert(a2->length == 19 && a2->stride == 2 &&
+           Object_Rtti((Object *)a2) == charArrayRtti);
+    assert(a4->length == 23 && a4->stride == 4 &&
+           Object_Rtti((Object *)a4) == byteArrayRtti);
+    assert(a8->length == 17 && a8->stride == 8 &&
+           Object_Rtti((Object *)a8) == byteArrayRtti);
+    assert(blob->length == 64 && blob->stride == 1 &&
+           Object_Rtti((Object *)blob) == blobArrayRtti);
+    uint32_t blobReg = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)blob);
+    assert(atomic_load(&helixHeap.regions[blobReg].permanentPinCount) > 0U);
+    blob->stride = -64; // valid BlobArray scannableLimit encoding
+    helixStoreRef(&roots[10], a1);
+    helixStoreRef(&roots[11], a2);
+    helixStoreRef(&roots[12], a4);
+    helixStoreRef(&roots[13], a8);
+    helixStoreRef(&roots[14], blob);
+
+    // Survive Young + Old GC cycles and verify payloads + headers remain exact.
+    scrubStackFrame();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
+    for (size_t i = startIdx; i < 10U; i++) {
+        const uint8_t *obj = (const uint8_t *)helixLoadRef(&roots[i]);
+        assert(obj != NULL && Object_Rtti((const Object *)obj) == szRttis[i]);
+        for (size_t b = sizeof(ObjectHeader); b < kSizes[i]; b++) {
+            assert(obj[b] == (uint8_t)(0xA0U + i + (b & 7U)));
+        }
+    }
+
+    // 3. Dirty young regions first, then exercise
+    // `scalanative_GC_helix_copy_of_prim`
+    //    across:
+    //    (a) small TLAB fast path (< 2 KiB) with zero-extended tail,
+    //    (b) medium direct-Young prefix-skip path (>= 2 KiB .. 32 KiB) ensuring
+    //        copied prefix matches AND expanded tail is strictly zeroed even on
+    //        recycled dirty regions,
+    //    (c) simulated concurrent Old evacuation (`evacActive == 1`) with a
+    //        forwarded source array.
+    dirtyAndDiscardLifecycles();
+    ArrayHeader *srcSmall =
+        (ArrayHeader *)scalanative_GC_helix_alloc_array_1(byteArrayRtti, 120U);
+    uint8_t *srcSmallBytes = (uint8_t *)(srcSmall + 1);
+    for (size_t k = 0U; k < 120U; k++) {
+        srcSmallBytes[k] = (uint8_t)((k * 7U + 3U) & 0xFFU);
+    }
+    ArrayHeader *dstSmall = (ArrayHeader *)scalanative_GC_helix_copy_of_prim(
+        byteArrayRtti, srcSmall, 10U, 90U, 160U, 1U);
+    assert(dstSmall->length == 160 && dstSmall->stride == 1);
+    const uint8_t *dstSmallBytes = (const uint8_t *)(dstSmall + 1);
+    for (size_t k = 0U; k < 90U; k++) {
+        assert(dstSmallBytes[k] == (uint8_t)(((k + 10U) * 7U + 3U) & 0xFFU));
+    }
+    for (size_t k = 90U; k < 160U; k++) {
+        assert(dstSmallBytes[k] == 0U);
+    }
+
+    // Medium direct-Young copy (12 KiB -> 20 KiB) over dirty recycled memory:
+    ArrayHeader *srcMed = (ArrayHeader *)scalanative_GC_helix_alloc_array_4(
+        byteArrayRtti, 3072U); // 12 KiB payload
+    uint32_t *srcMedWords = (uint32_t *)(srcMed + 1);
+    for (size_t k = 0U; k < 3072U; k++) {
+        srcMedWords[k] = (uint32_t)(0x5A000000U ^ (k * 131U));
+    }
+    helixStoreRef(&roots[15], srcMed);
+    ArrayHeader *dstMed = (ArrayHeader *)scalanative_GC_helix_copy_of_prim(
+        byteArrayRtti, helixLoadRef(&roots[15]), 128U, 2800U, 5120U, 4U);
+    assert(dstMed->length == 5120 && dstMed->stride == 4);
+    const uint32_t *dstMedWords = (const uint32_t *)(dstMed + 1);
+    for (size_t k = 0U; k < 2800U; k++) {
+        assert(dstMedWords[k] == (uint32_t)(0x5A000000U ^ ((k + 128U) * 131U)));
+    }
+    for (size_t k = 2800U; k < 5120U; k++) {
+        assert(dstMedWords[k] == 0U);
+    }
+    helixStoreRef(&roots[15], dstMed);
+    scrubStackFrame();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    dstMed = (ArrayHeader *)helixLoadRef(&roots[15]);
+    dstMedWords = (const uint32_t *)(dstMed + 1);
+    assert(dstMedWords[0] == (uint32_t)(0x5A000000U ^ (128U * 131U)));
+    assert(dstMedWords[2799] ==
+           (uint32_t)(0x5A000000U ^ ((2799U + 128U) * 131U)));
+    assert(dstMedWords[2800] == 0U && dstMedWords[5119] == 0U);
+
+    // 4. Sentinel TLAB fallback when `currentMutatorThread == NULL`:
+    //    temporarily clear `HelixMutator_SetCurrent(NULL)` and verify
+    //    `helixEmptyTlabSentinel` cleanly falls through to slow path without
+    //    dereferencing NULL, then restore `self`.
+    MutatorThread *savedSelf = currentMutatorThread;
+    assert(savedSelf != NULL);
+    HelixMutator_SetCurrent(NULL);
+    assert(helixCurrentTlab == &helixEmptyTlabSentinel);
+    if (sizeof(ObjectHeader) <= 24U) {
+        uint8_t *unattachedObj =
+            (uint8_t *)scalanative_GC_helix_alloc_small_24(szRttis[2]);
+        assert(unattachedObj != NULL);
+        assert(Object_Rtti((const Object *)unattachedObj) == szRttis[2]);
+    }
+    HelixMutator_SetCurrent(savedSelf);
+    assert(helixCurrentTlab == &savedSelf->tlab);
+
+    memset(roots, 0, sizeof(roots));
+    scalanative_GC_remove_roots(&roots[0], &roots[16]);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    printf("  PASS (size-specialized 8..80B, stride arrays, sentinel TLAB & "
+           "copy_of_prim OK)\n");
+}

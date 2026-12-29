@@ -171,9 +171,16 @@ private[scalanative] object HelixLoweringAnalysis {
   ): (Boolean, Boolean) = {
     val _ = args
     externName(callee) match {
-      case Some("scalanative_GC_alloc_small") | Some("scalanative_GC_alloc") | Some("scalanative_GC_alloc_array") | Some("scalanative_GC_alloc_large") | Some(
-            "scalanative_GC_helix_copy_of_refs"
-          ) | Some("scalanative_GC_helix_alloc_raw_ptr_box") =>
+      case Some(nm)
+          if nm == "scalanative_GC_alloc_small" ||
+            nm == "scalanative_GC_alloc" ||
+            nm == "scalanative_GC_alloc_array" ||
+            nm == "scalanative_GC_alloc_large" ||
+            nm == "scalanative_GC_helix_copy_of_refs" ||
+            nm == "scalanative_GC_helix_copy_of_prim" ||
+            nm == "scalanative_GC_helix_alloc_raw_ptr_box" ||
+            HelixBarriers.isHelixSizeSpecializedSmallAlloc(nm) ||
+            HelixBarriers.isHelixStrideSpecializedArrayAlloc(nm) =>
         // All non-TLAB/Humongous reference allocations pre-dirty cards inside
         // `recordAllocationPublish` before returning (and `CopyOfRefsSlow`
         // re-establishes full card dirtying + SATB element preservation if an

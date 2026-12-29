@@ -552,6 +552,25 @@ void helixTestConfigureMockUnwind(const HelixTestMockFrame *frames,
                                   HelixTestUnwindStepHookFn stepHook);
 
 extern void *scalanative_GC_helix_alloc_pinned(void *info, size_t size);
+extern void *scalanative_GC_helix_alloc_small_8(void *info);
+extern void *scalanative_GC_helix_alloc_small_16(void *info);
+extern void *scalanative_GC_helix_alloc_small_24(void *info);
+extern void *scalanative_GC_helix_alloc_small_32(void *info);
+extern void *scalanative_GC_helix_alloc_small_40(void *info);
+extern void *scalanative_GC_helix_alloc_small_48(void *info);
+extern void *scalanative_GC_helix_alloc_small_56(void *info);
+extern void *scalanative_GC_helix_alloc_small_64(void *info);
+extern void *scalanative_GC_helix_alloc_small_72(void *info);
+extern void *scalanative_GC_helix_alloc_small_80(void *info);
+extern void *scalanative_GC_helix_alloc_array_1(Rtti *info, size_t length);
+extern void *scalanative_GC_helix_alloc_array_2(Rtti *info, size_t length);
+extern void *scalanative_GC_helix_alloc_array_4(Rtti *info, size_t length);
+extern void *scalanative_GC_helix_alloc_array_8(Rtti *info, size_t length);
+extern void *scalanative_GC_helix_alloc_blob_array(Rtti *info, size_t length);
+extern void *scalanative_GC_helix_copy_of_prim(Rtti *arrcls, void *srcObj,
+                                               size_t srcPos, size_t copyLen,
+                                               size_t newLen, size_t stride);
+void test_size_specialized_alloc_and_copy_of_prim(void);
 
 void test_stacktrace_signal_safe_formatter_and_fallback(void);
 void test_pool_filter_recycled_gap_fastpath_and_ttsp_policy(void);

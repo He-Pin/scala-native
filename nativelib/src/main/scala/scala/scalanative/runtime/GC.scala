@@ -481,6 +481,36 @@ object GC {
    *  `Arrays.copyOf` / `copyOfRange` on reference arrays. `cls` is the RTTI of
    *  the array class (matching `alloc_array`).
    */
+  @name("scalanative_GC_helix_alloc_array_1")
+  private[runtime] def helixAllocArray1(
+      cls: RawPtr,
+      length: RawSize
+  ): RawPtr = extern
+
+  @name("scalanative_GC_helix_alloc_array_2")
+  private[runtime] def helixAllocArray2(
+      cls: RawPtr,
+      length: RawSize
+  ): RawPtr = extern
+
+  @name("scalanative_GC_helix_alloc_array_4")
+  private[runtime] def helixAllocArray4(
+      cls: RawPtr,
+      length: RawSize
+  ): RawPtr = extern
+
+  @name("scalanative_GC_helix_alloc_array_8")
+  private[runtime] def helixAllocArray8(
+      cls: RawPtr,
+      length: RawSize
+  ): RawPtr = extern
+
+  @name("scalanative_GC_helix_alloc_blob_array")
+  private[runtime] def helixAllocBlobArray(
+      cls: RawPtr,
+      length: RawSize
+  ): RawPtr = extern
+
   @name("scalanative_GC_helix_copy_of_refs")
   private[runtime] def copyOfRefs(
       cls: RawPtr,
@@ -488,6 +518,16 @@ object GC {
       srcPos: RawSize,
       copyLen: RawSize,
       newLen: RawSize
+  ): RawPtr = extern
+
+  @name("scalanative_GC_helix_copy_of_prim")
+  private[runtime] def copyOfPrim(
+      cls: RawPtr,
+      srcObj: RawPtr,
+      srcPos: RawSize,
+      copyLen: RawSize,
+      newLen: RawSize,
+      stride: RawSize
   ): RawPtr = extern
 
   /** Helix GC post-clone barrier for shallow object copies. */

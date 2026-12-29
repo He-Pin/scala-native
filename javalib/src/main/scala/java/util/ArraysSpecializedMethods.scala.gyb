@@ -153,9 +153,13 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       ret
     }
 %   else:
-    val ret = new ${A}(newLength)
-    System.arraycopy(original, 0, ret, 0, copyLength)
-    ret
+    if (LinktimeInfo.gc.isHelix) {
+      Proxy.GC_Helix_copyOf${T}Array(original, 0, copyLength, newLength)
+    } else {
+      val ret = new ${A}(newLength)
+      System.arraycopy(original, 0, ret, 0, copyLength)
+      ret
+    }
 %   end
   }
 
@@ -183,10 +187,19 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       ret
     }
 %   else:
-    val copyLength = Math.min(retLength, original.length - start)
-    val ret = new ${A}(retLength)
-    System.arraycopy(original, start, ret, 0, copyLength)
-    ret
+    if (LinktimeInfo.gc.isHelix) {
+      val origLen = original.length
+      checkArrayLength(retLength)
+      if (start < 0 || start > origLen)
+        throw new ArrayIndexOutOfBoundsException(start)
+      val copyLength = Math.min(retLength, origLen - start)
+      Proxy.GC_Helix_copyOf${T}Array(original, start, copyLength, retLength)
+    } else {
+      val copyLength = Math.min(retLength, original.length - start)
+      val ret = new ${A}(retLength)
+      System.arraycopy(original, start, ret, 0, copyLength)
+      ret
+    }
 %   end
   }
 

@@ -161,7 +161,11 @@ private[scalanative] object HelixBarrierVerifier {
               s"Unlowered raw pointer/reference CAS ${callee.show} survived lowering without scalanative_GC_helix_atomic_cas_{intptr,ref}"
             )
 
-          case nir.Op.Call(_, nir.Val.Global(callee, _), args) if externName(callee).contains("scalanative_GC_alloc_small") =>
+          case nir.Op.Call(_, nir.Val.Global(callee, _), args)
+              if externName(callee).exists(nm =>
+                nm == "scalanative_GC_alloc_small" ||
+                  HelixBarriers.isHelixSizeSpecializedSmallAlloc(nm)
+              ) =>
             args.headOption match {
               case Some(nir.Val.Global(nir.Global.Member(clsName, sig), _)) if sig == nir.Sig.Generated("type") =>
                 meta.analysis.infos.get(clsName) match {
@@ -1003,7 +1007,8 @@ private[scalanative] object HelixBarrierVerifier {
       if (allocSatb) (true, allocYoung)
       else if (externName(callee).exists(nm =>
             nm == "scalanative_GC_helix_alloc_immortal" ||
-              nm == "scalanative_GC_helix_alloc_pinned"
+              nm == "scalanative_GC_helix_alloc_pinned" ||
+              nm == "scalanative_GC_helix_alloc_blob_array"
           )) (true, false)
       else if (HeapArrayAllocMethods.contains(callee)) (true, true)
       else if (progAnalysis.freshSatbFreeReturnMethods.contains(callee))
@@ -1694,7 +1699,8 @@ private[scalanative] object HelixBarrierVerifier {
           val lid = id.id
           val cid = canonId(lid)
           op match {
-            case nir.Op.Load(ty, ptr, _, _) if !mustNotEvacHere && !isStackVal(ptr) && !isModuleSlotVal(ptr) &&
+            case nir.Op.Load(ty, ptr, _, _)
+                if !mustNotEvacHere && !isStackVal(ptr) && !isModuleSlotVal(ptr) &&
                   !isModuleReadyVal(ptr) =>
               if (isHelixReferenceType(ty) &&
                   !progAnalysis.isImmortalOrOffHeapType(ty) &&
@@ -2128,6 +2134,7 @@ private[scalanative] object HelixBarrierVerifier {
                       externName(callee).exists { nm =>
                         nm == "scalanative_GC_helix_alloc_immortal" ||
                         nm == "scalanative_GC_helix_alloc_pinned" ||
+                        nm == "scalanative_GC_helix_alloc_blob_array" ||
                         nm == GCHelixWeakRefGetName ||
                         RawAtomicLoadOrExchangeExterns.contains(nm) ||
                         HelixResolvedAtomicRefLoadExterns.contains(nm)
@@ -2268,6 +2275,7 @@ private[scalanative] object HelixBarrierVerifier {
                         externName(callee).exists { nm =>
                           nm == "scalanative_GC_helix_alloc_immortal" ||
                           nm == "scalanative_GC_helix_alloc_pinned" ||
+                          nm == "scalanative_GC_helix_alloc_blob_array" ||
                           nm == GCHelixWeakRefGetName ||
                           RawAtomicLoadOrExchangeExterns.contains(nm) ||
                           HelixResolvedAtomicRefLoadExterns.contains(nm)

@@ -117,41 +117,82 @@ NOINLINE void scalanative_GC_shutdown(void) {
 
 #ifdef SN_THREAD_LOCALS_OUT_OF_LINE
 #define HELIX_ALLOC_MAYBE_NOINLINE NOINLINE
+// Under `SN_THREAD_LOCALS_OUT_OF_LINE`, every allocation entrypoint in this TU
+// is strictly `NOINLINE` and its fast path contains zero continuation suspend
+// points, so reading `helixCurrentTlab_storage` directly avoids a redundant
+// nested `noinline` TLS accessor call per allocation while still preventing
+// LLVM from hoisting TLS addresses into suspending Scala frames.
+#define HELIX_FAST_CURRENT_TLAB() SN_THREAD_LOCAL_DIRECT(helixCurrentTlab)
 #else
 #define HELIX_ALLOC_MAYBE_NOINLINE
+#define HELIX_FAST_CURRENT_TLAB() helixCurrentTlab
 #endif
 
-HELIX_GC_ALLOC_INLINE void *scalanative_GC_alloc_small(Rtti *info,
-                                                       size_t size) {
+// Go 1.27-inspired 80-byte size-specialized fast paths: 1-argument entrypoints
+// for 8..80B objects eliminate call-site `size` immediate materialization,
+// dynamic alignment rounding, and `self != NULL` branching (unattached threads
+// point `helixCurrentTlab` at `helixEmptyTlabSentinel` where `limit - cur ==
+// 0`), while capping forced LTO `always_inline` at 80B to protect L1i cache.
+#define DEFINE_HELIX_ALLOC_SMALL_SIZE(SZ)                                      \
+    HELIX_GC_ALLOC_INLINE void *scalanative_GC_helix_alloc_small_##SZ(         \
+        void *info) {                                                          \
+        const size_t alignedSz =                                               \
+            Helix_AlignUp((size_t)(SZ), HELIX_ALLOC_ALIGNMENT);                \
+        HelixAllocBuffer *tlab = HELIX_FAST_CURRENT_TLAB();                    \
+        uintptr_t cur = tlab->cursor;                                          \
+        uintptr_t limit = tlab->limit;                                         \
+        if (LIKELY(alignedSz <= limit - cur)) {                                \
+            __atomic_store_n(&tlab->cursor, cur + alignedSz,                   \
+                             __ATOMIC_RELAXED);                                \
+            __builtin_prefetch((void *)(cur + 288), 0, 3);                     \
+            Object *obj = (Object *)cur;                                       \
+            Object_SetRtti(obj, (Rtti *)info);                                 \
+            return (void *)obj;                                                \
+        }                                                                      \
+        return HelixHeap_AllocSmallSlow((Rtti *)info, alignedSz);              \
+    }
+
+DEFINE_HELIX_ALLOC_SMALL_SIZE(8)
+DEFINE_HELIX_ALLOC_SMALL_SIZE(16)
+DEFINE_HELIX_ALLOC_SMALL_SIZE(24)
+DEFINE_HELIX_ALLOC_SMALL_SIZE(32)
+DEFINE_HELIX_ALLOC_SMALL_SIZE(40)
+DEFINE_HELIX_ALLOC_SMALL_SIZE(48)
+DEFINE_HELIX_ALLOC_SMALL_SIZE(56)
+DEFINE_HELIX_ALLOC_SMALL_SIZE(64)
+DEFINE_HELIX_ALLOC_SMALL_SIZE(72)
+DEFINE_HELIX_ALLOC_SMALL_SIZE(80)
+
+#undef DEFINE_HELIX_ALLOC_SMALL_SIZE
+
+HELIX_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc_small(Rtti *info,
+                                                            size_t size) {
     size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);
-    MutatorThread *self = currentMutatorThread;
-    if (LIKELY(self != NULL)) {
-        uintptr_t cur = self->tlab.cursor;
-        uintptr_t limit = self->tlab.limit;
-        if (LIKELY(size >= HELIX_ALLOC_ALIGNMENT && size <= limit - cur)) {
-            __atomic_store_n(&self->tlab.cursor, cur + size, __ATOMIC_RELAXED);
-            __builtin_prefetch((void *)(cur + 288), 0, 3);
-            Object *obj = (Object *)cur;
-            Object_SetRtti(obj, info);
-            return (void *)obj;
-        }
+    HelixAllocBuffer *tlab = HELIX_FAST_CURRENT_TLAB();
+    uintptr_t cur = tlab->cursor;
+    uintptr_t limit = tlab->limit;
+    if (LIKELY(size >= HELIX_ALLOC_ALIGNMENT && size <= limit - cur)) {
+        __atomic_store_n(&tlab->cursor, cur + size, __ATOMIC_RELAXED);
+        __builtin_prefetch((void *)(cur + 288), 0, 3);
+        Object *obj = (Object *)cur;
+        Object_SetRtti(obj, info);
+        return (void *)obj;
     }
     return HelixHeap_AllocSmallSlow(info, size);
 }
 
 HELIX_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc(Rtti *info, size_t size) {
     size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);
-    MutatorThread *self = currentMutatorThread;
-    if (LIKELY(self != NULL && !HelixObject_IsSpecialTracked(info))) {
-        uintptr_t cur = self->tlab.cursor;
-        uintptr_t limit = self->tlab.limit;
-        if (LIKELY(size >= HELIX_ALLOC_ALIGNMENT && size <= limit - cur)) {
-            __atomic_store_n(&self->tlab.cursor, cur + size, __ATOMIC_RELAXED);
-            __builtin_prefetch((void *)(cur + 288), 0, 3);
-            Object *obj = (Object *)cur;
-            Object_SetRtti(obj, info);
-            return (void *)obj;
-        }
+    HelixAllocBuffer *tlab = HELIX_FAST_CURRENT_TLAB();
+    uintptr_t cur = tlab->cursor;
+    uintptr_t limit = tlab->limit;
+    if (LIKELY(size >= HELIX_ALLOC_ALIGNMENT && size <= limit - cur &&
+               !HelixObject_IsSpecialTracked(info))) {
+        __atomic_store_n(&tlab->cursor, cur + size, __ATOMIC_RELAXED);
+        __builtin_prefetch((void *)(cur + 288), 0, 3);
+        Object *obj = (Object *)cur;
+        Object_SetRtti(obj, info);
+        return (void *)obj;
     }
     return HelixHeap_AllocSlow(info, size);
 }
@@ -198,6 +239,41 @@ scalanative_GC_helix_alloc_raw_ptr_box(void *info, size_t size) {
     return HelixHeap_AllocRawPtrBox(&helixHeap, (Rtti *)info, size);
 }
 
+#define DEFINE_HELIX_ALLOC_ARRAY_STRIDE(STRIDE, SHIFT)                         \
+    HELIX_ALLOC_MAYBE_NOINLINE void *                                          \
+        scalanative_GC_helix_alloc_array_##STRIDE(Rtti *info, size_t length) { \
+        if (LIKELY(length <= 8192U)) {                                         \
+            size_t size =                                                      \
+                Helix_AlignUp(sizeof(ArrayHeader) + (length << (SHIFT)),       \
+                              HELIX_ALLOC_ALIGNMENT);                          \
+            HelixAllocBuffer *tlab = HELIX_FAST_CURRENT_TLAB();                \
+            uintptr_t cur = tlab->cursor;                                      \
+            uintptr_t limit = tlab->limit;                                     \
+            if (LIKELY(size <= limit - cur)) {                                 \
+                __atomic_store_n(&tlab->cursor, cur + size, __ATOMIC_RELAXED); \
+                __builtin_prefetch((void *)(cur + 288), 0, 3);                 \
+                ArrayHeader *arr = (ArrayHeader *)cur;                         \
+                ArrayHeader_SetDimensions(arr, (int32_t)length,                \
+                                          (int32_t)(STRIDE));                  \
+                Object_SetRtti((Object *)arr, info);                           \
+                return (void *)arr;                                            \
+            }                                                                  \
+        }                                                                      \
+        return HelixHeap_AllocArraySlow(info, length, (size_t)(STRIDE));       \
+    }
+
+DEFINE_HELIX_ALLOC_ARRAY_STRIDE(1, 0U)
+DEFINE_HELIX_ALLOC_ARRAY_STRIDE(2, 1U)
+DEFINE_HELIX_ALLOC_ARRAY_STRIDE(4, 2U)
+DEFINE_HELIX_ALLOC_ARRAY_STRIDE(8, 3U)
+
+#undef DEFINE_HELIX_ALLOC_ARRAY_STRIDE
+
+HELIX_ALLOC_MAYBE_NOINLINE void *
+scalanative_GC_helix_alloc_blob_array(Rtti *info, size_t length) {
+    return HelixHeap_AllocArraySlow(info, length, 1U);
+}
+
 HELIX_ALLOC_MAYBE_NOINLINE void *
 scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
     // Only arrays within HELIX_TLAB_MAX_REFILL (64KB) can fit in a TLAB.
@@ -210,20 +286,16 @@ scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
                !(stride == 1 && HelixObject_IsIntrinsicPinned(info)))) {
         size_t size = Helix_AlignUp(sizeof(ArrayHeader) + length * stride,
                                     HELIX_ALLOC_ALIGNMENT);
-        MutatorThread *self = currentMutatorThread;
-        if (LIKELY(self != NULL)) {
-            uintptr_t cur = self->tlab.cursor;
-            uintptr_t limit = self->tlab.limit;
-            if (LIKELY(size <= limit - cur)) {
-                __atomic_store_n(&self->tlab.cursor, cur + size,
-                                 __ATOMIC_RELAXED);
-                __builtin_prefetch((void *)(cur + 288), 0, 3);
-                ArrayHeader *arr = (ArrayHeader *)cur;
-                arr->length = (int32_t)length;
-                arr->stride = (int32_t)stride;
-                Object_SetRtti((Object *)arr, info);
-                return (void *)arr;
-            }
+        HelixAllocBuffer *tlab = HELIX_FAST_CURRENT_TLAB();
+        uintptr_t cur = tlab->cursor;
+        uintptr_t limit = tlab->limit;
+        if (LIKELY(size <= limit - cur)) {
+            __atomic_store_n(&tlab->cursor, cur + size, __ATOMIC_RELAXED);
+            __builtin_prefetch((void *)(cur + 288), 0, 3);
+            ArrayHeader *arr = (ArrayHeader *)cur;
+            ArrayHeader_SetDimensions(arr, (int32_t)length, (int32_t)stride);
+            Object_SetRtti((Object *)arr, info);
+            return (void *)arr;
         }
     }
     return HelixHeap_AllocArraySlow(info, length, stride);
@@ -239,46 +311,91 @@ scalanative_GC_helix_copy_of_refs(Rtti *arrcls, void *srcObj, size_t srcPos,
         size_t size =
             Helix_AlignUp(sizeof(ArrayHeader) + newLen * sizeof(HelixRef_t),
                           HELIX_ALLOC_ALIGNMENT);
-        MutatorThread *self = currentMutatorThread;
-        if (LIKELY(self != NULL)) {
-            uintptr_t cur = self->tlab.cursor;
-            uintptr_t limit = self->tlab.limit;
-            if (LIKELY(size <= limit - cur)) {
-                __atomic_store_n(&self->tlab.cursor, cur + size,
-                                 __ATOMIC_RELAXED);
-                __builtin_prefetch((void *)(cur + 288), 0, 3);
-                ArrayHeader *arr = (ArrayHeader *)cur;
-                arr->length = (int32_t)newLen;
-                arr->stride = (int32_t)sizeof(HelixRef_t);
-                Object_SetRtti((Object *)arr, arrcls);
-                if (LIKELY(copyLen > 0)) {
-                    const HelixBarrierState *st = &scalanative_GC_helix_state;
-                    uint8_t evacActive = atomic_load_explicit(
-                        (_Atomic(uint8_t) *)&st->evacActive,
-                        memory_order_relaxed);
-                    HelixRef_t *dstSlots = (HelixRef_t *)(arr + 1);
-                    const HelixRef_t *srcSlots =
-                        (const HelixRef_t *)((const ArrayHeader *)srcObj + 1) +
-                        srcPos;
-                    if (LIKELY(evacActive == 0 && copyLen <= 8)) {
-                        size_t i = 0;
+        HelixAllocBuffer *tlab = HELIX_FAST_CURRENT_TLAB();
+        uintptr_t cur = tlab->cursor;
+        uintptr_t limit = tlab->limit;
+        if (LIKELY(size <= limit - cur)) {
+            __atomic_store_n(&tlab->cursor, cur + size, __ATOMIC_RELAXED);
+            __builtin_prefetch((void *)(cur + 288), 0, 3);
+            ArrayHeader *arr = (ArrayHeader *)cur;
+            ArrayHeader_SetDimensions(arr, (int32_t)newLen,
+                                      (int32_t)sizeof(HelixRef_t));
+            Object_SetRtti((Object *)arr, arrcls);
+            if (LIKELY(copyLen > 0)) {
+                const HelixBarrierState *st = &scalanative_GC_helix_state;
+                uint8_t evacActive = atomic_load_explicit(
+                    (_Atomic(uint8_t) *)&st->evacActive, memory_order_relaxed);
+                HelixRef_t *dstSlots = (HelixRef_t *)(arr + 1);
+                const HelixRef_t *srcSlots =
+                    (const HelixRef_t *)((const ArrayHeader *)srcObj + 1) +
+                    srcPos;
+                if (LIKELY(evacActive == 0 && copyLen <= 8)) {
+                    size_t i = 0;
 #if defined(__clang__)
 #pragma clang loop unroll(disable) vectorize(disable)
 #endif
-                        do {
-                            dstSlots[i] = srcSlots[i];
-                            i++;
-                        } while (i < copyLen);
-                    } else {
-                        HelixBarrier_CopyRefsFreshSlow(
-                            dstSlots, (void *)srcSlots, copyLen, evacActive);
+                    do {
+                        dstSlots[i] = srcSlots[i];
+                        i++;
+                    } while (i < copyLen);
+                } else {
+                    HelixBarrier_CopyRefsFreshSlow(dstSlots, (void *)srcSlots,
+                                                   copyLen, evacActive);
+                }
+            }
+            return (void *)arr;
+        }
+    }
+    return HelixHeap_CopyOfRefsSlow(arrcls, srcObj, srcPos, copyLen, newLen);
+}
+
+HELIX_ALLOC_MAYBE_NOINLINE void *
+scalanative_GC_helix_copy_of_prim(Rtti *arrcls, void *srcObj, size_t srcPos,
+                                  size_t copyLen, size_t newLen,
+                                  size_t stride) {
+    // Small copies (< 2 KiB) bump directly from the pre-zeroed thread TLAB;
+    // medium/large copies (>= 2 KiB) bypass the TLAB into
+    // `HelixHeap_CopyOfPrimSlow`, keeping small-object TLAB residency intact
+    // while skipping redundant prefix `memset` on `[0 .. copyLen * stride)`.
+    if (LIKELY(newLen <= 2048U && copyLen <= newLen && stride <= 8U)) {
+        size_t newBytes = newLen * stride;
+        size_t size = Helix_AlignUp(sizeof(ArrayHeader) + newBytes,
+                                    HELIX_ALLOC_ALIGNMENT);
+        if (size < 2048U) {
+            HelixAllocBuffer *tlab = HELIX_FAST_CURRENT_TLAB();
+            uintptr_t cur = tlab->cursor;
+            uintptr_t limit = tlab->limit;
+            if (LIKELY(size <= limit - cur)) {
+                __atomic_store_n(&tlab->cursor, cur + size, __ATOMIC_RELAXED);
+                __builtin_prefetch((void *)(cur + 288), 0, 3);
+                ArrayHeader *arr = (ArrayHeader *)cur;
+                ArrayHeader_SetDimensions(arr, (int32_t)newLen,
+                                          (int32_t)stride);
+                Object_SetRtti((Object *)arr, arrcls);
+                size_t copyBytes = copyLen * stride;
+                if (LIKELY(copyBytes > 0U)) {
+                    const Object *resolvedSrc = (const Object *)srcObj;
+                    if (UNLIKELY(
+                            atomic_load_explicit(
+                                (_Atomic(uint8_t) *)&scalanative_GC_helix_state
+                                    .evacActive,
+                                memory_order_relaxed) != 0U)) {
+                        resolvedSrc =
+                            HelixObject_ResolveForwarded((Object *)srcObj);
                     }
+                    const uint8_t *srcBytes =
+                        (const uint8_t *)((const ArrayHeader *)resolvedSrc +
+                                          1) +
+                        srcPos * stride;
+                    memcpy((void *)(arr + 1), (const void *)srcBytes,
+                           copyBytes);
                 }
                 return (void *)arr;
             }
         }
     }
-    return HelixHeap_CopyOfRefsSlow(arrcls, srcObj, srcPos, copyLen, newLen);
+    return HelixHeap_CopyOfPrimSlow(arrcls, srcObj, srcPos, copyLen, newLen,
+                                    stride);
 }
 
 void scalanative_GC_collect(void) {
@@ -627,7 +744,7 @@ static void CALLBACK helixProxyThreadCleanup(void *mutator) {
     if (mutator == NULL ||
         (helixShutdownInProgress != NULL && helixShutdownInProgress()))
         return;
-    currentMutatorThread = (MutatorThread *)mutator;
+    HelixMutator_SetCurrent((MutatorThread *)mutator);
     HelixMutatorThread_Delete(currentMutatorThread);
 }
 

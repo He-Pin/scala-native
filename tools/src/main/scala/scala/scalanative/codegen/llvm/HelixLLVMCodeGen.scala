@@ -192,8 +192,10 @@ private[llvm] final class HelixLLVMCodeGen(
   // its address from the GOT, and calls the cold slow path without a PLT stub
   // in shared-library builds. COFF ignores the visibility (already direct).
   def isImageLocalRuntimeSymbol(mn: String): Boolean =
-    mn == "scalanative_GC_helix_safepoint_action" ||
+    useBarriers && (
+      mn == "scalanative_GC_helix_safepoint_action" ||
       mn == "scalanative_GC_helix_yield_slow"
+    )
 
   def gcPollAsmConstraints: String =
     if (useBarriers) "r,~{x16},~{memory}" else "r,~{x16}"

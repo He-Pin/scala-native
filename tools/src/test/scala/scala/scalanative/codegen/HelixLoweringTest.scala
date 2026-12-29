@@ -1236,7 +1236,8 @@ class HelixLoweringTest extends CodeGenSpec {
       assertTrue(
         "publishes before the first return",
         publishBlock.exists {
-          case nir.Inst.Let(_, nir.Op.Store(_, nir.Val.Global(n, _), _, _, _), _) =>
+          case nir.Inst
+                .Let(_, nir.Op.Store(_, nir.Val.Global(n, _), _, _, _), _) =>
             n == ready
           case _ => false
         }
@@ -3353,7 +3354,12 @@ class HelixLoweringTest extends CodeGenSpec {
       assertEquals(
         "Allocating boxed unsafe.Ptr under Helix must NEVER bypass isolation via scalanative_GC_alloc_small",
         0,
-        allocCallsForBoxedPtr("scalanative_GC_alloc_small")
+        allocCallsForBoxedPtr("scalanative_GC_alloc_small") +
+          HelixBarriers.HelixSmallAllocSizes
+            .map(sz =>
+              allocCallsForBoxedPtr(s"scalanative_GC_helix_alloc_small_$sz")
+            )
+            .sum
       )
 
       def hasRegisterCall(insts: Seq[nir.Inst]): Boolean =
@@ -5880,6 +5886,139 @@ class HelixLoweringTest extends CodeGenSpec {
             s"storeNormalHeapFields must NOT emit pin_raw_ptr (compressed=$compressed)",
             0,
             pinRawCalls("storeNormalHeapFields")
+          )
+      }
+    }
+  }
+
+  @Test def helixSizeSpecializedSmallAllocationsAnd80ByteCutoff(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|final class EmptyLeaf
+           |final class TwoRefPair(var a: AnyRef, var b: AnyRef)
+           |final class Over80Bytes(
+           |    var f0: Long,
+           |    var f1: Long,
+           |    var f2: Long,
+           |    var f3: Long,
+           |    var f4: Long,
+           |    var f5: Long,
+           |    var f6: Long,
+           |    var f7: Long,
+           |    var f8: Long,
+           |    var f9: Long,
+           |    var ref: AnyRef
+           |)
+           |object Main {
+           |  @noinline def makeEmpty(): EmptyLeaf = new EmptyLeaf()
+           |  @noinline def makePair(x: AnyRef, y: AnyRef): TwoRefPair =
+           |    new TwoRefPair(x, y)
+           |  @noinline def makeOver80(x: AnyRef): Over80Bytes =
+           |    new Over80Bytes(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L, x)
+           |  def main(args: Array[String]): Unit = {
+           |    val e = makeEmpty()
+           |    val p = makePair(e, args)
+           |    val o = makeOver80(p)
+           |    if (o.ref == null) println("unreachable")
+           |  }
+           |}
+           |""".stripMargin
+    )
+
+    for (compressed <- Seq(false, true)) {
+      optimize(
+        entry = "Main",
+        sources = sources,
+        setupConfig = _.withGC(build.GC.helix)
+          .withMode(build.Mode.releaseFast)
+          .withMultithreading(true)
+          .withOptimize(true)
+          .withGarbageCollectorConfig(_.withCompressedReferences(compressed))
+      ) {
+        case (config, optimized) =>
+          import scala.concurrent.Await
+          import scala.concurrent.ExecutionContext.Implicits.global
+          import scala.concurrent.duration._
+
+          implicit val platform: PlatformInfo = PlatformInfo(config)
+          val proxies =
+            GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+          implicit val meta: Metadata = new Metadata(optimized, config, proxies)
+          val origGenerated = Generate(
+            build.ScalaNative.encodedMainClass(config),
+            optimized.defns ++ proxies
+          )
+          implicit val logger: build.Logger = config.logger
+          val loweredDefns =
+            Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
+
+          def externCalls(methodName: String): Seq[(String, Int)] = {
+            val defn = loweredDefns
+              .collectFirst {
+                case d: nir.Defn.Define
+                    if d.name.top == nir.Global.Top("Main$") &&
+                      (d.name
+                        .asInstanceOf[nir.Global.Member]
+                        .sig
+                        .unmangled match {
+                        case nir.Sig.Method(id, _, _) => id == methodName
+                        case _                        => false
+                      }) =>
+                  d
+              }
+              .getOrElse(sys.error(s"missing lowered method $methodName"))
+            defn.insts.collect {
+              case nir.Inst.Let(
+                    _,
+                    nir.Op
+                      .Call(_, nir.Val.Global(g: nir.Global.Member, _), args),
+                    _
+                  ) if g.sig.isExtern =>
+                g.sig.unmangled match {
+                  case nir.Sig.Extern(nm) => (nm, args.size)
+                  case _                  => ("", 0)
+                }
+            }
+          }
+
+          val emptyCalls = externCalls("makeEmpty")
+          assertTrue(
+            s"EmptyLeaf (<= 16B) must use 1-arg scalanative_GC_helix_alloc_small_{8,16} (compressed=$compressed): $emptyCalls",
+            emptyCalls.exists {
+              case (nm, arity) =>
+                (nm == "scalanative_GC_helix_alloc_small_8" ||
+                  nm == "scalanative_GC_helix_alloc_small_16") && arity == 1
+            }
+          )
+
+          val expectedPairSizes =
+            if (compressed)
+              Set(
+                "scalanative_GC_helix_alloc_small_16",
+                "scalanative_GC_helix_alloc_small_24"
+              )
+            else
+              Set(
+                "scalanative_GC_helix_alloc_small_24",
+                "scalanative_GC_helix_alloc_small_32"
+              )
+          val pairCalls = externCalls("makePair")
+          assertTrue(
+            s"TwoRefPair must use 1-arg size-specialized allocator in $expectedPairSizes (compressed=$compressed): $pairCalls",
+            pairCalls.exists {
+              case (nm, arity) => expectedPairSizes.contains(nm) && arity == 1
+            }
+          )
+          assertFalse(
+            s"Fresh TwoRefPair init stores must still elide SATB/card barriers (compressed=$compressed): $pairCalls",
+            pairCalls.exists(_._1.contains("satb")) ||
+              pairCalls.exists(_._1.contains("card"))
+          )
+
+          val over80Calls = externCalls("makeOver80")
+          assertTrue(
+            s"Over80Bytes (> 80B) must stay on 2-arg scalanative_GC_alloc_small (compressed=$compressed): $over80Calls",
+            over80Calls.contains(("scalanative_GC_alloc_small", 2))
           )
       }
     }

@@ -220,6 +220,36 @@ private[scalanative] object HelixBarriers {
   val GCHelixAllocPinned =
     nir.Val.Global(GCHelixAllocPinnedName, nir.Type.Ptr)
 
+  final val HelixSmallAllocMaxSize = 80
+  val HelixSmallAllocSizes: Seq[Int] =
+    Seq(8, 16, 24, 32, 40, 48, 56, 64, 72, 80)
+  val GCHelixAllocSmallOneArgSig: nir.Type.Function =
+    nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Ptr)
+  def GCHelixAllocSmallOneArgSig(
+      clsType: nir.Type.RefKind
+  ): nir.Type.Function =
+    GCHelixAllocSmallOneArgSig.copy(ret = clsType)
+  val GCHelixAllocSmallNamesBySize: Map[Int, nir.Global.Member] =
+    HelixSmallAllocSizes
+      .map(sz => sz -> Extern(s"scalanative_GC_helix_alloc_small_$sz"))
+      .toMap
+  val GCHelixAllocSmallBySize: Map[Int, nir.Val.Global] =
+    GCHelixAllocSmallNamesBySize.map {
+      case (sz, nm) => sz -> nir.Val.Global(nm, nir.Type.Ptr)
+    }
+  val HelixSizeSpecializedSmallAllocNames: Set[String] =
+    HelixSmallAllocSizes.map(sz => s"scalanative_GC_helix_alloc_small_$sz").toSet
+  val HelixStrideSpecializedArrayAllocNames: Set[String] = Set(
+    "scalanative_GC_helix_alloc_array_1",
+    "scalanative_GC_helix_alloc_array_2",
+    "scalanative_GC_helix_alloc_array_4",
+    "scalanative_GC_helix_alloc_array_8"
+  )
+  def isHelixSizeSpecializedSmallAlloc(nm: String): Boolean =
+    HelixSizeSpecializedSmallAllocNames.contains(nm)
+  def isHelixStrideSpecializedArrayAlloc(nm: String): Boolean =
+    HelixStrideSpecializedArrayAllocNames.contains(nm)
+
   val GCHelixAtomicCasIntptrName = Extern("scalanative_GC_helix_atomic_cas_intptr")
   val GCHelixAtomicCasIntptrSig = nir.Type.Function(
     Seq(nir.Type.Ptr, nir.Type.Ptr, nir.Type.Size, nir.Type.Int, nir.Type.Int, nir.Type.Bool),
@@ -363,6 +393,15 @@ private[scalanative] object HelixBarriers {
         GCHelixLlvmAssumeName,
         GCHelixLlvmAssumeSig
       )
-    )
+    ) ++ HelixSmallAllocSizes.map { sz =>
+      // Intentionally omit `NoInline` on `<= 80B` size-specialized allocators
+      // so Clang LTO inlines small fast paths while leaving >80B allocations
+      // out-of-line to protect L1 I-cache.
+      nir.Defn.Declare(
+        nir.Attrs.None.withIsExtern(true),
+        GCHelixAllocSmallNamesBySize(sz),
+        GCHelixAllocSmallOneArgSig
+      )
+    }
   }
 }

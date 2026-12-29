@@ -1487,9 +1487,10 @@ __attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap) {
     scalanative_throw(error);
 }
 
-static void *tryDirectAllocFromYoungRegion(HelixHeap *heap, uint32_t regionId,
-                                           size_t alignedSize,
-                                           uint32_t *outRetries) {
+static void *tryDirectAllocFromYoungRegionEx(HelixHeap *heap, uint32_t regionId,
+                                             size_t alignedSize,
+                                             size_t skipZeroPrefixBytes,
+                                             uint32_t *outRetries) {
     if (!helixIsRegionEligibleForPool(heap, regionId, HELIX_REGION_YOUNG, 0U)) {
         return NULL;
     }
@@ -1514,7 +1515,11 @@ static void *tryDirectAllocFromYoungRegion(HelixHeap *heap, uint32_t regionId,
                 *outRetries = retries;
             uintptr_t dirty =
                 atomic_load_explicit(&r->dirtyLimit, memory_order_acquire);
-            helixZeroClaimedRange(cur, cur + take, dirty);
+            size_t skip =
+                skipZeroPrefixBytes < take ? skipZeroPrefixBytes : take;
+            if (skip < take) {
+                helixZeroClaimedRange(cur + skip, cur + take, dirty);
+            }
             return (void *)cur;
         }
         if (cur != prevCur) {
@@ -1523,9 +1528,18 @@ static void *tryDirectAllocFromYoungRegion(HelixHeap *heap, uint32_t regionId,
     }
 }
 
-static void *tryDirectAllocFromActiveYoungPool(HelixHeap *heap,
-                                               size_t alignedSize,
-                                               uintptr_t threadSalt) {
+static inline void *tryDirectAllocFromYoungRegion(HelixHeap *heap,
+                                                  uint32_t regionId,
+                                                  size_t alignedSize,
+                                                  uint32_t *outRetries) {
+    return tryDirectAllocFromYoungRegionEx(heap, regionId, alignedSize, 0U,
+                                           outRetries);
+}
+
+static void *tryDirectAllocFromActiveYoungPoolEx(HelixHeap *heap,
+                                                 size_t alignedSize,
+                                                 size_t skipZeroPrefixBytes,
+                                                 uintptr_t threadSalt) {
     HelixActiveRegionPool *pool = &heap->activeYoungPool;
     uint32_t stripes =
         atomic_load_explicit(&pool->stripeCount, memory_order_acquire);
@@ -1544,8 +1558,8 @@ static void *tryDirectAllocFromActiveYoungPool(HelixHeap *heap,
         uint32_t sharedId =
             atomic_load_explicit(&pool->slots[idx], memory_order_acquire);
         uint32_t retries = 0U;
-        void *mem = tryDirectAllocFromYoungRegion(heap, sharedId, alignedSize,
-                                                  &retries);
+        void *mem = tryDirectAllocFromYoungRegionEx(
+            heap, sharedId, alignedSize, skipZeroPrefixBytes, &retries);
         if (UNLIKELY(retries >= 2U)) {
             HelixActivePool_NoteContention(heap, pool, retries);
             helixPoolRehashOnCollision(heap, pool, currentMutatorThread,
@@ -1557,9 +1571,18 @@ static void *tryDirectAllocFromActiveYoungPool(HelixHeap *heap,
     return NULL;
 }
 
-static void *allocDirectFromNewYoungRegion(HelixHeap *heap, size_t alignedSize,
-                                           uintptr_t threadSalt,
-                                           HelixReserveMode reserveMode) {
+static inline void *tryDirectAllocFromActiveYoungPool(HelixHeap *heap,
+                                                      size_t alignedSize,
+                                                      uintptr_t threadSalt) {
+    return tryDirectAllocFromActiveYoungPoolEx(heap, alignedSize, 0U,
+                                               threadSalt);
+}
+
+static void *allocDirectFromNewYoungRegionEx(HelixHeap *heap,
+                                             size_t alignedSize,
+                                             size_t skipZeroPrefixBytes,
+                                             uintptr_t threadSalt,
+                                             HelixReserveMode reserveMode) {
     size_t take = Helix_AlignUp(alignedSize, HELIX_ALLOC_BITMAP_WORD_BYTES);
     if (take > heap->regionSize)
         return NULL;
@@ -1573,8 +1596,8 @@ static void *allocDirectFromNewYoungRegion(HelixHeap *heap, size_t alignedSize,
         if (r == NULL)
             return NULL;
         uint32_t casRetries = 0U;
-        void *mem = tryDirectAllocFromYoungRegion(heap, r->id, alignedSize,
-                                                  &casRetries);
+        void *mem = tryDirectAllocFromYoungRegionEx(
+            heap, r->id, alignedSize, skipZeroPrefixBytes, &casRetries);
         if (UNLIKELY(casRetries >= 2U)) {
             HelixActivePool_NoteContention(heap, pool, casRetries);
             helixPoolRehashOnCollision(heap, pool, currentMutatorThread,
@@ -1584,6 +1607,14 @@ static void *allocDirectFromNewYoungRegion(HelixHeap *heap, size_t alignedSize,
             return mem;
     }
     return NULL;
+}
+
+static inline void *
+allocDirectFromNewYoungRegion(HelixHeap *heap, size_t alignedSize,
+                              uintptr_t threadSalt,
+                              HelixReserveMode reserveMode) {
+    return allocDirectFromNewYoungRegionEx(heap, alignedSize, 0U, threadSalt,
+                                           reserveMode);
 }
 
 static void *tryRefillFromSharedYoungRegion(HelixHeap *heap,
@@ -3180,6 +3211,106 @@ HelixHeap_CopyOfRefsSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
     return (void *)arr;
 }
 
+HELIX_ALLOC_SLOW_PATH NOINLINE void *
+HelixHeap_CopyOfPrimSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
+                         size_t copyLen, size_t newLen, size_t stride) {
+    size_t payloadBytes;
+    size_t rawSize;
+    if (UNLIKELY(__builtin_mul_overflow(newLen, stride, &payloadBytes) ||
+                 __builtin_add_overflow(payloadBytes, (size_t)arrcls->size,
+                                        &rawSize) ||
+                 rawSize > helixHeap.heapMaxBytes)) {
+        if (!HelixMemoryControl_IsEpsilon(&helixHeap.memCtrl)) {
+            HelixCollector_CollectFullSTW(&helixHeap, true, true);
+        }
+        HelixHeap_ThrowOutOfMemory(&helixHeap);
+    }
+    size_t alignedSize = Helix_AlignUp(rawSize, HELIX_ALLOC_ALIGNMENT);
+    if (UNLIKELY(copyLen > newLen)) {
+        copyLen = newLen;
+    }
+    size_t copyBytes = copyLen * stride;
+
+    // Keep srcObj on the C stack across allocation (which may trigger a Young
+    // or Full GC on tight heaps) so conservative stack scanning pins srcObj's
+    // region, then resolve any prior forwarding word before `memcpy`.
+    volatile Object *pinnedSrc = (Object *)srcObj;
+    if (UNLIKELY(atomic_load_explicit(&helixHeap.weakRefsCollectedPending,
+                                      memory_order_relaxed))) {
+        HelixCollector_InvokePendingWeakRefCallback(&helixHeap, true);
+    }
+
+    MutatorThread *self = currentMutatorThread;
+    ArrayHeader *arr = NULL;
+    bool usedTlab = false;
+    bool triggeredDirectCheck = false;
+
+    // Direct Young slice fast path for [2 KiB .. regionSize / 2] primitive
+    // copies: claims a 512B-aligned slice directly from `activeYoungPool`
+    // while skipping `memset` over `[0 .. sizeof(ArrayHeader) + copyBytes)`
+    // (the exact bytes immediately written by header stores + `memcpy`).
+    if (alignedSize >= 2048U && alignedSize <= (helixHeap.regionSize >> 1) &&
+        LIKELY(!HelixObject_IsIntrinsicPinned(arrcls) &&
+               HelixObject_IsPointerFree(arrcls) &&
+               !HelixMemoryControl_IsEpsilon(&helixHeap.memCtrl) &&
+               !HelixAllocProfile_IsEnabled() &&
+               !atomic_load_explicit(&helixHeap.nocacheEnabled,
+                                     memory_order_relaxed) &&
+               atomic_load_explicit(&helixHeap.recycledGapHint,
+                                    memory_order_acquire) == 0U)) {
+        HelixBarrier_PollSatbHandshake(&helixHeap, self);
+        uintptr_t threadSalt =
+            (self != NULL) ? (uintptr_t)self : (uintptr_t)&threadSalt;
+        size_t skipPrefix = sizeof(ArrayHeader) + copyBytes;
+        HelixAllocBuffer *tlab = (self != NULL) ? &self->tlab : NULL;
+        if (tlab != NULL && tlab->regionId != UINT32_MAX &&
+            atomic_load_explicit(
+                (_Atomic(uint8_t) *)&helixHeap.csetTable[tlab->regionId],
+                memory_order_relaxed) == HELIX_CSET_NONE) {
+            arr = (ArrayHeader *)tryDirectAllocFromYoungRegionEx(
+                &helixHeap, tlab->regionId, alignedSize, skipPrefix, NULL);
+        }
+        if (arr == NULL) {
+            arr = (ArrayHeader *)tryDirectAllocFromActiveYoungPoolEx(
+                &helixHeap, alignedSize, skipPrefix, threadSalt);
+        }
+        if (arr == NULL &&
+            hasFreeRegionsForMutator(&helixHeap, HELIX_RESERVE_NONE)) {
+            arr = (ArrayHeader *)allocDirectFromNewYoungRegionEx(
+                &helixHeap, alignedSize, skipPrefix, threadSalt,
+                HELIX_RESERVE_NONE);
+        }
+        if (arr != NULL) {
+            triggeredDirectCheck = true;
+        }
+    }
+
+    if (arr == NULL) {
+        arr = UNLIKELY(HelixObject_IsIntrinsicPinned(arrcls))
+                  ? (ArrayHeader *)allocPinnedMemory(&helixHeap, alignedSize,
+                                                     false)
+                  : (ArrayHeader *)allocRawMemory(
+                        &helixHeap, alignedSize,
+                        HelixObject_IsPointerFree(arrcls), true, &usedTlab);
+    }
+
+    ArrayHeader_SetDimensions(arr, (int32_t)newLen, (int32_t)stride);
+    if (copyBytes > 0U) {
+        Object *resolvedSrc =
+            HelixObject_ResolveForwarded((Object *)(uintptr_t)pinnedSrc);
+        const uint8_t *srcBytes =
+            (const uint8_t *)((const ArrayHeader *)resolvedSrc + 1) +
+            srcPos * stride;
+        memcpy((void *)(arr + 1), (const void *)srcBytes, copyBytes);
+    }
+    recordAllocationPublish(&helixHeap, self, (Object *)arr, arrcls,
+                            alignedSize, usedTlab);
+    if (triggeredDirectCheck) {
+        HelixCollector_CheckTriggers(&helixHeap);
+    }
+    return (void *)arr;
+}
+
 NOINLINE void *HelixHeap_AllocLarge(HelixHeap *heap, Rtti *rtti,
                                     size_t alignedSize) {
     if (UNLIKELY(atomic_load_explicit(&heap->weakRefsCollectedPending,
@@ -3212,8 +3343,7 @@ NOINLINE void *HelixHeap_AllocArray(HelixHeap *heap, Rtti *rtti, size_t length,
                                             true, &usedTlab);
     // Write length and stride BEFORE publishing in allocBitmap so concurrent GC
     // threads always observe valid array dimensions.
-    arr->length = (int32_t)length;
-    arr->stride = (int32_t)stride;
+    ArrayHeader_SetDimensions(arr, (int32_t)length, (int32_t)stride);
     recordAllocationPublish(heap, currentMutatorThread, (Object *)arr, rtti,
                             alignedSize, usedTlab);
     return (void *)arr;
