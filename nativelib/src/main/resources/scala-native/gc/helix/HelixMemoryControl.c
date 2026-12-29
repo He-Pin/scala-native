@@ -809,6 +809,9 @@ uint32_t HelixMemoryControl_ComputeGrowRegions(const HelixGrowInput *in) {
         if (growBy < 4U) {
             growBy = 4U;
         }
+        if (cur < ceiling && growBy > ceiling - cur) {
+            growBy = ceiling - cur;
+        }
     }
 
     if (growBy > maxStep) {
@@ -3047,9 +3050,9 @@ bool HelixMemoryControl_ShouldBypassMuzzyDecay(HelixHeap *heap) {
 
 uint32_t HelixMemoryControl_PulseHoldFloorPermille(HelixHeap *heap) {
     if (heap != NULL && HelixMemoryControl_HasActiveCgroupMemLimit(heap)) {
-        return HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE;
+        return HELIX_PULSE_HOLD_CGROUP_FREE_PERMILLE;
     }
-    return HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE;
+    return HELIX_PULSE_HOLD_HOST_FREE_PERMILLE;
 }
 
 static inline void mcDecrementAtomicU32IfPos(_Atomic(uint32_t) *slot) {

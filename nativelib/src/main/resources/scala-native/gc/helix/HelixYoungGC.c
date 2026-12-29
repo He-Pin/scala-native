@@ -1079,6 +1079,10 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
         // 16k-entry session tables spanning 64 KiB = 128 cards -> 33+ MiB of
         // Young ByteArray targets) fan out across sibling cores at t = 0
         // instead of landing both halves inside a single 256-card claim.
+        // PITFALL: Do NOT subdivide 64-card claims into 16-card ForkJoin
+        // sub-quanta via `fjPool`; doing so breaks 64-byte SIMD card-snapshot
+        // alignment, quadruples `fjPool` atomic traffic, increases card-scan
+        // skew, and cuts 256 MiB ceiling throughput by ~12%.
         _Static_assert(HELIX_CARD_FINE_BATCH == 64U,
                        "ForkJoin Young card quanta assume 64-card Fine Gear");
         _Static_assert(
@@ -2754,8 +2758,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     uint32_t availFreeNow =
         freeNow > oldGroupRes ? (freeNow - oldGroupRes) : 0U;
     uint32_t maxYoungCSet = UINT32_MAX;
-    uint32_t growableR =
-        heap->maxRegions > committed ? (heap->maxRegions - committed) : 0U;
+    uint32_t effMaxR = HelixHeap_EffectiveMaxRegions(heap);
+    uint32_t growableR = effMaxR > committed ? (effMaxR - committed) : 0U;
     uint32_t reserveR = HelixHeap_MinFreeReserveRegions(heap);
     double estSurvForReserve = 0.0;
     uint32_t toSpaceBudgetCap = 0U;
@@ -2772,11 +2776,23 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             &heap->youngSurvivalPeakPermille, memory_order_relaxed);
         uint64_t ewmaSurvPm = atomic_load_explicit(&heap->youngSurvivalPermille,
                                                    memory_order_relaxed);
-        // Engage worst-case 1000-permille Redline micro-CSet strictly on cold
-        // start (`yCnt < 2`) or empirically high-survival / recently-aborted
-        // waves (`peakSurvPm >= 500 || ewmaSurvPm >= 350`), preserving full
-        // dead-nursery sweep throughput on low-survival ephemeral bursts.
-        if (yCnt < 2ULL || peakSurvPm >= 500ULL || ewmaSurvPm >= 350ULL) {
+        // Zero-lag Deep-Redline & High-Survival 1000-permille micro-CSet:
+        // engage unconditionally whenever free headroom has eroded past half
+        // the evacuation reserve (`availFreeNow <= max(2, reserveR / 2)`,
+        // zero prior-cycle lag against abrupt 5% -> 100% survival shocks), on
+        // cold start (`yCnt < 2`), or on empirically high-survival /
+        // recently-aborted waves (`peakSurvPm >= 500 || ewmaSurvPm >= 350`).
+        // PITFALL: Do NOT override `ComputeYoungWeightedBudget` above
+        // `reserveR / 2` on low-survival waves (`availFreeNow` in
+        // `(reserveR / 2, 2 * reserveR]`). On fixed heaps, routine proactive
+        // Young GC triggers at <=12% free headroom and mutator race during
+        // Init-Young commonly lands `availFreeNow` near `reserveR` (6.25%);
+        // forcing 500..1000 permille there shrinks CSet 2.5x..8x, adds
+        // +28%..54% Young GCs, and cuts 64 MiB fixed-heap throughput by
+        // 15%..36%.
+        uint32_t deepFreeThresh = (reserveR >> 1) >= 2U ? (reserveR >> 1) : 2U;
+        if (availFreeNow <= deepFreeThresh || yCnt < 2ULL ||
+            peakSurvPm >= 500ULL || ewmaSurvPm >= 350ULL) {
             uint32_t redCap = HelixPolicy_ComputeElasticYoungCSetCap(
                 HELIX_PRESSURE_REDLINE, availFreeNow, reserveR, 1000U);
             if (redCap >= 1U && maxYoungCSet > redCap) {

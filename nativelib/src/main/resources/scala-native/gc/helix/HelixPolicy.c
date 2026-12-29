@@ -3278,25 +3278,28 @@ uint64_t HelixPolicy_ComputeStallInclusiveTcpWorkNs(
 uint32_t HelixPolicy_ComputeRedlinePaceSlices(size_t allocBytes, uint32_t freeR,
                                               uint32_t reserveR,
                                               uint32_t consMarkPermille) {
-    // Byte-proportional Redline slow-path assist slice count in [1..8]:
-    // scales base slices in 32 KiB work units [1..4] by allocation/refill size,
-    // then doubles to [2..8] in deep Redline (`freeR <= 1.5 * reserveR`) or
-    // high consumption-to-mark ratio (`consMark >= 750` permille).
+    // Byte-proportional Redline slow-path assist slice count in [1..32]:
+    // scales base slices in 32 KiB work units [1..16] (covering both TLAB
+    // refills 16-256 KiB and Humongous allocations >= 512 KiB without early
+    // saturation at 128 KiB), then doubles up to 32 in deep Redline
+    // (`freeR <= 1.5 * reserveR`) or high consumption-to-mark ratio
+    // (`consMark >= 750` permille). Runtime callers additionally enforce a hard
+    // 200 us per-call wall-time cap so multi-slice pacing stays TTSP-safe.
     uint64_t bytes64 = (uint64_t)allocBytes;
     uint64_t units = (bytes64 <= (UINT64_MAX - 32767ULL))
                          ? ((bytes64 + 32767ULL) >> 15)
-                         : 4ULL;
+                         : 16ULL;
     if (units < 1ULL) {
         units = 1ULL;
-    } else if (units > 4ULL) {
-        units = 4ULL;
+    } else if (units > 16ULL) {
+        units = 16ULL;
     }
     uint64_t deepThresh = (uint64_t)reserveR + ((uint64_t)reserveR >> 1);
     bool deepOrHeavy =
         ((uint64_t)freeR <= deepThresh) || (consMarkPermille >= 750U);
     uint64_t slices = deepOrHeavy ? (units << 1) : units;
-    if (slices > 8ULL) {
-        slices = 8ULL;
+    if (slices > 32ULL) {
+        slices = 32ULL;
     }
     return (uint32_t)slices;
 }

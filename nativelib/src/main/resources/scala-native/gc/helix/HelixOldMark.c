@@ -1161,7 +1161,7 @@ markSpecialObject(HelixHeap *heap, Object *obj, bool hasConservative,
     }
 }
 
-static inline INLINE size_t scanOldMarkObject(
+static INLINE size_t scanOldMarkObject(
     HelixHeap *heap, uintptr_t objAddr, uint32_t rIdx, HelixLocalStack *stack,
     HelixLocalStack *youngStack, HelixLocalStack *weakStack,
     HelixSpanLocal *localSpans, HelixCrdtCache *crdtCache,

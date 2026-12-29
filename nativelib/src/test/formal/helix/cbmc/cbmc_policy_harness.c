@@ -325,14 +325,16 @@ int main(void) {
     uint32_t cmPm = nondet_uint32();
     uint32_t slA = HelixPolicy_ComputeRedlinePaceSlices(szA, freeR, resR, cmPm);
     uint32_t slB = HelixPolicy_ComputeRedlinePaceSlices(szB, freeR, resR, cmPm);
-    assert(slA >= 1U && slA <= 8U);
-    assert(slB >= 1U && slB <= 8U);
+    assert(slA >= 1U && slA <= 32U);
+    assert(slB >= 1U && slB <= 32U);
     if (szA <= szB) {
         assert(slA <= slB);
     }
     assert(HelixPolicy_ComputeRedlinePaceSlices(16384U, 16U, 8U, 250U) == 1U);
     assert(HelixPolicy_ComputeRedlinePaceSlices(131072U, 16U, 8U, 250U) == 4U);
     assert(HelixPolicy_ComputeRedlinePaceSlices(131072U, 10U, 8U, 250U) == 8U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(524288U, 16U, 8U, 250U) == 16U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(524288U, 10U, 8U, 250U) == 32U);
     assert(HelixPolicy_ComputeRedlinePaceSlices(32768U, 16U, 8U, 800U) == 2U);
 
     uint32_t csetCapRed = HelixPolicy_ComputeElasticYoungCSetCap(

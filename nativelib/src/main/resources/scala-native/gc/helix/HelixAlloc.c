@@ -834,10 +834,7 @@ static inline bool helix_hasRepeatedZeroReclaimOld(const HelixHeap *heap) {
 static inline void helix_maybePaceRedlineRefill(HelixHeap *heap,
                                                 size_t allocBytes) {
     uint32_t commNow = HelixHeap_CommittedRegions(heap);
-    uint32_t softCeil = HelixMemoryControl_SoftMaxCeiling(&heap->memCtrl);
-    uint32_t maxEff = (softCeil > 0U && softCeil < heap->maxRegions)
-                          ? softCeil
-                          : heap->maxRegions;
+    uint32_t maxEff = HelixHeap_EffectiveMaxRegions(heap);
     uint32_t growableR = maxEff > commNow ? (maxEff - commNow) : 0U;
     if (growableR != 0U) {
         return;
@@ -864,18 +861,24 @@ static inline void helix_maybePaceRedlineRefill(HelixHeap *heap,
     }
     uint32_t targetSlices = HelixPolicy_ComputeRedlinePaceSlices(
         allocBytes, freeNow, reserveR, consMarkPm);
-    // Bypass the 50% leaky-bucket cap strictly in Redline so 120%..200%
-    // bursts pace mutator slow-path refills proportionally with reclaim.
+    // Bypass the 50% leaky-bucket cap strictly in Redline so bursts pace
+    // mutator slow-path refills proportionally with reclaim.
     uint32_t done = HelixAssist_PaceRedlineSlowPath(heap, targetSlices);
     if (done > 0U) {
         return;
     }
     // Single-core / fractional-vCPU (0.25c..1.0c) or inter-gate deep Redline
-    // fallback: when Law 5 rightly prohibits concurrent copy-assist on a
-    // saturated <= 1c CPU (or GC is between assist windows) and `freeNow` is in
-    // the lower half of Redline (`<= 1.5 * reserveR`), yield the CPU cleanly in
-    // `Unmanaged` state for up to 100 us on `bgDoneCond` (0 us TTSP overhead,
-    // wakes immediately on GC progress).
+    // fallback: when Law 5 prohibits concurrent copy-assist on a saturated
+    // <= 1c CPU (or GC is between assist windows) and `freeNow` is in the lower
+    // half of Redline (`<= 1.5 * reserveR`), yield cleanly in `Unmanaged` state
+    // for up to 100 us on `bgDoneCond` (0 us TTSP overhead, wakes immediately
+    // on GC progress).
+    // PITFALL: Do NOT extend this passive sleep into outer Redline
+    // `(1.5 * reserveR, 2 * reserveR]`; when GC is briefly between assist
+    // windows, outer-Redline TLAB refills already perform productive work via
+    // `HelixAssist_PaceRedlineSlowPath` whenever windows open, whereas an
+    // unconditional inter-cycle sleep spikes median allocation latency >100x
+    // and cuts tight-heap throughput by >30%.
     uint32_t deepThresh = reserveR + (reserveR >> 1);
     if (freeNow <= deepThresh &&
         !UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
