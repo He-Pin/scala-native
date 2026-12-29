@@ -217,20 +217,23 @@ private[scalanative] final class HelixLowering(
   ): Boolean =
     loopVersioningResult.fastPreEncodedComparisons.get(n) match {
       case Some(spec) =>
-        compressedRawEncByLoadId.get(spec.fastLoadId) match {
-          case Some(encVal) =>
+        val rhsOpt =
+          if (spec.rhsIsFastLoad) compressedRawEncByLoadId.get(spec.encodedId)
+          else Some(nir.Val.Local(spec.encodedId, nir.Type.Int))
+        (compressedRawEncByLoadId.get(spec.fastLoadId), rhsOpt) match {
+          case (Some(lhsEnc), Some(rhsEnc)) =>
             buf.let(
               n,
               nir.Op.Comp(
                 spec.comp,
                 nir.Type.Int,
-                encVal,
-                nir.Val.Local(spec.encodedId, nir.Type.Int)
+                lhsEnc,
+                rhsEnc
               ),
               unwind
             )
             true
-          case None => false
+          case _ => false
         }
       case None => false
     }
@@ -389,7 +392,7 @@ private[scalanative] final class HelixLowering(
       }
 
       def scanControlNext(next: nir.Next, allowPhiLabel: Boolean): Unit = next match {
-        case nir.Next.None => ()
+        case nir.Next.None               => ()
         case nir.Next.Unwind(exc, inner) =>
           // Conservatively forbid null-check-only flow across unwind edges.
           valDisqualifier.onVal(exc)
@@ -427,30 +430,24 @@ private[scalanative] final class HelixLowering(
       }
 
       insts.foreach {
-        case _: nir.Inst.Label => ()
+        case _: nir.Inst.Label            => ()
         case nir.Inst.Let(id, op, unwind) =>
           op match {
-            case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Local(lhsId, _), rhs)
-                if refNullNodes.contains(lhsId) && isNullOrZeroPtrVal(rhs) =>
+            case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Local(lhsId, _), rhs) if refNullNodes.contains(lhsId) && isNullOrZeroPtrVal(rhs) =>
               reachesNullCmp += lhsId
-            case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, lhs, nir.Val.Local(rhsId, _))
-                if refNullNodes.contains(rhsId) && isNullOrZeroPtrVal(lhs) =>
+            case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, lhs, nir.Val.Local(rhsId, _)) if refNullNodes.contains(rhsId) && isNullOrZeroPtrVal(lhs) =>
               reachesNullCmp += rhsId
-            case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Local(lhsId, _), rhs)
-                if intNullNodes.contains(lhsId) && isZeroIntVal(rhs) =>
+            case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Local(lhsId, _), rhs) if intNullNodes.contains(lhsId) && isZeroIntVal(rhs) =>
               reachesNullCmp += lhsId
-            case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, lhs, nir.Val.Local(rhsId, _))
-                if intNullNodes.contains(rhsId) && isZeroIntVal(lhs) =>
+            case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, lhs, nir.Val.Local(rhsId, _)) if intNullNodes.contains(rhsId) && isZeroIntVal(lhs) =>
               reachesNullCmp += rhsId
             case nir.Op.Copy(nir.Val.Local(srcId, _))
                 if (refNullNodes.contains(id) && refNullNodes.contains(srcId)) ||
                   (intNullNodes.contains(id) && intNullNodes.contains(srcId)) =>
               forwardEdges += ((srcId, id))
-            case nir.Op.Conv(nir.Conv.Bitcast, _, nir.Val.Local(srcId, _))
-                if refNullNodes.contains(id) && refNullNodes.contains(srcId) =>
+            case nir.Op.Conv(nir.Conv.Bitcast, _, nir.Val.Local(srcId, _)) if refNullNodes.contains(id) && refNullNodes.contains(srcId) =>
               forwardEdges += ((srcId, id))
-            case nir.Op.Conv(nir.Conv.Ptrtoint, _, nir.Val.Local(srcId, _))
-                if intNullNodes.contains(id) && refNullNodes.contains(srcId) =>
+            case nir.Op.Conv(nir.Conv.Ptrtoint, _, nir.Val.Local(srcId, _)) if intNullNodes.contains(id) && refNullNodes.contains(srcId) =>
               forwardEdges += ((srcId, id))
             case otherOp =>
               valDisqualifier.onOp(otherOp)
@@ -472,7 +469,7 @@ private[scalanative] final class HelixLowering(
           valDisqualifier.onVal(v)
           scanControlNext(unwind, allowPhiLabel = false)
         case _: nir.Inst.Unreachable => ()
-        case other =>
+        case other                   =>
           valDisqualifier.onInst(other)
       }
 
@@ -2646,9 +2643,9 @@ private[scalanative] final class HelixLowering(
       case (nir.Val.Int(s0), nir.Val.Int(f0)) =>
         import nir.MemoryOrder.{Value => Order}
         val s = s0 match {
-          case Order.Consume => Order.Acquire
+          case Order.Consume                                                      => Order.Acquire
           case o @ (Order.Relaxed | Order.Acquire | Order.Release | Order.AcqRel) => o
-          case _ => Order.SeqCst
+          case _                                                                  => Order.SeqCst
         }
         val f = f0 match {
           case Order.Relaxed | Order.Release                => Order.Relaxed
