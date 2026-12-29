@@ -205,9 +205,42 @@ int main(void) {
                UINT32_MAX) == UINT32_MAX);
 
     // Dimensionally exact stall-inclusive TCP work mapping (zero double-divide
-    // across 0.25c, 1c, 8c, 32c, and oversubscribed thread counts).
-    assert(HelixPolicy_ComputeStallInclusiveTcpWorkNs(0ULL, 80000000ULL, 8U,
-                                                      8000U) == 80000000ULL);
+    // across 0.25c, 1c, 8c, 32c, and oversubscribed thread counts):
+    //   (a) Full unconstrained 64-bit `symGcNs`/`symStallNs` saturation &
+    //       bounds proof on both the `num <= 2000` fast path (0.25c) and the
+    //       `num > 2000` split-quotient path (4c on 32T).
+    //   (b) Full unconstrained 32-bit `symEffMilli` clamp & bounds proof with
+    //       compact symbolic `stallNs` (avoids 64x64 symbolic multiplier CNF
+    //       explosion while covering `[0 .. UINT32_MAX]` CPU capacities).
+    uint64_t symGcNs = nondet_uint64();
+    uint64_t symStallNs = nondet_uint64();
+    uint64_t wFrac = HelixPolicy_ComputeStallInclusiveTcpWorkNs(
+        symGcNs, symStallNs, 4U, 250U);
+    uint64_t wMulti = HelixPolicy_ComputeStallInclusiveTcpWorkNs(
+        symGcNs, symStallNs, 32U, 4000U);
+    uint64_t wPass = HelixPolicy_ComputeStallInclusiveTcpWorkNs(
+        symGcNs, symStallNs, 0U, 1000U);
+    assert(wFrac >= symGcNs && wMulti >= symGcNs && wPass >= symGcNs);
+    if (symStallNs == 0ULL) {
+        assert(wFrac == symGcNs && wMulti == symGcNs && wPass == symGcNs);
+    }
+    if (UINT64_MAX - symGcNs >= symStallNs) {
+        assert(wFrac <= symGcNs + symStallNs);
+        assert(wMulti <= symGcNs + symStallNs);
+        assert(wPass == symGcNs + symStallNs);
+    }
+    uint32_t symEffMilli = nondet_uint32();
+    uint64_t smallStallNs = (uint64_t)(nondet_uint32() & 0xFFFFU) << 12;
+    uint64_t wAnyEff = HelixPolicy_ComputeStallInclusiveTcpWorkNs(
+        symGcNs, smallStallNs, 8U, symEffMilli);
+    assert(wAnyEff >= symGcNs);
+    if (UINT64_MAX - symGcNs >= smallStallNs) {
+        assert(wAnyEff <= symGcNs + smallStallNs);
+    }
+    // Exact dimensional equivalence across fractional 0.25c, 1c, multi-core
+    // 8c, and oversubscribed 32T/4c (using constant wall window so CBMC folds
+    // the denominator while `symGcNs`, `symStallNs`, and `symEffMilli` above
+    // remain fully unconstrained symbolic).
     assert(HelixPolicy_ComputeGcIntensityPermille(
                HelixPolicy_ComputeStallInclusiveTcpWorkNs(0ULL, 80000000ULL, 8U,
                                                           8000U),
@@ -220,6 +253,8 @@ int main(void) {
                HelixPolicy_ComputeStallInclusiveTcpWorkNs(0ULL, 320000000ULL,
                                                           32U, 4000U),
                10000000ULL, 32U, 4000U) == 1000U);
+    assert(HelixPolicy_ComputeStallInclusiveTcpWorkNs(0ULL, 80000000ULL, 8U,
+                                                      8000U) == 80000000ULL);
     assert(HelixPolicy_ComputeStallInclusiveTcpWorkNs(
                UINT64_MAX - 10ULL, 100ULL, 4U, 4000U) == UINT64_MAX);
 

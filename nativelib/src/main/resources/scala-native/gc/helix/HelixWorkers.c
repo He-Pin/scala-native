@@ -220,9 +220,32 @@ static int helixDetectLinuxPerfCores(int logicalProcs) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
 static int getProcessorCount(void) {
 #ifdef _WIN32
-    SYSTEM_INFO sysinfo;
-    GetSystemInfo(&sysinfo);
-    int n = (int)sysinfo.dwNumberOfProcessors;
+    int n = 0;
+#ifdef ALL_PROCESSOR_GROUPS
+    DWORD activeProcs = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (activeProcs > 0U) {
+        n = (int)activeProcs;
+    }
+#endif
+    if (n <= 0) {
+        SYSTEM_INFO sysinfo;
+        GetSystemInfo(&sysinfo);
+        n = (int)sysinfo.dwNumberOfProcessors;
+    }
+    DWORD_PTR procMask = 0;
+    DWORD_PTR sysMask = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) &&
+        procMask != 0) {
+        int aff = 0;
+        DWORD_PTR m = procMask;
+        while (m != 0) {
+            m &= (m - 1);
+            aff++;
+        }
+        if (aff > 0 && aff < n) {
+            n = aff;
+        }
+    }
 #else
     long nLong = sysconf(_SC_NPROCESSORS_ONLN);
     int n = (nLong > 0) ? (int)nLong : 1;
@@ -1231,13 +1254,46 @@ helixOldBackgroundCoordinator(void *rawArg) {
                         }
                         if (redlineAttempts >=
                             HELIX_REDLINE_RELIEF_MAX_ATTEMPTS) {
-                            uint64_t doneFp =
-                                helixSnapshotAllocFingerprint(heap);
-                            atomic_store_explicit(
-                                &heap->redlineReliefAllocFingerprint, doneFp,
-                                memory_order_release);
-                            atomic_store_explicit(&heap->redlineReliefLatched,
-                                                  true, memory_order_release);
+                            // Before hard-latching quiescent Redline shedding
+                            // at 0% idle CPU, run one last-resort Full STW
+                            // compaction: on fixed-cap heaps where
+                            // `free + grow < 2` (or `<= oldPlabSlack`) caused
+                            // concurrent Old Phase 4 to early-exit despite
+                            // partially dead Old regions, Full STW borrows
+                            // `emergencyRegionId` if needed and compacts
+                            // sparse regions out of Redline. Only latch if
+                            // pressure still remains >= 900 permille afterward.
+                            uint32_t activeNonFree =
+                                atomic_load_explicit(&heap->youngRegionCount,
+                                                     memory_order_relaxed) +
+                                atomic_load_explicit(&heap->oldRegionCount,
+                                                     memory_order_relaxed) +
+                                atomic_load_explicit(
+                                    &heap->humongousRegionCount,
+                                    memory_order_relaxed);
+                            if (activeNonFree > 0U &&
+                                !atomic_load_explicit(&heap->bgShutdown,
+                                                      memory_order_acquire)) {
+                                (void)HelixCollector_CollectFullSTW(heap, false,
+                                                                    false);
+                                pressAfter = helixCurrentPressurePermille(heap);
+                            }
+                            if (pressAfter <
+                                HELIX_REDLINE_RELIEF_ENTER_PERMILLE) {
+                                redlineAttempts = 0U;
+                                atomic_store_explicit(
+                                    &heap->redlineReliefLatched, false,
+                                    memory_order_release);
+                            } else {
+                                uint64_t doneFp =
+                                    helixSnapshotAllocFingerprint(heap);
+                                atomic_store_explicit(
+                                    &heap->redlineReliefAllocFingerprint,
+                                    doneFp, memory_order_release);
+                                atomic_store_explicit(
+                                    &heap->redlineReliefLatched, true,
+                                    memory_order_release);
+                            }
                         }
                     }
                 }

@@ -415,7 +415,7 @@ SKETCH_UNWIND="refPopcount8.0:10"
 DECAY_CORE_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:5,HelixDecayWheel_NextExpirationDelayNs.0:4,HelixDecayWheel_NextExpirationDelayNs.1:4,refFindNextCyclic.0:65,refCyclicRangeMask.0:65"
 DECAY_M2_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:4,HelixDecayWheel_Advance.0:4,HelixDecayWheel_Advance.1:2,HelixDecayWheel_Advance.2:2"
 DECAY_M3_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:3,HelixDecayWheel_Advance.0:2,HelixDecayWheel_Advance.1:2,HelixDecayWheel_Advance.2:4,HelixDecayWheel_NextExpirationDelayNs.0:4,HelixDecayWheel_NextExpirationDelayNs.1:4"
-MEMCTL_UNWIND="mcFindNewline.0:36,mcBytesEq.0:18,HelixMemoryControl_ParseLinuxProcStatSteal.0:10,mcParseU64Span.0:10,mcParseU64Span.1:10,mcParseI64Span.0:10"
+MEMCTL_UNWIND="mcFindNewline.0:36,mcBytesEq.0:18,HelixMemoryControl_ParseCgroupV2InactiveFile.0:6,HelixMemoryControl_ParseCgroupV2InactiveFile.1:6,HelixMemoryControl_ParseLinuxProcStatSteal.0:10,mcParseU64Span.0:10,mcParseU64Span.1:10,mcParseI64Span.0:10"
 ELASTIC_UNWIND="HelixPolicy_Isqrt64.0:33"
 
 echo "=== [Zero-Drift CBMC Gate] $("$CBMC_BIN" --version) (mem=${MEM_GIB}GiB, jobs=$MAX_JOBS, heavy_jobs=$MAX_HEAVY_JOBS, solver=${SOLVER_FLAGS[*]:-default}) ==="

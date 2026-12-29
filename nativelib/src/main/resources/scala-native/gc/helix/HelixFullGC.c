@@ -784,12 +784,14 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
 
     // Helper lambda-style iterative compaction: pack <=33%-live regions first,
     // then <=85%-live regions. When starting from a single borrowed To-Space
-    // region (free=0..1), run up to 4 rounds (each round exponentially expands
-    // freeRegionCount: 1 -> 3+ -> 9+ -> 27+) while skipping freshly packed
-    // To-Space copy regions (which have liveBytes == 0 and tams == base).
+    // region (free=0..1), ~50%-live regions double free headroom each round
+    // (1 -> 2 -> 4 -> 8 -> 16 -> 32 -> 64 -> 128), so allow up to 8 rounds
+    // (exiting immediately once `freeRegionCount >= minFreeTarget` or
+    // `roundFreed == 0`) while skipping freshly packed To-Space copy regions
+    // (which have liveBytes == 0 and tams == base).
     size_t maxLiveLimits[2] = {heap->regionSize / 3U,
                                (size_t)(heap->regionSize * 0.85)};
-    for (int compactRound = 0; compactRound < 4; compactRound++) {
+    for (int compactRound = 0; compactRound < 8; compactRound++) {
         if (compactRound > 0 &&
             atomic_load_explicit(&heap->freeRegionCount,
                                  memory_order_relaxed) >= minFreeTarget) {
