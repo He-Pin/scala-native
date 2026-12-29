@@ -180,6 +180,7 @@ private[scalanative] object HelixLoweringAnalysis {
             nm == "scalanative_GC_helix_copy_of_prim" ||
             nm == "scalanative_GC_helix_alloc_raw_ptr_box" ||
             HelixBarriers.isHelixSizeSpecializedSmallAlloc(nm) ||
+            HelixBarriers.isHelixSmallArrayAlloc(nm) ||
             HelixBarriers.isHelixStrideSpecializedArrayAlloc(nm) =>
         // All non-TLAB/Humongous reference allocations pre-dirty cards inside
         // `recordAllocationPublish` before returning (and `CopyOfRefsSlow`
@@ -277,10 +278,13 @@ private[scalanative] object HelixLoweringAnalysis {
    *  `atRawUnsafe` method-entry safepoint in `Mode.debug`, or `scalanative_GC_helix_arraycopy_refs` polling `scalanative_GC_yield()` on large literals), so the
    *  returned array MUST NOT elide subsequent SATB or card write barriers.
    */
-  def isFreshArrayAlloc(op: nir.Op.Arrayalloc): Boolean =
-    op.zone.isEmpty && !(
-      op.init.isInstanceOf[nir.Val.ArrayValue] &&
-        !op.ty.isInstanceOf[nir.Type.PrimitiveKind]
+  def isFreshArrayAlloc(
+      op: nir.Op.Arrayalloc
+  )(implicit meta: Metadata): Boolean =
+    op.zone.isEmpty && (
+      !(op.init.isInstanceOf[nir.Val.ArrayValue] &&
+        !op.ty.isInstanceOf[nir.Type.PrimitiveKind]) ||
+      HelixBarriers.smallArraySpec(op).isDefined
     )
 
   def isSafepointFreePrimitiveOp(op: nir.Op)(implicit meta: Metadata): Boolean = {

@@ -2192,8 +2192,54 @@ NOINLINE void test_size_specialized_alloc_and_copy_of_prim(void) {
         assert(unattachedObj != NULL);
         assert(Object_Rtti((const Object *)unattachedObj) == szRttis[2]);
     }
+    size_t unattachedArrBytes = Helix_AlignUp(
+        sizeof(ArrayHeader) + 4U * sizeof(int32_t), HELIX_ALLOC_ALIGNMENT);
+    ArrayHeader *unattachedArr =
+        (ArrayHeader *)scalanative_GC_helix_alloc_small_array(
+            byteArrayRtti, unattachedArrBytes, 4, 4);
+    assert(unattachedArr != NULL && unattachedArr->length == 4 &&
+           unattachedArr->stride == 4 &&
+           Object_Rtti((const Object *)unattachedArr) == byteArrayRtti);
+    // Non-TLAB unattached path must publish `allocBitmap` AFTER length &
+    // stride.
+    assert(HelixBitmap_Test(
+        &helixHeap.allocBitmap,
+        HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)unattachedArr)));
     HelixMutator_SetCurrent(savedSelf);
     assert(helixCurrentTlab == &savedSelf->tlab);
+
+    // Warm-TLAB + cold-TLAB + GC survival for
+    // `scalanative_GC_helix_alloc_small_array`.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    for (int round = 0; round < 3; round++) {
+        size_t smallPrimSz =
+            Helix_AlignUp(sizeof(ArrayHeader) + 4U * 4U, HELIX_ALLOC_ALIGNMENT);
+        ArrayHeader *smArr =
+            (ArrayHeader *)scalanative_GC_helix_alloc_small_array(
+                byteArrayRtti, smallPrimSz, 4, 4);
+        assert(smArr != NULL && smArr->length == 4 && smArr->stride == 4 &&
+               Object_Rtti((const Object *)smArr) == byteArrayRtti);
+#ifdef USES_LOCKWORD
+        assert(Object_LockWord((const Object *)smArr) == 0U);
+#endif
+        int32_t *smPayload = (int32_t *)(smArr + 1);
+        for (int j = 0; j < 4; j++) {
+            assert(smPayload[j] == 0);
+            smPayload[j] = 0x12340000 + round * 16 + j;
+        }
+        helixStoreRef(&roots[15], smArr);
+    }
+    scrubStackFrame();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
+    const ArrayHeader *survivedSm =
+        (const ArrayHeader *)helixLoadRef(&roots[15]);
+    assert(survivedSm != NULL && survivedSm->length == 4 &&
+           survivedSm->stride == 4);
+    const int32_t *survivedPayload = (const int32_t *)(survivedSm + 1);
+    for (int j = 0; j < 4; j++) {
+        assert(survivedPayload[j] == 0x12340020 + j);
+    }
 
     memset(roots, 0, sizeof(roots));
     scalanative_GC_remove_roots(&roots[0], &roots[16]);

@@ -2460,6 +2460,9 @@ void HelixHeap_RunYoungWeakProcTask(HelixHeap *heap);
 // Object allocation APIs.
 HELIX_ALLOC_SLOW_PATH NOINLINE void *
 HelixHeap_AllocSmallSlow(Rtti *rtti, size_t alignedSize);
+HELIX_ALLOC_SLOW_PATH NOINLINE void *
+HelixHeap_AllocSmallArraySlow(Rtti *rtti, size_t alignedSize, size_t length,
+                              size_t stride);
 HELIX_ALLOC_SLOW_PATH NOINLINE void *HelixHeap_AllocSlow(Rtti *rtti,
                                                          size_t alignedSize);
 HELIX_ALLOC_SLOW_PATH NOINLINE void *

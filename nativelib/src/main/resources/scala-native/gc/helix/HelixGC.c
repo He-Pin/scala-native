@@ -195,6 +195,33 @@ DEFINE_HELIX_ALLOC_SMALL_SIZE(80)
 
 #undef DEFINE_HELIX_ALLOC_SMALL_SIZE
 
+// Compile-time verified small non-BlobArray fast path (`alignedSize <= 80`,
+// `length >= 0`): under LTO (`HELIX_GC_ALLOC_INLINE`), `alignedSize`, `length`,
+// and `stride` constant-fold at the call site into an inline TLAB bump plus one
+// 64-bit `ArrayHeader_SetDimensions` store, while non-TLAB slow-path refills
+// publish `length` and `stride` via `HelixHeap_AllocSmallArraySlow` BEFORE
+// `recordAllocationPublish` sets `allocBitmap`.
+HELIX_GC_ALLOC_INLINE void *
+scalanative_GC_helix_alloc_small_array(void *info, size_t alignedSize,
+                                       int32_t length, int32_t stride) {
+    assert(alignedSize >= sizeof(ArrayHeader));
+    alignedSize = Helix_AlignUp(alignedSize, HELIX_ALLOC_ALIGNMENT);
+    HelixAllocBuffer *tlab = HELIX_FAST_CURRENT_TLAB();
+    uintptr_t cur = tlab->cursor;
+    uintptr_t limit = tlab->limit;
+    if (LIKELY(alignedSize <= limit - cur)) {
+        __atomic_store_n(&tlab->cursor, cur + alignedSize, __ATOMIC_RELAXED);
+        __builtin_prefetch((void *)(cur + 288), 0, 3);
+        ArrayHeader *arr = (ArrayHeader *)cur;
+        ArrayHeader_SetDimensions(arr, length, stride);
+        Object_SetRtti((Object *)arr, (Rtti *)info);
+        return (void *)arr;
+    }
+    return HelixHeap_AllocSmallArraySlow((Rtti *)info, alignedSize,
+                                         (size_t)(uint32_t)length,
+                                         (size_t)(uint32_t)stride);
+}
+
 HELIX_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc_small(Rtti *info,
                                                             size_t size) {
     size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);

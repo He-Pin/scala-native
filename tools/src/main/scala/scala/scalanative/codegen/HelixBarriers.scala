@@ -301,10 +301,61 @@ private[scalanative] object HelixBarriers {
     "scalanative_GC_helix_alloc_array_4",
     "scalanative_GC_helix_alloc_array_8"
   )
+  val GCHelixAllocSmallArrayName: nir.Global.Member =
+    Extern("scalanative_GC_helix_alloc_small_array")
+  val GCHelixAllocSmallArraySig: nir.Type.Function =
+    nir.Type.Function(
+      Seq(nir.Type.Ptr, nir.Type.Size, nir.Type.Int, nir.Type.Int),
+      nir.Type.Ptr
+    )
+  def GCHelixAllocSmallArraySig(
+      retTy: nir.Type.RefKind
+  ): nir.Type.Function =
+    GCHelixAllocSmallArraySig.copy(ret = retTy)
+  val GCHelixAllocSmallArray: nir.Val.Global =
+    nir.Val.Global(GCHelixAllocSmallArrayName, nir.Type.Ptr)
+
   def isHelixSizeSpecializedSmallAlloc(nm: String): Boolean =
     HelixSizeSpecializedSmallAllocNames.contains(nm)
+  def isHelixSmallArrayAlloc(nm: String): Boolean =
+    nm == "scalanative_GC_helix_alloc_small_array"
   def isHelixStrideSpecializedArrayAlloc(nm: String): Boolean =
     HelixStrideSpecializedArrayAllocNames.contains(nm)
+
+  /** Returns `Some((constLen, elemStride, alignedBytes))` iff `op` is an unzoned Helix `Op.Arrayalloc` whose element stride and non-negative length are
+   *  statically known, whose runtime array `Class` is reachable, and whose total aligned byte size is `<= 80` bytes.
+   */
+  def smallArraySpec(
+      op: nir.Op.Arrayalloc
+  )(implicit meta: Metadata): Option[(Int, Int, Int)] = {
+    if (!meta.platform.useHelixGCBarriers || op.zone.nonEmpty) return None
+    val constLen = op.init match {
+      case nir.Val.Int(len) if len >= 0 => len
+      case arrVal: nir.Val.ArrayValue   => arrVal.values.length
+      case _                            => return None
+    }
+    val elemStride = op.ty match {
+      case nir.Type.Bool | nir.Type.Byte   => 1
+      case nir.Type.Char | nir.Type.Short  => 2
+      case nir.Type.Int | nir.Type.Float   => 4
+      case nir.Type.Long | nir.Type.Double => 8
+      case _: nir.Type.RefKind             =>
+        if (meta.usesCompressedRefs || meta.platform.is32Bit) 4 else 8
+      case _ => return None
+    }
+    val allocAlign =
+      if (meta.usesCompressedRefs) math.max(8, meta.compressedRefAlignBytes)
+      else 8
+    val rawBytes =
+      meta.layouts.ArrayHeader.size.toLong + constLen.toLong * elemStride.toLong
+    val alignedLong =
+      (rawBytes + allocAlign.toLong - 1L) & ~(allocAlign.toLong - 1L)
+    if (alignedLong > HelixSmallAllocMaxSize.toLong) return None
+    val arrClsName = nir.Type.arrayClassName(op.ty)
+    if (!meta.analysis.infos.get(arrClsName).exists(_.isInstanceOf[linker.Class]))
+      return None
+    Some((constLen, elemStride, alignedLong.toInt))
+  }
 
   val GCHelixAtomicCasIntptrName = Extern("scalanative_GC_helix_atomic_cas_intptr")
   val GCHelixAtomicCasIntptrSig = nir.Type.Function(
@@ -458,6 +509,10 @@ private[scalanative] object HelixBarriers {
         GCHelixAllocSmallNamesBySize(sz),
         GCHelixAllocSmallOneArgSig
       )
-    }
+    } :+ nir.Defn.Declare(
+      nir.Attrs.None.withIsExtern(true),
+      GCHelixAllocSmallArrayName,
+      GCHelixAllocSmallArraySig
+    )
   }
 }

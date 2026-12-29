@@ -2694,7 +2694,7 @@ class HelixLoweringTest extends CodeGenSpec {
                     ty,
                     nir.Val.ArrayValue(
                       ty,
-                      Seq(nir.Val.String("x"), nir.Val.String("y"))
+                      Seq.fill(20)(nir.Val.String("x"))
                     ),
                     None
                   ),
@@ -4252,14 +4252,27 @@ class HelixLoweringTest extends CodeGenSpec {
           implicit val logger: build.Logger = config.logger
           val tag = s"(triple=$triple, compressed=$compressed)"
 
-          assertFalse(
-            s"Reference ArrayValue literal must NOT be treated as freshArrayAlloc $tag",
+          assertTrue(
+            s"Small (<= 80B) inline reference ArrayValue literal stays freshArrayAlloc $tag",
             HelixLoweringAnalysis.isFreshArrayAlloc(
               nir.Op.Arrayalloc(
                 nir.Rt.Object,
                 nir.Val.ArrayValue(
                   nir.Rt.Object,
                   Seq(nir.Val.Null, nir.Val.Null)
+                ),
+                None
+              )
+            )
+          )
+          assertFalse(
+            s"Over-80B reference ArrayValue literal (ObjectArray.snapshot) must NOT be treated as freshArrayAlloc $tag",
+            HelixLoweringAnalysis.isFreshArrayAlloc(
+              nir.Op.Arrayalloc(
+                nir.Rt.Object,
+                nir.Val.ArrayValue(
+                  nir.Rt.Object,
+                  Seq.fill(20)(nir.Val.Null)
                 ),
                 None
               )
@@ -4307,7 +4320,7 @@ class HelixLoweringTest extends CodeGenSpec {
                     id,
                     nir.Op.Arrayalloc(
                       ty,
-                      nir.Val.ArrayValue(ty, Seq(nir.Val.Null, nir.Val.Null)),
+                      nir.Val.ArrayValue(ty, Seq.fill(20)(nir.Val.Null)),
                       None
                     ),
                     unwind
@@ -6531,8 +6544,31 @@ class HelixLoweringTest extends CodeGenSpec {
            |    val e = makeEmpty()
            |    val p = makePair(e, args)
            |    val o = makeOver80(p)
-           |    if (o.ref == null) println("unreachable")
+           |    val ia = makeConstInt4(args.length)
+           |    val litA = makeConstLit4()
+           |    val sa = makeConstStr2(if (args.nonEmpty) args(0) else "a")
+           |    val bigA = makeOver80LongArr()
+           |    val dynA = makeDynIntArr(args.length)
+           |    if (o.ref == null || ia.length < 0 || litA(0) < 0 || sa.length < 0 || bigA.length < 0 || dynA.length < 0)
+           |      println("unreachable")
            |  }
+           |  @noinline def makeConstInt4(x: Int): Array[Int] = {
+           |    val a = new Array[Int](4)
+           |    a(0) = x
+           |    a(3) = x + 1
+           |    a
+           |  }
+           |  @noinline def makeConstLit4(): Array[Int] =
+           |    Array(10, 0, 30, 40)
+           |  @noinline def makeConstStr2(s: String): Array[String] = {
+           |    val a = new Array[String](2)
+           |    a(0) = s
+           |    a
+           |  }
+           |  @noinline def makeOver80LongArr(): Array[Long] =
+           |    new Array[Long](9)
+           |  @noinline def makeDynIntArr(n: Int): Array[Int] =
+           |    new Array[Int](n)
            |}
            |""".stripMargin
     )
@@ -6631,6 +6667,96 @@ class HelixLoweringTest extends CodeGenSpec {
           assertTrue(
             s"Over80Bytes (> 80B) must stay on 2-arg scalanative_GC_alloc_small (compressed=$compressed): $over80Calls",
             over80Calls.contains(("scalanative_GC_alloc_small", 2))
+          )
+
+          def methodDefn(methodName: String): nir.Defn.Define =
+            loweredDefns
+              .collectFirst {
+                case d: nir.Defn.Define
+                    if d.name.top == nir.Global.Top("Main$") &&
+                      (d.name
+                        .asInstanceOf[nir.Global.Member]
+                        .sig
+                        .unmangled match {
+                        case nir.Sig.Method(id, _, _) => id == methodName
+                        case _                        => false
+                      }) =>
+                  d
+              }
+              .getOrElse(sys.error(s"missing lowered method $methodName"))
+
+          val int4Calls = externCalls("makeConstInt4")
+          assertTrue(
+            s"new Array[Int](4) (<= 80B) must use 4-arg scalanative_GC_helix_alloc_small_array (compressed=$compressed): $int4Calls",
+            int4Calls.contains(("scalanative_GC_helix_alloc_small_array", 4))
+          )
+          val int4Defn = methodDefn("makeConstInt4")
+          assertFalse(
+            s"Statically in-bounds stores on fresh new Array[Int](4) must elide throwOutOfBounds & ArrayLength loads (compressed=$compressed)",
+            int4Defn.insts.exists {
+              case nir.Inst.Let(
+                    _,
+                    nir.Op.Load(_, _, _, nir.MemoryAccess.ArrayLength),
+                    _
+                  ) =>
+                true
+              case nir.Inst.Let(
+                    _,
+                    nir.Op.Call(_, nir.Val.Global(g, _), _),
+                    _
+                  ) =>
+                g == Lower.throwOutOfBounds
+              case _ => false
+            }
+          )
+
+          val lit4Calls = externCalls("makeConstLit4")
+          assertTrue(
+            s"Array(10, 0, 30, 40) literal (<= 80B) must use 4-arg scalanative_GC_helix_alloc_small_array without IntArray.snapshot: $lit4Calls",
+            lit4Calls.contains(("scalanative_GC_helix_alloc_small_array", 4))
+          )
+          val lit4Stores = methodDefn("makeConstLit4").insts.count {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Store(
+                    nir.Type.Int,
+                    _,
+                    _,
+                    _,
+                    nir.MemoryAccess.ArrayElement
+                  ),
+                  _
+                ) =>
+              true
+            case _ => false
+          }
+          assertEquals(
+            s"Array(10, 0, 30, 40) must emit 3 direct Int stores (eliding zero element 0): stores=$lit4Stores",
+            3,
+            lit4Stores
+          )
+
+          val str2Calls = externCalls("makeConstStr2")
+          assertTrue(
+            s"new Array[String](2) (<= 80B) must use 4-arg scalanative_GC_helix_alloc_small_array (compressed=$compressed): $str2Calls",
+            str2Calls.contains(("scalanative_GC_helix_alloc_small_array", 4))
+          )
+          assertFalse(
+            s"Fresh new Array[String](2) init store must elide SATB/card barriers (compressed=$compressed): $str2Calls",
+            str2Calls.exists(_._1.contains("satb")) ||
+              str2Calls.exists(_._1.contains("card"))
+          )
+
+          val bigArrCalls = externCalls("makeOver80LongArr")
+          assertFalse(
+            s"new Array[Long](9) (> 80B) must NOT use scalanative_GC_helix_alloc_small_array (compressed=$compressed): $bigArrCalls",
+            bigArrCalls.exists(_._1 == "scalanative_GC_helix_alloc_small_array")
+          )
+
+          val dynArrCalls = externCalls("makeDynIntArr")
+          assertFalse(
+            s"Dynamic-length new Array[Int](n) must NOT use scalanative_GC_helix_alloc_small_array (compressed=$compressed): $dynArrCalls",
+            dynArrCalls.exists(_._1 == "scalanative_GC_helix_alloc_small_array")
           )
       }
     }
