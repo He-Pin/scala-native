@@ -6585,13 +6585,22 @@ class HelixLoweringTest extends CodeGenSpec {
               case _ => false
             }
           )
-          val entryInsts = spinLow.insts.drop(1).takeWhile(!_.isInstanceOf[nir.Inst.Label])
+          val entryInsts =
+            spinLow.insts.drop(1).takeWhile(!_.isInstanceOf[nir.Inst.Label])
           val entryPtrAllocs = entryInsts.collect {
-            case nir.Inst.Let(id, nir.Op.Stackalloc(nir.Type.Ptr, nir.Val.Int(1)), _) =>
+            case nir.Inst.Let(
+                  id,
+                  nir.Op.Stackalloc(nir.Type.Ptr, nir.Val.Int(1)),
+                  _
+                ) =>
               id
           }
           val totalPtrAllocs = spinLow.insts.count {
-            case nir.Inst.Let(_, nir.Op.Stackalloc(nir.Type.Ptr, nir.Val.Int(1)), _) =>
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Stackalloc(nir.Type.Ptr, nir.Val.Int(1)),
+                  _
+                ) =>
               true
             case _ => false
           }
@@ -6611,7 +6620,13 @@ class HelixLoweringTest extends CodeGenSpec {
             spinLow.insts.exists {
               case nir.Inst.Let(
                     _,
-                    nir.Op.Store(nir.Type.Ptr, nir.Val.Local(id, _), nir.Val.Null, _, _),
+                    nir.Op.Store(
+                      nir.Type.Ptr,
+                      nir.Val.Local(id, _),
+                      nir.Val.Null,
+                      _,
+                      _
+                    ),
                     _
                   ) =>
                 id == hoistedId
@@ -6624,11 +6639,17 @@ class HelixLoweringTest extends CodeGenSpec {
           if (compressed) {
             assertTrue(
               "Dynamic-order compressed AtomicLoad must call scalanative_GC_helix_atomic_load_ref",
-              hasExternCall(dynLoadLow.insts, "scalanative_GC_helix_atomic_load_ref")
+              hasExternCall(
+                dynLoadLow.insts,
+                "scalanative_GC_helix_atomic_load_ref"
+              )
             )
             assertTrue(
               "Dynamic-order compressed AtomicStore must call scalanative_GC_helix_atomic_store_ref",
-              hasExternCall(dynStoreLow.insts, "scalanative_GC_helix_atomic_store_ref")
+              hasExternCall(
+                dynStoreLow.insts,
+                "scalanative_GC_helix_atomic_store_ref"
+              )
             )
           } else {
             // Wide mode negative Gate-A checks on real lowered NIR atomic ops
@@ -6637,7 +6658,11 @@ class HelixLoweringTest extends CodeGenSpec {
               "V1",
               "Surviving RefKind Op.CmpXchg must fail V1"
             ) {
-              HelixBarrierVerifier.verify(spinLow, spinOrig.insts, spinOrig.insts)
+              HelixBarrierVerifier.verify(
+                spinLow,
+                spinOrig.insts,
+                spinOrig.insts
+              )
             }
 
             val loadOrig = findDefn(origGenerated, "atomicLoadConst")
@@ -6645,11 +6670,20 @@ class HelixLoweringTest extends CodeGenSpec {
             val strippedLoad = loadLow.insts.map {
               case let @ nir.Inst.Let(
                     id,
-                    nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), args),
+                    nir.Op.Call(
+                      _,
+                      nir.Val.Global(n: nir.Global.Member, _),
+                      args
+                    ),
                     unw
                   )
-                  if n.sig.unmangled == nir.Sig.Extern("scalanative_GC_helix_load_barrier") =>
-                nir.Inst.Let(id, nir.Op.Copy(args.head), unw)(let.pos, let.scopeId)
+                  if n.sig.unmangled == nir.Sig.Extern(
+                    "scalanative_GC_helix_load_barrier"
+                  ) =>
+                nir.Inst.Let(id, nir.Op.Copy(args.head), unw)(
+                  let.pos,
+                  let.scopeId
+                )
               case other => other
             }
             expectRuleFailure(
@@ -6664,11 +6698,20 @@ class HelixLoweringTest extends CodeGenSpec {
             val strippedExLvb = exLow.insts.map {
               case let @ nir.Inst.Let(
                     id,
-                    nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), args),
+                    nir.Op.Call(
+                      _,
+                      nir.Val.Global(n: nir.Global.Member, _),
+                      args
+                    ),
                     unw
                   )
-                  if n.sig.unmangled == nir.Sig.Extern("scalanative_GC_helix_load_barrier") =>
-                nir.Inst.Let(id, nir.Op.Copy(args.head), unw)(let.pos, let.scopeId)
+                  if n.sig.unmangled == nir.Sig.Extern(
+                    "scalanative_GC_helix_load_barrier"
+                  ) =>
+                nir.Inst.Let(id, nir.Op.Copy(args.head), unw)(
+                  let.pos,
+                  let.scopeId
+                )
               case other => other
             }
             expectRuleFailure(
@@ -6686,20 +6729,32 @@ class HelixLoweringTest extends CodeGenSpec {
                     nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
                     _
                   ) =>
-                n.sig.unmangled == nir.Sig.Extern("scalanative_GC_helix_satb_barrier")
+                n.sig.unmangled == nir.Sig.Extern(
+                  "scalanative_GC_helix_satb_barrier"
+                )
               case _ => false
             }
             expectRuleFailure(
               "V3",
               "Stripped SATB on Op.AtomicStore(RefKind) must fail V3"
             ) {
-              HelixBarrierVerifier.verify(storeLow, storeOrig.insts, strippedSatb)
+              HelixBarrierVerifier.verify(
+                storeLow,
+                storeOrig.insts,
+                strippedSatb
+              )
             }
 
             val strippedCard = storeLow.insts.filterNot {
               case nir.Inst.Let(
                     _,
-                    nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), Some(nir.MemoryOrder.Monotonic), _),
+                    nir.Op.Store(
+                      nir.Type.Byte,
+                      _,
+                      nir.Val.Byte(1),
+                      Some(nir.MemoryOrder.Monotonic),
+                      _
+                    ),
                     _
                   ) =>
                 true
@@ -6709,10 +6764,302 @@ class HelixLoweringTest extends CodeGenSpec {
               "V4",
               "Stripped card mark on Op.AtomicStore(RefKind) must fail V4"
             ) {
-              HelixBarrierVerifier.verify(storeLow, storeOrig.insts, strippedCard)
+              HelixBarrierVerifier.verify(
+                storeLow,
+                storeOrig.insts,
+                strippedCard
+              )
             }
           }
       }
+    }
+  }
+
+  @Test def helixLoopVersioningSimdAndHiddenCacheLineState(): Unit = {
+    import scala.concurrent.Await
+    import scala.concurrent.duration._
+    import scala.scalanative.build.BuildThreads.Implicits.global
+
+    val sources = Map(
+      "Main.scala" ->
+        """|final class Item(val v: Int, val tag: Int, var next: Item)
+           |
+           |object Main {
+           |  @noinline def countNonNull(arr: Array[Item]): Int = {
+           |    var i = 0
+           |    var c = 0
+           |    val len = arr.length
+           |    while (i < len) {
+           |      if (arr(i) != null) c += 1
+           |      i += 1
+           |    }
+           |    c
+           |  }
+           |
+           |  @noinline def countEqTarget(arr: Array[Item], target: Item): Int = {
+           |    var i = 0
+           |    var c = 0
+           |    val len = arr.length
+           |    while (i < len) {
+           |      if (arr(i) eq target) c += 1
+           |      i += 1
+           |    }
+           |    c
+           |  }
+           |
+           |  @noinline def sumFields(arr: Array[Item]): Long = {
+           |    var i = 0
+           |    var s = 0L
+           |    val len = arr.length
+           |    while (i < len) {
+           |      val it = arr(i)
+           |      if (it != null) s += (it.v + it.tag).toLong
+           |      i += 1
+           |    }
+           |    s
+           |  }
+           |
+           |  @noinline def chaseList(head: Item): Long = {
+           |    var cur = head
+           |    var s = 0L
+           |    while (cur != null) {
+           |      s += cur.v.toLong
+           |      cur = cur.next
+           |    }
+           |    s
+           |  }
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val a = new Array[Item](16)
+           |    val t = new Item(1, 2, null)
+           |    a(0) = t
+           |    println(countNonNull(a) + countEqTarget(a, t) + sumFields(a) + chaseList(t))
+           |  }
+           |}
+           |""".stripMargin
+    )
+
+    def findDefn(defns: Seq[nir.Defn], methodName: String): nir.Defn.Define =
+      defns
+        .collectFirst {
+          case d: nir.Defn.Define
+              if d.name.top == nir.Global.Top("Main$") &&
+                (d.name.asInstanceOf[nir.Global.Member].sig.unmangled match {
+                  case nir.Sig.Method(id, _, _) => id == methodName
+                  case _                        => false
+                }) =>
+            d
+        }
+        .getOrElse(sys.error(s"missing method $methodName"))
+
+    def hasExternCall(insts: Seq[nir.Inst], sym: String): Boolean =
+      insts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+              _
+            ) =>
+          n.sig.unmangled == nir.Sig.Extern(sym)
+        case _ => false
+      }
+
+    Seq((true, true), (false, true), (true, false)).foreach {
+      case (multithreading, compressed) =>
+        optimize(
+          entry = "Main",
+          sources = sources,
+          setupConfig = _.withGC(build.GC.helix)
+            .withMode(build.Mode.releaseFast)
+            .withMultithreading(multithreading)
+            .withOptimize(true)
+            .withGarbageCollectorConfig(_.withCompressedReferences(compressed))
+        ) {
+          case (config, optimized) =>
+            implicit val platform: PlatformInfo = PlatformInfo(config)
+            val proxies =
+              GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+            implicit val meta: Metadata =
+              new Metadata(optimized, config, proxies)
+
+            val origGenerated = Generate(
+              build.ScalaNative.encodedMainClass(config),
+              optimized.defns ++ proxies
+            )
+            implicit val logger: build.Logger = config.logger
+            val loweredDefns =
+              Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
+
+            val nnLow = findDefn(loweredDefns, "countNonNull")
+            assertTrue(
+              s"countNonNull must emit non-atomic vectorizable array element load (mt=$multithreading, compressed=$compressed)",
+              nnLow.insts.exists {
+                case nir.Inst.Let(
+                      _,
+                      nir.Op.Load(_, _, None, nir.MemoryAccess.ArrayElement),
+                      _
+                    ) =>
+                  true
+                case _ => false
+              }
+            )
+            if (multithreading) {
+              assertTrue(
+                "Multithreaded countNonNull must strip-mine loop by CountedStripElements (1024L)",
+                nnLow.insts.exists {
+                  case nir.Inst.Let(
+                        _,
+                        nir.Op.Comp(
+                          nir.Comp.Sgt,
+                          nir.Type.Long,
+                          _,
+                          nir.Val.Long(1024L)
+                        ),
+                        _
+                      ) =>
+                    true
+                  case _ => false
+                }
+              )
+            }
+
+            val eqLow = findDefn(loweredDefns, "countEqTarget")
+            assertTrue(
+              s"countEqTarget must emit non-atomic vectorizable array element load in fast path (mt=$multithreading, compressed=$compressed)",
+              eqLow.insts.exists {
+                case nir.Inst.Let(
+                      _,
+                      nir.Op.Load(_, _, None, nir.MemoryAccess.ArrayElement),
+                      _
+                    ) =>
+                  true
+                case _ => false
+              }
+            )
+            if (compressed) {
+              assertTrue(
+                "Compressed countEqTarget must pin target reference before pre-encoding outside inner fast loop",
+                hasExternCall(eqLow.insts, "scalanative_GC_helix_pin_ref_reg")
+              )
+            } else {
+              assertFalse(
+                "Uncompressed countEqTarget must not emit compressed pre-encode pin",
+                hasExternCall(eqLow.insts, "scalanative_GC_helix_pin_ref_reg")
+              )
+            }
+            assertTrue(
+              s"countEqTarget must retain cold LVB slow loop when evacActive != 0 (compressed=$compressed)",
+              hasExternCall(eqLow.insts, "scalanative_GC_helix_load_barrier") ||
+                hasExternCall(
+                  eqLow.insts,
+                  "scalanative_GC_helix_load_barrier_fast"
+                )
+            )
+
+            val chaseLow = findDefn(loweredDefns, "chaseList")
+            if (multithreading) {
+              assertTrue(
+                "Multithreaded chaseList must strip-mine uncounted pointer chase by UncountedStripIters (256)",
+                chaseLow.insts.exists {
+                  case nir.Inst.Jump(nir.Next.Label(_, args)) =>
+                    args.contains(nir.Val.Int(256))
+                  case _ => false
+                }
+              )
+            }
+
+            // Negative Gate-A verification: inverting the preheader `evacActive != 0`
+            // branch on `sumFields` routes `evacActive != 0` into the barriers-free
+            // fast loop and MUST be rejected with V2 by HelixBarrierVerifier.
+            val sumOrig = findDefn(origGenerated, "sumFields")
+            val sumLow = findDefn(loweredDefns, "sumFields")
+            val evacPtrIds = sumLow.insts.collect {
+              case nir.Inst.Let(
+                    id,
+                    nir.Op.Elem(
+                      _,
+                      nir.Val.Global(HelixBarriers.GCHelixStateName, _),
+                      Seq(nir.Val.Int(0), nir.Val.Int(0))
+                    ),
+                    _
+                  ) =>
+                id
+            }.toSet
+            val evacLoadIds = sumLow.insts.collect {
+              case nir.Inst.Let(
+                    id,
+                    nir.Op.Load(nir.Type.Byte, nir.Val.Local(ptrId, _), _, _),
+                    _
+                  ) if evacPtrIds.contains(ptrId) =>
+                id
+            }.toSet
+            val evacCondIds = sumLow.insts.collect {
+              case nir.Inst.Let(
+                    id,
+                    nir.Op.Comp(
+                      nir.Comp.Ine,
+                      nir.Type.Byte,
+                      nir.Val.Local(lid, _),
+                      nir.Val.Byte(0)
+                    ),
+                    _
+                  ) if evacLoadIds.contains(lid) =>
+                id
+            }.toSet
+            var flippedFirst = false
+            val mutatedSumInsts = sumLow.insts.map {
+              case br @ nir.Inst.If(nir.Val.Local(cid, _), thenp, elsep)
+                  if !flippedFirst && evacCondIds.contains(cid) =>
+                flippedFirst = true
+                nir.Inst.If(nir.Val.Local(cid, nir.Type.Bool), elsep, thenp)(
+                  br.pos
+                )
+              case other => other
+            }
+            assertTrue(
+              "Must locate preheader evacActive branch in sumFields",
+              flippedFirst
+            )
+            try {
+              HelixBarrierVerifier.verify(
+                sumLow,
+                sumOrig.insts,
+                mutatedSumInsts
+              )
+              fail(
+                "Inverted evacActive loop-versioning gate must fail HelixBarrierVerifier V2"
+              )
+            } catch {
+              case ex: HelixBarrierVerificationException =>
+                assertEquals("V2", ex.rule)
+            }
+        }
+    }
+
+    codegen(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withGarbageCollectorConfig(_.withCompressedReferences(true))
+    ) { (config, _, outfiles) =>
+      val expectedAlign = if (PlatformInfo(config).is32Bit) 32 else 64
+      val irText = emittedIr(outfiles)
+      val stateDecls = irText.linesIterator
+        .filter(_.startsWith("@\"scalanative_GC_helix_state\" ="))
+        .toSeq
+      assertTrue(
+        "Emitted LLVM IR must declare @scalanative_GC_helix_state",
+        stateDecls.nonEmpty
+      )
+      assertTrue(
+        s"@scalanative_GC_helix_state must be hidden and $expectedAlign-byte cache-line aligned, got: ${stateDecls.mkString("; ")}",
+        stateDecls.forall(line =>
+          line.contains("external hidden global") &&
+            line.contains(s"align $expectedAlign")
+        )
+      )
     }
   }
 }

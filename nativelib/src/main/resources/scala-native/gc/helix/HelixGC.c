@@ -358,15 +358,20 @@ scalanative_GC_helix_copy_of_refs(Rtti *arrcls, void *srcObj, size_t srcPos,
                 const HelixRef_t *srcSlots =
                     (const HelixRef_t *)((const ArrayHeader *)srcObj + 1) +
                     srcPos;
-                if (LIKELY(evacActive == 0 && copyLen <= 8)) {
-                    size_t i = 0;
+                if (LIKELY(evacActive == 0)) {
+                    if (copyLen <= 8) {
+                        size_t i = 0;
 #if defined(__clang__)
 #pragma clang loop unroll(disable) vectorize(disable)
 #endif
-                    do {
-                        dstSlots[i] = srcSlots[i];
-                        i++;
-                    } while (i < copyLen);
+                        do {
+                            dstSlots[i] = srcSlots[i];
+                            i++;
+                        } while (i < copyLen);
+                    } else {
+                        memcpy(dstSlots, srcSlots,
+                               copyLen * sizeof(HelixRef_t));
+                    }
                 } else {
                     HelixBarrier_CopyRefsFreshSlow(dstSlots, (void *)srcSlots,
                                                    copyLen, evacActive);

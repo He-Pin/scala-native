@@ -354,339 +354,384 @@ private[scalanative] object Lower {
       else unit
     }
 
-    override def onInsts(insts: Seq[nir.Inst]): Seq[nir.Inst] = {
+    override def onInsts(origInsts: Seq[nir.Inst]): Seq[nir.Inst] = {
       val defn = currentDefn.get
-      if (platform.useHelixGCBarriers) {
-        helixLowering.resetMethodState()
-        helixLowering.initMethodAnalysis(
-          defn,
-          insts,
-          currentDefnGraph.get,
-          shouldGenerateGCYieldPoints(defn)
-        )
-      }
-      val buf = new nir.InstructionBuilder()(fresh)
-      val handlers = new nir.InstructionBuilder()(fresh)
-
-      buf += insts.head
-
-      // Native entry wrappers can box arguments or initialize their module
-      // before calling the Scala method. Admission must precede all of that,
-      // including the stack check below.
-      val entryScope = if (ExternalThreadEntry.shouldGuard(defn)) {
-        Some(buf.call(EnterManagedSig, EnterManaged, Nil, nir.Next.None)(defn.pos, nir.ScopeId.TopLevel))
-      } else None
-      def leaveEntry()(implicit pos: nir.SourcePosition): Unit =
-        entryScope.foreach { scope =>
-          buf.call(LeaveManagedSig, LeaveManaged, Seq(scope), nir.Next.None)(pos, nir.ScopeId.TopLevel)
-        }
-
-      var unwindHandlerCache = mutable.Map.empty[nir.Next, Option[nir.Local]]
-      def getUnwindHandler(next: nir.Next)(implicit pos: nir.SourcePosition): Option[nir.Local] = unwindHandlerCache.getOrElseUpdate(
-        next,
-        next match {
-          case nir.Next.None if entryScope.nonEmpty =>
-            val handler = fresh()
-            val exc = nir.Val.Local(fresh(), nir.Rt.Throwable)
-            handlers.label(handler, Seq(exc))
-            if (platform.useCxxExceptions) {
-              handlers.call(ExceptionOnCatchSig, ExceptionOnCatch, Seq(exc), nir.Next.None)(pos, nir.ScopeId.TopLevel)
-            }
-            handlers.call(LeaveManagedAndThrowSig, LeaveManagedAndThrow, entryScope.toSeq :+ exc, nir.Next.None)(pos, nir.ScopeId.TopLevel)
-            handlers.unreachable(nir.Next.None)
-            Some(handler)
-          case nir.Next.None              => None
-          case nir.Next.Unwind(exc, next) =>
-            val handler = fresh()
-            handlers.label(handler, Seq(exc))
-            if (platform.useCxxExceptions) {
-              handlers.call(ExceptionOnCatchSig, ExceptionOnCatch, Seq(exc), nir.Next.None)(pos, nir.ScopeId.TopLevel)
-            }
-            handlers.jump(next)
-            Some(handler)
-          case _ =>
-            util.unreachable
-        }
-      )
-
-      insts.foreach {
-        case inst @ nir.Inst.Let(n, nir.Op.Var(ty), unwind) =>
-          buf.let(n, nir.Op.Stackalloc(ty, one), unwind)(inst.pos, inst.scopeId)
-        case _ => ()
-      }
-      // Zeroed at the original position, see genStackallocOp
-      staticStackallocs.get.hoisted.foreach { inst =>
-        buf.let(inst.id, inst.op, nir.Next.None)(inst.pos, inst.scopeId)
-      }
-
-      // Stack slots for lambdas which do not escape this method, see LambdaEscapeAnalysis
-      lambdaStackSlots = nir.LocalMap.unallocated
-      meta.stackAllocatedLambdas.get(defn.name).foreach { stackAllocated =>
-        lambdaStackSlots = nir.LocalMap.empty
-        insts.foreach {
-          case inst @ nir.Inst.Let(n, _: nir.Op.Lambda, _) =>
-            val cls = stackAllocated.getOrNull(n)
-            if (cls != null) {
-              val struct = meta.layout(cls).struct
-              val slotVal = buf.let(fresh(), nir.Op.Stackalloc(struct, one), nir.Next.None)(inst.pos, nir.ScopeId.TopLevel)
-              lambdaStackSlots(n) = slotVal
-              helixLowering.registerStackallocAlias(slotVal.id)
-            }
-          case _ => ()
-        }
-      }
-
-      // Single entry-block stack slot shared across all Helix barriered
-      // `Op.CmpXchg` sites in this method (hoisted before `genGCYieldpoint` so
-      // LLVM treats it as a static entry alloca, never a dynamic alloca inside
-      // CAS spin loops or multi-shot continuations).
-      helixCasExpectedSlot =
-        if (platform.useHelixGCBarriers && helixLowering.hasHelixBarrierCmpXchg(insts)) {
-          val slotVal = buf.let(
-            fresh(),
-            nir.Op.Stackalloc(nir.Type.Ptr, one),
-            nir.Next.None
-          )(defn.pos, nir.ScopeId.TopLevel)
-          helixLowering.registerStackallocAlias(slotVal.id)
-          Some(slotVal)
+      val hasYieldPoints = shouldGenerateGCYieldPoints(defn)
+      val loopVersioning =
+        if (platform.useHelixGCBarriers && config.optimize) {
+          HelixLoopVersioning.rewrite(
+            defn,
+            origInsts,
+            fresh.get,
+            hasYieldPoints,
+            helixLowering
+          )
         } else {
-          None
+          HelixLoopVersioning.Result.unchanged(origInsts)
         }
+      val insts = loopVersioning.insts
+      val activeGraph =
+        if (loopVersioning.rewrote) Graph(insts)
+        else currentDefnGraph.get
+      ScopedVar.scoped(currentDefnGraph := activeGraph) {
+        if (platform.useHelixGCBarriers) {
+          helixLowering.resetMethodState()
+          helixLowering.configureLoopVersioning(loopVersioning)
+          helixLowering.initMethodAnalysis(
+            defn,
+            insts,
+            activeGraph,
+            hasYieldPoints
+          )
+        }
+        val buf = new nir.InstructionBuilder()(fresh)
+        val handlers = new nir.InstructionBuilder()(fresh)
 
-      // After all the stack slots: the poll and the stack check can branch, and
-      // LLVM treats an alloca behind a branch as a dynamic one. It would move
-      // the stack pointer, keep the slot in memory and address the frame by the
-      // frame pointer, which is stale in the copy of a multi-shot continuation.
-      // Polling before `ret` instead would keep calls out of tail position.
-      genGCYieldpoint(buf)(defn.pos, nir.ScopeId.TopLevel)
+        buf += insts.head
 
-      // Stack checks can throw too; use the entry cleanup handler when present.
-      // On Windows the VEH only sets a pending flag; this poll throws so
-      // synchronized/finally cleanup runs outside the vectored-handler context.
-      // The check reads C thread-local state (a call on Darwin), so first poll
-      // a global count of the threads that have a pending overflow or a guard
-      // to protect again, and call into C only when it is non-zero.
-      if (Lower.shouldGenerateStackOverflowChecks(defn)) {
-        // Explicit position and scope: an implicit ScopeId here would be
-        // ambiguous with `lastScopeId` below on Scala 2.
-        val pos = defn.pos
-        val scopeId = nir.ScopeId.TopLevel
-        ScopedVar.scoped(unwindHandler := getUnwindHandler(nir.Next.None)(pos)) {
-          if (!platform.isMultithreadingEnabled)
-            buf.call(CheckStackOverflowGuardsSig, CheckStackOverflowGuards, Nil, unwind)(pos, scopeId)
-          else {
-            val pendingCount = buf.let(
-              nir.Op.Load(nir.Type.Int, StackOverflowPendingCount, Some(nir.MemoryOrder.Monotonic)),
-              nir.Next.None
-            )(pos, scopeId)
-            val isPending = buf.comp(nir.Comp.Ine, nir.Type.Int, pendingCount, nir.Val.Int(0), nir.Next.None)(pos, scopeId)
-            val pendingL = fresh()
-            val continueL = fresh()
-            buf.branch(isPending, nir.Next(pendingL), nir.Next(continueL))(pos)
-            buf.label(pendingL)(pos)
-            buf.call(CheckStackOverflowGuardsSig, CheckStackOverflowGuards, Nil, unwind)(pos, scopeId)
-            buf.jump(nir.Next(continueL))(pos)
-            buf.label(continueL)(pos)
+        // Native entry wrappers can box arguments or initialize their module
+        // before calling the Scala method. Admission must precede all of that,
+        // including the stack check below.
+        val entryScope = if (ExternalThreadEntry.shouldGuard(defn)) {
+          Some(buf.call(EnterManagedSig, EnterManaged, Nil, nir.Next.None)(defn.pos, nir.ScopeId.TopLevel))
+        } else None
+        def leaveEntry()(implicit pos: nir.SourcePosition): Unit =
+          entryScope.foreach { scope =>
+            buf.call(LeaveManagedSig, LeaveManaged, Seq(scope), nir.Next.None)(pos, nir.ScopeId.TopLevel)
           }
-        }
-      }
 
-      val nir.Inst.Label(firstLabel, _) = insts.head: @unchecked
-      currentBlock = currentDefnGraph.get.block(firstLabel)
-      helixLowering.markCurrentBlockReachable(true)
-      val labelPositions = nir.LocalMap.empty[Int]
-      locally {
-        var position = 0
+        var unwindHandlerCache = mutable.Map.empty[nir.Next, Option[nir.Local]]
+        def getUnwindHandler(next: nir.Next)(implicit pos: nir.SourcePosition): Option[nir.Local] = unwindHandlerCache.getOrElseUpdate(
+          next,
+          next match {
+            case nir.Next.None if entryScope.nonEmpty =>
+              val handler = fresh()
+              val exc = nir.Val.Local(fresh(), nir.Rt.Throwable)
+              handlers.label(handler, Seq(exc))
+              if (platform.useCxxExceptions) {
+                handlers.call(ExceptionOnCatchSig, ExceptionOnCatch, Seq(exc), nir.Next.None)(pos, nir.ScopeId.TopLevel)
+              }
+              handlers.call(LeaveManagedAndThrowSig, LeaveManagedAndThrow, entryScope.toSeq :+ exc, nir.Next.None)(pos, nir.ScopeId.TopLevel)
+              handlers.unreachable(nir.Next.None)
+              Some(handler)
+            case nir.Next.None              => None
+            case nir.Next.Unwind(exc, next) =>
+              val handler = fresh()
+              handlers.label(handler, Seq(exc))
+              if (platform.useCxxExceptions) {
+                handlers.call(ExceptionOnCatchSig, ExceptionOnCatch, Seq(exc), nir.Next.None)(pos, nir.ScopeId.TopLevel)
+              }
+              handlers.jump(next)
+              Some(handler)
+            case _ =>
+              util.unreachable
+          }
+        )
+
         insts.foreach {
-          case nir.Inst.Label(id, _) =>
-            labelPositions(id) = position
-            position += 1
+          case inst @ nir.Inst.Let(n, nir.Op.Var(ty), unwind) =>
+            buf.let(n, nir.Op.Stackalloc(ty, one), unwind)(inst.pos, inst.scopeId)
           case _ => ()
         }
-      }
-      var currentBlockPosition = labelPositions(firstLabel)
+        // Zeroed at the original position, see genStackallocOp
+        staticStackallocs.get.hoisted.foreach { inst =>
+          buf.let(inst.id, inst.op, nir.Next.None)(inst.pos, inst.scopeId)
+        }
 
-      genThisValueNullGuardIfUsed(
-        currentDefn.get,
-        buf,
-        () => getUnwindHandler(nir.Next.None)(insts.head.pos)
-      )
-
-      implicit var lastScopeId: nir.ScopeId = nir.ScopeId.TopLevel
-      insts.tail.foreach {
-        case inst @ nir.Inst.Let(n, op, unwind) =>
-          ScopedVar.scoped(
-            unwindHandler := getUnwindHandler(unwind)(inst.pos)
-          ) {
-            lastScopeId = inst.scopeId
-            if (platform.useHelixGCBarriers && unwind != nir.Next.None) {
-              emitBoxedPtrEscapesForNext(buf, unwind)(inst.pos, lastScopeId)
-            }
-            genLet(buf, n, op)(inst.pos, lastScopeId)
-            if (platform.useHelixGCBarriers) {
-              helixLowering.trackStateAfterOp(n, op, currentDefn.get.name)
-            }
-          }
-
-        case inst @ nir.Inst.Throw(v, unwind) =>
-          ScopedVar.scoped(
-            unwindHandler := getUnwindHandler(unwind)(inst.pos)
-          ) {
-            if (platform.useHelixGCBarriers && unwind != nir.Next.None) {
-              emitBoxedPtrEscapesForNext(buf, unwind)(inst.pos, lastScopeId)
-            }
-            genThrow(buf, v, unwind)(inst.pos, lastScopeId)
-            if (platform.useHelixGCBarriers) helixLowering.clearSafepointState()
-          }
-
-        case inst @ nir.Inst.Unreachable(unwind) =>
-          ScopedVar.scoped(
-            unwindHandler := getUnwindHandler(unwind)(inst.pos)
-          ) {
-            genUnreachable(buf)(inst.pos)
-            if (platform.useHelixGCBarriers) helixLowering.clearSafepointState()
-          }
-
-        case inst @ nir.Inst.Ret(v) =>
-          implicit val pos: nir.SourcePosition = inst.pos
-          if (config.semanticsConfig.finalFields.isNone) () // no-op
-          else
-            currentDefn.get.name match {
-              case nir.Global.Member(ClassRef(cls), sig) if sig.isCtor && publishesFinalFields(cls) =>
-                // Release memory fence after initialization of constructor with final fields
-                buf.fence(nir.MemoryOrder.Release)
-              case _ => () // no-op
-            }
-          val retVal =
-            if (v.ty == nir.Type.Unit) optionallyBoxedUnit(v)
-            else genVal(buf, v)
-          if (platform.useHelixGCBarriers &&
-              helixLowering.isBoxedPtrVal(v)) {
-            @scala.annotation.tailrec
-            def declaredRetType(sig: nir.Sig): nir.Type = sig.unmangled match {
-              case nir.Sig.Method(_, types, _) if types.nonEmpty => types.last
-              case nir.Sig.Duplicate(of, _)                      => declaredRetType(of)
-              case _                                             => currentDefnRetType
-            }
-            val sigRetType = declaredRetType(currentDefn.get.name.sig)
-            // Interflow can narrow `currentDefn.ty.ret` from `java.lang.Object`
-            // to `!Ptr` while virtual/interface/unspecialized callers still
-            // receive `Object`; check BOTH refined and declared return types,
-            // exempting methods whose closed-world callers/confined field
-            // bindings (e.g. `AtomicReferenceFieldUpdater`) immediately narrow
-            // or unbox back to `BoxedPtr` without letting it escape.
-            val retErasedAtBoundary =
-              !helixLowering.isBoxedPtrType(currentDefnRetType) ||
-                (!helixLowering.isBoxedPtrType(sigRetType) &&
-                !helixLowering.isNonEscapingBoxedPtrRetMethod(currentDefn.get.name))
-            if (retErasedAtBoundary) {
-              helixLowering.emitBoxedPtrEscapeRegister(buf, v, retVal)(
-                fresh.get,
-                pos,
-                lastScopeId
-              )
-            }
-          }
-          leaveEntry()
-          buf += nir.Inst.Ret(retVal)
-          if (platform.useHelixGCBarriers) helixLowering.clearSafepointState()
-
-        case inst @ nir.Inst.Jump(next) =>
-          implicit val pos: nir.SourcePosition = inst.pos
-          if (platform.useHelixGCBarriers) {
-            emitBoxedPtrEscapesForNext(buf, next)(pos, lastScopeId)
-          }
-          // Generate GC yield points before backward jumps, e.g. in loops
-          next match {
-            case nir.Next.Label(target, _) if labelPositions(target) <= currentBlockPosition =>
-              genGCYieldpoint(buf)
-              if (platform.useHelixGCBarriers) helixLowering.clearSafepointState()
+        // Stack slots for lambdas which do not escape this method, see LambdaEscapeAnalysis
+        lambdaStackSlots = nir.LocalMap.unallocated
+        meta.stackAllocatedLambdas.get(defn.name).foreach { stackAllocated =>
+          lambdaStackSlots = nir.LocalMap.empty
+          insts.foreach {
+            case inst @ nir.Inst.Let(n, _: nir.Op.Lambda, _) =>
+              val cls = stackAllocated.getOrNull(n)
+              if (cls != null) {
+                val struct = meta.layout(cls).struct
+                val slotVal = buf.let(fresh(), nir.Op.Stackalloc(struct, one), nir.Next.None)(inst.pos, nir.ScopeId.TopLevel)
+                lambdaStackSlots(n) = slotVal
+                helixLowering.registerStackallocAlias(slotVal.id)
+              }
             case _ => ()
           }
-          buf += nir.Inst.Jump(genNext(buf, next))
+        }
 
-        case inst @ nir.Inst.If(cond, thenp, elsep) =>
-          implicit val pos: nir.SourcePosition = inst.pos
-          if (platform.useHelixGCBarriers) {
-            emitBoxedPtrEscapesForNext(buf, thenp)(pos, lastScopeId)
-            emitBoxedPtrEscapesForNext(buf, elsep)(pos, lastScopeId)
+        // Single entry-block stack slot shared across all Helix barriered
+        // `Op.CmpXchg` sites in this method (hoisted before `genGCYieldpoint` so
+        // LLVM treats it as a static entry alloca, never a dynamic alloca inside
+        // CAS spin loops or multi-shot continuations).
+        helixCasExpectedSlot =
+          if (platform.useHelixGCBarriers && helixLowering.hasHelixBarrierCmpXchg(insts)) {
+            val slotVal = buf.let(
+              fresh(),
+              nir.Op.Stackalloc(nir.Type.Ptr, one),
+              nir.Next.None
+            )(defn.pos, nir.ScopeId.TopLevel)
+            helixLowering.registerStackallocAlias(slotVal.id)
+            Some(slotVal)
+          } else {
+            None
           }
-          buf += inst
 
-        case inst @ nir.Inst.Switch(value, default, cases) =>
-          implicit val pos: nir.SourcePosition = inst.pos
-          if (platform.useHelixGCBarriers) {
-            emitBoxedPtrEscapesForNext(buf, default)(pos, lastScopeId)
-            cases.foreach(c => emitBoxedPtrEscapesForNext(buf, c)(pos, lastScopeId))
+        // After all the stack slots: the poll and the stack check can branch, and
+        // LLVM treats an alloca behind a branch as a dynamic one. It would move
+        // the stack pointer, keep the slot in memory and address the frame by the
+        // frame pointer, which is stale in the copy of a multi-shot continuation.
+        // Polling before `ret` instead would keep calls out of tail position.
+        genGCYieldpoint(buf)(defn.pos, nir.ScopeId.TopLevel)
+
+        // Stack checks can throw too; use the entry cleanup handler when present.
+        // On Windows the VEH only sets a pending flag; this poll throws so
+        // synchronized/finally cleanup runs outside the vectored-handler context.
+        // The check reads C thread-local state (a call on Darwin), so first poll
+        // a global count of the threads that have a pending overflow or a guard
+        // to protect again, and call into C only when it is non-zero.
+        if (Lower.shouldGenerateStackOverflowChecks(defn)) {
+          // Explicit position and scope: an implicit ScopeId here would be
+          // ambiguous with `lastScopeId` below on Scala 2.
+          val pos = defn.pos
+          val scopeId = nir.ScopeId.TopLevel
+          ScopedVar.scoped(unwindHandler := getUnwindHandler(nir.Next.None)(pos)) {
+            if (!platform.isMultithreadingEnabled)
+              buf.call(CheckStackOverflowGuardsSig, CheckStackOverflowGuards, Nil, unwind)(pos, scopeId)
+            else {
+              val pendingCount = buf.let(
+                nir.Op.Load(nir.Type.Int, StackOverflowPendingCount, Some(nir.MemoryOrder.Monotonic)),
+                nir.Next.None
+              )(pos, scopeId)
+              val isPending = buf.comp(nir.Comp.Ine, nir.Type.Int, pendingCount, nir.Val.Int(0), nir.Next.None)(pos, scopeId)
+              val pendingL = fresh()
+              val continueL = fresh()
+              buf.branch(isPending, nir.Next(pendingL), nir.Next(continueL))(pos)
+              buf.label(pendingL)(pos)
+              buf.call(CheckStackOverflowGuardsSig, CheckStackOverflowGuards, Nil, unwind)(pos, scopeId)
+              buf.jump(nir.Next(continueL))(pos)
+              buf.label(continueL)(pos)
+            }
           }
-          buf += inst
+        }
 
-        case inst @ nir.Inst.Label(id, params) =>
-          helixLowering.onBlockExit(currentBlock)
-          currentBlockPosition = labelPositions(id)
-          currentDefnGraph.get.blockOption(id) match {
-            case Some(blk) =>
-              currentBlock = blk
-              helixLowering.onBlockEnter(blk)
-            case None =>
-              // Block is not reachable, it's not a part of control flow graph
-              val instIdx = insts.indexOf(inst)
-              val lastInstIdx =
-                insts.indexWhere(_.isInstanceOf[nir.Inst.Cf], from = instIdx)
-              currentBlock = Block(
-                id = id,
-                params = params,
-                insts = insts.slice(instIdx, lastInstIdx + 1),
-                isEntry = false
-              )(inst.pos)
-              helixLowering.onUnreachableBlock()
+        val nir.Inst.Label(firstLabel, _) = insts.head: @unchecked
+        currentBlock = currentDefnGraph.get.block(firstLabel)
+        helixLowering.markCurrentBlockReachable(true)
+        val labelPositions = nir.LocalMap.empty[Int]
+        locally {
+          var position = 0
+          insts.foreach {
+            case nir.Inst.Label(id, _) =>
+              labelPositions(id) = position
+              position += 1
+            case _ => ()
           }
-          buf += inst
+        }
+        var currentBlockPosition = labelPositions(firstLabel)
 
-        case inst =>
-          buf += inst
-      }
+        genThisValueNullGuardIfUsed(
+          currentDefn.get,
+          buf,
+          () => getUnwindHandler(nir.Next.None)(insts.head.pos)
+        )
 
-      locally {
-        implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
-        genNullPointerSlowPath(buf)
-        genDivisionByZeroSlowPath(buf)
-        genClassCastSlowPath(buf)
-        genUnreachableSlowPath(buf)
-        genOutOfBoundsSlowPath(buf)
-        genNoSuchMethodSlowPath(buf)
-      }
+        implicit var lastScopeId: nir.ScopeId = nir.ScopeId.TopLevel
+        insts.tail.foreach {
+          case inst @ nir.Inst.Let(n, op, unwind) =>
+            ScopedVar.scoped(
+              unwindHandler := getUnwindHandler(unwind)(inst.pos)
+            ) {
+              lastScopeId = inst.scopeId
+              if (platform.useHelixGCBarriers && unwind != nir.Next.None) {
+                emitBoxedPtrEscapesForNext(buf, unwind)(inst.pos, lastScopeId)
+              }
+              genLet(buf, n, op)(inst.pos, lastScopeId)
+              if (platform.useHelixGCBarriers) {
+                helixLowering.trackStateAfterOp(n, op, currentDefn.get.name)
+              }
+            }
 
-      nullPointerSlowPath.clear()
-      divisionByZeroSlowPath.clear()
-      classCastSlowPath.clear()
-      unreachableSlowPath.clear()
-      outOfBoundsSlowPath.clear()
-      noSuchMethodSlowPath.clear()
+          case inst @ nir.Inst.Throw(v, unwind) =>
+            ScopedVar.scoped(
+              unwindHandler := getUnwindHandler(unwind)(inst.pos)
+            ) {
+              if (platform.useHelixGCBarriers && unwind != nir.Next.None) {
+                emitBoxedPtrEscapesForNext(buf, unwind)(inst.pos, lastScopeId)
+              }
+              genThrow(buf, v, unwind)(inst.pos, lastScopeId)
+              if (platform.useHelixGCBarriers) helixLowering.clearSafepointState()
+            }
 
-      buf ++= handlers
+          case inst @ nir.Inst.Unreachable(unwind) =>
+            ScopedVar.scoped(
+              unwindHandler := getUnwindHandler(unwind)(inst.pos)
+            ) {
+              genUnreachable(buf)(inst.pos)
+              if (platform.useHelixGCBarriers) helixLowering.clearSafepointState()
+            }
 
-      val loweredInsts = buf.toSeq.map(onInst)
-      val finalInsts =
-        try eliminateDeadCode(loweredInsts, isLocalVariable)
-        catch {
-          case scala.util.control.NonFatal(error) =>
-            logger.synchronized {
-              logger.error(
-                s"""|Dead code elimnation failed: ${error.getMessage()}
-                    |Original defn: 
-                    |${currentDefn.get.show}
-                    |Lowered instructions: 
-                    |${loweredInsts.zipWithIndex.map { case (inst, idx) => s"${idx.toString().padTo(4, ' ')}| ${inst.show}" }.mkString("\n")}
-                    |""".stripMargin
+          case inst @ nir.Inst.Ret(v) =>
+            implicit val pos: nir.SourcePosition = inst.pos
+            if (config.semanticsConfig.finalFields.isNone) () // no-op
+            else
+              currentDefn.get.name match {
+                case nir.Global.Member(ClassRef(cls), sig) if sig.isCtor && publishesFinalFields(cls) =>
+                  // Release memory fence after initialization of constructor with final fields
+                  buf.fence(nir.MemoryOrder.Release)
+                case _ => () // no-op
+              }
+            val retVal =
+              if (v.ty == nir.Type.Unit) optionallyBoxedUnit(v)
+              else genVal(buf, v)
+            if (platform.useHelixGCBarriers &&
+                helixLowering.isBoxedPtrVal(v)) {
+              @scala.annotation.tailrec
+              def declaredRetType(sig: nir.Sig): nir.Type = sig.unmangled match {
+                case nir.Sig.Method(_, types, _) if types.nonEmpty => types.last
+                case nir.Sig.Duplicate(of, _)                      => declaredRetType(of)
+                case _                                             => currentDefnRetType
+              }
+              val sigRetType = declaredRetType(currentDefn.get.name.sig)
+              // Interflow can narrow `currentDefn.ty.ret` from `java.lang.Object`
+              // to `!Ptr` while virtual/interface/unspecialized callers still
+              // receive `Object`; check BOTH refined and declared return types,
+              // exempting methods whose closed-world callers/confined field
+              // bindings (e.g. `AtomicReferenceFieldUpdater`) immediately narrow
+              // or unbox back to `BoxedPtr` without letting it escape.
+              val retErasedAtBoundary =
+                !helixLowering.isBoxedPtrType(currentDefnRetType) ||
+                  (!helixLowering.isBoxedPtrType(sigRetType) &&
+                  !helixLowering.isNonEscapingBoxedPtrRetMethod(currentDefn.get.name))
+              if (retErasedAtBoundary) {
+                helixLowering.emitBoxedPtrEscapeRegister(buf, v, retVal)(
+                  fresh.get,
+                  pos,
+                  lastScopeId
+                )
+              }
+            }
+            leaveEntry()
+            buf += nir.Inst.Ret(retVal)
+            if (platform.useHelixGCBarriers) helixLowering.clearSafepointState()
+
+          case inst @ nir.Inst.Jump(next) =>
+            implicit val pos: nir.SourcePosition = inst.pos
+            if (platform.useHelixGCBarriers) {
+              helixLowering.emitFastSetupPreEncodesIfAny(
+                buf,
+                currentBlock.id,
+                genVal(buf, _)
+              )(fresh.get, pos, lastScopeId)
+              emitBoxedPtrEscapesForNext(buf, next)(pos, lastScopeId)
+            }
+            // Generate GC yield points before backward jumps, e.g. in loops
+            next match {
+              case nir.Next.Label(target, _)
+                  if labelPositions(target) <= currentBlockPosition &&
+                    !loopVersioning.suppressYieldBackedges.contains(
+                      (currentBlock.id, target)
+                    ) =>
+                genGCYieldpoint(buf)
+                if (platform.useHelixGCBarriers) helixLowering.clearSafepointState()
+              case _ => ()
+            }
+            buf += nir.Inst.Jump(genNext(buf, next))
+
+          case inst @ nir.Inst.If(cond, thenp, elsep) =>
+            implicit val pos: nir.SourcePosition = inst.pos
+            val effectiveCond =
+              if (platform.useHelixGCBarriers &&
+                  loopVersioning.evacGateBlocks.contains(currentBlock.id)) {
+                helixLowering.getOrLoadLoopEvacGateCond(buf)(
+                  fresh,
+                  pos,
+                  lastScopeId
+                )
+              } else {
+                cond
+              }
+            if (platform.useHelixGCBarriers) {
+              emitBoxedPtrEscapesForNext(buf, thenp)(pos, lastScopeId)
+              emitBoxedPtrEscapesForNext(buf, elsep)(pos, lastScopeId)
+            }
+            buf += nir.Inst.If(effectiveCond, thenp, elsep)(pos)
+
+          case inst @ nir.Inst.Switch(value, default, cases) =>
+            implicit val pos: nir.SourcePosition = inst.pos
+            if (platform.useHelixGCBarriers) {
+              emitBoxedPtrEscapesForNext(buf, default)(pos, lastScopeId)
+              cases.foreach(c => emitBoxedPtrEscapesForNext(buf, c)(pos, lastScopeId))
+            }
+            buf += inst
+
+          case inst @ nir.Inst.Label(id, params) =>
+            helixLowering.onBlockExit(currentBlock)
+            if (platform.useHelixGCBarriers) {
+              helixLowering.setMustNotEvacFastBlock(
+                loopVersioning.mustNotEvacFastBlocks.contains(id)
               )
             }
-            throw error
+            currentBlockPosition = labelPositions(id)
+            currentDefnGraph.get.blockOption(id) match {
+              case Some(blk) =>
+                currentBlock = blk
+                helixLowering.onBlockEnter(blk)
+              case None =>
+                // Block is not reachable, it's not a part of control flow graph
+                val instIdx = insts.indexOf(inst)
+                val lastInstIdx =
+                  insts.indexWhere(_.isInstanceOf[nir.Inst.Cf], from = instIdx)
+                currentBlock = Block(
+                  id = id,
+                  params = params,
+                  insts = insts.slice(instIdx, lastInstIdx + 1),
+                  isEntry = false
+                )(inst.pos)
+                helixLowering.onUnreachableBlock()
+            }
+            buf += inst
+
+          case inst =>
+            buf += inst
         }
-      if (platform.useHelixGCBarriers) {
-        HelixBarrierVerifier.verify(defn, insts, finalInsts)
+
+        locally {
+          implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
+          genNullPointerSlowPath(buf)
+          genDivisionByZeroSlowPath(buf)
+          genClassCastSlowPath(buf)
+          genUnreachableSlowPath(buf)
+          genOutOfBoundsSlowPath(buf)
+          genNoSuchMethodSlowPath(buf)
+        }
+
+        nullPointerSlowPath.clear()
+        divisionByZeroSlowPath.clear()
+        classCastSlowPath.clear()
+        unreachableSlowPath.clear()
+        outOfBoundsSlowPath.clear()
+        noSuchMethodSlowPath.clear()
+
+        buf ++= handlers
+
+        val loweredInsts = buf.toSeq.map(onInst)
+        val finalInsts =
+          try eliminateDeadCode(loweredInsts, isLocalVariable)
+          catch {
+            case scala.util.control.NonFatal(error) =>
+              logger.synchronized {
+                logger.error(
+                  s"""|Dead code elimnation failed: ${error.getMessage()}
+                      |Original defn: 
+                      |${currentDefn.get.show}
+                      |Lowered instructions: 
+                      |${loweredInsts.zipWithIndex.map { case (inst, idx) => s"${idx.toString().padTo(4, ' ')}| ${inst.show}" }.mkString("\n")}
+                      |""".stripMargin
+                )
+              }
+              throw error
+          }
+        if (platform.useHelixGCBarriers) {
+          HelixBarrierVerifier.verify(defn, origInsts, finalInsts)
+        }
+        finalInsts
       }
-      finalInsts
     }
 
     // A constructor of `cls` ends with a release fence
@@ -1612,6 +1657,10 @@ private[scalanative] object Lower {
         n: nir.Local,
         op: nir.Op.Comp
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
+      if (platform.useHelixGCBarriers &&
+          helixLowering.tryGenFastPreEncodedComp(buf, n, unwind)) {
+        return
+      }
       val nir.Op.Comp(comp, ty, l, r) = op
       val left = genVal(buf, l)
       val right = genVal(buf, r)
@@ -3266,7 +3315,7 @@ private[scalanative] object Lower {
       val nir.Op.Arrayload(ty, v, idx) = op
       val arr = genVal(buf, v)
 
-      if (!isKnownStaticallyInBounds(v, idx)) {
+      if (!isKnownStaticallyInBounds(v, idx) && !helixLowering.isFastRceArrayLoad(n)) {
         val len = fresh()
         genArraylengthOp(buf, len, nir.Op.Arraylength(arr))
         genGuardInBounds(buf, idx, nir.Val.Local(len, nir.Type.Int))
