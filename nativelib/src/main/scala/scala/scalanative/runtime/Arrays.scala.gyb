@@ -36,8 +36,8 @@ import scala.scalanative.meta.LinktimeInfo
 import scala.scalanative.meta.LinktimeInfo.isMultithreadingEnabled
 
 sealed abstract class Array[T]
-    extends java.io.Serializable
-    with java.lang.Cloneable {
+    extends java.lang.Cloneable
+    with java.io.Serializable {
 
   /** Number of elements of the array. */
   @inline def length: Int = {

@@ -49,6 +49,10 @@ import java.{lang => jl}
 
 import scala.scalanative.meta.LinktimeInfo
 import scala.scalanative.runtime.javalib.Proxy
+import scala.scalanative.runtime.{
+  BooleanArray, ByteArray, CharArray, IntArray, LongArray, RawMemory,
+  ShortArray
+}
 import scala.scalanative.unsafe.{Ptr, stackalloc}
 
 /* Per element type copies of the helpers behind the public `Arrays`
@@ -254,6 +258,8 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
 %     if kind == 'reference':
   // Elements are equal as by `Objects.equals`.
 %     else:
+  // Elements are equal exactly when their bytes are, so compare the bytes. Long
+  // arrays go through BulkOps, which does so in pieces.
   // Floating point arrays compare elements with `equals` semantics instead.
 %     end
   @inline
@@ -266,22 +272,24 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
-%     if kind != 'reference':
-    if (len >= jl.BulkOps.MinBytes / ${1 << log2Size[T]})
-      return a(0) == b(0) &&
-        jl.BulkOps.sameBits(a, 0, b, 0, len, ${log2Size[T]})
-%     end
+%     if kind == 'reference':
     var i = 0
     while (i != len) {
-%     if kind == 'reference':
       if (!Objects.equals(a(i), b(i)))
-%     else:
-      if (a(i) != b(i))
-%     end
         return false
       i += 1
     }
     true
+%     else:
+    if (len >= jl.BulkOps.MinBytes / ${1 << log2Size[T]})
+      return a(0) == b(0) &&
+        jl.BulkOps.sameBits(a, 0, b, 0, len, ${log2Size[T]})
+    RawMemory.bytesEqual(
+      a.asInstanceOf[${T}Array].atRawUnsafe(0),
+      b.asInstanceOf[${T}Array].atRawUnsafe(0),
+      len.toLong * ${1 << log2Size[T]}
+    )
+%     end
     // scalastyle:on return
   }
 %   end
