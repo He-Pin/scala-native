@@ -13,7 +13,7 @@
 #include "string_constants.h"
 #include "stackOverflowGuards.h"
 #include "nativeThreadTLS.h"
-#include "StackTrace.h"
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -149,6 +149,35 @@ void scalanative_StackOverflowGuards_reset() {
 }
 
 #else // Unix
+
+static atomic_flag fatalSignalReporting = ATOMIC_FLAG_INIT;
+
+static inline int fatalSignalExitCode(int sig) {
+    return (sig > 0 && sig < 128) ? (128 + sig) : EXIT_FAILURE;
+}
+
+static void enterFatalSignalReport(int sig) {
+    if (atomic_flag_test_and_set_explicit(&fatalSignalReporting,
+                                          memory_order_relaxed)) {
+        _exit(fatalSignalExitCode(sig));
+    }
+}
+
+__attribute__((noreturn)) static void terminateOnFatalSignal(int sig) {
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = SIG_DFL;
+    sigemptyset(&action.sa_mask);
+    (void)sigaction(sig, &action, NULL);
+
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, sig);
+    (void)sigprocmask(SIG_UNBLOCK, &mask, NULL);
+
+    (void)raise(sig);
+    _exit(fatalSignalExitCode(sig));
+}
 
 static void writeStderrBytes(const char *buf, size_t len) {
     size_t off = 0;
@@ -422,6 +451,7 @@ static void stackOverflowHandler(int sig, siginfo_t *info, void *context) {
                    currentThreadInfo.pendingStackOverflowException) {
             // Unrecoverable if stack overflow is detected somewhere above
             // current stack top
+            enterFatalSignalReport(sig);
             char msg[192];
             size_t pos = 0;
             pos = appendSigStr(msg, sizeof(msg), pos, SN_ERROR_PREFIX);
@@ -434,9 +464,9 @@ static void stackOverflowHandler(int sig, siginfo_t *info, void *context) {
                                     threadInfo.stackSize / 1024);
             pos = appendSigStr(msg, sizeof(msg), pos, "KB\n");
             writeStderrBytes(msg, pos);
-            StackTrace_PrintStackTrace();
-            _exit(sig);
+            terminateOnFatalSignal(sig);
         } else if (faultAddr == NULL) {
+            enterFatalSignalReport(sig);
             char msg[160];
             size_t pos = 0;
             pos = appendSigStr(msg, sizeof(msg), pos, SN_ERROR_PREFIX);
@@ -446,9 +476,9 @@ static void stackOverflowHandler(int sig, siginfo_t *info, void *context) {
                                threadInfo.isMainThread ? "main" : "user");
             pos = appendSigStr(msg, sizeof(msg), pos, " thread\n");
             writeStderrBytes(msg, pos);
-            StackTrace_PrintStackTrace();
-            _exit(sig);
+            terminateOnFatalSignal(sig);
         }
+        /* fallthrough */
     default:
     dispatchDefaultSignal:;
         struct sigaction *previousSignalHandler;
@@ -469,6 +499,7 @@ static void stackOverflowHandler(int sig, siginfo_t *info, void *context) {
                 }
             }
         }
+        enterFatalSignalReport(sig);
         {
             char msg[160];
             size_t pos = 0;
@@ -481,11 +512,10 @@ static void stackOverflowHandler(int sig, siginfo_t *info, void *context) {
             pos = appendSigStr(msg, sizeof(msg), pos, "\n");
             writeStderrBytes(msg, pos);
         }
-        StackTrace_PrintStackTrace();
-        // _exit rather than exit: exit() is not async-signal-safe, and would
-        // run shutdown hooks on a spawned thread that can deadlock on a GC lock
-        // the faulting thread holds.
-        _exit(sig);
+        // Re-raise with SIG_DFL (falling back to _exit rather than exit, which
+        // is not async-signal-safe and would run shutdown hooks on a spawned
+        // thread that can deadlock on a GC lock the faulting thread holds).
+        terminateOnFatalSignal(sig);
     }
 }
 

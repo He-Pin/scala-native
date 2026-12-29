@@ -181,6 +181,8 @@ static inline bool inStackPageBound(void *pageAddr, void *addr) {
 // handler, #4805) has no fault address; returning without chaining to
 // previous handlers re-executes the fault.
 static inline bool isSelfSentSignal(const siginfo_t *info) {
+    if (info == NULL)
+        return false;
     switch (info->si_code) {
     case SI_USER:
     case SI_QUEUE:
