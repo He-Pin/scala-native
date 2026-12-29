@@ -43,6 +43,19 @@ struct HelixHeap;
 #define HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE 350U
 #define HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE                                  \
     (HELIX_GOOD_NEIGHBOR_FREE_PERMILLE * 2U)
+// Pulse headroom hold collapse floors (permille):
+// PITFALL: Keep cgroup pulse-hold collapse decoupled from
+// `HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE` (350 permille). Default container
+// heap sizing reserves 15% (150 permille), so legitimate 66%-85% container heap
+// occupancy yields `freeHostMemPermille` in 150..340 permille. Coupling hold
+// collapse to 350 permille disables valley hold throughout high-occupancy
+// container bursts and induces sawtooth expand/shrink thrashing. Aligning
+// cgroup pulse-hold collapse to `HELIX_GOOD_NEIGHBOR_FREE_PERMILLE` (120
+// permille < 150 permille reserve) preserves burst headroom up to the 85% heap
+// budget while shedding immediately under genuine cgroup OOM pressure.
+#define HELIX_PULSE_HOLD_CGROUP_FREE_PERMILLE HELIX_GOOD_NEIGHBOR_FREE_PERMILLE
+#define HELIX_PULSE_HOLD_HOST_FREE_PERMILLE                                    \
+    HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE
 // Startup logarithmic burst thresholds (bytes and bytes/sec).
 #define HELIX_STARTUP_BURST_VELOCITY_BPS ((uint64_t)512ULL << 20)
 #define HELIX_STARTUP_BURST_FAST_BPS ((uint64_t)1024ULL << 20)

@@ -13710,13 +13710,44 @@ void test_elastic_pulse_cross_review_container_and_proportional_redline(void) {
         assert(flatEnv.envRateBps == ((uint64_t)500ULL << 20));
         assert(flatEnv.holdTicks == 2U);
 
-        // Container cgroup floor (350 permille) collapses holdTicks immediately
-        // at 300 permille free container RAM (where bare-host 240 would hold).
-        HelixPulseEnvelope cgEnv = {(uint64_t)1000ULL << 20, 3U, 0U};
-        HelixPolicy_UpdatePulseEnvelope(
-            &cgEnv, 0ULL, 3U, 300U, HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE);
-        assert(cgEnv.holdTicks == 0U &&
-               cgEnv.envRateBps < ((uint64_t)1000ULL << 20));
+        // Decoupled container cgroup pulse-hold floor (120 permille < 150
+        // permille default container reserve): preserves peak hold at 250
+        // permille free container RAM (75% occupancy) and collapses immediately
+        // below 120 permille (e.g. 100 permille genuine cgroup OOM pressure).
+        HelixPulseEnvelope cgHoldEnv = {(uint64_t)1000ULL << 20, 3U, 0U};
+        HelixPolicy_UpdatePulseEnvelope(&cgHoldEnv, 0ULL, 3U, 250U,
+                                        HELIX_PULSE_HOLD_CGROUP_FREE_PERMILLE);
+        assert(cgHoldEnv.holdTicks == 2U &&
+               cgHoldEnv.envRateBps == ((uint64_t)1000ULL << 20));
+        HelixPolicy_UpdatePulseEnvelope(&cgHoldEnv, 0ULL, 3U, 100U,
+                                        HELIX_PULSE_HOLD_CGROUP_FREE_PERMILLE);
+        assert(cgHoldEnv.holdTicks == 0U &&
+               cgHoldEnv.envRateBps < ((uint64_t)1000ULL << 20));
+
+        // 100-tick steady plateau + step-up convergence from 0: exact ceiling
+        // step (`inst - (diff >> 2)`) reaches `env == inst` and expires
+        // `holdTicks` to 0 instead of stalling at `inst - 1`.
+        HelixPulseEnvelope steady100 = {0ULL, 0U, 0U};
+        for (int t = 0; t < 100; t++) {
+            HelixPolicy_UpdatePulseEnvelope(
+                &steady100, 100000000ULL, 3U, 800U,
+                HELIX_PULSE_HOLD_HOST_FREE_PERMILLE);
+        }
+        assert(steady100.envRateBps == 100000000ULL &&
+               steady100.holdTicks == 0U);
+        for (int t = 0; t < 100; t++) {
+            HelixPolicy_UpdatePulseEnvelope(
+                &steady100, 200000000ULL, 3U, 800U,
+                HELIX_PULSE_HOLD_HOST_FREE_PERMILLE);
+        }
+        assert(steady100.envRateBps == 200000000ULL &&
+               steady100.holdTicks == 0U);
+        HelixPulseEnvelope tiny1 = {0ULL, 0U, 0U};
+        for (int t = 0; t < 10; t++) {
+            HelixPolicy_UpdatePulseEnvelope(
+                &tiny1, 1ULL, 3U, 800U, HELIX_PULSE_HOLD_HOST_FREE_PERMILLE);
+        }
+        assert(tiny1.envRateBps == 1ULL && tiny1.holdTicks == 0U);
     }
 
     // 2. Dimensionally exact multi-core & fractional-vCPU Stall-Inclusive TCP:
@@ -13786,6 +13817,10 @@ void test_elastic_pulse_cross_review_container_and_proportional_redline(void) {
                4U);
         assert(HelixPolicy_ComputeRedlinePaceSlices(131072U, 10U, 8U, 250U) ==
                8U);
+        assert(HelixPolicy_ComputeRedlinePaceSlices(524288U, 16U, 8U, 250U) ==
+               16U);
+        assert(HelixPolicy_ComputeRedlinePaceSlices(524288U, 10U, 8U, 250U) ==
+               32U);
         assert(HelixPolicy_ComputeRedlinePaceSlices(32768U, 16U, 8U, 800U) ==
                2U);
     }
@@ -13793,7 +13828,8 @@ void test_elastic_pulse_cross_review_container_and_proportional_redline(void) {
     // 4. Scale-invariant relative burst growth (<=500ms heap turnover):
     //    - 64M heap @ 160 MiB/s (> 128 MiB/s floor) fast-attacks +50%;
     //    - 16G heap @ 1.2 GiB/s (< 2 GiB/s ceil) stays steady +25%;
-    //    - 16G heap @ 2.5 GiB/s adds bounded 256 MiB bonus over steady +25%.
+    //    - 16G heap @ 2.5 GiB/s adds bounded 256 MiB bonus over steady +25%;
+    //    - Steady +25% clamps cleanly to softMaxCeiling when cur < ceiling.
     {
         HelixGrowInput g64 = {
             .curCommitted = 256U,
@@ -13807,6 +13843,13 @@ void test_elastic_pulse_cross_review_container_and_proportional_redline(void) {
             .epsilonMode = 0U,
         };
         assert(HelixMemoryControl_ComputeGrowRegions(&g64) == 128U); // +50%
+
+        HelixGrowInput gClamp = g64;
+        gClamp.curCommitted = 250U;
+        gClamp.softMaxRegions = 250U;
+        gClamp.softMaxCeiling = 260U;
+        gClamp.youngAllocRateBps = (uint64_t)1ULL << 20; // steady branch
+        assert(HelixMemoryControl_ComputeGrowRegions(&gClamp) == 10U);
 
         HelixGrowInput g16g = {
             .curCommitted = 2048U,
@@ -13826,13 +13869,18 @@ void test_elastic_pulse_cross_review_container_and_proportional_redline(void) {
     }
 
     // 5. Live runtime mixed small + Humongous pulse: directOldBurstStartNs,
-    //    independent hold-tick release on idle ticks, and
-    //    PulseHoldFloorPermille.
+    //    independent hold-tick release on idle ticks, EffectiveMaxRegions, and
+    //    decoupled PulseHoldFloorPermille.
     {
         uint32_t floorPm =
             HelixMemoryControl_PulseHoldFloorPermille(&helixHeap);
-        assert(floorPm == HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE ||
-               floorPm == HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE);
+        assert(floorPm == HELIX_PULSE_HOLD_HOST_FREE_PERMILLE ||
+               floorPm == HELIX_PULSE_HOLD_CGROUP_FREE_PERMILLE);
+        assert(HELIX_PULSE_HOLD_CGROUP_FREE_PERMILLE ==
+               HELIX_GOOD_NEIGHBOR_FREE_PERMILLE);
+        assert(HelixHeap_EffectiveMaxRegions(&helixHeap) <=
+               helixHeap.maxRegions);
+        assert(HelixHeap_EffectiveMaxRegions(&helixHeap) > 0U);
 
         // Verify independent promo/alloc hold counters decay cleanly to 0 on
         // idle ticks with zero permanent lockout.

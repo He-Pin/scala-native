@@ -744,9 +744,11 @@ uint32_t HelixAssist_PaceRedlineSlowPath(HelixHeap *heap, uint32_t maxSlices) {
             GC_MutatorThreadState_Managed) {
         return 0U;
     }
-    if (maxSlices > 8U) {
-        maxSlices = 8U;
+    if (maxSlices > 32U) {
+        maxSlices = 32U;
     }
+    const uint64_t paceStartNs = Time_current_nanos();
+    const uint64_t paceTimeBudgetNs = 200000ULL; // 200 us hard TTSP-safe cap
     uint32_t done = 0U;
     while (done < maxSlices) {
         if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
@@ -758,6 +760,11 @@ uint32_t HelixAssist_PaceRedlineSlowPath(HelixHeap *heap, uint32_t maxSlices) {
                                           memory_order_acquire))) {
             break;
         }
+        uint64_t sliceStartNs = Time_current_nanos();
+        if (done > 0U && sliceStartNs >= paceStartNs &&
+            (sliceStartNs - paceStartNs) >= paceTimeBudgetNs) {
+            break;
+        }
         bool yOpen =
             atomic_load_explicit(&heap->youngAssistOpen, memory_order_acquire);
         bool eOpen = atomic_load_explicit(&heap->oldEvacAssistOpen,
@@ -767,7 +774,6 @@ uint32_t HelixAssist_PaceRedlineSlowPath(HelixHeap *heap, uint32_t maxSlices) {
         if (!yOpen && !eOpen && !mOpen) {
             break;
         }
-        uint64_t sliceStartNs = Time_current_nanos();
         bool didWork = false;
         if (yOpen) {
             didWork = assistYoungSlice(heap);

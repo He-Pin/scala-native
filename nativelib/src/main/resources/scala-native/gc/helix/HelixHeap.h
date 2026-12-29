@@ -2100,14 +2100,30 @@ HelixActivePool_TotalRemainingBytes(const HelixHeap *heap,
     return total;
 }
 
+// Single authoritative effective heap ceiling (`min(softMaxCeiling,
+// maxRegions)`, where `softMaxCeiling` is clamped >= `minRegions` on update)
+// shared by Redline pacing, Young GC CSet/growable budgeting, and evacuation
+// reserve sizing so allocator and collector never disagree on remaining growth
+// headroom.
+static inline uint32_t HelixHeap_EffectiveMaxRegions(const HelixHeap *heap) {
+    uint32_t maxR = heap->maxRegions;
+    uint32_t softCeil = HelixMemoryControl_SoftMaxCeiling(&heap->memCtrl);
+    if (softCeil > 0U && softCeil < maxR) {
+        maxR = softCeil;
+    }
+    return maxR;
+}
+
 // Dynamic evacuation reserve: 6.25% of committed regions (minimum 2 regions)
-// when committed heap cannot grow further, or minimum 2 regions while heap
-// still has growth headroom, ensuring concurrent Young / Old Group evacuation
-// always has To-Space headroom before mutators stall.
+// when committed heap cannot grow further toward `EffectiveMaxRegions`, or
+// minimum 2 regions while heap still has growth headroom, ensuring concurrent
+// Young / Old Group evacuation always has To-Space headroom before mutators
+// stall.
 static inline uint32_t
 HelixHeap_MinFreeReserveForCommitted(const HelixHeap *heap,
                                      uint32_t committed) {
-    return HelixPolicy_MinFreeReserveForCommitted(committed, heap->maxRegions);
+    return HelixPolicy_MinFreeReserveForCommitted(
+        committed, HelixHeap_EffectiveMaxRegions(heap));
 }
 
 static inline uint32_t HelixHeap_MinFreeReserveRegions(const HelixHeap *heap) {
