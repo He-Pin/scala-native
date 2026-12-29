@@ -8,6 +8,7 @@
 #include "HelixCollector.h"
 #include "HelixHeapInternal.h"
 #include "HelixObject.h"
+#include "HelixDeferredRoots.h"
 #include "HelixRoots.h"
 #include "HelixSimd.h"
 #include "HelixSynchronizer.h"
@@ -1108,7 +1109,8 @@ HELIX_INTERNAL void helix_scanSpecialEntrySTW(
     HelixRootFilter filter, int32_t filterGroupId, uint8_t pinnedTenureAge,
     HelixRootObjectCallback onObj, void *userCtx,
     HelixLocalStack *rawYoungStack, uint64_t *outYoungSkipped,
-    uint64_t *outScannedBytes, uint64_t *outDynamicTracers);
+    uint64_t *outScannedBytes, uint64_t *outDynamicTracers,
+    HelixDeferredRootsWriter *deferred);
 HELIX_INTERNAL void helix_workerStwScanRoots(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void helix_workerStwPruneSpecials(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void

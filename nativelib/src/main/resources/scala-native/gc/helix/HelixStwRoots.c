@@ -428,7 +428,8 @@ void helix_scanSpecialEntrySTW(
     HelixRootFilter filter, int32_t filterGroupId, uint8_t pinnedTenureAge,
     HelixRootObjectCallback onObj, void *userCtx,
     HelixLocalStack *rawYoungStack, uint64_t *outYoungSkipped,
-    uint64_t *outScannedBytes, uint64_t *outDynamicTracers) {
+    uint64_t *outScannedBytes, uint64_t *outDynamicTracers,
+    HelixDeferredRootsWriter *deferred) {
     const bool isOldMarkSnapshot =
         (isOldMarkMode && onObj != NULL && !pinRegions);
     Object *obj = entry->obj;
@@ -505,6 +506,13 @@ void helix_scanSpecialEntrySTW(
         (*outDynamicTracers)++;
     }
 
+    const bool defers = isOldMarkSnapshot && deferred != NULL &&
+                        HelixDeferredRoots_BeginOwner(heap, obj, deferred);
+    if (defers) {
+        onObj = HelixDeferredRoots_NoteCallback;
+        userCtx = deferred;
+    }
+
     if (helixIsCacheableObjectTracerOwner(rtti)) {
         void *curHandle = (void *)atomic_load_explicit(
             (_Atomic(uintptr_t) *)&obj->fields[0], memory_order_acquire);
@@ -556,6 +564,9 @@ void helix_scanSpecialEntrySTW(
                 heap, obj, committed, false, true, false, false, 0U, 0U, filter,
                 filterGroupId, onObj, userCtx, rawYoungStack, &scannedAny, NULL,
                 outScannedBytes);
+            if (defers) {
+                HelixDeferredRoots_EndOwner(heap, deferred);
+            }
             entry->oldMarkScannedHandle = scannedAny ? curHandle : NULL;
             return;
         }
@@ -565,6 +576,9 @@ void helix_scanSpecialEntrySTW(
         heap, obj, committed, pinRegions, true, false, false, 0U, 0U, filter,
         filterGroupId, onObj, userCtx, rawYoungStack, NULL, NULL,
         outScannedBytes);
+    if (defers) {
+        HelixDeferredRoots_EndOwner(heap, deferred);
+    }
 }
 
 // Parallel lock-free STW pre-resolution of `specialObjects[startIdx..endIdx)`
@@ -907,6 +921,8 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
     HelixLocalStack *rawYoungPtr = NULL;
     HelixRootObjectCallback onRoot = NULL;
     void *userCtx = NULL;
+    HelixDeferredRootsWriter deferred;
+    HelixDeferredRootsWriter *deferredPtr = NULL;
 
     if (st->isOldMarkMode) {
         HelixLocalStack_Init(&markStack, &heap->oldMarkQueue);
@@ -914,6 +930,8 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
         HelixSpanLocal_Init(&markSpans, heap->oldSpanRing);
         onRoot = helix_oldMarkRootCallback;
         userCtx = &markRootCtx;
+        HelixDeferredRootsWriter_Init(&deferred, onRoot, userCtx);
+        deferredPtr = &deferred;
         if (st->filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) {
             HelixLocalStack_Init(&rawYoungStack, &heap->oldMarkRawYoungRoots);
             rawYoungPtr = &rawYoungStack;
@@ -1078,7 +1096,7 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
                     st->isOldMarkMode ? onRoot : NULL,
                     st->isOldMarkMode ? userCtx : NULL,
                     st->isOldMarkMode ? rawYoungPtr : NULL, &localYoungSkipped,
-                    &ctx.scannedBytes, &localDynamicTracers);
+                    &ctx.scannedBytes, &localDynamicTracers, deferredPtr);
             }
             uint64_t batchBytes = ctx.scannedBytes - bytesBefore;
             if (batchBytes > 0ULL) {

@@ -1,5 +1,6 @@
 package scala.scalanative.runtime
 
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.{
   AtomicBoolean, AtomicInteger, AtomicReference
 }
@@ -12,7 +13,10 @@ import scala.util.control.ControlThrowable
 import org.junit.Assert._
 import org.junit.Test
 
-import scala.scalanative.meta.LinktimeInfo.is32BitPlatform
+import scala.scalanative.annotation.nooptimize
+import scala.scalanative.meta.LinktimeInfo.{
+  is32BitPlatform, isWeakReferenceSupported
+}
 
 /** Behaviour shared by one-shot and multi-shot continuations: every
  *  continuation here is resumed at most once.
@@ -704,6 +708,55 @@ abstract class ContinuationsApiTest:
         )
         assertEquals("deep stack local corruption", 0, errors.get())
       finally stopWorkers(pool)
+    }
+
+  /** Refers to its own continuation, whose stack refers back to it. */
+  private final class SelfSuspended {
+    private var resume: Int => Int = null
+    val payload = new scala.Array[Long](64)
+
+    def start(): Int = boundary[Int] {
+      var sum = 0
+      while sum < 1000 do
+        sum += suspend[Int, Int] { k => resume = k; sum }
+        payload(sum & 63) += 1
+      sum
+    }
+
+    def next(): Int = resume(1)
+  }
+
+  @noinline @nooptimize
+  private def abandonSuspended(refs: scala.Array[WeakReference[AnyRef]]): Unit =
+    var i = 0
+    while i < refs.length do
+      val body = new SelfSuspended
+      assertEquals(0, body.start())
+      assertEquals(1, body.next())
+      refs(i) = new WeakReference(body)
+      i += 1
+
+  // Nothing but the suspended stack itself refers to these bodies.
+  @Test def abandonedSelfReferencingContinuationsAreCollected(): Unit =
+    if supported then if isWeakReferenceSupported then {
+      val kept = new SelfSuspended
+      assertEquals(0, kept.start())
+      val refs = new scala.Array[WeakReference[AnyRef]](500)
+      abandonSuspended(refs)
+      var alive = refs.length
+      var attempts = 0
+      // A stale word on a stack may keep a few of them.
+      while alive > refs.length / 10 && attempts < 20 do
+        System.gc()
+        if attempts > 0 then Thread.sleep(10)
+        alive = refs.count(_.get() != null)
+        attempts += 1
+      assertTrue(s"$alive of ${refs.length} alive", alive <= refs.length / 10)
+      // The one that is still referred to resumes as before.
+      var expected = 1
+      while expected <= 100 do
+        assertEquals(expected, kept.next())
+        expected += 1
     }
 
 end ContinuationsApiTest
