@@ -169,7 +169,7 @@ private[codegen] object HelixObjectAddresses {
         }
       case (_, nir.Op.Box(_, value)) =>
         if (!inLibrary) leave(value)
-        else if (value.ty == nir.Type.Ptr) escape(value)
+        else if (carriesAddress(value.ty)) leave(value)
       case (_, nir.Op.Fieldstore(_, _, field, value)) =>
         if (!inLibrary || !isLibrary(field)) leave(value)
       case (_, nir.Op.Arraystore(_, _, _, value)) if !inLibrary =>
