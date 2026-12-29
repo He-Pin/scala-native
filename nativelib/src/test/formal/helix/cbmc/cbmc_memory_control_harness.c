@@ -425,6 +425,40 @@ int main(void) {
         memStatV2, sizeof(memStatV2) - 1U, &pInact));
     assert(pInact == 67108864ULL);
 
+    char symInactBuf[18] = {
+        'i',
+        'n',
+        'a',
+        'c',
+        't',
+        'i',
+        'v',
+        'e',
+        '_',
+        'f',
+        'i',
+        'l',
+        'e',
+        ' ',
+        (char)nondet_int(),
+        (char)nondet_int(),
+        (char)nondet_int(),
+        (char)nondet_int(),
+    };
+    uint32_t symInactLen = nondet_uint32();
+#ifdef __CPROVER__
+    __CPROVER_assume(symInactLen <= sizeof(symInactBuf));
+#else
+    memcpy(symInactBuf + 14U, "123\n", 4U);
+    symInactLen = 18U;
+#endif
+    uint64_t symParsedInact = 0ULL;
+    if (HelixMemoryControl_ParseCgroupV2InactiveFile(
+            symInactBuf, (size_t)symInactLen, &symParsedInact)) {
+        assert(symInactLen > 14U);
+        assert(symParsedInact <= 9999ULL);
+    }
+
 #ifdef HELIX_CBMC_BROKEN_MODEL
     // Negative self-test specifically targeting Good-Neighbor backoff
     // (excluding idle decay): falsely assert Good-Neighbor never reduces

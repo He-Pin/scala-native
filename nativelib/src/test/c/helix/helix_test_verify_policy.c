@@ -13974,12 +13974,153 @@ void test_elastic_pulse_cross_review_container_and_proportional_redline(void) {
                 nanosleep(&ts, NULL);
             }
         }
+
+        // Fixed-cap `free + grow < 2` partially-live Old Redline escape test:
+        // when `freeRegionCount == 1` and `grow == 0` with every Old region
+        // partially live (~25% live + ~75% dead, zero 0%-live empty regions),
+        // concurrent Old Phase 4 early-exits (`preCheckFree + preCheckGrow <
+        // 2`). Quiescent Redline relief must execute one last-resort Full STW
+        // compaction before latching, freeing sparse Old regions and breaking
+        // out of Redline (`pressure < 900`) instead of permanently latching
+        // admission shedding.
+        if (helixHeap.maxRegions >= 64U && helixHeap.maxRegions <= 512U &&
+            helixHeap.regionSize >= 65536U) {
+            static _Atomic(uintptr_t) t128HoldRoot = 0;
+            scalanative_GC_add_roots(&t128HoldRoot, &t128HoldRoot + 1);
+            (void)HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+            const uint32_t nSlots = 320U;
+            size_t elemSz = (helixHeap.regionSize / 8U) - 512U;
+            if (elemSz > 30720U) {
+                elemSz = 30720U;
+            }
+            if (elemSz < 4096U) {
+                elemSz = 4096U;
+            }
+            ArrayHeader *holder = (ArrayHeader *)scalanative_GC_alloc_array(
+                objArrayRtti, nSlots, sizeof(HelixRef_t));
+            assert(holder != NULL);
+            helixStoreRef(&t128HoldRoot, holder);
+            for (uint32_t i = 0U; i < nSlots; i++) {
+                ArrayHeader *leaf = (ArrayHeader *)scalanative_GC_alloc_array(
+                    byteArrayRtti, elemSz, 1U);
+                assert(leaf != NULL);
+                ((uint8_t *)(leaf + 1))[0] = (uint8_t)(i & 0xFFU);
+                ArrayHeader *hCur = (ArrayHeader *)helixLoadRef(&t128HoldRoot);
+                helixStoreRef(&((HelixAtomicRef_t *)(hCur + 1))[i], leaf);
+            }
+            HelixMutatorThread_RetireBuffers(currentMutatorThread);
+            HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+            scrubStackFrame();
+            // Promote all alternating `(keep, drop)` cohorts into Old regions.
+            uint32_t promoRounds = (uint32_t)helixHeap.maxPromotionAge + 2U;
+            if (promoRounds < 4U) {
+                promoRounds = 4U;
+            }
+            for (uint32_t r = 0U; r < promoRounds; r++) {
+                (void)HelixCollector_CollectYoung(&helixHeap, true);
+            }
+            // Drop odd-indexed objects (always keeping the final slot too) so
+            // every promoted Old region stays ~50% live + ~50% dead with zero
+            // 0%-live empty regions.
+            ArrayHeader *hOld = (ArrayHeader *)helixLoadRef(&t128HoldRoot);
+            for (uint32_t i = 1U; i + 1U < nSlots; i += 2U) {
+                helixStoreRef(&((HelixAtomicRef_t *)(hOld + 1))[i], NULL);
+            }
+            hOld = NULL;
+            scrubStackFrame();
+            (void)HelixCollector_CollectYoung(&helixHeap, true);
+
+            // Commit to `maxRegions` (grow == 0) and reserve free regions down
+            // to `free == 1` so `preCheckFree + preCheckGrow == 1 < 2`.
+            uint32_t commNow = HelixHeap_CommittedRegions(&helixHeap);
+            if (commNow < helixHeap.maxRegions) {
+                (void)HelixHeap_TryGrow(&helixHeap,
+                                        helixHeap.maxRegions - commNow);
+            }
+            uint32_t heldIds[512];
+            uint32_t heldCount = 0U;
+            while (atomic_load_explicit(&helixHeap.freeRegionCount,
+                                        memory_order_acquire) > 1U &&
+                   heldCount < 512U) {
+                HelixRegion *resR = HelixHeap_AllocRegion(
+                    &helixHeap, HELIX_REGION_RESERVED, 0U, true);
+                if (resR == NULL) {
+                    break;
+                }
+                heldIds[heldCount++] = resR->id;
+            }
+            uint32_t oldCnt = atomic_load_explicit(&helixHeap.oldRegionCount,
+                                                   memory_order_acquire);
+            assert(HelixHeap_CommittedRegions(&helixHeap) ==
+                   helixHeap.maxRegions);
+            assert(atomic_load_explicit(&helixHeap.freeRegionCount,
+                                        memory_order_acquire) <= 1U);
+            assert(oldCnt >= 24U);
+            {
+                // Concurrent Old alone cannot enter Phase 4 at `free+grow < 2`.
+                (void)HelixCollector_CollectOld(&helixHeap, true);
+                assert(atomic_load_explicit(&helixHeap.freeRegionCount,
+                                            memory_order_acquire) <= 1U);
+                assert(scalanative_GC_get_memory_pressure_permille() >= 900U);
+
+                atomic_store_explicit(&helixHeap.redlineReliefLatched, false,
+                                      memory_order_release);
+                uint64_t fullBefore = atomic_load_explicit(
+                    &helixHeap.fullGcCount, memory_order_acquire);
+                helix_mutex_lock(&helixHeap.bgLock);
+                helix_cond_signal(&helixHeap.oldBgWakeCond);
+                helix_mutex_unlock(&helixHeap.bgLock);
+
+                bool escaped = false;
+                for (int w = 0; w < 1000; w++) {
+                    scalanative_GC_yield();
+                    uint64_t fullNow = atomic_load_explicit(
+                        &helixHeap.fullGcCount, memory_order_acquire);
+                    uint32_t freeAfter = atomic_load_explicit(
+                        &helixHeap.freeRegionCount, memory_order_acquire);
+                    uint32_t pressAfter =
+                        scalanative_GC_get_memory_pressure_permille();
+                    if (fullNow > fullBefore && freeAfter > 1U &&
+                        pressAfter < 900U) {
+                        escaped = true;
+                        break;
+                    }
+                    struct timespec ts = {0, 10000000};
+                    nanosleep(&ts, NULL);
+                }
+                assert(escaped);
+                assert(!atomic_load_explicit(&helixHeap.redlineReliefLatched,
+                                             memory_order_acquire));
+            }
+
+            // Release all reserved test regions and restore clean heap state.
+            for (uint32_t k = 0U; k < heldCount; k++) {
+                HelixHeap_FreeRegion(&helixHeap, heldIds[k]);
+            }
+            helixStoreRef(&t128HoldRoot, NULL);
+            scalanative_GC_remove_roots(&t128HoldRoot, &t128HoldRoot + 1);
+            scrubStackFrame();
+            (void)HelixCollector_CollectFullSTW(&helixHeap, true, false);
+            for (int w = 0; w < 1000; w++) {
+                scalanative_GC_yield();
+                if (!atomic_load_explicit(&helixHeap.youngGcActive,
+                                          memory_order_acquire) &&
+                    !atomic_load_explicit(&helixHeap.oldGcActive,
+                                          memory_order_acquire)) {
+                    break;
+                }
+                struct timespec ts = {0, 2000000};
+                nanosleep(&ts, NULL);
+            }
+        }
     }
 #endif
 
-    printf("  [Test 128] PASS (zero-promo non-lockout, exact multi-core/0.25c "
-           "stall TCP, cgroup hold floor, scale-invariant burst, proportional "
-           "Redline & quiescent Redline relief OK)\n");
+    printf(
+        "  [Test 128] PASS (zero-promo non-lockout, exact multi-core/0.25c "
+        "stall TCP, cgroup hold floor, scale-invariant burst, proportional "
+        "Redline & quiescent Redline relief + Full-STW deadlock escape OK)\n");
 }
 
 #if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
