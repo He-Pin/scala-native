@@ -44,9 +44,12 @@ extern TerminateHandler _get_terminate(void);
 /* The object of the C++ exceptions raised here. The host may copy it, also out
  * of the stack, and destroys every copy. */
 typedef struct HostException {
-    Exception obj;
+    _Atomic(Exception) obj;
     bool rooted; // Only when leaving Scala code through a guarded entry
 } HostException;
+
+_Static_assert(sizeof(_Atomic(Exception)) == sizeof(Exception),
+               "HostException.obj must remain pointer-sized");
 
 __attribute__((noreturn)) static void rootAllocationFailure(void) {
     fprintf(stderr, "Scala Native external thread: exception root "
@@ -56,20 +59,49 @@ __attribute__((noreturn)) static void rootAllocationFailure(void) {
 
 static void addRoot(HostException *exception) {
     if (exception->rooted &&
-        !scalanative_externalGC_addRoots(&exception->obj, &exception->obj + 1))
+        !scalanative_externalGC_addRoots((void *)&exception->obj,
+                                         (void *)(&exception->obj + 1)))
         rootAllocationFailure();
 }
 
 static HostException *copyHostException(HostException *copy,
                                         const HostException *other) {
-    *copy = *other;
+    // PITFALL (moving GC): While Unmanaged, a concurrent moving GC may update
+    // `other->obj` at any point. Register `&copy->obj` (initialized to NULL)
+    // first so GC never observes a stale unrooted pointer inside `copy`, then
+    // sync `copy->obj` with `other->obj` using CAS so updates already applied
+    // directly to `copy->obj` are preserved.
+    bool rooted = other->rooted;
+    copy->rooted = rooted;
+    if (!rooted) {
+        atomic_init(&copy->obj,
+                    atomic_load_explicit(&other->obj, memory_order_acquire));
+        return copy;
+    }
+    atomic_init(&copy->obj, NULL);
     addRoot(copy);
+    Exception cur = atomic_load_explicit(&other->obj, memory_order_acquire);
+    atomic_store_explicit(&copy->obj, cur, memory_order_release);
+    for (;;) {
+        Exception after =
+            atomic_load_explicit(&other->obj, memory_order_acquire);
+        if (after == cur)
+            break;
+        if (atomic_compare_exchange_strong_explicit(&copy->obj, &cur, after,
+                                                    memory_order_acq_rel,
+                                                    memory_order_acquire)) {
+            cur = after;
+        }
+    }
     return copy;
 }
 
 static void destroyHostException(HostException *exception) {
-    if (exception->rooted)
-        scalanative_GC_remove_roots(&exception->obj, &exception->obj + 1);
+    if (exception->rooted) {
+        exception->rooted = false;
+        scalanative_GC_remove_roots((void *)&exception->obj,
+                                    (void *)(&exception->obj + 1));
+    }
 }
 
 /* Type information of MSVC C++ exceptions, with image relative offsets. C has
@@ -362,14 +394,16 @@ landInFirstHandler(Exception exception) {
 __attribute__((noinline, noreturn)) void
 scalanative_throw(Exception exception) {
     landInFirstHandler(exception);
-    HostException hostException = {.obj = exception};
+    HostException hostException = {.rooted = false};
+    atomic_init(&hostException.obj, exception);
     raiseHostException(&hostException);
 }
 
 __attribute__((noreturn)) void
 scalanative_leave_managed_and_throw(scalanative_thread_scope_t scope,
                                     Exception exception) {
-    HostException hostException = {.obj = exception, .rooted = true};
+    HostException hostException = {.rooted = true};
+    atomic_init(&hostException.obj, exception);
     addRoot(&hostException);
     scalanative_leave_managed(scope);
     raiseHostException(&hostException);
@@ -386,12 +420,40 @@ static HostException *copyForLanding(const HostException *exception) {
     return copyHostException(landing, exception);
 }
 
+static _Thread_local HostException *pendingLanding = NULL;
+
 static void finishLanding(HostException *landing) {
-    scalanative_externalGC_admit();
+    // PITFALL (moving GC): Do NOT admit, unroot, or free `landing` inside
+    // `EXCEPTION_TARGET_UNWIND`. `RtlUnwindEx` writes its pre-unwind
+    // `ReturnValue` argument into `Rax`/`X0` AFTER this handler returns, so
+    // any moving-GC relocation of `landing->obj` during Unmanaged host
+    // cleanups would be discarded. Stash `landing` in TLS while staying
+    // Unmanaged across `RtlRestoreContext`, then let
+    // `scalanative_windows_eh_land` admit, reload `landing->obj`, and unroot
+    // on entry to the landing pad.
     if (landing != NULL) {
-        destroyHostException(landing);
-        free(landing);
+        if (pendingLanding != NULL) {
+            destroyHostException(pendingLanding);
+            free(pendingLanding);
+        }
+        pendingLanding = landing;
+    } else {
+        scalanative_externalGC_admit();
     }
+}
+
+Exception scalanative_windows_eh_land(Exception rawException) {
+    HostException *landing = pendingLanding;
+    if (landing == NULL) {
+        return rawException;
+    }
+    pendingLanding = NULL;
+    scalanative_externalGC_admit();
+    Exception latest =
+        atomic_load_explicit(&landing->obj, memory_order_acquire);
+    destroyHostException(landing);
+    free(landing);
+    return latest;
 }
 
 // Called by the system for raised exceptions, those of the host pass through
@@ -421,9 +483,11 @@ scalanative_personality(EXCEPTION_RECORD *record, void *frame, CONTEXT *context,
                  dispatcher->ControlPc, &callSite);
     if (callSite.handlerType == 0)
         return ExceptionContinueSearch;
-    Exception exception = hostException->obj;
-    record->ExceptionInformation[LANDING_EXCEPTION] =
-        (ULONG_PTR)copyForLanding(hostException);
+    HostException *landing = copyForLanding(hostException);
+    Exception exception = atomic_load_explicit(
+        landing != NULL ? &landing->obj : &hostException->obj,
+        memory_order_acquire);
+    record->ExceptionInformation[LANDING_EXCEPTION] = (ULONG_PTR)landing;
     if (!isRethrow(record))
         destroyHostException(hostException);
     // Unwinding ends in the landing pad, with the exception in Rax or X0
@@ -444,16 +508,25 @@ void scalanative_Exception_onCatch(Exception exception) {
 
 void *scalanative_current_exception(void) {
     HostException *exception = hostExceptionOf(*__current_exception());
-    return exception != NULL ? exception->obj : NULL;
+    return exception != NULL
+               ? atomic_load_explicit(&exception->obj, memory_order_acquire)
+               : NULL;
 }
 
 size_t scalanative_Throwable_sizeOfExceptionWrapper(void) { return 0; }
 
 static void reportUncaughtException(HostException *exception) {
-    // The stack was not unwound, describe it in managed state
-    char *trace = exception->rooted
-                      ? scalanative_exception_describe(exception->obj, 1)
-                      : scalanative_Throwable_describe(exception->obj, 1);
+    // The stack was not unwound, describe it in managed state.
+    // PITFALL (moving GC): Enter Managed BEFORE loading `exception->obj` so
+    // any concurrent moving GC observed during admission relocates
+    // `exception->obj` in place first.
+    bool enter = exception->rooted;
+    scalanative_thread_scope_t scope =
+        enter ? scalanative_enter_managed_automatic() : 0;
+    Exception obj = atomic_load_explicit(&exception->obj, memory_order_acquire);
+    char *trace = scalanative_Throwable_describe(obj, 1);
+    if (enter)
+        scalanative_leave_managed(scope);
     fflush(stdout);
     fprintf(stderr,
             SN_FATAL_ERROR_MSG("Failed to throw exception, not found a valid "
@@ -477,13 +550,27 @@ static void terminateHandler(void) {
 #if defined(__SCALANATIVE_DELIMCC_MULTISHOT)
         ContinuationExceptionHandler resumer =
             scalanative_continuation_exception_handler();
-        if (resumer.env != NULL && resumer.exception_slot != NULL) {
-            *resumer.exception_slot = exception->obj;
-            scalanative_continuation_exception_handler_clear();
-            SN_CONTINUATION_LONGJMP(*resumer.env, 1);
+        bool hasResumer = resumer.env != NULL && resumer.exception_slot != NULL;
+        bool hasBoundary =
+            !hasResumer && scalanative_continuation_has_boundary_escape();
+        if (hasResumer || hasBoundary) {
+            // PITFALL (moving GC + root leak): Re-enter Managed BEFORE reading
+            // `exception->obj` or unrooting so any moving GC observed during
+            // admission relocates `exception->obj` first, and remove the
+            // stack-resident custom root BEFORE `longjmp` bypasses the host
+            // exception's destructor.
+            scalanative_externalGC_admit();
+            Exception escaped =
+                atomic_load_explicit(&exception->obj, memory_order_acquire);
+            destroyHostException(exception);
+            if (hasResumer) {
+                *resumer.exception_slot = escaped;
+                scalanative_continuation_exception_handler_clear();
+                SN_CONTINUATION_LONGJMP(*resumer.env, 1);
+            }
+            if (scalanative_continuation_exception_escape(escaped))
+                __builtin_unreachable();
         }
-        if (scalanative_continuation_exception_escape(exception->obj))
-            __builtin_unreachable();
 #endif
         reportUncaughtException(exception);
     }

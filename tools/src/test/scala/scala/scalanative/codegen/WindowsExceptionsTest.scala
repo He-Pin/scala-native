@@ -29,8 +29,11 @@ class WindowsExceptionsTest extends CodeGenSpec {
     ) {
       case (_, _, outfiles) =>
         val ir = outfiles.map(p => new String(Files.readAllBytes(p)))
-        Set("scalanative_personality", "__CxxFrameHandler3")
-          .filter(name => ir.exists(_.contains(name)))
+        Set(
+          "scalanative_personality",
+          "scalanative_windows_eh_land",
+          "__CxxFrameHandler3"
+        ).filter(name => ir.exists(_.contains(name)))
     }
 
   private val targets = Seq("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")
@@ -39,7 +42,7 @@ class WindowsExceptionsTest extends CodeGenSpec {
     for (triple <- targets)
       assertEquals(
         triple,
-        Set("scalanative_personality"),
+        Set("scalanative_personality", "scalanative_windows_eh_land"),
         personalities(triple)
       )
 
