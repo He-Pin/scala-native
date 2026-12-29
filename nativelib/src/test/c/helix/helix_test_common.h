@@ -599,5 +599,6 @@ void test_pool_filter_recycled_gap_fastpath_and_ttsp_policy(void);
 void test_offheap_raw_ptr_pin_evacuate_and_auto_unpin(void);
 void test_live_filtered_verified_card_scan_and_fast_slice_walk(void);
 void test_ultra_low_surv_weighted_cset_and_alloc_pinned(void);
+void test_symmetric_cas_stale_expected_and_offheap_slots(void);
 
 #endif // HELIX_TEST_COMMON_H

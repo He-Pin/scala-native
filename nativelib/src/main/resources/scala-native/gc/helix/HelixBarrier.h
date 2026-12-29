@@ -151,6 +151,14 @@ memory_order HelixBarrier_SanitizeFailOrder(memory_order order);
 void HelixBarrier_WriteFailedCasExpected(HelixHeap *heap, void *expectedSlot,
                                          uintptr_t origExpected,
                                          uintptr_t witnessVal);
+typedef struct HelixCasResolveResult {
+    uintptr_t canonicalWitness;
+    uintptr_t nextTargetExpected;
+    bool shouldRetry;
+} HelixCasResolveResult;
+HelixCasResolveResult HelixBarrier_ResolveCasMismatchCold(
+    HelixHeap *heap, void *slot, bool isWideSlot, uintptr_t origExpected,
+    uintptr_t curTargetExpected, uintptr_t witnessVal);
 
 // Managed-reference atomic entrypoints (implemented in HelixCompressedRefs.c;
 // handle both 32-bit compressed slots and 64-bit wide slots transparently

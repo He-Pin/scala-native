@@ -522,10 +522,11 @@ NOINLINE bool scalanative_GC_helix_atomic_cas_ref(void *slot,
     }
 
     _Atomic(uint32_t) *atm = (_Atomic(uint32_t) *)slot;
-    uint32_t origExpectedEnc = HelixCompressed_Encode(origExpected);
+    uintptr_t curTargetExpected = origExpected;
+    uint32_t curTargetExpectedEnc = HelixCompressed_Encode(curTargetExpected);
     uint32_t desiredEnc = HelixCompressed_Encode((uintptr_t)desired);
     for (;;) {
-        uint32_t curExpectedEnc = origExpectedEnc;
+        uint32_t curExpectedEnc = curTargetExpectedEnc;
         bool ok = weak ? atomic_compare_exchange_weak_explicit(
                              atm, &curExpectedEnc, desiredEnc, onSucc, onFail)
                        : atomic_compare_exchange_strong_explicit(
@@ -537,27 +538,19 @@ NOINLINE bool scalanative_GC_helix_atomic_cas_ref(void *slot,
             }
             return true;
         }
-        void *witness = (void *)HelixCompressed_Decode(curExpectedEnc);
-        if (UNLIKELY(atomic_load_explicit(
-                         (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
-                         memory_order_acquire) != 0) &&
-            witness != NULL && HelixHeap_ContainsPtr(heap, witness)) {
-            uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)witness);
-            if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
-                                     memory_order_acquire) != HELIX_CSET_NONE) {
-                void *resolved =
-                    scalanative_GC_helix_load_barrier(witness, slot);
-                if ((uintptr_t)resolved == origExpected &&
-                    (resolved != witness || weak)) {
-                    continue;
-                }
-                HelixBarrier_WriteFailedCasExpected(
-                    heap, expectedPtr, origExpected, (uintptr_t)resolved);
-                return false;
+        uintptr_t witness = HelixCompressed_Decode(curExpectedEnc);
+        HelixCasResolveResult res = HelixBarrier_ResolveCasMismatchCold(
+            heap, slot, false, origExpected, curTargetExpected, witness);
+        if (res.shouldRetry) {
+            if (res.nextTargetExpected != curTargetExpected) {
+                curTargetExpected = res.nextTargetExpected;
+                curTargetExpectedEnc =
+                    HelixCompressed_Encode(curTargetExpected);
             }
+            continue;
         }
         HelixBarrier_WriteFailedCasExpected(heap, expectedPtr, origExpected,
-                                            (uintptr_t)witness);
+                                            res.canonicalWitness);
         return false;
     }
 #else

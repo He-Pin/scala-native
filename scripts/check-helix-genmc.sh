@@ -126,6 +126,7 @@ KERNELS=(
   "oom_old_escalation_dpor.c"
   "young_full_scan_flag_dpor.c"
   "old_live_verified_card_dpor.c"
+  "atomic_cas_fromspace_store_dpor.c"
 )
 if [[ "${#KERNELS[@]}" -eq 0 ]]; then
   echo "ERROR: KERNELS list is empty (vacuous GenMC configuration)!" >&2
@@ -481,7 +482,7 @@ check_gate_b_one() {
     if [[ "$k" == "delta_demotion_dpor.c" ]]; then
       allow_var="(activeCardTable[0],"
       allow_coh="activeCardTable[0]:"
-    elif [[ "$k" == "lvb_slot_selfheal_dpor.c" ]]; then
+    elif [[ "$k" == "lvb_slot_selfheal_dpor.c" || "$k" == "atomic_cas_fromspace_store_dpor.c" ]]; then
       allow_var="(heapSlot[0],"
       allow_coh="heapSlot[0]:"
     fi

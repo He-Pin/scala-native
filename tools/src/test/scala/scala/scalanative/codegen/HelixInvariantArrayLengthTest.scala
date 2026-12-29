@@ -145,4 +145,103 @@ class HelixInvariantArrayLengthTest extends CodeGenSpec {
       HelixLLVMCodeGen.isArrayTyped(nir.Type.Ref(nir.Global.Top("MyArray")))
     )
   }
+
+  @Test def helixStateHeapBaseAndSizeCarryInvariantLoad(): Unit = {
+    val stateSources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.unsafe._
+           |
+           |final class Box(var ref: AnyRef)
+           |
+           |object Main {
+           |  @noinline def writeRawAndField(slot: Ptr[AnyRef], box: Box, v: AnyRef): AnyRef = {
+           |    !slot = v
+           |    box.ref = v
+           |    box.ref
+           |  }
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val b = new Box(args)
+           |    val s = stackalloc[AnyRef]()
+           |    !s = args
+           |    println(writeRawAndField(s, b, args))
+           |  }
+           |}""".stripMargin
+    )
+    codegen(
+      entry = "Main",
+      sources = stateSources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withOptimize(true)
+        .withEmitTextualIR(true)
+        .withGarbageCollectorConfig(_.withCompressedReferences(false))
+    ) {
+      case (_, _, outfiles) =>
+        val irText = outfiles
+          .map(p => new String(Files.readAllBytes(p), UTF_8))
+          .mkString("\n")
+        val fnBody = irText
+          .split("\ndefine ")
+          .toSeq
+          .drop(1)
+          .find { body =>
+            val hdr = body.linesIterator.next()
+            hdr.contains("Main$") && hdr.contains("writeRawAndField")
+          }
+          .getOrElse(sys.error("missing writeRawAndField in emitted LLVM IR"))
+        val lines = fnBody.linesIterator.toSeq
+        val gepIdxByReg = scala.collection.mutable.Map.empty[String, Int]
+        val gepPat =
+          """^\s*(%[^\s=]+)\s*=\s*getelementptr.*@"scalanative_GC_helix_state",\s*i32\s+0,\s*i32\s+(\d+)""".r
+        val loadPat = """^\s*%[^\s=]+\s*=\s*load\b.*,\s*ptr\s+(%[^\s,]+)""".r
+        lines.foreach { line =>
+          gepPat.findFirstMatchIn(line).foreach { m =>
+            gepIdxByReg(m.group(1)) = m.group(2).toInt
+          }
+        }
+        val loadsByField = scala.collection.mutable.Map
+          .empty[Int, scala.collection.mutable.ArrayBuffer[String]]
+        lines.foreach { line =>
+          loadPat.findFirstMatchIn(line).foreach { m =>
+            gepIdxByReg.get(m.group(1)).foreach { fIdx =>
+              loadsByField
+                .getOrElseUpdate(fIdx, scala.collection.mutable.ArrayBuffer.empty) += line
+            }
+          }
+        }
+        // Fields 4 (heapBase) and 5 (heapSize) MUST carry !invariant.load.
+        Seq(
+          HelixBarriers.GCHelixStateHeapBaseIdx.value -> "heapBase",
+          HelixBarriers.GCHelixStateHeapSizeIdx.value -> "heapSize"
+        ).foreach {
+          case (fIdx, name) =>
+            val floads = loadsByField.getOrElse(fIdx, Seq.empty)
+            assertTrue(s"expected $name load in writeRawAndField", floads.nonEmpty)
+            floads.foreach { l =>
+              assertTrue(
+                s"$name load must carry !invariant.load: $l",
+                l.contains("!invariant.load")
+              )
+            }
+        }
+        // Fields 0 (evacActive), 1 (markingActive), and 10 (cardTableBias)
+        // are STW-mutable and MUST NEVER carry !invariant.load.
+        Seq(
+          HelixBarriers.GCHelixStateEvacIdx.value -> "evacActive",
+          HelixBarriers.GCHelixStateMarkingIdx.value -> "markingActive",
+          HelixBarriers.GCHelixStateCardTableBiasIdx.value -> "cardTableBias"
+        ).foreach {
+          case (fIdx, name) =>
+            val floads = loadsByField.getOrElse(fIdx, Seq.empty)
+            assertTrue(s"expected $name load in writeRawAndField", floads.nonEmpty)
+            floads.foreach { l =>
+              assertFalse(
+                s"STW-mutable $name load must NOT carry !invariant.load: $l",
+                l.contains("!invariant.load")
+              )
+            }
+        }
+    }
+  }
 }

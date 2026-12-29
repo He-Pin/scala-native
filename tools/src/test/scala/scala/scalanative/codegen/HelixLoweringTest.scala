@@ -6968,11 +6968,12 @@ class HelixLoweringTest extends CodeGenSpec {
             s"spinCasLoop must call $expectedCasSym (compressed=$compressed)",
             hasExternCall(spinLow.insts, expectedCasSym)
           )
-          assertFalse(
-            s"No surviving RefKind/Ptr Op.CmpXchg allowed in spinCasLoop (compressed=$compressed)",
+          assertTrue(
+            s"spinCasLoop must emit guarded inline Op.CmpXchg fast path (compressed=$compressed)",
             spinLow.insts.exists {
               case nir.Inst.Let(_, op: nir.Op.CmpXchg, _) =>
-                op.ty.isInstanceOf[nir.Type.RefKind] || op.ty == nir.Type.Ptr
+                if (compressed) op.ty == nir.Type.Int
+                else op.ty.isInstanceOf[nir.Type.RefKind] || op.ty == nir.Type.Ptr
               case _ => false
             }
           )
@@ -7451,6 +7452,665 @@ class HelixLoweringTest extends CodeGenSpec {
             line.contains(s"align $expectedAlign")
         )
       )
+    }
+  }
+
+  @Test def helixInlineAtomicBarrierCachingAndDominance(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.concurrent.atomic._
+           |
+           |final class Box(var ref: AnyRef, var other: AnyRef)
+           |
+           |object Main {
+           |  @noinline def mixedAtomicAndPlain(a: Box, b: Box, c: Box, x: AnyRef, y: AnyRef): AnyRef = {
+           |    val r1 = a.ref
+           |    a.other = x
+           |    b.ref.atomic.store(y, MemoryOrder.Release)
+           |    val r2 = b.other.atomic.load(MemoryOrder.Acquire)
+           |    c.ref = r1
+           |    val r3 = c.other
+           |    if (r2 ne null) r2 else r3
+           |  }
+           |
+           |  @noinline def atomicLoadFirstThenPlain(a: Box, b: Box): AnyRef = {
+           |    val r1 = a.ref.atomic.load(MemoryOrder.Acquire)
+           |    val r2 = b.ref
+           |    if (r1 ne null) r1 else r2
+           |  }
+           |
+           |  @noinline def wideExchangeKeepsCache(a: Box, b: Box, c: Box, x: AnyRef, y: AnyRef): AnyRef = {
+           |    val r1 = a.ref
+           |    a.other = x
+           |    val prev = b.ref.atomic.exchange(y, MemoryOrder.AcqRel)
+           |    c.ref = r1
+           |    val r2 = c.other
+           |    if (prev ne null) prev else r2
+           |  }
+           |
+           |  @noinline def dynAtomicLoadClearsCache(a: Box, b: Box, c: Box, ord: MemoryOrder): AnyRef = {
+           |    val r1 = a.ref
+           |    val r2 = b.ref.atomic.load(ord)
+           |    val r3 = c.ref
+           |    if (r2 ne null) r2 else if (r1 ne null) r1 else r3
+           |  }
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val a = new Box(args, "a")
+           |    val b = new Box("b", args)
+           |    val c = new Box("c", "d")
+           |    val ord = if (args.length > 0) MemoryOrder.Acquire else MemoryOrder.SeqCst
+           |    println(mixedAtomicAndPlain(a, b, c, args, "y"))
+           |    println(atomicLoadFirstThenPlain(a, b))
+           |    println(wideExchangeKeepsCache(a, b, c, args, "y"))
+           |    println(dynAtomicLoadClearsCache(a, b, c, ord))
+           |  }
+           |}""".stripMargin
+    )
+
+    def findDefn(defns: Seq[nir.Defn], methodName: String): nir.Defn.Define =
+      defns
+        .collectFirst {
+          case d: nir.Defn.Define
+              if d.name.top == nir.Global.Top("Main$") &&
+                (d.name.asInstanceOf[nir.Global.Member].sig.unmangled match {
+                  case nir.Sig.Method(id, _, _) => id == methodName
+                  case _                        => false
+                }) =>
+            d
+        }
+        .getOrElse(sys.error(s"missing method $methodName"))
+
+    def countStateFieldLoads(insts: Seq[nir.Inst], fieldIdx: Int): Int = {
+      val fieldPtrs = scala.collection.mutable.Set.empty[nir.Local]
+      var count = 0
+      insts.foreach {
+        case nir.Inst.Let(
+              id,
+              nir.Op.Elem(_, nir.Val.Global(g, _), Seq(_, nir.Val.Int(idx))),
+              _
+            ) if g == Lower.GCHelixStateName && idx == fieldIdx =>
+          fieldPtrs += id
+        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(p, _), _, _), _) if fieldPtrs.contains(p) =>
+          count += 1
+        case _ => ()
+      }
+      count
+    }
+
+    def assertStrictSsaDominance(defn: nir.Defn.Define, label: String): Unit = {
+      val cfg = scala.scalanative.nir.ControlFlow.Graph(defn.insts)
+      val blocks = cfg.all
+      val entry = cfg.entry
+      val dom = scala.collection.mutable.Map.empty[nir.Local, Set[nir.Local]]
+      val allIds = blocks.map(_.id).toSet
+      blocks.foreach { b =>
+        dom(b.id) = if (b == entry) Set(b.id) else allIds
+      }
+      var changed = true
+      while (changed) {
+        changed = false
+        blocks.foreach { b =>
+          if (b != entry) {
+            val preds = b.inEdges.map(_.from.id)
+            val next =
+              if (preds.isEmpty) Set(b.id)
+              else preds.map(dom).reduce(_ intersect _) + b.id
+            if (next != dom(b.id)) {
+              dom(b.id) = next
+              changed = true
+            }
+          }
+        }
+      }
+      val defBlock = scala.collection.mutable.Map.empty[nir.Local, (nir.Local, Int)]
+      blocks.foreach { b =>
+        b.params.foreach(p => defBlock(p.id) = (b.id, -1))
+        b.insts.zipWithIndex.foreach {
+          case (nir.Inst.Let(id, _, _), idx) => defBlock(id) = (b.id, idx)
+          case _                             => ()
+        }
+      }
+      blocks.foreach { b =>
+        b.insts.zipWithIndex.foreach {
+          case (inst, idx) =>
+            val checker = new nir.Traverse {
+              override def onVal(v: nir.Val): Unit = v match {
+                case nir.Val.Local(id, _) =>
+                  defBlock.get(id).foreach {
+                    case (dBlk, dIdx) =>
+                      val dominates =
+                        if (dBlk == b.id) dIdx < idx
+                        else dom(b.id).contains(dBlk)
+                      assertTrue(
+                        s"[$label] SSA dominance violation: %${id.id} defined in ${dBlk.show}@$dIdx used in ${b.id.show}@$idx (${inst.show})",
+                        dominates
+                      )
+                  }
+                case _ => super.onVal(v)
+              }
+              override def onInst(i: nir.Inst): Unit = i match {
+                case _: nir.Inst.Label           => ()
+                case nir.Inst.Let(_, op, unwind) => onOp(op); onNext(unwind)
+                case other                       => super.onInst(other)
+              }
+            }
+            checker.onInst(inst)
+        }
+      }
+    }
+
+    Seq(false, true).foreach { compressed =>
+      optimize(
+        entry = "Main",
+        sources = sources,
+        setupConfig = _.withGC(build.GC.helix)
+          .withMode(build.Mode.releaseFast)
+          .withMultithreading(true)
+          .withOptimize(true)
+          .withGarbageCollectorConfig(_.withCompressedReferences(compressed))
+      ) {
+        case (config, optimized) =>
+          import scala.concurrent.Await
+          import scala.concurrent.ExecutionContext.Implicits.global
+          import scala.concurrent.duration._
+
+          implicit val platform: PlatformInfo = PlatformInfo(config)
+          val proxies =
+            GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+          implicit val meta: Metadata = new Metadata(optimized, config, proxies)
+          val origGenerated = Generate(
+            build.ScalaNative.encodedMainClass(config),
+            optimized.defns ++ proxies
+          )
+          implicit val logger: build.Logger = config.logger
+          val loweredDefns =
+            Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
+
+          val mixed = findDefn(loweredDefns, "mixedAtomicAndPlain")
+          assertStrictSsaDominance(mixed, s"mixedAtomicAndPlain(compressed=$compressed)")
+          assertEquals(
+            s"mixedAtomicAndPlain must reuse cached evacActive across inline atomics (compressed=$compressed)",
+            1,
+            countStateFieldLoads(mixed.insts, HelixBarriers.GCHelixStateEvacIdx.value)
+          )
+          assertEquals(
+            s"mixedAtomicAndPlain must reuse cached markingActive across inline atomics (compressed=$compressed)",
+            1,
+            countStateFieldLoads(mixed.insts, HelixBarriers.GCHelixStateMarkingIdx.value)
+          )
+          assertEquals(
+            s"mixedAtomicAndPlain must reuse cached cardTableBias across inline atomics (compressed=$compressed)",
+            1,
+            countStateFieldLoads(mixed.insts, HelixBarriers.GCHelixStateCardTableBiasIdx.value)
+          )
+
+          val atomicFirst = findDefn(loweredDefns, "atomicLoadFirstThenPlain")
+          assertStrictSsaDominance(
+            atomicFirst,
+            s"atomicLoadFirstThenPlain(compressed=$compressed)"
+          )
+
+          val ex = findDefn(loweredDefns, "wideExchangeKeepsCache")
+          assertStrictSsaDominance(ex, s"wideExchangeKeepsCache(compressed=$compressed)")
+          if (!compressed) {
+            assertEquals(
+              "wideExchangeKeepsCache must reuse cached evacActive across wide AtomicUpdate",
+              1,
+              countStateFieldLoads(ex.insts, HelixBarriers.GCHelixStateEvacIdx.value)
+            )
+            assertEquals(
+              "wideExchangeKeepsCache must reuse cached markingActive across wide AtomicUpdate",
+              1,
+              countStateFieldLoads(ex.insts, HelixBarriers.GCHelixStateMarkingIdx.value)
+            )
+            assertEquals(
+              "wideExchangeKeepsCache must reuse cached cardTableBias across wide AtomicUpdate",
+              1,
+              countStateFieldLoads(ex.insts, HelixBarriers.GCHelixStateCardTableBiasIdx.value)
+            )
+          }
+
+          val dyn = findDefn(loweredDefns, "dynAtomicLoadClearsCache")
+          assertStrictSsaDominance(dyn, s"dynAtomicLoadClearsCache(compressed=$compressed)")
+          if (compressed) {
+            assertEquals(
+              "dynAtomicLoadClearsCache must clear cached evacActive across GCHelixAtomicLoadRef C fallback",
+              2,
+              countStateFieldLoads(dyn.insts, HelixBarriers.GCHelixStateEvacIdx.value)
+            )
+          }
+      }
+    }
+  }
+
+  @Test def helixNullCheckOnlyClosureAndVerifier(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.concurrent.atomic._
+           |import scala.scalanative.runtime.Intrinsics
+           |
+           |final class Holder(var ref: AnyRef, var other: AnyRef)
+           |
+           |object Main {
+           |  @noinline def phiNullCheck(cond: Boolean, a: Holder, b: Holder): Boolean = {
+           |    val x = if (cond) a.ref else b.other
+           |    x eq null
+           |  }
+           |
+           |  @noinline def atomicPhiNullCheck(cond: Boolean, a: Holder, b: Holder, ord: MemoryOrder): Boolean = {
+           |    val x = if (cond) a.ref.atomic.load(MemoryOrder.Acquire) else b.other.atomic.load(ord)
+           |    x ne null
+           |  }
+           |
+           |  @noinline def fullWidthPtrtointNullCheck(a: Holder): Boolean = {
+           |    val p = Intrinsics.castObjectToRawPtr(a.ref)
+           |    Intrinsics.castRawPtrToLong(p) == 0L
+           |  }
+           |
+           |  @noinline def truncatingPtrtointMustKeepLvb(a: Holder): Boolean = {
+           |    val p = Intrinsics.castObjectToRawPtr(a.ref)
+           |    Intrinsics.castRawPtrToInt(p) == 0
+           |  }
+           |
+           |  @noinline def twoVarEqMustKeepLvb(a: Holder, b: Holder): Boolean =
+           |    a.ref eq b.other
+           |
+           |  @noinline def oneBranchEscapeMustKeepLvb(cond: Boolean, a: Holder, b: Holder): AnyRef = {
+           |    val x = if (cond) a.ref else b.other
+           |    if (x eq null) null else x
+           |  }
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val h1 = new Holder(args, null)
+           |    val h2 = new Holder(null, args)
+           |    val ord = if (args.length > 0) MemoryOrder.Acquire else MemoryOrder.SeqCst
+           |    val cond = args.length > 0
+           |    println(phiNullCheck(cond, h1, h2))
+           |    println(atomicPhiNullCheck(cond, h1, h2, ord))
+           |    println(fullWidthPtrtointNullCheck(h1))
+           |    println(truncatingPtrtointMustKeepLvb(h1))
+           |    println(twoVarEqMustKeepLvb(h1, h2))
+           |    println(oneBranchEscapeMustKeepLvb(cond, h1, h2))
+           |  }
+           |}""".stripMargin
+    )
+
+    def findDefn(defns: Seq[nir.Defn], methodName: String): nir.Defn.Define =
+      defns
+        .collectFirst {
+          case d: nir.Defn.Define
+              if d.name.top == nir.Global.Top("Main$") &&
+                (d.name.asInstanceOf[nir.Global.Member].sig.unmangled match {
+                  case nir.Sig.Method(id, _, _) => id == methodName
+                  case _                        => false
+                }) =>
+            d
+        }
+        .getOrElse(sys.error(s"missing method $methodName"))
+
+    def hasLvbCall(insts: Seq[nir.Inst]): Boolean =
+      insts.exists {
+        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _), _) =>
+          n.sig.unmangled match {
+            case nir.Sig.Extern(sym) =>
+              sym.startsWith("scalanative_GC_helix_load_barrier") ||
+                sym == "scalanative_GC_helix_atomic_load_ref"
+            case _ => false
+          }
+        case _ => false
+      }
+
+    def hasHeapDecodeBaseLoad(insts: Seq[nir.Inst]): Boolean =
+      insts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Elem(_, nir.Val.Global(g, _), Seq(_, nir.Val.Int(idx))),
+              _
+            ) if g == Lower.GCHelixStateName && idx == HelixBarriers.GCHelixStateHeapDecodeBaseIdx.value =>
+          true
+        case _ => false
+      }
+
+    Seq(false, true).foreach { compressed =>
+      optimize(
+        entry = "Main",
+        sources = sources,
+        setupConfig = _.withGC(build.GC.helix)
+          .withMode(build.Mode.releaseFast)
+          .withMultithreading(true)
+          .withOptimize(true)
+          .withGarbageCollectorConfig(_.withCompressedReferences(compressed))
+      ) {
+        case (config, optimized) =>
+          import scala.concurrent.Await
+          import scala.concurrent.ExecutionContext.Implicits.global
+          import scala.concurrent.duration._
+
+          implicit val platform: PlatformInfo = PlatformInfo(config)
+          val proxies =
+            GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+          implicit val meta: Metadata = new Metadata(optimized, config, proxies)
+          val origGenerated = Generate(
+            build.ScalaNative.encodedMainClass(config),
+            optimized.defns ++ proxies
+          )
+          implicit val logger: build.Logger = config.logger
+          val loweredDefns =
+            Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
+
+          val phiLow = findDefn(loweredDefns, "phiNullCheck")
+          assertFalse(
+            s"phiNullCheck must elide LVB across block-parameter phi (compressed=$compressed)",
+            hasLvbCall(phiLow.insts)
+          )
+          assertFalse(
+            s"phiNullCheck must elide compressed decode across block-parameter phi (compressed=$compressed)",
+            hasHeapDecodeBaseLoad(phiLow.insts)
+          )
+
+          val atomicPhiLow = findDefn(loweredDefns, "atomicPhiNullCheck")
+          assertFalse(
+            s"atomicPhiNullCheck must elide LVB and atomic_load_ref across phi/dynamic-order merge (compressed=$compressed)",
+            hasLvbCall(atomicPhiLow.insts)
+          )
+          assertFalse(
+            s"atomicPhiNullCheck must elide compressed decode (compressed=$compressed)",
+            hasHeapDecodeBaseLoad(atomicPhiLow.insts)
+          )
+
+          if (!platform.is32Bit) {
+            val fullP2iLow = findDefn(loweredDefns, "fullWidthPtrtointNullCheck")
+            assertFalse(
+              s"fullWidthPtrtointNullCheck (64-bit Ptrtoint == 0L) must elide LVB (compressed=$compressed)",
+              hasLvbCall(fullP2iLow.insts)
+            )
+            assertFalse(
+              s"fullWidthPtrtointNullCheck must elide compressed decode (compressed=$compressed)",
+              hasHeapDecodeBaseLoad(fullP2iLow.insts)
+            )
+
+            val truncP2iLow = findDefn(loweredDefns, "truncatingPtrtointMustKeepLvb")
+            assertTrue(
+              s"truncatingPtrtointMustKeepLvb (64->32 Ptrtoint == 0) MUST keep LVB (compressed=$compressed)",
+              hasLvbCall(truncP2iLow.insts)
+            )
+          }
+
+          val twoVarLow = findDefn(loweredDefns, "twoVarEqMustKeepLvb")
+          assertTrue(
+            s"twoVarEqMustKeepLvb (x eq y) MUST keep LVB (compressed=$compressed)",
+            hasLvbCall(twoVarLow.insts)
+          )
+
+          val escLow = findDefn(loweredDefns, "oneBranchEscapeMustKeepLvb")
+          assertTrue(
+            s"oneBranchEscapeMustKeepLvb (phi escapes on return) MUST keep LVB (compressed=$compressed)",
+            hasLvbCall(escLow.insts)
+          )
+
+          // Negative Gate-A test: mutating `phiNullCheck`'s lowered phi block so
+          // the null-check-only parameter escapes via `Ret` MUST fail Verifier V2
+          // in both wide and compressed modes!
+          val phiOrig = findDefn(origGenerated, "phiNullCheck")
+          val mergeParamOpt = phiLow.insts.drop(1).collectFirst {
+            case nir.Inst.Label(_, params) if params.exists(p => p.ty.isInstanceOf[nir.Type.RefKind]) =>
+              params.find(_.ty.isInstanceOf[nir.Type.RefKind]).get
+          }
+          assertTrue(
+            s"phiNullCheck must contain a RefKind merge block parameter (compressed=$compressed)",
+            mergeParamOpt.isDefined
+          )
+          val escapedParam = mergeParamOpt.get
+          val mutatedPhiInsts = phiLow.insts.map {
+            case r: nir.Inst.Ret => nir.Inst.Ret(escapedParam)(r.pos)
+            case other           => other
+          }
+          try {
+            HelixBarrierVerifier.verify(phiLow, phiOrig.insts, mutatedPhiInsts)
+            fail(s"Escaping null-check-only phi parameter must fail HelixBarrierVerifier V2 (compressed=$compressed)")
+          } catch {
+            case ex: HelixBarrierVerificationException =>
+              assertEquals(s"compressed=$compressed", "V2", ex.rule)
+          }
+      }
+    }
+  }
+
+  @Test def helixInlineCmpXchgFastPathAndVerifier(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.concurrent.atomic._
+           |
+           |final class Slot(var ref: AnyRef)
+           |
+           |object Main {
+           |  @noinline def casNonNull(s: Slot, exp: AnyRef, des: AnyRef): Boolean =
+           |    s.ref.atomic.compareAndSet(exp, des, MemoryOrder.AcqRel, MemoryOrder.Acquire)
+           |
+           |  @noinline def casToNull(s: Slot, exp: AnyRef): Boolean =
+           |    s.ref.atomic.compareAndSet(exp, null, MemoryOrder.SeqCst, MemoryOrder.Acquire)
+           |
+           |  @noinline def casWeak(s: Slot, exp: AnyRef, des: AnyRef): Boolean =
+           |    s.ref.atomic.weakCompareAndSet(exp, des, MemoryOrder.AcqRel, MemoryOrder.Acquire)
+           |
+           |  @noinline def casDynOrder(s: Slot, exp: AnyRef, des: AnyRef, succ: MemoryOrder, failOrd: MemoryOrder): Boolean =
+           |    s.ref.atomic.compareAndSet(exp, des, succ, failOrd)
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val s = new Slot(args)
+           |    val so = if (args.length > 0) MemoryOrder.AcqRel else MemoryOrder.SeqCst
+           |    val fo = if (args.length > 0) MemoryOrder.Acquire else MemoryOrder.SeqCst
+           |    println(casNonNull(s, args, "next"))
+           |    println(casToNull(s, "next"))
+           |    println(casWeak(s, null, args))
+           |    println(casDynOrder(s, args, "done", so, fo))
+           |  }
+           |}""".stripMargin
+    )
+
+    def findDefn(defns: Seq[nir.Defn], methodName: String): nir.Defn.Define =
+      defns
+        .collectFirst {
+          case d: nir.Defn.Define
+              if d.name.top == nir.Global.Top("Main$") &&
+                (d.name.asInstanceOf[nir.Global.Member].sig.unmangled match {
+                  case nir.Sig.Method(id, _, _) => id == methodName
+                  case _                        => false
+                }) =>
+            d
+        }
+        .getOrElse(sys.error(s"missing method $methodName"))
+
+    def hasExternCall(insts: Seq[nir.Inst], sym: String): Boolean =
+      insts.exists {
+        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _), _) =>
+          n.sig.unmangled == nir.Sig.Extern(sym)
+        case _ => false
+      }
+
+    def hasInlineCas(insts: Seq[nir.Inst], compressed: Boolean): Boolean =
+      insts.exists {
+        case nir.Inst.Let(_, op: nir.Op.CmpXchg, _) =>
+          if (compressed) op.ty == nir.Type.Int
+          else op.ty.isInstanceOf[nir.Type.RefKind] || op.ty == nir.Type.Ptr
+        case _ => false
+      }
+
+    def hasMonotonicCardStore(insts: Seq[nir.Inst]): Boolean =
+      insts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), Some(nir.MemoryOrder.Monotonic), _),
+              _
+            ) =>
+          true
+        case _ => false
+      }
+
+    Seq(false, true).foreach { compressed =>
+      optimize(
+        entry = "Main",
+        sources = sources,
+        setupConfig = _.withGC(build.GC.helix)
+          .withMode(build.Mode.releaseFast)
+          .withMultithreading(true)
+          .withOptimize(true)
+          .withGarbageCollectorConfig(_.withCompressedReferences(compressed))
+      ) {
+        case (config, optimized) =>
+          import scala.concurrent.Await
+          import scala.concurrent.ExecutionContext.Implicits.global
+          import scala.concurrent.duration._
+
+          implicit val platform: PlatformInfo = PlatformInfo(config)
+          val proxies =
+            GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+          implicit val meta: Metadata = new Metadata(optimized, config, proxies)
+          val origGenerated = Generate(
+            build.ScalaNative.encodedMainClass(config),
+            optimized.defns ++ proxies
+          )
+          implicit val logger: build.Logger = config.logger
+          val loweredDefns =
+            Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
+
+          val expectedCasSym =
+            if (compressed) "scalanative_GC_helix_atomic_cas_ref"
+            else "scalanative_GC_helix_atomic_cas_intptr"
+
+          val casNonNullLow = findDefn(loweredDefns, "casNonNull")
+          assertTrue(
+            s"casNonNull must emit inline Op.CmpXchg fast path (compressed=$compressed)",
+            hasInlineCas(casNonNullLow.insts, compressed)
+          )
+          assertTrue(
+            s"casNonNull must retain cold $expectedCasSym fallback (compressed=$compressed)",
+            hasExternCall(casNonNullLow.insts, expectedCasSym)
+          )
+          assertTrue(
+            s"casNonNull must emit inline monotonic card mark on CAS success (compressed=$compressed)",
+            hasMonotonicCardStore(casNonNullLow.insts)
+          )
+
+          val casToNullLow = findDefn(loweredDefns, "casToNull")
+          assertTrue(
+            s"casToNull must emit inline Op.CmpXchg fast path (compressed=$compressed)",
+            hasInlineCas(casToNullLow.insts, compressed)
+          )
+          assertFalse(
+            s"casToNull (storing null) must elide fast-path card mark (compressed=$compressed)",
+            hasMonotonicCardStore(casToNullLow.insts)
+          )
+
+          val casWeakLow = findDefn(loweredDefns, "casWeak")
+          assertTrue(
+            s"casWeak must emit inline weak Op.CmpXchg fast path (compressed=$compressed)",
+            casWeakLow.insts.exists {
+              case nir.Inst.Let(_, op: nir.Op.CmpXchg, _) => op.weak
+              case _                                      => false
+            }
+          )
+
+          val casDynLow = findDefn(loweredDefns, "casDynOrder")
+          assertFalse(
+            s"casDynOrder (runtime orders) must NOT emit inline Op.CmpXchg (compressed=$compressed)",
+            hasInlineCas(casDynLow.insts, compressed)
+          )
+          assertTrue(
+            s"casDynOrder must call $expectedCasSym (compressed=$compressed)",
+            hasExternCall(casDynLow.insts, expectedCasSym)
+          )
+
+          // Negative Gate-A test 1: flipping the `(evacActive | markingActive) != 0`
+          // gate on `casNonNull` routes active-GC execution into inline `Op.CmpXchg`
+          // and MUST fail HelixBarrierVerifier V1 in both wide and compressed modes.
+          val casNonNullOrig = findDefn(origGenerated, "casNonNull")
+          val stateMaskIds = casNonNullLow.insts.collect {
+            case nir.Inst.Let(
+                  id,
+                  nir.Op.Bin(nir.Bin.And, nir.Type.Int, _, nir.Val.Int(0x0000ffff)),
+                  _
+                ) =>
+              id
+          }.toSet
+          val slowCondIds = casNonNullLow.insts.collect {
+            case nir.Inst.Let(
+                  id,
+                  nir.Op.Comp(nir.Comp.Ine, nir.Type.Int, nir.Val.Local(m, _), nir.Val.Int(0)),
+                  _
+                ) if stateMaskIds.contains(m) =>
+              id
+          }.toSet
+          var flipped = false
+          val flippedGuardInsts = casNonNullLow.insts.map {
+            case br @ nir.Inst.If(nir.Val.Local(cid, _), thenp, elsep)
+                if !flipped && slowCondIds.contains(cid) =>
+              flipped = true
+              nir.Inst.If(nir.Val.Local(cid, nir.Type.Bool), elsep, thenp)(br.pos)
+            case other => other
+          }
+          if (flipped) {
+            try {
+              HelixBarrierVerifier.verify(casNonNullLow, casNonNullOrig.insts, flippedGuardInsts)
+              fail(s"Inverted 0x0000FFFF CAS guard must fail V1 (compressed=$compressed)")
+            } catch {
+              case ex: HelixBarrierVerificationException =>
+                assertEquals(s"compressed=$compressed", "V1", ex.rule)
+            }
+          }
+
+          // Negative Gate-A test 2: stripping the fast-path card mark from `casNonNull`
+          // MUST fail HelixBarrierVerifier V4 in both wide and compressed modes.
+          val strippedCardInsts = casNonNullLow.insts.filterNot {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), Some(nir.MemoryOrder.Monotonic), _),
+                  _
+                ) =>
+              true
+            case _ => false
+          }
+          try {
+            HelixBarrierVerifier.verify(casNonNullLow, casNonNullOrig.insts, strippedCardInsts)
+            fail(s"Stripped fast-path card mark on inline CmpXchg must fail V4 (compressed=$compressed)")
+          } catch {
+            case ex: HelixBarrierVerificationException =>
+              assertEquals(s"compressed=$compressed", "V4", ex.rule)
+          }
+      }
+
+      // Full LLVM IR emission check (proves valid cmpxchg types, orderings, phis,
+      // and unlikely branch weights on the 0x0000FFFF slow branch).
+      codegen(
+        entry = "Main",
+        sources = sources,
+        setupConfig = _.withGC(build.GC.helix)
+          .withMode(build.Mode.releaseFast)
+          .withMultithreading(true)
+          .withOptimize(true)
+          .withEmitTextualIR(true)
+          .withGarbageCollectorConfig(_.withCompressedReferences(compressed))
+      ) { (_, _, outfiles) =>
+        val irText = emittedIr(outfiles)
+        val fnBody = irText
+          .split("\ndefine ")
+          .toSeq
+          .drop(1)
+          .find { body =>
+            val hdr = body.linesIterator.next()
+            hdr.contains("Main$") && hdr.contains("casNonNull")
+          }
+          .getOrElse(sys.error(s"missing casNonNull LLVM IR (compressed=$compressed)"))
+        assertTrue(
+          s"casNonNull LLVM IR must contain inline cmpxchg (compressed=$compressed)",
+          fnBody.contains("cmpxchg ")
+        )
+        assertTrue(
+          s"casNonNull LLVM IR must attach unlikely !prof branch weights (compressed=$compressed)",
+          fnBody.contains("!prof")
+        )
+      }
     }
   }
 }

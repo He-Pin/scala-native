@@ -11627,3 +11627,209 @@ NOINLINE void test_satb_fallback_and_cumulative_yc_csv_telemetry(void) {
            "yc=%llu totalPromotedBytes=%llu verified)\n",
            csvSatbRows, sumYc, sumPromo);
 }
+
+NOINLINE void test_symmetric_cas_stale_expected_and_offheap_slots(void) {
+    printf("[Test 134] Symmetric CAS stale expected, off-heap slot retry & "
+           "canonical witness (wide + ref)...\n");
+
+    static _Atomic(uintptr_t) casRoots[7];
+    for (int i = 0; i < 7; i++) {
+        atomic_init(&casRoots[i], 0U);
+    }
+    scalanative_GC_add_roots(&casRoots[0], &casRoots[7]);
+
+    // Allocate and tenure long-lived To-Space targets, desired node, and
+    // in-heap slot holders so their regions are disjoint from fresh Young
+    // From-Space nodes.
+    TestNode *toA = allocNode(134001ULL);
+    TestNode *toB = allocNode(134002ULL);
+    TestNode *desired = allocNode(134003ULL);
+    TestNode *refHolder = allocNode(134004ULL);
+    TestRawPtrHolder *wideHolder =
+        (TestRawPtrHolder *)scalanative_GC_alloc_small(
+            rawPtrHolderRtti, sizeof(TestRawPtrHolder));
+    assert(toA && toB && desired && refHolder && wideHolder);
+    wideHolder->rawPtr = NULL;
+
+    helixStoreWideRef(&casRoots[0], toA);
+    helixStoreWideRef(&casRoots[1], toB);
+    helixStoreWideRef(&casRoots[2], desired);
+    helixStoreWideRef(&casRoots[3], refHolder);
+    helixStoreWideRef(&casRoots[4], wideHolder);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    toA = (TestNode *)helixLoadWideRef(&casRoots[0]);
+    toB = (TestNode *)helixLoadWideRef(&casRoots[1]);
+    desired = (TestNode *)helixLoadWideRef(&casRoots[2]);
+    refHolder = (TestNode *)helixLoadWideRef(&casRoots[3]);
+    wideHolder = (TestRawPtrHolder *)helixLoadWideRef(&casRoots[4]);
+    assert(toA && toB && desired && refHolder && wideHolder);
+
+    TestNode *fromA = allocNode(134011ULL);
+    TestNode *fromB = allocNode(134012ULL);
+    assert(fromA && fromB);
+    helixStoreWideRef(&casRoots[5], fromA);
+    helixStoreWideRef(&casRoots[6], fromB);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+
+    uint32_t regA = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)fromA);
+    uint32_t regB = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)fromB);
+    assert(regA != HelixHeap_RegionIndex(&helixHeap, (uintptr_t)toA));
+    assert(regB != HelixHeap_RegionIndex(&helixHeap, (uintptr_t)toB));
+
+    quiesceBgGcBegin();
+
+    uintptr_t savedHdrA = HelixObject_LoadHeaderAcquire((Object *)fromA);
+    uintptr_t savedHdrB = HelixObject_LoadHeaderAcquire((Object *)fromB);
+    uint8_t savedCsetA = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&helixHeap.csetTable[regA], memory_order_relaxed);
+    uint8_t savedCsetB = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&helixHeap.csetTable[regB], memory_order_relaxed);
+    uint8_t savedEvac = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
+        memory_order_relaxed);
+
+    atomic_store_explicit((_Atomic(uintptr_t) *)&fromA->header,
+                          (uintptr_t)toA | HELIX_FORWARDING_TAG,
+                          memory_order_release);
+    atomic_store_explicit((_Atomic(uintptr_t) *)&fromB->header,
+                          (uintptr_t)toB | HELIX_FORWARDING_TAG,
+                          memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[regA],
+                          HELIX_CSET_YOUNG, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[regB],
+                          HELIX_CSET_YOUNG, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
+                          HELIX_EVAC_ACTIVE_YOUNG, memory_order_release);
+
+    // 1. Asymmetric stale `origExpected = fromA` against an already-healed
+    //    in-heap slot holding `toA`: BOTH `atomic_cas_intptr` (wide) and
+    //    `atomic_cas_ref` (compressed/wide) must canonicalize `origExpected`
+    //    and succeed without overwriting `*expectedPtr`.
+    {
+        wideHolder->rawPtr = toA;
+        intptr_t expWide = (intptr_t)(uintptr_t)fromA;
+        bool okWide = scalanative_GC_helix_atomic_cas_intptr(
+            &wideHolder->rawPtr, &expWide, (intptr_t)(uintptr_t)desired, -1, -1,
+            false);
+        assert(okWide);
+        assert(wideHolder->rawPtr == desired);
+        assert(expWide == (intptr_t)(uintptr_t)fromA);
+
+        helixRawStoreField(&refHolder->next, toA);
+        void *expRef = (void *)fromA;
+        bool okRef = scalanative_GC_helix_atomic_cas_ref(
+            &refHolder->next, &expRef, desired, -1, -1, false);
+        assert(okRef);
+        assert(helixRawLoadField(&refHolder->next) == desired);
+        assert(expRef == (void *)fromA);
+    }
+
+    // 2. Classic in-heap stale slot (`*slot = fromA`, `origExpected = toA`):
+    //    must self-heal `*slot` and succeed on retry.
+    {
+        wideHolder->rawPtr = fromA;
+        intptr_t expWide = (intptr_t)(uintptr_t)toA;
+        bool okWide = scalanative_GC_helix_atomic_cas_intptr(
+            &wideHolder->rawPtr, &expWide, (intptr_t)(uintptr_t)desired, -1, -1,
+            false);
+        assert(okWide);
+        assert(wideHolder->rawPtr == desired);
+
+        helixRawStoreField(&refHolder->next, fromA);
+        void *expRef = (void *)toA;
+        bool okRef = scalanative_GC_helix_atomic_cas_ref(
+            &refHolder->next, &expRef, desired, -1, -1, false);
+        assert(okRef);
+        assert(helixRawLoadField(&refHolder->next) == desired);
+    }
+
+    // 3. Off-heap/stack slot holding stale `fromA` with `origExpected = toA`:
+    //    LVB does not self-heal off-heap slots, so CAS targets `witness =
+    //    fromA` on retry and succeeds in 1 shot.
+    {
+        _Atomic(intptr_t) offWideSlot;
+        atomic_init(&offWideSlot, (intptr_t)(uintptr_t)fromA);
+        intptr_t expWide = (intptr_t)(uintptr_t)toA;
+        bool okWide = scalanative_GC_helix_atomic_cas_intptr(
+            (void *)&offWideSlot, &expWide, (intptr_t)(uintptr_t)desired, -1,
+            -1, false);
+        assert(okWide);
+        assert(atomic_load_explicit(&offWideSlot, memory_order_acquire) ==
+               (intptr_t)(uintptr_t)desired);
+
+        HelixAtomicRef_t offRefSlot;
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+        atomic_init(&offRefSlot, HelixCompressed_Encode((uintptr_t)fromA));
+#else
+        atomic_init(&offRefSlot, (uintptr_t)fromA);
+#endif
+        void *expRef = (void *)toA;
+        bool okRef = scalanative_GC_helix_atomic_cas_ref(
+            (void *)&offRefSlot, &expRef, desired, -1, -1, false);
+        assert(okRef);
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+        assert(HelixCompressed_Decode(atomic_load_explicit(
+                   &offRefSlot, memory_order_acquire)) == (uintptr_t)desired);
+#else
+        assert(atomic_load_explicit(&offRefSlot, memory_order_acquire) ==
+               (uintptr_t)desired);
+#endif
+    }
+
+    // 4. Genuine mismatch on off-heap slot holding `fromB` with
+    //    `origExpected = toA` (both strong and weak CAS): must return `false`,
+    //    terminate cleanly, and write canonical To-Space `toB` (never bare
+    //    `fromB`) into `*expectedPtr`.
+    {
+        for (int isWeak = 0; isWeak <= 1; isWeak++) {
+            _Atomic(intptr_t) offWideSlot;
+            atomic_init(&offWideSlot, (intptr_t)(uintptr_t)fromB);
+            intptr_t expWide = (intptr_t)(uintptr_t)toA;
+            bool okWide = scalanative_GC_helix_atomic_cas_intptr(
+                (void *)&offWideSlot, &expWide, (intptr_t)(uintptr_t)desired,
+                -1, -1, isWeak != 0);
+            assert(!okWide);
+            assert(expWide == (intptr_t)(uintptr_t)toB);
+
+            HelixAtomicRef_t offRefSlot;
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+            atomic_init(&offRefSlot, HelixCompressed_Encode((uintptr_t)fromB));
+#else
+            atomic_init(&offRefSlot, (uintptr_t)fromB);
+#endif
+            void *expRef = (void *)toA;
+            bool okRef = scalanative_GC_helix_atomic_cas_ref(
+                (void *)&offRefSlot, &expRef, desired, -1, -1, isWeak != 0);
+            assert(!okRef);
+            assert(expRef == (void *)toB);
+        }
+    }
+
+    // Restore object headers, cset table, and evac flag before resuming BG GC.
+    atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
+                          savedEvac, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[regA],
+                          savedCsetA, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[regB],
+                          savedCsetB, memory_order_release);
+    atomic_store_explicit((_Atomic(uintptr_t) *)&fromA->header, savedHdrA,
+                          memory_order_release);
+    atomic_store_explicit((_Atomic(uintptr_t) *)&fromB->header, savedHdrB,
+                          memory_order_release);
+
+    quiesceBgGcEnd();
+
+    wideHolder->rawPtr = NULL;
+    helixRawStoreField(&refHolder->next, NULL);
+    for (int i = 0; i < 7; i++) {
+        atomic_store_explicit(&casRoots[i], 0U, memory_order_release);
+    }
+    scalanative_GC_remove_roots(&casRoots[0], &casRoots[7]);
+    scrubStackFrame();
+
+    printf("  [Test 134] PASS (stale origExpected, in-heap self-heal, "
+           "off-heap retry & canonical mismatch verified)\n");
+}
