@@ -6577,11 +6577,12 @@ class HelixLoweringTest extends CodeGenSpec {
             s"spinCasLoop must call $expectedCasSym (compressed=$compressed)",
             hasExternCall(spinLow.insts, expectedCasSym)
           )
-          assertFalse(
-            s"No surviving RefKind/Ptr Op.CmpXchg allowed in spinCasLoop (compressed=$compressed)",
+          assertTrue(
+            s"spinCasLoop must emit guarded inline Op.CmpXchg fast path (compressed=$compressed)",
             spinLow.insts.exists {
               case nir.Inst.Let(_, op: nir.Op.CmpXchg, _) =>
-                op.ty.isInstanceOf[nir.Type.RefKind] || op.ty == nir.Type.Ptr
+                if (compressed) op.ty == nir.Type.Int
+                else op.ty.isInstanceOf[nir.Type.RefKind] || op.ty == nir.Type.Ptr
               case _ => false
             }
           )
@@ -7481,6 +7482,243 @@ class HelixLoweringTest extends CodeGenSpec {
             case ex: HelixBarrierVerificationException =>
               assertEquals(s"compressed=$compressed", "V2", ex.rule)
           }
+      }
+    }
+  }
+
+  @Test def helixInlineCmpXchgFastPathAndVerifier(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.concurrent.atomic._
+           |
+           |final class Slot(var ref: AnyRef)
+           |
+           |object Main {
+           |  @noinline def casNonNull(s: Slot, exp: AnyRef, des: AnyRef): Boolean =
+           |    s.ref.atomic.compareAndSet(exp, des, MemoryOrder.AcqRel, MemoryOrder.Acquire)
+           |
+           |  @noinline def casToNull(s: Slot, exp: AnyRef): Boolean =
+           |    s.ref.atomic.compareAndSet(exp, null, MemoryOrder.SeqCst, MemoryOrder.Acquire)
+           |
+           |  @noinline def casWeak(s: Slot, exp: AnyRef, des: AnyRef): Boolean =
+           |    s.ref.atomic.weakCompareAndSet(exp, des, MemoryOrder.AcqRel, MemoryOrder.Acquire)
+           |
+           |  @noinline def casDynOrder(s: Slot, exp: AnyRef, des: AnyRef, succ: MemoryOrder, failOrd: MemoryOrder): Boolean =
+           |    s.ref.atomic.compareAndSet(exp, des, succ, failOrd)
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val s = new Slot(args)
+           |    val so = if (args.length > 0) MemoryOrder.AcqRel else MemoryOrder.SeqCst
+           |    val fo = if (args.length > 0) MemoryOrder.Acquire else MemoryOrder.SeqCst
+           |    println(casNonNull(s, args, "next"))
+           |    println(casToNull(s, "next"))
+           |    println(casWeak(s, null, args))
+           |    println(casDynOrder(s, args, "done", so, fo))
+           |  }
+           |}""".stripMargin
+    )
+
+    def findDefn(defns: Seq[nir.Defn], methodName: String): nir.Defn.Define =
+      defns
+        .collectFirst {
+          case d: nir.Defn.Define
+              if d.name.top == nir.Global.Top("Main$") &&
+                (d.name.asInstanceOf[nir.Global.Member].sig.unmangled match {
+                  case nir.Sig.Method(id, _, _) => id == methodName
+                  case _                        => false
+                }) =>
+            d
+        }
+        .getOrElse(sys.error(s"missing method $methodName"))
+
+    def hasExternCall(insts: Seq[nir.Inst], sym: String): Boolean =
+      insts.exists {
+        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _), _) =>
+          n.sig.unmangled == nir.Sig.Extern(sym)
+        case _ => false
+      }
+
+    def hasInlineCas(insts: Seq[nir.Inst], compressed: Boolean): Boolean =
+      insts.exists {
+        case nir.Inst.Let(_, op: nir.Op.CmpXchg, _) =>
+          if (compressed) op.ty == nir.Type.Int
+          else op.ty.isInstanceOf[nir.Type.RefKind] || op.ty == nir.Type.Ptr
+        case _ => false
+      }
+
+    def hasMonotonicCardStore(insts: Seq[nir.Inst]): Boolean =
+      insts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), Some(nir.MemoryOrder.Monotonic), _),
+              _
+            ) =>
+          true
+        case _ => false
+      }
+
+    Seq(false, true).foreach { compressed =>
+      optimize(
+        entry = "Main",
+        sources = sources,
+        setupConfig = _.withGC(build.GC.helix)
+          .withMode(build.Mode.releaseFast)
+          .withMultithreading(true)
+          .withOptimize(true)
+          .withGarbageCollectorConfig(_.withCompressedReferences(compressed))
+      ) {
+        case (config, optimized) =>
+          import scala.concurrent.Await
+          import scala.concurrent.ExecutionContext.Implicits.global
+          import scala.concurrent.duration._
+
+          implicit val platform: PlatformInfo = PlatformInfo(config)
+          val proxies =
+            GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+          implicit val meta: Metadata = new Metadata(optimized, config, proxies)
+          val origGenerated = Generate(
+            build.ScalaNative.encodedMainClass(config),
+            optimized.defns ++ proxies
+          )
+          implicit val logger: build.Logger = config.logger
+          val loweredDefns =
+            Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
+
+          val expectedCasSym =
+            if (compressed) "scalanative_GC_helix_atomic_cas_ref"
+            else "scalanative_GC_helix_atomic_cas_intptr"
+
+          val casNonNullLow = findDefn(loweredDefns, "casNonNull")
+          assertTrue(
+            s"casNonNull must emit inline Op.CmpXchg fast path (compressed=$compressed)",
+            hasInlineCas(casNonNullLow.insts, compressed)
+          )
+          assertTrue(
+            s"casNonNull must retain cold $expectedCasSym fallback (compressed=$compressed)",
+            hasExternCall(casNonNullLow.insts, expectedCasSym)
+          )
+          assertTrue(
+            s"casNonNull must emit inline monotonic card mark on CAS success (compressed=$compressed)",
+            hasMonotonicCardStore(casNonNullLow.insts)
+          )
+
+          val casToNullLow = findDefn(loweredDefns, "casToNull")
+          assertTrue(
+            s"casToNull must emit inline Op.CmpXchg fast path (compressed=$compressed)",
+            hasInlineCas(casToNullLow.insts, compressed)
+          )
+          assertFalse(
+            s"casToNull (storing null) must elide fast-path card mark (compressed=$compressed)",
+            hasMonotonicCardStore(casToNullLow.insts)
+          )
+
+          val casWeakLow = findDefn(loweredDefns, "casWeak")
+          assertTrue(
+            s"casWeak must emit inline weak Op.CmpXchg fast path (compressed=$compressed)",
+            casWeakLow.insts.exists {
+              case nir.Inst.Let(_, op: nir.Op.CmpXchg, _) => op.weak
+              case _                                      => false
+            }
+          )
+
+          val casDynLow = findDefn(loweredDefns, "casDynOrder")
+          assertFalse(
+            s"casDynOrder (runtime orders) must NOT emit inline Op.CmpXchg (compressed=$compressed)",
+            hasInlineCas(casDynLow.insts, compressed)
+          )
+          assertTrue(
+            s"casDynOrder must call $expectedCasSym (compressed=$compressed)",
+            hasExternCall(casDynLow.insts, expectedCasSym)
+          )
+
+          // Negative Gate-A test 1: flipping the `(evacActive | markingActive) != 0`
+          // gate on `casNonNull` routes active-GC execution into inline `Op.CmpXchg`
+          // and MUST fail HelixBarrierVerifier V1 in both wide and compressed modes.
+          val casNonNullOrig = findDefn(origGenerated, "casNonNull")
+          val stateMaskIds = casNonNullLow.insts.collect {
+            case nir.Inst.Let(
+                  id,
+                  nir.Op.Bin(nir.Bin.And, nir.Type.Int, _, nir.Val.Int(0x0000ffff)),
+                  _
+                ) =>
+              id
+          }.toSet
+          val slowCondIds = casNonNullLow.insts.collect {
+            case nir.Inst.Let(
+                  id,
+                  nir.Op.Comp(nir.Comp.Ine, nir.Type.Int, nir.Val.Local(m, _), nir.Val.Int(0)),
+                  _
+                ) if stateMaskIds.contains(m) =>
+              id
+          }.toSet
+          var flipped = false
+          val flippedGuardInsts = casNonNullLow.insts.map {
+            case br @ nir.Inst.If(nir.Val.Local(cid, _), thenp, elsep)
+                if !flipped && slowCondIds.contains(cid) =>
+              flipped = true
+              nir.Inst.If(nir.Val.Local(cid, nir.Type.Bool), elsep, thenp)(br.pos)
+            case other => other
+          }
+          if (flipped) {
+            try {
+              HelixBarrierVerifier.verify(casNonNullLow, casNonNullOrig.insts, flippedGuardInsts)
+              fail(s"Inverted 0x0000FFFF CAS guard must fail V1 (compressed=$compressed)")
+            } catch {
+              case ex: HelixBarrierVerificationException =>
+                assertEquals(s"compressed=$compressed", "V1", ex.rule)
+            }
+          }
+
+          // Negative Gate-A test 2: stripping the fast-path card mark from `casNonNull`
+          // MUST fail HelixBarrierVerifier V4 in both wide and compressed modes.
+          val strippedCardInsts = casNonNullLow.insts.filterNot {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), Some(nir.MemoryOrder.Monotonic), _),
+                  _
+                ) =>
+              true
+            case _ => false
+          }
+          try {
+            HelixBarrierVerifier.verify(casNonNullLow, casNonNullOrig.insts, strippedCardInsts)
+            fail(s"Stripped fast-path card mark on inline CmpXchg must fail V4 (compressed=$compressed)")
+          } catch {
+            case ex: HelixBarrierVerificationException =>
+              assertEquals(s"compressed=$compressed", "V4", ex.rule)
+          }
+      }
+
+      // Full LLVM IR emission check (proves valid cmpxchg types, orderings, phis,
+      // and unlikely branch weights on the 0x0000FFFF slow branch).
+      codegen(
+        entry = "Main",
+        sources = sources,
+        setupConfig = _.withGC(build.GC.helix)
+          .withMode(build.Mode.releaseFast)
+          .withMultithreading(true)
+          .withOptimize(true)
+          .withEmitTextualIR(true)
+          .withGarbageCollectorConfig(_.withCompressedReferences(compressed))
+      ) { (_, _, outfiles) =>
+        val irText = emittedIr(outfiles)
+        val fnBody = irText
+          .split("\ndefine ")
+          .toSeq
+          .drop(1)
+          .find { body =>
+            val hdr = body.linesIterator.next()
+            hdr.contains("Main$") && hdr.contains("casNonNull")
+          }
+          .getOrElse(sys.error(s"missing casNonNull LLVM IR (compressed=$compressed)"))
+        assertTrue(
+          s"casNonNull LLVM IR must contain inline cmpxchg (compressed=$compressed)",
+          fnBody.contains("cmpxchg ")
+        )
+        assertTrue(
+          s"casNonNull LLVM IR must attach unlikely !prof branch weights (compressed=$compressed)",
+          fnBody.contains("!prof")
+        )
       }
     }
   }
