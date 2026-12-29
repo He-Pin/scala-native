@@ -5524,7 +5524,10 @@ class HelixLoweringTest extends CodeGenSpec {
         // 6b. A cast of a `BoxedPtr` that cannot succeed jumps to the block that
         //     throws before it registers anything. That block reads the class of
         //     the object and must pass, unless it hands on the object itself.
-        def withFailedCast(passObject: Boolean): Seq[nir.Inst] = {
+        def withFailedCast(
+            passObject: Boolean,
+            passAsSecondParam: Boolean = false
+        ): Seq[nir.Inst] = {
           val entry = esc2Low.insts.head
           val pos = entry.pos
           val scope = nir.ScopeId.TopLevel
@@ -5536,6 +5539,9 @@ class HelixLoweringTest extends CodeGenSpec {
           val cls = nir.Val.Local(nir.Local(990404L), nir.Type.Ptr)
           val from = nir.Val.Local(nir.Local(990405L), nir.Type.Ptr)
           val isNull = nir.Val.Local(nir.Local(990406L), nir.Type.Bool)
+          val jumpArgs =
+            if (passAsSecondParam) Seq(nir.Val.Null, b2Param)
+            else Seq(b2Param, nir.Val.Null)
           Seq(
             entry,
             let(
@@ -5545,7 +5551,7 @@ class HelixLoweringTest extends CodeGenSpec {
             nir.Inst.If(
               isNull,
               nir.Next(restL),
-              nir.Next.Label(failL, Seq(b2Param, nir.Val.Null))
+              nir.Next.Label(failL, jumpArgs)
             )(pos),
             nir.Inst.Label(restL, Seq.empty)(pos)
           ) ++ esc2Low.insts.tail ++ Seq(
@@ -5575,6 +5581,16 @@ class HelixLoweringTest extends CodeGenSpec {
             esc2Low,
             esc2Orig.insts,
             withFailedCast(passObject = true)
+          )
+        }
+        expectRuleFailure(
+          "V5",
+          "A failed cast that passes an unregistered BoxedPtr via a forwarded second block parameter must fail V5"
+        ) {
+          HelixBarrierVerifier.verify(
+            esc2Low,
+            esc2Orig.insts,
+            withFailedCast(passObject = false, passAsSecondParam = true)
           )
         }
 
@@ -6323,9 +6339,11 @@ class HelixLoweringTest extends CodeGenSpec {
            |}
            |final class Context(var value: Int)
            |// The only task: the optimizer puts its body in a method of the library
-           |final class Task(x: Context) extends java.util.TimerTask {
-           |  def run(): Unit =
+           |final class Task(x: Context, z: Context, sink: AtomicReference[Any]) extends java.util.TimerTask {
+           |  def run(): Unit = {
            |    Main.keep(Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(x)))
+           |    sink.set(Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(z)))
+           |  }
            |}
            |
            |object Main {
@@ -6413,7 +6431,7 @@ class HelixLoweringTest extends CodeGenSpec {
            |    println(viaStackLoop(c, x, args.length) + addresses(0) + address.get())
            |    println(swapped(new AtomicReference(x), x, y))
            |    println(asReference(c, x) + shifted(c, x))
-           |    new java.util.Timer(true).schedule(new Task(y), 1L)
+           |    new java.util.Timer(true).schedule(new Task(y, new Context(2), new AtomicReference[Any](null)), 1L)
            |  }
            |}
            |""".stripMargin
@@ -6453,20 +6471,30 @@ class HelixLoweringTest extends CodeGenSpec {
           case _ => false
         }
         def pinsIn(method: String): Int =
-          lowered.collectFirst {
-            case d: nir.Defn.Define
-                if d.name.top == nir.Global.Top("Main$") &&
-                  (d.name.sig.unmangled match {
-                    case nir.Sig.Method(`method`, _, _) => true
-                    case _                              => false
-                  }) =>
-              pins(d)
-          }.getOrElse(sys.error(s"missing lowered method $method"))
+          lowered
+            .collectFirst {
+              case d: nir.Defn.Define
+                  if d.name.top == nir.Global.Top("Main$") &&
+                    (d.name.sig.unmangled match {
+                      case nir.Sig.Method(`method`, _, _) => true
+                      case _                              => false
+                    }) =>
+                pins(d)
+            }
+            .getOrElse(sys.error(s"missing lowered method $method"))
 
         val setup = s"release=$release, compressed=$compressed"
         val keeping = lowered.collect {
           case d: nir.Defn.Define if d.insts.exists {
-                case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(nir.Global.Member(_, sig), _), _), _) =>
+                case nir.Inst.Let(
+                      _,
+                      nir.Op.Call(
+                        _,
+                        nir.Val.Global(nir.Global.Member(_, sig), _),
+                        _
+                      ),
+                      _
+                    ) =>
                   sig.unmangled match {
                     case nir.Sig.Method("keep", _, _) => true
                     case _                            => false
@@ -6477,7 +6505,9 @@ class HelixLoweringTest extends CodeGenSpec {
         }
         // Debug builds look the method up first
         assertEquals(s"$setup: callers of keep", release, keeping.nonEmpty)
-        keeping.foreach(d => assertEquals(s"$setup: ${d.name.show}", 1, pins(d)))
+        keeping.foreach(d =>
+          assertEquals(s"$setup: ${d.name.show}", 2, pins(d))
+        )
         // Where the address is taken: debug builds do not inline the helper
         val expected =
           if (release)
@@ -6506,10 +6536,13 @@ class HelixLoweringTest extends CodeGenSpec {
               "captured" -> 1
             )
         expected.foreach {
-          case (method, count) => assertEquals(s"$method, $setup", count, pinsIn(method))
+          case (method, count) =>
+            assertEquals(s"$method, $setup", count, pinsIn(method))
         }
         // Without inlining, the address passed to `memcpy` leaves in a `Ptr`
-        val unaffected = Seq("element", "compared", "swapped") ++ (if (release) Some("copied") else None)
+        val unaffected =
+          Seq("element", "compared", "swapped") ++ (if (release) Some("copied")
+                                                    else None)
         unaffected.foreach { method =>
           assertEquals(s"$method, $setup", 0, pinsIn(method))
         }
