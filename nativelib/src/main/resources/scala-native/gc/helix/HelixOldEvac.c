@@ -1477,10 +1477,20 @@ static void helix_clearOldMetadataRegionRange(HelixHeap *heap,
 
     HelixBitmap_ClearAlignedRange(&heap->liveBitmap, startG, endG);
     HelixBitmap_ClearAlignedRange(&heap->scannedBitmap, startG, endG);
-    memset((void *)(heap->spanQueueState + startS), 0,
-           spans * sizeof(*heap->spanQueueState));
+#if defined(HELIX_SIMD_TSAN)
+    for (size_t s = startS; s < startS + spans; s++) {
+        if (atomic_load_explicit(&heap->spanQueueState[s],
+                                 memory_order_relaxed) != 0U) {
+            atomic_store_explicit(&heap->spanQueueState[s], 0U,
+                                  memory_order_relaxed);
+        }
+    }
+#else
+    HelixSimd_ClearIfDirtyRange((void *)(heap->spanQueueState + startS),
+                                spans * sizeof(*heap->spanQueueState));
+#endif
     HelixCRDT_ClearCardRange(&heap->crdt, startC, endC);
-    memset(heap->oldGroupDeltaSnap + startC, 0, cards);
+    HelixSimd_ClearIfDirtyRange(heap->oldGroupDeltaSnap + startC, cards);
     if (heap->oldDeltaBundle.words != NULL && endC > startC) {
         // Clear 64-card (32 KiB) bundle bits whose entire 64-card span lies
         // inside [startC, endC). Exact 1:1 for all regionSize >= 32 KiB; on
@@ -1503,18 +1513,21 @@ static void helix_clearOldMetadataRegionRange(HelixHeap *heap,
             }
         }
     }
-    memset(heap->oldGroupDrainCards + startC, 0, cards);
-    memset(heap->oldGroupCardSnapshot + startC, 0, cards);
+    HelixSimd_ClearIfDirtyRange(heap->oldGroupDrainCards + startC, cards);
+    HelixSimd_ClearIfDirtyRange(heap->oldGroupCardSnapshot + startC, cards);
 #if defined(HELIX_SIMD_TSAN)
     // Under TSan, zero `oldDeltaCards` via relaxed atomic byte stores so any
     // theoretical late mutator write that observed `oldGcActive == true` from
     // the previous Old GC remains strictly atomic-vs-atomic race-free.
     for (size_t c = startC; c < endC; c++) {
-        atomic_store_explicit((_Atomic(uint8_t) *)&heap->oldDeltaCards[c], 0,
-                              memory_order_relaxed);
+        if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
+                                 memory_order_relaxed) != 0U) {
+            atomic_store_explicit((_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
+                                  0, memory_order_relaxed);
+        }
     }
 #else
-    memset(heap->oldDeltaCards + startC, 0, cards);
+    HelixSimd_ClearIfDirtyRange(heap->oldDeltaCards + startC, cards);
 #endif
 }
 
@@ -2209,14 +2222,39 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                                       committedGranules);
     }
     if (UNLIKELY(committedSpans > preSpans)) {
-        memset((void *)(heap->spanQueueState + preSpans), 0,
-               (committedSpans - preSpans) * sizeof(*heap->spanQueueState));
+#if defined(HELIX_SIMD_TSAN)
+        for (size_t s = preSpans; s < committedSpans; s++) {
+            if (atomic_load_explicit(&heap->spanQueueState[s],
+                                     memory_order_relaxed) != 0U) {
+                atomic_store_explicit(&heap->spanQueueState[s], 0U,
+                                      memory_order_relaxed);
+            }
+        }
+#else
+        HelixSimd_ClearIfDirtyRange((void *)(heap->spanQueueState + preSpans),
+                                    (committedSpans - preSpans) *
+                                        sizeof(*heap->spanQueueState));
+#endif
     }
     if (UNLIKELY(committedCards > preCards)) {
+        size_t deltaCardsLen = committedCards - preCards;
         HelixCRDT_ClearCardRange(&heap->crdt, preCards, committedCards);
-        memset(heap->oldDeltaCards + preCards, 0, committedCards - preCards);
-        memset(heap->oldGroupDeltaSnap + preCards, 0,
-               committedCards - preCards);
+#if defined(HELIX_SIMD_TSAN)
+        for (size_t c = preCards; c < committedCards; c++) {
+            if (atomic_load_explicit(
+                    (_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
+                    memory_order_relaxed) != 0U) {
+                atomic_store_explicit(
+                    (_Atomic(uint8_t) *)&heap->oldDeltaCards[c], 0,
+                    memory_order_relaxed);
+            }
+        }
+#else
+        HelixSimd_ClearIfDirtyRange(heap->oldDeltaCards + preCards,
+                                    deltaCardsLen);
+#endif
+        HelixSimd_ClearIfDirtyRange(heap->oldGroupDeltaSnap + preCards,
+                                    deltaCardsLen);
         if (heap->oldDeltaBundle.words != NULL) {
             size_t preB = (preCards + 63U) >> 6;
             size_t commB = (committedCards + 63U) >> 6;
@@ -2225,10 +2263,10 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                 HelixBitmap_ClearBitAtomic(&heap->oldGroupDeltaBundleSnap, b);
             }
         }
-        memset(heap->oldGroupDrainCards + preCards, 0,
-               committedCards - preCards);
-        memset(heap->oldGroupCardSnapshot + preCards, 0,
-               committedCards - preCards);
+        HelixSimd_ClearIfDirtyRange(heap->oldGroupDrainCards + preCards,
+                                    deltaCardsLen);
+        HelixSimd_ClearIfDirtyRange(heap->oldGroupCardSnapshot + preCards,
+                                    deltaCardsLen);
     }
 
     for (uint32_t i = 0; i < committed; i++) {

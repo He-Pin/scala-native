@@ -32,18 +32,30 @@ static inline void HelixCRDT_Init(HelixCRDT *crdt, void *memory,
     crdt->cardCount = cardCount;
 }
 
-static inline void HelixCRDT_ClearAll(HelixCRDT *crdt) {
-    if (crdt->entries != NULL && crdt->cardCount > 0) {
-        memset((void *)crdt->entries, 0, crdt->cardCount * sizeof(uint32_t));
-    }
-}
-
 static inline void HelixCRDT_ClearCardRange(HelixCRDT *crdt, size_t startCard,
                                             size_t endCard) {
+    if (crdt->entries == NULL)
+        return;
     if (endCard > crdt->cardCount)
         endCard = crdt->cardCount;
+    if (startCard >= endCard)
+        return;
+#if defined(HELIX_SIMD_ATOMIC_FALLBACK)
     for (size_t i = startCard; i < endCard; i++) {
-        atomic_store_explicit(&crdt->entries[i], 0U, memory_order_relaxed);
+        if (atomic_load_explicit(&crdt->entries[i], memory_order_relaxed) !=
+            0U) {
+            atomic_store_explicit(&crdt->entries[i], 0U, memory_order_relaxed);
+        }
+    }
+#else
+    HelixSimd_ClearIfDirtyRange((void *)(crdt->entries + startCard),
+                                (endCard - startCard) * sizeof(uint32_t));
+#endif
+}
+
+static inline void HelixCRDT_ClearAll(HelixCRDT *crdt) {
+    if (crdt->entries != NULL && crdt->cardCount > 0) {
+        HelixCRDT_ClearCardRange(crdt, 0U, crdt->cardCount);
     }
 }
 

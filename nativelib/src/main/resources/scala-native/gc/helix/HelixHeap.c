@@ -6224,7 +6224,17 @@ void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
     uint8_t *activeCards = atomic_load_explicit(
         (_Atomic(uint8_t *) *)&heap->cardTable, memory_order_acquire);
     if (activeCards != NULL) {
-        memset(&activeCards[startCard], 0, cardsPerRegion);
+#if defined(HELIX_SIMD_TSAN)
+        for (size_t c = startCard; c < startCard + cardsPerRegion; c++) {
+            if (atomic_load_explicit((_Atomic(uint8_t) *)&activeCards[c],
+                                     memory_order_relaxed) != 0U) {
+                atomic_store_explicit((_Atomic(uint8_t) *)&activeCards[c], 0U,
+                                      memory_order_relaxed);
+            }
+        }
+#else
+        HelixSimd_ClearIfDirtyRange(&activeCards[startCard], cardsPerRegion);
+#endif
     }
     // Every auxiliary card-table buffer must remain zero-invariant for a
     // reclaimed region: O(1) table swaps rotate these buffers into the active
@@ -6234,7 +6244,7 @@ void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
         uint8_t *cardSnap = atomic_load_explicit(
             (_Atomic(uint8_t *) *)&heap->cardSnapshot, memory_order_acquire);
         if (cardSnap != NULL) {
-            memset(&cardSnap[startCard], 0, cardsPerRegion);
+            HelixSimd_ClearIfDirtyRange(&cardSnap[startCard], cardsPerRegion);
         }
     }
     if (UNLIKELY(clearOldTables) && HelixHeap_HasOldMetadata(heap)) {
@@ -6242,24 +6252,35 @@ void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
             (_Atomic(uint8_t *) *)&heap->oldGroupDrainCards,
             memory_order_acquire);
         if (drainCards != NULL) {
-            memset(&drainCards[startCard], 0, cardsPerRegion);
+            HelixSimd_ClearIfDirtyRange(&drainCards[startCard], cardsPerRegion);
         }
         uint8_t *oldCardSnap = atomic_load_explicit(
             (_Atomic(uint8_t *) *)&heap->oldGroupCardSnapshot,
             memory_order_acquire);
         if (oldCardSnap != NULL) {
-            memset(&oldCardSnap[startCard], 0, cardsPerRegion);
+            HelixSimd_ClearIfDirtyRange(&oldCardSnap[startCard],
+                                        cardsPerRegion);
         }
         uint8_t *deltaCards = atomic_load_explicit(
             (_Atomic(uint8_t *) *)&heap->oldDeltaCards, memory_order_acquire);
         if (deltaCards != NULL) {
-            memset(&deltaCards[startCard], 0, cardsPerRegion);
+#if defined(HELIX_SIMD_TSAN)
+            for (size_t c = startCard; c < startCard + cardsPerRegion; c++) {
+                if (atomic_load_explicit((_Atomic(uint8_t) *)&deltaCards[c],
+                                         memory_order_relaxed) != 0U) {
+                    atomic_store_explicit((_Atomic(uint8_t) *)&deltaCards[c],
+                                          0U, memory_order_relaxed);
+                }
+            }
+#else
+            HelixSimd_ClearIfDirtyRange(&deltaCards[startCard], cardsPerRegion);
+#endif
         }
         uint8_t *deltaSnap =
             atomic_load_explicit((_Atomic(uint8_t *) *)&heap->oldGroupDeltaSnap,
                                  memory_order_acquire);
         if (deltaSnap != NULL) {
-            memset(&deltaSnap[startCard], 0, cardsPerRegion);
+            HelixSimd_ClearIfDirtyRange(&deltaSnap[startCard], cardsPerRegion);
         }
         if (heap->liveBitmap.words != NULL) {
             HelixBitmap_ClearAlignedRange(&heap->liveBitmap, startGranule,
@@ -6272,8 +6293,19 @@ void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
         if (heap->spanQueueState != NULL) {
             size_t startSpan = HelixHeap_SpanIndex(heap, base);
             size_t spansPerRegion = heap->regionSize >> HELIX_SPAN_SHIFT;
-            memset((void *)(heap->spanQueueState + startSpan), 0,
-                   spansPerRegion * sizeof(*heap->spanQueueState));
+#if defined(HELIX_SIMD_TSAN)
+            for (size_t s = startSpan; s < startSpan + spansPerRegion; s++) {
+                if (atomic_load_explicit(&heap->spanQueueState[s],
+                                         memory_order_relaxed) != 0U) {
+                    atomic_store_explicit(&heap->spanQueueState[s], 0U,
+                                          memory_order_relaxed);
+                }
+            }
+#else
+            HelixSimd_ClearIfDirtyRange(
+                (void *)(heap->spanQueueState + startSpan),
+                spansPerRegion * sizeof(*heap->spanQueueState));
+#endif
         }
         if (heap->crdt.entries != NULL) {
             HelixCRDT_ClearCardRange(&heap->crdt, startCard,
