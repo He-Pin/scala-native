@@ -1654,6 +1654,72 @@ void HelixBarrier_WriteFailedCasExpected(HelixHeap *heap, void *expectedSlot,
     atomic_store_explicit(expAtm, witnessVal, memory_order_relaxed);
 }
 
+// Cold failure-path canonicalizer shared by wide (`atomic_cas_intptr`) and
+// compressed (`atomic_cas_ref`) reference CAS. Preserves zero `evac_active`
+// reads on the success hot path while symmetrically canonicalizing BOTH the
+// observed slot `witnessVal` (self-healing in-heap `*slot` when possible) AND a
+// stale `origExpected` (`slot = NULL`) during concurrent evacuation.
+// PITFALL: Retries ONLY on strict forward progress (`nextTarget !=
+// curTargetExpected` or an in-heap `witnessVal` that forwarded/self-healed).
+// Never retry unconditionally on `weak` (which would spin unboundedly on
+// spurious LL/SC failures or unmovable pinned objects).
+HelixCasResolveResult HelixBarrier_ResolveCasMismatchCold(
+    HelixHeap *heap, void *slot, bool isWideSlot, uintptr_t origExpected,
+    uintptr_t curTargetExpected, uintptr_t witnessVal) {
+    HelixCasResolveResult res;
+    res.canonicalWitness = witnessVal;
+    res.nextTargetExpected = curTargetExpected;
+    res.shouldRetry = false;
+
+    if (LIKELY(atomic_load_explicit(
+                   (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
+                   memory_order_acquire) == 0)) {
+        return res;
+    }
+
+    uintptr_t resolvedWitness = witnessVal;
+    if (witnessVal != 0U && HelixHeap_ContainsAddr(heap, witnessVal)) {
+        uint32_t wIdx = HelixHeap_RegionIndex(heap, witnessVal);
+        if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[wIdx],
+                                 memory_order_acquire) != HELIX_CSET_NONE) {
+            void *r = isWideSlot ? scalanative_GC_helix_load_barrier_wide(
+                                       (void *)witnessVal, slot)
+                                 : scalanative_GC_helix_load_barrier(
+                                       (void *)witnessVal, slot);
+            resolvedWitness = (uintptr_t)r;
+        }
+    }
+    res.canonicalWitness = resolvedWitness;
+
+    uintptr_t canonicalExpected = origExpected;
+    if (origExpected != 0U && HelixHeap_ContainsAddr(heap, origExpected)) {
+        uint32_t eIdx = HelixHeap_RegionIndex(heap, origExpected);
+        if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[eIdx],
+                                 memory_order_acquire) != HELIX_CSET_NONE) {
+            void *r = isWideSlot ? scalanative_GC_helix_load_barrier_wide(
+                                       (void *)origExpected, NULL)
+                                 : scalanative_GC_helix_load_barrier(
+                                       (void *)origExpected, NULL);
+            canonicalExpected = (uintptr_t)r;
+        }
+    }
+
+    if (resolvedWitness == canonicalExpected) {
+        bool inHeapSlot = HelixHeap_ContainsPtr(heap, slot);
+        // For in-heap slots, LVB self-healed `*slot` toward
+        // `canonicalExpected`; for off-heap/static slots, LVB leaves `*slot`
+        // untouched (`witnessVal`), so target `witnessVal` directly to complete
+        // CAS in one retry.
+        uintptr_t nextTarget = inHeapSlot ? canonicalExpected : witnessVal;
+        if (nextTarget != curTargetExpected ||
+            (inHeapSlot && resolvedWitness != witnessVal)) {
+            res.nextTargetExpected = nextTarget;
+            res.shouldRetry = true;
+        }
+    }
+    return res;
+}
+
 NOINLINE bool scalanative_GC_helix_atomic_cas_intptr(void *slot,
                                                      intptr_t *expectedPtr,
                                                      intptr_t desired,
@@ -1684,8 +1750,9 @@ NOINLINE bool scalanative_GC_helix_atomic_cas_intptr(void *slot,
         }
     }
 
+    uintptr_t curTargetExpected = (uintptr_t)origExpected;
     for (;;) {
-        intptr_t curExpected = origExpected;
+        intptr_t curExpected = (intptr_t)curTargetExpected;
         bool ok = weak ? atomic_compare_exchange_weak_explicit(
                              atm, &curExpected, desired, onSucc, onFail)
                        : atomic_compare_exchange_strong_explicit(
@@ -1698,32 +1765,16 @@ NOINLINE bool scalanative_GC_helix_atomic_cas_intptr(void *slot,
             return true;
         }
 
-        // Check if CAS failed only because `*atm` held a stale From-Space ref
-        // whose To-Space copy equals `origExpected`.
-        void *witness = (void *)(uintptr_t)curExpected;
-        if (UNLIKELY(atomic_load_explicit(
-                         (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
-                         memory_order_acquire) != 0) &&
-            witness != NULL && HelixHeap_ContainsPtr(heap, witness)) {
-            uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)witness);
-            if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
-                                     memory_order_acquire) != HELIX_CSET_NONE) {
-                void *resolved =
-                    scalanative_GC_helix_load_barrier_wide(witness, slot);
-                if ((intptr_t)(uintptr_t)resolved == origExpected) {
-                    // Self-heal succeeded or resolved to origExpected: retry
-                    // CAS!
-                    continue;
-                }
-                HelixBarrier_WriteFailedCasExpected(heap, expectedPtr,
-                                                    (uintptr_t)origExpected,
-                                                    (uintptr_t)resolved);
-                return false;
-            }
+        HelixCasResolveResult res = HelixBarrier_ResolveCasMismatchCold(
+            heap, slot, true, (uintptr_t)origExpected, curTargetExpected,
+            (uintptr_t)curExpected);
+        if (res.shouldRetry) {
+            curTargetExpected = res.nextTargetExpected;
+            continue;
         }
 
         HelixBarrier_WriteFailedCasExpected(
-            heap, expectedPtr, (uintptr_t)origExpected, (uintptr_t)curExpected);
+            heap, expectedPtr, (uintptr_t)origExpected, res.canonicalWitness);
         return false;
     }
 }
