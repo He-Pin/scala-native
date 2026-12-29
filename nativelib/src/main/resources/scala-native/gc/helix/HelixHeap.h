@@ -2422,6 +2422,7 @@ bool HelixHeap_ShouldEnableThp(size_t maxHeapSize, size_t regionSize,
 bool HelixHeap_ShouldEnableSubRegionThpCoalesce(size_t maxHeapSize,
                                                 size_t regionSize,
                                                 long thpEnvValue);
+bool HelixHeap_LinuxThpDefragIsSync(const char *buf, size_t len);
 
 static inline bool HelixHeap_ResolveThpMapping(size_t size, size_t alignment,
                                                size_t pageSize, bool thpEnabled,

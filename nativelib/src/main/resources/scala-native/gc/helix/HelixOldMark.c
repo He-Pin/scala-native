@@ -1431,15 +1431,40 @@ void helix_workerOldResolveYoungRoots(HelixHeap *heap) {
     HelixLiveBytesCache_Init(&liveCache);
 
     uintptr_t lastWord = 0U;
+    const uintptr_t heapBase = heap->heapBase;
+    const size_t heapSpan = heap->heapMaxBytes;
     HelixWorkChunk *chunk;
     while ((chunk = HelixWorkQueue_PopChunk(&heap->oldMarkRawYoungRoots)) !=
            NULL) {
-        for (size_t i = 0; i < chunk->count; i++) {
+        const size_t cnt = chunk->count;
+        for (size_t i = 0; i < cnt; i++) {
+            if (i + 8U < cnt) {
+                uintptr_t pfW = (uintptr_t)chunk->items[i + 8U];
+                if (pfW - heapBase < heapSpan) {
+                    size_t pfG = (size_t)((pfW - heapBase) >>
+                                          HELIX_BITMAP_GRANULARITY_SHIFT);
+                    HelixSwar_PrefetchReadL1(&heap->liveBitmap.words[pfG >> 6]);
+                    HelixSwar_PrefetchReadL1(
+                        &heap->allocBitmap.words[pfG >> 6]);
+                }
+            }
             uintptr_t word = (uintptr_t)chunk->items[i];
             if (word == lastWord) {
                 continue;
             }
             lastWord = word;
+            // Fast already-marked short-circuit: `liveBitmap` bits are only
+            // ever set at exact pre-TAMS object base addresses, so an aligned
+            // word already marked live skips FindObjectContaining + header/RTTI
+            // verification completely.
+            if ((word & ~HELIX_ALLOC_ALIGNMENT_MASK) == 0U &&
+                (word - heapBase) < heapSpan &&
+                HelixBitmap_TestRelaxed(
+                    &heap->liveBitmap,
+                    (size_t)((word - heapBase) >>
+                             HELIX_BITMAP_GRANULARITY_SHIFT))) {
+                continue;
+            }
             // The words lie below the TAMS, where no mutator allocates any
             // more, so the object starts found on the way can be recorded.
             // Otherwise each lookup would walk its TLAB slice again.
@@ -1938,8 +1963,21 @@ void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId) {
             end = st->specialCount;
         }
         for (size_t i = start; i < end; i++) {
-            if (i + 12U < end && specialEntries[i + 12U].obj != NULL) {
-                HelixSwar_PrefetchReadL1(specialEntries[i + 12U].obj);
+            if (i + 12U < end) {
+                Object *p12 = specialEntries[i + 12U].obj;
+                if (p12 != NULL && HelixHeap_ContainsPtr(heap, p12)) {
+                    HelixSwar_PrefetchReadL1(p12);
+                    size_t g12 = HelixHeap_GranuleIndex(heap, (uintptr_t)p12);
+                    HelixSwar_PrefetchReadL1(
+                        &heap->allocBitmap.words[g12 >> 6]);
+                    HelixSwar_PrefetchReadL1(&heap->liveBitmap.words[g12 >> 6]);
+                }
+            }
+            if (i + 4U < end) {
+                HelixSpecialEntry *e4 = &specialEntries[i + 4U];
+                if (e4->oldMarkScannedHandle != NULL) {
+                    HelixSwar_PrefetchReadL1(e4->oldMarkScannedHandle);
+                }
             }
             HelixSpecialEntry *entry = &specialEntries[i];
             Object *obj = entry->obj;

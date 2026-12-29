@@ -510,6 +510,88 @@ void verifyStartupLazyInvariantsImmediatelyAfterInit(void) {
 #else
         assert(!HelixHeap_ShouldEnableThp(128ULL << 20, 2ULL << 20, 1L));
 #endif
+        const char *madv = "always defer defer+madvise [madvise] never\n";
+        const char *alw = "[always] defer defer+madvise madvise never\n";
+        const char *dm = "always defer [defer+madvise] madvise never\n";
+        const char *def = "always [defer] defer+madvise madvise never\n";
+        const char *nev = "always defer defer+madvise madvise [never]\n";
+        assert(HelixHeap_LinuxThpDefragIsSync(madv, strlen(madv)));
+        assert(HelixHeap_LinuxThpDefragIsSync(alw, strlen(alw)));
+        assert(HelixHeap_LinuxThpDefragIsSync(dm, strlen(dm)));
+        assert(!HelixHeap_LinuxThpDefragIsSync(def, strlen(def)));
+        assert(!HelixHeap_LinuxThpDefragIsSync(nev, strlen(nev)));
+        assert(!HelixHeap_LinuxThpDefragIsSync(NULL, 0U));
+        assert(!HelixHeap_LinuxThpDefragIsSync("[madvise", 8U));
+    }
+    // Verify L1 read-only Init-Group filter bitmap construction
+    // (`HelixRoots_BuildReadOnlyOldGroupBits`): skips empty groups, includes
+    // unpinned Group-g singletons + 4x Super-Region spans + RAW_PTR regions,
+    // and excludes other groups and already-pinned regions.
+    {
+        HelixHeap fakeHeap;
+        memset(&fakeHeap, 0, sizeof(fakeHeap));
+        HelixRegion regs[16];
+        memset(regs, 0, sizeof(regs));
+        atomic_uint_fast64_t rawBmp[1];
+        atomic_uint_fast64_t oldBmp[1];
+        atomic_init(&rawBmp[0], 0ULL);
+        atomic_init(&oldBmp[0], 0ULL);
+        fakeHeap.regions = regs;
+        fakeHeap.rawPtrRegionBitmap = rawBmp;
+        fakeHeap.oldRegionBitmap = oldBmp;
+
+        for (uint32_t i = 0U; i < 16U; i++) {
+            atomic_init(&regs[i].state, HELIX_REGION_FREE);
+            atomic_init(&regs[i].groupId, -1);
+            atomic_init(&regs[i].cyclePinned, HELIX_CYCLE_PIN_NONE);
+            atomic_init(&regs[i].permanentPinCount, 0U);
+            atomic_init(&regs[i].transientPinCount, 0U);
+            atomic_init(&regs[i].regionFlags, 0U);
+        }
+        uint64_t bits[1] = {UINT64_MAX};
+        assert(!HelixRoots_BuildReadOnlyOldGroupBits(&fakeHeap, 16U, 0, bits));
+        assert(bits[0] == 0ULL);
+
+        // Region 1: unpinned Old in group 0
+        atomic_store(&regs[1].state, HELIX_REGION_OLD);
+        atomic_store(&regs[1].groupId, 0);
+        // Region 2: pinned Old in group 0 (must be excluded)
+        atomic_store(&regs[2].state, HELIX_REGION_OLD);
+        atomic_store(&regs[2].groupId, 0);
+        atomic_store(&regs[2].permanentPinCount, 1U);
+        // Region 3: unpinned Old in group 1 (must be excluded for group 0)
+        atomic_store(&regs[3].state, HELIX_REGION_OLD);
+        atomic_store(&regs[3].groupId, 1);
+        // Regions 4..7: 4x Super-Region in group 0 (groupPlan lists head=4)
+        for (uint32_t k = 0U; k < 4U; k++) {
+            atomic_store(&regs[4U + k].state, HELIX_REGION_OLD);
+            atomic_store(&regs[4U + k].groupId, 0);
+            atomic_store(&regs[4U + k].regionFlags,
+                         k == 0U ? HELIX_REGION_FLAG_SUPER_HEAD
+                                 : HELIX_REGION_FLAG_SUPER_CONT);
+        }
+        regs[4].humongousSpan = 4U;
+        // Region 10: active RAW_PTR region (must always be included)
+        atomic_store(&regs[10].state, HELIX_REGION_OLD);
+        atomic_store(&regs[10].regionFlags, HELIX_REGION_FLAG_RAW_PTR);
+        atomic_store(&rawBmp[0], (1ULL << 10U));
+        atomic_store(&oldBmp[0], (1ULL << 1U) | (1ULL << 2U) | (1ULL << 3U) |
+                                     (0xFULL << 4U) | (1ULL << 10U));
+
+        uint32_t grp0Ids[2] = {1U, 4U};
+        fakeHeap.groupPlan.groupCount = 1U;
+        fakeHeap.groupPlan.groups[0].regionIds = grp0Ids;
+        fakeHeap.groupPlan.groups[0].count = 2U;
+
+        assert(HelixRoots_BuildReadOnlyOldGroupBits(&fakeHeap, 16U, 0, bits));
+        uint64_t expected = (1ULL << 1U) | (0xFULL << 4U) | (1ULL << 10U);
+        assert(bits[0] == expected);
+        (void)expected;
+
+        // Fallback when groupPlan is empty scans oldRegionBitmap accurately.
+        fakeHeap.groupPlan.groupCount = 0U;
+        assert(HelixRoots_BuildReadOnlyOldGroupBits(&fakeHeap, 16U, 1, bits));
+        assert(bits[0] == ((1ULL << 3U) | (1ULL << 10U)));
     }
     // Verify CPU-affinity & fallback stripe selection plus 8/16 MiB pthread
     // stack stride spread for evacCopierStripes (guards against 1-2 stripe

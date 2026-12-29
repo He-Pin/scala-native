@@ -25,12 +25,13 @@ typedef enum HelixRootFilter {
     // Init-Group-g STW: only unpinned HELIX_REGION_OLD regions belonging to
     // `filterGroupId` are candidates for Group g's CSet.
     HELIX_ROOT_FILTER_OLD_GROUP = 2,
-    // Init-Old-Mark STW: resolve HELIX_BM_FULL Old & Humongous roots in O(1)
-    // inside STW, and defer raw pointer words hitting unmaterialized
-    // (HELIX_BM_ANCHORS_ONLY) Young/Survivor regions onto
+    // Init-Old-Mark STW: capture raw pre-TAMS root words onto
     // `heap->oldMarkRawYoungRoots` for parallel resolution immediately after
-    // STW release (while `youngGcBlocked == true` keeps Young regions
-    // fixed). Eliminates 64 KiB Young TLAB linear walks inside Init-Old-Mark.
+    // STW release while `youngGcBlocked == true` keeps all pre-TAMS regions
+    // fixed (and SATB pre-write barriers protect concurrent mutations). Under
+    // shadow checkmark verification (`checkmarkEnabled`), BM_FULL Old/Humongous
+    // roots continue resolving eagerly inside STW for the pre-release t=0
+    // checkmark filter.
     HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG = 3,
 } HelixRootFilter;
 

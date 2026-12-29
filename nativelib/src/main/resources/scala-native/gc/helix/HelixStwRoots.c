@@ -13,8 +13,10 @@
 static void helix_scanObjectConservativeFieldsEx(
     HelixHeap *heap, Object *obj, uint32_t committed, bool pinRegions,
     bool allowObjectTracer, bool skipAboveTams, bool trackMovableRawPtr,
-    uint8_t rawPtrFollowDepth, uint8_t pinnedTenureAge, HelixRootFilter filter,
-    int32_t filterGroupId, HelixRootObjectCallback onObj, void *userCtx,
+    bool deferAllOldMarkRoots, uint8_t rawPtrFollowDepth,
+    uint8_t pinnedTenureAge, HelixRootFilter filter, int32_t filterGroupId,
+    const uint64_t *groupBits, uintptr_t *seenWords,
+    HelixRootObjectCallback onObj, void *userCtx,
     HelixLocalStack *rawYoungStack, bool *outScannedAnyRange,
     bool *outHitYoungGen, uint64_t *outScannedBytes);
 
@@ -39,10 +41,10 @@ static inline void helixPinRawPtrFromSpecialWord(SpecialScanCtx *ctx,
             helix_scanObjectConservativeFieldsEx(
                 ctx->heap, bp, ctx->committed, /*pinRegions=*/true,
                 /*allowObjectTracer=*/false, /*skipAboveTams=*/false,
-                /*trackMovableRawPtr=*/false,
+                /*trackMovableRawPtr=*/false, /*deferAllOldMarkRoots=*/false,
                 (uint8_t)(ctx->rawPtrFollowDepth + 1U), 0U, ctx->filter,
-                ctx->filterGroupId, NULL, NULL, NULL, NULL, outHitYoung,
-                &ctx->scannedBytes);
+                ctx->filterGroupId, ctx->groupBits, NULL, NULL, NULL, NULL,
+                NULL, outHitYoung, &ctx->scannedBytes);
         }
     }
 }
@@ -67,26 +69,41 @@ static inline void scanSpecialWordGeneral(SpecialScanCtx *ctx, uintptr_t w) {
         }
     }
     if (ctx->filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) {
+        if (ctx->seenWords != NULL) {
+            size_t slot = ((size_t)(w >> HELIX_ALLOC_ALIGNMENT_SHIFT) ^
+                           (size_t)(w >> (HELIX_ALLOC_ALIGNMENT_SHIFT + 8U))) &
+                          (HELIX_STW_OLD_MARK_SEEN_SLOTS - 1U);
+            if (ctx->seenWords[slot] == w) {
+                return;
+            }
+            ctx->seenWords[slot] = w;
+        }
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
             &r->state, memory_order_relaxed);
         if (HelixRegion_IsInactiveState(st)) {
             return;
         }
-        // Defer unmaterialized Young regions to `rawYoungStack` outside STW;
-        // materialized (`HELIX_BM_FULL`) Young/Old/Humongous regions (or
-        // fallback callers with `rawYoungStack == NULL`) fall through to
-        // `HelixHeap_FindObjectContaining` + `onObj` (note
-        // `helixRootFilterSkipRegion` is a no-op for `OLD_MARK_DEFER_YOUNG`
-        // since `pinRegions == false && hasOnObj == true`).
-        if ((st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) &&
-            atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
-                HELIX_BM_FULL &&
-            ctx->rawYoungStack != NULL) {
+        // Defer pre-TAMS root words to `rawYoungStack` for parallel resolution
+        // immediately after STW release while `youngGcBlocked == true` keeps
+        // all pre-TAMS regions fixed. When shadow checkmark verification is
+        // active (`!deferAllOldMarkRoots`), only unmaterialized Young regions
+        // are deferred so `CheckmarkFilterPostInitRootsSTW` sees BM_FULL roots
+        // eagerly in `liveBitmap`.
+        if (ctx->rawYoungStack != NULL &&
+            (ctx->deferAllOldMarkRoots ||
+             ((st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) &&
+              atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
+                  HELIX_BM_FULL))) {
             uintptr_t tams =
                 atomic_load_explicit(&r->tams, memory_order_relaxed);
             if (w < tams) {
                 HelixLocalStack_Push(ctx->rawYoungStack, (void *)w);
             }
+            return;
+        }
+        if (!ctx->pinRegions && (w & ~HELIX_ALLOC_ALIGNMENT_MASK) == 0U &&
+            HelixBitmap_TestRelaxed(&heap->liveBitmap,
+                                    HelixHeap_GranuleIndex(heap, w))) {
             return;
         }
     } else if (helixRootFilterSkipRegion(r, ctx->filter, ctx->filterGroupId,
@@ -136,19 +153,33 @@ NO_SANITIZE void helix_scanSpecialConservativeRange(void *rawCtx, void *low,
     HelixRegion *const regions = heap->regions;
 
     // Fast path for Init-Young STW (`YOUNG_ONLY + pinRegions + onObj == NULL`):
-    // 8-wide 64B cache-line SIMD in-heap filtering + streaming prefetch + O(1)
-    // `w < r->top` direct-pinning (avoids 64 KiB Young TLAB walks). CRITICAL
-    // SOUNDNESS RULE: record `hitYoungGen` BEFORE checking
-    // `HelixRegion_IsPinned(r)` so Coroutine B sharing a pinned Young region
-    // with Coroutine A NEVER caches `youngCleanHandle`, and follow any
-    // stack-ephemeral `BoxedPtr` in a `HELIX_REGION_FLAG_RAW_PTR` region to
-    // pin its target Young/Survivor region as well.
+    // 8-wide 64B cache-line SIMD in-heap filtering + L1 region-bitmap prefilter
+    // (`youngRegionBitmap | rawPtrRegionBitmap`) + O(1) `w < r->top` pinning.
+    // PITFALL: MUST filter with `(youngRegionBitmap | rawPtrRegionBitmap)`
+    // (which INCLUDES already-pinned Young/Survivor regions) and NEVER with
+    // `stwYoungRootBitmap` (which skips pinned regions): Coroutine B sharing a
+    // pinned Young region with Coroutine A MUST still record `hitYoungGen` and
+    // `HELIX_REGION_FLAG_YOUNG_VT_PIN` so it NEVER falsely caches
+    // `youngCleanHandle`. Also follow any stack-ephemeral `BoxedPtr` in a
+    // `HELIX_REGION_FLAG_RAW_PTR` region to pin its target Young/Survivor.
     if (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY && ctx->pinRegions &&
         ctx->onObj == NULL && !ctx->skipAboveTams) {
+        const atomic_uint_fast64_t *const youngBmp = heap->youngRegionBitmap;
+        const atomic_uint_fast64_t *const rawBmp = heap->rawPtrRegionBitmap;
+        const bool useYoungOrRawBmp = (youngBmp != NULL && rawBmp != NULL);
         HELIX_SIMD_FOR_EACH_HEAP_WORD(cur, end, heapBase, heapSpan, w, {
             uint32_t rIdx = (uint32_t)((w - heapBase) >> regionShift);
             if (rIdx >= committed)
                 continue;
+            if (LIKELY(useYoungOrRawBmp)) {
+                size_t wi = (size_t)rIdx >> 6;
+                uint64_t bits =
+                    atomic_load_explicit(&youngBmp[wi], memory_order_relaxed) |
+                    atomic_load_explicit(&rawBmp[wi], memory_order_relaxed);
+                if (((bits >> (rIdx & 63u)) & 1ULL) == 0ULL) {
+                    continue;
+                }
+            }
             HelixRegion *r = &regions[rIdx];
             HelixRegionState st = (HelixRegionState)atomic_load_explicit(
                 &r->state, memory_order_relaxed);
@@ -192,8 +223,86 @@ NO_SANITIZE void helix_scanSpecialConservativeRange(void *rawCtx, void *low,
         return;
     }
 
-    // General 8-wide 64B cache-line SIMD conservative scan (Old Group, Final
-    // Mark, Full STW).
+    // Fast path for Init-Group-g STW (`OLD_GROUP + pinRegions + onObj ==
+    // NULL`): 8-wide 64B cache-line SIMD in-heap filtering + L1 `groupBits`
+    // prefilter skips 99%+ of non-group pointers on dormant VT stacks with zero
+    // `HelixRegion` descriptor misses.
+    if (ctx->filter == HELIX_ROOT_FILTER_OLD_GROUP && ctx->pinRegions &&
+        ctx->onObj == NULL && !ctx->skipAboveTams) {
+        const uint64_t *const groupBits = ctx->groupBits;
+        const int32_t targetGroupId = ctx->filterGroupId;
+        HELIX_SIMD_FOR_EACH_HEAP_WORD(cur, end, heapBase, heapSpan, w, {
+            uint32_t rIdx = (uint32_t)((w - heapBase) >> regionShift);
+            if (rIdx >= committed)
+                continue;
+            if (LIKELY(groupBits != NULL &&
+                       ((groupBits[rIdx >> 6] >> (rIdx & 63u)) & 1ULL) ==
+                           0ULL)) {
+                continue;
+            }
+            HelixRegion *r = &regions[rIdx];
+            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                &r->state, memory_order_relaxed);
+            if (UNLIKELY(HelixRegion_HasFlag(r, HELIX_REGION_FLAG_RAW_PTR) &&
+                         !HelixRegion_IsInactiveState(st))) {
+                helixPinRawPtrFromSpecialWord(ctx, r, w, NULL);
+            }
+            if (st != HELIX_REGION_OLD ||
+                atomic_load_explicit(&r->groupId, memory_order_relaxed) !=
+                    targetGroupId ||
+                HelixRegion_IsPinned(r)) {
+                continue;
+            }
+            uintptr_t rTop =
+                atomic_load_explicit(&r->top, memory_order_relaxed);
+            if (w < rTop) {
+                HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_OLD_GROUP);
+            }
+        });
+        return;
+    }
+
+    // Fast path for Init-Old-Mark STW (`OLD_MARK_DEFER_YOUNG` without shadow
+    // checkmark): 8-wide 64B cache-line SIMD filtering + per-worker L1
+    // `seenWords` dedup + sequential raw-word capture onto `rawYoungStack` for
+    // parallel post-STW resolution while `youngGcBlocked == true`. Eliminates
+    // random `allocBitmap` / `obj->header` / `rtti` / `liveBitmap` DRAM misses
+    // across tens of thousands of dormant VT stacks inside Init-Old-Mark STW.
+    if (ctx->filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG &&
+        !ctx->pinRegions && !ctx->skipAboveTams && ctx->deferAllOldMarkRoots &&
+        ctx->rawYoungStack != NULL) {
+        uintptr_t *const seenWords = ctx->seenWords;
+        HelixLocalStack *const rawStack = ctx->rawYoungStack;
+        HELIX_SIMD_FOR_EACH_HEAP_WORD(cur, end, heapBase, heapSpan, w, {
+            if (LIKELY(seenWords != NULL)) {
+                size_t slot =
+                    ((size_t)(w >> HELIX_ALLOC_ALIGNMENT_SHIFT) ^
+                     (size_t)(w >> (HELIX_ALLOC_ALIGNMENT_SHIFT + 8U))) &
+                    (HELIX_STW_OLD_MARK_SEEN_SLOTS - 1U);
+                if (seenWords[slot] == w) {
+                    continue;
+                }
+                seenWords[slot] = w;
+            }
+            uint32_t rIdx = (uint32_t)((w - heapBase) >> regionShift);
+            if (rIdx >= committed)
+                continue;
+            HelixRegion *r = &regions[rIdx];
+            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                &r->state, memory_order_relaxed);
+            if (HelixRegion_IsInactiveState(st))
+                continue;
+            uintptr_t tams =
+                atomic_load_explicit(&r->tams, memory_order_relaxed);
+            if (w < tams) {
+                HelixLocalStack_Push(rawStack, (void *)w);
+            }
+        });
+        return;
+    }
+
+    // General 8-wide 64B cache-line SIMD conservative scan (Final Mark, Full
+    // STW, Checkmark Init-Mark).
     HELIX_SIMD_FOR_EACH_HEAP_WORD(cur, end, heapBase, heapSpan, w,
                                   { scanSpecialWordGeneral(ctx, w); });
 }
@@ -239,8 +348,10 @@ static inline Object *helixResolveCrossDomainForwardedSTW(HelixHeap *heap,
 static void helix_scanObjectConservativeFieldsEx(
     HelixHeap *heap, Object *obj, uint32_t committed, bool pinRegions,
     bool allowObjectTracer, bool skipAboveTams, bool trackMovableRawPtr,
-    uint8_t rawPtrFollowDepth, uint8_t pinnedTenureAge, HelixRootFilter filter,
-    int32_t filterGroupId, HelixRootObjectCallback onObj, void *userCtx,
+    bool deferAllOldMarkRoots, uint8_t rawPtrFollowDepth,
+    uint8_t pinnedTenureAge, HelixRootFilter filter, int32_t filterGroupId,
+    const uint64_t *groupBits, uintptr_t *seenWords,
+    HelixRootObjectCallback onObj, void *userCtx,
     HelixLocalStack *rawYoungStack, bool *outScannedAnyRange,
     bool *outHitYoungGen, uint64_t *outScannedBytes) {
     uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
@@ -255,11 +366,14 @@ static void helix_scanObjectConservativeFieldsEx(
         .committed = committed,
         .pinRegions = pinRegions,
         .skipAboveTams = skipAboveTams,
+        .deferAllOldMarkRoots = deferAllOldMarkRoots,
         .filter = filter,
         .filterGroupId = filterGroupId,
         .onObj = onObj,
         .userCtx = userCtx,
         .rawYoungStack = rawYoungStack,
+        .groupBits = groupBits,
+        .seenWords = seenWords,
         .scannedAnyRange = false,
         .hitYoungGen = false,
         .rawPtrFollowDepth = rawPtrFollowDepth,
@@ -333,23 +447,42 @@ static void helix_scanObjectConservativeFieldsEx(
                     continue;
                 }
                 if (filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) {
+                    if (seenWords != NULL) {
+                        size_t slot =
+                            ((size_t)(w >> HELIX_ALLOC_ALIGNMENT_SHIFT) ^
+                             (size_t)(w >>
+                                      (HELIX_ALLOC_ALIGNMENT_SHIFT + 8U))) &
+                            (HELIX_STW_OLD_MARK_SEEN_SLOTS - 1U);
+                        if (seenWords[slot] == w) {
+                            continue;
+                        }
+                        seenWords[slot] = w;
+                    }
                     HelixRegionState wst =
                         (HelixRegionState)atomic_load_explicit(
                             &wr->state, memory_order_relaxed);
                     if (HelixRegion_IsInactiveState(wst)) {
                         continue;
                     }
-                    if ((wst == HELIX_REGION_YOUNG ||
-                         wst == HELIX_REGION_YOUNG_SURVIVOR) &&
-                        atomic_load_explicit(&wr->bitmapState,
-                                             memory_order_acquire) !=
-                            HELIX_BM_FULL &&
-                        rawYoungStack != NULL) {
+                    if (rawYoungStack != NULL &&
+                        (deferAllOldMarkRoots ||
+                         ((wst == HELIX_REGION_YOUNG ||
+                           wst == HELIX_REGION_YOUNG_SURVIVOR) &&
+                          atomic_load_explicit(&wr->bitmapState,
+                                               memory_order_acquire) !=
+                              HELIX_BM_FULL))) {
                         uintptr_t tams = atomic_load_explicit(
                             &wr->tams, memory_order_relaxed);
                         if (w < tams) {
                             HelixLocalStack_Push(rawYoungStack, (void *)w);
                         }
+                        continue;
+                    }
+                    if (!pinRegions &&
+                        (w & ~HELIX_ALLOC_ALIGNMENT_MASK) == 0U &&
+                        HelixBitmap_TestRelaxed(
+                            &heap->liveBitmap,
+                            HelixHeap_GranuleIndex(heap, w))) {
                         continue;
                     }
                 } else if (helixRootFilterSkipRegion(wr, filter, filterGroupId,
@@ -408,8 +541,8 @@ void helix_scanObjectConservativeFields(
     HelixRootObjectCallback onObj, void *userCtx) {
     helix_scanObjectConservativeFieldsEx(
         heap, obj, HelixHeap_CommittedRegions(heap), pinRegions,
-        allowObjectTracer, skipAboveTams, false, 0U, 0U, filter, filterGroupId,
-        onObj, userCtx, NULL, NULL, NULL, NULL);
+        allowObjectTracer, skipAboveTams, false, false, 0U, 0U, filter,
+        filterGroupId, NULL, NULL, onObj, userCtx, NULL, NULL, NULL, NULL);
 }
 
 void helix_scanObjectConservativeFieldsForOldMark(
@@ -418,14 +551,15 @@ void helix_scanObjectConservativeFieldsForOldMark(
     HelixRootObjectCallback onObj, void *userCtx) {
     helix_scanObjectConservativeFieldsEx(
         heap, obj, HelixHeap_CommittedRegions(heap), pinRegions,
-        allowObjectTracer, skipAboveTams, true, 0U, 0U, filter, filterGroupId,
-        onObj, userCtx, NULL, NULL, NULL, NULL);
+        allowObjectTracer, skipAboveTams, true, false, 0U, 0U, filter,
+        filterGroupId, NULL, NULL, onObj, userCtx, NULL, NULL, NULL, NULL);
 }
 
 void helix_scanSpecialEntrySTW(
     HelixHeap *heap, HelixSpecialEntry *entry, bool inOldPrefix,
     uint32_t committed, bool pinRegions, bool isOldMarkMode,
-    HelixRootFilter filter, int32_t filterGroupId, uint8_t pinnedTenureAge,
+    bool deferAllOldMarkRoots, HelixRootFilter filter, int32_t filterGroupId,
+    uint8_t pinnedTenureAge, const uint64_t *groupBits, uintptr_t *seenWords,
     HelixRootObjectCallback onObj, void *userCtx,
     HelixLocalStack *rawYoungStack, uint64_t *outYoungSkipped,
     uint64_t *outScannedBytes, uint64_t *outDynamicTracers,
@@ -512,6 +646,16 @@ void helix_scanSpecialEntrySTW(
         onObj = HelixDeferredRoots_NoteCallback;
         userCtx = deferred;
     }
+    // PITFALL: When `defers` is true (`HelixDeferredRoots_BeginOwner` armed
+    // `onObj = HelixDeferredRoots_NoteCallback`), Old referents of this Old
+    // special object MUST be recorded in the per-owner deferred table rather
+    // than pushed as unconditional plain roots onto `rawYoungStack` (which
+    // would keep abandoned self-referencing continuations/blobs alive until
+    // Full STW). Also pass `NULL` for worker-wide `seenWords` so two distinct
+    // Old owners referring to the same Old object each record their own
+    // deferred note (`deferred->recent[]` deduplicates per owner).
+    const bool deferThisEntryAll = deferAllOldMarkRoots && !defers;
+    uintptr_t *const entrySeenWords = defers ? NULL : seenWords;
 
     if (helixIsCacheableObjectTracerOwner(rtti)) {
         void *curHandle = (void *)atomic_load_explicit(
@@ -545,9 +689,9 @@ void helix_scanSpecialEntrySTW(
             bool scannedAny = false;
             bool hitYoung = false;
             helix_scanObjectConservativeFieldsEx(
-                heap, obj, committed, true, true, false, false, 0U,
-                pinnedTenureAge, filter, filterGroupId, NULL, NULL, NULL,
-                &scannedAny, &hitYoung, outScannedBytes);
+                heap, obj, committed, true, true, false, false, false, 0U,
+                pinnedTenureAge, filter, filterGroupId, NULL, NULL, NULL, NULL,
+                NULL, &scannedAny, &hitYoung, outScannedBytes);
             entry->youngCleanHandle =
                 (scannedAny && !hitYoung) ? curHandle : NULL;
             return;
@@ -561,9 +705,10 @@ void helix_scanSpecialEntrySTW(
         if (isOldMarkSnapshot) {
             bool scannedAny = false;
             helix_scanObjectConservativeFieldsEx(
-                heap, obj, committed, false, true, false, false, 0U, 0U, filter,
-                filterGroupId, onObj, userCtx, rawYoungStack, &scannedAny, NULL,
-                outScannedBytes);
+                heap, obj, committed, false, true, false, false,
+                deferThisEntryAll, 0U, 0U, filter, filterGroupId, NULL,
+                entrySeenWords, onObj, userCtx, rawYoungStack, &scannedAny,
+                NULL, outScannedBytes);
             if (defers) {
                 HelixDeferredRoots_EndOwner(heap, deferred);
             }
@@ -573,9 +718,9 @@ void helix_scanSpecialEntrySTW(
     }
 
     helix_scanObjectConservativeFieldsEx(
-        heap, obj, committed, pinRegions, true, false, false, 0U, 0U, filter,
-        filterGroupId, onObj, userCtx, rawYoungStack, NULL, NULL,
-        outScannedBytes);
+        heap, obj, committed, pinRegions, true, false, false, deferThisEntryAll,
+        0U, 0U, filter, filterGroupId, groupBits, entrySeenWords, onObj,
+        userCtx, rawYoungStack, NULL, NULL, outScannedBytes);
     if (defers) {
         HelixDeferredRoots_EndOwner(heap, deferred);
     }
@@ -923,6 +1068,8 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
     void *userCtx = NULL;
     HelixDeferredRootsWriter deferred;
     HelixDeferredRootsWriter *deferredPtr = NULL;
+    uintptr_t seenWordsBuf[HELIX_STW_OLD_MARK_SEEN_SLOTS];
+    uintptr_t *seenWordsPtr = NULL;
 
     if (st->isOldMarkMode) {
         HelixLocalStack_Init(&markStack, &heap->oldMarkQueue);
@@ -935,8 +1082,17 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
         if (st->filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) {
             HelixLocalStack_Init(&rawYoungStack, &heap->oldMarkRawYoungRoots);
             rawYoungPtr = &rawYoungStack;
+            if (st->deferAllOldMarkRoots) {
+                memset(seenWordsBuf, 0, sizeof(seenWordsBuf));
+                seenWordsPtr = seenWordsBuf;
+            }
         }
     }
+
+    const uint64_t *const groupBits =
+        (st->filter == HELIX_ROOT_FILTER_OLD_GROUP && st->useYoungBits)
+            ? st->youngBits
+            : NULL;
 
     HelixRootScanCtx ctx = {heap,
                             st->committed,
@@ -948,6 +1104,8 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
                             rawYoungPtr,
                             st->useYoungBits,
                             st->youngBits,
+                            st->deferAllOldMarkRoots,
+                            seenWordsPtr,
                             0ULL};
 
     uint64_t localWorkUnits = 0ULL;
@@ -1054,6 +1212,9 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
     uint64_t localSpecialBytes = 0ULL;
     uint64_t localZeroSpecialBatches = 0ULL;
     HelixSpecialEntry *specialEntries = st->specialEntries;
+    const bool isYoungCleanFilter =
+        (st->filter == HELIX_ROOT_FILTER_YOUNG_ONLY && st->pinRegions &&
+         !st->isOldMarkMode);
     if (st->scanSpecials && specialEntries != NULL) {
         for (;;) {
             size_t cur =
@@ -1086,13 +1247,60 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
             }
             uint64_t bytesBefore = ctx.scannedBytes;
             for (size_t i = start; i < end; i++) {
-                if (i + 12U < end && specialEntries[i + 12U].obj != NULL) {
-                    HelixSwar_PrefetchReadL1(specialEntries[i + 12U].obj);
+                // Stage-1 prefetch (12 entries ahead): bring owner header and
+                // allocBitmap cache line into L1 before scanning.
+                if (i + 12U < end) {
+                    Object *p12 = specialEntries[i + 12U].obj;
+                    if (p12 != NULL && HelixHeap_ContainsPtr(heap, p12)) {
+                        HelixSwar_PrefetchReadL1(p12);
+                        if (!isYoungCleanFilter ||
+                            specialEntries[i + 12U].youngCleanHandle == NULL) {
+                            size_t g12 =
+                                HelixHeap_GranuleIndex(heap, (uintptr_t)p12);
+                            HelixSwar_PrefetchReadL1(
+                                &heap->allocBitmap.words[g12 >> 6]);
+                        }
+                    }
+                }
+                // Stage-2 prefetch (4 entries ahead): for cacheable VT owners
+                // that will be scanned (not youngClean-skipped), prefetch the
+                // sparse mmap SuspendedStack handle from `fields[0]` to hide
+                // per-VT TLB + DRAM miss latency.
+                if (i + 4U < end &&
+                    (!isYoungCleanFilter ||
+                     specialEntries[i + 4U].youngCleanHandle == NULL)) {
+                    Object *p4 = specialEntries[i + 4U].obj;
+                    if (p4 != NULL && HelixHeap_ContainsPtr(heap, p4)) {
+                        uint32_t r4 =
+                            HelixHeap_RegionIndex(heap, (uintptr_t)p4);
+                        if (r4 < st->committed &&
+                            !HelixRegion_IsInactiveState(
+                                (HelixRegionState)atomic_load_explicit(
+                                    &heap->regions[r4].state,
+                                    memory_order_relaxed)) &&
+                            HelixBitmap_TestRelaxed(
+                                &heap->allocBitmap,
+                                HelixHeap_GranuleIndex(heap, (uintptr_t)p4))) {
+                            uintptr_t h4 = HelixObject_LoadHeaderAcquire(p4);
+                            if (LIKELY(h4 != 0U &&
+                                       !HelixObject_IsForwardedWord(h4)) &&
+                                helixIsCacheableObjectTracerOwner(
+                                    HelixObject_RttiFromHeader(h4))) {
+                                void *hnd4 = (void *)atomic_load_explicit(
+                                    (_Atomic(uintptr_t) *)&p4->fields[0],
+                                    memory_order_relaxed);
+                                if (hnd4 != NULL) {
+                                    HelixSwar_PrefetchReadL1(hnd4);
+                                }
+                            }
+                        }
+                    }
                 }
                 helix_scanSpecialEntrySTW(
                     heap, &specialEntries[i], i < st->specialOldPrefix,
                     st->committed, st->pinRegions, st->isOldMarkMode,
-                    st->filter, st->filterGroupId, st->pinnedTenureAge,
+                    st->deferAllOldMarkRoots, st->filter, st->filterGroupId,
+                    st->pinnedTenureAge, groupBits, seenWordsPtr,
                     st->isOldMarkMode ? onRoot : NULL,
                     st->isOldMarkMode ? userCtx : NULL,
                     st->isOldMarkMode ? rawYoungPtr : NULL, &localYoungSkipped,
@@ -1176,7 +1384,9 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     uint64_t stackYoungBits[HELIX_YOUNG_BITSET_WORDS];
     uint64_t *youngBitsBuf = NULL;
-    if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+    if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY ||
+        (filter == HELIX_ROOT_FILTER_OLD_GROUP && pinRegions &&
+         !isOldMarkMode)) {
         if (LIKELY(heap->stwYoungRootBitmap != NULL &&
                    committed <= heap->maxRegions)) {
             youngBitsBuf = heap->stwYoungRootBitmap;
@@ -1186,7 +1396,14 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
     }
     bool useYoungBits = (youngBitsBuf != NULL);
     if (useYoungBits) {
-        HelixRoots_BuildReadOnlyYoungBits(heap, committed, youngBitsBuf);
+        if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+            HelixRoots_BuildReadOnlyYoungBits(heap, committed, youngBitsBuf);
+        } else if (!HelixRoots_BuildReadOnlyOldGroupBits(
+                       heap, committed, filterGroupId, youngBitsBuf)) {
+            // Zero unpinned Group-g candidate regions and zero RAW_PTR regions:
+            // nothing can be newly pinned in Group g.
+            return;
+        }
     }
 
     HelixSpecialEntry *specialEntries = NULL;
@@ -1227,6 +1444,10 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
     st.pinRegions = pinRegions;
     st.scanSpecials = scanSpecials;
     st.isOldMarkMode = isOldMarkMode;
+    st.deferAllOldMarkRoots =
+        (isOldMarkMode && filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG &&
+         !pinRegions &&
+         !atomic_load_explicit(&heap->checkmarkEnabled, memory_order_relaxed));
     st.filter = filter;
     st.filterGroupId = filterGroupId;
     st.pinnedTenureAge = pinnedTenureAge;

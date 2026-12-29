@@ -847,6 +847,13 @@ scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx, uintptr_t scanLimit,
 #define HELIX_YOUNG_BITSET_MAX_REGIONS 4096u
 #define HELIX_YOUNG_BITSET_WORDS (HELIX_YOUNG_BITSET_MAX_REGIONS / 64u)
 
+#if defined(SCALANATIVE_GC_HELIX_NO_MMU) || defined(TARGET_PLAYDATE) ||        \
+    (UINTPTR_MAX == UINT32_MAX)
+#define HELIX_STW_OLD_MARK_SEEN_SLOTS 32U
+#else
+#define HELIX_STW_OLD_MARK_SEEN_SLOTS 256U
+#endif
+
 typedef struct HelixRootScanCtx {
     HelixHeap *heap;
     uint32_t committed;
@@ -858,8 +865,12 @@ typedef struct HelixRootScanCtx {
     HelixLocalStack *rawYoungStack;
     bool useYoungBits;
     // Strictly read-only L1 snapshot across parallel STW workers (zero MESI
-    // cache-line invalidation or data races).
+    // cache-line invalidation or data races). Holds unpinned Young/RAW_PTR
+    // bits for `HELIX_ROOT_FILTER_YOUNG_ONLY`, or unpinned Group-g/RAW_PTR
+    // bits for `HELIX_ROOT_FILTER_OLD_GROUP`.
     const uint64_t *youngBits;
+    bool deferAllOldMarkRoots;
+    uintptr_t *seenWords;
     uint64_t scannedBytes;
 } HelixRootScanCtx;
 
@@ -871,11 +882,16 @@ typedef struct SpecialScanCtx {
     uint32_t committed;
     bool pinRegions;
     bool skipAboveTams;
+    bool deferAllOldMarkRoots;
     HelixRootFilter filter;
     int32_t filterGroupId;
     HelixRootObjectCallback onObj;
     void *userCtx;
     HelixLocalStack *rawYoungStack;
+    // Read-only L1 bitmap of unpinned Group-g + RAW_PTR regions during
+    // `HELIX_ROOT_FILTER_OLD_GROUP` (NULL for other filters).
+    const uint64_t *groupBits;
+    uintptr_t *seenWords;
     bool scannedAnyRange;
     bool hitYoungGen;
     uint8_t rawPtrFollowDepth;
@@ -908,6 +924,7 @@ typedef struct HelixStwRootScanState {
     bool isOldMarkMode;
     bool diagBreakdown;
     bool useYoungBits;
+    bool deferAllOldMarkRoots;
     uint8_t pinnedTenureAge;
     HelixRootFilter filter;
     int32_t filterGroupId;
@@ -1099,6 +1116,10 @@ HELIX_INTERNAL size_t HelixRoots_CollectLargeThreadStackChunks(
 HELIX_INTERNAL void HelixRoots_BuildReadOnlyYoungBits(HelixHeap *heap,
                                                       uint32_t committed,
                                                       uint64_t *youngBits);
+HELIX_INTERNAL bool HelixRoots_BuildReadOnlyOldGroupBits(HelixHeap *heap,
+                                                         uint32_t committed,
+                                                         int32_t filterGroupId,
+                                                         uint64_t *groupBits);
 HELIX_INTERNAL void HelixRoots_PrimeStackGuardCache(void);
 
 // Parallel STW root stealing & special-object/VT-stack scanning
@@ -1106,7 +1127,8 @@ HELIX_INTERNAL void HelixRoots_PrimeStackGuardCache(void);
 HELIX_INTERNAL void helix_scanSpecialEntrySTW(
     HelixHeap *heap, HelixSpecialEntry *entry, bool inOldPrefix,
     uint32_t committed, bool pinRegions, bool isOldMarkMode,
-    HelixRootFilter filter, int32_t filterGroupId, uint8_t pinnedTenureAge,
+    bool deferAllOldMarkRoots, HelixRootFilter filter, int32_t filterGroupId,
+    uint8_t pinnedTenureAge, const uint64_t *groupBits, uintptr_t *seenWords,
     HelixRootObjectCallback onObj, void *userCtx,
     HelixLocalStack *rawYoungStack, uint64_t *outYoungSkipped,
     uint64_t *outScannedBytes, uint64_t *outDynamicTracers,

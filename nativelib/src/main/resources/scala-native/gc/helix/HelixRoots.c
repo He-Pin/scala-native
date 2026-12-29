@@ -78,6 +78,12 @@ static void scanConservativeWord(HelixRootScanCtx *ctx, uintptr_t word) {
             return;
         }
     } else if (ctx->filter == HELIX_ROOT_FILTER_OLD_GROUP) {
+        const uint64_t *const groupBits =
+            ctx->useYoungBits ? ctx->youngBits : NULL;
+        if (groupBits != NULL &&
+            ((groupBits[rIdx >> 6] >> (rIdx & 63u)) & 1ULL) == 0ULL) {
+            return;
+        }
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
             &r->state, memory_order_relaxed);
         if (ctx->pinRegions && ctx->onRoot == NULL &&
@@ -91,20 +97,45 @@ static void scanConservativeWord(HelixRootScanCtx *ctx, uintptr_t word) {
             HelixRegion_IsPinned(r)) {
             return;
         }
+        if (ctx->pinRegions && ctx->onRoot == NULL) {
+            uintptr_t rTop =
+                atomic_load_explicit(&r->top, memory_order_relaxed);
+            if (word < rTop) {
+                HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_OLD_GROUP);
+            }
+            return;
+        }
     } else if (ctx->filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) {
+        if (ctx->seenWords != NULL) {
+            size_t slot =
+                ((size_t)(word >> HELIX_ALLOC_ALIGNMENT_SHIFT) ^
+                 (size_t)(word >> (HELIX_ALLOC_ALIGNMENT_SHIFT + 8U))) &
+                (HELIX_STW_OLD_MARK_SEEN_SLOTS - 1U);
+            if (ctx->seenWords[slot] == word) {
+                return;
+            }
+            ctx->seenWords[slot] = word;
+        }
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
             &r->state, memory_order_relaxed);
         if (HelixRegion_IsInactiveState(st)) {
             return;
         }
-        if ((st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) &&
-            atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
-                HELIX_BM_FULL) {
+        if (ctx->rawYoungStack != NULL &&
+            (ctx->deferAllOldMarkRoots ||
+             ((st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) &&
+              atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
+                  HELIX_BM_FULL))) {
             uintptr_t tams =
                 atomic_load_explicit(&r->tams, memory_order_relaxed);
-            if (word < tams && ctx->rawYoungStack != NULL) {
+            if (word < tams) {
                 HelixLocalStack_Push(ctx->rawYoungStack, (void *)word);
             }
+            return;
+        }
+        if (!ctx->pinRegions && (word & ~HELIX_ALLOC_ALIGNMENT_MASK) == 0U &&
+            HelixBitmap_TestRelaxed(&heap->liveBitmap,
+                                    HelixHeap_GranuleIndex(heap, word))) {
             return;
         }
     } else if (ctx->pinRegions && ctx->onRoot == NULL &&
@@ -232,6 +263,44 @@ NO_SANITIZE void HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx,
                 }
             }
         }
+        return;
+    }
+
+    if (ctx->filter == HELIX_ROOT_FILTER_OLD_GROUP && ctx->pinRegions &&
+        ctx->onRoot == NULL && stride == sizeof(word_t)) {
+        const uint64_t *const groupBits =
+            ctx->useYoungBits ? ctx->youngBits : NULL;
+        const int32_t targetGroupId = ctx->filterGroupId;
+        HELIX_SIMD_FOR_EACH_HEAP_WORD(
+            alignedFrom, limit, heapBase, heapSpan, val, {
+                uint32_t rIdx = (uint32_t)((val - heapBase) >> regionShift);
+                if (rIdx >= committed) {
+                    continue;
+                }
+                if (groupBits != NULL &&
+                    ((groupBits[rIdx >> 6] >> (rIdx & 63u)) & 1ULL) == 0ULL) {
+                    continue;
+                }
+                HelixRegion *r = &regions[rIdx];
+                HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                    &r->state, memory_order_relaxed);
+                if (UNLIKELY(
+                        HelixRegion_HasFlag(r, HELIX_REGION_FLAG_RAW_PTR) &&
+                        !HelixRegion_IsInactiveState(st))) {
+                    helixPinRawPtrRootTarget(ctx, r, val);
+                }
+                if (st != HELIX_REGION_OLD ||
+                    atomic_load_explicit(&r->groupId, memory_order_relaxed) !=
+                        targetGroupId ||
+                    HelixRegion_IsPinned(r)) {
+                    continue;
+                }
+                uintptr_t rTop =
+                    atomic_load_explicit(&r->top, memory_order_relaxed);
+                if (val < rTop) {
+                    HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_OLD_GROUP);
+                }
+            });
         return;
     }
 
@@ -666,20 +735,141 @@ void HelixRoots_BuildReadOnlyYoungBits(HelixHeap *heap, uint32_t committed,
     }
 }
 
+bool HelixRoots_BuildReadOnlyOldGroupBits(HelixHeap *heap, uint32_t committed,
+                                          int32_t filterGroupId,
+                                          uint64_t *groupBits) {
+    if (committed == 0U) {
+        return false;
+    }
+    size_t nWords = ((size_t)committed + 63u) >> 6;
+    uint64_t anyBit = 0ULL;
+    if (LIKELY(heap->rawPtrRegionBitmap != NULL)) {
+        for (size_t w = 0U; w < nWords; w++) {
+            uint64_t validMask =
+                HelixSwar_ValidWordMask64(committed, (uint32_t)w);
+            uint64_t raw = atomic_load_explicit(&heap->rawPtrRegionBitmap[w],
+                                                memory_order_relaxed) &
+                           validMask;
+            groupBits[w] = raw;
+            anyBit |= raw;
+        }
+        if (filterGroupId >= 0 &&
+            (uint32_t)filterGroupId < heap->groupPlan.groupCount &&
+            heap->groupPlan.groups[filterGroupId].regionIds != NULL) {
+            const HelixGroup *grp = &heap->groupPlan.groups[filterGroupId];
+            for (uint32_t i = 0U; i < grp->count; i++) {
+                uint32_t ri = grp->regionIds[i];
+                if (ri >= committed) {
+                    continue;
+                }
+                HelixRegion *rr = &heap->regions[ri];
+                uint32_t span = 1U;
+                if (HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_SUPER_HEAD) &&
+                    rr->humongousSpan >= 2U &&
+                    rr->humongousSpan <= HELIX_MEDIUM_SUPER_SPAN) {
+                    span = rr->humongousSpan;
+                }
+                for (uint32_t k = 0U; k < span && ri + k < committed; k++) {
+                    HelixRegion *rk = &heap->regions[ri + k];
+                    HelixRegionState st =
+                        (HelixRegionState)atomic_load_explicit(
+                            &rk->state, memory_order_relaxed);
+                    if (st == HELIX_REGION_OLD &&
+                        atomic_load_explicit(&rk->groupId,
+                                             memory_order_relaxed) ==
+                            filterGroupId &&
+                        !HelixRegion_IsPinned(rk)) {
+                        uint32_t idx = ri + k;
+                        groupBits[idx >> 6] |= (1ULL << (idx & 63u));
+                        anyBit |= 1ULL;
+                    }
+                }
+            }
+            return anyBit != 0ULL;
+        }
+        if (heap->oldRegionBitmap != NULL) {
+            for (size_t w = 0U; w < nWords; w++) {
+                uint64_t validMask =
+                    HelixSwar_ValidWordMask64(committed, (uint32_t)w);
+                uint64_t cand = atomic_load_explicit(&heap->oldRegionBitmap[w],
+                                                     memory_order_relaxed) &
+                                validMask;
+                while (cand != 0ULL) {
+                    unsigned bit = HelixSwar_Ctz64(cand);
+                    cand = HelixSwar_ClearLowestBit64(cand);
+                    uint32_t ri = ((uint32_t)w << 6) + (uint32_t)bit;
+                    HelixRegion *rr = &heap->regions[ri];
+                    HelixRegionState st =
+                        (HelixRegionState)atomic_load_explicit(
+                            &rr->state, memory_order_relaxed);
+                    if (st == HELIX_REGION_OLD &&
+                        atomic_load_explicit(&rr->groupId,
+                                             memory_order_relaxed) ==
+                            filterGroupId &&
+                        !HelixRegion_IsPinned(rr)) {
+                        groupBits[w] |= (1ULL << bit);
+                        anyBit |= 1ULL;
+                    }
+                }
+            }
+            return anyBit != 0ULL;
+        }
+    }
+    for (size_t w = 0U; w < nWords; w++) {
+        uint64_t wordBits = 0ULL;
+        uint32_t baseRi = (uint32_t)(w << 6);
+        uint32_t limit = committed > baseRi ? (committed - baseRi) : 0U;
+        if (limit > 64U) {
+            limit = 64U;
+        }
+        for (uint32_t b = 0U; b < limit; b++) {
+            uint32_t ri = baseRi + b;
+            HelixRegion *rr = &heap->regions[ri];
+            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                &rr->state, memory_order_relaxed);
+            bool isRaw = HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_RAW_PTR) &&
+                         !HelixRegion_IsInactiveState(st);
+            bool inGrp =
+                (st == HELIX_REGION_OLD &&
+                 atomic_load_explicit(&rr->groupId, memory_order_relaxed) ==
+                     filterGroupId &&
+                 !HelixRegion_IsPinned(rr));
+            if (isRaw || inGrp) {
+                wordBits |= (1ULL << b);
+            }
+        }
+        groupBits[w] = wordBits;
+        anyBit |= wordBits;
+    }
+    return anyBit != 0ULL;
+}
+
 void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
                         HelixRootFilter filter, int32_t filterGroupId,
                         HelixRootObjectCallback onRoot, void *userCtx) {
     atomic_thread_fence(memory_order_seq_cst);
     HelixLocalStack rawYoungStack;
     HelixLocalStack *rawYoungPtr = NULL;
+    bool deferAllOldMarkRoots = false;
+    uintptr_t seenWordsBuf[HELIX_STW_OLD_MARK_SEEN_SLOTS];
+    uintptr_t *seenWordsPtr = NULL;
     if (filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) {
         HelixLocalStack_Init(&rawYoungStack, &heap->oldMarkRawYoungRoots);
         rawYoungPtr = &rawYoungStack;
+        deferAllOldMarkRoots =
+            (!pinRegions && !atomic_load_explicit(&heap->checkmarkEnabled,
+                                                  memory_order_relaxed));
+        if (deferAllOldMarkRoots) {
+            memset(seenWordsBuf, 0, sizeof(seenWordsBuf));
+            seenWordsPtr = seenWordsBuf;
+        }
     }
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     uint64_t stackYoungBits[HELIX_YOUNG_BITSET_WORDS];
     uint64_t *youngBitsBuf = NULL;
-    if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+    if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY ||
+        (filter == HELIX_ROOT_FILTER_OLD_GROUP && pinRegions &&
+         onRoot == NULL)) {
         if (LIKELY(heap->stwYoungRootBitmap != NULL &&
                    committed <= heap->maxRegions)) {
             youngBitsBuf = heap->stwYoungRootBitmap;
@@ -689,11 +879,26 @@ void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
     }
     bool useYoungBits = (youngBitsBuf != NULL);
     if (useYoungBits) {
-        HelixRoots_BuildReadOnlyYoungBits(heap, committed, youngBitsBuf);
+        if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+            HelixRoots_BuildReadOnlyYoungBits(heap, committed, youngBitsBuf);
+        } else if (!HelixRoots_BuildReadOnlyOldGroupBits(
+                       heap, committed, filterGroupId, youngBitsBuf)) {
+            return;
+        }
     }
-    HelixRootScanCtx ctx = {
-        heap,    committed,   pinRegions,   filter,       filterGroupId, onRoot,
-        userCtx, rawYoungPtr, useYoungBits, youngBitsBuf, 0ULL};
+    HelixRootScanCtx ctx = {heap,
+                            committed,
+                            pinRegions,
+                            filter,
+                            filterGroupId,
+                            onRoot,
+                            userCtx,
+                            rawYoungPtr,
+                            useYoungBits,
+                            youngBitsBuf,
+                            deferAllOldMarkRoots,
+                            seenWordsPtr,
+                            0ULL};
 
     HelixMutatorThreads_ForEach(thread) {
         HelixRoots_ScanThreadStack(&ctx, thread);
@@ -717,6 +922,8 @@ NO_SANITIZE void HelixRoots_ScanExactRootsSTW(HelixHeap *heap,
                             -1,
                             onRoot,
                             userCtx,
+                            NULL,
+                            false,
                             NULL,
                             false,
                             NULL,
