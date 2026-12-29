@@ -836,7 +836,7 @@ typedef struct HelixWrappedThreadArgs {
     size_t argsInteriorOff;
 } HelixWrappedThreadArgs;
 
-#if !defined(SCALANATIVE_GC_HELIX_NO_MMU) ||                                   \
+#if defined(_WIN32) || !defined(SCALANATIVE_GC_HELIX_NO_MMU) ||                \
     defined(SCALANATIVE_MULTITHREADING_ENABLED)
 // The argument of a new thread may be an object. It is not pinned: without a
 // handle it could move before the thread takes it over, so a failure to get one

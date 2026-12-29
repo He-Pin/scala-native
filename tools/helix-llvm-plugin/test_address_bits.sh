@@ -688,6 +688,138 @@ print("""target triple = "x86_64-pc-linux-gnu"
 declare void @poll()
 declare void @leaf(i64) "gc-leaf-function"
 declare void @leaf_pointer(ptr) "gc-leaf-function"
+declare void @leaf_vector(<2 x i64>) "gc-leaf-function"
+declare i1 @more() "gc-leaf-function"
+declare i64 @llvm.umin.i64(i64, i64)
+
+; The number of bytes left is the same wherever the object is, though the
+; address it was counted from is merged.
+define void @distance(ptr addrspace(1) %a) gc "statepoint-example" {
+entry:
+  %end = getelementptr i8, ptr addrspace(1) %a, i64 4096
+  %z = ptrtoint ptr addrspace(1) %end to i64
+  %start = ptrtoint ptr addrspace(1) %a to i64
+  br label %skip
+skip:
+  %at = phi i64 [ %start, %entry ], [ %next, %skip ]
+  %next = add i64 %at, 8
+  %again = call i1 @more()
+  br i1 %again, label %skip, label %counted
+counted:
+  %left = sub i64 %z, %at
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %counted ], [ %i.next, %loop ]
+  call void @leaf(i64 %i)
+  call void @poll()
+  %i.next = add i64 %i, 8
+  %in = icmp ult i64 %i.next, %left
+  br i1 %in, label %loop, label %exit
+exit:
+  ret void
+}
+
+; The same, as the optimizer may write it.
+define void @distance_not(ptr addrspace(1) %a) gc "statepoint-example" {
+entry:
+  %end = getelementptr i8, ptr addrspace(1) %a, i64 4096
+  %z = ptrtoint ptr addrspace(1) %end to i64
+  %start = ptrtoint ptr addrspace(1) %a to i64
+  br label %skip
+skip:
+  %at = phi i64 [ %start, %entry ], [ %next, %skip ]
+  %next = add i64 %at, 8
+  %again = call i1 @more()
+  br i1 %again, label %skip, label %counted
+counted:
+  %not = xor i64 %at, -1
+  %left = add i64 %z, %not
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %counted ], [ %i.next, %loop ]
+  call void @leaf(i64 %i)
+  call void @poll()
+  %i.next = add i64 %i, 8
+  %in = icmp ult i64 %i.next, %left
+  br i1 %in, label %loop, label %exit
+exit:
+  ret void
+}
+
+; It goes down from the end of the object, which may be where the next region
+; starts.
+define void @from_end(ptr addrspace(1) %a, i64 %n) gc "statepoint-example" {
+entry:
+  %end = getelementptr i8, ptr addrspace(1) %a, i64 %n
+  %start = ptrtoint ptr addrspace(1) %end to i64
+  br label %loop
+loop:
+  %at = phi i64 [ %start, %entry ], [ %next, %loop ]
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %next = add i64 %at, -8
+  call void @leaf(i64 %next)
+  call void @poll()
+  %i.next = add i64 %i, 1
+  %more = icmp ne i64 %i.next, 10
+  br i1 %more, label %loop, label %exit
+exit:
+  ret void
+}
+
+; Which one is smaller may change when the objects move.
+define void @smaller(ptr addrspace(1) %a, ptr addrspace(1) %b) gc "statepoint-example" {
+  %x = ptrtoint ptr addrspace(1) %a to i64
+  %y = ptrtoint ptr addrspace(1) %b to i64
+  %least = call i64 @llvm.umin.i64(i64 %x, i64 %y)
+  call void @poll()
+  call void @leaf(i64 %least)
+  ret void
+}
+
+; Two numbers at once, each with its own object.
+define void @two_cursors(ptr addrspace(1) %a, ptr addrspace(1) %b, i64 %n) gc "statepoint-example" {
+entry:
+  %x = ptrtoint ptr addrspace(1) %a to i64
+  %y = ptrtoint ptr addrspace(1) %b to i64
+  %one = insertelement <2 x i64> poison, i64 %x, i32 0
+  %two = insertelement <2 x i64> %one, i64 %y, i32 1
+  br label %loop
+loop:
+  %at = phi <2 x i64> [ %two, %entry ], [ %next, %loop ]
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  call void @leaf_vector(<2 x i64> %at)
+  call void @poll()
+  %next = add <2 x i64> %at, <i64 8, i64 8>
+  %i.next = add i64 %i, 1
+  %more = icmp ne i64 %i.next, %n
+  br i1 %more, label %loop, label %exit
+exit:
+  ret void
+}
+
+; Which object it is is chosen for each number.
+define void @two_choices(ptr addrspace(1) %a, ptr addrspace(1) %b, <2 x i1> %c, i64 %n) gc "statepoint-example" {
+entry:
+  %x = ptrtoint ptr addrspace(1) %a to i64
+  %y = ptrtoint ptr addrspace(1) %b to i64
+  %one = insertelement <2 x i64> poison, i64 %x, i32 0
+  %other = insertelement <2 x i64> poison, i64 %y, i32 0
+  %all.one = shufflevector <2 x i64> %one, <2 x i64> poison, <2 x i32> zeroinitializer
+  %all.other = shufflevector <2 x i64> %other, <2 x i64> poison, <2 x i32> zeroinitializer
+  %two = select <2 x i1> %c, <2 x i64> %all.one, <2 x i64> %all.other
+  br label %loop
+loop:
+  %at = phi <2 x i64> [ %two, %entry ], [ %next, %loop ]
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  call void @leaf_vector(<2 x i64> %at)
+  call void @poll()
+  %next = add <2 x i64> %at, <i64 8, i64 8>
+  %i.next = add i64 %i, 1
+  %more = icmp ne i64 %i.next, %n
+  br i1 %more, label %loop, label %exit
+exit:
+  ret void
+}
 
 ; The number advances around the loop, and is compared with one that does not.
 define void @cursor(ptr addrspace(1) %a, i64 %n) gc "statepoint-example" {
@@ -749,10 +881,29 @@ EOF
 HELIX_SP_PLUGIN_STATS=1 "$OPT" -load-pass-plugin="$PLUGIN" -passes='default<O0>' -S \
   "$WORK_DIR/pinned.ll" -o "$WORK_DIR/pinned.out.ll" 2> "$WORK_DIR/pinned.log"
 "$OPT" -passes=verify -disable-output "$WORK_DIR/pinned.out.ll"
-for fn in cursor chained; do
+for fn in cursor chained from_end smaller two_cursors two_choices; do
   if ! sed -n "/^define void @$fn(/,/^}/p" "$WORK_DIR/pinned.out.ll" |
     grep 'gc.statepoint' | grep -q 'helix.rawpin'; then
     echo "FAIL: $fn: the object of a number that is left can move" >&2
+    exit 1
+  fi
+done
+body() { sed -n "/^define void @$1(/,/^}/p" "$WORK_DIR/pinned.out.ll"; }
+for fn in distance distance_not; do
+  if [ "$(body $fn | grep -c ptrtoint)" != 2 ] || body $fn | grep -q rawpin; then
+    echo "FAIL: $fn: the distance is computed again" >&2
+    exit 1
+  fi
+done
+# What is pinned is the object, not where the number points to.
+if ! body from_end | grep -q 'ptrtoint ptr addrspace(1) %a to i64'; then
+  echo "FAIL: from_end: the object is not the one that is pinned" >&2
+  exit 1
+fi
+for fn in two_cursors two_choices; do
+  pins=$(body $fn | grep -c 'inttoptr i64 .* to ptr addrspace(1)')
+  if [ "$pins" != 2 ]; then
+    echo "FAIL: $fn: $pins objects pinned, expected 2" >&2
     exit 1
   fi
 done
