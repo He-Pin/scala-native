@@ -15,8 +15,17 @@ class HelixNonPinnedAllocTest extends CodeGenSpec {
   private val allocSources = Map(
     "Main.scala" ->
       """|class SmallBox(var value: Int)
+         |class LargerBox {
+         |  @volatile var a, b, c, d, e, f, g, h, i, j, k, l = 0L
+         |  def sum = a + b + c + d + e + f + g + h + i + j + k + l
+         |}
          |object Main {
          |  @noinline def mkSmall(v: Int): SmallBox = new SmallBox(v)
+         |  @noinline def mkLarger(v: Int): LargerBox = {
+         |    val box = new LargerBox
+         |    box.a = v
+         |    box
+         |  }
          |  @noinline def mkBytes(n: Int): Array[Byte] = new Array[Byte](n)
          |  @noinline def mkRefs(n: Int): Array[Object] = new Array[Object](n)
          |  @noinline def mkBlob(n: Int): scala.scalanative.runtime.BlobArray =
@@ -26,7 +35,7 @@ class HelixNonPinnedAllocTest extends CodeGenSpec {
          |    val b = mkBytes(args.length + 4)
          |    val r = mkRefs(args.length + 2)
          |    val bl = mkBlob(args.length + 8)
-         |    println(s.value + b.length + r.length + bl.length)
+         |    println(mkLarger(b.length).sum + s.value + b.length + r.length + bl.length)
          |  }
          |}""".stripMargin
   )
@@ -48,7 +57,7 @@ class HelixNonPinnedAllocTest extends CodeGenSpec {
         modules.flatMap { mod =>
           mod.linesIterator
             .filter(l =>
-              l.contains("call ") && l.contains("scalanative_GC_alloc_small")
+              l.contains("call ") && l.contains("alloc_small")
             )
             .toSeq
         }
@@ -61,20 +70,34 @@ class HelixNonPinnedAllocTest extends CodeGenSpec {
         lines.take(10).mkString("\n"),
       lines.exists(_.contains("SmallBox"))
     )
-    val smallBoxCalls = lines.filter(_.contains("SmallBox"))
-    smallBoxCalls.foreach { line =>
+    assertTrue(
+      s"SmallBox must go through an allocator for its size (textual=$textual)",
+      lines.exists(l =>
+        l.contains("SmallBox") && l.contains("GC_helix_alloc_small_")
+      )
+    )
+    assertTrue(
+      s"LargerBox must pass its size (textual=$textual)",
+      lines.exists(l =>
+        l.contains("LargerBox") && l.contains("scalanative_GC_alloc_small")
+      )
+    )
+    val boxCalls =
+      lines.filter(l => l.contains("SmallBox") || l.contains("LargerBox"))
+    boxCalls.foreach { line =>
       assertTrue(
-        s"missing !helix.non_pinned_alloc on SmallBox " +
-          s"(textual=$textual): $line",
+        s"missing !helix.non_pinned_alloc (textual=$textual): $line",
         line.contains("!helix.non_pinned_alloc")
       )
     }
-    // Verify regular small class stays <= 8 KiB conservative floor.
-    val sizePat = "i64 ([0-9]+)".r
-    smallBoxCalls.foreach { line =>
-      val sz = sizePat.findFirstMatchIn(line).map(_.group(1).toLong)
+    // Verify that the sizes stay <= 8 KiB, the conservative floor.
+    val sizePat = "alloc_small_([0-9]+)|i64 ([0-9]+)".r
+    boxCalls.foreach { line =>
+      val sz = sizePat
+        .findFirstMatchIn(line)
+        .map(m => Option(m.group(1)).getOrElse(m.group(2)).toLong)
       assertTrue(
-        s"SmallBox size must be in (0, 8192]: $line",
+        s"the size must be in (0, 8192]: $line",
         sz.exists(v => v > 0L && v <= 8192L)
       )
     }

@@ -282,6 +282,7 @@ _Static_assert(
 // Alias expected by shared/SafepointPollTrampoline.c
 typedef HelixMutatorThread MutatorThread;
 
+extern HelixAllocBuffer helixEmptyTlabSentinel;
 SN_THREAD_LOCAL_DECLARE(MutatorThread *, currentMutatorThread);
 #define currentMutatorThread SN_THREAD_LOCAL(currentMutatorThread)
 
@@ -457,6 +458,15 @@ static inline void HelixManagedEntry_KeepFrames(MutatorThread *self) {
     HELIX_MANAGED_ENTRY_SET_FLOOR(HELIX_MANAGED_ENTRY_OWNER())
 #define HELIX_TAIL_CALL
 #endif
+
+SN_THREAD_LOCAL_DECLARE(HelixAllocBuffer *, helixCurrentTlab);
+#define helixCurrentTlab SN_THREAD_LOCAL(helixCurrentTlab)
+
+static inline void HelixMutator_SetCurrent(MutatorThread *self) {
+    currentMutatorThread = self;
+    helixCurrentTlab = (self != NULL) ? &self->tlab : &helixEmptyTlabSentinel;
+}
+
 extern MutatorThread *helixMutatorThreads;
 extern atomic_uint_least64_t helixExitedAllocatedBytes;
 

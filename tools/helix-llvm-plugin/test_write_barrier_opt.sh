@@ -41,6 +41,7 @@ target triple = "x86_64-unknown-linux-gnu"
 @mutable_global = global ptr addrspace(1) null
 
 declare ptr @scalanative_GC_alloc_small(ptr, i64)
+declare ptr @scalanative_GC_helix_alloc_small_32(ptr)
 declare ptr @scalanative_GC_alloc_large(ptr, i64)
 declare void @scalanative_GC_helix_satb_fast(ptr)
 declare void @scalanative_GC_helix_card_fast(ptr)
@@ -273,6 +274,28 @@ entry:
   ret ptr %obj
 }
 
+; 17b. Positive: the same with the allocator for objects of 32 bytes
+define ptr @wb_fresh_sized_pos(ptr %rtti, ptr addrspace(1) %val) gc "statepoint-example" {
+entry:
+  %obj = call ptr @scalanative_GC_helix_alloc_small_32(ptr %rtti), !helix.non_pinned_alloc !0
+  %slot = getelementptr inbounds i8, ptr %obj, i64 8
+  call void @scalanative_GC_helix_satb_fast(ptr %slot)
+  store ptr addrspace(1) %val, ptr %slot, align 8
+  call void @scalanative_GC_helix_card_fast(ptr %slot)
+  ret ptr %obj
+}
+
+; 17c. Negative: without the metadata only satb is elided
+define ptr @wb_fresh_sized_neg(ptr %rtti, ptr addrspace(1) %val) gc "statepoint-example" {
+entry:
+  %obj = call ptr @scalanative_GC_helix_alloc_small_32(ptr %rtti)
+  %slot = getelementptr inbounds i8, ptr %obj, i64 8
+  call void @scalanative_GC_helix_satb_fast(ptr %slot)
+  store ptr addrspace(1) %val, ptr %slot, align 8
+  call void @scalanative_GC_helix_card_fast(ptr %slot)
+  ret ptr %obj
+}
+
 ; 18. Positive: small alloc (exact 8KiB micro-region floor) WITH !helix.non_pinned_alloc -> inline biased card elided
 define ptr @wb_fresh_md_inline_card_pos(ptr %rtti, ptr addrspace(1) %val) gc "statepoint-example" {
 entry:
@@ -429,6 +452,10 @@ check_eq wb_unrelated_lshr9_store_neg           "$(count_fn wb_unrelated_lshr9_s
 
 check_eq wb_fresh_md_card_fast_pos_satb        "$(count_fn wb_fresh_md_card_fast_pos        'call .*@scalanative_GC_helix_satb_fast')" 0
 check_eq wb_fresh_md_card_fast_pos_card        "$(count_fn wb_fresh_md_card_fast_pos        'call .*@scalanative_GC_helix_card_fast')" 0
+check_eq wb_fresh_sized_pos_satb               "$(count_fn wb_fresh_sized_pos               'call .*@scalanative_GC_helix_satb_fast')" 0
+check_eq wb_fresh_sized_pos_card               "$(count_fn wb_fresh_sized_pos               'call .*@scalanative_GC_helix_card_fast')" 0
+check_eq wb_fresh_sized_neg_satb               "$(count_fn wb_fresh_sized_neg               'call .*@scalanative_GC_helix_satb_fast')" 0
+check_eq wb_fresh_sized_neg_card               "$(count_fn wb_fresh_sized_neg               'call .*@scalanative_GC_helix_card_fast')" 1
 check_eq wb_fresh_md_inline_card_pos           "$(count_fn wb_fresh_md_inline_card_pos       'store atomic i8 1')" 0
 check_eq wb_fresh_md_oversize_neg_card         "$(count_fn wb_fresh_md_oversize_neg          'call .*@scalanative_GC_helix_card_fast')" 1
 check_eq wb_fresh_md_dynsize_neg_card          "$(count_fn wb_fresh_md_dynsize_neg           'call .*@scalanative_GC_helix_card_fast')" 1

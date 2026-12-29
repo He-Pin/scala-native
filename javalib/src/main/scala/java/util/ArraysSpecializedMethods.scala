@@ -105,9 +105,13 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
   ): Array[scala.Boolean] = {
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
-    val ret = new Array[scala.Boolean](newLength)
-    System.arraycopy(original, 0, ret, 0, copyLength)
-    ret
+    if (LinktimeInfo.gc.isHelix) {
+      Proxy.GC_Helix_copyOfBooleanArray(original, 0, copyLength, newLength)
+    } else {
+      val ret = new Array[scala.Boolean](newLength)
+      System.arraycopy(original, 0, ret, 0, copyLength)
+      ret
+    }
   }
 
   @inline
@@ -119,10 +123,19 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (start > end)
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
-    val copyLength = Math.min(retLength, original.length - start)
-    val ret = new Array[scala.Boolean](retLength)
-    System.arraycopy(original, start, ret, 0, copyLength)
-    ret
+    if (LinktimeInfo.gc.isHelix) {
+      val origLen = original.length
+      checkArrayLength(retLength)
+      if (start < 0 || start > origLen)
+        throw new ArrayIndexOutOfBoundsException(start)
+      val copyLength = Math.min(retLength, origLen - start)
+      Proxy.GC_Helix_copyOfBooleanArray(original, start, copyLength, retLength)
+    } else {
+      val copyLength = Math.min(retLength, original.length - start)
+      val ret = new Array[scala.Boolean](retLength)
+      System.arraycopy(original, start, ret, 0, copyLength)
+      ret
+    }
   }
 
   @inline
@@ -218,9 +231,13 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
   ): Array[scala.Byte] = {
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
-    val ret = new Array[scala.Byte](newLength)
-    System.arraycopy(original, 0, ret, 0, copyLength)
-    ret
+    if (LinktimeInfo.gc.isHelix) {
+      Proxy.GC_Helix_copyOfByteArray(original, 0, copyLength, newLength)
+    } else {
+      val ret = new Array[scala.Byte](newLength)
+      System.arraycopy(original, 0, ret, 0, copyLength)
+      ret
+    }
   }
 
   @inline
@@ -232,10 +249,19 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (start > end)
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
-    val copyLength = Math.min(retLength, original.length - start)
-    val ret = new Array[scala.Byte](retLength)
-    System.arraycopy(original, start, ret, 0, copyLength)
-    ret
+    if (LinktimeInfo.gc.isHelix) {
+      val origLen = original.length
+      checkArrayLength(retLength)
+      if (start < 0 || start > origLen)
+        throw new ArrayIndexOutOfBoundsException(start)
+      val copyLength = Math.min(retLength, origLen - start)
+      Proxy.GC_Helix_copyOfByteArray(original, start, copyLength, retLength)
+    } else {
+      val copyLength = Math.min(retLength, original.length - start)
+      val ret = new Array[scala.Byte](retLength)
+      System.arraycopy(original, start, ret, 0, copyLength)
+      ret
+    }
   }
 
   @inline
@@ -798,9 +824,13 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
   ): Array[scala.Char] = {
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
-    val ret = new Array[scala.Char](newLength)
-    System.arraycopy(original, 0, ret, 0, copyLength)
-    ret
+    if (LinktimeInfo.gc.isHelix) {
+      Proxy.GC_Helix_copyOfCharArray(original, 0, copyLength, newLength)
+    } else {
+      val ret = new Array[scala.Char](newLength)
+      System.arraycopy(original, 0, ret, 0, copyLength)
+      ret
+    }
   }
 
   @inline
@@ -812,10 +842,19 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (start > end)
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
-    val copyLength = Math.min(retLength, original.length - start)
-    val ret = new Array[scala.Char](retLength)
-    System.arraycopy(original, start, ret, 0, copyLength)
-    ret
+    if (LinktimeInfo.gc.isHelix) {
+      val origLen = original.length
+      checkArrayLength(retLength)
+      if (start < 0 || start > origLen)
+        throw new ArrayIndexOutOfBoundsException(start)
+      val copyLength = Math.min(retLength, origLen - start)
+      Proxy.GC_Helix_copyOfCharArray(original, start, copyLength, retLength)
+    } else {
+      val copyLength = Math.min(retLength, original.length - start)
+      val ret = new Array[scala.Char](retLength)
+      System.arraycopy(original, start, ret, 0, copyLength)
+      ret
+    }
   }
 
   @inline
@@ -1378,9 +1417,13 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
   ): Array[scala.Double] = {
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
-    val ret = new Array[scala.Double](newLength)
-    System.arraycopy(original, 0, ret, 0, copyLength)
-    ret
+    if (LinktimeInfo.gc.isHelix) {
+      Proxy.GC_Helix_copyOfDoubleArray(original, 0, copyLength, newLength)
+    } else {
+      val ret = new Array[scala.Double](newLength)
+      System.arraycopy(original, 0, ret, 0, copyLength)
+      ret
+    }
   }
 
   @inline
@@ -1392,10 +1435,19 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (start > end)
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
-    val copyLength = Math.min(retLength, original.length - start)
-    val ret = new Array[scala.Double](retLength)
-    System.arraycopy(original, start, ret, 0, copyLength)
-    ret
+    if (LinktimeInfo.gc.isHelix) {
+      val origLen = original.length
+      checkArrayLength(retLength)
+      if (start < 0 || start > origLen)
+        throw new ArrayIndexOutOfBoundsException(start)
+      val copyLength = Math.min(retLength, origLen - start)
+      Proxy.GC_Helix_copyOfDoubleArray(original, start, copyLength, retLength)
+    } else {
+      val copyLength = Math.min(retLength, original.length - start)
+      val ret = new Array[scala.Double](retLength)
+      System.arraycopy(original, start, ret, 0, copyLength)
+      ret
+    }
   }
 
   @inline
@@ -1969,9 +2021,13 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
   ): Array[scala.Float] = {
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
-    val ret = new Array[scala.Float](newLength)
-    System.arraycopy(original, 0, ret, 0, copyLength)
-    ret
+    if (LinktimeInfo.gc.isHelix) {
+      Proxy.GC_Helix_copyOfFloatArray(original, 0, copyLength, newLength)
+    } else {
+      val ret = new Array[scala.Float](newLength)
+      System.arraycopy(original, 0, ret, 0, copyLength)
+      ret
+    }
   }
 
   @inline
@@ -1983,10 +2039,19 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (start > end)
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
-    val copyLength = Math.min(retLength, original.length - start)
-    val ret = new Array[scala.Float](retLength)
-    System.arraycopy(original, start, ret, 0, copyLength)
-    ret
+    if (LinktimeInfo.gc.isHelix) {
+      val origLen = original.length
+      checkArrayLength(retLength)
+      if (start < 0 || start > origLen)
+        throw new ArrayIndexOutOfBoundsException(start)
+      val copyLength = Math.min(retLength, origLen - start)
+      Proxy.GC_Helix_copyOfFloatArray(original, start, copyLength, retLength)
+    } else {
+      val copyLength = Math.min(retLength, original.length - start)
+      val ret = new Array[scala.Float](retLength)
+      System.arraycopy(original, start, ret, 0, copyLength)
+      ret
+    }
   }
 
   @inline
@@ -2560,9 +2625,13 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
   ): Array[scala.Int] = {
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
-    val ret = new Array[scala.Int](newLength)
-    System.arraycopy(original, 0, ret, 0, copyLength)
-    ret
+    if (LinktimeInfo.gc.isHelix) {
+      Proxy.GC_Helix_copyOfIntArray(original, 0, copyLength, newLength)
+    } else {
+      val ret = new Array[scala.Int](newLength)
+      System.arraycopy(original, 0, ret, 0, copyLength)
+      ret
+    }
   }
 
   @inline
@@ -2574,10 +2643,19 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (start > end)
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
-    val copyLength = Math.min(retLength, original.length - start)
-    val ret = new Array[scala.Int](retLength)
-    System.arraycopy(original, start, ret, 0, copyLength)
-    ret
+    if (LinktimeInfo.gc.isHelix) {
+      val origLen = original.length
+      checkArrayLength(retLength)
+      if (start < 0 || start > origLen)
+        throw new ArrayIndexOutOfBoundsException(start)
+      val copyLength = Math.min(retLength, origLen - start)
+      Proxy.GC_Helix_copyOfIntArray(original, start, copyLength, retLength)
+    } else {
+      val copyLength = Math.min(retLength, original.length - start)
+      val ret = new Array[scala.Int](retLength)
+      System.arraycopy(original, start, ret, 0, copyLength)
+      ret
+    }
   }
 
   @inline
@@ -3140,9 +3218,13 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
   ): Array[scala.Long] = {
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
-    val ret = new Array[scala.Long](newLength)
-    System.arraycopy(original, 0, ret, 0, copyLength)
-    ret
+    if (LinktimeInfo.gc.isHelix) {
+      Proxy.GC_Helix_copyOfLongArray(original, 0, copyLength, newLength)
+    } else {
+      val ret = new Array[scala.Long](newLength)
+      System.arraycopy(original, 0, ret, 0, copyLength)
+      ret
+    }
   }
 
   @inline
@@ -3154,10 +3236,19 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (start > end)
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
-    val copyLength = Math.min(retLength, original.length - start)
-    val ret = new Array[scala.Long](retLength)
-    System.arraycopy(original, start, ret, 0, copyLength)
-    ret
+    if (LinktimeInfo.gc.isHelix) {
+      val origLen = original.length
+      checkArrayLength(retLength)
+      if (start < 0 || start > origLen)
+        throw new ArrayIndexOutOfBoundsException(start)
+      val copyLength = Math.min(retLength, origLen - start)
+      Proxy.GC_Helix_copyOfLongArray(original, start, copyLength, retLength)
+    } else {
+      val copyLength = Math.min(retLength, original.length - start)
+      val ret = new Array[scala.Long](retLength)
+      System.arraycopy(original, start, ret, 0, copyLength)
+      ret
+    }
   }
 
   @inline
@@ -3718,9 +3809,13 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
   ): Array[scala.Short] = {
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
-    val ret = new Array[scala.Short](newLength)
-    System.arraycopy(original, 0, ret, 0, copyLength)
-    ret
+    if (LinktimeInfo.gc.isHelix) {
+      Proxy.GC_Helix_copyOfShortArray(original, 0, copyLength, newLength)
+    } else {
+      val ret = new Array[scala.Short](newLength)
+      System.arraycopy(original, 0, ret, 0, copyLength)
+      ret
+    }
   }
 
   @inline
@@ -3732,10 +3827,19 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (start > end)
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
-    val copyLength = Math.min(retLength, original.length - start)
-    val ret = new Array[scala.Short](retLength)
-    System.arraycopy(original, start, ret, 0, copyLength)
-    ret
+    if (LinktimeInfo.gc.isHelix) {
+      val origLen = original.length
+      checkArrayLength(retLength)
+      if (start < 0 || start > origLen)
+        throw new ArrayIndexOutOfBoundsException(start)
+      val copyLength = Math.min(retLength, origLen - start)
+      Proxy.GC_Helix_copyOfShortArray(original, start, copyLength, retLength)
+    } else {
+      val copyLength = Math.min(retLength, original.length - start)
+      val ret = new Array[scala.Short](retLength)
+      System.arraycopy(original, start, ret, 0, copyLength)
+      ret
+    }
   }
 
   @inline

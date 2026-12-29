@@ -340,28 +340,52 @@ final class ${T}Array private () extends Array[${Repr}] {
   % if T == 'Object':
     // Keeps the class of this array, which can be a subclass of ObjectArray
     val arrcls  = ObjectHeader.rtti(src)
-    val arr     = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(stride))
-    if (LinktimeInfo.gc.isHelix) {
-      GC.arraycopyRefs(
-        elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
-        elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-        castIntToRawSizeUnsigned(length)
-      )
-    } else {
-      ffi.memcpy(
-        elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
-        elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-        castLongToRawSize(stride.toLong * length.toLong)
-      ): Unit
-    }
-  % else:
-    val arrcls  = castObjectToRawPtr(classOf[${T}Array])
-    val arr     = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(${sizeT}))
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) {
+        GC.copyOfRefs(arrcls, src, castIntToRawSize(0), lenSize, lenSize)
+      } else {
+        val raw = GC.alloc_array(arrcls, lenSize, castIntToRawSize(stride))
+        ffi.memcpy(
+          elemRawPtr(raw, MemoryLayout.Array.ValuesOffset),
+          elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
+          castLongToRawSize(stride.toLong * length.toLong)
+        ): Unit
+        raw
+      }
+  % elif T == 'Blob':
+    val arrcls  = castObjectToRawPtr(classOf[BlobArray])
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) GC.helixAllocBlobArray(arrcls, lenSize)
+      else GC.alloc_array(arrcls, lenSize, castIntToRawSize(1))
     ffi.memcpy(
       elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
       elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-      castLongToRawSize(${sizeT}L * length.toLong)
+      castLongToRawSize(1L * length.toLong)
     )
+  % else:
+    val arrcls  = castObjectToRawPtr(classOf[${T}Array])
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) {
+        GC.copyOfPrim(
+          arrcls,
+          src,
+          castIntToRawSize(0),
+          lenSize,
+          lenSize,
+          castIntToRawSize(${sizeT})
+        )
+      } else {
+        val raw = GC.alloc_array(arrcls, lenSize, castIntToRawSize(${sizeT}))
+        ffi.memcpy(
+          elemRawPtr(raw, MemoryLayout.Array.ValuesOffset),
+          elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
+          castLongToRawSize(${sizeT}L * length.toLong)
+        )
+        raw
+      }
   % end
     val array = castRawPtrToObject(arr).asInstanceOf[${T}Array]
   % if T == 'Blob':
@@ -396,7 +420,17 @@ object ${T}Array {
     if (length < 0) {
       throw new NegativeArraySizeException
     }
-    val arr = GC.alloc_array(arrayClass, castIntToRawSizeUnsigned(length), castIntToRawSize(elementStride))
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) {
+        if (LinktimeInfo.isCompressedRefsEnabled ||
+            LinktimeInfo.is32BitPlatform)
+          GC.helixAllocArray4(arrayClass, lenSize)
+        else
+          GC.helixAllocArray8(arrayClass, lenSize)
+      } else {
+        GC.alloc_array(arrayClass, lenSize, castIntToRawSize(elementStride))
+      }
     castRawPtrToObject(arr).asInstanceOf[ObjectArray]
   }
 
@@ -442,7 +476,16 @@ object ${T}Array {
       throw new NegativeArraySizeException
     }
     val arrcls  = castObjectToRawPtr(classOf[${T}Array])
-    val arr = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(${sizeT}))
+    val lenSize = castIntToRawSizeUnsigned(length)
+  % if T == 'Blob':
+    val arr =
+      if (LinktimeInfo.gc.isHelix) GC.helixAllocBlobArray(arrcls, lenSize)
+      else GC.alloc_array(arrcls, lenSize, castIntToRawSize(1))
+  % else:
+    val arr =
+      if (LinktimeInfo.gc.isHelix) GC.helixAllocArray${sizeT}(arrcls, lenSize)
+      else GC.alloc_array(arrcls, lenSize, castIntToRawSize(${sizeT}))
+  % end
     val array = castRawPtrToObject(arr).asInstanceOf[${T}Array]
   % if T == 'Blob':
     array.setScannableLimitUnsafe(length)

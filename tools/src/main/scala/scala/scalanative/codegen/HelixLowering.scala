@@ -1455,6 +1455,7 @@ private[scalanative] final class HelixLowering(
               externName(callee).exists { nm =>
                 nm == "scalanative_GC_helix_alloc_immortal" ||
                 nm == "scalanative_GC_helix_alloc_pinned" ||
+                nm == "scalanative_GC_helix_alloc_blob_array" ||
                 nm == GCHelixWeakRefGetName ||
                 HelixAtomicLoadNames.contains(nm) ||
                 HelixAtomicExchangeNames.contains(nm) ||

@@ -156,8 +156,23 @@ static bool isSafepointOrBarrier(const Instruction &I) {
   return false;
 }
 
+// The size of the object that `scalanative_GC_helix_alloc_small_<size>(class)`
+// allocates, 0 for every other name.
+static uint64_t sizeSpecializedSmallAlloc(StringRef Name) {
+  constexpr StringLiteral Prefix("scalanative_GC_helix_alloc_small_");
+  uint64_t Size = 0;
+  if (Name.substr(0, Prefix.size()) != Prefix) return 0;
+  if (Name.substr(Prefix.size()).getAsInteger(10, Size)) return 0;
+  return Size;
+}
+
 static bool isHelixAllocFunctionName(StringRef Name) {
   return Name == "scalanative_GC_alloc_small" ||
+         sizeSpecializedSmallAlloc(Name) != 0 ||
+         Name == "scalanative_GC_helix_alloc_array_1" ||
+         Name == "scalanative_GC_helix_alloc_array_2" ||
+         Name == "scalanative_GC_helix_alloc_array_4" ||
+         Name == "scalanative_GC_helix_alloc_array_8" ||
          Name == "scalanative_GC_alloc_large" ||
          Name == "scalanative_GC_alloc_array" ||
          Name == "scalanative_GC_alloc";
@@ -170,7 +185,8 @@ static bool isHelixAllocFunctionName(StringRef Name) {
 static constexpr uint64_t kHelixMinRegionSizeHalf = (1ULL << 14) / 2;
 
 static bool isYoungOnlyAllocFunctionName(StringRef Name) {
-  return Name == "scalanative_GC_alloc_small";
+  return Name == "scalanative_GC_alloc_small" ||
+         sizeSpecializedSmallAlloc(Name) != 0;
 }
 
 // Require explicit `!helix.non_pinned_alloc` metadata emitted by codegen on
@@ -278,25 +294,30 @@ static bool isYoungOnlyFreshAllocInst(const Instruction *AllocInst) {
       if (const auto *SP = dyn_cast<GCStatepointInst>(II->getArgOperand(0))) {
         CallSite = SP;
         Callee = SP->getActualCalledFunction();
-        if (SP->actual_arg_size() >= 2) {
+        if (SP->actual_arg_size() >= 1) {
           auto ArgIt = SP->actual_arg_begin();
           RttiArg = ArgIt->get();
-          SizeArg = (ArgIt + 1)->get();
+          if (SP->actual_arg_size() >= 2) SizeArg = (ArgIt + 1)->get();
         }
       }
     }
   } else if (const auto *CB = dyn_cast<CallBase>(AllocInst)) {
     CallSite = CB;
     Callee = CB->getCalledFunction();
-    if (CB->arg_size() >= 2) {
+    if (CB->arg_size() >= 1) {
       RttiArg = CB->getArgOperand(0);
-      SizeArg = CB->getArgOperand(1);
+      if (CB->arg_size() >= 2) SizeArg = CB->getArgOperand(1);
     }
   }
 
   if (!Callee || !isYoungOnlyAllocFunctionName(Callee->getName())) return false;
-  const auto *SizeCI = dyn_cast_or_null<ConstantInt>(SizeArg);
-  if (!SizeCI || SizeCI->isZero() || SizeCI->getZExtValue() > kHelixMinRegionSizeHalf) return false;
+  uint64_t Size = sizeSpecializedSmallAlloc(Callee->getName());
+  if (Size == 0) {
+    const auto *SizeCI = dyn_cast_or_null<ConstantInt>(SizeArg);
+    if (!SizeCI) return false;
+    Size = SizeCI->getZExtValue();
+  }
+  if (Size == 0 || Size > kHelixMinRegionSizeHalf) return false;
   return isProvablyNonPinnedRtti(CallSite, RttiArg);
 }
 

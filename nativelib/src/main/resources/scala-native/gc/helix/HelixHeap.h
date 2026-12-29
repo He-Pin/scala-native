@@ -2463,6 +2463,9 @@ HelixHeap_AllocArraySlow(Rtti *rtti, size_t length, size_t stride);
 HELIX_ALLOC_SLOW_PATH NOINLINE void *
 HelixHeap_CopyOfRefsSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
                          size_t copyLen, size_t newLen);
+HELIX_ALLOC_SLOW_PATH NOINLINE void *
+HelixHeap_CopyOfPrimSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
+                         size_t copyLen, size_t newLen, size_t stride);
 void *HelixHeap_AllocSmall(HelixHeap *heap, Rtti *rtti, size_t alignedSize);
 void *HelixHeap_AllocImmortal(HelixHeap *heap, Rtti *rtti, size_t alignedSize);
 void *HelixHeap_AllocPinned(HelixHeap *heap, Rtti *rtti, size_t alignedSize);

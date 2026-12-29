@@ -263,6 +263,7 @@ static inline void Object_SetRtti(Object *object, Rtti *rtti) {
 #ifdef USES_COMPACT_CLASS_REF
     ptrdiff_t offset = (const char *)rtti - __scalanative_class_base;
     assert(offset == (ptrdiff_t)(int32_t)offset);
+#ifdef __CPROVER__
 #ifdef SCALANATIVE_COMPACT_OBJECT_HEADER
     object->header.lockWord = 0;
 #else
@@ -270,7 +271,29 @@ static inline void Object_SetRtti(Object *object, Rtti *rtti) {
 #endif
     object->header.classRef = (int32_t)offset;
 #else
+    uint64_t headerWord = ((uint64_t)(uint32_t)(int32_t)offset)
+                          << SCALANATIVE_COMPACT_CLASS_REF_SHIFT;
+    __builtin_memcpy(&object->header, &headerWord, sizeof(headerWord));
+#endif
+#else
     object->header.rtti = rtti;
+#endif
+}
+
+/* Sets the length and element stride of a freshly allocated array header. */
+static inline void ArrayHeader_SetDimensions(ArrayHeader *arr, int32_t length,
+                                             int32_t stride) {
+#if !defined(__CPROVER__) && UINTPTR_MAX == UINT64_MAX &&                      \
+    defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    _Static_assert(offsetof(ArrayHeader, stride) ==
+                       offsetof(ArrayHeader, length) + sizeof(int32_t),
+                   "ArrayHeader length and stride must be contiguous");
+    uint64_t dims =
+        (uint64_t)(uint32_t)length | ((uint64_t)(uint32_t)stride << 32);
+    __builtin_memcpy(&arr->length, &dims, sizeof(dims));
+#else
+    arr->length = length;
+    arr->stride = stride;
 #endif
 }
 

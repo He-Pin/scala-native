@@ -277,12 +277,26 @@ final class BooleanArray private () extends Array[Boolean] {
   @inline override def clone(): BooleanArray = {
     val src     = castObjectToRawPtr(this)
     val arrcls  = castObjectToRawPtr(classOf[BooleanArray])
-    val arr     = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(1))
-    ffi.memcpy(
-      elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
-      elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-      castLongToRawSize(1L * length.toLong)
-    )
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) {
+        GC.copyOfPrim(
+          arrcls,
+          src,
+          castIntToRawSize(0),
+          lenSize,
+          lenSize,
+          castIntToRawSize(1)
+        )
+      } else {
+        val raw = GC.alloc_array(arrcls, lenSize, castIntToRawSize(1))
+        ffi.memcpy(
+          elemRawPtr(raw, MemoryLayout.Array.ValuesOffset),
+          elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
+          castLongToRawSize(1L * length.toLong)
+        )
+        raw
+      }
     val array = castRawPtrToObject(arr).asInstanceOf[BooleanArray]
     array
   }
@@ -295,7 +309,10 @@ object BooleanArray {
       throw new NegativeArraySizeException
     }
     val arrcls  = castObjectToRawPtr(classOf[BooleanArray])
-    val arr = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(1))
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) GC.helixAllocArray1(arrcls, lenSize)
+      else GC.alloc_array(arrcls, lenSize, castIntToRawSize(1))
     val array = castRawPtrToObject(arr).asInstanceOf[BooleanArray]
     array
   }
@@ -348,12 +365,26 @@ final class CharArray private () extends Array[Char] {
   @inline override def clone(): CharArray = {
     val src     = castObjectToRawPtr(this)
     val arrcls  = castObjectToRawPtr(classOf[CharArray])
-    val arr     = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(2))
-    ffi.memcpy(
-      elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
-      elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-      castLongToRawSize(2L * length.toLong)
-    )
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) {
+        GC.copyOfPrim(
+          arrcls,
+          src,
+          castIntToRawSize(0),
+          lenSize,
+          lenSize,
+          castIntToRawSize(2)
+        )
+      } else {
+        val raw = GC.alloc_array(arrcls, lenSize, castIntToRawSize(2))
+        ffi.memcpy(
+          elemRawPtr(raw, MemoryLayout.Array.ValuesOffset),
+          elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
+          castLongToRawSize(2L * length.toLong)
+        )
+        raw
+      }
     val array = castRawPtrToObject(arr).asInstanceOf[CharArray]
     array
   }
@@ -366,7 +397,10 @@ object CharArray {
       throw new NegativeArraySizeException
     }
     val arrcls  = castObjectToRawPtr(classOf[CharArray])
-    val arr = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(2))
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) GC.helixAllocArray2(arrcls, lenSize)
+      else GC.alloc_array(arrcls, lenSize, castIntToRawSize(2))
     val array = castRawPtrToObject(arr).asInstanceOf[CharArray]
     array
   }
@@ -419,12 +453,26 @@ final class ByteArray private () extends Array[Byte] {
   @inline override def clone(): ByteArray = {
     val src     = castObjectToRawPtr(this)
     val arrcls  = castObjectToRawPtr(classOf[ByteArray])
-    val arr     = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(1))
-    ffi.memcpy(
-      elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
-      elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-      castLongToRawSize(1L * length.toLong)
-    )
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) {
+        GC.copyOfPrim(
+          arrcls,
+          src,
+          castIntToRawSize(0),
+          lenSize,
+          lenSize,
+          castIntToRawSize(1)
+        )
+      } else {
+        val raw = GC.alloc_array(arrcls, lenSize, castIntToRawSize(1))
+        ffi.memcpy(
+          elemRawPtr(raw, MemoryLayout.Array.ValuesOffset),
+          elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
+          castLongToRawSize(1L * length.toLong)
+        )
+        raw
+      }
     val array = castRawPtrToObject(arr).asInstanceOf[ByteArray]
     array
   }
@@ -437,7 +485,10 @@ object ByteArray {
       throw new NegativeArraySizeException
     }
     val arrcls  = castObjectToRawPtr(classOf[ByteArray])
-    val arr = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(1))
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) GC.helixAllocArray1(arrcls, lenSize)
+      else GC.alloc_array(arrcls, lenSize, castIntToRawSize(1))
     val array = castRawPtrToObject(arr).asInstanceOf[ByteArray]
     array
   }
@@ -490,12 +541,26 @@ final class ShortArray private () extends Array[Short] {
   @inline override def clone(): ShortArray = {
     val src     = castObjectToRawPtr(this)
     val arrcls  = castObjectToRawPtr(classOf[ShortArray])
-    val arr     = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(2))
-    ffi.memcpy(
-      elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
-      elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-      castLongToRawSize(2L * length.toLong)
-    )
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) {
+        GC.copyOfPrim(
+          arrcls,
+          src,
+          castIntToRawSize(0),
+          lenSize,
+          lenSize,
+          castIntToRawSize(2)
+        )
+      } else {
+        val raw = GC.alloc_array(arrcls, lenSize, castIntToRawSize(2))
+        ffi.memcpy(
+          elemRawPtr(raw, MemoryLayout.Array.ValuesOffset),
+          elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
+          castLongToRawSize(2L * length.toLong)
+        )
+        raw
+      }
     val array = castRawPtrToObject(arr).asInstanceOf[ShortArray]
     array
   }
@@ -508,7 +573,10 @@ object ShortArray {
       throw new NegativeArraySizeException
     }
     val arrcls  = castObjectToRawPtr(classOf[ShortArray])
-    val arr = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(2))
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) GC.helixAllocArray2(arrcls, lenSize)
+      else GC.alloc_array(arrcls, lenSize, castIntToRawSize(2))
     val array = castRawPtrToObject(arr).asInstanceOf[ShortArray]
     array
   }
@@ -561,12 +629,26 @@ final class IntArray private () extends Array[Int] {
   @inline override def clone(): IntArray = {
     val src     = castObjectToRawPtr(this)
     val arrcls  = castObjectToRawPtr(classOf[IntArray])
-    val arr     = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(4))
-    ffi.memcpy(
-      elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
-      elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-      castLongToRawSize(4L * length.toLong)
-    )
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) {
+        GC.copyOfPrim(
+          arrcls,
+          src,
+          castIntToRawSize(0),
+          lenSize,
+          lenSize,
+          castIntToRawSize(4)
+        )
+      } else {
+        val raw = GC.alloc_array(arrcls, lenSize, castIntToRawSize(4))
+        ffi.memcpy(
+          elemRawPtr(raw, MemoryLayout.Array.ValuesOffset),
+          elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
+          castLongToRawSize(4L * length.toLong)
+        )
+        raw
+      }
     val array = castRawPtrToObject(arr).asInstanceOf[IntArray]
     array
   }
@@ -579,7 +661,10 @@ object IntArray {
       throw new NegativeArraySizeException
     }
     val arrcls  = castObjectToRawPtr(classOf[IntArray])
-    val arr = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(4))
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) GC.helixAllocArray4(arrcls, lenSize)
+      else GC.alloc_array(arrcls, lenSize, castIntToRawSize(4))
     val array = castRawPtrToObject(arr).asInstanceOf[IntArray]
     array
   }
@@ -632,12 +717,26 @@ final class LongArray private () extends Array[Long] {
   @inline override def clone(): LongArray = {
     val src     = castObjectToRawPtr(this)
     val arrcls  = castObjectToRawPtr(classOf[LongArray])
-    val arr     = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(8))
-    ffi.memcpy(
-      elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
-      elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-      castLongToRawSize(8L * length.toLong)
-    )
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) {
+        GC.copyOfPrim(
+          arrcls,
+          src,
+          castIntToRawSize(0),
+          lenSize,
+          lenSize,
+          castIntToRawSize(8)
+        )
+      } else {
+        val raw = GC.alloc_array(arrcls, lenSize, castIntToRawSize(8))
+        ffi.memcpy(
+          elemRawPtr(raw, MemoryLayout.Array.ValuesOffset),
+          elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
+          castLongToRawSize(8L * length.toLong)
+        )
+        raw
+      }
     val array = castRawPtrToObject(arr).asInstanceOf[LongArray]
     array
   }
@@ -650,7 +749,10 @@ object LongArray {
       throw new NegativeArraySizeException
     }
     val arrcls  = castObjectToRawPtr(classOf[LongArray])
-    val arr = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(8))
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) GC.helixAllocArray8(arrcls, lenSize)
+      else GC.alloc_array(arrcls, lenSize, castIntToRawSize(8))
     val array = castRawPtrToObject(arr).asInstanceOf[LongArray]
     array
   }
@@ -703,12 +805,26 @@ final class FloatArray private () extends Array[Float] {
   @inline override def clone(): FloatArray = {
     val src     = castObjectToRawPtr(this)
     val arrcls  = castObjectToRawPtr(classOf[FloatArray])
-    val arr     = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(4))
-    ffi.memcpy(
-      elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
-      elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-      castLongToRawSize(4L * length.toLong)
-    )
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) {
+        GC.copyOfPrim(
+          arrcls,
+          src,
+          castIntToRawSize(0),
+          lenSize,
+          lenSize,
+          castIntToRawSize(4)
+        )
+      } else {
+        val raw = GC.alloc_array(arrcls, lenSize, castIntToRawSize(4))
+        ffi.memcpy(
+          elemRawPtr(raw, MemoryLayout.Array.ValuesOffset),
+          elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
+          castLongToRawSize(4L * length.toLong)
+        )
+        raw
+      }
     val array = castRawPtrToObject(arr).asInstanceOf[FloatArray]
     array
   }
@@ -721,7 +837,10 @@ object FloatArray {
       throw new NegativeArraySizeException
     }
     val arrcls  = castObjectToRawPtr(classOf[FloatArray])
-    val arr = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(4))
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) GC.helixAllocArray4(arrcls, lenSize)
+      else GC.alloc_array(arrcls, lenSize, castIntToRawSize(4))
     val array = castRawPtrToObject(arr).asInstanceOf[FloatArray]
     array
   }
@@ -774,12 +893,26 @@ final class DoubleArray private () extends Array[Double] {
   @inline override def clone(): DoubleArray = {
     val src     = castObjectToRawPtr(this)
     val arrcls  = castObjectToRawPtr(classOf[DoubleArray])
-    val arr     = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(8))
-    ffi.memcpy(
-      elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
-      elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-      castLongToRawSize(8L * length.toLong)
-    )
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) {
+        GC.copyOfPrim(
+          arrcls,
+          src,
+          castIntToRawSize(0),
+          lenSize,
+          lenSize,
+          castIntToRawSize(8)
+        )
+      } else {
+        val raw = GC.alloc_array(arrcls, lenSize, castIntToRawSize(8))
+        ffi.memcpy(
+          elemRawPtr(raw, MemoryLayout.Array.ValuesOffset),
+          elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
+          castLongToRawSize(8L * length.toLong)
+        )
+        raw
+      }
     val array = castRawPtrToObject(arr).asInstanceOf[DoubleArray]
     array
   }
@@ -792,7 +925,10 @@ object DoubleArray {
       throw new NegativeArraySizeException
     }
     val arrcls  = castObjectToRawPtr(classOf[DoubleArray])
-    val arr = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(8))
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) GC.helixAllocArray8(arrcls, lenSize)
+      else GC.alloc_array(arrcls, lenSize, castIntToRawSize(8))
     val array = castRawPtrToObject(arr).asInstanceOf[DoubleArray]
     array
   }
@@ -856,20 +992,19 @@ final class ObjectArray private () extends Array[Object] {
     val src     = castObjectToRawPtr(this)
     // Keeps the class of this array, which can be a subclass of ObjectArray
     val arrcls  = ObjectHeader.rtti(src)
-    val arr     = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(stride))
-    if (LinktimeInfo.gc.isHelix) {
-      GC.arraycopyRefs(
-        elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
-        elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-        castIntToRawSizeUnsigned(length)
-      )
-    } else {
-      ffi.memcpy(
-        elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
-        elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-        castLongToRawSize(stride.toLong * length.toLong)
-      ): Unit
-    }
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) {
+        GC.copyOfRefs(arrcls, src, castIntToRawSize(0), lenSize, lenSize)
+      } else {
+        val raw = GC.alloc_array(arrcls, lenSize, castIntToRawSize(stride))
+        ffi.memcpy(
+          elemRawPtr(raw, MemoryLayout.Array.ValuesOffset),
+          elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
+          castLongToRawSize(stride.toLong * length.toLong)
+        ): Unit
+        raw
+      }
     val array = castRawPtrToObject(arr).asInstanceOf[ObjectArray]
     array
   }
@@ -899,7 +1034,17 @@ object ObjectArray {
     if (length < 0) {
       throw new NegativeArraySizeException
     }
-    val arr = GC.alloc_array(arrayClass, castIntToRawSizeUnsigned(length), castIntToRawSize(elementStride))
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) {
+        if (LinktimeInfo.isCompressedRefsEnabled ||
+            LinktimeInfo.is32BitPlatform)
+          GC.helixAllocArray4(arrayClass, lenSize)
+        else
+          GC.helixAllocArray8(arrayClass, lenSize)
+      } else {
+        GC.alloc_array(arrayClass, lenSize, castIntToRawSize(elementStride))
+      }
     castRawPtrToObject(arr).asInstanceOf[ObjectArray]
   }
 
@@ -984,7 +1129,10 @@ final class BlobArray private () extends Array[Byte] {
   @inline override def clone(): BlobArray = {
     val src     = castObjectToRawPtr(this)
     val arrcls  = castObjectToRawPtr(classOf[BlobArray])
-    val arr     = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(1))
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) GC.helixAllocBlobArray(arrcls, lenSize)
+      else GC.alloc_array(arrcls, lenSize, castIntToRawSize(1))
     ffi.memcpy(
       elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
       elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
@@ -1003,7 +1151,10 @@ object BlobArray {
       throw new NegativeArraySizeException
     }
     val arrcls  = castObjectToRawPtr(classOf[BlobArray])
-    val arr = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(1))
+    val lenSize = castIntToRawSizeUnsigned(length)
+    val arr =
+      if (LinktimeInfo.gc.isHelix) GC.helixAllocBlobArray(arrcls, lenSize)
+      else GC.alloc_array(arrcls, lenSize, castIntToRawSize(1))
     val array = castRawPtrToObject(arr).asInstanceOf[BlobArray]
     array.setScannableLimitUnsafe(length)
     array

@@ -34,8 +34,11 @@
 #endif
 #endif
 
+HelixAllocBuffer helixEmptyTlabSentinel = {0};
 SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, , MutatorThread *, currentMutatorThread,
                        NULL);
+SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, , HelixAllocBuffer *, helixCurrentTlab,
+                       &helixEmptyTlabSentinel);
 SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, bool, helixIsInternalGCThread,
                        false);
 #define helixIsInternalGCThread SN_THREAD_LOCAL(helixIsInternalGCThread)
@@ -936,7 +939,7 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
         return false;
     self->stackReservedBytes = helixProbeCurrentThreadStackBytes();
     HelixFootprint_AddThreadStackBytes(self->stackReservedBytes);
-    currentMutatorThread = self;
+    HelixMutator_SetCurrent(self);
     self->threadInfo = &currentThreadInfo;
     scalanative_tls_gc_slots(self->tlsSlots);
     self->stackBottom = stackBottom;
@@ -999,7 +1002,7 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
 
 #if defined(_WIN32) || defined(HELIX_WAKEUP_CONDVAR)
 failure:
-    currentMutatorThread = NULL;
+    HelixMutator_SetCurrent(NULL);
     HelixMutatorThread_Dispose(self);
     return false;
 #endif
@@ -1196,7 +1199,7 @@ bool HelixMutatorThread_Rebind(word_t **stackBottom, ThreadInfo *info) {
     if (self == NULL) {
         if (helixMutatorThreads != NULL) {
             self = helixMutatorThreads;
-            currentMutatorThread = self;
+            HelixMutator_SetCurrent(self);
         } else {
             return HelixMutatorThread_Register(stackBottom);
         }
@@ -1218,7 +1221,7 @@ void HelixMutatorThread_SuspendContext(MutatorThread *self) {
     atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
                           memory_order_release);
     self->threadInfo = NULL;
-    currentMutatorThread = NULL;
+    HelixMutator_SetCurrent(NULL);
 }
 #endif
 
@@ -1231,7 +1234,7 @@ void HelixMutatorThread_Delete(MutatorThread *self) {
     HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
     HelixMutatorThread_RemoveFromList(self);
     if (currentMutatorThread == self) {
-        currentMutatorThread = NULL;
+        HelixMutator_SetCurrent(NULL);
     }
     HelixMutatorThread_Dispose(self);
     HelixLockdep_AssertNoLocksHeld("HelixMutatorThread_Delete");
@@ -1510,7 +1513,7 @@ void *scalanative_externalGC_saveContext(ThreadInfo *info) {
 }
 
 bool scalanative_externalGC_restoreContext(void *context) {
-    currentMutatorThread = (MutatorThread *)context;
+    HelixMutator_SetCurrent((MutatorThread *)context);
     return context != NULL;
 }
 

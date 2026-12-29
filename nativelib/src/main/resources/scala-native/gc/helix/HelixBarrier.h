@@ -100,11 +100,32 @@ scalanative_GC_helix_register_raw_ptr_owner(void *obj);
 // NOINLINE slow helpers, so LTO may safely inline small non-evacuating
 // reference array copies (e.g. Arrays.copyOf / Array.copy).
 void scalanative_GC_helix_arraycopy_refs(void *dst, void *src, size_t count);
+// 1-argument size-specialized small-object allocation fast paths (<= 80B).
+void *scalanative_GC_helix_alloc_small_8(void *info);
+void *scalanative_GC_helix_alloc_small_16(void *info);
+void *scalanative_GC_helix_alloc_small_24(void *info);
+void *scalanative_GC_helix_alloc_small_32(void *info);
+void *scalanative_GC_helix_alloc_small_40(void *info);
+void *scalanative_GC_helix_alloc_small_48(void *info);
+void *scalanative_GC_helix_alloc_small_56(void *info);
+void *scalanative_GC_helix_alloc_small_64(void *info);
+void *scalanative_GC_helix_alloc_small_72(void *info);
+void *scalanative_GC_helix_alloc_small_80(void *info);
+// Stride-specialized 2-argument non-pinned array allocation fast paths.
+void *scalanative_GC_helix_alloc_array_1(Rtti *info, size_t length);
+void *scalanative_GC_helix_alloc_array_2(Rtti *info, size_t length);
+void *scalanative_GC_helix_alloc_array_4(Rtti *info, size_t length);
+void *scalanative_GC_helix_alloc_array_8(Rtti *info, size_t length);
+void *scalanative_GC_helix_alloc_blob_array(Rtti *info, size_t length);
 // Fused fast-path allocation + barrier-aware copy for `Arrays.copyOf` /
 // `copyOfRange` on reference arrays.
 void *scalanative_GC_helix_copy_of_refs(Rtti *arrcls, void *srcObj,
                                         size_t srcPos, size_t copyLen,
                                         size_t newLen);
+// Fused fast-path allocation + prefix-only zeroing copy for primitive arrays.
+void *scalanative_GC_helix_copy_of_prim(Rtti *arrcls, void *srcObj,
+                                        size_t srcPos, size_t copyLen,
+                                        size_t newLen, size_t stride);
 // Slow helper for copying references into a freshly allocated disjoint array
 // (`scalanative_GC_helix_copy_of_refs` / `HelixHeap_CopyOfRefsSlow`).
 HELIX_BARRIER_SLOW_PATH NOINLINE void

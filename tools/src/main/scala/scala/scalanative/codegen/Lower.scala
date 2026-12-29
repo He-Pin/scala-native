@@ -2279,29 +2279,56 @@ private[scalanative] object Lower {
             unwind
           )
         case None =>
-          val allocMethod =
-            if (platform.useHelixGCBarriers &&
-                HelixLoweringAnalysis.isModuleLoadClassAlloc(cls, currentDefn.get.name))
-              HelixBarriers.GCHelixAllocImmortal
-            else if (platform.useHelixGCBarriers &&
-                meta.layout(cls).hasConservativeFields &&
-                size < LARGE_OBJECT_MIN_SIZE)
-              HelixBarriers.GCHelixAllocRawPtrBox
-            else if (platform.useHelixGCBarriers &&
-                size < LARGE_OBJECT_MIN_SIZE &&
-                meta.helixLoweringAnalysis.isOffHeapPinnedClass(cls.name))
-              HelixBarriers.GCHelixAllocPinned
-            else if (size < LARGE_OBJECT_MIN_SIZE) alloc
-            else largeAlloc
-          buf.let(
-            n,
-            nir.Op.Call(
-              allocSig(cls.ty),
-              allocMethod,
-              Seq(rtti(cls).const, nir.Val.Size(size.toInt))
-            ),
-            unwind
-          )
+          val alignedSize =
+            if (size <= 8L) 8
+            else ((size.toInt + 7) & ~7)
+          // `HelixStatepointPlugin` expands the call with two arguments in place
+          if (platform.useHelixGCBarriers && !helixInlineAllocs &&
+              !HelixLoweringAnalysis.isModuleLoadClassAlloc(
+                cls,
+                currentDefn.get.name
+              ) &&
+              !meta.layout(cls).hasConservativeFields &&
+              size < LARGE_OBJECT_MIN_SIZE &&
+              !meta.helixLoweringAnalysis.isOffHeapPinnedClass(cls.name) &&
+              alignedSize <= HelixBarriers.HelixSmallAllocMaxSize) {
+            buf.let(
+              n,
+              nir.Op.Call(
+                HelixBarriers.GCHelixAllocSmallOneArgSig(cls.ty),
+                HelixBarriers.GCHelixAllocSmallBySize(alignedSize),
+                Seq(rtti(cls).const)
+              ),
+              unwind
+            )
+          } else {
+            val allocMethod =
+              if (platform.useHelixGCBarriers &&
+                  HelixLoweringAnalysis.isModuleLoadClassAlloc(
+                    cls,
+                    currentDefn.get.name
+                  ))
+                HelixBarriers.GCHelixAllocImmortal
+              else if (platform.useHelixGCBarriers &&
+                  meta.layout(cls).hasConservativeFields &&
+                  size < LARGE_OBJECT_MIN_SIZE)
+                HelixBarriers.GCHelixAllocRawPtrBox
+              else if (platform.useHelixGCBarriers &&
+                  size < LARGE_OBJECT_MIN_SIZE &&
+                  meta.helixLoweringAnalysis.isOffHeapPinnedClass(cls.name))
+                HelixBarriers.GCHelixAllocPinned
+              else if (size < LARGE_OBJECT_MIN_SIZE) alloc
+              else largeAlloc
+            buf.let(
+              n,
+              nir.Op.Call(
+                allocSig(cls.ty),
+                allocMethod,
+                Seq(rtti(cls).const, nir.Val.Size(size.toInt))
+              ),
+              unwind
+            )
+          }
       }
     }
 
@@ -3819,9 +3846,11 @@ private[scalanative] object Lower {
     buf += externDecl(EnterManagedName, EnterManagedSig)
     buf += externDecl(LeaveManagedName, LeaveManagedSig)
     buf += externDecl(LeaveManagedAndThrowName, LeaveManagedAndThrowSig)
-    buf ++= HelixBarriers.injects
-    if (HelixStatepointGate.useLateCompressedRefs(meta))
-      buf ++= HelixBarriers.LateRefHelper.injects
+    if (meta.platform.useHelixGCBarriers) {
+      buf ++= HelixBarriers.injects
+      if (HelixStatepointGate.useLateCompressedRefs(meta))
+        buf ++= HelixBarriers.LateRefHelper.injects
+    }
     buf.toSeq
   }
 
