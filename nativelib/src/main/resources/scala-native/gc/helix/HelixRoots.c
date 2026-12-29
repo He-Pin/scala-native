@@ -984,9 +984,9 @@ bool scalanative_helix_oneshot_sfs_scan(
 /* Rollback contract: on failure, snapshot rollback restores state only for
  * non-relocating precise scans (`!relocate && scan ==
  * HelixRoots_DynamicRootScanAdapter`: `preciseOut->count`, `spPreciseDeferred`,
- * `spPrecisePinned`) and `SpecialScanCtx` counters (`scannedAnyRange`,
- * `hitYoungGen`, `scannedBytes`). Any custom or relocating walk must treat
- * partial callbacks as monotonic/idempotent. */
+ * `spPrecisePinned`) and `SpecialScanCtx` state (`scannedAnyRange`,
+ * `hitYoungGen`, `youngPinR0/R1`, `scannedBytes`). Any custom or relocating
+ * walk must treat partial callbacks as monotonic/idempotent. */
 bool scalanative_helix_multishot_sfs_scan(void *sfs, bool relocate,
                                           void (*scan)(void *ctx, void *low,
                                                        void *high),
@@ -1216,6 +1216,8 @@ static void helixSfsFallbackPinSlice(HelixHeap *heap, uint32_t committed,
         .rawYoungStack = NULL,
         .scannedAnyRange = false,
         .hitYoungGen = false,
+        .youngPinR0 = UINT32_MAX,
+        .youngPinR1 = UINT32_MAX,
         .scannedBytes = 0ULL,
     };
     /* StackFrameSlice [payloadBase, payloadBase + payloadSizeBytes) covers only

@@ -2062,6 +2062,8 @@ void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId) {
                         .rawYoungStack = NULL,
                         .scannedAnyRange = false,
                         .hitYoungGen = false,
+                        .youngPinR0 = UINT32_MAX,
+                        .youngPinR1 = UINT32_MAX,
                         .scannedBytes = 0ULL,
                     };
                     st->trace((void **)obj->fields,
@@ -2084,6 +2086,8 @@ void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId) {
                     .rawYoungStack = NULL,
                     .scannedAnyRange = false,
                     .hitYoungGen = false,
+                    .youngPinR0 = UINT32_MAX,
+                    .youngPinR1 = UINT32_MAX,
                     .scannedBytes = 0ULL,
                 };
                 st->trace((void **)obj->fields,

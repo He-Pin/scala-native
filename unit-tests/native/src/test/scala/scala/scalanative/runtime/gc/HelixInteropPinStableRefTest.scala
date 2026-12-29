@@ -355,8 +355,15 @@ class HelixInteropPinStableRefTest {
         thread.start()
         thread
       }
-      // Modules are pinned for good: load those that a thread needs first
-      startThread(0, new CountDownLatch(1), new CountDownLatch(0)).join()
+      // Modules are pinned for good: load those that a thread needs to wait and
+      // to go on first
+      val warmedUp = new CountDownLatch(1)
+      val goOn = new CountDownLatch(1)
+      val first = startThread(0, warmedUp, goOn)
+      warmedUp.await()
+      Thread.sleep(20)
+      goOn.countDown()
+      first.join()
       allocateChurn(2048)
       scrubStack()
       System.gc()

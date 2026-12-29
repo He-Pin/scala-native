@@ -1183,7 +1183,7 @@ static void helixRelocateSpecialStackFramesSTW(HelixHeap *heap,
         }
         // The flag was consumed without a new scan for Young and Survivor
         // pointers, so the next young collection has to scan again.
-        entry->youngCleanHandle = NULL;
+        HelixSpecialEntry_ClearYoungCache(entry);
     }
     HelixRoots_RelocateOneshotChainSTW(heap, curHandle, csetTag);
 }
