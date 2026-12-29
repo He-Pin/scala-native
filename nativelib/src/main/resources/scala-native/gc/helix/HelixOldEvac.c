@@ -2517,10 +2517,10 @@ final_mark_in_stw:;
 
     uint64_t fmT3 = 0ULL;
     bool concurrentOldWeak =
-        (HelixWorkQueue_ChunkCount(&heap->oldWeakRefQueue) > 1U);
+        HelixWorkQueue_CountAtLeast(&heap->oldWeakRefQueue, 64U);
     if (!concurrentOldWeak) {
-        // Fast path (<= 1 chunk / <= 256 WeakRefs): drain inline in Final-Mark
-        // STW with zero extra safepoint overhead.
+        // Fast path (< 64 WeakRefs total across all worker chunks): drain
+        // inline in Final-Mark STW with zero extra safepoint overhead.
         helix_workerOldWeakProc(heap);
         fmT3 = dbgOld ? Time_current_nanos() : 0ULL;
     } else {

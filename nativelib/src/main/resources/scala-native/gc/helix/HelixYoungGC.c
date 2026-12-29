@@ -3322,11 +3322,10 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
 
     uint64_t ryT0 = 0ULL;
     bool concurrentYoungWeak =
-        (HelixWorkQueue_ChunkCount(&heap->youngWeakRefQueue) > 1U) ||
         HelixWorkQueue_CountAtLeast(&heap->youngWeakRefQueue, 64U);
     if (!concurrentYoungWeak) {
-        // Fast path (<= 1 chunk / <= 256 WeakRefs): drain inline in
-        // Finish-Young STW with zero extra safepoint overhead.
+        // Fast path (< 64 WeakRefs total across all worker chunks): drain
+        // inline in Finish-Young STW with zero extra safepoint overhead.
         helix_workerYoungWeakProc(heap);
     } else {
         // Concurrent WeakReference processing: arm

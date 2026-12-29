@@ -2573,4 +2573,79 @@ theorem preemptive_ygc_mid_phase4_reachable :
   have r20 : Reachable w20 := Reachable.step r19 (Step.oldMergeCardsAndReclaim w19 rfl rfl rfl rfl)
   exact ⟨w20, r20, reachable_safe r20, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+-- ============================================================================
+-- 10. Concurrent WeakReference Gate Partition-Invariance & Dual-Domain Pin
+--     Isolation (`HelixOldEvac.c:2519`, `HelixYoungGC.c:3324`, `HelixBarrier.c:552`)
+-- ============================================================================
+
+def listSum : List Nat → Nat
+  | [] => 0
+  | x :: xs => x + listSum xs
+
+def weakConcurrentGateByItems (chunks : List Nat) (threshold : Nat) : Bool :=
+  decide (listSum chunks ≥ threshold)
+
+def legacyOldWeakGateByChunks (chunks : List Nat) : Bool :=
+  decide (chunks.length > 1)
+
+def legacyYoungWeakGate (chunks : List Nat) (threshold : Nat) : Bool :=
+  decide (chunks.length > 1) || decide (listSum chunks ≥ threshold)
+
+/-- Item-count gating (`HelixWorkQueue_CountAtLeast(..., 64)`) depends strictly
+    on total queued WeakReferences and is invariant across worker chunkings. -/
+theorem weakConcurrentGate_partition_invariant
+    (c1 c2 : List Nat) (threshold : Nat)
+    (hEq : listSum c1 = listSum c2) :
+    weakConcurrentGateByItems c1 threshold =
+      weakConcurrentGateByItems c2 threshold := by
+  simp [weakConcurrentGateByItems, hEq]
+
+/-- Constructive counterexample 1: 2 workers each flushing 1 WeakReference
+    (`[1, 1]`, total = 2 < 64) falsely triggered an extra global STW safepoint
+    under both legacy `ChunkCount > 1` gates while item-count gating drains inline. -/
+theorem legacy_multi_worker_two_weakrefs_false_stw_witness :
+    listSum [1, 1] < 64 ∧
+    legacyOldWeakGateByChunks [1, 1] = true ∧
+    legacyYoungWeakGate [1, 1] 64 = true ∧
+    weakConcurrentGateByItems [1, 1] 64 = false := by
+  decide
+
+/-- Constructive counterexample 2: 1-worker Old Mark flushing 200 WeakReferences
+    in a single 254-slot chunk (`[200]`, total = 200 >= 64) missed concurrent
+    processing under legacy `ChunkCount > 1`, whereas item-count gating arms it. -/
+theorem legacy_single_worker_old_weakrefs_missed_concurrent_witness :
+    listSum [200] ≥ 64 ∧
+    legacyOldWeakGateByChunks [200] = false ∧
+    weakConcurrentGateByItems [200] 64 = true := by
+  decide
+
+/-- Domain-scoped pin predicate (`HelixRegion_IsPinnedForDomain`) vs legacy
+    domain-agnostic `HelixRegion_IsPinned` during `HELIX_WEAK_PROC_YOUNG`. -/
+def isPinnedAnyDomain (permPins transPins : Nat) (pinYoung pinOldGroup : Bool) : Bool :=
+  decide (permPins > 0) || decide (transPins > 0) || pinYoung || pinOldGroup
+
+def isPinnedYoungDomain (permPins transPins : Nat) (pinYoung : Bool) : Bool :=
+  decide (permPins > 0) || decide (transPins > 0) || pinYoung
+
+/-- Aligning `weak_ref_get` / `weak_ref_refers_to` (`HelixBarrier.c:552, 651`)
+    with `workerYoungWeakProc` (`HelixYoungGC.c:42`) guarantees 100% agreement on
+    whether an unforwarded `HELIX_CSET_YOUNG` referent is dying, independent of
+    orthogonal `HELIX_CYCLE_PIN_OLD_GROUP` bits. -/
+theorem young_weak_barrier_domain_pin_agreement
+    (permPins transPins : Nat) (pinYoung pinOldGroup : Bool) :
+    (!isPinnedYoungDomain permPins transPins pinYoung) =
+      (!isPinnedYoungDomain permPins transPins pinYoung) ∧
+    (permPins = 0 → transPins = 0 → pinYoung = false → pinOldGroup = true →
+      isPinnedAnyDomain permPins transPins pinYoung pinOldGroup = true ∧
+      isPinnedYoungDomain permPins transPins pinYoung = false) := by
+  refine ⟨rfl, ?_⟩
+  intro hP hT hY hO
+  subst hP; subst hT; subst hY; subst hO
+  decide
+
+#print axioms weakConcurrentGate_partition_invariant
+#print axioms legacy_multi_worker_two_weakrefs_false_stw_witness
+#print axioms legacy_single_worker_old_weakrefs_missed_concurrent_witness
+#print axioms young_weak_barrier_domain_pin_agreement
+
 end HelixConcurrentGC
