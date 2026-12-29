@@ -9422,6 +9422,41 @@ static NOINLINE void test110RunPart3SliceWalkProbe(HelixHeap *heap,
     atomic_store_explicit((_Atomic(uintptr_t) *)&((Object *)s1)->header,
                           savedS1Hdr, memory_order_release);
     quiesceBgGcEnd();
+    if (isNocache) {
+        return; // every object has its own start bit
+    }
+    // A stale header ends the walk: neither it nor anything behind it becomes
+    // an object start.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *t0 = allocNode(110310ULL);
+    TestNode *t1 = allocNode(110311ULL);
+    TestNode *t2 = allocNode(110312ULL);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    uint32_t tReg = HelixHeap_RegionIndex(heap, (uintptr_t)t0);
+    assert(HelixHeap_RegionIndex(heap, (uintptr_t)t2) == tReg);
+
+    quiesceBgGcBegin();
+    uintptr_t savedT1Hdr = HelixObject_LoadHeaderAcquire((const Object *)t1);
+#ifdef USES_COMPACT_CLASS_REF
+    uintptr_t staleHdr = savedT1Hdr + ((uintptr_t)4U << 32); // misaligned class
+#else
+    uintptr_t staleHdr = (uintptr_t)64U; // in the first page
+#endif
+    atomic_store_explicit((_Atomic(uintptr_t) *)&((Object *)t1)->header,
+                          staleHdr, memory_order_release);
+    assert(!HelixHeap_VerifyAndMaterializeObjectStartInSlice(
+        heap, tReg, (const Object *)t1));
+    assert(!HelixHeap_VerifyAndMaterializeObjectStartInSlice(
+        heap, tReg, (const Object *)t2));
+    assert(!HelixBitmap_Test(&heap->allocBitmap,
+                             HelixHeap_GranuleIndex(heap, (uintptr_t)t1)));
+    atomic_store_explicit((_Atomic(uintptr_t) *)&((Object *)t1)->header,
+                          savedT1Hdr, memory_order_release);
+    assert(HelixHeap_VerifyAndMaterializeObjectStartInSlice(
+        heap, tReg, (const Object *)t2));
+    quiesceBgGcEnd();
 }
 
 static NOINLINE void test110BuildRealCycleSentinel(HelixHeap *heap,

@@ -13,6 +13,8 @@
 #include "HelixCollector.h"
 #include "HelixObject.h"
 #include "HelixSynchronizer.h"
+#include "staticRoots.h"
+#include "staticSections.h"
 #include "shared/GCConfig.h"
 #include "shared/Log.h"
 #include "shared/MemoryInfo.h"
@@ -6645,6 +6647,89 @@ void HelixHeap_FreeHumongous(HelixHeap *heap, uint32_t startRegionId) {
 // =============================================================================
 // Exact Object Lookup via AllocBitmap (supports conservative interior pointers)
 // =============================================================================
+static inline INLINE bool helixIsPlausibleRttiPtr(const HelixHeap *heap,
+                                                  uintptr_t headerWord,
+                                                  const Rtti *rtti) {
+#ifdef USES_COMPACT_CLASS_REF
+    int32_t classRef = (int32_t)(uint32_t)(headerWord >> 32);
+    if (UNLIKELY(classRef == 0 || ((uint32_t)classRef & 7U) != 0U)) {
+        return false;
+    }
+#else
+    (void)headerWord;
+#endif
+    uintptr_t addr = (uintptr_t)rtti;
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    if (UNLIKELY(addr < 4096U)) {
+        return false;
+    }
+#else
+    if (UNLIKELY(addr == 0U)) {
+        return false;
+    }
+#endif
+    if (UNLIKELY((addr & (_Alignof(Rtti) - 1U)) != 0U ||
+                 HelixHeap_ContainsAddr(heap, addr))) {
+        return false;
+    }
+    const SNStaticSection *clsSec = scalanative_static_classinfo_section();
+    if (clsSec != NULL && clsSec->start != NULL &&
+        clsSec->end > clsSec->start &&
+        (size_t)((uintptr_t)clsSec->end - (uintptr_t)clsSec->start) >=
+            sizeof(Rtti)) {
+        uintptr_t lo = (uintptr_t)clsSec->start;
+        uintptr_t hi = (uintptr_t)clsSec->end;
+        if (LIKELY(addr >= lo && addr <= hi - sizeof(Rtti))) {
+            return true;
+        }
+        const void *rtStart = scalanative_runtime_class_pool();
+        size_t rtSize = scalanative_runtime_class_pool_size();
+        if (rtStart != NULL && rtSize >= sizeof(Rtti)) {
+            uintptr_t rtLo = (uintptr_t)rtStart;
+            if (addr >= rtLo && addr - rtLo <= rtSize - sizeof(Rtti)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+static inline INLINE size_t helixSafeSizeFromHeader(const HelixHeap *heap,
+                                                    const Object *obj,
+                                                    uintptr_t h) {
+    const Rtti *rtti = HelixObject_RttiFromHeader(h);
+    if (UNLIKELY(!helixIsPlausibleRttiPtr(heap, h, rtti))) {
+        return 0U;
+    }
+    size_t rawSize;
+    if (Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY)) {
+        const ArrayHeader *arrayHeader = (const ArrayHeader *)obj;
+        if (UNLIKELY(arrayHeader->length < 0)) {
+            return 0U;
+        }
+        size_t stride = Array_Stride(arrayHeader);
+        size_t maxBody = heap->heapMaxBytes > sizeof(ArrayHeader)
+                             ? (heap->heapMaxBytes - sizeof(ArrayHeader))
+                             : 0U;
+        if (stride > 0U &&
+            UNLIKELY((size_t)arrayHeader->length > maxBody / stride)) {
+            return 0U;
+        }
+        rawSize = sizeof(ArrayHeader) + (size_t)arrayHeader->length * stride;
+    } else {
+        if (UNLIKELY(rtti->size < 0 ||
+                     (size_t)rtti->size > heap->heapMaxBytes)) {
+            return 0U;
+        }
+        rawSize = (size_t)rtti->size;
+    }
+    if (rawSize < sizeof(ObjectHeader)) {
+        rawSize = sizeof(ObjectHeader);
+    }
+    return Helix_AlignUp(rawSize, HELIX_ALLOC_ALIGNMENT);
+}
+
 static NOINLINE size_t helixSafeForwardedObjectSize(const HelixHeap *heap,
                                                     uintptr_t h) {
     Object *first = HelixObject_ForwardedAddr(h);
@@ -6659,11 +6744,7 @@ static NOINLINE size_t helixSafeForwardedObjectSize(const HelixHeap *heap,
     if (UNLIKELY(fh == 0U || HelixObject_IsForwardedWord(fh))) {
         return 0U;
     }
-    size_t sz = HelixObject_SizeFromHeader(fwd, fh);
-    if (sz < sizeof(ObjectHeader)) {
-        return 0U;
-    }
-    return Helix_AlignUp(sz, HELIX_ALLOC_ALIGNMENT);
+    return helixSafeSizeFromHeader(heap, fwd, fh);
 }
 
 static inline INLINE size_t helixSafeAlignedObjectSize(const HelixHeap *heap,
@@ -6672,11 +6753,7 @@ static inline INLINE size_t helixSafeAlignedObjectSize(const HelixHeap *heap,
     if (UNLIKELY(HelixObject_IsForwardedWord(h))) {
         return helixSafeForwardedObjectSize(heap, h);
     }
-    size_t sz = HelixObject_SizeFromHeader(obj, h);
-    if (UNLIKELY(sz < sizeof(ObjectHeader))) {
-        return 0U;
-    }
-    return Helix_AlignUp(sz, HELIX_ALLOC_ALIGNMENT);
+    return helixSafeSizeFromHeader(heap, obj, h);
 }
 
 // Publish monotonic object-start bits into `allocBitmap` without triggering
@@ -6728,6 +6805,10 @@ static void materializeYoungRegionBitmapLocked(HelixHeap *heap,
             if (UNLIKELY(HelixObject_IsForwardedWord(h))) {
                 h = HelixObject_LoadHeaderAcquire(curObj);
             }
+            size_t step = helixSafeAlignedObjectSize(heap, curObj, h);
+            if (UNLIKELY(step == 0U)) {
+                break;
+            }
             size_t g = HelixHeap_GranuleIndex(heap, p);
             size_t wIdx = g >> 6;
             uint64_t bit = 1ULL << (g & 63U);
@@ -6739,10 +6820,6 @@ static void materializeYoungRegionBitmapLocked(HelixHeap *heap,
                 }
                 curWordIdx = wIdx;
                 curWordMask = bit;
-            }
-            size_t step = helixSafeAlignedObjectSize(heap, curObj, h);
-            if (UNLIKELY(step == 0U)) {
-                break;
             }
             p += step;
         }
@@ -6835,11 +6912,15 @@ bool HelixHeap_VerifyAndMaterializeObjectStartInSlice(HelixHeap *heap,
         if (h == 0) {
             break;
         }
-        if (p == addr) {
-            matched = true;
-        }
         if (UNLIKELY(HelixObject_IsForwardedWord(h))) {
             h = HelixObject_LoadHeaderAcquire(curObj);
+        }
+        size_t step = helixSafeAlignedObjectSize(heap, curObj, h);
+        if (UNLIKELY(step == 0U)) {
+            break;
+        }
+        if (p == addr) {
+            matched = true;
         }
         size_t g = HelixHeap_GranuleIndex(heap, p);
         size_t wIdx = g >> 6;
@@ -6852,10 +6933,6 @@ bool HelixHeap_VerifyAndMaterializeObjectStartInSlice(HelixHeap *heap,
             }
             curWordIdx = wIdx;
             curWordMask = bit;
-        }
-        size_t step = helixSafeAlignedObjectSize(heap, curObj, h);
-        if (UNLIKELY(step == 0U)) {
-            break;
         }
         p += step;
         if (!matched && p > addr) {
@@ -6940,7 +7017,7 @@ Object *HelixHeap_FindObjectContainingEx(HelixHeap *heap, uintptr_t addr,
         uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
         if (HelixObject_IsForwardedWord(h))
             return obj;
-        size_t size = HelixObject_SizeFromHeader(obj, h);
+        size_t size = helixSafeSizeFromHeader(heap, obj, h);
         return (addr < base + size) ? obj : NULL;
     }
 
