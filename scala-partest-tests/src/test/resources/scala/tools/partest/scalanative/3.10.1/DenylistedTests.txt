@@ -267,9 +267,6 @@ run/t8199.scala
 run/i2337.scala
 run/i2337b.scala
 
-# Linking fails with unknown scala.Function0.apply
-run/i10068d.scala
-
 # Compiler plugin crash, structural call with an Array argument
 pos/i25947.scala
 run/i11043.scala
@@ -283,15 +280,6 @@ run/namedtuples-buildcolumn.scala
 
 # Synchronizing on null is a segmentation fault instead of NullPointerException
 run/t8601d.scala
-
-# Exceptions of reflective calls are not wrapped in InvocationTargetException
-run/enum-values.scala
-
-# scala.util.Properties.versionNumberString is not a Scala 3 version
-run/properties-version-string.scala
-
-# Class.getInterfaces contains inherited interfaces
-run/redundantParents.scala
 
 # Stack trace of an exception starts with its constructor
 run-macros/splice-position

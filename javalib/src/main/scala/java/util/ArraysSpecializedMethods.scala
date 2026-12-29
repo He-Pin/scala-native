@@ -1,4 +1,3 @@
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 37)
 package java.util
 
 /* This code is generated from ArraysSpecializedMethods.scala.gyb.
@@ -13,6 +12,10 @@ import scala.annotation.tailrec
 import java.{lang => jl}
 
 import scala.scalanative.meta.LinktimeInfo
+import scala.scalanative.runtime.{
+  BooleanArray, ByteArray, CharArray, IntArray, LongArray, RawMemory,
+  ShortArray
+}
 import scala.scalanative.runtime.javalib.Proxy
 import scala.scalanative.unsafe.{Ptr, stackalloc}
 
@@ -78,7 +81,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (len < 0)
       throw new NegativeArraySizeException
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 123)
 
   // Boolean
 
@@ -103,7 +105,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
   ): Array[scala.Boolean] = {
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 156)
     if (LinktimeInfo.gc.isHelix) {
       Proxy.GC_Helix_copyOfBooleanArray(original, 0, copyLength, newLength)
     } else {
@@ -111,7 +112,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       System.arraycopy(original, 0, ret, 0, copyLength)
       ret
     }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 164)
   }
 
   @inline
@@ -123,7 +123,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (start > end)
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 190)
     if (LinktimeInfo.gc.isHelix) {
       val origLen = original.length
       checkArrayLength(retLength)
@@ -137,7 +136,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       System.arraycopy(original, start, ret, 0, copyLength)
       ret
     }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 204)
   }
 
   @inline
@@ -146,10 +144,8 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       0
     } else {
       val len = a.length
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 216)
       var acc = 1
       var i = 0
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 219)
       // Four elements per step: only one product waits for the last step
       while (i <= len - 4) {
         acc = acc * (31 * 31 * 31 * 31) +
@@ -159,11 +155,8 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
           jl.Boolean.hashCode(a(i + 3))
         i += 4
       }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 229)
       while (i != len) {
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 233)
         acc = 31 * acc + jl.Boolean.hashCode(a(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 235)
         i += 1
       }
       acc
@@ -184,19 +177,15 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       while (i != len) {
         if (i != 0)
           sb.append(", ")
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 258)
         sb.append(a(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 260)
         i += 1
       }
       sb.append(']').toString()
     }
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 266)
 
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 270)
+  // Elements are equal exactly when their bytes are, so compare the bytes.
   // Floating point arrays compare elements with `equals` semantics instead.
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 272)
   @inline
   final private[util] def equalsImpl(a: Array[scala.Boolean], b: Array[scala.Boolean]): Boolean = {
     // scalastyle:off return
@@ -207,23 +196,16 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 283)
-    if (len >= jl.BulkOps.MinBytes / 1)
-      return a(0) == b(0) &&
-        jl.BulkOps.sameBits(a, 0, b, 0, len, 0)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 287)
-    var i = 0
-    while (i != len) {
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 292)
-      if (a(i) != b(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 294)
-        return false
-      i += 1
-    }
-    true
+    if (len > jl.BulkOps.MinBytes / 1)
+      a(0) == b(0) && jl.BulkOps.sameBits(a, 0, b, 0, len, 0)
+    else
+      RawMemory.bytesEqual(
+        a.asInstanceOf[BooleanArray].atRawUnsafe(0),
+        b.asInstanceOf[BooleanArray].atRawUnsafe(0),
+        len.toLong << 0
+      )
     // scalastyle:on return
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 123)
 
   // Byte
 
@@ -248,7 +230,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
   ): Array[scala.Byte] = {
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 156)
     if (LinktimeInfo.gc.isHelix) {
       Proxy.GC_Helix_copyOfByteArray(original, 0, copyLength, newLength)
     } else {
@@ -256,7 +237,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       System.arraycopy(original, 0, ret, 0, copyLength)
       ret
     }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 164)
   }
 
   @inline
@@ -268,7 +248,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (start > end)
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 190)
     if (LinktimeInfo.gc.isHelix) {
       val origLen = original.length
       checkArrayLength(retLength)
@@ -282,7 +261,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       System.arraycopy(original, start, ret, 0, copyLength)
       ret
     }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 204)
   }
 
   @inline
@@ -291,13 +269,10 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       0
     } else {
       val len = a.length
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 213)
       if (len >= jl.BulkOps.MinBytes / 1)
         return jl.BulkOps.hash(a, 0, len, 1, jl.BulkOps.Bytes)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 216)
       var acc = 1
       var i = 0
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 219)
       // Four elements per step: only one product waits for the last step
       while (i <= len - 4) {
         acc = acc * (31 * 31 * 31 * 31) +
@@ -307,11 +282,8 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
           jl.Byte.hashCode(a(i + 3))
         i += 4
       }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 229)
       while (i != len) {
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 233)
         acc = 31 * acc + jl.Byte.hashCode(a(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 235)
         i += 1
       }
       acc
@@ -332,19 +304,15 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       while (i != len) {
         if (i != 0)
           sb.append(", ")
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 256)
         sb.append(a(i).toInt)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 260)
         i += 1
       }
       sb.append(']').toString()
     }
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 266)
 
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 270)
+  // Elements are equal exactly when their bytes are, so compare the bytes.
   // Floating point arrays compare elements with `equals` semantics instead.
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 272)
   @inline
   final private[util] def equalsImpl(a: Array[scala.Byte], b: Array[scala.Byte]): Boolean = {
     // scalastyle:off return
@@ -355,23 +323,16 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 283)
-    if (len >= jl.BulkOps.MinBytes / 1)
-      return a(0) == b(0) &&
-        jl.BulkOps.sameBits(a, 0, b, 0, len, 0)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 287)
-    var i = 0
-    while (i != len) {
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 292)
-      if (a(i) != b(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 294)
-        return false
-      i += 1
-    }
-    true
+    if (len > jl.BulkOps.MinBytes / 1)
+      a(0) == b(0) && jl.BulkOps.sameBits(a, 0, b, 0, len, 0)
+    else
+      RawMemory.bytesEqual(
+        a.asInstanceOf[ByteArray].atRawUnsafe(0),
+        b.asInstanceOf[ByteArray].atRawUnsafe(0),
+        len.toLong << 0
+      )
     // scalastyle:on return
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 302)
 
   /* `startIndex == endIndex` means not found. Indices are unsigned 31-bit
    * integers, so the sum used for `mid` does not overflow once shifted.
@@ -389,24 +350,20 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     } else {
       val mid = (startIndex + endIndex) >>> 1
       val elem = a(mid)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 320)
       if (elem > key)
         binarySearchImpl(a, startIndex, mid, key)
       else if (elem < key)
         binarySearchImpl(a, mid + 1, endIndex, key)
       else
         mid
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 336)
     }
   }
 
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 492)
 
   /** Unstable sort of `a(start until end)`. */
   @inline
   final private[util] def sortImpl(a: Array[scala.Byte], start: Int, end: Int): Unit =
     pdqSort(a, start, end)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 498)
 
   /* Pattern-defeating quicksort, ported from pdqsort
    * (https://github.com/orlp/pdqsort). Altered: translated to Scala, one copy
@@ -841,7 +798,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       }
     }
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 123)
 
   // Char
 
@@ -866,7 +822,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
   ): Array[scala.Char] = {
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 156)
     if (LinktimeInfo.gc.isHelix) {
       Proxy.GC_Helix_copyOfCharArray(original, 0, copyLength, newLength)
     } else {
@@ -874,7 +829,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       System.arraycopy(original, 0, ret, 0, copyLength)
       ret
     }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 164)
   }
 
   @inline
@@ -886,7 +840,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (start > end)
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 190)
     if (LinktimeInfo.gc.isHelix) {
       val origLen = original.length
       checkArrayLength(retLength)
@@ -900,7 +853,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       System.arraycopy(original, start, ret, 0, copyLength)
       ret
     }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 204)
   }
 
   @inline
@@ -909,13 +861,10 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       0
     } else {
       val len = a.length
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 213)
       if (len >= jl.BulkOps.MinBytes / 2)
         return jl.BulkOps.hash(a, 0, len, 1, jl.BulkOps.Chars)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 216)
       var acc = 1
       var i = 0
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 219)
       // Four elements per step: only one product waits for the last step
       while (i <= len - 4) {
         acc = acc * (31 * 31 * 31 * 31) +
@@ -925,11 +874,8 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
           jl.Character.hashCode(a(i + 3))
         i += 4
       }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 229)
       while (i != len) {
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 233)
         acc = 31 * acc + jl.Character.hashCode(a(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 235)
         i += 1
       }
       acc
@@ -950,19 +896,15 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       while (i != len) {
         if (i != 0)
           sb.append(", ")
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 258)
         sb.append(a(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 260)
         i += 1
       }
       sb.append(']').toString()
     }
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 266)
 
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 270)
+  // Elements are equal exactly when their bytes are, so compare the bytes.
   // Floating point arrays compare elements with `equals` semantics instead.
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 272)
   @inline
   final private[util] def equalsImpl(a: Array[scala.Char], b: Array[scala.Char]): Boolean = {
     // scalastyle:off return
@@ -973,23 +915,16 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 283)
-    if (len >= jl.BulkOps.MinBytes / 2)
-      return a(0) == b(0) &&
-        jl.BulkOps.sameBits(a, 0, b, 0, len, 1)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 287)
-    var i = 0
-    while (i != len) {
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 292)
-      if (a(i) != b(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 294)
-        return false
-      i += 1
-    }
-    true
+    if (len > jl.BulkOps.MinBytes / 2)
+      a(0) == b(0) && jl.BulkOps.sameBits(a, 0, b, 0, len, 1)
+    else
+      RawMemory.bytesEqual(
+        a.asInstanceOf[CharArray].atRawUnsafe(0),
+        b.asInstanceOf[CharArray].atRawUnsafe(0),
+        len.toLong << 1
+      )
     // scalastyle:on return
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 302)
 
   /* `startIndex == endIndex` means not found. Indices are unsigned 31-bit
    * integers, so the sum used for `mid` does not overflow once shifted.
@@ -1007,24 +942,20 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     } else {
       val mid = (startIndex + endIndex) >>> 1
       val elem = a(mid)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 320)
       if (elem > key)
         binarySearchImpl(a, startIndex, mid, key)
       else if (elem < key)
         binarySearchImpl(a, mid + 1, endIndex, key)
       else
         mid
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 336)
     }
   }
 
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 492)
 
   /** Unstable sort of `a(start until end)`. */
   @inline
   final private[util] def sortImpl(a: Array[scala.Char], start: Int, end: Int): Unit =
     pdqSort(a, start, end)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 498)
 
   /* Pattern-defeating quicksort, ported from pdqsort
    * (https://github.com/orlp/pdqsort). Altered: translated to Scala, one copy
@@ -1459,7 +1390,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       }
     }
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 123)
 
   // Double
 
@@ -1484,7 +1414,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
   ): Array[scala.Double] = {
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 156)
     if (LinktimeInfo.gc.isHelix) {
       Proxy.GC_Helix_copyOfDoubleArray(original, 0, copyLength, newLength)
     } else {
@@ -1492,7 +1421,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       System.arraycopy(original, 0, ret, 0, copyLength)
       ret
     }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 164)
   }
 
   @inline
@@ -1504,7 +1432,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (start > end)
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 190)
     if (LinktimeInfo.gc.isHelix) {
       val origLen = original.length
       checkArrayLength(retLength)
@@ -1518,7 +1445,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       System.arraycopy(original, start, ret, 0, copyLength)
       ret
     }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 204)
   }
 
   @inline
@@ -1527,10 +1453,8 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       0
     } else {
       val len = a.length
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 216)
       var acc = 1
       var i = 0
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 219)
       // Four elements per step: only one product waits for the last step
       while (i <= len - 4) {
         acc = acc * (31 * 31 * 31 * 31) +
@@ -1540,11 +1464,8 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
           jl.Double.hashCode(a(i + 3))
         i += 4
       }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 229)
       while (i != len) {
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 233)
         acc = 31 * acc + jl.Double.hashCode(a(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 235)
         i += 1
       }
       acc
@@ -1565,15 +1486,12 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       while (i != len) {
         if (i != 0)
           sb.append(", ")
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 258)
         sb.append(a(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 260)
         i += 1
       }
       sb.append(']').toString()
     }
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 302)
 
   /* `startIndex == endIndex` means not found. Indices are unsigned 31-bit
    * integers, so the sum used for `mid` does not overflow once shifted.
@@ -1591,7 +1509,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     } else {
       val mid = (startIndex + endIndex) >>> 1
       val elem = a(mid)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 328)
       val comparison = jl.Double.compare(elem, key)
       if (comparison > 0)
         binarySearchImpl(a, startIndex, mid, key)
@@ -1599,11 +1516,9 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
         binarySearchImpl(a, mid + 1, endIndex, key)
       else
         mid
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 336)
     }
   }
 
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 450)
 
   /** Unstable sort of `a(start until end)` in `jl.Double.compare` order.
    *
@@ -1645,7 +1560,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       }
     }
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 498)
 
   /* Pattern-defeating quicksort, ported from pdqsort
    * (https://github.com/orlp/pdqsort). Altered: translated to Scala, one copy
@@ -2080,7 +1994,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       }
     }
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 123)
 
   // Float
 
@@ -2105,7 +2018,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
   ): Array[scala.Float] = {
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 156)
     if (LinktimeInfo.gc.isHelix) {
       Proxy.GC_Helix_copyOfFloatArray(original, 0, copyLength, newLength)
     } else {
@@ -2113,7 +2025,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       System.arraycopy(original, 0, ret, 0, copyLength)
       ret
     }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 164)
   }
 
   @inline
@@ -2125,7 +2036,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (start > end)
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 190)
     if (LinktimeInfo.gc.isHelix) {
       val origLen = original.length
       checkArrayLength(retLength)
@@ -2139,7 +2049,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       System.arraycopy(original, start, ret, 0, copyLength)
       ret
     }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 204)
   }
 
   @inline
@@ -2148,10 +2057,8 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       0
     } else {
       val len = a.length
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 216)
       var acc = 1
       var i = 0
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 219)
       // Four elements per step: only one product waits for the last step
       while (i <= len - 4) {
         acc = acc * (31 * 31 * 31 * 31) +
@@ -2161,11 +2068,8 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
           jl.Float.hashCode(a(i + 3))
         i += 4
       }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 229)
       while (i != len) {
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 233)
         acc = 31 * acc + jl.Float.hashCode(a(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 235)
         i += 1
       }
       acc
@@ -2186,15 +2090,12 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       while (i != len) {
         if (i != 0)
           sb.append(", ")
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 258)
         sb.append(a(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 260)
         i += 1
       }
       sb.append(']').toString()
     }
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 302)
 
   /* `startIndex == endIndex` means not found. Indices are unsigned 31-bit
    * integers, so the sum used for `mid` does not overflow once shifted.
@@ -2212,7 +2113,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     } else {
       val mid = (startIndex + endIndex) >>> 1
       val elem = a(mid)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 328)
       val comparison = jl.Float.compare(elem, key)
       if (comparison > 0)
         binarySearchImpl(a, startIndex, mid, key)
@@ -2220,11 +2120,9 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
         binarySearchImpl(a, mid + 1, endIndex, key)
       else
         mid
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 336)
     }
   }
 
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 450)
 
   /** Unstable sort of `a(start until end)` in `jl.Float.compare` order.
    *
@@ -2266,7 +2164,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       }
     }
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 498)
 
   /* Pattern-defeating quicksort, ported from pdqsort
    * (https://github.com/orlp/pdqsort). Altered: translated to Scala, one copy
@@ -2701,7 +2598,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       }
     }
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 123)
 
   // Int
 
@@ -2726,7 +2622,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
   ): Array[scala.Int] = {
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 156)
     if (LinktimeInfo.gc.isHelix) {
       Proxy.GC_Helix_copyOfIntArray(original, 0, copyLength, newLength)
     } else {
@@ -2734,7 +2629,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       System.arraycopy(original, 0, ret, 0, copyLength)
       ret
     }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 164)
   }
 
   @inline
@@ -2746,7 +2640,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (start > end)
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 190)
     if (LinktimeInfo.gc.isHelix) {
       val origLen = original.length
       checkArrayLength(retLength)
@@ -2760,7 +2653,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       System.arraycopy(original, start, ret, 0, copyLength)
       ret
     }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 204)
   }
 
   @inline
@@ -2769,13 +2661,10 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       0
     } else {
       val len = a.length
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 213)
       if (len >= jl.BulkOps.MinBytes / 4)
         return jl.BulkOps.hash(a, 0, len, 1, jl.BulkOps.Ints)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 216)
       var acc = 1
       var i = 0
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 219)
       // Four elements per step: only one product waits for the last step
       while (i <= len - 4) {
         acc = acc * (31 * 31 * 31 * 31) +
@@ -2785,11 +2674,8 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
           jl.Integer.hashCode(a(i + 3))
         i += 4
       }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 229)
       while (i != len) {
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 233)
         acc = 31 * acc + jl.Integer.hashCode(a(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 235)
         i += 1
       }
       acc
@@ -2810,19 +2696,15 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       while (i != len) {
         if (i != 0)
           sb.append(", ")
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 258)
         sb.append(a(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 260)
         i += 1
       }
       sb.append(']').toString()
     }
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 266)
 
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 270)
+  // Elements are equal exactly when their bytes are, so compare the bytes.
   // Floating point arrays compare elements with `equals` semantics instead.
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 272)
   @inline
   final private[util] def equalsImpl(a: Array[scala.Int], b: Array[scala.Int]): Boolean = {
     // scalastyle:off return
@@ -2833,23 +2715,16 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 283)
-    if (len >= jl.BulkOps.MinBytes / 4)
-      return a(0) == b(0) &&
-        jl.BulkOps.sameBits(a, 0, b, 0, len, 2)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 287)
-    var i = 0
-    while (i != len) {
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 292)
-      if (a(i) != b(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 294)
-        return false
-      i += 1
-    }
-    true
+    if (len > jl.BulkOps.MinBytes / 4)
+      a(0) == b(0) && jl.BulkOps.sameBits(a, 0, b, 0, len, 2)
+    else
+      RawMemory.bytesEqual(
+        a.asInstanceOf[IntArray].atRawUnsafe(0),
+        b.asInstanceOf[IntArray].atRawUnsafe(0),
+        len.toLong << 2
+      )
     // scalastyle:on return
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 302)
 
   /* `startIndex == endIndex` means not found. Indices are unsigned 31-bit
    * integers, so the sum used for `mid` does not overflow once shifted.
@@ -2867,24 +2742,20 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     } else {
       val mid = (startIndex + endIndex) >>> 1
       val elem = a(mid)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 320)
       if (elem > key)
         binarySearchImpl(a, startIndex, mid, key)
       else if (elem < key)
         binarySearchImpl(a, mid + 1, endIndex, key)
       else
         mid
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 336)
     }
   }
 
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 492)
 
   /** Unstable sort of `a(start until end)`. */
   @inline
   final private[util] def sortImpl(a: Array[scala.Int], start: Int, end: Int): Unit =
     pdqSort(a, start, end)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 498)
 
   /* Pattern-defeating quicksort, ported from pdqsort
    * (https://github.com/orlp/pdqsort). Altered: translated to Scala, one copy
@@ -3319,7 +3190,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       }
     }
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 123)
 
   // Long
 
@@ -3344,7 +3214,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
   ): Array[scala.Long] = {
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 156)
     if (LinktimeInfo.gc.isHelix) {
       Proxy.GC_Helix_copyOfLongArray(original, 0, copyLength, newLength)
     } else {
@@ -3352,7 +3221,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       System.arraycopy(original, 0, ret, 0, copyLength)
       ret
     }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 164)
   }
 
   @inline
@@ -3364,7 +3232,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (start > end)
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 190)
     if (LinktimeInfo.gc.isHelix) {
       val origLen = original.length
       checkArrayLength(retLength)
@@ -3378,7 +3245,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       System.arraycopy(original, start, ret, 0, copyLength)
       ret
     }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 204)
   }
 
   @inline
@@ -3387,10 +3253,8 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       0
     } else {
       val len = a.length
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 216)
       var acc = 1
       var i = 0
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 219)
       // Four elements per step: only one product waits for the last step
       while (i <= len - 4) {
         acc = acc * (31 * 31 * 31 * 31) +
@@ -3400,11 +3264,8 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
           jl.Long.hashCode(a(i + 3))
         i += 4
       }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 229)
       while (i != len) {
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 233)
         acc = 31 * acc + jl.Long.hashCode(a(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 235)
         i += 1
       }
       acc
@@ -3425,19 +3286,15 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       while (i != len) {
         if (i != 0)
           sb.append(", ")
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 258)
         sb.append(a(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 260)
         i += 1
       }
       sb.append(']').toString()
     }
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 266)
 
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 270)
+  // Elements are equal exactly when their bytes are, so compare the bytes.
   // Floating point arrays compare elements with `equals` semantics instead.
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 272)
   @inline
   final private[util] def equalsImpl(a: Array[scala.Long], b: Array[scala.Long]): Boolean = {
     // scalastyle:off return
@@ -3448,23 +3305,16 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 283)
-    if (len >= jl.BulkOps.MinBytes / 8)
-      return a(0) == b(0) &&
-        jl.BulkOps.sameBits(a, 0, b, 0, len, 3)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 287)
-    var i = 0
-    while (i != len) {
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 292)
-      if (a(i) != b(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 294)
-        return false
-      i += 1
-    }
-    true
+    if (len > jl.BulkOps.MinBytes / 8)
+      a(0) == b(0) && jl.BulkOps.sameBits(a, 0, b, 0, len, 3)
+    else
+      RawMemory.bytesEqual(
+        a.asInstanceOf[LongArray].atRawUnsafe(0),
+        b.asInstanceOf[LongArray].atRawUnsafe(0),
+        len.toLong << 3
+      )
     // scalastyle:on return
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 302)
 
   /* `startIndex == endIndex` means not found. Indices are unsigned 31-bit
    * integers, so the sum used for `mid` does not overflow once shifted.
@@ -3482,24 +3332,20 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     } else {
       val mid = (startIndex + endIndex) >>> 1
       val elem = a(mid)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 320)
       if (elem > key)
         binarySearchImpl(a, startIndex, mid, key)
       else if (elem < key)
         binarySearchImpl(a, mid + 1, endIndex, key)
       else
         mid
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 336)
     }
   }
 
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 492)
 
   /** Unstable sort of `a(start until end)`. */
   @inline
   final private[util] def sortImpl(a: Array[scala.Long], start: Int, end: Int): Unit =
     pdqSort(a, start, end)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 498)
 
   /* Pattern-defeating quicksort, ported from pdqsort
    * (https://github.com/orlp/pdqsort). Altered: translated to Scala, one copy
@@ -3934,7 +3780,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       }
     }
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 123)
 
   // Short
 
@@ -3959,7 +3804,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
   ): Array[scala.Short] = {
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 156)
     if (LinktimeInfo.gc.isHelix) {
       Proxy.GC_Helix_copyOfShortArray(original, 0, copyLength, newLength)
     } else {
@@ -3967,7 +3811,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       System.arraycopy(original, 0, ret, 0, copyLength)
       ret
     }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 164)
   }
 
   @inline
@@ -3979,7 +3822,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (start > end)
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 190)
     if (LinktimeInfo.gc.isHelix) {
       val origLen = original.length
       checkArrayLength(retLength)
@@ -3993,7 +3835,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       System.arraycopy(original, start, ret, 0, copyLength)
       ret
     }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 204)
   }
 
   @inline
@@ -4002,13 +3843,10 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       0
     } else {
       val len = a.length
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 213)
       if (len >= jl.BulkOps.MinBytes / 2)
         return jl.BulkOps.hash(a, 0, len, 1, jl.BulkOps.Shorts)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 216)
       var acc = 1
       var i = 0
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 219)
       // Four elements per step: only one product waits for the last step
       while (i <= len - 4) {
         acc = acc * (31 * 31 * 31 * 31) +
@@ -4018,11 +3856,8 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
           jl.Short.hashCode(a(i + 3))
         i += 4
       }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 229)
       while (i != len) {
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 233)
         acc = 31 * acc + jl.Short.hashCode(a(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 235)
         i += 1
       }
       acc
@@ -4043,19 +3878,15 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       while (i != len) {
         if (i != 0)
           sb.append(", ")
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 256)
         sb.append(a(i).toInt)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 260)
         i += 1
       }
       sb.append(']').toString()
     }
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 266)
 
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 270)
+  // Elements are equal exactly when their bytes are, so compare the bytes.
   // Floating point arrays compare elements with `equals` semantics instead.
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 272)
   @inline
   final private[util] def equalsImpl(a: Array[scala.Short], b: Array[scala.Short]): Boolean = {
     // scalastyle:off return
@@ -4066,23 +3897,16 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 283)
-    if (len >= jl.BulkOps.MinBytes / 2)
-      return a(0) == b(0) &&
-        jl.BulkOps.sameBits(a, 0, b, 0, len, 1)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 287)
-    var i = 0
-    while (i != len) {
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 292)
-      if (a(i) != b(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 294)
-        return false
-      i += 1
-    }
-    true
+    if (len > jl.BulkOps.MinBytes / 2)
+      a(0) == b(0) && jl.BulkOps.sameBits(a, 0, b, 0, len, 1)
+    else
+      RawMemory.bytesEqual(
+        a.asInstanceOf[ShortArray].atRawUnsafe(0),
+        b.asInstanceOf[ShortArray].atRawUnsafe(0),
+        len.toLong << 1
+      )
     // scalastyle:on return
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 302)
 
   /* `startIndex == endIndex` means not found. Indices are unsigned 31-bit
    * integers, so the sum used for `mid` does not overflow once shifted.
@@ -4100,24 +3924,20 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     } else {
       val mid = (startIndex + endIndex) >>> 1
       val elem = a(mid)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 320)
       if (elem > key)
         binarySearchImpl(a, startIndex, mid, key)
       else if (elem < key)
         binarySearchImpl(a, mid + 1, endIndex, key)
       else
         mid
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 336)
     }
   }
 
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 492)
 
   /** Unstable sort of `a(start until end)`. */
   @inline
   final private[util] def sortImpl(a: Array[scala.Short], start: Int, end: Int): Unit =
     pdqSort(a, start, end)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 498)
 
   /* Pattern-defeating quicksort, ported from pdqsort
    * (https://github.com/orlp/pdqsort). Altered: translated to Scala, one copy
@@ -4552,7 +4372,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       }
     }
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 123)
 
   // AnyRef
 
@@ -4577,7 +4396,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
   ): Array[scala.AnyRef] = {
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 148)
     if (LinktimeInfo.gc.isHelix) {
       Proxy.GC_Helix_copyOfObjectArray(original, 0, copyLength, newLength)
     } else {
@@ -4585,7 +4403,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       System.arraycopy(original, 0, ret, 0, copyLength)
       ret
     }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 164)
   }
 
   @inline
@@ -4597,7 +4414,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (start > end)
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 176)
     if (LinktimeInfo.gc.isHelix) {
       val origLen = original.length
       checkArrayLength(retLength)
@@ -4611,7 +4427,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       System.arraycopy(original, start, ret, 0, copyLength)
       ret
     }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 204)
   }
 
   @inline
@@ -4620,14 +4435,10 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       0
     } else {
       val len = a.length
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 216)
       var acc = 1
       var i = 0
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 229)
       while (i != len) {
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 231)
         acc = 31 * acc + Objects.hashCode(a(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 235)
         i += 1
       }
       acc
@@ -4648,19 +4459,14 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       while (i != len) {
         if (i != 0)
           sb.append(", ")
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 258)
         sb.append(a(i))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 260)
         i += 1
       }
       sb.append(']').toString()
     }
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 266)
 
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 268)
   // Elements are equal as by `Objects.equals`.
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 272)
   @inline
   final private[util] def equalsImpl(a: Array[scala.AnyRef], b: Array[scala.AnyRef]): Boolean = {
     // scalastyle:off return
@@ -4671,19 +4477,15 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 287)
     var i = 0
     while (i != len) {
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 290)
       if (!Objects.equals(a(i), b(i)))
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 294)
         return false
       i += 1
     }
     true
     // scalastyle:on return
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 302)
 
   /* `startIndex == endIndex` means not found. Indices are unsigned 31-bit
    * integers, so the sum used for `mid` does not overflow once shifted.
@@ -4702,7 +4504,6 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     } else {
       val mid = (startIndex + endIndex) >>> 1
       val elem = a(mid)
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 328)
       val comparison = cmp.compare(elem, key)
       if (comparison > 0)
         binarySearchImpl(a, startIndex, mid, key, cmp)
@@ -4710,11 +4511,9 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
         binarySearchImpl(a, mid + 1, endIndex, key, cmp)
       else
         mid
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 336)
     }
   }
 
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 340)
   /** Stable sort of `a(start until end)`: merge sort, with insertion sort for
    *  short runs.
    */
@@ -4824,5 +4623,4 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       }
     }
   }
-// ###sourceLocation(file: "/working_dir/c_5e6470e75d7929ca/scala-native/javalib/src/main/scala/java/util/ArraysSpecializedMethods.scala.gyb", line: 935)
 }
