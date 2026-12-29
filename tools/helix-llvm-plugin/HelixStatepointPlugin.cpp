@@ -1118,6 +1118,9 @@ static void rematDerivedRawPtrs(Function &F) {
     }
 
     DenseMap<std::pair<BasicBlock *, BasicBlock *>, BasicBlock *> SplitEdges;
+    // Several edges of a switch may lead from one block to a PHI node, which
+    // has to get the same value from all of them.
+    DenseMap<std::pair<PHINode *, BasicBlock *>, Value *> OfBlock;
     for (const RematTarget &T : Targets) {
       Instruction *InsertPt = T.InsertPt;
       if (T.IsInvokeNormalEdge) {
@@ -1133,7 +1136,15 @@ static void rematDerivedRawPtrs(Function &F) {
         if (!EdgeBB) continue;
         InsertPt = EdgeBB->getTerminator();
       }
-      Value *Cloned = cloneRawChainBefore(ASC, T.Leaf, InsertPt, ParentOf);
+      Value **Known = nullptr;
+      if (auto *PN = dyn_cast<PHINode>(T.U->getUser())) {
+        Known = &OfBlock[{PN, PN->getIncomingBlock(*T.U)}];
+      }
+      Value *Cloned = Known ? *Known : nullptr;
+      if (!Cloned) {
+        Cloned = cloneRawChainBefore(ASC, T.Leaf, InsertPt, ParentOf);
+        if (Known) *Known = Cloned;
+      }
       T.U->set(Cloned);
     }
 
@@ -1911,11 +1922,13 @@ static void runOnFunction(Function &F, Module &M,
 
   stripNonValidDataFromBody(F);
   promoteRawAddrSpacePhis(F);
+  SmallVector<std::pair<CallBase *, WeakTrackingVH>, 4> AddressPins;
   {
     helix::AddressBits Bits(
         F, [](const CallBase &CB) { return isSafepointCall(CB); },
         [](const Value *V) { return !isNonGCValue(V); });
     Bits.run();
+    AddressPins = std::move(Bits.Pins);
     Stats.AddressBitsRecomputed += Bits.Recomputed;
     Stats.AddressBitsSplit += Bits.Split;
     Stats.AddressBitsMerged += Bits.Merged;
@@ -2041,7 +2054,9 @@ static void runOnFunction(Function &F, Module &M,
                               Instruction *Before) -> Instruction * {
     IRBuilder<> PB(Before);
     Type *I64Ty = Type::getInt64Ty(F.getContext());
-    Value *AsInt = PB.CreatePtrToInt(RawV, I64Ty);
+    Value *AsInt = RawV->getType()->isPointerTy()
+                       ? PB.CreatePtrToInt(RawV, I64Ty)
+                       : RawV;
     Value *Tagged = PB.CreateOr(AsInt, ConstantInt::get(I64Ty, 1));
     return cast<Instruction>(PB.CreateIntToPtr(
         Tagged, PointerType::get(F.getContext(), 1), "helix.rawpin"));
@@ -2242,6 +2257,11 @@ static void runOnFunction(Function &F, Module &M,
           addCand(Pin->getOperand(0));
       }
     }
+  }
+
+  // Numbers computed from an address that stay as they are.
+  for (auto &[CB, Place] : AddressPins) {
+    if (Place) RawArgPins[CB].push_back(createRawSelfPin(Place, CB));
   }
 
   // The pins above may have brought new values.

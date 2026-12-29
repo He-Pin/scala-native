@@ -5,9 +5,9 @@
 #
 # Numbers computed from the address of an object, such as the card of a slot:
 # the collector does not update them, so none may be used past a safepoint. The
-# plugin computes them again from the reference. `check.py` looks for uses past
-# a safepoint on its own: it has to find them in the modules as written and
-# after the optimizer alone, and none after the plugin.
+# plugin computes them again from the reference, or pins the object. `check.py`
+# looks for uses past a safepoint on its own: it has to find them in the modules
+# as written and after the optimizer alone, and none after the plugin.
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -362,6 +362,38 @@ exit:
   ret void
 }
 
+; stale 1: a landing pad cannot hold the merge of its own edge.
+define i64 @merged_into_pad(ptr addrspace(1) %a, ptr addrspace(1) %b, i1 %c) gc "statepoint-example" personality ptr @personality {
+entry:
+  %x = ptrtoint ptr addrspace(1) %a to i64
+  br i1 %c, label %left, label %join
+left:
+  %y = ptrtoint ptr addrspace(1) %b to i64
+  br label %join
+join:
+  %m = phi i64 [ %x, %entry ], [ %y, %left ]
+  invoke void @poll() to label %done unwind label %pad
+done:
+  %once = phi i64 [ %m, %join ]
+  ret i64 %once
+pad:
+  %late = phi i64 [ %m, %join ]
+  %lp = landingpad token cleanup
+  ret i64 %late
+}
+
+; stale 1: the card number is a part of the bits.
+define void @masked_card(ptr addrspace(1) %a) gc "statepoint-example" {
+entry:
+  %bits = ptrtoint ptr addrspace(1) %a to i64
+  %shifted = lshr i64 %bits, 9
+  %index = and i64 %shifted, 67108863
+  call void @leaf(i64 %index)
+  call void @poll()
+  call void @leaf(i64 %index)
+  ret void
+}
+
 ; stale 1: a function of the compiler.
 define i64 @intrinsics(ptr addrspace(1) %a) gc "statepoint-example" {
 entry:
@@ -626,7 +658,7 @@ for m in re.finditer(r'((?:^;[^\n]*\n)*)^define [^@]*@(\w+)\(([^\n]*)\{\n(.*?)^\
     if got != want:
         print('FAIL: %s: past a safepoint: %s, expected %s' % (fn, got, want))
         bad = 1
-if count != 25:
+if count != 27:
     print('FAIL: %d functions' % count)
     bad = 1
 sys.exit(bad)
@@ -647,6 +679,89 @@ for level in O0 O2; do
   "$OPT" -passes=verify -disable-output "$WORK_DIR/$level.ll"
   python3 "$WORK_DIR/check.py" "$WORK_DIR/$level.ll" none
 done
+
+# Where a number cannot be computed again, its object has to stay in place: the
+# safepoint gets an address in it that marks it as pinned.
+python3 - > "$WORK_DIR/pinned.ll" << 'EOF'
+print("""target triple = "x86_64-pc-linux-gnu"
+
+declare void @poll()
+declare void @leaf(i64) "gc-leaf-function"
+declare void @leaf_pointer(ptr) "gc-leaf-function"
+
+; The number advances around the loop, and is compared with one that does not.
+define void @cursor(ptr addrspace(1) %a, i64 %n) gc "statepoint-example" {
+entry:
+  %start = ptrtoint ptr addrspace(1) %a to i64
+  %end = add i64 %start, %n
+  br label %loop
+loop:
+  %at = phi i64 [ %start, %entry ], [ %next, %loop ]
+  call void @leaf(i64 %at)
+  call void @poll()
+  %next = add i64 %at, 8
+  %more = icmp ne i64 %next, %end
+  br i1 %more, label %loop, label %exit
+exit:
+  ret void
+}
+
+; Several edges of a switch bring the same pointer.
+define void @same_block_twice(ptr addrspace(1) %a, i32 %n) gc "statepoint-example" {
+entry:
+  %raw = addrspacecast ptr addrspace(1) %a to ptr
+  %slot = getelementptr i8, ptr %raw, i64 16
+  call void @poll()
+  switch i32 %n, label %other [ i32 1, label %join
+                                i32 2, label %join ]
+other:
+  br label %join
+join:
+  %p = phi ptr [ %slot, %entry ], [ %slot, %entry ], [ null, %other ]
+  call void @leaf_pointer(ptr %p)
+  ret void
+}
+
+; Each merge depends on the one before it.
+define void @chained(ptr addrspace(1) %a, ptr %flag) gc "statepoint-example" {
+entry:
+  %n0 = ptrtoint ptr addrspace(1) %a to i64
+  br label %join0""")
+for i in range(16):
+    if i:
+        print(f"join{i}:\n  %n{i} = phi i64 [ %n{i - 1}, %join{i - 1} ],"
+              f" [ %s{i - 1}, %step{i - 1} ]")
+    else:
+        print("join0:")
+    print(f"""  %c{i} = load volatile i1, ptr %flag
+  br i1 %c{i}, label %step{i}, label %join{i + 1}
+step{i}:
+  call void @leaf(i64 %n{i})
+  %s{i} = add i64 %n{i}, 1
+  br label %join{i + 1}""")
+print("""join16:
+  %last = phi i64 [ %n15, %join15 ], [ %s15, %step15 ]
+  call void @poll()
+  call void @leaf(i64 %last)
+  ret void
+}""")
+EOF
+HELIX_SP_PLUGIN_STATS=1 "$OPT" -load-pass-plugin="$PLUGIN" -passes='default<O0>' -S \
+  "$WORK_DIR/pinned.ll" -o "$WORK_DIR/pinned.out.ll" 2> "$WORK_DIR/pinned.log"
+"$OPT" -passes=verify -disable-output "$WORK_DIR/pinned.out.ll"
+for fn in cursor chained; do
+  if ! sed -n "/^define void @$fn(/,/^}/p" "$WORK_DIR/pinned.out.ll" |
+    grep 'gc.statepoint' | grep -q 'helix.rawpin'; then
+    echo "FAIL: $fn: the object of a number that is left can move" >&2
+    exit 1
+  fi
+done
+# The number of copies has a limit.
+size=$(wc -l < "$WORK_DIR/pinned.out.ll")
+if [ "$size" -gt 800 ]; then
+  echo "FAIL: chained merges: $size lines" >&2
+  exit 1
+fi
 
 # The loop without a safepoint computes the address once, ahead of it.
 loop=$(sed -n '/^define void @no_poll/,/^}/p' "$WORK_DIR/O0.ll" | sed -n '/^loop:/,/^exit:/p')
