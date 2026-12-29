@@ -123,9 +123,11 @@
 extern SN_ThreadLocal jmp_buf *oomCatchBuf;
 extern SN_ThreadLocal void *oomCaughtError;
 extern SN_ThreadLocal bool oomCaughtWasFallback;
+extern SN_ThreadLocal bool oomCaughtWasStallTimeout;
 // Runs inside the mock error constructor, after its allocation.
 extern void (*oomWhileCreatingError)(void);
 extern uint64_t mockFallbackOomSentinel;
+extern uint64_t mockFallbackStallTimeoutOomSentinel;
 
 extern SN_ThreadLocal void *mockCurrentThread;
 extern SN_ThreadLocal void *mockCurrentNativeThread;
@@ -560,7 +562,9 @@ void helixTestConfigureMockUnwind(const HelixTestMockFrame *frames,
                                   int frameCount,
                                   HelixTestUnwindStepHookFn stepHook);
 
+extern void *scalanative_GC_helix_alloc_immortal(void *info, size_t size);
 extern void *scalanative_GC_helix_alloc_pinned(void *info, size_t size);
+extern void *scalanative_GC_helix_alloc_raw_ptr_box(void *info, size_t size);
 extern void *scalanative_GC_helix_alloc_small_8(void *info);
 extern void *scalanative_GC_helix_alloc_small_16(void *info);
 extern void *scalanative_GC_helix_alloc_small_24(void *info);
@@ -587,5 +591,6 @@ void test_offheap_raw_ptr_pin_evacuate_and_auto_unpin(void);
 void test_live_filtered_verified_card_scan_and_fast_slice_walk(void);
 void test_ultra_low_surv_weighted_cset_and_alloc_pinned(void);
 void test_symmetric_cas_stale_expected_and_offheap_slots(void);
+void test_reactive_alloc_stall_timeout_deadline_and_self_healing(void);
 
 #endif // HELIX_TEST_COMMON_H

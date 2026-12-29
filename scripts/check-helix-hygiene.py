@@ -554,7 +554,7 @@ def run_self_tests(root: Path, today_override: Optional[dt.date] = None) -> int:
     # 1. Live repository Gate B check using real UTC date (never frozen).
     env_cnt, compat_cnt, live_errs = check_repo_hygiene(root, live_today)
     assert not live_errs, f"live repo hygiene failed: {live_errs}"
-    assert env_cnt == 51, f"expected 51 registered GC_HELIX_* vars, got {env_cnt}"
+    assert env_cnt == 52, f"expected 52 registered GC_HELIX_* vars, got {env_cnt}"
     print(
         f"  [PASS] Helix hygiene gate verified 1:1 registry for {env_cnt} GC_HELIX_* "
         f"env vars, zero hardcoded core-count thresholds in runtime C/H, and "

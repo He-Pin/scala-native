@@ -214,6 +214,119 @@ class HelixGCVirtualThreadStressTest {
     }
     assertEquals(499500, holder.expensiveLazy.id)
   }
+
+  @Test def virtualThreadAllocDeadlineIsolationAndFallbackImmutability()
+      : Unit = {
+    AssumesHelper.assumeSupportsVirtualThreads()
+    assumeTrue("Helix GC test", LinktimeInfo.gc.isHelix)
+
+    // 1. Preallocated OutOfMemory fallback singletons must reject suppressed/cause/stack mutations.
+    val heapFallback: OutOfMemoryError =
+      try { OutOfMemory.throwFallback(); null }
+      catch { case e: OutOfMemoryError => e }
+    val stallFallback: OutOfMemoryError =
+      try { OutOfMemory.throwStallTimeoutFallback(); null }
+      catch { case e: OutOfMemoryError => e }
+
+    assertNotNull(heapFallback)
+    assertNotNull(stallFallback)
+    assertFalse(heapFallback eq stallFallback)
+    assertFalse(GCDiagnostics.isAllocStallTimeout(heapFallback))
+    assertTrue(GCDiagnostics.isAllocStallTimeout(stallFallback))
+
+    List(heapFallback, stallFallback).foreach { singleton =>
+      singleton.addSuppressed(new RuntimeException("suppressed-retention-leak"))
+      assertSame(
+        singleton,
+        singleton.initCause(new RuntimeException("cause-leak"))
+      )
+      assertSame(singleton, singleton.fillInStackTrace())
+      singleton.setStackTrace(
+        scala.Array(
+          new StackTraceElement("LeakCls", "leakMethod", "Leak.scala", 1)
+        )
+      )
+      assertEquals(0, singleton.getSuppressed().length)
+      assertNull(singleton.getCause())
+      assertEquals(0, singleton.getStackTrace().length)
+    }
+
+    // 2. VirtualThread mount/unmount isolation of packed deadline + exemption context.
+    val numVTs = 24
+    val latch = new CountDownLatch(numVTs)
+    val failure = new AtomicReference[java.lang.Throwable](null)
+    val executor = Executors.newVirtualThreadPerTaskExecutor()
+    try {
+      var idx = 0
+      while (idx < numVTs) {
+        val mode = idx % 3
+        val timeoutNs = (2000L + idx * 100L) * 1000000L
+        executor.submit(new Runnable {
+          def run(): Unit = {
+            try {
+              assertEquals(0L, GCDiagnostics.getAllocDeadlineNanos())
+              assertFalse(GCDiagnostics.isThreadAllocStallExempt())
+              if (mode == 0) {
+                // Unarmed VT: must never inherit another VT's deadline or exemption across carrier hops.
+                var step = 0
+                while (step < 12) {
+                  assertEquals(0L, GCDiagnostics.getAllocDeadlineNanos())
+                  assertFalse(GCDiagnostics.isThreadAllocStallExempt())
+                  Thread.sleep(1)
+                  Thread.`yield`()
+                  step += 1
+                }
+              } else if (mode == 1) {
+                GCDiagnostics.withAllocTimeoutNanos(timeoutNs) {
+                  val expected = GCDiagnostics.getAllocDeadlineNanos()
+                  assertTrue(expected > 0L)
+                  var step = 0
+                  while (step < 12) {
+                    assertEquals(
+                      expected,
+                      GCDiagnostics.getAllocDeadlineNanos()
+                    )
+                    assertFalse(GCDiagnostics.isThreadAllocStallExempt())
+                    Thread.sleep(1)
+                    Thread.`yield`()
+                    step += 1
+                  }
+                }
+                assertEquals(0L, GCDiagnostics.getAllocDeadlineNanos())
+              } else {
+                GCDiagnostics.withAllocStallExempt {
+                  val armed = GCDiagnostics.setAllocTimeoutNanos(timeoutNs)
+                  assertTrue(armed > 0L)
+                  var step = 0
+                  while (step < 12) {
+                    assertTrue(GCDiagnostics.isThreadAllocStallExempt())
+                    assertEquals(armed, GCDiagnostics.getAllocDeadlineNanos())
+                    Thread.sleep(1)
+                    Thread.`yield`()
+                    step += 1
+                  }
+                  GCDiagnostics.clearAllocDeadline()
+                }
+                assertFalse(GCDiagnostics.isThreadAllocStallExempt())
+                assertEquals(0L, GCDiagnostics.getAllocDeadlineNanos())
+              }
+            } catch {
+              case t: java.lang.Throwable => failure.compareAndSet(null, t)
+            } finally {
+              latch.countDown()
+            }
+          }
+        })
+        idx += 1
+      }
+      assertTrue(latch.await(60, TimeUnit.SECONDS))
+      if (failure.get() != null) throw failure.get()
+      assertEquals(0L, GCDiagnostics.getAllocDeadlineNanos())
+      assertFalse(GCDiagnostics.isThreadAllocStallExempt())
+    } finally {
+      executor.close()
+    }
+  }
 }
 
 object HelixGCVirtualThreadStressTest {

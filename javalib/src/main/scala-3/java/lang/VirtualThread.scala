@@ -965,6 +965,7 @@ private[java] final class VirtualThread(
     }
     NativeThread.setCurrentThread(this)
     swapModuleInitializationContext()
+    mountAllocDeadlineContext()
   }
 
   /** While unmounted: this VT's chain of module initializations in progress (module_load.c). While mounted: the
@@ -973,15 +974,33 @@ private[java] final class VirtualThread(
    */
   private var moduleInitializationContext: RawPtr = compiletime.uninitialized
 
+  /** Packed allocation-stall deadline & exemption context swapped on mount/unmount so carrier threads never leak
+   *  request deadlines across virtual threads.
+   */
+  private var allocDeadlineContext: Long = 0L
+  private var allocDeadlineMounted: scala.Boolean = false
+
   @alwaysinline private def swapModuleInitializationContext(): Unit =
     if (isMultithreadingEnabled)
       moduleInitializationContext = VirtualThread.ModuleInitialization.swapContext(moduleInitializationContext)
+
+  @alwaysinline private def mountAllocDeadlineContext(): Unit = {
+    allocDeadlineContext = VirtualThread.AllocDeadline.swapContext(allocDeadlineContext)
+    allocDeadlineMounted = true
+  }
+
+  @alwaysinline private def unmountAllocDeadlineContext(): Unit =
+    if (allocDeadlineMounted) {
+      allocDeadlineMounted = false
+      allocDeadlineContext = VirtualThread.AllocDeadline.swapContext(allocDeadlineContext)
+    }
 
   /** Restores the carrier as `NativeThread.currentThread`, clears `carrierThread` under `interruptLock`, and clears the
    *  carrier interrupt bit we used for proxying this VT’s interrupt.
    */
   private def unmount(): Unit = {
     // First, so the carrier never keeps a chain pointing into this VT's stack.
+    unmountAllocDeadlineContext()
     swapModuleInitializationContext()
     if (this.state == State.Running) {
       throw new IllegalStateException("Cannot unmount virtual thread while Running")
@@ -1266,6 +1285,11 @@ object VirtualThread {
     def swapContext(context: RawPtr): RawPtr = extern
   }
 
+  @extern private object AllocDeadline {
+    @name("scalanative_GC_swap_alloc_deadline_context")
+    def swapContext(context: Long): Long = extern
+  }
+
   /** How soon after an unpark a thread has to unmount for deferring to pay off: about one carrier wake-up. */
   private final val DeferredUnparkBudgetNanos = 20000L
 
@@ -1402,37 +1426,42 @@ object VirtualThread {
             } catch {
               case ex: Throwable =>
                 vt.onContinuationStack = false
-                vt.getUncaughtExceptionHandler().uncaughtException(vt, ex)
-                vt.afterDone()
+                vt.unmountAllocDeadlineContext()
+                try vt.getUncaughtExceptionHandler().uncaughtException(vt, ex)
+                finally vt.afterDone()
             } finally {
               vt.onContinuationStack = false
-              // Post-yield on carrier: reconcile parked state with permit.
-              val s = vt.state
-              // Park path: Parked/TimedParked (LockSupport.park) + parkPermit; skip when resumeExecution null (wait).
-              if ((s == State.Parked || s == State.TimedParked) &&
-                  vt.resumeExecution != null &&
-                  vt.getAndSetParkPermit(false)) {
-                if (!vt.compareAndSetState(s, State.Unparked)) vt.setParkPermit(true)
-                else {
-                  vt.requestRun(lazily = true)
-                  didAfterYieldSubmit = true
-                }
-              }
-              // Block path: wait/enter blocked states + blockPermit.
-              if ((s == State.Blocked || s == State.TimedBlocked || s == State.MonitorBlocked) &&
-                  vt.getAndSetBlockPermit(false)) {
-                if (!vt.compareAndSetState(s, State.Unblocked)) {
-                  vt.setBlockPermit(true)
-                } else {
-                  vt.requestRun(lazily = true)
-                  didAfterYieldSubmit = true
-                }
-              }
-              resubmitYield =
-                (vt.state == State.Yielded || vt.state == State.Unparked || vt.state == State.Unblocked) &&
-                  (vt.resumeExecution != null) && !didAfterYieldSubmit
+              vt.unmountAllocDeadlineContext()
               val previousCarrier = vt.carrierThread
-              vt.unmount()
+              try {
+                // Post-yield on carrier: reconcile parked state with permit.
+                val s = vt.state
+                // Park path: Parked/TimedParked (LockSupport.park) + parkPermit; skip when resumeExecution null (wait).
+                if ((s == State.Parked || s == State.TimedParked) &&
+                    vt.resumeExecution != null &&
+                    vt.getAndSetParkPermit(false)) {
+                  if (!vt.compareAndSetState(s, State.Unparked)) vt.setParkPermit(true)
+                  else {
+                    vt.requestRun(lazily = true)
+                    didAfterYieldSubmit = true
+                  }
+                }
+                // Block path: wait/enter blocked states + blockPermit.
+                if ((s == State.Blocked || s == State.TimedBlocked || s == State.MonitorBlocked) &&
+                    vt.getAndSetBlockPermit(false)) {
+                  if (!vt.compareAndSetState(s, State.Unblocked)) {
+                    vt.setBlockPermit(true)
+                  } else {
+                    vt.requestRun(lazily = true)
+                    didAfterYieldSubmit = true
+                  }
+                }
+                resubmitYield =
+                  (vt.state == State.Yielded || vt.state == State.Unparked || vt.state == State.Unblocked) &&
+                    (vt.resumeExecution != null) && !didAfterYieldSubmit
+              } finally {
+                vt.unmount()
+              }
               vt.settleDeferredUnpark()
               vt.scheduleDeferredTimeout()
               if (previousCarrier != null) {

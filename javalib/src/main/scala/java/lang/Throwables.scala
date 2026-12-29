@@ -36,7 +36,7 @@ class Throwable protected (
       )
     }
 
-    if (enableSuppression) this.synchronized {
+    if (enableSuppression && !isImmutableFallbackSingleton) this.synchronized {
       if (suppressed eq null) {
         suppressed = Array(exception)
       } else {
@@ -80,6 +80,8 @@ class Throwable protected (
         "Self-causation not permitted"
       )
     }
+
+    if (isImmutableFallbackSingleton) return this
 
     this.synchronized {
       if (e != null) {

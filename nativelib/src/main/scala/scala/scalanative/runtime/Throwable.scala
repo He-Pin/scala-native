@@ -21,10 +21,13 @@ abstract class Throwable @noinline protected (
   if (writableStackTrace)
     fillInStackTrace()
 
+  protected final def isImmutableFallbackSingleton: scala.Boolean =
+    OutOfMemory.isFallback(this)
+
   def fillInStackTrace(): Throwable = {
     // currentRawStackTrace should be handling exclusion in its own
     // critical section, but does not. So do
-    if (writableStackTrace) this.synchronized {
+    if (writableStackTrace && !OutOfMemory.isFallback(this)) this.synchronized {
       // Collect stack trace lazilly (only IP addresses), materialize StackTraceElements on demand
       this.rawStackTrace = StackTrace.currentRawStackTrace()
       this.stackTrace = null
@@ -38,7 +41,7 @@ abstract class Throwable @noinline protected (
   }
 
   def setStackTrace(stackTrace: scala.Array[StackTraceElement]): Unit = {
-    if (writableStackTrace) this.synchronized {
+    if (writableStackTrace && !OutOfMemory.isFallback(this)) this.synchronized {
       var i = 0
       while (i < stackTrace.length) {
         if (stackTrace(i) eq null)

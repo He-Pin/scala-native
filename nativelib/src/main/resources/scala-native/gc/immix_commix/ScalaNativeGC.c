@@ -105,6 +105,28 @@ bool scalanative_GC_get_alloc_stall_summary(uint64_t *outFields,
 
 uint32_t scalanative_GC_get_memory_pressure_permille(void) { return 0U; }
 
+void scalanative_GC_set_alloc_deadline_ns(uint64_t deadlineMonoNs) {
+    (void)deadlineMonoNs;
+}
+
+uint64_t scalanative_GC_get_alloc_deadline_ns(void) { return 0ULL; }
+
+uint64_t scalanative_GC_set_alloc_timeout_ns(uint64_t timeoutNs) {
+    (void)timeoutNs;
+    return 0ULL;
+}
+
+void scalanative_GC_set_alloc_stall_exempt(bool exempt) { (void)exempt; }
+
+bool scalanative_GC_is_alloc_stall_exempt(void) { return false; }
+
+uint64_t scalanative_GC_swap_alloc_deadline_context(uint64_t packedCtx) {
+    (void)packedCtx;
+    return 0ULL;
+}
+
+void scalanative_GC_set_module_init_active(bool active) { (void)active; }
+
 bool scalanative_GC_get_pause_info(size_t recentIndex, uint64_t *outFields,
                                    size_t fieldCount) {
     (void)recentIndex;

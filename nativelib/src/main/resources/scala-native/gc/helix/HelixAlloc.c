@@ -21,12 +21,35 @@
 #endif
 
 extern void *scalanative_createOutOfMemoryError(void);
+extern void *scalanative_createAllocStallTimeoutError(void);
 __attribute__((noreturn)) extern void scalanative_throw(void *obj);
 __attribute__((noreturn)) extern void
 scalanative_throwOutOfMemoryErrorFallback(void);
+__attribute__((noreturn)) extern void
+scalanative_throwAllocStallTimeoutErrorFallback(void);
 
 static void returnUntouchedFreshRegion(HelixHeap *heap, HelixRegion *r,
                                        HelixRegionState oldState);
+static void helixReturnSliceTail(HelixHeap *heap, uint32_t regionId,
+                                 uintptr_t cursor, uintptr_t limit);
+
+enum {
+    HELIX_EMERGENCY_OOM_NONE = 0U,
+    HELIX_EMERGENCY_OOM_HEAP_SPACE = 1U,
+    HELIX_EMERGENCY_OOM_STALL_TIMEOUT = 2U
+};
+
+// Thread-local reentrancy tracker `((uint64_t)kind << 32) | regionId` active
+// strictly while constructing an OutOfMemoryError inside the emergency TLAB.
+SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, uint64_t, helixEmergencyOomState,
+                       0ULL);
+#define helixEmergencyOomState SN_THREAD_LOCAL(helixEmergencyOomState)
+
+static inline bool helix_isInEmergencyOom(void) {
+    return UNLIKELY(helixEmergencyOomState != 0ULL);
+}
+
+static void helix_abortIfReentrantEmergencyOom(HelixHeap *heap);
 
 // Per-thread Caffeine StripedBuffer/Striped64 collision probe fallback for GC
 // worker threads (mutators use `self->poolProbe` directly in-register with zero
@@ -689,7 +712,8 @@ static void recordAllocationPublish(HelixHeap *heap, MutatorThread *self,
                                       memory_order_relaxed))) {
         atomic_fetch_add_explicit(&heap->nocacheSlowAllocs, 1ULL,
                                   memory_order_relaxed);
-        if (self != NULL && self->tlab.limit > self->tlab.cursor) {
+        if (self != NULL && !helix_isInEmergencyOom() &&
+            self->tlab.limit > self->tlab.cursor) {
             if (self->tlabSampleEnd < self->tlab.limit) {
                 self->tlabSampleEnd = self->tlab.limit;
             }
@@ -847,8 +871,165 @@ static inline bool helix_hasRepeatedZeroReclaimOld(const HelixHeap *heap) {
                                 memory_order_acquire) >= 2U;
 }
 
-static inline void helix_maybePaceRedlineRefill(HelixHeap *heap,
-                                                size_t allocBytes) {
+static inline bool helix_isStallTimeoutExempt(const MutatorThread *self,
+                                              bool forceExempt) {
+    if (forceExempt || self == NULL) {
+        return true;
+    }
+    if ((self->allocDeadlineContext & HELIX_ALLOC_CTX_EXEMPT_BIT) != 0ULL) {
+        return true;
+    }
+    return HelixMutator_IsModuleInitActive() ||
+           HelixCollector_IsInWeakRefCallback();
+}
+
+static inline bool helix_hasDeadlineExpired(uint64_t deadlineNs,
+                                            uint64_t *outRemNs) {
+    if (LIKELY(deadlineNs == 0ULL)) {
+        if (outRemNs != NULL) {
+            *outRemNs = UINT64_MAX;
+        }
+        return false;
+    }
+    uint64_t nowNs = helixMonotonicNowNs();
+    if (UNLIKELY(nowNs == 0ULL)) {
+        if (outRemNs != NULL) {
+            *outRemNs = UINT64_MAX;
+        }
+        return false;
+    }
+    if (nowNs >= deadlineNs) {
+        if (outRemNs != NULL) {
+            *outRemNs = 0ULL;
+        }
+        return true;
+    }
+    if (outRemNs != NULL) {
+        *outRemNs = deadlineNs - nowNs;
+    }
+    return false;
+}
+
+#define HELIX_SLOW_DEADLINE_RECORDED_BIT HELIX_ALLOC_CTX_EXEMPT_BIT
+
+static inline uint64_t helix_armSlowAllocDeadline(const HelixHeap *heap,
+                                                  MutatorThread *self,
+                                                  bool forceExempt,
+                                                  bool *outOwned) {
+    if (helix_isStallTimeoutExempt(self, forceExempt) ||
+        helix_isInEmergencyOom()) {
+        return 0ULL;
+    }
+    uint64_t active =
+        self->activeSlowAllocDeadlineNs & HELIX_ALLOC_CTX_DEADLINE_MASK;
+    if (active != 0ULL) {
+        return active;
+    }
+    uint64_t reqDeadline =
+        self->allocDeadlineContext & HELIX_ALLOC_CTX_DEADLINE_MASK;
+    uint64_t maxStallNs =
+        atomic_load_explicit(&heap->maxAllocStallNs, memory_order_relaxed);
+    if (reqDeadline == 0ULL && maxStallNs == 0ULL) {
+        return 0ULL;
+    }
+    uint64_t deadline = reqDeadline;
+    if (maxStallNs > 0ULL) {
+        uint64_t nowNs = helixMonotonicNowNs();
+        if (nowNs > 0ULL) {
+            uint64_t stallDeadline =
+                (HELIX_ALLOC_CTX_DEADLINE_MASK - nowNs < maxStallNs)
+                    ? HELIX_ALLOC_CTX_DEADLINE_MASK
+                    : (nowNs + maxStallNs);
+            if (deadline == 0ULL || stallDeadline < deadline) {
+                deadline = stallDeadline;
+            }
+        }
+    }
+    if (deadline != 0ULL) {
+        self->activeSlowAllocDeadlineNs = deadline;
+        if (outOwned != NULL) {
+            *outOwned = true;
+        }
+    }
+    return deadline;
+}
+
+static inline uint64_t
+helix_ensureSlowAllocDeadline(const HelixHeap *heap, MutatorThread *self,
+                              bool forceExempt, bool *ioArmed,
+                              uint64_t *ioDeadlineNs, bool *ioOwned) {
+    if (!(*ioArmed)) {
+        *ioArmed = true;
+        *ioDeadlineNs =
+            helix_armSlowAllocDeadline(heap, self, forceExempt, ioOwned);
+    }
+    return *ioDeadlineNs;
+}
+
+static inline void helix_releaseSlowAllocDeadline(MutatorThread *self,
+                                                  bool owned) {
+    if (UNLIKELY(owned && self != NULL)) {
+        self->activeSlowAllocDeadlineNs = 0ULL;
+    }
+}
+
+static NOINLINE void helix_abortIfReentrantEmergencyOom(HelixHeap *heap) {
+    uint64_t emState = helixEmergencyOomState;
+    if (LIKELY(emState == 0ULL)) {
+        return;
+    }
+    helixEmergencyOomState = 0ULL;
+    uint8_t origKind = (uint8_t)(emState >> 32);
+    MutatorThread *self = currentMutatorThread;
+    if (self != NULL) {
+        self->activeSlowAllocDeadlineNs = 0ULL;
+        if (self->tlab.regionId != UINT32_MAX) {
+            uintptr_t trueLim = self->tlabSampleEnd > self->tlab.limit
+                                    ? self->tlabSampleEnd
+                                    : self->tlab.limit;
+            helixReturnSliceTail(heap, self->tlab.regionId, self->tlab.cursor,
+                                 trueLim);
+            HelixMutatorThread_FlushTlabMetrics(self);
+            self->tlab.regionId = UINT32_MAX;
+        }
+        self->tlabSampleEnd = 0U;
+    }
+    if (origKind == HELIX_EMERGENCY_OOM_STALL_TIMEOUT) {
+        scalanative_throwAllocStallTimeoutErrorFallback();
+    }
+    scalanative_throwOutOfMemoryErrorFallback();
+}
+
+__attribute__((noreturn)) static NOINLINE void
+helix_abortOnStallTimeout(HelixHeap *heap, uint32_t minRegionsNeeded) {
+    MutatorThread *self = currentMutatorThread;
+    bool alreadyRecorded =
+        (self != NULL && (self->activeSlowAllocDeadlineNs &
+                          HELIX_SLOW_DEADLINE_RECORDED_BIT) != 0ULL);
+    if (!alreadyRecorded) {
+        uint64_t nowNs = (uint64_t)Time_current_nanos();
+        atomic_fetch_add_explicit(&heap->allocStallCount, 1ULL,
+                                  memory_order_relaxed);
+        HelixTrace_RecordAllocStall("stall_timeout", nowNs, 0ULL, 0ULL, 0ULL,
+                                    minRegionsNeeded);
+        bool stallUnmanaged = false;
+        helix_stallEnterUnmanaged(self, &stallUnmanaged);
+        HelixSynchronizer_RecordAllocStall("stall_timeout", nowNs, 0ULL, 0ULL,
+                                           0ULL);
+        helix_stallLeaveUnmanaged(self, &stallUnmanaged);
+    }
+    atomic_fetch_add_explicit(&heap->allocStallTimeoutCount, 1ULL,
+                              memory_order_relaxed);
+    HelixHeap_ThrowOutOfMemoryReason(heap, HELIX_OOM_STALL_TIMEOUT);
+}
+
+static inline void
+helix_maybePaceRedlineRefillEx(HelixHeap *heap, size_t allocBytes,
+                               bool forceStallExempt, bool *ioDeadlineArmed,
+                               uint64_t *ioDeadlineNs, bool *ioOwnedDeadline) {
+    if (UNLIKELY(helix_isInEmergencyOom())) {
+        return;
+    }
     uint32_t commNow = HelixHeap_CommittedRegions(heap);
     uint32_t maxEff = HelixHeap_EffectiveMaxRegions(heap);
     uint32_t growableR = maxEff > commNow ? (maxEff - commNow) : 0U;
@@ -860,6 +1041,24 @@ static inline void helix_maybePaceRedlineRefill(HelixHeap *heap,
     uint32_t reserveR = HelixHeap_MinFreeReserveRegions(heap);
     if (HelixPolicy_ClassifyPressureZone(freeNow, reserveR, reserveR, 0U) !=
         HELIX_PRESSURE_REDLINE) {
+        return;
+    }
+    MutatorThread *paceCaller = currentMutatorThread;
+    if (!helix_isStallTimeoutExempt(paceCaller, forceStallExempt)) {
+        uint64_t reqDeadline =
+            paceCaller->allocDeadlineContext & HELIX_ALLOC_CTX_DEADLINE_MASK;
+        if (UNLIKELY(reqDeadline != 0ULL &&
+                     helix_hasDeadlineExpired(reqDeadline, NULL))) {
+            // Shed already-expired RPC/request allocations immediately upon
+            // entering Redline backpressure so scarce headroom serves live
+            // in-budget requests.
+            helix_abortOnStallTimeout(heap, 1U);
+        }
+    }
+    uint64_t deadlineNs = helix_ensureSlowAllocDeadline(
+        heap, paceCaller, forceStallExempt, ioDeadlineArmed, ioDeadlineNs,
+        ioOwnedDeadline);
+    if (UNLIKELY(helix_hasDeadlineExpired(deadlineNs, NULL))) {
         return;
     }
     uint32_t consMarkPm = 250U;
@@ -904,14 +1103,19 @@ static inline void helix_maybePaceRedlineRefill(HelixHeap *heap,
         (atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
          atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ||
          atomic_load_explicit(&heap->bgOldRunning, memory_order_acquire))) {
+        uint64_t remWaitNs = UINT64_MAX;
+        if (UNLIKELY(helix_hasDeadlineExpired(deadlineNs, &remWaitNs)) ||
+            remWaitNs == 0ULL) {
+            return;
+        }
+        uint64_t waitNs = remWaitNs < 100000ULL ? remWaitNs : 100000ULL;
         MutatorThread *self = currentMutatorThread;
         if (self != NULL &&
             atomic_load_explicit(&self->state, memory_order_relaxed) ==
                 GC_MutatorThreadState_Managed) {
             bool paceUnmanaged = false;
             helix_stallEnterUnmanaged(self, &paceUnmanaged);
-            helix_waitBgProgressSliceUnmanaged(heap, 100000ULL, 0U,
-                                               freeNow + 1U);
+            helix_waitBgProgressSliceUnmanaged(heap, waitNs, 0U, freeNow + 1U);
             helix_stallLeaveUnmanaged(self, &paceUnmanaged);
         }
     }
@@ -967,9 +1171,10 @@ helix_chooseAllocEscalation(const HelixHeap *heap, uint32_t *ioStalls,
                                                     curReclaimEpoch);
 }
 
-static void handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
+static bool handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
                                     uint64_t entryFullGcCount,
-                                    bool canUseRecycledGaps, bool forceOld) {
+                                    bool canUseRecycledGaps, bool forceOld,
+                                    uint64_t deadlineNs) {
     const uint64_t stallStartNs = (uint64_t)Time_current_nanos();
     const uint64_t stallCpuStartNs = helixCurrentThreadCpuNanos();
     uint64_t youngWaitNs = 0ULL;
@@ -979,6 +1184,7 @@ static void handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
     bool sawOldMarkWait = false;
     bool sawOldEvacWait = false;
     bool sawSyncOld = false;
+    bool timedOut = false;
     MutatorThread *self = currentMutatorThread;
     bool stallUnmanaged = false;
 
@@ -1059,6 +1265,10 @@ static void handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
             HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
             break;
         }
+        if (UNLIKELY(helix_hasDeadlineExpired(deadlineNs, NULL))) {
+            timedOut = true;
+            break;
+        }
         bool yActive =
             atomic_load_explicit(&heap->youngGcActive, memory_order_acquire);
         bool oActive =
@@ -1093,13 +1303,21 @@ static void handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
                     continue;
                 }
             }
+            uint64_t yRemNs = UINT64_MAX;
+            if (UNLIKELY(helix_hasDeadlineExpired(deadlineNs, &yRemNs))) {
+                timedOut = true;
+                break;
+            }
             assistSteps = 0U;
             youngWaitSteps++;
+            uint64_t ySliceNs = stillToSpacePaceOnly ? 1000000ULL : 2000000ULL;
+            if (yRemNs < ySliceNs) {
+                ySliceNs = yRemNs;
+            }
             helix_stallEnterUnmanaged(self, &stallUnmanaged);
             uint64_t wT0 = (uint64_t)Time_current_nanos();
-            helix_waitBgProgressSliceUnmanaged(
-                heap, stillToSpacePaceOnly ? 1000000ULL : 2000000ULL,
-                minRegionsNeeded, 0U);
+            helix_waitBgProgressSliceUnmanaged(heap, ySliceNs, minRegionsNeeded,
+                                               0U);
             uint64_t wT1 = (uint64_t)Time_current_nanos();
             if (wT1 > wT0) {
                 youngWaitNs += (wT1 - wT0);
@@ -1198,6 +1416,10 @@ static void handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
                 }
             }
             if (assistSteps < 32U && HelixAssist_CanAcceptMutatorAssist(heap)) {
+                if (UNLIKELY(helix_hasDeadlineExpired(deadlineNs, NULL))) {
+                    timedOut = true;
+                    break;
+                }
                 helix_stallLeaveUnmanaged(self, &stallUnmanaged);
                 uint64_t aT0 = (uint64_t)Time_current_nanos();
                 bool helped = HelixAssist_TryHelpActiveGC(heap);
@@ -1210,15 +1432,21 @@ static void handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
                     continue;
                 }
             }
+            uint64_t oRemNs = UINT64_MAX;
+            if (UNLIKELY(helix_hasDeadlineExpired(deadlineNs, &oRemNs))) {
+                timedOut = true;
+                break;
+            }
             assistSteps = 0U;
             oldWaitSteps++;
             if (oldWaitSteps >= 1000U) {
                 break;
             }
+            uint64_t oSliceNs = (oRemNs < 2000000ULL) ? oRemNs : 2000000ULL;
             helix_stallEnterUnmanaged(self, &stallUnmanaged);
             uint64_t wT0 = (uint64_t)Time_current_nanos();
-            helix_waitBgProgressSliceUnmanaged(heap, 2000000ULL,
-                                               minRegionsNeeded, 0U);
+            helix_waitBgProgressSliceUnmanaged(heap, oSliceNs, minRegionsNeeded,
+                                               0U);
             uint64_t wT1 = (uint64_t)Time_current_nanos();
             if (wT1 > wT0) {
                 oldWaitNs += (wT1 - wT0);
@@ -1330,15 +1558,26 @@ static void handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
                      atomic_load_explicit(&heap->oldGcCount,
                                           memory_order_acquire) == curOldCnt;
                      kick++) {
+                    uint64_t kRemNs = UINT64_MAX;
+                    if (UNLIKELY(
+                            helix_hasDeadlineExpired(deadlineNs, &kRemNs))) {
+                        timedOut = true;
+                        break;
+                    }
+                    uint64_t kSliceNs =
+                        (kRemNs < 1000000ULL) ? kRemNs : 1000000ULL;
                     helix_stallEnterUnmanaged(self, &stallUnmanaged);
                     uint64_t wT0 = (uint64_t)Time_current_nanos();
-                    helix_waitBgProgressSliceUnmanaged(heap, 1000000ULL,
+                    helix_waitBgProgressSliceUnmanaged(heap, kSliceNs,
                                                        minRegionsNeeded, 0U);
                     uint64_t wT1 = (uint64_t)Time_current_nanos();
                     if (wT1 > wT0) {
                         oldWaitNs += (wT1 - wT0);
                     }
                     sawOldMarkWait = true;
+                }
+                if (UNLIKELY(timedOut)) {
+                    break;
                 }
                 bool reqStillPending = atomic_load_explicit(
                     &heap->bgRequestOld, memory_order_acquire);
@@ -1354,6 +1593,10 @@ static void handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
                     reqStillPending || oldNowRunning || oldCompleted) {
                     continue;
                 }
+            }
+            if (UNLIKELY(helix_hasDeadlineExpired(deadlineNs, NULL))) {
+                timedOut = true;
+                break;
             }
             helix_stallLeaveUnmanaged(self, &stallUnmanaged);
             sawSyncOld = true;
@@ -1420,7 +1663,13 @@ static void handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
     }
 
     const char *cause = "alloc_stall";
-    if (sawSyncOld) {
+    if (UNLIKELY(timedOut &&
+                 !hasFreeRegionsForMutator(heap, minRegionsNeeded))) {
+        cause = "stall_timeout";
+        if (self != NULL && self->activeSlowAllocDeadlineNs != 0ULL) {
+            self->activeSlowAllocDeadlineNs |= HELIX_SLOW_DEADLINE_RECORDED_BIT;
+        }
+    } else if (sawSyncOld) {
         cause = "sync_old";
     } else if (sawOldEvacWait && oldWaitNs >= youngWaitNs) {
         cause = "old_evac";
@@ -1456,14 +1705,16 @@ static void handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
                 (unsigned)freeExit, (unsigned)commExit);
     }
     helix_stallLeaveUnmanaged(self, &stallUnmanaged);
+    return timedOut;
 }
 
-static inline void handleAllocationStall(HelixHeap *heap,
+static inline bool handleAllocationStall(HelixHeap *heap,
                                          uint32_t minRegionsNeeded,
                                          uint64_t entryFullGcCount,
-                                         bool canUseRecycledGaps) {
-    handleAllocationStallEx(heap, minRegionsNeeded, entryFullGcCount,
-                            canUseRecycledGaps, false);
+                                         bool canUseRecycledGaps,
+                                         uint64_t deadlineNs) {
+    return handleAllocationStallEx(heap, minRegionsNeeded, entryFullGcCount,
+                                   canUseRecycledGaps, false, deadlineNs);
 }
 
 // =============================================================================
@@ -1526,7 +1777,8 @@ void HelixHeap_RefillEmergencyReserve(HelixHeap *heap) {
                               memory_order_release);
 }
 
-static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap) {
+static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap,
+                                               HelixOomReason reason) {
     MutatorThread *self = currentMutatorThread;
     if (self == NULL)
         return false;
@@ -1582,18 +1834,49 @@ static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap) {
     __atomic_store_n(&self->tlab.spanStart, base, __ATOMIC_RELAXED);
     self->tlab.limit = end;
     self->tlab.regionId = rId;
+    self->tlabSampleEnd = 0U;
+    uint64_t kindTag = (reason == HELIX_OOM_STALL_TIMEOUT)
+                           ? (uint64_t)HELIX_EMERGENCY_OOM_STALL_TIMEOUT
+                           : (uint64_t)HELIX_EMERGENCY_OOM_HEAP_SPACE;
+    helixEmergencyOomState = (kindTag << 32) | (uint64_t)rId;
     return true;
 }
 
-__attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap) {
+__attribute__((noreturn)) void
+HelixHeap_ThrowOutOfMemoryReason(HelixHeap *heap, HelixOomReason reason) {
     HelixLockdep_AssertNoLocksHeld("HelixHeap_ThrowOutOfMemory");
-    HelixFootprint_MaybePrintOnOom();
-    HelixHeapDump_MaybeDumpOnOom(heap);
-    if (!HelixHeap_BeginEmergencyAllocation(heap)) {
+    helix_abortIfReentrantEmergencyOom(heap);
+    MutatorThread *preSelf = currentMutatorThread;
+    const bool isStallTimeout = (reason == HELIX_OOM_STALL_TIMEOUT);
+    if (preSelf != NULL) {
+        preSelf->activeSlowAllocDeadlineNs = 0ULL;
+        if (isStallTimeout) {
+            // One-shot auto-disarm of request-scoped deadline so catch/finally
+            // unwinding and cleanup never trigger a secondary timeout OOM.
+            preSelf->allocDeadlineContext &= HELIX_ALLOC_CTX_EXEMPT_BIT;
+        } else {
+            uint64_t reqDeadline =
+                preSelf->allocDeadlineContext & HELIX_ALLOC_CTX_DEADLINE_MASK;
+            if (reqDeadline != 0ULL &&
+                helix_hasDeadlineExpired(reqDeadline, NULL)) {
+                preSelf->allocDeadlineContext &= HELIX_ALLOC_CTX_EXEMPT_BIT;
+            }
+        }
+    }
+    if (!isStallTimeout) {
+        HelixFootprint_MaybePrintOnOom();
+    }
+    HelixHeapDump_MaybeDumpOnOomEx(heap, isStallTimeout);
+    if (!HelixHeap_BeginEmergencyAllocation(heap, reason)) {
+        if (isStallTimeout) {
+            scalanative_throwAllocStallTimeoutErrorFallback();
+        }
         scalanative_throwOutOfMemoryErrorFallback();
     }
     uint32_t rId = currentMutatorThread->tlab.regionId;
-    void *error = scalanative_createOutOfMemoryError();
+    void *error = isStallTimeout ? scalanative_createAllocStallTimeoutError()
+                                 : scalanative_createOutOfMemoryError();
+    helixEmergencyOomState = 0ULL;
     MutatorThread *self = currentMutatorThread;
     if (self != NULL && self->tlab.regionId == rId && rId != UINT32_MAX) {
         // Creating the error can run a collection, after which this region is
@@ -1606,6 +1889,10 @@ __attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap) {
         self->tlab.regionId = UINT32_MAX;
     }
     scalanative_throw(error);
+}
+
+__attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap) {
+    HelixHeap_ThrowOutOfMemoryReason(heap, HELIX_OOM_HEAP_SPACE);
 }
 
 static void *tryDirectAllocFromYoungRegionEx(HelixHeap *heap, uint32_t regionId,
@@ -1952,8 +2239,10 @@ static void *tryAllocFromRecycledGaps(HelixHeap *heap, HelixAllocBuffer *tlab,
     return (void *)sliceStart;
 }
 
-static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
-                            bool allowMediumSuper, bool *outUsedTlab) {
+static void *allocRawMemoryExBody(HelixHeap *heap, size_t alignedSize,
+                                  bool isLeaf, bool allowMediumSuper,
+                                  bool forceStallExempt, bool *ioOwnedDeadline,
+                                  bool *outUsedTlab) {
     if (UNLIKELY(alignedSize > heap->regionSize / 2)) {
         *outUsedTlab = false;
         if (UNLIKELY(alignedSize > heap->heapMaxBytes)) {
@@ -2005,6 +2294,9 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         // proportional mutator pacing/assist before allocating directly into
         // Old so multi-GB/s medium bursts never outrun concurrent Old Mark
         // into a Full-STW collapse.
+        MutatorThread *humSelf = currentMutatorThread;
+        uint64_t humDeadlineNs = 0ULL;
+        bool humDeadlineArmed = false;
         if (trySuper) {
             uint32_t commNow = HelixHeap_CommittedRegions(heap);
             uint32_t freeNow = atomic_load_explicit(&heap->freeRegionCount,
@@ -2014,12 +2306,18 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
             if (paceBand < 4U) {
                 paceBand = 4U;
             }
-            if (atomic_load_explicit(&heap->oldGcActive,
+            if (!helix_isInEmergencyOom() &&
+                atomic_load_explicit(&heap->oldGcActive,
                                      memory_order_acquire)) {
                 if (freeNow <= minFreeNow + paceBand) {
-                    if (HelixAssist_CanAcceptMutatorAssist(heap)) {
+                    helix_ensureSlowAllocDeadline(
+                        heap, humSelf, forceStallExempt, &humDeadlineArmed,
+                        &humDeadlineNs, ioOwnedDeadline);
+                    if (!helix_hasDeadlineExpired(humDeadlineNs, NULL) &&
+                        HelixAssist_CanAcceptMutatorAssist(heap)) {
                         bool assisted = HelixAssist_TryHelpActiveGC(heap);
                         if (assisted &&
+                            !helix_hasDeadlineExpired(humDeadlineNs, NULL) &&
                             atomic_load_explicit(&heap->oldGcActive,
                                                  memory_order_acquire) &&
                             HelixAssist_CanAcceptMutatorAssist(heap)) {
@@ -2030,7 +2328,6 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                     if (critBand < 4U) {
                         critBand = 4U;
                     }
-                    MutatorThread *paceSelf = currentMutatorThread;
                     bool paceUnmanaged = false;
                     for (uint32_t ps = 0U; ps < 4U; ps++) {
                         if (!atomic_load_explicit(&heap->oldGcActive,
@@ -2042,19 +2339,28 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                         if (curF > minFreeNow + critBand) {
                             break;
                         }
+                        uint64_t psRemNs = UINT64_MAX;
+                        if (UNLIKELY(helix_hasDeadlineExpired(humDeadlineNs,
+                                                              &psRemNs)) ||
+                            psRemNs == 0ULL) {
+                            break;
+                        }
                         if (HelixAssist_CanAcceptMutatorAssist(heap)) {
-                            helix_stallLeaveUnmanaged(paceSelf, &paceUnmanaged);
+                            helix_stallLeaveUnmanaged(humSelf, &paceUnmanaged);
                             if (HelixAssist_TryHelpActiveGC(heap)) {
                                 continue;
                             }
                         }
-                        helix_stallEnterUnmanaged(paceSelf, &paceUnmanaged);
+                        uint64_t psWaitNs =
+                            psRemNs < 250000ULL ? psRemNs : 250000ULL;
+                        helix_stallEnterUnmanaged(humSelf, &paceUnmanaged);
                         helix_waitBgProgressSliceUnmanaged(
-                            heap, 250000ULL, 0U, minFreeNow + critBand);
+                            heap, psWaitNs, 0U, minFreeNow + critBand);
                     }
-                    helix_stallLeaveUnmanaged(paceSelf, &paceUnmanaged);
+                    helix_stallLeaveUnmanaged(humSelf, &paceUnmanaged);
                 }
-            } else if (freeNow <= minFreeNow + (paceBand << 1) &&
+            } else if (!helix_isInEmergencyOom() &&
+                       freeNow <= minFreeNow + (paceBand << 1) &&
                        commNow > 0U) {
                 uint32_t oldNow =
                     atomic_load_explicit(&heap->oldRegionCount,
@@ -2080,7 +2386,9 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
             &heap->reclaimProgressEpoch, memory_order_acquire);
         uint32_t humProgressBudget = 64U;
         HelixCollector_CheckTriggers(heap);
-        helix_maybePaceRedlineRefill(heap, alignedSize);
+        helix_maybePaceRedlineRefillEx(heap, alignedSize, forceStallExempt,
+                                       &humDeadlineArmed, &humDeadlineNs,
+                                       ioOwnedDeadline);
         uint32_t humMaxActiveStalls =
             HelixPolicy_ComputeMaxActiveStalls(atomic_load_explicit(
                 &heap->activeYoungPool.stripeCount, memory_order_acquire));
@@ -2092,6 +2400,7 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         uint32_t idleStalls = 0U;
         bool humForcedOld = false;
         int humFullsObserved = 0;
+        bool humTimedOut = false;
         for (uint32_t attempt = 0U; attempt < humMaxAttempts; attempt++) {
             if (trySuper) {
                 void *med = helix_allocMediumObjectMode(
@@ -2106,6 +2415,14 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                     return (void *)HelixRegion_Base(
                         heap->heapBase, heap->regionShift, head->id);
                 }
+            }
+            helix_abortIfReentrantEmergencyOom(heap);
+            helix_ensureSlowAllocDeadline(heap, humSelf, forceStallExempt,
+                                          &humDeadlineArmed, &humDeadlineNs,
+                                          ioOwnedDeadline);
+            if (UNLIKELY(helix_hasDeadlineExpired(humDeadlineNs, NULL))) {
+                humTimedOut = true;
+                break;
             }
             uint64_t curHumReclaimEpoch = atomic_load_explicit(
                 &heap->reclaimProgressEpoch, memory_order_acquire);
@@ -2124,7 +2441,11 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
             uint32_t waitSpan = trySuper ? HELIX_MEDIUM_SUPER_SPAN : span;
             if (gcRunning && activeGcStalls < humMaxActiveStalls) {
                 activeGcStalls++;
-                handleAllocationStall(heap, waitSpan, humEntryFull, false);
+                if (handleAllocationStall(heap, waitSpan, humEntryFull, false,
+                                          humDeadlineNs)) {
+                    humTimedOut = true;
+                    break;
+                }
             } else if (!gcRunning && idleStalls < 2U) {
                 // Always allow up to 2 fresh concurrent Old GC cycles when no
                 // GC is currently running (reclaiming Yuasa SATB floating
@@ -2141,8 +2462,11 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                 if (wantForceOld) {
                     humForcedOld = true;
                 }
-                handleAllocationStallEx(heap, waitSpan, humEntryFull, false,
-                                        wantForceOld);
+                if (handleAllocationStallEx(heap, waitSpan, humEntryFull, false,
+                                            wantForceOld, humDeadlineNs)) {
+                    humTimedOut = true;
+                    break;
+                }
             } else if (!humForcedOld &&
                        atomic_load_explicit(&heap->oldGcCount,
                                             memory_order_acquire) <
@@ -2154,8 +2478,11 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                                              memory_order_acquire)) > 0U) {
                 humForcedOld = true;
                 idleStalls++;
-                handleAllocationStallEx(heap, waitSpan, humEntryFull, false,
-                                        true);
+                if (handleAllocationStallEx(heap, waitSpan, humEntryFull, false,
+                                            true, humDeadlineNs)) {
+                    humTimedOut = true;
+                    break;
+                }
             } else {
                 if (trySuper) {
                     // Concurrent Young/Old GC stalls exhausted without
@@ -2171,6 +2498,10 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                         return (void *)HelixRegion_Base(
                             heap->heapBase, heap->regionShift, fbHead->id);
                     }
+                }
+                if (UNLIKELY(helix_hasDeadlineExpired(humDeadlineNs, NULL))) {
+                    humTimedOut = true;
+                    break;
                 }
                 uint64_t seenFull = atomic_load_explicit(&heap->fullGcCount,
                                                          memory_order_acquire);
@@ -2199,8 +2530,24 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         // fragmentation prevents finding a 4-region contiguous free run.
         HelixRegion *lastTry =
             HelixHeap_AllocHumongousRegionsEx(heap, span, false);
+        if (UNLIKELY(humTimedOut)) {
+            if (lastTry != NULL) {
+                if (trySuper) {
+                    atomic_fetch_add_explicit(
+                        &heap->mediumSuperFallbackHumongous, 1ULL,
+                        memory_order_relaxed);
+                }
+                return (void *)HelixRegion_Base(heap->heapBase,
+                                                heap->regionShift, lastTry->id);
+            }
+            helix_abortOnStallTimeout(heap, span);
+        }
         int humExtraFulls = 0;
         while (lastTry == NULL && humFullsObserved < 2 && humExtraFulls < 2) {
+            if (UNLIKELY(helix_hasDeadlineExpired(humDeadlineNs, NULL))) {
+                humTimedOut = true;
+                break;
+            }
             humExtraFulls++;
             uint64_t seenFull =
                 atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
@@ -2215,7 +2562,8 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
             }
             lastTry = HelixHeap_AllocHumongousRegionsEx(heap, span, false);
         }
-        for (int waitRound = 0; waitRound < 8 && lastTry == NULL; waitRound++) {
+        for (int waitRound = 0;
+             !humTimedOut && waitRound < 8 && lastTry == NULL; waitRound++) {
             if (canMutatorDipIntoEvacReserve(heap, humFullsObserved)) {
                 lastTry = helix_allocHumongousRegionsMode(
                     heap, span, HELIX_RESERVE_MUTATOR_DIP);
@@ -2227,12 +2575,21 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                 canMutatorDipIntoEvacReserve(heap, humFullsObserved)) {
                 break;
             }
+            if (UNLIKELY(helix_hasDeadlineExpired(humDeadlineNs, NULL))) {
+                humTimedOut = true;
+                break;
+            }
             uint64_t curFull =
                 atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
-            handleAllocationStall(heap, span, curFull, false);
+            if (handleAllocationStall(heap, span, curFull, false,
+                                      humDeadlineNs)) {
+                humTimedOut = true;
+                lastTry = HelixHeap_AllocHumongousRegionsEx(heap, span, false);
+                break;
+            }
             lastTry = HelixHeap_AllocHumongousRegionsEx(heap, span, false);
         }
-        if (lastTry == NULL &&
+        if (!humTimedOut && lastTry == NULL &&
             canMutatorDipIntoEvacReserve(heap, humFullsObserved)) {
             lastTry = helix_allocHumongousRegionsMode(
                 heap, span, HELIX_RESERVE_MUTATOR_DIP);
@@ -2244,6 +2601,9 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
             }
             return (void *)HelixRegion_Base(heap->heapBase, heap->regionShift,
                                             lastTry->id);
+        }
+        if (UNLIKELY(humTimedOut)) {
+            helix_abortOnStallTimeout(heap, span);
         }
         HelixHeap_ThrowOutOfMemory(heap);
     }
@@ -2365,11 +2725,16 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         uint64_t medLastReclaimEpoch = atomic_load_explicit(
             &heap->reclaimProgressEpoch, memory_order_acquire);
         uint32_t medProgressBudget = 64U;
+        uint64_t medDeadlineNs = 0ULL;
+        bool medDeadlineArmed = false;
         HelixCollector_CheckTriggers(heap);
-        helix_maybePaceRedlineRefill(heap, alignedSize);
+        helix_maybePaceRedlineRefillEx(heap, alignedSize, forceStallExempt,
+                                       &medDeadlineArmed, &medDeadlineNs,
+                                       ioOwnedDeadline);
         uint32_t medStalls = 0U;
         bool medForcedOld = false;
         int medFullsObserved = 0;
+        bool medTimedOut = false;
         uint32_t medMaxAttempts =
             HelixPolicy_ComputeMaxActiveStalls(atomic_load_explicit(
                 &heap->activeYoungPool.stripeCount, memory_order_acquire)) +
@@ -2389,17 +2754,37 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                 *outUsedTlab = false;
                 return directMem;
             }
+            helix_abortIfReentrantEmergencyOom(heap);
+            helix_ensureSlowAllocDeadline(heap, self, forceStallExempt,
+                                          &medDeadlineArmed, &medDeadlineNs,
+                                          ioOwnedDeadline);
+            if (UNLIKELY(helix_hasDeadlineExpired(medDeadlineNs, NULL))) {
+                medTimedOut = true;
+                break;
+            }
             HelixAllocEscalationAction act = helix_chooseAllocEscalation(
                 heap, &medStalls, &attempt, &medLastReclaimEpoch,
                 &medProgressBudget, medEntryOldTarget, medForcedOld, true);
             if (act == HELIX_ESCALATE_STALL_NORMAL) {
                 medStalls++;
-                handleAllocationStall(heap, 1U, medEntryFull, true);
+                if (handleAllocationStall(heap, 1U, medEntryFull, true,
+                                          medDeadlineNs)) {
+                    medTimedOut = true;
+                    break;
+                }
             } else if (act == HELIX_ESCALATE_STALL_FORCE_OLD) {
                 medForcedOld = true;
                 medStalls++;
-                handleAllocationStallEx(heap, 1U, medEntryFull, true, true);
+                if (handleAllocationStallEx(heap, 1U, medEntryFull, true, true,
+                                            medDeadlineNs)) {
+                    medTimedOut = true;
+                    break;
+                }
             } else {
+                if (UNLIKELY(helix_hasDeadlineExpired(medDeadlineNs, NULL))) {
+                    medTimedOut = true;
+                    break;
+                }
                 uint64_t seenFull = atomic_load_explicit(&heap->fullGcCount,
                                                          memory_order_acquire);
                 bool ranFull =
@@ -2422,8 +2807,19 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
             directMem = tryAllocFromRecycledGaps(heap, NULL, alignedSize,
                                                  alignedSize, false);
         }
+        if (UNLIKELY(medTimedOut)) {
+            if (directMem != NULL) {
+                *outUsedTlab = false;
+                return directMem;
+            }
+            helix_abortOnStallTimeout(heap, 1U);
+        }
         int medExtraFulls = 0;
         while (directMem == NULL && medFullsObserved < 2 && medExtraFulls < 2) {
+            if (UNLIKELY(helix_hasDeadlineExpired(medDeadlineNs, NULL))) {
+                medTimedOut = true;
+                break;
+            }
             medExtraFulls++;
             uint64_t seenFull =
                 atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
@@ -2443,12 +2839,25 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
             }
         }
         for (int waitRound = 0;
-             waitRound < 4 && directMem == NULL &&
+             !medTimedOut && waitRound < 4 && directMem == NULL &&
              !canMutatorDipIntoEvacReserve(heap, medFullsObserved);
              waitRound++) {
+            if (UNLIKELY(helix_hasDeadlineExpired(medDeadlineNs, NULL))) {
+                medTimedOut = true;
+                break;
+            }
             uint64_t curFull =
                 atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
-            handleAllocationStall(heap, 1U, curFull, true);
+            if (handleAllocationStall(heap, 1U, curFull, true, medDeadlineNs)) {
+                medTimedOut = true;
+                directMem = allocDirectFromNewYoungRegion(
+                    heap, alignedSize, threadSalt, HELIX_RESERVE_NONE);
+                if (directMem == NULL) {
+                    directMem = tryAllocFromRecycledGaps(
+                        heap, NULL, alignedSize, alignedSize, false);
+                }
+                break;
+            }
             directMem = allocDirectFromNewYoungRegion(
                 heap, alignedSize, threadSalt, HELIX_RESERVE_NONE);
             if (directMem == NULL) {
@@ -2456,7 +2865,7 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                                                      alignedSize, false);
             }
         }
-        if (directMem == NULL &&
+        if (!medTimedOut && directMem == NULL &&
             canMutatorDipIntoEvacReserve(heap, medFullsObserved)) {
             directMem = allocDirectFromNewYoungRegion(
                 heap, alignedSize, threadSalt, HELIX_RESERVE_MUTATOR_DIP);
@@ -2468,6 +2877,9 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         if (directMem != NULL) {
             *outUsedTlab = false;
             return directMem;
+        }
+        if (UNLIKELY(medTimedOut)) {
+            helix_abortOnStallTimeout(heap, 1U);
         }
         HelixHeap_ThrowOutOfMemory(heap);
     }
@@ -2555,12 +2967,17 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
     uint64_t smallLastReclaimEpoch =
         atomic_load_explicit(&heap->reclaimProgressEpoch, memory_order_acquire);
     uint32_t smallProgressBudget = 64U;
+    uint64_t smallDeadlineNs = 0ULL;
+    bool smallDeadlineArmed = false;
     HelixCollector_CheckTriggers(heap);
-    helix_maybePaceRedlineRefill(heap, baseRefill);
+    helix_maybePaceRedlineRefillEx(heap, baseRefill, forceStallExempt,
+                                   &smallDeadlineArmed, &smallDeadlineNs,
+                                   ioOwnedDeadline);
 
     uint32_t smallStalls = 0U;
     bool smallForcedOld = false;
     int smallFullsObserved = 0;
+    bool smallTimedOut = false;
     uint32_t smallMaxAttempts =
         HelixPolicy_ComputeMaxActiveStalls(atomic_load_explicit(
             &heap->activeYoungPool.stripeCount, memory_order_acquire)) +
@@ -2588,18 +3005,38 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
             *outUsedTlab = (tlab != NULL);
             return mem;
         }
+        helix_abortIfReentrantEmergencyOom(heap);
+        helix_ensureSlowAllocDeadline(heap, self, forceStallExempt,
+                                      &smallDeadlineArmed, &smallDeadlineNs,
+                                      ioOwnedDeadline);
+        if (UNLIKELY(helix_hasDeadlineExpired(smallDeadlineNs, NULL))) {
+            smallTimedOut = true;
+            break;
+        }
 
         HelixAllocEscalationAction act = helix_chooseAllocEscalation(
             heap, &smallStalls, &attempt, &smallLastReclaimEpoch,
             &smallProgressBudget, smallEntryOldTarget, smallForcedOld, true);
         if (act == HELIX_ESCALATE_STALL_NORMAL) {
             smallStalls++;
-            handleAllocationStall(heap, 1U, smallEntryFull, true);
+            if (handleAllocationStall(heap, 1U, smallEntryFull, true,
+                                      smallDeadlineNs)) {
+                smallTimedOut = true;
+                break;
+            }
         } else if (act == HELIX_ESCALATE_STALL_FORCE_OLD) {
             smallForcedOld = true;
             smallStalls++;
-            handleAllocationStallEx(heap, 1U, smallEntryFull, true, true);
+            if (handleAllocationStallEx(heap, 1U, smallEntryFull, true, true,
+                                        smallDeadlineNs)) {
+                smallTimedOut = true;
+                break;
+            }
         } else {
+            if (UNLIKELY(helix_hasDeadlineExpired(smallDeadlineNs, NULL))) {
+                smallTimedOut = true;
+                break;
+            }
             uint64_t seenFull =
                 atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
             bool ranFull = HelixCollector_CollectFullSTWOnOOM(heap, seenFull);
@@ -2630,8 +3067,20 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         finalMem = tryAllocFromRecycledGaps(heap, tlab, alignedSize, refillSize,
                                             false);
     }
+    if (UNLIKELY(smallTimedOut)) {
+        if (finalMem != NULL) {
+            helixTlabAdvanceSize(heap, tlab, tlabTarget);
+            *outUsedTlab = (tlab != NULL);
+            return finalMem;
+        }
+        helix_abortOnStallTimeout(heap, 1U);
+    }
     int smallExtraFulls = 0;
     while (finalMem == NULL && smallFullsObserved < 2 && smallExtraFulls < 2) {
+        if (UNLIKELY(helix_hasDeadlineExpired(smallDeadlineNs, NULL))) {
+            smallTimedOut = true;
+            break;
+        }
         smallExtraFulls++;
         uint64_t seenFull =
             atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
@@ -2652,12 +3101,27 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         }
     }
     for (int waitRound = 0;
-         waitRound < 4 && finalMem == NULL &&
+         !smallTimedOut && waitRound < 4 && finalMem == NULL &&
          !canMutatorDipIntoEvacReserve(heap, smallFullsObserved);
          waitRound++) {
+        if (UNLIKELY(helix_hasDeadlineExpired(smallDeadlineNs, NULL))) {
+            smallTimedOut = true;
+            break;
+        }
         uint64_t curFull =
             atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
-        handleAllocationStall(heap, 1U, curFull, true);
+        if (handleAllocationStall(heap, 1U, curFull, true, smallDeadlineNs)) {
+            smallTimedOut = true;
+            finalMem = allocFromBufferOrNewRegion(
+                heap, tlab, &heap->activeYoungPool, threadSalt,
+                HELIX_REGION_YOUNG, 0, alignedSize, refillSize,
+                HELIX_RESERVE_NONE, true, true);
+            if (finalMem == NULL) {
+                finalMem = tryAllocFromRecycledGaps(heap, tlab, alignedSize,
+                                                    refillSize, false);
+            }
+            break;
+        }
         finalMem = allocFromBufferOrNewRegion(
             heap, tlab, &heap->activeYoungPool, threadSalt, HELIX_REGION_YOUNG,
             0, alignedSize, refillSize, HELIX_RESERVE_NONE, true, true);
@@ -2666,7 +3130,7 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                                                 refillSize, false);
         }
     }
-    if (finalMem == NULL &&
+    if (!smallTimedOut && finalMem == NULL &&
         canMutatorDipIntoEvacReserve(heap, smallFullsObserved)) {
         finalMem = allocFromBufferOrNewRegion(
             heap, tlab, &heap->activeYoungPool, threadSalt, HELIX_REGION_YOUNG,
@@ -2681,8 +3145,31 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         *outUsedTlab = (tlab != NULL);
         return finalMem;
     }
+    if (UNLIKELY(smallTimedOut)) {
+        helix_abortOnStallTimeout(heap, 1U);
+    }
 
     HelixHeap_ThrowOutOfMemory(heap);
+}
+
+static void *allocRawMemoryEx(HelixHeap *heap, size_t alignedSize, bool isLeaf,
+                              bool allowMediumSuper, bool forceStallExempt,
+                              bool *outUsedTlab) {
+    bool ownedDeadline = false;
+    void *res =
+        allocRawMemoryExBody(heap, alignedSize, isLeaf, allowMediumSuper,
+                             forceStallExempt, &ownedDeadline, outUsedTlab);
+    if (UNLIKELY(ownedDeadline)) {
+        helix_releaseSlowAllocDeadline(currentMutatorThread, true);
+    }
+    return res;
+}
+
+static inline void *allocRawMemory(HelixHeap *heap, size_t alignedSize,
+                                   bool isLeaf, bool allowMediumSuper,
+                                   bool *outUsedTlab) {
+    return allocRawMemoryEx(heap, alignedSize, isLeaf, allowMediumSuper, false,
+                            outUsedTlab);
 }
 
 static void *tryBumpInPinnedRegion(HelixHeap *heap, uint32_t rId,
@@ -2813,11 +3300,12 @@ static void *tryAllocFromOrInstallPinnedRegion(
     return NULL;
 }
 
-static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize,
-                               bool forceStripe0) {
+static void *allocPinnedMemoryBody(HelixHeap *heap, size_t alignedSize,
+                                   bool forceStripe0, bool *ioOwnedDeadline) {
     if (alignedSize > heap->regionSize / 2) {
         bool dummy = false;
-        return allocRawMemory(heap, alignedSize, false, false, &dummy);
+        return allocRawMemoryEx(heap, alignedSize, false, false, forceStripe0,
+                                &dummy);
     }
     HelixActiveRegionPool *pool = &heap->activePinnedPool;
     MutatorThread *self = currentMutatorThread;
@@ -2863,11 +3351,16 @@ static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize,
     uint64_t pinLastReclaimEpoch =
         atomic_load_explicit(&heap->reclaimProgressEpoch, memory_order_acquire);
     uint32_t pinProgressBudget = 64U;
+    uint64_t pinDeadlineNs = 0ULL;
+    bool pinDeadlineArmed = false;
     HelixCollector_CheckTriggers(heap);
-    helix_maybePaceRedlineRefill(heap, alignedSize);
+    helix_maybePaceRedlineRefillEx(heap, alignedSize, forceStripe0,
+                                   &pinDeadlineArmed, &pinDeadlineNs,
+                                   ioOwnedDeadline);
     uint32_t pinStalls = 0U;
     bool pinForcedOld = false;
     int pinFullsObserved = 0;
+    bool pinTimedOut = false;
     uint32_t pinMaxAttempts =
         HelixPolicy_ComputeMaxActiveStalls(atomic_load_explicit(
             &heap->activeYoungPool.stripeCount, memory_order_acquire)) +
@@ -2876,20 +3369,41 @@ static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize,
         ptr = tryAllocFromOrInstallPinnedRegion(heap, alignedSize,
                                                 HELIX_RESERVE_NONE, self,
                                                 threadSalt, forceStripe0);
-        if (ptr != NULL)
+        if (ptr != NULL) {
             return ptr;
+        }
+        helix_abortIfReentrantEmergencyOom(heap);
+        helix_ensureSlowAllocDeadline(heap, self, forceStripe0,
+                                      &pinDeadlineArmed, &pinDeadlineNs,
+                                      ioOwnedDeadline);
+        if (UNLIKELY(helix_hasDeadlineExpired(pinDeadlineNs, NULL))) {
+            pinTimedOut = true;
+            break;
+        }
 
         HelixAllocEscalationAction act = helix_chooseAllocEscalation(
             heap, &pinStalls, &attempt, &pinLastReclaimEpoch,
             &pinProgressBudget, pinEntryOldTarget, pinForcedOld, false);
         if (act == HELIX_ESCALATE_STALL_NORMAL) {
             pinStalls++;
-            handleAllocationStall(heap, 1U, pinEntryFull, false);
+            if (handleAllocationStall(heap, 1U, pinEntryFull, false,
+                                      pinDeadlineNs)) {
+                pinTimedOut = true;
+                break;
+            }
         } else if (act == HELIX_ESCALATE_STALL_FORCE_OLD) {
             pinForcedOld = true;
             pinStalls++;
-            handleAllocationStallEx(heap, 1U, pinEntryFull, false, true);
+            if (handleAllocationStallEx(heap, 1U, pinEntryFull, false, true,
+                                        pinDeadlineNs)) {
+                pinTimedOut = true;
+                break;
+            }
         } else {
+            if (UNLIKELY(helix_hasDeadlineExpired(pinDeadlineNs, NULL))) {
+                pinTimedOut = true;
+                break;
+            }
             uint64_t seenFull =
                 atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
             bool ranFull = HelixCollector_CollectFullSTWOnOOM(heap, seenFull);
@@ -2907,10 +3421,18 @@ static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize,
     }
     ptr = tryAllocFromOrInstallPinnedRegion(
         heap, alignedSize, HELIX_RESERVE_NONE, self, threadSalt, forceStripe0);
-    if (ptr != NULL)
+    if (ptr != NULL) {
         return ptr;
+    }
+    if (UNLIKELY(pinTimedOut)) {
+        helix_abortOnStallTimeout(heap, 1U);
+    }
     int pinExtraFulls = 0;
     while (ptr == NULL && pinFullsObserved < 2 && pinExtraFulls < 2) {
+        if (UNLIKELY(helix_hasDeadlineExpired(pinDeadlineNs, NULL))) {
+            pinTimedOut = true;
+            break;
+        }
         pinExtraFulls++;
         uint64_t seenFull =
             atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
@@ -2925,30 +3447,60 @@ static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize,
         ptr = tryAllocFromOrInstallPinnedRegion(heap, alignedSize,
                                                 HELIX_RESERVE_NONE, self,
                                                 threadSalt, forceStripe0);
-        if (ptr != NULL)
+        if (ptr != NULL) {
             return ptr;
+        }
     }
     for (int waitRound = 0;
-         waitRound < 4 && ptr == NULL &&
+         !pinTimedOut && waitRound < 4 && ptr == NULL &&
          !canMutatorDipIntoEvacReserve(heap, pinFullsObserved);
          waitRound++) {
+        if (UNLIKELY(helix_hasDeadlineExpired(pinDeadlineNs, NULL))) {
+            pinTimedOut = true;
+            break;
+        }
         uint64_t curFull =
             atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
-        handleAllocationStall(heap, 1U, curFull, false);
+        if (handleAllocationStall(heap, 1U, curFull, false, pinDeadlineNs)) {
+            pinTimedOut = true;
+            ptr = tryAllocFromOrInstallPinnedRegion(heap, alignedSize,
+                                                    HELIX_RESERVE_NONE, self,
+                                                    threadSalt, forceStripe0);
+            if (ptr != NULL) {
+                return ptr;
+            }
+            break;
+        }
         ptr = tryAllocFromOrInstallPinnedRegion(heap, alignedSize,
                                                 HELIX_RESERVE_NONE, self,
                                                 threadSalt, forceStripe0);
-        if (ptr != NULL)
+        if (ptr != NULL) {
             return ptr;
+        }
     }
-    if (canMutatorDipIntoEvacReserve(heap, pinFullsObserved)) {
+    if (!pinTimedOut && canMutatorDipIntoEvacReserve(heap, pinFullsObserved)) {
         ptr = tryAllocFromOrInstallPinnedRegion(heap, alignedSize,
                                                 HELIX_RESERVE_MUTATOR_DIP, self,
                                                 threadSalt, forceStripe0);
-        if (ptr != NULL)
+        if (ptr != NULL) {
             return ptr;
+        }
+    }
+    if (UNLIKELY(pinTimedOut)) {
+        helix_abortOnStallTimeout(heap, 1U);
     }
     HelixHeap_ThrowOutOfMemory(heap);
+}
+
+static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize,
+                               bool forceStripe0) {
+    bool ownedDeadline = false;
+    void *res =
+        allocPinnedMemoryBody(heap, alignedSize, forceStripe0, &ownedDeadline);
+    if (UNLIKELY(ownedDeadline)) {
+        helix_releaseSlowAllocDeadline(currentMutatorThread, true);
+    }
+    return res;
 }
 
 static void *tryBumpInRawPtrRegion(HelixHeap *heap, uint32_t rId,
@@ -3084,7 +3636,8 @@ static void *tryAllocFromOrInstallRawPtrRegion(HelixHeap *heap,
     return NULL;
 }
 
-static void *allocRawPtrBoxMemory(HelixHeap *heap, size_t alignedSize) {
+static void *allocRawPtrBoxMemoryBody(HelixHeap *heap, size_t alignedSize,
+                                      bool *ioOwnedDeadline) {
     if (alignedSize > heap->regionSize / 2) {
         bool dummy = false;
         return allocRawMemory(heap, alignedSize, false, false, &dummy);
@@ -3117,17 +3670,52 @@ static void *allocRawPtrBoxMemory(HelixHeap *heap, size_t alignedSize) {
         }
         HelixHeap_ThrowOutOfMemory(heap);
     }
+    if (UNLIKELY(helix_isInEmergencyOom())) {
+        ptr = tryAllocFromOrInstallRawPtrRegion(
+            heap, alignedSize, HELIX_RESERVE_NONE, self, threadSalt);
+        if (ptr != NULL) {
+            return ptr;
+        }
+        bool dummy = false;
+        return allocRawMemory(heap, alignedSize, false, true, &dummy);
+    }
+    // Under an already-expired request deadline on a tight/Redline heap where
+    // `activeRawPtrPool` has no open slot, satisfy small `RawPtrBox`
+    // allocations from the mutator's already-open Young TLAB before entering
+    // Redline admission shedding or stalling for a new RAW_PTR region.
+    if (self != NULL && !helix_isStallTimeoutExempt(self, false)) {
+        uint64_t reqDeadline =
+            self->allocDeadlineContext & HELIX_ALLOC_CTX_DEADLINE_MASK;
+        if (UNLIKELY(reqDeadline != 0ULL &&
+                     helix_hasDeadlineExpired(reqDeadline, NULL))) {
+            HelixAllocBuffer *tlab = &self->tlab;
+            if (tlab->cursor + alignedSize <= tlab->limit &&
+                (tlab->regionId == UINT32_MAX ||
+                 atomic_load_explicit(
+                     (_Atomic(uint8_t) *)&heap->csetTable[tlab->regionId],
+                     memory_order_relaxed) == HELIX_CSET_NONE)) {
+                uintptr_t fastPtr = tlab->cursor;
+                __atomic_store_n(&tlab->cursor, fastPtr + alignedSize,
+                                 __ATOMIC_RELAXED);
+                return (void *)fastPtr;
+            }
+        }
+    }
     uint64_t entryFull =
         atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
     uint64_t rawEntryOldTarget = helix_computeEntryOldTarget(heap);
     uint64_t rawLastReclaimEpoch =
         atomic_load_explicit(&heap->reclaimProgressEpoch, memory_order_acquire);
     uint32_t rawProgressBudget = 64U;
+    uint64_t rawDeadlineNs = 0ULL;
+    bool rawDeadlineArmed = false;
     HelixCollector_CheckTriggers(heap);
-    helix_maybePaceRedlineRefill(heap, alignedSize);
+    helix_maybePaceRedlineRefillEx(heap, alignedSize, false, &rawDeadlineArmed,
+                                   &rawDeadlineNs, ioOwnedDeadline);
     uint32_t stalls = 0U;
     bool rawForcedOld = false;
     int fullsObserved = 0;
+    bool rawTimedOut = false;
     uint32_t rawMaxAttempts =
         HelixPolicy_ComputeMaxActiveStalls(atomic_load_explicit(
             &heap->activeYoungPool.stripeCount, memory_order_acquire)) +
@@ -3135,20 +3723,39 @@ static void *allocRawPtrBoxMemory(HelixHeap *heap, size_t alignedSize) {
     for (uint32_t attempt = 0U; attempt < rawMaxAttempts; attempt++) {
         ptr = tryAllocFromOrInstallRawPtrRegion(
             heap, alignedSize, HELIX_RESERVE_NONE, self, threadSalt);
-        if (ptr != NULL)
+        if (ptr != NULL) {
             return ptr;
+        }
+        helix_ensureSlowAllocDeadline(heap, self, false, &rawDeadlineArmed,
+                                      &rawDeadlineNs, ioOwnedDeadline);
+        if (UNLIKELY(helix_hasDeadlineExpired(rawDeadlineNs, NULL))) {
+            rawTimedOut = true;
+            break;
+        }
 
         HelixAllocEscalationAction act = helix_chooseAllocEscalation(
             heap, &stalls, &attempt, &rawLastReclaimEpoch, &rawProgressBudget,
             rawEntryOldTarget, rawForcedOld, false);
         if (act == HELIX_ESCALATE_STALL_NORMAL) {
             stalls++;
-            handleAllocationStall(heap, 1U, entryFull, false);
+            if (handleAllocationStall(heap, 1U, entryFull, false,
+                                      rawDeadlineNs)) {
+                rawTimedOut = true;
+                break;
+            }
         } else if (act == HELIX_ESCALATE_STALL_FORCE_OLD) {
             rawForcedOld = true;
             stalls++;
-            handleAllocationStallEx(heap, 1U, entryFull, false, true);
+            if (handleAllocationStallEx(heap, 1U, entryFull, false, true,
+                                        rawDeadlineNs)) {
+                rawTimedOut = true;
+                break;
+            }
         } else {
+            if (UNLIKELY(helix_hasDeadlineExpired(rawDeadlineNs, NULL))) {
+                rawTimedOut = true;
+                break;
+            }
             uint64_t seenFull =
                 atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
             bool ranFull = HelixCollector_CollectFullSTWOnOOM(heap, seenFull);
@@ -3166,16 +3773,31 @@ static void *allocRawPtrBoxMemory(HelixHeap *heap, size_t alignedSize) {
     }
     ptr = tryAllocFromOrInstallRawPtrRegion(
         heap, alignedSize, HELIX_RESERVE_NONE, self, threadSalt);
-    if (ptr != NULL)
+    if (ptr != NULL) {
         return ptr;
-    if (canMutatorDipIntoEvacReserve(heap, fullsObserved)) {
+    }
+    if (!rawTimedOut && canMutatorDipIntoEvacReserve(heap, fullsObserved)) {
         ptr = tryAllocFromOrInstallRawPtrRegion(
             heap, alignedSize, HELIX_RESERVE_MUTATOR_DIP, self, threadSalt);
-        if (ptr != NULL)
+        if (ptr != NULL) {
             return ptr;
+        }
     }
+    // Fall back to `allocRawMemory` (keeping `activeSlowAllocDeadlineNs` armed
+    // when `rawTimedOut` is true): satisfies small `RawPtrBox` allocations in
+    // 0ms if the mutator's Young TLAB, active Young pool, or recycled gaps have
+    // room, and sheds immediately without stalling twice if all are exhausted.
     bool dummy = false;
     return allocRawMemory(heap, alignedSize, false, true, &dummy);
+}
+
+static void *allocRawPtrBoxMemory(HelixHeap *heap, size_t alignedSize) {
+    bool ownedDeadline = false;
+    void *res = allocRawPtrBoxMemoryBody(heap, alignedSize, &ownedDeadline);
+    if (UNLIKELY(ownedDeadline)) {
+        helix_releaseSlowAllocDeadline(currentMutatorThread, true);
+    }
+    return res;
 }
 
 NOINLINE void *HelixHeap_AllocSmall(HelixHeap *heap, Rtti *rtti,

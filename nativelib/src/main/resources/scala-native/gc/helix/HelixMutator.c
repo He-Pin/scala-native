@@ -42,6 +42,13 @@ SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, , HelixAllocBuffer *, helixCurrentTlab,
 SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, bool, helixIsInternalGCThread,
                        false);
 #define helixIsInternalGCThread SN_THREAD_LOCAL(helixIsInternalGCThread)
+SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, bool,
+                       helixThreadModuleInitActive, false);
+#define helixThreadModuleInitActive SN_THREAD_LOCAL(helixThreadModuleInitActive)
+SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, uint64_t,
+                       helixUnattachedAllocDeadlineCtx, 0ULL);
+#define helixUnattachedAllocDeadlineCtx                                        \
+    SN_THREAD_LOCAL(helixUnattachedAllocDeadlineCtx)
 
 MutatorThread *helixMutatorThreads = NULL;
 atomic_uint_least64_t helixExitedAllocatedBytes = 0;
@@ -140,6 +147,7 @@ void HelixMutatorThreads_AfterForkChild(void) {
         self->specialSpareChunk = NULL;
         self->tlabSampleEnd = 0U;
         self->tlabSampleLastCursor = 0U;
+        self->activeSlowAllocDeadlineNs = 0ULL;
         uint32_t savedSpecCount = self->specialBufCount;
         if (savedSpecCount > HELIX_MUTATOR_SPECIAL_BUF_CAP) {
             savedSpecCount = HELIX_MUTATOR_SPECIAL_BUF_CAP;
@@ -539,6 +547,8 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
         return false;
     self->stackReservedBytes = helixProbeCurrentThreadStackBytes();
     HelixFootprint_AddThreadStackBytes(self->stackReservedBytes);
+    self->allocDeadlineContext = helixUnattachedAllocDeadlineCtx;
+    helixUnattachedAllocDeadlineCtx = 0ULL;
     HelixMutator_SetCurrent(self);
     self->threadInfo = &currentThreadInfo;
     scalanative_tls_gc_slots(self->tlsSlots);
@@ -1023,6 +1033,51 @@ uint64_t HelixMutatorThreads_TotalAllocatedBytes(void) {
         total += HelixMutatorThread_AllocatedBytesRacy(node);
     }
     return total;
+}
+
+static inline uint64_t *helixCurrentAllocDeadlineCtxPtr(void) {
+    MutatorThread *self = currentMutatorThread;
+    return (self != NULL) ? &self->allocDeadlineContext
+                          : &helixUnattachedAllocDeadlineCtx;
+}
+
+void HelixMutator_SetAllocDeadlineNs(uint64_t deadlineMonoNs) {
+    uint64_t *slot = helixCurrentAllocDeadlineCtxPtr();
+    uint64_t clamped = deadlineMonoNs & HELIX_ALLOC_CTX_DEADLINE_MASK;
+    *slot = (*slot & HELIX_ALLOC_CTX_EXEMPT_BIT) | clamped;
+}
+
+uint64_t HelixMutator_GetAllocDeadlineNs(void) {
+    return (*helixCurrentAllocDeadlineCtxPtr()) & HELIX_ALLOC_CTX_DEADLINE_MASK;
+}
+
+void HelixMutator_SetAllocStallExempt(bool exempt) {
+    uint64_t *slot = helixCurrentAllocDeadlineCtxPtr();
+    if (exempt) {
+        *slot |= HELIX_ALLOC_CTX_EXEMPT_BIT;
+    } else {
+        *slot &= HELIX_ALLOC_CTX_DEADLINE_MASK;
+    }
+}
+
+bool HelixMutator_IsAllocStallExempt(void) {
+    return ((*helixCurrentAllocDeadlineCtxPtr()) &
+            HELIX_ALLOC_CTX_EXEMPT_BIT) != 0ULL;
+}
+
+uint64_t HelixMutator_SwapAllocDeadlineContext(uint64_t packedCtx) {
+    uint64_t *slot = helixCurrentAllocDeadlineCtxPtr();
+    uint64_t prev = *slot;
+    *slot = packedCtx;
+    return prev;
+}
+
+void HelixMutator_SetModuleInitActive(bool active) {
+    helixThreadModuleInitActive = active;
+}
+
+bool HelixMutator_IsModuleInitActive(void) {
+    return helixThreadModuleInitActive;
 }
 
 // =============================================================================

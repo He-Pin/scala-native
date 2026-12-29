@@ -435,6 +435,11 @@ typedef struct HelixHeap {
     bool thpCoalesceEnabled;
     bool thpExplicitOff;
     bool diagYcAll;
+    // Maximum cumulative wall-clock wait per slow-path allocation before
+    // shedding with a recoverable stall-timeout OutOfMemoryError
+    // (`GC_HELIX_MAX_ALLOC_STALL_MS` / `GarbageCollectorConfig.maxAllocStall`;
+    // `0` = unbounded wait by default).
+    _Atomic(uint64_t) maxAllocStallNs;
     uint32_t maxGroups;
     uint8_t maxPromotionAge;
     _Atomic(uint8_t) tenuringThreshold;
@@ -717,6 +722,7 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t allocStallYoungWaitNs;
     atomic_uint_fast64_t allocStallOldWaitNs;
     atomic_uint_fast64_t allocStallAssistNs;
+    atomic_uint_fast64_t allocStallTimeoutCount;
     atomic_uint_fast64_t numaLocalRegionPops;
     atomic_uint_fast64_t numaFallbackRegionPops;
     atomic_uint_fast64_t numaMbindCalls;
@@ -2496,8 +2502,15 @@ static inline bool HelixHeap_HasYoungMetadata(const HelixHeap *heap) {
 static inline bool HelixHeap_HasOldMetadata(const HelixHeap *heap) {
     return atomic_load_explicit(&heap->oldMetadataReady, memory_order_acquire);
 }
+typedef enum HelixOomReason {
+    HELIX_OOM_HEAP_SPACE = 0,
+    HELIX_OOM_STALL_TIMEOUT = 1
+} HelixOomReason;
+
 void HelixHeap_RefillEmergencyReserve(HelixHeap *heap);
 __attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap);
+__attribute__((noreturn)) void
+HelixHeap_ThrowOutOfMemoryReason(HelixHeap *heap, HelixOomReason reason);
 HelixRegion *HelixHeap_AllocRegion(HelixHeap *heap, HelixRegionState newState,
                                    uint8_t age, bool allowReserve);
 HelixRegion *HelixHeap_AllocHumongousRegions(HelixHeap *heap, uint32_t span);

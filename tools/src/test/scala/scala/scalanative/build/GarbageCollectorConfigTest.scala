@@ -336,6 +336,22 @@ class GarbageCollectorConfigTest {
   }
 
   @Test def durations(): Unit = {
+    assertValid(resolve(GC.helix)(_.withMaxAllocStall(Duration.Zero)))
+    val helixStall = resolve(GC.helix)(_.withMaxAllocStall(3.seconds))
+    assertValid(helixStall)
+    assertTrue(
+      helixStall.defines.contains(
+        "SCALANATIVE_GC_CONFIG_MAX_ALLOC_STALL_MS=3000ULL"
+      )
+    )
+    assertIssue(
+      resolve(GC.immix)(_.withMaxAllocStall(3.seconds)),
+      "maxAllocStall is not supported by immix GC"
+    )
+    assertIssue(
+      resolve(GC.helix)(_.withMaxAllocStall((-1).millis)),
+      "maxAllocStall cannot be negative"
+    )
     assertValid(resolve(GC.immix)(_.withSyncTimeout(Duration.Zero)))
     assertIssue(
       resolve(GC.immix)(_.withSyncTimeout((-1).second)),

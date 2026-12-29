@@ -160,14 +160,28 @@ size_t scalanative_page_size(void) { return 16384; }
 SN_ThreadLocal jmp_buf *oomCatchBuf = NULL;
 SN_ThreadLocal void *oomCaughtError = NULL;
 SN_ThreadLocal bool oomCaughtWasFallback = false;
+SN_ThreadLocal bool oomCaughtWasStallTimeout = false;
+static SN_ThreadLocal bool oomNextIsStallTimeout = false;
 void (*oomWhileCreatingError)(void) = NULL;
 uint64_t mockFallbackOomSentinel = 0xFA11BAC000000001ULL;
+uint64_t mockFallbackStallTimeoutOomSentinel = 0xFA11BAC057A11002ULL;
 
 Rtti *nodeRtti = NULL;
 
 void *scalanative_createOutOfMemoryError(void) {
     // Allocate a fresh heap object + simulated stack-trace array from the
     // emergency OOM reserve TLAB!
+    oomNextIsStallTimeout = false;
+    void *errObj = scalanative_GC_alloc_small(nodeRtti, 64);
+    assert(errObj != NULL);
+    if (oomWhileCreatingError != NULL) {
+        oomWhileCreatingError();
+    }
+    return errObj;
+}
+
+void *scalanative_createAllocStallTimeoutError(void) {
+    oomNextIsStallTimeout = true;
     void *errObj = scalanative_GC_alloc_small(nodeRtti, 64);
     assert(errObj != NULL);
     if (oomWhileCreatingError != NULL) {
@@ -179,7 +193,13 @@ void *scalanative_createOutOfMemoryError(void) {
 __attribute__((noreturn)) void scalanative_throw(void *obj) {
     if (oomCatchBuf != NULL) {
         oomCaughtError = obj;
-        oomCaughtWasFallback = (obj == (void *)&mockFallbackOomSentinel);
+        bool isHeapFb = (obj == (void *)&mockFallbackOomSentinel);
+        bool isTimeoutFb =
+            (obj == (void *)&mockFallbackStallTimeoutOomSentinel);
+        oomCaughtWasFallback = isHeapFb || isTimeoutFb;
+        oomCaughtWasStallTimeout =
+            isTimeoutFb || (!isHeapFb && oomNextIsStallTimeout);
+        oomNextIsStallTimeout = false;
         longjmp(*oomCatchBuf, 1);
     }
     fprintf(stderr, "Unhandled mock OutOfMemoryError in helix_gc_test\n");
@@ -187,7 +207,14 @@ __attribute__((noreturn)) void scalanative_throw(void *obj) {
 }
 
 __attribute__((noreturn)) void scalanative_throwOutOfMemoryErrorFallback(void) {
+    oomNextIsStallTimeout = false;
     scalanative_throw((void *)&mockFallbackOomSentinel);
+}
+
+__attribute__((noreturn)) void
+scalanative_throwAllocStallTimeoutErrorFallback(void) {
+    oomNextIsStallTimeout = true;
+    scalanative_throw((void *)&mockFallbackStallTimeoutOomSentinel);
 }
 
 SN_ThreadLocal void *mockCurrentThread = NULL;

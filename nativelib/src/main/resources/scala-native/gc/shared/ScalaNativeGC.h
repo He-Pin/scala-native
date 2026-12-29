@@ -64,12 +64,13 @@ bool scalanative_GC_get_explicit_pinned_regions(uint64_t *outPermanentRegions,
                                                 uint64_t *outTransientRegions);
 
 // Zero-allocation cumulative mutator allocation-stall telemetry snapshot (up to
-// 7 uint64_t fields: [0]=stallCount, [1]=totalWallNs, [2]=maxWallNs,
-// [3]=totalCpuNs, [4]=youngWaitNs, [5]=oldWaitNs, [6]=assistNs). Copies
-// `min(fieldCount, 7)` slots (zero-filling `[7 .. fieldCount)`) and returns
-// `true` when supported and initialized; returns `false` (zeroing non-NULL
-// slots) on collectors without allocation-stall accounting.
-#define GC_ALLOC_STALL_SUMMARY_FIELD_COUNT 7U
+// 8 uint64_t fields: [0]=stallCount, [1]=totalWallNs, [2]=maxWallNs,
+// [3]=totalCpuNs, [4]=youngWaitNs, [5]=oldWaitNs, [6]=assistNs,
+// [7]=timeoutCount). Copies `min(fieldCount, 8)` slots (zero-filling
+// `[8 .. fieldCount)`) and returns `true` when supported and initialized;
+// returns `false` (zeroing non-NULL slots) on collectors without
+// allocation-stall accounting.
+#define GC_ALLOC_STALL_SUMMARY_FIELD_COUNT 8U
 bool scalanative_GC_get_alloc_stall_summary(uint64_t *outFields,
                                             size_t fieldCount);
 
@@ -85,7 +86,37 @@ uint32_t scalanative_GC_get_memory_pressure_permille(void);
 #define GC_HPROF_FLAG_REDACT_PRIMITIVES ((uint32_t)(1U << 1))
 #define GC_HPROF_FLAG_LIVE_ONLY ((uint32_t)(1U << 2))
 #define GC_HPROF_FLAG_PIN_ROOTS ((uint32_t)(1U << 3))
+#define GC_HPROF_FLAG_ON_STALL_TIMEOUT ((uint32_t)(1U << 4))
 bool scalanative_GC_dump_heap_hprof(const char *path, uint32_t flags);
+
+// Reactive allocation-stall deadline & thread-exemption controls (supported by
+// Helix GC; no-ops returning 0 / false on other collectors):
+// - `scalanative_GC_set_alloc_deadline_ns(deadlineMonoNs)`: binds an absolute
+//   monotonic-clock deadline (`Time_current_nanos()` / `System.nanoTime()`, `0`
+//   clears) to the current mutator context. When the heap enters Redline
+//   backpressure or an allocation stall at or past `deadlineMonoNs`, the
+//   deadline auto-disarms (one-shot, preventing `catch`/`finally` double
+//   faults) and throws a recoverable stall-timeout `OutOfMemoryError`.
+// - `scalanative_GC_set_alloc_timeout_ns(timeoutNs)`: arms a relative deadline
+//   `Time_current_nanos() + timeoutNs` (`0` clears) and returns the armed
+//   deadline (`0` when cleared or unsupported).
+// - `scalanative_GC_set_alloc_stall_exempt(exempt)`: exempts the current
+//   thread (e.g. I/O reactor, heartbeat, or cleaner daemon) from both
+//   process-wide `GC_HELIX_MAX_ALLOC_STALL_MS` and request deadlines.
+// - `scalanative_GC_swap_alloc_deadline_context(packedCtx)`: swaps the packed
+//   64-bit `(exemptBit << 63) | deadlineMonoNs` context across
+//   `VirtualThread.mount/unmount` so carrier threads never leak deadlines.
+// - `scalanative_GC_set_module_init_active(active)`: internal hook invoked by
+//   `module_load.c` while a `<clinit>` / singleton `object` constructor runs on
+//   the current thread so class initializers are never permanently poisoned
+//   by transient allocation-stall timeouts.
+void scalanative_GC_set_alloc_deadline_ns(uint64_t deadlineMonoNs);
+uint64_t scalanative_GC_get_alloc_deadline_ns(void);
+uint64_t scalanative_GC_set_alloc_timeout_ns(uint64_t timeoutNs);
+void scalanative_GC_set_alloc_stall_exempt(bool exempt);
+bool scalanative_GC_is_alloc_stall_exempt(void);
+uint64_t scalanative_GC_swap_alloc_deadline_context(uint64_t packedCtx);
+void scalanative_GC_set_module_init_active(bool active);
 
 // Opt-in in-memory Perfetto / Chrome Trace Event JSON recorder (supported by
 // Helix GC on 64-bit POSIX MMU platforms; zero heap/CPU overhead when disabled;

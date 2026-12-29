@@ -30,6 +30,10 @@ bool HelixHeapDump_WriteHprof(HelixHeap *heap, const char *path,
 }
 
 void HelixHeapDump_MaybeDumpOnOom(HelixHeap *heap) { (void)heap; }
+void HelixHeapDump_MaybeDumpOnOomEx(HelixHeap *heap, bool isStallTimeout) {
+    (void)heap;
+    (void)isStallTimeout;
+}
 
 #else // !defined(SCALANATIVE_GC_HELIX_NO_MMU)
 
@@ -2111,12 +2115,14 @@ static uint32_t hprofParseFlagsEnv(const char *val) {
             flags |= GC_HPROF_FLAG_LIVE_ONLY;
         } else if (len == 3U && memcmp(start, "pin", 3U) == 0) {
             flags |= GC_HPROF_FLAG_PIN_ROOTS;
+        } else if (len == 13U && memcmp(start, "stall_timeout", 13U) == 0) {
+            flags |= GC_HPROF_FLAG_ON_STALL_TIMEOUT;
         }
     }
     return flags;
 }
 
-void HelixHeapDump_MaybeDumpOnOom(HelixHeap *heap) {
+void HelixHeapDump_MaybeDumpOnOomEx(HelixHeap *heap, bool isStallTimeout) {
     if (heap == NULL || !heap->initialized) {
         return;
     }
@@ -2124,14 +2130,23 @@ void HelixHeapDump_MaybeDumpOnOom(HelixHeap *heap) {
     if (oomPath == NULL || oomPath[0] == '\0') {
         return;
     }
+    uint32_t flags = hprofParseFlagsEnv(getenv("GC_HELIX_DUMP_FLAGS"));
+    if (isStallTimeout && (flags & GC_HPROF_FLAG_ON_STALL_TIMEOUT) == 0U) {
+        // Preserve the one-shot HPROF dump latch for genuine heap-exhaustion
+        // leaks rather than freezing the process on a transient RPC stall shed.
+        return;
+    }
     if (atomic_exchange_explicit(&heap->oomHprofDumpTaken, true,
                                  memory_order_acq_rel)) {
         return;
     }
-    uint32_t flags = hprofParseFlagsEnv(getenv("GC_HELIX_DUMP_FLAGS"));
     bool ok = HelixHeapDump_WriteHprof(heap, oomPath, flags);
     GC_LOG_WARN("Helix GC: OOM HPROF dump to '%s' (flags=0x%x): %s", oomPath,
                 flags, ok ? "ok" : "failed");
+}
+
+void HelixHeapDump_MaybeDumpOnOom(HelixHeap *heap) {
+    HelixHeapDump_MaybeDumpOnOomEx(heap, false);
 }
 
 #endif // !defined(SCALANATIVE_GC_HELIX_NO_MMU)

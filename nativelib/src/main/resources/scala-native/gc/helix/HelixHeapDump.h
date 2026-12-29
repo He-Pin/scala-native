@@ -28,8 +28,12 @@ bool HelixHeapDump_WriteHprof(struct HelixHeap *heap, const char *path,
 // when `GC_HELIX_DUMP_ON_OOM=<path>` is set in the environment. Optional
 // `GC_HELIX_DUMP_FLAGS` overrides the default `GC_HPROF_FLAG_PIN_ROOTS` mode
 // (accepts decimal/hex integer or comma-separated tokens: `omit`, `redact`,
-// `live`, `pin`, `none`).
+// `live`, `pin`, `stall_timeout`, `none`). Stall-timeout OOMs skip HPROF
+// snapshots by default unless `GC_HPROF_FLAG_ON_STALL_TIMEOUT`
+// (`stall_timeout`) is explicitly enabled.
 void HelixHeapDump_MaybeDumpOnOom(struct HelixHeap *heap);
+void HelixHeapDump_MaybeDumpOnOomEx(struct HelixHeap *heap,
+                                    bool isStallTimeout);
 
 #endif // defined(SCALANATIVE_GC_HELIX)
 #endif // HELIX_HEAP_DUMP_H

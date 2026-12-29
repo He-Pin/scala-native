@@ -66,6 +66,13 @@ typedef struct HelixOldLvbBuffer {
 
 #define HELIX_MUTATOR_SPECIAL_BUF_CAP 128U
 
+// Packed 64-bit mutator allocation-stall deadline & exemption word:
+// - Bit 63 (`HELIX_ALLOC_CTX_EXEMPT_BIT`): thread exempt from stall timeouts.
+// - Bits 0..62 (`HELIX_ALLOC_CTX_DEADLINE_MASK`): request monotonic deadline
+//   in `Time_current_nanos()` nanoseconds (`0` = no request deadline).
+#define HELIX_ALLOC_CTX_EXEMPT_BIT (1ULL << 63)
+#define HELIX_ALLOC_CTX_DEADLINE_MASK (~HELIX_ALLOC_CTX_EXEMPT_BIT)
+
 typedef struct HelixMutatorThread {
     // Hot allocation cache line (offset 0, isolated from remotely-polled
     // safepoint coordination fields below so STW TTSP polling never bounces
@@ -157,6 +164,10 @@ typedef struct HelixMutatorThread {
     uint64_t allocSampleRng;
     // Cold-tail cached OS thread stack reservation size (for O(1) footprint).
     size_t stackReservedBytes;
+    // Cold-tail reactive allocation-stall deadline & exemption context
+    // (0 fast-path instructions; swapped across VirtualThread.mount/unmount):
+    uint64_t allocDeadlineContext;
+    uint64_t activeSlowAllocDeadlineNs;
     // FUGC-inspired deterministic ragged-safepoint SATB soft-handshake state
     // isolated onto its own tail cache line so Old GC coordinator polling of
     // `satbHasPending`/`satbAckEpoch` never false-shares with mutator slow-path
@@ -251,6 +262,13 @@ void HelixMutatorThread_RetireBuffers(MutatorThread *thread);
 uint64_t HelixMutatorThread_AllocatedBytesExact(const MutatorThread *thread);
 uint64_t HelixMutatorThread_AllocatedBytesRacy(const MutatorThread *thread);
 uint64_t HelixMutatorThreads_TotalAllocatedBytes(void);
+void HelixMutator_SetAllocDeadlineNs(uint64_t deadlineMonoNs);
+uint64_t HelixMutator_GetAllocDeadlineNs(void);
+void HelixMutator_SetAllocStallExempt(bool exempt);
+bool HelixMutator_IsAllocStallExempt(void);
+uint64_t HelixMutator_SwapAllocDeadlineContext(uint64_t packedCtx);
+void HelixMutator_SetModuleInitActive(bool active);
+bool HelixMutator_IsModuleInitActive(void);
 
 // Never gate the Managed -> Unmanaged safepoint transition on
 // `currentThreadInfo.isInitialized`: any thread with `currentMutatorThread !=

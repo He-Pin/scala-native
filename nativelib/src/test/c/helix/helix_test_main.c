@@ -349,6 +349,9 @@ static const HelixTestEntry kHelixTests[] = {
      test_size_specialized_alloc_and_copy_of_prim},
     {"embedded_caffeine", "test_symmetric_cas_stale_expected_and_offheap_slots",
      test_symmetric_cas_stale_expected_and_offheap_slots},
+    {"concurrency",
+     "test_reactive_alloc_stall_timeout_deadline_and_self_healing",
+     test_reactive_alloc_stall_timeout_deadline_and_self_healing},
     // Leaves the pacing with other survival rates, so it runs last.
     {"concurrency", "test_young_edge_queue_abort_and_shared_targets",
      test_young_edge_queue_abort_and_shared_targets},

@@ -224,6 +224,9 @@ static SN_ThreadLocal jmp_buf *fuzzOomJmp = NULL;
 void *scalanative_createOutOfMemoryError(void) {
     return scalanative_GC_alloc_small(fuzzNodeRtti, sizeof(FuzzNode));
 }
+void *scalanative_createAllocStallTimeoutError(void) {
+    return scalanative_GC_alloc_small(fuzzNodeRtti, sizeof(FuzzNode));
+}
 __attribute__((noreturn)) void scalanative_throw(void *obj) {
     (void)obj;
     if (fuzzOomJmp != NULL) {
@@ -232,6 +235,10 @@ __attribute__((noreturn)) void scalanative_throw(void *obj) {
     abort();
 }
 __attribute__((noreturn)) void scalanative_throwOutOfMemoryErrorFallback(void) {
+    scalanative_throw(NULL);
+}
+__attribute__((noreturn)) void
+scalanative_throwAllocStallTimeoutErrorFallback(void) {
     scalanative_throw(NULL);
 }
 
