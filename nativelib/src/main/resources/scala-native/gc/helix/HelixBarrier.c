@@ -810,6 +810,34 @@ NOINLINE int32_t scalanative_GC_helix_identity_hash_code(void *obj) {
 #endif
 }
 
+// Relocation-invariant, zero-pin hash for interior field pointers (e.g.
+// Scala 3 `LazyVals.getMonitor(bitMap, fieldId)`, where `bitMap` is a
+// `classFieldRawPtr` pointing into an object's bitmap field or static module
+// data). Resolves the containing object base via
+// `HelixHeap_FindObjectContaining`, delegates to the object's zero-pin header
+// identity hash (following active CSet forwarding to To-Space), and mixes in
+// the invariant byte offset so distinct fields hash independently without
+// permanently pinning the object or its region.
+NOINLINE int32_t scalanative_GC_helix_interior_identity_hash_code(void *ptr) {
+    if (ptr == NULL) {
+        return 0;
+    }
+    HelixHeap *heap = &helixHeap;
+    if (!HelixHeap_ContainsPtr(heap, ptr)) {
+        uint64_t a = (uint64_t)(uintptr_t)ptr;
+        return (int32_t)(a ^ (a >> 32));
+    }
+    Object *base = HelixHeap_FindObjectContaining(heap, (uintptr_t)ptr);
+    if (UNLIKELY(base == NULL)) {
+        uint64_t a = (uint64_t)(uintptr_t)ptr;
+        return (int32_t)(a ^ (a >> 32));
+    }
+    size_t fieldOff = (size_t)((uintptr_t)ptr - (uintptr_t)base);
+    int32_t baseHash = scalanative_GC_helix_identity_hash_code((void *)base);
+    uint32_t mixed = (uint32_t)baseHash ^ ((uint32_t)fieldOff * 0x9e3779b9U);
+    return (int32_t)mixed;
+}
+
 // =============================================================================
 // Object & Region Pinning (for identityHashCode, Array.at, Monitor, FFI, etc.)
 // =============================================================================

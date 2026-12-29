@@ -165,6 +165,7 @@ private[llvm] final class HelixLLVMCodeGen(
       mn == "scalanative_GC_helix_atomic_exchange_ref" ||
       mn == "scalanative_GC_helix_atomic_cas_ref" ||
       mn == "scalanative_GC_helix_identity_hash_code" ||
+      mn == "scalanative_GC_helix_interior_identity_hash_code" ||
       mn == "scalanative_GC_helix_clone_barrier" ||
       mn == "scalanative_GC_helix_arraycopy_refs"
     )

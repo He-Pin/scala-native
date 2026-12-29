@@ -5,6 +5,7 @@ import scala.runtime.LazyVals.{BITS_PER_LAZY_VAL, STATE}
 import scala.scalanative.annotation._
 import scala.scalanative.concurrent.atomic._
 import scala.scalanative.concurrent.{AtomicLong, AtomicRef}
+import scala.scalanative.meta.LinktimeInfo
 import scala.scalanative.meta.LinktimeInfo.isMultithreadingEnabled
 import scala.scalanative.runtime.Intrinsics._
 import scala.scalanative.runtime.ffi._
@@ -27,8 +28,18 @@ private object LazyVals {
 
   private def getMonitor(bitMap: RawPtr, fieldId: Int = 0) = {
     import LazyValsState._
-    GC.pin(bitMap)
-    var id = (castRawPtrToInt(bitMap) + fieldId) % base
+    val hash =
+      if (LinktimeInfo.gc.isHelix) {
+        // PITFALL: `bitMap` is an interior field pointer (`classFieldRawPtr`
+        // emitted by `AdaptLazyVals`), NOT an object base pointer. Never pass
+        // `bitMap` directly to `HelixRuntime.identityHashCode` (which expects
+        // an object header/lockWord), and never call permanent `GC.pin(bitMap)`.
+        HelixRuntime.interiorIdentityHashCode(bitMap)
+      } else {
+        GC.pin(bitMap)
+        castRawPtrToInt(bitMap)
+      }
+    var id = (hash + fieldId) % base
     if (id < 0) id += base
     monitors(id)
   }

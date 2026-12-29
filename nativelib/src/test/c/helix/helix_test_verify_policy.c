@@ -4799,7 +4799,9 @@ static _Atomic(uintptr_t) test91Roots[4];
 
 static NOINLINE void test91SetupMovableAndHash(_Atomic(uintptr_t) *roots,
                                                uintptr_t *outOrigXor,
-                                               int32_t *outHash) {
+                                               int32_t *outHash,
+                                               int32_t *outInteriorIdHash,
+                                               int32_t *outInteriorPay2Hash) {
     const uintptr_t kMask = (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
     // Keep `holder` in a separate region because `customRoots` conservatively
     // cycle-pins its direct target's region; `n` lives in a fresh unpinned
@@ -4814,12 +4816,23 @@ static NOINLINE void test91SetupMovableAndHash(_Atomic(uintptr_t) *roots,
     HelixActivePool_ResetAll(&helixHeap.activeYoungPool);
     TestNode *n = allocNode(910001ULL);
     assert(n != NULL);
-    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)n) !=
-           HelixHeap_RegionIndex(&helixHeap, (uintptr_t)holder));
+    uint32_t nR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)n);
+    assert(nR != HelixHeap_RegionIndex(&helixHeap, (uintptr_t)holder));
     int32_t h = scalanative_GC_helix_identity_hash_code((void *)n);
     assert(h != 0);
+    int32_t hId =
+        scalanative_GC_helix_interior_identity_hash_code((void *)&n->id);
+    int32_t hPay2 = scalanative_GC_helix_interior_identity_hash_code(
+        (void *)&n->payload[2]);
+    assert(hId != hPay2);
+#ifdef USES_LOCKWORD
+    assert(atomic_load_explicit(&helixHeap.regions[nR].permanentPinCount,
+                                memory_order_acquire) == 0U);
+#endif
     *outOrigXor = (uintptr_t)n ^ kMask;
     *outHash = h;
+    *outInteriorIdHash = hId;
+    *outInteriorPay2Hash = hPay2;
     helixStoreRef((HelixAtomicRef_t *)&holder->next, n);
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
     quiesceBgGcEnd();
@@ -4930,7 +4943,10 @@ static NOINLINE void test91RunLockWordBoundary(HelixHeap *heap) {
     {
         uintptr_t origXor = 0U;
         int32_t origHash = 0;
-        test91SetupMovableAndHash(test91Roots, &origXor, &origHash);
+        int32_t origInteriorIdHash = 0;
+        int32_t origInteriorPay2Hash = 0;
+        test91SetupMovableAndHash(test91Roots, &origXor, &origHash,
+                                  &origInteriorIdHash, &origInteriorPay2Hash);
         scrubStackFrame();
         bool yOk = HelixCollector_CollectYoung(heap, true);
         assert(yOk);
@@ -4953,6 +4969,17 @@ static NOINLINE void test91RunLockWordBoundary(HelixHeap *heap) {
         verifyNode(moved, 910001ULL);
         assert(scalanative_GC_helix_identity_hash_code((void *)moved) ==
                origHash);
+        assert(scalanative_GC_helix_interior_identity_hash_code(
+                   (void *)&moved->id) == origInteriorIdHash);
+        assert(scalanative_GC_helix_interior_identity_hash_code(
+                   (void *)&moved->payload[2]) == origInteriorPay2Hash);
+        assert(scalanative_GC_helix_interior_identity_hash_code(NULL) == 0);
+        uint64_t offHeapWord = 0x12345678ULL;
+        int32_t offHash =
+            scalanative_GC_helix_interior_identity_hash_code(&offHeapWord);
+        assert(offHash ==
+               scalanative_GC_helix_interior_identity_hash_code(&offHeapWord));
+        (void)offHash;
         atomic_store_explicit(&test91Roots[0], 0U, memory_order_release);
     }
 #ifdef USES_SEPARATE_LOCKWORD
@@ -5000,6 +5027,10 @@ static NOINLINE void test91RunLockWordBoundary(HelixHeap *heap) {
                (int32_t)kHashVal);
         assert(scalanative_GC_helix_identity_hash_code((void *)copyObj) ==
                (int32_t)kHashVal);
+        assert(scalanative_GC_helix_interior_identity_hash_code(
+                   (void *)&src->payload[1]) ==
+               scalanative_GC_helix_interior_identity_hash_code(
+                   (void *)&((TestNode *)copyObj)->payload[1]));
         verifyNode((const TestNode *)copyObj, 910002ULL);
 
         // Drain the synthetic verified-copy work item pushed by

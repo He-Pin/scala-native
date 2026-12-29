@@ -592,6 +592,9 @@ object GC {
 
     @name("scalanative_GC_helix_identity_hash_code")
     private[runtime] def identityHashCode(obj: RawPtr): CInt = extern
+
+    @name("scalanative_GC_helix_interior_identity_hash_code")
+    private[runtime] def interiorIdentityHashCode(ptr: RawPtr): CInt = extern
   }
 
   /** Weak and phantom referents under Boehm, see java.lang.ref.Reference */
