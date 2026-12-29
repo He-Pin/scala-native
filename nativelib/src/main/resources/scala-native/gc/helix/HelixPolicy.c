@@ -2978,10 +2978,12 @@ void HelixPolicy_UpdatePulseEnvelope(HelixPulseEnvelope *env,
     // (`0 == 0`), which would otherwise pin post-burst headroom indefinitely.
     if (instRateBps > prev) {
         uint64_t diff = instRateBps - prev;
-        uint64_t add = (diff <= (UINT64_MAX / 3ULL))
-                           ? ((diff * 3ULL) >> 2)
-                           : ((diff >> 1) + (diff >> 2));
-        env->envRateBps = prev + add;
+        // Exact ceiling 3/4 step (`instRateBps - (diff >> 2)`, matching
+        // `HelixElasticPacing.{lean,tla}`): guarantees strict progress even
+        // when `diff == 1` so `envRateBps` converges cleanly to `instRateBps`
+        // instead of stalling at `instRateBps - 1` and re-arming `holdTicks`
+        // indefinitely under flat steady traffic.
+        env->envRateBps = instRateBps - (diff >> 2);
         env->holdTicks =
             (freeHostMemPermille >= muzzyBypassFloorPm) ? holdWindowTicks : 0U;
     } else if (freeHostMemPermille < muzzyBypassFloorPm) {
@@ -3297,6 +3299,71 @@ uint32_t HelixPolicy_ComputeRedlinePaceSlices(size_t allocBytes, uint32_t freeR,
         slices = 8ULL;
     }
     return (uint32_t)slices;
+}
+
+uint32_t HelixPolicy_ComputeEffectiveOldLivePermille(
+    uint32_t baseLivePm, uint32_t freeRegions, uint32_t reserveRegions,
+    uint32_t growableRegions, uint32_t lowGainStreak,
+    bool basePlanYieldsUnder2Regions) {
+    uint32_t effPm =
+        (baseLivePm == 0U) ? 850U : (baseLivePm > 1000U ? 1000U : baseLivePm);
+    if (growableRegions > 0U) {
+        return effPm;
+    }
+    uint64_t tightLimit = (uint64_t)reserveRegions * 2ULL;
+    if ((uint64_t)freeRegions > tightLimit) {
+        return effPm;
+    }
+    if (lowGainStreak >= 2U || basePlanYieldsUnder2Regions) {
+        return (effPm < 960U) ? 960U : effPm;
+    }
+    if (lowGainStreak >= 1U) {
+        return (effPm < 940U) ? 940U : effPm;
+    }
+    return effPm;
+}
+
+bool HelixPolicy_ShouldSkipZeroGainOldPlan(
+    uint32_t freeRegions, uint32_t reserveRegions, uint32_t growableRegions,
+    uint32_t lowGainStreak, uint64_t planDeadBytes, size_t regionSize) {
+    if (growableRegions > 0U || lowGainStreak == 0U || regionSize == 0U) {
+        return false;
+    }
+    uint64_t tightLimit = (uint64_t)reserveRegions * 2ULL;
+    if ((uint64_t)freeRegions > tightLimit) {
+        return false;
+    }
+    return planDeadBytes < (uint64_t)regionSize;
+}
+
+uint64_t HelixPolicy_AlignMonotonicDeadlineNs(uint64_t nowNs, uint64_t waitNs,
+                                              uint32_t alignShift) {
+    uint64_t rawDeadline =
+        (waitNs > UINT64_MAX - nowNs) ? UINT64_MAX : (nowNs + waitNs);
+    if (alignShift == 0U || waitNs < HELIX_CLOCK_ALIGN_MIN_WAIT_NS ||
+        rawDeadline == UINT64_MAX) {
+        return rawDeadline;
+    }
+    uint32_t effShift = alignShift;
+    if (effShift < HELIX_CLOCK_ALIGN_MIN_SHIFT) {
+        effShift = HELIX_CLOCK_ALIGN_MIN_SHIFT;
+    } else if (effShift > HELIX_CLOCK_ALIGN_MAX_SHIFT) {
+        effShift = HELIX_CLOCK_ALIGN_MAX_SHIFT;
+    }
+    uint64_t maxLeeway = waitNs >> 2;
+    while (effShift > HELIX_CLOCK_ALIGN_MIN_SHIFT &&
+           (1ULL << effShift) > maxLeeway) {
+        effShift--;
+    }
+    if ((1ULL << effShift) > maxLeeway) {
+        return rawDeadline;
+    }
+    uint64_t grid = 1ULL << effShift;
+    uint64_t mask = grid - 1ULL;
+    if (rawDeadline > UINT64_MAX - mask) {
+        return rawDeadline;
+    }
+    return (rawDeadline + mask) & ~mask;
 }
 
 #endif // defined(SCALANATIVE_GC_HELIX)

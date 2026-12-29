@@ -235,7 +235,7 @@ static int getProcessorCount(void) {
     DWORD_PTR procMask = 0;
     DWORD_PTR sysMask = 0;
     if (GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) &&
-        procMask != 0) {
+        procMask != 0 && sysMask != 0 && procMask != sysMask) {
         int aff = 0;
         DWORD_PTR m = procMask;
         while (m != 0) {
@@ -660,7 +660,9 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
         HelixHeap_EnsureOldBgCoordinator(heap);
     }
 
+    bool bgPrezeroPending = false;
     for (;;) {
+        bool doBgPrezero = false;
         helix_mutex_lock(&heap->bgLock);
         while (!atomic_load_explicit(&heap->bgShutdown, memory_order_acquire)) {
             bool reqYoung = atomic_load_explicit(&heap->bgRequestYoung,
@@ -681,6 +683,35 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
                                           true, memory_order_release);
                 }
                 helix_cond_wait(&heap->bgDoneCond, &heap->bgLock);
+            } else if (bgPrezeroPending &&
+                       atomic_load_explicit(&heap->oldBgInitState,
+                                            memory_order_acquire) !=
+                           HELIX_BG_RUNNING) {
+                // PITFALL: Do NOT call `HelixHeap_HasWarmDirtyPrezeroWork()`
+                // (which takes `regionLock`) unconditionally on every Young GC
+                // loop iteration here; contending on `regionLock` during tight
+                // bursts spikes Young `ttspP99` ~3x and `alloc_stall young_gc`
+                // ~10x. Instead arm a single clock-aligned quiescent wake
+                // (~134.2 ms) via lockless `bgPrezeroPending`; if another Young
+                // GC wakes us early, we service it with zero extra overhead,
+                // and only a genuine >= 134 ms quiet valley runs one pre-zero
+                // sweep before returning to infinite 0%-CPU sleep.
+                atomic_fetch_add_explicit(&heap->clockAlignedWaits, 1ULL,
+                                          memory_order_relaxed);
+                helix_cond_timedwait_aligned_ns(&heap->bgWakeCond,
+                                                &heap->bgLock, 134217728ULL,
+                                                HELIX_CLOCK_ALIGN_PERF_SHIFT);
+                if (!atomic_load_explicit(&heap->bgShutdown,
+                                          memory_order_acquire) &&
+                    !atomic_load_explicit(&heap->bgRequestYoung,
+                                          memory_order_acquire) &&
+                    !(!heap->oldBgThreadStarted &&
+                      atomic_load_explicit(&heap->bgRequestOld,
+                                           memory_order_acquire))) {
+                    bgPrezeroPending = false;
+                    doBgPrezero = true;
+                    break;
+                }
             } else {
                 helix_cond_wait(&heap->bgWakeCond, &heap->bgLock);
             }
@@ -720,6 +751,31 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
         }
         helix_mutex_unlock(&heap->bgLock);
 
+        if (!doYoung && !doOldFallback && doBgPrezero) {
+            if (!atomic_load_explicit(&heap->bgShutdown,
+                                      memory_order_acquire) &&
+                !atomic_load_explicit(&heap->bgRequestYoung,
+                                      memory_order_acquire) &&
+                !atomic_load_explicit(&heap->bgRequestOld,
+                                      memory_order_acquire) &&
+                !atomic_load_explicit(&heap->youngGcActive,
+                                      memory_order_acquire) &&
+                !atomic_load_explicit(&heap->oldGcActive,
+                                      memory_order_acquire) &&
+                !HelixPolicy_ShouldDeferBackgroundOverhead(
+                    HelixMemoryControl_CfsThrottlePermille(&heap->memCtrl),
+                    HelixMemoryControl_OversubPenaltyPermille(&heap->memCtrl),
+                    atomic_load_explicit(&heap->memCtrl.freeHostMemPermille,
+                                         memory_order_relaxed),
+                    HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE) &&
+                HelixHeap_HasWarmDirtyPrezeroWork(heap) &&
+                mutex_tryLock(&heap->gcCycleLock)) {
+                (void)HelixHeap_IdlePrezeroWarmStep(heap, 16U);
+                mutex_unlock(&heap->gcCycleLock);
+            }
+            continue;
+        }
+
         if (doYoung) {
             uint32_t bgComm = HelixHeap_CommittedRegions(heap);
             uint32_t bgYoung = atomic_load_explicit(&heap->youngRegionCount,
@@ -732,6 +788,7 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
                 !HelixCollector_ShouldSuppressProactiveTinyYoung(
                     heap, bgComm, bgYoung, bgFree)) {
                 HelixCollector_CollectYoung(heap, false);
+                bgPrezeroPending = true;
             }
             bool hasDecayableAfterYoung =
                 HelixHeap_HasDecayableFreeRegions(heap);
@@ -975,9 +1032,29 @@ helixOldBackgroundCoordinator(void *rawArg) {
         }
         uint64_t oldDecayDueNs =
             atomic_load_explicit(&heap->oldDecayDueNs, memory_order_acquire);
+        bool hasPrezero =
+            !atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) &&
+            !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) &&
+            !atomic_load_explicit(&heap->bgRequestYoung,
+                                  memory_order_acquire) &&
+            !atomic_load_explicit(&heap->bgRequestOld, memory_order_acquire) &&
+            !HelixPolicy_ShouldDeferBackgroundOverhead(
+                HelixMemoryControl_CfsThrottlePermille(&heap->memCtrl),
+                HelixMemoryControl_OversubPenaltyPermille(&heap->memCtrl),
+                atomic_load_explicit(&heap->memCtrl.freeHostMemPermille,
+                                     memory_order_relaxed),
+                HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE) &&
+            HelixHeap_HasWarmDirtyPrezeroWork(heap);
+        // PITFALL: Include `pulseHoldTicks > 0` in `hasIdleWork`; otherwise, if
+        // all free regions are already CLEAN and active pools are already
+        // contracted after a burst (and periodic GC is disabled), the
+        // coordinator enters unbounded `cond_wait` and freezes `pulseHoldTicks`
+        // indefinitely, pinning post-burst headroom until the next GC.
+        bool hasPulseHold = atomic_load_explicit(&heap->memCtrl.pulseHoldTicks,
+                                                 memory_order_relaxed) > 0U;
         bool hasIdleWork = hasDecayable || hasPretouch ||
                            hasContractiblePools || hasRedlineRelief ||
-                           oldDecayDueNs != 0ULL;
+                           hasPrezero || hasPulseHold || oldDecayDueNs != 0ULL;
         uint64_t idleWaitNs = HELIX_IDLE_DECAY_INTERVAL_NS;
         if (hasDecayable || hasContractiblePools) {
             long long rawIdleNs = Time_current_nanos();
@@ -1008,6 +1085,12 @@ helixOldBackgroundCoordinator(void *rawArg) {
             // exit band via Young + Old reclamation, then hard-latch at 0% idle
             // CPU if the live working set genuinely remains >= 90%.
             idleWaitNs = redlineWaitNs;
+        }
+        const uint64_t prezeroWaitNs = 134217728ULL; // 2^27 ns (~134.2 ms)
+        bool prezeroOnlyWake = false;
+        if (hasPrezero && !hasRedlineRelief && idleWaitNs > prezeroWaitNs) {
+            idleWaitNs = prezeroWaitNs;
+            prezeroOnlyWake = true;
         }
         helix_mutex_lock(&heap->bgLock);
         while (
@@ -1046,21 +1129,40 @@ helixOldBackgroundCoordinator(void *rawArg) {
                 break;
             }
             if (hasTimer) {
-                // Arm `idleDecayPacer.nextFireNs` while sleeping in timedwait
-                // for idle decay so concurrent Young GC bursts coalesce
-                // cleanly instead of waking `oldBgThread` before `waitNs`.
-                // Note: every non-shutdown/non-Old wake from `timedwait`
-                // unconditionally breaks to `doPeriodicGc` or `doIdleDecay`,
-                // so this executes at most once per outer iteration (no
-                // sliding deadline).
+                // Quantize idle timer wakeups onto power-of-2 monotonic clock
+                // boundaries (`2^26 ns ~= 67.1 ms` in Performance, `2^28 ns ~=
+                // 268.4 ms` in Eco) with `<= 25%` bounded leeway so OS kernel
+                // timers coalesce across threads and services. Arm
+                // `idleDecayPacer.nextFireNs` with the aligned wait so
+                // concurrent Young GC bursts coalesce cleanly without waking
+                // `oldBgThread` early.
+                long long rawAlignNs = Time_current_nanos();
+                uint64_t alignNowNs =
+                    (rawAlignNs > 0LL) ? (uint64_t)rawAlignNs : 0ULL;
+                bool ecoUnboosted =
+                    (heap->powerMode == HELIX_POWER_MODE_ECO) &&
+                    !HelixHeap_IsEcoInteractiveBoostActive(heap, alignNowNs);
+                uint32_t alignShift = ecoUnboosted
+                                          ? HELIX_CLOCK_ALIGN_ECO_SHIFT
+                                          : HELIX_CLOCK_ALIGN_PERF_SHIFT;
+                uint64_t alignedDeadlineNs =
+                    HelixPolicy_AlignMonotonicDeadlineNs(alignNowNs, waitNs,
+                                                         alignShift);
+                uint64_t alignedWaitNs = (alignedDeadlineNs > alignNowNs)
+                                             ? (alignedDeadlineNs - alignNowNs)
+                                             : waitNs;
                 if (hasIdleWork) {
-                    helixBgPacerArmWaitLocked(heap, waitNs);
+                    helixBgPacerArmWaitLocked(heap, alignedWaitNs);
                 }
-                // Time-driven idle physical-page decay and/or optional
-                // GC_HELIX_PERIODIC_GC_SEC wake; falls back to infinite
-                // cond_wait (0 CPU) whenever both are inactive.
-                helix_cond_timedwait_ns(&heap->oldBgWakeCond, &heap->bgLock,
-                                        waitNs);
+                if (waitNs >= HELIX_CLOCK_ALIGN_MIN_WAIT_NS) {
+                    atomic_fetch_add_explicit(&heap->clockAlignedWaits, 1ULL,
+                                              memory_order_relaxed);
+                }
+                // Time-driven idle physical-page decay, warm pre-zeroing,
+                // and/or optional GC_HELIX_PERIODIC_GC_SEC wake; falls back to
+                // infinite cond_wait (0 CPU) whenever all are inactive.
+                helix_cond_timedwait_aligned_ns(
+                    &heap->oldBgWakeCond, &heap->bgLock, waitNs, alignShift);
                 if (!atomic_load_explicit(&heap->bgShutdown,
                                           memory_order_acquire) &&
                     !atomic_load_explicit(&heap->bgRequestOld,
@@ -1302,7 +1404,9 @@ helixOldBackgroundCoordinator(void *rawArg) {
                 HelixHeap_NotifyGcProgress(heap);
             }
             if (mutex_tryLock(&heap->gcCycleLock)) {
-                HelixMemoryControl_OnIdleTick(heap);
+                if (!prezeroOnlyWake) {
+                    HelixMemoryControl_OnIdleTick(heap);
+                }
                 // Law 8 (Background Overhead Deferral): when free RAM is
                 // healthy (>= 35%), defer non-urgent idle decay while the
                 // container is actively CFS-throttled or severely
@@ -1333,11 +1437,30 @@ helixOldBackgroundCoordinator(void *rawArg) {
                     dueNs != 0ULL &&
                     ((uint64_t)Time_current_nanos() >= dueNs ||
                      freePm < HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE);
-                if (!releaseDue && !deferIdleDecay &&
+                if (!prezeroOnlyWake && !releaseDue && !deferIdleDecay &&
                     HelixHeap_HasDecayableFreeRegions(heap)) {
                     HelixHeap_DecayFreeRegionsMode(heap, false);
                 }
                 (void)HelixMemoryControl_PretouchStep(heap, 2U);
+                if (!releaseDue && !deferIdleDecay &&
+                    !atomic_load_explicit(&heap->bgShutdown,
+                                          memory_order_acquire) &&
+                    !atomic_load_explicit(&heap->bgRequestYoung,
+                                          memory_order_acquire) &&
+                    !atomic_load_explicit(&heap->bgRequestOld,
+                                          memory_order_acquire) &&
+                    !atomic_load_explicit(&heap->youngGcActive,
+                                          memory_order_acquire) &&
+                    !atomic_load_explicit(&heap->oldGcActive,
+                                          memory_order_acquire)) {
+                    uint64_t pzNowNs = Time_current_nanos();
+                    uint64_t pzLastGcNs = atomic_load_explicit(
+                        &heap->lastAnyGcEndNs, memory_order_acquire);
+                    if (pzNowNs > pzLastGcNs &&
+                        (pzNowNs - pzLastGcNs) >= 100000000ULL) {
+                        (void)HelixHeap_IdlePrezeroWarmStep(heap, 16U);
+                    }
+                }
                 mutex_unlock(&heap->gcCycleLock);
                 if (releaseDue) {
                     // Can take a while, so not under `gcCycleLock`: a mutator

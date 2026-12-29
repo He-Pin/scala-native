@@ -6,6 +6,7 @@
 #if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixHeapInternal.h"
+#include "HelixSimd.h"
 #include "HelixSynchronizer.h"
 #include "shared/Log.h"
 #include <stdlib.h>
@@ -812,7 +813,9 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                                 heap->heapBase, heap->regionShift, id);
                             uintptr_t dirty = atomic_load_explicit(
                                 &r->dirtyLimit, memory_order_relaxed);
-                            if (dirty <= base) {
+                            if (dirty <= base &&
+                                !HelixRegion_HasFlagRelaxed(
+                                    r, HELIX_REGION_FLAG_PRETOUCHED)) {
                                 r->decayState = HELIX_REGION_DECAY_CLEAN;
                                 r->idleCycles = 0;
                                 bool wasClean = ((heap->freeColdBitmap[w] &
@@ -897,7 +900,9 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                             heap->heapBase, heap->regionShift, id);
                         uintptr_t dirty = atomic_load_explicit(
                             &r->dirtyLimit, memory_order_relaxed);
-                        if (dirty <= base) {
+                        if (dirty <= base &&
+                            !HelixRegion_HasFlagRelaxed(
+                                r, HELIX_REGION_FLAG_PRETOUCHED)) {
                             r->decayState = HELIX_REGION_DECAY_CLEAN;
                             r->idleCycles = 0;
                             bool wasClean = ((heap->freeColdBitmap[w] &
@@ -979,7 +984,9 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                             heap->heapBase, heap->regionShift, id);
                         uintptr_t dirty = atomic_load_explicit(
                             &r->dirtyLimit, memory_order_relaxed);
-                        if (dirty <= base) {
+                        if (dirty <= base &&
+                            !HelixRegion_HasFlagRelaxed(
+                                r, HELIX_REGION_FLAG_PRETOUCHED)) {
                             r->decayState = HELIX_REGION_DECAY_CLEAN;
                             r->idleCycles = 0;
                             bool wasClean = ((heap->freeColdBitmap[w] &
@@ -1032,7 +1039,9 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                             heap->heapBase, heap->regionShift, id);
                         uintptr_t dirty = atomic_load_explicit(
                             &r->dirtyLimit, memory_order_relaxed);
-                        if (dirty <= base) {
+                        if (dirty <= base &&
+                            !HelixRegion_HasFlagRelaxed(
+                                r, HELIX_REGION_FLAG_PRETOUCHED)) {
                             r->decayState = HELIX_REGION_DECAY_CLEAN;
                             r->idleCycles = 0;
                             bool wasClean = ((heap->freeColdBitmap[w] &
@@ -1129,7 +1138,8 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                         HelixRegion_Base(heap->heapBase, heap->regionShift, id);
                     uintptr_t dirty = atomic_load_explicit(
                         &r->dirtyLimit, memory_order_relaxed);
-                    if (dirty <= base) {
+                    if (dirty <= base && !HelixRegion_HasFlagRelaxed(
+                                             r, HELIX_REGION_FLAG_PRETOUCHED)) {
                         r->decayState = HELIX_REGION_DECAY_CLEAN;
                         r->idleCycles = 0;
                         heap->freeMuzzyBitmap[w] &= ~bitMask;
@@ -1312,6 +1322,282 @@ void HelixHeap_DecayAfterOldGC(HelixHeap *heap, bool callerIsMutator,
 
 void HelixHeap_DecayFreeRegions(HelixHeap *heap) {
     HelixHeap_DecayFreeRegionsMode(heap, false);
+}
+
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+#define HELIX_IDLE_PREZERO_WARM_CAP 16U
+#define HELIX_IDLE_PREZERO_SLICE_BYTES ((size_t)65536U)
+
+static inline bool helixIdlePrezeroShouldAbort(const HelixHeap *heap) {
+    return atomic_load_explicit(&heap->bgShutdown, memory_order_acquire) ||
+           atomic_load_explicit(&heap->bgRequestYoung, memory_order_acquire) ||
+           atomic_load_explicit(&heap->bgRequestOld, memory_order_acquire) ||
+           atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
+           atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ||
+           atomic_load_explicit(&heap->oldGroupEvacActive,
+                                memory_order_acquire) ||
+           atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                memory_order_relaxed);
+}
+#endif
+
+bool HelixHeap_HasWarmDirtyPrezeroWork(HelixHeap *heap) {
+#if defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    (void)heap;
+    return false;
+#else
+    if (heap == NULL || !heap->initialized || heap->regionSize == 0U ||
+        HelixMemoryControl_IsEpsilon(&heap->memCtrl)) {
+        return false;
+    }
+    if (heap->powerMode == HELIX_POWER_MODE_ECO &&
+        !HelixHeap_IsEcoInteractiveBoostActive(heap, helixMonotonicNowNs())) {
+        return false;
+    }
+    if (helixIdlePrezeroShouldAbort(heap)) {
+        return false;
+    }
+    uint32_t baseReserve = HelixHeap_MinFreeReserveRegions(heap);
+    uint32_t effMinFree = HelixHeap_EffectiveMutatorMinFree(heap);
+    uint32_t minSafeFree =
+        (effMinFree > baseReserve ? effMinFree : baseReserve) + 2U;
+    if (atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed) <=
+        minSafeFree) {
+        return false;
+    }
+    uint32_t warmLimit = helixComputeDecayWarmFloor(heap, false);
+    if (warmLimit > HELIX_IDLE_PREZERO_WARM_CAP) {
+        warmLimit = HELIX_IDLE_PREZERO_WARM_CAP;
+    }
+    if (warmLimit == 0U) {
+        return false;
+    }
+
+    bool found = false;
+    mutex_lock(&heap->regionLock);
+    uint32_t committed =
+        atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
+    uint32_t avail =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+    if (avail > minSafeFree) {
+        if (atomic_load_explicit(&heap->hotFreeMag.count,
+                                 memory_order_relaxed) > 0U) {
+            for (uint32_t s = 0U; s < HELIX_HOT_FREE_MAG_CAP; s++) {
+                uint32_t id = atomic_load_explicit(&heap->hotFreeMag.slots[s],
+                                                   memory_order_relaxed);
+                if (id < committed) {
+                    HelixRegion *r = &heap->regions[id];
+                    uintptr_t base =
+                        HelixRegion_Base(heap->heapBase, heap->regionShift, id);
+                    if (r->decayState == HELIX_REGION_DECAY_DIRTY &&
+                        atomic_load_explicit(&r->dirtyLimit,
+                                             memory_order_relaxed) > base) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+        uint32_t wordLimit = (committed + 63U) >> 6;
+        uint32_t seenHot = 0U;
+        for (uint32_t w = 0U; w < wordLimit && seenHot < warmLimit && !found;
+             w++) {
+            uint64_t bits = heap->freeHotBitmap[w];
+            if (w + 1U == wordLimit && (committed & 63U) != 0U) {
+                bits &= ((1ULL << (committed & 63U)) - 1ULL);
+            }
+            while (bits != 0ULL && seenHot < warmLimit) {
+                uint32_t bitIdx = (uint32_t)HelixSwar_Ctz64(bits);
+                bits = HelixSwar_ClearLowestBit64(bits);
+                uint32_t id = (w << 6) + bitIdx;
+                HelixRegion *r = &heap->regions[id];
+                seenHot++;
+                uintptr_t base =
+                    HelixRegion_Base(heap->heapBase, heap->regionShift, id);
+                if (r->decayState == HELIX_REGION_DECAY_DIRTY &&
+                    atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed) >
+                        base) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    mutex_unlock(&heap->regionLock);
+    return found;
+#endif
+}
+
+uint32_t HelixHeap_IdlePrezeroWarmStep(HelixHeap *heap,
+                                       uint32_t maxRegionsPerStep) {
+#if defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    (void)heap;
+    (void)maxRegionsPerStep;
+    return 0U;
+#else
+    if (heap == NULL || !heap->initialized || heap->regionSize == 0U ||
+        maxRegionsPerStep == 0U ||
+        HelixMemoryControl_IsEpsilon(&heap->memCtrl)) {
+        return 0U;
+    }
+    if (heap->powerMode == HELIX_POWER_MODE_ECO &&
+        !HelixHeap_IsEcoInteractiveBoostActive(heap, helixMonotonicNowNs())) {
+        return 0U;
+    }
+    if (maxRegionsPerStep > HELIX_IDLE_PREZERO_WARM_CAP) {
+        maxRegionsPerStep = HELIX_IDLE_PREZERO_WARM_CAP;
+    }
+    uint32_t warmLimit = helixComputeDecayWarmFloor(heap, false);
+    if (warmLimit > HELIX_IDLE_PREZERO_WARM_CAP) {
+        warmLimit = HELIX_IDLE_PREZERO_WARM_CAP;
+    }
+    if (warmLimit == 0U) {
+        return 0U;
+    }
+
+    uint32_t baseReserve = HelixHeap_MinFreeReserveRegions(heap);
+    uint32_t effMinFree = HelixHeap_EffectiveMutatorMinFree(heap);
+    uint32_t minSafeFree =
+        (effMinFree > baseReserve ? effMinFree : baseReserve) + 2U;
+    uint32_t prezeroed = 0U;
+    bool drainedMag = false;
+
+    for (uint32_t step = 0U; step < maxRegionsPerStep; step++) {
+        if (helixIdlePrezeroShouldAbort(heap)) {
+            break;
+        }
+        uint32_t pickedId = UINT32_MAX;
+        mutex_lock(&heap->regionLock);
+        if (!helixIdlePrezeroShouldAbort(heap)) {
+            if (!drainedMag &&
+                atomic_load_explicit(&heap->hotFreeMag.count,
+                                     memory_order_relaxed) > 0U) {
+                HelixHeap_DrainHotFreeMagLocked(heap);
+                drainedMag = true;
+            }
+            uint32_t committed = atomic_load_explicit(&heap->committedRegions,
+                                                      memory_order_relaxed);
+            uint32_t avail = atomic_load_explicit(&heap->freeRegionCount,
+                                                  memory_order_relaxed);
+            if (avail > minSafeFree) {
+                uint32_t wordLimit = (committed + 63U) >> 6;
+                uint32_t seenHot = 0U;
+                for (uint32_t w = 0U; w < wordLimit && seenHot < warmLimit &&
+                                      pickedId == UINT32_MAX;
+                     w++) {
+                    uint64_t bits = heap->freeHotBitmap[w];
+                    if (w + 1U == wordLimit && (committed & 63U) != 0U) {
+                        bits &= ((1ULL << (committed & 63U)) - 1ULL);
+                    }
+                    while (bits != 0ULL && seenHot < warmLimit) {
+                        uint32_t bitIdx = (uint32_t)HelixSwar_Ctz64(bits);
+                        uint64_t bitMask = 1ULL << bitIdx;
+                        bits &= ~bitMask;
+                        uint32_t id = (w << 6) + bitIdx;
+                        HelixRegion *r = &heap->regions[id];
+                        seenHot++;
+                        uintptr_t base = HelixRegion_Base(
+                            heap->heapBase, heap->regionShift, id);
+                        if (r->decayState == HELIX_REGION_DECAY_DIRTY &&
+                            atomic_load_explicit(&r->dirtyLimit,
+                                                 memory_order_relaxed) > base) {
+                            heap->freeHotBitmap[w] &= ~bitMask;
+                            if (heap->decayWheel.nodes != NULL) {
+                                HelixDecayWheel_Deschedule(&heap->decayWheel,
+                                                           id);
+                            }
+                            atomic_store_explicit(&r->state,
+                                                  HELIX_REGION_RECLAIMING,
+                                                  memory_order_release);
+                            atomic_fetch_sub_explicit(&heap->freeRegionCount,
+                                                      1U, memory_order_relaxed);
+                            heap->reclaimingTransientCount++;
+                            pickedId = id;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        mutex_unlock(&heap->regionLock);
+
+        if (pickedId == UINT32_MAX) {
+            break;
+        }
+
+        HelixRegion *r = &heap->regions[pickedId];
+        uintptr_t base =
+            HelixRegion_Base(heap->heapBase, heap->regionShift, pickedId);
+        uintptr_t end = base + heap->regionSize;
+        uintptr_t dirty =
+            atomic_load_explicit(&r->dirtyLimit, memory_order_acquire);
+        if (dirty > end) {
+            dirty = end;
+        }
+        uintptr_t zeroEnd = (dirty > base) ? Helix_AlignUp(dirty, 64U) : base;
+        if (zeroEnd > end) {
+            zeroEnd = end;
+        }
+
+        // Zero top-down in 64 KiB SIMD streaming slices (`< 5 us` preemption
+        // latency). Shrinking `r->dirtyLimit = curPos` monotonically after each
+        // slice preserves `[curPos, end)` as verified zero so even a mid-region
+        // abort wastes zero prior work.
+        uintptr_t curPos = zeroEnd;
+        bool aborted = false;
+        while (curPos > base) {
+            if (UNLIKELY(helixIdlePrezeroShouldAbort(heap))) {
+                aborted = true;
+                break;
+            }
+            uintptr_t chunkStart =
+                ((curPos - base) > HELIX_IDLE_PREZERO_SLICE_BYTES)
+                    ? (curPos - HELIX_IDLE_PREZERO_SLICE_BYTES)
+                    : base;
+            HelixSimd_StreamZero64B((void *)chunkStart,
+                                    (size_t)(curPos - chunkStart));
+            curPos = chunkStart;
+            atomic_store_explicit(&r->dirtyLimit, curPos, memory_order_release);
+        }
+
+        if (curPos <= base) {
+            atomic_store_explicit(&r->dirtyLimit, base, memory_order_release);
+            // Mark PRETOUCHED so decay / tail-shrink still issues OS page
+            // release (`madvise` / `VirtualAlloc`) if this pre-zeroed hot
+            // region later ages past `warmFloor`.
+            HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PRETOUCHED);
+            prezeroed++;
+            atomic_fetch_add_explicit(&heap->idlePrezeroedRegions, 1ULL,
+                                      memory_order_relaxed);
+        } else if (aborted) {
+            atomic_fetch_add_explicit(&heap->idlePrezeroAborts, 1ULL,
+                                      memory_order_relaxed);
+        }
+
+        mutex_lock(&heap->regionLock);
+        assert(heap->reclaimingTransientCount >= 1U);
+        heap->reclaimingTransientCount =
+            (heap->reclaimingTransientCount >= 1U)
+                ? (heap->reclaimingTransientCount - 1U)
+                : 0U;
+        uint32_t curCommitted =
+            atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
+        if (LIKELY(pickedId < curCommitted)) {
+            r->decayState = HELIX_REGION_DECAY_DIRTY;
+            atomic_store_explicit(&r->state, HELIX_REGION_FREE,
+                                  memory_order_release);
+            helixFreeBitmapAddLocked(heap, pickedId);
+            atomic_fetch_add_explicit(&heap->freeRegionCount, 1U,
+                                      memory_order_release);
+        }
+        mutex_unlock(&heap->regionLock);
+
+        if (aborted) {
+            break;
+        }
+    }
+    return prezeroed;
+#endif
 }
 
 uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap) {

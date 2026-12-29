@@ -808,6 +808,75 @@ int main(void) {
         assert(fastInlineVisited == scalarInlineVisited);
     }
 
+    // 14. Loop-free universal symbolic equivalence of
+    //     `HelixSimd_MergeCardLine64`, `HelixSimd_ClearSnapAndExtractDirty64`,
+    //     and `HelixSimd_StreamZero64B` across all 2^512 card vectors and
+    //     symbolic lane `cardLane in 0..63`.
+    {
+        _Alignas(64) uint8_t dBuf[64], sBuf[64], dtBuf[64], sCopy[64];
+        _Alignas(64) uint8_t dOrig[64], sOrig[64], dtOrig[64];
+        uint64_t dw[8] = {nondet_uint64(), nondet_uint64(), nondet_uint64(),
+                          nondet_uint64(), nondet_uint64(), nondet_uint64(),
+                          nondet_uint64(), nondet_uint64()};
+        uint64_t sw[8] = {nondet_uint64(), nondet_uint64(), nondet_uint64(),
+                          nondet_uint64(), nondet_uint64(), nondet_uint64(),
+                          nondet_uint64(), nondet_uint64()};
+        uint64_t dtw[8] = {nondet_uint64(), nondet_uint64(), nondet_uint64(),
+                           nondet_uint64(), nondet_uint64(), nondet_uint64(),
+                           nondet_uint64(), nondet_uint64()};
+        memcpy(dOrig, dw, 64U);
+        memcpy(sOrig, sw, 64U);
+        memcpy(dtOrig, dtw, 64U);
+        memcpy(dBuf, dOrig, 64U);
+        memcpy(sBuf, sOrig, 64U);
+        memcpy(dtBuf, dtOrig, 64U);
+        memcpy(sCopy, sOrig, 64U);
+
+        uint32_t cardLane = nondet_uint32() & 63U;
+        bool useDelta = (nondet_uint32() & 1U) != 0U;
+        uint64_t gotDrain = 0ULL;
+        uint64_t gotYoung = 0ULL;
+        bool gotAny = HelixSimd_MergeCardLine64(
+            dBuf, sBuf, useDelta ? dtBuf : NULL, &gotDrain, &gotYoung);
+        assert(dBuf[cardLane] == 0U);
+        assert(sBuf[cardLane] == 0U);
+        if (useDelta) {
+            assert(dtBuf[cardLane] == 0U);
+        }
+        assert((((gotDrain >> cardLane) & 1ULL) != 0ULL) ==
+               (dOrig[cardLane] == HELIX_CARD_DIRTY));
+        assert((((gotYoung >> cardLane) & 1ULL) != 0ULL) ==
+               (dOrig[cardLane] != HELIX_CARD_CLEAN ||
+                sOrig[cardLane] != HELIX_CARD_CLEAN));
+        if (dOrig[cardLane] != 0U || sOrig[cardLane] != 0U ||
+            (useDelta && dtOrig[cardLane] != 0U)) {
+            assert(gotAny);
+        }
+
+        uint64_t gotSnapDirty = 0ULL;
+        bool gotSnapAny =
+            HelixSimd_ClearSnapAndExtractDirty64(sCopy, &gotSnapDirty);
+        assert(sCopy[cardLane] == 0U);
+        assert((((gotSnapDirty >> cardLane) & 1ULL) != 0ULL) ==
+               (sOrig[cardLane] == HELIX_CARD_DIRTY));
+        if (sOrig[cardLane] != 0U) {
+            assert(gotSnapAny);
+        }
+
+        // Clean all-zero fast-path exactness.
+        uint64_t zDrain = 1ULL, zYoung = 1ULL, zSnap = 1ULL;
+        assert(!HelixSimd_MergeCardLine64(dBuf, sBuf, useDelta ? dtBuf : NULL,
+                                          &zDrain, &zYoung));
+        assert(zDrain == 0ULL && zYoung == 0ULL);
+        assert(!HelixSimd_ClearSnapAndExtractDirty64(sCopy, &zSnap));
+        assert(zSnap == 0ULL);
+
+        // StreamZero64B exact zeroing and len==0 no-op preservation.
+        HelixSimd_StreamZero64B(dOrig, 0U);
+        HelixSimd_StreamZero64B(dOrig, 64U);
+        assert(dOrig[cardLane] == 0U);
+    }
+
 #ifdef HELIX_CBMC_BROKEN_MODEL
     // Gate A (placed AFTER ALL `__CPROVER_assume` chains across Sections
     // 1..6, 9, 10 & 11): proves BOTH

@@ -2934,6 +2934,17 @@ def run_gate_b_scenarios() -> None:
     # Tight host RAM (< 240 permille) collapses holdTicks = 0 immediately:
     _POLICY_LIB.HelixPolicy_UpdatePulseEnvelope(ctypes.byref(env_c), 0, 3, 120, 240)
     assert env_c.holdTicks == 0 and env_c.envRateBps < peak_env
+    # Steady-state plateau convergence (no inst-1 asymptote pinning holdTicks):
+    for steady_inst, n_ticks in ((8, 20), (1_000_000_000, 32)):
+        st_env = _POLICY_LIB._HelixPulseEnvelopeC(envRateBps=0, holdTicks=0, reserved0=0)
+        for _ in range(n_ticks):
+            _POLICY_LIB.HelixPolicy_UpdatePulseEnvelope(
+                ctypes.byref(st_env), steady_inst, 3, 600, 240
+            )
+        assert st_env.envRateBps == steady_inst and st_env.holdTicks == 0, (
+            f"S11 steady plateau failed to converge: inst={steady_inst} "
+            f"env={st_env.envRateBps} hold={st_env.holdTicks}"
+        )
     # Anti-windup PI saturation freeze at softMaxCeiling:
     pi_i = ctypes.c_int32(0)
     for _ in range(10):

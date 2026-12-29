@@ -148,7 +148,7 @@ int main(void) {
     HelixPolicy_UpdatePulseEnvelope(NULL, rate1, 3U, freeHostPm, 240U);
     HelixPolicy_UpdatePulseEnvelope(&env, rate1, 3U, freeHostPm, 240U);
     if (rate1 > rate0) {
-        assert(env.envRateBps >= rate0 && env.envRateBps <= rate1);
+        assert(env.envRateBps > rate0 && env.envRateBps <= rate1);
         assert(env.holdTicks == (freeHostPm >= 240U ? 3U : 0U));
     } else {
         assert(env.envRateBps >= rate1 && env.envRateBps <= rate0);
@@ -399,6 +399,81 @@ int main(void) {
                initStreak >= 1U) {
         assert(cleanStreak >= 2U);
         assert(nextPeak <= ((prevPeak + (uint64_t)instSurvPm) >> 1));
+    }
+
+    // Tight fixed-cap Old GC effective live-threshold escalation & zero-gain
+    // ping-pong skip policy (overflow-safe on both 32-bit and 64-bit).
+    {
+        uint32_t basePm = nondet_uint32();
+        uint32_t freeReg = nondet_uint32();
+        uint32_t resReg = nondet_uint32();
+        uint32_t growReg = nondet_uint32();
+        uint32_t lowStreak = nondet_uint32();
+        bool under2 = nondet_bool();
+        uint64_t deadB = nondet_uint64();
+        size_t regSzP = (size_t)nondet_uint32();
+#ifndef __CPROVER__
+        basePm = 850U;
+        freeReg = 12U;
+        resReg = 16U;
+        growReg = 0U;
+        lowStreak = 1U;
+        under2 = true;
+        deadB = 131072ULL;
+        regSzP = (size_t)262144U;
+#endif
+        uint32_t baseClamped =
+            (basePm == 0U) ? 850U : (basePm > 1000U ? 1000U : basePm);
+        uint32_t effPm = HelixPolicy_ComputeEffectiveOldLivePermille(
+            basePm, freeReg, resReg, growReg, lowStreak, under2);
+        assert(effPm >= baseClamped && effPm <= 1000U);
+        bool tightFixed =
+            (growReg == 0U) && ((uint64_t)freeReg <= (uint64_t)resReg * 2ULL);
+        if (!tightFixed) {
+            assert(effPm == baseClamped);
+        } else if (lowStreak >= 2U || under2) {
+            assert(effPm == (baseClamped < 960U ? 960U : baseClamped));
+        } else if (lowStreak >= 1U) {
+            assert(effPm == (baseClamped < 940U ? 940U : baseClamped));
+        } else {
+            assert(effPm == baseClamped);
+        }
+
+        bool skipPlan = HelixPolicy_ShouldSkipZeroGainOldPlan(
+            freeReg, resReg, growReg, lowStreak, deadB, regSzP);
+        if (!tightFixed || lowStreak == 0U || regSzP == 0U) {
+            assert(!skipPlan);
+        } else {
+            assert(skipPlan == (deadB < (uint64_t)regSzP));
+        }
+    }
+
+    // Power-of-2 monotonic clock deadline alignment (overflow-free, never
+    // fires early, <= 25% bounded leeway, urgent < 10 ms exact bypass).
+    {
+        uint64_t cNow = nondet_uint64();
+        uint64_t cWait = nondet_uint64();
+        uint32_t cShift = nondet_uint32();
+#ifndef __CPROVER__
+        cNow = 100000012345ULL;
+        cWait = 1500000000ULL;
+        cShift = HELIX_CLOCK_ALIGN_PERF_SHIFT;
+#endif
+        uint64_t rawDl =
+            (cWait > UINT64_MAX - cNow) ? UINT64_MAX : (cNow + cWait);
+        uint64_t alignedDl =
+            HelixPolicy_AlignMonotonicDeadlineNs(cNow, cWait, cShift);
+        assert(alignedDl >= rawDl);
+        if (cShift == 0U || cWait < HELIX_CLOCK_ALIGN_MIN_WAIT_NS ||
+            rawDl == UINT64_MAX) {
+            assert(alignedDl == rawDl);
+        } else {
+            assert((alignedDl - rawDl) <= (cWait >> 2));
+            if (alignedDl > rawDl) {
+                assert((alignedDl & ((1ULL << HELIX_CLOCK_ALIGN_MIN_SHIFT) -
+                                     1ULL)) == 0ULL);
+            }
+        }
     }
 
 #ifdef HELIX_CBMC_BROKEN_MODEL

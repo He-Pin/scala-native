@@ -1533,6 +1533,8 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     if (reclaimed > 0U || compacted > 0U) {
         atomic_store_explicit(&heap->consecutiveZeroReclaimOldGcs, 0U,
                               memory_order_release);
+        atomic_store_explicit(&heap->consecutiveLowGainOldGcs, 0U,
+                              memory_order_release);
     }
     atomic_store_explicit(&heap->bgRequestYoung, false, memory_order_release);
     atomic_store_explicit(&heap->bgRequestOld, false, memory_order_release);

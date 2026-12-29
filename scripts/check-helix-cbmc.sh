@@ -409,14 +409,14 @@ run_case_gate() {
   fi
 }
 
-SIMD_UNWIND="HelixSimd_SnapDirtyMask64.0:66,HelixSimd_DeltaDirtyMask64.0:66,HelixSimd_SpanPopcount16.0:18,HelixSimd_InHeapMask16Compressed.0:18,HelixSimd_FilterHeapRefs16Compressed.0:18,HelixSimd_FilterHeapRefs8.0:10,HelixSimd_DeadAllocMask8.0:10,HelixSimd_IntersectBitmap8STW.0:10,HelixSwar_InHeapMask8.0:10,HelixSimd_XorDiffOr64.0:13,refPopcount8.0:10,refPopcount64.0:66,main.0:18,main.1:18,main.2:18,main.3:18,main.4:13,main.5:13,main.6:10,main.7:10,main.8:10,main.9:10,main.10:7,main.11:7"
+SIMD_UNWIND="HelixSimd_SnapDirtyMask64.0:66,HelixSimd_DeltaDirtyMask64.0:66,HelixSimd_MergeCardLine64.0:66,HelixSimd_ClearSnapAndExtractDirty64.0:66,HelixSimd_SpanPopcount16.0:18,HelixSimd_InHeapMask16Compressed.0:18,HelixSimd_FilterHeapRefs16Compressed.0:18,HelixSimd_FilterHeapRefs8.0:10,HelixSimd_DeadAllocMask8.0:10,HelixSimd_IntersectBitmap8STW.0:10,HelixSwar_InHeapMask8.0:10,HelixSimd_XorDiffOr64.0:13,refPopcount8.0:10,refPopcount64.0:66,main.0:18,main.1:18,main.2:18,main.3:18,main.4:13,main.5:13,main.6:10,main.7:10,main.8:10,main.9:10,main.10:7,main.11:7"
 POLICY_CORE_UNWIND="HelixPolicy_ResolveNumaConfig.0:18,HelixPolicy_ResolveNumaConfig.1:18,HelixPolicy_ResolveNumaConfig.2:18,HelixPolicy_ResolveNumaConfig.3:18,helix_span_eq_ci.0:18,helix_parse_u32_tok.0:12"
 SKETCH_UNWIND="refPopcount8.0:10"
 DECAY_CORE_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:5,HelixDecayWheel_NextExpirationDelayNs.0:4,HelixDecayWheel_NextExpirationDelayNs.1:4,refFindNextCyclic.0:65,refCyclicRangeMask.0:65"
 DECAY_M2_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:4,HelixDecayWheel_Advance.0:4,HelixDecayWheel_Advance.1:2,HelixDecayWheel_Advance.2:2"
 DECAY_M3_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:3,HelixDecayWheel_Advance.0:2,HelixDecayWheel_Advance.1:2,HelixDecayWheel_Advance.2:4,HelixDecayWheel_NextExpirationDelayNs.0:4,HelixDecayWheel_NextExpirationDelayNs.1:4"
 MEMCTL_UNWIND="mcFindNewline.0:36,mcBytesEq.0:18,HelixMemoryControl_ParseCgroupV2InactiveFile.0:6,HelixMemoryControl_ParseCgroupV2InactiveFile.1:6,HelixMemoryControl_ParseLinuxProcStatSteal.0:10,mcParseU64Span.0:10,mcParseU64Span.1:10,mcParseI64Span.0:10"
-ELASTIC_UNWIND="HelixPolicy_Isqrt64.0:33"
+ELASTIC_UNWIND="HelixPolicy_Isqrt64.0:33,HelixPolicy_AlignMonotonicDeadlineNs.0:13"
 
 echo "=== [Zero-Drift CBMC Gate] $("$CBMC_BIN" --version) (mem=${MEM_GIB}GiB, jobs=$MAX_JOBS, heavy_jobs=$MAX_HEAVY_JOBS, solver=${SOLVER_FLAGS[*]:-default}) ==="
 register_case 22 1 "HelixGrouping (256MiB strict cap & stale groupId)" "cbmc_grouping_harness.c" "" --drop-unused-functions

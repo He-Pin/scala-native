@@ -388,7 +388,8 @@ static inline size_t helixPlabTargetSize(const HelixAllocBuffer *plab,
 
 static inline void helixPlabAdvanceSize(const HelixHeap *heap,
                                         HelixAllocBuffer *plab,
-                                        size_t currentTarget) {
+                                        size_t currentTarget,
+                                        HelixRegionState targetState) {
     if (heap == NULL || plab == NULL ||
         plab->nextPlabSize == HELIX_ALLOC_BITMAP_WORD_BYTES)
         return;
@@ -399,6 +400,20 @@ static inline void helixPlabAdvanceSize(const HelixHeap *heap,
     size_t maxPlab = heap->regionSize >> 3;
     if (maxPlab > HELIX_PLAB_SIZE) {
         maxPlab = HELIX_PLAB_SIZE;
+    }
+    if (targetState == HELIX_REGION_OLD) {
+        uint32_t comm = HelixHeap_CommittedRegions(heap);
+        if (comm >= heap->maxRegions) {
+            uint32_t freeNow = atomic_load_explicit(&heap->freeRegionCount,
+                                                    memory_order_relaxed);
+            uint32_t reserveNow = HelixHeap_MinFreeReserveRegions(heap);
+            if ((uint64_t)freeNow <= (uint64_t)reserveNow * 2ULL) {
+                // Tight fixed-cap Old compaction: cap worker PLAB slices to
+                // 4 KiB so 4 workers x 2 copy pools strand <= 32 KiB instead
+                // of 256 KiB per group, enabling >96% dense packing.
+                maxPlab = HELIX_PLAB_MIN_SIZE;
+            }
+        }
     }
     if (maxPlab < HELIX_PLAB_MIN_SIZE) {
         maxPlab = HELIX_PLAB_MIN_SIZE;
@@ -441,7 +456,7 @@ void *HelixHeap_AllocCopyEx(HelixHeap *heap, HelixAllocBuffer *plab,
             return (void *)ptr;
         } else if (refillBufferFromRegion(heap, plab, curR, alignedSize,
                                           plabTarget, false, NULL)) {
-            helixPlabAdvanceSize(heap, plab, plabTarget);
+            helixPlabAdvanceSize(heap, plab, plabTarget, targetState);
             if (plab->cursor + alignedSize <= plab->limit) {
                 uintptr_t ptr = plab->cursor;
                 plab->cursor += alignedSize;
@@ -474,7 +489,7 @@ void *HelixHeap_AllocCopyEx(HelixHeap *heap, HelixAllocBuffer *plab,
         tryRefillFromActivePoolEx(heap, activePool, plab, targetState,
                                   targetAge, alignedSize, want, false,
                                   threadSalt, useLeaf)) {
-        helixPlabAdvanceSize(heap, plab, want);
+        helixPlabAdvanceSize(heap, plab, want, targetState);
         if (plab->cursor + alignedSize <= plab->limit) {
             uintptr_t ptr = plab->cursor;
             plab->cursor += alignedSize;
@@ -488,7 +503,7 @@ void *HelixHeap_AllocCopyEx(HelixHeap *heap, HelixAllocBuffer *plab,
                                          targetAge) &&
             refillBufferFromRegion(heap, plab, &heap->regions[seenAgeId],
                                    alignedSize, want, false, NULL)) {
-            helixPlabAdvanceSize(heap, plab, want);
+            helixPlabAdvanceSize(heap, plab, want, targetState);
             if (plab->cursor + alignedSize <= plab->limit) {
                 uintptr_t ptr = plab->cursor;
                 plab->cursor += alignedSize;
@@ -502,7 +517,7 @@ void *HelixHeap_AllocCopyEx(HelixHeap *heap, HelixAllocBuffer *plab,
         want, allowReserve ? HELIX_RESERVE_GC : HELIX_RESERVE_NONE, false, true,
         useLeaf);
     if (res != NULL && plab != NULL) {
-        helixPlabAdvanceSize(heap, plab, want);
+        helixPlabAdvanceSize(heap, plab, want, targetState);
         if (ageSlot != NULL && plab->regionId != UINT32_MAX) {
             atomic_compare_exchange_strong_explicit(
                 ageSlot, &seenAgeId, plab->regionId, memory_order_acq_rel,

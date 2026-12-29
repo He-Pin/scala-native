@@ -729,6 +729,24 @@ uint32_t HelixPolicy_ComputeRedlinePaceSlices(size_t allocBytes, uint32_t freeR,
                                               uint32_t reserveR,
                                               uint32_t consMarkPermille);
 
+#define HELIX_CLOCK_ALIGN_MIN_SHIFT 20U
+#define HELIX_CLOCK_ALIGN_PERF_SHIFT 26U
+#define HELIX_CLOCK_ALIGN_ECO_SHIFT 28U
+#define HELIX_CLOCK_ALIGN_MAX_SHIFT 30U
+#define HELIX_CLOCK_ALIGN_MIN_WAIT_NS 10000000ULL
+
+uint32_t HelixPolicy_ComputeEffectiveOldLivePermille(
+    uint32_t baseLivePm, uint32_t freeRegions, uint32_t reserveRegions,
+    uint32_t growableRegions, uint32_t lowGainStreak,
+    bool basePlanYieldsUnder2Regions);
+
+bool HelixPolicy_ShouldSkipZeroGainOldPlan(
+    uint32_t freeRegions, uint32_t reserveRegions, uint32_t growableRegions,
+    uint32_t lowGainStreak, uint64_t planDeadBytes, size_t regionSize);
+
+uint64_t HelixPolicy_AlignMonotonicDeadlineNs(uint64_t nowNs, uint64_t waitNs,
+                                              uint32_t alignShift);
+
 #ifndef HELIX_POLICY_NO_GROUPING
 // Flat C ABI wrappers directly invoking production `HelixGrouping.c` so Python
 // `ctypes` tests execute the exact compiled grouping implementation.

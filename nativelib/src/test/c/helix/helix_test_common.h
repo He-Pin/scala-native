@@ -537,6 +537,7 @@ void test_continuous_cpu_capacity_and_oversubscription_scaling(void);
 void test_elastic_square_wave_pacing_membalancer_pi_and_redline_snapback(void);
 void test_elastic_pulse_cross_review_container_and_proportional_redline(void);
 void test_container_awareness_dynamic_quota_ilp32_v1_and_concurrency(void);
+void test_destructive_stress_simd_idle_prezero_and_clock_align(void);
 
 typedef struct HelixTestMockFrame {
     size_t pc;

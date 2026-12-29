@@ -203,6 +203,35 @@ bool helix_mca_intersect_bitmap8_stw(_Atomic(uint64_t) *allocWords,
     return r;
 }
 
+__attribute__((noinline))
+bool helix_mca_merge_card_line64(uint8_t drain[64], uint8_t snap[64],
+                                 uint8_t delta[64], uint64_t *outDrain,
+                                 uint64_t *outYoung) {
+    HELIX_MCA_BEGIN(helix_merge_card_line64);
+    bool r = HelixSimd_MergeCardLine64(drain, snap, delta, outDrain, outYoung);
+    helixMcaSink = (uint64_t)r;
+    HELIX_MCA_END(helix_merge_card_line64);
+    return r;
+}
+
+__attribute__((noinline))
+bool helix_mca_clear_snap_extract_dirty64(uint8_t snap[64],
+                                          uint64_t *outDirty) {
+    HELIX_MCA_BEGIN(helix_clear_snap_extract_dirty64);
+    bool r = HelixSimd_ClearSnapAndExtractDirty64(snap, outDirty);
+    helixMcaSink = (uint64_t)r;
+    HELIX_MCA_END(helix_clear_snap_extract_dirty64);
+    return r;
+}
+
+__attribute__((noinline))
+void helix_mca_stream_zero64b(void *dst, size_t len) {
+    HELIX_MCA_BEGIN(helix_stream_zero64b);
+    HelixSimd_StreamZero64B(dst, len);
+    helixMcaSink = (uint64_t)(uintptr_t)dst;
+    HELIX_MCA_END(helix_stream_zero64b);
+}
+
 // Models the LLVM-inlined 2-instruction card-table post-write barrier
 // (`store atomic i8 1, ptr &cardTableBias[slot >> 9] monotonic`, i.e., C11
 // `memory_order_relaxed`).
@@ -288,16 +317,19 @@ expected = {
     "helix_find_next_dirty_card": (135, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_find_next_dirty_card_pair": (165, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_find_next_dirty_card_triple": (210, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
+    "helix_merge_card_line64": (180, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
+    "helix_clear_snap_extract_dirty64": (95, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
+    "helix_stream_zero64b": (84, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
 }
 
 # Require genuine vector compute/compare/bitmask instructions (not pure loads
 # or moves like movdqu/movaps/vmovdqu/ldr/ldp that scalar code can emit).
 if mode == "arm64":
-    simd_regex = r"\b(eor|orr|bic|and|umaxv|cmhi|cmeq|cmtst|cnt|addv|uaddlv|addp|ushr)\b.*\bv[0-9]+\b|\b(eor|orr|bic|and|umaxv|cmhi|cmeq|cmtst|cnt|addv|uaddlv|addp|ushr)\.[0-9]+[bhsd]\b.*\bv[0-9]+\b"
+    simd_regex = r"\b(eor|orr|bic|and|umaxv|cmhi|cmeq|cmtst|cnt|addv|uaddlv|addp|ushr|movi)\b.*\bv[0-9]+\b|\b(eor|orr|bic|and|umaxv|cmhi|cmeq|cmtst|cnt|addv|uaddlv|addp|ushr|movi)\.[0-9]+[bhsd]\b.*\bv[0-9]+\b"
 elif mode == "x86_64-avx2":
-    simd_regex = r"\b(vpxor|vpor|vpand|vpandn|vpcmpeqb|vpcmpeqd|vpmovmskb|vptest|vpcmpgtq|vpcmpgtd|vmovmskpd|vmovmskps|vpshufb|vpsadbw|vpsrlq|vpsrlw)\b"
+    simd_regex = r"\b(vpxor|vpor|vpand|vpandn|vpcmpeqb|vpcmpeqd|vpmovmskb|vptest|vpcmpgtq|vpcmpgtd|vmovmskpd|vmovmskps|vpshufb|vpsadbw|vpsrlq|vpsrlw|vmovntdq|vmovntps)\b"
 elif mode == "x86_64-sse2":
-    simd_regex = r"\b(por|pand|pandn|pcmpeqb|pcmpeqd|pmovmskb|pxor|pcmpgtd|movmskps|psrlq|psrlw|psadbw)\b"
+    simd_regex = r"\b(por|pand|pandn|pcmpeqb|pcmpeqd|pmovmskb|pxor|pcmpgtd|movmskps|psrlq|psrlw|psadbw|movntdq|movntps)\b"
 else:
     simd_regex = None
 
@@ -400,6 +432,9 @@ max_rthroughput = {
     "helix_find_next_dirty_card": 60.0,
     "helix_find_next_dirty_card_pair": 75.0,
     "helix_find_next_dirty_card_triple": 95.0,
+    "helix_merge_card_line64": 90.0,
+    "helix_clear_snap_extract_dirty64": 45.0,
+    "helix_stream_zero64b": 40.0,
 }
 
 blocks = re.split(r"(?=\[\d+\]\s+Code Region\s+-)", text)
@@ -968,6 +1003,89 @@ int main(void) {
     printf("  [PASS] SketchHalve64B parity & microbench: 256/256 + edge exact (SIMD %.2f ns/64B vs SWAR %.2f ns/64B [%.2fx], Scalar %.2f ns/64B [%.2fx])\n",
            simdNs, swarNs, (simdNs > 0.0) ? (swarNs / simdNs) : 1.0,
            scalarNs, (simdNs > 0.0) ? (scalarNs / simdNs) : 1.0);
+
+    // 256-mask rotation parity for MergeCardLine64, ClearSnapAndExtractDirty64,
+    // and StreamZero64B.
+    {
+        _Alignas(64) uint8_t dLine[64], sLine[64], dtLine[64], zBuf[256];
+        memset(dLine, 0, sizeof(dLine));
+        memset(sLine, 0, sizeof(sLine));
+        memset(dtLine, 0, sizeof(dtLine));
+        uint64_t mDrain = 1ULL, mYoung = 1ULL, mSnap = 1ULL;
+        assert(!HelixSimd_MergeCardLine64(dLine, sLine, dtLine, &mDrain, &mYoung));
+        assert(mDrain == 0ULL && mYoung == 0ULL);
+        assert(!HelixSimd_ClearSnapAndExtractDirty64(sLine, &mSnap));
+        assert(mSnap == 0ULL);
+
+        for (uint32_t m = 0U; m < 256U; m++) {
+            uint64_t expDrain = 0ULL;
+            uint64_t expYoung = 0ULL;
+            uint64_t expSnap = 0ULL;
+            bool expAny = false;
+            bool expSnapAny = false;
+            bool withDelta = ((m & 1U) != 0U);
+            for (uint32_t k = 0U; k < 64U; k++) {
+                uint8_t dv = (uint8_t)(((m + k * 7U) % 5U) == 0U
+                                           ? HELIX_CARD_DIRTY
+                                           : (((m + k * 11U) % 7U) == 0U
+                                                  ? HELIX_CARD_YOUNG_ONLY
+                                                  : HELIX_CARD_CLEAN));
+                uint8_t sv = (uint8_t)(((m + k * 13U) % 6U) == 0U
+                                           ? HELIX_CARD_DIRTY
+                                           : (((m + k * 5U) % 9U) == 0U
+                                                  ? HELIX_CARD_YOUNG_ONLY
+                                                  : HELIX_CARD_CLEAN));
+                uint8_t dtv = (withDelta && ((m + k * 3U) % 11U) == 0U)
+                                  ? HELIX_CARD_DIRTY
+                                  : HELIX_CARD_CLEAN;
+                dLine[k] = dv;
+                sLine[k] = sv;
+                dtLine[k] = dtv;
+                if (dv == HELIX_CARD_DIRTY) {
+                    expDrain |= (1ULL << k);
+                }
+                if (dv != HELIX_CARD_CLEAN || sv != HELIX_CARD_CLEAN) {
+                    expYoung |= (1ULL << k);
+                    expAny = true;
+                }
+                if (withDelta && dtv != HELIX_CARD_CLEAN) {
+                    expAny = true;
+                }
+                if (sv == HELIX_CARD_DIRTY) {
+                    expSnap |= (1ULL << k);
+                }
+                if (sv != HELIX_CARD_CLEAN) {
+                    expSnapAny = true;
+                }
+            }
+            _Alignas(64) uint8_t sCopy[64];
+            memcpy(sCopy, sLine, sizeof(sCopy));
+            bool gotAny = HelixSimd_MergeCardLine64(
+                dLine, sLine, withDelta ? dtLine : NULL, &mDrain, &mYoung);
+            assert(gotAny == expAny);
+            assert(mDrain == expDrain);
+            assert(mYoung == expYoung);
+            for (uint32_t k = 0U; k < 64U; k++) {
+                assert(dLine[k] == 0U && sLine[k] == 0U);
+                if (withDelta) {
+                    assert(dtLine[k] == 0U);
+                }
+            }
+            bool gotSnapAny =
+                HelixSimd_ClearSnapAndExtractDirty64(sCopy, &mSnap);
+            assert(gotSnapAny == expSnapAny);
+            assert(mSnap == expSnap);
+            for (uint32_t k = 0U; k < 64U; k++) {
+                assert(sCopy[k] == 0U);
+            }
+        }
+        memset(zBuf, 0xA5, sizeof(zBuf));
+        HelixSimd_StreamZero64B(zBuf, sizeof(zBuf));
+        for (size_t k = 0U; k < sizeof(zBuf); k++) {
+            assert(zBuf[k] == 0U);
+        }
+        printf("  [PASS] MergeCardLine64 + ClearSnapAndExtractDirty64 + StreamZero64B: 256/256 exact match\n");
+    }
     return 0;
 }
 EOF

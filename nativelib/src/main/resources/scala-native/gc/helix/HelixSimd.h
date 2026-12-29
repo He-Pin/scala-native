@@ -35,11 +35,21 @@
 #endif
 #endif
 
+#if defined(__SANITIZE_ADDRESS__) || defined(HELIX_SIMD_ATOMIC_FALLBACK)
+#define HELIX_SIMD_NO_STREAM_STORE 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define HELIX_SIMD_NO_STREAM_STORE 1
+#endif
+#endif
+
 #if defined(_MSC_VER)
 #include <string.h>
 #define HELIX_SIMD_MEMCPY(dst, src, n) memcpy((dst), (src), (n))
+#define HELIX_SIMD_MEMSET(dst, val, n) memset((dst), (val), (n))
 #else
 #define HELIX_SIMD_MEMCPY(dst, src, n) __builtin_memcpy((dst), (src), (n))
+#define HELIX_SIMD_MEMSET(dst, val, n) __builtin_memset((dst), (val), (n))
 #endif
 
 #if !defined(HELIX_SIMD_TSAN) && !defined(__CPROVER__) &&                      \
@@ -2005,6 +2015,427 @@ static inline uint64_t HelixSimd_XorDiffOr64(const uint64_t *vals, size_t n) {
         acc |= (vals[i] ^ ref);
     }
     return acc;
+}
+
+// Single-pass 64-byte (full cache-line = 32 KiB heap) SIMD card-table merge
+// and selective zero-clear for Finish-Group `helix_workerOldMergeCards`:
+//   - Examines `drain[0..63]`, `snap[0..63]`, and optional `deltaSnap[0..63]`
+//     (NULL when `oldGroupDeltaBundleSnap` proves `deltaSnap` is clean).
+//   - Returns `false` with ZERO memory writes when all examined bytes are 0
+//     (preserving clean demand-zero pages with zero write faults).
+//   - Otherwise selectively vector-zeroes ONLY tables containing non-zero
+//     bytes, writes exact 64-bit bitmasks:
+//       *outDrainDirtyMask   : bit k == 1 iff drain[k] == HELIX_CARD_DIRTY (1)
+//       *outPreserveYoungMask: bit k == 1 iff (drain[k] | snap[k]) != 0
+//     and returns `true`.
+static inline bool HelixSimd_MergeCardLine64(uint8_t drain[64],
+                                             uint8_t snap[64],
+                                             uint8_t *deltaSnapOrNull,
+                                             uint64_t *outDrainDirtyMask,
+                                             uint64_t *outPreserveYoungMask) {
+#if defined(HELIX_SIMD_NEON) &&                                                \
+    (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+    uint8x16_t d0 = vld1q_u8(drain + 0U);
+    uint8x16_t d1 = vld1q_u8(drain + 16U);
+    uint8x16_t d2 = vld1q_u8(drain + 32U);
+    uint8x16_t d3 = vld1q_u8(drain + 48U);
+    uint8x16_t dAny = vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3));
+
+    uint8x16_t s0 = vld1q_u8(snap + 0U);
+    uint8x16_t s1 = vld1q_u8(snap + 16U);
+    uint8x16_t s2 = vld1q_u8(snap + 32U);
+    uint8x16_t s3 = vld1q_u8(snap + 48U);
+    uint8x16_t sAny = vorrq_u8(vorrq_u8(s0, s1), vorrq_u8(s2, s3));
+    uint8x16_t uAny = vorrq_u8(dAny, sAny);
+
+    bool deltaNz = false;
+    if (deltaSnapOrNull != NULL) {
+        uint8x16_t x0 = vld1q_u8(deltaSnapOrNull + 0U);
+        uint8x16_t x1 = vld1q_u8(deltaSnapOrNull + 16U);
+        uint8x16_t x2 = vld1q_u8(deltaSnapOrNull + 32U);
+        uint8x16_t x3 = vld1q_u8(deltaSnapOrNull + 48U);
+        uint8x16_t xAny = vorrq_u8(vorrq_u8(x0, x1), vorrq_u8(x2, x3));
+        deltaNz = (vmaxvq_u8(xAny) != 0U);
+    }
+    bool drainNz = (vmaxvq_u8(dAny) != 0U);
+    bool snapNz = (vmaxvq_u8(sAny) != 0U);
+    if (!drainNz && !snapNz && !deltaNz) {
+        *outDrainDirtyMask = 0ULL;
+        *outPreserveYoungMask = 0ULL;
+        return false;
+    }
+    uint8x16_t zero = vdupq_n_u8(0U);
+    if (deltaNz) {
+        vst1q_u8(deltaSnapOrNull + 0U, zero);
+        vst1q_u8(deltaSnapOrNull + 16U, zero);
+        vst1q_u8(deltaSnapOrNull + 32U, zero);
+        vst1q_u8(deltaSnapOrNull + 48U, zero);
+    }
+    if (drainNz) {
+        vst1q_u8(drain + 0U, zero);
+        vst1q_u8(drain + 16U, zero);
+        vst1q_u8(drain + 32U, zero);
+        vst1q_u8(drain + 48U, zero);
+    }
+    if (snapNz) {
+        vst1q_u8(snap + 0U, zero);
+        vst1q_u8(snap + 16U, zero);
+        vst1q_u8(snap + 32U, zero);
+        vst1q_u8(snap + 48U, zero);
+    }
+    static const uint8_t kBitPos[16] = {1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U,
+                                        1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U};
+    uint8x16_t bp = vld1q_u8(kBitPos);
+    if (drainNz) {
+        uint8x16_t vOne = vdupq_n_u8(HELIX_CARD_DIRTY);
+        uint8x16_t m0 = vceqq_u8(d0, vOne);
+        uint8x16_t m1 = vceqq_u8(d1, vOne);
+        uint8x16_t m2 = vceqq_u8(d2, vOne);
+        uint8x16_t m3 = vceqq_u8(d3, vOne);
+        uint8x16_t p01 = vpaddq_u8(vandq_u8(m0, bp), vandq_u8(m1, bp));
+        uint8x16_t p23 = vpaddq_u8(vandq_u8(m2, bp), vandq_u8(m3, bp));
+        uint8x16_t q0 = vpaddq_u8(p01, p23);
+        uint8x16_t r0 = vpaddq_u8(q0, q0);
+        *outDrainDirtyMask = vgetq_lane_u64(vreinterpretq_u64_u8(r0), 0);
+    } else {
+        *outDrainDirtyMask = 0ULL;
+    }
+    if (vmaxvq_u8(uAny) != 0U) {
+        uint8x16_t u0 = vorrq_u8(d0, s0);
+        uint8x16_t u1 = vorrq_u8(d1, s1);
+        uint8x16_t u2 = vorrq_u8(d2, s2);
+        uint8x16_t u3 = vorrq_u8(d3, s3);
+        uint8x16_t m0 = vtstq_u8(u0, u0);
+        uint8x16_t m1 = vtstq_u8(u1, u1);
+        uint8x16_t m2 = vtstq_u8(u2, u2);
+        uint8x16_t m3 = vtstq_u8(u3, u3);
+        uint8x16_t p01 = vpaddq_u8(vandq_u8(m0, bp), vandq_u8(m1, bp));
+        uint8x16_t p23 = vpaddq_u8(vandq_u8(m2, bp), vandq_u8(m3, bp));
+        uint8x16_t q0 = vpaddq_u8(p01, p23);
+        uint8x16_t r0 = vpaddq_u8(q0, q0);
+        *outPreserveYoungMask = vgetq_lane_u64(vreinterpretq_u64_u8(r0), 0);
+    } else {
+        *outPreserveYoungMask = 0ULL;
+    }
+    return true;
+#elif defined(HELIX_SIMD_AVX2)
+    __m256i d0 = _mm256_loadu_si256((const __m256i *)(drain + 0U));
+    __m256i d1 = _mm256_loadu_si256((const __m256i *)(drain + 32U));
+    __m256i dAny = _mm256_or_si256(d0, d1);
+    __m256i s0 = _mm256_loadu_si256((const __m256i *)(snap + 0U));
+    __m256i s1 = _mm256_loadu_si256((const __m256i *)(snap + 32U));
+    __m256i sAny = _mm256_or_si256(s0, s1);
+    bool drainNz = (_mm256_testz_si256(dAny, dAny) == 0);
+    bool snapNz = (_mm256_testz_si256(sAny, sAny) == 0);
+    bool deltaNz = false;
+    if (deltaSnapOrNull != NULL) {
+        __m256i x0 =
+            _mm256_loadu_si256((const __m256i *)(deltaSnapOrNull + 0U));
+        __m256i x1 =
+            _mm256_loadu_si256((const __m256i *)(deltaSnapOrNull + 32U));
+        __m256i xAny = _mm256_or_si256(x0, x1);
+        deltaNz = (_mm256_testz_si256(xAny, xAny) == 0);
+    }
+    if (!drainNz && !snapNz && !deltaNz) {
+        *outDrainDirtyMask = 0ULL;
+        *outPreserveYoungMask = 0ULL;
+        return false;
+    }
+    __m256i zero = _mm256_setzero_si256();
+    if (deltaNz) {
+        _mm256_storeu_si256((__m256i *)(deltaSnapOrNull + 0U), zero);
+        _mm256_storeu_si256((__m256i *)(deltaSnapOrNull + 32U), zero);
+    }
+    if (drainNz) {
+        _mm256_storeu_si256((__m256i *)(drain + 0U), zero);
+        _mm256_storeu_si256((__m256i *)(drain + 32U), zero);
+        __m256i vOne = _mm256_set1_epi8((char)HELIX_CARD_DIRTY);
+        uint32_t k0 =
+            (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(d0, vOne));
+        uint32_t k1 =
+            (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(d1, vOne));
+        *outDrainDirtyMask = (uint64_t)k0 | ((uint64_t)k1 << 32);
+    } else {
+        *outDrainDirtyMask = 0ULL;
+    }
+    if (snapNz) {
+        _mm256_storeu_si256((__m256i *)(snap + 0U), zero);
+        _mm256_storeu_si256((__m256i *)(snap + 32U), zero);
+    }
+    if (drainNz || snapNz) {
+        __m256i u0 = _mm256_or_si256(d0, s0);
+        __m256i u1 = _mm256_or_si256(d1, s1);
+        uint32_t p0 =
+            ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(u0, zero));
+        uint32_t p1 =
+            ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(u1, zero));
+        *outPreserveYoungMask = (uint64_t)p0 | ((uint64_t)p1 << 32);
+    } else {
+        *outPreserveYoungMask = 0ULL;
+    }
+    return true;
+#elif defined(HELIX_SIMD_SSE2)
+    __m128i zero = _mm_setzero_si128();
+    __m128i d0 = _mm_loadu_si128((const __m128i *)(drain + 0U));
+    __m128i d1 = _mm_loadu_si128((const __m128i *)(drain + 16U));
+    __m128i d2 = _mm_loadu_si128((const __m128i *)(drain + 32U));
+    __m128i d3 = _mm_loadu_si128((const __m128i *)(drain + 48U));
+    __m128i dAny = _mm_or_si128(_mm_or_si128(d0, d1), _mm_or_si128(d2, d3));
+
+    __m128i s0 = _mm_loadu_si128((const __m128i *)(snap + 0U));
+    __m128i s1 = _mm_loadu_si128((const __m128i *)(snap + 16U));
+    __m128i s2 = _mm_loadu_si128((const __m128i *)(snap + 32U));
+    __m128i s3 = _mm_loadu_si128((const __m128i *)(snap + 48U));
+    __m128i sAny = _mm_or_si128(_mm_or_si128(s0, s1), _mm_or_si128(s2, s3));
+
+    bool drainNz = (_mm_movemask_epi8(_mm_cmpeq_epi8(dAny, zero)) != 0xFFFF);
+    bool snapNz = (_mm_movemask_epi8(_mm_cmpeq_epi8(sAny, zero)) != 0xFFFF);
+    bool deltaNz = false;
+    if (deltaSnapOrNull != NULL) {
+        __m128i x0 = _mm_loadu_si128((const __m128i *)(deltaSnapOrNull + 0U));
+        __m128i x1 = _mm_loadu_si128((const __m128i *)(deltaSnapOrNull + 16U));
+        __m128i x2 = _mm_loadu_si128((const __m128i *)(deltaSnapOrNull + 32U));
+        __m128i x3 = _mm_loadu_si128((const __m128i *)(deltaSnapOrNull + 48U));
+        __m128i xAny = _mm_or_si128(_mm_or_si128(x0, x1), _mm_or_si128(x2, x3));
+        deltaNz = (_mm_movemask_epi8(_mm_cmpeq_epi8(xAny, zero)) != 0xFFFF);
+    }
+    if (!drainNz && !snapNz && !deltaNz) {
+        *outDrainDirtyMask = 0ULL;
+        *outPreserveYoungMask = 0ULL;
+        return false;
+    }
+    if (deltaNz) {
+        _mm_storeu_si128((__m128i *)(deltaSnapOrNull + 0U), zero);
+        _mm_storeu_si128((__m128i *)(deltaSnapOrNull + 16U), zero);
+        _mm_storeu_si128((__m128i *)(deltaSnapOrNull + 32U), zero);
+        _mm_storeu_si128((__m128i *)(deltaSnapOrNull + 48U), zero);
+    }
+    if (drainNz) {
+        _mm_storeu_si128((__m128i *)(drain + 0U), zero);
+        _mm_storeu_si128((__m128i *)(drain + 16U), zero);
+        _mm_storeu_si128((__m128i *)(drain + 32U), zero);
+        _mm_storeu_si128((__m128i *)(drain + 48U), zero);
+        __m128i vOne = _mm_set1_epi8((char)HELIX_CARD_DIRTY);
+        uint64_t k0 =
+            (uint64_t)((uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(d0, vOne)) &
+                       0xFFFFU);
+        uint64_t k1 =
+            (uint64_t)((uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(d1, vOne)) &
+                       0xFFFFU);
+        uint64_t k2 =
+            (uint64_t)((uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(d2, vOne)) &
+                       0xFFFFU);
+        uint64_t k3 =
+            (uint64_t)((uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(d3, vOne)) &
+                       0xFFFFU);
+        *outDrainDirtyMask = k0 | (k1 << 16) | (k2 << 32) | (k3 << 48);
+    } else {
+        *outDrainDirtyMask = 0ULL;
+    }
+    if (snapNz) {
+        _mm_storeu_si128((__m128i *)(snap + 0U), zero);
+        _mm_storeu_si128((__m128i *)(snap + 16U), zero);
+        _mm_storeu_si128((__m128i *)(snap + 32U), zero);
+        _mm_storeu_si128((__m128i *)(snap + 48U), zero);
+    }
+    if (drainNz || snapNz) {
+        uint64_t p0 = (uint64_t)((~(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(
+                                     _mm_or_si128(d0, s0), zero))) &
+                                 0xFFFFU);
+        uint64_t p1 = (uint64_t)((~(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(
+                                     _mm_or_si128(d1, s1), zero))) &
+                                 0xFFFFU);
+        uint64_t p2 = (uint64_t)((~(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(
+                                     _mm_or_si128(d2, s2), zero))) &
+                                 0xFFFFU);
+        uint64_t p3 = (uint64_t)((~(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(
+                                     _mm_or_si128(d3, s3), zero))) &
+                                 0xFFFFU);
+        *outPreserveYoungMask = p0 | (p1 << 16) | (p2 << 32) | (p3 << 48);
+    } else {
+        *outPreserveYoungMask = 0ULL;
+    }
+    return true;
+#else
+    uint64_t drainMask = 0ULL;
+    uint64_t youngMask = 0ULL;
+    bool any = false;
+    for (uint32_t k = 0U; k < 64U; k++) {
+        uint8_t dv = drain[k];
+        uint8_t sv = snap[k];
+        if (deltaSnapOrNull != NULL && deltaSnapOrNull[k] != HELIX_CARD_CLEAN) {
+            deltaSnapOrNull[k] = HELIX_CARD_CLEAN;
+            any = true;
+        }
+        if (dv != HELIX_CARD_CLEAN) {
+            drain[k] = HELIX_CARD_CLEAN;
+            if (dv == HELIX_CARD_DIRTY) {
+                drainMask |= (1ULL << k);
+            }
+            youngMask |= (1ULL << k);
+            any = true;
+        }
+        if (sv != HELIX_CARD_CLEAN) {
+            snap[k] = HELIX_CARD_CLEAN;
+            youngMask |= (1ULL << k);
+            any = true;
+        }
+    }
+    *outDrainDirtyMask = drainMask;
+    *outPreserveYoungMask = youngMask;
+    return any;
+#endif
+}
+
+// Single-pass 64-byte SIMD `cardSnapshot` clear + `HELIX_CARD_DIRTY` (1)
+// bitmask extraction for `helix_workerYoungEvac` (CSet clear & dense low-
+// survival run clear when `oldActive == true`). Skips clean lines with ZERO
+// writes (0 demand-zero page faults).
+static inline bool
+HelixSimd_ClearSnapAndExtractDirty64(uint8_t snap[64],
+                                     uint64_t *outDirtyEq1Mask) {
+#if defined(HELIX_SIMD_NEON) &&                                                \
+    (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+    uint8x16_t s0 = vld1q_u8(snap + 0U);
+    uint8x16_t s1 = vld1q_u8(snap + 16U);
+    uint8x16_t s2 = vld1q_u8(snap + 32U);
+    uint8x16_t s3 = vld1q_u8(snap + 48U);
+    uint8x16_t any = vorrq_u8(vorrq_u8(s0, s1), vorrq_u8(s2, s3));
+    if (vmaxvq_u8(any) == 0U) {
+        *outDirtyEq1Mask = 0ULL;
+        return false;
+    }
+    uint8x16_t zero = vdupq_n_u8(0U);
+    vst1q_u8(snap + 0U, zero);
+    vst1q_u8(snap + 16U, zero);
+    vst1q_u8(snap + 32U, zero);
+    vst1q_u8(snap + 48U, zero);
+    uint8x16_t vOne = vdupq_n_u8(HELIX_CARD_DIRTY);
+    uint8x16_t m0 = vceqq_u8(s0, vOne);
+    uint8x16_t m1 = vceqq_u8(s1, vOne);
+    uint8x16_t m2 = vceqq_u8(s2, vOne);
+    uint8x16_t m3 = vceqq_u8(s3, vOne);
+    static const uint8_t kBitPos[16] = {1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U,
+                                        1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U};
+    uint8x16_t bp = vld1q_u8(kBitPos);
+    uint8x16_t p01 = vpaddq_u8(vandq_u8(m0, bp), vandq_u8(m1, bp));
+    uint8x16_t p23 = vpaddq_u8(vandq_u8(m2, bp), vandq_u8(m3, bp));
+    uint8x16_t q0 = vpaddq_u8(p01, p23);
+    uint8x16_t r0 = vpaddq_u8(q0, q0);
+    *outDirtyEq1Mask = vgetq_lane_u64(vreinterpretq_u64_u8(r0), 0);
+    return true;
+#elif defined(HELIX_SIMD_AVX2)
+    __m256i s0 = _mm256_loadu_si256((const __m256i *)(snap + 0U));
+    __m256i s1 = _mm256_loadu_si256((const __m256i *)(snap + 32U));
+    __m256i any = _mm256_or_si256(s0, s1);
+    if (_mm256_testz_si256(any, any) != 0) {
+        *outDirtyEq1Mask = 0ULL;
+        return false;
+    }
+    __m256i zero = _mm256_setzero_si256();
+    _mm256_storeu_si256((__m256i *)(snap + 0U), zero);
+    _mm256_storeu_si256((__m256i *)(snap + 32U), zero);
+    __m256i vOne = _mm256_set1_epi8((char)HELIX_CARD_DIRTY);
+    uint32_t k0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(s0, vOne));
+    uint32_t k1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(s1, vOne));
+    *outDirtyEq1Mask = (uint64_t)k0 | ((uint64_t)k1 << 32);
+    return true;
+#elif defined(HELIX_SIMD_SSE2)
+    __m128i zero = _mm_setzero_si128();
+    __m128i s0 = _mm_loadu_si128((const __m128i *)(snap + 0U));
+    __m128i s1 = _mm_loadu_si128((const __m128i *)(snap + 16U));
+    __m128i s2 = _mm_loadu_si128((const __m128i *)(snap + 32U));
+    __m128i s3 = _mm_loadu_si128((const __m128i *)(snap + 48U));
+    __m128i any = _mm_or_si128(_mm_or_si128(s0, s1), _mm_or_si128(s2, s3));
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, zero)) == 0xFFFF) {
+        *outDirtyEq1Mask = 0ULL;
+        return false;
+    }
+    _mm_storeu_si128((__m128i *)(snap + 0U), zero);
+    _mm_storeu_si128((__m128i *)(snap + 16U), zero);
+    _mm_storeu_si128((__m128i *)(snap + 32U), zero);
+    _mm_storeu_si128((__m128i *)(snap + 48U), zero);
+    __m128i vOne = _mm_set1_epi8((char)HELIX_CARD_DIRTY);
+    uint64_t k0 =
+        (uint64_t)((uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(s0, vOne)) &
+                   0xFFFFU);
+    uint64_t k1 =
+        (uint64_t)((uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(s1, vOne)) &
+                   0xFFFFU);
+    uint64_t k2 =
+        (uint64_t)((uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(s2, vOne)) &
+                   0xFFFFU);
+    uint64_t k3 =
+        (uint64_t)((uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(s3, vOne)) &
+                   0xFFFFU);
+    *outDirtyEq1Mask = k0 | (k1 << 16) | (k2 << 32) | (k3 << 48);
+    return true;
+#else
+    uint64_t mask = 0ULL;
+    bool any = false;
+    for (uint32_t k = 0U; k < 64U; k++) {
+        uint8_t sv = snap[k];
+        if (sv != HELIX_CARD_CLEAN) {
+            snap[k] = HELIX_CARD_CLEAN;
+            if (sv == HELIX_CARD_DIRTY) {
+                mask |= (1ULL << k);
+            }
+            any = true;
+        }
+    }
+    *outDirtyEq1Mask = mask;
+    return any;
+#endif
+}
+
+// Cache-friendly SIMD streaming zeroer for background idle warm-region
+// pre-zeroing: bypasses L1/L2/L3 caches via non-temporal vector stores on
+// x86_64 (`vmovntdq`/`movntdq` + `sfence`) and unrolled 64B vector stores on
+// ARM64 NEON so idle pre-zeroing never evicts hot mutator working sets.
+// Falls back cleanly to memset under
+// ASan/TSan/MSan/UBSan/CBMC/32-bit/unaligned.
+static inline void HelixSimd_StreamZero64B(void *dst, size_t len) {
+    if (len == 0U) {
+        return;
+    }
+#if !defined(HELIX_SIMD_NO_STREAM_STORE) && defined(HELIX_SIMD_AVX2)
+    if ((((uintptr_t)dst & 63U) == 0U) && ((len & 63U) == 0U)) {
+        uint8_t *p = (uint8_t *)dst;
+        const __m256i z = _mm256_setzero_si256();
+        for (size_t off = 0U; off < len; off += 64U) {
+            _mm256_stream_si256((__m256i *)(p + off + 0U), z);
+            _mm256_stream_si256((__m256i *)(p + off + 32U), z);
+        }
+        _mm_sfence();
+        return;
+    }
+#elif !defined(HELIX_SIMD_NO_STREAM_STORE) && defined(HELIX_SIMD_SSE2)
+    if ((((uintptr_t)dst & 63U) == 0U) && ((len & 63U) == 0U)) {
+        uint8_t *p = (uint8_t *)dst;
+        const __m128i z = _mm_setzero_si128();
+        for (size_t off = 0U; off < len; off += 64U) {
+            _mm_stream_si128((__m128i *)(p + off + 0U), z);
+            _mm_stream_si128((__m128i *)(p + off + 16U), z);
+            _mm_stream_si128((__m128i *)(p + off + 32U), z);
+            _mm_stream_si128((__m128i *)(p + off + 48U), z);
+        }
+        _mm_sfence();
+        return;
+    }
+#elif !defined(HELIX_SIMD_NO_STREAM_STORE) && defined(HELIX_SIMD_NEON)
+    if ((((uintptr_t)dst & 63U) == 0U) && ((len & 63U) == 0U)) {
+        uint8_t *p = (uint8_t *)dst;
+        const uint8x16_t z = vdupq_n_u8(0U);
+        for (size_t off = 0U; off < len; off += 64U) {
+            vst1q_u8(p + off + 0U, z);
+            vst1q_u8(p + off + 16U, z);
+            vst1q_u8(p + off + 32U, z);
+            vst1q_u8(p + off + 48U, z);
+        }
+        return;
+    }
+#endif
+    HELIX_SIMD_MEMSET(dst, 0, len);
 }
 
 #endif // HELIX_SIMD_H
