@@ -47,8 +47,7 @@
 
 #ifdef __CPROVER__
 extern uint32_t nondet_uint32(void);
-#if !defined(HELIX_CBMC_STW_ROOT_PIN_MODEL) &&                                 \
-    !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL) &&                              \
+#if !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL) &&                              \
     !defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL)
 extern int32_t nondet_int32(void);
 #endif
@@ -68,8 +67,7 @@ extern size_t nondet_size(void);
 #endif
 #else
 static uint32_t nondet_uint32(void) { return 256U; }
-#if !defined(HELIX_CBMC_STW_ROOT_PIN_MODEL) &&                                 \
-    !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL) &&                              \
+#if !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL) &&                              \
     !defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL)
 static int32_t nondet_int32(void) { return 0; }
 #endif

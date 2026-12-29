@@ -629,7 +629,13 @@ int main(void) {
         expectedXorDiff[m] = (xLen <= 1U) ? 0ULL : xDiff;
     }
 
-    const uintptr_t decodeBase = 0x100000000ULL;
+#if UINTPTR_MAX > UINT32_MAX
+    const uintptr_t decodeBase = (uintptr_t)0x100000000ULL;
+    const size_t kHeapSpan = (size_t)0x80000000ULL;
+#else
+    const uintptr_t decodeBase = (uintptr_t)0x20000000U;
+    const size_t kHeapSpan = (size_t)0x10000000U;
+#endif
     uintptr_t ptrs[16];
     size_t slots[16];
     // Exhaustive 16-mask (0..15) parity for `InHeapMask4` and
@@ -638,7 +644,7 @@ int main(void) {
     for (uint32_t m4 = 0U; m4 < 16U; m4++) {
         uintptr_t w4[4];
         uint32_t c4[4];
-        const size_t span4 = 0x80000000ULL;
+        const size_t span4 = kHeapSpan;
         for (uint32_t k = 0U; k < 4U; k++) {
             if ((m4 >> k) & 1U) {
                 w4[k] = decodeBase + (size_t)k * 32U;
@@ -697,7 +703,7 @@ int main(void) {
         _Alignas(64) uintptr_t wideLine[9];
         uintptr_t wideOutP[8];
         size_t wideOutI[8];
-        const size_t wideSpan = 0x80000000ULL;
+        const size_t wideSpan = kHeapSpan;
         for (uint32_t k = 0U; k < 8U; k++) {
             if ((m >> k) & 1U) {
                 wideLine[k + 1U] = decodeBase + ((size_t)k * 64U);
