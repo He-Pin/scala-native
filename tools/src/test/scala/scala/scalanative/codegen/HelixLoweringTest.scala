@@ -7291,4 +7291,197 @@ class HelixLoweringTest extends CodeGenSpec {
       }
     }
   }
+
+  @Test def helixNullCheckOnlyClosureAndVerifier(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.concurrent.atomic._
+           |import scala.scalanative.runtime.Intrinsics
+           |
+           |final class Holder(var ref: AnyRef, var other: AnyRef)
+           |
+           |object Main {
+           |  @noinline def phiNullCheck(cond: Boolean, a: Holder, b: Holder): Boolean = {
+           |    val x = if (cond) a.ref else b.other
+           |    x eq null
+           |  }
+           |
+           |  @noinline def atomicPhiNullCheck(cond: Boolean, a: Holder, b: Holder, ord: MemoryOrder): Boolean = {
+           |    val x = if (cond) a.ref.atomic.load(MemoryOrder.Acquire) else b.other.atomic.load(ord)
+           |    x ne null
+           |  }
+           |
+           |  @noinline def fullWidthPtrtointNullCheck(a: Holder): Boolean = {
+           |    val p = Intrinsics.castObjectToRawPtr(a.ref)
+           |    Intrinsics.castRawPtrToLong(p) == 0L
+           |  }
+           |
+           |  @noinline def truncatingPtrtointMustKeepLvb(a: Holder): Boolean = {
+           |    val p = Intrinsics.castObjectToRawPtr(a.ref)
+           |    Intrinsics.castRawPtrToInt(p) == 0
+           |  }
+           |
+           |  @noinline def twoVarEqMustKeepLvb(a: Holder, b: Holder): Boolean =
+           |    a.ref eq b.other
+           |
+           |  @noinline def oneBranchEscapeMustKeepLvb(cond: Boolean, a: Holder, b: Holder): AnyRef = {
+           |    val x = if (cond) a.ref else b.other
+           |    if (x eq null) null else x
+           |  }
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val h1 = new Holder(args, null)
+           |    val h2 = new Holder(null, args)
+           |    val ord = if (args.length > 0) MemoryOrder.Acquire else MemoryOrder.SeqCst
+           |    val cond = args.length > 0
+           |    println(phiNullCheck(cond, h1, h2))
+           |    println(atomicPhiNullCheck(cond, h1, h2, ord))
+           |    println(fullWidthPtrtointNullCheck(h1))
+           |    println(truncatingPtrtointMustKeepLvb(h1))
+           |    println(twoVarEqMustKeepLvb(h1, h2))
+           |    println(oneBranchEscapeMustKeepLvb(cond, h1, h2))
+           |  }
+           |}""".stripMargin
+    )
+
+    def findDefn(defns: Seq[nir.Defn], methodName: String): nir.Defn.Define =
+      defns
+        .collectFirst {
+          case d: nir.Defn.Define
+              if d.name.top == nir.Global.Top("Main$") &&
+                (d.name.asInstanceOf[nir.Global.Member].sig.unmangled match {
+                  case nir.Sig.Method(id, _, _) => id == methodName
+                  case _                        => false
+                }) =>
+            d
+        }
+        .getOrElse(sys.error(s"missing method $methodName"))
+
+    def hasLvbCall(insts: Seq[nir.Inst]): Boolean =
+      insts.exists {
+        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _), _) =>
+          n.sig.unmangled match {
+            case nir.Sig.Extern(sym) =>
+              sym.startsWith("scalanative_GC_helix_load_barrier") ||
+                sym == "scalanative_GC_helix_atomic_load_ref"
+            case _ => false
+          }
+        case _ => false
+      }
+
+    def hasHeapDecodeBaseLoad(insts: Seq[nir.Inst]): Boolean =
+      insts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Elem(_, nir.Val.Global(g, _), Seq(_, nir.Val.Int(idx))),
+              _
+            ) if g == Lower.GCHelixStateName && idx == HelixBarriers.GCHelixStateHeapDecodeBaseIdx.value =>
+          true
+        case _ => false
+      }
+
+    Seq(false, true).foreach { compressed =>
+      optimize(
+        entry = "Main",
+        sources = sources,
+        setupConfig = _.withGC(build.GC.helix)
+          .withMode(build.Mode.releaseFast)
+          .withMultithreading(true)
+          .withOptimize(true)
+          .withGarbageCollectorConfig(_.withCompressedReferences(compressed))
+      ) {
+        case (config, optimized) =>
+          import scala.concurrent.Await
+          import scala.concurrent.ExecutionContext.Implicits.global
+          import scala.concurrent.duration._
+
+          implicit val platform: PlatformInfo = PlatformInfo(config)
+          val proxies =
+            GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+          implicit val meta: Metadata = new Metadata(optimized, config, proxies)
+          val origGenerated = Generate(
+            build.ScalaNative.encodedMainClass(config),
+            optimized.defns ++ proxies
+          )
+          implicit val logger: build.Logger = config.logger
+          val loweredDefns =
+            Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
+
+          val phiLow = findDefn(loweredDefns, "phiNullCheck")
+          assertFalse(
+            s"phiNullCheck must elide LVB across block-parameter phi (compressed=$compressed)",
+            hasLvbCall(phiLow.insts)
+          )
+          assertFalse(
+            s"phiNullCheck must elide compressed decode across block-parameter phi (compressed=$compressed)",
+            hasHeapDecodeBaseLoad(phiLow.insts)
+          )
+
+          val atomicPhiLow = findDefn(loweredDefns, "atomicPhiNullCheck")
+          assertFalse(
+            s"atomicPhiNullCheck must elide LVB and atomic_load_ref across phi/dynamic-order merge (compressed=$compressed)",
+            hasLvbCall(atomicPhiLow.insts)
+          )
+          assertFalse(
+            s"atomicPhiNullCheck must elide compressed decode (compressed=$compressed)",
+            hasHeapDecodeBaseLoad(atomicPhiLow.insts)
+          )
+
+          if (!platform.is32Bit) {
+            val fullP2iLow = findDefn(loweredDefns, "fullWidthPtrtointNullCheck")
+            assertFalse(
+              s"fullWidthPtrtointNullCheck (64-bit Ptrtoint == 0L) must elide LVB (compressed=$compressed)",
+              hasLvbCall(fullP2iLow.insts)
+            )
+            assertFalse(
+              s"fullWidthPtrtointNullCheck must elide compressed decode (compressed=$compressed)",
+              hasHeapDecodeBaseLoad(fullP2iLow.insts)
+            )
+
+            val truncP2iLow = findDefn(loweredDefns, "truncatingPtrtointMustKeepLvb")
+            assertTrue(
+              s"truncatingPtrtointMustKeepLvb (64->32 Ptrtoint == 0) MUST keep LVB (compressed=$compressed)",
+              hasLvbCall(truncP2iLow.insts)
+            )
+          }
+
+          val twoVarLow = findDefn(loweredDefns, "twoVarEqMustKeepLvb")
+          assertTrue(
+            s"twoVarEqMustKeepLvb (x eq y) MUST keep LVB (compressed=$compressed)",
+            hasLvbCall(twoVarLow.insts)
+          )
+
+          val escLow = findDefn(loweredDefns, "oneBranchEscapeMustKeepLvb")
+          assertTrue(
+            s"oneBranchEscapeMustKeepLvb (phi escapes on return) MUST keep LVB (compressed=$compressed)",
+            hasLvbCall(escLow.insts)
+          )
+
+          // Negative Gate-A test: mutating `phiNullCheck`'s lowered phi block so
+          // the null-check-only parameter escapes via `Ret` MUST fail Verifier V2
+          // in both wide and compressed modes!
+          val phiOrig = findDefn(origGenerated, "phiNullCheck")
+          val mergeParamOpt = phiLow.insts.drop(1).collectFirst {
+            case nir.Inst.Label(_, params) if params.exists(p => p.ty.isInstanceOf[nir.Type.RefKind]) =>
+              params.find(_.ty.isInstanceOf[nir.Type.RefKind]).get
+          }
+          assertTrue(
+            s"phiNullCheck must contain a RefKind merge block parameter (compressed=$compressed)",
+            mergeParamOpt.isDefined
+          )
+          val escapedParam = mergeParamOpt.get
+          val mutatedPhiInsts = phiLow.insts.map {
+            case r: nir.Inst.Ret => nir.Inst.Ret(escapedParam)(r.pos)
+            case other           => other
+          }
+          try {
+            HelixBarrierVerifier.verify(phiLow, phiOrig.insts, mutatedPhiInsts)
+            fail(s"Escaping null-check-only phi parameter must fail HelixBarrierVerifier V2 (compressed=$compressed)")
+          } catch {
+            case ex: HelixBarrierVerificationException =>
+              assertEquals(s"compressed=$compressed", "V2", ex.rule)
+          }
+      }
+    }
+  }
 }

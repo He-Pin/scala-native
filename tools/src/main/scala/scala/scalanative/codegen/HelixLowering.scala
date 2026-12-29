@@ -305,124 +305,222 @@ private[scalanative] final class HelixLowering(
       is32Bit = platform.is32Bit,
       isMovable = !programAnalysis.isImmortalOrOffHeapType(_)
     )
+    // Greatest fixed-point closure for null-check-only reference loads:
+    // A local stays in `nullOnly` iff EVERY transitive use is:
+    //   1. equality/inequality comparison against literal null/zero (for ref/ptr)
+    //      or literal 0 (for full-pointer-width `Ptrtoint`),
+    //   2. `Copy` or `Bitcast(Ptr|RefKind)` whose destination stays in `nullOnly`,
+    //   3. full-pointer-width `Ptrtoint` whose destination stays in `nullOnly`
+    //      (PITFALL: truncating `Ptrtoint` such as 64->32 `Int` is forbidden
+    //      because low bits can be zero for non-null pointers and change on move),
+    //   4. `Next.Label(target, args)` into a non-entry block parameter in `nullOnly`.
+    // Backward reachability (`reachesNullCmp`) ensures dead/unused loads are not
+    // misclassified and feeds `nullComparedLocals` for cross-edge pointer chases.
     val candidates = mutable.Set.empty[nir.Local]
-    val nullChecked = mutable.Set.empty[nir.Local]
-    val disqualified = mutable.Set.empty[nir.Local]
-    val collector = new nir.Traverse {
-      override def onOp(op: nir.Op): Unit = op match {
-        case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Local(id, _), nir.Val.Null) =>
-          nullChecked += id
-        case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Null, nir.Val.Local(id, _)) =>
-          nullChecked += id
-        case _ =>
-          super.onOp(op)
-      }
+    val refNullNodes = mutable.Set.empty[nir.Local]
+    val intNullNodes = mutable.Set.empty[nir.Local]
+    val nonEntryLabelParams = mutable.Map.empty[nir.Local, Seq[nir.Local]]
+    val entryLabelIdOpt = insts.headOption.collect { case nir.Inst.Label(id, _) => id }
 
-      override def onVal(value: nir.Val): Unit = value match {
-        case nir.Val.Local(id, _) => disqualified += id
-        case _                    => super.onVal(value)
-      }
-
-      override def onInst(inst: nir.Inst): Unit = inst match {
-        case _: nir.Inst.Label            => ()
-        case nir.Inst.Let(id, op, unwind) =>
-          op match {
-            case nir.Op.Fieldload(ty, _, _) if isHelixReferenceType(ty) =>
-              candidates += id
-            case nir.Op.Arrayload(ty, _, _) if isHelixReferenceType(ty) =>
-              candidates += id
-            case nir.Op.Load(ty, _, _, _) if isHelixReferenceType(ty) =>
-              candidates += id
-            case nir.Op.AtomicLoad(ty, _, _) if isHelixReferenceType(ty) =>
-              candidates += id
-            case _ => ()
-          }
-          onOp(op)
-          onNext(unwind)
-        case _ =>
-          super.onInst(inst)
-      }
-    }
-    insts.foreach(collector.onInst)
-    candidates.foreach { id =>
-      if (nullChecked.contains(id)) {
-        if (!hasDebugLocalName(defn, id) && !disqualified.contains(id)) {
-          nullCheckOnlyLocals += id
-        } else {
-          nullComparedLocals += id
-        }
-      }
-    }
-    // Cross-edge pointer-chase pre-decode null fast path: when a loaded
-    // reference (e.g. `cur = cur.next`) flows into a block parameter that is
-    // immediately compared against `null` in the target block header, emit the
-    // pre-decode `enc == 0` branch instead of a 2-cycle `cmovne` on the
-    // serialized pointer-chase critical path.
-    if (candidates.nonEmpty) {
-      val copyMap = mutable.Map.empty[nir.Local, nir.Local]
-      insts.foreach {
-        case nir.Inst.Let(id, nir.Op.Copy(nir.Val.Local(src, _)), nir.Next.None) =>
-          copyMap(id) = src
-        case _ => ()
-      }
-      def chaseCopy(id0: nir.Local): nir.Local = {
-        var cur = id0
-        var steps = 0
-        val maxS = copyMap.size
-        while (steps <= maxS && copyMap.contains(cur) && copyMap(cur) != cur) {
-          cur = copyMap(cur)
-          steps += 1
-        }
-        cur
-      }
-      val nullCheckedParams = mutable.Set.empty[(nir.Local, Int)]
-      cfg.all.foreach { blk =>
-        if (blk.params.nonEmpty) {
-          val paramIdxByRoot =
-            blk.params.zipWithIndex.map { case (p, idx) => p.id -> idx }.toMap
-          blk.insts.foreach {
-            case nir.Inst.Let(
-                  _,
-                  nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, lhs, rhs),
-                  _
-                ) if lhs == nir.Val.Null || rhs == nir.Val.Null =>
-              val other = if (lhs == nir.Val.Null) rhs else lhs
-              other match {
-                case nir.Val.Local(oid, _) =>
-                  paramIdxByRoot.get(chaseCopy(oid)).foreach { pIdx =>
-                    nullCheckedParams += ((blk.id, pIdx))
-                  }
-                case _ => ()
-              }
-            case _ => ()
-          }
-        }
-      }
-      if (nullCheckedParams.nonEmpty) {
-        def checkJumpEdge(n: nir.Next): Unit = n match {
-          case nir.Next.Label(targetId, args) if args.nonEmpty =>
-            var pIdx = 0
-            while (pIdx < args.size) {
-              if (nullCheckedParams.contains((targetId, pIdx))) {
-                args(pIdx) match {
-                  case nir.Val.Local(aid, _) =>
-                    val rootAid = chaseCopy(aid)
-                    if (candidates.contains(rootAid) &&
-                        !nullCheckOnlyLocals.contains(rootAid)) {
-                      nullComparedLocals += rootAid
-                    }
-                  case _ => ()
-                }
-              }
-              pIdx += 1
+    insts.foreach {
+      case nir.Inst.Label(lbl, params) =>
+        if (!entryLabelIdOpt.contains(lbl) && params.nonEmpty) {
+          nonEntryLabelParams(lbl) = params.map(_.id)
+          params.foreach { p =>
+            if (p.ty == nir.Type.Ptr || isHelixReferenceType(p.ty)) {
+              refNullNodes += p.id
+            } else if (isPointerSizedIntType(p.ty)) {
+              intNullNodes += p.id
             }
+          }
+        }
+      case nir.Inst.Let(id, op, _) =>
+        op match {
+          case nir.Op.Fieldload(ty, _, _) if isHelixReferenceType(ty) =>
+            candidates += id
+            refNullNodes += id
+          case nir.Op.Arrayload(ty, _, _) if isHelixReferenceType(ty) =>
+            candidates += id
+            refNullNodes += id
+          case nir.Op.Load(ty, _, _, _) if isHelixReferenceType(ty) =>
+            candidates += id
+            refNullNodes += id
+          case nir.Op.AtomicLoad(ty, _, _) if isHelixReferenceType(ty) =>
+            candidates += id
+            refNullNodes += id
+          case nir.Op.Copy(v) =>
+            if (v.ty == nir.Type.Ptr || isHelixReferenceType(v.ty)) {
+              refNullNodes += id
+            } else if (isPointerSizedIntType(v.ty)) {
+              intNullNodes += id
+            }
+          case nir.Op.Conv(nir.Conv.Bitcast, dstTy, _) if dstTy == nir.Type.Ptr || isHelixReferenceType(dstTy) =>
+            refNullNodes += id
+          case nir.Op.Conv(nir.Conv.Ptrtoint, intTy, _) if isPointerSizedIntType(intTy) =>
+            intNullNodes += id
           case _ => ()
         }
-        cfg.all.foreach { blk =>
-          blk.insts.lastOption.foreach {
-            case nir.Inst.Jump(n)       => checkJumpEdge(n)
-            case nir.Inst.If(_, tN, eN) => checkJumpEdge(tN); checkJumpEdge(eN)
-            case _                      => ()
+      case _ => ()
+    }
+
+    if (candidates.nonEmpty) {
+      def isNullOrZeroPtrVal(v: nir.Val): Boolean = v match {
+        case nir.Val.Null     => true
+        case nir.Val.Zero(ty) => ty == nir.Type.Ptr || isHelixReferenceType(ty)
+        case _                => false
+      }
+      def isZeroIntVal(v: nir.Val): Boolean = v match {
+        case nir.Val.Size(0)  => true
+        case nir.Val.Long(0L) => !platform.is32Bit
+        case nir.Val.Int(0)   => platform.is32Bit
+        case nir.Val.Zero(ty) => isPointerSizedIntType(ty)
+        case _                => false
+      }
+
+      val disqualified = mutable.Set.empty[nir.Local]
+      val reachesNullCmp = mutable.Set.empty[nir.Local]
+      val forwardEdges = mutable.ArrayBuffer.empty[(nir.Local, nir.Local)]
+
+      val valDisqualifier = new nir.Traverse {
+        override def onVal(value: nir.Val): Unit = value match {
+          case nir.Val.Local(id, _) => disqualified += id
+          case _                    => super.onVal(value)
+        }
+      }
+
+      def scanControlNext(next: nir.Next, allowPhiLabel: Boolean): Unit = next match {
+        case nir.Next.None => ()
+        case nir.Next.Unwind(exc, inner) =>
+          // Conservatively forbid null-check-only flow across unwind edges.
+          valDisqualifier.onVal(exc)
+          valDisqualifier.onNext(inner)
+        case nir.Next.Case(v, inner) =>
+          valDisqualifier.onVal(v)
+          scanControlNext(inner, allowPhiLabel)
+        case nir.Next.Label(target, args) =>
+          if (!allowPhiLabel) {
+            args.foreach(valDisqualifier.onVal)
+          } else {
+            val paramsOpt = nonEntryLabelParams.get(target)
+            var idx = 0
+            while (idx < args.size) {
+              args(idx) match {
+                case nir.Val.Local(aid, _) =>
+                  paramsOpt match {
+                    case Some(ps) if idx < ps.size =>
+                      val pid = ps(idx)
+                      if ((refNullNodes.contains(aid) && refNullNodes.contains(pid)) ||
+                          (intNullNodes.contains(aid) && intNullNodes.contains(pid))) {
+                        forwardEdges += ((aid, pid))
+                      } else {
+                        disqualified += aid
+                      }
+                    case _ =>
+                      disqualified += aid
+                  }
+                case other =>
+                  valDisqualifier.onVal(other)
+              }
+              idx += 1
+            }
+          }
+      }
+
+      insts.foreach {
+        case _: nir.Inst.Label => ()
+        case nir.Inst.Let(id, op, unwind) =>
+          op match {
+            case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Local(lhsId, _), rhs)
+                if refNullNodes.contains(lhsId) && isNullOrZeroPtrVal(rhs) =>
+              reachesNullCmp += lhsId
+            case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, lhs, nir.Val.Local(rhsId, _))
+                if refNullNodes.contains(rhsId) && isNullOrZeroPtrVal(lhs) =>
+              reachesNullCmp += rhsId
+            case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Local(lhsId, _), rhs)
+                if intNullNodes.contains(lhsId) && isZeroIntVal(rhs) =>
+              reachesNullCmp += lhsId
+            case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, lhs, nir.Val.Local(rhsId, _))
+                if intNullNodes.contains(rhsId) && isZeroIntVal(lhs) =>
+              reachesNullCmp += rhsId
+            case nir.Op.Copy(nir.Val.Local(srcId, _))
+                if (refNullNodes.contains(id) && refNullNodes.contains(srcId)) ||
+                  (intNullNodes.contains(id) && intNullNodes.contains(srcId)) =>
+              forwardEdges += ((srcId, id))
+            case nir.Op.Conv(nir.Conv.Bitcast, _, nir.Val.Local(srcId, _))
+                if refNullNodes.contains(id) && refNullNodes.contains(srcId) =>
+              forwardEdges += ((srcId, id))
+            case nir.Op.Conv(nir.Conv.Ptrtoint, _, nir.Val.Local(srcId, _))
+                if intNullNodes.contains(id) && refNullNodes.contains(srcId) =>
+              forwardEdges += ((srcId, id))
+            case otherOp =>
+              valDisqualifier.onOp(otherOp)
+          }
+          scanControlNext(unwind, allowPhiLabel = false)
+        case nir.Inst.Jump(next) =>
+          scanControlNext(next, allowPhiLabel = true)
+        case nir.Inst.If(cond, thenp, elsep) =>
+          valDisqualifier.onVal(cond)
+          scanControlNext(thenp, allowPhiLabel = true)
+          scanControlNext(elsep, allowPhiLabel = true)
+        case nir.Inst.Switch(v, default, cases) =>
+          valDisqualifier.onVal(v)
+          scanControlNext(default, allowPhiLabel = true)
+          cases.foreach(scanControlNext(_, allowPhiLabel = true))
+        case nir.Inst.Ret(v) =>
+          valDisqualifier.onVal(v)
+        case nir.Inst.Throw(v, unwind) =>
+          valDisqualifier.onVal(v)
+          scanControlNext(unwind, allowPhiLabel = false)
+        case _: nir.Inst.Unreachable => ()
+        case other =>
+          valDisqualifier.onInst(other)
+      }
+
+      val nullOnly = mutable.Set.empty[nir.Local]
+      refNullNodes.foreach { id =>
+        if (!disqualified.contains(id) && !hasDebugLocalName(defn, id)) {
+          nullOnly += id
+        }
+      }
+      intNullNodes.foreach { id =>
+        if (!disqualified.contains(id) && !hasDebugLocalName(defn, id)) {
+          nullOnly += id
+        }
+      }
+
+      var gfpChanged = true
+      while (gfpChanged) {
+        gfpChanged = false
+        var i = 0
+        while (i < forwardEdges.size) {
+          val (src, dst) = forwardEdges(i)
+          if (nullOnly.contains(src) && !nullOnly.contains(dst)) {
+            nullOnly -= src
+            gfpChanged = true
+          }
+          i += 1
+        }
+      }
+
+      var cmpChanged = reachesNullCmp.nonEmpty
+      while (cmpChanged) {
+        cmpChanged = false
+        var i = 0
+        while (i < forwardEdges.size) {
+          val (src, dst) = forwardEdges(i)
+          if (reachesNullCmp.contains(dst) && reachesNullCmp.add(src)) {
+            cmpChanged = true
+          }
+          i += 1
+        }
+      }
+
+      candidates.foreach { id =>
+        if (reachesNullCmp.contains(id)) {
+          if (nullOnly.contains(id)) {
+            nullCheckOnlyLocals += id
+          } else {
+            nullComparedLocals += id
           }
         }
       }
@@ -2625,12 +2723,8 @@ private[scalanative] final class HelixLowering(
       meta.usesCompressedRefs && !isStackallocSlot && !isModuleSlot &&
         !isWideRefSlot && CompressedReferences.isCompressedFieldType(ty)
     val constOrderOpt = resolveConstLoadOrder(op.order)
-    // PITFALL: only elide wide LVB for null-check-only loads when the order is
-    // constant (so no switch-merge block parameter obscures null-only uses in
-    // `HelixBarrierVerifier.isNullCheckOnlyLowered`).
     val isNullCheckOnly =
-      isHelixReferenceType(ty) && nullCheckOnlyLocals.contains(n) &&
-        (isCompressedSlot || constOrderOpt.isDefined)
+      isHelixReferenceType(ty) && nullCheckOnlyLocals.contains(n)
     val needsLvb =
       !isStackallocSlot && !isModuleSlot && !isNullCheckOnly &&
         (ty == nir.Type.Ptr ||
