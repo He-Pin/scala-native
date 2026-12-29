@@ -1860,6 +1860,10 @@ private[scalanative] object Lower {
         "scalanative_GC_alloc_small",
         "scalanative_GC_alloc_large",
         "scalanative_GC_alloc_array",
+        // They take an object that may move, protect it while the caller is
+        // still Managed, and switch the state themselves
+        "scalanative_GC_pthread_create",
+        "scalanative_GC_CreateThread",
         "memcpy",
         "memmove",
         "errno",

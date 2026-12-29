@@ -1,13 +1,14 @@
 package scala.scalanative.runtime.gc
 
 import java.lang.ref.WeakReference
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 
 import org.junit.Assert._
 import org.junit.Test
 
 import scala.scalanative.meta.LinktimeInfo
-import scala.scalanative.runtime.{GC, GCDiagnostics, Intrinsics, NativeThread}
+import scala.scalanative.runtime.{GC, GCDiagnostics, Intrinsics}
 import scala.scalanative.unsafe._
 import scala.scalanative.unsigned._
 
@@ -34,19 +35,6 @@ class HelixInteropPinStableRefTest {
       fail("Expected explicitPinnedRegions support on Helix GC")
       null
     }
-
-  /** Ids and names of the platform threads that run now. Each one pins its
-   *  `NativeThread` until it ends.
-   */
-  private def runningThreads(): Map[Long, String] = {
-    var res = Map.empty[Long, String]
-    val it = NativeThread.Registry.aliveThreadsIterator
-    while (it.hasNext()) {
-      val thread = it.next().thread
-      res = res.updated(thread.threadId(), thread.getName())
-    }
-    res
-  }
 
   private def allocateChurn(iters: Int): Long = {
     var acc = 0L
@@ -346,6 +334,61 @@ class HelixInteropPinStableRefTest {
     }
   }
 
+  @Test def platformThreadsPinNoRegions(): Unit =
+    if (LinktimeInfo.gc.isHelix && LinktimeInfo.isMultithreadingEnabled) {
+      val threadCount = 8
+      val completed = new AtomicInteger(0)
+      def startThread(
+          tid: Int,
+          running: CountDownLatch,
+          finish: CountDownLatch
+      ): Thread = {
+        val thread = new Thread(
+          () => {
+            running.countDown()
+            finish.await()
+            if (Thread.currentThread().getName() == s"pin-free-$tid")
+              completed.incrementAndGet(): Unit
+          },
+          s"pin-free-$tid"
+        )
+        thread.start()
+        thread
+      }
+      // Modules are pinned for good: load those that a thread needs first
+      startThread(0, new CountDownLatch(1), new CountDownLatch(0)).join()
+      allocateChurn(2048)
+      scrubStack()
+      System.gc()
+      System.gc()
+      val before = explicitPins()
+      val running = new CountDownLatch(threadCount)
+      val finish = new CountDownLatch(1)
+      var threads = List.empty[Thread]
+      try {
+        (1 to threadCount).foreach { tid =>
+          // Spread the threads over the heap
+          allocateChurn(1024)
+          threads = startThread(tid, running, finish) :: threads
+        }
+        running.await()
+        allocateChurn(2048)
+        System.gc()
+        System.gc()
+        val during = explicitPins()
+        assertTrue(
+          "Running platform threads pinned regions: " +
+            s"before=${before.permanentRegions} " +
+            s"during=${during.permanentRegions}",
+          during.permanentRegions <= before.permanentRegions
+        )
+      } finally {
+        finish.countDown()
+        threads.foreach(_.join())
+      }
+      assertEquals(threadCount + 1, completed.get())
+    }
+
   @Test def stableRefMultiBlockAndConcurrentStress(): Unit = {
     val baselinePins =
       if (LinktimeInfo.gc.isHelix) {
@@ -355,7 +398,6 @@ class HelixInteropPinStableRefTest {
         System.gc()
         Some(explicitPins())
       } else None
-    val oldThreads = runningThreads().keySet
 
     runMultiBlockAndMtStress()
     scrubStack()
@@ -364,31 +406,16 @@ class HelixInteropPinStableRefTest {
       // Trigger fresh post-stress Young + Old GC cycles after all worker
       // threads and their transient usePinned scopes have exited, then verify
       // zero leaked permanent or transient scoped pinned regions heap-wide.
-      // A joined thread still holds its permanently pinned NativeThread until
-      // the OS thread has run to its end, so give it time. A leaked pin stays.
-      // Thread pools of tests that ran before can start threads meanwhile, and
-      // each of these may pin one more region.
+      allocateChurn(2048)
+      scrubStack()
+      System.gc()
+      System.gc()
       val base = baselinePins.get
-      var newThreads = Map.empty[Long, String]
-      def allowed = base.permanentRegions + newThreads.size
-      var after = explicitPins()
-      var attempt = 0
-      while (attempt == 0 ||
-          (attempt < 50 && after.permanentRegions > allowed)) {
-        if (attempt > 0) Thread.sleep(10L)
-        allocateChurn(2048)
-        scrubStack()
-        System.gc()
-        System.gc()
-        after = explicitPins()
-        newThreads = runningThreads().filter(t => !oldThreads.contains(t._1))
-        attempt += 1
-      }
+      val after = explicitPins()
       assertTrue(
         s"StableRef + usePinned leaked permanent pinned regions: " +
-          s"before=${base.permanentRegions} after=${after.permanentRegions} " +
-          s"new threads=${newThreads.values.mkString("[", ", ", "]")}",
-        after.permanentRegions <= allowed
+          s"before=${base.permanentRegions} after=${after.permanentRegions}",
+        after.permanentRegions <= base.permanentRegions
       )
       assertEquals(
         "StableRef + usePinned leaked scoped transient pinned regions",

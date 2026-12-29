@@ -6549,6 +6549,51 @@ class HelixLoweringTest extends CodeGenSpec {
     }
   }
 
+  @Test def helixStartsThreadsInManagedState(): Unit = {
+    val setThreadState = "scalanative_GC_set_mutator_thread_state"
+    val createThread = Set("scalanative_GC_pthread_create", "scalanative_GC_CreateThread")
+    lowered(
+      entry = "Main",
+      sources = Map(
+        "Main.scala" ->
+          """|object Main {
+             |  def main(args: Array[String]): Unit = {
+             |    val thread = new Thread(() => println(args.length))
+             |    thread.start()
+             |    thread.join()
+             |  }
+             |}
+             |""".stripMargin
+      ),
+      setupConfig = _.withGC(build.GC.helix)
+        .withMultithreading(true)
+        .withSemanticsConfig(_.withStrictExternCallSemantics(true))
+    ) { defns =>
+      // The new thread's argument is an object that may move: only the runtime
+      // can protect it, and only as long as the caller is Managed.
+      val before = defns.collect { case d: nir.Defn.Define => d }.flatMap { d =>
+        val calls = d.insts.collect {
+          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), args), _) =>
+            (n.sig.unmangled, args)
+        }
+        calls.indices.collect {
+          case idx if (calls(idx)._1 match {
+                case nir.Sig.Extern(name) => createThread(name)
+                case _                    => false
+              }) =>
+            calls.take(idx).reverse.collectFirst {
+              case (nir.Sig.Extern(`setThreadState`), args) => args
+            }
+        }
+      }
+      assertTrue("Expected a call that creates a thread", before.nonEmpty)
+      val managed = Seq(nir.Val.Int(0))
+      before.foreach { state =>
+        assertEquals("State while creating a thread", managed, state.getOrElse(managed))
+      }
+    }
+  }
+
   @Test def helixSizeSpecializedSmallAllocationsAnd80ByteCutoff(): Unit = {
     val sources = Map(
       "Main.scala" ->
