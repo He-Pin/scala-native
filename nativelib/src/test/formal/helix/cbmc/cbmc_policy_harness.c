@@ -1607,11 +1607,26 @@ int main(void) {
     if (minAge < (uint8_t)HELIX_MIN_PROMOTION_AGE) {
         minAge = (uint8_t)HELIX_MIN_PROMOTION_AGE;
     }
-    assert(nextT >= minAge && nextT <= effMaxPromo);
+    // A heap being filled promotes on the first copy.
+    bool filling = nextT < minAge;
+    if (filling) {
+        assert(nextT == 1U && postCommitted >= 64U);
+        assert(survPm >= (curT == 1U ? HELIX_FILL_STAY_SURVIVAL_PM
+                                     : HELIX_FILL_ENTER_SURVIVAL_PM));
+        assert(curT == 1U || csetSurvIn >= regSz);
+    }
+    if (effMaxPromo > 1U && postCommitted >= 64U && curT == 1U &&
+        survPm >= HELIX_FILL_STAY_SURVIVAL_PM) {
+        assert(filling);
+    }
+    if (curT == 1U && !filling) {
+        assert(nextT <= 2U);
+    }
+    assert(nextT <= effMaxPromo);
     if (curT >= minAge) {
         assert(nextT <= (uint8_t)(curT + 1U));
     }
-    if (postCommitted < 64U || survPm >= 350U) {
+    if ((postCommitted < 64U || survPm >= 350U) && !filling) {
         assert(nextT == minAge);
     }
 

@@ -383,6 +383,10 @@ _Static_assert(
 // plus dynamic tenuring bounds [1..8] for server heaps (> 32 MB, >= 64 regions)
 // to prevent premature promotion of queued Actor/virtual-thread messages.
 #define HELIX_PROMOTION_AGE 2
+// Young survival (permille) at which objects are promoted on their first copy,
+// and the lower one that keeps it that way.
+#define HELIX_FILL_ENTER_SURVIVAL_PM 900U
+#define HELIX_FILL_STAY_SURVIVAL_PM 850U
 #define HELIX_MIN_PROMOTION_AGE 1U
 #define HELIX_MAX_PROMOTION_AGE 8U
 

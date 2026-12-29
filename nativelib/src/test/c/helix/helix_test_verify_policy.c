@@ -759,6 +759,33 @@ test_wave2b0_verify_quarantine_stress_evac_race_jitter_and_policy(void) {
         tIn.promotedBytes = ((size_t)3U << 28) - 1U; // strictly < 75%
         assert(HelixPolicy_ComputeNextTenuringThreshold(&tIn) == 3U);
 #endif
+        // Filling the heap: promote on the first copy once survival and the
+        // aged cohort are both high, and keep to it until survival drops.
+        {
+            HelixTenuringInput f = tIn;
+            f.csetSurvInputBytes = (size_t)64U << 20;
+            f.promotedBytes = (size_t)64U << 20;
+            f.youngSurvivalPermille = HELIX_FILL_ENTER_SURVIVAL_PM;
+            assert(HelixPolicy_ComputeNextTenuringThreshold(&f) == 1U);
+            f.youngSurvivalPermille = HELIX_FILL_ENTER_SURVIVAL_PM - 1U;
+            assert(HelixPolicy_ComputeNextTenuringThreshold(&f) == 2U);
+            f.curThreshold = 1U;
+            f.csetSurvInputBytes = 0U;
+            f.promotedBytes = 0U;
+            assert(HelixPolicy_ComputeNextTenuringThreshold(&f) == 1U);
+            f.youngSurvivalPermille = HELIX_FILL_STAY_SURVIVAL_PM - 1U;
+            assert(HelixPolicy_ComputeNextTenuringThreshold(&f) == 2U);
+            // No cohort seen yet, a cohort that died, or a compact heap.
+            f.curThreshold = 2U;
+            f.youngSurvivalPermille = 1000U;
+            assert(HelixPolicy_ComputeNextTenuringThreshold(&f) == 2U);
+            f.csetSurvInputBytes = (size_t)64U << 20;
+            f.promotedBytes = (size_t)32U << 20;
+            assert(HelixPolicy_ComputeNextTenuringThreshold(&f) == 2U);
+            f.promotedBytes = (size_t)64U << 20;
+            f.committedEnd = 63U;
+            assert(HelixPolicy_ComputeNextTenuringThreshold(&f) == 2U);
+        }
         // Clamp-ordering edge cases: curThreshold==0 must still respect minAge,
         // and maxPromotionAge==0 clamps to HELIX_MIN_PROMOTION_AGE.
         tIn.curThreshold = 0U;
