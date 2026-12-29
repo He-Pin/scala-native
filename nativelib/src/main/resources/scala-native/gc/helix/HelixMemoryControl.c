@@ -115,6 +115,25 @@ bool HelixMemoryControl_ParseCgroupMemoryValue(const char *buf, size_t len,
     return true;
 }
 
+static inline const char *mcFindNewline(const char *p, const char *end) {
+    while (p < end) {
+        if (*p == '\n') {
+            return p;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+static inline bool mcBytesEq(const char *a, const char *b, size_t n) {
+    for (size_t i = 0U; i < n; i++) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool HelixMemoryControl_ParseCgroupV2InactiveFile(const char *buf, size_t len,
                                                   uint64_t *outBytes) {
     if (buf == NULL || len == 0U || outBytes == NULL) {
@@ -123,9 +142,9 @@ bool HelixMemoryControl_ParseCgroupV2InactiveFile(const char *buf, size_t len,
     const char *p = buf;
     const char *end = buf + len;
     while (p < end) {
-        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *nl = mcFindNewline(p, end);
         size_t lLen = (nl != NULL) ? (size_t)(nl - p) : (size_t)(end - p);
-        if (lLen > 14U && memcmp(p, "inactive_file ", 14U) == 0) {
+        if (lLen > 14U && mcBytesEq(p, "inactive_file ", 14U)) {
             size_t pos = 14U;
             uint64_t val = 0ULL;
             if (mcParseU64Span(p, lLen, &pos, &val)) {
@@ -288,25 +307,6 @@ bool HelixMemoryControl_ParseCgroupV1CpuQuota(const char *quotaBuf,
     return true;
 }
 
-static inline const char *mcFindNewline(const char *p, const char *end) {
-    while (p < end) {
-        if (*p == '\n') {
-            return p;
-        }
-        p++;
-    }
-    return NULL;
-}
-
-static inline bool mcBytesEq(const char *a, const char *b, size_t n) {
-    for (size_t i = 0U; i < n; i++) {
-        if (a[i] != b[i]) {
-            return false;
-        }
-    }
-    return true;
-}
-
 bool HelixMemoryControl_ParseCgroupCpuStatThrottledNs(
     const char *buf, size_t len, bool isV2, uint64_t *outThrottledNs) {
     if (buf == NULL || len == 0U || outThrottledNs == NULL) {
@@ -464,13 +464,25 @@ uint32_t HelixMemoryControl_ComputeDeltaPermille(uint64_t deltaNum,
     return pm > (uint64_t)cap ? cap : (uint32_t)pm;
 }
 
-size_t HelixMemoryControl_ComputeContainerHeapLimit(
-    size_t hostMemBytes, uint64_t cgroupMemLimitBytes, bool hasCgroupLimit) {
+static uint64_t mcComputeContainerHeapLimit64(uint64_t hostMemCapBytes,
+                                              uint64_t maxRepresentableBytes,
+                                              uint64_t cgroupMemLimitBytes,
+                                              bool hasCgroupLimit) {
+    uint64_t hostClamped = hostMemCapBytes > maxRepresentableBytes
+                               ? maxRepresentableBytes
+                               : hostMemCapBytes;
     if (!hasCgroupLimit || cgroupMemLimitBytes == 0ULL) {
-        return hostMemBytes;
+        return hostClamped;
     }
-    if (hostMemBytes > 0U && cgroupMemLimitBytes >= (uint64_t)hostMemBytes) {
-        return hostMemBytes;
+    // Only fast-return `hostClamped` when `hostClamped` is strictly below the
+    // address-space ceiling; when `hostClamped == maxRepresentableBytes` (e.g.
+    // 32-bit `getMemorySize()` saturated to `UINT32_MAX` on a >= 4 GiB host),
+    // compute `cgroupMemLimitBytes - reserve` first so a 4.0 GiB ILP32
+    // container still deducts its 15% reserve (~3.4 GiB) while >= 4.71 GiB
+    // containers clamp cleanly to `maxRepresentableBytes`.
+    if (hostClamped > 0ULL && hostClamped < maxRepresentableBytes &&
+        cgroupMemLimitBytes >= hostClamped) {
+        return hostClamped;
     }
     // Reserve max(15%, 256 MiB) for Helix side tables (~6.25%) + OS/stacks on
     // >= 1 GiB containers; on sub-1 GiB containers reserve 25% so small
@@ -491,13 +503,29 @@ size_t HelixMemoryControl_ComputeContainerHeapLimit(
     if (limit < minFloor) {
         limit = minFloor;
     }
-    if (hostMemBytes > 0U && limit > (uint64_t)hostMemBytes) {
-        limit = (uint64_t)hostMemBytes;
+    if (hostClamped > 0ULL && limit > hostClamped) {
+        limit = hostClamped;
     }
-    if (limit > (uint64_t)SIZE_MAX) {
-        limit = (uint64_t)SIZE_MAX;
+    if (limit > maxRepresentableBytes) {
+        limit = maxRepresentableBytes;
     }
-    return (size_t)limit;
+    return limit;
+}
+
+size_t HelixMemoryControl_ComputeContainerHeapLimit(
+    size_t hostMemBytes, uint64_t cgroupMemLimitBytes, bool hasCgroupLimit) {
+    return (size_t)mcComputeContainerHeapLimit64(
+        (uint64_t)hostMemBytes, (uint64_t)SIZE_MAX, cgroupMemLimitBytes,
+        hasCgroupLimit);
+}
+
+uint32_t
+HelixMemoryControl_ComputeContainerHeapLimit32(uint32_t hostMemBytes32,
+                                               uint64_t cgroupMemLimitBytes,
+                                               bool hasCgroupLimit) {
+    return (uint32_t)mcComputeContainerHeapLimit64(
+        (uint64_t)hostMemBytes32, (uint64_t)UINT32_MAX, cgroupMemLimitBytes,
+        hasCgroupLimit);
 }
 
 int HelixMemoryControl_ClampThreadsToCpuQuota(int affinityProcs,
@@ -949,6 +977,10 @@ bool HelixMemoryControl_ShouldBypassMuzzyStage(uint32_t freeHostMemPermille,
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0601)
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #ifndef PSAPI_VERSION
 #define PSAPI_VERSION 2
 #endif
@@ -1012,7 +1044,130 @@ static void mcReleaseCpuProbeGuard(HelixMemoryController *mc) {
     atomic_store_explicit(&mc->cpuOversubBusy, false, memory_order_release);
 }
 
+static void mcAcquireMemProbeGuard(HelixMemoryController *mc) {
+    uint32_t spins = 0U;
+    while (atomic_exchange_explicit(&mc->memProbeBusy, true,
+                                    memory_order_acq_rel)) {
+        if (++spins < 64U) {
+            Helix_CpuPause();
+        } else {
+            Helix_MicroYield();
+        }
+    }
+}
+
+static void mcReleaseMemProbeGuard(HelixMemoryController *mc) {
+    atomic_store_explicit(&mc->memProbeBusy, false, memory_order_release);
+}
+
+#if (defined(__linux__) || defined(_WIN32)) &&                                 \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+static uint64_t mcGetHostTotalMemBytes64(void) {
+#if defined(_WIN32)
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st) && st.ullTotalPhys > 0ULL) {
+        return (uint64_t)st.ullTotalPhys;
+    }
+    return (uint64_t)getMemorySize();
+#elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long pageSz = sysconf(_SC_PAGESIZE);
+    if (pages > 0L && pageSz > 0L) {
+        return (uint64_t)pages * (uint64_t)pageSz;
+    }
+    return (uint64_t)getMemorySize();
+#else
+    return (uint64_t)getMemorySize();
+#endif
+}
+#endif
+
+#if defined(__linux__) || defined(_WIN32)
+static void mcApplyDynamicContainerSoftMax(HelixHeap *heap, uint64_t newLim) {
+    if (heap == NULL || heap->regionSize == 0U || heap->maxRegions == 0U) {
+        return;
+    }
+    HelixMemoryController *mc = &heap->memCtrl;
+    if (HelixMemoryControl_IsSoftMaxExplicit(mc)) {
+        return;
+    }
+    size_t dynBytes = (newLim > 0ULL)
+                          ? HelixMemoryControl_ComputeContainerHeapLimit(
+                                SIZE_MAX, newLim, true)
+                          : heap->maxHeapSize;
+    if (dynBytes < heap->minHeapSize) {
+        dynBytes = heap->minHeapSize;
+    }
+    if (dynBytes > heap->maxHeapSize) {
+        dynBytes = heap->maxHeapSize;
+    }
+    uint32_t minR = (uint32_t)(heap->minHeapSize >> heap->regionShift);
+    if (minR < 1U) {
+        minR = 1U;
+    }
+    size_t dynR64 = dynBytes >> heap->regionShift;
+    if (dynR64 < (size_t)minR) {
+        dynR64 = (size_t)minR;
+    }
+    if (dynR64 > (size_t)heap->maxRegions) {
+        dynR64 = (size_t)heap->maxRegions;
+    }
+    uint32_t dynCeilR = (uint32_t)dynR64;
+    if (HelixMemoryControl_IsSoftMaxExplicit(mc)) {
+        return;
+    }
+    atomic_store_explicit(&mc->softMaxCeilingRegions, dynCeilR,
+                          memory_order_release);
+    uint32_t cur =
+        atomic_load_explicit(&mc->softMaxRegions, memory_order_acquire);
+    while (cur > dynCeilR) {
+        if (atomic_compare_exchange_weak_explicit(
+                &mc->softMaxRegions, &cur, dynCeilR, memory_order_acq_rel,
+                memory_order_acquire)) {
+            break;
+        }
+    }
+}
+#endif
+
 #ifdef _WIN32
+#ifdef JOB_OBJECT_CPU_RATE_CONTROL_ENABLE
+static int mcPopcountU64(uint64_t v) {
+    int cnt = 0;
+    while (v != 0ULL) {
+        v &= (v - 1ULL);
+        cnt++;
+    }
+    return cnt;
+}
+
+static int mcWindowsEffectiveAffinityCap(int affinityProcs) {
+    int cap = affinityProcs > 0 ? affinityProcs : 1;
+    DWORD_PTR procMask = 0U;
+    DWORD_PTR sysMask = 0U;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) &&
+        procMask != 0U && sysMask != 0U && procMask != sysMask) {
+        int maskProcs = mcPopcountU64((uint64_t)procMask);
+        if (maskProcs > 0 && maskProcs < cap) {
+            cap = maskProcs;
+        }
+    }
+    JOBOBJECT_BASIC_LIMIT_INFORMATION basicInfo;
+    memset(&basicInfo, 0, sizeof(basicInfo));
+    if (QueryInformationJobObject(NULL, JobObjectBasicLimitInformation,
+                                  &basicInfo, (DWORD)sizeof(basicInfo), NULL) &&
+        (basicInfo.LimitFlags & JOB_OBJECT_LIMIT_AFFINITY) != 0U &&
+        basicInfo.Affinity != 0U) {
+        int jobProcs = mcPopcountU64((uint64_t)basicInfo.Affinity);
+        if (jobProcs > 0 && jobProcs < cap) {
+            cap = jobProcs;
+        }
+    }
+    return cap > 0 ? cap : 1;
+}
+#endif
+
 static bool mcProbeWindowsJobMemLimit(uint64_t *outLimitBytes) {
     if (outLimitBytes == NULL) {
         return false;
@@ -1110,12 +1265,17 @@ static bool mcReadCgroupV2InactiveFileFd(int fd, uint64_t *outBytes) {
     bool lineOverflow = false;
     off_t offset = 0;
     const off_t maxScanBytes = 65536;
+    bool hitEof = false;
     while (offset < maxScanBytes) {
         ssize_t n;
         do {
             n = pread(fd, chunk, sizeof(chunk), offset);
         } while (n < 0 && errno == EINTR);
-        if (n <= 0) {
+        if (n < 0) {
+            return false;
+        }
+        if (n == 0) {
+            hitEof = true;
             break;
         }
         for (ssize_t i = 0; i < n; i++) {
@@ -1137,7 +1297,7 @@ static bool mcReadCgroupV2InactiveFileFd(int fd, uint64_t *outBytes) {
         }
         offset += (off_t)n;
     }
-    if (!lineOverflow && lineLen > 14U &&
+    if (hitEof && !lineOverflow && lineLen > 14U &&
         memcmp(lineBuf, "inactive_file ", 14U) == 0 &&
         HelixMemoryControl_ParseCgroupV2InactiveFile(lineBuf, lineLen,
                                                      outBytes)) {
@@ -1507,13 +1667,18 @@ static void mcCloseMemFdsLocked(HelixMemoryController *mc) {
 // Re-runs on first query and every 2s so runtime memory limit tightening
 // (including ancestor changes and `"max" -> finite` transitions) takes effect
 // without fd churn when the limiting directory inode is unchanged.
-static bool mcRefreshLinuxCgroupMemLocked(HelixMemoryController *mc,
-                                          uint64_t nowNs) {
+static bool
+mcRefreshLinuxCgroupMemAtRootsLocked(HelixHeap *heap, const char *v2Root,
+                                     const char *v2Rel, const char *v1MemRoot,
+                                     const char *v1Rel, uint64_t nowNs) {
+    HelixMemoryController *mc = &heap->memCtrl;
     int st =
         atomic_load_explicit(&mc->cgroupMemInitState, memory_order_acquire);
     if (st == 3) {
         return false; // shutdown
     }
+    uint64_t prevLim =
+        atomic_load_explicit(&mc->containerMemLimitBytes, memory_order_relaxed);
     char limitDir[640];
     char leafDir[640];
     limitDir[0] = '\0';
@@ -1521,11 +1686,15 @@ static bool mcRefreshLinuxCgroupMemLocked(HelixMemoryController *mc,
     bool isV2 = true;
     bool leafIsV2 = true;
     uint64_t lim = 0ULL;
-    bool found = mcProbeLinuxCgroupMemLimitWithDirEx(
-        &lim, limitDir, sizeof(limitDir), &isV2, leafDir, sizeof(leafDir),
-        &leafIsV2);
-    atomic_store_explicit(&mc->containerMemLimitBytes, found ? lim : 0ULL,
+    bool found = mcProbeLinuxCgroupMemAtRootsEx(
+        v2Root, v2Rel, v1MemRoot, v1Rel, &lim, limitDir, sizeof(limitDir),
+        &isV2, leafDir, sizeof(leafDir), &leafIsV2);
+    uint64_t nextLim = found ? lim : 0ULL;
+    atomic_store_explicit(&mc->containerMemLimitBytes, nextLim,
                           memory_order_release);
+    if (nextLim != prevLim) {
+        mcApplyDynamicContainerSoftMax(heap, nextLim);
+    }
 
     const char *targetDir = (found && limitDir[0] != '\0') ? limitDir : leafDir;
     bool targetIsV2 = (found && limitDir[0] != '\0') ? isV2 : leafIsV2;
@@ -1576,6 +1745,34 @@ static bool mcRefreshLinuxCgroupMemLocked(HelixMemoryController *mc,
     atomic_store_explicit(&mc->cgroupMemInitState, 2, memory_order_release);
     return true;
 }
+
+static bool mcRefreshLinuxCgroupMemLocked(HelixHeap *heap, uint64_t nowNs) {
+    char v2Rel[512];
+    char v1Rel[512];
+    const char *v2RelPtr =
+        mcFindProcCgroupPath(NULL, v2Rel, sizeof(v2Rel)) ? v2Rel : NULL;
+    const char *v1RelPtr =
+        mcFindProcCgroupPath("memory", v1Rel, sizeof(v1Rel)) ? v1Rel : NULL;
+    return mcRefreshLinuxCgroupMemAtRootsLocked(
+        heap, "/sys/fs/cgroup", v2RelPtr, "/sys/fs/cgroup/memory", v1RelPtr,
+        nowNs);
+}
+
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+bool HelixMemoryControl_RefreshLinuxCgroupMemAtRoots(
+    HelixHeap *heap, const char *v2Root, const char *v2Rel,
+    const char *v1MemRoot, const char *v1Rel, uint64_t nowNs) {
+    if (heap == NULL) {
+        return false;
+    }
+    HelixMemoryController *mc = &heap->memCtrl;
+    mcAcquireMemProbeGuard(mc);
+    bool ok = mcRefreshLinuxCgroupMemAtRootsLocked(heap, v2Root, v2Rel,
+                                                   v1MemRoot, v1Rel, nowNs);
+    mcReleaseMemProbeGuard(mc);
+    return ok;
+}
+#endif
 
 #if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
 static void mcCloseCpuFdsLocked(HelixMemoryController *mc) {
@@ -1898,16 +2095,18 @@ static uint32_t mcProbeQuotaCpuMilliLocked(HelixMemoryController *mc,
             ? v1Rel
             : (mcFindProcCgroupPath("cpuacct", v1Rel, sizeof(v1Rel)) ? v1Rel
                                                                      : NULL);
-    static const char *const kV1CpuRoots[2] = {"/sys/fs/cgroup/cpu",
-                                               "/sys/fs/cgroup/cpu,cpuacct"};
+    static const char *const kV1CpuRoots[3] = {"/sys/fs/cgroup/cpu",
+                                               "/sys/fs/cgroup/cpu,cpuacct",
+                                               "/sys/fs/cgroup/cpuacct,cpu"};
     return HelixMemoryControl_ProbeLinuxCgroupCpuAtRoots(
-        mc, "/sys/fs/cgroup", v2RelPtr, kV1CpuRoots, 2U, v1RelPtr,
+        mc, "/sys/fs/cgroup", v2RelPtr, kV1CpuRoots, 3U, v1RelPtr,
         affinityProcs, outHasBandwidthCap);
 #elif defined(_WIN32) && defined(JOB_OBJECT_CPU_RATE_CONTROL_ENABLE)
     // Query Windows container / Job Object CPU rate caps (e.g. Windows Server
     // & AKS pods) without requiring elevated privileges. Use all active
     // logical processors across processor groups so > 64-core hosts compute
-    // the exact Job CPU share, clamped by affinityProcs.
+    // the exact Job CPU share, clamped by process/Job affinity mask.
+    int effAff = mcWindowsEffectiveAffinityCap(affinityProcs);
     JOBOBJECT_CPU_RATE_CONTROL_INFORMATION rateInfo;
     memset(&rateInfo, 0, sizeof(rateInfo));
     if (QueryInformationJobObject(NULL, JobObjectCpuRateControlInformation,
@@ -1935,13 +2134,12 @@ static uint32_t mcProbeQuotaCpuMilliLocked(HelixMemoryController *mc,
             if (sysProcs == 0ULL) {
                 SYSTEM_INFO si;
                 GetNativeSystemInfo(&si);
-                sysProcs =
-                    si.dwNumberOfProcessors > 0
-                        ? (uint64_t)si.dwNumberOfProcessors
-                        : (affinityProcs > 0 ? (uint64_t)affinityProcs : 1ULL);
+                sysProcs = si.dwNumberOfProcessors > 0
+                               ? (uint64_t)si.dwNumberOfProcessors
+                               : (uint64_t)effAff;
             }
             uint32_t qMilli = HelixMemoryControl_ComputeWindowsJobCpuMilli(
-                (uint32_t)rate, sysProcs, affinityProcs);
+                (uint32_t)rate, sysProcs, effAff);
             mc->cachedCpuQuotaCores = (double)qMilli / 1000.0;
             mc->hasCachedCpuQuota = true;
             if (outHasBandwidthCap != NULL) {
@@ -1952,10 +2150,11 @@ static uint32_t mcProbeQuotaCpuMilliLocked(HelixMemoryController *mc,
     }
     mc->cachedCpuQuotaCores = 0.0;
     mc->hasCachedCpuQuota = false;
+    return HelixMemoryControl_ComputeQuotaCpuMilli(effAff, 0U, false);
 #else
     (void)mc;
-#endif
     return HelixMemoryControl_ComputeQuotaCpuMilli(affinityProcs, 0U, false);
+#endif
 }
 
 size_t HelixMemoryControl_ProbeContainerHeapLimit(size_t hostMemBytes) {
@@ -1976,6 +2175,25 @@ size_t HelixMemoryControl_ProbeContainerHeapLimit(size_t hostMemBytes) {
     return hostMemBytes;
 }
 
+static int mcEffectiveAffinityCap(const HelixHeap *heap,
+                                  const HelixMemoryController *mc) {
+    int aff = atomic_load_explicit(&mc->rawAffinityProcs, memory_order_acquire);
+    if (aff < 1) {
+        aff = 1;
+    } else if (aff > HELIX_MAX_GC_THREADS) {
+        aff = HELIX_MAX_GC_THREADS;
+    }
+    int cap = atomic_load_explicit(&mc->nprocsCapProcs, memory_order_relaxed);
+    if (cap > 0 && cap < aff) {
+        aff = cap;
+    }
+    if (heap != NULL && heap->envGcThreads == 0 && heap->envNprocsCap > 0 &&
+        heap->envNprocsCap < aff) {
+        aff = heap->envNprocsCap;
+    }
+    return aff < 1 ? 1 : aff;
+}
+
 int HelixMemoryControl_ResolveEffectiveProcsLocked(HelixHeap *heap,
                                                    int affinityProcs) {
     if (heap == NULL) {
@@ -1990,8 +2208,9 @@ int HelixMemoryControl_ResolveEffectiveProcsLocked(HelixHeap *heap,
     mcAcquireCpuProbeGuard(mc);
     atomic_store_explicit(&mc->rawAffinityProcs, clampedAff,
                           memory_order_release);
+    int effAff = mcEffectiveAffinityCap(heap, mc);
     bool hasBwCap = false;
-    uint32_t quotaMilli = mcProbeQuotaCpuMilliLocked(mc, clampedAff, &hasBwCap);
+    uint32_t quotaMilli = mcProbeQuotaCpuMilliLocked(mc, effAff, &hasBwCap);
     bool hasQuota = mc->hasCachedCpuQuota;
     double quotaCores = mc->cachedCpuQuotaCores;
     atomic_store_explicit(&mc->hasCfsBandwidthQuota, hasBwCap,
@@ -2015,6 +2234,8 @@ void HelixMemoryControl_ApplyNprocsCapLocked(HelixHeap *heap, int nprocsCap) {
     int clampedCap =
         nprocsCap > HELIX_MAX_GC_THREADS ? HELIX_MAX_GC_THREADS : nprocsCap;
     mcAcquireCpuProbeGuard(mc);
+    atomic_store_explicit(&mc->nprocsCapProcs, clampedCap,
+                          memory_order_relaxed);
     int curAff =
         atomic_load_explicit(&mc->rawAffinityProcs, memory_order_relaxed);
     if (clampedCap < curAff || curAff <= 0) {
@@ -2058,11 +2279,7 @@ void HelixMemoryControl_RefreshCpuCapacity(HelixHeap *heap, bool isIdleTick) {
     if (lastQuotaNs == 0ULL || nowNs < lastQuotaNs ||
         (nowNs - lastQuotaNs) >= HELIX_CPU_QUOTA_REPROBE_INTERVAL_NS) {
         bool hasBwCap = false;
-        int aff =
-            atomic_load_explicit(&mc->rawAffinityProcs, memory_order_acquire);
-        if (aff <= 0) {
-            aff = 1;
-        }
+        int aff = mcEffectiveAffinityCap(heap, mc);
         quotaMilli = mcProbeQuotaCpuMilliLocked(mc, aff, &hasBwCap);
         atomic_store_explicit(&mc->hasCfsBandwidthQuota, hasBwCap,
                               memory_order_relaxed);
@@ -2240,6 +2457,7 @@ void HelixMemoryControl_InitFromEnv(HelixHeap *heap) {
     mc->cgroupMemCurFd = -1;
     mc->cgroupMemStatFd = -1;
     atomic_init(&mc->rawAffinityProcs, 1);
+    atomic_init(&mc->nprocsCapProcs, 0);
 
     bool epsMode = mcParseModeNoneEnv();
     atomic_init(&mc->epsilonMode, epsMode);
@@ -2401,9 +2619,15 @@ void HelixMemoryControl_Shutdown(HelixHeap *heap) {
     if (heap == NULL) {
         return;
     }
+    HelixMemoryController *mc = &heap->memCtrl;
     // Called strictly after bgThread, oldBgThread, and all GC workers have
-    // been joined; mark cgroupMemInitState = 3 so no late probe re-opens fds.
-    mcCloseCachedFds(&heap->memCtrl, 3);
+    // been joined; acquire both probe guards and mark cgroupMemInitState = 3
+    // so no late probe races with close() or re-opens fds.
+    mcAcquireCpuProbeGuard(mc);
+    mcAcquireMemProbeGuard(mc);
+    mcCloseCachedFds(mc, 3);
+    mcReleaseMemProbeGuard(mc);
+    mcReleaseCpuProbeGuard(mc);
 }
 
 void HelixMemoryControl_AfterForkChild(HelixHeap *heap) {
@@ -2489,7 +2713,7 @@ static uint32_t mcReadHostFreeMemPermilleLocked(HelixHeap *heap,
                                   (nowNs - lastLimNs) >=
                                       HELIX_CPU_QUOTA_REPROBE_INTERVAL_NS));
     if (needHierarchyReprobe) {
-        (void)mcRefreshLinuxCgroupMemLocked(mc, nowNs);
+        (void)mcRefreshLinuxCgroupMemLocked(heap, nowNs);
     } else if (st == 2 && mc->cgroupMemCurFd >= 0 &&
                (mc->cgroupMemMaxFd >= 0 || mc->cgroupMemHighFd >= 0)) {
         // Between 2s hierarchy re-probes, re-read live `memory.max` +
@@ -2518,13 +2742,16 @@ static uint32_t mcReadHostFreeMemPermilleLocked(HelixHeap *heap,
         }
         uint64_t liveLim = HelixMemoryControl_SelectTightestMemLimit(
             maxVal, hasMax, highVal, hasHigh);
-        if (liveLim == 0ULL &&
-            atomic_load_explicit(&mc->containerMemLimitBytes,
-                                 memory_order_relaxed) > 0ULL) {
-            (void)mcRefreshLinuxCgroupMemLocked(mc, nowNs);
+        uint64_t prevLim = atomic_load_explicit(&mc->containerMemLimitBytes,
+                                                memory_order_relaxed);
+        if (liveLim == 0ULL && prevLim > 0ULL) {
+            (void)mcRefreshLinuxCgroupMemLocked(heap, nowNs);
         } else {
             atomic_store_explicit(&mc->containerMemLimitBytes, liveLim,
                                   memory_order_release);
+            if (liveLim != prevLim) {
+                mcApplyDynamicContainerSoftMax(heap, liveLim);
+            }
         }
     }
 
@@ -2640,11 +2867,23 @@ static uint32_t mcReadHostFreeMemPermilleLocked(HelixHeap *heap,
     if (GlobalMemoryStatusEx(&st) && st.ullTotalPhys > 0ULL) {
         bestPm = mcRatioPermille(st.ullAvailPhys, st.ullTotalPhys);
     }
+    uint64_t prevWinLim =
+        heap != NULL
+            ? atomic_load_explicit(&heap->memCtrl.containerMemLimitBytes,
+                                   memory_order_relaxed)
+            : 0ULL;
     uint64_t jobLim = 0ULL;
     if (mcProbeWindowsJobMemLimit(&jobLim)) {
         if (heap != NULL) {
             atomic_store_explicit(&heap->memCtrl.containerMemLimitBytes, jobLim,
                                   memory_order_release);
+            atomic_store_explicit(&heap->memCtrl.lastMemLimitProbeNs, nowNs,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&heap->memCtrl.cgroupMemInitState, 2,
+                                  memory_order_release);
+            if (jobLim != prevWinLim) {
+                mcApplyDynamicContainerSoftMax(heap, jobLim);
+            }
         }
         PROCESS_MEMORY_COUNTERS pmc;
         memset(&pmc, 0, sizeof(pmc));
@@ -2662,6 +2901,13 @@ static uint32_t mcReadHostFreeMemPermilleLocked(HelixHeap *heap,
     } else if (heap != NULL) {
         atomic_store_explicit(&heap->memCtrl.containerMemLimitBytes, 0ULL,
                               memory_order_release);
+        atomic_store_explicit(&heap->memCtrl.lastMemLimitProbeNs, nowNs,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->memCtrl.cgroupMemInitState, 2,
+                              memory_order_release);
+        if (prevWinLim != 0ULL) {
+            mcApplyDynamicContainerSoftMax(heap, 0ULL);
+        }
     }
     return bestPm;
 #else
@@ -2686,31 +2932,75 @@ uint32_t HelixMemoryControl_QueryFreeHostMemPermille(HelixHeap *heap) {
     }
     if (atomic_exchange_explicit(&mc->memProbeBusy, true,
                                  memory_order_acq_rel)) {
-        return atomic_load_explicit(&mc->freeHostMemPermille,
-                                    memory_order_relaxed);
+        if (lastNs != 0ULL) {
+            return atomic_load_explicit(&mc->freeHostMemPermille,
+                                        memory_order_relaxed);
+        }
+        mcAcquireMemProbeGuard(mc);
+        uint64_t refreshedNs =
+            atomic_load_explicit(&mc->lastHostMemProbeNs, memory_order_acquire);
+        if (refreshedNs != 0ULL && nowNs >= refreshedNs &&
+            (nowNs - refreshedNs) < 50000000ULL) {
+            uint32_t cachedPm = atomic_load_explicit(&mc->freeHostMemPermille,
+                                                     memory_order_relaxed);
+            mcReleaseMemProbeGuard(mc);
+            return cachedPm;
+        }
     }
     uint32_t pm = mcReadHostFreeMemPermilleLocked(heap, nowNs);
     atomic_store_explicit(&mc->freeHostMemPermille, pm, memory_order_relaxed);
     atomic_store_explicit(&mc->lastHostMemProbeNs, nowNs, memory_order_release);
-    atomic_store_explicit(&mc->memProbeBusy, false, memory_order_release);
+    mcReleaseMemProbeGuard(mc);
     return pm;
 }
 
 bool HelixMemoryControl_HasActiveCgroupMemLimit(HelixHeap *heap) {
-#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+#if (defined(__linux__) || defined(_WIN32)) &&                                 \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     if (heap == NULL) {
         return false;
     }
     HelixMemoryController *mc = &heap->memCtrl;
     int st =
         atomic_load_explicit(&mc->cgroupMemInitState, memory_order_acquire);
-    if (st == 0) {
-        if (!atomic_exchange_explicit(&mc->memProbeBusy, true,
-                                      memory_order_acq_rel)) {
-            uint64_t nowNs = Time_current_nanos();
-            (void)mcRefreshLinuxCgroupMemLocked(mc, nowNs);
-            atomic_store_explicit(&mc->memProbeBusy, false,
+    if (st == 3) {
+        return false;
+    }
+    uint64_t nowNs = Time_current_nanos();
+    uint64_t lastLimNs =
+        atomic_load_explicit(&mc->lastMemLimitProbeNs, memory_order_relaxed);
+    bool needProbe =
+        (st == 0) || (st == 2 && (lastLimNs == 0ULL || nowNs < lastLimNs ||
+                                  (nowNs - lastLimNs) >=
+                                      HELIX_CPU_QUOTA_REPROBE_INTERVAL_NS));
+    if (needProbe) {
+        bool acquired = false;
+        if (st == 0) {
+            mcAcquireMemProbeGuard(mc);
+            acquired = true;
+        } else if (!atomic_exchange_explicit(&mc->memProbeBusy, true,
+                                             memory_order_acq_rel)) {
+            acquired = true;
+        }
+        if (acquired) {
+#if defined(__linux__)
+            (void)mcRefreshLinuxCgroupMemLocked(heap, nowNs);
+#elif defined(_WIN32)
+            uint64_t prevLim = atomic_load_explicit(&mc->containerMemLimitBytes,
+                                                    memory_order_relaxed);
+            uint64_t jobLim = 0ULL;
+            (void)mcProbeWindowsJobMemLimit(&jobLim);
+            atomic_store_explicit(&mc->containerMemLimitBytes, jobLim,
                                   memory_order_release);
+            atomic_store_explicit(&mc->lastMemLimitProbeNs, nowNs,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&mc->cgroupMemInitState, 2,
+                                  memory_order_release);
+            if (jobLim != prevLim) {
+                mcApplyDynamicContainerSoftMax(heap, jobLim);
+            }
+#endif
+            mcReleaseMemProbeGuard(mc);
         }
         st =
             atomic_load_explicit(&mc->cgroupMemInitState, memory_order_acquire);
@@ -2720,12 +3010,16 @@ bool HelixMemoryControl_HasActiveCgroupMemLimit(HelixHeap *heap) {
     }
     uint64_t cgLim =
         atomic_load_explicit(&mc->containerMemLimitBytes, memory_order_acquire);
-    if (cgLim == 0ULL ||
-        !atomic_load_explicit(&mc->hasCgroupMemCurrent, memory_order_acquire)) {
+    if (cgLim == 0ULL) {
         return false;
     }
-    uint64_t hostMem = (uint64_t)getMemorySize();
-    if (hostMem > 0ULL && cgLim >= hostMem) {
+#ifdef __linux__
+    if (!atomic_load_explicit(&mc->hasCgroupMemCurrent, memory_order_acquire)) {
+        return false;
+    }
+#endif
+    uint64_t hostMem64 = mcGetHostTotalMemBytes64();
+    if (hostMem64 > 0ULL && cgLim >= hostMem64) {
         return false;
     }
     return true;
@@ -3626,6 +3920,7 @@ void HelixMemoryControl_SetSyntheticCpuCapacity(HelixHeap *heap,
     }
     uint32_t eff =
         HelixPolicy_ComputeEffectiveCpuMilli(clampedQuota, clampedPen);
+    mcAcquireCpuProbeGuard(mc);
     uint64_t nowNs = Time_current_nanos();
     atomic_store_explicit(&mc->lastCpuQuotaProbeNs, nowNs,
                           memory_order_relaxed);
@@ -3640,6 +3935,7 @@ void HelixMemoryControl_SetSyntheticCpuCapacity(HelixHeap *heap,
     atomic_store_explicit(&mc->oversubPenaltyPermille, clampedPen,
                           memory_order_relaxed);
     atomic_store_explicit(&mc->effectiveCpuMilli, eff, memory_order_release);
+    mcReleaseCpuProbeGuard(mc);
 }
 
 #endif // !HELIX_MEMORY_CONTROL_PURE_ONLY

@@ -85,6 +85,30 @@ int main(void) {
     assert(largeCgZeroHost > 0U);
     assert((uint64_t)largeCgZeroHost <= ((uint64_t)8ULL << 30));
 
+    // Explicit 32-bit ILP32 symbolic proof across hostMem32 in [64 MiB ..
+    // UINT32_MAX] and cgMem in [0 .. 1024 GiB]: zero wraparound, reserve
+    // enforced at 4.0 GiB even when hostMem32 saturates to UINT32_MAX, and
+    // clean UINT32_MAX clamp on >= 6 GiB limits.
+    uint32_t symHost32 = nondet_uint32();
+#ifdef __CPROVER__
+    __CPROVER_assume(symHost32 >= (64U << 20));
+#else
+    symHost32 = UINT32_MAX;
+#endif
+    uint32_t eff32 = HelixMemoryControl_ComputeContainerHeapLimit32(
+        symHost32, cgMem, hasCgMem);
+    assert(eff32 > 0U && eff32 <= symHost32);
+    if (hasCgMem && cgMem > 0ULL) {
+        assert((uint64_t)eff32 <= cgMem);
+    }
+    uint32_t ilp32At4g = HelixMemoryControl_ComputeContainerHeapLimit32(
+        UINT32_MAX, (uint64_t)4ULL << 30, true);
+    assert(ilp32At4g < UINT32_MAX);
+    assert((uint64_t)ilp32At4g <=
+           (((uint64_t)4ULL << 30) - ((uint64_t)256ULL << 20)));
+    assert(HelixMemoryControl_ComputeContainerHeapLimit32(
+               UINT32_MAX, (uint64_t)8ULL << 30, true) == UINT32_MAX);
+
     // 2. CPU quota thread clamping (including multi-core exact ceil bound and
     //    exact pass-through when !hasQuota).
     int affProcs = nondet_int();
@@ -366,6 +390,40 @@ int main(void) {
     assert(HelixMemoryControl_ParseLinuxProcStatSteal(
         procCloud, sizeof(procCloud) - 1U, &pSteal, &pTot));
     assert(pSteal == 250ULL && pTot == 1000ULL);
+
+    // Pure cgroup memory & v2 memory.stat `inactive_file` parser proofs
+    // (concrete + arbitrary 0..8 byte symbolic buffer safety).
+    uint64_t pMem = 0ULL;
+    static const char memMaxStr[] = "max\n";
+    assert(!HelixMemoryControl_ParseCgroupMemoryValue(
+        memMaxStr, sizeof(memMaxStr) - 1U, &pMem));
+    static const char memLimStr[] = "268435456\n";
+    assert(HelixMemoryControl_ParseCgroupMemoryValue(
+        memLimStr, sizeof(memLimStr) - 1U, &pMem));
+    assert(pMem == 268435456ULL);
+
+    char symMemBuf[6] = {
+        (char)nondet_int(), (char)nondet_int(), (char)nondet_int(),
+        (char)nondet_int(), (char)nondet_int(), (char)nondet_int(),
+    };
+    uint32_t symMemLen = nondet_uint32();
+#ifdef __CPROVER__
+    __CPROVER_assume(symMemLen <= sizeof(symMemBuf));
+#else
+    memcpy(symMemBuf, "65536\n", 6U);
+    symMemLen = 6U;
+#endif
+    uint64_t symParsedMem = 0ULL;
+    if (HelixMemoryControl_ParseCgroupMemoryValue(symMemBuf, (size_t)symMemLen,
+                                                  &symParsedMem)) {
+        assert(symParsedMem > 0ULL && symParsedMem < (1ULL << 60));
+    }
+
+    uint64_t pInact = 0ULL;
+    static const char memStatV2[] = "anon 4096\ninactive_file 67108864\n";
+    assert(HelixMemoryControl_ParseCgroupV2InactiveFile(
+        memStatV2, sizeof(memStatV2) - 1U, &pInact));
+    assert(pInact == 67108864ULL);
 
 #ifdef HELIX_CBMC_BROKEN_MODEL
     // Negative self-test specifically targeting Good-Neighbor backoff

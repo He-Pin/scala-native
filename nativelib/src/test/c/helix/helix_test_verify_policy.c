@@ -14042,7 +14042,7 @@ static void *test129ConcurrentWorker(void *arg) {
             uint32_t em = HelixMemoryControl_EffectiveCpuMilli(&h->memCtrl);
             assert(qm >= HELIX_CPU_MILLI_MIN && qm <= HELIX_CPU_MILLI_MAX);
             assert(em >= HELIX_CPU_MILLI_MIN && em <= HELIX_CPU_MILLI_MAX);
-        } else {
+        } else if (ctx->role == 5) {
             if ((i & 7) == 0) {
                 atomic_store_explicit(&h->memCtrl.lastHostMemProbeNs, 0ULL,
                                       memory_order_relaxed);
@@ -14052,6 +14052,10 @@ static void *test129ConcurrentWorker(void *arg) {
             uint32_t pm = HelixMemoryControl_QueryFreeHostMemPermille(h);
             assert(pm <= 1000U);
             (void)HelixMemoryControl_HasActiveCgroupMemLimit(h);
+        } else {
+            HelixMemoryControl_SetSyntheticCpuCapacity(
+                h, 1500U + (uint32_t)((i & 3) * 500), (uint32_t)((i & 3) * 50),
+                (uint32_t)((i & 3) * 25));
         }
     }
     return NULL;
@@ -14086,6 +14090,25 @@ void test_container_awareness_dynamic_quota_ilp32_v1_and_concurrency(void) {
             HelixMemoryControl_ComputeContainerHeapLimit(0U, cg8g, true);
         assert(limZeroHost >= ((size_t)1U << 30));
         assert((uint64_t)limZeroHost <= cg8g);
+
+        // Explicit 32-bit ILP32 address-space checks via
+        // ComputeContainerHeapLimit32:
+        // - Host RAM saturated to UINT32_MAX (e.g. 64 GiB host on ILP32) with a
+        //   4.0 GiB container limit MUST still deduct the 15% container reserve
+        //   (~3.4 GiB < UINT32_MAX) instead of returning 4 GiB - 1.
+        uint32_t ilp32_4g = HelixMemoryControl_ComputeContainerHeapLimit32(
+            UINT32_MAX, cg4g, true);
+        assert(ilp32_4g < UINT32_MAX);
+        assert((uint64_t)ilp32_4g <= (cg4g - (256ULL << 20)));
+        assert(ilp32_4g >= (uint32_t)3U << 30);
+        // - >= 5 GiB & 8 GiB container limits on ILP32 (with saturated host or
+        //   zero host) must clamp to UINT32_MAX without 32-bit wraparound.
+        assert(HelixMemoryControl_ComputeContainerHeapLimit32(
+                   UINT32_MAX, cg5g, true) == UINT32_MAX);
+        assert(HelixMemoryControl_ComputeContainerHeapLimit32(
+                   UINT32_MAX, cg8g, true) == UINT32_MAX);
+        assert(HelixMemoryControl_ComputeContainerHeapLimit32(0U, cg8g, true) ==
+               UINT32_MAX);
 
         // SelectTightestMemLimit covers memory.max vs memory.high combinations.
         assert(HelixMemoryControl_SelectTightestMemLimit(
@@ -14260,6 +14283,132 @@ void test_container_awareness_dynamic_quota_ilp32_v1_and_concurrency(void) {
             assert(inact == 67108864ULL);
             close(rfd);
         }
+        // Guard against 64 KiB (65536B) mid-line scan cap truncation: if
+        // "inactive_file 134217728\n" straddles byte 65536 without hitting EOF,
+        // ReadCgroupV2InactiveFileFd must reject the partial line (false)
+        // rather than returning a truncated prefix like 134.
+        {
+            int sfd = open(p4, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            assert(sfd >= 0);
+            char padChunk[1024];
+            memset(padChunk, 'x', sizeof(padChunk));
+            padChunk[sizeof(padChunk) - 1U] = '\n';
+            for (int r = 0; r < 63; r++) { // 64512 bytes
+                assert(write(sfd, padChunk, sizeof(padChunk)) ==
+                       (ssize_t)sizeof(padChunk));
+            }
+            char tailPad[1007]; // 64512 + 1007 = 65519 bytes
+            memset(tailPad, 'y', sizeof(tailPad));
+            tailPad[sizeof(tailPad) - 1U] = '\n';
+            assert(write(sfd, tailPad, sizeof(tailPad)) ==
+                   (ssize_t)sizeof(tailPad));
+            // 65519 + 17 ("inactive_file 134") = 65536 (cuts right inside
+            // digits!)
+            const char *straddle = "inactive_file 134217728\n";
+            assert(write(sfd, straddle, strlen(straddle)) ==
+                   (ssize_t)strlen(straddle));
+            close(sfd);
+
+            int rfd = open(p4, O_RDONLY | O_CLOEXEC);
+            assert(rfd >= 0);
+            uint64_t inact = 999ULL;
+            assert(!HelixMemoryControl_ReadCgroupV2InactiveFileFd(rfd, &inact));
+            assert(inact == 999ULL);
+            close(rfd);
+        }
+
+        // 2d-bis. Live in-place container memory shrink (`"max" -> 16 MiB`
+        //         `memory.high` -> `12 MiB` ancestor `memory.max` -> `"max"`)
+        //         dynamically contracts and restores `SoftMaxCeiling` /
+        //         `SoftMaxRegions` and computes `inactive_file`-adjusted free
+        //         permille via cached fds.
+        {
+            char curPod[320], curSlice[320], statSlice[320];
+            snprintf(curPod, sizeof(curPod), "%s/memory.current", v2Pod);
+            snprintf(curSlice, sizeof(curSlice), "%s/memory.current", v2Slice);
+            snprintf(statSlice, sizeof(statSlice), "%s/memory.stat", v2Slice);
+            test129WriteTextFile(p1, "max\n");          // v2Slice/memory.max
+            test129WriteTextFile(p2, "max\n");          // v2Pod/memory.max
+            test129WriteTextFile(p3, "max\n");          // v2Pod/memory.high
+            test129WriteTextFile(curPod, "12582912\n"); // 12 MiB current
+            test129WriteTextFile(p4, "anon 8388608\ninactive_file 4194304\n");
+            test129WriteTextFile(curSlice, "10485760\n"); // 10 MiB current
+            test129WriteTextFile(statSlice,
+                                 "anon 6291456\ninactive_file 4194304\n");
+
+            HelixHeap *mIso = helixTestAllocZeroedHeap();
+            mIso->regionShift = 18U;
+            mIso->regionSize = (size_t)1U << 18;  // 256 KiB
+            mIso->maxRegions = 128U;              // 32 MiB
+            mIso->minHeapSize = (size_t)4U << 20; // 4 MiB (16 regions)
+            mIso->maxHeapSize = (size_t)32U << 20;
+            atomic_init(&mIso->committedRegions, 32U);
+            HelixMemoryControl_InitFromEnv(mIso);
+            // Ensure auto soft-max mode regardless of ambient test env.
+            atomic_store_explicit(&mIso->memCtrl.softMaxExplicit, false,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&mIso->memCtrl.softMaxCeilingRegions, 128U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&mIso->memCtrl.softMaxRegions, 128U,
+                                  memory_order_relaxed);
+
+            uint64_t t0 = Time_current_nanos();
+            assert(HelixMemoryControl_RefreshLinuxCgroupMemAtRoots(
+                mIso, v2Root, "/slice/pod", NULL, NULL, t0));
+            assert(atomic_load_explicit(&mIso->memCtrl.containerMemLimitBytes,
+                                        memory_order_acquire) == 0ULL);
+            assert(mIso->memCtrl.cgroupMemCurFd >= 0);
+            assert(HelixMemoryControl_SoftMaxCeiling(&mIso->memCtrl) == 128U);
+            assert(atomic_load_explicit(&mIso->memCtrl.softMaxRegions,
+                                        memory_order_acquire) == 128U);
+
+            // Pod memory.high tightened in-place to 16 MiB (`16777216`):
+            // fast cached-fd pread in QueryFreeHostMemPermille sees 16 MiB
+            // limit, subtracts 4 MiB inactive_file from 12 MiB current (= 8 MiB
+            // used -> 500 permille free), and contracts SoftMaxCeiling &
+            // SoftMaxRegions to 12 MiB (75% of 16 MiB = 48 regions)!
+            test129WriteTextFile(p3, "16777216\n");
+            atomic_store_explicit(&mIso->memCtrl.lastHostMemProbeNs, 0ULL,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&mIso->memCtrl.lastMemLimitProbeNs,
+                                  Time_current_nanos(), memory_order_relaxed);
+            uint32_t freePm = HelixMemoryControl_QueryFreeHostMemPermille(mIso);
+            assert(freePm == 500U);
+            assert(atomic_load_explicit(&mIso->memCtrl.containerMemLimitBytes,
+                                        memory_order_acquire) == (16ULL << 20));
+            assert(HelixMemoryControl_SoftMaxCeiling(&mIso->memCtrl) == 48U);
+            assert(atomic_load_explicit(&mIso->memCtrl.softMaxRegions,
+                                        memory_order_acquire) == 48U);
+
+            // Ancestor v2Slice/memory.max tightened to 12 MiB (`12582912`):
+            // 2s hierarchy re-probe switches cached fds to v2Slice and
+            // contracts SoftMaxCeiling & SoftMaxRegions to 9 MiB (36 regions).
+            test129WriteTextFile(p1, "12582912\n");
+            assert(HelixMemoryControl_RefreshLinuxCgroupMemAtRoots(
+                mIso, v2Root, "/slice/pod", NULL, NULL,
+                Time_current_nanos() + 3000000000ULL));
+            assert(atomic_load_explicit(&mIso->memCtrl.containerMemLimitBytes,
+                                        memory_order_acquire) == (12ULL << 20));
+            assert(HelixMemoryControl_SoftMaxCeiling(&mIso->memCtrl) == 36U);
+            assert(atomic_load_explicit(&mIso->memCtrl.softMaxRegions,
+                                        memory_order_acquire) == 36U);
+
+            // Lift both back to "max": ceiling restores to 128 regions.
+            test129WriteTextFile(p1, "max\n");
+            test129WriteTextFile(p3, "max\n");
+            assert(HelixMemoryControl_RefreshLinuxCgroupMemAtRoots(
+                mIso, v2Root, "/slice/pod", NULL, NULL,
+                Time_current_nanos() + 6000000000ULL));
+            assert(atomic_load_explicit(&mIso->memCtrl.containerMemLimitBytes,
+                                        memory_order_acquire) == 0ULL);
+            assert(HelixMemoryControl_SoftMaxCeiling(&mIso->memCtrl) == 128U);
+
+            HelixMemoryControl_Shutdown(mIso);
+            free(mIso);
+            unlink(curPod);
+            unlink(curSlice);
+            unlink(statSlice);
+        }
 
         // 2e. Cgroup v1 nested directory limit inheritance (memory + CPU) and
         //     `/cpu,cpuacct` mount fallback + dynamic `-1 -> finite` CPU
@@ -14390,16 +14539,16 @@ void test_container_awareness_dynamic_quota_ilp32_v1_and_concurrency(void) {
         atomic_store_explicit(&iso->threadCountsResolved, true,
                               memory_order_release);
 
-        pthread_t threads[6];
-        Test129ConcurrentCtx ctxs[6];
-        for (int t = 0; t < 6; t++) {
+        pthread_t threads[7];
+        Test129ConcurrentCtx ctxs[7];
+        for (int t = 0; t < 7; t++) {
             ctxs[t].heap = iso;
             ctxs[t].role = t;
             ctxs[t].iters = 160;
             assert(pthread_create(&threads[t], NULL, test129ConcurrentWorker,
                                   &ctxs[t]) == 0);
         }
-        for (int t = 0; t < 6; t++) {
+        for (int t = 0; t < 7; t++) {
             assert(pthread_join(threads[t], NULL) == 0);
         }
         assert(HelixMemoryControl_EffectiveCpuMilli(&iso->memCtrl) <=
