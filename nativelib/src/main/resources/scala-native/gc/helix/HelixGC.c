@@ -680,6 +680,22 @@ void scalanative_GC_weak_slots_unregister(void **slots) {
     HelixHeap_UnregisterWeakSlots(&helixHeap, slots);
 }
 
+uint32_t scalanative_GC_get_memory_pressure_permille(void) {
+    if (!helixHeap.initialized || helixHeap.maxRegions == 0U) {
+        return 0U;
+    }
+    uint32_t comm = HelixHeap_CommittedRegions(&helixHeap);
+    uint32_t softCeil = HelixMemoryControl_SoftMaxCeiling(&helixHeap.memCtrl);
+    uint32_t maxEff = (softCeil > 0U && softCeil < helixHeap.maxRegions)
+                          ? softCeil
+                          : helixHeap.maxRegions;
+    uint32_t freeR =
+        atomic_load_explicit(&helixHeap.freeRegionCount, memory_order_relaxed);
+    uint32_t reserveR = HelixHeap_MinFreeReserveRegions(&helixHeap);
+    return HelixPolicy_ComputeMemoryPressurePermille(comm, maxEff, freeR,
+                                                     reserveR);
+}
+
 size_t scalanative_GC_get_init_heapsize(void) { return helixHeap.minHeapSize; }
 
 size_t scalanative_GC_get_max_heapsize(void) { return helixHeap.maxHeapSize; }

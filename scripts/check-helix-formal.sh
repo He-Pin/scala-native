@@ -165,6 +165,9 @@ SRQ_TLA_CFG="$FORMAL_DIR/HelixSuperRegionQuads.cfg"
 GTFAST_LEAN_SPEC="$FORMAL_DIR/HelixGreenTeaFastPath.lean"
 GTFAST_TLA_SPEC="$FORMAL_DIR/HelixGreenTeaFastPath.tla"
 GTFAST_TLA_CFG="$FORMAL_DIR/HelixGreenTeaFastPath.cfg"
+ELASTIC_LEAN_SPEC="$FORMAL_DIR/HelixElasticPacing.lean"
+ELASTIC_TLA_SPEC="$FORMAL_DIR/HelixElasticPacing.tla"
+ELASTIC_TLA_CFG="$FORMAL_DIR/HelixElasticPacing.cfg"
 WS_PY_GATE="$ROOT/scripts/check-helix-workspan.py"
 PACING_PY_GATE="$ROOT/scripts/check-helix-pacing.py"
 ROOFLINE_PY_GATE="$ROOT/scripts/check-helix-roofline.py"
@@ -720,6 +723,14 @@ run_lean_2f_gtfast() {
     "HelixGreenTeaFastPath.liveFirstFastGuard_eq_bitmapFirst"
 }
 
+run_lean_2g_elastic() {
+  verify_lean_spec \
+    "=== [2g/5] Lean 4 Unbounded Square-Wave Elastic Pacing, MemBalancer PI & Redline Snap-Back Proof (HelixElasticPacing.lean) ===" \
+    "0" \
+    "$ELASTIC_LEAN_SPEC" \
+    "Lean 4 Elastic Pacing proof PASSED (zero sorry, constructive Core/Std axioms only)."
+}
+
 if [[ "$MODE" == "lean-only" ]]; then
   if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
     run_lean_1_safety
@@ -729,8 +740,9 @@ if [[ "$MODE" == "lean-only" ]]; then
     run_lean_2d_barriers
     run_lean_2e_srq
     run_lean_2f_gtfast
+    run_lean_2g_elastic
   else
-    LEAN_FUNCS=(run_lean_1_safety run_lean_2_workspan run_lean_2b_pin run_lean_2c_delta run_lean_2d_barriers run_lean_2e_srq run_lean_2f_gtfast)
+    LEAN_FUNCS=(run_lean_1_safety run_lean_2_workspan run_lean_2b_pin run_lean_2c_delta run_lean_2d_barriers run_lean_2e_srq run_lean_2f_gtfast run_lean_2g_elastic)
     ACTIVE_SLOTS=()
     NEXT_LI=0
     FINISHED_LI=0
@@ -1309,6 +1321,35 @@ run_stage_5m_gtfast_sim() {
     "$GTFAST_TLA_SPEC"
 }
 
+run_stage_5n_elastic_check() {
+  echo "=== [5n/5] Apalache Symbolic Elastic Square-Wave Pacing BMC + Unbounded Inductive Safety Check ==="
+  run_apalache_typecheck --out-dir="$FORMAL_RUN_DIR/elastic-typecheck" "$ELASTIC_TLA_SPEC"
+  run_apalache_model_check check 1 3 \
+    --out-dir="$FORMAL_RUN_DIR/elastic-bmc" \
+    --config="$ELASTIC_TLA_CFG" \
+    --smt-encoding=arrays \
+    --length=3 \
+    "$ELASTIC_TLA_SPEC"
+  run_apalache_model_check check 1 1 \
+    --out-dir="$FORMAL_RUN_DIR/elastic-ind" \
+    --init=IndInit \
+    --inv=IndSafety \
+    --smt-encoding=arrays \
+    --length=1 \
+    "$ELASTIC_TLA_SPEC"
+}
+
+run_stage_5o_elastic_sim() {
+  echo "=== [5o/5] Apalache Randomized Elastic Square-Wave Pacing Simulation (length=20, max-run=30) ==="
+  run_apalache_model_check simulate 30 20 \
+    --out-dir="$FORMAL_RUN_DIR/elastic-simulate" \
+    --config="$ELASTIC_TLA_CFG" \
+    --smt-encoding=arrays \
+    --length=20 \
+    --max-run=30 \
+    "$ELASTIC_TLA_SPEC"
+}
+
 # Sequential execution fallback (`--serial` / `FORMAL_SERIAL=1` / `FORMAL_JOBS=1`)
 if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
   run_lean_1_safety
@@ -1318,6 +1359,7 @@ if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
   run_lean_2d_barriers
   run_lean_2e_srq
   run_lean_2f_gtfast
+  run_lean_2g_elastic
   run_stage_3_workspan
   run_stage_4_pacing
   run_stage_4b_roofline
@@ -1343,6 +1385,8 @@ if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
   run_stage_5k_srq_sim
   run_stage_5l_gtfast_check
   run_stage_5m_gtfast_sim
+  run_stage_5n_elastic_check
+  run_stage_5o_elastic_sim
 else
   # Register DAG tasks in canonical display order [1/5 .. 5g/5], then execute
   # in priority order under a weighted CPU budget + bounded concurrent JVM cap.
@@ -1388,6 +1432,7 @@ else
   register_dag_task "2d_lean_barriers"   33 1 0 run_lean_2d_barriers
   register_dag_task "2e_lean_srq"        33 1 0 run_lean_2e_srq
   register_dag_task "2f_lean_gtfast"     33 1 0 run_lean_2f_gtfast
+  register_dag_task "2g_lean_elastic"    33 1 0 run_lean_2g_elastic
   register_dag_task "3_workspan_z3"      26 1 0 run_stage_3_workspan
   register_dag_task "4_pacing_des"       28 "$PACING_WEIGHT" 0 run_stage_4_pacing
   register_dag_task "4b_roofline"        27 1 0 run_stage_4b_roofline
@@ -1435,6 +1480,8 @@ else
   register_dag_task "5k_tla_srq_sim"      47 1 1 run_stage_5k_srq_sim
   register_dag_task "5l_tla_gtfast_chk"   24 1 1 run_stage_5l_gtfast_check
   register_dag_task "5m_tla_gtfast_sim"   48 1 1 run_stage_5m_gtfast_sim
+  register_dag_task "5n_tla_elastic_chk"  24 1 1 run_stage_5n_elastic_check
+  register_dag_task "5o_tla_elastic_sim"  49 1 1 run_stage_5o_elastic_sim
 
   if [[ "$DAG_COUNT" -le 0 ]]; then
     echo "ERROR: zero formal DAG tasks registered!" >&2

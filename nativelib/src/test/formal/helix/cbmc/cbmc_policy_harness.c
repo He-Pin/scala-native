@@ -88,7 +88,240 @@ static size_t nondet_size(void) { return (size_t)64U << 20; }
 #endif
 
 int main(void) {
-#if defined(HELIX_CBMC_CPU_SCALING_MODEL)
+#if defined(HELIX_CBMC_ELASTIC_PACING_MODEL)
+    // 11. Elastic Square-Wave Pacing, MemBalancer Isqrt64, Anti-Windup PI,
+    //     Redline Micro-CSet, Global Reclaim-Epoch Gate & 2-Cycle Scar Healing
+    //     (64-bit & 32-bit ILP32 bit-precise verification).
+    // Unconstrained 64-bit overflow/shift safety across all 2^64 inputs +
+    // exact floor-sqrt equivalence over [0, 65535] + 64-bit extremum squares
+    // (unbounded mathematical soundness for all Nat is proved in Lean 4).
+    uint64_t fullSymN = nondet_uint64();
+    uint64_t fullR = HelixPolicy_Isqrt64(fullSymN);
+    assert(fullR <= 0xFFFFFFFFULL);
+
+    uint64_t smallN = (uint64_t)(nondet_uint32() & 0xFFU);
+    uint64_t r = HelixPolicy_Isqrt64(smallN);
+    assert(r <= 15ULL);
+    assert((r * r) <= smallN);
+    assert(((r + 1ULL) * (r + 1ULL)) > smallN);
+
+    assert(HelixPolicy_Isqrt64(0ULL) == 0ULL);
+    assert(HelixPolicy_Isqrt64(1ULL) == 1ULL);
+    assert(HelixPolicy_Isqrt64(3ULL) == 1ULL);
+    assert(HelixPolicy_Isqrt64(4ULL) == 2ULL);
+    assert(HelixPolicy_Isqrt64(0xFFFFFFFFULL) == 0xFFFFULL);
+    assert(HelixPolicy_Isqrt64(0x100000000ULL) == 0x10000ULL);
+    assert(HelixPolicy_Isqrt64(0xFFFFFFFE00000000ULL) == 0xFFFFFFFEULL);
+    assert(HelixPolicy_Isqrt64(0xFFFFFFFE00000001ULL) == 0xFFFFFFFFULL);
+    assert(HelixPolicy_Isqrt64(UINT64_MAX - 1ULL) == 0xFFFFFFFFULL);
+    assert(HelixPolicy_Isqrt64(UINT64_MAX) == 0xFFFFFFFFULL);
+
+    // Active-window burst denominator: eliminates idle-period dilution.
+    uint64_t nowNs = nondet_uint64();
+    uint64_t lastGcNs = nondet_uint64();
+    uint64_t burstNs = nondet_uint64();
+    uint64_t minWin = nondet_uint64();
+    uint64_t actWin =
+        HelixPolicy_ActiveBurstElapsedNs(nowNs, lastGcNs, burstNs, minWin);
+    uint64_t effFloor =
+        minWin > 0ULL ? minWin : HELIX_ELASTIC_MIN_BURST_WINDOW_NS;
+    assert(actWin >= effFloor);
+    if (burstNs >= lastGcNs && nowNs >= burstNs &&
+        (nowNs - burstNs) >= effFloor) {
+        assert(actWin == (nowNs - burstNs));
+    }
+
+    // Fast-attack / peak-hold / slow-release pulse envelope + pressure
+    // collapse across full unconstrained uint64_t / uint32_t.
+    uint64_t rate0 = nondet_uint64();
+    uint64_t rate1 = nondet_uint64();
+    uint32_t holdWin = nondet_uint32();
+    uint32_t freeHostPm = nondet_uint32();
+    uint8_t dummyU8 = nondet_uint8();
+    bool dummyBool = nondet_bool();
+    size_t dummySz = nondet_size();
+    (void)dummyU8;
+    (void)dummyBool;
+    (void)dummySz;
+    HelixPulseEnvelope env = {
+        .envRateBps = rate0, .holdTicks = holdWin, .reserved0 = 0U};
+    HelixPolicy_UpdatePulseEnvelope(NULL, rate1, 3U, freeHostPm, 240U);
+    HelixPolicy_UpdatePulseEnvelope(&env, rate1, 3U, freeHostPm, 240U);
+    if (rate1 >= rate0) {
+        assert(env.envRateBps >= rate0 && env.envRateBps <= rate1);
+        assert(env.holdTicks == (freeHostPm >= 240U ? 3U : 0U));
+    } else {
+        assert(env.envRateBps >= rate1 && env.envRateBps <= rate0);
+        if (freeHostPm < 240U) {
+            assert(env.holdTicks == 0U);
+        } else if (holdWin > 0U) {
+            assert(env.envRateBps == rate0 && env.holdTicks == (holdWin - 1U));
+        }
+    }
+
+    // 4-sample rolling max (Go consMark-style conservative assist floor).
+    uint32_t s0 = nondet_uint32();
+    uint32_t s1 = nondet_uint32();
+    uint32_t s2 = nondet_uint32();
+    uint32_t s3 = nondet_uint32();
+    uint32_t rMax = HelixPolicy_RollingMax4U32(s0, s1, s2, s3);
+    assert(rMax >= s0 && rMax >= s1 && rMax >= s2 && rMax >= s3);
+    assert(rMax == s0 || rMax == s1 || rMax == s2 || rMax == s3);
+
+    // MemBalancer square-root headroom monotonicity (power-of-2 scan*target
+    // denominator avoids 64x64 divider CNF explosion) + saturation boundary
+    // proofs across 0 / UINT32_MAX / UINT64_MAX.
+    uint32_t liveOldR = 16U;
+    uint64_t promoA = (uint64_t)(nondet_uint32() & 0xFU) << 23;
+    uint64_t promoB = (uint64_t)(nondet_uint32() & 0xFU) << 23;
+    uint64_t scanBps = (uint64_t)1ULL << 20;
+    uint32_t resR = nondet_uint32();
+    uint32_t nursR = nondet_uint32();
+    uint32_t mbA = HelixPolicy_ComputeMemBalancerBaseRegions(
+        liveOldR, promoA, scanBps, 128U, resR, nursR);
+    uint32_t mbB = HelixPolicy_ComputeMemBalancerBaseRegions(
+        liveOldR, promoB, scanBps, 128U, resR, nursR);
+    if (promoA <= promoB) {
+        assert(mbA <= mbB);
+    }
+    assert(HelixPolicy_ComputeMemBalancerBaseRegions(0U, 0ULL, 0ULL, 0U, 0U,
+                                                     0U) == 0U);
+    assert(HelixPolicy_ComputeMemBalancerBaseRegions(UINT32_MAX, UINT64_MAX,
+                                                     1ULL, 1U, UINT32_MAX,
+                                                     UINT32_MAX) == UINT32_MAX);
+    assert(HelixPolicy_ComputeMemBalancerBaseRegions(
+               UINT32_MAX, UINT64_MAX, UINT64_MAX, UINT32_MAX, UINT32_MAX,
+               UINT32_MAX) == UINT32_MAX);
+
+    // Conditional-clamping anti-windup PI bounds & ceiling freeze across
+    // completely unconstrained uint32_t baseR / minR / ceilR / tcpPm / targetPm
+    // (note: only divides by constant 1000ULL, zero symbolic dividers).
+    uint32_t symBaseR = nondet_uint32();
+    int32_t piInt = nondet_int32();
+    uint32_t minR = nondet_uint32();
+    uint32_t ceilR = nondet_uint32();
+    uint32_t tcpPm = nondet_uint32();
+    uint32_t targetPm = nondet_uint32();
+    int32_t clampedInitI = piInt < HELIX_ELASTIC_PI_INTEGRAL_MIN_PM
+                               ? HELIX_ELASTIC_PI_INTEGRAL_MIN_PM
+                               : (piInt > HELIX_ELASTIC_PI_INTEGRAL_MAX_PM
+                                      ? HELIX_ELASTIC_PI_INTEGRAL_MAX_PM
+                                      : piInt);
+    int32_t piAfter = piInt;
+    uint32_t piSoft = HelixPolicy_StepElasticSoftMaxPi(&piAfter, symBaseR, minR,
+                                                       ceilR, tcpPm, targetPm);
+    uint32_t effMinR = minR > 0U ? minR : 1U;
+    uint32_t effCeilR = ceilR >= effMinR ? ceilR : effMinR;
+    assert(piSoft >= effMinR && piSoft <= effCeilR);
+    assert(piAfter >= HELIX_ELASTIC_PI_INTEGRAL_MIN_PM &&
+           piAfter <= HELIX_ELASTIC_PI_INTEGRAL_MAX_PM);
+    if (piSoft == effCeilR && tcpPm > 1000U) {
+        assert(piAfter <= clampedInitI);
+    }
+
+    // Pressure zone, 1-ns pressure gauge, Redline micro-CSet zero-abort cap.
+    uint32_t freeR = nondet_uint32();
+    uint32_t growR = nondet_uint32();
+    HelixPressureZone zone =
+        HelixPolicy_ClassifyPressureZone(freeR, resR, nursR, growR);
+    if (growR == 0U && (uint64_t)freeR <= ((uint64_t)resR * 2ULL)) {
+        assert(zone == HELIX_PRESSURE_REDLINE);
+    } else if ((uint64_t)freeR <= ((uint64_t)resR + (uint64_t)nursR)) {
+        assert(zone == HELIX_PRESSURE_YELLOW);
+    } else {
+        assert(zone == HELIX_PRESSURE_GREEN);
+    }
+
+    uint32_t gaugeCap = 1U << (nondet_uint32() & 15U);
+    uint32_t gaugeComm = nondet_uint32() & (gaugeCap - 1U);
+    uint32_t gaugeFree = nondet_uint32() & gaugeCap;
+    uint32_t gaugeRes = 1U << (nondet_uint32() & 7U);
+    uint32_t pressPm = HelixPolicy_ComputeMemoryPressurePermille(
+        gaugeComm, gaugeCap, gaugeFree, gaugeRes);
+    assert(pressPm <= 1000U);
+    uint32_t pressCeilPm = HelixPolicy_ComputeMemoryPressurePermille(
+        gaugeCap, gaugeCap, gaugeFree, gaugeRes);
+    assert(pressCeilPm <= 1000U);
+    if (gaugeFree <= gaugeRes) {
+        assert(pressCeilPm == 1000U);
+    } else if ((uint64_t)gaugeFree <= ((uint64_t)gaugeRes * 2ULL)) {
+        assert(pressCeilPm >= 900U && pressCeilPm <= 1000U);
+    }
+    assert(HelixPolicy_ComputeMemoryPressurePermille(0U, 0U, 0U, 0U) == 0U);
+    assert(HelixPolicy_ComputeMemoryPressurePermille(UINT32_MAX, UINT32_MAX, 0U,
+                                                     UINT32_MAX) == 1000U);
+
+    uint32_t csetCapRed = HelixPolicy_ComputeElasticYoungCSetCap(
+        HELIX_PRESSURE_REDLINE, freeR, resR, targetPm);
+    uint32_t csetCap512 =
+        HelixPolicy_ComputeElasticYoungCSetCap(zone, freeR, resR, 512U);
+    uint32_t csetCap256 =
+        HelixPolicy_ComputeElasticYoungCSetCap(zone, freeR, resR, 256U);
+    uint32_t usable = freeR > resR ? (freeR - resR) : 0U;
+    assert(csetCapRed == usable);
+    if (usable == 0U) {
+        assert(csetCap512 == 0U && csetCap256 == 0U);
+    } else if (zone == HELIX_PRESSURE_REDLINE) {
+        assert(csetCap512 == usable && csetCap256 == usable);
+    } else {
+        assert(csetCap512 >= usable && csetCap256 >= csetCap512);
+    }
+
+    // Global reclaimProgressEpoch forward-progress escalation gate.
+    HelixAllocEscalationInput escIn = {
+        .entryOldTarget = rate0,
+        .curOldGcCount = rate1,
+        .stalls = holdWin,
+        .activeStripes = (resR & 31U),
+        .oldR = liveOldR,
+        .gcActiveOrPending = (uint8_t)(freeHostPm & 1U),
+        .forcedOldThisAlloc = (uint8_t)((freeHostPm >> 1) & 1U),
+        .hasUsableRecycledGaps = (uint8_t)((freeHostPm >> 2) & 1U),
+        .repeatedZeroReclaimOld = (uint8_t)((freeHostPm >> 3) & 1U),
+    };
+    assert(HelixPolicy_ChooseElasticAllocEscalation(NULL, lastGcNs, nowNs) ==
+           HELIX_ESCALATE_FULL_STW);
+    HelixAllocEscalationAction elAct =
+        HelixPolicy_ChooseElasticAllocEscalation(&escIn, lastGcNs, nowNs);
+    if (nowNs > lastGcNs) {
+        assert(elAct != HELIX_ESCALATE_FULL_STW);
+    } else {
+        assert(elAct == HelixPolicy_ChooseAllocEscalation(&escIn));
+    }
+
+    // 2-cycle clean snap-back scar healing (power-of-2 csetBytes = 8 * 256KiB).
+    const size_t fixedRegSz = (size_t)256U << 10;
+    uint32_t initStreak = holdWin & 7U;
+    uint32_t cleanStreak = initStreak;
+    uint32_t stalledCnt = resR & 3U;
+    uint32_t pinnedCnt = nursR & 1U;
+    uint64_t copiedBytes = (uint64_t)(s0 & 7U) * (uint64_t)fixedRegSz;
+    uint32_t instSurvPm = 0U;
+    uint64_t nextEwma = 0ULL;
+    uint64_t nextPeak = 0ULL;
+    uint64_t prevEwma = (uint64_t)(s1 & 511U);
+    uint64_t prevPeak = (uint64_t)(s2 & 1023U);
+    if (prevPeak > 1000ULL) {
+        prevPeak = 1000ULL;
+    }
+    HelixPolicy_UpdateYoungSurvivalMetricsElastic(
+        4ULL, prevEwma, prevPeak, &cleanStreak, stalledCnt, 8U, fixedRegSz,
+        copiedBytes, pinnedCnt, 8ULL * (uint64_t)fixedRegSz, &instSurvPm,
+        &nextEwma, &nextPeak);
+    assert(instSurvPm <= 1000U && nextEwma <= 1000ULL && nextPeak <= 1000ULL);
+    if (pinnedCnt != 0U) {
+        assert(instSurvPm == 1000U && nextPeak == 1000ULL && cleanStreak == 0U);
+    } else if (stalledCnt == 0U && ((uint64_t)instSurvPm * 2ULL) < prevPeak &&
+               initStreak >= 1U) {
+        assert(cleanStreak >= 2U);
+        assert(nextPeak <= ((prevPeak + (uint64_t)instSurvPm) >> 1));
+    }
+
+#ifdef HELIX_CBMC_BROKEN_MODEL
+    assert(zone != HELIX_PRESSURE_REDLINE);
+#endif
+
+#elif defined(HELIX_CBMC_CPU_SCALING_MODEL)
     // 10. Continuous CPU-Capacity, Container-Quota & Oversubscription Scaling
     //     Engine (Laws 0-8): bit-precise 64-bit & 32-bit verification of zero
     //     overflow, exact bounds, monotonicity, personal-device zero-penalty

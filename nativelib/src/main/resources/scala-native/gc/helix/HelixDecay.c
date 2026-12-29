@@ -1332,6 +1332,20 @@ uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap) {
         heap->platform, heap->powerMode == HELIX_POWER_MODE_ECO, usedR, minKeep,
         softCeiling, curCommHint, freeHostPm,
         HELIX_GOOD_NEIGHBOR_FREE_PERMILLE);
+    // Preserve warm committed regions across short inter-pulse square-wave
+    // valleys while pulseHoldTicks > 0 and host/container RAM is comfortable.
+    if (HelixMemoryControl_PulseHoldTicks(&heap->memCtrl) > 0U &&
+        freeHostPm >= HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE &&
+        heap->powerMode != HELIX_POWER_MODE_ECO) {
+        uint32_t holdFloor = atomic_load_explicit(&heap->memCtrl.softMaxRegions,
+                                                  memory_order_relaxed);
+        if (softCeiling > 0U && holdFloor > softCeiling) {
+            holdFloor = softCeiling;
+        }
+        if (holdFloor > target) {
+            target = holdFloor;
+        }
+    }
 
     // Phase 1: Unlink contiguous FREE tail regions from freeHot/ColdBitmaps
     // under regionLock and mark them RECLAIMING without lowering

@@ -742,6 +742,7 @@ typedef struct HelixHeap {
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t youngAllocatedRegions;
     atomic_uint_fast64_t lastYoungAllocatedRegions;
     _Atomic(uint32_t) lastYoungPostRegions;
+    atomic_uint_fast64_t youngBurstStartNs;
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t promotionRateBps;
     atomic_uint_fast64_t estimatedOldGcNs;
     // End of the last Old GC (0 before the first one), and the time at which
@@ -761,6 +762,9 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t youngAllocRateBps;
     atomic_uint_fast64_t estimatedYoungGcNs;
     atomic_uint_fast64_t maxRecentYoungGcNs;
+    atomic_uint_fast64_t oldScanRateBps;
+    atomic_uint_fast64_t reclaimProgressEpoch;
+    _Atomic(uint32_t) youngCleanLowSurvStreak;
     // Caffeine WindowClimber-inspired fixed-point Young-ratio hill climber:
     // `youngClimber` is mutated exclusively inside Finish-Young STW (and reset
     // in Init/Shutdown/AfterForkChild); its bounded [-150, +150] permille

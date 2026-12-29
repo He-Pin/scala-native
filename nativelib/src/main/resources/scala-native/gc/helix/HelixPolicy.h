@@ -637,6 +637,89 @@ bool HelixPolicy_ShouldIncludeNumaNode(uint8_t resolvedMode,
                                        uint32_t usableAffinityCpus,
                                        bool hasAffinity);
 
+// =============================================================================
+// Elastic Square-Wave Pacing, MemBalancer PI & Redline Backpressure Policy
+// =============================================================================
+// Clean-room Apache-2.0 pure policy layer combining:
+//   - MMTk MemBalancer (MIT/Apache-2.0) integer square-root heap headroom law,
+//   - Go GC Pacer (BSD-3-Clause) active-window burst rate & 4-cycle consMark
+//     rolling maximum,
+//   - .NET DATAS (MIT) stall-inclusive TCP feedback with conditional-clamping
+//     anti-windup PI,
+//   - Three-zone elastic backpressure (GREEN / YELLOW / REDLINE) with Redline
+//     1000-permille worst-case Young CSet cap, global reclaimProgressEpoch
+//     forward-progress escalation gate, and 2-cycle clean scar healing.
+
+#define HELIX_PULSE_DEFAULT_HOLD_TICKS 3U
+#define HELIX_ELASTIC_PI_INTEGRAL_MIN_PM (-250)
+#define HELIX_ELASTIC_PI_INTEGRAL_MAX_PM 500
+#define HELIX_ELASTIC_MIN_BURST_WINDOW_NS 100000ULL
+
+typedef enum HelixPressureZone {
+    HELIX_PRESSURE_GREEN = 0,
+    HELIX_PRESSURE_YELLOW = 1,
+    HELIX_PRESSURE_REDLINE = 2
+} HelixPressureZone;
+
+typedef struct HelixPulseEnvelope {
+    uint64_t envRateBps;
+    uint32_t holdTicks;
+    uint32_t reserved0;
+} HelixPulseEnvelope;
+
+_Static_assert(sizeof(HelixPulseEnvelope) == 16U,
+               "HelixPulseEnvelope ABI size drift");
+
+uint64_t HelixPolicy_Isqrt64(uint64_t n);
+
+uint64_t HelixPolicy_ActiveBurstElapsedNs(uint64_t nowNs, uint64_t lastGcEndNs,
+                                          uint64_t burstStartNs,
+                                          uint64_t minWindowNs);
+
+void HelixPolicy_UpdatePulseEnvelope(HelixPulseEnvelope *env,
+                                     uint64_t instRateBps,
+                                     uint32_t holdWindowTicks,
+                                     uint32_t freeHostMemPermille,
+                                     uint32_t muzzyBypassFloorPm);
+
+uint32_t HelixPolicy_RollingMax4U32(uint32_t s0, uint32_t s1, uint32_t s2,
+                                    uint32_t s3);
+
+uint32_t HelixPolicy_ComputeMemBalancerBaseRegions(
+    uint32_t liveOldR, uint64_t envPromoBps, uint64_t oldScanRateBps,
+    uint32_t targetCpuPermille, uint32_t reserveR, uint32_t nurseryR);
+
+uint32_t HelixPolicy_StepElasticSoftMaxPi(
+    int32_t *ioIntegralPermille, uint32_t baseRegions, uint32_t minRegions,
+    uint32_t ceilingRegions, uint32_t tcpPermille, uint32_t targetPermille);
+
+HelixPressureZone HelixPolicy_ClassifyPressureZone(uint32_t freeR,
+                                                   uint32_t reserveR,
+                                                   uint32_t runwayR,
+                                                   uint32_t growableR);
+
+uint32_t HelixPolicy_ComputeMemoryPressurePermille(uint32_t committedR,
+                                                   uint32_t maxEffectiveR,
+                                                   uint32_t freeR,
+                                                   uint32_t reserveR);
+
+uint32_t HelixPolicy_ComputeElasticYoungCSetCap(HelixPressureZone zone,
+                                                uint32_t freeR,
+                                                uint32_t reserveR,
+                                                uint32_t estSurvPermille);
+
+HelixAllocEscalationAction
+HelixPolicy_ChooseElasticAllocEscalation(const HelixAllocEscalationInput *in,
+                                         uint64_t entryReclaimEpoch,
+                                         uint64_t curReclaimEpoch);
+
+void HelixPolicy_UpdateYoungSurvivalMetricsElastic(
+    uint64_t prevYoungCount, uint64_t prevEwma, uint64_t prevPeak,
+    uint32_t *ioCleanLowStreak, uint32_t stalledMutators, uint32_t csetCount,
+    size_t regionSize, uint64_t copiedBytes, uint32_t emergencyPinnedYoung,
+    uint64_t emergencyPinnedUsedBytes, uint32_t *outInstPermille,
+    uint64_t *outNextEwma, uint64_t *outNextPeak);
+
 #ifndef HELIX_POLICY_NO_GROUPING
 // Flat C ABI wrappers directly invoking production `HelixGrouping.c` so Python
 // `ctypes` tests execute the exact compiled grouping implementation.

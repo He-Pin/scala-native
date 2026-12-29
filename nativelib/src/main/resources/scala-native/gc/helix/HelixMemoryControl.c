@@ -708,6 +708,16 @@ uint32_t HelixMemoryControl_ComputeGrowRegions(const HelixGrowInput *in) {
         if (growBy > ceiling - cur) {
             growBy = ceiling - cur;
         }
+    } else if (cur < ceiling &&
+               in->freeHostMemPermille >= HELIX_GOOD_NEIGHBOR_FREE_PERMILLE &&
+               in->youngAllocRateBps >=
+                   ((uint64_t)HELIX_STARTUP_BURST_VELOCITY_BPS * 2ULL)) {
+        // Runtime square-wave pulse fast-attack (+50% up to 256 MiB maxStep)
+        // when multi-GB/s bursts arrive well after startup (youngGcCount > 2).
+        growBy = (cur >> 1) >= 4U ? (cur >> 1) : 4U;
+        if (growBy > ceiling - cur) {
+            growBy = ceiling - cur;
+        }
     } else {
         // Steady-state or post-softMax emergency growth: gentle +25%.
         growBy = cur >> 2;
@@ -1831,7 +1841,17 @@ void HelixMemoryControl_InitFromEnv(HelixHeap *heap) {
     atomic_init(&mc->gcCpuTimeNs, 0ULL);
     atomic_init(&mc->lastControlWallNs, nowNs);
     atomic_init(&mc->lastControlGcCpuNs, 0ULL);
+    atomic_init(&mc->lastControlStallNs, 0ULL);
     atomic_init(&mc->controlMetricsBusy, false);
+    atomic_init(&mc->allocEnvRateBps, 0ULL);
+    atomic_init(&mc->promoEnvRateBps, 0ULL);
+    atomic_init(&mc->pulseHoldTicks, 0U);
+    atomic_init(&mc->piIntegralPermille, 0);
+    for (int ci = 0; ci < 4; ci++) {
+        atomic_init(&mc->consMarkRingPm[ci], 250U);
+    }
+    atomic_init(&mc->consMarkRingIdx, 0U);
+    atomic_init(&mc->memoryPressurePermille, 0U);
     atomic_init(&mc->lastSoftMaxOldGcCount, UINT64_MAX);
     atomic_init(&mc->softMaxOldRetryMinRegions, 0U);
     atomic_init(&mc->pretouchedRegions, 0ULL);
@@ -1915,7 +1935,10 @@ void HelixMemoryControl_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&mc->gcCpuTimeNs, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&mc->lastControlWallNs, nowNs, memory_order_relaxed);
     atomic_store_explicit(&mc->lastControlGcCpuNs, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&mc->lastControlStallNs, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&mc->controlMetricsBusy, false, memory_order_relaxed);
+    atomic_store_explicit(&mc->pulseHoldTicks, 0U, memory_order_relaxed);
+    atomic_store_explicit(&mc->piIntegralPermille, 0, memory_order_relaxed);
     atomic_store_explicit(&mc->cpuOversubBusy, false, memory_order_relaxed);
     atomic_store_explicit(&mc->oversubPenaltyPermille, 0U,
                           memory_order_relaxed);
@@ -2179,15 +2202,31 @@ void HelixMemoryControl_OnGcCycleEnd(HelixHeap *heap, bool isOldGc,
                     ? ((curCpuNs > prevCpuNs) ? (curCpuNs - prevCpuNs) : 0ULL)
                     : cycleWallNs;
 
-            // Law 3 (Fractional-Core-Exact GC CPU Intensity):
-            // Measure GC CPU share against `min(activeMutators, m_eff / 1000)`
-            // so 0.25 vCPU containers and oversubscribed hosts see their true
-            // GC CPU fraction and auto-expand `softMaxRegions` within safe RAM.
+            // Law 3 + Stall-Inclusive TCP (.NET DATAS MIT inspired):
+            // Measure GC CPU + per-mutator allocation-stall wall time against
+            // `min(activeMutators, m_eff / 1000)` so overload stalls drive
+            // elastic soft-max expansion immediately without blind spots.
+            uint64_t curStallNs = atomic_load_explicit(&heap->allocStallTotalNs,
+                                                       memory_order_relaxed);
+            uint64_t prevStallNs = atomic_load_explicit(&mc->lastControlStallNs,
+                                                        memory_order_relaxed);
+            if (curStallNs > prevStallNs) {
+                atomic_store_explicit(&mc->lastControlStallNs, curStallNs,
+                                      memory_order_relaxed);
+            }
+            uint64_t deltaStallNs =
+                curStallNs > prevStallNs ? (curStallNs - prevStallNs) : 0ULL;
             size_t mutCount = atomic_load_explicit(&heap->lastStwMutatorCount,
                                                    memory_order_relaxed);
+            uint64_t normStallNs = mutCount > 1U
+                                       ? (deltaStallNs / (uint64_t)mutCount)
+                                       : deltaStallNs;
+            uint64_t tcpWorkNs = (UINT64_MAX - deltaCpuNs < normStallNs)
+                                     ? UINT64_MAX
+                                     : (deltaCpuNs + normStallNs);
             uint32_t effCpuMilli = HelixMemoryControl_EffectiveCpuMilli(mc);
             uint32_t instPm = HelixPolicy_ComputeGcIntensityPermille(
-                deltaCpuNs, deltaWallNs, mutCount, effCpuMilli);
+                tcpWorkNs, deltaWallNs, mutCount, effCpuMilli);
             uint32_t prevEwma = atomic_load_explicit(
                 &mc->gcCpuIntensityPermille, memory_order_relaxed);
             nextEwma = (prevEwma == 0U)
@@ -2240,13 +2279,73 @@ void HelixMemoryControl_OnGcCycleEnd(HelixHeap *heap, bool isOldGc,
         .isOldGc = isOldGc ? 1U : 0U,
         .isIdleTick = 0U,
     };
+    // Combine baseline heuristic with MemBalancer square-root headroom +
+    // conditional-clamping anti-windup PI and peak-hold inter-pulse valley
+    // protection when host/container RAM is healthy.
+    uint32_t liveOldR =
+        atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
+        atomic_load_explicit(&heap->humongousRegionCount, memory_order_relaxed);
+    uint32_t nurseryR =
+        atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
+    if (reclaimedRegions > nurseryR) {
+        nurseryR = reclaimedRegions;
+    }
+    uint32_t reserveR = HelixHeap_MinFreeReserveRegions(heap);
+    uint64_t envPromoBps =
+        atomic_load_explicit(&mc->promoEnvRateBps, memory_order_relaxed);
+    uint64_t rawPromoBps =
+        atomic_load_explicit(&heap->promotionRateBps, memory_order_relaxed);
+    if (rawPromoBps > envPromoBps) {
+        envPromoBps = rawPromoBps;
+    }
+    uint64_t oldScanBps =
+        atomic_load_explicit(&heap->oldScanRateBps, memory_order_relaxed);
+    uint32_t mbBaseR = HelixPolicy_ComputeMemBalancerBaseRegions(
+        liveOldR, envPromoBps, oldScanBps, sIn.targetIntensityPermille,
+        reserveR, nurseryR);
+    uint32_t initEffCeiling =
+        (sIn.maxRegions > 0U && sIn.maxRegions < sIn.softMaxCeiling)
+            ? sIn.maxRegions
+            : sIn.softMaxCeiling;
+    int32_t piInt =
+        atomic_load_explicit(&mc->piIntegralPermille, memory_order_relaxed);
+    uint32_t piTargetR =
+        HelixPolicy_StepElasticSoftMaxPi(&piInt, mbBaseR, minR, initEffCeiling,
+                                         nextEwma, sIn.targetIntensityPermille);
+    atomic_store_explicit(&mc->piIntegralPermille, piInt, memory_order_relaxed);
+    uint32_t holdTicks =
+        atomic_load_explicit(&mc->pulseHoldTicks, memory_order_relaxed);
+    if (freeHostPm < HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE && holdTicks > 0U) {
+        atomic_store_explicit(&mc->pulseHoldTicks, 0U, memory_order_relaxed);
+        holdTicks = 0U;
+    }
+    bool meaningfulPiUtil =
+        ((uint64_t)peakUsed * 8ULL >= (uint64_t)committed * 3ULL);
+
     uint32_t curSoftMax =
         atomic_load_explicit(&mc->softMaxRegions, memory_order_acquire);
     uint32_t nextSoftMax;
     for (;;) {
         sIn.curSoftMax = curSoftMax;
         sIn.softMaxCeiling = HelixMemoryControl_SoftMaxCeiling(mc);
+        uint32_t effCeiling =
+            (sIn.maxRegions > 0U && sIn.maxRegions < sIn.softMaxCeiling)
+                ? sIn.maxRegions
+                : sIn.softMaxCeiling;
         nextSoftMax = HelixMemoryControl_ComputeNextSoftMaxRegions(&sIn);
+        if (freeHostPm >= HELIX_GOOD_NEIGHBOR_FREE_PERMILLE) {
+            uint32_t clampedPi =
+                piTargetR > effCeiling ? effCeiling : piTargetR;
+            if (clampedPi > nextSoftMax && meaningfulPiUtil &&
+                nextEwma > sIn.targetIntensityPermille) {
+                nextSoftMax = clampedPi;
+            }
+            if (holdTicks > 0U &&
+                freeHostPm >= HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE &&
+                nextSoftMax < curSoftMax && curSoftMax <= effCeiling) {
+                nextSoftMax = curSoftMax;
+            }
+        }
         if (nextSoftMax == curSoftMax) {
             break;
         }
@@ -2256,6 +2355,17 @@ void HelixMemoryControl_OnGcCycleEnd(HelixHeap *heap, bool isOldGc,
             break;
         }
     }
+    uint32_t freePost =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+    uint32_t maxEffR =
+        sIn.softMaxCeiling > 0U && sIn.softMaxCeiling < heap->maxRegions
+            ? sIn.softMaxCeiling
+            : heap->maxRegions;
+    atomic_store_explicit(
+        &mc->memoryPressurePermille,
+        HelixPolicy_ComputeMemoryPressurePermille(
+            HelixHeap_CommittedRegions(heap), maxEffR, freePost, reserveR),
+        memory_order_relaxed);
 
     // Proactively expand committed regions right outside STW on Young GC ONLY
     // when this cycle actively raised softMaxRegions above both curSoftMax and
@@ -2320,13 +2430,29 @@ void HelixMemoryControl_OnIdleTick(HelixHeap *heap) {
         .isOldGc = 0U,
         .isIdleTick = 1U,
     };
+    uint32_t holdTicks =
+        atomic_load_explicit(&mc->pulseHoldTicks, memory_order_relaxed);
+    bool holdValley = false;
+    if (freeHostPm < HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE) {
+        if (holdTicks > 0U) {
+            atomic_store_explicit(&mc->pulseHoldTicks, 0U,
+                                  memory_order_relaxed);
+        }
+    } else if (holdTicks > 0U) {
+        atomic_store_explicit(&mc->pulseHoldTicks, holdTicks - 1U,
+                              memory_order_relaxed);
+        holdValley = true;
+    }
     uint32_t curSoftMax =
         atomic_load_explicit(&mc->softMaxRegions, memory_order_acquire);
     uint32_t nextSoftMax;
     for (;;) {
         sIn.curSoftMax = curSoftMax;
         sIn.softMaxCeiling = HelixMemoryControl_SoftMaxCeiling(mc);
-        nextSoftMax = HelixMemoryControl_ComputeNextSoftMaxRegions(&sIn);
+        nextSoftMax =
+            holdValley ? (curSoftMax > sIn.softMaxCeiling ? sIn.softMaxCeiling
+                                                          : curSoftMax)
+                       : HelixMemoryControl_ComputeNextSoftMaxRegions(&sIn);
         if (nextSoftMax == curSoftMax) {
             break;
         }
@@ -2336,6 +2462,17 @@ void HelixMemoryControl_OnIdleTick(HelixHeap *heap) {
             break;
         }
     }
+    uint32_t freeIdle =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+    uint32_t maxEffIdle =
+        sIn.softMaxCeiling > 0U && sIn.softMaxCeiling < heap->maxRegions
+            ? sIn.softMaxCeiling
+            : heap->maxRegions;
+    atomic_store_explicit(&mc->memoryPressurePermille,
+                          HelixPolicy_ComputeMemoryPressurePermille(
+                              committed, maxEffIdle, freeIdle,
+                              HelixHeap_MinFreeReserveRegions(heap)),
+                          memory_order_relaxed);
 
     bool youngIdle =
         !atomic_load_explicit(&heap->youngGcActive, memory_order_acquire);

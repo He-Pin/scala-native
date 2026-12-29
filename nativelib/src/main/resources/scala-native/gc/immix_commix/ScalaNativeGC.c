@@ -103,6 +103,8 @@ bool scalanative_GC_get_alloc_stall_summary(uint64_t *outFields,
     return false;
 }
 
+uint32_t scalanative_GC_get_memory_pressure_permille(void) { return 0U; }
+
 bool scalanative_GC_get_pause_info(size_t recentIndex, uint64_t *outFields,
                                    size_t fieldCount) {
     (void)recentIndex;

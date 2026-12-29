@@ -77,7 +77,16 @@ typedef struct HelixMemoryController {
     _Atomic(uint64_t) gcCpuTimeNs;
     _Atomic(uint64_t) lastControlWallNs;
     _Atomic(uint64_t) lastControlGcCpuNs;
+    _Atomic(uint64_t) lastControlStallNs;
     _Atomic(bool) controlMetricsBusy;
+    // Elastic square-wave pulse envelope & anti-windup PI state.
+    _Atomic(uint64_t) allocEnvRateBps;
+    _Atomic(uint64_t) promoEnvRateBps;
+    _Atomic(uint32_t) pulseHoldTicks;
+    _Atomic(int32_t) piIntegralPermille;
+    _Atomic(uint32_t) consMarkRingPm[4];
+    _Atomic(uint32_t) consMarkRingIdx;
+    _Atomic(uint32_t) memoryPressurePermille;
     // Per-Old-cycle latch + post-Old-GC retry watermark preventing
     // back-to-back soft-max overshoot Old GC storms when the live Old set
     // legitimately exceeds softMaxCeiling or sits below baseDyn (`oldMinR=0`).
@@ -166,6 +175,23 @@ HelixMemoryControl_OversubPenaltyPermille(const HelixMemoryController *mc) {
     }
     return atomic_load_explicit(&mc->oversubPenaltyPermille,
                                 memory_order_relaxed);
+}
+
+static inline uint32_t
+HelixMemoryControl_MemoryPressurePermille(const HelixMemoryController *mc) {
+    if (mc == NULL) {
+        return 0U;
+    }
+    return atomic_load_explicit(&mc->memoryPressurePermille,
+                                memory_order_relaxed);
+}
+
+static inline uint32_t
+HelixMemoryControl_PulseHoldTicks(const HelixMemoryController *mc) {
+    if (mc == NULL) {
+        return 0U;
+    }
+    return atomic_load_explicit(&mc->pulseHoldTicks, memory_order_relaxed);
 }
 
 static inline uint32_t

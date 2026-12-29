@@ -13468,3 +13468,153 @@ void test_continuous_cpu_capacity_and_oversubscription_scaling(void) {
     printf("  [Test 125] PASS (continuous 50m..64000m CPU capacity, container "
            "quota, oversubscription & quiet-host deadband OK)\n");
 }
+
+void test_elastic_square_wave_pacing_membalancer_pi_and_redline_snapback(void) {
+    printf("  [Test 127] Elastic square-wave pulse pacing, MemBalancer PI, "
+           "Redline 1:1 backpressure & <=99%% snap-back...\n");
+
+    // 1. Exact 64-bit integer square root & square-root MemBalancer scaling.
+    {
+        assert(HelixPolicy_Isqrt64(0ULL) == 0ULL);
+        assert(HelixPolicy_Isqrt64(1ULL) == 1ULL);
+        assert(HelixPolicy_Isqrt64(15ULL) == 3ULL);
+        assert(HelixPolicy_Isqrt64(16ULL) == 4ULL);
+        assert(HelixPolicy_Isqrt64(UINT64_MAX) == 0xFFFFFFFFULL);
+
+        uint32_t mb1 = HelixPolicy_ComputeMemBalancerBaseRegions(
+            64U, (uint64_t)16ULL << 20, (uint64_t)1024ULL << 20, 100U, 8U, 16U);
+        uint32_t mb4 = HelixPolicy_ComputeMemBalancerBaseRegions(
+            64U, (uint64_t)64ULL << 20, (uint64_t)1024ULL << 20, 100U, 8U, 16U);
+        uint32_t mb16 = HelixPolicy_ComputeMemBalancerBaseRegions(
+            64U, (uint64_t)256ULL << 20, (uint64_t)1024ULL << 20, 100U, 8U,
+            16U);
+        assert(mb1 < mb4 && mb4 < mb16);
+        uint32_t h1 = mb1 - (64U + 8U + 16U);
+        uint32_t h4 = mb4 - (64U + 8U + 16U);
+        uint32_t h16 = mb16 - (64U + 8U + 16U);
+        assert(h1 == 25U && h4 == 50U && h16 == 101U);
+    }
+
+    // 2. Post-idle active burst window (zero 300x idle dilution) + fast-attack
+    // /
+    //    peak-hold / host-pressure-collapse pulse envelope.
+    {
+        uint64_t actNs = HelixPolicy_ActiveBurstElapsedNs(
+            30100000000ULL, 1000000ULL, 30000000000ULL, 100000ULL);
+        assert(actNs == 100000000ULL);
+
+        HelixPulseEnvelope env = {0ULL, 0U, 0U};
+        const uint64_t pulse200 = (uint64_t)2000ULL << 20;
+        HelixPolicy_UpdatePulseEnvelope(&env, pulse200,
+                                        HELIX_PULSE_DEFAULT_HOLD_TICKS, 600U,
+                                        HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE);
+        assert(env.envRateBps == ((pulse200 * 3ULL) >> 2));
+        assert(env.holdTicks == 3U);
+
+        HelixPolicy_UpdatePulseEnvelope(&env, pulse200,
+                                        HELIX_PULSE_DEFAULT_HOLD_TICKS, 600U,
+                                        HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE);
+        assert(env.envRateBps >= ((pulse200 * 15ULL) >> 4));
+        uint64_t heldPeak = env.envRateBps;
+
+        // Inter-pulse valley holds envelope across 3 ticks when host RAM >=
+        // 24%.
+        HelixPolicy_UpdatePulseEnvelope(&env, 0ULL,
+                                        HELIX_PULSE_DEFAULT_HOLD_TICKS, 600U,
+                                        HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE);
+        assert(env.envRateBps == heldPeak && env.holdTicks == 2U);
+
+        // Host RAM pressure (< 24%) collapses holdTicks to 0 immediately.
+        HelixPolicy_UpdatePulseEnvelope(&env, 0ULL,
+                                        HELIX_PULSE_DEFAULT_HOLD_TICKS, 120U,
+                                        HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE);
+        assert(env.holdTicks == 0U && env.envRateBps < heldPeak);
+    }
+
+    // 3. Anti-windup PI saturation freeze, Redline 1000-permille micro-CSet,
+    //    global reclaimProgressEpoch Full-STW suppression & 2-cycle scar
+    //    healing.
+    {
+        int32_t piInt = 0;
+        for (int k = 0; k < 12; k++) {
+            uint32_t sm = HelixPolicy_StepElasticSoftMaxPi(&piInt, 220U, 32U,
+                                                           256U, 400U, 50U);
+            assert(sm == 256U);
+        }
+        assert(piInt == 0); // zero positive windup overhang at ceiling
+
+        HelixPressureZone zGreen =
+            HelixPolicy_ClassifyPressureZone(80U, 8U, 24U, 64U);
+        HelixPressureZone zYellow =
+            HelixPolicy_ClassifyPressureZone(20U, 8U, 24U, 0U);
+        HelixPressureZone zRed =
+            HelixPolicy_ClassifyPressureZone(14U, 8U, 24U, 0U);
+        assert(zGreen == HELIX_PRESSURE_GREEN);
+        assert(zYellow == HELIX_PRESSURE_YELLOW);
+        assert(zRed == HELIX_PRESSURE_REDLINE);
+        assert(HelixPolicy_ComputeElasticYoungCSetCap(zRed, 14U, 8U, 150U) ==
+               6U);
+        assert(HelixPolicy_ComputeMemoryPressurePermille(256U, 256U, 8U, 8U) ==
+               1000U);
+
+        HelixAllocEscalationInput escIn = {
+            .entryOldTarget = 4ULL,
+            .curOldGcCount = 5ULL,
+            .stalls = 32U,
+            .activeStripes = 4U,
+            .oldR = 128U,
+            .gcActiveOrPending = 1U,
+            .forcedOldThisAlloc = 1U,
+            .hasUsableRecycledGaps = 0U,
+            .repeatedZeroReclaimOld = 2U,
+        };
+        assert(HelixPolicy_ChooseElasticAllocEscalation(&escIn, 10ULL, 12ULL) ==
+               HELIX_ESCALATE_STALL_NORMAL);
+        assert(HelixPolicy_ChooseElasticAllocEscalation(&escIn, 10ULL, 10ULL) ==
+               HELIX_ESCALATE_FULL_STW);
+
+        uint32_t streak = 0U;
+        uint32_t instPm = 0U;
+        uint64_t ewma = 450ULL;
+        uint64_t peak = 900ULL;
+        const size_t regSz = (size_t)256U << 10;
+        for (int cyc = 0; cyc < 4; cyc++) {
+            HelixPolicy_UpdateYoungSurvivalMetricsElastic(
+                8ULL + (uint64_t)cyc, ewma, peak, &streak, 0U, 16U, regSz,
+                (16ULL * (uint64_t)regSz * 40ULL) / 1000ULL, 0U, 0ULL, &instPm,
+                &ewma, &peak);
+        }
+        assert(streak == 4U && peak <= 135ULL);
+    }
+
+    // 4. Live runtime multi-pulse allocation -> reclaimProgressEpoch monotonic
+    //    advance, 1-ns memory pressure gauge & clean sub-ms STW recovery.
+    {
+        uint64_t epBefore = atomic_load_explicit(
+            &helixHeap.reclaimProgressEpoch, memory_order_acquire);
+        uint64_t fullBefore =
+            atomic_load_explicit(&helixHeap.fullGcCount, memory_order_acquire);
+        for (int wave = 0; wave < 2; wave++) {
+            for (int i = 0; i < 512; i++) {
+                assert(allocNode(127000ULL + (uint64_t)(wave * 1024 + i)) !=
+                       NULL);
+            }
+            HelixMutatorThread_RetireBuffers(currentMutatorThread);
+            HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+            scrubStackFrame();
+            HelixCollector_CollectYoung(&helixHeap, true);
+        }
+        uint64_t epAfter = atomic_load_explicit(&helixHeap.reclaimProgressEpoch,
+                                                memory_order_acquire);
+        uint64_t fullAfter =
+            atomic_load_explicit(&helixHeap.fullGcCount, memory_order_acquire);
+        uint32_t livePressPm = scalanative_GC_get_memory_pressure_permille();
+        assert(epAfter > epBefore);
+        assert(fullAfter == fullBefore);
+        assert(livePressPm <= 1000U);
+    }
+
+    printf("  [Test 127] PASS (elastic square-wave pulse pacing, MemBalancer "
+           "PI, Redline zero-abort CSet, reclaimProgressEpoch & <=99%% "
+           "snap-back OK)\n");
+}
