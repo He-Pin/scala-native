@@ -74,12 +74,41 @@ int scalanative_deflate(z_streamp strm, int flush) {
     return deflate(strm, flush);
 }
 
+// PITFALL: Bind `next_in`/`next_out` inside C and clear them to Z_NULL before
+// returning. Writing a managed-heap `Ptr` directly into off-heap `z_stream`
+// from Scala triggers Helix's `emitOffHeapRawPtrStorePin`
+// (`scalanative_GC_helix_pin_raw_ptr`), permanently pinning every gzip buffer
+// region even when the caller holds `GC.pinScoped`.
+int scalanative_deflate_scoped(z_streamp strm, Bytef *next_in, uInt avail_in,
+                               Bytef *next_out, uInt avail_out, int flush) {
+    strm->next_in = next_in;
+    strm->avail_in = avail_in;
+    strm->next_out = next_out;
+    strm->avail_out = avail_out;
+    int err = deflate(strm, flush);
+    strm->next_in = Z_NULL;
+    strm->next_out = Z_NULL;
+    return err;
+}
+
 int scalanative_deflateEnd(z_streamp strm) { return deflateEnd(strm); }
 
 int scalanative_inflateInit(z_streamp strm) { return inflateInit(strm); }
 
 int scalanative_inflate(z_streamp strm, int flush) {
     return inflate(strm, flush);
+}
+
+int scalanative_inflate_scoped(z_streamp strm, Bytef *next_in, uInt avail_in,
+                               Bytef *next_out, uInt avail_out, int flush) {
+    strm->next_in = next_in;
+    strm->avail_in = avail_in;
+    strm->next_out = next_out;
+    strm->avail_out = avail_out;
+    int err = inflate(strm, flush);
+    strm->next_in = Z_NULL;
+    strm->next_out = Z_NULL;
+    return err;
 }
 
 int scalanative_inflateEnd(z_streamp strm) { return inflateEnd(strm); }
