@@ -7062,4 +7062,233 @@ class HelixLoweringTest extends CodeGenSpec {
       )
     }
   }
+
+  @Test def helixInlineAtomicBarrierCachingAndDominance(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.concurrent.atomic._
+           |
+           |final class Box(var ref: AnyRef, var other: AnyRef)
+           |
+           |object Main {
+           |  @noinline def mixedAtomicAndPlain(a: Box, b: Box, c: Box, x: AnyRef, y: AnyRef): AnyRef = {
+           |    val r1 = a.ref
+           |    a.other = x
+           |    b.ref.atomic.store(y, MemoryOrder.Release)
+           |    val r2 = b.other.atomic.load(MemoryOrder.Acquire)
+           |    c.ref = r1
+           |    val r3 = c.other
+           |    if (r2 ne null) r2 else r3
+           |  }
+           |
+           |  @noinline def atomicLoadFirstThenPlain(a: Box, b: Box): AnyRef = {
+           |    val r1 = a.ref.atomic.load(MemoryOrder.Acquire)
+           |    val r2 = b.ref
+           |    if (r1 ne null) r1 else r2
+           |  }
+           |
+           |  @noinline def wideExchangeKeepsCache(a: Box, b: Box, c: Box, x: AnyRef, y: AnyRef): AnyRef = {
+           |    val r1 = a.ref
+           |    a.other = x
+           |    val prev = b.ref.atomic.exchange(y, MemoryOrder.AcqRel)
+           |    c.ref = r1
+           |    val r2 = c.other
+           |    if (prev ne null) prev else r2
+           |  }
+           |
+           |  @noinline def dynAtomicLoadClearsCache(a: Box, b: Box, c: Box, ord: MemoryOrder): AnyRef = {
+           |    val r1 = a.ref
+           |    val r2 = b.ref.atomic.load(ord)
+           |    val r3 = c.ref
+           |    if (r2 ne null) r2 else if (r1 ne null) r1 else r3
+           |  }
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val a = new Box(args, "a")
+           |    val b = new Box("b", args)
+           |    val c = new Box("c", "d")
+           |    val ord = if (args.length > 0) MemoryOrder.Acquire else MemoryOrder.SeqCst
+           |    println(mixedAtomicAndPlain(a, b, c, args, "y"))
+           |    println(atomicLoadFirstThenPlain(a, b))
+           |    println(wideExchangeKeepsCache(a, b, c, args, "y"))
+           |    println(dynAtomicLoadClearsCache(a, b, c, ord))
+           |  }
+           |}""".stripMargin
+    )
+
+    def findDefn(defns: Seq[nir.Defn], methodName: String): nir.Defn.Define =
+      defns
+        .collectFirst {
+          case d: nir.Defn.Define
+              if d.name.top == nir.Global.Top("Main$") &&
+                (d.name.asInstanceOf[nir.Global.Member].sig.unmangled match {
+                  case nir.Sig.Method(id, _, _) => id == methodName
+                  case _                        => false
+                }) =>
+            d
+        }
+        .getOrElse(sys.error(s"missing method $methodName"))
+
+    def countStateFieldLoads(insts: Seq[nir.Inst], fieldIdx: Int): Int = {
+      val fieldPtrs = scala.collection.mutable.Set.empty[nir.Local]
+      var count = 0
+      insts.foreach {
+        case nir.Inst.Let(
+              id,
+              nir.Op.Elem(_, nir.Val.Global(g, _), Seq(_, nir.Val.Int(idx))),
+              _
+            ) if g == Lower.GCHelixStateName && idx == fieldIdx =>
+          fieldPtrs += id
+        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(p, _), _, _), _) if fieldPtrs.contains(p) =>
+          count += 1
+        case _ => ()
+      }
+      count
+    }
+
+    def assertStrictSsaDominance(defn: nir.Defn.Define, label: String): Unit = {
+      val cfg = scala.scalanative.nir.ControlFlow.Graph(defn.insts)
+      val blocks = cfg.all
+      val entry = cfg.entry
+      val dom = scala.collection.mutable.Map.empty[nir.Local, Set[nir.Local]]
+      val allIds = blocks.map(_.id).toSet
+      blocks.foreach { b =>
+        dom(b.id) = if (b == entry) Set(b.id) else allIds
+      }
+      var changed = true
+      while (changed) {
+        changed = false
+        blocks.foreach { b =>
+          if (b != entry) {
+            val preds = b.inEdges.map(_.from.id)
+            val next =
+              if (preds.isEmpty) Set(b.id)
+              else preds.map(dom).reduce(_ intersect _) + b.id
+            if (next != dom(b.id)) {
+              dom(b.id) = next
+              changed = true
+            }
+          }
+        }
+      }
+      val defBlock = scala.collection.mutable.Map.empty[nir.Local, (nir.Local, Int)]
+      blocks.foreach { b =>
+        b.params.foreach(p => defBlock(p.id) = (b.id, -1))
+        b.insts.zipWithIndex.foreach {
+          case (nir.Inst.Let(id, _, _), idx) => defBlock(id) = (b.id, idx)
+          case _                             => ()
+        }
+      }
+      blocks.foreach { b =>
+        b.insts.zipWithIndex.foreach {
+          case (inst, idx) =>
+            val checker = new nir.Traverse {
+              override def onVal(v: nir.Val): Unit = v match {
+                case nir.Val.Local(id, _) =>
+                  defBlock.get(id).foreach {
+                    case (dBlk, dIdx) =>
+                      val dominates =
+                        if (dBlk == b.id) dIdx < idx
+                        else dom(b.id).contains(dBlk)
+                      assertTrue(
+                        s"[$label] SSA dominance violation: %${id.id} defined in ${dBlk.show}@$dIdx used in ${b.id.show}@$idx (${inst.show})",
+                        dominates
+                      )
+                  }
+                case _ => super.onVal(v)
+              }
+              override def onInst(i: nir.Inst): Unit = i match {
+                case _: nir.Inst.Label           => ()
+                case nir.Inst.Let(_, op, unwind) => onOp(op); onNext(unwind)
+                case other                       => super.onInst(other)
+              }
+            }
+            checker.onInst(inst)
+        }
+      }
+    }
+
+    Seq(false, true).foreach { compressed =>
+      optimize(
+        entry = "Main",
+        sources = sources,
+        setupConfig = _.withGC(build.GC.helix)
+          .withMode(build.Mode.releaseFast)
+          .withMultithreading(true)
+          .withOptimize(true)
+          .withGarbageCollectorConfig(_.withCompressedReferences(compressed))
+      ) {
+        case (config, optimized) =>
+          import scala.concurrent.Await
+          import scala.concurrent.ExecutionContext.Implicits.global
+          import scala.concurrent.duration._
+
+          implicit val platform: PlatformInfo = PlatformInfo(config)
+          val proxies =
+            GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+          implicit val meta: Metadata = new Metadata(optimized, config, proxies)
+          val origGenerated = Generate(
+            build.ScalaNative.encodedMainClass(config),
+            optimized.defns ++ proxies
+          )
+          implicit val logger: build.Logger = config.logger
+          val loweredDefns =
+            Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
+
+          val mixed = findDefn(loweredDefns, "mixedAtomicAndPlain")
+          assertStrictSsaDominance(mixed, s"mixedAtomicAndPlain(compressed=$compressed)")
+          assertEquals(
+            s"mixedAtomicAndPlain must reuse cached evacActive across inline atomics (compressed=$compressed)",
+            1,
+            countStateFieldLoads(mixed.insts, HelixBarriers.GCHelixStateEvacIdx.value)
+          )
+          assertEquals(
+            s"mixedAtomicAndPlain must reuse cached markingActive across inline atomics (compressed=$compressed)",
+            1,
+            countStateFieldLoads(mixed.insts, HelixBarriers.GCHelixStateMarkingIdx.value)
+          )
+          assertEquals(
+            s"mixedAtomicAndPlain must reuse cached cardTableBias across inline atomics (compressed=$compressed)",
+            1,
+            countStateFieldLoads(mixed.insts, HelixBarriers.GCHelixStateCardTableBiasIdx.value)
+          )
+
+          val atomicFirst = findDefn(loweredDefns, "atomicLoadFirstThenPlain")
+          assertStrictSsaDominance(
+            atomicFirst,
+            s"atomicLoadFirstThenPlain(compressed=$compressed)"
+          )
+
+          val ex = findDefn(loweredDefns, "wideExchangeKeepsCache")
+          assertStrictSsaDominance(ex, s"wideExchangeKeepsCache(compressed=$compressed)")
+          if (!compressed) {
+            assertEquals(
+              "wideExchangeKeepsCache must reuse cached evacActive across wide AtomicUpdate",
+              1,
+              countStateFieldLoads(ex.insts, HelixBarriers.GCHelixStateEvacIdx.value)
+            )
+            assertEquals(
+              "wideExchangeKeepsCache must reuse cached markingActive across wide AtomicUpdate",
+              1,
+              countStateFieldLoads(ex.insts, HelixBarriers.GCHelixStateMarkingIdx.value)
+            )
+            assertEquals(
+              "wideExchangeKeepsCache must reuse cached cardTableBias across wide AtomicUpdate",
+              1,
+              countStateFieldLoads(ex.insts, HelixBarriers.GCHelixStateCardTableBiasIdx.value)
+            )
+          }
+
+          val dyn = findDefn(loweredDefns, "dynAtomicLoadClearsCache")
+          assertStrictSsaDominance(dyn, s"dynAtomicLoadClearsCache(compressed=$compressed)")
+          if (compressed) {
+            assertEquals(
+              "dynAtomicLoadClearsCache must clear cached evacActive across GCHelixAtomicLoadRef C fallback",
+              2,
+              countStateFieldLoads(dyn.insts, HelixBarriers.GCHelixStateEvacIdx.value)
+            )
+          }
+      }
+    }
+  }
 }

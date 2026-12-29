@@ -90,15 +90,19 @@ private[scalanative] final class HelixLowering(
     case _             => false
   }
 
+  private def clearCachedBarriers(): Unit = {
+    cachedIsEvac = None
+    cachedIsMarking = None
+    cachedCardTableBias = None
+  }
+
   def clearSafepointState(): Unit = {
     freshYoungObjects.clear()
     freshSatbFreeObjects.clear()
     safepointFreeLoadedRefs.clear()
     safepointFreeDirectRefPtrs.clear()
     rawPtrLoadSlots.clear()
-    cachedIsEvac = None
-    cachedIsMarking = None
-    cachedCardTableBias = None
+    clearCachedBarriers()
     knownFinalFields.clear()
   }
 
@@ -1822,19 +1826,23 @@ private[scalanative] final class HelixLowering(
       case _: nir.Op.Store =>
         knownFinalFields.clear()
         rawPtrLoadSlots.clear()
-      case _: nir.Op.AtomicStore | _: nir.Op.CmpXchg =>
-        // NIR atomic stores/CAS are safepoint-free (fresh-allocation SATB/card
-        // elision stays valid), but clear cached flags and known final fields
-        // across synchronization barriers / runtime CAS helpers.
-        cachedIsEvac = None
-        cachedIsMarking = None
-        cachedCardTableBias = None
+      case _: nir.Op.AtomicStore =>
+        // Inline NIR atomic stores are safepoint-free and emit no C-ABI calls,
+        // so dominating `cachedIsEvac` / `cachedIsMarking` / `cachedCardTableBias`
+        // stay valid; fallback `GCHelixAtomicStoreRef` clears them explicitly in
+        // `tryGenAtomicStoreWithBarriers`.
+        knownFinalFields.clear()
+        rawPtrLoadSlots.clear()
+      case _: nir.Op.CmpXchg =>
+        // Runtime CAS helpers clobber caller-saved registers, so clear cached
+        // phase flags and card bias while preserving fresh-allocation elision.
+        clearCachedBarriers()
         knownFinalFields.clear()
         rawPtrLoadSlots.clear()
       case nir.Op.AtomicUpdate(_, ty, ptr, _, _) =>
-        cachedIsEvac = None
-        cachedIsMarking = None
-        cachedCardTableBias = None
+        // Wide inline `AtomicUpdate` is safepoint-free with no C-ABI calls;
+        // compressed fallback `GCHelixAtomicExchangeRef` clears cached barriers
+        // explicitly in `tryGenAtomicUpdateWithBarriers`.
         knownFinalFields.clear()
         rawPtrLoadSlots.clear()
         if (ty == nir.Type.Ptr) {
@@ -2675,13 +2683,16 @@ private[scalanative] final class HelixLowering(
             )
             val resolved =
               if (needsLvb)
+                // PITFALL: `nonNullL` does not dominate `doneL` (the `isZero`
+                // fast edge skips `nonNullL`). Only read an already-dominating
+                // `cachedIsEvac`; never populate `cachedIsEvac` inside `nonNullL`.
                 genLoadBarrier(
                   buf,
                   decoded,
                   slotPtr,
                   ty,
                   unwind,
-                  allowCachedFlag = false,
+                  allowCachedFlag = cachedIsEvac.isDefined,
                   nullGuardFirst = false,
                   isWide = false
                 )
@@ -2696,6 +2707,7 @@ private[scalanative] final class HelixLowering(
               Seq(slotPtr, genVal(buf, op.order)),
               nir.Next.None
             )
+            clearCachedBarriers()
             val typed =
               if (ty == nir.Type.Ptr) resPtr
               else buf.conv(nir.Conv.Bitcast, ty, resPtr, unwind)
@@ -2706,14 +2718,16 @@ private[scalanative] final class HelixLowering(
       val rawId = fresh()
       genAtomicOrder(buf, rawId, ty, op.order, o => nir.Op.AtomicLoad(ty, slotPtr, o))
       val rawVal = nir.Val.Local(rawId, ty)
+      val nullGuardFirst =
+        nullComparedLocals.contains(n) && cachedIsEvac.isEmpty
       val resolved = genLoadBarrier(
         buf,
         rawVal,
         slotPtr,
         ty,
         unwind,
-        allowCachedFlag = false,
-        nullGuardFirst = true,
+        allowCachedFlag = true,
+        nullGuardFirst = nullGuardFirst,
         isWide = true
       )
       buf.let(n, copyOrNamedValue(n, ty, resolved), unwind)
@@ -2801,7 +2815,7 @@ private[scalanative] final class HelixLowering(
       resolveConstStoreOrder(op.order) match {
         case Some(storeOrder) if buf.size <= HelixInlineBarrierMaxInsts =>
           if (!effElideSatb) {
-            genSatbPreWrite(buf, slotPtr, unwind, allowCachedFlag = false, isWide = false)
+            genSatbPreWrite(buf, slotPtr, unwind, allowCachedFlag = true, isWide = false)
           }
           val origCanon = canonLocal(origValue)
           val isFreshNonNull = origCanon.exists(freshSatbFreeObjects.contains)
@@ -2847,6 +2861,7 @@ private[scalanative] final class HelixLowering(
             ),
             nir.Next.None
           )
+          clearCachedBarriers()
       }
     } else {
       val isRefSlot =
@@ -2855,7 +2870,7 @@ private[scalanative] final class HelixLowering(
           (!isModuleSlot && !isOffHeapSlotType &&
           (isHelixReferenceType(ty) || ty == nir.Type.Ptr)))
       if (isRefSlot && !effElideSatb) {
-        genSatbPreWrite(buf, slotPtr, unwind, allowCachedFlag = false, isWide = true)
+        genSatbPreWrite(buf, slotPtr, unwind, allowCachedFlag = true, isWide = true)
       }
       genAtomicOrder(buf, n, op.resty, op.order, o => nir.Op.AtomicStore(ty, slotPtr, effStoreVal, o))
       if (isRefSlot && !effElideCardMark &&
@@ -2957,6 +2972,7 @@ private[scalanative] final class HelixLowering(
         Seq(slotPtr, valPtr, genVal(buf, op.order)),
         nir.Next.None
       )
+      clearCachedBarriers()
       val typed =
         if (ty == nir.Type.Ptr) resPtr
         else buf.conv(nir.Conv.Bitcast, ty, resPtr, unwind)
@@ -2972,7 +2988,7 @@ private[scalanative] final class HelixLowering(
           (ty == nir.Type.Ptr ||
           (isHelixReferenceType(ty) && !programAnalysis.isImmortalOrOffHeapType(ty)))
       if (isRefSlot && !effElideSatb) {
-        genSatbPreWrite(buf, slotPtr, unwind, allowCachedFlag = false, isWide = true)
+        genSatbPreWrite(buf, slotPtr, unwind, allowCachedFlag = true, isWide = true)
       }
       val rawId = if (needsLvb) fresh() else n
       genAtomicOrder(buf, rawId, ty, op.order, o => op.copy(ty = ty, ptr = slotPtr, value = effStoreVal, order = o))
@@ -2988,14 +3004,16 @@ private[scalanative] final class HelixLowering(
       }
       if (needsLvb) {
         val rawVal = nir.Val.Local(rawId, ty)
+        val nullGuardFirst =
+          nullComparedLocals.contains(n) && cachedIsEvac.isEmpty
         val resolved = genLoadBarrier(
           buf,
           rawVal,
           nir.Val.Null,
           ty,
           unwind,
-          allowCachedFlag = false,
-          nullGuardFirst = true,
+          allowCachedFlag = true,
+          nullGuardFirst = nullGuardFirst,
           isWide = true
         )
         buf.let(n, copyOrNamedValue(n, ty, resolved), unwind)
@@ -3404,7 +3422,7 @@ private[scalanative] final class HelixLowering(
             buf.conv(nir.Conv.Ptrtoint, nir.Type.Size, loadedPtr, unwind)
           else loadedPtr
         case _ =>
-          buf.let(
+          val callRes = buf.let(
             nir.Op.Call(
               ty = ty,
               ptr = genVal(buf, ptr),
@@ -3412,6 +3430,8 @@ private[scalanative] final class HelixLowering(
             ),
             unwind
           )
+          clearCachedBarriers()
+          callRes
       }
       val retTy = ty.ret
       if (retTy == nir.Type.Ptr || isHelixReferenceType(retTy)) {
@@ -3422,7 +3442,7 @@ private[scalanative] final class HelixLowering(
             slotArg,
             retTy,
             unwind,
-            allowCachedFlag = false,
+            allowCachedFlag = true,
             nullGuardFirst = true,
             isWide = true
           )
@@ -3436,7 +3456,7 @@ private[scalanative] final class HelixLowering(
             slotArg,
             nir.Type.Ptr,
             unwind,
-            allowCachedFlag = false,
+            allowCachedFlag = true,
             nullGuardFirst = true,
             isWide = true
           )
@@ -3459,7 +3479,7 @@ private[scalanative] final class HelixLowering(
       val loweredArgs = args.map(genVal(buf, _))
       val slotPtr = loweredArgs.head
       val storeVal = loweredArgs(1)
-      genSatbPreWrite(buf, slotPtr, unwind, allowCachedFlag = false, isWide = true)
+      genSatbPreWrite(buf, slotPtr, unwind, allowCachedFlag = true, isWide = true)
       knownOrder match {
         case Some(storeOrder) if buf.size <= HelixInlineBarrierMaxInsts =>
           buf.let(
@@ -3474,6 +3494,7 @@ private[scalanative] final class HelixLowering(
           )
         case _ =>
           buf.let(n, nir.Op.Call(ty = ty, ptr = genVal(buf, ptr), args = loweredArgs), unwind)
+          clearCachedBarriers()
       }
       genCardPostWrite(buf, slotPtr, storeVal, unwind)
     }
@@ -3482,11 +3503,12 @@ private[scalanative] final class HelixLowering(
       val loweredArgs = args.map(genVal(buf, _))
       val slotPtr = loweredArgs.head
       val storeVal = loweredArgs(1)
-      genSatbPreWrite(buf, slotPtr, unwind, allowCachedFlag = false, isWide = true)
+      genSatbPreWrite(buf, slotPtr, unwind, allowCachedFlag = true, isWide = true)
       val rawRet = buf.let(
         nir.Op.Call(ty = ty, ptr = genVal(buf, ptr), args = loweredArgs),
         unwind
       )
+      clearCachedBarriers()
       genCardPostWrite(buf, slotPtr, storeVal, unwind)
       val retTy = ty.ret
       if (retTy == nir.Type.Ptr || isHelixReferenceType(retTy)) {
@@ -3553,13 +3575,15 @@ private[scalanative] final class HelixLowering(
             copyOrNamedValue,
             resolveAtomicOrder,
             (b, loaded, slot, rTy) =>
+              // PITFALL: callback executes inside `nonNullL`, which does not
+              // dominate `doneL`; only reuse an already-dominating cached flag.
               genLoadBarrier(
                 b,
                 loaded,
                 slot,
                 rTy,
                 unwind,
-                allowCachedFlag = false,
+                allowCachedFlag = cachedIsEvac.isDefined,
                 nullGuardFirst = false,
                 isWide = false
               ),
@@ -3568,7 +3592,7 @@ private[scalanative] final class HelixLowering(
                 b,
                 slot,
                 unwind,
-                allowCachedFlag = false,
+                allowCachedFlag = true,
                 isWide = false
               ),
             (b, slot, v) => genCardPostWrite(b, slot, v, unwind, guaranteedInHeap = false),
@@ -3720,7 +3744,12 @@ private[scalanative] final class HelixLowering(
       jump(nir.Next.Label(doneTargetL, Seq(forwardedTyped)))
     }
 
-    if (nullGuardFirst) {
+    // PITFALL: When a dominating `cachedIsEvac` is already in a register, take
+    // the single-branch reuse path below rather than re-loading `evacActive`
+    // inside `checkEvacL`. Conversely, when `cachedIsEvac` is empty, `checkEvacL`
+    // does NOT dominate `doneL` (the `isNull` fast edge skips it), so never
+    // assign `cachedIsEvac` inside `checkEvacL`.
+    if (nullGuardFirst && !(allowCachedFlag && cachedIsEvac.isDefined)) {
       val isNull = comp(nir.Comp.Ieq, nir.Type.Ptr, rawPtr, nir.Val.Null, unwind)
       val checkEvacL = fresh()
       val slowL = fresh()
