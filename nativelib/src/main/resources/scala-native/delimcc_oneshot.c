@@ -341,6 +341,25 @@ static void scanAnchoredStacks(void **fields, GC_ScanRangeFn *scan, void *ctx) {
     }
 }
 
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+extern void scalanative_helix_set_handle_prefetcher(
+    void (*prefetch)(void *const *handles, size_t count));
+
+// Loads what scanCapturedStacks touches first: the slot that it marks and the
+// innermost frames, which lie at the low end of the stack.
+static void prefetchCapturedStacks(void *const *handles, size_t count) {
+    enum { LINES = 4, LINE_BYTES = 64 };
+    for (size_t i = 0; i < count; i++) {
+        const SuspendedStack *stacks = handles[i];
+        if (stacks->top == NULL)
+            continue;
+        __builtin_prefetch(stacks->slot, 1);
+        for (int line = 0; line < LINES; line++)
+            __builtin_prefetch((const char *)stacks->top + line * LINE_BYTES);
+    }
+}
+#endif
+
 static StackSlot *acquireSlot(void) {
     lock(&slotsLock);
     StackSlot *slot = freeSlots;
@@ -351,6 +370,10 @@ static StackSlot *acquireSlot(void) {
         if (block == NULL &&
             !scalanative_GC_add_root_provider(scanWaitingStacks, NULL))
             FATAL("cannot register the stacks with the GC");
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+        if (block == NULL)
+            scalanative_helix_set_handle_prefetcher(prefetchCapturedStacks);
+#endif
         if (block == NULL || block->used == STACK_SLOTS_PER_BLOCK) {
             block = calloc(1, sizeof(StackSlotBlock));
             if (block == NULL)

@@ -290,6 +290,9 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
         chosenPlab = useLeafTarget ? oldLeafPlab : oldPlab;
     }
 
+    const HelixReserveMode copyReserveMode = (csetTag == HELIX_CSET_YOUNG)
+                                                 ? HELIX_RESERVE_GC_YOUNG
+                                                 : HELIX_RESERVE_GC_OLD;
     void *copyMem = NULL;
     if (UNLIKELY(size > (heap->regionSize >> 1) &&
                  HelixHeap_IsMediumSuperEligibleSize(heap, size))) {
@@ -305,13 +308,15 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
         // the leaf pool cannot allocate.
         useLeafTarget = pointerFree;
         chosenPlab = NULL;
-        copyMem = HelixHeap_AllocMediumCopy(heap, size, useLeafTarget, true);
+        copyMem = helix_allocMediumCopyMode(heap, size, useLeafTarget,
+                                            copyReserveMode);
         if (UNLIKELY(copyMem == NULL && useLeafTarget)) {
-            copyMem = HelixHeap_AllocMediumCopy(heap, size, false, true);
+            copyMem =
+                helix_allocMediumCopyMode(heap, size, false, copyReserveMode);
         }
     } else {
-        copyMem = HelixHeap_AllocCopyEx(heap, chosenPlab, targetState,
-                                        targetAge, size, true, useLeafTarget);
+        copyMem = helix_allocCopyMode(heap, chosenPlab, targetState, targetAge,
+                                      size, copyReserveMode, useLeafTarget);
         if (copyMem == NULL && targetState == HELIX_REGION_YOUNG_SURVIVOR) {
             // Fallback: promote directly to Old (or OLD_LEAF) if survivor
             // allocation failed.
@@ -320,8 +325,8 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
             targetState = HELIX_REGION_OLD;
             useLeafTarget = canRouteLeaf;
             chosenPlab = useLeafTarget ? oldLeafPlab : oldPlab;
-            copyMem = HelixHeap_AllocCopyEx(heap, chosenPlab, targetState, 0,
-                                            size, true, useLeafTarget);
+            copyMem = helix_allocCopyMode(heap, chosenPlab, targetState, 0,
+                                          size, copyReserveMode, useLeafTarget);
         }
     }
 
@@ -1211,7 +1216,7 @@ void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
         for (size_t i = 0; i < heap->specialObjectCount; i++) {
             forkChildHealSlotVisitor(heap, (void *)&heap->specialObjects[i].obj,
                                      true, NULL, NULL);
-            heap->specialObjects[i].youngCleanHandle = NULL;
+            HelixSpecialEntry_ClearYoungCache(&heap->specialObjects[i]);
             heap->specialObjects[i].oldMarkScannedHandle = NULL;
         }
         heap->specialOldPrefix = 0U;

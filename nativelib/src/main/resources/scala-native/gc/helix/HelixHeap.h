@@ -42,6 +42,10 @@ typedef struct HelixCustomRoots {
     HelixRootNode *head;
 } HelixCustomRoots;
 
+// Starts to load what the object tracer is going to read for these handles, the
+// first fields of owners whose scan is due.
+typedef void HelixPrefetchHandlesFn(void *const *handles, size_t count);
+
 // The tables of HelixDeferredRoots.h. A run of notes in the arena: the arena
 // index of the owner's next run (0 for none), the addresses of the noted
 // referents, then 0.
@@ -70,15 +74,19 @@ typedef struct HelixDeferredRoots {
 
 // Entry in `heap->specialObjects` (BlobArrays & ObjectTracer owners such as
 // one-shot virtual-thread SuspendedStacks). Pairing `obj` with its cached
-// `youngCleanHandle` and `oldMarkScannedHandle` keeps single-realloc
-// accounting and L1 cache locality.
+// `youngCleanHandle`, `oldMarkScannedHandle`, and up to 2 cached non-RawPtr
+// Young/Survivor pinned region IDs keeps single-realloc accounting and L1
+// cache locality (exact 32B on 64-bit, 2 entries per cache line).
 typedef struct HelixSpecialEntry {
     Object *obj;
     // Cached non-NULL `obj->fields[0]` handle observed when Init-Young STW
-    // confirmed an immutable one-shot ObjectTracer owner held zero references
-    // into any Young/Survivor region (enabling O(1) skip on subsequent Young
-    // GCs while sleeping). Cleared on resume/handle change, re-registration,
-    // Full STW, and AfterForkChild.
+    // confirmed an immutable one-shot ObjectTracer owner either held zero
+    // non-tenuring Young/Survivor references (`youngPinR0 == UINT32_MAX &&
+    // youngPinR1 == UINT32_MAX`) or pinned at most 2 non-RawPtr Young/Survivor
+    // regions (`youngPinR0`, optional `youngPinR1`), enabling O(1) skip or
+    // O(1) pin-replay on subsequent Young GCs while sleeping. Cleared via
+    // `HelixSpecialEntry_ClearYoungCache` on resume/handle change,
+    // re-registration, Full STW, and AfterForkChild.
     void *youngCleanHandle;
     // Cached non-NULL `obj->fields[0]` handle observed when Init-Old-Mark STW
     // captured this owner's t=0 SATB root snapshot. If unchanged at Final-Mark
@@ -86,7 +94,17 @@ typedef struct HelixSpecialEntry {
     // no-op scan callback without re-walking the dormant stack. Cleared at the
     // end of Final-Mark STW, on resume/re-registration, Full STW, and fork.
     void *oldMarkScannedHandle;
+    // Cached non-RawPtr Young/Survivor region IDs pinned by `youngCleanHandle`
+    // (`UINT32_MAX` = unused or already tenured in-place to OLD).
+    uint32_t youngPinR0;
+    uint32_t youngPinR1;
 } HelixSpecialEntry;
+
+static inline void HelixSpecialEntry_ClearYoungCache(HelixSpecialEntry *entry) {
+    entry->youngCleanHandle = NULL;
+    entry->youngPinR0 = UINT32_MAX;
+    entry->youngPinR1 = UINT32_MAX;
+}
 
 // WeakSlots regions registered outside the heap (e.g. GC.WeakSlots).
 typedef struct HelixWeakSlotRegion {
@@ -1093,6 +1111,7 @@ typedef struct HelixHeap {
     size_t weakSlotRegionCount;
     size_t weakSlotRegionCap;
     _Atomic(GC_ObjectTracerFn *) objectTracer;
+    _Atomic(HelixPrefetchHandlesFn *) handlePrefetcher; // NULL for none
 
     // Cold off-heap compressed-reference 2-level radix intern table (1024
     // chunks x 1024 entries = 1M slots; lazily allocated on first off-heap ref
@@ -2791,16 +2810,18 @@ void HelixHeap_EnsureWorkersForTask(HelixHeap *heap, bool useChasingThreads);
 void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
                                   size_t workUnits, bool useChasingThreads);
 
-// Invalidate all cached `youngCleanHandle` and `oldMarkScannedHandle` entries
-// in `specialObjects` (must hold `specialObjectsLock` or run exclusively in
-// STW / single-threaded child).
+// Invalidate all cached `youngCleanHandle`, `youngPinR0/R1`, and
+// `oldMarkScannedHandle` entries in `specialObjects` (must hold
+// `specialObjectsLock` or run exclusively in STW / single-threaded child).
 static inline void
 HelixHeap_ResetSpecialYoungCleanHandlesLocked(HelixHeap *heap) {
     for (size_t i = 0; i < heap->specialObjectCount; i++) {
-        heap->specialObjects[i].youngCleanHandle = NULL;
+        HelixSpecialEntry_ClearYoungCache(&heap->specialObjects[i]);
         heap->specialObjects[i].oldMarkScannedHandle = NULL;
     }
 }
+
+void scalanative_helix_set_handle_prefetcher(HelixPrefetchHandlesFn *prefetch);
 
 void HelixHeap_RunParallelTask(HelixHeap *heap, HelixWorkerTask task,
                                size_t workUnits, bool useChasingThreads);

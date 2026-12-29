@@ -2500,6 +2500,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->lastStwDiagDynNs, 0ULL);
     mutex_init(&heap->customRoots.lock);
     atomic_flag_clear(&heap->weakSlotsLock);
+    atomic_init(&heap->handlePrefetcher, NULL);
     HelixCompressedRefs_InitStaticSpan(heap);
 
     heap->freeBitmapWords = (maxRegions + 63U) >> 6;
@@ -4499,7 +4500,8 @@ helixTryAllocRegionFromHotMag(HelixHeap *heap, HelixActiveRegionPool *pool,
                               memory_order_relaxed) > 0ULL)) {
         return NULL;
     }
-    if (reserveMode != HELIX_RESERVE_NONE && reserveMode != HELIX_RESERVE_GC) {
+    if (reserveMode != HELIX_RESERVE_NONE &&
+        !helixReserveModeIsGc(reserveMode)) {
         return NULL;
     }
     HelixHotFreeMag *mag = &heap->hotFreeMag;
@@ -4617,7 +4619,7 @@ helixTryAllocRegionFromHotMag(HelixHeap *heap, HelixActiveRegionPool *pool,
         return NULL;
     }
 
-    uint32_t minFree = (reserveMode == HELIX_RESERVE_GC)
+    uint32_t minFree = helixReserveModeIsGc(reserveMode)
                            ? 0U
                            : HelixHeap_EffectiveMutatorMinFree(heap);
     uint32_t curFree =
@@ -4641,6 +4643,7 @@ helixTryAllocRegionFromHotMag(HelixHeap *heap, HelixActiveRegionPool *pool,
         }
         return NULL;
     }
+    helixConsumeGcToSpaceReserve(heap, reserveMode, 1U);
 
     int preferredSlot = -1;
     if (heap->numaNodeCount > 1U) {
@@ -5103,6 +5106,7 @@ activate_region_locked:;
     if (!fromReclaimSteal) {
         atomic_fetch_sub_explicit(&heap->freeRegionCount, 1,
                                   memory_order_relaxed);
+        helixConsumeGcToSpaceReserve(heap, reserveMode, 1U);
     }
 
     uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, id);
@@ -6123,6 +6127,8 @@ helix_allocMediumObjectImpl(HelixHeap *heap, size_t alignedSize, bool isLeaf,
     if (usedExisting) {
         helix_returnUntouchedSuperRegion(heap, freshId);
     } else {
+        helixConsumeGcToSpaceReserve(heap, reserveMode,
+                                     HELIX_MEDIUM_SUPER_SPAN);
         atomic_fetch_add_explicit(&heap->mediumSuperRegionsOpened, 1ULL,
                                   memory_order_relaxed);
     }
@@ -6179,12 +6185,17 @@ void *helix_allocMediumObjectMode(HelixHeap *heap, size_t alignedSize,
     return mem;
 }
 
+void *helix_allocMediumCopyMode(HelixHeap *heap, size_t alignedSize,
+                                bool isLeaf, HelixReserveMode reserveMode) {
+    return helix_allocMediumObjectImpl(heap, alignedSize, isLeaf, reserveMode,
+                                       false, HELIX_MEDIUM_FILL_COPY, false);
+}
+
 void *HelixHeap_AllocMediumCopy(HelixHeap *heap, size_t alignedSize,
                                 bool isLeaf, bool allowReserve) {
-    return helix_allocMediumObjectImpl(heap, alignedSize, isLeaf,
-                                       allowReserve ? HELIX_RESERVE_GC
-                                                    : HELIX_RESERVE_NONE,
-                                       false, HELIX_MEDIUM_FILL_COPY, false);
+    return helix_allocMediumCopyMode(heap, alignedSize, isLeaf,
+                                     allowReserve ? HELIX_RESERVE_GC
+                                                  : HELIX_RESERVE_NONE);
 }
 
 void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
@@ -7317,7 +7328,8 @@ static void helixRebuildSpecialHashForMinCapLocked(HelixHeap *heap,
             if (existingIdx < outIdx &&
                 heap->specialObjects[existingIdx].obj == obj) {
                 // Conservative dedup merge: force fresh scan on next STW.
-                heap->specialObjects[existingIdx].youngCleanHandle = NULL;
+                HelixSpecialEntry_ClearYoungCache(
+                    &heap->specialObjects[existingIdx]);
                 heap->specialObjects[existingIdx].oldMarkScannedHandle = NULL;
                 dup = true;
                 break;
@@ -7423,7 +7435,8 @@ bool HelixHeap_SpecialHashInsertIfAbsentNoRehashLocked(HelixHeap *heap,
             size_t curIdx = (size_t)(slot - 1U);
             if (curIdx < heap->specialObjectCount &&
                 heap->specialObjects[curIdx].obj == obj) {
-                heap->specialObjects[curIdx].youngCleanHandle = NULL;
+                HelixSpecialEntry_ClearYoungCache(
+                    &heap->specialObjects[curIdx]);
                 heap->specialObjects[curIdx].oldMarkScannedHandle = NULL;
                 atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
                                       memory_order_relaxed);
@@ -7476,7 +7489,8 @@ helixRegisterSpecialObjectUniqueLocked(HelixHeap *heap, Object *obj) {
                 }
                 size_t newIdx = heap->specialObjectCount;
                 heap->specialObjects[newIdx].obj = obj;
-                heap->specialObjects[newIdx].youngCleanHandle = NULL;
+                HelixSpecialEntry_ClearYoungCache(
+                    &heap->specialObjects[newIdx]);
                 heap->specialObjects[newIdx].oldMarkScannedHandle = NULL;
                 heap->specialObjectCount = newIdx + 1U;
                 atomic_store_explicit(&heap->specialObjectCountHint,
@@ -7500,7 +7514,8 @@ helixRegisterSpecialObjectUniqueLocked(HelixHeap *heap, Object *obj) {
                 size_t idx = (size_t)(slot - 1U);
                 if (idx < heap->specialObjectCount &&
                     heap->specialObjects[idx].obj == obj) {
-                    heap->specialObjects[idx].youngCleanHandle = NULL;
+                    HelixSpecialEntry_ClearYoungCache(
+                        &heap->specialObjects[idx]);
                     heap->specialObjects[idx].oldMarkScannedHandle = NULL;
                     atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
                                           memory_order_relaxed);
@@ -7514,7 +7529,7 @@ helixRegisterSpecialObjectUniqueLocked(HelixHeap *heap, Object *obj) {
     // OOM fallback linear scan (only reached if hash calloc failed).
     for (size_t i = 0; i < heap->specialObjectCount; i++) {
         if (heap->specialObjects[i].obj == obj) {
-            heap->specialObjects[i].youngCleanHandle = NULL;
+            HelixSpecialEntry_ClearYoungCache(&heap->specialObjects[i]);
             heap->specialObjects[i].oldMarkScannedHandle = NULL;
             atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
                                   memory_order_relaxed);
@@ -7537,7 +7552,8 @@ helixRegisterSpecialObjectUniqueLocked(HelixHeap *heap, Object *obj) {
         heap->specialObjectCap = newCap;
     }
     heap->specialObjects[heap->specialObjectCount].obj = obj;
-    heap->specialObjects[heap->specialObjectCount].youngCleanHandle = NULL;
+    HelixSpecialEntry_ClearYoungCache(
+        &heap->specialObjects[heap->specialObjectCount]);
     heap->specialObjects[heap->specialObjectCount].oldMarkScannedHandle = NULL;
     heap->specialObjectCount++;
     atomic_store_explicit(&heap->specialObjectCountHint,
@@ -7610,7 +7626,8 @@ static bool helixInsertSpecialArrayFastLocked(HelixHeap *heap, Object **objs,
             if (HelixHeap_SpecialHashInsertIfAbsentNoRehashLocked(heap, obj,
                                                                   newIdx)) {
                 heap->specialObjects[newIdx].obj = obj;
-                heap->specialObjects[newIdx].youngCleanHandle = NULL;
+                HelixSpecialEntry_ClearYoungCache(
+                    &heap->specialObjects[newIdx]);
                 heap->specialObjects[newIdx].oldMarkScannedHandle = NULL;
                 heap->specialObjectCount = newIdx + 1U;
                 heap->specialObjectHashSynced = heap->specialObjectCount;
@@ -8235,6 +8252,11 @@ void **scalanative_GC_trace_owned(void *owner, GC_ObjectTracerFn *ownerTracer,
     HelixHeap_RegisterSpecialObjectFast(&helixHeap, currentMutatorThread,
                                         (Object *)owner);
     return NULL;
+}
+
+void scalanative_helix_set_handle_prefetcher(HelixPrefetchHandlesFn *prefetch) {
+    atomic_store_explicit(&helixHeap.handlePrefetcher, prefetch,
+                          memory_order_release);
 }
 
 int MemoryPools_count(void) { return 2; }

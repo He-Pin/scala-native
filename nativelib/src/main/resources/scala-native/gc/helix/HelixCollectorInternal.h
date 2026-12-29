@@ -894,8 +894,11 @@ typedef struct SpecialScanCtx {
     uintptr_t *seenWords;
     bool scannedAnyRange;
     bool hitYoungGen;
+    bool youngPinOverflow;
     uint8_t rawPtrFollowDepth;
     uint8_t pinnedTenureAge;
+    uint32_t youngPinR0;
+    uint32_t youngPinR1;
     Object *ownerObj;
     Object *lastRawBp;
     uint64_t scannedBytes;
