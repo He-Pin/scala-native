@@ -350,12 +350,21 @@ class HelixInteropPinStableRefTest {
       // Trigger fresh post-stress Young + Old GC cycles after all worker
       // threads and their transient usePinned scopes have exited, then verify
       // zero leaked permanent or transient scoped pinned regions heap-wide.
-      allocateChurn(2048)
-      scrubStack()
-      System.gc()
-      System.gc()
+      // A joined thread still holds its permanently pinned NativeThread until
+      // the OS thread has run to its end, so give it time. A leaked pin stays.
       val base = baselinePins.get
-      val after = explicitPins()
+      var after = explicitPins()
+      var attempt = 0
+      while (attempt == 0 ||
+          (attempt < 50 && after.permanentRegions > base.permanentRegions)) {
+        if (attempt > 0) Thread.sleep(10L)
+        allocateChurn(2048)
+        scrubStack()
+        System.gc()
+        System.gc()
+        after = explicitPins()
+        attempt += 1
+      }
       assertTrue(
         s"StableRef + usePinned leaked permanent pinned regions: " +
           s"before=${base.permanentRegions} after=${after.permanentRegions}",
