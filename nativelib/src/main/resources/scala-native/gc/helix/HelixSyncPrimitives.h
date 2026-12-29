@@ -34,6 +34,41 @@
 #define HELIX_NO_THREAD_SAFETY_ANALYSIS
 #endif
 
+// Quantize `(nowNs + waitNs)` upward onto a power-of-2 monotonic clock grid
+// (`1ULL << alignShift`) with strictly bounded `<= 25%` leeway (`waitNs >> 2`)
+// so background coordinator idle timers across threads and containers coalesce
+// onto shared OS hrtimer/tickless-idle wakeups without delaying urgent waits.
+// Mirrors `HelixPolicy_AlignMonotonicDeadlineNs` without creating a link
+// dependency on `HelixPolicy.c` for standalone thread-safety harnesses.
+static inline uint64_t
+helix_sync_align_monotonic_deadline_ns(uint64_t nowNs, uint64_t waitNs,
+                                       uint32_t alignShift) {
+    uint64_t rawDeadline =
+        (waitNs > UINT64_MAX - nowNs) ? UINT64_MAX : (nowNs + waitNs);
+    if (alignShift == 0U || waitNs < 10000000ULL || rawDeadline == UINT64_MAX) {
+        return rawDeadline;
+    }
+    uint32_t effShift = alignShift;
+    if (effShift < 20U) {
+        effShift = 20U;
+    } else if (effShift > 30U) {
+        effShift = 30U;
+    }
+    uint64_t maxLeeway = waitNs >> 2;
+    while (effShift > 20U && (1ULL << effShift) > maxLeeway) {
+        effShift--;
+    }
+    if ((1ULL << effShift) > maxLeeway) {
+        return rawDeadline;
+    }
+    uint64_t grid = 1ULL << effShift;
+    uint64_t mask = grid - 1ULL;
+    if (rawDeadline > UINT64_MAX - mask) {
+        return rawDeadline;
+    }
+    return (rawDeadline + mask) & ~mask;
+}
+
 #if !defined(SCALANATIVE_MULTITHREADING_ENABLED) &&                            \
     (defined(SCALANATIVE_GC_HELIX_NO_MMU) || defined(__wasm__))
 
@@ -78,6 +113,15 @@ static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
     (void)c;
     (void)m;
     (void)waitNs;
+}
+static inline void
+helix_cond_timedwait_aligned_ns(helix_cond_t *c, helix_mutex_t *m,
+                                uint64_t waitNs, uint32_t alignShift)
+    HELIX_REQUIRES(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    (void)c;
+    (void)m;
+    (void)waitNs;
+    (void)alignShift;
 }
 static inline void helix_thread_join(thread_t t) { (void)t; }
 
@@ -169,6 +213,20 @@ static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
         HelixSched_Point(HELIX_SCHED_SITE_POST_WAIT);
     }
 }
+static inline void
+helix_cond_timedwait_aligned_ns(helix_cond_t *c, helix_mutex_t *m,
+                                uint64_t waitNs, uint32_t alignShift)
+    HELIX_REQUIRES(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    if (alignShift != 0U && waitNs >= 10000000ULL) {
+        uint64_t nowNs = (uint64_t)GetTickCount64() * 1000000ULL;
+        uint64_t alignedDeadline =
+            helix_sync_align_monotonic_deadline_ns(nowNs, waitNs, alignShift);
+        if (alignedDeadline > nowNs) {
+            waitNs = alignedDeadline - nowNs;
+        }
+    }
+    helix_cond_timedwait_ns(c, m, waitNs);
+}
 static inline void helix_thread_join(thread_t t) {
     if (t != NULL) {
         WaitForSingleObject(t, INFINITE);
@@ -185,7 +243,12 @@ static inline void helix_thread_join(thread_t t) {
 typedef struct HELIX_CAPABILITY("mutex") helix_mutex_s {
     pthread_mutex_t raw;
 } helix_mutex_t;
-typedef pthread_cond_t helix_cond_t;
+typedef struct helix_cond_s {
+    pthread_cond_t raw;
+#if !defined(__APPLE__) && defined(CLOCK_MONOTONIC)
+    uint8_t useMonotonic;
+#endif
+} helix_cond_t;
 
 static inline void
 helix_mutex_init(helix_mutex_t *m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
@@ -223,23 +286,35 @@ static inline void helix_mutex_unlock(helix_mutex_t *m)
 }
 static inline void helix_cond_init(helix_cond_t *c) {
     memset(c, 0, sizeof(*c));
-    pthread_cond_init(c, NULL);
+#if !defined(__APPLE__) && defined(CLOCK_MONOTONIC)
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) == 0) {
+        if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+            pthread_cond_init(&c->raw, &attr) == 0) {
+            c->useMonotonic = 1U;
+            pthread_condattr_destroy(&attr);
+            return;
+        }
+        pthread_condattr_destroy(&attr);
+    }
+#endif
+    pthread_cond_init(&c->raw, NULL);
 }
 static inline void helix_cond_destroy(helix_cond_t *c) {
-    pthread_cond_destroy(c);
+    pthread_cond_destroy(&c->raw);
 }
 static inline void helix_cond_signal(helix_cond_t *c) {
     HelixSched_Point(HELIX_SCHED_SITE_PRE_SIGNAL);
-    pthread_cond_signal(c);
+    pthread_cond_signal(&c->raw);
 }
 static inline void helix_cond_broadcast(helix_cond_t *c) {
     HelixSched_Point(HELIX_SCHED_SITE_PRE_SIGNAL);
-    pthread_cond_broadcast(c);
+    pthread_cond_broadcast(&c->raw);
 }
 static inline void helix_cond_wait(helix_cond_t *c, helix_mutex_t *m)
     HELIX_REQUIRES(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
     if (HelixLockdep_BeforeCondWait((const void *)m)) {
-        pthread_cond_wait(c, &m->raw);
+        pthread_cond_wait(&c->raw, &m->raw);
         HelixLockdep_AfterCondWait((const void *)m);
         HelixSched_Point(HELIX_SCHED_SITE_POST_WAIT);
     }
@@ -253,8 +328,24 @@ static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
     } else if (waitNs > 31536000000000000ULL) {
         waitNs = 31536000000000000ULL; // Cap at 1 year to prevent time_t wrap
     }
+#if defined(__APPLE__)
+    // macOS native monotonic relative condvar wait (immune to wall-clock jumps,
+    // zero `clock_gettime` syscall).
+    struct timespec relTs;
+    relTs.tv_sec = (time_t)(waitNs / 1000000000ULL);
+    relTs.tv_nsec = (long)(waitNs % 1000000000ULL);
+    if (HelixLockdep_BeforeCondWait((const void *)m)) {
+        pthread_cond_timedwait_relative_np(&c->raw, &m->raw, &relTs);
+        HelixLockdep_AfterCondWait((const void *)m);
+        HelixSched_Point(HELIX_SCHED_SITE_POST_WAIT);
+    }
+#else
     struct timespec ts;
+#if defined(CLOCK_MONOTONIC)
+    clock_gettime(c->useMonotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+#else
     clock_gettime(CLOCK_REALTIME, &ts);
+#endif
     ts.tv_sec += (time_t)(waitNs / 1000000000ULL);
     ts.tv_nsec += (long)(waitNs % 1000000000ULL);
     if (ts.tv_nsec >= 1000000000L) {
@@ -262,10 +353,72 @@ static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
         ts.tv_nsec -= 1000000000L;
     }
     if (HelixLockdep_BeforeCondWait((const void *)m)) {
-        pthread_cond_timedwait(c, &m->raw, &ts);
+        pthread_cond_timedwait(&c->raw, &m->raw, &ts);
         HelixLockdep_AfterCondWait((const void *)m);
         HelixSched_Point(HELIX_SCHED_SITE_POST_WAIT);
     }
+#endif
+}
+static inline void
+helix_cond_timedwait_aligned_ns(helix_cond_t *c, helix_mutex_t *m,
+                                uint64_t waitNs, uint32_t alignShift)
+    HELIX_REQUIRES(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    if (waitNs == 0ULL) {
+        waitNs = 1000000ULL;
+    } else if (waitNs > 31536000000000000ULL) {
+        waitNs = 31536000000000000ULL;
+    }
+#if defined(__APPLE__)
+#if defined(CLOCK_MONOTONIC)
+    if (alignShift != 0U && waitNs >= 10000000ULL) {
+        struct timespec nowTs;
+        if (clock_gettime(CLOCK_MONOTONIC, &nowTs) == 0 && nowTs.tv_sec >= 0 &&
+            nowTs.tv_nsec >= 0) {
+            uint64_t nowNs = (uint64_t)nowTs.tv_sec * 1000000000ULL +
+                             (uint64_t)nowTs.tv_nsec;
+            uint64_t alignedDeadline = helix_sync_align_monotonic_deadline_ns(
+                nowNs, waitNs, alignShift);
+            if (alignedDeadline > nowNs) {
+                waitNs = alignedDeadline - nowNs;
+            }
+        }
+    }
+#else
+    (void)alignShift;
+#endif
+    helix_cond_timedwait_ns(c, m, waitNs);
+#else
+    struct timespec ts;
+    uint64_t effWaitNs = waitNs;
+#if defined(CLOCK_MONOTONIC)
+    bool useMono = (c->useMonotonic != 0U);
+    clock_gettime(useMono ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+    if (useMono && alignShift != 0U && waitNs >= 10000000ULL &&
+        ts.tv_sec >= 0 && ts.tv_nsec >= 0) {
+        uint64_t nowNs =
+            (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+        uint64_t alignedDeadline =
+            helix_sync_align_monotonic_deadline_ns(nowNs, waitNs, alignShift);
+        if (alignedDeadline > nowNs) {
+            effWaitNs = alignedDeadline - nowNs;
+        }
+    }
+#else
+    (void)alignShift;
+    clock_gettime(CLOCK_REALTIME, &ts);
+#endif
+    ts.tv_sec += (time_t)(effWaitNs / 1000000000ULL);
+    ts.tv_nsec += (long)(effWaitNs % 1000000000ULL);
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    if (HelixLockdep_BeforeCondWait((const void *)m)) {
+        pthread_cond_timedwait(&c->raw, &m->raw, &ts);
+        HelixLockdep_AfterCondWait((const void *)m);
+        HelixSched_Point(HELIX_SCHED_SITE_POST_WAIT);
+    }
+#endif
 }
 static inline void helix_thread_join(thread_t t) { pthread_join(t, NULL); }
 

@@ -1029,7 +1029,32 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                     continue;
                 }
                 if (UNLIKELY(oldActive)) {
-                    for (size_t k = cur; k < scanEnd;) {
+                    size_t k = cur;
+                    size_t alignedStart = (k + 63U) & ~(size_t)63U;
+                    size_t prefixEnd =
+                        alignedStart < scanEnd ? alignedStart : scanEnd;
+                    while (k < prefixEnd) {
+                        k = HelixSimd_FindNextDirtyCard(heap->cardSnapshot, k,
+                                                        prefixEnd);
+                        if (k >= prefixEnd)
+                            break;
+                        uint8_t sv = heap->cardSnapshot[k];
+                        youngCleanSnapshotCard(heap, k);
+                        if (sv == HELIX_CARD_DIRTY) {
+                            HelixHeap_MarkOldDeltaCard(heap, k);
+                        }
+                        k++;
+                    }
+                    for (; k + 64U <= scanEnd; k += 64U) {
+                        uint64_t dirtyMask = 0ULL;
+                        if (HelixSimd_ClearSnapAndExtractDirty64(
+                                &heap->cardSnapshot[k], &dirtyMask) &&
+                            dirtyMask != 0ULL) {
+                            HelixHeap_MarkOldDeltaCardMask64(heap, k,
+                                                             dirtyMask);
+                        }
+                    }
+                    while (k < scanEnd) {
                         k = HelixSimd_FindNextDirtyCard(heap->cardSnapshot, k,
                                                         scanEnd);
                         if (k >= scanEnd)
@@ -1135,7 +1160,21 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                             // demand-zero card pages incur 0 write faults, and
                             // preserve genuine `HELIX_CARD_DIRTY` cards into
                             // `oldDeltaCards` when `oldActive`.
-                            for (size_t k = c; k < runEnd;) {
+                            size_t k = c;
+                            if (LIKELY((k & 63U) == 0U && k + 64U <= runEnd)) {
+                                for (; k + 64U <= runEnd; k += 64U) {
+                                    uint64_t dirtyMask = 0ULL;
+                                    if (HelixSimd_ClearSnapAndExtractDirty64(
+                                            &heap->cardSnapshot[k],
+                                            &dirtyMask) &&
+                                        UNLIKELY(oldActive &&
+                                                 dirtyMask != 0ULL)) {
+                                        HelixHeap_MarkOldDeltaCardMask64(
+                                            heap, k, dirtyMask);
+                                    }
+                                }
+                            }
+                            for (; k < runEnd;) {
                                 k = HelixSimd_FindNextDirtyCard(
                                     heap->cardSnapshot, k, runEnd);
                                 if (k >= runEnd) {
@@ -3991,12 +4030,19 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         // cannot overlap (`youngGcBlocked + helix_waitYoungGcIdle`); re-check
         // under `regionLock` for structural mutual exclusion with Old tail.
         if (freePostY > healthyFloor &&
-            atomic_load_explicit(&heap->consecutiveZeroReclaimOldGcs,
-                                 memory_order_acquire) > 0U) {
+            (atomic_load_explicit(&heap->consecutiveZeroReclaimOldGcs,
+                                  memory_order_acquire) > 0U ||
+             atomic_load_explicit(&heap->consecutiveLowGainOldGcs,
+                                  memory_order_acquire) > 0U)) {
             mutex_lock(&heap->regionLock);
             if (atomic_load_explicit(&heap->consecutiveZeroReclaimOldGcs,
                                      memory_order_relaxed) > 0U) {
                 atomic_store_explicit(&heap->consecutiveZeroReclaimOldGcs, 0U,
+                                      memory_order_release);
+            }
+            if (atomic_load_explicit(&heap->consecutiveLowGainOldGcs,
+                                     memory_order_relaxed) > 0U) {
+                atomic_store_explicit(&heap->consecutiveLowGainOldGcs, 0U,
                                       memory_order_release);
             }
             mutex_unlock(&heap->regionLock);

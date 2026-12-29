@@ -14707,3 +14707,396 @@ void test_container_awareness_dynamic_quota_ilp32_v1_and_concurrency(void) {
            ">=4GiB clamp, v1 nested + cpu,cpuacct, memory.high, >4KB "
            "memory.stat, WinJob multi-group & 6T concurrent TSan/0-leak OK)\n");
 }
+
+// =============================================================================
+// [Test 130] Destructive-Stress Fixes: SIMD Card/StreamZero Kernels, Tight-Heap
+//            Old GC Policy, Idle Warm Pre-Zeroing & Monotonic Clock Alignment
+// =============================================================================
+void test_destructive_stress_simd_idle_prezero_and_clock_align(void) {
+    printf("  [Test 130] Running SIMD card/stream-zero, tight-heap Old GC "
+           "policy, idle warm pre-zeroing & monotonic clock-alignment...\n");
+
+    // 1. SIMD 256-mask rotation parity & clean-page zero-write safety for
+    //    `HelixSimd_MergeCardLine64`, `HelixSimd_ClearSnapAndExtractDirty64`,
+    //    and `HelixSimd_StreamZero64B`.
+    {
+        _Alignas(64) uint8_t dLine[64], sLine[64], dtLine[64], sCopy[64];
+        memset(dLine, 0, sizeof(dLine));
+        memset(sLine, 0, sizeof(sLine));
+        memset(dtLine, 0, sizeof(dtLine));
+        uint64_t mDrain = 0xDEADBEEFULL, mYoung = 0xCAFEBABEULL,
+                 mSnap = 0x12345678ULL;
+        assert(
+            !HelixSimd_MergeCardLine64(dLine, sLine, dtLine, &mDrain, &mYoung));
+        assert(mDrain == 0ULL && mYoung == 0ULL);
+        assert(!HelixSimd_ClearSnapAndExtractDirty64(sLine, &mSnap));
+        assert(mSnap == 0ULL);
+
+        for (uint32_t m = 0U; m < 256U; m++) {
+            uint64_t expDrain = 0ULL;
+            uint64_t expYoung = 0ULL;
+            uint64_t expSnap = 0ULL;
+            bool expAny = false;
+            bool expSnapAny = false;
+            bool withDelta = ((m & 1U) != 0U);
+            for (uint32_t k = 0U; k < 64U; k++) {
+                uint8_t dv = (uint8_t)(((m + k * 7U) % 5U) == 0U
+                                           ? HELIX_CARD_DIRTY
+                                           : (((m + k * 11U) % 7U) == 0U
+                                                  ? HELIX_CARD_YOUNG_ONLY
+                                                  : HELIX_CARD_CLEAN));
+                uint8_t sv = (uint8_t)(((m + k * 13U) % 6U) == 0U
+                                           ? HELIX_CARD_DIRTY
+                                           : (((m + k * 5U) % 9U) == 0U
+                                                  ? HELIX_CARD_YOUNG_ONLY
+                                                  : HELIX_CARD_CLEAN));
+                uint8_t dtv = (withDelta && ((m + k * 3U) % 11U) == 0U)
+                                  ? HELIX_CARD_DIRTY
+                                  : HELIX_CARD_CLEAN;
+                dLine[k] = dv;
+                sLine[k] = sv;
+                dtLine[k] = dtv;
+                if (dv == HELIX_CARD_DIRTY) {
+                    expDrain |= (1ULL << k);
+                }
+                if (dv != HELIX_CARD_CLEAN || sv != HELIX_CARD_CLEAN) {
+                    expYoung |= (1ULL << k);
+                    expAny = true;
+                }
+                if (withDelta && dtv != HELIX_CARD_CLEAN) {
+                    expAny = true;
+                }
+                if (sv == HELIX_CARD_DIRTY) {
+                    expSnap |= (1ULL << k);
+                }
+                if (sv != HELIX_CARD_CLEAN) {
+                    expSnapAny = true;
+                }
+            }
+            memcpy(sCopy, sLine, sizeof(sCopy));
+            bool gotAny = HelixSimd_MergeCardLine64(
+                dLine, sLine, withDelta ? dtLine : NULL, &mDrain, &mYoung);
+            assert(gotAny == expAny);
+            assert(mDrain == expDrain);
+            assert(mYoung == expYoung);
+            for (uint32_t k = 0U; k < 64U; k++) {
+                assert(dLine[k] == 0U && sLine[k] == 0U);
+                if (withDelta) {
+                    assert(dtLine[k] == 0U);
+                }
+            }
+
+            bool gotSnap = HelixSimd_ClearSnapAndExtractDirty64(sCopy, &mSnap);
+            assert(gotSnap == expSnapAny);
+            assert(mSnap == expSnap);
+            for (uint32_t k = 0U; k < 64U; k++) {
+                assert(sCopy[k] == 0U);
+            }
+        }
+
+        // Streaming zeroer: aligned 4 KiB, unaligned subrange, and len==0.
+        _Alignas(64) uint8_t zBuf[4096];
+        memset(zBuf, 0xA5, sizeof(zBuf));
+        HelixSimd_StreamZero64B(zBuf, 0U);
+        assert(zBuf[0] == 0xA5 && zBuf[4095] == 0xA5);
+        HelixSimd_StreamZero64B(zBuf, sizeof(zBuf));
+        for (size_t i = 0U; i < sizeof(zBuf); i++) {
+            assert(zBuf[i] == 0U);
+        }
+        memset(zBuf, 0x5C, 256U);
+        HelixSimd_StreamZero64B(zBuf + 7U, 193U);
+        assert(zBuf[6] == 0x5C && zBuf[200] == 0x5C);
+        for (size_t i = 7U; i < 200U; i++) {
+            assert(zBuf[i] == 0U);
+        }
+    }
+
+    // 2. Tight fixed-cap Old GC policy & power-of-2 monotonic clock alignment.
+    {
+        assert(HelixPolicy_ComputeEffectiveOldLivePermille(850U, 10U, 16U, 4U,
+                                                           3U, true) == 850U);
+        assert(HelixPolicy_ComputeEffectiveOldLivePermille(850U, 40U, 16U, 0U,
+                                                           3U, true) == 850U);
+        assert(HelixPolicy_ComputeEffectiveOldLivePermille(850U, 16U, 16U, 0U,
+                                                           0U, false) == 850U);
+        assert(HelixPolicy_ComputeEffectiveOldLivePermille(850U, 16U, 16U, 0U,
+                                                           1U, false) == 940U);
+        assert(HelixPolicy_ComputeEffectiveOldLivePermille(850U, 16U, 16U, 0U,
+                                                           2U, false) == 960U);
+        assert(HelixPolicy_ComputeEffectiveOldLivePermille(850U, 16U, 16U, 0U,
+                                                           0U, true) == 960U);
+        assert(HelixPolicy_ComputeEffectiveOldLivePermille(980U, 16U, 16U, 0U,
+                                                           2U, true) == 980U);
+        assert(HelixPolicy_ComputeEffectiveOldLivePermille(0U, 16U, 16U, 0U, 0U,
+                                                           false) == 850U);
+
+        assert(!HelixPolicy_ShouldSkipZeroGainOldPlan(10U, 16U, 1U, 2U, 0ULL,
+                                                      262144U));
+        assert(!HelixPolicy_ShouldSkipZeroGainOldPlan(10U, 16U, 0U, 0U, 0ULL,
+                                                      262144U));
+        assert(!HelixPolicy_ShouldSkipZeroGainOldPlan(40U, 16U, 0U, 2U, 0ULL,
+                                                      262144U));
+        assert(HelixPolicy_ShouldSkipZeroGainOldPlan(16U, 16U, 0U, 1U,
+                                                     262143ULL, 262144U));
+        assert(!HelixPolicy_ShouldSkipZeroGainOldPlan(16U, 16U, 0U, 1U,
+                                                      262144ULL, 262144U));
+
+        // Urgent waits (< 10 ms) and shift==0 bypass alignment verbatim.
+        uint64_t now0 = 100000012345ULL;
+        assert(HelixPolicy_AlignMonotonicDeadlineNs(
+                   now0, 2000000ULL, HELIX_CLOCK_ALIGN_PERF_SHIFT) ==
+               now0 + 2000000ULL);
+        assert(HelixPolicy_AlignMonotonicDeadlineNs(now0, 1500000000ULL, 0U) ==
+               now0 + 1500000000ULL);
+
+        // Perf (shift 26 ~= 67.1 ms) & Eco (shift 28 ~= 268.4 ms) on 1.5s wait.
+        uint64_t dlPerf = HelixPolicy_AlignMonotonicDeadlineNs(
+            now0, 1500000000ULL, HELIX_CLOCK_ALIGN_PERF_SHIFT);
+        assert(dlPerf >= now0 + 1500000000ULL);
+        assert((dlPerf & ((1ULL << HELIX_CLOCK_ALIGN_PERF_SHIFT) - 1ULL)) ==
+               0ULL);
+        assert((dlPerf - (now0 + 1500000000ULL)) <
+               (1ULL << HELIX_CLOCK_ALIGN_PERF_SHIFT));
+
+        uint64_t dlEco = HelixPolicy_AlignMonotonicDeadlineNs(
+            now0, 1500000000ULL, HELIX_CLOCK_ALIGN_ECO_SHIFT);
+        assert(dlEco >= now0 + 1500000000ULL);
+        assert((dlEco & ((1ULL << HELIX_CLOCK_ALIGN_ECO_SHIFT) - 1ULL)) ==
+               0ULL);
+        assert((dlEco - (now0 + 1500000000ULL)) <= (1500000000ULL >> 2));
+
+        // 250 ms Redline wait: 25% leeway = 62.5 ms < 67.1 ms -> steps down to
+        // shift 25 (33.5 ms) so leeway stays strictly <= 25%.
+        uint64_t dlRl = HelixPolicy_AlignMonotonicDeadlineNs(
+            now0, 250000000ULL, HELIX_CLOCK_ALIGN_PERF_SHIFT);
+        assert(dlRl >= now0 + 250000000ULL);
+        assert((dlRl & ((1ULL << 25U) - 1ULL)) == 0ULL);
+        assert((dlRl - (now0 + 250000000ULL)) <= (250000000ULL >> 2));
+
+        // Overflow safety at UINT64_MAX.
+        assert(HelixPolicy_AlignMonotonicDeadlineNs(
+                   UINT64_MAX - 1000ULL, 50000000ULL,
+                   HELIX_CLOCK_ALIGN_PERF_SHIFT) == UINT64_MAX);
+
+        // Live monotonic condvar + aligned timedwait smoke check.
+        helix_mutex_t mu;
+        helix_cond_t cv;
+        helix_mutex_init(&mu);
+        helix_cond_init(&cv);
+        helix_mutex_lock(&mu);
+        helix_cond_timedwait_ns(&cv, &mu, 1000000ULL);
+        uint64_t tStart = (uint64_t)Time_current_nanos();
+        helix_cond_timedwait_aligned_ns(&cv, &mu, 15000000ULL,
+                                        HELIX_CLOCK_ALIGN_PERF_SHIFT);
+        uint64_t tEnd = (uint64_t)Time_current_nanos();
+        helix_mutex_unlock(&mu);
+        helix_cond_destroy(&cv);
+        helix_mutex_destroy(&mu);
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED)
+        assert(tEnd >= tStart + 10000000ULL);
+#else
+        (void)tStart;
+        (void)tEnd;
+#endif
+    }
+
+    // 3. Opportunistic idle warm-region pre-zeroing & PRETOUCHED decay parity.
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    {
+        // 3a. Verify unboosted Eco-mode suppression on an isolated heap
+        //     (never mutating startup-immutable `helixHeap.powerMode` while
+        //     `oldBgThread` is live under TSan).
+        HelixHeap *ecoIso = helixTestAllocZeroedHeap();
+        ecoIso->initialized = true;
+        ecoIso->regionShift = 18U;
+        ecoIso->regionSize = (size_t)1U << 18;
+        ecoIso->powerMode = HELIX_POWER_MODE_ECO;
+        atomic_init(&ecoIso->ecoInteractiveUntilNs, 0ULL);
+        atomic_init(&ecoIso->freeRegionCount, 32U);
+        assert(!HelixHeap_HasWarmDirtyPrezeroWork(ecoIso));
+        assert(HelixHeap_IdlePrezeroWarmStep(ecoIso, 1U) == 0U);
+        free(ecoIso);
+
+        // 3b. End-to-end live-heap warm pre-zeroing + PRETOUCHED decay parity.
+        quiesceBgGcBegin();
+
+        // Start from a clean free pool, then allocate and dirty 12 distinct
+        // regions so `warmFloor` (>= 4) retains the lowest-ID pre-zeroed
+        // regions while higher-ID pre-zeroed regions exceed `warmCutoffId`.
+        HelixHeap_DecayFreeRegionsMode(&helixHeap, true);
+        uint32_t warmIds[12];
+        size_t dirtyLen = 65560U; // Intentionally > 64 KiB and non-64B-aligned
+        if (dirtyLen > helixHeap.regionSize) {
+            dirtyLen = helixHeap.regionSize;
+        }
+        for (uint32_t k = 0U; k < 12U; k++) {
+            HelixRegion *wr =
+                HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_YOUNG, 0, false);
+            assert(wr != NULL);
+            warmIds[k] = wr->id;
+            uintptr_t b = HelixRegion_Base(helixHeap.heapBase,
+                                           helixHeap.regionShift, wr->id);
+            memset((void *)b, 0x5A, dirtyLen);
+            atomic_store_explicit(&wr->dirtyLimit, b + dirtyLen,
+                                  memory_order_release);
+        }
+        // Sort ascending so `warmIds[0]` is lowest-address (warm frontier) and
+        // `warmIds[11]` is highest-address (excess decay candidate).
+        for (uint32_t i = 1U; i < 12U; i++) {
+            uint32_t key = warmIds[i];
+            uint32_t j = i;
+            while (j > 0U && warmIds[j - 1U] > key) {
+                warmIds[j] = warmIds[j - 1U];
+                j--;
+            }
+            warmIds[j] = key;
+        }
+        for (uint32_t k = 0U; k < 12U; k++) {
+            HelixHeap_FreeRegion(&helixHeap, warmIds[k]);
+            assert(helixHeap.regions[warmIds[k]].decayState ==
+                   HELIX_REGION_DECAY_DIRTY);
+        }
+        HelixRegion *warmLow = &helixHeap.regions[warmIds[0]];
+        HelixRegion *warmHigh = &helixHeap.regions[warmIds[11]];
+        uintptr_t baseLow = HelixRegion_Base(helixHeap.heapBase,
+                                             helixHeap.regionShift, warmIds[0]);
+        uintptr_t baseHigh = HelixRegion_Base(
+            helixHeap.heapBase, helixHeap.regionShift, warmIds[11]);
+
+        if (helixHeap.powerMode != HELIX_POWER_MODE_ECO) {
+            assert(HelixHeap_HasWarmDirtyPrezeroWork(&helixHeap));
+            uint64_t pzBefore = atomic_load_explicit(
+                &helixHeap.idlePrezeroedRegions, memory_order_relaxed);
+            uint32_t didPz = HelixHeap_IdlePrezeroWarmStep(&helixHeap, 16U);
+            assert(didPz >= 12U);
+            assert(atomic_load_explicit(&helixHeap.idlePrezeroedRegions,
+                                        memory_order_relaxed) >=
+                   pzBefore + didPz);
+            assert(atomic_load_explicit(&warmLow->dirtyLimit,
+                                        memory_order_acquire) == baseLow);
+            assert(atomic_load_explicit(&warmHigh->dirtyLimit,
+                                        memory_order_acquire) == baseHigh);
+            assert(HelixRegion_HasFlag(warmLow, HELIX_REGION_FLAG_PRETOUCHED));
+            assert(HelixRegion_HasFlag(warmHigh, HELIX_REGION_FLAG_PRETOUCHED));
+            assert(warmLow->decayState == HELIX_REGION_DECAY_DIRTY);
+            assert(warmHigh->decayState == HELIX_REGION_DECAY_DIRTY);
+            assert(!HelixHeap_HasWarmDirtyPrezeroWork(&helixHeap));
+            const uint8_t *checkLow = (const uint8_t *)baseLow;
+            const uint8_t *checkHigh = (const uint8_t *)baseHigh;
+            for (size_t i = 0U; i < dirtyLen; i++) {
+                assert(checkLow[i] == 0U && checkHigh[i] == 0U);
+            }
+
+            // Aggressive decay must retain lowest warm-floor pre-zeroed regions
+            // while releasing resident pages on excess high-ID PRETOUCHED hot
+            // regions (`warmHigh`), clearing PRETOUCHED and leaving DIRTY.
+            HelixHeap_DecayFreeRegionsMode(&helixHeap, true);
+            if (helixHeap.backingStore == NULL ||
+                helixHeap.backingStore->supportsPageRelease) {
+                assert(warmLow->decayState == HELIX_REGION_DECAY_DIRTY);
+                assert(
+                    HelixRegion_HasFlag(warmLow, HELIX_REGION_FLAG_PRETOUCHED));
+                assert(!HelixRegion_HasFlag(warmHigh,
+                                            HELIX_REGION_FLAG_PRETOUCHED));
+                assert(warmHigh->decayState != HELIX_REGION_DECAY_DIRTY);
+            }
+        }
+        quiesceBgGcEnd();
+    }
+#endif
+
+    // 4. Overflow CRDT sparse-set multi-group RSet completeness under Old GC
+    //    with `HelixVerify_SetEnabled(true)` active across >= 3 Old regions.
+    {
+        quiesceBgGcBegin();
+        quiesceBgGcEnd();
+        bool savedVerify = atomic_load_explicit(&helixHeap.verifyEnabled,
+                                                memory_order_acquire);
+        HelixVerify_SetEnabled(&helixHeap, true);
+        static _Atomic(uintptr_t) root130 = 0;
+        scalanative_GC_add_roots(&root130, &root130 + 1);
+        const size_t nTargets = 192U;
+        ArrayHeader *holder = (ArrayHeader *)scalanative_GC_alloc_array(
+            objArrayRtti, nTargets, sizeof(HelixRef_t));
+        assert(holder != NULL);
+        helixStoreRef(&root130, holder);
+        for (size_t i = 0U; i < nTargets; i++) {
+            TestNode *n = allocNode(0x130000ULL + (uint64_t)i);
+            assert(n != NULL);
+            ArrayHeader *hCur = (ArrayHeader *)helixLoadRef(&root130);
+            HelixAtomicRef_t *elems = (HelixAtomicRef_t *)(hCur + 1);
+            helixStoreRef(&elems[i], n);
+            if ((i & 31U) == 31U) {
+                HelixMutatorThread_RetireBuffers(currentMutatorThread);
+                HelixActivePool_ResetSlots(&helixHeap.activeOldCopyPool);
+                HelixActivePool_ResetSlots(&helixHeap.activeSurvivorCopyPool);
+                for (int c = 0; c < 3; c++) {
+                    (void)HelixCollector_CollectYoung(&helixHeap, true);
+                }
+            }
+        }
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        scrubStackFrame();
+        for (int c = 0; c < 3; c++) {
+            (void)HelixCollector_CollectYoung(&helixHeap, true);
+        }
+        // Re-write all 192 slots inside `holder`'s Old cards to force
+        // `HELIX_CRDT_OVERFLOW` referencing targets spanning >= 3 Old regions.
+        {
+            ArrayHeader *hCur = (ArrayHeader *)helixLoadRef(&root130);
+            assert(hCur != NULL);
+            HelixAtomicRef_t *elems = (HelixAtomicRef_t *)(hCur + 1);
+            for (size_t i = 0U; i < nTargets; i++) {
+                TestNode *t = (TestNode *)helixLoadRef(&elems[i]);
+                assert(t != NULL);
+                helixStoreRef(&elems[i], t);
+            }
+        }
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        scrubStackFrame();
+        assert(HelixCollector_CollectOld(&helixHeap, true));
+        {
+            ArrayHeader *hCur = (ArrayHeader *)helixLoadRef(&root130);
+            assert(hCur != NULL);
+            HelixAtomicRef_t *elems = (HelixAtomicRef_t *)(hCur + 1);
+            for (size_t i = 0U; i < nTargets; i++) {
+                TestNode *n = (TestNode *)helixLoadRef(&elems[i]);
+                assert(n != NULL);
+                verifyNode(n, 0x130000ULL + (uint64_t)i);
+            }
+        }
+        helixStoreRef(&root130, NULL);
+        HelixHeap_RemoveCustomRoots(&helixHeap, &root130, &root130 + 1);
+        HelixVerify_SetEnabled(&helixHeap, savedVerify);
+    }
+
+    // 7. F1 steady-state pulse envelope convergence: rising-edge ceiling
+    //    3/4 step (`instRateBps - (diff >> 2)`) never stalls at `inst - 1` or
+    //    permanently re-arms `holdTicks` under flat steady traffic.
+    {
+        HelixPulseEnvelope env8 = {0ULL, 0U, 0U};
+        for (int i = 0; i < 20; i++) {
+            HelixPolicy_UpdatePulseEnvelope(&env8, 8ULL, 3U, 600U, 240U);
+        }
+        assert(env8.envRateBps == 8ULL);
+        assert(env8.holdTicks == 0U);
+
+        HelixPulseEnvelope envBig = {0ULL, 0U, 0U};
+        for (int i = 0; i < 32; i++) {
+            HelixPolicy_UpdatePulseEnvelope(&envBig, 123456789ULL, 3U, 600U,
+                                            240U);
+        }
+        assert(envBig.envRateBps == 123456789ULL);
+        assert(envBig.holdTicks == 0U);
+
+        HelixPulseEnvelope envMax = {UINT64_MAX - 1ULL, 0U, 0U};
+        HelixPolicy_UpdatePulseEnvelope(&envMax, UINT64_MAX, 3U, 600U, 240U);
+        assert(envMax.envRateBps == UINT64_MAX);
+        assert(envMax.holdTicks == 3U);
+    }
+
+    printf("  [Test 130] PASS (SIMD MergeCardLine64/ClearSnap/StreamZero64B "
+           "256-mask, tight Old policy, monotonic aligned condvar, idle "
+           "prezero+PRETOUCHED decay, steady envelope convergence & overflow "
+           "CRDT RSet OK)\n");
+}

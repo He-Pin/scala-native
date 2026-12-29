@@ -2158,6 +2158,8 @@ void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
 typedef struct BuildRSetCardCtx {
     size_t cardIdx;
     uint32_t srcRegion;
+    uint32_t hitGroupMask;
+    uint32_t allGroupsMask;
 } BuildRSetCardCtx;
 
 static void buildRSetOverflowSlotVisitor(HelixHeap *heap, void *slot,
@@ -2165,6 +2167,10 @@ static void buildRSetOverflowSlotVisitor(HelixHeap *heap, void *slot,
                                          void *rawCtx) {
     (void)owner;
     BuildRSetCardCtx *ctx = (BuildRSetCardCtx *)rawCtx;
+    if (UNLIKELY((ctx->hitGroupMask & ctx->allGroupsMask) ==
+                 ctx->allGroupsMask)) {
+        return;
+    }
     uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_acquire);
     if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
         return;
@@ -2185,14 +2191,14 @@ static void buildRSetOverflowSlotVisitor(HelixHeap *heap, void *slot,
 #endif
     int8_t dstGroup = atomic_load_explicit(&heap->regions[dstRegion].groupId,
                                            memory_order_acquire);
-    if (dstGroup >= 0) {
+    if (dstGroup >= 0 && (uint32_t)dstGroup < HELIX_MAX_GROUPS) {
         // Record intra-group cross-region edges too (dstGroup == srcGroup):
         // if srcRegion is skipped at Init-Group-g due to stack/permanent
         // pinning while dstRegion is evacuated, Phase 4.3 must still update
         // references from srcRegion into dstRegion. Evacuated regions in
         // csetTable == HELIX_CSET_OLD are skipped in O(1) by
         // helix_workerOldUpdateRefs.
-        HelixBitmap_SetAtomic(&heap->groupRSets[dstGroup], ctx->cardIdx);
+        ctx->hitGroupMask |= (1U << (uint32_t)dstGroup);
     }
 }
 
@@ -2393,9 +2399,24 @@ void helix_workerOldAccountLeafBytes(HelixHeap *heap, int workerId) {
                                   0ULL);
 }
 
-static inline INLINE void
-processBuildRSetCard(HelixHeap *heap, size_t c, uint32_t srcRegion,
-                     uint32_t committed, uintptr_t scanLimit, uint32_t entry) {
+static INLINE void
+recordBuildRSetWordBit(uint64_t pendingBits[HELIX_MAX_GROUPS],
+                       uint32_t *ioHitGroupsMask, uint32_t groupIdx,
+                       uint64_t cardBit) {
+    uint32_t gBit = 1U << groupIdx;
+    if ((*ioHitGroupsMask & gBit) == 0U) {
+        *ioHitGroupsMask |= gBit;
+        pendingBits[groupIdx] = cardBit;
+    } else {
+        pendingBits[groupIdx] |= cardBit;
+    }
+}
+
+static INLINE void processBuildRSetCardIntoWord(
+    HelixHeap *heap, size_t c, uint32_t srcRegion, uint32_t committed,
+    uintptr_t scanLimit, uint32_t entry, uint32_t allGroupsMask,
+    uint64_t pendingBits[HELIX_MAX_GROUPS], uint32_t *ioHitGroupsMask) {
+    uint64_t cardBit = 1ULL << (c & 63U);
     if (entry != HELIX_CRDT_OVERFLOW) {
         uint16_t lane0 = (uint16_t)(entry & 0xFFFFU);
         uint16_t lane1 = (uint16_t)(entry >> 16);
@@ -2404,8 +2425,9 @@ processBuildRSetCard(HelixHeap *heap, size_t c, uint32_t srcRegion,
             if (r0 < committed && r0 != srcRegion) {
                 int8_t g0 = atomic_load_explicit(&heap->regions[r0].groupId,
                                                  memory_order_acquire);
-                if (g0 >= 0) {
-                    HelixBitmap_SetAtomic(&heap->groupRSets[g0], c);
+                if (g0 >= 0 && (uint32_t)g0 < HELIX_MAX_GROUPS) {
+                    recordBuildRSetWordBit(pendingBits, ioHitGroupsMask,
+                                           (uint32_t)g0, cardBit);
                 }
             }
         }
@@ -2414,16 +2436,41 @@ processBuildRSetCard(HelixHeap *heap, size_t c, uint32_t srcRegion,
             if (r1 < committed && r1 != srcRegion) {
                 int8_t g1 = atomic_load_explicit(&heap->regions[r1].groupId,
                                                  memory_order_acquire);
-                if (g1 >= 0) {
-                    HelixBitmap_SetAtomic(&heap->groupRSets[g1], c);
+                if (g1 >= 0 && (uint32_t)g1 < HELIX_MAX_GROUPS) {
+                    recordBuildRSetWordBit(pendingBits, ioHitGroupsMask,
+                                           (uint32_t)g1, cardBit);
                 }
             }
         }
     } else {
-        BuildRSetCardCtx ctx = {c, srcRegion};
+        BuildRSetCardCtx ctx = {c, srcRegion, 0U, allGroupsMask};
         scanCardPreciseSlots(heap, c, scanLimit, true,
                              HELIX_VISIT_ALL_REFS_FOR_UPDATE,
                              buildRSetOverflowSlotVisitor, &ctx);
+        uint32_t gm = ctx.hitGroupMask;
+        while (gm != 0U) {
+            unsigned g = HelixSwar_Ctz32(gm);
+            gm = HelixSwar_ClearLowestBit32(gm);
+            recordBuildRSetWordBit(pendingBits, ioHitGroupsMask, (uint32_t)g,
+                                   cardBit);
+        }
+    }
+}
+
+static INLINE void flushBuildRSetWord(HelixHeap *heap, size_t wordIdx,
+                                      uint64_t pendingBits[HELIX_MAX_GROUPS],
+                                      uint32_t hitGroupsMask) {
+    while (hitGroupsMask != 0U) {
+        unsigned g = HelixSwar_Ctz32(hitGroupsMask);
+        hitGroupsMask = HelixSwar_ClearLowestBit32(hitGroupsMask);
+        uint64_t addMask = pendingBits[g];
+        HelixBitmap *bm = &heap->groupRSets[g];
+        uint64_t cur =
+            atomic_load_explicit(&bm->words[wordIdx], memory_order_relaxed);
+        if ((cur & addMask) != addMask) {
+            atomic_fetch_or_explicit(&bm->words[wordIdx], addMask,
+                                     memory_order_acq_rel);
+        }
     }
 }
 
@@ -2435,28 +2482,50 @@ processBuildRSetCardRange(HelixHeap *heap, size_t cStart, size_t cEnd,
         return;
     }
     *outCardsScanned += (uint64_t)(cEnd - cStart);
+    uint32_t groupCount = heap->groupPlan.groupCount;
+    if (groupCount == 0U) {
+        return;
+    }
+    uint32_t allGroupsMask =
+        (groupCount >= 32U) ? ~0U : ((1U << groupCount) - 1U);
 
     // Phase 3 CRDT is strictly read-only after Final-Mark STW: test 16 cards
     // (full 64B cache line = 8 KiB heap) per iteration in NEON/AVX2/SSE2 SIMD,
-    // skipping clean lines in ~5 cycles and visiting only non-zero CRDT lanes.
-    size_t c = cStart;
-    for (; c + 16U <= cEnd; c += 16U) {
-        uint32_t nzMask = HelixSimd_CrdtNonZeroMask16(&heap->crdt.entries[c]);
-        while (nzMask != 0U) {
-            unsigned lane = HelixSwar_Ctz32(nzMask);
-            nzMask = HelixSwar_ClearLowestBit32(nzMask);
-            uint32_t entry =
-                HelixCRDT_LoadRelaxed(&heap->crdt, c + (size_t)lane);
-            processBuildRSetCard(heap, c + (size_t)lane, srcRegion, committed,
-                                 scanLimit, entry);
+    // skipping clean lines in ~5 cycles and aggregating all hits inside each
+    // 64-card bitmap word into a single atomic OR per group.
+    size_t cur = cStart;
+    while (cur < cEnd) {
+        size_t wordIdx = cur >> 6;
+        size_t wordEnd = (wordIdx + 1U) << 6;
+        size_t subEnd = (wordEnd < cEnd) ? wordEnd : cEnd;
+        uint64_t pendingBits[HELIX_MAX_GROUPS];
+        uint32_t hitGroupsMask = 0U;
+        size_t c = cur;
+        for (; c + 16U <= subEnd; c += 16U) {
+            uint32_t nzMask =
+                HelixSimd_CrdtNonZeroMask16(&heap->crdt.entries[c]);
+            while (nzMask != 0U) {
+                unsigned lane = HelixSwar_Ctz32(nzMask);
+                nzMask = HelixSwar_ClearLowestBit32(nzMask);
+                uint32_t entry =
+                    HelixCRDT_LoadRelaxed(&heap->crdt, c + (size_t)lane);
+                processBuildRSetCardIntoWord(
+                    heap, c + (size_t)lane, srcRegion, committed, scanLimit,
+                    entry, allGroupsMask, pendingBits, &hitGroupsMask);
+            }
         }
-    }
-    for (; c < cEnd; c++) {
-        uint32_t entry = HelixCRDT_LoadRelaxed(&heap->crdt, c);
-        if (entry != 0U) {
-            processBuildRSetCard(heap, c, srcRegion, committed, scanLimit,
-                                 entry);
+        for (; c < subEnd; c++) {
+            uint32_t entry = HelixCRDT_LoadRelaxed(&heap->crdt, c);
+            if (entry != 0U) {
+                processBuildRSetCardIntoWord(heap, c, srcRegion, committed,
+                                             scanLimit, entry, allGroupsMask,
+                                             pendingBits, &hitGroupsMask);
+            }
         }
+        if (hitGroupsMask != 0U) {
+            flushBuildRSetWord(heap, wordIdx, pendingBits, hitGroupsMask);
+        }
+        cur = subEnd;
     }
 }
 

@@ -2457,12 +2457,16 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->fullGcCount, 0);
     atomic_init(&heap->consecutiveYoungSkips, 0U);
     atomic_init(&heap->consecutiveZeroReclaimOldGcs, 0U);
+    atomic_init(&heap->consecutiveLowGainOldGcs, 0U);
     atomic_init(&heap->lastOldGcCountOnYoungSkip, UINT64_MAX);
     atomic_init(&heap->coRunYoungDuringOldMarkCount, 0);
     atomic_init(&heap->preemptYoungDuringOldPhase4Count, 0);
     atomic_init(&heap->coalescedDecaySyscallsSaved, 0ULL);
     atomic_init(&heap->decaySketchProtectedSkips, 0ULL);
     atomic_init(&heap->pacerCoalescedWakeups, 0ULL);
+    atomic_init(&heap->idlePrezeroedRegions, 0ULL);
+    atomic_init(&heap->idlePrezeroAborts, 0ULL);
+    atomic_init(&heap->clockAlignedWaits, 0ULL);
     HelixFreqSketch_Init(&heap->decayChurnSketch, 0U);
     HelixDecayWheel_Init(&heap->decayWheel, NULL, 0U, helixMonotonicNowNs());
     HelixFreqSketch_Init(&heap->oldCardHotSketch, 0U);
@@ -3566,6 +3570,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     atomic_store_explicit(&heap->consecutiveZeroReclaimOldGcs, 0U,
                           memory_order_release);
+    atomic_store_explicit(&heap->consecutiveLowGainOldGcs, 0U,
+                          memory_order_release);
     heap->recycledGapCount = 0U;
     atomic_store_explicit(&heap->recycledGapHint, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->recycledGapBytes, 0U, memory_order_relaxed);
@@ -3574,6 +3580,10 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     atomic_store_explicit(&heap->pacerCoalescedWakeups, 0ULL,
                           memory_order_relaxed);
+    atomic_store_explicit(&heap->idlePrezeroedRegions, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->idlePrezeroAborts, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&heap->clockAlignedWaits, 0ULL, memory_order_relaxed);
     HelixFreqSketch_Reset(&heap->decayChurnSketch);
     HelixDecayWheel_Reset(&heap->decayWheel, helixMonotonicNowNs());
     // Reset free bitmaps & muzzy/clean counters before `FlushQuarantine` and
@@ -4010,6 +4020,8 @@ static bool tryGrowLocked(HelixHeap *heap, uint32_t additionalRegions,
     // Heap grew by `add > 0` regions under `regionLock` (`add == 0` returned
     // early above), so prior zero-reclaim Old GC verdicts are stale.
     atomic_store_explicit(&heap->consecutiveZeroReclaimOldGcs, 0U,
+                          memory_order_release);
+    atomic_store_explicit(&heap->consecutiveLowGainOldGcs, 0U,
                           memory_order_release);
     if (outAdded != NULL)
         *outAdded = add;

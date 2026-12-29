@@ -981,11 +981,32 @@ enum {
     HELIX_OLD_MERGE_QUANTUM_CARDS = (1U << HELIX_OLD_MERGE_QUANTUM_SHIFT)
 };
 
-static inline INLINE void
-processOldMergeCardSlice(HelixHeap *heap, size_t cStart, size_t cEnd,
-                         bool hasDeltaInBundle, uint8_t *drainCards,
-                         uint8_t *snapCards, uint8_t *deltaSnapCards,
-                         uint8_t *activeCards) {
+static INLINE void processOldMergeCardSlice(HelixHeap *heap, size_t cStart,
+                                            size_t cEnd, bool hasDeltaInBundle,
+                                            uint8_t *drainCards,
+                                            uint8_t *snapCards,
+                                            uint8_t *deltaSnapCards,
+                                            uint8_t *activeCards) {
+    if (LIKELY((cStart & 63U) == 0U && (cEnd - cStart) == 64U)) {
+        uint64_t drainDirtyMask = 0ULL;
+        uint64_t preserveYoungMask = 0ULL;
+        if (!HelixSimd_MergeCardLine64(
+                &drainCards[cStart], &snapCards[cStart],
+                hasDeltaInBundle ? &deltaSnapCards[cStart] : NULL,
+                &drainDirtyMask, &preserveYoungMask)) {
+            return;
+        }
+        if (drainDirtyMask != 0ULL) {
+            HelixHeap_MarkOldDeltaCardMask64(heap, cStart, drainDirtyMask);
+        }
+        uint64_t ym = preserveYoungMask;
+        while (ym != 0ULL) {
+            unsigned lane = HelixSwar_Ctz64(ym);
+            ym = HelixSwar_ClearLowestBit64(ym);
+            HelixBarrier_MarkCardYoungOnly(activeCards, cStart + (size_t)lane);
+        }
+        return;
+    }
     size_t c = cStart;
     while (c < cEnd) {
         c = hasDeltaInBundle
@@ -2848,29 +2869,120 @@ final_mark_in_stw:;
     double curEstSec = (double)atomic_load_explicit(&heap->estimatedOldGcNs,
                                                     memory_order_relaxed) /
                        1e9;
+    uint32_t freeAtP2 =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire);
+    uint32_t oldRegionsAtP2 =
+        atomic_load_explicit(&heap->oldRegionCount, memory_order_acquire);
+    uint32_t reserveAtP2 = HelixHeap_MinFreeReserveRegions(heap);
+    uint32_t growAtP2 =
+        (heap->maxRegions > committed) ? (heap->maxRegions - committed) : 0U;
+    uint32_t lowGainStreak = atomic_load_explicit(
+        &heap->consecutiveLowGainOldGcs, memory_order_acquire);
+    bool isAggressiveStress =
+        (atomic_load_explicit(&heap->stressMode, memory_order_relaxed) ==
+         (uint8_t)HELIX_STRESS_AGGRESSIVE);
+    uint32_t baseLivePm =
+        (heap->liveThreshold > 0.0 && heap->liveThreshold < 1.0)
+            ? (uint32_t)(heap->liveThreshold * 1000.0 + 0.5)
+            : 850U;
     double effLiveThreshold = heap->liveThreshold;
-    if (UNLIKELY(
-            atomic_load_explicit(&heap->stressMode, memory_order_relaxed) ==
-            (uint8_t)HELIX_STRESS_AGGRESSIVE)) {
+    if (UNLIKELY(isAggressiveStress)) {
         // Aggressive chaos mode: evacuate even 100%-live unpinned Old regions
         // to maximize barrier/relocation coverage.
         effLiveThreshold = 1.01;
+    } else {
+        // PITFALL: Do NOT defer tight-heap escalation solely to Pass-2
+        // (`planDeadBytes < 2 * regionSize`). On tight fixed-cap heaps (e.g.
+        // 16M/64M under sustained multi-thread floods), once `lowGainStreak`
+        // reaches >= 1, a baseline 85% Pass-1 plan can barely exceed
+        // `2 * regionSize` dead bytes while freeing only ~2 regions—far slower
+        // than mutator demand—starving free space into Full STW fallback.
+        // Escalating Pass-1 immediately on `lowGainStreak >= 1` keeps
+        // concurrent hand-over-hand evacuation ahead of allocation (`F=0`).
+        uint32_t initPm = HelixPolicy_ComputeEffectiveOldLivePermille(
+            baseLivePm, freeAtP2, reserveAtP2, growAtP2, lowGainStreak, false);
+        double initThresh = (double)initPm / 1000.0;
+        if (initThresh > effLiveThreshold) {
+            effLiveThreshold = initThresh;
+        }
     }
-    HelixGroupingInput gInput = {
-        .regions = heap->regions,
-        .regionCount = committed,
-        .regionSize = heap->regionSize,
-        .freeRegionCount =
-            atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire),
-        .promotionRateBytesPerSec = curPromoBps,
-        .estimatedGcTimeSec = curEstSec,
-        .liveThreshold = effLiveThreshold,
-        .youngRatio = heap->youngRatio,
-        .maxGroups = heap->maxGroups,
-        .activeCopyRegionIds = activeCopyIds,
-        .activeCopyRegionCount = activeCopyCount,
-        .hotMutationSketch = &heap->oldCardHotSketch};
+    HelixGroupingInput gInput = {.regions = heap->regions,
+                                 .regionCount = committed,
+                                 .regionSize = heap->regionSize,
+                                 .freeRegionCount = freeAtP2,
+                                 .promotionRateBytesPerSec = curPromoBps,
+                                 .estimatedGcTimeSec = curEstSec,
+                                 .liveThreshold = effLiveThreshold,
+                                 .youngRatio = heap->youngRatio,
+                                 .maxGroups = heap->maxGroups,
+                                 .activeCopyRegionIds = activeCopyIds,
+                                 .activeCopyRegionCount = activeCopyCount,
+                                 .hotMutationSketch = &heap->oldCardHotSketch};
     HelixGrouping_ConstructGroups(&gInput, &heap->groupPlan);
+    if (!isAggressiveStress && growAtP2 == 0U &&
+        (uint64_t)freeAtP2 <= (uint64_t)reserveAtP2 * 2ULL) {
+        uint64_t planLiveBytes = 0ULL;
+        for (uint32_t g = 0U; g < heap->groupPlan.groupCount; g++) {
+            planLiveBytes += (uint64_t)heap->groupPlan.groups[g].totalLiveBytes;
+        }
+        uint64_t planCapBytes = (uint64_t)heap->groupPlan.totalSelectedRegions *
+                                (uint64_t)heap->regionSize;
+        uint64_t planDeadBytes = (planCapBytes > planLiveBytes)
+                                     ? (planCapBytes - planLiveBytes)
+                                     : 0ULL;
+        bool baseYieldLow =
+            (planDeadBytes < ((uint64_t)heap->regionSize * 2ULL));
+        uint32_t escPm = HelixPolicy_ComputeEffectiveOldLivePermille(
+            baseLivePm, freeAtP2, reserveAtP2, growAtP2, lowGainStreak,
+            baseYieldLow);
+        double escThresh = (double)escPm / 1000.0;
+        if (baseYieldLow && escThresh > gInput.liveThreshold + 1e-6) {
+            // PITFALL 1: Always clear Pass-1 `groupId` assignments before
+            // rebuilding the escalated plan; otherwise regions dropped by
+            // Pass-2 retain stale `groupId >= 0`.
+            for (uint32_t g = 0U; g < heap->groupPlan.groupCount; g++) {
+                const HelixGroup *grp = &heap->groupPlan.groups[g];
+                for (uint32_t i = 0U; i < grp->count; i++) {
+                    atomic_store_explicit(
+                        &heap->regions[grp->regionIds[i]].groupId, -1,
+                        memory_order_relaxed);
+                }
+            }
+            // PITFALL 2: Never artificially cap `gInput.maxGroups` (e.g. <= 4)
+            // on escalated 94-96%-live plans. When `freeAtP2` is tiny (2..6
+            // regions), each early group packs only 1..2 regions and relies on
+            // hand-over-hand snowballing across `heap->maxGroups` to accumulate
+            // >= 1 region of dead bytes; capping `maxGroups` collapses
+            // `planDeadBytes < regionSize`, causing `ShouldSkipZeroGainOldPlan`
+            // to discard the entire plan and forcing Full STW fallbacks.
+            gInput.liveThreshold = escThresh;
+            HelixGrouping_ConstructGroups(&gInput, &heap->groupPlan);
+            planLiveBytes = 0ULL;
+            for (uint32_t g = 0U; g < heap->groupPlan.groupCount; g++) {
+                planLiveBytes +=
+                    (uint64_t)heap->groupPlan.groups[g].totalLiveBytes;
+            }
+            planCapBytes = (uint64_t)heap->groupPlan.totalSelectedRegions *
+                           (uint64_t)heap->regionSize;
+            planDeadBytes = (planCapBytes > planLiveBytes)
+                                ? (planCapBytes - planLiveBytes)
+                                : 0ULL;
+        }
+        if (emptyReclaimed == 0U && heap->groupPlan.groupCount > 0U &&
+            HelixPolicy_ShouldSkipZeroGainOldPlan(
+                freeAtP2, reserveAtP2, growAtP2, lowGainStreak, planDeadBytes,
+                heap->regionSize)) {
+            for (uint32_t g = 0U; g < heap->groupPlan.groupCount; g++) {
+                const HelixGroup *grp = &heap->groupPlan.groups[g];
+                for (uint32_t i = 0U; i < grp->count; i++) {
+                    atomic_store_explicit(
+                        &heap->regions[grp->regionIds[i]].groupId, -1,
+                        memory_order_relaxed);
+                }
+            }
+            HelixGroupPlan_Reset(&heap->groupPlan);
+        }
+    }
     for (uint32_t g = 0U; g < heap->groupPlan.groupCount; g++) {
         const HelixGroup *grp = &heap->groupPlan.groups[g];
         for (uint32_t i = 0U; i < grp->count; i++) {
@@ -3808,6 +3920,12 @@ final_mark_in_stw:;
     // record `lastOldGcCountOnYoungSkip = nextOldCount` AFTER the increment so
     // `lastOldGcCountOnYoungSkip <= oldGcCount` stays invariant.
     mutex_lock(&heap->regionLock);
+    uint32_t freeAfterOld =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+    uint32_t oldRegionsAfterOld =
+        atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed);
+    bool netOldProgress = (emptyReclaimed > 0U) || (freeAfterOld > freeAtP2) ||
+                          (oldRegionsAfterOld < oldRegionsAtP2);
     if (emptyReclaimed + groupReclaimedTotal > 0U) {
         atomic_store_explicit(&heap->consecutiveYoungSkips, 0U,
                               memory_order_relaxed);
@@ -3815,6 +3933,17 @@ final_mark_in_stw:;
                               memory_order_relaxed);
         atomic_store_explicit(&heap->consecutiveZeroReclaimOldGcs, 0U,
                               memory_order_release);
+        if (netOldProgress ||
+            (uint64_t)freeAfterOld > (uint64_t)reserveAtP2 * 2ULL) {
+            atomic_store_explicit(&heap->consecutiveLowGainOldGcs, 0U,
+                                  memory_order_release);
+        } else {
+            uint32_t prevLow = atomic_load_explicit(
+                &heap->consecutiveLowGainOldGcs, memory_order_relaxed);
+            uint32_t nextLow = (prevLow < 16U) ? (prevLow + 1U) : 16U;
+            atomic_store_explicit(&heap->consecutiveLowGainOldGcs, nextLow,
+                                  memory_order_release);
+        }
         (void)atomic_fetch_add_explicit(&heap->oldGcCount, 1ULL,
                                         memory_order_release);
     } else {
@@ -3823,6 +3952,11 @@ final_mark_in_stw:;
         uint32_t nextZeroOld =
             (prevZeroOld < UINT32_MAX) ? (prevZeroOld + 1U) : UINT32_MAX;
         atomic_store_explicit(&heap->consecutiveZeroReclaimOldGcs, nextZeroOld,
+                              memory_order_release);
+        uint32_t prevLow = atomic_load_explicit(&heap->consecutiveLowGainOldGcs,
+                                                memory_order_relaxed);
+        uint32_t nextLow = (prevLow < 16U) ? (prevLow + 1U) : 16U;
+        atomic_store_explicit(&heap->consecutiveLowGainOldGcs, nextLow,
                               memory_order_release);
         uint64_t nextOldCount =
             atomic_fetch_add_explicit(&heap->oldGcCount, 1ULL,

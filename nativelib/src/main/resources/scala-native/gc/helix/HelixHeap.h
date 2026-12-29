@@ -658,6 +658,10 @@ typedef struct HelixHeap {
     // retry to reclaim Yuasa SATB floating garbage while bounding 100%-live OOM
     // cleanly.
     _Atomic(uint32_t) consecutiveZeroReclaimOldGcs;
+    // Consecutive tight-heap Old GCs whose evacuation netted zero free-region
+    // reduction (used to escalate liveThreshold past 85% and suppress futile
+    // copy-pool ping-pong loops).
+    _Atomic(uint32_t) consecutiveLowGainOldGcs;
     atomic_uint_fast64_t lastOldGcCountOnYoungSkip;
     atomic_uint_fast64_t coRunYoungDuringOldMarkCount;
     atomic_uint_fast64_t preemptYoungDuringOldPhase4Count;
@@ -675,6 +679,11 @@ typedef struct HelixHeap {
     // Count of redundant background idle-decay wakeups coalesced by
     // `idleDecayPacer` (observability & Eco battery telemetry).
     atomic_uint_fast64_t pacerCoalescedWakeups;
+    // Opportunistic idle-cycle warm-region pre-zeroing & clock-aligned sleep
+    // telemetry (updated strictly by idle background thread / tests).
+    atomic_uint_fast64_t idlePrezeroedRegions;
+    atomic_uint_fast64_t idlePrezeroAborts;
+    atomic_uint_fast64_t clockAlignedWaits;
     // Telemetry for 4x Logical Medium Super-Regions (`(regionSize/2,
     // 2*regionSize]`): object allocations packed, 4x super-regions opened,
     // and fragmented-heap fallbacks to standard Humongous, plus concurrent
@@ -1597,6 +1606,31 @@ static inline void HelixHeap_MarkOldDeltaCard(HelixHeap *heap, size_t cardIdx) {
     }
 }
 
+static inline void HelixHeap_MarkOldDeltaCardMask64(HelixHeap *heap,
+                                                    size_t alignedBaseCard,
+                                                    uint64_t dirtyMask) {
+    if (dirtyMask == 0ULL || heap->oldDeltaCards == NULL) {
+        return;
+    }
+    uint64_t m = dirtyMask;
+    while (m != 0ULL) {
+        unsigned k = HelixSwar_Ctz64(m);
+        m = HelixSwar_ClearLowestBit64(m);
+        size_t c = alignedBaseCard + (size_t)k;
+        if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
+                                 memory_order_relaxed) == HELIX_CARD_CLEAN) {
+            atomic_store_explicit((_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
+                                  HELIX_CARD_DIRTY, memory_order_release);
+        }
+    }
+    if (LIKELY(heap->oldDeltaBundle.words != NULL)) {
+        size_t bundleIdx = alignedBaseCard >> 6;
+        if (!HelixBitmap_TestRelaxed(&heap->oldDeltaBundle, bundleIdx)) {
+            HelixBitmap_SetAtomic(&heap->oldDeltaBundle, bundleIdx);
+        }
+    }
+}
+
 static inline void HelixHeap_MarkOldDeltaCardRange(HelixHeap *heap,
                                                    size_t startCard,
                                                    size_t cardCount) {
@@ -2487,6 +2521,9 @@ void HelixHeap_DecayAfterOldGC(HelixHeap *heap, bool callerIsMutator,
                                uint64_t startNs, uint64_t endNs);
 bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap);
 uint64_t HelixHeap_NextDecayDelayNs(HelixHeap *heap, uint64_t nowNs);
+bool HelixHeap_HasWarmDirtyPrezeroWork(HelixHeap *heap);
+uint32_t HelixHeap_IdlePrezeroWarmStep(HelixHeap *heap,
+                                       uint32_t maxRegionsPerStep);
 uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap);
 void HelixHeap_ShrinkSpecialObjectsLocked(HelixHeap *heap);
 void HelixHeap_NotifyGcProgress(HelixHeap *heap);

@@ -1993,9 +1993,12 @@ NOINLINE void test_parallel_deferred_reclaim_and_multitb_region_sizing(void) {
     //    pre-existing taskCursor so any missing cursor reset fails immediately.
     HelixHeap_EnsureOldMetadata(&helixHeap);
     HelixHeap_EnsureWorkersForTask(&helixHeap, false);
-    quiesceBgGcBegin();
-
     enum { NREG = 24 };
+    if (atomic_load_explicit(&helixHeap.freeRegionCount, memory_order_acquire) <
+        (uint32_t)NREG + 4U) {
+        (void)HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    }
+    quiesceBgGcBegin();
     uint32_t ids[NREG];
     size_t granulesPerRegion =
         helixHeap.regionSize >> HELIX_BITMAP_GRANULARITY_SHIFT;
