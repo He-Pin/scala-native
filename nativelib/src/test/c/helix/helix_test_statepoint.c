@@ -3177,8 +3177,8 @@ NOINLINE void test_alloc_entry_floor(void) {
     size_t big = helixHeap.regionSize * 3;
     void *src = scalanative_GC_alloc_array(objArrayRtti, 4, sizeof(HelixRef_t));
     void *bytes = scalanative_GC_alloc_array(byteArrayRtti, 4, 1);
-    for (int entry = 0; entry < 7; entry++) {
-        EntryFloorProbe probe = {.mutator = self, .wantFloor = entry < 5};
+    for (int entry = 0; entry < 8; entry++) {
+        EntryFloorProbe probe = {.mutator = self, .wantFloor = entry < 6};
         pthread_t thread;
         assert(pthread_create(&thread, NULL, entryFloorProbeMain, &probe) == 0);
         while (!atomic_load(&probe.locked))
@@ -3201,6 +3201,9 @@ NOINLINE void test_alloc_entry_floor(void) {
             obj = scalanative_GC_helix_alloc_array_1(byteArrayRtti, big);
             break;
         case 5:
+            obj = scalanative_GC_helix_alloc_blob_array(blobArrayRtti, big);
+            break;
+        case 6:
             obj = scalanative_GC_helix_copy_of_prim(byteArrayRtti, bytes, 0, 4,
                                                     big, 1);
             break;
