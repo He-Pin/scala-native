@@ -3159,11 +3159,7 @@ HELIX_ALLOC_SLOW_PATH NOINLINE void *HelixHeap_AllocSlow(Rtti *rtti,
 }
 
 HELIX_ALLOC_SLOW_PATH NOINLINE void *
-HelixHeap_AllocArraySlow(Rtti *rtti, size_t length, size_t stride) {
-#if HELIX_HAS_MUSTTAIL
-    HELIX_MANAGED_ENTRY(currentMutatorThread);
-    HELIX_MANAGED_ENTRY_SET_FLOOR(HELIX_MANAGED_ENTRY_OWNER());
-#endif
+HelixHeap_AllocArrayRecorded(Rtti *rtti, size_t length, size_t stride) {
     size_t size;
     if (UNLIKELY(__builtin_mul_overflow(length, stride, &size) ||
                  __builtin_add_overflow(size, (size_t)rtti->size, &size) ||
@@ -3175,6 +3171,15 @@ HelixHeap_AllocArraySlow(Rtti *rtti, size_t length, size_t stride) {
     }
     size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);
     return HelixHeap_AllocArray(&helixHeap, rtti, length, stride, size);
+}
+
+HELIX_ALLOC_SLOW_PATH NOINLINE void *
+HelixHeap_AllocArraySlow(Rtti *rtti, size_t length, size_t stride) {
+#if HELIX_HAS_MUSTTAIL
+    HELIX_MANAGED_ENTRY(currentMutatorThread);
+    HELIX_MANAGED_ENTRY_SET_FLOOR(HELIX_MANAGED_ENTRY_OWNER());
+#endif
+    return HelixHeap_AllocArrayRecorded(rtti, length, stride);
 }
 
 HELIX_ALLOC_SLOW_PATH NOINLINE void *

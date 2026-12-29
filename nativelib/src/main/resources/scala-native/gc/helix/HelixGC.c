@@ -132,7 +132,8 @@ NOINLINE void scalanative_GC_shutdown(void) {
 // heap, and a function can only be tail-called by one with the same parameters.
 // Each entry therefore gets a slow path of its own, which it tail-calls and
 // which records the managed frame, see HELIX_TAIL_CALL. Without tail calls the
-// entry records the frame.
+// entry records the frame. The heap functions that they call must not record it
+// again, as a nested record gives up the floor of the outer one.
 #if HELIX_HAS_MUSTTAIL
 #define HELIX_ALLOC_SPECIALIZED_ENTRY() ((void)0)
 #define HELIX_ALLOC_SPECIALIZED_SLOW(NAME, PARAMS, ALLOC)                      \
@@ -156,8 +157,9 @@ NOINLINE void scalanative_GC_shutdown(void) {
 #define DEFINE_HELIX_ALLOC_SMALL_SIZE(SZ)                                      \
     HELIX_ALLOC_SPECIALIZED_SLOW(                                              \
         helix_allocSmallSlow_##SZ, (void *info),                               \
-        HelixHeap_AllocSmallSlow(                                              \
-            (Rtti *)info, Helix_AlignUp((size_t)(SZ), HELIX_ALLOC_ALIGNMENT))) \
+        HelixHeap_AllocSmall(                                                  \
+            &helixHeap, (Rtti *)info,                                          \
+            Helix_AlignUp((size_t)(SZ), HELIX_ALLOC_ALIGNMENT)))               \
     HELIX_GC_ALLOC_INLINE void *scalanative_GC_helix_alloc_small_##SZ(         \
         void *info) {                                                          \
         const size_t alignedSz =                                               \
@@ -279,8 +281,8 @@ scalanative_GC_helix_alloc_raw_ptr_box(void *info, size_t size) {
 
 #define DEFINE_HELIX_ALLOC_ARRAY_STRIDE(STRIDE, SHIFT)                         \
     HELIX_ALLOC_SPECIALIZED_SLOW(                                              \
-        helix_allocArraySlow_##STRIDE, (Rtti *info, size_t length),            \
-        HelixHeap_AllocArraySlow(info, length, (size_t)(STRIDE)))              \
+        helix_allocArraySlow_##STRIDE, (Rtti * info, size_t length),           \
+        HelixHeap_AllocArrayRecorded(info, length, (size_t)(STRIDE)))          \
     HELIX_ALLOC_MAYBE_NOINLINE void *                                          \
         scalanative_GC_helix_alloc_array_##STRIDE(Rtti *info, size_t length) { \
         if (LIKELY(length <= 8192U)) {                                         \
@@ -316,7 +318,7 @@ HELIX_ALLOC_MAYBE_NOINLINE void *
 scalanative_GC_helix_alloc_blob_array(Rtti *info, size_t length) {
     HELIX_MANAGED_ENTRY(currentMutatorThread);
     HELIX_MANAGED_ENTRY_SET_FLOOR(HELIX_MANAGED_ENTRY_OWNER());
-    return HelixHeap_AllocArraySlow(info, length, 1U);
+    return HelixHeap_AllocArrayRecorded(info, length, 1U);
 }
 
 HELIX_ALLOC_MAYBE_NOINLINE void *

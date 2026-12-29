@@ -2460,6 +2460,9 @@ HELIX_ALLOC_SLOW_PATH NOINLINE void *HelixHeap_AllocSlow(Rtti *rtti,
                                                          size_t alignedSize);
 HELIX_ALLOC_SLOW_PATH NOINLINE void *
 HelixHeap_AllocArraySlow(Rtti *rtti, size_t length, size_t stride);
+// The same for an entry that has recorded the managed frame itself.
+HELIX_ALLOC_SLOW_PATH NOINLINE void *
+HelixHeap_AllocArrayRecorded(Rtti *rtti, size_t length, size_t stride);
 HELIX_ALLOC_SLOW_PATH NOINLINE void *
 HelixHeap_CopyOfRefsSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
                          size_t copyLen, size_t newLen);

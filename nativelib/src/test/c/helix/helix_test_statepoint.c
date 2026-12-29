@@ -3107,6 +3107,13 @@ HELIX_TEST_ENTRY_RET(helixTestRetArray,
 HELIX_TEST_ENTRY_RET(helixTestRetCopy,
                      scalanative_GC_helix_copy_of_refs(objArrayRtti, NULL, 0, 0,
                                                        4))
+HELIX_TEST_ENTRY_RET(helixTestRetSized,
+                     scalanative_GC_helix_alloc_small_16(emptyObjRtti))
+HELIX_TEST_ENTRY_RET(helixTestRetArraySized,
+                     scalanative_GC_helix_alloc_array_1(byteArrayRtti, 32))
+HELIX_TEST_ENTRY_RET(helixTestRetCopyPrim,
+                     scalanative_GC_helix_copy_of_prim(byteArrayRtti, NULL, 0,
+                                                       0, 32, 1))
 
 // An allocation that leaves the inline path records the address it returns to
 // in its caller. A record of an address inside the runtime is no statepoint,
@@ -3116,8 +3123,9 @@ NOINLINE void test_alloc_entry_records_caller(void) {
     MutatorThread *self = currentMutatorThread;
     assert(self != NULL && self->managedEntrySlot == 0);
     uintptr_t (*const entries[])(MutatorThread *) = {
-        helixTestRetSmall, helixTestRetAny, helixTestRetArray,
-        helixTestRetCopy};
+        helixTestRetSmall,   helixTestRetAny,   helixTestRetArray,
+        helixTestRetCopy,    helixTestRetSized, helixTestRetArraySized,
+        helixTestRetCopyPrim};
     for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
         uintptr_t ret = entries[i](self);
         uintptr_t start = (uintptr_t)entries[i];
@@ -3160,7 +3168,7 @@ static void *entryFloorProbeMain(void *arg) {
 }
 
 // The allocation entries take no reference, so the scan skips their C frames.
-// The copying entry keeps its source array in one and must not skip them.
+// The copying entries keep their source array in one and must not skip them.
 NOINLINE void test_alloc_entry_floor(void) {
     printf("[Regression] Slow allocations hide their own C frames... ");
     MutatorThread *self = currentMutatorThread;
@@ -3168,8 +3176,9 @@ NOINLINE void test_alloc_entry_floor(void) {
     // Too big for a shared region, so it has to take the lock.
     size_t big = helixHeap.regionSize * 3;
     void *src = scalanative_GC_alloc_array(objArrayRtti, 4, sizeof(HelixRef_t));
-    for (int entry = 0; entry < 5; entry++) {
-        EntryFloorProbe probe = {.mutator = self, .wantFloor = entry != 4};
+    void *bytes = scalanative_GC_alloc_array(byteArrayRtti, 4, 1);
+    for (int entry = 0; entry < 7; entry++) {
+        EntryFloorProbe probe = {.mutator = self, .wantFloor = entry < 5};
         pthread_t thread;
         assert(pthread_create(&thread, NULL, entryFloorProbeMain, &probe) == 0);
         while (!atomic_load(&probe.locked))
@@ -3187,6 +3196,13 @@ NOINLINE void test_alloc_entry_floor(void) {
             break;
         case 3:
             obj = scalanative_GC_alloc_array(byteArrayRtti, big, 1);
+            break;
+        case 4:
+            obj = scalanative_GC_helix_alloc_array_1(byteArrayRtti, big);
+            break;
+        case 5:
+            obj = scalanative_GC_helix_copy_of_prim(byteArrayRtti, bytes, 0, 4,
+                                                    big, 1);
             break;
         default:
             obj = scalanative_GC_helix_copy_of_refs(objArrayRtti, src, 0, 4,
