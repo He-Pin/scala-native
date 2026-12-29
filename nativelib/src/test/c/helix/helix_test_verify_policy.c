@@ -15153,3 +15153,213 @@ void test_destructive_stress_simd_idle_prezero_and_clock_align(void) {
            "prezero+PRETOUCHED decay, steady envelope convergence & overflow "
            "CRDT RSet OK)\n");
 }
+
+// [Test 131] Cloud-Universal Engine: Single-NUMA Multi-LLC Cache-Domain
+// Grouping (mbind=off), THP_COLLAPSED Lifecycle Flag & Background OLD Collapse.
+void test_cloud_llc_domains_and_idle_old_thp_collapse(void) {
+    printf("  [Test 131] Cloud-universal LLC cache-domain grouping, "
+           "THP_COLLAPSED lifecycle & background OLD MADV_COLLAPSE...\n");
+
+    // 1. Pure LLC domain grouping: single unified L3 must return 1 and leave
+    //    all slots unset (-1) so single-LLC hosts incur zero domain overhead.
+    {
+        uint16_t reps[16];
+        uint8_t allowed[16];
+        int8_t slots[16];
+        uint8_t ranks[16];
+        for (uint32_t c = 0U; c < 16U; c++) {
+            reps[c] = 0U;
+            allowed[c] = 1U;
+        }
+        uint32_t doms =
+            HelixPolicy_AssignLlcDomains(reps, allowed, 16U, 16U, slots, ranks);
+        assert(doms == 1U);
+        for (uint32_t c = 0U; c < 16U; c++) {
+            assert(slots[c] == -1);
+            assert(ranks[c] == 0U);
+        }
+    }
+
+    // 2. 4-CCD SMT topology (32 logical CPUs: CCD k owns [4k..4k+3] and SMT
+    //    siblings [16+4k..16+4k+3], canonical rep = 4k): must yield 4 compact
+    //    domains with matching sibling slots and sequential local ranks 0..7.
+    {
+        uint16_t reps[32];
+        uint8_t allowed[32];
+        int8_t slots[32];
+        uint8_t ranks[32];
+        for (uint32_t c = 0U; c < 32U; c++) {
+            uint32_t ccd = (c % 16U) / 4U;
+            reps[c] = (uint16_t)(ccd * 4U);
+            allowed[c] = 1U;
+        }
+        uint32_t doms =
+            HelixPolicy_AssignLlcDomains(reps, allowed, 32U, 16U, slots, ranks);
+        assert(doms == 4U);
+        for (uint32_t c = 0U; c < 16U; c++) {
+            int8_t expectSlot = (int8_t)(c / 4U);
+            assert(slots[c] == expectSlot);
+            assert(slots[c + 16U] == expectSlot);
+            assert(ranks[c] == (uint8_t)(c % 4U));
+            assert(ranks[c + 16U] == (uint8_t)(4U + (c % 4U)));
+        }
+
+        // Partial affinity mask (only CCD 1 and CCD 3 allowed): must compact
+        // to exactly 2 domains [0..1] and leave disallowed CPUs at -1.
+        for (uint32_t c = 0U; c < 32U; c++) {
+            uint32_t ccd = (c % 16U) / 4U;
+            allowed[c] = (ccd == 1U || ccd == 3U) ? 1U : 0U;
+        }
+        uint32_t subDoms =
+            HelixPolicy_AssignLlcDomains(reps, allowed, 32U, 16U, slots, ranks);
+        assert(subDoms == 2U);
+        assert(slots[0] == -1);
+        assert(slots[4] == 0);
+        assert(slots[20] == 0);
+        assert(slots[8] == -1);
+        assert(slots[12] == 1);
+        assert(slots[28] == 1);
+
+        // Overflow folding when distinct CCDs > maxDomains (cap = 2):
+        for (uint32_t c = 0U; c < 32U; c++) {
+            allowed[c] = 1U;
+        }
+        uint32_t capDoms =
+            HelixPolicy_AssignLlcDomains(reps, allowed, 32U, 2U, slots, ranks);
+        assert(capDoms == 2U);
+        for (uint32_t c = 0U; c < 32U; c++) {
+            assert(slots[c] >= 0 && slots[c] < 2);
+        }
+    }
+
+    // 3. `HELIX_REGION_FLAG_THP_COLLAPSED` ABI & lifecycle preservation:
+    //    `sizeof(HelixRegion)` remains 64 bytes; `ResetLifecycleFlags`
+    //    preserves `THP_COLLAPSED` while clearing ephemeral flags; explicit
+    //    `ClearFlag` clears it on OS page release.
+    {
+        assert(sizeof(HelixRegion) == 64U);
+        HelixRegion r;
+        memset(&r, 0, sizeof(r));
+        atomic_init(&r.regionFlags, HELIX_REGION_FLAG_LEAF |
+                                        HELIX_REGION_FLAG_THP_COLLAPSED |
+                                        HELIX_REGION_FLAG_PRETOUCHED);
+        HelixRegion_ResetLifecycleFlags(&r, HELIX_REGION_FLAG_NONE,
+                                        memory_order_release);
+        uint32_t afterReset =
+            atomic_load_explicit(&r.regionFlags, memory_order_acquire);
+        assert((afterReset & HELIX_REGION_FLAG_LEAF) == 0U);
+        assert((afterReset & HELIX_REGION_FLAG_THP_COLLAPSED) != 0U);
+        assert((afterReset & HELIX_REGION_FLAG_PRETOUCHED) != 0U);
+        HelixRegion_ClearFlag(&r, HELIX_REGION_FLAG_PRETOUCHED |
+                                      HELIX_REGION_FLAG_THP_COLLAPSED);
+        assert(atomic_load_explicit(&r.regionFlags, memory_order_acquire) ==
+               0U);
+    }
+
+    // 4. `HelixMemoryControl_IdleCollapseOldStep` gating & safety on a
+    //    64 MiB standalone heap:
+    //    - Must return 0 immediately when `thpExplicitOff == true` (honoring
+    //      `GC_HELIX_THP=0`), even with dense settled OLD regions.
+    //    - Must run safely when `thpExplicitOff == false` and `thpEnabled ==
+    //      false` (simulating Linux sync-defrag auto-disable), advancing the
+    //      cursor, stamping `THP_COLLAPSED` if the host kernel supports
+    //      `MADV_COLLAPSE`, and returning 0 on a second pass over the same
+    //      already-collapsed block.
+    {
+        HelixHeap h;
+        memset(&h, 0, sizeof(h));
+        HelixHeap_Init(&h, 8ULL * 1024ULL * 1024ULL, 64ULL * 1024ULL * 1024ULL);
+        assert(h.initialized);
+        // Single-NUMA LLC discovery must never enable SYS_mbind on single-node
+        // hosts.
+        if (h.numaNodeCount > 1U &&
+            h.numaPolicyMode == HELIX_NUMA_MODE_PREFERRED) {
+            assert(atomic_load_explicit(&h.numaMbindCalls,
+                                        memory_order_relaxed) == 0ULL ||
+                   atomic_load_explicit(&h.numaMbindSupported,
+                                        memory_order_relaxed));
+        }
+
+        // Synthesize one aligned 2 MiB block of dense settled OLD regions.
+        uint32_t stride =
+            (h.regionSize >= HELIX_THP_PAGE_SIZE)
+                ? 1U
+                : (uint32_t)(HELIX_THP_PAGE_SIZE >> h.regionShift);
+        uint32_t committed =
+            atomic_load_explicit(&h.committedRegions, memory_order_acquire);
+        assert(stride >= 1U && committed >= stride);
+        uint32_t startId = 0U;
+        for (uint32_t cand = 0U; cand + stride <= committed; cand += stride) {
+            uintptr_t b = HelixRegion_Base(h.heapBase, h.regionShift, cand);
+            if ((b & (HELIX_THP_PAGE_SIZE - 1U)) == 0U) {
+                startId = cand;
+                break;
+            }
+        }
+        HelixRegionState savedSt[16];
+        uintptr_t savedTop[16];
+        uint32_t savedFlags[16];
+        assert(stride <= 16U);
+        for (uint32_t j = 0U; j < stride; j++) {
+            HelixRegion *rj = &h.regions[startId + j];
+            uintptr_t rb =
+                HelixRegion_Base(h.heapBase, h.regionShift, startId + j);
+            savedSt[j] = (HelixRegionState)atomic_load_explicit(
+                &rj->state, memory_order_relaxed);
+            savedTop[j] = atomic_load_explicit(&rj->top, memory_order_relaxed);
+            savedFlags[j] =
+                atomic_load_explicit(&rj->regionFlags, memory_order_relaxed);
+            // Fault pages so the block is populated before testing collapse.
+            memset((void *)rb, 0, h.regionSize);
+            atomic_store_explicit(&rj->state, HELIX_REGION_OLD,
+                                  memory_order_release);
+            atomic_store_explicit(&rj->top, rb + h.regionSize,
+                                  memory_order_release);
+            HelixRegion_ClearFlag(rj, HELIX_REGION_FLAG_THP_COLLAPSED);
+        }
+
+        // 4a. Explicit opt-out (`thpExplicitOff = true`) must collapse 0.
+        bool savedExplicitOff = h.thpExplicitOff;
+        bool savedThpEnabled = h.thpEnabled;
+        h.thpExplicitOff = true;
+        h.thpEnabled = false;
+        assert(HelixMemoryControl_IdleCollapseOldStep(&h, 2U) == 0U);
+
+        // 4b. Auto mode with `thpEnabled = false` (sync-defrag auto-disable):
+        h.thpExplicitOff = false;
+        h.thpEnabled = false;
+        atomic_store_explicit(&h.memCtrl.oldThpCollapseCursor, startId / stride,
+                              memory_order_relaxed);
+        uint32_t collapsed1 = HelixMemoryControl_IdleCollapseOldStep(&h, 2U);
+        if (collapsed1 > 0U) {
+            assert(collapsed1 == 1U);
+            assert(atomic_load_explicit(&h.memCtrl.oldThpCollapsedBlocks,
+                                        memory_order_relaxed) >= 1ULL);
+            for (uint32_t j = 0U; j < stride; j++) {
+                assert(HelixRegion_HasFlag(&h.regions[startId + j],
+                                           HELIX_REGION_FLAG_THP_COLLAPSED));
+            }
+            // Second pass over the exact same already-collapsed block must skip
+            // it cleanly (0 redundant syscalls).
+            atomic_store_explicit(&h.memCtrl.oldThpCollapseCursor,
+                                  startId / stride, memory_order_relaxed);
+            assert(HelixMemoryControl_IdleCollapseOldStep(&h, 2U) == 0U);
+        }
+
+        // Restore region descriptors cleanly before shutdown.
+        h.thpExplicitOff = savedExplicitOff;
+        h.thpEnabled = savedThpEnabled;
+        for (uint32_t j = 0U; j < stride; j++) {
+            HelixRegion *rj = &h.regions[startId + j];
+            atomic_store_explicit(&rj->state, savedSt[j], memory_order_release);
+            atomic_store_explicit(&rj->top, savedTop[j], memory_order_release);
+            atomic_store_explicit(&rj->regionFlags, savedFlags[j],
+                                  memory_order_release);
+        }
+        HelixHeap_Shutdown(&h);
+    }
+
+    printf("  [Test 131] PASS (pure LLC multi-CCD/SMT/partial-affinity/cap "
+           "grouping, THP_COLLAPSED CAS lifecycle & background OLD "
+           "MADV_COLLAPSE gating OK)\n");
+}

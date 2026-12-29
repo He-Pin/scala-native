@@ -2636,6 +2636,78 @@ uint32_t HelixPolicy_ParseLinuxRangeList(const char *raw, uint32_t maxValExcl,
     return count;
 }
 
+uint32_t HelixPolicy_AssignLlcDomains(const uint16_t *cpuLlcRepIds,
+                                      const uint8_t *cpuAllowedMask,
+                                      uint32_t cpuCount, uint32_t maxDomains,
+                                      int8_t *outCpuToSlot,
+                                      uint8_t *outCpuLocalRank) {
+    if (outCpuToSlot != NULL) {
+        for (uint32_t c = 0U; c < cpuCount; c++) {
+            outCpuToSlot[c] = -1;
+        }
+    }
+    if (outCpuLocalRank != NULL) {
+        for (uint32_t c = 0U; c < cpuCount; c++) {
+            outCpuLocalRank[c] = 0U;
+        }
+    }
+    if (cpuLlcRepIds == NULL || cpuCount == 0U || maxDomains < 2U ||
+        outCpuToSlot == NULL || outCpuLocalRank == NULL) {
+        return 1U;
+    }
+    if (maxDomains > HELIX_NUMA_MAX_NODES) {
+        maxDomains = HELIX_NUMA_MAX_NODES;
+    }
+    uint16_t uniqueReps[HELIX_NUMA_MAX_NODES];
+    uint8_t slotRanks[HELIX_NUMA_MAX_NODES];
+    for (uint32_t i = 0U; i < HELIX_NUMA_MAX_NODES; i++) {
+        uniqueReps[i] = 0U;
+        slotRanks[i] = 0U;
+    }
+    uint32_t numDomains = 0U;
+
+    for (uint32_t c = 0U; c < cpuCount; c++) {
+        if (cpuAllowedMask != NULL && cpuAllowedMask[c] == 0U) {
+            continue;
+        }
+        uint16_t rep = cpuLlcRepIds[c];
+        if (rep == UINT16_MAX) {
+            continue;
+        }
+        uint32_t slot = numDomains;
+        for (uint32_t d = 0U; d < numDomains; d++) {
+            if (uniqueReps[d] == rep) {
+                slot = d;
+                break;
+            }
+        }
+        if (slot == numDomains) {
+            if (numDomains < maxDomains) {
+                uniqueReps[numDomains] = rep;
+                slot = numDomains++;
+            } else {
+                // Fold overflow LLC domains deterministically across active
+                // slots so hosts with > maxDomains CCDs stay balanced.
+                slot = (uint32_t)rep % maxDomains;
+            }
+        }
+        outCpuToSlot[c] = (int8_t)slot;
+        outCpuLocalRank[c] = slotRanks[slot];
+        if (slotRanks[slot] < 255U) {
+            slotRanks[slot]++;
+        }
+    }
+
+    if (numDomains <= 1U) {
+        for (uint32_t c = 0U; c < cpuCount; c++) {
+            outCpuToSlot[c] = -1;
+            outCpuLocalRank[c] = 0U;
+        }
+        return 1U;
+    }
+    return numDomains;
+}
+
 static char helix_ascii_lower(char c) {
     return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
 }

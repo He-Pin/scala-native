@@ -684,7 +684,7 @@ def evaluate_verdict(cur: dict, prev: dict, max_stw_ms: float) -> bool:
 def write_summary_markdown(
     cur: dict, prev: dict, max_stw_ms: float, gate_ok: bool, out_dir: Path
 ) -> str:
-    """Write a compact ~25-line AI/human scoreboard to `<out_dir>/summary.md`."""
+    """Write a compact ~25-line summary scoreboard to `<out_dir>/summary.md`."""
     cpu_b = cur.get("host_cpu_budget", {})
     cpu_note = (
         f"parallelism={cpu_b.get('parallelism', '?')}, "
@@ -831,7 +831,7 @@ def main() -> int:
     ap.add_argument(
         "--compact",
         action="store_true",
-        help="Token-saving mode: write full raw logs to files and emit only 1-line progress + summary.md",
+        help="Compact console mode: write full raw logs to files and emit only 1-line progress + summary.md",
     )
     ap.add_argument(
         "--strict-freshness",

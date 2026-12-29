@@ -1442,6 +1442,7 @@ helixOldBackgroundCoordinator(void *rawArg) {
                     HelixHeap_DecayFreeRegionsMode(heap, false);
                 }
                 (void)HelixMemoryControl_PretouchStep(heap, 2U);
+                bool runOldThpCollapse = false;
                 if (!releaseDue && !deferIdleDecay &&
                     !atomic_load_explicit(&heap->bgShutdown,
                                           memory_order_acquire) &&
@@ -1459,6 +1460,7 @@ helixOldBackgroundCoordinator(void *rawArg) {
                     if (pzNowNs > pzLastGcNs &&
                         (pzNowNs - pzLastGcNs) >= 100000000ULL) {
                         (void)HelixHeap_IdlePrezeroWarmStep(heap, 16U);
+                        runOldThpCollapse = true;
                     }
                 }
                 mutex_unlock(&heap->gcCycleLock);
@@ -1467,6 +1469,12 @@ helixOldBackgroundCoordinator(void *rawArg) {
                     // may need a collection meanwhile. Clears `oldDecayDueNs`
                     // once it has run to the end.
                     HelixHeap_DecayFreeRegionsMode(heap, true);
+                } else if (runOldThpCollapse) {
+                    // PITFALL: Run progressive `MADV_COLLAPSE` strictly
+                    // outside `gcCycleLock` on the background coordinator so
+                    // mutator Young/Old GC requests never stall behind kernel
+                    // hugepage compaction.
+                    (void)HelixMemoryControl_IdleCollapseOldStep(heap, 2U);
                 }
             }
         }

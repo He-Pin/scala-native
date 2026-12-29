@@ -211,7 +211,8 @@ static void helixApplyRangeReleaseResult(HelixHeap *heap, uint32_t startId,
             } else {
                 r->decayState = HELIX_REGION_DECAY_MUZZY;
             }
-            HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_PRETOUCHED);
+            HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_PRETOUCHED |
+                                         HELIX_REGION_FLAG_THP_COLLAPSED);
         }
         r->idleCycles = 0;
     }

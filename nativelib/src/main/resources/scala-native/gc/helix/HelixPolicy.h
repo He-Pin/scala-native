@@ -612,6 +612,17 @@ uint32_t HelixPolicy_MinimumActiveStripes(uint32_t maxAllowed,
 uint32_t HelixPolicy_ParseLinuxRangeList(const char *raw, uint32_t maxValExcl,
                                          uint16_t *outIds, uint32_t outCap);
 
+// Assign contiguous cache-domain slots `[0..domainCount)` for CPUs sharing an
+// L3/LLC (`shared_cpu_list` canonical representative IDs) on single-NUMA
+// multi-CCD / multi-cluster hosts. Returns 1 and resets `outCpuToSlot` to -1
+// when fewer than 2 distinct allowed LLC domains exist; otherwise returns the
+// distinct domain count in `[2..maxDomains]`. Pure helper (zero syscalls/heap).
+uint32_t HelixPolicy_AssignLlcDomains(const uint16_t *cpuLlcRepIds,
+                                      const uint8_t *cpuAllowedMask,
+                                      uint32_t cpuCount, uint32_t maxDomains,
+                                      int8_t *outCpuToSlot,
+                                      uint8_t *outCpuLocalRank);
+
 // Build-time (`SCALANATIVE_GC_CONFIG_NUMA_MODE`) and runtime (`GC_HELIX_NUMA`)
 // configuration modes. Encoded integers 0..3 match `GarbageCollectorConfig`.
 typedef enum HelixNumaConfigMode {

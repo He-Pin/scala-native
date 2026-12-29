@@ -569,12 +569,91 @@ static void helixInitNumaTopology(HelixHeap *heap,
     uint16_t rawNodes[HELIX_NUMA_MAX_NODES];
     uint32_t rawCount =
         helixDiscoverLinuxAllowedNodes(rawNodes, HELIX_NUMA_MAX_NODES);
-    if (rawCount <= 1U) {
-        return;
-    }
     cpu_set_t affSet;
     CPU_ZERO(&affSet);
     bool hasAff = (sched_getaffinity(0, sizeof(affSet), &affSet) == 0);
+    uint32_t maxSlots = HELIX_NUMA_MAX_NODES;
+    if (cfg.maxNodesCap >= 2U && (uint32_t)cfg.maxNodesCap < maxSlots) {
+        maxSlots = (uint32_t)cfg.maxNodesCap;
+    }
+    if (rawCount <= 1U) {
+        // Single physical NUMA node: check for multi-CCD / multi-cluster L3
+        // cache domains (e.g. single-socket AMD EPYC or ARM64 cloud instances).
+        // PITFALL: Keep `numaMbindSupported = false` and
+        // `numaHumongousInterleave = 0` — LLC domains share one physical NUMA
+        // node, so calling `SYS_mbind` would only fragment kernel VMAs.
+        if (cfg.mode != (uint8_t)HELIX_NUMA_CONFIG_AUTO &&
+            cfg.mode != (uint8_t)HELIX_NUMA_CONFIG_PREFERRED) {
+            return;
+        }
+        uint32_t cpuCap = HELIX_NUMA_MAX_CPUS;
+        if (hasAff && (uint32_t)CPU_SETSIZE < cpuCap) {
+            cpuCap = (uint32_t)CPU_SETSIZE;
+        }
+        uint16_t cpuLlcRep[HELIX_NUMA_MAX_CPUS];
+        uint8_t cpuAllowed[HELIX_NUMA_MAX_CPUS];
+        for (uint32_t c = 0U; c < HELIX_NUMA_MAX_CPUS; c++) {
+            cpuLlcRep[c] = UINT16_MAX;
+            cpuAllowed[c] =
+                (c < cpuCap && (!hasAff || CPU_ISSET((int)c, &affSet))) ? 1U
+                                                                        : 0U;
+        }
+        uint16_t peerCpus[HELIX_NUMA_MAX_CPUS];
+        for (uint32_t c = 0U; c < cpuCap; c++) {
+            if (cpuAllowed[c] == 0U || cpuLlcRep[c] != UINT16_MAX) {
+                continue;
+            }
+            char lvlPath[128];
+            char lvlBuf[32];
+            snprintf(lvlPath, sizeof(lvlPath),
+                     "/sys/devices/system/cpu/cpu%u/cache/index3/level",
+                     (unsigned)c);
+            if (!helixReadSmallTextFile(lvlPath, lvlBuf, sizeof(lvlBuf)) ||
+                lvlBuf[0] != '3') {
+                continue;
+            }
+            char listPath[128];
+            char listBuf[2048];
+            snprintf(
+                listPath, sizeof(listPath),
+                "/sys/devices/system/cpu/cpu%u/cache/index3/shared_cpu_list",
+                (unsigned)c);
+            if (!helixReadSmallTextFile(listPath, listBuf, sizeof(listBuf))) {
+                continue;
+            }
+            uint32_t nPeers = HelixPolicy_ParseLinuxRangeList(
+                listBuf, HELIX_NUMA_MAX_CPUS, peerCpus, HELIX_NUMA_MAX_CPUS);
+            if (nPeers == 0U) {
+                continue;
+            }
+            // `HelixPolicy_ParseLinuxRangeList` outputs sorted ascending IDs,
+            // so `peerCpus[0]` is the canonical representative of this LLC.
+            uint16_t rep = peerCpus[0];
+            for (uint32_t p = 0U; p < nPeers; p++) {
+                uint16_t peer = peerCpus[p];
+                if (peer < HELIX_NUMA_MAX_CPUS &&
+                    cpuLlcRep[peer] == UINT16_MAX) {
+                    cpuLlcRep[peer] = rep;
+                }
+            }
+        }
+        uint32_t llcDomains = HelixPolicy_AssignLlcDomains(
+            cpuLlcRep, cpuAllowed, cpuCap, maxSlots, heap->numaCpuToSlot,
+            heap->numaCpuLocalRank);
+        if (llcDomains >= 2U) {
+            heap->numaNodeCount = llcDomains;
+            heap->numaPolicyMode = HELIX_NUMA_MODE_PREFERRED;
+            heap->numaHumongousInterleave = 0U;
+            atomic_store_explicit(&heap->numaMbindSupported, false,
+                                  memory_order_relaxed);
+            HelixPolicy_BuildNumaWordMasks(llcDomains, heap->numaBlockShift,
+                                           heap->numaWordMasks);
+            GC_LOG_INFO("Helix GC: detected %u L3/LLC cache domains on single "
+                        "NUMA node (domain-local allocation, mbind=off)",
+                        (unsigned)llcDomains);
+        }
+        return;
+    }
     uint16_t nodeCpusByRaw[HELIX_NUMA_MAX_NODES][HELIX_NUMA_MAX_CPUS];
     uint32_t nCpusByRaw[HELIX_NUMA_MAX_NODES];
     uint32_t usableByRaw[HELIX_NUMA_MAX_NODES];
@@ -612,10 +691,6 @@ static void helixInitNumaTopology(HelixHeap *heap,
 
     uint16_t activeNodes[HELIX_NUMA_MAX_NODES];
     uint32_t activeCount = 0U;
-    uint32_t maxSlots = HELIX_NUMA_MAX_NODES;
-    if (cfg.maxNodesCap >= 2U && (uint32_t)cfg.maxNodesCap < maxSlots) {
-        maxSlots = (uint32_t)cfg.maxNodesCap;
-    }
     for (uint32_t i = 0U; i < scanCount && activeCount < maxSlots; i++) {
         if (anySysfsCpulist && !hasSysfsByRaw[i] &&
             cfg.mode != (uint8_t)HELIX_NUMA_CONFIG_INTERLEAVE) {
@@ -2304,6 +2379,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     const char *thpRaw = getenv("GC_HELIX_THP");
     bool thpExplicit = (thpRaw != NULL && thpRaw[0] != '\0');
     long thpEnv = Parse_Env_Or_Default_Long("GC_HELIX_THP", 1L);
+    heap->thpExplicitOff = (thpExplicit && thpEnv == 0L);
 #if defined(__linux__) && defined(MADV_HUGEPAGE) &&                            \
     !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     if (!thpExplicit && thpEnv != 0L && helixProbeLinuxThpDefragIsSync()) {
@@ -2312,8 +2388,6 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
                      "force)");
         thpEnv = 0L;
     }
-#else
-    (void)thpExplicit;
 #endif
     heap->thpEnabled =
         !isNoMmu && HelixHeap_ShouldEnableThp(maxHeapSize, regionSize, thpEnv);
@@ -2322,13 +2396,15 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
                         maxHeapSize, regionSize, thpEnv);
 
     // Reserve main heap virtual/physical address space via pluggable backing
-    // store. When sub-2 MiB Linux THP coalescing is enabled, align `heapBase`
-    // to 2 MiB so every `(startId & (stride - 1)) == 0` block lands on a true
-    // 2 MiB PMD boundary under ASLR.
-    size_t heapAlign =
-        (heap->thpCoalesceEnabled && regionSize < HELIX_THP_PAGE_SIZE)
-            ? HELIX_THP_PAGE_SIZE
-            : regionSize;
+    // store. When sub-2 MiB Linux THP coalescing OR background OLD
+    // `MADV_COLLAPSE` may run (`!thpExplicitOff && maxHeapSize >= 64 MiB`),
+    // align `heapBase` to 2 MiB so every `(startId & (stride - 1)) == 0` block
+    // lands on a true 2 MiB PMD boundary under ASLR.
+    bool alignForSub2MThp =
+        !isNoMmu && regionSize < HELIX_THP_PAGE_SIZE &&
+        (heap->thpCoalesceEnabled ||
+         (!heap->thpExplicitOff && maxHeapSize >= (64ULL * 1024ULL * 1024ULL)));
+    size_t heapAlign = alignForSub2MThp ? HELIX_THP_PAGE_SIZE : regionSize;
     atomic_init(&heap->freeMuzzyRegionCount, 0U);
     atomic_init(&heap->freeCleanRegionCount, 0U);
     for (uint32_t c = 0U; c < (uint32_t)HELIX_BACKING_CAT_COUNT; c++) {

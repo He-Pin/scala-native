@@ -105,6 +105,11 @@ typedef enum HelixRegionBitmapState {
 // interleaved across active NUMA nodes via SYS_mbind(MPOL_INTERLEAVE) and
 // cleared when HelixHeap_ClearRegionMetadata restores home MPOL_PREFERRED.
 #define HELIX_REGION_FLAG_NUMA_INTERLEAVED ((uint32_t)(1U << 12))
+// Physical page-residency flag stamped when background Linux 6.1+
+// `MADV_COLLAPSE` successfully promotes this region's 2 MiB aligned block into
+// a huge page; preserved across lifecycle resets while pages stay resident and
+// cleared exclusively when OS pages are advised back in `HelixDecay.c`.
+#define HELIX_REGION_FLAG_THP_COLLAPSED ((uint32_t)(1U << 13))
 
 #define HELIX_MEDIUM_SUPER_SPAN 4U
 
@@ -238,15 +243,26 @@ static inline void HelixRegion_ClearFlag(HelixRegion *r, uint32_t flag) {
 }
 
 // Reset per-allocation lifecycle flags while preserving physical page-residency
-// flags (`HELIX_REGION_FLAG_PRETOUCHED`), which are cleared exclusively by
-// `helixReleaseRegionPages` once OS pages are advised back.
+// flags (`HELIX_REGION_FLAG_PRETOUCHED`, `HELIX_REGION_FLAG_THP_COLLAPSED`) and
+// VMA mempolicy flags (`HELIX_REGION_FLAG_NUMA_INTERLEAVED`), which are cleared
+// exclusively by `HelixDecay.c` / `helixNumaRestoreRegionPreferred`.
+// PITFALL: Use a CAS loop instead of non-atomic load+store so concurrent
+// `HelixMemoryControl_IdleCollapseOldStep` stamping `THP_COLLAPSED` outside
+// `gcCycleLock` cannot race with region metadata clearing under TSan.
 static inline void HelixRegion_ResetLifecycleFlags(HelixRegion *r,
                                                    uint32_t initFlags,
                                                    memory_order order) {
-    uint32_t keep =
-        atomic_load_explicit(&r->regionFlags, memory_order_relaxed) &
-        (HELIX_REGION_FLAG_PRETOUCHED | HELIX_REGION_FLAG_NUMA_INTERLEAVED);
-    atomic_store_explicit(&r->regionFlags, keep | initFlags, order);
+    const uint32_t preserveMask = HELIX_REGION_FLAG_PRETOUCHED |
+                                  HELIX_REGION_FLAG_NUMA_INTERLEAVED |
+                                  HELIX_REGION_FLAG_THP_COLLAPSED;
+    uint32_t cur = atomic_load_explicit(&r->regionFlags, memory_order_relaxed);
+    for (;;) {
+        uint32_t next = (cur & preserveMask) | initFlags;
+        if (atomic_compare_exchange_weak_explicit(
+                &r->regionFlags, &cur, next, order, memory_order_relaxed)) {
+            break;
+        }
+    }
 }
 
 static inline bool HelixRegion_IsPinnedForDomain(const HelixRegion *r,

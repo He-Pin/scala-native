@@ -1,6 +1,6 @@
 # Scala Native Helix GC — Mandatory Pre-Commit Validation Playbook
 
-Before creating **any** `git commit` touching Helix GC C/Scala code, formal models, or scripts, read this checklist and pass every applicable gate in order (**Stage 0 -> Stage 1**).
+Before creating **any** `git commit` touching Helix GC C/Scala code, formal models, or scripts, read this checklist and pass every applicable verification and review gate.
 
 ---
 
@@ -210,36 +210,17 @@ Whenever changing pacing, region sizing, card sweeping, work stealing, Old Mark 
 
 ---
 
-## 4. Two-Stage Pre-Commit Adversarial Review Pipeline & Three-Round Stop Rule
+## 4. Pre-Commit Code Review Checklist
 
-### Stage 0 — Self-Adversarial Review First (Token-Saving Pre-Gate)
-1. Re-read the full `git diff` and every new/modified file line-by-line across all 6 audit dimensions:
+1. Audit the full `git diff` and every new or modified file line-by-line across all 6 review dimensions:
    - Correctness & C/Python/formal formula parity
    - Concurrency, memory ordering, lock-order DAG (`HelixLockdep`), TSan/ASan/UBSan & IEEE-754/integer overflow UB
    - GC write/load barriers, pinning, safepoints, slow-path `--nocache` handshakes, fork/shutdown/quiesce lifecycles
-   - ABI (`sizeof(HelixRegion) == 64`, `HelixBarrierState`) & 32-bit compile guards (no platform header like `<intrin.h>` before the 64-bit guard, zero linker warnings)
+   - ABI (`sizeof(HelixRegion) == 64`, `HelixBarrierState`) & 32-bit compile guards (no platform header like `<intrin.h>` before the `SCALANATIVE_GC_HELIX` guard, zero linker warnings)
    - Performance regressions, skew/thrashing, and non-vacuous test/fuzzer reachability assertions (`[HelixFuzzReach]`)
    - Edge cases, `GC_HELIX_*` 1:1 registry / `compat: expires:` hygiene, error handling & doc/CLI hygiene
 2. Run every applicable verification gate from Section 2 (static gates + hygiene self-test, C test matrix including `--nocache`, fuzzer reachability, cross-platform 32-bit audit, lint) and Section 3 (doubling-ladder benchmark sweep when touching performance/concurrency paths).
-3. Fix every self-identifiable defect and re-verify until **0 self-found defects remain**. Never invoke external reviewers on issues catchable locally.
-
-### Stage 1 — Parallel Independent Adversarial Review (Only After Stage 0 Is Clean)
-Run independent blind reviewers in parallel against the exact diff and verification outputs (never pass the author's reasoning narrative):
-
-1. **Persistent Independent Review Subagent(s)** (partition across `N >= 2` parallel disjoint tracks when changes span multiple subsystems or when `qodercli` is not installed; keep alive and reuse read-only review subagents across passes via `send_message` to preserve Helix codebase KV Cache; spawn fresh only when none exists or context becomes bloated):
-   - Provide ONLY modified file paths / `git diff` and test outputs; request a 6-dimension audit with `file:line` evidence and explicit `BLOCKER / MAJOR / MINOR` counts.
-2. **External `qodercli` Adversarial Review** (run in parallel whenever `qodercli` is installed in the environment):
-   - Split diffs into `<= 25 KB` slices (plus full contents of new files) and pipe each slice into single-pass `qodercli` with bounded reasoning to prevent tool/thinking stalls:
-     ```bash
-     qodercli -p --no-session-persistence --tools "" --disallowed-tools mcp_list \
-       --reasoning-effort low --thinking-budget 1024 \
-       "Perform a ruthless adversarial code review of this Helix GC diff. Focus on concurrency races, memory ordering, GC barriers/pinning/safepoints, ABI/32-bit guards, performance regressions/thrashing, and edge cases. Cite exact file:line evidence and classify every finding as BLOCKER, MAJOR, or MINOR." \
-       < slice.diff
-     ```
-
-Every credible `BLOCKER` or `MAJOR` finding from **either** gate must be fixed (or disproved with `file:line` / test / formal proof evidence), re-audited through Stage 0, re-verified across affected gates, and re-confirmed until clean (`0 BLOCKERS / 0 MAJORS`).
-
-- **Three-Round Review Stop Rule**: Cap iterative automated review-fix cycles on the same diff at **3 rounds**. If an unresolved `BLOCKER` or `MAJOR` disagreement remains after Round 3, stop automated code churn immediately and escalate the exact `file:line` trade-off and empirical/formal evidence to the user for an explicit architectural decision.
+3. Classify every review finding as `BLOCKER`, `MAJOR`, or `MINOR` with exact `file:line` evidence. Every credible `BLOCKER` or `MAJOR` finding must be fixed (or disproved with `file:line`, test, or formal proof evidence) and re-verified across affected gates until clean (`0 BLOCKERS / 0 MAJORS`).
 
 ---
 
@@ -256,7 +237,7 @@ Every credible `BLOCKER` or `MAJOR` finding from **either** gate must be fixed (
 
 ## 6. Cross-Platform Development & Multi-OS Optimization Parity (Linux ↔ macOS ↔ Windows ↔ FreeBSD/OpenBSD/NetBSD / 32-bit / Embedded)
 
-Because Helix GC is actively developed across **Linux and macOS** machines (from small-RAM CI containers up to 196+ GiB remote Linux servers) and targets **Linux, macOS/iOS, Windows, FreeBSD, OpenBSD, NetBSD**, 32-bit, and bare-metal embedded environments, every contributor and agent **must** uphold the following cross-platform invariants:
+Because Helix GC is actively developed across **Linux and macOS** machines (from small-RAM CI containers up to 196+ GiB remote Linux servers) and targets **Linux, macOS/iOS, Windows, FreeBSD, OpenBSD, NetBSD**, 32-bit, and bare-metal embedded environments, every contributor **must** uphold the following cross-platform invariants:
 
 1. **C/H Platform Guards, Availability & Data Models**:
    - Keep the exact file preamble order in every `gc/helix/*.c`: optional `#ifdef __linux__` / `_GNU_SOURCE` or POSIX feature-test macro -> `#include <stdint.h>` -> `#if defined(SCALANATIVE_GC_HELIX)` before any OS-specific headers (`<intrin.h>`, `<mach/...>`, `<sys/syscall.h>`, `<sys/umtx.h>`, `<sys/futex.h>`, `<os/signpost.h>`).

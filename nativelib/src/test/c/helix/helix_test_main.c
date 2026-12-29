@@ -406,6 +406,8 @@ static const HelixTestEntry kHelixTests[] = {
     {"verify_policy",
      "test_destructive_stress_simd_idle_prezero_and_clock_align",
      test_destructive_stress_simd_idle_prezero_and_clock_align},
+    {"verify_policy", "test_cloud_llc_domains_and_idle_old_thp_collapse",
+     test_cloud_llc_domains_and_idle_old_thp_collapse},
     {"concurrency", "test_young_small_survivors_of_every_kind",
      test_young_small_survivors_of_every_kind},
     {"concurrency", "test_dead_special_cycles_and_deferred_roots",
