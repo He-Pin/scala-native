@@ -75,6 +75,7 @@ private[scalanative] final class HelixLowering(
   private val precomputedStackLocals = mutable.Set.empty[nir.Local]
   private val externEscapingStackLocals = mutable.Set.empty[nir.Local]
   private val rawPtrBaseObj = mutable.Map.empty[nir.Local, nir.Val]
+  private val knownConstArrayLengths = mutable.LongMap.empty[Int]
 
   private def isPointerSizedIntType(ty: nir.Type): Boolean = ty match {
     case nir.Type.Size => true
@@ -113,6 +114,7 @@ private[scalanative] final class HelixLowering(
     precomputedStackLocals.clear()
     externEscapingStackLocals.clear()
     rawPtrBaseObj.clear()
+    knownConstArrayLengths.clear()
   }
 
   def markCurrentBlockReachable(reachable: Boolean): Unit =
@@ -124,6 +126,17 @@ private[scalanative] final class HelixLowering(
       mayBeStackallocAliases += id
     }
 
+  def knownConstArrayLengthOf(v: nir.Val): Option[Int] =
+    if (!platform.useHelixGCBarriers) None
+    else canonLocal(v).flatMap(loc => knownConstArrayLengths.get(loc.id))
+
+  def onInlineSmallArrayAlloc(n: nir.Local): Unit =
+    if (platform.useHelixGCBarriers) {
+      clearSafepointState()
+      freshSatbFreeObjects += n
+      freshYoungObjects += n
+    }
+
   def initMethodAnalysis(
       defn: nir.Defn.Define,
       insts: Seq[nir.Inst],
@@ -131,6 +144,33 @@ private[scalanative] final class HelixLowering(
       hasYieldPoints: Boolean
   ): Unit = {
     if (!platform.useHelixGCBarriers) return
+    locally {
+      val defCounts = mutable.LongMap.empty[Int]
+      insts.foreach {
+        case nir.Inst.Label(_, params) =>
+          params.foreach { p =>
+            defCounts.update(p.id.id, defCounts.getOrElse(p.id.id, 0) + 1)
+          }
+        case nir.Inst.Let(id, _, _) =>
+          defCounts.update(id.id, defCounts.getOrElse(id.id, 0) + 1)
+        case _ => ()
+      }
+      insts.foreach {
+        case nir.Inst.Let(id, op, _) if defCounts.getOrElse(id.id, 0) == 1 =>
+          op match {
+            case nir.Op.Arrayalloc(_, nir.Val.Int(len), _) if len >= 0 =>
+              knownConstArrayLengths.update(id.id, len)
+            case nir.Op.Arrayalloc(_, arrVal: nir.Val.ArrayValue, _) =>
+              knownConstArrayLengths.update(id.id, arrVal.values.length)
+            case nir.Op.Copy(nir.Val.Local(src, _)) =>
+              knownConstArrayLengths.get(src.id).foreach { len =>
+                knownConstArrayLengths.update(id.id, len)
+              }
+            case _ => ()
+          }
+        case _ => ()
+      }
+    }
     defn.name match {
       case nir.Global.Member(owner, sig) if sig.unmangled == nir.Sig.Generated("load") =>
         val expectedSlot = owner.member(nir.Sig.Generated("slot"))

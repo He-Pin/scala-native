@@ -111,6 +111,9 @@ void *scalanative_GC_helix_alloc_small_56(void *info);
 void *scalanative_GC_helix_alloc_small_64(void *info);
 void *scalanative_GC_helix_alloc_small_72(void *info);
 void *scalanative_GC_helix_alloc_small_80(void *info);
+// Compile-time verified small array fast path (<= 80B, non-BlobArray).
+void *scalanative_GC_helix_alloc_small_array(void *info, size_t alignedSize,
+                                             int32_t length, int32_t stride);
 // Stride-specialized 2-argument non-pinned array allocation fast paths.
 void *scalanative_GC_helix_alloc_array_1(Rtti *info, size_t length);
 void *scalanative_GC_helix_alloc_array_2(Rtti *info, size_t length);

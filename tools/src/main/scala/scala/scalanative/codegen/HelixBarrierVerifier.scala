@@ -164,8 +164,22 @@ private[scalanative] object HelixBarrierVerifier {
           case nir.Op.Call(_, nir.Val.Global(callee, _), args)
               if externName(callee).exists(nm =>
                 nm == "scalanative_GC_alloc_small" ||
-                  HelixBarriers.isHelixSizeSpecializedSmallAlloc(nm)
+                  HelixBarriers.isHelixSizeSpecializedSmallAlloc(nm) ||
+                  HelixBarriers.isHelixSmallArrayAlloc(nm)
               ) =>
+            if (externName(callee).exists(HelixBarriers.isHelixSmallArrayAlloc)) {
+              args.headOption match {
+                case Some(nir.Val.Global(nir.Global.Member(clsName, sig), _))
+                    if sig == nir.Sig.Generated("type") &&
+                      clsName == nir.Rt.BlobArray.name =>
+                  fail(
+                    defnName,
+                    "V1",
+                    "BlobArray allocated via scalanative_GC_helix_alloc_small_array instead of scalanative_GC_helix_alloc_blob_array"
+                  )
+                case _ => ()
+              }
+            }
             args.headOption match {
               case Some(nir.Val.Global(nir.Global.Member(clsName, sig), _)) if sig == nir.Sig.Generated("type") =>
                 meta.analysis.infos.get(clsName) match {

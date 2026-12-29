@@ -2195,9 +2195,13 @@ private[scalanative] object Lower {
             unwind
           )
         case None =>
+          val allocAlign =
+            if (meta.usesCompressedRefs)
+              math.max(8, meta.compressedRefAlignBytes)
+            else 8
           val alignedSize =
-            if (size <= 8L) 8
-            else ((size.toInt + 7) & ~7)
+            if (size <= allocAlign.toLong) allocAlign
+            else ((size.toInt + allocAlign - 1) & ~(allocAlign - 1))
           if (platform.useHelixGCBarriers &&
               !HelixLoweringAnalysis.isModuleLoadClassAlloc(
                 cls,
@@ -2771,18 +2775,110 @@ private[scalanative] object Lower {
       }
     }
 
+    private def isGuaranteedZeroArrayInitElem(v: nir.Val): Boolean = v match {
+      case nir.Val.Null | _: nir.Val.Zero | nir.Val.Bool(false) | nir.Val.Byte(0) | nir.Val.Short(0) | nir.Val.Char(0) | nir.Val.Int(0) | nir.Val.Long(0L) =>
+        true
+      case nir.Val.Float(f) =>
+        java.lang.Float.floatToRawIntBits(f) == 0
+      case nir.Val.Double(d) =>
+        java.lang.Double.doubleToRawLongBits(d) == 0L
+      case _ =>
+        false
+    }
+
     def genArrayallocOp(
         buf: nir.InstructionBuilder,
         n: nir.Local,
         op: nir.Op.Arrayalloc
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       val nir.Op.Arrayalloc(ty, v1, v2) = op
-      val init = genVal(buf, v1)
-      val zone = v2.map(genVal(buf, _))
-      if (!nir.Type.hasSyntheticArrayClass(ty)) genUntypedArrayalloc(buf, n, ty, init, zone)
-      else {
-        val arrayClass = rtti(analysis.infos(nir.Type.arrayClassName(ty))).const
-        genTypedArrayalloc(buf, n, arrayClass, init, zone)
+      HelixBarriers.smallArraySpec(op) match {
+        case Some((constLen, elemStride, alignedBytes)) =>
+          val arrCls =
+            analysis.infos(nir.Type.arrayClassName(ty)).asInstanceOf[Class]
+          val retTy = nir.Type.Ref(nir.Type.toArrayClass(ty))
+          buf.let(
+            n,
+            nir.Op.Call(
+              HelixBarriers.GCHelixAllocSmallArraySig(retTy),
+              HelixBarriers.GCHelixAllocSmallArray,
+              Seq(
+                rtti(arrCls).const,
+                nir.Val.Size(alignedBytes.toLong),
+                nir.Val.Int(constLen),
+                nir.Val.Int(elemStride)
+              )
+            ),
+            unwind
+          )
+          v1 match {
+            case arrval: nir.Val.ArrayValue if constLen > 0 =>
+              helixLowering.onInlineSmallArrayAlloc(n)
+              val arrLocal = nir.Val.Local(n, retTy)
+              val arrTy = arrayMemoryLayout(ty)
+              if (ty.isInstanceOf[nir.Type.PrimitiveKind] &&
+                  constLen > 8 &&
+                  !arrval.values.exists(!_.isCanonical)) {
+                val dstPtr = buf.elem(
+                  arrTy,
+                  arrLocal,
+                  Seq(zero, one, nir.Val.Long(0L)),
+                  unwind
+                )
+                val constData = nir.Val.Const(genVal(buf, arrval))
+                buf.call(
+                  memcpySig,
+                  memcpy,
+                  Seq(
+                    dstPtr,
+                    constData,
+                    nir.Val.Size(constLen.toLong * elemStride.toLong)
+                  ),
+                  unwind
+                )
+              } else {
+                var idx = 0
+                val values = arrval.values
+                while (idx < constLen) {
+                  val rawElem = values(idx)
+                  if (!isGuaranteedZeroArrayInitElem(rawElem)) {
+                    val elemPtr = buf.elem(
+                      arrTy,
+                      arrLocal,
+                      Seq(zero, one, nir.Val.Long(idx.toLong)),
+                      unwind
+                    )
+                    genStoreOp(
+                      buf,
+                      fresh(),
+                      nir.Op.Store(
+                        ty,
+                        elemPtr,
+                        rawElem,
+                        heapAccessOrder(ty),
+                        nir.MemoryAccess.ArrayElement
+                      ),
+                      heap = true,
+                      elideHelixSatb = true,
+                      elideHelixCardMark = true,
+                      helixGuaranteedInHeap = true
+                    )
+                  }
+                  idx += 1
+                }
+              }
+            case _ => ()
+          }
+        case None =>
+          val init = genVal(buf, v1)
+          val zone = v2.map(genVal(buf, _))
+          if (!nir.Type.hasSyntheticArrayClass(ty))
+            genUntypedArrayalloc(buf, n, ty, init, zone)
+          else {
+            val arrayClass =
+              rtti(analysis.infos(nir.Type.arrayClassName(ty))).const
+            genTypedArrayalloc(buf, n, arrayClass, init, zone)
+          }
       }
     }
 
@@ -2907,6 +3003,17 @@ private[scalanative] object Lower {
       Seq(zero, one, offset)
     }
 
+    private def isKnownStaticallyInBounds(
+        arrVal: nir.Val,
+        idxVal: nir.Val
+    ): Boolean =
+      idxVal match {
+        case nir.Val.Int(i) if i >= 0 =>
+          helixLowering.knownConstArrayLengthOf(arrVal).exists(i < _)
+        case _ =>
+          false
+      }
+
     def genArrayloadOp(
         buf: nir.InstructionBuilder,
         n: nir.Local,
@@ -2915,10 +3022,11 @@ private[scalanative] object Lower {
       val nir.Op.Arrayload(ty, v, idx) = op
       val arr = genVal(buf, v)
 
-      val len = fresh()
-
-      genArraylengthOp(buf, len, nir.Op.Arraylength(arr))
-      genGuardInBounds(buf, idx, nir.Val.Local(len, nir.Type.Int))
+      if (!isKnownStaticallyInBounds(v, idx)) {
+        val len = fresh()
+        genArraylengthOp(buf, len, nir.Op.Arraylength(arr))
+        genGuardInBounds(buf, idx, nir.Val.Local(len, nir.Type.Int))
+      }
 
       val arrTy = arrayMemoryLayout(ty)
       val elemPath = checkedElemPath(buf, idx)
@@ -2943,11 +3051,13 @@ private[scalanative] object Lower {
         op: nir.Op.Arraystore
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       val nir.Op.Arraystore(ty, arr, idx, v) = op
-      val len = fresh()
       val value = genVal(buf, v)
 
-      genArraylengthOp(buf, len, nir.Op.Arraylength(arr))
-      genGuardInBounds(buf, idx, nir.Val.Local(len, nir.Type.Int))
+      if (!isKnownStaticallyInBounds(arr, idx)) {
+        val len = fresh()
+        genArraylengthOp(buf, len, nir.Op.Arraylength(arr))
+        genGuardInBounds(buf, idx, nir.Val.Local(len, nir.Type.Int))
+      }
 
       val hints = helixLowering.arrayStoreHints(arr)
       val arrTy = arrayMemoryLayout(ty)
@@ -2969,16 +3079,21 @@ private[scalanative] object Lower {
         op: nir.Op.Arraylength
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       val nir.Op.Arraylength(v) = op
-      val arr = genVal(buf, v)
-
-      val sig = arrayLengthSig
-      val func = arrayLength
-
-      genGuardNotNull(buf, arr)
-      val lenPtr =
-        buf.elem(ArrayHeader.layout, arr, ArrayHeaderLengthPath, unwind)
-      // Written only before the array is published: never raced
-      genLoadOp(buf, n, nir.Op.Load(nir.Type.Int, lenPtr, None, nir.MemoryAccess.ArrayLength))
+      helixLowering.knownConstArrayLengthOf(v) match {
+        case Some(knownLen) =>
+          buf.let(n, nir.Op.Copy(nir.Val.Int(knownLen)), unwind)
+        case None =>
+          val arr = genVal(buf, v)
+          genGuardNotNull(buf, arr)
+          val lenPtr =
+            buf.elem(ArrayHeader.layout, arr, ArrayHeaderLengthPath, unwind)
+          // Written only before the array is published: never raced
+          genLoadOp(
+            buf,
+            n,
+            nir.Op.Load(nir.Type.Int, lenPtr, None, nir.MemoryAccess.ArrayLength)
+          )
+      }
     }
 
     def genStackallocOp(
@@ -3607,6 +3722,14 @@ private[scalanative] object Lower {
   val memsetName = Extern("memset")
   val memset = nir.Val.Global(memsetName, nir.Type.Ptr)
 
+  val memcpySig =
+    nir.Type.Function(
+      Seq(nir.Type.Ptr, nir.Type.Ptr, nir.Type.Size),
+      nir.Type.Ptr
+    )
+  val memcpyName = Extern("memcpy")
+  val memcpy = nir.Val.Global(memcpyName, nir.Type.Ptr)
+
   val RuntimeNull = nir.Type.Ref(nir.Global.Top("scala.runtime.Null$"))
   val RuntimeNothing = nir.Type.Ref(nir.Global.Top("scala.runtime.Nothing$"))
 
@@ -3633,6 +3756,7 @@ private[scalanative] object Lower {
     buf += externDecl(ItableFindName, ItableFindSig)
     buf += externDecl(throwName, throwSig)
     buf += externDecl(memsetName, memsetSig)
+    buf += externDecl(memcpyName, memcpySig)
     buf += externDecl(ExceptionOnCatchName, ExceptionOnCatchSig)
     buf += externDecl(CheckStackOverflowGuardsName, CheckStackOverflowGuardsSig)
     buf += nir.Defn.Var(nir.Attrs.None.withIsExtern(true), StackOverflowPendingCountName, nir.Type.Int, nir.Val.Int(0))

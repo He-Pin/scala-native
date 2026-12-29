@@ -3200,6 +3200,12 @@ HelixHeap_AllocSmallSlow(Rtti *rtti, size_t alignedSize) {
     return HelixHeap_AllocSmall(&helixHeap, rtti, alignedSize);
 }
 
+HELIX_ALLOC_SLOW_PATH NOINLINE void *
+HelixHeap_AllocSmallArraySlow(Rtti *rtti, size_t alignedSize, size_t length,
+                              size_t stride) {
+    return HelixHeap_AllocArray(&helixHeap, rtti, length, stride, alignedSize);
+}
+
 HELIX_ALLOC_SLOW_PATH NOINLINE void *HelixHeap_AllocSlow(Rtti *rtti,
                                                          size_t alignedSize) {
     if (alignedSize > helixHeap.regionSize / 2) {
