@@ -340,17 +340,65 @@ static inline bool helixIsRegionEligibleForPool(const HelixHeap *heap,
 //   reading `freeRegionCount` and building the CSet (and publish active flags
 //   before resuming mutators), any dip either observes the active flag and
 //   refuses or finishes strictly before STW snapshots `freeRegionCount`.
-// - HELIX_RESERVE_GC: GC evacuation copy / direct test allocation; allowed to
-//   consume evacuation reserve regions unconditionally.
+// - HELIX_RESERVE_GC: generic GC / direct test allocation; allowed to consume
+//   evacuation reserve regions without decrementing domain To-Space counters.
+// - HELIX_RESERVE_GC_YOUNG: Young evacuation To-Space copy allocation; allowed
+//   to consume reserve regions and decrements `activeYoungToSpaceReserve`
+//   strictly AFTER `freeRegionCount` is decremented (exact conservation).
+// - HELIX_RESERVE_GC_OLD: Old Phase-4 Group evacuation To-Space copy
+//   allocation; allowed to consume reserve regions and decrements
+//   `activeOldGroupToSpaceReserve` strictly AFTER `freeRegionCount` is
+//   decremented (exact conservation).
 typedef enum {
     HELIX_RESERVE_NONE = 0,
     HELIX_RESERVE_MUTATOR_DIP = 1,
-    HELIX_RESERVE_GC = 2
+    HELIX_RESERVE_GC = 2,
+    HELIX_RESERVE_GC_YOUNG = 3,
+    HELIX_RESERVE_GC_OLD = 4
 } HelixReserveMode;
+
+static inline bool helixReserveModeIsGc(HelixReserveMode mode) {
+    return mode == HELIX_RESERVE_GC || mode == HELIX_RESERVE_GC_YOUNG ||
+           mode == HELIX_RESERVE_GC_OLD;
+}
+
+static inline void
+helixConsumeToSpaceReserveCounter(_Atomic(uint32_t) *reserveCounter,
+                                  uint32_t regions) {
+    if (UNLIKELY(regions == 0U)) {
+        return;
+    }
+    uint32_t cur = atomic_load_explicit(reserveCounter, memory_order_relaxed);
+    while (cur > 0U) {
+        uint32_t next = (cur > regions) ? (cur - regions) : 0U;
+        if (atomic_compare_exchange_weak_explicit(reserveCounter, &cur, next,
+                                                  memory_order_acq_rel,
+                                                  memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+
+// PITFALL: MUST be called strictly AFTER `heap->freeRegionCount` has already
+// been decremented (and after any fallible commit/return path cannot give the
+// regions back to `freeRegionCount`), so a concurrent mutator inspecting
+// `(freeRegionCount, activeYoungToSpaceReserve + activeOldGroupToSpaceReserve)`
+// never observes transiently over-optimistic free headroom.
+static inline void helixConsumeGcToSpaceReserve(HelixHeap *heap,
+                                                HelixReserveMode mode,
+                                                uint32_t regions) {
+    if (mode == HELIX_RESERVE_GC_YOUNG) {
+        helixConsumeToSpaceReserveCounter(&heap->activeYoungToSpaceReserve,
+                                          regions);
+    } else if (mode == HELIX_RESERVE_GC_OLD) {
+        helixConsumeToSpaceReserveCounter(&heap->activeOldGroupToSpaceReserve,
+                                          regions);
+    }
+}
 
 static inline bool helixReserveModeAllowedLocked(const HelixHeap *heap,
                                                  HelixReserveMode mode) {
-    if (mode == HELIX_RESERVE_GC) {
+    if (helixReserveModeIsGc(mode)) {
         return true;
     }
     if (mode == HELIX_RESERVE_MUTATOR_DIP) {
@@ -392,6 +440,15 @@ HELIX_INTERNAL void *helix_allocMediumObjectMode(HelixHeap *heap,
                                                  size_t alignedSize,
                                                  bool isLeaf,
                                                  HelixReserveMode reserveMode);
+HELIX_INTERNAL void *helix_allocCopyMode(HelixHeap *heap,
+                                         HelixAllocBuffer *plab,
+                                         HelixRegionState targetState,
+                                         uint8_t targetAge, size_t alignedSize,
+                                         HelixReserveMode reserveMode,
+                                         bool isLeaf);
+HELIX_INTERNAL void *helix_allocMediumCopyMode(HelixHeap *heap,
+                                               size_t alignedSize, bool isLeaf,
+                                               HelixReserveMode reserveMode);
 
 HELIX_INTERNAL bool helix_ensureCleanSpanCommitted(HelixHeap *heap,
                                                    uint32_t startId,

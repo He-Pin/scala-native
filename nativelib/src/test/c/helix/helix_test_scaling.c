@@ -2976,11 +2976,22 @@ NOINLINE void test_stw_parallel_root_stealing_and_vt_young_clean_skip(void) {
            HELIX_REGION_YOUNG_SURVIVOR);
     test44_verifyExtraWord(&sleepStacks[0], extraWordsPerVt - 1U,
                            reusedYoungMask, 447100ULL);
-    // Restore Old target in `sleepStacks[0]` tail, prove `reusedYoungReg`
-    // reclaims to FREE, and restore tenuringThreshold for Invariants 5 & 6.
+    // Restore Old target in `sleepStacks[0]` tail and re-register the owner
+    // (matching one-shot immutability: explicit re-registration invalidates
+    // the cached `(youngCleanHandle, youngPinR0)` pin-replay entry so
+    // `reusedYoungReg` reclaims cleanly to FREE).
     quiesceBgGcBegin();
     sleepStacks[0].extraWords[extraWordsPerVt - 1U] = savedTailOldAddr;
     quiesceBgGcEnd();
+    {
+        ArrayHeader *vtArr = (ArrayHeader *)helixLoadRef(&vtOwnersRoot);
+        HelixAtomicRef_t *vtSlots = (HelixAtomicRef_t *)(vtArr + 1);
+        MockSuspendedStacks *owner0 =
+            (MockSuspendedStacks *)helixLoadRef(&vtSlots[0]);
+        assert(owner0 != NULL);
+        scalanative_GC_trace_owned(owner0, mockVThreadStackTracer,
+                                   mockVThreadStackTracer);
+    }
     test44_allocFreshUnpinnedYoungDummy(447002ULL);
     scrubStackFrame();
     assert(HelixCollector_CollectYoung(&helixHeap, true));

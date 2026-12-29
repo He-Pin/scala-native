@@ -424,10 +424,10 @@ static inline void helixPlabAdvanceSize(const HelixHeap *heap,
     plab->nextPlabSize = (uint32_t)next;
 }
 
-void *HelixHeap_AllocCopyEx(HelixHeap *heap, HelixAllocBuffer *plab,
-                            HelixRegionState targetState, uint8_t targetAge,
-                            size_t alignedSize, bool allowReserve,
-                            bool isLeaf) {
+void *helix_allocCopyMode(HelixHeap *heap, HelixAllocBuffer *plab,
+                          HelixRegionState targetState, uint8_t targetAge,
+                          size_t alignedSize, HelixReserveMode reserveMode,
+                          bool isLeaf) {
     bool useLeaf = (isLeaf && targetState == HELIX_REGION_OLD);
     size_t plabTarget = helixPlabTargetSize(plab, alignedSize);
     if (plab != NULL && plab->regionId != UINT32_MAX) {
@@ -514,8 +514,7 @@ void *HelixHeap_AllocCopyEx(HelixHeap *heap, HelixAllocBuffer *plab,
 
     void *res = allocFromBufferOrNewRegionEx(
         heap, plab, activePool, threadSalt, targetState, targetAge, alignedSize,
-        want, allowReserve ? HELIX_RESERVE_GC : HELIX_RESERVE_NONE, false, true,
-        useLeaf);
+        want, reserveMode, false, true, useLeaf);
     if (res != NULL && plab != NULL) {
         helixPlabAdvanceSize(heap, plab, want, targetState);
         if (ageSlot != NULL && plab->regionId != UINT32_MAX) {
@@ -525,6 +524,15 @@ void *HelixHeap_AllocCopyEx(HelixHeap *heap, HelixAllocBuffer *plab,
         }
     }
     return res;
+}
+
+void *HelixHeap_AllocCopyEx(HelixHeap *heap, HelixAllocBuffer *plab,
+                            HelixRegionState targetState, uint8_t targetAge,
+                            size_t alignedSize, bool allowReserve,
+                            bool isLeaf) {
+    return helix_allocCopyMode(
+        heap, plab, targetState, targetAge, alignedSize,
+        allowReserve ? HELIX_RESERVE_GC : HELIX_RESERVE_NONE, isLeaf);
 }
 
 void HelixHeap_UndoCopy(HelixHeap *heap, HelixAllocBuffer *plab, void *copy,

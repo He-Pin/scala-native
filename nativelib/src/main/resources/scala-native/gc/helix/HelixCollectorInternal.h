@@ -903,8 +903,11 @@ typedef struct SpecialScanCtx {
     uintptr_t *seenWords;
     bool scannedAnyRange;
     bool hitYoungGen;
+    bool youngPinOverflow;
     uint8_t rawPtrFollowDepth;
     uint8_t pinnedTenureAge;
+    uint32_t youngPinR0;
+    uint32_t youngPinR1;
     Object *ownerObj;
     Object *lastRawBp;
     uint64_t scannedBytes;
@@ -912,6 +915,14 @@ typedef struct SpecialScanCtx {
     HelixPreciseRootList *preciseOut;
 #endif
 } SpecialScanCtx;
+
+// A stack holds a young reference that this pause may move. The regions kept
+// for the next pauses are those of objects that stay where they are, so the
+// owner must be scanned again.
+static inline void HelixSpecialScan_NoteMovingYoung(SpecialScanCtx *ctx) {
+    ctx->hitYoungGen = true;
+    ctx->youngPinOverflow = true;
+}
 
 // Chunk size for splitting deep mutator stacks & large custom root ranges
 // (> 32 KiB) into parallel stealable STW work units (zero malloc inside STW).

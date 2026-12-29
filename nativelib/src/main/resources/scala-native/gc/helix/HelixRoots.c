@@ -814,7 +814,7 @@ static void helixSfRangeSlotCb(void **slot, bool isDerived, void **baseSlot,
             if ((noteCtx.spPreciseDeferred > 0 &&
                  sctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) ||
                 noteCtx.spPrecisePinned > 0) {
-                sctx->hitYoungGen = true;
+                HelixSpecialScan_NoteMovingYoung(sctx);
             }
             return;
         }
@@ -935,9 +935,8 @@ bool scalanative_helix_oneshot_sfs_scan(
             }
         }
     }
-    bool snapScannedAny = sctx != NULL ? sctx->scannedAnyRange : false;
-    bool snapHitYoung = sctx != NULL ? sctx->hitYoungGen : false;
-    uint64_t snapScannedBytes = sctx != NULL ? sctx->scannedBytes : 0ULL;
+    const SpecialScanCtx snapSpecial =
+        sctx != NULL ? *sctx : (SpecialScanCtx){0};
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
     size_t snapPreciseCount = (sctx != NULL && sctx->preciseOut != NULL)
                                   ? sctx->preciseOut->count
@@ -957,7 +956,7 @@ bool scalanative_helix_oneshot_sfs_scan(
             if (canReloc && sctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
                 /* Do not cache youngCleanHandle: Finish-STW must visit this
                  * slice to relocate any Young pointers it holds. */
-                sctx->hitYoungGen = true;
+                HelixSpecialScan_NoteMovingYoung(sctx);
             }
         }
         return true;
@@ -967,9 +966,12 @@ bool scalanative_helix_oneshot_sfs_scan(
         StackFrameSlice_Pin((StackFrameSlice *)sfs);
     }
     if (sctx != NULL) {
-        sctx->scannedAnyRange = snapScannedAny;
-        sctx->hitYoungGen = snapHitYoung;
-        sctx->scannedBytes = snapScannedBytes;
+        sctx->scannedAnyRange = snapSpecial.scannedAnyRange;
+        sctx->hitYoungGen = snapSpecial.hitYoungGen;
+        sctx->youngPinOverflow = snapSpecial.youngPinOverflow;
+        sctx->youngPinR0 = snapSpecial.youngPinR0;
+        sctx->youngPinR1 = snapSpecial.youngPinR1;
+        sctx->scannedBytes = snapSpecial.scannedBytes;
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
         if (sctx->preciseOut != NULL) {
             sctx->preciseOut->count = snapPreciseCount;
@@ -1023,9 +1025,8 @@ bool scalanative_helix_multishot_sfs_scan(void *sfs, bool relocate,
     rctx.ctx = ctx;
     rctx.isSpecialScan = (scan == helix_scanSpecialConservativeRange);
     SpecialScanCtx *sctx = rctx.isSpecialScan ? (SpecialScanCtx *)ctx : NULL;
-    bool snapScannedAny = sctx != NULL ? sctx->scannedAnyRange : false;
-    bool snapHitYoung = sctx != NULL ? sctx->hitYoungGen : false;
-    uint64_t snapScannedBytes = sctx != NULL ? sctx->scannedBytes : 0ULL;
+    const SpecialScanCtx snapSpecial =
+        sctx != NULL ? *sctx : (SpecialScanCtx){0};
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
     size_t snapPreciseCount = (sctx != NULL && sctx->preciseOut != NULL)
                                   ? sctx->preciseOut->count
@@ -1041,9 +1042,12 @@ bool scalanative_helix_multishot_sfs_scan(void *sfs, bool relocate,
         return true;
     }
     if (sctx != NULL) {
-        sctx->scannedAnyRange = snapScannedAny;
-        sctx->hitYoungGen = snapHitYoung;
-        sctx->scannedBytes = snapScannedBytes;
+        sctx->scannedAnyRange = snapSpecial.scannedAnyRange;
+        sctx->hitYoungGen = snapSpecial.hitYoungGen;
+        sctx->youngPinOverflow = snapSpecial.youngPinOverflow;
+        sctx->youngPinR0 = snapSpecial.youngPinR0;
+        sctx->youngPinR1 = snapSpecial.youngPinR1;
+        sctx->scannedBytes = snapSpecial.scannedBytes;
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
         if (sctx->preciseOut != NULL) {
             sctx->preciseOut->count = snapPreciseCount;
@@ -1636,7 +1640,7 @@ helixScanParkedSlot(void (*scan)(void *ctx, void *low, void *high), void *ctx,
     }
     // Also when the region is pinned: the object that owns this stack must not
     // be remembered as free of young references.
-    sctx->hitYoungGen = true;
+    HelixSpecialScan_NoteMovingYoung(sctx);
     HelixRootScanCtx noteCtx = {.heap = heap,
                                 .committed = sctx->committed,
                                 .pinRegions = true,
