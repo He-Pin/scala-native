@@ -1896,6 +1896,10 @@ runStwRootScanParallel(HelixHeap *heap, bool pinRegions, bool scanSpecials,
             memory_order_relaxed);
     }
 
+    // Every root scan sees all mutators, so this holds whatever was skipped or
+    // however deep the stacks of virtual threads were.
+    atomic_store_explicit(&heap->lastStwMutatorCount, mutatorCount,
+                          memory_order_relaxed);
     if (scanSpecials) {
         uint64_t skippedNow =
             atomic_load_explicit(&st.specialYoungSkipped, memory_order_relaxed);
@@ -1912,8 +1916,6 @@ runStwRootScanParallel(HelixHeap *heap, bool pinRegions, bool scanSpecials,
                                   memory_order_relaxed);
             atomic_store_explicit(&heap->lastStwSpecialCount, 0U,
                                   memory_order_relaxed);
-            atomic_store_explicit(&heap->lastStwMutatorCount, 0U,
-                                  memory_order_relaxed);
         } else if (skippedNow == 0ULL && measuredBytes > 0ULL &&
                    filterGroupId < 0 &&
                    (filter == HELIX_ROOT_FILTER_ALL ||
@@ -1921,8 +1923,6 @@ runStwRootScanParallel(HelixHeap *heap, bool pinRegions, bool scanSpecials,
             atomic_store_explicit(&heap->lastStwRootScanBytes,
                                   (size_t)measuredBytes, memory_order_relaxed);
             atomic_store_explicit(&heap->lastStwSpecialCount, specialCount,
-                                  memory_order_relaxed);
-            atomic_store_explicit(&heap->lastStwMutatorCount, mutatorCount,
                                   memory_order_relaxed);
         }
         if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {

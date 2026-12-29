@@ -8397,6 +8397,10 @@ NOINLINE void test_pinned_vt_convergence_root_gate_and_pthread_handoff(void) {
     uint64_t callsAfter1 =
         atomic_load_explicit(&test109TraceCalls, memory_order_acquire);
     assert(callsAfter1 == 2ULL);
+    // The pause traced two special objects of unknown depth. The count of
+    // mutators that scales the GC intensity must still be the real one.
+    assert(atomic_load_explicit(&helixHeap.lastStwMutatorCount,
+                                memory_order_acquire) >= 1U);
 
     // Cycle 2 (`age 1 -> 2`): keep `tenuringThreshold = 8` explicitly; ALL
     // still remain YOUNG_SURVIVOR (`age == 2 < vtPinnedPromoAge == 3`), proving
