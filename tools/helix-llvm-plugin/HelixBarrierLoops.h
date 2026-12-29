@@ -264,7 +264,7 @@ private:
     while (!Work.empty()) {
       const auto *I = dyn_cast<Instruction>(Work.pop_back_val());
       if (!I || !L.contains(I) || !Seen.insert(I).second) continue;
-      if (isa<PtrToIntInst>(I)) return true;
+      if (isPointerToNumber(I)) return true;
       if (const auto *CB = dyn_cast<CallBase>(I)) {
         const Function *Callee = CB->getCalledFunction();
         if (Callee && Callee->hasFnAttribute(kLateEncodeAttr)) return true;

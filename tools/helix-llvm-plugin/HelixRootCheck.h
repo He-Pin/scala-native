@@ -395,7 +395,7 @@ private:
     return isa<LoadInst>(V) && !isRefType(V->getType()) &&
            V->getType()->isPointerTy() &&
            none_of(V->users(), [](const User *U) {
-             return isa<AddrSpaceCastInst>(U) || isa<PtrToIntInst>(U);
+             return isa<AddrSpaceCastInst>(U) || isPointerToNumber(U);
            });
   }
 

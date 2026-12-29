@@ -47,6 +47,11 @@
 // something to pin at each safepoint in between. What is computed again from
 // the reference agrees with the number then, too. For a vector of numbers, that
 // is the place of the object of each one.
+//
+// The same goes for a number of which it is not clear how it moves, such as the
+// sum of two addresses: another one that is taken from it later may make it an
+// address again. It takes the objects of all addresses it is computed from, up
+// to a limit. Beyond that it is a hash, for which the place does not matter.
 
 #ifndef SCALANATIVE_HELIX_ADDRESS_BITS_H
 #define SCALANATIVE_HELIX_ADDRESS_BITS_H
@@ -109,6 +114,7 @@ public:
     if (AnyFolded) collectAgain();
     countSafepoints();
     if (!AnySafepoint) return;
+    AnyLeft = passedAsPointer();
     if (splitMerged()) collectAgain();
     // An operand comes before its user.
     for (size_t I = 0, E = Nodes.size(); I != E; ++I) repair(Nodes[I]);
@@ -132,9 +138,16 @@ private:
   ReferenceTest IsReference;
   bool AnySafepoint = false;
   // What a value may be: a number that moves with an object, one that moves the
-  // other way, or one that stays. It has the bits of all that it is on some
-  // path, and none as long as nothing is known of it.
-  enum Motion : unsigned { Unknown = 0, Along = 1, Against = 2, Fixed = 4 };
+  // other way, one that stays, or one that depends on where objects are in some
+  // other way. It has the bits of all that it is on some path, and none as long
+  // as nothing is known of it.
+  enum Motion : unsigned {
+    Unknown = 0,
+    Along = 1,
+    Against = 2,
+    Fixed = 4,
+    Unclear = 8
+  };
   // Of the values that are computed from an address in any way.
   llvm::DenseMap<const llvm::Value *, unsigned> Motions;
   // Those that move and are computed from the addresses of references alone,
@@ -145,7 +158,8 @@ private:
   llvm::SetVector<llvm::Instruction *> FromMerged;
   // Those of them that are computed from two numbers that both may move. When
   // both do, it is a distance or a hash, so they are not computed again. The
-  // same goes for the smaller or the larger one of two.
+  // same goes for the smaller or the larger one of two, and for those of which
+  // it is not clear how they move.
   ValueSet FromTwo;
   // Of those, the plain pointers into the object, by casts and offsets alone.
   // The plugin has a step of its own that computes them again.
@@ -168,6 +182,8 @@ private:
 
   // An address, and a reference that is compressed, take at least as many.
   static constexpr unsigned MinAddressBits = 32;
+  // How far to follow what a number is computed from.
+  static constexpr unsigned MaxDepth = 6;
   // The instructions that one web of merged numbers may take.
   static constexpr unsigned MaxCopies = 64;
 
@@ -175,42 +191,92 @@ private:
     return Ty->isPointerTy() && Ty->getPointerAddressSpace() == 1;
   }
 
-  // How many of the low bits of a number have been shifted out.
-  static unsigned droppedBits(const llvm::Value *V) {
+  // How many of the low bits of a number have been shifted out. That is the
+  // least of what it is on any path, or `None` if it moves on none.
+  static constexpr unsigned None = 64;
+  using Phis = llvm::SmallPtrSet<const llvm::Value *, 4>;
+  unsigned droppedBits(const llvm::Value *V, Phis &Seen, unsigned Depth) const {
     using namespace llvm::PatternMatch;
-    unsigned Dropped = 0;
-    for (;;) {
-      const llvm::Value *From;
-      const llvm::APInt *Shift;
-      if (match(V, m_Shr(m_Value(From), m_APInt(Shift)))) {
-        Dropped += Shift->getLimitedValue(64);
-      } else if (!match(V, m_ZExtOrSExt(m_Value(From))) &&
-                 !match(V, m_Trunc(m_Value(From)))) {
-        return Dropped;
-      }
-      V = From;
+    if (!moves(motionOf(V))) return None;
+    const llvm::Value *From;
+    const llvm::APInt *Shift;
+    if (match(V, m_Shr(m_Value(From), m_APInt(Shift)))) {
+      return std::min<uint64_t>(None, Shift->getLimitedValue(None) +
+                                          droppedBits(From, Seen, Depth));
     }
+    if (match(V, m_ZExtOrSExt(m_Value(From))) ||
+        match(V, m_Trunc(m_Value(From)))) {
+      return droppedBits(From, Seen, Depth);
+    }
+    const auto *I = llvm::dyn_cast<llvm::Instruction>(V);
+    bool IsPhi = I && llvm::isa<llvm::PHINode>(I);
+    if (!I || (!IsPhi && !llvm::isa<llvm::BinaryOperator>(I) &&
+               !llvm::isa<llvm::SelectInst>(I)) ||
+        I->isShift()) {
+      return 0;
+    }
+    // It is one of these, or something is added to it.
+    if (IsPhi && !Seen.insert(I).second) return None;
+    if (Depth == 0 || I->getNumOperands() > 8) return 0;
+    unsigned Least = None;
+    for (const llvm::Value *Of : I->operand_values()) {
+      if (Of->getType() == I->getType())
+        Least = std::min(Least, droppedBits(Of, Seen, Depth - 1));
+    }
+    return Least;
+  }
+  unsigned droppedBits(const llvm::Value *V) const {
+    Phis Seen;
+    unsigned Dropped = droppedBits(V, Seen, MaxDepth);
+    return Dropped == None ? 0 : Dropped;
   }
 
-  static bool moves(unsigned Kinds) { return Kinds & (Along | Against); }
+  static bool moves(unsigned Kinds) {
+    return Kinds & (Along | Against | Unclear);
+  }
 
   static unsigned negated(unsigned Kinds) {
-    return (Kinds & Fixed) | (Kinds & Along ? Against : 0) |
+    return (Kinds & (Fixed | Unclear)) | (Kinds & Along ? Against : 0) |
            (Kinds & Against ? Along : 0);
   }
 
-  // Of a sum. That of two addresses is a number like any other.
+  // Of a sum. That of an address and of one that moves the other way is a
+  // distance, and does not move.
   static unsigned added(unsigned A, unsigned B) {
     unsigned Kinds = 0;
     if (A & Fixed) Kinds |= B;
     if (B & Fixed) Kinds |= A;
-    if (moves(A) && moves(B)) Kinds |= Fixed;
+    if (A & Along && B & Against) Kinds |= Fixed;
+    if (A & Against && B & Along) Kinds |= Fixed;
+    if (A & B & (Along | Against)) Kinds |= Unclear;
+    if (A & Unclear && moves(B)) Kinds |= Unclear;
+    if (B & Unclear && moves(A)) Kinds |= Unclear;
     return Kinds;
   }
 
-  // Of a number that is scaled by another one.
-  static unsigned scaled(unsigned Kinds, unsigned By) {
-    return (By & Fixed ? Kinds : 0) | (moves(By) ? Fixed : 0);
+  // Of a number of which it does not matter how much it is.
+  static unsigned unclearIfMoves(unsigned Kinds) {
+    return (Kinds & Fixed) | (moves(Kinds) ? Unclear : 0);
+  }
+
+  // Of a number that is shifted. One that is made larger than the address was
+  // does not move by as much as the object does.
+  unsigned shifted(const llvm::Instruction &I) const {
+    using namespace llvm::PatternMatch;
+    unsigned Kinds = motionOf(I.getOperand(0));
+    if (moves(motionOf(I.getOperand(1)))) return Fixed;
+    const llvm::APInt *By;
+    if (I.getOpcode() == llvm::Instruction::Shl &&
+        (!match(I.getOperand(1), m_APInt(By)) ||
+         By->getLimitedValue(64) > droppedBits(I.getOperand(0)))) {
+      return unclearIfMoves(Kinds);
+    }
+    return Kinds;
+  }
+
+  static unsigned lanesOf(const llvm::Type *Ty) {
+    const auto *Vector = llvm::dyn_cast<llvm::FixedVectorType>(Ty);
+    return Vector ? Vector->getNumElements() : 1;
   }
 
   unsigned motionOf(const llvm::Value *V) const {
@@ -227,7 +293,10 @@ private:
   unsigned motionOfResult(const llvm::Instruction &I) const {
     using namespace llvm::PatternMatch;
     if (isReferenceType(I.getType())) return Fixed;
+    // The compiler does not make any.
+    if (llvm::isa<llvm::ScalableVectorType>(I.getType())) return Fixed;
     auto Operand = [&](unsigned N) { return motionOf(I.getOperand(N)); };
+    if (isPointerToNumber(&I)) return Operand(0);
     const llvm::APInt *Mask;
     switch (I.getOpcode()) {
     case llvm::Instruction::PHI: {
@@ -235,10 +304,13 @@ private:
       for (const llvm::Value *V : I.operand_values()) Kinds |= motionOf(V);
       return Kinds;
     }
-    case llvm::Instruction::PtrToInt:
+    case llvm::Instruction::BitCast:
+      // Several numbers in one.
+      return lanesOf(I.getType()) < lanesOf(I.getOperand(0)->getType())
+                 ? unclearIfMoves(Operand(0))
+                 : Operand(0);
     case llvm::Instruction::IntToPtr:
     case llvm::Instruction::AddrSpaceCast:
-    case llvm::Instruction::BitCast:
     case llvm::Instruction::ZExt:
     case llvm::Instruction::SExt:
     case llvm::Instruction::Freeze:
@@ -250,7 +322,9 @@ private:
     case llvm::Instruction::Select:
       return Operand(1) | Operand(2);
     case llvm::Instruction::Trunc:
-      return I.getType()->getScalarSizeInBits() >= MinAddressBits
+      return I.getType()->getScalarSizeInBits() +
+                         droppedBits(I.getOperand(0)) >=
+                     MinAddressBits
                  ? Operand(0)
                  : unsigned(Fixed);
     case llvm::Instruction::Add:
@@ -259,12 +333,16 @@ private:
     case llvm::Instruction::Sub:
       return added(Operand(0), negated(Operand(1)));
     case llvm::Instruction::Xor:
-      return match(I.getOperand(1), m_AllOnes()) ? negated(Operand(0))
-                                                 : unsigned(Fixed);
+      if (match(I.getOperand(1), m_AllOnes())) return negated(Operand(0));
+      return match(I.getOperand(1), m_SignMask()) ? Operand(0)
+                                                  : unsigned(Fixed);
+    case llvm::Instruction::Mul:
+      return match(I.getOperand(1), m_APInt(Mask)) ? unclearIfMoves(Operand(0))
+                                                   : unsigned(Fixed);
     case llvm::Instruction::Shl:
     case llvm::Instruction::LShr:
     case llvm::Instruction::AShr:
-      return scaled(Operand(0), Operand(1));
+      return shifted(I);
     case llvm::Instruction::And:
       // The low bits alone say how the address is aligned.
       return match(&I, m_And(m_Value(), m_APInt(Mask))) &&
@@ -300,6 +378,7 @@ private:
 
   bool isFromTwo(const llvm::Instruction &I) const {
     if (llvm::isa<llvm::MinMaxIntrinsic>(I)) return true;
+    if (motionOf(&I) & Unclear) return !llvm::isa<llvm::PHINode>(I);
     switch (I.getOpcode()) {
     case llvm::Instruction::PHI:
     case llvm::Instruction::Select:
@@ -513,6 +592,40 @@ private:
     llvm::BasicBlock *Edge = llvm::SplitEdge(From, Phi->getParent());
     InBlock[Edge] = 0;
     return Edge->getTerminator();
+  }
+
+  // Whether a call that is a safepoint takes a pointer that was made from a
+  // number. Its object has to stay in place for as long as the call runs. That
+  // of one that was made from a reference is found by its uses.
+  bool passedAsPointer() const {
+    auto IsPassed = [&](const llvm::Instruction *I) {
+      return I->getType()->isPointerTy() &&
+             llvm::any_of(
+                 I->uses(),
+                 [&](const llvm::Use &U) { return isArgument(U); }) &&
+             isFromNumber(I);
+    };
+    return llvm::any_of(Nodes, IsPassed) || llvm::any_of(FromMerged, IsPassed);
+  }
+
+  bool isFromNumber(const llvm::Value *Pointer) const {
+    llvm::SmallPtrSet<const llvm::Value *, 8> Seen;
+    llvm::SmallVector<const llvm::Value *, 8> Work(1, Pointer);
+    while (!Work.empty()) {
+      const llvm::Value *V = Work.pop_back_val();
+      if (!moves(motionOf(V)) || !Seen.insert(V).second) continue;
+      // Neither a pointer nor what it is selected by.
+      if (!V->getType()->isPtrOrPtrVectorTy()) return true;
+      if (llvm::isa<llvm::AddrSpaceCastInst>(V)) continue;
+      const auto *I = llvm::cast<llvm::Instruction>(V);
+      for (const llvm::Value *Of : I->operand_values()) Work.push_back(Of);
+    }
+    return false;
+  }
+
+  bool isArgument(const llvm::Use &U) const {
+    const auto *Call = llvm::dyn_cast<llvm::CallBase>(U.getUser());
+    return Call && Call->isArgOperand(&U) && IsSafepoint(*Call);
   }
 
   void repair(llvm::Instruction *Node) {
@@ -799,9 +912,13 @@ private:
 
   // ---- Numbers that are left as they are ----
 
-  // The place of the object that the number moves with, or none.
-  llvm::DenseMap<llvm::Value *, llvm::Value *> Places;
-  llvm::DenseMap<llvm::PHINode *, llvm::PHINode *> Objects;
+  // The place of the object that the number moves with, or none. If it is not
+  // clear how the number moves, those of the objects it is computed from.
+  using PlaceList = llvm::SmallVector<llvm::Value *, 4>;
+  static constexpr unsigned MaxPlaces = 4;
+  llvm::DenseMap<llvm::Value *, PlaceList> Places;
+  // Of a merged or selected reference, the one of the object it points into.
+  llvm::DenseMap<llvm::Value *, llvm::Value *> Objects;
 
   // An address past the end of an object may be one in another region.
   static bool isOffset(const llvm::Value *V) {
@@ -824,16 +941,21 @@ private:
   llvm::Value *objectOf(llvm::Value *Ref) {
     while (isOffset(Ref)) Ref = llvm::cast<llvm::User>(Ref)->getOperand(0);
     if (!isReferenceType(Ref->getType())) return Ref;
+    if (llvm::Value *Known = Objects.lookup(Ref)) return Known;
     if (auto *Select = llvm::dyn_cast<llvm::SelectInst>(Ref)) {
       llvm::Value *True = objectOf(Select->getTrueValue());
       llvm::Value *False = objectOf(Select->getFalseValue());
-      return llvm::IRBuilder<>(Select).CreateSelect(Select->getCondition(),
-                                                    True, False);
+      llvm::Value *Object = llvm::IRBuilder<>(Select).CreateSelect(
+          Select->getCondition(), True, False);
+      Objects[Select] = Object;
+      return Object;
     }
     auto *Phi = llvm::dyn_cast<llvm::PHINode>(Ref);
     if (!Phi) return Ref;
-    if (llvm::PHINode *Known = Objects.lookup(Phi)) return Known;
-    if (!mergesOffsets(Phi)) return Phi;
+    if (!mergesOffsets(Phi)) {
+      Objects[Phi] = Phi;
+      return Phi;
+    }
     unsigned Count = Phi->getNumIncomingValues();
     auto *Object = llvm::PHINode::Create(Phi->getType(), Count);
     Object->insertBefore(before(Phi));
@@ -861,14 +983,6 @@ private:
     return C && C->isNullValue();
   }
 
-  // One of the two, where the other one is none.
-  static llvm::Value *eitherOf(llvm::IRBuilder<> &B, llvm::Value *First,
-                               llvm::Value *Second) {
-    if (isNone(First) || First == Second) return Second;
-    if (isNone(Second)) return First;
-    return B.CreateSelect(B.CreateIsNotNull(First), First, Second);
-  }
-
   // What is computed from two numbers moves with the object of one of them, and
   // with neither when both move.
   static llvm::Value *onlyOneOf(llvm::IRBuilder<> &B, llvm::Value *First,
@@ -882,114 +996,198 @@ private:
         B.CreateSelect(B.CreateIsNull(Second), First, None));
   }
 
-  // The places for numbers that are taken apart or put together otherwise.
-  static llvm::Value *asType(llvm::IRBuilder<> &B, llvm::Value *Place,
+  static void addPlace(PlaceList &Places, llvm::Value *Place) {
+    if (!isNone(Place) && !llvm::is_contained(Places, Place) &&
+        Places.size() != MaxPlaces) {
+      Places.push_back(Place);
+    }
+  }
+
+  // The places for the lanes of a number that are put together or taken apart.
+  static PlaceList withLanes(llvm::IRBuilder<> &B, const PlaceList &Of,
                              llvm::Type *Ty) {
-    if (Place->getType() == Ty) return Place;
-    if (isNone(Place)) return llvm::Constant::getNullValue(Ty);
-    auto *From = llvm::dyn_cast<llvm::FixedVectorType>(Place->getType());
-    auto *To = llvm::dyn_cast<llvm::FixedVectorType>(Ty);
-    if (From && To && To->getNumElements() > From->getNumElements()) {
-      // Each number is cut into several.
-      llvm::SmallVector<int, 16> Lanes;
-      for (unsigned N = 0; N != To->getNumElements(); ++N)
-        Lanes.push_back(N * From->getNumElements() / To->getNumElements());
-      return B.CreateShuffleVector(Place, Lanes);
+    PlaceList Places;
+    unsigned To = lanesOf(Ty);
+    for (llvm::Value *Place : Of) {
+      unsigned From = lanesOf(Place->getType());
+      if (Place->getType() == Ty) {
+        addPlace(Places, Place);
+      } else if (!Place->getType()->isVectorTy()) {
+        addPlace(Places, B.CreateVectorSplat(To, Place));
+      } else {
+        // Each lane is cut into several, or takes one after the other.
+        unsigned Each = std::max(From / To, 1u);
+        for (unsigned Part = 0; Part != Each; ++Part) {
+          if (!Ty->isVectorTy()) {
+            addPlace(Places, B.CreateExtractElement(Place, uint64_t(Part)));
+            continue;
+          }
+          llvm::SmallVector<int, 16> Lanes;
+          for (unsigned N = 0; N != To; ++N)
+            Lanes.push_back(N * From / To + Part);
+          addPlace(Places, B.CreateShuffleVector(Place, Lanes));
+        }
+      }
     }
-    if (From) {
-      llvm::Value *Any = B.CreateExtractElement(Place, uint64_t(0));
-      for (unsigned N = 1; N != From->getNumElements(); ++N)
-        Any = eitherOf(B, Any, B.CreateExtractElement(Place, uint64_t(N)));
-      Place = Any;
+    return Places;
+  }
+
+  // One for each entry of the longer list, by what is done with two values.
+  template <typename Fn>
+  static PlaceList forEach(const PlaceList &First, const PlaceList &Second,
+                           llvm::Type *FirstTy, llvm::Type *SecondTy, Fn Make) {
+    PlaceList Places;
+    for (size_t N = 0; N != std::max(First.size(), Second.size()); ++N) {
+      addPlace(Places, Make(N < First.size()
+                                ? First[N]
+                                : llvm::Constant::getNullValue(FirstTy),
+                            N < Second.size()
+                                ? Second[N]
+                                : llvm::Constant::getNullValue(SecondTy)));
     }
-    return To ? B.CreateVectorSplat(To->getNumElements(), Place) : Place;
+    return Places;
   }
 
   // `At` computes something from the value.
-  llvm::Value *placeOf(llvm::Value *V, llvm::Instruction *At) {
+  PlaceList placesOf(llvm::Value *V, llvm::Instruction *At) {
     llvm::Type *Ty = placeType(V->getType());
-    llvm::Value *None = llvm::Constant::getNullValue(Ty);
     if (isReferenceType(V->getType())) {
-      if (!moves(motionOf(V))) return None;
-      return llvm::IRBuilder<>(At).CreatePtrToInt(objectOf(V), Ty);
+      PlaceList Places;
+      if (moves(motionOf(V)))
+        addPlace(Places, llvm::IRBuilder<>(At).CreatePtrToInt(objectOf(V), Ty));
+      return Places;
     }
     auto *I = llvm::dyn_cast<llvm::Instruction>(V);
-    if (!I || (!Derived.contains(I) && !FromMerged.contains(I))) return None;
-    if (llvm::Value *Known = Places.lookup(I)) return Known;
+    if (!I || (!Derived.contains(I) && !FromMerged.contains(I))) return {};
+    auto Known = Places.find(I);
+    if (Known != Places.end()) return Known->second;
     if (auto *Phi = llvm::dyn_cast<llvm::PHINode>(I)) {
       unsigned Count = Phi->getNumIncomingValues();
-      auto *Place = llvm::PHINode::Create(Ty, Count);
-      Place->insertBefore(before(Phi));
-      Places[I] = Place; // It may be one of the values that it merges.
-      for (unsigned E = 0; E != Count; ++E) {
-        Place->addIncoming(placeOf(Phi->getIncomingValue(E), nullptr),
-                           Phi->getIncomingBlock(E));
+      PlaceList Merges;
+      for (unsigned N = motionOf(Phi) & Unclear ? MaxPlaces : 1; N != 0; --N) {
+        Merges.push_back(llvm::PHINode::Create(Ty, Count));
+        llvm::cast<llvm::PHINode>(Merges.back())->insertBefore(before(Phi));
       }
-      return Place;
+      Places[I] = Merges; // It may be one of the values that it merges.
+      for (unsigned E = 0; E != Count; ++E) {
+        PlaceList In = placesOf(Phi->getIncomingValue(E), nullptr);
+        In.resize(Merges.size(), llvm::Constant::getNullValue(Ty));
+        for (unsigned N = 0; N != Merges.size(); ++N) {
+          llvm::cast<llvm::PHINode>(Merges[N])
+              ->addIncoming(In[N], Phi->getIncomingBlock(E));
+        }
+      }
+      return Merges;
     }
-    llvm::Value *Place = placeOfResult(*I, Ty);
-    Places[I] = Place;
-    return Place;
+    PlaceList Result = placesOfResult(*I, Ty);
+    Places[I] = Result;
+    return Result;
   }
 
-  llvm::Value *placeOfResult(llvm::Instruction &I, llvm::Type *Ty) {
+  PlaceList placesOfResult(llvm::Instruction &I, llvm::Type *Ty) {
     llvm::IRBuilder<> B(&I);
-    auto Operand = [&](unsigned N) { return placeOf(I.getOperand(N), &I); };
+    auto Operand = [&](unsigned N) { return placesOf(I.getOperand(N), &I); };
+    auto Either = [&](llvm::Value *First) {
+      return forEach(Operand(llvm::isa<llvm::SelectInst>(I) ? 1 : 0),
+                     Operand(llvm::isa<llvm::SelectInst>(I) ? 2 : 1), Ty, Ty,
+                     [&](llvm::Value *True, llvm::Value *False) {
+                       return B.CreateSelect(First, True, False);
+                     });
+    };
+    if (llvm::isa<llvm::SelectInst>(I)) return Either(I.getOperand(0));
+    if (auto *MinMax = llvm::dyn_cast<llvm::MinMaxIntrinsic>(&I)) {
+      return Either(B.CreateICmp(MinMax->getPredicate(), MinMax->getLHS(),
+                                 MinMax->getRHS()));
+    }
     switch (I.getOpcode()) {
-    case llvm::Instruction::Select:
-      return B.CreateSelect(I.getOperand(0), Operand(1), Operand(2));
-    case llvm::Instruction::ExtractElement:
-      return B.CreateExtractElement(Operand(0), I.getOperand(1));
-    case llvm::Instruction::InsertElement:
-      return B.CreateInsertElement(Operand(0), Operand(1), I.getOperand(2));
-    case llvm::Instruction::ShuffleVector:
-      return B.CreateShuffleVector(
-          Operand(0), Operand(1),
-          llvm::cast<llvm::ShuffleVectorInst>(I).getShuffleMask());
+    case llvm::Instruction::ExtractElement: {
+      PlaceList Places;
+      for (llvm::Value *Place : Operand(0))
+        addPlace(Places, B.CreateExtractElement(Place, I.getOperand(1)));
+      return Places;
+    }
+    case llvm::Instruction::InsertElement: {
+      return forEach(Operand(0), Operand(1), Ty, Ty->getScalarType(),
+                     [&](llvm::Value *Of, llvm::Value *One) {
+                       return B.CreateInsertElement(Of, One, I.getOperand(2));
+                     });
+    }
+    case llvm::Instruction::ShuffleVector: {
+      llvm::Type *From = placeType(I.getOperand(0)->getType());
+      return forEach(
+          Operand(0), Operand(1), From, From,
+          [&](llvm::Value *First, llvm::Value *Second) {
+            return B.CreateShuffleVector(
+                First, Second,
+                llvm::cast<llvm::ShuffleVectorInst>(I).getShuffleMask());
+          });
+    }
     default:
       break;
     }
-    if (auto *Either = llvm::dyn_cast<llvm::MinMaxIntrinsic>(&I)) {
-      return B.CreateSelect(B.CreateICmp(Either->getPredicate(),
-                                         Either->getLHS(), Either->getRHS()),
-                            Operand(0), Operand(1));
+    // Where a number is added to in a loop, the last objects count.
+    llvm::SmallVector<llvm::Value *, 4> Operands(I.operand_values());
+    llvm::stable_sort(Operands, [&](llvm::Value *X, llvm::Value *Y) {
+      return (motionOf(X) & Unclear) < (motionOf(Y) & Unclear);
+    });
+    PlaceList Places;
+    for (llvm::Value *Op : Operands) {
+      for (llvm::Value *Place : withLanes(B, placesOf(Op, &I), Ty)) {
+        if (motionOf(&I) & Unclear) {
+          addPlace(Places, Place);
+        } else {
+          llvm::Value *Other =
+              Places.empty() ? llvm::Constant::getNullValue(Ty) : Places[0];
+          Places.assign(1, onlyOneOf(B, Other, Place));
+        }
+      }
     }
-    llvm::Value *Place = llvm::Constant::getNullValue(Ty);
-    for (llvm::Value *Op : I.operand_values())
-      Place = onlyOneOf(B, Place, asType(B, placeOf(Op, &I), Ty));
-    return Place;
+    return Places;
   }
 
   // The object that a number is computed from does not move at the safepoints
-  // across which the number is live.
+  // across which the number is live, or which take it as a pointer.
   void keepInPlace() {
     llvm::SmallVector<llvm::Instruction *, 16> Left;
     for (llvm::Instruction *I : Nodes) Left.push_back(I);
     for (llvm::Instruction *I : FromMerged) Left.push_back(I);
     for (llvm::Instruction *I : Left) {
       llvm::SmallVector<llvm::CallBase *, 8> Across = safepointsAcross(*I);
-      if (Across.empty()) continue;
-      ++Merged;
-      llvm::Value *Place = placeOf(I, nullptr);
-      if (isNone(Place)) continue;
-      for (llvm::CallBase *Call : Across) {
-        // The object of a pointer that a call takes is pinned anyway.
-        if (I->getType()->isPointerTy() &&
-            llvm::is_contained(Call->args(), I)) {
-          continue;
-        }
-        if (!Pinned.insert({Call, Place}).second) continue;
-        auto *Vector = llvm::dyn_cast<llvm::FixedVectorType>(Place->getType());
-        if (!Vector) {
-          Pins.push_back({Call, llvm::WeakTrackingVH(Place)});
-          continue;
-        }
-        llvm::IRBuilder<> B(Call);
-        for (unsigned N = 0; N != Vector->getNumElements(); ++N) {
-          llvm::Value *One = B.CreateExtractElement(Place, uint64_t(N));
-          if (!isNone(One)) Pins.push_back({Call, llvm::WeakTrackingVH(One)});
+      if (!Across.empty()) ++Merged;
+      if (I->getType()->isPointerTy()) {
+        if (isFromNumber(I)) {
+          for (const llvm::Use &U : I->uses()) {
+            auto *User = llvm::cast<llvm::Instruction>(U.getUser());
+            if (isArgument(U) && Reachable.contains(User->getParent()))
+              Across.push_back(llvm::cast<llvm::CallBase>(User));
+          }
+        } else {
+          // The object of a pointer that a call takes is pinned anyway.
+          llvm::erase_if(Across, [&](llvm::CallBase *Call) {
+            return llvm::is_contained(Call->args(), I);
+          });
         }
       }
+      if (Across.empty()) continue;
+      PlaceList Of = placesOf(I, nullptr);
+      for (llvm::CallBase *Call : Across) {
+        for (llvm::Value *Place : Of) {
+          if (!isNone(Place) && Pinned.insert({Call, Place}).second)
+            pin(Call, Place);
+        }
+      }
+    }
+  }
+
+  void pin(llvm::CallBase *Call, llvm::Value *Place) {
+    if (!Place->getType()->isVectorTy()) {
+      Pins.push_back({Call, llvm::WeakTrackingVH(Place)});
+      return;
+    }
+    llvm::IRBuilder<> B(Call);
+    for (unsigned N = 0; N != lanesOf(Place->getType()); ++N) {
+      llvm::Value *One = B.CreateExtractElement(Place, uint64_t(N));
+      if (!isNone(One)) Pins.push_back({Call, llvm::WeakTrackingVH(One)});
     }
   }
 

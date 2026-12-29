@@ -373,6 +373,7 @@ if first[1] != '%obj' or list(after.values()) != [first[0]]:
 expect_pins('pin_after_safepoint', [first[0]])
 
 # The pinned object is the loaded one on one edge and no object on the other.
+# There the pointer itself is a root, as it may still be one into an object.
 phi = pins('pin_phi')
 if list(phi.values()) != ['%helix.pin.obj']:
     fail('pin_phi: pins %r' % phi)
@@ -382,7 +383,7 @@ if len(mirror) != 1 or not re.match(
         r'\[ (%obj|null), %\w+ \], \[ (%obj|null), %\w+ \]$', mirror[0]) \
         or '%obj' not in mirror[0] or 'null' not in mirror[0]:
     fail('pin_phi: the pinned object is %r' % mirror)
-expect_pins('pin_phi', ['%helix.pin.obj'])
+expect_self_pin('pin_phi', '%raw', live_others=list(phi))
 
 # In the loop the object is pinned at every call. It may be live as an
 # ordinary root as well, which the pin keeps in place.
@@ -460,7 +461,7 @@ expect_self_roots('pin_select', 0, len(sel))
 expect_self_roots('pin_invoke', 0, 1)
 expect_self_roots('pin_after_safepoint', 0, 1)
 expect_self_roots('pin_after_safepoint', 1, 1)
-expect_self_roots('pin_phi', 0, 1)
+expect_self_roots('pin_phi', 0, 2)
 if not 1 <= len(roots(per_fn['pin_loop'][0])) <= 2:
     fail('pin_loop: stack map roots %r' % per_fn['pin_loop'][0])
 expect_self_roots('self_pin_phi', 0, 1)

@@ -46,6 +46,17 @@ inline llvm::BasicBlock::iterator before(llvm::Instruction *I) {
 inline llvm::Instruction *before(llvm::Instruction *I) { return I; }
 #endif
 
+// A cast from a pointer to a number. LLVM 22 has a second one, which keeps the
+// address alone.
+inline bool isPointerToNumber(const llvm::Value *V) {
+  const auto *I = llvm::dyn_cast<llvm::Instruction>(V);
+  if (!I) return false;
+#if LLVM_VERSION_MAJOR >= 22
+  if (I->getOpcode() == llvm::Instruction::PtrToAddr) return true;
+#endif
+  return I->getOpcode() == llvm::Instruction::PtrToInt;
+}
+
 // Sentinel pointers for hand-written DenseMap keys. LLVM 23 stopped asking a
 // DenseMapInfo for them; the older versions still do.
 template <typename T> inline T *denseMapEmptyPointer() {

@@ -294,10 +294,10 @@ private:
     if (!I.getType()->isIntegerTy(32) ||
         !match(&I, m_Trunc(m_LShr(m_Sub(m_Value(Int), m_Value(Base)),
                                   m_ConstantInt(Shift)))) ||
-        !llvm::isa<llvm::PtrToIntInst>(Int) || !isBaseLoad(Base)) {
+        !isPointerToNumber(Int) || !isBaseLoad(Base)) {
       return E;
     }
-    E.Ref = stripCast(llvm::cast<llvm::PtrToIntInst>(Int)->getOperand(0));
+    E.Ref = stripCast(llvm::cast<llvm::CastInst>(Int)->getOperand(0));
     E.Base = llvm::cast<llvm::LoadInst>(Base);
     E.Shift = Shift->getZExtValue();
     E.Result = &I;

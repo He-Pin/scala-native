@@ -2134,6 +2134,31 @@ static void runOnFunction(Function &F, Module &M,
       return Obj;
     };
 
+    // Whether the pointer may be one whose origin is not known. The mirrors
+    // above are null for it.
+    auto mayBeUnknown = [&](Value *Raw) {
+      SmallPtrSet<Value *, 8> Seen;
+      SmallVector<Value *, 8> Work(1, Raw);
+      while (!Work.empty()) {
+        Value *V = Work.pop_back_val();
+        if (isa<Constant>(V) || !Seen.insert(V).second) continue;
+        if (auto *PN = dyn_cast<PHINode>(V)) {
+          append_range(Work, PN->incoming_values());
+        } else if (auto *SI = dyn_cast<SelectInst>(V)) {
+          Work.push_back(SI->getTrueValue());
+          Work.push_back(SI->getFalseValue());
+        } else if (isa<GetElementPtrInst>(V) || isa<BitCastInst>(V) ||
+                   isa<FreezeInst>(V)) {
+          Work.push_back(cast<Instruction>(V)->getOperand(0));
+        } else if (auto *ASC = dyn_cast<AddrSpaceCastInst>(V)) {
+          if (!isGCPtrType(ASC->getSrcTy())) return true;
+        } else if (!isKnownOffHeapRawPtr(V)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     for (CallBase *CB : Safepoints) {
       SmallPtrSet<Value *, 4> Pinned;
       auto &PinnedRaws = PinnedRawVals[CB];
@@ -2167,6 +2192,10 @@ static void runOnFunction(Function &F, Module &M,
                   Type::getInt8Ty(F.getContext()), Obj, 1, "helix.pin"));
               RawArgPins[CB].push_back(Pin);
               PinOrigRawArg[Pin] = A;
+              Stats.RawArgPins++;
+            }
+            if (is_contained(Mirrors, ObjI) && mayBeUnknown(A)) {
+              RawArgPins[CB].push_back(createRawSelfPin(A, CB));
               Stats.RawArgPins++;
             }
             continue;

@@ -262,9 +262,9 @@ private:
           if (Seen.insert(I).second) NullTests.push_back(Test);
           continue;
         }
-        if (auto *Bits = llvm::dyn_cast<llvm::PtrToIntInst>(I)) {
+        if (isPointerToNumber(I)) {
           if (!Seen.insert(I).second) continue;
-          if (!onlyMarksCards(Bits, /*Shifted=*/false, Dead, Seen))
+          if (!onlyMarksCards(I, /*Shifted=*/false, Dead, Seen))
             return false;
           Dead.push_back(I);
           continue;
@@ -386,10 +386,10 @@ private:
           if (!isNullTest(Test)) Add(I, kAnywhere, 0);
           continue;
         }
-        if (auto *Bits = llvm::dyn_cast<llvm::PtrToIntInst>(I)) {
+        if (isPointerToNumber(I)) {
           llvm::SmallVector<llvm::Instruction *, 4> Steps;
           llvm::SmallPtrSet<llvm::Instruction *, 4> Marks;
-          if (!onlyMarksCards(Bits, /*Shifted=*/false, Steps, Marks))
+          if (!onlyMarksCards(I, /*Shifted=*/false, Steps, Marks))
             Add(I, kAnywhere, 0);
           continue;
         }

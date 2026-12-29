@@ -116,9 +116,9 @@ exit:
 define void @one_block(ptr addrspace(1) %obj) gc "statepoint-example" {
 entry:
   %bits = ptrtoint ptr addrspace(1) %obj to i64
-  %twice = shl i64 %bits, 1
-  call void @use(i64 %twice)
-  call void @use(i64 %twice)
+  %next = add i64 %bits, 8
+  call void @use(i64 %next)
+  call void @use(i64 %next)
   ret void
 }
 
@@ -686,6 +686,7 @@ python3 - > "$WORK_DIR/pinned.ll" << 'EOF'
 print("""target triple = "x86_64-pc-linux-gnu"
 
 declare void @poll()
+declare void @fill(ptr)
 declare void @leaf(i64) "gc-leaf-function"
 declare void @leaf_pointer(ptr) "gc-leaf-function"
 declare void @leaf_vector(<2 x i64>) "gc-leaf-function"
@@ -854,6 +855,85 @@ join:
   ret void
 }
 
+; The sum of two addresses is none, but it is again once one is taken away.
+define void @sum(ptr addrspace(1) %a, ptr addrspace(1) %b) gc "statepoint-example" {
+  %x = ptrtoint ptr addrspace(1) %a to i64
+  %y = ptrtoint ptr addrspace(1) %b to i64
+  %sum = add i64 %x, %y
+  %one = sub i64 %sum, %y
+  call void @poll()
+  call void @leaf(i64 %one)
+  ret void
+}
+
+; So is twice an address.
+define void @twice(ptr addrspace(1) %a) gc "statepoint-example" {
+  %x = ptrtoint ptr addrspace(1) %a to i64
+  %both = shl i64 %x, 1
+  call void @poll()
+  call void @leaf(i64 %both)
+  ret void
+}
+
+; Two numbers in one.
+define void @lanes(ptr addrspace(1) %a, ptr addrspace(1) %b) gc "statepoint-example" {
+  %x = ptrtoint ptr addrspace(1) %a to i64
+  %y = ptrtoint ptr addrspace(1) %b to i64
+  %one = insertelement <2 x i64> poison, i64 %x, i32 0
+  %two = insertelement <2 x i64> %one, i64 %y, i32 1
+  %parts = bitcast <2 x i64> %two to <4 x i32>
+  %again = bitcast <4 x i32> %parts to <2 x i64>
+  call void @poll()
+  call void @leaf_vector(<2 x i64> %again)
+  ret void
+}
+
+; The call may move objects while it works on the one that it gets.
+define void @passed(ptr addrspace(1) %a, ptr addrspace(1) %b, i1 %c) gc "statepoint-example" {
+entry:
+  %x = ptrtoint ptr addrspace(1) %a to i64
+  br i1 %c, label %other, label %join
+other:
+  %y = ptrtoint ptr addrspace(1) %b to i64
+  br label %join
+join:
+  %at = phi i64 [ %x, %entry ], [ %y, %other ]
+  %p = inttoptr i64 %at to ptr
+  call void @fill(ptr %p)
+  ret void
+}
+
+; The pointer may be to an object, or to somewhere that is not known.
+define void @passed_either(ptr addrspace(1) %a, ptr %other, i1 %c) gc "statepoint-example" {
+  %raw = addrspacecast ptr addrspace(1) %a to ptr
+  %slot = getelementptr i8, ptr %raw, i64 16
+  %p = select i1 %c, ptr %slot, ptr %other
+  call void @fill(ptr %p)
+  ret void
+}
+
+; Each choice depends on the one before it.
+define void @choices(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr %flag) gc "statepoint-example" {
+entry:
+  %r0 = getelementptr i8, ptr addrspace(1) %a, i64 8
+  %s0 = getelementptr i8, ptr addrspace(1) %b, i64 8""")
+for i in range(40):
+    print(f"""  %c{i} = load volatile i1, ptr %flag
+  %r{i + 1} = select i1 %c{i}, ptr addrspace(1) %r{i}, ptr addrspace(1) %s{i}
+  %s{i + 1} = select i1 %c{i}, ptr addrspace(1) %s{i}, ptr addrspace(1) %r{i}""")
+print("""  %start = ptrtoint ptr addrspace(1) %r40 to i64
+  br label %loop
+loop:
+  %at = phi i64 [ %start, %entry ], [ %next, %loop ]
+  %next = add i64 %at, 8
+  call void @leaf(i64 %next)
+  call void @poll()
+  %again = call i1 @more()
+  br i1 %again, label %loop, label %exit
+exit:
+  ret void
+}
+
 ; Each merge depends on the one before it.
 define void @chained(ptr addrspace(1) %a, ptr %flag) gc "statepoint-example" {
 entry:
@@ -881,7 +961,8 @@ EOF
 HELIX_SP_PLUGIN_STATS=1 "$OPT" -load-pass-plugin="$PLUGIN" -passes='default<O0>' -S \
   "$WORK_DIR/pinned.ll" -o "$WORK_DIR/pinned.out.ll" 2> "$WORK_DIR/pinned.log"
 "$OPT" -passes=verify -disable-output "$WORK_DIR/pinned.out.ll"
-for fn in cursor chained from_end smaller two_cursors two_choices; do
+for fn in cursor chained from_end smaller two_cursors two_choices sum twice \
+  lanes passed passed_either choices; do
   if ! sed -n "/^define void @$fn(/,/^}/p" "$WORK_DIR/pinned.out.ll" |
     grep 'gc.statepoint' | grep -q 'helix.rawpin'; then
     echo "FAIL: $fn: the object of a number that is left can move" >&2
@@ -900,18 +981,33 @@ if ! body from_end | grep -q 'ptrtoint ptr addrspace(1) %a to i64'; then
   echo "FAIL: from_end: the object is not the one that is pinned" >&2
   exit 1
 fi
-for fn in two_cursors two_choices; do
-  pins=$(body $fn | grep -c 'inttoptr i64 .* to ptr addrspace(1)')
-  if [ "$pins" != 2 ]; then
-    echo "FAIL: $fn: $pins objects pinned, expected 2" >&2
+for fn in two_cursors:2 two_choices:2 sum:2 lanes:4; do
+  pins=$(body ${fn%:*} | grep -c 'inttoptr i64 .* to ptr addrspace(1)')
+  if [ "$pins" != "${fn#*:}" ]; then
+    echo "FAIL: ${fn%:*}: $pins objects pinned, expected ${fn#*:}" >&2
     exit 1
   fi
 done
 # The number of copies has a limit.
 size=$(wc -l < "$WORK_DIR/pinned.out.ll")
-if [ "$size" -gt 800 ]; then
-  echo "FAIL: chained merges: $size lines" >&2
+if [ "$size" -gt 1200 ]; then
+  echo "FAIL: chained merges and choices: $size lines" >&2
   exit 1
+fi
+
+# There is a second way to read an address since LLVM 22.
+if [ "$LLVM_MAJOR" -ge 22 ]; then
+  sed 's/ptrtoint \(ptr[^,]*\) to i64/ptrtoaddr \1 to i64/' "$WORK_DIR/pinned.ll" \
+    > "$WORK_DIR/address.ll"
+  "$OPT" -load-pass-plugin="$PLUGIN" -passes='default<O0>' -S \
+    "$WORK_DIR/address.ll" -o "$WORK_DIR/address.out.ll" 2> /dev/null
+  for file in pinned address; do
+    grep -c 'gc.statepoint.*helix.rawpin' "$WORK_DIR/$file.out.ll"
+  done > "$WORK_DIR/pins"
+  if [ "$(uniq "$WORK_DIR/pins" | wc -l)" != 1 ]; then
+    echo "FAIL: ptrtoaddr is not taken for an address" >&2
+    exit 1
+  fi
 fi
 
 # The loop without a safepoint computes the address once, ahead of it.
