@@ -115,6 +115,10 @@ _Static_assert(HELIX_SPAN_STEAL_BATCH_MAX <= HELIX_SPAN_SPMC_CAP &&
                "HelixSpanRing spill/steal bounds must stay homomorphic to "
                "production ring capacities and fit uint16_t head/tail cursors");
 
+// Single-pass monotonic half-open cursor `[head, tail)` (`0 <= head <= tail <=
+// HELIX_SPAN_OVERFLOW_CHUNK_SIZE`): `TryPopOne` advances `head` in O(1) without
+// wrapping or shifting, and the chunk returns to `overflowFreeList` once
+// `head == tail`.
 typedef struct HelixSpanOverflowChunk {
     uint32_t spans[HELIX_SPAN_OVERFLOW_CHUNK_SIZE];
     uint16_t head;
