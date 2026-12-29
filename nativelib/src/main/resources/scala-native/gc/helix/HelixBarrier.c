@@ -898,6 +898,14 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
     // active CSet, preventing RC11/ARMv8 Store-Buffering lost-pin races against
     // `TryInstallForwarding` -> `helix_propagateRacingPin` with zero extra
     // fences on the GC worker evacuation fast path.
+    // Trade-off: we intentionally do NOT decrement `rIdx`'s `permanentPinCount`
+    // or clear `pinBitmap[granule]` on this rare race. Because `rIdx` was in an
+    // active CSet, either `rIdx` is reclaimed at Finish-Young/Finish-Group
+    // (clearing metadata) or survives and has its `permanentPinCount`
+    // recomputed from `pinBitmap & liveBitmap` at the next Old Final-Mark /
+    // Full STW (`helix_recomputeRegionPermanentPinsSTW`); avoiding an
+    // out-of-STW decrement prevents races against concurrent pinners and
+    // metadata resets.
     if (UNLIKELY(wasInCSet || csetAfter != HELIX_CSET_NONE)) {
         Object *fwd = HelixObject_SynchronizePinHeader(target);
         if (fwd != target && HelixHeap_ContainsPtr(heap, fwd)) {
@@ -927,6 +935,16 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
 // Evacuates out of any active CSet first so the returned address (preserving
 // any interior byte offset) is guaranteed non-CSet and permanently pinned
 // before the caller writes it into off-heap memory.
+//
+// Trade-off (correctness floor): once a raw managed address is stored into
+// arbitrary off-heap memory, the GC cannot observe when that off-heap slot is
+// overwritten or freed, so conservative permanent pinning until the object dies
+// (reclaimed at Old Final-Mark `helix_recomputeRegionPermanentPinsSTW` or Full
+// STW) is mandatory to prevent dangling pointers. High-frequency runtime/FFI
+// paths with bounded lifetimes (e.g. `Deflater`/`Inflater` `z_stream` buffers)
+// must NOT write raw heap pointers to off-heap structs from Scala; instead use
+// `GC.pinScoped`/`GC.unpinScoped` across a C-boundary helper or a movable
+// `StableRef` handle.
 NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
     HelixHeap *heap = &helixHeap;
     if (ptr == NULL || !HelixHeap_ContainsPtr(heap, ptr)) {
