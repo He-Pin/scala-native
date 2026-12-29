@@ -237,7 +237,8 @@ class LLVMOptionsTest {
       "HELIX_SP_DECODE_FOLD" -> "0",
       "HELIX_SP_FRESH_FOLD" -> "0",
       "HELIX_SP_RANGE_CHECKS" -> "0",
-      "HELIX_SP_CHUNK_LATCH" -> "0"
+      "HELIX_SP_CHUNK_LATCH" -> "0",
+      "HELIX_SP_BARRIER_LOOPS" -> "0"
     ).foreach { pair =>
       assertNotEquals(
         s"${pair._1} must invalidate cached objects",
@@ -290,6 +291,7 @@ class LLVMOptionsTest {
     val pluginDir = Files.createTempDirectory("sn-helix-plugin-src-")
     val script = pluginDir.resolve("build.sh")
     val allocHeader = pluginDir.resolve("HelixAllocInline.h")
+    val barrierHeader = pluginDir.resolve("HelixBarrierLoops.h")
     val latchHeader = pluginDir.resolve("HelixChunkLatch.h")
     val foldHeader = pluginDir.resolve("HelixDecodeFold.h")
     val freshHeader = pluginDir.resolve("HelixFreshObjects.h")
@@ -306,6 +308,7 @@ class LLVMOptionsTest {
     try {
       Files.write(script, Array[Byte](1))
       Files.write(allocHeader, Array[Byte](9))
+      Files.write(barrierHeader, Array[Byte](6, 6))
       Files.write(latchHeader, Array[Byte](2, 2))
       Files.write(foldHeader, Array[Byte](6))
       Files.write(freshHeader, Array[Byte](5))
@@ -331,6 +334,7 @@ class LLVMOptionsTest {
         Seq(
           script,
           allocHeader,
+          barrierHeader,
           latchHeader,
           foldHeader,
           freshHeader,
@@ -363,6 +367,7 @@ class LLVMOptionsTest {
         Seq(
           script,
           allocHeader,
+          barrierHeader,
           latchHeader,
           foldHeader,
           freshHeader,
@@ -409,6 +414,7 @@ class LLVMOptionsTest {
       Seq(
         script,
         allocHeader,
+        barrierHeader,
         latchHeader,
         foldHeader,
         freshHeader,

@@ -7,6 +7,7 @@
 // so correctness invariants remain isolated from optional optimizations.
 
 #include "HelixAllocInline.h"
+#include "HelixBarrierLoops.h"
 #include "HelixChunkLatch.h"
 #include "HelixDecodeFold.h"
 #include "HelixFreshObjects.h"
@@ -167,8 +168,8 @@ static bool isKnownSafepointFreeName(StringRef Name) {
 // instead of inline arithmetic guarded by `GCHelixPinRefReg`. The helpers stay
 // opaque through the optimizer; this plugin repairs, verifies and inlines them
 // right before statepoint insertion (see `lowerLateCompressedRefs`).
-static constexpr const char *kLateDecodeAttr = "helix-late-decode";
-static constexpr const char *kLateEncodeAttr = "helix-late-encode";
+static constexpr const char *kLateDecodeAttr = helix::kLateDecodeAttr;
+static constexpr const char *kLateEncodeAttr = helix::kLateEncodeAttr;
 
 static bool isLateHelper(const Function *Callee) {
   return Callee && (Callee->hasFnAttribute(kLateDecodeAttr) ||
@@ -2942,6 +2943,10 @@ static void runOnFunction(Function &F, Module &M,
 // count is known to fit in one chunk just loses its polls: the polls of the
 // enclosing loop and of the calls that lead here already bound it.
 //
+// A loop that loads references takes a chunk of one iteration while the
+// collector moves objects, because each load may then copy one. The rest of the
+// time it runs without load barriers, see HelixBarrierLoops.h.
+//
 // The pass runs late in the function simplification pipeline. It rotates the
 // candidate loops that are still top-tested, so that the chunk test can be
 // folded into the loop's own exit test, and reruns the few loop cleanups that
@@ -2959,6 +2964,7 @@ static constexpr uint64_t kLoopPollMaxInlineMemOp = 256;
 static std::atomic<unsigned> gLoopPollsStripMined{0};
 static std::atomic<unsigned> gLoopPollsDropped{0};
 static std::atomic<unsigned> gLoopRawAddresses{0};
+static std::atomic<unsigned> gBarrierLoops{0};
 static std::atomic<unsigned> gRangeChecksRemoved{0};
 static std::atomic<unsigned> gRangeCheckCopies{0};
 
@@ -2983,6 +2989,14 @@ static bool isLoopPoll(const Instruction &I) {
   return Callee && Callee->getName() == kGCYieldName;
 }
 
+static bool barrierLoopsEnabled() {
+  static const bool Enabled = [] {
+    const char *Env = std::getenv("HELIX_SP_BARRIER_LOOPS");
+    return !Env || StringRef(Env) != "0";
+  }();
+  return Enabled;
+}
+
 // Calls that neither reach a safepoint nor run for an unbounded time.
 static bool isBoundedNonSafepointCall(const CallBase &CB) {
   if (CB.isInlineAsm()) {
@@ -2994,7 +3008,11 @@ static bool isBoundedNonSafepointCall(const CallBase &CB) {
     return Len && Len->getZExtValue() <= kLoopPollMaxInlineMemOp;
   }
   if (isa<IntrinsicInst>(&CB)) return true;
-  return isLateHelper(CB.getCalledFunction());
+  const Function *Callee = CB.getCalledFunction();
+  if (helix::isLoadBarrier(Callee) || helix::isSatbBarrier(Callee)) {
+    return barrierLoopsEnabled();
+  }
+  return isLateHelper(Callee);
 }
 
 struct PollLoop {
@@ -3006,10 +3024,39 @@ struct PollLoop {
   unsigned Stride = 0;
   // The latch ends in an exit test: one way back to the header, one way out.
   bool LatchExits = false;
+  // A load of the flag that says whether objects move, in a loop with load
+  // barriers.
+  const LoadInst *MovingFlag = nullptr;
+  // See `helix::Carried`.
+  SmallVector<PHINode *, 2> StateFields;
 };
 
-static bool collectPollLoop(Loop &L, ScalarEvolution &SE, unsigned MaxStride,
-                            PollLoop &Out) {
+// Whether a way around `L` leads back to it without a poll. A method that calls
+// itself at its end in two places is two loops with one header, and the outer
+// one relies on the poll of the inner one. Polls in other innermost loops can
+// move too, so they do not count.
+static bool comesBackWithoutPoll(const Loop &L, const LoopInfo &LI) {
+  if (!L.getParentLoop()) return false;
+  const Loop *Outermost = L.getOutermostLoop();
+  SmallVector<BasicBlock *, 8> Work;
+  SmallPtrSet<const BasicBlock *, 16> Seen;
+  const auto Visit = [&](BasicBlock *BB) {
+    if (Outermost->contains(BB) && Seen.insert(BB).second) Work.push_back(BB);
+  };
+  SmallVector<BasicBlock *, 4> Exits;
+  L.getExitBlocks(Exits);
+  for (BasicBlock *BB : Exits) Visit(BB);
+  while (!Work.empty()) {
+    BasicBlock *BB = Work.pop_back_val();
+    if (BB == L.getHeader()) return true;
+    if (!LI.getLoopFor(BB)->isInnermost() && any_of(*BB, isLoopPoll)) continue;
+    for (BasicBlock *Succ : successors(BB)) Visit(Succ);
+  }
+  return false;
+}
+
+static bool collectPollLoop(Loop &L, const LoopInfo &LI, ScalarEvolution &SE,
+                            unsigned MaxStride, PollLoop &Out) {
   if (!L.isInnermost() || !L.isLoopSimplifyForm()) return false;
   BasicBlock *H = L.getHeader();
   BasicBlock *P = L.getLoopPreheader();
@@ -3019,10 +3066,12 @@ static bool collectPollLoop(Loop &L, ScalarEvolution &SE, unsigned MaxStride,
   if (!LatchBr || !isa<BranchInst>(P->getTerminator())) return false;
 
   uint64_t Size = 0;
+  bool LoadBarriers = false, SatbBarriers = false;
   for (BasicBlock *BB : L.blocks()) {
     for (Instruction &I : *BB) {
       if (I.isDebugOrPseudoInst()) continue;
       ++Size;
+      if (helix::isMovingFlagLoad(&I)) Out.MovingFlag = cast<LoadInst>(&I);
       const auto *CB = dyn_cast<CallBase>(&I);
       if (!CB) continue;
       if (isLoopPoll(I)) {
@@ -3030,10 +3079,18 @@ static bool collectPollLoop(Loop &L, ScalarEvolution &SE, unsigned MaxStride,
         continue;
       }
       if (!isBoundedNonSafepointCall(*CB)) return false;
-      if (isa<MemIntrinsic>(CB)) Size += kLoopPollMaxInlineMemOp / 8;
+      const bool Satb = helix::isSatbBarrier(CB->getCalledFunction());
+      if (isa<MemIntrinsic>(CB) || Satb) Size += kLoopPollMaxInlineMemOp / 8;
+      SatbBarriers |= Satb;
+      LoadBarriers |= helix::isLoadBarrier(CB->getCalledFunction());
     }
   }
-  if (Out.Polls.empty()) return false;
+  if (Out.Polls.empty() || comesBackWithoutPoll(L, LI)) return false;
+  if (!LoadBarriers) Out.MovingFlag = nullptr;
+  else if (!Out.MovingFlag || !helix::endIsKnown(L, SE)) return false;
+  helix::Carried Values;
+  if (!Values.run(L, Out.Polls, LoadBarriers || SatbBarriers)) return false;
+  Out.StateFields = std::move(Values.StateFields);
 
   unsigned Stride = MaxStride;
   while (Stride > kLoopPollMinStride && Stride * Size > kLoopPollChunkBudget) {
@@ -3045,7 +3102,9 @@ static bool collectPollLoop(Loop &L, ScalarEvolution &SE, unsigned MaxStride,
   Out.Header = H;
   Out.Latch = T;
   unsigned MaxTrips = SE.getSmallConstantMaxTripCount(&L);
-  Out.Stride = (MaxTrips != 0 && MaxTrips <= Stride) ? 0 : Stride;
+  // While objects move, each trip can have to copy one.
+  unsigned FewTrips = LoadBarriers ? 4 : Stride;
+  Out.Stride = (MaxTrips != 0 && MaxTrips <= FewTrips) ? 0 : Stride;
   if (LatchBr->isConditional()) {
     BasicBlock *S0 = LatchBr->getSuccessor(0), *S1 = LatchBr->getSuccessor(1);
     Out.LatchExits = S0 != S1 && !L.contains(S0 == H ? S1 : S0);
@@ -3085,9 +3144,11 @@ static void stripMinePollLoop(Function &F, PollLoop &PL) {
   PollB.SetCurrentDebugLocation(DL);
   PollB.CreateBr(Chunk);
 
-  // Every value the loop carries is carried by the chunk loop as well.
   ChunkB.SetInsertPoint(ChunkBr);
+  // Every value the loop carries is carried by the chunk loop as well, but for
+  // the fields of the state record: a chunk reads them again.
   for (PHINode &PN : H->phis()) {
+    if (is_contained(PL.StateFields, &PN)) continue;
     int FromP = PN.getBasicBlockIndex(P);
     int FromT = PN.getBasicBlockIndex(T);
     PHINode *Outer = ChunkB.CreatePHI(PN.getType(), 2, PN.getName() + ".chunk");
@@ -3096,13 +3157,29 @@ static void stripMinePollLoop(Function &F, PollLoop &PL) {
     PN.setIncomingValue(FromP, Outer);
     PN.setIncomingBlock(FromP, Chunk);
   }
+  for (PHINode *PN : PL.StateFields) {
+    Instruction *Load =
+        cast<LoadInst>(PN->getIncomingValueForBlock(T))->clone();
+    ChunkB.Insert(Load, PN->getName());
+    PN->replaceAllUsesWith(Load);
+    PN->eraseFromParent();
+  }
 
   Type *CountTy = Type::getInt32Ty(Ctx);
   Constant *Stride = ConstantInt::get(CountTy, PL.Stride);
   IRBuilder<> HeaderB(H, H->begin());
   HeaderB.SetCurrentDebugLocation(DL);
   PHINode *Count = HeaderB.CreatePHI(CountTy, 2, "helix.poll.count");
-  Count->addIncoming(ConstantInt::get(CountTy, 0), Chunk);
+  Value *First = ConstantInt::get(CountTy, 0);
+  if (PL.MovingFlag) {
+    Value *Flag = helix::readMovingFlag(
+        ChunkB, *F.getParent(),
+        PL.MovingFlag->getMetadata(LLVMContext::MD_tbaa));
+    First = ChunkB.CreateSelect(ChunkB.CreateIsNotNull(Flag),
+                                ConstantInt::get(CountTy, PL.Stride - 1),
+                                First, "helix.poll.first");
+  }
+  Count->addIncoming(First, Chunk);
 
   if (PL.LatchExits) {
     // Fold the chunk test into the exit test so the inner loop gains no exit,
@@ -3273,7 +3350,7 @@ struct HelixLoopPollPass : public PassInfoMixin<HelixLoopPollPass> {
       ScalarEvolution &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
       for (Loop *L : LI.getLoopsInPreorder()) {
         PollLoop PL;
-        if (collectPollLoop(*L, SE, MaxStride, PL)) {
+        if (collectPollLoop(*L, LI, SE, MaxStride, PL)) {
           Work.push_back(std::move(PL));
         }
       }
@@ -3385,6 +3462,12 @@ struct HelixLoopPollPass : public PassInfoMixin<HelixLoopPollPass> {
     Cleanup.addPass(CorrelatedValuePropagationPass());
     Cleanup.addPass(InstCombinePass());
     Cleanup.addPass(SimplifyCFGPass());
+    if (barrierLoopsEnabled()) {
+      Cleanup.addPass(createFunctionToLoopPassAdaptor(
+          helix::BarrierLoopPass(isSafepointFreeLoop, gBarrierLoops)));
+      Cleanup.addPass(helix::BarrierChoicePass());
+      Cleanup.addPass(SimplifyCFGPass());
+    }
     FAM.invalidate(F, Cleanup.run(F, FAM));
     removeRangeChecks(F, FAM);
     return PreservedAnalyses::none();
@@ -3734,6 +3817,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " loop_polls_strip_mined=" << gLoopPollsStripMined.load()
              << " loop_polls_dropped=" << gLoopPollsDropped.load()
              << " loop_raw_addresses=" << gLoopRawAddresses.load()
+             << " barrier_loops=" << gBarrierLoops.load()
              << " range_checks_removed=" << gRangeChecksRemoved.load()
              << " range_check_copies=" << gRangeCheckCopies.load()
              << " chunk_latches=" << Stats.ChunkLatches << "\n";

@@ -280,7 +280,8 @@ private[scalanative] object HelixLLVMConfig {
     "HELIX_SP_DECODE_FOLD",
     "HELIX_SP_FRESH_FOLD",
     "HELIX_SP_RANGE_CHECKS",
-    "HELIX_SP_CHUNK_LATCH"
+    "HELIX_SP_CHUNK_LATCH",
+    "HELIX_SP_BARRIER_LOOPS"
   )
 
   /** Opt-in precise stack scanning toggle for Commix and Immix. */

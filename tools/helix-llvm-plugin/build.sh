@@ -211,7 +211,7 @@ LLVM_CXXFLAGS=$("$LLVM_CFG" --cxxflags)
 BASE_CXXFLAGS="-O2 -fPIC"
 OVERRIDE_CXXFLAGS="-std=c++17 -fno-exceptions"
 SCRIPT_HASH=$(sha256_file "$SCRIPT_DIR/build.sh")
-SHARED_HEADERS="HelixAllocInline.h HelixChunkLatch.h HelixDecodeFold.h HelixFreshObjects.h HelixImplicitNull.h HelixLlvmCompat.h HelixPins.h HelixRangeChecks.h HelixRootCheck.h HelixStackMapPrinter.h HelixStackSlots.h"
+SHARED_HEADERS="HelixAllocInline.h HelixBarrierLoops.h HelixChunkLatch.h HelixDecodeFold.h HelixFreshObjects.h HelixImplicitNull.h HelixLlvmCompat.h HelixPins.h HelixRangeChecks.h HelixRootCheck.h HelixStackMapPrinter.h HelixStackSlots.h"
 for header in $SHARED_HEADERS; do
   if [ ! -f "$SCRIPT_DIR/$header" ]; then
     echo "helix-llvm-plugin: source file not found: $SCRIPT_DIR/$header" >&2
