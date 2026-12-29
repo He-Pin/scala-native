@@ -252,8 +252,10 @@ private[scalanative] object HelixBarrierVerifier {
       var cur = id
       var steps = 0
       val maxSteps = aliasRoot.size
-      while (aliasRoot.contains(cur) && steps <= maxSteps) {
-        cur = aliasRoot(cur)
+      var next = aliasRoot.getOrElse(cur, -1L)
+      while (next != -1L && steps <= maxSteps) {
+        cur = next
+        next = aliasRoot.getOrElse(cur, -1L)
         steps += 1
       }
       cur
@@ -1006,7 +1008,7 @@ private[scalanative] object HelixBarrierVerifier {
     // Disqualify any `inHeapFilterOnlyPtrtointIds` member if it is used in ANY
     // instruction other than `Bin.Isub(..., heapBase)`!
     val ptrtointOtherUses = mutable.Set.empty[Long]
-    reachableBlocks.foreach { blk =>
+    if (inHeapFilterOnlyPtrtointIds.nonEmpty) reachableBlocks.foreach { blk =>
       blk.insts.foreach {
         case nir.Inst.Let(_, nir.Op.Bin(nir.Bin.Isub, _, lhs, hb), nir.Next.None)
             if canonValId(hb).exists(heapBaseValIds.contains) &&
@@ -1652,7 +1654,7 @@ private[scalanative] object HelixBarrierVerifier {
       }
     }
 
-    var lvbChanged = true
+    var lvbChanged = lvbResolvedOutputs.nonEmpty
     while (lvbChanged) {
       lvbChanged = false
       reachableBlocks.foreach { blk =>
@@ -1701,6 +1703,7 @@ private[scalanative] object HelixBarrierVerifier {
     }
 
     // Detect wide null-check-only loads (`loadId` is ONLY compared against `Val.Null`)
+    // (collected on the first question: most methods never ask)
     val nonNullCompUses = mutable.Set.empty[Long]
     val nullCompUses = mutable.Set.empty[Long]
     val nullUseScanner = new nir.Traverse {
@@ -1723,8 +1726,10 @@ private[scalanative] object HelixBarrierVerifier {
         case other                       => super.onInst(other)
       }
     }
-    reachableBlocks.foreach(_.insts.foreach(nullUseScanner.onInst))
+    lazy val scanNullUses: Unit =
+      reachableBlocks.foreach(_.insts.foreach(nullUseScanner.onInst))
     def isNullCheckOnlyLowered(id: Long): Boolean = {
+      scanNullUses
       val cid = canonId(id)
       nullCompUses.contains(cid) && !nonNullCompUses.contains(cid)
     }
@@ -1732,7 +1737,7 @@ private[scalanative] object HelixBarrierVerifier {
     // Step 3: Seed `rawTainted` from every non-elidable heap reference load, compressed
     // decode, raw `Inttoptr -> RefKind`, and surviving `HelixAtomic{Ref,}{Load,Exchange}Names`.
     val rawTainted = mutable.Set.empty[Long]
-    val rawSourceDesc = mutable.LongMap.empty[String]
+    val rawSourceDesc = mutable.LongMap.empty[() => String]
 
     reachableBlocks.foreach { blk =>
       var mustNotEvacHere = inFlowMap.getOrElse(blk, emptyFlowState).mustNotEvac
@@ -1748,7 +1753,7 @@ private[scalanative] object HelixBarrierVerifier {
                   !progAnalysis.isImmortalOrOffHeapType(ty) &&
                   !isNullCheckOnlyLowered(lid)) {
                 rawTainted += cid
-                rawSourceDesc(cid) = s"wide heap reference load %$lid (${ty.show})"
+                rawSourceDesc(cid) = () => s"wide heap reference load %$lid (${ty.show})"
               } else if (meta.usesCompressedRefs && ty == nir.Type.Int) {
                 val decodedNodes = directDecodedFromEnc.collect {
                   case (decId, encId) if encId == lid => canonId(decId)
@@ -1768,7 +1773,7 @@ private[scalanative] object HelixBarrierVerifier {
                     decodedNodes.foreach { dCid =>
                       if (!lvbResolvedOutputs.contains(dCid)) {
                         rawTainted += dCid
-                        rawSourceDesc(dCid) = s"compressed heap reference load %$lid (decoded %$dCid)"
+                        rawSourceDesc(dCid) = () => s"compressed heap reference load %$lid (decoded %$dCid)"
                       }
                     }
                   }
@@ -1782,14 +1787,14 @@ private[scalanative] object HelixBarrierVerifier {
                   !progAnalysis.isImmortalOrOffHeapType(toty) =>
               if (!lvbResolvedOutputs.contains(cid)) {
                 rawTainted += cid
-                rawSourceDesc(cid) = s"raw Inttoptr conversion %$lid to ${toty.show}"
+                rawSourceDesc(cid) = () => s"raw Inttoptr conversion %$lid to ${toty.show}"
               }
 
             case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
               if (externName(callee).exists(RawAtomicLoadOrExchangeExterns.contains)) {
                 if (!mustNotEvacHere) {
                   rawTainted += cid
-                  rawSourceDesc(cid) = s"atomic pointer load/exchange ${callee.show} at %$lid"
+                  rawSourceDesc(cid) = () => s"atomic pointer load/exchange ${callee.show} at %$lid"
                 }
               } else {
                 val (allocSatb, _) = loweredAllocFreshness(callee, args)
@@ -1809,7 +1814,7 @@ private[scalanative] object HelixBarrierVerifier {
 
     // Propagate `rawTainted` forwards across Copy/Bitcast/Ptrtoint/Inttoptr and
     // any block parameter NOT certified in `lvbResolvedOutputs`!
-    var taintChanged = true
+    var taintChanged = rawTainted.nonEmpty
     while (taintChanged) {
       taintChanged = false
       reachableBlocks.foreach { blk =>
@@ -1854,7 +1859,7 @@ private[scalanative] object HelixBarrierVerifier {
 
     // Back-propagate valid LVB reachability across intermediate decode/cast chains
     // (`validLvbInputIds`) so every `rawSourceDesc` must also reach an LVB call.
-    var lvbInProp = true
+    var lvbInProp = validLvbInputIds.nonEmpty
     while (lvbInProp) {
       lvbInProp = false
       reachableBlocks.foreach { blk =>
@@ -1893,12 +1898,12 @@ private[scalanative] object HelixBarrierVerifier {
     rawSourceDesc.foreach {
       case (srcCid, desc) =>
         if (!validLvbInputIds.contains(srcCid)) {
-          fail(defnName, "V2", s"${desc.capitalize} is missing Loaded Value Barrier")
+          fail(defnName, "V2", s"${desc().capitalize} is missing Loaded Value Barrier")
         }
     }
 
     // Step 4: Reject ANY non-LVB use-site escape of a `rawTainted` value!
-    def checkNoRawTaintedVal(v: nir.Val, contextDesc: String): Unit =
+    def checkNoRawTaintedVal(v: nir.Val, contextDesc: => String): Unit =
       canonValId(v).foreach { cid =>
         if (rawTainted.contains(cid)) {
           fail(
@@ -1929,7 +1934,7 @@ private[scalanative] object HelixBarrierVerifier {
         }
     }
 
-    reachableBlocks.foreach { blk =>
+    if (rawTainted.nonEmpty) reachableBlocks.foreach { blk =>
       blk.insts.foreach {
         case nir.Inst.Let(id, op, unwind) =>
           checkNextNoUnresolvedTaint(blk, unwind)
@@ -2430,7 +2435,7 @@ private[scalanative] object HelixBarrierVerifier {
       val curRegBoxes = mutable.Set.empty[Long] ++= inSt.registeredBoxedPtrs
       val curPendingCards = mutable.Map.empty[(Long, Seq[Long]), Boolean] ++= inSt.pendingCards
 
-      def checkNoPendingCardsBefore(boundaryDesc: String): Unit =
+      def checkNoPendingCardsBefore(boundaryDesc: => String): Unit =
         if (curPendingCards.nonEmpty) {
           val (_, wasFresh) = curPendingCards.head
           fail(
@@ -2440,7 +2445,7 @@ private[scalanative] object HelixBarrierVerifier {
           )
         }
 
-      def checkBoxedPtrRegistered(v: nir.Val, escapeDesc: String): Unit =
+      def checkBoxedPtrRegistered(v: nir.Val, escapeDesc: => String): Unit =
         if (isBoxedPtrVal(v)) {
           canonValId(v).foreach { cid =>
             if (!curRegBoxes.contains(cid)) {
