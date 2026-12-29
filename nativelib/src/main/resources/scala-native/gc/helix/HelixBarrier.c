@@ -882,12 +882,7 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
     HelixRegion_AddTransientPin(r);
     HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
     if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
-        HelixRegion_AddPermanentPin(r);
-        if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
-                                 memory_order_relaxed) < 65536U) {
-            atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions, 1U,
-                                      memory_order_release);
-        }
+        HelixHeap_RecordPermanentPin(heap, r, true);
     }
     atomic_thread_fence(memory_order_seq_cst);
     uint8_t csetAfter = atomic_load_explicit(
@@ -917,13 +912,8 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
                 HelixRegion_SetFlag(&heap->regions[fwdIdx],
                                     HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
                 if (HelixBitmap_SetAtomic(&heap->pinBitmap, fwdGranule)) {
-                    HelixRegion_AddPermanentPin(&heap->regions[fwdIdx]);
-                    if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
-                                             memory_order_relaxed) < 65536U) {
-                        atomic_fetch_add_explicit(
-                            &heap->lastFinalMarkPinnedRegions, 1U,
-                            memory_order_release);
-                    }
+                    HelixHeap_RecordPermanentPin(heap, &heap->regions[fwdIdx],
+                                                 true);
                 }
             }
         }
@@ -990,12 +980,7 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
             size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)base);
             HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
             if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
-                HelixRegion_AddPermanentPin(r);
-                if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
-                                         memory_order_relaxed) < 65536U) {
-                    atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions,
-                                              1U, memory_order_relaxed);
-                }
+                HelixHeap_RecordPermanentPin(heap, r, true);
             }
             // Ensure `permanentPinCount` is globally visible before releasing
             // `transientPinCount` so a subsequent Init-STW sees >= 1 pin.
@@ -1026,12 +1011,7 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
         size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)base);
         HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
         if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
-            HelixRegion_AddPermanentPin(r);
-            if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
-                                     memory_order_relaxed) < 65536U) {
-                atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions, 1U,
-                                          memory_order_relaxed);
-            }
+            HelixHeap_RecordPermanentPin(heap, r, true);
         }
         atomic_thread_fence(memory_order_seq_cst);
         HelixRegion_ReleaseTransientPin(r);

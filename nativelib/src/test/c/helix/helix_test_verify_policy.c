@@ -16360,3 +16360,264 @@ test_vt_raw_deferred_old_roots_old_pin_cache_and_skipped_burst(void) {
            "isolation, oldPinR[6] O(1) Init-Group-g replay + >6/RAW_PTR "
            "fallback, skipped-special STW burst & slot prefetcher OK)\n");
 }
+
+// =============================================================================
+// Test 136: Early Concurrent Old-Mark Trigger on Newly Pinned Old Regions &
+//           Anti-Thrash Backoff / Watermark Invariants
+// =============================================================================
+static _Atomic(uintptr_t) test136Roots[64];
+
+static NOINLINE void test136AllocateDeadPinnedYoungRegions(uint32_t count) {
+    for (uint32_t k = 0U; k < count; k++) {
+        HelixMutatorThread_RetireBuffersEx(currentMutatorThread, false);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        TestNode *n = allocNode(136000ULL + k);
+        assert(n != NULL);
+        scalanative_GC_helix_pin((void *)n);
+    }
+    // Allocate one unpinned Young region so Init-Young has csetCount >= 1.
+    HelixMutatorThread_RetireBuffersEx(currentMutatorThread, false);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *unpinned = allocNode(136999ULL);
+    assert(unpinned != NULL);
+    HelixMutatorThread_RetireBuffersEx(currentMutatorThread, false);
+}
+
+static NOINLINE void test136AllocateLivePinnedYoungRegions(uint32_t count) {
+    assert(count <= 64U);
+    for (uint32_t k = 0U; k < count; k++) {
+        HelixMutatorThread_RetireBuffersEx(currentMutatorThread, false);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        TestNode *n = allocNode(136500ULL + k);
+        assert(n != NULL);
+        scalanative_GC_helix_pin((void *)n);
+        atomic_store_explicit(&test136Roots[k], (uintptr_t)n,
+                              memory_order_release);
+    }
+    // Allocate one unpinned Young region so Init-Young has csetCount >= 1.
+    HelixMutatorThread_RetireBuffersEx(currentMutatorThread, false);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *unpinned = allocNode(136998ULL);
+    assert(unpinned != NULL);
+    HelixMutatorThread_RetireBuffersEx(currentMutatorThread, false);
+}
+
+NOINLINE void test_perm_pin_old_early_trigger_and_anti_thrash(void) {
+    printf("[Test 136] Early permPinOld Old-Mark trigger, reclamation & "
+           "live-pin anti-thrash...\n");
+
+    // 1. Pure policy assertions across heap geometries, zero-reclaim backoff,
+    //    suppression, and clamping.
+    assert(HelixPolicy_ComputePermPinOldTriggerRegions(15U, 10U, 0U) ==
+           UINT32_MAX);
+    assert(HelixPolicy_ComputePermPinOldTriggerRegions(128U, 0U, 0U) ==
+           UINT32_MAX);
+    assert(HelixPolicy_ComputePermPinOldTriggerRegions(128U, 83U, 0U) == 25U);
+    assert(HelixPolicy_ComputePermPinOldTriggerRegions(128U, 83U, 1U) == 50U);
+    assert(HelixPolicy_ComputePermPinOldTriggerRegions(128U, 83U, 2U) ==
+           UINT32_MAX);
+    assert(HelixPolicy_ComputePermPinOldTriggerRegions(256U, 166U, 0U) == 51U);
+    assert(HelixPolicy_ComputePermPinOldTriggerRegions(512U, 332U, 0U) == 103U);
+    // Immortal singleton stripe safety: 1..7 pinned regions never
+    // false-trigger.
+    assert(!HelixPolicy_ShouldTriggerPermPinOldGC(128U, 128U, 7U, 7U, 83U, 0U,
+                                                  0U, false));
+    assert(!HelixPolicy_ShouldTriggerPermPinOldGC(128U, 128U, 24U, 24U, 83U, 0U,
+                                                  0U, false));
+    assert(HelixPolicy_ShouldTriggerPermPinOldGC(128U, 128U, 25U, 25U, 83U, 0U,
+                                                 0U, false));
+    // Active Old GC, oldMinR suppression, and >=2 zero-reclaim cycles suppress.
+    assert(!HelixPolicy_ShouldTriggerPermPinOldGC(128U, 128U, 40U, 40U, 83U, 0U,
+                                                  0U, true));
+    assert(!HelixPolicy_ShouldTriggerPermPinOldGC(128U, 128U, 40U, 40U, 83U,
+                                                  128U, 0U, false));
+    assert(!HelixPolicy_ShouldTriggerPermPinOldGC(128U, 256U, 40U, 40U, 83U,
+                                                  256U, 0U, false));
+    assert(!HelixPolicy_ShouldTriggerPermPinOldGC(128U, 128U, 40U, 40U, 83U, 0U,
+                                                  2U, false));
+    // Clamp permPinOldNew to oldR so freed Old regions cannot false-trigger.
+    assert(!HelixPolicy_ShouldTriggerPermPinOldGC(128U, 128U, 10U, 40U, 83U, 0U,
+                                                  0U, false));
+
+    // 2. Live-heap end-to-end verification: dead permPinOld triggers early Old
+    //    Mark well below normal `baseDyn`, resets `permPinOldNewSinceMajorGc`,
+    //    and reclaims the dead pinned Old regions.
+    for (uint32_t i = 0U; i < 64U; i++) {
+        atomic_store_explicit(&test136Roots[i], 0U, memory_order_release);
+    }
+    scalanative_GC_add_roots(&test136Roots[0], &test136Roots[64]);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    assert(atomic_load_explicit(&helixHeap.permPinOldNewSinceMajorGc,
+                                memory_order_acquire) == 0U);
+
+    // Ensure committed >= 32 so `thresh < baseDyn` has clear separation.
+    uint32_t comm = HelixHeap_CommittedRegions(&helixHeap);
+    if (comm < 48U && helixHeap.maxRegions >= 48U) {
+        HelixHeap_TryGrow(&helixHeap, 48U - comm);
+        comm = HelixHeap_CommittedRegions(&helixHeap);
+    }
+    uint32_t baseDyn =
+        HelixCollector_ComputeBaseOldTriggerRegions(&helixHeap, comm);
+    uint32_t thresh =
+        HelixPolicy_ComputePermPinOldTriggerRegions(comm, baseDyn, 0U);
+    assert(thresh < UINT32_MAX && thresh >= 8U && thresh <= 48U);
+
+    // Suppress background Old GC temporarily while creating `thresh` dead
+    // pinned Young regions, then release and verify CheckTriggers fires early.
+    uint32_t savedOldMin = atomic_load_explicit(&helixHeap.oldTriggerMinRegions,
+                                                memory_order_acquire);
+    atomic_store_explicit(&helixHeap.oldTriggerMinRegions, helixHeap.maxRegions,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.consecutiveZeroReclaimOldGcs, 0U,
+                          memory_order_release);
+    test136AllocateDeadPinnedYoungRegions(thresh);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+
+    uint32_t newPermPin = atomic_load_explicit(
+        &helixHeap.permPinOldNewSinceMajorGc, memory_order_acquire);
+    uint32_t oldBefore =
+        atomic_load_explicit(&helixHeap.oldRegionCount, memory_order_acquire);
+    uint32_t commNow = HelixHeap_CommittedRegions(&helixHeap);
+    uint32_t baseDynNow =
+        HelixCollector_ComputeBaseOldTriggerRegions(&helixHeap, commNow);
+    uint32_t threshNow =
+        HelixPolicy_ComputePermPinOldTriggerRegions(commNow, baseDynNow, 0U);
+    assert(newPermPin >= thresh);
+    if (newPermPin < threshNow) {
+        test136AllocateDeadPinnedYoungRegions(threshNow - newPermPin);
+        scrubStackFrame();
+        assert(HelixCollector_CollectYoung(&helixHeap, true));
+        newPermPin = atomic_load_explicit(&helixHeap.permPinOldNewSinceMajorGc,
+                                          memory_order_acquire);
+        oldBefore = atomic_load_explicit(&helixHeap.oldRegionCount,
+                                         memory_order_acquire);
+        commNow = HelixHeap_CommittedRegions(&helixHeap);
+        baseDynNow =
+            HelixCollector_ComputeBaseOldTriggerRegions(&helixHeap, commNow);
+    }
+    assert(oldBefore < baseDynNow);
+
+    // Re-enable proactive Old trigger and confirm early Old GC fires and
+    // reclaims the dead permanently-pinned Old regions.
+    uint64_t oldGcBefore =
+        atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire);
+    atomic_store_explicit(&helixHeap.oldTriggerMinRegions, 0U,
+                          memory_order_release);
+    HelixCollector_CheckTriggers(&helixHeap);
+    for (int wait = 0; wait < 2000; wait++) {
+        if (atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire) >
+                oldGcBefore &&
+            !atomic_load_explicit(&helixHeap.oldGcActive,
+                                  memory_order_acquire)) {
+            break;
+        }
+        HelixMutator_SafeYieldBackoff(true);
+    }
+    assert(atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire) >
+           oldGcBefore);
+    assert(atomic_load_explicit(&helixHeap.permPinOldNewSinceMajorGc,
+                                memory_order_acquire) == 0U);
+    uint32_t oldAfterDead =
+        atomic_load_explicit(&helixHeap.oldRegionCount, memory_order_acquire);
+    assert(oldAfterDead < oldBefore);
+
+    // 3. Anti-thrash on genuinely LIVE permPinOld regions + 0->1-only tracking
+    //    when pinning multiple objects inside an already-OLD region.
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    comm = HelixHeap_CommittedRegions(&helixHeap);
+    baseDyn = HelixCollector_ComputeBaseOldTriggerRegions(&helixHeap, comm);
+    thresh = HelixPolicy_ComputePermPinOldTriggerRegions(comm, baseDyn, 0U);
+    assert(thresh < UINT32_MAX && thresh <= 48U);
+
+    atomic_store_explicit(&helixHeap.oldTriggerMinRegions, helixHeap.maxRegions,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.consecutiveZeroReclaimOldGcs, 0U,
+                          memory_order_release);
+    test136AllocateLivePinnedYoungRegions(thresh);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(atomic_load_explicit(&helixHeap.permPinOldNewSinceMajorGc,
+                                memory_order_acquire) >= thresh);
+
+    uint64_t oldGcBeforeLive =
+        atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire);
+    atomic_store_explicit(&helixHeap.oldTriggerMinRegions, 0U,
+                          memory_order_release);
+    HelixCollector_CheckTriggers(&helixHeap);
+    for (int wait = 0; wait < 2000; wait++) {
+        if (atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire) >
+                oldGcBeforeLive &&
+            !atomic_load_explicit(&helixHeap.oldGcActive,
+                                  memory_order_acquire)) {
+            break;
+        }
+        HelixMutator_SafeYieldBackoff(true);
+    }
+    uint64_t oldGcAfterLive =
+        atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire);
+    assert(oldGcAfterLive == oldGcBeforeLive + 1ULL);
+    assert(atomic_load_explicit(&helixHeap.permPinOldNewSinceMajorGc,
+                                memory_order_acquire) == 0U);
+
+    // Calling CheckTriggers repeatedly while live pinned Old regions stay
+    // resident MUST NOT schedule another Old GC (0 thrashing).
+    for (int probe = 0; probe < 5; probe++) {
+        HelixCollector_CheckTriggers(&helixHeap);
+    }
+    assert(
+        !atomic_load_explicit(&helixHeap.bgRequestOld, memory_order_acquire));
+    assert(atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire) ==
+           oldGcAfterLive);
+
+    // 4. Pinning two distinct objects inside the SAME already-OLD region must
+    //    increment `permPinOldNewSinceMajorGc` by exactly 1 (0 -> 1 only).
+    quiesceBgGcBegin();
+    HelixActivePool_ResetSlots(&helixHeap.activeOldCopyPool);
+    HelixAllocBuffer oldPlab = {.regionId = UINT32_MAX,
+                                .nextPlabSize = HELIX_ALLOC_BITMAP_WORD_BYTES};
+    size_t nodeSz = Helix_AlignUp(sizeof(TestNode), HELIX_ALLOC_ALIGNMENT);
+    TestNode *o1 = (TestNode *)helix_allocCopyMode(&helixHeap, &oldPlab,
+                                                   HELIX_REGION_OLD, 0U, nodeSz,
+                                                   HELIX_RESERVE_GC_OLD, false);
+    TestNode *o2 = (TestNode *)helix_allocCopyMode(&helixHeap, &oldPlab,
+                                                   HELIX_REGION_OLD, 0U, nodeSz,
+                                                   HELIX_RESERVE_GC_OLD, false);
+    assert(o1 != NULL && o2 != NULL);
+    HelixHeap_RetirePlab(&helixHeap, &oldPlab);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)o1) ==
+           HelixHeap_RegionIndex(&helixHeap, (uintptr_t)o2));
+    memset(o1, 0, sizeof(TestNode));
+    memset(o2, 0, sizeof(TestNode));
+    Object_SetRtti((Object *)o1, nodeRtti);
+    Object_SetRtti((Object *)o2, nodeRtti);
+    HelixBitmap_SetAtomic(&helixHeap.allocBitmap,
+                          HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)o1));
+    HelixBitmap_SetAtomic(&helixHeap.allocBitmap,
+                          HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)o2));
+    atomic_store_explicit(&helixHeap.permPinOldNewSinceMajorGc, 0U,
+                          memory_order_release);
+    scalanative_GC_helix_pin((void *)o1);
+    assert(atomic_load_explicit(&helixHeap.permPinOldNewSinceMajorGc,
+                                memory_order_acquire) == 1U);
+    scalanative_GC_helix_pin((void *)o2);
+    assert(atomic_load_explicit(&helixHeap.permPinOldNewSinceMajorGc,
+                                memory_order_acquire) == 1U);
+    quiesceBgGcEnd();
+
+    atomic_store_explicit(&helixHeap.oldTriggerMinRegions, savedOldMin,
+                          memory_order_release);
+    for (uint32_t i = 0U; i < 64U; i++) {
+        atomic_store_explicit(&test136Roots[i], 0U, memory_order_release);
+    }
+    scalanative_GC_remove_roots(&test136Roots[0], &test136Roots[64]);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    assert(atomic_load_explicit(&helixHeap.permPinOldNewSinceMajorGc,
+                                memory_order_acquire) == 0U);
+
+    printf("  [Test 136] PASS (early permPinOld Old-Mark trigger, dead-pin "
+           "reclamation, live-pin zero-thrash & 0->1 Old pin dedup OK)\n");
+}

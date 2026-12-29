@@ -2736,6 +2736,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->lastYoungPinnedRegions, 0U);
     atomic_init(&heap->lastYoungEmptyRegions, 0U);
     atomic_init(&heap->lastFinalMarkPinnedRegions, 0U);
+    atomic_init(&heap->permPinOldNewSinceMajorGc, 0U);
     atomic_init(&heap->activeYoungToSpaceReserve, 0U);
     atomic_init(&heap->activeOldGroupToSpaceReserve, 0U);
     atomic_init(&heap->youngFallbackPromoted, false);
@@ -3422,6 +3423,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->lastYoungEmptyRegions, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastFinalMarkPinnedRegions, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->permPinOldNewSinceMajorGc, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastYoungAllocatedRegions,
                           atomic_load_explicit(&heap->youngAllocatedRegions,

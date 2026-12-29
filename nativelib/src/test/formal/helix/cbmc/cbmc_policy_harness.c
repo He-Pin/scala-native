@@ -1181,6 +1181,49 @@ int main(void) {
     }
     assert(tenuredBy3);
 
+    // 7b. Early permPinOld Old-Mark trigger: overflow-free, anti-thrash on
+    //     >= 2 zero-reclaim cycles, respects oldGcActive / oldMinR suppression,
+    //     strictly <= effectiveOldTrigger when active, and monotonic in both
+    //     `permPinOldNew` and zero-reclaim backoff (64-bit & 32-bit).
+    uint32_t ppComm = nondet_uint32();
+    uint32_t ppMax = nondet_uint32();
+    uint32_t ppOldR = nondet_uint32();
+    uint32_t ppNewA = nondet_uint32();
+    uint32_t ppNewB = nondet_uint32();
+    uint32_t ppBaseDyn = nondet_uint32();
+    uint32_t ppOldMin = nondet_uint32();
+    uint32_t ppZero = nondet_uint32();
+    bool ppOldActive = nondet_bool();
+    uint32_t ppT0 =
+        HelixPolicy_ComputePermPinOldTriggerRegions(ppComm, ppBaseDyn, 0U);
+    uint32_t ppT1 =
+        HelixPolicy_ComputePermPinOldTriggerRegions(ppComm, ppBaseDyn, 1U);
+    uint32_t ppT2 =
+        HelixPolicy_ComputePermPinOldTriggerRegions(ppComm, ppBaseDyn, 2U);
+    assert(ppT2 == UINT32_MAX);
+    if (ppComm < 16U || ppBaseDyn == 0U) {
+        assert(ppT0 == UINT32_MAX && ppT1 == UINT32_MAX);
+    } else {
+        assert(ppT0 >= 1U && ppT0 <= ppBaseDyn);
+        assert(ppT1 >= ppT0 && ppT1 <= ppBaseDyn);
+    }
+    bool ppTrigA = HelixPolicy_ShouldTriggerPermPinOldGC(
+        ppComm, ppMax, ppOldR, ppNewA, ppBaseDyn, ppOldMin, ppZero,
+        ppOldActive);
+    bool ppTrigB = HelixPolicy_ShouldTriggerPermPinOldGC(
+        ppComm, ppMax, ppOldR, ppNewB, ppBaseDyn, ppOldMin, ppZero,
+        ppOldActive);
+    if (ppOldActive || ppComm < 16U || ppOldR == 0U || ppZero >= 2U ||
+        ppOldMin >= ppComm || (ppMax > 0U && ppOldMin >= ppMax)) {
+        assert(!ppTrigA);
+    }
+    if (ppNewA <= ppNewB && ppTrigA) {
+        assert(ppTrigB);
+    }
+    if (ppBaseDyn >= 8U && ppOldR < 8U) {
+        assert(!ppTrigA);
+    }
+
     // Overflow-free STW root Roofline wakeup gate proof across unconstrained
     // full-width `size_t` inputs (32-bit and 64-bit).
     size_t actStk = nondet_size();

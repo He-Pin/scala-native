@@ -2656,6 +2656,8 @@ final_mark_in_stw:;
                           (uint32_t)atomic_load_explicit(&fmState.pinnedRegions,
                                                          memory_order_acquire),
                           memory_order_release);
+    atomic_store_explicit(&heap->permPinOldNewSinceMajorGc, 0U,
+                          memory_order_release);
     uint64_t fmT4 = dbgOld ? Time_current_nanos() : 0ULL;
     uint32_t deferredFinalReclaim =
         atomic_load_explicit(&fmState.reclaimCount, memory_order_acquire);

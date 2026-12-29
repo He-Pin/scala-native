@@ -546,6 +546,7 @@ void test_destructive_stress_simd_idle_prezero_and_clock_align(void);
 void test_cloud_llc_domains_and_idle_old_thp_collapse(void);
 void test_vt_pin_cache_prefetcher_and_tospace_reserve_conservation(void);
 void test_vt_raw_deferred_old_roots_old_pin_cache_and_skipped_burst(void);
+void test_perm_pin_old_early_trigger_and_anti_thrash(void);
 
 typedef struct HelixTestMockFrame {
     size_t pc;

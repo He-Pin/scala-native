@@ -1700,6 +1700,27 @@ void HelixCollector_CheckTriggers(HelixHeap *heap) {
     if (effectiveOldTrigger > committed)
         effectiveOldTrigger = committed;
     bool needOld = oldR >= effectiveOldTrigger;
+    if (!needOld &&
+        UNLIKELY(atomic_load_explicit(&heap->permPinOldNewSinceMajorGc,
+                                      memory_order_relaxed) > 0U) &&
+        !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire)) {
+        // Acquire-load `oldGcActive` BEFORE acquire-loading
+        // `permPinOldNewSinceMajorGc`, `oldTriggerMinRegions`, and
+        // `consecutiveZeroReclaimOldGcs` so release-acquire chaining from Old
+        // GC completion never pairs `oldGcActive == false` with a stale
+        // pre-Final-Mark `permPinOldNewSinceMajorGc`.
+        uint32_t curPermPinNew = atomic_load_explicit(
+            &heap->permPinOldNewSinceMajorGc, memory_order_acquire);
+        uint32_t curOldMin = atomic_load_explicit(&heap->oldTriggerMinRegions,
+                                                  memory_order_acquire);
+        uint32_t curZeroReclaim = atomic_load_explicit(
+            &heap->consecutiveZeroReclaimOldGcs, memory_order_acquire);
+        if (HelixPolicy_ShouldTriggerPermPinOldGC(
+                committed, heap->maxRegions, oldR, curPermPinNew, baseDyn,
+                curOldMin, curZeroReclaim, false)) {
+            needOld = true;
+        }
+    }
     if (!needOld && HelixMemoryControl_IsSoftMaxExplicit(&heap->memCtrl) &&
         committed > HelixMemoryControl_SoftMaxCeiling(&heap->memCtrl) &&
         oldR > 0U &&

@@ -2977,6 +2977,16 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                                               memory_order_release);
                         HelixHeap_AccountRegionStateChange(heap, st,
                                                            HELIX_REGION_OLD);
+                        if (permPins > 0U) {
+                            // PITFALL: In-place pinned tenuring transfers an
+                            // entire region to OLD with `promotedBytes == 0`,
+                            // so `promotionRateBps` cannot predict the pressure
+                            // spike. Account it here so `CheckTriggers` can
+                            // schedule an early Old Mark to recompute pins.
+                            atomic_fetch_add_explicit(
+                                &heap->permPinOldNewSinceMajorGc, 1U,
+                                memory_order_release);
+                        }
                     } else {
                         if (st == HELIX_REGION_YOUNG) {
                             atomic_store_explicit(&r->state,

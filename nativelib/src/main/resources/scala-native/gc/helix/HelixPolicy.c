@@ -1101,6 +1101,73 @@ uint32_t HelixPolicy_ComputeOldHysteresisFloor(uint32_t postCommitted,
     return hysteresisFloor;
 }
 
+uint32_t HelixPolicy_ComputePermPinOldTriggerRegions(
+    uint32_t committed, uint32_t effectiveOldTrigger,
+    uint32_t consecutiveZeroReclaimOldGcs) {
+    // PITFALL: In-place tenuring of permanently-pinned Young regions promotes
+    // entire regions to OLD with `promotedBytes == 0`, so the normal promotion-
+    // rate Old trigger predictor stays blind while dead pinned regions bloat
+    // RSS and force partial Young CSets. Trigger an early Old Mark once newly
+    // permanently-pinned OLD regions since the last Final-Mark/Full-STW reach
+    // ~1/3 of `effectiveOldTrigger` (floored at clamp(committed/8, 8, 32) so
+    // tiny bootstrap heaps and 1-stripe immortal singletons never false-fire),
+    // backing off 2x after 1 zero-reclaim Old GC and deferring completely to
+    // `effectiveOldTrigger` after >= 2 consecutive zero-reclaim cycles so live
+    // pinned datasets never thrash.
+    if (committed < 16U || effectiveOldTrigger == 0U ||
+        consecutiveZeroReclaimOldGcs >= 2U) {
+        return UINT32_MAX;
+    }
+    uint32_t minFloor = committed >> 3;
+    if (minFloor < 8U) {
+        minFloor = 8U;
+    }
+    if (minFloor > 32U) {
+        minFloor = 32U;
+    }
+    // ~31.25% (5/16) via overflow-free shift-add (zero hardware divide on
+    // embedded Cortex-M7 and bit-precise linear CNF in CBMC).
+    uint32_t thresh = (effectiveOldTrigger >> 2) + (effectiveOldTrigger >> 4);
+    if (thresh < minFloor) {
+        thresh = minFloor;
+    }
+    if (consecutiveZeroReclaimOldGcs == 1U) {
+        uint64_t backed = (uint64_t)thresh * 2ULL;
+        thresh = backed > (uint64_t)effectiveOldTrigger ? effectiveOldTrigger
+                                                        : (uint32_t)backed;
+    }
+    if (thresh > effectiveOldTrigger) {
+        thresh = effectiveOldTrigger;
+    }
+    return thresh;
+}
+
+bool HelixPolicy_ShouldTriggerPermPinOldGC(
+    uint32_t committed, uint32_t maxRegions, uint32_t oldR,
+    uint32_t permPinOldNew, uint32_t baseDyn, uint32_t oldMinR,
+    uint32_t consecutiveZeroReclaimOldGcs, bool oldGcActive) {
+    if (oldGcActive || committed < 16U || oldR == 0U || permPinOldNew == 0U ||
+        consecutiveZeroReclaimOldGcs >= 2U) {
+        return false;
+    }
+    // Respect explicit proactive Old GC suppression / saturated post-Old
+    // hysteresis (`oldTriggerMinRegions >= committed` or `>= maxRegions`).
+    if (oldMinR >= committed || (maxRegions > 0U && oldMinR >= maxRegions)) {
+        return false;
+    }
+    uint32_t effectiveOldTrigger = oldMinR > baseDyn ? oldMinR : baseDyn;
+    if (effectiveOldTrigger > committed) {
+        effectiveOldTrigger = committed;
+    }
+    if (effectiveOldTrigger == 0U) {
+        return false;
+    }
+    uint32_t thresh = HelixPolicy_ComputePermPinOldTriggerRegions(
+        committed, effectiveOldTrigger, consecutiveZeroReclaimOldGcs);
+    uint32_t effPermPin = permPinOldNew <= oldR ? permPinOldNew : oldR;
+    return effPermPin >= thresh;
+}
+
 uint32_t HelixPolicy_ComputeStarvedNurseryCap(uint32_t committed,
                                               uint32_t activeStripes) {
     uint32_t stripes = activeStripes < 1U ? 1U : activeStripes;

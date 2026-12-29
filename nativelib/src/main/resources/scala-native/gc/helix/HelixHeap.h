@@ -893,6 +893,14 @@ typedef struct HelixHeap {
     // so Cycle 1 sees explicit pins immediately). Used strictly to choose the
     // Roofline parallel threshold for `HELIX_TASK_STW_FINAL_MARK_REGIONS`.
     _Atomic(uint32_t) lastFinalMarkPinnedRegions;
+    // Monotonic count of newly permanently-pinned OLD regions created since the
+    // last authoritative Final-Mark / Full-STW pin recomputation (incremented
+    // on in-place pinned Young -> OLD tenuring and on 0 -> 1 permanent-pin
+    // transitions of already-OLD regions; reset to 0 right after Final-Mark /
+    // Full-STW recomputes every region's `permanentPinCount`). Tracking only
+    // new growth since the last major mark eliminates distributed decrement
+    // drift and guarantees truly live pinned regions never re-trigger Old GC.
+    _Atomic(uint32_t) permPinOldNewSinceMajorGc;
     // Dynamic To-Space region reserves published inside Init-Young / Init-Group
     // STWs (on fixed-cap / at-max heaps) and cleared at Finish-Young /
     // Finish-Group / Full STW so concurrent mutators cannot steal committed
@@ -1494,6 +1502,28 @@ static inline void HelixActivePool_PruneUnpinnedSlotsSTW(
             atomic_store_explicit(&pool->idleQuietTicks, 0U,
                                   memory_order_relaxed);
         }
+    }
+}
+
+// Increment a region's `permanentPinCount` and, on its 0 -> 1 transition while
+// already in `HELIX_REGION_OLD`, record a newly permanently-pinned Old region
+// for early Old-Mark triggering (`permPinOldNewSinceMajorGc`). Regions pinned
+// while in `YOUNG`/`YOUNG_SURVIVOR` are accounted exactly once when Init-Young
+// STW tenures them in-place to `HELIX_REGION_OLD`.
+static inline void HelixHeap_RecordPermanentPin(HelixHeap *heap, HelixRegion *r,
+                                                bool updateFinalMarkHint) {
+    uint32_t prevPins = HelixRegion_AddPermanentPinReturnPrev(r);
+    if (prevPins == 0U &&
+        (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_acquire) == HELIX_REGION_OLD) {
+        atomic_fetch_add_explicit(&heap->permPinOldNewSinceMajorGc, 1U,
+                                  memory_order_release);
+    }
+    if (updateFinalMarkHint &&
+        atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
+                             memory_order_relaxed) < 65536U) {
+        atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions, 1U,
+                                  memory_order_release);
     }
 }
 

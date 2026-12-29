@@ -261,7 +261,7 @@ static inline INLINE void helix_propagateRacingPin(HelixHeap *heap,
                                            HELIX_BITMAP_GRANULARITY_SHIFT)];
         HelixRegion_SetFlag(dstRegion, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
         if (HelixBitmap_SetAtomic(&heap->pinBitmap, copyGranule)) {
-            HelixRegion_AddPermanentPin(dstRegion);
+            HelixHeap_RecordPermanentPin(heap, dstRegion, false);
         }
     }
 }

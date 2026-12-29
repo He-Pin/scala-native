@@ -352,6 +352,15 @@ uint32_t HelixPolicy_ComputeOldHysteresisFloor(uint32_t postCommitted,
                                                uint32_t survivingOldR,
                                                uint32_t baseDyn);
 
+uint32_t HelixPolicy_ComputePermPinOldTriggerRegions(
+    uint32_t committed, uint32_t effectiveOldTrigger,
+    uint32_t consecutiveZeroReclaimOldGcs);
+
+bool HelixPolicy_ShouldTriggerPermPinOldGC(
+    uint32_t committed, uint32_t maxRegions, uint32_t oldR,
+    uint32_t permPinOldNew, uint32_t baseDyn, uint32_t oldMinR,
+    uint32_t consecutiveZeroReclaimOldGcs, bool oldGcActive);
+
 uint32_t HelixPolicy_ComputeStarvedNurseryCap(uint32_t committed,
                                               uint32_t activeStripes);
 

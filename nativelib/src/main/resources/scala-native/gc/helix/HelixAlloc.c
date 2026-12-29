@@ -694,7 +694,7 @@ static void recordAllocationPublish(HelixHeap *heap, MutatorThread *self,
         HelixRegion_SetFlag(&heap->regions[rIdx],
                             HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
         if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
-            HelixRegion_AddPermanentPin(&heap->regions[rIdx]);
+            HelixHeap_RecordPermanentPin(heap, &heap->regions[rIdx], false);
         }
         // Stage in lock-free L1 `self->specialBuf` + Caffeine MPSC drain
         // instead of contending on global `specialObjectsLock` per BlobArray
@@ -3908,12 +3908,7 @@ static NOINLINE void *allocPinnedObject(HelixHeap *heap, Rtti *rtti,
         HelixRegion_SetFlag(&heap->regions[rIdx],
                             HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
         if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
-            HelixRegion_AddPermanentPin(&heap->regions[rIdx]);
-            if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
-                                     memory_order_relaxed) < 65536U) {
-                atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions, 1U,
-                                          memory_order_release);
-            }
+            HelixHeap_RecordPermanentPin(heap, &heap->regions[rIdx], true);
         }
     }
     recordAllocationPublish(heap, currentMutatorThread, obj, rtti, alignedSize,

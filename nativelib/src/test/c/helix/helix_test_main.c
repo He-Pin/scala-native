@@ -344,6 +344,8 @@ static const HelixTestEntry kHelixTests[] = {
     {"verify_policy",
      "test_vt_raw_deferred_old_roots_old_pin_cache_and_skipped_burst",
      test_vt_raw_deferred_old_roots_old_pin_cache_and_skipped_burst},
+    {"verify_policy", "test_perm_pin_old_early_trigger_and_anti_thrash",
+     test_perm_pin_old_early_trigger_and_anti_thrash},
     {"concurrency", "test_young_small_survivors_of_every_kind",
      test_young_small_survivors_of_every_kind},
     {"concurrency", "test_dead_special_cycles_and_deferred_roots",
