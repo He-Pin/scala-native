@@ -7784,6 +7784,11 @@ static NOINLINE void test90SetupPreTamsCorpses(_Atomic(uintptr_t) *roots,
     assert(oldR == HelixHeap_RegionIndex(&helixHeap, (uintptr_t)deadOld));
     assert(atomic_load_explicit(&helixHeap.regions[oldR].state,
                                 memory_order_acquire) == HELIX_REGION_OLD);
+    // Newly in-place-tenured OLD regions stay `HELIX_BM_ANCHORS_ONLY` across
+    // their linear-walk Young GC sweep; materialize `oldR` explicitly so this
+    // test can inspect pre-Old-GC `allocBitmap` bits prior to Final-Mark
+    // corpse pruning.
+    HelixHeap_EnsureRegionBitmapMaterialized(&helixHeap, oldR);
     assert(atomic_load_explicit(&helixHeap.regions[oldR].bitmapState,
                                 memory_order_acquire) == HELIX_BM_FULL);
     // Permanently pin `liveOld` so Phase 4 leaves `oldR` in place (testing

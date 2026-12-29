@@ -1292,13 +1292,27 @@ static NOINLINE uintptr_t runCyclePinnedYoungGc1AndVerify(
     return (uintptr_t)child ^ (uintptr_t)0xA5A5A5A5A5A5A5A5ULL;
 }
 
+static NOINLINE uintptr_t test23AttachSparseYoungAux(
+    _Atomic(uintptr_t) *rootSlot, uint32_t parentRegion) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *aux = allocNode(230903ULL);
+    assert(aux != NULL);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)aux) != parentRegion);
+    TestNode *parent = (TestNode *)helixLoadRef(rootSlot);
+    assert(parent != NULL);
+    helixStoreRef((HelixAtomicRef_t *)&parent->aux, aux);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    return (uintptr_t)aux ^ (uintptr_t)0xA5A5A5A5A5A5A5A5ULL;
+}
+
 static NOINLINE void verifyTenuredOldMaterializesAndSurvives(
     _Atomic(uintptr_t) *rootSlot, uint32_t parentRegion, uintptr_t prevChildXor,
     uint8_t *cardTableBefore1, uint8_t *cardSnapBefore1) {
     // Permanently pin `parent` so Young GC #2 tenures `parentRegion` in-place
-    // to HELIX_REGION_OLD, materializes its bitmap once for O(512B) sparse Old
-    // scans, swaps card tables back cleanly, AND evacuates `child` via the
-    // keepCardDirty mark preserved by Young GC #1!
+    // to HELIX_REGION_OLD with `YOUNG_FULL_SCAN` (sweeping linearly while
+    // staying `HELIX_BM_ANCHORS_ONLY`), swaps card tables back cleanly, AND
+    // evacuates `child` via the keepCardDirty mark preserved by Young GC #1!
     TestNode *parent = (TestNode *)helixLoadRef(rootSlot);
     scalanative_GC_helix_pin(parent);
     parent = NULL;
@@ -1313,7 +1327,7 @@ static NOINLINE void verifyTenuredOldMaterializesAndSurvives(
     assert(atomic_load_explicit(&helixHeap.regions[parentRegion].state,
                                 memory_order_acquire) == HELIX_REGION_OLD);
     assert(atomic_load_explicit(&helixHeap.regions[parentRegion].bitmapState,
-                                memory_order_acquire) == HELIX_BM_FULL);
+                                memory_order_acquire) == HELIX_BM_ANCHORS_ONLY);
 
     TestNode *parentAfter = (TestNode *)helixLoadRef(rootSlot);
     verifyNode(parentAfter, 230901ULL);
@@ -1322,6 +1336,21 @@ static NOINLINE void verifyTenuredOldMaterializesAndSurvives(
     verifyNode(childAfter, 230902ULL);
     assert((uintptr_t)childAfter !=
            (prevChildXor ^ (uintptr_t)0xA5A5A5A5A5A5A5A5ULL));
+    parentAfter = NULL;
+    childAfter = NULL;
+
+    // A subsequent sparse dirty card (`fullYoungScan == false`) MUST lazily
+    // materialize `parentRegion` once to `HELIX_BM_FULL` for O(512B) Old scans.
+    uintptr_t auxXor = test23AttachSparseYoungAux(rootSlot, parentRegion);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(atomic_load_explicit(&helixHeap.regions[parentRegion].bitmapState,
+                                memory_order_acquire) == HELIX_BM_FULL);
+    TestNode *parentAfter3 = (TestNode *)helixLoadRef(rootSlot);
+    TestNode *auxAfter =
+        (TestNode *)helixLoadRef((HelixAtomicRef_t *)&parentAfter3->aux);
+    verifyNode(auxAfter, 230903ULL);
+    assert((uintptr_t)auxAfter != (auxXor ^ (uintptr_t)0xA5A5A5A5A5A5A5A5ULL));
 }
 
 NOINLINE void test_double_card_table_swap_and_pinned_young_single_pass(void) {
