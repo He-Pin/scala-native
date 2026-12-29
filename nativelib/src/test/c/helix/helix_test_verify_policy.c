@@ -4681,6 +4681,72 @@ test_wave31_near_cap_young_reserve_decay_guard_and_medium_copy_isolation(void) {
 #endif
             assert(atomic_load(&helixHeap.lastOldGcEndNs) == end);
         }
+        // 5b. Fixed-cap non-ECO heap with healthy host RAM must keep resident
+        //     hot free regions DIRTY across due recurring background Old GC
+        //     (zero mid-load MADV_DONTNEED page-fault storm) while clearing
+        //     `oldDecayDueNs`; explicit mutator `callerIsMutator=true` or low
+        //     host RAM (<350‰) must still release aggressively.
+        if (helixHeap.powerMode != HELIX_POWER_MODE_ECO &&
+            (helixHeap.backingStore == NULL ||
+             helixHeap.backingStore->supportsPageRelease)) {
+            size_t savedMin65 = helixHeap.minHeapSize;
+            helixHeap.minHeapSize = helixHeap.maxHeapSize;
+            uint32_t probeIds65[48];
+            uint32_t probeN65 = 0U;
+            for (uint32_t k = 0U; k < 48U; k++) {
+                HelixRegion *pr = HelixHeap_AllocRegion(
+                    &helixHeap, HELIX_REGION_YOUNG, 0, true);
+                if (pr == NULL) {
+                    break;
+                }
+                uintptr_t pb = HelixRegion_Base(helixHeap.heapBase,
+                                                helixHeap.regionShift, pr->id);
+                // PITFALL: Never overwrite `pr->dirtyLimit` downward! A
+                // recycled region may still hold non-zero bytes above `8192U`
+                // from earlier tests; setting `pr->top = pb + 8192U` lets
+                // `HelixHeap_FreeRegion` raise `dirtyLimit` monotonically via
+                // `helixRegionRaiseDirtyLimit`.
+                memset((void *)pb, 0x5AU, 8192U);
+                atomic_store_explicit(&pr->top, pb + 8192U,
+                                      memory_order_release);
+                probeIds65[probeN65++] = pr->id;
+            }
+            for (uint32_t k = 0U; k < probeN65; k++) {
+                HelixHeap_FreeRegion(&helixHeap, probeIds65[k]);
+                assert(helixHeap.regions[probeIds65[k]].decayState ==
+                       HELIX_REGION_DECAY_DIRTY);
+            }
+            atomic_store(&helixHeap.lastOldGcEndNs, end - 10U);
+            atomic_store(&helixHeap.oldDecayDueNs, end);
+            atomic_store(&helixHeap.bgOldRunning, true);
+            atomic_store(&helixHeap.oldBgInitState, HELIX_BG_RUNNING);
+            atomic_store(&mc->freeHostMemPermille, 900U);
+            atomic_store(&mc->lastHostMemProbeNs, Time_current_nanos());
+            HelixHeap_DecayAfterOldGC(&helixHeap, false, end - 5U, end);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+            assert(atomic_load(&helixHeap.oldDecayDueNs) == 0ULL);
+#endif
+            for (uint32_t k = 0U; k < probeN65; k++) {
+                assert(helixHeap.regions[probeIds65[k]].decayState ==
+                       HELIX_REGION_DECAY_DIRTY);
+            }
+            // Positive control: low host RAM (<350‰) still triggers aggressive
+            // release even on fixed-cap non-ECO heaps.
+            atomic_store(&helixHeap.lastOldGcEndNs, end - 10U);
+            atomic_store(&helixHeap.oldDecayDueNs, end);
+            atomic_store(&mc->freeHostMemPermille, 100U);
+            atomic_store(&mc->lastHostMemProbeNs, Time_current_nanos());
+            HelixHeap_DecayAfterOldGC(&helixHeap, false, end - 5U, end);
+            uint32_t releasedLowMem = 0U;
+            for (uint32_t k = 0U; k < probeN65; k++) {
+                if (helixHeap.regions[probeIds65[k]].decayState !=
+                    HELIX_REGION_DECAY_DIRTY) {
+                    releasedLowMem++;
+                }
+            }
+            assert(releasedLowMem > 0U);
+            helixHeap.minHeapSize = savedMin65;
+        }
         atomic_store(&mc->lastHostMemProbeNs, 0ULL);
         atomic_store(&helixHeap.oldDecayDueNs, 0ULL);
         atomic_store(&helixHeap.lastOldGcEndNs, 0ULL);

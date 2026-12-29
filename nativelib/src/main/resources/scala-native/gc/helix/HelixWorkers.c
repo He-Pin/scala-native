@@ -1468,7 +1468,15 @@ helixOldBackgroundCoordinator(void *rawArg) {
                     // Can take a while, so not under `gcCycleLock`: a mutator
                     // may need a collection meanwhile. Clears `oldDecayDueNs`
                     // once it has run to the end.
-                    HelixHeap_DecayFreeRegionsMode(heap, true);
+                    bool keepFixedWarm =
+                        (heap->minHeapSize >= heap->maxHeapSize) &&
+                        (heap->powerMode != HELIX_POWER_MODE_ECO) &&
+                        (freePm >= HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE);
+                    if (keepFixedWarm) {
+                        HelixHeap_DecayScheduledSoft(heap);
+                    } else {
+                        HelixHeap_DecayFreeRegionsMode(heap, true);
+                    }
                 } else if (runOldThpCollapse) {
                     // PITFALL: Run progressive `MADV_COLLAPSE` strictly
                     // outside `gcCycleLock` on the background coordinator so

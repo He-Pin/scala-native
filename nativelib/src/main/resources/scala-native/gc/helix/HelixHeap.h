@@ -2559,6 +2559,10 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive);
 // regions again before the next cycle.
 void HelixHeap_DecayAfterOldGC(HelixHeap *heap, bool callerIsMutator,
                                uint64_t startNs, uint64_t endNs);
+// Service a scheduled `oldDecayDueNs` tick using non-aggressive decay (honoring
+// fixed-cap `warmFloor` and soft MUZZY timing-wheel decay instead of immediate
+// `MADV_DONTNEED` page-fault storms) and clear `oldDecayDueNs` if not deferred.
+void HelixHeap_DecayScheduledSoft(HelixHeap *heap);
 bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap);
 uint64_t HelixHeap_NextDecayDelayNs(HelixHeap *heap, uint64_t nowNs);
 bool HelixHeap_HasWarmDirtyPrezeroWork(HelixHeap *heap);
