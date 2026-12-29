@@ -3735,10 +3735,23 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
 
 } // namespace
 
+// Slots in a frame are recorded relative to the stack pointer, so it must not
+// move around a call. The x86 backend moves it to pass stack arguments with
+// `push`, unless told not to: a build that misses the flag for that would run,
+// and then lose track of an object at some collection. The option is global,
+// like the flag. Not there without the x86 backend.
+static void keepStackPointerFixed() {
+  auto &Options = cl::getRegisteredOptions();
+  auto It = Options.find("no-x86-call-frame-opt");
+  if (It != Options.end())
+    static_cast<cl::opt<bool> *>(It->second)->setValue(true);
+}
+
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo
 llvmGetPassPluginInfo() {
   return {LLVM_PLUGIN_API_VERSION, "HelixStatepointPlugin", LLVM_VERSION_STRING,
           [](PassBuilder &PB) {
+            keepStackPointerFixed();
             helix::atModuleStart(PB,
                                  [](ModulePassManager &MPM, OptimizationLevel) {
                                    MPM.addPass(HelixLinkedHelpersPass());
