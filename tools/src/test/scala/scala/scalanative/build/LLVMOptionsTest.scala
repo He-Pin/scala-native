@@ -290,6 +290,7 @@ class LLVMOptionsTest {
   @Test def autoBuiltPluginSourcesKeyTracksPluginSources(): Unit = {
     val pluginDir = Files.createTempDirectory("sn-helix-plugin-src-")
     val script = pluginDir.resolve("build.sh")
+    val bitsHeader = pluginDir.resolve("HelixAddressBits.h")
     val allocHeader = pluginDir.resolve("HelixAllocInline.h")
     val barrierHeader = pluginDir.resolve("HelixBarrierLoops.h")
     val latchHeader = pluginDir.resolve("HelixChunkLatch.h")
@@ -307,6 +308,7 @@ class LLVMOptionsTest {
     val explicitPlugin = Files.createTempFile("sn-helix-sp-", ".so")
     try {
       Files.write(script, Array[Byte](1))
+      Files.write(bitsHeader, Array[Byte](2, 3))
       Files.write(allocHeader, Array[Byte](9))
       Files.write(barrierHeader, Array[Byte](6, 6))
       Files.write(latchHeader, Array[Byte](2, 2))
@@ -333,6 +335,7 @@ class LLVMOptionsTest {
       assertEquals(
         Seq(
           script,
+          bitsHeader,
           allocHeader,
           barrierHeader,
           latchHeader,
@@ -366,6 +369,7 @@ class LLVMOptionsTest {
       assertEquals(
         Seq(
           script,
+          bitsHeader,
           allocHeader,
           barrierHeader,
           latchHeader,
@@ -413,6 +417,7 @@ class LLVMOptionsTest {
     } finally {
       Seq(
         script,
+        bitsHeader,
         allocHeader,
         barrierHeader,
         latchHeader,

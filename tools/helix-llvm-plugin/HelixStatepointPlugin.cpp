@@ -6,6 +6,7 @@
 // (`GC_HELIX_POST_OPT_SP=1`). Kept strictly separate from `HelixOptimizer.cpp`
 // so correctness invariants remain isolated from optional optimizations.
 
+#include "HelixAddressBits.h"
 #include "HelixAllocInline.h"
 #include "HelixBarrierLoops.h"
 #include "HelixChunkLatch.h"
@@ -253,6 +254,9 @@ struct HelixStatepointStats {
   unsigned NonDomBaseFallback = 0;
   unsigned AllocasPromoted = 0;
   unsigned UndefinedRefsCleared = 0;
+  unsigned AddressBitsRecomputed = 0;
+  unsigned AddressBitsSplit = 0;
+  unsigned AddressBitsMerged = 0;
   uint64_t StackSlotWords = 0;
   unsigned RawArgPins = 0;
   unsigned RawArgPinsSkipped = 0;
@@ -1907,6 +1911,15 @@ static void runOnFunction(Function &F, Module &M,
 
   stripNonValidDataFromBody(F);
   promoteRawAddrSpacePhis(F);
+  {
+    helix::AddressBits Bits(
+        F, [](const CallBase &CB) { return isSafepointCall(CB); },
+        [](const Value *V) { return !isNonGCValue(V); });
+    Bits.run();
+    Stats.AddressBitsRecomputed += Bits.Recomputed;
+    Stats.AddressBitsSplit += Bits.Split;
+    Stats.AddressBitsMerged += Bits.Merged;
+  }
   rematDerivedRawPtrs(F);
   Stats.UndefinedRefsCleared += clearUndefinedRefs(F);
 
@@ -3791,6 +3804,9 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " non_dom_base=" << Stats.NonDomBaseFallback
              << " allocas_promoted=" << Stats.AllocasPromoted
              << " undefined_refs_cleared=" << Stats.UndefinedRefsCleared
+             << " address_bits_recomputed=" << Stats.AddressBitsRecomputed
+             << " address_bits_split=" << Stats.AddressBitsSplit
+             << " address_bits_merged=" << Stats.AddressBitsMerged
              << " stack_slot_words=" << Stats.StackSlotWords
              << " raw_arg_pins=" << Stats.RawArgPins
              << " raw_arg_pins_skipped=" << Stats.RawArgPinsSkipped
@@ -3825,6 +3841,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
     const bool FormatSelected = helix::selectStackMapFormat(M);
     return (Stats.StatepointsEmitted > 0 || Stats.AllocasPromoted > 0 ||
             Stats.UndefinedRefsCleared > 0 ||
+            Stats.AddressBitsRecomputed > 0 || Stats.AddressBitsSplit > 0 ||
             Stats.LateHelpersInlined > 0 || Stats.PollsInlined > 0 ||
             Stats.AllocsInlined > 0 || Stats.LateDecodesRepaired > 0 ||
             Stats.LateEncodesRepaired > 0 || Stats.ChunkLatches > 0 ||

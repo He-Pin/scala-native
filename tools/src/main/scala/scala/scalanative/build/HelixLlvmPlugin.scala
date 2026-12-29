@@ -25,6 +25,7 @@ private[build] object HelixLlvmPlugin {
   /** Headers of the plugins; a change to one rebuilds them all. */
   private val SharedHeaderNames =
     Seq(
+      "HelixAddressBits.h",
       "HelixAllocInline.h",
       "HelixBarrierLoops.h",
       "HelixChunkLatch.h",
