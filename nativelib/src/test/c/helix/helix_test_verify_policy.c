@@ -12648,11 +12648,90 @@ test_stall_unmanaged_assist_cap_and_deferred_special_hash_rebuild(void) {
             100U, 110U, SIZE_MAX - 5U, ((size_t)1U << 16)));
     }
 
-    // 3. Read-only `HelixAssist_CanAcceptMutatorAssist` gate checks.
+    // 3. Read-only `HelixAssist_CanAcceptMutatorAssist` & stalled-mutator
+    //    leaky-bucket bypass checks (unblocked mutators stay capped at 50%,
+    //    hard-stalled mutators bypass only the leaky bucket while still
+    //    obeying `stopThreads` / `ttspActive`).
     {
         assert(!HelixAssist_CanAcceptMutatorAssist(NULL));
+        assert(!HelixAssist_CanAcceptStalledMutatorAssist(NULL));
         quiesceBgGcBegin();
         assert(!HelixAssist_CanAcceptMutatorAssist(&helixHeap));
+        assert(!HelixAssist_CanAcceptStalledMutatorAssist(&helixHeap));
+
+        // Open Old Mark assist with a single queued SATB item and saturate
+        // the current 10 ms leaky-bucket epoch to UINT32_MAX ticks.
+        TestNode *satbNode = allocNode(123555ULL);
+        assert(satbNode != NULL);
+        HelixWorkQueue_Clear(&helixHeap.satbQueue);
+        HelixLocalStack satbPush;
+        HelixLocalStack_Init(&satbPush, &helixHeap.satbQueue);
+        HelixLocalStack_Push(&satbPush, satbNode);
+        HelixLocalStack_Flush(&satbPush);
+
+        uint64_t savedWin = atomic_load_explicit(&helixHeap.assistWindowState,
+                                                 memory_order_acquire);
+        bool savedResolved = atomic_load_explicit(
+            &helixHeap.threadCountsResolved, memory_order_acquire);
+        // Set `threadCountsResolved = false` temporarily so
+        // `assistMaxCopyMutators` deterministically returns 1 slot independent
+        // of host core count.
+        atomic_store_explicit(&helixHeap.threadCountsResolved, false,
+                              memory_order_release);
+        HelixAssist_OpenOldMark(&helixHeap);
+
+        uint64_t nowNs = Time_current_nanos();
+        uint32_t curEp = (uint32_t)(nowNs / 10000000ULL);
+        if (curEp == 0U) {
+            curEp = 1U;
+        }
+        uint64_t fullWin = ((uint64_t)curEp << 32) | 0xFFFFFFFFULL;
+        atomic_store_explicit(&helixHeap.assistWindowState, fullWin,
+                              memory_order_release);
+
+        // Unblocked assist must reject while the 50% leaky bucket is full,
+        // whereas hard-stalled assist must accept and drain the SATB work.
+        // Re-arm `fullWin` if the 10ms epoch rolled over mid-check.
+        uint64_t checkNs = Time_current_nanos();
+        uint32_t checkEp = (uint32_t)(checkNs / 10000000ULL);
+        if (checkEp == 0U) {
+            checkEp = 1U;
+        }
+        if (checkEp != curEp) {
+            fullWin = ((uint64_t)checkEp << 32) | 0xFFFFFFFFULL;
+            atomic_store_explicit(&helixHeap.assistWindowState, fullWin,
+                                  memory_order_release);
+        }
+        assert(!HelixAssist_CanAcceptMutatorAssist(&helixHeap));
+        assert(HelixAssist_CanAcceptStalledMutatorAssist(&helixHeap));
+        assert(!HelixAssist_TryHelpActiveGC(&helixHeap));
+        assert(!HelixWorkQueue_IsEmpty(&helixHeap.satbQueue));
+
+        // TTSP handshake active must still immediately block stalled assist.
+        atomic_store_explicit(&HelixSynchronizer_ttspActive, true,
+                              memory_order_release);
+        assert(!HelixAssist_CanAcceptStalledMutatorAssist(&helixHeap));
+        assert(!HelixAssist_TryHelpStalledGC(&helixHeap));
+        atomic_store_explicit(&HelixSynchronizer_ttspActive, false,
+                              memory_order_release);
+
+        // With TTSP clear, stalled assist drains the SATB chunk despite the
+        // exhausted leaky bucket.
+        assert(HelixAssist_TryHelpStalledGC(&helixHeap));
+        assert(HelixWorkQueue_IsEmpty(&helixHeap.satbQueue));
+
+        HelixAssist_CloseOldMark(&helixHeap);
+        atomic_store_explicit(&helixHeap.threadCountsResolved, savedResolved,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.assistWindowState, savedWin,
+                              memory_order_release);
+        HelixWorkQueue_Clear(&helixHeap.oldMarkQueue);
+        HelixWorkQueue_Clear(&helixHeap.oldMarkYoungQueue);
+        HelixWorkQueue_Clear(&helixHeap.oldWeakRefQueue);
+        HelixWorkQueue_Clear(&helixHeap.satbQueue);
+        if (helixHeap.oldSpanRing != NULL) {
+            HelixSpanRingPool_Clear(helixHeap.oldSpanRing);
+        }
         quiesceBgGcEnd();
     }
 
