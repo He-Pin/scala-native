@@ -17,6 +17,7 @@ import scala.scalanative.annotation.nooptimize
 import scala.scalanative.meta.LinktimeInfo.{
   is32BitPlatform, isWeakReferenceSupported
 }
+import scala.scalanative.unsafe.stackalloc
 
 /** Behaviour shared by one-shot and multi-shot continuations: every
  *  continuation here is resumed at most once.
@@ -726,10 +727,24 @@ abstract class ContinuationsApiTest:
     def next(): Int = resume(1)
   }
 
+  /** Overwrites the stack below the caller. */
+  @noinline @nooptimize
+  private def scrubStack(at: Int): Int =
+    val size = 4 * 1024
+    val words = stackalloc[Int](size)
+    var i = 0
+    while i < size do
+      words(i) = i
+      i += 1
+    words(at)
+
   @noinline @nooptimize
   private def abandonSuspended(refs: scala.Array[WeakReference[AnyRef]]): Unit =
     var i = 0
     while i < refs.length do
+      // Without this, a suspended stack may hold stale words that refer to the
+      // body before it, so that one word would keep a whole chain of them.
+      scrubStack(i): Unit
       val body = new SelfSuspended
       assertEquals(0, body.start())
       assertEquals(1, body.next())
@@ -743,6 +758,7 @@ abstract class ContinuationsApiTest:
       assertEquals(0, kept.start())
       val refs = new scala.Array[WeakReference[AnyRef]](500)
       abandonSuspended(refs)
+      scrubStack(0): Unit
       var alive = refs.length
       var attempts = 0
       // A stale word on a stack may keep a few of them.

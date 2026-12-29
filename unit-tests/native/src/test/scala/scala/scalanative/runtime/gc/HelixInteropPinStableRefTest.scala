@@ -399,6 +399,8 @@ class HelixInteropPinStableRefTest {
   @Test def stableRefMultiBlockAndConcurrentStress(): Unit = {
     val baselinePins =
       if (LinktimeInfo.gc.isHelix) {
+        // Modules are pinned for good: load those that the stress needs first
+        runMultiBlockAndMtStress()
         allocateChurn(2048)
         scrubStack()
         System.gc()
