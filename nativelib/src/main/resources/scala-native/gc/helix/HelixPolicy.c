@@ -1775,6 +1775,19 @@ uint8_t HelixPolicy_ComputeNextTenuringThreshold(const HelixTenuringInput *in) {
         in->hadFallbackPromo == 0U &&
         in->csetSurvInputBytes >= in->regionSize && cohortSurv >= thresh75;
 
+    // Filling the heap: almost everything allocated lives on, and the cohort
+    // that was kept back a cycle lived on too. Copying it a second time finds
+    // no garbage, so promote on the first copy until survival drops. What a
+    // wrong guess promotes is bounded by the survival of the next cycle.
+    bool filling = maxPromo > 1U && in->committedEnd >= 64U &&
+                   ((curThresh == 1U && in->youngSurvivalPermille >=
+                                            HELIX_FILL_STAY_SURVIVAL_PM) ||
+                    (highCohortRetention && in->youngSurvivalPermille >=
+                                                HELIX_FILL_ENTER_SURVIVAL_PM));
+    if (filling) {
+        return 1U;
+    }
+
     uint8_t effMaxAge = maxPromo;
     if ((in->committedEnd < 64U || in->youngSurvivalPermille >= 350ULL ||
          highCohortRetention) &&

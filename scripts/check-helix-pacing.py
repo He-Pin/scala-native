@@ -8,7 +8,7 @@ Models Helix GC's multi-cycle adaptive feedback loops 1-to-1 with C source:
   - HelixHeap_MinFreeReserveRegions              (HelixHeap.h:671)
   - HelixHeap_HasUsableRecycledGapHeadroom       (HelixHeap.h:762)
   - helix_shouldTriggerYoungGC                   (HelixYoungGC.c:1590)
-  - Dynamic Tenuring Threshold (age 2..8)        (HelixYoungGC.c:1468)
+  - Dynamic Tenuring Threshold (age 1..8)        (HelixYoungGC.c:1468)
   - Survival EWMA / Peak + Young GC duration     (HelixYoungGC.c:1405)
   - HelixCollector_ComputeBaseOldTriggerRegions  (HelixOldEvac.c:645)
   - helix_updateOldTriggerAfterMajorGC           (HelixOldEvac.c:684)
@@ -2991,11 +2991,30 @@ def run_gate_b_scenarios() -> None:
         )
     assert peak_c.value <= 130, f"S11 scar healing too slow after 4 clean cycles: {peak_c.value}"
 
+    # Scenario 12: A heap being filled (nearly everything survives) promotes on
+    # the first copy, and stops doing so once survival drops.
+    s12 = HelixHeapPacingSim(
+        1 << 30, 16 << 30, 1 << 20, cores=8, survivor_retention_override=1.0
+    )
+    for _ in range(12):
+        s12.allocate_small_burst(256, alloc_rate_bps=2e9, survival_ratio=0.99, old_death_ratio=0.0)
+    assert s12.min_tenuring_seen == 1 and s12.tenuring_threshold == 1, (
+        f"S12 expected tenuring==1 while filling, got {s12.tenuring_threshold}"
+    )
+    s12.survivor_retention_override = None
+    for _ in range(6):
+        s12.allocate_small_burst(256, alloc_rate_bps=2e9, survival_ratio=0.10, old_death_ratio=0.0)
+    assert s12.tenuring_threshold >= HELIX_PROMOTION_AGE, (
+        f"S12 tenuring failed to leave 1 after filling: {s12.tenuring_threshold}"
+    )
+    assert s12.oom_events == 0
+    _print_row("12. 16G_Filling_Then_Steady", "16G", s12)
+
     print(
         "  [Gate B PASS] All 7 multi-cycle production DES scenarios + Scenario 8 "
         "WindowClimber + Scenario 9 scale-invariant stall escalation (8M/1C..128G/64C) "
         "+ Scenario 10 large-heap cold-start calibration & To-Space slack (4G..64G) "
-        "+ Scenario 11 multi-pulse 120%..200% square-wave & <=99% snap-back passed "
+        "+ Scenario 11 multi-pulse 120%..200% square-wave & <=99% snap-back + Scenario 12 heap filling passed "
         f"(S2 Phase-4 preemptYGC={s2.preemptive_ygc_during_old_phase4} "
         f"[mark={s2.co_run_ygc_during_old_mark}], "
         f"Phase-4 hum={s2.humongous_during_old_phase4} "
@@ -3254,6 +3273,10 @@ class HelixPacingStateMachine(RuleBasedStateMachine):
     def inv_tenuring_bounds(self) -> None:
         s = self.sim
         min_age = max(min(s.max_promotion_age, HELIX_PROMOTION_AGE), HELIX_MIN_PROMOTION_AGE)
+        # A heap being filled promotes on the first copy.
+        if s.tenuring_threshold == 1 and min_age > 1:
+            assert s.committed >= 64 and s.young_survival_permille >= 850
+            return
         assert min_age <= s.tenuring_threshold <= s.max_promotion_age
         if s.young_gc_count > 0 and (s.committed < 64 or s.young_survival_permille >= 350):
             assert s.tenuring_threshold == min_age

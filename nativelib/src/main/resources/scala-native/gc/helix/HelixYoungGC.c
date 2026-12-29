@@ -3707,8 +3707,12 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         } else {
             cohortSurvOut = 0ULL;
         }
+        // At a threshold of 1 survivors are promoted among everything else, so
+        // the cycle says nothing about how many of them lived on.
+        uint64_t cohortSurvIn = 0ULL;
         if (atomic_load_explicit(&heap->tenuringThreshold,
                                  memory_order_relaxed) >= 2U) {
+            cohortSurvIn = (uint64_t)csetSurvInputBytes;
             cohortSurvOut = (UINT64_MAX - cohortSurvOut < promotedBytes)
                                 ? UINT64_MAX
                                 : (cohortSurvOut + promotedBytes);
@@ -3720,9 +3724,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         uint64_t nextSurvRetEwma = prevSurvRetEwma;
         uint64_t nextSurvRetPeak = prevSurvRetPeak;
         HelixPolicy_UpdateSurvivorRetentionMetrics(
-            prevSurvRetEwma, prevSurvRetPeak, heap->regionSize,
-            (uint64_t)csetSurvInputBytes, cohortSurvOut, emergencyPinnedYoung,
-            &nextSurvRetEwma, &nextSurvRetPeak);
+            prevSurvRetEwma, prevSurvRetPeak, heap->regionSize, cohortSurvIn,
+            cohortSurvOut, emergencyPinnedYoung, &nextSurvRetEwma,
+            &nextSurvRetPeak);
         atomic_store_explicit(&heap->youngSurvRetentionPermille,
                               nextSurvRetEwma, memory_order_relaxed);
         atomic_store_explicit(&heap->youngSurvRetentionPeakPermille,
@@ -3730,9 +3734,11 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     }
 
     // Dynamic Tenuring Threshold (age HELIX_PROMOTION_AGE..maxPromotionAge):
-    // - Never drop automatically below HELIX_PROMOTION_AGE (2) so freshly
-    //   allocated age-0 Eden objects always pass through the 2-step
-    //   generational filter instead of dumping directly into Old on GC #1.
+    // - Stay at or above HELIX_PROMOTION_AGE (2) so freshly allocated age-0
+    //   Eden objects pass through the 2-step generational filter instead of
+    //   dumping directly into Old on GC #1. The exception is a heap being
+    //   filled (survival >= 90% and the aged cohort survived as well): the
+    //   filter finds nothing there, so objects go to Old on their first copy.
     // - On ultra-small/compact heaps (< 64 committed regions), high-survival
     //   graph-building workloads (youngSurvivalPermille >= 350), or
     //   high-retention Survivor cohorts (>= 75% of >= 1 region of aged
