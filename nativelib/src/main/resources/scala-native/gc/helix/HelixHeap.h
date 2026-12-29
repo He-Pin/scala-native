@@ -739,6 +739,7 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t totalPromotedBytes;
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t directOldAllocBytes;
     atomic_uint_fast64_t lastDirectOldSampleNs;
+    atomic_uint_fast64_t directOldBurstStartNs;
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t youngAllocatedRegions;
     atomic_uint_fast64_t lastYoungAllocatedRegions;
     _Atomic(uint32_t) lastYoungPostRegions;
@@ -785,6 +786,13 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t periodicCleanAllocFingerprint;
     atomic_bool periodicIdleClean;
     atomic_uint_fast64_t periodicGcIdleSkipped;
+    // Fingerprint-latched Redline quiescent relief guard: if an application
+    // stops allocating while parked in Redline (`>= 900` permille, e.g. under
+    // `GCDiagnostics.isMemoryRedline()` admission shedding), run one bounded
+    // background Young+Old sweep after 250 ms of quiescence to reclaim dead
+    // burst objects and latch until new allocations occur (zero idle spin).
+    atomic_uint_fast64_t redlineReliefAllocFingerprint;
+    atomic_bool redlineReliefLatched;
     // Count of pinned Young/Survivor regions retained across the previous
     // Young GC (prevents csetCount=0/1 proactive spin loops; reset on heap
     // growth outside Young GC so mid-cycle unpins re-probe promptly), plus

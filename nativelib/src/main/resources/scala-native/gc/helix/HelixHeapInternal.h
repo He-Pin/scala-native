@@ -396,6 +396,9 @@ HELIX_INTERNAL void *helix_allocMediumObjectMode(HelixHeap *heap,
 HELIX_INTERNAL bool helix_ensureCleanSpanCommitted(HelixHeap *heap,
                                                    uint32_t startId,
                                                    uint32_t span);
+HELIX_INTERNAL bool helix_holdFreeRegionSTW(HelixHeap *heap, uint32_t regionId);
+HELIX_INTERNAL void helix_releaseHeldFreeRegionSTW(HelixHeap *heap,
+                                                   uint32_t regionId);
 
 // Allocation stall backoff helper (HelixAlloc.c).
 HELIX_INTERNAL void helix_waitBgProgressSlice(HelixHeap *heap, uint64_t waitNs);

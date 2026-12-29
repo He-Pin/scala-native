@@ -12,11 +12,11 @@ import scala.annotation.tailrec
 import java.{lang => jl}
 
 import scala.scalanative.meta.LinktimeInfo
-import scala.scalanative.runtime.javalib.Proxy
 import scala.scalanative.runtime.{
   BooleanArray, ByteArray, CharArray, IntArray, LongArray, RawMemory,
   ShortArray
 }
+import scala.scalanative.runtime.javalib.Proxy
 import scala.scalanative.unsafe.{Ptr, stackalloc}
 
 /* Per element type copies of the helpers behind the public `Arrays`
@@ -184,8 +184,7 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     }
   }
 
-  // Elements are equal exactly when their bytes are, so compare the bytes. Long
-  // arrays go through BulkOps, which does so in pieces.
+  // Elements are equal exactly when their bytes are, so compare the bytes.
   // Floating point arrays compare elements with `equals` semantics instead.
   @inline
   final private[util] def equalsImpl(a: Array[scala.Boolean], b: Array[scala.Boolean]): Boolean = {
@@ -197,14 +196,14 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
-    if (len >= jl.BulkOps.MinBytes / 1)
-      return a(0) == b(0) &&
-        jl.BulkOps.sameBits(a, 0, b, 0, len, 0)
-    RawMemory.bytesEqual(
-      a.asInstanceOf[BooleanArray].atRawUnsafe(0),
-      b.asInstanceOf[BooleanArray].atRawUnsafe(0),
-      len.toLong * 1
-    )
+    if (len > jl.BulkOps.MinBytes / 1)
+      a(0) == b(0) && jl.BulkOps.sameBits(a, 0, b, 0, len, 0)
+    else
+      RawMemory.bytesEqual(
+        a.asInstanceOf[BooleanArray].atRawUnsafe(0),
+        b.asInstanceOf[BooleanArray].atRawUnsafe(0),
+        len.toLong << 0
+      )
     // scalastyle:on return
   }
 
@@ -312,8 +311,7 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     }
   }
 
-  // Elements are equal exactly when their bytes are, so compare the bytes. Long
-  // arrays go through BulkOps, which does so in pieces.
+  // Elements are equal exactly when their bytes are, so compare the bytes.
   // Floating point arrays compare elements with `equals` semantics instead.
   @inline
   final private[util] def equalsImpl(a: Array[scala.Byte], b: Array[scala.Byte]): Boolean = {
@@ -325,14 +323,14 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
-    if (len >= jl.BulkOps.MinBytes / 1)
-      return a(0) == b(0) &&
-        jl.BulkOps.sameBits(a, 0, b, 0, len, 0)
-    RawMemory.bytesEqual(
-      a.asInstanceOf[ByteArray].atRawUnsafe(0),
-      b.asInstanceOf[ByteArray].atRawUnsafe(0),
-      len.toLong * 1
-    )
+    if (len > jl.BulkOps.MinBytes / 1)
+      a(0) == b(0) && jl.BulkOps.sameBits(a, 0, b, 0, len, 0)
+    else
+      RawMemory.bytesEqual(
+        a.asInstanceOf[ByteArray].atRawUnsafe(0),
+        b.asInstanceOf[ByteArray].atRawUnsafe(0),
+        len.toLong << 0
+      )
     // scalastyle:on return
   }
 
@@ -905,8 +903,7 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     }
   }
 
-  // Elements are equal exactly when their bytes are, so compare the bytes. Long
-  // arrays go through BulkOps, which does so in pieces.
+  // Elements are equal exactly when their bytes are, so compare the bytes.
   // Floating point arrays compare elements with `equals` semantics instead.
   @inline
   final private[util] def equalsImpl(a: Array[scala.Char], b: Array[scala.Char]): Boolean = {
@@ -918,14 +915,14 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
-    if (len >= jl.BulkOps.MinBytes / 2)
-      return a(0) == b(0) &&
-        jl.BulkOps.sameBits(a, 0, b, 0, len, 1)
-    RawMemory.bytesEqual(
-      a.asInstanceOf[CharArray].atRawUnsafe(0),
-      b.asInstanceOf[CharArray].atRawUnsafe(0),
-      len.toLong * 2
-    )
+    if (len > jl.BulkOps.MinBytes / 2)
+      a(0) == b(0) && jl.BulkOps.sameBits(a, 0, b, 0, len, 1)
+    else
+      RawMemory.bytesEqual(
+        a.asInstanceOf[CharArray].atRawUnsafe(0),
+        b.asInstanceOf[CharArray].atRawUnsafe(0),
+        len.toLong << 1
+      )
     // scalastyle:on return
   }
 
@@ -2706,8 +2703,7 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     }
   }
 
-  // Elements are equal exactly when their bytes are, so compare the bytes. Long
-  // arrays go through BulkOps, which does so in pieces.
+  // Elements are equal exactly when their bytes are, so compare the bytes.
   // Floating point arrays compare elements with `equals` semantics instead.
   @inline
   final private[util] def equalsImpl(a: Array[scala.Int], b: Array[scala.Int]): Boolean = {
@@ -2719,14 +2715,14 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
-    if (len >= jl.BulkOps.MinBytes / 4)
-      return a(0) == b(0) &&
-        jl.BulkOps.sameBits(a, 0, b, 0, len, 2)
-    RawMemory.bytesEqual(
-      a.asInstanceOf[IntArray].atRawUnsafe(0),
-      b.asInstanceOf[IntArray].atRawUnsafe(0),
-      len.toLong * 4
-    )
+    if (len > jl.BulkOps.MinBytes / 4)
+      a(0) == b(0) && jl.BulkOps.sameBits(a, 0, b, 0, len, 2)
+    else
+      RawMemory.bytesEqual(
+        a.asInstanceOf[IntArray].atRawUnsafe(0),
+        b.asInstanceOf[IntArray].atRawUnsafe(0),
+        len.toLong << 2
+      )
     // scalastyle:on return
   }
 
@@ -3297,8 +3293,7 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     }
   }
 
-  // Elements are equal exactly when their bytes are, so compare the bytes. Long
-  // arrays go through BulkOps, which does so in pieces.
+  // Elements are equal exactly when their bytes are, so compare the bytes.
   // Floating point arrays compare elements with `equals` semantics instead.
   @inline
   final private[util] def equalsImpl(a: Array[scala.Long], b: Array[scala.Long]): Boolean = {
@@ -3310,14 +3305,14 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
-    if (len >= jl.BulkOps.MinBytes / 8)
-      return a(0) == b(0) &&
-        jl.BulkOps.sameBits(a, 0, b, 0, len, 3)
-    RawMemory.bytesEqual(
-      a.asInstanceOf[LongArray].atRawUnsafe(0),
-      b.asInstanceOf[LongArray].atRawUnsafe(0),
-      len.toLong * 8
-    )
+    if (len > jl.BulkOps.MinBytes / 8)
+      a(0) == b(0) && jl.BulkOps.sameBits(a, 0, b, 0, len, 3)
+    else
+      RawMemory.bytesEqual(
+        a.asInstanceOf[LongArray].atRawUnsafe(0),
+        b.asInstanceOf[LongArray].atRawUnsafe(0),
+        len.toLong << 3
+      )
     // scalastyle:on return
   }
 
@@ -3890,8 +3885,7 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     }
   }
 
-  // Elements are equal exactly when their bytes are, so compare the bytes. Long
-  // arrays go through BulkOps, which does so in pieces.
+  // Elements are equal exactly when their bytes are, so compare the bytes.
   // Floating point arrays compare elements with `equals` semantics instead.
   @inline
   final private[util] def equalsImpl(a: Array[scala.Short], b: Array[scala.Short]): Boolean = {
@@ -3903,14 +3897,14 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val len = a.length
     if (b.length != len)
       return false
-    if (len >= jl.BulkOps.MinBytes / 2)
-      return a(0) == b(0) &&
-        jl.BulkOps.sameBits(a, 0, b, 0, len, 1)
-    RawMemory.bytesEqual(
-      a.asInstanceOf[ShortArray].atRawUnsafe(0),
-      b.asInstanceOf[ShortArray].atRawUnsafe(0),
-      len.toLong * 2
-    )
+    if (len > jl.BulkOps.MinBytes / 2)
+      a(0) == b(0) && jl.BulkOps.sameBits(a, 0, b, 0, len, 1)
+    else
+      RawMemory.bytesEqual(
+        a.asInstanceOf[ShortArray].atRawUnsafe(0),
+        b.asInstanceOf[ShortArray].atRawUnsafe(0),
+        len.toLong << 1
+      )
     // scalastyle:on return
   }
 

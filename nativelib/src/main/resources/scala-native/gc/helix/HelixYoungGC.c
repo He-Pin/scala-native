@@ -3587,31 +3587,47 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             atomic_store_explicit(&heap->lastDirectOldSampleNs, nowNs,
                                   memory_order_release);
         } else if (nowNs > prevDirectNs) {
-            double directElapsedSec = (double)(nowNs - prevDirectNs) / 1e9;
-            if (directElapsedSec > 1e-5) {
-                uint64_t directOldBytes = atomic_exchange_explicit(
-                    &heap->directOldAllocBytes, 0ULL, memory_order_acq_rel);
-                atomic_store_explicit(&heap->lastDirectOldSampleNs, nowNs,
-                                      memory_order_release);
-                if (directOldBytes > 0ULL) {
+            uint64_t directOldBytes =
+                (atomic_load_explicit(&heap->directOldAllocBytes,
+                                      memory_order_relaxed) > 0ULL)
+                    ? atomic_exchange_explicit(&heap->directOldAllocBytes, 0ULL,
+                                               memory_order_acq_rel)
+                    : 0ULL;
+            uint64_t directBurstNs =
+                (atomic_load_explicit(&heap->directOldBurstStartNs,
+                                      memory_order_relaxed) != 0ULL)
+                    ? atomic_exchange_explicit(&heap->directOldBurstStartNs,
+                                               0ULL, memory_order_acq_rel)
+                    : 0ULL;
+            atomic_store_explicit(&heap->lastDirectOldSampleNs, nowNs,
+                                  memory_order_release);
+            if (directOldBytes > 0ULL) {
+                uint64_t directActiveNs = HelixPolicy_ActiveBurstElapsedNs(
+                    nowNs, prevDirectNs, directBurstNs,
+                    HELIX_ELASTIC_MIN_BURST_WINDOW_NS);
+                double directElapsedSec = (double)directActiveNs / 1e9;
+                if (directElapsedSec > 1e-5) {
                     instPromo += (double)directOldBytes / directElapsedSec;
                 }
             }
         }
         uint32_t envFreeHostPm = atomic_load_explicit(
             &heap->memCtrl.freeHostMemPermille, memory_order_relaxed);
+        uint32_t holdFloorPm = HelixMemoryControl_PulseHoldFloorPermille(heap);
         uint64_t instPromoU64 = instPromo > 0.0 ? (uint64_t)instPromo : 0ULL;
         HelixPulseEnvelope promoEnv = {
             .envRateBps = atomic_load_explicit(&heap->memCtrl.promoEnvRateBps,
                                                memory_order_relaxed),
-            .holdTicks = atomic_load_explicit(&heap->memCtrl.pulseHoldTicks,
+            .holdTicks = atomic_load_explicit(&heap->memCtrl.promoHoldTicks,
                                               memory_order_relaxed),
             .reserved0 = 0U};
-        HelixPolicy_UpdatePulseEnvelope(
-            &promoEnv, instPromoU64, HELIX_PULSE_DEFAULT_HOLD_TICKS,
-            envFreeHostPm, HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE);
+        HelixPolicy_UpdatePulseEnvelope(&promoEnv, instPromoU64,
+                                        HELIX_PULSE_DEFAULT_HOLD_TICKS,
+                                        envFreeHostPm, holdFloorPm);
         atomic_store_explicit(&heap->memCtrl.promoEnvRateBps,
                               promoEnv.envRateBps, memory_order_relaxed);
+        atomic_store_explicit(&heap->memCtrl.promoHoldTicks, promoEnv.holdTicks,
+                              memory_order_relaxed);
         double prevRate = (double)atomic_load_explicit(&heap->promotionRateBps,
                                                        memory_order_relaxed);
         double blended = prevYoungCount == 0
@@ -3630,6 +3646,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             &heap->lastYoungAllocatedRegions, memory_order_relaxed);
         uint64_t deltaR =
             curAllocR >= prevAllocR ? (curAllocR - prevAllocR) : 0ULL;
+        uint32_t allocHold = atomic_load_explicit(&heap->memCtrl.allocHoldTicks,
+                                                  memory_order_relaxed);
         if (deltaR > 0ULL) {
             double instAllocBps =
                 (double)deltaR * (double)heap->regionSize / elapsedSec;
@@ -3638,15 +3656,16 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             HelixPulseEnvelope allocEnv = {
                 .envRateBps = atomic_load_explicit(
                     &heap->memCtrl.allocEnvRateBps, memory_order_relaxed),
-                .holdTicks = promoEnv.holdTicks,
+                .holdTicks = allocHold,
                 .reserved0 = 0U};
-            HelixPolicy_UpdatePulseEnvelope(
-                &allocEnv, instAllocU64, HELIX_PULSE_DEFAULT_HOLD_TICKS,
-                envFreeHostPm, HELIX_MUZZY_BYPASS_HOST_FREE_PERMILLE);
+            HelixPolicy_UpdatePulseEnvelope(&allocEnv, instAllocU64,
+                                            HELIX_PULSE_DEFAULT_HOLD_TICKS,
+                                            envFreeHostPm, holdFloorPm);
             atomic_store_explicit(&heap->memCtrl.allocEnvRateBps,
                                   allocEnv.envRateBps, memory_order_relaxed);
-            atomic_store_explicit(&heap->memCtrl.pulseHoldTicks,
+            atomic_store_explicit(&heap->memCtrl.allocHoldTicks,
                                   allocEnv.holdTicks, memory_order_relaxed);
+            allocHold = allocEnv.holdTicks;
             double prevAllocBps = (double)atomic_load_explicit(
                 &heap->youngAllocRateBps, memory_order_relaxed);
             double blendedAlloc =
@@ -3659,7 +3678,15 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             }
             atomic_store_explicit(&heap->youngAllocRateBps, nextAllocBps,
                                   memory_order_relaxed);
+        } else if (envFreeHostPm < holdFloorPm && allocHold > 0U) {
+            allocHold = 0U;
+            atomic_store_explicit(&heap->memCtrl.allocHoldTicks, 0U,
+                                  memory_order_relaxed);
         }
+        uint32_t combinedHold =
+            promoEnv.holdTicks >= allocHold ? promoEnv.holdTicks : allocHold;
+        atomic_store_explicit(&heap->memCtrl.pulseHoldTicks, combinedHold,
+                              memory_order_relaxed);
     }
     // Always snapshot post-Young-GC Eden counter and surviving Young region
     // count inside Finish-Young STW (even for sub-microsecond intervals) so

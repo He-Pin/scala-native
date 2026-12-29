@@ -420,14 +420,11 @@ private[runtime] object _Class {
 
   // `interfaces` of a trait lists every trait it extends, up to a null
   private def checkHasTrait(left: _Class[_], right: _Class[_]): Boolean = {
-    // The table holds plain addresses of classes
-    @alwaysinline def load(at: RawPtr): AnyRef =
-      Intrinsics.castRawPtrToObject(Intrinsics.loadRawPtr(at))
     var next = left.interfaces
-    var interface = load(next)
+    var interface = Intrinsics.castRawPtrToObject(Intrinsics.loadRawPtr(next))
     while ((interface ne right) && (interface ne null)) {
       next = Intrinsics.elemRawPtr(next, PtrSize)
-      interface = load(next)
+      interface = Intrinsics.castRawPtrToObject(Intrinsics.loadRawPtr(next))
     }
     interface ne null
   }

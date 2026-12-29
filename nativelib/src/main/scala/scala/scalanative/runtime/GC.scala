@@ -130,6 +130,14 @@ object GC {
       fieldCount: CSize
   ): CBool = extern
 
+  /** Lock-free memory pressure gauge in permille (`0..1000`) for elastic
+   *  application admission control (`0..899` normal/yellow, `900..1000` Redline
+   *  at the active heap ceiling; returns `0` on collectors without pressure
+   *  telemetry).
+   */
+  @name("scalanative_GC_get_memory_pressure_permille")
+  def getMemoryPressurePermille(): CInt = extern
+
   /** Bitmask flags for [[dumpHeapHprof]] (kept in sync with `GC_HPROF_FLAG_*`
    *  in `ScalaNativeGC.h`).
    */

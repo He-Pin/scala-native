@@ -2061,34 +2061,39 @@ static NOINLINE void test70RunMultiStripeBlobSoak(void) {
     ArrayHeader *blobs[T70_THREADS * T70_PER_THREAD];
     memset(blobs, 0, sizeof(blobs));
     scalanative_GC_add_roots(blobs, blobs + T70_THREADS * T70_PER_THREAD);
-    atomic_int startGate;
-    atomic_init(&startGate, 0);
-    pthread_t th[T70_THREADS];
-    Test70PinnedWorkerArg args[T70_THREADS];
-    HelixMutatorThread_SwitchState(currentMutatorThread,
-                                   GC_MutatorThreadState_Unmanaged);
-    for (int t = 0; t < T70_THREADS; t++) {
-        args[t].tid = t;
-        args[t].count = T70_PER_THREAD;
-        args[t].outBlobs = &blobs[t * T70_PER_THREAD];
-        args[t].startGate = &startGate;
-        int rc = scalanative_GC_pthread_create(&th[t], NULL,
-                                               test70PinnedWorkerFn, &args[t]);
-        assert(rc == 0);
-    }
-    atomic_store_explicit(&startGate, 1, memory_order_release);
-    for (int t = 0; t < T70_THREADS; t++) {
-        int rc = pthread_join(th[t], NULL);
-        assert(rc == 0);
-    }
-    HelixMutatorThread_Admit(currentMutatorThread);
-
-    // Verify >= 2 distinct stripes in activePinnedPool were populated live!
+    // On Linux the stripe also depends on the CPU a worker runs on, so all
+    // workers can meet in one stripe: run them again then.
     uint32_t occupiedStripes = 0U;
-    for (uint32_t s = 0U; s < 4U; s++) {
-        if (atomic_load_explicit(&helixHeap.activePinnedPool.slots[s],
-                                 memory_order_acquire) != UINT32_MAX) {
-            occupiedStripes++;
+    for (int round = 0; round < 16 && occupiedStripes < 2U; round++) {
+        atomic_int startGate;
+        atomic_init(&startGate, 0);
+        pthread_t th[T70_THREADS];
+        Test70PinnedWorkerArg args[T70_THREADS];
+        HelixMutatorThread_SwitchState(currentMutatorThread,
+                                       GC_MutatorThreadState_Unmanaged);
+        for (int t = 0; t < T70_THREADS; t++) {
+            args[t].tid = t;
+            args[t].count = T70_PER_THREAD;
+            args[t].outBlobs = &blobs[t * T70_PER_THREAD];
+            args[t].startGate = &startGate;
+            int rc = scalanative_GC_pthread_create(
+                &th[t], NULL, test70PinnedWorkerFn, &args[t]);
+            assert(rc == 0);
+        }
+        atomic_store_explicit(&startGate, 1, memory_order_release);
+        for (int t = 0; t < T70_THREADS; t++) {
+            int rc = pthread_join(th[t], NULL);
+            assert(rc == 0);
+        }
+        HelixMutatorThread_Admit(currentMutatorThread);
+
+        // Verify >= 2 distinct stripes in activePinnedPool were populated live!
+        occupiedStripes = 0U;
+        for (uint32_t s = 0U; s < 4U; s++) {
+            if (atomic_load_explicit(&helixHeap.activePinnedPool.slots[s],
+                                     memory_order_acquire) != UINT32_MAX) {
+                occupiedStripes++;
+            }
         }
     }
     assert(occupiedStripes >= 2U);

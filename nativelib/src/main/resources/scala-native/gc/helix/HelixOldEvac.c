@@ -2301,6 +2301,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     atomic_store_explicit(&heap->youngGcBlocked, false, memory_order_release);
     HelixHeap_NotifyGcProgress(heap);
 
+    uint64_t phase1MarkActiveNs = 0ULL;
     for (;;) {
         // Dekker handshake: clear any stale request, publish preemptibility
         // (`seq_cst`), then check `youngGcActive` / `bgRequestYoung`
@@ -2345,7 +2346,12 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                                            GC_MutatorThreadState_Unmanaged);
         }
         HelixAssist_OpenOldMark(heap);
+        uint64_t markSliceT0 = Time_current_nanos();
         HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_MARK, 1, false);
+        uint64_t markSliceT1 = Time_current_nanos();
+        if (markSliceT1 > markSliceT0) {
+            phase1MarkActiveNs += (markSliceT1 - markSliceT0);
+        }
         HelixAssist_CloseOldMark(heap);
         if (callerIsMutator) {
             HelixMutatorThread_Admit(currentMutatorThread);
@@ -2407,7 +2413,12 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
         !HelixArraySliceQueue_IsEmpty(&heap->oldMarkArraySliceQueue) ||
         !HelixWorkQueue_IsEmpty(&heap->satbQueue)) {
         bool swDrain = helix_enterUnmanagedForGcWork(callerIsMutator);
+        uint64_t markDrainT0 = Time_current_nanos();
         HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_MARK, 1, false);
+        uint64_t markDrainT1 = Time_current_nanos();
+        if (markDrainT1 > markDrainT0) {
+            phase1MarkActiveNs += (markDrainT1 - markDrainT0);
+        }
         helix_leaveUnmanagedForGcWork(swDrain);
     }
 
@@ -2899,6 +2910,7 @@ final_mark_in_stw:;
         atomic_store_explicit(&heap->phase, HELIX_PHASE_OLD_EVAC_GROUP,
                               memory_order_release);
 
+        uint32_t consecutiveToSpaceEmptyGroups = 0U;
         for (uint32_t g = 0; g < heap->groupPlan.groupCount; g++) {
             HelixGroup *group = &heap->groupPlan.groups[g];
             if (group->count == 0)
@@ -2920,6 +2932,18 @@ final_mark_in_stw:;
                     heap, HelixHeap_CommittedRegions(heap), preYoungR,
                     preFreeR)) {
                 HelixCollector_CollectYoung(heap, callerIsMutator);
+            }
+
+            // Avoid entering Init-Group-g STW when fixed-cap To-Space has
+            // strictly < 2 free regions (no 1x or 4x region can be armed).
+            uint32_t preCheckFree = atomic_load_explicit(&heap->freeRegionCount,
+                                                         memory_order_relaxed);
+            uint32_t preCheckComm = HelixHeap_CommittedRegions(heap);
+            uint32_t preCheckGrow = heap->maxRegions > preCheckComm
+                                        ? (heap->maxRegions - preCheckComm)
+                                        : 0U;
+            if (preCheckFree + preCheckGrow < 2U) {
+                break;
             }
 
             // Pause new Young GCs and wait for any co-running Young GC to
@@ -3020,6 +3044,7 @@ final_mark_in_stw:;
             uint32_t armedInGroup = 0;
             uint32_t armedSuperRunsNeeded = 0U;
             bool checkedSuperCapacity = false;
+            bool sawUnpinnedSingleBudgetFail = false;
             uint32_t availSuperRuns = 0U;
             size_t availLeafMedRem = 0U;
             size_t availNonLeafMedRem = 0U;
@@ -3069,6 +3094,9 @@ final_mark_in_stw:;
                 }
                 uint32_t minFreeForUnit = span > 1U ? span : 2U;
                 if (totalFreeGrp < minFreeForUnit) {
+                    if (span == 1U) {
+                        sawUnpinnedSingleBudgetFail = true;
+                    }
                     continue;
                 }
                 bool isLeafUnit =
@@ -3151,6 +3179,7 @@ final_mark_in_stw:;
                             ? maxArmLiveBytes
                             : (size_t)singleFreeAvail * heap->regionSize;
                     if (rLive > singleCap) {
+                        sawUnpinnedSingleBudgetFail = true;
                         continue;
                     }
                 }
@@ -3210,8 +3239,20 @@ final_mark_in_stw:;
                 atomic_store_explicit(&heap->youngGcBlocked, false,
                                       memory_order_release);
                 HelixHeap_NotifyGcProgress(heap);
+                // Groups are ordered by ascending live density; once fixed-cap
+                // To-Space cannot fit even one unpinned single region across
+                // two consecutive groups (or totalFreeGrp < 2), stop burning
+                // empty Init-Group STWs on even denser trailing groups.
+                if (totalFreeGrp < 2U) {
+                    break;
+                }
+                if (growableGrp == 0U && sawUnpinnedSingleBudgetFail &&
+                    ++consecutiveToSpaceEmptyGroups >= 2U) {
+                    break;
+                }
                 continue;
             }
+            consecutiveToSpaceEmptyGroups = 0U;
 
             // Protect committed Old-Group To-Space on fixed-cap heaps so
             // concurrent mutators and preemptive Young GCs cannot steal free
@@ -3614,24 +3655,67 @@ final_mark_in_stw:;
         atomic_store_explicit(&heap->lastDirectOldSampleNs, endNs,
                               memory_order_release);
     } else if (endNs > prevDirectNs) {
-        double directElapsedSec = (double)(endNs - prevDirectNs) / 1e9;
-        if (directElapsedSec > 1e-5) {
-            uint64_t directOldCycleBytes = atomic_exchange_explicit(
-                &heap->directOldAllocBytes, 0ULL, memory_order_acq_rel);
-            atomic_store_explicit(&heap->lastDirectOldSampleNs, endNs,
-                                  memory_order_release);
-            if (directOldCycleBytes > 0ULL) {
+        uint64_t directOldCycleBytes =
+            (atomic_load_explicit(&heap->directOldAllocBytes,
+                                  memory_order_relaxed) > 0ULL)
+                ? atomic_exchange_explicit(&heap->directOldAllocBytes, 0ULL,
+                                           memory_order_acq_rel)
+                : 0ULL;
+        uint64_t directBurstNs =
+            (atomic_load_explicit(&heap->directOldBurstStartNs,
+                                  memory_order_relaxed) != 0ULL)
+                ? atomic_exchange_explicit(&heap->directOldBurstStartNs, 0ULL,
+                                           memory_order_acq_rel)
+                : 0ULL;
+        atomic_store_explicit(&heap->lastDirectOldSampleNs, endNs,
+                              memory_order_release);
+        if (directOldCycleBytes > 0ULL) {
+            uint64_t directActiveNs = HelixPolicy_ActiveBurstElapsedNs(
+                endNs, prevDirectNs, directBurstNs,
+                HELIX_ELASTIC_MIN_BURST_WINDOW_NS);
+            double directElapsedSec = (double)directActiveNs / 1e9;
+            if (directElapsedSec > 1e-5) {
                 double instDirectBps =
                     (double)directOldCycleBytes / directElapsedSec;
+                uint64_t instDirectU64 =
+                    instDirectBps > 0.0 ? (uint64_t)instDirectBps : 0ULL;
+                uint32_t envFreeHostPm = atomic_load_explicit(
+                    &heap->memCtrl.freeHostMemPermille, memory_order_relaxed);
+                uint32_t holdFloorPm =
+                    HelixMemoryControl_PulseHoldFloorPermille(heap);
+                HelixPulseEnvelope promoEnv = {
+                    .envRateBps = atomic_load_explicit(
+                        &heap->memCtrl.promoEnvRateBps, memory_order_relaxed),
+                    .holdTicks = atomic_load_explicit(
+                        &heap->memCtrl.promoHoldTicks, memory_order_relaxed),
+                    .reserved0 = 0U};
+                HelixPolicy_UpdatePulseEnvelope(&promoEnv, instDirectU64,
+                                                HELIX_PULSE_DEFAULT_HOLD_TICKS,
+                                                envFreeHostPm, holdFloorPm);
+                atomic_store_explicit(&heap->memCtrl.promoEnvRateBps,
+                                      promoEnv.envRateBps,
+                                      memory_order_relaxed);
+                atomic_store_explicit(&heap->memCtrl.promoHoldTicks,
+                                      promoEnv.holdTicks, memory_order_relaxed);
+                uint32_t allocHold = atomic_load_explicit(
+                    &heap->memCtrl.allocHoldTicks, memory_order_relaxed);
+                uint32_t combinedHold = promoEnv.holdTicks >= allocHold
+                                            ? promoEnv.holdTicks
+                                            : allocHold;
+                atomic_store_explicit(&heap->memCtrl.pulseHoldTicks,
+                                      combinedHold, memory_order_relaxed);
                 double prevPromo = (double)atomic_load_explicit(
                     &heap->promotionRateBps, memory_order_relaxed);
                 double blendedPromo =
                     prevPromo > 0.0 ? (prevPromo * 0.6 + instDirectBps * 0.4)
                                     : instDirectBps;
-                atomic_store_explicit(
-                    &heap->promotionRateBps,
-                    blendedPromo > 0.0 ? (uint64_t)blendedPromo : 0ULL,
-                    memory_order_relaxed);
+                uint64_t nextPromoBps =
+                    blendedPromo > 0.0 ? (uint64_t)blendedPromo : 0ULL;
+                if (promoEnv.envRateBps > nextPromoBps) {
+                    nextPromoBps = promoEnv.envRateBps;
+                }
+                atomic_store_explicit(&heap->promotionRateBps, nextPromoBps,
+                                      memory_order_relaxed);
             }
         }
     }
@@ -3647,7 +3731,10 @@ final_mark_in_stw:;
         nextEstNs = 100000ULL;
     atomic_store_explicit(&heap->estimatedOldGcNs, nextEstNs,
                           memory_order_relaxed);
-    if (elapsedSec > 1e-4) {
+    double markElapsedSec = (phase1MarkActiveNs >= 100000ULL)
+                                ? ((double)phase1MarkActiveNs / 1e9)
+                                : elapsedSec;
+    if (markElapsedSec > 1e-4) {
         uint64_t liveOldRNow =
             atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
             atomic_load_explicit(&heap->humongousRegionCount,
@@ -3656,7 +3743,7 @@ final_mark_in_stw:;
                                                   memory_order_relaxed);
         uint64_t scannedBytes =
             liveOldRNow * (uint64_t)heap->regionSize + rootBytes;
-        double instScanBps = (double)scannedBytes / elapsedSec;
+        double instScanBps = (double)scannedBytes / markElapsedSec;
         uint64_t clampedScanBps =
             instScanBps < (double)((uint64_t)16ULL << 20)
                 ? ((uint64_t)16ULL << 20)

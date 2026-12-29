@@ -2126,6 +2126,8 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->periodicCleanAllocFingerprint, 0ULL);
     atomic_init(&heap->periodicIdleClean, false);
     atomic_init(&heap->periodicGcIdleSkipped, 0ULL);
+    atomic_init(&heap->redlineReliefAllocFingerprint, 0ULL);
+    atomic_init(&heap->redlineReliefLatched, false);
     heap->maxGroups = (uint32_t)Parse_Env_Or_Default_Long("GC_HELIX_MAX_GROUPS",
                                                           HELIX_MAX_GROUPS);
     if (heap->maxGroups == 0 || heap->maxGroups > HELIX_MAX_GROUPS) {
@@ -2511,6 +2513,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     uint64_t initNowNs = Time_current_nanos();
     atomic_init(&heap->directOldAllocBytes, 0);
     atomic_init(&heap->lastDirectOldSampleNs, initNowNs);
+    atomic_init(&heap->directOldBurstStartNs, 0ULL);
     atomic_init(&heap->promotionRateBps, 0);
     atomic_init(&heap->estimatedOldGcNs, 50000000ULL); // 50ms initial estimate
     atomic_init(&heap->lastOldGcEndNs, 0ULL);
@@ -2995,6 +2998,10 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
                           memory_order_relaxed);
     atomic_store_explicit(&heap->periodicGcIdleSkipped, 0ULL,
                           memory_order_relaxed);
+    atomic_store_explicit(&heap->redlineReliefAllocFingerprint, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->redlineReliefLatched, false,
+                          memory_order_relaxed);
     atomic_store_explicit(&heap->oomHprofDumpTaken, false,
                           memory_order_relaxed);
     HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->specialObjects,
@@ -3238,6 +3245,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastDirectOldSampleNs, forkNowNs,
                           memory_order_relaxed);
+    atomic_store_explicit(&heap->directOldBurstStartNs, 0ULL,
+                          memory_order_relaxed);
     atomic_store_explicit(&heap->ecoInteractiveUntilNs, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastFrameHintNs, 0ULL, memory_order_relaxed);
@@ -3253,6 +3262,10 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->periodicCleanAllocFingerprint, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->periodicGcIdleSkipped, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->redlineReliefAllocFingerprint, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->redlineReliefLatched, false,
                           memory_order_relaxed);
     mutex_init(&heap->customRoots.lock);
     atomic_flag_clear(&heap->weakSlotsLock);
@@ -4799,6 +4812,35 @@ retry_alloc_region:
             !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire)) {
             kickOldAfterUnlock = true;
         }
+        uint64_t growAllocRateBps = atomic_load_explicit(
+            &heap->youngAllocRateBps, memory_order_relaxed);
+        uint64_t growBurstStartNs = atomic_load_explicit(
+            &heap->youngBurstStartNs, memory_order_relaxed);
+        uint64_t growCurYAlloc = atomic_load_explicit(
+            &heap->youngAllocatedRegions, memory_order_relaxed);
+        uint64_t growPrevYAlloc = atomic_load_explicit(
+            &heap->lastYoungAllocatedRegions, memory_order_relaxed);
+        uint64_t growDeltaYR = growCurYAlloc > growPrevYAlloc
+                                   ? (growCurYAlloc - growPrevYAlloc)
+                                   : 0ULL;
+        if (growBurstStartNs > 0ULL && growDeltaYR >= 4ULL) {
+            uint64_t growNowNs = Time_current_nanos();
+            // 1 ms floor avoids sub-ms noise on 4 rapid startup TLABs while
+            // catching <1s post-idle bursts before Young GC #1 finishes.
+            uint64_t liveWinNs = HelixPolicy_ActiveBurstElapsedNs(
+                growNowNs, growBurstStartNs, growBurstStartNs, 1000000ULL);
+            uint64_t liveBytes =
+                (growDeltaYR <= (UINT64_MAX / (uint64_t)heap->regionSize))
+                    ? (growDeltaYR * (uint64_t)heap->regionSize)
+                    : UINT64_MAX;
+            uint64_t liveRateBps =
+                (liveBytes <= (UINT64_MAX / 1000000000ULL))
+                    ? ((liveBytes * 1000000000ULL) / liveWinNs)
+                    : ((liveBytes / liveWinNs) * 1000000000ULL);
+            if (liveRateBps > growAllocRateBps) {
+                growAllocRateBps = liveRateBps;
+            }
+        }
         HelixGrowInput gIn = {
             .curCommitted = curCommitted,
             .softMaxRegions = atomic_load_explicit(
@@ -4808,8 +4850,7 @@ retry_alloc_region:
             .regionSize = heap->regionSize,
             .youngGcCount =
                 atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed),
-            .youngAllocRateBps = atomic_load_explicit(&heap->youngAllocRateBps,
-                                                      memory_order_relaxed),
+            .youngAllocRateBps = growAllocRateBps,
             .freeHostMemPermille = atomic_load_explicit(
                 &heap->memCtrl.freeHostMemPermille, memory_order_relaxed),
             .epsilonMode = epsMode ? 1U : 0U,
@@ -4980,6 +5021,20 @@ activate_region_locked:;
     if (UNLIKELY(kickOldAfterUnlock)) {
         HelixHeap_RequestAsyncGC(heap, false, true);
     }
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    if (reserveMode == HELIX_RESERVE_NONE &&
+        UNLIKELY(atomic_load_explicit(&heap->redlineReliefLatched,
+                                      memory_order_relaxed))) {
+        if (atomic_exchange_explicit(&heap->redlineReliefLatched, false,
+                                     memory_order_acq_rel) &&
+            atomic_load_explicit(&heap->oldBgInitState, memory_order_acquire) ==
+                HELIX_BG_RUNNING) {
+            helix_mutex_lock(&heap->bgLock);
+            helix_cond_signal(&heap->oldBgWakeCond);
+            helix_mutex_unlock(&heap->bgLock);
+        }
+    }
+#endif
 #if defined(__APPLE__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     if (prevDecay == HELIX_REGION_DECAY_MUZZY &&
         (heap->backingStore == NULL ||
@@ -5396,6 +5451,14 @@ HelixRegion *helix_allocHumongousRegionsMode(HelixHeap *heap, uint32_t span,
                                           (uint64_t)span *
                                               (uint64_t)heap->regionSize,
                                           memory_order_relaxed);
+                if (atomic_load_explicit(&heap->directOldBurstStartNs,
+                                         memory_order_relaxed) == 0ULL) {
+                    uint64_t zeroNs = 0ULL;
+                    (void)atomic_compare_exchange_strong_explicit(
+                        &heap->directOldBurstStartNs, &zeroNs,
+                        Time_current_nanos(), memory_order_release,
+                        memory_order_relaxed);
+                }
             }
             return head;
         }
@@ -5845,6 +5908,13 @@ helix_allocMediumObjectImpl(HelixHeap *heap, size_t alignedSize, bool isLeaf,
             atomic_fetch_add_explicit(&heap->directOldAllocBytes,
                                       (uint64_t)alignedSize,
                                       memory_order_relaxed);
+            if (atomic_load_explicit(&heap->directOldBurstStartNs,
+                                     memory_order_relaxed) == 0ULL) {
+                uint64_t zeroNs = 0ULL;
+                (void)atomic_compare_exchange_strong_explicit(
+                    &heap->directOldBurstStartNs, &zeroNs, Time_current_nanos(),
+                    memory_order_release, memory_order_relaxed);
+            }
         }
         return fast;
     }
@@ -5909,6 +5979,13 @@ helix_allocMediumObjectImpl(HelixHeap *heap, size_t alignedSize, bool isLeaf,
     if (countDirectOld) {
         atomic_fetch_add_explicit(&heap->directOldAllocBytes,
                                   (uint64_t)alignedSize, memory_order_relaxed);
+        if (atomic_load_explicit(&heap->directOldBurstStartNs,
+                                 memory_order_relaxed) == 0ULL) {
+            uint64_t zeroNs = 0ULL;
+            (void)atomic_compare_exchange_strong_explicit(
+                &heap->directOldBurstStartNs, &zeroNs, Time_current_nanos(),
+                memory_order_release, memory_order_relaxed);
+        }
     }
     return result;
 }
@@ -6524,6 +6601,46 @@ void HelixHeap_FinishDeferredReclaim(HelixHeap *heap, const uint32_t *regionIds,
     HelixHeap_DrainQueuedReclaim(heap, clearOldTables);
 }
 
+HELIX_INTERNAL bool helix_holdFreeRegionSTW(HelixHeap *heap,
+                                            uint32_t regionId) {
+    mutex_lock(&heap->regionLock);
+    HelixHeap_DrainHotFreeMagLocked(heap);
+    uint32_t committed =
+        atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
+    if (regionId >= committed ||
+        atomic_load_explicit(&heap->regions[regionId].state,
+                             memory_order_relaxed) != HELIX_REGION_FREE) {
+        mutex_unlock(&heap->regionLock);
+        return false;
+    }
+    helixFreeBitmapRemoveRangeLocked(heap, regionId, 1U);
+    atomic_store_explicit(&heap->regions[regionId].state, HELIX_REGION_RESERVED,
+                          memory_order_release);
+    HelixHeap_AccountRegionStateChange(heap, HELIX_REGION_FREE,
+                                       HELIX_REGION_RESERVED);
+    mutex_unlock(&heap->regionLock);
+    return true;
+}
+
+HELIX_INTERNAL void helix_releaseHeldFreeRegionSTW(HelixHeap *heap,
+                                                   uint32_t regionId) {
+    mutex_lock(&heap->regionLock);
+    uint32_t committed =
+        atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
+    if (regionId < committed &&
+        atomic_load_explicit(&heap->regions[regionId].state,
+                             memory_order_relaxed) == HELIX_REGION_RESERVED) {
+        atomic_store_explicit(&heap->regions[regionId].state, HELIX_REGION_FREE,
+                              memory_order_release);
+        HelixHeap_AccountRegionStateChange(heap, HELIX_REGION_RESERVED,
+                                           HELIX_REGION_FREE);
+        helixFreeBitmapAddLocked(heap, regionId);
+        atomic_fetch_add_explicit(&heap->freeRegionCount, 1U,
+                                  memory_order_release);
+    }
+    mutex_unlock(&heap->regionLock);
+}
+
 void HelixHeap_FreeRegion(HelixHeap *heap, uint32_t regionId) {
     HelixHeap_ClearRegionMetadata(
         heap, regionId,
@@ -6702,6 +6819,10 @@ static void materializeYoungRegionBitmapLocked(HelixHeap *heap,
             if (UNLIKELY(HelixObject_IsForwardedWord(h))) {
                 h = HelixObject_LoadHeaderAcquire(curObj);
             }
+            size_t step = helixSafeAlignedObjectSize(heap, curObj, h);
+            if (UNLIKELY(step == 0U)) {
+                break;
+            }
             size_t g = HelixHeap_GranuleIndex(heap, p);
             size_t wIdx = g >> 6;
             uint64_t bit = 1ULL << (g & 63U);
@@ -6713,10 +6834,6 @@ static void materializeYoungRegionBitmapLocked(HelixHeap *heap,
                 }
                 curWordIdx = wIdx;
                 curWordMask = bit;
-            }
-            size_t step = helixSafeAlignedObjectSize(heap, curObj, h);
-            if (UNLIKELY(step == 0U)) {
-                break;
             }
             p += step;
         }
@@ -6809,11 +6926,15 @@ bool HelixHeap_VerifyAndMaterializeObjectStartInSlice(HelixHeap *heap,
         if (h == 0) {
             break;
         }
-        if (p == addr) {
-            matched = true;
-        }
         if (UNLIKELY(HelixObject_IsForwardedWord(h))) {
             h = HelixObject_LoadHeaderAcquire(curObj);
+        }
+        size_t step = helixSafeAlignedObjectSize(heap, curObj, h);
+        if (UNLIKELY(step == 0U)) {
+            break;
+        }
+        if (p == addr) {
+            matched = true;
         }
         size_t g = HelixHeap_GranuleIndex(heap, p);
         size_t wIdx = g >> 6;
@@ -6826,10 +6947,6 @@ bool HelixHeap_VerifyAndMaterializeObjectStartInSlice(HelixHeap *heap,
             }
             curWordIdx = wIdx;
             curWordMask = bit;
-        }
-        size_t step = helixSafeAlignedObjectSize(heap, curObj, h);
-        if (UNLIKELY(step == 0U)) {
-            break;
         }
         p += step;
         if (!matched && p > addr) {
@@ -6914,7 +7031,7 @@ Object *HelixHeap_FindObjectContainingEx(HelixHeap *heap, uintptr_t addr,
         uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
         if (HelixObject_IsForwardedWord(h))
             return obj;
-        size_t size = HelixObject_SizeFromHeader(obj, h);
+        size_t size = helixSafeSizeFromHeader(heap, obj, h);
         return (addr < base + size) ? obj : NULL;
     }
 

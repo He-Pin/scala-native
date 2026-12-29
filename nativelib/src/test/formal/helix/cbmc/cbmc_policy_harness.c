@@ -147,7 +147,7 @@ int main(void) {
         .envRateBps = rate0, .holdTicks = holdWin, .reserved0 = 0U};
     HelixPolicy_UpdatePulseEnvelope(NULL, rate1, 3U, freeHostPm, 240U);
     HelixPolicy_UpdatePulseEnvelope(&env, rate1, 3U, freeHostPm, 240U);
-    if (rate1 >= rate0) {
+    if (rate1 > rate0) {
         assert(env.envRateBps >= rate0 && env.envRateBps <= rate1);
         assert(env.holdTicks == (freeHostPm >= 240U ? 3U : 0U));
     } else {
@@ -156,8 +156,15 @@ int main(void) {
             assert(env.holdTicks == 0U);
         } else if (holdWin > 0U) {
             assert(env.envRateBps == rate0 && env.holdTicks == (holdWin - 1U));
+        } else {
+            assert(env.holdTicks == 0U);
         }
     }
+    // Zero-promotion steady cycles (`0 == 0`) must never re-arm `holdTicks`.
+    HelixPulseEnvelope zeroEnv = {
+        .envRateBps = 0ULL, .holdTicks = 0U, .reserved0 = 0U};
+    HelixPolicy_UpdatePulseEnvelope(&zeroEnv, 0ULL, 3U, 800U, 240U);
+    assert(zeroEnv.envRateBps == 0ULL && zeroEnv.holdTicks == 0U);
 
     // 4-sample rolling max (Go consMark-style conservative assist floor).
     uint32_t s0 = nondet_uint32();
@@ -170,7 +177,8 @@ int main(void) {
 
     // MemBalancer square-root headroom monotonicity (power-of-2 scan*target
     // denominator avoids 64x64 divider CNF explosion) + saturation boundary
-    // proofs across 0 / UINT32_MAX / UINT64_MAX.
+    // proofs across 0 / UINT32_MAX / UINT64_MAX (including no wraparound when
+    // `envPromoBps > UINT64_MAX / 1000`).
     uint32_t liveOldR = 16U;
     uint64_t promoA = (uint64_t)(nondet_uint32() & 0xFU) << 23;
     uint64_t promoB = (uint64_t)(nondet_uint32() & 0xFU) << 23;
@@ -186,12 +194,34 @@ int main(void) {
     }
     assert(HelixPolicy_ComputeMemBalancerBaseRegions(0U, 0ULL, 0ULL, 0U, 0U,
                                                      0U) == 0U);
+    assert(HelixPolicy_ComputeMemBalancerBaseRegions(
+               64U, UINT64_MAX, (uint64_t)256ULL << 20, 100U, 8U, 16U) >
+           64U + 8U + 16U);
     assert(HelixPolicy_ComputeMemBalancerBaseRegions(UINT32_MAX, UINT64_MAX,
                                                      1ULL, 1U, UINT32_MAX,
                                                      UINT32_MAX) == UINT32_MAX);
     assert(HelixPolicy_ComputeMemBalancerBaseRegions(
                UINT32_MAX, UINT64_MAX, UINT64_MAX, UINT32_MAX, UINT32_MAX,
                UINT32_MAX) == UINT32_MAX);
+
+    // Dimensionally exact stall-inclusive TCP work mapping (zero double-divide
+    // across 0.25c, 1c, 8c, 32c, and oversubscribed thread counts).
+    assert(HelixPolicy_ComputeStallInclusiveTcpWorkNs(0ULL, 80000000ULL, 8U,
+                                                      8000U) == 80000000ULL);
+    assert(HelixPolicy_ComputeGcIntensityPermille(
+               HelixPolicy_ComputeStallInclusiveTcpWorkNs(0ULL, 80000000ULL, 8U,
+                                                          8000U),
+               10000000ULL, 8U, 8000U) == 1000U);
+    assert(HelixPolicy_ComputeGcIntensityPermille(
+               HelixPolicy_ComputeStallInclusiveTcpWorkNs(0ULL, 40000000ULL, 4U,
+                                                          250U),
+               10000000ULL, 4U, 250U) == 1000U);
+    assert(HelixPolicy_ComputeGcIntensityPermille(
+               HelixPolicy_ComputeStallInclusiveTcpWorkNs(0ULL, 320000000ULL,
+                                                          32U, 4000U),
+               10000000ULL, 32U, 4000U) == 1000U);
+    assert(HelixPolicy_ComputeStallInclusiveTcpWorkNs(
+               UINT64_MAX - 10ULL, 100ULL, 4U, 4000U) == UINT64_MAX);
 
     // Conditional-clamping anti-windup PI bounds & ceiling freeze across
     // completely unconstrained uint32_t baseR / minR / ceilR / tcpPm / targetPm
@@ -248,8 +278,27 @@ int main(void) {
         assert(pressCeilPm >= 900U && pressCeilPm <= 1000U);
     }
     assert(HelixPolicy_ComputeMemoryPressurePermille(0U, 0U, 0U, 0U) == 0U);
+    assert(HelixPolicy_ComputeMemoryPressurePermille(100U, 80U, 17U, 8U) ==
+           1000U);
     assert(HelixPolicy_ComputeMemoryPressurePermille(UINT32_MAX, UINT32_MAX, 0U,
                                                      UINT32_MAX) == 1000U);
+
+    // Byte- and consMark-proportional Redline pacing slice bounds &
+    // monotonicity.
+    size_t szA = nondet_size();
+    size_t szB = nondet_size();
+    uint32_t cmPm = nondet_uint32();
+    uint32_t slA = HelixPolicy_ComputeRedlinePaceSlices(szA, freeR, resR, cmPm);
+    uint32_t slB = HelixPolicy_ComputeRedlinePaceSlices(szB, freeR, resR, cmPm);
+    assert(slA >= 1U && slA <= 8U);
+    assert(slB >= 1U && slB <= 8U);
+    if (szA <= szB) {
+        assert(slA <= slB);
+    }
+    assert(HelixPolicy_ComputeRedlinePaceSlices(16384U, 16U, 8U, 250U) == 1U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(131072U, 16U, 8U, 250U) == 4U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(131072U, 10U, 8U, 250U) == 8U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(32768U, 16U, 8U, 800U) == 2U);
 
     uint32_t csetCapRed = HelixPolicy_ComputeElasticYoungCSetCap(
         HELIX_PRESSURE_REDLINE, freeR, resR, targetPm);

@@ -447,6 +447,7 @@ register_case 49 0 "HelixPolicy ElasticPacing --32 (32-bit Isqrt64/Envelope/MemB
 register_case 55 0 "HelixBackingStore & Micro-Regions --64 (No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" "" --drop-unused-functions
 register_case 55 0 "HelixBackingStore & Micro-Regions --32 (32-bit No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" "" --drop-unused-functions --32 --arch i386
 register_case 60 0 "HelixMemoryControl (Cgroup/SoftMax/Grow/OldHeadroom/MaxYoung/CpuMilli)" "cbmc_memory_control_harness.c" "$MEMCTL_UNWIND" --drop-unused-functions
+register_case 61 0 "HelixMemoryControl --32 (32-bit ILP32 >=4GiB clamp/WinJob/SoftMax/CpuMilli)" "cbmc_memory_control_harness.c" "$MEMCTL_UNWIND" --drop-unused-functions --32 --arch i386
 register_case 60 0 "HelixPlatformPolicy & HelixFramePacing (6 platforms/budgets/CpuMilli/VSync)" "cbmc_platform_frame_harness.c" "" --drop-unused-functions
 register_case 26 1 "HelixSimd/Bitmap/CompressedRefs/LockWord (Shift=3, 8B)" "cbmc_simd_bitmap_refs_harness.c" "$SIMD_UNWIND" --drop-unused-functions -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=3
 register_case 26 1 "HelixSimd/Bitmap/CompressedRefs/LockWord (Shift=4, 16B)" "cbmc_simd_bitmap_refs_harness.c" "$SIMD_UNWIND" --drop-unused-functions -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=4

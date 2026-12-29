@@ -2973,7 +2973,10 @@ void HelixPolicy_UpdatePulseEnvelope(HelixPulseEnvelope *env,
         return;
     }
     uint64_t prev = env->envRateBps;
-    if (instRateBps >= prev) {
+    // Strictly rising edge (`instRateBps > prev`, matching `HelixElasticPacing`
+    // formal spec): never re-arm `holdTicks` on flat/zero steady cycles
+    // (`0 == 0`), which would otherwise pin post-burst headroom indefinitely.
+    if (instRateBps > prev) {
         uint64_t diff = instRateBps - prev;
         uint64_t add = (diff <= (UINT64_MAX / 3ULL))
                            ? ((diff * 3ULL) >> 2)
@@ -3017,7 +3020,7 @@ uint32_t HelixPolicy_ComputeMemBalancerBaseRegions(
             : 100ULL;
     uint64_t scaledPromo = (envPromoBps <= (UINT64_MAX / 1000ULL))
                                ? (envPromoBps * 1000ULL)
-                               : ((envPromoBps / 1000ULL) * 1000000ULL);
+                               : UINT64_MAX;
     uint64_t denom = (safeScan <= (UINT64_MAX / safeTarget))
                          ? (safeScan * safeTarget)
                          : UINT64_MAX;
@@ -3119,13 +3122,19 @@ uint32_t HelixPolicy_ComputeMemoryPressurePermille(uint32_t committedR,
                                                    uint32_t maxEffectiveR,
                                                    uint32_t freeR,
                                                    uint32_t reserveR) {
-    uint32_t cap = maxEffectiveR > committedR ? maxEffectiveR : committedR;
+    // Measure utilization against the active effective ceiling when set so
+    // tightening `softMaxCeiling` below `committedR` reports true pressure up
+    // to 1000 permille instead of diluting against oversized committed memory.
+    uint32_t cap = maxEffectiveR > 0U ? maxEffectiveR : committedR;
     if (cap == 0U) {
         return 0U;
     }
     uint32_t clampedFree = freeR > committedR ? committedR : freeR;
     uint32_t usedR = committedR - clampedFree;
-    uint32_t basePm = (uint32_t)(((uint64_t)usedR * 1000ULL) / (uint64_t)cap);
+    uint32_t basePm =
+        (usedR >= cap)
+            ? 1000U
+            : (uint32_t)(((uint64_t)usedR * 1000ULL) / (uint64_t)cap);
     if (basePm > 1000U) {
         basePm = 1000U;
     }
@@ -3199,8 +3208,11 @@ void HelixPolicy_UpdateYoungSurvivalMetricsElastic(
         &nextPeak);
 
     uint32_t streak = (ioCleanLowStreak != NULL) ? (*ioCleanLowStreak) : 0U;
+    // Allow 2-region micro-CSets (not just >= 4) so tight/small heaps whose
+    // Redline micro-CSet shrinks to 2-3 regions still snap back in 2 clean
+    // cycles once overload subsides.
     if (emergencyPinnedYoung == 0U && stalledMutators == 0U &&
-        csetCount >= 4U && prevYoungCount > 0ULL &&
+        csetCount >= 2U && prevYoungCount > 0ULL &&
         ((uint64_t)instPm * 2ULL) < prevPeak) {
         streak = (streak < UINT32_MAX) ? (streak + 1U) : UINT32_MAX;
         if (streak >= 2U) {
@@ -3227,6 +3239,64 @@ void HelixPolicy_UpdateYoungSurvivalMetricsElastic(
     if (outNextPeak != NULL) {
         *outNextPeak = nextPeak;
     }
+}
+
+uint64_t HelixPolicy_ComputeStallInclusiveTcpWorkNs(
+    uint64_t deltaGcCpuNs, uint64_t deltaStallNs, size_t activeMutators,
+    uint32_t effectiveCpuMilli) {
+    // Dimensionally exact stall-to-CPU-work mapping for
+    // `HelixPolicy_ComputeGcIntensityPermille`:
+    //   denomNs = deltaWallNs * min(mutCount * 1000, effCapMilli) / 1000.
+    // `deltaStallNs` is summed across all `mutCount` mutators, so its average
+    // per-mutator stall fraction `deltaStallNs / (mutCount * deltaWallNs)` maps
+    // into `denomNs` units via factor `min(mutMilli, effCapMilli) / mutMilli`
+    // (`1` on multi-core `mutCount <= effCores`; `effCapMilli / mutMilli` on
+    // fractional vCPU or oversubscribed hosts). Never double-divide by
+    // `mutCount`.
+    if (deltaStallNs == 0ULL) {
+        return deltaGcCpuNs;
+    }
+    uint32_t effCapMilli = helixClampCpuMilli(effectiveCpuMilli);
+    uint64_t mutCount = activeMutators > 0U ? (uint64_t)activeMutators : 1ULL;
+    if (mutCount > (uint64_t)HELIX_MAX_GC_THREADS) {
+        mutCount = (uint64_t)HELIX_MAX_GC_THREADS;
+    }
+    uint32_t mutMilli =
+        (uint32_t)(mutCount * (uint64_t)HELIX_CPU_MILLI_PER_CORE);
+    uint64_t scaledStallNs =
+        (mutMilli <= effCapMilli)
+            ? deltaStallNs
+            : helixMulDivFloorU64(deltaStallNs, (uint64_t)effCapMilli,
+                                  (uint64_t)mutMilli);
+    return (UINT64_MAX - deltaGcCpuNs < scaledStallNs)
+               ? UINT64_MAX
+               : (deltaGcCpuNs + scaledStallNs);
+}
+
+uint32_t HelixPolicy_ComputeRedlinePaceSlices(size_t allocBytes, uint32_t freeR,
+                                              uint32_t reserveR,
+                                              uint32_t consMarkPermille) {
+    // Byte-proportional Redline slow-path assist slice count in [1..8]:
+    // scales base slices in 32 KiB work units [1..4] by allocation/refill size,
+    // then doubles to [2..8] in deep Redline (`freeR <= 1.5 * reserveR`) or
+    // high consumption-to-mark ratio (`consMark >= 750` permille).
+    uint64_t bytes64 = (uint64_t)allocBytes;
+    uint64_t units = (bytes64 <= (UINT64_MAX - 32767ULL))
+                         ? ((bytes64 + 32767ULL) >> 15)
+                         : 4ULL;
+    if (units < 1ULL) {
+        units = 1ULL;
+    } else if (units > 4ULL) {
+        units = 4ULL;
+    }
+    uint64_t deepThresh = (uint64_t)reserveR + ((uint64_t)reserveR >> 1);
+    bool deepOrHeavy =
+        ((uint64_t)freeR <= deepThresh) || (consMarkPermille >= 750U);
+    uint64_t slices = deepOrHeavy ? (units << 1) : units;
+    if (slices > 8ULL) {
+        slices = 8ULL;
+    }
+    return (uint32_t)slices;
 }
 
 #endif // defined(SCALANATIVE_GC_HELIX)

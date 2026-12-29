@@ -48,6 +48,11 @@ struct HelixHeap;
 #define HELIX_STARTUP_BURST_FAST_BPS ((uint64_t)1024ULL << 20)
 #define HELIX_STARTUP_BURST_CAP_BYTES ((size_t)256U << 20)
 #define HELIX_STARTUP_BURST_DOUBLE_BYTES ((size_t)128U << 20)
+// Scale-invariant runtime burst threshold clamp: fast-attack +50% fires when
+// `youngAllocRateBps >= clamp(2 * committedBytes, 128 MiB/s, 2 GiB/s)`
+// (i.e. committed heap turns over in <= 500 ms across 64M/0.25c .. 64G/64c).
+#define HELIX_RUNTIME_BURST_FLOOR_BPS ((uint64_t)128ULL << 20)
+#define HELIX_RUNTIME_BURST_CEIL_BPS ((uint64_t)2048ULL << 20)
 // Evac-time-bounded nursery target wall duration on >= 4 GiB heaps (150 ms).
 #define HELIX_NURSERY_TARGET_EVAC_NS ((uint64_t)150000000ULL)
 // Bounded Linux MADV_COLLAPSE attempts per region.
@@ -67,22 +72,30 @@ typedef struct HelixMemoryController {
     _Atomic(uint32_t) softMaxCeilingRegions;
     _Atomic(uint32_t) targetIntensityPermille;
     _Atomic(size_t) explicitMaxYoungBytes;
-    uint64_t containerMemLimitBytes; // can exceed the address space
+    _Atomic(uint64_t) containerMemLimitBytes;
 
     // Closed-loop adaptive state (lock-free atomic reads from hot triggers).
     _Atomic(uint32_t) softMaxRegions;
     _Atomic(uint32_t) gcCpuIntensityPermille;
     _Atomic(uint32_t) freeHostMemPermille;
     _Atomic(uint64_t) lastHostMemProbeNs;
+    _Atomic(uint64_t) lastMemLimitProbeNs;
+    _Atomic(bool) memProbeBusy;
+    _Atomic(bool) hasCgroupMemCurrent;
     _Atomic(uint64_t) gcCpuTimeNs;
     _Atomic(uint64_t) lastControlWallNs;
     _Atomic(uint64_t) lastControlGcCpuNs;
     _Atomic(uint64_t) lastControlStallNs;
     _Atomic(bool) controlMetricsBusy;
     // Elastic square-wave pulse envelope & anti-windup PI state.
+    // `promoHoldTicks` and `allocHoldTicks` evolve independently so a quiet
+    // promotion stream never resets or double-decrements allocation hold ticks;
+    // `pulseHoldTicks` tracks their combined peak hold watermark.
     _Atomic(uint64_t) allocEnvRateBps;
     _Atomic(uint64_t) promoEnvRateBps;
     _Atomic(uint32_t) pulseHoldTicks;
+    _Atomic(uint32_t) promoHoldTicks;
+    _Atomic(uint32_t) allocHoldTicks;
     _Atomic(int32_t) piIntegralPermille;
     _Atomic(uint32_t) consMarkRingPm[4];
     _Atomic(uint32_t) consMarkRingIdx;
@@ -120,20 +133,22 @@ typedef struct HelixMemoryController {
     _Atomic(uint64_t) lastCpuQuotaProbeNs;
     _Atomic(uint64_t) lastOversubProbeNs;
     _Atomic(uint64_t) lastProcStatProbeNs;
+    _Atomic(int) rawAffinityProcs;
 
     // Cached read-only Linux cgroup & /proc fds (-1 when closed/unused; lazily
     // opened off the 22 us startup path and closed in Shutdown &
-    // AfterForkChild). `cgroupMemInitState`: 0=uninit, 1=probing, 2=published,
-    // 3=shutdown (acquire/release guards `containerMemLimitBytes`,
-    // `cgroupMemCurFd`, `cgroupMemStatFd`, and `cgroupMemIsV2`).
+    // AfterForkChild). CPU fds/fields are serialized by `cpuOversubBusy`;
+    // memory fds/fields are serialized by `memProbeBusy`.
+    // `cgroupMemInitState`: 0=uninit, 2=published, 3=shutdown.
     int cgroupCpuMaxFd;
     int cgroupCpuQuotaFd;
     int cgroupCpuPeriodFd;
     int cgroupCpuStatFd;
     int procStatFd;
+    int cgroupMemMaxFd;
+    int cgroupMemHighFd;
     int cgroupMemCurFd;
     int cgroupMemStatFd;
-    int rawAffinityProcs;
     bool cgroupCpuIsV2;
     bool cgroupCpuProbed;
     bool procStatProbed;
@@ -326,6 +341,13 @@ bool HelixMemoryControl_ParseLinuxProcStatSteal(const char *buf, size_t len,
 uint32_t HelixMemoryControl_ComputeQuotaCpuMilli(int affinityProcs,
                                                  uint32_t quotaCpuMilli,
                                                  bool hasQuota);
+uint32_t HelixMemoryControl_ComputeWindowsJobCpuMilli(uint32_t cpuRate,
+                                                      uint64_t totalSystemProcs,
+                                                      int affinityProcs);
+uint64_t HelixMemoryControl_SelectTightestMemLimit(uint64_t maxLimitBytes,
+                                                   bool hasMax,
+                                                   uint64_t highLimitBytes,
+                                                   bool hasHigh);
 uint32_t HelixMemoryControl_ComputeDeltaPermille(uint64_t deltaNum,
                                                  uint64_t deltaDen,
                                                  uint32_t capPermille);
@@ -349,6 +371,20 @@ bool HelixMemoryControl_ShouldBypassMuzzyPure(int muzzyDecayMode,
                                               uint32_t freeMemPermille);
 bool HelixMemoryControl_ShouldBypassMuzzyStage(uint32_t freeHostMemPermille,
                                                bool hasCgroupMemLimit);
+
+#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+// Root-parameterized Linux cgroup v2/v1 probers & streaming `memory.stat`
+// reader shared between production probes and deterministic C unit tests.
+bool HelixMemoryControl_ProbeLinuxCgroupMemAtRoots(
+    const char *v2Root, const char *v2Rel, const char *v1MemRoot,
+    const char *v1Rel, uint64_t *outLimitBytes, char *outDir, size_t outDirCap,
+    bool *outIsV2);
+uint32_t HelixMemoryControl_ProbeLinuxCgroupCpuAtRoots(
+    HelixMemoryController *mc, const char *v2Root, const char *v2Rel,
+    const char *const *v1CpuRoots, size_t v1CpuRootCount, const char *v1Rel,
+    int affinityProcs, bool *outHasBandwidthCap);
+bool HelixMemoryControl_ReadCgroupV2InactiveFileFd(int fd, uint64_t *outBytes);
+#endif
 
 // =============================================================================
 // Runtime Lifecycle & Control Hooks
@@ -412,6 +448,11 @@ bool HelixMemoryControl_HasActiveCgroupMemLimit(struct HelixHeap *heap);
 // Runtime policy query combining `GC_HELIX_MUZZY_DECAY` mode with active
 // container cgroup / host memory pressure.
 bool HelixMemoryControl_ShouldBypassMuzzyDecay(struct HelixHeap *heap);
+
+// Minimum free host/cgroup memory fraction (permille) required to keep
+// inter-pulse `pulseHoldTicks` valley headroom active (350 permille under an
+// active Linux cgroup memory limit, 240 permille on bare host).
+uint32_t HelixMemoryControl_PulseHoldFloorPermille(struct HelixHeap *heap);
 
 // Closed-loop post-GC & idle-tick controller updates (outside STW).
 void HelixMemoryControl_OnGcCycleEnd(struct HelixHeap *heap, bool isOldGc,

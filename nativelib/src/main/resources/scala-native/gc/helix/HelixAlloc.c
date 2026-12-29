@@ -816,7 +816,8 @@ static inline bool helix_hasRepeatedZeroReclaimOld(const HelixHeap *heap) {
                                 memory_order_acquire) >= 2U;
 }
 
-static inline void helix_maybePaceRedlineRefill(HelixHeap *heap) {
+static inline void helix_maybePaceRedlineRefill(HelixHeap *heap,
+                                                size_t allocBytes) {
     uint32_t commNow = HelixHeap_CommittedRegions(heap);
     uint32_t softCeil = HelixMemoryControl_SoftMaxCeiling(&heap->memCtrl);
     uint32_t maxEff = (softCeil > 0U && softCeil < heap->maxRegions)
@@ -829,11 +830,56 @@ static inline void helix_maybePaceRedlineRefill(HelixHeap *heap) {
     uint32_t freeNow =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
     uint32_t reserveR = HelixHeap_MinFreeReserveRegions(heap);
-    if (HelixPolicy_ClassifyPressureZone(freeNow, reserveR, reserveR, 0U) ==
+    if (HelixPolicy_ClassifyPressureZone(freeNow, reserveR, reserveR, 0U) !=
         HELIX_PRESSURE_REDLINE) {
-        // Bypass the 50% leaky-bucket cap strictly in Redline so 120%..200%
-        // bursts pace mutator slow-path refills 1:1 with concurrent reclaim.
-        (void)HelixAssist_PaceRedlineSlowPath(heap, 2U);
+        return;
+    }
+    uint32_t consMarkPm = 250U;
+    if (atomic_load_explicit(&heap->memCtrl.consMarkRingIdx,
+                             memory_order_relaxed) > 0U) {
+        consMarkPm = HelixPolicy_RollingMax4U32(
+            atomic_load_explicit(&heap->memCtrl.consMarkRingPm[0],
+                                 memory_order_relaxed),
+            atomic_load_explicit(&heap->memCtrl.consMarkRingPm[1],
+                                 memory_order_relaxed),
+            atomic_load_explicit(&heap->memCtrl.consMarkRingPm[2],
+                                 memory_order_relaxed),
+            atomic_load_explicit(&heap->memCtrl.consMarkRingPm[3],
+                                 memory_order_relaxed));
+    }
+    uint32_t targetSlices = HelixPolicy_ComputeRedlinePaceSlices(
+        allocBytes, freeNow, reserveR, consMarkPm);
+    // Bypass the 50% leaky-bucket cap strictly in Redline so 120%..200%
+    // bursts pace mutator slow-path refills proportionally with reclaim.
+    uint32_t done = HelixAssist_PaceRedlineSlowPath(heap, targetSlices);
+    if (done > 0U) {
+        return;
+    }
+    // Single-core / fractional-vCPU (0.25c..1.0c) or inter-gate deep Redline
+    // fallback: when Law 5 rightly prohibits concurrent copy-assist on a
+    // saturated <= 1c CPU (or GC is between assist windows) and `freeNow` is in
+    // the lower half of Redline (`<= 1.5 * reserveR`), yield the CPU cleanly in
+    // `Unmanaged` state for up to 100 us on `bgDoneCond` (0 us TTSP overhead,
+    // wakes immediately on GC progress).
+    uint32_t deepThresh = reserveR + (reserveR >> 1);
+    if (freeNow <= deepThresh &&
+        !UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                       memory_order_acquire) ||
+                  atomic_load_explicit(&HelixSynchronizer_ttspActive,
+                                       memory_order_acquire)) &&
+        (atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
+         atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ||
+         atomic_load_explicit(&heap->bgOldRunning, memory_order_acquire))) {
+        MutatorThread *self = currentMutatorThread;
+        if (self != NULL &&
+            atomic_load_explicit(&self->state, memory_order_relaxed) ==
+                GC_MutatorThreadState_Managed) {
+            bool paceUnmanaged = false;
+            helix_stallEnterUnmanaged(self, &paceUnmanaged);
+            helix_waitBgProgressSliceUnmanaged(heap, 100000ULL, 0U,
+                                               freeNow + 1U);
+            helix_stallLeaveUnmanaged(self, &paceUnmanaged);
+        }
     }
 }
 
@@ -1997,9 +2043,13 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         uint64_t humEntryFull =
             atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
         uint64_t humEntryOldTarget = helix_computeEntryOldTarget(heap);
+        uint64_t humLastReclaimEpoch = atomic_load_explicit(
+            &heap->reclaimProgressEpoch, memory_order_acquire);
+        uint32_t humProgressBudget = 64U;
         // Before any memory is claimed: a collection that starts in here has
         // no way to see a block that only this C frame knows about.
         HelixCollector_CheckTriggers(heap);
+        helix_maybePaceRedlineRefill(heap, alignedSize);
         uint32_t humMaxActiveStalls =
             HelixPolicy_ComputeMaxActiveStalls(atomic_load_explicit(
                 &heap->activeYoungPool.stripeCount, memory_order_acquire));
@@ -2024,6 +2074,19 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                 if (head != NULL) {
                     return (void *)HelixRegion_Base(
                         heap->heapBase, heap->regionShift, head->id);
+                }
+            }
+            uint64_t curHumReclaimEpoch = atomic_load_explicit(
+                &heap->reclaimProgressEpoch, memory_order_acquire);
+            if (curHumReclaimEpoch > humLastReclaimEpoch &&
+                humProgressBudget > 0U) {
+                humProgressBudget--;
+                humLastReclaimEpoch = curHumReclaimEpoch;
+                if (activeGcStalls > 0U) {
+                    activeGcStalls--;
+                }
+                if (attempt > 0U) {
+                    attempt--;
                 }
             }
             bool gcRunning = helix_isGcActiveOrOldPending(heap);
@@ -2121,10 +2184,18 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
             }
             lastTry = HelixHeap_AllocHumongousRegionsEx(heap, span, false);
         }
-        for (int waitRound = 0;
-             waitRound < 4 && lastTry == NULL &&
-             !canMutatorDipIntoEvacReserve(heap, humFullsObserved);
-             waitRound++) {
+        for (int waitRound = 0; waitRound < 8 && lastTry == NULL; waitRound++) {
+            if (canMutatorDipIntoEvacReserve(heap, humFullsObserved)) {
+                lastTry = helix_allocHumongousRegionsMode(
+                    heap, span, HELIX_RESERVE_MUTATOR_DIP);
+                if (lastTry != NULL) {
+                    break;
+                }
+            }
+            if (waitRound >= 4 &&
+                canMutatorDipIntoEvacReserve(heap, humFullsObserved)) {
+                break;
+            }
             uint64_t curFull =
                 atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
             handleAllocationStall(heap, span, curFull, false);
@@ -2264,7 +2335,7 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
             &heap->reclaimProgressEpoch, memory_order_acquire);
         uint32_t medProgressBudget = 64U;
         HelixCollector_CheckTriggers(heap);
-        helix_maybePaceRedlineRefill(heap);
+        helix_maybePaceRedlineRefill(heap, alignedSize);
         uint32_t medStalls = 0U;
         bool medForcedOld = false;
         int medFullsObserved = 0;
@@ -2454,7 +2525,7 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         atomic_load_explicit(&heap->reclaimProgressEpoch, memory_order_acquire);
     uint32_t smallProgressBudget = 64U;
     HelixCollector_CheckTriggers(heap);
-    helix_maybePaceRedlineRefill(heap);
+    helix_maybePaceRedlineRefill(heap, baseRefill);
 
     uint32_t smallStalls = 0U;
     bool smallForcedOld = false;
@@ -2762,7 +2833,7 @@ static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize,
         atomic_load_explicit(&heap->reclaimProgressEpoch, memory_order_acquire);
     uint32_t pinProgressBudget = 64U;
     HelixCollector_CheckTriggers(heap);
-    helix_maybePaceRedlineRefill(heap);
+    helix_maybePaceRedlineRefill(heap, alignedSize);
     uint32_t pinStalls = 0U;
     bool pinForcedOld = false;
     int pinFullsObserved = 0;
@@ -3022,7 +3093,7 @@ static void *allocRawPtrBoxMemory(HelixHeap *heap, size_t alignedSize) {
         atomic_load_explicit(&heap->reclaimProgressEpoch, memory_order_acquire);
     uint32_t rawProgressBudget = 64U;
     HelixCollector_CheckTriggers(heap);
-    helix_maybePaceRedlineRefill(heap);
+    helix_maybePaceRedlineRefill(heap, alignedSize);
     uint32_t stalls = 0U;
     bool rawForcedOld = false;
     int fullsObserved = 0;
