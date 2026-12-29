@@ -5,8 +5,10 @@ import org.junit.Assume._
 import org.junit.Test
 
 import scala.scalanative.annotation.nooptimize
+import scala.scalanative.concurrent.atomic._
+import scala.scalanative.libc.stdatomic
 import scala.scalanative.meta.LinktimeInfo
-import scala.scalanative.runtime.{GC, Intrinsics, ObjectArray, RawPtr, ffi}
+import scala.scalanative.runtime.{GC, Intrinsics, ObjectArray, RawPtr, fromRawPtr}
 
 object RawReferenceStoreTest {
   final class Payload(val x: Long, val y: Long)
@@ -112,9 +114,9 @@ object RawReferenceStoreTest {
     val witness = Intrinsics.castObjectToRawPtr(new Payload(v, ~v.toLong))
     Intrinsics.storeRawPtr(atomicSlot, witness)
     val swapped =
-      ffi.stdatomic.atomic_compare_exchange_intptr(
-        atomicSlot,
-        expectedSlot,
+      stdatomic.atomic_compare_exchange_strong[scala.scalanative.unsafe.Ptr[Byte]](
+        fromRawPtr[scala.scalanative.unsafe.Ptr[Byte]](atomicSlot),
+        fromRawPtr[scala.scalanative.unsafe.Ptr[Byte]](expectedSlot),
         null
       )
     assertFalse(swapped)
@@ -132,9 +134,32 @@ object RawReferenceStoreTest {
     val witness = Intrinsics.castObjectToRawPtr(new Payload(v, ~v.toLong))
     Intrinsics.storeRawPtr(atomicSlot, witness)
     val swapped =
-      ffi.stdatomic.atomic_compare_exchange_ref(atomicSlot, expectedSlot, null)
+      stdatomic.atomic_compare_exchange_strong_ref[AnyRef](
+        fromRawPtr[AnyRef](atomicSlot),
+        fromRawPtr[AnyRef](expectedSlot),
+        null
+      )
     assertFalse(swapped)
     Intrinsics.storeRawPtr(atomicSlot, null)
+  }
+
+  @noinline @nooptimize def fillNirAtomicOps(
+      array: Array[AnyRef],
+      i: Int,
+      v: Int
+  ): Unit = {
+    val payload = new Payload(v, ~v.toLong)
+    (i & 3) match {
+      case 0 => array(i).atomic.store(payload, MemoryOrder.Release)
+      case 1 =>
+        val _ = array(i).atomic.exchange(payload, MemoryOrder.AcqRel)
+      case 2 =>
+        val cur = array(i).atomic.load(MemoryOrder.Acquire)
+        assertTrue(array(i).atomic.compareAndSet(cur, payload))
+      case _ =>
+        val cur = array(i).atomic.load(MemoryOrder.Relaxed)
+        assertSame(cur, array(i).atomic.compareAndExchange(cur, payload))
+    }
   }
 
   @noinline @nooptimize def churn(count: Int): Long = {
@@ -210,6 +235,11 @@ class RawReferenceStoreTest {
       LinktimeInfo.isCompressedRefsEnabled
     )
     verifyStoreSurvives(fillFailedCasRef)
+  }
+
+  @Test def referencesStoredThroughNirAtomicsSurvive(): Unit = {
+    assumeFalse("requires a collecting GC", LinktimeInfo.gc.isNone)
+    verifyStoreSurvives(fillNirAtomicOps)
   }
 
   private def verifyStoreSurvives(

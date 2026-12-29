@@ -2,12 +2,12 @@ package scala.scalanative
 package runtime
 
 import scala.scalanative.annotation.alwaysinline
+import scala.scalanative.concurrent.AtomicInt
+import scala.scalanative.concurrent.atomic.MemoryOrder
 import scala.scalanative.meta.LinktimeInfo.{
   is32BitPlatform, isCompactObjectHeadersEnabled, isMultithreadingEnabled
 }
 import scala.scalanative.runtime.Intrinsics._
-import scala.scalanative.runtime.ffi.stdatomic._
-import scala.scalanative.runtime.ffi.stdatomic.memory_order._
 
 /** Helix GC inline runtime helpers extracted from shared `nativelib` classes
  *  (`_Object`, `BasicMonitor`, `LockStack`) to keep upstream runtime diffs
@@ -28,39 +28,42 @@ private[runtime] object HelixRuntime {
       initialRef: RawPtr
   ): RawPtr = {
     var ref = initialRef
-    var cur = atomic_load_int(ref, memory_order_acquire)
+    var cur = atomicLoadInt(ref, MemoryOrder.Acquire)
     var looping = (cur & ForwardingTag) == ForwardingTag
     while (looping) {
       if (cur == EvacSyncTag) {
         NativeThread.onSpinWait()
-        cur = atomic_load_int(ref, memory_order_acquire)
+        cur = atomicLoadInt(ref, MemoryOrder.Acquire)
         looping = (cur & ForwardingTag) == ForwardingTag
       } else {
         val objPtr = elemRawPtr(
           ref,
           castIntToRawSize(-MemoryLayout.Object.LockWordOffset)
         )
-        val hdr = atomic_load_intptr(objPtr, memory_order_acquire)
+        // PITFALL: Read the object header word as RawSize (integer), never
+        // RawPtr, because a sealed From-Space header carries the 0b11
+        // forwarding tag and must not pass through a pointer LVB.
+        val hdr = atomicLoadRawSize(objPtr, MemoryOrder.Acquire)
         if (is32BitPlatform) {
-          val h32 = castRawPtrToInt(hdr)
+          val h32 = castRawSizeToInt(hdr)
           if ((h32 & ForwardingTag) == ForwardingTag) {
             ref = elemRawPtr(
               castIntToRawPtr(h32 & ~ForwardingTag),
               castIntToRawSize(MemoryLayout.Object.LockWordOffset)
             )
-            cur = atomic_load_int(ref, memory_order_acquire)
+            cur = atomicLoadInt(ref, MemoryOrder.Acquire)
             looping = (cur & ForwardingTag) == ForwardingTag
           } else {
             looping = false
           }
         } else {
-          val h64 = castRawPtrToLong(hdr)
+          val h64 = castRawSizeToLong(hdr)
           if ((h64 & 3L) == 3L) {
             ref = elemRawPtr(
               castLongToRawPtr(h64 & ~3L),
               castIntToRawSize(MemoryLayout.Object.LockWordOffset)
             )
-            cur = atomic_load_int(ref, memory_order_acquire)
+            cur = atomicLoadInt(ref, MemoryOrder.Acquire)
             looping = (cur & ForwardingTag) == ForwardingTag
           } else {
             looping = false
@@ -75,10 +78,10 @@ private[runtime] object HelixRuntime {
       initialRef: RawPtr
   ): Int = {
     var ref = resolveSeparateLockWordRefSlow(initialRef)
-    var cur = atomic_load_int(ref, memory_order_acquire)
+    var cur = atomicLoadInt(ref, MemoryOrder.Acquire)
     while ((cur & ForwardingTag) == ForwardingTag) {
       ref = resolveSeparateLockWordRefSlow(ref)
-      cur = atomic_load_int(ref, memory_order_acquire)
+      cur = atomicLoadInt(ref, MemoryOrder.Acquire)
     }
     cur
   }
@@ -90,12 +93,12 @@ private[runtime] object HelixRuntime {
    */
   @alwaysinline def identityHashCode(ptr: RawPtr): Int =
     if (isCompactObjectHeadersEnabled || isMultithreadingEnabled) {
-      val lw = atomic_load_int(
+      val lw = atomicLoadInt(
         elemRawPtr(
           ptr,
           castIntToRawSize(MemoryLayout.Object.IdentityHashWordOffset)
         ),
-        memory_order_relaxed
+        MemoryOrder.Relaxed
       )
       val h = lw >>> 3
       if (h != 0 && (lw & 0x3) != 0x3) h
@@ -109,12 +112,12 @@ private[runtime] object HelixRuntime {
    */
   @alwaysinline def identityHashCodeAcquire(ptr: RawPtr): Int =
     if (isCompactObjectHeadersEnabled || isMultithreadingEnabled) {
-      val lw = atomic_load_int(
+      val lw = atomicLoadInt(
         elemRawPtr(
           ptr,
           castIntToRawSize(MemoryLayout.Object.IdentityHashWordOffset)
         ),
-        memory_order_acquire
+        MemoryOrder.Acquire
       )
       val h = lw >>> 3
       if (h != 0 && (lw & 0x3) != 0x3) h
@@ -132,8 +135,7 @@ private[runtime] object HelixRuntime {
       state: Int
   ): Unit = {
     var targetRef = lockWordRef
-    var cur = atomic_load_int(targetRef, memory_order_relaxed)
-    val expectedPtr = stackalloc[Int]()
+    var cur = atomicLoadInt(targetRef, MemoryOrder.Relaxed)
     var done = false
     while (!done) {
       val redirected =
@@ -141,14 +143,14 @@ private[runtime] object HelixRuntime {
         else (cur & ForwardingTag) == ForwardingTag
       if (redirected) {
         targetRef = resolveSeparateLockWordRefSlow(targetRef)
-        cur = atomic_load_int(targetRef, memory_order_acquire)
+        cur = atomicLoadInt(targetRef, MemoryOrder.Acquire)
       } else {
         val next = (cur & ~stateMask) | state
-        storeInt(expectedPtr, cur)
-        if (atomic_compare_exchange_int(targetRef, expectedPtr, next))
+        val actual = new AtomicInt(targetRef).compareAndExchange(cur, next)
+        if (actual == cur)
           done = true
         else
-          cur = loadInt(expectedPtr)
+          cur = actual
       }
     }
   }
@@ -163,8 +165,7 @@ private[runtime] object HelixRuntime {
       state: Int
   ): Boolean = {
     var targetRef = lockWordRef
-    val expectedPtr = stackalloc[Int]()
-    var cur = atomic_load_int(targetRef, memory_order_relaxed)
+    var cur = atomicLoadInt(targetRef, MemoryOrder.Relaxed)
     var done = false
     var succeeded = false
     while (!done) {
@@ -173,21 +174,18 @@ private[runtime] object HelixRuntime {
         else (cur & ForwardingTag) == ForwardingTag
       if (redirected) {
         targetRef = resolveSeparateLockWordRefSlow(targetRef)
-        cur = atomic_load_int(targetRef, memory_order_acquire)
+        cur = atomicLoadInt(targetRef, MemoryOrder.Acquire)
       } else if ((cur & stateMask) != expected) {
         done = true
       } else {
         val hashBits = cur & ~stateMask
-        storeInt(expectedPtr, cur)
-        if (atomic_compare_exchange_int(
-              targetRef,
-              expectedPtr,
-              hashBits | state
-            )) {
+        val actual =
+          new AtomicInt(targetRef).compareAndExchange(cur, hashBits | state)
+        if (actual == cur) {
           succeeded = true
           done = true
         } else {
-          cur = loadInt(expectedPtr)
+          cur = actual
         }
       }
     }

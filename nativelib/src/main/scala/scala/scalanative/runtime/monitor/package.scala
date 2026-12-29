@@ -1,10 +1,9 @@
 package scala.scalanative.runtime
 
 import scala.scalanative.annotation.alwaysinline
+import scala.scalanative.concurrent.atomic._
 import scala.scalanative.meta.LinktimeInfo
 import scala.scalanative.runtime.Intrinsics._
-import scala.scalanative.runtime.ffi.stdatomic._
-import scala.scalanative.runtime.ffi.stdatomic.memory_order._
 
 package object monitor {
 
@@ -51,7 +50,7 @@ package object monitor {
 
     /** Atomic read of the lock word at `ref`. */
     @alwaysinline def load(ref: RawPtr): LockWord = {
-      val w = atomic_load_int(ref, memory_order_acquire)
+      val w = Intrinsics.atomicLoadInt(ref, MemoryOrder.Acquire)
       if (!LinktimeInfo.isCompactObjectHeadersEnabled &&
           LinktimeInfo.gc.isHelix) {
         if ((w & Tag.Mask) == Tag.Forwarding)

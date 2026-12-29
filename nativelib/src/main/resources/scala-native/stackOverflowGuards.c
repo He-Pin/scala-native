@@ -623,8 +623,7 @@ void scalanative_StackOverflowGuards_close() {
         stack_t disabled;
         memset(&disabled, 0, sizeof(disabled));
         disabled.ss_flags = SS_DISABLE;
-        // Darwin XNU validates `ss_size >= MINSIGSTKSZ` before honoring
-        // `SS_DISABLE`, returning `ENOMEM` when `ss_size == 0`.
+        // Darwin rejects SS_DISABLE with ENOMEM unless ss_size >= MINSIGSTKSZ.
         disabled.ss_size = currentThreadInfo.signalHandlerStackSize > 0
                                ? currentThreadInfo.signalHandlerStackSize
                                : sigHandlerStackSize();

@@ -419,7 +419,7 @@ uint64_t HelixCompressedRefs_SurvivingRadixBytes(const HelixHeap *heap) {
 NOINLINE void *scalanative_GC_helix_atomic_load_ref(void *slot, int order) {
     memory_order ord = HelixBarrier_DecodeMemoryOrder(order);
     if (ord == memory_order_release || ord == memory_order_acq_rel) {
-        ord = memory_order_acquire;
+        ord = memory_order_seq_cst;
     }
     void *val = (void *)HelixSlot_Load(slot, false, ord);
     if (UNLIKELY(atomic_load_explicit(
@@ -437,7 +437,7 @@ NOINLINE void scalanative_GC_helix_atomic_store_ref(void *slot, void *val,
     memory_order ord = HelixBarrier_DecodeMemoryOrder(order);
     if (ord == memory_order_acquire || ord == memory_order_consume ||
         ord == memory_order_acq_rel) {
-        ord = memory_order_release;
+        ord = memory_order_seq_cst;
     }
     if (UNLIKELY(atomic_load_explicit(
                      (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,

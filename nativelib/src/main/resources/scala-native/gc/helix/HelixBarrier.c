@@ -1601,9 +1601,23 @@ scalanative_GC_helix_register_raw_ptr_owner(void *obj) {
 // Atomic CAS Wrapper (prevents spurious CAS failures against stale CSet refs)
 // =============================================================================
 memory_order HelixBarrier_DecodeMemoryOrder(int order) {
-    if (order < 0)
+    // Keep in sync with `nir.MemoryOrder.Value` /
+    // `scala.scalanative.concurrent.atomic.MemoryOrder` (0..5).
+    switch (order) {
+    case 0:
+        return memory_order_relaxed;
+    case 1:
+        return memory_order_consume;
+    case 2:
+        return memory_order_acquire;
+    case 3:
+        return memory_order_release;
+    case 4:
+        return memory_order_acq_rel;
+    case 5:
+    default:
         return memory_order_seq_cst;
-    return (memory_order)order;
+    }
 }
 
 memory_order HelixBarrier_SanitizeFailOrder(memory_order order) {
