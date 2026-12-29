@@ -7,7 +7,7 @@ import org.junit.Assert._
 import org.junit.Test
 
 import scala.scalanative.meta.LinktimeInfo
-import scala.scalanative.runtime.{GC, GCDiagnostics, Intrinsics}
+import scala.scalanative.runtime.{GC, GCDiagnostics, Intrinsics, NativeThread}
 import scala.scalanative.unsafe._
 import scala.scalanative.unsigned._
 
@@ -34,6 +34,19 @@ class HelixInteropPinStableRefTest {
       fail("Expected explicitPinnedRegions support on Helix GC")
       null
     }
+
+  /** Ids and names of the platform threads that run now. Each one pins its
+   *  `NativeThread` until it ends.
+   */
+  private def runningThreads(): Map[Long, String] = {
+    var res = Map.empty[Long, String]
+    val it = NativeThread.Registry.aliveThreadsIterator
+    while (it.hasNext()) {
+      val thread = it.next().thread
+      res = res.updated(thread.threadId(), thread.getName())
+    }
+    res
+  }
 
   private def allocateChurn(iters: Int): Long = {
     var acc = 0L
@@ -342,6 +355,7 @@ class HelixInteropPinStableRefTest {
         System.gc()
         Some(explicitPins())
       } else None
+    val oldThreads = runningThreads().keySet
 
     runMultiBlockAndMtStress()
     scrubStack()
@@ -352,23 +366,29 @@ class HelixInteropPinStableRefTest {
       // zero leaked permanent or transient scoped pinned regions heap-wide.
       // A joined thread still holds its permanently pinned NativeThread until
       // the OS thread has run to its end, so give it time. A leaked pin stays.
+      // Thread pools of tests that ran before can start threads meanwhile, and
+      // each of these may pin one more region.
       val base = baselinePins.get
+      var newThreads = Map.empty[Long, String]
+      def allowed = base.permanentRegions + newThreads.size
       var after = explicitPins()
       var attempt = 0
       while (attempt == 0 ||
-          (attempt < 50 && after.permanentRegions > base.permanentRegions)) {
+          (attempt < 50 && after.permanentRegions > allowed)) {
         if (attempt > 0) Thread.sleep(10L)
         allocateChurn(2048)
         scrubStack()
         System.gc()
         System.gc()
         after = explicitPins()
+        newThreads = runningThreads().filter(t => !oldThreads.contains(t._1))
         attempt += 1
       }
       assertTrue(
         s"StableRef + usePinned leaked permanent pinned regions: " +
-          s"before=${base.permanentRegions} after=${after.permanentRegions}",
-        after.permanentRegions <= base.permanentRegions
+          s"before=${base.permanentRegions} after=${after.permanentRegions} " +
+          s"new threads=${newThreads.values.mkString("[", ", ", "]")}",
+        after.permanentRegions <= allowed
       )
       assertEquals(
         "StableRef + usePinned leaked scoped transient pinned regions",
