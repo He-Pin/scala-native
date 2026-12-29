@@ -134,6 +134,7 @@ typedef struct HelixMemoryController {
     _Atomic(uint64_t) lastOversubProbeNs;
     _Atomic(uint64_t) lastProcStatProbeNs;
     _Atomic(int) rawAffinityProcs;
+    _Atomic(int) nprocsCapProcs;
 
     // Cached read-only Linux cgroup & /proc fds (-1 when closed/unused; lazily
     // opened off the 22 us startup path and closed in Shutdown &
@@ -353,6 +354,8 @@ uint32_t HelixMemoryControl_ComputeDeltaPermille(uint64_t deltaNum,
                                                  uint32_t capPermille);
 size_t HelixMemoryControl_ComputeContainerHeapLimit(
     size_t hostMemBytes, uint64_t cgroupMemLimitBytes, bool hasCgroupLimit);
+uint32_t HelixMemoryControl_ComputeContainerHeapLimit32(
+    uint32_t hostMemBytes32, uint64_t cgroupMemLimitBytes, bool hasCgroupLimit);
 int HelixMemoryControl_ClampThreadsToCpuQuota(int affinityProcs,
                                               double cpuQuotaCores,
                                               bool hasQuota);
@@ -379,6 +382,9 @@ bool HelixMemoryControl_ProbeLinuxCgroupMemAtRoots(
     const char *v2Root, const char *v2Rel, const char *v1MemRoot,
     const char *v1Rel, uint64_t *outLimitBytes, char *outDir, size_t outDirCap,
     bool *outIsV2);
+bool HelixMemoryControl_RefreshLinuxCgroupMemAtRoots(
+    struct HelixHeap *heap, const char *v2Root, const char *v2Rel,
+    const char *v1MemRoot, const char *v1Rel, uint64_t nowNs);
 uint32_t HelixMemoryControl_ProbeLinuxCgroupCpuAtRoots(
     HelixMemoryController *mc, const char *v2Root, const char *v2Rel,
     const char *const *v1CpuRoots, size_t v1CpuRootCount, const char *v1Rel,
