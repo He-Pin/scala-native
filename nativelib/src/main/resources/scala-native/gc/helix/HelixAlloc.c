@@ -562,46 +562,54 @@ void HelixHeap_UndoCopy(HelixHeap *heap, HelixAllocBuffer *plab, void *copy,
     }
 }
 
+// Give the unused tail `[cursor, limit)` of a claimed slice back to its region.
+// Only possible while the slice is still the last one of the region: the CAS
+// fails, and the tail stays unused, once another thread has claimed the memory
+// behind `limit`. Lowering `r->top` below such a claim would hand out (and
+// zero) memory that is in use.
+static void helixReturnSliceTail(HelixHeap *heap, uint32_t regionId,
+                                 uintptr_t cursor, uintptr_t limit) {
+    uintptr_t alignedCursor =
+        Helix_AlignUp(cursor, HELIX_ALLOC_BITMAP_WORD_BYTES);
+    if (alignedCursor >= limit) {
+        return;
+    }
+    HelixRegion *r = &heap->regions[regionId];
+    if (atomic_load_explicit(&r->state, memory_order_acquire) ==
+        HELIX_REGION_FREE) {
+        return;
+    }
+    uintptr_t minTop = atomic_load_explicit(&r->tams, memory_order_acquire);
+    if (atomic_load_explicit(&heap->oldGroupEvacActive, memory_order_acquire) &&
+        HelixHeap_HasOldMetadata(heap) &&
+        heap->oldPhase4YoungLimitOff != NULL) {
+        uintptr_t p4Lim =
+            HelixRegion_Base(heap->heapBase, heap->regionShift, regionId) +
+            (uintptr_t)atomic_load_explicit(
+                &heap->oldPhase4YoungLimitOff[regionId], memory_order_acquire);
+        if (p4Lim > minTop) {
+            minTop = p4Lim;
+        }
+    }
+    if (alignedCursor < minTop) {
+        return;
+    }
+    // Record the full claimed limit as potentially dirty BEFORE rolling r->top
+    // back, so any speculative memcpy rolled back via HelixHeap_UndoCopy is
+    // guaranteed to be zeroed if this region is later recycled as
+    // HELIX_REGION_YOUNG.
+    helixRegionRaiseDirtyLimit(r, limit);
+    uintptr_t expected = limit;
+    atomic_compare_exchange_strong_explicit(&r->top, &expected, alignedCursor,
+                                            memory_order_acq_rel,
+                                            memory_order_relaxed);
+}
+
 void HelixHeap_RetirePlab(HelixHeap *heap, HelixAllocBuffer *plab) {
     if (plab == NULL)
         return;
     if (plab->regionId != UINT32_MAX && plab->cursor < plab->limit) {
-        uintptr_t alignedCursor =
-            Helix_AlignUp(plab->cursor, HELIX_ALLOC_BITMAP_WORD_BYTES);
-        if (alignedCursor < plab->limit) {
-            HelixRegion *r = &heap->regions[plab->regionId];
-            if (atomic_load_explicit(&r->state, memory_order_acquire) !=
-                HELIX_REGION_FREE) {
-                uintptr_t minRetireTop =
-                    atomic_load_explicit(&r->tams, memory_order_acquire);
-                if (atomic_load_explicit(&heap->oldGroupEvacActive,
-                                         memory_order_acquire) &&
-                    HelixHeap_HasOldMetadata(heap) &&
-                    heap->oldPhase4YoungLimitOff != NULL) {
-                    uintptr_t p4Lim =
-                        HelixRegion_Base(heap->heapBase, heap->regionShift,
-                                         plab->regionId) +
-                        (uintptr_t)atomic_load_explicit(
-                            &heap->oldPhase4YoungLimitOff[plab->regionId],
-                            memory_order_acquire);
-                    if (p4Lim > minRetireTop) {
-                        minRetireTop = p4Lim;
-                    }
-                }
-                if (alignedCursor >= minRetireTop) {
-                    // Record the full claimed PLAB limit as potentially dirty
-                    // BEFORE rolling r->top back, so any speculative memcpy
-                    // rolled back via HelixHeap_UndoCopy is guaranteed to be
-                    // zeroed if this region is later recycled as
-                    // HELIX_REGION_YOUNG.
-                    helixRegionRaiseDirtyLimit(r, plab->limit);
-                    uintptr_t expected = plab->limit;
-                    atomic_compare_exchange_strong_explicit(
-                        &r->top, &expected, alignedCursor, memory_order_acq_rel,
-                        memory_order_relaxed);
-                }
-            }
-        }
+        helixReturnSliceTail(heap, plab->regionId, plab->cursor, plab->limit);
     }
     plab->cursor = 0;
     plab->limit = 0;
@@ -1588,12 +1596,12 @@ __attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap) {
     void *error = scalanative_createOutOfMemoryError();
     MutatorThread *self = currentMutatorThread;
     if (self != NULL && self->tlab.regionId == rId && rId != UINT32_MAX) {
-        HelixRegion *r = &heap->regions[rId];
+        // Creating the error can run a collection, after which this region is
+        // an ordinary young region that other threads allocate from too.
         uintptr_t trueLim = self->tlabSampleEnd > self->tlab.limit
                                 ? self->tlabSampleEnd
                                 : self->tlab.limit;
-        helixRegionRaiseDirtyLimit(r, trueLim);
-        atomic_store_explicit(&r->top, self->tlab.cursor, memory_order_release);
+        helixReturnSliceTail(heap, rId, self->tlab.cursor, trueLim);
         HelixMutatorThread_FlushTlabMetrics(self);
         self->tlab.regionId = UINT32_MAX;
     }

@@ -1665,6 +1665,17 @@ NOINLINE void test_pr5766_lockfree_mutator_admit(void) {
 // =============================================================================
 // Test 14: PR #5792 Cache-Line Alignment, Lazy Startup, WorkStack Split & OOM
 // =============================================================================
+static uintptr_t oomOtherSlice = 0;
+
+// What another thread's refill does: claim the memory behind the slice that
+// this thread allocates from.
+static void claimSliceBehindOwnBuffer(void) {
+    HelixRegion *r = &helixHeap.regions[currentMutatorThread->tlab.regionId];
+    oomOtherSlice = atomic_fetch_add(&r->top, HELIX_ALLOC_BITMAP_WORD_BYTES);
+    HelixBitmap_SetAtomic(&helixHeap.allocBitmap,
+                          HelixHeap_GranuleIndex(&helixHeap, oomOtherSlice));
+}
+
 NOINLINE void test_pr5792_alignment_workstack_and_recoverable_oom(void) {
     printf("[Test 14] PR #5792 Cache-Line Isolation, Lazy Init, Half-Chunk "
            "WorkStack & Recoverable OOM...\n");
@@ -1793,6 +1804,29 @@ NOINLINE void test_pr5792_alignment_workstack_and_recoverable_oom(void) {
     assert(!atomic_load(&helixHeap.emergencyClaimed));
     TestNode *afterOom = allocNode(990001ULL);
     verifyNode(afterOom, 990001ULL);
+
+    // (d) Another thread allocates from the same region while the error is
+    //     created. Giving back the unused end of the slice must not take the
+    //     memory of that thread back with it:
+    oomCatchBuf = &env;
+    oomCaughtError = NULL;
+    oomCaughtWasFallback = true;
+    oomOtherSlice = 0;
+    oomWhileCreatingError = claimSliceBehindOwnBuffer;
+    if (setjmp(env) == 0) {
+        HelixHeap_ThrowOutOfMemory(&helixHeap);
+        assert(!"HelixHeap_ThrowOutOfMemory should not return");
+    }
+    oomWhileCreatingError = NULL;
+    oomCatchBuf = NULL;
+    assert(!oomCaughtWasFallback);
+    assert(oomOtherSlice != 0);
+    uint32_t sharedId = HelixHeap_RegionIndex(&helixHeap, oomOtherSlice);
+    assert(sharedId ==
+           HelixHeap_RegionIndex(&helixHeap, (uintptr_t)oomCaughtError));
+    assert(atomic_load(&helixHeap.regions[sharedId].top) ==
+           oomOtherSlice + HELIX_ALLOC_BITMAP_WORD_BYTES);
+    scalanative_GC_collect();
 
     printf("  PASS (align=%dB, 0-GC lazy init, half-chunk split %d/%d, "
            "recoverable OOM + reserve refill + fallback)\n",

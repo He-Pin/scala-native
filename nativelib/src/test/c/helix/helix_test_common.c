@@ -160,6 +160,7 @@ size_t scalanative_page_size(void) { return 16384; }
 SN_ThreadLocal jmp_buf *oomCatchBuf = NULL;
 SN_ThreadLocal void *oomCaughtError = NULL;
 SN_ThreadLocal bool oomCaughtWasFallback = false;
+void (*oomWhileCreatingError)(void) = NULL;
 uint64_t mockFallbackOomSentinel = 0xFA11BAC000000001ULL;
 
 Rtti *nodeRtti = NULL;
@@ -169,6 +170,9 @@ void *scalanative_createOutOfMemoryError(void) {
     // emergency OOM reserve TLAB!
     void *errObj = scalanative_GC_alloc_small(nodeRtti, 64);
     assert(errObj != NULL);
+    if (oomWhileCreatingError != NULL) {
+        oomWhileCreatingError();
+    }
     return errObj;
 }
 
