@@ -751,7 +751,7 @@ uint32_t HelixAssist_PaceRedlineSlowPath(HelixHeap *heap, uint32_t maxSlices) {
     while (done < maxSlices) {
         if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                           memory_order_acquire))) {
-            scalanative_GC_yield();
+            HelixMutator_PollWithoutRefs();
             break;
         }
         bool yOpen =
@@ -786,7 +786,7 @@ uint32_t HelixAssist_PaceRedlineSlowPath(HelixHeap *heap, uint32_t maxSlices) {
     }
     if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                       memory_order_acquire))) {
-        scalanative_GC_yield();
+        HelixMutator_PollWithoutRefs();
     }
     return done;
 }

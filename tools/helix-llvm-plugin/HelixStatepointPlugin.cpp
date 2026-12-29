@@ -251,6 +251,7 @@ struct HelixStatepointStats {
   unsigned NonDomLiveFiltered = 0;
   unsigned NonDomBaseFallback = 0;
   unsigned AllocasPromoted = 0;
+  unsigned UndefinedRefsCleared = 0;
   uint64_t StackSlotWords = 0;
   unsigned RawArgPins = 0;
   unsigned RawArgPinsSkipped = 0;
@@ -1716,6 +1717,29 @@ static bool isKnownOffHeapRawPtr(const Value *V, unsigned Depth = 0) {
   return false;
 }
 
+// An undefined reference is whatever its register happens to hold, and a
+// collection would take that for an object. A merge can keep one alive over a
+// call although no path that comes from there reads it, so make them all null.
+// The merged value need not be a reference yet: a compressed or raw one that is
+// decoded after the merge is no better.
+static unsigned clearUndefinedRefs(Function &F) {
+  unsigned N = 0;
+  for (BasicBlock &BB : F) {
+    for (Instruction &I : BB) {
+      const bool Merges = isa<PHINode, SelectInst, FreezeInst>(I);
+      for (Use &U : I.operands()) {
+        Type *Ty = U->getType();
+        // Poison is undefined, too.
+        if (isa<UndefValue>(U.get()) && (Merges || isGCPtrType(Ty))) {
+          U.set(Constant::getNullValue(Ty));
+          N++;
+        }
+      }
+    }
+  }
+  return N;
+}
+
 // Promote non-escaping pointer `AllocaInst` slots to SSA registers before late
 // compressed-reference lowering and statepoint rewriting. In unoptimized
 // (`-O0` / `debug`) builds LLVM does not run SROA / `mem2reg`, leaving local
@@ -1798,18 +1822,8 @@ static unsigned promoteGCAllocas(Function &F, HelixStatepointStats &Stats) {
     Promoted = ToPromote.size();
     Stats.AllocasPromoted += Promoted;
 
-    for (BasicBlock &BB : F) {
-      for (Instruction &I : BB) {
-        for (unsigned oi = 0, oe = I.getNumOperands(); oi < oe; ++oi) {
-          Value *Op = I.getOperand(oi);
-          if (Op && isGCPtrType(Op->getType()) &&
-              (isa<UndefValue>(Op) || isa<PoisonValue>(Op))) {
-            I.setOperand(
-                oi, ConstantPointerNull::get(cast<PointerType>(Op->getType())));
-          }
-        }
-      }
-    }
+    // A path that never set the slot reads it as undefined.
+    Stats.UndefinedRefsCleared += clearUndefinedRefs(F);
   }
 
   return Promoted;
@@ -1893,6 +1907,7 @@ static void runOnFunction(Function &F, Module &M,
   stripNonValidDataFromBody(F);
   promoteRawAddrSpacePhis(F);
   rematDerivedRawPtrs(F);
+  Stats.UndefinedRefsCleared += clearUndefinedRefs(F);
 
   // Normalize invoke normal destinations BEFORE DominatorTree & liveness
   // (upstream RewriteStatepointsForGC.cpp normalizeForInvokeSafepoint L1399-L1410):
@@ -3692,6 +3707,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " non_dom_live=" << Stats.NonDomLiveFiltered
              << " non_dom_base=" << Stats.NonDomBaseFallback
              << " allocas_promoted=" << Stats.AllocasPromoted
+             << " undefined_refs_cleared=" << Stats.UndefinedRefsCleared
              << " stack_slot_words=" << Stats.StackSlotWords
              << " raw_arg_pins=" << Stats.RawArgPins
              << " raw_arg_pins_skipped=" << Stats.RawArgPinsSkipped
@@ -3724,6 +3740,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
     }
     const bool FormatSelected = helix::selectStackMapFormat(M);
     return (Stats.StatepointsEmitted > 0 || Stats.AllocasPromoted > 0 ||
+            Stats.UndefinedRefsCleared > 0 ||
             Stats.LateHelpersInlined > 0 || Stats.PollsInlined > 0 ||
             Stats.AllocsInlined > 0 || Stats.LateDecodesRepaired > 0 ||
             Stats.LateEncodesRepaired > 0 || Stats.ChunkLatches > 0 ||

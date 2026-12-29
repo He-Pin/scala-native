@@ -477,6 +477,40 @@ entry:
   %v = load ptr addrspace(1), ptr %var
   ret ptr addrspace(1) %v
 }
+
+define ptr addrspace(1) @unset_ref_merged(ptr addrspace(1) %a, i1 %c) gc "statepoint-example" {
+entry:
+  br i1 %c, label %set, label %join
+set:
+  br label %join
+join:
+  %p = phi ptr addrspace(1) [ %a, %set ], [ poison, %entry ]
+  %q = phi ptr addrspace(1) [ undef, %set ], [ %a, %entry ]
+  %f = freeze ptr addrspace(1) poison
+  call void @use(ptr addrspace(1) %f)
+  br i1 %c, label %one, label %two
+one:
+  ret ptr addrspace(1) %p
+two:
+  ret ptr addrspace(1) %q
+}
+
+define i64 @unset_raw_merged(ptr %s, i32 %e, i1 %c) gc "statepoint-example" {
+entry:
+  br i1 %c, label %set, label %join
+set:
+  br label %join
+join:
+  %n = phi i32 [ %e, %set ], [ poison, %entry ]
+  %r = phi ptr [ %s, %set ], [ undef, %entry ]
+  %w = zext i32 %n to i64
+  %a = shl i64 %w, 3
+  %p = inttoptr i64 %a to ptr addrspace(1)
+  %q = addrspacecast ptr %r to ptr addrspace(1)
+  call void @use(ptr addrspace(1) %q)
+  %x = load i64, ptr addrspace(1) %p, align 8
+  ret i64 %x
+}
 EOF
 run_case ref_slots
 body_of() {
@@ -494,6 +528,12 @@ for fn in var_across var_unset; do
   printf '%s\n' "$BODY" | grep -q "^ *$RET = .*gc\.relocate" ||
     fail "ref_slots: $fn does not return the relocated reference"
 done
+BODY=$(body_of unset_ref_merged)$(body_of unset_raw_merged)
+case "$BODY" in
+*undef* | *poison*) fail "ref_slots: an undefined reference is left" ;;
+esac
+printf '%s\n' "$BODY" | grep -q '"gc-live"(ptr addrspace(1) %[pq], ptr addrspace(1) %[pq])' ||
+  fail "ref_slots: unset_ref_merged does not have both merges as roots"
 body_of var_across | grep -q ' = phi ptr addrspace(1)' ||
   fail "ref_slots: var_across does not merge the values of the slot"
 BODY=$(body_of var_escapes)
