@@ -3276,7 +3276,34 @@ static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
         }
     }
 
-    Object *obj = HelixHeap_FindObjectContaining(heap, lookupWord);
+    // The start of an object in a region without a full bitmap is found by a
+    // walk from the start of its allocation buffer, tens of microseconds for
+    // each slot of every stack. A stack map tells which slots hold the start of
+    // an object, and the compiler marks an address inside one that has no base
+    // with its low bit. So only a slot that isn't aligned, or that is derived
+    // without a base, needs the walk, and not even that when its region is
+    // pinned anyway.
+    Object *obj = NULL;
+    const bool isStart = (hasBaseSlot || !isDerived) &&
+                         (lookupWord & (HELIX_ALLOC_ALIGNMENT - 1)) == 0;
+    if (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
+        atomic_load_explicit(&r->bitmapState, memory_order_relaxed) !=
+            HELIX_BM_FULL) {
+        if (lookupWord >= atomic_load_explicit(&r->top, memory_order_relaxed)) {
+            return;
+        }
+        if (isStart) {
+            obj = (Object *)lookupWord;
+            assert(HelixHeap_FindObjectContaining(heap, lookupWord) == obj);
+        } else if (ctx->onRoot == NULL) {
+            HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
+            ctx->spPrecisePinned++;
+            return;
+        }
+    }
+    if (obj == NULL) {
+        obj = HelixHeap_FindObjectContaining(heap, lookupWord);
+    }
     if (obj == NULL) {
         return;
     }

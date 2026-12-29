@@ -4520,4 +4520,78 @@ test_stack_root_frame_exception_unwind_overwrite_and_cycle_guards(void) {
     free(heapValues);
     printf("PASS\n");
 }
+
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+NO_SANITIZE static NOINLINE uintptr_t seedPreciseSlotNode(MutatorThread *self,
+                                                          void **cell,
+                                                          uint64_t id,
+                                                          uintptr_t offset) {
+    HelixMutatorThread_RetireBuffers(self);
+    TestNode *before = allocNode(0x51070000ULL);
+    TestNode *node = allocNode(id);
+    assert(before != NULL && node != NULL);
+    *cell = (void *)((uintptr_t)node + offset);
+    HelixMutatorThread_RetireBuffers(self);
+    HelixRegion *r =
+        &helixHeap.regions[HelixHeap_RegionIndex(&helixHeap, (uintptr_t)node)];
+    // The case that must not need a walk from the start of the buffer.
+    assert(atomic_load_explicit(&r->bitmapState, memory_order_relaxed) !=
+           HELIX_BM_FULL);
+    return (uintptr_t)node ^ (uintptr_t)0x5A5AA5A55A5AA5A5ULL;
+}
+
+// A precise slot of a Young region without a full bitmap: the start of an
+// object moves, and an address inside one, marked with its low bit, keeps the
+// region where it is.
+NOINLINE void test_precise_slot_start_and_tagged_interior(void) {
+    printf("[Test] Precise slots into Young regions without a full bitmap... ");
+    MutatorThread *self = currentMutatorThread;
+    HelixStackRootFrame *savedFrames = self->stackRootFrames;
+    uint32_t savedShadowDepth = self->stackRootShadowDepth;
+    HelixStackRootFrame *savedShadow[HELIX_STACK_ROOT_SHADOW_CAP];
+    memcpy(savedShadow, self->stackRootShadow, sizeof(savedShadow));
+    self->stackRootShadowDepth = 0U;
+    memset(self->stackRootShadow, 0, sizeof(self->stackRootShadow));
+
+    // Outside the C stack, so that only the precise slot finds the node.
+    void **cell = (void **)calloc(1U, sizeof(void *));
+    void **slots = (void **)calloc(1U, sizeof(void *));
+    HelixStackRootFrame *frame =
+        (HelixStackRootFrame *)calloc(1U, sizeof(HelixStackRootFrame));
+    assert(cell != NULL && slots != NULL && frame != NULL);
+    slots[0] = cell;
+    frame->count = 1U;
+    frame->slots = slots;
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    const uintptr_t mask = (uintptr_t)0x5A5AA5A55A5AA5A5ULL;
+
+    volatile uintptr_t was = seedPreciseSlotNode(self, cell, 0x51070001ULL, 0U);
+    self->stackRootFrames = frame;
+    scrubStackRootTestShadow();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    assert((uintptr_t)*cell != (was ^ mask));
+    assert(((TestNode *)*cell)->id == 0x51070001ULL);
+
+    was = seedPreciseSlotNode(self, cell, 0x51070002ULL,
+                              offsetof(TestNode, id) | 1U);
+    scrubStackRootTestShadow();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    assert((uintptr_t)*cell == (was ^ mask) + (offsetof(TestNode, id) | 1U));
+    assert(((TestNode *)(was ^ mask))->id == 0x51070002ULL);
+    HelixRegionState state = (HelixRegionState)atomic_load_explicit(
+        &helixHeap.regions[HelixHeap_RegionIndex(&helixHeap, (was ^ mask))]
+             .state,
+        memory_order_relaxed);
+    assert(state == HELIX_REGION_YOUNG || state == HELIX_REGION_YOUNG_SURVIVOR);
+
+    *cell = NULL;
+    self->stackRootFrames = savedFrames;
+    memcpy(self->stackRootShadow, savedShadow, sizeof(savedShadow));
+    self->stackRootShadowDepth = savedShadowDepth;
+    free(frame);
+    free(slots);
+    free(cell);
+    printf("PASS\n");
+}
+#endif
 #endif
