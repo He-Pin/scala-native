@@ -29,7 +29,7 @@ bench/helix/
 
 ---
 
-## Quick Start (for AI Agents & Developers)
+## Quick Start
 
 Always run benchmarks on a **quiet host** (stop background `sbt` servers first via `sbt shutdown`, and run zero competing builds/tests). All temporary files and reports stay inside `target/Debug/` and `target/Release/helix_bench_results/` (never `/tmp` or `/var/folders`).
 
@@ -38,7 +38,7 @@ Always run benchmarks on a **quiet host** (stop background `sbt` servers first v
 ./bench/helix/run.py --preset quick --tag iter_1
 
 # 2. Full Wave-gate comparison against a previous saved baseline directory
-#    (`--compact` saves ~95% AI context tokens by printing only 1-line progress + summary.md;
+#    (`--compact` keeps console output concise by printing only 1-line progress + summary.md;
 #     `--strict-freshness` fails fast if any Helix binary is older than gc/helix sources)
 ./bench/helix/run.py --preset standard --compact --strict-freshness --tag wave2b3 \
   --compare target/Release/helix_bench_results/wave2b2_final
@@ -113,7 +113,7 @@ Each invocation of `./bench/helix/run.py --tag <TAG>` writes to `target/Release/
 - `stress.json` + `stress.log`
 - `fuzz.json` + `fuzz.log`
 - `summary.json` — machine-readable aggregate consumed by `--compare <PREV_DIR>`
-- `summary.md` — single-screen ~25-line AI/human scoreboard table across all suites + deltas (`--compact` prints this directly while keeping full raw logs in `*.log`)
+- `summary.md` — single-screen ~25-line scoreboard table across all suites + deltas (`--compact` prints this directly while keeping full raw logs in `*.log`)
 
 ### Pass / Fail Red Lines (Default `--max-stw-ms 1.0`)
 
