@@ -64,6 +64,45 @@ static void addRoot(HostException *exception) {
         rootAllocationFailure();
 }
 
+#if defined(SCALANATIVE_HELIX_POST_OPT_SP) || defined(SCALANATIVE_PRECISE_STACK)
+/* The landing pads of precise stack scanning get no value from the unwinder:
+ * they take the exception from here, with no safepoint in between. */
+#define SCALANATIVE_TOKEN_LANDING_PADS 1
+#if defined(SCALANATIVE_GC_HELIX)
+#include <intrin.h>
+
+// A root of the thread
+extern void HelixMutator_SetCurrentException(void *exception, void *wrapper);
+extern void *HelixMutator_TakeCurrentException(void **wrapper);
+extern void scalanative_helix_prune_stack_roots_below(uintptr_t floorSp);
+
+static void setCurrentException(Exception exception) {
+    HelixMutator_SetCurrentException(exception, NULL);
+}
+
+__declspec(noinline) Exception scalanative_take_current_exception(void) {
+    void *wrapper = NULL;
+    Exception exception = HelixMutator_TakeCurrentException(&wrapper);
+    scalanative_helix_prune_stack_roots_below(
+        (uintptr_t)_AddressOfReturnAddress() + sizeof(void *));
+    return exception;
+}
+#else
+// These collectors move no objects
+static _Thread_local Exception currentException = NULL;
+
+static void setCurrentException(Exception exception) {
+    currentException = exception;
+}
+
+Exception scalanative_take_current_exception(void) {
+    Exception exception = currentException;
+    currentException = NULL;
+    return exception;
+}
+#endif
+#endif
+
 static HostException *copyHostException(HostException *copy,
                                         const HostException *other) {
     // PITFALL (moving GC): While Unmanaged, a concurrent moving GC may update
@@ -380,6 +419,9 @@ landInFirstHandler(Exception exception) {
                          &callSite);
             if (callSite.handlerType != 0) {
                 CONTEXT_PC(&context) = callSite.landingPad;
+#if defined(SCALANATIVE_TOKEN_LANDING_PADS)
+                setCurrentException(exception);
+#endif
                 enterLandingPad(&context, exception);
             }
         }
@@ -394,8 +436,15 @@ landInFirstHandler(Exception exception) {
 __attribute__((noinline, noreturn)) void
 scalanative_throw(Exception exception) {
     landInFirstHandler(exception);
+#if defined(SCALANATIVE_TOKEN_LANDING_PADS)
+    // Host code runs on the way, and the collector does not see this frame
+    HostException hostException = {.rooted = true};
+    atomic_init(&hostException.obj, exception);
+    addRoot(&hostException);
+#else
     HostException hostException = {.rooted = false};
     atomic_init(&hostException.obj, exception);
+#endif
     raiseHostException(&hostException);
 }
 
@@ -423,6 +472,17 @@ static HostException *copyForLanding(const HostException *exception) {
 static _Thread_local HostException *pendingLanding = NULL;
 
 static void finishLanding(HostException *landing) {
+#if defined(SCALANATIVE_TOKEN_LANDING_PADS)
+    // The landing pad does not use `ReturnValue`, see below: the thread can be
+    // admitted here, before it reads the references of its frame.
+    scalanative_externalGC_admit();
+    if (landing != NULL) {
+        setCurrentException(
+            atomic_load_explicit(&landing->obj, memory_order_acquire));
+        destroyHostException(landing);
+        free(landing);
+    }
+#else
     // Admit before the context of the landing pad is restored. From then on
     // the collector would no longer find the references that the frame of the
     // landing pad holds in callee-saved registers: they were saved in the
@@ -438,6 +498,7 @@ static void finishLanding(HostException *landing) {
         free(pendingLanding);
     }
     pendingLanding = landing;
+#endif
 }
 
 Exception scalanative_windows_eh_land(Exception rawException) {

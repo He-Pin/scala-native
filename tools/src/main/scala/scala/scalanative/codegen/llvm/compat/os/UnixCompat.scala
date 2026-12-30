@@ -121,21 +121,21 @@ private[codegen] class UnixCompat(codegen: AbstractCodeGen)
     val nir.Next.Unwind(nir.Val.Local(excname, _), next) = unwind: @unchecked
     val ptr = types.ptr
     if (helixEh.useTokenLandingPads) {
-      helixEh.genTokenLandingPad(unwind, cleanup, pos, scopeId)
+      helixEh.genTokenLandingPad(
+        unwind,
+        cleanup,
+        runsOnCatchHook = true,
+        pos,
+        scopeId
+      )
       return
     }
     val exc = codegen.localOf(excname, ptr)
 
     startLandingPad(excname, cleanup, header)
     val args = ir.Value.local(header) +: extraArgs
-    val excTy = functionBuilder.typeOf(ir.Value.local(exc))
-    if (excTy != ptr) {
-      val rawExc = codegen.freshLocal(ptr)
-      functionBuilder.call(enter, new ir.Values(args.map(_.bits).toArray), rawExc)
-      codegen.dbgLocation(pos, scopeId)
-      functionBuilder.cast(ir.CastOp.AddrSpaceCast, ir.Value.local(rawExc), excTy, exc)
-    } else {
-      functionBuilder.call(enter, new ir.Values(args.map(_.bits).toArray), exc)
+    genReference(exc) { result =>
+      functionBuilder.call(enter, new ir.Values(args.map(_.bits).toArray), result)
       codegen.dbgLocation(pos, scopeId)
     }
     functionBuilder.br(codegen.target(next))

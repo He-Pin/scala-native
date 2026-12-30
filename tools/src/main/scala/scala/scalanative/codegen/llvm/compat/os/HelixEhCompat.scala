@@ -30,9 +30,14 @@ private[os] final class HelixEhCompat(codegen: AbstractCodeGen) {
     )
   }
 
+  /** @param runsOnCatchHook
+   *    whether the pad runs the hook of the exception, on targets where the
+   *    handlers that `Lower` emits do not
+   */
   def genTokenLandingPad(
       unwind: nir.Next.Unwind,
       cleanup: Boolean,
+      runsOnCatchHook: Boolean,
       pos: nir.SourcePosition,
       scopeId: nir.ScopeId
   ): Unit = {
@@ -74,7 +79,7 @@ private[os] final class HelixEhCompat(codegen: AbstractCodeGen) {
     fb.startBlock(exctake)
     fb.call(scalanativeTakeCurrentException, ir.Values.empty, exc)
     codegen.dbgLocation(pos, scopeId)
-    if (codegen.isLinked(OnCatchHandlerName))
+    if (runsOnCatchHook && codegen.isLinked(OnCatchHandlerName))
       genOnCatchHook(excname, exc, excsucc, pos, scopeId)
     else fb.br(excsucc)
 

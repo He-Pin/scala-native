@@ -101,6 +101,27 @@ private[codegen] abstract class OsCompat(
     functionBuilder.startBlock(excsucc)
   }
 
+  /** Defines the object reference `exc` as the result of a runtime function.
+   *
+   *  C functions return plain pointers, while the backend can keep references
+   *  in an address space of their own, as precise stack scanning does.
+   *
+   *  @param genCall
+   *    Emits the call and stores its result in the given local.
+   */
+  protected def genReference(
+      exc: ir.LocalId
+  )(genCall: ir.LocalId => Unit): Unit = {
+    val excTy = functionBuilder.typeOf(ir.Value.local(exc))
+    if (excTy == types.ptr) genCall(exc)
+    else {
+      val raw = codegen.freshLocal(types.ptr)
+      genCall(raw)
+      functionBuilder
+        .cast(ir.CastOp.AddrSpaceCast, ir.Value.local(raw), excTy, exc)
+    }
+  }
+
   /** The landing pad catching the C++ exceptions wrapping Scala ones. */
   protected def genCxxLandingPad(
       unwind: nir.Next.Unwind,
@@ -153,7 +174,9 @@ private[codegen] abstract class OsCompat(
     // destroys `ExceptionWrapper` (`~ExceptionWrapper` removes the custom GC
     // root) so a moving or concurrent GC cannot free or relocate the Throwable
     // while this thread is still Unmanaged.
-    functionBuilder.call(cxxEhExtract, ir.Values(ir.Value.local(w0)), exc)
+    genReference(exc) {
+      functionBuilder.call(cxxEhExtract, ir.Values(ir.Value.local(w0)), _)
+    }
     functionBuilder.call(endCatch, ir.Values.empty)
     functionBuilder.br(codegen.target(next))
 

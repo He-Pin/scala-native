@@ -62,6 +62,16 @@ private[scalanative] object HelixLLVMConfig {
             "stacks conservatively."
         )
       }
+      // The funclets of C++ exceptions keep no references across a throw, and
+      // the runtime reads the stack maps only on x86_64 Windows.
+      if (config.targetsWindows &&
+          (config.usingCppExceptions || !config.targetsX86_64)) {
+        throw new BuildException(
+          "GC_HELIX_POST_OPT_SP=1 on Windows is only supported on x86_64 MSVC " +
+            "targets without C++ exceptions (-fcxx-exceptions). Leave it " +
+            "unset otherwise: Helix then scans stacks conservatively."
+        )
+      }
       val lto = config.compilerConfig.lto
       if (lto != LTO.None && !isLtoLinkPluginSupported(config)) {
         throw new BuildException(

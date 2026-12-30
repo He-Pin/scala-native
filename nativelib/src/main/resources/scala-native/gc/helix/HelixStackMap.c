@@ -1414,6 +1414,43 @@ bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
     helixSmAddBytes(fsize);
     return true;
 }
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+// The start of the module this code is linked into
+extern const IMAGE_DOS_HEADER __ImageBase;
+
+// The linkers for Windows cut the names of sections down to 8 characters
+#define HELIX_SM_PE_SECTION ".llvm_st"
+_Static_assert(sizeof(HELIX_SM_PE_SECTION) - 1 == IMAGE_SIZEOF_SHORT_NAME,
+               "a section name fills the whole field");
+
+bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
+                                   uintptr_t *outSlide) {
+    if (map == NULL) {
+        return false;
+    }
+    if (outRawBuf != NULL) {
+        *outRawBuf = NULL;
+    }
+    // The system has relocated the addresses in the table already
+    if (outSlide != NULL) {
+        *outSlide = 0;
+    }
+    const uint8_t *image = (const uint8_t *)&__ImageBase;
+    const IMAGE_NT_HEADERS *headers =
+        (const IMAGE_NT_HEADERS *)(image + __ImageBase.e_lfanew);
+    const IMAGE_SECTION_HEADER *section = IMAGE_FIRST_SECTION(headers);
+    for (WORD i = 0; i < headers->FileHeader.NumberOfSections; i++) {
+        if (memcmp(section[i].Name, HELIX_SM_PE_SECTION,
+                   IMAGE_SIZEOF_SHORT_NAME) == 0) {
+            return HelixStackMap_Parse(map, image + section[i].VirtualAddress,
+                                       section[i].Misc.VirtualSize);
+        }
+    }
+    return false;
+}
 #else
 bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
                                    uintptr_t *outSlide) {

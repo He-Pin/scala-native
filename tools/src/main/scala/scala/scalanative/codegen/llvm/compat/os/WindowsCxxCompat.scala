@@ -124,14 +124,16 @@ private[codegen] class WindowsCxxCompat(codegen: AbstractCodeGen)
     // destroys `ExceptionWrapper` (`~ExceptionWrapper` removes the custom GC
     // root). The `"funclet"` operand bundle binds the call to this catchpad
     // as required by LLVM's Windows EH verifier.
-    functionBuilder.call(
-      moduleBuilder.global(cxxEhExtract).valueType,
-      ir.Value.global(cxxEhExtract),
-      ir.Values(ir.Value.local(w1)),
-      exc,
-      bundles =
-        Seq(ir.Inst.OperandBundle("funclet", ir.Values(ir.Value.local(cpad))))
-    )
+    genReference(exc) { result =>
+      functionBuilder.call(
+        moduleBuilder.global(cxxEhExtract).valueType,
+        ir.Value.global(cxxEhExtract),
+        ir.Values(ir.Value.local(w1)),
+        result,
+        bundles =
+          Seq(ir.Inst.OperandBundle("funclet", ir.Values(ir.Value.local(cpad))))
+      )
+    }
     functionBuilder.catchRet(ir.Value.local(cpad), codegen.target(next))
   }
 }

@@ -324,8 +324,17 @@ SN_THREAD_LOCAL_DECLARE(MutatorThread *, currentMutatorThread);
 #endif
 #endif
 
+// The compiler has this one for Windows only.
+#if defined(_WIN32) && defined(__x86_64__) && defined(__has_builtin)
+#if __has_builtin(_AddressOfReturnAddress)
+#define HELIX_MANAGED_ANCHOR_WIN64 1
+#endif
+#endif
+
 #if defined(SCALANATIVE_HELIX_STATEPOINT) &&                                   \
-    ((defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))) ||     \
+    ((defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__)) &&      \
+      !defined(_WIN32)) ||                                                     \
+     defined(HELIX_MANAGED_ANCHOR_WIN64) ||                                    \
      defined(HELIX_MANAGED_ANCHOR_AARCH64))
 #define HELIX_MANAGED_ANCHOR_SUPPORTED 1
 
@@ -341,6 +350,13 @@ typedef struct HelixManagedEntryScope {
 #define HELIX_MANAGED_RET_SLOT()                                               \
     ((uintptr_t)__builtin_frame_address(0) + sizeof(void *))
 #define HELIX_MANAGED_CALLER_SP() ((uintptr_t)__builtin_sponentry())
+#elif defined(HELIX_MANAGED_ANCHOR_WIN64)
+// As below. The frame pointer may lie anywhere in a frame on Windows, and
+// Clang's __builtin_dwarf_cfa goes by the frame pointer.
+#include <intrin.h>
+#define HELIX_MANAGED_RET_SLOT() ((uintptr_t)_AddressOfReturnAddress())
+#define HELIX_MANAGED_CALLER_SP()                                              \
+    ((uintptr_t)_AddressOfReturnAddress() + sizeof(void *))
 #else
 // On x86-64 the caller pushed the return address right below the canonical
 // frame address, and the caller's stack pointer at the call is that address.
@@ -401,32 +417,30 @@ static inline void HelixManagedEntry_Abandon(MutatorThread *self) {
 // conservative scan of those words keeps dead objects alive. The only live
 // references down there are the managed callers' callee-saved registers, so
 // this saves them all in the entry's frame (rbx and r12-r15 right below the
-// frame pointer on x86-64 System V, x19-x28 right below or above it on AArch64)
-// and tells the collector to start there. The frame that uses it has to stay
+// frame pointer on x86-64 System V, x19-x28 right below or above it on AArch64,
+// rbp, r12-r15, rsi, rdi and rbx right below the return address on Windows) and
+// tells the collector to start there. The frame that uses it has to stay
 // live until the thread parks.
 // HelixManagedEntry_KeepFrames undoes it before a call back into managed code.
-#if !defined(_WIN32)
-#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
+#if defined(HELIX_MANAGED_ANCHOR_WIN64)
+#define HELIX_MANAGED_ENTRY_SAVED_WORDS 8
+#define HELIX_MANAGED_ENTRY_SAVED_TOP() HELIX_MANAGED_RET_SLOT()
+#elif defined(HELIX_MANAGED_ANCHOR_AARCH64)
 #define HELIX_MANAGED_ENTRY_SAVED_WORDS 10
+#define HELIX_MANAGED_ENTRY_SAVED_TOP() ((uintptr_t)__builtin_frame_address(0))
 #else
 #define HELIX_MANAGED_ENTRY_SAVED_WORDS 5
+#define HELIX_MANAGED_ENTRY_SAVED_TOP() ((uintptr_t)__builtin_frame_address(0))
 #endif
 #define HELIX_MANAGED_ENTRY_SET_FLOOR(owner)                                   \
     do {                                                                       \
         SpillCalleeSavedRegisters();                                           \
         if ((owner) != NULL)                                                   \
             helixSetManagedEntryWord(&(owner)->managedEntryFloor,              \
-                                     (uintptr_t)__builtin_frame_address(0) -   \
+                                     HELIX_MANAGED_ENTRY_SAVED_TOP() -         \
                                          HELIX_MANAGED_ENTRY_SAVED_WORDS *     \
                                              sizeof(void *));                  \
     } while (0)
-#else
-#define HELIX_MANAGED_ENTRY_SET_FLOOR(owner)                                   \
-    do {                                                                       \
-        (void)(owner);                                                         \
-        SpillCalleeSavedRegisters();                                           \
-    } while (0)
-#endif
 #define HELIX_MANAGED_ENTRY_OWNER() (helixManagedEntryScope_.self)
 
 static inline void HelixManagedEntry_KeepFrames(MutatorThread *self) {

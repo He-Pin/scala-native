@@ -52,6 +52,10 @@ bool HelixWm_IsEnabled(void) {
     if (!atomic_load_explicit(&g_wmInitDone, memory_order_acquire)) {
         const char *env = getenv("GC_HELIX_STACK_WATERMARK");
         bool en = (env != NULL && (env[0] == '1' || strcmp(env, "true") == 0));
+#if defined(_WIN32)
+        // The system unwinds by the return addresses, which the traps replace
+        en = false;
+#endif
         atomic_store_explicit(&g_wmEnabled, en, memory_order_relaxed);
         if (en) {
             atexit(helixWmReportStats);
@@ -249,6 +253,7 @@ __attribute__((used)) void helix_return_barrier_handler(uintptr_t *retSlot) {
     }
 }
 
+#if !defined(_WIN32)
 __asm__(
     ".text\n"
     ".globl helix_return_barrier\n"
@@ -289,6 +294,9 @@ __asm__(
     "    ret\n"
     ".size helix_return_barrier, .-helix_return_barrier\n"
 );
+#else
+void helix_return_barrier(void) { abort(); }
+#endif
 
 bool HelixWm_IsEnabledFast(void) {
     return atomic_load_explicit(&g_wmEnabled, memory_order_acquire);

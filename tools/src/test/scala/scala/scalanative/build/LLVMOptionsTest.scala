@@ -116,6 +116,27 @@ class LLVMOptionsTest {
     assertTrue(riscvEx.getMessage.contains("GC_HELIX_POST_OPT_SP"))
   }
 
+  @Test def preciseStacksOnWindowsNeedLandingPads(): Unit = {
+    val env = envOf("GC_HELIX_POST_OPT_SP" -> "1")
+    def isEnabled(triple: String, cppOptions: String*) =
+      HelixLLVMConfig.isHelixPostOptStatepointEnabled(
+        config(
+          _.withGC(GC.helix)
+            .withTargetTriple(triple)
+            .withCppOptions(cppOptions)
+        ),
+        env
+      )
+    val msvc = "x86_64-pc-windows-msvc"
+    assertTrue(isEnabled(msvc))
+    for (ex <- Seq(
+          expectBuildException(isEnabled(msvc, "-fcxx-exceptions")),
+          expectBuildException(isEnabled("x86_64-w64-windows-gnu")),
+          expectBuildException(isEnabled("aarch64-pc-windows-msvc"))
+        ))
+      assertTrue(ex.getMessage, ex.getMessage.contains("on Windows"))
+  }
+
   @Test def stackFrameEnabledFlagsAndCacheKey(): Unit = {
     val tmpDir = Files.createTempDirectory("helix-sf-test")
     val altDir = Files.createTempDirectory("helix-sf-alt")
