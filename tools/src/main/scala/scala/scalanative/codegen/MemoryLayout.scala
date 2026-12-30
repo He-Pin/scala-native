@@ -39,8 +39,7 @@ private[codegen] final case class MemoryLayout(
   private[codegen] def rawPointerFieldsOffsets: Seq[Int] =
     tys.collect {
       case MemoryLayout.PositionedType(
-            nir.Type.Ptr |
-            nir.Type.StructValue(
+            nir.Type.Ptr | nir.Type.StructValue(
               nir.Type.Ptr :: nir.Type.ArrayValue(nir.Type.Byte, _) :: Nil
             ),
             offset
@@ -108,8 +107,8 @@ private[scalanative] object MemoryLayout {
    *  need 64-bit values to be 8-byte aligned, more than the i386 System V ABI
    *  does.
    */
-  def variableAlignmentOf(ty: nir.Type, compressedRefs: Boolean = false)(implicit
-      platform: PlatformInfo
+  def variableAlignmentOf(ty: nir.Type, compressedRefs: Boolean = false)(
+      implicit platform: PlatformInfo
   ): Long =
     ty match {
       case nir.Type.Long | nir.Type.Double => BYTES_IN_LONG

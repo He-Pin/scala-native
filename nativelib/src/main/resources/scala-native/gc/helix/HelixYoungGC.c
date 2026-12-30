@@ -4230,8 +4230,7 @@ bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
         .pinnedYoung = HelixHeap_LastNonEvacuableYoungRegions(heap),
         .consecutiveYoungSkips = atomic_load_explicit(
             &heap->consecutiveYoungSkips, memory_order_relaxed),
-        .youngGcCount =
-            atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed),
+        .youngGcCount = yGcCount,
         .youngSurvivalPermille = (uint32_t)atomic_load_explicit(
             &heap->youngSurvivalPermille, memory_order_relaxed),
         .youngSurvivalPeakPermille = (uint32_t)atomic_load_explicit(

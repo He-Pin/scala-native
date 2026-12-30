@@ -206,7 +206,10 @@ class HelixInvariantArrayLengthTest extends CodeGenSpec {
           loadPat.findFirstMatchIn(line).foreach { m =>
             gepIdxByReg.get(m.group(1)).foreach { fIdx =>
               loadsByField
-                .getOrElseUpdate(fIdx, scala.collection.mutable.ArrayBuffer.empty) += line
+                .getOrElseUpdate(
+                  fIdx,
+                  scala.collection.mutable.ArrayBuffer.empty
+                ) += line
             }
           }
         }
@@ -217,7 +220,10 @@ class HelixInvariantArrayLengthTest extends CodeGenSpec {
         ).foreach {
           case (fIdx, name) =>
             val floads = loadsByField.getOrElse(fIdx, Seq.empty)
-            assertTrue(s"expected $name load in writeRawAndField", floads.nonEmpty)
+            assertTrue(
+              s"expected $name load in writeRawAndField",
+              floads.nonEmpty
+            )
             floads.foreach { l =>
               assertTrue(
                 s"$name load must carry !invariant.load: $l",
@@ -234,7 +240,10 @@ class HelixInvariantArrayLengthTest extends CodeGenSpec {
         ).foreach {
           case (fIdx, name) =>
             val floads = loadsByField.getOrElse(fIdx, Seq.empty)
-            assertTrue(s"expected $name load in writeRawAndField", floads.nonEmpty)
+            assertTrue(
+              s"expected $name load in writeRawAndField",
+              floads.nonEmpty
+            )
             floads.foreach { l =>
               assertFalse(
                 s"STW-mutable $name load must NOT carry !invariant.load: $l",

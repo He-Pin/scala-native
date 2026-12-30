@@ -555,8 +555,7 @@ private[scalanative] object HelixBarrierVerifier {
                   case _ => ()
                 }
 
-              case nir.Op.AtomicLoad(nir.Type.Int, ptr, _)
-                  if !isStackVal(ptr) && !isModuleSlotVal(ptr) =>
+              case nir.Op.AtomicLoad(nir.Type.Int, ptr, _) if !isStackVal(ptr) && !isModuleSlotVal(ptr) =>
                 if (!encDerivedInts.contains(lid)) {
                   encDerivedInts(lid) = lid
                   changed = true
@@ -574,9 +573,7 @@ private[scalanative] object HelixBarrierVerifier {
                 if ((li.contains(GCHelixStateEvacIdx.value) && ri.contains(GCHelixStateMarkingIdx.value)) ||
                     (li.contains(GCHelixStateMarkingIdx.value) && ri.contains(GCHelixStateEvacIdx.value))) {
                   loadedStateFieldIdx(lid) = -103
-                } else if (li.exists(i =>
-                      i == GCHelixStateEvacIdx.value || i == GCHelixStateWeakProcFlagsIdx.value || i == -102 || i == -103
-                    ) &&
+                } else if (li.exists(i => i == GCHelixStateEvacIdx.value || i == GCHelixStateWeakProcFlagsIdx.value || i == -102 || i == -103) &&
                     ri.exists(i =>
                       i == GCHelixStateEvacIdx.value || i == GCHelixStateMarkingIdx.value || i == GCHelixStateWeakProcFlagsIdx.value || i == -102 || i == -103
                     )) {
@@ -1907,7 +1904,7 @@ private[scalanative] object HelixBarrierVerifier {
       }
 
       def scanControlNext(next: nir.Next, allowPhiLabel: Boolean): Unit = next match {
-        case nir.Next.None => ()
+        case nir.Next.None               => ()
         case nir.Next.Unwind(exc, inner) =>
           valDisqualifier.onVal(exc)
           valDisqualifier.onNext(inner)
@@ -1945,31 +1942,25 @@ private[scalanative] object HelixBarrierVerifier {
 
       reachableBlocks.foreach { blk =>
         blk.insts.foreach {
-          case _: nir.Inst.Label => ()
+          case _: nir.Inst.Label            => ()
           case nir.Inst.Let(id, op, unwind) =>
             val lid = id.id
             op match {
-              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Local(lhsId, _), rhs)
-                  if refNullNodes.contains(lhsId.id) && isNullOrZeroPtrVal(rhs) =>
+              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Local(lhsId, _), rhs) if refNullNodes.contains(lhsId.id) && isNullOrZeroPtrVal(rhs) =>
                 reachesNullCmpIds += lhsId.id
-              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, lhs, nir.Val.Local(rhsId, _))
-                  if refNullNodes.contains(rhsId.id) && isNullOrZeroPtrVal(lhs) =>
+              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, lhs, nir.Val.Local(rhsId, _)) if refNullNodes.contains(rhsId.id) && isNullOrZeroPtrVal(lhs) =>
                 reachesNullCmpIds += rhsId.id
-              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Local(lhsId, _), rhs)
-                  if intNullNodes.contains(lhsId.id) && isZeroIntVal(rhs) =>
+              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Local(lhsId, _), rhs) if intNullNodes.contains(lhsId.id) && isZeroIntVal(rhs) =>
                 reachesNullCmpIds += lhsId.id
-              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, lhs, nir.Val.Local(rhsId, _))
-                  if intNullNodes.contains(rhsId.id) && isZeroIntVal(lhs) =>
+              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, lhs, nir.Val.Local(rhsId, _)) if intNullNodes.contains(rhsId.id) && isZeroIntVal(lhs) =>
                 reachesNullCmpIds += rhsId.id
               case nir.Op.Copy(nir.Val.Local(srcId, _))
                   if (refNullNodes.contains(lid) && refNullNodes.contains(srcId.id)) ||
                     (intNullNodes.contains(lid) && intNullNodes.contains(srcId.id)) =>
                 forwardEdges += ((srcId.id, lid))
-              case nir.Op.Conv(nir.Conv.Bitcast, _, nir.Val.Local(srcId, _))
-                  if refNullNodes.contains(lid) && refNullNodes.contains(srcId.id) =>
+              case nir.Op.Conv(nir.Conv.Bitcast, _, nir.Val.Local(srcId, _)) if refNullNodes.contains(lid) && refNullNodes.contains(srcId.id) =>
                 forwardEdges += ((srcId.id, lid))
-              case nir.Op.Conv(nir.Conv.Ptrtoint, _, nir.Val.Local(srcId, _))
-                  if intNullNodes.contains(lid) && refNullNodes.contains(srcId.id) =>
+              case nir.Op.Conv(nir.Conv.Ptrtoint, _, nir.Val.Local(srcId, _)) if intNullNodes.contains(lid) && refNullNodes.contains(srcId.id) =>
                 forwardEdges += ((srcId.id, lid))
               case otherOp =>
                 valDisqualifier.onOp(otherOp)
@@ -1991,7 +1982,7 @@ private[scalanative] object HelixBarrierVerifier {
             valDisqualifier.onVal(v)
             scanControlNext(unwind, allowPhiLabel = false)
           case _: nir.Inst.Unreachable => ()
-          case other =>
+          case other                   =>
             valDisqualifier.onInst(other)
         }
       }
@@ -2141,8 +2132,7 @@ private[scalanative] object HelixBarrierVerifier {
                   !isNullCheckOnlyLowered(lid) =>
               if (!lvbResolvedOutputs.contains(cid)) {
                 rawTainted += cid
-                rawSourceDesc(cid) = () =>
-                  s"compressed null-check-only Inttoptr %$lid (${toty.show}) escaped to non-null-check use"
+                rawSourceDesc(cid) = () => s"compressed null-check-only Inttoptr %$lid (${toty.show}) escaped to non-null-check use"
               }
 
             case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
@@ -2404,8 +2394,8 @@ private[scalanative] object HelixBarrierVerifier {
           case nir.Inst.Let(id, op, unwind) if !deadAfterNothing =>
             origDefMap(id.id) = op
             val isSideEffectRoot = (unwind != nir.Next.None) || (op match {
-              case _: nir.Op.Fieldstore | _: nir.Op.Arraystore | _: nir.Op.Store | _: nir.Op.Varstore | _: nir.Op.Call |
-                  _: nir.Op.AtomicLoad | _: nir.Op.AtomicStore | _: nir.Op.AtomicUpdate | _: nir.Op.CmpXchg | _: nir.Op.AtomicFence =>
+              case _: nir.Op.Fieldstore | _: nir.Op.Arraystore | _: nir.Op.Store | _: nir.Op.Varstore | _: nir.Op.Call | _: nir.Op.AtomicLoad |
+                  _: nir.Op.AtomicStore | _: nir.Op.AtomicUpdate | _: nir.Op.CmpXchg | _: nir.Op.AtomicFence =>
                 true
               case nir.Op.Method(v, _) if v.ty == nir.Type.Null =>
                 deadAfterNothing = true
@@ -3135,7 +3125,7 @@ private[scalanative] object HelixBarrierVerifier {
               val isPtrtointCas =
                 isPointerSizedIntType(casTy, is32Bit) &&
                   (canonValId(desired).exists(ptrtointTainted.contains) ||
-                    canonValId(expected).exists(ptrtointTainted.contains))
+                  canonValId(expected).exists(ptrtointTainted.contains))
               val (isTrackedHeapStore, isPtrtointStore) =
                 if (!isStackVal(slotPtr) && !isModuleSlotVal(slotPtr))
                   isGcTrackedHeapRefStore(casTy, slotPtr, desired, nir.MemoryAccess.Raw)

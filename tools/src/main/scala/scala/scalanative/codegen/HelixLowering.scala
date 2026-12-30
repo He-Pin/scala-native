@@ -63,6 +63,9 @@ private[scalanative] final class HelixLowering(
   private var cachedCardTableBias: Option[nir.Val] = None
   private val knownFinalFields =
     mutable.Map.empty[(nir.Local, nir.Global.Member), nir.Val]
+  private val knownMutableFields =
+    mutable.Map.empty[(nir.Local, nir.Global.Member), nir.Val]
+  private val methodFieldAddrTaken = mutable.Set.empty[nir.Global.Member]
   private val localAliases = mutable.Map.empty[nir.Local, nir.Local]
   private val atomicMemoryOrders = mutable.Map.empty[nir.Local, nir.MemoryOrder]
   private val fieldPtrLocals = mutable.Set.empty[nir.Local]
@@ -107,10 +110,12 @@ private[scalanative] final class HelixLowering(
     rawPtrLoadSlots.clear()
     clearCachedBarriers()
     knownFinalFields.clear()
+    knownMutableFields.clear()
   }
 
   def resetMethodState(): Unit = {
     clearSafepointState()
+    methodFieldAddrTaken.clear()
     stackallocAliases.clear()
     mayBeStackallocAliases.clear()
     localAliases.clear()
@@ -545,16 +550,19 @@ private[scalanative] final class HelixLowering(
                 rawPtrBaseObj(id) = obj
                 provChanged = true
               }
-            case nir.Op.Field(obj, _) if isHelixReferenceType(obj.ty) =>
-              if (!rawPtrBaseObj.contains(id)) {
-                rawPtrBaseObj(id) = obj
-                provChanged = true
-              }
-              if (meta.usesCompressedRefs) {
-                obj.ty match {
-                  case ClassRef(cls) if meta.usesWideRefFields(cls.name) =>
-                    if (wideRefSlotPtrs.add(id)) provChanged = true
-                  case _ => ()
+            case nir.Op.Field(obj, fieldName) =>
+              methodFieldAddrTaken += fieldName
+              if (isHelixReferenceType(obj.ty)) {
+                if (!rawPtrBaseObj.contains(id)) {
+                  rawPtrBaseObj(id) = obj
+                  provChanged = true
+                }
+                if (meta.usesCompressedRefs) {
+                  obj.ty match {
+                    case ClassRef(cls) if meta.usesWideRefFields(cls.name) =>
+                      if (wideRefSlotPtrs.add(id)) provChanged = true
+                    case _ => ()
+                  }
                 }
               }
             case nir.Op.Elem(_, ptr, _) =>
@@ -1649,7 +1657,8 @@ private[scalanative] final class HelixLowering(
       cachedIsEvac = cachedIsEvac,
       cachedIsMarking = cachedIsMarking,
       cachedCardTableBias = cachedCardTableBias,
-      knownFinalFields = knownFinalFields.toMap
+      knownFinalFields = knownFinalFields.toMap,
+      knownMutableFields = knownMutableFields.toMap
     )
 
   def onBlockExit(block: Block): Unit = {
@@ -1785,7 +1794,7 @@ private[scalanative] final class HelixLowering(
       if (allSame) cachedCardTableBias = Some(v)
     }
 
-    // Intersect knownFinalFields iff every predecessor maps (obj, field) to the exact same SSA value
+    // Intersect knownFinalFields & knownMutableFields iff every predecessor maps (obj, field) to the exact same SSA value
     val loopWritesHeap = loopInfo.exists(_._2)
     if (!loopWritesHeap && firstState.knownFinalFields.nonEmpty) {
       firstState.knownFinalFields.foreach {
@@ -1798,6 +1807,19 @@ private[scalanative] final class HelixLowering(
             i += 1
           }
           if (allSame) knownFinalFields(k) = v
+      }
+    }
+    if (loopInfo.isEmpty && firstState.knownMutableFields.nonEmpty) {
+      firstState.knownMutableFields.foreach {
+        case (k, v) =>
+          var allSame = true
+          var i = 1
+          while (i < predStates.size && allSame) {
+            if (!predStates(i).knownMutableFields.get(k).contains(v))
+              allSame = false
+            i += 1
+          }
+          if (allSame) knownMutableFields(k) = v
       }
     }
   }
@@ -1850,10 +1872,18 @@ private[scalanative] final class HelixLowering(
         } else if (isReadOnlySafepointFreeIntrinsic(callee)) {
           // Pure read-only O(1) intrinsic (no C-ABI register clobber):
           // preserves all safepoint-free state including cached flags and
-          // known final fields. Record constant C11 atomic memory orders so
-          // atomic_{load,store}_explicit_ref can inline native LLVM atomics.
-          externName(callee).flatMap(AtomicMemoryOrderExterns.get).foreach { ord =>
-            atomicMemoryOrders(n) = ord
+          // known final fields. Clear mutable field cache on explicit atomic
+          // thread fences to preserve JMM visibility ordering. Record constant
+          // C11 atomic memory orders so atomic_{load,store}_explicit_ref can
+          // inline native LLVM atomics.
+          externName(callee).foreach { nm =>
+            if (nm == "scalanative_atomic_thread_fence") {
+              knownMutableFields.clear()
+            } else {
+              AtomicMemoryOrderExterns.get(nm).foreach { ord =>
+                atomicMemoryOrders(n) = ord
+              }
+            }
           }
         } else if (programAnalysis.isSafepointFreeCallee(callee)) {
           // Safepoint-free helper call (e.g. clone_barrier or acyclic Scala
@@ -1868,6 +1898,7 @@ private[scalanative] final class HelixLowering(
           safepointFreeDirectRefPtrs.clear()
           rawPtrLoadSlots.clear()
           knownFinalFields.clear()
+          knownMutableFields.clear()
         } else {
           clearSafepointState()
         }
@@ -1924,6 +1955,7 @@ private[scalanative] final class HelixLowering(
         ()
       case _: nir.Op.Store =>
         knownFinalFields.clear()
+        knownMutableFields.clear()
         rawPtrLoadSlots.clear()
       case _: nir.Op.AtomicStore =>
         // Inline NIR atomic stores are safepoint-free and emit no C-ABI calls,
@@ -1931,18 +1963,21 @@ private[scalanative] final class HelixLowering(
         // stay valid; fallback `GCHelixAtomicStoreRef` clears them explicitly in
         // `tryGenAtomicStoreWithBarriers`.
         knownFinalFields.clear()
+        knownMutableFields.clear()
         rawPtrLoadSlots.clear()
       case _: nir.Op.CmpXchg =>
         // Runtime CAS helpers clobber caller-saved registers, so clear cached
         // phase flags and card bias while preserving fresh-allocation elision.
         clearCachedBarriers()
         knownFinalFields.clear()
+        knownMutableFields.clear()
         rawPtrLoadSlots.clear()
       case nir.Op.AtomicUpdate(_, ty, ptr, _, _) =>
         // Wide inline `AtomicUpdate` is safepoint-free with no C-ABI calls;
         // compressed fallback `GCHelixAtomicExchangeRef` clears cached barriers
         // explicitly in `tryGenAtomicUpdateWithBarriers`.
         knownFinalFields.clear()
+        knownMutableFields.clear()
         rawPtrLoadSlots.clear()
         if (ty == nir.Type.Ptr) {
           mayBeStackallocAliases += n
@@ -1971,17 +2006,33 @@ private[scalanative] final class HelixLowering(
         if (isMayBeStackallocVal(ptr)) mayBeStackallocAliases += n
       case nir.Op.Conv(conv, _, _) if conv != nir.Conv.Bitcast =>
         mayBeStackallocAliases += n
-      case nir.Op.Load(nir.Type.Ptr, _, _, _) =>
-        mayBeStackallocAliases += n
-      case nir.Op.AtomicLoad(nir.Type.Ptr, ptr, _) =>
-        mayBeStackallocAliases += n
-        if (!isStackallocSlotPtr(ptr) && !isModuleSlotPtr(ptr, currentDefnName)) {
-          safepointFreeDirectRefPtrs += n
+      case nir.Op.Load(ty, _, ordOpt, _) =>
+        if (ty == nir.Type.Ptr) {
+          mayBeStackallocAliases += n
+        }
+        if (ordOpt.exists(o => o != nir.MemoryOrder.Unordered && o != nir.MemoryOrder.Monotonic)) {
+          knownMutableFields.clear()
+        }
+      case nir.Op.AtomicLoad(ty, ptr, _) =>
+        knownMutableFields.clear()
+        if (ty == nir.Type.Ptr) {
+          mayBeStackallocAliases += n
+          if (!isStackallocSlotPtr(ptr) && !isModuleSlotPtr(ptr, currentDefnName)) {
+            safepointFreeDirectRefPtrs += n
+          }
+        }
+      case _: nir.Op.AtomicFence =>
+        knownMutableFields.clear()
+      case nir.Op.Fieldload(_, _, name) =>
+        meta.analysis.infos.get(name) match {
+          case Some(f: Field) if f.attrs.isVolatile =>
+            knownMutableFields.clear()
+          case _ => ()
         }
       case vl: nir.Op.Varload if vl.resty == nir.Type.Ptr =>
         mayBeStackallocAliases += n
-      case _: nir.Op.Fieldload | _: nir.Op.Load | _: nir.Op.AtomicLoad | _: nir.Op.AtomicFence | _: nir.Op.Conv | _: nir.Op.Bin | _: nir.Op.Comp |
-          _: nir.Op.Arrayload | _: nir.Op.Arraylength | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf | _: nir.Op.Var | _: nir.Op.Varload | _: nir.Op.Method =>
+      case _: nir.Op.Conv | _: nir.Op.Bin | _: nir.Op.Comp | _: nir.Op.Arrayload | _: nir.Op.Arraylength | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf |
+          _: nir.Op.Var | _: nir.Op.Varload | _: nir.Op.Method =>
         ()
       case _ =>
         clearSafepointState()
@@ -2035,12 +2086,12 @@ private[scalanative] final class HelixLowering(
       field: Field,
       allowFinalCache: Boolean
   ): Option[nir.Local] = {
-    val cacheFinalRef =
+    val cacheRef =
       platform.useHelixGCBarriers && allowFinalCache &&
         isHelixReferenceType(ty) && !programAnalysis.isImmortalOrOffHeapType(ty) &&
-        !nullCheckOnlyLocals.contains(n) &&
-        field.attrs.isFinal && !field.attrs.isVolatile
-    if (cacheFinalRef) canonLocal(obj) else None
+        !nullCheckOnlyLocals.contains(n) && !field.attrs.isVolatile &&
+        (field.attrs.isFinal || !methodFieldAddrTaken.contains(field.name))
+    if (cacheRef) canonLocal(obj) else None
   }
 
   def lookupCachedFinalField(
@@ -2048,7 +2099,13 @@ private[scalanative] final class HelixLowering(
       name: nir.Global.Member,
       ty: nir.Type
   ): Option[nir.Val] =
-    objCanon.flatMap(id => knownFinalFields.get((id, name))).filter(_.ty == ty)
+    objCanon
+      .flatMap(id =>
+        knownFinalFields
+          .get((id, name))
+          .orElse(knownMutableFields.get((id, name)))
+      )
+      .filter(_.ty == ty)
 
   def isMayBeStackallocVal(v: nir.Val): Boolean =
     v.ty == nir.Type.Ptr || canonLocal(v).exists(mayBeStackallocAliases.contains)
@@ -2059,15 +2116,20 @@ private[scalanative] final class HelixLowering(
   def recordFinalFieldLoad(
       objCanon: Option[nir.Local],
       name: nir.Global.Member,
+      field: Field,
       n: nir.Local,
       ty: nir.Type
   ): Unit =
-    // Never cache an unpinned intra-block load into `knownFinalFields`:
-    // reusing it later could extend the unpinned decoded register across a
-    // subsequent safepoint.
+    // Never cache an unpinned intra-block load into `knownFinalFields` /
+    // `knownMutableFields`: reusing it later could extend the unpinned decoded
+    // register across a subsequent safepoint.
     if (!sameBlockSafepointFreeLocals.contains(n)) {
       objCanon.foreach { id =>
-        knownFinalFields((id, name)) = nir.Val.Local(n, ty)
+        if (field.attrs.isFinal) {
+          knownFinalFields((id, name)) = nir.Val.Local(n, ty)
+        } else {
+          knownMutableFields((id, name)) = nir.Val.Local(n, ty)
+        }
       }
     }
 
@@ -2095,6 +2157,9 @@ private[scalanative] final class HelixLowering(
     StoreBarrierHints(objCanon, elideSatb, elideCardMark, guaranteedInHeap)
   }
 
+  def clearMutableFieldCache(): Unit =
+    knownMutableFields.clear()
+
   def onFieldStoreComplete(
       hints: StoreBarrierHints,
       name: nir.Global.Member,
@@ -2102,7 +2167,12 @@ private[scalanative] final class HelixLowering(
       ty: nir.Type,
       value: nir.Val
   ): Unit = {
-    if (platform.useHelixGCBarriers && field.attrs.isFinal) {
+    if (!platform.useHelixGCBarriers) return
+    def isCacheSafeLocal(id: nir.Local): Boolean =
+      !nullCheckOnlyLocals.contains(id) &&
+        !sameBlockSafepointFreeLocals.contains(id) &&
+        !compressedRawEncByLoadId.contains(id)
+    if (field.attrs.isFinal) {
       // Invalidate any cached reads of `name` across all aliases (handles
       // constructor initialization before forwarding fresh stores).
       if (knownFinalFields.nonEmpty) {
@@ -2112,8 +2182,29 @@ private[scalanative] final class HelixLowering(
       if (hints.elideSatb && !field.attrs.isVolatile &&
           isHelixReferenceType(ty) && !programAnalysis.isImmortalOrOffHeapType(ty)) {
         (hints.objCanon, value) match {
-          case (Some(id), v @ nir.Val.Local(_, vTy)) if vTy == ty =>
-            knownFinalFields((id, name)) = v
+          case (Some(id), v @ nir.Val.Local(vid, vTy)) if vTy == ty =>
+            val rootId = canonLocal(v).getOrElse(vid)
+            if (isCacheSafeLocal(vid) && isCacheSafeLocal(rootId)) {
+              knownFinalFields((id, name)) = v
+            }
+          case _ => ()
+        }
+      }
+    } else if (field.attrs.isVolatile) {
+      knownMutableFields.clear()
+    } else {
+      if (knownMutableFields.nonEmpty) {
+        knownMutableFields --=
+          knownMutableFields.keysIterator.filter(_._2 == name).toList
+      }
+      if (!methodFieldAddrTaken.contains(name) &&
+          isHelixReferenceType(ty) && !programAnalysis.isImmortalOrOffHeapType(ty)) {
+        (hints.objCanon, value) match {
+          case (Some(id), v @ nir.Val.Local(vid, vTy)) if vTy == ty =>
+            val rootId = canonLocal(v).getOrElse(vid)
+            if (isCacheSafeLocal(vid) && isCacheSafeLocal(rootId)) {
+              knownMutableFields((id, name)) = v
+            }
           case _ => ()
         }
       }
@@ -2259,7 +2350,8 @@ private[scalanative] final class HelixLowering(
               allowCachedFlag = cachedIsEvac.isDefined,
               nullGuardFirst = false,
               isWide = false,
-              lazySlotPtr = lazySlotPtr
+              lazySlotPtr = lazySlotPtr,
+              knownNonNull = true
             )
           } else {
             decoded
@@ -2288,7 +2380,8 @@ private[scalanative] final class HelixLowering(
             unwind,
             nullGuardFirst = false,
             isWide = false,
-            lazySlotPtr = lazySlotPtr
+            lazySlotPtr = lazySlotPtr,
+            knownNonNull = isKnownNonNull
           )
           buf.let(n, copyOrNamedValue(n, ty, resolved), unwind)
         } else {
@@ -2310,7 +2403,8 @@ private[scalanative] final class HelixLowering(
         unwind,
         nullGuardFirst = nullGuardFirst,
         isWide = true,
-        lazySlotPtr = lazySlotPtr
+        lazySlotPtr = lazySlotPtr,
+        knownNonNull = isKnownNonNull
       )
       buf.let(n, copyOrNamedValue(n, ty, resolved), unwind)
     } else {
@@ -2815,7 +2909,8 @@ private[scalanative] final class HelixLowering(
                   unwind,
                   allowCachedFlag = cachedIsEvac.isDefined,
                   nullGuardFirst = false,
-                  isWide = false
+                  isWide = false,
+                  knownNonNull = true
                 )
               else decoded
             buf.jump(nir.Next.Label(doneL, Seq(resolved)))
@@ -3906,7 +4001,8 @@ private[scalanative] final class HelixLowering(
                 unwind,
                 allowCachedFlag = cachedIsEvac.isDefined,
                 nullGuardFirst = false,
-                isWide = false
+                isWide = false,
+                knownNonNull = true
               ),
             (b, slot) =>
               genSatbPreWrite(
@@ -3962,7 +4058,8 @@ private[scalanative] final class HelixLowering(
       allowCachedFlag: Boolean = true,
       nullGuardFirst: Boolean = false,
       isWide: Boolean = false,
-      lazySlotPtr: Option[() => nir.Val] = None
+      lazySlotPtr: Option[() => nir.Val] = None,
+      knownNonNull: Boolean = false
   )(implicit
       fresh: nir.Fresh,
       srcPosition: nir.SourcePosition,
@@ -3977,14 +4074,33 @@ private[scalanative] final class HelixLowering(
     val rawPtr =
       if (loadedVal.ty == nir.Type.Ptr) loadedVal
       else conv(nir.Conv.Bitcast, nir.Type.Ptr, loadedVal, unwind)
+    def loadBarrierCallSig(assumeNonNull: Boolean): nir.Type.Function =
+      if (!assumeNonNull) GCHelixLoadBarrierSig
+      else
+        resultTy match {
+          case nir.Type.Ref(name, exact, _)
+              if resultTy != nir.Type.Unit &&
+                resultTy != nir.Type.Null &&
+                resultTy != nir.Type.Nothing =>
+            GCHelixLoadBarrierSig.copy(
+              ret = nir.Type.Ref(name, exact, nullable = false)
+            )
+          case nir.Type.Array(elem, _) =>
+            GCHelixLoadBarrierSig.copy(
+              ret = nir.Type.Array(elem, nullable = false)
+            )
+          case _ => GCHelixLoadBarrierSig
+        }
+
     if (buf.size > HelixInlineBarrierMaxInsts) {
+      val callSig = loadBarrierCallSig(knownNonNull)
       val fastPtr = call(
-        GCHelixLoadBarrierSig,
+        callSig,
         barrierFast,
         Seq(rawPtr, slotPtr),
         nir.Next.None
       )
-      return (if (resultTy == nir.Type.Ptr) fastPtr
+      return (if (resultTy == callSig.ret) fastPtr
               else conv(nir.Conv.Bitcast, resultTy, fastPtr, unwind))
     }
 
@@ -3992,7 +4108,11 @@ private[scalanative] final class HelixLowering(
       HelixInlineCsetFilterMaxInsts > 0 &&
         buf.size <= HelixInlineCsetFilterMaxInsts
 
-    def emitColdSlowBlock(slowEntryL: nir.Local, doneTargetL: nir.Local): Unit = {
+    def emitColdSlowBlock(
+        slowEntryL: nir.Local,
+        doneTargetL: nir.Local,
+        assumeNonNull: Boolean
+    ): Unit = {
       label(slowEntryL)
       if (inlineColdCsetFilter) {
         val checkCsetL = fresh()
@@ -4053,14 +4173,15 @@ private[scalanative] final class HelixLowering(
         case Some(mk) => mk()
         case None     => slotPtr
       }
+      val callSig = loadBarrierCallSig(assumeNonNull)
       val forwardedPtr = call(
-        GCHelixLoadBarrierSig,
+        callSig,
         barrierSlow,
         Seq(rawPtr, effectiveSlotPtr),
         nir.Next.None
       )
       val forwardedTyped =
-        if (resultTy == nir.Type.Ptr) forwardedPtr
+        if (resultTy == callSig.ret) forwardedPtr
         else conv(nir.Conv.Bitcast, resultTy, forwardedPtr, unwind)
       jump(nir.Next.Label(doneTargetL, Seq(forwardedTyped)))
     }
@@ -4088,7 +4209,7 @@ private[scalanative] final class HelixLowering(
       val isEvac = comp(nir.Comp.Ine, nir.Type.Byte, evac, nir.Val.Byte(0), unwind)
       branch(isEvac, nir.Next(slowL), nir.Next.Label(doneL, Seq(loadedVal)))
 
-      emitColdSlowBlock(slowL, doneL)
+      emitColdSlowBlock(slowL, doneL, assumeNonNull = true)
 
       label(doneL, Seq(merged))
       return merged
@@ -4118,7 +4239,7 @@ private[scalanative] final class HelixLowering(
     // `slotPtr` GEP materialization to true CSet hits.
     branch(isEvac, nir.Next(slowL), nir.Next.Label(doneL, Seq(loadedVal)))
 
-    emitColdSlowBlock(slowL, doneL)
+    emitColdSlowBlock(slowL, doneL, assumeNonNull = knownNonNull)
 
     label(doneL, Seq(merged))
     merged
@@ -4331,8 +4452,8 @@ private[scalanative] final class HelixLowering(
    *
    *  Trade-off: because the compiler and GC cannot track when an arbitrary off-heap slot is cleared or freed, `scalanative_GC_helix_pin_raw_ptr` must
    *  conservatively permanently pin the object's region until the object dies (cleared at Old Final-Mark / Full STW). Hot runtime paths with call-scoped
-   *  lifetimes (such as `java.util.zip.{Deflater,Inflater}`) should pass pointers to a `scalanative_*` C helper under `GC.pinScoped`/`GC.unpinScoped` (or
-   *  use `StableRef`) rather than storing raw heap pointers into off-heap structs from Scala.
+   *  lifetimes (such as `java.util.zip.{Deflater,Inflater}`) should pass pointers to a `scalanative_*` C helper under `GC.pinScoped`/`GC.unpinScoped` (or use
+   *  `StableRef`) rather than storing raw heap pointers into off-heap structs from Scala.
    */
   private def emitOffHeapRawPtrStorePin(
       buf: nir.InstructionBuilder,

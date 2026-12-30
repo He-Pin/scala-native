@@ -308,7 +308,7 @@ private[scalanative] object HelixLoweringAnalysis {
 
   def isHeapWriteOp(op: nir.Op): Boolean = op match {
     case _: nir.Op.Fieldstore | _: nir.Op.Store | _: nir.Op.Arraystore | _: nir.Op.AtomicStore | _: nir.Op.AtomicUpdate | _: nir.Op.CmpXchg => true
-    case _                                                                                                                                   => false
+    case _                                                                                                                                  => false
   }
 
   /** True iff `defn` is a tiny acyclic straight-line leaf method (`<= 32` NIR instructions) with zero loops, zero heap allocations, zero non-intrinsic calls,
@@ -1408,9 +1408,9 @@ private[scalanative] object HelixLoweringAnalysis {
                       case _          => false
                     } =>
                   ()
-                case _: nir.Op.Fieldload | _: nir.Op.Fieldstore | _: nir.Op.Field | _: nir.Op.Load | _: nir.Op.Store | _: nir.Op.Fence |
-                    _: nir.Op.AtomicLoad | _: nir.Op.AtomicStore | _: nir.Op.AtomicUpdate | _: nir.Op.CmpXchg | _: nir.Op.AtomicFence | _: nir.Op.Elem |
-                    _: nir.Op.Conv | _: nir.Op.Bin | _: nir.Op.Comp | _: nir.Op.Arrayload | _: nir.Op.Arraystore | _: nir.Op.Arraylength | _: nir.Op.SizeOf |
+                case _: nir.Op.Fieldload | _: nir.Op.Fieldstore | _: nir.Op.Field | _: nir.Op.Load | _: nir.Op.Store | _: nir.Op.Fence | _: nir.Op.AtomicLoad |
+                    _: nir.Op.AtomicStore | _: nir.Op.AtomicUpdate | _: nir.Op.CmpXchg | _: nir.Op.AtomicFence | _: nir.Op.Elem | _: nir.Op.Conv |
+                    _: nir.Op.Bin | _: nir.Op.Comp | _: nir.Op.Arrayload | _: nir.Op.Arraystore | _: nir.Op.Arraylength | _: nir.Op.SizeOf |
                     _: nir.Op.AlignmentOf | _: nir.Op.Var | _: nir.Op.Varload | _: nir.Op.Varstore | _: nir.Op.Method =>
                   ()
                 case _ =>

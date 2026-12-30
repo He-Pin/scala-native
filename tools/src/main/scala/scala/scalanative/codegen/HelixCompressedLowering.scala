@@ -224,8 +224,13 @@ private[scalanative] final class HelixCompressedLowering(
       scopeId: nir.ScopeId
   ): nir.Val = {
     val analysis = programAnalysis()
+    val staticOnly =
+      !analysis.hasCustomOffHeapObjects &&
+        isHelixReferenceType(resultTy) &&
+        analysis.isOffHeapOnlyType(resultTy)(meta)
     val shape =
-      if (analysis.isGuaranteedHeapOnlyType(resultTy)) LateRefHelper.HeapOnly
+      if (staticOnly) LateRefHelper.StaticOnly
+      else if (analysis.isGuaranteedHeapOnlyType(resultTy)) LateRefHelper.HeapOnly
       else if (!analysis.hasOffHeapDynamicObjects) LateRefHelper.HeapOrStatic
       else LateRefHelper.Any
 
@@ -345,6 +350,22 @@ private[scalanative] final class HelixCompressedLowering(
       conv(nir.Conv.Inttoptr, nir.Type.Ptr, finalAddr, unwind)
     }
 
+    def decodeStaticOnly(): nir.Val = {
+      val enc64 = conv(nir.Conv.Zext, sizeTy, enc, unwind)
+      val shifted = bin(nir.Bin.Shl, sizeTy, enc64, shiftVal, unwind)
+      val staticDecBase = loadStaticDecBase()
+      val decodedAddr = bin(nir.Bin.Iadd, sizeTy, staticDecBase, shifted, unwind)
+      val finalAddr =
+        if (knownNonNull) decodedAddr
+        else {
+          val nonZero =
+            comp(nir.Comp.Ine, nir.Type.Int, enc, nir.Val.Int(0), unwind)
+          val nullMask = conv(nir.Conv.Sext, sizeTy, nonZero, unwind)
+          bin(nir.Bin.And, sizeTy, decodedAddr, nullMask, unwind)
+        }
+      conv(nir.Conv.Inttoptr, nir.Type.Ptr, finalAddr, unwind)
+    }
+
     // The shift of a zero-based reference. Null decodes to null, and no bit of
     // the reference is lost.
     def decodeZeroBased(): nir.Val = {
@@ -354,6 +375,7 @@ private[scalanative] final class HelixCompressedLowering(
 
     def decodeInReach(): nir.Val =
       if (zeroBasedRefs) decodeZeroBased()
+      else if (shape == LateRefHelper.StaticOnly) decodeStaticOnly()
       else if (shape == LateRefHelper.HeapOnly) decodeHeapOnly()
       else decodeHeapOrStatic()
 
@@ -394,8 +416,7 @@ private[scalanative] final class HelixCompressedLowering(
   /** Branchless 32-bit compressed reference encode (`Ptr/Ref -> uint32_t`).
    *
    *  @param knownInHeap
-   *    the reference was returned by a GC allocation, so it is in the heap and
-   *    not null whatever its static type
+   *    the reference was returned by a GC allocation, so it is in the heap and not null whatever its static type
    */
   def genEncodeCompressedRef(
       buf: nir.InstructionBuilder,
@@ -419,8 +440,14 @@ private[scalanative] final class HelixCompressedLowering(
       case _ => ()
     }
     val analysis = programAnalysis()
+    val staticOnly =
+      !knownInHeap && !analysis.hasCustomOffHeapObjects && (
+        (isHelixReferenceType(slotTy) && analysis.isOffHeapOnlyType(slotTy)(meta)) ||
+        (isHelixReferenceType(origVal.ty) && analysis.isOffHeapOnlyType(origVal.ty)(meta))
+      )
     val shape =
-      if (knownInHeap || analysis.isGuaranteedHeapOnlyType(slotTy) ||
+      if (staticOnly) LateRefHelper.StaticOnly
+      else if (knownInHeap || analysis.isGuaranteedHeapOnlyType(slotTy) ||
           analysis.isGuaranteedHeapOnlyType(origVal.ty)) LateRefHelper.HeapOnly
       else if (!analysis.hasOffHeapDynamicObjects) LateRefHelper.HeapOrStatic
       else LateRefHelper.Any
@@ -448,18 +475,16 @@ private[scalanative] final class HelixCompressedLowering(
         else
           buf.call(
             GCHelixPinRefRegSig,
-            GCHelixPinRefReg,
+            if (nonNull) GCHelixPinRefRegNonNull else GCHelixPinRefReg,
             Seq(rawPtr0),
             nir.Next.None
           )
-      genEncodeBody(buf, rawPtr, shape, nonNull, unwind)
+      genEncodeBody(buf, rawPtr, rawPtr0, shape, nonNull, unwind)
     }
   }
 
-  /** The encode of a string literal or a class literal. Both are written into
-   *  the static object sections, and the runtime refuses to start with
-   *  compressed references when it cannot encode the whole span of those
-   *  sections. So the reference needs no null, heap or off-heap check.
+  /** The encode of a string literal or a class literal. Both are written into the static object sections, and the runtime refuses to start with compressed
+   *  references when it cannot encode the whole span of those sections. So the reference needs no null, heap or off-heap check.
    */
   private def genEncodeStatic(
       buf: nir.InstructionBuilder,
@@ -507,10 +532,15 @@ private[scalanative] final class HelixCompressedLowering(
     buf.conv(nir.Conv.Trunc, nir.Type.Int, shifted, unwind)
   }
 
-  /** The encode itself, `Ptr -> uint32_t`, of a reference of the given [[HelixBarriers.LateRefHelper]] shape. */
+  /** The encode itself, `Ptr -> uint32_t`, of a reference of the given [[HelixBarriers.LateRefHelper]] shape.
+   *
+   *  @param unpinnedPtr
+   *    `rawPtr` before the opaque register pin. The null test uses it, so that LLVM folds the null mask away when it knows that the reference is not null.
+   */
   private def genEncodeBody(
       buf: nir.InstructionBuilder,
       rawPtr: nir.Val,
+      unpinnedPtr: nir.Val,
       shape: Int,
       knownNonNull: Boolean,
       unwind: => nir.Next
@@ -541,6 +571,17 @@ private[scalanative] final class HelixCompressedLowering(
 
     if (zeroBasedRefs && shape != LateRefHelper.Any) {
       genEncodeZeroBased(buf, addr, unwind)
+    } else if (shape == LateRefHelper.StaticOnly) {
+      val staticDecBase = loadStaticDecBase()
+      val diff = bin(nir.Bin.Isub, sizeTy, addr, staticDecBase, unwind)
+      val shifted = bin(nir.Bin.Lshr, sizeTy, diff, shiftVal, unwind)
+      val raw = conv(nir.Conv.Trunc, nir.Type.Int, shifted, unwind)
+      if (knownNonNull) raw
+      else {
+        val nonZero = comp(nir.Comp.Ine, nir.Type.Ptr, unpinnedPtr, nir.Val.Null, unwind)
+        val nullMask = conv(nir.Conv.Sext, nir.Type.Int, nonZero, unwind)
+        bin(nir.Bin.And, nir.Type.Int, raw, nullMask, unwind)
+      }
     } else if (shape == LateRefHelper.HeapOnly) {
       val heapDecBase = loadHeapDecBase()
       val diff = bin(nir.Bin.Isub, sizeTy, addr, heapDecBase, unwind)
@@ -548,7 +589,7 @@ private[scalanative] final class HelixCompressedLowering(
       val raw = conv(nir.Conv.Trunc, nir.Type.Int, shifted, unwind)
       if (knownNonNull) raw
       else {
-        val nonZero = comp(nir.Comp.Ine, sizeTy, addr, nir.Val.Size(0), unwind)
+        val nonZero = comp(nir.Comp.Ine, nir.Type.Ptr, unpinnedPtr, nir.Val.Null, unwind)
         val nullMask = conv(nir.Conv.Sext, nir.Type.Int, nonZero, unwind)
         bin(nir.Bin.And, nir.Type.Int, raw, nullMask, unwind)
       }
@@ -576,7 +617,7 @@ private[scalanative] final class HelixCompressedLowering(
       val raw = conv(nir.Conv.Trunc, nir.Type.Int, shifted, unwind)
       if (knownNonNull) raw
       else {
-        val nonZero = comp(nir.Comp.Ine, sizeTy, addr, nir.Val.Size(0), unwind)
+        val nonZero = comp(nir.Comp.Ine, nir.Type.Ptr, unpinnedPtr, nir.Val.Null, unwind)
         val nullMask = conv(nir.Conv.Sext, nir.Type.Int, nonZero, unwind)
         bin(nir.Bin.And, nir.Type.Int, raw, nullMask, unwind)
       }
@@ -644,7 +685,7 @@ private[scalanative] final class HelixCompressedLowering(
       buf.ret(buf.conv(nir.Conv.Bitcast, helper.sig.ret, raw, nir.Next.None))
     } else {
       val raw = buf.conv(nir.Conv.Bitcast, nir.Type.Ptr, param, nir.Next.None)
-      buf.ret(genEncodeBody(buf, raw, helper.shape, helper.nonNull, nir.Next.None))
+      buf.ret(genEncodeBody(buf, raw, raw, helper.shape, helper.nonNull, nir.Next.None))
     }
     nir.Defn.Define(LateRefHelper.attrs, helper.name, helper.sig, buf.toSeq)
   }

@@ -43,6 +43,12 @@
 #endif
 #endif
 
+#if defined(__clang__) && defined(__has_builtin)
+#if __has_builtin(__builtin_nontemporal_store)
+#define HELIX_SIMD_HAS_NT_STORE 1
+#endif
+#endif
+
 #if defined(_MSC_VER)
 #include <string.h>
 #define HELIX_SIMD_MEMCPY(dst, src, n) memcpy((dst), (src), (n))
@@ -852,13 +858,13 @@ static inline size_t HelixSimd_FindNextDirtyCard(const uint8_t *cards,
         uint8x16_t v2 = vld1q_u8(cards + c + 32U);
         uint8x16_t v3 = vld1q_u8(cards + c + 48U);
         uint8x16_t any = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
-        if (vmaxvq_u8(any) != 0U) {
+        if (vmaxvq_u32(vreinterpretq_u32_u8(any)) != 0U) {
 #if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-            if (vmaxvq_u8(v0) != 0U)
+            if (vmaxvq_u32(vreinterpretq_u32_u8(v0)) != 0U)
                 return c + helixNeonFirstNonZero16(v0);
-            if (vmaxvq_u8(v1) != 0U)
+            if (vmaxvq_u32(vreinterpretq_u32_u8(v1)) != 0U)
                 return c + 16U + helixNeonFirstNonZero16(v1);
-            if (vmaxvq_u8(v2) != 0U)
+            if (vmaxvq_u32(vreinterpretq_u32_u8(v2)) != 0U)
                 return c + 32U + helixNeonFirstNonZero16(v2);
             return c + 48U + helixNeonFirstNonZero16(v3);
 #else
@@ -869,7 +875,7 @@ static inline size_t HelixSimd_FindNextDirtyCard(const uint8_t *cards,
     }
     while (c + 16U <= end) {
         uint8x16_t v = vld1q_u8(cards + c);
-        if (vmaxvq_u8(v) != 0U) {
+        if (vmaxvq_u32(vreinterpretq_u32_u8(v)) != 0U) {
 #if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
             return c + helixNeonFirstNonZero16(v);
 #else
@@ -987,13 +993,13 @@ static inline size_t HelixSimd_FindNextDirtyCardPair(const uint8_t *a,
         uint8x16_t u2 = vorrq_u8(vld1q_u8(a + c + 32U), vld1q_u8(b + c + 32U));
         uint8x16_t u3 = vorrq_u8(vld1q_u8(a + c + 48U), vld1q_u8(b + c + 48U));
         uint8x16_t any = vorrq_u8(vorrq_u8(u0, u1), vorrq_u8(u2, u3));
-        if (vmaxvq_u8(any) != 0U) {
+        if (vmaxvq_u32(vreinterpretq_u32_u8(any)) != 0U) {
 #if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-            if (vmaxvq_u8(u0) != 0U)
+            if (vmaxvq_u32(vreinterpretq_u32_u8(u0)) != 0U)
                 return c + helixNeonFirstNonZero16(u0);
-            if (vmaxvq_u8(u1) != 0U)
+            if (vmaxvq_u32(vreinterpretq_u32_u8(u1)) != 0U)
                 return c + 16U + helixNeonFirstNonZero16(u1);
-            if (vmaxvq_u8(u2) != 0U)
+            if (vmaxvq_u32(vreinterpretq_u32_u8(u2)) != 0U)
                 return c + 32U + helixNeonFirstNonZero16(u2);
             return c + 48U + helixNeonFirstNonZero16(u3);
 #else
@@ -1004,7 +1010,7 @@ static inline size_t HelixSimd_FindNextDirtyCardPair(const uint8_t *a,
     }
     while (c + 16U <= end) {
         uint8x16_t u = vorrq_u8(vld1q_u8(a + c), vld1q_u8(b + c));
-        if (vmaxvq_u8(u) != 0U) {
+        if (vmaxvq_u32(vreinterpretq_u32_u8(u)) != 0U) {
 #if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
             return c + helixNeonFirstNonZero16(u);
 #else
@@ -1111,13 +1117,13 @@ HelixSimd_FindNextDirtyCardTriple(const uint8_t *a, const uint8_t *b,
             vorrq_u8(vorrq_u8(vld1q_u8(a + c + 48U), vld1q_u8(b + c + 48U)),
                      vld1q_u8(d + c + 48U));
         uint8x16_t any = vorrq_u8(vorrq_u8(u0, u1), vorrq_u8(u2, u3));
-        if (vmaxvq_u8(any) != 0U) {
+        if (vmaxvq_u32(vreinterpretq_u32_u8(any)) != 0U) {
 #if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-            if (vmaxvq_u8(u0) != 0U)
+            if (vmaxvq_u32(vreinterpretq_u32_u8(u0)) != 0U)
                 return c + helixNeonFirstNonZero16(u0);
-            if (vmaxvq_u8(u1) != 0U)
+            if (vmaxvq_u32(vreinterpretq_u32_u8(u1)) != 0U)
                 return c + 16U + helixNeonFirstNonZero16(u1);
-            if (vmaxvq_u8(u2) != 0U)
+            if (vmaxvq_u32(vreinterpretq_u32_u8(u2)) != 0U)
                 return c + 32U + helixNeonFirstNonZero16(u2);
             return c + 48U + helixNeonFirstNonZero16(u3);
 #else
@@ -1129,7 +1135,7 @@ HelixSimd_FindNextDirtyCardTriple(const uint8_t *a, const uint8_t *b,
     while (c + 16U <= end) {
         uint8x16_t u = vorrq_u8(vorrq_u8(vld1q_u8(a + c), vld1q_u8(b + c)),
                                 vld1q_u8(d + c));
-        if (vmaxvq_u8(u) != 0U) {
+        if (vmaxvq_u32(vreinterpretq_u32_u8(u)) != 0U) {
 #if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
             return c + helixNeonFirstNonZero16(u);
 #else
@@ -1245,7 +1251,7 @@ static inline uint64_t HelixSimd_SnapDirtyMask64(const uint8_t *snap) {
     uint8x16_t m2 = vceqq_u8(vld1q_u8(snap + 32U), vOne);
     uint8x16_t m3 = vceqq_u8(vld1q_u8(snap + 48U), vOne);
     uint8x16_t any = vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3));
-    if (vmaxvq_u8(any) == 0U) {
+    if (vmaxvq_u32(vreinterpretq_u32_u8(any)) == 0U) {
         return 0ULL;
     }
     atomic_thread_fence(memory_order_acquire);
@@ -1337,7 +1343,7 @@ static inline uint64_t HelixSimd_DeltaDirtyMask64(const uint8_t *snap,
     uint8x16_t m3 =
         vorrq_u8(vceqq_u8(vld1q_u8(snap + 48U), vOne), vtstq_u8(d3, d3));
     uint8x16_t any = vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3));
-    if (vmaxvq_u8(any) == 0U) {
+    if (vmaxvq_u32(vreinterpretq_u32_u8(any)) == 0U) {
         return 0ULL;
     }
     atomic_thread_fence(memory_order_acquire);
@@ -2064,6 +2070,11 @@ static inline uint64_t HelixSimd_XorDiffOr64(const uint64_t *vals, size_t n) {
     acc = (uint64_t)_mm_cvtsi128_si64(m128) |
           (uint64_t)_mm_cvtsi128_si64(_mm_srli_si128(m128, 8));
 #endif
+#if defined(__clang__)
+    // Scalar tail has strictly < 8 elements; suppress dead auto-vectorized
+    // second SIMD loop that doubles code size on ARM64/x86_64.
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
     for (; i < n; i++) {
         acc |= (vals[i] ^ ref);
     }
@@ -2099,24 +2110,26 @@ static inline bool HelixSimd_MergeCardLine64(uint8_t drain[64],
     uint8x16_t s2 = vld1q_u8(snap + 32U);
     uint8x16_t s3 = vld1q_u8(snap + 48U);
     uint8x16_t sAny = vorrq_u8(vorrq_u8(s0, s1), vorrq_u8(s2, s3));
-    uint8x16_t uAny = vorrq_u8(dAny, sAny);
+    uint8x16_t allAny = vorrq_u8(dAny, sAny);
 
-    bool deltaNz = false;
+    uint8x16_t xAny = vdupq_n_u8(0U);
     if (deltaSnapOrNull != NULL) {
         uint8x16_t x0 = vld1q_u8(deltaSnapOrNull + 0U);
         uint8x16_t x1 = vld1q_u8(deltaSnapOrNull + 16U);
         uint8x16_t x2 = vld1q_u8(deltaSnapOrNull + 32U);
         uint8x16_t x3 = vld1q_u8(deltaSnapOrNull + 48U);
-        uint8x16_t xAny = vorrq_u8(vorrq_u8(x0, x1), vorrq_u8(x2, x3));
-        deltaNz = (vmaxvq_u8(xAny) != 0U);
+        xAny = vorrq_u8(vorrq_u8(x0, x1), vorrq_u8(x2, x3));
+        allAny = vorrq_u8(allAny, xAny);
     }
-    bool drainNz = (vmaxvq_u8(dAny) != 0U);
-    bool snapNz = (vmaxvq_u8(sAny) != 0U);
-    if (!drainNz && !snapNz && !deltaNz) {
+    if (vmaxvq_u32(vreinterpretq_u32_u8(allAny)) == 0U) {
         *outDrainDirtyMask = 0ULL;
         *outPreserveYoungMask = 0ULL;
         return false;
     }
+    bool deltaNz = (deltaSnapOrNull != NULL) &&
+                   (vmaxvq_u32(vreinterpretq_u32_u8(xAny)) != 0U);
+    bool drainNz = (vmaxvq_u32(vreinterpretq_u32_u8(dAny)) != 0U);
+    bool snapNz = (vmaxvq_u32(vreinterpretq_u32_u8(sAny)) != 0U);
     uint8x16_t zero = vdupq_n_u8(0U);
     if (deltaNz) {
         vst1q_u8(deltaSnapOrNull + 0U, zero);
@@ -2136,6 +2149,11 @@ static inline bool HelixSimd_MergeCardLine64(uint8_t drain[64],
         vst1q_u8(snap + 32U, zero);
         vst1q_u8(snap + 48U, zero);
     }
+    if (!drainNz && !snapNz) {
+        *outDrainDirtyMask = 0ULL;
+        *outPreserveYoungMask = 0ULL;
+        return true;
+    }
     static const uint8_t kBitPos[16] = {1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U,
                                         1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U};
     uint8x16_t bp = vld1q_u8(kBitPos);
@@ -2153,23 +2171,19 @@ static inline bool HelixSimd_MergeCardLine64(uint8_t drain[64],
     } else {
         *outDrainDirtyMask = 0ULL;
     }
-    if (vmaxvq_u8(uAny) != 0U) {
-        uint8x16_t u0 = vorrq_u8(d0, s0);
-        uint8x16_t u1 = vorrq_u8(d1, s1);
-        uint8x16_t u2 = vorrq_u8(d2, s2);
-        uint8x16_t u3 = vorrq_u8(d3, s3);
-        uint8x16_t m0 = vtstq_u8(u0, u0);
-        uint8x16_t m1 = vtstq_u8(u1, u1);
-        uint8x16_t m2 = vtstq_u8(u2, u2);
-        uint8x16_t m3 = vtstq_u8(u3, u3);
-        uint8x16_t p01 = vpaddq_u8(vandq_u8(m0, bp), vandq_u8(m1, bp));
-        uint8x16_t p23 = vpaddq_u8(vandq_u8(m2, bp), vandq_u8(m3, bp));
-        uint8x16_t q0 = vpaddq_u8(p01, p23);
-        uint8x16_t r0 = vpaddq_u8(q0, q0);
-        *outPreserveYoungMask = vgetq_lane_u64(vreinterpretq_u64_u8(r0), 0);
-    } else {
-        *outPreserveYoungMask = 0ULL;
-    }
+    uint8x16_t u0 = vorrq_u8(d0, s0);
+    uint8x16_t u1 = vorrq_u8(d1, s1);
+    uint8x16_t u2 = vorrq_u8(d2, s2);
+    uint8x16_t u3 = vorrq_u8(d3, s3);
+    uint8x16_t pm0 = vtstq_u8(u0, u0);
+    uint8x16_t pm1 = vtstq_u8(u1, u1);
+    uint8x16_t pm2 = vtstq_u8(u2, u2);
+    uint8x16_t pm3 = vtstq_u8(u3, u3);
+    uint8x16_t pp01 = vpaddq_u8(vandq_u8(pm0, bp), vandq_u8(pm1, bp));
+    uint8x16_t pp23 = vpaddq_u8(vandq_u8(pm2, bp), vandq_u8(pm3, bp));
+    uint8x16_t pq0 = vpaddq_u8(pp01, pp23);
+    uint8x16_t pr0 = vpaddq_u8(pq0, pq0);
+    *outPreserveYoungMask = vgetq_lane_u64(vreinterpretq_u64_u8(pr0), 0);
     return true;
 #elif defined(HELIX_SIMD_AVX2)
     __m256i d0 = _mm256_loadu_si256((const __m256i *)(drain + 0U));
@@ -2442,7 +2456,7 @@ HelixSimd_ClearSnapAndExtractDirty64(uint8_t snap[64],
     uint8x16_t s2 = vld1q_u8(snap + 32U);
     uint8x16_t s3 = vld1q_u8(snap + 48U);
     uint8x16_t any = vorrq_u8(vorrq_u8(s0, s1), vorrq_u8(s2, s3));
-    if (vmaxvq_u8(any) == 0U) {
+    if (vmaxvq_u32(vreinterpretq_u32_u8(any)) == 0U) {
         *outDirtyEq1Mask = 0ULL;
         return false;
     }
@@ -2554,10 +2568,10 @@ HelixSimd_ClearSnapAndExtractDirty64(uint8_t snap[64],
 
 // Cache-friendly SIMD streaming zeroer for background idle warm-region
 // pre-zeroing: bypasses L1/L2/L3 caches via non-temporal vector stores on
-// x86_64 (`vmovntdq`/`movntdq` + `sfence`) and unrolled 64B vector stores on
-// ARM64 NEON so idle pre-zeroing never evicts hot mutator working sets.
-// Falls back cleanly to memset under
-// ASan/TSan/MSan/UBSan/CBMC/32-bit/unaligned.
+// x86_64 (`vmovntdq`/`movntdq` + `sfence`) and ARM64 NEON (`stnp q, q` +
+// release fence) so idle pre-zeroing never evicts hot mutator working sets
+// and never collapses into cache-allocating `bzero`/`memset`. Falls back
+// cleanly to memset under ASan/TSan/MSan/UBSan/CBMC/32-bit/unaligned.
 static inline void HelixSimd_StreamZero64B(void *dst, size_t len) {
     if (len == 0U) {
         return;
@@ -2589,6 +2603,29 @@ static inline void HelixSimd_StreamZero64B(void *dst, size_t len) {
 #elif !defined(HELIX_SIMD_NO_STREAM_STORE) && defined(HELIX_SIMD_NEON)
     if ((((uintptr_t)dst & 63U) == 0U) && ((len & 63U) == 0U)) {
         uint8_t *p = (uint8_t *)dst;
+#if defined(HELIX_SIMD_HAS_NT_STORE)
+        typedef uint64_t helix_nt_u64x4
+            __attribute__((vector_size(32), aligned(16), __may_alias__));
+        const helix_nt_u64x4 z = {0ULL, 0ULL, 0ULL, 0ULL};
+        for (size_t off = 0U; off < len; off += 64U) {
+            __builtin_nontemporal_store(
+                z, (helix_nt_u64x4 *)(void *)(p + off + 0U));
+            __builtin_nontemporal_store(
+                z, (helix_nt_u64x4 *)(void *)(p + off + 32U));
+        }
+        atomic_thread_fence(memory_order_release);
+#elif defined(__GNUC__) && defined(__aarch64__)
+        const uint8x16_t z = vdupq_n_u8(0U);
+        for (size_t off = 0U; off < len; off += 64U) {
+            uint8_t *q = p + off;
+            __asm__ volatile("stnp %q0, %q0, [%1]\n\t"
+                             "stnp %q0, %q0, [%1, #32]"
+                             :
+                             : "w"(z), "r"(q)
+                             : "memory");
+        }
+        atomic_thread_fence(memory_order_release);
+#else
         const uint8x16_t z = vdupq_n_u8(0U);
         for (size_t off = 0U; off < len; off += 64U) {
             vst1q_u8(p + off + 0U, z);
@@ -2596,6 +2633,7 @@ static inline void HelixSimd_StreamZero64B(void *dst, size_t len) {
             vst1q_u8(p + off + 32U, z);
             vst1q_u8(p + off + 48U, z);
         }
+#endif
         return;
     }
 #endif
@@ -2616,7 +2654,7 @@ static inline bool HelixSimd_ClearIfDirty64B(void *line64) {
     uint8x16_t v2 = vld1q_u8(p + 32U);
     uint8x16_t v3 = vld1q_u8(p + 48U);
     uint8x16_t any = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
-    if (vmaxvq_u8(any) == 0U) {
+    if (vmaxvq_u32(vreinterpretq_u32_u8(any)) == 0U) {
         return false;
     }
     uint8x16_t z = vdupq_n_u8(0U);
@@ -2698,12 +2736,20 @@ static inline void HelixSimd_ClearIfDirtyRange(void *dst, size_t byteLen) {
         size_t mis = (uintptr_t)p & 63U;
         if (mis != 0U) {
             size_t peel = 64U - mis;
+#if defined(__clang__)
+            // Keep rare unaligned peel/tail loops compact so inlined call sites
+            // do not unroll into hundreds of cold basic blocks.
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
             while (off + 8U <= peel) {
                 if (HelixSwar_LoadLE64(p + off) != 0ULL) {
                     HelixSwar_StoreLE64(p + off, 0ULL);
                 }
                 off += 8U;
             }
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
             while (off < peel) {
                 if (p[off] != 0U) {
                     p[off] = 0U;
@@ -2717,12 +2763,18 @@ static inline void HelixSimd_ClearIfDirtyRange(void *dst, size_t byteLen) {
         (void)HelixSimd_ClearIfDirty64B(p + off);
         off += 64U;
     }
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
     while (off + 8U <= byteLen) {
         if (HelixSwar_LoadLE64(p + off) != 0ULL) {
             HelixSwar_StoreLE64(p + off, 0ULL);
         }
         off += 8U;
     }
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
     while (off < byteLen) {
         if (p[off] != 0U) {
             p[off] = 0U;

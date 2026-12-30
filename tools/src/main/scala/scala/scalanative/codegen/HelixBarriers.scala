@@ -18,7 +18,8 @@ private[scalanative] object HelixBarriers {
       cachedIsEvac: Option[nir.Val],
       cachedIsMarking: Option[nir.Val],
       cachedCardTableBias: Option[nir.Val],
-      knownFinalFields: Map[(nir.Local, nir.Global.Member), nir.Val]
+      knownFinalFields: Map[(nir.Local, nir.Global.Member), nir.Val],
+      knownMutableFields: Map[(nir.Local, nir.Global.Member), nir.Val]
   )
   object HelixBlockState {
     val Empty: HelixBlockState =
@@ -30,6 +31,7 @@ private[scalanative] object HelixBarriers {
         None,
         None,
         None,
+        Map.empty,
         Map.empty
       )
   }
@@ -195,6 +197,7 @@ private[scalanative] object HelixBarriers {
       val shapeName = shape match {
         case LateRefHelper.HeapOnly     => "heap"
         case LateRefHelper.HeapOrStatic => "heap_or_static"
+        case LateRefHelper.StaticOnly   => "static"
         case _                          => "any"
       }
       Extern(s"scalanative_GC_helix_late_${kind}_$shapeName${if (nonNull) "_nonnull" else ""}")
@@ -218,10 +221,13 @@ private[scalanative] object HelixBarriers {
     /** The reference may also be a dynamic off-heap object, compressed through the runtime table. */
     final val Any = 2
 
+    /** The reference is null or in the static area. */
+    final val StaticOnly = 3
+
     val all: Seq[LateRefHelper] =
       for {
         isDecode <- Seq(true, false)
-        shape <- Seq(HeapOnly, HeapOrStatic, Any)
+        shape <- Seq(HeapOnly, HeapOrStatic, Any, StaticOnly)
         nonNull <- Seq(false, true)
       } yield new LateRefHelper(isDecode, shape, nonNull)
 

@@ -1495,7 +1495,12 @@ private[scalanative] object Lower {
       if (field.attrs.isFinal && {
             config.semanticsConfig.finalFields.isStrict ||
             (field.attrs.isSafePublish && config.semanticsConfig.finalFields.isRelaxed)
-          }) buf.fence(nir.MemoryOrder.Acquire)
+          }) {
+        buf.fence(nir.MemoryOrder.Acquire)
+        if (platform.useHelixGCBarriers) {
+          helixLowering.clearMutableFieldCache()
+        }
+      }
 
       val objVal = genVal(buf, obj)
       val elem = genFieldElemOp(buf, objVal, name)
@@ -1517,7 +1522,7 @@ private[scalanative] object Lower {
         getCurrentBlockInfo.nullGuardedVals += loadedVal
         nullGuardedInMethod += loadedVal
       }
-      helixLowering.recordFinalFieldLoad(objCanon, name, n, ty)
+      helixLowering.recordFinalFieldLoad(objCanon, name, field, n, ty)
     }
 
     def genFieldstoreOp(

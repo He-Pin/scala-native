@@ -6551,7 +6551,8 @@ class HelixLoweringTest extends CodeGenSpec {
 
   @Test def helixStartsThreadsInManagedState(): Unit = {
     val setThreadState = "scalanative_GC_set_mutator_thread_state"
-    val createThread = Set("scalanative_GC_pthread_create", "scalanative_GC_CreateThread")
+    val createThread =
+      Set("scalanative_GC_pthread_create", "scalanative_GC_CreateThread")
     lowered(
       entry = "Main",
       sources = Map(
@@ -6573,7 +6574,11 @@ class HelixLoweringTest extends CodeGenSpec {
       // can protect it, and only as long as the caller is Managed.
       val before = defns.collect { case d: nir.Defn.Define => d }.flatMap { d =>
         val calls = d.insts.collect {
-          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), args), _) =>
+          case nir.Inst.Let(
+                _,
+                nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), args),
+                _
+              ) =>
             (n.sig.unmangled, args)
         }
         calls.indices.collect {
@@ -6589,7 +6594,11 @@ class HelixLoweringTest extends CodeGenSpec {
       assertTrue("Expected a call that creates a thread", before.nonEmpty)
       val managed = Seq(nir.Val.Int(0))
       before.foreach { state =>
-        assertEquals("State while creating a thread", managed, state.getOrElse(managed))
+        assertEquals(
+          "State while creating a thread",
+          managed,
+          state.getOrElse(managed)
+        )
       }
     }
   }
@@ -8341,6 +8350,565 @@ class HelixLoweringTest extends CodeGenSpec {
           fnBody.contains("!prof")
         )
       }
+    }
+  }
+
+  @Test def helixCodegenStaticOnlyNonNullLvbAndMutableFieldCache(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.libc.stdatomic.{atomic_thread_fence, memory_order}
+           |
+           |sealed trait ConstTag
+           |case object TagOne extends ConstTag
+           |case object TagTwo extends ConstTag
+           |final class Item(val x: Int)
+           |final class MutableHolder(
+           |    var cur: Item,
+           |    val finalRef: Item,
+           |    var cls: Class[_],
+           |    var tag: ConstTag,
+           |    var any: AnyRef,
+           |    @volatile var vol: Int
+           |)
+           |object Main {
+           |  var sink: AnyRef = null
+           |  @noinline def sideEffect(): Unit = { sink = new Item(1) }
+           |
+           |  @noinline def readClass(h: MutableHolder): Class[_] = h.cls
+           |  @noinline def writeClass(h: MutableHolder, c: Class[_]): Unit = {
+           |    h.cls = c
+           |  }
+           |  @noinline def readConstTag(h: MutableHolder): ConstTag = h.tag
+           |  @noinline def writeConstTag(h: MutableHolder, t: ConstTag): Unit = {
+           |    h.tag = t
+           |  }
+           |  @noinline def readAny(h: MutableHolder): AnyRef = h.any
+           |  @noinline def writeAny(h: MutableHolder, v: AnyRef): Unit = {
+           |    h.any = v
+           |  }
+           |  @noinline def storePinnedNonNull(h: MutableHolder, out: Array[AnyRef]): Unit = {
+           |    val it = new Item(7)
+           |    out(0) = it
+           |    sideEffect()
+           |    h.cur = it
+           |  }
+           |  @noinline def storeMaybeNull(h: MutableHolder, v: Item): Unit = {
+           |    h.cur = v
+           |  }
+           |  @noinline def readAndDeref(h: MutableHolder): Int = {
+           |    val it = h.cur
+           |    if (it != null) it.x else 0
+           |  }
+           |  @noinline def readNullable(h: MutableHolder): Item = h.cur
+           |
+           |  @noinline def readMutableTwice(
+           |      h: MutableHolder,
+           |      out: Array[AnyRef]
+           |  ): Item = {
+           |    val a = h.cur
+           |    out(0) = a
+           |    val b = h.cur
+           |    if (a eq b) a else b
+           |  }
+           |  @noinline def writeThenReadMutable(
+           |      h: MutableHolder,
+           |      v: Item
+           |  ): Item = {
+           |    h.cur = v
+           |    h.cur
+           |  }
+           |  @noinline def readMutableAcrossStore(
+           |      h: MutableHolder,
+           |      other: MutableHolder,
+           |      v: Item,
+           |      out: Array[AnyRef]
+           |  ): Boolean = {
+           |    val a = h.cur
+           |    out(0) = a
+           |    other.cur = v
+           |    val b = h.cur
+           |    a eq b
+           |  }
+           |  @noinline def readMutableAcrossVolatileLoad(
+           |      h: MutableHolder,
+           |      out: Array[AnyRef]
+           |  ): Int = {
+           |    val a = h.cur
+           |    out(0) = a
+           |    val v = h.vol
+           |    val b = h.cur
+           |    if (a eq b) v else v + 1
+           |  }
+           |  @noinline def readMutableAcrossVolatileStore(
+           |      h: MutableHolder,
+           |      out: Array[AnyRef]
+           |  ): Boolean = {
+           |    val a = h.cur
+           |    out(0) = a
+           |    h.vol = 1
+           |    val b = h.cur
+           |    a eq b
+           |  }
+           |  @noinline def readMutableAcrossCall(
+           |      h: MutableHolder,
+           |      out: Array[AnyRef]
+           |  ): Boolean = {
+           |    val a = h.cur
+           |    out(0) = a
+           |    sideEffect()
+           |    val b = h.cur
+           |    a eq b
+           |  }
+           |  @noinline def readMutableAcrossFence(
+           |      h: MutableHolder,
+           |      out: Array[AnyRef]
+           |  ): Boolean = {
+           |    val a = h.cur
+           |    out(0) = a
+           |    atomic_thread_fence(memory_order.memory_order_acquire)
+           |    val b = h.cur
+           |    a eq b
+           |  }
+           |  @noinline def readMutableInVolatileLoop(
+           |      h: MutableHolder,
+           |      out: Array[AnyRef],
+           |      n: Int
+           |  ): Int = {
+           |    val init = h.cur
+           |    out(0) = init
+           |    var i = 0
+           |    var sum = 0
+           |    while (i < n) {
+           |      val cur = h.cur
+           |      if (cur ne init) sum += 1
+           |      sum += h.vol
+           |      i += 1
+           |    }
+           |    sum
+           |  }
+           |  @noinline def storeAliasedUnpinnedThenReload(
+           |      h: MutableHolder,
+           |      arr: Array[AnyRef]
+           |  ): Item = {
+           |    val r = arr(0)
+           |    val y = r.asInstanceOf[Item]
+           |    h.cur = y
+           |    val z = h.cur
+           |    sideEffect()
+           |    z
+           |  }
+           |  @noinline def readMutableAcrossStrictFinal(
+           |      h: MutableHolder,
+           |      out: Array[AnyRef]
+           |  ): Boolean = {
+           |    val a = h.cur
+           |    out(0) = a
+           |    val f = h.finalRef
+           |    out(0) = f
+           |    val b = h.cur
+           |    a eq b
+           |  }
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val it1 = new Item(1)
+           |    val it2 = new Item(2)
+           |    val h1 = new MutableHolder(
+           |      it1,
+           |      it1,
+           |      classOf[Item],
+           |      if (args.isEmpty) TagOne else TagTwo,
+           |      it1,
+           |      0
+           |    )
+           |    val h2 = new MutableHolder(it2, it2, classOf[String], TagTwo, it2, 1)
+           |    val out = new Array[AnyRef](1)
+           |    out(0) = it1
+           |    writeClass(h1, if (args.isEmpty) classOf[Item] else classOf[String])
+           |    writeConstTag(h1, if (args.isEmpty) TagOne else TagTwo)
+           |    writeAny(h1, it2)
+           |    storePinnedNonNull(h1, out)
+           |    storeMaybeNull(h1, if (args.isEmpty) it1 else null)
+           |    println(readClass(h1))
+           |    println(readConstTag(h1))
+           |    println(readAny(h1))
+           |    println(readAndDeref(h1))
+           |    println(readNullable(h1))
+           |    println(readMutableTwice(h1, out))
+           |    println(writeThenReadMutable(h1, it1))
+           |    println(readMutableAcrossStore(h1, h2, it2, out))
+           |    println(readMutableAcrossVolatileLoad(h1, out))
+           |    println(readMutableAcrossVolatileStore(h1, out))
+           |    println(readMutableAcrossCall(h1, out))
+           |    println(readMutableAcrossFence(h1, out))
+           |    println(readMutableInVolatileLoop(h1, out, args.length + 2))
+           |    println(storeAliasedUnpinnedThenReload(h1, out))
+           |    println(readMutableAcrossStrictFinal(h1, out))
+           |  }
+           |}""".stripMargin
+    )
+
+    val HeapBaseIdx = HelixBarriers.GCHelixStateHeapBaseIdx.value
+    val HeapSizeIdx = HelixBarriers.GCHelixStateHeapSizeIdx.value
+    val HeapDecodeBaseIdx = HelixBarriers.GCHelixStateHeapDecodeBaseIdx.value
+    val StaticDecodeBaseIdx =
+      HelixBarriers.GCHelixStateStaticDecodeBaseIdx.value
+
+    def countStateFieldLoads(insts: Seq[nir.Inst], fieldIdx: Int): Int = {
+      val fieldPtrs = insts.collect {
+        case nir.Inst.Let(
+              id,
+              nir.Op.Elem(
+                _,
+                nir.Val.Global(g, _),
+                Seq(nir.Val.Int(0), nir.Val.Int(idx))
+              ),
+              _
+            ) if g == HelixBarriers.GCHelixStateName && idx == fieldIdx =>
+          id
+      }.toSet
+      insts.count {
+        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(ptr, _), _, _), _) =>
+          fieldPtrs.contains(ptr)
+        case _ => false
+      }
+    }
+
+    def loadBarrierCalls(insts: Seq[nir.Inst]): Seq[nir.Type.Function] =
+      insts.collect {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(
+                sig: nir.Type.Function,
+                nir.Val.Global(g, _),
+                _
+              ),
+              _
+            )
+            if HelixBarriers
+              .externName(g)
+              .exists(_.startsWith("scalanative_GC_helix_load_barrier")) =>
+          sig
+      }
+
+    def hasExternCall(insts: Seq[nir.Inst], sym: String): Boolean =
+      insts.exists {
+        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _) =>
+          HelixBarriers.externName(g).contains(sym)
+        case _ => false
+      }
+
+    val holderTy = nir.Type.Ref(nir.Global.Top("MutableHolder"))
+    val itemTy = nir.Type.Ref(nir.Global.Top("Item"))
+    val classTy = nir.Type.Ref(nir.Global.Top("java.lang.Class"))
+    val tagTy = nir.Type.Ref(nir.Global.Top("ConstTag"))
+    val arrTy = nir.Type.Array(nir.Rt.Object)
+
+    lowered(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withGarbageCollectorConfig(_.withCompressedReferences(true))
+    ) { defns =>
+      // 1. Static-only compressed ref decode & encode for java.lang.Class and constant modules
+      for ((mName, sig) <- Seq(
+            ("readClass", Seq(holderTy, classTy)),
+            ("readConstTag", Seq(holderTy, tagTy))
+          )) {
+        val insts = mainMethod(defns, mName, sig)
+        assertTrue(
+          s"$mName must use staticDecodeBase directly",
+          countStateFieldLoads(insts, StaticDecodeBaseIdx) >= 1
+        )
+        assertEquals(
+          s"$mName must not load heapDecodeBase",
+          0,
+          countStateFieldLoads(insts, HeapDecodeBaseIdx)
+        )
+        assertEquals(
+          s"$mName must not emit LVB for static-only type",
+          0,
+          loadBarrierCalls(insts).size
+        )
+      }
+      for ((mName, sig) <- Seq(
+            ("writeClass", Seq(holderTy, classTy, nir.Type.Unit)),
+            ("writeConstTag", Seq(holderTy, tagTy, nir.Type.Unit))
+          )) {
+        val insts = mainMethod(defns, mName, sig)
+        assertTrue(
+          s"$mName must encode via staticDecodeBase directly",
+          countStateFieldLoads(insts, StaticDecodeBaseIdx) >= 1
+        )
+        assertEquals(
+          s"$mName must not load heapBase for static-only encode",
+          0,
+          countStateFieldLoads(insts, HeapBaseIdx)
+        )
+        assertEquals(
+          s"$mName must not load heapSize for static-only encode",
+          0,
+          countStateFieldLoads(insts, HeapSizeIdx)
+        )
+        assertEquals(
+          s"$mName must not load heapDecodeBase for static-only encode",
+          0,
+          countStateFieldLoads(insts, HeapDecodeBaseIdx)
+        )
+      }
+      // Negative control: AnyRef still needs heap-or-static range/tag selection
+      val readAnyInsts =
+        mainMethod(defns, "readAny", Seq(holderTy, nir.Rt.Object))
+      assertTrue(
+        "readAny must retain both heapDecodeBase and staticDecodeBase",
+        countStateFieldLoads(readAnyInsts, HeapDecodeBaseIdx) >= 1 &&
+          countStateFieldLoads(readAnyInsts, StaticDecodeBaseIdx) >= 1
+      )
+
+      // 2. Pre-pin non-null test & GCHelixPinRefRegNonNull in genEncodeCompressedRef
+      val storePinnedInsts =
+        mainMethod(
+          defns,
+          "storePinnedNonNull",
+          Seq(holderTy, arrTy, nir.Type.Unit)
+        )
+      assertTrue(
+        "storePinnedNonNull must pin known non-null ref with pin_ref_reg_nonnull",
+        hasExternCall(
+          storePinnedInsts,
+          "scalanative_GC_helix_pin_ref_reg_nonnull"
+        )
+      )
+      val storeMaybeInsts = mainMethod(
+        defns,
+        "storeMaybeNull",
+        Seq(holderTy, itemTy, nir.Type.Unit)
+      )
+      val pinCallIdx = storeMaybeInsts.indexWhere {
+        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _) =>
+          HelixBarriers
+            .externName(g)
+            .contains("scalanative_GC_helix_pin_ref_reg")
+        case _ => false
+      }
+      assertTrue(
+        "storeMaybeNull must emit pin_ref_reg for nullable ref encode",
+        pinCallIdx >= 0
+      )
+      val pinResultId = storeMaybeInsts(pinCallIdx) match {
+        case nir.Inst.Let(id, _, _) => id
+        case other                  => fail(s"unexpected inst: $other"); null
+      }
+      val pinArgVal = storeMaybeInsts(pinCallIdx) match {
+        case nir.Inst.Let(_, nir.Op.Call(_, _, Seq(arg)), _) => arg
+        case other => fail(s"unexpected inst: $other"); null
+      }
+      val hasNullCmpOnPrePin = storeMaybeInsts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Comp(nir.Comp.Ine, nir.Type.Ptr, l, nir.Val.Null),
+              _
+            ) if l == pinArgVal =>
+          true
+        case _ => false
+      }
+      val hasPtrtointZeroCmpOnPinned = storeMaybeInsts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Comp(
+                nir.Comp.Ine,
+                nir.Type.Size,
+                nir.Val.Local(a, _),
+                nir.Val.Size(0)
+              ),
+              _
+            ) =>
+          storeMaybeInsts.exists {
+            case nir.Inst.Let(
+                  id,
+                  nir.Op.Conv(nir.Conv.Ptrtoint, _, nir.Val.Local(p, _)),
+                  _
+                ) if id == a && p == pinResultId =>
+              true
+            case _ => false
+          }
+        case _ => false
+      }
+      assertTrue(
+        "storeMaybeNull must test non-null on pre-pin rawPtr0 rather than post-pin addr",
+        hasNullCmpOnPrePin && !hasPtrtointZeroCmpOnPinned
+      )
+
+      // 3. Post-LVB non-nullable return signature on null-guarded load vs nullable load
+      val derefLvbSigs =
+        loadBarrierCalls(
+          mainMethod(defns, "readAndDeref", Seq(holderTy, nir.Type.Int))
+        )
+      assertEquals(
+        "readAndDeref must emit 1 load_barrier call",
+        1,
+        derefLvbSigs.size
+      )
+      derefLvbSigs.head.ret match {
+        case nir.Type.Ref(_, _, nullable) =>
+          assertFalse(
+            "Null-guarded load_barrier must carry non-nullable Ref return type",
+            nullable
+          )
+        case other =>
+          fail(
+            s"Expected non-nullable Ref return on readAndDeref LVB, got $other"
+          )
+      }
+      val nullableLvbSigs =
+        loadBarrierCalls(
+          mainMethod(defns, "readNullable", Seq(holderTy, itemTy))
+        )
+      assertEquals(
+        "readNullable must emit 1 load_barrier call",
+        1,
+        nullableLvbSigs.size
+      )
+      assertEquals(
+        "Unguarded nullable load_barrier must keep nullable Ptr return type",
+        nir.Type.Ptr,
+        nullableLvbSigs.head.ret
+      )
+
+      // 4. Safepoint-free knownMutableFields coalescing & JMM invalidation
+      assertEquals(
+        "Safepoint-free duplicate mutable ref field loads must coalesce to 1 LVB",
+        1,
+        loadBarrierCalls(
+          mainMethod(defns, "readMutableTwice", Seq(holderTy, arrTy, itemTy))
+        ).size
+      )
+      assertEquals(
+        "Immediate mutable ref field read after store must forward stored value with 0 LVBs",
+        0,
+        loadBarrierCalls(
+          mainMethod(
+            defns,
+            "writeThenReadMutable",
+            Seq(holderTy, itemTy, itemTy)
+          )
+        ).size
+      )
+      for ((mName, sig, desc) <- Seq(
+            (
+              "readMutableAcrossStore",
+              Seq(holderTy, holderTy, itemTy, arrTy, nir.Type.Bool),
+              "Fieldstore on potential alias"
+            ),
+            (
+              "readMutableAcrossVolatileLoad",
+              Seq(holderTy, arrTy, nir.Type.Int),
+              "Volatile Fieldload"
+            ),
+            (
+              "readMutableAcrossVolatileStore",
+              Seq(holderTy, arrTy, nir.Type.Bool),
+              "Volatile Fieldstore"
+            ),
+            (
+              "readMutableAcrossCall",
+              Seq(holderTy, arrTy, nir.Type.Bool),
+              "Safepoint-capable call"
+            ),
+            (
+              "readMutableAcrossFence",
+              Seq(holderTy, arrTy, nir.Type.Bool),
+              "Atomic thread fence"
+            )
+          )) {
+        assertEquals(
+          s"$desc must invalidate knownMutableFields and emit 2 LVBs ($mName)",
+          2,
+          loadBarrierCalls(mainMethod(defns, mName, sig)).size
+        )
+      }
+      // Loop header must never inherit knownMutableFields across a backedge
+      // (even in strip-mined/safepoint-free loops containing volatile loads).
+      assertTrue(
+        "readMutableInVolatileLoop must reload h.cur inside the loop (>= 2 LVBs)",
+        loadBarrierCalls(
+          mainMethod(
+            defns,
+            "readMutableInVolatileLoop",
+            Seq(holderTy, arrTy, nir.Type.Int, nir.Type.Int)
+          )
+        ).size >= 2
+      )
+      // Store-forwarding must never forward an `asInstanceOf` alias of an
+      // unpinned `sameBlockSafepointFreeLocals` compressed decode across a
+      // subsequent reload + safepoint.
+      val aliasedStoreInsts = mainMethod(
+        defns,
+        "storeAliasedUnpinnedThenReload",
+        Seq(holderTy, arrTy, itemTy)
+      )
+      assertTrue(
+        "storeAliasedUnpinnedThenReload must not forward unpinned alias across safepoint (must reload h.cur with >= 2 LVBs)",
+        loadBarrierCalls(aliasedStoreInsts).size >= 2
+      )
+    }
+
+    // Strict final-field Acquire fence must invalidate knownMutableFields so
+    // a subsequent mutable field read cannot be hoisted above the Acquire fence.
+    lowered(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withSemanticsConfig(
+          _.withFinalFields(build.JVMMemoryModelCompliance.Strict)
+        )
+        .withGarbageCollectorConfig(_.withCompressedReferences(true))
+    ) { defns =>
+      assertEquals(
+        "Strict final-field Acquire fence must invalidate knownMutableFields (3 LVBs: cur, finalRef, cur)",
+        3,
+        loadBarrierCalls(
+          mainMethod(
+            defns,
+            "readMutableAcrossStrictFinal",
+            Seq(holderTy, arrTy, nir.Type.Bool)
+          )
+        ).size
+      )
+    }
+
+    // Verify LLVM IR emits `nonnull dereferenceable(` on null-guarded load_barrier call
+    codegen(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withEmitTextualIR(true)
+        .withGarbageCollectorConfig(_.withCompressedReferences(true))
+    ) { (_, _, outfiles) =>
+      val irText = emittedIr(outfiles)
+      val derefFn = irText
+        .split("\ndefine ")
+        .toSeq
+        .drop(1)
+        .find { body =>
+          val hdr = body.linesIterator.next()
+          hdr.contains("Main$") && hdr.contains("readAndDeref")
+        }
+        .getOrElse(sys.error("missing readAndDeref LLVM IR"))
+      assertTrue(
+        "readAndDeref LLVM IR must annotate load_barrier return as nonnull",
+        derefFn.contains("nonnull") && derefFn.contains(
+          "scalanative_GC_helix_load_barrier"
+        )
+      )
     }
   }
 }

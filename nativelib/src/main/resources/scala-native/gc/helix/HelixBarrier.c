@@ -14,6 +14,17 @@
 HELIX_INTERNAL _Alignas(HELIX_CACHE_LINE_SIZE)
     HelixBarrierState scalanative_GC_helix_state = {0};
 
+static inline const HelixBarrierState *helixBarrierStatePtr(void) {
+    const HelixBarrierState *st = &scalanative_GC_helix_state;
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__)) &&       \
+    !defined(__CPROVER__)
+    // Anchor the struct base in one GPR so AArch64 loads multiple barrier
+    // state fields via a single adrp+add plus scaled [base, #imm] offsets.
+    __asm__("" : "+r"(st));
+#endif
+    return st;
+}
+
 void HelixBarrier_Init(HelixHeap *heap) {
     // Unsigned `(addr - heapBase) < heapSize` range filters in AOT inline
     // barriers reject `NULL (0)` and off-heap addresses iff `0 < heapBase` and
@@ -360,7 +371,7 @@ HELIX_DEFINE_LOAD_BARRIER(scalanative_GC_helix_load_barrier_wide, 1)
 
 HELIX_LOAD_BARRIER NOINLINE void *
 scalanative_GC_helix_load_barrier(void *ref, void *slot) {
-    const HelixBarrierState *st = &scalanative_GC_helix_state;
+    const HelixBarrierState *st = helixBarrierStatePtr();
     uintptr_t off = (uintptr_t)ref - st->heapBase;
     if (LIKELY(off >= st->heapSize)) {
         return ref;
@@ -378,7 +389,7 @@ scalanative_GC_helix_load_barrier(void *ref, void *slot) {
 
 HELIX_LOAD_BARRIER NOINLINE void *
 scalanative_GC_helix_load_barrier_wide(void *ref, void *slot) {
-    const HelixBarrierState *st = &scalanative_GC_helix_state;
+    const HelixBarrierState *st = helixBarrierStatePtr();
     uintptr_t off = (uintptr_t)ref - st->heapBase;
     if (LIKELY(off >= st->heapSize)) {
         return ref;
@@ -396,7 +407,7 @@ scalanative_GC_helix_load_barrier_wide(void *ref, void *slot) {
 
 HELIX_LVB_SLOW_PATH NOINLINE void *
 scalanative_GC_helix_load_barrier_fast(void *ref, void *slot) {
-    const HelixBarrierState *st = &scalanative_GC_helix_state;
+    const HelixBarrierState *st = helixBarrierStatePtr();
     if (UNLIKELY(atomic_load_explicit((_Atomic(uint8_t) *)&st->evacActive,
                                       memory_order_relaxed) != 0)) {
         uintptr_t off = (uintptr_t)ref - st->heapBase;
@@ -414,7 +425,7 @@ scalanative_GC_helix_load_barrier_fast(void *ref, void *slot) {
 
 HELIX_LVB_SLOW_PATH NOINLINE void *
 scalanative_GC_helix_load_barrier_wide_fast(void *ref, void *slot) {
-    const HelixBarrierState *st = &scalanative_GC_helix_state;
+    const HelixBarrierState *st = helixBarrierStatePtr();
     if (UNLIKELY(atomic_load_explicit((_Atomic(uint8_t) *)&st->evacActive,
                                       memory_order_relaxed) != 0)) {
         uintptr_t off = (uintptr_t)ref - st->heapBase;
@@ -501,7 +512,7 @@ scalanative_GC_helix_satb_wide_fast(void *slot) {
 
 HELIX_BARRIER_SLOW_PATH NOINLINE void
 scalanative_GC_helix_card_fast(void *slot) {
-    const HelixBarrierState *st = &scalanative_GC_helix_state;
+    const HelixBarrierState *st = helixBarrierStatePtr();
     uintptr_t off = (uintptr_t)slot - st->heapBase;
     if (LIKELY(off < st->heapSize)) {
         size_t cardIdx = off >> HELIX_CARD_SHIFT;

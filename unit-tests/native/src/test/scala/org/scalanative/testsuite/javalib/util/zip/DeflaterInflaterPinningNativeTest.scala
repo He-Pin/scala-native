@@ -76,7 +76,8 @@ class DeflaterInflaterPinningNativeTest {
           if ((i & 63) == 0) 65536
           else if ((i & 7) == 0) 4096
           else (i & 255) + 1
-        val payload = Array.tabulate[Byte](size)(j => ((i + j * 13) & 0xff).toByte)
+        val payload =
+          Array.tabulate[Byte](size)(j => ((i + j * 13) & 0xff).toByte)
         val roundTripped = gzipRoundTrip(payload)
         assertEquals(size, roundTripped.length)
         assertEquals(payload(0), roundTripped(0))
@@ -129,7 +130,10 @@ class DeflaterInflaterPinningNativeTest {
     System.gc()
     val afterPins = GCDiagnostics.explicitPinnedRegions()
     if (LinktimeInfo.gc.isHelix) {
-      assertTrue("Helix GC must report explicitPinnedRegions", beforePins.isDefined && afterPins.isDefined)
+      assertTrue(
+        "Helix GC must report explicitPinnedRegions",
+        beforePins.isDefined && afterPins.isDefined
+      )
       val before = beforePins.get
       val after = afterPins.get
       assertEquals(
