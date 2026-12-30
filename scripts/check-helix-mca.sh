@@ -335,7 +335,7 @@ expected = {
 # Require genuine vector compute/compare/bitmask instructions (not pure loads
 # or moves like movdqu/movaps/vmovdqu/ldr/ldp that scalar code can emit).
 if mode == "arm64":
-    simd_regex = r"\b(eor|orr|bic|and|umaxv|cmhi|cmeq|cmtst|cnt|addv|uaddlv|addp|ushr|movi)\b.*\bv[0-9]+\b|\b(eor|orr|bic|and|umaxv|cmhi|cmeq|cmtst|cnt|addv|uaddlv|addp|ushr|movi)\.[0-9]+[bhsd]\b.*\bv[0-9]+\b"
+    simd_regex = r"\b(eor|orr|bic|and|umaxv|cmhi|cmeq|cmtst|cnt|addv|uaddlv|addp|ushr|movi)\b.*\bv[0-9]+\b|\b(eor|orr|bic|and|umaxv|cmhi|cmeq|cmtst|cnt|addv|uaddlv|addp|ushr|movi)\.[0-9]+[bhsd]\b.*\bv[0-9]+\b|\bstnp\b.*\bq[0-9]+\b"
 elif mode == "x86_64-avx2":
     simd_regex = r"\b(vpxor|vpor|vpand|vpandn|vpcmpeqb|vpcmpeqd|vpmovmskb|vptest|vpcmpgtq|vpcmpgtd|vmovmskpd|vmovmskps|vpshufb|vpsadbw|vpsrlq|vpsrlw|vmovntdq|vmovntps)\b"
 elif mode == "x86_64-sse2":
@@ -1094,6 +1094,24 @@ int main(void) {
         HelixSimd_StreamZero64B(zBuf, sizeof(zBuf));
         for (size_t k = 0U; k < sizeof(zBuf); k++) {
             assert(zBuf[k] == 0U);
+        }
+        // Verify StreamZero64B zero-length, exact 64B interior slice with
+        // guard bytes, unaligned pointer fallback, and non-multiple-of-64 tail.
+        memset(zBuf, 0x5A, sizeof(zBuf));
+        HelixSimd_StreamZero64B(zBuf + 64U, 0U);
+        for (size_t k = 0U; k < sizeof(zBuf); k++) {
+            assert(zBuf[k] == 0x5AU);
+        }
+        HelixSimd_StreamZero64B(zBuf + 64U, 64U);
+        for (size_t k = 0U; k < sizeof(zBuf); k++) {
+            uint8_t want = (k >= 64U && k < 128U) ? 0U : 0x5AU;
+            assert(zBuf[k] == want);
+        }
+        memset(zBuf, 0x5A, sizeof(zBuf));
+        HelixSimd_StreamZero64B(zBuf + 8U, 72U);
+        for (size_t k = 0U; k < sizeof(zBuf); k++) {
+            uint8_t want = (k >= 8U && k < 80U) ? 0U : 0x5AU;
+            assert(zBuf[k] == want);
         }
 
         // Exhaustive 256-byte & 256-mask parity for carry-free 64-bit SWAR

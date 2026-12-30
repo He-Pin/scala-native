@@ -7865,13 +7865,17 @@ void test_reactive_alloc_stall_timeout_deadline_and_self_healing(void) {
         assert(atomic_load_explicit(&helixHeap.emergencyRegionId,
                                     memory_order_acquire) != UINT32_MAX);
         // Prime an open Young TLAB on currentMutatorThread before re-saturating
-        // all remaining free regions!
-        TestNode *tlabPrimer =
-            (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
-        assert(tlabPrimer != NULL);
-        assert(currentMutatorThread->tlab.limit -
-                   currentMutatorThread->tlab.cursor >=
-               64U);
+        // all remaining free regions (skipped under GC_HELIX_NOCACHE=1 where
+        // TLABs are intentionally clamped to `limit == cursor`).
+        const bool isNocache5e = HelixVerify_IsNocache(&helixHeap);
+        if (!isNocache5e) {
+            TestNode *tlabPrimer = (TestNode *)scalanative_GC_alloc_small(
+                nodeRtti, sizeof(TestNode));
+            assert(tlabPrimer != NULL);
+            assert(currentMutatorThread->tlab.limit -
+                       currentMutatorThread->tlab.cursor >=
+                   64U);
+        }
         satCount = saturateHeapToReserveFloor(fillYoungRoots, satCount, 256U,
                                               oneRegBytes);
         scrubStackFrame();
@@ -7884,11 +7888,13 @@ void test_reactive_alloc_stall_timeout_deadline_and_self_healing(void) {
                               memory_order_release);
         atomic_store_explicit(&helixHeap.youngGcBlocked, true,
                               memory_order_release);
-        scalanative_GC_set_alloc_deadline_ns(1ULL);
-        void *boxFromOpenTlab =
-            scalanative_GC_helix_alloc_raw_ptr_box(nodeRtti, 32U);
-        assert(boxFromOpenTlab != NULL);
-        scalanative_GC_set_alloc_deadline_ns(0ULL);
+        if (!isNocache5e) {
+            scalanative_GC_set_alloc_deadline_ns(1ULL);
+            void *boxFromOpenTlab =
+                scalanative_GC_helix_alloc_raw_ptr_box(nodeRtti, 32U);
+            assert(boxFromOpenTlab != NULL);
+            scalanative_GC_set_alloc_deadline_ns(0ULL);
+        }
 
         // 5f. Reentrant emergency TLAB overflow during createAllocStallTimeout:
         //     even with maxAllocStallNs = 5000ms, overflowing the emergency

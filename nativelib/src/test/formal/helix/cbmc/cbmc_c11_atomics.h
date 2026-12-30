@@ -13,31 +13,51 @@
 #undef atomic_fetch_add_explicit
 #define atomic_fetch_add_explicit(p, v, mo)                                    \
     ({                                                                         \
-        __typeof__(*(p)) _old = *(p);                                          \
-        *(p) = _old + (v);                                                     \
+        __typeof__(p) _p = (p);                                                \
+        __typeof__(*_p) _old = *_p;                                            \
+        *_p = _old + (v);                                                      \
         _old;                                                                  \
     })
 #undef atomic_fetch_sub_explicit
 #define atomic_fetch_sub_explicit(p, v, mo)                                    \
     ({                                                                         \
-        __typeof__(*(p)) _old = *(p);                                          \
-        *(p) = _old - (v);                                                     \
+        __typeof__(p) _p = (p);                                                \
+        __typeof__(*_p) _old = *_p;                                            \
+        *_p = _old - (v);                                                      \
         _old;                                                                  \
     })
 #undef atomic_fetch_or_explicit
 #define atomic_fetch_or_explicit(p, v, mo)                                     \
     ({                                                                         \
-        __typeof__(*(p)) _old = *(p);                                          \
-        *(p) = _old | (v);                                                     \
+        __typeof__(p) _p = (p);                                                \
+        __typeof__(*_p) _old = *_p;                                            \
+        *_p = _old | (v);                                                      \
         _old;                                                                  \
     })
 #undef atomic_fetch_and_explicit
 #define atomic_fetch_and_explicit(p, v, mo)                                    \
     ({                                                                         \
-        __typeof__(*(p)) _old = *(p);                                          \
-        *(p) = _old & (v);                                                     \
+        __typeof__(p) _p = (p);                                                \
+        __typeof__(*_p) _old = *_p;                                            \
+        *_p = _old & (v);                                                      \
         _old;                                                                  \
     })
+#undef atomic_compare_exchange_strong_explicit
+#define atomic_compare_exchange_strong_explicit(p, exp, des, succ, fail)       \
+    ({                                                                         \
+        __typeof__(p) _p = (p);                                                \
+        __typeof__(exp) _e = (exp);                                            \
+        _Bool _ok = (*_p == *_e);                                              \
+        if (_ok) {                                                             \
+            *_p = (des);                                                       \
+        } else {                                                               \
+            *_e = *_p;                                                         \
+        }                                                                      \
+        _ok;                                                                   \
+    })
+#undef atomic_compare_exchange_weak_explicit
+#define atomic_compare_exchange_weak_explicit(p, exp, des, succ, fail)         \
+    atomic_compare_exchange_strong_explicit((p), (exp), (des), (succ), (fail))
 #undef atomic_flag_test_and_set_explicit
 #define atomic_flag_test_and_set_explicit(p, mo)                               \
     ({                                                                         \
@@ -48,4 +68,8 @@
     })
 #undef atomic_flag_clear_explicit
 #define atomic_flag_clear_explicit(p, mo) ((void)(*(_Bool *)(void *)(p) = 0))
+#undef atomic_thread_fence
+#define atomic_thread_fence(mo) ((void)(mo))
+#undef atomic_signal_fence
+#define atomic_signal_fence(mo) ((void)(mo))
 #endif

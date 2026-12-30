@@ -4907,6 +4907,35 @@ static NOINLINE void test91SetupHumongousWeakTarget(_Atomic(uintptr_t) *roots,
     assert(atomic_load_explicit(&helixHeap.regions[humR].state,
                                 memory_order_acquire) ==
            HELIX_REGION_HUMONGOUS_START);
+    // Quiesce any in-flight or queued background Old/Periodic GC before
+    // snapshotting `oldTgt`, so a concurrent Old GC cannot evacuate `oldTgt`
+    // (R_A -> R_B) right before `CollectFullSTW` compacts it back into
+    // LAFF-recycled R_A (`newTgt == oldTgt`).
+    for (;;) {
+        while (atomic_load_explicit(&helixHeap.youngGcActive,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.bgYoungRunning,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.oldGcActive,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.bgOldRunning,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.periodicGcRunning,
+                                    memory_order_acquire)) {
+            scalanative_GC_yield();
+            Helix_MicroYield();
+        }
+        quiesceBgGcBegin();
+        atomic_store_explicit(&helixHeap.bgRequestOld, false,
+                              memory_order_seq_cst);
+        if (!atomic_load_explicit(&helixHeap.bgOldRunning,
+                                  memory_order_seq_cst) &&
+            !atomic_load_explicit(&helixHeap.periodicGcRunning,
+                                  memory_order_seq_cst)) {
+            break;
+        }
+        quiesceBgGcEnd();
+    }
     TestNode *oldTgt =
         (TestNode *)helixLoadRef((HelixAtomicRef_t *)&holder->next);
     uint32_t oldR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)oldTgt);
@@ -4917,6 +4946,7 @@ static NOINLINE void test91SetupHumongousWeakTarget(_Atomic(uintptr_t) *roots,
     helixStoreRef(
         (HelixAtomicRef_t *)HelixObject_ReferentSlot((Object *)humRef), oldTgt);
     atomic_store_explicit(&roots[0], (uintptr_t)humRef, memory_order_release);
+    quiesceBgGcEnd();
 }
 
 static NOINLINE void

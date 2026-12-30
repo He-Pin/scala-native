@@ -4063,10 +4063,15 @@ NOINLINE void test_wave_k1b_idle_weak_ref_async_wakeup(void) {
 
     // Part B: No lost wakeups — if another weak-ref signal arrives while the
     // daemon handler is NOT yet parked, the subsequent wait(epoch1) returns
-    // immediately with epoch2 > epoch1.
+    // immediately with epoch2 > epoch1. Preserve the caller thread's alloc
+    // deadline/exemption context across this direct main-thread probe so later
+    // sequential tests observe a clean default non-exempt thread.
+    uint64_t savedAllocCtx = scalanative_GC_swap_alloc_deadline_context(0ULL);
     scalanative_GC_notify_weak_refs_collected();
     uint64_t epoch2 = scalanative_GC_wait_weak_refs_collected(epoch1);
     assert(epoch2 > epoch1);
+    assert(scalanative_GC_is_alloc_stall_exempt());
+    (void)scalanative_GC_swap_alloc_deadline_context(savedAllocCtx);
 
     // Part C: Explicit `scalanative_GC_notify_weak_refs_collected()` wakes a
     // parked waiter with zero GC activity (used by
