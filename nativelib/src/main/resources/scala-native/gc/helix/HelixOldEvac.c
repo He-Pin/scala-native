@@ -844,6 +844,10 @@ void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
 // lower shared-region TLAB so no thread can ever allocate below the Phase 4.3
 // scan limit.
 static void snapshotYoungPhase4LimitsAndAlignTlabsSTW(HelixHeap *heap) {
+    // Retire all thread-local `rawPtrLab` slices BEFORE snapshotting `r->top`
+    // into `oldPhase4YoungLimitOff[i]` so unused 512B-aligned tails return to
+    // `r->top` and no mutator can allocate below the Phase 4.3 scan limit.
+    HelixMutatorThreads_ForEach(rt) { HelixMutatorThread_RetireRawPtrLab(rt); }
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     uint32_t youngWordLimit = (committed + 63U) >> 6;
     for (uint32_t w = 0U; w < youngWordLimit; w++) {

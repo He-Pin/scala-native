@@ -197,11 +197,62 @@ private[llvm] final class HelixLLVMCodeGen(
   // x86_64, `adrp`+`ldr` on AArch64, GOTOFF on i386) instead of first loading
   // its address from the GOT, and calls the cold slow path without a PLT stub
   // in shared-library builds. COFF ignores the visibility (already direct).
+  private lazy val allocAlignment: Long =
+    CompressedReferences
+      .shiftFor(meta.config)
+      .map(s => math.max(8L, 1L << s))
+      .getOrElse(meta.platform.sizeOfPtr.toLong)
+  private val objectHeaderBytes: Int = meta.layouts.ObjectHeader.size.toInt
+  private val arrayHeaderBytes: Int = meta.layouts.ArrayHeader.size.toInt
+  private val allocReturnAttrCache: ir.LongIntMap =
+    if (useBarriers) new ir.LongIntMap(16) else null
+
+  /** Returns `noalias`, `nonnull`, `align(HELIX_ALLOC_ALIGNMENT)`, and
+   *  `dereferenceable(bytes)` return attributes for Helix runtime allocator
+   *  declarations and call sites (`ir.AttributeSetId.Empty` if `mn` is not a
+   *  fresh heap allocator). Allows LLVM BasicAA to keep caller object fields
+   *  and `@scalanative_GC_helix_state` in registers across initializing stores
+   *  into newly allocated objects and arrays.
+   */
+  def allocatorReturnAttrs(
+      mn: String,
+      minTypedBytes: Long
+  ): ir.AttributeSetId = {
+    if (!useBarriers) return ir.AttributeSetId.Empty
+    val symMin = HelixBarriers.allocatorMinDereferenceableBytes(
+      mn,
+      objectHeaderBytes,
+      arrayHeaderBytes
+    )
+    if (symMin <= 0) ir.AttributeSetId.Empty
+    else {
+      val derefBytes =
+        math.max(allocAlignment, math.max(symMin.toLong, minTypedBytes))
+      val known = allocReturnAttrCache.get(derefBytes)
+      if (known >= 0) ir.AttributeSetId(known)
+      else {
+        val set = moduleBuilder.attributes.set(
+          ir.Attribute.Enum(ir.AttributeKind.NoAlias),
+          ir.Attribute.Enum(ir.AttributeKind.NonNull),
+          ir.Attribute.IntAttr(ir.AttributeKind.Align, allocAlignment),
+          ir.Attribute.IntAttr(ir.AttributeKind.Dereferenceable, derefBytes)
+        )
+        allocReturnAttrCache(derefBytes) = set.raw
+        set
+      }
+    }
+  }
+
+  // Helix runtime C sources are linked directly into the target binary/image;
+  // callers guard this with `buildTarget.isExecutable && !hasExports` so shared
+  // libraries / dynamic-export builds keep default visibility.
   def isImageLocalRuntimeSymbol(mn: String): Boolean =
     useBarriers && (
-      mn == "scalanative_GC_helix_state" ||
-      mn == "scalanative_GC_helix_safepoint_action" ||
-      mn == "scalanative_GC_helix_yield_slow"
+      mn.startsWith("scalanative_GC_helix_") ||
+      mn == "scalanative_GC_alloc_small" ||
+      mn == "scalanative_GC_alloc" ||
+      mn == "scalanative_GC_alloc_large" ||
+      mn == "scalanative_GC_alloc_array"
     )
 
   def gcPollAsmConstraints: String =

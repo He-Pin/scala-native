@@ -728,6 +728,54 @@ void HelixMutatorThread_FlushTlabMetrics(MutatorThread *thread) {
 #endif
 }
 
+void HelixMutatorThread_FlushRawPtrLabMetrics(MutatorThread *thread) {
+    if (thread == NULL)
+        return;
+    uintptr_t start =
+        __atomic_load_n(&thread->rawPtrLab.spanStart, __ATOMIC_RELAXED);
+    uintptr_t cur =
+        __atomic_load_n(&thread->rawPtrLab.cursor, __ATOMIC_RELAXED);
+    uint64_t delta =
+        (start != 0 && cur > start) ? (uint64_t)(cur - start) : 0ULL;
+    // Clear spanStart before updating cursor & allocatedBytes so concurrent
+    // racy metric readers never double-count or observe negative deltas.
+    __atomic_store_n(&thread->rawPtrLab.spanStart, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&thread->rawPtrLab.cursor, 0, __ATOMIC_RELAXED);
+    thread->rawPtrLab.limit = 0;
+#if GC_METRICS_ENABLED
+    if (delta > 0ULL) {
+        uint64_t prev =
+            atomic_load_explicit(&thread->allocatedBytes, memory_order_relaxed);
+        atomic_store_explicit(&thread->allocatedBytes, prev + delta,
+                              memory_order_relaxed);
+    }
+#else
+    (void)delta;
+#endif
+}
+
+void HelixMutatorThread_RetireRawPtrLab(MutatorThread *thread) {
+    if (thread == NULL)
+        return;
+    uintptr_t cur =
+        __atomic_load_n(&thread->rawPtrLab.cursor, __ATOMIC_RELAXED);
+    uintptr_t lim = thread->rawPtrLab.limit;
+    uint32_t rId = thread->rawPtrLab.regionId;
+    HelixMutatorThread_FlushRawPtrLabMetrics(thread);
+    if (helixHeap.initialized && rId != UINT32_MAX && cur != 0U && cur < lim) {
+        thread->rawPtrLab.cursor = cur;
+        thread->rawPtrLab.limit = lim;
+        thread->rawPtrLab.regionId = rId;
+        HelixHeap_RetirePlab(&helixHeap, &thread->rawPtrLab);
+    } else {
+        thread->rawPtrLab.cursor = 0;
+        thread->rawPtrLab.limit = 0;
+        thread->rawPtrLab.spanStart = 0;
+        thread->rawPtrLab.regionId = UINT32_MAX;
+        thread->rawPtrLab.nextPlabSize = 0;
+    }
+}
+
 // Advance an active TLAB cursor to the next `alignment`-byte (512B card &
 // allocBitmap-word) boundary inside STW without retiring the TLAB slice or
 // abandoning its Young region. Flushes exact pre-padding bytes into
@@ -792,10 +840,15 @@ uint64_t HelixMutatorThread_AllocatedBytesExact(const MutatorThread *thread) {
         return 0ULL;
     uintptr_t start = thread->tlab.spanStart;
     uintptr_t cur = thread->tlab.cursor;
+    uintptr_t rawStart = thread->rawPtrLab.spanStart;
+    uintptr_t rawCur = thread->rawPtrLab.cursor;
     uint64_t counted =
         atomic_load_explicit(&thread->allocatedBytes, memory_order_relaxed);
     if (start != 0 && cur > start) {
         counted += (uint64_t)(cur - start);
+    }
+    if (rawStart != 0 && rawCur > rawStart) {
+        counted += (uint64_t)(rawCur - rawStart);
     }
     return counted;
 }
@@ -806,11 +859,19 @@ uint64_t HelixMutatorThread_AllocatedBytesRacy(const MutatorThread *thread) {
     uintptr_t start =
         __atomic_load_n(&thread->tlab.spanStart, __ATOMIC_RELAXED);
     uintptr_t cur = __atomic_load_n(&thread->tlab.cursor, __ATOMIC_RELAXED);
+    uintptr_t rawStart =
+        __atomic_load_n(&thread->rawPtrLab.spanStart, __ATOMIC_RELAXED);
+    uintptr_t rawCur =
+        __atomic_load_n(&thread->rawPtrLab.cursor, __ATOMIC_RELAXED);
     uint64_t counted =
         atomic_load_explicit(&thread->allocatedBytes, memory_order_relaxed);
     if (start != 0 && cur >= start &&
         (size_t)(cur - start) <= helixHeap.regionSize) {
         counted += (uint64_t)(cur - start);
+    }
+    if (rawStart != 0 && rawCur >= rawStart &&
+        (size_t)(rawCur - rawStart) <= helixHeap.regionSize) {
+        counted += (uint64_t)(rawCur - rawStart);
     }
     return counted;
 }
@@ -838,10 +899,19 @@ void HelixMutatorThread_RetireBuffersEx(MutatorThread *thread,
     } else if (oldRegionId == UINT32_MAX) {
         thread->tlab.nextPlabSize >>= 1;
     }
+    uint32_t oldRawRegionId = thread->rawPtrLab.regionId;
     HelixMutatorThread_FlushTlabMetrics(thread);
     thread->tlab.regionId = UINT32_MAX;
-    if (clearActiveYoungPool && oldRegionId != UINT32_MAX) {
-        HelixActivePool_ClearRegion(&helixHeap.activeYoungPool, oldRegionId);
+    HelixMutatorThread_RetireRawPtrLab(thread);
+    if (clearActiveYoungPool) {
+        if (oldRegionId != UINT32_MAX) {
+            HelixActivePool_ClearRegion(&helixHeap.activeYoungPool,
+                                        oldRegionId);
+        }
+        if (oldRawRegionId != UINT32_MAX) {
+            HelixActivePool_ClearRegion(&helixHeap.activeRawPtrPool,
+                                        oldRawRegionId);
+        }
     }
     if (helixHeap.initialized) {
         for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
@@ -880,6 +950,11 @@ void HelixMutatorThread_RetireBuffersEx(MutatorThread *thread,
         thread->oldLeafCopyPlab.spanStart = 0;
         thread->oldLeafCopyPlab.regionId = UINT32_MAX;
         thread->oldLeafCopyPlab.nextPlabSize = 0;
+        thread->rawPtrLab.cursor = 0;
+        thread->rawPtrLab.limit = 0;
+        thread->rawPtrLab.spanStart = 0;
+        thread->rawPtrLab.regionId = UINT32_MAX;
+        thread->rawPtrLab.nextPlabSize = 0;
     }
 }
 
@@ -1444,6 +1519,7 @@ HELIX_CALLS_CHECKED void HelixMutatorThread_Reap(MutatorThread *thread) {
     if (thread == NULL)
         return;
     HelixMutatorThread_FlushTlabMetrics(thread);
+    HelixMutatorThread_RetireRawPtrLab(thread);
     HelixBarrier_FlushMutatorSatb(&helixHeap, thread);
     HelixBarrier_FlushMutatorOldLvb(&helixHeap, thread);
     if (helixHeap.initialized && thread->specialBufCount > 0U) {

@@ -605,8 +605,13 @@ static bool helixAllocSetRateLocked(size_t meanBytes) {
     }
     atomic_store_explicit(&g_helixAllocSampleMeanBytes, meanBytes,
                           memory_order_release);
+    // Retire the caller's active rawPtrLab immediately without inverting
+    // `helixAllocProfileLock -> HelixSynchronizer` lock order; sibling threads
+    // drain at most one bounded rawPtrLab slice before
+    // `tryAllocFromRawPtrLabRefill` observes `HelixAllocProfile_IsEnabled()`.
     MutatorThread *self = currentMutatorThread;
     if (self != NULL) {
+        HelixMutatorThread_RetireRawPtrLab(self);
         self->allocSampleRemBytes = 0ULL;
         helixAllocEnsureThreadRng(self, meanBytes);
         HelixAllocProfile_ClampFreshTlab(self);

@@ -993,6 +993,7 @@ static NOINLINE void helix_abortIfReentrantEmergencyOom(HelixHeap *heap) {
             self->tlab.regionId = UINT32_MAX;
         }
         self->tlabSampleEnd = 0U;
+        HelixMutatorThread_RetireRawPtrLab(self);
     }
     HelixManagedEntry_Abandon(self);
     if (origKind == HELIX_EMERGENCY_OOM_STALL_TIMEOUT) {
@@ -1847,6 +1848,7 @@ static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap,
                                     HelixHeap_GranuleIndex(heap, base));
 
     HelixMutatorThread_FlushTlabMetrics(self);
+    HelixMutatorThread_RetireRawPtrLab(self);
     __atomic_store_n(&self->tlab.cursor, base, __ATOMIC_RELAXED);
     __atomic_store_n(&self->tlab.spanStart, base, __ATOMIC_RELAXED);
     self->tlab.limit = end;
@@ -1908,6 +1910,9 @@ HelixHeap_ThrowOutOfMemoryReason(HelixHeap *heap, HelixOomReason reason) {
         helixReturnSliceTail(heap, rId, self->tlab.cursor, trueLim);
         HelixMutatorThread_FlushTlabMetrics(self);
         self->tlab.regionId = UINT32_MAX;
+    }
+    if (self != NULL) {
+        HelixMutatorThread_RetireRawPtrLab(self);
     }
     // The throw unwinds past the runtime entries on this stack without
     // running their scope exits, so drop their frame record here.
@@ -3523,6 +3528,188 @@ static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize,
     return res;
 }
 
+static bool tryRefillRawPtrLabInRegion(HelixHeap *heap, HelixAllocBuffer *lab,
+                                       uint32_t rId, size_t minSize,
+                                       size_t targetSlice,
+                                       uint32_t *outRetries) {
+    if (lab == NULL || rId == UINT32_MAX ||
+        rId >= HelixHeap_CommittedRegions(heap)) {
+        return false;
+    }
+    HelixRegion *r = &heap->regions[rId];
+    if (atomic_load_explicit(&r->state, memory_order_acquire) !=
+            HELIX_REGION_YOUNG ||
+        atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
+            HELIX_BM_FULL ||
+        !HelixRegion_HasFlag(r, HELIX_REGION_FLAG_RAW_PTR) ||
+        atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rId],
+                             memory_order_acquire) != HELIX_CSET_NONE) {
+        return false;
+    }
+    uintptr_t end = HelixRegion_End(heap->heapBase, heap->regionShift, rId);
+    uintptr_t cur = atomic_load_explicit(&r->top, memory_order_relaxed);
+    uint32_t retries = 0U;
+    for (;;) {
+        uintptr_t sliceStart =
+            Helix_AlignUp(cur, HELIX_ALLOC_BITMAP_WORD_BYTES);
+        if (sliceStart < cur || sliceStart >= end ||
+            minSize > (size_t)(end - sliceStart)) {
+            if (outRetries != NULL) {
+                *outRetries = retries;
+            }
+            return false;
+        }
+        size_t avail = (size_t)(end - sliceStart);
+        size_t take =
+            avail < targetSlice
+                ? (avail & ~(size_t)(HELIX_ALLOC_BITMAP_WORD_BYTES - 1U))
+                : targetSlice;
+        if (take < minSize) {
+            take = avail;
+        }
+        uintptr_t prevCur = cur;
+        if (atomic_compare_exchange_weak_explicit(
+                &r->top, &cur, sliceStart + take, memory_order_acq_rel,
+                memory_order_relaxed)) {
+            if (outRetries != NULL) {
+                *outRetries = retries;
+            }
+            uintptr_t dirty =
+                atomic_load_explicit(&r->dirtyLimit, memory_order_acquire);
+            helixZeroClaimedRange(cur, sliceStart + take, dirty);
+            __atomic_store_n(&lab->cursor, sliceStart, __ATOMIC_RELAXED);
+            __atomic_store_n(&lab->spanStart, sliceStart, __ATOMIC_RELAXED);
+            lab->limit = sliceStart + take;
+            lab->regionId = rId;
+            return true;
+        }
+        if (cur != prevCur) {
+            retries++;
+        }
+    }
+}
+
+static void *tryAllocFromRawPtrLabRefill(HelixHeap *heap, MutatorThread *self,
+                                         size_t alignedSize) {
+    if (self == NULL || alignedSize > HELIX_RAW_PTR_LAB_MAX_OBJ_BYTES ||
+        UNLIKELY(HelixAllocProfile_IsEnabled()) ||
+        UNLIKELY(atomic_load_explicit(&heap->nocacheEnabled,
+                                      memory_order_relaxed)) ||
+        UNLIKELY(helix_isInEmergencyOom())) {
+        return NULL;
+    }
+    HelixAllocBuffer *lab = &self->rawPtrLab;
+    if (lab->regionId != UINT32_MAX &&
+        atomic_load_explicit(
+            (_Atomic(uint8_t) *)&heap->csetTable[lab->regionId],
+            memory_order_relaxed) == HELIX_CSET_NONE &&
+        alignedSize <= lab->limit - lab->cursor) {
+        uintptr_t ptr = lab->cursor;
+        __atomic_store_n(&lab->cursor, ptr + alignedSize, __ATOMIC_RELAXED);
+        return (void *)ptr;
+    }
+    HelixMutatorThread_RetireRawPtrLab(self);
+
+    size_t targetSlice = (heap->regionSize <= ((size_t)256U * 1024U))
+                             ? HELIX_RAW_PTR_LAB_COMPACT_REFILL
+                             : HELIX_RAW_PTR_LAB_REFILL_BYTES;
+    if (targetSlice < alignedSize) {
+        targetSlice = Helix_AlignUp(alignedSize, HELIX_ALLOC_BITMAP_WORD_BYTES);
+    }
+    HelixActiveRegionPool *pool = &heap->activeRawPtrPool;
+    uintptr_t threadSalt = (uintptr_t)self;
+    uint32_t stripeIdx = helixPoolSelectStripe(heap, pool, self, threadSalt);
+    uint32_t activeId =
+        atomic_load_explicit(&pool->slots[stripeIdx], memory_order_acquire);
+    uint32_t retries = 0U;
+    if (tryRefillRawPtrLabInRegion(heap, lab, activeId, alignedSize,
+                                   targetSlice, &retries)) {
+        if (UNLIKELY(retries > 0U)) {
+            HelixActivePool_NoteContention(heap, pool, retries);
+            if (retries >= 2U) {
+                helixPoolRehashOnCollision(heap, pool, self, threadSalt);
+            }
+        }
+        uintptr_t ptr = lab->cursor;
+        __atomic_store_n(&lab->cursor, ptr + alignedSize, __ATOMIC_RELAXED);
+        return (void *)ptr;
+    }
+    if (UNLIKELY(retries > 0U)) {
+        HelixActivePool_NoteContention(heap, pool, retries);
+        if (retries >= 2U) {
+            helixPoolRehashOnCollision(heap, pool, self, threadSalt);
+        }
+    }
+
+    // Do not block or pop fresh regions here if an explicit request deadline
+    // already expired; let `allocRawPtrBoxMemoryBody` handle 0ms shedding.
+    if (!helix_isStallTimeoutExempt(self, false)) {
+        uint64_t reqDeadline =
+            self->allocDeadlineContext & HELIX_ALLOC_CTX_DEADLINE_MASK;
+        if (UNLIKELY(reqDeadline != 0ULL &&
+                     helix_hasDeadlineExpired(reqDeadline, NULL))) {
+            return NULL;
+        }
+    }
+
+    const bool isEpsilon = HelixMemoryControl_IsEpsilon(&heap->memCtrl);
+    if (!isEpsilon) {
+        HelixCollector_CheckTriggers(heap);
+    }
+    HelixReserveMode reserveMode =
+        isEpsilon ? HELIX_RESERVE_GC : HELIX_RESERVE_NONE;
+    for (int casTry = 0; casTry < 2; casTry++) {
+        uint32_t stripes =
+            atomic_load_explicit(&pool->stripeCount, memory_order_acquire);
+        if (UNLIKELY(stripes == 0U))
+            stripes = 1U;
+        if (UNLIKELY(stripes > HELIX_ACTIVE_REGION_STRIPES))
+            stripes = HELIX_ACTIVE_REGION_STRIPES;
+        stripeIdx = helixPoolSelectStripeCount(heap, stripes, self, threadSalt);
+        uint32_t curId =
+            atomic_load_explicit(&pool->slots[stripeIdx], memory_order_acquire);
+        uint32_t curRetries = 0U;
+        if (tryRefillRawPtrLabInRegion(heap, lab, curId, alignedSize,
+                                       targetSlice, &curRetries)) {
+            uintptr_t ptr = lab->cursor;
+            __atomic_store_n(&lab->cursor, ptr + alignedSize, __ATOMIC_RELAXED);
+            return (void *)ptr;
+        }
+        HelixRegion *r = helix_allocRegionMode(heap, HELIX_REGION_YOUNG, 0,
+                                               reserveMode, true);
+        if (r == NULL) {
+            return NULL;
+        }
+        HelixRegion_SetFlag(r, HELIX_REGION_FLAG_RAW_PTR);
+        helixMarkRawPtrRegionBitmap(heap, r->id);
+        atomic_store_explicit(&r->bitmapState, HELIX_BM_FULL,
+                              memory_order_release);
+        uint32_t expected = curId;
+        if (!atomic_compare_exchange_strong_explicit(
+                &pool->slots[stripeIdx], &expected, r->id, memory_order_acq_rel,
+                memory_order_acquire)) {
+            returnUntouchedFreshRegion(heap, r, HELIX_REGION_YOUNG);
+            HelixActivePool_NoteContention(heap, pool, 2U);
+            helixPoolRehashOnCollision(heap, pool, self, threadSalt);
+            if (tryRefillRawPtrLabInRegion(heap, lab, expected, alignedSize,
+                                           targetSlice, NULL)) {
+                uintptr_t ptr = lab->cursor;
+                __atomic_store_n(&lab->cursor, ptr + alignedSize,
+                                 __ATOMIC_RELAXED);
+                return (void *)ptr;
+            }
+            continue;
+        }
+        if (tryRefillRawPtrLabInRegion(heap, lab, r->id, alignedSize,
+                                       targetSlice, NULL)) {
+            uintptr_t ptr = lab->cursor;
+            __atomic_store_n(&lab->cursor, ptr + alignedSize, __ATOMIC_RELAXED);
+            return (void *)ptr;
+        }
+    }
+    return NULL;
+}
+
 static void *tryBumpInRawPtrRegion(HelixHeap *heap, uint32_t rId,
                                    size_t alignedSize, uint32_t *outRetries) {
     if (rId == UINT32_MAX || rId >= HelixHeap_CommittedRegions(heap))
@@ -3846,6 +4033,15 @@ NOINLINE void *HelixHeap_AllocRawPtrBox(HelixHeap *heap, Rtti *rtti,
     if (UNLIKELY(atomic_load_explicit(&heap->weakRefsCollectedPending,
                                       memory_order_relaxed))) {
         HelixCollector_InvokePendingWeakRefCallback(heap, true);
+    }
+    MutatorThread *fastSelf = currentMutatorThread;
+    Object *fastObj =
+        (Object *)tryAllocFromRawPtrLabRefill(heap, fastSelf, alignedSize);
+    if (LIKELY(fastObj != NULL)) {
+        Object_SetRtti(fastObj, rtti);
+        size_t fastGranule = HelixHeap_GranuleIndex(heap, (uintptr_t)fastObj);
+        HelixBitmap_SetExclusiveRelease(&heap->allocBitmap, fastGranule);
+        return (void *)fastObj;
     }
     Object *obj = (Object *)allocRawPtrBoxMemory(heap, alignedSize);
     Object_SetRtti(obj, rtti);
