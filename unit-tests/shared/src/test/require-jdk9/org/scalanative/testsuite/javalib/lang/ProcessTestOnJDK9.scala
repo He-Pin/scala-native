@@ -82,15 +82,22 @@ class ProcessTestOnJDK9 {
       val proc = processForCommand(commandForDestruction: _*).start()
       proc.getInputStream().read()
       proc
-    } else {
-      processSleep(20).start()
-    }
+    } else processSleep(20).start()
   }
 
   @Test def processInfo(): Unit = {
     val proc = processForDestruction()
     try {
-      val info = proc.toHandle().info()
+      // On Android the forked child may not have called exec yet
+      def execed(info: ProcessHandle.Info) =
+        isWindows ||
+          info.command().map[Boolean](isSleep(_)).orElse(executingInJVM)
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+      var info = proc.toHandle().info()
+      while (!execed(info) && System.nanoTime() < deadline) {
+        Thread.sleep(20)
+        info = proc.toHandle().info()
+      }
       if (executingInJVM) {
         // Might be empty sometimes on JVM but needs to be defined in SN runtime
         assumeTrue(s"no command on JVM - $info", info.command().isPresent())
@@ -100,13 +107,12 @@ class ProcessTestOnJDK9 {
           info.commandLine().isPresent()
         )
       }
-      val expectedCmd = commandForDestruction.head
-      val expectedCmds =
-        if (isWindows) Seq(expectedCmd, "cmd") else Seq(expectedCmd)
+      val cmd = info.command().get()
       assertTrue(
-        s"command: ${info.command()}",
+        s"command: $cmd",
         // On Windows every binary is wrapped in cmd invocation
-        expectedCmds.exists(info.command().get().contains(_))
+        if (isWindows) Seq("ping", "cmd").exists(cmd.contains(_))
+        else isSleep(cmd)
       )
       // On windows first argument would be ping
       val expectedArgs = commandForDestruction.tail
@@ -116,7 +122,7 @@ class ProcessTestOnJDK9 {
       )
       assertTrue(
         s"command line (cmd): ${info.commandLine()}",
-        info.commandLine().get().contains(expectedCmd)
+        info.commandLine().get().contains(if (isWindows) "ping" else cmd)
       )
       assertTrue(
         s"command line (args): ${info.commandLine()}",

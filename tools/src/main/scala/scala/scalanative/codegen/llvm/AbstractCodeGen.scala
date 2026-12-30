@@ -8,7 +8,8 @@ import scala.collection.mutable
 import scala.scalanative.build.{BuildTarget, Sanitizer}
 import scala.scalanative.codegen.llvm.compat.os.OsCompat
 import scala.scalanative.codegen.{
-  ClassReference, GlobalSections, Lower, Metadata => CodeGenMetadata
+  AllocationFastPath, ClassReference, GlobalSections, Lower,
+  Metadata => CodeGenMetadata
 }
 import scala.scalanative.io.VirtualDirectory
 import scala.scalanative.nir.ControlFlow.{Block, Graph => CFG}
@@ -357,6 +358,12 @@ private[codegen] abstract class AbstractCodeGen(
             visibility = ir.Visibility.Hidden,
             align = ir.Alignment(if (platform.is32Bit) 32 else 64)
           )
+        )
+      case AllocationFastPath.CurrentMutatorThreadName
+          if platform.isMultithreadingEnabled =>
+        declare(
+          types.ptr,
+          ir.GlobalAttrs(threadLocal = ir.ThreadLocalMode.GeneralDynamic)
         )
       case _ if helix.isImageLocalRuntimeSymbol(mn) =>
         declare(llvmType(ty), imageLocalAttrs)

@@ -116,9 +116,11 @@ private[scalanative] object NativeLib {
         codegen.ClassReference.compileOptions(config.compilerConfig)
       val compressedRefs =
         codegen.CompressedReferences.compileOptions(config.compilerConfig)
+      val allocation = codegen.AllocationFastPath
+        .compileOptions(config.compilerConfig, analysis)
       config.withCompilerConfig(
         _.withCompileOptions(
-          _ ++ preprocessorFlags ++ classReference ++ compressedRefs
+          _ ++ preprocessorFlags ++ classReference ++ compressedRefs ++ allocation
         )
       )
     }
