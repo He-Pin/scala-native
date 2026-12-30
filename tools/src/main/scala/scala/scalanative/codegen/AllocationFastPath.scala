@@ -8,13 +8,22 @@ import scala.scalanative.build.{Discover, GC, Mode, NativeConfig}
 import scala.scalanative.linker.{ClassRef, ReachabilityAnalysis}
 import scala.scalanative.nir.ControlFlow.{Block, Graph}
 
-/** Bump allocation of Immix and Commix generated inline. The mutator thread starts with its allocator, the metadata of
- *  an object is a byte at its address / 16 from a base. The build passes the layout to the GC, which checks it, see
- *  gc/immix_commix/AllocationFastPath.h.
+/** Bump allocation of Immix, Commix, and Helix generated inline.
+ *    - Immix/Commix: the mutator thread starts with its allocator, and object
+ *      metadata is a byte at `address / 16` from `objectMetaBase` (checked by
+ *      `gc/immix_commix/AllocationFastPath.h`).
+ *    - Helix: `helixCurrentTlab_storage` points to the current thread's
+ *      `HelixAllocBuffer` (or `helixEmptyTlabSentinel` where `cursor == limit
+ *      == 0` when unattached). TLAB slices are pre-zeroed and anchor-marked in
+ *      `allocBitmap` on refill, so the inline fast path needs zero bitmap RMWs
+ *      (checked by `gc/helix/HelixAllocationFastPath.h`).
  */
 private[scalanative] object AllocationFastPath {
   val CurrentMutatorThreadName = Extern("currentMutatorThread")
   private val CurrentMutatorThread = nir.Val.Global(CurrentMutatorThreadName, nir.Type.Ptr)
+
+  val HelixCurrentTlabName = Extern("helixCurrentTlab_storage")
+  private val HelixCurrentTlab = nir.Val.Global(HelixCurrentTlabName, nir.Type.Ptr)
 
   // The address of a thread-local, LLVM hoists it like a load of a constant
   private val ThreadLocalAddressName = Extern("llvm.threadlocal.address.p0")
@@ -42,7 +51,11 @@ private[scalanative] object AllocationFastPath {
   private final val PrefetchDistance = 36 * 8
   private final val MaxSize = Lower.LARGE_OBJECT_MIN_SIZE
 
+  private final val HelixCursorOffset = 0
+  private final val HelixLimitOffset = 8
+
   private final val CDefine = "SCALANATIVE_INLINE_ALLOC"
+  private final val HelixCDefine = "SCALANATIVE_HELIX_INLINE_ALLOC"
 
   /** What the generated code relies on, the GC checks each value */
   private val layout = Seq(
@@ -55,8 +68,21 @@ private[scalanative] object AllocationFastPath {
     "MAX_SIZE" -> MaxSize
   )
 
-  /** release-fast and release-full builds with Immix or Commix on 64-bit targets, unless the GC checks its allocations
-   *  (release-size keeps the call: the fast path adds about 100 bytes to each allocation). Programs that suspend
+  private def helixAlignment(config: NativeConfig): Int =
+    CompressedReferences
+      .shiftFor(config)
+      .map(s => math.max(8, 1 << s))
+      .getOrElse(8)
+
+  private def helixLayout(config: NativeConfig): Seq[(String, Int)] = Seq(
+    "CURSOR" -> HelixCursorOffset,
+    "LIMIT" -> HelixLimitOffset,
+    "ALIGNMENT" -> helixAlignment(config),
+    "MAX_SIZE" -> MaxSize
+  )
+
+  /** release-fast and release-full builds with Immix, Commix, or Helix on 64-bit targets, unless the GC checks its
+   *  allocations (release-size keeps the call: the fast path adds code to each allocation). Programs that suspend
    *  continuations with multithreading keep the call: a resumed frame can run on another thread than the one it read
    *  the thread-local from.
    */
@@ -64,7 +90,7 @@ private[scalanative] object AllocationFastPath {
     def threadLocalIsSafe =
       !config.multithreadingSupport ||
         !analysis.usesContinuations && Discover.features.threadLocalAddress(config).isAvailable
-    (config.gc == GC.Immix || config.gc == GC.Commix) &&
+    (config.gc == GC.Immix || config.gc == GC.Commix || config.gc == GC.Helix) &&
       !config.is32BitPlatform &&
       (config.mode == Mode.ReleaseFast || config.mode == Mode.ReleaseFull) &&
       !assertsAllocations(config.compileOptions ++ config.cOptions) &&
@@ -80,7 +106,10 @@ private[scalanative] object AllocationFastPath {
 
   def compileOptions(config: NativeConfig, analysis: ReachabilityAnalysis.Result): Seq[String] =
     if (!isUsed(config, analysis)) Nil
-    else s"-D$CDefine" +: layout.map { case (name, value) => s"-D${CDefine}_$name=$value" }
+    else if (config.gc == GC.Helix)
+      s"-D$HelixCDefine" +: helixLayout(config).map { case (name, value) => s"-D${HelixCDefine}_$name=$value" }
+    else
+      s"-D$CDefine" +: layout.map { case (name, value) => s"-D${CDefine}_$name=$value" }
 
   /** Declarations of what the fast path uses */
   def injects(implicit meta: Metadata): Seq[nir.Defn] = {
@@ -90,8 +119,11 @@ private[scalanative] object AllocationFastPath {
       if (meta.platform.isMultithreadingEnabled)
         Seq(nir.Defn.Declare(extern, ThreadLocalAddressName, ThreadLocalAddressSig))
       else Nil
+    val tlabGlobal =
+      if (meta.platform.useHelixGCBarriers) HelixCurrentTlabName
+      else CurrentMutatorThreadName
     Seq(
-      nir.Defn.Var(extern, CurrentMutatorThreadName, nir.Type.Ptr, nir.Val.Null),
+      nir.Defn.Var(extern, tlabGlobal, nir.Type.Ptr, nir.Val.Null),
       nir.Defn.Declare(extern, PrefetchName, PrefetchSig),
       nir.Defn.Declare(extern, ExpectName, ExpectSig)
     ) ++ threadLocalAddress
@@ -140,8 +172,8 @@ private[scalanative] object AllocationFastPath {
     private lazy val inLoops = util.Cycles.members(graph.all.iterator)(_.outEdges.iterator.map(_.to))
   }
 
-  /** Binds `n` to `bytes` of zeroed memory from the allocator of the current mutator thread, as Allocator_Alloc, `init`
-   *  writes the header. A size that does not fit or is large calls `slowPath`.
+  /** Binds `n` to `bytes` of zeroed memory from the allocator of the current mutator thread, `init` writes the header.
+   *  A size that does not fit or is large calls `slowPath`.
    */
   def genAlloc(
       buf: nir.InstructionBuilder,
@@ -155,39 +187,75 @@ private[scalanative] object AllocationFastPath {
     def field(base: nir.Val, offset: Long) =
       if (offset == 0) base else buf.elem(nir.Type.Byte, base, Seq(nir.Val.Long(offset)), none)
 
+    val isHelix = meta.platform.useHelixGCBarriers
+    val alignment: Long =
+      if (isHelix) helixAlignment(meta.config).toLong
+      else Alignment.toLong
+
     def bump(size: nir.Val, small: nir.Val): Unit = {
       val fastL, slowL, joinL = fresh()
-      val mutatorThread =
-        if (meta.platform.isMultithreadingEnabled)
-          buf.call(ThreadLocalAddressSig, ThreadLocalAddress, Seq(CurrentMutatorThread), none)
-        else CurrentMutatorThread
-      val allocator = buf.load(nir.Type.Ptr, field(mutatorThread, AllocatorOffset), none)
-      val cursorField = field(allocator, CursorOffset)
-      /* The collector clears the allocator of a thread stopped at a safepoint poll, which LLVM sees as touching no
-       * memory: atomic loads keep it from reusing a cursor or limit read before the poll. They also keep it from
-       * loading both as a pair, which would overlap the store of the previous allocation and wait for it.
-       */
-      val start = buf.load(nir.Type.Ptr, cursorField, none, Some(nir.MemoryOrder.Monotonic))
-      val limit = buf.load(nir.Type.Ptr, field(allocator, LimitOffset), none, Some(nir.MemoryOrder.Monotonic))
-      // Without a block both are null, no size fits
-      val end = buf.elem(nir.Type.Byte, start, Seq(size), none)
-      val inLimit = buf.comp(nir.Comp.Ule, nir.Type.Ptr, end, limit, none)
-      val fits = if (small == nir.Val.True) inLimit else buf.bin(nir.Bin.And, nir.Type.Bool, small, inLimit, none)
-      val likely = buf.call(ExpectSig, Expect, Seq(fits, nir.Val.True), none)
-      buf.branch(likely, nir.Next(fastL), nir.Next(slowL))
+      if (isHelix) {
+        // PITFALL: `helixCurrentTlab_storage` is a pointer to `self->tlab` (or
+        // `&helixEmptyTlabSentinel` with cursor == limit == 0 when unattached).
+        // Atomic monotonic loads prevent LLVM from hoisting cursor/limit across
+        // STW safepoints (which retire TLABs to 0/0) and avoid load-pair
+        // store-forwarding stalls against the previous cursor store.
+        val tlabAddr =
+          if (meta.platform.isMultithreadingEnabled)
+            buf.call(ThreadLocalAddressSig, ThreadLocalAddress, Seq(HelixCurrentTlab), none)
+          else HelixCurrentTlab
+        val tlab = buf.load(nir.Type.Ptr, tlabAddr, none)
+        val cursorField = field(tlab, HelixCursorOffset)
+        val start = buf.load(nir.Type.Ptr, cursorField, none, Some(nir.MemoryOrder.Monotonic))
+        val limit = buf.load(nir.Type.Ptr, field(tlab, HelixLimitOffset), none, Some(nir.MemoryOrder.Monotonic))
+        val end = buf.elem(nir.Type.Byte, start, Seq(size), none)
+        val inLimit = buf.comp(nir.Comp.Ule, nir.Type.Ptr, end, limit, none)
+        val fits = if (small == nir.Val.True) inLimit else buf.bin(nir.Bin.And, nir.Type.Bool, small, inLimit, none)
+        val likely = buf.call(ExpectSig, Expect, Seq(fits, nir.Val.True), none)
+        buf.branch(likely, nir.Next(fastL), nir.Next(slowL))
 
-      buf.label(fastL)
-      buf.store(nir.Type.Ptr, cursorField, end, none)
-      val objectMetaBase = buf.load(nir.Type.Ptr, field(allocator, ObjectMetaBaseOffset), none)
-      val address = buf.conv(nir.Conv.Ptrtoint, nir.Type.Long, start, none)
-      val index = buf.bin(nir.Bin.Lshr, nir.Type.Long, address, nir.Val.Long(AlignmentShift), none)
-      val objectMeta = buf.elem(nir.Type.Byte, objectMetaBase, Seq(index), none)
-      buf.store(nir.Type.Byte, objectMeta, nir.Val.Byte(Allocated.toByte), none)
-      // Prefetch for reading, high locality, data
-      val ahead = field(start, PrefetchDistance)
-      buf.call(PrefetchSig, Prefetch, Seq(ahead, nir.Val.Int(0), nir.Val.Int(3), nir.Val.Int(1)), none)
-      init(start)
-      buf.jump(joinL, Seq(buf.conv(nir.Conv.Bitcast, ty, start, none)))
+        buf.label(fastL)
+        // Atomic monotonic store matches HelixGC.c's relaxed atomic cursor store
+        // so concurrent heap-metric readers stay TSan-clean at zero extra cost.
+        buf.store(nir.Type.Ptr, cursorField, end, none, Some(nir.MemoryOrder.Monotonic))
+        // Prefetch ahead (288B = 36 words, matching HelixGC.c); zero allocBitmap RMWs.
+        val ahead = field(start, PrefetchDistance)
+        buf.call(PrefetchSig, Prefetch, Seq(ahead, nir.Val.Int(0), nir.Val.Int(3), nir.Val.Int(1)), none)
+        init(start)
+        buf.jump(joinL, Seq(buf.conv(nir.Conv.Bitcast, ty, start, none)))
+      } else {
+        val mutatorThread =
+          if (meta.platform.isMultithreadingEnabled)
+            buf.call(ThreadLocalAddressSig, ThreadLocalAddress, Seq(CurrentMutatorThread), none)
+          else CurrentMutatorThread
+        val allocator = buf.load(nir.Type.Ptr, field(mutatorThread, AllocatorOffset), none)
+        val cursorField = field(allocator, CursorOffset)
+        /* The collector clears the allocator of a thread stopped at a safepoint poll, which LLVM sees as touching no
+         * memory: atomic loads keep it from reusing a cursor or limit read before the poll. They also keep it from
+         * loading both as a pair, which would overlap the store of the previous allocation and wait for it.
+         */
+        val start = buf.load(nir.Type.Ptr, cursorField, none, Some(nir.MemoryOrder.Monotonic))
+        val limit = buf.load(nir.Type.Ptr, field(allocator, LimitOffset), none, Some(nir.MemoryOrder.Monotonic))
+        // Without a block both are null, no size fits
+        val end = buf.elem(nir.Type.Byte, start, Seq(size), none)
+        val inLimit = buf.comp(nir.Comp.Ule, nir.Type.Ptr, end, limit, none)
+        val fits = if (small == nir.Val.True) inLimit else buf.bin(nir.Bin.And, nir.Type.Bool, small, inLimit, none)
+        val likely = buf.call(ExpectSig, Expect, Seq(fits, nir.Val.True), none)
+        buf.branch(likely, nir.Next(fastL), nir.Next(slowL))
+
+        buf.label(fastL)
+        buf.store(nir.Type.Ptr, cursorField, end, none)
+        val objectMetaBase = buf.load(nir.Type.Ptr, field(allocator, ObjectMetaBaseOffset), none)
+        val address = buf.conv(nir.Conv.Ptrtoint, nir.Type.Long, start, none)
+        val index = buf.bin(nir.Bin.Lshr, nir.Type.Long, address, nir.Val.Long(AlignmentShift), none)
+        val objectMeta = buf.elem(nir.Type.Byte, objectMetaBase, Seq(index), none)
+        buf.store(nir.Type.Byte, objectMeta, nir.Val.Byte(Allocated.toByte), none)
+        // Prefetch for reading, high locality, data
+        val ahead = field(start, PrefetchDistance)
+        buf.call(PrefetchSig, Prefetch, Seq(ahead, nir.Val.Int(0), nir.Val.Int(3), nir.Val.Int(1)), none)
+        init(start)
+        buf.jump(joinL, Seq(buf.conv(nir.Conv.Bitcast, ty, start, none)))
+      }
 
       buf.label(slowL)
       buf.jump(joinL, Seq(buf.let(slowPath, unwind)))
@@ -196,12 +264,12 @@ private[scalanative] object AllocationFastPath {
 
     bytes match {
       case nir.Val.Size(bytes) =>
-        val size = MemoryLayout.align(bytes, Alignment)
+        val size = math.max(alignment, MemoryLayout.align(bytes, alignment))
         if (size < MaxSize) bump(nir.Val.Size(size), nir.Val.True)
         else buf.let(n, slowPath, unwind)
       case _ =>
-        val unaligned = buf.bin(nir.Bin.Iadd, nir.Type.Size, bytes, nir.Val.Size(Alignment - 1), none)
-        val size = buf.bin(nir.Bin.And, nir.Type.Size, unaligned, nir.Val.Size(-Alignment), none)
+        val unaligned = buf.bin(nir.Bin.Iadd, nir.Type.Size, bytes, nir.Val.Size(alignment - 1), none)
+        val size = buf.bin(nir.Bin.And, nir.Type.Size, unaligned, nir.Val.Size(-alignment), none)
         bump(size, buf.comp(nir.Comp.Ult, nir.Type.Size, size, nir.Val.Size(MaxSize), none))
     }
   }

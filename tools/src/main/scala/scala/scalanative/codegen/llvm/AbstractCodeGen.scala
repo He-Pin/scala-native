@@ -359,7 +359,8 @@ private[codegen] abstract class AbstractCodeGen(
             align = ir.Alignment(if (platform.is32Bit) 32 else 64)
           )
         )
-      case AllocationFastPath.CurrentMutatorThreadName
+      case AllocationFastPath.CurrentMutatorThreadName |
+          AllocationFastPath.HelixCurrentTlabName
           if platform.isMultithreadingEnabled =>
         declare(
           types.ptr,

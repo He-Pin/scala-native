@@ -237,6 +237,9 @@ private[scalanative] object HelixBarrierVerifier {
     val ptrtointTainted = mutable.Set.empty[Long]
     val elemBaseAndField = mutable.LongMap.empty[(nir.Val, Option[Field], Boolean)]
     val slotKeyMap = mutable.LongMap.empty[(Long, Seq[Long])]
+    val helixTlabAddrIds = mutable.Set.empty[Long]
+    val helixTlabPtrIds = mutable.Set.empty[Long]
+    val helixTlabCursorValIds = mutable.Set.empty[Long]
 
     def canonId(id: Long): Long = {
       var cur = id
@@ -254,6 +257,34 @@ private[scalanative] object HelixBarrierVerifier {
     def canonValId(v: nir.Val): Option[Long] = v match {
       case nir.Val.Local(id, _) => Some(canonId(id.id))
       case _                    => None
+    }
+
+    def isHelixTlabGlobal(v: nir.Val): Boolean = v match {
+      case nir.Val.Global(g, _) => g == AllocationFastPath.HelixCurrentTlabName
+      case _                    => false
+    }
+
+    def isHelixTlabAddrVal(v: nir.Val): Boolean =
+      isHelixTlabGlobal(v) || (v match {
+        case nir.Val.Local(id, _) => helixTlabAddrIds.contains(canonId(id.id))
+        case _                    => false
+      })
+
+    def isHelixTlabPtrVal(v: nir.Val): Boolean = v match {
+      case nir.Val.Local(id, _) => helixTlabPtrIds.contains(canonId(id.id))
+      case _                    => false
+    }
+
+    def helixTlabBumpStartId(
+        slotPtr: nir.Val,
+        storeVal: nir.Val
+    ): Option[Long] = {
+      if (!isHelixTlabPtrVal(slotPtr)) return None
+      canonValId(storeVal).flatMap(defOps.get) match {
+        case Some(nir.Op.Elem(nir.Type.Byte, startPtr, Seq(_))) =>
+          canonValId(startPtr).filter(helixTlabCursorValIds.contains)
+        case _ => None
+      }
     }
 
     // The finished instance of a module: any function reads it, only the
@@ -495,7 +526,19 @@ private[scalanative] object HelixBarrierVerifier {
               case nir.Op.Elem(_, ptr, _) =>
                 if (isStackVal(ptr) && stackDerived.add(lid)) changed = true
 
-              case nir.Op.Load(ty, ptr, _, _) =>
+              case nir.Op.Call(_, nir.Val.Global(callee, _), Seq(arg))
+                  if externName(callee).contains("llvm.threadlocal.address.p0") &&
+                    isHelixTlabGlobal(arg) =>
+                if (helixTlabAddrIds.add(lid)) changed = true
+
+              case nir.Op.Load(ty, ptr, memOrder, _) =>
+                if (ty == nir.Type.Ptr && isHelixTlabAddrVal(ptr)) {
+                  if (helixTlabPtrIds.add(lid)) changed = true
+                } else if (ty == nir.Type.Ptr &&
+                    memOrder.contains(nir.MemoryOrder.Monotonic) &&
+                    isHelixTlabPtrVal(ptr)) {
+                  if (helixTlabCursorValIds.add(lid)) changed = true
+                }
                 ptr match {
                   case nir.Val.Global(GCHelixStateName, _) if ty == nir.Type.Int =>
                     loadedStateFieldIdx(lid) = -100
@@ -529,8 +572,7 @@ private[scalanative] object HelixBarrierVerifier {
                   case _ => ()
                 }
 
-              case nir.Op.AtomicLoad(nir.Type.Int, ptr, _)
-                  if !isStackVal(ptr) && !isModuleSlotVal(ptr) =>
+              case nir.Op.AtomicLoad(nir.Type.Int, ptr, _) if !isStackVal(ptr) && !isModuleSlotVal(ptr) =>
                 if (!encDerivedInts.contains(lid)) {
                   encDerivedInts(lid) = lid
                   changed = true
@@ -548,9 +590,7 @@ private[scalanative] object HelixBarrierVerifier {
                 if ((li.contains(GCHelixStateEvacIdx.value) && ri.contains(GCHelixStateMarkingIdx.value)) ||
                     (li.contains(GCHelixStateMarkingIdx.value) && ri.contains(GCHelixStateEvacIdx.value))) {
                   loadedStateFieldIdx(lid) = -103
-                } else if (li.exists(i =>
-                      i == GCHelixStateEvacIdx.value || i == GCHelixStateWeakProcFlagsIdx.value || i == -102 || i == -103
-                    ) &&
+                } else if (li.exists(i => i == GCHelixStateEvacIdx.value || i == GCHelixStateWeakProcFlagsIdx.value || i == -102 || i == -103) &&
                     ri.exists(i =>
                       i == GCHelixStateEvacIdx.value || i == GCHelixStateMarkingIdx.value || i == GCHelixStateWeakProcFlagsIdx.value || i == -102 || i == -103
                     )) {
@@ -678,10 +718,17 @@ private[scalanative] object HelixBarrierVerifier {
               case nir.Op.Bin(nir.Bin.Isub, dstTy, lhs, rhs) =>
                 val lId = canonValId(lhs)
                 val rId = canonValId(rhs)
-                lId.flatMap(encodeAddrSource.get).foreach { origSrc =>
-                  if (!encodeAddrSource.contains(lid)) {
-                    encodeAddrSource(lid) = origSrc
-                    changed = true
+                // PITFALL: Compact class-reference header initialization computes
+                // `trunc(ptrtoint(@cls.type) - ptrtoint(@__scalanative_class_base))`
+                // (see Lower.genStoreHeader). That 32-bit RTTI offset is an object
+                // header classRef, NOT a compressed managed reference field store.
+                val isClassBaseSub = rId.exists(id0 => encodeAddrSource.get(id0).contains(ClassReference.Base))
+                if (!isClassBaseSub) {
+                  lId.flatMap(encodeAddrSource.get).foreach { origSrc =>
+                    if (!encodeAddrSource.contains(lid)) {
+                      encodeAddrSource(lid) = origSrc
+                      changed = true
+                    }
                   }
                 }
                 val lTaint = lId.exists(ptrtointTainted.contains)
@@ -1208,6 +1255,7 @@ private[scalanative] object HelixBarrierVerifier {
     // Pre-collect all method-wide fresh allocation IDs for V6 vs V3/V4 diagnostic classification
     val everFreshSatbAllocated = mutable.Set.empty[Long]
     val everFreshYoungAllocated = mutable.Set.empty[Long]
+    val inlineTlabBumpedStarts = mutable.Set.empty[Long]
     val allGuardedRegisteredBoxCanonIds = mutable.Set.empty[Long]
     reachableBlocks.foreach { blk =>
       blk.insts.foreach {
@@ -1218,7 +1266,47 @@ private[scalanative] object HelixBarrierVerifier {
             everFreshSatbAllocated += cid
             if (allocYoung) everFreshYoungAllocated += cid
           }
+        case nir.Inst.Let(
+              _,
+              nir.Op.Store(nir.Type.Ptr, slotPtr, storeVal, Some(nir.MemoryOrder.Monotonic), _),
+              _
+            ) =>
+          helixTlabBumpStartId(slotPtr, storeVal).foreach { startCid =>
+            inlineTlabBumpedStarts += startCid
+            everFreshSatbAllocated += startCid
+            everFreshYoungAllocated += startCid
+          }
         case _ => ()
+      }
+    }
+    if (inlineTlabBumpedStarts.nonEmpty) {
+      reachableBlocks.foreach { blk =>
+        blk.insts.foreach {
+          case nir.Inst.Let(_, nir.Op.Store(_, slotPtr, storeVal, _, _), _) if canonValId(slotPtr).exists(inlineTlabBumpedStarts.contains) =>
+            storeVal match {
+              case nir.Val.Global(nir.Global.Member(clsName, sig), _) if sig == nir.Sig.Generated("type") =>
+                if (clsName == nir.Rt.BlobArray.name) {
+                  fail(
+                    defnName,
+                    "V1",
+                    "BlobArray allocated via Helix inline TLAB instead of scalanative_GC_helix_alloc_blob_array"
+                  )
+                }
+                meta.analysis.infos.get(clsName) match {
+                  case Some(cls: Class)
+                      if meta.layout(cls).hasConservativeFields &&
+                        !HelixLoweringAnalysis.isModuleLoadClassAlloc(cls, defnName) =>
+                    fail(
+                      defnName,
+                      "V1",
+                      s"Conservative-field class ${clsName.show} allocated via Helix inline TLAB instead of scalanative_GC_helix_alloc_raw_ptr_box"
+                    )
+                  case _ => ()
+                }
+              case _ => ()
+            }
+          case _ => ()
+        }
       }
     }
 
@@ -1413,6 +1501,44 @@ private[scalanative] object HelixBarrierVerifier {
           i += 1
         }
 
+        if (blk.params.nonEmpty) {
+          var pIdx = 0
+          while (pIdx < blk.params.size) {
+            val paramCid = canonId(blk.params(pIdx).id.id)
+            val allFreshSatb = visitedNonUnwind.forall {
+              case (pred, predOut) =>
+                val edgesToBlk = pred.outEdges.filter(e => e.to == blk && !e.next.isInstanceOf[nir.Next.Unwind])
+                edgesToBlk.nonEmpty && edgesToBlk.forall { e =>
+                  e.next match {
+                    case nir.Next.Label(_, args) if pIdx < args.size =>
+                      canonValId(args(pIdx)).exists(predOut.freshSatbFree.contains)
+                    case _ => false
+                  }
+                }
+            }
+            if (allFreshSatb) {
+              fSatb = fSatb + paramCid
+              everFreshSatbAllocated += paramCid
+              val allFreshYoung = visitedNonUnwind.forall {
+                case (pred, predOut) =>
+                  val edgesToBlk = pred.outEdges.filter(e => e.to == blk && !e.next.isInstanceOf[nir.Next.Unwind])
+                  edgesToBlk.nonEmpty && edgesToBlk.forall { e =>
+                    e.next match {
+                      case nir.Next.Label(_, args) if pIdx < args.size =>
+                        canonValId(args(pIdx)).exists(predOut.freshYoung.contains)
+                      case _ => false
+                    }
+                  }
+              }
+              if (allFreshYoung) {
+                fYoung = fYoung + paramCid
+                everFreshYoungAllocated += paramCid
+              }
+            }
+            pIdx += 1
+          }
+        }
+
         BlockFlowState(
           freshSatbFree = fSatb,
           freshYoung = fYoung,
@@ -1578,28 +1704,36 @@ private[scalanative] object HelixBarrierVerifier {
               clearAtSafepoint()
 
             case nir.Op.Store(storeTy, slotPtr, storeVal, memOrder, access) =>
-              if (!isStackVal(slotPtr) && !isModuleSlotVal(slotPtr)) {
-                isCardTableByteStore(storeTy, slotPtr, storeVal, memOrder) match {
-                  case Some(markedSlotKey) =>
-                    curPendingCards.remove(markedSlotKey)
-                  case None =>
-                    val (isTracked, isPtrtointStore) =
-                      isGcTrackedHeapRefStore(storeTy, slotPtr, storeVal, access)
-                    if (isTracked) {
-                      val sKey = slotIdentityKey(slotPtr)
-                      val baseOpt = baseObjIdOfSlot(slotPtr)
-                      val isFreshSatb = baseOpt.exists(curFreshSatb.contains)
-                      val isFreshYoung = baseOpt.exists(curFreshYoung.contains)
-                      val wasEverFreshYoung = baseOpt.exists(everFreshYoungAllocated.contains)
-                      if (!isFreshSatb && !curMustNotMarking) {
-                        curSatbGuarded.remove(sKey)
-                      }
-                      if (!isFreshYoung &&
-                          !isNonHeapOrImmortalStoredVal(storeTy, storeVal, isPtrtointStore)) {
-                        curPendingCards(sKey) = curPendingCards.getOrElse(sKey, false) || wasEverFreshYoung
-                      }
+              helixTlabBumpStartId(slotPtr, storeVal) match {
+                case Some(startCid)
+                    if storeTy == nir.Type.Ptr &&
+                      memOrder.contains(nir.MemoryOrder.Monotonic) =>
+                  curFreshSatb += startCid
+                  curFreshYoung += startCid
+                case _ =>
+                  if (!isStackVal(slotPtr) && !isModuleSlotVal(slotPtr)) {
+                    isCardTableByteStore(storeTy, slotPtr, storeVal, memOrder) match {
+                      case Some(markedSlotKey) =>
+                        curPendingCards.remove(markedSlotKey)
+                      case None =>
+                        val (isTracked, isPtrtointStore) =
+                          isGcTrackedHeapRefStore(storeTy, slotPtr, storeVal, access)
+                        if (isTracked) {
+                          val sKey = slotIdentityKey(slotPtr)
+                          val baseOpt = baseObjIdOfSlot(slotPtr)
+                          val isFreshSatb = baseOpt.exists(curFreshSatb.contains)
+                          val isFreshYoung = baseOpt.exists(curFreshYoung.contains)
+                          val wasEverFreshYoung = baseOpt.exists(everFreshYoungAllocated.contains)
+                          if (!isFreshSatb && !curMustNotMarking) {
+                            curSatbGuarded.remove(sKey)
+                          }
+                          if (!isFreshYoung &&
+                              !isNonHeapOrImmortalStoredVal(storeTy, storeVal, isPtrtointStore)) {
+                            curPendingCards(sKey) = curPendingCards.getOrElse(sKey, false) || wasEverFreshYoung
+                          }
+                        }
                     }
-                }
+                  }
               }
 
             case nir.Op.AtomicStore(storeTy, slotPtr, storeVal, _) =>
@@ -1879,7 +2013,7 @@ private[scalanative] object HelixBarrierVerifier {
       }
 
       def scanControlNext(next: nir.Next, allowPhiLabel: Boolean): Unit = next match {
-        case nir.Next.None => ()
+        case nir.Next.None               => ()
         case nir.Next.Unwind(exc, inner) =>
           valDisqualifier.onVal(exc)
           valDisqualifier.onNext(inner)
@@ -1917,31 +2051,25 @@ private[scalanative] object HelixBarrierVerifier {
 
       reachableBlocks.foreach { blk =>
         blk.insts.foreach {
-          case _: nir.Inst.Label => ()
+          case _: nir.Inst.Label            => ()
           case nir.Inst.Let(id, op, unwind) =>
             val lid = id.id
             op match {
-              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Local(lhsId, _), rhs)
-                  if refNullNodes.contains(lhsId.id) && isNullOrZeroPtrVal(rhs) =>
+              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Local(lhsId, _), rhs) if refNullNodes.contains(lhsId.id) && isNullOrZeroPtrVal(rhs) =>
                 reachesNullCmpIds += lhsId.id
-              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, lhs, nir.Val.Local(rhsId, _))
-                  if refNullNodes.contains(rhsId.id) && isNullOrZeroPtrVal(lhs) =>
+              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, lhs, nir.Val.Local(rhsId, _)) if refNullNodes.contains(rhsId.id) && isNullOrZeroPtrVal(lhs) =>
                 reachesNullCmpIds += rhsId.id
-              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Local(lhsId, _), rhs)
-                  if intNullNodes.contains(lhsId.id) && isZeroIntVal(rhs) =>
+              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Local(lhsId, _), rhs) if intNullNodes.contains(lhsId.id) && isZeroIntVal(rhs) =>
                 reachesNullCmpIds += lhsId.id
-              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, lhs, nir.Val.Local(rhsId, _))
-                  if intNullNodes.contains(rhsId.id) && isZeroIntVal(lhs) =>
+              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, lhs, nir.Val.Local(rhsId, _)) if intNullNodes.contains(rhsId.id) && isZeroIntVal(lhs) =>
                 reachesNullCmpIds += rhsId.id
               case nir.Op.Copy(nir.Val.Local(srcId, _))
                   if (refNullNodes.contains(lid) && refNullNodes.contains(srcId.id)) ||
                     (intNullNodes.contains(lid) && intNullNodes.contains(srcId.id)) =>
                 forwardEdges += ((srcId.id, lid))
-              case nir.Op.Conv(nir.Conv.Bitcast, _, nir.Val.Local(srcId, _))
-                  if refNullNodes.contains(lid) && refNullNodes.contains(srcId.id) =>
+              case nir.Op.Conv(nir.Conv.Bitcast, _, nir.Val.Local(srcId, _)) if refNullNodes.contains(lid) && refNullNodes.contains(srcId.id) =>
                 forwardEdges += ((srcId.id, lid))
-              case nir.Op.Conv(nir.Conv.Ptrtoint, _, nir.Val.Local(srcId, _))
-                  if intNullNodes.contains(lid) && refNullNodes.contains(srcId.id) =>
+              case nir.Op.Conv(nir.Conv.Ptrtoint, _, nir.Val.Local(srcId, _)) if intNullNodes.contains(lid) && refNullNodes.contains(srcId.id) =>
                 forwardEdges += ((srcId.id, lid))
               case otherOp =>
                 valDisqualifier.onOp(otherOp)
@@ -1963,7 +2091,7 @@ private[scalanative] object HelixBarrierVerifier {
             valDisqualifier.onVal(v)
             scanControlNext(unwind, allowPhiLabel = false)
           case _: nir.Inst.Unreachable => ()
-          case other =>
+          case other                   =>
             valDisqualifier.onInst(other)
         }
       }
@@ -2113,8 +2241,7 @@ private[scalanative] object HelixBarrierVerifier {
                   !isNullCheckOnlyLowered(lid) =>
               if (!lvbResolvedOutputs.contains(cid)) {
                 rawTainted += cid
-                rawSourceDesc(cid) = () =>
-                  s"compressed null-check-only Inttoptr %$lid (${toty.show}) escaped to non-null-check use"
+                rawSourceDesc(cid) = () => s"compressed null-check-only Inttoptr %$lid (${toty.show}) escaped to non-null-check use"
               }
 
             case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
@@ -2376,8 +2503,8 @@ private[scalanative] object HelixBarrierVerifier {
           case nir.Inst.Let(id, op, unwind) if !deadAfterNothing =>
             origDefMap(id.id) = op
             val isSideEffectRoot = (unwind != nir.Next.None) || (op match {
-              case _: nir.Op.Fieldstore | _: nir.Op.Arraystore | _: nir.Op.Store | _: nir.Op.Varstore | _: nir.Op.Call |
-                  _: nir.Op.AtomicLoad | _: nir.Op.AtomicStore | _: nir.Op.AtomicUpdate | _: nir.Op.CmpXchg | _: nir.Op.AtomicFence =>
+              case _: nir.Op.Fieldstore | _: nir.Op.Arraystore | _: nir.Op.Store | _: nir.Op.Varstore | _: nir.Op.Call | _: nir.Op.AtomicLoad |
+                  _: nir.Op.AtomicStore | _: nir.Op.AtomicUpdate | _: nir.Op.CmpXchg | _: nir.Op.AtomicFence =>
                 true
               case nir.Op.Method(v, _) if v.ty == nir.Type.Null =>
                 deadAfterNothing = true
@@ -2961,79 +3088,87 @@ private[scalanative] object HelixBarrierVerifier {
               checkBoxedPtrRegistered(v, s"Ptrtoint conversion %${id.id}")
 
             case nir.Op.Store(storeTy, slotPtr, storeVal, memOrder, access) =>
-              if (!isStackVal(slotPtr)) {
-                if (isBoxedPtrVal(storeVal)) {
-                  checkBoxedPtrRegistered(storeVal, s"heap store %${id.id}")
-                } else if (meta.usesCompressedRefs && storeTy == nir.Type.Int) {
-                  canonValId(storeVal).flatMap(encodedOrigSources.get).foreach { srcs =>
-                    srcs.foreach { origSrc =>
-                      if (isBoxedPtrVal(origSrc)) {
-                        checkBoxedPtrRegistered(origSrc, s"compressed heap store %${id.id}")
+              helixTlabBumpStartId(slotPtr, storeVal) match {
+                case Some(startCid)
+                    if storeTy == nir.Type.Ptr &&
+                      memOrder.contains(nir.MemoryOrder.Monotonic) =>
+                  curFreshSatb += startCid
+                  curFreshYoung += startCid
+                case _ =>
+                  if (!isStackVal(slotPtr)) {
+                    if (isBoxedPtrVal(storeVal)) {
+                      checkBoxedPtrRegistered(storeVal, s"heap store %${id.id}")
+                    } else if (meta.usesCompressedRefs && storeTy == nir.Type.Int) {
+                      canonValId(storeVal).flatMap(encodedOrigSources.get).foreach { srcs =>
+                        srcs.foreach { origSrc =>
+                          if (isBoxedPtrVal(origSrc)) {
+                            checkBoxedPtrRegistered(origSrc, s"compressed heap store %${id.id}")
+                          }
+                        }
                       }
                     }
                   }
-                }
-              }
-              if (!isStackVal(slotPtr) && !isModuleSlotVal(slotPtr)) {
-                isCardTableByteStore(storeTy, slotPtr, storeVal, memOrder) match {
-                  case Some(markedSlotKey) =>
-                    curPendingCards.remove(markedSlotKey)
-                  case None =>
-                    val isNonAtomicCardWrite =
-                      storeTy == nir.Type.Byte && storeVal == nir.Val.Byte(1) &&
-                        memOrder.isEmpty &&
-                        canonValId(slotPtr).flatMap(defOps.get).exists {
-                          case nir.Op.Elem(nir.Type.Byte, basePtr, _) =>
-                            canonValId(basePtr).exists(cardTablePtrIds.contains)
-                          case _ => false
-                        }
-                    if (isNonAtomicCardWrite) {
-                      fail(
-                        defnName,
-                        "V4",
-                        s"Card-table byte store at %${id.id} must use atomic Monotonic ordering"
-                      )
-                    }
-                    val (isTracked, isPtrtointStore) =
-                      isGcTrackedHeapRefStore(storeTy, slotPtr, storeVal, access)
-                    if (isTracked) {
-                      val requireAtomicStore =
-                        !(storeTy == nir.Type.Ptr &&
-                          access == nir.MemoryAccess.Raw &&
-                          !isPtrtointStore)
-                      if (requireAtomicStore && memOrder.isEmpty) {
-                        fail(
-                          defnName,
-                          "V4",
-                          s"Heap reference/Ptrtoint store %${id.id} (${op.show}) must carry an atomic MemoryOrder to prevent torn pointer words"
-                        )
-                      }
-                      val sKey = slotIdentityKey(slotPtr)
-                      val baseOpt = baseObjIdOfSlot(slotPtr)
-                      val isFreshSatb = baseOpt.exists(curFreshSatb.contains)
-                      val isFreshYoung = baseOpt.exists(curFreshYoung.contains)
-                      val wasEverFreshSatb = baseOpt.exists(everFreshSatbAllocated.contains)
-                      val wasEverFreshYoung = baseOpt.exists(everFreshYoungAllocated.contains)
-
-                      if (!isFreshSatb && !curMustNotMarking) {
-                        if (!curSatbGuarded.remove(sKey)) {
+                  if (!isStackVal(slotPtr) && !isModuleSlotVal(slotPtr)) {
+                    isCardTableByteStore(storeTy, slotPtr, storeVal, memOrder) match {
+                      case Some(markedSlotKey) =>
+                        curPendingCards.remove(markedSlotKey)
+                      case None =>
+                        val isNonAtomicCardWrite =
+                          storeTy == nir.Type.Byte && storeVal == nir.Val.Byte(1) &&
+                            memOrder.isEmpty &&
+                            canonValId(slotPtr).flatMap(defOps.get).exists {
+                              case nir.Op.Elem(nir.Type.Byte, basePtr, _) =>
+                                canonValId(basePtr).exists(cardTablePtrIds.contains)
+                              case _ => false
+                            }
+                        if (isNonAtomicCardWrite) {
                           fail(
                             defnName,
-                            if (wasEverFreshSatb) "V6" else "V3",
-                            if (wasEverFreshSatb)
-                              s"Post-safepoint store %${id.id} into formerly fresh allocation is missing pre-write SATB barrier"
-                            else
-                              s"Non-fresh heap reference store %${id.id} (${op.show}) is missing pre-write Yuasa-SATB barrier"
+                            "V4",
+                            s"Card-table byte store at %${id.id} must use atomic Monotonic ordering"
                           )
                         }
-                      }
+                        val (isTracked, isPtrtointStore) =
+                          isGcTrackedHeapRefStore(storeTy, slotPtr, storeVal, access)
+                        if (isTracked) {
+                          val requireAtomicStore =
+                            !(storeTy == nir.Type.Ptr &&
+                              access == nir.MemoryAccess.Raw &&
+                              !isPtrtointStore)
+                          if (requireAtomicStore && memOrder.isEmpty) {
+                            fail(
+                              defnName,
+                              "V4",
+                              s"Heap reference/Ptrtoint store %${id.id} (${op.show}) must carry an atomic MemoryOrder to prevent torn pointer words"
+                            )
+                          }
+                          val sKey = slotIdentityKey(slotPtr)
+                          val baseOpt = baseObjIdOfSlot(slotPtr)
+                          val isFreshSatb = baseOpt.exists(curFreshSatb.contains)
+                          val isFreshYoung = baseOpt.exists(curFreshYoung.contains)
+                          val wasEverFreshSatb = baseOpt.exists(everFreshSatbAllocated.contains)
+                          val wasEverFreshYoung = baseOpt.exists(everFreshYoungAllocated.contains)
 
-                      if (!isFreshYoung &&
-                          !isNonHeapOrImmortalStoredVal(storeTy, storeVal, isPtrtointStore)) {
-                        curPendingCards(sKey) = curPendingCards.getOrElse(sKey, false) || wasEverFreshYoung
-                      }
+                          if (!isFreshSatb && !curMustNotMarking) {
+                            if (!curSatbGuarded.remove(sKey)) {
+                              fail(
+                                defnName,
+                                if (wasEverFreshSatb) "V6" else "V3",
+                                if (wasEverFreshSatb)
+                                  s"Post-safepoint store %${id.id} into formerly fresh allocation is missing pre-write SATB barrier"
+                                else
+                                  s"Non-fresh heap reference store %${id.id} (${op.show}) is missing pre-write Yuasa-SATB barrier"
+                              )
+                            }
+                          }
+
+                          if (!isFreshYoung &&
+                              !isNonHeapOrImmortalStoredVal(storeTy, storeVal, isPtrtointStore)) {
+                            curPendingCards(sKey) = curPendingCards.getOrElse(sKey, false) || wasEverFreshYoung
+                          }
+                        }
                     }
-                }
+                  }
               }
 
             case nir.Op.AtomicStore(storeTy, slotPtr, storeVal, _) =>
@@ -3107,7 +3242,7 @@ private[scalanative] object HelixBarrierVerifier {
               val isPtrtointCas =
                 isPointerSizedIntType(casTy, is32Bit) &&
                   (canonValId(desired).exists(ptrtointTainted.contains) ||
-                    canonValId(expected).exists(ptrtointTainted.contains))
+                  canonValId(expected).exists(ptrtointTainted.contains))
               val (isTrackedHeapStore, isPtrtointStore) =
                 if (!isStackVal(slotPtr) && !isModuleSlotVal(slotPtr))
                   isGcTrackedHeapRefStore(casTy, slotPtr, desired, nir.MemoryAccess.Raw)

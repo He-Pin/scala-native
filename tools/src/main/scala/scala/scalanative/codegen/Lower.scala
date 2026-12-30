@@ -2493,7 +2493,8 @@ private[scalanative] object Lower {
           val alignedSize =
             if (size <= allocAlign.toLong) allocAlign
             else ((size.toInt + allocAlign - 1) & ~(allocAlign - 1))
-          if (platform.useHelixGCBarriers &&
+          val isHelixEligibleSmall =
+            platform.useHelixGCBarriers &&
               !HelixLoweringAnalysis.isModuleLoadClassAlloc(
                 cls,
                 currentDefn.get.name
@@ -2501,16 +2502,32 @@ private[scalanative] object Lower {
               !meta.layout(cls).hasConservativeFields &&
               size < LARGE_OBJECT_MIN_SIZE &&
               !meta.helixLoweringAnalysis.isOffHeapPinnedClass(cls.name) &&
-              alignedSize <= HelixBarriers.HelixSmallAllocMaxSize) {
-            buf.let(
-              n,
-              nir.Op.Call(
-                HelixBarriers.GCHelixAllocSmallOneArgSig(cls.ty),
-                HelixBarriers.GCHelixAllocSmallBySize(alignedSize),
-                Seq(rtti(cls).const)
-              ),
-              unwind
-            )
+              cls.name != RuntimeTypeInformation.Flags.SuspendedStacks
+          if (isHelixEligibleSmall) {
+            val slowCall =
+              if (alignedSize <= HelixBarriers.HelixSmallAllocMaxSize)
+                nir.Op.Call(
+                  HelixBarriers.GCHelixAllocSmallOneArgSig(cls.ty),
+                  HelixBarriers.GCHelixAllocSmallBySize(alignedSize),
+                  Seq(rtti(cls).const)
+                )
+              else
+                nir.Op.Call(
+                  allocSig(cls.ty),
+                  alloc,
+                  Seq(rtti(cls).const, nir.Val.Size(size.toInt))
+                )
+            if (!inlinesAllocation) buf.let(n, slowCall, unwind)
+            else
+              AllocationFastPath.genAlloc(
+                buf,
+                fresh,
+                n,
+                cls.ty,
+                nir.Val.Size(size),
+                slowCall,
+                unwind
+              )(genStoreHeader(buf, _, cls))
           } else {
             val allocMethod =
               if (platform.useHelixGCBarriers &&
@@ -2534,11 +2551,20 @@ private[scalanative] object Lower {
               allocMethod,
               Seq(rtti(cls).const, nir.Val.Size(size.toInt))
             )
-            if (!inlinesAllocation) buf.let(n, call, unwind)
+            // PITFALL: Never inline Helix immortal/pinned/rawPtrBox/SuspendedStacks
+            // allocations into the regular Young TLAB; they require dedicated regions.
+            if (platform.useHelixGCBarriers || !inlinesAllocation)
+              buf.let(n, call, unwind)
             else
-              AllocationFastPath.genAlloc(buf, fresh, n, cls.ty, nir.Val.Size(size), call, unwind)(
-                genStoreHeader(buf, _, cls)
-              )
+              AllocationFastPath.genAlloc(
+                buf,
+                fresh,
+                n,
+                cls.ty,
+                nir.Val.Size(size),
+                call,
+                unwind
+              )(genStoreHeader(buf, _, cls))
           }
       }
     }
@@ -3151,20 +3177,35 @@ private[scalanative] object Lower {
           val arrCls =
             analysis.infos(nir.Type.arrayClassName(ty)).asInstanceOf[Class]
           val retTy = nir.Type.Ref(nir.Type.toArrayClass(ty))
-          buf.let(
-            n,
-            nir.Op.Call(
-              HelixBarriers.GCHelixAllocSmallArraySig(retTy),
-              HelixBarriers.GCHelixAllocSmallArray,
-              Seq(
-                rtti(arrCls).const,
-                nir.Val.Size(alignedBytes.toLong),
-                nir.Val.Int(constLen),
-                nir.Val.Int(elemStride)
-              )
-            ),
-            unwind
+          val slowCall = nir.Op.Call(
+            HelixBarriers.GCHelixAllocSmallArraySig(retTy),
+            HelixBarriers.GCHelixAllocSmallArray,
+            Seq(
+              rtti(arrCls).const,
+              nir.Val.Size(alignedBytes.toLong),
+              nir.Val.Int(constLen),
+              nir.Val.Int(elemStride)
+            )
           )
+          if (!inlinesAllocation) {
+            buf.let(n, slowCall, unwind)
+          } else {
+            AllocationFastPath.genAlloc(
+              buf,
+              fresh,
+              n,
+              retTy,
+              nir.Val.Size(alignedBytes.toLong),
+              slowCall,
+              unwind
+            ) { obj =>
+              genStoreHeader(buf, obj, arrCls)
+              def header(idx: Int) =
+                buf.elem(ArrayHeader.layout, obj, Seq(zero, nir.Val.Int(idx)), none)
+              buf.store(nir.Type.Int, header(ArrayHeader.LengthIdx), nir.Val.Int(constLen), none)
+              buf.store(nir.Type.Int, header(ArrayHeader.StrideIdx), nir.Val.Int(elemStride), none)
+            }
+          }
           v1 match {
             case arrval: nir.Val.ArrayValue if constLen > 0 =>
               helixLowering.onInlineSmallArrayAlloc(n)
@@ -3248,7 +3289,10 @@ private[scalanative] object Lower {
         nir.Op.Call(typedArrayHeapAllocSig, nir.Val.Global(typedArrayHeapAlloc, nir.Type.Ptr), Seq(module, len, arrayClass))
       init match {
         case len if len.ty == nir.Type.Int && zone.isEmpty && inlinesAllocation =>
-          val stride = MemoryLayout.sizeOf(nir.Type.Ptr)
+          // PITFALL: Under Helix compressed references, ObjectArray elements are
+          // 4-byte encoded refs (not 8-byte raw pointers), so pass `nir.Rt.Object`
+          // with `meta.usesCompressedRefs` instead of `nir.Type.Ptr`.
+          val stride = MemoryLayout.sizeOf(nir.Rt.Object, meta.usesCompressedRefs)
           genInlineArrayalloc(buf, n, cls, nir.Rt.ObjectArray, stride, len)(buf.let(heapAlloc(len), unwind))
         case len if len.ty == nir.Type.Int =>
           val call = zone match {
@@ -3296,10 +3340,13 @@ private[scalanative] object Lower {
         zone: Option[nir.Val]
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       init match {
-        case len if len.ty == nir.Type.Int && zone.isEmpty && inlinesAllocation =>
+        case len
+            if len.ty == nir.Type.Int && zone.isEmpty && inlinesAllocation &&
+              nir.Type.toArrayClass(ty) != nir.Rt.BlobArray.name =>
           val arrayName = nir.Type.toArrayClass(ty)
           val ClassRef(cls) = arrayName: @unchecked
-          genInlineArrayalloc(buf, n, cls, nir.Type.Ref(arrayName), MemoryLayout.sizeOf(ty), len) {
+          val stride = MemoryLayout.sizeOf(ty, meta.usesCompressedRefs)
+          genInlineArrayalloc(buf, n, cls, nir.Type.Ref(arrayName), stride, len) {
             val func = arrayHeapAlloc.getOrElse(ty, arrayHeapAlloc(nir.Rt.Object))
             val sig = arrayHeapAllocSig.getOrElse(ty, arrayHeapAllocSig(nir.Rt.Object))
             buf.call(sig, nir.Val.Global(func, nir.Type.Ptr), Seq(genModuleOp(buf, fresh(), nir.Op.Module(func.owner)), len), unwind)
