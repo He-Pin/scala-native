@@ -62,8 +62,17 @@ private[scalanative] object HelixLLVMConfig {
             "stacks conservatively."
         )
       }
-      // The funclets of C++ exceptions keep no references across a throw, and
-      // the runtime reads the stack maps only on x86_64 Windows.
+      // The landing pads of C++ exceptions have no place for the references
+      // that live across a throw.
+      if (config.usingCppExceptions && !config.targetsWindows) {
+        throw new BuildException(
+          "GC_HELIX_POST_OPT_SP=1 does not support C++ exceptions " +
+            "(-fcxx-exceptions). Leave it unset with them: Helix then scans " +
+            "stacks conservatively."
+        )
+      }
+      // The same holds for their funclets on Windows, and the runtime reads
+      // the stack maps only on x86_64 there.
       if (config.targetsWindows &&
           (config.usingCppExceptions || !config.targetsX86_64)) {
         throw new BuildException(

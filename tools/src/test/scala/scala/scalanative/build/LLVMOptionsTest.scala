@@ -135,6 +135,11 @@ class LLVMOptionsTest {
           expectBuildException(isEnabled("aarch64-pc-windows-msvc"))
         ))
       assertTrue(ex.getMessage, ex.getMessage.contains("on Windows"))
+    for (triple <- Seq("x86_64-unknown-linux-gnu", "arm64-apple-macosx")) {
+      assertTrue(isEnabled(triple))
+      val ex = expectBuildException(isEnabled(triple, "-fcxx-exceptions"))
+      assertTrue(ex.getMessage, ex.getMessage.contains("C++ exceptions"))
+    }
   }
 
   @Test def stackFrameEnabledFlagsAndCacheKey(): Unit = {
