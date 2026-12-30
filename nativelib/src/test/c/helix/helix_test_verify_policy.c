@@ -469,7 +469,16 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
         HelixLocalStack_Push(&satbPush, (void *)markObj);
         HelixLocalStack_Flush(&satbPush);
         HelixAssist_OpenOldMark(&helixHeap);
+        // Allow the assist whatever the load of the host is: with unresolved
+        // thread counts there is always one slot, and earlier assists may have
+        // used up the budget of this time window.
+        bool resolved = atomic_exchange_explicit(
+            &helixHeap.threadCountsResolved, false, memory_order_acq_rel);
+        atomic_store_explicit(&helixHeap.assistWindowState, 0ULL,
+                              memory_order_relaxed);
         bool helped = HelixAssist_TryHelpActiveGC(&helixHeap);
+        atomic_store_explicit(&helixHeap.threadCountsResolved, resolved,
+                              memory_order_release);
         HelixAssist_CloseOldMark(&helixHeap);
         assert(helped);
         assert(atomic_load(&helixHeap.assistSliceCount) > slicesBefore);
@@ -6402,7 +6411,11 @@ NOINLINE void test_page_centric_edge_buf_and_span_ring_assist(void) {
     assert(HelixWorkQueue_IsEmpty(&helixHeap.satbQueue));
 
     // Open Old Phase 1 assist gate and invoke `HelixAssist_TryHelpActiveGC`.
-    // Reset leaky-bucket CPU window so the single-slice assist always runs.
+    // Reset leaky-bucket CPU window so the single-slice assist always runs, and
+    // leave the thread counts unresolved so that there is always one slot, even
+    // on a host under CPU pressure.
+    bool resolved = atomic_exchange_explicit(&helixHeap.threadCountsResolved,
+                                             false, memory_order_acq_rel);
     atomic_store_explicit(&helixHeap.assistWindowState, 0ULL,
                           memory_order_relaxed);
     HelixAssist_OpenOldMark(&helixHeap);
@@ -6432,6 +6445,8 @@ NOINLINE void test_page_centric_edge_buf_and_span_ring_assist(void) {
         uint32_t slices = HelixAssist_HelpWithinBudget(&helixHeap, 5000ULL);
         assert(slices > 0U);
     }
+    atomic_store_explicit(&helixHeap.threadCountsResolved, resolved,
+                          memory_order_release);
     HelixAssist_CloseOldMark(&helixHeap);
     assert(HelixArraySliceQueue_Count(&helixHeap.oldMarkArraySliceQueue) == 0U);
     assert(HelixBitmap_Test(&helixHeap.liveBitmap, gT2));
