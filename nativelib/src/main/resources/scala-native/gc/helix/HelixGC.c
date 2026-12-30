@@ -876,11 +876,11 @@ extern void scalanative_StackOverflowGuards_close(void);
 static INIT_ONCE helixProxyThreadKeyOnce = INIT_ONCE_STATIC_INIT;
 static DWORD helixProxyThreadKey = FLS_OUT_OF_INDEXES;
 typedef BOOLEAN(NTAPI *HelixShutdownInProgressFn)(void);
-static HelixShutdownInProgressFn helixShutdownInProgress;
+static HelixShutdownInProgressFn helixDllShutdownInProgress;
 
 static void CALLBACK helixProxyThreadCleanup(void *mutator) {
     if (mutator == NULL ||
-        (helixShutdownInProgress != NULL && helixShutdownInProgress()))
+        (helixDllShutdownInProgress != NULL && helixDllShutdownInProgress()))
         return;
     HelixMutator_SetCurrent((MutatorThread *)mutator);
     HelixMutatorThread_Delete(currentMutatorThread);
@@ -894,7 +894,7 @@ static BOOL CALLBACK helixProxyThreadKeyInit(PINIT_ONCE once, PVOID arg,
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     FARPROC probe =
         ntdll ? GetProcAddress(ntdll, "RtlDllShutdownInProgress") : NULL;
-    helixShutdownInProgress = (HelixShutdownInProgressFn)(uintptr_t)probe;
+    helixDllShutdownInProgress = (HelixShutdownInProgressFn)(uintptr_t)probe;
     helixProxyThreadKey = FlsAlloc(helixProxyThreadCleanup);
     return helixProxyThreadKey != FLS_OUT_OF_INDEXES;
 }
