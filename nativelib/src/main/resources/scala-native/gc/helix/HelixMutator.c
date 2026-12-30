@@ -1056,6 +1056,8 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
     atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_relaxed);
 #if defined(HELIX_WM_SUPPORTED)
     self->wmTrapCount = 0;
+    self->wmDroppedCount = 0;
+    self->wmRawCount = 0;
     HelixWm_Forget(self);
 #endif
     atomic_store_explicit(&self->isWaiting, false, memory_order_relaxed);

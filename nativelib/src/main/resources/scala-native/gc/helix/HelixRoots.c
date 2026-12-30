@@ -663,6 +663,26 @@ static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
                                     bool isDerived, void **baseSlot,
                                     void *userCtx);
 
+#if defined(HELIX_WM_SUPPORTED)
+// The walk goes over these frames, but their callees can have written to them.
+NO_SANITIZE static void helixVisitSkippedRawWords(HelixRootScanCtx *ctx,
+                                                  const HelixWmScan *scan) {
+    HelixHeap *const heap = ctx->heap;
+    const uintptr_t span = (uintptr_t)ctx->committed << heap->regionShift;
+    for (uint32_t i = 0; i < scan->rawKept; i++) {
+        void **const word = scan->rawWords[i];
+        const uintptr_t offset = (uintptr_t)*word - heap->heapBase;
+        if (offset >= span) {
+            continue;
+        }
+        const uint32_t region = (uint32_t)(offset >> heap->regionShift);
+        if (((ctx->youngBits[region >> 6] >> (region & 63u)) & 1ULL) != 0ULL) {
+            helixStatepointNoteSlot(heap, word, true, NULL, ctx);
+        }
+    }
+}
+#endif
+
 NO_SANITIZE static void scanStackRootFrames(HelixRootScanCtx *ctx,
                                             MutatorThread *thread,
                                             word_t **stackTop) {
@@ -2016,6 +2036,7 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                             if (wmOn && wm.skipSp == curSp &&
                                 thread->wmSpanEnd <= stackEnd) {
                                 wm.skipped = true;
+                                helixVisitSkippedRawWords(ctx, &wm);
                                 preciseSpanStart = curSp;
                                 preciseSpanEnd = thread->wmSpanEnd;
                                 firstRet = curRet;
@@ -2085,14 +2106,6 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                                     bool hasUnresolvedLoc = false;
                                     for (uint32_t li = 0; li < nLocs; li++) {
                                         void **rSlot = NULL;
-                                        // A callee can write to a raw slot of
-                                        // this frame, so the next pause has to
-                                        // look at the frame again.
-                                        if (checkLoc[li].isDerived != 0 &&
-                                            checkLoc[li].baseLocIndex ==
-                                                HELIX_SM_NO_BASE) {
-                                            allSpRegCheck = false;
-                                        }
                                         if (checkLoc[li].locType ==
                                             HELIX_SM_LOC_INDIRECT) {
                                             uint16_t reg =
@@ -2139,6 +2152,18 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                                             hasUnresolvedLoc = true;
                                             break;
                                         }
+#if defined(HELIX_WM_SUPPORTED)
+                                        // A callee can write to a raw slot of
+                                        // this frame, so the next pause has to
+                                        // read it again.
+                                        if (checkLoc[li].isDerived != 0 &&
+                                            checkLoc[li].baseLocIndex ==
+                                                HELIX_SM_NO_BASE &&
+                                            wmOn &&
+                                            !HelixWm_NoteRawWord(&wm, rSlot)) {
+                                            allSpRegCheck = false;
+                                        }
+#endif
                                         if (useResolvedBuf) {
                                             resolvedSlotsBuf[li] = rSlot;
                                         }
@@ -2350,6 +2375,7 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                                     curSp == wm.skipSp &&
                                     thread->wmSpanEnd <= stackEnd) {
                                     wm.skipped = true;
+                                    helixVisitSkippedRawWords(ctx, &wm);
                                     preciseSpanEnd = thread->wmSpanEnd;
                                     spPreciseFrames += wm.skipHeight;
                                     break;

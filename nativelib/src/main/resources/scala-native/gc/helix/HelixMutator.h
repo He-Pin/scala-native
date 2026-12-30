@@ -58,9 +58,13 @@ typedef struct HelixSatbBuffer {
 
 // Windows unwinds by the return addresses, which the traps replace.
 #if defined(SCALANATIVE_HELIX_STATEPOINT) && !defined(_WIN32) &&               \
-    (defined(__x86_64__) || defined(__aarch64__))
+    (defined(__x86_64__) || defined(__aarch64__) || defined(__i386__) ||       \
+     (defined(__arm__) && __ARM_ARCH >= 6 &&                                   \
+      (!defined(__thumb__) || defined(__thumb2__))))
 #define HELIX_WM_SUPPORTED 1
 #define HELIX_WM_MAX_TRAPS 16
+#define HELIX_WM_DROPPED_TRAPS (2 * HELIX_WM_MAX_TRAPS)
+#define HELIX_WM_MAX_RAW_WORDS 16
 typedef struct HelixWatermarkTrap {
     uintptr_t *retSlot;
     uintptr_t origRetAddr;
@@ -173,6 +177,12 @@ typedef struct HelixMutatorThread {
     uint32_t wmCleanHeight;
     uint32_t wmTrapCount;
     HelixWatermarkTrap wmTraps[HELIX_WM_MAX_TRAPS];
+    // The last traps taken off the stack, for a return that was on its way
+    uint32_t wmDroppedCount;
+    HelixWatermarkTrap wmDropped[HELIX_WM_DROPPED_TRAPS];
+    // Words in those frames that a callee can write to
+    uint32_t wmRawCount;
+    void **wmRawWords[HELIX_WM_MAX_RAW_WORDS];
 #endif
 
 #ifdef _WIN32

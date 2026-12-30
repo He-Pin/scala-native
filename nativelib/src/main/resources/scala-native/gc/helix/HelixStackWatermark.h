@@ -25,7 +25,9 @@ bool HelixPreciseRootList_Append(HelixPreciseRootList *list,
 // stack rarely holds any, and it cannot get one before a frame of it runs
 // again. So a scan replaces some return addresses with that of a handler: as
 // long as a trap is in place, no frame from the one it returns to on has run,
-// and the next scan stops there if those frames held nothing young.
+// and the next scan stops there if those frames held nothing young. The words
+// whose address such a frame has passed on are the exception: a callee can
+// write to them, so every scan reads them again.
 //
 // Whoever else reads return addresses has to disarm the traps first: throwing
 // an exception, taking a stack trace and switching stacks do. Host code that
@@ -43,6 +45,11 @@ typedef struct HelixWmScan {
     uint32_t cleanIndex;
     uint32_t planned;
     HelixWatermarkTrap plan[HELIX_WM_MAX_TRAPS]; // height: from the top yet
+    // The first rawKept are in the frames that the walk can skip, the others in
+    // the frames since the last one with young objects
+    uint32_t rawKept;
+    uint32_t rawCount;
+    void **rawWords[HELIX_WM_MAX_RAW_WORDS];
 } HelixWmScan;
 
 bool HelixWm_IsEnabled(void);
@@ -70,12 +77,23 @@ void HelixWm_BeginScan(HelixMutatorThread *thread, uintptr_t stackTop,
 void HelixWm_EndScan(HelixMutatorThread *thread, HelixWmScan *scan,
                      uintptr_t spanEnd);
 
+// A callee can write to `word` of the frame being walked. If there is no room
+// to remember it, the frame counts as dirty.
+static inline bool HelixWm_NoteRawWord(HelixWmScan *scan, void **word) {
+    if (scan->rawCount == HELIX_WM_MAX_RAW_WORDS) {
+        return false;
+    }
+    scan->rawWords[scan->rawCount++] = word;
+    return true;
+}
+
 // The frame at `sp` was walked. It is dirty if the next scan has to look at it
 // again even if it has not run.
 static inline void HelixWm_NoteFrame(HelixWmScan *scan, uintptr_t sp,
                                      bool dirty) {
     if (dirty) {
         scan->cleanSp = 0;
+        scan->rawCount = scan->rawKept;
     } else if (scan->cleanSp == 0) {
         scan->cleanSp = sp;
         scan->cleanIndex = scan->frames;
@@ -84,17 +102,23 @@ static inline void HelixWm_NoteFrame(HelixWmScan *scan, uintptr_t sp,
 }
 
 // The walk goes on to the managed caller at `sp`, to which the return address
-// in `retSlot` leads.
+// in `retSlot` leads. Without the bit that selects the instruction set.
 static inline void HelixWm_NoteCaller(HelixWmScan *scan, uintptr_t *retSlot,
                                       uintptr_t retAddr, uintptr_t sp) {
+    const uintptr_t stored = *retSlot;
+#if defined(__arm__)
+    const bool plain = (stored & ~(uintptr_t)1u) == retAddr;
+#else
     // Not one with a signature: it would fail the check of the return
-    if (scan->frames != scan->nextTrap || *retSlot != retAddr ||
+    const bool plain = stored == retAddr;
+#endif
+    if (scan->frames != scan->nextTrap || !plain ||
         (scan->skipSp != 0 && sp >= scan->skipSp) ||
         scan->planned == HELIX_WM_MAX_TRAPS) {
         return;
     }
     scan->plan[scan->planned++] =
-        (HelixWatermarkTrap){retSlot, retAddr, sp, scan->frames};
+        (HelixWatermarkTrap){retSlot, stored, sp, scan->frames};
     scan->nextTrap *= 4U;
 }
 

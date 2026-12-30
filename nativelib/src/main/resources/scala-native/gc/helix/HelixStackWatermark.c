@@ -75,11 +75,15 @@ void HelixWm_Forget(HelixMutatorThread *thread) {
     thread->wmCleanSp = 0;
     thread->wmCleanHeight = 0;
     thread->wmSpanEnd = 0;
+    thread->wmRawCount = 0;
 }
 
 // Puts back the return address a trap replaced. False when something else
 // wrote to the place, which no code of ours does.
-static bool helixWmRestore(const HelixWatermarkTrap *trap) {
+static bool helixWmRestore(HelixMutatorThread *thread,
+                           const HelixWatermarkTrap *trap) {
+    thread->wmDropped[thread->wmDroppedCount++ % HELIX_WM_DROPPED_TRAPS] =
+        *trap;
     if (*trap->retSlot != (uintptr_t)&helix_return_barrier) {
         helixWmCount(&g_wmMismatchCount, 1);
         return false;
@@ -93,7 +97,7 @@ static bool helixWmRestore(const HelixWatermarkTrap *trap) {
 // it goes from the stack first.
 static bool helixWmRestoreLast(HelixMutatorThread *thread) {
     const uint32_t last = thread->wmTrapCount - 1;
-    const bool restored = helixWmRestore(&thread->wmTraps[last]);
+    const bool restored = helixWmRestore(thread, &thread->wmTraps[last]);
     atomic_thread_fence(memory_order_release);
     thread->wmTrapCount = last;
     return restored;
@@ -125,6 +129,8 @@ void HelixWm_BeginScan(HelixMutatorThread *thread, uintptr_t stackTop,
     scan->skipSp = 0;
     scan->skipHeight = 0;
     scan->skipped = false;
+    scan->rawKept = 0;
+    scan->rawCount = 0;
     if (!youngScan || thread->wmTrapCount == 0 || thread->wmCleanSp == 0 ||
         thread->wmCleanGen !=
             atomic_load_explicit(&g_wmFullCycleGen, memory_order_acquire)) {
@@ -156,6 +162,12 @@ void HelixWm_BeginScan(HelixMutatorThread *thread, uintptr_t stackTop,
             return;
         }
     }
+    for (uint32_t i = 0; i < thread->wmRawCount; i++) {
+        if ((uintptr_t)thread->wmRawWords[i] >= scan->skipSp) {
+            scan->rawWords[scan->rawCount++] = thread->wmRawWords[i];
+        }
+    }
+    scan->rawKept = scan->rawCount;
 }
 
 void HelixWm_EndScan(HelixMutatorThread *thread, HelixWmScan *scan,
@@ -185,6 +197,9 @@ void HelixWm_EndScan(HelixMutatorThread *thread, HelixWmScan *scan,
     thread->wmCleanSp = scan->cleanSp;
     thread->wmCleanHeight = cleanHeight;
     thread->wmSpanEnd = spanEnd;
+    thread->wmRawCount = scan->rawCount;
+    memcpy(thread->wmRawWords, scan->rawWords,
+           scan->rawCount * sizeof(scan->rawWords[0]));
     thread->wmCleanGen =
         atomic_load_explicit(&g_wmFullCycleGen, memory_order_acquire);
 
@@ -202,7 +217,7 @@ void HelixWm_EndScan(HelixMutatorThread *thread, HelixWmScan *scan,
             kept[nKept++] = *trap;
             lastDepth = depth;
         } else {
-            (void)helixWmRestore(trap);
+            (void)helixWmRestore(thread, trap);
         }
     }
     uint32_t count = 0;
@@ -232,6 +247,18 @@ void HelixRoots_DisarmWatermarkForCurrentThread(void) {
     HelixWm_DisarmAll(thread);
 }
 
+// Whether a function whose return took the trap leaves this stack pointer.
+static bool helixWmIsReturnTo(const HelixWatermarkTrap *trap,
+                              uintptr_t frameSp) {
+#if defined(__i386__)
+    // One that returns in memory pops the pointer to it
+    return frameSp == trap->frameSp ||
+           frameSp == trap->frameSp + sizeof(void *);
+#else
+    return frameSp == trap->frameSp;
+#endif
+}
+
 // Called by helix_return_barrier with the stack pointer after the return.
 // Returns where the function would have returned to.
 __attribute__((used)) uintptr_t
@@ -239,15 +266,18 @@ helix_return_barrier_handler(uintptr_t frameSp) {
     HelixMutatorThread *thread = HelixMutatorThread_Current();
     // Frames return in order, so it is the shallowest trap.
     if (thread == NULL || thread->wmTrapCount == 0 ||
-        thread->wmTraps[thread->wmTrapCount - 1].frameSp != frameSp) {
-#if defined(__x86_64__)
+        !helixWmIsReturnTo(&thread->wmTraps[thread->wmTrapCount - 1],
+                           frameSp)) {
         // A signal handler ran code that collected after the return and
-        // before we got here. The scan put the return address back.
-        const uintptr_t returnAddress = ((const uintptr_t *)frameSp)[-1];
-        if (returnAddress != (uintptr_t)&helix_return_barrier) {
-            return returnAddress;
+        // before we got here, which took the trap off the list.
+        const uint32_t dropped = thread != NULL ? thread->wmDroppedCount : 0;
+        for (uint32_t i = 1; i <= dropped && i <= HELIX_WM_DROPPED_TRAPS; i++) {
+            const HelixWatermarkTrap *trap =
+                &thread->wmDropped[(dropped - i) % HELIX_WM_DROPPED_TRAPS];
+            if (helixWmIsReturnTo(trap, frameSp)) {
+                return trap->origRetAddr;
+            }
         }
-#endif
         fprintf(stderr, "[Helix] return barrier taken without a trap\n");
         abort();
     }
@@ -304,6 +334,77 @@ __asm__(HELIX_WM_BEGIN HELIX_WM_SYMBOL(helix_return_barrier) ":\n"
     "    popq %rax\n"
     "    popfq\n"
     "    retq\n"
+    HELIX_WM_END);
+#elif defined(__i386__)
+// Nothing keeps the x87 registers over a call, and one can hold the result.
+#if defined(__SSE__)
+#define HELIX_WM_SAVE_XMM                                                      \
+    "    movups %xmm0, (%esp)\n"                                               \
+    "    movups %xmm1, 16(%esp)\n"                                             \
+    "    movups %xmm2, 32(%esp)\n"
+#define HELIX_WM_LOAD_XMM                                                      \
+    "    movups (%esp), %xmm0\n"                                               \
+    "    movups 16(%esp), %xmm1\n"                                             \
+    "    movups 32(%esp), %xmm2\n"
+#else
+#define HELIX_WM_SAVE_XMM ""
+#define HELIX_WM_LOAD_XMM ""
+#endif
+__asm__(HELIX_WM_BEGIN HELIX_WM_SYMBOL(helix_return_barrier) ":\n"
+    "    subl $4, %esp\n" // the return address goes back here
+    "    pushfl\n"
+    "    pushl %eax\n"
+    "    pushl %edx\n"
+    "    pushl %ecx\n"
+    "    pushl %ebx\n"
+    "    leal 24(%esp), %ebx\n"
+    "    subl $184, %esp\n"
+    "    andl $-16, %esp\n"
+    HELIX_WM_SAVE_XMM
+    "    fnsave 48(%esp)\n"
+    "    subl $16, %esp\n"
+    "    movl %ebx, (%esp)\n"
+    "    calll " HELIX_WM_SYMBOL(helix_return_barrier_handler) "\n"
+    "    addl $16, %esp\n"
+    "    frstor 48(%esp)\n"
+    HELIX_WM_LOAD_XMM
+    "    movl %eax, -4(%ebx)\n"
+    "    leal -24(%ebx), %esp\n"
+    "    popl %ebx\n"
+    "    popl %ecx\n"
+    "    popl %edx\n"
+    "    popl %eax\n"
+    "    popfl\n"
+    "    retl\n"
+    HELIX_WM_END);
+#elif defined(__arm__)
+#if defined(__thumb__)
+#define HELIX_WM_ISA ".thumb\n.thumb_func\n"
+#else
+#define HELIX_WM_ISA ".arm\n"
+#endif
+#if defined(__ARM_FP)
+#define HELIX_WM_SAVE_FP "    vpush {d0-d7}\n"
+#define HELIX_WM_LOAD_FP "    vpop {d0-d7}\n"
+#define HELIX_WM_FP_SIZE 64
+#else
+#define HELIX_WM_SAVE_FP ""
+#define HELIX_WM_LOAD_FP ""
+#define HELIX_WM_FP_SIZE 0
+#endif
+#define HELIX_WM_STR_(value) #value
+#define HELIX_WM_STR(value) HELIX_WM_STR_(value)
+__asm__(".syntax unified\n" HELIX_WM_BEGIN HELIX_WM_ISA
+    HELIX_WM_SYMBOL(helix_return_barrier) ":\n"
+    "    sub sp, sp, #4\n" // the return address goes back here
+    "    push {r0-r3, r12}\n"
+    HELIX_WM_SAVE_FP
+    "    add r0, sp, #(24 + " HELIX_WM_STR(HELIX_WM_FP_SIZE) ")\n"
+    "    bl " HELIX_WM_SYMBOL(helix_return_barrier_handler) "\n"
+    "    str r0, [sp, #(20 + " HELIX_WM_STR(HELIX_WM_FP_SIZE) ")]\n"
+    HELIX_WM_LOAD_FP
+    "    pop {r0-r3, r12}\n"
+    "    pop {pc}\n"
     HELIX_WM_END);
 #else
 __asm__(HELIX_WM_BEGIN HELIX_WM_SYMBOL(helix_return_barrier) ":\n"

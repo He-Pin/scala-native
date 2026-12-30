@@ -1328,7 +1328,7 @@ extern void scalanative_helix_on_stack_switch(void);
 #define WM_CALLS 300
 
 // The stack pointer that the caller of this function has after the return
-#if defined(__clang__) && defined(__aarch64__)
+#if defined(__clang__) && (defined(__aarch64__) || defined(__arm__))
 #define WM_CALLER_SP ((uintptr_t)__builtin_sponentry())
 #else
 #define WM_CALLER_SP ((uintptr_t)__builtin_dwarf_cfa())
@@ -1352,9 +1352,17 @@ uintptr_t helix_return_barrier_handler(uintptr_t frameSp);
 
 static void wmTestEnter(uintptr_t *record, uintptr_t cfa) {
     wmTopCall++;
+#if defined(__i386__) || defined(__arm__)
+    (void)record; // compilers disagree on where it points on ARM
+    wmRetSlots[wmTopCall] = (uintptr_t *)cfa - 1;
+#else
     wmRetSlots[wmTopCall] = record + 1;
+#endif
     wmCallerSps[wmTopCall] = cfa;
 }
+
+// Calls with a word that others can write to
+static bool wmHasRawWord(int call) { return call == 5 || call % 50 == 0; }
 
 // Walks the calls as a collection walks frames. Returns how many it looked at.
 static int wmTestScan(uintptr_t top) {
@@ -1364,6 +1372,10 @@ static int wmTestScan(uintptr_t top) {
     uintptr_t sp = top;
     int walked = 0;
     for (int call = wmTopCall;; call--) {
+        const bool fits =
+            !wmHasRawWord(call) ||
+            HelixWm_NoteRawWord(&scan, (void **)wmRetSlots[call]);
+        assert(fits);
         HelixWm_NoteFrame(&scan, sp, call == wmDirtyCall);
         walked++;
         sp = wmCallerSps[call];
@@ -1372,9 +1384,24 @@ static int wmTestScan(uintptr_t top) {
         }
         if (scan.skipSp == sp) {
             scan.skipped = true;
+            uint32_t kept = 0;
+            for (int skipped = call - 1; skipped >= 0; skipped--) {
+                if (wmHasRawWord(skipped)) {
+                    bool found = false;
+                    for (uint32_t i = 0; i < scan.rawKept; i++) {
+                        found |=
+                            scan.rawWords[i] == (void **)wmRetSlots[skipped];
+                    }
+                    assert(found);
+                    kept++;
+                }
+            }
+            assert(kept == scan.rawKept);
             break;
         }
-        HelixWm_NoteCaller(&scan, wmRetSlots[call], *wmRetSlots[call], sp);
+        HelixWm_NoteCaller(&scan, wmRetSlots[call],
+                           HelixStackMap_StripReturnAddr(*wmRetSlots[call]),
+                           sp);
     }
     HelixWm_EndScan(self, &scan, wmCallerSps[0]);
     return walked;
@@ -1401,11 +1428,20 @@ static void wmTestAt(int depth) {
     } else if (depth == 30) {
         scalanative_helix_on_stack_switch();
         assert(self->wmTrapCount == 0);
-#if defined(__x86_64__)
         // As if that had happened after the return took the trap
-        assert(helix_return_barrier_handler(wmCallerSps[wmTopCall]) ==
-               *wmRetSlots[wmTopCall]);
+        const HelixWatermarkTrap *lost =
+            &self->wmDropped[(self->wmDroppedCount - 1) %
+                             HELIX_WM_DROPPED_TRAPS];
+        const uintptr_t returnAddress = *lost->retSlot;
+        assert(returnAddress == lost->origRetAddr);
+        *lost->retSlot = 0; // a signal frame can lie over it
+        assert(helix_return_barrier_handler(lost->frameSp) == returnAddress);
+#if defined(__i386__)
+        // From a function that returned in memory
+        assert(helix_return_barrier_handler(lost->frameSp + 4) ==
+               returnAddress);
 #endif
+        *lost->retSlot = returnAddress;
         assert(wmTestScan(top) == WM_CALLS - 30);
         assert(self->wmTrapCount == 4);
     } else if (depth == WM_CALLS - 100) {
@@ -1417,8 +1453,12 @@ static void wmTestAt(int depth) {
 }
 
 static WM_FRAME bool wmReturnAddressesAreSigned(void) {
+#if defined(__aarch64__)
     const uintptr_t *record = (uintptr_t *)__builtin_frame_address(0);
     return HelixStackMap_StripReturnAddr(record[1]) != record[1];
+#else
+    return false;
+#endif
 }
 
 static WmFloats wmTestFloats(int depth);
@@ -1456,6 +1496,16 @@ NOINLINE void test_stack_watermark_skips_unchanged_frames(void) {
         printf("skipped, no traps where return addresses are signed\n");
         return;
     }
+    HelixWmScan scan;
+    memset(&scan, 0, sizeof(scan));
+    scan.rawKept = scan.rawCount = 1;
+    for (int i = 1; i < HELIX_WM_MAX_RAW_WORDS; i++) {
+        assert(HelixWm_NoteRawWord(&scan, (void **)scan.rawWords));
+    }
+    assert(!HelixWm_NoteRawWord(&scan, (void **)scan.rawWords));
+    HelixWm_NoteFrame(&scan, 8, true); // walked again next time anyway
+    assert(scan.rawCount == 1);
+
     wmTopCall = -1;
     wmDirtyCall = WM_CALLS - 10;
     WmInts r = wmTestInts(WM_CALLS - 1);
@@ -3201,6 +3251,42 @@ NOINLINE void test_no_refs_entry_floor(void) {
                        "v6", "v7", "v16", "v17", "v18", "v19", "v20", "v21",
                        "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29",
                        "v30", "v31", "cc", "memory");
+#elif defined(__arm__)
+    // One of r7 and r11 is the frame pointer, which cannot be clobbered.
+    register void (*target)(void) __asm__("r12") = fn;
+    __asm__ volatile("push {r7, r11}\n\t"
+                     "mov r4, #0x5A00\n\t"
+                     "orr r4, r4, #0x5A\n\t"
+                     "lsl r4, r4, #16\n\t"
+                     "orr r4, r4, #1\n\t"
+                     "add r5, r4, #1\n\t"
+                     "add r6, r4, #2\n\t"
+                     "add r7, r4, #3\n\t"
+                     "add r8, r4, #4\n\t"
+                     "add r9, r4, #5\n\t"
+                     "add r10, r4, #6\n\t"
+                     "add r11, r4, #7\n\t"
+                     "blx %[fn]\n\t"
+                     "pop {r7, r11}\n\t"
+                     : [fn] "+r"(target)
+                     :
+                     : "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r8", "r9",
+                       "r10", "lr", "cc", "memory");
+#elif defined(__i386__)
+    __asm__ volatile("movl $0x5A5A0001, %%ebx\n\t"
+                     "movl $0x5A5A0002, %%esi\n\t"
+                     "movl $0x5A5A0003, %%edi\n\t"
+                     "movl %%esp, %%ecx\n\t"
+                     "andl $-16, %%esp\n\t"
+                     "subl $8, %%esp\n\t"
+                     "pushl %%ecx\n\t"
+                     "pushl %%ecx\n\t"
+                     "calll *%[fn]\n\t"
+                     "popl %%ecx\n\t"
+                     "movl %%ecx, %%esp\n\t"
+                     : [fn] "+a"(fn)
+                     :
+                     : "ebx", "esi", "edi", "ecx", "edx", "cc", "memory");
 #else
     __asm__ volatile("movq $0x5A5A0001, %%rbx\n\t"
                      "movq $0x5A5A0002, %%r12\n\t"
@@ -3448,7 +3534,14 @@ static size_t walkedFramesMap(uint8_t *buf) {
         const uint16_t fp = f == &walkedFrames[1] ? 29 : sp;
         const uintptr_t fpBase = fp == 29 ? f->fp : f->sp;
 #else
-        const uint16_t sp = 7, fp = 7;
+#if defined(__i386__)
+        const uint16_t sp = 4;
+#elif defined(__arm__)
+        const uint16_t sp = 13;
+#else
+        const uint16_t sp = 7;
+#endif
+        const uint16_t fp = sp;
         const uintptr_t fpBase = f->sp;
 #endif
         const int32_t at = (int32_t)((uintptr_t)f->slots - f->sp);
@@ -3458,11 +3551,12 @@ static size_t walkedFramesMap(uint8_t *buf) {
         smWriteU16(buf, &off, 7);
         for (int k = 0; k < 3; k++)
             smWriteLoc(buf, &off, HELIX_SM_LOC_CONSTANT, 4, 0, 0);
-        smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, 8, sp, at);
-        smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, 8, sp, at);
-        smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, 8, sp, at + 8);
-        smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, 8, fp,
-                   (int32_t)((uintptr_t)f->slots - fpBase) + 16);
+        const int32_t word = (int32_t)sizeof(void *);
+        smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, word, sp, at);
+        smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, word, sp, at);
+        smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, word, sp, at + word);
+        smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, word, fp,
+                   (int32_t)((uintptr_t)f->slots - fpBase) + 2 * word);
         while ((off & 7u) != 0)
             buf[off++] = 0;
         smWriteU32(buf, &off, 0);
@@ -3572,7 +3666,9 @@ NOINLINE void test_managed_frames_walked(void) {
 void test_managed_frames_walked(void) {}
 #endif
 
+// The stack map written out here is for 64-bit frames.
 #if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(GC_ASSERTIONS) &&         \
+    UINTPTR_MAX == UINT64_MAX &&                                              \
     defined(HELIX_MANAGED_ANCHOR_SUPPORTED) && !defined(_WIN32)
 extern void *scalanative_helix_scan_parked_frames(
     void *retSlot, void *callerSp, void *last, void *top, void *bottom,
