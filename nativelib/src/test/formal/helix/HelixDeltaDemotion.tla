@@ -34,12 +34,14 @@ EXTENDS Integers, FiniteSets
 \*   5 = C_PROMO (non-Group Old card starting as YOUNG_ONLY (2) whose Young target is
 \*                promoted into Group 1 during a co-running pre-G0 Young GC via either
 \*                workerYoungEvac youngVisitSlot or mutator LVB helixLoadBarrierEvacSlow)
-C_YOUNG == 1
-C_MUT   == 2
-C_G0    == 3
-C_G0_TO == 4
-C_PROMO == 5
-Cards == {1, 2, 3, 4, 5}
+C_YOUNG   == 1
+C_MUT     == 2
+C_G0      == 3
+C_G0_TO   == 4
+C_G0_TO_Y == 5
+C_PROMO   == 6
+C_LATE_Y  == 7
+Cards == {1, 2, 3, 4, 5, 6, 7}
 
 VARIABLES
     \* @type: Str;
@@ -53,11 +55,19 @@ VARIABLES
     \* @type: Bool;
     g0ToCreated,
     \* @type: Bool;
+    g0ToYCreated,
+    \* @type: Bool;
+    g0LateYCreated,
+    \* @type: Bool;
     g1Reclaimed,
     \* @type: Bool;
     g0Scanned,
     \* @type: Bool;
     g1Scanned,
+    \* @type: Bool;
+    snapYoungConsumed,
+    \* @type: Int;
+    snapYoungScansInGroup,
     \* @type: Int -> Str;
     slotRef,              \* "NONE", "TO_G1_OLD", "TO_G1_NEW"
     \* @type: Int -> Str;
@@ -78,8 +88,9 @@ VARIABLES
     g1ScannedCYoung
 
 vars == <<
-    phase, ygcActive, g0Pinned, g0Exists, g0ToCreated, g1Reclaimed,
-    g0Scanned, g1Scanned, slotRef, cardTable, cardSnapshot,
+    phase, ygcActive, g0Pinned, g0Exists, g0ToCreated, g0ToYCreated,
+    g0LateYCreated, g1Reclaimed, g0Scanned, g1Scanned, snapYoungConsumed,
+    snapYoungScansInGroup, slotRef, cardTable, cardSnapshot,
     oldGroupCardSnapshot, oldGroupDrainCards, oldDeltaCards,
     oldGroupDeltaSnap, groupRSet1, g1ScannedCYoung
 >>
@@ -90,6 +101,17 @@ IsNonZero(v) == v /= "CLEAN"
 \* @type: Str => Str;
 CasDemoteYoungOnly(cur) ==
     IF cur = "CLEAN" THEN "YOUNG_ONLY" ELSE cur
+
+\* @type: Int => Bool;
+YoungScansCard(c) ==
+    IsNonZero(cardSnapshot[c]) \/ (~snapYoungConsumed /\ IsNonZero(oldGroupCardSnapshot[c]))
+
+\* @type: Int => Bool;
+IsYoungCovered(c) ==
+    \/ IsNonZero(cardTable[c])
+    \/ IsNonZero(cardSnapshot[c])
+    \/ (~snapYoungConsumed /\ IsNonZero(oldGroupCardSnapshot[c]))
+    \/ IsNonZero(oldGroupDrainCards[c])
 
 \* @type: Int => Bool;
 IsCoveredForG1(c) ==
@@ -109,9 +131,13 @@ Init ==
     /\ g0Pinned = FALSE
     /\ g0Exists = TRUE
     /\ g0ToCreated = FALSE
+    /\ g0ToYCreated = FALSE
+    /\ g0LateYCreated = FALSE
     /\ g1Reclaimed = FALSE
     /\ g0Scanned = FALSE
     /\ g1Scanned = FALSE
+    /\ snapYoungConsumed = FALSE
+    /\ snapYoungScansInGroup = 0
     /\ slotRef = [c \in Cards |-> IF c = C_G0 THEN "TO_G1_OLD" ELSE "NONE"]
     /\ cardTable = [c \in Cards |->
         IF c = C_YOUNG THEN "DIRTY"
@@ -131,10 +157,11 @@ MutatorWriteFutureG1 ==
     /\ phase \in {"PRE_G0", "G0_ACTIVE", "G0_MERGE", "BETWEEN"}
     /\ slotRef' = [slotRef EXCEPT ![C_MUT] = "TO_G1_OLD"]
     /\ cardTable' = [cardTable EXCEPT ![C_MUT] = "DIRTY"]
-    /\ UNCHANGED <<phase, ygcActive, g0Pinned, g0Exists, g0ToCreated, g1Reclaimed,
-                   g0Scanned, g1Scanned, cardSnapshot, oldGroupCardSnapshot,
-                   oldGroupDrainCards, oldDeltaCards, oldGroupDeltaSnap,
-                   groupRSet1, g1ScannedCYoung>>
+    /\ UNCHANGED <<phase, ygcActive, g0Pinned, g0Exists, g0ToCreated, g0ToYCreated,
+                   g0LateYCreated, g1Reclaimed, g0Scanned, g1Scanned,
+                   snapYoungConsumed, snapYoungScansInGroup, cardSnapshot,
+                   oldGroupCardSnapshot, oldGroupDrainCards, oldDeltaCards,
+                   oldGroupDeltaSnap, groupRSet1, g1ScannedCYoung>>
 
 \* During Group 1 active phase, Init-Group-1 STW pinned conservative roots and
 \* armed HELIX_EVAC_ACTIVE_OLD, so the LVB enforces the To-Space invariant: any
@@ -143,27 +170,32 @@ MutatorWriteG1NewDuringG1 ==
     /\ phase = "G1_ACTIVE"
     /\ slotRef' = [slotRef EXCEPT ![C_MUT] = "TO_G1_NEW"]
     /\ cardTable' = [cardTable EXCEPT ![C_MUT] = "DIRTY"]
-    /\ UNCHANGED <<phase, ygcActive, g0Pinned, g0Exists, g0ToCreated, g1Reclaimed,
-                   g0Scanned, g1Scanned, cardSnapshot, oldGroupCardSnapshot,
-                   oldGroupDrainCards, oldDeltaCards, oldGroupDeltaSnap,
-                   groupRSet1, g1ScannedCYoung>>
+    /\ UNCHANGED <<phase, ygcActive, g0Pinned, g0Exists, g0ToCreated, g0ToYCreated,
+                   g0LateYCreated, g1Reclaimed, g0Scanned, g1Scanned,
+                   snapYoungConsumed, snapYoungScansInGroup, cardSnapshot,
+                   oldGroupCardSnapshot, oldGroupDrainCards, oldDeltaCards,
+                   oldGroupDeltaSnap, groupRSet1, g1ScannedCYoung>>
 
 InitGroup0STW ==
     /\ phase = "PRE_G0"
     /\ ~ygcActive
     /\ phase' = "G0_ACTIVE"
     /\ g0Scanned' = FALSE
+    /\ snapYoungConsumed' = FALSE
+    /\ snapYoungScansInGroup' = 0
     /\ cardTable' = oldGroupCardSnapshot
     /\ oldGroupCardSnapshot' = cardTable
     /\ oldDeltaCards' = oldGroupDeltaSnap
     /\ oldGroupDeltaSnap' = oldDeltaCards
-    /\ UNCHANGED <<ygcActive, g0Pinned, g0Exists, g0ToCreated, g1Reclaimed,
-                   g1Scanned, slotRef, cardSnapshot, oldGroupDrainCards,
-                   groupRSet1, g1ScannedCYoung>>
+    /\ UNCHANGED <<ygcActive, g0Pinned, g0Exists, g0ToCreated, g0ToYCreated,
+                   g0LateYCreated, g1Reclaimed, g1Scanned, slotRef, cardSnapshot,
+                   oldGroupDrainCards, groupRSet1, g1ScannedCYoung>>
 
 \* Phase 4.2 (`workerOldEvacGroup`): copies live Group 0 object from C_G0 to
 \* To-Space C_G0_TO and marks `oldGroupCardSnapshot[C_G0_TO] = "DIRTY"`
-\* (`inOldPhase4EvacWorker` path in HelixCollector.c).
+\* (`inOldPhase4EvacWorker` path in HelixCollector.c); if a preemptive Young GC
+\* already consumed `oldGroupCardSnapshot`, also dual-marks `cardTable` via
+\* `CAS(0 -> 2)`.
 Group0EvacCopy ==
     /\ phase = "G0_ACTIVE"
     /\ ~ygcActive
@@ -172,23 +204,61 @@ Group0EvacCopy ==
     /\ g0ToCreated' = TRUE
     /\ slotRef' = [slotRef EXCEPT ![C_G0_TO] = slotRef[C_G0]]
     /\ oldGroupCardSnapshot' = [oldGroupCardSnapshot EXCEPT ![C_G0_TO] = "DIRTY"]
-    /\ UNCHANGED <<phase, ygcActive, g0Pinned, g0Exists, g1Reclaimed,
-                   g0Scanned, g1Scanned, cardTable, cardSnapshot,
+    /\ cardTable' = IF snapYoungConsumed
+                    THEN [cardTable EXCEPT ![C_G0_TO] = CasDemoteYoungOnly(cardTable[C_G0_TO])]
+                    ELSE cardTable
+    /\ UNCHANGED <<phase, ygcActive, g0Pinned, g0Exists, g0ToYCreated,
+                   g0LateYCreated, g1Reclaimed, g0Scanned, g1Scanned,
+                   snapYoungConsumed, snapYoungScansInGroup, cardSnapshot,
                    oldGroupDrainCards, oldDeltaCards, oldGroupDeltaSnap,
                    groupRSet1, g1ScannedCYoung>>
+
+\* Phase 4.2 copy carrying an Old->Young edge (`C_G0_TO_Y`): dual-marks
+\* `cardTable` via `CAS(0 -> 2)` whenever `snapYoungConsumed = TRUE`.
+Group0EvacCopyWithYoung ==
+    /\ phase = "G0_ACTIVE"
+    /\ ~ygcActive
+    /\ ~g0ToYCreated
+    /\ ~g0Scanned
+    /\ g0ToYCreated' = TRUE
+    /\ oldGroupCardSnapshot' = [oldGroupCardSnapshot EXCEPT ![C_G0_TO_Y] = "DIRTY"]
+    /\ cardTable' = IF snapYoungConsumed
+                    THEN [cardTable EXCEPT ![C_G0_TO_Y] = CasDemoteYoungOnly(cardTable[C_G0_TO_Y])]
+                    ELSE cardTable
+    /\ UNCHANGED <<phase, ygcActive, g0Pinned, g0Exists, g0ToCreated,
+                   g0LateYCreated, g1Reclaimed, g0Scanned, g1Scanned,
+                   snapYoungConsumed, snapYoungScansInGroup, slotRef, cardSnapshot,
+                   oldGroupDrainCards, oldDeltaCards, oldGroupDeltaSnap,
+                   groupRSet1, g1ScannedCYoung>>
+
+\* Phase 4.3 late copy carrying an Old->Young edge (`C_LATE_Y`): marks ONLY
+\* `cardTable` via `CAS(0 -> 2)` (never mutating `oldGroupCardSnapshot`).
+Group0Phase43LateCopyWithYoung ==
+    /\ phase = "G0_ACTIVE"
+    /\ ~ygcActive
+    /\ ~g0LateYCreated
+    /\ ~g0Scanned
+    /\ g0LateYCreated' = TRUE
+    /\ cardTable' = [cardTable EXCEPT ![C_LATE_Y] = CasDemoteYoungOnly(cardTable[C_LATE_Y])]
+    /\ UNCHANGED <<phase, ygcActive, g0Pinned, g0Exists, g0ToCreated, g0ToYCreated,
+                   g1Reclaimed, g0Scanned, g1Scanned, snapYoungConsumed,
+                   snapYoungScansInGroup, slotRef, cardSnapshot,
+                   oldGroupCardSnapshot, oldGroupDrainCards, oldDeltaCards,
+                   oldGroupDeltaSnap, groupRSet1, g1ScannedCYoung>>
 
 PinGroup0MidEvac ==
     /\ phase = "G0_ACTIVE"
     /\ ~g0Pinned
     /\ g0Pinned' = TRUE
-    /\ UNCHANGED <<phase, ygcActive, g0Exists, g0ToCreated, g1Reclaimed,
-                   g0Scanned, g1Scanned, slotRef, cardTable, cardSnapshot,
-                   oldGroupCardSnapshot, oldGroupDrainCards, oldDeltaCards,
-                   oldGroupDeltaSnap, groupRSet1, g1ScannedCYoung>>
+    /\ UNCHANGED <<phase, ygcActive, g0Exists, g0ToCreated, g0ToYCreated,
+                   g0LateYCreated, g1Reclaimed, g0Scanned, g1Scanned,
+                   snapYoungConsumed, snapYoungScansInGroup, slotRef, cardTable,
+                   cardSnapshot, oldGroupCardSnapshot, oldGroupDrainCards,
+                   oldDeltaCards, oldGroupDeltaSnap, groupRSet1, g1ScannedCYoung>>
 
-\* Phase 4.3 (`workerOldUpdateRefs`): runs after Phase 4.2 completed (so either
-\* C_G0 was evacuated into C_G0_TO or Group 0 was pinned), demoting future-group
-\* edges from C_MUT, C_G0_TO, and C_PROMO into groupRSet1.
+\* Phase 4.3 (`workerOldUpdateRefs`): demotes future-group edges into groupRSet1
+\* and, when `~snapYoungConsumed`, prunes scanned pure-Old cards (`C_MUT`,
+\* `C_G0_TO`, `C_PROMO`) out of `oldGroupCardSnapshot` (`!sawYoungTarget`).
 Group0UpdateAndDemote ==
     /\ phase = "G0_ACTIVE"
     /\ ~ygcActive
@@ -201,10 +271,21 @@ Group0UpdateAndDemote ==
            slotRef[c] = "TO_G1_OLD"
         THEN TRUE
         ELSE groupRSet1[c]]
-    /\ UNCHANGED <<phase, ygcActive, g0Pinned, g0Exists, g0ToCreated, g1Reclaimed,
-                   g1Scanned, slotRef, cardTable, cardSnapshot,
-                   oldGroupCardSnapshot, oldGroupDrainCards, oldDeltaCards,
-                   oldGroupDeltaSnap, g1ScannedCYoung>>
+    /\ oldGroupCardSnapshot' =
+        IF ~snapYoungConsumed
+        THEN [oldGroupCardSnapshot EXCEPT
+            ![C_MUT]   = IF oldGroupCardSnapshot[C_MUT] = "DIRTY" \/ oldGroupDeltaSnap[C_MUT]
+                         THEN "CLEAN" ELSE oldGroupCardSnapshot[C_MUT],
+            ![C_G0_TO] = IF oldGroupCardSnapshot[C_G0_TO] = "DIRTY" \/ oldGroupDeltaSnap[C_G0_TO]
+                         THEN "CLEAN" ELSE oldGroupCardSnapshot[C_G0_TO],
+            ![C_PROMO] = IF oldGroupCardSnapshot[C_PROMO] = "DIRTY" \/ oldGroupDeltaSnap[C_PROMO]
+                         THEN "CLEAN" ELSE oldGroupCardSnapshot[C_PROMO]]
+        ELSE oldGroupCardSnapshot
+    /\ UNCHANGED <<phase, ygcActive, g0Pinned, g0Exists, g0ToCreated, g0ToYCreated,
+                   g0LateYCreated, g1Reclaimed, g1Scanned, snapYoungConsumed,
+                   snapYoungScansInGroup, slotRef, cardTable, cardSnapshot,
+                   oldGroupDrainCards, oldDeltaCards, oldGroupDeltaSnap,
+                   g1ScannedCYoung>>
 
 FinishGroup0STW ==
     /\ phase = "G0_ACTIVE"
@@ -215,16 +296,20 @@ FinishGroup0STW ==
     /\ oldGroupDrainCards' = cardTable
     /\ g0Exists' = g0Pinned
     /\ oldDeltaCards' = IF g0Pinned THEN [oldDeltaCards EXCEPT ![C_G0] = TRUE] ELSE oldDeltaCards
-    /\ UNCHANGED <<ygcActive, g0Pinned, g0ToCreated, g1Reclaimed, g0Scanned,
-                   g1Scanned, slotRef, cardSnapshot, oldGroupCardSnapshot,
-                   oldGroupDeltaSnap, groupRSet1, g1ScannedCYoung>>
+    /\ UNCHANGED <<ygcActive, g0Pinned, g0ToCreated, g0ToYCreated, g0LateYCreated,
+                   g1Reclaimed, g0Scanned, g1Scanned, snapYoungConsumed,
+                   snapYoungScansInGroup, slotRef, cardSnapshot,
+                   oldGroupCardSnapshot, oldGroupDeltaSnap, groupRSet1,
+                   g1ScannedCYoung>>
 
 MergeCardsAfterG0 ==
     /\ phase = "G0_MERGE"
     /\ ~ygcActive
     /\ phase' = "BETWEEN"
+    /\ snapYoungConsumed' = FALSE
     /\ cardTable' = [c \in Cards |->
-        IF IsNonZero(oldGroupDrainCards[c]) \/ IsNonZero(oldGroupCardSnapshot[c])
+        IF IsNonZero(oldGroupDrainCards[c]) \/
+           (~snapYoungConsumed /\ IsNonZero(oldGroupCardSnapshot[c]))
         THEN CasDemoteYoungOnly(cardTable[c])
         ELSE cardTable[c]]
     /\ oldDeltaCards' = [c \in Cards |->
@@ -232,8 +317,9 @@ MergeCardsAfterG0 ==
     /\ oldGroupDrainCards' = [c \in Cards |-> "CLEAN"]
     /\ oldGroupCardSnapshot' = [c \in Cards |-> "CLEAN"]
     /\ oldGroupDeltaSnap' = [c \in Cards |-> FALSE]
-    /\ UNCHANGED <<ygcActive, g0Pinned, g0Exists, g0ToCreated, g1Reclaimed,
-                   g0Scanned, g1Scanned, slotRef, cardSnapshot, groupRSet1,
+    /\ UNCHANGED <<ygcActive, g0Pinned, g0Exists, g0ToCreated, g0ToYCreated,
+                   g0LateYCreated, g1Reclaimed, g0Scanned, g1Scanned,
+                   snapYoungScansInGroup, slotRef, cardSnapshot, groupRSet1,
                    g1ScannedCYoung>>
 
 \* Preemptive / between-group Young GC can run during PRE_G0, G0_ACTIVE,
@@ -244,55 +330,67 @@ YoungInitSTW ==
     /\ ygcActive' = TRUE
     /\ cardTable' = cardSnapshot
     /\ cardSnapshot' = cardTable
-    /\ UNCHANGED <<phase, g0Pinned, g0Exists, g0ToCreated, g1Reclaimed,
-                   g0Scanned, g1Scanned, slotRef, oldGroupCardSnapshot,
-                   oldGroupDrainCards, oldDeltaCards, oldGroupDeltaSnap,
-                   groupRSet1, g1ScannedCYoung>>
+    /\ UNCHANGED <<phase, g0Pinned, g0Exists, g0ToCreated, g0ToYCreated,
+                   g0LateYCreated, g1Reclaimed, g0Scanned, g1Scanned,
+                   snapYoungConsumed, snapYoungScansInGroup, slotRef,
+                   oldGroupCardSnapshot, oldGroupDrainCards, oldDeltaCards,
+                   oldGroupDeltaSnap, groupRSet1, g1ScannedCYoung>>
 
 \* Co-running Young GC in PRE_G0 (`workerYoungEvac` `youngVisitSlot` or mutator
 \* LVB `helixLoadBarrierEvacSlow`) promotes a Young CSet target referenced by
-\* `C_PROMO` (whose cardSnapshot was carried over as `YOUNG_ONLY (2)`, NOT
-\* `DIRTY`) into a fresh Old region later grouped into Group 1. Both paths MUST
-\* mark `oldDeltaCards[C_PROMO] := TRUE` so Init-Group-0 -> Group 0 Phase 4.3
-\* demotes the new Old->Old edge into `groupRSet1[C_PROMO]`. Restricted to
-\* `PRE_G0` because `HelixOldEvac.c` resets `activeOldCopyPool` strictly before
-\* Phase 2 `HelixGrouping_ConstructGroups` freezes Group 1 membership, so any
-\* post-`Init-Group-0` promotion lands in an ungrouped Old region (`groupId = -1`).
+\* `C_PROMO` into a fresh Old region later grouped into Group 1.
 YoungPromoteToG1InPreG0 ==
     /\ phase = "PRE_G0"
     /\ ygcActive
     /\ slotRef[C_PROMO] = "NONE"
     /\ slotRef' = [slotRef EXCEPT ![C_PROMO] = "TO_G1_OLD"]
     /\ oldDeltaCards' = [oldDeltaCards EXCEPT ![C_PROMO] = TRUE]
-    /\ UNCHANGED <<phase, ygcActive, g0Pinned, g0Exists, g0ToCreated, g1Reclaimed,
-                   g0Scanned, g1Scanned, cardTable, cardSnapshot,
-                   oldGroupCardSnapshot, oldGroupDrainCards, oldGroupDeltaSnap,
-                   groupRSet1, g1ScannedCYoung>>
+    /\ UNCHANGED <<phase, ygcActive, g0Pinned, g0Exists, g0ToCreated, g0ToYCreated,
+                   g0LateYCreated, g1Reclaimed, g0Scanned, g1Scanned,
+                   snapYoungConsumed, snapYoungScansInGroup, cardTable,
+                   cardSnapshot, oldGroupCardSnapshot, oldGroupDrainCards,
+                   oldGroupDeltaSnap, groupRSet1, g1ScannedCYoung>>
 
 YoungEvacAndFinish ==
     /\ ygcActive
     /\ ygcActive' = FALSE
+    /\ snapYoungConsumed' = IF phase \in {"G0_ACTIVE", "G1_ACTIVE"}
+                            THEN TRUE ELSE snapYoungConsumed
+    /\ snapYoungScansInGroup' = IF (phase \in {"G0_ACTIVE", "G1_ACTIVE"}) /\ ~snapYoungConsumed
+                                THEN snapYoungScansInGroup + 1
+                                ELSE snapYoungScansInGroup
     /\ oldDeltaCards' = [c \in Cards |->
         oldDeltaCards[c] \/ (cardSnapshot[c] = "DIRTY")]
-    /\ cardTable' = [cardTable EXCEPT ![C_YOUNG] = CasDemoteYoungOnly(cardTable[C_YOUNG])]
+    /\ cardTable' = [cardTable EXCEPT
+        ![C_YOUNG]   = IF YoungScansCard(C_YOUNG)
+                       THEN CasDemoteYoungOnly(cardTable[C_YOUNG])
+                       ELSE cardTable[C_YOUNG],
+        ![C_G0_TO_Y] = IF g0ToYCreated /\ YoungScansCard(C_G0_TO_Y)
+                       THEN CasDemoteYoungOnly(cardTable[C_G0_TO_Y])
+                       ELSE cardTable[C_G0_TO_Y],
+        ![C_LATE_Y]  = IF g0LateYCreated /\ YoungScansCard(C_LATE_Y)
+                       THEN CasDemoteYoungOnly(cardTable[C_LATE_Y])
+                       ELSE cardTable[C_LATE_Y]]
     /\ cardSnapshot' = [c \in Cards |-> "CLEAN"]
-    /\ UNCHANGED <<phase, g0Pinned, g0Exists, g0ToCreated, g1Reclaimed,
-                   g0Scanned, g1Scanned, slotRef, oldGroupCardSnapshot,
-                   oldGroupDrainCards, oldGroupDeltaSnap, groupRSet1,
-                   g1ScannedCYoung>>
+    /\ UNCHANGED <<phase, g0Pinned, g0Exists, g0ToCreated, g0ToYCreated,
+                   g0LateYCreated, g1Reclaimed, g0Scanned, g1Scanned, slotRef,
+                   oldGroupCardSnapshot, oldGroupDrainCards, oldGroupDeltaSnap,
+                   groupRSet1, g1ScannedCYoung>>
 
 InitGroup1STW ==
     /\ phase = "BETWEEN"
     /\ ~ygcActive
     /\ phase' = "G1_ACTIVE"
     /\ g1Scanned' = FALSE
+    /\ snapYoungConsumed' = FALSE
+    /\ snapYoungScansInGroup' = 0
     /\ cardTable' = oldGroupCardSnapshot
     /\ oldGroupCardSnapshot' = cardTable
     /\ oldDeltaCards' = oldGroupDeltaSnap
     /\ oldGroupDeltaSnap' = oldDeltaCards
-    /\ UNCHANGED <<ygcActive, g0Pinned, g0Exists, g0ToCreated, g1Reclaimed,
-                   g0Scanned, slotRef, cardSnapshot, oldGroupDrainCards,
-                   groupRSet1, g1ScannedCYoung>>
+    /\ UNCHANGED <<ygcActive, g0Pinned, g0Exists, g0ToCreated, g0ToYCreated,
+                   g0LateYCreated, g1Reclaimed, g0Scanned, slotRef, cardSnapshot,
+                   oldGroupDrainCards, groupRSet1, g1ScannedCYoung>>
 
 Group1UpdateRefs ==
     /\ phase = "G1_ACTIVE"
@@ -307,8 +405,19 @@ Group1UpdateRefs ==
            slotRef[c] = "TO_G1_OLD"
         THEN "TO_G1_NEW"
         ELSE slotRef[c]]
-    /\ UNCHANGED <<phase, ygcActive, g0Pinned, g0Exists, g0ToCreated, g1Reclaimed,
-                   g0Scanned, cardTable, cardSnapshot, oldGroupCardSnapshot,
+    /\ oldGroupCardSnapshot' =
+        IF ~snapYoungConsumed
+        THEN [oldGroupCardSnapshot EXCEPT
+            ![C_MUT]   = IF oldGroupCardSnapshot[C_MUT] = "DIRTY" \/ oldGroupDeltaSnap[C_MUT]
+                         THEN "CLEAN" ELSE oldGroupCardSnapshot[C_MUT],
+            ![C_G0_TO] = IF oldGroupCardSnapshot[C_G0_TO] = "DIRTY" \/ oldGroupDeltaSnap[C_G0_TO]
+                         THEN "CLEAN" ELSE oldGroupCardSnapshot[C_G0_TO],
+            ![C_PROMO] = IF oldGroupCardSnapshot[C_PROMO] = "DIRTY" \/ oldGroupDeltaSnap[C_PROMO]
+                         THEN "CLEAN" ELSE oldGroupCardSnapshot[C_PROMO]]
+        ELSE oldGroupCardSnapshot
+    /\ UNCHANGED <<phase, ygcActive, g0Pinned, g0Exists, g0ToCreated, g0ToYCreated,
+                   g0LateYCreated, g1Reclaimed, g0Scanned, snapYoungConsumed,
+                   snapYoungScansInGroup, cardTable, cardSnapshot,
                    oldGroupDrainCards, oldDeltaCards, oldGroupDeltaSnap,
                    groupRSet1>>
 
@@ -320,23 +429,28 @@ FinishGroup1STW ==
     /\ g1Reclaimed' = TRUE
     /\ cardTable' = oldGroupDrainCards
     /\ oldGroupDrainCards' = cardTable
-    /\ UNCHANGED <<ygcActive, g0Pinned, g0Exists, g0ToCreated, g0Scanned,
-                   g1Scanned, slotRef, cardSnapshot, oldGroupCardSnapshot,
-                   oldDeltaCards, oldGroupDeltaSnap, groupRSet1, g1ScannedCYoung>>
+    /\ UNCHANGED <<ygcActive, g0Pinned, g0Exists, g0ToCreated, g0ToYCreated,
+                   g0LateYCreated, g0Scanned, g1Scanned, snapYoungConsumed,
+                   snapYoungScansInGroup, slotRef, cardSnapshot,
+                   oldGroupCardSnapshot, oldDeltaCards, oldGroupDeltaSnap,
+                   groupRSet1, g1ScannedCYoung>>
 
 MergeCardsAfterG1 ==
     /\ phase = "G1_MERGE"
     /\ ~ygcActive
     /\ phase' = "DONE"
+    /\ snapYoungConsumed' = FALSE
     /\ cardTable' = [c \in Cards |->
-        IF IsNonZero(oldGroupDrainCards[c]) \/ IsNonZero(oldGroupCardSnapshot[c])
+        IF IsNonZero(oldGroupDrainCards[c]) \/
+           (~snapYoungConsumed /\ IsNonZero(oldGroupCardSnapshot[c]))
         THEN CasDemoteYoungOnly(cardTable[c])
         ELSE cardTable[c]]
     /\ oldGroupDrainCards' = [c \in Cards |-> "CLEAN"]
     /\ oldGroupCardSnapshot' = [c \in Cards |-> "CLEAN"]
     /\ oldGroupDeltaSnap' = [c \in Cards |-> FALSE]
-    /\ UNCHANGED <<ygcActive, g0Pinned, g0Exists, g0ToCreated, g1Reclaimed,
-                   g0Scanned, g1Scanned, slotRef, cardSnapshot, oldDeltaCards,
+    /\ UNCHANGED <<ygcActive, g0Pinned, g0Exists, g0ToCreated, g0ToYCreated,
+                   g0LateYCreated, g1Reclaimed, g0Scanned, g1Scanned,
+                   snapYoungScansInGroup, slotRef, cardSnapshot, oldDeltaCards,
                    groupRSet1, g1ScannedCYoung>>
 
 DoneStutter ==
@@ -348,6 +462,8 @@ Next ==
     \/ MutatorWriteG1NewDuringG1
     \/ InitGroup0STW
     \/ Group0EvacCopy
+    \/ Group0EvacCopyWithYoung
+    \/ Group0Phase43LateCopyWithYoung
     \/ PinGroup0MidEvac
     \/ Group0UpdateAndDemote
     \/ FinishGroup0STW
@@ -387,27 +503,31 @@ Inv1_NoDanglingFutureGroup ==
         /\ IsCoveredForG1(C_G0_TO))
 
 Inv2_CrossGenYoungPreserved ==
-    \/ IsNonZero(cardTable[C_YOUNG])
-    \/ IsNonZero(cardSnapshot[C_YOUNG])
-    \/ IsNonZero(oldGroupCardSnapshot[C_YOUNG])
-    \/ IsNonZero(oldGroupDrainCards[C_YOUNG])
+    /\ IsYoungCovered(C_YOUNG)
+    /\ (g0ToYCreated => IsYoungCovered(C_G0_TO_Y))
+    /\ (g0LateYCreated => IsYoungCovered(C_LATE_Y))
 
 Inv3_IdleCardTablesZero ==
     /\ (~ygcActive => \A c \in Cards : cardSnapshot[c] = "CLEAN")
     /\ (phase \in {"PRE_G0", "BETWEEN", "DONE"} =>
         /\ \A c \in Cards : oldGroupCardSnapshot[c] = "CLEAN"
         /\ \A c \in Cards : oldGroupDrainCards[c] = "CLEAN"
-        /\ \A c \in Cards : ~oldGroupDeltaSnap[c])
+        /\ \A c \in Cards : ~oldGroupDeltaSnap[c]
+        /\ ~snapYoungConsumed)
     /\ (phase \in {"G0_ACTIVE", "G1_ACTIVE"} =>
         \A c \in Cards : oldGroupDrainCards[c] = "CLEAN")
 
 Inv4_NoSpuriousG1YoungRescan ==
     ~g1ScannedCYoung
 
+Inv5_AtMostOneSnapYoungScan ==
+    snapYoungScansInGroup <= 1
+
 Safety ==
     /\ Inv1_NoDanglingFutureGroup
     /\ Inv2_CrossGenYoungPreserved
     /\ Inv3_IdleCardTablesZero
     /\ Inv4_NoSpuriousG1YoungRescan
+    /\ Inv5_AtMostOneSnapYoungScan
 
 =============================================================================

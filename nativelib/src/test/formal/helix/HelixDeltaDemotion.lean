@@ -32,6 +32,27 @@ scan-elimination proof for Helix GC's multi-group Phase 4 card demotion:
       `HelixOldEvac.c` resets `activeOldCopyPool` strictly before Phase 2
       `HelixGrouping_ConstructGroups` freezes Group 1 membership, so any
       post-`Init-Group-0` promotion lands in an ungrouped Old region (`groupId = -1`).
+  - `cG0ToY` / `group0EvacCopyWithYoung` / `cLateY` / `group0Phase43LateCopyWithYoung`
+    ↔ Pure 3-state `1C+` anti-snowball protocol (`oldGroupSnapYoungConsumed` &
+      `oldGroupPhase43Started`):
+      1. First preemptive Young GC (`csetCount > 0`) during Group `g` union-scans
+         `cardSnapshot | oldGroupCardSnapshot`, re-dirties surviving Old->Young
+         cards into `cardTable` via `CAS(0 -> 2)`, and sets
+         `snapYoungConsumed = true` inside Finish-Young STW. Subsequent
+         preemptive Young GCs #2..K during Group `g` skip `oldGroupCardSnapshot`
+         (`snapYoungScansInGroup <= 1`, eliminating O(K) rescan snowball).
+         `csetCount == 0` Young skips leave `snapYoungConsumed` unchanged.
+      2. Phase 4.2 copies (`cG0To`, `cG0ToY`) created AFTER `snapYoungConsumed`
+         dual-mark `cardTable` via `CAS(0 -> 2)` alongside `oldGroupCardSnapshot`;
+         Phase 4.3 late copies (`cLateY`) mark ONLY `cardTable` via `CAS(0 -> 2)`
+         so Phase 4.3 holds single-writer ownership over `oldGroupCardSnapshot`.
+      3. When `!snapYoungConsumed`, Phase 4.3 (`group0UpdateAndDemote` /
+         `group1UpdateRefs`) prunes scanned pure-Old cards (`!sawYoungTarget`)
+         from `oldGroupCardSnapshot` to `clean (0)`, stopping dead Old->Old
+         cards and pure-Old Phase 4.2 copies from snowballing into `cardTable`
+         as `youngOnly (2)`.
+      4. When `snapYoungConsumed = true`, `workerOldMergeCards` zeroes
+         `oldGroupCardSnapshot` WITHOUT merging it into `cardTable`.
 - `mutatorWriteG1NewDuringG1`
     ↔ Mutator stores during Group 1 active phase obeying the LVB To-Space
       invariant (`Init-Group-1 STW` pins conservative roots & arms
@@ -108,7 +129,7 @@ theorem casDemote_quiet_youngOnly :
 /-! ## 2. Multi-Group Phase 4 + Preemptive Young GC State Machine -/
 
 inductive CardId where
-  | cYoung | cMut | cG0 | cG0To | cPromo
+  | cYoung | cMut | cG0 | cG0To | cG0ToY | cPromo | cLateY
   deriving DecidableEq, Repr
 
 inductive Phase where
@@ -137,23 +158,27 @@ def updC {α : Type} (f : CardId → α) (k : CardId) (v : α) : CardId → α :
     updC f k v c = f c := by simp [updC, h]
 
 structure State where
-  phase                : Phase
-  ygcActive            : Bool
-  g0Pinned             : Bool
-  g0Exists             : Bool
-  g0ToCreated          : Bool
-  g1Reclaimed          : Bool
-  g0Scanned            : Bool
-  g1Scanned            : Bool
-  slotRef              : CardId → RefState
-  cardTable            : CardId → CardVal
-  cardSnapshot         : CardId → CardVal
-  oldGroupCardSnapshot : CardId → CardVal
-  oldGroupDrainCards   : CardId → CardVal
-  oldDeltaCards        : CardId → Bool
-  oldGroupDeltaSnap    : CardId → Bool
-  groupRSet1           : CardId → Bool
-  g1ScannedCYoung      : Bool
+  phase                 : Phase
+  ygcActive             : Bool
+  g0Pinned              : Bool
+  g0Exists              : Bool
+  g0ToCreated           : Bool
+  g0ToYCreated          : Bool
+  g0LateYCreated        : Bool
+  g1Reclaimed           : Bool
+  g0Scanned             : Bool
+  g1Scanned             : Bool
+  snapYoungConsumed     : Bool
+  snapYoungScansInGroup : Nat
+  slotRef               : CardId → RefState
+  cardTable             : CardId → CardVal
+  cardSnapshot          : CardId → CardVal
+  oldGroupCardSnapshot  : CardId → CardVal
+  oldGroupDrainCards    : CardId → CardVal
+  oldDeltaCards         : CardId → Bool
+  oldGroupDeltaSnap     : CardId → Bool
+  groupRSet1            : CardId → Bool
+  g1ScannedCYoung       : Bool
 
 /-! ## 3. Core Safety & Scan-Elimination Invariants -/
 
@@ -191,61 +216,83 @@ def Inv1_NoDanglingFutureGroup (s : State) : Prop :=
     (s.phase ≠ .g1Merge ∧ s.phase ≠ .done) ∧
     isCoveredForG1 s .cG0To)
 
+/-- Tightened Old->Young card coverage matching `HelixVerify.c`: once
+    `snapYoungConsumed = true`, `oldGroupCardSnapshot` is NO LONGER accepted
+    as covering any surviving Old->Young card! -/
+def isYoungCovered (s : State) (c : CardId) : Prop :=
+  (s.cardTable c).isNonZero = true ∨
+  (s.cardSnapshot c).isNonZero = true ∨
+  (s.snapYoungConsumed = false ∧ (s.oldGroupCardSnapshot c).isNonZero = true) ∨
+  (s.oldGroupDrainCards c).isNonZero = true
+
 def Inv2_CrossGenYoungPreserved (s : State) : Prop :=
-  (s.cardTable .cYoung).isNonZero = true ∨
-  (s.cardSnapshot .cYoung).isNonZero = true ∨
-  (s.oldGroupCardSnapshot .cYoung).isNonZero = true ∨
-  (s.oldGroupDrainCards .cYoung).isNonZero = true
+  isYoungCovered s .cYoung ∧
+  (s.g0ToYCreated = true → isYoungCovered s .cG0ToY) ∧
+  (s.g0LateYCreated = true → isYoungCovered s .cLateY)
 
 def Inv3_IdleCardTablesZero (s : State) : Prop :=
   (s.ygcActive = false → ∀ c, s.cardSnapshot c = .clean) ∧
   ((s.phase = .preG0 ∨ s.phase = .betweenG0G1 ∨ s.phase = .done) →
     (∀ c, s.oldGroupCardSnapshot c = .clean) ∧
     (∀ c, s.oldGroupDrainCards c = .clean) ∧
-    (∀ c, s.oldGroupDeltaSnap c = false)) ∧
+    (∀ c, s.oldGroupDeltaSnap c = false) ∧
+    s.snapYoungConsumed = false) ∧
   ((s.phase = .g0Active ∨ s.phase = .g1Active) →
     ∀ c, s.oldGroupDrainCards c = .clean)
 
 def Inv4_NoSpuriousG1YoungRescan (s : State) : Prop :=
   s.g1ScannedCYoung = false
 
+/-- Anti-snowball bound: across arbitrarily many preemptive Young GCs during
+    a single Old Group `g`, `oldGroupCardSnapshot` is scanned AT MOST ONCE! -/
+def Inv5_AtMostOneSnapYoungScan (s : State) : Prop :=
+  s.snapYoungScansInGroup ≤ 1
+
 def Safe (s : State) : Prop :=
   Inv1_NoDanglingFutureGroup s ∧
   Inv2_CrossGenYoungPreserved s ∧
   Inv3_IdleCardTablesZero s ∧
-  Inv4_NoSpuriousG1YoungRescan s
+  Inv4_NoSpuriousG1YoungRescan s ∧
+  Inv5_AtMostOneSnapYoungScan s
 
 /-! ## 4. Initial State & Strengthened Inductive Invariant -/
 
 def initState : State where
-  phase                := .preG0
-  ygcActive            := false
-  g0Pinned             := false
-  g0Exists             := true
-  g0ToCreated          := false
-  g1Reclaimed          := false
-  g0Scanned            := false
-  g1Scanned            := false
-  slotRef              := fun c => match c with
+  phase                 := .preG0
+  ygcActive             := false
+  g0Pinned              := false
+  g0Exists              := true
+  g0ToCreated           := false
+  g0ToYCreated          := false
+  g0LateYCreated        := false
+  g1Reclaimed           := false
+  g0Scanned             := false
+  g1Scanned             := false
+  snapYoungConsumed     := false
+  snapYoungScansInGroup := 0
+  slotRef               := fun c => match c with
     | .cG0 => .toG1Old
     | _    => .none
-  cardTable            := fun c => match c with
+  cardTable             := fun c => match c with
     | .cYoung => .dirty
     | .cPromo => .youngOnly
     | _       => .clean
-  cardSnapshot         := fun _ => .clean
-  oldGroupCardSnapshot := fun _ => .clean
-  oldGroupDrainCards   := fun _ => .clean
-  oldDeltaCards        := fun c => match c with | .cG0 => true | _ => false
-  oldGroupDeltaSnap    := fun _ => false
-  groupRSet1           := fun _ => false
-  g1ScannedCYoung      := false
+  cardSnapshot          := fun _ => .clean
+  oldGroupCardSnapshot  := fun _ => .clean
+  oldGroupDrainCards    := fun _ => .clean
+  oldDeltaCards         := fun c => match c with | .cG0 => true | _ => false
+  oldGroupDeltaSnap     := fun _ => false
+  groupRSet1            := fun _ => false
+  g1ScannedCYoung       := false
 
 structure IndInv (s : State) : Prop where
   inv1                  : Inv1_NoDanglingFutureGroup s
   inv2                  : Inv2_CrossGenYoungPreserved s
   inv3                  : Inv3_IdleCardTablesZero s
   inv4                  : Inv4_NoSpuriousG1YoungRescan s
+  inv5                  : Inv5_AtMostOneSnapYoungScan s
+  snapScansZeroIfUncons : (s.phase = .g0Active ∨ s.phase = .g1Active) →
+                          s.snapYoungConsumed = false → s.snapYoungScansInGroup = 0
   cYoungNoG1Ref         : s.slotRef .cYoung = .none
   cYoungNoRSet1         : s.groupRSet1 .cYoung = false
   g1ReclPhase           : s.g1Reclaimed = true → s.phase = .g1Merge ∨ s.phase = .done
@@ -294,7 +341,18 @@ structure IndInv (s : State) : Prop where
                           s.oldDeltaCards .cYoung = false
 
 theorem indInv_implies_safe {s : State} (h : IndInv s) : Safe s :=
-  ⟨h.inv1, h.inv2, h.inv3, h.inv4⟩
+  ⟨h.inv1, h.inv2, h.inv3, h.inv4, h.inv5⟩
+
+/-- Honest predicate: does a running Young GC actually visit card `c`? -/
+def youngScansCard (s : State) (c : CardId) : Bool :=
+  (s.cardSnapshot c).isNonZero ||
+  (!s.snapYoungConsumed && (s.oldGroupCardSnapshot c).isNonZero)
+
+/-- Does card `c` currently hold a live Old->Young reference? -/
+def cardHasOldToYoung (s : State) (c : CardId) : Bool :=
+  (c == .cYoung) ||
+  (c == .cG0ToY && s.g0ToYCreated) ||
+  (c == .cLateY && s.g0LateYCreated)
 
 /-! ## 5. Atomic Protocol Transitions (`Step`) -/
 
@@ -315,12 +373,14 @@ inductive Step : State → State → Prop where
   | initGroup0STW (s : State)
       (hPh : s.phase = .preG0) (hY : s.ygcActive = false) :
       Step s { s with
-        phase                := .g0Active
-        g0Scanned            := false
-        cardTable            := s.oldGroupCardSnapshot
-        oldGroupCardSnapshot := s.cardTable
-        oldDeltaCards        := s.oldGroupDeltaSnap
-        oldGroupDeltaSnap    := s.oldDeltaCards }
+        phase                 := .g0Active
+        g0Scanned             := false
+        snapYoungConsumed     := false
+        snapYoungScansInGroup := 0
+        cardTable             := s.oldGroupCardSnapshot
+        oldGroupCardSnapshot  := s.cardTable
+        oldDeltaCards         := s.oldGroupDeltaSnap
+        oldGroupDeltaSnap     := s.oldDeltaCards }
 
   | group0EvacCopy (s : State)
       (hPh : s.phase = .g0Active) (hY : s.ygcActive = false)
@@ -328,7 +388,27 @@ inductive Step : State → State → Prop where
       Step s { s with
         g0ToCreated          := true
         slotRef              := updC s.slotRef .cG0To (s.slotRef .cG0)
-        oldGroupCardSnapshot := updC s.oldGroupCardSnapshot .cG0To .dirty }
+        oldGroupCardSnapshot := updC s.oldGroupCardSnapshot .cG0To .dirty
+        cardTable            := if s.snapYoungConsumed
+                                then updC s.cardTable .cG0To (casDemoteYoungOnly (s.cardTable .cG0To))
+                                else s.cardTable }
+
+  | group0EvacCopyWithYoung (s : State)
+      (hPh : s.phase = .g0Active) (hY : s.ygcActive = false)
+      (hNotCreated : s.g0ToYCreated = false) (hNotScanned : s.g0Scanned = false) :
+      Step s { s with
+        g0ToYCreated         := true
+        oldGroupCardSnapshot := updC s.oldGroupCardSnapshot .cG0ToY .dirty
+        cardTable            := if s.snapYoungConsumed
+                                then updC s.cardTable .cG0ToY (casDemoteYoungOnly (s.cardTable .cG0ToY))
+                                else s.cardTable }
+
+  | group0Phase43LateCopyWithYoung (s : State)
+      (hPh : s.phase = .g0Active) (hY : s.ygcActive = false)
+      (hNotCreated : s.g0LateYCreated = false) (hNotScanned : s.g0Scanned = false) :
+      Step s { s with
+        g0LateYCreated := true
+        cardTable      := updC s.cardTable .cLateY (casDemoteYoungOnly (s.cardTable .cLateY)) }
 
   | pinGroup0MidEvac (s : State)
       (hPh : s.phase = .g0Active) :
@@ -339,13 +419,19 @@ inductive Step : State → State → Prop where
       (hNot : s.g0Scanned = false)
       (hEvacDone : s.g0Pinned = true ∨ s.g0ToCreated = true) :
       Step s { s with
-        g0Scanned  := true
-        groupRSet1 := fun c =>
+        g0Scanned            := true
+        groupRSet1           := fun c =>
           if (c = .cMut ∨ c = .cG0To ∨ c = .cPromo) ∧
              (s.oldGroupCardSnapshot c = .dirty ∨ s.oldGroupDeltaSnap c = true) ∧
              s.slotRef c = .toG1Old
           then true
-          else s.groupRSet1 c }
+          else s.groupRSet1 c
+        oldGroupCardSnapshot := fun c =>
+          if !s.snapYoungConsumed &&
+             (c == .cMut || c == .cG0To || c == .cPromo) &&
+             (s.oldGroupCardSnapshot c == .dirty || s.oldGroupDeltaSnap c)
+          then .clean
+          else s.oldGroupCardSnapshot c }
 
   | finishGroup0STW (s : State)
       (hPh : s.phase = .g0Active) (hY : s.ygcActive = false)
@@ -363,8 +449,10 @@ inductive Step : State → State → Prop where
       (hPh : s.phase = .g0Merge) (hY : s.ygcActive = false) :
       Step s { s with
         phase                := .betweenG0G1
+        snapYoungConsumed    := false
         cardTable            := fun c =>
-          if (s.oldGroupDrainCards c).isNonZero || (s.oldGroupCardSnapshot c).isNonZero
+          if (s.oldGroupDrainCards c).isNonZero ||
+             (!s.snapYoungConsumed && (s.oldGroupCardSnapshot c).isNonZero)
           then casDemoteYoungOnly (s.cardTable c)
           else s.cardTable c
         oldDeltaCards        := fun c =>
@@ -382,6 +470,12 @@ inductive Step : State → State → Prop where
         cardTable    := s.cardSnapshot
         cardSnapshot := s.cardTable }
 
+  | youngSkipCSetZero (s : State)
+      (hPh : s.phase = .preG0 ∨ s.phase = .g0Active ∨
+             s.phase = .betweenG0G1 ∨ s.phase = .g1Active)
+      (hY : s.ygcActive = false) :
+      Step s s
+
   | youngPromoteToG1InPreG0 (s : State)
       (hPh : s.phase = .preG0) (hY : s.ygcActive = true)
       (hNone : s.slotRef .cPromo = .none) :
@@ -392,35 +486,52 @@ inductive Step : State → State → Prop where
   | youngEvacAndFinish (s : State)
       (hY : s.ygcActive = true) :
       Step s { s with
-        ygcActive     := false
-        oldDeltaCards := fun c =>
+        ygcActive             := false
+        snapYoungConsumed     := if s.phase == .g0Active || s.phase == .g1Active
+                                 then true else s.snapYoungConsumed
+        snapYoungScansInGroup := if (s.phase == .g0Active || s.phase == .g1Active) &&
+                                    !s.snapYoungConsumed
+                                 then s.snapYoungScansInGroup + 1
+                                 else s.snapYoungScansInGroup
+        oldDeltaCards         := fun c =>
           s.oldDeltaCards c || (s.cardSnapshot c == .dirty)
-        cardTable     := updC s.cardTable .cYoung (casDemoteYoungOnly (s.cardTable .cYoung))
-        cardSnapshot  := fun _ => .clean }
+        cardTable             := fun c =>
+          if cardHasOldToYoung s c && youngScansCard s c
+          then casDemoteYoungOnly (s.cardTable c)
+          else s.cardTable c
+        cardSnapshot          := fun _ => .clean }
 
   | initGroup1STW (s : State)
       (hPh : s.phase = .betweenG0G1) (hY : s.ygcActive = false) :
       Step s { s with
-        phase                := .g1Active
-        g1Scanned            := false
-        cardTable            := s.oldGroupCardSnapshot
-        oldGroupCardSnapshot := s.cardTable
-        oldDeltaCards        := s.oldGroupDeltaSnap
-        oldGroupDeltaSnap    := s.oldDeltaCards }
+        phase                 := .g1Active
+        g1Scanned             := false
+        snapYoungConsumed     := false
+        snapYoungScansInGroup := 0
+        cardTable             := s.oldGroupCardSnapshot
+        oldGroupCardSnapshot  := s.cardTable
+        oldDeltaCards         := s.oldGroupDeltaSnap
+        oldGroupDeltaSnap     := s.oldDeltaCards }
 
   | group1UpdateRefs (s : State)
       (hPh : s.phase = .g1Active) (hY : s.ygcActive = false)
       (hNot : s.g1Scanned = false) :
       Step s { s with
-        g1Scanned       := true
-        g1ScannedCYoung := s.g1ScannedCYoung ||
+        g1Scanned            := true
+        g1ScannedCYoung      := s.g1ScannedCYoung ||
           (s.groupRSet1 .cYoung || s.oldGroupCardSnapshot .cYoung == .dirty ||
            s.oldGroupDeltaSnap .cYoung)
-        slotRef         := fun c =>
+        slotRef              := fun c =>
           if (s.groupRSet1 c || s.oldGroupCardSnapshot c == .dirty || s.oldGroupDeltaSnap c) &&
              s.slotRef c == .toG1Old
           then .toG1New
-          else s.slotRef c }
+          else s.slotRef c
+        oldGroupCardSnapshot := fun c =>
+          if !s.snapYoungConsumed &&
+             (c == .cMut || c == .cG0To || c == .cPromo) &&
+             (s.oldGroupCardSnapshot c == .dirty || s.oldGroupDeltaSnap c)
+          then .clean
+          else s.oldGroupCardSnapshot c }
 
   | finishGroup1STW (s : State)
       (hPh : s.phase = .g1Active) (hY : s.ygcActive = false)
@@ -435,8 +546,10 @@ inductive Step : State → State → Prop where
       (hPh : s.phase = .g1Merge) (hY : s.ygcActive = false) :
       Step s { s with
         phase                := .done
+        snapYoungConsumed    := false
         cardTable            := fun c =>
-          if (s.oldGroupDrainCards c).isNonZero || (s.oldGroupCardSnapshot c).isNonZero
+          if (s.oldGroupDrainCards c).isNonZero ||
+             (!s.snapYoungConsumed && (s.oldGroupCardSnapshot c).isNonZero)
           then casDemoteYoungOnly (s.cardTable c)
           else s.cardTable c
         oldGroupDrainCards   := fun _ => .clean
@@ -473,10 +586,12 @@ private theorem init_indInv : IndInv initState where
       refine ⟨(by intro ⟨h, _⟩; cases h), ⟨by decide, by decide⟩, ?_⟩
       exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl)))))
     · intro h; cases h
-  inv2 := Or.inl rfl
-  inv3 := ⟨fun _ _ => rfl, fun _ => ⟨fun _ => rfl, fun _ => rfl, fun _ => rfl⟩,
+  inv2 := ⟨Or.inl rfl, (by intro h; cases h), (by intro h; cases h)⟩
+  inv3 := ⟨fun _ _ => rfl, fun _ => ⟨fun _ => rfl, fun _ => rfl, fun _ => rfl, rfl⟩,
            (by intro h; rcases h with h | h <;> cases h)⟩
   inv4 := rfl
+  inv5 := Nat.zero_le 1
+  snapScansZeroIfUncons := fun hp _ => by rcases hp with hp | hp <;> cases hp
   cYoungNoG1Ref := rfl
   cYoungNoRSet1 := rfl
   g1ReclPhase := by intro h; cases h
@@ -500,6 +615,112 @@ private theorem cov_lift_updCardTable {s : State} {c k : CardId} {v : CardVal}
   · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h6)))))
   · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr h7)))))
 
+private theorem cov_lift_casCardTable {s : State} {c k : CardId} {b : Bool}
+    (hCov : isCoveredForG1 s c) :
+    isCoveredForG1 { s with
+      cardTable := if b then updC s.cardTable k (casDemoteYoungOnly (s.cardTable k))
+                   else s.cardTable } c := by
+  rcases hCov with h1 | h2 | h3 | h4 | h5 | h6 | h7
+  · exact Or.inl h1
+  · exact Or.inr (Or.inl (by
+      dsimp only
+      split
+      · by_cases hEq : c = k
+        · subst hEq; simp [updC, casDemote_eq_dirty_of_dirty h2]
+        · simp [updC, hEq, h2]
+      · exact h2))
+  · exact Or.inr (Or.inr (Or.inl h3))
+  · exact Or.inr (Or.inr (Or.inr (Or.inl h4)))
+  · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h5))))
+  · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h6)))))
+  · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr h7)))))
+
+private theorem youngCov_lift_updCardTable_ne {s : State} {c : CardId} (k : CardId) (v : CardVal)
+    (hNe : c ≠ k) (hYC : isYoungCovered s c) :
+    ((updC s.cardTable k v c).isNonZero = true ∨
+     (s.cardSnapshot c).isNonZero = true ∨
+     (s.snapYoungConsumed = false ∧ (s.oldGroupCardSnapshot c).isNonZero = true) ∨
+     (s.oldGroupDrainCards c).isNonZero = true) := by
+  rcases hYC with h1 | h2 | h3 | h4
+  · exact Or.inl (by simp [updC, hNe, h1])
+  · exact Or.inr (Or.inl h2)
+  · exact Or.inr (Or.inr (Or.inl h3))
+  · exact Or.inr (Or.inr (Or.inr h4))
+
+private theorem youngCov_after_initGroup {s : State} {c : CardId}
+    (hSnapC : s.cardSnapshot c = .clean)
+    (hOldSnapC : s.oldGroupCardSnapshot c = .clean)
+    (hDrainC : s.oldGroupDrainCards c = .clean)
+    (hYC : isYoungCovered s c) :
+    ((s.oldGroupCardSnapshot c).isNonZero = true ∨
+     (s.cardSnapshot c).isNonZero = true ∨
+     (false = false ∧ (s.cardTable c).isNonZero = true) ∨
+     (s.oldGroupDrainCards c).isNonZero = true) := by
+  rcases hYC with h1 | h2 | ⟨_, h3⟩ | h4
+  · exact Or.inr (Or.inr (Or.inl ⟨rfl, h1⟩))
+  · rw [hSnapC] at h2; cases h2
+  · rw [hOldSnapC] at h3; cases h3
+  · rw [hDrainC] at h4; cases h4
+
+private theorem youngCov_after_finishGroup {s : State} {c : CardId}
+    (hSnapC : s.cardSnapshot c = .clean)
+    (hDrainC : s.oldGroupDrainCards c = .clean)
+    (hYC : isYoungCovered s c) :
+    ((s.oldGroupDrainCards c).isNonZero = true ∨
+     (s.cardSnapshot c).isNonZero = true ∨
+     (s.snapYoungConsumed = false ∧ (s.oldGroupCardSnapshot c).isNonZero = true) ∨
+     (s.cardTable c).isNonZero = true) := by
+  rcases hYC with h1 | h2 | h3 | h4
+  · exact Or.inr (Or.inr (Or.inr h1))
+  · rw [hSnapC] at h2; cases h2
+  · exact Or.inr (Or.inr (Or.inl h3))
+  · rw [hDrainC] at h4; cases h4
+
+private theorem youngCov_after_merge {s : State} {c : CardId}
+    (hSnapC : s.cardSnapshot c = .clean)
+    (hYC : isYoungCovered s c) :
+    ((if (s.oldGroupDrainCards c).isNonZero ||
+         (!s.snapYoungConsumed && (s.oldGroupCardSnapshot c).isNonZero)
+      then casDemoteYoungOnly (s.cardTable c)
+      else s.cardTable c).isNonZero = true) := by
+  rcases hYC with h1 | h2 | ⟨hUn, h3⟩ | h4
+  · split
+    · exact casDemote_isNonZero _
+    · exact h1
+  · rw [hSnapC] at h2; cases h2
+  · simp [hUn, h3, casDemote_isNonZero]
+  · simp [h4, casDemote_isNonZero]
+
+private theorem youngCov_after_youngInit {s : State} {c : CardId}
+    (hSnapC : s.cardSnapshot c = .clean)
+    (hYC : isYoungCovered s c) :
+    ((s.cardSnapshot c).isNonZero = true ∨
+     (s.cardTable c).isNonZero = true ∨
+     (s.snapYoungConsumed = false ∧ (s.oldGroupCardSnapshot c).isNonZero = true) ∨
+     (s.oldGroupDrainCards c).isNonZero = true) := by
+  rcases hYC with h1 | h2 | h3 | h4
+  · exact Or.inr (Or.inl h1)
+  · rw [hSnapC] at h2; cases h2
+  · exact Or.inr (Or.inr (Or.inl h3))
+  · exact Or.inr (Or.inr (Or.inr h4))
+
+private theorem youngCov_after_youngEvac {s : State} {c : CardId}
+    (hHasY : cardHasOldToYoung s c = true)
+    (hDrainC : s.oldGroupDrainCards c = .clean)
+    (hYC : isYoungCovered s c) :
+    ((if cardHasOldToYoung s c && youngScansCard s c
+      then casDemoteYoungOnly (s.cardTable c)
+      else s.cardTable c).isNonZero = true) := by
+  rcases hYC with h1 | h2 | ⟨hUn, h3⟩ | h4
+  · split
+    · exact casDemote_isNonZero _
+    · exact h1
+  · have hScan : youngScansCard s c = true := by simp [youngScansCard, h2]
+    simp [hHasY, hScan, casDemote_isNonZero]
+  · have hScan : youngScansCard s c = true := by simp [youngScansCard, hUn, h3]
+    simp [hHasY, hScan, casDemote_isNonZero]
+  · rw [hDrainC] at h4; cases h4
+
 theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') :
     IndInv s' := by
   cases hStep with
@@ -517,7 +738,9 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         · exact absurd h1 hNotDone.2
     refine { h with
       inv1 := ?_
-      inv2 := ?_
+      inv2 := ⟨youngCov_lift_updCardTable_ne .cMut .dirty (by decide) h.inv2.1,
+               fun hg => youngCov_lift_updCardTable_ne .cMut .dirty (by decide) (h.inv2.2.1 hg),
+               fun hl => youngCov_lift_updCardTable_ne .cMut .dirty (by decide) (h.inv2.2.2 hl)⟩
       inv3 := h.inv3
       inv4 := h.inv4
       cYoungNoG1Ref := by simp [updC, h.cYoungNoG1Ref]
@@ -542,11 +765,6 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       · intro hg0To hrTo
         have hOrig := h.inv1.2.2.2.2 hg0To (by simpa [updC] using hrTo)
         exact ⟨hOrig.1, hOrig.2.1, cov_lift_updCardTable (by decide) hOrig.2.2⟩
-    · rcases h.inv2 with h1 | h2 | h3 | h4
-      · exact Or.inl (by simp [updC, h1])
-      · exact Or.inr (Or.inl h2)
-      · exact Or.inr (Or.inr (Or.inl h3))
-      · exact Or.inr (Or.inr (Or.inr h4))
 
   | mutatorWriteG1NewDuringG1 hPh =>
     have hNoRecl : s.g1Reclaimed = false := by
@@ -555,7 +773,9 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       | true => rcases h.g1ReclPhase hr with h1 | h1 <;> (rw [hPh] at h1; cases h1)
     refine { h with
       inv1 := ?_
-      inv2 := ?_
+      inv2 := ⟨youngCov_lift_updCardTable_ne .cMut .dirty (by decide) h.inv2.1,
+               fun hg => youngCov_lift_updCardTable_ne .cMut .dirty (by decide) (h.inv2.2.1 hg),
+               fun hl => youngCov_lift_updCardTable_ne .cMut .dirty (by decide) (h.inv2.2.2 hl)⟩
       inv3 := h.inv3
       inv4 := h.inv4
       cYoungNoG1Ref := by simp [updC, h.cYoungNoG1Ref]
@@ -583,11 +803,6 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       · intro hg0To hrTo
         have hOrig := h.inv1.2.2.2.2 hg0To (by simpa [updC] using hrTo)
         exact ⟨hOrig.1, hOrig.2.1, cov_lift_updCardTable (by decide) hOrig.2.2⟩
-    · rcases h.inv2 with h1 | h2 | h3 | h4
-      · exact Or.inl (by simp [updC, h1])
-      · exact Or.inr (Or.inl h2)
-      · exact Or.inr (Or.inr (Or.inl h3))
-      · exact Or.inr (Or.inr (Or.inr h4))
 
   | initGroup0STW hPh hY =>
     have hIdle := h.inv3.2.1 (Or.inl hPh)
@@ -598,9 +813,13 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       | true => rcases h.g1ReclPhase hr with h1 | h1 <;> (rw [hPh] at h1; cases h1)
     refine { h with
       inv1 := ?_
-      inv2 := ?_
+      inv2 := ⟨youngCov_after_initGroup (hSnapC .cYoung) (hIdle.1 .cYoung) (hIdle.2.1 .cYoung) h.inv2.1,
+               fun hg => youngCov_after_initGroup (hSnapC .cG0ToY) (hIdle.1 .cG0ToY) (hIdle.2.1 .cG0ToY) (h.inv2.2.1 hg),
+               fun hl => youngCov_after_initGroup (hSnapC .cLateY) (hIdle.1 .cLateY) (hIdle.2.1 .cLateY) (h.inv2.2.2 hl)⟩
       inv3 := ⟨fun _ => hSnapC, (by intro hc; rcases hc with hc | hc | hc <;> cases hc),
                fun _ => hIdle.2.1⟩
+      inv5 := Nat.zero_le 1
+      snapScansZeroIfUncons := fun _ _ => rfl
       g1ReclPhase := by intro hr; rw [hNoRecl] at hr; cases hr
       g0AbsentPhase := fun hg0 => by
         rcases h.g0AbsentPhase hg0 with hp | hp | hp | hp | hp <;> (rw [hPh] at hp; cases hp)
@@ -609,7 +828,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       cYoungDemotedG0 := fun _ =>
         ⟨(by dsimp only; rw [hIdle.1 .cYoung]; decide),
          (by dsimp only; rw [hSnapC .cYoung]; decide),
-         hIdle.2.2 .cYoung⟩
+         hIdle.2.2.1 .cYoung⟩
       cYoungDemotedM0 := by intro hc; cases hc
       cYoungDemotedBG := by intro hc; cases hc
       cYoungDemotedG1 := by intro hc; cases hc }
@@ -649,25 +868,41 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨rfl, rfl, Or.inr h5⟩)))))
         · rw [hPh] at hp; cases hp
         · rw [hPh] at hp; cases hp
-    · rcases h.inv2 with h1 | h2 | h3 | h4
-      · exact Or.inr (Or.inr (Or.inl h1))
-      · rw [hSnapC .cYoung] at h2; cases h2
-      · rw [hIdle.1 .cYoung] at h3; cases h3
-      · rw [hIdle.2.1 .cYoung] at h4; cases h4
 
   | group0EvacCopy hPh hY hNotCreated hNotScanned =>
     have hNoRecl : s.g1Reclaimed = false := by
       cases hr : s.g1Reclaimed with
       | false => rfl
       | true => rcases h.g1ReclPhase hr with h1 | h1 <;> (rw [hPh] at h1; cases h1)
+    have hLiftYC : ∀ c, c ≠ .cG0To → isYoungCovered s c →
+        isYoungCovered { s with
+          g0ToCreated := true
+          slotRef := updC s.slotRef .cG0To (s.slotRef .cG0)
+          oldGroupCardSnapshot := updC s.oldGroupCardSnapshot .cG0To .dirty
+          cardTable := if s.snapYoungConsumed
+                       then updC s.cardTable .cG0To (casDemoteYoungOnly (s.cardTable .cG0To))
+                       else s.cardTable } c := by
+      intro c hNe hYC
+      rcases hYC with h1 | h2 | ⟨hUn, h3⟩ | h4
+      · exact Or.inl (by dsimp only; split <;> simp [updC, hNe, h1])
+      · exact Or.inr (Or.inl h2)
+      · exact Or.inr (Or.inr (Or.inl ⟨hUn, by simp [updC, hNe, h3]⟩))
+      · exact Or.inr (Or.inr (Or.inr h4))
     refine { h with
       inv1 := ?_
-      inv2 := ?_
+      inv2 := ⟨hLiftYC .cYoung (by decide) h.inv2.1,
+               fun hg => hLiftYC .cG0ToY (by decide) (h.inv2.2.1 hg),
+               fun hl => hLiftYC .cLateY (by decide) (h.inv2.2.2 hl)⟩
       inv3 := ⟨h.inv3.1,
                (by intro hc; rcases hc with hc | hc | hc <;> (rw [hPh] at hc; cases hc)),
                h.inv3.2.2⟩
       cYoungNoG1Ref := by simp [updC, h.cYoungNoG1Ref]
       g1ActiveCoveredDirect := fun hc => by rw [hPh] at hc; cases hc
+      cYoungDemotedG0 := fun hp =>
+        let hd := h.cYoungDemotedG0 hp
+        ⟨(by dsimp only; split <;> simp [updC, hd.1]), hd.2.1, hd.2.2⟩
+      cYoungDemotedM0 := fun hc => by rw [hPh] at hc; cases hc
+      cYoungDemotedBG := fun hc => by rw [hPh] at hc; cases hc
       cYoungDemotedG1 := fun hc => by rw [hPh] at hc; cases hc }
     · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_, ?_⟩
       · intro hMut
@@ -675,7 +910,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         refine ⟨hOrig.1, hOrig.2.1, ?_⟩
         rcases hOrig.2.2 with h1 | h2 | h3 | h4 | h5 | ⟨hp, hs, h6⟩ | ⟨hp, _⟩
         · exact Or.inl h1
-        · exact Or.inr (Or.inl h2)
+        · exact Or.inr (Or.inl (by dsimp only; split <;> simp [updC, h2]))
         · exact Or.inr (Or.inr (Or.inl h3))
         · exact Or.inr (Or.inr (Or.inr (Or.inl h4)))
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h5))))
@@ -689,7 +924,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         refine ⟨hOrig.1, hOrig.2.1, ?_⟩
         rcases hOrig.2.2 with h1 | h2 | h3 | h4 | h5 | ⟨hp, hs, h6⟩ | ⟨hp, _⟩
         · exact Or.inl h1
-        · exact Or.inr (Or.inl h2)
+        · exact Or.inr (Or.inl (by dsimp only; split <;> simp [updC, h2]))
         · exact Or.inr (Or.inr (Or.inl h3))
         · exact Or.inr (Or.inr (Or.inr (Or.inl h4)))
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h5))))
@@ -705,11 +940,105 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         refine ⟨(by intro ⟨hc, _⟩; rw [hPh] at hc; cases hc),
                 ⟨(by rw [hPh]; decide), (by rw [hPh]; decide)⟩, ?_⟩
         exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨hPh, hNotScanned, Or.inl (by simp [updC])⟩)))))
-    · rcases h.inv2 with h1 | h2 | h3 | h4
+
+  | group0EvacCopyWithYoung hPh hY hNotCreated hNotScanned =>
+    have hNoRecl : s.g1Reclaimed = false := by
+      cases hr : s.g1Reclaimed with
+      | false => rfl
+      | true => rcases h.g1ReclPhase hr with h1 | h1 <;> (rw [hPh] at h1; cases h1)
+    have hLiftCov : ∀ c, c ≠ .cG0ToY → isCoveredForG1 s c →
+        isCoveredForG1 { s with
+          g0ToYCreated := true
+          oldGroupCardSnapshot := updC s.oldGroupCardSnapshot .cG0ToY .dirty
+          cardTable := if s.snapYoungConsumed
+                       then updC s.cardTable .cG0ToY (casDemoteYoungOnly (s.cardTable .cG0ToY))
+                       else s.cardTable } c := by
+      intro c hNe hCov
+      rcases hCov with h1 | h2 | h3 | h4 | h5 | ⟨hp, hs, h6⟩ | ⟨hp, _⟩
       · exact Or.inl h1
+      · exact Or.inr (Or.inl (by dsimp only; split <;> simp [updC, hNe, h2]))
+      · exact Or.inr (Or.inr (Or.inl h3))
+      · exact Or.inr (Or.inr (Or.inr (Or.inl h4)))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h5))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨hp, hs, by
+          rcases h6 with ha | hb
+          · exact Or.inl (by simp [updC, hNe, ha])
+          · exact Or.inr hb⟩)))))
+      · rw [hPh] at hp; cases hp
+    have hLiftYC : ∀ c, c ≠ .cG0ToY → isYoungCovered s c →
+        isYoungCovered { s with
+          g0ToYCreated := true
+          oldGroupCardSnapshot := updC s.oldGroupCardSnapshot .cG0ToY .dirty
+          cardTable := if s.snapYoungConsumed
+                       then updC s.cardTable .cG0ToY (casDemoteYoungOnly (s.cardTable .cG0ToY))
+                       else s.cardTable } c := by
+      intro c hNe hYC
+      rcases hYC with h1 | h2 | ⟨hUn, h3⟩ | h4
+      · exact Or.inl (by dsimp only; split <;> simp [updC, hNe, h1])
       · exact Or.inr (Or.inl h2)
-      · exact Or.inr (Or.inr (Or.inl (by simp [updC, h3])))
+      · exact Or.inr (Or.inr (Or.inl ⟨hUn, by simp [updC, hNe, h3]⟩))
       · exact Or.inr (Or.inr (Or.inr h4))
+    refine { h with
+      inv1 := ?_
+      inv2 := ⟨hLiftYC .cYoung (by decide) h.inv2.1,
+               fun _ => by
+                 cases hc : s.snapYoungConsumed with
+                 | true => exact Or.inl (by dsimp only; simp [hc, updC, casDemote_isNonZero])
+                 | false => exact Or.inr (Or.inr (Or.inl ⟨rfl, by simp [updC]; decide⟩)),
+               fun hl => hLiftYC .cLateY (by decide) (h.inv2.2.2 hl)⟩
+      inv3 := ⟨h.inv3.1,
+               (by intro hc; rcases hc with hc | hc | hc <;> (rw [hPh] at hc; cases hc)),
+               h.inv3.2.2⟩
+      g1ActiveCoveredDirect := fun hc => by rw [hPh] at hc; cases hc
+      cYoungDemotedG0 := fun hp =>
+        let hd := h.cYoungDemotedG0 hp
+        ⟨(by dsimp only; split <;> simp [updC, hd.1]), hd.2.1, hd.2.2⟩
+      cYoungDemotedM0 := fun hc => by rw [hPh] at hc; cases hc
+      cYoungDemotedBG := fun hc => by rw [hPh] at hc; cases hc
+      cYoungDemotedG1 := fun hc => by rw [hPh] at hc; cases hc }
+    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_, ?_⟩
+      · intro hMut
+        have hOrig := h.inv1.2.1 hMut
+        exact ⟨hOrig.1, hOrig.2.1, hLiftCov .cMut (by decide) hOrig.2.2⟩
+      · intro hPr
+        have hOrig := h.inv1.2.2.1 hPr
+        exact ⟨hOrig.1, hOrig.2.1, hLiftCov .cPromo (by decide) hOrig.2.2⟩
+      · intro _ _
+        exact ⟨(by intro ⟨hc, _⟩; rw [hPh] at hc; cases hc),
+               ⟨(by rw [hPh]; decide), (by rw [hPh]; decide)⟩, Or.inl hPh⟩
+      · intro hg0To hrTo
+        have hOrig := h.inv1.2.2.2.2 hg0To hrTo
+        exact ⟨hOrig.1, hOrig.2.1, hLiftCov .cG0To (by decide) hOrig.2.2⟩
+
+  | group0Phase43LateCopyWithYoung hPh hY hNotCreated hNotScanned =>
+    have hNoRecl : s.g1Reclaimed = false := by
+      cases hr : s.g1Reclaimed with
+      | false => rfl
+      | true => rcases h.g1ReclPhase hr with h1 | h1 <;> (rw [hPh] at h1; cases h1)
+    refine { h with
+      inv1 := ?_
+      inv2 := ⟨youngCov_lift_updCardTable_ne .cLateY (casDemoteYoungOnly (s.cardTable .cLateY)) (by decide) h.inv2.1,
+               fun hg => youngCov_lift_updCardTable_ne .cLateY (casDemoteYoungOnly (s.cardTable .cLateY)) (by decide) (h.inv2.2.1 hg),
+               fun _ => Or.inl (by simp [updC, casDemote_isNonZero])⟩
+      inv3 := h.inv3
+      g1ActiveCoveredDirect := fun hc => by rw [hPh] at hc; cases hc
+      cYoungDemotedG0 := fun hp => by simpa [updC] using h.cYoungDemotedG0 hp
+      cYoungDemotedM0 := fun hc => by rw [hPh] at hc; cases hc
+      cYoungDemotedBG := fun hc => by rw [hPh] at hc; cases hc
+      cYoungDemotedG1 := fun hc => by rw [hPh] at hc; cases hc }
+    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_, ?_⟩
+      · intro hMut
+        have hOrig := h.inv1.2.1 hMut
+        exact ⟨hOrig.1, hOrig.2.1, cov_lift_updCardTable (by decide) hOrig.2.2⟩
+      · intro hPr
+        have hOrig := h.inv1.2.2.1 hPr
+        exact ⟨hOrig.1, hOrig.2.1, cov_lift_updCardTable (by decide) hOrig.2.2⟩
+      · intro _ _
+        exact ⟨(by intro ⟨hc, _⟩; rw [hPh] at hc; cases hc),
+               ⟨(by rw [hPh]; decide), (by rw [hPh]; decide)⟩, Or.inl hPh⟩
+      · intro hg0To hrTo
+        have hOrig := h.inv1.2.2.2.2 hg0To hrTo
+        exact ⟨hOrig.1, hOrig.2.1, cov_lift_updCardTable (by decide) hOrig.2.2⟩
 
   | pinGroup0MidEvac hPh =>
     exact { h with }
@@ -721,10 +1050,37 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       cases hr : s.g1Reclaimed with
       | false => rfl
       | true => rcases h.g1ReclPhase hr with h1 | h1 <;> (rw [hPh] at h1; cases h1)
+    have hLiftYC : ∀ c, (c == .cMut || c == .cG0To || c == .cPromo) = false →
+        isYoungCovered s c →
+        isYoungCovered { s with
+          g0Scanned := true
+          groupRSet1 := fun x =>
+            if (x = .cMut ∨ x = .cG0To ∨ x = .cPromo) ∧
+               (s.oldGroupCardSnapshot x = .dirty ∨ s.oldGroupDeltaSnap x = true) ∧
+               s.slotRef x = .toG1Old
+            then true else s.groupRSet1 x
+          oldGroupCardSnapshot := fun x =>
+            if !s.snapYoungConsumed &&
+               (x == .cMut || x == .cG0To || x == .cPromo) &&
+               (s.oldGroupCardSnapshot x == .dirty || s.oldGroupDeltaSnap x)
+            then .clean else s.oldGroupCardSnapshot x } c := by
+      intro c hNotP hYC
+      rcases hYC with h1 | h2 | ⟨hUn, h3⟩ | h4
+      · exact Or.inl h1
+      · exact Or.inr (Or.inl h2)
+      · exact Or.inr (Or.inr (Or.inl ⟨hUn, by dsimp only; simp [hNotP, h3]⟩))
+      · exact Or.inr (Or.inr (Or.inr h4))
     refine { h with
       inv1 := ?_
+      inv2 := ⟨hLiftYC .cYoung rfl h.inv2.1,
+               fun hg => hLiftYC .cG0ToY rfl (h.inv2.2.1 hg),
+               fun hl => hLiftYC .cLateY rfl (h.inv2.2.2 hl)⟩
+      inv3 := ⟨h.inv3.1,
+               (by intro hc; rcases hc with hc | hc | hc <;> (rw [hPh] at hc; cases hc)),
+               h.inv3.2.2⟩
       cYoungNoRSet1 := by simp [h.cYoungNoRSet1]
-      g1ActiveCoveredDirect := fun hc => by rw [hPh] at hc; cases hc }
+      g1ActiveCoveredDirect := fun hc => by rw [hPh] at hc; cases hc
+      cYoungDemotedG1 := fun hc => by rw [hPh] at hc; cases hc }
     · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_, ?_⟩
       · intro hMut
         have hCov := (h.inv1.2.1 hMut).2.2
@@ -776,10 +1132,13 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       | true => rcases h.g1ReclPhase hr with h1 | h1 <;> (rw [hPh] at h1; cases h1)
     refine { h with
       inv1 := ?_
-      inv2 := ?_
+      inv2 := ⟨youngCov_after_finishGroup (hSnapC .cYoung) (hDrainC .cYoung) h.inv2.1,
+               fun hg => youngCov_after_finishGroup (hSnapC .cG0ToY) (hDrainC .cG0ToY) (h.inv2.2.1 hg),
+               fun hl => youngCov_after_finishGroup (hSnapC .cLateY) (hDrainC .cLateY) (h.inv2.2.2 hl)⟩
       inv3 := ⟨fun _ => hSnapC,
                (by intro hc; rcases hc with hc | hc | hc <;> cases hc),
                (by intro hc; rcases hc with hc | hc <;> cases hc)⟩
+      snapScansZeroIfUncons := fun hp _ => by rcases hp with hp | hp <;> cases hp
       g1ReclPhase := by intro hr; rw [hNoRecl] at hr; cases hr
       g0AbsentPhase := fun _ => Or.inl rfl
       ygcOnlyAllowed := by intro hc; rw [hY] at hc; cases hc
@@ -830,11 +1189,6 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by cases s.g0Pinned <;> simp [updC, h5])))))
         · rw [hScan] at hS; cases hS
         · rw [hPh] at hp; cases hp
-    · rcases h.inv2 with h1 | h2 | h3 | h4
-      · exact Or.inr (Or.inr (Or.inr h1))
-      · rw [hSnapC .cYoung] at h2; cases h2
-      · exact Or.inr (Or.inr (Or.inl h3))
-      · rw [hDrainC .cYoung] at h4; cases h4
 
   | mergeCardsAfterG0 hPh hY =>
     have hSnapC := h.inv3.1 hY
@@ -850,10 +1204,13 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       | youngOnly => rfl
     refine { h with
       inv1 := ?_
-      inv2 := ?_
+      inv2 := ⟨Or.inl (youngCov_after_merge (hSnapC .cYoung) h.inv2.1),
+               fun hg => Or.inl (youngCov_after_merge (hSnapC .cG0ToY) (h.inv2.2.1 hg)),
+               fun hl => Or.inl (youngCov_after_merge (hSnapC .cLateY) (h.inv2.2.2 hl))⟩
       inv3 := ⟨fun _ => hSnapC,
-               fun _ => ⟨fun _ => rfl, fun _ => rfl, fun _ => rfl⟩,
+               fun _ => ⟨fun _ => rfl, fun _ => rfl, fun _ => rfl, rfl⟩,
                by intro hc; rcases hc with hc | hc <;> cases hc⟩
+      snapScansZeroIfUncons := fun hp _ => by rcases hp with hp | hp <;> cases hp
       g1ReclPhase := by intro hr; rw [hNoRecl] at hr; cases hr
       g0AbsentPhase := fun _ => Or.inr (Or.inl rfl)
       ygcOnlyAllowed := by intro hc; rw [hY] at hc; cases hc
@@ -916,15 +1273,6 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by simp [h5])))))
         · rw [hPh] at hp; cases hp
         · rw [hPh] at hp; cases hp
-    · rcases h.inv2 with h1 | h2 | h3 | h4
-      · exact Or.inl (by
-          dsimp only
-          split
-          · exact casDemote_isNonZero _
-          · exact h1)
-      · rw [hSnapC .cYoung] at h2; cases h2
-      · exact Or.inl (by simp [h3, casDemote_isNonZero])
-      · exact Or.inl (by simp [h4, casDemote_isNonZero])
 
   | youngInitSTW hPh hY =>
     have hSnapC := h.inv3.1 hY
@@ -932,7 +1280,9 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       rcases hPh with hp | hp | hp | hp <;> simp [hp]
     refine { h with
       inv1 := ?_
-      inv2 := ?_
+      inv2 := ⟨youngCov_after_youngInit (hSnapC .cYoung) h.inv2.1,
+               fun hg => youngCov_after_youngInit (hSnapC .cG0ToY) (h.inv2.2.1 hg),
+               fun hl => youngCov_after_youngInit (hSnapC .cLateY) (h.inv2.2.2 hl)⟩
       inv3 := ⟨(by intro hc; cases hc), h.inv3.2.1, h.inv3.2.2⟩
       ygcOnlyAllowed := fun _ => hPh
       g1ActiveCoveredDirect := h.g1ActiveCoveredDirect
@@ -994,11 +1344,9 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h5))))
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h6)))))
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr h7)))))
-    · rcases h.inv2 with h1 | h2 | h3 | h4
-      · exact Or.inr (Or.inl h1)
-      · rw [hSnapC .cYoung] at h2; cases h2
-      · exact Or.inr (Or.inr (Or.inl h3))
-      · exact Or.inr (Or.inr (Or.inr h4))
+
+  | youngSkipCSetZero _ _ =>
+    exact h
 
   | youngPromoteToG1InPreG0 hPh hY _ =>
     have hNoRecl : s.g1Reclaimed = false := by
@@ -1048,10 +1396,63 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
     have hPh := h.ygcOnlyAllowed hY
     have hNotM0 : s.phase ≠ .g0Merge := by
       rcases hPh with hp | hp | hp | hp <;> simp [hp]
+    have hDrainClean : ∀ c, s.oldGroupDrainCards c = .clean := by
+      intro c
+      rcases hPh with hp | hp | hp | hp
+      · exact (h.inv3.2.1 (Or.inl hp)).2.1 c
+      · exact h.inv3.2.2 (Or.inl hp) c
+      · exact (h.inv3.2.1 (Or.inr (Or.inl hp))).2.1 c
+      · exact h.inv3.2.2 (Or.inr hp) c
+    have hCardPresDirty : ∀ c, s.cardTable c = .dirty →
+        (if cardHasOldToYoung s c && youngScansCard s c
+         then casDemoteYoungOnly (s.cardTable c) else s.cardTable c) = .dirty := by
+      intro c hd
+      split
+      · exact casDemote_eq_dirty_of_dirty hd
+      · exact hd
+    have hCardPresNotDirty : ∀ c, s.cardTable c ≠ .dirty →
+        (if cardHasOldToYoung s c && youngScansCard s c
+         then casDemoteYoungOnly (s.cardTable c) else s.cardTable c) ≠ .dirty := by
+      intro c hnd
+      split
+      · exact casDemote_ne_dirty hnd
+      · exact hnd
+    have hInv5' :
+        (if (s.phase == .g0Active || s.phase == .g1Active) && !s.snapYoungConsumed
+         then s.snapYoungScansInGroup + 1 else s.snapYoungScansInGroup) ≤ 1 := by
+      split
+      · rename_i hCond
+        have hParts : (s.phase = .g0Active ∨ s.phase = .g1Active) ∧
+                      s.snapYoungConsumed = false := by
+          cases hp : s.phase <;> cases hc : s.snapYoungConsumed <;> simp [hp, hc] at hCond
+          · exact ⟨Or.inl rfl, rfl⟩
+          · exact ⟨Or.inr rfl, rfl⟩
+        rw [h.snapScansZeroIfUncons hParts.1 hParts.2]
+        exact Nat.le_refl 1
+      · exact h.inv5
+    have hIdleUncons' :
+        (s.phase = .preG0 ∨ s.phase = .betweenG0G1 ∨ s.phase = .done) →
+        (if s.phase == .g0Active || s.phase == .g1Active
+         then true else s.snapYoungConsumed) = false := by
+      intro hi
+      have hOld := (h.inv3.2.1 hi).2.2.2
+      rcases hi with hp | hp | hp <;> simp [hp, hOld]
     refine { h with
       inv1 := ?_
-      inv2 := Or.inl (by simp [updC, casDemote_isNonZero])
-      inv3 := ⟨fun _ _ => rfl, h.inv3.2.1, h.inv3.2.2⟩
+      inv2 := ⟨Or.inl (youngCov_after_youngEvac rfl (hDrainClean .cYoung) h.inv2.1),
+               fun hg => Or.inl (youngCov_after_youngEvac
+                 (by dsimp only at hg; simp [cardHasOldToYoung, hg]) (hDrainClean .cG0ToY) (h.inv2.2.1 hg)),
+               fun hl => Or.inl (youngCov_after_youngEvac
+                 (by dsimp only at hl; simp [cardHasOldToYoung, hl]) (hDrainClean .cLateY) (h.inv2.2.2 hl))⟩
+      inv3 := ⟨fun _ _ => rfl,
+               fun hi =>
+                 let hid := h.inv3.2.1 hi
+                 ⟨hid.1, hid.2.1, hid.2.2.1, hIdleUncons' hi⟩,
+               h.inv3.2.2⟩
+      inv5 := hInv5'
+      snapScansZeroIfUncons := fun hp hUn => by
+        dsimp only at hp hUn
+        rcases hp with hp | hp <;> simp [hp] at hUn
       ygcOnlyAllowed := by intro hc; cases hc
       g1ActiveCoveredDirect := h.g1ActiveCoveredDirect
       cYoungDemotedG0 := fun hp =>
@@ -1061,7 +1462,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
           | clean => rfl
           | dirty => exact absurd hv hd.2.1
           | youngOnly => rfl
-        ⟨(by dsimp only; simp [updC, casDemote_ne_dirty hd.1]), (by intro hc; cases hc), (by dsimp only; simp [hd.2.2, hSY])⟩
+        ⟨hCardPresNotDirty .cYoung hd.1, (by intro hc; cases hc), (by dsimp only; simp [hd.2.2, hSY])⟩
       cYoungDemotedM0 := fun hp => absurd hp hNotM0
       cYoungDemotedBG := fun hp =>
         let hd := h.cYoungDemotedBG hp
@@ -1070,7 +1471,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
           | clean => rfl
           | dirty => exact absurd hv hd.2.1
           | youngOnly => rfl
-        ⟨(by dsimp only; simp [updC, casDemote_ne_dirty hd.1]), (by intro hc; cases hc), (by dsimp only; simp [hd.2.2, hSY])⟩
+        ⟨hCardPresNotDirty .cYoung hd.1, (by intro hc; cases hc), (by dsimp only; simp [hd.2.2, hSY])⟩
       cYoungDemotedG1 := fun hp =>
         let hd := h.cYoungDemotedG1 hp
         have hSY : (s.cardSnapshot .cYoung == .dirty) = false := by
@@ -1078,7 +1479,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
           | clean => rfl
           | dirty => exact absurd hv hd.2.1
           | youngOnly => rfl
-        ⟨(by dsimp only; simp [updC, casDemote_ne_dirty hd.1]),
+        ⟨hCardPresNotDirty .cYoung hd.1,
          (by intro hc; cases hc),
          hd.2.2.1,
          hd.2.2.2.1,
@@ -1089,7 +1490,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         refine ⟨hOrig.1, hOrig.2.1, ?_⟩
         rcases hOrig.2.2 with h1 | h2 | h3 | h4 | h5 | h6 | h7
         · exact Or.inl h1
-        · exact Or.inr (Or.inl (by simp [updC, h2]))
+        · exact Or.inr (Or.inl (hCardPresDirty .cMut h2))
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by simp [h3])))))
         · exact Or.inr (Or.inr (Or.inr (Or.inl h4)))
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by simp [h5])))))
@@ -1100,7 +1501,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         refine ⟨hOrig.1, hOrig.2.1, ?_⟩
         rcases hOrig.2.2 with h1 | h2 | h3 | h4 | h5 | h6 | h7
         · exact Or.inl h1
-        · exact Or.inr (Or.inl (by simp [updC, h2]))
+        · exact Or.inr (Or.inl (hCardPresDirty .cPromo h2))
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by simp [h3])))))
         · exact Or.inr (Or.inr (Or.inr (Or.inl h4)))
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by simp [h5])))))
@@ -1114,7 +1515,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         · exact Or.inr (by
             rcases hCov with h1 | h2 | h3 | h4 | h5 | h6 | h7
             · exact Or.inl h1
-            · exact Or.inr (Or.inl (by simp [updC, h2]))
+            · exact Or.inr (Or.inl (hCardPresDirty .cG0 h2))
             · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by simp [h3])))))
             · exact Or.inr (Or.inr (Or.inr (Or.inl h4)))
             · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by simp [h5])))))
@@ -1125,7 +1526,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         refine ⟨hOrig.1, hOrig.2.1, ?_⟩
         rcases hOrig.2.2 with h1 | h2 | h3 | h4 | h5 | h6 | h7
         · exact Or.inl h1
-        · exact Or.inr (Or.inl (by simp [updC, h2]))
+        · exact Or.inr (Or.inl (hCardPresDirty .cG0To h2))
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by simp [h3])))))
         · exact Or.inr (Or.inr (Or.inr (Or.inl h4)))
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by simp [h5])))))
@@ -1153,10 +1554,14 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       · rw [hPh] at hp; cases hp
     refine { h with
       inv1 := ?_
-      inv2 := ?_
+      inv2 := ⟨youngCov_after_initGroup (hSnapC .cYoung) (hIdle.1 .cYoung) (hIdle.2.1 .cYoung) h.inv2.1,
+               fun hg => youngCov_after_initGroup (hSnapC .cG0ToY) (hIdle.1 .cG0ToY) (hIdle.2.1 .cG0ToY) (h.inv2.2.1 hg),
+               fun hl => youngCov_after_initGroup (hSnapC .cLateY) (hIdle.1 .cLateY) (hIdle.2.1 .cLateY) (h.inv2.2.2 hl)⟩
       inv3 := ⟨fun _ => hSnapC,
                (by intro hc; rcases hc with hc | hc | hc <;> cases hc),
                fun _ => hIdle.2.1⟩
+      inv5 := Nat.zero_le 1
+      snapScansZeroIfUncons := fun _ _ => rfl
       g1ReclPhase := by intro hr; rw [hNoRecl] at hr; cases hr
       g0AbsentPhase := fun _ => Or.inr (Or.inr (Or.inl rfl))
       ygcOnlyAllowed := by intro hc; rw [hY] at hc; cases hc
@@ -1175,7 +1580,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       cYoungDemotedG1 := fun _ =>
         ⟨(by dsimp only; rw [hIdle.1 .cYoung]; decide),
          (by dsimp only; rw [hSnapC .cYoung]; decide),
-         hDemBG.1, hDemBG.2.2, hIdle.2.2 .cYoung⟩ }
+         hDemBG.1, hDemBG.2.2, hIdle.2.2.1 .cYoung⟩ }
     · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_, ?_⟩
       · intro hMut
         refine ⟨(by intro ⟨_, hs⟩; cases hs), ⟨(by intro hc; cases hc), (by intro hc; cases hc)⟩, ?_⟩
@@ -1203,11 +1608,6 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         · exact Or.inl h1
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨rfl, rfl, Or.inl h2⟩)))))
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨rfl, rfl, Or.inr h5⟩)))))
-    · rcases h.inv2 with h1 | h2 | h3 | h4
-      · exact Or.inr (Or.inr (Or.inl h1))
-      · rw [hSnapC .cYoung] at h2; cases h2
-      · rw [hIdle.1 .cYoung] at h3; cases h3
-      · rw [hIdle.2.1 .cYoung] at h4; cases h4
 
   | group1UpdateRefs hPh hY hNot =>
     have hDemG1 := h.cYoungDemotedG1 hPh
@@ -1245,15 +1645,45 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       | toG1Old =>
         have hTrig := hTriggerOfDirect c (h.g1ActiveCoveredDirect hPh c hC hs).2
         simp [hTrig, hs] at hEq
+    have hLiftYC : ∀ c, (c == .cMut || c == .cG0To || c == .cPromo) = false →
+        isYoungCovered s c →
+        isYoungCovered { s with
+          g1Scanned := true
+          g1ScannedCYoung := s.g1ScannedCYoung ||
+            (s.groupRSet1 .cYoung || s.oldGroupCardSnapshot .cYoung == .dirty ||
+             s.oldGroupDeltaSnap .cYoung)
+          slotRef := fun x =>
+            if (s.groupRSet1 x || s.oldGroupCardSnapshot x == .dirty || s.oldGroupDeltaSnap x) &&
+               s.slotRef x == .toG1Old
+            then .toG1New else s.slotRef x
+          oldGroupCardSnapshot := fun x =>
+            if !s.snapYoungConsumed &&
+               (x == .cMut || x == .cG0To || x == .cPromo) &&
+               (s.oldGroupCardSnapshot x == .dirty || s.oldGroupDeltaSnap x)
+            then .clean else s.oldGroupCardSnapshot x } c := by
+      intro c hNotP hYC
+      rcases hYC with h1 | h2 | ⟨hUn, h3⟩ | h4
+      · exact Or.inl h1
+      · exact Or.inr (Or.inl h2)
+      · exact Or.inr (Or.inr (Or.inl ⟨hUn, by dsimp only; simp [hNotP, h3]⟩))
+      · exact Or.inr (Or.inr (Or.inr h4))
     refine { h with
       inv1 := ?_
+      inv2 := ⟨hLiftYC .cYoung rfl h.inv2.1,
+               fun hg => hLiftYC .cG0ToY rfl (h.inv2.2.1 hg),
+               fun hl => hLiftYC .cLateY rfl (h.inv2.2.2 hl)⟩
+      inv3 := ⟨h.inv3.1,
+               (by intro hc; rcases hc with hc | hc | hc <;> (rw [hPh] at hc; cases hc)),
+               h.inv3.2.2⟩
       inv4 := by
         dsimp only [Inv4_NoSpuriousG1YoungRescan]
         rw [hYNotScanned]
         simpa using h.inv4
       cYoungNoG1Ref := by dsimp only; simp [hYNotScanned, h.cYoungNoG1Ref]
       g1ActiveCoveredDirect := fun _ c hC hRef =>
-        absurd hRef (hCleared c hC) }
+        absurd hRef (hCleared c hC)
+      cYoungDemotedG1 := fun _ =>
+        ⟨hDemG1.1, hDemG1.2.1, (by dsimp only; simp [hDemG1.2.2.1]), hDemG1.2.2.2.1, hDemG1.2.2.2.2⟩ }
     · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_, ?_⟩
       · intro hMut; exact absurd hMut (hCleared .cMut (Or.inl rfl))
       · intro hPr; exact absurd hPr (hCleared .cPromo (Or.inr (Or.inl rfl)))
@@ -1275,10 +1705,13 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
                fun hp => absurd hp hNoPromoOld,
                fun hg0 hr0 => absurd hr0 (hNoG0Old hg0),
                fun hg0To hrTo => absurd hrTo (hNoG0ToOld hg0To)⟩
-      inv2 := ?_
+      inv2 := ⟨youngCov_after_finishGroup (hSnapC .cYoung) (hDrainC .cYoung) h.inv2.1,
+               fun hg => youngCov_after_finishGroup (hSnapC .cG0ToY) (hDrainC .cG0ToY) (h.inv2.2.1 hg),
+               fun hl => youngCov_after_finishGroup (hSnapC .cLateY) (hDrainC .cLateY) (h.inv2.2.2 hl)⟩
       inv3 := ⟨fun _ => hSnapC,
                (by intro hc; rcases hc with hc | hc | hc <;> cases hc),
                (by intro hc; rcases hc with hc | hc <;> cases hc)⟩
+      snapScansZeroIfUncons := fun hp _ => by rcases hp with hp | hp <;> cases hp
       g1ReclPhase := fun _ => Or.inl rfl
       g0AbsentPhase := fun _ => Or.inr (Or.inr (Or.inr (Or.inl rfl)))
       ygcOnlyAllowed := by intro hc; rw [hY] at hc; cases hc
@@ -1287,11 +1720,6 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       cYoungDemotedM0 := by intro hc; cases hc
       cYoungDemotedBG := by intro hc; cases hc
       cYoungDemotedG1 := by intro hc; cases hc }
-    · rcases h.inv2 with h1 | h2 | h3 | h4
-      · exact Or.inr (Or.inr (Or.inr h1))
-      · rw [hSnapC .cYoung] at h2; cases h2
-      · exact Or.inr (Or.inr (Or.inl h3))
-      · rw [hDrainC .cYoung] at h4; cases h4
 
   | mergeCardsAfterG1 hPh hY =>
     have hSnapC := h.inv3.1 hY
@@ -1307,10 +1735,13 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
                fun hp => absurd hp hNoPromoOld,
                fun hg0 hr0 => absurd hr0 (hNoG0Old hg0),
                fun hg0To hrTo => absurd hrTo (hNoG0ToOld hg0To)⟩
-      inv2 := ?_
+      inv2 := ⟨Or.inl (youngCov_after_merge (hSnapC .cYoung) h.inv2.1),
+               fun hg => Or.inl (youngCov_after_merge (hSnapC .cG0ToY) (h.inv2.2.1 hg)),
+               fun hl => Or.inl (youngCov_after_merge (hSnapC .cLateY) (h.inv2.2.2 hl))⟩
       inv3 := ⟨fun _ => hSnapC,
-               fun _ => ⟨fun _ => rfl, fun _ => rfl, fun _ => rfl⟩,
+               fun _ => ⟨fun _ => rfl, fun _ => rfl, fun _ => rfl, rfl⟩,
                by intro hc; rcases hc with hc | hc <;> cases hc⟩
+      snapScansZeroIfUncons := fun hp _ => by rcases hp with hp | hp <;> cases hp
       g1ReclPhase := fun _ => Or.inr rfl
       g0AbsentPhase := fun _ => Or.inr (Or.inr (Or.inr (Or.inr rfl)))
       ygcOnlyAllowed := by intro hc; rw [hY] at hc; cases hc
@@ -1319,15 +1750,6 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       cYoungDemotedM0 := by intro hc; cases hc
       cYoungDemotedBG := by intro hc; cases hc
       cYoungDemotedG1 := by intro hc; cases hc }
-    · rcases h.inv2 with h1 | h2 | h3 | h4
-      · exact Or.inl (by
-          dsimp only
-          split
-          · exact casDemote_isNonZero _
-          · exact h1)
-      · rw [hSnapC .cYoung] at h2; cases h2
-      · exact Or.inl (by simp [h3, casDemote_isNonZero])
-      · exact Or.inl (by simp [h4, casDemote_isNonZero])
 
 theorem delta_demotion_reachable_safe {s : State} (hr : Reachable s) : Safe s := by
   have hi : IndInv s := by
@@ -1519,6 +1941,141 @@ theorem broken_young_promo_without_oldDelta_violates_inv1 :
   have hNoDangling : s11.slotRef .cPromo ≠ .toG1Old := (hInv.1 rfl).2.1
   have hDangling : s11.slotRef .cPromo = .toG1Old := by decide
   exact hNoDangling hDangling
+
+/-- Witness 4 (1C+ Multi-Preemptive-YGC Anti-Snowball + Post-YGC Dual-Mark +
+    Phase 4.3 Late Copy + `csetCount == 0` Skip):
+    1. `Init-G0` swaps `cYoung` into `oldGroupCardSnapshot`.
+    2. `youngSkipCSetZero` fires BEFORE YGC #1 (leaves `snapYoungConsumed = false`).
+    3. Preemptive YGC #1 scans `oldGroupCardSnapshot`, re-dirties `cYoung`, and
+       sets `snapYoungConsumed = true`, `snapYoungScansInGroup = 1`.
+    4. Resumed Phase 4.2 creates pure-Old `cG0To` AND Old->Young `cG0ToY`
+       (dual-marked into `cardTable` via `CAS(0 -> 2)`!), plus Phase 4.3 late
+       copy `cLateY` (marked strictly into `cardTable`).
+    5. Preemptive YGC #2 and YGC #3 BOTH skip `oldGroupCardSnapshot`
+       (`snapYoungScansInGroup` remains strictly `1`!), while preserving
+       `cYoung`, `cG0ToY`, and `cLateY` in `cardTable`!
+    6. Finish-G0 + MergeCards skips `oldGroupCardSnapshot` -> `cYoung`,
+       `cG0ToY`, and `cLateY` are all `.youngOnly`, while `cMut` is `.clean`! -/
+theorem delta_demotion_1c_multi_preempt_ygc_witness :
+    ∃ sMid sEnd : State,
+      Reachable sMid ∧
+      Reachable sEnd ∧
+      sMid.phase = .betweenG0G1 ∧
+      sMid.snapYoungScansInGroup = 1 ∧
+      sMid.cardTable .cYoung = .youngOnly ∧
+      sMid.cardTable .cG0ToY = .youngOnly ∧
+      sMid.cardTable .cLateY = .youngOnly ∧
+      sMid.cardTable .cMut = .clean ∧
+      sEnd.phase = .done ∧
+      sEnd.g1Reclaimed = true ∧
+      sEnd.slotRef .cG0To = .toG1New ∧
+      sEnd.g1ScannedCYoung = false ∧
+      sEnd.cardTable .cYoung = .youngOnly ∧
+      sEnd.cardTable .cG0ToY = .youngOnly ∧
+      sEnd.cardTable .cLateY = .youngOnly := by
+  have r0 := Reachable.init
+  have r1 := Reachable.step r0 (Step.initGroup0STW _ rfl rfl)
+  have r2 := Reachable.step r1 (Step.youngSkipCSetZero _ (Or.inr (Or.inl rfl)) rfl)
+  -- Preemptive YGC #1: consumes oldGroupCardSnapshot (`snapYoungScansInGroup = 1`)
+  have r3 := Reachable.step r2 (Step.youngInitSTW _ (Or.inr (Or.inl rfl)) rfl)
+  have r4 := Reachable.step r3 (Step.youngEvacAndFinish _ rfl)
+  -- Post-YGC-#1 Phase 4.2 copies (dual-marked!) + Phase 4.3 late copy
+  have r5 := Reachable.step r4 (Step.group0EvacCopy _ rfl rfl rfl rfl)
+  have r6 := Reachable.step r5 (Step.group0EvacCopyWithYoung _ rfl rfl rfl rfl)
+  have r7 := Reachable.step r6 (Step.group0Phase43LateCopyWithYoung _ rfl rfl rfl rfl)
+  -- Preemptive YGC #2 & #3: BOTH skip oldGroupCardSnapshot!
+  have r8 := Reachable.step r7 (Step.youngInitSTW _ (Or.inr (Or.inl rfl)) rfl)
+  have r9 := Reachable.step r8 (Step.youngEvacAndFinish _ rfl)
+  have r10 := Reachable.step r9 (Step.youngInitSTW _ (Or.inr (Or.inl rfl)) rfl)
+  have r11 := Reachable.step r10 (Step.youngEvacAndFinish _ rfl)
+  have r12 := Reachable.step r11 (Step.group0UpdateAndDemote _ rfl rfl rfl (Or.inr rfl))
+  have r13 := Reachable.step r12 (Step.finishGroup0STW _ rfl rfl rfl)
+  have r14 := Reachable.step r13 (Step.mergeCardsAfterG0 _ rfl rfl)
+  have r15 := Reachable.step r14 (Step.initGroup1STW _ rfl rfl)
+  have r16 := Reachable.step r15 (Step.group1UpdateRefs _ rfl rfl rfl)
+  have r17 := Reachable.step r16 (Step.finishGroup1STW _ rfl rfl rfl)
+  have r18 := Reachable.step r17 (Step.mergeCardsAfterG1 _ rfl rfl)
+  exact ⟨_, _, r14, r18, rfl, (by decide), (by decide), (by decide), (by decide),
+         (by decide), rfl, rfl, (by decide), (by decide), (by decide), (by decide), (by decide)⟩
+
+/-- Witness 5 (1C+ Zero-Preemptive-YGC Phase 4.3 Dead-Card Pruning):
+    With ZERO preemptive Young GCs during Group 0, pre-G0 pure-Old mutation
+    `cMut` and Phase 4.2 pure-Old To-Space copy `cG0To` are pruned out of
+    `oldGroupCardSnapshot` in Phase 4.3 (`!sawYoungTarget`), so after
+    `mergeCardsAfterG0` BOTH `cardTable .cMut = .clean` AND
+    `cardTable .cG0To = .clean` (zero `YOUNG_ONLY` snowball!), while
+    `cardTable .cYoung = .youngOnly` AND `cardTable .cG0ToY = .youngOnly`! -/
+theorem delta_demotion_1c_zero_preempt_pruning_witness :
+    ∃ sMid : State,
+      Reachable sMid ∧
+      sMid.phase = .betweenG0G1 ∧
+      sMid.snapYoungScansInGroup = 0 ∧
+      sMid.cardTable .cMut = .clean ∧
+      sMid.cardTable .cG0To = .clean ∧
+      sMid.cardTable .cYoung = .youngOnly ∧
+      sMid.cardTable .cG0ToY = .youngOnly ∧
+      sMid.groupRSet1 .cMut = true ∧
+      sMid.groupRSet1 .cG0To = true := by
+  have r0 := Reachable.init
+  have r1 := Reachable.step r0 (Step.mutatorWriteFutureG1 _ (Or.inl rfl))
+  have r2 := Reachable.step r1 (Step.initGroup0STW _ rfl rfl)
+  have r3 := Reachable.step r2 (Step.group0EvacCopy _ rfl rfl rfl rfl)
+  have r4 := Reachable.step r3 (Step.group0EvacCopyWithYoung _ rfl rfl rfl rfl)
+  have r5 := Reachable.step r4 (Step.group0UpdateAndDemote _ rfl rfl rfl (Or.inr rfl))
+  have r6 := Reachable.step r5 (Step.finishGroup0STW _ rfl rfl rfl)
+  have r7 := Reachable.step r6 (Step.mergeCardsAfterG0 _ rfl rfl)
+  exact ⟨_, r7, rfl, (by decide), (by decide), (by decide), (by decide),
+         (by decide), (by decide), (by decide)⟩
+
+/-- Constructive Negative Counterexample (1C+ Missing Post-YGC Phase 4.2 Dual-Mark):
+    From a provably reachable state `s4` where Preemptive YGC #1 has set
+    `snapYoungConsumed = true`, if Phase 4.2 `group0EvacCopyWithYoung` marks
+    ONLY `oldGroupCardSnapshot .cG0ToY = .dirty` and omits `CAS(0 -> 2)` on
+    `cardTable .cG0ToY`, `Inv2_CrossGenYoungPreserved` is immediately violated! -/
+theorem broken_1c_missing_dual_mark_after_consumed_violates_inv2 :
+    ∃ sPre : State,
+      Reachable sPre ∧
+      let sBroken : State := { sPre with
+        g0ToYCreated         := true
+        oldGroupCardSnapshot := updC sPre.oldGroupCardSnapshot .cG0ToY .dirty }
+      ¬ Inv2_CrossGenYoungPreserved sBroken := by
+  have r0 := Reachable.init
+  have r1 := Reachable.step r0 (Step.initGroup0STW _ rfl rfl)
+  have r2 := Reachable.step r1 (Step.youngInitSTW _ (Or.inr (Or.inl rfl)) rfl)
+  have r3 := Reachable.step r2 (Step.youngEvacAndFinish _ rfl)
+  refine ⟨_, r3, ?_⟩
+  dsimp only
+  intro hInv
+  have hCov := hInv.2.1 rfl
+  rcases hCov with h1 | h2 | ⟨hUn, _⟩ | h4
+  · cases h1
+  · cases h2
+  · cases hUn
+  · cases h4
+
+/-- Constructive Negative Counterexample (1C+ `csetCount == 0` Skip Erroneously
+    Setting `snapYoungConsumed = true`):
+    From a provably reachable `g0Active` state right after `initGroup0STW`
+    (where `cYoung` lives ONLY in `oldGroupCardSnapshot`), if a `csetCount == 0`
+    Young GC skip sets `snapYoungConsumed := true` without scanning
+    `oldGroupCardSnapshot`, `Inv2_CrossGenYoungPreserved` is immediately
+    violated for `cYoung`! -/
+theorem broken_1c_cset_zero_sets_consumed_violates_inv2 :
+    ∃ sPre : State,
+      Reachable sPre ∧
+      let sBroken : State := { sPre with snapYoungConsumed := true }
+      ¬ Inv2_CrossGenYoungPreserved sBroken := by
+  have r0 := Reachable.init
+  have r1 := Reachable.step r0 (Step.initGroup0STW _ rfl rfl)
+  refine ⟨_, r1, ?_⟩
+  dsimp only
+  intro hInv
+  have hCov := hInv.1
+  rcases hCov with h1 | h2 | ⟨hUn, _⟩ | h4
+  · cases h1
+  · cases h2
+  · cases hUn
+  · cases h4
 
 /-! ## 6. O(1) Init-Young STW Non-CSet Full-Scan Flag (`HELIX_REGION_FLAG_YOUNG_FULL_SCAN`)
 

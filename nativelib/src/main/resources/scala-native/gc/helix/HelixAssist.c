@@ -43,7 +43,7 @@ static inline uint32_t assistNormalWorkers(const HelixHeap *heap) {
                               memory_order_acquire)) {
         return 1U;
     }
-    return heap->normalGcThreads > 0 ? (uint32_t)heap->normalGcThreads : 1U;
+    return (uint32_t)HelixHeap_LiveNormalGcThreads(heap);
 }
 
 static bool assistCpuAllowed(HelixHeap *heap, uint64_t nowNs) {
@@ -775,8 +775,8 @@ uint32_t HelixAssist_PaceRedlineSlowPath(HelixHeap *heap, uint32_t maxSlices) {
             GC_MutatorThreadState_Managed) {
         return 0U;
     }
-    if (maxSlices > 32U) {
-        maxSlices = 32U;
+    if (maxSlices > 128U) {
+        maxSlices = 128U;
     }
     const uint64_t paceStartNs = Time_current_nanos();
     const uint64_t paceTimeBudgetNs = 200000ULL; // 200 us hard TTSP-safe cap

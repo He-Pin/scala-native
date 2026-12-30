@@ -1727,18 +1727,19 @@ uint32_t HelixPolicy_ComputeCpuStripeCap(uint32_t effectiveCpuMilli,
 bool HelixPolicy_ShouldRunStwParallelHelpers(uint32_t effectiveCpuMilli,
                                              int normalGcThreads,
                                              int envGcThreads,
-                                             bool heavyRescueOrScrub) {
+                                             bool heavyStwWork) {
     // Law 7: Explicit `GC_HELIX_THREADS > 1` always wins. On `<= 1.0` effective
     // core, waking a helper cannot speed STW and only risks preemption. Between
     // 1.0c and 2.0c with single-thread normal mode, keep lightweight STW phases
-    // inline on the coordinator unless rescuing/scrubbing >= 4 pinned regions.
+    // inline on the coordinator unless the STW phase carries substantial
+    // parallel work (`heavyStwWork`: `workUnits >= 4`).
     if (envGcThreads > 1) {
         return true;
     }
     if (effectiveCpuMilli <= HELIX_CPU_MILLI_PER_CORE) {
         return false;
     }
-    if (!heavyRescueOrScrub && normalGcThreads <= 1 &&
+    if (!heavyStwWork && normalGcThreads <= 1 &&
         effectiveCpuMilli <= 2U * HELIX_CPU_MILLI_PER_CORE) {
         return false;
     }
@@ -1758,6 +1759,92 @@ bool HelixPolicy_ShouldDeferBackgroundOverhead(uint32_t cfsThrottlePermille,
         return false;
     }
     return cfsThrottlePermille > 0U || oversubPenaltyPermille >= 350U;
+}
+
+static inline int helixClampBudgetInt(int v, int lo, int hi) {
+    if (v < lo) {
+        return lo;
+    }
+    if (v > hi) {
+        return hi;
+    }
+    return v;
+}
+
+static inline HelixLiveThreadBudget
+helixSanitizeLiveThreadBudget(const HelixLiveThreadBudget *in) {
+    HelixLiveThreadBudget b;
+    if (in == NULL) {
+        b.resolvedNprocs = 1;
+        b.normalGcThreads = 1;
+        b.chasingGcThreads = 1;
+        b.perfCoreCount = 1;
+        return b;
+    }
+    b.resolvedNprocs = helixClampBudgetInt(in->resolvedNprocs, 1, 64);
+    b.perfCoreCount =
+        helixClampBudgetInt(in->perfCoreCount, 1, b.resolvedNprocs);
+    b.chasingGcThreads = helixClampBudgetInt(in->chasingGcThreads, 1, 64);
+    b.normalGcThreads =
+        helixClampBudgetInt(in->normalGcThreads, 1, b.chasingGcThreads);
+    return b;
+}
+
+bool HelixPolicy_StepLiveThreadBudget(const HelixLiveThreadBudget *current,
+                                      const HelixLiveThreadBudget *target,
+                                      uint32_t *ioScaleUpStreak,
+                                      HelixLiveThreadBudget *outNext) {
+    HelixLiveThreadBudget cur = helixSanitizeLiveThreadBudget(current);
+    HelixLiveThreadBudget tgt = helixSanitizeLiveThreadBudget(target);
+    bool anyDown = (tgt.resolvedNprocs < cur.resolvedNprocs) ||
+                   (tgt.normalGcThreads < cur.normalGcThreads) ||
+                   (tgt.chasingGcThreads < cur.chasingGcThreads) ||
+                   (tgt.perfCoreCount < cur.perfCoreCount);
+    bool anyUp = (tgt.resolvedNprocs > cur.resolvedNprocs) ||
+                 (tgt.normalGcThreads > cur.normalGcThreads) ||
+                 (tgt.chasingGcThreads > cur.chasingGcThreads) ||
+                 (tgt.perfCoreCount > cur.perfCoreCount);
+
+    HelixLiveThreadBudget next = cur;
+    bool scaledUp = false;
+    uint32_t streak = (ioScaleUpStreak != NULL) ? (*ioScaleUpStreak) : 0U;
+
+    if (anyDown) {
+        // Immediate downward attenuation: never oversubscribe a shrunk quota.
+        streak = 0U;
+        next.resolvedNprocs = tgt.resolvedNprocs < cur.resolvedNprocs
+                                  ? tgt.resolvedNprocs
+                                  : cur.resolvedNprocs;
+        next.chasingGcThreads = tgt.chasingGcThreads < cur.chasingGcThreads
+                                    ? tgt.chasingGcThreads
+                                    : cur.chasingGcThreads;
+        next.normalGcThreads = tgt.normalGcThreads < cur.normalGcThreads
+                                   ? tgt.normalGcThreads
+                                   : cur.normalGcThreads;
+        next.perfCoreCount = tgt.perfCoreCount < cur.perfCoreCount
+                                 ? tgt.perfCoreCount
+                                 : cur.perfCoreCount;
+        next = helixSanitizeLiveThreadBudget(&next);
+    } else if (anyUp) {
+        if (streak < UINT32_MAX) {
+            streak++;
+        }
+        if (streak >= HELIX_CPU_SCALE_UP_HYSTERESIS) {
+            streak = 0U;
+            next = tgt;
+            scaledUp = true;
+        }
+    } else {
+        streak = 0U;
+    }
+
+    if (ioScaleUpStreak != NULL) {
+        *ioScaleUpStreak = streak;
+    }
+    if (outNext != NULL) {
+        *outNext = next;
+    }
+    return scaledUp;
 }
 
 uint32_t HelixPolicy_MaxConcurrentCopyAssist(int resolvedNprocs,
@@ -2011,6 +2098,93 @@ size_t HelixPolicy_ComputeEffectiveStwSpecialCount(size_t specialCount,
     size_t fastEquiv =
         fastCapped >> 6; // 64B metadata / 4096B full stack = 1/64
     return unskipped + fastEquiv;
+}
+
+size_t HelixPolicy_ComputeStwYoungDrainUnits(size_t chunkCount,
+                                             bool hasAtLeast32Items,
+                                             size_t arraySlices,
+                                             bool hasDequeWork) {
+    if (chunkCount == 0U && arraySlices == 0U && !hasDequeWork) {
+        return 0U;
+    }
+    if (chunkCount <= 1U && !hasAtLeast32Items && arraySlices == 0U &&
+        !hasDequeWork) {
+        return 1U;
+    }
+    const size_t sat = (size_t)HELIX_MAX_GC_THREADS;
+    size_t raw = chunkCount >= sat ? sat : chunkCount;
+    raw = (arraySlices >= sat - raw) ? sat : (raw + arraySlices);
+    if (raw < 2U) {
+        raw = 2U;
+    }
+    size_t units = (raw > sat / 2U) ? sat : (raw * 2U);
+    if (units < 4U) {
+        units = 4U;
+    }
+    return units;
+}
+
+size_t HelixPolicy_ComputeStwMarkWorkUnits(size_t queueChunks,
+                                           bool hasAtLeast32Items,
+                                           size_t spanUnits,
+                                           size_t arraySlices) {
+    if (queueChunks == 0U && spanUnits == 0U && arraySlices == 0U) {
+        return 0U;
+    }
+    if (queueChunks <= 1U && !hasAtLeast32Items && spanUnits <= 1U &&
+        arraySlices == 0U) {
+        return 1U;
+    }
+    const size_t sat = (size_t)HELIX_MAX_GC_THREADS;
+    size_t raw = queueChunks >= sat ? sat : queueChunks;
+    raw = (spanUnits >= sat - raw) ? sat : (raw + spanUnits);
+    raw = (arraySlices >= sat - raw) ? sat : (raw + arraySlices);
+    if (raw < 2U) {
+        raw = 2U;
+    }
+    size_t units = (raw > sat / 2U) ? sat : (raw * 2U);
+    if (units < 4U) {
+        units = 4U;
+    }
+    return units;
+}
+
+size_t HelixPolicy_ComputeStwOldLvbDrainUnits(size_t chunkCount,
+                                              bool hasAtLeast64Items) {
+    if (chunkCount == 0U) {
+        return 0U;
+    }
+    if (chunkCount == 1U && !hasAtLeast64Items) {
+        return 1U;
+    }
+    const size_t sat = (size_t)HELIX_MAX_GC_THREADS;
+    size_t raw = chunkCount >= sat ? sat : chunkCount;
+    if (raw < 2U) {
+        raw = 2U;
+    }
+    size_t units = (raw > sat / 2U) ? sat : (raw * 2U);
+    if (units < 4U) {
+        units = 4U;
+    }
+    return units;
+}
+
+bool HelixPolicy_ShouldBurstStwRoots(bool explicitBurst, bool scanSpecials,
+                                     size_t effSpecialCount,
+                                     size_t mutatorCount,
+                                     size_t actualStackBytes,
+                                     size_t customBytes, size_t workUnits) {
+    if (explicitBurst) {
+        return true;
+    }
+    if (scanSpecials && effSpecialCount >= 1024U) {
+        return true;
+    }
+    size_t totalBytes = (SIZE_MAX - actualStackBytes < customBytes)
+                            ? SIZE_MAX
+                            : (actualStackBytes + customBytes);
+    return mutatorCount >= 64U || totalBytes >= ((size_t)256U << 10) ||
+           workUnits >= 16U;
 }
 
 static uint32_t helix_climber_score(uint32_t surv, uint32_t promo,
@@ -2509,6 +2683,42 @@ uint32_t HelixPolicy_ChooseNumaBlockShift(size_t regionSize) {
     return shift;
 }
 
+uint32_t HelixPolicy_ChooseNumaBlockShiftForHeap(size_t regionSize,
+                                                 uint32_t maxRegions) {
+    uint32_t shift = HelixPolicy_ChooseNumaBlockShift(regionSize);
+    // Bound total `MPOL_PREFERRED` NUMA block runs to <= 4096 VMAs (< 7% of
+    // Linux default `vm.max_map_count = 65530`) on 1–8 TiB heaps even when
+    // smaller regions are configured.
+    while (shift < HELIX_NUMA_MAX_VMA_BLOCK_SHIFT &&
+           (maxRegions >> shift) > HELIX_NUMA_MAX_VMA_BLOCKS) {
+        shift++;
+    }
+    return shift;
+}
+
+uint8_t HelixPolicy_EncodeNumaDomain(uint32_t node, uint32_t subGroup,
+                                     uint32_t nodeCount) {
+    // Partition the 4-bit domain index [0..15] adaptively between physical
+    // socket/node bits and intra-socket L3/CCX subgroup bits so 2-, 4-, 8-,
+    // and 16-socket hosts never suffer cross-socket domain aliasing.
+    if (nodeCount <= 1U) {
+        return (uint8_t)(subGroup & HELIX_NUMA_DOMAIN_MASK);
+    }
+    if (nodeCount <= 2U) {
+        return (uint8_t)((((node & 1U) << 3) | (subGroup & 7U)) &
+                         HELIX_NUMA_DOMAIN_MASK);
+    }
+    if (nodeCount <= 4U) {
+        return (uint8_t)((((node & 3U) << 2) | (subGroup & 3U)) &
+                         HELIX_NUMA_DOMAIN_MASK);
+    }
+    if (nodeCount <= 8U) {
+        return (uint8_t)((((node & 7U) << 1) | (subGroup & 1U)) &
+                         HELIX_NUMA_DOMAIN_MASK);
+    }
+    return (uint8_t)(node & HELIX_NUMA_DOMAIN_MASK);
+}
+
 uint32_t HelixPolicy_NumaSlotForRegion(uint32_t regionId, uint32_t blockShift,
                                        uint32_t nodeCount) {
     if (nodeCount <= 1U) {
@@ -2519,8 +2729,8 @@ uint32_t HelixPolicy_NumaSlotForRegion(uint32_t regionId, uint32_t blockShift,
     }
     if (blockShift < HELIX_NUMA_MIN_BLOCK_SHIFT) {
         blockShift = HELIX_NUMA_MIN_BLOCK_SHIFT;
-    } else if (blockShift > HELIX_NUMA_MAX_BLOCK_SHIFT) {
-        blockShift = HELIX_NUMA_MAX_BLOCK_SHIFT;
+    } else if (blockShift > HELIX_NUMA_MAX_VMA_BLOCK_SHIFT) {
+        blockShift = HELIX_NUMA_MAX_VMA_BLOCK_SHIFT;
     }
     return (regionId >> blockShift) % nodeCount;
 }
@@ -3157,17 +3367,61 @@ void HelixPolicy_UpdatePulseEnvelope(HelixPulseEnvelope *env,
     } else if (freeHostMemPermille < muzzyBypassFloorPm) {
         env->holdTicks = 0U;
         uint64_t diff = prev - instRateBps;
-        uint64_t keep = (diff <= (UINT64_MAX / 7ULL)) ? ((diff * 7ULL) >> 3)
-                                                      : (diff - (diff >> 3));
-        env->envRateBps = instRateBps + keep;
+        // Exact ceiling eighth-decay (`ceil(diff / 8)`, matching
+        // `HelixElasticPacing.{lean,tla}` across all `uint64_t` with zero
+        // overflow kink at `UINT64_MAX / 7`).
+        uint64_t step = (diff == 0ULL) ? 0ULL : (((diff - 1ULL) >> 3) + 1ULL);
+        env->envRateBps = prev - step;
     } else if (env->holdTicks > 0U) {
         env->holdTicks--;
     } else {
         uint64_t diff = prev - instRateBps;
-        uint64_t keep = (diff <= (UINT64_MAX / 7ULL)) ? ((diff * 7ULL) >> 3)
-                                                      : (diff - (diff >> 3));
-        env->envRateBps = instRateBps + keep;
+        uint64_t step = (diff == 0ULL) ? 0ULL : (((diff - 1ULL) >> 3) + 1ULL);
+        env->envRateBps = prev - step;
     }
+}
+
+static uint64_t helixMulDiv64ExactLtDenom(uint64_t a, uint64_t b, uint64_t d) {
+    if (a == 0ULL || b == 0ULL) {
+        return 0ULL;
+    }
+    if ((a | b) <= 0xFFFFFFFFULL) {
+        return (a * b) / d;
+    }
+#if defined(__SIZEOF_INT128__)
+    return (uint64_t)(((__uint128_t)a * (__uint128_t)b) / (__uint128_t)d);
+#else
+    if (a <= (UINT64_MAX / b)) {
+        return (a * b) / d;
+    }
+    // Portable exact 64x64 -> 128-bit multiply followed by 128 / 64 restoring
+    // binary division (precondition: `0 < b < d`, so `hi < d` and the exact
+    // quotient fits in `uint64_t` with zero overflow on 32-bit ILP32 / MSVC).
+    uint64_t aLo = a & 0xFFFFFFFFULL;
+    uint64_t aHi = a >> 32;
+    uint64_t bLo = b & 0xFFFFFFFFULL;
+    uint64_t bHi = b >> 32;
+    uint64_t p0 = aLo * bLo;
+    uint64_t p1 = aLo * bHi;
+    uint64_t p2 = aHi * bLo;
+    uint64_t p3 = aHi * bHi;
+    uint64_t mid = (p0 >> 32) + (p1 & 0xFFFFFFFFULL) + (p2 & 0xFFFFFFFFULL);
+    uint64_t lo = (p0 & 0xFFFFFFFFULL) | (mid << 32);
+    uint64_t hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+    uint64_t rem = hi;
+    uint64_t quot = 0ULL;
+    for (unsigned bit = 0U; bit < 64U; bit++) {
+        uint64_t carry = rem >> 63;
+        rem = (rem << 1) | (lo >> 63);
+        lo <<= 1;
+        quot <<= 1;
+        if (carry != 0ULL || rem >= d) {
+            rem -= d;
+            quot |= 1ULL;
+        }
+    }
+    return quot;
+#endif
 }
 
 uint32_t HelixPolicy_RollingMax4U32(uint32_t s0, uint32_t s1, uint32_t s2,
@@ -3205,10 +3459,7 @@ uint32_t HelixPolicy_ComputeMemBalancerBaseRegions(
         radicand = UINT64_MAX;
     } else {
         uint64_t term1 = liveSq * q;
-        uint64_t term2 = (r == 0ULL) ? 0ULL
-                                     : ((liveSq <= (UINT64_MAX / r))
-                                            ? ((liveSq * r) / denom)
-                                            : ((liveSq / denom) * r));
+        uint64_t term2 = helixMulDiv64ExactLtDenom(liveSq, r, denom);
         radicand = (UINT64_MAX - term1 < term2) ? UINT64_MAX : (term1 + term2);
     }
     uint64_t sqrtHeadroom = HelixPolicy_Isqrt64(radicand);
@@ -3446,30 +3697,85 @@ uint64_t HelixPolicy_ComputeStallInclusiveTcpWorkNs(
 uint32_t HelixPolicy_ComputeRedlinePaceSlices(size_t allocBytes, uint32_t freeR,
                                               uint32_t reserveR,
                                               uint32_t consMarkPermille) {
-    // Byte-proportional Redline slow-path assist slice count in [1..32]:
-    // scales base slices in 32 KiB work units [1..16] (covering both TLAB
-    // refills 16-256 KiB and Humongous allocations >= 512 KiB without early
-    // saturation at 128 KiB), then doubles up to 32 in deep Redline
-    // (`freeR <= 1.5 * reserveR`) or high consumption-to-mark ratio
-    // (`consMark >= 750` permille). Runtime callers additionally enforce a hard
-    // 200 us per-call wall-time cap so multi-slice pacing stays TTSP-safe.
+    // Byte-proportional Redline slow-path assist slice count in [1..128]:
+    // - For <= 512 KiB (TLAB refills 16-256 KiB and sub-512 KiB allocations):
+    //   exact 32 KiB work units in [1..16] (doubled to [2..32] in deep
+    //   Redline or high consMark >= 750 permille).
+    // - For > 512 KiB (Humongous allocations 1 MiB..24.5+ MiB):
+    //   +1 base slice per 512 KiB above 512 KiB up to 64 base / 128 deep
+    //   slices, so 1000% Humongous bursts cannot bypass Redline backpressure
+    //   via early saturation at 512 KiB.
+    // Runtime callers (`HelixAssist_PaceRedlineSlowPath`) additionally enforce
+    // a hard 200 us per-call wall-time cap and TTSP/STW preemption checks so
+    // multi-slice pacing stays strictly TTSP-safe.
     uint64_t bytes64 = (uint64_t)allocBytes;
-    uint64_t units = (bytes64 <= (UINT64_MAX - 32767ULL))
-                         ? ((bytes64 + 32767ULL) >> 15)
-                         : 16ULL;
-    if (units < 1ULL) {
-        units = 1ULL;
-    } else if (units > 16ULL) {
-        units = 16ULL;
+    uint64_t units;
+    if (bytes64 <= 524288ULL) {
+        units = (bytes64 + 32767ULL) >> 15;
+        if (units < 1ULL) {
+            units = 1ULL;
+        }
+    } else {
+        uint64_t excess = bytes64 - 524288ULL;
+        uint64_t extra = (excess <= (UINT64_MAX - 524287ULL))
+                             ? ((excess + 524287ULL) >> 19)
+                             : 48ULL;
+        if (extra > 48ULL) {
+            extra = 48ULL;
+        }
+        units = 16ULL + extra;
     }
     uint64_t deepThresh = (uint64_t)reserveR + ((uint64_t)reserveR >> 1);
     bool deepOrHeavy =
         ((uint64_t)freeR <= deepThresh) || (consMarkPermille >= 750U);
     uint64_t slices = deepOrHeavy ? (units << 1) : units;
-    if (slices > 32ULL) {
-        slices = 32ULL;
+    if (slices > 128ULL) {
+        slices = 128ULL;
     }
     return (uint32_t)slices;
+}
+
+uint32_t HelixPolicy_ComputeProactiveYoungGrowStep(uint32_t committed,
+                                                   uint32_t nextSoftMax,
+                                                   size_t regionSize) {
+    // Post-Young proactive expansion step bounded to [4, 1024] regions:
+    // preserves the 256 MiB burst floor on small/medium heaps while scaling as
+    // `committed / 8` (+12.5% per Young GC, capped at 1024 regions to keep
+    // `regionLock` hold time bounded) so 1 TiB..8 TiB heaps converge in <= 8
+    // cycles under a 1000% square-wave burst instead of creeping at 4 regions.
+    if (nextSoftMax <= committed || regionSize == 0U) {
+        return 0U;
+    }
+    uint32_t want = nextSoftMax - committed;
+    uint64_t burstFloor64 =
+        HELIX_PROACTIVE_YOUNG_GROW_FLOOR_BYTES / (uint64_t)regionSize;
+    uint64_t propStep64 = (uint64_t)committed >> 3;
+    uint64_t step64 = burstFloor64 > propStep64 ? burstFloor64 : propStep64;
+    if (step64 < (uint64_t)HELIX_PROACTIVE_YOUNG_GROW_MIN_REGIONS) {
+        step64 = (uint64_t)HELIX_PROACTIVE_YOUNG_GROW_MIN_REGIONS;
+    } else if (step64 > (uint64_t)HELIX_PROACTIVE_YOUNG_GROW_MAX_REGIONS) {
+        step64 = (uint64_t)HELIX_PROACTIVE_YOUNG_GROW_MAX_REGIONS;
+    }
+    uint32_t maxStep = (uint32_t)step64;
+    return want < maxStep ? want : maxStep;
+}
+
+uint32_t HelixPolicy_ComputeProgressBudget(uint32_t activeStripes,
+                                           uint32_t effectiveProcs) {
+    // Global `reclaimProgressEpoch` forward-progress stall budget in [64..512]:
+    // preserves exact 64 on <= 32-core hosts while scaling smoothly to 512 on
+    // 256-core servers so contended mutators never falsely escalate to Full STW
+    // while concurrent GC is making steady reclaim progress, yet genuine OOM
+    // remains strictly finitely bounded.
+    uint64_t procBudget = (uint64_t)effectiveProcs * 2ULL;
+    uint64_t stripeBudget = (uint64_t)activeStripes * 8ULL;
+    uint64_t budget = procBudget > stripeBudget ? procBudget : stripeBudget;
+    if (budget < 64ULL) {
+        budget = 64ULL;
+    } else if (budget > 512ULL) {
+        budget = 512ULL;
+    }
+    return (uint32_t)budget;
 }
 
 uint32_t HelixPolicy_ComputeEffectiveOldLivePermille(

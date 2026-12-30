@@ -1123,6 +1123,13 @@ helix_maybePaceRedlineRefillEx(HelixHeap *heap, size_t allocBytes,
     }
 }
 
+static inline uint32_t helix_computeProgressBudget(const HelixHeap *heap) {
+    uint32_t stripes = atomic_load_explicit(&heap->activeYoungPool.stripeCount,
+                                            memory_order_acquire);
+    uint32_t procs = (uint32_t)HelixHeap_LiveResolvedNprocs(heap);
+    return HelixPolicy_ComputeProgressBudget(stripes, procs);
+}
+
 static inline HelixAllocEscalationAction
 helix_chooseAllocEscalation(const HelixHeap *heap, uint32_t *ioStalls,
                             uint32_t *ioAttempt, uint64_t *ioLastReclaimEpoch,
@@ -2407,7 +2414,7 @@ static void *allocRawMemoryExBody(HelixHeap *heap, size_t alignedSize,
         uint64_t humEntryOldTarget = helix_computeEntryOldTarget(heap);
         uint64_t humLastReclaimEpoch = atomic_load_explicit(
             &heap->reclaimProgressEpoch, memory_order_acquire);
-        uint32_t humProgressBudget = 64U;
+        uint32_t humProgressBudget = helix_computeProgressBudget(heap);
         // Before any memory is claimed: a collection that starts in here has
         // no way to see a block that only this C frame knows about.
         HelixCollector_CheckTriggers(heap);
@@ -2749,7 +2756,7 @@ static void *allocRawMemoryExBody(HelixHeap *heap, size_t alignedSize,
         uint64_t medEntryOldTarget = helix_computeEntryOldTarget(heap);
         uint64_t medLastReclaimEpoch = atomic_load_explicit(
             &heap->reclaimProgressEpoch, memory_order_acquire);
-        uint32_t medProgressBudget = 64U;
+        uint32_t medProgressBudget = helix_computeProgressBudget(heap);
         uint64_t medDeadlineNs = 0ULL;
         bool medDeadlineArmed = false;
         HelixCollector_CheckTriggers(heap);
@@ -2991,7 +2998,7 @@ static void *allocRawMemoryExBody(HelixHeap *heap, size_t alignedSize,
     uint64_t smallEntryOldTarget = helix_computeEntryOldTarget(heap);
     uint64_t smallLastReclaimEpoch =
         atomic_load_explicit(&heap->reclaimProgressEpoch, memory_order_acquire);
-    uint32_t smallProgressBudget = 64U;
+    uint32_t smallProgressBudget = helix_computeProgressBudget(heap);
     uint64_t smallDeadlineNs = 0ULL;
     bool smallDeadlineArmed = false;
     HelixCollector_CheckTriggers(heap);
@@ -3375,7 +3382,7 @@ static void *allocPinnedMemoryBody(HelixHeap *heap, size_t alignedSize,
     uint64_t pinEntryOldTarget = helix_computeEntryOldTarget(heap);
     uint64_t pinLastReclaimEpoch =
         atomic_load_explicit(&heap->reclaimProgressEpoch, memory_order_acquire);
-    uint32_t pinProgressBudget = 64U;
+    uint32_t pinProgressBudget = helix_computeProgressBudget(heap);
     uint64_t pinDeadlineNs = 0ULL;
     bool pinDeadlineArmed = false;
     HelixCollector_CheckTriggers(heap);
@@ -3913,7 +3920,7 @@ static void *allocRawPtrBoxMemoryBody(HelixHeap *heap, size_t alignedSize,
     uint64_t rawEntryOldTarget = helix_computeEntryOldTarget(heap);
     uint64_t rawLastReclaimEpoch =
         atomic_load_explicit(&heap->reclaimProgressEpoch, memory_order_acquire);
-    uint32_t rawProgressBudget = 64U;
+    uint32_t rawProgressBudget = helix_computeProgressBudget(heap);
     uint64_t rawDeadlineNs = 0ULL;
     bool rawDeadlineArmed = false;
     HelixCollector_CheckTriggers(heap);

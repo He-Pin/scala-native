@@ -39,16 +39,25 @@
 //     as cards are consumed and unconditionally cleared per reclaimed region).
 //   - Owned exclusively by Young GC workers outside STW during Young evac.
 //
-// oldGroupCardSnapshot (idle Old-Group-g scan buffer):
+// oldGroupCardSnapshot (idle Old-Group-g scan buffer, 3-state 1C+ protocol):
 //   - Zero-invariant outside active Old Group-g evacuation (swapped from
 //     cardTable at Init-Group-g STW via
-//     helixSwapCardTableWithOldGroupSnapshotSTW, merged & cleared by
+//     helixSwapCardTableWithOldGroupSnapshotSTW, cleared by
 //     helix_workerOldMergeCards after Finish-Group-g STW, and cleared per
 //     reclaimed region in HelixHeap_ClearRegionMetadata).
-//   - Receives To-Space copy card marks during Old Phase 4.2 worker evac and
-//     Phase 4.3b LVB drain.
-//   - Read-only union-scanned by preemptive Young GCs alongside cardSnapshot
-//     (Young GC clears ONLY cardSnapshot, never oldGroupCardSnapshot).
+//   - Receives To-Space copy card marks during Old Phase 4.2 worker evac
+//     (and if `oldGroupSnapYoungConsumed` is already true, Phase 4.2 copies
+//     dual-mark active `cardTable` via `CAS(0 -> 2)`). Once Phase 4.3 starts
+//     (`oldGroupPhase43Started == true`), late copies mark ONLY `cardTable`
+//     via `CAS(0 -> 2)`, giving Phase 4.3 workers single-writer ownership to
+//     prune pure-Old (`!sawYoungTarget`) cards back to `CLEAN` when
+//     `!oldGroupSnapYoungConsumed`.
+//   - Read-only union-scanned AT MOST ONCE per Group `g` by the first
+//     preemptive Young GC (`csetCount > 0`, which sets
+//     `oldGroupSnapYoungConsumed = true` inside Finish-Young STW); subsequent
+//     preemptive Young GCs #2..K skip `oldGroupCardSnapshot`, and
+//     `workerOldMergeCards` zeroes `oldGroupCardSnapshot` without merging it
+//     into `cardTable` whenever `oldGroupSnapYoungConsumed == true`.
 //
 // oldDeltaCards & oldGroupDeltaSnap (double-buffered Old GC delta card tables):
 //   - `oldDeltaCards` receives unrouted Old-to-Old delta marks from mutators
@@ -345,6 +354,23 @@ static inline void markCardsInByteTable(HelixHeap *heap, uint8_t *table,
     for (size_t c = firstCard; c <= lastCard; c++) {
         atomic_store_explicit((_Atomic(uint8_t) *)&table[c], 1,
                               memory_order_release);
+    }
+}
+
+static inline void markCardsYoungOnlyInByteTable(HelixHeap *heap,
+                                                 uint8_t *table,
+                                                 uintptr_t startAddr,
+                                                 size_t sizeBytes) {
+    if (sizeBytes == 0 || !HelixHeap_ContainsAddr(heap, startAddr))
+        return;
+    uintptr_t endAddr = startAddr + sizeBytes - 1U;
+    if (endAddr >= heap->heapBase + heap->heapMaxBytes) {
+        endAddr = heap->heapBase + heap->heapMaxBytes - 1U;
+    }
+    size_t firstCard = HelixHeap_CardIndex(heap, startAddr);
+    size_t lastCard = HelixHeap_CardIndex(heap, endAddr);
+    for (size_t c = firstCard; c <= lastCard; c++) {
+        HelixBarrier_MarkCardYoungOnly(table, c);
     }
 }
 
@@ -1253,6 +1279,7 @@ static inline void helix_leaveUnmanagedForGcWork(bool switched) {
 HELIX_INTERNAL void helix_workerYoungWeakProc(HelixHeap *heap);
 HELIX_INTERNAL void helix_processYoungWeakSlotsSTW(HelixHeap *heap);
 HELIX_INTERNAL void helix_workerYoungEvac(HelixHeap *heap, int workerId);
+HELIX_INTERNAL void helix_workerStwYoungDrain(HelixHeap *heap, int workerId);
 HELIX_INTERNAL bool helix_assistYoungWorkChunk(HelixHeap *heap);
 HELIX_INTERNAL bool helix_collectYoungImpl(HelixHeap *heap,
                                            bool callerIsMutator,
@@ -1302,7 +1329,7 @@ HELIX_INTERNAL void helix_updateOldTriggerAfterMajorGC(HelixHeap *heap,
                                                        bool forOldGcCompletion);
 HELIX_INTERNAL void helix_workerOldEvacGroup(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId);
-HELIX_INTERNAL void helix_workerOldDrainLvbCopies(HelixHeap *heap,
+HELIX_INTERNAL void helix_workerOldDrainLvbCopies(HelixHeap *heap, int workerId,
                                                   bool isConcurrent);
 HELIX_INTERNAL void helix_workerOldMergeCards(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void helix_workerOldPreclearMetadata(HelixHeap *heap,

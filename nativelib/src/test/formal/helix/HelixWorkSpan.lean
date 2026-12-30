@@ -424,4 +424,165 @@ theorem helix_twoGear_12gb_over_decomposed :
     humongousCards / fineBatch = 512 := by
   decide
 
+/-! ## 4. High-Concurrency STW Window-B, Final-Mark & Root-Scan Parallel Scaling -/
+
+def stwMaxThreads : Nat := 64
+
+/-- Pure 1:1 mirror of `HelixPolicy_ComputeStwYoungDrainUnits`:
+    - Empty Window-B queues (`chunks = 0, slices = 0, deque = false`) => `0` (skip drain).
+    - Micro Window-B (`chunks ≤ 1, hasAtLeast32 = false, slices = 0, deque = false`) => `1` (inline).
+    - Substantial Window-B (`≥ 32` items, `≥ 2` chunks, array slices, or deque work) =>
+      `min(64, max(4, 2 * min(64, chunks + slices)))`. -/
+def computeStwYoungDrainUnits (chunkCount : Nat) (hasAtLeast32 : Bool)
+    (arraySlices : Nat) (hasDequeWork : Bool) : Nat :=
+  if chunkCount = 0 ∧ arraySlices = 0 ∧ hasDequeWork = false then 0
+  else if chunkCount ≤ 1 ∧ hasAtLeast32 = false ∧ arraySlices = 0 ∧ hasDequeWork = false then 1
+  else
+    let raw := max 2 (min stwMaxThreads (chunkCount + arraySlices))
+    min stwMaxThreads (max 4 (raw * 2))
+
+/-- Pure 1:1 mirror of `HelixPolicy_ComputeStwMarkWorkUnits`:
+    Eliminates the legacy `< 4` chunks (`≤ 768` SATB roots) serial cliff in Final-Mark STW
+    while keeping tiny `< 32`-item pauses inline (`1`). -/
+def computeStwMarkWorkUnits (queueChunks : Nat) (hasAtLeast32 : Bool)
+    (spanUnits : Nat) (arraySlices : Nat) : Nat :=
+  if queueChunks = 0 ∧ spanUnits = 0 ∧ arraySlices = 0 then 0
+  else if queueChunks ≤ 1 ∧ hasAtLeast32 = false ∧ spanUnits ≤ 1 ∧ arraySlices = 0 then 1
+  else
+    let raw := max 2 (min stwMaxThreads (queueChunks + spanUnits + arraySlices))
+    min stwMaxThreads (max 4 (raw * 2))
+
+/-- Pure 1:1 mirror of `HelixPolicy_ComputeStwOldLvbDrainUnits` (Finish-Group-g STW). -/
+def computeStwOldLvbDrainUnits (chunkCount : Nat) (hasAtLeast64 : Bool) : Nat :=
+  if chunkCount = 0 then 0
+  else if chunkCount = 1 ∧ hasAtLeast64 = false then 1
+  else
+    let raw := max 2 (min stwMaxThreads chunkCount)
+    min stwMaxThreads (max 4 (raw * 2))
+
+/-- Pure 1:1 mirror of `HelixPolicy_ShouldBurstStwRoots`:
+    Bursts STW root scan to all idle hardware cores when explicit burst is requested,
+    or effective specials `≥ 1024`, or OS mutator threads `≥ 64`, or scanned stack+custom
+    bytes `≥ 256 KiB`, or `workUnits ≥ 16`. -/
+def shouldBurstStwRoots (explicitBurst scanSpecials : Bool)
+    (effSpecialCount mutatorCount actualStackBytes customBytes workUnits : Nat) : Bool :=
+  explicitBurst ||
+  (scanSpecials && decide (effSpecialCount ≥ 1024)) ||
+  decide (mutatorCount ≥ 64) ||
+  decide (actualStackBytes + customBytes ≥ 262144) ||
+  decide (workUnits ≥ 16)
+
+theorem stwYoungDrainUnits_bounds (c a : Nat) (h32 hd : Bool) :
+    computeStwYoungDrainUnits c h32 a hd ≤ stwMaxThreads ∧
+    (c = 0 → a = 0 → hd = false → computeStwYoungDrainUnits c h32 a hd = 0) ∧
+    (c ≤ 1 → h32 = false → a = 0 → hd = false → computeStwYoungDrainUnits c h32 a hd ≤ 1) ∧
+    (2 ≤ c → 4 ≤ computeStwYoungDrainUnits c h32 a hd) := by
+  unfold computeStwYoungDrainUnits stwMaxThreads
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · by_cases h0 : c = 0 ∧ a = 0 ∧ hd = false
+    · rw [if_pos h0]; omega
+    · rw [if_neg h0]
+      by_cases h1 : c ≤ 1 ∧ h32 = false ∧ a = 0 ∧ hd = false
+      · rw [if_pos h1]; omega
+      · rw [if_neg h1]; dsimp only; omega
+  · intro hc ha hhd
+    have h0 : c = 0 ∧ a = 0 ∧ hd = false := ⟨hc, ha, hhd⟩
+    rw [if_pos h0]
+  · intro hc hh32 ha hhd
+    by_cases h0 : c = 0 ∧ a = 0 ∧ hd = false
+    · rw [if_pos h0]; omega
+    · rw [if_neg h0]
+      have h1 : c ≤ 1 ∧ h32 = false ∧ a = 0 ∧ hd = false := ⟨hc, hh32, ha, hhd⟩
+      rw [if_pos h1]; omega
+  · intro hc2
+    have h0 : ¬(c = 0 ∧ a = 0 ∧ hd = false) := by intro h; omega
+    have h1 : ¬(c ≤ 1 ∧ h32 = false ∧ a = 0 ∧ hd = false) := by intro h; omega
+    rw [if_neg h0, if_neg h1]; dsimp only; omega
+
+theorem stwMarkWorkUnits_bounds_and_no_serial_cliff (q s a : Nat) (h32 : Bool) :
+    computeStwMarkWorkUnits q h32 s a ≤ stwMaxThreads ∧
+    (q = 0 → s = 0 → a = 0 → computeStwMarkWorkUnits q h32 s a = 0) ∧
+    (q ≤ 1 → h32 = false → s ≤ 1 → a = 0 → computeStwMarkWorkUnits q h32 s a ≤ 1) ∧
+    (2 ≤ q → 4 ≤ computeStwMarkWorkUnits q h32 s a) ∧
+    (h32 = true → 1 ≤ q → 4 ≤ computeStwMarkWorkUnits q h32 s a) := by
+  unfold computeStwMarkWorkUnits stwMaxThreads
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · by_cases h0 : q = 0 ∧ s = 0 ∧ a = 0
+    · rw [if_pos h0]; omega
+    · rw [if_neg h0]
+      by_cases h1 : q ≤ 1 ∧ h32 = false ∧ s ≤ 1 ∧ a = 0
+      · rw [if_pos h1]; omega
+      · rw [if_neg h1]; dsimp only; omega
+  · intro hq hs ha
+    rw [if_pos ⟨hq, hs, ha⟩]
+  · intro hq hh32 hs ha
+    by_cases h0 : q = 0 ∧ s = 0 ∧ a = 0
+    · rw [if_pos h0]; omega
+    · rw [if_neg h0]
+      rw [if_pos ⟨hq, hh32, hs, ha⟩]; omega
+  · intro hq2
+    have h0 : ¬(q = 0 ∧ s = 0 ∧ a = 0) := by intro h; omega
+    have h1 : ¬(q ≤ 1 ∧ h32 = false ∧ s ≤ 1 ∧ a = 0) := by intro h; omega
+    rw [if_neg h0, if_neg h1]; dsimp only; omega
+  · intro hh32 hq1
+    have h0 : ¬(q = 0 ∧ s = 0 ∧ a = 0) := by intro h; omega
+    have h1 : ¬(q ≤ 1 ∧ h32 = false ∧ s ≤ 1 ∧ a = 0) := by intro h; simp [hh32] at h
+    rw [if_neg h0, if_neg h1]; dsimp only; omega
+
+theorem stwOldLvbDrainUnits_bounds (c : Nat) (h64 : Bool) :
+    computeStwOldLvbDrainUnits c h64 ≤ stwMaxThreads ∧
+    (c = 0 → computeStwOldLvbDrainUnits c h64 = 0) ∧
+    (c = 1 → h64 = false → computeStwOldLvbDrainUnits c h64 = 1) ∧
+    (c = 1 → h64 = true → computeStwOldLvbDrainUnits c h64 = 4) ∧
+    (2 ≤ c → 4 ≤ computeStwOldLvbDrainUnits c h64) := by
+  unfold computeStwOldLvbDrainUnits stwMaxThreads
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · by_cases h0 : c = 0
+    · rw [if_pos h0]; omega
+    · rw [if_neg h0]
+      by_cases h1 : c = 1 ∧ h64 = false
+      · rw [if_pos h1]; omega
+      · rw [if_neg h1]; dsimp only; omega
+  · intro h0; rw [if_pos h0]
+  · intro hc hh64
+    have h0 : ¬(c = 0) := by omega
+    rw [if_neg h0, if_pos ⟨hc, hh64⟩]
+  · intro hc hh64
+    have h0 : ¬(c = 0) := by omega
+    have h1 : ¬(c = 1 ∧ h64 = false) := by intro h; simp [hh64] at h
+    rw [if_neg h0, if_neg h1, hc]
+    decide
+  · intro hc2
+    have h0 : ¬(c = 0) := by omega
+    have h1 : ¬(c = 1 ∧ h64 = false) := by intro h; omega
+    rw [if_neg h0, if_neg h1]; dsimp only; omega
+
+/-- End-to-end Brent makespan guarantee for parallel STW Window-B / Final-Mark /
+    Finish-Group drain across `P` idle hardware cores (`S`-bounded steal quanta). -/
+theorem stw_parallel_drain_brent_guarantee {P S : Nat} {tasks finalLoads : List Nat}
+    (hP : 0 < P)
+    (hsch : Schedule S (List.replicate P 0) tasks finalLoads)
+    (hover : 4 * P * S ≤ sumList tasks) :
+    4 * P * maxList finalLoads ≤ 5 * sumList tasks :=
+  over_decomposition_efficiency hP hsch hover
+
+/-- Constructive high-concurrency (`c = 256..2048`) witness:
+    1) Legacy `< 4`-chunk Final-Mark gate left `c = 512` (`3` chunks = `65,536` objs)
+       single-threaded (`1` core), whereas `computeStwMarkWorkUnits` dispatches `6` units
+       (bursting to all cores at `c = 2048` with `18` units).
+    2) Legacy `Finish-Young` and `Finish-Group` drained `c = 2048` (`8` chunks) on `1` core,
+       whereas `computeStwYoungDrainUnits` / `computeStwOldLvbDrainUnits` dispatch `16` units.
+    3) High-mutator STW root scans (`mutatorCount = 256`, `8 MiB` stacks) burst to all idle
+       cores while quiet `10`-thread `http4s` (`64 KiB` stacks) stays non-burst. -/
+theorem stw_high_concurrency_c2048_witness :
+    computeStwMarkWorkUnits 3 true 0 0 = 6 ∧
+    computeStwMarkWorkUnits 9 true 0 0 = 18 ∧
+    computeStwYoungDrainUnits 8 true 0 false = 16 ∧
+    computeStwOldLvbDrainUnits 8 true = 16 ∧
+    computeStwYoungDrainUnits 0 false 0 false = 0 ∧
+    computeStwYoungDrainUnits 1 false 0 false = 1 ∧
+    shouldBurstStwRoots false true 0 256 8388608 0 64 = true ∧
+    shouldBurstStwRoots false true 0 10 65536 40960 1 = false := by
+  decide
+
 end HelixWorkSpan

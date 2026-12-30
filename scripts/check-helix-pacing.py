@@ -493,6 +493,24 @@ def _load_helix_policy_lib() -> Tuple[ctypes.CDLL, str]:
         ctypes.POINTER(ctypes.c_uint64),
     ]
     lib.HelixPolicy_UpdateYoungSurvivalMetricsElastic.restype = None
+    lib.HelixPolicy_ComputeRedlinePaceSlices.argtypes = [
+        ctypes.c_size_t,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    lib.HelixPolicy_ComputeRedlinePaceSlices.restype = ctypes.c_uint32
+    lib.HelixPolicy_ComputeProactiveYoungGrowStep.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_size_t,
+    ]
+    lib.HelixPolicy_ComputeProactiveYoungGrowStep.restype = ctypes.c_uint32
+    lib.HelixPolicy_ComputeProgressBudget.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    lib.HelixPolicy_ComputeProgressBudget.restype = ctypes.c_uint32
 
     lib.HelixPolicy_ComputeNextTenuringThreshold.argtypes = [
         ctypes.POINTER(_HelixTenuringInputC)
@@ -3001,6 +3019,30 @@ def run_gate_b_scenarios() -> None:
             ctypes.byref(peak_c),
         )
     assert peak_c.value <= 130, f"S11 scar healing too slow after 4 clean cycles: {peak_c.value}"
+    # Scenario 11b: 1000% (10x) square-wave hardening (TB proactive growth,
+    # Humongous Redline pacing separation, and 256-core progressBudget scaling):
+    tb_comm = 4096
+    for _ in range(6):
+        tb_comm += int(
+            _POLICY_LIB.HelixPolicy_ComputeProactiveYoungGrowStep(
+                tb_comm, 8192, 128 << 20
+            )
+        )
+    assert tb_comm == 8192, f"S11b 1TiB proactive growth failed to converge in 6 steps: {tb_comm}"
+    assert int(_POLICY_LIB.HelixPolicy_ComputeProactiveYoungGrowStep(256, 1024, 1 << 20)) == 256
+    assert int(_POLICY_LIB.HelixPolicy_ComputeProactiveYoungGrowStep(16384, 32768, 128 << 20)) == 1024
+    assert int(_POLICY_LIB.HelixPolicy_ComputeRedlinePaceSlices(524288, 16, 8, 250)) == 16
+    assert int(_POLICY_LIB.HelixPolicy_ComputeRedlinePaceSlices(524288, 10, 8, 250)) == 32
+    assert int(_POLICY_LIB.HelixPolicy_ComputeRedlinePaceSlices(1 << 20, 16, 8, 250)) == 17
+    assert int(_POLICY_LIB.HelixPolicy_ComputeRedlinePaceSlices(16 << 20, 16, 8, 250)) == 47
+    assert int(_POLICY_LIB.HelixPolicy_ComputeRedlinePaceSlices(16 << 20, 10, 8, 250)) == 94
+    assert int(_POLICY_LIB.HelixPolicy_ComputeRedlinePaceSlices(32 << 20, 10, 8, 250)) == 128
+    assert int(_POLICY_LIB.HelixPolicy_ComputeProgressBudget(1, 1)) == 64
+    assert int(_POLICY_LIB.HelixPolicy_ComputeProgressBudget(8, 32)) == 64
+    assert int(_POLICY_LIB.HelixPolicy_ComputeProgressBudget(16, 64)) == 128
+    assert int(_POLICY_LIB.HelixPolicy_ComputeProgressBudget(16, 128)) == 256
+    assert int(_POLICY_LIB.HelixPolicy_ComputeProgressBudget(16, 256)) == 512
+    assert int(_POLICY_LIB.HelixPolicy_ComputeProgressBudget(16, 1024)) == 512
 
     # Scenario 12: A heap being filled (nearly everything survives) promotes on
     # the first copy, and stops doing so once survival drops.

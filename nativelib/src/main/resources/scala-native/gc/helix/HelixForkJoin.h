@@ -43,8 +43,10 @@
 //   `nativelib/src/test/formal/helix/genmc/forkjoin_split_dpor.c`.
 
 #define HELIX_FJ_MAX_SLOTS 64
+#ifndef HELIX_NUMA_MAX_DOMAINS
 #define HELIX_NUMA_MAX_DOMAINS 16U
 #define HELIX_NUMA_DOMAIN_MASK (HELIX_NUMA_MAX_DOMAINS - 1U)
+#endif
 
 _Static_assert(HELIX_MAX_GC_THREADS <= HELIX_FJ_MAX_SLOTS,
                "HELIX_FJ_MAX_SLOTS (64) must cover 1 coordinator + "

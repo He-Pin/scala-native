@@ -767,7 +767,7 @@ static void verifyPrintSlotDiag(HelixHeap *heap, const VerifyGraphCtx *gctx,
         "dstCset=%u dstFlags=0x%x dstPermPin=%u dstCycPin=%u dstTams=0x%llx "
         "dstTop=0x%llx dstAlloc=%d dstLive=%d th=0x%llx | oldBmValid=%d "
         "oldReclEver=%d youngGc=%llu oldGc=%llu fullGc=%llu oldAct=%d "
-        "oldMark=%d oldGrp=%d\n",
+        "oldMark=%d oldGrp=%d snapCons=%d\n",
         clsName, srcR, (int)gctx->srcState,
         sr ? (unsigned)heap->csetTable[srcR] : 99U,
         sr ? (unsigned)atomic_load_explicit(&sr->regionFlags,
@@ -831,6 +831,8 @@ static void verifyPrintSlotDiag(HelixHeap *heap, const VerifyGraphCtx *gctx,
         (int)atomic_load_explicit(&heap->oldMarkingActive,
                                   memory_order_relaxed),
         (int)atomic_load_explicit(&heap->oldGroupEvacActive,
+                                  memory_order_relaxed),
+        (int)atomic_load_explicit(&heap->oldGroupSnapYoungConsumed,
                                   memory_order_relaxed));
 }
 
@@ -1079,6 +1081,8 @@ static void verifySlotVisitor(HelixHeap *heap, void *slot, bool isWideSlot,
         if (!dirty &&
             atomic_load_explicit(&heap->oldGroupEvacActive,
                                  memory_order_acquire) &&
+            !atomic_load_explicit(&heap->oldGroupSnapYoungConsumed,
+                                  memory_order_acquire) &&
             HelixHeap_HasOldMetadata(heap) &&
             heap->oldGroupCardSnapshot != NULL) {
             dirty = (heap->oldGroupCardSnapshot[srcCard] != HELIX_CARD_CLEAN);

@@ -301,6 +301,7 @@ def run_tier(
         "rss_after_json_mb": 0.0,
         "rss_peak_mb": 0.0,
         "rss_steady_drift_mb": 0.0,
+        "stats_exists": False,
         "stw_cnt": 0,
         "stw_p99": 0.0,
         "stw_max": 0.0,
@@ -473,6 +474,7 @@ def run_tier(
         gc = parse_gc_stats_csv(csv_path, gc_kind)
     except OSError:
         gc = parse_gc_stats_csv(Path("/nonexistent"), gc_kind)
+    metrics["stats_exists"] = bool(gc.get("exists", False))
     metrics["stw_cnt"] = gc["stw_events"]
     metrics["stw_p99"] = gc["p99_stw_ms"]
     metrics["stw_max"] = gc["max_stw_ms"]
@@ -538,6 +540,7 @@ def _skip_row(gc_kind, heap_sz, cache_sz, tool_name="http_load_bench"):
         "rss_after_json_mb": 0.0,
         "rss_peak_mb": 0.0,
         "rss_steady_drift_mb": 0.0,
+        "stats_exists": False,
         "stw_cnt": 0,
         "stw_p99": 0.0,
         "stw_max": 0.0,
@@ -589,6 +592,7 @@ def _aggregate_abba_rows(rows, gc_kind, max_stw_ms):
     first["rss_after_json_mb"] = round(statistics.median([r["rss_after_json_mb"] for r in rows]), 2)
     first["rss_peak_mb"] = round(max(r["rss_peak_mb"] for r in rows), 2)
     first["rss_steady_drift_mb"] = round(statistics.median([r["rss_steady_drift_mb"] for r in rows]), 2)
+    first["stats_exists"] = all(r.get("stats_exists", False) for r in rows)
     first["stw_cnt"] = sum(r["stw_cnt"] for r in rows)
     first["stw_p99"] = round(statistics.median([r["stw_p99"] for r in rows]), 3)
     first["stw_max"] = round(max(r["stw_max"] for r in rows), 3)
@@ -680,12 +684,22 @@ def run_suite(
         )
         _apply_tier_status(m, gc_kind, max_stw_ms)
         results.append(m)
+        has_stats = m.get("stats_exists", True)
+        p99_s = f"{m['stw_p99']:7.3f}" if has_stats else "    N/A"
+        max_s = f"{m['stw_max']:7.3f}" if has_stats else "    N/A"
+        wrk_s = f"{m['work_max']:7.3f}" if has_stats else "    N/A"
+        ttsp_s = f"{m['ttsp_max']:7.3f}" if has_stats else "    N/A"
         print(
             f"{m['tier']:<5} | {m['json_rps']:8d} | {m['svc32_rps']:8d} | {m['svc64_rps']:8d} | "
-            f"{m['svc64_p99']:6.2f} | {m['stw_cnt']:5d} | {m['stw_p99']:7.3f} | {m['stw_max']:7.3f} | "
-            f"{m['work_max']:7.3f} | {m['ttsp_max']:7.3f} | {m['full_cnt']:4d} | {m['warn_count']:4d} | "
+            f"{m['svc64_p99']:6.2f} | {m['stw_cnt']:5d} | {p99_s} | {max_s} | "
+            f"{wrk_s} | {ttsp_s} | {m['full_cnt']:4d} | {m['warn_count']:4d} | "
             f"{m['rss_mb']:7.1f} | {m['rss_steady_drift_mb']:+6.1f} | {m['status']}"
         )
+        if not has_stats:
+            print(
+                f"    ! [{m['tier']} {gc_kind}] GC_STATS_FILE missing (binary compiled with statsEnabled=false; "
+                f"relink with GarbageCollectorConfig.withStatsEnabled(true) for STW metrics)"
+            )
         extra_conns = [c for c in concurrencies if c not in (32, 64) and str(c) in m["concurrencies"]]
         if extra_conns:
             extra_s = ", ".join(
@@ -760,13 +774,25 @@ def run_abba_both(
                 periodic_gc_sec=periodic_gc_sec,
             )
             _apply_tier_status(m, gc_k, max_stw_ms)
+            has_stats = m.get("stats_exists", True)
+            stw_s = f"{m['stw_max']:6.3f}ms" if has_stats else "     N/A"
+            wrk_s = f"{m['work_max']:6.3f}ms" if has_stats else "     N/A"
             print(
                 f"  [ABBA {heap_sz:<4} p{pair_idx} s{slot_idx} {gc_k:<6}] "
                 f"svc64={m['svc64_rps']:7d} p99={m['svc64_p99']:5.2f}ms "
-                f"STWmax={m['stw_max']:6.3f}ms WrkMax={m['work_max']:6.3f}ms "
+                f"STWmax={stw_s} WrkMax={wrk_s} "
                 f"RSS={m['rss_mb']:6.1f}MB ({m['rss_steady_drift_mb']:+.1f}) {m['status']}",
                 flush=True,
             )
+            if not has_stats and slot_idx <= 1:
+                print(
+                    f"    ! [ABBA {heap_sz} {gc_k}] GC_STATS_FILE missing "
+                    f"(binary compiled with statsEnabled=false; relink with "
+                    f"GarbageCollectorConfig.withStatsEnabled(true))",
+                    flush=True,
+                )
+            for w in m.get("warns", [])[:3]:
+                print(f"    ! [ABBA {heap_sz} p{pair_idx} s{slot_idx} {gc_k}] {w}", flush=True)
             if gc_k == "helix":
                 h_runs.append(m)
                 if m["status"] == "OK" and m["errors"] == 0 and m["svc64_rps"] > 0:
@@ -882,6 +908,17 @@ def main() -> int:
         print(
             f"WARNING: noisy host detected ({quiet_reason}); pass --require-quiet-host to enforce exit {BENCH_EXIT_INCONCLUSIVE}.",
             file=sys.stderr,
+        )
+    elif args.require_quiet_host:
+        inst_s = (
+            f", instant_cpu={quiet_details['instant_cpu_ratio']:.3f}"
+            if "instant_cpu_ratio" in quiet_details
+            else ""
+        )
+        print(
+            f"[quiet-host] OK (loadavg_1m={quiet_details.get('loadavg_1m', 0.0):.2f}, "
+            f"load_ratio={quiet_details.get('load_ratio', 0.0):.3f}{inst_s})",
+            flush=True,
         )
 
     helix_bin = _resolve_bin(
@@ -1021,10 +1058,12 @@ def main() -> int:
             jr = h["json_rps"] / c["json_rps"] if c["json_rps"] else 0.0
             s32 = h["svc32_rps"] / c["svc32_rps"] if c["svc32_rps"] else 0.0
             s64 = h["svc64_rps"] / c["svc64_rps"] if c["svc64_rps"] else 0.0
+            h_stw = f"{h['stw_max']:7.3f}" if h.get("stats_exists", True) else "    N/A"
+            c_stw = f"{c['stw_max']:7.3f}ms" if c.get("stats_exists", True) else "      N/A"
             print(
                 f"{h['tier']:<5} | {jr:8.2f}x | {s32:8.2f}x | {s64:8.2f}x | "
                 f"{h['svc64_p99']:6.2f} vs {c['svc64_p99']:6.2f} | "
-                f"{h['stw_max']:7.3f} vs {c['stw_max']:7.3f}ms | "
+                f"{h_stw} vs {c_stw} | "
                 f"{h['rss_mb']:6.0f} vs {c['rss_mb']:6.0f}MB"
             )
 

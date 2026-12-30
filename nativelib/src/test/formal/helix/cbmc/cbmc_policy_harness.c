@@ -165,6 +165,16 @@ int main(void) {
         .envRateBps = 0ULL, .holdTicks = 0U, .reserved0 = 0U};
     HelixPolicy_UpdatePulseEnvelope(&zeroEnv, 0ULL, 3U, 800U, 240U);
     assert(zeroEnv.envRateBps == 0ULL && zeroEnv.holdTicks == 0U);
+    // Exact ceil(diff / 8) decay parity across non-multiples of 8 and
+    // UINT64_MAX (zero overflow kink at `UINT64_MAX / 7`).
+    HelixPulseEnvelope ceilEnv = {
+        .envRateBps = 19ULL, .holdTicks = 0U, .reserved0 = 0U};
+    HelixPolicy_UpdatePulseEnvelope(&ceilEnv, 10ULL, 3U, 800U, 240U);
+    assert(ceilEnv.envRateBps == 17ULL && ceilEnv.holdTicks == 0U);
+    HelixPulseEnvelope maxDecayEnv = {
+        .envRateBps = UINT64_MAX, .holdTicks = 0U, .reserved0 = 0U};
+    HelixPolicy_UpdatePulseEnvelope(&maxDecayEnv, 0ULL, 3U, 800U, 240U);
+    assert(maxDecayEnv.envRateBps == (UINT64_MAX - (1ULL << 61)));
 
     // 4-sample rolling max (Go consMark-style conservative assist floor).
     uint32_t s0 = nondet_uint32();
@@ -203,6 +213,17 @@ int main(void) {
     assert(HelixPolicy_ComputeMemBalancerBaseRegions(
                UINT32_MAX, UINT64_MAX, UINT64_MAX, UINT32_MAX, UINT32_MAX,
                UINT32_MAX) == UINT32_MAX);
+    // Exact 128-bit mul-div witness (64-bit `__uint128_t` AND 32-bit restoring
+    // divider): `liveSq * r > UINT64_MAX` must never collapse `sqrtHeadroom`
+    // from `4096` to `0` when promo doubles `256 MiB/s -> 512 MiB/s` at 8192
+    // live regions and 10 GiB/s scan rate.
+    uint32_t mbBig256 = HelixPolicy_ComputeMemBalancerBaseRegions(
+        8192U, (uint64_t)256ULL << 20, (uint64_t)10ULL << 30, 100U, 8U, 16U);
+    uint32_t mbBig512 = HelixPolicy_ComputeMemBalancerBaseRegions(
+        8192U, (uint64_t)512ULL << 20, (uint64_t)10ULL << 30, 100U, 8U, 16U);
+    assert(mbBig256 == (8192U + 4096U + 8U + 16U));
+    assert(mbBig512 == (8192U + 5792U + 8U + 16U));
+    assert(mbBig256 < mbBig512);
 
     // Dimensionally exact stall-inclusive TCP work mapping (zero double-divide
     // across 0.25c, 1c, 8c, 32c, and oversubscribed thread counts):
@@ -318,15 +339,15 @@ int main(void) {
     assert(HelixPolicy_ComputeMemoryPressurePermille(UINT32_MAX, UINT32_MAX, 0U,
                                                      UINT32_MAX) == 1000U);
 
-    // Byte- and consMark-proportional Redline pacing slice bounds &
-    // monotonicity.
+    // Byte- and consMark-proportional Redline pacing slice bounds,
+    // monotonicity, <=512 KiB exact parity, and >512 KiB Humongous scaling.
     size_t szA = nondet_size();
     size_t szB = nondet_size();
     uint32_t cmPm = nondet_uint32();
     uint32_t slA = HelixPolicy_ComputeRedlinePaceSlices(szA, freeR, resR, cmPm);
     uint32_t slB = HelixPolicy_ComputeRedlinePaceSlices(szB, freeR, resR, cmPm);
-    assert(slA >= 1U && slA <= 32U);
-    assert(slB >= 1U && slB <= 32U);
+    assert(slA >= 1U && slA <= 128U);
+    assert(slB >= 1U && slB <= 128U);
     if (szA <= szB) {
         assert(slA <= slB);
     }
@@ -336,6 +357,72 @@ int main(void) {
     assert(HelixPolicy_ComputeRedlinePaceSlices(524288U, 16U, 8U, 250U) == 16U);
     assert(HelixPolicy_ComputeRedlinePaceSlices(524288U, 10U, 8U, 250U) == 32U);
     assert(HelixPolicy_ComputeRedlinePaceSlices(32768U, 16U, 8U, 800U) == 2U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(1048576U, 16U, 8U, 250U) ==
+           17U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(1048576U, 10U, 8U, 250U) ==
+           34U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(4194304U, 16U, 8U, 250U) ==
+           23U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(4194304U, 10U, 8U, 250U) ==
+           46U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(16777216U, 16U, 8U, 250U) ==
+           47U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(16777216U, 10U, 8U, 250U) ==
+           94U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(25690112U, 16U, 8U, 250U) ==
+           64U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(25690112U, 10U, 8U, 250U) ==
+           128U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(SIZE_MAX, 16U, 8U, 250U) ==
+           64U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(SIZE_MAX, 10U, 8U, 250U) ==
+           128U);
+
+    // TB-scale post-Young proactive growth step bounds & exact convergence.
+    {
+        uint32_t gComm = nondet_uint32();
+        uint32_t gNext = nondet_uint32();
+        size_t gRegSz = (size_t)1U << (nondet_uint32() % 28U);
+        uint32_t gStep =
+            HelixPolicy_ComputeProactiveYoungGrowStep(gComm, gNext, gRegSz);
+        assert(gStep <= HELIX_PROACTIVE_YOUNG_GROW_MAX_REGIONS);
+        if (gNext <= gComm) {
+            assert(gStep == 0U);
+        } else {
+            assert(gStep >= 1U && gStep <= (gNext - gComm));
+        }
+        assert(HelixPolicy_ComputeProactiveYoungGrowStep(gComm, gNext, 0U) ==
+               0U);
+        assert(HelixPolicy_ComputeProactiveYoungGrowStep(
+                   256U, 1024U, (size_t)1U << 20) == 256U);
+        assert(HelixPolicy_ComputeProactiveYoungGrowStep(
+                   4096U, 8192U, (size_t)128U << 20) == 512U);
+        assert(HelixPolicy_ComputeProactiveYoungGrowStep(
+                   16384U, 32768U, (size_t)128U << 20) == 1024U);
+    }
+
+    // 256-core reclaimProgressEpoch stall progress budget bounds &
+    // monotonicity.
+    {
+        uint32_t pbS1 = nondet_uint32();
+        uint32_t pbS2 = nondet_uint32();
+        uint32_t pbP1 = nondet_uint32();
+        uint32_t pbP2 = nondet_uint32();
+        uint32_t pb1 = HelixPolicy_ComputeProgressBudget(pbS1, pbP1);
+        uint32_t pb2 = HelixPolicy_ComputeProgressBudget(pbS2, pbP2);
+        assert(pb1 >= 64U && pb1 <= 512U);
+        assert(pb2 >= 64U && pb2 <= 512U);
+        if (pbS1 <= pbS2 && pbP1 <= pbP2) {
+            assert(pb1 <= pb2);
+        }
+        assert(HelixPolicy_ComputeProgressBudget(1U, 1U) == 64U);
+        assert(HelixPolicy_ComputeProgressBudget(8U, 32U) == 64U);
+        assert(HelixPolicy_ComputeProgressBudget(16U, 64U) == 128U);
+        assert(HelixPolicy_ComputeProgressBudget(16U, 128U) == 256U);
+        assert(HelixPolicy_ComputeProgressBudget(16U, 256U) == 512U);
+        assert(HelixPolicy_ComputeProgressBudget(UINT32_MAX, UINT32_MAX) ==
+               512U);
+    }
 
     uint32_t csetCapRed = HelixPolicy_ComputeElasticYoungCSetCap(
         HELIX_PRESSURE_REDLINE, freeR, resR, targetPm);
@@ -731,6 +818,60 @@ int main(void) {
         assert(!deferBg); // quiet personal device never defers
     } else if (cfsPm > 0U || pen >= 350U) {
         assert(deferBg);
+    }
+
+    // Regime-5 bidirectional live container CPU-budget hysteresis:
+    // immediate downward attenuation + 2-sample upward scale-up hysteresis.
+    {
+        HelixLiveThreadBudget symCur = {
+            .resolvedNprocs = nondet_int32(),
+            .normalGcThreads = nondet_int32(),
+            .chasingGcThreads = nondet_int32(),
+            .perfCoreCount = nondet_int32(),
+        };
+        HelixLiveThreadBudget symTgt = {
+            .resolvedNprocs = nondet_int32(),
+            .normalGcThreads = nondet_int32(),
+            .chasingGcThreads = nondet_int32(),
+            .perfCoreCount = nondet_int32(),
+        };
+        uint32_t symStreak = nondet_uint32();
+        HelixLiveThreadBudget symOut = {0, 0, 0, 0};
+        bool up = HelixPolicy_StepLiveThreadBudget(&symCur, &symTgt, &symStreak,
+                                                   &symOut);
+        assert(symOut.resolvedNprocs >= 1 && symOut.resolvedNprocs <= 64);
+        assert(symOut.perfCoreCount >= 1 &&
+               symOut.perfCoreCount <= symOut.resolvedNprocs);
+        assert(symOut.chasingGcThreads >= 1 && symOut.chasingGcThreads <= 64);
+        assert(symOut.normalGcThreads >= 1 &&
+               symOut.normalGcThreads <= symOut.chasingGcThreads);
+        if (up) {
+            assert(symStreak == 0U);
+        }
+
+        // Concrete 0.25c -> 8c glitch -> 8c sustained -> 0.5c immediate drop.
+        HelixLiveThreadBudget bLow = {1, 1, 1, 1};
+        HelixLiveThreadBudget bHigh = {8, 4, 6, 4};
+        HelixLiveThreadBudget out = bLow;
+        uint32_t st = 0U;
+        assert(!HelixPolicy_StepLiveThreadBudget(&bLow, &bHigh, &st, &out));
+        assert(st == 1U && out.normalGcThreads == 1 &&
+               out.chasingGcThreads == 1);
+        // Single-sample glitch back to 0.25c resets streak.
+        assert(!HelixPolicy_StepLiveThreadBudget(&out, &bLow, &st, &out));
+        assert(st == 0U && out.normalGcThreads == 1);
+        // Two consecutive upward samples scale up cleanly.
+        assert(!HelixPolicy_StepLiveThreadBudget(&out, &bHigh, &st, &out));
+        assert(st == 1U && out.chasingGcThreads == 1);
+        assert(HelixPolicy_StepLiveThreadBudget(&out, &bHigh, &st, &out));
+        assert(st == 0U && out.resolvedNprocs == 8 &&
+               out.normalGcThreads == 4 && out.chasingGcThreads == 6 &&
+               out.perfCoreCount == 4);
+        // Scale-down applies immediately on sample 1.
+        assert(!HelixPolicy_StepLiveThreadBudget(&out, &bLow, &st, &out));
+        assert(st == 0U && out.resolvedNprocs == 1 &&
+               out.normalGcThreads == 1 && out.chasingGcThreads == 1 &&
+               out.perfCoreCount == 1);
     }
 
 #ifdef HELIX_CBMC_BROKEN_MODEL
@@ -1293,6 +1434,80 @@ int main(void) {
         actStkLarger, custB, specCnt, prevScan, prevSpec, maxSteal, scanSpec,
         prodWake, prodSpecEst);
     assert(unitsLarger >= prodUnits);
+
+    // 6b. High-concurrency STW Window-B Young drain, Final-Mark SATB closure,
+    //     Finish-Group Old LVB drain, and STW root core-burst policies:
+    //     unconstrained 32/64-bit overflow freedom, bounds in
+    //     [0, HELIX_MAX_GC_THREADS], empty-queue skip, tiny-queue inline (==1),
+    //     and immediate multi-core fanout (>=4) on substantial backlogs.
+    {
+        size_t sChunks = nondet_size();
+        size_t sSpans = nondet_size();
+        size_t sSlices = nondet_size();
+        size_t sMutCnt = nondet_size();
+        bool sHas32 = nondet_bool();
+        bool sHas64 = nondet_bool();
+        bool sHasDeque = nondet_bool();
+        bool sExplicitBurst = nondet_bool();
+#ifndef __CPROVER__
+        sChunks = 3U;
+        sSpans = 0U;
+        sSlices = 0U;
+        sMutCnt = 256U;
+        sHas32 = true;
+        sHas64 = true;
+        sHasDeque = false;
+        sExplicitBurst = false;
+#endif
+        size_t yUnits = HelixPolicy_ComputeStwYoungDrainUnits(
+            sChunks, sHas32, sSlices, sHasDeque);
+        assert(yUnits <= (size_t)HELIX_MAX_GC_THREADS);
+        if (sChunks == 0U && sSlices == 0U && !sHasDeque) {
+            assert(yUnits == 0U);
+        } else if (sChunks <= 1U && !sHas32 && sSlices == 0U && !sHasDeque) {
+            assert(yUnits == 1U);
+        } else {
+            assert(yUnits >= 4U);
+        }
+
+        size_t mUnits = HelixPolicy_ComputeStwMarkWorkUnits(sChunks, sHas32,
+                                                            sSpans, sSlices);
+        assert(mUnits <= (size_t)HELIX_MAX_GC_THREADS);
+        if (sChunks == 0U && sSpans == 0U && sSlices == 0U) {
+            assert(mUnits == 0U);
+        } else if (sChunks <= 1U && !sHas32 && sSpans <= 1U && sSlices == 0U) {
+            assert(mUnits == 1U);
+        } else {
+            assert(mUnits >= 4U);
+        }
+
+        size_t lUnits = HelixPolicy_ComputeStwOldLvbDrainUnits(sChunks, sHas64);
+        assert(lUnits <= (size_t)HELIX_MAX_GC_THREADS);
+        if (sChunks == 0U) {
+            assert(lUnits == 0U);
+        } else if (sChunks == 1U && !sHas64) {
+            assert(lUnits == 1U);
+        } else {
+            assert(lUnits >= 4U);
+        }
+
+        bool burst =
+            HelixPolicy_ShouldBurstStwRoots(sExplicitBurst, scanSpec, specCnt,
+                                            sMutCnt, actStk, custB, prodUnits);
+        if (sExplicitBurst || (scanSpec && specCnt >= 1024U) ||
+            sMutCnt >= 64U || prodUnits >= 16U) {
+            assert(burst);
+        }
+        assert(HelixPolicy_ComputeStwMarkWorkUnits(3U, true, 0U, 0U) == 6U);
+        assert(HelixPolicy_ComputeStwMarkWorkUnits(9U, true, 0U, 0U) == 18U);
+        assert(HelixPolicy_ComputeStwYoungDrainUnits(8U, true, 0U, false) ==
+               16U);
+        assert(HelixPolicy_ComputeStwOldLvbDrainUnits(1U, true) == 4U);
+        assert(!HelixPolicy_ShouldBurstStwRoots(false, true, 0U, 10U, 65536U,
+                                                40960U, 1U));
+        assert(HelixPolicy_ShouldBurstStwRoots(false, true, 0U, 256U, 8388608U,
+                                               0U, 64U));
+    }
 
     // 7. Incremental STW specialObjectHash load-factor pre-check: whenever
     //    `HelixPolicy_CanUseIncrementalSpecialHash` returns true, the hash
@@ -1909,6 +2124,43 @@ int main(void) {
         uint32_t bShift = HelixPolicy_ChooseNumaBlockShift(symRegSz);
         assert(bShift >= HELIX_NUMA_MIN_BLOCK_SHIFT &&
                bShift <= HELIX_NUMA_MAX_BLOCK_SHIFT);
+
+        // Multi-TB VMA-bounded NUMA block shift (`maxRegions >> shift <= 4096`
+        // for any realistic heap up to 2^28 regions; preserves 4-region quad
+        // alignment for all `shift >= 2`).
+        uint32_t symMaxR = nondet_uint32();
+        uint32_t heapShift =
+            HelixPolicy_ChooseNumaBlockShiftForHeap(symRegSz, symMaxR);
+        assert(heapShift >= bShift &&
+               heapShift <= HELIX_NUMA_MAX_VMA_BLOCK_SHIFT);
+        if (symMaxR <= ((uint32_t)HELIX_NUMA_MAX_VMA_BLOCKS
+                        << HELIX_NUMA_MAX_VMA_BLOCK_SHIFT)) {
+            assert((symMaxR >> heapShift) <= HELIX_NUMA_MAX_VMA_BLOCKS);
+        }
+        assert(HelixPolicy_ChooseNumaBlockShiftForHeap((size_t)4U << 20,
+                                                       262144U) == 6U);
+        assert(HelixPolicy_ChooseNumaBlockShiftForHeap((size_t)128U << 20,
+                                                       65536U) == 4U);
+        assert(HelixPolicy_ChooseNumaBlockShiftForHeap((size_t)4U << 20,
+                                                       2097152U) == 9U);
+
+        // Adaptive 1..16-socket domain encoding: injective socket separation
+        // across all `2 <= nodeCount <= 16` (zero 8-socket aliasing).
+        uint32_t domNodes = nondet_uint32();
+        uint32_t domA = nondet_uint32();
+        uint32_t domB = nondet_uint32();
+        uint32_t subA = nondet_uint32();
+        uint32_t subB = nondet_uint32();
+        uint8_t encAny = HelixPolicy_EncodeNumaDomain(domA, subA, domNodes);
+        assert(encAny < HELIX_NUMA_MAX_DOMAINS);
+        if (domNodes >= 2U && domNodes <= HELIX_NUMA_MAX_NODES &&
+            domA < domNodes && domB < domNodes && domA != domB) {
+            uint8_t encA = HelixPolicy_EncodeNumaDomain(domA, subA, domNodes);
+            uint8_t encB = HelixPolicy_EncodeNumaDomain(domB, subB, domNodes);
+            assert(encA < HELIX_NUMA_MAX_DOMAINS &&
+                   encB < HELIX_NUMA_MAX_DOMAINS);
+            assert(encA != encB);
+        }
 
         uint32_t symNodes = nondet_uint32();
         uint32_t symRegId = nondet_uint32();

@@ -218,8 +218,10 @@ static int helixDetectLinuxPerfCores(int logicalProcs) {
 #endif
 
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
-static int getProcessorCount(void) {
-#ifdef _WIN32
+static int getHostOnlineProcs(void) {
+#ifdef SCALANATIVE_GC_HELIX_NO_MMU
+    return 1;
+#elif defined(_WIN32)
     int n = 0;
 #ifdef ALL_PROCESSOR_GROUPS
     DWORD activeProcs = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
@@ -232,6 +234,34 @@ static int getProcessorCount(void) {
         GetSystemInfo(&sysinfo);
         n = (int)sysinfo.dwNumberOfProcessors;
     }
+    if (n < 1) {
+        n = 1;
+    }
+    if (n > HELIX_MAX_GC_THREADS) {
+        n = HELIX_MAX_GC_THREADS;
+    }
+    return n;
+#else
+    long nLong = sysconf(_SC_NPROCESSORS_ONLN);
+    int n = (nLong > 0) ? (int)nLong : 1;
+    if (n < 1) {
+        n = 1;
+    }
+    if (n > HELIX_MAX_GC_THREADS) {
+        n = HELIX_MAX_GC_THREADS;
+    }
+    return n;
+#endif
+}
+#endif
+
+int HelixWorkers_ProbeLiveAffinityProcs(void) {
+#if !defined(SCALANATIVE_MULTITHREADING_ENABLED) ||                            \
+    defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    return 1;
+#else
+    int n = getHostOnlineProcs();
+#ifdef _WIN32
     DWORD_PTR procMask = 0;
     DWORD_PTR sysMask = 0;
     if (GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) &&
@@ -246,23 +276,43 @@ static int getProcessorCount(void) {
             n = aff;
         }
     }
-#else
-    long nLong = sysconf(_SC_NPROCESSORS_ONLN);
-    int n = (nLong > 0) ? (int)nLong : 1;
-#ifdef __linux__
-    if (helixHasStartupAffinity) {
+#elif defined(__linux__)
+    cpu_set_t liveAff;
+    CPU_ZERO(&liveAff);
+    if (sched_getaffinity(0, sizeof(cpu_set_t), &liveAff) == 0) {
+        if (helixHasPerfCpuMask && CPU_EQUAL(&liveAff, &helixPerfCpuMask)) {
+            cpu_set_t procAff;
+            CPU_ZERO(&procAff);
+            if (sched_getaffinity(getpid(), sizeof(cpu_set_t), &procAff) == 0) {
+                liveAff = procAff;
+            } else if (helixHasStartupAffinity) {
+                liveAff = helixStartupAffinity;
+            }
+        }
+        int aff = CPU_COUNT(&liveAff);
+        if (aff > 0 && aff < n) {
+            n = aff;
+        }
+    } else if (helixHasStartupAffinity) {
         int aff = CPU_COUNT(&helixStartupAffinity);
         if (aff > 0 && aff < n) {
             n = aff;
         }
     }
 #endif
-#endif
-    if (n < 1)
+    if (n < 1) {
         n = 1;
-    if (n > HELIX_MAX_GC_THREADS)
+    }
+    if (n > HELIX_MAX_GC_THREADS) {
         n = HELIX_MAX_GC_THREADS;
+    }
     return n;
+#endif
+}
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+static int getProcessorCount(void) {
+    return HelixWorkers_ProbeLiveAffinityProcs();
 }
 
 // =============================================================================
@@ -307,19 +357,33 @@ static void setupInternalGCThread(const HelixHeap *heap, bool preferPerfCluster,
     }
     // On platforms whose strategy enables Performance/Big cluster pinning in
     // Performance mode (desktop/server Linux hybrid, Android Performance mode),
-    // pin normal GC workers onto Performance/Big cores so EAS does not migrate
-    // them onto 4-6x slower Little cores; in Eco mode leave placement to OS
-    // EAS & thermal HAL while preserving startup affinity masks.
+    // pin normal GC workers onto Performance/Big cores intersected with the
+    // thread's CURRENT live cpuset (never overwriting an expanded container
+    // cpuset with a stale startup mask). When spawning non-pinned chasing
+    // workers from a P-core-pinned coordinator, unpin back to startup affinity
+    // only if the inherited mask is literally `helixPerfCpuMask`.
     bool pinPerf = !isEco && preferPerfCluster && helixHasPerfCpuMask &&
                    (heap == NULL || heap->platform == NULL ||
                     heap->platform->pinPerfClusterInPerfMode);
-    if (pinPerf) {
-        if (sched_setaffinity(0, sizeof(cpu_set_t), &helixPerfCpuMask) != 0 &&
-            helixHasStartupAffinity) {
-            (void)sched_setaffinity(0, sizeof(cpu_set_t),
-                                    &helixStartupAffinity);
+    cpu_set_t liveAff;
+    CPU_ZERO(&liveAff);
+    bool hasLiveAff = (sched_getaffinity(0, sizeof(cpu_set_t), &liveAff) == 0);
+    bool cpusetExpanded =
+        hasLiveAff && helixHasStartupAffinity &&
+        CPU_COUNT(&liveAff) > CPU_COUNT(&helixStartupAffinity);
+    if (pinPerf && !cpusetExpanded) {
+        cpu_set_t targetMask;
+        CPU_ZERO(&targetMask);
+        if (hasLiveAff) {
+            CPU_AND(&targetMask, &helixPerfCpuMask, &liveAff);
+        } else {
+            targetMask = helixPerfCpuMask;
         }
-    } else if (helixHasStartupAffinity) {
+        if (CPU_COUNT(&targetMask) > 0) {
+            (void)sched_setaffinity(0, sizeof(cpu_set_t), &targetMask);
+        }
+    } else if (!pinPerf && helixHasStartupAffinity && helixHasPerfCpuMask &&
+               hasLiveAff && CPU_EQUAL(&liveAff, &helixPerfCpuMask)) {
         (void)sched_setaffinity(0, sizeof(cpu_set_t), &helixStartupAffinity);
     }
 #else
@@ -365,6 +429,7 @@ static void resolveThreadCountsLocked(HelixHeap *heap) {
     }
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     int rawProcs = getProcessorCount();
+    int onlineProcs = getHostOnlineProcs();
     int nprocs = HelixMemoryControl_ResolveEffectiveProcsLocked(heap, rawProcs);
     // Explicit `GC_HELIX_THREADS` overrides `GC_NPROCS`; only apply
     // `envNprocsCap` when no explicit `GC_HELIX_THREADS` was configured.
@@ -373,14 +438,17 @@ static void resolveThreadCountsLocked(HelixHeap *heap) {
         nprocs = heap->envNprocsCap;
         HelixMemoryControl_ApplyNprocsCapLocked(heap, heap->envNprocsCap);
     }
-    heap->resolvedNprocs = nprocs;
-    int perfProcs = getPerformanceCoreCount(rawProcs);
-    if (perfProcs < 1) {
-        perfProcs = 1;
-    } else if (perfProcs > nprocs) {
-        perfProcs = nprocs;
+    int hostPerfProcs = getPerformanceCoreCount(onlineProcs);
+    if (hostPerfProcs < 1) {
+        hostPerfProcs = 1;
     }
-    heap->perfCoreCount = perfProcs;
+    // Preserve unclamped host P-core topology so a container starting at 0.25c
+    // recovers true P-core headroom when vertically scaled up later.
+    heap->hostPerfCoreCount = hostPerfProcs;
+    int perfProcs = hostPerfProcs > nprocs ? nprocs : hostPerfProcs;
+    atomic_store_explicit(&heap->resolvedNprocs, nprocs, memory_order_relaxed);
+    atomic_store_explicit(&heap->perfCoreCount, perfProcs,
+                          memory_order_relaxed);
     bool isEco = (heap->powerMode == HELIX_POWER_MODE_ECO);
 #ifdef SCALANATIVE_GC_CONFIG_THREADS
     int compileThreads = SCALANATIVE_GC_CONFIG_THREADS;
@@ -391,17 +459,103 @@ static void resolveThreadCountsLocked(HelixHeap *heap) {
     // ceilings from continuous `quotaCpuMilli` (50..64000 mCPU) so 0.25c..1.0c
     // containers spawn 0 helper threads while multi-core hosts scale smoothly.
     uint32_t quotaCpuMilli = HelixMemoryControl_QuotaCpuMilli(&heap->memCtrl);
+    int initNormal = 1;
+    int initChasing = 1;
     HelixPlatform_ComputeThreadBudgetForCpuMilli(
-        heap->platform, quotaCpuMilli, perfProcs, isEco, heap->envGcThreads,
-        compileThreads, &heap->normalGcThreads, &heap->chasingGcThreads);
+        heap->platform, quotaCpuMilli, hostPerfProcs, isEco, heap->envGcThreads,
+        compileThreads, &initNormal, &initChasing);
+    atomic_store_explicit(&heap->normalGcThreads, initNormal,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->chasingGcThreads, initChasing,
+                          memory_order_relaxed);
 #else
-    heap->resolvedNprocs = 1;
-    heap->perfCoreCount = 1;
-    heap->normalGcThreads = 1;
-    heap->chasingGcThreads = 1;
+    heap->hostPerfCoreCount = 1;
+    atomic_store_explicit(&heap->resolvedNprocs, 1, memory_order_relaxed);
+    atomic_store_explicit(&heap->perfCoreCount, 1, memory_order_relaxed);
+    atomic_store_explicit(&heap->normalGcThreads, 1, memory_order_relaxed);
+    atomic_store_explicit(&heap->chasingGcThreads, 1, memory_order_relaxed);
 #endif
     atomic_store_explicit(&heap->threadCountsResolved, true,
                           memory_order_release);
+}
+
+bool HelixWorkers_SyncLiveThreadBudgetLocked(HelixHeap *heap,
+                                             uint32_t quotaCpuMilli,
+                                             uint32_t *ioScaleUpStreak) {
+#if !defined(SCALANATIVE_MULTITHREADING_ENABLED) ||                            \
+    defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    (void)heap;
+    (void)quotaCpuMilli;
+    if (ioScaleUpStreak != NULL) {
+        *ioScaleUpStreak = 0U;
+    }
+    return false;
+#else
+    if (heap == NULL ||
+        !atomic_load_explicit(&heap->threadCountsResolved,
+                              memory_order_acquire) ||
+        (heap->backingStore != NULL &&
+         !heap->backingStore->supportsVirtualOvercommit)) {
+        return false;
+    }
+    uint32_t clampedQ = quotaCpuMilli;
+    if (clampedQ < HELIX_CPU_MILLI_MIN) {
+        clampedQ = HELIX_CPU_MILLI_MIN;
+    } else if (clampedQ > HELIX_CPU_MILLI_MAX) {
+        clampedQ = HELIX_CPU_MILLI_MAX;
+    }
+    int targetProcs = (int)((clampedQ + (HELIX_CPU_MILLI_PER_CORE - 1U)) /
+                            HELIX_CPU_MILLI_PER_CORE);
+    if (targetProcs < 1) {
+        targetProcs = 1;
+    } else if (targetProcs > HELIX_MAX_GC_THREADS) {
+        targetProcs = HELIX_MAX_GC_THREADS;
+    }
+    int hostPerf = heap->hostPerfCoreCount > 0 ? heap->hostPerfCoreCount : 1;
+    bool isEco = (heap->powerMode == HELIX_POWER_MODE_ECO);
+#ifdef SCALANATIVE_GC_CONFIG_THREADS
+    int compileThreads = SCALANATIVE_GC_CONFIG_THREADS;
+#else
+    int compileThreads = 0;
+#endif
+    int targetNormal = 1;
+    int targetChasing = 1;
+    HelixPlatform_ComputeThreadBudgetForCpuMilli(
+        heap->platform, clampedQ, hostPerf, isEco, heap->envGcThreads,
+        compileThreads, &targetNormal, &targetChasing);
+    HelixLiveThreadBudget cur = {
+        .resolvedNprocs = HelixHeap_LiveResolvedNprocs(heap),
+        .normalGcThreads = HelixHeap_LiveNormalGcThreads(heap),
+        .chasingGcThreads = HelixHeap_LiveChasingGcThreads(heap),
+        .perfCoreCount = HelixHeap_LivePerfCoreCount(heap),
+    };
+    HelixLiveThreadBudget tgt = {
+        .resolvedNprocs = targetProcs,
+        .normalGcThreads = targetNormal,
+        .chasingGcThreads = targetChasing,
+        .perfCoreCount = hostPerf < targetProcs ? hostPerf : targetProcs,
+    };
+    HelixLiveThreadBudget next = cur;
+    bool scaledUp =
+        HelixPolicy_StepLiveThreadBudget(&cur, &tgt, ioScaleUpStreak, &next);
+    atomic_store_explicit(&heap->resolvedNprocs, next.resolvedNprocs,
+                          memory_order_release);
+    atomic_store_explicit(&heap->perfCoreCount, next.perfCoreCount,
+                          memory_order_release);
+    atomic_store_explicit(&heap->normalGcThreads, next.normalGcThreads,
+                          memory_order_release);
+    atomic_store_explicit(&heap->chasingGcThreads, next.chasingGcThreads,
+                          memory_order_release);
+    if (scaledUp) {
+        // Clear any prior transient `thread_create` failure cooldown so the
+        // next concurrent phase (strictly outside STW) can spawn helpers.
+        atomic_store_explicit(&heap->workerSpawnRetryAfterNs, 0ULL,
+                              memory_order_release);
+        atomic_store_explicit(&heap->workerSpawnFailed, false,
+                              memory_order_release);
+    }
+    return scaledUp;
+#endif
 }
 
 static void ensureThreadCountsResolved(HelixHeap *heap) {
@@ -440,7 +594,8 @@ static ThreadRoutineReturnType WINAPI helixWorkerLoop(void *rawArg) {
     }
     workerName[namePos++] = (char)('0' + (safeId % 10));
     workerName[namePos] = '\0';
-    setupInternalGCThread(heap, id < heap->normalGcThreads - 1, workerName);
+    setupInternalGCThread(heap, id < HelixHeap_LiveNormalGcThreads(heap) - 1,
+                          workerName);
 #ifdef __APPLE__
     bool curEcoInteractiveQoS = false;
 #endif
@@ -455,12 +610,13 @@ static ThreadRoutineReturnType WINAPI helixWorkerLoop(void *rawArg) {
         // ramp on (2.0c, 4.0c), full strategy budget at >= 4.0c).
         uint32_t effCpuMilli =
             HelixMemoryControl_EffectiveCpuMilli(&heap->memCtrl);
-        uint64_t spinBudgetNs = seenEpoch > 0ULL
-                                    ? HelixPlatform_WorkerSpinParkNsForCpuMilli(
-                                          heap->platform, ecoMode, ecoBoost, id,
-                                          heap->normalGcThreads,
-                                          heap->chasingGcThreads, effCpuMilli)
-                                    : 0ULL;
+        uint64_t spinBudgetNs =
+            seenEpoch > 0ULL
+                ? HelixPlatform_WorkerSpinParkNsForCpuMilli(
+                      heap->platform, ecoMode, ecoBoost, id,
+                      HelixHeap_LiveNormalGcThreads(heap),
+                      HelixHeap_LiveChasingGcThreads(heap), effCpuMilli)
+                : 0ULL;
         if (spinBudgetNs > 0ULL) {
             uint64_t spinStartNs = Time_current_nanos();
             for (uint32_t iter = 0U; iter < HELIX_WORKER_SPIN_PARK_MAX_ITERS;
@@ -546,10 +702,12 @@ static ThreadRoutineReturnType WINAPI helixWorkerLoop(void *rawArg) {
 }
 #endif // SCALANATIVE_MULTITHREADING_ENABLED
 
+#define HELIX_WORKER_SPAWN_RETRY_COOLDOWN_NS (5ULL * 1000000000ULL)
+
 static void ensureBgWorkers(HelixHeap *heap, int targetBgHelpers) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     ensureThreadCountsResolved(heap);
-    int maxHelpers = heap->chasingGcThreads - 1;
+    int maxHelpers = HelixHeap_LiveChasingGcThreads(heap) - 1;
     if (maxHelpers < 0)
         maxHelpers = 0;
     if (maxHelpers > HELIX_MAX_GC_THREADS - 1)
@@ -564,13 +722,39 @@ static void ensureBgWorkers(HelixHeap *heap, int targetBgHelpers) {
         return;
     }
     if (UNLIKELY(atomic_load_explicit(&heap->workerSpawnFailed,
-                                      memory_order_relaxed))) {
-        return;
+                                      memory_order_acquire))) {
+        uint64_t retryAfter = atomic_load_explicit(
+            &heap->workerSpawnRetryAfterNs, memory_order_acquire);
+        if (retryAfter == 0ULL || (uint64_t)Time_current_nanos() < retryAfter) {
+            return;
+        }
     }
 
     mutex_lock(&heap->workerSpawnLock);
-    if (!atomic_load_explicit(&heap->workersShutdown, memory_order_acquire) &&
-        !atomic_load_explicit(&heap->workerSpawnFailed, memory_order_relaxed)) {
+    bool canSpawn =
+        !atomic_load_explicit(&heap->workersShutdown, memory_order_acquire);
+    if (canSpawn &&
+        atomic_load_explicit(&heap->workerSpawnFailed, memory_order_acquire)) {
+        uint64_t retryAfter = atomic_load_explicit(
+            &heap->workerSpawnRetryAfterNs, memory_order_acquire);
+        if (retryAfter != 0ULL &&
+            (uint64_t)Time_current_nanos() >= retryAfter) {
+            atomic_store_explicit(&heap->workerSpawnFailed, false,
+                                  memory_order_release);
+            atomic_store_explicit(&heap->workerSpawnRetryAfterNs, 0ULL,
+                                  memory_order_release);
+        } else {
+            canSpawn = false;
+        }
+    }
+    if (canSpawn) {
+        int curMaxHelpers = HelixHeap_LiveChasingGcThreads(heap) - 1;
+        if (curMaxHelpers < 0)
+            curMaxHelpers = 0;
+        if (curMaxHelpers > HELIX_MAX_GC_THREADS - 1)
+            curMaxHelpers = HELIX_MAX_GC_THREADS - 1;
+        if (targetBgHelpers > curMaxHelpers)
+            targetBgHelpers = curMaxHelpers;
         for (int i = heap->spawnedWorkerCount; i < targetBgHelpers; i++) {
             heap->workerSlots[i].heap = heap;
             heap->workerSlots[i].id = i;
@@ -580,8 +764,12 @@ static void ensureBgWorkers(HelixHeap *heap, int targetBgHelpers) {
                 GC_LOG_WARN("Helix GC: continuing with %d of %d background "
                             "workers after thread_create failure",
                             i, targetBgHelpers);
+                atomic_store_explicit(&heap->workerSpawnRetryAfterNs,
+                                      Time_current_nanos() +
+                                          HELIX_WORKER_SPAWN_RETRY_COOLDOWN_NS,
+                                      memory_order_release);
                 atomic_store_explicit(&heap->workerSpawnFailed, true,
-                                      memory_order_relaxed);
+                                      memory_order_release);
                 break;
             }
             heap->spawnedWorkerCount = i + 1;
@@ -609,8 +797,9 @@ void HelixHeap_EnsureWorkersForTask(HelixHeap *heap, bool useChasingThreads) {
     bool genuineChasing =
         useChasingThreads ||
         atomic_load_explicit(&heap->chasingMode, memory_order_acquire);
-    int desired = (genuineChasing || ecoInteractive) ? heap->chasingGcThreads
-                                                     : heap->normalGcThreads;
+    int desired = (genuineChasing || ecoInteractive)
+                      ? HelixHeap_LiveChasingGcThreads(heap)
+                      : HelixHeap_LiveNormalGcThreads(heap);
 #ifdef SCALANATIVE_GC_CONFIG_THREADS
     bool hasExplicitOverride =
         ((SCALANATIVE_GC_CONFIG_THREADS) > 0) || (heap->envGcThreads > 0);
@@ -620,7 +809,7 @@ void HelixHeap_EnsureWorkersForTask(HelixHeap *heap, bool useChasingThreads) {
     bool frameActive =
         hasFrameLoop && HelixFramePacing_IsActive(heap, dispatchNowNs);
     desired = HelixFramePacing_ApplyRenderCoreReservation(
-        desired, heap->perfCoreCount, frameActive, genuineChasing,
+        desired, HelixHeap_LivePerfCoreCount(heap), frameActive, genuineChasing,
         hasExplicitOverride);
     if (desired > 1) {
         ensureBgWorkers(heap, desired - 1);
@@ -1669,9 +1858,16 @@ void HelixHeap_EnterChasingMode(HelixHeap *heap)
     bool prev = atomic_exchange_explicit(&heap->chasingMode, true,
                                          memory_order_acq_rel);
     // Wake idle workers immediately if a parallel task is currently running,
-    // staying within the active task's Roofline useful-thread ceiling.
+    // staying within BOTH the active task's Roofline useful-thread ceiling AND
+    // the live container CPU chasing ceiling (so pod scale-down never wakes
+    // excess previously-spawned helpers).
     if (heap->activeTask != HELIX_TASK_NONE) {
+        int liveChasing = HelixHeap_LiveChasingGcThreads(heap);
+        int maxLiveHelpers = liveChasing > 1 ? (liveChasing - 1) : 0;
         int cappedHelpers = availHelpers;
+        if (cappedHelpers > maxLiveHelpers) {
+            cappedHelpers = maxLiveHelpers;
+        }
         if (cappedHelpers > heap->maxTargetWorkersForTask) {
             cappedHelpers = heap->maxTargetWorkersForTask;
         }
@@ -1693,7 +1889,8 @@ void HelixHeap_EnterChasingMode(HelixHeap *heap)
                                            GC_MutatorThreadState_Unmanaged);
         }
         GC_LOG_DEBUG("Helix GC: entering chasing mode (%d -> %d threads)",
-                     heap->normalGcThreads, heap->chasingGcThreads);
+                     HelixHeap_LiveNormalGcThreads(heap),
+                     HelixHeap_LiveChasingGcThreads(heap));
         if (wasManaged) {
             HelixMutatorThread_Admit(self);
         }
@@ -1838,13 +2035,14 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         return t;
     }
     case HELIX_TASK_OLD_BUILD_RSET: {
-        // Roofline-calibrated BW-bound SIMD CRDT scan (4B/card, ~40 GB/s):
-        // bound effective card count strictly by active `[base, min(tams,top))`
-        // cards of scannable non-leaf Old/Humongous regions, stay
-        // single-threaded when <= 524,288 cards (2 MiB CRDT SIMD read = ~50 us,
-        // matching OldMergeCards break-even above OS condvar wakeup latency),
-        // and scale at 262,144 cards (128 MiB) per worker capped at 16 DRAM-BW
-        // threads.
+        // Roofline-calibrated BW-bound SIMD CRDT scan (4B/card, ~40 GB/s) plus
+        // overflow-weighted precise card scans (`HELIX_CRDT_OVERFLOW` = 64x
+        // clean card cost): bound clean cards strictly by active
+        // `[base, min(tams,top))` cards of scannable non-leaf Old/Humongous
+        // regions, stay single-threaded when weighted work <= 524,288 cards
+        // (preserving the exact 2 MiB clean SIMD floor), and ramp smoothly
+        // `1 -> 2 -> 3 -> ...` at 262,144 weighted cards/worker capped at 16
+        // DRAM-BW threads (zero 1 -> 3 discontinuity at 524,289).
         size_t effCards = workUnits;
         uint32_t committed = HelixHeap_CommittedRegions(heap);
         size_t scannableCards =
@@ -1852,11 +2050,23 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         if (scannableCards < effCards) {
             effCards = scannableCards;
         }
-        if (effCards <= 524288U) {
+        uint64_t overflowCards = atomic_load_explicit(&heap->crdtOverflowCards,
+                                                      memory_order_relaxed);
+        if (overflowCards > (uint64_t)effCards) {
+            overflowCards = (uint64_t)effCards;
+        }
+        uint64_t weightedCards =
+            (uint64_t)effCards +
+            overflowCards * (uint64_t)(HELIX_CRDT_OVERFLOW_CARD_WEIGHT - 1U);
+        if (weightedCards <= 524288ULL) {
             return 1;
         }
-        int t = clampUsefulThreads(
-            effCards > 0U ? ((effCards + 262143U) / 262144U) : 1U);
+        uint64_t rampCards = weightedCards - 262144ULL;
+        uint64_t units64 = (rampCards + 262143U) / 262144U;
+        if (units64 > (uint64_t)HELIX_MAX_GC_THREADS) {
+            units64 = (uint64_t)HELIX_MAX_GC_THREADS;
+        }
+        int t = clampUsefulThreads((size_t)units64);
         size_t commBytes = (size_t)committed << heap->regionShift;
         int compactCap = (commBytes <= ((size_t)32U << 20)) ? 2 : 4;
         if (commBytes <= ((size_t)64U << 20) && t > compactCap) {
@@ -1989,7 +2199,7 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         // per normal worker, ~8 MiB/core scanned in < 40 us) stay strictly on
         // the already-spinning P-core / normal workers instead of waking cold
         // E-core or cross-NUMA chasing threads.
-        int normT = heap->normalGcThreads > 0 ? heap->normalGcThreads : 1;
+        int normT = HelixHeap_LiveNormalGcThreads(heap);
         if (effYoungCards < (size_t)normT * 16384U && t > normT) {
             t = normT;
         }
@@ -2028,7 +2238,7 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         size_t markUnits =
             (commBytes + (4U * 1024U * 1024U) - 1U) / (4U * 1024U * 1024U);
         int t = clampUsefulThreads(markUnits);
-        int normT = heap->normalGcThreads > 0 ? heap->normalGcThreads : 1;
+        int normT = HelixHeap_LiveNormalGcThreads(heap);
         int compactCap = (commBytes <= ((size_t)32U << 20)) ? 2 : 4;
         if (task == HELIX_TASK_OLD_MARK && commBytes <= ((size_t)64U << 20) &&
             t > compactCap) {
@@ -2055,6 +2265,8 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
     case HELIX_TASK_STW_PRUNE_SPECIALS:
     case HELIX_TASK_STW_RELOCATE_ROOTS:
     case HELIX_TASK_STW_FINAL_MARK_REGIONS:
+    case HELIX_TASK_STW_YOUNG_DRAIN:
+    case HELIX_TASK_STW_OLD_DRAIN_LVB:
         return clampUsefulThreads(workUnits);
     case HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES: {
         // Post-Final-Mark pre-TAMS `allocBitmap &= liveBitmap` pruning across
@@ -2110,6 +2322,11 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
     }
 }
 
+int HelixWorkers_ComputeOldBuildRSetThreadsForTest(HelixHeap *heap,
+                                                   size_t workUnits) {
+    return maxUsefulThreadsForTask(heap, HELIX_TASK_OLD_BUILD_RSET, workUnits);
+}
+
 static const char *helix_taskName(HelixWorkerTask task) {
     switch (task) {
     case HELIX_TASK_YOUNG_EVAC:
@@ -2148,6 +2365,10 @@ static const char *helix_taskName(HelixWorkerTask task) {
         return "StwFinalMarkRegions";
     case HELIX_TASK_STW_RELOCATE_ROOTS:
         return "StwRelocateRoots";
+    case HELIX_TASK_STW_YOUNG_DRAIN:
+        return "StwYoungDrain";
+    case HELIX_TASK_STW_OLD_DRAIN_LVB:
+        return "StwOldDrainLvb";
     default:
         return "Other";
     }
@@ -2376,14 +2597,16 @@ static void helix_aggregateTaskSkewReport(HelixHeap *heap, HelixWorkerTask task,
          ((task != HELIX_TASK_STW_SCAN_ROOTS &&
            task != HELIX_TASK_STW_TRACE_VT_STACKS &&
            task != HELIX_TASK_STW_PRUNE_SPECIALS &&
-           task != HELIX_TASK_STW_FINAL_MARK_REGIONS) ||
+           task != HELIX_TASK_STW_FINAL_MARK_REGIONS &&
+           task != HELIX_TASK_STW_YOUNG_DRAIN &&
+           task != HELIX_TASK_STW_OLD_DRAIN_LVB) ||
           totalBytes >= ((uint64_t)workers * 64ULL * 1024ULL)));
     // Suppress asymmetric P-vs-E work-ratio warnings strictly during
     // heterogeneous multi-cluster chasing bursts (`workers > perfCoreCount`),
     // where faster P-cores stealing 2-3x more work than E-cores is optimal.
+    int livePerf = HelixHeap_LivePerfCoreCount(heap);
     bool heteroBurst =
-        (heap->powerMode == HELIX_POWER_MODE_ECO) ||
-        (heap->perfCoreCount > 0 && workers > heap->perfCoreCount);
+        (heap->powerMode == HELIX_POWER_MODE_ECO) || (workers > livePerf);
     if (UNLIKELY(!wasPreempted && !midTaskChasingBoost && !heteroBurst &&
                  (bytesIF > 2500U || warnWorkIF))) {
         if (outWarn != NULL) {
@@ -2448,8 +2671,10 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
     bool genuineChasing =
         useChasingThreads ||
         atomic_load_explicit(&heap->chasingMode, memory_order_acquire);
-    int desired = (genuineChasing || ecoInteractive) ? heap->chasingGcThreads
-                                                     : heap->normalGcThreads;
+    int liveNormal = HelixHeap_LiveNormalGcThreads(heap);
+    int liveChasing = HelixHeap_LiveChasingGcThreads(heap);
+    int livePerf = HelixHeap_LivePerfCoreCount(heap);
+    int desired = (genuineChasing || ecoInteractive) ? liveChasing : liveNormal;
 #ifdef SCALANATIVE_GC_CONFIG_THREADS
     int compileThreads = SCALANATIVE_GC_CONFIG_THREADS;
     bool hasExplicitOverride =
@@ -2466,12 +2691,12 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
     if (!hasExplicitOverride &&
         atomic_load_explicit(&heap->memCtrl.quotaCpuMilli,
                              memory_order_relaxed) >= HELIX_CPU_MILLI_MIN) {
-        int dynNormal = heap->normalGcThreads;
-        int dynChasing = heap->chasingGcThreads;
+        int dynNormal = liveNormal;
+        int dynChasing = liveChasing;
         uint32_t effCpuMilli =
             HelixMemoryControl_EffectiveCpuMilli(&heap->memCtrl);
         HelixPlatform_ComputeThreadBudgetForCpuMilli(
-            heap->platform, effCpuMilli, heap->perfCoreCount, isEcoMode,
+            heap->platform, effCpuMilli, livePerf, isEcoMode,
             heap->envGcThreads, compileThreads, &dynNormal, &dynChasing);
         int dynDesired =
             (genuineChasing || ecoInteractive) ? dynChasing : dynNormal;
@@ -2482,8 +2707,7 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
     bool frameActive =
         hasFrameLoop && HelixFramePacing_IsActive(heap, dispatchNowNs);
     desired = HelixFramePacing_ApplyRenderCoreReservation(
-        desired, heap->perfCoreCount, frameActive, genuineChasing,
-        hasExplicitOverride);
+        desired, livePerf, frameActive, genuineChasing, hasExplicitOverride);
     int maxUseful = maxUsefulThreadsForTask(heap, task, workUnits);
     if (desired > maxUseful)
         desired = maxUseful;
@@ -2632,23 +2856,31 @@ void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
             // hardcoded core constant) so fractional/single-core and heavily
             // oversubscribed containers never block STW in `cond_wait` on a
             // preempted helper.
-            bool heavyStwRescueOrScrub =
-                ((task == HELIX_TASK_STW_RESCUE_PINNED ||
-                  task == HELIX_TASK_STW_SCRUB_PINNED) &&
-                 workUnits >= 4U);
+            bool heavyStwWork = ((task == HELIX_TASK_STW_SCAN_ROOTS ||
+                                  task == HELIX_TASK_STW_TRACE_VT_STACKS ||
+                                  task == HELIX_TASK_STW_FINAL_MARK ||
+                                  task == HELIX_TASK_STW_RESCUE_PINNED ||
+                                  task == HELIX_TASK_STW_SCRUB_PINNED ||
+                                  task == HELIX_TASK_STW_PRUNE_SPECIALS ||
+                                  task == HELIX_TASK_STW_FINAL_MARK_REGIONS ||
+                                  task == HELIX_TASK_STW_YOUNG_DRAIN ||
+                                  task == HELIX_TASK_STW_OLD_DRAIN_LVB ||
+                                  task == HELIX_TASK_STW_RELOCATE_ROOTS) &&
+                                 workUnits >= 4U);
             uint32_t effCpuMilli =
                 HelixMemoryControl_EffectiveCpuMilli(&heap->memCtrl);
+            int liveNormal = HelixHeap_LiveNormalGcThreads(heap);
+            int liveChasing = HelixHeap_LiveChasingGcThreads(heap);
             bool allowStwParallel = HelixPolicy_ShouldRunStwParallelHelpers(
-                effCpuMilli, heap->normalGcThreads, heap->envGcThreads,
-                heavyStwRescueOrScrub);
+                effCpuMilli, liveNormal, heap->envGcThreads, heavyStwWork);
             if (!allowStwParallel) {
                 desired = 1;
             } else {
                 desired = (useChasingThreads ||
                            atomic_load_explicit(&heap->chasingMode,
                                                 memory_order_acquire))
-                              ? heap->chasingGcThreads
-                              : heap->normalGcThreads;
+                              ? liveChasing
+                              : liveNormal;
             }
         }
         int maxUseful = maxUsefulThreadsForTask(heap, task, workUnits);
@@ -2872,6 +3104,8 @@ void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
         }
         atomic_store_explicit(&heap->lastYoungCardTotalScanned, totalDirty,
                               memory_order_release);
+        atomic_store_explicit(&heap->lastYoungCycleCardsScanned, totalDirty,
+                              memory_order_release);
         uint32_t imbalancePermille = 1000U;
         if (workers >= 2 &&
             totalDirty >= (size_t)workers * 4U * HELIX_CARD_FINE_BATCH) {
@@ -2885,9 +3119,9 @@ void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
                               imbalancePermille, memory_order_release);
         mutex_unlock(&heap->taskDispatchLock);
         helix_emitTaskSkewWarnSafe(&skewWarn);
+        int livePerfY = HelixHeap_LivePerfCoreCount(heap);
         bool heteroYoungBurst =
-            (heap->powerMode == HELIX_POWER_MODE_ECO) ||
-            (heap->perfCoreCount > 0 && workers > heap->perfCoreCount);
+            (heap->powerMode == HELIX_POWER_MODE_ECO) || (workers > livePerfY);
         if (UNLIKELY(!skewWarn.midTaskChasingBoost && !heteroYoungBurst &&
                      totalDirty >=
                          (size_t)workers * 32U * HELIX_CARD_FINE_BATCH &&

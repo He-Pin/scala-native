@@ -191,8 +191,10 @@ typedef enum HelixWorkerTask {
     HELIX_TASK_OLD_PRECLEAR_METADATA = 19,
     HELIX_TASK_STW_PRUNE_SPECIALS = 20,
     HELIX_TASK_STW_FINAL_MARK_REGIONS = 21,
-    HELIX_TASK_STW_RELOCATE_ROOTS = 22,
-    HELIX_TASK_COUNT = 23
+    HELIX_TASK_STW_YOUNG_DRAIN = 22,
+    HELIX_TASK_STW_OLD_DRAIN_LVB = 23,
+    HELIX_TASK_STW_RELOCATE_ROOTS = 24,
+    HELIX_TASK_COUNT = 25
 } HelixWorkerTask;
 
 // Concurrent WeakReference processing bitmask flags.
@@ -516,6 +518,13 @@ typedef struct HelixHeap {
     // Init-Group-g STW so preemptive Young GCs keep owning `cardSnapshot`
     // independently while union-scanning `cardSnapshot | oldGroupCardSnapshot`.
     uint8_t *oldGroupCardSnapshot;
+    // Immutable reservation base pointers for the 6 swappable card-table
+    // buffers (published once on Init / EnsureYoungMetadata /
+    // EnsureOldMetadata). Used by `HelixHeap_TryShrinkTail` to advise shrunk
+    // tail pages outside `gcCycleLock` without racing STW pointer swaps.
+    uint8_t *cardBackingInit;
+    uint8_t *cardBackingYoung;
+    uint8_t *cardBackingOld[4];
     // Per-region byte offset snapshot `[0, regionSize]` captured for active
     // YOUNG / YOUNG_SURVIVOR regions inside Init-Group-g STW for Phase 4.3
     // `workerOldUpdateRefs` (`scanLimit = base + oldPhase4YoungLimitOff[r]`),
@@ -537,6 +546,10 @@ typedef struct HelixHeap {
     HelixBitmap groupRSets[HELIX_MAX_GROUPS];
     // Global Cross-Region Discover Table: 4 bytes per 512B card = 0.78%.
     HelixCRDT crdt;
+    // Exact count of unique cards transitioning to `HELIX_CRDT_OVERFLOW` during
+    // the current Old Phase 1 Mark cycle (reset at Init-Old-Mark STW; consumed
+    // by `OLD_BUILD_RSET` thread sizing and initial claim throttling).
+    atomic_uint_fast64_t crdtOverflowCards;
 
     // -------------------------------------------------------------------------
     // Cache-line isolated region pool, free list & emergency OOM reserve
@@ -668,6 +681,21 @@ typedef struct HelixHeap {
     // True while an Old Group-g CSet is armed or merging cards after
     // Finish-Group-g (oldGroupCardSnapshot is live).
     atomic_bool oldGroupEvacActive;
+    // Pure 3-state 1C+ anti-snowball protocol (proven in HelixDeltaDemotion):
+    // - `oldGroupSnapYoungConsumed`: reset false at Init-Group-g STW; set true
+    //   strictly inside Finish-Young STW (`csetCount > 0`) once preemptive
+    //   Young GC #1 has union-scanned `oldGroupCardSnapshot` and re-dirtied
+    //   all surviving Old->Young edges into active `cardTable`. Subsequent
+    //   preemptive Young GCs #2..K skip `oldGroupCardSnapshot`, Phase 4.2
+    //   copies dual-mark `cardTable` via `CAS(0 -> 2)`, and
+    //   `workerOldMergeCards` zeroes `oldGroupCardSnapshot` without merging it
+    //   into `cardTable`.
+    // - `oldGroupPhase43Started`: set true after Phase 4.2 joins and before
+    //   Phase 4.3 begins so Phase 4.3 late copies mark ONLY `cardTable` via
+    //   `CAS(0 -> 2)`, giving Phase 4.3 workers single-writer ownership to
+    //   prune pure-Old cards (`!sawYoungTarget`) from `oldGroupCardSnapshot`.
+    atomic_bool oldGroupSnapYoungConsumed;
+    atomic_bool oldGroupPhase43Started;
     atomic_bool explicitGcActive;
     bool explicitGcStw;
     // Admission gate blocking new Young GCs during STW transition boundaries
@@ -718,6 +746,8 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t lastOldGcCountOnYoungSkip;
     atomic_uint_fast64_t coRunYoungDuringOldMarkCount;
     atomic_uint_fast64_t preemptYoungDuringOldPhase4Count;
+    atomic_uint_fast64_t oldGroupSnapYoungSkips;
+    atomic_uint_fast64_t oldGroupSnapPrunedCards;
     // Telemetry for Phase 4 Delta-to-RSet Demotion: delta-dirty cards scanned
     // per group in the most recent Old GC cycle and total future-group edges
     // demoted from delta/snapshot cards into `groupRSets[dstG]`.
@@ -972,6 +1002,9 @@ typedef struct HelixHeap {
     _Atomic(void *) stwRescueState;
     _Atomic(void *) stwRelocateState;
     bool stwFinalMarkAllowTracer;
+    bool stwFinalMarkRecordCrdt;
+    HelixWorkChunk *stwOldLvbSingleChunk;
+    atomic_size_t stwOldLvbCursor;
     atomic_uint_fast64_t lastStwSpecialYoungSkipped;
     atomic_uint_fast64_t lastStwSpecialOldGroupSkipped;
     atomic_uint_fast64_t lastOldFinalMarkVtSkipped;
@@ -1002,10 +1035,15 @@ typedef struct HelixHeap {
     // -------------------------------------------------------------------------
     _Alignas(HELIX_CACHE_LINE_SIZE) int envGcThreads;
     int envNprocsCap;
-    int resolvedNprocs;
-    int normalGcThreads;
-    int chasingGcThreads;
-    int perfCoreCount;
+    // Live bidirectional container CPU-budget ceilings (atomic for TSan-clean
+    // scale-up / scale-down updates from `RefreshCpuCapacity` without locks);
+    // `hostPerfCoreCount` stays immutable after initial resolution so a pod
+    // starting at 0.25c recovers true P-core topology upon vertical scale-up.
+    atomic_int resolvedNprocs;
+    atomic_int normalGcThreads;
+    atomic_int chasingGcThreads;
+    atomic_int perfCoreCount;
+    int hostPerfCoreCount;
     // Immutable after HelixHeap_Init (written before any GC/mutator threads
     // exist); platform strategy table governs per-OS mobile/desktop/embedded
     // scheduling, QoS, spin-park, and decay parameters; runtime Eco<->
@@ -1023,6 +1061,7 @@ typedef struct HelixHeap {
     atomic_bool threadCountsResolved;
     mutex_t workerSpawnLock;
     atomic_bool workerSpawnFailed;
+    atomic_uint_fast64_t workerSpawnRetryAfterNs;
     int spawnedWorkerCount;
     atomic_int totalWorkerCount;
     atomic_bool workersShutdown;
@@ -1097,6 +1136,10 @@ typedef struct HelixHeap {
         atomic_size_t youngWorkerCardsScanned[HELIX_MAX_GC_THREADS + 1];
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t lastYoungCardTotalScanned;
     atomic_uint_fast32_t lastYoungCardImbalancePermille;
+    // Current-cycle Young card count updated on BOTH parallel dispatch and
+    // `HELIX_WORKER_ID_FALLBACK` (consumed by `[HELIX_DIAG_YC]` without
+    // breaking `sum(youngWorkerCardsScanned[]) == lastYoungCardTotalScanned`).
+    atomic_size_t lastYoungCycleCardsScanned;
     // Full-phase zero-contention worker skew oracle: cache-line-padded slots
     // written once per worker at phase exit (synchronized via `workerLock`
     // rendezvous) and summarized per `HelixWorkerTask`.
@@ -2886,10 +2929,47 @@ bool HelixHeap_RegisterWeakSlots(HelixHeap *heap, void **slots, size_t count);
 void HelixHeap_UnregisterWeakSlots(HelixHeap *heap, void **slots);
 
 // Parallel worker dispatch (supports lazy init & chasing mode dynamic burst).
+static inline int HelixHeap_LiveResolvedNprocs(const HelixHeap *heap) {
+    if (heap == NULL) {
+        return 1;
+    }
+    int v = atomic_load_explicit(&heap->resolvedNprocs, memory_order_acquire);
+    return v > 0 ? v : 1;
+}
+static inline int HelixHeap_LiveNormalGcThreads(const HelixHeap *heap) {
+    if (heap == NULL) {
+        return 1;
+    }
+    int v = atomic_load_explicit(&heap->normalGcThreads, memory_order_acquire);
+    return v > 0 ? v : 1;
+}
+static inline int HelixHeap_LiveChasingGcThreads(const HelixHeap *heap) {
+    if (heap == NULL) {
+        return 1;
+    }
+    int v = atomic_load_explicit(&heap->chasingGcThreads, memory_order_acquire);
+    return v > 0 ? v : 1;
+}
+static inline int HelixHeap_LivePerfCoreCount(const HelixHeap *heap) {
+    if (heap == NULL) {
+        return 1;
+    }
+    int v = atomic_load_explicit(&heap->perfCoreCount, memory_order_acquire);
+    return v > 0 ? v : 1;
+}
+
 int HelixHeap_ComputeDefaultNormalThreads(int nprocs);
 int HelixHeap_ComputeNormalThreadsForTopology(int nprocs, int perfProcs,
                                               bool isEco);
 void HelixHeap_EnsureThreadCountsResolved(HelixHeap *heap);
+int HelixWorkers_ProbeLiveAffinityProcs(void);
+bool HelixWorkers_SyncLiveThreadBudgetLocked(HelixHeap *heap,
+                                             uint32_t quotaCpuMilli,
+                                             uint32_t *ioScaleUpStreak);
+bool HelixMemoryControl_ApplySyntheticCpuQuotaForTest(HelixHeap *heap,
+                                                      uint32_t quotaCpuMilli);
+int HelixWorkers_ComputeOldBuildRSetThreadsForTest(HelixHeap *heap,
+                                                   size_t workUnits);
 void HelixHeap_SetPeriodicGcIntervalNs(HelixHeap *heap, uint64_t intervalNs);
 bool HelixHeap_EnsureBgCoordinator(HelixHeap *heap);
 void HelixHeap_EnsureWorkersForTask(HelixHeap *heap, bool useChasingThreads);

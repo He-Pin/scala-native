@@ -724,7 +724,8 @@ helixYoungYieldIfStopPending(HelixHeap *heap, HelixYoungEdgeQueue *edges,
 #endif
 }
 
-void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
+static void helix_workerYoungEvacImpl(HelixHeap *heap, int workerId,
+                                      bool isConcurrent, bool skipCardScan) {
     helix_resetWorkerPlabs(heap);
     const bool isParallel =
         (workerId != HELIX_WORKER_ID_FALLBACK &&
@@ -737,8 +738,12 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
         atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
     bool oldGroupActive =
         atomic_load_explicit(&heap->oldGroupEvacActive, memory_order_acquire);
+    const bool oldGroupSnapConsumed =
+        oldGroupActive && atomic_load_explicit(&heap->oldGroupSnapYoungConsumed,
+                                               memory_order_acquire);
     const uint8_t *oldGroupSnap =
-        (oldGroupActive && HelixHeap_HasOldMetadata(heap))
+        (oldGroupActive && !oldGroupSnapConsumed &&
+         HelixHeap_HasOldMetadata(heap))
             ? atomic_load_explicit(
                   (_Atomic(uint8_t *) *)&heap->oldGroupCardSnapshot,
                   memory_order_acquire)
@@ -857,8 +862,9 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     const size_t totalCards = heap->youngCardLimit;
     const size_t fineBatch = HELIX_CARD_FINE_BATCH;
     const uint32_t committed = HelixHeap_CommittedRegions(heap);
-    const bool useForkJoin = (isParallel && HelixFj_SlotIndex(workerId) >= 0 &&
-                              cardsPerRegion >= fineBatch);
+    const bool useForkJoin =
+        (!skipCardScan && isParallel && HelixFj_SlotIndex(workerId) >= 0 &&
+         cardsPerRegion >= fineBatch);
     const uint8_t fjDomain =
         useForkJoin ? HelixFj_RegisterWorkerDomain(&heap->fjPool, workerId)
                     : 0U;
@@ -867,11 +873,11 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     size_t localDirtyCardsScanned = 0U;
     uint64_t localStallSpins = 0ULL;
 
-    for (;;) {
+    for (; !skipCardScan;) {
         // A sweep of clean cards evacuates nothing and would let an aborting
         // thread wait.
         HelixYoungEdgeQueue_LeaveStripe(&edges);
-        if (isParallel) {
+        if (isConcurrent && isParallel) {
             helixYoungYieldIfStopPending(heap, &edges, &specialBatch,
                                          &coOldLiveCache);
         }
@@ -1354,12 +1360,13 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     // worker termination rendezvous (`youngEvacWorkingWorkers`).
     uint32_t step2Objs = 0U;
     for (;;) {
-        if (isParallel) {
+        if (isConcurrent && isParallel) {
             helixYoungYieldIfStopPending(heap, &edges, &specialBatch,
                                          &coOldLiveCache);
         }
         for (;;) {
-            if (isParallel && UNLIKELY((step2Objs++ & 63U) == 63U)) {
+            if (isConcurrent && isParallel &&
+                UNLIKELY((step2Objs & 63U) == 63U)) {
                 helixYoungYieldIfStopPending(heap, &edges, &specialBatch,
                                              &coOldLiveCache);
             }
@@ -1373,6 +1380,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                 youngEvacuateOldestEdge(heap, &edges);
                 continue;
             }
+            step2Objs++;
 
             uintptr_t rawBits = (uintptr_t)rawEntry;
             bool itemVerified =
@@ -1478,6 +1486,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
             if (UNLIKELY(arrHdr == 0U || HelixObject_IsForwardedWord(arrHdr))) {
                 continue;
             }
+            step2Objs++;
             ArrayHeader *ah = (ArrayHeader *)arrObj;
             HelixRegionState objSt = (HelixRegionState)atomic_load_explicit(
                 &heap->regions[ySlice.srcRegion].state, memory_order_acquire);
@@ -1689,14 +1698,91 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
         atomic_fetch_add_explicit(&heap->youngPromotedBytes,
                                   stats.promotedBytes, memory_order_relaxed);
     }
-    if (workerId >= 0 && workerId <= HELIX_MAX_GC_THREADS) {
-        atomic_store_explicit(&heap->youngWorkerCardsScanned[workerId],
-                              localDirtyCardsScanned, memory_order_release);
+    if (!skipCardScan) {
+        if (workerId >= 0 && workerId <= HELIX_MAX_GC_THREADS) {
+            atomic_store_explicit(&heap->youngWorkerCardsScanned[workerId],
+                                  localDirtyCardsScanned, memory_order_release);
+        } else if (workerId == HELIX_WORKER_ID_FALLBACK) {
+            // Publish current-cycle single-thread fallback scan telemetry
+            // without touching `youngWorkerCardsScanned[]`,
+            // `lastYoungCardTotalScanned`, or `workerMetrics[]` (preserving
+            // parallel-dispatch skew invariants while keeping `[HELIX_DIAG_YC]`
+            // current during Old Phase 1/3).
+            atomic_store_explicit(&heap->lastYoungCycleCardsScanned,
+                                  localDirtyCardsScanned, memory_order_release);
+        }
     }
-    HelixHeap_RecordWorkerMetrics(heap, workerId,
-                                  (uint64_t)localDirtyCardsScanned,
-                                  (uint64_t)stats.copiedBytes, localStallSpins);
+    HelixHeap_RecordWorkerMetrics(
+        heap, workerId,
+        skipCardScan ? (uint64_t)step2Objs : (uint64_t)localDirtyCardsScanned,
+        (uint64_t)stats.copiedBytes, localStallSpins);
     helix_resetWorkerPlabs(heap);
+}
+
+void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
+    helix_workerYoungEvacImpl(heap, workerId, /*isConcurrent=*/true,
+                              /*skipCardScan=*/false);
+}
+
+void helix_workerStwYoungDrain(HelixHeap *heap, int workerId) {
+    helix_workerYoungEvacImpl(heap, workerId, /*isConcurrent=*/false,
+                              /*skipCardScan=*/true);
+}
+
+static void drainYoungWindowBInStw(HelixHeap *heap, uint32_t *outWorkers,
+                                   size_t *outChunks) {
+    uint32_t maxWorkers = 0U;
+    size_t totalChunks = 0U;
+    for (;;) {
+        bool hasDeque = (heap->youngWorkDeque != NULL &&
+                         HelixChunkDequePool_HasWork(heap->youngWorkDeque));
+        if (UNLIKELY(hasDeque)) {
+            // Defensively flush any residual Chase-Lev deque chunks into the
+            // shared `youngWorkQueue` BEFORE resetting deque metadata or
+            // taking the inline fallback path (STW guarantees zero concurrent
+            // Young workers).
+            for (int s = 0; s < HELIX_FJ_MAX_SLOTS; s++) {
+                HelixChunkDeque_FlushOwner(heap->youngWorkDeque, s,
+                                           &heap->youngWorkQueue);
+            }
+        }
+        size_t qChunks = HelixWorkQueue_ChunkCount(&heap->youngWorkQueue);
+        size_t slices =
+            HelixArraySliceQueue_Count(&heap->youngEvacArraySliceQueue);
+        bool has32 = (qChunks >= 2U) ||
+                     (qChunks == 1U &&
+                      HelixWorkQueue_CountAtLeast(&heap->youngWorkQueue, 32U));
+        size_t drainUnits = HelixPolicy_ComputeStwYoungDrainUnits(
+            qChunks, has32, slices, hasDeque);
+        if (drainUnits == 0U) {
+            break;
+        }
+        totalChunks += qChunks + slices;
+        if (drainUnits > 1U && atomic_load_explicit(&heap->totalWorkerCount,
+                                                    memory_order_acquire) > 0) {
+            atomic_store_explicit(&heap->youngEvacWorkingWorkers, 0,
+                                  memory_order_release);
+            HelixChunkDequePool_ResetMetadata(heap->youngWorkDeque);
+            HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_YOUNG_DRAIN,
+                                         drainUnits, drainUnits >= 4U);
+            uint32_t w = (uint32_t)atomic_load_explicit(
+                &heap->lastStwRootWorkers, memory_order_acquire);
+            if (w > maxWorkers) {
+                maxWorkers = w;
+            }
+        } else {
+            helix_workerStwYoungDrain(heap, HELIX_WORKER_ID_FALLBACK);
+            if (maxWorkers < 1U) {
+                maxWorkers = 1U;
+            }
+        }
+    }
+    if (outWorkers != NULL) {
+        *outWorkers = maxWorkers;
+    }
+    if (outChunks != NULL) {
+        *outChunks = totalChunks;
+    }
 }
 
 // Cooperative pause/resume handshake for concurrent Old Phase 1 marking
@@ -3198,6 +3284,11 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     if (coRunningOldGroup) {
         atomic_fetch_add_explicit(&heap->preemptYoungDuringOldPhase4Count, 1,
                                   memory_order_relaxed);
+        if (atomic_load_explicit(&heap->oldGroupSnapYoungConsumed,
+                                 memory_order_acquire)) {
+            atomic_fetch_add_explicit(&heap->oldGroupSnapYoungSkips, 1ULL,
+                                      memory_order_relaxed);
+        }
     }
 
     // O(1) Double Card Table swap inside Init-Young STW: mutators resume onto
@@ -3254,7 +3345,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 "cset=%.3fms csetCount=%u free=%u maxCSet=%u spec=%zu "
                 "skip=%llu res=%zu stkKB=%llu custKB=%llu specKB=%llu "
                 "dynKB=%llu dyn=%.3fms partial=%d fullScan=%u edenW=%u "
-                "weighted=%u\n",
+                "weighted=%u mut=%zu stwW=%u\n",
                 (double)(iyT4 - iyT0) / 1e6, (double)(iyT1 - iyT0) / 1e6,
                 (double)(iyT2 - iyT1) / 1e6, (double)(iyT4 - iyT3) / 1e6,
                 csetCount, freeNow, maxYoungCSet, heap->specialObjectCount,
@@ -3283,7 +3374,11 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                     1e6,
                 (int)partialYoungCSet, youngFullScanCount,
                 weightedBudget.edenWeightPm,
-                (unsigned)weightedBudget.applyWeightedCap);
+                (unsigned)weightedBudget.applyWeightedCap,
+                atomic_load_explicit(&heap->lastStwMutatorCount,
+                                     memory_order_relaxed),
+                (unsigned)atomic_load_explicit(&heap->lastStwRootWorkers,
+                                               memory_order_relaxed));
         } else {
             GC_LOG_DEBUG(
                 "Helix Init-Young STW slow (%.3fms): prep=%.3fms "
@@ -3308,7 +3403,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
          (!HelixWorkQueue_IsEmpty(&heap->youngWorkQueue) ||
           HelixArraySliceQueue_Count(&heap->youngEvacArraySliceQueue) > 0U);
          prePass++) {
-        helix_workerYoungEvac(heap, HELIX_WORKER_ID_FALLBACK);
+        helix_workerYoungEvacImpl(heap, HELIX_WORKER_ID_FALLBACK,
+                                  /*isConcurrent=*/true,
+                                  /*skipCardScan=*/true);
     }
     // All parallel Young card-scan workers AND residual drain passes have
     // finished (`youngCardCursor >= totalCards`, `youngAssistOpen == false`):
@@ -3353,12 +3450,13 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
 
     // Drain any final objects (including late Window-B mutator LVB Old copies)
     // to a strict fixpoint while all mutators are paused at safepoints.
-    // Pass HELIX_WORKER_ID_FALLBACK: Finish-Young STW does not hold
-    // `taskDispatchLock` and may overlap with Old Phase 3 worker 0.
-    do {
-        helix_workerYoungEvac(heap, HELIX_WORKER_ID_FALLBACK);
-    } while (!HelixWorkQueue_IsEmpty(&heap->youngWorkQueue) ||
-             HelixArraySliceQueue_Count(&heap->youngEvacArraySliceQueue) > 0U);
+    // Substantial Window-B backlogs fan out across all idle hardware cores via
+    // `HELIX_TASK_STW_YOUNG_DRAIN` (`HelixHeap_RunStwParallelTask` uses
+    // non-blocking `trylock` on `taskDispatchLock` and safely falls back to
+    // `HELIX_WORKER_ID_FALLBACK` if Old Phase 3 holds the pool).
+    uint32_t diagFyEvacW = 0U;
+    size_t diagFyEvacChunks = 0U;
+    drainYoungWindowBInStw(heap, &diagFyEvacW, &diagFyEvacChunks);
     uint64_t fyT1 = dbgTiming ? Time_current_nanos() : 0ULL;
 
 #if defined(SCALANATIVE_HELIX_STACKFRAME)
@@ -3418,10 +3516,12 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                     stderr,
                     "[HELIX_DIAG_FY] total=%.3fms evac=%.3fms "
                     "rescue=%.3fms weak=%.3fms coOld=%.3fms "
-                    "reclaim=0.000ms coRun=%d concWeak=1\n",
+                    "reclaim=0.000ms coRun=%d concWeak=1 evacW=%u "
+                    "evacChunks=%zu\n",
                     (double)(fyT4 - fyT0) / 1e6, (double)(fyT1 - fyT0) / 1e6,
                     (double)(fyT2 - fyT1) / 1e6, (double)(fyT3 - fyT2) / 1e6,
-                    (double)(fyT4 - fyT3) / 1e6, (int)coRunningOldMark);
+                    (double)(fyT4 - fyT3) / 1e6, (int)coRunningOldMark,
+                    diagFyEvacW, diagFyEvacChunks);
             } else {
                 GC_LOG_DEBUG(
                     "Helix Finish-Young STW slow (%.3fms, concWeak=1): "
@@ -3443,15 +3543,27 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         atomic_fetch_and_explicit(
             (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
             (uint8_t)~HELIX_WEAK_PROC_YOUNG, memory_order_release);
-        while (!HelixWorkQueue_IsEmpty(&heap->youngWorkQueue) ||
-               HelixArraySliceQueue_Count(&heap->youngEvacArraySliceQueue) >
-                   0U) {
-            helix_workerYoungEvac(heap, HELIX_WORKER_ID_FALLBACK);
-        }
+        drainYoungWindowBInStw(heap, NULL, NULL);
         if (coRunningOldMark) {
             HelixBarrier_FlushAllMutatorSatb(heap);
             updateAndPruneOldMarkQueuesForYoungCSetSTW(heap);
         }
+    }
+
+    // Pure 3-state 1C+ anti-snowball: this Young GC (`csetCount > 0`) has
+    // completed scanning `oldGroupCardSnapshot` and re-dirtying every
+    // surviving Old->Young card into active `cardTable`. Mark
+    // `oldGroupSnapYoungConsumed = true` strictly inside Finish-Young STW
+    // BEFORE `HelixVerify_CheckSTW` so:
+    //  1) `GC_HELIX_VERIFY=1` immediately checks that zero surviving
+    //     Old->Young cards rely on `oldGroupCardSnapshot`,
+    //  2) subsequent preemptive Young GCs #2..K during this Group `g` skip
+    //     `oldGroupCardSnapshot` completely, and
+    //  3) `workerOldMergeCards` clears `oldGroupCardSnapshot` without merging
+    //     dead cards into `cardTable`.
+    if (atomic_load_explicit(&heap->oldGroupEvacActive, memory_order_acquire)) {
+        atomic_store_explicit(&heap->oldGroupSnapYoungConsumed, true,
+                              memory_order_release);
     }
 
     HelixVerify_CheckSTW(heap, HELIX_VERIFY_FINISH_YOUNG, HELIX_CSET_YOUNG,
@@ -3976,7 +4088,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                     "[HELIX_DIAG_FY] total=%.3fms evac=%.3fms rescue=%.3fms "
                     "weak=%.3fms coOld=%.3fms reclaim=%.3fms coRun=%d "
                     "emPin=%u reclaimed=%u cset=%u free0=%u freePreRec=%u "
-                    "oldGrp=%d copyKB=%llu promoKB=%llu\n",
+                    "oldGrp=%d copyKB=%llu promoKB=%llu evacW=%u "
+                    "evacChunks=%zu\n",
                     (double)(fyT5 - fyT0) / 1e6, (double)(fyT1 - fyT0) / 1e6,
                     (double)(fyT2 - fyT1) / 1e6, (double)(fyT3 - fyT2) / 1e6,
                     (double)(fyT4 - fyT3) / 1e6, (double)(fyT5 - fyT4) / 1e6,
@@ -3984,7 +4097,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                     csetCount, freeNow, freeBeforeReclaim,
                     (int)coRunningOldGroup,
                     (unsigned long long)(copiedBytes >> 10),
-                    (unsigned long long)(promotedBytes >> 10));
+                    (unsigned long long)(promotedBytes >> 10), diagFyEvacW,
+                    diagFyEvacChunks);
         } else {
             GC_LOG_DEBUG(
                 "Helix Finish-Young STW slow (%.3fms): evac=%.3fms "
@@ -4014,7 +4128,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     }
     if (UNLIKELY(diagThreshY > 0ULL)) {
         size_t cardsScanned = atomic_load_explicit(
-            &heap->lastYoungCardTotalScanned, memory_order_relaxed);
+            &heap->lastYoungCycleCardsScanned, memory_order_relaxed);
         uint32_t oldNow =
             atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed);
         uint32_t freeNowPost =

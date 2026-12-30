@@ -497,7 +497,7 @@ uint32_t HelixPolicy_ComputeCpuStripeCap(uint32_t effectiveCpuMilli,
 bool HelixPolicy_ShouldRunStwParallelHelpers(uint32_t effectiveCpuMilli,
                                              int normalGcThreads,
                                              int envGcThreads,
-                                             bool heavyRescueOrScrub);
+                                             bool heavyStwWork);
 
 // Law 8 (CFS-Throttle & Severe-Oversubscription Background Overhead Deferral):
 // Defers speculative zero-page pre-touch and non-urgent idle decay while the
@@ -507,6 +507,26 @@ bool HelixPolicy_ShouldDeferBackgroundOverhead(uint32_t cfsThrottlePermille,
                                                uint32_t oversubPenaltyPermille,
                                                uint32_t freeHostMemPermille,
                                                uint32_t memoryPressureFloorPm);
+
+// Bidirectional live container CPU-budget hysteresis (Regime 5, K8s In-Place
+// Pod Resize):
+// - Downward changes apply immediately (0-sample latency) and clear streak.
+// - Upward changes require `HELIX_CPU_SCALE_UP_HYSTERESIS` (2) consecutive
+//   samples before raising live ceilings, filtering transient probe jitter.
+// Returns `true` iff any live budget ceiling strictly increased.
+#define HELIX_CPU_SCALE_UP_HYSTERESIS 2U
+
+typedef struct HelixLiveThreadBudget {
+    int resolvedNprocs;
+    int normalGcThreads;
+    int chasingGcThreads;
+    int perfCoreCount;
+} HelixLiveThreadBudget;
+
+bool HelixPolicy_StepLiveThreadBudget(const HelixLiveThreadBudget *current,
+                                      const HelixLiveThreadBudget *target,
+                                      uint32_t *ioScaleUpStreak,
+                                      HelixLiveThreadBudget *outNext);
 
 bool HelixPolicy_IsAgedOrPromotingSurvivor(uint8_t regionAge,
                                            uint8_t tenuringThreshold,
@@ -547,6 +567,32 @@ size_t HelixPolicy_ComputeEffectiveStwSpecialCount(size_t specialCount,
                                                    uint64_t prevSkipped,
                                                    uint64_t prevResumed,
                                                    bool canSkipCache);
+
+// Parallel STW Window-B / Final-Mark / Finish-Group drain & root-burst
+// policies (1:1 mirrored in `HelixWorkSpan.lean` and CBMC):
+// - Return `0` when all STW drain queues are empty (skip drain completely).
+// - Return `1` for tiny micro-backlogs (`<= 1` chunk below item floor) to
+//   avoid condvar wakeup latency on sub-50us quiet STW pauses.
+// - Scale `>= 4..HELIX_MAX_GC_THREADS` on substantial Window-B / SATB / LVB
+//   backlogs (eliminating single-thread serial cliffs under high concurrency).
+size_t HelixPolicy_ComputeStwYoungDrainUnits(size_t chunkCount,
+                                             bool hasAtLeast32Items,
+                                             size_t arraySlices,
+                                             bool hasDequeWork);
+
+size_t HelixPolicy_ComputeStwMarkWorkUnits(size_t queueChunks,
+                                           bool hasAtLeast32Items,
+                                           size_t spanUnits,
+                                           size_t arraySlices);
+
+size_t HelixPolicy_ComputeStwOldLvbDrainUnits(size_t chunkCount,
+                                              bool hasAtLeast64Items);
+
+bool HelixPolicy_ShouldBurstStwRoots(bool explicitBurst, bool scanSpecials,
+                                     size_t effSpecialCount,
+                                     size_t mutatorCount,
+                                     size_t actualStackBytes,
+                                     size_t customBytes, size_t workUnits);
 
 // Single-bit 64-entry multiplicative hash filter for active pool region IDs
 // (zero false negatives when filtering batch STW pool clears).
@@ -603,12 +649,24 @@ uint32_t HelixPolicy_ApplyClimberYoungTarget(uint32_t baseTargetRegions,
 // Clean-Room Multi-Socket NUMA Block-Cyclic Geometry & Socket-Stripe Partition
 // =============================================================================
 #define HELIX_NUMA_MAX_NODES 16U
+#ifndef HELIX_NUMA_MAX_DOMAINS
+#define HELIX_NUMA_MAX_DOMAINS 16U
+#define HELIX_NUMA_DOMAIN_MASK (HELIX_NUMA_MAX_DOMAINS - 1U)
+#endif
 #define HELIX_NUMA_MAX_CPUS 512U
 #define HELIX_NUMA_MIN_BLOCK_SHIFT 2U
 #define HELIX_NUMA_MAX_BLOCK_SHIFT 6U
+#define HELIX_NUMA_MAX_VMA_BLOCK_SHIFT 16U
+#define HELIX_NUMA_MAX_VMA_BLOCKS 4096U
 #define HELIX_NUMA_TARGET_BLOCK_BYTES ((size_t)16U << 20)
 
 uint32_t HelixPolicy_ChooseNumaBlockShift(size_t regionSize);
+
+uint32_t HelixPolicy_ChooseNumaBlockShiftForHeap(size_t regionSize,
+                                                 uint32_t maxRegions);
+
+uint8_t HelixPolicy_EncodeNumaDomain(uint32_t node, uint32_t subGroup,
+                                     uint32_t nodeCount);
 
 uint32_t HelixPolicy_NumaSlotForRegion(uint32_t regionId, uint32_t blockShift,
                                        uint32_t nodeCount);
@@ -757,6 +815,17 @@ uint64_t HelixPolicy_ComputeStallInclusiveTcpWorkNs(uint64_t deltaGcCpuNs,
 uint32_t HelixPolicy_ComputeRedlinePaceSlices(size_t allocBytes, uint32_t freeR,
                                               uint32_t reserveR,
                                               uint32_t consMarkPermille);
+
+#define HELIX_PROACTIVE_YOUNG_GROW_FLOOR_BYTES ((uint64_t)256ULL << 20)
+#define HELIX_PROACTIVE_YOUNG_GROW_MIN_REGIONS 4U
+#define HELIX_PROACTIVE_YOUNG_GROW_MAX_REGIONS 1024U
+
+uint32_t HelixPolicy_ComputeProactiveYoungGrowStep(uint32_t committed,
+                                                   uint32_t nextSoftMax,
+                                                   size_t regionSize);
+
+uint32_t HelixPolicy_ComputeProgressBudget(uint32_t activeStripes,
+                                           uint32_t effectiveProcs);
 
 #define HELIX_CLOCK_ALIGN_MIN_SHIFT 20U
 #define HELIX_CLOCK_ALIGN_PERF_SHIFT 26U

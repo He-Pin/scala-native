@@ -4,11 +4,12 @@
  * Helix GC's Apache-2.0-compatible Elastic Pulse-Resilient & Square-Root Pacing
  * Controller.
  *
- * Models nondeterministic transitions across all 5 production traffic regimes:
+ * Models nondeterministic transitions across all 6 production traffic regimes:
  *   - REG_IDLE_0       (0% quiescent trough)
  *   - REG_STEADY_75    (75% normal load)
  *   - REG_PULSE_120    (120% sudden <1s square-wave pulse)
  *   - REG_OVERLOAD_200 (200% sustained overload hitting heap ceiling)
+ *   - REG_IMPULSE_1000 (1000% 10x extreme square-wave impulse burst)
  *   - REG_RECOVERY_95  (95% <= 99% post-pulse high-watermark steady state)
  * combined with nondeterministic host/cgroup memory pressure (`freeHostPm`) and
  * 64-mutator contention.
@@ -37,6 +38,7 @@ REG_STEADY_75    == 1
 REG_PULSE_120    == 2
 REG_OVERLOAD_200 == 3
 REG_RECOVERY_95  == 4
+REG_IMPULSE_1000 == 5
 
 ZONE_GREEN   == 0
 ZONE_YELLOW  == 1
@@ -46,7 +48,7 @@ ESC_NORMAL    == 0
 ESC_FORCE_OLD == 1
 ESC_FULL_STW  == 2
 
-\* Exact Max(RESERVE_R, floor(sqrt(5 * env))) for env in [0..80] (flat leaf AST):
+\* Exact Max(RESERVE_R, floor(sqrt(5 * env))) for env in [0..400] (flat leaf AST):
 \* @type: Int => Int;
 SqrtPromoHeadroomFloor4(env) ==
     IF env < 8 THEN 4
@@ -57,12 +59,21 @@ SqrtPromoHeadroomFloor4(env) ==
     ELSE IF env < 52 THEN 15
     ELSE IF env < 65 THEN 17
     ELSE IF env < 80 THEN 19
-    ELSE 20
+    ELSE IF env < 125 THEN 24
+    ELSE IF env < 180 THEN 29
+    ELSE IF env < 245 THEN 34
+    ELSE IF env < 320 THEN 39
+    ELSE 44
 
-\* Pure-LIA quarter-gap step floor(d / 4) for d in [0..80] (zero \div AST):
+\* Pure-LIA quarter-gap step floor(d / 4) for d in [0..400] (zero \div AST):
 \* @type: Int => Int;
-QuarterGap80(d) ==
-    IF d >= 64 THEN 16
+QuarterGap400(d) ==
+    IF d >= 384 THEN 96
+    ELSE IF d >= 320 THEN 80
+    ELSE IF d >= 256 THEN 64
+    ELSE IF d >= 192 THEN 48
+    ELSE IF d >= 128 THEN 32
+    ELSE IF d >= 64 THEN 16
     ELSE IF d >= 48 THEN 12
     ELSE IF d >= 32 THEN 8
     ELSE IF d >= 16 THEN 4
@@ -70,13 +81,24 @@ QuarterGap80(d) ==
     ELSE IF d >= 4 THEN 1
     ELSE 0
 
-\* Pure-LIA eighth-decay step max(1, floor(d / 8)) for d in [1..80] (zero \div AST):
+\* Pure-LIA eighth-decay step ceil(d / 8) for d in [1..400] (zero \div AST,
+\* 1:1 with `HelixPolicy_UpdatePulseEnvelope` & `HelixElasticPacing.lean`):
 \* @type: Int => Int;
-EighthDecay80(d) ==
-    IF d >= 64 THEN 8
-    ELSE IF d >= 48 THEN 6
-    ELSE IF d >= 32 THEN 4
-    ELSE IF d >= 16 THEN 2
+EighthDecay400(d) ==
+    IF d >= 385 THEN 49
+    ELSE IF d >= 321 THEN 41
+    ELSE IF d >= 257 THEN 33
+    ELSE IF d >= 193 THEN 25
+    ELSE IF d >= 129 THEN 17
+    ELSE IF d >= 73 THEN 10
+    ELSE IF d >= 65 THEN 9
+    ELSE IF d >= 57 THEN 8
+    ELSE IF d >= 49 THEN 7
+    ELSE IF d >= 41 THEN 6
+    ELSE IF d >= 33 THEN 5
+    ELSE IF d >= 25 THEN 4
+    ELSE IF d >= 17 THEN 3
+    ELSE IF d >= 9 THEN 2
     ELSE 1
 
 \* Pure-LIA PI integral trim floor(i / 16) for i in [-250..500] (zero \div AST):
@@ -159,9 +181,9 @@ StepRegime(nextReg, instPromo, instSurv, propTrimR, intDelta, demandR, hostPm) =
         isRising  == instPromo > envRate
         isHolding == (~isRising) /\ (holdTicks > 0) /\ (hostPm >= MUZZY_PM)
         nextEnv   ==
-            IF isRising THEN instPromo - QuarterGap80(instPromo - envRate)
+            IF isRising THEN instPromo - QuarterGap400(instPromo - envRate)
             ELSE IF isHolding THEN envRate
-            ELSE IF envRate > instPromo THEN envRate - EighthDecay80(envRate - instPromo)
+            ELSE IF envRate > instPromo THEN envRate - EighthDecay400(envRate - instPromo)
             ELSE envRate
         nextHold  ==
             IF isRising THEN (IF hostPm >= MUZZY_PM THEN HOLD_MAX ELSE 0)
@@ -184,7 +206,9 @@ StepRegime(nextReg, instPromo, instSurv, propTrimR, intDelta, demandR, hostPm) =
 
         canIdleShrink == (nextReg = REG_IDLE_0) /\ (~holdActive) /\ (committedR > softMaxR)
         burstGrowStep ==
-            IF (demandR >= 6) /\ (committedR < MAX_R) /\ (freeR < 8 * RESERVE_R + demandR) THEN
+            IF (demandR >= 16) /\ (committedR < MAX_R) /\ (freeR < 8 * RESERVE_R + demandR) THEN
+                (IF committedR + 32 <= MAX_R THEN 32 ELSE MAX_R - committedR)
+            ELSE IF (demandR >= 6) /\ (committedR < MAX_R) /\ (freeR < 8 * RESERVE_R + demandR) THEN
                 (IF committedR + 16 <= MAX_R THEN 16 ELSE MAX_R - committedR)
             ELSE IF (freeR <= 2 * RESERVE_R + demandR) /\ (committedR < MAX_R) THEN
                 (IF committedR + 8 <= MAX_R THEN 8 ELSE MAX_R - committedR)
@@ -260,10 +284,12 @@ Next ==
     \/ StepRegime(REG_STEADY_75,     8,  40,  0,  -4, 4, 100)
     \/ StepRegime(REG_PULSE_120,    36, 350,  1,  11, 6, 600)
     \/ StepRegime(REG_PULSE_120,    36, 350,  1,  11, 6, 100)
-    \/ StepRegime(REG_OVERLOAD_200, 80, 850,  6,  47, 8, 600)
-    \/ StepRegime(REG_OVERLOAD_200, 80, 850,  6,  47, 8, 100)
-    \/ StepRegime(REG_RECOVERY_95,  12,  40,  0,   0, 4, 600)
-    \/ StepRegime(REG_RECOVERY_95,  12,  40,  0,   0, 4, 100)
+    \/ StepRegime(REG_OVERLOAD_200,  80, 850,  6,  47,  8, 600)
+    \/ StepRegime(REG_OVERLOAD_200,  80, 850,  6,  47,  8, 100)
+    \/ StepRegime(REG_IMPULSE_1000, 400, 950, 16,  62, 20, 600)
+    \/ StepRegime(REG_IMPULSE_1000, 400, 950, 16,  62, 20, 100)
+    \/ StepRegime(REG_RECOVERY_95,   12,  40,  0,   0,  4, 600)
+    \/ StepRegime(REG_RECOVERY_95,   12,  40,  0,   0,  4, 100)
 
 Inv1_RegionConservationAndBounds ==
     /\ committedR >= MIN_R /\ committedR <= MAX_R
@@ -284,7 +310,7 @@ Inv3_AntiWindupAndHoldCoherence ==
 
 Inv4_FastScarHealingAt95Pct ==
     /\ peakSurvPm >= 20 /\ peakSurvPm <= 1000
-    /\ (recoverySteps >= 2 => peakSurvPm < 400)
+    /\ (recoverySteps >= 2 => peakSurvPm < 460)
     /\ (recoverySteps >= 3 => peakSurvPm < 250)
     /\ (recoverySteps >= 4 => peakSurvPm < 200)
 
@@ -301,7 +327,7 @@ IndSafety ==
     IF /\ Inv1_RegionConservationAndBounds
        /\ Inv2_SubMsStwAndZeroFalseFullStw
        /\ Inv3_AntiWindupAndHoldCoherence
-       /\ envRate >= 0 /\ envRate <= 80
+       /\ envRate >= 0 /\ envRate <= 400
        /\ holdTicks >= 0 /\ holdTicks <= HOLD_MAX
        /\ peakSurvPm >= 20 /\ peakSurvPm <= 1000
        /\ cleanStreak >= 0 /\ cleanStreak <= 8
@@ -309,7 +335,7 @@ IndSafety ==
     ELSE FALSE
 
 IndInit ==
-    /\ regime \in {REG_IDLE_0, REG_STEADY_75, REG_PULSE_120, REG_OVERLOAD_200, REG_RECOVERY_95}
+    /\ regime \in {REG_IDLE_0, REG_STEADY_75, REG_PULSE_120, REG_OVERLOAD_200, REG_IMPULSE_1000, REG_RECOVERY_95}
     /\ freeHostPm \in {100, 600}
     /\ committedR \in MIN_R..MAX_R
     /\ softMaxR \in MIN_R..MAX_R
@@ -318,7 +344,7 @@ IndInit ==
     /\ freeR \in RESERVE_R..(MAX_R - LIVE_R)
     /\ LIVE_R + freeR <= committedR
     /\ reclaimEpoch \in 0..1024
-    /\ envRate \in 0..80
+    /\ envRate \in 0..400
     /\ holdTicks \in 0..HOLD_MAX
     /\ (freeHostPm < MUZZY_PM => holdTicks = 0)
     /\ piIntegral \in (-250)..500
@@ -331,9 +357,10 @@ IndInit ==
     /\ evacAborts = 0
 
 \* Non-vacuity witness invariant (MUST FAIL with a concrete 3-step trace:
-\* Init -> 200% Overload expands committedR > MIN_R & spikes peakSurvPm=850 ->
-\* 2x 95% Recovery engages 2-cycle Fast Scar Healing: 850 -> 744 -> 392 < 400):
+\* Init -> 1000% Impulse / 200% Overload expands committedR > MIN_R & spikes
+\* peakSurvPm >= 850 -> 2x 95% Recovery engages 2-cycle Fast Scar Healing:
+\* 950 -> 832 -> 436 < 460):
 NegWitness_ReachOverloadAndHeal ==
-    ~(peakSurvPm < 400 /\ recoverySteps >= 2 /\ committedR > MIN_R)
+    ~(peakSurvPm < 460 /\ recoverySteps >= 2 /\ committedR > MIN_R)
 
 =============================================================================

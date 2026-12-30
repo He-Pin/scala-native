@@ -363,7 +363,16 @@ typedef struct HelixCrdtCache {
     uint32_t reg0;
     uint32_t reg1;
     bool overflowed;
+    uint64_t localOverflows;
 } HelixCrdtCache;
+
+static inline void helixCrdtCacheFlush(HelixHeap *heap, HelixCrdtCache *cache) {
+    if (cache != NULL && cache->localOverflows > 0ULL) {
+        atomic_fetch_add_explicit(&heap->crdtOverflowCards,
+                                  cache->localOverflows, memory_order_relaxed);
+        cache->localOverflows = 0ULL;
+    }
+}
 
 static inline INLINE void helixCrdtRecordCached(HelixHeap *heap,
                                                 HelixCrdtCache *cache,
@@ -387,7 +396,14 @@ static inline INLINE void helixCrdtRecordCached(HelixHeap *heap,
             cache->overflowed = false;
         }
     }
-    HelixCRDT_Record(&heap->crdt, srcCard, dstRegion);
+    if (UNLIKELY(HelixCRDT_Record(&heap->crdt, srcCard, dstRegion))) {
+        if (cache != NULL) {
+            cache->localOverflows++;
+        } else {
+            atomic_fetch_add_explicit(&heap->crdtOverflowCards, 1ULL,
+                                      memory_order_relaxed);
+        }
+    }
 }
 
 static inline INLINE void
@@ -456,7 +472,8 @@ oldMarkProcessRef(HelixHeap *heap, void *slot, uintptr_t val,
                 }
             }
         }
-        if (recordCRDT && srcRegion != targetRIdx && srcRegion != UINT32_MAX) {
+        if (recordCRDT && targetSt == HELIX_REGION_OLD &&
+            srcRegion != targetRIdx && srcRegion != UINT32_MAX) {
             size_t srcCard = HelixHeap_CardIndex(heap, (uintptr_t)slot);
             helixCrdtRecordCached(heap, crdtCache, srcCard, targetRIdx);
         }
@@ -489,12 +506,20 @@ oldMarkProcessRef(HelixHeap *heap, void *slot, uintptr_t val,
         markObjectLiveResolve(heap, (Object *)val, stack, youngStack, weakStack,
                               localSpans, liveCache, true);
 
-    // CRDT Piggyback: record outgoing cross-region
-    // reference at 512B card granularity while marking.
+    // CRDT Piggyback: record outgoing cross-region references ONLY when the
+    // post-resolve target resides in `HELIX_REGION_OLD`. Young/Survivor and
+    // Humongous regions can never be assigned to an Old evacuation group (and
+    // in-place Young->OLD tenuring is forbidden while `oldGcActive`, whereas
+    // co-running Young->OLD promotions explicitly dirty `oldDeltaCards`), so
+    // filtering non-OLD targets eliminates bogus `HELIX_CRDT_OVERFLOW` card
+    // scans during Phase 3 `OLD_BUILD_RSET`.
     if (recordCRDT && srcRegion != UINT32_MAX && target != NULL &&
         HelixHeap_ContainsPtr(heap, target)) {
         uint32_t dstRegion = HelixHeap_RegionIndex(heap, (uintptr_t)target);
-        if (srcRegion != dstRegion) {
+        if (srcRegion != dstRegion &&
+            (HelixRegionState)atomic_load_explicit(
+                &heap->regions[dstRegion].state, memory_order_acquire) ==
+                HELIX_REGION_OLD) {
             size_t srcCard = HelixHeap_CardIndex(heap, (uintptr_t)slot);
             helixCrdtRecordCached(heap, crdtCache, srcCard, dstRegion);
         }
@@ -1517,7 +1542,8 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
     HelixCrdtCache crdtCache = {.lastCard = SIZE_MAX,
                                 .reg0 = UINT32_MAX,
                                 .reg1 = UINT32_MAX,
-                                .overflowed = false};
+                                .overflowed = false,
+                                .localOverflows = 0ULL};
     HelixLiveBytesCache liveCache;
     HelixLiveBytesCache_Init(&liveCache);
     OldMarkRootCtx rootCtx = {&stack, &youngStack, &localSpans, &liveCache};
@@ -1550,6 +1576,7 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
             // so sibling idle workers can never observe workingWorkers == 0
             // while newly discovered children remain buffered locally.
             HelixLiveBytesCache_Flush(heap, &liveCache);
+            helixCrdtCacheFlush(heap, &crdtCache);
             HelixLocalStack_Flush(&stack);
             HelixLocalStack_Flush(&youngStack);
             HelixLocalStack_Flush(&weakStack);
@@ -1808,6 +1835,7 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
     }
 
     HelixLiveBytesCache_Flush(heap, &liveCache);
+    helixCrdtCacheFlush(heap, &crdtCache);
     HelixLocalStack_Flush(&stack);
     HelixLocalStack_Flush(&youngStack);
     HelixLocalStack_Flush(&weakStack);
@@ -1853,7 +1881,8 @@ bool helix_assistOldMarkOneUnit(HelixHeap *heap) {
         HelixCrdtCache crdtCache = {.lastCard = SIZE_MAX,
                                     .reg0 = UINT32_MAX,
                                     .reg1 = UINT32_MAX,
-                                    .overflowed = false};
+                                    .overflowed = false,
+                                    .localOverflows = 0ULL};
         uint64_t objs = 0ULL;
         uint64_t bytes = 0ULL;
         sweepOldSpan(heap, spanId, &stack, &youngStack, &weakStack, &spans,
@@ -1862,6 +1891,7 @@ bool helix_assistOldMarkOneUnit(HelixHeap *heap) {
                      /*isConcurrent=*/true, /*isParallel=*/false,
                      /*sliceLargeArrays=*/true, &objs, &bytes);
         HelixLiveBytesCache_Flush(heap, &liveCache);
+        helixCrdtCacheFlush(heap, &crdtCache);
         HelixLocalStack_Flush(&stack);
         HelixLocalStack_Flush(&youngStack);
         HelixLocalStack_Flush(&weakStack);
@@ -1902,7 +1932,8 @@ bool helix_assistOldMarkOneUnit(HelixHeap *heap) {
         HelixCrdtCache crdtCache = {.lastCard = SIZE_MAX,
                                     .reg0 = UINT32_MAX,
                                     .reg1 = UINT32_MAX,
-                                    .overflowed = false};
+                                    .overflowed = false,
+                                    .localOverflows = 0ULL};
         bool sliceCrdt = ((aSlice.flags & HELIX_ARRAY_SLICE_FLAG_CRDT) != 0U);
         oldMarkVisitArrayRange(
             heap, (ArrayHeader *)aSlice.array, (size_t)aSlice.startIdx,
@@ -1910,6 +1941,7 @@ bool helix_assistOldMarkOneUnit(HelixHeap *heap) {
             &liveCache, &crdtCache, NULL, sliceCrdt, aSlice.srcRegion,
             /*isConcurrent=*/true, /*isParallel=*/false);
         HelixLiveBytesCache_Flush(heap, &liveCache);
+        helixCrdtCacheFlush(heap, &crdtCache);
         HelixLocalStack_Flush(&stack);
         HelixLocalStack_Flush(&youngStack);
         HelixLocalStack_Flush(&weakStack);
@@ -2229,32 +2261,41 @@ void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
         firstPass = false;
         if (!HelixWorkQueue_IsEmpty(&heap->oldMarkQueue) ||
             !HelixWorkQueue_IsEmpty(&heap->oldMarkYoungQueue) ||
-            !HelixSpanRingPool_IsEmpty(heap->oldSpanRing)) {
+            !HelixSpanRingPool_IsEmpty(heap->oldSpanRing) ||
+            HelixArraySliceQueue_Count(&heap->oldMarkArraySliceQueue) > 0U) {
             progress = true;
-            if (recordCRDT) {
-                size_t qUnits =
-                    HelixWorkQueue_ChunkCount(&heap->oldMarkQueue) +
-                    HelixWorkQueue_ChunkCount(&heap->oldMarkYoungQueue) +
-                    HelixSpanRingPool_EstimateWorkUnits(heap->oldSpanRing) +
-                    HelixArraySliceQueue_Count(&heap->oldMarkArraySliceQueue);
-                if (qUnits >= 8U &&
-                    atomic_load_explicit(&heap->totalWorkerCount,
-                                         memory_order_acquire) > 0) {
-                    atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
-                                          memory_order_release);
-                    HelixChunkDequePool_ResetMetadata(heap->oldMarkDeque);
-                    HelixSpanRingPool_ResetDomains(heap->oldSpanRing);
-                    HelixHeap_RunStwParallelTask(
-                        heap, HELIX_TASK_STW_FINAL_MARK, qUnits, false);
-                } else {
-                    helix_workerOldMark(heap, HELIX_WORKER_ID_FALLBACK, true,
-                                        /*allowObjectTracer=*/true,
-                                        /*pinConservative=*/false,
-                                        /*isConcurrent=*/false,
-                                        /*isParallel=*/false);
-                }
+            size_t qOld = HelixWorkQueue_ChunkCount(&heap->oldMarkQueue);
+            size_t qYoung = HelixWorkQueue_ChunkCount(&heap->oldMarkYoungQueue);
+            size_t qChunks = qOld + qYoung;
+            size_t qSpans =
+                HelixSpanRingPool_EstimateWorkUnits(heap->oldSpanRing);
+            size_t qSlices =
+                HelixArraySliceQueue_Count(&heap->oldMarkArraySliceQueue);
+            bool qHas32 =
+                (qChunks >= 2U) ||
+                (qOld == 1U &&
+                 HelixWorkQueue_CountAtLeast(&heap->oldMarkQueue, 32U)) ||
+                (qYoung == 1U &&
+                 HelixWorkQueue_CountAtLeast(&heap->oldMarkYoungQueue, 32U));
+            size_t vtMarkUnits = HelixPolicy_ComputeStwMarkWorkUnits(
+                qChunks, qHas32, qSpans, qSlices);
+            if (vtMarkUnits > 1U &&
+                atomic_load_explicit(&heap->totalWorkerCount,
+                                     memory_order_acquire) > 0) {
+                bool prevAllowTracer = heap->stwFinalMarkAllowTracer;
+                bool prevRecordCrdt = heap->stwFinalMarkRecordCrdt;
+                heap->stwFinalMarkAllowTracer = true;
+                heap->stwFinalMarkRecordCrdt = recordCRDT;
+                atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
+                                      memory_order_release);
+                HelixChunkDequePool_ResetMetadata(heap->oldMarkDeque);
+                HelixSpanRingPool_ResetDomains(heap->oldSpanRing);
+                HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_FINAL_MARK,
+                                             vtMarkUnits, vtMarkUnits >= 4U);
+                heap->stwFinalMarkAllowTracer = prevAllowTracer;
+                heap->stwFinalMarkRecordCrdt = prevRecordCrdt;
             } else {
-                helix_workerOldMark(heap, HELIX_WORKER_ID_FALLBACK, false,
+                helix_workerOldMark(heap, HELIX_WORKER_ID_FALLBACK, recordCRDT,
                                     /*allowObjectTracer=*/true,
                                     /*pinConservative=*/false,
                                     /*isConcurrent=*/false,
@@ -2527,7 +2568,8 @@ recordBuildRSetWordBit(uint64_t pendingBits[HELIX_MAX_GROUPS],
 static inline INLINE void processBuildRSetCardIntoWord(
     HelixHeap *heap, size_t c, uint32_t srcRegion, uint32_t committed,
     uintptr_t scanLimit, uint32_t entry, uint32_t allGroupsMask,
-    uint64_t pendingBits[HELIX_MAX_GROUPS], uint32_t *ioHitGroupsMask) {
+    uint64_t pendingBits[HELIX_MAX_GROUPS], uint32_t *ioHitGroupsMask,
+    uint64_t *ioOverflowCards) {
     uint64_t cardBit = 1ULL << (c & 63U);
     if (entry != HELIX_CRDT_OVERFLOW) {
         uint16_t lane0 = (uint16_t)(entry & 0xFFFFU);
@@ -2555,6 +2597,7 @@ static inline INLINE void processBuildRSetCardIntoWord(
             }
         }
     } else {
+        (*ioOverflowCards)++;
         BuildRSetCardCtx ctx = {c, srcRegion, 0U, allGroupsMask};
         scanCardPreciseSlots(heap, c, scanLimit, true,
                              HELIX_VISIT_ALL_REFS_FOR_UPDATE,
@@ -2590,7 +2633,8 @@ flushBuildRSetWord(HelixHeap *heap, size_t wordIdx,
 static inline INLINE void
 processBuildRSetCardRange(HelixHeap *heap, size_t cStart, size_t cEnd,
                           uint32_t srcRegion, uint32_t committed,
-                          uintptr_t scanLimit, uint64_t *outCardsScanned) {
+                          uintptr_t scanLimit, uint64_t *outCardsScanned,
+                          uint64_t *outOverflowCards) {
     if (cStart >= cEnd) {
         return;
     }
@@ -2622,9 +2666,10 @@ processBuildRSetCardRange(HelixHeap *heap, size_t cStart, size_t cEnd,
                 nzMask = HelixSwar_ClearLowestBit32(nzMask);
                 uint32_t entry =
                     HelixCRDT_LoadRelaxed(&heap->crdt, c + (size_t)lane);
-                processBuildRSetCardIntoWord(
-                    heap, c + (size_t)lane, srcRegion, committed, scanLimit,
-                    entry, allGroupsMask, pendingBits, &hitGroupsMask);
+                processBuildRSetCardIntoWord(heap, c + (size_t)lane, srcRegion,
+                                             committed, scanLimit, entry,
+                                             allGroupsMask, pendingBits,
+                                             &hitGroupsMask, outOverflowCards);
             }
         }
         for (; c < subEnd; c++) {
@@ -2632,7 +2677,8 @@ processBuildRSetCardRange(HelixHeap *heap, size_t cStart, size_t cEnd,
             if (entry != 0U) {
                 processBuildRSetCardIntoWord(heap, c, srcRegion, committed,
                                              scanLimit, entry, allGroupsMask,
-                                             pendingBits, &hitGroupsMask);
+                                             pendingBits, &hitGroupsMask,
+                                             outOverflowCards);
             }
         }
         if (hitGroupsMask != 0U) {
@@ -2646,7 +2692,8 @@ static inline INLINE void processBuildRSetQuantum(HelixHeap *heap, uint32_t q,
                                                   uint32_t cardsPerRegionShift,
                                                   size_t totalCards,
                                                   uint32_t committed,
-                                                  uint64_t *outCardsScanned) {
+                                                  uint64_t *outCardsScanned,
+                                                  uint64_t *outOverflowCards) {
     _Static_assert(
         HELIX_CARD_FINE_BATCH == 64U,
         "ForkJoin BuildRSet quanta assume 64-card Fine Gear batches");
@@ -2692,7 +2739,7 @@ static inline INLINE void processBuildRSetQuantum(HelixHeap *heap, uint32_t q,
         cEnd = activeEnd;
     }
     processBuildRSetCardRange(heap, cStart, cEnd, srcRegion, committed,
-                              scanLimit, outCardsScanned);
+                              scanLimit, outCardsScanned, outOverflowCards);
 }
 
 void helix_workerOldBuildRSet(HelixHeap *heap, int workerId) {
@@ -2707,7 +2754,11 @@ void helix_workerOldBuildRSet(HelixHeap *heap, int workerId) {
     const uint8_t fjDomain =
         useForkJoin ? HelixFj_RegisterWorkerDomain(&heap->fjPool, workerId)
                     : 0U;
+    const bool hasOverflow = atomic_load_explicit(&heap->crdtOverflowCards,
+                                                  memory_order_relaxed) > 0ULL;
+    bool firstClaim = true;
     uint64_t localCardsScanned = 0ULL;
+    uint64_t localOverflowCards = 0ULL;
     uint64_t localCasRetries = 0ULL;
 
     // Two-Gear + Dynamic Busy-Region ForkJoin (`scannableRegionBitmap &
@@ -2719,7 +2770,8 @@ void helix_workerOldBuildRSet(HelixHeap *heap, int workerId) {
         uint32_t qUnit = 0U;
         if (useForkJoin && HelixFj_ClaimOwn(&heap->fjPool, workerId, &qUnit)) {
             processBuildRSetQuantum(heap, qUnit, cardsPerRegionShift,
-                                    totalCards, committed, &localCardsScanned);
+                                    totalCards, committed, &localCardsScanned,
+                                    &localOverflowCards);
             continue;
         }
 
@@ -2811,16 +2863,20 @@ void helix_workerOldBuildRSet(HelixHeap *heap, int workerId) {
             continue;
         }
 
-        // Adaptive ForkJoin Claim: scale with committed card span and cap at
-        // 1/4 of a region (or 64 cards on < 512 KiB regions) so every region
-        // splits across >= 4 workers at t = 0 while matching 16-entry SIMD CRDT
-        // throughput (cutting cursor CAS stalls while keeping 64-card ForkJoin
-        // stealing).
+        // Adaptive ForkJoin Claim: cap the coordinator's first claim (and any
+        // first claim when CRDT overflow cards are present) to 64 cards while
+        // helper threads wake from `cond_broadcast`, then scale up to 1/4 of a
+        // region (max 256 cards when overflow-heavy, up to 1,024 cards on clean
+        // >= 1 MiB regions) to match SIMD throughput while keeping 64-card
+        // ForkJoin stealing responsive.
         size_t maxClaim = (size_t)256U;
-        if (useForkJoin) {
-            if (heap->regionSize >= ((size_t)1U << 20)) {
+        if (useForkJoin &&
+            !(firstClaim &&
+              (workerId == HELIX_WORKER_ID_COORDINATOR || hasOverflow))) {
+            if (!hasOverflow && heap->regionSize >= ((size_t)1U << 20)) {
                 maxClaim = (size_t)1024U;
-            } else if (heap->regionSize >= ((size_t)512U << 10)) {
+            } else if (!hasOverflow &&
+                       heap->regionSize >= ((size_t)512U << 10)) {
                 maxClaim = (size_t)512U;
             }
             if (cardsPerRegion >= 4U * HELIX_CARD_FINE_BATCH &&
@@ -2845,6 +2901,7 @@ void helix_workerOldBuildRSet(HelixHeap *heap, int workerId) {
             localCasRetries++;
             continue;
         }
+        firstClaim = false;
 
         if (UNLIKELY(cardsPerRegion < HELIX_CARD_FINE_BATCH)) {
             // `claimEnd` was clamped to `activeEnd <= regionEndCard` above, so
@@ -2853,7 +2910,8 @@ void helix_workerOldBuildRSet(HelixHeap *heap, int workerId) {
             assert(cur < claimEnd && claimEnd <= activeEnd &&
                    (((claimEnd - 1U) >> cardsPerRegionShift) == srcRegion));
             processBuildRSetCardRange(heap, cur, claimEnd, srcRegion, committed,
-                                      scanLimit, &localCardsScanned);
+                                      scanLimit, &localCardsScanned,
+                                      &localOverflowCards);
             continue;
         }
 
@@ -2864,20 +2922,28 @@ void helix_workerOldBuildRSet(HelixHeap *heap, int workerId) {
         if (useForkJoin && qEnd > qStart + 1U) {
             HelixFj_Publish(&heap->fjPool, workerId, qStart + 1U, qEnd);
             processBuildRSetQuantum(heap, qStart, cardsPerRegionShift,
-                                    totalCards, committed, &localCardsScanned);
+                                    totalCards, committed, &localCardsScanned,
+                                    &localOverflowCards);
         } else {
             for (uint32_t q = qStart; q < qEnd; q++) {
-                processBuildRSetQuantum(heap, q, cardsPerRegionShift,
-                                        totalCards, committed,
-                                        &localCardsScanned);
+                processBuildRSetQuantum(
+                    heap, q, cardsPerRegionShift, totalCards, committed,
+                    &localCardsScanned, &localOverflowCards);
             }
         }
     }
     if (useForkJoin) {
         HelixFj_Clear(&heap->fjPool, workerId);
     }
-    HelixHeap_RecordWorkerMetrics(heap, workerId, localCardsScanned,
-                                  localCardsScanned * (uint64_t)HELIX_CARD_SIZE,
+    // Report overflow-weighted work consistently with `OLD_BUILD_RSET` thread
+    // sizing so workers scanning expensive `HELIX_CRDT_OVERFLOW` cards
+    // alongside siblings sweeping clean SIMD cards never emit false skew
+    // alarms.
+    uint64_t weightedWork =
+        localCardsScanned +
+        localOverflowCards * (uint64_t)(HELIX_CRDT_OVERFLOW_CARD_WEIGHT - 1U);
+    HelixHeap_RecordWorkerMetrics(heap, workerId, weightedWork,
+                                  weightedWork * (uint64_t)HELIX_CARD_SIZE,
                                   localCasRetries);
 }
 

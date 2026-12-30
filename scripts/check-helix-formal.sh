@@ -20,6 +20,8 @@ fi
 CLI_JOBS=""
 CLI_JOBS_SET=0
 CLI_SERIAL_SET=0
+LEAN_FILTER=""
+TLA_FILTER=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -45,6 +47,62 @@ while [[ $# -gt 0 ]]; do
       fi
       CLI_MODE_SET="lean-only"
       MODE="lean-only"
+      shift
+      ;;
+    --lean-filter)
+      if [[ $# -lt 2 || "$2" == -* ]]; then
+        echo "ERROR: --lean-filter requires a non-empty module substring (e.g. Elastic, Delta, Pin)." >&2
+        exit 2
+      fi
+      if [[ -n "$CLI_MODE_SET" && "$CLI_MODE_SET" != "lean-only" ]]; then
+        echo "ERROR: --lean-filter cannot be combined with --${CLI_MODE_SET}." >&2
+        exit 2
+      fi
+      CLI_MODE_SET="lean-only"
+      MODE="lean-only"
+      LEAN_FILTER="$2"
+      shift 2
+      ;;
+    --lean-filter=*)
+      if [[ -n "$CLI_MODE_SET" && "$CLI_MODE_SET" != "lean-only" ]]; then
+        echo "ERROR: --lean-filter cannot be combined with --${CLI_MODE_SET}." >&2
+        exit 2
+      fi
+      CLI_MODE_SET="lean-only"
+      MODE="lean-only"
+      LEAN_FILTER="${1#--lean-filter=}"
+      if [[ -z "$LEAN_FILTER" ]]; then
+        echo "ERROR: --lean-filter requires a non-empty module substring." >&2
+        exit 2
+      fi
+      shift
+      ;;
+    --tla-only)
+      if [[ $# -lt 2 || "$2" == -* ]]; then
+        echo "ERROR: --tla-only requires a spec substring (e.g. elastic, delta, safety, all)." >&2
+        exit 2
+      fi
+      if [[ -n "$CLI_MODE_SET" && "$CLI_MODE_SET" != "tla-only" ]]; then
+        echo "ERROR: --tla-only cannot be combined with --${CLI_MODE_SET}." >&2
+        exit 2
+      fi
+      CLI_MODE_SET="tla-only"
+      MODE="tla-only"
+      TLA_FILTER="$2"
+      shift 2
+      ;;
+    --tla-only=*)
+      if [[ -n "$CLI_MODE_SET" && "$CLI_MODE_SET" != "tla-only" ]]; then
+        echo "ERROR: --tla-only cannot be combined with --${CLI_MODE_SET}." >&2
+        exit 2
+      fi
+      CLI_MODE_SET="tla-only"
+      MODE="tla-only"
+      TLA_FILTER="${1#--tla-only=}"
+      if [[ -z "$TLA_FILTER" ]]; then
+        echo "ERROR: --tla-only requires a non-empty spec substring." >&2
+        exit 2
+      fi
       shift
       ;;
     --serial)
@@ -87,7 +145,13 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       cat <<'USAGE'
-Usage: scripts/check-helix-formal.sh [--quick | --lean-only] [--jobs N | --serial]
+Usage: scripts/check-helix-formal.sh [--quick | --lean-only [--lean-filter SUBSTR] | --tla-only SUBSTR] [--jobs N | --serial]
+
+Targeted fast-iteration options:
+  --lean-filter SUBSTR    Run only Lean 4 modules matching SUBSTR (case-insensitive,
+                          e.g. Elastic, Delta, Pin, Barriers, WorkSpan, Safety, SRQ, GTFast).
+  --tla-only SUBSTR       Run only Apalache TLA+ specs matching SUBSTR (case-insensitive,
+                          e.g. elastic, delta, safety, workspan, pin, seplw, srq, gtfast, all).
 
 Verifies Helix GC's 7-layer formal safety, quantitative & zero-drift verification gates:
   1. Lean 4.19.0 unbounded inductive safety & compiler barrier proofs (HelixConcurrentGC.lean, HelixPinRescue.lean, HelixDeltaDemotion.lean, HelixBarrierSoundness.lean, zero sorry)
@@ -642,6 +706,10 @@ run_lean_2c_delta() {
     "HelixDeltaDemotion.delta_demotion_nonpinned_preempt_ygc_witness" \
     "HelixDeltaDemotion.delta_demotion_young_promo_witness" \
     "HelixDeltaDemotion.broken_young_promo_without_oldDelta_violates_inv1" \
+    "HelixDeltaDemotion.delta_demotion_1c_multi_preempt_ygc_witness" \
+    "HelixDeltaDemotion.delta_demotion_1c_zero_preempt_pruning_witness" \
+    "HelixDeltaDemotion.broken_1c_missing_dual_mark_after_consumed_violates_inv2" \
+    "HelixDeltaDemotion.broken_1c_cset_zero_sets_consumed_violates_inv2" \
     "HelixDeltaDemotion.young_full_scan_reachable_safe" \
     "HelixDeltaDemotion.young_full_scan_zero_stw_card_writes" \
     "HelixDeltaDemotion.young_full_scan_full_witness" \
@@ -732,17 +800,29 @@ run_lean_2g_elastic() {
 }
 
 if [[ "$MODE" == "lean-only" ]]; then
-  if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
-    run_lean_1_safety
-    run_lean_2_workspan
-    run_lean_2b_pin
-    run_lean_2c_delta
-    run_lean_2d_barriers
-    run_lean_2e_srq
-    run_lean_2f_gtfast
-    run_lean_2g_elastic
+  ALL_LEAN_FUNCS=(run_lean_1_safety run_lean_2_workspan run_lean_2b_pin run_lean_2c_delta run_lean_2d_barriers run_lean_2e_srq run_lean_2f_gtfast run_lean_2g_elastic)
+  ALL_LEAN_KEYS=(safety:HelixConcurrentGC workspan:HelixWorkSpan pin:HelixPinRescue delta:HelixDeltaDemotion barriers:HelixBarrierSoundness srq:HelixSuperRegionQuads gtfast:HelixGreenTeaFastPath elastic:HelixElasticPacing)
+  LEAN_FUNCS=()
+  if [[ -n "$LEAN_FILTER" ]]; then
+    _lf_lc="$(printf '%s' "$LEAN_FILTER" | tr '[:upper:]' '[:lower:]')"
+    for ((li = 0; li < ${#ALL_LEAN_FUNCS[@]}; li++)); do
+      _lk_lc="$(printf '%s' "${ALL_LEAN_KEYS[$li]}" | tr '[:upper:]' '[:lower:]')"
+      if [[ "$_lk_lc" == *"$_lf_lc"* ]]; then
+        LEAN_FUNCS+=("${ALL_LEAN_FUNCS[$li]}")
+      fi
+    done
+    if [[ "${#LEAN_FUNCS[@]}" -eq 0 ]]; then
+      echo "ERROR: --lean-filter='${LEAN_FILTER}' matched 0 Lean modules (available: ${ALL_LEAN_KEYS[*]})." >&2
+      exit 2
+    fi
   else
-    LEAN_FUNCS=(run_lean_1_safety run_lean_2_workspan run_lean_2b_pin run_lean_2c_delta run_lean_2d_barriers run_lean_2e_srq run_lean_2f_gtfast run_lean_2g_elastic)
+    LEAN_FUNCS=("${ALL_LEAN_FUNCS[@]}")
+  fi
+  if [[ "$MAX_FORMAL_JOBS" -le 1 || "${#LEAN_FUNCS[@]}" -le 1 ]]; then
+    for fn in "${LEAN_FUNCS[@]}"; do
+      "$fn"
+    done
+  else
     ACTIVE_SLOTS=()
     NEXT_LI=0
     FINISHED_LI=0
@@ -1349,6 +1429,56 @@ run_stage_5o_elastic_sim() {
     --max-run=30 \
     "$ELASTIC_TLA_SPEC"
 }
+
+if [[ "$MODE" == "tla-only" ]]; then
+  _tf_lc="$(printf '%s' "$TLA_FILTER" | tr '[:upper:]' '[:lower:]')"
+  _tla_matched=0
+  if [[ "$_tf_lc" == "all" || "safety:helixconcurrentgc" == *"$_tf_lc"* ]]; then
+    _tla_matched=$((_tla_matched + 1))
+    run_stage_5a_safety_check
+    run_stage_5b_safety_sim_shard 1 1 20
+  fi
+  if [[ "$_tf_lc" == "all" || "workspan:helixworkspan" == *"$_tf_lc"* ]]; then
+    _tla_matched=$((_tla_matched + 1))
+    run_stage_5c_ws_check
+  fi
+  if [[ "$_tf_lc" == "all" || "pin:helixpinrescue" == *"$_tf_lc"* ]]; then
+    _tla_matched=$((_tla_matched + 1))
+    run_stage_5d_pin_check
+    run_stage_5e_pin_sim
+  fi
+  if [[ "$_tf_lc" == "all" || "delta:helixdeltademotion" == *"$_tf_lc"* ]]; then
+    _tla_matched=$((_tla_matched + 1))
+    run_stage_5f_delta_check
+    run_stage_5g_delta_sim_shard 1 1 30
+  fi
+  if [[ "$_tf_lc" == "all" || "seplw:helixseparatelockword" == *"$_tf_lc"* ]]; then
+    _tla_matched=$((_tla_matched + 1))
+    run_stage_5h_seplw_check
+    run_stage_5i_seplw_sim
+  fi
+  if [[ "$_tf_lc" == "all" || "srq:helixsuperregionquads" == *"$_tf_lc"* ]]; then
+    _tla_matched=$((_tla_matched + 1))
+    run_stage_5j_srq_check
+    run_stage_5k_srq_sim
+  fi
+  if [[ "$_tf_lc" == "all" || "gtfast:helixgreenteafastpath" == *"$_tf_lc"* ]]; then
+    _tla_matched=$((_tla_matched + 1))
+    run_stage_5l_gtfast_check
+    run_stage_5m_gtfast_sim
+  fi
+  if [[ "$_tf_lc" == "all" || "elastic:helixelasticpacing" == *"$_tf_lc"* ]]; then
+    _tla_matched=$((_tla_matched + 1))
+    run_stage_5n_elastic_check
+    run_stage_5o_elastic_sim
+  fi
+  if [[ "$_tla_matched" -eq 0 ]]; then
+    echo "ERROR: --tla-only='${TLA_FILTER}' matched 0 Apalache specs (available: safety, workspan, pin, delta, seplw, srq, gtfast, elastic, all)." >&2
+    exit 2
+  fi
+  echo "APALACHE TLA-ONLY CHECK PASSED (${_tla_matched} spec group(s), filter='${TLA_FILTER}')."
+  exit 0
+fi
 
 # Sequential execution fallback (`--serial` / `FORMAL_SERIAL=1` / `FORMAL_JOBS=1`)
 if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
