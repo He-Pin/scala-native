@@ -272,6 +272,11 @@ private:
     }
   }
 
+  static bool isBoolMask(const llvm::Value *V) {
+    auto *S = llvm::dyn_cast<llvm::SExtInst>(V);
+    return S && S->getOperand(0)->getType()->isIntegerTy(1);
+  }
+
   // Whether `V` is, on every path, the heap base that a reference is encoded
   // against.
   static bool isHeapBase(llvm::Value *V) {
@@ -286,6 +291,16 @@ private:
             getUnderlyingObject(L->getPointerOperand()));
         if (G && G->getName() == "scalanative_GC_helix_state") continue;
         return false;
+      }
+      // The choice between the bases of the heap and of the static objects can
+      // be made with a mask.
+      auto *B = dyn_cast<BinaryOperator>(Cur);
+      if (B && (B->getOpcode() == Instruction::Xor ||
+                B->getOpcode() == Instruction::And)) {
+        for (Value *Part : B->operands()) {
+          if (!isBoolMask(Part)) Work.push_back(Part);
+        }
+        continue;
       }
       if (!isMerge(Cur)) return false;
       addressOperands(cast<Instruction>(Cur), Work);
@@ -518,6 +533,9 @@ private:
       return sameObject(S->getTrueValue(), T->getTrueValue(), Assumed) &&
              sameObject(S->getFalseValue(), T->getFalseValue(), Assumed);
     }
+    if (Value *Object = T ? decodedUnlessNull(T) : nullptr) {
+      return sameObject(V, Object, Assumed);
+    }
     if (P) {
       return all_of(P->incoming_values(), [&](Value *In) {
         return sameObject(In, Pin, Assumed);
@@ -525,6 +543,46 @@ private:
     }
     return S && sameObject(S->getTrueValue(), Pin, Assumed) &&
            sameObject(S->getFalseValue(), Pin, Assumed);
+  }
+
+  // The sum in `S`, a compressed reference that is decoded with a base and that
+  // is null where the compressed one is zero. The sum is the base itself there,
+  // the address of no object, so it stands for the same object as `S`.
+  static llvm::Value *decodedUnlessNull(llvm::SelectInst *S) {
+    using namespace llvm;
+    auto *C = dyn_cast<ICmpInst>(S->getCondition());
+    if (!C || !C->isEquality() || !isNullConstant(C->getOperand(1))) {
+      return nullptr;
+    }
+    const bool NullIfTrue = C->getPredicate() == ICmpInst::ICMP_EQ;
+    if (!isNullConstant(NullIfTrue ? S->getTrueValue() : S->getFalseValue())) {
+      return nullptr;
+    }
+    Value *Sum = NullIfTrue ? S->getFalseValue() : S->getTrueValue();
+    Value *V = Sum;
+    while (isa<CastInst>(V)) V = cast<Instruction>(V)->getOperand(0);
+    auto *Add = dyn_cast<BinaryOperator>(V);
+    if (!Add || Add->getOpcode() != Instruction::Add) return nullptr;
+    for (unsigned K = 0; K < 2; K++) {
+      auto *Scaled = dyn_cast<BinaryOperator>(Add->getOperand(K));
+      if (Scaled && Scaled->getOpcode() == Instruction::Shl &&
+          isHeapBase(Add->getOperand(1 - K)) &&
+          withoutExtension(Scaled->getOperand(0)) ==
+              withoutExtension(C->getOperand(0))) {
+        return Sum;
+      }
+    }
+    return nullptr;
+  }
+
+  static bool isNullConstant(const llvm::Value *V) {
+    auto *C = llvm::dyn_cast<llvm::Constant>(V);
+    return C && C->isNullValue();
+  }
+
+  static llvm::Value *withoutExtension(llvm::Value *V) {
+    auto *Z = llvm::dyn_cast<llvm::ZExtInst>(V);
+    return Z ? Z->getOperand(0) : V;
   }
 
   bool isPinnedAt(llvm::Value *V, const llvm::GCStatepointInst *SP) {

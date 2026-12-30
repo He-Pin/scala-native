@@ -62,7 +62,7 @@ expect_kinds() {
 cat > "$WORK_DIR/by_hand.ll" << 'EOF'
 target triple = "x86_64-pc-linux-gnu"
 
-%state = type { i8, i8, i64 }
+%state = type { i8, i8, i64, i64 }
 @scalanative_GC_helix_state = external global %state
 @static = external global i64
 
@@ -323,6 +323,54 @@ define i64 @base_swapped(i1 %c, ptr addrspace(1) %a, ptr addrspace(1) %b) gc "st
 }
 
 ; An address from before the statepoint is no match for one from after it.
+; The sum of a decoded reference, whose base is null where the reference is. The
+; second one asks about another reference.
+define i64 @base_unless_null(ptr %slot, ptr %other) gc "statepoint-example" {
+  %base = load i64, ptr getelementptr (%state, ptr @scalanative_GC_helix_state, i64 0, i32 2)
+  %static = load i64, ptr getelementptr (%state, ptr @scalanative_GC_helix_state, i64 0, i32 3)
+  %e = load atomic i32, ptr %slot unordered, align 4
+  %f = load atomic i32, ptr %other unordered, align 4
+  %high = icmp uge i32 %e, -134217728
+  %mask = sext i1 %high to i64
+  %both = xor i64 %base, %static
+  %flip = and i64 %both, %mask
+  %from = xor i64 %base, %flip
+  %w = zext i32 %e to i64
+  %s = shl i64 %w, 3
+  %a = add i64 %from, %s
+  %p = inttoptr i64 %a to ptr
+  %r = addrspacecast ptr %p to ptr addrspace(1)
+  %null = icmp eq i32 %e, 0
+  %object = select i1 %null, ptr addrspace(1) null, ptr addrspace(1) %r
+  %t = call token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 0, i32 0, ptr elementtype(void ()) @stop, i32 0, i32 0, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) %object, ptr addrspace(1) %r) ]
+  %n = call ptr addrspace(1) @llvm.experimental.gc.relocate.p1(token %t, i32 0, i32 1)
+  %v = load i64, ptr addrspace(1) %n
+  ret i64 %v
+}
+
+define i64 @base_unless_other_null(ptr %slot, ptr %other) gc "statepoint-example" {
+  %base = load i64, ptr getelementptr (%state, ptr @scalanative_GC_helix_state, i64 0, i32 2)
+  %static = load i64, ptr getelementptr (%state, ptr @scalanative_GC_helix_state, i64 0, i32 3)
+  %e = load atomic i32, ptr %slot unordered, align 4
+  %f = load atomic i32, ptr %other unordered, align 4
+  %high = icmp uge i32 %e, -134217728
+  %mask = sext i1 %high to i64
+  %both = xor i64 %base, %static
+  %flip = and i64 %both, %mask
+  %from = xor i64 %base, %flip
+  %w = zext i32 %e to i64
+  %s = shl i64 %w, 3
+  %a = add i64 %from, %s
+  %p = inttoptr i64 %a to ptr
+  %r = addrspacecast ptr %p to ptr addrspace(1)
+  %null = icmp eq i32 %f, 0
+  %object = select i1 %null, ptr addrspace(1) null, ptr addrspace(1) %r
+  %t = call token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 0, i32 0, ptr elementtype(void ()) @stop, i32 0, i32 0, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) %object, ptr addrspace(1) %r) ]
+  %n = call ptr addrspace(1) @llvm.experimental.gc.relocate.p1(token %t, i32 0, i32 1)
+  %v = load i64, ptr addrspace(1) %n
+  ret i64 %v
+}
+
 define i1 @int_old_and_new(ptr addrspace(1) %o) gc "statepoint-example" {
   %i = ptrtoint ptr addrspace(1) %o to i64
   %t = call token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 0, i32 0, ptr elementtype(void ()) @stop, i32 0, i32 0, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) %o) ]
@@ -373,6 +421,8 @@ expect_kinds by_hand base_is_static_field ""
 expect_kinds by_hand struct_left ref
 expect_kinds by_hand compared_left i32
 expect_kinds by_hand base_swapped base
+expect_kinds by_hand base_unless_null ""
+expect_kinds by_hand base_unless_other_null base
 expect_kinds by_hand int_old_and_new raw
 expect_kinds by_hand raw_pinned_in_loop ""
 echo "PASS: by_hand"
