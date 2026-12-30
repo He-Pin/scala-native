@@ -416,6 +416,7 @@ DECAY_CORE_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDeca
 DECAY_M2_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:4,HelixDecayWheel_Advance.0:4,HelixDecayWheel_Advance.1:2,HelixDecayWheel_Advance.2:2"
 DECAY_M3_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:3,HelixDecayWheel_Advance.0:2,HelixDecayWheel_Advance.1:2,HelixDecayWheel_Advance.2:4,HelixDecayWheel_NextExpirationDelayNs.0:4,HelixDecayWheel_NextExpirationDelayNs.1:4"
 MEMCTL_UNWIND="mcFindNewline.0:36,mcBytesEq.0:18,HelixMemoryControl_ParseCgroupV2InactiveFile.0:6,HelixMemoryControl_ParseCgroupV2InactiveFile.1:6,HelixMemoryControl_ParseLinuxProcStatSteal.0:10,mcParseU64Span.0:10,mcParseU64Span.1:10,mcParseI64Span.0:10"
+PSI_UNWIND="mcFindNewline.0:42,mcBytesEq.0:10,mcParseU64Span.0:8,mcParseU64Span.1:8,mcParsePsiPercentToPermille.0:8,mcParsePsiPercentToPermille.1:8,mcParseLinuxPsiLine.0:6,mcParseLinuxPsiLine.1:12,mcParseLinuxPsiLine.2:6,HelixMemoryControl_ParseLinuxPsi.0:4"
 ELASTIC_UNWIND="HelixPolicy_Isqrt64.0:33,HelixPolicy_AlignMonotonicDeadlineNs.0:13"
 
 echo "=== [Zero-Drift CBMC Gate] $("$CBMC_BIN" --version) (mem=${MEM_GIB}GiB, jobs=$MAX_JOBS, heavy_jobs=$MAX_HEAVY_JOBS, solver=${SOLVER_FLAGS[*]:-default}) ==="
@@ -448,6 +449,8 @@ register_case 55 0 "HelixBackingStore & Micro-Regions --64 (No-MMU SRAM arena & 
 register_case 55 0 "HelixBackingStore & Micro-Regions --32 (32-bit No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" "" --drop-unused-functions --32 --arch i386
 register_case 60 0 "HelixMemoryControl (Cgroup/SoftMax/Grow/OldHeadroom/MaxYoung/CpuMilli)" "cbmc_memory_control_harness.c" "$MEMCTL_UNWIND" --drop-unused-functions
 register_case 61 0 "HelixMemoryControl --32 (32-bit ILP32 >=4GiB clamp/WinJob/SoftMax/CpuMilli)" "cbmc_memory_control_harness.c" "$MEMCTL_UNWIND" --drop-unused-functions --32 --arch i386
+register_case 62 0 "HelixMemoryControl LinuxPsi --64 (PSI parser/deadband/mem-cap/THP/EWMA)" "cbmc_memory_control_harness.c" "$PSI_UNWIND" --drop-unused-functions -DHELIX_CBMC_PSI_MODEL=1
+register_case 63 0 "HelixMemoryControl LinuxPsi --32 (32-bit PSI parser/deadband/mem-cap/EWMA)" "cbmc_memory_control_harness.c" "$PSI_UNWIND" --drop-unused-functions -DHELIX_CBMC_PSI_MODEL=1 --32 --arch i386
 register_case 60 0 "HelixPlatformPolicy & HelixFramePacing (6 platforms/budgets/CpuMilli/VSync)" "cbmc_platform_frame_harness.c" "" --drop-unused-functions
 register_case 26 1 "HelixSimd/Bitmap/CompressedRefs/LockWord (Shift=3, 8B)" "cbmc_simd_bitmap_refs_harness.c" "$SIMD_UNWIND" --drop-unused-functions -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=3
 register_case 26 1 "HelixSimd/Bitmap/CompressedRefs/LockWord (Shift=4, 16B)" "cbmc_simd_bitmap_refs_harness.c" "$SIMD_UNWIND" --drop-unused-functions -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=4

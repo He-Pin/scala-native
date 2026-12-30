@@ -549,6 +549,7 @@ void test_vt_raw_deferred_old_roots_old_pin_cache_and_skipped_burst(void);
 void test_perm_pin_old_early_trigger_and_anti_thrash(void);
 void test_young_full_scan_tenured_old_linear_walk_fastpath(void);
 void test_precise_range_scan_pointer_free_skip_and_mixed_rtti(void);
+void test_linux_psi_cloud_pressure_sensing_and_thp_gating(void);
 
 typedef struct HelixTestMockFrame {
     size_t pc;

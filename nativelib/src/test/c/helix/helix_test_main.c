@@ -351,6 +351,8 @@ static const HelixTestEntry kHelixTests[] = {
     {"verify_policy",
      "test_precise_range_scan_pointer_free_skip_and_mixed_rtti",
      test_precise_range_scan_pointer_free_skip_and_mixed_rtti},
+    {"verify_policy", "test_linux_psi_cloud_pressure_sensing_and_thp_gating",
+     test_linux_psi_cloud_pressure_sensing_and_thp_gating},
     {"concurrency", "test_young_small_survivors_of_every_kind",
      test_young_small_survivors_of_every_kind},
     {"concurrency", "test_dead_special_cycles_and_deferred_roots",

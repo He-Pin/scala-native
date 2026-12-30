@@ -17141,3 +17141,307 @@ NOINLINE void test_precise_range_scan_pointer_free_skip_and_mixed_rtti(void) {
            "TestNode + cross-card Object[] + inline-WeakRef ANCHORS_ONLY "
            "linear scan OK)\n");
 }
+
+// =============================================================================
+// Test 139: Linux PSI Cloud Pressure Sensing (`/proc/pressure/{memory,cpu}` &
+// cgroup v2 `{memory,cpu}.pressure`), Policy Thresholds, THP Suppression &
+// Zero-FD-Leak Lifecycle
+// =============================================================================
+NOINLINE void test_linux_psi_cloud_pressure_sensing_and_thp_gating(void) {
+    printf(
+        "  [Test 139] Linux PSI cloud pressure sensing, CPU/memory policy "
+        "thresholds, EWMA dynamics, THP gating & cgroup v2 FD lifecycle...\n");
+
+    // 139a. Pure integer PSI parser: standard memory & CPU payloads, edge
+    //       formatting, clamping, and adversarial malformed rejections.
+    {
+        HelixLinuxPsiSample s;
+        static const char memNormal[] =
+            "some avg10=12.34 avg60=5.67 avg300=1.23 total=987654321\n"
+            "full avg10=2.50 avg60=0.10 avg300=0.00 total=12345\n";
+        assert(HelixMemoryControl_ParseLinuxPsi(memNormal,
+                                                sizeof(memNormal) - 1U, &s));
+        assert(s.hasSome && s.hasFull);
+        assert(s.someAvg10Permille == 123U && s.someTotalUs == 987654321ULL);
+        assert(s.fullAvg10Permille == 25U && s.fullTotalUs == 12345ULL);
+
+        // `/proc/pressure/cpu` emits only `some` (no `full` line).
+        static const char cpuOnly[] =
+            "some avg10=0.09 avg60=0.00 avg300=0.00 total=42";
+        assert(HelixMemoryControl_ParseLinuxPsi(cpuOnly, sizeof(cpuOnly) - 1U,
+                                                &s));
+        assert(s.hasSome && !s.hasFull);
+        assert(s.someAvg10Permille == 0U && s.someTotalUs == 42ULL);
+        assert(s.fullAvg10Permille == 0U && s.fullTotalUs == 0ULL);
+
+        // Future extra fields, integer avg10, 100.00% & >100% saturation, CRLF.
+        static const char edgeFmt[] =
+            "some future=1 avg10=5 total=100\r\n"
+            "full avg10=100.00 avg60=50.0 total=999999\r\n";
+        assert(HelixMemoryControl_ParseLinuxPsi(edgeFmt, sizeof(edgeFmt) - 1U,
+                                                &s));
+        assert(s.hasSome && s.hasFull);
+        assert(s.someAvg10Permille == 50U && s.someTotalUs == 100ULL);
+        assert(s.fullAvg10Permille == 1000U && s.fullTotalUs == 999999ULL);
+
+        static const char clampHigh[] = "some avg10=250.75 total=7\n";
+        assert(HelixMemoryControl_ParseLinuxPsi(clampHigh,
+                                                sizeof(clampHigh) - 1U, &s));
+        assert(s.hasSome && s.someAvg10Permille == 1000U &&
+               s.someTotalUs == 7U);
+
+        // Malformed / truncated / missing-field rejections.
+        assert(!HelixMemoryControl_ParseLinuxPsi(NULL, 10U, &s));
+        assert(!HelixMemoryControl_ParseLinuxPsi("", 0U, &s));
+        static const char badNeg[] = "some avg10=-1.00 total=0\n";
+        assert(
+            !HelixMemoryControl_ParseLinuxPsi(badNeg, sizeof(badNeg) - 1U, &s));
+        static const char badDot[] = "some avg10=1. total=0\n";
+        assert(
+            !HelixMemoryControl_ParseLinuxPsi(badDot, sizeof(badDot) - 1U, &s));
+        static const char badSuffix[] = "some avg10=12.3x total=0\n";
+        assert(!HelixMemoryControl_ParseLinuxPsi(badSuffix,
+                                                 sizeof(badSuffix) - 1U, &s));
+        static const char missingTotal[] = "some avg10=12.34 avg60=1.00\n";
+        assert(!HelixMemoryControl_ParseLinuxPsi(
+            missingTotal, sizeof(missingTotal) - 1U, &s));
+        static const char missingAvg[] = "some avg60=1.00 total=50\n";
+        assert(!HelixMemoryControl_ParseLinuxPsi(missingAvg,
+                                                 sizeof(missingAvg) - 1U, &s));
+        static const char fullOnly[] = "full avg10=5.00 total=100\n";
+        assert(!HelixMemoryControl_ParseLinuxPsi(fullOnly,
+                                                 sizeof(fullOnly) - 1U, &s));
+    }
+
+    // 139b. Pure CPU PSI deadband, memory PSI free-RAM cap & THP suppression.
+    {
+        assert(HelixMemoryControl_ComputeCpuPsiPenaltyPermille(0U) == 0U);
+        assert(HelixMemoryControl_ComputeCpuPsiPenaltyPermille(
+                   HELIX_CPU_PSI_DEADBAND_PERMILLE) == 0U);
+        assert(HelixMemoryControl_ComputeCpuPsiPenaltyPermille(
+                   HELIX_CPU_PSI_DEADBAND_PERMILLE + 1U) == 1U);
+        assert(HelixMemoryControl_ComputeCpuPsiPenaltyPermille(400U) ==
+               (400U - HELIX_CPU_PSI_DEADBAND_PERMILLE));
+        assert(HelixMemoryControl_ComputeCpuPsiPenaltyPermille(1000U) ==
+               HELIX_OVERSUB_MAX_PENALTY_PERMILLE);
+
+        // Quiet memory PSI preserves raw free RAM verbatim.
+        assert(HelixMemoryControl_ApplyMemoryPsiToFreePermille(750U, 0U, 0U) ==
+               750U);
+        assert(HelixMemoryControl_ApplyMemoryPsiToFreePermille(750U, 99U,
+                                                               19U) == 750U);
+        // Moderate `some >= 100` caps high free RAM to 200 (never inflates
+        // low).
+        assert(HelixMemoryControl_ApplyMemoryPsiToFreePermille(
+                   750U, 100U, 0U) == HELIX_MEM_PSI_WARN_FREE_CAP_PERMILLE);
+        assert(HelixMemoryControl_ApplyMemoryPsiToFreePermille(150U, 100U,
+                                                               0U) == 150U);
+        // High `some >= 250` or `full >= 20` caps below Good-Neighbor (80 <
+        // 120).
+        assert(HelixMemoryControl_ApplyMemoryPsiToFreePermille(
+                   750U, 250U, 0U) == HELIX_MEM_PSI_HIGH_FREE_CAP_PERMILLE);
+        assert(HelixMemoryControl_ApplyMemoryPsiToFreePermille(
+                   750U, 40U, 20U) == HELIX_MEM_PSI_HIGH_FREE_CAP_PERMILLE);
+        assert(HELIX_MEM_PSI_HIGH_FREE_CAP_PERMILLE <
+               HELIX_GOOD_NEIGHBOR_FREE_PERMILLE);
+        // Critical `full >= 100` drops effective free RAM to 0.
+        assert(HelixMemoryControl_ApplyMemoryPsiToFreePermille(750U, 100U,
+                                                               100U) == 0U);
+
+        // Early THP collapse / pretouch suppression thresholds.
+        assert(!HelixMemoryControl_ShouldSuppressThpCollapseForPsi(49U, 9U));
+        assert(HelixMemoryControl_ShouldSuppressThpCollapseForPsi(50U, 0U));
+        assert(HelixMemoryControl_ShouldSuppressThpCollapseForPsi(0U, 10U));
+    }
+
+    // 139c. EWMA attack/recovery dynamics for both CPU & memory PSI updaters.
+    {
+        HelixHeap *iso = helixTestAllocZeroedHeap();
+        iso->regionShift = 18U;
+        iso->regionSize = (size_t)1U << 18;
+        iso->maxRegions = 64U;
+        iso->minHeapSize = (size_t)8U << 20;
+        iso->maxHeapSize = (size_t)16U << 20;
+        atomic_init(&iso->committedRegions, 32U);
+        HelixMemoryControl_InitFromEnv(iso);
+
+        // CPU PSI: cold-start seeds from avg10, 500ms burst spikes rapidly,
+        // quiet 500ms ticks decay smoothly back to 0.
+        HelixLinuxPsiSample s0 = {250U, 0U, 1000000ULL, 0ULL, true, false};
+        HelixMemoryControl_UpdateCpuPsiSampleLocked(&iso->memCtrl, &s0,
+                                                    1000000000ULL);
+        assert(HelixMemoryControl_CpuPsiSomePermille(&iso->memCtrl) == 250U);
+
+        // +300 ms CPU stall over 500 ms wall = 600 permille instant burst.
+        HelixLinuxPsiSample s1 = {250U, 0U, 1300000ULL, 0ULL, true, false};
+        HelixMemoryControl_UpdateCpuPsiSampleLocked(&iso->memCtrl, &s1,
+                                                    1500000000ULL);
+        uint32_t afterBurst =
+            HelixMemoryControl_CpuPsiSomePermille(&iso->memCtrl);
+        assert(afterBurst >= 420U && afterBurst <= 600U);
+
+        // Quiet recovery: 0 stall delta over 20 x 500 ms ticks decays to 0.
+        uint64_t tNs = 1500000000ULL;
+        for (int i = 0; i < 24; i++) {
+            tNs += 500000000ULL;
+            HelixLinuxPsiSample sq = {0U, 0U, 1300000ULL, 0ULL, true, false};
+            HelixMemoryControl_UpdateCpuPsiSampleLocked(&iso->memCtrl, &sq,
+                                                        tNs);
+        }
+        assert(HelixMemoryControl_CpuPsiSomePermille(&iso->memCtrl) == 0U);
+
+        // Memory PSI: catches sudden 500ms full-stall burst even while kernel
+        // avg10 still reads 0.00, then recovers cleanly once quiet.
+        HelixLinuxPsiSample m0 = {0U, 0U, 500000ULL, 10000ULL, true, true};
+        HelixMemoryControl_UpdateMemPsiSampleLocked(&iso->memCtrl, &m0,
+                                                    2000000000ULL);
+        assert(HelixMemoryControl_MemPsiSomePermille(&iso->memCtrl) == 0U);
+        assert(HelixMemoryControl_MemPsiFullPermille(&iso->memCtrl) == 0U);
+
+        // +150ms some & +60ms full over 500ms wall (300 some / 120 full).
+        HelixLinuxPsiSample m1 = {0U, 0U, 650000ULL, 70000ULL, true, true};
+        HelixMemoryControl_UpdateMemPsiSampleLocked(&iso->memCtrl, &m1,
+                                                    2500000000ULL);
+        assert(HelixMemoryControl_MemPsiSomePermille(&iso->memCtrl) >= 150U);
+        assert(HelixMemoryControl_MemPsiFullPermille(&iso->memCtrl) >= 60U);
+        assert(HelixMemoryControl_ShouldSuppressThpCollapseForPsi(
+            HelixMemoryControl_MemPsiSomePermille(&iso->memCtrl),
+            HelixMemoryControl_MemPsiFullPermille(&iso->memCtrl)));
+
+        // Recovery back to quiet -> 0.
+        uint64_t mtNs = 2500000000ULL;
+        for (int i = 0; i < 24; i++) {
+            mtNs += 500000000ULL;
+            HelixLinuxPsiSample mq = {0U, 0U, 650000ULL, 70000ULL, true, true};
+            HelixMemoryControl_UpdateMemPsiSampleLocked(&iso->memCtrl, &mq,
+                                                        mtNs);
+        }
+        assert(HelixMemoryControl_MemPsiSomePermille(&iso->memCtrl) == 0U);
+        assert(HelixMemoryControl_MemPsiFullPermille(&iso->memCtrl) == 0U);
+
+        HelixMemoryControl_Shutdown(iso);
+        free(iso);
+    }
+
+#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    // 139d. End-to-end Linux cgroup v2 `cpu.pressure` & `memory.pressure` FD
+    //       opening, inode-preserving refresh, `ReadLinuxPsiFd`,
+    //       `AfterForkChild` and `Shutdown` zero-FD-leak guarantee.
+    {
+        int fdBefore = test129CountOpenFds();
+        char baseDir[128];
+        snprintf(baseDir, sizeof(baseDir), "/tmp/helix_psi139_%ld_%llu",
+                 (long)getpid(), (unsigned long long)Time_current_nanos());
+        assert(mkdir(baseDir, 0700) == 0);
+        char v2Root[256], v2Pod[256];
+        char pCpuMax[320], pCpuStat[320], pCpuPsi[320];
+        char pMemCur[320], pMemMax[320], pMemStat[320], pMemPsi[320];
+        snprintf(v2Root, sizeof(v2Root), "%s/v2", baseDir);
+        snprintf(v2Pod, sizeof(v2Pod), "%s/v2/pod", baseDir);
+        assert(mkdir(v2Root, 0700) == 0);
+        assert(mkdir(v2Pod, 0700) == 0);
+        snprintf(pCpuMax, sizeof(pCpuMax), "%s/cpu.max", v2Pod);
+        snprintf(pCpuStat, sizeof(pCpuStat), "%s/cpu.stat", v2Pod);
+        snprintf(pCpuPsi, sizeof(pCpuPsi), "%s/cpu.pressure", v2Pod);
+        snprintf(pMemCur, sizeof(pMemCur), "%s/memory.current", v2Pod);
+        snprintf(pMemMax, sizeof(pMemMax), "%s/memory.max", v2Pod);
+        snprintf(pMemStat, sizeof(pMemStat), "%s/memory.stat", v2Pod);
+        snprintf(pMemPsi, sizeof(pMemPsi), "%s/memory.pressure", v2Pod);
+
+        test129WriteTextFile(pCpuMax, "200000 100000\n");
+        test129WriteTextFile(pCpuStat, "usage_usec 100\nthrottled_usec 0\n");
+        test129WriteTextFile(
+            pCpuPsi, "some avg10=35.00 avg60=10.00 avg300=2.00 total=450000\n");
+        test129WriteTextFile(pMemCur, "134217728\n"); // 128 MiB
+        test129WriteTextFile(pMemMax, "536870912\n"); // 512 MiB
+        test129WriteTextFile(pMemStat, "anon 134217728\ninactive_file 0\n");
+        test129WriteTextFile(
+            pMemPsi, "some avg10=18.50 avg60=4.00 avg300=1.00 total=120000\n"
+                     "full avg10=3.20 avg60=0.50 avg300=0.00 total=22000\n");
+
+        HelixHeap *iso = helixTestAllocZeroedHeap();
+        iso->regionShift = 18U;
+        iso->regionSize = (size_t)1U << 18;
+        iso->maxRegions = 256U;
+        iso->minHeapSize = (size_t)16U << 20;
+        iso->maxHeapSize = (size_t)64U << 20;
+        atomic_init(&iso->committedRegions, 64U);
+        HelixMemoryControl_InitFromEnv(iso);
+
+        bool hasCap = false;
+        uint32_t qm = HelixMemoryControl_ProbeLinuxCgroupCpuAtRoots(
+            &iso->memCtrl, v2Root, "/pod", NULL, 0U, NULL, 4, &hasCap);
+        assert(qm == 2000U && hasCap);
+        assert(iso->memCtrl.cgroupCpuPressureFd >= 0);
+        int savedCpuPsiFd = iso->memCtrl.cgroupCpuPressureFd;
+
+        assert(HelixMemoryControl_RefreshLinuxCgroupMemAtRoots(
+            iso, v2Root, "/pod", NULL, NULL, 1000000000ULL));
+        assert(iso->memCtrl.cgroupMemPressureFd >= 0);
+        int savedMemPsiFd = iso->memCtrl.cgroupMemPressureFd;
+
+        // Re-probing same inode must preserve cached pressure FDs with 0 churn.
+        qm = HelixMemoryControl_ProbeLinuxCgroupCpuAtRoots(
+            &iso->memCtrl, v2Root, "/pod", NULL, 0U, NULL, 4, &hasCap);
+        assert(qm == 2000U &&
+               iso->memCtrl.cgroupCpuPressureFd == savedCpuPsiFd);
+        assert(HelixMemoryControl_RefreshLinuxCgroupMemAtRoots(
+            iso, v2Root, "/pod", NULL, NULL, 3500000000ULL));
+        assert(iso->memCtrl.cgroupMemPressureFd == savedMemPsiFd);
+
+        // Read both real FDs via zero-alloc `pread` and verify parsed metrics.
+        HelixLinuxPsiSample cSample, mSample;
+        assert(HelixMemoryControl_ReadLinuxPsiFd(
+            iso->memCtrl.cgroupCpuPressureFd, &cSample));
+        assert(cSample.hasSome && cSample.someAvg10Permille == 350U &&
+               cSample.someTotalUs == 450000ULL);
+        assert(HelixMemoryControl_ReadLinuxPsiFd(
+            iso->memCtrl.cgroupMemPressureFd, &mSample));
+        assert(mSample.hasSome && mSample.hasFull);
+        assert(mSample.someAvg10Permille == 185U &&
+               mSample.fullAvg10Permille == 32U);
+
+        HelixMemoryControl_UpdateCpuPsiSampleLocked(&iso->memCtrl, &cSample,
+                                                    1000000000ULL);
+        HelixMemoryControl_UpdateMemPsiSampleLocked(&iso->memCtrl, &mSample,
+                                                    1000000000ULL);
+        assert(HelixMemoryControl_ComputeCpuPsiPenaltyPermille(
+                   HelixMemoryControl_CpuPsiSomePermille(&iso->memCtrl)) ==
+               (350U - HELIX_CPU_PSI_DEADBAND_PERMILLE));
+        // Raw cgroup free is 750‰ (384/512 MiB), but memory full PSI=32‰ >= 20‰
+        // must clamp effective free memory below Good-Neighbor (80‰ < 120‰).
+        assert(HelixMemoryControl_ApplyMemoryPsiToFreePermille(
+                   750U, HelixMemoryControl_MemPsiSomePermille(&iso->memCtrl),
+                   HelixMemoryControl_MemPsiFullPermille(&iso->memCtrl)) ==
+               HELIX_MEM_PSI_HIGH_FREE_CAP_PERMILLE);
+
+        // `AfterForkChild` closes all cached PSI FDs and zeroes PSI metrics.
+        HelixMemoryControl_AfterForkChild(iso);
+        assert(iso->memCtrl.cgroupCpuPressureFd < 0);
+        assert(iso->memCtrl.cgroupMemPressureFd < 0);
+        assert(HelixMemoryControl_CpuPsiSomePermille(&iso->memCtrl) == 0U);
+        assert(HelixMemoryControl_MemPsiSomePermille(&iso->memCtrl) == 0U);
+        assert(HelixMemoryControl_MemPsiFullPermille(&iso->memCtrl) == 0U);
+
+        HelixMemoryControl_Shutdown(iso);
+        free(iso);
+        unlink(pCpuMax);
+        unlink(pCpuStat);
+        unlink(pCpuPsi);
+        unlink(pMemCur);
+        unlink(pMemMax);
+        unlink(pMemStat);
+        unlink(pMemPsi);
+        rmdir(v2Pod);
+        rmdir(v2Root);
+        rmdir(baseDir);
+
+        int fdAfter = test129CountOpenFds();
+        assert(fdAfter == fdBefore);
+    }
+#endif
+
+    printf("  [Test 139] PASS (Linux PSI parser, CPU deadband, memory free-RAM "
+           "capping, THP suppression, EWMA dynamics & cgroup v2 FD zero-leak "
+           "OK)\n");
+}
