@@ -762,12 +762,6 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
                                       memory_order_acquire) &&
                 !atomic_load_explicit(&heap->oldGcActive,
                                       memory_order_acquire) &&
-                !HelixPolicy_ShouldDeferBackgroundOverhead(
-                    HelixMemoryControl_CfsThrottlePermille(&heap->memCtrl),
-                    HelixMemoryControl_OversubPenaltyPermille(&heap->memCtrl),
-                    atomic_load_explicit(&heap->memCtrl.freeHostMemPermille,
-                                         memory_order_relaxed),
-                    HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE) &&
                 HelixHeap_HasWarmDirtyPrezeroWork(heap) &&
                 mutex_tryLock(&heap->gcCycleLock)) {
                 (void)HelixHeap_IdlePrezeroWarmStep(heap, 16U);
@@ -1038,12 +1032,6 @@ helixOldBackgroundCoordinator(void *rawArg) {
             !atomic_load_explicit(&heap->bgRequestYoung,
                                   memory_order_acquire) &&
             !atomic_load_explicit(&heap->bgRequestOld, memory_order_acquire) &&
-            !HelixPolicy_ShouldDeferBackgroundOverhead(
-                HelixMemoryControl_CfsThrottlePermille(&heap->memCtrl),
-                HelixMemoryControl_OversubPenaltyPermille(&heap->memCtrl),
-                atomic_load_explicit(&heap->memCtrl.freeHostMemPermille,
-                                     memory_order_relaxed),
-                HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE) &&
             HelixHeap_HasWarmDirtyPrezeroWork(heap);
         // PITFALL: Include `pulseHoldTicks > 0` in `hasIdleWork`; otherwise, if
         // all free regions are already CLEAN and active pools are already

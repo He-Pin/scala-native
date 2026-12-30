@@ -1372,6 +1372,32 @@ static inline bool helixIdlePrezeroShouldAbort(const HelixHeap *heap) {
            atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                 memory_order_relaxed);
 }
+
+// PITFALL: Unlike memory-releasing decay (which must bypass CPU throttling
+// under low host/cgroup RAM so pages are still returned to the OS), idle warm
+// pre-zeroing actively touches dirty pages and burns CPU. Passing
+// `HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE` (350 permille) directly to
+// `HelixPolicy_ShouldDeferBackgroundOverhead` would invert deferral when
+// `freeHostPm < 350 permille` and run speculative pre-zeroing during both low
+// RAM and CFS throttling. Suppress pre-zeroing whenever host/cgroup RAM is
+// below Good-Neighbor (`120 permille`), Linux Memory PSI suppresses THP
+// collapse, or CPU throttling / oversubscription deferral is active.
+static bool helixIdlePrezeroDeferredForPressure(HelixHeap *heap) {
+    uint32_t freeHostPm = atomic_load_explicit(
+        &heap->memCtrl.freeHostMemPermille, memory_order_relaxed);
+    if (freeHostPm < HELIX_GOOD_NEIGHBOR_FREE_PERMILLE) {
+        return true;
+    }
+    if (HelixMemoryControl_ShouldSuppressThpCollapseForPsi(
+            HelixMemoryControl_MemPsiSomePermille(&heap->memCtrl),
+            HelixMemoryControl_MemPsiFullPermille(&heap->memCtrl))) {
+        return true;
+    }
+    return HelixPolicy_ShouldDeferBackgroundOverhead(
+        HelixMemoryControl_CfsThrottlePermille(&heap->memCtrl),
+        HelixMemoryControl_OversubPenaltyPermille(&heap->memCtrl), freeHostPm,
+        HELIX_GOOD_NEIGHBOR_FREE_PERMILLE);
+}
 #endif
 
 bool HelixHeap_HasWarmDirtyPrezeroWork(HelixHeap *heap) {
@@ -1387,7 +1413,8 @@ bool HelixHeap_HasWarmDirtyPrezeroWork(HelixHeap *heap) {
         !HelixHeap_IsEcoInteractiveBoostActive(heap, helixMonotonicNowNs())) {
         return false;
     }
-    if (helixIdlePrezeroShouldAbort(heap)) {
+    if (helixIdlePrezeroShouldAbort(heap) ||
+        helixIdlePrezeroDeferredForPressure(heap)) {
         return false;
     }
     uint32_t baseReserve = HelixHeap_MinFreeReserveRegions(heap);
@@ -1477,6 +1504,9 @@ uint32_t HelixHeap_IdlePrezeroWarmStep(HelixHeap *heap,
         !HelixHeap_IsEcoInteractiveBoostActive(heap, helixMonotonicNowNs())) {
         return 0U;
     }
+    if (helixIdlePrezeroDeferredForPressure(heap)) {
+        return 0U;
+    }
     if (maxRegionsPerStep > HELIX_IDLE_PREZERO_WARM_CAP) {
         maxRegionsPerStep = HELIX_IDLE_PREZERO_WARM_CAP;
     }
@@ -1496,12 +1526,14 @@ uint32_t HelixHeap_IdlePrezeroWarmStep(HelixHeap *heap,
     bool drainedMag = false;
 
     for (uint32_t step = 0U; step < maxRegionsPerStep; step++) {
-        if (helixIdlePrezeroShouldAbort(heap)) {
+        if (helixIdlePrezeroShouldAbort(heap) ||
+            helixIdlePrezeroDeferredForPressure(heap)) {
             break;
         }
         uint32_t pickedId = UINT32_MAX;
         mutex_lock(&heap->regionLock);
-        if (!helixIdlePrezeroShouldAbort(heap)) {
+        if (!helixIdlePrezeroShouldAbort(heap) &&
+            !helixIdlePrezeroDeferredForPressure(heap)) {
             if (!drainedMag &&
                 atomic_load_explicit(&heap->hotFreeMag.count,
                                      memory_order_relaxed) > 0U) {
