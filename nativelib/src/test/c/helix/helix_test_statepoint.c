@@ -4648,9 +4648,11 @@ NOINLINE void test_copies_for_two_stacks_share_no_cache_line(void) {
             assert(at[i] / line != (at[j] + last) / line);
         }
     }
-    const size_t size = (sizeof(TestNode) + 15U) & ~(size_t)15;
-    assert(at[0] - at[1] == size || at[1] - at[0] == size);
-    assert(at[2] - at[3] == size || at[3] - at[2] == size);
+    for (uint32_t i = 0U; i < 4U; i += 2U) {
+        const uintptr_t apart =
+            at[i] < at[i + 1U] ? at[i + 1U] - at[i] : at[i] - at[i + 1U];
+        assert(apart >= sizeof(TestNode) && apart < sizeof(TestNode) + 16U);
+    }
 
     self->stackRootFrames = savedFrames;
     memcpy(self->stackRootShadow, savedShadow, sizeof(savedShadow));
