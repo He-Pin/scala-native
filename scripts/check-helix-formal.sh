@@ -604,6 +604,10 @@ verify_lean_spec() {
       $0 == t " does not depend on any axioms" { found = 1; next }
       index($0, t " depends on axioms: ") == 1 {
         rest = substr($0, length(t " depends on axioms: ") + 1)
+        while (rest ~ /^\[/ && rest !~ /\]$/ && (getline cont > 0)) {
+          sub(/^[[:space:]]+/, " ", cont)
+          rest = rest cont
+        }
         if (rest !~ /^\[[^]]+\]$/) { bad = 1; next }
         inner = substr(rest, 2, length(rest) - 2)
         n = split(inner, arr, /,[[:space:]]*/)
@@ -753,7 +757,21 @@ run_lean_2d_barriers() {
     "HelixBarrierSoundness.single_null_branch_decode_equiv" \
     "HelixBarrierSoundness.bitvec32_add_toInt_no_overflow" \
     "HelixBarrierSoundness.counted_ine_and_affine_strip_rce_bitvec_sound" \
-    "HelixBarrierSoundness.affine_rce_32bit_guard_overflow_counterexample"
+    "HelixBarrierSoundness.mutLoopIter_eq_slowChecked_when_in_bounds" \
+    "HelixBarrierSoundness.affine_rce_32bit_guard_overflow_counterexample" \
+    "HelixBarrierSoundness.lazy_sunk_compressed_decode_sound" \
+    "HelixBarrierSoundness.sunk_nonnull_decode_on_nonzero_or_nonnull_target_sound" \
+    "HelixBarrierSoundness.sunk_nonnull_decode_unsound_when_target_nullable_counterexample" \
+    "HelixBarrierSoundness.sunk_decode_across_safepoint_unsound_counterexample" \
+    "HelixBarrierSoundness.runCardEpochSteps_safepointFree" \
+    "HelixBarrierSoundness.strip_hoisted_card_table_bias_sound" \
+    "HelixBarrierSoundness.hoisted_card_table_bias_across_stw_swap_unsound_counterexample" \
+    "HelixBarrierSoundness.bitvec32_sub_toInt_no_underflow" \
+    "HelixBarrierSoundness.universal_interval_signed_affine_rce_bitvec_sound" \
+    "HelixBarrierSoundness.counted_inclusive_and_strided_ascending_bitvec_sound" \
+    "HelixBarrierSoundness.counted_descending_step_minus_one_bitvec_sound" \
+    "HelixBarrierSoundness.inclusive_int32_max_overflow_counterexample" \
+    "HelixBarrierSoundness.descending_int32_min_underflow_counterexample"
 }
 
 run_lean_2e_srq() {
@@ -1486,6 +1504,11 @@ run_stage_5p_loopver_check() {
     --out-dir="$FORMAL_RUN_DIR/loopver-neg-read" \
     --smt-encoding=arrays \
     --length=4 \
+    "$LOOPVER_TLA_SPEC"
+  run_apalache_neg_witness NegWitness_SunkHitDecodeAndDescendingStripReached \
+    --out-dir="$FORMAL_RUN_DIR/loopver-neg-sunk-desc" \
+    --smt-encoding=arrays \
+    --length=5 \
     "$LOOPVER_TLA_SPEC"
 }
 

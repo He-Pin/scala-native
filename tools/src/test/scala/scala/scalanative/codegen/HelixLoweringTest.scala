@@ -8070,6 +8070,35 @@ class HelixLoweringTest extends CodeGenSpec {
             case ex: HelixBarrierVerificationException =>
               assertEquals(s"compressed=$compressed", "V2", ex.rule)
           }
+
+          val atomicPhiOrig = findDefn(origGenerated, "atomicPhiNullCheck")
+          val atomicMergeParamOpt = atomicPhiLow.insts.drop(1).collectFirst {
+            case nir.Inst.Label(_, params)
+                if params.exists(p => p.ty.isInstanceOf[nir.Type.RefKind]) =>
+              params.find(_.ty.isInstanceOf[nir.Type.RefKind]).get
+          }
+          assertTrue(
+            s"atomicPhiNullCheck must contain a RefKind merge block parameter (compressed=$compressed)",
+            atomicMergeParamOpt.isDefined
+          )
+          val escapedAtomicParam = atomicMergeParamOpt.get
+          val mutatedAtomicPhiInsts = atomicPhiLow.insts.map {
+            case r: nir.Inst.Ret => nir.Inst.Ret(escapedAtomicParam)(r.pos)
+            case other           => other
+          }
+          try {
+            HelixBarrierVerifier.verify(
+              atomicPhiLow,
+              atomicPhiOrig.insts,
+              mutatedAtomicPhiInsts
+            )
+            fail(
+              s"Escaping atomicPhiNullCheck parameter must fail HelixBarrierVerifier V2 (compressed=$compressed)"
+            )
+          } catch {
+            case ex: HelixBarrierVerificationException =>
+              assertEquals(s"compressed=$compressed", "V2", ex.rule)
+          }
       }
     }
   }
@@ -9713,6 +9742,645 @@ class HelixLoweringTest extends CodeGenSpec {
             "scalanative_GC_helix_pin_ref_reg"
           ) >= 2
         )
+    }
+  }
+
+  @Test def helixLoopVersioningWave2SunkDecodeHoistedCardBiasGeneralizedCountedRceAndVerifier()
+      : Unit = {
+    import scala.concurrent.Await
+    import scala.concurrent.ExecutionContext.Implicits.global
+    import scala.concurrent.duration._
+
+    val sources = Map(
+      "Main.scala" ->
+        """|final class W2Node(val key: AnyRef, val v: Int)
+           |
+           |object Main {
+           |  @noinline def searchAndReturnRef(arr: Array[W2Node], sentinel: W2Node, n: Int): W2Node = {
+           |    var i = 0
+           |    while (i < n) {
+           |      val e = arr(i)
+           |      if (e ne sentinel) return e
+           |      i += 1
+           |    }
+           |    null
+           |  }
+           |
+           |  @noinline def sparseNonNullScan(arr: Array[W2Node], n: Int): Int = {
+           |    var sum = 0
+           |    var i = 0
+           |    while (i < n) {
+           |      val e = arr(i)
+           |      if (e != null) sum += e.v
+           |      i += 1
+           |    }
+           |    sum
+           |  }
+           |
+           |  @noinline def multiStoreHoistedCardBias(
+           |      src: Array[AnyRef],
+           |      dst1: Array[AnyRef],
+           |      dst2: Array[AnyRef],
+           |      hi: Int
+           |  ): Int = {
+           |    var i = 0
+           |    while (i <= hi) {
+           |      val v = src(i)
+           |      dst1(i) = v
+           |      dst2(i) = v
+           |      i += 1
+           |    }
+           |    hi
+           |  }
+           |
+           |  @noinline def reverseShiftRefs(arr: Array[AnyRef], hi: Int, lo: Int): Int = {
+           |    var i = hi
+           |    while (i >= lo) {
+           |      arr(i) = arr(i - 1)
+           |      i -= 1
+           |    }
+           |    lo
+           |  }
+           |
+           |  @noinline def stride2FlatKvProbe(table: Array[AnyRef], key: AnyRef, len: Int): AnyRef = {
+           |    var i = 0
+           |    while (i < len) {
+           |      if (table(i) eq key) return table(i + 1)
+           |      i += 2
+           |    }
+           |    null
+           |  }
+           |
+           |  @noinline def negativeStartPositiveOffsetAsc(arr: Array[AnyRef], limit: Int): Int = {
+           |    var cnt = 0
+           |    var i = -1
+           |    while (i < limit) {
+           |      if (arr(i + 1) != null) cnt += 1
+           |      i += 1
+           |    }
+           |    cnt
+           |  }
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val n1 = new W2Node("a", 10)
+           |    val n2 = new W2Node("b", 20)
+           |    val nodes = Array[W2Node](null, n1, null, n2)
+           |    val refs = Array[AnyRef]("a", "b", "c", "d")
+           |    val dst1 = new Array[AnyRef](4)
+           |    val dst2 = new Array[AnyRef](4)
+           |    val found = searchAndReturnRef(nodes, n2, nodes.length)
+           |    val sum = sparseNonNullScan(nodes, nodes.length)
+           |    val copied = multiStoreHoistedCardBias(refs, dst1, dst2, 3)
+           |    val rev = reverseShiftRefs(dst1, 3, 1)
+           |    val kv = stride2FlatKvProbe(refs, "c", refs.length)
+           |    val negCnt = negativeStartPositiveOffsetAsc(refs, 3)
+           |    println(s"${found != null},$sum,$copied,$rev,$kv,$negCnt")
+           |  }
+           |}
+           |""".stripMargin
+    )
+
+    def findDefn(defns: Seq[nir.Defn], methodName: String): nir.Defn.Define =
+      defns
+        .collectFirst {
+          case d: nir.Defn.Define
+              if d.name.top == nir.Global.Top("Main$") &&
+                (d.name.asInstanceOf[nir.Global.Member].sig.unmangled match {
+                  case nir.Sig.Method(id, _, _) => id == methodName
+                  case _                        => false
+                }) =>
+            d
+        }
+        .getOrElse(sys.error(s"missing method $methodName"))
+
+    def assertStrictSsaDominance(defn: nir.Defn.Define, label: String): Unit = {
+      val cfg = scala.scalanative.nir.ControlFlow.Graph(defn.insts)
+      val blocks = cfg.all
+      val entry = cfg.entry
+      val dom = scala.collection.mutable.Map.empty[nir.Local, Set[nir.Local]]
+      val allIds = blocks.map(_.id).toSet
+      blocks.foreach { b =>
+        dom(b.id) = if (b == entry) Set(b.id) else allIds
+      }
+      var changed = true
+      while (changed) {
+        changed = false
+        blocks.foreach { b =>
+          if (b != entry) {
+            val preds = b.inEdges.map(_.from.id)
+            val next =
+              if (preds.isEmpty) Set(b.id)
+              else preds.map(dom).reduce(_ intersect _) + b.id
+            if (next != dom(b.id)) {
+              dom(b.id) = next
+              changed = true
+            }
+          }
+        }
+      }
+      val defBlock =
+        scala.collection.mutable.Map.empty[nir.Local, (nir.Local, Int)]
+      blocks.foreach { b =>
+        b.params.foreach(p => defBlock(p.id) = (b.id, -1))
+        b.insts.zipWithIndex.foreach {
+          case (nir.Inst.Let(id, _, _), idx) => defBlock(id) = (b.id, idx)
+          case _                             => ()
+        }
+      }
+      blocks.foreach { b =>
+        b.insts.zipWithIndex.foreach {
+          case (inst, idx) =>
+            val checker = new nir.Traverse {
+              override def onVal(v: nir.Val): Unit = v match {
+                case nir.Val.Local(id, _) =>
+                  defBlock.get(id).foreach {
+                    case (dBlk, dIdx) =>
+                      val dominates =
+                        if (dBlk == b.id) dIdx < idx
+                        else dom(b.id).contains(dBlk)
+                      assertTrue(
+                        s"[$label] SSA dominance violation: %${id.id} defined in ${dBlk.show}@$dIdx used in ${b.id.show}@$idx (${inst.show})",
+                        dominates
+                      )
+                  }
+                case _ => super.onVal(v)
+              }
+              override def onInst(i: nir.Inst): Unit = i match {
+                case _: nir.Inst.Label           => ()
+                case nir.Inst.Let(_, op, unwind) => onOp(op); onNext(unwind)
+                case other                       => super.onInst(other)
+              }
+            }
+            checker.onInst(inst)
+        }
+      }
+    }
+
+    def countStateFieldGeps(insts: Seq[nir.Inst], fieldIdx: Int): Int =
+      insts.count {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Elem(_, nir.Val.Global(g, _), Seq(_, nir.Val.Int(idx))),
+              _
+            ) if g == Lower.GCHelixStateName && idx == fieldIdx =>
+          true
+        case _ => false
+      }
+
+    def countExternCallsPrefix(insts: Seq[nir.Inst], prefix: String): Int =
+      insts.count {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+              _
+            ) =>
+          HelixBarriers.externName(n).exists(_.startsWith(prefix))
+        case _ => false
+      }
+
+    optimize(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withGarbageCollectorConfig(_.withCompressedReferences(true))
+    ) {
+      case (config, optimized) =>
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        val proxies =
+          GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+        implicit val meta: Metadata =
+          new Metadata(optimized, config, proxies)
+        val origGenerated = Generate(
+          build.ScalaNative.encodedMainClass(config),
+          optimized.defns ++ proxies
+        )
+        implicit val logger: build.Logger = config.logger
+        val loweredDefns =
+          Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
+
+        // 1. Wave-2 Pillar 1a: `searchAndReturnRef` sinks compressed decode out of hot miss loop
+        //    onto the dominated hit trampoline while keeping nullable-target safety (Counterexample 8a).
+        val searchOrig = findDefn(origGenerated, "searchAndReturnRef")
+        val searchLow = findDefn(loweredDefns, "searchAndReturnRef")
+        assertStrictSsaDominance(searchLow, "searchAndReturnRef")
+        assertEquals(
+          "searchAndReturnRef must emit LVB only in cold slow loop (1 load: arr(i))",
+          1,
+          countExternCallsPrefix(
+            searchLow.insts,
+            "scalanative_GC_helix_load_barrier"
+          )
+        )
+        assertEquals(
+          "searchAndReturnRef must access heapDecodeBase ONLY in fastSetupL pre-encode + fast hit trampoline decode + cold slow loop (3 total, 0 in hot fast loop)",
+          3,
+          countStateFieldGeps(
+            searchLow.insts,
+            HelixBarriers.GCHelixStateHeapDecodeBaseIdx.value
+          )
+        )
+        assertEquals(
+          "searchAndReturnRef with nullable target must use nullable pin_ref_reg (not pin_ref_reg_nonnull)",
+          0,
+          countExternCallsPrefix(
+            searchLow.insts,
+            "scalanative_GC_helix_pin_ref_reg_nonnull"
+          )
+        )
+
+        // 2. Wave-2 Pillar 1b: `sparseNonNullScan` (`if (e != null) sum += e.v`) sinks non-null decode
+        //    onto the non-zero branch AND propagates `nullGuardedVals` to elide redundant NPE checks.
+        val sparseOrig = findDefn(origGenerated, "sparseNonNullScan")
+        val sparseLow = findDefn(loweredDefns, "sparseNonNullScan")
+        assertStrictSsaDominance(sparseLow, "sparseNonNullScan")
+        assertEquals(
+          "sparseNonNullScan must decode compressed ref only in fast hit trampoline + slow loop (2 heapDecodeBase GEPs)",
+          2,
+          countStateFieldGeps(
+            sparseLow.insts,
+            HelixBarriers.GCHelixStateHeapDecodeBaseIdx.value
+          )
+        )
+        val sparseNpeCalls = sparseLow.insts.count {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Call(_, nir.Val.Global(g, _), _),
+                _
+              ) =>
+            g == Lower.throwNullPointer
+          case _ => false
+        }
+        assertTrue(
+          s"sparseNonNullScan must elide redundant throwNullPointer on sunk-decoded e.v (only outer arr check(s) remain, <= 2): got $sparseNpeCalls",
+          sparseNpeCalls <= 2
+        )
+
+        // 3. Wave-2 Pillar 2 + Inclusive `<=`: `multiStoreHoistedCardBias` hoists `cardTableBias`
+        //    once into `fastSetupL` for both `dst1(i)` and `dst2(i)` across the entire 1024-elem strip!
+        val multiOrig = findDefn(origGenerated, "multiStoreHoistedCardBias")
+        val multiLow = findDefn(loweredDefns, "multiStoreHoistedCardBias")
+        assertStrictSsaDominance(multiLow, "multiStoreHoistedCardBias")
+        assertTrue(
+          "multiStoreHoistedCardBias (`while (i <= hi)`) must emit Int.MaxValue - 1 (2147483646) inclusive overflow guard",
+          multiLow.insts.exists {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Comp(
+                    nir.Comp.Sle,
+                    nir.Type.Int,
+                    _,
+                    nir.Val.Int(2147483646)
+                  ),
+                  _
+                ) =>
+              true
+            case _ => false
+          }
+        )
+        assertEquals(
+          "multiStoreHoistedCardBias must hoist cardTableBias out of fast loop body (1 load in fastSetupL + 1 in slow loop = 2 total)",
+          2,
+          countStateFieldGeps(
+            multiLow.insts,
+            HelixBarriers.GCHelixStateCardTableBiasIdx.value
+          )
+        )
+
+        // 4. Wave-2 Pillar 3a: Descending `while (i >= lo) { arr(i) = arr(i - 1); i -= 1 }`
+        val revLow = findDefn(loweredDefns, "reverseShiftRefs")
+        assertStrictSsaDominance(revLow, "reverseShiftRefs")
+        assertTrue(
+          "reverseShiftRefs (`while (i >= lo)`) must emit Int.MinValue (-2147483648) underflow guard",
+          revLow.insts.exists {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Comp(
+                    nir.Comp.Ine,
+                    nir.Type.Int,
+                    _,
+                    nir.Val.Int(Int.MinValue)
+                  ),
+                  _
+                ) =>
+              true
+            case _ => false
+          }
+        )
+        assertTrue(
+          "reverseShiftRefs (`arr(i - 1)`) must emit signed -1L 64-bit interval RCE bound check",
+          revLow.insts.exists {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Bin(
+                    nir.Bin.Iadd,
+                    nir.Type.Long,
+                    _,
+                    nir.Val.Long(-1L)
+                  ),
+                  _
+                ) =>
+              true
+            case _ => false
+          }
+        )
+
+        // 5. Wave-2 Pillar 3b: Positive stride `i += 2` flat KV probe (`1024 * 2 = 2048L` strip span)
+        val stride2Low = findDefn(loweredDefns, "stride2FlatKvProbe")
+        assertStrictSsaDominance(stride2Low, "stride2FlatKvProbe")
+        assertTrue(
+          "stride2FlatKvProbe (`i += 2`) must strip-mine with span cap 2048L (1024 * 2)",
+          stride2Low.insts.exists {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Comp(
+                    nir.Comp.Sgt,
+                    nir.Type.Long,
+                    _,
+                    nir.Val.Long(2048L)
+                  ),
+                  _
+                ) =>
+              true
+            case _ => false
+          }
+        )
+
+        // 6. Negative Verifier Gate V4: Stale `cardTableBias` reused across a GC safepoint MUST fail V4!
+        val gcYieldSym = nir.Global.Member(
+          nir.Global.Top("__extern"),
+          nir.Sig.Extern("scalanative_GC_yield")
+        )
+        val gcYieldVal =
+          nir.Val.Global(gcYieldSym, nir.Type.Ptr)
+        val gcYieldSig = nir.Type.Function(Nil, nir.Type.Unit)
+        val freshV4 = nir.Fresh(multiLow.insts)
+        val cardBiasGepIds = multiLow.insts.collect {
+          case nir.Inst.Let(
+                id,
+                nir.Op.Elem(
+                  _,
+                  nir.Val.Global(g, _),
+                  Seq(_, nir.Val.Int(idx))
+                ),
+                _
+              )
+              if g == Lower.GCHelixStateName &&
+                idx == HelixBarriers.GCHelixStateCardTableBiasIdx.value =>
+            id
+        }.toSet
+        var injectedStaleCardSafepoint = false
+        val staleCardInsts = multiLow.insts.flatMap {
+          case ld @ nir.Inst.Let(
+                _,
+                nir.Op.Load(nir.Type.Ptr, nir.Val.Local(gepId, _), _, _),
+                _
+              )
+              if !injectedStaleCardSafepoint && cardBiasGepIds.contains(
+                gepId
+              ) =>
+            injectedStaleCardSafepoint = true
+            implicit val pos: nir.SourcePosition = ld.pos
+            implicit val scopeId: nir.ScopeId = ld.scopeId
+            val b = new nir.InstructionBuilder()(freshV4)
+            b += ld
+            b.call(gcYieldSig, gcYieldVal, Nil, nir.Next.None)
+            val packed = b.load(
+              nir.Type.Int,
+              nir.Val.Global(Lower.GCHelixStateName, nir.Type.Ptr),
+              nir.Next.None
+            )
+            val masked = b.bin(
+              nir.Bin.And,
+              nir.Type.Int,
+              packed,
+              nir.Val.Int(0x0000ffff),
+              nir.Next.None
+            )
+            val isSlow = b.comp(
+              nir.Comp.Ine,
+              nir.Type.Int,
+              masked,
+              nir.Val.Int(0),
+              nir.Next.None
+            )
+            val abortL = freshV4()
+            val contL = freshV4()
+            b.branch(isSlow, nir.Next(abortL), nir.Next(contL))
+            b.label(abortL)
+            b.unreachable(nir.Next.None)
+            b.label(contL)
+            b.toSeq
+          case other =>
+            Seq(other)
+        }
+        assertTrue(
+          "Must inject safepoint after hoisted cardTableBias load",
+          injectedStaleCardSafepoint
+        )
+        try {
+          HelixBarrierVerifier.verify(
+            multiLow,
+            multiOrig.insts,
+            staleCardInsts
+          )
+          fail(
+            "Reusing hoisted cardTableBias across a GC safepoint must fail HelixBarrierVerifier V4"
+          )
+        } catch {
+          case ex: HelixBarrierVerificationException =>
+            assertEquals("V4", ex.rule)
+        }
+
+        // 7. Negative Verifier Gate V2: Sunk compressed decode across a GC safepoint MUST fail V2
+        //    (even if `evacActive == 0` is re-established after the safepoint)!
+        val freshV2 = nir.Fresh(sparseLow.insts)
+        val heapDecGepIds = sparseLow.insts.collect {
+          case nir.Inst.Let(
+                id,
+                nir.Op.Elem(
+                  _,
+                  nir.Val.Global(g, _),
+                  Seq(_, nir.Val.Int(idx))
+                ),
+                _
+              )
+              if g == Lower.GCHelixStateName &&
+                idx == HelixBarriers.GCHelixStateHeapDecodeBaseIdx.value =>
+            id
+        }.toSet
+        var injectedSunkDecodeSafepoint = false
+        val staleSunkDecodeInsts = sparseLow.insts.flatMap {
+          case gep @ nir.Inst.Let(id, _, _)
+              if !injectedSunkDecodeSafepoint && heapDecGepIds.contains(id) =>
+            injectedSunkDecodeSafepoint = true
+            implicit val pos: nir.SourcePosition = gep.pos
+            implicit val scopeId: nir.ScopeId = gep.scopeId
+            val b = new nir.InstructionBuilder()(freshV2)
+            b.call(gcYieldSig, gcYieldVal, Nil, nir.Next.None)
+            val packed = b.load(
+              nir.Type.Int,
+              nir.Val.Global(Lower.GCHelixStateName, nir.Type.Ptr),
+              nir.Next.None
+            )
+            val masked = b.bin(
+              nir.Bin.And,
+              nir.Type.Int,
+              packed,
+              nir.Val.Int(0x0000ffff),
+              nir.Next.None
+            )
+            val isSlow = b.comp(
+              nir.Comp.Ine,
+              nir.Type.Int,
+              masked,
+              nir.Val.Int(0),
+              nir.Next.None
+            )
+            val abortL = freshV2()
+            val contL = freshV2()
+            b.branch(isSlow, nir.Next(abortL), nir.Next(contL))
+            b.label(abortL)
+            b.unreachable(nir.Next.None)
+            b.label(contL)
+            b += gep
+            b.toSeq
+          case other =>
+            Seq(other)
+        }
+        assertTrue(
+          "Must inject safepoint before sunk compressed decode in sparseNonNullScan",
+          injectedSunkDecodeSafepoint
+        )
+        try {
+          HelixBarrierVerifier.verify(
+            sparseLow,
+            sparseOrig.insts,
+            staleSunkDecodeInsts
+          )
+          fail(
+            "Sunk compressed decode across a GC safepoint must fail HelixBarrierVerifier V2"
+          )
+        } catch {
+          case ex: HelixBarrierVerificationException =>
+            assertEquals("V2", ex.rule)
+        }
+
+        // 8. Regression guard for Blocker #1 (`minOffset > 0` with negative start `i = -1`):
+        //    `negativeStartPositiveOffsetAsc` (`arr(i + 1)`, `minOffset == 1`) MUST NOT emit
+        //    unsigned `Comp.Ult` on `i < stripBound` (which would skip `i = -1`)!
+        val negAscLow = findDefn(loweredDefns, "negativeStartPositiveOffsetAsc")
+        assertStrictSsaDominance(negAscLow, "negativeStartPositiveOffsetAsc")
+        assertFalse(
+          "negativeStartPositiveOffsetAsc (`minOffset == 1 > 0`) must use signed Comp.Slt, never unsigned Comp.Ult",
+          negAscLow.insts.exists {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Comp(nir.Comp.Ult, nir.Type.Int, _, _),
+                  _
+                ) =>
+              true
+            case _ => false
+          }
+        )
+
+        // 9. Regression guard for Blocker #2 (sunk compressed `Int` routed through a block-parameter
+        //    phi across a GC safepoint MUST STILL fail HelixBarrierVerifier V2):
+        val rawArrayElemLoadIds = sparseLow.insts.collect {
+          case nir.Inst.Let(
+                id,
+                nir.Op.Load(
+                  nir.Type.Int,
+                  _,
+                  Some(nir.MemoryOrder.Unordered),
+                  nir.MemoryAccess.ArrayElement
+                ),
+                _
+              ) =>
+            id
+        }.toSet
+        val freshV2Phi = nir.Fresh(sparseLow.insts)
+        var injectedPhiSunkSafepoint = false
+        val phiStaleSunkInsts = sparseLow.insts.flatMap {
+          case zextInst @ nir.Inst.Let(
+                zId,
+                nir.Op.Conv(
+                  nir.Conv.Zext,
+                  szTy,
+                  rawEncVal @ nir.Val.Local(rawId, nir.Type.Int)
+                ),
+                nir.Next.None
+              )
+              if !injectedPhiSunkSafepoint &&
+                rawArrayElemLoadIds.contains(rawId) =>
+            injectedPhiSunkSafepoint = true
+            implicit val pos: nir.SourcePosition = zextInst.pos
+            implicit val scopeId: nir.ScopeId = zextInst.scopeId
+            val b = new nir.InstructionBuilder()(freshV2Phi)
+            val leftL = freshV2Phi()
+            val rightL = freshV2Phi()
+            val joinL = freshV2Phi()
+            val phiEnc = nir.Val.Local(freshV2Phi(), nir.Type.Int)
+            b.branch(
+              nir.Val.True,
+              nir.Next.Label(leftL, Nil),
+              nir.Next.Label(rightL, Nil)
+            )
+            b.label(leftL)
+            b.jump(nir.Next.Label(joinL, Seq(rawEncVal)))
+            b.label(rightL)
+            b.jump(nir.Next.Label(joinL, Seq(nir.Val.Int(0))))
+            b.label(joinL, Seq(phiEnc))
+            b.call(gcYieldSig, gcYieldVal, Nil, nir.Next.None)
+            val packed = b.load(
+              nir.Type.Int,
+              nir.Val.Global(Lower.GCHelixStateName, nir.Type.Ptr),
+              nir.Next.None
+            )
+            val masked = b.bin(
+              nir.Bin.And,
+              nir.Type.Int,
+              packed,
+              nir.Val.Int(0x0000ffff),
+              nir.Next.None
+            )
+            val isSlow = b.comp(
+              nir.Comp.Ine,
+              nir.Type.Int,
+              masked,
+              nir.Val.Int(0),
+              nir.Next.None
+            )
+            val abortL = freshV2Phi()
+            val contL = freshV2Phi()
+            b.branch(isSlow, nir.Next(abortL), nir.Next(contL))
+            b.label(abortL)
+            b.unreachable(nir.Next.None)
+            b.label(contL)
+            b.let(zId, nir.Op.Conv(nir.Conv.Zext, szTy, phiEnc), nir.Next.None)
+            b.toSeq
+          case other =>
+            Seq(other)
+        }
+        assertTrue(
+          "Must inject Int block-parameter phi + safepoint before compressed Zext decode",
+          injectedPhiSunkSafepoint
+        )
+        try {
+          HelixBarrierVerifier.verify(
+            sparseLow,
+            sparseOrig.insts,
+            phiStaleSunkInsts
+          )
+          fail(
+            "Compressed Int load routed through block-parameter phi across safepoint must fail HelixBarrierVerifier V2"
+          )
+        } catch {
+          case ex: HelixBarrierVerificationException =>
+            assertEquals("V2", ex.rule)
+        }
     }
   }
 }

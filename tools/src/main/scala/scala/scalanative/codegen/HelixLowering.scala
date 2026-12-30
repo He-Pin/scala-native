@@ -254,6 +254,15 @@ private[scalanative] final class HelixLowering(
       srcPosition: nir.SourcePosition,
       scopeId: nir.ScopeId
   ): Unit = {
+    if (loopVersioningResult.fastSetupPreloadCardBiasBlocks.contains(blockId) &&
+        cachedCardTableBias.isEmpty) {
+      val b = buf.load(
+        nir.Type.Ptr,
+        genHelixStateFieldPtr(buf, GCHelixStateCardTableBiasIdx, nir.Next.None),
+        nir.Next.None
+      )
+      cachedCardTableBias = Some(b)
+    }
     loopVersioningResult.fastSetupPreEncodes.get(blockId).foreach { specs =>
       specs.foreach { spec =>
         val loweredTarget = lowerVal(spec.targetVal)
@@ -267,6 +276,47 @@ private[scalanative] final class HelixLowering(
         )
         buf.let(spec.encodedId, nir.Op.Copy(encoded), nir.Next.None)
       }
+    }
+  }
+
+  def emitFastSunkDecodesIfAny(
+      buf: nir.InstructionBuilder,
+      blockId: nir.Local,
+      copyOrNamedValue: (nir.Local, nir.Type, nir.Val) => nir.Op
+  )(implicit
+      fresh: nir.Fresh,
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): Seq[nir.Val.Local] = {
+    loopVersioningResult.fastSunkDecodes.get(blockId) match {
+      case None =>
+        Nil
+      case Some(specs) =>
+        val nonNullLocals = mutable.ArrayBuffer.empty[nir.Val.Local]
+        specs.foreach { spec =>
+          val decoded = compressedLowering.genDecodeCompressedRef(
+            buf,
+            nir.Val.Local(spec.rawEncId, nir.Type.Int),
+            spec.slotTy,
+            nir.Next.None,
+            knownNonNull = spec.knownNonNull,
+            needsPin = spec.needsPin
+          )
+          buf.let(
+            spec.loadId,
+            copyOrNamedValue(spec.loadId, spec.slotTy, decoded),
+            nir.Next.None
+          )
+          if (spec.recordSafeHeapLoad && platform.useHelixGCBarriers &&
+              isHelixReferenceType(spec.slotTy) &&
+              !nullCheckOnlyLocals.contains(spec.loadId)) {
+            safepointFreeLoadedRefs += spec.loadId
+          }
+          if (spec.knownNonNull) {
+            nonNullLocals += nir.Val.Local(spec.loadId, spec.slotTy)
+          }
+        }
+        nonNullLocals.toSeq
     }
   }
 
@@ -1755,14 +1805,24 @@ private[scalanative] final class HelixLowering(
                   else
                     op match {
                       case nir.Op.Call(_, nir.Val.Global(callee, _), _) =>
-                        if (!programAnalysis.isSafepointFreeCallee(callee)) {
+                        val isRoIntr = callee match {
+                          case m: nir.Global.Member =>
+                            isReadOnlySafepointFreeIntrinsic(m)
+                          case _ => false
+                        }
+                        if (!isRoIntr &&
+                            !programAnalysis.isSafepointFreeCallee(callee)) {
                           validLoop = false
-                        } else if (!writesHeap &&
+                        } else if (!writesHeap && !isRoIntr &&
                             !programAnalysis.isReadOnlySafepointFreeCallee(callee)) {
                           writesHeap = true
                         }
                       case _ =>
-                        if (!isSafepointFreePrimitiveOp(op)) {
+                        val isSafeLoopUnbox = op match {
+                          case u: nir.Op.Unbox => isSafepointFreeLoopUnbox(u)
+                          case _               => false
+                        }
+                        if (!isSafepointFreePrimitiveOp(op) && !isSafeLoopUnbox) {
                           validLoop = false
                         } else if (!writesHeap && isHeapWriteOp(op)) {
                           writesHeap = true
@@ -2652,7 +2712,7 @@ private[scalanative] final class HelixLowering(
     platform.useHelixGCBarriers &&
       programAnalysis.isNonEscapingBoxedPtrRetMethod(method)
 
-  private def isNonNullableRefType(ty: nir.Type): Boolean = ty match {
+  def isNonNullableRefType(ty: nir.Type): Boolean = ty match {
     case nir.Type.Ref(_, _, nullable) => !nullable
     case nir.Type.Array(_, nullable)  => !nullable
     case _                            => false

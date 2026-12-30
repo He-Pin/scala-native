@@ -694,6 +694,54 @@ private[scalanative] object Lower {
                 currentBlock.id,
                 genVal(buf, _)
               )(fresh.get, pos, lastScopeId)
+              val nonNullDecoded = helixLowering.emitFastSunkDecodesIfAny(
+                buf,
+                currentBlock.id,
+                copyOrNamedValue
+              )(fresh.get, pos, lastScopeId)
+              if (nonNullDecoded.nonEmpty) {
+                val info = getCurrentBlockInfo
+                def markGuarded(gv: nir.Val): Unit = {
+                  info.nullGuardedVals += gv
+                  nullGuardedInMethod += gv
+                }
+                def markLocalAndRefVariants(v: nir.Val.Local): Unit = {
+                  markGuarded(v)
+                  markGuarded(genVal(buf, v))
+                  v.ty match {
+                    case nir.Type.Ref(clsName, _, _) =>
+                      markGuarded(
+                        nir.Val.Local(
+                          v.id,
+                          nir.Type.Ref(clsName, exact = false, nullable = true)
+                        )
+                      )
+                      markGuarded(
+                        nir.Val.Local(
+                          v.id,
+                          nir.Type.Ref(clsName, exact = true, nullable = true)
+                        )
+                      )
+                    case _ => ()
+                  }
+                }
+                val nonNullIds = nonNullDecoded.map(_.id).toSet
+                nonNullDecoded.foreach(markLocalAndRefVariants)
+                next match {
+                  case nir.Next.Label(targetId, args) if args.nonEmpty =>
+                    currentDefnGraph.get.blockOption(targetId).foreach { tblk =>
+                      if (!tblk.isEntry && tblk.inEdges.size == 1 &&
+                          !tblk.inEdges.exists(_.next.isInstanceOf[nir.Next.Unwind])) {
+                        args.zip(tblk.params).foreach {
+                          case (nir.Val.Local(aid, _), param) if nonNullIds.contains(aid) =>
+                            markLocalAndRefVariants(param)
+                          case _ => ()
+                        }
+                      }
+                    }
+                  case _ => ()
+                }
+              }
               emitBoxedPtrEscapesForNext(buf, next)(pos, lastScopeId)
             }
             // Generate GC yield points before backward jumps, e.g. in loops
