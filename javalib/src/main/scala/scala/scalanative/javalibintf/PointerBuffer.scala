@@ -16,4 +16,16 @@ object PointerBuffer {
   def pointer(buffer: Buffer): Any =
     buffer.pointer()
 
+  def allocateDirectAligned(size: Int, alignment: Int): ByteBuffer =
+    ByteBuffer.allocateDirectAligned(size, alignment)
+
+  def freeDirect(buffer: ByteBuffer): Boolean =
+    ByteBuffer.freeDirect(buffer)
+
+  def maxDirectMemory(): Long =
+    ByteBuffer.maxDirectMemory()
+
+  def reservedDirectMemory(): Long =
+    ByteBuffer.reservedDirectMemory()
+
 }

@@ -41,6 +41,19 @@ sealed trait GarbageCollectorConfig {
    */
   def maxHeapSize: Option[MemorySize]
 
+  /** Maximal size of off-heap direct buffer memory (`ByteBuffer.allocateDirect`
+   *  and `PointerBuffer.allocateDirectAligned`), mirroring JVM
+   *  `-XX:MaxDirectMemorySize`.
+   *
+   *  Environment variable: `GC_MAX_DIRECT_MEMORY_SIZE` (also honors Java system
+   *  property `sun.nio.MaxDirectMemorySize` when the env var is unset)
+   *
+   *  Supported by: Immix, Commix, Helix, Boehm, None
+   *
+   *  Default: equals [[maxHeapSize]] (or the runtime's probed max heap size)
+   */
+  def maxDirectMemorySize: Option[MemorySize]
+
   /** Size of each heap region. Must be a power of 2 between 256 KB and 128 MB
    *  (e.g. `256.kb`, `1.mb`, `2.mb`, `32.mb`, `128.mb`). Larger regions reduce
    *  humongous allocations and descriptor overhead on very large heaps.
@@ -300,6 +313,7 @@ sealed trait GarbageCollectorConfig {
 
   def withInitialHeapSize(value: MemorySize): GarbageCollectorConfig
   def withMaxHeapSize(value: MemorySize): GarbageCollectorConfig
+  def withMaxDirectMemorySize(value: MemorySize): GarbageCollectorConfig
   def withRegionSize(value: MemorySize): GarbageCollectorConfig
   def withCompressedReferences(value: Boolean): GarbageCollectorConfig
   def withCompressedReferencesShift(value: Int): GarbageCollectorConfig
@@ -428,6 +442,7 @@ object GarbageCollectorConfig {
   private final case class Impl(
       initialHeapSize: Option[MemorySize] = None,
       maxHeapSize: Option[MemorySize] = None,
+      maxDirectMemorySize: Option[MemorySize] = None,
       regionSize: Option[MemorySize] = None,
       compressedReferences: Option[Boolean] = None,
       compressedReferencesShift: Option[Int] = None,
@@ -451,6 +466,7 @@ object GarbageCollectorConfig {
     // format: off
     def withInitialHeapSize(value: MemorySize): GarbageCollectorConfig = copy(initialHeapSize = Some(value))
     def withMaxHeapSize(value: MemorySize): GarbageCollectorConfig = copy(maxHeapSize = Some(value))
+    def withMaxDirectMemorySize(value: MemorySize): GarbageCollectorConfig = copy(maxDirectMemorySize = Some(value))
     def withRegionSize(value: MemorySize): GarbageCollectorConfig = copy(regionSize = Some(value))
     def withCompressedReferences(value: Boolean): GarbageCollectorConfig = copy(compressedReferences = Some(value))
     def withCompressedReferencesShift(value: Int): GarbageCollectorConfig = copy(compressedReferencesShift = Some(value))
@@ -567,7 +583,8 @@ object GarbageCollectorConfig {
         encode: T => String,
         render: T => String = (_: T).toString,
         applicable: Context => Option[String] = _ => None,
-        validate: Check[T] = valid[T]
+        validate: Check[T] = valid[T],
+        ignoreEnvValue: String => Boolean = _ => false
     ) {
       def show(config: GarbageCollectorConfig): Option[String] =
         get(config).map(render)
@@ -597,9 +614,9 @@ object GarbageCollectorConfig {
         val candidates: List[(Source, Either[String, T])] =
           get(explicit).map(v => Source.Config -> Right(v)).toList ++
             envVar.flatMap { name =>
-              // An empty variable is treated as one that is not set
+              // An empty variable (or runtime-only sentinel) is treated as unset at build time
               env(name)
-                .filter(_.nonEmpty)
+                .filter(v => v.nonEmpty && !ignoreEnvValue(v))
                 .map(v => Source.Environment(name) -> parse(v))
             } ++
             legacyDefine.flatMap { name =>
@@ -905,6 +922,20 @@ object GarbageCollectorConfig {
             Seq(s"of $size is less than the minimum of $minTracingHeapSize")
           else Nil
         }
+    )
+
+    val maxDirectMemorySize = new Setting[MemorySize](
+      name = "maxDirectMemorySize",
+      envVar = Some("GC_MAX_DIRECT_MEMORY_SIZE"),
+      define = Some("MAX_DIRECT_MEMORY_SIZE"),
+      supportedBy = tracing + GC.boehm + GC.none,
+      default = None,
+      get = _.maxDirectMemorySize,
+      set = (c, v) => edit(c)(_.copy(maxDirectMemorySize = v)),
+      parse = parseSize,
+      encode = encodeSize,
+      validate = positiveSize,
+      ignoreEnvValue = _.trim.equalsIgnoreCase("unlimited")
     )
 
     private val minHelixRegionSize = MemorySize.kb(128)
@@ -1232,6 +1263,7 @@ object GarbageCollectorConfig {
     val all: Seq[Setting[_]] = Seq(
       initialHeapSize,
       maxHeapSize,
+      maxDirectMemorySize,
       regionSize,
       compressedReferences,
       compressedReferencesShift,

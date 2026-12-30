@@ -33,7 +33,7 @@ private[nio] final class HeapByteBuffer${T}View private (
 
   def isReadOnly(): Boolean = _readOnly
 
-  def isDirect(): Boolean = true
+  def isDirect(): Boolean = false
 
   @noinline
   def slice(): ${T}Buffer =

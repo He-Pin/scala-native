@@ -18,7 +18,8 @@ private[nio] object GenPointerBuffer {
         arrayOffset: Int,
         initialPosition: Int,
         initialLimit: Int,
-        isReadOnly: Boolean
+        isReadOnly: Boolean,
+        owner: AnyRef
     ): BufferType
   }
 }
@@ -41,7 +42,8 @@ private[nio] final class GenPointerBuffer[B <: Buffer](val self: B)
       arrayOffset = _offset + position(),
       initialPosition = 0,
       initialLimit = newCapacity,
-      isReadOnly = isReadOnly()
+      isReadOnly = isReadOnly(),
+      owner = _owner
     )
   }
 
@@ -57,7 +59,8 @@ private[nio] final class GenPointerBuffer[B <: Buffer](val self: B)
       arrayOffset = _offset + index,
       initialPosition = 0,
       initialLimit = newCapacity,
-      isReadOnly = isReadOnly()
+      isReadOnly = isReadOnly(),
+      owner = _owner
     )
   }
 
@@ -72,7 +75,8 @@ private[nio] final class GenPointerBuffer[B <: Buffer](val self: B)
         arrayOffset = _offset,
         initialPosition = position(),
         initialLimit = limit(),
-        isReadOnly = isReadOnly()
+        isReadOnly = isReadOnly(),
+        owner = _owner
       )
     result._mark = _mark
     result
@@ -89,7 +93,8 @@ private[nio] final class GenPointerBuffer[B <: Buffer](val self: B)
         arrayOffset = _offset,
         initialPosition = position(),
         initialLimit = limit(),
-        isReadOnly = true
+        isReadOnly = true,
+        owner = _owner
       )
     result._mark = _mark
     result

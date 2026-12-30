@@ -84,4 +84,60 @@ public final class PointerBuffer {
    public static final Object pointer(Buffer buffer) {
     throw new AssertionError("stub");
   }
+
+  /**
+   * Allocates an off-heap direct {@link java.nio.ByteBuffer} aligned to
+   * {@code alignment} bytes (power of two, or {@code 0} for automatic alignment:
+   * OS page-aligned for {@code size >= pageSize}), bounded by
+   * {@code MaxDirectMemorySize}.
+   *
+   * @param size
+   *   capacity in bytes (must be non-negative)
+   * @param alignment
+   *   requested alignment in bytes (power of two, or {@code 0} for automatic)
+   * @return
+   *   newly allocated off-heap direct {@link java.nio.ByteBuffer}
+   */
+  public static final ByteBuffer allocateDirectAligned(int size, int alignment) {
+    throw new AssertionError("stub");
+  }
+
+  /**
+   * Deterministically and idempotently releases the off-heap backing memory of
+   * a direct {@link java.nio.ByteBuffer} created via
+   * {@link ByteBuffer#allocateDirect} or {@link #allocateDirectAligned}.
+   * Callers must ensure neither {@code buffer} nor any derived slice/view is
+   * accessed afterward.
+   *
+   * @param buffer
+   *   direct buffer to release
+   * @return
+   *   {@code true} if this call freed the backing allocation, {@code false}
+   *   otherwise
+   */
+  public static final boolean freeDirect(ByteBuffer buffer) {
+    throw new AssertionError("stub");
+  }
+
+  /**
+   * Effective maximum off-heap direct buffer memory budget in bytes
+   * ({@code GC_MAX_DIRECT_MEMORY_SIZE} / {@code sun.nio.MaxDirectMemorySize} /
+   * build-time {@code maxDirectMemorySize} / default {@code maxHeapSize}).
+   *
+   * @return
+   *   maximum direct memory limit in bytes
+   */
+  public static final long maxDirectMemory() {
+    throw new AssertionError("stub");
+  }
+
+  /**
+   * Currently reserved off-heap direct buffer memory in bytes.
+   *
+   * @return
+   *   currently reserved direct memory in bytes
+   */
+  public static final long reservedDirectMemory() {
+    throw new AssertionError("stub");
+  }
 }

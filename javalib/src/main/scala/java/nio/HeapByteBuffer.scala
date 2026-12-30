@@ -24,7 +24,7 @@ private[nio] class HeapByteBuffer(
 
   def isReadOnly(): Boolean = _readOnly
 
-  def isDirect(): Boolean = true
+  def isDirect(): Boolean = false
 
   @noinline
   def slice(): ByteBuffer =

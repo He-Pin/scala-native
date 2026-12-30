@@ -26,7 +26,7 @@ private[nio] final class HeapByteBufferCharView private (
 
   def isReadOnly(): Boolean = _readOnly
 
-  def isDirect(): Boolean = true
+  def isDirect(): Boolean = false
 
   @noinline
   def slice(): CharBuffer =
@@ -172,7 +172,7 @@ private[nio] final class HeapByteBufferShortView private (
 
   def isReadOnly(): Boolean = _readOnly
 
-  def isDirect(): Boolean = true
+  def isDirect(): Boolean = false
 
   @noinline
   def slice(): ShortBuffer =
@@ -305,7 +305,7 @@ private[nio] final class HeapByteBufferIntView private (
 
   def isReadOnly(): Boolean = _readOnly
 
-  def isDirect(): Boolean = true
+  def isDirect(): Boolean = false
 
   @noinline
   def slice(): IntBuffer =
@@ -438,7 +438,7 @@ private[nio] final class HeapByteBufferLongView private (
 
   def isReadOnly(): Boolean = _readOnly
 
-  def isDirect(): Boolean = true
+  def isDirect(): Boolean = false
 
   @noinline
   def slice(): LongBuffer =
@@ -571,7 +571,7 @@ private[nio] final class HeapByteBufferFloatView private (
 
   def isReadOnly(): Boolean = _readOnly
 
-  def isDirect(): Boolean = true
+  def isDirect(): Boolean = false
 
   @noinline
   def slice(): FloatBuffer =
@@ -705,7 +705,7 @@ private[nio] final class HeapByteBufferDoubleView private (
 
   def isReadOnly(): Boolean = _readOnly
 
-  def isDirect(): Boolean = true
+  def isDirect(): Boolean = false
 
   @noinline
   def slice(): DoubleBuffer =
