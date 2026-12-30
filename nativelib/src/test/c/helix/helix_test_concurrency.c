@@ -7449,6 +7449,9 @@ void test_reactive_alloc_stall_timeout_deadline_and_self_healing(void) {
     }
 
     // 1. Packed deadline + exemption VirtualThread swap isolation.
+    // Tests of the weak reference wait ran on this thread, which exempts it for
+    // good. When all tests share one process, that is still in effect here.
+    scalanative_GC_set_alloc_stall_exempt(false);
     assert(scalanative_GC_get_alloc_deadline_ns() == 0ULL);
     assert(!scalanative_GC_is_alloc_stall_exempt());
     uint64_t armedD1 = scalanative_GC_set_alloc_timeout_ns(3000000000ULL);
