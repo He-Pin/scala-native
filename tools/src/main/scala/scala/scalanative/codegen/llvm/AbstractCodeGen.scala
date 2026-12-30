@@ -22,149 +22,6 @@ private[codegen] object AbstractCodeGen {
   private val TbaaKindNames =
     Array("field ", "element ", "array length ", "helix flags ")
 
-  @volatile private[llvm] var helixPureLeafCallees: Set[nir.Global.Member] = Set.empty
-  @volatile private[llvm] var helixThrowOnlyLeafCallees: Set[nir.Global.Member] = Set.empty
-  private[llvm] val helixSafepointFreeCallSites = new java.util.concurrent.atomic.AtomicInteger(0)
-
-  def computeHelixLeafCallees(assembly: Seq[nir.Defn]): Unit = {
-    val strict = mutable.HashSet.empty[nir.Global.Member]
-    val throwOnly = mutable.HashSet.empty[nir.Global.Member]
-    val candidates = mutable.ArrayBuffer.empty[(nir.Global.Member, Array[nir.Global.Member], Boolean)]
-    helixSafepointFreeCallSites.set(0)
-
-    def isUnsafeOp(op: nir.Op): Boolean = op match {
-      case _: nir.Op.Module | _: nir.Op.Classalloc | _: nir.Op.Arrayalloc |
-           _: nir.Op.Box | _: nir.Op.Method | _: nir.Op.Dynmethod =>
-        true
-      case _ => false
-    }
-    def isForbiddenRuntimeCall(m: nir.Global.Member): Boolean = {
-      val nm = m.sig.mangle
-      nm == "scalanative_GC_yield" ||
-        nm == "scalanative_GC_safepoint_slow" ||
-        nm.startsWith("scalanative_GC_alloc") ||
-        nm.startsWith("scalanative_GC_collect")
-    }
-    def isMaybeThrowOp(op: nir.Op): Boolean = op match {
-      case _: nir.Op.Fieldload | _: nir.Op.Fieldstore |
-           _: nir.Op.Arrayload | _: nir.Op.Arraystore |
-           _: nir.Op.Arraylength | _: nir.Op.As | _: nir.Op.Unbox |
-           _: nir.Op.Varload | _: nir.Op.Varstore | _: nir.Op.Load | _: nir.Op.Store =>
-        true
-      case _ => false
-    }
-    def isAllowedRuntimeLeaf(m: nir.Global.Member): Boolean = {
-      val nm = m.sig.mangle
-      nm.startsWith("llvm.") ||
-        nm.startsWith("scalanative_GC_helix_load_barrier") ||
-        nm.startsWith("scalanative_GC_helix_satb_") ||
-        nm.startsWith("scalanative_GC_helix_card_") ||
-        nm.startsWith("scalanative_GC_helix_pin") ||
-        nm.startsWith("scalanative_GC_helix_identity_hash_code") ||
-        nm.startsWith("scalanative_GC_helix_atomic_cas_intptr") ||
-        nm.startsWith("scalanative_GC_helix_weak_ref_") ||
-        nm.startsWith("scalanative_atomic_") ||
-        nm == "scalanative_currentThread" ||
-        nm == "scalanative_currentThreadInfo" ||
-        nm == "scalanative_currentNativeThread" ||
-        nm == "scalanative_currentLockStack" ||
-        nm == "scalanative_setCurrentLockStack" ||
-        nm == "scalanative_currentOSThreadId" ||
-        nm == "scalanative_assignCurrentThread" ||
-        nm == "scalanative_is_static_object" ||
-        nm == "scalanative_errno" ||
-        nm == "scalanative_set_errno" ||
-        nm == "scalanative_StackOverflowGuards_check" ||
-        nm == "memcpy" || nm == "memmove" || nm == "memset" ||
-        nm == "memcmp" || nm == "strlen" || nm == "strcmp" || nm == "strncmp"
-    }
-    def isKnownThrowHelper(m: nir.Global.Member): Boolean = {
-      val nm = m.sig.mangle
-      nm == "scalanative_throw" ||
-        nm.contains("throwNullPointer") ||
-        nm.contains("throwClassCast") ||
-        nm.contains("throwOutOfBounds") ||
-        nm.contains("throwDivisionByZero") ||
-        nm.contains("throwUndefined")
-    }
-
-    var totalDefines = 0
-    assembly.foreach {
-      case d: nir.Defn.Define =>
-        totalDefines += 1
-        var ok = true
-        var mayThrow = false
-        val callees = mutable.ArrayBuffer.empty[nir.Global.Member]
-        d.insts.foreach {
-          case _: nir.Inst.Throw => ok = false
-          case nir.Inst.Let(_, op, unwind) =>
-            if (unwind ne nir.Next.None) ok = false
-            if (isUnsafeOp(op)) ok = false
-            else if (isMaybeThrowOp(op)) mayThrow = true
-            op match {
-              case nir.Op.Call(_, ptr, _) =>
-                ptr match {
-                  case Lower.GCYield =>
-                    ok = false
-                  case nir.Val.Global(m: nir.Global.Member, _) =>
-                    if (isForbiddenRuntimeCall(m)) ok = false
-                    else if (!isAllowedRuntimeLeaf(m)) callees += m
-                  case _ =>
-                    ok = false
-                }
-              case _ => ()
-            }
-          case _ => ()
-        }
-        if (ok) {
-          candidates += ((d.name, callees.distinct.toArray, mayThrow))
-        }
-      case _ => ()
-    }
-
-    // Whole-program monotonic least fixed-point (no arbitrary iteration cap).
-    // Recursive cycles stay conservatively excluded unless broken by a
-    // non-allocating, non-yielding base case already proven SafepointFree.
-    var iter = 0
-    var changed = true
-    while (changed) {
-      changed = false
-      iter += 1
-      var ci = 0
-      while (ci < candidates.length) {
-        val (nm, directCallees, baseMayThrow) = candidates(ci)
-        if (!strict.contains(nm)) {
-          var allStrict = !baseMayThrow
-          var allThrowOnly = true
-          var di = 0
-          while (di < directCallees.length && allThrowOnly) {
-            val m = directCallees(di)
-            if (strict.contains(m)) {
-              ()
-            } else if (isKnownThrowHelper(m) || throwOnly.contains(m)) {
-              allStrict = false
-            } else {
-              allStrict = false
-              allThrowOnly = false
-            }
-            di += 1
-          }
-          if (allStrict) {
-            strict += nm
-            throwOnly -= nm
-            changed = true
-          } else if (allThrowOnly && !throwOnly.contains(nm)) {
-            throwOnly += nm
-            changed = true
-          }
-        }
-        ci += 1
-      }
-    }
-    helixPureLeafCallees = strict.toSet
-    helixThrowOnlyLeafCallees = throwOnly.toSet
-  }
-
   private final case class ConstantKey(
       value: nir.Val,
       section: Option[GlobalSections.Section]
@@ -243,7 +100,7 @@ private[codegen] abstract class AbstractCodeGen(
   // front of the calls of `scalanative_GC_yield`, see HelixStatepointGate.
   private val useHelixInlineBranchYieldPoints: Boolean =
     platform.useHelixGCBarriers && !useGCYieldPointTraps &&
-      platform.isMultithreadingEnabled && !helixStatepointEnabled
+      platform.isMultithreadingEnabled && !helixPostOptStatepointEnabled
 
   // By local id
   private val copies = mutable.LongMap.empty[nir.Val]
@@ -562,19 +419,6 @@ private[codegen] abstract class AbstractCodeGen(
   private lazy val helixInlineAllocs: Boolean =
     helixPostOptStatepointEnabled && HelixStatepointGate.useInlineAllocs(meta)
 
-  // Opt-in Helix GC statepoint mode (strictly gated on GC.helix + env flag).
-  private lazy val helixStatepointEnabled: Boolean =
-    meta.config.gc == scala.scalanative.build.GC.helix &&
-      (helixPostOptStatepointEnabled ||
-        sys.env.get("GC_HELIX_STATEPOINT").exists(v => v == "1" || v.equalsIgnoreCase("true")))
-
-  // Legacy rewrite-statepoints-for-gc path (GC_HELIX_STATEPOINT=1 only).
-  private lazy val helixLegacyStatepointEnabled: Boolean =
-    helixStatepointEnabled && !helixPostOptStatepointEnabled
-
-  private lazy val gcLeafFnAttrSet: ir.AttributeSetId =
-    moduleBuilder.attributes.set(ir.Attribute.Str("gc-leaf-function", ""))
-
   // Opt-in precise stack scanning mode for Commix and Immix
   // (mirrors build.HelixLLVMConfig.isPreciseStackEnabled).
   // Silently evaluates to false on unsupported GC/targets here because
@@ -592,148 +436,13 @@ private[codegen] abstract class AbstractCodeGen(
         trimmed == "1" || trimmed.equalsIgnoreCase("true")
       }
 
-  // GC-agnostic post-opt LLVM statepoint plugin mode (Helix post-opt or Commix/Immix precise stack).
+  // GC-agnostic post-opt LLVM statepoint plugin mode (Helix post-opt or Commix/Immix precise stack):
+  // emit ptr addrspace(1), addrspacecasts, and gc "statepoint-example".
   protected[llvm] lazy val llvmPostOptStatepointEnabled: Boolean =
     helixPostOptStatepointEnabled || preciseStackEnabled
 
-  // GC-agnostic flag: emit ptr addrspace(1), addrspacecasts, and gc "statepoint-example".
-  private lazy val llvmStatepointStackMapEnabled: Boolean =
-    helixStatepointEnabled || preciseStackEnabled
-
   protected[llvm] lazy val gcPtrType: ir.TypeId =
-    if (llvmStatepointStackMapEnabled) types.ptr(ir.AddressSpace(1)) else types.ptr
-
-  private val helixGcLeafCallees: Set[String] = Set(
-    "scalanative_GC_helix_load_barrier",
-    "scalanative_GC_helix_load_barrier_fast",
-    "scalanative_GC_helix_satb_barrier",
-    "scalanative_GC_helix_satb_fast",
-    "scalanative_GC_helix_card_fast",
-    "scalanative_GC_helix_satb_keep_alive",
-    "scalanative_GC_helix_identity_hash_code",
-    "scalanative_GC_helix_pin",
-    "scalanative_GC_helix_pin_raw_ptr",
-    "scalanative_GC_helix_clone_barrier",
-    "scalanative_GC_helix_atomic_cas_intptr",
-    "scalanative_GC_helix_weak_ref_get",
-    "scalanative_GC_helix_weak_ref_refers_to",
-    "scalanative_atomic_memory_order_release",
-    "scalanative_atomic_memory_order_acquire",
-    "scalanative_atomic_memory_order_relaxed",
-    "scalanative_atomic_memory_order_seq_cst",
-    "scalanative_atomic_thread_fence",
-    "scalanative_atomic_load_int",
-    "scalanative_atomic_load_llong",
-    "scalanative_atomic_load_intptr",
-    "scalanative_atomic_load_byte",
-    "scalanative_atomic_load_explicit_int",
-    "scalanative_atomic_load_explicit_llong",
-    "scalanative_atomic_load_explicit_intptr",
-    "scalanative_atomic_store_int",
-    "scalanative_atomic_store_llong",
-    "scalanative_atomic_store_intptr",
-    "scalanative_atomic_store_explicit_int",
-    "scalanative_atomic_store_explicit_llong",
-    "scalanative_atomic_store_explicit_intptr",
-    "scalanative_atomic_compare_exchange_strong_int",
-    "scalanative_atomic_compare_exchange_strong_byte",
-    "scalanative_atomic_compare_exchange_strong_llong",
-    "scalanative_atomic_compare_exchange_strong_explicit_llong",
-    "scalanative_atomic_fetch_add_int",
-    "scalanative_atomic_fetch_sub_int",
-    "scalanative_atomic_fetch_and_int",
-    "scalanative_atomic_fetch_or_int",
-    "scalanative_atomic_fetch_add_llong",
-    "scalanative_atomic_exchange_int",
-    "scalanative_atomic_exchange_llong",
-    "scalanative_atomic_exchange_intptr",
-    "scalanative_currentThread",
-    "scalanative_currentThreadInfo",
-    "scalanative_currentNativeThread",
-    "scalanative_currentLockStack",
-    "scalanative_setCurrentLockStack",
-    "scalanative_currentOSThreadId",
-    "scalanative_assignCurrentThread",
-    "scalanative_is_static_object",
-    "scalanative_errno",
-    "scalanative_set_errno",
-    "scalanative_StackOverflowGuards_check",
-    "scalanative_take_current_exception",
-    "_SM17java.lang.String$D11narrowCharsLAc_iLAb_iiuEO",
-    "_SM35scala.scalanative.runtime.LazyVals$D6objCASR_L16java.lang.ObjectL16java.lang.ObjectzEO",
-    "memcpy",
-    "memmove",
-    "memset",
-    "memcmp",
-    "strlen",
-    "strcmp",
-    "strncmp",
-    "snprintf",
-    "sscanf",
-    "sprintf",
-    "vsnprintf",
-    "vsscanf",
-    "vsprintf",
-    "printf",
-    "fprintf",
-    "fcntl",
-    "open",
-    "ioctl"
-  )
-
-  // Verified non-allocating, non-safepointing helpers whose only non-leaf calls
-  // are cold dead-after-throw paths (never skipped when hasUnwind is true).
-  private val helixVerifiedThrowOnlyLeafCallees: Set[String] = Set(
-    "_SM16java.lang.ObjectD8getClassL15java.lang.ClassEO"
-  )
-
-  // Pure, terminating, non-freeing, non-synchronizing runtime/libc helpers.
-  private val helixPureNoSyncLeafCallees: Set[String] = Set(
-    "memcpy",
-    "memmove",
-    "memset",
-    "memcmp",
-    "strlen",
-    "strcmp",
-    "strncmp",
-    "scalanative_errno",
-    "scalanative_set_errno",
-    "scalanative_is_static_object",
-    "scalanative_currentThread",
-    "scalanative_currentThreadInfo",
-    "scalanative_currentNativeThread",
-    "scalanative_currentLockStack",
-    "scalanative_setCurrentLockStack",
-    "scalanative_currentOSThreadId",
-    "scalanative_assignCurrentThread",
-    "_SM17java.lang.String$D11narrowCharsLAc_iLAb_iiuEO"
-  )
-
-  private val helixWillReturnNoFreeCallees: Set[String] =
-    helixPureNoSyncLeafCallees ++ Set(
-      "scalanative_atomic_load_int",
-      "scalanative_atomic_load_llong",
-      "scalanative_atomic_load_intptr",
-      "scalanative_atomic_store_int",
-      "scalanative_atomic_store_llong",
-      "scalanative_atomic_store_intptr",
-      "scalanative_atomic_store_explicit_int",
-      "scalanative_atomic_store_explicit_llong",
-      "scalanative_atomic_store_explicit_intptr",
-      "scalanative_atomic_compare_exchange_strong_int",
-      "scalanative_atomic_compare_exchange_strong_byte",
-      "scalanative_atomic_compare_exchange_strong_llong",
-      "scalanative_atomic_compare_exchange_strong_explicit_llong",
-      "scalanative_atomic_fetch_add_int",
-      "scalanative_atomic_fetch_sub_int",
-      "scalanative_atomic_fetch_and_int",
-      "scalanative_atomic_fetch_or_int",
-      "scalanative_atomic_fetch_add_llong",
-      "scalanative_atomic_exchange_int",
-      "scalanative_atomic_exchange_llong",
-      "scalanative_atomic_exchange_intptr",
-      "_SM35scala.scalanative.runtime.LazyVals$D6objCASR_L16java.lang.ObjectL16java.lang.ObjectzEO"
-    )
+    if (llvmPostOptStatepointEnabled) types.ptr(ir.AddressSpace(1)) else types.ptr
 
   private val helixDeadAfterThrowCallees: Set[String] = Set(
     "scalanative_throw",
@@ -743,872 +452,6 @@ private[codegen] abstract class AbstractCodeGen(
     "_SM34scala.scalanative.runtime.package$D19throwDivisionByZeronEO",
     "_SM34scala.scalanative.runtime.package$D14throwUndefinednEO"
   )
-
-  // Per-module statepoint intrinsic declarations
-  private var gcStatepointDecl: ir.GlobalId = ir.GlobalId.None
-  private var gcRelocateP1Decl: ir.GlobalId = ir.GlobalId.None
-  private var helixStopThreadsDecl: ir.GlobalId = ir.GlobalId.None
-  private var helixSafepointSlowDecl: ir.GlobalId = ir.GlobalId.None
-  private var safepointColdBranchWeightsNode: ir.MetadataRef = ir.MetadataRef.None
-  private val gcResultDecls = mutable.HashMap.empty[ir.TypeId, ir.GlobalId]
-  private var gcNextStatepointId: Long = 2882400000L
-
-  private def ensureHelixSafepointPollDecls(): Unit = {
-    if (helixStopThreadsDecl.isNone) {
-      helixStopThreadsDecl = moduleBuilder.variable(
-        "HelixSynchronizer_stopThreads",
-        types.i8,
-        isConstant = false
-      )
-      moduleBuilder.place(helixStopThreadsDecl)
-    }
-    if (helixSafepointSlowDecl.isNone) {
-      helixSafepointSlowDecl = moduleBuilder.function(
-        "scalanative_GC_safepoint_slow",
-        types.function(types.void, ir.TypeIds.empty, varargs = false)
-      )
-      moduleBuilder.place(helixSafepointSlowDecl)
-    }
-    if (safepointColdBranchWeightsNode.isNone) {
-      safepointColdBranchWeightsNode = moduleBuilder.metadata.tuple(
-        moduleBuilder.metadata.str("branch_weights"),
-        moduleBuilder.metadata.value(ir.Value.const(constants.int(types.i32, 1L))),
-        moduleBuilder.metadata.value(ir.Value.const(constants.int(types.i32, 100000L)))
-      )
-    }
-  }
-
-  private def ensureStatepointDecls(): Unit = {
-    if (gcStatepointDecl.isNone) {
-      gcStatepointDecl = moduleBuilder.function(
-        "llvm.experimental.gc.statepoint.p0",
-        types.function(
-          types.token,
-          new ir.TypeIds(Array(types.i64.raw, types.i32.raw, types.ptr.raw, types.i32.raw, types.i32.raw)),
-          varargs = true
-        )
-      )
-      moduleBuilder.place(gcStatepointDecl)
-      gcRelocateP1Decl = moduleBuilder.function(
-        "llvm.experimental.gc.relocate.p1",
-        types.function(
-          gcPtrType,
-          new ir.TypeIds(Array(types.token.raw, types.i32.raw, types.i32.raw)),
-          varargs = false
-        )
-      )
-      moduleBuilder.place(gcRelocateP1Decl)
-    }
-  }
-
-  private def gcResultSuffix(ty: ir.TypeId): String = types(ty) match {
-    case ir.Type.Integer(bits) => s"i$bits"
-    case ir.Type.Float         => "f32"
-    case ir.Type.Double        => "f64"
-    case ir.Type.Ptr(as)       => s"p${as.number}"
-    case other                 => s"t${ty.raw}"
-  }
-
-  private def gcResultDecl(retTy: ir.TypeId): ir.GlobalId = {
-    gcResultDecls.getOrElseUpdate(
-      retTy, {
-        val id = moduleBuilder.function(
-          s"llvm.experimental.gc.result.${gcResultSuffix(retTy)}",
-          types.function(retTy, new ir.TypeIds(Array(types.token.raw)), varargs = false)
-        )
-        moduleBuilder.place(id)
-        id
-      }
-    )
-  }
-
-  private var spLiveIn = mutable.HashMap.empty[nir.Local, mutable.LinkedHashSet[Long]]
-  private var spCallLive = new java.util.IdentityHashMap[nir.Inst.Let, Array[Long]]()
-  private var spCallNormalLive = new java.util.IdentityHashMap[nir.Inst.Let, Array[Long]]()
-  private var spCallUnwindLive = new java.util.IdentityHashMap[nir.Inst.Let, Array[Long]]()
-  private var spDeadAfterThrow = new java.util.IdentityHashMap[nir.Inst.Let, java.lang.Boolean]()
-  private var spRelocatedIds = mutable.LinkedHashSet.empty[Long]
-  private var spRefTypes = mutable.LongMap.empty[ir.TypeId]
-  private var spDerivedBase = mutable.LongMap.empty[Long]
-  private var spNonHeapIds = mutable.HashSet.empty[Long]
-  private var spLocalDerivedElem = mutable.LongMap.empty[(Long, nir.Type, Seq[nir.Val])]
-  private var spLocalDerivedVal = mutable.LongMap.empty[ir.Value]
-  private val spElemAs1 = mutable.LongMap.empty[ir.Value]
-  private val spElemNonMemOnly = mutable.LongMap.empty[Boolean]
-  private val spDeferredCastCandidates = mutable.LongMap.empty[Boolean]
-  private val spDeferredCastAs1 = mutable.LongMap.empty[ir.Value]
-  private def isColdBarrierCallee(ptr: nir.Val): Boolean = ptr match {
-    case nir.Val.Global(m: nir.Global.Member, _) =>
-      helix.isColdSlowPathSymbol(mangled(m))
-    case _ => false
-  }
-
-  private def spElemAs1OrValue(ptr: nir.Val): ir.Value = value(ptr)
-
-  private def spComputeElemNonMemOnly(cfg: CFG): Unit = {
-    spElemNonMemOnly.clear()
-    spDeferredCastCandidates.clear()
-    val defBlock = mutable.LongMap.empty[Int]
-    val defIdx = mutable.LongMap.empty[Int]
-    val convDefBlock = mutable.LongMap.empty[Int]
-    val convDefIdx = mutable.LongMap.empty[Int]
-    val blockFirstCallIdx = new Array[Int](cfg.all.size)
-    val blockLastCallIdx = new Array[Int](cfg.all.size)
-    val blockHasNonBarrierCall = new Array[Boolean](cfg.all.size)
-    val blockToIdx = mutable.AnyRefMap.empty[Block, Int]
-    var bIdx = 0
-    while (bIdx < cfg.all.size) {
-      val b = cfg.all(bIdx)
-      blockToIdx(b) = bIdx
-      var firstCall = Int.MaxValue
-      var lastCall = -1
-      var hasNonBarrierCall = false
-      var i = 0
-      while (i < b.insts.size) {
-        b.insts(i) match {
-          case nir.Inst.Let(id, _: nir.Op.Elem, _) =>
-            defBlock(id.id) = bIdx
-            defIdx(id.id) = i
-          case nir.Inst.Let(
-                id,
-                nir.Op.Conv(nir.Conv.Bitcast, nir.Type.Ptr, nir.Val.Local(_, srcTy)),
-                _
-              ) if isRefKindLocal(srcTy) =>
-            convDefBlock(id.id) = bIdx
-            convDefIdx(id.id) = i
-            spDeferredCastCandidates(id.id) = true
-          case nir.Inst.Let(_, c: nir.Op.Call, _) =>
-            if (firstCall == Int.MaxValue) firstCall = i
-            lastCall = i
-            if (!isColdBarrierCallee(c.ptr)) hasNonBarrierCall = true
-          case _ => ()
-        }
-        i += 1
-      }
-      blockFirstCallIdx(bIdx) = firstCall
-      blockLastCallIdx(bIdx) = lastCall
-      blockHasNonBarrierCall(bIdx) = hasNonBarrierCall
-      bIdx += 1
-    }
-    if (defBlock.isEmpty && convDefBlock.isEmpty) return
-
-    val elemSeenColdBarrier = mutable.LongMap.empty[Boolean]
-    val convSeenColdBarrier = mutable.LongMap.empty[Boolean]
-    val elemBadForDefer = mutable.LongMap.empty[Boolean]
-    val convBadForDefer = mutable.LongMap.empty[Boolean]
-
-    def markNonMem(v: nir.Val): Unit = v match {
-      case nir.Val.Local(id, _) =>
-        if (defBlock.contains(id.id)) {
-          spElemNonMemOnly(id.id) = true
-          elemBadForDefer(id.id) = true
-        }
-        if (convDefBlock.contains(id.id)) {
-          convBadForDefer(id.id) = true
-        }
-      case nir.Val.StructValue(vs) => vs.foreach(markNonMem)
-      case nir.Val.ArrayValue(_, vs) => vs.foreach(markNonMem)
-      case _ => ()
-    }
-
-    def checkColdBarrierArg(v: nir.Val, useBlock: Int, useIdx: Int, lastCallIdxInBlock: Int): Unit = v match {
-      case nir.Val.Local(id, _) =>
-        val eb = defBlock.getOrElse(id.id, -1)
-        if (eb >= 0) {
-          elemSeenColdBarrier(id.id) = true
-          val dIdx = defIdx(id.id)
-          val sameBlockSafe = eb == useBlock && lastCallIdxInBlock < dIdx
-          val predSafe =
-            eb != useBlock &&
-              cfg.all(useBlock).inEdges.size == 1 &&
-              cfg.all(useBlock).inEdges(0).from.eq(cfg.all(eb)) &&
-              blockLastCallIdx(eb) < dIdx &&
-              lastCallIdxInBlock < 0
-          if (!sameBlockSafe && !predSafe) {
-            elemBadForDefer(id.id) = true
-            spElemNonMemOnly(id.id) = true
-          }
-        }
-        val cb = convDefBlock.getOrElse(id.id, -1)
-        if (cb >= 0) {
-          convSeenColdBarrier(id.id) = true
-          val dIdx = convDefIdx(id.id)
-          val sameBlockSafe = cb == useBlock && lastCallIdxInBlock < dIdx
-          val defB = cfg.all(cb)
-          val useB = cfg.all(useBlock)
-          val oneHopSafe =
-            cb != useBlock &&
-              useB.inEdges.size == 1 &&
-              useB.inEdges(0).from.eq(defB) &&
-              blockLastCallIdx(cb) < dIdx &&
-              lastCallIdxInBlock < 0
-          val twoHopSafe =
-            cb != useBlock &&
-              useB.inEdges.size == 1 &&
-              blockLastCallIdx(cb) < dIdx &&
-              lastCallIdxInBlock < 0 && {
-                val mid = useB.inEdges(0).from
-                val midIdx = blockToIdx.getOrElse(mid, -1)
-                midIdx >= 0 &&
-                  mid.inEdges.size == 1 &&
-                  mid.inEdges(0).from.eq(defB) &&
-                  blockLastCallIdx(midIdx) < 0
-              }
-          if (!sameBlockSafe && !oneHopSafe && !twoHopSafe) {
-            convBadForDefer(id.id) = true
-          }
-        }
-      case _ => ()
-    }
-
-    def isBarrierDiamondSafe(db: Int, dIdx: Int, useBlock: Int): Boolean = {
-      if (db == useBlock || blockLastCallIdx(db) >= dIdx) return false
-      val defB = cfg.all(db)
-      val useB = cfg.all(useBlock)
-      if (useB.inEdges.isEmpty || useB.inEdges.size > 4) return false
-      var k = 0
-      while (k < useB.inEdges.size) {
-        val pred = useB.inEdges(k).from
-        if (!pred.eq(defB)) {
-          val pIdx = blockToIdx.getOrElse(pred, -1)
-          if (
-            pIdx < 0 ||
-            blockHasNonBarrierCall(pIdx) ||
-            pred.inEdges.size != 1 ||
-            !pred.inEdges(0).from.eq(defB)
-          ) return false
-        }
-        k += 1
-      }
-      true
-    }
-
-    def checkMemPtr(v: nir.Val, bIdx: Int, hasCallBetween: Boolean, lastCallIdxInBlock: Int): Unit = v match {
-      case nir.Val.Local(id, _) =>
-        val db = defBlock.getOrElse(id.id, -1)
-        if (db >= 0 && (db != bIdx || hasCallBetween)) {
-          val dIdx = defIdx(id.id)
-          val diamondOk = db != bIdx && lastCallIdxInBlock < 0 && isBarrierDiamondSafe(db, dIdx, bIdx)
-          if (!diamondOk) {
-            spElemNonMemOnly(id.id) = true
-            elemBadForDefer(id.id) = true
-          }
-        }
-      case _ => ()
-    }
-
-    def checkNullCompArg(v: nir.Val, bIdx: Int, lastCallIdxInBlock: Int): Unit = v match {
-      case nir.Val.Local(id, _) =>
-        if (defBlock.contains(id.id)) {
-          spElemNonMemOnly(id.id) = true
-          elemBadForDefer(id.id) = true
-        }
-        val cb = convDefBlock.getOrElse(id.id, -1)
-        if (cb >= 0) {
-          val dIdx = convDefIdx(id.id)
-          if (cb != bIdx || lastCallIdxInBlock >= dIdx) {
-            convBadForDefer(id.id) = true
-          }
-        }
-      case _ => ()
-    }
-
-    def markNext(n: nir.Next): Unit = n match {
-      case nir.Next.Label(_, args) => args.foreach(markNonMem)
-      case nir.Next.Case(v, next) => markNonMem(v); markNext(next)
-      case nir.Next.Unwind(exc, next) => markNonMem(exc); markNext(next)
-      case _ => ()
-    }
-
-    bIdx = 0
-    while (bIdx < cfg.all.size) {
-      val b = cfg.all(bIdx)
-      var lastCallIdx = -1
-      var i = 0
-      while (i < b.insts.size) {
-        b.insts(i) match {
-          case nir.Inst.Let(_, op, unwind) =>
-            markNext(unwind)
-            op match {
-              case nir.Op.Load(_, ptr, _, _) =>
-                val dIdx = ptr match {
-                  case nir.Val.Local(pid, _) => defIdx.getOrElse(pid.id, -1)
-                  case _ => -1
-                }
-                checkMemPtr(ptr, bIdx, lastCallIdx > dIdx, lastCallIdx)
-              case nir.Op.Store(_, ptr, v, _, _) =>
-                val dIdx = ptr match {
-                  case nir.Val.Local(pid, _) => defIdx.getOrElse(pid.id, -1)
-                  case _ => -1
-                }
-                checkMemPtr(ptr, bIdx, lastCallIdx > dIdx, lastCallIdx)
-                markNonMem(v)
-              case nir.Op.Elem(_, ptr, indexes) =>
-                val dIdx = ptr match {
-                  case nir.Val.Local(pid, _) => defIdx.getOrElse(pid.id, -1)
-                  case _ => -1
-                }
-                checkMemPtr(ptr, bIdx, lastCallIdx > dIdx, lastCallIdx)
-                indexes.foreach(markNonMem)
-              case nir.Op.Call(_, ptr, args) =>
-                markNonMem(ptr)
-                if (isColdBarrierCallee(ptr)) {
-                  args.foreach(a => checkColdBarrierArg(a, bIdx, i, lastCallIdx))
-                } else {
-                  args.foreach(markNonMem)
-                }
-                lastCallIdx = i
-              case nir.Op.Bin(_, _, l, r) =>
-                markNonMem(l); markNonMem(r)
-              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, nir.Type.Ptr, l, nir.Val.Null) =>
-                checkNullCompArg(l, bIdx, lastCallIdx)
-              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, nir.Type.Ptr, nir.Val.Null, r) =>
-                checkNullCompArg(r, bIdx, lastCallIdx)
-              case nir.Op.Comp(_, _, l, r) =>
-                markNonMem(l); markNonMem(r)
-              case nir.Op.Conv(nir.Conv.Ptrtoint, _, v) =>
-                val dIdx = v match {
-                  case nir.Val.Local(vid, _) => defIdx.getOrElse(vid.id, -1)
-                  case _ => -1
-                }
-                checkMemPtr(v, bIdx, lastCallIdx > dIdx, lastCallIdx)
-                v match {
-                  case nir.Val.Local(vid, _) if convDefBlock.contains(vid.id) =>
-                    convBadForDefer(vid.id) = true
-                  case _ => ()
-                }
-              case nir.Op.Conv(_, _, v) =>
-                markNonMem(v)
-              case nir.Op.Extract(aggr, _) =>
-                markNonMem(aggr)
-              case nir.Op.Insert(aggr, v, _) =>
-                markNonMem(aggr); markNonMem(v)
-              case nir.Op.Copy(v) =>
-                markNonMem(v)
-              case nir.Op.Stackalloc(_, n) =>
-                markNonMem(n)
-              case nir.Op.Arrayload(_, arr, idx) =>
-                markNonMem(arr); markNonMem(idx)
-              case nir.Op.Arraystore(_, arr, idx, v) =>
-                markNonMem(arr); markNonMem(idx); markNonMem(v)
-              case nir.Op.Arraylength(arr) =>
-                markNonMem(arr)
-              case nir.Op.Fieldload(_, obj, _) =>
-                markNonMem(obj)
-              case nir.Op.Fieldstore(_, obj, _, v) =>
-                markNonMem(obj); markNonMem(v)
-              case nir.Op.Field(obj, _) =>
-                markNonMem(obj)
-              case nir.Op.Is(_, v) =>
-                markNonMem(v)
-              case nir.Op.As(_, v) =>
-                markNonMem(v)
-              case nir.Op.Box(_, v) =>
-                markNonMem(v)
-              case nir.Op.Unbox(_, v) =>
-                markNonMem(v)
-              case nir.Op.Varload(slot) =>
-                markNonMem(slot)
-              case nir.Op.Varstore(slot, v) =>
-                markNonMem(slot); markNonMem(v)
-              case nir.Op.Method(obj, _) =>
-                markNonMem(obj)
-              case nir.Op.Dynmethod(obj, _) =>
-                markNonMem(obj)
-              case nir.Op.SizeOf(_) | nir.Op.AlignmentOf(_) | nir.Op.Module(_) |
-                   nir.Op.Classalloc(_, _) | nir.Op.Var(_) |
-                   nir.Op.Fence(_) => ()
-              case _ => ()
-            }
-          case nir.Inst.Ret(v) => markNonMem(v)
-          case nir.Inst.Throw(v, unwind) => markNonMem(v); markNext(unwind)
-          case nir.Inst.Jump(next) => markNext(next)
-          case nir.Inst.If(cond, thenp, elsep) =>
-            markNonMem(cond); markNext(thenp); markNext(elsep)
-          case nir.Inst.Switch(scrut, default, cases) =>
-            markNonMem(scrut); markNext(default); cases.foreach(markNext)
-          case _ => ()
-        }
-        i += 1
-      }
-      bIdx += 1
-    }
-    spDeferredCastCandidates.clear()
-    elemSeenColdBarrier.foreach { case (id, _) =>
-      if (!elemBadForDefer.contains(id)) spDeferredCastCandidates(id) = true
-    }
-    convSeenColdBarrier.foreach { case (id, _) =>
-      if (!convBadForDefer.contains(id)) spDeferredCastCandidates(id) = true
-    }
-  }
-  private var spCurrentRef = mutable.LongMap.empty[ir.Value]
-  private var spBlockExitRef = mutable.HashMap.empty[Int, mutable.LongMap[ir.Value]]
-  private var spExtraSplits = mutable.HashMap.empty[Long, Int]
-  private var spInvokeLive = mutable.LongMap.empty[Array[Long]]
-  private var spInvokeLiveSlots = mutable.LongMap.empty[Array[Int]]
-  private var spInvokeBaseSlots = mutable.LongMap.empty[Array[Int]]
-  private var spInvokeEntryRefs = mutable.LongMap.empty[mutable.LongMap[ir.Value]]
-  private var spPhis = mutable.ArrayBuffer.empty[(Block, Long, ir.LocalId)]
-  private var spNirRefPhis = mutable.ArrayBuffer.empty[(Block, Int, ir.LocalId, ir.TypeId)]
-  private var spNextInstIsUnreachable: Boolean = false
-
-  private def isRefKindLocal(ty: nir.Type): Boolean =
-    ty.isInstanceOf[nir.Type.RefKind] && ty != nir.Type.Unit
-
-  private def canonicalRefId(id: Long): Long = {
-    var cur = id
-    var guard = 0
-    while (guard < 64) {
-      val c = copies.getOrNull(cur)
-      c match {
-        case nir.Val.Local(next, _) => cur = next.id
-        case _                      => return cur
-      }
-      guard += 1
-    }
-    cur
-  }
-
-  private def collectRefUsesInVal(v: nir.Val, dst: mutable.Set[Long]): Unit = v match {
-    case nir.Val.Local(id, ty) if isRefKindLocal(ty) =>
-      val canon = canonicalRefId(id.id)
-      dst += canon
-      if (!spRefTypes.contains(canon)) spRefTypes(canon) = gcPtrType
-    case nir.Val.Local(id, nir.Type.Ptr) =>
-      val canon = canonicalRefId(id.id)
-      val baseOpt = spDerivedBase.get(canon)
-      if (baseOpt.isDefined) {
-        val baseId = baseOpt.get
-        dst += baseId
-        if (!spRefTypes.contains(baseId)) spRefTypes(baseId) = gcPtrType
-        if (!spNonHeapIds.contains(baseId)) {
-          dst += canon
-        }
-      }
-    case nir.Val.StructValue(vs)   => vs.foreach(collectRefUsesInVal(_, dst))
-    case nir.Val.ArrayValue(_, vs) => vs.foreach(collectRefUsesInVal(_, dst))
-    case _                         => ()
-  }
-
-  private def collectRefUsesInOp(op: nir.Op, dst: mutable.Set[Long]): Unit = op match {
-    case nir.Op.Call(_, ptr, args) =>
-      collectRefUsesInVal(ptr, dst)
-      args.foreach(collectRefUsesInVal(_, dst))
-    case nir.Op.Load(_, ptr, _, _) =>
-      collectRefUsesInVal(ptr, dst)
-    case nir.Op.Store(_, ptr, v, _, _) =>
-      collectRefUsesInVal(ptr, dst)
-      collectRefUsesInVal(v, dst)
-    case nir.Op.Elem(_, ptr, idxs) =>
-      collectRefUsesInVal(ptr, dst)
-      idxs.foreach(collectRefUsesInVal(_, dst))
-    case nir.Op.Extract(aggr, _) =>
-      collectRefUsesInVal(aggr, dst)
-    case nir.Op.Insert(aggr, v, _) =>
-      collectRefUsesInVal(aggr, dst)
-      collectRefUsesInVal(v, dst)
-    case nir.Op.Bin(_, _, l, r) =>
-      collectRefUsesInVal(l, dst)
-      collectRefUsesInVal(r, dst)
-    case nir.Op.Comp(_, _, l, r) =>
-      collectRefUsesInVal(l, dst)
-      collectRefUsesInVal(r, dst)
-    case nir.Op.Conv(_, _, v) =>
-      collectRefUsesInVal(v, dst)
-    case nir.Op.Copy(v) =>
-      collectRefUsesInVal(v, dst)
-    case nir.Op.As(_, v) =>
-      collectRefUsesInVal(v, dst)
-    case nir.Op.Is(_, v) =>
-      collectRefUsesInVal(v, dst)
-    case nir.Op.Fieldload(_, obj, _) =>
-      collectRefUsesInVal(obj, dst)
-    case nir.Op.Fieldstore(_, obj, _, v) =>
-      collectRefUsesInVal(obj, dst)
-      collectRefUsesInVal(v, dst)
-    case nir.Op.Field(obj, _) =>
-      collectRefUsesInVal(obj, dst)
-    case nir.Op.Method(obj, _) =>
-      collectRefUsesInVal(obj, dst)
-    case nir.Op.Dynmethod(obj, _) =>
-      collectRefUsesInVal(obj, dst)
-    case nir.Op.Arrayload(_, arr, idx) =>
-      collectRefUsesInVal(arr, dst)
-      collectRefUsesInVal(idx, dst)
-    case nir.Op.Arraystore(_, arr, idx, v) =>
-      collectRefUsesInVal(arr, dst)
-      collectRefUsesInVal(idx, dst)
-      collectRefUsesInVal(v, dst)
-    case nir.Op.Arraylength(arr) =>
-      collectRefUsesInVal(arr, dst)
-    case nir.Op.Box(_, v) =>
-      collectRefUsesInVal(v, dst)
-    case nir.Op.Unbox(_, v) =>
-      collectRefUsesInVal(v, dst)
-    case nir.Op.Varload(v) =>
-      collectRefUsesInVal(v, dst)
-    case nir.Op.Varstore(slot, v) =>
-      collectRefUsesInVal(slot, dst)
-      collectRefUsesInVal(v, dst)
-    case _ => ()
-  }
-
-  private def collectRefUsesInNext(next: nir.Next, dst: mutable.Set[Long]): Unit = next match {
-    case nir.Next.Label(_, args)     => args.foreach(collectRefUsesInVal(_, dst))
-    case nir.Next.Case(_, n)         => collectRefUsesInNext(n, dst)
-    case nir.Next.Unwind(_, n)       => collectRefUsesInNext(n, dst)
-    case _                           => ()
-  }
-
-  private def resolveCalleePtr(v: nir.Val): nir.Val = {
-    var cur = v
-    var steps = 0
-    while (steps < 16) {
-      cur match {
-        case nir.Val.Local(id, _) =>
-          val next = copies.getOrNull(id.id)
-          if (next == null) return cur
-          cur = next
-        case _ => return cur
-      }
-      steps += 1
-    }
-    cur
-  }
-
-  private def calleeMangledName(call: nir.Op.Call): Option[String] = resolveCalleePtr(call.ptr) match {
-    case nir.Val.Global(m: nir.Global.Member, _) => Some(mangled(m))
-    case _                                       => None
-  }
-
-  private def isGcLeafCall(call: nir.Op.Call, hasUnwind: Boolean = false): Boolean = resolveCalleePtr(call.ptr) match {
-    case Lower.GCYield => true
-    case Lower.HelixPushStackRoots | Lower.HelixPopStackRoots => true
-    case nir.Val.Global(m: nir.Global.Member, _) =>
-      val n = mangled(m)
-      n.startsWith("llvm.") ||
-        helixGcLeafCallees.contains(n) ||
-        AbstractCodeGen.helixPureLeafCallees.contains(m) ||
-        (!hasUnwind && (
-          AbstractCodeGen.helixThrowOnlyLeafCallees.contains(m) ||
-          helixVerifiedThrowOnlyLeafCallees.contains(n)
-        ))
-    case _ => false
-  }
-
-  private def isDeadAfterThrowCall(call: nir.Op.Call, nextIsUnreach: Boolean): Boolean =
-    nextIsUnreach && calleeMangledName(call).exists { n =>
-      helixDeadAfterThrowCallees.contains(n)
-    }
-
-  private def spComputeLiveness(cfg: CFG): Unit = {
-    spLiveIn.clear()
-    spCallLive.clear()
-    spCallNormalLive.clear()
-    spCallUnwindLive.clear()
-    spDeadAfterThrow.clear()
-    spRelocatedIds.clear()
-    spRefTypes.clear()
-    spDerivedBase.clear()
-    spNonHeapIds.clear()
-    spLocalDerivedElem.clear()
-    spLocalDerivedVal.clear()
-    spCurrentRef.clear()
-    spBlockExitRef.clear()
-    spExtraSplits.clear()
-    spInvokeLive.clear()
-    spInvokeLiveSlots.clear()
-    spInvokeBaseSlots.clear()
-    spInvokeEntryRefs.clear()
-    spPhis.clear()
-    spNirRefPhis.clear()
-
-    val blocks = cfg.all
-    val liveOutMap = mutable.HashMap.empty[nir.Local, mutable.LinkedHashSet[Long]]
-    val blockMap = mutable.HashMap.empty[nir.Local, Block]
-    blocks.foreach { b =>
-      blockMap(b.id) = b
-      spLiveIn(b.id) = mutable.LinkedHashSet.empty[Long]
-      liveOutMap(b.id) = mutable.LinkedHashSet.empty[Long]
-      b.params.foreach {
-        case nir.Val.Local(id, ty) if isRefKindLocal(ty) =>
-          spRefTypes(id.id) = gcPtrType
-        case _ => ()
-      }
-      b.insts.foreach {
-        case nir.Inst.Let(id, op, _) if isRefKindLocal(op.resty) =>
-          spRefTypes(id.id) = gcPtrType
-        case nir.Inst.Let(_, _, nir.Next.Unwind(nir.Val.Local(exc, ty), _)) if isRefKindLocal(ty) =>
-          spRefTypes(exc.id) = gcPtrType
-        case _ => ()
-      }
-    }
-
-    // Identify locals strictly derived from Op.Stackalloc (through Copy,
-    // Conv.Bitcast, As, and block-arg Phis where all incoming values are
-    // stackalloc-derived) so they are never placed in gc-live or gc.relocate.
-    val blockParamsMap = mutable.HashMap.empty[nir.Local, Seq[nir.Val.Local]]
-    val incomingArgsMap = mutable.HashMap.empty[(nir.Local, Int), mutable.ArrayBuffer[nir.Val]]
-    blocks.foreach { b =>
-      blockParamsMap(b.id) = b.params
-      b.outEdges.foreach { e =>
-        e.next match {
-          case nir.Next.Label(tid, args) =>
-            args.zipWithIndex.foreach {
-              case (arg, idx) =>
-                incomingArgsMap.getOrElseUpdate((tid, idx), mutable.ArrayBuffer.empty) += arg
-            }
-          case _ => ()
-        }
-      }
-    }
-    var nonHeapChanged = true
-    while (nonHeapChanged) {
-      nonHeapChanged = false
-      blocks.foreach { b =>
-        b.params.zipWithIndex.foreach {
-          case (param, idx) =>
-            val pid = canonicalRefId(param.id.id)
-            if (!spNonHeapIds.contains(pid)) {
-              incomingArgsMap.get((b.id, idx)).foreach { args =>
-                if (args.nonEmpty && args.forall {
-                      case nir.Val.Local(aid, _) => spNonHeapIds.contains(canonicalRefId(aid.id))
-                      case _                     => false
-                    }) {
-                  spNonHeapIds += pid
-                  nonHeapChanged = true
-                }
-              }
-            }
-        }
-        b.insts.foreach {
-          case nir.Inst.Let(id, op, _) =>
-            val cid = canonicalRefId(id.id)
-            if (!spNonHeapIds.contains(cid)) {
-              val isNonHeap = op match {
-                case _: nir.Op.Stackalloc => true
-                case nir.Op.Copy(nir.Val.Local(srcId, _)) =>
-                  spNonHeapIds.contains(canonicalRefId(srcId.id))
-                case nir.Op.Conv(nir.Conv.Bitcast, _, nir.Val.Local(srcId, _)) =>
-                  spNonHeapIds.contains(canonicalRefId(srcId.id))
-                case nir.Op.As(_, nir.Val.Local(srcId, _)) =>
-                  spNonHeapIds.contains(canonicalRefId(srcId.id))
-                case _ => false
-              }
-              if (isNonHeap) {
-                spNonHeapIds += cid
-                nonHeapChanged = true
-              }
-            }
-          case _ => ()
-        }
-      }
-    }
-
-    // Populate spDerivedBase(derivedPtrId -> baseRefCanonId) for Elem/Copy/Bitcast
-    // chains originating from RefKind values so any live derived Type.Ptr keeps
-    // its base object alive in gc-live across non-leaf statepoints.
-    var derivedChanged = true
-    while (derivedChanged) {
-      derivedChanged = false
-      blocks.foreach { b =>
-        b.insts.foreach {
-          case nir.Inst.Let(id, op, _) =>
-            val canonId = canonicalRefId(id.id)
-            if (!spDerivedBase.contains(canonId)) {
-              val foundBase: Long = op match {
-                case nir.Op.Elem(_, nir.Val.Local(ptrId, ptrTy), _) =>
-                  if (isRefKindLocal(ptrTy)) canonicalRefId(ptrId.id)
-                  else if (ptrTy == nir.Type.Ptr) spDerivedBase.getOrElse(canonicalRefId(ptrId.id), -1L)
-                  else -1L
-                case nir.Op.Copy(nir.Val.Local(srcId, nir.Type.Ptr)) =>
-                  spDerivedBase.getOrElse(canonicalRefId(srcId.id), -1L)
-                case nir.Op.Conv(nir.Conv.Bitcast, nir.Type.Ptr, nir.Val.Local(srcId, srcTy)) =>
-                  if (isRefKindLocal(srcTy)) canonicalRefId(srcId.id)
-                  else if (srcTy == nir.Type.Ptr) spDerivedBase.getOrElse(canonicalRefId(srcId.id), -1L)
-                  else -1L
-                case _ => -1L
-              }
-              if (foundBase >= 0L) {
-                spDerivedBase(canonId) = foundBase
-                if (!spRefTypes.contains(foundBase)) spRefTypes(foundBase) = gcPtrType
-                derivedChanged = true
-              }
-            }
-          case _ => ()
-        }
-      }
-    }
-
-    def succBlockNames(b: Block): Seq[nir.Local] = {
-      val buf = mutable.ArrayBuffer.empty[nir.Local]
-      b.outEdges.foreach { e =>
-        e.next match {
-          case nir.Next.Label(id, _)        => buf += id
-          case nir.Next.Case(_, nir.Next.Label(id, _)) => buf += id
-          case nir.Next.Unwind(_, nir.Next.Label(id, _)) => buf += id
-          case _ => ()
-        }
-      }
-      buf.toSeq
-    }
-
-    var changed = true
-    while (changed) {
-      changed = false
-      var bi = blocks.size - 1
-      while (bi >= 0) {
-        val b = blocks(bi)
-        val liveOut = liveOutMap(b.id)
-        val newOut = mutable.LinkedHashSet.empty[Long]
-        b.outEdges.foreach { e =>
-          e.next match {
-            case nir.Next.Label(id, _) =>
-              newOut ++= spLiveIn.getOrElse(id, Nil)
-            case nir.Next.Case(_, nir.Next.Label(id, _)) =>
-              newOut ++= spLiveIn.getOrElse(id, Nil)
-            case nir.Next.Unwind(nir.Val.Local(exc, _), nir.Next.Label(id, _)) =>
-              val succIn = spLiveIn.getOrElse(id, Nil)
-              succIn.foreach { r =>
-                if (r != exc.id) newOut += r
-              }
-            case _ => ()
-          }
-        }
-        val live = newOut.clone()
-        val insts = b.insts
-        var ii = insts.size - 1
-        while (ii >= 0) {
-          insts(ii) match {
-            case nir.Inst.Ret(v) =>
-              collectRefUsesInVal(v, live)
-            case nir.Inst.Jump(next) =>
-              collectRefUsesInNext(next, live)
-            case nir.Inst.If(cond, thenp, elsep) =>
-              collectRefUsesInVal(cond, live)
-              collectRefUsesInNext(thenp, live)
-              collectRefUsesInNext(elsep, live)
-            case nir.Inst.Switch(scrut, default, cases) =>
-              collectRefUsesInVal(scrut, live)
-              collectRefUsesInNext(default, live)
-              cases.foreach(collectRefUsesInNext(_, live))
-            case nir.Inst.Throw(v, unwind) =>
-              collectRefUsesInVal(v, live)
-              collectRefUsesInNext(unwind, live)
-            case nir.Inst.Let(id, op, unwind) =>
-              live -= id.id
-              unwind match {
-                case nir.Next.Unwind(nir.Val.Local(exc, _), next) =>
-                  collectRefUsesInNext(next, live)
-                  live -= exc.id
-                case _ => ()
-              }
-              collectRefUsesInOp(op, live)
-            case _ => ()
-          }
-          ii -= 1
-        }
-        b.params.foreach(p => live -= p.id.id)
-        if (newOut.size != liveOut.size || !newOut.forall(liveOut.contains)) {
-          liveOutMap(b.id) = newOut
-          changed = true
-        }
-        val oldIn = spLiveIn(b.id)
-        if (live.size != oldIn.size || !live.forall(oldIn.contains)) {
-          spLiveIn(b.id) = live
-          changed = true
-        }
-        bi -= 1
-      }
-    }
-
-    // Final backward pass to record exact per-call live sets.
-    // Seed `live` from non-Unwind successors only so landing-pad-only values
-    // never leak into `spCallNormalLive` (each Unwind edge is added explicitly
-    // into `unwindLive` / `live` at its Let/Throw site below).
-    blocks.foreach { b =>
-      val live = mutable.LinkedHashSet.empty[Long]
-      b.outEdges.foreach { e =>
-        e.next match {
-          case nir.Next.Label(id, _) =>
-            live ++= spLiveIn.getOrElse(id, Nil)
-          case nir.Next.Case(_, nir.Next.Label(id, _)) =>
-            live ++= spLiveIn.getOrElse(id, Nil)
-          case _ => ()
-        }
-      }
-      val insts = b.insts
-      var ii = insts.size - 1
-      while (ii >= 0) {
-        insts(ii) match {
-          case _: nir.Inst.Unreachable =>
-            live.clear()
-          case nir.Inst.Ret(v) =>
-            collectRefUsesInVal(v, live)
-          case nir.Inst.Jump(next) =>
-            collectRefUsesInNext(next, live)
-          case nir.Inst.If(cond, thenp, elsep) =>
-            collectRefUsesInVal(cond, live)
-            collectRefUsesInNext(thenp, live)
-            collectRefUsesInNext(elsep, live)
-          case nir.Inst.Switch(scrut, default, cases) =>
-            collectRefUsesInVal(scrut, live)
-            collectRefUsesInNext(default, live)
-            cases.foreach(collectRefUsesInNext(_, live))
-          case nir.Inst.Throw(v, unwind) =>
-            unwind match {
-              case nir.Next.Unwind(nir.Val.Local(exc, _), next @ nir.Next.Label(nid, _)) =>
-                spLiveIn.getOrElse(nid, Nil).foreach { r =>
-                  if (r != exc.id) live += r
-                }
-                collectRefUsesInNext(next, live)
-                live -= exc.id
-              case _ => ()
-            }
-            collectRefUsesInVal(v, live)
-          case let @ nir.Inst.Let(id, op, unwind) =>
-            live -= id.id
-            val unwindLive = mutable.LinkedHashSet.empty[Long]
-            unwind match {
-              case nir.Next.Unwind(nir.Val.Local(exc, _), next @ nir.Next.Label(nid, _)) =>
-                spLiveIn.getOrElse(nid, Nil).foreach { r =>
-                  if (r != exc.id) unwindLive += r
-                }
-                collectRefUsesInNext(next, unwindLive)
-                unwindLive -= exc.id
-              case _ => ()
-            }
-            op match {
-              case call: nir.Op.Call =>
-                val nextUnreach = (ii + 1 < insts.size) && insts(ii + 1).isInstanceOf[nir.Inst.Unreachable]
-                val deadThrow = (unwind eq nir.Next.None) && isDeadAfterThrowCall(call, nextUnreach)
-                if (deadThrow) {
-                  spDeadAfterThrow.put(let, java.lang.Boolean.TRUE)
-                } else if (!isGcLeafCall(call, hasUnwind = (unwind ne nir.Next.None))) {
-                  val across = live.clone()
-                  across ++= unwindLive
-                  val arr = across.toArray.sorted
-                  spCallLive.put(let, arr)
-                  if (unwind ne nir.Next.None) {
-                    spCallNormalLive.put(let, live.toArray.sorted)
-                    spCallUnwindLive.put(let, unwindLive.toArray.sorted)
-                  }
-                  arr.foreach(spRelocatedIds += _)
-                  if (call.ptr == Lower.GCYield && !useGCYieldPointTraps && platform.isMultithreadingEnabled && unwind == nir.Next.None) {
-                    val bId = b.id.id
-                    spExtraSplits(bId) = spExtraSplits.getOrElse(bId, 0) + 1
-                  }
-                }
-              case _ => ()
-            }
-            live ++= unwindLive
-            collectRefUsesInOp(op, live)
-          case _ => ()
-        }
-        ii -= 1
-      }
-    }
-  }
 
   private def functionDeclaration(
       mn: String,
@@ -1678,9 +521,6 @@ private[codegen] abstract class AbstractCodeGen(
         }
     }
     if (!isDecl) fn ++= definitionAttrs
-    if (helixLegacyStatepointEnabled && isDecl &&
-        helixGcLeafCallees.contains(mn))
-      fn += ir.Attribute.Str("gc-leaf-function", "")
     // The plugin reads the flag of the poll inline, see HelixStatepointGate
     if (isDecl && mn == "scalanative_GC_yield" && helixInlinePolls) {
       fn += ir.Attribute.Str(
@@ -2131,13 +971,13 @@ private[codegen] abstract class AbstractCodeGen(
     case nir.Val.Float(v)        => ir.Value.const(constants.float(v))
     case nir.Val.Double(v)       => ir.Value.const(constants.double(v))
     case nir.Val.StructValue(vs) =>
-      val vals = if (!llvmStatepointStackMapEnabled) values(vs) else {
+      val vals = if (!llvmPostOptStatepointEnabled) values(vs) else {
         val tys = v.ty.asInstanceOf[nir.Type.StructValue].tys
         new ir.Values(vs.zip(tys).map { case (el, et) => constAddrSpaceAs(value(el), llvmType(et)).bits }.toArray)
       }
       ir.Value.const(moduleBuilder.aggregate(llvmType(v.ty), vals))
     case nir.Val.ArrayValue(elemTy, vs) =>
-      val vals = if (!llvmStatepointStackMapEnabled) values(vs) else {
+      val vals = if (!llvmPostOptStatepointEnabled) values(vs) else {
         val et = llvmType(elemTy)
         new ir.Values(vs.map(el => constAddrSpaceAs(value(el), et).bits).toArray)
       }
@@ -2163,7 +1003,7 @@ private[codegen] abstract class AbstractCodeGen(
    *  writes some operands without their type.
    */
   private def castAddrSpaceIfNeeded(v: ir.Value, expected: ir.TypeId): ir.Value = {
-    if (!llvmStatepointStackMapEnabled) v
+    if (!llvmPostOptStatepointEnabled) v
     else {
       val actual = functionBuilder.typeOf(v)
       if (actual == expected) v
@@ -2182,7 +1022,7 @@ private[codegen] abstract class AbstractCodeGen(
   }
 
   private def constAddrSpaceAs(v: ir.Value, expected: ir.TypeId): ir.Value = {
-    if (!llvmStatepointStackMapEnabled || (!v.isConst && !v.isGlobal)) v
+    if (!llvmPostOptStatepointEnabled || (!v.isConst && !v.isGlobal)) v
     else {
       val actual = moduleBuilder.typeOfConstant(v)
       if (actual == expected) v
@@ -2226,7 +1066,7 @@ private[codegen] abstract class AbstractCodeGen(
           ir.Value.const(constants.wideInt(ty, Array(x)))
         case _: ir.Constant.ZeroInitializer =>
           ir.Value.const(constants.zero(ty))
-        case _: ir.Constant.Null if llvmStatepointStackMapEnabled && types.isPointer(ty) =>
+        case _: ir.Constant.Null if llvmPostOptStatepointEnabled && types.isPointer(ty) =>
           ir.Value.const(constants.nullOf(ty))
         case ir.Constant.FloatingPoint(from, bits)
             if ty == types.double && from == types.float =>
@@ -2459,7 +1299,6 @@ private[codegen] abstract class AbstractCodeGen(
       moduleBuilder.place(id)
     }
 
-
   private[codegen] def genFunctionDefn(
       defn: nir.Defn,
       insts: Seq[nir.Inst],
@@ -2530,11 +1369,8 @@ private[codegen] abstract class AbstractCodeGen(
         null,
         gcStrategy =
           defn match {
-            case d: nir.Defn.Define
+            case _: nir.Defn.Define
                 if llvmPostOptStatepointEnabled && !isDecl && !attrs.isExtern =>
-              "statepoint-example"
-            case d: nir.Defn.Define
-                if llvmStatepointStackMapEnabled && !isDecl && !attrs.isExtern && !d.hasUnwind =>
               "statepoint-example"
             case _ => ""
           }
@@ -2598,25 +1434,6 @@ private[codegen] abstract class AbstractCodeGen(
         this.debugInfo = DebugInfo.empty
         copies.clear()
         helix.clearFunction()
-        spLiveIn.clear()
-        spCallLive.clear()
-        spCallNormalLive.clear()
-        spCallUnwindLive.clear()
-        spDeadAfterThrow.clear()
-        spRelocatedIds.clear()
-        spRefTypes.clear()
-        spCurrentRef.clear()
-        spBlockExitRef.clear()
-        spInvokeLive.clear()
-        spInvokeLiveSlots.clear()
-        spInvokeBaseSlots.clear()
-        spInvokeEntryRefs.clear()
-        spPhis.clear()
-        spNirRefPhis.clear()
-        spElemAs1.clear()
-        spElemNonMemOnly.clear()
-        spDeferredCastCandidates.clear()
-        spDeferredCastAs1.clear()
         clearLocalVariables()
         cleanupPads = CleanupLandingPads.empty
         usesGCYieldTrap = false
@@ -2649,8 +1466,6 @@ private[codegen] abstract class AbstractCodeGen(
     var idx = 0
     val n = insts.size
     while (idx < n) {
-      spNextInstIsUnreachable =
-        (idx + 1 < n) && insts(idx + 1).isInstanceOf[nir.Inst.Unreachable]
       genInst(insts(idx))
       idx += 1
     }
@@ -2679,7 +1494,7 @@ private[codegen] abstract class AbstractCodeGen(
     val params = block.params
     if (!block.isEntry) {
       val pendingPhiCasts =
-        if (llvmStatepointStackMapEnabled)
+        if (llvmPostOptStatepointEnabled)
           scala.collection.mutable.ArrayBuffer.empty[(ir.LocalId, ir.LocalId, ir.TypeId)]
         else null
       var n = 0
@@ -2702,7 +1517,7 @@ private[codegen] abstract class AbstractCodeGen(
             while (i < edges.size) {
               val v = valueAs(CleanupLandingPads.labelArgs(edges(i).next)(n), t)
               rawVals(i) = v
-              if (llvmStatepointStackMapEnabled && types.isPointer(t) && functionBuilder.typeOf(v) != t)
+              if (llvmPostOptStatepointEnabled && types.isPointer(t) && functionBuilder.typeOf(v) != t)
                 needsCast = true
               i += 1
             }
@@ -2891,7 +1706,7 @@ private[codegen] abstract class AbstractCodeGen(
         case _ =>
           val rv = value(v)
           functionBuilder.ret(
-            if (llvmStatepointStackMapEnabled)
+            if (llvmPostOptStatepointEnabled)
               castAddrSpaceIfNeeded(rv, types.functionType(moduleBuilder.global(functionBuilder.function).valueType).ret)
             else rv
           )
@@ -2994,7 +1809,7 @@ private[codegen] abstract class AbstractCodeGen(
         functionBuilder.call(
           os.cleanupRethrow,
           ir.Values(
-            if (llvmStatepointStackMapEnabled) castAddrSpaceIfNeeded(value(exc), types.ptr) else value(exc),
+            if (llvmPostOptStatepointEnabled) castAddrSpaceIfNeeded(value(exc), types.ptr) else value(exc),
             ir.Value.local(rethrowHeader.get),
             ir.Value.local(cleanupFrameLocal)
           )
@@ -3030,7 +1845,7 @@ private[codegen] abstract class AbstractCodeGen(
         val atomicOrdering = this.atomicOrdering(memoryOrder)
         val isAtomic = atomicOrdering != ir.AtomicOrdering.NotAtomic
         val t = llvmType(ty)
-        val p = spElemAs1OrValue(ptr)
+        val p = value(ptr)
         val align = ty match {
           case nir.Type.Long | nir.Type.Double =>
             ir.Alignment(MemoryLayout.accessAlignmentOf(ty).toInt)
@@ -3061,8 +1876,8 @@ private[codegen] abstract class AbstractCodeGen(
 
       case nir.Op.Store(ty, ptr, v, memoryOrder, access) =>
         val rawSv = value(v)
-        val sv = if (llvmStatepointStackMapEnabled) castAddrSpaceIfNeeded(rawSv, llvmType(ty)) else rawSv
-        val p = spElemAs1OrValue(ptr)
+        val sv = if (llvmPostOptStatepointEnabled) castAddrSpaceIfNeeded(rawSv, llvmType(ty)) else rawSv
+        val p = value(ptr)
         functionBuilder.store(
           sv,
           p,
@@ -3074,9 +1889,9 @@ private[codegen] abstract class AbstractCodeGen(
 
       case nir.Op.Elem(ty, ptr, indexes) =>
         val src = llvmType(ty)
-        val base = spElemAs1OrValue(ptr)
+        val base = value(ptr)
         val baseTy = functionBuilder.typeOf(base)
-        if (llvmStatepointStackMapEnabled && baseTy != types.ptr) {
+        if (llvmPostOptStatepointEnabled && baseTy != types.ptr) {
           val tmp = freshLocal(baseTy)
           functionBuilder.gep(src, base, values(indexes), tmp)
           functionBuilder.cast(
@@ -3363,18 +2178,13 @@ private[codegen] abstract class AbstractCodeGen(
         val rawArg = value(arg)
         val paramTys = types.functionType(fnTy).params
         values(i) =
-          (if (llvmStatepointStackMapEnabled && i < paramTys.length)
+          (if (llvmPostOptStatepointEnabled && i < paramTys.length)
              castAddrSpaceIfNeeded(rawArg, paramTys(i))
            else rawArg).bits
         i += 1
       }
-      val fnAttrs =
-        if (helixLegacyStatepointEnabled && (unwind eq nir.Next.None) &&
-            isDeadAfterThrowCall(call, spNextInstIsUnreachable))
-          gcLeafFnAttrSet
-        else ir.AttributeSetId.Empty
       val attrs = moduleBuilder.attributes.list(
-        fnAttrs,
+        ir.AttributeSetId.Empty,
         if (varargs) ir.AttributeSetId.Empty else returnAttrs(retty),
         paramAttrs,
         argCount
@@ -3434,10 +2244,7 @@ private[codegen] abstract class AbstractCodeGen(
             freshLocal(types.ptr),
             volatile = true
           )
-          helix.emitYieldPointCompilerFence(
-            functionBuilder,
-            gcLeaf = helixLegacyStatepointEnabled
-          )
+          helix.emitYieldPointCompilerFence(functionBuilder)
         }
 
       case Lower.GCYield
@@ -3468,7 +2275,6 @@ private[codegen] abstract class AbstractCodeGen(
           functionBuilder,
           castAddrSpaceIfNeeded(value(args.head), types.ptr),
           result(),
-          gcLeaf = helixLegacyStatepointEnabled,
           nonNull = pointee == HelixBarriers.GCHelixPinRefRegNonNull
         )
 
@@ -3521,7 +2327,7 @@ private[codegen] abstract class AbstractCodeGen(
       val lv = value(l)
       val lvt = functionBuilder.typeOf(lv)
       val rvRaw = valueAs(r, lvt)
-      val rv = if (llvmStatepointStackMapEnabled) castAddrSpaceIfNeeded(rvRaw, lvt) else rvRaw
+      val rv = if (llvmPostOptStatepointEnabled) castAddrSpaceIfNeeded(rvRaw, lvt) else rvRaw
       def icmp(pred: ir.IntPredicate) =
         functionBuilder.icmp(pred, lv, rv, result)
       def fcmp(pred: ir.FloatPredicate) =
@@ -3549,7 +2355,7 @@ private[codegen] abstract class AbstractCodeGen(
       val dstTy = llvmType(ty)
       val rawOp = castOp(conv, v.ty, ty)
       val op =
-        if (llvmStatepointStackMapEnabled) {
+        if (llvmPostOptStatepointEnabled) {
           val srcTy = functionBuilder.typeOf(srcVal)
           if (rawOp == ir.CastOp.AddrSpaceCast && srcTy == dstTy)
             ir.CastOp.BitCast
@@ -3709,7 +2515,7 @@ private[codegen] abstract class AbstractCodeGen(
     case nir.Conv.Ptrtoint => ir.CastOp.PtrToInt
     case nir.Conv.Inttoptr => ir.CastOp.IntToPtr
     case nir.Conv.Bitcast =>
-      if (llvmStatepointStackMapEnabled &&
+      if (llvmPostOptStatepointEnabled &&
           (fromType.isInstanceOf[nir.Type.RefKind] != toType.isInstanceOf[nir.Type.RefKind]) &&
           (fromType == nir.Type.Ptr || toType == nir.Type.Ptr ||
             fromType.isInstanceOf[nir.Type.RefKind] || toType.isInstanceOf[nir.Type.RefKind]))

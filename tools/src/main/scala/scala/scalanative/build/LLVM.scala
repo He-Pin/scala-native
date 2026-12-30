@@ -105,15 +105,9 @@ private[scalanative] object LLVM {
       analysis: ReachabilityAnalysis.Result,
       ec: ExecutionContext
   ): Future[Path] = Future {
-    val rawInpath = srcPath.abs
+    val inpath = srcPath.abs
     val outpath = objPath.abs
-    val isCpp = rawInpath.endsWith(cppExt)
-    val isIR = isLlvmIR(rawInpath)
-    val inpath =
-      if (isIR && HelixLLVMConfig.isHelixStatepointEnabled &&
-          !HelixLLVMConfig.isHelixPostOptStatepointEnabled)
-        HelixLlvmPlugin.rewriteStatepointsLegacy(rawInpath, config)
-      else rawInpath
+    val isCpp = inpath.endsWith(cppExt)
     val compiler = if (isCpp) config.clangPP.abs else config.clang.abs
     val compilec: Seq[String] =
       Seq(compiler, "-c", inpath, "-o", outpath) ++

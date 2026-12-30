@@ -88,10 +88,6 @@ object CodeGen {
       ec: ExecutionContext
   ): IRGenerators =
     Scope { implicit in =>
-      val directSp = HelixStatepointGate.isPreciseStatepointMode(meta)
-      if (directSp) {
-        AbstractCodeGen.computeHelixLeafCallees(assembly)
-      }
       // Of a method only the name, the attributes and the type are read
       val env = assembly.map(defn => defn.name -> defn).toMap
       // To be called by the thread that generates the code

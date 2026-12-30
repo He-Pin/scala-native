@@ -112,17 +112,6 @@ private[scalanative] object HelixLLVMConfig {
   def isHelixPostOptStatepointEnabled(implicit config: Config): Boolean =
     isHelixPostOptStatepointEnabled(config, sys.env.get)
 
-  def isHelixStatepointEnabled(
-      config: Config,
-      env: String => Option[String]
-  ): Boolean =
-    config.gc == GC.helix &&
-      (isHelixPostOptStatepointEnabled(config, env) ||
-        env("GC_HELIX_STATEPOINT").exists(isTruthyEnv))
-
-  def isHelixStatepointEnabled(implicit config: Config): Boolean =
-    isHelixStatepointEnabled(config, sys.env.get)
-
   def isHelixStackFrameEnabled(
       config: Config,
       env: String => Option[String]
@@ -134,10 +123,10 @@ private[scalanative] object HelixLLVMConfig {
           s"GC_HELIX_STACKFRAME=1 requires GC.helix (got ${config.gc})"
         )
       }
-      if (!isHelixStatepointEnabled(config, env)) {
+      if (!isHelixPostOptStatepointEnabled(config, env)) {
         throw new BuildException(
           "GC_HELIX_STACKFRAME=1 requires Helix statepoints enabled " +
-            "(GC_HELIX_STATEPOINT=1 or GC_HELIX_POST_OPT_SP=1)"
+            "(GC_HELIX_POST_OPT_SP=1)"
         )
       }
       val supportedTarget =
@@ -224,7 +213,6 @@ private[scalanative] object HelixLLVMConfig {
   ): (
       Boolean,
       Boolean,
-      Boolean,
       Option[String],
       Boolean,
       Option[(String, Long, Long)],
@@ -232,7 +220,6 @@ private[scalanative] object HelixLLVMConfig {
       Seq[Option[String]]
   ) = {
     val postOpt = isHelixPostOptStatepointEnabled(config, env)
-    val sp = isHelixStatepointEnabled(config, env)
     val sf = isHelixStackFrameEnabled(config, env)
     val sfsDir =
       if (sf) explicitStackFrameDir(config, env).map(_.abs)
@@ -261,7 +248,7 @@ private[scalanative] object HelixLLVMConfig {
         Some(usesZeroBasedRefs(config, env).toString) +:
           helixTuningEnvNames.map(env(_).map(_.trim))
       else Nil
-    (postOpt, sp, sf, sfsDir, optimizer, spPlugin, optPlugin, tuning)
+    (postOpt, sf, sfsDir, optimizer, spPlugin, optPlugin, tuning)
   }
 
   private val helixTuningEnvNames = Seq(
@@ -498,7 +485,6 @@ private[scalanative] object HelixLLVMConfig {
       env: String => Option[String] = sys.env.get
   ): Seq[String] = {
     val postOpt = isHelixPostOptStatepointEnabled(config, env)
-    val sp = isHelixStatepointEnabled(config, env)
     val sfDefine =
       if (isHelixStackFrameEnabled(config, env))
         Seq("-DSCALANATIVE_HELIX_STACKFRAME")
@@ -509,8 +495,6 @@ private[scalanative] object HelixLLVMConfig {
           "-DSCALANATIVE_HELIX_STATEPOINT",
           "-DSCALANATIVE_HELIX_POST_OPT_SP"
         )
-      else if (sp)
-        Seq("-DSCALANATIVE_HELIX_STATEPOINT")
       else Nil
     val nullCheckDefine =
       if (usesImplicitNullChecks(config, env))
@@ -536,7 +520,7 @@ private[scalanative] object HelixLLVMConfig {
       if (
         config.targetsLinux &&
         config.compilerConfig.buildTarget == BuildTarget.Application &&
-        (isHelixStatepointEnabled(config, env) || stackMapEnabled)
+        stackMapEnabled
       ) {
         // The stack maps of the Helix statepoint plugin refer to each other
         // by distances and keep what they describe, whatever the options. The

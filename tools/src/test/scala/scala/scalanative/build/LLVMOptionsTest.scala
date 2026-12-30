@@ -72,7 +72,7 @@ class LLVMOptionsTest {
   }
 
   @Test def stackFrameFailsClosedOnInvalidConfig(): Unit = {
-    val env = envOf("GC_HELIX_STATEPOINT" -> "1", "GC_HELIX_STACKFRAME" -> "1")
+    val env = envOf("GC_HELIX_POST_OPT_SP" -> "1", "GC_HELIX_STACKFRAME" -> "1")
     // Non-Helix GC
     val immixEx = expectBuildException(
       HelixLLVMConfig.isHelixStackFrameEnabled(config(_.withGC(GC.immix)), env)
@@ -104,7 +104,7 @@ class LLVMOptionsTest {
         env
       )
     )
-    assertTrue(x86Ex.getMessage.contains("64-bit Unix"))
+    assertTrue(x86Ex.getMessage.contains("GC_HELIX_POST_OPT_SP"))
 
     // Unsupported 64-bit architecture
     val riscvEx = expectBuildException(
@@ -113,7 +113,7 @@ class LLVMOptionsTest {
         env
       )
     )
-    assertTrue(riscvEx.getMessage.contains("64-bit Unix"))
+    assertTrue(riscvEx.getMessage.contains("GC_HELIX_POST_OPT_SP"))
   }
 
   @Test def stackFrameEnabledFlagsAndCacheKey(): Unit = {
@@ -132,19 +132,14 @@ class LLVMOptionsTest {
 
       val c = helixLinux64().withBaseDir(tmpDir.getParent)
       val relTmpDir = tmpDir.getParent.relativize(tmpDir).toString
-      val offEnv = envOf("GC_HELIX_STATEPOINT" -> "1")
+      val offEnv = envOf("GC_HELIX_POST_OPT_SP" -> "1")
       val onEnv = envOf(
-        "GC_HELIX_STATEPOINT" -> "1",
-        "GC_HELIX_STACKFRAME" -> "1",
-        "SCALANATIVE_HELIX_STACKFRAME_DIR" -> relTmpDir
-      )
-      val postOptEnv = envOf(
         "GC_HELIX_POST_OPT_SP" -> "1",
         "GC_HELIX_STACKFRAME" -> "1",
         "SCALANATIVE_HELIX_STACKFRAME_DIR" -> relTmpDir
       )
       val altDirEnv = envOf(
-        "GC_HELIX_STATEPOINT" -> "1",
+        "GC_HELIX_POST_OPT_SP" -> "1",
         "GC_HELIX_STACKFRAME" -> "1",
         "SCALANATIVE_HELIX_STACKFRAME_DIR" -> altDir.toAbsolutePath.normalize().toString
       )
@@ -161,7 +156,7 @@ class LLVMOptionsTest {
       )
       assertEquals(Seq("-DSCALANATIVE_HELIX_STACKFRAME") ++ expectedIncludes, flags)
       val bundledOnEnv = envOf(
-        "GC_HELIX_STATEPOINT" -> "1",
+        "GC_HELIX_POST_OPT_SP" -> "1",
         "GC_HELIX_STACKFRAME" -> "1"
       )
       assertEquals(
@@ -192,10 +187,6 @@ class LLVMOptionsTest {
 
       val baseKey = HelixLLVMConfig.helixCompileCacheKey(c, onEnv)
       assertNotEquals(HelixLLVMConfig.helixCompileCacheKey(c, offEnv), baseKey)
-      assertNotEquals(
-        HelixLLVMConfig.helixCompileCacheKey(c, postOptEnv),
-        baseKey
-      )
       assertNotEquals(
         HelixLLVMConfig.helixCompileCacheKey(c, altDirEnv),
         baseKey
@@ -864,16 +855,6 @@ class LLVMOptionsTest {
         )
       }
 
-      // Legacy statepoint (postOpt=false) + LTO must not emit link plugins
-      val legacyEnv = envOf("GC_HELIX_STATEPOINT" -> "1")
-      assertEquals(
-        Seq("-no-pie"),
-        LLVM.platformLinkFlags(
-          ltoCfg.withCompilerConfig(_.withBuildTarget(BuildTarget.Application)),
-          legacyEnv
-        )
-      )
-
       // Compile-time -fpass-plugin= suppressed under LTO, kept for LTO.none
       implicit val nullAnalysis: ReachabilityAnalysis.Result = null
       for (lto <- Seq(LTO.thin, LTO.full)) {
@@ -936,7 +917,7 @@ class LLVMOptionsTest {
   @Test def stackFrameFailsClosedOnMissingSourceDir(): Unit = {
     val c = helixLinux64()
     val env = envOf(
-      "GC_HELIX_STATEPOINT" -> "1",
+      "GC_HELIX_POST_OPT_SP" -> "1",
       "GC_HELIX_STACKFRAME" -> "1",
       "SCALANATIVE_HELIX_STACKFRAME_DIR" -> "/nonexistent/stack_frame_slice"
     )
@@ -1174,10 +1155,6 @@ class LLVMOptionsTest {
     assertEquals(
       Seq("-no-pie"),
       LLVM.platformLinkFlags(helixAppCfg, envOf("GC_HELIX_POST_OPT_SP" -> "1"))
-    )
-    assertEquals(
-      Seq("-no-pie"),
-      LLVM.platformLinkFlags(helixAppCfg, envOf("GC_HELIX_STATEPOINT" -> "1"))
     )
   }
 }

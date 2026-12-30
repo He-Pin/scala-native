@@ -77,10 +77,6 @@ private[llvm] final class HelixLLVMCodeGen(
         sideEffect = true
       )
     )
-  private lazy val gcLeafAttrList: ir.AttributeListId = {
-    val attrs = moduleBuilder.attributes
-    attrs.list(fn = attrs.set(ir.Attribute.Str("gc-leaf-function", "")))
-  }
 
   // Zero-instruction opaque register pin for 64-bit references at compressed
   // encode/decode boundaries: prevents LLVM LICM/CSE/Sink from holding an
@@ -111,19 +107,6 @@ private[llvm] final class HelixLLVMCodeGen(
         )
       )
     }
-  private lazy val pinRefRegGcLeafAttrs: ir.AttributeListId = {
-    val attrs = moduleBuilder.attributes
-    val leaf = ir.Attribute.Str("gc-leaf-function", "")
-    attrs.list(fn =
-      if (meta.config.emitTextualIR) attrs.set(leaf)
-      else
-        attrs.set(
-          ir.Attribute.Enum(ir.AttributeKind.InaccessibleMemOnly),
-          ir.Attribute.Enum(ir.AttributeKind.NoUnwind),
-          leaf
-        )
-    )
-  }
 
   private lazy val pinRefRegNonNullAttrs: ir.AttributeListId = {
     val attrs = moduleBuilder.attributes
@@ -136,22 +119,6 @@ private[llvm] final class HelixLLVMCodeGen(
         )
     attrs.list(
       fn = fnAttrs,
-      ret = attrs.set(ir.Attribute.Enum(ir.AttributeKind.NonNull))
-    )
-  }
-
-  private lazy val pinRefRegGcLeafNonNullAttrs: ir.AttributeListId = {
-    val attrs = moduleBuilder.attributes
-    val leaf = ir.Attribute.Str("gc-leaf-function", "")
-    attrs.list(
-      fn =
-        if (meta.config.emitTextualIR) attrs.set(leaf)
-        else
-          attrs.set(
-            ir.Attribute.Enum(ir.AttributeKind.InaccessibleMemOnly),
-            ir.Attribute.Enum(ir.AttributeKind.NoUnwind),
-            leaf
-          ),
       ret = attrs.set(ir.Attribute.Enum(ir.AttributeKind.NonNull))
     )
   }
@@ -487,20 +454,9 @@ private[llvm] final class HelixLLVMCodeGen(
     }
   }
 
-  def emitYieldPointCompilerFence(fb: ir.FunctionBuilder): Unit =
-    emitYieldPointCompilerFence(fb, gcLeaf = false)
-
-  def emitYieldPointCompilerFence(
-      fb: ir.FunctionBuilder,
-      gcLeaf: Boolean
-  ): Unit = {
+  def emitYieldPointCompilerFence(fb: ir.FunctionBuilder): Unit = {
     if (useBarriers) {
-      fb.call(
-        gcCompilerFenceType,
-        gcCompilerFenceAsm,
-        ir.Values.empty,
-        attrs = if (gcLeaf) gcLeafAttrList else ir.AttributeListId.Empty
-      )
+      fb.call(gcCompilerFenceType, gcCompilerFenceAsm, ir.Values.empty)
     }
   }
 
@@ -508,7 +464,6 @@ private[llvm] final class HelixLLVMCodeGen(
       fb: ir.FunctionBuilder,
       ptr: ir.Value,
       res: ir.LocalId,
-      gcLeaf: Boolean = false,
       nonNull: Boolean = false
   ): Unit = {
     fb.call(
@@ -517,9 +472,7 @@ private[llvm] final class HelixLLVMCodeGen(
       ir.Values(ptr),
       res,
       attrs =
-        if (gcLeaf && nonNull) pinRefRegGcLeafNonNullAttrs
-        else if (gcLeaf) pinRefRegGcLeafAttrs
-        else if (nonNull) pinRefRegNonNullAttrs
+        if (nonNull) pinRefRegNonNullAttrs
         else pinRefRegAttrs
     )
   }
