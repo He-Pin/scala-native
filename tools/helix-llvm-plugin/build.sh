@@ -3,7 +3,9 @@
 #
 # Copyright 2026 Scala Native Contributors
 #
-# Self-contained builder for Helix LLVM pass plugins (LLVM 16-23, Linux/macOS).
+# Self-contained builder for Helix LLVM pass plugins (LLVM 16-23, Linux/macOS),
+# and of the program that takes their place where clang loads no plugin (Windows;
+# run it with the sh of Git for Windows).
 # Outputs built library path(s) to stdout (one per line); logs go to stderr.
 set -eu
 
@@ -15,7 +17,7 @@ CACHE_ROOT="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/scala-native/helix-llvm-plug
 
 usage() {
   cat >&2 <<'EOF'
-Usage: build.sh [--target statepoint|optimizer|all] [--llvm-major N] [--cache-dir DIR]
+Usage: build.sh [--target statepoint|optimizer|all|program] [--llvm-major N] [--cache-dir DIR]
 
 Environment variables:
   LLVM_CONFIG     Explicit path to llvm-config binary
@@ -54,9 +56,9 @@ while [ $# -gt 0 ]; do
 done
 
 case "$TARGET" in
-  statepoint|optimizer|all) ;;
+  statepoint|optimizer|all|program) ;;
   *)
-    echo "helix-llvm-plugin: invalid --target '$TARGET' (expected statepoint, optimizer, or all)" >&2
+    echo "helix-llvm-plugin: invalid --target '$TARGET' (expected statepoint, optimizer, all, or program)" >&2
     exit 2
     ;;
 esac
@@ -114,7 +116,13 @@ detect_llvm_config() {
 }
 
 LLVM_CFG=$(detect_llvm_config)
-LLVM_VERSION=$("$LLVM_CFG" --version)
+
+# llvm-config.exe ends its lines with CR LF and writes paths with backslashes.
+llvm_config() {
+  "$LLVM_CFG" "$@" | tr -d '\r' | tr '\\' '/'
+}
+
+LLVM_VERSION=$(llvm_config --version)
 LLVM_MAJOR=$(printf '%s' "$LLVM_VERSION" | cut -d. -f1)
 
 case "$LLVM_MAJOR" in
@@ -130,7 +138,7 @@ if [ -n "$REQ_LLVM_MAJOR" ] && [ "$LLVM_MAJOR" != "$REQ_LLVM_MAJOR" ]; then
   exit 1
 fi
 
-LLVM_INCLUDEDIR=$("$LLVM_CFG" --includedir)
+LLVM_INCLUDEDIR=$(llvm_config --includedir)
 # LLVM 22 moved the plugin interface from Passes to Plugins.
 if [ ! -f "$LLVM_INCLUDEDIR/llvm/Plugins/PassPlugin.h" ] &&
    [ ! -f "$LLVM_INCLUDEDIR/llvm/Passes/PassPlugin.h" ]; then
@@ -149,7 +157,7 @@ detect_cxx() {
     return 1
   fi
 
-  llvm_bin_dir=$("$LLVM_CFG" --bindir 2>/dev/null || true)
+  llvm_bin_dir=$(llvm_config --bindir 2>/dev/null || true)
   if [ -n "$llvm_bin_dir" ] && [ -x "$llvm_bin_dir/clang++" ]; then
     echo "$llvm_bin_dir/clang++"
     return 0
@@ -207,8 +215,24 @@ sha256_stdin() {
   fi
 }
 
-LLVM_CXXFLAGS=$("$LLVM_CFG" --cxxflags)
-BASE_CXXFLAGS="-O2 -fPIC"
+case "$(llvm_config --host-target 2>/dev/null || true)" in
+  *msvc*)
+    case "$LLVM_INCLUDEDIR" in
+      *" "*)
+        echo "helix-llvm-plugin: '$LLVM_INCLUDEDIR' contains a space. Move LLVM to a directory without one." >&2
+        exit 1
+        ;;
+    esac
+    # llvm-config names the options of cl.exe, and clang++ is used here.
+    # The shell would take -IC:/ for a list of paths and rewrite it.
+    LLVM_CXXFLAGS="-I $LLVM_INCLUDEDIR -fno-rtti -D_HAS_EXCEPTIONS=0 -D_CRT_SECURE_NO_WARNINGS"
+    BASE_CXXFLAGS="-O2"
+    ;;
+  *)
+    LLVM_CXXFLAGS=$(llvm_config --cxxflags)
+    BASE_CXXFLAGS="-O2 -fPIC"
+    ;;
+esac
 OVERRIDE_CXXFLAGS="-std=c++17 -fno-exceptions"
 SCRIPT_HASH=$(sha256_file "$SCRIPT_DIR/build.sh")
 SHARED_HEADERS="HelixAddressBits.h HelixAllocInline.h HelixBarrierLoops.h HelixChunkLatch.h HelixDecodeFold.h HelixFreshObjects.h HelixImplicitNull.h HelixLlvmCompat.h HelixPins.h HelixRangeChecks.h HelixRootCheck.h HelixStackMapPrinter.h HelixStackSlots.h"
@@ -244,27 +268,41 @@ cleanup_lock_and_tmps() {
   LOCK_DIR=""
 }
 
+# The callers on Windows are native programs, unlike this shell.
+print_path() {
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -m "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+# build_one SOURCE OUTPUT DEPENDENCIES LINK_FLAGS LIBRARIES
 build_one() {
   plugin_name="$1"
+  output_name="$2"
+  dependencies="$3"
+  link_flags="$4"
+  libraries="$5"
   src_file="$SCRIPT_DIR/${plugin_name}.cpp"
   if [ ! -f "$src_file" ]; then
     echo "helix-llvm-plugin: source file not found: $src_file" >&2
     exit 1
   fi
 
-  # The shared headers count as part of every plugin.
+  # The files that the source includes count as part of it.
   # shellcheck disable=SC2086
-  src_hash=$(cd "$SCRIPT_DIR" && cat "$src_file" $SHARED_HEADERS | sha256_stdin)
+  src_hash=$(cd "$SCRIPT_DIR" && cat "$src_file" $dependencies | sha256_stdin)
   expected_stamp="${LLVM_VERSION}:${src_hash}"
-  key=$(printf '%s\n' "$LLVM_VERSION" "$UNAME_S" "$UNAME_M" "$CXX_BIN" "$BASE_CXXFLAGS" "$LLVM_CXXFLAGS" "$OVERRIDE_CXXFLAGS" "$LINK_FLAGS" "$SCRIPT_HASH" "$src_hash" | sha256_stdin | cut -c1-12)
+  key=$(printf '%s\n' "$LLVM_VERSION" "$UNAME_S" "$UNAME_M" "$CXX_BIN" "$BASE_CXXFLAGS" "$LLVM_CXXFLAGS" "$OVERRIDE_CXXFLAGS" "$link_flags $libraries" "$SCRIPT_HASH" "$src_hash" | sha256_stdin | cut -c1-12)
   cache_dir="${CACHE_ROOT}/llvm-${LLVM_MAJOR}-${key}"
-  out_file="${cache_dir}/lib${plugin_name}.${EXT}"
+  out_file="${cache_dir}/${output_name}"
   stamp_file="${out_file}.sha256"
 
   # Fast lock-free cache check.
   if is_cache_valid "$out_file" "$stamp_file" "$expected_stamp"; then
     echo "helix-llvm-plugin: cache hit for ${plugin_name} (${out_file})" >&2
-    printf '%s\n' "$out_file"
+    print_path "$out_file"
     return 0
   fi
 
@@ -290,14 +328,14 @@ build_one() {
     cleanup_lock_and_tmps
     trap - EXIT INT TERM HUP
     echo "helix-llvm-plugin: cache hit for ${plugin_name} (${out_file})" >&2
-    printf '%s\n' "$out_file"
+    print_path "$out_file"
     return 0
   fi
 
   echo "helix-llvm-plugin: building ${plugin_name} with LLVM ${LLVM_VERSION} (${CXX_BIN})..." >&2
-  # Word-splitting is intentional for BASE_CXXFLAGS / LLVM_CXXFLAGS / OVERRIDE_CXXFLAGS / LINK_FLAGS.
+  # Word-splitting is intentional for BASE_CXXFLAGS / LLVM_CXXFLAGS / OVERRIDE_CXXFLAGS / link_flags / libraries.
   # shellcheck disable=SC2086
-  if ! "$CXX_BIN" $BASE_CXXFLAGS $LLVM_CXXFLAGS $OVERRIDE_CXXFLAGS $LINK_FLAGS "$src_file" -o "$TMP_OUT"; then
+  if ! "$CXX_BIN" $BASE_CXXFLAGS $LLVM_CXXFLAGS $OVERRIDE_CXXFLAGS $link_flags "$src_file" -o "$TMP_OUT" $libraries; then
     cleanup_lock_and_tmps
     trap - EXIT INT TERM HUP
     echo "helix-llvm-plugin: failed to build ${plugin_name}" >&2
@@ -313,18 +351,44 @@ build_one() {
   trap - EXIT INT TERM HUP
 
   echo "helix-llvm-plugin: built ${out_file}" >&2
-  printf '%s\n' "$out_file"
+  print_path "$out_file"
+}
+
+build_plugin() {
+  build_one "$1" "lib$1.${EXT}" "$SHARED_HEADERS" "$LINK_FLAGS" ""
+}
+
+build_program() {
+  case "$(llvm_config --host-target 2>/dev/null || true)" in
+    *msvc*)
+      program="helix-standalone.exe"
+      # clang++ takes the libraries by name. A path is one of the computer that
+      # built LLVM, for a part of LLVM that this program does not use.
+      names=$(printf '%s\n' $(llvm_config --libnames) $(llvm_config --system-libs) |
+        sed -n 's/^\([^/:]*\)\.lib$/-l\1/p' | tr '\n' ' ')
+      libraries="-fuse-ld=lld -L $(llvm_config --libdir) $names"
+      ;;
+    *)
+      program="helix-standalone"
+      libraries="$(llvm_config --ldflags) $(llvm_config --libs | tr '\n' ' ')$(llvm_config --system-libs | tr '\n' ' ')-Wl,-rpath,$(llvm_config --libdir)"
+      ;;
+  esac
+  build_one "HelixStandalone" "$program" \
+    "$SHARED_HEADERS HelixStatepointPlugin.cpp" "" "$libraries"
 }
 
 case "$TARGET" in
   statepoint)
-    build_one "HelixStatepointPlugin"
+    build_plugin "HelixStatepointPlugin"
     ;;
   optimizer)
-    build_one "HelixOptimizer"
+    build_plugin "HelixOptimizer"
+    ;;
+  program)
+    build_program
     ;;
   all)
-    build_one "HelixStatepointPlugin"
-    build_one "HelixOptimizer"
+    build_plugin "HelixStatepointPlugin"
+    build_plugin "HelixOptimizer"
     ;;
 esac

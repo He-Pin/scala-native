@@ -348,10 +348,14 @@ public:
   }
 };
 
+/// Whether the code generator can be another program, which has no printer for
+/// the format of this file. See HelixStandalone.cpp.
+inline bool StandardStackMapsOnly = false;
+
 // Has the finished functions of a module that asks for it use the strategy
 // above. No pass that looks for the other one may run after this.
 inline bool selectStackMapFormat(llvm::Module &M) {
-  if (!M.getModuleFlag(kStackMapFlag)) return false;
+  if (StandardStackMapsOnly || !M.getModuleFlag(kStackMapFlag)) return false;
   bool Changed = false;
   for (llvm::Function &F : M) {
     if (F.isDeclaration() || !F.hasGC() || F.getGC() != "statepoint-example") {

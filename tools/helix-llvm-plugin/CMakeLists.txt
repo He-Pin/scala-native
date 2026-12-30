@@ -3,7 +3,7 @@
 # Copyright 2026 Scala Native Contributors
 
 cmake_minimum_required(VERSION 3.16)
-project(HelixLlvmPlugins LANGUAGES CXX)
+project(HelixLlvmPlugins LANGUAGES C CXX)
 
 find_package(LLVM REQUIRED CONFIG)
 
@@ -46,3 +46,16 @@ add_helix_llvm_plugin(HelixStatepointPlugin HelixStatepointPlugin.cpp)
 
 # Standalone optional optimization pass plugin (strictly separate from correctness).
 add_helix_llvm_plugin(HelixOptimizer HelixOptimizer.cpp)
+
+# The statepoint plugin as a program, for a clang that loads no plugin (Windows).
+llvm_map_components_to_libnames(HELIX_LLVM_LIBS all)
+add_executable(helix-standalone HelixStandalone.cpp)
+target_compile_options(helix-standalone PRIVATE -fno-exceptions)
+if(NOT LLVM_ENABLE_RTTI)
+  target_compile_options(helix-standalone PRIVATE -fno-rtti)
+endif()
+if(LLVM_LINK_LLVM_DYLIB)
+  target_link_libraries(helix-standalone PRIVATE LLVM)
+else()
+  target_link_libraries(helix-standalone PRIVATE ${HELIX_LLVM_LIBS})
+endif()

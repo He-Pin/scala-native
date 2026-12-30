@@ -1,6 +1,7 @@
 package scala.scalanative
 package build
 
+import java.io.{File, IOException}
 import java.nio.file.{Files, Path, Paths}
 import java.util.concurrent.ConcurrentHashMap
 
@@ -17,6 +18,10 @@ import scala.sys.process.{Process, ProcessLogger}
  *
  *  The standalone `HelixOptimizer` plugin is strictly opt-in via
  *  `GC_HELIX_OPTIMIZER=1` (or explicit `GC_HELIX_OPT_PLUGIN`).
+ *
+ *  The clang of the LLVM releases for Windows loads no plugin. There a program
+ *  made of the same sources, `helix-standalone`, optimizes each module and
+ *  places the statepoints, and clang only generates code from its output.
  */
 private[build] object HelixLlvmPlugin {
   private val PluginRelDir = Paths.get("tools", "helix-llvm-plugin")
@@ -39,11 +44,85 @@ private[build] object HelixLlvmPlugin {
       "HelixStackSlots.h"
     )
   private val BuildScriptName = "build.sh"
+  private val ProgramEnv = "GC_HELIX_SP_PROGRAM"
 
   private val resolvedCache = new ConcurrentHashMap[String, Path]()
 
   private def isTruthy(env: String => Option[String], envName: String): Boolean =
     env(envName).exists(v => v == "1" || v.equalsIgnoreCase("true"))
+
+  /** Whether a program optimizes the modules in place of a plugin in clang.
+   *
+   *  `GC_HELIX_SP_PROGRAM` turns this on (`1`, or the path of a prebuilt
+   *  program) or off (`0`). It is on by default where clang loads no plugin.
+   */
+  def usesProgram(
+      config: Config,
+      env: String => Option[String] = sys.env.get,
+      hostIsWindows: Boolean = Platform.isWindows
+  ): Boolean =
+    HelixLLVMConfig.isLlvmStatepointStackMapEnabled(config, env) &&
+      config.compilerConfig.lto == LTO.None && {
+        val enabled = env(ProgramEnv).map(_.trim).filter(_.nonEmpty) match {
+          case Some(value) => value != "0" && !value.equalsIgnoreCase("false")
+          case None        =>
+            hostIsWindows &&
+            !env("GC_HELIX_SP_PLUGIN").exists(_.trim.nonEmpty)
+        }
+        if (enabled) checkProgramSupports(config, env)
+        enabled
+      }
+
+  /** clang runs no pass on the output of the program, so what it does in
+   *  passes of its own would silently be missing.
+   */
+  private def checkProgramSupports(
+      config: Config,
+      env: String => Option[String]
+  ): Unit = {
+    val options = config.compileOptions
+    val unsupported =
+      if (config.compilerConfig.sanitizer.nonEmpty ||
+          options.exists(_.startsWith("-fsanitize"))) Some("sanitizers")
+      else if (options.exists(_.startsWith("-fprofile")))
+        Some("profiles (-fprofile-*)")
+      else if (options.exists(_.startsWith("-fpass-plugin")))
+        Some("other pass plugins (-fpass-plugin)")
+      else if (config.gc == GC.helix &&
+          (isTruthy(env, "GC_HELIX_OPTIMIZER") ||
+            env("GC_HELIX_OPT_PLUGIN").exists(_.trim.nonEmpty)))
+        Some("GC_HELIX_OPTIMIZER")
+      else None
+    unsupported.foreach { what =>
+      throw new BuildException(
+        s"Precise stack scanning does not support $what where a program " +
+          s"places the statepoints. Set $ProgramEnv=0 if the clang of this " +
+          "computer can load pass plugins."
+      )
+    }
+  }
+
+  /** The program that `usesProgram` asks for: the one that
+   *  `GC_HELIX_SP_PROGRAM` names, or one built on demand.
+   */
+  def resolveProgram(
+      config: Config,
+      env: String => Option[String] = sys.env.get
+  ): Path =
+    resolvePlugin(
+      config = config,
+      target = "program",
+      overrideEnv = ProgramEnv,
+      env = name =>
+        if (name == ProgramEnv) programPath(env) else env(name)
+    )
+
+  /** The path in `GC_HELIX_SP_PROGRAM`, if it holds one. */
+  def programPath(env: String => Option[String]): Option[String] =
+    env(ProgramEnv).map(_.trim).filter { value =>
+      value.nonEmpty && value != "0" && value != "1" &&
+      !value.equalsIgnoreCase("true") && !value.equalsIgnoreCase("false")
+    }
 
   /** Returns resolved paths for statepoint and optional Helix optimizer
    *  plugins.
@@ -94,7 +173,10 @@ private[build] object HelixLlvmPlugin {
       if (!HelixLLVMConfig.isLlvmStatepointStackMapEnabled(config, env)) Nil
       else {
         val statepoint =
-          if (isExplicit("GC_HELIX_SP_PLUGIN")) Nil
+          if (usesProgram(config, env)) {
+            if (programPath(env).nonEmpty) Nil
+            else Seq("HelixStatepointPlugin.cpp", "HelixStandalone.cpp")
+          } else if (isExplicit("GC_HELIX_SP_PLUGIN")) Nil
           else Seq("HelixStatepointPlugin.cpp")
         val optimizer =
           if (config.gc == GC.helix && !isExplicit("GC_HELIX_OPT_PLUGIN") &&
@@ -152,27 +234,26 @@ private[build] object HelixLlvmPlugin {
         val llvmMajor = Discover.clangMajorVersion(config.compilerConfig)
         val script = locateBuildScript(config, env)
         val siblingLlvmConfig = findSiblingLlvmConfig(config.clang, llvmMajor)
-        val srcFile = script.getParent.resolve(
-          if (target == "optimizer") "HelixOptimizer.cpp"
-          else "HelixStatepointPlugin.cpp"
-        )
+        val srcFiles = (target match {
+          case "optimizer" => Seq("HelixOptimizer.cpp")
+          case "program"   =>
+            Seq("HelixStatepointPlugin.cpp", "HelixStandalone.cpp")
+          case _ => Seq("HelixStatepointPlugin.cpp")
+        }).map(script.getParent.resolve(_))
         val scriptMtime =
           if (Files.isRegularFile(script)) Files.getLastModifiedTime(script).toMillis
           else 0L
-        val srcMtime =
-          if (Files.isRegularFile(srcFile)) Files.getLastModifiedTime(srcFile).toMillis
-          else 0L
-        val headerMtimes = SharedHeaderNames
-          .map(script.getParent.resolve(_))
-          .map { headerFile =>
-            if (Files.isRegularFile(headerFile))
-              Files.getLastModifiedTime(headerFile).toMillis
-            else 0L
-          }
-          .mkString(",")
+        val srcMtimes =
+          (srcFiles ++ SharedHeaderNames.map(script.getParent.resolve(_)))
+            .map { file =>
+              if (Files.isRegularFile(file))
+                Files.getLastModifiedTime(file).toMillis
+              else 0L
+            }
+            .mkString(",")
         val envLlvmConfig = env("LLVM_CONFIG").getOrElse("")
         val cacheKey =
-          s"$target|$llvmMajor|${script.toAbsolutePath}|$scriptMtime|$srcMtime|$headerMtimes|$envLlvmConfig|${siblingLlvmConfig.getOrElse("")}"
+          s"$target|$llvmMajor|${script.toAbsolutePath}|$scriptMtime|$srcMtimes|$envLlvmConfig|${siblingLlvmConfig.getOrElse("")}"
 
         val existing = resolvedCache.get(cacheKey)
         if (existing != null && Files.isRegularFile(existing)) existing
@@ -237,6 +318,10 @@ private[build] object HelixLlvmPlugin {
     }
   }
 
+  /** The shell on Windows takes a name without a slash for one in the PATH. */
+  private def shellPath(path: String): String =
+    path.replace(File.separatorChar, '/')
+
   private def runBuildScript(
       script: Path,
       target: String,
@@ -250,15 +335,15 @@ private[build] object HelixLlvmPlugin {
       else Nil
     val cmd = Seq(
       "sh",
-      script.toAbsolutePath.toString,
+      shellPath(script.toAbsolutePath.toString),
       "--target",
       target
     ) ++ majorArgs
     val extraEnv: Seq[(String, String)] =
-      env("LLVM_CONFIG") match {
-        case Some(v) => Seq("LLVM_CONFIG" -> v)
-        case None    => siblingLlvmConfig.map("LLVM_CONFIG" -> _).toSeq
-      }
+      env("LLVM_CONFIG")
+        .orElse(siblingLlvmConfig)
+        .map(path => "LLVM_CONFIG" -> shellPath(path))
+        .toSeq
 
     val stdout = mutable.ListBuffer.empty[String]
     val stderr = mutable.ListBuffer.empty[String]
@@ -268,7 +353,15 @@ private[build] object HelixLlvmPlugin {
     )
 
     logger.running(cmd)
-    val rc = Process(cmd, script.getParent.toFile, extraEnv: _*).!(procLogger)
+    val rc =
+      try Process(cmd, script.getParent.toFile, extraEnv: _*).!(procLogger)
+      catch {
+        case e: IOException =>
+          throw new BuildException(
+            s"Failed to run ${cmd.mkString(" ")}: ${e.getMessage}. On " +
+              "Windows, start the build from the Git Bash of Git for Windows."
+          )
+      }
     if (rc != 0) {
       val details = stderr.mkString("\n").trim
       val suffix = if (details.nonEmpty) s"\n$details" else ""

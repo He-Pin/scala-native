@@ -109,19 +109,55 @@ private[scalanative] object LLVM {
     val outpath = objPath.abs
     val isCpp = inpath.endsWith(cppExt)
     val compiler = if (isCpp) config.clangPP.abs else config.clang.abs
-    val compilec: Seq[String] =
-      Seq(compiler, "-c", inpath, "-o", outpath) ++
-        compileFlags(inpath, fileOptions)
+    def run(command: Seq[String]): Unit = {
+      config.logger.running(command)
+      val result = Process(command, config.workDir.toFile) !
+        Logger.toCompilerProcessLogger(config.logger)
+      if (result != 0) {
+        throw new BuildException(s"Failed to compile ${inpath}")
+      }
+    }
+    def compile(input: String): Unit =
+      run(
+        Seq(compiler, "-c", input, "-o", outpath) ++
+          compileFlags(inpath, fileOptions)
+      )
 
     // compile
-    config.logger.running(compilec)
-    val result = Process(compilec, config.workDir.toFile) !
-      Logger.toCompilerProcessLogger(config.logger)
-    if (result != 0) {
-      throw new BuildException(s"Failed to compile ${inpath}")
-    }
+    if (isLlvmIR(inpath) && HelixLlvmPlugin.usesProgram(config)) {
+      val optimized = objPath.resolveSibling(s"${objPath.getFileName}.bc")
+      try {
+        run(
+          statepointProgramCommand(
+            HelixLlvmPlugin.resolveProgram(config),
+            inpath,
+            optimized.abs
+          )
+        )
+        compile(optimized.abs)
+      } finally Files.deleteIfExists(optimized)
+    } else compile(inpath)
 
     objPath
+  }
+
+  /** Runs the passes of clang and the statepoint plugin on a module. The
+   *  options are those of `compileFlags` that matter to the passes.
+   */
+  private[build] def statepointProgramCommand(
+      program: Path,
+      inpath: String,
+      outpath: String,
+      env: String => Option[String] = sys.env.get
+  )(implicit config: Config): Seq[String] = {
+    // The last level wins, as in clang.
+    val level = config.compileOptions.reverseIterator
+      .find(o => o.startsWith("-O"))
+      .getOrElse(opt)
+    Seq(program.abs) ++
+      config.compilerConfig.targetTriple.map(tt => s"--target=$tt") ++
+      HelixLLVMConfig.statepointCodegenOptions(config, env) ++
+      Seq(level, inpath, "-o", outpath)
   }
 
   /** Flags passed to clang when compiling `inpath`. */

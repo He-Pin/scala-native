@@ -400,6 +400,12 @@ class LLVMOptionsTest {
           .map(_.toAbsolutePath.normalize().toString),
         withOptimizer.map(_._1)
       )
+      val withProgram = key(basePairs :+ ("GC_HELIX_SP_PROGRAM" -> "1"): _*)
+      assertEquals(
+        baseKey.map(_._1) :+
+          pluginDir.resolve("HelixStandalone.cpp").toAbsolutePath.normalize().toString,
+        withProgram.map(_._1)
+      )
 
       // Changing a plugin source changes the key.
       Files.write(statepointSrc, Array[Byte](1, 2, 3, 4, 5, 6))
@@ -1028,6 +1034,64 @@ class LLVMOptionsTest {
       )
     )
     assertTrue(riscvEx.getMessage.contains("64-bit Unix"))
+  }
+
+  @Test def programPlacesStatepointsWhereClangLoadsNoPlugin(): Unit = {
+    val program = Files.createTempFile("sn-fake-sp-program-", ".exe")
+    try {
+      val path = program.toAbsolutePath.toString
+      implicit val c: Config = helixLinux64()
+      implicit val nullAnalysis: ReachabilityAnalysis.Result = null
+      val precise = "GC_HELIX_POST_OPT_SP" -> "1"
+      val plugin = "GC_HELIX_SP_PLUGIN" -> "/plugin.so"
+      def uses(windows: Boolean, pairs: (String, String)*) =
+        HelixLlvmPlugin.usesProgram(c, envOf(pairs: _*), windows)
+
+      // By default only on Windows, and not with a plugin that was named.
+      assertFalse(uses(windows = false, precise))
+      assertTrue(uses(windows = true, precise))
+      assertFalse(uses(windows = true))
+      assertFalse(uses(windows = true, precise, plugin))
+      assertFalse(uses(windows = true, precise, "GC_HELIX_SP_PROGRAM" -> "0"))
+      assertTrue(uses(windows = false, precise, "GC_HELIX_SP_PROGRAM" -> "1"))
+
+      val env = envOf(precise, "GC_HELIX_SP_PROGRAM" -> path)
+      assertEquals(program.toAbsolutePath, HelixLlvmPlugin.resolveProgram(c, env))
+      // clang runs none of the passes that the program has run.
+      val flags = LLVM.compileFlags("/src/app.ll", Nil, env)
+      assertFalse(flags.exists(_.startsWith("-fpass-plugin=")))
+      assertTrue(flags.containsSlice(Seq("-Xclang", "-disable-llvm-passes")))
+      assertFalse(
+        LLVM.compileFlags("/src/a.c", Nil, env).contains("-disable-llvm-passes")
+      )
+      val command = LLVM.statepointProgramCommand(program, "in.ll", "out.bc", env)
+      assertEquals(path, command.head)
+      assertTrue(command.contains("--target=x86_64-unknown-linux-gnu"))
+      assertTrue(
+        command.containsSlice(
+          Seq("-mllvm", HelixLLVMConfig.noX86CallFrameOpt)
+        )
+      )
+      assertEquals(Seq("-O0", "in.ll", "-o", "out.bc"), command.takeRight(4))
+
+      // Objects of another program are not reused.
+      val key = HelixLLVMConfig.helixCompileCacheKey(c, env)
+      assertNotEquals(key, HelixLLVMConfig.helixCompileCacheKey(c, envOf(precise)))
+      Files.write(program, Array[Byte](1, 2, 3))
+      assertNotEquals(key, HelixLLVMConfig.helixCompileCacheKey(c, env))
+
+      // What clang would do in passes of its own is refused.
+      for (option <- Seq("-fsanitize=address", "-fprofile-use=a", "-fpass-plugin=b"))
+        expectBuildException(
+          HelixLlvmPlugin.usesProgram(
+            c.withCompilerConfig(_.withCompileOptions(Seq(option))),
+            env
+          )
+        )
+      expectBuildException(
+        uses(windows = true, precise, "GC_HELIX_OPTIMIZER" -> "1")
+      )
+    } finally Files.deleteIfExists(program)
   }
 
   @Test def preciseStackEnablesStatepointPluginForIR(): Unit = {

@@ -239,7 +239,9 @@ private[scalanative] object HelixLLVMConfig {
     val spPlugin =
       if (postOpt)
         pluginFileMetadata(
-          env("GC_HELIX_SP_PLUGIN").map(_.trim).filter(_.nonEmpty)
+          if (HelixLlvmPlugin.usesProgram(config, env))
+            HelixLlvmPlugin.programPath(env)
+          else env("GC_HELIX_SP_PLUGIN").map(_.trim).filter(_.nonEmpty)
         )
       else None
     val optPlugin =
@@ -273,6 +275,7 @@ private[scalanative] object HelixLLVMConfig {
     "GC_HELIX_IMPLICIT_NULL_CHECKS",
     "GC_HELIX_COMPACT_STACK_MAPS",
     "GC_HELIX_ZERO_BASED_REFS",
+    "GC_HELIX_SP_PROGRAM",
     "HELIX_SP_LATE_CSE",
     "HELIX_SP_DECODE_FOLD",
     "HELIX_SP_FRESH_FOLD",
@@ -474,19 +477,29 @@ private[scalanative] object HelixLLVMConfig {
     if (config.compilerConfig.lto != LTO.None) Nil
     else {
       val pluginFlags =
-        if (isLlvmStatepointStackMapEnabled(config, env))
+        if (HelixLlvmPlugin.usesProgram(config, env))
+          Seq("-Xclang", "-disable-llvm-passes")
+        else if (isLlvmStatepointStackMapEnabled(config, env))
           HelixLlvmPlugin.passPluginFlags(config, env)
         else Nil
-      val callFrameFlags =
-        if (needsReservedCallFrames(config, env))
-          Seq("-mllvm", noX86CallFrameOpt)
-        else Nil
-      val nullCheckFlags =
-        if (usesImplicitNullChecks(config, env))
-          Seq("-mllvm", implicitNullChecksOpt)
-        else Nil
-      pluginFlags ++ callFrameFlags ++ nullCheckFlags
+      pluginFlags ++ statepointCodegenOptions(config, env)
     }
+  }
+
+  /** The options of LLVM's code generator that statepoints need. */
+  def statepointCodegenOptions(
+      config: Config,
+      env: String => Option[String] = sys.env.get
+  ): Seq[String] = {
+    val callFrameFlags =
+      if (needsReservedCallFrames(config, env))
+        Seq("-mllvm", noX86CallFrameOpt)
+      else Nil
+    val nullCheckFlags =
+      if (usesImplicitNullChecks(config, env))
+        Seq("-mllvm", implicitNullChecksOpt)
+      else Nil
+    callFrameFlags ++ nullCheckFlags
   }
 
   /** Preprocessor defines appended to C flags for Helix and precise stack. */
