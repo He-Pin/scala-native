@@ -508,6 +508,26 @@ bool HelixPolicy_ShouldDeferBackgroundOverhead(uint32_t cfsThrottlePermille,
                                                uint32_t freeHostMemPermille,
                                                uint32_t memoryPressureFloorPm);
 
+// Bidirectional live container CPU-budget hysteresis (Regime 5, K8s In-Place
+// Pod Resize):
+// - Downward changes apply immediately (0-sample latency) and clear streak.
+// - Upward changes require `HELIX_CPU_SCALE_UP_HYSTERESIS` (2) consecutive
+//   samples before raising live ceilings, filtering transient probe jitter.
+// Returns `true` iff any live budget ceiling strictly increased.
+#define HELIX_CPU_SCALE_UP_HYSTERESIS 2U
+
+typedef struct HelixLiveThreadBudget {
+    int resolvedNprocs;
+    int normalGcThreads;
+    int chasingGcThreads;
+    int perfCoreCount;
+} HelixLiveThreadBudget;
+
+bool HelixPolicy_StepLiveThreadBudget(const HelixLiveThreadBudget *current,
+                                      const HelixLiveThreadBudget *target,
+                                      uint32_t *ioScaleUpStreak,
+                                      HelixLiveThreadBudget *outNext);
+
 bool HelixPolicy_IsAgedOrPromotingSurvivor(uint8_t regionAge,
                                            uint8_t tenuringThreshold,
                                            uint32_t edenWeightPm);

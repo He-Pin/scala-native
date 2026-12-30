@@ -754,6 +754,60 @@ int main(void) {
         assert(deferBg);
     }
 
+    // Regime-5 bidirectional live container CPU-budget hysteresis:
+    // immediate downward attenuation + 2-sample upward scale-up hysteresis.
+    {
+        HelixLiveThreadBudget symCur = {
+            .resolvedNprocs = nondet_int32(),
+            .normalGcThreads = nondet_int32(),
+            .chasingGcThreads = nondet_int32(),
+            .perfCoreCount = nondet_int32(),
+        };
+        HelixLiveThreadBudget symTgt = {
+            .resolvedNprocs = nondet_int32(),
+            .normalGcThreads = nondet_int32(),
+            .chasingGcThreads = nondet_int32(),
+            .perfCoreCount = nondet_int32(),
+        };
+        uint32_t symStreak = nondet_uint32();
+        HelixLiveThreadBudget symOut = {0, 0, 0, 0};
+        bool up = HelixPolicy_StepLiveThreadBudget(&symCur, &symTgt, &symStreak,
+                                                   &symOut);
+        assert(symOut.resolvedNprocs >= 1 && symOut.resolvedNprocs <= 64);
+        assert(symOut.perfCoreCount >= 1 &&
+               symOut.perfCoreCount <= symOut.resolvedNprocs);
+        assert(symOut.chasingGcThreads >= 1 && symOut.chasingGcThreads <= 64);
+        assert(symOut.normalGcThreads >= 1 &&
+               symOut.normalGcThreads <= symOut.chasingGcThreads);
+        if (up) {
+            assert(symStreak == 0U);
+        }
+
+        // Concrete 0.25c -> 8c glitch -> 8c sustained -> 0.5c immediate drop.
+        HelixLiveThreadBudget bLow = {1, 1, 1, 1};
+        HelixLiveThreadBudget bHigh = {8, 4, 6, 4};
+        HelixLiveThreadBudget out = bLow;
+        uint32_t st = 0U;
+        assert(!HelixPolicy_StepLiveThreadBudget(&bLow, &bHigh, &st, &out));
+        assert(st == 1U && out.normalGcThreads == 1 &&
+               out.chasingGcThreads == 1);
+        // Single-sample glitch back to 0.25c resets streak.
+        assert(!HelixPolicy_StepLiveThreadBudget(&out, &bLow, &st, &out));
+        assert(st == 0U && out.normalGcThreads == 1);
+        // Two consecutive upward samples scale up cleanly.
+        assert(!HelixPolicy_StepLiveThreadBudget(&out, &bHigh, &st, &out));
+        assert(st == 1U && out.chasingGcThreads == 1);
+        assert(HelixPolicy_StepLiveThreadBudget(&out, &bHigh, &st, &out));
+        assert(st == 0U && out.resolvedNprocs == 8 &&
+               out.normalGcThreads == 4 && out.chasingGcThreads == 6 &&
+               out.perfCoreCount == 4);
+        // Scale-down applies immediately on sample 1.
+        assert(!HelixPolicy_StepLiveThreadBudget(&out, &bLow, &st, &out));
+        assert(st == 0U && out.resolvedNprocs == 1 &&
+               out.normalGcThreads == 1 && out.chasingGcThreads == 1 &&
+               out.perfCoreCount == 1);
+    }
+
 #ifdef HELIX_CBMC_BROKEN_MODEL
     // Gate A negative self-test: falsely assert legacy integer 0.25c intensity
     // distortion (100 permille instead of true 400 permille). CBMC MUST fail.

@@ -210,6 +210,7 @@ typedef struct HelixMemoryController {
     _Atomic(int) cgroupMemInitState;
     double cachedCpuQuotaCores;
     bool hasCachedCpuQuota;
+    uint32_t cpuScaleUpStreak;
     uint64_t prevCfsThrottledNs;
     uint64_t prevCfsWallNs;
     bool hasPrevCfsSample;

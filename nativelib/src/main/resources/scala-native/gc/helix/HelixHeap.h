@@ -1004,10 +1004,15 @@ typedef struct HelixHeap {
     // -------------------------------------------------------------------------
     _Alignas(HELIX_CACHE_LINE_SIZE) int envGcThreads;
     int envNprocsCap;
-    int resolvedNprocs;
-    int normalGcThreads;
-    int chasingGcThreads;
-    int perfCoreCount;
+    // Live bidirectional container CPU-budget ceilings (atomic for TSan-clean
+    // scale-up / scale-down updates from `RefreshCpuCapacity` without locks);
+    // `hostPerfCoreCount` stays immutable after initial resolution so a pod
+    // starting at 0.25c recovers true P-core topology upon vertical scale-up.
+    atomic_int resolvedNprocs;
+    atomic_int normalGcThreads;
+    atomic_int chasingGcThreads;
+    atomic_int perfCoreCount;
+    int hostPerfCoreCount;
     // Immutable after HelixHeap_Init (written before any GC/mutator threads
     // exist); platform strategy table governs per-OS mobile/desktop/embedded
     // scheduling, QoS, spin-park, and decay parameters; runtime Eco<->
@@ -1025,6 +1030,7 @@ typedef struct HelixHeap {
     atomic_bool threadCountsResolved;
     mutex_t workerSpawnLock;
     atomic_bool workerSpawnFailed;
+    atomic_uint_fast64_t workerSpawnRetryAfterNs;
     int spawnedWorkerCount;
     atomic_int totalWorkerCount;
     atomic_bool workersShutdown;
@@ -2889,10 +2895,45 @@ bool HelixHeap_RegisterWeakSlots(HelixHeap *heap, void **slots, size_t count);
 void HelixHeap_UnregisterWeakSlots(HelixHeap *heap, void **slots);
 
 // Parallel worker dispatch (supports lazy init & chasing mode dynamic burst).
+static inline int HelixHeap_LiveResolvedNprocs(const HelixHeap *heap) {
+    if (heap == NULL) {
+        return 1;
+    }
+    int v = atomic_load_explicit(&heap->resolvedNprocs, memory_order_acquire);
+    return v > 0 ? v : 1;
+}
+static inline int HelixHeap_LiveNormalGcThreads(const HelixHeap *heap) {
+    if (heap == NULL) {
+        return 1;
+    }
+    int v = atomic_load_explicit(&heap->normalGcThreads, memory_order_acquire);
+    return v > 0 ? v : 1;
+}
+static inline int HelixHeap_LiveChasingGcThreads(const HelixHeap *heap) {
+    if (heap == NULL) {
+        return 1;
+    }
+    int v = atomic_load_explicit(&heap->chasingGcThreads, memory_order_acquire);
+    return v > 0 ? v : 1;
+}
+static inline int HelixHeap_LivePerfCoreCount(const HelixHeap *heap) {
+    if (heap == NULL) {
+        return 1;
+    }
+    int v = atomic_load_explicit(&heap->perfCoreCount, memory_order_acquire);
+    return v > 0 ? v : 1;
+}
+
 int HelixHeap_ComputeDefaultNormalThreads(int nprocs);
 int HelixHeap_ComputeNormalThreadsForTopology(int nprocs, int perfProcs,
                                               bool isEco);
 void HelixHeap_EnsureThreadCountsResolved(HelixHeap *heap);
+int HelixWorkers_ProbeLiveAffinityProcs(void);
+bool HelixWorkers_SyncLiveThreadBudgetLocked(HelixHeap *heap,
+                                             uint32_t quotaCpuMilli,
+                                             uint32_t *ioScaleUpStreak);
+bool HelixMemoryControl_ApplySyntheticCpuQuotaForTest(HelixHeap *heap,
+                                                      uint32_t quotaCpuMilli);
 void HelixHeap_SetPeriodicGcIntervalNs(HelixHeap *heap, uint64_t intervalNs);
 bool HelixHeap_EnsureBgCoordinator(HelixHeap *heap);
 void HelixHeap_EnsureWorkersForTask(HelixHeap *heap, bool useChasingThreads);

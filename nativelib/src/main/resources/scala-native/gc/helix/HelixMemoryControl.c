@@ -2573,13 +2573,19 @@ void HelixMemoryControl_RefreshCpuCapacity(HelixHeap *heap, bool isIdleTick) {
 
     uint32_t quotaMilli = HelixMemoryControl_QuotaCpuMilli(mc);
 
-    // 1. Live container CPU quota re-probe every >= 2s (supports Kubernetes
-    //    in-place pod vertical scaling, initial `"max" -> finite` limit
-    //    changes, and ancestor hierarchy tightening without process restarts).
+    // 1. Live container CPU quota & OS affinity re-probe every >= 2s (supports
+    //    Kubernetes in-place pod vertical scaling in BOTH directions — scale-
+    //    down AND scale-up — initial `"max" -> finite` limit changes, cpuset
+    //    expansion/contraction, and ancestor hierarchy updates without process
+    //    restarts).
+    bool quotaReprobed = false;
     uint64_t lastQuotaNs =
         atomic_load_explicit(&mc->lastCpuQuotaProbeNs, memory_order_relaxed);
     if (lastQuotaNs == 0ULL || nowNs < lastQuotaNs ||
         (nowNs - lastQuotaNs) >= HELIX_CPU_QUOTA_REPROBE_INTERVAL_NS) {
+        int liveAff = HelixWorkers_ProbeLiveAffinityProcs();
+        atomic_store_explicit(&mc->rawAffinityProcs, liveAff,
+                              memory_order_release);
         bool hasBwCap = false;
         int aff = mcEffectiveAffinityCap(heap, mc);
         quotaMilli = mcProbeQuotaCpuMilliLocked(mc, aff, &hasBwCap);
@@ -2587,6 +2593,7 @@ void HelixMemoryControl_RefreshCpuCapacity(HelixHeap *heap, bool isIdleTick) {
                               memory_order_relaxed);
         atomic_store_explicit(&mc->lastCpuQuotaProbeNs, nowNs,
                               memory_order_relaxed);
+        quotaReprobed = true;
     }
 
 #if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
@@ -2706,7 +2713,40 @@ void HelixMemoryControl_RefreshCpuCapacity(HelixHeap *heap, bool isIdleTick) {
     }
 
     mcPublishCpuCapacity(mc, quotaMilli);
+    if (quotaReprobed) {
+        // Publish live atomic thread ceilings strictly AFTER `quotaCpuMilli`
+        // and `effectiveCpuMilli` are updated so observers seeing raised thread
+        // counts never read a stale 0.25c effective capacity.
+        (void)HelixWorkers_SyncLiveThreadBudgetLocked(heap, quotaMilli,
+                                                      &mc->cpuScaleUpStreak);
+    }
     mcReleaseCpuProbeGuard(mc);
+}
+
+bool HelixMemoryControl_ApplySyntheticCpuQuotaForTest(HelixHeap *heap,
+                                                      uint32_t quotaCpuMilli) {
+    if (heap == NULL) {
+        return false;
+    }
+    HelixMemoryController *mc = &heap->memCtrl;
+    mcAcquireCpuProbeGuard(mc);
+    uint32_t effQuota = quotaCpuMilli;
+    if (effQuota < HELIX_CPU_MILLI_MIN) {
+        effQuota = HELIX_CPU_MILLI_MIN;
+    } else if (effQuota > HELIX_CPU_MILLI_MAX) {
+        effQuota = HELIX_CPU_MILLI_MAX;
+    }
+    int cap = mcEffectiveAffinityCap(heap, mc);
+    uint32_t capMilli = (uint32_t)cap * HELIX_CPU_MILLI_PER_CORE;
+    if (heap->envGcThreads == 0 && heap->envNprocsCap > 0 &&
+        effQuota > capMilli) {
+        effQuota = capMilli;
+    }
+    mcPublishCpuCapacity(mc, effQuota);
+    bool scaledUp = HelixWorkers_SyncLiveThreadBudgetLocked(
+        heap, effQuota, &mc->cpuScaleUpStreak);
+    mcReleaseCpuProbeGuard(mc);
+    return scaledUp;
 }
 
 void HelixMemoryControl_ObservePhaseEfficiency(HelixHeap *heap, uint64_t wallNs,

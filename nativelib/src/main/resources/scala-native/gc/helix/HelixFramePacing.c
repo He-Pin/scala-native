@@ -322,8 +322,8 @@ void HelixFramePacing_OnFrameHint(HelixHeap *heap, uint64_t rawBudgetUs) {
         HelixHeap_EnsureThreadCountsResolved(heap);
     }
     probe.hasBgCoordinator = hasBg;
-    probe.isSingleCore =
-        !hasBg || (heap->normalGcThreads <= 1 && heap->chasingGcThreads <= 1);
+    probe.isSingleCore = !hasBg || (HelixHeap_LiveNormalGcThreads(heap) <= 1 &&
+                                    HelixHeap_LiveChasingGcThreads(heap) <= 1);
     HelixFrameHintPlan plan = HelixFramePacing_PlanHintAction(&probe);
     if (plan.shouldRunSyncYoung) {
         // Never invoke synchronous mutator GC from a registered mutator thread

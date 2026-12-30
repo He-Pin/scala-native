@@ -1760,6 +1760,92 @@ bool HelixPolicy_ShouldDeferBackgroundOverhead(uint32_t cfsThrottlePermille,
     return cfsThrottlePermille > 0U || oversubPenaltyPermille >= 350U;
 }
 
+static inline int helixClampBudgetInt(int v, int lo, int hi) {
+    if (v < lo) {
+        return lo;
+    }
+    if (v > hi) {
+        return hi;
+    }
+    return v;
+}
+
+static inline HelixLiveThreadBudget
+helixSanitizeLiveThreadBudget(const HelixLiveThreadBudget *in) {
+    HelixLiveThreadBudget b;
+    if (in == NULL) {
+        b.resolvedNprocs = 1;
+        b.normalGcThreads = 1;
+        b.chasingGcThreads = 1;
+        b.perfCoreCount = 1;
+        return b;
+    }
+    b.resolvedNprocs = helixClampBudgetInt(in->resolvedNprocs, 1, 64);
+    b.perfCoreCount =
+        helixClampBudgetInt(in->perfCoreCount, 1, b.resolvedNprocs);
+    b.chasingGcThreads = helixClampBudgetInt(in->chasingGcThreads, 1, 64);
+    b.normalGcThreads =
+        helixClampBudgetInt(in->normalGcThreads, 1, b.chasingGcThreads);
+    return b;
+}
+
+bool HelixPolicy_StepLiveThreadBudget(const HelixLiveThreadBudget *current,
+                                      const HelixLiveThreadBudget *target,
+                                      uint32_t *ioScaleUpStreak,
+                                      HelixLiveThreadBudget *outNext) {
+    HelixLiveThreadBudget cur = helixSanitizeLiveThreadBudget(current);
+    HelixLiveThreadBudget tgt = helixSanitizeLiveThreadBudget(target);
+    bool anyDown = (tgt.resolvedNprocs < cur.resolvedNprocs) ||
+                   (tgt.normalGcThreads < cur.normalGcThreads) ||
+                   (tgt.chasingGcThreads < cur.chasingGcThreads) ||
+                   (tgt.perfCoreCount < cur.perfCoreCount);
+    bool anyUp = (tgt.resolvedNprocs > cur.resolvedNprocs) ||
+                 (tgt.normalGcThreads > cur.normalGcThreads) ||
+                 (tgt.chasingGcThreads > cur.chasingGcThreads) ||
+                 (tgt.perfCoreCount > cur.perfCoreCount);
+
+    HelixLiveThreadBudget next = cur;
+    bool scaledUp = false;
+    uint32_t streak = (ioScaleUpStreak != NULL) ? (*ioScaleUpStreak) : 0U;
+
+    if (anyDown) {
+        // Immediate downward attenuation: never oversubscribe a shrunk quota.
+        streak = 0U;
+        next.resolvedNprocs = tgt.resolvedNprocs < cur.resolvedNprocs
+                                  ? tgt.resolvedNprocs
+                                  : cur.resolvedNprocs;
+        next.chasingGcThreads = tgt.chasingGcThreads < cur.chasingGcThreads
+                                    ? tgt.chasingGcThreads
+                                    : cur.chasingGcThreads;
+        next.normalGcThreads = tgt.normalGcThreads < cur.normalGcThreads
+                                   ? tgt.normalGcThreads
+                                   : cur.normalGcThreads;
+        next.perfCoreCount = tgt.perfCoreCount < cur.perfCoreCount
+                                 ? tgt.perfCoreCount
+                                 : cur.perfCoreCount;
+        next = helixSanitizeLiveThreadBudget(&next);
+    } else if (anyUp) {
+        if (streak < UINT32_MAX) {
+            streak++;
+        }
+        if (streak >= HELIX_CPU_SCALE_UP_HYSTERESIS) {
+            streak = 0U;
+            next = tgt;
+            scaledUp = true;
+        }
+    } else {
+        streak = 0U;
+    }
+
+    if (ioScaleUpStreak != NULL) {
+        *ioScaleUpStreak = streak;
+    }
+    if (outNext != NULL) {
+        *outNext = next;
+    }
+    return scaledUp;
+}
+
 uint32_t HelixPolicy_MaxConcurrentCopyAssist(int resolvedNprocs,
                                              uint32_t activeWorkers,
                                              bool chasingMode) {

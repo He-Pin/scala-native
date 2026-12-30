@@ -556,9 +556,8 @@ static void helixInitNumaTopology(HelixHeap *heap,
     }
     if (cfg.simNodes >= 2U) {
         uint32_t clampedN = cfg.simNodes;
-        uint32_t nprocs = (heap->resolvedNprocs > 1)
-                              ? (uint32_t)heap->resolvedNprocs
-                              : (clampedN * 4U);
+        int curProcs = HelixHeap_LiveResolvedNprocs(heap);
+        uint32_t nprocs = (curProcs > 1) ? (uint32_t)curProcs : (clampedN * 4U);
         uint32_t blockCpus = nprocs / clampedN;
         if (blockCpus < 1U) {
             blockCpus = 1U;
@@ -2385,10 +2384,11 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     }
     heap->envGcThreads = (int)envThreads;
     heap->envNprocsCap = (int)envNprocs;
-    heap->resolvedNprocs = 1;
-    heap->normalGcThreads = 1;
-    heap->chasingGcThreads = 1;
-    heap->perfCoreCount = 1;
+    atomic_init(&heap->resolvedNprocs, 1);
+    atomic_init(&heap->normalGcThreads, 1);
+    atomic_init(&heap->chasingGcThreads, 1);
+    atomic_init(&heap->perfCoreCount, 1);
+    heap->hostPerfCoreCount = 1;
     heap->platform =
         isNoMmu
             ? HelixPlatform_StrategyForKind(HELIX_PLATFORM_EMBEDDED_HANDHELD)
@@ -2421,9 +2421,11 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     // all GC work inline on the single thread with zero background pthreads.
     heap->envGcThreads = 1;
     heap->envNprocsCap = 1;
-    heap->normalGcThreads = 1;
-    heap->chasingGcThreads = 1;
-    heap->perfCoreCount = 1;
+    atomic_init(&heap->resolvedNprocs, 1);
+    atomic_init(&heap->normalGcThreads, 1);
+    atomic_init(&heap->chasingGcThreads, 1);
+    atomic_init(&heap->perfCoreCount, 1);
+    heap->hostPerfCoreCount = 1;
     heap->platform = HelixPlatform_CurrentStrategy();
 #ifdef SCALANATIVE_GC_CONFIG_POWER_MODE
     int compilePowerMode = SCALANATIVE_GC_CONFIG_POWER_MODE;
@@ -2811,6 +2813,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     // Initialize worker & background coordinator synchronization primitives
     // without spawning pthreads until GC is first triggered (PR #5792).
     atomic_init(&heap->workerSpawnFailed, false);
+    atomic_init(&heap->workerSpawnRetryAfterNs, 0ULL);
     heap->spawnedWorkerCount = 0;
     atomic_init(&heap->totalWorkerCount, 0);
     atomic_init(&heap->workersShutdown, false);
@@ -3548,6 +3551,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     heap->spawnedWorkerCount = 0;
     atomic_store_explicit(&heap->totalWorkerCount, 0, memory_order_relaxed);
     atomic_store_explicit(&heap->workerSpawnFailed, false,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->workerSpawnRetryAfterNs, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->workersShutdown, false, memory_order_relaxed);
     heap->activeTask = HELIX_TASK_NONE;

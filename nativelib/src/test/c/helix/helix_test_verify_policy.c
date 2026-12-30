@@ -17651,3 +17651,160 @@ NOINLINE void test_linux_psi_cloud_pressure_sensing_and_thp_gating(void) {
            "capping, THP suppression, EWMA dynamics & cgroup v2 FD zero-leak "
            "OK)\n");
 }
+
+// Test 140: Regime-5 Live Container CPU Bidirectional Scaling (`0.25c <-> 8c`)
+// Verifies 2-sample upward hysteresis, single-sample glitch rejection,
+// immediate downward attenuation, unclamped `hostPerfCoreCount` recovery,
+// transient `workerSpawnFailed` cooldown reset on scale-up, `EnterChasingMode`
+// scale-down helper capping, and `GC_NPROCS` / `GC_HELIX_THREADS` overrides.
+NOINLINE void test_live_container_cpu_bidirectional_scaling(void) {
+    printf("  [Test 140] Live container CPU bidirectional scaling (0.25c <-> "
+           "8c), hysteresis, spawn cooldown recovery & chasing scale-down "
+           "cap...\n");
+
+    // 1. Live affinity probe bounds across all platforms.
+    int probedAff = HelixWorkers_ProbeLiveAffinityProcs();
+    assert(probedAff >= 1 && probedAff <= HELIX_MAX_GC_THREADS);
+
+    // 2. Pure policy hysteresis + immediate scale-down verification.
+    HelixLiveThreadBudget lowB = {1, 1, 1, 1};
+    HelixLiveThreadBudget highB = {8, 4, 6, 8};
+    HelixLiveThreadBudget curB = lowB;
+    uint32_t streak = 0U;
+    assert(!HelixPolicy_StepLiveThreadBudget(&curB, &highB, &streak, &curB));
+    assert(streak == 1U && curB.normalGcThreads == 1 &&
+           curB.chasingGcThreads == 1);
+    assert(!HelixPolicy_StepLiveThreadBudget(&curB, &lowB, &streak, &curB));
+    assert(streak == 0U && curB.normalGcThreads == 1);
+    assert(!HelixPolicy_StepLiveThreadBudget(&curB, &highB, &streak, &curB));
+    assert(streak == 1U && curB.chasingGcThreads == 1);
+    assert(HelixPolicy_StepLiveThreadBudget(&curB, &highB, &streak, &curB));
+    assert(streak == 0U && curB.resolvedNprocs == 8 &&
+           curB.normalGcThreads == 4 && curB.chasingGcThreads == 6 &&
+           curB.perfCoreCount == 8);
+    assert(!HelixPolicy_StepLiveThreadBudget(&curB, &lowB, &streak, &curB));
+    assert(streak == 0U && curB.resolvedNprocs == 1 &&
+           curB.normalGcThreads == 1 && curB.chasingGcThreads == 1 &&
+           curB.perfCoreCount == 1);
+
+    // 3. Live isolated scratch HelixHeap: 0.25c startup -> glitch -> 8c scale-
+    //    up (recovering hostPerfCoreCount=8 & clearing spawn cooldown) -> 0.5c
+    //    immediate scale-down -> EnterChasingMode cap -> override preservation.
+    HelixHeap *sim = (HelixHeap *)calloc(1U, sizeof(HelixHeap));
+    assert(sim != NULL);
+    HelixMemoryControl_InitFromEnv(sim);
+    mutex_init(&sim->workerSpawnLock);
+    helix_mutex_init(&sim->workerLock);
+    helix_cond_init(&sim->workerWakeCond);
+    sim->platform = HelixPlatform_StrategyForKind(HELIX_PLATFORM_LINUX_SERVER);
+    sim->powerMode = HELIX_POWER_MODE_PERFORMANCE;
+    sim->envGcThreads = 0;
+    sim->envNprocsCap = 0;
+    sim->hostPerfCoreCount = 8;
+    atomic_init(&sim->resolvedNprocs, 1);
+    atomic_init(&sim->normalGcThreads, 1);
+    atomic_init(&sim->chasingGcThreads, 1);
+    atomic_init(&sim->perfCoreCount, 1);
+    atomic_init(&sim->threadCountsResolved, true);
+    atomic_init(&sim->workerSpawnFailed, true);
+    atomic_init(&sim->workerSpawnRetryAfterNs, UINT64_MAX);
+    atomic_init(&sim->totalWorkerCount, 7);
+    atomic_init(&sim->chasingMode, false);
+    atomic_store_explicit(&sim->memCtrl.rawAffinityProcs, 8,
+                          memory_order_release);
+    atomic_store_explicit(&sim->memCtrl.nprocsCapProcs, 0,
+                          memory_order_relaxed);
+    atomic_store_explicit(&sim->memCtrl.quotaCpuMilli, 250U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&sim->memCtrl.effectiveCpuMilli, 250U,
+                          memory_order_release);
+
+    // 3a. Single 8c spike does not scale up; glitch back to 0.25c resets.
+    assert(!HelixMemoryControl_ApplySyntheticCpuQuotaForTest(sim, 8000U));
+    assert(HelixHeap_LiveNormalGcThreads(sim) == 1);
+    assert(HelixHeap_LiveChasingGcThreads(sim) == 1);
+    assert(atomic_load_explicit(&sim->workerSpawnFailed, memory_order_acquire));
+
+    assert(!HelixMemoryControl_ApplySyntheticCpuQuotaForTest(sim, 250U));
+    assert(sim->memCtrl.cpuScaleUpStreak == 0U);
+    assert(HelixHeap_LiveChasingGcThreads(sim) == 1);
+
+    // 3b. Sustained 8c (2 consecutive samples) scales up live budgets,
+    //     recovers hostPerfCoreCount=8, and clears transient spawn cooldown.
+    assert(!HelixMemoryControl_ApplySyntheticCpuQuotaForTest(sim, 8000U));
+    assert(sim->memCtrl.cpuScaleUpStreak == 1U);
+    assert(HelixMemoryControl_ApplySyntheticCpuQuotaForTest(sim, 8000U));
+    assert(sim->memCtrl.cpuScaleUpStreak == 0U);
+    assert(HelixHeap_LiveResolvedNprocs(sim) == 8);
+    assert(HelixHeap_LivePerfCoreCount(sim) == 8);
+    assert(HelixHeap_LiveNormalGcThreads(sim) == 4);
+    assert(HelixHeap_LiveChasingGcThreads(sim) >= 6);
+    assert(
+        !atomic_load_explicit(&sim->workerSpawnFailed, memory_order_acquire));
+    assert(atomic_load_explicit(&sim->workerSpawnRetryAfterNs,
+                                memory_order_acquire) == 0ULL);
+
+    // 3c. Immediate scale-down to 0.5c (500 mCPU) drops live ceilings on sample
+    //     1 AND prevents `EnterChasingMode` from waking 7 previously-spawned
+    //     helpers.
+    assert(!HelixMemoryControl_ApplySyntheticCpuQuotaForTest(sim, 500U));
+    assert(HelixHeap_LiveResolvedNprocs(sim) == 1);
+    assert(HelixHeap_LivePerfCoreCount(sim) == 1);
+    assert(HelixHeap_LiveNormalGcThreads(sim) == 1);
+    assert(HelixHeap_LiveChasingGcThreads(sim) == 1);
+
+    sim->activeTask = HELIX_TASK_OLD_MARK;
+    sim->maxTargetWorkersForTask = 7;
+    sim->targetWorkersForTask = 0;
+    HelixHeap_EnterChasingMode(sim);
+    assert(sim->targetWorkersForTask == 0);
+    HelixHeap_LeaveChasingMode(sim);
+
+    // 3d. Scaling back up to 4c allows `EnterChasingMode` to wake exactly
+    //     `chasingGcThreads - 1` helpers (bounded by
+    //     `maxTargetWorkersForTask`).
+    assert(!HelixMemoryControl_ApplySyntheticCpuQuotaForTest(sim, 4000U));
+    assert(HelixMemoryControl_ApplySyntheticCpuQuotaForTest(sim, 4000U));
+    int liveChase4 = HelixHeap_LiveChasingGcThreads(sim);
+    assert(liveChase4 >= 2 && liveChase4 <= 4);
+    sim->targetWorkersForTask = 0;
+    HelixHeap_EnterChasingMode(sim);
+    assert(sim->targetWorkersForTask == liveChase4 - 1);
+    HelixHeap_LeaveChasingMode(sim);
+    sim->activeTask = HELIX_TASK_NONE;
+
+    // 3e. Explicit `GC_NPROCS` cap (`envNprocsCap = 2`) bounds upward scaling.
+    assert(!HelixMemoryControl_ApplySyntheticCpuQuotaForTest(sim, 250U));
+    sim->envNprocsCap = 2;
+    atomic_store_explicit(&sim->memCtrl.nprocsCapProcs, 2,
+                          memory_order_relaxed);
+    assert(!HelixMemoryControl_ApplySyntheticCpuQuotaForTest(sim, 8000U));
+    (void)HelixMemoryControl_ApplySyntheticCpuQuotaForTest(sim, 8000U);
+    assert(HelixHeap_LiveResolvedNprocs(sim) <= 2);
+    assert(HelixHeap_LiveChasingGcThreads(sim) <= 2);
+
+    // 3f. Explicit `GC_HELIX_THREADS` (`envGcThreads = 3`) is preserved on
+    //     scale-up without overshooting the user override.
+    sim->envNprocsCap = 0;
+    atomic_store_explicit(&sim->memCtrl.nprocsCapProcs, 0,
+                          memory_order_relaxed);
+    sim->envGcThreads = 3;
+    assert(!HelixMemoryControl_ApplySyntheticCpuQuotaForTest(sim, 8000U));
+    assert(HelixMemoryControl_ApplySyntheticCpuQuotaForTest(sim, 8000U));
+    assert(HelixHeap_LiveNormalGcThreads(sim) == 3);
+    assert(HelixHeap_LiveChasingGcThreads(sim) == 3);
+
+    HelixMemoryControl_Shutdown(sim);
+    helix_cond_destroy(&sim->workerWakeCond);
+    helix_mutex_destroy(&sim->workerLock);
+#ifdef _WIN32
+    DeleteCriticalSection(&sim->workerSpawnLock);
+#else
+    pthread_mutex_destroy(&sim->workerSpawnLock);
+#endif
+    free(sim);
+
+    printf("  [Test 140] PASS (0.25c <-> 8c hysteresis, glitch rejection, "
+           "hostPerfCoreCount recovery, spawn cooldown reset, EnterChasingMode "
+           "scale-down cap & env overrides OK)\n");
+}

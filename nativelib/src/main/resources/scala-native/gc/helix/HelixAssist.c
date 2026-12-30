@@ -43,7 +43,7 @@ static inline uint32_t assistNormalWorkers(const HelixHeap *heap) {
                               memory_order_acquire)) {
         return 1U;
     }
-    return heap->normalGcThreads > 0 ? (uint32_t)heap->normalGcThreads : 1U;
+    return (uint32_t)HelixHeap_LiveNormalGcThreads(heap);
 }
 
 static bool assistCpuAllowed(HelixHeap *heap, uint64_t nowNs) {
