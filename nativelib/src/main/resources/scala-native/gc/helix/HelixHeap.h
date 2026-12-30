@@ -678,6 +678,21 @@ typedef struct HelixHeap {
     // True while an Old Group-g CSet is armed or merging cards after
     // Finish-Group-g (oldGroupCardSnapshot is live).
     atomic_bool oldGroupEvacActive;
+    // Pure 3-state 1C+ anti-snowball protocol (proven in HelixDeltaDemotion):
+    // - `oldGroupSnapYoungConsumed`: reset false at Init-Group-g STW; set true
+    //   strictly inside Finish-Young STW (`csetCount > 0`) once preemptive
+    //   Young GC #1 has union-scanned `oldGroupCardSnapshot` and re-dirtied
+    //   all surviving Old->Young edges into active `cardTable`. Subsequent
+    //   preemptive Young GCs #2..K skip `oldGroupCardSnapshot`, Phase 4.2
+    //   copies dual-mark `cardTable` via `CAS(0 -> 2)`, and
+    //   `workerOldMergeCards` zeroes `oldGroupCardSnapshot` without merging it
+    //   into `cardTable`.
+    // - `oldGroupPhase43Started`: set true after Phase 4.2 joins and before
+    //   Phase 4.3 begins so Phase 4.3 late copies mark ONLY `cardTable` via
+    //   `CAS(0 -> 2)`, giving Phase 4.3 workers single-writer ownership to
+    //   prune pure-Old cards (`!sawYoungTarget`) from `oldGroupCardSnapshot`.
+    atomic_bool oldGroupSnapYoungConsumed;
+    atomic_bool oldGroupPhase43Started;
     atomic_bool explicitGcActive;
     bool explicitGcStw;
     // Admission gate blocking new Young GCs during STW transition boundaries
@@ -725,6 +740,8 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t lastOldGcCountOnYoungSkip;
     atomic_uint_fast64_t coRunYoungDuringOldMarkCount;
     atomic_uint_fast64_t preemptYoungDuringOldPhase4Count;
+    atomic_uint_fast64_t oldGroupSnapYoungSkips;
+    atomic_uint_fast64_t oldGroupSnapPrunedCards;
     // Telemetry for Phase 4 Delta-to-RSet Demotion: delta-dirty cards scanned
     // per group in the most recent Old GC cycle and total future-group edges
     // demoted from delta/snapshot cards into `groupRSets[dstG]`.

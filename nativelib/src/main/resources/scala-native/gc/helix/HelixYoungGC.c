@@ -724,8 +724,12 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
         atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
     bool oldGroupActive =
         atomic_load_explicit(&heap->oldGroupEvacActive, memory_order_acquire);
+    const bool oldGroupSnapConsumed =
+        oldGroupActive && atomic_load_explicit(&heap->oldGroupSnapYoungConsumed,
+                                               memory_order_acquire);
     const uint8_t *oldGroupSnap =
-        (oldGroupActive && HelixHeap_HasOldMetadata(heap))
+        (oldGroupActive && !oldGroupSnapConsumed &&
+         HelixHeap_HasOldMetadata(heap))
             ? atomic_load_explicit(
                   (_Atomic(uint8_t *) *)&heap->oldGroupCardSnapshot,
                   memory_order_acquire)
@@ -3175,6 +3179,11 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     if (coRunningOldGroup) {
         atomic_fetch_add_explicit(&heap->preemptYoungDuringOldPhase4Count, 1,
                                   memory_order_relaxed);
+        if (atomic_load_explicit(&heap->oldGroupSnapYoungConsumed,
+                                 memory_order_acquire)) {
+            atomic_fetch_add_explicit(&heap->oldGroupSnapYoungSkips, 1ULL,
+                                      memory_order_relaxed);
+        }
     }
 
     // O(1) Double Card Table swap inside Init-Young STW: mutators resume onto
@@ -3420,6 +3429,22 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             HelixBarrier_FlushAllMutatorSatb(heap);
             updateAndPruneOldMarkQueuesForYoungCSetSTW(heap);
         }
+    }
+
+    // Pure 3-state 1C+ anti-snowball: this Young GC (`csetCount > 0`) has
+    // completed scanning `oldGroupCardSnapshot` and re-dirtying every
+    // surviving Old->Young card into active `cardTable`. Mark
+    // `oldGroupSnapYoungConsumed = true` strictly inside Finish-Young STW
+    // BEFORE `HelixVerify_CheckSTW` so:
+    //  1) `GC_HELIX_VERIFY=1` immediately checks that zero surviving
+    //     Old->Young cards rely on `oldGroupCardSnapshot`,
+    //  2) subsequent preemptive Young GCs #2..K during this Group `g` skip
+    //     `oldGroupCardSnapshot` completely, and
+    //  3) `workerOldMergeCards` clears `oldGroupCardSnapshot` without merging
+    //     dead cards into `cardTable`.
+    if (atomic_load_explicit(&heap->oldGroupEvacActive, memory_order_acquire)) {
+        atomic_store_explicit(&heap->oldGroupSnapYoungConsumed, true,
+                              memory_order_release);
     }
 
     HelixVerify_CheckSTW(heap, HELIX_VERIFY_FINISH_YOUNG, HELIX_CSET_YOUNG,

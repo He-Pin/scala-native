@@ -618,6 +618,10 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                           HELIX_EVAC_NORMAL, memory_order_release);
     atomic_store_explicit(&heap->oldGroupEvacActive, false,
                           memory_order_release);
+    atomic_store_explicit(&heap->oldGroupSnapYoungConsumed, false,
+                          memory_order_release);
+    atomic_store_explicit(&heap->oldGroupPhase43Started, false,
+                          memory_order_release);
     atomic_store_explicit(&heap->oldPhase4Preemptible, false,
                           memory_order_release);
     atomic_store_explicit(&heap->oldPhase4PreemptRequested, false,

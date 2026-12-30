@@ -642,6 +642,10 @@ run_lean_2c_delta() {
     "HelixDeltaDemotion.delta_demotion_nonpinned_preempt_ygc_witness" \
     "HelixDeltaDemotion.delta_demotion_young_promo_witness" \
     "HelixDeltaDemotion.broken_young_promo_without_oldDelta_violates_inv1" \
+    "HelixDeltaDemotion.delta_demotion_1c_multi_preempt_ygc_witness" \
+    "HelixDeltaDemotion.delta_demotion_1c_zero_preempt_pruning_witness" \
+    "HelixDeltaDemotion.broken_1c_missing_dual_mark_after_consumed_violates_inv2" \
+    "HelixDeltaDemotion.broken_1c_cset_zero_sets_consumed_violates_inv2" \
     "HelixDeltaDemotion.young_full_scan_reachable_safe" \
     "HelixDeltaDemotion.young_full_scan_zero_stw_card_writes" \
     "HelixDeltaDemotion.young_full_scan_full_witness" \

@@ -552,6 +552,7 @@ void test_precise_range_scan_pointer_free_skip_and_mixed_rtti(void);
 void test_linux_psi_cloud_pressure_sensing_and_thp_gating(void);
 void test_live_container_cpu_bidirectional_scaling(void);
 void test_crdt_non_old_filter_and_overflow_build_rset(void);
+void test_old_group_snap_1c_anti_snowball(void);
 
 typedef struct HelixTestMockFrame {
     size_t pc;

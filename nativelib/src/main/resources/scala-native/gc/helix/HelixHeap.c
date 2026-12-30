@@ -2671,6 +2671,8 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->oldGcActive, false);
     atomic_init(&heap->oldMarkingActive, false);
     atomic_init(&heap->oldGroupEvacActive, false);
+    atomic_init(&heap->oldGroupSnapYoungConsumed, false);
+    atomic_init(&heap->oldGroupPhase43Started, false);
     atomic_init(&heap->explicitGcActive, false);
     heap->explicitGcStw = false;
     {
@@ -2698,6 +2700,8 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->lastOldGcCountOnYoungSkip, UINT64_MAX);
     atomic_init(&heap->coRunYoungDuringOldMarkCount, 0);
     atomic_init(&heap->preemptYoungDuringOldPhase4Count, 0);
+    atomic_init(&heap->oldGroupSnapYoungSkips, 0ULL);
+    atomic_init(&heap->oldGroupSnapPrunedCards, 0ULL);
     atomic_init(&heap->coalescedDecaySyscallsSaved, 0ULL);
     atomic_init(&heap->decaySketchProtectedSkips, 0ULL);
     atomic_init(&heap->pacerCoalescedWakeups, 0ULL);
@@ -3613,6 +3617,10 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->oldGcActive, false, memory_order_relaxed);
     atomic_store_explicit(&heap->oldMarkingActive, false, memory_order_relaxed);
     atomic_store_explicit(&heap->oldGroupEvacActive, false,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->oldGroupSnapYoungConsumed, false,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->oldGroupPhase43Started, false,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->explicitGcActive, false, memory_order_relaxed);
     atomic_store_explicit(&heap->youngGcBlocked, false, memory_order_relaxed);

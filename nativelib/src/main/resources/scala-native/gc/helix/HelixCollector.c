@@ -593,14 +593,36 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
             }
         } else if (inOldPhase4EvacWorker) {
             if (!pointerFree) {
-                // Phase 4.2 worker copy (strictly before Phase 4.3 starts) or
-                // Phase 4.3 late copy (drained directly with future-group RSet
-                // routing): mark `oldGroupCardSnapshot` (`HELIX_CARD_DIRTY`) so
-                // Phase 4.3 updates Group-g slots & demotes future-group edges
-                // ONCE and `workerOldMergeCards` preserves Old->Young as
-                // `HELIX_CARD_YOUNG_ONLY` without triggering O(G) rescans.
-                markCardsInByteTable(heap, heap->oldGroupCardSnapshot,
-                                     (uintptr_t)copy, size);
+                if (UNLIKELY(atomic_load_explicit(&heap->oldGroupPhase43Started,
+                                                  memory_order_acquire))) {
+                    // Phase 4.3 / 4.3b late copy: outgoing Group-g and
+                    // future-group slots are drained directly via `lateCtx`, so
+                    // NEVER mutate `oldGroupCardSnapshot` during Phase 4.3
+                    // (preserving single-writer pruning ownership). Mark active
+                    // `cardTable` via `CAS(0 -> 2)` so copied Old->Young edges
+                    // remain visible without poisoning `oldDeltaCards`.
+                    markCardsYoungOnlyInByteTable(heap, heap->cardTable,
+                                                  (uintptr_t)copy, size);
+                } else {
+                    // Init-Group-g StableRef or Phase 4.2 worker/assist copy
+                    // (strictly before Phase 4.3 starts): mark
+                    // `oldGroupCardSnapshot` (`HELIX_CARD_DIRTY`) so Phase 4.3
+                    // updates Group-g slots & demotes future-group edges ONCE.
+                    // If a preemptive Young GC already consumed
+                    // `oldGroupCardSnapshot` during this Group g, ALSO mark
+                    // active `cardTable` via `CAS(0 -> 2)` so subsequent
+                    // preemptive Young GCs, `workerOldMergeCards`, and
+                    // `HelixVerify` see any copied Old->Young edge without
+                    // rescanning `oldGroupCardSnapshot`.
+                    markCardsInByteTable(heap, heap->oldGroupCardSnapshot,
+                                         (uintptr_t)copy, size);
+                    if (UNLIKELY(atomic_load_explicit(
+                            &heap->oldGroupSnapYoungConsumed,
+                            memory_order_acquire))) {
+                        markCardsYoungOnlyInByteTable(heap, heap->cardTable,
+                                                      (uintptr_t)copy, size);
+                    }
+                }
             }
         } else if (atomic_load_explicit(&heap->phase, memory_order_relaxed) ==
                    HELIX_PHASE_OLD_EVAC_GROUP) {

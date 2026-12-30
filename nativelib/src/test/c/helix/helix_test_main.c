@@ -357,6 +357,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_live_container_cpu_bidirectional_scaling},
     {"verify_policy", "test_crdt_non_old_filter_and_overflow_build_rset",
      test_crdt_non_old_filter_and_overflow_build_rset},
+    {"verify_policy", "test_old_group_snap_1c_anti_snowball",
+     test_old_group_snap_1c_anti_snowball},
     {"concurrency", "test_young_small_survivors_of_every_kind",
      test_young_small_survivors_of_every_kind},
     {"concurrency", "test_dead_special_cycles_and_deferred_roots",
