@@ -1675,6 +1675,11 @@ static uintptr_t oomOtherSlice = 0;
 static void claimSliceBehindOwnBuffer(void) {
     HelixRegion *r = &helixHeap.regions[currentMutatorThread->tlab.regionId];
     oomOtherSlice = atomic_fetch_add(&r->top, HELIX_ALLOC_BITMAP_WORD_BYTES);
+    // Match real TLAB refill (`HelixHeap_RefillTlab`): zero any stale bytes
+    // from prior region lifecycles before publishing the `allocBitmap` anchor
+    // so `materializeYoungRegionBitmapLocked` sees `h == 0` instead of stale
+    // payload bytes.
+    memset((void *)oomOtherSlice, 0, HELIX_ALLOC_BITMAP_WORD_BYTES);
     HelixBitmap_SetAtomic(&helixHeap.allocBitmap,
                           HelixHeap_GranuleIndex(&helixHeap, oomOtherSlice));
 }
