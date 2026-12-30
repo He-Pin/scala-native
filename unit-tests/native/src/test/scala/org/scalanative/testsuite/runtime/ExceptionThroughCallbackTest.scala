@@ -1,4 +1,4 @@
-package scala.scalanative.runtime.gc
+package org.scalanative.testsuite.runtime
 
 import java.lang.ref.WeakReference
 
@@ -11,6 +11,10 @@ import scala.scalanative.unsafe._
 /** An exception that leaves a callback crosses the C frame that called it, and
  *  has to reach the handler as the same object, with the frame of the handler
  *  intact, also when objects move meanwhile.
+ *
+ *  Kept out of the package `scala.scalanative.runtime`: functions there that C
+ *  code can call are taken for hooks of the runtime, which enter managed code
+ *  themselves.
  */
 class ExceptionThroughCallbackTest {
   import ExceptionThroughCallbackTest._
