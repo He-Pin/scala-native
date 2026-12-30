@@ -132,8 +132,7 @@ typedef struct SRWLOCK {
     uintptr_t ptr;
 } SRWLOCK;
 
-#define SRWLOCK_INIT                                                           \
-    { 0 }
+#define SRWLOCK_INIT {0}
 
 void AcquireSRWLockExclusive(SRWLOCK *lock);
 void ReleaseSRWLockExclusive(SRWLOCK *lock);

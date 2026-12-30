@@ -8,7 +8,9 @@ import scala.scalanative.annotation.nooptimize
 import scala.scalanative.concurrent.atomic._
 import scala.scalanative.libc.stdatomic
 import scala.scalanative.meta.LinktimeInfo
-import scala.scalanative.runtime.{GC, Intrinsics, ObjectArray, RawPtr, fromRawPtr}
+import scala.scalanative.runtime.{
+  GC, Intrinsics, ObjectArray, RawPtr, fromRawPtr
+}
 
 object RawReferenceStoreTest {
   final class Payload(val x: Long, val y: Long)
@@ -114,11 +116,12 @@ object RawReferenceStoreTest {
     val witness = Intrinsics.castObjectToRawPtr(new Payload(v, ~v.toLong))
     Intrinsics.storeRawPtr(atomicSlot, witness)
     val swapped =
-      stdatomic.atomic_compare_exchange_strong[scala.scalanative.unsafe.Ptr[Byte]](
-        fromRawPtr[scala.scalanative.unsafe.Ptr[Byte]](atomicSlot),
-        fromRawPtr[scala.scalanative.unsafe.Ptr[Byte]](expectedSlot),
-        null
-      )
+      stdatomic
+        .atomic_compare_exchange_strong[scala.scalanative.unsafe.Ptr[Byte]](
+          fromRawPtr[scala.scalanative.unsafe.Ptr[Byte]](atomicSlot),
+          fromRawPtr[scala.scalanative.unsafe.Ptr[Byte]](expectedSlot),
+          null
+        )
     assertFalse(swapped)
     Intrinsics.storeRawPtr(atomicSlot, null)
   }

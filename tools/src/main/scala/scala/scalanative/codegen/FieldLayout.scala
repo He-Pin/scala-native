@@ -37,7 +37,10 @@ private[codegen] class FieldLayout(cls: Class)(implicit meta: Metadata) {
     } else if (isArray)
       (
         entries,
-        MemoryLayout(ArrayHeader.layout +: entries.map(_.ty), usesCompressedRefs)
+        MemoryLayout(
+          ArrayHeader.layout +: entries.map(_.ty),
+          usesCompressedRefs
+        )
       )
     else (entries, MemoryLayout.ofFields(entries, usesCompressedRefs))
   }

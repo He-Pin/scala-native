@@ -277,8 +277,31 @@ private[scalanative] final class HelixCompressedLowering(
       conv(nir.Conv.Inttoptr, nir.Type.Ptr, finalAddr, unwind)
     }
 
+    def decodeStaticOnly(): nir.Val = {
+      val enc64 = conv(nir.Conv.Zext, sizeTy, enc, unwind)
+      val shifted = bin(nir.Bin.Shl, sizeTy, enc64, shiftVal, unwind)
+      val staticDecBase = loadStaticDecBase()
+      val decodedAddr = bin(nir.Bin.Iadd, sizeTy, staticDecBase, shifted, unwind)
+      val finalAddr =
+        if (knownNonNull) decodedAddr
+        else {
+          val nonZero =
+            comp(nir.Comp.Ine, nir.Type.Int, enc, nir.Val.Int(0), unwind)
+          val nullMask = conv(nir.Conv.Sext, sizeTy, nonZero, unwind)
+          bin(nir.Bin.And, sizeTy, decodedAddr, nullMask, unwind)
+        }
+      conv(nir.Conv.Inttoptr, nir.Type.Ptr, finalAddr, unwind)
+    }
+
+    val staticOnly =
+      !analysis.hasCustomOffHeapObjects &&
+        isHelixReferenceType(resultTy) &&
+        analysis.isOffHeapOnlyType(resultTy)(meta)
+
     val rawPtr =
-      if (analysis.isGuaranteedHeapOnlyType(resultTy)) {
+      if (staticOnly) {
+        decodeStaticOnly()
+      } else if (analysis.isGuaranteedHeapOnlyType(resultTy)) {
         decodeHeapOnly()
       } else if (!analysis.hasOffHeapDynamicObjects) {
         decodeHeapOrStatic()
@@ -393,24 +416,45 @@ private[scalanative] final class HelixCompressedLowering(
       else
         call(
           GCHelixPinRefRegSig,
-          GCHelixPinRefReg,
+          if (knownNonNull) GCHelixPinRefRegNonNull else GCHelixPinRefReg,
           Seq(rawPtr0),
           nir.Next.None
         )
     val addr = conv(nir.Conv.Ptrtoint, sizeTy, rawPtr, unwind)
 
+    val staticOnly =
+      !analysis.hasCustomOffHeapObjects && (
+        (isHelixReferenceType(slotTy) && analysis.isOffHeapOnlyType(slotTy)(meta)) ||
+        (isHelixReferenceType(origVal.ty) && analysis.isOffHeapOnlyType(origVal.ty)(meta))
+      )
     val heapOnly =
-      analysis.isGuaranteedHeapOnlyType(slotTy) ||
+      !staticOnly && (
+        analysis.isGuaranteedHeapOnlyType(slotTy) ||
         analysis.isGuaranteedHeapOnlyType(origVal.ty)
+      )
 
-    if (heapOnly) {
+    if (staticOnly) {
+      val staticDecBase = loadStaticDecBase()
+      val diff = bin(nir.Bin.Isub, sizeTy, addr, staticDecBase, unwind)
+      val shifted = bin(nir.Bin.Lshr, sizeTy, diff, shiftVal, unwind)
+      val raw = conv(nir.Conv.Trunc, nir.Type.Int, shifted, unwind)
+      if (knownNonNull) raw
+      else {
+        // Test non-null on `rawPtr0` (before the opaque register-pin asm) so
+        // LLVM folds away the null mask whenever `rawPtr0` is already known
+        // non-null while still keeping `rawPtr0` live across prior safepoints.
+        val nonZero = comp(nir.Comp.Ine, nir.Type.Ptr, rawPtr0, nir.Val.Null, unwind)
+        val nullMask = conv(nir.Conv.Sext, nir.Type.Int, nonZero, unwind)
+        bin(nir.Bin.And, nir.Type.Int, raw, nullMask, unwind)
+      }
+    } else if (heapOnly) {
       val heapDecBase = loadHeapDecBase()
       val diff = bin(nir.Bin.Isub, sizeTy, addr, heapDecBase, unwind)
       val shifted = bin(nir.Bin.Lshr, sizeTy, diff, shiftVal, unwind)
       val raw = conv(nir.Conv.Trunc, nir.Type.Int, shifted, unwind)
       if (knownNonNull) raw
       else {
-        val nonZero = comp(nir.Comp.Ine, sizeTy, addr, nir.Val.Size(0), unwind)
+        val nonZero = comp(nir.Comp.Ine, nir.Type.Ptr, rawPtr0, nir.Val.Null, unwind)
         val nullMask = conv(nir.Conv.Sext, nir.Type.Int, nonZero, unwind)
         bin(nir.Bin.And, nir.Type.Int, raw, nullMask, unwind)
       }
@@ -438,7 +482,7 @@ private[scalanative] final class HelixCompressedLowering(
       val raw = conv(nir.Conv.Trunc, nir.Type.Int, shifted, unwind)
       if (knownNonNull) raw
       else {
-        val nonZero = comp(nir.Comp.Ine, sizeTy, addr, nir.Val.Size(0), unwind)
+        val nonZero = comp(nir.Comp.Ine, nir.Type.Ptr, rawPtr0, nir.Val.Null, unwind)
         val nullMask = conv(nir.Conv.Sext, nir.Type.Int, nonZero, unwind)
         bin(nir.Bin.And, nir.Type.Int, raw, nullMask, unwind)
       }

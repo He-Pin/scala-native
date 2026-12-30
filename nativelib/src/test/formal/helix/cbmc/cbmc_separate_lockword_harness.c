@@ -39,19 +39,6 @@
 #endif
 
 #include "cbmc_c11_atomics.h"
-#ifdef __CPROVER__
-#undef atomic_compare_exchange_strong_explicit
-#define atomic_compare_exchange_strong_explicit(p, exp, des, succ, fail)       \
-    ({                                                                         \
-        bool _ok = (*(p) == *(exp));                                           \
-        if (_ok) {                                                             \
-            *(p) = (des);                                                      \
-        } else {                                                               \
-            *(exp) = *(p);                                                     \
-        }                                                                      \
-        _ok;                                                                   \
-    })
-#endif
 
 #include <assert.h>
 #include <stdbool.h>
@@ -452,7 +439,7 @@ int main(void) {
     dirtyArr.stride = (int32_t)nondet_uint32();
     HelixObject_ClearUnzeroedHeaderTail((Object *)&dirtyArr);
     ArrayHeader_SetDimensions(&dirtyArr, 5120, 4);
-    Object_SetRtti((Object *)&dirtyArr, &w.dummyRtti);
+    Object_SetRtti((Object *)&dirtyArr, rttiPtr);
     assert(Object_LockWord((const Object *)&dirtyArr) == 0U);
     assert(dirtyArr.length == 5120 && dirtyArr.stride == 4);
     HelixObject_AssertLockWords(

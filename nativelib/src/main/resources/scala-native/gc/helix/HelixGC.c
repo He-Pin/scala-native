@@ -271,7 +271,7 @@ scalanative_GC_helix_alloc_raw_ptr_box(void *info, size_t size) {
 
 #define DEFINE_HELIX_ALLOC_ARRAY_STRIDE(STRIDE, SHIFT)                         \
     HELIX_ALLOC_MAYBE_NOINLINE void *                                          \
-        scalanative_GC_helix_alloc_array_##STRIDE(Rtti *info, size_t length) { \
+    scalanative_GC_helix_alloc_array_##STRIDE(Rtti *info, size_t length) {     \
         if (LIKELY(length <= 8192U)) {                                         \
             size_t size =                                                      \
                 Helix_AlignUp(sizeof(ArrayHeader) + (length << (SHIFT)),       \

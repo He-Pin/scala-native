@@ -469,7 +469,16 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
         HelixLocalStack_Push(&satbPush, (void *)markObj);
         HelixLocalStack_Flush(&satbPush);
         HelixAssist_OpenOldMark(&helixHeap);
+        // Allow the assist whatever the load of the host is: with unresolved
+        // thread counts there is always one slot, and earlier assists may have
+        // used up the budget of this time window.
+        bool resolved = atomic_exchange_explicit(
+            &helixHeap.threadCountsResolved, false, memory_order_acq_rel);
+        atomic_store_explicit(&helixHeap.assistWindowState, 0ULL,
+                              memory_order_relaxed);
         bool helped = HelixAssist_TryHelpActiveGC(&helixHeap);
+        atomic_store_explicit(&helixHeap.threadCountsResolved, resolved,
+                              memory_order_release);
         HelixAssist_CloseOldMark(&helixHeap);
         assert(helped);
         assert(atomic_load(&helixHeap.assistSliceCount) > slicesBefore);
@@ -4898,6 +4907,35 @@ static NOINLINE void test91SetupHumongousWeakTarget(_Atomic(uintptr_t) *roots,
     assert(atomic_load_explicit(&helixHeap.regions[humR].state,
                                 memory_order_acquire) ==
            HELIX_REGION_HUMONGOUS_START);
+    // Quiesce any in-flight or queued background Old/Periodic GC before
+    // snapshotting `oldTgt`, so a concurrent Old GC cannot evacuate `oldTgt`
+    // (R_A -> R_B) right before `CollectFullSTW` compacts it back into
+    // LAFF-recycled R_A (`newTgt == oldTgt`).
+    for (;;) {
+        while (atomic_load_explicit(&helixHeap.youngGcActive,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.bgYoungRunning,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.oldGcActive,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.bgOldRunning,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.periodicGcRunning,
+                                    memory_order_acquire)) {
+            scalanative_GC_yield();
+            Helix_MicroYield();
+        }
+        quiesceBgGcBegin();
+        atomic_store_explicit(&helixHeap.bgRequestOld, false,
+                              memory_order_seq_cst);
+        if (!atomic_load_explicit(&helixHeap.bgOldRunning,
+                                  memory_order_seq_cst) &&
+            !atomic_load_explicit(&helixHeap.periodicGcRunning,
+                                  memory_order_seq_cst)) {
+            break;
+        }
+        quiesceBgGcEnd();
+    }
     TestNode *oldTgt =
         (TestNode *)helixLoadRef((HelixAtomicRef_t *)&holder->next);
     uint32_t oldR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)oldTgt);
@@ -4908,6 +4946,7 @@ static NOINLINE void test91SetupHumongousWeakTarget(_Atomic(uintptr_t) *roots,
     helixStoreRef(
         (HelixAtomicRef_t *)HelixObject_ReferentSlot((Object *)humRef), oldTgt);
     atomic_store_explicit(&roots[0], (uintptr_t)humRef, memory_order_release);
+    quiesceBgGcEnd();
 }
 
 static NOINLINE void
@@ -6403,7 +6442,11 @@ NOINLINE void test_page_centric_edge_buf_and_span_ring_assist(void) {
     assert(HelixWorkQueue_IsEmpty(&helixHeap.satbQueue));
 
     // Open Old Phase 1 assist gate and invoke `HelixAssist_TryHelpActiveGC`.
-    // Reset leaky-bucket CPU window so the single-slice assist always runs.
+    // Reset leaky-bucket CPU window so the single-slice assist always runs, and
+    // leave the thread counts unresolved so that there is always one slot, even
+    // on a host under CPU pressure.
+    bool resolved = atomic_exchange_explicit(&helixHeap.threadCountsResolved,
+                                             false, memory_order_acq_rel);
     atomic_store_explicit(&helixHeap.assistWindowState, 0ULL,
                           memory_order_relaxed);
     HelixAssist_OpenOldMark(&helixHeap);
@@ -6433,6 +6476,8 @@ NOINLINE void test_page_centric_edge_buf_and_span_ring_assist(void) {
         uint32_t slices = HelixAssist_HelpWithinBudget(&helixHeap, 5000ULL);
         assert(slices > 0U);
     }
+    atomic_store_explicit(&helixHeap.threadCountsResolved, resolved,
+                          memory_order_release);
     HelixAssist_CloseOldMark(&helixHeap);
     assert(HelixArraySliceQueue_Count(&helixHeap.oldMarkArraySliceQueue) == 0U);
     assert(HelixBitmap_Test(&helixHeap.liveBitmap, gT2));
