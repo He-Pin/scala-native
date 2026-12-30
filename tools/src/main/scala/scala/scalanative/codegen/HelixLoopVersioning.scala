@@ -6,11 +6,13 @@ import scala.collection.mutable
 
 import scalanative.nir.ControlFlow.{Block, Graph}
 
-/** Pre-lowering NIR innermost leaf-loop strip-mining, strip range-check elimination (RCE), and `evacActive == 0` barriers-free loop versioning for Helix GC.
+/** Pre-lowering NIR innermost leaf-loop strip-mining, 64-bit widened affine strip range-check elimination (RCE), and dual-gate (`evacActive == 0` /
+ *  `(evacActive | markingActive) == 0`) barrier-free loop versioning for Helix GC.
  *
- *  Eliminates per-element Loaded Value Barrier (LVB) branches/calls, inline safepoint memory fences, loop-invariant array bounds checks, and redundant 64-bit
- *  compressed-reference decodes inside hot leaf loops so LLVM can auto-vectorize (`LoopVectorize` SIMD) and unroll reference-array and object-graph scans while
- *  preserving exact Java/Scala exception semantics, bounded Time-To-Safepoint (TTSP), and full `HelixBarrierVerifier` (`V1`..`V6`) invariants.
+ *  Eliminates per-element Loaded Value Barrier (LVB) branches/calls, Yuasa-SATB pre-write barriers, inline safepoint memory fences, loop-invariant read/write
+ *  array null & bounds checks, intra-cluster multi-block `GCHelixPinRefReg` barriers, and redundant 64-bit compressed-reference decode/re-encode pairs inside
+ *  hot leaf loops while preserving exact Java/Scala exception semantics, bounded Time-To-Safepoint (TTSP), and full `HelixBarrierVerifier` (`V1`..`V6`)
+ *  soundness (mechanically proved in `HelixBarrierSoundness.lean` Section 4 and `HelixLoopVersioning.tla`).
  */
 private[scalanative] object HelixLoopVersioning {
 
@@ -18,9 +20,10 @@ private[scalanative] object HelixLoopVersioning {
   final val UncountedStripIters = 256
   private final val MaxMethodInsts = 4096
   private final val MaxLoopBlocks = 8
-  private final val MaxLoopInsts = 80
+  private final val MaxLoopInsts = 96
   private final val MaxLoopsPerMethod = 8
-  private final val MaxRceArraysPerLoop = 4
+  private final val MaxRceArraysPerLoop = 6
+  private final val MaxAffineIndexOffset = 1024
 
   final case class PreEncodeSpec(
       encodedId: nir.Local,
@@ -32,19 +35,24 @@ private[scalanative] object HelixLoopVersioning {
       comp: nir.Comp,
       fastLoadId: nir.Local,
       encodedId: nir.Local,
-      rhsIsFastLoad: Boolean = false
+      rhsIsFastLoad: Boolean = false,
+      rhsIsZeroConst: Boolean = false
   )
 
   final case class Result(
       insts: Seq[nir.Inst],
       rewrote: Boolean,
       evacGateBlocks: Set[nir.Local],
+      evacAndMarkingGateBlocks: Set[nir.Local],
       mustNotEvacFastBlocks: Set[nir.Local],
+      mustNotMarkingFastBlocks: Set[nir.Local],
       suppressYieldBackedges: Set[(nir.Local, nir.Local)],
       fastRceArrayLoads: Set[nir.Local],
+      fastRceArrayStores: Set[nir.Local],
       iterationConfinedFastRefLoads: Set[nir.Local],
       fastEqOnlyRefLoads: Set[nir.Local],
-      fastCompressedRawEncLoads: Set[nir.Local],
+      fastCompressedRawEncLoads: Map[nir.Local, nir.Local],
+      fastCompressedRawStores: Map[nir.Local, nir.Local],
       fastSetupPreEncodes: Map[nir.Local, Seq[PreEncodeSpec]],
       fastPreEncodedComparisons: Map[nir.Local, PreEncodedCompSpec]
   )
@@ -55,26 +63,36 @@ private[scalanative] object HelixLoopVersioning {
         insts = insts,
         rewrote = false,
         evacGateBlocks = Set.empty,
+        evacAndMarkingGateBlocks = Set.empty,
         mustNotEvacFastBlocks = Set.empty,
+        mustNotMarkingFastBlocks = Set.empty,
         suppressYieldBackedges = Set.empty,
         fastRceArrayLoads = Set.empty,
+        fastRceArrayStores = Set.empty,
         iterationConfinedFastRefLoads = Set.empty,
         fastEqOnlyRefLoads = Set.empty,
-        fastCompressedRawEncLoads = Set.empty,
+        fastCompressedRawEncLoads = Map.empty,
+        fastCompressedRawStores = Map.empty,
         fastSetupPreEncodes = Map.empty,
         fastPreEncodedComparisons = Map.empty
       )
   }
 
+  private final case class AffineRceArraySpec(
+      arr: nir.Val.Local,
+      maxOffset: Int
+  )
+
   private final case class CountedLoopSpec(
       idxParamPos: Int,
       idxParam: nir.Val.Local,
       boundVal: nir.Val,
+      isIneExit: Boolean,
       headerCopyPrefix: Seq[nir.Inst.Let],
       condLetId: nir.Local,
       bodyNext: nir.Next.Label,
       exitNext: nir.Next.Label,
-      rceArrays: Seq[nir.Val.Local]
+      rceArrays: Seq[AffineRceArraySpec]
   )
 
   private final case class LoopPlan(
@@ -88,15 +106,20 @@ private[scalanative] object HelixLoopVersioning {
       singleExitParams: Seq[nir.Val.Local],
       liveOutVars: IndexedSeq[nir.Val.Local],
       hasLvbLoad: Boolean,
+      needsMarkingZeroGate: Boolean,
       countedOpt: Option[CountedLoopSpec]
-  )
+  ) {
+    def needsAnyBarrierGate: Boolean = hasLvbLoad || needsMarkingZeroGate
+  }
 
   private final case class FastClusterRecord(
+      fastHeaderId: nir.Local,
       blockIds: Set[nir.Local],
       fastSetupLOpt: Option[nir.Local],
       hasMustNotEvac: Boolean,
+      hasMustNotMarking: Boolean,
       fastIdxParamOpt: Option[nir.Local],
-      rceArrayIds: Set[nir.Local],
+      rceArrayMaxOffsets: Map[nir.Local, Int],
       insts: Seq[nir.Inst]
   )
 
@@ -229,6 +252,8 @@ private[scalanative] object HelixLoopVersioning {
             val externalExitIds = mutable.ArrayBuffer.empty[nir.Local]
             val externalExitSet = mutable.Set.empty[nir.Local]
             var hasLvbLoad = false
+            var hasAnyHeapWriteOrCall = false
+            var needsMarkingZeroGate = false
 
             def recordTarget(target: nir.Local, fromPos: Int): Unit = {
               if (bodyIds.contains(target)) {
@@ -271,7 +296,7 @@ private[scalanative] object HelixLoopVersioning {
                     } else {
                       boxScanner.onType(op.resty)
                       boxScanner.onOp(op)
-                      if (!isAllowedPureLoopOp(op, helixLowering)) {
+                      if (!isAllowedLoopOp(op, helixLowering)) {
                         valid = false
                       } else {
                         op match {
@@ -285,6 +310,18 @@ private[scalanative] object HelixLoopVersioning {
                                 !origNullOnly.contains(id)) {
                               hasLvbLoad = true
                             }
+                          case nir.Op.Arraystore(ty, _, _, _) =>
+                            hasAnyHeapWriteOrCall = true
+                            if (helixLowering.wouldRequireMarkingZeroForLoopStore(ty)) {
+                              needsMarkingZeroGate = true
+                            }
+                          case nir.Op.Fieldstore(ty, _, _, _) =>
+                            hasAnyHeapWriteOrCall = true
+                            if (helixLowering.wouldRequireMarkingZeroForLoopStore(ty)) {
+                              needsMarkingZeroGate = true
+                            }
+                          case _: nir.Op.Call =>
+                            hasAnyHeapWriteOrCall = true
                           case _ => ()
                         }
                       }
@@ -358,9 +395,15 @@ private[scalanative] object HelixLoopVersioning {
                     backPreds.toSet,
                     exitIdSet
                   )
+                  // Note on mutating uncounted loops: uncounted loops have no pre-strip RCE
+                  // fallback (`slowHeader` is only entered from `preheaderL` / `outerHeaderL`
+                  // BEFORE a strip begins), so both counted and uncounted mutating loops
+                  // satisfy the non-duplication invariant (`Inv5_WriteNonDuplicationExactness`).
+                  val _ = hasAnyHeapWriteOrCall
                   val shouldRewrite =
-                    if (hasLvbLoad) true
-                    else hasYieldPoints && countedOpt.isDefined
+                    if (hasLvbLoad || needsMarkingZeroGate) true
+                    else
+                      countedOpt.exists(spec => hasYieldPoints || spec.rceArrays.nonEmpty)
 
                   if (shouldRewrite) {
                     claimedBlocks ++= bodyIds
@@ -376,6 +419,7 @@ private[scalanative] object HelixLoopVersioning {
                       singleExitParams = if (exitBlks.size == 1) exitBlks.head.params else Nil,
                       liveOutVars = liveOutBuf.toIndexedSeq,
                       hasLvbLoad = hasLvbLoad,
+                      needsMarkingZeroGate = needsMarkingZeroGate,
                       countedOpt = countedOpt
                     )
                   }
@@ -394,7 +438,9 @@ private[scalanative] object HelixLoopVersioning {
     val forwardRedirect = mutable.Map.empty[(nir.Local, nir.Local), nir.Local]
 
     val evacGateBlocks = mutable.Set.empty[nir.Local]
+    val evacAndMarkingGateBlocks = mutable.Set.empty[nir.Local]
     val mustNotEvacFastBlocks = mutable.Set.empty[nir.Local]
+    val mustNotMarkingFastBlocks = mutable.Set.empty[nir.Local]
     val suppressYieldBackedges = mutable.Set.empty[(nir.Local, nir.Local)]
     val fastClusters = mutable.ArrayBuffer.empty[FastClusterRecord]
     val clusterByHeader = mutable.Map.empty[nir.Local, Seq[nir.Inst]]
@@ -418,6 +464,14 @@ private[scalanative] object HelixLoopVersioning {
         if (hasExitMerge && !isMultiExitMerge)
           plan.singleExitParams.map(p => nir.Val.Local(fresh(), p.ty))
         else Nil
+
+      val markEvac = plan.needsAnyBarrierGate
+      val markMarking = plan.needsMarkingZeroGate
+
+      def markFastBlock(blkId: nir.Local): Unit = {
+        if (markEvac) mustNotEvacFastBlocks += blkId
+        if (markMarking) mustNotMarkingFastBlocks += blkId
+      }
 
       def routeToExit(
           targetExitId: nir.Local,
@@ -584,30 +638,34 @@ private[scalanative] object HelixLoopVersioning {
         buf.conv(nir.Conv.Trunc, nir.Type.Int, end64, nir.Next.None)
       }
 
-      def emitEvacGateBranch(
+      def emitBarrierGateBranch(
           buf: nir.InstructionBuilder,
           blockId: nir.Local,
           slowNext: nir.Next.Label,
           fastNext: nir.Next.Label
       ): Unit = {
-        evacGateBlocks += blockId
+        if (plan.needsMarkingZeroGate) {
+          evacAndMarkingGateBlocks += blockId
+        } else {
+          evacGateBlocks += blockId
+        }
         buf.branch(nir.Val.True, slowNext, fastNext)
       }
 
-      // Emits non-throwing RCE guards (`0 <= curIdx` and `arr != null && endBound <= arr.length`)
-      // branching to `slowFallbackNext` if any check fails, and ending in a clean `fastLaunchL`
-      // block (used for `fastSetupPreEncodes`) that jumps to `fastEntryNext`.
+      // Emits non-throwing RCE guards (`0 <=s curIdx`, `curIdx <s endBound`, and for each array
+      // `arr != null && (endBound64 + maxOffset64 <=s arr.length64)`) strictly BEFORE entering
+      // `fastHeaderId`, branching to `slowFallbackNext` if any guard fails (zero duplicate writes;
+      // 1:1 with Lean 4 `counted_ine_and_affine_strip_rce_bitvec_sound`).
       def emitRceGuardsAndLaunch(
           buf: nir.InstructionBuilder,
-          rceArrays: Seq[nir.Val.Local],
+          rceArrays: Seq[AffineRceArraySpec],
           curIdx: nir.Val,
           endBound: nir.Val,
-          markMustNotEvac: Boolean,
           slowFallbackNext: nir.Next.Label,
           fastEntryNext: nir.Next.Label
       ): nir.Local = {
         val fastLaunchL = fresh()
-        if (markMustNotEvac) mustNotEvacFastBlocks += fastLaunchL
+        markFastBlock(fastLaunchL)
 
         if (rceArrays.nonEmpty) {
           val okLo = buf.comp(
@@ -618,7 +676,7 @@ private[scalanative] object HelixLoopVersioning {
             nir.Next.None
           )
           val okNonEmpty = buf.comp(
-            nir.Comp.Ult,
+            nir.Comp.Slt,
             nir.Type.Int,
             curIdx,
             endBound,
@@ -627,20 +685,19 @@ private[scalanative] object HelixLoopVersioning {
           val okStart =
             buf.bin(nir.Bin.And, nir.Type.Bool, okLo, okNonEmpty, nir.Next.None)
           val firstArrL = fresh()
-          if (markMustNotEvac) mustNotEvacFastBlocks += firstArrL
+          markFastBlock(firstArrL)
           buf.branch(okStart, nir.Next.Label(firstArrL, Nil), slowFallbackNext)
           buf.label(firstArrL, Nil)
 
           var aIdx = 0
           while (aIdx < rceArrays.size) {
-            val arrLocal = rceArrays(aIdx)
+            val rceSpec = rceArrays(aIdx)
+            val arrLocal = rceSpec.arr
             val lenCheckL = fresh()
             val passNextL =
               if (aIdx + 1 < rceArrays.size) fresh() else fastLaunchL
-            if (markMustNotEvac) {
-              mustNotEvacFastBlocks += lenCheckL
-              mustNotEvacFastBlocks += passNextL
-            }
+            markFastBlock(lenCheckL)
+            markFastBlock(passNextL)
             val nonNull = buf.comp(
               nir.Comp.Ine,
               arrLocal.ty,
@@ -652,13 +709,37 @@ private[scalanative] object HelixLoopVersioning {
 
             buf.label(lenCheckL, Nil)
             val arrLen = buf.let(nir.Op.Arraylength(arrLocal), nir.Next.None)
-            val okHi = buf.comp(
-              nir.Comp.Sle,
-              nir.Type.Int,
-              endBound,
-              arrLen,
-              nir.Next.None
-            )
+            val okHi =
+              if (rceSpec.maxOffset == 0) {
+                buf.comp(
+                  nir.Comp.Sle,
+                  nir.Type.Int,
+                  endBound,
+                  arrLen,
+                  nir.Next.None
+                )
+              } else {
+                // Widened 64-bit signed check prevents `Int.MaxValue + maxOffset` wraparound
+                // (Lean 4 `counted_ine_and_affine_strip_rce_bitvec_sound` & Counterexample 7).
+                val end64 =
+                  buf.conv(nir.Conv.Sext, nir.Type.Long, endBound, nir.Next.None)
+                val reqEnd64 = buf.bin(
+                  nir.Bin.Iadd,
+                  nir.Type.Long,
+                  end64,
+                  nir.Val.Long(rceSpec.maxOffset.toLong),
+                  nir.Next.None
+                )
+                val len64 =
+                  buf.conv(nir.Conv.Sext, nir.Type.Long, arrLen, nir.Next.None)
+                buf.comp(
+                  nir.Comp.Sle,
+                  nir.Type.Long,
+                  reqEnd64,
+                  len64,
+                  nir.Next.None
+                )
+              }
             buf.branch(okHi, nir.Next.Label(passNextL, Nil), slowFallbackNext)
             if (passNextL != fastLaunchL) {
               buf.label(passNextL, Nil)
@@ -672,6 +753,33 @@ private[scalanative] object HelixLoopVersioning {
         }
         buf.jump(fastEntryNext)
         fastLaunchL
+      }
+
+      // Emits outer/preheader index check preserving exact `!=` (`isIneExit`) semantics even if
+      // `curIdx > boundVal` on entry (`curIdx == boundVal -> exit`, `curIdx < boundVal -> gateL`,
+      // `curIdx > boundVal -> slowFallbackNext`).
+      def emitCountedEntryCheck(
+          buf: nir.InstructionBuilder,
+          spec: CountedLoopSpec,
+          curIdx: nir.Val,
+          gateNext: nir.Next.Label,
+          exitNext: nir.Next.Label,
+          slowFallbackNext: nir.Next.Label
+      ): Unit = {
+        if (!spec.isIneExit) {
+          val hasMore =
+            buf.comp(nir.Comp.Slt, nir.Type.Int, curIdx, spec.boundVal, nir.Next.None)
+          buf.branch(hasMore, gateNext, exitNext)
+        } else {
+          val ascendCheckL = fresh()
+          val isAtBound =
+            buf.comp(nir.Comp.Ieq, nir.Type.Int, curIdx, spec.boundVal, nir.Next.None)
+          buf.branch(isAtBound, exitNext, nir.Next.Label(ascendCheckL, Nil))
+          buf.label(ascendCheckL, Nil)
+          val canAscend =
+            buf.comp(nir.Comp.Slt, nir.Type.Int, curIdx, spec.boundVal, nir.Next.None)
+          buf.branch(canAscend, gateNext, slowFallbackNext)
+        }
       }
 
       def emitHeaderPrefixCopies(
@@ -692,12 +800,15 @@ private[scalanative] object HelixLoopVersioning {
 
       val buf = new nir.InstructionBuilder()
 
-      if (plan.countedOpt.isDefined && (hasYieldPoints || plan.hasLvbLoad || plan.countedOpt.get.rceArrays.nonEmpty)) {
+      if (plan.countedOpt.isDefined &&
+          (hasYieldPoints || plan.needsAnyBarrierGate || plan.countedOpt.get.rceArrays.nonEmpty)) {
         val spec = plan.countedOpt.get
+        val rceOffsetMap =
+          spec.rceArrays.map(a => a.arr.id -> a.maxOffset).toMap
         if (hasYieldPoints) {
           // -------------------------------------------------------------------
           // Modes 1 & 3a: Multithreaded Counted Strip-Mined Loop (1024 elems/strip)
-          // With non-throwing Strip RCE + optional `evacActive == 0` versioning
+          // With 64-bit Affine Strip RCE + optional `EvacZero` / `EvacAndMarkingZero` gate
           // -------------------------------------------------------------------
           val outerHeaderL = fresh()
           val gateL = fresh()
@@ -712,10 +823,11 @@ private[scalanative] object HelixLoopVersioning {
           val outerByOrig =
             hParams.zip(outerParams).map { case (origP, outP) => origP.id -> outP }.toMap
 
-          val needSlowClone = plan.hasLvbLoad || spec.rceArrays.nonEmpty
+          val needSlowClone =
+            plan.needsAnyBarrierGate || spec.rceArrays.nonEmpty || spec.isIneExit
 
           if (!needSlowClone) {
-            // Pure Mode 1 with no RCE arrays: in-place strip-mining without slow clone
+            // Pure Mode 1 (`Slt` only, zero RCE arrays, zero barrier gate): in-place strip-mining
             val (bMap, lMap) = freshSubstForLoop(
               keepOrigBlockIds = true,
               keepNonLiveOutLets = !hasExitMerge
@@ -765,11 +877,13 @@ private[scalanative] object HelixLoopVersioning {
             )
             bodyInsts.foreach(buf += _)
             fastClusters += FastClusterRecord(
+              fastHeaderId = plan.header.id,
               blockIds = plan.bodyIds,
               fastSetupLOpt = None,
               hasMustNotEvac = false,
+              hasMustNotMarking = false,
               fastIdxParamOpt = Some(lMap(spec.idxParam.id).id),
-              rceArrayIds = Set.empty,
+              rceArrayMaxOffsets = Map.empty,
               insts = bodyInsts
             )
 
@@ -779,7 +893,7 @@ private[scalanative] object HelixLoopVersioning {
 
             emitExitMergeBlock(buf)
           } else {
-            // Mode 1+RCE or Mode 3a (LVB + RCE): 2-way fast/slow with 1024-elem strips
+            // Mode 1+RCE or Mode 3a (Barrier Gate + RCE): 2-way fast/slow with 1024-elem strips
             val (fastBMap, fastLMap) =
               freshSubstForLoop(keepOrigBlockIds = false, keepNonLiveOutLets = false)
             val (slowBMap, slowLMap) = freshSubstForLoop(
@@ -787,31 +901,30 @@ private[scalanative] object HelixLoopVersioning {
               keepNonLiveOutLets = !hasExitMerge
             )
             val fastHeaderId = fastBMap(plan.header.id)
-            if (plan.hasLvbLoad) {
-              mustNotEvacFastBlocks += fastCalcL
-              fastBMap.values.foreach(mustNotEvacFastBlocks += _)
-            }
+            markFastBlock(fastCalcL)
+            fastBMap.values.foreach(markFastBlock)
             plan.backPreds.foreach { bp =>
               suppressYieldBackedges += ((fastBMap(bp), fastHeaderId))
             }
 
             buf.label(outerHeaderL, outerParams)
             val outerIdx = outerParams(spec.idxParamPos)
-            val hasMore =
-              buf.comp(nir.Comp.Slt, nir.Type.Int, outerIdx, spec.boundVal, nir.Next.None)
             val outerExitArgs = spec.exitNext.args.map {
               case nir.Val.Local(id, _) if outerByOrig.contains(id) => outerByOrig(id)
               case other                                            => other
             }
-            buf.branch(
-              hasMore,
-              nir.Next.Label(gateL, Nil),
-              routeToExit(spec.exitNext.id, outerExitArgs, id => outerByOrig(id))
+            emitCountedEntryCheck(
+              buf = buf,
+              spec = spec,
+              curIdx = outerIdx,
+              gateNext = nir.Next.Label(gateL, Nil),
+              exitNext = routeToExit(spec.exitNext.id, outerExitArgs, id => outerByOrig(id)),
+              slowFallbackNext = nir.Next.Label(plan.header.id, outerParams)
             )
 
             buf.label(gateL, Nil)
-            if (plan.hasLvbLoad) {
-              emitEvacGateBranch(
+            if (plan.needsAnyBarrierGate) {
+              emitBarrierGateBranch(
                 buf,
                 gateL,
                 nir.Next.Label(plan.header.id, outerParams),
@@ -828,7 +941,6 @@ private[scalanative] object HelixLoopVersioning {
               rceArrays = spec.rceArrays,
               curIdx = outerIdx,
               endBound = stripEnd,
-              markMustNotEvac = plan.hasLvbLoad,
               slowFallbackNext = nir.Next.Label(plan.header.id, outerParams),
               fastEntryNext = nir.Next.Label(fastHeaderId, outerParams)
             )
@@ -862,11 +974,13 @@ private[scalanative] object HelixLoopVersioning {
             )
             fastInsts.foreach(buf += _)
             fastClusters += FastClusterRecord(
+              fastHeaderId = fastHeaderId,
               blockIds = fastBMap.values.toSet,
-              fastSetupLOpt = if (plan.hasLvbLoad) Some(fastLaunchL) else None,
-              hasMustNotEvac = plan.hasLvbLoad,
+              fastSetupLOpt = if (plan.needsAnyBarrierGate) Some(fastLaunchL) else None,
+              hasMustNotEvac = markEvac,
+              hasMustNotMarking = markMarking,
               fastIdxParamOpt = Some(fastLMap(spec.idxParam.id).id),
-              rceArrayIds = spec.rceArrays.map(_.id).toSet,
+              rceArrayMaxOffsets = rceOffsetMap,
               insts = fastInsts
             )
 
@@ -886,7 +1000,7 @@ private[scalanative] object HelixLoopVersioning {
           }
         } else {
           // -------------------------------------------------------------------
-          // Mode 2 (Counted ST): Single-Threaded 2-Way Barriers-Free + RCE
+          // Mode 2 (Counted ST): Single-Threaded 2-Way Barriers-Free + Affine RCE
           // -------------------------------------------------------------------
           val preheaderL = fresh()
           val gateL = fresh()
@@ -905,30 +1019,28 @@ private[scalanative] object HelixLoopVersioning {
             keepNonLiveOutLets = !hasExitMerge
           )
           val fastHeaderId = fastBMap(plan.header.id)
-
-          if (plan.hasLvbLoad) {
-            fastBMap.values.foreach(mustNotEvacFastBlocks += _)
-          }
+          fastBMap.values.foreach(markFastBlock)
 
           buf.label(preheaderL, entryParams)
           val initIdx = entryParams(spec.idxParamPos)
-          val hasMore =
-            buf.comp(nir.Comp.Slt, nir.Type.Int, initIdx, spec.boundVal, nir.Next.None)
           val initExitArgs = spec.exitNext.args.map {
             case nir.Val.Local(id, _) if entryByOrig.contains(id) => entryByOrig(id)
             case other                                            => other
           }
-          buf.branch(
-            hasMore,
-            nir.Next.Label(gateL, Nil),
-            routeToExit(spec.exitNext.id, initExitArgs, id => entryByOrig(id))
+          emitCountedEntryCheck(
+            buf = buf,
+            spec = spec,
+            curIdx = initIdx,
+            gateNext = nir.Next.Label(gateL, Nil),
+            exitNext = routeToExit(spec.exitNext.id, initExitArgs, id => entryByOrig(id)),
+            slowFallbackNext = nir.Next.Label(plan.header.id, entryParams)
           )
 
           buf.label(gateL, Nil)
           val rceStartL = fresh()
-          if (plan.hasLvbLoad) {
-            mustNotEvacFastBlocks += rceStartL
-            emitEvacGateBranch(
+          if (plan.needsAnyBarrierGate) {
+            markFastBlock(rceStartL)
+            emitBarrierGateBranch(
               buf,
               gateL,
               nir.Next.Label(plan.header.id, entryParams),
@@ -944,7 +1056,6 @@ private[scalanative] object HelixLoopVersioning {
             rceArrays = spec.rceArrays,
             curIdx = initIdx,
             endBound = spec.boundVal,
-            markMustNotEvac = plan.hasLvbLoad,
             slowFallbackNext = nir.Next.Label(plan.header.id, entryParams),
             fastEntryNext = nir.Next.Label(fastHeaderId, entryParams)
           )
@@ -957,11 +1068,13 @@ private[scalanative] object HelixLoopVersioning {
           )
           fastInsts.foreach(buf += _)
           fastClusters += FastClusterRecord(
+            fastHeaderId = fastHeaderId,
             blockIds = fastBMap.values.toSet,
-            fastSetupLOpt = if (plan.hasLvbLoad) Some(fastLaunchL) else None,
-            hasMustNotEvac = plan.hasLvbLoad,
+            fastSetupLOpt = if (plan.needsAnyBarrierGate) Some(fastLaunchL) else None,
+            hasMustNotEvac = markEvac,
+            hasMustNotMarking = markMarking,
             fastIdxParamOpt = Some(fastLMap(spec.idxParam.id).id),
-            rceArrayIds = spec.rceArrays.map(_.id).toSet,
+            rceArrayMaxOffsets = rceOffsetMap,
             insts = fastInsts
           )
 
@@ -975,7 +1088,7 @@ private[scalanative] object HelixLoopVersioning {
 
           emitExitMergeBlock(buf)
         }
-      } else if (plan.hasLvbLoad && !hasYieldPoints) {
+      } else if (plan.needsAnyBarrierGate && !hasYieldPoints) {
         // ---------------------------------------------------------------------
         // Mode 2 (Uncounted ST): Single-Threaded 2-Way Barriers-Free Versioning
         // ---------------------------------------------------------------------
@@ -994,11 +1107,11 @@ private[scalanative] object HelixLoopVersioning {
         )
         val fastHeaderId = fastBMap(plan.header.id)
 
-        mustNotEvacFastBlocks += fastSetupL
-        fastBMap.values.foreach(mustNotEvacFastBlocks += _)
+        markFastBlock(fastSetupL)
+        fastBMap.values.foreach(markFastBlock)
 
         buf.label(preheaderL, entryParams)
-        emitEvacGateBranch(
+        emitBarrierGateBranch(
           buf,
           preheaderL,
           nir.Next.Label(plan.header.id, entryParams),
@@ -1016,11 +1129,13 @@ private[scalanative] object HelixLoopVersioning {
         )
         fastInsts.foreach(buf += _)
         fastClusters += FastClusterRecord(
+          fastHeaderId = fastHeaderId,
           blockIds = fastBMap.values.toSet,
           fastSetupLOpt = Some(fastSetupL),
-          hasMustNotEvac = true,
+          hasMustNotEvac = markEvac,
+          hasMustNotMarking = markMarking,
           fastIdxParamOpt = None,
-          rceArrayIds = Set.empty,
+          rceArrayMaxOffsets = Map.empty,
           insts = fastInsts
         )
 
@@ -1056,13 +1171,13 @@ private[scalanative] object HelixLoopVersioning {
         val fastHeaderId = fastBMap(plan.header.id)
         val remParam = nir.Val.Local(fresh(), nir.Type.Int)
 
-        mustNotEvacFastBlocks += fastSetupL
-        mustNotEvacFastBlocks += fastLatchL
-        fastBMap.values.foreach(mustNotEvacFastBlocks += _)
+        markFastBlock(fastSetupL)
+        markFastBlock(fastLatchL)
+        fastBMap.values.foreach(markFastBlock)
         suppressYieldBackedges += ((fastLatchL, fastHeaderId))
 
         buf.label(outerHeaderL, outerParams)
-        emitEvacGateBranch(
+        emitBarrierGateBranch(
           buf,
           outerHeaderL,
           nir.Next.Label(plan.header.id, outerParams),
@@ -1103,11 +1218,13 @@ private[scalanative] object HelixLoopVersioning {
         )
 
         fastClusters += FastClusterRecord(
+          fastHeaderId = fastHeaderId,
           blockIds = fastBMap.values.toSet + fastLatchL,
           fastSetupLOpt = Some(fastSetupL),
-          hasMustNotEvac = true,
+          hasMustNotEvac = markEvac,
+          hasMustNotMarking = markMarking,
           fastIdxParamOpt = None,
-          rceArrayIds = Set.empty,
+          rceArrayMaxOffsets = Map.empty,
           insts = patchedFastInsts
         )
 
@@ -1160,23 +1277,35 @@ private[scalanative] object HelixLoopVersioning {
 
     val (
       rceArrayLoads,
+      rceArrayStores,
       iterConfinedLoads,
       fastEqOnlyLoads,
       fastRawEncLoads,
+      fastRawStores,
       preEncodeMap,
       preEncodedCompMap
-    ) = analyzeFastBlocks(rewrittenInsts, fastClusters.toSeq, fresh, helixLowering)
+    ) = analyzeFastBlocks(
+      defn.name,
+      rewrittenInsts,
+      fastClusters.toSeq,
+      fresh,
+      helixLowering
+    )
 
     Result(
       insts = rewrittenInsts,
       rewrote = true,
       evacGateBlocks = evacGateBlocks.toSet,
+      evacAndMarkingGateBlocks = evacAndMarkingGateBlocks.toSet,
       mustNotEvacFastBlocks = mustNotEvacFastBlocks.toSet,
+      mustNotMarkingFastBlocks = mustNotMarkingFastBlocks.toSet,
       suppressYieldBackedges = suppressYieldBackedges.toSet,
       fastRceArrayLoads = rceArrayLoads,
+      fastRceArrayStores = rceArrayStores,
       iterationConfinedFastRefLoads = iterConfinedLoads,
       fastEqOnlyRefLoads = fastEqOnlyLoads,
       fastCompressedRawEncLoads = fastRawEncLoads,
+      fastCompressedRawStores = fastRawStores,
       fastSetupPreEncodes = preEncodeMap,
       fastPreEncodedComparisons = preEncodedCompMap
     )
@@ -1235,13 +1364,13 @@ private[scalanative] object HelixLoopVersioning {
     nullUses.filterNot(otherUses.contains).toSet
   }
 
-  private def isAllowedPureLoopOp(
+  private def isAllowedLoopOp(
       op: nir.Op,
       helixLowering: HelixLowering
   ): Boolean =
     op match {
-      case _: nir.Op.Arrayload | _: nir.Op.Fieldload | _: nir.Op.Arraylength | _: nir.Op.Comp | _: nir.Op.Copy | _: nir.Op.Elem | _: nir.Op.Field |
-          _: nir.Op.Extract | _: nir.Op.Insert | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf =>
+      case _: nir.Op.Arrayload | _: nir.Op.Fieldload | _: nir.Op.Arraystore | _: nir.Op.Fieldstore | _: nir.Op.Arraylength | _: nir.Op.Comp | _: nir.Op.Copy |
+          _: nir.Op.Elem | _: nir.Op.Field | _: nir.Op.Extract | _: nir.Op.Insert | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf =>
         true
       case binOp: nir.Op.Bin =>
         binOp.isPure
@@ -1253,6 +1382,14 @@ private[scalanative] object HelixLoopVersioning {
         else true
       case isOp: nir.Op.Is =>
         helixLowering.isSafepointFreeLoopIs(isOp)
+      case asOp: nir.Op.As =>
+        helixLowering.isSafepointFreeLoopAs(asOp)
+      case unboxOp: nir.Op.Unbox =>
+        helixLowering.isSafepointFreeLoopUnbox(unboxOp)
+      case nir.Op.Module(name) =>
+        helixLowering.isConstantModule(name)
+      case nir.Op.Call(_, nir.Val.Global(callee: nir.Global.Member, _), args) =>
+        helixLowering.isLoopSafepointFreeCall(callee, args)
       case _ =>
         false
     }
@@ -1282,6 +1419,40 @@ private[scalanative] object HelixLoopVersioning {
     }
   }
 
+  private def buildAffineIndexOffsetMap(
+      insts: Iterable[nir.Inst],
+      copyRoot: nir.Local => nir.Local,
+      targetIdxRoot: nir.Local
+  ): nir.Val => Option[Int] = {
+    val offsetByLocal = mutable.Map.empty[nir.Local, Int]
+    insts.foreach {
+      case nir.Inst.Let(
+            id,
+            nir.Op.Bin(nir.Bin.Iadd, nir.Type.Int, l, r),
+            nir.Next.None
+          ) =>
+        val offOpt = (l, r) match {
+          case (nir.Val.Local(lid, nir.Type.Int), nir.Val.Int(c)) if c >= 0 && c <= MaxAffineIndexOffset && copyRoot(lid) == targetIdxRoot =>
+            Some(c)
+          case (nir.Val.Int(c), nir.Val.Local(rid, nir.Type.Int)) if c >= 0 && c <= MaxAffineIndexOffset && copyRoot(rid) == targetIdxRoot =>
+            Some(c)
+          case _ =>
+            None
+        }
+        offOpt.foreach(c => offsetByLocal(id) = c)
+      case _ => ()
+    }
+    (v: nir.Val) =>
+      v match {
+        case nir.Val.Local(iId, nir.Type.Int) =>
+          val r = copyRoot(iId)
+          if (r == targetIdxRoot) Some(0)
+          else offsetByLocal.get(r).orElse(offsetByLocal.get(iId))
+        case _ =>
+          None
+      }
+  }
+
   private def detectCountedIntPlusOne(
       header: Block,
       bodyBlocks: IndexedSeq[Block],
@@ -1289,8 +1460,6 @@ private[scalanative] object HelixLoopVersioning {
       backPreds: Set[Block],
       exitIdSet: Set[nir.Local]
   ): Option[CountedLoopSpec] = {
-    // Allow 0 or more leading `Let(_, Op.Copy(_), Next.None)` debug/SSA copies
-    // before `[Let(cid, Comp(..., Int, ...)), If(cid, ...)]`.
     if (header.insts.size < 2) return None
     val prefixInsts = header.insts.slice(0, header.insts.size - 2)
     val prefixCopies = mutable.ArrayBuffer.empty[nir.Inst.Let]
@@ -1327,25 +1496,37 @@ private[scalanative] object HelixLoopVersioning {
     val normLhs = resolveVal(lhs)
     val normRhs = resolveVal(rhs)
 
-    val extractedOpt: Option[(nir.Local, nir.Val, nir.Next.Label, nir.Next.Label)] =
+    val extractedOpt: Option[(nir.Local, nir.Val, Boolean, nir.Next.Label, nir.Next.Label)] =
       (comp, normLhs, normRhs) match {
         case (nir.Comp.Slt, nir.Val.Local(idxId, nir.Type.Int), bVal)
             if bodyIds.contains(thenNext.id) && thenNext.id != header.id && exitIdSet.contains(elseNext.id) =>
-          Some((idxId, bVal, thenNext, elseNext))
+          Some((idxId, bVal, false, thenNext, elseNext))
         case (nir.Comp.Sge, nir.Val.Local(idxId, nir.Type.Int), bVal)
             if exitIdSet.contains(thenNext.id) && bodyIds.contains(elseNext.id) && elseNext.id != header.id =>
-          Some((idxId, bVal, elseNext, thenNext))
+          Some((idxId, bVal, false, elseNext, thenNext))
         case (nir.Comp.Sgt, bVal, nir.Val.Local(idxId, nir.Type.Int))
             if bodyIds.contains(thenNext.id) && thenNext.id != header.id && exitIdSet.contains(elseNext.id) =>
-          Some((idxId, bVal, thenNext, elseNext))
+          Some((idxId, bVal, false, thenNext, elseNext))
         case (nir.Comp.Sle, bVal, nir.Val.Local(idxId, nir.Type.Int))
             if exitIdSet.contains(thenNext.id) && bodyIds.contains(elseNext.id) && elseNext.id != header.id =>
-          Some((idxId, bVal, elseNext, thenNext))
+          Some((idxId, bVal, false, elseNext, thenNext))
+        case (nir.Comp.Ine, nir.Val.Local(idxId, nir.Type.Int), bVal)
+            if bodyIds.contains(thenNext.id) && thenNext.id != header.id && exitIdSet.contains(elseNext.id) =>
+          Some((idxId, bVal, true, thenNext, elseNext))
+        case (nir.Comp.Ine, bVal, nir.Val.Local(idxId, nir.Type.Int))
+            if bodyIds.contains(thenNext.id) && thenNext.id != header.id && exitIdSet.contains(elseNext.id) =>
+          Some((idxId, bVal, true, thenNext, elseNext))
+        case (nir.Comp.Ieq, nir.Val.Local(idxId, nir.Type.Int), bVal)
+            if exitIdSet.contains(thenNext.id) && bodyIds.contains(elseNext.id) && elseNext.id != header.id =>
+          Some((idxId, bVal, true, elseNext, thenNext))
+        case (nir.Comp.Ieq, bVal, nir.Val.Local(idxId, nir.Type.Int))
+            if exitIdSet.contains(thenNext.id) && bodyIds.contains(elseNext.id) && elseNext.id != header.id =>
+          Some((idxId, bVal, true, elseNext, thenNext))
         case _ =>
           None
       }
     if (extractedOpt.isEmpty) return None
-    val (idxId, boundVal, bodyNext, exitNext) = extractedOpt.get
+    val (idxId, boundVal, isIneExit, bodyNext, exitNext) = extractedOpt.get
 
     val idxPos = header.params.indexWhere(_.id == idxId)
     if (idxPos < 0) return None
@@ -1366,11 +1547,6 @@ private[scalanative] object HelixLoopVersioning {
     }
     if (!boundIsInvariant) return None
 
-    // Early exits from `bodyBlocks.tail` (such as `indexOf`, `contains`, `exists`,
-    // and `Arrays.equals`) jump directly to their external exit target via
-    // `onExitEdge`, while `fastHeaderId`'s `inStrip == false` branch routes only
-    // completed 1024-element strips (`curIdx == stripEnd`, preserved by
-    // `allBackedgesPlusOne` below) to `stripRefillL -> outerHeaderL`.
     val allBodyTerminatorsValid = bodyBlocks.tail.forall { b =>
       b.insts.lastOption.exists {
         case nir.Inst.Jump(_: nir.Next.Label)                     => true
@@ -1420,40 +1596,168 @@ private[scalanative] object HelixLoopVersioning {
     }
     if (!allBackedgesPlusOne) return None
 
-    // Collect loop-invariant arrays indexed by `idxParam` for non-throwing strip RCE.
-    val rceArrBuf = mutable.ArrayBuffer.empty[nir.Val.Local]
-    val seenArrIds = mutable.Set.empty[nir.Local]
+    // Collect loop-invariant arrays indexed by `idxParam + c` (`0 <= c <= 1024`) across BOTH
+    // `Arrayload` and `Arraystore` for pre-strip non-throwing 64-bit widened RCE.
+    // When the same array is accessed at multiple distinct offsets in the same loop (e.g.,
+    // sliding-window stencil `arr(i) eq arr(i + 1)` with `{0, 1}`), RCE-ing both offsets into
+    // one unconditional block triggers LLVM `LoopLoadElimination` to forward `arr(i + 1)` into a
+    // loop-carried `FirstOrderRecurrence` scalar phi (`2x shufps` cross-lane vector dependency),
+    // regressing LLVM `IndVarSimplify` + `LoopVectorize`'s zero-recurrence dual-`movdqu` SIMD loop.
+    // Therefore:
+    //   - Single uniform offset `{c}` (`0 <= c <= 1024`): RCE with `maxOffset = c`.
+    //   - Multi-offset `{0, c, ...}` containing `0`: RCE only offset `0` (`maxOffset = 0`).
+    //   - Multi-offset `{c1, c2, ...}` without `0`: omit straight-line multi-offset RCE.
+    val affineOffsetOf =
+      buildAffineIndexOffsetMap(bodyBlocks.flatMap(_.insts), copyRoot, idxId)
+    val rceOrder = mutable.ArrayBuffer.empty[nir.Val.Local]
+    val rceOffsetsById = mutable.Map.empty[nir.Local, mutable.Set[Int]]
+
+    def recordRceAccess(arrVal: nir.Val, idxVal: nir.Val): Unit =
+      arrVal match {
+        case arrLocal @ nir.Val.Local(arrId, _) if !loopDefinedIds.contains(arrId) =>
+          val canonArrId = copyRoot(arrId)
+          if (!loopDefinedIds.contains(canonArrId)) {
+            affineOffsetOf(idxVal).foreach { off =>
+              val canonLocal =
+                if (canonArrId == arrId) arrLocal
+                else nir.Val.Local(canonArrId, arrLocal.ty)
+              rceOffsetsById.get(canonArrId) match {
+                case Some(offs) =>
+                  offs += off
+                case None =>
+                  if (rceOrder.size < MaxRceArraysPerLoop) {
+                    rceOrder += canonLocal
+                    rceOffsetsById(canonArrId) = mutable.Set(off)
+                  }
+              }
+            }
+          }
+        case _ => ()
+      }
+
     bodyBlocks.foreach { b =>
       b.insts.foreach {
-        case nir.Inst.Let(
-              _,
-              nir.Op.Arrayload(_, arrLocal @ nir.Val.Local(arrId, _), nir.Val.Local(iId, nir.Type.Int)),
-              nir.Next.None
-            )
-            if rceArrBuf.size < MaxRceArraysPerLoop &&
-              !loopDefinedIds.contains(arrId) &&
-              copyRoot(iId) == idxId &&
-              seenArrIds.add(arrId) =>
-          rceArrBuf += arrLocal
+        case nir.Inst.Let(_, nir.Op.Arrayload(_, arrV, idxV), nir.Next.None) =>
+          recordRceAccess(arrV, idxV)
+        case nir.Inst.Let(_, nir.Op.Arraystore(_, arrV, idxV, _), nir.Next.None) =>
+          recordRceAccess(arrV, idxV)
         case _ => ()
       }
     }
+
+    val rceSpecs = rceOrder.flatMap { a =>
+      val offs = rceOffsetsById(a.id)
+      if (offs.size == 1) Some(AffineRceArraySpec(a, offs.head))
+      else if (offs.contains(0)) Some(AffineRceArraySpec(a, 0))
+      else None
+    }.toSeq
 
     Some(
       CountedLoopSpec(
         idxParamPos = idxPos,
         idxParam = idxParam,
         boundVal = boundVal,
+        isIneExit = isIneExit,
         headerCopyPrefix = prefixCopies.toSeq,
         condLetId = condLetId,
         bodyNext = bodyNext,
         exitNext = exitNext,
-        rceArrays = rceArrBuf.toSeq
+        rceArrays = rceSpecs
       )
     )
   }
 
+  /** Self-contained fail-closed MAY-be-stackalloc provenance pass over `allInsts` (since `HelixLoopVersioning.rewrite` executes before
+   *  `HelixLowering.initMethodAnalysis`).
+   */
+  private def computeMayBeStackallocLocals(allInsts: Seq[nir.Inst]): Set[nir.Local] = {
+    val mayStack = mutable.Set.empty[nir.Local]
+    val labelParams = mutable.Map.empty[nir.Local, Seq[nir.Val.Local]]
+    allInsts.foreach {
+      case nir.Inst.Label(id, params) =>
+        labelParams(id) = params
+        params.foreach { p =>
+          if (p.ty == nir.Type.Ptr) mayStack += p.id
+        }
+      case nir.Inst.Let(id, op, _) =>
+        op match {
+          case _: nir.Op.Stackalloc =>
+            mayStack += id
+          case nir.Op.Conv(conv, _, _) if conv != nir.Conv.Bitcast =>
+            mayStack += id
+          case _ if op.resty == nir.Type.Ptr =>
+            op match {
+              case _: nir.Op.Load | _: nir.Op.AtomicLoad | _: nir.Op.AtomicUpdate | _: nir.Op.Varload | _: nir.Op.Call =>
+                mayStack += id
+              case _ => ()
+            }
+          case _ => ()
+        }
+      case _ => ()
+    }
+    if (mayStack.isEmpty) return Set.empty
+
+    var changed = true
+    var rounds = 0
+    while (changed && rounds < 16) {
+      changed = false
+      rounds += 1
+      def propEdge(next: nir.Next): Unit = next match {
+        case nir.Next.Label(target, args) =>
+          labelParams.get(target).foreach { params =>
+            var i = 0
+            val lim = math.min(args.size, params.size)
+            while (i < lim) {
+              args(i) match {
+                case nir.Val.Local(aid, _) if mayStack.contains(aid) =>
+                  if (mayStack.add(params(i).id)) changed = true
+                case _ => ()
+              }
+              i += 1
+            }
+          }
+        case _ => ()
+      }
+      allInsts.foreach {
+        case nir.Inst.Let(id, op, _) if !mayStack.contains(id) =>
+          val srcOpt: Option[nir.Val] = op match {
+            case nir.Op.Copy(v)                      => Some(v)
+            case nir.Op.Conv(nir.Conv.Bitcast, _, v) => Some(v)
+            case nir.Op.As(_, v)                     => Some(v)
+            case nir.Op.Field(obj, _)                => Some(obj)
+            case nir.Op.Elem(_, ptr, _)              => Some(ptr)
+            case _                                   => None
+          }
+          srcOpt.foreach {
+            case nir.Val.Local(sid, _) if mayStack.contains(sid) =>
+              mayStack += id
+              changed = true
+            case _ => ()
+          }
+        case nir.Inst.Jump(n) =>
+          propEdge(n)
+        case nir.Inst.If(_, tN, eN) =>
+          propEdge(tN)
+          propEdge(eN)
+        case nir.Inst.Switch(_, dN, cases) =>
+          propEdge(dN)
+          cases.foreach {
+            case nir.Next.Case(_, cN) => propEdge(cN)
+            case _                    => ()
+          }
+        case _ => ()
+      }
+    }
+    mayStack.toSet
+  }
+
+  private final case class FastRefLoadMeta(
+      ty: nir.Type,
+      canRawCompressed: Boolean
+  )
+
   private def analyzeFastBlocks(
+      defnName: nir.Global,
       allInsts: Seq[nir.Inst],
       fastClusters: Seq[FastClusterRecord],
       fresh: nir.Fresh,
@@ -1463,59 +1767,107 @@ private[scalanative] object HelixLoopVersioning {
       Set[nir.Local],
       Set[nir.Local],
       Set[nir.Local],
+      Map[nir.Local, nir.Local],
+      Map[nir.Local, nir.Local],
       Map[nir.Local, Seq[PreEncodeSpec]],
       Map[nir.Local, PreEncodedCompSpec]
   ) = {
     if (fastClusters.isEmpty) {
-      return (Set.empty, Set.empty, Set.empty, Set.empty, Map.empty, Map.empty)
+      return (
+        Set.empty,
+        Set.empty,
+        Set.empty,
+        Set.empty,
+        Map.empty,
+        Map.empty,
+        Map.empty,
+        Map.empty
+      )
+    }
+
+    val mayStackLocals = computeMayBeStackallocLocals(allInsts)
+    def isMayStackVal(v: nir.Val): Boolean =
+      v.ty == nir.Type.Ptr || (v match {
+        case nir.Val.Local(id, _) => mayStackLocals.contains(id)
+        case _                    => false
+      })
+
+    val labelParamsMap = mutable.Map.empty[nir.Local, Seq[nir.Val.Local]]
+    allInsts.foreach {
+      case nir.Inst.Label(id, params) => labelParamsMap(id) = params
+      case _                          => ()
     }
 
     val totalValUses = mutable.Map.empty[nir.Local, Int]
-    val usedInCfOrOutsideCluster = mutable.Set.empty[nir.Local]
     val useBlocks = mutable.Map.empty[nir.Local, mutable.Set[nir.Local]]
 
     var curBlkIdOpt: Option[nir.Local] = None
-    var inLetOp = false
     val counter = new nir.Traverse {
       override def onVal(v: nir.Val): Unit = v match {
         case nir.Val.Local(id, _) =>
           totalValUses(id) = totalValUses.getOrElse(id, 0) + 1
-          if (!inLetOp) {
-            usedInCfOrOutsideCluster += id
-          } else {
-            curBlkIdOpt.foreach { bid =>
-              useBlocks.getOrElseUpdate(id, mutable.Set.empty) += bid
-            }
+          curBlkIdOpt.foreach { bid =>
+            useBlocks.getOrElseUpdate(id, mutable.Set.empty) += bid
           }
         case _ => super.onVal(v)
       }
       override def onInst(inst: nir.Inst): Unit = inst match {
         case nir.Inst.Label(id, _) =>
           curBlkIdOpt = Some(id)
-        case nir.Inst.Let(_, op, unw) =>
-          inLetOp = true
-          onOp(op)
-          inLetOp = false
-          onNext(unw)
         case other =>
-          inLetOp = false
           super.onInst(other)
       }
     }
     allInsts.foreach(counter.onInst)
 
     val rceLoads = mutable.Set.empty[nir.Local]
+    val rceStores = mutable.Set.empty[nir.Local]
     val iterConfined = mutable.Set.empty[nir.Local]
     val eqOnly = mutable.Set.empty[nir.Local]
-    val rawEncLoads = mutable.Set.empty[nir.Local]
+    val rawEncLoadMap = mutable.Map.empty[nir.Local, nir.Local]
+    val rawStoreMap = mutable.Map.empty[nir.Local, nir.Local]
     val preEncodes =
       mutable.Map.empty[nir.Local, mutable.ArrayBuffer[PreEncodeSpec]]
+    val preEncDedup =
+      mutable.Map.empty[(nir.Local, nir.Val, nir.Type), nir.Local]
     val preEncComps = mutable.Map.empty[nir.Local, PreEncodedCompSpec]
+
+    def getOrCreatePreEncode(
+        setupL: nir.Local,
+        targetVal: nir.Val,
+        slotTy: nir.Type
+    ): nir.Local =
+      preEncDedup.getOrElseUpdate(
+        (setupL, targetVal, slotTy), {
+          val encId = fresh()
+          preEncodes.getOrElseUpdate(setupL, mutable.ArrayBuffer.empty) +=
+            PreEncodeSpec(encId, targetVal, slotTy)
+          encId
+        }
+      )
+
+    def getOrCreateRawLoadEncId(loadId: nir.Local): nir.Local =
+      rawEncLoadMap.getOrElseUpdate(loadId, fresh())
 
     fastClusters.foreach { rec =>
       val clusterCopyRoot = buildCopyAliasResolver(rec.insts)
+      val affineOffsetOpt: Option[nir.Val => Option[Int]] =
+        rec.fastIdxParamOpt.map(fIdx => buildAffineIndexOffsetMap(rec.insts, clusterCopyRoot, fIdx))
       val clusterDefinedIds = mutable.Set.empty[nir.Local]
-      val loadTypes = mutable.Map.empty[nir.Local, (nir.Type, Boolean)]
+      val loadMeta = mutable.Map.empty[nir.Local, FastRefLoadMeta]
+
+      def isRceVerifiedAccess(arrVal: nir.Val, idxVal: nir.Val): Boolean =
+        if (rec.rceArrayMaxOffsets.isEmpty || affineOffsetOpt.isEmpty) false
+        else
+          arrVal match {
+            case nir.Val.Local(arrId, _) =>
+              rec.rceArrayMaxOffsets.get(clusterCopyRoot(arrId)) match {
+                case Some(maxOff) =>
+                  affineOffsetOpt.get(idxVal).exists(off => off >= 0 && off <= maxOff)
+                case None => false
+              }
+            case _ => false
+          }
 
       rec.insts.foreach {
         case nir.Inst.Label(_, params) =>
@@ -1524,38 +1876,208 @@ private[scalanative] object HelixLoopVersioning {
           clusterDefinedIds += id
           op match {
             case nir.Op.Arrayload(ty, arrVal, idxVal) =>
-              if (rec.fastIdxParamOpt.isDefined && rec.rceArrayIds.nonEmpty) {
-                (arrVal, idxVal) match {
-                  case (
-                        nir.Val.Local(arrId, _),
-                        nir.Val.Local(iId, nir.Type.Int)
-                      )
-                      if rec.rceArrayIds.contains(clusterCopyRoot(arrId)) &&
-                        clusterCopyRoot(iId) == rec.fastIdxParamOpt.get =>
-                    rceLoads += id
-                  case _ => ()
-                }
+              if (isRceVerifiedAccess(arrVal, idxVal)) {
+                rceLoads += id
               }
               if (HelixBarriers.isHelixReferenceType(ty)) {
-                loadTypes(id) = (ty, true)
+                val canRaw =
+                  !isMayStackVal(arrVal) &&
+                    helixLowering.canDirectCompareCompressedSlot(ty)
+                loadMeta(id) = FastRefLoadMeta(ty, canRaw)
               }
-            case nir.Op.Fieldload(ty, _, _) if HelixBarriers.isHelixReferenceType(ty) =>
-              loadTypes(id) = (ty, false)
+            case nir.Op.Arraystore(_, arrVal, idxVal, _) =>
+              if (isRceVerifiedAccess(arrVal, idxVal)) {
+                rceStores += id
+              }
+            case nir.Op.Fieldload(ty, objVal, fieldName) if HelixBarriers.isHelixReferenceType(ty) =>
+              val canRaw =
+                !isMayStackVal(objVal) &&
+                  helixLowering.isDirectCompressedFieldSlot(defnName, objVal, fieldName, ty)
+              loadMeta(id) = FastRefLoadMeta(ty, canRaw)
             case _ => ()
           }
         case _ => ()
       }
 
-      if (rec.hasMustNotEvac && rec.fastSetupLOpt.isDefined && loadTypes.nonEmpty) {
+      if (rec.hasMustNotEvac && rec.fastSetupLOpt.isDefined &&
+          (loadMeta.nonEmpty || rec.hasMustNotMarking)) {
         val setupL = rec.fastSetupLOpt.get
-        loadTypes.foreach {
-          case (loadId, _) =>
-            val uBlks = useBlocks.getOrElse(loadId, Set.empty)
-            if (uBlks.nonEmpty &&
-                !usedInCfOrOutsideCluster.contains(loadId) &&
-                uBlks.forall(rec.blockIds.contains)) {
+
+        // Pillar 3: Intra-cluster multi-block control-flow confined `GCHelixPinRefReg` elision.
+        // A compressed reference load in `rec.blockIds` safely elides `GCHelixPinRefReg` iff
+        // its forward SSA + intra-cluster diamond block-parameter closure never escapes
+        // `rec.blockIds`, never loops back into `rec.fastHeaderId` (so it cannot reach
+        // `stripRefillL -> outerHeaderL` safepoints via loop-carried state), and never enters
+        // `Varstore`, raw `Op.Store`, or non-read-only-intrinsic `Op.Call` arguments
+        // (Lean 4 `cluster_confined_pin_elision_sound` & Counterexample 6).
+        if (loadMeta.nonEmpty) {
+          val forwardDeps =
+            mutable.Map.empty[nir.Local, mutable.Set[nir.Local]]
+          val escaped = mutable.Set.empty[nir.Local]
+
+          useBlocks.foreach {
+            case (id, blks) =>
+              if (clusterDefinedIds.contains(id) &&
+                  blks.exists(b => !rec.blockIds.contains(b))) {
+                escaped += id
+              }
+          }
+
+          def checkJumpTarget(next: nir.Next): Unit = next match {
+            case nir.Next.Label(target, args) =>
+              val staysSingleIterInCluster =
+                rec.blockIds.contains(target) && target != rec.fastHeaderId
+              if (staysSingleIterInCluster) {
+                labelParamsMap.get(target).foreach { params =>
+                  var i = 0
+                  val lim = math.min(args.size, params.size)
+                  while (i < lim) {
+                    args(i) match {
+                      case nir.Val.Local(aid, _) =>
+                        forwardDeps
+                          .getOrElseUpdate(aid, mutable.Set.empty) += params(i).id
+                      case _ => ()
+                    }
+                    i += 1
+                  }
+                }
+              } else {
+                args.foreach {
+                  case nir.Val.Local(aid, _) => escaped += aid
+                  case _                     => ()
+                }
+              }
+            case other =>
+              val escTrav = new nir.Traverse {
+                override def onVal(v: nir.Val): Unit = v match {
+                  case nir.Val.Local(aid, _) => escaped += aid
+                  case _                     => super.onVal(v)
+                }
+              }
+              escTrav.onNext(other)
+          }
+
+          rec.insts.foreach {
+            case _: nir.Inst.Label            => ()
+            case nir.Inst.Let(dstId, op, unw) =>
+              if (unw != nir.Next.None) checkJumpTarget(unw)
+              op match {
+                case nir.Op.Copy(nir.Val.Local(sid, _)) =>
+                  forwardDeps.getOrElseUpdate(sid, mutable.Set.empty) += dstId
+                case nir.Op.Conv(_, _, nir.Val.Local(sid, _)) =>
+                  forwardDeps.getOrElseUpdate(sid, mutable.Set.empty) += dstId
+                case nir.Op.As(_, nir.Val.Local(sid, _)) =>
+                  forwardDeps.getOrElseUpdate(sid, mutable.Set.empty) += dstId
+                case nir.Op.Varstore(_, nir.Val.Local(sid, _)) =>
+                  escaped += sid
+                case nir.Op.Store(_, _, nir.Val.Local(sid, _), _, _) =>
+                  escaped += sid
+                case nir.Op.Call(_, ptr, args) =>
+                  val isRoIntrinsic = ptr match {
+                    case nir.Val.Global(callee: nir.Global.Member, _) =>
+                      helixLowering.isReadOnlyIntrinsicForPinElision(callee)
+                    case _ => false
+                  }
+                  if (!isRoIntrinsic) {
+                    args.foreach {
+                      case nir.Val.Local(aid, _) => escaped += aid
+                      case _                     => ()
+                    }
+                  }
+                case _ => ()
+              }
+            case nir.Inst.Jump(n) =>
+              checkJumpTarget(n)
+            case nir.Inst.If(_, tN, eN) =>
+              checkJumpTarget(tN)
+              checkJumpTarget(eN)
+            case nir.Inst.Switch(_, dN, cases) =>
+              checkJumpTarget(dN)
+              cases.foreach {
+                case nir.Next.Case(_, cN) => checkJumpTarget(cN)
+                case _                    => ()
+              }
+            case nir.Inst.Ret(v) =>
+              v match {
+                case nir.Val.Local(aid, _) => escaped += aid
+                case _                     => ()
+              }
+            case nir.Inst.Throw(v, unw) =>
+              v match {
+                case nir.Val.Local(aid, _) => escaped += aid
+                case _                     => ()
+              }
+              checkJumpTarget(unw)
+            case _ => ()
+          }
+
+          var prop = true
+          while (prop) {
+            prop = false
+            forwardDeps.foreach {
+              case (src, dsts) =>
+                if (!escaped.contains(src) && dsts.exists(escaped.contains)) {
+                  escaped += src
+                  prop = true
+                }
+            }
+          }
+
+          loadMeta.keysIterator.foreach { loadId =>
+            if (totalValUses.getOrElse(loadId, 0) > 0 && !escaped.contains(loadId)) {
               iterConfined += loadId
             }
+          }
+        }
+
+        // Pillar 2: Unified Raw 32-Bit Compressed Reference Comparisons (`Fieldload` & `Arrayload`
+        // & `null`) + Raw 32-Bit Compressed Slot-to-Slot Transfers & Loop-Invariant Pre-Encoded Stores.
+        val candCompUses = mutable.Map.empty[nir.Local, Int]
+        val candStoreUses = mutable.Map.empty[nir.Local, Int]
+
+        sealed trait PendingRawComp
+        final case class PendingLoadVsLoad(
+            cmpId: nir.Local,
+            comp: nir.Comp,
+            lid: nir.Local,
+            rid: nir.Local
+        ) extends PendingRawComp
+        final case class PendingLoadVsZero(
+            cmpId: nir.Local,
+            comp: nir.Comp,
+            lid: nir.Local
+        ) extends PendingRawComp
+        final case class PendingLoadVsInvariant(
+            cmpId: nir.Local,
+            comp: nir.Comp,
+            lid: nir.Local,
+            invVal: nir.Val,
+            slotTy: nir.Type
+        ) extends PendingRawComp
+
+        final case class PendingLoadToSlotStore(
+            storeLetId: nir.Local,
+            srcLoadId: nir.Local
+        )
+
+        val pendingComps = mutable.ArrayBuffer.empty[PendingRawComp]
+        val pendingLoadStores = mutable.ArrayBuffer.empty[PendingLoadToSlotStore]
+
+        def normalizeLoopInvariantRef(v: nir.Val): Option[nir.Val] = {
+          val norm = v match {
+            case nir.Val.Local(oid, oty) =>
+              val rOid = clusterCopyRoot(oid)
+              if (!clusterDefinedIds.contains(rOid)) nir.Val.Local(rOid, oty)
+              else v
+            case other => other
+          }
+          norm match {
+            case nir.Val.Null | _: nir.Val.Zero => None
+            case nir.Val.Local(oid, _)          =>
+              if (!clusterDefinedIds.contains(oid)) Some(norm) else None
+            case _: nir.Val.Global | _: nir.Val.String => Some(norm)
+            case _                                     => None
+          }
         }
 
         rec.insts.foreach {
@@ -1568,73 +2090,172 @@ private[scalanative] object HelixLoopVersioning {
               case (nir.Val.Local(lid, _), nir.Val.Local(rid, _))
                   if lid != rid &&
                     iterConfined.contains(lid) &&
-                    iterConfined.contains(rid) &&
-                    totalValUses.getOrElse(lid, 0) == 1 &&
-                    totalValUses.getOrElse(rid, 0) == 1 =>
-                val (tyL, isArrL) = loadTypes(lid)
-                val (tyR, isArrR) = loadTypes(rid)
-                eqOnly += lid
-                eqOnly += rid
-                if (isArrL && isArrR &&
-                    helixLowering.canDirectCompareCompressedArrayLoad(tyL) &&
-                    helixLowering.canDirectCompareCompressedArrayLoad(tyR)) {
-                  rawEncLoads += lid
-                  rawEncLoads += rid
-                  preEncComps(cmpId) = PreEncodedCompSpec(comp, lid, rid, rhsIsFastLoad = true)
+                    iterConfined.contains(rid) =>
+                candCompUses(lid) = candCompUses.getOrElse(lid, 0) + 1
+                candCompUses(rid) = candCompUses.getOrElse(rid, 0) + 1
+                if (loadMeta(lid).canRawCompressed && loadMeta(rid).canRawCompressed) {
+                  pendingComps += PendingLoadVsLoad(cmpId, comp, lid, rid)
                 }
               case _ =>
-                val matchOpt: Option[(nir.Local, nir.Val)] = (lhs, rhs) match {
-                  case (nir.Val.Local(lid, _), other)
-                      if iterConfined.contains(lid) &&
-                        totalValUses.getOrElse(lid, 0) == 1 =>
-                    Some((lid, other))
-                  case (other, nir.Val.Local(rid, _))
-                      if iterConfined.contains(rid) &&
-                        totalValUses.getOrElse(rid, 0) == 1 =>
-                    Some((rid, other))
+                val matchOpt: Option[(nir.Local, nir.Val, Boolean)] = (lhs, rhs) match {
+                  case (nir.Val.Local(lid, _), other) if iterConfined.contains(lid) =>
+                    Some((lid, other, false))
+                  case (other, nir.Val.Local(rid, _)) if iterConfined.contains(rid) =>
+                    Some((rid, other, true))
                   case _ =>
                     None
                 }
                 matchOpt.foreach {
-                  case (loadId, otherVal) =>
-                    val (loadTy, isArrLoad) = loadTypes(loadId)
-                    eqOnly += loadId
-                    val normOther = otherVal match {
-                      case nir.Val.Local(oid, oty) =>
-                        val rOid = clusterCopyRoot(oid)
-                        if (!clusterDefinedIds.contains(rOid))
-                          nir.Val.Local(rOid, oty)
-                        else otherVal
-                      case other => other
-                    }
-                    val isNonNullLoopInvariant = normOther match {
-                      case nir.Val.Null | _: nir.Val.Zero        => false
-                      case nir.Val.Local(oid, _)                 => !clusterDefinedIds.contains(oid)
-                      case _: nir.Val.Global | _: nir.Val.String => true
-                      case _                                     => false
-                    }
-                    if (isArrLoad &&
-                        isNonNullLoopInvariant &&
-                        helixLowering.canDirectCompareCompressedArrayLoad(loadTy)) {
-                      val encId = fresh()
-                      rawEncLoads += loadId
-                      preEncodes
-                        .getOrElseUpdate(setupL, mutable.ArrayBuffer.empty) +=
-                        PreEncodeSpec(encId, normOther, loadTy)
-                      preEncComps(cmpId) = PreEncodedCompSpec(comp, loadId, encId)
+                  case (loadId, otherVal, _) =>
+                    candCompUses(loadId) = candCompUses.getOrElse(loadId, 0) + 1
+                    val meta = loadMeta(loadId)
+                    if (meta.canRawCompressed) {
+                      otherVal match {
+                        case nir.Val.Null | _: nir.Val.Zero =>
+                          pendingComps += PendingLoadVsZero(cmpId, comp, loadId)
+                        case _ =>
+                          normalizeLoopInvariantRef(otherVal)
+                            .filter(v => HelixBarriers.isHelixReferenceType(v.ty))
+                            .foreach { invVal =>
+                              pendingComps +=
+                                PendingLoadVsInvariant(cmpId, comp, loadId, invVal, meta.ty)
+                            }
+                      }
                     }
                 }
             }
+
+          case nir.Inst.Let(storeLetId, storeOp, nir.Next.None) if rec.hasMustNotMarking =>
+            val eligibleStoreOpt: Option[(nir.Type, nir.Val, Seq[nir.Val])] = storeOp match {
+              case nir.Op.Arraystore(sTy, dstArr, idxV, storeVal)
+                  if !isMayStackVal(dstArr) &&
+                    helixLowering.canDirectCompareCompressedSlot(sTy) =>
+                Some((sTy, storeVal, Seq(dstArr, idxV)))
+              case nir.Op.Fieldstore(sTy, dstObj, fieldName, storeVal)
+                  if !isMayStackVal(dstObj) &&
+                    helixLowering.isDirectCompressedFieldSlot(defnName, dstObj, fieldName, sTy) =>
+                Some((sTy, storeVal, Seq(dstObj)))
+              case _ =>
+                None
+            }
+            eligibleStoreOpt.foreach {
+              case (storeTy, storeVal, nonValueOperands) =>
+                storeVal match {
+                  case nir.Val.Local(srcId, _)
+                      if iterConfined.contains(srcId) &&
+                        loadMeta(srcId).canRawCompressed &&
+                        !nonValueOperands.exists {
+                          case nir.Val.Local(oid, _) => oid == srcId
+                          case _                     => false
+                        } =>
+                    candStoreUses(srcId) = candStoreUses.getOrElse(srcId, 0) + 1
+                    pendingLoadStores += PendingLoadToSlotStore(storeLetId, srcId)
+                  case _ =>
+                    normalizeLoopInvariantRef(storeVal).foreach { invVal =>
+                      val encId = getOrCreatePreEncode(setupL, invVal, storeTy)
+                      rawStoreMap(storeLetId) = encId
+                    }
+                }
+            }
+
           case _ => ()
+        }
+
+        // Mark `eqOnly` for loads whose EVERY syntactic use in `allInsts` is an `Ieq`/`Ine` comparison.
+        candCompUses.foreach {
+          case (lid, cUses) =>
+            if (cUses > 0 && cUses == totalValUses.getOrElse(lid, 0)) {
+              eqOnly += lid
+            }
+        }
+
+        // A compressed load `lid` is eligible for zero-decode raw 32-bit `i32` lowering iff
+        // 100% of its syntactic occurrences in `allInsts` are rewritten by `pendingComps`
+        // and/or `pendingLoadStores`!
+        val accountedRawUses = mutable.Map.empty[nir.Local, Int]
+        pendingComps.foreach {
+          case PendingLoadVsLoad(_, _, l, r) =>
+            accountedRawUses(l) = accountedRawUses.getOrElse(l, 0) + 1
+            accountedRawUses(r) = accountedRawUses.getOrElse(r, 0) + 1
+          case PendingLoadVsZero(_, _, l) =>
+            accountedRawUses(l) = accountedRawUses.getOrElse(l, 0) + 1
+          case PendingLoadVsInvariant(_, _, l, _, _) =>
+            accountedRawUses(l) = accountedRawUses.getOrElse(l, 0) + 1
+        }
+        pendingLoadStores.foreach { ps =>
+          accountedRawUses(ps.srcLoadId) = accountedRawUses.getOrElse(ps.srcLoadId, 0) + 1
+        }
+
+        def canEmitPureRaw32(lid: nir.Local): Boolean = {
+          val acc = accountedRawUses.getOrElse(lid, 0)
+          acc > 0 && acc == totalValUses.getOrElse(lid, 0)
+        }
+
+        // Fixed-point pruning: if one side of `PendingLoadVsLoad(l, r)` has another non-raw
+        // decoded use, drop `PendingLoadVsLoad(l, r)` so the other side's `accountedRawUses`
+        // stays exact too!
+        var activeComps = pendingComps.toIndexedSeq
+        var activeStores = pendingLoadStores.toIndexedSeq
+        var pruning = true
+        while (pruning) {
+          pruning = false
+          val validRawSet = accountedRawUses.keysIterator.filter(canEmitPureRaw32).toSet
+          val nextComps = activeComps.filter {
+            case PendingLoadVsLoad(_, _, l, r) =>
+              validRawSet.contains(l) && validRawSet.contains(r)
+            case PendingLoadVsZero(_, _, l) =>
+              validRawSet.contains(l)
+            case PendingLoadVsInvariant(_, _, l, _, _) =>
+              validRawSet.contains(l)
+          }
+          val nextStores = activeStores.filter(ps => validRawSet.contains(ps.srcLoadId))
+          if (nextComps.size != activeComps.size || nextStores.size != activeStores.size) {
+            pruning = true
+            activeComps = nextComps
+            activeStores = nextStores
+            accountedRawUses.clear()
+            activeComps.foreach {
+              case PendingLoadVsLoad(_, _, l, r) =>
+                accountedRawUses(l) = accountedRawUses.getOrElse(l, 0) + 1
+                accountedRawUses(r) = accountedRawUses.getOrElse(r, 0) + 1
+              case PendingLoadVsZero(_, _, l) =>
+                accountedRawUses(l) = accountedRawUses.getOrElse(l, 0) + 1
+              case PendingLoadVsInvariant(_, _, l, _, _) =>
+                accountedRawUses(l) = accountedRawUses.getOrElse(l, 0) + 1
+            }
+            activeStores.foreach { ps =>
+              accountedRawUses(ps.srcLoadId) = accountedRawUses.getOrElse(ps.srcLoadId, 0) + 1
+            }
+          }
+        }
+
+        activeComps.foreach {
+          case PendingLoadVsLoad(cmpId, comp, l, r) =>
+            getOrCreateRawLoadEncId(l)
+            getOrCreateRawLoadEncId(r)
+            preEncComps(cmpId) = PreEncodedCompSpec(comp, l, r, rhsIsFastLoad = true)
+          case PendingLoadVsZero(cmpId, comp, l) =>
+            getOrCreateRawLoadEncId(l)
+            preEncComps(cmpId) = PreEncodedCompSpec(comp, l, nir.Local(0), rhsIsZeroConst = true)
+          case PendingLoadVsInvariant(cmpId, comp, l, invVal, slotTy) =>
+            getOrCreateRawLoadEncId(l)
+            val encId = getOrCreatePreEncode(setupL, invVal, slotTy)
+            preEncComps(cmpId) = PreEncodedCompSpec(comp, l, encId)
+        }
+        activeStores.foreach { ps =>
+          val rawEncId = getOrCreateRawLoadEncId(ps.srcLoadId)
+          rawStoreMap(ps.storeLetId) = rawEncId
         }
       }
     }
 
     (
       rceLoads.toSet,
+      rceStores.toSet,
       iterConfined.toSet,
       eqOnly.toSet,
-      rawEncLoads.toSet,
+      rawEncLoadMap.toMap,
+      rawStoreMap.toMap,
       preEncodes.iterator.map { case (k, v) => k -> v.toSeq }.toMap,
       preEncComps.toMap
     )

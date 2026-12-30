@@ -717,6 +717,15 @@ private[scalanative] object Lower {
             implicit val pos: nir.SourcePosition = inst.pos
             val effectiveCond =
               if (platform.useHelixGCBarriers &&
+                  loopVersioning.evacAndMarkingGateBlocks.contains(
+                    currentBlock.id
+                  )) {
+                helixLowering.getOrLoadLoopEvacAndMarkingGateCond(buf)(
+                  fresh,
+                  pos,
+                  lastScopeId
+                )
+              } else if (platform.useHelixGCBarriers &&
                   loopVersioning.evacGateBlocks.contains(currentBlock.id)) {
                 helixLowering.getOrLoadLoopEvacGateCond(buf)(
                   fresh,
@@ -745,8 +754,9 @@ private[scalanative] object Lower {
           case inst @ nir.Inst.Label(id, params) =>
             helixLowering.onBlockExit(currentBlock)
             if (platform.useHelixGCBarriers) {
-              helixLowering.setMustNotEvacFastBlock(
-                loopVersioning.mustNotEvacFastBlocks.contains(id)
+              helixLowering.setLoopFastBlockGates(
+                mustNotEvac = loopVersioning.mustNotEvacFastBlocks.contains(id),
+                mustNotMarking = loopVersioning.mustNotMarkingFastBlocks.contains(id)
               )
             }
             currentBlockPosition = labelPositions(id)
@@ -1052,14 +1062,14 @@ private[scalanative] object Lower {
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit =
       op.resty match {
         case nir.Type.Unit =>
-          genOp(buf, fresh(), op)
+          genOp(buf, fresh(), op, origLetId = Some(n))
           buf.let(n, nir.Op.Copy(unit), unwind)
         case nir.Type.Nothing =>
-          genOp(buf, fresh(), op)
+          genOp(buf, fresh(), op, origLetId = Some(n))
           genUnreachable(buf)
           buf.label(fresh(), Seq(nir.Val.Local(n, op.resty)))
         case _ =>
-          genOp(buf, n, op)
+          genOp(buf, n, op, origLetId = Some(n))
       }
 
     def genThrow(
@@ -1091,7 +1101,8 @@ private[scalanative] object Lower {
     def genOp(
         buf: nir.InstructionBuilder,
         n: nir.Local,
-        op: nir.Op
+        op: nir.Op,
+        origLetId: Option[nir.Local] = None
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       op match {
         case op: nir.Op.Field =>
@@ -1099,7 +1110,7 @@ private[scalanative] object Lower {
         case op: nir.Op.Fieldload =>
           genFieldloadOp(buf, n, op)
         case op: nir.Op.Fieldstore =>
-          genFieldstoreOp(buf, n, op)
+          genFieldstoreOp(buf, n, op, origLetId = origLetId)
         case op: nir.Op.Load =>
           genLoadOp(buf, n, op)
         case op: nir.Op.Store =>
@@ -1185,7 +1196,7 @@ private[scalanative] object Lower {
         case op: nir.Op.Arrayload =>
           genArrayloadOp(buf, n, op)
         case op: nir.Op.Arraystore =>
-          genArraystoreOp(buf, n, op)
+          genArraystoreOp(buf, n, op, origLetId = origLetId)
         case op: nir.Op.AtomicLoad =>
           if (!platform.useHelixGCBarriers ||
               !helixLowering.tryGenAtomicLoadWithBarriers(
@@ -1554,7 +1565,8 @@ private[scalanative] object Lower {
         buf: nir.InstructionBuilder,
         n: nir.Local,
         op: nir.Op.Fieldstore,
-        forceStackAlloc: Boolean = false
+        forceStackAlloc: Boolean = false,
+        origLetId: Option[nir.Local] = None
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId) = {
       val nir.Op.Fieldstore(ty, obj, name, value) = op
       val (ownerCls, field) = name match {
@@ -1576,7 +1588,8 @@ private[scalanative] object Lower {
         isWideRefSlot = meta.usesWideRefFields(ownerCls.name),
         elideHelixSatb = hints.elideSatb,
         elideHelixCardMark = hints.elideCardMark,
-        helixGuaranteedInHeap = hints.guaranteedInHeap
+        helixGuaranteedInHeap = hints.guaranteedInHeap,
+        origStoreLetId = origLetId
       )
       helixLowering.onFieldStoreComplete(hints, name, field, ty, value)
     }
@@ -1677,7 +1690,8 @@ private[scalanative] object Lower {
         isWideRefSlot: Boolean = false,
         elideHelixSatb: Boolean = false,
         elideHelixCardMark: Boolean = false,
-        helixGuaranteedInHeap: Boolean = false
+        helixGuaranteedInHeap: Boolean = false,
+        origStoreLetId: Option[nir.Local] = None
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       op match {
         // Convert synchronized store(bool) into store(byte)
@@ -1742,7 +1756,8 @@ private[scalanative] object Lower {
               guaranteedInHeap = helixGuaranteedInHeap,
               currentDefnName = currentDefn.get.name,
               unwind = unwind,
-              access = access
+              access = access,
+              origStoreLetId = origStoreLetId
             )(fresh.get, srcPosition, scopeId)
           }
       }
@@ -3827,12 +3842,14 @@ private[scalanative] object Lower {
     def genArraystoreOp(
         buf: nir.InstructionBuilder,
         n: nir.Local,
-        op: nir.Op.Arraystore
+        op: nir.Op.Arraystore,
+        origLetId: Option[nir.Local] = None
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       val nir.Op.Arraystore(ty, arr, idx, v) = op
       val value = genVal(buf, v)
 
-      if (!isKnownStaticallyInBounds(arr, idx)) {
+      if (!isKnownStaticallyInBounds(arr, idx) &&
+          !origLetId.exists(helixLowering.isFastRceArrayStore)) {
         val len = fresh()
         genArraylengthOp(buf, len, nir.Op.Arraylength(arr))
         genGuardInBounds(buf, idx, nir.Val.Local(len, nir.Type.Int))
@@ -3847,7 +3864,8 @@ private[scalanative] object Lower {
         nir.Op.Store(ty, elemPtr, value, heapAccessOrder(ty), nir.MemoryAccess.ArrayElement),
         elideHelixSatb = hints.elideSatb,
         elideHelixCardMark = hints.elideCardMark,
-        helixGuaranteedInHeap = hints.guaranteedInHeap
+        helixGuaranteedInHeap = hints.guaranteedInHeap,
+        origStoreLetId = origLetId
       )
     }
 
