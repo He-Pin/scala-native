@@ -412,6 +412,20 @@ class AllocationFastPathTest extends CodeGenSpec {
     )
   }
 
+  // Size has the width of Int there, so extending a length to it is no cast
+  @Test def helixArrayLengthsOn32Bit(): Unit =
+    for (mode <- Seq(Mode.debug, Mode.releaseFast)) {
+      val module = helixIr(
+        _.withMultithreading(false)
+          .withMode(mode)
+          .withTargetTriple("i686-unknown-linux-gnu")
+      )
+      val ints = function(module, "Main$D4ints")
+      assertFalse(ints, ints.contains("zext i32"))
+      if (mode == Mode.releaseFast)
+        assertTrue(ints, ints.contains("scalanative_GC_helix_alloc"))
+    }
+
   @Test def helixBoxedPtrNeverUsesInlineTlab(): Unit = {
     val module = codegen(
       entry = "Main",
