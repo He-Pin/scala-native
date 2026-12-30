@@ -122,11 +122,18 @@ void helix_workerOldWeakProc(HelixHeap *heap) {
                         HelixHeap_RegionIndex(heap, (uintptr_t)refSlot);
                     uint32_t dstRegion =
                         HelixHeap_RegionIndex(heap, (uintptr_t)target);
-                    if (srcRegion != dstRegion) {
-                        HelixCRDT_Record(
-                            &heap->crdt,
-                            HelixHeap_CardIndex(heap, (uintptr_t)refSlot),
-                            dstRegion);
+                    if (srcRegion != dstRegion &&
+                        (HelixRegionState)atomic_load_explicit(
+                            &heap->regions[dstRegion].state,
+                            memory_order_acquire) == HELIX_REGION_OLD) {
+                        if (UNLIKELY(HelixCRDT_Record(
+                                &heap->crdt,
+                                HelixHeap_CardIndex(heap, (uintptr_t)refSlot),
+                                dstRegion))) {
+                            atomic_fetch_add_explicit(&heap->crdtOverflowCards,
+                                                      1ULL,
+                                                      memory_order_relaxed);
+                        }
                     }
                 }
             }
@@ -2300,6 +2307,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     HelixStableRef_MarkRootsSTW(heap);
     HelixVerify_CheckmarkFilterPostInitRootsSTW(heap);
 
+    atomic_store_explicit(&heap->crdtOverflowCards, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&heap->oldGcActive, true, memory_order_release);
     atomic_store_explicit(&heap->oldMarkingActive, true, memory_order_release);
     atomic_store_explicit(

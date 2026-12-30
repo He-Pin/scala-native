@@ -2032,13 +2032,14 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         return t;
     }
     case HELIX_TASK_OLD_BUILD_RSET: {
-        // Roofline-calibrated BW-bound SIMD CRDT scan (4B/card, ~40 GB/s):
-        // bound effective card count strictly by active `[base, min(tams,top))`
-        // cards of scannable non-leaf Old/Humongous regions, stay
-        // single-threaded when <= 524,288 cards (2 MiB CRDT SIMD read = ~50 us,
-        // matching OldMergeCards break-even above OS condvar wakeup latency),
-        // and scale at 262,144 cards (128 MiB) per worker capped at 16 DRAM-BW
-        // threads.
+        // Roofline-calibrated BW-bound SIMD CRDT scan (4B/card, ~40 GB/s) plus
+        // overflow-weighted precise card scans (`HELIX_CRDT_OVERFLOW` = 64x
+        // clean card cost): bound clean cards strictly by active
+        // `[base, min(tams,top))` cards of scannable non-leaf Old/Humongous
+        // regions, stay single-threaded when weighted work <= 524,288 cards
+        // (preserving the exact 2 MiB clean SIMD floor), and ramp smoothly
+        // `1 -> 2 -> 3 -> ...` at 262,144 weighted cards/worker capped at 16
+        // DRAM-BW threads (zero 1 -> 3 discontinuity at 524,289).
         size_t effCards = workUnits;
         uint32_t committed = HelixHeap_CommittedRegions(heap);
         size_t scannableCards =
@@ -2046,11 +2047,23 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         if (scannableCards < effCards) {
             effCards = scannableCards;
         }
-        if (effCards <= 524288U) {
+        uint64_t overflowCards = atomic_load_explicit(&heap->crdtOverflowCards,
+                                                      memory_order_relaxed);
+        if (overflowCards > (uint64_t)effCards) {
+            overflowCards = (uint64_t)effCards;
+        }
+        uint64_t weightedCards =
+            (uint64_t)effCards +
+            overflowCards * (uint64_t)(HELIX_CRDT_OVERFLOW_CARD_WEIGHT - 1U);
+        if (weightedCards <= 524288ULL) {
             return 1;
         }
-        int t = clampUsefulThreads(
-            effCards > 0U ? ((effCards + 262143U) / 262144U) : 1U);
+        uint64_t rampCards = weightedCards - 262144ULL;
+        uint64_t units64 = (rampCards + 262143U) / 262144U;
+        if (units64 > (uint64_t)HELIX_MAX_GC_THREADS) {
+            units64 = (uint64_t)HELIX_MAX_GC_THREADS;
+        }
+        int t = clampUsefulThreads((size_t)units64);
         size_t commBytes = (size_t)committed << heap->regionShift;
         int compactCap = (commBytes <= ((size_t)32U << 20)) ? 2 : 4;
         if (commBytes <= ((size_t)64U << 20) && t > compactCap) {
@@ -2301,6 +2314,11 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
     default:
         return HELIX_MAX_GC_THREADS;
     }
+}
+
+int HelixWorkers_ComputeOldBuildRSetThreadsForTest(HelixHeap *heap,
+                                                   size_t workUnits) {
+    return maxUsefulThreadsForTask(heap, HELIX_TASK_OLD_BUILD_RSET, workUnits);
 }
 
 static const char *helix_taskName(HelixWorkerTask task) {

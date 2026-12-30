@@ -17808,3 +17808,279 @@ NOINLINE void test_live_container_cpu_bidirectional_scaling(void) {
            "hostPerfCoreCount recovery, spawn cooldown reset, EnterChasingMode "
            "scale-down cap & env overrides OK)\n");
 }
+
+static HelixAtomicRef_t test141HolderRoot = 0U;
+static HelixAtomicRef_t test141KeepRoots[12] = {0U};
+
+// Test 141: CRDT Post-Resolve Non-OLD Filtering & Overflow-Weighted
+// `OLD_BUILD_RSET` Parallelism + Honest Skew Metrics (Proposal 3).
+NOINLINE void test_crdt_non_old_filter_and_overflow_build_rset(void) {
+    printf("  [Test 141] CRDT non-OLD filter, single-transition overflow "
+           "counting, smooth BuildRSet scaling & RSet equivalence...\n");
+
+    // 1. Direct `HelixCRDT_Record` single-transition exactness (no double-
+    //    counting on already-overflowed or >= 65534-region cards).
+    {
+        _Atomic(uint32_t) rawEntries[8];
+        for (int i = 0; i < 8; i++) {
+            atomic_init(&rawEntries[i], 0U);
+        }
+        HelixCRDT crdt;
+        HelixCRDT_Init(&crdt, rawEntries, 8U);
+        assert(!HelixCRDT_Record(&crdt, 0U, 10U));
+        assert(!HelixCRDT_Record(&crdt, 0U, 10U)); // dedup lane0
+        assert(!HelixCRDT_Record(&crdt, 0U, 20U));
+        assert(!HelixCRDT_Record(&crdt, 0U, 20U)); // dedup lane1
+        assert(HelixCRDT_Record(&crdt, 0U, 30U));  // unique transition -> OVF
+        assert(HelixCRDT_Load(&crdt, 0U) == HELIX_CRDT_OVERFLOW);
+        assert(!HelixCRDT_Record(&crdt, 0U, 40U)); // already overflowed
+        assert(!HelixCRDT_Record(&crdt, 0U, 50U));
+
+        assert(HelixCRDT_Record(&crdt, 1U, HELIX_CRDT_MAX_REGIONS));
+        assert(HelixCRDT_Load(&crdt, 1U) == HELIX_CRDT_OVERFLOW);
+        assert(!HelixCRDT_Record(&crdt, 1U, HELIX_CRDT_MAX_REGIONS + 7U));
+    }
+
+    // 2. Smooth `OLD_BUILD_RSET` `1 -> 2 -> 3` ramp (zero 1->3 jump at 524,289)
+    //    + clean 524,288 floor preservation + overflow-weighted scaling.
+    {
+        HelixHeap *sim = helixTestAllocZeroedHeap();
+        sim->regionShift = 20U; // 1 MiB regions
+        sim->regionSize = (size_t)1U << 20;
+        sim->numaNodeCount = 1U;
+        atomic_init(&sim->committedRegions, 1024U); // 1 GiB
+        atomic_init(&sim->crdtOverflowCards, 0ULL);
+
+        assert(HelixWorkers_ComputeOldBuildRSetThreadsForTest(sim, 524288U) ==
+               1);
+        assert(HelixWorkers_ComputeOldBuildRSetThreadsForTest(sim, 524289U) ==
+               2);
+        assert(HelixWorkers_ComputeOldBuildRSetThreadsForTest(sim, 786432U) ==
+               2);
+        assert(HelixWorkers_ComputeOldBuildRSetThreadsForTest(sim, 786433U) ==
+               3);
+        assert(HelixWorkers_ComputeOldBuildRSetThreadsForTest(sim, 1048576U) ==
+               3);
+
+        // 131,072 scannable cards with 16,384 overflow cards:
+        // weighted = 131,072 + 16,384 * 63 = 1,163,264 -> 4 workers!
+        atomic_store_explicit(&sim->crdtOverflowCards, 16384ULL,
+                              memory_order_relaxed);
+        assert(HelixWorkers_ComputeOldBuildRSetThreadsForTest(sim, 131072U) ==
+               4);
+
+        // Clamping: overflowCards > effCards never exceeds effCards * 64.
+        atomic_store_explicit(&sim->crdtOverflowCards, 999999ULL,
+                              memory_order_relaxed);
+        assert(HelixWorkers_ComputeOldBuildRSetThreadsForTest(sim, 1000U) == 1);
+        free(sim);
+    }
+
+    // 3. End-to-end live Old GC verification on `helixHeap`:
+    //    (a) 1 Old card holding 2 Old refs + 3 Humongous refs + 1 Young ref
+    //        MUST NOT overflow CRDT (`crdtOverflowCards == 0`).
+    //    (b) 1 Old card holding 4 distinct Old region targets MUST record
+    //        `crdtOverflowCards >= 1`, preserve all targets across evacuation,
+    //        and keep `OLD_BUILD_RSET` skew metrics within bounds.
+    quiesceBgGcBegin();
+    atomic_store_explicit(&test141HolderRoot, 0U, memory_order_release);
+    for (int i = 0; i < 12; i++) {
+        atomic_store_explicit(&test141KeepRoots[i], 0U, memory_order_release);
+    }
+    HelixHeap_AddCustomRoots(&helixHeap, &test141HolderRoot,
+                             &test141HolderRoot + 1);
+    HelixHeap_AddCustomRoots(&helixHeap, &test141KeepRoots[0],
+                             &test141KeepRoots[12]);
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    // Allocate holder ref array `A` (12 slots = 48..96B) so at least one
+    // 6-slot window (`[0..5]` or `[6..11]`) lies strictly inside a single 512B
+    // card even after Old evacuation.
+    ArrayHeader *holder = NULL;
+    for (int tries = 0; tries < 8; tries++) {
+        ArrayHeader *cand = (ArrayHeader *)scalanative_GC_alloc_array(
+            objArrayRtti, 12U, sizeof(HelixRef_t));
+        assert(cand != NULL);
+        HelixAtomicRef_t *cs = (HelixAtomicRef_t *)(cand + 1);
+        if (HelixHeap_CardIndex(&helixHeap, (uintptr_t)&cs[0]) ==
+            HelixHeap_CardIndex(&helixHeap, (uintptr_t)&cs[5])) {
+            holder = cand;
+            break;
+        }
+    }
+    assert(holder != NULL);
+    helixStoreRef(&test141HolderRoot, holder);
+
+    // Promote holder + 4 separated Old targets into distinct `HELIX_REGION_OLD`
+    // regions by resetting `activeOldCopyPool` between each promotion.
+    for (int yc = 0; yc < 3; yc++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    for (int k = 0; k < 4; k++) {
+        HelixActivePool_ResetSlots(&helixHeap.activeOldCopyPool);
+        TestNode *tn = allocNode(141000ULL + (uint64_t)k);
+        assert(tn != NULL);
+        helixStoreRef(&test141KeepRoots[k], tn);
+        for (int yc = 0; yc < 3; yc++) {
+            HelixCollector_CollectYoung(&helixHeap, true);
+        }
+        TestNode *promoted = (TestNode *)helixLoadRef(&test141KeepRoots[k]);
+        assert(promoted != NULL);
+        uint32_t rId = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)promoted);
+        assert(atomic_load_explicit(&helixHeap.regions[rId].state,
+                                    memory_order_acquire) == HELIX_REGION_OLD);
+    }
+
+    // Confirm holder is also in OLD; record distinct region IDs.
+    holder = (ArrayHeader *)helixLoadRef(&test141HolderRoot);
+    assert(holder != NULL);
+    uint32_t holderR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)holder);
+    assert(atomic_load_explicit(&helixHeap.regions[holderR].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+
+    // Subtest 3a: Store 2 distinct Old targets + 2 true Humongous byte arrays
+    // (> 4x medium super-region threshold -> `HELIX_REGION_HUMONGOUS_START`) +
+    // 2 fresh Young nodes in distinct `HELIX_REGION_YOUNG` regions into
+    // `holder[0..5]` on the SAME 512B card.
+    const size_t humLen = (helixHeap.regionSize * 4U) + (size_t)1024U;
+    for (int h = 0; h < 2; h++) {
+        ArrayHeader *hum = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, humLen, sizeof(uint8_t));
+        assert(hum != NULL);
+        uint32_t hR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)hum);
+        assert(atomic_load_explicit(&helixHeap.regions[hR].state,
+                                    memory_order_acquire) ==
+               HELIX_REGION_HUMONGOUS_START);
+        ((uint8_t *)(hum + 1))[0] = (uint8_t)(0xA0U + (uint8_t)h);
+        helixStoreRef(&test141KeepRoots[4 + h], hum);
+    }
+    for (int y = 0; y < 2; y++) {
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        TestNode *freshYoung = allocNode(141990ULL + (uint64_t)y);
+        assert(freshYoung != NULL);
+        uint32_t yR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)freshYoung);
+        assert(atomic_load_explicit(&helixHeap.regions[yR].state,
+                                    memory_order_acquire) ==
+               HELIX_REGION_YOUNG);
+        helixStoreRef(&test141KeepRoots[6 + y], freshYoung);
+    }
+
+    holder = (ArrayHeader *)helixLoadRef(&test141HolderRoot);
+    HelixAtomicRef_t *hSlots = (HelixAtomicRef_t *)(holder + 1);
+    helixStoreRef(&hSlots[0], helixLoadRef(&test141KeepRoots[0]));
+    helixStoreRef(&hSlots[1], helixLoadRef(&test141KeepRoots[1]));
+    helixStoreRef(&hSlots[2], helixLoadRef(&test141KeepRoots[4]));
+    helixStoreRef(&hSlots[3], helixLoadRef(&test141KeepRoots[5]));
+    helixStoreRef(&hSlots[4], helixLoadRef(&test141KeepRoots[6]));
+    helixStoreRef(&hSlots[5], helixLoadRef(&test141KeepRoots[7]));
+
+    // Targets 2 & 3 live only in customRoots (off-heap), so only `holder`'s
+    // 6-edge card touches CRDT during 3a. Because the 2 Humongous + 2 Young
+    // edges are filtered out, CRDT MUST see <= 2 Old targets -> 0 overflows!
+    HelixCollector_CollectOld(&helixHeap, true);
+    assert(atomic_load_explicit(&helixHeap.crdtOverflowCards,
+                                memory_order_acquire) == 0ULL);
+
+    holder = (ArrayHeader *)helixLoadRef(&test141HolderRoot);
+    hSlots = (HelixAtomicRef_t *)(holder + 1);
+    verifyNode((TestNode *)helixLoadRef(&hSlots[0]), 141000ULL);
+    verifyNode((TestNode *)helixLoadRef(&hSlots[1]), 141001ULL);
+    for (int h = 0; h < 2; h++) {
+        ArrayHeader *hum = (ArrayHeader *)helixLoadRef(&hSlots[2 + h]);
+        assert(hum != NULL &&
+               ((uint8_t *)(hum + 1))[0] == (uint8_t)(0xA0U + (uint8_t)h));
+    }
+    verifyNode((TestNode *)helixLoadRef(&hSlots[4]), 141990ULL);
+    verifyNode((TestNode *)helixLoadRef(&hSlots[5]), 141991ULL);
+
+    // Subtest 3b: Now ensure 4 targets sit in 4 pairwise-distinct Old regions
+    // (all != holder's region) and point holder[baseSlot..baseSlot+3] (same
+    // 512B card!) at them.
+    uint32_t distinctOldRegions[4];
+    uint32_t distinctCnt = 0U;
+    for (int k = 0; k < 4; k++) {
+        TestNode *t = (TestNode *)helixLoadRef(&test141KeepRoots[k]);
+        uint32_t rId = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)t);
+        bool seen =
+            (rId == HelixHeap_RegionIndex(&helixHeap, (uintptr_t)holder));
+        for (uint32_t j = 0U; j < distinctCnt; j++) {
+            if (distinctOldRegions[j] == rId) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) {
+            HelixMutatorThread_RetireBuffers(currentMutatorThread);
+            HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+            HelixActivePool_ResetSlots(&helixHeap.activeOldCopyPool);
+            TestNode *fresh = allocNode(141000ULL + (uint64_t)k);
+            assert(fresh != NULL);
+            helixStoreRef(&test141KeepRoots[k], fresh);
+            for (int yc = 0; yc < 3; yc++) {
+                HelixCollector_CollectYoung(&helixHeap, true);
+            }
+            t = (TestNode *)helixLoadRef(&test141KeepRoots[k]);
+            rId = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)t);
+        }
+        assert(atomic_load_explicit(&helixHeap.regions[rId].state,
+                                    memory_order_acquire) == HELIX_REGION_OLD);
+        assert(rId != HelixHeap_RegionIndex(&helixHeap, (uintptr_t)holder));
+        for (uint32_t j = 0U; j < distinctCnt; j++) {
+            assert(distinctOldRegions[j] != rId);
+        }
+        distinctOldRegions[distinctCnt++] = rId;
+    }
+
+    holder = (ArrayHeader *)helixLoadRef(&test141HolderRoot);
+    hSlots = (HelixAtomicRef_t *)(holder + 1);
+    size_t baseSlot = (HelixHeap_CardIndex(&helixHeap, (uintptr_t)&hSlots[0]) ==
+                       HelixHeap_CardIndex(&helixHeap, (uintptr_t)&hSlots[3]))
+                          ? 0U
+                          : 6U;
+    assert(HelixHeap_CardIndex(&helixHeap, (uintptr_t)&hSlots[baseSlot]) ==
+           HelixHeap_CardIndex(&helixHeap, (uintptr_t)&hSlots[baseSlot + 3U]));
+    for (size_t i = 0U; i < 12U; i++) {
+        helixStoreRef(&hSlots[i], NULL);
+    }
+    for (int k = 0; k < 4; k++) {
+        helixStoreRef(&hSlots[baseSlot + (size_t)k],
+                      helixLoadRef(&test141KeepRoots[k]));
+    }
+
+    HelixCollector_CollectOld(&helixHeap, true);
+    assert(atomic_load_explicit(&helixHeap.crdtOverflowCards,
+                                memory_order_acquire) >= 1ULL);
+    uint32_t rsetWorkIF = atomic_load_explicit(
+        &helixHeap.taskSkewReports[HELIX_TASK_OLD_BUILD_RSET]
+             .lastWorkImbalancePermille,
+        memory_order_acquire);
+    uint32_t rsetBytesIF = atomic_load_explicit(
+        &helixHeap.taskSkewReports[HELIX_TASK_OLD_BUILD_RSET]
+             .lastBytesImbalancePermille,
+        memory_order_acquire);
+    assert(rsetWorkIF <= 2500U && rsetBytesIF <= 2500U);
+
+    holder = (ArrayHeader *)helixLoadRef(&test141HolderRoot);
+    hSlots = (HelixAtomicRef_t *)(holder + 1);
+    for (int k = 0; k < 4; k++) {
+        verifyNode((TestNode *)helixLoadRef(&hSlots[baseSlot + (size_t)k]),
+                   141000ULL + (uint64_t)k);
+    }
+
+    atomic_store_explicit(&test141HolderRoot, 0U, memory_order_release);
+    for (int i = 0; i < 12; i++) {
+        atomic_store_explicit(&test141KeepRoots[i], 0U, memory_order_release);
+    }
+    HelixHeap_RemoveCustomRoots(&helixHeap, &test141HolderRoot,
+                                &test141HolderRoot + 1);
+    HelixHeap_RemoveCustomRoots(&helixHeap, &test141KeepRoots[0],
+                                &test141KeepRoots[12]);
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    quiesceBgGcEnd();
+
+    printf(
+        "  [Test 141] PASS (CRDT non-OLD filter 0-overflow, single-transition "
+        "count, smooth 1->2->3 BuildRSet ramp, overflow weighting & RSet "
+        "equivalence OK)\n");
+}

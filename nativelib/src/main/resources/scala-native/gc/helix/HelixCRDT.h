@@ -59,28 +59,42 @@ static inline void HelixCRDT_ClearAll(HelixCRDT *crdt) {
     }
 }
 
+// Relative work weight of a `HELIX_CRDT_OVERFLOW` card (full 512B precise
+// object-slot scan) vs a clean/2-lane CRDT entry (4B sequential SIMD check),
+// shared by `OLD_BUILD_RSET` thread scaling and skew-oracle `workerMetrics`.
+#define HELIX_CRDT_OVERFLOW_CARD_WEIGHT 64U
+
 // Lock-free piggyback recording during concurrent marking.
 // Records that card `cardIdx` holds an outgoing reference into
 // `targetRegionId`.
-static inline void HelixCRDT_Record(HelixCRDT *crdt, size_t cardIdx,
+// Returns `true` strictly on the unique atomic transition from a non-overflow
+// state to `HELIX_CRDT_OVERFLOW` so callers can count overflowed cards exactly
+// once with zero double-counting and zero hot-path RFO traffic on already-
+// overflowed cards.
+static inline bool HelixCRDT_Record(HelixCRDT *crdt, size_t cardIdx,
                                     uint32_t targetRegionId) {
     if (cardIdx >= crdt->cardCount)
-        return;
+        return false;
+
+    _Atomic(uint32_t) *slot = &crdt->entries[cardIdx];
 
     // Region IDs beyond 16-bit capacity degrade cleanly to overflow (-1).
     if (targetRegionId >= HELIX_CRDT_MAX_REGIONS) {
-        atomic_store_explicit(&crdt->entries[cardIdx], HELIX_CRDT_OVERFLOW,
-                              memory_order_relaxed);
-        return;
+        if (atomic_load_explicit(slot, memory_order_relaxed) ==
+            HELIX_CRDT_OVERFLOW) {
+            return false;
+        }
+        uint32_t prev = atomic_exchange_explicit(slot, HELIX_CRDT_OVERFLOW,
+                                                 memory_order_relaxed);
+        return prev != HELIX_CRDT_OVERFLOW;
     }
 
     uint16_t encoded = (uint16_t)(targetRegionId + 1U);
-    _Atomic(uint32_t) *slot = &crdt->entries[cardIdx];
     uint32_t cur = atomic_load_explicit(slot, memory_order_relaxed);
 
     for (;;) {
         if (cur == HELIX_CRDT_OVERFLOW) {
-            return;
+            return false;
         }
         uint16_t lane0 = (uint16_t)(cur & 0xFFFFU);
         uint16_t lane1 = (uint16_t)(cur >> 16);
@@ -88,7 +102,7 @@ static inline void HelixCRDT_Record(HelixCRDT *crdt, size_t cardIdx,
         // Deduplicate: two references to the same target region are stored
         // once.
         if (lane0 == encoded || lane1 == encoded) {
-            return;
+            return false;
         }
 
         uint32_t next;
@@ -103,7 +117,7 @@ static inline void HelixCRDT_Record(HelixCRDT *crdt, size_t cardIdx,
 
         if (atomic_compare_exchange_weak_explicit(
                 slot, &cur, next, memory_order_relaxed, memory_order_relaxed)) {
-            return;
+            return next == HELIX_CRDT_OVERFLOW;
         }
     }
 }

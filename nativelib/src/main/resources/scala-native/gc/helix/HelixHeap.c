@@ -2538,6 +2538,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
         HELIX_BACKING_CORE_META, HELIX_BACKING_CAT_MARK_ALLOC_BITMAPS);
     HelixBitmap_Init(&heap->allocBitmap, allocBmMem, granuleCount);
     HelixBitmap_Init(&heap->pinBitmap, pinBmMem, granuleCount);
+    atomic_init(&heap->crdtOverflowCards, 0ULL);
 
     commitCoreMetadataRange(heap, 0, initRegions);
 
@@ -3248,6 +3249,7 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
                           memory_order_relaxed);
     atomic_store_explicit(&heap->redlineReliefLatched, false,
                           memory_order_relaxed);
+    atomic_store_explicit(&heap->crdtOverflowCards, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&heap->oomHprofDumpTaken, false,
                           memory_order_relaxed);
     HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->specialObjects,
@@ -3522,6 +3524,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     atomic_store_explicit(&heap->redlineReliefLatched, false,
                           memory_order_relaxed);
+    atomic_store_explicit(&heap->crdtOverflowCards, 0ULL, memory_order_relaxed);
     mutex_init(&heap->customRoots.lock);
     atomic_flag_clear(&heap->weakSlotsLock);
     HelixCompressedRefs_AfterForkChild(heap);

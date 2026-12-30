@@ -543,6 +543,10 @@ typedef struct HelixHeap {
     HelixBitmap groupRSets[HELIX_MAX_GROUPS];
     // Global Cross-Region Discover Table: 4 bytes per 512B card = 0.78%.
     HelixCRDT crdt;
+    // Exact count of unique cards transitioning to `HELIX_CRDT_OVERFLOW` during
+    // the current Old Phase 1 Mark cycle (reset at Init-Old-Mark STW; consumed
+    // by `OLD_BUILD_RSET` thread sizing and initial claim throttling).
+    atomic_uint_fast64_t crdtOverflowCards;
 
     // -------------------------------------------------------------------------
     // Cache-line isolated region pool, free list & emergency OOM reserve
@@ -2934,6 +2938,8 @@ bool HelixWorkers_SyncLiveThreadBudgetLocked(HelixHeap *heap,
                                              uint32_t *ioScaleUpStreak);
 bool HelixMemoryControl_ApplySyntheticCpuQuotaForTest(HelixHeap *heap,
                                                       uint32_t quotaCpuMilli);
+int HelixWorkers_ComputeOldBuildRSetThreadsForTest(HelixHeap *heap,
+                                                   size_t workUnits);
 void HelixHeap_SetPeriodicGcIntervalNs(HelixHeap *heap, uint64_t intervalNs);
 bool HelixHeap_EnsureBgCoordinator(HelixHeap *heap);
 void HelixHeap_EnsureWorkersForTask(HelixHeap *heap, bool useChasingThreads);
