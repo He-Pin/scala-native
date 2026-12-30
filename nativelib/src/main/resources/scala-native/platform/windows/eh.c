@@ -423,23 +423,21 @@ static HostException *copyForLanding(const HostException *exception) {
 static _Thread_local HostException *pendingLanding = NULL;
 
 static void finishLanding(HostException *landing) {
-    // PITFALL (moving GC): Do NOT admit, unroot, or free `landing` inside
-    // `EXCEPTION_TARGET_UNWIND`. `RtlUnwindEx` writes its pre-unwind
-    // `ReturnValue` argument into `Rax`/`X0` AFTER this handler returns, so
-    // any moving-GC relocation of `landing->obj` during Unmanaged host
-    // cleanups would be discarded. Stash `landing` in TLS while staying
-    // Unmanaged across `RtlRestoreContext`, then let
-    // `scalanative_windows_eh_land` admit, reload `landing->obj`, and unroot
-    // on entry to the landing pad.
-    if (landing != NULL) {
-        if (pendingLanding != NULL) {
-            destroyHostException(pendingLanding);
-            free(pendingLanding);
-        }
-        pendingLanding = landing;
-    } else {
-        scalanative_externalGC_admit();
+    // Admit before the context of the landing pad is restored. From then on
+    // the collector would no longer find the references that the frame of the
+    // landing pad holds in callee-saved registers: they were saved in the
+    // frames left behind, which the next call overwrites.
+    // PITFALL (moving GC): `RtlUnwindEx` sets `Rax`/`X0` to its `ReturnValue`
+    // argument after this handler returns, which is stale if the admission
+    // waited for a collection that moved the exception. Stash `landing`:
+    // `scalanative_windows_eh_land` reads the exception from it on entry to
+    // the landing pad, with no safepoint in between.
+    scalanative_externalGC_admit();
+    if (pendingLanding != NULL) {
+        destroyHostException(pendingLanding);
+        free(pendingLanding);
     }
+    pendingLanding = landing;
 }
 
 Exception scalanative_windows_eh_land(Exception rawException) {
@@ -448,7 +446,6 @@ Exception scalanative_windows_eh_land(Exception rawException) {
         return rawException;
     }
     pendingLanding = NULL;
-    scalanative_externalGC_admit();
     Exception latest =
         atomic_load_explicit(&landing->obj, memory_order_acquire);
     destroyHostException(landing);
