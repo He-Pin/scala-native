@@ -193,6 +193,18 @@ private[scalanative] final class HelixLowering(
   def isReadOnlyIntrinsicForPinElision(callee: nir.Global.Member): Boolean =
     isReadOnlySafepointFreeIntrinsic(callee)
 
+  def isReadOnlyLoopCall(callee: nir.Global.Member): Boolean =
+    programAnalysis.isReadOnlySafepointFreeCallee(callee)
+
+  def isReadOnlyNonAcquireLoopCall(callee: nir.Global.Member): Boolean =
+    programAnalysis.isReadOnlyNonAcquireSafepointFreeCallee(callee)
+
+  def isFieldVolatileOrFinal(fieldName: nir.Global.Member): (Boolean, Boolean) =
+    fieldName match {
+      case FieldRef(_, field) => (field.attrs.isVolatile, field.attrs.isFinal)
+      case _                  => (true, false)
+    }
+
   def isLoopSafepointFreeCall(
       callee: nir.Global.Member,
       args: Seq[nir.Val]
@@ -2703,6 +2715,9 @@ private[scalanative] final class HelixLowering(
   def isDefinitelyNonNullField(field: nir.Global.Member): Boolean =
     platform.useHelixGCBarriers && programAnalysis.isDefinitelyNonNullField(field)
 
+  def isGuaranteedHeapOnlyField(field: nir.Global.Member): Boolean =
+    platform.useHelixGCBarriers && programAnalysis.isGuaranteedHeapOnlyField(field)
+
   def isNonEscapingBoxedPtrRetMethod(method: nir.Global): Boolean =
     platform.useHelixGCBarriers &&
       programAnalysis.isNonEscapingBoxedPtrRetMethod(method)
@@ -2727,6 +2742,7 @@ private[scalanative] final class HelixLowering(
       copyOrNamedValue: (nir.Local, nir.Type, nir.Val) => nir.Op,
       unwind: => nir.Next,
       knownNonNull: Boolean = false,
+      knownHeapOnly: Boolean = false,
       access: nir.MemoryAccess = nir.MemoryAccess.Raw,
       lazySlotPtr: Option[() => nir.Val] = None
   )(implicit
@@ -2844,7 +2860,8 @@ private[scalanative] final class HelixLowering(
           ty,
           unwind,
           knownNonNull = true,
-          needsPin = !sameBlockSafepointFreeLocals.contains(n)
+          needsPin = !sameBlockSafepointFreeLocals.contains(n),
+          knownHeapOnly = knownHeapOnly
         )
         val resolved =
           if (needsLvb) {
@@ -2876,7 +2893,8 @@ private[scalanative] final class HelixLowering(
           ty,
           unwind,
           knownNonNull = isKnownNonNull,
-          needsPin = !sameBlockSafepointFreeLocals.contains(n)
+          needsPin = !sameBlockSafepointFreeLocals.contains(n),
+          knownHeapOnly = knownHeapOnly
         )
         if (needsLvb) {
           val resolved = genLoadBarrier(
@@ -3051,6 +3069,7 @@ private[scalanative] final class HelixLowering(
       elideSatb: Boolean,
       elideCardMark: Boolean,
       guaranteedInHeap: Boolean,
+      knownHeapOnly: Boolean = false,
       currentDefnName: nir.Global,
       unwind: => nir.Next,
       access: nir.MemoryAccess = nir.MemoryAccess.Raw,
@@ -3188,7 +3207,8 @@ private[scalanative] final class HelixLowering(
             ty,
             unwind,
             knownNonNull = knownNonNullEncode,
-            needsPin = needsEncodePin
+            needsPin = needsEncodePin,
+            knownHeapOnly = knownHeapOnly
           )
           buf.let(
             n,

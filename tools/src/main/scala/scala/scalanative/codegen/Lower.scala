@@ -1493,6 +1493,7 @@ private[scalanative] object Lower {
       val objCanon =
         helixLowering.finalFieldCacheKey(n, ty, obj, field, allowHelixFinalCache)
       val knownNonNull = helixLowering.isDefinitelyNonNullField(name)
+      val knownHeapOnly = helixLowering.isGuaranteedHeapOnlyField(name)
       helixLowering.lookupCachedFinalField(objCanon, name, ty) match {
         case Some(cachedVal) =>
           buf.let(n, copyOrNamedValue(n, ty, cachedVal), unwind)
@@ -1535,6 +1536,7 @@ private[scalanative] object Lower {
         isWideRefSlot = meta.usesWideRefFields(ownerCls.name),
         recordSafeHeapLoad = !helixLowering.isMayBeStackallocVal(obj),
         knownNonNull = knownNonNull,
+        knownHeapOnly = knownHeapOnly,
         lazyHelixSlotPtr = lazySlot
       )
       if (knownNonNull) {
@@ -1562,6 +1564,7 @@ private[scalanative] object Lower {
         if (field.attrs.isVolatile) Some(nir.MemoryOrder.SeqCst)
         else heapAccessOrder(ty)
       val hints = helixLowering.fieldStoreHints(obj, name)
+      val knownHeapOnly = helixLowering.isGuaranteedHeapOnlyField(name)
       val objVal = genVal(buf, obj)
       val elem = genFieldElemOp(buf, objVal, name)
       genStoreOp(
@@ -1573,6 +1576,7 @@ private[scalanative] object Lower {
         elideHelixSatb = hints.elideSatb,
         elideHelixCardMark = hints.elideCardMark,
         helixGuaranteedInHeap = hints.guaranteedInHeap,
+        knownHeapOnly = knownHeapOnly,
         origStoreLetId = origLetId
       )
       helixLowering.onFieldStoreComplete(hints, name, field, ty, value)
@@ -1611,6 +1615,7 @@ private[scalanative] object Lower {
         isWideRefSlot: Boolean = false,
         recordSafeHeapLoad: Boolean = false,
         knownNonNull: Boolean = false,
+        knownHeapOnly: Boolean = false,
         lazyHelixSlotPtr: Option[() => nir.Val] = None
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       op match {
@@ -1660,6 +1665,7 @@ private[scalanative] object Lower {
               copyOrNamedValue,
               unwind,
               knownNonNull = knownNonNull,
+              knownHeapOnly = knownHeapOnly,
               access = access,
               lazySlotPtr = lazyHelixSlotPtr
             )(fresh.get, srcPosition, scopeId)
@@ -1677,6 +1683,7 @@ private[scalanative] object Lower {
         elideHelixSatb: Boolean = false,
         elideHelixCardMark: Boolean = false,
         helixGuaranteedInHeap: Boolean = false,
+        knownHeapOnly: Boolean = false,
         origStoreLetId: Option[nir.Local] = None
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       op match {
@@ -1741,6 +1748,7 @@ private[scalanative] object Lower {
               elideSatb = elideHelixSatb,
               elideCardMark = elideHelixCardMark,
               guaranteedInHeap = helixGuaranteedInHeap,
+              knownHeapOnly = knownHeapOnly,
               currentDefnName = currentDefn.get.name,
               unwind = unwind,
               access = access,
@@ -3267,7 +3275,8 @@ private[scalanative] object Lower {
         cls: Class,
         arrayTy: nir.Type.RefKind,
         stride: Long,
-        len: nir.Val
+        len: nir.Val,
+        isLeafArray: Boolean = false
     )(throwNegative: => Unit)(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       def initArrayHeader(obj: nir.Val): Unit = {
         genStoreHeader(buf, obj, cls)
@@ -3282,6 +3291,10 @@ private[scalanative] object Lower {
 
       helixStrideAllocOpt match {
         case Some(strideAlloc) =>
+          val alignment = AllocationFastPath.helixAlignment(meta.config).toLong
+          val inlineLimitBytes =
+            if (isLeafArray) AllocationFastPath.HelixYoungLeafMinBytes.toLong
+            else LARGE_OBJECT_MIN_SIZE.toLong
           len match {
             case nir.Val.Int(c) if c >= 0 =>
               val slowCall = nir.Op.Call(
@@ -3289,19 +3302,28 @@ private[scalanative] object Lower {
                 strideAlloc,
                 Seq(rtti(cls).const, nir.Val.Size(c.toLong))
               )
-              AllocationFastPath.genAlloc(
-                buf,
-                fresh,
-                n,
-                arrayTy,
-                nir.Val.Size(ArrayHeader.size + c.toLong * stride),
-                slowCall,
-                unwind
-              )(initArrayHeader)
+              val rawBytes = ArrayHeader.size + c.toLong * stride
+              val alignedBytes = (rawBytes + alignment - 1L) & -alignment
+              // Route `>= HELIX_YOUNG_LEAF_MIN_BYTES` primitive arrays through
+              // `scalanative_GC_helix_alloc_array_{1,2,4,8}` so they bump from
+              // `self->leafTlab` (`activeYoungLeafPool`, `HELIX_REGION_FLAG_LEAF`)
+              // instead of mixing into `self->tlab`.
+              if (isLeafArray && alignedBytes >= AllocationFastPath.HelixYoungLeafMinBytes.toLong) {
+                buf.let(n, slowCall, unwind)
+              } else {
+                AllocationFastPath.genAlloc(
+                  buf,
+                  fresh,
+                  n,
+                  arrayTy,
+                  nir.Val.Size(rawBytes),
+                  slowCall,
+                  unwind
+                )(initArrayHeader)
+              }
             case _ =>
-              val alignment = AllocationFastPath.helixAlignment(meta.config).toLong
               val maxInlineElems =
-                ((LARGE_OBJECT_MIN_SIZE.toLong - alignment - ArrayHeader.size) / stride).toInt
+                ((inlineLimitBytes - alignment - ArrayHeader.size) / stride).toInt
               // Branch on single unsigned i32 `len <= maxInlineElems` BEFORE computing
               // byte size or loading TLAB cursor/limit: eliminates the 2nd `size < 8192`
               // compare, keeps `alignedBytes` dead across all branches (zero extra GPR
@@ -3574,7 +3596,15 @@ private[scalanative] object Lower {
           val arrayName = nir.Type.toArrayClass(ty)
           val ClassRef(cls) = arrayName: @unchecked
           val stride = MemoryLayout.sizeOf(ty, meta.usesCompressedRefs)
-          genInlineArrayalloc(buf, n, cls, nir.Type.Ref(arrayName), stride, len) {
+          genInlineArrayalloc(
+            buf,
+            n,
+            cls,
+            nir.Type.Ref(arrayName),
+            stride,
+            len,
+            isLeafArray = ty.isInstanceOf[nir.Type.PrimitiveKind]
+          ) {
             val func = arrayHeapAlloc.getOrElse(ty, arrayHeapAlloc(nir.Rt.Object))
             val sig = arrayHeapAllocSig.getOrElse(ty, arrayHeapAllocSig(nir.Rt.Object))
             buf.call(sig, nir.Val.Global(func, nir.Type.Ptr), Seq(genModuleOp(buf, fresh(), nir.Op.Module(func.owner)), len), unwind)

@@ -26,7 +26,7 @@ private[scalanative] object AllocationFastPath {
   private val HelixCurrentTlab = nir.Val.Global(HelixCurrentTlabName, nir.Type.Ptr)
 
   // The address of a thread-local, LLVM hoists it like a load of a constant
-  private val ThreadLocalAddressName = Extern("llvm.threadlocal.address.p0")
+  val ThreadLocalAddressName = Extern("llvm.threadlocal.address.p0")
   private val ThreadLocalAddress = nir.Val.Global(ThreadLocalAddressName, nir.Type.Ptr)
   private val ThreadLocalAddressSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Ptr)
 
@@ -53,6 +53,8 @@ private[scalanative] object AllocationFastPath {
 
   private final val HelixCursorOffset = 0
   private final val HelixLimitOffset = 8
+  // Must stay in sync with `HELIX_YOUNG_LEAF_MIN_BYTES` in `HelixConstants.h`.
+  private[codegen] final val HelixYoungLeafMinBytes = 512
 
   private final val CDefine = "SCALANATIVE_INLINE_ALLOC"
   private final val HelixCDefine = "SCALANATIVE_HELIX_INLINE_ALLOC"

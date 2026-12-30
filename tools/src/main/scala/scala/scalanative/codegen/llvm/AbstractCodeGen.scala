@@ -359,12 +359,20 @@ private[codegen] abstract class AbstractCodeGen(
             align = ir.Alignment(if (platform.is32Bit) 32 else 64)
           )
         )
-      case AllocationFastPath.CurrentMutatorThreadName |
-          AllocationFastPath.HelixCurrentTlabName
+      case AllocationFastPath.CurrentMutatorThreadName
           if platform.isMultithreadingEnabled =>
         declare(
           types.ptr,
           ir.GlobalAttrs(threadLocal = ir.ThreadLocalMode.GeneralDynamic)
+        )
+      case AllocationFastPath.HelixCurrentTlabName
+          if platform.isMultithreadingEnabled =>
+        declare(
+          types.ptr,
+          ir.GlobalAttrs(
+            visibility = ir.Visibility.Hidden,
+            threadLocal = ir.ThreadLocalMode.GeneralDynamic
+          )
         )
       case _ if helix.isImageLocalRuntimeSymbol(mn) =>
         declare(llvmType(ty), imageLocalAttrs)

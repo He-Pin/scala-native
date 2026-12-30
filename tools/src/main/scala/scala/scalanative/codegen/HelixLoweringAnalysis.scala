@@ -35,14 +35,19 @@ private[scalanative] final class HelixLoweringAnalysis(
     val cloneableClasses: Set[nir.Global],
     val safepointFreeMethods: Set[nir.Global],
     val readOnlySafepointFreeMethods: Set[nir.Global],
+    val readOnlyNonAcquireSafepointFreeMethods: Set[nir.Global],
     val freshSatbFreeReturnMethods: Set[nir.Global],
     val freshYoungReturnMethods: Set[nir.Global],
     val definitelyNonNullFields: Set[nir.Global.Member],
+    val heapOnlyFields: Set[nir.Global.Member],
     val nonEscapingBoxedPtrRetMethods: Set[nir.Global],
     val offHeapRawPtrEscapingClasses: Set[nir.Global]
 ) {
   def isDefinitelyNonNullField(field: nir.Global.Member): Boolean =
     definitelyNonNullFields.contains(field)
+
+  def isGuaranteedHeapOnlyField(field: nir.Global.Member): Boolean =
+    !hasCustomOffHeapObjects && heapOnlyFields.contains(field)
 
   def isNonEscapingBoxedPtrRetMethod(method: nir.Global): Boolean =
     nonEscapingBoxedPtrRetMethods.contains(method)
@@ -57,6 +62,10 @@ private[scalanative] final class HelixLoweringAnalysis(
   def isReadOnlySafepointFreeCallee(callee: nir.Global): Boolean =
     HelixLoweringAnalysis.isReadOnlySafepointFreeIntrinsic(callee) ||
       readOnlySafepointFreeMethods.contains(callee)
+
+  def isReadOnlyNonAcquireSafepointFreeCallee(callee: nir.Global): Boolean =
+    HelixLoweringAnalysis.isReadOnlyNonAcquireSafepointFreeIntrinsic(callee) ||
+      readOnlyNonAcquireSafepointFreeMethods.contains(callee)
 
   def isGuaranteedInHeapClass(cls: Class): Boolean =
     !hasCustomOffHeapObjects && !nonHeapClasses.contains(cls.name)
@@ -158,9 +167,11 @@ private[scalanative] object HelixLoweringAnalysis {
     cloneableClasses = Set.empty,
     safepointFreeMethods = Set.empty,
     readOnlySafepointFreeMethods = Set.empty,
+    readOnlyNonAcquireSafepointFreeMethods = Set.empty,
     freshSatbFreeReturnMethods = Set.empty,
     freshYoungReturnMethods = Set.empty,
     definitelyNonNullFields = Set.empty,
+    heapOnlyFields = Set.empty,
     nonEscapingBoxedPtrRetMethods = Set.empty,
     offHeapRawPtrEscapingClasses = Set.empty
   )
@@ -193,7 +204,7 @@ private[scalanative] object HelixLoweringAnalysis {
     }
   }
 
-  def isReadOnlySafepointFreeIntrinsic(callee: nir.Global): Boolean =
+  def isReadOnlyNonAcquireSafepointFreeIntrinsic(callee: nir.Global): Boolean =
     callee match {
       case nir.Global.Member(_, sig)
           if sig == Lower.ObjectRttiName.sig ||
@@ -213,11 +224,16 @@ private[scalanative] object HelixLoweringAnalysis {
           name.startsWith("llvm.rint.") || name.startsWith("llvm.round.") ||
           name.startsWith("llvm.minnum.") || name.startsWith("llvm.maxnum.") ||
           name.startsWith("llvm.copysign.") ||
-          name.startsWith("llvm.expect.") ||
-          name == "scalanative_atomic_thread_fence" ||
-          HelixBarriers.AtomicMemoryOrderExterns.contains(name)
+          name.startsWith("llvm.expect.")
         }
     }
+
+  def isReadOnlySafepointFreeIntrinsic(callee: nir.Global): Boolean =
+    isReadOnlyNonAcquireSafepointFreeIntrinsic(callee) ||
+      externName(callee).exists { name =>
+        name == "scalanative_atomic_thread_fence" ||
+        HelixBarriers.AtomicMemoryOrderExterns.contains(name)
+      }
 
   def isSafepointFreeIntrinsic(callee: nir.Global): Boolean =
     isReadOnlySafepointFreeIntrinsic(callee) ||
@@ -638,7 +654,21 @@ private[scalanative] object HelixLoweringAnalysis {
     }
     val safepointFree = mutable.Set.empty[nir.Global]
     val readOnlySafepointFree = mutable.Set.empty[nir.Global]
-    def analyzeSafepointFree(d: nir.Defn.Define): (Boolean, Boolean) = {
+    val readOnlyNonAcquireSafepointFree = mutable.Set.empty[nir.Global]
+    def isAcquireSyncOp(op: nir.Op): Boolean = op match {
+      case _: nir.Op.Fence | _: nir.Op.AtomicFence | _: nir.Op.AtomicLoad | _: nir.Op.AtomicStore | _: nir.Op.AtomicUpdate | _: nir.Op.CmpXchg =>
+        true
+      case nir.Op.Load(_, _, Some(_), _) =>
+        true
+      case nir.Op.Fieldload(_, _, fname) =>
+        meta.analysis.infos.get(fname) match {
+          case Some(f: Field) => f.attrs.isVolatile
+          case _              => true
+        }
+      case _ =>
+        false
+    }
+    def analyzeSafepointFree(d: nir.Defn.Define): (Boolean, Boolean, Boolean) = {
       val labelPos = mutable.LongMap.empty[Int]
       var pos = 0
       d.insts.foreach {
@@ -650,6 +680,7 @@ private[scalanative] object HelixLoweringAnalysis {
       var curPos = -1
       var ok = true
       var readOnly = true
+      var nonAcquire = true
       val it = d.insts.iterator
       while (it.hasNext && ok) {
         it.next() match {
@@ -664,15 +695,27 @@ private[scalanative] object HelixLoweringAnalysis {
                     isSafepointFreeIntrinsic(callee) ||
                       safepointFree.contains(callee)
                   if (!calleeSf) ok = false
-                  else if (readOnly &&
-                      !(isReadOnlySafepointFreeIntrinsic(callee) ||
-                        readOnlySafepointFree.contains(callee))) {
-                    readOnly = false
+                  else {
+                    if (readOnly &&
+                        !(isReadOnlySafepointFreeIntrinsic(callee) ||
+                          readOnlySafepointFree.contains(callee))) {
+                      readOnly = false
+                    }
+                    if (nonAcquire &&
+                        !(isReadOnlyNonAcquireSafepointFreeIntrinsic(callee) ||
+                          readOnlyNonAcquireSafepointFree.contains(callee))) {
+                      nonAcquire = false
+                    }
                   }
                 case _ =>
                   if (!isSafepointFreePrimitiveOp(op)) ok = false
-                  else if (readOnly && isHeapWriteOp(op)) {
-                    readOnly = false
+                  else {
+                    if (readOnly && isHeapWriteOp(op)) {
+                      readOnly = false
+                    }
+                    if (nonAcquire && (isHeapWriteOp(op) || isAcquireSyncOp(op))) {
+                      nonAcquire = false
+                    }
                   }
               }
           case nir.Inst.Jump(nir.Next.Label(target, _)) =>
@@ -696,7 +739,7 @@ private[scalanative] object HelixLoweringAnalysis {
           case _                                         => ok = false
         }
       }
-      (ok, ok && readOnly)
+      (ok, ok && readOnly, ok && readOnly && nonAcquire)
     }
     locally {
       var sfRound = 0
@@ -704,10 +747,12 @@ private[scalanative] object HelixLoweringAnalysis {
       while (sfChanged && sfRound < 6) {
         sfChanged = false
         safepointFreeCandidates.foreach { d =>
-          if (!readOnlySafepointFree.contains(d.name)) {
-            val (isSf, isRo) = analyzeSafepointFree(d)
+          if (!readOnlyNonAcquireSafepointFree.contains(d.name)) {
+            val (isSf, isRo, isRoNoAcq) = analyzeSafepointFree(d)
             if (isSf && safepointFree.add(d.name)) sfChanged = true
             if (isRo && readOnlySafepointFree.add(d.name)) sfChanged = true
+            if (isRoNoAcq && readOnlyNonAcquireSafepointFree.add(d.name))
+              sfChanged = true
           }
         }
         sfRound += 1
@@ -1467,19 +1512,26 @@ private[scalanative] object HelixLoweringAnalysis {
     //        literals, non-null types, non-null returns, non-escaped
     //        constructor parameters, and non-null fields.
     val nonNullFields = mutable.Set.empty[nir.Global.Member]
+    val heapOnlyFieldsSet = mutable.Set.empty[nir.Global.Member]
     if (!hasCustomOffHeapObj) {
       val fieldAddrTaken = mutable.Set.empty[nir.Global.Member]
       val specialInstantiatedClasses = mutable.Set.empty[nir.Global.Top]
       meta.constantLambdas.foreach {
         case (_, _, cls) => specialInstantiatedClasses += cls.name
       }
+      val boxCacheClasses = meta.boxCaches.map(_._1.name).toSet
       val ctorsByClass =
         mutable.Map.empty[nir.Global.Top, mutable.ArrayBuffer[nir.Defn.Define]]
       val ctorDefns = mutable.Map.empty[nir.Global, nir.Defn.Define]
       val allNonExternDefns = mutable.ArrayBuffer.empty[nir.Defn.Define]
       val escapedCtors = mutable.Set.empty[nir.Global]
+      val escapedGlobals = mutable.Set.empty[nir.Global]
       val directCtorCalls =
         mutable.Map.empty[nir.Global, mutable.ArrayBuffer[(nir.Global, Seq[nir.Val])]]
+      val directAllCalls =
+        mutable.Map.empty[nir.Global, mutable.ArrayBuffer[(nir.Global, Seq[nir.Val])]]
+      val virtualMethodSigsHO = mutable.Set.empty[nir.Sig]
+      val dynProxySigsHO = mutable.Set.empty[nir.Sig]
       val allFieldStores =
         mutable.Map.empty[nir.Global.Member, mutable.ArrayBuffer[(nir.Global, Int, nir.Val)]]
       val classAllocsByClass =
@@ -1490,11 +1542,13 @@ private[scalanative] object HelixLoweringAnalysis {
         case _                         => false
       }
       def markEscapedCtorVal(v: nir.Val): Unit = v match {
-        case nir.Val.Global(g, _) if isCtorGlobal(g) => escapedCtors += g
-        case nir.Val.ArrayValue(_, vals)             => vals.foreach(markEscapedCtorVal)
-        case nir.Val.StructValue(vals)               => vals.foreach(markEscapedCtorVal)
-        case nir.Val.Const(inner)                    => markEscapedCtorVal(inner)
-        case _                                       => ()
+        case nir.Val.Global(g, _) =>
+          escapedGlobals += g
+          if (isCtorGlobal(g)) escapedCtors += g
+        case nir.Val.ArrayValue(_, vals) => vals.foreach(markEscapedCtorVal)
+        case nir.Val.StructValue(vals)   => vals.foreach(markEscapedCtorVal)
+        case nir.Val.Const(inner)        => markEscapedCtorVal(inner)
+        case _                           => ()
       }
       def isSameOrSuperclass(cls: Class, target: nir.Global.Top): Boolean = {
         var cur: Option[Class] = Some(cls)
@@ -1507,17 +1561,33 @@ private[scalanative] object HelixLoweringAnalysis {
       }
 
       meta.analysis.defns.foreach {
-        case d: nir.Defn.Define if !d.attrs.isExtern && d.insts.nonEmpty =>
-          allNonExternDefns += d
-          val isCtor = isCtorGlobal(d.name)
-          if (isCtor) {
-            ctorsByClass.getOrElseUpdate(d.name.owner, mutable.ArrayBuffer.empty) += d
-            ctorDefns(d.name) = d
+        case d: nir.Defn.Define if d.insts.nonEmpty =>
+          // Scan ALL non-empty definitions — INCLUDING `attrs.isExtern`
+          // `@exported` wrappers and `CFuncPtr` forwarders — so their calls,
+          // field stores, boxes, and global references feed `directAllCalls`,
+          // `allFieldStores`, and `escapedGlobals`. Keep extern entrypoints
+          // out of `allNonExternDefns` so their parameters are never narrowed.
+          if (!d.attrs.isExtern) {
+            allNonExternDefns += d
+            val isCtor = isCtorGlobal(d.name)
+            if (isCtor) {
+              ctorsByClass.getOrElseUpdate(d.name.owner, mutable.ArrayBuffer.empty) += d
+              ctorDefns(d.name) = d
+            }
           }
           var instIdx = 0
           while (instIdx < d.insts.length) {
             d.insts(instIdx) match {
-              case nir.Inst.Let(id, op, _) =>
+              case nir.Inst.Let(id, op, unw) =>
+                if (unw != nir.Next.None) {
+                  val unwTr = new nir.Traverse {
+                    override def onVal(v: nir.Val): Unit = {
+                      markEscapedCtorVal(v)
+                      super.onVal(v)
+                    }
+                  }
+                  unwTr.onNext(unw)
+                }
                 op match {
                   case nir.Op.Classalloc(clsName, _) =>
                     classAllocsByClass
@@ -1535,15 +1605,26 @@ private[scalanative] object HelixLoweringAnalysis {
                       case _ => ()
                     }
                     markEscapedCtorVal(v)
-                  case nir.Op.Field(_, name) =>
+                  case nir.Op.Field(obj, name) =>
+                    markEscapedCtorVal(obj)
                     fieldAddrTaken += name
-                  case nir.Op.Fieldstore(_, _, name, value) =>
+                  case nir.Op.Fieldstore(_, obj, name, value) =>
+                    markEscapedCtorVal(obj)
                     markEscapedCtorVal(value)
                     allFieldStores
                       .getOrElseUpdate(name, mutable.ArrayBuffer.empty) +=
                       ((d.name, instIdx, value))
+                  case nir.Op.Method(obj, sig) =>
+                    markEscapedCtorVal(obj)
+                    virtualMethodSigsHO += sig
+                  case nir.Op.Dynmethod(obj, proxySig) =>
+                    markEscapedCtorVal(obj)
+                    dynProxySigsHO += proxySig
                   case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
                     args.foreach(markEscapedCtorVal)
+                    directAllCalls
+                      .getOrElseUpdate(callee, mutable.ArrayBuffer.empty) +=
+                      ((d.name, args))
                     if (isCtorGlobal(callee)) {
                       directCtorCalls
                         .getOrElseUpdate(callee, mutable.ArrayBuffer.empty) +=
@@ -2240,6 +2321,275 @@ private[scalanative] object HelixLoweringAnalysis {
           nnRound += 1
         }
       }
+
+      // 5b. Closed-world per-field `heapOnlyFields` analysis (least fixed point):
+      //     Proves reference fields (mutable or final, e.g. `Array[Byte]` /
+      //     `Array[Char]` buffer fields whose declared type sits in
+      //     `mayBeNonHeap` due to static string backing arrays) that NEVER hold
+      //     a static, stack-allocated, SafeZone, or off-heap reference anywhere
+      //     in the closed-world program. Enables branchless heap-only 32-bit
+      //     compressed-ref decode/encode (zero `staticDecodeBase` load / tag
+      //     select) on every load and store of those fields.
+      def isHeapOnlyTypeLocal(ty: nir.Type): Boolean = ty match {
+        case nir.Type.Ref(name, _, _) =>
+          !mayBeNonHeap.contains(name)
+        case nir.Type.Array(elemTy, _) =>
+          val arrCls = nir.Type.typeToArray.getOrElse(
+            elemTy,
+            nir.Type.typeToArray(nir.Rt.Object)
+          )
+          if (arrCls == nir.Rt.ObjectArray.name && zoneRefArr) false
+          else !mayBeNonHeap.contains(arrCls)
+        case _ => false
+      }
+      def isOffHeapOnlyTypeLocal(ty: nir.Type): Boolean = ty match {
+        case nir.Type.Ref(name, _, _) => offHeapOnly.contains(name)
+        case _                        => false
+      }
+      def isEligibleHeapOnlyOwnerClass(c: Class): Boolean =
+        !c.isSyntheticArray &&
+          !c.isConstantModule &&
+          !c.hasRuntimeSubclasses &&
+          c.name != nir.Rt.Object.name &&
+          c.name != nir.Rt.ClassName &&
+          c.name != nir.Rt.StringName &&
+          !specialInstantiatedClasses.contains(c.name) &&
+          !boxCacheClasses.contains(c.name)
+
+      val heapOnlyCandidates = mutable.ArrayBuffer.empty[nir.Global.Member]
+      meta.analysis.infos.values.foreach {
+        case cls: Class
+            if isEligibleHeapOnlyOwnerClass(cls) &&
+              cls.subclasses.forall(isEligibleHeapOnlyOwnerClass) =>
+          cls.members.foreach {
+            case fld: Field
+                if isHelixReferenceType(fld.ty) &&
+                  !isHeapOnlyTypeLocal(fld.ty) &&
+                  !isOffHeapOnlyTypeLocal(fld.ty) &&
+                  !fieldAddrTaken.contains(fld.name) &&
+                  allFieldStores.get(fld.name).exists(_.nonEmpty) =>
+              heapOnlyCandidates += fld.name
+            case _ => ()
+          }
+        case _ => ()
+      }
+
+      if (heapOnlyCandidates.nonEmpty) {
+        val entrySet = meta.analysis.entries.toSet
+        val heapOnlyReturns = mutable.Set.empty[nir.Global]
+        val heapOnlyParams = mutable.Set.empty[(nir.Global, Int)]
+        val defnHeapOnlyLocals = mutable.Map.empty[nir.Global, Set[Long]]
+
+        def isHeapOnlyVal(
+            v: nir.Val,
+            hoLocals: scala.collection.Set[Long]
+        ): Boolean = v match {
+          case nir.Val.Null | _: nir.Val.Zero => true
+          case nir.Val.Local(id, ty)          =>
+            isHeapOnlyTypeLocal(ty) || hoLocals.contains(id.id)
+          case _ => false
+        }
+
+        def computeDefnHeapOnly(d: nir.Defn.Define): (Set[Long], Boolean) = {
+          val ho = mutable.Set.empty[Long]
+          val incoming =
+            mutable.Map.empty[nir.Local, mutable.ArrayBuffer[Seq[nir.Val]]]
+          val virtualMethods =
+            mutable.Map.empty[Long, (nir.Type, nir.Sig)]
+          def recordNext(nxt: nir.Next): Unit = nxt match {
+            case nir.Next.Label(lbl, args) =>
+              incoming.getOrElseUpdate(lbl, mutable.ArrayBuffer.empty) += args
+            case nir.Next.Case(_, inner)   => recordNext(inner)
+            case nir.Next.Unwind(_, inner) => recordNext(inner)
+            case _                         => ()
+          }
+          d.insts.foreach {
+            case nir.Inst.Jump(n)                              => recordNext(n)
+            case nir.Inst.If(_, t, f)                          => recordNext(t); recordNext(f)
+            case nir.Inst.Switch(_, df, cs)                    => recordNext(df); cs.foreach(recordNext)
+            case nir.Inst.Let(id, nir.Op.Method(recv, sig), u) =>
+              virtualMethods(id.id) = (recv.ty, sig)
+              if (u != nir.Next.None) recordNext(u)
+            case nir.Inst.Let(_, _, u) if u != nir.Next.None => recordNext(u)
+            case nir.Inst.Throw(_, u) if u != nir.Next.None  => recordNext(u)
+            case _                                           => ()
+          }
+
+          def isAllVirtualTargetsHO(recvTy: nir.Type, sig: nir.Sig): Boolean =
+            recvTy match {
+              case nir.Type.Ref(clsName, _, _) =>
+                meta.analysis.infos.get(clsName) match {
+                  case Some(scope: ScopeInfo) =>
+                    val targets = meta.analysis.targets(scope, sig)
+                    targets.nonEmpty && targets.forall(heapOnlyReturns.contains)
+                  case _ => false
+                }
+              case _ => false
+            }
+
+          var pass = 0
+          var passChanged = true
+          var sawRet = false
+          var allRetHO = true
+          while (passChanged && pass < 4) {
+            passChanged = false
+            sawRet = false
+            allRetHO = true
+            var firstLabel = true
+            d.insts.foreach {
+              case nir.Inst.Label(lbl, params) =>
+                if (firstLabel) {
+                  firstLabel = false
+                  params.zipWithIndex.foreach {
+                    case (p, idx) =>
+                      if (isHeapOnlyTypeLocal(p.ty) ||
+                          heapOnlyParams.contains((d.name, idx))) {
+                        if (ho.add(p.id.id)) passChanged = true
+                      }
+                  }
+                } else if (params.nonEmpty) {
+                  incoming.get(lbl).foreach { edges =>
+                    if (edges.nonEmpty) {
+                      params.zipWithIndex.foreach {
+                        case (p, idx) =>
+                          if (isHeapOnlyTypeLocal(p.ty) ||
+                              edges.forall(a => idx < a.length && isHeapOnlyVal(a(idx), ho))) {
+                            if (ho.add(p.id.id)) passChanged = true
+                          }
+                      }
+                    }
+                  }
+                }
+              case nir.Inst.Let(id, op, _) =>
+                val prodHO = op match {
+                  case nir.Op.Classalloc(_, None) | nir.Op.Arrayalloc(_, _, None) =>
+                    true
+                  case nir.Op.Classalloc(_, Some(_)) | nir.Op.Arrayalloc(_, _, Some(_)) =>
+                    false
+                  case nir.Op.Copy(v) =>
+                    isHeapOnlyVal(v, ho)
+                  case nir.Op.Conv(nir.Conv.Bitcast, _, v) =>
+                    isHeapOnlyVal(v, ho)
+                  case nir.Op.As(_, v) =>
+                    isHeapOnlyVal(v, ho) || isHeapOnlyTypeLocal(op.resty)
+                  case nir.Op.Fieldload(_, _, fname) =>
+                    isHeapOnlyTypeLocal(op.resty) || heapOnlyFieldsSet.contains(fname)
+                  case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
+                    allocCallFreshness(callee, args)._1 ||
+                      heapOnlyReturns.contains(callee) ||
+                      isHeapOnlyTypeLocal(op.resty)
+                  case nir.Op.Call(_, nir.Val.Local(mId, _), _) =>
+                    isHeapOnlyTypeLocal(op.resty) ||
+                      virtualMethods.get(mId.id).exists {
+                        case (recvTy, sig) => isAllVirtualTargetsHO(recvTy, sig)
+                      }
+                  case _ =>
+                    isHeapOnlyTypeLocal(op.resty)
+                }
+                if (prodHO && ho.add(id.id)) passChanged = true
+              case nir.Inst.Ret(v) =>
+                sawRet = true
+                if (!isHeapOnlyVal(v, ho)) allRetHO = false
+              case _ => ()
+            }
+            pass += 1
+          }
+          (ho.toSet, sawRet && allRetHO)
+        }
+
+        val activeDirectDefns = allNonExternDefns.filter { d =>
+          val owner = d.name.owner
+          val sig = d.name.sig
+          !escapedGlobals.contains(d.name) &&
+            !entrySet.contains(d.name) &&
+            directAllCalls.get(d.name).exists(_.nonEmpty) &&
+            (sig.isCtor || (
+              sig.isMethod &&
+              !virtualMethodSigsHO.contains(sig) &&
+              !dynProxySigsHO.contains(sig.toProxy) &&
+              !owner.id.startsWith("scala.scalanative.runtime.")
+            ))
+        }
+        val activeHOTrackNames = mutable.Set.empty[nir.Global]
+        allNonExternDefns.foreach { d =>
+          if (isHelixReferenceType(d.ty.ret) && !isHeapOnlyTypeLocal(d.ty.ret)) {
+            activeHOTrackNames += d.name
+          }
+        }
+        activeDirectDefns.foreach { d =>
+          activeHOTrackNames += d.name
+          directAllCalls(d.name).foreach { case (caller, _) => activeHOTrackNames += caller }
+        }
+        heapOnlyCandidates.foreach { fname =>
+          allFieldStores.get(fname).foreach { stores =>
+            stores.foreach { case (dName, _, _) => activeHOTrackNames += dName }
+          }
+        }
+        val hoDefnsToTrack = allNonExternDefns.filter(d => activeHOTrackNames.contains(d.name))
+
+        var hoRound = 0
+        var hoChanged = true
+        while (hoChanged && hoRound < 8) {
+          hoChanged = false
+          hoDefnsToTrack.foreach { d =>
+            val (hoSet, isRetHO) = computeDefnHeapOnly(d)
+            val prev = defnHeapOnlyLocals.getOrElse(d.name, Set.empty)
+            val merged = prev ++ hoSet
+            if (merged.size > prev.size) {
+              defnHeapOnlyLocals(d.name) = merged
+              hoChanged = true
+            }
+            if (isRetHO && isHelixReferenceType(d.ty.ret) &&
+                !isHeapOnlyTypeLocal(d.ty.ret) &&
+                heapOnlyReturns.add(d.name)) {
+              hoChanged = true
+            }
+          }
+          activeDirectDefns.foreach { d =>
+            val calls = directAllCalls(d.name)
+            val params = d.insts.headOption match {
+              case Some(nir.Inst.Label(_, ps)) => ps
+              case _                           => Seq.empty
+            }
+            val startIdx = if (isCtorGlobal(d.name)) 1 else 0
+            var idx = startIdx
+            while (idx < params.length) {
+              val pTy = params(idx).ty
+              val key = (d.name, idx)
+              if (isHelixReferenceType(pTy) &&
+                  !isHeapOnlyTypeLocal(pTy) &&
+                  !heapOnlyParams.contains(key)) {
+                val allPassHO = calls.forall {
+                  case (callerName, callArgs) =>
+                    idx < callArgs.length && {
+                      val callerHO =
+                        defnHeapOnlyLocals.getOrElse(callerName, Set.empty)
+                      isHeapOnlyVal(callArgs(idx), callerHO)
+                    }
+                }
+                if (allPassHO && heapOnlyParams.add(key)) {
+                  hoChanged = true
+                }
+              }
+              idx += 1
+            }
+          }
+          heapOnlyCandidates.foreach { fname =>
+            if (!heapOnlyFieldsSet.contains(fname)) {
+              val stores = allFieldStores(fname)
+              val allStoresHO = stores.nonEmpty && stores.forall {
+                case (defnName, _, storedVal) =>
+                  val defnHO = defnHeapOnlyLocals.getOrElse(defnName, Set.empty)
+                  isHeapOnlyVal(storedVal, defnHO)
+              }
+              if (allStoresHO && heapOnlyFieldsSet.add(fname)) {
+                hoChanged = true
+              }
+            }
+          }
+          hoRound += 1
+        }
+      }
     }
 
     // -------------------------------------------------------------------------
@@ -2302,17 +2652,18 @@ private[scalanative] object HelixLoweringAnalysis {
         val finalFieldLoads =
           mutable.Map.empty[nir.Global.Member, mutable.ArrayBuffer[(nir.Defn.Define, Long)]]
 
+        val typeGeneratedSig: nir.Sig = nir.Sig.Generated("type").mangled
         def scanGlobalRef(g: nir.Global, isDirectCallTarget: Boolean): Unit = {
           if (!isDirectCallTarget && candidateNames.contains(g)) {
             escapedCandGlobals += g
           }
           g match {
             case m: nir.Global.Member =>
-              if (!isDirectCallTarget && m.sig != nir.Sig.Generated("type")) {
+              if (!isDirectCallTarget && m.sig != typeGeneratedSig) {
                 escapedMemberGlobals += m
               }
               if (candidateOwners.contains(m.owner) &&
-                  m.sig != nir.Sig.Generated("type") &&
+                  m.sig != typeGeneratedSig &&
                   !(isDirectCallTarget && (m.sig.isCtor || candidateNames.contains(m)))) {
                 ownerEscapedGlobal += m.owner
               }
@@ -2822,9 +3173,11 @@ private[scalanative] object HelixLoweringAnalysis {
       cloneableClasses = cloneable,
       safepointFreeMethods = safepointFree.toSet,
       readOnlySafepointFreeMethods = readOnlySafepointFree.toSet,
+      readOnlyNonAcquireSafepointFreeMethods = readOnlyNonAcquireSafepointFree.toSet,
       freshSatbFreeReturnMethods = freshSatbRet.toSet,
       freshYoungReturnMethods = freshYoungRet.toSet,
       definitelyNonNullFields = nonNullFields.toSet,
+      heapOnlyFields = heapOnlyFieldsSet.toSet,
       nonEscapingBoxedPtrRetMethods = nonEscapingBoxedPtrRet.toSet,
       offHeapRawPtrEscapingClasses = offHeapPinnedClasses.toSet
     )

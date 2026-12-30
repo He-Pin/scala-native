@@ -204,7 +204,8 @@ private[scalanative] final class HelixCompressedLowering(
       resultTy: nir.Type,
       unwind: => nir.Next,
       knownNonNull: Boolean = false,
-      needsPin: Boolean = true
+      needsPin: Boolean = true,
+      knownHeapOnly: Boolean = false
   )(implicit
       fresh: nir.Fresh,
       srcPosition: nir.SourcePosition,
@@ -301,7 +302,7 @@ private[scalanative] final class HelixCompressedLowering(
     val rawPtr =
       if (staticOnly) {
         decodeStaticOnly()
-      } else if (analysis.isGuaranteedHeapOnlyType(resultTy)) {
+      } else if (knownHeapOnly || analysis.isGuaranteedHeapOnlyType(resultTy)) {
         decodeHeapOnly()
       } else if (!analysis.hasOffHeapDynamicObjects) {
         decodeHeapOrStatic()
@@ -374,7 +375,8 @@ private[scalanative] final class HelixCompressedLowering(
       slotTy: nir.Type,
       unwind: => nir.Next,
       needsPin: Boolean = true,
-      knownNonNull: Boolean = false
+      knownNonNull: Boolean = false,
+      knownHeapOnly: Boolean = false
   )(implicit
       fresh: nir.Fresh,
       srcPosition: nir.SourcePosition,
@@ -429,6 +431,7 @@ private[scalanative] final class HelixCompressedLowering(
       )
     val heapOnly =
       !staticOnly && (
+        knownHeapOnly ||
         analysis.isGuaranteedHeapOnlyType(slotTy) ||
         analysis.isGuaranteedHeapOnlyType(origVal.ty)
       )

@@ -206,6 +206,7 @@ class StepObservation:
     server_alive: bool = True
     corruptions: int = 0
     raw_err: str = ""
+    driver_saturated: bool = False
     extra: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -346,6 +347,9 @@ class CeilingEscalator:
             rec = _record("COARSE", float(k))
             if rec["passed"]:
                 last_coarse_pass = float(k)
+                if rec.get("driver_saturated"):
+                    hit_safety_cap = True
+                    break
                 k += 1
             else:
                 first_coarse_fail = float(k)
@@ -502,8 +506,14 @@ def parse_ghz_json_output(raw_text: str) -> Dict[str, Any]:
     }
 
 
-def parse_gc_csv_delta(csv_path: Path, start_row: int) -> Tuple[int, Dict[str, Any]]:
+def parse_gc_csv_delta(
+    csv_path: Path, start_row: int, min_start_ns: int = 0
+) -> Tuple[int, Dict[str, Any]]:
     """Parse Helix `GC_STATS_FILE` rows strictly after `start_row` (1-based data index).
+
+    When `min_start_ns > 0`, skips events whose monotonic `start_ns` timestamp
+    (`row[2]`) precedes `min_start_ns` so late-flushed rows from a prior stage
+    never contaminate FINE10 or RECOVERY telemetry.
 
     Matches `HelixSynchronizer.c` CSV columns:
       `event_type,phase,start_ns,ttsp_ns,work_ns,time_ns`
@@ -575,6 +585,7 @@ def parse_gc_csv_delta(csv_path: Path, start_row: int) -> Tuple[int, Dict[str, A
                 continue
             phase = row[1].strip()
             try:
+                ev_start_ns = int(row[2].strip())
                 ttsp_ns = int(row[3].strip())
                 work_ns = int(row[4].strip())
                 tot_ns = int(row[5].strip())
@@ -583,6 +594,8 @@ def parse_gc_csv_delta(csv_path: Path, start_row: int) -> Tuple[int, Dict[str, A
                 continue
             if ttsp_ns < 0 or work_ns < 0 or tot_ns < 0:
                 malformed += 1
+                continue
+            if min_start_ns > 0 and ev_start_ns > 0 and ev_start_ns < min_start_ns:
                 continue
 
             if ev_type == "satb_fallback":

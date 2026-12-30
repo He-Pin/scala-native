@@ -109,6 +109,10 @@ private[scalanative] object HelixBarrierVerifier {
   private val HeapArrayAllocMethods: Set[nir.Global] =
     Lower.allArrayHeapAlloc.toSet + Lower.typedArrayHeapAlloc
 
+  // `Global.Member.sig` stores mangled `nir.Sig`, never `Sig.Unmangled`.
+  private val TypeGeneratedSig: nir.Sig =
+    nir.Sig.Generated("type").mangled
+
   private def fail(defnName: nir.Global, rule: String, msg: String): Nothing =
     throw new HelixBarrierVerificationException(defnName, rule, msg)
 
@@ -179,7 +183,7 @@ private[scalanative] object HelixBarrierVerifier {
                 )) {
               args.headOption match {
                 case Some(nir.Val.Global(nir.Global.Member(clsName, sig), _))
-                    if sig == nir.Sig.Generated("type") &&
+                    if sig == TypeGeneratedSig &&
                       clsName == nir.Rt.BlobArray.name =>
                   fail(
                     defnName,
@@ -190,7 +194,7 @@ private[scalanative] object HelixBarrierVerifier {
               }
             }
             args.headOption match {
-              case Some(nir.Val.Global(nir.Global.Member(clsName, sig), _)) if sig == nir.Sig.Generated("type") =>
+              case Some(nir.Val.Global(nir.Global.Member(clsName, sig), _)) if sig == TypeGeneratedSig =>
                 meta.analysis.infos.get(clsName) match {
                   case Some(cls: Class)
                       if meta.layout(cls).hasConservativeFields &&
@@ -589,7 +593,7 @@ private[scalanative] object HelixBarrierVerifier {
                 if (isStackVal(ptr) && stackDerived.add(lid)) changed = true
 
               case nir.Op.Call(_, nir.Val.Global(callee, _), Seq(arg))
-                  if externName(callee).contains("llvm.threadlocal.address.p0") &&
+                  if callee == AllocationFastPath.ThreadLocalAddressName &&
                     isHelixTlabGlobal(arg) =>
                 if (helixTlabAddrIds.add(lid)) changed = true
 
@@ -1455,11 +1459,87 @@ private[scalanative] object HelixBarrierVerifier {
       }
     }
     if (inlineTlabBumpedStarts.nonEmpty) {
+      val headerWordToClass: Map[Long, nir.Global.Top] =
+        if (!meta.usesCompactClassRefs) Map.empty
+        else {
+          meta.classBase.members.flatMap { cls =>
+            meta.classBase.offsetOf(meta.rtti(cls).name).map { off =>
+              ClassReference.headerWord(off) -> cls.name
+            }
+          }.toMap
+        }
+
+      // Extract the RTTI class name from all 3 `Lower.genStoreHeader` shapes:
+      // 1) Non-compact header: `Store(_, start, Val.Global(Member(cls, "type")))`
+      // 2) Compact ClassBase header: `Store(Long, start, Val.Long(headerWord))`
+      // 3) Compact out-of-ClassBase header:
+      //    `Store(Int, Elem(Byte, start, Seq(Long(ReferenceOffset))),
+      //           Trunc(Int, Isub(Long, Ptrtoint(Member(cls, "type")),
+      //                                 Ptrtoint(ClassReference.Base))))`
+      def extractHeaderStoreTargetAndClass(
+          storeTy: nir.Type,
+          slotPtr: nir.Val,
+          storeVal: nir.Val
+      ): Option[(Long, nir.Global.Top)] = {
+        canonValId(slotPtr) match {
+          case Some(startCid) if inlineTlabBumpedStarts.contains(startCid) =>
+            storeVal match {
+              case nir.Val.Global(nir.Global.Member(clsName, sig), _) if sig == TypeGeneratedSig =>
+                Some((startCid, clsName))
+              case nir.Val.Long(word) if storeTy == nir.Type.Long =>
+                headerWordToClass.get(word).map(clsName => (startCid, clsName))
+              case _ => None
+            }
+          case Some(ptrCid) if storeTy == nir.Type.Int =>
+            defOps.get(ptrCid) match {
+              case Some(
+                    nir.Op.Elem(
+                      nir.Type.Byte,
+                      baseObj,
+                      Seq(nir.Val.Long(off))
+                    )
+                  ) if off == ClassReference.ReferenceOffset.toLong =>
+                canonValId(baseObj).filter(inlineTlabBumpedStarts.contains).flatMap { startCid =>
+                  canonValId(storeVal).flatMap(defOps.get) match {
+                    case Some(nir.Op.Conv(nir.Conv.Trunc, nir.Type.Int, diffVal)) =>
+                      canonValId(diffVal).flatMap(defOps.get) match {
+                        case Some(nir.Op.Bin(nir.Bin.Isub, nir.Type.Long, rttiIntVal, baseIntVal)) =>
+                          val baseOk =
+                            canonValId(baseIntVal).flatMap(defOps.get) match {
+                              case Some(nir.Op.Conv(nir.Conv.Ptrtoint, nir.Type.Long, baseGlobal)) if baseGlobal == ClassReference.Base =>
+                                true
+                              case _ => false
+                            }
+                          if (!baseOk) None
+                          else {
+                            canonValId(rttiIntVal).flatMap(defOps.get) match {
+                              case Some(
+                                    nir.Op.Conv(
+                                      nir.Conv.Ptrtoint,
+                                      nir.Type.Long,
+                                      nir.Val.Global(nir.Global.Member(clsName, sig), _)
+                                    )
+                                  ) if sig == TypeGeneratedSig =>
+                                Some((startCid, clsName))
+                              case _ => None
+                            }
+                          }
+                        case _ => None
+                      }
+                    case _ => None
+                  }
+                }
+              case _ => None
+            }
+          case _ => None
+        }
+      }
+
       reachableBlocks.foreach { blk =>
         blk.insts.foreach {
-          case nir.Inst.Let(_, nir.Op.Store(_, slotPtr, storeVal, _, _), _) if canonValId(slotPtr).exists(inlineTlabBumpedStarts.contains) =>
-            storeVal match {
-              case nir.Val.Global(nir.Global.Member(clsName, sig), _) if sig == nir.Sig.Generated("type") =>
+          case nir.Inst.Let(_, nir.Op.Store(storeTy, slotPtr, storeVal, _, _), _) =>
+            extractHeaderStoreTargetAndClass(storeTy, slotPtr, storeVal).foreach {
+              case (_, clsName) =>
                 if (clsName == nir.Rt.BlobArray.name) {
                   fail(
                     defnName,
@@ -1478,7 +1558,6 @@ private[scalanative] object HelixBarrierVerifier {
                     )
                   case _ => ()
                 }
-              case _ => ()
             }
           case _ => ()
         }

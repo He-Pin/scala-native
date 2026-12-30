@@ -247,7 +247,7 @@ class AllocationFastPathTest extends CodeGenSpec {
     ir(c => setup(c.withGC(GC.helix)), extra)
 
   private val helixThreadLocal =
-    "@\"helixCurrentTlab_storage\" = external thread_local global ptr"
+    "@\"helixCurrentTlab_storage\" = external hidden thread_local global ptr"
   private val helixTlabAddress =
     "@\"llvm.threadlocal.address.p0\"(ptr @\"helixCurrentTlab_storage\")"
 
@@ -313,7 +313,9 @@ class AllocationFastPathTest extends CodeGenSpec {
     val module = helixIr(_.withMultithreading(false))
     assertFalse(module.contains(helixThreadLocal))
     assertTrue(
-      module.contains("@\"helixCurrentTlab_storage\" = external global ptr")
+      module.contains(
+        "@\"helixCurrentTlab_storage\" = external hidden global ptr"
+      )
     )
     assertHelixInline(module, "load ptr, ptr @\"helixCurrentTlab_storage\"")
   }
@@ -474,6 +476,61 @@ class AllocationFastPathTest extends CodeGenSpec {
       litBody.contains("@\"helixCurrentTlab_storage\"") &&
         litBody.contains("@\"llvm.prefetch.p0\"") &&
         litBody.contains("@\"scalanative_GC_helix_alloc_small_array\"(")
+    )
+  }
+
+  @Test def helixInlineLeafArrayThresholdRoutesLargeBuffersToYoungLeaf()
+      : Unit = {
+    val module = codegen(
+      entry = "Main",
+      sources = Map(
+        "Main.scala" ->
+          """|object Main {
+             |  @noinline def smallBytes(): Array[Byte] = new Array[Byte](128)
+             |  @noinline def largeBytes(): Array[Byte] = new Array[Byte](1024)
+             |  @noinline def dynBytes(n: Int): Array[Byte] = new Array[Byte](n)
+             |  def main(args: Array[String]): Unit = {
+             |    println(smallBytes().length)
+             |    println(largeBytes().length)
+             |    println(dynBytes(args.length).length)
+             |  }
+             |}""".stripMargin
+      ),
+      setupConfig = c =>
+        c.withMode(Mode.releaseFast)
+          .withGC(GC.helix)
+          .withMultithreading(false)
+          .withTargetTriple("arm64-apple-macosx11.0.0")
+    ) {
+      case (_, _, outfiles) =>
+        outfiles
+          .map(p => new String(Files.readAllBytes(p), UTF_8))
+          .mkString("\n")
+    }
+    val smallBody = function(module, "Main$D10smallBytes")
+    assertTrue(
+      s"Small <= 512B ByteArray should inline TLAB bump under Helix: $smallBody",
+      smallBody.contains("@\"helixCurrentTlab_storage\"")
+    )
+    val largeBody = function(module, "Main$D10largeBytes")
+    assertFalse(
+      s"Large >= 512B ByteArray must bypass mixed inline TLAB so it routes to YOUNG_LEAF: $largeBody",
+      largeBody.contains("@\"helixCurrentTlab_storage\"")
+    )
+    assertTrue(
+      s"Large >= 512B ByteArray must call stride-1 Helix allocator: $largeBody",
+      largeBody.contains("@\"scalanative_GC_helix_alloc_array_1\"(")
+    )
+    val dynBody = function(module, "Main$D8dynBytes")
+    assertTrue(
+      s"Dynamic ByteArray inline fast path must call stride-1 Helix allocator: $dynBody",
+      dynBody.contains("@\"scalanative_GC_helix_alloc_array_1\"(")
+    )
+    assertTrue(
+      s"Dynamic ByteArray inline fast path must guard at <= 512B leaf threshold (maxLen <= 488/496): $dynBody",
+      dynBody.contains("icmp ule i32") &&
+        (dynBody.contains(", 488") || dynBody.contains(", 496") ||
+        dynBody.contains(", 480"))
     )
   }
 
