@@ -1679,6 +1679,14 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     if (workerId >= 0 && workerId <= HELIX_MAX_GC_THREADS) {
         atomic_store_explicit(&heap->youngWorkerCardsScanned[workerId],
                               localDirtyCardsScanned, memory_order_release);
+    } else if (workerId == HELIX_WORKER_ID_FALLBACK) {
+        // Publish current-cycle single-thread fallback scan telemetry without
+        // touching `youngWorkerCardsScanned[]` or `workerMetrics[]` (owned by
+        // the concurrent Old GC task holding `taskDispatchLock`).
+        atomic_store_explicit(&heap->lastYoungCardTotalScanned,
+                              localDirtyCardsScanned, memory_order_release);
+        atomic_store_explicit(&heap->lastYoungCardImbalancePermille, 1000U,
+                              memory_order_release);
     }
     HelixHeap_RecordWorkerMetrics(heap, workerId,
                                   (uint64_t)localDirtyCardsScanned,

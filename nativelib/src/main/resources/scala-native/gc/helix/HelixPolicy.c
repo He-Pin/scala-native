@@ -3157,17 +3157,61 @@ void HelixPolicy_UpdatePulseEnvelope(HelixPulseEnvelope *env,
     } else if (freeHostMemPermille < muzzyBypassFloorPm) {
         env->holdTicks = 0U;
         uint64_t diff = prev - instRateBps;
-        uint64_t keep = (diff <= (UINT64_MAX / 7ULL)) ? ((diff * 7ULL) >> 3)
-                                                      : (diff - (diff >> 3));
-        env->envRateBps = instRateBps + keep;
+        // Exact ceiling eighth-decay (`ceil(diff / 8)`, matching
+        // `HelixElasticPacing.{lean,tla}` across all `uint64_t` with zero
+        // overflow kink at `UINT64_MAX / 7`).
+        uint64_t step = (diff == 0ULL) ? 0ULL : (((diff - 1ULL) >> 3) + 1ULL);
+        env->envRateBps = prev - step;
     } else if (env->holdTicks > 0U) {
         env->holdTicks--;
     } else {
         uint64_t diff = prev - instRateBps;
-        uint64_t keep = (diff <= (UINT64_MAX / 7ULL)) ? ((diff * 7ULL) >> 3)
-                                                      : (diff - (diff >> 3));
-        env->envRateBps = instRateBps + keep;
+        uint64_t step = (diff == 0ULL) ? 0ULL : (((diff - 1ULL) >> 3) + 1ULL);
+        env->envRateBps = prev - step;
     }
+}
+
+static uint64_t helixMulDiv64ExactLtDenom(uint64_t a, uint64_t b, uint64_t d) {
+    if (a == 0ULL || b == 0ULL) {
+        return 0ULL;
+    }
+    if ((a | b) <= 0xFFFFFFFFULL) {
+        return (a * b) / d;
+    }
+#if defined(__SIZEOF_INT128__)
+    return (uint64_t)(((__uint128_t)a * (__uint128_t)b) / (__uint128_t)d);
+#else
+    if (a <= (UINT64_MAX / b)) {
+        return (a * b) / d;
+    }
+    // Portable exact 64x64 -> 128-bit multiply followed by 128 / 64 restoring
+    // binary division (precondition: `0 < b < d`, so `hi < d` and the exact
+    // quotient fits in `uint64_t` with zero overflow on 32-bit ILP32 / MSVC).
+    uint64_t aLo = a & 0xFFFFFFFFULL;
+    uint64_t aHi = a >> 32;
+    uint64_t bLo = b & 0xFFFFFFFFULL;
+    uint64_t bHi = b >> 32;
+    uint64_t p0 = aLo * bLo;
+    uint64_t p1 = aLo * bHi;
+    uint64_t p2 = aHi * bLo;
+    uint64_t p3 = aHi * bHi;
+    uint64_t mid = (p0 >> 32) + (p1 & 0xFFFFFFFFULL) + (p2 & 0xFFFFFFFFULL);
+    uint64_t lo = (p0 & 0xFFFFFFFFULL) | (mid << 32);
+    uint64_t hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+    uint64_t rem = hi;
+    uint64_t quot = 0ULL;
+    for (unsigned bit = 0U; bit < 64U; bit++) {
+        uint64_t carry = rem >> 63;
+        rem = (rem << 1) | (lo >> 63);
+        lo <<= 1;
+        quot <<= 1;
+        if (carry != 0ULL || rem >= d) {
+            rem -= d;
+            quot |= 1ULL;
+        }
+    }
+    return quot;
+#endif
 }
 
 uint32_t HelixPolicy_RollingMax4U32(uint32_t s0, uint32_t s1, uint32_t s2,
@@ -3205,10 +3249,7 @@ uint32_t HelixPolicy_ComputeMemBalancerBaseRegions(
         radicand = UINT64_MAX;
     } else {
         uint64_t term1 = liveSq * q;
-        uint64_t term2 = (r == 0ULL) ? 0ULL
-                                     : ((liveSq <= (UINT64_MAX / r))
-                                            ? ((liveSq * r) / denom)
-                                            : ((liveSq / denom) * r));
+        uint64_t term2 = helixMulDiv64ExactLtDenom(liveSq, r, denom);
         radicand = (UINT64_MAX - term1 < term2) ? UINT64_MAX : (term1 + term2);
     }
     uint64_t sqrtHeadroom = HelixPolicy_Isqrt64(radicand);

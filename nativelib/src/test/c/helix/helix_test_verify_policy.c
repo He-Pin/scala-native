@@ -13906,6 +13906,28 @@ void test_elastic_square_wave_pacing_membalancer_pi_and_redline_snapback(void) {
         uint32_t h4 = mb4 - (64U + 8U + 16U);
         uint32_t h16 = mb16 - (64U + 8U + 16U);
         assert(h1 == 25U && h4 == 50U && h16 == 101U);
+
+        // Large-heap 64x64->128 exact mul-div monotonicity witness: when
+        // `liveSq * r > UINT64_MAX`, `sqrtHeadroom` must rise cleanly from
+        // `4096` to `5792` instead of collapsing to `0`.
+        uint32_t mbBig256 = HelixPolicy_ComputeMemBalancerBaseRegions(
+            8192U, (uint64_t)256ULL << 20, (uint64_t)10ULL << 30, 100U, 8U,
+            16U);
+        uint32_t mbBig512 = HelixPolicy_ComputeMemBalancerBaseRegions(
+            8192U, (uint64_t)512ULL << 20, (uint64_t)10ULL << 30, 100U, 8U,
+            16U);
+        assert(mbBig256 == (8192U + 4096U + 8U + 16U));
+        assert(mbBig512 == (8192U + 5792U + 8U + 16U));
+
+        // Exact ceil(diff / 8) decay parity across non-multiples of 8 and
+        // `UINT64_MAX` (matches `HelixElasticPacing.{lean,tla}` with zero
+        // kink).
+        HelixPulseEnvelope ceilEnv = {19ULL, 0U, 0U};
+        HelixPolicy_UpdatePulseEnvelope(&ceilEnv, 10ULL, 3U, 800U, 240U);
+        assert(ceilEnv.envRateBps == 17ULL && ceilEnv.holdTicks == 0U);
+        HelixPulseEnvelope maxDecayEnv = {UINT64_MAX, 0U, 0U};
+        HelixPolicy_UpdatePulseEnvelope(&maxDecayEnv, 0ULL, 3U, 800U, 240U);
+        assert(maxDecayEnv.envRateBps == (UINT64_MAX - (1ULL << 61)));
     }
 
     // 2. Post-idle active burst window (zero 300x idle dilution) + fast-attack
@@ -14025,6 +14047,26 @@ void test_elastic_square_wave_pacing_membalancer_pi_and_redline_snapback(void) {
         assert(epAfter > epBefore);
         assert(fullAfter == fullBefore);
         assert(livePressPm <= 1000U);
+
+        // Single-thread fallback Young evac path (`HELIX_WORKER_ID_FALLBACK`
+        // when `taskDispatchLock` is held by Old Phase 1/3) must still publish
+        // fresh `lastYoungCardTotalScanned` and
+        // `lastYoungCardImbalancePermille` (`1000U`) instead of leaving stale
+        // previous-cycle diagnostics (invoke fallback worker directly so the
+        // test stays portable across recursive Windows CRITICAL_SECTION).
+        atomic_store_explicit(&helixHeap.lastYoungCardTotalScanned,
+                              (size_t)999999U, memory_order_release);
+        atomic_store_explicit(&helixHeap.lastYoungCardImbalancePermille, 4321U,
+                              memory_order_release);
+        helixHeap.youngCardLimit = 0U;
+        atomic_store_explicit(&helixHeap.youngCardCursor, 0U,
+                              memory_order_release);
+        HelixCollector_ExecuteWorkerTask(&helixHeap, HELIX_WORKER_ID_FALLBACK,
+                                         HELIX_TASK_YOUNG_EVAC);
+        assert(atomic_load_explicit(&helixHeap.lastYoungCardTotalScanned,
+                                    memory_order_acquire) == 0U);
+        assert(atomic_load_explicit(&helixHeap.lastYoungCardImbalancePermille,
+                                    memory_order_acquire) == 1000U);
     }
 
     printf("  [Test 127] PASS (elastic square-wave pulse pacing, MemBalancer "

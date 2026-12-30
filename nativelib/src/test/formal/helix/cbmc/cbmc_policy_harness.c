@@ -165,6 +165,16 @@ int main(void) {
         .envRateBps = 0ULL, .holdTicks = 0U, .reserved0 = 0U};
     HelixPolicy_UpdatePulseEnvelope(&zeroEnv, 0ULL, 3U, 800U, 240U);
     assert(zeroEnv.envRateBps == 0ULL && zeroEnv.holdTicks == 0U);
+    // Exact ceil(diff / 8) decay parity across non-multiples of 8 and
+    // UINT64_MAX (zero overflow kink at `UINT64_MAX / 7`).
+    HelixPulseEnvelope ceilEnv = {
+        .envRateBps = 19ULL, .holdTicks = 0U, .reserved0 = 0U};
+    HelixPolicy_UpdatePulseEnvelope(&ceilEnv, 10ULL, 3U, 800U, 240U);
+    assert(ceilEnv.envRateBps == 17ULL && ceilEnv.holdTicks == 0U);
+    HelixPulseEnvelope maxDecayEnv = {
+        .envRateBps = UINT64_MAX, .holdTicks = 0U, .reserved0 = 0U};
+    HelixPolicy_UpdatePulseEnvelope(&maxDecayEnv, 0ULL, 3U, 800U, 240U);
+    assert(maxDecayEnv.envRateBps == (UINT64_MAX - (1ULL << 61)));
 
     // 4-sample rolling max (Go consMark-style conservative assist floor).
     uint32_t s0 = nondet_uint32();
@@ -203,6 +213,17 @@ int main(void) {
     assert(HelixPolicy_ComputeMemBalancerBaseRegions(
                UINT32_MAX, UINT64_MAX, UINT64_MAX, UINT32_MAX, UINT32_MAX,
                UINT32_MAX) == UINT32_MAX);
+    // Exact 128-bit mul-div witness (64-bit `__uint128_t` AND 32-bit restoring
+    // divider): `liveSq * r > UINT64_MAX` must never collapse `sqrtHeadroom`
+    // from `4096` to `0` when promo doubles `256 MiB/s -> 512 MiB/s` at 8192
+    // live regions and 10 GiB/s scan rate.
+    uint32_t mbBig256 = HelixPolicy_ComputeMemBalancerBaseRegions(
+        8192U, (uint64_t)256ULL << 20, (uint64_t)10ULL << 30, 100U, 8U, 16U);
+    uint32_t mbBig512 = HelixPolicy_ComputeMemBalancerBaseRegions(
+        8192U, (uint64_t)512ULL << 20, (uint64_t)10ULL << 30, 100U, 8U, 16U);
+    assert(mbBig256 == (8192U + 4096U + 8U + 16U));
+    assert(mbBig512 == (8192U + 5792U + 8U + 16U));
+    assert(mbBig256 < mbBig512);
 
     // Dimensionally exact stall-inclusive TCP work mapping (zero double-divide
     // across 0.25c, 1c, 8c, 32c, and oversubscribed thread counts):

@@ -70,13 +70,19 @@ QuarterGap80(d) ==
     ELSE IF d >= 4 THEN 1
     ELSE 0
 
-\* Pure-LIA eighth-decay step max(1, floor(d / 8)) for d in [1..80] (zero \div AST):
+\* Pure-LIA eighth-decay step ceil(d / 8) for d in [1..80] (zero \div AST,
+\* 1:1 with `HelixPolicy_UpdatePulseEnvelope` & `HelixElasticPacing.lean`):
 \* @type: Int => Int;
 EighthDecay80(d) ==
-    IF d >= 64 THEN 8
-    ELSE IF d >= 48 THEN 6
-    ELSE IF d >= 32 THEN 4
-    ELSE IF d >= 16 THEN 2
+    IF d >= 73 THEN 10
+    ELSE IF d >= 65 THEN 9
+    ELSE IF d >= 57 THEN 8
+    ELSE IF d >= 49 THEN 7
+    ELSE IF d >= 41 THEN 6
+    ELSE IF d >= 33 THEN 5
+    ELSE IF d >= 25 THEN 4
+    ELSE IF d >= 17 THEN 3
+    ELSE IF d >= 9 THEN 2
     ELSE 1
 
 \* Pure-LIA PI integral trim floor(i / 16) for i in [-250..500] (zero \div AST):
