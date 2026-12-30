@@ -334,7 +334,8 @@ static bool helixRawLinuxMbind(HelixHeap *heap, void *addr, size_t len,
                                   memory_order_relaxed);
         return true;
     }
-    if (err == EPERM || err == ENOSYS || err == ENOTSUP) {
+    if (err == EPERM || err == ENOSYS || err == ENOTSUP || err == ENOMEM ||
+        err == EINVAL) {
         atomic_store_explicit(&heap->numaMbindSupported, false,
                               memory_order_relaxed);
     }
@@ -468,8 +469,8 @@ void HelixHeap_ConfigureSyntheticNumaForTestEx(HelixHeap *heap,
         heap->numaHumongousInterleave = 0U;
         atomic_store_explicit(&heap->numaMbindSupported, false,
                               memory_order_relaxed);
-        heap->numaBlockShift =
-            HelixPolicy_ChooseNumaBlockShift(heap->regionSize);
+        heap->numaBlockShift = HelixPolicy_ChooseNumaBlockShiftForHeap(
+            heap->regionSize, heap->maxRegions);
         HelixPolicy_BuildNumaWordMasks(1U, heap->numaBlockShift,
                                        heap->numaWordMasks);
         return;
@@ -487,7 +488,8 @@ void HelixHeap_ConfigureSyntheticNumaForTestEx(HelixHeap *heap,
         (configMode == (uint8_t)HELIX_NUMA_CONFIG_AUTO) ? 1U : 0U;
     atomic_store_explicit(&heap->numaMbindSupported, false,
                           memory_order_relaxed);
-    heap->numaBlockShift = HelixPolicy_ChooseNumaBlockShift(heap->regionSize);
+    heap->numaBlockShift = HelixPolicy_ChooseNumaBlockShiftForHeap(
+        heap->regionSize, heap->maxRegions);
     for (uint32_t s = 0U; s < nodeCount; s++) {
         heap->numaPhysNodeIds[s] = (uint16_t)s;
     }
@@ -521,7 +523,8 @@ static void helixInitNumaTopology(HelixHeap *heap,
     int compileNumaMode = (int)HELIX_NUMA_CONFIG_AUTO;
 #endif
     heap->numaNodeCount = 1U;
-    heap->numaBlockShift = HelixPolicy_ChooseNumaBlockShift(regionSize);
+    heap->numaBlockShift =
+        HelixPolicy_ChooseNumaBlockShiftForHeap(regionSize, heap->maxRegions);
     heap->numaPolicyMode = HELIX_NUMA_MODE_OFF;
     heap->numaConfigMode = (compileNumaMode >= (int)HELIX_NUMA_CONFIG_AUTO &&
                             compileNumaMode <= (int)HELIX_NUMA_CONFIG_OFF)
@@ -785,8 +788,8 @@ uint8_t HelixNuma_CurrentDomain(int slotIdx) {
             uSlot = s % helixHeap.numaNodeCount;
             rank = s / helixHeap.numaNodeCount;
         }
-        return (uint8_t)(((uSlot << 2) | ((rank >> 2) & 3U)) &
-                         HELIX_NUMA_DOMAIN_MASK);
+        return HelixPolicy_EncodeNumaDomain(uSlot, rank >> 2,
+                                            helixHeap.numaNodeCount);
     }
 #if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU) &&             \
     defined(__GLIBC__) &&                                                      \
@@ -794,15 +797,41 @@ uint8_t HelixNuma_CurrentDomain(int slotIdx) {
     unsigned cpu = 0U;
     unsigned node = 0U;
     if (getcpu(&cpu, &node) == 0) {
-        // Combine socket NUMA node (4 sockets) with 8-core L3 CCX group (4
-        // CCXs per socket = 16 disjoint domains) so multi-socket nodes never
-        // alias Socket 0 CCXs.
-        return (uint8_t)(((node << 2) | ((cpu >> 3) & 3U)) &
-                         HELIX_NUMA_DOMAIN_MASK);
+        if (helixHeap.initialized && helixHeap.numaNodeCount > 1U) {
+            uint32_t nodeCount = helixHeap.numaNodeCount;
+            uint32_t logicalSlot = UINT32_MAX;
+            uint32_t subGroup = cpu >> 3;
+            if (cpu < HELIX_NUMA_MAX_CPUS &&
+                helixHeap.numaCpuToSlot[cpu] >= 0) {
+                logicalSlot = (uint32_t)helixHeap.numaCpuToSlot[cpu];
+                subGroup = (uint32_t)helixHeap.numaCpuLocalRank[cpu] >> 2;
+            } else {
+                for (uint32_t s = 0U; s < nodeCount; s++) {
+                    if (helixHeap.numaPhysNodeIds[s] == node) {
+                        logicalSlot = s;
+                        break;
+                    }
+                }
+            }
+            if (logicalSlot < nodeCount) {
+                return HelixPolicy_EncodeNumaDomain(logicalSlot, subGroup,
+                                                    nodeCount);
+            }
+        }
+        uint32_t fallbackNodes = (node >= 4U) ? (node + 1U) : 4U;
+        return HelixPolicy_EncodeNumaDomain(node, cpu >> 3, fallbackNodes);
     }
 #elif defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     int cpu = sched_getcpu();
     if (cpu >= 0) {
+        if (helixHeap.initialized && helixHeap.numaNodeCount > 1U &&
+            (uint32_t)cpu < HELIX_NUMA_MAX_CPUS &&
+            helixHeap.numaCpuToSlot[cpu] >= 0) {
+            return HelixPolicy_EncodeNumaDomain(
+                (uint32_t)helixHeap.numaCpuToSlot[cpu],
+                (uint32_t)helixHeap.numaCpuLocalRank[cpu] >> 2,
+                helixHeap.numaNodeCount);
+        }
         return (uint8_t)(((unsigned)cpu >> 3) & HELIX_NUMA_DOMAIN_MASK);
     }
 #endif
@@ -1200,6 +1229,7 @@ void HelixHeap_EnsureYoungMetadata(HelixHeap *heap) {
         heap->cardSnapshot = (uint8_t *)reserveMetadataOrExit(
             heap, heap->cardCount, "helix-card-snapshot", true,
             HELIX_BACKING_CORE_META, HELIX_BACKING_CAT_CARD_TABLES);
+        heap->cardBackingYoung = heap->cardSnapshot;
         heap->youngWorkDeque = helixShouldAllocParallelDeques(heap)
                                    ? HelixChunkDequePool_Create()
                                    : NULL;
@@ -1258,6 +1288,10 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
         heap->oldGroupCardSnapshot = (uint8_t *)reserveMetadataOrExit(
             heap, heap->cardCount, "helix-old-card-snapshot", true,
             HELIX_BACKING_CONC_META, HELIX_BACKING_CAT_CARD_TABLES);
+        heap->cardBackingOld[0] = heap->oldDeltaCards;
+        heap->cardBackingOld[1] = heap->oldGroupDeltaSnap;
+        heap->cardBackingOld[2] = heap->oldGroupDrainCards;
+        heap->cardBackingOld[3] = heap->oldGroupCardSnapshot;
         _Static_assert(((size_t)1U << HELIX_MAX_REGION_SHIFT) <= UINT32_MAX,
                        "oldPhase4YoungLimitOff uint32_t must hold regionSize");
         heap->oldPhase4YoungLimitOff =
@@ -1485,6 +1519,15 @@ static inline uint64_t helixNumaSlotWordFilter(const HelixHeap *heap,
         return localPass ? ~0ULL : 0ULL;
     }
     uint32_t uSlot = (uint32_t)preferredSlot % heap->numaNodeCount;
+    if (heap->numaBlockShift >= 6U) {
+        // Every 64-region bitmap word falls uniformly inside a single NUMA
+        // block when `numaBlockShift >= 6` (e.g. TB-scale VMA-bounded blocks),
+        // giving exact O(1) filtering with zero mask-table expansion.
+        uint32_t wordSlot =
+            (w >> (heap->numaBlockShift - 6U)) % heap->numaNodeCount;
+        bool isLocal = (wordSlot == uSlot);
+        return (isLocal == localPass) ? ~0ULL : 0ULL;
+    }
     uint64_t m = heap->numaWordMasks[w % heap->numaNodeCount][uSlot];
     return localPass ? m : ~m;
 }
@@ -2482,6 +2525,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->cardTable = (uint8_t *)reserveMetadataOrExit(
         heap, cardCount, "helix-card-table", true, HELIX_BACKING_CORE_META,
         HELIX_BACKING_CAT_CARD_TABLES);
+    heap->cardBackingInit = heap->cardTable;
 
     size_t objBitmapBytes = HelixBitmap_RequiredBytes(granuleCount);
     void *allocBmMem = reserveMetadataOrExit(
@@ -3266,6 +3310,11 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     heap->oldGroupDeltaBundleSnap.words = NULL;
     heap->oldGroupDrainCards = NULL;
     heap->oldGroupCardSnapshot = NULL;
+    heap->cardBackingInit = NULL;
+    heap->cardBackingYoung = NULL;
+    for (int ci = 0; ci < 4; ci++) {
+        heap->cardBackingOld[ci] = NULL;
+    }
     heap->oldPhase4YoungLimitOff = NULL;
     heap->spanQueueState = NULL;
     heap->allocBitmap.words = NULL;

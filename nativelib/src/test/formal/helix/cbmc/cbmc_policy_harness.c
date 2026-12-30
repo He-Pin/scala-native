@@ -1931,6 +1931,43 @@ int main(void) {
         assert(bShift >= HELIX_NUMA_MIN_BLOCK_SHIFT &&
                bShift <= HELIX_NUMA_MAX_BLOCK_SHIFT);
 
+        // Multi-TB VMA-bounded NUMA block shift (`maxRegions >> shift <= 4096`
+        // for any realistic heap up to 2^28 regions; preserves 4-region quad
+        // alignment for all `shift >= 2`).
+        uint32_t symMaxR = nondet_uint32();
+        uint32_t heapShift =
+            HelixPolicy_ChooseNumaBlockShiftForHeap(symRegSz, symMaxR);
+        assert(heapShift >= bShift &&
+               heapShift <= HELIX_NUMA_MAX_VMA_BLOCK_SHIFT);
+        if (symMaxR <= ((uint32_t)HELIX_NUMA_MAX_VMA_BLOCKS
+                        << HELIX_NUMA_MAX_VMA_BLOCK_SHIFT)) {
+            assert((symMaxR >> heapShift) <= HELIX_NUMA_MAX_VMA_BLOCKS);
+        }
+        assert(HelixPolicy_ChooseNumaBlockShiftForHeap((size_t)4U << 20,
+                                                       262144U) == 6U);
+        assert(HelixPolicy_ChooseNumaBlockShiftForHeap((size_t)128U << 20,
+                                                       65536U) == 4U);
+        assert(HelixPolicy_ChooseNumaBlockShiftForHeap((size_t)4U << 20,
+                                                       2097152U) == 9U);
+
+        // Adaptive 1..16-socket domain encoding: injective socket separation
+        // across all `2 <= nodeCount <= 16` (zero 8-socket aliasing).
+        uint32_t domNodes = nondet_uint32();
+        uint32_t domA = nondet_uint32();
+        uint32_t domB = nondet_uint32();
+        uint32_t subA = nondet_uint32();
+        uint32_t subB = nondet_uint32();
+        uint8_t encAny = HelixPolicy_EncodeNumaDomain(domA, subA, domNodes);
+        assert(encAny < HELIX_NUMA_MAX_DOMAINS);
+        if (domNodes >= 2U && domNodes <= HELIX_NUMA_MAX_NODES &&
+            domA < domNodes && domB < domNodes && domA != domB) {
+            uint8_t encA = HelixPolicy_EncodeNumaDomain(domA, subA, domNodes);
+            uint8_t encB = HelixPolicy_EncodeNumaDomain(domB, subB, domNodes);
+            assert(encA < HELIX_NUMA_MAX_DOMAINS &&
+                   encB < HELIX_NUMA_MAX_DOMAINS);
+            assert(encA != encB);
+        }
+
         uint32_t symNodes = nondet_uint32();
         uint32_t symRegId = nondet_uint32();
         uint32_t quadBase = symRegId & ~3U;

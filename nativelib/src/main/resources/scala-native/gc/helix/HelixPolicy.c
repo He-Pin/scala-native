@@ -2509,6 +2509,42 @@ uint32_t HelixPolicy_ChooseNumaBlockShift(size_t regionSize) {
     return shift;
 }
 
+uint32_t HelixPolicy_ChooseNumaBlockShiftForHeap(size_t regionSize,
+                                                 uint32_t maxRegions) {
+    uint32_t shift = HelixPolicy_ChooseNumaBlockShift(regionSize);
+    // Bound total `MPOL_PREFERRED` NUMA block runs to <= 4096 VMAs (< 7% of
+    // Linux default `vm.max_map_count = 65530`) on 1–8 TiB heaps even when
+    // smaller regions are configured.
+    while (shift < HELIX_NUMA_MAX_VMA_BLOCK_SHIFT &&
+           (maxRegions >> shift) > HELIX_NUMA_MAX_VMA_BLOCKS) {
+        shift++;
+    }
+    return shift;
+}
+
+uint8_t HelixPolicy_EncodeNumaDomain(uint32_t node, uint32_t subGroup,
+                                     uint32_t nodeCount) {
+    // Partition the 4-bit domain index [0..15] adaptively between physical
+    // socket/node bits and intra-socket L3/CCX subgroup bits so 2-, 4-, 8-,
+    // and 16-socket hosts never suffer cross-socket domain aliasing.
+    if (nodeCount <= 1U) {
+        return (uint8_t)(subGroup & HELIX_NUMA_DOMAIN_MASK);
+    }
+    if (nodeCount <= 2U) {
+        return (uint8_t)((((node & 1U) << 3) | (subGroup & 7U)) &
+                         HELIX_NUMA_DOMAIN_MASK);
+    }
+    if (nodeCount <= 4U) {
+        return (uint8_t)((((node & 3U) << 2) | (subGroup & 3U)) &
+                         HELIX_NUMA_DOMAIN_MASK);
+    }
+    if (nodeCount <= 8U) {
+        return (uint8_t)((((node & 7U) << 1) | (subGroup & 1U)) &
+                         HELIX_NUMA_DOMAIN_MASK);
+    }
+    return (uint8_t)(node & HELIX_NUMA_DOMAIN_MASK);
+}
+
 uint32_t HelixPolicy_NumaSlotForRegion(uint32_t regionId, uint32_t blockShift,
                                        uint32_t nodeCount) {
     if (nodeCount <= 1U) {
@@ -2519,8 +2555,8 @@ uint32_t HelixPolicy_NumaSlotForRegion(uint32_t regionId, uint32_t blockShift,
     }
     if (blockShift < HELIX_NUMA_MIN_BLOCK_SHIFT) {
         blockShift = HELIX_NUMA_MIN_BLOCK_SHIFT;
-    } else if (blockShift > HELIX_NUMA_MAX_BLOCK_SHIFT) {
-        blockShift = HELIX_NUMA_MAX_BLOCK_SHIFT;
+    } else if (blockShift > HELIX_NUMA_MAX_VMA_BLOCK_SHIFT) {
+        blockShift = HELIX_NUMA_MAX_VMA_BLOCK_SHIFT;
     }
     return (regionId >> blockShift) % nodeCount;
 }

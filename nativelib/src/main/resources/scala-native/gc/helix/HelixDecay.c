@@ -299,6 +299,121 @@ static bool helixAdviseRangeOS(void *base, size_t len, HelixReleaseMode mode,
 #endif
 }
 
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+// Non-unmapping, reader-safe anonymous metadata tail page release for shrunk
+// RECLAIMING region ranges `[startId, startId + runLen)`. Always aligns start
+// UP and end DOWN to OS page boundaries strictly inside the shrunk range so no
+// active `[0, startId)` or `[startId + runLen, maxRegions)` metadata byte is
+// ever touched, and preserves Linux `MPOL_INTERLEAVE` VMA policy & Windows
+// committed address space.
+static void helixAdviseMetadataTailSliceOS(const HelixHeap *heap, void *base,
+                                           size_t startByte, size_t endByte,
+                                           size_t pageSize) {
+    if (base == NULL || endByte <= startByte || pageSize < 4096U ||
+        (pageSize & (pageSize - 1U)) != 0U) {
+        return;
+    }
+    if (heap->backingStore == NULL ||
+        !heap->backingStore->supportsVirtualOvercommit) {
+        return;
+    }
+    uintptr_t rawStart = (uintptr_t)base + startByte;
+    uintptr_t rawEnd = (uintptr_t)base + endByte;
+    if (rawEnd <= rawStart) {
+        return;
+    }
+    uintptr_t pageStart = Helix_AlignUp(rawStart, pageSize);
+    uintptr_t pageEnd = rawEnd & ~(uintptr_t)(pageSize - 1U);
+    if (pageEnd <= pageStart) {
+        return;
+    }
+    size_t len = (size_t)(pageEnd - pageStart);
+#if defined(__linux__)
+    (void)madvise((void *)pageStart, len, MADV_DONTNEED);
+#elif defined(__APPLE__)
+    (void)madvise((void *)pageStart, len, MADV_FREE_REUSABLE);
+#elif defined(_WIN32)
+    (void)VirtualAlloc((void *)pageStart, len, MEM_RESET, PAGE_READWRITE);
+#elif defined(MADV_FREE)
+    (void)madvise((void *)pageStart, len, MADV_FREE);
+#else
+    (void)len;
+#endif
+}
+#endif // !SCALANATIVE_GC_HELIX_NO_MMU
+
+static void helixReleaseMetadataTailRange(const HelixHeap *heap,
+                                          uint32_t startId, uint32_t runLen) {
+#if defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    (void)heap;
+    (void)startId;
+    (void)runLen;
+#else
+    if (heap == NULL || runLen == 0U || heap->backingStore == NULL ||
+        !heap->backingStore->supportsVirtualOvercommit) {
+        return;
+    }
+    if (atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
+        atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ||
+        atomic_load_explicit(&heap->oldGroupEvacActive, memory_order_acquire)) {
+        return;
+    }
+    size_t pageSize = (size_t)getPageSize();
+    if (pageSize < 4096U) {
+        pageSize = 4096U;
+    }
+    uint32_t endId = startId + runLen;
+    size_t cardsPerRegion = heap->regionSize >> HELIX_CARD_SHIFT;
+    size_t cardStart = (size_t)startId * cardsPerRegion;
+    size_t cardEnd = (size_t)endId * cardsPerRegion;
+    size_t granulesPerRegion =
+        heap->regionSize >> HELIX_BITMAP_GRANULARITY_SHIFT;
+    size_t granStart = (size_t)startId * granulesPerRegion;
+    size_t granEnd = (size_t)endId * granulesPerRegion;
+
+    // Core per-region bitmaps & immutable card-table backing (always mapped).
+    helixAdviseMetadataTailSliceOS(heap, heap->allocBitmap.words,
+                                   granStart >> 3, granEnd >> 3, pageSize);
+    helixAdviseMetadataTailSliceOS(heap, heap->pinBitmap.words, granStart >> 3,
+                                   granEnd >> 3, pageSize);
+    helixAdviseMetadataTailSliceOS(heap, heap->cardBackingInit, cardStart,
+                                   cardEnd, pageSize);
+
+    if (atomic_load_explicit(&heap->youngMetadataReady, memory_order_acquire)) {
+        helixAdviseMetadataTailSliceOS(heap, heap->cardBackingYoung, cardStart,
+                                       cardEnd, pageSize);
+    }
+    if (atomic_load_explicit(&heap->oldMetadataReady, memory_order_acquire)) {
+        helixAdviseMetadataTailSliceOS(heap, heap->liveBitmap.words,
+                                       granStart >> 3, granEnd >> 3, pageSize);
+        helixAdviseMetadataTailSliceOS(heap, heap->scannedBitmap.words,
+                                       granStart >> 3, granEnd >> 3, pageSize);
+        size_t spansPerRegion = heap->regionSize >> HELIX_SPAN_SHIFT;
+        size_t spanStart = (size_t)startId * spansPerRegion;
+        size_t spanEnd = (size_t)endId * spansPerRegion;
+        helixAdviseMetadataTailSliceOS(heap, (void *)heap->spanQueueState,
+                                       spanStart * sizeof(uint16_t),
+                                       spanEnd * sizeof(uint16_t), pageSize);
+        for (int ci = 0; ci < 4; ci++) {
+            helixAdviseMetadataTailSliceOS(heap, heap->cardBackingOld[ci],
+                                           cardStart, cardEnd, pageSize);
+        }
+        helixAdviseMetadataTailSliceOS(heap, (void *)heap->crdt.entries,
+                                       cardStart * sizeof(uint32_t),
+                                       cardEnd * sizeof(uint32_t), pageSize);
+        uint32_t readyMask = atomic_load_explicit(&heap->groupRSetReadyMask,
+                                                  memory_order_acquire);
+        for (uint32_t g = 0U; g < HELIX_MAX_GROUPS; g++) {
+            if ((readyMask & (1U << g)) != 0U) {
+                helixAdviseMetadataTailSliceOS(heap, heap->groupRSets[g].words,
+                                               cardStart >> 3, cardEnd >> 3,
+                                               pageSize);
+            }
+        }
+    }
+#endif
+}
+
 // Level 3 body: release backing physical pages for a contiguous run of
 // RECLAIMING regions `[startId, startId + runLen)`. Coalesces adjacent regions
 // sharing the same OS release mode into a single `madvise` /
@@ -308,7 +423,8 @@ static bool helixAdviseRangeOS(void *base, size_t len, HelixReleaseMode mode,
 static NOINLINE void helixReleaseContiguousRangeBody(HelixHeap *heap,
                                                      uint32_t startId,
                                                      uint32_t runLen,
-                                                     bool aggressive) {
+                                                     bool aggressive,
+                                                     bool releaseMetaTail) {
     bool dontNeedZeroes = helixCanPromoteMuzzyToClean(heap);
     uint32_t pos = 0U;
     while (pos < runLen) {
@@ -383,6 +499,9 @@ static NOINLINE void helixReleaseContiguousRangeBody(HelixHeap *heap,
         }
         pos = subEnd;
     }
+    if (releaseMetaTail) {
+        helixReleaseMetadataTailRange(heap, startId, runLen);
+    }
 }
 
 // Level 2 of the Unmanaged `madvise` / `VirtualAlloc(MEM_RESET)` stack
@@ -396,7 +515,7 @@ static NOINLINE void helixReleaseContiguousRangeBody(HelixHeap *heap,
 static NOINLINE NO_SANITIZE_ADDRESS void
 helixReleaseContiguousRangeBoundary(MutatorThread *selfT, HelixHeap *heap,
                                     uint32_t startId, uint32_t runLen,
-                                    bool aggressive) {
+                                    bool aggressive, bool releaseMetaTail) {
     volatile word_t stackTopMark = 0;
     stackTopMark = (word_t)&stackTopMark;
     atomic_store_explicit(&selfT->stackTop, (intptr_t)stackTopMark,
@@ -411,14 +530,16 @@ helixReleaseContiguousRangeBoundary(MutatorThread *selfT, HelixHeap *heap,
                                       memory_order_relaxed))) {
         HelixSynchronizer_NotifyMutatorSafepoint(selfT);
     }
-    helixReleaseContiguousRangeBody(heap, startId, runLen, aggressive);
+    helixReleaseContiguousRangeBody(heap, startId, runLen, aggressive,
+                                    releaseMetaTail);
     HelixMutatorThread_Admit(selfT);
 }
 
-static NOINLINE void helixReleaseContiguousRange(HelixHeap *heap,
-                                                 uint32_t startId,
-                                                 uint32_t runLen,
-                                                 bool aggressive) {
+static NOINLINE void helixReleaseContiguousRangeEx(HelixHeap *heap,
+                                                   uint32_t startId,
+                                                   uint32_t runLen,
+                                                   bool aggressive,
+                                                   bool releaseMetaTail) {
     MutatorThread *selfT = currentMutatorThread;
     if (selfT != NULL &&
         atomic_load_explicit(&selfT->state, memory_order_relaxed) ==
@@ -427,14 +548,22 @@ static NOINLINE void helixReleaseContiguousRange(HelixHeap *heap,
         SpillCalleeSavedRegisters();
         RegistersCapture(selfT->registersBuffer);
         helixReleaseContiguousRangeBoundary(selfT, heap, startId, runLen,
-                                            aggressive);
+                                            aggressive, releaseMetaTail);
         // Scrub `registersBuffer` strictly AFTER `Admit` has returned this
         // thread to `Managed` state (so no concurrent STW can read it while
         // zeroing, and preventing tail-call collapse of Level 1 -> Level 2).
         memset(&selfT->registersBuffer, 0, sizeof(selfT->registersBuffer));
     } else {
-        helixReleaseContiguousRangeBody(heap, startId, runLen, aggressive);
+        helixReleaseContiguousRangeBody(heap, startId, runLen, aggressive,
+                                        releaseMetaTail);
     }
+}
+
+static NOINLINE void helixReleaseContiguousRange(HelixHeap *heap,
+                                                 uint32_t startId,
+                                                 uint32_t runLen,
+                                                 bool aggressive) {
+    helixReleaseContiguousRangeEx(heap, startId, runLen, aggressive, false);
 }
 
 static void helixSortRegionBatchAscending(uint32_t *ids, uint32_t count) {
@@ -1748,9 +1877,11 @@ uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap) {
     heap->reclaimingTransientCount += shrinkCount;
     mutex_unlock(&heap->regionLock);
 
-    // Phase 2: Release backing physical pages outside regionLock in a single
-    // coalesced range call per release-mode run (zero THP page splitting).
-    helixReleaseContiguousRange(heap, newCommitted, shrinkCount, true);
+    // Phase 2: Release backing physical pages and exclusive shrunk tail
+    // metadata pages outside regionLock in a single Unmanaged TTSP-safe pass
+    // (zero THP page splitting; returns anonymous metadata RSS on large-to-
+    // small container scale-down).
+    helixReleaseContiguousRangeEx(heap, newCommitted, shrinkCount, true, true);
 
     // Phase 3: Lower committedRegions if no concurrent TryGrow intervened;
     // otherwise return the cooled regions safely to freeColdBitmap.

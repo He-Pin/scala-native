@@ -603,12 +603,24 @@ uint32_t HelixPolicy_ApplyClimberYoungTarget(uint32_t baseTargetRegions,
 // Clean-Room Multi-Socket NUMA Block-Cyclic Geometry & Socket-Stripe Partition
 // =============================================================================
 #define HELIX_NUMA_MAX_NODES 16U
+#ifndef HELIX_NUMA_MAX_DOMAINS
+#define HELIX_NUMA_MAX_DOMAINS 16U
+#define HELIX_NUMA_DOMAIN_MASK (HELIX_NUMA_MAX_DOMAINS - 1U)
+#endif
 #define HELIX_NUMA_MAX_CPUS 512U
 #define HELIX_NUMA_MIN_BLOCK_SHIFT 2U
 #define HELIX_NUMA_MAX_BLOCK_SHIFT 6U
+#define HELIX_NUMA_MAX_VMA_BLOCK_SHIFT 16U
+#define HELIX_NUMA_MAX_VMA_BLOCKS 4096U
 #define HELIX_NUMA_TARGET_BLOCK_BYTES ((size_t)16U << 20)
 
 uint32_t HelixPolicy_ChooseNumaBlockShift(size_t regionSize);
+
+uint32_t HelixPolicy_ChooseNumaBlockShiftForHeap(size_t regionSize,
+                                                 uint32_t maxRegions);
+
+uint8_t HelixPolicy_EncodeNumaDomain(uint32_t node, uint32_t subGroup,
+                                     uint32_t nodeCount);
 
 uint32_t HelixPolicy_NumaSlotForRegion(uint32_t regionId, uint32_t blockShift,
                                        uint32_t nodeCount);

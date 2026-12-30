@@ -1359,8 +1359,8 @@ static void helix_servicePreemptedYoungInOldPhase4(HelixHeap *heap,
     uint32_t availFreeNow =
         freeNow > oldGroupRes ? (freeNow - oldGroupRes) : 0U;
     uint32_t commNow = HelixHeap_CommittedRegions(heap);
-    uint32_t growableNow =
-        heap->maxRegions > commNow ? (heap->maxRegions - commNow) : 0U;
+    uint32_t effMaxR = HelixHeap_EffectiveMaxRegions(heap);
+    uint32_t growableNow = effMaxR > commNow ? (effMaxR - commNow) : 0U;
     if (availFreeNow == 0U && growableNow == 0U) {
         // Zero unreserved free or growable regions remain outside Group g's
         // protected To-Space reserve: preempting Old Phase 4 here would take a

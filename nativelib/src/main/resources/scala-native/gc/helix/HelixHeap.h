@@ -515,6 +515,13 @@ typedef struct HelixHeap {
     // Init-Group-g STW so preemptive Young GCs keep owning `cardSnapshot`
     // independently while union-scanning `cardSnapshot | oldGroupCardSnapshot`.
     uint8_t *oldGroupCardSnapshot;
+    // Immutable reservation base pointers for the 6 swappable card-table
+    // buffers (published once on Init / EnsureYoungMetadata /
+    // EnsureOldMetadata). Used by `HelixHeap_TryShrinkTail` to advise shrunk
+    // tail pages outside `gcCycleLock` without racing STW pointer swaps.
+    uint8_t *cardBackingInit;
+    uint8_t *cardBackingYoung;
+    uint8_t *cardBackingOld[4];
     // Per-region byte offset snapshot `[0, regionSize]` captured for active
     // YOUNG / YOUNG_SURVIVOR regions inside Init-Group-g STW for Phase 4.3
     // `workerOldUpdateRefs` (`scanLimit = base + oldPhase4YoungLimitOff[r]`),
@@ -1092,6 +1099,10 @@ typedef struct HelixHeap {
         atomic_size_t youngWorkerCardsScanned[HELIX_MAX_GC_THREADS + 1];
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t lastYoungCardTotalScanned;
     atomic_uint_fast32_t lastYoungCardImbalancePermille;
+    // Current-cycle Young card count updated on BOTH parallel dispatch and
+    // `HELIX_WORKER_ID_FALLBACK` (consumed by `[HELIX_DIAG_YC]` without
+    // breaking `sum(youngWorkerCardsScanned[]) == lastYoungCardTotalScanned`).
+    atomic_size_t lastYoungCycleCardsScanned;
     // Full-phase zero-contention worker skew oracle: cache-line-padded slots
     // written once per worker at phase exit (synchronized via `workerLock`
     // rendezvous) and summarized per `HelixWorkerTask`.

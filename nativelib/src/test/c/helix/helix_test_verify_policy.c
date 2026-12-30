@@ -10375,6 +10375,50 @@ NOINLINE void test_numa_striping_large_heap_delta_bundle_and_root_bitmap(void) {
         assert(HelixPolicy_ChooseNumaBlockShift((size_t)2U << 20) == 3U);
         assert(HelixPolicy_ChooseNumaBlockShift((size_t)32U << 20) == 2U);
 
+        // Multi-TB VMA-bounded block shift: keeps <= 4096 NUMA VMA blocks even
+        // on 1 TiB / 4 MiB regions (shift 6) and 8 TiB / 4 MiB regions (shift
+        // 9), while leaving <= 64 GiB heaps untouched.
+        assert(HelixPolicy_ChooseNumaBlockShiftForHeap((size_t)32U << 20,
+                                                       2048U) == 2U);
+        assert(HelixPolicy_ChooseNumaBlockShiftForHeap((size_t)4U << 20,
+                                                       262144U) == 6U);
+        assert(HelixPolicy_ChooseNumaBlockShiftForHeap((size_t)128U << 20,
+                                                       65536U) == 4U);
+        assert(HelixPolicy_ChooseNumaBlockShiftForHeap((size_t)4U << 20,
+                                                       2097152U) == 9U);
+
+        // Adaptive 1..16-socket domain encoding: zero cross-socket aliasing
+        // on 2-, 4-, 8-, and 16-socket topologies.
+        const uint32_t domNodeCounts[5] = {1U, 2U, 4U, 8U, 16U};
+        for (size_t di = 0U; di < 5U; di++) {
+            uint32_t dn = domNodeCounts[di];
+            for (uint32_t nA = 0U; nA < dn; nA++) {
+                for (uint32_t nB = nA + 1U; nB < dn; nB++) {
+                    for (uint32_t subA = 0U; subA < 8U; subA++) {
+                        for (uint32_t subB = 0U; subB < 8U; subB++) {
+                            uint8_t dA =
+                                HelixPolicy_EncodeNumaDomain(nA, subA, dn);
+                            uint8_t dB =
+                                HelixPolicy_EncodeNumaDomain(nB, subB, dn);
+                            assert(dA < HELIX_NUMA_MAX_DOMAINS &&
+                                   dB < HELIX_NUMA_MAX_DOMAINS);
+                            assert(dA != dB);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify `blockShift > 6` (e.g. shift=9 on 8 TiB / 4 MiB) O(1) word
+        // slot math matches `HelixPolicy_NumaSlotForRegion` bit-for-bit.
+        for (uint32_t w = 0U; w < 64U; w++) {
+            uint32_t wordSlot = (w >> (9U - 6U)) % 8U;
+            for (uint32_t b = 0U; b < 64U; b++) {
+                assert(HelixPolicy_NumaSlotForRegion((w << 6) + b, 9U, 8U) ==
+                       wordSlot);
+            }
+        }
+
         const uint32_t nodeCounts[6] = {1U, 2U, 3U, 4U, 8U, 16U};
         for (size_t ni = 0U; ni < 6U; ni++) {
             uint32_t n = nodeCounts[ni];
@@ -14049,24 +14093,22 @@ void test_elastic_square_wave_pacing_membalancer_pi_and_redline_snapback(void) {
         assert(livePressPm <= 1000U);
 
         // Single-thread fallback Young evac path (`HELIX_WORKER_ID_FALLBACK`
-        // when `taskDispatchLock` is held by Old Phase 1/3) must still publish
-        // fresh `lastYoungCardTotalScanned` and
-        // `lastYoungCardImbalancePermille` (`1000U`) instead of leaving stale
-        // previous-cycle diagnostics (invoke fallback worker directly so the
-        // test stays portable across recursive Windows CRITICAL_SECTION).
+        // when `taskDispatchLock` is held by Old Phase 1/3) must publish fresh
+        // `lastYoungCycleCardsScanned` for `[HELIX_DIAG_YC]` while leaving
+        // parallel-dispatch `lastYoungCardTotalScanned` untouched.
         atomic_store_explicit(&helixHeap.lastYoungCardTotalScanned,
                               (size_t)999999U, memory_order_release);
-        atomic_store_explicit(&helixHeap.lastYoungCardImbalancePermille, 4321U,
-                              memory_order_release);
+        atomic_store_explicit(&helixHeap.lastYoungCycleCardsScanned,
+                              (size_t)888888U, memory_order_release);
         helixHeap.youngCardLimit = 0U;
         atomic_store_explicit(&helixHeap.youngCardCursor, 0U,
                               memory_order_release);
         HelixCollector_ExecuteWorkerTask(&helixHeap, HELIX_WORKER_ID_FALLBACK,
                                          HELIX_TASK_YOUNG_EVAC);
-        assert(atomic_load_explicit(&helixHeap.lastYoungCardTotalScanned,
+        assert(atomic_load_explicit(&helixHeap.lastYoungCycleCardsScanned,
                                     memory_order_acquire) == 0U);
-        assert(atomic_load_explicit(&helixHeap.lastYoungCardImbalancePermille,
-                                    memory_order_acquire) == 1000U);
+        assert(atomic_load_explicit(&helixHeap.lastYoungCardTotalScanned,
+                                    memory_order_acquire) == (size_t)999999U);
     }
 
     printf("  [Test 127] PASS (elastic square-wave pulse pacing, MemBalancer "

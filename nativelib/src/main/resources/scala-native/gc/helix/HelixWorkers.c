@@ -2867,6 +2867,8 @@ void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
         }
         atomic_store_explicit(&heap->lastYoungCardTotalScanned, totalDirty,
                               memory_order_release);
+        atomic_store_explicit(&heap->lastYoungCycleCardsScanned, totalDirty,
+                              memory_order_release);
         uint32_t imbalancePermille = 1000U;
         if (workers >= 2 &&
             totalDirty >= (size_t)workers * 4U * HELIX_CARD_FINE_BATCH) {

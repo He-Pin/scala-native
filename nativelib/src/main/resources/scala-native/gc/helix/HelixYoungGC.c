@@ -1681,12 +1681,11 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                               localDirtyCardsScanned, memory_order_release);
     } else if (workerId == HELIX_WORKER_ID_FALLBACK) {
         // Publish current-cycle single-thread fallback scan telemetry without
-        // touching `youngWorkerCardsScanned[]` or `workerMetrics[]` (owned by
-        // the concurrent Old GC task holding `taskDispatchLock`).
-        atomic_store_explicit(&heap->lastYoungCardTotalScanned,
+        // touching `youngWorkerCardsScanned[]`, `lastYoungCardTotalScanned`,
+        // or `workerMetrics[]` (preserving parallel-dispatch skew invariants
+        // while keeping `[HELIX_DIAG_YC]` current during Old Phase 1/3).
+        atomic_store_explicit(&heap->lastYoungCycleCardsScanned,
                               localDirtyCardsScanned, memory_order_release);
-        atomic_store_explicit(&heap->lastYoungCardImbalancePermille, 1000U,
-                              memory_order_release);
     }
     HelixHeap_RecordWorkerMetrics(heap, workerId,
                                   (uint64_t)localDirtyCardsScanned,
@@ -3956,7 +3955,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     }
     if (UNLIKELY(diagThreshY > 0ULL)) {
         size_t cardsScanned = atomic_load_explicit(
-            &heap->lastYoungCardTotalScanned, memory_order_relaxed);
+            &heap->lastYoungCycleCardsScanned, memory_order_relaxed);
         uint32_t oldNow =
             atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed);
         uint32_t freeNowPost =
