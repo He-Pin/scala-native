@@ -26,6 +26,87 @@ case "$REQUIRE_CBMC" in
   *) echo "ERROR: REQUIRE_CBMC/REQUIRE_ALL_FORMAL must be 0 or 1, got '$REQUIRE_CBMC'." >&2; exit 2 ;;
 esac
 
+SHARD_SPEC="${CBMC_SHARD:-}"
+LIST_SHARDS=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --shard)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --shard requires an argument of the form i/N (e.g. 1/2)." >&2
+        exit 2
+      fi
+      SHARD_SPEC="$2"
+      shift 2
+      ;;
+    --shard=*)
+      SHARD_SPEC="${1#--shard=}"
+      shift
+      ;;
+    --list-shards)
+      LIST_SHARDS=1
+      shift
+      ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: scripts/check-helix-cbmc.sh [--shard i/N] [--list-shards]
+
+Options & Environment Variables:
+  --shard i/N, CBMC_SHARD=i/N  Run load-balanced shard i of N (1 <= i <= N).
+                               Adjacent heavy/light proofs are round-robin
+                               split across shards after priority sorting.
+  --list-shards                Print cases assigned to the selected shard and exit 0.
+  CBMC_JOBS=<1..256>           Max concurrent CBMC jobs.
+  CBMC_HEAVY_JOBS=<1..256>     Max concurrent heavy SAT jobs.
+  REQUIRE_CBMC=1               Fail closed if cbmc is not installed.
+EOF
+      exit 0
+      ;;
+    *)
+      echo "ERROR: Unknown argument '$1' (expected --shard i/N, --list-shards, or --help)." >&2
+      exit 2
+      ;;
+  esac
+done
+
+SHARD_ACTIVE=0
+SHARD_INDEX=1
+SHARD_TOTAL=1
+if [[ -n "$SHARD_SPEC" ]]; then
+  case "$SHARD_SPEC" in
+    */*/*)
+      echo "ERROR: CBMC_SHARD must be in i/N format (1 <= i <= N), got '$SHARD_SPEC'." >&2
+      exit 2
+      ;;
+    */*)
+      raw_idx="${SHARD_SPEC%%/*}"
+      raw_tot="${SHARD_SPEC#*/}"
+      case "$raw_idx" in
+        ''|*[!0-9]*|??????????*)
+          echo "ERROR: CBMC_SHARD index must be an integer in 1..256, got '$SHARD_SPEC'." >&2
+          exit 2
+          ;;
+      esac
+      case "$raw_tot" in
+        ''|*[!0-9]*|??????????*)
+          echo "ERROR: CBMC_SHARD total must be an integer in 1..256, got '$SHARD_SPEC'." >&2
+          exit 2
+          ;;
+      esac
+      SHARD_INDEX=$((10#$raw_idx))
+      SHARD_TOTAL=$((10#$raw_tot))
+      if [[ "$SHARD_TOTAL" -lt 1 || "$SHARD_TOTAL" -gt 256 || "$SHARD_INDEX" -lt 1 || "$SHARD_INDEX" -gt "$SHARD_TOTAL" ]]; then
+        echo "ERROR: CBMC_SHARD must satisfy 1 <= i <= N <= 256, got '$SHARD_SPEC'." >&2
+        exit 2
+      fi
+      SHARD_ACTIVE=1
+      ;;
+    *)
+      echo "ERROR: CBMC_SHARD must be in i/N format (1 <= i <= N), got '$SHARD_SPEC'." >&2
+      exit 2
+      ;;
+  esac
+fi
+
 source "$ROOT/scripts/helix-host-resources.sh"
 
 NCPU="$(helix_detect_effective_cpus)"
@@ -85,21 +166,25 @@ else
   [[ "$MAX_HEAVY_JOBS" -lt 1 ]] && MAX_HEAVY_JOBS=1
 fi
 
-if [[ "${CBMC_BIN+x}" == "x" ]]; then
+if [[ "$LIST_SHARDS" -eq 0 ]]; then
+  if [[ "${CBMC_BIN+x}" == "x" ]]; then
+    if [[ -z "$CBMC_BIN" || ! -f "$CBMC_BIN" || ! -x "$CBMC_BIN" ]]; then
+      echo "ERROR: Explicit CBMC_BIN='$CBMC_BIN' is not an executable file." >&2
+      exit 2
+    fi
+  else
+    CBMC_BIN="$(command -v cbmc 2>/dev/null || true)"
+  fi
   if [[ -z "$CBMC_BIN" || ! -f "$CBMC_BIN" || ! -x "$CBMC_BIN" ]]; then
-    echo "ERROR: Explicit CBMC_BIN='$CBMC_BIN' is not an executable file." >&2
-    exit 2
+    if [[ "$REQUIRE_CBMC" == "1" ]]; then
+      echo "ERROR: cbmc not found (install via 'brew install cbmc' or set CBMC_BIN)." >&2
+      exit 1
+    fi
+    echo "=== [CBMC Gate] Optional — Not Installed (skip; set REQUIRE_CBMC=1 to fail-closed) ==="
+    exit 0
   fi
 else
-  CBMC_BIN="$(command -v cbmc 2>/dev/null || true)"
-fi
-if [[ -z "$CBMC_BIN" || ! -f "$CBMC_BIN" || ! -x "$CBMC_BIN" ]]; then
-  if [[ "$REQUIRE_CBMC" == "1" ]]; then
-    echo "ERROR: cbmc not found (install via 'brew install cbmc' or set CBMC_BIN)." >&2
-    exit 1
-  fi
-  echo "=== [CBMC Gate] Optional — Not Installed (skip; set REQUIRE_CBMC=1 to fail-closed) ==="
-  exit 0
+  CBMC_BIN="${CBMC_BIN:-cbmc}"
 fi
 
 LOG_DIR=""
@@ -236,24 +321,26 @@ if [[ "$(uname -s)" == "Linux" && ! -d /usr/include/asm && ! -d /usr/include/i38
 fi
 
 SOLVER_FLAGS=()
-probe_c="$LOG_DIR/solver_probe.c"
-printf 'int main(void) { return 0; }\n' > "$probe_c"
-probe_out="$("$CBMC_BIN" --sat-solver cadical "$probe_c" 2>&1 || true)"
-if grep -Fq "VERIFICATION SUCCESSFUL" <<<"$probe_out" && \
-   ! grep -Fiq "not available" <<<"$probe_out"; then
-  SOLVER_FLAGS+=(--sat-solver cadical)
-elif command -v cadical >/dev/null 2>&1; then
-  SOLVER_FLAGS+=(--external-sat-solver cadical)
-  # External SAT solver keeps both parent cbmc (~1.2 GiB) and child cadical
-  # (~2.3 GiB) resident concurrently; tighten auto heavy semaphore to prevent
-  # swap thrashing unless the caller explicitly set CBMC_HEAVY_JOBS.
-  if [[ "${CBMC_HEAVY_JOBS+x}" != "x" ]]; then
-    EXT_HEAVY_BY_MEM=$(( MEM_GIB / 10 ))
-    [[ "$EXT_HEAVY_BY_MEM" -lt 1 ]] && EXT_HEAVY_BY_MEM=1
-    [[ "$MAX_HEAVY_JOBS" -gt "$EXT_HEAVY_BY_MEM" ]] && MAX_HEAVY_JOBS="$EXT_HEAVY_BY_MEM"
+if [[ "$LIST_SHARDS" -eq 0 ]]; then
+  probe_c="$LOG_DIR/solver_probe.c"
+  printf 'int main(void) { return 0; }\n' > "$probe_c"
+  probe_out="$("$CBMC_BIN" --sat-solver cadical "$probe_c" 2>&1 || true)"
+  if grep -Fq "VERIFICATION SUCCESSFUL" <<<"$probe_out" && \
+     ! grep -Fiq "not available" <<<"$probe_out"; then
+    SOLVER_FLAGS+=(--sat-solver cadical)
+  elif command -v cadical >/dev/null 2>&1; then
+    SOLVER_FLAGS+=(--external-sat-solver cadical)
+    # External SAT solver keeps both parent cbmc (~1.2 GiB) and child cadical
+    # (~2.3 GiB) resident concurrently; tighten auto heavy semaphore to prevent
+    # swap thrashing unless the caller explicitly set CBMC_HEAVY_JOBS.
+    if [[ "${CBMC_HEAVY_JOBS+x}" != "x" ]]; then
+      EXT_HEAVY_BY_MEM=$(( MEM_GIB / 10 ))
+      [[ "$EXT_HEAVY_BY_MEM" -lt 1 ]] && EXT_HEAVY_BY_MEM=1
+      [[ "$MAX_HEAVY_JOBS" -gt "$EXT_HEAVY_BY_MEM" ]] && MAX_HEAVY_JOBS="$EXT_HEAVY_BY_MEM"
+    fi
   fi
+  rm -f "$probe_c"
 fi
-rm -f "$probe_c"
 
 COMMON_FLAGS=(
   ${SOLVER_FLAGS[@]+"${SOLVER_FLAGS[@]}"}
@@ -419,7 +506,6 @@ MEMCTL_UNWIND="mcFindNewline.0:36,mcBytesEq.0:18,HelixMemoryControl_ParseCgroupV
 PSI_UNWIND="mcFindNewline.0:42,mcBytesEq.0:10,mcParseU64Span.0:8,mcParseU64Span.1:8,mcParsePsiPercentToPermille.0:8,mcParsePsiPercentToPermille.1:8,mcParseLinuxPsiLine.0:6,mcParseLinuxPsiLine.1:12,mcParseLinuxPsiLine.2:6,HelixMemoryControl_ParseLinuxPsi.0:4"
 ELASTIC_UNWIND="HelixPolicy_Isqrt64.0:33,HelixPolicy_AlignMonotonicDeadlineNs.0:13"
 
-echo "=== [Zero-Drift CBMC Gate] $("$CBMC_BIN" --version) (mem=${MEM_GIB}GiB, jobs=$MAX_JOBS, heavy_jobs=$MAX_HEAVY_JOBS, solver=${SOLVER_FLAGS[*]:-default}) ==="
 register_case 22 1 "HelixGrouping (256MiB strict cap & stale groupId)" "cbmc_grouping_harness.c" "" --drop-unused-functions
 register_case 24 1 "HelixGrouping --32 (32-bit 256MiB cap & totalHeap uint64)" "cbmc_grouping_harness.c" "" --drop-unused-functions --32 --arch i386
 register_case 28 1 "HelixGrouping (4x Medium Super-Region atomicity & pin closure)" "cbmc_grouping_harness.c" "" --drop-unused-functions -DHELIX_CBMC_SUPER_MODEL=1
@@ -431,8 +517,11 @@ register_case 42 0 "HelixLiveBytesCache --64 (64-slot collision & u32 wraparound
 register_case 44 0 "HelixLiveBytesCache --32 (8-slot collision & u32 wraparound)" "cbmc_assist_budget_harness.c" "" --drop-unused-functions -DHELIX_CBMC_LIVE_CACHE_MODEL=1 --32 --arch i386
 register_case 43 0 "HelixPolicy WeightedYoung --64 (split/reserve/abort-survival)" "cbmc_assist_budget_harness.c" "" --drop-unused-functions -DHELIX_CBMC_WEIGHTED_YOUNG_MODEL=1
 register_case 45 0 "HelixPolicy WeightedYoung --32 (32-bit split/reserve/abort-survival)" "cbmc_assist_budget_harness.c" "" --drop-unused-functions -DHELIX_CBMC_WEIGHTED_YOUNG_MODEL=1 --32 --arch i386
-register_case 34 1 "HelixPolicy Core (RegionShift/Gaps/Hysteresis/YoungTrigger/Tenuring)" "cbmc_policy_harness.c" "$POLICY_CORE_UNWIND" --drop-unused-functions
-register_case 36 1 "HelixPolicy Core --32 (32-bit micro-region/Gaps/Hysteresis/Tenuring)" "cbmc_policy_harness.c" "$POLICY_CORE_UNWIND" --drop-unused-functions --32 --arch i386
+# PITFALL: HelixPolicy Core (64/32-bit) is the longest-running single SAT proof
+# in the suite; schedule it first (LPT prio 5/6) so it starts at t=0 alongside
+# shorter proofs instead of forming a 3-4 minute straggler tail at the end.
+register_case 5 1 "HelixPolicy Core (RegionShift/Gaps/Hysteresis/YoungTrigger/Tenuring)" "cbmc_policy_harness.c" "$POLICY_CORE_UNWIND" --drop-unused-functions
+register_case 6 1 "HelixPolicy Core --32 (32-bit micro-region/Gaps/Hysteresis/Tenuring)" "cbmc_policy_harness.c" "$POLICY_CORE_UNWIND" --drop-unused-functions --32 --arch i386
 register_case 38 0 "HelixPolicy WindowClimber --64 (rollback/PROBE/corrupt/monotonicity)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CLIMBER_MODEL=1
 register_case 40 0 "HelixPolicy WindowClimber --32 (rollback/PROBE/corrupt/monotonicity)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CLIMBER_MODEL=1 --32 --arch i386
 register_case 41 0 "HelixPolicy PinnedTenure & StwRootWork --64 (zero-lag parity/overflow)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_STW_ROOT_PIN_MODEL=1
@@ -476,12 +565,74 @@ if [[ "$CASE_IDX" -le 0 ]]; then
   echo "ERROR: zero CBMC cases registered (vacuous configuration)!" >&2
   exit 1
 fi
+if [[ "$SHARD_TOTAL" -gt "$CASE_IDX" ]]; then
+  echo "ERROR: CBMC_SHARD=${SHARD_INDEX}/${SHARD_TOTAL} exceeds total registered cases ($CASE_IDX)." >&2
+  exit 2
+fi
+
+# PITFALL: Partition cases in snake-order (boustrophedon) AFTER sorting heavy
+# proofs first `(1 - heavy, prio, index)`. Plain `pos % N` on paired (--64,
+# --32) registrations concentrates all slower 64-bit heavy SAT proofs on odd
+# shards; alternating row direction balances both heavy count (+/-1) and
+# 64-bit vs 32-bit solver cost evenly across every shard.
+CASE_ORDER_RAW=()
+for ((i = 0; i < CASE_IDX; i++)); do
+  inv_h=$((1 - CASE_HEAVY[$i]))
+  CASE_ORDER_RAW+=("$(printf '%d_%03d_%03d' "$inv_h" "${CASE_PRIO[$i]}" "$i")")
+done
+SORTED_CASE_ORDER=()
+while IFS= read -r line; do
+  [[ -n "$line" ]] && SORTED_CASE_ORDER+=("$line")
+done < <(printf '%s\n' ${CASE_ORDER_RAW[@]+"${CASE_ORDER_RAW[@]}"} | LC_ALL=C sort)
+
+SELECTED_CASE_IDS=()
+SHARD_HEAVY_COUNT=0
+pos=0
+for entry in "${SORTED_CASE_ORDER[@]}"; do
+  IFS='_' read -r _ih _p c_oct <<< "$entry"
+  c_idx=$((10#$c_oct))
+  row=$((pos / SHARD_TOTAL))
+  col=$((pos % SHARD_TOTAL))
+  if [[ $((row % 2)) -eq 0 ]]; then
+    target_shard=$((col + 1))
+  else
+    target_shard=$((SHARD_TOTAL - col))
+  fi
+  if [[ "$SHARD_ACTIVE" -eq 0 || "$target_shard" -eq "$SHARD_INDEX" ]]; then
+    SELECTED_CASE_IDS+=("$c_idx")
+    if [[ "${CASE_HEAVY[$c_idx]}" -eq 1 ]]; then
+      SHARD_HEAVY_COUNT=$((SHARD_HEAVY_COUNT + 1))
+    fi
+  fi
+  pos=$((pos + 1))
+done
+
+SHARD_CASE_COUNT="${#SELECTED_CASE_IDS[@]}"
+if [[ "$SHARD_CASE_COUNT" -le 0 ]]; then
+  echo "ERROR: CBMC_SHARD=${SHARD_INDEX}/${SHARD_TOTAL} selected zero cases!" >&2
+  exit 2
+fi
+
+if [[ "$LIST_SHARDS" -eq 1 ]]; then
+  echo "=== [CBMC Shard Plan] shard=${SHARD_INDEX}/${SHARD_TOTAL} cases=${SHARD_CASE_COUNT}/${CASE_IDX} heavy=${SHARD_HEAVY_COUNT} ==="
+  for c_idx in "${SELECTED_CASE_IDS[@]}"; do
+    printf '  case_%02d prio=%02d heavy=%d : %s\n' \
+      "$c_idx" "${CASE_PRIO[$c_idx]}" "${CASE_HEAVY[$c_idx]}" "${CASE_NAMES[$c_idx]}"
+  done
+  exit 0
+fi
+
+SHARD_BANNER=""
+if [[ "$SHARD_ACTIVE" -eq 1 ]]; then
+  SHARD_BANNER=", shard=${SHARD_INDEX}/${SHARD_TOTAL} (${SHARD_CASE_COUNT}/${CASE_IDX} cases, heavy=${SHARD_HEAVY_COUNT})"
+fi
+echo "=== [Zero-Drift CBMC Gate] $("$CBMC_BIN" --version) (mem=${MEM_GIB}GiB, jobs=$MAX_JOBS, heavy_jobs=$MAX_HEAVY_JOBS, solver=${SOLVER_FLAGS[*]:-default}${SHARD_BANNER}) ==="
 
 SCHED_ENTRIES=()
-for ((i = 0; i < CASE_IDX; i++)); do
-  p="${CASE_PRIO[$i]}"
-  SCHED_ENTRIES+=("$(printf '%03d_0_%03d_B' "$p" "$i")")
-  SCHED_ENTRIES+=("$(printf '%03d_1_%03d_A' "$p" "$i")")
+for c_idx in "${SELECTED_CASE_IDS[@]}"; do
+  p="${CASE_PRIO[$c_idx]}"
+  SCHED_ENTRIES+=("$(printf '%03d_0_%03d_B' "$p" "$c_idx")")
+  SCHED_ENTRIES+=("$(printf '%03d_1_%03d_A' "$p" "$c_idx")")
 done
 
 SORTED_SCHED=()
@@ -490,8 +641,8 @@ while IFS= read -r line; do
 done < <(printf '%s\n' ${SCHED_ENTRIES[@]+"${SCHED_ENTRIES[@]}"} | LC_ALL=C sort)
 
 TOTAL_JOBS="${#SORTED_SCHED[@]}"
-if [[ "$TOTAL_JOBS" -ne $((CASE_IDX * 2)) ]]; then
-  echo "ERROR: CBMC schedule construction mismatch (got $TOTAL_JOBS, expected $((CASE_IDX * 2)))!" >&2
+if [[ "$TOTAL_JOBS" -ne $((SHARD_CASE_COUNT * 2)) ]]; then
+  echo "ERROR: CBMC schedule construction mismatch (got $TOTAL_JOBS, expected $((SHARD_CASE_COUNT * 2)))!" >&2
   exit 1
 fi
 
@@ -611,7 +762,7 @@ while [[ "$FINISHED_JOBS" -lt "$TOTAL_JOBS" ]]; do
   fi
 done
 
-for ((i = 0; i < CASE_IDX; i++)); do
+for i in "${SELECTED_CASE_IDS[@]}"; do
   echo "--- CBMC Case: ${CASE_NAMES[$i]} ---"
   log_a="$LOG_DIR/case_${i}_A.log"
   log_b="$LOG_DIR/case_${i}_B.log"
@@ -633,4 +784,8 @@ done
 if [[ "$FAILED" -ne 0 ]]; then
   exit 1
 fi
-echo "ALL $CASE_IDX HELIX GC CBMC REAL-C PROOFS PASSED."
+if [[ "$SHARD_ACTIVE" -eq 1 ]]; then
+  echo "ALL ${SHARD_CASE_COUNT}/${CASE_IDX} HELIX GC CBMC REAL-C PROOFS PASSED (shard ${SHARD_INDEX}/${SHARD_TOTAL})."
+else
+  echo "ALL $CASE_IDX HELIX GC CBMC REAL-C PROOFS PASSED."
+fi
