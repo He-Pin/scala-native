@@ -554,6 +554,8 @@ register_case 46 0 "HelixPolicy CpuScaling --64 (Laws 0-8 continuous millicore &
 register_case 47 0 "HelixPolicy CpuScaling --32 (32-bit Laws 0-8 continuous millicore & oversub)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CPU_SCALING_MODEL=1 --32 --arch i386
 register_case 48 0 "HelixPolicy ElasticPacing --64 (Isqrt64/Envelope/MemBalancer/PI/Redline/Scar)" "cbmc_policy_harness.c" "$ELASTIC_UNWIND" --drop-unused-functions -DHELIX_CBMC_ELASTIC_PACING_MODEL=1
 register_case 49 0 "HelixPolicy ElasticPacing --32 (32-bit Isqrt64/Envelope/MemBalancer/PI/Redline/Scar)" "cbmc_policy_harness.c" "$ELASTIC_32_UNWIND" --drop-unused-functions -DHELIX_CBMC_ELASTIC_PACING_MODEL=1 --32 --arch i386
+register_case 49 0 "HelixPolicy DirectExtMem --64 (ExternalPressure/DirectQuota/Align/Defer)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_DIRECT_EXT_MEM_MODEL=1
+register_case 50 0 "HelixPolicy DirectExtMem --32 (32-bit ExternalPressure/DirectQuota/Align/Defer)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_DIRECT_EXT_MEM_MODEL=1 --32 --arch i386
 register_case 55 0 "HelixBackingStore & Micro-Regions --64 (No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" "" --drop-unused-functions
 register_case 55 0 "HelixBackingStore & Micro-Regions --32 (32-bit No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" "" --drop-unused-functions --32 --arch i386
 register_case 60 0 "HelixMemoryControl (Cgroup/SoftMax/Grow/OldHeadroom/MaxYoung/CpuMilli)" "cbmc_memory_control_harness.c" "$MEMCTL_UNWIND" --drop-unused-functions

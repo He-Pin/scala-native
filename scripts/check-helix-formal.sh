@@ -234,6 +234,8 @@ ELASTIC_TLA_SPEC="$FORMAL_DIR/HelixElasticPacing.tla"
 ELASTIC_TLA_CFG="$FORMAL_DIR/HelixElasticPacing.cfg"
 LOOPVER_TLA_SPEC="$FORMAL_DIR/HelixLoopVersioning.tla"
 LOOPVER_TLA_CFG="$FORMAL_DIR/HelixLoopVersioning.cfg"
+DIRECT_TLA_SPEC="$FORMAL_DIR/HelixDirectMemory.tla"
+DIRECT_TLA_CFG="$FORMAL_DIR/HelixDirectMemory.cfg"
 WS_PY_GATE="$ROOT/scripts/check-helix-workspan.py"
 PACING_PY_GATE="$ROOT/scripts/check-helix-pacing.py"
 ROOFLINE_PY_GATE="$ROOT/scripts/check-helix-roofline.py"
@@ -1523,6 +1525,28 @@ run_stage_5q_loopver_sim() {
     "$LOOPVER_TLA_SPEC"
 }
 
+run_stage_5r_direct_check() {
+  echo "=== [5r/5] Apalache Symbolic Direct-Memory & External Pressure BMC Check ==="
+  run_apalache_typecheck --out-dir="$FORMAL_RUN_DIR/direct-typecheck" "$DIRECT_TLA_SPEC"
+  run_apalache_model_check check 1 8 \
+    --out-dir="$FORMAL_RUN_DIR/direct-bmc" \
+    --config="$DIRECT_TLA_CFG" \
+    --smt-encoding=arrays \
+    --length=8 \
+    "$DIRECT_TLA_SPEC"
+}
+
+run_stage_5s_direct_sim() {
+  echo "=== [5s/5] Apalache Randomized Direct-Memory & External Pressure Simulation (length=20, max-run=30) ==="
+  run_apalache_model_check simulate 30 20 \
+    --out-dir="$FORMAL_RUN_DIR/direct-simulate" \
+    --config="$DIRECT_TLA_CFG" \
+    --smt-encoding=arrays \
+    --length=20 \
+    --max-run=30 \
+    "$DIRECT_TLA_SPEC"
+}
+
 if [[ "$MODE" == "tla-only" ]]; then
   _tf_lc="$(printf '%s' "$TLA_FILTER" | tr '[:upper:]' '[:lower:]')"
   _tla_matched=0
@@ -1570,8 +1594,13 @@ if [[ "$MODE" == "tla-only" ]]; then
     run_stage_5p_loopver_check
     run_stage_5q_loopver_sim
   fi
+  if [[ "$_tf_lc" == "all" || "direct:helixdirectmemory" == *"$_tf_lc"* ]]; then
+    _tla_matched=$((_tla_matched + 1))
+    run_stage_5r_direct_check
+    run_stage_5s_direct_sim
+  fi
   if [[ "$_tla_matched" -eq 0 ]]; then
-    echo "ERROR: --tla-only='${TLA_FILTER}' matched 0 Apalache specs (available: safety, workspan, pin, delta, seplw, srq, gtfast, elastic, loopver, all)." >&2
+    echo "ERROR: --tla-only='${TLA_FILTER}' matched 0 Apalache specs (available: safety, workspan, pin, delta, seplw, srq, gtfast, elastic, loopver, direct, all)." >&2
     exit 2
   fi
   echo "APALACHE TLA-ONLY CHECK PASSED (${_tla_matched} spec group(s), filter='${TLA_FILTER}')."
@@ -1617,6 +1646,8 @@ if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
   run_stage_5o_elastic_sim
   run_stage_5p_loopver_check
   run_stage_5q_loopver_sim
+  run_stage_5r_direct_check
+  run_stage_5s_direct_sim
 else
   # Register DAG tasks in canonical display order [1/5 .. 5g/5], then execute
   # in priority order under a weighted CPU budget + bounded concurrent JVM cap.
@@ -1714,6 +1745,8 @@ else
   register_dag_task "5o_tla_elastic_sim"  49 1 1 run_stage_5o_elastic_sim
   register_dag_task "5p_tla_loopver_chk"  24 1 1 run_stage_5p_loopver_check
   register_dag_task "5q_tla_loopver_sim"  50 1 1 run_stage_5q_loopver_sim
+  register_dag_task "5r_tla_direct_chk"   24 1 1 run_stage_5r_direct_check
+  register_dag_task "5s_tla_direct_sim"   51 1 1 run_stage_5s_direct_sim
 
   if [[ "$DAG_COUNT" -le 0 ]]; then
     echo "ERROR: zero formal DAG tasks registered!" >&2

@@ -130,6 +130,9 @@ KERNELS=(
   "racing_pin_cset_dpor.c"
   "inline_cmpxchg_fastpath_dpor.c"
   "old_group_snap_1c_dpor.c"
+  "direct_page_store_abandon_dpor.c"
+  "ext_pressure_and_pin_fastpath_dpor.c"
+  "young_pin_probe_dpor.c"
 )
 if [[ "${#KERNELS[@]}" -eq 0 ]]; then
   echo "ERROR: KERNELS list is empty (vacuous GenMC configuration)!" >&2
@@ -485,6 +488,9 @@ check_gate_b_one() {
     if [[ "$k" == "delta_demotion_dpor.c" ]]; then
       allow_var="(activeCardTable[0],"
       allow_coh="activeCardTable[0]:"
+    elif [[ "$k" == "old_group_snap_1c_dpor.c" ]]; then
+      allow_var="(cardTable[1],"
+      allow_coh="cardTable[1]:"
     elif [[ "$k" == "lvb_slot_selfheal_dpor.c" || "$k" == "atomic_cas_fromspace_store_dpor.c" ]]; then
       allow_var="(heapSlot[0],"
       allow_coh="heapSlot[0]:"
@@ -669,6 +675,7 @@ for model in "${PARSED_MODELS[@]}"; do
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "old_live_verified_card_dpor.c (TOCTOU filter vs verified split)" "old_live_verified_card_dpor.c" 0 -- -DHELIX_GENMC_BROKEN_TOCTOU_MODEL=1
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "inline_cmpxchg_fastpath_dpor.c (missing fastL card mark)" "inline_cmpxchg_fastpath_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_NOCARD_MODEL=1
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "old_group_snap_1c_dpor.c (Phase 4.3 late copy vs prune race)" "old_group_snap_1c_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_LATE_RACE_MODEL=1
+  register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "young_pin_probe_dpor.c (relaxed Dekker transientPin vs csetTable)" "young_pin_probe_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_DEKKER_MODEL=1
 
   add_header "=== [GenMC/${model_upper} Gate B] Production Helix C11 Exhaustive Verification ==="
   for k in "${KERNELS[@]}"; do
