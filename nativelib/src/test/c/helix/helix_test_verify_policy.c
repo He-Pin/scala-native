@@ -16530,6 +16530,21 @@ static NOINLINE void test136AllocateLivePinnedYoungRegions(uint32_t count) {
     HelixMutatorThread_RetireBuffersEx(currentMutatorThread, false);
 }
 
+// Waits for the Old GC after the `before`-th one. The request may be the first
+// one, so on a busy host the thread that serves it may take a while to start.
+static void test136WaitForOldGc(uint64_t before) {
+    const uint64_t deadline = Time_current_nanos() + 30ULL * 1000000000ULL;
+    while (atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire) <=
+               before ||
+           atomic_load_explicit(&helixHeap.oldGcActive, memory_order_acquire)) {
+        if (Time_current_nanos() > deadline) {
+            break;
+        }
+        helix_waitBgProgressSlice(&helixHeap, 2000000ULL);
+        HelixMutator_SafeYieldBackoff(true);
+    }
+}
+
 NOINLINE void test_perm_pin_old_early_trigger_and_anti_thrash(void) {
     printf("[Test 136] Early permPinOld Old-Mark trigger, reclamation & "
            "live-pin anti-thrash...\n");
@@ -16634,16 +16649,7 @@ NOINLINE void test_perm_pin_old_early_trigger_and_anti_thrash(void) {
     atomic_store_explicit(&helixHeap.oldTriggerMinRegions, 0U,
                           memory_order_release);
     HelixCollector_CheckTriggers(&helixHeap);
-    for (int wait = 0; wait < 2000; wait++) {
-        if (atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire) >
-                oldGcBefore &&
-            !atomic_load_explicit(&helixHeap.oldGcActive,
-                                  memory_order_acquire)) {
-            break;
-        }
-        helix_waitBgProgressSlice(&helixHeap, 2000000ULL);
-        HelixMutator_SafeYieldBackoff(true);
-    }
+    test136WaitForOldGc(oldGcBefore);
     assert(atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire) >
            oldGcBefore);
     assert(atomic_load_explicit(&helixHeap.permPinOldNewSinceMajorGc,
@@ -16676,16 +16682,7 @@ NOINLINE void test_perm_pin_old_early_trigger_and_anti_thrash(void) {
     atomic_store_explicit(&helixHeap.oldTriggerMinRegions, 0U,
                           memory_order_release);
     HelixCollector_CheckTriggers(&helixHeap);
-    for (int wait = 0; wait < 2000; wait++) {
-        if (atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire) >
-                oldGcBeforeLive &&
-            !atomic_load_explicit(&helixHeap.oldGcActive,
-                                  memory_order_acquire)) {
-            break;
-        }
-        helix_waitBgProgressSlice(&helixHeap, 2000000ULL);
-        HelixMutator_SafeYieldBackoff(true);
-    }
+    test136WaitForOldGc(oldGcBeforeLive);
     uint64_t oldGcAfterLive =
         atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire);
     assert(oldGcAfterLive == oldGcBeforeLive + 1ULL);

@@ -154,17 +154,18 @@ class HelixInvariantArrayLengthTest extends CodeGenSpec {
            |final class Box(var ref: AnyRef)
            |
            |object Main {
-           |  @noinline def writeRawAndField(slot: Ptr[AnyRef], box: Box, v: AnyRef): AnyRef = {
+           |  @noinline def writeRawAndField(slot: Ptr[AnyRef], box: Box, other: Box, v: AnyRef): AnyRef = {
            |    !slot = v
            |    box.ref = v
-           |    box.ref
+           |    // Another object, so that the stored value is not reused.
+           |    other.ref
            |  }
            |
            |  def main(args: Array[String]): Unit = {
            |    val b = new Box(args)
            |    val s = stackalloc[AnyRef]()
            |    !s = args
-           |    println(writeRawAndField(s, b, args))
+           |    println(writeRawAndField(s, b, new Box(b), args))
            |  }
            |}""".stripMargin
     )
