@@ -17,6 +17,7 @@ strict red-line / baseline regression gates:
   5. actor_vt   (`suites/actor_vt.py`): Pekko-style 1M..12M actors + delimcc VTs
   6. medium_buf (`suites/medium_buf.py`): bimodal `(0.5R, 2.0R]` medium-buffer pool
   7. game_loop  (`suites/game_loop.py`): Playdate 50 FPS + 60/120 FPS game loop
+  8. ceiling    (`suites/destructive_ceiling.py`): uncapped 1x..Nx + 10% destructive ceiling seeker
 
 All artifacts (JSON reports + raw logs + summary.json) are stored under
 `target/Release/helix_bench_results/<tag>/` (never in system temp directories).
@@ -50,7 +51,7 @@ SUITES_DIR = BENCH_ROOT / "suites"
 REPO_ROOT = BENCH_ROOT.parent.parent
 RESULTS_ROOT = REPO_ROOT / "target" / "Release" / "helix_bench_results"
 TMP_DIR = REPO_ROOT / "target" / "Debug"
-VALID_SUITES = ("sjsonnet", "http4s", "grpc", "scalafmt", "fuzz", "actor_vt", "medium_buf", "game_loop")
+VALID_SUITES = ("sjsonnet", "http4s", "grpc", "scalafmt", "fuzz", "actor_vt", "medium_buf", "game_loop", "ceiling")
 
 
 def git_short_rev() -> str:
@@ -224,6 +225,24 @@ def check_binary_freshness(suites: list[str], args: argparse.Namespace) -> list[
         p.strip() != "commix" for p in args.game_loop_profiles.split(",") if p.strip()
     ):
         checks.append(("gameLoopHelix", _first_exec([game_dir / "gameLoopHelix"])))
+    if "ceiling" in suites:
+        ceil_wls = {w.strip() for w in args.ceiling_workloads.split(",") if w.strip()}
+        if "http4s" in ceil_wls and "http4s" not in suites:
+            checks.append(("httpHelix", _first_exec([
+                bench_dir / "httpHelix" / "target" / "scala-3.3.9" / "httphelix",
+                bench_dir / "httpHelix_bin",
+                stress_dir / "http4sGrpcHelix_r7",
+            ])))
+        if "grpc" in ceil_wls and "grpc" not in suites:
+            checks.append(("grpcHelix", _first_exec([
+                stress_dir / "grpcHelix" / "target" / "scala-3.3.9" / "grpchelix",
+                stress_dir / "grpcHelix_r7",
+            ])))
+        if "actor_vt" in ceil_wls and "actor_vt" not in suites:
+            checks.append(("vtPingPongHelix", _first_exec([
+                actor_dir / "vtPingPongHelix",
+                stress_dir / "vtPingPongHelix_r7",
+            ])))
 
     stale: list[str] = []
     if checks:
@@ -476,6 +495,38 @@ def summarize_dir(out_dir: Path) -> dict:
             "low1_by_tier": {r["tier"]: r.get("low_1pct_fps") or 0.0 for r in primary_h},
             "any_anomaly": bool(d.get("any_anomaly", False)),
         }
+
+    cl = out_dir / "ceiling.json"
+    if cl.exists():
+        d = json.loads(cl.read_text())
+        rows = d.get("results", [])
+        failed = [
+            f"{r.get('workload')}:{r.get('tier')}({r.get('status')})"
+            for r in rows
+            if r.get("status") != "OK"
+        ]
+        rec_failed = [
+            f"{r.get('workload')}:{r.get('tier')}"
+            for r in rows
+            if (r.get("recovery") or {}).get("executed") and not (r.get("recovery") or {}).get("passed")
+        ]
+        rec_stw_max = max(
+            (float((r.get("recovery") or {}).get("stw_max_ms") or 0.0) for r in rows),
+            default=0.0,
+        )
+        ceilings = {
+            f"{r.get('workload')}:{r.get('tier')}": float(r.get("fine_ceiling_multiplier") or 0.0)
+            for r in rows
+        }
+        summary["ceiling"] = {
+            "cases": len(rows),
+            "stage_sec": d.get("stage_sec", 60),
+            "failed_cases": failed,
+            "recovery_failed": rec_failed,
+            "recovery_max_stw_ms": rec_stw_max,
+            "ceilings_by_case": ceilings,
+            "any_anomaly": bool(d.get("any_anomaly", False)),
+        }
     return summary
 
 
@@ -675,6 +726,21 @@ def evaluate_verdict(cur: dict, prev: dict, max_stw_ms: float) -> bool:
         if h_total == 0 and c.get("commix_tiers", 0) > 0 and c.get("commix_failed_tiers"):
             passed = False
 
+    if "ceiling" in cur:
+        c = cur["ceiling"]
+        print(
+            f"  ceiling  | cases={c['cases']} stage={c['stage_sec']}s failed={c['failed_cases']} | "
+            f"rec_failed={c['recovery_failed']} | RecSTWmax={c['recovery_max_stw_ms']:.3f}ms"
+        )
+        if (
+            c["cases"] == 0
+            or c["failed_cases"]
+            or c["recovery_failed"]
+            or (not checkmark_exempt and c["recovery_max_stw_ms"] > max_stw_ms)
+            or c["any_anomaly"]
+        ):
+            passed = False
+
     stw_label = "exempt (CHECKMARK/VERIFY)" if checkmark_exempt else f"<= {max_stw_ms:g}ms"
     print(f"  GATE VERDICT (STW {stw_label}, 0 Full GC, 0 errors): {'PASS' if passed else 'FAIL'}")
     print("========================================================")
@@ -770,6 +836,13 @@ def write_summary_markdown(
             f"| game_loop | {key} (drop {c['dropped_total']} vs C:{c['commix_dropped_total']}) | {c['max_stw_ms']:.3f}ms | "
             f"{c['max_work_ms']:.3f}ms | {c['full_gc']} | {c['warnings']}/{len(c['failed_tiers'])} | {delta} |"
         )
+    if "ceiling" in cur:
+        c = cur["ceiling"]
+        top_c = ", ".join(f"{k}={v:.1f}x" for k, v in list(c.get("ceilings_by_case", {}).items())[:4]) or f"{c['cases']} cases"
+        errs = len(c.get("failed_cases", [])) + len(c.get("recovery_failed", []))
+        lines.append(
+            f"| ceiling | {top_c} ({c['stage_sec']}s) | {c['recovery_max_stw_ms']:.3f}ms | - | 0 | {errs} | - |"
+        )
     if "fuzz" in cur:
         c = cur["fuzz"]
         lines.append(
@@ -793,7 +866,7 @@ def main() -> int:
     ap.add_argument(
         "--suites",
         default="",
-        help="Comma-separated override from: sjsonnet,http4s,scalafmt,grpc,fuzz,actor_vt,medium_buf,game_loop",
+        help="Comma-separated override from: sjsonnet,http4s,scalafmt,grpc,fuzz,actor_vt,medium_buf,game_loop,ceiling",
     )
     ap.add_argument("--tag", default=f"run_{git_short_rev()}_{int(time.time())}")
     ap.add_argument("--out-root", default=str(RESULTS_ROOT))
@@ -826,6 +899,10 @@ def main() -> int:
     ap.add_argument("--medium-buf-tiers", default="")
     ap.add_argument("--game-loop-profiles", default="helix,helix_eco,helix_hint,helix_eco_hint,commix")
     ap.add_argument("--game-loop-tiers", default="")
+    ap.add_argument("--ceiling-workloads", default="http4s,grpc,actor_vt")
+    ap.add_argument("--ceiling-tiers", default="")
+    ap.add_argument("--ceiling-stage-sec", type=int, default=60)
+    ap.add_argument("--ceiling-allow-short-stage", action="store_true")
     ap.add_argument("--fuzz-trials", type=int, default=8)
     ap.add_argument("--fuzz-seed", type=int, default=42)
     ap.add_argument(
@@ -1096,6 +1173,28 @@ def main() -> int:
         elif args.preset == "quick":
             cmd += ["--tiers", "16M_playdate_50fps,64M_handheld_120fps,256M_console_120fps", "--duration", "60"]
         rcs["game_loop"] = run_step("game_loop", cmd, out_dir / "game_loop.log", env, args.step_timeout_sec, args.compact)
+
+    if "ceiling" in suites:
+        cmd = [
+            sys.executable,
+            str(SUITES_DIR / "destructive_ceiling.py"),
+            "--workloads", args.ceiling_workloads,
+            "--stage-sec", str(args.ceiling_stage_sec),
+            "--max-stw-ms", str(suite_stw_ms),
+            "--fail-on-anomaly",
+            "--out", str(out_dir / "ceiling.json"),
+        ]
+        if args.ceiling_tiers:
+            cmd += ["--tiers", args.ceiling_tiers]
+        if args.ceiling_allow_short_stage:
+            cmd.append("--allow-short-stage")
+        if args.preserve_helix_env:
+            cmd.append("--preserve-helix-env")
+        if args.http4s_helix_bin:
+            cmd += ["--http4s-bin", args.http4s_helix_bin]
+        if args.old_trigger_ratio > 0.0:
+            cmd += ["--old-trigger-ratio", str(args.old_trigger_ratio)]
+        rcs["ceiling"] = run_step("ceiling", cmd, out_dir / "ceiling.log", env, args.step_timeout_sec, args.compact)
 
     summary = summarize_dir(out_dir)
     summary["git_rev"] = git_short_rev()
