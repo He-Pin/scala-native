@@ -1909,7 +1909,7 @@ private[scalanative] object HelixLoopVersioning {
               }
             }
         }
-        .nextOption()
+        .find(_ => true)
 
     if (matchedOpt.isEmpty) return None
     val (idxId, idxPos, boundVal, step, isInclusive, isIneExit) = matchedOpt.get
