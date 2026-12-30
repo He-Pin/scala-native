@@ -15361,10 +15361,89 @@ void test_destructive_stress_simd_idle_prezero_and_clock_align(void) {
             helixHeap.heapBase, helixHeap.regionShift, warmIds[11]);
 
         if (helixHeap.powerMode != HELIX_POWER_MODE_ECO) {
+            // Regression: speculative idle warm pre-zeroing must suppress
+            // under low host/cgroup RAM (< 120‰ Good-Neighbor), under CFS
+            // throttling or oversubscription even when free RAM is in the
+            // 120..349‰ band (where passing the 350‰ muzzy bypass floor used
+            // to invert deferral), and under Linux Memory PSI thrashing.
+            uint32_t savedFreePm = atomic_load_explicit(
+                &helixHeap.memCtrl.freeHostMemPermille, memory_order_relaxed);
+            uint32_t savedCfsPm = atomic_load_explicit(
+                &helixHeap.memCtrl.cfsThrottlePermille, memory_order_relaxed);
+            uint32_t savedOversubPm =
+                atomic_load_explicit(&helixHeap.memCtrl.oversubPenaltyPermille,
+                                     memory_order_relaxed);
+            uint32_t savedPsiSomePm = atomic_load_explicit(
+                &helixHeap.memCtrl.memPsiSomePermille, memory_order_relaxed);
+            uint32_t savedPsiFullPm = atomic_load_explicit(
+                &helixHeap.memCtrl.memPsiFullPermille, memory_order_relaxed);
+
+            // (a) Low RAM (< 120‰ Good-Neighbor) suppresses pre-zeroing.
+            atomic_store_explicit(&helixHeap.memCtrl.freeHostMemPermille, 80U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.memCtrl.cfsThrottlePermille, 0U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.memCtrl.oversubPenaltyPermille, 0U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.memCtrl.memPsiSomePermille, 0U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.memCtrl.memPsiFullPermille, 0U,
+                                  memory_order_relaxed);
+            assert(!HelixHeap_HasWarmDirtyPrezeroWork(&helixHeap));
+            assert(HelixHeap_IdlePrezeroWarmStep(&helixHeap, 4U) == 0U);
+
+            // (b) 250‰ free (< 350‰ muzzy bypass) + CFS throttling suppresses.
+            atomic_store_explicit(&helixHeap.memCtrl.freeHostMemPermille, 250U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.memCtrl.cfsThrottlePermille, 100U,
+                                  memory_order_relaxed);
+            assert(!HelixHeap_HasWarmDirtyPrezeroWork(&helixHeap));
+            assert(HelixHeap_IdlePrezeroWarmStep(&helixHeap, 4U) == 0U);
+
+            // (c) 250‰ free + oversubscription >= 350‰ suppresses.
+            atomic_store_explicit(&helixHeap.memCtrl.cfsThrottlePermille, 0U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.memCtrl.oversubPenaltyPermille,
+                                  400U, memory_order_relaxed);
+            assert(!HelixHeap_HasWarmDirtyPrezeroWork(&helixHeap));
+            assert(HelixHeap_IdlePrezeroWarmStep(&helixHeap, 4U) == 0U);
+
+            // (d) Healthy RAM (600‰) + Linux Memory PSI some/full suppresses.
+            atomic_store_explicit(&helixHeap.memCtrl.freeHostMemPermille, 600U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.memCtrl.oversubPenaltyPermille, 0U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.memCtrl.memPsiSomePermille,
+                                  HELIX_MEM_PSI_THP_SUPPRESS_SOME_PERMILLE,
+                                  memory_order_relaxed);
+            assert(!HelixHeap_HasWarmDirtyPrezeroWork(&helixHeap));
+            assert(HelixHeap_IdlePrezeroWarmStep(&helixHeap, 4U) == 0U);
+
+            atomic_store_explicit(&helixHeap.memCtrl.memPsiSomePermille, 0U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.memCtrl.memPsiFullPermille,
+                                  HELIX_MEM_PSI_THP_SUPPRESS_FULL_PERMILLE,
+                                  memory_order_relaxed);
+            assert(!HelixHeap_HasWarmDirtyPrezeroWork(&helixHeap));
+            assert(HelixHeap_IdlePrezeroWarmStep(&helixHeap, 4U) == 0U);
+
+            // (e) Healthy RAM + quiet CPU/PSI runs pre-zeroing normally.
+            atomic_store_explicit(&helixHeap.memCtrl.memPsiFullPermille, 0U,
+                                  memory_order_relaxed);
             assert(HelixHeap_HasWarmDirtyPrezeroWork(&helixHeap));
             uint64_t pzBefore = atomic_load_explicit(
                 &helixHeap.idlePrezeroedRegions, memory_order_relaxed);
             uint32_t didPz = HelixHeap_IdlePrezeroWarmStep(&helixHeap, 16U);
+            atomic_store_explicit(&helixHeap.memCtrl.freeHostMemPermille,
+                                  savedFreePm, memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.memCtrl.cfsThrottlePermille,
+                                  savedCfsPm, memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.memCtrl.oversubPenaltyPermille,
+                                  savedOversubPm, memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.memCtrl.memPsiSomePermille,
+                                  savedPsiSomePm, memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.memCtrl.memPsiFullPermille,
+                                  savedPsiFullPm, memory_order_relaxed);
             assert(didPz >= 12U);
             assert(atomic_load_explicit(&helixHeap.idlePrezeroedRegions,
                                         memory_order_relaxed) >=

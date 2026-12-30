@@ -38,10 +38,15 @@ private[scalanative] class Metadata(
       compressedRefShiftOpt,
       usesZeroBasedRefs,
       listsStringLiterals,
-      usesMultiShotContinuations,
+      inlinesAllocation,
+      analysis.usesMultiShotContinuations,
       config.sanitizer,
       platform.useGCYieldPointTraps
     )
+
+  /** See AllocationFastPath */
+  final lazy val inlinesAllocation: Boolean =
+    AllocationFastPath.isUsed(config, analysis)
 
   /** String.intern is reachable: literals are listed in the StringList section
    */
@@ -233,11 +238,6 @@ private[scalanative] class Metadata(
     if (config.optimizerConfig.stackAllocateLambdas && config.mode != build.Mode.Debug && config.optimize)
       LambdaEscapeAnalysis(analysis)
     else Map.empty
-
-  /** Multi-shot continuations relocate frames, see docs/contrib/nir.md */
-  lazy val usesMultiShotContinuations: Boolean =
-    analysis.preprocessorDefinitions
-      .exists(_.name == "__SCALANATIVE_DELIMCC_MULTISHOT")
 
   /** One-shot continuations / virtual threads switch stacks across carriers */
   lazy val usesOneShotContinuations: Boolean =

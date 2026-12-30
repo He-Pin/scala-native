@@ -11,6 +11,7 @@
 #include "HelixHeapInternal.h"
 #include "HelixHeapDump.h"
 #include "HelixMutator.h"
+#include "HelixAllocationFastPath.h"
 #include "HelixObject.h"
 #include "HelixSynchronizer.h"
 #include "HelixTrace.h"

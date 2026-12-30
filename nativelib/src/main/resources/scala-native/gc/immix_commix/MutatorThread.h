@@ -28,6 +28,8 @@
 #define MutatorThread_admittingTag ((intptr_t)1)
 
 typedef struct {
+    // First: generated code allocates from it, see AllocationFastPath.h
+    Allocator allocator;
     _Atomic(GC_MutatorThreadState) state;
     atomic_intptr_t stackTop;
     atomic_bool isWaiting;
@@ -36,7 +38,6 @@ typedef struct {
     RegistersBuffer registersBuffer;
     // immutable fields
     word_t **stackBottom;
-    Allocator allocator;
     LargeAllocator largeAllocator;
 
     // Thread handles for liveness checking and signal delivery
@@ -74,6 +75,8 @@ typedef struct {
 #endif
 #endif
 } MutatorThread;
+
+#include "immix_commix/AllocationFastPath.h"
 
 typedef struct MutatorThreadNode {
     MutatorThread *value;

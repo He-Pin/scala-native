@@ -211,7 +211,7 @@ private[scalanative] object RuntimeTypeInformation {
 
     // The only class with an object tracer: it owns the stacks of a
     // suspended continuation
-    private val SuspendedStacks =
+    private[codegen] val SuspendedStacks =
       nir.Global.Top("scala.scalanative.runtime.SuspendedStacks")
 
     final val MaxArrayDimensions = 255
