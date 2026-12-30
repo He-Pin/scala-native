@@ -115,6 +115,18 @@ private[scalanative] object HelixBarriers {
   val GCHelixLoadBarrierName = Extern("scalanative_GC_helix_load_barrier")
   val GCHelixLoadBarrierSig =
     nir.Type.Function(Seq(nir.Type.Ptr, nir.Type.Ptr), nir.Type.Ptr)
+
+  /** The signature of the load barriers in this build.
+   *
+   *  References are in an address space of their own under precise statepoint
+   *  mode, so there the declaration has to return one too: LLVM forgets what it
+   *  knows of a function (that it is no safepoint and leaves the heap alone)
+   *  at a call that has another type.
+   */
+  def helixLoadBarrierSig(implicit meta: Metadata): nir.Type.Function =
+    if (HelixStatepointGate.isPreciseStatepointMode(meta))
+      GCHelixLoadBarrierSig.copy(ret = nir.Rt.Object)
+    else GCHelixLoadBarrierSig
   val GCHelixLoadBarrier = nir.Val.Global(GCHelixLoadBarrierName, nir.Type.Ptr)
   val GCHelixLoadBarrierFastName = Extern("scalanative_GC_helix_load_barrier_fast")
   val GCHelixLoadBarrierFast =
@@ -443,7 +455,8 @@ private[scalanative] object HelixBarriers {
   val GCHelixYieldSlowName = Extern("scalanative_GC_helix_yield_slow")
   val GCHelixYieldSlowSig = nir.Type.Function(Nil, nir.Type.Unit)
 
-  val injects: Seq[nir.Defn] = {
+  def injects(implicit meta: Metadata): Seq[nir.Defn] = {
+    val loadBarrierSig = helixLoadBarrierSig
     implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
     def noInlineExternDecl(
         name: nir.Global.Member,
@@ -467,10 +480,10 @@ private[scalanative] object HelixBarriers {
         nir.Val.Int(0)
       ),
       noInlineExternDecl(GCHelixYieldSlowName, GCHelixYieldSlowSig),
-      noInlineExternDecl(GCHelixLoadBarrierName, GCHelixLoadBarrierSig),
-      noInlineExternDecl(GCHelixLoadBarrierFastName, GCHelixLoadBarrierSig),
-      noInlineExternDecl(GCHelixLoadBarrierWideName, GCHelixLoadBarrierSig),
-      noInlineExternDecl(GCHelixLoadBarrierWideFastName, GCHelixLoadBarrierSig),
+      noInlineExternDecl(GCHelixLoadBarrierName, loadBarrierSig),
+      noInlineExternDecl(GCHelixLoadBarrierFastName, loadBarrierSig),
+      noInlineExternDecl(GCHelixLoadBarrierWideName, loadBarrierSig),
+      noInlineExternDecl(GCHelixLoadBarrierWideFastName, loadBarrierSig),
       noInlineExternDecl(GCHelixSatbBarrierName, GCHelixSatbBarrierSig),
       noInlineExternDecl(GCHelixSatbFastName, GCHelixSatbBarrierSig),
       noInlineExternDecl(GCHelixSatbBarrierWideName, GCHelixSatbBarrierSig),

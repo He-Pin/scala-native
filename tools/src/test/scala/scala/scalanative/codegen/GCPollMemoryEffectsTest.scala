@@ -142,6 +142,15 @@ class GCPollMemoryEffectsTest extends CodeGenSpec {
           )
           assertTrue(a, a.contains("nounwind") && a.contains("willreturn"))
         }
+        // LLVM ignores them at a call of another type than the declaration
+        val Returned = "(ptr(?: addrspace\\(1\\))?|i8\\*) " +
+          "@scalanative_GC_helix_load_barrier\\("
+        for (module <- modules) {
+          val types = module.linesIterator
+            .flatMap(Returned.r.findFirstMatchIn(_).map(_.group(1)))
+            .toSet
+          assertTrue(types.mkString(", "), types.size <= 1)
+        }
         // Only with GC_HELIX_POST_OPT_SP=1 in the environment
         val helpers = attributesOf(l =>
           l.startsWith("define") && l.contains("@scalanative_GC_helix_late_")

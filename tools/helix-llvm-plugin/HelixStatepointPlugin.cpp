@@ -180,7 +180,8 @@ static bool isLateHelper(const Function *Callee) {
 static bool isSafepointCall(const CallBase &CB) {
   if (CB.isInlineAsm()) return false;
   if (CB.hasFnAttr("gc-leaf-function")) return false;
-  if (const Function *Callee = CB.getCalledFunction()) {
+  // Also when the call and the declaration disagree on the type.
+  if (const auto *Callee = dyn_cast<Function>(CB.getCalledOperand())) {
     if (Callee->isIntrinsic()) return false;
     if (isLateHelper(Callee)) return false;
     if (Callee->hasFnAttribute("gc-leaf-function")) return false;
@@ -1869,6 +1870,12 @@ static void lowerLateCompressedRefs(Module &M, HelixStatepointStats &Stats,
     }
   }
 
+  if (std::getenv("HELIX_SP_VERIFY")) {
+    for (Function &F : M) {
+      if (F.hasGC() && !isLateHelper(&F)) helix::markFixedDecodes(F);
+    }
+  }
+
   SmallPtrSet<Function *, 32> InlinedSet;
   for (Function *H : Helpers) {
     if (H->isDeclaration()) {
@@ -1888,8 +1895,11 @@ static void lowerLateCompressedRefs(Module &M, HelixStatepointStats &Stats,
         }
       }
     }
+    const bool OnlyStatic =
+        H->getName().starts_with("scalanative_GC_helix_late_decode_static");
     for (CallBase *CB : Calls) {
       Function *Caller = CB->getFunction();
+      if (OnlyStatic) helix::markFixed(CB->getArgOperand(0));
       InlineFunctionInfo IFI;
       if (!InlineFunction(*CB, IFI).isSuccess()) continue;
       Stats.LateHelpersInlined++;

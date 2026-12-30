@@ -4074,22 +4074,23 @@ private[scalanative] final class HelixLowering(
     val rawPtr =
       if (loadedVal.ty == nir.Type.Ptr) loadedVal
       else conv(nir.Conv.Bitcast, nir.Type.Ptr, loadedVal, unwind)
+    val barrierSig = helixLoadBarrierSig(meta)
     def loadBarrierCallSig(assumeNonNull: Boolean): nir.Type.Function =
-      if (!assumeNonNull) GCHelixLoadBarrierSig
+      if (!assumeNonNull) barrierSig
       else
         resultTy match {
           case nir.Type.Ref(name, exact, _)
               if resultTy != nir.Type.Unit &&
                 resultTy != nir.Type.Null &&
                 resultTy != nir.Type.Nothing =>
-            GCHelixLoadBarrierSig.copy(
+            barrierSig.copy(
               ret = nir.Type.Ref(name, exact, nullable = false)
             )
           case nir.Type.Array(elem, _) =>
-            GCHelixLoadBarrierSig.copy(
+            barrierSig.copy(
               ret = nir.Type.Array(elem, nullable = false)
             )
-          case _ => GCHelixLoadBarrierSig
+          case _ => barrierSig
         }
 
     if (buf.size > HelixInlineBarrierMaxInsts) {

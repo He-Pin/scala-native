@@ -567,4 +567,67 @@ grep -q '^handler.lpbody:' "$WORK_DIR/handler_loop.out.ll" ||
   fail "handler_loop: the landing pad was not split"
 echo "PASS: handler_loop"
 
+# ---------------------------------------------------------------------------
+# A compressed reference that only static objects can be behind stays valid
+# after a safepoint. A read barrier is no safepoint, also when its call has
+# another type than its declaration.
+# ---------------------------------------------------------------------------
+cat > "$WORK_DIR/fixed.ll" << 'EOF'
+target triple = "x86_64-pc-linux-gnu"
+
+declare void @stop()
+declare void @use(ptr addrspace(1))
+declare ptr @scalanative_GC_helix_load_barrier(ptr, ptr)
+
+define linkonce_odr hidden ptr addrspace(1) @scalanative_GC_helix_late_decode_static(i32 %e) #0 {
+  %w = zext i32 %e to i64
+  %s = shl nuw nsw i64 %w, 3
+  %p = inttoptr i64 %s to ptr addrspace(1)
+  ret ptr addrspace(1) %p
+}
+
+define linkonce_odr hidden ptr addrspace(1) @scalanative_GC_helix_late_decode_heap(i32 %e) #0 {
+  %w = zext i32 %e to i64
+  %s = shl nuw nsw i64 %w, 3
+  %p = inttoptr i64 %s to ptr addrspace(1)
+  ret ptr addrspace(1) %p
+}
+
+define void @static_kept(ptr %from, ptr %to) gc "statepoint-example" {
+  %e = load atomic i32, ptr %from unordered, align 4
+  %p = call ptr addrspace(1) @scalanative_GC_helix_late_decode_static(i32 %e)
+  call void @use(ptr addrspace(1) %p)
+  store atomic i32 %e, ptr %to unordered, align 4
+  ret void
+}
+
+define void @static_written_out(ptr %from, ptr %to) gc "statepoint-example" {
+  %e = load atomic i32, ptr %from unordered, align 4
+  %w = zext i32 %e to i64
+  %s = shl i64 %w, 3
+  %p = inttoptr i64 %s to ptr
+  %r = addrspacecast ptr %p to ptr addrspace(1)
+  call void @use(ptr addrspace(1) %r)
+  store atomic i32 %e, ptr %to unordered, align 4
+  ret void
+}
+
+define void @barrier_only(ptr %from, ptr %to) gc "statepoint-example" {
+  %e = load atomic i32, ptr %from unordered, align 4
+  %p = call ptr addrspace(1) @scalanative_GC_helix_late_decode_heap(i32 %e)
+  %a = addrspacecast ptr addrspace(1) %p to ptr
+  %n = call nonnull ptr addrspace(1) @scalanative_GC_helix_load_barrier(ptr %a, ptr %from)
+  store ptr addrspace(1) %n, ptr %to
+  ret void
+}
+
+attributes #0 = { noinline nounwind willreturn "helix-late-decode" }
+EOF
+run_case fixed
+expect_kinds fixed static_kept ""
+expect_kinds fixed static_written_out ""
+sed -n '/@barrier_only/,/^}/p' "$WORK_DIR/fixed.out.ll" | grep -q statepoint.p0 &&
+  fail "fixed: the read barrier became a statepoint"
+echo "PASS: fixed"
+
 echo "All root check tests passed."

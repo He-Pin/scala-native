@@ -49,6 +49,37 @@
 
 namespace helix {
 
+// On a load of a compressed reference whose type only has static objects,
+// which nothing else in the IR tells once its decoding is inlined.
+inline constexpr const char *kFixedMetadata = "helix.fixed";
+
+inline void markFixed(llvm::Value *Compressed) {
+  if (auto *L = llvm::dyn_cast<llvm::LoadInst>(Compressed)) {
+    L->setMetadata(kFixedMetadata, llvm::MDNode::get(L->getContext(), {}));
+  }
+}
+
+// The compiler writes the decoding of such a reference out where the others
+// still call a helper. So before those are inlined, what `F` decodes itself has
+// a type of that kind.
+inline void markFixedDecodes(llvm::Function &F) {
+  using namespace llvm;
+  for (Instruction &I : instructions(F)) {
+    if (!isa<IntToPtrInst>(I)) continue;
+    SmallVector<Value *, 8> Work{I.getOperand(0)};
+    SmallPtrSet<Value *, 8> Seen;
+    while (!Work.empty()) {
+      auto *Cur = dyn_cast<Instruction>(Work.pop_back_val());
+      if (!Cur || !Seen.insert(Cur).second) continue;
+      if (isa<LoadInst>(Cur) && Cur->getType()->isIntegerTy(32)) {
+        markFixed(Cur);
+      } else if (isa<BinaryOperator, CastInst, PHINode, SelectInst>(Cur)) {
+        Work.append(Cur->op_begin(), Cur->op_end());
+      }
+    }
+  }
+}
+
 class RootCheck {
 public:
   explicit RootCheck(llvm::Function &F) : F(F) {}
@@ -293,6 +324,7 @@ private:
       if (isa<Constant>(Cur) || !Seen.insert(Cur).second) continue;
       auto *I = dyn_cast<Instruction>(Cur);
       if (!I) return false;
+      if (I->getMetadata(kFixedMetadata)) continue;
       if (isMerge(I)) {
         addressOperands(I, Work);
       } else if (Value *From = encodedBy(I)) {

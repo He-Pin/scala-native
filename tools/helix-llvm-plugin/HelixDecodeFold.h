@@ -401,9 +401,12 @@ private:
         llvm::Value *Base = B.Insert(E.Base->clone());
         llvm::Value *Offset =
             B.CreateSub(B.CreatePtrToInt(Raw, Base->getType()), Base);
-        C = B.CreateSelect(B.CreateIsNull(Raw),
-                           llvm::Constant::getNullValue(Ty),
-                           B.CreateTrunc(B.CreateLShr(Offset, E.Shift), Ty));
+        C = B.CreateTrunc(B.CreateLShr(Offset, E.Shift), Ty);
+        if (!llvm::cast<llvm::CallInst>(Raw)->hasRetAttr(
+                llvm::Attribute::NonNull)) {
+          C = B.CreateSelect(B.CreateIsNull(Raw),
+                             llvm::Constant::getNullValue(Ty), C);
+        }
       }
       New->addIncoming(C, From);
     }
