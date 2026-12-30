@@ -14,8 +14,9 @@ LLVM_MAJOR="${LLVM_MAJOR:-16}"
 CLANG="$LLVM_BIN/clang"
 LLD="$LLVM_BIN/ld.lld"
 READOBJ="$LLVM_BIN/llvm-readobj"
+NM="$LLVM_BIN/llvm-nm"
 
-for tool in "$CLANG" "$LLD" "$READOBJ"; do
+for tool in "$CLANG" "$LLD" "$READOBJ" "$NM"; do
   if [ ! -x "$tool" ]; then
     echo "error: $tool not found" >&2
     exit 1
@@ -389,6 +390,28 @@ for target in x86_64-apple-macosx13.0.0 x86_64-pc-windows-gnu; do
   if ! grep -q "llvm_stackmaps" "$out.sections" ||
       grep -q "helix_sm" "$out.sections"; then
     echo "FAIL: stack maps for $target" >&2
+    exit 1
+  fi
+done
+
+# Nothing in a Mach-O file refers to the table, so `-dead_strip` needs a mark to
+# keep it. A module with no table does not name it.
+cat > "$WORK_DIR/leaf.ll" << 'EOF'
+define ptr addrspace(1) @leaf(ptr addrspace(1) %a) gc "statepoint-example" {
+  ret ptr addrspace(1) %a
+}
+EOF
+for target in arm64-apple-macosx13.0.0 x86_64-apple-macosx13.0.0; do
+  out="$WORK_DIR/macho"
+  compile "$out" "$target" "$WORK_DIR/plain.ll" "$WORK_DIR/flag.ll"
+  "$NM" -m "$out.o" > "$out.symbols"
+  if ! grep -q "no dead strip.*__LLVM_StackMaps" "$out.symbols"; then
+    echo "FAIL: the linker may drop the stack maps for $target" >&2
+    exit 1
+  fi
+  compile "$out" "$target" "$WORK_DIR/leaf.ll" "$WORK_DIR/flag.ll"
+  if "$NM" -m "$out.o" | grep -q "__LLVM_StackMaps"; then
+    echo "FAIL: stack maps without a call for $target" >&2
     exit 1
   fi
 done

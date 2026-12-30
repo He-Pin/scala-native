@@ -24,7 +24,8 @@
 //
 // LLVM asks the metadata printer of the GC strategy for the stack maps. The
 // functions of modules with the flag `helix-stack-maps` get a strategy of their
-// own once they are finished; targets without ELF keep the format of LLVM.
+// own once they are finished; targets without ELF keep the format of LLVM, and
+// for those of macOS this only keeps it from being dropped by the linker.
 
 #ifndef SCALANATIVE_HELIX_STACK_MAP_PRINTER_H
 #define SCALANATIVE_HELIX_STACK_MAP_PRINTER_H
@@ -267,6 +268,14 @@ class StackMapPrinter : public llvm::GCMetadataPrinter {
 public:
   bool emitStackMaps(llvm::StackMaps &SM, llvm::AsmPrinter &AP) override {
     const llvm::Triple &Target = AP.TM.getTargetTriple();
+    if (Target.isOSBinFormatMachO() && !SM.getCSInfos().empty()) {
+      // Only the runtime uses the table, by the name of its section, so a
+      // linker that is asked to drop dead code would drop it as well.
+      AP.OutStreamer->emitSymbolAttribute(
+          AP.OutContext.getOrCreateSymbol(
+              llvm::StringRef("__LLVM_StackMaps")),
+          llvm::MCSA_NoDeadStrip);
+    }
     if (!Target.isOSBinFormatELF() || !Target.isArch64Bit() ||
         !Target.isLittleEndian()) {
       return false;
