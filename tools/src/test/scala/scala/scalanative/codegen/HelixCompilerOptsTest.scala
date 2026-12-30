@@ -284,8 +284,8 @@ class HelixCompilerOptsTest {
 
   @Test def lateCompressedRefHelpersAreDistinctAndRoundTrip(): Unit = {
     import HelixBarriers.LateRefHelper
-    assertEquals(12, LateRefHelper.all.size)
-    assertEquals(12, LateRefHelper.all.map(_.name).distinct.size)
+    assertEquals(16, LateRefHelper.all.size)
+    assertEquals(16, LateRefHelper.all.map(_.name).distinct.size)
     LateRefHelper.all.foreach { helper =>
       assertEquals(Some(helper), LateRefHelper.get(helper.name))
       assertTrue(helper.name.toString, LateRefHelper.attrs.isExtern)
@@ -301,7 +301,7 @@ class HelixCompilerOptsTest {
       }
     }
     assertEquals(None, LateRefHelper.get(HelixBarriers.GCHelixPinRefRegName))
-    assertEquals(12, LateRefHelper.injects.size)
+    assertEquals(16, LateRefHelper.injects.size)
   }
 
   @Test def lambdaEscapeOptInFlagDefaultOff(): Unit = {
