@@ -223,12 +223,12 @@ private[codegen] object HelixObjectAddresses {
                 case nir.Op.CmpXchg(_, address, _, desired, _, _, _)
                     if slotsOf(address).exists(exposed.contains) =>
                   leave(desired)
-                case _ if !escaped.contains(id)    => ()
-                case nir.Op.Copy(value)            => escape(value)
-                case nir.Op.Conv(_, _, value)      => escape(value)
-                case nir.Op.Varload(slot)          => escape(slot)
-                case nir.Op.Load(_, address, _, _) => expose(address)
-                case nir.Op.AtomicLoad(_, address, _) => expose(address)
+                case _ if !escaped.contains(id)               => ()
+                case nir.Op.Copy(value)                       => escape(value)
+                case nir.Op.Conv(_, _, value)                 => escape(value)
+                case nir.Op.Varload(slot)                     => escape(slot)
+                case nir.Op.Load(_, address, _, _)            => expose(address)
+                case nir.Op.AtomicLoad(_, address, _)         => expose(address)
                 case nir.Op.AtomicUpdate(_, _, address, _, _) =>
                   expose(address)
                 case nir.Op.Extract(nir.Val.Local(aggrId, _), Seq(0)) =>

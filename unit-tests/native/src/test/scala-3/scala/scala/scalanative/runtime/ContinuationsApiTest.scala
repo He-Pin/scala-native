@@ -753,26 +753,27 @@ abstract class ContinuationsApiTest:
 
   // Nothing but the suspended stack itself refers to these bodies.
   @Test def abandonedSelfReferencingContinuationsAreCollected(): Unit =
-    if supported then if isWeakReferenceSupported then {
-      val kept = new SelfSuspended
-      assertEquals(0, kept.start())
-      val refs = new scala.Array[WeakReference[AnyRef]](500)
-      abandonSuspended(refs)
-      scrubStack(0): Unit
-      var alive = refs.length
-      var attempts = 0
-      // A stale word on a stack may keep a few of them.
-      while alive > refs.length / 10 && attempts < 20 do
-        System.gc()
-        if attempts > 0 then Thread.sleep(10)
-        alive = refs.count(_.get() != null)
-        attempts += 1
-      assertTrue(s"$alive of ${refs.length} alive", alive <= refs.length / 10)
-      // The one that is still referred to resumes as before.
-      var expected = 1
-      while expected <= 100 do
-        assertEquals(expected, kept.next())
-        expected += 1
-    }
+    if supported then
+      if isWeakReferenceSupported then {
+        val kept = new SelfSuspended
+        assertEquals(0, kept.start())
+        val refs = new scala.Array[WeakReference[AnyRef]](500)
+        abandonSuspended(refs)
+        scrubStack(0): Unit
+        var alive = refs.length
+        var attempts = 0
+        // A stale word on a stack may keep a few of them.
+        while alive > refs.length / 10 && attempts < 20 do
+          System.gc()
+          if attempts > 0 then Thread.sleep(10)
+          alive = refs.count(_.get() != null)
+          attempts += 1
+        assertTrue(s"$alive of ${refs.length} alive", alive <= refs.length / 10)
+        // The one that is still referred to resumes as before.
+        var expected = 1
+        while expected <= 100 do
+          assertEquals(expected, kept.next())
+          expected += 1
+      }
 
 end ContinuationsApiTest
