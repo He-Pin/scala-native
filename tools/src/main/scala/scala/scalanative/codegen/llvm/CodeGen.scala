@@ -139,8 +139,8 @@ object CodeGen {
         // To address this issue, we partition into multiple LLVM IR files per Scala source file originated from.
         // This will ensure that each LLVM IR file only references a single Scala source file,
         // which will prevent the Darwin linker failing to generate N_OSO symbols.
-        val llvmIRGenerators = assembly.groupBy(outputFileId).toSeq.map {
-          case (dir, unlowered) =>
+        val llvmIRGenerators = sourcePartitions(assembly, outputFileId).map {
+          case (id, unlowered) =>
             Future {
               // The reuse of a file is decided by its lowered definitions
               val lower = definitions()
@@ -148,7 +148,7 @@ object CodeGen {
                 case defn: nir.Defn.Define => lower(defn)
                 case defn                  => defn
               }
-              val hash = dir.hashCode().toHexString
+              val hash = id.name
               val extension =
                 ir.ModuleWriter(config.compilerConfig.emitTextualIR)
                   .fileExtension
@@ -167,7 +167,7 @@ object CodeGen {
               } else {
                 assert(ownerDirectory.toFile.exists())
                 config.logger.debug(
-                  s"Content of directory in $dir has not changed, skiping generation of $hash.$extension"
+                  s"Content of ${id.directory} has not changed, skiping generation of $hash.$extension"
                 )
                 outFile
               }
@@ -202,6 +202,98 @@ object CodeGen {
 
       llvmIRGenerators ++ maybeBuildInfoGenerator ++ maybeSymbolTableGenerator
     }
+
+  /** A part of the program generated into one file.
+   *
+   *  @param chunk
+   *    index of the part of the directory, None if it is not split
+   */
+  private[codegen] case class SourcePartition(
+      directory: String,
+      chunk: Option[Int]
+  ) {
+    def name: String = {
+      val hash = directory.hashCode().toHexString
+      chunk.fold(hash)(idx => s"$hash-$idx")
+    }
+  }
+
+  /** Instructions of a source directory above which it is split.
+   *
+   *  LLVM compiles a file using a single thread, the build is at least as long
+   *  as the compilation of the largest one. The limit is high enough to keep
+   *  almost every directory whole, as LLVM does not inline across the files.
+   */
+  private[codegen] final val MaxPartitionInsts = 400000
+
+  /** Groups definitions by the source directory they originate from.
+   *
+   *  Directories exceeding `maxInsts` are split into parts of a similar size
+   *  holding neighbouring source files. A source file is never split: see the
+   *  comment about debug information in `separateIncrementally`. A directory
+   *  consisting mostly of a single file stays whole, a split would not shorten
+   *  the compilation of its largest part.
+   *
+   *  The largest partitions are generated first. They take the longest to
+   *  compile, started last they would leave the other threads idle at the end
+   *  of the build.
+   */
+  private[codegen] def sourcePartitions(
+      defns: Seq[nir.Defn],
+      directoryOf: nir.Defn => String,
+      maxInsts: Int = MaxPartitionInsts
+  ): Seq[(SourcePartition, Seq[nir.Defn])] = {
+    def weigh(defns: Seq[nir.Defn]): Long = defns.foldLeft(0L) {
+      case (acc, defn: nir.Defn.Define) => acc + defn.insts.size + 1
+      case (acc, _)                     => acc + 1
+    }
+
+    def split(
+        defns: Seq[nir.Defn],
+        weight: Long
+    ): Seq[(Seq[nir.Defn], Long)] = {
+      val target = weight / ((weight + maxInsts - 1) / maxInsts)
+      val parts = mutable.ListBuffer.empty[(Seq[nir.Defn], Long)]
+      val part = mutable.ListBuffer.empty[nir.Defn]
+      var partWeight = 0L
+      def flush(): Unit = {
+        parts += part.toList -> partWeight
+        part.clear()
+        partWeight = 0L
+      }
+      defns
+        .groupBy(_.pos.source.filename.getOrElse(""))
+        .toSeq
+        .sortBy(_._1)
+        .foreach {
+          case (_, fileDefns) =>
+            val fileWeight = weigh(fileDefns)
+            if (part.nonEmpty && partWeight + fileWeight / 2 > target) flush()
+            part ++= fileDefns
+            partWeight += fileWeight
+        }
+      flush()
+      parts.toList
+    }
+
+    val partitions = defns.groupBy(directoryOf).toSeq.flatMap {
+      case (directory, defns) =>
+        val weight = weigh(defns)
+        val parts =
+          if (weight <= maxInsts) Nil
+          else split(defns, weight)
+        if (parts.isEmpty || parts.map(_._2).max > weight / 4 * 3)
+          (SourcePartition(directory, None), defns, weight) :: Nil
+        else
+          parts.zipWithIndex.map {
+            case ((defns, weight), idx) =>
+              (SourcePartition(directory, Some(idx)), defns, weight)
+          }
+    }
+    partitions
+      .sortBy { case (id, _, weight) => (-weight, id.name) }
+      .map { case (id, defns, _) => (id, defns) }
+  }
 
   private object Impl {
     import scala.scalanative.codegen.llvm.AbstractCodeGen

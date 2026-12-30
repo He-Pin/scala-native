@@ -522,6 +522,8 @@ private[scalanative] object LLVM {
     MRICompatibleAR match {
       case None =>
         val ar = Discover.discover("ar")
+        // It would keep the members which are no longer part of the program
+        Files.deleteIfExists(config.buildPath)
         val command = Seq(ar.abs, "rc", config.buildPath.abs) ++ stageFiles()
         config.logger.running(command)
         Process(command, config.workDir.toFile())
