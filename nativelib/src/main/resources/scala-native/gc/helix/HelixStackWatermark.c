@@ -265,9 +265,15 @@ __attribute__((used)) uintptr_t
 helix_return_barrier_handler(uintptr_t frameSp) {
     HelixMutatorThread *thread = HelixMutatorThread_Current();
     // Frames return in order, so it is the shallowest trap.
-    if (thread == NULL || thread->wmTrapCount == 0 ||
-        !helixWmIsReturnTo(&thread->wmTraps[thread->wmTrapCount - 1],
-                           frameSp)) {
+    uint32_t count =
+        thread != NULL
+            ? __atomic_load_n(&thread->wmTrapCount, __ATOMIC_RELAXED)
+            : 0;
+    HelixWatermarkTrap top = {0};
+    if (count > 0) {
+        top = thread->wmTraps[count - 1];
+    }
+    if (count == 0 || !helixWmIsReturnTo(&top, frameSp)) {
         // A signal handler ran code that collected after the return and
         // before we got here, which took the trap off the list.
         const uint32_t dropped = thread != NULL ? thread->wmDroppedCount : 0;
@@ -282,7 +288,11 @@ helix_return_barrier_handler(uintptr_t frameSp) {
         abort();
     }
     helixWmCount(&g_wmFiredCount, 1);
-    return thread->wmTraps[--thread->wmTrapCount].origRetAddr;
+    // A signal handler that collects can still take the traps off the list
+    // here. The copy stays right, but the count must not go down twice.
+    __atomic_compare_exchange_n(&thread->wmTrapCount, &count, count - 1, false,
+                                __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    return top.origRetAddr;
 }
 
 #if defined(__APPLE__)

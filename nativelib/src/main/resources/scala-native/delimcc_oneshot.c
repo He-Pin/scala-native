@@ -1,6 +1,11 @@
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+// Return barriers of deep stacks, see HelixStackWatermark.c.
+#if defined(SCALANATIVE_GC_HELIX) &&                                           \
+    (UINTPTR_MAX == UINT64_MAX || defined(SCALANATIVE_HELIX_STATEPOINT))
+#define HELIX_ONESHOT_RETURN_BARRIERS 1
 extern void scalanative_helix_on_stack_switch(void);
+#endif
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 extern void *scalanative_helix_swap_stack_roots(void *newHead);
 extern void scalanative_helix_scan_suspended_stack_roots(
     void *head, void (*scan)(void *ctx, void *low, void *high), void *ctx);
@@ -1844,13 +1849,15 @@ switchTo(ThreadState *thread, Coroutine *self, Coroutine *target) {
     self->pendingOverflow = thread->info->pendingStackOverflowException;
     self->guardOpen = thread->info->stackGuardOpen;
     target->from = self;
+#if defined(HELIX_ONESHOT_RETURN_BARRIERS)
+    scalanative_helix_on_stack_switch();
+#endif
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 #if defined(HELIX_ONESHOT_MANAGED_FRAMES)
     // Inlined into the entry, so these describe its frame.
     self->managed.retSlot = ENTRY_RET_SLOT();
     self->managed.callerSp = ENTRY_CALLER_SP();
 #endif
-    scalanative_helix_on_stack_switch();
     self->helixStackRoots =
         scalanative_helix_swap_stack_roots(target->helixStackRoots);
 #endif

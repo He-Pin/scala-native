@@ -1,7 +1,9 @@
 #include <stdint.h>
 #if defined(SCALANATIVE_GC_HELIX)
 extern void scalanative_helix_prune_stack_roots_below(uintptr_t floorSp);
-#if (UINTPTR_MAX == UINT64_MAX)
+// Return barriers of deep stacks, see HelixStackWatermark.c.
+#if UINTPTR_MAX == UINT64_MAX || defined(SCALANATIVE_HELIX_STATEPOINT)
+#define HELIX_MULTISHOT_RETURN_BARRIERS 1
 extern void scalanative_helix_on_stack_switch(void);
 #endif
 #endif
@@ -311,7 +313,7 @@ handler_head_longjmp(int arg, ContinuationBoundaryLabel expected) {
     }
 #if defined(SCALANATIVE_GC_HELIX)
     scalanative_helix_prune_stack_roots_below((uintptr_t)&cur->buf);
-#if (UINTPTR_MAX == UINT64_MAX)
+#if defined(HELIX_MULTISHOT_RETURN_BARRIERS)
     scalanative_helix_on_stack_switch();
 #endif
 #endif
@@ -369,7 +371,7 @@ int scalanative_continuation_exception_escape(Exception exception) {
 
 #if defined(SCALANATIVE_GC_HELIX)
     scalanative_helix_prune_stack_roots_below((uintptr_t)&head->buf);
-#if (UINTPTR_MAX == UINT64_MAX)
+#if defined(HELIX_MULTISHOT_RETURN_BARRIERS)
     scalanative_helix_on_stack_switch();
 #endif
 #endif
@@ -848,7 +850,7 @@ void *scalanative_continuation_multishot_suspend(ContinuationBoundaryLabel b,
     continuation->heap_stack_fragment = NULL;
     continuation->heap_fragment_alloc_size = 0;
     continuation->alloc_arg = (void *)suspend_alloc_arg;
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(HELIX_MULTISHOT_RETURN_BARRIERS)
     // The copy needs the return addresses, not those of traps
     scalanative_helix_on_stack_switch();
 #endif
@@ -914,7 +916,7 @@ void *scalanative_continuation_multishot_suspend(ContinuationBoundaryLabel b,
                      tail->result, tail->result, tail);
 #if defined(SCALANATIVE_GC_HELIX)
         scalanative_helix_prune_stack_roots_below((uintptr_t)&tail->buf);
-#if (UINTPTR_MAX == UINT64_MAX)
+#if defined(HELIX_MULTISHOT_RETURN_BARRIERS)
         scalanative_helix_on_stack_switch();
 #endif
 #endif
@@ -1383,7 +1385,7 @@ void __continuation_resume_impl(void *tail, Continuation *continuation,
     rebase_saved_registers(return_buf, continuation->stack_top,
                            continuation->size, target, ret_addr);
 #endif
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(HELIX_MULTISHOT_RETURN_BARRIERS)
     scalanative_helix_on_stack_switch();
 #endif
     _lh_longjmp(return_buf, 1);
@@ -1445,7 +1447,7 @@ void *scalanative_continuation_multishot_resume(Continuation *continuation,
     handler_push(&h);
     resume_handler_pushed = 1;
     if (_lh_setjmp(h.buf) == 0) {
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(HELIX_MULTISHOT_RETURN_BARRIERS)
     scalanative_helix_on_stack_switch();
 #endif
         result = _lh_resume_entry(continuation->size, continuation,
