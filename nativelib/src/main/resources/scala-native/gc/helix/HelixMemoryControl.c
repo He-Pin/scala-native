@@ -2422,7 +2422,8 @@ static uint32_t mcProbeQuotaCpuMilliLocked(HelixMemoryController *mc,
 #ifdef JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE
         else if ((rateInfo.ControlFlags &
                   JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE) != 0U) {
-            rate = rateInfo.MaxRate;
+            // MaxRate, a member that some SDK headers do not declare
+            rate = HIWORD(rateInfo.CpuRate);
         }
 #endif
         if (rate > 0U && rate <= 10000U) {

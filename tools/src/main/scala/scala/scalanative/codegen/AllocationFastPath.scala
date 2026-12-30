@@ -38,8 +38,8 @@ private[scalanative] object AllocationFastPath {
 
   // The fast path is likely, as UNLIKELY marks the slow one in C
   private val ExpectName = Extern("llvm.expect.i1")
-  private val Expect = nir.Val.Global(ExpectName, nir.Type.Ptr)
-  private val ExpectSig = nir.Type.Function(Seq(nir.Type.Bool, nir.Type.Bool), nir.Type.Bool)
+  private[codegen] val Expect = nir.Val.Global(ExpectName, nir.Type.Ptr)
+  private[codegen] val ExpectSig = nir.Type.Function(Seq(nir.Type.Bool, nir.Type.Bool), nir.Type.Bool)
 
   private final val AllocatorOffset = 0
   private final val ObjectMetaBaseOffset = 0
@@ -68,7 +68,7 @@ private[scalanative] object AllocationFastPath {
     "MAX_SIZE" -> MaxSize
   )
 
-  private def helixAlignment(config: NativeConfig): Int =
+  private[codegen] def helixAlignment(config: NativeConfig): Int =
     CompressedReferences
       .shiftFor(config)
       .map(s => math.max(8, 1 << s))
@@ -183,7 +183,22 @@ private[scalanative] object AllocationFastPath {
       bytes: nir.Val,
       slowPath: nir.Op,
       unwind: nir.Next
-  )(init: nir.Val => Unit)(implicit meta: Metadata, srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
+  )(init: nir.Val => Unit)(implicit meta: Metadata, srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit =
+    genAllocWithSlow(buf, fresh, n, ty, bytes, None, unwind)(buf.let(slowPath, unwind))(init)
+
+  def genAllocWithSlow(
+      buf: nir.InstructionBuilder,
+      fresh: nir.Fresh,
+      n: nir.Local,
+      ty: nir.Type.RefKind,
+      bytes: nir.Val,
+      precomputedSmall: Option[nir.Val],
+      unwind: nir.Next
+  )(genSlow: => nir.Val)(init: nir.Val => Unit)(implicit
+      meta: Metadata,
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): Unit = {
     def field(base: nir.Val, offset: Long) =
       if (offset == 0) base else buf.elem(nir.Type.Byte, base, Seq(nir.Val.Long(offset)), none)
 
@@ -258,19 +273,24 @@ private[scalanative] object AllocationFastPath {
       }
 
       buf.label(slowL)
-      buf.jump(joinL, Seq(buf.let(slowPath, unwind)))
+      buf.jump(joinL, Seq(genSlow))
       buf.label(joinL, Seq(nir.Val.Local(n, ty)))
     }
 
-    bytes match {
-      case nir.Val.Size(bytes) =>
-        val size = math.max(alignment, MemoryLayout.align(bytes, alignment))
-        if (size < MaxSize) bump(nir.Val.Size(size), nir.Val.True)
-        else buf.let(n, slowPath, unwind)
-      case _ =>
-        val unaligned = buf.bin(nir.Bin.Iadd, nir.Type.Size, bytes, nir.Val.Size(alignment - 1), none)
-        val size = buf.bin(nir.Bin.And, nir.Type.Size, unaligned, nir.Val.Size(-alignment), none)
-        bump(size, buf.comp(nir.Comp.Ult, nir.Type.Size, size, nir.Val.Size(MaxSize), none))
+    precomputedSmall match {
+      case Some(small) =>
+        bump(bytes, small)
+      case None =>
+        bytes match {
+          case nir.Val.Size(bytes) =>
+            val size = math.max(alignment, MemoryLayout.align(bytes, alignment))
+            if (size < MaxSize) bump(nir.Val.Size(size), nir.Val.True)
+            else buf.let(n, nir.Op.Copy(genSlow), none)
+          case _ =>
+            val unaligned = buf.bin(nir.Bin.Iadd, nir.Type.Size, bytes, nir.Val.Size(alignment - 1), none)
+            val size = buf.bin(nir.Bin.And, nir.Type.Size, unaligned, nir.Val.Size(-alignment), none)
+            bump(size, buf.comp(nir.Comp.Ult, nir.Type.Size, size, nir.Val.Size(MaxSize), none))
+        }
     }
   }
 }

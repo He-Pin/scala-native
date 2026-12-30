@@ -374,6 +374,16 @@ _Static_assert(
 #define HELIX_TLAB_MIN_REFILL ((size_t)16 * 1024)
 #define HELIX_TLAB_MAX_REFILL ((size_t)64 * 1024)
 #define HELIX_TLAB_SERVER_MAX_REFILL ((size_t)256 * 1024)
+// Thread-local allocation buffer (`HelixMutatorThread.rawPtrLab`) for small
+// `BoxedPtr` / `CStruct` allocations in dedicated `HELIX_REGION_FLAG_RAW_PTR`
+// Young regions: 4 KiB slices (8 x 512B = one 64B cache line of `allocBitmap`,
+// or 2 KiB on <= 256 KiB regions) avoid both `r->top` CAS contention and
+// cross-core `allocBitmap` false sharing.
+#define HELIX_RAW_PTR_LAB_MAX_OBJ_BYTES ((size_t)256U)
+#define HELIX_RAW_PTR_LAB_COMPACT_REFILL                                       \
+    ((size_t)4U * ((size_t)64U << HELIX_ALLOC_ALIGNMENT_SHIFT))
+#define HELIX_RAW_PTR_LAB_REFILL_BYTES                                         \
+    ((size_t)8U * ((size_t)64U << HELIX_ALLOC_ALIGNMENT_SHIFT))
 #define HELIX_PLAB_MIN_SIZE ((size_t)4 * 1024)
 #define HELIX_PLAB_SIZE ((size_t)32 * 1024)
 #define HELIX_SATB_BUFFER_CAPACITY 256

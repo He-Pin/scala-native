@@ -7441,6 +7441,46 @@ static NOINLINE size_t saturateHeapToReserveFloor(_Atomic(uintptr_t) *roots,
     }
     return curCount;
 }
+
+// A collection that an earlier step or the filling itself asked for can free a
+// region, or find gaps to allocate in, right after the heap was full. So this
+// fills it again until it is full with no collection running or asked for.
+static NOINLINE size_t resaturateIdleHeap(_Atomic(uintptr_t) *roots,
+                                          size_t curCount, size_t cap,
+                                          size_t oneRegBytes) {
+    bool full = false;
+    while (!full && curCount < cap) {
+        curCount =
+            saturateHeapToReserveFloor(roots, curCount, cap, oneRegBytes);
+        while (atomic_load_explicit(&helixHeap.youngGcActive,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.bgYoungRunning,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.oldGcActive,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.bgOldRunning,
+                                    memory_order_acquire)) {
+            scalanative_GC_yield();
+            usleep(1000);
+        }
+        quiesceBgGcBegin();
+        atomic_store_explicit(&helixHeap.bgRequestOld, false,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                              memory_order_release);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        HelixActivePool_ResetSlots(&helixHeap.activePinnedPool);
+        HelixActivePool_ResetSlots(&helixHeap.activeRawPtrPool);
+        helixHeap.recycledGapCount = 0U;
+        atomic_store_explicit(&helixHeap.recycledGapBytes, 0U,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.recycledGapHint, 0U,
+                              memory_order_release);
+        full = !HelixHeap_HasContiguousFreeRunEx(&helixHeap, 1U, false);
+        quiesceBgGcEnd();
+    }
+    return curCount;
+}
 #endif
 
 void test_reactive_alloc_stall_timeout_deadline_and_self_healing(void) {
@@ -7549,29 +7589,9 @@ void test_reactive_alloc_stall_timeout_deadline_and_self_healing(void) {
     // `hasFreeRegionsForMutator`.
     const size_t oneRegBytes = helixHeap.regionSize - sizeof(ArrayHeader) - 64U;
     volatile size_t satCount =
-        saturateHeapToReserveFloor(fillYoungRoots, 0U, 256U, oneRegBytes);
+        resaturateIdleHeap(fillYoungRoots, 0U, 256U, oneRegBytes);
     scrubStackFrame();
     assert(satCount >= 16U);
-    while (
-        atomic_load_explicit(&helixHeap.youngGcActive, memory_order_acquire) ||
-        atomic_load_explicit(&helixHeap.bgYoungRunning, memory_order_acquire) ||
-        atomic_load_explicit(&helixHeap.oldGcActive, memory_order_acquire) ||
-        atomic_load_explicit(&helixHeap.bgOldRunning, memory_order_acquire)) {
-        scalanative_GC_yield();
-        usleep(1000);
-    }
-    quiesceBgGcBegin();
-    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
-    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
-                          memory_order_release);
-    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
-    HelixActivePool_ResetSlots(&helixHeap.activePinnedPool);
-    HelixActivePool_ResetSlots(&helixHeap.activeRawPtrPool);
-    helixHeap.recycledGapCount = 0U;
-    atomic_store_explicit(&helixHeap.recycledGapBytes, 0U,
-                          memory_order_release);
-    atomic_store_explicit(&helixHeap.recycledGapHint, 0U, memory_order_release);
-    quiesceBgGcEnd();
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
     assert(!HelixHeap_HasContiguousFreeRunEx(&helixHeap, 1U, false));
 
@@ -7726,6 +7746,7 @@ void test_reactive_alloc_stall_timeout_deadline_and_self_healing(void) {
     // 5b. Explicit `GC_HELIX_DUMP_FLAGS=live,stall_timeout` opt-in allows HPROF
     //     on stall timeout when explicitly requested by an operator.
     setenv("GC_HELIX_DUMP_FLAGS", "live,stall_timeout", 1);
+    satCount = resaturateIdleHeap(fillYoungRoots, satCount, 256U, oneRegBytes);
     atomic_store_explicit(&helixHeap.oldGcActive, true, memory_order_release);
     atomic_store_explicit(&helixHeap.youngGcBlocked, true,
                           memory_order_release);
@@ -7764,6 +7785,8 @@ void test_reactive_alloc_stall_timeout_deadline_and_self_healing(void) {
     {
         uint64_t snapPreRed[8] = {0};
         assert(scalanative_GC_get_alloc_stall_summary(snapPreRed, 8U));
+        satCount =
+            resaturateIdleHeap(fillYoungRoots, satCount, 256U, oneRegBytes);
         atomic_store_explicit(&helixHeap.oldGcActive, true,
                               memory_order_release);
         atomic_store_explicit(&helixHeap.youngGcBlocked, true,
@@ -7807,8 +7830,8 @@ void test_reactive_alloc_stall_timeout_deadline_and_self_healing(void) {
         assert(atomic_load_explicit(&helixHeap.emergencyRegionId,
                                     memory_order_acquire) != UINT32_MAX);
         // Re-saturate free regions back to reserve floor.
-        satCount = saturateHeapToReserveFloor(fillYoungRoots, satCount, 256U,
-                                              oneRegBytes);
+        satCount =
+            resaturateIdleHeap(fillYoungRoots, satCount, 256U, oneRegBytes);
         scrubStackFrame();
         HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
         HelixActivePool_ResetSlots(&helixHeap.activeRawPtrPool);
@@ -7876,8 +7899,8 @@ void test_reactive_alloc_stall_timeout_deadline_and_self_healing(void) {
                        currentMutatorThread->tlab.cursor >=
                    64U);
         }
-        satCount = saturateHeapToReserveFloor(fillYoungRoots, satCount, 256U,
-                                              oneRegBytes);
+        satCount =
+            resaturateIdleHeap(fillYoungRoots, satCount, 256U, oneRegBytes);
         scrubStackFrame();
         HelixActivePool_ResetSlots(&helixHeap.activeRawPtrPool);
         assert(!HelixHeap_HasContiguousFreeRunEx(&helixHeap, 1U, false));
@@ -7946,8 +7969,8 @@ void test_reactive_alloc_stall_timeout_deadline_and_self_healing(void) {
     //    arrives after 45ms.
     for (int mode = 0; mode < 3; mode++) {
         // Re-saturate any freed slots before each exemption sub-test.
-        satCount = saturateHeapToReserveFloor(fillYoungRoots, satCount, 256U,
-                                              oneRegBytes);
+        satCount =
+            resaturateIdleHeap(fillYoungRoots, satCount, 256U, oneRegBytes);
         scrubStackFrame();
         HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
         HelixActivePool_ResetSlots(&helixHeap.activePinnedPool);

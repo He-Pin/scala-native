@@ -345,6 +345,7 @@ void HelixVerify_SetNocache(HelixHeap *heap, bool enabled) {
     mutex_unlock(&heap->regionLock);
     HelixMutatorThreads_ForEach(it) {
         if (enabled) {
+            HelixMutatorThread_RetireRawPtrLab(it);
             if (it->tlab.limit > it->tlab.cursor) {
                 if (it->tlabSampleEnd < it->tlab.limit) {
                     it->tlabSampleEnd = it->tlab.limit;

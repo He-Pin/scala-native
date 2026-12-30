@@ -436,7 +436,9 @@ private[codegen] abstract class AbstractCodeGen(
     if (!isDecl) fn ++= definitionAttrs
     moduleBuilder.attributes.list(
       fn = moduleBuilder.attributes.set(fn.toSeq: _*),
-      ret = returnAttrs(retty)
+      ret =
+        if (isDecl) callOrDeclReturnAttrs(mn, retty)
+        else returnAttrs(retty)
     )
   }
 
@@ -466,6 +468,22 @@ private[codegen] abstract class AbstractCodeGen(
     case refty: nir.Type.RefKind if refty != nir.Type.Unit =>
       referenceAttrs(refty)
     case _ => ir.AttributeSetId.Empty
+  }
+
+  private def callOrDeclReturnAttrs(
+      calleeName: String,
+      retty: nir.Type
+  ): ir.AttributeSetId = {
+    if (calleeName != null) {
+      val typedMin = retty match {
+        case refty: nir.Type.RefKind if refty != nir.Type.Unit =>
+          dereferenceableSize(refty)
+        case _ => 0L
+      }
+      val allocAttrs = helix.allocatorReturnAttrs(calleeName, typedMin)
+      if (allocAttrs != ir.AttributeSetId.Empty) return allocAttrs
+    }
+    returnAttrs(retty)
   }
 
   private val referenceAttrSets = new ir.LongIntMap()
@@ -1656,11 +1674,13 @@ private[codegen] abstract class AbstractCodeGen(
     def genDbgPosition() = dbgLocation(srcPos, scopeId)
 
     val nir.Op.Call(ty, pointee, args) = call
-    val callConv = pointee match {
-      case nir.Val.Global(m: nir.Global.Member, _) =>
-        helix.callingConvForSymbol(mangled(m))
-      case _ => ir.CallingConv.C
+    val directCalleeName: String = pointee match {
+      case nir.Val.Global(m: nir.Global.Member, _) => mangled(m)
+      case _                                       => null
     }
+    val callConv =
+      if (directCalleeName != null) helix.callingConvForSymbol(directCalleeName)
+      else ir.CallingConv.C
 
     def genCallTo(callee: ir.Value): Unit = {
       val nir.Type.Function(argtys, retty) = ty
@@ -1683,7 +1703,8 @@ private[codegen] abstract class AbstractCodeGen(
       }
       val attrs = moduleBuilder.attributes.list(
         ir.AttributeSetId.Empty,
-        if (varargs) ir.AttributeSetId.Empty else returnAttrs(retty),
+        if (varargs) ir.AttributeSetId.Empty
+        else callOrDeclReturnAttrs(directCalleeName, retty),
         paramAttrs,
         argCount
       )

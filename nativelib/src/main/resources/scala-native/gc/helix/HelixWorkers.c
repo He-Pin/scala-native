@@ -758,7 +758,8 @@ static void ensureBgWorkers(HelixHeap *heap, int targetBgHelpers) {
         for (int i = heap->spawnedWorkerCount; i < targetBgHelpers; i++) {
             heap->workerSlots[i].heap = heap;
             heap->workerSlots[i].id = i;
-            if (!thread_create(&heap->workerThreads[i], helixWorkerLoop,
+            if (!thread_create(&heap->workerThreads[i],
+                               (routine_fn)helixWorkerLoop,
                                &heap->workerSlots[i])) {
                 GC_LOG_WARN("Helix GC: continuing with %d of %d background "
                             "workers after thread_create failure",
@@ -1732,8 +1733,8 @@ HelixHeap_EnsureOldBgCoordinator(HelixHeap *heap) {
     if (st == HELIX_BG_UNINIT &&
         !atomic_load_explicit(&heap->bgShutdown, memory_order_acquire)) {
         ensureThreadCountsResolved(heap);
-        if (thread_create(&heap->oldBgThread, helixOldBackgroundCoordinator,
-                          heap)) {
+        if (thread_create(&heap->oldBgThread,
+                          (routine_fn)helixOldBackgroundCoordinator, heap)) {
             heap->oldBgThreadStarted = true;
             st = HELIX_BG_RUNNING;
         } else {
@@ -1774,7 +1775,8 @@ HELIX_CALLS_CHECKED bool HelixHeap_EnsureBgCoordinator(HelixHeap *heap) {
     if (st == HELIX_BG_UNINIT &&
         !atomic_load_explicit(&heap->bgShutdown, memory_order_acquire)) {
         ensureThreadCountsResolved(heap);
-        if (thread_create(&heap->bgThread, helixBackgroundCoordinator, heap)) {
+        if (thread_create(&heap->bgThread,
+                          (routine_fn)helixBackgroundCoordinator, heap)) {
             heap->bgThreadStarted = true;
             st = HELIX_BG_RUNNING;
         } else {
