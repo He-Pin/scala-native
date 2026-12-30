@@ -205,10 +205,18 @@ handOffToLibunwind(uintptr_t *record, uintptr_t pc, int count) {
 }
 #endif
 
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+extern void scalanative_helix_on_stack_switch(void);
+#endif
+
 /* Stores the return addresses above the caller in a buffer of the thread
  * and points `out` to it. Returns their count, or -1 if the records cannot be
  * trusted. Never inlined: the record it skips first is its own. */
 __attribute__((noinline)) int scalanative_frame_pointer_walk(uintptr_t **out) {
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+    // A return address on the stack may be that of a trap
+    scalanative_helix_on_stack_switch();
+#endif
     uintptr_t *record = __builtin_frame_address(0);
     if (!isOnThreadStack(&currentThreadInfo, record))
         return -1;

@@ -11,6 +11,7 @@
 #include "HelixHeap.h"
 #include "HelixMutator.h"
 #include "HelixObject.h"
+#include "HelixRoots.h"
 #include "HelixSwar.h"
 #include "HelixTrace.h"
 #include "shared/Parsing.h"
@@ -252,6 +253,9 @@ NOINLINE NO_SANITIZE uint32_t HelixAllocProfile_CaptureStack(
         maxFrames = HELIX_ALLOC_PROFILE_MAX_FRAMES;
     }
     uint32_t count = 0U;
+#if (UINTPTR_MAX == UINT64_MAX)
+    scalanative_helix_on_stack_switch(); // puts the return addresses back
+#endif
 #if defined(_MSC_VER)
     uintptr_t ret0 = (uintptr_t)_ReturnAddress();
     if (ret0 != 0U) {

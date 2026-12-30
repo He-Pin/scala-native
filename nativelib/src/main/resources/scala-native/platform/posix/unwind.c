@@ -25,7 +25,15 @@
 #error "_LIBUNWIND_IS_NATIVE_ONLY must be defined, see scala-native.properties"
 #endif
 
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+extern void scalanative_helix_on_stack_switch(void);
+#endif
+
 int scalanative_unwind_get_context(void *context) {
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+    // A return address on the stack may be that of a trap
+    scalanative_helix_on_stack_switch();
+#endif
     return unw_getcontext((unw_context_t *)context);
 }
 
@@ -34,6 +42,10 @@ int scalanative_unwind_init_local(void *cursor, void *context) {
 }
 
 int scalanative_unwind_step(void *cursor) {
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+    // The caller may allocate between two steps, so there can be new traps
+    scalanative_helix_on_stack_switch();
+#endif
     return unw_step((unw_cursor_t *)cursor);
 }
 

@@ -1319,8 +1319,155 @@ static void vtSuspendedScanRange(void *rawCtx, void *low, void *high) {
 
 extern void scalanative_helix_on_stack_switch(void);
 
-NOINLINE void test_vt_stack_roots_swap_and_watermark_disarm(void) {
-    printf("[Regression] VT stackRootFrames swap/scan & watermark disarm... ");
+#if defined(HELIX_WM_SUPPORTED)
+#if defined(__clang__)
+#define WM_FRAME __attribute__((noinline, optnone))
+#else
+#define WM_FRAME __attribute__((noinline, optimize("O0")))
+#endif
+#define WM_CALLS 300
+
+// The stack pointer that the caller of this function has after the return
+#if defined(__clang__) && defined(__aarch64__)
+#define WM_CALLER_SP ((uintptr_t)__builtin_sponentry())
+#else
+#define WM_CALLER_SP ((uintptr_t)__builtin_dwarf_cfa())
+#endif
+
+typedef struct WmInts {
+    long a, b;
+} WmInts;
+typedef struct WmFloats {
+    double a, b;
+} WmFloats;
+
+// Where each running call keeps its return address, and the stack pointer its
+// caller has after the return. The outermost call comes first.
+static uintptr_t *wmRetSlots[WM_CALLS];
+static uintptr_t wmCallerSps[WM_CALLS];
+static int wmTopCall;
+static int wmDirtyCall;
+
+uintptr_t helix_return_barrier_handler(uintptr_t frameSp);
+
+static void wmTestEnter(uintptr_t *record, uintptr_t cfa) {
+    wmTopCall++;
+    wmRetSlots[wmTopCall] = record + 1;
+    wmCallerSps[wmTopCall] = cfa;
+}
+
+// Walks the calls as a collection walks frames. Returns how many it looked at.
+static int wmTestScan(uintptr_t top) {
+    MutatorThread *self = currentMutatorThread;
+    HelixWmScan scan;
+    HelixWm_BeginScan(self, top, true, &scan);
+    uintptr_t sp = top;
+    int walked = 0;
+    for (int call = wmTopCall;; call--) {
+        HelixWm_NoteFrame(&scan, sp, call == wmDirtyCall);
+        walked++;
+        sp = wmCallerSps[call];
+        if (call == 0) {
+            break;
+        }
+        if (scan.skipSp == sp) {
+            scan.skipped = true;
+            break;
+        }
+        HelixWm_NoteCaller(&scan, wmRetSlots[call], *wmRetSlots[call], sp);
+    }
+    HelixWm_EndScan(self, &scan, wmCallerSps[0]);
+    return walked;
+}
+
+static void wmTestAt(int depth) {
+    MutatorThread *self = currentMutatorThread;
+    uintptr_t top = (uintptr_t)__builtin_frame_address(0);
+    if (depth == 0) {
+        assert(wmTestScan(top) == WM_CALLS);
+        assert(self->wmTrapCount == 4); // 2, 8, 32 and 128 frames down
+        // The dirty frame is the tenth, so the walk goes just past it.
+        assert(wmTestScan(top) == 10);
+        assert(self->wmTrapCount == 4);
+    } else if (depth == 20) {
+        assert(self->wmTrapCount == 2);
+        const uintptr_t trapped = self->wmTraps[1].frameSp;
+        const int walked = wmTestScan(top);
+        assert(walked < 32 && wmCallerSps[wmTopCall - walked + 1] == trapped);
+        // A full collection moves objects that the skipped frames refer to.
+        HelixWm_BumpFullCycleGen();
+        assert(wmTestScan(top) == WM_CALLS - 20);
+        assert(self->wmTrapCount == 4);
+    } else if (depth == 30) {
+        scalanative_helix_on_stack_switch();
+        assert(self->wmTrapCount == 0);
+#if defined(__x86_64__)
+        // As if that had happened after the return took the trap
+        assert(helix_return_barrier_handler(wmCallerSps[wmTopCall]) ==
+               *wmRetSlots[wmTopCall]);
+#endif
+        assert(wmTestScan(top) == WM_CALLS - 30);
+        assert(self->wmTrapCount == 4);
+    } else if (depth == WM_CALLS - 100) {
+        // Too few frames for traps, unless they are armed on every stack
+        const char *mode = getenv("GC_HELIX_STACK_WATERMARK");
+        assert(wmTestScan(top) == 100);
+        assert(self->wmTrapCount == 0 || (mode != NULL && mode[0] == '2'));
+    }
+}
+
+static WM_FRAME bool wmReturnAddressesAreSigned(void) {
+    const uintptr_t *record = (uintptr_t *)__builtin_frame_address(0);
+    return HelixStackMap_StripReturnAddr(record[1]) != record[1];
+}
+
+static WmFloats wmTestFloats(int depth);
+
+static WM_FRAME WmInts wmTestInts(int depth) {
+    wmTestEnter((uintptr_t *)__builtin_frame_address(0),
+                WM_CALLER_SP);
+    WmFloats r = {0, 0};
+    if (depth > 0) {
+        r = wmTestFloats(depth - 1);
+    }
+    wmTestAt(depth);
+    wmTopCall--;
+    return (WmInts){(long)r.a + depth, (long)r.b + 1};
+}
+
+static WM_FRAME WmFloats wmTestFloats(int depth) {
+    wmTestEnter((uintptr_t *)__builtin_frame_address(0),
+                WM_CALLER_SP);
+    WmInts r = {0, 0};
+    if (depth > 0) {
+        r = wmTestInts(depth - 1);
+    }
+    wmTestAt(depth);
+    wmTopCall--;
+    return (WmFloats){(double)(r.a + depth), (double)(r.b + 1)};
+}
+#endif
+
+NOINLINE void test_stack_watermark_skips_unchanged_frames(void) {
+    printf("[Regression] Return barriers skip frames that did not run... ");
+#if defined(HELIX_WM_SUPPORTED)
+    assert(currentMutatorThread != NULL);
+    if (wmReturnAddressesAreSigned()) {
+        printf("skipped, no traps where return addresses are signed\n");
+        return;
+    }
+    wmTopCall = -1;
+    wmDirtyCall = WM_CALLS - 10;
+    WmInts r = wmTestInts(WM_CALLS - 1);
+    assert(wmTopCall == -1);
+    assert(r.a == (long)WM_CALLS * (WM_CALLS - 1) / 2 && r.b == WM_CALLS);
+    assert(currentMutatorThread->wmTrapCount == 0);
+#endif
+    printf("OK\n");
+}
+
+NOINLINE void test_vt_stack_roots_swap(void) {
+    printf("[Regression] VT stackRootFrames swap/scan... ");
     MutatorThread *self = currentMutatorThread;
     assert(self != NULL);
     HelixStackRootFrame *orig = self->stackRootFrames;
@@ -1357,21 +1504,11 @@ NOINLINE void test_vt_stack_roots_swap_and_watermark_disarm(void) {
     assert(carrierHead == NULL);
     assert(self->stackRootFrames == frameB);
 
-    // 4. Watermark disarm hook on stack switch clears wmExactFp even if set.
-#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
-    atomic_store_explicit(&self->wmExactFp, (intptr_t)0xdeadbeefULL,
-                          memory_order_release);
-    scalanative_helix_on_stack_switch();
-    assert(atomic_load_explicit(&self->wmExactFp, memory_order_acquire) == 0);
-#elif UINTPTR_MAX == UINT64_MAX
-    scalanative_helix_on_stack_switch();
-#endif
-
     scalanative_helix_pop_stack_roots(frameB);
     scalanative_helix_pop_stack_roots(frameA);
     assert(self->stackRootFrames == NULL);
 
-    // 5. Cross-segment non-pruning: a frame outside the active stack segment
+    // 4. Cross-segment non-pruning: a frame outside the active stack segment
     // must NOT be pruned when pushing a frame inside the active segment.
     HelixStackRootFrame *heapFrame =
         (HelixStackRootFrame *)malloc(sizeof(HelixStackRootFrame));

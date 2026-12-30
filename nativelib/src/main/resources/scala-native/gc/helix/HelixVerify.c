@@ -3733,6 +3733,9 @@ HelixVerify_HashCurrentStack(uint32_t maxFrames, uintptr_t callerSite) {
     // `-fomit-frame-pointer` may repurpose `rbp`, rely on the caller-supplied
     // `callerSite` from `scalanative_GC_yield` instead of reading arbitrary
     // stack words.
+#if (UINTPTR_MAX == UINT64_MAX)
+    scalanative_helix_on_stack_switch(); // puts the return addresses back
+#endif
     MutatorThread *self = HelixMutatorThread_Current();
     uintptr_t highBound = (self != NULL && self->stackBottom != NULL)
                               ? (uintptr_t)self->stackBottom

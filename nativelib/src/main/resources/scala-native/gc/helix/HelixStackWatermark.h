@@ -16,35 +16,89 @@ bool HelixPreciseRootList_Push(HelixPreciseRootList *list, void **slot,
 bool HelixPreciseRootList_Append(HelixPreciseRootList *list,
                                  const HelixPreciseRootList *from);
 
-#if defined(__x86_64__)
+#if defined(HELIX_WM_SUPPORTED)
 
-typedef struct HelixWmPlannedTrap {
-    uintptr_t *retSlot;
-    uintptr_t origRet;
-    uintptr_t frameSp;
-} HelixWmPlannedTrap;
+// Return barriers, opt-in with GC_HELIX_STACK_WATERMARK=1 (2 arms them on
+// shallow stacks as well, for tests).
+//
+// A young collection looks for references to young objects. The deep part of a
+// stack rarely holds any, and it cannot get one before a frame of it runs
+// again. So a scan replaces some return addresses with that of a handler: as
+// long as a trap is in place, no frame from the one it returns to on has run,
+// and the next scan stops there if those frames held nothing young.
+//
+// Whoever else reads return addresses has to disarm the traps first: throwing
+// an exception, taking a stack trace and switching stacks do. Host code that
+// throws an exception of its own through managed frames, or leaves them with
+// longjmp, cannot be helped, which is why this is not the default.
 
-typedef bool (*HelixWmRetAddrPredicate)(uintptr_t retAddr, void *ctx);
+typedef struct HelixWmScan {
+    bool active;       // a scan that looks for young objects only
+    bool skipped;      // the walk reached skipSp
+    uint32_t frames;   // walked so far
+    uint32_t nextTrap; // the frame, counted from the top, to trap next
+    uintptr_t skipSp;  // the walk can stop at the frame that starts here
+    uint32_t skipHeight;
+    uintptr_t cleanSp; // the first frame after the last one with young objects
+    uint32_t cleanIndex;
+    uint32_t planned;
+    HelixWatermarkTrap plan[HELIX_WM_MAX_TRAPS]; // height: from the top yet
+} HelixWmScan;
 
 bool HelixWm_IsEnabled(void);
-bool HelixWm_IsEnabledFast(void);
-uint64_t HelixWm_GetFullCycleGen(void);
 void HelixWm_BumpFullCycleGen(void);
-void HelixWm_RecordSkippedFrames(uint64_t frames);
-void HelixWm_RecordTierHit(void);
 
-void HelixWm_ClearCleanSuffix(HelixMutatorThread *thread);
-uintptr_t HelixWm_DisarmThread(HelixMutatorThread *thread, bool fromThrow);
-void HelixWm_ArmTrap(HelixMutatorThread *thread, uintptr_t *retSlot,
-                     uintptr_t origRet, uintptr_t frameSp);
-uint32_t HelixWm_FindExactFpTraps(HelixMutatorThread *thread,
-                                  uintptr_t stackStart, uintptr_t stackEnd,
-                                  uintptr_t smMin, uintptr_t smMax,
-                                  HelixWmRetAddrPredicate isKnownRetAddr,
-                                  void *predCtx, HelixWmPlannedTrap *outTraps,
-                                  uint32_t maxTraps);
+// Drops what is known about the frames.
+void HelixWm_Forget(HelixMutatorThread *thread);
+// Puts all return addresses back.
+void HelixWm_DisarmAll(HelixMutatorThread *thread);
 
-#endif // defined(__x86_64__)
+// Puts the return address at `retSlot` back if the shallowest trap is there.
+void HelixWm_RestoreAt(HelixMutatorThread *thread, uintptr_t retSlot);
+
+// Whether a region holds young objects, pinned or not.
+static inline bool HelixWm_RegionIsYoung(HelixHeap *heap, uint32_t index) {
+    const HelixRegionState state = (HelixRegionState)atomic_load_explicit(
+        &heap->regions[index].state, memory_order_relaxed);
+    return state == HELIX_REGION_YOUNG || state == HELIX_REGION_YOUNG_SURVIVOR;
+}
+
+// Around the walk of a stopped thread, whose stack begins at `stackTop`.
+// `spanEnd` is where the walk ended.
+void HelixWm_BeginScan(HelixMutatorThread *thread, uintptr_t stackTop,
+                       bool youngScan, HelixWmScan *scan);
+void HelixWm_EndScan(HelixMutatorThread *thread, HelixWmScan *scan,
+                     uintptr_t spanEnd);
+
+// The frame at `sp` was walked. It is dirty if the next scan has to look at it
+// again even if it has not run.
+static inline void HelixWm_NoteFrame(HelixWmScan *scan, uintptr_t sp,
+                                     bool dirty) {
+    if (dirty) {
+        scan->cleanSp = 0;
+    } else if (scan->cleanSp == 0) {
+        scan->cleanSp = sp;
+        scan->cleanIndex = scan->frames;
+    }
+    scan->frames++;
+}
+
+// The walk goes on to the managed caller at `sp`, to which the return address
+// in `retSlot` leads.
+static inline void HelixWm_NoteCaller(HelixWmScan *scan, uintptr_t *retSlot,
+                                      uintptr_t retAddr, uintptr_t sp) {
+    // Not one with a signature: it would fail the check of the return
+    if (scan->frames != scan->nextTrap || *retSlot != retAddr ||
+        (scan->skipSp != 0 && sp >= scan->skipSp) ||
+        scan->planned == HELIX_WM_MAX_TRAPS) {
+        return;
+    }
+    scan->plan[scan->planned++] =
+        (HelixWatermarkTrap){retSlot, retAddr, sp, scan->frames};
+    scan->nextTrap *= 4U;
+}
+
+#endif // defined(HELIX_WM_SUPPORTED)
 #endif // defined(SCALANATIVE_HELIX_STATEPOINT)
 
 #endif // HELIX_STACK_WATERMARK_H

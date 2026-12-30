@@ -56,13 +56,16 @@ typedef struct HelixSatbBuffer {
     size_t count;
 } HelixSatbBuffer;
 
-#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
+// Windows unwinds by the return addresses, which the traps replace.
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && !defined(_WIN32) &&               \
+    (defined(__x86_64__) || defined(__aarch64__))
+#define HELIX_WM_SUPPORTED 1
 #define HELIX_WM_MAX_TRAPS 16
-#define HELIX_WM_MAX_TIERS 3
 typedef struct HelixWatermarkTrap {
     uintptr_t *retSlot;
     uintptr_t origRetAddr;
-    uintptr_t frameSp;
+    uintptr_t frameSp; // stack pointer in the frame it returns to
+    uint32_t height;   // frames from that one to the end of the walk
 } HelixWatermarkTrap;
 #endif
 
@@ -160,18 +163,16 @@ typedef struct HelixMutatorThread {
     // Thread-local SATB buffer for concurrent old marking.
     HelixSatbBuffer satb;
 
-#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
-    // Opt-in return-barrier / concurrent stack watermark
-    // (GC_HELIX_STACK_WATERMARK=1).
-    uintptr_t stackWatermark;
-    atomic_intptr_t wmExactFp;
-    atomic_uintptr_t wmTierFloor[HELIX_WM_MAX_TIERS];
-    uintptr_t wmTierSpanEnd[HELIX_WM_MAX_TIERS];
-    uint32_t wmTierFrames[HELIX_WM_MAX_TIERS];
-    uintptr_t wmShallowTrapSp;
-    uint64_t wmCleanEpoch;
-    HelixWatermarkTrap wmTraps[HELIX_WM_MAX_TRAPS];
+#if defined(HELIX_WM_SUPPORTED)
+    // Return barriers (HelixStackWatermark.h). At the last scan the frames from
+    // wmCleanSp to wmSpanEnd held nothing young. The last trap is the
+    // shallowest.
+    uintptr_t wmCleanSp;
+    uintptr_t wmSpanEnd;
+    uint64_t wmCleanGen;
+    uint32_t wmCleanHeight;
     uint32_t wmTrapCount;
+    HelixWatermarkTrap wmTraps[HELIX_WM_MAX_TRAPS];
 #endif
 
 #ifdef _WIN32

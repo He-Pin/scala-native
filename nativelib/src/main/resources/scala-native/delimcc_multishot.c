@@ -848,6 +848,10 @@ void *scalanative_continuation_multishot_suspend(ContinuationBoundaryLabel b,
     continuation->heap_stack_fragment = NULL;
     continuation->heap_fragment_alloc_size = 0;
     continuation->alloc_arg = (void *)suspend_alloc_arg;
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+    // The copy needs the return addresses, not those of traps
+    scalanative_helix_on_stack_switch();
+#endif
 #if defined(HELIX_MULTISHOT_SF) || defined(PRECISE_STACK_MULTISHOT)
     memcpy(continuation_payload_ptr(continuation), continuation->stack_top,
            continuation->size);

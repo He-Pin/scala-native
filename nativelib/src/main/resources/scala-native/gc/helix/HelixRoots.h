@@ -163,7 +163,7 @@ size_t HelixRoots_ScanStackPrecise(HelixHeap *heap, uintptr_t returnAddr,
                                    size_t *outSlotsVisited);
 #endif
 
-#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
+#if defined(HELIX_WM_SUPPORTED)
 // Disarm any active return-barrier traps on the calling mutator thread so
 // DWARF/C++ exception unwinding always sees real return addresses.
 void HelixRoots_DisarmWatermarkForCurrentThread(void);
@@ -174,8 +174,9 @@ void HelixRoots_DisarmWatermarkForCurrentThread(void);
 void HelixRoots_ShutdownStackMap(void);
 uint64_t HelixRoots_SurvivingStackMapBytes(void);
 
-// Disarm watermark traps and clear cached frame pointers across continuation
-// or virtual-thread stack switches.
+// Puts back the return addresses that traps of the current thread replace
+// (HelixStackWatermark.h), before a stack switch and before anything else reads
+// them. A no-op where there are no traps.
 void scalanative_helix_on_stack_switch(void);
 
 // Scan ONLY exact live roots strictly inside STW (managed TLS GC slots of

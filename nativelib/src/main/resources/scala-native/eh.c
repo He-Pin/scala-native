@@ -1,6 +1,5 @@
-#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) &&            \
-    defined(SCALANATIVE_GC_HELIX)
-extern void HelixRoots_DisarmWatermarkForCurrentThread(void);
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+extern void scalanative_helix_on_stack_switch(void);
 #endif
 #if !defined(SCALANATIVE_USING_CPP_EXCEPTIONS) && !defined(_WIN32)
 
@@ -1007,9 +1006,8 @@ scalanative_leave_managed_and_throw(scalanative_thread_scope_t scope,
     wrapper->unwindException.exception_cleanup = generic_exception_cleanup;
     hostException->next = hostExceptions;
     hostExceptions = hostException;
-#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) &&            \
-    defined(SCALANATIVE_GC_HELIX)
-    HelixRoots_DisarmWatermarkForCurrentThread();
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+    scalanative_helix_on_stack_switch();
 #endif
     scalanative_leave_managed(scope);
     _Unwind_Reason_Code code =
@@ -1186,9 +1184,8 @@ throwToFirstHandler(_Unwind_Exception *unwindException) {
 __attribute__((noreturn)) void scalanative_throw(Exception obj) {
     volatile Exception keepAlive = obj;
     (void)keepAlive;
-#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) &&            \
-    defined(SCALANATIVE_GC_HELIX)
-    HelixRoots_DisarmWatermarkForCurrentThread();
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+    scalanative_helix_on_stack_switch();
 #endif
 #if defined(SCALANATIVE_HELIX_TOKEN_LP)
     // Getting the wrapper runs Scala code, which allocates and can collect.
@@ -1212,6 +1209,9 @@ __attribute__((noreturn)) void scalanative_throw(Exception obj) {
 #endif
     setInFlightWrapperRoot(slot, exceptionWrapper);
     _Unwind_Exception *unwindException = &exceptionWrapper->unwindException;
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+    scalanative_helix_on_stack_switch(); // getting the wrapper can collect
+#endif
 #ifdef SCALANATIVE_THROW_TO_FIRST_HANDLER
     throwToFirstHandler(unwindException);
 #endif
@@ -1249,9 +1249,8 @@ scalanative_enter_cleanup(_Unwind_Exception *unwindException, void *frame) {
 __attribute__((noreturn)) void
 scalanative_rethrow(Exception obj, _Unwind_Exception *unwindException,
                     void *frame) {
-#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) &&            \
-    defined(SCALANATIVE_GC_HELIX)
-    HelixRoots_DisarmWatermarkForCurrentThread();
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+    scalanative_helix_on_stack_switch();
 #endif
     // Keep the exception visible to the GC across `embeddedExceptionWrapper`
     // and `_Unwind_Resume` (both conservative stack slot and exact GCHooks
@@ -1275,6 +1274,9 @@ scalanative_rethrow(Exception obj, _Unwind_Exception *unwindException,
     slot->cleanupSp = 0U;
     atomic_store_explicit(&embedded->obj, obj, memory_order_release);
     setInFlightWrapperRoot(slot, embedded);
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+    scalanative_helix_on_stack_switch(); // getting the wrapper can collect
+#endif
     _Unwind_Resume(unwindException);
     __builtin_unreachable();
 }

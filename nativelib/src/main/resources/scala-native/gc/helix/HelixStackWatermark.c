@@ -9,258 +9,270 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
-#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
+#if defined(HELIX_WM_SUPPORTED)
+// Below this many frames a walk is cheaper than arming traps and taking them.
+#define HELIX_WM_MIN_FRAMES 256U
+
 static atomic_bool g_wmInitDone = false;
-static atomic_bool g_wmEnabled = false;
+static atomic_int g_wmMode = 0; // 0 off, 1 deep stacks, 2 every stack
 static atomic_uint_least64_t g_wmArmedCount = 0;
 static atomic_uint_least64_t g_wmFiredCount = 0;
 static atomic_uint_least64_t g_wmDisarmedCount = 0;
-static atomic_uint_least64_t g_wmScanDisarmedCount = 0;
 static atomic_uint_least64_t g_wmThrowDisarmedCount = 0;
 static atomic_uint_least64_t g_wmMismatchCount = 0;
 static atomic_uint_least64_t g_wmSkippedFramesCount = 0;
-static atomic_uint_least64_t g_wmTierHitsCount = 0;
+static atomic_uint_least64_t g_wmSkippedScansCount = 0;
 static atomic_uint_least64_t g_wmFullCycleGen = 1;
 
 extern void helix_return_barrier(void);
 
-static void helixWmReportStats(void) {
-    uint64_t armed = atomic_load_explicit(&g_wmArmedCount, memory_order_relaxed);
-    uint64_t fired = atomic_load_explicit(&g_wmFiredCount, memory_order_relaxed);
-    uint64_t disarmed =
-        atomic_load_explicit(&g_wmDisarmedCount, memory_order_relaxed);
-    uint64_t scanD =
-        atomic_load_explicit(&g_wmScanDisarmedCount, memory_order_relaxed);
-    uint64_t throwD =
-        atomic_load_explicit(&g_wmThrowDisarmedCount, memory_order_relaxed);
-    uint64_t mismatch =
-        atomic_load_explicit(&g_wmMismatchCount, memory_order_relaxed);
-    uint64_t skipped =
-        atomic_load_explicit(&g_wmSkippedFramesCount, memory_order_relaxed);
-    uint64_t tierHits =
-        atomic_load_explicit(&g_wmTierHitsCount, memory_order_relaxed);
-    fprintf(stderr,
-            "[helix-wm] armed=%llu fired=%llu disarmed=%llu (scan=%llu throw=%llu) mismatch=%llu skipped_frames=%llu tier_hits=%llu\n",
-            (unsigned long long)armed, (unsigned long long)fired,
-            (unsigned long long)disarmed, (unsigned long long)scanD,
-            (unsigned long long)throwD, (unsigned long long)mismatch,
-            (unsigned long long)skipped, (unsigned long long)tierHits);
+static void helixWmCount(atomic_uint_least64_t *counter, uint64_t n) {
+    atomic_fetch_add_explicit(counter, n, memory_order_relaxed);
 }
 
-bool HelixWm_IsEnabled(void) {
+static unsigned long long helixWmStat(atomic_uint_least64_t *counter) {
+    return (unsigned long long)atomic_load_explicit(counter,
+                                                    memory_order_relaxed);
+}
+
+static void helixWmReportStats(void) {
+    fprintf(
+        stderr,
+        "[helix-wm] armed=%llu fired=%llu disarmed=%llu (throw=%llu) "
+        "mismatch=%llu skipped_frames=%llu skipped_scans=%llu\n",
+        helixWmStat(&g_wmArmedCount), helixWmStat(&g_wmFiredCount),
+        helixWmStat(&g_wmDisarmedCount), helixWmStat(&g_wmThrowDisarmedCount),
+        helixWmStat(&g_wmMismatchCount), helixWmStat(&g_wmSkippedFramesCount),
+        helixWmStat(&g_wmSkippedScansCount));
+}
+
+static int helixWmMode(void) {
     if (!atomic_load_explicit(&g_wmInitDone, memory_order_acquire)) {
         const char *env = getenv("GC_HELIX_STACK_WATERMARK");
-        bool en = (env != NULL && (env[0] == '1' || strcmp(env, "true") == 0));
-#if defined(_WIN32)
-        // The system unwinds by the return addresses, which the traps replace
-        en = false;
-#endif
-        atomic_store_explicit(&g_wmEnabled, en, memory_order_relaxed);
-        if (en) {
+        int mode = 0;
+        if (env != NULL) {
+            mode =
+                env[0] == '2' ? 2 : (env[0] == '1' || strcmp(env, "true") == 0);
+        }
+        int expected = 0;
+        if (mode != 0 &&
+            atomic_compare_exchange_strong(&g_wmMode, &expected, mode)) {
             atexit(helixWmReportStats);
         }
         atomic_store_explicit(&g_wmInitDone, true, memory_order_release);
     }
-    return atomic_load_explicit(&g_wmEnabled, memory_order_relaxed);
+    return atomic_load_explicit(&g_wmMode, memory_order_relaxed);
 }
 
-void HelixWm_ClearCleanSuffix(HelixMutatorThread *thread) {
-    for (int i = 0; i < HELIX_WM_MAX_TIERS; i++) {
-        atomic_store_explicit(&thread->wmTierFloor[i], 0, memory_order_release);
-        thread->wmTierSpanEnd[i] = 0;
-        thread->wmTierFrames[i] = 0;
-    }
-    thread->wmShallowTrapSp = 0;
-    thread->wmCleanEpoch = 0;
+bool HelixWm_IsEnabled(void) { return helixWmMode() != 0; }
+
+void HelixWm_BumpFullCycleGen(void) { helixWmCount(&g_wmFullCycleGen, 1); }
+
+void HelixWm_Forget(HelixMutatorThread *thread) {
+    thread->wmCleanSp = 0;
+    thread->wmCleanHeight = 0;
+    thread->wmSpanEnd = 0;
 }
 
-// Returns the shallowest (lowest-address) surviving trap's frameSp, or 0 if
-// no trap survived cleanly (or fromThrow/mismatch invalidated all tiers).
-uintptr_t HelixWm_DisarmThread(HelixMutatorThread *thread,
-                                     bool fromThrow) {
-    if (thread == NULL) {
-        return 0;
+// Puts back the return address a trap replaced. False when something else
+// wrote to the place, which no code of ours does.
+static bool helixWmRestore(const HelixWatermarkTrap *trap) {
+    if (*trap->retSlot != (uintptr_t)&helix_return_barrier) {
+        helixWmCount(&g_wmMismatchCount, 1);
+        return false;
     }
-    if (thread->wmTrapCount == 0) {
-        HelixWm_ClearCleanSuffix(thread);
-        return 0;
-    }
-    uint32_t n = thread->wmTrapCount;
-    bool hadError = fromThrow;
-    uintptr_t minSurvivedSp = 0;
-    for (uint32_t i = n; i > 0; i--) {
-        HelixWatermarkTrap *t = &thread->wmTraps[i - 1];
-        if (t->retSlot != NULL) {
-            if (*t->retSlot == (uintptr_t)&helix_return_barrier) {
-                *t->retSlot = t->origRetAddr;
-                if (!hadError && t->frameSp != 0 &&
-                    (minSurvivedSp == 0 || t->frameSp < minSurvivedSp)) {
-                    minSurvivedSp = t->frameSp;
-                }
-                atomic_fetch_add_explicit(&g_wmDisarmedCount, 1,
-                                          memory_order_relaxed);
-                atomic_fetch_add_explicit(fromThrow ? &g_wmThrowDisarmedCount
-                                                    : &g_wmScanDisarmedCount,
-                                          1, memory_order_relaxed);
-            } else {
-                hadError = true;
-                atomic_fetch_add_explicit(&g_wmMismatchCount, 1,
-                                          memory_order_relaxed);
-            }
-        }
-        t->retSlot = NULL;
-        t->origRetAddr = 0;
-        t->frameSp = 0;
-    }
-    thread->wmTrapCount = 0;
-    if (hadError || minSurvivedSp == 0) {
-        HelixWm_ClearCleanSuffix(thread);
-        return 0;
-    }
-    return minSurvivedSp;
+    *trap->retSlot = trap->origRetAddr;
+    helixWmCount(&g_wmDisarmedCount, 1);
+    return true;
 }
 
-void HelixWm_ArmTrap(HelixMutatorThread *thread, uintptr_t *retSlot,
-                           uintptr_t origRetAddr, uintptr_t frameSp) {
-    if (thread == NULL || retSlot == NULL ||
-        thread->wmTrapCount >= HELIX_WM_MAX_TRAPS) {
+// A child forked meanwhile must find every trap on the stack in the list, so
+// it goes from the stack first.
+static bool helixWmRestoreLast(HelixMutatorThread *thread) {
+    const uint32_t last = thread->wmTrapCount - 1;
+    const bool restored = helixWmRestore(&thread->wmTraps[last]);
+    atomic_thread_fence(memory_order_release);
+    thread->wmTrapCount = last;
+    return restored;
+}
+
+void HelixWm_DisarmAll(HelixMutatorThread *thread) {
+    while (thread->wmTrapCount > 0) {
+        (void)helixWmRestoreLast(thread);
+    }
+    HelixWm_Forget(thread);
+}
+
+void HelixWm_RestoreAt(HelixMutatorThread *thread, uintptr_t retSlot) {
+    if (thread->wmTrapCount > 0 &&
+        (uintptr_t)thread->wmTraps[thread->wmTrapCount - 1].retSlot ==
+            retSlot) {
+        (void)helixWmRestoreLast(thread);
+    }
+}
+
+void HelixWm_BeginScan(HelixMutatorThread *thread, uintptr_t stackTop,
+                       bool youngScan, HelixWmScan *scan) {
+    scan->active = youngScan;
+    scan->frames = 0;
+    scan->nextTrap = 2;
+    scan->planned = 0;
+    scan->cleanSp = 0;
+    scan->cleanIndex = 0;
+    scan->skipSp = 0;
+    scan->skipHeight = 0;
+    scan->skipped = false;
+    if (!youngScan || thread->wmTrapCount == 0 || thread->wmCleanSp == 0 ||
+        thread->wmCleanGen !=
+            atomic_load_explicit(&g_wmFullCycleGen, memory_order_acquire)) {
+        HelixWm_DisarmAll(thread);
         return;
     }
-    if (origRetAddr == 0 || origRetAddr == (uintptr_t)&helix_return_barrier) {
+    // No frame from the shallowest trap on has run since the last scan, and
+    // the frames from wmCleanSp on held nothing young then.
+    const HelixWatermarkTrap *top = &thread->wmTraps[thread->wmTrapCount - 1];
+    if ((uintptr_t)top->retSlot < stackTop ||
+        *top->retSlot != (uintptr_t)&helix_return_barrier) {
+        // The frames above it went away without a return
+        HelixWm_DisarmAll(thread);
         return;
     }
-    if (*retSlot != origRetAddr) {
-        return;
+    if (top->frameSp >= thread->wmCleanSp) {
+        scan->skipSp = top->frameSp;
+        scan->skipHeight = top->height;
+    } else {
+        scan->skipSp = thread->wmCleanSp;
+        scan->skipHeight = thread->wmCleanHeight;
     }
-    for (uint32_t i = 0; i < thread->wmTrapCount; i++) {
-        if (thread->wmTraps[i].retSlot == retSlot) {
+    // The walk reads the return addresses before that. Deeper traps stay.
+    while (thread->wmTrapCount > 0 &&
+           thread->wmTraps[thread->wmTrapCount - 1].frameSp < scan->skipSp) {
+        if (!helixWmRestoreLast(thread)) {
+            HelixWm_DisarmAll(thread);
+            scan->skipSp = 0;
             return;
         }
     }
-    HelixWatermarkTrap *t = &thread->wmTraps[thread->wmTrapCount++];
-    t->retSlot = retSlot;
-    t->origRetAddr = origRetAddr;
-    t->frameSp = frameSp;
-    *retSlot = (uintptr_t)&helix_return_barrier;
-    atomic_fetch_add_explicit(&g_wmArmedCount, 1, memory_order_relaxed);
 }
 
-
-
-
-uint32_t HelixWm_FindExactFpTraps(HelixMutatorThread *thread,
-                                  uintptr_t stackStart, uintptr_t stackEnd,
-                                  uintptr_t smMin, uintptr_t smMax,
-                                  HelixWmRetAddrPredicate isKnownRetAddr,
-                                  void *predCtx, HelixWmPlannedTrap *outTraps,
-                                  uint32_t maxTraps) {
-    static const uint32_t kTierDepths[HELIX_WM_MAX_TIERS] = {2u, 6u, 10u};
-    if (thread == NULL || thread->wmTrapCount != 0 || maxTraps == 0) {
-        return 0;
+void HelixWm_EndScan(HelixMutatorThread *thread, HelixWmScan *scan,
+                     uintptr_t spanEnd) {
+    if (!scan->active) {
+        return;
     }
-    uintptr_t fp =
-        (uintptr_t)atomic_load_explicit(&thread->wmExactFp, memory_order_acquire);
-    if (fp == 0) {
-        return 0;
+    if (scan->skipped) {
+        spanEnd = thread->wmSpanEnd;
+        helixWmCount(&g_wmSkippedFramesCount, scan->skipHeight);
+        helixWmCount(&g_wmSkippedScansCount, 1);
     }
-    uint32_t liveScalaFrames = 0;
-    uint32_t found = 0;
-    for (int depth = 0; depth < 32 && found < maxTraps; depth++) {
-        if ((fp & 0x7u) != 0 || fp < stackStart ||
-            fp + 2 * sizeof(uintptr_t) > stackEnd) {
-            break;
-        }
-        uintptr_t nextFp = *(uintptr_t *)fp;
-        uintptr_t retSlot = fp + sizeof(uintptr_t);
-        uintptr_t retAddr = *(uintptr_t *)retSlot;
-        if (retAddr >= smMin && retAddr <= smMax &&
-            isKnownRetAddr != NULL && isKnownRetAddr(retAddr, predCtx)) {
-            liveScalaFrames++;
-            if (found < HELIX_WM_MAX_TIERS &&
-                liveScalaFrames == kTierDepths[found]) {
-                uintptr_t frameSp = retSlot + sizeof(uintptr_t);
-                if (found == 0 || frameSp > outTraps[found - 1].frameSp) {
-                    outTraps[found].retSlot = (uintptr_t *)retSlot;
-                    outTraps[found].origRet = retAddr;
-                    outTraps[found].frameSp = frameSp;
-                    found++;
-                }
-            }
-        }
-        if (nextFp <= fp || nextFp >= stackEnd) {
-            break;
-        }
-        fp = nextFp;
+    const uint32_t total =
+        scan->frames + (scan->skipped ? scan->skipHeight : 0);
+    uint32_t cleanHeight = 0;
+    if (scan->cleanSp != 0) {
+        cleanHeight = total - scan->cleanIndex;
+    } else if (scan->skipped) {
+        scan->cleanSp = scan->skipSp;
+        cleanHeight = scan->skipHeight;
     }
-    return found;
+    if ((total < HELIX_WM_MIN_FRAMES && helixWmMode() != 2) ||
+        cleanHeight == 0 || (scan->skipSp != 0 && !scan->skipped)) {
+        HelixWm_DisarmAll(thread);
+        return;
+    }
+    thread->wmCleanSp = scan->cleanSp;
+    thread->wmCleanHeight = cleanHeight;
+    thread->wmSpanEnd = spanEnd;
+    thread->wmCleanGen =
+        atomic_load_explicit(&g_wmFullCycleGen, memory_order_acquire);
+
+    // Keep traps at growing distances from the top, so that a stack that goes
+    // up and down takes few of them and still skips most of its frames.
+    uint32_t lastDepth =
+        scan->planned > 0 ? scan->plan[scan->planned - 1].height : 0U;
+    HelixWatermarkTrap kept[HELIX_WM_MAX_TRAPS];
+    uint32_t nKept = 0;
+    for (uint32_t i = thread->wmTrapCount; i > 0; i--) {
+        const HelixWatermarkTrap *trap = &thread->wmTraps[i - 1];
+        const uint32_t depth = total - trap->height;
+        if (depth / 3U >= lastDepth &&
+            scan->planned + nKept < HELIX_WM_MAX_TRAPS) {
+            kept[nKept++] = *trap;
+            lastDepth = depth;
+        } else {
+            (void)helixWmRestore(trap);
+        }
+    }
+    uint32_t count = 0;
+    while (nKept > 0) {
+        thread->wmTraps[count++] = kept[--nKept];
+    }
+    const uint32_t firstNew = count;
+    for (uint32_t i = scan->planned; i > 0; i--) {
+        HelixWatermarkTrap trap = scan->plan[i - 1];
+        trap.height = total - trap.height;
+        thread->wmTraps[count++] = trap;
+    }
+    thread->wmTrapCount = count;
+    atomic_thread_fence(memory_order_release);
+    for (uint32_t i = firstNew; i < count; i++) {
+        *thread->wmTraps[i].retSlot = (uintptr_t)&helix_return_barrier;
+    }
+    helixWmCount(&g_wmArmedCount, scan->planned);
 }
 
 void HelixRoots_DisarmWatermarkForCurrentThread(void) {
     HelixMutatorThread *thread = HelixMutatorThread_Current();
-    if (thread != NULL) {
-        atomic_store_explicit(&thread->wmExactFp, 0, memory_order_release);
-    }
-    if (!atomic_load_explicit(&g_wmEnabled, memory_order_acquire)) {
+    if (thread == NULL || thread->wmTrapCount == 0) {
         return;
     }
-    HelixWm_DisarmThread(thread, true);
+    helixWmCount(&g_wmThrowDisarmedCount, thread->wmTrapCount);
+    HelixWm_DisarmAll(thread);
 }
 
-// Invoked from helix_return_barrier trampoline with retSlot == placeholder slot.
-// Restores the original return address into *retSlot and advances watermark.
-__attribute__((used)) void helix_return_barrier_handler(uintptr_t *retSlot) {
+// Called by helix_return_barrier with the stack pointer after the return.
+// Returns where the function would have returned to.
+__attribute__((used)) uintptr_t
+helix_return_barrier_handler(uintptr_t frameSp) {
     HelixMutatorThread *thread = HelixMutatorThread_Current();
-    uintptr_t orig = 0;
-    if (thread != NULL) {
-        for (uint32_t i = thread->wmTrapCount; i > 0; i--) {
-            HelixWatermarkTrap *t = &thread->wmTraps[i - 1];
-            if (t->retSlot == retSlot) {
-                orig = t->origRetAddr;
-                uintptr_t newWm = (uintptr_t)retSlot + sizeof(void *);
-                if (newWm > thread->stackWatermark) {
-                    thread->stackWatermark = newWm;
-                }
-                // Progressive invalidation: only clear tiers whose floor is
-                // at or above (lower/equal address than) the returning frame.
-                // Deeper tiers protected by still-armed traps remain valid.
-                for (int ti = 0; ti < HELIX_WM_MAX_TIERS; ti++) {
-                    uintptr_t fl = atomic_load_explicit(&thread->wmTierFloor[ti],
-                                                        memory_order_relaxed);
-                    if (fl != 0 && fl <= newWm) {
-                        atomic_store_explicit(&thread->wmTierFloor[ti], 0,
-                                              memory_order_release);
-                        thread->wmTierSpanEnd[ti] = 0;
-                        thread->wmTierFrames[ti] = 0;
-                    }
-                }
-                // Compact trap list
-                uint32_t last = thread->wmTrapCount - 1;
-                if (i - 1 != last) {
-                    thread->wmTraps[i - 1] = thread->wmTraps[last];
-                }
-                thread->wmTraps[last].retSlot = NULL;
-                thread->wmTraps[last].origRetAddr = 0;
-                thread->wmTraps[last].frameSp = 0;
-                thread->wmTrapCount = last;
-                break;
-            }
+    // Frames return in order, so it is the shallowest trap.
+    if (thread == NULL || thread->wmTrapCount == 0 ||
+        thread->wmTraps[thread->wmTrapCount - 1].frameSp != frameSp) {
+#if defined(__x86_64__)
+        // A signal handler ran code that collected after the return and
+        // before we got here. The scan put the return address back.
+        const uintptr_t returnAddress = ((const uintptr_t *)frameSp)[-1];
+        if (returnAddress != (uintptr_t)&helix_return_barrier) {
+            return returnAddress;
         }
+#endif
+        fprintf(stderr, "[Helix] return barrier taken without a trap\n");
+        abort();
     }
-    atomic_fetch_add_explicit(&g_wmFiredCount, 1, memory_order_relaxed);
-    if (orig != 0) {
-        *retSlot = orig;
-    }
+    helixWmCount(&g_wmFiredCount, 1);
+    return thread->wmTraps[--thread->wmTrapCount].origRetAddr;
 }
 
-#if !defined(_WIN32)
-__asm__(
-    ".text\n"
-    ".globl helix_return_barrier\n"
-    ".hidden helix_return_barrier\n"
-    ".type helix_return_barrier, @function\n"
-    "helix_return_barrier:\n"
-    "    subq $8, %rsp\n"
+#if defined(__APPLE__)
+#define HELIX_WM_SYMBOL(name) "_" #name
+#define HELIX_WM_BEGIN                                                         \
+    ".text\n.p2align 4\n.globl _helix_return_barrier\n"                        \
+    ".private_extern _helix_return_barrier\n"
+#define HELIX_WM_END ""
+#else
+#define HELIX_WM_SYMBOL(name) #name
+#define HELIX_WM_BEGIN                                                         \
+    ".text\n.p2align 4\n.globl helix_return_barrier\n"                         \
+    ".hidden helix_return_barrier\n"                                           \
+    ".type helix_return_barrier, %function\n"
+#define HELIX_WM_END ".size helix_return_barrier, .-helix_return_barrier\n"
+#endif
+
+// Keeps the registers a function returns values in.
+#if defined(__x86_64__)
+__asm__(HELIX_WM_BEGIN HELIX_WM_SYMBOL(helix_return_barrier) ":\n"
+    "    subq $8, %rsp\n" // the return address goes back here
     "    pushfq\n"
     "    pushq %rax\n"
     "    pushq %rdx\n"
@@ -271,16 +283,15 @@ __asm__(
     "    pushq %r9\n"
     "    pushq %r10\n"
     "    pushq %r11\n"
-    "    subq $32, %rsp\n"
+    "    subq $40, %rsp\n"
     "    movdqu %xmm0, (%rsp)\n"
     "    movdqu %xmm1, 16(%rsp)\n"
-    "    leaq 112(%rsp), %rdi\n"
-    "    subq $8, %rsp\n"
-    "    call helix_return_barrier_handler\n"
-    "    addq $8, %rsp\n"
+    "    leaq 128(%rsp), %rdi\n"
+    "    callq " HELIX_WM_SYMBOL(helix_return_barrier_handler) "\n"
+    "    movq %rax, 120(%rsp)\n"
     "    movdqu 16(%rsp), %xmm1\n"
     "    movdqu (%rsp), %xmm0\n"
-    "    addq $32, %rsp\n"
+    "    addq $40, %rsp\n"
     "    popq %r11\n"
     "    popq %r10\n"
     "    popq %r9\n"
@@ -291,34 +302,37 @@ __asm__(
     "    popq %rdx\n"
     "    popq %rax\n"
     "    popfq\n"
-    "    ret\n"
-    ".size helix_return_barrier, .-helix_return_barrier\n"
-);
+    "    retq\n"
+    HELIX_WM_END);
 #else
-void helix_return_barrier(void) { abort(); }
+__asm__(HELIX_WM_BEGIN HELIX_WM_SYMBOL(helix_return_barrier) ":\n"
+    "    sub sp, sp, #208\n"
+    "    stp x0, x1, [sp]\n"
+    "    stp x2, x3, [sp, #16]\n"
+    "    stp x4, x5, [sp, #32]\n"
+    "    stp x6, x7, [sp, #48]\n"
+    "    str x8, [sp, #64]\n"
+    "    stp q0, q1, [sp, #80]\n"
+    "    stp q2, q3, [sp, #112]\n"
+    "    stp q4, q5, [sp, #144]\n"
+    "    stp q6, q7, [sp, #176]\n"
+    "    add x0, sp, #208\n"
+    "    bl " HELIX_WM_SYMBOL(helix_return_barrier_handler) "\n"
+    "    mov x30, x0\n"
+    "    ldp x0, x1, [sp]\n"
+    "    ldp x2, x3, [sp, #16]\n"
+    "    ldp x4, x5, [sp, #32]\n"
+    "    ldp x6, x7, [sp, #48]\n"
+    "    ldr x8, [sp, #64]\n"
+    "    ldp q0, q1, [sp, #80]\n"
+    "    ldp q2, q3, [sp, #112]\n"
+    "    ldp q4, q5, [sp, #144]\n"
+    "    ldp q6, q7, [sp, #176]\n"
+    "    add sp, sp, #208\n"
+    "    ret\n"
+    HELIX_WM_END);
 #endif
-
-bool HelixWm_IsEnabledFast(void) {
-    return atomic_load_explicit(&g_wmEnabled, memory_order_acquire);
-}
-
-uint64_t HelixWm_GetFullCycleGen(void) {
-    return atomic_load_explicit(&g_wmFullCycleGen, memory_order_acquire);
-}
-
-void HelixWm_BumpFullCycleGen(void) {
-    atomic_fetch_add_explicit(&g_wmFullCycleGen, 1, memory_order_release);
-}
-
-void HelixWm_RecordSkippedFrames(uint64_t frames) {
-    atomic_fetch_add_explicit(&g_wmSkippedFramesCount, frames,
-                              memory_order_relaxed);
-}
-
-void HelixWm_RecordTierHit(void) {
-    atomic_fetch_add_explicit(&g_wmTierHitsCount, 1, memory_order_relaxed);
-}
-#endif
+#endif // HELIX_WM_SUPPORTED
 
 void HelixPreciseRootList_Init(HelixPreciseRootList *list) {
     list->items = list->inlineBuf;
@@ -396,7 +410,7 @@ bool HelixPreciseRootList_Append(HelixPreciseRootList *list,
 #endif // SCALANATIVE_HELIX_STATEPOINT
 
 void scalanative_helix_on_stack_switch(void) {
-#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
+#if defined(HELIX_WM_SUPPORTED)
     HelixRoots_DisarmWatermarkForCurrentThread();
 #endif
 }
