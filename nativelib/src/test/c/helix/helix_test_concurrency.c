@@ -7548,7 +7548,7 @@ void test_reactive_alloc_stall_timeout_deadline_and_self_healing(void) {
     // Small, RawPtrBox, Pinned, and 3-region Humongous slow paths all miss
     // `hasFreeRegionsForMutator`.
     const size_t oneRegBytes = helixHeap.regionSize - sizeof(ArrayHeader) - 64U;
-    size_t satCount =
+    volatile size_t satCount =
         saturateHeapToReserveFloor(fillYoungRoots, 0U, 256U, oneRegBytes);
     scrubStackFrame();
     assert(satCount >= 16U);
@@ -7770,7 +7770,7 @@ void test_reactive_alloc_stall_timeout_deadline_and_self_healing(void) {
                               memory_order_release);
         atomic_store_explicit(&helixHeap.maxAllocStallNs, 0ULL,
                               memory_order_release);
-        for (int r = 0; r < 4; r++) {
+        for (volatile int r = 0; r < 4; r++) {
             HelixMutatorThread_RetireBuffers(currentMutatorThread);
             scalanative_GC_set_alloc_deadline_ns(1ULL);
             jmp_buf jb;

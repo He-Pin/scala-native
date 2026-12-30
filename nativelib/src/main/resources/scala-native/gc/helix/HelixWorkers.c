@@ -2060,9 +2060,12 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         // Old bitmap traffic is ~32 KiB/MiB (256 MiB/worker), whereas
         // `ANCHORS_ONLY` Young header materialization chases 16B-32B object
         // headers in DRAM (weighted 4x => 64 MiB/worker), capped at 16 threads.
-        uint32_t maxUnits = (uint64_t)workUnits > (uint64_t)UINT32_MAX
-                                ? UINT32_MAX
-                                : (uint32_t)workUnits;
+#if SIZE_MAX > UINT32_MAX
+        uint32_t maxUnits =
+            (workUnits > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)workUnits;
+#else
+        uint32_t maxUnits = (uint32_t)workUnits;
+#endif
         uint32_t oldR =
             atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed);
         uint32_t youngR =

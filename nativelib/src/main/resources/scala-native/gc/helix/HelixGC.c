@@ -47,16 +47,10 @@ static size_t helixSettingsMaxHeapSize(void) {
     }
 #ifdef SCALANATIVE_GC_CONFIG_MAX_HEAP_SIZE
     return (size_t)SCALANATIVE_GC_CONFIG_MAX_HEAP_SIZE;
-#elif defined(SCALANATIVE_GC_HELIX_NO_MMU)
-    // Defer to `HelixHeap_Init` (backing store `maxPhysicalBytes` or No-MMU
-    // SRAM default) without invoking OS `getMemorySize()` / cgroup probes.
-    return 0U;
 #else
-    const HelixBackingStore *store = HelixBackingStore_GetDefault();
-    if (store != NULL && !store->supportsVirtualOvercommit) {
-        return 0U;
-    }
-    return HelixMemoryControl_ProbeContainerHeapLimit(getMemorySize());
+    // Defer auto-sizing (backing-store / No-MMU budget, container cgroup
+    // limit, and the 32-bit 512 MiB default cap) to `HelixHeap_Init`.
+    return 0U;
 #endif
 }
 

@@ -557,11 +557,11 @@ static inline INLINE void youngVisitSlot(HelixHeap *heap, void *slot,
 
 // 16-slot (64B cache-line) NEON/AVX2 FilterNil -> `ptrBuf[64]` array scanner
 // for Young GC Step 2 large/bisected `Object[]` evacuation.
-static INLINE void youngVisitArrayRange(HelixHeap *heap, ArrayHeader *ah,
-                                        size_t startIdx, size_t endIdx,
-                                        YoungSlotCtx *sctx,
-                                        HelixLocalStack *local,
-                                        bool isParallel) {
+static inline INLINE void youngVisitArrayRange(HelixHeap *heap, ArrayHeader *ah,
+                                               size_t startIdx, size_t endIdx,
+                                               YoungSlotCtx *sctx,
+                                               HelixLocalStack *local,
+                                               bool isParallel) {
 #ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
     _Atomic(uint32_t) *elems = (_Atomic(uint32_t) *)(ah + 1);
     const uintptr_t heapDecodeBase = scalanative_GC_helix_heap_decode_base;
@@ -1712,8 +1712,9 @@ static void spliceChunkList(HelixWorkQueue *dst, HelixWorkChunk *head) {
 
 // Fast object-start check strictly for retired HELIX_CSET_YOUNG regions (all
 // mutator TLABs were retired at Init-Young STW, so slice layouts are frozen).
-static INLINE bool satbBridgeIsValidObjectStart(HelixHeap *heap, uint32_t rIdx,
-                                                const Object *obj) {
+static inline INLINE bool satbBridgeIsValidObjectStart(HelixHeap *heap,
+                                                       uint32_t rIdx,
+                                                       const Object *obj) {
     return HelixHeap_IsValidRetiredObjectStart(heap, rIdx, obj);
 }
 

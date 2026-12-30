@@ -1033,8 +1033,11 @@ NOINLINE void test_virtual_thread_support(void) {
     assert(atomic_load(&captured->markedIn) == completed);
 
     // Unmount virtual thread & drop owner -> next Old GC does NOT mark it!
+    // Use release-store rather than seq_cst `atomic_store`: GCC x86_64 lowers
+    // seq_cst store-zero to `xchgq vtOwnerRoot, %rbx`, which loads the old
+    // `owner` pointer into callee-saved `%rbx` across `CollectOld`.
     mockCurrentThread = NULL;
-    atomic_store(&vtOwnerRoot, 0);
+    atomic_store_explicit(&vtOwnerRoot, 0, memory_order_release);
     scalanative_GC_remove_roots(&vtOwnerRoot, &vtOwnerRoot + 1);
     scrubStackFrame();
     HelixCollector_CollectOld(&helixHeap, true);

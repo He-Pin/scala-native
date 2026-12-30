@@ -548,8 +548,9 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
 }
 
 #ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
-static INLINE void scanCustomCompressed32(HelixRootScanCtx *ctx, uint32_t enc,
-                                          size_t maxEnc, uintptr_t decodeBase) {
+static inline INLINE void scanCustomCompressed32(HelixRootScanCtx *ctx,
+                                                 uint32_t enc, size_t maxEnc,
+                                                 uintptr_t decodeBase) {
     if (enc < HELIX_COMPRESSED_HEAP_MIN_ENC || (size_t)enc >= maxEnc) {
         return;
     }

@@ -2039,7 +2039,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
 #endif
 
     // Distinguish explicit over-limit heap requests from auto-sizing
-    // (`maxHeapSize == 0` or default `getMemorySize()`).
+    // (`maxHeapSize == 0`).
 #ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
     const bool explicitOverCompressedLimit =
         (maxHeapSize > HELIX_COMPRESSED_MAX_HEAP_BYTES) &&

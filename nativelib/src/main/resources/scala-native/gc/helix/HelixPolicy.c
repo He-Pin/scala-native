@@ -204,6 +204,7 @@ bool HelixPolicy_ShouldTriggerYoungGC(const HelixYoungTriggerInput *in) {
         // before multi-GB 100%-live prefill bursts accumulate; explicit user
         // `maxYoungCapRegions` always takes precedence.
         uint32_t coldCapR = nurseryCapR;
+#if SIZE_MAX > UINT32_MAX
         if (in->maxYoungCapRegions == 0U && in->maxYoungRatioExplicit == 0U &&
             (uint64_t)in->heapMaxBytes >= ((uint64_t)4ULL << 30) &&
             autoCapBytes > 0ULL) {
@@ -212,6 +213,7 @@ bool HelixPolicy_ShouldTriggerYoungGC(const HelixYoungTriggerInput *in) {
                 coldCapR = (uint32_t)calibCapR64;
             }
         }
+#endif
         if (coldCapR != UINT32_MAX && evacuableYoungR >= coldCapR) {
             return true;
         }
