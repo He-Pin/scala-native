@@ -14,6 +14,13 @@ typedef struct {
     void *esi;
 } RegistersBuffer[1];
 
+#elif defined(__x86_64__) && defined(_WIN32)
+#define CAPTURE_X86_64_WINDOWS
+typedef struct {
+    void *integer[8];  // rbx, rbp, rsi, rdi, r12-r15
+    void *xmm[10 * 2]; // xmm6-xmm15
+} RegistersBuffer[1];
+
 #elif defined(__x86_64__)
 #define CAPTURE_X86_64
 typedef struct {
@@ -92,22 +99,33 @@ INLINE static void RegistersCapture(RegistersBuffer out) {
                      : "r"(base)
                      : "memory");
 
+#elif defined(CAPTURE_X86_64_WINDOWS)
+    // Not RtlCaptureContext: a call needs a callee-saved register to keep
+    // `out`, and the value that the caller had in it would be lost.
+    register void *base __asm__("rax") = out;
+    __asm__ volatile("movq %%rbx, 0(%0)\n\t"
+                     "movq %%rbp, 8(%0)\n\t"
+                     "movq %%rsi, 16(%0)\n\t"
+                     "movq %%rdi, 24(%0)\n\t"
+                     "movq %%r12, 32(%0)\n\t"
+                     "movq %%r13, 40(%0)\n\t"
+                     "movq %%r14, 48(%0)\n\t"
+                     "movq %%r15, 56(%0)\n\t"
+                     "movups %%xmm6, 64(%0)\n\t"
+                     "movups %%xmm7, 80(%0)\n\t"
+                     "movups %%xmm8, 96(%0)\n\t"
+                     "movups %%xmm9, 112(%0)\n\t"
+                     "movups %%xmm10, 128(%0)\n\t"
+                     "movups %%xmm11, 144(%0)\n\t"
+                     "movups %%xmm12, 160(%0)\n\t"
+                     "movups %%xmm13, 176(%0)\n\t"
+                     "movups %%xmm14, 192(%0)\n\t"
+                     "movups %%xmm15, 208(%0)\n\t"
+                     :
+                     : "r"(base)
+                     : "memory");
+
 #elif defined(CAPTURE_X86_64)
-#ifdef _WIN32
-    CONTEXT context;
-
-    context.ContextFlags = CONTEXT_INTEGER;
-    RtlCaptureContext(&context);
-
-    out->rbx = (void *)context.Rbx;
-    out->rbp = (void *)context.Rbp;
-    out->rdi = (void *)context.Rdi;
-    out->r12 = (void *)context.R12;
-    out->r13 = (void *)context.R13;
-    out->r14 = (void *)context.R14;
-    out->r15 = (void *)context.R15;
-    memcpy(out->xmm, &context.Xmm0, sizeof(out->xmm));
-#else
     void *regBx;
     void *regBp;
     void *regDi;
@@ -128,7 +146,6 @@ INLINE static void RegistersCapture(RegistersBuffer out) {
     out->r13 = reg13;
     out->r14 = reg14;
     out->r15 = reg15;
-#endif // GNU_C
 
 #else
 #error "Unable to capture registers state"

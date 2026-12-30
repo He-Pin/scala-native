@@ -76,7 +76,11 @@ private[scalanative] final class HelixLowering(
   private val moduleSlotLocals = mutable.Set.empty[nir.Local]
   private val nullCheckOnlyLocals = mutable.Set.empty[nir.Local]
   private val nullComparedLocals = mutable.Set.empty[nir.Local]
+  private val sameBlockDerefLocals = mutable.Set.empty[nir.Local]
   private val sameBlockSafepointFreeLocals = mutable.Set.empty[nir.Local]
+  private val blockTerminatorIdx = mutable.Map.empty[Block, Int]
+  private val pendingFieldPhiTermArgs =
+    mutable.LongMap.empty[mutable.Map[nir.Local, mutable.ArrayBuffer[nir.Val]]]
   private val ptrtointRefLocals = mutable.Set.empty[nir.Local]
   private val precomputedStackLocals = mutable.Set.empty[nir.Local]
   private val externEscapingStackLocals = mutable.Set.empty[nir.Local]
@@ -127,7 +131,10 @@ private[scalanative] final class HelixLowering(
     moduleSlotLocals.clear()
     nullCheckOnlyLocals.clear()
     nullComparedLocals.clear()
+    sameBlockDerefLocals.clear()
     sameBlockSafepointFreeLocals.clear()
+    blockTerminatorIdx.clear()
+    pendingFieldPhiTermArgs.clear()
     ptrtointRefLocals.clear()
     precomputedStackLocals.clear()
     externEscapingStackLocals.clear()
@@ -614,6 +621,8 @@ private[scalanative] final class HelixLowering(
       val ptrParent = mutable.LongMap.empty[nir.Val.Local]
       val unsafePtrLocals = mutable.Set.empty[Long]
       val candList = mutable.ArrayBuffer.empty[nir.Local]
+      val fieldLoadCounts = mutable.Map.empty[nir.Global.Member, Int]
+      val fieldLoadOfLocal = mutable.LongMap.empty[nir.Global.Member]
       var aliasCycleDetected = false
       def resolveRoot(id: nir.Local): Option[nir.Local] = {
         var cur = id
@@ -674,12 +683,25 @@ private[scalanative] final class HelixLowering(
                 unsafePtrLocals += id.id
               case nir.Op.Call(nir.Type.Function(_, nir.Type.Ptr), _, _) =>
                 unsafePtrLocals += id.id
-              case nir.Op.Fieldload(ty, _, _)
+              case nir.Op.Fieldload(ty, obj, fieldName)
                   if unwind == nir.Next.None &&
                     CompressedReferences.isCompressedFieldType(ty) =>
                 defBlock(id.id) = blk
                 defIdx(id.id) = idx
                 candList += id
+                fieldLoadOfLocal(id.id) = fieldName
+                if (obj.isInstanceOf[nir.Val.Local] &&
+                    !nullCheckOnlyLocals.contains(id) &&
+                    isHelixReferenceType(ty) &&
+                    !programAnalysis.isImmortalOrOffHeapType(ty)) {
+                  meta.analysis.infos.get(fieldName) match {
+                    case Some(f: Field)
+                        if !f.attrs.isVolatile &&
+                          (f.attrs.isFinal || !methodFieldAddrTaken.contains(fieldName)) =>
+                      fieldLoadCounts(fieldName) = fieldLoadCounts.getOrElse(fieldName, 0) + 1
+                    case _ => ()
+                  }
+                }
               case nir.Op.Arrayload(ty, _, _)
                   if unwind == nir.Next.None &&
                     CompressedReferences.isCompressedFieldType(ty) =>
@@ -785,7 +807,10 @@ private[scalanative] final class HelixLowering(
                     resolveRoot(id).foreach { r =>
                       if (defBlock.get(r.id).exists(_ eq blk) &&
                           !nullCheckOnlyLocals.contains(r)) {
-                        nullComparedLocals += r
+                        if (!nullComparedLocals.contains(r)) {
+                          sameBlockDerefLocals += r
+                          nullComparedLocals += r
+                        }
                       }
                     }
                   case _ => ()
@@ -840,7 +865,17 @@ private[scalanative] final class HelixLowering(
                 }
                 j += 1
               }
-              if (safe) sameBlockSafepointFreeLocals += r
+              // Exclude multi-load cache-eligible field loads so `recordFinalFieldLoad`
+              // can cache the pinned (0-instruction `GCHelixPinRefReg`) decoded ref in
+              // `knownFinalFields` / `knownMutableFields` and eliminate redundant loads,
+              // decodes, and LVBs at subsequent reads of the same `(obj, field)`.
+              val isMultiLoadCacheableField =
+                fieldLoadOfLocal
+                  .get(r.id)
+                  .exists(fn => fieldLoadCounts.getOrElse(fn, 0) >= 2)
+              if (safe && !isMultiLoadCacheableField) {
+                sameBlockSafepointFreeLocals += r
+              }
             }
           }
         }
@@ -1667,11 +1702,235 @@ private[scalanative] final class HelixLowering(
     }
   }
 
+  def recordBlockTerminatorIdx(block: Block, bufIdx: Int): Unit =
+    if (platform.useHelixGCBarriers && currentBlockReachable) {
+      blockTerminatorIdx(block) = bufIdx
+    }
+
   def onBlockEnter(block: Block): Unit = {
     currentBlockReachable = true
     if (platform.useHelixGCBarriers) {
       restoreStateFromPredecessors(block)
     }
+  }
+
+  /** Enters `block`, restores intersected predecessor barrier state, and for strict forward CFG diamonds (e.g., `if (grow) arr = copyOf(arr); arr(i) = x`),
+   *  synthesizes SSA block parameters for any non-volatile reference field loaded before the first safepoint/store in `block` whose value is already cached
+   *  (with differing SSA locals) on every predecessor. Returns the extra block parameters to append to `block`'s label.
+   */
+  def onBlockEnterWithFieldPhis(
+      block: Block,
+      labelPositions: nir.LocalMap[Int]
+  )(implicit fresh: nir.Fresh): Seq[nir.Val.Local] = {
+    onBlockEnter(block)
+    if (!platform.useHelixGCBarriers ||
+        block.isEntry ||
+        block.inEdges.size < 2 ||
+        safepointFreeLoopHeaders.contains(block)) {
+      return Nil
+    }
+    if (!labelPositions.contains(block.id)) return Nil
+    val blockPos = labelPositions(block.id)
+
+    val predBlocks = new mutable.ArrayBuffer[Block](block.inEdges.size)
+    val seenPreds = mutable.Set.empty[nir.Local]
+    val eit = block.inEdges.iterator
+    while (eit.hasNext) {
+      val edge = eit.next()
+      if (edge.next.isInstanceOf[nir.Next.Unwind]) return Nil
+      if (!labelPositions.contains(edge.from.id)) return Nil
+      val fromPos = labelPositions(edge.from.id)
+      if (fromPos >= blockPos) return Nil
+      if (!blockOutState.contains(edge.from) ||
+          !blockTerminatorIdx.contains(edge.from)) {
+        return Nil
+      }
+      if (seenPreds.add(edge.from.id)) {
+        predBlocks += edge.from
+      }
+    }
+    if (predBlocks.size < 2) return Nil
+
+    val extraParams = mutable.ArrayBuffer.empty[nir.Val.Local]
+    val blockAliases = mutable.LongMap.empty[nir.Local]
+    def resolveInBlock(v: nir.Val): Option[nir.Local] = v match {
+      case nir.Val.Local(id, _) =>
+        val a = blockAliases.getOrElse(id.id, id)
+        Some(localAliases.getOrElse(a, a))
+      case _ => None
+    }
+
+    var mutableStopped = false
+    var scanStopped = false
+    val strictFinal = meta.config.semanticsConfig.finalFields.isStrict
+    val relaxedFinal = meta.config.semanticsConfig.finalFields.isRelaxed
+    val iit = block.insts.iterator
+    while (iit.hasNext && !scanStopped && extraParams.size < 4) {
+      iit.next() match {
+        case _: nir.Inst.Label            => ()
+        case nir.Inst.Let(id, op, unwind) =>
+          if (unwind != nir.Next.None) {
+            scanStopped = true
+          } else {
+            op match {
+              case nir.Op.Copy(src) =>
+                resolveInBlock(src).foreach(c => blockAliases(id.id) = c)
+              case nir.Op.Conv(nir.Conv.Bitcast, _, src) =>
+                resolveInBlock(src).foreach(c => blockAliases(id.id) = c)
+              case nir.Op.Fieldload(ty, obj, fieldName) =>
+                meta.analysis.infos.get(fieldName) match {
+                  case Some(f: Field) =>
+                    if (f.attrs.isVolatile) {
+                      mutableStopped = true
+                    } else {
+                      val needsFinalFence =
+                        f.attrs.isFinal &&
+                          (strictFinal || (f.attrs.isSafePublish && relaxedFinal))
+                      val canTryPhi =
+                        !nullCheckOnlyLocals.contains(id) &&
+                          isHelixReferenceType(ty) &&
+                          !programAnalysis.isImmortalOrOffHeapType(ty) &&
+                          !isBoxedPtrType(ty) &&
+                          (f.attrs.isFinal ||
+                          (!mutableStopped && !methodFieldAddrTaken.contains(fieldName)))
+                      var alreadyCachedOrSynthesized = false
+                      if (canTryPhi) {
+                        resolveInBlock(obj).foreach { objCanon =>
+                          val key = (objCanon, fieldName)
+                          val targetMap =
+                            if (f.attrs.isFinal) knownFinalFields
+                            else knownMutableFields
+                          targetMap.get(key) match {
+                            case Some(existing) if isCacheCompatibleRefType(existing.ty, ty) =>
+                              alreadyCachedOrSynthesized = true
+                            case Some(_) =>
+                              // Mismatched existing cache type: `lookupCachedFinalField`
+                              // will miss, so do not claim a hit or suppress a strict
+                              // final-field Acquire fence invalidation.
+                              ()
+                            case None =>
+                              var allHave = true
+                              var idx = 0
+                              while (idx < predBlocks.size && allHave) {
+                                val st = blockOutState(predBlocks(idx))
+                                val m =
+                                  if (f.attrs.isFinal) st.knownFinalFields
+                                  else st.knownMutableFields
+                                m.get(key) match {
+                                  case Some(v: nir.Val.Local) if isCacheCompatibleRefType(v.ty, ty) =>
+                                    ()
+                                  case _ => allHave = false
+                                }
+                                idx += 1
+                              }
+                              if (allHave) {
+                                val phiVal = nir.Val.Local(fresh(), ty)
+                                extraParams += phiVal
+                                targetMap(key) = phiVal
+                                alreadyCachedOrSynthesized = true
+                                var pIdx = 0
+                                while (pIdx < predBlocks.size) {
+                                  val pred = predBlocks(pIdx)
+                                  val st = blockOutState(pred)
+                                  val v = (if (f.attrs.isFinal) st.knownFinalFields
+                                           else st.knownMutableFields) (key)
+                                  val tIdx = blockTerminatorIdx(pred).toLong
+                                  pendingFieldPhiTermArgs
+                                    .getOrElseUpdate(tIdx, mutable.Map.empty)
+                                    .getOrElseUpdate(
+                                      block.id,
+                                      mutable.ArrayBuffer.empty
+                                    ) += v
+                                  pIdx += 1
+                                }
+                              }
+                          }
+                        }
+                      }
+                      if (needsFinalFence && !alreadyCachedOrSynthesized) {
+                        mutableStopped = true
+                      }
+                    }
+                  case _ =>
+                    scanStopped = true
+                }
+              case nir.Op.Load(_, _, ordOpt, _) =>
+                if (ordOpt.exists(o =>
+                      o != nir.MemoryOrder.Unordered &&
+                        o != nir.MemoryOrder.Monotonic
+                    )) {
+                  mutableStopped = true
+                }
+              case nir.Op.Call(_, nir.Val.Global(callee, _), _) if isReadOnlySafepointFreeIntrinsic(callee) =>
+                if (externName(callee).contains("scalanative_atomic_thread_fence")) {
+                  mutableStopped = true
+                }
+              case _: nir.Op.Conv | _: nir.Op.Bin | _: nir.Op.Comp | _: nir.Op.Arrayload | _: nir.Op.Arraylength | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf |
+                  _: nir.Op.Var | _: nir.Op.Varload | _: nir.Op.Method | _: nir.Op.Field | _: nir.Op.Elem =>
+                ()
+              case op @ (_: nir.Op.Is | _: nir.Op.As) if isSafepointFreeIsOrAs(op) =>
+                ()
+              case nir.Op.Module(name) if meta.analysis.infos.get(name).exists {
+                    case cls: Class => cls.isConstantModule
+                    case _          => false
+                  } =>
+                ()
+              case _ =>
+                scanStopped = true
+            }
+          }
+        case _ =>
+          scanStopped = true
+      }
+    }
+    extraParams.toSeq
+  }
+
+  /** Appends synthesized field-cache phi arguments to recorded predecessor terminators before `onInst` and `eliminateDeadCode`. */
+  def patchPendingFieldPhiTerminators(insts: Seq[nir.Inst]): Seq[nir.Inst] = {
+    if (pendingFieldPhiTermArgs.isEmpty) return insts
+    def patchNext(
+        next: nir.Next,
+        targetMap: mutable.Map[nir.Local, mutable.ArrayBuffer[nir.Val]]
+    ): nir.Next = next match {
+      case nir.Next.Label(target, args) =>
+        targetMap.get(target) match {
+          case Some(extra) => nir.Next.Label(target, args ++ extra)
+          case None        => next
+        }
+      case nir.Next.Case(v, inner) =>
+        nir.Next.Case(v, patchNext(inner, targetMap))
+      case other => other
+    }
+    val out = new Array[nir.Inst](insts.size)
+    var i = 0
+    val it = insts.iterator
+    while (it.hasNext) {
+      val inst = it.next()
+      out(i) = pendingFieldPhiTermArgs.get(i.toLong) match {
+        case Some(targetMap) =>
+          inst match {
+            case j @ nir.Inst.Jump(next) =>
+              nir.Inst.Jump(patchNext(next, targetMap))(j.pos)
+            case b @ nir.Inst.If(cond, thenp, elsep) =>
+              nir.Inst.If(
+                cond,
+                patchNext(thenp, targetMap),
+                patchNext(elsep, targetMap)
+              )(b.pos)
+            case s @ nir.Inst.Switch(value, default, cases) =>
+              nir.Inst.Switch(
+                value,
+                patchNext(default, targetMap),
+                cases.map(patchNext(_, targetMap))
+              )(s.pos)
+            case other => other
+          }
+        case None => inst
+      }
+      i += 1
+    }
+    out.toSeq
   }
 
   def onUnreachableBlock(): Unit = {
@@ -2094,6 +2353,38 @@ private[scalanative] final class HelixLowering(
     if (cacheRef) canonLocal(obj) else None
   }
 
+  private def isCacheCompatibleRefType(
+      actualTy: nir.Type,
+      expectedTy: nir.Type
+  ): Boolean =
+    if (actualTy == expectedTy) true
+    else
+      (actualTy, expectedTy) match {
+        case (
+              nir.Type.Ref(aName, aExact, aNullable),
+              nir.Type.Ref(eName, eExact, eNullable)
+            )
+            if aName == eName &&
+              !isBoxedPtrType(actualTy) && !isBoxedPtrType(expectedTy) =>
+          (eNullable || !aNullable) && (!eExact || aExact)
+        case (
+              nir.Type.Array(aElem, aNullable),
+              nir.Type.Array(eElem, eNullable)
+            ) if aElem == eElem =>
+          eNullable || !aNullable
+        case (
+              nir.Type.Array(p: nir.Type.PrimitiveKind, aNullable),
+              nir.Type.Ref(eName, _, eNullable)
+            ) if nir.Type.typeToArray.get(p).contains(eName) =>
+          eNullable || !aNullable
+        case (
+              nir.Type.Ref(aName, _, aNullable),
+              nir.Type.Array(p: nir.Type.PrimitiveKind, eNullable)
+            ) if nir.Type.typeToArray.get(p).contains(aName) =>
+          eNullable || !aNullable
+        case _ => false
+      }
+
   def lookupCachedFinalField(
       objCanon: Option[nir.Local],
       name: nir.Global.Member,
@@ -2105,7 +2396,7 @@ private[scalanative] final class HelixLowering(
           .get((id, name))
           .orElse(knownMutableFields.get((id, name)))
       )
-      .filter(_.ty == ty)
+      .filter(v => isCacheCompatibleRefType(v.ty, ty))
 
   def isMayBeStackallocVal(v: nir.Val): Boolean =
     v.ty == nir.Type.Ptr || canonLocal(v).exists(mayBeStackallocAliases.contains)
@@ -2182,7 +2473,7 @@ private[scalanative] final class HelixLowering(
       if (hints.elideSatb && !field.attrs.isVolatile &&
           isHelixReferenceType(ty) && !programAnalysis.isImmortalOrOffHeapType(ty)) {
         (hints.objCanon, value) match {
-          case (Some(id), v @ nir.Val.Local(vid, vTy)) if vTy == ty =>
+          case (Some(id), v @ nir.Val.Local(vid, vTy)) if isCacheCompatibleRefType(vTy, ty) =>
             val rootId = canonLocal(v).getOrElse(vid)
             if (isCacheSafeLocal(vid) && isCacheSafeLocal(rootId)) {
               knownFinalFields((id, name)) = v
@@ -2200,7 +2491,7 @@ private[scalanative] final class HelixLowering(
       if (!methodFieldAddrTaken.contains(name) &&
           isHelixReferenceType(ty) && !programAnalysis.isImmortalOrOffHeapType(ty)) {
         (hints.objCanon, value) match {
-          case (Some(id), v @ nir.Val.Local(vid, vTy)) if vTy == ty =>
+          case (Some(id), v @ nir.Val.Local(vid, vTy)) if isCacheCompatibleRefType(vTy, ty) =>
             val rootId = canonLocal(v).getOrElse(vid)
             if (isCacheSafeLocal(vid) && isCacheSafeLocal(rootId)) {
               knownMutableFields((id, name)) = v
@@ -2310,6 +2601,27 @@ private[scalanative] final class HelixLowering(
           else buf.conv(nir.Conv.Bitcast, ty, fakePtr, unwind)
         buf.let(n, copyOrNamedValue(n, ty, typed), unwind)
       } else if (!isKnownNonNull && nullComparedLocals.contains(n)) {
+        // When `n` is unconditionally dereferenced in the same basic block
+        // (not an explicit `== null` check), the `enc == 0` edge is a cold NPE
+        // throw. Hoisting `evacActive` before `branch(isZero, ...)` costs zero
+        // instructions on the non-null path while making `cachedIsEvac`
+        // dominate `doneL` and every subsequent load in the safepoint-free span
+        // (eliminating redundant i8-alias reloads across ByteArray stores).
+        if (needsLvb && cachedIsEvac.isEmpty &&
+            sameBlockDerefLocals.contains(n) &&
+            buf.size <= HelixInlineBarrierMaxInsts) {
+          val evacPtr =
+            genHelixStateFieldPtr(buf, GCHelixStateEvacIdx, nir.Next.None)
+          val evac = buf.load(nir.Type.Byte, evacPtr, nir.Next.None)
+          val cond = buf.comp(
+            nir.Comp.Ine,
+            nir.Type.Byte,
+            evac,
+            nir.Val.Byte(0),
+            nir.Next.None
+          )
+          cachedIsEvac = Some(cond)
+        }
         // Pre-decode `enc == 0` null-first fast path: on nullable fields
         // explicitly compared to null (e.g. `if (profiler != null)`), skip
         // `heapDecodeBase` load, shift+add decode, LVB, and register pin

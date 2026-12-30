@@ -40,18 +40,92 @@ object Commands {
       "test-scripted" :: _ // test-scripted will publish artifacts locally
   }
 
+  private[build] def is32BitTargetTriple(triple: String): Boolean = {
+    val arch = triple.toLowerCase.takeWhile(_ != '-')
+    arch == "arm64_32" || arch == "aarch64_32" ||
+      (arch.startsWith("arm") && !arch.startsWith("arm64")) ||
+      arch.startsWith("thumb") ||
+      arch.startsWith("spirv32") ||
+      arch.startsWith("kalimba") ||
+      Set(
+        "i386",
+        "i486",
+        "i586",
+        "i686",
+        "i786",
+        "i886",
+        "i986",
+        "x86",
+        "powerpc",
+        "powerpcspe",
+        "ppc",
+        "ppc32",
+        "powerpcle",
+        "ppcle",
+        "ppc32le",
+        "xscale",
+        "xscaleeb",
+        "arc",
+        "m68k",
+        "mips",
+        "mipseb",
+        "mipsallegrex",
+        "mipsisa32r6",
+        "mipsr6",
+        "mipsel",
+        "mipsallegrexel",
+        "mipsisa32r6el",
+        "mipsr6el",
+        "r600",
+        "riscv32",
+        "hexagon",
+        "sparc",
+        "sparcel",
+        "tce",
+        "tcele",
+        "xcore",
+        "nvptx",
+        "le32",
+        "amdil",
+        "hsail",
+        "spir",
+        "lanai",
+        "renderscript32",
+        "shave",
+        "wasm32",
+        "csky",
+        "loongarch32",
+        "dxil",
+        "xtensa"
+      ).contains(arch)
+  }
+
   // Compile and run the sandbox for each GC as a minimal check
   lazy val testGC = projectVersionCommand("test-gc") {
     case (version, state) =>
       import scala.scalanative.build.GC
-      val targetTriple = sys.env.get("SCALANATIVE_TARGET_TRIPLE")
+      import scala.scalanative.sbtplugin.ScalaNativePlugin.autoImport.nativeConfig
+      val extracted = Project.extract(state)
+      val sandboxRef = ProjectRef(
+        extracted.currentRef.build,
+        sandbox.forBinaryVersion(version).id
+      )
+      val (stateAfterConfig, configuredTriple) =
+        scala.util
+          .Try(extracted.runTask(sandboxRef / nativeConfig, state))
+          .toOption
+          .map { case (s, nc) => (s, nc.targetTriple) }
+          .getOrElse((state, None))
+      val targetTriple = configuredTriple
+        .filter(_.nonEmpty)
+        .orElse(sys.env.get("SCALANATIVE_TARGET_TRIPLE").filter(_.nonEmpty))
+        .orElse(sys.env.get("CROSS_TRIPLE").filter(_.nonEmpty))
       val targetsAppleEmbedded = targetTriple.exists(t =>
         Seq("-ios", "-tvos", "-watchos").exists(t.contains)
       )
-      val targets32Bit = targetTriple.exists { t =>
-        val arch = t.toLowerCase.takeWhile(_ != '-')
-        Set("i386", "i686", "x86", "armv6", "armv7a").contains(arch)
-      }
+      val targets32Bit = targetTriple
+        .orElse(sys.props.get("os.arch").filter(_.nonEmpty))
+        .exists(is32BitTargetTriple)
       val runs =
         for {
           gc <- List(GC.none, GC.immix, GC.commix, GC.boehm, GC.helix)
@@ -74,7 +148,7 @@ object Commands {
           s"""set ${project.name}.forBinaryVersion("${version}")/nativeConfig ~= ($configure); $projectId/$command"""
         }
       runs :::
-        state
+        stateAfterConfig
   }
 
   // Compile main and test sources of all projects except sbt plugins, see compile-sbt-plugin
@@ -254,10 +328,13 @@ object Commands {
           .map(command => (command +: args).mkString(" ")) ::: state
     }
 
+  // Skips projects not defined for the given version, e.g. partests for Scala 2.12
   private def tasks(version: String, task: String)(
       projects: MultiScalaProject*
   ): List[String] =
-    projects.toList.map(p => s"${p.forBinaryVersion(version).id}/$task")
+    projects.toList
+      .flatMap(_.forBinaryVersionIfDefined(version))
+      .map(p => s"${p.id}/$task")
 
   private def allTasks(task: String, projects: Seq[Project]): String =
     projects.map(p => s"${p.id}/$task").mkString("all ", " ", "")
@@ -314,7 +391,10 @@ object Commands {
   lazy val compilePublishVersion =
     projectVersionCommand("compile-publish-version") {
       case (version, state) =>
-        s"++${publishScalaVersions(version)._1}" :: "Test/compile" :: state
+        // Scala 3 javalib docs are not generated for versions tested in CI
+        val docs = if (version == "3") List("javalib3/Compile/doc") else Nil
+        s"++${publishScalaVersions(version)._1}" :: "Test/compile" ::
+          docs ::: state
     }
 
   private def projectFullVersionCommand(
@@ -359,7 +439,7 @@ object Commands {
     }
   }
 
-  // Optional part: `base` or `cross` for a range of versions, e.g. `cross 3.1-3.3`, `cross 3.9+`
+  // Optional part: `base` or `cross` for a range of versions, e.g. `cross 3.3-3.3`, `cross 3.9+`
   lazy val publishReleaseForVersion = projectVersionArgsCommand(
     "publish-release-for-version",
     "<binary version> [base | cross <from>-<to> | cross <from>+]"

@@ -47,16 +47,10 @@ static size_t helixSettingsMaxHeapSize(void) {
     }
 #ifdef SCALANATIVE_GC_CONFIG_MAX_HEAP_SIZE
     return (size_t)SCALANATIVE_GC_CONFIG_MAX_HEAP_SIZE;
-#elif defined(SCALANATIVE_GC_HELIX_NO_MMU)
-    // Defer to `HelixHeap_Init` (backing store `maxPhysicalBytes` or No-MMU
-    // SRAM default) without invoking OS `getMemorySize()` / cgroup probes.
-    return 0U;
 #else
-    const HelixBackingStore *store = HelixBackingStore_GetDefault();
-    if (store != NULL && !store->supportsVirtualOvercommit) {
-        return 0U;
-    }
-    return HelixMemoryControl_ProbeContainerHeapLimit(getMemorySize());
+    // Defer auto-sizing (backing-store / No-MMU budget, container cgroup
+    // limit, and the 32-bit 512 MiB default cap) to `HelixHeap_Init`.
+    return 0U;
 #endif
 }
 
@@ -912,11 +906,11 @@ extern void scalanative_StackOverflowGuards_close(void);
 static INIT_ONCE helixProxyThreadKeyOnce = INIT_ONCE_STATIC_INIT;
 static DWORD helixProxyThreadKey = FLS_OUT_OF_INDEXES;
 typedef BOOLEAN(NTAPI *HelixShutdownInProgressFn)(void);
-static HelixShutdownInProgressFn helixShutdownInProgress;
+static HelixShutdownInProgressFn helixDllShutdownInProgress;
 
 static void CALLBACK helixProxyThreadCleanup(void *mutator) {
     if (mutator == NULL ||
-        (helixShutdownInProgress != NULL && helixShutdownInProgress()))
+        (helixDllShutdownInProgress != NULL && helixDllShutdownInProgress()))
         return;
     HelixMutator_SetCurrent((MutatorThread *)mutator);
     HelixMutatorThread_Delete(currentMutatorThread);
@@ -930,7 +924,7 @@ static BOOL CALLBACK helixProxyThreadKeyInit(PINIT_ONCE once, PVOID arg,
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     FARPROC probe =
         ntdll ? GetProcAddress(ntdll, "RtlDllShutdownInProgress") : NULL;
-    helixShutdownInProgress = (HelixShutdownInProgressFn)(uintptr_t)probe;
+    helixDllShutdownInProgress = (HelixShutdownInProgressFn)(uintptr_t)probe;
     helixProxyThreadKey = FlsAlloc(helixProxyThreadCleanup);
     return helixProxyThreadKey != FLS_OUT_OF_INDEXES;
 }

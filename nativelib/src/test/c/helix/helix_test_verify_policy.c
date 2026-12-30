@@ -4115,7 +4115,7 @@ test_wave31_pinned_young_tenure_tams_and_phase4_young_limit(void) {
     size_t visitedSlots = 0U;
     helix_scanYoungRangePreciseSlots(
         heap, aoRIdx, (uintptr_t)aoPre, (uintptr_t)aoPost + nodeSz, 0U, false,
-        HELIX_VISIT_YOUNG_CARD, test63CountingVisitor, &visitedSlots);
+        HELIX_VISIT_ALL_REFS_FOR_UPDATE, test63CountingVisitor, &visitedSlots);
     // TestNode has 2 ref fields (`next`, `aux`), so visiting ONLY `aoPost`
     // (skipping dead pre-TAMS `aoPre`) yields exactly 2 slots (never 4).
     assert(visitedSlots == 2U);
@@ -4123,7 +4123,7 @@ test_wave31_pinned_young_tenure_tams_and_phase4_young_limit(void) {
     visitedSlots = 0U;
     helix_scanYoungRangePreciseSlots(
         heap, aoRIdx, (uintptr_t)aoPre, (uintptr_t)aoPost + nodeSz, 0U, false,
-        HELIX_VISIT_YOUNG_CARD, test63CountingVisitor, &visitedSlots);
+        HELIX_VISIT_ALL_REFS_FOR_UPDATE, test63CountingVisitor, &visitedSlots);
     assert(visitedSlots == 4U);
     HelixBitmap_ClearBitAtomic(&heap->liveBitmap, aoPreGranule);
     atomic_store_explicit(&aoR->tams, prevAoTams, memory_order_release);
@@ -5131,7 +5131,7 @@ static NOINLINE void test91RunScanGuards(HelixHeap *heap) {
         (Object *)n0, HelixObject_MakeForwardingWord((Object *)tA));
     size_t visited = 0U;
     helix_scanYoungRangePreciseSlots(heap, aoR, rangeStart, rangeEnd, 0U, false,
-                                     HELIX_VISIT_YOUNG_CARD,
+                                     HELIX_VISIT_ALL_REFS_FOR_UPDATE,
                                      test63CountingVisitor, &visited);
     assert(visited == 4U);
 
@@ -5139,7 +5139,7 @@ static NOINLINE void test91RunScanGuards(HelixHeap *heap) {
     HelixObject_StoreHeaderRelaxed((Object *)tA, 0U);
     visited = 0U;
     helix_scanYoungRangePreciseSlots(heap, aoR, rangeStart, rangeEnd, 0U, false,
-                                     HELIX_VISIT_YOUNG_CARD,
+                                     HELIX_VISIT_ALL_REFS_FOR_UPDATE,
                                      test63CountingVisitor, &visited);
     assert(visited == 0U);
 
@@ -5153,7 +5153,7 @@ static NOINLINE void test91RunScanGuards(HelixHeap *heap) {
         (Object *)tB, HelixObject_MakeForwardingWord((Object *)tA));
     visited = 0U;
     helix_scanYoungRangePreciseSlots(heap, aoR, rangeStart, rangeEnd, 0U, false,
-                                     HELIX_VISIT_YOUNG_CARD,
+                                     HELIX_VISIT_ALL_REFS_FOR_UPDATE,
                                      test63CountingVisitor, &visited);
     assert(visited == 0U);
 
@@ -5169,7 +5169,7 @@ static NOINLINE void test91RunScanGuards(HelixHeap *heap) {
     HelixObject_StoreHeaderRelaxed((Object *)n0, badFwdWord);
     visited = 0U;
     helix_scanYoungRangePreciseSlots(heap, aoR, rangeStart, rangeEnd, 0U, false,
-                                     HELIX_VISIT_YOUNG_CARD,
+                                     HELIX_VISIT_ALL_REFS_FOR_UPDATE,
                                      test63CountingVisitor, &visited);
     assert(visited == 0U);
     assert(HelixHeap_FindObjectContaining(heap, (uintptr_t)n0) == NULL);
@@ -11727,7 +11727,7 @@ test119VerifyRangeSimdAndInlineBoundaries(Rtti *quintRtti) {
     uintptr_t subLo = (uintptr_t)elems + 3U * sizeof(HelixRef_t);
     uintptr_t subHi = (uintptr_t)elems + 59U * sizeof(HelixRef_t);
     visitObjectPreciseSlotsRange(&helixHeap, (Object *)arr75, subLo, subHi,
-                                 true, HELIX_VISIT_YOUNG_CARD,
+                                 true, HELIX_VISIT_ALL_REFS_FOR_UPDATE,
                                  test119RecordSlotVisitor, &subCtx);
     assert(subCtx.lowMask == expSubLow);
     assert(subCtx.highMask == expSubHigh);
@@ -11762,16 +11762,17 @@ test119VerifyRangeSimdAndInlineBoundaries(Rtti *quintRtti) {
     assert(qFull.lowMask == 0x1BULL && qFull.count == 4U);
 
     Test119VisitMaskCtx qLow4 = {qBase, 0ULL, 0ULL, 0U};
-    visitObjectPreciseSlotsRange(
-        &helixHeap, (Object *)quint, qBase, qBase + 4U * sizeof(HelixRef_t),
-        true, HELIX_VISIT_YOUNG_CARD, test119RecordSlotVisitor, &qLow4);
+    visitObjectPreciseSlotsRange(&helixHeap, (Object *)quint, qBase,
+                                 qBase + 4U * sizeof(HelixRef_t), true,
+                                 HELIX_VISIT_ALL_REFS_FOR_UPDATE,
+                                 test119RecordSlotVisitor, &qLow4);
     // Slot 4 excluded by rangeEnd -> {0, 1, 3} = 0b01011 = 0x0BU
     assert(qLow4.lowMask == 0x0BULL && qLow4.count == 3U);
 
     Test119VisitMaskCtx qTail4 = {qBase, 0ULL, 0ULL, 0U};
     visitObjectPreciseSlotsRange(
         &helixHeap, (Object *)quint, qBase + sizeof(HelixRef_t),
-        qBase + 5U * sizeof(HelixRef_t), true, HELIX_VISIT_YOUNG_CARD,
+        qBase + 5U * sizeof(HelixRef_t), true, HELIX_VISIT_ALL_REFS_FOR_UPDATE,
         test119RecordSlotVisitor, &qTail4);
     // Slot 0 excluded by rangeStart -> {1, 3, 4} = 0b11010 = 0x1AU
     assert(qTail4.lowMask == 0x1AULL && qTail4.count == 3U);

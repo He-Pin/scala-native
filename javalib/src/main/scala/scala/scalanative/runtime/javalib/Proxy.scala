@@ -264,4 +264,7 @@ object Proxy {
 
   def defaultVirtualThreadScheduler: VirtualThreadScheduler =
     VirtualThread.defaultScheduler
+
+  def installBuiltinIOPoller(): Unit =
+    IOPoller.builtin = scala.scalanative.runtime.io.BuiltinIOPoller
 }

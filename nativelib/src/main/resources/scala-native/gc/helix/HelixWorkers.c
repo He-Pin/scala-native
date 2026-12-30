@@ -574,7 +574,8 @@ static void ensureBgWorkers(HelixHeap *heap, int targetBgHelpers) {
         for (int i = heap->spawnedWorkerCount; i < targetBgHelpers; i++) {
             heap->workerSlots[i].heap = heap;
             heap->workerSlots[i].id = i;
-            if (!thread_create(&heap->workerThreads[i], helixWorkerLoop,
+            if (!thread_create(&heap->workerThreads[i],
+                               (routine_fn)helixWorkerLoop,
                                &heap->workerSlots[i])) {
                 GC_LOG_WARN("Helix GC: continuing with %d of %d background "
                             "workers after thread_create failure",
@@ -1543,8 +1544,8 @@ HelixHeap_EnsureOldBgCoordinator(HelixHeap *heap) {
     if (st == HELIX_BG_UNINIT &&
         !atomic_load_explicit(&heap->bgShutdown, memory_order_acquire)) {
         ensureThreadCountsResolved(heap);
-        if (thread_create(&heap->oldBgThread, helixOldBackgroundCoordinator,
-                          heap)) {
+        if (thread_create(&heap->oldBgThread,
+                          (routine_fn)helixOldBackgroundCoordinator, heap)) {
             heap->oldBgThreadStarted = true;
             st = HELIX_BG_RUNNING;
         } else {
@@ -1585,7 +1586,8 @@ HELIX_CALLS_CHECKED bool HelixHeap_EnsureBgCoordinator(HelixHeap *heap) {
     if (st == HELIX_BG_UNINIT &&
         !atomic_load_explicit(&heap->bgShutdown, memory_order_acquire)) {
         ensureThreadCountsResolved(heap);
-        if (thread_create(&heap->bgThread, helixBackgroundCoordinator, heap)) {
+        if (thread_create(&heap->bgThread,
+                          (routine_fn)helixBackgroundCoordinator, heap)) {
             heap->bgThreadStarted = true;
             st = HELIX_BG_RUNNING;
         } else {
@@ -2061,9 +2063,12 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         // Old bitmap traffic is ~32 KiB/MiB (256 MiB/worker), whereas
         // `ANCHORS_ONLY` Young header materialization chases 16B-32B object
         // headers in DRAM (weighted 4x => 64 MiB/worker), capped at 16 threads.
-        uint32_t maxUnits = (uint64_t)workUnits > (uint64_t)UINT32_MAX
-                                ? UINT32_MAX
-                                : (uint32_t)workUnits;
+#if SIZE_MAX > UINT32_MAX
+        uint32_t maxUnits =
+            (workUnits > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)workUnits;
+#else
+        uint32_t maxUnits = (uint32_t)workUnits;
+#endif
         uint32_t oldR =
             atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed);
         uint32_t youngR =

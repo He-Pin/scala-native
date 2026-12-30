@@ -982,12 +982,11 @@ enum {
     HELIX_OLD_MERGE_QUANTUM_CARDS = (1U << HELIX_OLD_MERGE_QUANTUM_SHIFT)
 };
 
-static INLINE void processOldMergeCardSlice(HelixHeap *heap, size_t cStart,
-                                            size_t cEnd, bool hasDeltaInBundle,
-                                            uint8_t *drainCards,
-                                            uint8_t *snapCards,
-                                            uint8_t *deltaSnapCards,
-                                            uint8_t *activeCards) {
+static inline INLINE void
+processOldMergeCardSlice(HelixHeap *heap, size_t cStart, size_t cEnd,
+                         bool hasDeltaInBundle, uint8_t *drainCards,
+                         uint8_t *snapCards, uint8_t *deltaSnapCards,
+                         uint8_t *activeCards) {
     if (LIKELY((cStart & 63U) == 0U && (cEnd - cStart) == 64U)) {
         uint64_t drainDirtyMask = 0ULL;
         uint64_t preserveYoungMask = 0ULL;

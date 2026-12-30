@@ -152,8 +152,8 @@ static inline INLINE bool helixRegionUsesGreenTeaSpan(const HelixHeap *heap,
 //   load.
 // - Full STW fallback: only when `oldRegionBitmap` is 0 does it check whether
 //   `HELIX_PHASE_FULL_STW` is active and the region is in `youngRegionBitmap`.
-static inline INLINE bool
-helixRegionInGreenTeaBitmap(const HelixHeap *heap, uint32_t rIdx) {
+static inline INLINE bool helixRegionInGreenTeaBitmap(const HelixHeap *heap,
+                                                      uint32_t rIdx) {
     uint32_t w = rIdx >> 6;
     uint64_t bit = 1ULL << (rIdx & 63U);
     if (LIKELY((atomic_load_explicit(&heap->oldRegionBitmap[w],
@@ -1161,7 +1161,7 @@ markSpecialObject(HelixHeap *heap, Object *obj, bool hasConservative,
     }
 }
 
-static INLINE size_t scanOldMarkObject(
+static inline INLINE size_t scanOldMarkObject(
     HelixHeap *heap, uintptr_t objAddr, uint32_t rIdx, HelixLocalStack *stack,
     HelixLocalStack *youngStack, HelixLocalStack *weakStack,
     HelixSpanLocal *localSpans, HelixCrdtCache *crdtCache,
@@ -2511,7 +2511,7 @@ void helix_workerOldAccountLeafBytes(HelixHeap *heap, int workerId) {
                                   0ULL);
 }
 
-static INLINE void
+static inline INLINE void
 recordBuildRSetWordBit(uint64_t pendingBits[HELIX_MAX_GROUPS],
                        uint32_t *ioHitGroupsMask, uint32_t groupIdx,
                        uint64_t cardBit) {
@@ -2524,7 +2524,7 @@ recordBuildRSetWordBit(uint64_t pendingBits[HELIX_MAX_GROUPS],
     }
 }
 
-static INLINE void processBuildRSetCardIntoWord(
+static inline INLINE void processBuildRSetCardIntoWord(
     HelixHeap *heap, size_t c, uint32_t srcRegion, uint32_t committed,
     uintptr_t scanLimit, uint32_t entry, uint32_t allGroupsMask,
     uint64_t pendingBits[HELIX_MAX_GROUPS], uint32_t *ioHitGroupsMask) {
@@ -2569,9 +2569,10 @@ static INLINE void processBuildRSetCardIntoWord(
     }
 }
 
-static INLINE void flushBuildRSetWord(HelixHeap *heap, size_t wordIdx,
-                                      uint64_t pendingBits[HELIX_MAX_GROUPS],
-                                      uint32_t hitGroupsMask) {
+static inline INLINE void
+flushBuildRSetWord(HelixHeap *heap, size_t wordIdx,
+                   uint64_t pendingBits[HELIX_MAX_GROUPS],
+                   uint32_t hitGroupsMask) {
     while (hitGroupsMask != 0U) {
         unsigned g = HelixSwar_Ctz32(hitGroupsMask);
         hitGroupsMask = HelixSwar_ClearLowestBit32(hitGroupsMask);
