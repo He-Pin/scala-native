@@ -153,6 +153,9 @@ private[scalanative] object HelixBarriers {
     nir.Type.Function(Seq(nir.Type.Int), nir.Type.Ptr)
   val GCHelixDecompressOffheap =
     nir.Val.Global(GCHelixDecompressOffheapName, nir.Type.Ptr)
+  // Only for compressed references, thus for 64-bit targets
+  val offheapCodecs: Set[nir.Global] =
+    Set(GCHelixCompressOffheapName, GCHelixDecompressOffheapName)
 
   // Compiler-only intrinsic intercepted by AbstractCodeGen -> HelixLLVMCodeGen
   // (emits zero-instruction `asm sideeffect "", "=r,0"` with
