@@ -220,35 +220,35 @@ void Stats_CollectionStarted(Stats *stats) {
 INLINE
 void Stats_RecordEvent(Stats *stats, eventType eType, uint64_t start_ns,
                        uint64_t end_ns) {
-    if (stats != NULL && start_ns != 0ULL) {
-        while (atomic_flag_test_and_set_explicit(&stats->lock,
-                                                 memory_order_acquire)) {
-        }
-        uint64_t index = stats->events;
-        stats->start_ns[index] = start_ns;
-        stats->time_ns[index] =
-            (end_ns >= start_ns) ? (end_ns - start_ns) : 0ULL;
-        stats->event_types[index] = (uint8_t)eType;
-        stats->events = index + 1U;
-        if (stats->events == STATS_MEASUREMENTS) {
-#ifdef _WIN32
-            FILE *outFile = stats->outFile;
-            if (outFile != NULL) {
-                for (uint64_t i = 0U; i < stats->events; i++) {
-                    fprintf(outFile, "%s,%" PRId8 ",%" PRIu64 ",%" PRIu64 "\n",
-                            Stats_eventNames[stats->event_types[i]],
-                            stats->gc_thread, stats->start_ns[i],
-                            stats->time_ns[i]);
-                }
-                fflush(outFile);
-            }
-            stats->events = 0U;
-#else
-            statsFlushLocked(stats);
-#endif
-        }
-        atomic_flag_clear_explicit(&stats->lock, memory_order_release);
+    if (stats == NULL || start_ns == 0ULL) {
+        return;
     }
+    while (
+        atomic_flag_test_and_set_explicit(&stats->lock, memory_order_acquire)) {
+    }
+    uint64_t index = stats->events;
+    stats->start_ns[index] = start_ns;
+    stats->time_ns[index] = (end_ns >= start_ns) ? (end_ns - start_ns) : 0ULL;
+    stats->event_types[index] = (uint8_t)eType;
+    stats->events = index + 1U;
+    if (stats->events == STATS_MEASUREMENTS) {
+#ifdef _WIN32
+        FILE *outFile = stats->outFile;
+        if (outFile != NULL) {
+            for (uint64_t i = 0U; i < stats->events; i++) {
+                fprintf(outFile, "%s,%" PRId8 ",%" PRIu64 ",%" PRIu64 "\n",
+                        Stats_eventNames[stats->event_types[i]],
+                        stats->gc_thread, stats->start_ns[i],
+                        stats->time_ns[i]);
+            }
+            fflush(outFile);
+        }
+        stats->events = 0U;
+#else
+        statsFlushLocked(stats);
+#endif
+    }
+    atomic_flag_clear_explicit(&stats->lock, memory_order_release);
 }
 
 INLINE
