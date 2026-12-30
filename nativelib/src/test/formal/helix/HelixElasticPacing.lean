@@ -823,6 +823,7 @@ inductive WorkloadRegime where
   | steady75
   | pulse120
   | overload200
+  | impulse1000
   | recovery95
   deriving DecidableEq, Repr
 
@@ -877,11 +878,12 @@ def initElasticHeap (minR maxR resR initLiveR : Nat) : ElasticHeapState := {
 def regimeParams (r : WorkloadRegime) : (Nat × Nat × Nat × Nat) :=
   -- (instPromoRegionsPerSec, instSurvPermille, tcpPermille, demandRegions)
   match r with
-  | .idle0       => (0,  20,  5,   0)
-  | .steady75    => (8,  40,  35,  4)
-  | .pulse120    => (36, 350, 95,  6)
-  | .overload200 => (80, 850, 240, 8)
-  | .recovery95  => (12, 40,  48,  4)
+  | .idle0       => (0,   20,  5,   0)
+  | .steady75    => (8,   40,  35,  4)
+  | .pulse120    => (36,  350, 95,  6)
+  | .overload200 => (80,  850, 240, 8)
+  | .impulse1000 => (400, 950, 950, 20)
+  | .recovery95  => (12,  40,  48,  4)
 
 def stepElasticRegime
     (h : ElasticHeapState) (regime : WorkloadRegime) (freeHostPm : Nat) : ElasticHeapState :=
@@ -1174,6 +1176,229 @@ theorem elastic_75_200_valley_95_pressure_witness :
       stwSubMs := true, didFalseFull := false, evacAborts := 0 } := by decide
   try dsimp
   rw [hS1, hS2, hS3]
+  decide
+
+/-! ## 7. 1000% (10x) Square-Wave Impulse Hardening: TB Grow Step, Humongous Redline & 256-Core Progress Budget -/
+
+def proactiveYoungGrowFloorBytes : Nat := 268435456 -- 256 MiB (`HELIX_PROACTIVE_YOUNG_GROW_FLOOR_BYTES`)
+
+/-- Exact 1:1 mirror of `HelixPolicy_ComputeProactiveYoungGrowStep`:
+    `clamp(max(256 MiB / regionSize, committed / 8), 4, 1024)` capped by `nextSoftMax - committed`. -/
+def computeProactiveYoungGrowStep
+    (committed nextSoftMax regionSize : Nat) : Nat :=
+  if nextSoftMax ≤ committed || regionSize == 0 then
+    0
+  else
+    let want := nextSoftMax - committed
+    let burstFloor := proactiveYoungGrowFloorBytes / regionSize
+    let propStep := committed / 8
+    let maxStep := clampNat (maxNat burstFloor propStep) 4 1024
+    minNat want maxStep
+
+def legacyProactiveYoungGrowStep
+    (committed nextSoftMax regionSize : Nat) : Nat :=
+  if nextSoftMax ≤ committed || regionSize == 0 then
+    0
+  else
+    let want := nextSoftMax - committed
+    let maxStep := maxNat 4 (proactiveYoungGrowFloorBytes / regionSize)
+    minNat want maxStep
+
+theorem proactive_grow_step_bounds
+    (committed nextSoftMax regionSize : Nat) :
+    let step := computeProactiveYoungGrowStep committed nextSoftMax regionSize
+    step ≤ nextSoftMax - committed ∧ step ≤ 1024 ∧
+      (committed < nextSoftMax → 0 < regionSize → 1 ≤ step) := by
+  unfold computeProactiveYoungGrowStep
+  by_cases hZero : (nextSoftMax ≤ committed || regionSize == 0) = true
+  · rw [if_pos hZero]
+    refine ⟨Nat.zero_le _, by decide, ?_⟩
+    intro hLt hPos
+    have h1 : ¬ (nextSoftMax ≤ committed) := by omega
+    have h2 : (regionSize == 0) = false := beq_false_of_ne (by omega)
+    simp [h1, h2] at hZero
+  · rw [if_neg hZero]
+    try dsimp
+    have hClamp := clampNat_bounds
+      (maxNat (proactiveYoungGrowFloorBytes / regionSize) (committed / 8)) 4 1024 (by decide)
+    refine ⟨minNat_le_left _ _, Nat.le_trans (minNat_le_right _ _) hClamp.2, ?_⟩
+    intro hLt _
+    unfold minNat
+    split <;> omega
+
+/-- 1 TiB heap (`regionSize = 128 MiB`, `committed = 4096` = 512 GiB -> `softMax = 8192` = 1 TiB):
+    legacy fixed 256 MiB cap adds only 4 regions/YGC (4128 after 8 YGCs), whereas proportional
+    `committed / 8` converges to full 8192 in 6 YGCs while preserving the exact 256 MiB floor on
+    small/medium heaps (`regionSize = 1 MiB, committed = 256 -> step = 256`). -/
+theorem proactive_grow_step_tb_1000pct_convergence_vs_legacy_counterexample :
+    let reg128M := 134217728
+    let reg1M := 1048576
+    let cNew6 := Nat.repeat (fun c => c + computeProactiveYoungGrowStep c 8192 reg128M) 6 4096
+    let cLeg8 := Nat.repeat (fun c => c + legacyProactiveYoungGrowStep c 8192 reg128M) 8 4096
+    cNew6 = 8192 ∧ cLeg8 = 4128 ∧ cLeg8 < 4200 ∧
+      computeProactiveYoungGrowStep 256 1024 reg1M = 256 ∧
+      computeProactiveYoungGrowStep 16384 32768 reg128M = 1024 := by
+  decide
+
+def redlinePaceUnits (allocBytes : Nat) : Nat :=
+  if allocBytes ≤ 524288 then
+    maxNat 1 ((allocBytes + 32767) / 32768)
+  else
+    16 + minNat 48 ((allocBytes - 524288 + 524287) / 524288)
+
+theorem redlinePaceUnits_bounds (allocBytes : Nat) :
+    1 ≤ redlinePaceUnits allocBytes ∧ redlinePaceUnits allocBytes ≤ 64 := by
+  unfold redlinePaceUnits
+  if hA : allocBytes ≤ 524288 then
+    rw [if_pos hA]
+    unfold maxNat
+    if h1 : 1 ≥ (allocBytes + 32767) / 32768 then
+      rw [if_pos h1]; constructor <;> omega
+    else
+      rw [if_neg h1]; constructor <;> omega
+  else
+    rw [if_neg hA]
+    have hM := minNat_le_left 48 ((allocBytes - 524288 + 524287) / 524288)
+    constructor <;> omega
+
+/-- Exact 1:1 mirror of `HelixPolicy_ComputeRedlinePaceSlices`:
+    - `<= 512 KiB`: exact 32 KiB work units `[1..16]` (doubled to `[2..32]` in deep Redline);
+    - `> 512 KiB` (Humongous): `16 + min(48, ceil((bytes - 512 KiB) / 512 KiB))` up to `64` base / `128` deep. -/
+def computeRedlinePaceSlices
+    (allocBytes freeR reserveR consMarkPermille : Nat) : Nat :=
+  let units := redlinePaceUnits allocBytes
+  let deepThresh := reserveR + reserveR / 2
+  let deepOrHeavy := decide (freeR ≤ deepThresh) || decide (750 ≤ consMarkPermille)
+  let slices := if deepOrHeavy then units * 2 else units
+  minNat 128 slices
+
+theorem redline_pace_slices_bounds
+    (allocBytes freeR reserveR consMarkPermille : Nat) :
+    1 ≤ computeRedlinePaceSlices allocBytes freeR reserveR consMarkPermille ∧
+      computeRedlinePaceSlices allocBytes freeR reserveR consMarkPermille ≤ 128 := by
+  unfold computeRedlinePaceSlices
+  dsimp only
+  have hU := redlinePaceUnits_bounds allocBytes
+  have hMinBounds :
+      ∀ (x : Nat), 1 ≤ x → 1 ≤ minNat 128 x ∧ minNat 128 x ≤ 128 := by
+    intro x hLo
+    unfold minNat
+    if h128 : 128 ≤ x then
+      rw [if_pos h128]; constructor <;> omega
+    else
+      rw [if_neg h128]; constructor <;> omega
+  if hD : (decide (freeR ≤ reserveR + reserveR / 2) || decide (750 ≤ consMarkPermille)) = true then
+    rw [if_pos hD]
+    exact hMinBounds (redlinePaceUnits allocBytes * 2) (by omega)
+  else
+    rw [if_neg hD]
+    exact hMinBounds (redlinePaceUnits allocBytes) hU.1
+
+theorem redline_pace_slices_monotone
+    (a b freeR reserveR consMarkPermille : Nat)
+    (hLe : a ≤ b) :
+    computeRedlinePaceSlices a freeR reserveR consMarkPermille ≤
+      computeRedlinePaceSlices b freeR reserveR consMarkPermille := by
+  unfold computeRedlinePaceSlices
+  dsimp only
+  have hUnitsMono : redlinePaceUnits a ≤ redlinePaceUnits b := by
+    unfold redlinePaceUnits
+    if hA : a ≤ 524288 then
+      rw [if_pos hA]
+      if hB : b ≤ 524288 then
+        rw [if_pos hB]
+        unfold maxNat
+        split <;> split <;> omega
+      else
+        rw [if_neg hB]
+        unfold maxNat minNat
+        split <;> split <;> omega
+    else
+      rw [if_neg hA]
+      have hB : ¬ (b ≤ 524288) := by omega
+      rw [if_neg hB]
+      unfold minNat
+      split <;> split <;> omega
+  have hMinMono : ∀ (x y : Nat), x ≤ y → minNat 128 x ≤ minNat 128 y := by
+    intro x y hXY
+    unfold minNat
+    split <;> split <;> omega
+  if hD : (decide (freeR ≤ reserveR + reserveR / 2) || decide (750 ≤ consMarkPermille)) = true then
+    rw [if_pos hD, if_pos hD]
+    exact hMinMono _ _ (by omega)
+  else
+    rw [if_neg hD, if_neg hD]
+    exact hMinMono _ _ hUnitsMono
+
+theorem redline_pace_slices_humongous_separation_witness :
+    computeRedlinePaceSlices 16384 16 8 250 = 1 ∧
+    computeRedlinePaceSlices 131072 16 8 250 = 4 ∧
+    computeRedlinePaceSlices 131072 10 8 250 = 8 ∧
+    computeRedlinePaceSlices 524288 16 8 250 = 16 ∧
+    computeRedlinePaceSlices 524288 10 8 250 = 32 ∧
+    computeRedlinePaceSlices 32768 16 8 800 = 2 ∧
+    computeRedlinePaceSlices 1048576 16 8 250 = 17 ∧
+    computeRedlinePaceSlices 1048576 10 8 250 = 34 ∧
+    computeRedlinePaceSlices 4194304 16 8 250 = 23 ∧
+    computeRedlinePaceSlices 4194304 10 8 250 = 46 ∧
+    computeRedlinePaceSlices 16777216 16 8 250 = 47 ∧
+    computeRedlinePaceSlices 16777216 10 8 250 = 94 ∧
+    computeRedlinePaceSlices 25690112 16 8 250 = 64 ∧
+    computeRedlinePaceSlices 25690112 10 8 250 = 128 ∧
+    computeRedlinePaceSlices 33554432 10 8 250 = 128 := by
+  decide
+
+/-- Exact 1:1 mirror of `HelixPolicy_ComputeProgressBudget`:
+    `clamp(max(effectiveProcs * 2, activeStripes * 8), 64, 512)`.
+    Preserves exact `64` budget on `<= 32` cores while scaling smoothly up to `512`
+    at `256` cores (preventing false Full-STW escalation under 256-way contention
+    yet keeping genuine OOM strictly finitely bounded). -/
+def computeProgressBudget (activeStripes effectiveProcs : Nat) : Nat :=
+  clampNat (maxNat (effectiveProcs * 2) (activeStripes * 8)) 64 512
+
+theorem progress_budget_bounds (activeStripes effectiveProcs : Nat) :
+    64 ≤ computeProgressBudget activeStripes effectiveProcs ∧
+      computeProgressBudget activeStripes effectiveProcs ≤ 512 := by
+  unfold computeProgressBudget
+  exact clampNat_bounds _ 64 512 (by decide)
+
+theorem progress_budget_monotone
+    (s1 s2 p1 p2 : Nat) (hS : s1 ≤ s2) (hP : p1 ≤ p2) :
+    computeProgressBudget s1 p1 ≤ computeProgressBudget s2 p2 := by
+  unfold computeProgressBudget clampNat maxNat
+  repeat' split
+  all_goals omega
+
+theorem progress_budget_256c_scaling_witness :
+    computeProgressBudget 1 1 = 64 ∧
+    computeProgressBudget 4 10 = 64 ∧
+    computeProgressBudget 8 32 = 64 ∧
+    computeProgressBudget 16 64 = 128 ∧
+    computeProgressBudget 16 128 = 256 ∧
+    computeProgressBudget 16 256 = 512 ∧
+    computeProgressBudget 16 1024 = 512 := by
+  decide
+
+set_option maxRecDepth 200000 in
+/-- Concrete 1000% (10x) square-wave impulse witness verifying:
+    (1) 3x `.impulse1000` expands `softMaxR` strictly above the 200% overload watermark (`> 83`),
+    (2) inter-pulse `0%` valley holds `softMaxR` under healthy host RAM (`freeHostPm = 600`),
+    (3) host pressure (`freeHostPm = 100`) collapses `holdTicks = 0` immediately,
+    (4) 4 clean post-pulse cycles heal the `950` permille survival scar below `200` permille,
+    (5) `stwSubMs = true`, `didFalseFull = false`, `evacAborts = 0`. -/
+theorem elastic_1000pct_square_wave_witness :
+    let h0 := initElasticHeap 64 256 4 32
+    let h1 := stepElasticRegime h0 .impulse1000 600
+    let h2 := stepElasticRegime h1 .impulse1000 600
+    let h3 := stepElasticRegime h2 .impulse1000 600
+    h3.softMaxR > 83 ∧
+    h3.softMaxR ≤ 256 ∧
+    (stepElasticRegime h3 .idle0 600).softMaxR = h3.softMaxR ∧
+    (stepElasticRegime h3 .idle0 100).envelope.holdTicks = 0 ∧
+    (Nat.repeat (fun s => stepScarHealing s 40 0 0) 4 h3.scarState).peakSurvPm < 200 ∧
+    h3.stwSubMs = true ∧
+    h3.didFalseFull = false ∧
+    h3.evacAborts = 0 := by
   decide
 
 end HelixElasticPacing

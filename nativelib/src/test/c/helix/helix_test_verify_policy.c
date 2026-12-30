@@ -18443,3 +18443,214 @@ NOINLINE void test_old_group_snap_1c_anti_snowball(void) {
            "skip, post-YGC dual-mark, Phase 4.3 late-copy isolation & live "
            "HelixVerify OK)\n");
 }
+
+// =============================================================================
+// [Test 143] 1000% (10x) Square-Wave Impulse Hardening:
+//   - TB-scale post-Young proactive growth
+//   (`HelixPolicy_ComputeProactiveYoungGrowStep`)
+//   - Humongous Redline pacing separation
+//   (`HelixPolicy_ComputeRedlinePaceSlices`
+//     + `HelixAssist_PaceRedlineSlowPath` 128-slice cap under 200 us TTSP
+//     budget)
+//   - 256-core `reclaimProgressEpoch` stall budget
+//   (`HelixPolicy_ComputeProgressBudget`)
+//   - Live 10x mixed small + Humongous allocation burst under `HelixVerify`
+// =============================================================================
+void test_1000pct_pulse_tb_grow_humongous_redline_and_256c_budget(void) {
+    printf("[Test 143] 1000%% square-wave impulse: TB proactive grow, "
+           "Humongous Redline pacing & 256-core progress budget...\n");
+
+    // 1. TB-scale post-Young proactive growth step.
+    assert(HelixPolicy_ComputeProactiveYoungGrowStep(100U, 100U,
+                                                     (size_t)1U << 20) == 0U);
+    assert(HelixPolicy_ComputeProactiveYoungGrowStep(200U, 100U,
+                                                     (size_t)1U << 20) == 0U);
+    assert(HelixPolicy_ComputeProactiveYoungGrowStep(100U, 200U, 0U) == 0U);
+    assert(HelixPolicy_ComputeProactiveYoungGrowStep(100U, 103U,
+                                                     (size_t)128U << 20) == 3U);
+    // Small/medium heap preserves exact 256 MiB burst floor (clamped <= 1024).
+    assert(HelixPolicy_ComputeProactiveYoungGrowStep(
+               64U, 4096U, (size_t)64U << 10) == 1024U);
+    assert(HelixPolicy_ComputeProactiveYoungGrowStep(
+               128U, 4096U, (size_t)256U << 10) == 1024U);
+    assert(HelixPolicy_ComputeProactiveYoungGrowStep(256U, 1024U,
+                                                     (size_t)1U << 20) == 256U);
+    assert(HelixPolicy_ComputeProactiveYoungGrowStep(256U, 1024U,
+                                                     (size_t)2U << 20) == 128U);
+    // 1 TiB heap (128 MiB regions): 512 GiB (4096) -> 1 TiB (8192) converges
+    // in 6 YGCs (first step = 512 regions = 64 GiB) vs legacy 4 regions/YGC.
+    assert(HelixPolicy_ComputeProactiveYoungGrowStep(
+               4096U, 8192U, (size_t)128U << 20) == 512U);
+    uint32_t tbComm = 4096U;
+    for (int step = 0; step < 6; step++) {
+        uint32_t add = HelixPolicy_ComputeProactiveYoungGrowStep(
+            tbComm, 8192U, (size_t)128U << 20);
+        assert(add >= 1U && add <= 1024U);
+        tbComm += add;
+    }
+    assert(tbComm == 8192U);
+    // 2 TiB -> 4 TiB strictly respects 1024-region lock-hold ceiling.
+    assert(HelixPolicy_ComputeProactiveYoungGrowStep(
+               16384U, 32768U, (size_t)128U << 20) == 1024U);
+    // Near-UINT32_MAX overflow safety.
+    assert(HelixPolicy_ComputeProactiveYoungGrowStep(
+               UINT32_MAX - 10U, UINT32_MAX, (size_t)128U << 20) == 10U);
+
+    // 2. Humongous Redline pacing curve: exact <= 512 KiB parity + > 512 KiB
+    //    Humongous scaling up to 64 base / 128 deep slices.
+    assert(HelixPolicy_ComputeRedlinePaceSlices(0U, 16U, 8U, 250U) == 1U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(0U, 10U, 8U, 250U) == 2U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(16384U, 16U, 8U, 250U) == 1U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(32768U, 16U, 8U, 800U) == 2U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(131072U, 16U, 8U, 250U) == 4U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(131072U, 10U, 8U, 250U) == 8U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(524288U, 16U, 8U, 250U) == 16U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(524288U, 10U, 8U, 250U) == 32U);
+    // Exact continuity across 512 KiB boundary.
+    assert(HelixPolicy_ComputeRedlinePaceSlices(524289U, 16U, 8U, 250U) == 17U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(524289U, 10U, 8U, 250U) == 34U);
+    // Multi-MiB Humongous separation (1M / 4M / 16M / 24.5M / 32M / SIZE_MAX).
+    assert(HelixPolicy_ComputeRedlinePaceSlices((size_t)1U << 20, 16U, 8U,
+                                                250U) == 17U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices((size_t)1U << 20, 10U, 8U,
+                                                250U) == 34U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices((size_t)4U << 20, 16U, 8U,
+                                                250U) == 23U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices((size_t)4U << 20, 10U, 8U,
+                                                250U) == 46U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices((size_t)16U << 20, 16U, 8U,
+                                                250U) == 47U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices((size_t)16U << 20, 10U, 8U,
+                                                250U) == 94U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(25690112U, 16U, 8U, 250U) ==
+           64U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(25690112U, 10U, 8U, 250U) ==
+           128U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices((size_t)32U << 20, 10U, 8U,
+                                                250U) == 128U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(SIZE_MAX, 16U, 8U, 250U) ==
+           64U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(SIZE_MAX, 10U, 8U, 250U) ==
+           128U);
+
+    // Monotonicity sweep across full allocation size range.
+    static const size_t kSizes[] = {
+        0U,
+        1U,
+        16384U,
+        32768U,
+        65536U,
+        131072U,
+        262144U,
+        524288U,
+        524289U,
+        (size_t)1U << 20,
+        (size_t)2U << 20,
+        (size_t)4U << 20,
+        (size_t)8U << 20,
+        (size_t)16U << 20,
+        25690112U,
+        (size_t)32U << 20,
+        (size_t)128U << 20,
+        SIZE_MAX,
+    };
+    uint32_t prevOuter = 0U;
+    uint32_t prevDeep = 0U;
+    for (size_t i = 0U; i < sizeof(kSizes) / sizeof(kSizes[0]); i++) {
+        uint32_t curOuter =
+            HelixPolicy_ComputeRedlinePaceSlices(kSizes[i], 16U, 8U, 250U);
+        uint32_t curDeep =
+            HelixPolicy_ComputeRedlinePaceSlices(kSizes[i], 10U, 8U, 250U);
+        assert(curOuter >= 1U && curOuter <= 64U);
+        assert(curDeep >= 2U && curDeep <= 128U);
+        assert(curDeep >= curOuter);
+        assert(curOuter >= prevOuter);
+        assert(curDeep >= prevDeep);
+        prevOuter = curOuter;
+        prevDeep = curDeep;
+    }
+
+    // Exercise live `HelixAssist_PaceRedlineSlowPath` with 128-slice cap.
+    (void)HelixAssist_PaceRedlineSlowPath(&helixHeap, 128U);
+
+    // 3. 256-core `reclaimProgressEpoch` stall budget scaling.
+    assert(HelixPolicy_ComputeProgressBudget(0U, 0U) == 64U);
+    assert(HelixPolicy_ComputeProgressBudget(1U, 1U) == 64U);
+    assert(HelixPolicy_ComputeProgressBudget(2U, 4U) == 64U);
+    assert(HelixPolicy_ComputeProgressBudget(4U, 10U) == 64U);
+    assert(HelixPolicy_ComputeProgressBudget(8U, 32U) == 64U);
+    assert(HelixPolicy_ComputeProgressBudget(16U, 64U) == 128U);
+    assert(HelixPolicy_ComputeProgressBudget(16U, 128U) == 256U);
+    assert(HelixPolicy_ComputeProgressBudget(16U, 256U) == 512U);
+    assert(HelixPolicy_ComputeProgressBudget(16U, 512U) == 512U);
+    assert(HelixPolicy_ComputeProgressBudget(16U, 1U) == 128U);
+    assert(HelixPolicy_ComputeProgressBudget(64U, 1U) == 512U);
+    assert(HelixPolicy_ComputeProgressBudget(UINT32_MAX, UINT32_MAX) == 512U);
+
+    // 4. Live mixed small + Humongous burst under HelixVerify (exercises live
+    //    `helix_computeProgressBudget` and post-Young proactive growth path).
+    bool savedVerify =
+        atomic_load_explicit(&helixHeap.verifyEnabled, memory_order_acquire);
+    HelixVerify_SetEnabled(&helixHeap, true);
+
+    static _Atomic(uintptr_t) test143Roots[4];
+    for (int i = 0; i < 4; i++) {
+        atomic_store_explicit(&test143Roots[i], 0U, memory_order_release);
+    }
+    HelixHeap_AddCustomRoots(&helixHeap, &test143Roots[0], &test143Roots[4]);
+
+    ArrayHeader *keepArr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, 64U, sizeof(HelixRef_t));
+    assert(keepArr != NULL);
+    atomic_store_explicit(&test143Roots[0], (uintptr_t)keepArr,
+                          memory_order_release);
+    HelixAtomicRef_t *elems = (HelixAtomicRef_t *)(keepArr + 1);
+    for (int i = 0; i < 64; i++) {
+        TestNode *n = allocNode(143000ULL + (uint64_t)i);
+        helixStoreRef(&elems[i], n);
+    }
+
+    size_t humLen = helixHeap.regionSize + (helixHeap.regionSize >> 1);
+    if (humLen > ((size_t)4U << 20)) {
+        humLen = (size_t)4U << 20;
+    }
+    for (int round = 0; round < 6; round++) {
+        ArrayHeader *hum = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, humLen, 1U);
+        assert(hum != NULL);
+        uint8_t *bytes = (uint8_t *)(hum + 1);
+        bytes[0] = (uint8_t)(0xA0U + (uint32_t)round);
+        bytes[humLen - 1U] = (uint8_t)(0x50U + (uint32_t)round);
+        atomic_store_explicit(&test143Roots[1], (uintptr_t)hum,
+                              memory_order_release);
+        for (int j = 0; j < 256; j++) {
+            (void)allocNode(143500ULL + (uint64_t)j);
+        }
+        HelixCollector_CollectYoung(&helixHeap, true);
+        ArrayHeader *humAfter =
+            (ArrayHeader *)helixLoadWideRef(&test143Roots[1]);
+        assert(humAfter != NULL);
+        uint8_t *bytesAfter = (uint8_t *)(humAfter + 1);
+        assert(bytesAfter[0] == (uint8_t)(0xA0U + (uint32_t)round));
+        assert(bytesAfter[humLen - 1U] == (uint8_t)(0x50U + (uint32_t)round));
+    }
+
+    HelixCollector_CollectOld(&helixHeap, true);
+    keepArr = (ArrayHeader *)helixLoadWideRef(&test143Roots[0]);
+    elems = (HelixAtomicRef_t *)(keepArr + 1);
+    for (int i = 0; i < 64; i++) {
+        verifyNode((TestNode *)helixLoadRef(&elems[i]),
+                   143000ULL + (uint64_t)i);
+    }
+
+    HelixVerify_SetEnabled(&helixHeap, savedVerify);
+    for (int i = 0; i < 4; i++) {
+        atomic_store_explicit(&test143Roots[i], 0U, memory_order_release);
+    }
+    HelixHeap_RemoveCustomRoots(&helixHeap, &test143Roots[0], &test143Roots[4]);
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    printf(
+        "  [Test 143] PASS (TB proactive grow, Humongous Redline 1..128 "
+        "slices, 256-core progress budget 64..512 & live burst verify OK)\n");
+}

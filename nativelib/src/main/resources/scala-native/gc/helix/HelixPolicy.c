@@ -3609,30 +3609,85 @@ uint64_t HelixPolicy_ComputeStallInclusiveTcpWorkNs(
 uint32_t HelixPolicy_ComputeRedlinePaceSlices(size_t allocBytes, uint32_t freeR,
                                               uint32_t reserveR,
                                               uint32_t consMarkPermille) {
-    // Byte-proportional Redline slow-path assist slice count in [1..32]:
-    // scales base slices in 32 KiB work units [1..16] (covering both TLAB
-    // refills 16-256 KiB and Humongous allocations >= 512 KiB without early
-    // saturation at 128 KiB), then doubles up to 32 in deep Redline
-    // (`freeR <= 1.5 * reserveR`) or high consumption-to-mark ratio
-    // (`consMark >= 750` permille). Runtime callers additionally enforce a hard
-    // 200 us per-call wall-time cap so multi-slice pacing stays TTSP-safe.
+    // Byte-proportional Redline slow-path assist slice count in [1..128]:
+    // - For <= 512 KiB (TLAB refills 16-256 KiB and sub-512 KiB allocations):
+    //   exact 32 KiB work units in [1..16] (doubled to [2..32] in deep
+    //   Redline or high consMark >= 750 permille).
+    // - For > 512 KiB (Humongous allocations 1 MiB..24.5+ MiB):
+    //   +1 base slice per 512 KiB above 512 KiB up to 64 base / 128 deep
+    //   slices, so 1000% Humongous bursts cannot bypass Redline backpressure
+    //   via early saturation at 512 KiB.
+    // Runtime callers (`HelixAssist_PaceRedlineSlowPath`) additionally enforce
+    // a hard 200 us per-call wall-time cap and TTSP/STW preemption checks so
+    // multi-slice pacing stays strictly TTSP-safe.
     uint64_t bytes64 = (uint64_t)allocBytes;
-    uint64_t units = (bytes64 <= (UINT64_MAX - 32767ULL))
-                         ? ((bytes64 + 32767ULL) >> 15)
-                         : 16ULL;
-    if (units < 1ULL) {
-        units = 1ULL;
-    } else if (units > 16ULL) {
-        units = 16ULL;
+    uint64_t units;
+    if (bytes64 <= 524288ULL) {
+        units = (bytes64 + 32767ULL) >> 15;
+        if (units < 1ULL) {
+            units = 1ULL;
+        }
+    } else {
+        uint64_t excess = bytes64 - 524288ULL;
+        uint64_t extra = (excess <= (UINT64_MAX - 524287ULL))
+                             ? ((excess + 524287ULL) >> 19)
+                             : 48ULL;
+        if (extra > 48ULL) {
+            extra = 48ULL;
+        }
+        units = 16ULL + extra;
     }
     uint64_t deepThresh = (uint64_t)reserveR + ((uint64_t)reserveR >> 1);
     bool deepOrHeavy =
         ((uint64_t)freeR <= deepThresh) || (consMarkPermille >= 750U);
     uint64_t slices = deepOrHeavy ? (units << 1) : units;
-    if (slices > 32ULL) {
-        slices = 32ULL;
+    if (slices > 128ULL) {
+        slices = 128ULL;
     }
     return (uint32_t)slices;
+}
+
+uint32_t HelixPolicy_ComputeProactiveYoungGrowStep(uint32_t committed,
+                                                   uint32_t nextSoftMax,
+                                                   size_t regionSize) {
+    // Post-Young proactive expansion step bounded to [4, 1024] regions:
+    // preserves the 256 MiB burst floor on small/medium heaps while scaling as
+    // `committed / 8` (+12.5% per Young GC, capped at 1024 regions to keep
+    // `regionLock` hold time bounded) so 1 TiB..8 TiB heaps converge in <= 8
+    // cycles under a 1000% square-wave burst instead of creeping at 4 regions.
+    if (nextSoftMax <= committed || regionSize == 0U) {
+        return 0U;
+    }
+    uint32_t want = nextSoftMax - committed;
+    uint64_t burstFloor64 =
+        HELIX_PROACTIVE_YOUNG_GROW_FLOOR_BYTES / (uint64_t)regionSize;
+    uint64_t propStep64 = (uint64_t)committed >> 3;
+    uint64_t step64 = burstFloor64 > propStep64 ? burstFloor64 : propStep64;
+    if (step64 < (uint64_t)HELIX_PROACTIVE_YOUNG_GROW_MIN_REGIONS) {
+        step64 = (uint64_t)HELIX_PROACTIVE_YOUNG_GROW_MIN_REGIONS;
+    } else if (step64 > (uint64_t)HELIX_PROACTIVE_YOUNG_GROW_MAX_REGIONS) {
+        step64 = (uint64_t)HELIX_PROACTIVE_YOUNG_GROW_MAX_REGIONS;
+    }
+    uint32_t maxStep = (uint32_t)step64;
+    return want < maxStep ? want : maxStep;
+}
+
+uint32_t HelixPolicy_ComputeProgressBudget(uint32_t activeStripes,
+                                           uint32_t effectiveProcs) {
+    // Global `reclaimProgressEpoch` forward-progress stall budget in [64..512]:
+    // preserves exact 64 on <= 32-core hosts while scaling smoothly to 512 on
+    // 256-core servers so contended mutators never falsely escalate to Full STW
+    // while concurrent GC is making steady reclaim progress, yet genuine OOM
+    // remains strictly finitely bounded.
+    uint64_t procBudget = (uint64_t)effectiveProcs * 2ULL;
+    uint64_t stripeBudget = (uint64_t)activeStripes * 8ULL;
+    uint64_t budget = procBudget > stripeBudget ? procBudget : stripeBudget;
+    if (budget < 64ULL) {
+        budget = 64ULL;
+    } else if (budget > 512ULL) {
+        budget = 512ULL;
+    }
+    return (uint32_t)budget;
 }
 
 uint32_t HelixPolicy_ComputeEffectiveOldLivePermille(

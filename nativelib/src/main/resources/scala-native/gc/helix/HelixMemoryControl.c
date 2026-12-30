@@ -3757,22 +3757,19 @@ void HelixMemoryControl_OnGcCycleEnd(HelixHeap *heap, bool isOldGc,
     // when this cycle actively raised softMaxRegions above both curSoftMax and
     // committed (Old GC already handles post-mark headroom growth inside
     // `helix_updateOldTriggerAfterMajorGC` with 2.56x -> 1.5x convergence),
-    // strictly capped at 256 MiB per step so regionLock never stalls mutators.
+    // using `HelixPolicy_ComputeProactiveYoungGrowStep` (`max(256 MiB / reg,
+    // committed / 8)` clamped to `[4, 1024]` regions) so TB-scale heaps ramp
+    // smoothly without stalling `regionLock`.
+    _Static_assert(
+        (uint64_t)HELIX_STARTUP_BURST_CAP_BYTES ==
+            HELIX_PROACTIVE_YOUNG_GROW_FLOOR_BYTES,
+        "HELIX_STARTUP_BURST_CAP_BYTES must match proactive grow floor");
     if (!isOldGc && nextSoftMax > curSoftMax && nextSoftMax > committed &&
         freeHostPm >= HELIX_GOOD_NEIGHBOR_FREE_PERMILLE &&
         !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) &&
         !atomic_load_explicit(&heap->youngGcBlocked, memory_order_acquire)) {
-        uint32_t add = nextSoftMax - committed;
-        uint64_t maxStep64 = (uint64_t)HELIX_STARTUP_BURST_CAP_BYTES /
-                             (uint64_t)heap->regionSize;
-        uint32_t maxStep =
-            maxStep64 > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)maxStep64;
-        if (maxStep < 4U) {
-            maxStep = 4U;
-        }
-        if (add > maxStep) {
-            add = maxStep;
-        }
+        uint32_t add = HelixPolicy_ComputeProactiveYoungGrowStep(
+            committed, nextSoftMax, heap->regionSize);
         if (add > 0U) {
             (void)HelixHeap_TryGrow(heap, add);
         }

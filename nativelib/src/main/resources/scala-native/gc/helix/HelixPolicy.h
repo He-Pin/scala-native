@@ -790,6 +790,17 @@ uint32_t HelixPolicy_ComputeRedlinePaceSlices(size_t allocBytes, uint32_t freeR,
                                               uint32_t reserveR,
                                               uint32_t consMarkPermille);
 
+#define HELIX_PROACTIVE_YOUNG_GROW_FLOOR_BYTES ((uint64_t)256ULL << 20)
+#define HELIX_PROACTIVE_YOUNG_GROW_MIN_REGIONS 4U
+#define HELIX_PROACTIVE_YOUNG_GROW_MAX_REGIONS 1024U
+
+uint32_t HelixPolicy_ComputeProactiveYoungGrowStep(uint32_t committed,
+                                                   uint32_t nextSoftMax,
+                                                   size_t regionSize);
+
+uint32_t HelixPolicy_ComputeProgressBudget(uint32_t activeStripes,
+                                           uint32_t effectiveProcs);
+
 #define HELIX_CLOCK_ALIGN_MIN_SHIFT 20U
 #define HELIX_CLOCK_ALIGN_PERF_SHIFT 26U
 #define HELIX_CLOCK_ALIGN_ECO_SHIFT 28U

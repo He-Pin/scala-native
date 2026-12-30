@@ -339,15 +339,15 @@ int main(void) {
     assert(HelixPolicy_ComputeMemoryPressurePermille(UINT32_MAX, UINT32_MAX, 0U,
                                                      UINT32_MAX) == 1000U);
 
-    // Byte- and consMark-proportional Redline pacing slice bounds &
-    // monotonicity.
+    // Byte- and consMark-proportional Redline pacing slice bounds,
+    // monotonicity, <=512 KiB exact parity, and >512 KiB Humongous scaling.
     size_t szA = nondet_size();
     size_t szB = nondet_size();
     uint32_t cmPm = nondet_uint32();
     uint32_t slA = HelixPolicy_ComputeRedlinePaceSlices(szA, freeR, resR, cmPm);
     uint32_t slB = HelixPolicy_ComputeRedlinePaceSlices(szB, freeR, resR, cmPm);
-    assert(slA >= 1U && slA <= 32U);
-    assert(slB >= 1U && slB <= 32U);
+    assert(slA >= 1U && slA <= 128U);
+    assert(slB >= 1U && slB <= 128U);
     if (szA <= szB) {
         assert(slA <= slB);
     }
@@ -357,6 +357,72 @@ int main(void) {
     assert(HelixPolicy_ComputeRedlinePaceSlices(524288U, 16U, 8U, 250U) == 16U);
     assert(HelixPolicy_ComputeRedlinePaceSlices(524288U, 10U, 8U, 250U) == 32U);
     assert(HelixPolicy_ComputeRedlinePaceSlices(32768U, 16U, 8U, 800U) == 2U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(1048576U, 16U, 8U, 250U) ==
+           17U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(1048576U, 10U, 8U, 250U) ==
+           34U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(4194304U, 16U, 8U, 250U) ==
+           23U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(4194304U, 10U, 8U, 250U) ==
+           46U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(16777216U, 16U, 8U, 250U) ==
+           47U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(16777216U, 10U, 8U, 250U) ==
+           94U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(25690112U, 16U, 8U, 250U) ==
+           64U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(25690112U, 10U, 8U, 250U) ==
+           128U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(SIZE_MAX, 16U, 8U, 250U) ==
+           64U);
+    assert(HelixPolicy_ComputeRedlinePaceSlices(SIZE_MAX, 10U, 8U, 250U) ==
+           128U);
+
+    // TB-scale post-Young proactive growth step bounds & exact convergence.
+    {
+        uint32_t gComm = nondet_uint32();
+        uint32_t gNext = nondet_uint32();
+        size_t gRegSz = (size_t)1U << (nondet_uint32() % 28U);
+        uint32_t gStep =
+            HelixPolicy_ComputeProactiveYoungGrowStep(gComm, gNext, gRegSz);
+        assert(gStep <= HELIX_PROACTIVE_YOUNG_GROW_MAX_REGIONS);
+        if (gNext <= gComm) {
+            assert(gStep == 0U);
+        } else {
+            assert(gStep >= 1U && gStep <= (gNext - gComm));
+        }
+        assert(HelixPolicy_ComputeProactiveYoungGrowStep(gComm, gNext, 0U) ==
+               0U);
+        assert(HelixPolicy_ComputeProactiveYoungGrowStep(
+                   256U, 1024U, (size_t)1U << 20) == 256U);
+        assert(HelixPolicy_ComputeProactiveYoungGrowStep(
+                   4096U, 8192U, (size_t)128U << 20) == 512U);
+        assert(HelixPolicy_ComputeProactiveYoungGrowStep(
+                   16384U, 32768U, (size_t)128U << 20) == 1024U);
+    }
+
+    // 256-core reclaimProgressEpoch stall progress budget bounds &
+    // monotonicity.
+    {
+        uint32_t pbS1 = nondet_uint32();
+        uint32_t pbS2 = nondet_uint32();
+        uint32_t pbP1 = nondet_uint32();
+        uint32_t pbP2 = nondet_uint32();
+        uint32_t pb1 = HelixPolicy_ComputeProgressBudget(pbS1, pbP1);
+        uint32_t pb2 = HelixPolicy_ComputeProgressBudget(pbS2, pbP2);
+        assert(pb1 >= 64U && pb1 <= 512U);
+        assert(pb2 >= 64U && pb2 <= 512U);
+        if (pbS1 <= pbS2 && pbP1 <= pbP2) {
+            assert(pb1 <= pb2);
+        }
+        assert(HelixPolicy_ComputeProgressBudget(1U, 1U) == 64U);
+        assert(HelixPolicy_ComputeProgressBudget(8U, 32U) == 64U);
+        assert(HelixPolicy_ComputeProgressBudget(16U, 64U) == 128U);
+        assert(HelixPolicy_ComputeProgressBudget(16U, 128U) == 256U);
+        assert(HelixPolicy_ComputeProgressBudget(16U, 256U) == 512U);
+        assert(HelixPolicy_ComputeProgressBudget(UINT32_MAX, UINT32_MAX) ==
+               512U);
+    }
 
     uint32_t csetCapRed = HelixPolicy_ComputeElasticYoungCSetCap(
         HELIX_PRESSURE_REDLINE, freeR, resR, targetPm);

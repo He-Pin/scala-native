@@ -775,8 +775,8 @@ uint32_t HelixAssist_PaceRedlineSlowPath(HelixHeap *heap, uint32_t maxSlices) {
             GC_MutatorThreadState_Managed) {
         return 0U;
     }
-    if (maxSlices > 32U) {
-        maxSlices = 32U;
+    if (maxSlices > 128U) {
+        maxSlices = 128U;
     }
     const uint64_t paceStartNs = Time_current_nanos();
     const uint64_t paceTimeBudgetNs = 200000ULL; // 200 us hard TTSP-safe cap

@@ -553,6 +553,7 @@ void test_linux_psi_cloud_pressure_sensing_and_thp_gating(void);
 void test_live_container_cpu_bidirectional_scaling(void);
 void test_crdt_non_old_filter_and_overflow_build_rset(void);
 void test_old_group_snap_1c_anti_snowball(void);
+void test_1000pct_pulse_tb_grow_humongous_redline_and_256c_budget(void);
 
 typedef struct HelixTestMockFrame {
     size_t pc;
