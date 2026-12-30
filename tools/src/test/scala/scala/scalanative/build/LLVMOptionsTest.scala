@@ -920,7 +920,7 @@ class LLVMOptionsTest {
             .exists(_.startsWith("-fpass-plugin="))
         )
       }
-      implicit val noLtoIrCfg: Config = ltoCfg.withCompilerConfig(
+      val noLtoIrCfg: Config = ltoCfg.withCompilerConfig(
         _.withLTO(LTO.None)
       )
       assertEquals(
