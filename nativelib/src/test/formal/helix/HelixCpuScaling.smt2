@@ -256,3 +256,143 @@
 (echo "GateA_LegacyInteger_0_25c_4x_Distortion_Witness (expect sat):")
 (check-sat)
 (pop)
+
+; =============================================================================
+; Law 0c & Law 8b: Linux PSI Cloud CPU/Memory Pressure & Stall-Inclusive TCP
+; (Exact integer mirror of HelixMemoryControl.c & HelixPolicy.c)
+; =============================================================================
+
+(define-fun max_int ((a Int) (b Int)) Int (ite (> a b) a b))
+
+; Law 0c: Linux CPU PSI deadband (150 permille) & 750 permille penalty cap
+(define-fun cpu_psi_pen ((psiSome Int)) Int
+  (ite (<= psiSome 150)
+       0
+       (let ((p (- psiSome 150)))
+         (ite (> p 750) 750 p))))
+
+; Combined oversubscription penalty via associative max (no CFS double-count)
+(define-fun oversub_pen_max ((cfs Int) (steal Int) (psiSome Int) (starve Int)) Int
+  (let ((cs (max_int steal (cpu_psi_pen psiSome))))
+    (let ((raw (max_int cfs (max_int cs starve))))
+      (clamp_pen raw))))
+
+; Law 8b: Linux Memory PSI free-RAM capping & early THP/pretouch suppression
+(define-fun apply_mem_psi ((rawFree Int) (memSome Int) (memFull Int)) Int
+  (let ((eff (ite (> rawFree 1000) 1000 (ite (< rawFree 0) 0 rawFree))))
+    (ite (>= memFull 100)
+         0
+         (ite (or (>= memFull 20) (>= memSome 250))
+              (ite (> eff 80) 80 eff)
+              (ite (>= memSome 100)
+                   (ite (> eff 200) 200 eff)
+                   eff)))))
+
+(define-fun suppress_thp_psi ((memSome Int) (memFull Int)) Bool
+  (or (>= memSome 50) (>= memFull 10)))
+
+; Stall-inclusive TCP work (HelixPolicy_ComputeStallInclusiveTcpWorkNs)
+(define-fun stall_tcp_work ((dGc Int) (dStall Int) (muts Int) (m Int)) Int
+  (ite (<= dStall 0)
+       dGc
+       (let ((mc (clamp_milli m))
+             (mutc (ite (< muts 1) 1 (ite (> muts 64) 64 muts))))
+         (let ((mutMilli (* mutc 1000)))
+           (let ((scaled (ite (<= mutMilli mc)
+                              dStall
+                              (div (* dStall mc) mutMilli))))
+             (+ dGc scaled))))))
+
+; --- Theorem 8 (Law 0c): CPU PSI deadband, cap, monotonicity & max idempotency ---
+(push)
+(declare-const p1 Int)
+(declare-const p2 Int)
+(declare-const cfs Int)
+(declare-const steal Int)
+(declare-const starve Int)
+(assert (<= 0 p1))
+(assert (<= p1 p2))
+(assert (<= 0 cfs))
+(assert (<= cfs 750))
+(assert (<= 0 steal))
+(assert (<= steal 750))
+(assert (<= 0 starve))
+(assert (<= starve 750))
+(assert (not (and
+  (>= (cpu_psi_pen p1) 0)
+  (<= (cpu_psi_pen p1) 750)
+  (=> (<= p1 150) (= (cpu_psi_pen p1) 0))
+  (<= (cpu_psi_pen p1) (cpu_psi_pen p2))
+  ; Associative max idempotency: when CFS throttling already equals CPU PSI
+  ; penalty (overlapping cgroup v2 cpu.pressure accounting), combined penalty
+  ; never exceeds `cfs` (zero double-counting).
+  (=> (and (= steal 0) (= starve 0) (<= (cpu_psi_pen p1) cfs))
+      (= (oversub_pen_max cfs steal p1 starve) cfs)))))
+(echo "T8_Law0c_CpuPsi_Deadband_And_ZeroDoubleCount (expect unsat):")
+(check-sat)
+(pop)
+
+; --- Theorem 9 (Law 8b): Memory PSI free-RAM bounds, Good-Neighbor & THP gate ---
+(push)
+(declare-const raw1 Int)
+(declare-const raw2 Int)
+(declare-const s1 Int)
+(declare-const s2 Int)
+(declare-const f1 Int)
+(declare-const f2 Int)
+(assert (<= 0 raw1)) (assert (<= raw1 raw2)) (assert (<= raw2 1000))
+(assert (<= 0 s1)) (assert (<= s1 s2)) (assert (<= s2 1000))
+(assert (<= 0 f1)) (assert (<= f1 f2)) (assert (<= f2 1000))
+(assert (not (and
+  (<= 0 (apply_mem_psi raw1 s1 f1))
+  (<= (apply_mem_psi raw1 s1 f1) raw1)
+  ; Monotonic in rawFree and anti-monotonic in memSome / memFull
+  (<= (apply_mem_psi raw1 s1 f1) (apply_mem_psi raw2 s1 f1))
+  (<= (apply_mem_psi raw1 s2 f2) (apply_mem_psi raw1 s1 f1))
+  ; High memory PSI forces Good-Neighbor backoff (< 120) and suppresses THP
+  (=> (or (>= s1 250) (>= f1 20))
+      (and (< (apply_mem_psi raw1 s1 f1) 120)
+           (suppress_thp_psi s1 f1)))
+  ; Critical full PSI forces 0 free
+  (=> (>= f1 100) (= (apply_mem_psi raw1 s1 f1) 0))
+  ; Quiet host (< 50 some and < 10 full) leaves rawFree untouched & allows THP
+  (=> (and (< s1 50) (< f1 10))
+      (and (= (apply_mem_psi raw1 s1 f1) raw1)
+           (not (suppress_thp_psi s1 f1)))))))
+(echo "T9_Law8b_MemoryPsi_Capping_And_ThpSuppression (expect unsat):")
+(check-sat)
+(pop)
+
+; --- Theorem 10 (Stall-Inclusive TCP): Dimensional exactness & monotonicity ---
+(push)
+(declare-const dGc Int)
+(declare-const dStall Int)
+(declare-const muts Int)
+(declare-const m1 Int)
+(declare-const m2 Int)
+(assert (>= dGc 0))
+(assert (>= dStall 0))
+(assert (>= muts 1)) (assert (<= muts 64))
+(assert (<= 50 m1)) (assert (<= m1 m2)) (assert (<= m2 64000))
+(assert (not (and
+  (>= (stall_tcp_work dGc dStall muts m1) dGc)
+  (<= (stall_tcp_work dGc dStall muts m1) (+ dGc dStall))
+  (<= (stall_tcp_work dGc dStall muts m1) (stall_tcp_work dGc dStall muts m2))
+  ; Multi-core unoversubscribed exact identity: muts*1000 <= m => scaled = dStall
+  (=> (<= (* muts 1000) m1) (= (stall_tcp_work dGc dStall muts m1) (+ dGc dStall)))
+  ; Fractional 0.25c 1-mutator exact scaling: 100ms stall maps to 25ms CPU work
+  (= (stall_tcp_work 0 100000000 1 250) 25000000))))
+(echo "T10_StallInclusiveTcp_Exact_And_Monotonic (expect unsat):")
+(check-sat)
+(pop)
+
+; --- Gate A Witness 2: Naive sum(cfs + cpuPsiPen) double-counts CFS stall ---
+(push)
+(declare-const cfs Int)
+(declare-const psiSome Int)
+(assert (= cfs 300))
+(assert (= psiSome 450)) ; cpu_psi_pen = 300 (same 30% CFS throttling)
+(assert (> (+ cfs (cpu_psi_pen psiSome)) (oversub_pen_max cfs 0 psiSome 0)))
+(echo "GateA_CpuPsi_NaiveSum_DoubleCount_Witness (expect sat):")
+(check-sat)
+(pop)
