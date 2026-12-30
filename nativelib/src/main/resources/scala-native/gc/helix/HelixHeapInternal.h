@@ -460,4 +460,8 @@ HELIX_INTERNAL void helix_releaseHeldFreeRegionSTW(HelixHeap *heap,
 // Allocation stall backoff helper (HelixAlloc.c).
 HELIX_INTERNAL void helix_waitBgProgressSlice(HelixHeap *heap, uint64_t waitNs);
 
+// Strict 64-bit unsigned integer env parser (HelixHeap.c).
+HELIX_INTERNAL uint64_t helix_parseUint64EnvOrDefault(const char *envName,
+                                                      uint64_t defaultVal);
+
 #endif // HELIX_HEAP_INTERNAL_H

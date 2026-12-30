@@ -219,6 +219,19 @@ sealed trait GarbageCollectorConfig {
    */
   def syncWarningInterval: Option[FiniteDuration]
 
+  /** Maximum cumulative wall-clock time an allocation slow path waits for
+   *  concurrent garbage collection before shedding with a recoverable
+   *  stall-timeout `OutOfMemoryError`, in whole milliseconds. `Duration.Zero`
+   *  waits without a wall-clock cap.
+   *
+   *  Environment variable: `GC_HELIX_MAX_ALLOC_STALL_MS`
+   *
+   *  Supported by: Helix
+   *
+   *  Default: `Duration.Zero` (unbounded wait)
+   */
+  def maxAllocStall: Option[FiniteDuration]
+
   /** Verbosity of the garbage collector log.
    *
    *  Environment variable: `SCALANATIVE_GC_LOG_LEVEL`
@@ -299,6 +312,7 @@ sealed trait GarbageCollectorConfig {
   def withMaxFreeRatio(value: Double): GarbageCollectorConfig
   def withSyncTimeout(value: FiniteDuration): GarbageCollectorConfig
   def withSyncWarningInterval(value: FiniteDuration): GarbageCollectorConfig
+  def withMaxAllocStall(value: FiniteDuration): GarbageCollectorConfig
   def withLogLevel(value: LogLevel): GarbageCollectorConfig
   def withLogFile(value: Path): GarbageCollectorConfig
   def withStatsFile(value: Path): GarbageCollectorConfig
@@ -426,6 +440,7 @@ object GarbageCollectorConfig {
       maxFreeRatio: Option[Double] = None,
       syncTimeout: Option[FiniteDuration] = None,
       syncWarningInterval: Option[FiniteDuration] = None,
+      maxAllocStall: Option[FiniteDuration] = None,
       logLevel: Option[LogLevel] = None,
       logFile: Option[Path] = None,
       statsFile: Option[Path] = None,
@@ -448,6 +463,7 @@ object GarbageCollectorConfig {
     def withMaxFreeRatio(value: Double): GarbageCollectorConfig = copy(maxFreeRatio = Some(value))
     def withSyncTimeout(value: FiniteDuration): GarbageCollectorConfig = copy(syncTimeout = Some(value))
     def withSyncWarningInterval(value: FiniteDuration): GarbageCollectorConfig = copy(syncWarningInterval = Some(value))
+    def withMaxAllocStall(value: FiniteDuration): GarbageCollectorConfig = copy(maxAllocStall = Some(value))
     def withLogLevel(value: LogLevel): GarbageCollectorConfig = copy(logLevel = Some(value))
     def withLogFile(value: Path): GarbageCollectorConfig = copy(logFile = Some(value))
     def withStatsFile(value: Path): GarbageCollectorConfig = copy(statsFile = Some(value))
@@ -1114,6 +1130,19 @@ object GarbageCollectorConfig {
       validate = wholeMillis(allowZero = false)
     )
 
+    val maxAllocStall = new Setting[FiniteDuration](
+      name = "maxAllocStall",
+      envVar = Some("GC_HELIX_MAX_ALLOC_STALL_MS"),
+      define = Some("MAX_ALLOC_STALL_MS"),
+      supportedBy = Set(GC.helix),
+      default = None,
+      get = _.maxAllocStall,
+      set = (c, v) => edit(c)(_.copy(maxAllocStall = v)),
+      parse = parseMillis,
+      encode = encodeMillis,
+      validate = wholeMillis(allowZero = true)
+    )
+
     val logLevel = new Setting[LogLevel](
       name = "logLevel",
       envVar = Some("SCALANATIVE_GC_LOG_LEVEL"),
@@ -1215,6 +1244,7 @@ object GarbageCollectorConfig {
       maxFreeRatio,
       syncTimeout,
       syncWarningInterval,
+      maxAllocStall,
       logLevel,
       logFile,
       statsFile,

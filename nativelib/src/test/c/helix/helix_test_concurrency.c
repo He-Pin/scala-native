@@ -2920,7 +2920,7 @@ NOINLINE void test_large_crosscard_old_array_and_crdt_race(void) {
         populated++;
     }
 
-    uint64_t t0 = Time_current_nanos();
+    volatile uint64_t t0 = Time_current_nanos();
     HelixCollector_CollectYoung(&helixHeap, true);
     HelixCollector_CollectOld(&helixHeap, true);
     arr = (ArrayHeader *)atomic_load(&tRegBigArrRoot);
@@ -5688,8 +5688,7 @@ NOINLINE void test_alloc_stall_telemetry_and_async_old_handoff(void) {
     uint64_t partial3[3] = {0ULL, 0ULL, 0ULL};
     assert(scalanative_GC_get_alloc_stall_summary(partial3, 3U));
     assert(scalanative_GC_get_alloc_stall_summary(summary10, 10U));
-    assert(summary10[7] == 0ULL && summary10[8] == 0ULL &&
-           summary10[9] == 0ULL);
+    assert(summary10[8] == 0ULL && summary10[9] == 0ULL);
     const uint64_t baseStalls = summary10[0];
     const uint64_t baseWallNs = summary10[1];
 
@@ -7302,4 +7301,704 @@ NOINLINE void test_dead_special_cycles_and_deferred_roots(void) {
     scrubStackFrame();
     assert(HelixCollector_CollectOld(&helixHeap, true));
     printf("  PASS (%u of %u dead blobs left)\n", left, DEFERRED_TEST_CYCLES);
+}
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct DelayedOldReleaseArg {
+    uint32_t holdMs;
+    _Atomic(uintptr_t) *holderRoot;
+    size_t blobCount;
+    atomic_bool started;
+} DelayedOldReleaseArg;
+
+static void *delayedOldReleaseHelper(void *raw) {
+    DelayedOldReleaseArg *arg = (DelayedOldReleaseArg *)raw;
+    atomic_store_explicit(&helixHeap.oldGcActive, true, memory_order_release);
+    atomic_store_explicit(&helixHeap.youngGcBlocked, true,
+                          memory_order_release);
+    atomic_store_explicit(&arg->started, true, memory_order_release);
+    usleep((useconds_t)(arg->holdMs * 1000U));
+    if (arg->holderRoot != NULL && arg->blobCount > 0U) {
+        unlinkHalfHumongousForStallTest(arg->holderRoot, arg->blobCount);
+    }
+    atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.oldGcActive, false, memory_order_release);
+    HelixHeap_NotifyGcProgress(&helixHeap);
+    return NULL;
+}
+
+typedef struct StallStormWorkerArg {
+    atomic_int *readyCount;
+    atomic_bool *goFlag;
+    atomic_int *timeoutCaughtCount;
+    atomic_int *fallbackCount;
+} StallStormWorkerArg;
+
+static void *stallStormWorkerMain(void *raw) {
+    StallStormWorkerArg *arg = (StallStormWorkerArg *)raw;
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    atomic_fetch_add_explicit(arg->readyCount, 1, memory_order_acq_rel);
+    while (!atomic_load_explicit(arg->goFlag, memory_order_acquire)) {
+        scalanative_GC_yield();
+        Helix_MicroYield();
+    }
+    jmp_buf jb;
+    oomCatchBuf = &jb;
+    oomCaughtError = NULL;
+    oomCaughtWasFallback = false;
+    oomCaughtWasStallTimeout = false;
+    if (setjmp(jb) == 0) {
+        // Request a 3-region Humongous array while heap has < 3 contiguous
+        // non-reserve regions and Old GC is held active.
+        const size_t humBytes = (size_t)helixHeap.regionSize * 2U + 4096U;
+        (void)scalanative_GC_alloc_array(byteArrayRtti, humBytes, 1U);
+        assert(!"Expected stall-timeout OutOfMemoryError under storm");
+    } else {
+        assert(oomCaughtWasStallTimeout);
+        atomic_fetch_add_explicit(arg->timeoutCaughtCount, 1,
+                                  memory_order_acq_rel);
+        if (oomCaughtWasFallback) {
+            atomic_fetch_add_explicit(arg->fallbackCount, 1,
+                                      memory_order_acq_rel);
+        }
+    }
+    oomCatchBuf = NULL;
+    return NULL;
+}
+static void exhaustEmergencyTlabDuringOomCallback(void) {
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    if (self->tlab.regionId != UINT32_MAX) {
+        HelixRegion *er = &helixHeap.regions[self->tlab.regionId];
+        uintptr_t end =
+            HelixRegion_End(helixHeap.heapBase, helixHeap.regionShift, er->id);
+        atomic_store_explicit(&er->top, end, memory_order_release);
+    }
+    self->tlab.cursor = self->tlab.limit;
+    self->tlabSampleEnd = 0U;
+    // Triggers a reentrant slow-path stall while constructing the OOM object:
+    // must bail out in 0ms to the original-kind fallback singleton instead of
+    // waiting maxAllocStallNs (5000ms) or escalating to Full STW!
+    (void)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+}
+
+static void secondAllocInEmergencyTlabCallback(void) {
+    // Simulates StackTrace.currentRawStackTrace() allocating a second buffer
+    // inside the emergency TLAB even when nocacheEnabled = true.
+    void *traceBuf = scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+    assert(traceBuf != NULL);
+}
+
+static NOINLINE size_t saturateHeapToReserveFloor(_Atomic(uintptr_t) *roots,
+                                                  size_t curCount, size_t cap,
+                                                  size_t oneRegBytes) {
+    while (curCount < cap &&
+           HelixHeap_HasContiguousFreeRunEx(&helixHeap, 1U, false)) {
+        HelixRegion *reg =
+            HelixHeap_AllocHumongousRegionsEx(&helixHeap, 1U, false);
+        if (reg == NULL) {
+            break;
+        }
+        uintptr_t base = HelixRegion_Base(helixHeap.heapBase,
+                                          helixHeap.regionShift, reg->id);
+        Object *obj = (Object *)base;
+        Object_SetRtti(obj, byteArrayRtti);
+        ArrayHeader_SetDimensions((ArrayHeader *)obj, (int32_t)oneRegBytes, 1);
+        HelixBitmap_SetAtomic(&helixHeap.allocBitmap,
+                              HelixHeap_GranuleIndex(&helixHeap, base));
+        atomic_store_explicit(&roots[curCount], base, memory_order_release);
+        curCount++;
+    }
+    return curCount;
+}
+#endif
+
+void test_reactive_alloc_stall_timeout_deadline_and_self_healing(void) {
+    printf("[Test 135] Reactive Allocation-Stall Timeout, Request Deadline "
+           "Auto-Disarm, Reentrant OOM Guard, Exemptions & Self-Healing...\n");
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    quiesceBgGcEnd();
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    HelixHeap_RefillEmergencyReserve(&helixHeap);
+
+    // 0. Strict 64-bit GC_HELIX_MAX_ALLOC_STALL_MS env parser (no negative
+    //    strtoull wrap, no trailing-junk acceptance, no 32-bit/LLP64 long
+    //    truncation above INT32_MAX).
+    {
+        const char *kEnv = "GC_HELIX_TEST_UINT64_ENV";
+        unsetenv(kEnv);
+        assert(helix_parseUint64EnvOrDefault(kEnv, 3000ULL) == 3000ULL);
+        setenv(kEnv, "-1", 1);
+        assert(helix_parseUint64EnvOrDefault(kEnv, 3000ULL) == 3000ULL);
+        setenv(kEnv, "abc", 1);
+        assert(helix_parseUint64EnvOrDefault(kEnv, 3000ULL) == 3000ULL);
+        setenv(kEnv, "3000ms", 1);
+        assert(helix_parseUint64EnvOrDefault(kEnv, 3000ULL) == 3000ULL);
+        setenv(kEnv, "99999999999999999999999999999", 1);
+        assert(helix_parseUint64EnvOrDefault(kEnv, 3000ULL) == 3000ULL);
+        setenv(kEnv, " 5000000000 ", 1); // > INT32_MAX (2,147,483,647)
+        assert(helix_parseUint64EnvOrDefault(kEnv, 3000ULL) == 5000000000ULL);
+        setenv(kEnv, "+2500", 1);
+        assert(helix_parseUint64EnvOrDefault(kEnv, 3000ULL) == 2500ULL);
+        unsetenv(kEnv);
+    }
+
+    // 1. Packed deadline + exemption VirtualThread swap isolation.
+    assert(scalanative_GC_get_alloc_deadline_ns() == 0ULL);
+    assert(!scalanative_GC_is_alloc_stall_exempt());
+    uint64_t armedD1 = scalanative_GC_set_alloc_timeout_ns(3000000000ULL);
+    assert(armedD1 > 0ULL);
+    assert(scalanative_GC_get_alloc_deadline_ns() == armedD1);
+    assert(!scalanative_GC_is_alloc_stall_exempt());
+
+    uint64_t vt1Ctx = scalanative_GC_swap_alloc_deadline_context(0ULL);
+    assert(scalanative_GC_get_alloc_deadline_ns() == 0ULL);
+    assert(!scalanative_GC_is_alloc_stall_exempt());
+
+    scalanative_GC_set_alloc_stall_exempt(true);
+    assert(scalanative_GC_is_alloc_stall_exempt());
+    uint64_t vt2Ctx = scalanative_GC_swap_alloc_deadline_context(vt1Ctx);
+    assert(scalanative_GC_get_alloc_deadline_ns() == armedD1);
+    assert(!scalanative_GC_is_alloc_stall_exempt());
+
+    (void)scalanative_GC_swap_alloc_deadline_context(vt2Ctx);
+    assert(scalanative_GC_get_alloc_deadline_ns() == 0ULL);
+    assert(scalanative_GC_is_alloc_stall_exempt());
+    (void)scalanative_GC_swap_alloc_deadline_context(0ULL);
+    assert(!scalanative_GC_is_alloc_stall_exempt());
+
+    // 2. Healthy heap with ample free headroom MUST NOT throw false OOM even
+    //    when a request deadline is already expired (no stall, no Redline).
+    scalanative_GC_set_alloc_deadline_ns(1ULL);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    TestNode *healthyObj =
+        (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+    assert(healthyObj != NULL);
+    assert(scalanative_GC_get_alloc_deadline_ns() == 1ULL);
+    scalanative_GC_set_alloc_deadline_ns(0ULL);
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    const char *tmpDir = getenv("TMPDIR");
+    if (tmpDir == NULL || tmpDir[0] == '\0') {
+        tmpDir = "target/Debug";
+    }
+    char hprofGuardPath[512];
+    snprintf(hprofGuardPath, sizeof(hprofGuardPath),
+             "%s/helix_no_dump_on_stall_timeout_%lu.hprof", tmpDir,
+             (unsigned long)process_getid());
+    remove(hprofGuardPath);
+    setenv("GC_HELIX_DUMP_ON_OOM", hprofGuardPath, 1);
+    unsetenv("GC_HELIX_DUMP_FLAGS");
+
+    static _Atomic(uintptr_t) satRoot = 0;
+    static _Atomic(uintptr_t) fillYoungRoots[256];
+    memset((void *)fillYoungRoots, 0, sizeof(fillYoungRoots));
+    scalanative_GC_add_roots(&satRoot, &satRoot + 1);
+    scalanative_GC_add_roots((void *)fillYoungRoots,
+                             (void *)(fillYoungRoots + 256));
+
+    quiesceBgGcBegin();
+    uint32_t savedOldMin = atomic_load_explicit(&helixHeap.oldTriggerMinRegions,
+                                                memory_order_acquire);
+    atomic_store_explicit(&helixHeap.oldTriggerMinRegions, helixHeap.maxRegions,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    quiesceBgGcEnd();
+
+    // Fill heap down to reserve floor using 1-region Humongous byte arrays so
+    // Small, RawPtrBox, Pinned, and 3-region Humongous slow paths all miss
+    // `hasFreeRegionsForMutator`.
+    const size_t oneRegBytes = helixHeap.regionSize - sizeof(ArrayHeader) - 64U;
+    size_t satCount =
+        saturateHeapToReserveFloor(fillYoungRoots, 0U, 256U, oneRegBytes);
+    scrubStackFrame();
+    assert(satCount >= 16U);
+    while (
+        atomic_load_explicit(&helixHeap.youngGcActive, memory_order_acquire) ||
+        atomic_load_explicit(&helixHeap.bgYoungRunning, memory_order_acquire) ||
+        atomic_load_explicit(&helixHeap.oldGcActive, memory_order_acquire) ||
+        atomic_load_explicit(&helixHeap.bgOldRunning, memory_order_acquire)) {
+        scalanative_GC_yield();
+        usleep(1000);
+    }
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    HelixActivePool_ResetSlots(&helixHeap.activePinnedPool);
+    HelixActivePool_ResetSlots(&helixHeap.activeRawPtrPool);
+    helixHeap.recycledGapCount = 0U;
+    atomic_store_explicit(&helixHeap.recycledGapBytes, 0U,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.recycledGapHint, 0U, memory_order_release);
+    quiesceBgGcEnd();
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    assert(!HelixHeap_HasContiguousFreeRunEx(&helixHeap, 1U, false));
+
+    uint64_t snapBefore[8] = {0};
+    assert(scalanative_GC_get_alloc_stall_summary(snapBefore, 8U));
+    const uint64_t baseTimeouts = snapBefore[7];
+    const uint64_t fullBefore =
+        atomic_load_explicit(&helixHeap.fullGcCount, memory_order_acquire);
+
+    // Hold concurrent Old GC active (with youngGcBlocked = true) so any slow
+    // allocation stalls in the `oActive` wait loop rather than running STW GC.
+    atomic_store_explicit(&helixHeap.oldGcActive, true, memory_order_release);
+    atomic_store_explicit(&helixHeap.youngGcBlocked, true,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.maxAllocStallNs, 25000000ULL,
+                          memory_order_release); // 25 ms
+
+    // 3a. Small TLAB stall timeout: bounded wait, zero Full STW, zero HPROF.
+    {
+        jmp_buf jb;
+        oomCatchBuf = &jb;
+        oomCaughtWasStallTimeout = false;
+        volatile uint64_t t0 = Time_current_nanos();
+        if (setjmp(jb) == 0) {
+            (void)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+            assert(!"Small alloc should shed after 25ms stall timeout");
+        } else {
+            uint64_t dtMs = (Time_current_nanos() - t0) / 1000000ULL;
+            assert(oomCaughtWasStallTimeout);
+            assert(dtMs >= 15ULL && dtMs < 1500ULL);
+        }
+        oomCatchBuf = NULL;
+    }
+    assert(atomic_load_explicit(&helixHeap.fullGcCount, memory_order_acquire) ==
+           fullBefore);
+    assert(!atomic_load_explicit(&helixHeap.oomHprofDumpTaken,
+                                 memory_order_acquire));
+    FILE *hf = fopen(hprofGuardPath, "rb");
+    assert(hf == NULL);
+    assert(atomic_load_explicit(&helixHeap.stalledMutators,
+                                memory_order_acquire) == 0ULL);
+    assert(currentMutatorThread->activeSlowAllocDeadlineNs == 0ULL);
+
+    // 3b. Nested RawPtrBox slow path shares a single 25ms budget (no 2x wait).
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeRawPtrPool);
+    {
+        jmp_buf jb;
+        oomCatchBuf = &jb;
+        oomCaughtWasStallTimeout = false;
+        volatile uint64_t t0 = Time_current_nanos();
+        if (setjmp(jb) == 0) {
+            (void)scalanative_GC_helix_alloc_raw_ptr_box(nodeRtti, 32U);
+            assert(!"RawPtrBox alloc should shed after single 25ms budget");
+        } else {
+            uint64_t dtMs = (Time_current_nanos() - t0) / 1000000ULL;
+            assert(oomCaughtWasStallTimeout);
+            assert(dtMs >= 15ULL && dtMs < 1500ULL);
+        }
+        oomCatchBuf = NULL;
+    }
+
+    // 3c. Pinned & Humongous slow-path stall timeouts.
+    HelixActivePool_ResetSlots(&helixHeap.activePinnedPool);
+    {
+        jmp_buf jb;
+        oomCatchBuf = &jb;
+        oomCaughtWasStallTimeout = false;
+        if (setjmp(jb) == 0) {
+            (void)scalanative_GC_helix_alloc_pinned(nodeRtti, 32U);
+            assert(!"Pinned alloc should shed after 25ms stall timeout");
+        } else {
+            assert(oomCaughtWasStallTimeout);
+        }
+        oomCatchBuf = NULL;
+    }
+
+    // 4. Request-scoped deadline 0ms Redline shed + One-Shot Auto-Disarm
+    //    (verifying catch/finally allocations never double-fault!).
+    atomic_store_explicit(&helixHeap.maxAllocStallNs, 0ULL,
+                          memory_order_release);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    scalanative_GC_set_alloc_deadline_ns(1ULL); // already expired
+    {
+        jmp_buf jb;
+        oomCatchBuf = &jb;
+        oomCaughtWasStallTimeout = false;
+        volatile uint64_t t0 = Time_current_nanos();
+        if (setjmp(jb) == 0) {
+            (void)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+            assert(
+                !"Expired request deadline in Redline must shed immediately");
+        } else {
+            uint64_t dtMs = (Time_current_nanos() - t0) / 1000000ULL;
+            assert(oomCaughtWasStallTimeout);
+            assert(dtMs < 500ULL);
+            // Auto-disarmed before unwinding!
+            assert(scalanative_GC_get_alloc_deadline_ns() == 0ULL);
+        }
+        oomCatchBuf = NULL;
+    }
+
+    // 5. Concurrent 6-thread stall-timeout storm (testing both
+    // emergency-reserve
+    //    winner and zero-alloc preallocated fallback losers without deadlock).
+    atomic_store_explicit(&helixHeap.maxAllocStallNs, 20000000ULL,
+                          memory_order_release);
+    {
+        enum { kStormThreads = 6 };
+        pthread_t threads[kStormThreads];
+        atomic_int readyCount = 0;
+        atomic_bool goFlag = false;
+        atomic_int timeoutCaughtCount = 0;
+        atomic_int fallbackCount = 0;
+        StallStormWorkerArg sArg = {
+            .readyCount = &readyCount,
+            .goFlag = &goFlag,
+            .timeoutCaughtCount = &timeoutCaughtCount,
+            .fallbackCount = &fallbackCount,
+        };
+        for (int i = 0; i < kStormThreads; i++) {
+            assert(scalanative_GC_pthread_create(
+                       &threads[i], NULL, stallStormWorkerMain, &sArg) == 0);
+        }
+        while (atomic_load_explicit(&readyCount, memory_order_acquire) <
+               kStormThreads) {
+            scalanative_GC_yield();
+            usleep(500);
+        }
+        atomic_store_explicit(&goFlag, true, memory_order_release);
+        scalanative_GC_set_mutator_thread_state(
+            GC_MutatorThreadState_Unmanaged);
+        for (int i = 0; i < kStormThreads; i++) {
+            pthread_join(threads[i], NULL);
+        }
+        scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+        assert(atomic_load_explicit(&timeoutCaughtCount,
+                                    memory_order_acquire) == kStormThreads);
+        // At most 1 thread can claim the single emergencyRegionId before GC
+        // refills it; the remaining >= 5 threads must cleanly throw the
+        // preallocated zero-alloc stall-timeout fallback singleton!
+        assert(atomic_load_explicit(&fallbackCount, memory_order_acquire) >=
+               (kStormThreads - 1));
+    }
+    assert(atomic_load_explicit(&helixHeap.stalledMutators,
+                                memory_order_acquire) == 0ULL);
+
+    atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.oldGcActive, false, memory_order_release);
+
+    // 5b. Explicit `GC_HELIX_DUMP_FLAGS=live,stall_timeout` opt-in allows HPROF
+    //     on stall timeout when explicitly requested by an operator.
+    setenv("GC_HELIX_DUMP_FLAGS", "live,stall_timeout", 1);
+    atomic_store_explicit(&helixHeap.oldGcActive, true, memory_order_release);
+    atomic_store_explicit(&helixHeap.youngGcBlocked, true,
+                          memory_order_release);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    scalanative_GC_set_alloc_deadline_ns(1ULL);
+    {
+        jmp_buf jb;
+        oomCatchBuf = &jb;
+        oomCaughtWasStallTimeout = false;
+        if (setjmp(jb) == 0) {
+            (void)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+            assert(!"Opt-in stall_timeout HPROF test must shed");
+        } else {
+            assert(oomCaughtWasStallTimeout);
+        }
+        oomCatchBuf = NULL;
+    }
+    atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.oldGcActive, false, memory_order_release);
+    assert(atomic_load_explicit(&helixHeap.oomHprofDumpTaken,
+                                memory_order_acquire));
+    {
+        FILE *optHf = fopen(hprofGuardPath, "rb");
+        assert(optHf != NULL);
+        fclose(optHf);
+        remove(hprofGuardPath);
+    }
+    atomic_store_explicit(&helixHeap.oomHprofDumpTaken, false,
+                          memory_order_release);
+    unsetenv("GC_HELIX_DUMP_FLAGS");
+
+    // 5c. Telemetry 1-to-1 monotonicity across 0ms Redline sheds + Reentrant
+    //     Emergency TLAB Overflow & Nocache Emergency TLAB Preservation +
+    //     RawPtrBox Open Young TLAB Fallback.
+    {
+        uint64_t snapPreRed[8] = {0};
+        assert(scalanative_GC_get_alloc_stall_summary(snapPreRed, 8U));
+        atomic_store_explicit(&helixHeap.oldGcActive, true,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.youngGcBlocked, true,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.maxAllocStallNs, 0ULL,
+                              memory_order_release);
+        for (int r = 0; r < 4; r++) {
+            HelixMutatorThread_RetireBuffers(currentMutatorThread);
+            scalanative_GC_set_alloc_deadline_ns(1ULL);
+            jmp_buf jb;
+            oomCatchBuf = &jb;
+            oomCaughtWasStallTimeout = false;
+            if (setjmp(jb) == 0) {
+                (void)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+                assert(!"Redline 0ms shed expected");
+            } else {
+                assert(oomCaughtWasStallTimeout);
+            }
+            oomCatchBuf = NULL;
+        }
+        uint64_t snapPostRed[8] = {0};
+        assert(scalanative_GC_get_alloc_stall_summary(snapPostRed, 8U));
+        assert((snapPostRed[7] - snapPreRed[7]) == 4ULL);
+        assert((snapPostRed[0] - snapPreRed[0]) == 4ULL);
+        assert(snapPostRed[0] >= snapPostRed[7]);
+
+        // Temporarily release 1 region to refill emergencyRegionId for 5d/5e.
+        atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.oldGcActive, false,
+                              memory_order_release);
+        assert(satCount >= 4U);
+        for (int k = 0; k < 3; k++) {
+            atomic_store_explicit(&fillYoungRoots[satCount - 1U], 0U,
+                                  memory_order_release);
+            satCount--;
+        }
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        HelixHeap_RefillEmergencyReserve(&helixHeap);
+        assert(atomic_load_explicit(&helixHeap.emergencyRegionId,
+                                    memory_order_acquire) != UINT32_MAX);
+        // Re-saturate free regions back to reserve floor.
+        satCount = saturateHeapToReserveFloor(fillYoungRoots, satCount, 256U,
+                                              oneRegBytes);
+        scrubStackFrame();
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        HelixActivePool_ResetSlots(&helixHeap.activeRawPtrPool);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        assert(!HelixHeap_HasContiguousFreeRunEx(&helixHeap, 1U, false));
+
+        // 5d. Nocache emergency TLAB preservation: even under nocacheEnabled,
+        //     multi-allocation OOM construction in emergencyRegionId succeeds
+        //     without truncating the emergency TLAB into fallback OOM!
+        bool savedNocache = atomic_load_explicit(&helixHeap.nocacheEnabled,
+                                                 memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.nocacheEnabled, true,
+                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.oldGcActive, true,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.youngGcBlocked, true,
+                              memory_order_release);
+        oomWhileCreatingError = secondAllocInEmergencyTlabCallback;
+        scalanative_GC_set_alloc_deadline_ns(1ULL);
+        {
+            jmp_buf jb;
+            oomCatchBuf = &jb;
+            oomCaughtWasFallback = true;
+            oomCaughtWasStallTimeout = false;
+            if (setjmp(jb) == 0) {
+                (void)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+                assert(!"Nocache stall timeout must shed");
+            } else {
+                assert(oomCaughtWasStallTimeout);
+                assert(!oomCaughtWasFallback);
+            }
+            oomCatchBuf = NULL;
+        }
+        oomWhileCreatingError = NULL;
+        atomic_store_explicit(&helixHeap.nocacheEnabled, savedNocache,
+                              memory_order_relaxed);
+
+        // Refill emergencyRegionId again for 5e (reentrant overflow test) and
+        // keep 1 open Young TLAB slice on currentMutatorThread to also test
+        // 5f (RawPtrBox open Young TLAB fallback under expired deadline!).
+        atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.oldGcActive, false,
+                              memory_order_release);
+        assert(satCount >= 5U);
+        for (int k = 0; k < 4; k++) {
+            atomic_store_explicit(&fillYoungRoots[satCount - 1U], 0U,
+                                  memory_order_release);
+            satCount--;
+        }
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        HelixHeap_RefillEmergencyReserve(&helixHeap);
+        assert(atomic_load_explicit(&helixHeap.emergencyRegionId,
+                                    memory_order_acquire) != UINT32_MAX);
+        // Prime an open Young TLAB on currentMutatorThread before re-saturating
+        // all remaining free regions!
+        TestNode *tlabPrimer =
+            (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+        assert(tlabPrimer != NULL);
+        assert(currentMutatorThread->tlab.limit -
+                   currentMutatorThread->tlab.cursor >=
+               64U);
+        satCount = saturateHeapToReserveFloor(fillYoungRoots, satCount, 256U,
+                                              oneRegBytes);
+        scrubStackFrame();
+        HelixActivePool_ResetSlots(&helixHeap.activeRawPtrPool);
+        assert(!HelixHeap_HasContiguousFreeRunEx(&helixHeap, 1U, false));
+
+        // 5e. RawPtrBox under expired request deadline on saturated Redline
+        //     heap MUST succeed from the mutator's already-open Young TLAB!
+        atomic_store_explicit(&helixHeap.oldGcActive, true,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.youngGcBlocked, true,
+                              memory_order_release);
+        scalanative_GC_set_alloc_deadline_ns(1ULL);
+        void *boxFromOpenTlab =
+            scalanative_GC_helix_alloc_raw_ptr_box(nodeRtti, 32U);
+        assert(boxFromOpenTlab != NULL);
+        scalanative_GC_set_alloc_deadline_ns(0ULL);
+
+        // 5f. Reentrant emergency TLAB overflow during createAllocStallTimeout:
+        //     even with maxAllocStallNs = 5000ms, overflowing the emergency
+        //     TLAB must immediately throw FallbackAllocStallTimeoutError in
+        //     0ms without waiting 5000ms or running Full STW!
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        uint64_t fullBeforeReent =
+            atomic_load_explicit(&helixHeap.fullGcCount, memory_order_acquire);
+        atomic_store_explicit(&helixHeap.maxAllocStallNs, 5000000000ULL,
+                              memory_order_release); // 5000 ms!
+        scalanative_GC_set_alloc_deadline_ns(1ULL);
+        oomWhileCreatingError = exhaustEmergencyTlabDuringOomCallback;
+        {
+            jmp_buf jb;
+            oomCatchBuf = &jb;
+            oomCaughtWasFallback = false;
+            oomCaughtWasStallTimeout = false;
+            volatile uint64_t t0 = Time_current_nanos();
+            if (setjmp(jb) == 0) {
+                (void)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+                assert(!"Reentrant emergency OOM must throw fallback");
+            } else {
+                uint64_t dtMs = (Time_current_nanos() - t0) / 1000000ULL;
+                assert(oomCaughtWasFallback);
+                assert(oomCaughtWasStallTimeout);
+                assert(dtMs < 500ULL);
+            }
+            oomCatchBuf = NULL;
+        }
+        oomWhileCreatingError = NULL;
+        assert(atomic_load_explicit(&helixHeap.fullGcCount,
+                                    memory_order_acquire) == fullBeforeReent);
+        atomic_store_explicit(&helixHeap.maxAllocStallNs, 0ULL,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.oldGcActive, false,
+                              memory_order_release);
+    }
+
+    uint64_t snapAfterStorm[8] = {0};
+    assert(scalanative_GC_get_alloc_stall_summary(snapAfterStorm, 8U));
+    assert(snapAfterStorm[7] >= baseTimeouts + 16ULL);
+    assert(snapAfterStorm[0] >= snapAfterStorm[7]);
+
+    // 6. Exemption checks (<clinit> module init, AllocImmortal, and
+    //    set_alloc_stall_exempt(true)) under a 15ms timeout while reclamation
+    //    arrives after 45ms.
+    for (int mode = 0; mode < 3; mode++) {
+        // Re-saturate any freed slots before each exemption sub-test.
+        satCount = saturateHeapToReserveFloor(fillYoungRoots, satCount, 256U,
+                                              oneRegBytes);
+        scrubStackFrame();
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        HelixActivePool_ResetSlots(&helixHeap.activePinnedPool);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        assert(!HelixHeap_HasContiguousFreeRunEx(&helixHeap, 1U, false));
+
+        DelayedOldReleaseArg dArg = {
+            .holdMs = 45U,
+            .holderRoot = NULL,
+            .blobCount = 0U,
+            .started = false,
+        };
+        pthread_t relThread;
+        assert(pthread_create(&relThread, NULL, delayedOldReleaseHelper,
+                              &dArg) == 0);
+        while (!atomic_load_explicit(&dArg.started, memory_order_acquire)) {
+            usleep(500);
+        }
+        // Release 2 saturated regions right before the helper wakes mutators at
+        // 45ms? Even simpler: unlink 2 regions inside main right after
+        // DelayedOldRelease clears oldGcActive? No, main is stalled inside
+        // alloc! Instead, have main unlink 2 regions and collect? Wait:
+        // freeing 2 regions via HelixCollector needs dead objects + GC!
+        // Let's release 2 fillYoungRoots entries right now so as soon as
+        // `delayedOldReleaseHelper` clears `oldGcActive`/`youngGcBlocked` at
+        // 45ms, `handleAllocationStallEx` runs synchronous/async Old GC and
+        // reclaims them!
+        if (satCount >= 2U) {
+            atomic_store_explicit(&fillYoungRoots[satCount - 1U], 0U,
+                                  memory_order_release);
+            atomic_store_explicit(&fillYoungRoots[satCount - 2U], 0U,
+                                  memory_order_release);
+            satCount -= 2U;
+        }
+        scrubStackFrame();
+        atomic_store_explicit(&helixHeap.maxAllocStallNs, 15000000ULL,
+                              memory_order_release); // 15ms < 45ms!
+        void *exemptAllocated = NULL;
+        if (mode == 0) {
+            scalanative_GC_set_module_init_active(true);
+            exemptAllocated =
+                scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+            scalanative_GC_set_module_init_active(false);
+        } else if (mode == 1) {
+            exemptAllocated =
+                scalanative_GC_helix_alloc_immortal(nodeRtti, sizeof(TestNode));
+        } else {
+            scalanative_GC_set_alloc_stall_exempt(true);
+            exemptAllocated =
+                scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+            scalanative_GC_set_alloc_stall_exempt(false);
+        }
+        assert(exemptAllocated != NULL);
+        scalanative_GC_set_mutator_thread_state(
+            GC_MutatorThreadState_Unmanaged);
+        pthread_join(relThread, NULL);
+        scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+    }
+
+    // 7. Reactive Self-Healing: release all saturating roots, restore default
+    //    `maxAllocStallNs = 0`, run GC, and verify `emergencyRegionId` is
+    //    automatically refilled and normal allocations succeed cleanly.
+    atomic_store_explicit(&helixHeap.maxAllocStallNs, 0ULL,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.oldTriggerMinRegions, savedOldMin,
+                          memory_order_release);
+    unsetenv("GC_HELIX_DUMP_ON_OOM");
+    for (size_t i = 0U; i < 256U; i++) {
+        atomic_store_explicit(&fillYoungRoots[i], 0U, memory_order_release);
+    }
+    atomic_store_explicit(&satRoot, 0U, memory_order_release);
+    scalanative_GC_remove_roots((void *)fillYoungRoots,
+                                (void *)(fillYoungRoots + 256));
+    scalanative_GC_remove_roots(&satRoot, &satRoot + 1);
+    scrubStackFrame();
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    assert(atomic_load_explicit(&helixHeap.emergencyRegionId,
+                                memory_order_acquire) != UINT32_MAX);
+    assert(!atomic_load_explicit(&helixHeap.emergencyClaimed,
+                                 memory_order_acquire));
+    TestNode *healed =
+        (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+    assert(healed != NULL);
+    printf("  PASS (VT swap, 25ms Small/RawPtrBox/Pinned shed, 0ms Redline "
+           "auto-disarm, 0 HPROF/Full-STW, 6T storm, <clinit>/Immortal/IO "
+           "exemptions & emergency reserve self-healing OK)\n");
+#else
+    printf("  PASS (VT swap & healthy-heap deadline check OK; MT storm "
+           "skipped in ST build)\n");
+#endif
 }

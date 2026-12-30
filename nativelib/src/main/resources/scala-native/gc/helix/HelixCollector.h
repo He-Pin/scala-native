@@ -155,6 +155,7 @@ NOINLINE void HelixCollector_SignalWeakRefsCollected(HelixHeap *heap);
 // managed mutator thread (never on an internal C GC thread).
 NOINLINE void HelixCollector_InvokePendingWeakRefCallback(HelixHeap *heap,
                                                           bool callerIsMutator);
+bool HelixCollector_IsInWeakRefCallback(void);
 
 // Single-threaded post-fork mid-GC recovery: self-heals live slots pointing
 // to forwarded objects and scrubs 0b11 forwarding shells in former CSet

@@ -120,9 +120,10 @@ object GC {
   ): CBool = extern
 
   /** Copies cumulative mutator allocation-stall statistics into `outFields` (up
-   *  to 7 `Long` slots: `[0]=stallCount, [1]=totalWallNs, [2]=maxWallNs,
-   *  [3]=totalCpuNs, [4]=youngWaitNs, [5]=oldWaitNs, [6]=assistNs`). Returns
-   *  `false` on collectors without allocation-stall accounting.
+   *  to 8 `Long` slots: `[0]=stallCount, [1]=totalWallNs, [2]=maxWallNs,
+   *  [3]=totalCpuNs, [4]=youngWaitNs, [5]=oldWaitNs, [6]=assistNs,
+   *  [7]=timeoutCount`). Returns `false` on collectors without allocation-stall
+   *  accounting.
    */
   @name("scalanative_GC_get_alloc_stall_summary")
   def getAllocStallSummary(
@@ -137,6 +138,28 @@ object GC {
    */
   @name("scalanative_GC_get_memory_pressure_permille")
   def getMemoryPressurePermille(): CInt = extern
+
+  @name("scalanative_GC_set_alloc_deadline_ns")
+  def setAllocDeadlineNanos(deadlineMonoNs: CUnsignedLongLong): Unit = extern
+
+  @name("scalanative_GC_get_alloc_deadline_ns")
+  def getAllocDeadlineNanos(): CUnsignedLongLong = extern
+
+  @name("scalanative_GC_set_alloc_timeout_ns")
+  def setAllocTimeoutNanos(
+      timeoutNs: CUnsignedLongLong
+  ): CUnsignedLongLong = extern
+
+  @name("scalanative_GC_set_alloc_stall_exempt")
+  def setAllocStallExempt(exempt: CBool): Unit = extern
+
+  @name("scalanative_GC_is_alloc_stall_exempt")
+  def isAllocStallExempt(): CBool = extern
+
+  @name("scalanative_GC_swap_alloc_deadline_context")
+  def swapAllocDeadlineContext(
+      packedCtx: CUnsignedLongLong
+  ): CUnsignedLongLong = extern
 
   /** Bitmask flags for [[dumpHeapHprof]] (kept in sync with `GC_HPROF_FLAG_*`
    *  in `ScalaNativeGC.h`).
@@ -165,6 +188,12 @@ object GC {
      *  memory to pinned regions.
      */
     final val PinRoots: CInt = 8
+
+    /** Allow `GC_HELIX_DUMP_ON_OOM` to capture an HPROF snapshot on
+     *  allocation-stall timeout OOMs as well (disabled by default so transient
+     *  request shedding never freezes the server).
+     */
+    final val OnStallTimeout: CInt = 16
   }
 
   /** Streams a standard HPROF 1.0.2 binary heap snapshot to `path` without

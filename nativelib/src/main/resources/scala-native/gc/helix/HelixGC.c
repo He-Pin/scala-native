@@ -8,7 +8,7 @@
 #include "HelixBarrier.h"
 #include "HelixCollector.h"
 #include "HelixFootprint.h"
-#include "HelixHeap.h"
+#include "HelixHeapInternal.h"
 #include "HelixHeapDump.h"
 #include "HelixMutator.h"
 #include "HelixObject.h"
@@ -508,6 +508,9 @@ uint64_t scalanative_GC_wait_weak_refs_collected(uint64_t lastEpoch) {
     (void)lastEpoch;
     return 0ULL;
 #else
+    // Automatically exempt the system ReferenceRegistry cleaner daemon thread
+    // from allocation-stall timeouts while draining queued references.
+    HelixMutator_SetAllocStallExempt(true);
     HelixHeap *heap = &helixHeap;
     if (!HelixHeap_AcquireWeakWakeUser(heap)) {
         return 0ULL;
@@ -640,6 +643,8 @@ bool scalanative_GC_get_alloc_stall_summary(uint64_t *outFields,
                                    memory_order_acquire);
     snap[6] = atomic_load_explicit(&helixHeap.allocStallAssistNs,
                                    memory_order_acquire);
+    snap[7] = atomic_load_explicit(&helixHeap.allocStallTimeoutCount,
+                                   memory_order_acquire);
     size_t n = fieldCount < GC_ALLOC_STALL_SUMMARY_FIELD_COUNT
                    ? fieldCount
                    : GC_ALLOC_STALL_SUMMARY_FIELD_COUNT;
@@ -712,6 +717,47 @@ bool scalanative_GC_weak_slots_register(void **slots, size_t count) {
 
 void scalanative_GC_weak_slots_unregister(void **slots) {
     HelixHeap_UnregisterWeakSlots(&helixHeap, slots);
+}
+
+void scalanative_GC_set_alloc_deadline_ns(uint64_t deadlineMonoNs) {
+    HelixMutator_SetAllocDeadlineNs(deadlineMonoNs);
+}
+
+uint64_t scalanative_GC_get_alloc_deadline_ns(void) {
+    return HelixMutator_GetAllocDeadlineNs();
+}
+
+uint64_t scalanative_GC_set_alloc_timeout_ns(uint64_t timeoutNs) {
+    if (timeoutNs == 0ULL) {
+        HelixMutator_SetAllocDeadlineNs(0ULL);
+        return 0ULL;
+    }
+    uint64_t nowNs = helixMonotonicNowNs();
+    if (UNLIKELY(nowNs == 0ULL)) {
+        HelixMutator_SetAllocDeadlineNs(0ULL);
+        return 0ULL;
+    }
+    uint64_t deadlineNs = (HELIX_ALLOC_CTX_DEADLINE_MASK - nowNs < timeoutNs)
+                              ? HELIX_ALLOC_CTX_DEADLINE_MASK
+                              : (nowNs + timeoutNs);
+    HelixMutator_SetAllocDeadlineNs(deadlineNs);
+    return deadlineNs;
+}
+
+void scalanative_GC_set_alloc_stall_exempt(bool exempt) {
+    HelixMutator_SetAllocStallExempt(exempt);
+}
+
+bool scalanative_GC_is_alloc_stall_exempt(void) {
+    return HelixMutator_IsAllocStallExempt();
+}
+
+uint64_t scalanative_GC_swap_alloc_deadline_context(uint64_t packedCtx) {
+    return HelixMutator_SwapAllocDeadlineContext(packedCtx);
+}
+
+void scalanative_GC_set_module_init_active(bool active) {
+    HelixMutator_SetModuleInitActive(active);
 }
 
 uint32_t scalanative_GC_get_memory_pressure_permille(void) {

@@ -14,6 +14,7 @@
 //   REGION_SIZE               GC_HELIX_REGION_SIZE           bytes, optional
 //   POWER_MODE                GC_HELIX_POWER_MODE           0..2, optional
 //   NUMA_MODE                 GC_HELIX_NUMA                 0..3, optional
+//   MAX_ALLOC_STALL_MS        GC_HELIX_MAX_ALLOC_STALL_MS   ms, optional
 //   THREAD_HEAP_BLOCK_SIZE    GC_THREAD_HEAP_BLOCK_SIZE     bytes
 //   THREADS                   GC_NPROCS                     int, optional
 //   TIME_RATIO                GC_TIME_RATIO                 double
@@ -88,6 +89,13 @@
     ((size_t)SCALANATIVE_GC_CONFIG_REGION_SIZE)
 #else
 #define GC_CONFIG_REGION_SIZE_OR(computed) (computed)
+#endif
+
+#ifdef SCALANATIVE_GC_CONFIG_MAX_ALLOC_STALL_MS
+#define GC_CONFIG_MAX_ALLOC_STALL_MS_OR(computed)                              \
+    ((uint64_t)SCALANATIVE_GC_CONFIG_MAX_ALLOC_STALL_MS)
+#else
+#define GC_CONFIG_MAX_ALLOC_STALL_MS_OR(computed) (computed)
 #endif
 
 #endif // GC_SHARED_CONFIG_H

@@ -89,9 +89,18 @@ void scalanative_addModuleInitializationWaiters(int count) {
 }
 
 // Called once the slot is written. Returns whether a thread may wait for it.
+// Set while the thread runs the managed wait, which can itself load modules.
+static SN_ThreadLocal bool awaitingInitialization = false;
+
+static inline void syncModuleInitGcExemption(void) {
+    scalanative_GC_set_module_init_active(
+        currentInitializationContext != NULL || awaitingInitialization);
+}
+
 bool scalanative_completeModuleInitializationForCurrentThread(void) {
     assert(currentInitializationContext != NULL);
     currentInitializationContext = currentInitializationContext->previous;
+    syncModuleInitGcExemption();
     // Pairs with the fence of the waiter: it sees the slot, or is seen here
     atomic_thread_fence(memory_order_seq_cst);
     return atomic_load(&initializationWaiters) != 0;
@@ -107,15 +116,14 @@ scalanative_swapModuleInitializationContext(void *initializationContext) {
     InitializationContext *previous = currentInitializationContext;
     currentInitializationContext =
         (InitializationContext *)initializationContext;
+    syncModuleInitGcExemption();
     return previous;
 }
-
-// Set while the thread runs the managed wait, which can itself load modules.
-static SN_ThreadLocal bool awaitingInitialization = false;
 
 bool scalanative_setAwaitingModuleInitialization(bool value) {
     bool previous = awaitingInitialization;
     awaitingInitialization = value;
+    syncModuleInitGcExemption();
     return previous;
 }
 
@@ -165,6 +173,7 @@ NOINLINE static ModuleRef __scalanative_startAndWaitForModuleInitialization(
     if (atomic_compare_exchange_strong(slot, &expected,
                                        initializationContextRef(&ctx))) {
         currentInitializationContext = &ctx;
+        syncModuleInitGcExemption();
         return scalanative_initializeModule(ctor, instance, slot, classInfo);
     } else {
         return __scalanative_waitForModuleInitialization(slot, classInfo);

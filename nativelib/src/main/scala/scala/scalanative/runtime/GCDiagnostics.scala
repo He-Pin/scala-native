@@ -1,6 +1,8 @@
 package scala.scalanative
 package runtime
 
+import scala.concurrent.duration.FiniteDuration
+
 import scala.scalanative.unsafe._
 import scala.scalanative.unsigned._
 
@@ -14,7 +16,7 @@ import scala.scalanative.unsigned._
 object GCDiagnostics {
 
   private final val PauseFieldCount = 10
-  private final val AllocStallFieldCount = 7
+  private final val AllocStallFieldCount = 8
   private final val NativeMemoryFieldCount = 24
   private final val DefaultMaxReportBytes = 8192
 
@@ -178,8 +180,28 @@ object GCDiagnostics {
       val totalCpuNanos: Long,
       val youngWaitNanos: Long,
       val oldWaitNanos: Long,
-      val assistNanos: Long
+      val assistNanos: Long,
+      val timeoutCount: Long
   ) {
+    def this(
+        stallCount: Long,
+        totalWallNanos: Long,
+        maxWallNanos: Long,
+        totalCpuNanos: Long,
+        youngWaitNanos: Long,
+        oldWaitNanos: Long,
+        assistNanos: Long
+    ) = this(
+      stallCount,
+      totalWallNanos,
+      maxWallNanos,
+      totalCpuNanos,
+      youngWaitNanos,
+      oldWaitNanos,
+      assistNanos,
+      0L
+    )
+
     def totalOffCpuNanos: Long =
       if (totalWallNanos > totalCpuNanos) totalWallNanos - totalCpuNanos else 0L
 
@@ -187,7 +209,7 @@ object GCDiagnostics {
       s"AllocStallSnapshot(count=$stallCount, totalWallNs=$totalWallNanos, " +
         s"maxWallNs=$maxWallNanos, totalCpuNs=$totalCpuNanos, " +
         s"youngWaitNs=$youngWaitNanos, oldWaitNs=$oldWaitNanos, " +
-        s"assistNs=$assistNanos)"
+        s"assistNs=$assistNanos, timeouts=$timeoutCount)"
   }
 
   /** Queries cumulative mutator allocation-stall statistics, or `None` on
@@ -209,7 +231,8 @@ object GCDiagnostics {
           totalCpuNanos = fields(3),
           youngWaitNanos = fields(4),
           oldWaitNanos = fields(5),
-          assistNanos = fields(6)
+          assistNanos = fields(6),
+          timeoutCount = fields(7)
         )
       )
   }
@@ -233,6 +256,112 @@ object GCDiagnostics {
   ): Boolean = {
     val pressure = GC.getMemoryPressurePermille()
     pressure > 0 && pressure >= thresholdPermille
+  }
+
+  /** Returns `true` when `error` is a recoverable allocation-stall timeout
+   *  `OutOfMemoryError` thrown after exceeding `GC_HELIX_MAX_ALLOC_STALL_MS` or
+   *  a thread/request allocation deadline, distinguishing single-request stall
+   *  load-shedding from genuine heap-exhaustion `OutOfMemoryError`s.
+   */
+  @inline def isAllocStallTimeout(error: java.lang.Throwable): Boolean =
+    OutOfMemory.isStallTimeout(error)
+
+  /** Sets an absolute monotonic-clock allocation-stall deadline (in
+   *  `System.nanoTime()` nanoseconds; `<= 0L` clears) on the current thread or
+   *  mounted `VirtualThread`.
+   */
+  @inline def setAllocDeadlineNanos(deadlineMonoNanos: Long): Unit = {
+    val clamped =
+      if (deadlineMonoNanos <= 0L) 0.toULong
+      else (deadlineMonoNanos & Long.MaxValue).toULong
+    GC.setAllocDeadlineNanos(clamped)
+  }
+
+  /** Returns the current thread's or `VirtualThread`'s monotonic-clock
+   *  allocation-stall deadline in nanoseconds (`0L` if none is armed).
+   */
+  @inline def getAllocDeadlineNanos(): Long =
+    GC.getAllocDeadlineNanos().toLong
+
+  /** Clears any request-scoped allocation-stall deadline on the current thread
+   *  or `VirtualThread`.
+   */
+  @inline def clearAllocDeadline(): Unit =
+    GC.setAllocDeadlineNanos(0.toULong)
+
+  /** Arms a relative allocation-stall timeout of `timeoutNanos` from the
+   *  current monotonic clock (`<= 0L` clears) and returns the armed deadline.
+   */
+  @inline def setAllocTimeoutNanos(timeoutNanos: Long): Long =
+    if (timeoutNanos <= 0L) {
+      GC.setAllocDeadlineNanos(0.toULong)
+      0L
+    } else {
+      GC.setAllocTimeoutNanos(timeoutNanos.toULong).toLong
+    }
+
+  /** Executes `body` under a request-scoped allocation-stall deadline tightened
+   *  to `min(existingDeadline, now + timeout)`. If an uncaught allocation-stall
+   *  timeout `OutOfMemoryError` escapes `body`, keeps the deadline disarmed
+   *  across outer stack unwinding so outer `catch`/`finally` cleanup never
+   *  double-faults.
+   */
+  def withAllocTimeout[T](timeout: FiniteDuration)(body: => T): T = {
+    val nanos = timeout.toNanos
+    if (nanos <= 0L) body
+    else withAllocTimeoutNanos(nanos)(body)
+  }
+
+  /** Nanosecond overload of [[withAllocTimeout]] avoiding `FiniteDuration`
+   *  allocation on hot RPC filter paths.
+   */
+  def withAllocTimeoutNanos[T](timeoutNanos: Long)(body: => T): T = {
+    if (timeoutNanos <= 0L) return body
+    val prev = GC.getAllocDeadlineNanos()
+    val armed = GC.setAllocTimeoutNanos(timeoutNanos.toULong)
+    if (prev != 0.toULong && (armed == 0.toULong || prev < armed)) {
+      GC.setAllocDeadlineNanos(prev)
+    }
+    var escapingTimeout = false
+    try {
+      body
+    } catch {
+      case e: OutOfMemoryError if isAllocStallTimeout(e) =>
+        escapingTimeout = true
+        throw e
+    } finally {
+      if (escapingTimeout) {
+        GC.setAllocDeadlineNanos(0.toULong)
+      } else {
+        GC.setAllocDeadlineNanos(prev)
+      }
+    }
+  }
+
+  /** Marks or unmarks the current thread (or `VirtualThread`) as exempt from
+   *  allocation-stall timeouts (intended for I/O event loops, heartbeats, and
+   *  critical daemon threads).
+   */
+  @inline def setThreadAllocStallExempt(exempt: Boolean): Unit =
+    GC.setAllocStallExempt(exempt)
+
+  /** Returns `true` if the current thread (or `VirtualThread`) is explicitly
+   *  exempt from allocation-stall timeouts.
+   */
+  @inline def isThreadAllocStallExempt(): Boolean =
+    GC.isAllocStallExempt()
+
+  /** Executes `body` with allocation-stall timeouts temporarily exempted on the
+   *  current thread or `VirtualThread`.
+   */
+  def withAllocStallExempt[T](body: => T): T = {
+    val prev = GC.isAllocStallExempt()
+    if (prev) body
+    else {
+      GC.setAllocStallExempt(true)
+      try body
+      finally GC.setAllocStallExempt(false)
+    }
   }
 
   /** Total number of STW pauses observed since process start (`0` if the active

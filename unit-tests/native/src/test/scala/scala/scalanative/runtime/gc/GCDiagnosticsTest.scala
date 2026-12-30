@@ -238,4 +238,86 @@ class GCDiagnosticsTest {
       assertFalse(GCDiagnostics.isMemoryRedline(0))
     }
   }
+
+  @Test def allocStallSummaryAndReactiveDeadlineControls(): Unit = {
+    import scala.concurrent.duration._
+
+    val compatSnap =
+      new GCDiagnostics.AllocStallSnapshot(1L, 10L, 5L, 4L, 2L, 3L, 1L)
+    assertEquals(0L, compatSnap.timeoutCount)
+    assertEquals(6L, compatSnap.totalOffCpuNanos)
+    assertTrue(compatSnap.toString.contains("timeouts=0"))
+
+    assertFalse(GCDiagnostics.isAllocStallTimeout(null))
+    assertFalse(GCDiagnostics.isAllocStallTimeout(new RuntimeException("boom")))
+    assertFalse(
+      GCDiagnostics.isAllocStallTimeout(
+        new OutOfMemoryError("Scala Native heap space")
+      )
+    )
+    assertTrue(
+      GCDiagnostics.isAllocStallTimeout(
+        new OutOfMemoryError("Allocation stall timeout exceeded")
+      )
+    )
+
+    val stallOpt = GCDiagnostics.allocStallSnapshot()
+    if (isHelix64) {
+      assertTrue(stallOpt.isDefined)
+      assertTrue(stallOpt.get.timeoutCount >= 0L)
+
+      assertEquals(0L, GCDiagnostics.getAllocDeadlineNanos())
+      assertFalse(GCDiagnostics.isThreadAllocStallExempt())
+
+      val res = GCDiagnostics.withAllocTimeout(3.seconds) {
+        val outerDeadline = GCDiagnostics.getAllocDeadlineNanos()
+        assertTrue(outerDeadline > 0L)
+        // Nested wider timeout must NOT widen outer deadline.
+        GCDiagnostics.withAllocTimeout(10.seconds) {
+          assertEquals(outerDeadline, GCDiagnostics.getAllocDeadlineNanos())
+        }
+        // Nested tighter timeout must narrow and then restore outer deadline.
+        GCDiagnostics.withAllocTimeout(500.millis) {
+          val innerDeadline = GCDiagnostics.getAllocDeadlineNanos()
+          assertTrue(innerDeadline > 0L && innerDeadline <= outerDeadline)
+        }
+        assertEquals(outerDeadline, GCDiagnostics.getAllocDeadlineNanos())
+        42
+      }
+      assertEquals(42, res)
+      assertEquals(0L, GCDiagnostics.getAllocDeadlineNanos())
+
+      // Escaping stall-timeout OOM must keep outer deadline disarmed (one-shot).
+      GCDiagnostics.setAllocTimeoutNanos(5.seconds.toNanos)
+      assertTrue(GCDiagnostics.getAllocDeadlineNanos() > 0L)
+      var caughtTimeout = false
+      try {
+        GCDiagnostics.withAllocTimeout(2.seconds) {
+          throw new OutOfMemoryError("Allocation stall timeout exceeded")
+        }
+      } catch {
+        case e: OutOfMemoryError if GCDiagnostics.isAllocStallTimeout(e) =>
+          caughtTimeout = true
+          assertEquals(0L, GCDiagnostics.getAllocDeadlineNanos())
+      }
+      assertTrue(caughtTimeout)
+      assertEquals(0L, GCDiagnostics.getAllocDeadlineNanos())
+
+      // Thread exemption scoping & nesting.
+      GCDiagnostics.withAllocStallExempt {
+        assertTrue(GCDiagnostics.isThreadAllocStallExempt())
+        GCDiagnostics.withAllocStallExempt {
+          assertTrue(GCDiagnostics.isThreadAllocStallExempt())
+        }
+        assertTrue(GCDiagnostics.isThreadAllocStallExempt())
+      }
+      assertFalse(GCDiagnostics.isThreadAllocStallExempt())
+    } else {
+      assertTrue(stallOpt.isEmpty)
+      assertEquals(0L, GCDiagnostics.getAllocDeadlineNanos())
+      assertFalse(GCDiagnostics.isThreadAllocStallExempt())
+      assertEquals(7, GCDiagnostics.withAllocTimeout(1.second)(7))
+      assertEquals(9, GCDiagnostics.withAllocStallExempt(9))
+    }
+  }
 }

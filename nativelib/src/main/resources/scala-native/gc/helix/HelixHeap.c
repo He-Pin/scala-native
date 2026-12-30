@@ -1350,6 +1350,40 @@ static double parseDoubleEnvWithFlag(const char *name, double defVal,
     return v;
 }
 
+HELIX_INTERNAL uint64_t helix_parseUint64EnvOrDefault(const char *envName,
+                                                      uint64_t defaultVal) {
+    const char *raw = getenv(envName);
+    if (raw == NULL || raw[0] == '\0') {
+        return defaultVal;
+    }
+    const char *p = raw;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        p++;
+    }
+    if (*p == '+') {
+        p++;
+    }
+    if (*p < '0' || *p > '9') {
+        GC_LOG_WARN("Ignoring %s=%s, using default %llu", envName, raw,
+                    (unsigned long long)defaultVal);
+        return defaultVal;
+    }
+    errno = 0;
+    char *endPtr = NULL;
+    unsigned long long parsed = strtoull(p, &endPtr, 10);
+    while (endPtr != NULL && (*endPtr == ' ' || *endPtr == '\t' ||
+                              *endPtr == '\r' || *endPtr == '\n')) {
+        endPtr++;
+    }
+    if (errno == ERANGE || endPtr == NULL || endPtr == p || *endPtr != '\0' ||
+        (uint64_t)parsed != parsed) {
+        GC_LOG_WARN("Ignoring %s=%s, using default %llu", envName, raw,
+                    (unsigned long long)defaultVal);
+        return defaultVal;
+    }
+    return (uint64_t)parsed;
+}
+
 static double parseDoubleEnv(const char *name, double defVal) {
     return parseDoubleEnvWithFlag(name, defVal, NULL);
 }
@@ -2255,6 +2289,20 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->periodicGcIdleSkipped, 0ULL);
     atomic_init(&heap->redlineReliefAllocFingerprint, 0ULL);
     atomic_init(&heap->redlineReliefLatched, false);
+    uint64_t defaultMaxAllocStallMs =
+        (uint64_t)GC_CONFIG_MAX_ALLOC_STALL_MS_OR(0ULL);
+    uint64_t cfgMaxAllocStallMs = helix_parseUint64EnvOrDefault(
+        "GC_HELIX_MAX_ALLOC_STALL_MS", defaultMaxAllocStallMs);
+    uint64_t initMaxAllocStallNs = 0ULL;
+    if (cfgMaxAllocStallMs > 0ULL) {
+        uint64_t clampedMs = cfgMaxAllocStallMs;
+        const uint64_t maxSafeMs = HELIX_ALLOC_CTX_DEADLINE_MASK / 1000000ULL;
+        if (clampedMs > maxSafeMs) {
+            clampedMs = maxSafeMs;
+        }
+        initMaxAllocStallNs = clampedMs * 1000000ULL;
+    }
+    atomic_init(&heap->maxAllocStallNs, initMaxAllocStallNs);
     heap->maxGroups = (uint32_t)Parse_Env_Or_Default_Long("GC_HELIX_MAX_GROUPS",
                                                           HELIX_MAX_GROUPS);
     if (heap->maxGroups == 0 || heap->maxGroups > HELIX_MAX_GROUPS) {
@@ -2631,6 +2679,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->allocStallYoungWaitNs, 0ULL);
     atomic_init(&heap->allocStallOldWaitNs, 0ULL);
     atomic_init(&heap->allocStallAssistNs, 0ULL);
+    atomic_init(&heap->allocStallTimeoutCount, 0ULL);
     atomic_init(&heap->hasRecycledRegions, false);
     atomic_init(&heap->oldReclaimedEver, false);
     atomic_init(&heap->oldLiveBitmapValid, false);
@@ -3557,6 +3606,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->allocStallOldWaitNs, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->allocStallAssistNs, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->allocStallTimeoutCount, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->numaLocalRegionPops, 0ULL,
                           memory_order_relaxed);

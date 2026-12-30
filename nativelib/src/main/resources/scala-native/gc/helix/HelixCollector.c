@@ -1914,6 +1914,8 @@ SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, bool, helixInWeakRefCallback,
                        false);
 #define helixInWeakRefCallback SN_THREAD_LOCAL(helixInWeakRefCallback)
 
+bool HelixCollector_IsInWeakRefCallback(void) { return helixInWeakRefCallback; }
+
 static inline uint64_t helixBumpWeakRefWakeEpoch(HelixHeap *heap) {
     uint64_t cur =
         atomic_load_explicit(&heap->weakRefWakeEpoch, memory_order_relaxed);
