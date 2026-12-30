@@ -18654,3 +18654,520 @@ void test_1000pct_pulse_tb_grow_humongous_redline_and_256c_budget(void) {
         "  [Test 143] PASS (TB proactive grow, Humongous Redline 1..128 "
         "slices, 256-core progress budget 64..512 & live burst verify OK)\n");
 }
+
+static NOINLINE void t144AllocAnchor(_Atomic(uintptr_t) *slot) {
+    TestNode *anchor = allocNode(1449999ULL);
+    atomic_store_explicit(slot, (uintptr_t)anchor, memory_order_release);
+}
+
+static NOINLINE void t144BuildYoungChains(_Atomic(uintptr_t) *roots, int nRoots,
+                                          int chainLen,
+                                          _Atomic(uintptr_t) *oldAnchorSlot,
+                                          int deadPadNodes) {
+    TestNode *anchor = (TestNode *)helixLoadWideRef(oldAnchorSlot);
+    for (int i = 0; i < nRoots; i++) {
+        TestNode *head = allocNode(1440000ULL + (uint64_t)i * 16ULL);
+        atomic_store_explicit(&roots[i], (uintptr_t)head, memory_order_release);
+        if (i == 0 && anchor != NULL) {
+            // Dirty Old->Young card immediately so even an auto-triggered
+            // Young GC under `--nocache` scans >= 1 real dirty Old card.
+            helixStoreRef(&anchor->next, head);
+        }
+        TestNode *cur = head;
+        for (int k = 1; k < chainLen; k++) {
+            TestNode *nxt =
+                allocNode(1440000ULL + (uint64_t)i * 16ULL + (uint64_t)k);
+            helixStoreRef(&cur->next, nxt);
+            cur = nxt;
+        }
+    }
+    // Allocate dead nodes spanning >1 Young region so `CollectYoung` executes
+    // a real non-empty Young CSet sweep even if stack scanning pins the tail.
+    for (int p = 0; p < deadPadNodes; p++) {
+        (void)allocNode(1449000ULL + (uint64_t)p);
+    }
+}
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct T144LockHolderCtx {
+    HelixHeap *heap;
+    atomic_bool locked;
+    atomic_bool release;
+} T144LockHolderCtx;
+
+static void *t144HoldDispatchLockThread(void *arg) {
+    T144LockHolderCtx *ctx = (T144LockHolderCtx *)arg;
+    mutex_lock(&ctx->heap->taskDispatchLock);
+    atomic_store_explicit(&ctx->locked, true, memory_order_release);
+    while (!atomic_load_explicit(&ctx->release, memory_order_acquire)) {
+        Helix_MicroYield();
+    }
+    mutex_unlock(&ctx->heap->taskDispatchLock);
+    return NULL;
+}
+#endif
+
+// [Test 144] High-Concurrency STW Parallel Scaling & Telemetry Parity:
+// 1. Policy bounds, empty-skip (0), micro-inline (1), cliff-elimination (>=4),
+//    and overflow freedom for `ComputeStwYoungDrainUnits`,
+//    `ComputeStwMarkWorkUnits`, `ComputeStwOldLvbDrainUnits`, and
+//    `ShouldBurstStwRoots` (plus Law-7 2-vCPU heavy STW vs 1-vCPU safety).
+// 2. Live `HELIX_TASK_STW_YOUNG_DRAIN` parallel Window-B drain under STW:
+//    non-vacuous multi-worker fanout, zero `lastYoungCycleCardsScanned`
+//    clobbering, and deadlock-free fallback when `taskDispatchLock` is held.
+// 3. Live `HELIX_TASK_STW_FINAL_MARK` on 2 SATB chunks (eliminating legacy
+//    `< 4`-chunk single-threaded cliff) with full liveBitmap marking parity.
+// 4. Live `HELIX_TASK_STW_OLD_DRAIN_LVB` single-chunk (`>= 64` items via
+//    zero-malloc `stwOldLvbSingleChunk` cursor) & multi-chunk parallel drain.
+void test_stw_parallel_window_b_and_high_concurrency_scaling(void) {
+    printf("[Test 144] High-concurrency STW parallel Window-B/Final-Mark/LVB "
+           "drain, root burst & card telemetry...\n");
+
+    // 1. Pure policy contracts (exact match to HelixWorkSpan.lean & CBMC).
+    assert(HelixPolicy_ComputeStwYoungDrainUnits(0U, false, 0U, false) == 0U);
+    assert(HelixPolicy_ComputeStwYoungDrainUnits(1U, false, 0U, false) == 1U);
+    assert(HelixPolicy_ComputeStwYoungDrainUnits(1U, true, 0U, false) == 4U);
+    assert(HelixPolicy_ComputeStwYoungDrainUnits(0U, false, 1U, false) == 4U);
+    assert(HelixPolicy_ComputeStwYoungDrainUnits(0U, false, 0U, true) == 4U);
+    assert(HelixPolicy_ComputeStwYoungDrainUnits(8U, true, 0U, false) == 16U);
+    assert(HelixPolicy_ComputeStwYoungDrainUnits(
+               SIZE_MAX, true, SIZE_MAX, true) == (size_t)HELIX_MAX_GC_THREADS);
+
+    assert(HelixPolicy_ComputeStwMarkWorkUnits(0U, false, 0U, 0U) == 0U);
+    assert(HelixPolicy_ComputeStwMarkWorkUnits(1U, false, 1U, 0U) == 1U);
+    assert(HelixPolicy_ComputeStwMarkWorkUnits(1U, true, 0U, 0U) == 4U);
+    assert(HelixPolicy_ComputeStwMarkWorkUnits(2U, true, 0U, 0U) == 4U);
+    assert(HelixPolicy_ComputeStwMarkWorkUnits(3U, true, 0U, 0U) == 6U);
+    assert(HelixPolicy_ComputeStwMarkWorkUnits(9U, true, 0U, 0U) == 18U);
+    assert(HelixPolicy_ComputeStwMarkWorkUnits(SIZE_MAX, true, SIZE_MAX,
+                                               SIZE_MAX) ==
+           (size_t)HELIX_MAX_GC_THREADS);
+
+    assert(HelixPolicy_ComputeStwOldLvbDrainUnits(0U, false) == 0U);
+    assert(HelixPolicy_ComputeStwOldLvbDrainUnits(1U, false) == 1U);
+    assert(HelixPolicy_ComputeStwOldLvbDrainUnits(1U, true) == 4U);
+    assert(HelixPolicy_ComputeStwOldLvbDrainUnits(8U, true) == 16U);
+    assert(HelixPolicy_ComputeStwOldLvbDrainUnits(SIZE_MAX, true) ==
+           (size_t)HELIX_MAX_GC_THREADS);
+
+    assert(!HelixPolicy_ShouldBurstStwRoots(false, true, 0U, 10U, 65536U,
+                                            40960U, 1U));
+    assert(HelixPolicy_ShouldBurstStwRoots(false, true, 1024U, 10U, 65536U, 0U,
+                                           1U));
+    assert(
+        HelixPolicy_ShouldBurstStwRoots(false, false, 0U, 64U, 65536U, 0U, 4U));
+    assert(
+        HelixPolicy_ShouldBurstStwRoots(false, false, 0U, 8U, 262144U, 0U, 2U));
+    assert(
+        HelixPolicy_ShouldBurstStwRoots(false, false, 0U, 8U, 32768U, 0U, 16U));
+    assert(HelixPolicy_ShouldBurstStwRoots(true, false, 0U, 1U, 0U, 0U, 1U));
+
+    // Law-7 1-vCPU strict inline vs 2-vCPU heavy STW helper enablement.
+    assert(!HelixPolicy_ShouldRunStwParallelHelpers(1000U, 1, 0, true));
+    assert(!HelixPolicy_ShouldRunStwParallelHelpers(2000U, 1, 0, false));
+    assert(HelixPolicy_ShouldRunStwParallelHelpers(2000U, 1, 0, true));
+
+    // 2. Live STW parallel Window-B Young drain (`HELIX_TASK_STW_YOUNG_DRAIN`)
+    //    + card-count telemetry preservation + busy-dispatchLock fallback.
+    HelixHeap *heap = &helixHeap;
+    HelixCollector_CollectFullSTW(heap, true, false);
+    HelixHeap_EnsureOldMetadata(heap);
+    HelixHeap_EnsureWorkersForTask(heap, true);
+    const bool expectMultiWorker =
+        (HelixHeap_LiveChasingGcThreads(heap) >= 2 &&
+         atomic_load_explicit(&heap->totalWorkerCount, memory_order_acquire) >=
+             1 &&
+         HelixMemoryControl_EffectiveCpuMilli(&heap->memCtrl) >
+             HELIX_CPU_MILLI_PER_CORE);
+
+    enum { T144_ROOTS = 512, T144_CHAIN = 4 };
+    static _Atomic(uintptr_t) t144Roots[T144_ROOTS + 1];
+    for (int i = 0; i < T144_ROOTS + 1; i++) {
+        atomic_store_explicit(&t144Roots[i], 0U, memory_order_release);
+    }
+    HelixHeap_AddCustomRoots(heap, &t144Roots[0], &t144Roots[T144_ROOTS + 1]);
+
+    // Seed an Old-gen anchor and promote it deterministically via 3 Young GCs
+    // (same pattern as [Test 142]); then the subsequent Young GC scans >= 1
+    // real dirty Old->Young card (non-vacuous proof that Finish-Young STW
+    // Window-B drain never overwrites `lastYoungCycleCardsScanned` to 0).
+    t144AllocAnchor(&t144Roots[T144_ROOTS]);
+    scrubStackFrame();
+    for (int yc = 0; yc < 3; yc++) {
+        HelixCollector_CollectYoung(heap, true);
+    }
+    {
+        uintptr_t anchorAddr =
+            atomic_load_explicit(&t144Roots[T144_ROOTS], memory_order_acquire);
+        assert(anchorAddr != 0U &&
+               HelixHeap_ContainsPtr(heap, (void *)anchorAddr));
+        uint32_t anchorReg = HelixHeap_RegionIndex(heap, anchorAddr);
+        assert((HelixRegionState)atomic_load_explicit(
+                   &heap->regions[anchorReg].state, memory_order_acquire) ==
+               HELIX_REGION_OLD);
+    }
+
+    // Build 512 x 4-node chains (2,048 objects, ~96 KiB) + 8,192 dead padding
+    // nodes (~384 KiB) in Young inside a NOINLINE frame so >= 2 Young regions
+    // exist in both normal and `--nocache` modes, and wire `anchor->next =
+    // t144Roots[0]` (dirty Old->Young card).
+    atomic_store_explicit(&heap->lastYoungCycleCardsScanned, 0U,
+                          memory_order_release);
+    uint64_t ycBefore =
+        atomic_load_explicit(&heap->youngGcCount, memory_order_acquire);
+    t144BuildYoungChains(t144Roots, T144_ROOTS, T144_CHAIN,
+                         &t144Roots[T144_ROOTS], 8192);
+    scrubStackFrame();
+
+    // Ensure at least one real Young GC ran and assert
+    // `lastYoungCycleCardsScanned > 0` survives Finish-Young STW drain intact
+    // (fixing `[HELIX_DIAG_YC] cards=0`).
+    if (atomic_load_explicit(&heap->youngGcCount, memory_order_acquire) ==
+        ycBefore) {
+        HelixCollector_CollectYoung(heap, true);
+    }
+    assert(atomic_load_explicit(&heap->youngGcCount, memory_order_acquire) >
+           ycBefore);
+    assert(atomic_load_explicit(&heap->lastYoungCycleCardsScanned,
+                                memory_order_acquire) >= 1U);
+    for (int i = 0; i < T144_ROOTS; i++) {
+        TestNode *cur = (TestNode *)helixLoadWideRef(&t144Roots[i]);
+        for (int k = 0; k < T144_CHAIN; k++) {
+            verifyNode(cur, 1440000ULL + (uint64_t)i * 16ULL + (uint64_t)k);
+            cur = (TestNode *)helixLoadRef(&cur->next);
+        }
+        assert(cur == NULL);
+    }
+
+    // Direct STW parallel Window-B drain check: seed sentinel card count, arm
+    // Young CSet, evacuate roots into `youngWorkQueue`, and drain via
+    // `HELIX_TASK_STW_YOUNG_DRAIN`.
+    const size_t sentinelCards = 12345U;
+    HelixSynchronizer_AcquireBlocking(true);
+    HelixMutatorThreads_ForEach(t) {
+        HelixMutatorThread_RetireBuffersEx(t, false);
+    }
+    HelixActivePool_ResetSlots(&heap->activeYoungPool);
+    HelixActivePool_ResetSlots(&heap->activeSurvivorCopyPool);
+    atomic_store_explicit(&heap->lastYoungCycleCardsScanned, sentinelCards,
+                          memory_order_release);
+    uint32_t comm = HelixHeap_CommittedRegions(heap);
+    for (uint32_t r = 0U; r < comm; r++) {
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &heap->regions[r].state, memory_order_relaxed);
+        if (st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) {
+            heap->csetTable[r] = HELIX_CSET_YOUNG;
+        }
+    }
+    HelixWorkQueue_Clear(&heap->youngWorkQueue);
+    HelixArraySliceQueue_Clear(&heap->youngEvacArraySliceQueue);
+    HelixYoungPlabSet yp;
+    memset(&yp, 0, sizeof(yp));
+    for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
+        yp.byAge[a].regionId = UINT32_MAX;
+        yp.byAge[a].nextPlabSize = HELIX_ALLOC_BITMAP_WORD_BYTES;
+    }
+    HelixAllocBuffer op = {0, 0, 0, UINT32_MAX, HELIX_ALLOC_BITMAP_WORD_BYTES};
+    HelixAllocBuffer olp = {0, 0, 0, UINT32_MAX, HELIX_ALLOC_BITMAP_WORD_BYTES};
+    void *evacBuf[T144_ROOTS];
+    size_t nEvac = 0U;
+    for (int i = 0; i < T144_ROOTS; i++) {
+        Object *obj =
+            (Object *)atomic_load_explicit(&t144Roots[i], memory_order_relaxed);
+        if (obj != NULL && HelixHeap_ContainsPtr(heap, obj)) {
+            uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+            if (heap->csetTable[rIdx] == HELIX_CSET_YOUNG) {
+                Object *ev = helix_evacuateObjectImpl(heap, obj, &yp, &op, &olp,
+                                                      NULL, false, true, NULL);
+                assert(ev != NULL && ev != obj);
+                atomic_store_explicit(&t144Roots[i], (uintptr_t)ev,
+                                      memory_order_release);
+                evacBuf[nEvac++] = (void *)ev;
+            }
+        }
+    }
+    for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
+        HelixHeap_RetirePlab(heap, &yp.byAge[a]);
+    }
+    HelixHeap_RetirePlab(heap, &op);
+    HelixHeap_RetirePlab(heap, &olp);
+    assert(nEvac == (size_t)T144_ROOTS);
+    HelixWorkQueue_PushItems(&heap->youngWorkQueue, evacBuf, nEvac);
+
+    size_t yqChunks = HelixWorkQueue_ChunkCount(&heap->youngWorkQueue);
+    size_t yUnits =
+        HelixPolicy_ComputeStwYoungDrainUnits(yqChunks, true, 0U, false);
+    assert(yUnits >= 4U);
+    atomic_store_explicit(&heap->youngEvacWorkingWorkers, 0,
+                          memory_order_release);
+    HelixChunkDequePool_ResetMetadata(heap->youngWorkDeque);
+    HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_YOUNG_DRAIN, yUnits,
+                                 true);
+    assert(HelixWorkQueue_IsEmpty(&heap->youngWorkQueue));
+    assert(HelixArraySliceQueue_Count(&heap->youngEvacArraySliceQueue) == 0U);
+    assert(atomic_load_explicit(&heap->lastYoungCycleCardsScanned,
+                                memory_order_acquire) == sentinelCards);
+    uint32_t yDrainW = (uint32_t)atomic_load_explicit(&heap->lastStwRootWorkers,
+                                                      memory_order_acquire);
+    // Warm-retry under slow condvar wakeups (2-vCPU CI / TSan / QEMU) without
+    // relaxing the non-vacuous `>= 2` multi-worker assertion.
+    for (int attempt = 0; expectMultiWorker && yDrainW < 2U && attempt < 16;
+         attempt++) {
+        HelixWorkQueue_PushItems(&heap->youngWorkQueue, evacBuf, nEvac);
+        atomic_store_explicit(&heap->youngEvacWorkingWorkers, 0,
+                              memory_order_release);
+        HelixChunkDequePool_ResetMetadata(heap->youngWorkDeque);
+        HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_YOUNG_DRAIN, yUnits,
+                                     true);
+        assert(HelixWorkQueue_IsEmpty(&heap->youngWorkQueue));
+        assert(atomic_load_explicit(&heap->lastYoungCycleCardsScanned,
+                                    memory_order_acquire) == sentinelCards);
+        uint32_t w = (uint32_t)atomic_load_explicit(&heap->lastStwRootWorkers,
+                                                    memory_order_acquire);
+        if (w > yDrainW) {
+            yDrainW = w;
+        }
+    }
+    if (expectMultiWorker) {
+        assert(yDrainW >= 2U);
+    }
+
+    for (uint32_t r = 0U; r < comm; r++) {
+        if (heap->csetTable[r] == HELIX_CSET_YOUNG) {
+            heap->csetTable[r] = HELIX_CSET_NONE;
+            HelixHeap_FreeRegion(heap, r);
+        }
+    }
+    HelixSynchronizer_Release(true);
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // Verify genuine non-recursive `mutex_tryLock(&heap->taskDispatchLock)`
+    // failure from a SEPARATE non-mutator thread forces deadlock-free inline
+    // fallback (`lastStwRootWorkers == 1U`) while preserving `sentinelCards`.
+    {
+        T144LockHolderCtx holdCtx = {heap, ATOMIC_VAR_INIT(false),
+                                     ATOMIC_VAR_INIT(false)};
+        pthread_t holderTid;
+        assert(pthread_create(&holderTid, NULL, t144HoldDispatchLockThread,
+                              &holdCtx) == 0);
+        while (!atomic_load_explicit(&holdCtx.locked, memory_order_acquire)) {
+            Helix_MicroYield();
+        }
+        HelixSynchronizer_AcquireBlocking(true);
+        atomic_store_explicit(&heap->lastYoungCycleCardsScanned, sentinelCards,
+                              memory_order_release);
+        HelixWorkQueue_PushItems(&heap->youngWorkQueue, evacBuf, 8U);
+        HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_YOUNG_DRAIN, 4U,
+                                     true);
+        assert(atomic_load_explicit(&heap->lastStwRootWorkers,
+                                    memory_order_acquire) == 1U);
+        assert(HelixWorkQueue_IsEmpty(&heap->youngWorkQueue));
+        assert(atomic_load_explicit(&heap->lastYoungCycleCardsScanned,
+                                    memory_order_acquire) == sentinelCards);
+        HelixSynchronizer_Release(true);
+        atomic_store_explicit(&holdCtx.release, true, memory_order_release);
+        assert(pthread_join(holderTid, NULL) == 0);
+    }
+#endif
+
+    // Every transitive node across all 512 chains must survive intact.
+    for (int i = 0; i < T144_ROOTS; i++) {
+        TestNode *cur = (TestNode *)helixLoadWideRef(&t144Roots[i]);
+        for (int k = 0; k < T144_CHAIN; k++) {
+            verifyNode(cur, 1440000ULL + (uint64_t)i * 16ULL + (uint64_t)k);
+            cur = (TestNode *)helixLoadRef(&cur->next);
+        }
+        assert(cur == NULL);
+    }
+
+    // 3. Live `HELIX_TASK_STW_FINAL_MARK` on 2 SATB chunks (512 roots, legacy
+    //    `< 4`-chunk serial cliff) verifies parallel fanout + complete mark.
+    HelixSynchronizer_AcquireBlocking(true);
+    HelixMutatorThreads_ForEach(t) {
+        HelixMutatorThread_RetireBuffersEx(t, false);
+    }
+    comm = HelixHeap_CommittedRegions(heap);
+    size_t commGran = HelixHeap_CommittedGranules(heap);
+    HelixBitmap_ClearAlignedRange(&heap->liveBitmap, 0U, commGran);
+    HelixBitmap_ClearAlignedRange(&heap->scannedBitmap, 0U, commGran);
+    HelixSpanRingPool_Clear(heap->oldSpanRing);
+    HelixWorkQueue_Clear(&heap->oldMarkQueue);
+    HelixWorkQueue_Clear(&heap->oldMarkYoungQueue);
+    HelixWorkQueue_Clear(&heap->satbQueue);
+    for (uint32_t r = 0U; r < comm; r++) {
+        uintptr_t top =
+            atomic_load_explicit(&heap->regions[r].top, memory_order_relaxed);
+        atomic_store_explicit(&heap->regions[r].tams, top,
+                              memory_order_release);
+        atomic_store_explicit(&heap->regions[r].liveBytes, 0U,
+                              memory_order_relaxed);
+        if (atomic_load_explicit(&heap->regions[r].bitmapState,
+                                 memory_order_acquire) != HELIX_BM_FULL) {
+            HelixHeap_EnsureRegionBitmapMaterialized(heap, r);
+        }
+    }
+    void *satbBuf[T144_ROOTS];
+    for (int i = 0; i < T144_ROOTS; i++) {
+        satbBuf[i] =
+            (void *)atomic_load_explicit(&t144Roots[i], memory_order_relaxed);
+    }
+    HelixWorkQueue_PushItems(&heap->satbQueue, satbBuf, (size_t)T144_ROOTS);
+    size_t satbChunks = HelixWorkQueue_ChunkCount(&heap->satbQueue);
+    assert(satbChunks >= 2U && satbChunks < 4U);
+    size_t fmUnits =
+        HelixPolicy_ComputeStwMarkWorkUnits(satbChunks, true, 0U, 0U);
+    assert(fmUnits >= 4U);
+    heap->stwFinalMarkAllowTracer = false;
+    heap->stwFinalMarkRecordCrdt = false;
+    atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
+                          memory_order_release);
+    HelixChunkDequePool_ResetMetadata(heap->oldMarkDeque);
+    HelixSpanRingPool_ResetDomains(heap->oldSpanRing);
+    HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_FINAL_MARK, fmUnits,
+                                 true);
+    heap->stwFinalMarkRecordCrdt = true;
+    assert(HelixWorkQueue_IsEmpty(&heap->satbQueue));
+    assert(HelixWorkQueue_IsEmpty(&heap->oldMarkQueue));
+    assert(HelixWorkQueue_IsEmpty(&heap->oldMarkYoungQueue));
+    uint32_t fmW = (uint32_t)atomic_load_explicit(&heap->lastStwRootWorkers,
+                                                  memory_order_acquire);
+    for (int attempt = 0; expectMultiWorker && fmW < 2U && attempt < 16;
+         attempt++) {
+        HelixBitmap_ClearAlignedRange(&heap->liveBitmap, 0U, commGran);
+        HelixBitmap_ClearAlignedRange(&heap->scannedBitmap, 0U, commGran);
+        HelixSpanRingPool_Clear(heap->oldSpanRing);
+        HelixWorkQueue_PushItems(&heap->satbQueue, satbBuf, (size_t)T144_ROOTS);
+        heap->stwFinalMarkAllowTracer = false;
+        heap->stwFinalMarkRecordCrdt = false;
+        atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
+                              memory_order_release);
+        HelixChunkDequePool_ResetMetadata(heap->oldMarkDeque);
+        HelixSpanRingPool_ResetDomains(heap->oldSpanRing);
+        HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_FINAL_MARK, fmUnits,
+                                     true);
+        heap->stwFinalMarkRecordCrdt = true;
+        uint32_t w = (uint32_t)atomic_load_explicit(&heap->lastStwRootWorkers,
+                                                    memory_order_acquire);
+        if (w > fmW) {
+            fmW = w;
+        }
+    }
+    if (expectMultiWorker) {
+        assert(fmW >= 2U);
+    }
+    for (int i = 0; i < T144_ROOTS; i++) {
+        TestNode *cur = (TestNode *)satbBuf[i];
+        for (int k = 0; k < T144_CHAIN; k++) {
+            assert(
+                HelixBitmap_Test(&heap->liveBitmap,
+                                 HelixHeap_GranuleIndex(heap, (uintptr_t)cur)));
+            cur = (TestNode *)helixRawLoadField(&cur->next);
+        }
+    }
+
+    // 4. Live `HELIX_TASK_STW_OLD_DRAIN_LVB` single-chunk (`>= 64` items via
+    //    `stwOldLvbSingleChunk` cursor) & multi-chunk parallel drain check,
+    //    verifying real parallel forwarded Old-CSet slot updating.
+    HelixGroupPlan savedPlan = heap->groupPlan;
+    int savedGroup =
+        atomic_load_explicit(&heap->currentOldGroup, memory_order_relaxed);
+    TestNode *oldFromTarget = (TestNode *)atomic_load_explicit(
+        &t144Roots[T144_ROOTS], memory_order_acquire);
+    uint32_t oldFromReg = HelixHeap_RegionIndex(heap, (uintptr_t)oldFromTarget);
+    TestNode *oldToTarget = (TestNode *)satbBuf[254];
+    assert(HelixHeap_RegionIndex(heap, (uintptr_t)oldToTarget) != oldFromReg);
+    uintptr_t savedFromHdr =
+        HelixObject_LoadHeaderAcquire((Object *)oldFromTarget);
+    HelixBitmap_SetAtomic(
+        &heap->liveBitmap,
+        HelixHeap_GranuleIndex(heap, (uintptr_t)oldFromTarget));
+    HelixObject_StoreHeaderRelaxed(
+        (Object *)oldFromTarget,
+        HelixObject_MakeForwardingWord((Object *)oldToTarget));
+    heap->csetTable[oldFromReg] = HELIX_CSET_OLD;
+    heap->groupPlan.groupCount = 1U;
+    heap->groupPlan.groups[0].regionIds = &oldFromReg;
+    heap->groupPlan.groups[0].count = 1U;
+    atomic_store_explicit(&heap->currentOldGroup, 0, memory_order_release);
+
+    const size_t singleCount = 254U;
+    void *savedNext[254];
+    for (size_t i = 0U; i < singleCount; i++) {
+        TestNode *n = (TestNode *)satbBuf[i];
+        assert(HelixHeap_RegionIndex(heap, (uintptr_t)n) != oldFromReg);
+        savedNext[i] = helixRawLoadField(&n->next);
+        helixRawStoreField(&n->next, oldFromTarget);
+    }
+
+    uint32_t lvbW = 0U;
+    for (int attempt = 0; attempt < 16; attempt++) {
+        for (size_t i = 0U; i < singleCount; i++) {
+            TestNode *n = (TestNode *)satbBuf[i];
+            helixRawStoreField(&n->next, oldFromTarget);
+        }
+        HelixWorkQueue_Clear(&heap->oldLvbCopyQueue);
+        HelixWorkQueue_PushItems(&heap->oldLvbCopyQueue, satbBuf, singleCount);
+        assert(HelixWorkQueue_ChunkCount(&heap->oldLvbCopyQueue) == 1U);
+        assert(HelixWorkQueue_CountAtLeast(&heap->oldLvbCopyQueue, 64U));
+        HelixWorkChunk *singleChunk =
+            HelixWorkQueue_PopChunk(&heap->oldLvbCopyQueue);
+        assert(singleChunk != NULL && singleChunk->count == singleCount);
+        heap->stwOldLvbSingleChunk = singleChunk;
+        atomic_store_explicit(&heap->stwOldLvbCursor, 0U, memory_order_release);
+        HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_OLD_DRAIN_LVB, 4U,
+                                     true);
+        heap->stwOldLvbSingleChunk = NULL;
+        HelixWorkQueue_RecycleChunk(&heap->oldLvbCopyQueue, singleChunk);
+        assert(atomic_load_explicit(&heap->stwOldLvbCursor,
+                                    memory_order_acquire) >= singleCount);
+        for (size_t i = 0U; i < singleCount; i++) {
+            TestNode *n = (TestNode *)satbBuf[i];
+            assert(helixRawLoadField(&n->next) == (void *)oldToTarget);
+        }
+        uint32_t w = (uint32_t)atomic_load_explicit(&heap->lastStwRootWorkers,
+                                                    memory_order_acquire);
+        if (w > lvbW) {
+            lvbW = w;
+        }
+        if (!expectMultiWorker || lvbW >= 2U) {
+            break;
+        }
+    }
+    if (expectMultiWorker) {
+        assert(lvbW >= 2U);
+    }
+
+    // Multi-chunk Finish-Group-g drain (512 items = 2+ chunks).
+    for (size_t i = 0U; i < singleCount; i++) {
+        TestNode *n = (TestNode *)satbBuf[i];
+        helixRawStoreField(&n->next, oldFromTarget);
+    }
+    HelixWorkQueue_PushItems(&heap->oldLvbCopyQueue, satbBuf,
+                             (size_t)T144_ROOTS);
+    assert(HelixWorkQueue_ChunkCount(&heap->oldLvbCopyQueue) >= 2U);
+    HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_OLD_DRAIN_LVB, 8U, true);
+    assert(HelixWorkQueue_IsEmpty(&heap->oldLvbCopyQueue));
+    for (size_t i = 0U; i < singleCount; i++) {
+        TestNode *n = (TestNode *)satbBuf[i];
+        assert(helixRawLoadField(&n->next) == (void *)oldToTarget);
+        helixRawStoreField(&n->next, savedNext[i]);
+    }
+
+    heap->csetTable[oldFromReg] = HELIX_CSET_NONE;
+    HelixObject_StoreHeaderRelaxed((Object *)oldFromTarget, savedFromHdr);
+    atomic_store_explicit(&heap->currentOldGroup, savedGroup,
+                          memory_order_release);
+    heap->groupPlan = savedPlan;
+    HelixSynchronizer_Release(true);
+
+    for (int i = 0; i < T144_ROOTS + 1; i++) {
+        atomic_store_explicit(&t144Roots[i], 0U, memory_order_release);
+    }
+    HelixHeap_RemoveCustomRoots(heap, &t144Roots[0],
+                                &t144Roots[T144_ROOTS + 1]);
+    HelixCollector_CollectFullSTW(heap, true, false);
+
+    printf("  [Test 144] PASS (STW YoungDrain w=%u, FinalMark 2-chunk w=%u, "
+           "OldLvbSingle w=%u, cards telemetry & busy-lock fallback OK)\n",
+           yDrainW, fmW, lvbW);
+}

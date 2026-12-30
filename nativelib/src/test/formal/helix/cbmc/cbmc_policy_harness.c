@@ -1435,6 +1435,80 @@ int main(void) {
         prodWake, prodSpecEst);
     assert(unitsLarger >= prodUnits);
 
+    // 6b. High-concurrency STW Window-B Young drain, Final-Mark SATB closure,
+    //     Finish-Group Old LVB drain, and STW root core-burst policies:
+    //     unconstrained 32/64-bit overflow freedom, bounds in
+    //     [0, HELIX_MAX_GC_THREADS], empty-queue skip, tiny-queue inline (==1),
+    //     and immediate multi-core fanout (>=4) on substantial backlogs.
+    {
+        size_t sChunks = nondet_size();
+        size_t sSpans = nondet_size();
+        size_t sSlices = nondet_size();
+        size_t sMutCnt = nondet_size();
+        bool sHas32 = nondet_bool();
+        bool sHas64 = nondet_bool();
+        bool sHasDeque = nondet_bool();
+        bool sExplicitBurst = nondet_bool();
+#ifndef __CPROVER__
+        sChunks = 3U;
+        sSpans = 0U;
+        sSlices = 0U;
+        sMutCnt = 256U;
+        sHas32 = true;
+        sHas64 = true;
+        sHasDeque = false;
+        sExplicitBurst = false;
+#endif
+        size_t yUnits = HelixPolicy_ComputeStwYoungDrainUnits(
+            sChunks, sHas32, sSlices, sHasDeque);
+        assert(yUnits <= (size_t)HELIX_MAX_GC_THREADS);
+        if (sChunks == 0U && sSlices == 0U && !sHasDeque) {
+            assert(yUnits == 0U);
+        } else if (sChunks <= 1U && !sHas32 && sSlices == 0U && !sHasDeque) {
+            assert(yUnits == 1U);
+        } else {
+            assert(yUnits >= 4U);
+        }
+
+        size_t mUnits = HelixPolicy_ComputeStwMarkWorkUnits(sChunks, sHas32,
+                                                            sSpans, sSlices);
+        assert(mUnits <= (size_t)HELIX_MAX_GC_THREADS);
+        if (sChunks == 0U && sSpans == 0U && sSlices == 0U) {
+            assert(mUnits == 0U);
+        } else if (sChunks <= 1U && !sHas32 && sSpans <= 1U && sSlices == 0U) {
+            assert(mUnits == 1U);
+        } else {
+            assert(mUnits >= 4U);
+        }
+
+        size_t lUnits = HelixPolicy_ComputeStwOldLvbDrainUnits(sChunks, sHas64);
+        assert(lUnits <= (size_t)HELIX_MAX_GC_THREADS);
+        if (sChunks == 0U) {
+            assert(lUnits == 0U);
+        } else if (sChunks == 1U && !sHas64) {
+            assert(lUnits == 1U);
+        } else {
+            assert(lUnits >= 4U);
+        }
+
+        bool burst =
+            HelixPolicy_ShouldBurstStwRoots(sExplicitBurst, scanSpec, specCnt,
+                                            sMutCnt, actStk, custB, prodUnits);
+        if (sExplicitBurst || (scanSpec && specCnt >= 1024U) ||
+            sMutCnt >= 64U || prodUnits >= 16U) {
+            assert(burst);
+        }
+        assert(HelixPolicy_ComputeStwMarkWorkUnits(3U, true, 0U, 0U) == 6U);
+        assert(HelixPolicy_ComputeStwMarkWorkUnits(9U, true, 0U, 0U) == 18U);
+        assert(HelixPolicy_ComputeStwYoungDrainUnits(8U, true, 0U, false) ==
+               16U);
+        assert(HelixPolicy_ComputeStwOldLvbDrainUnits(1U, true) == 4U);
+        assert(!HelixPolicy_ShouldBurstStwRoots(false, true, 0U, 10U, 65536U,
+                                                40960U, 1U));
+        assert(HelixPolicy_ShouldBurstStwRoots(false, true, 0U, 256U, 8388608U,
+                                               0U, 64U));
+    }
+
     // 7. Incremental STW specialObjectHash load-factor pre-check: whenever
     //    `HelixPolicy_CanUseIncrementalSpecialHash` returns true, the hash
     //    table is a valid power-of-2 (>= 4), suffix length is strictly bounded

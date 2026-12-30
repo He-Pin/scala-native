@@ -2244,32 +2244,41 @@ void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
         firstPass = false;
         if (!HelixWorkQueue_IsEmpty(&heap->oldMarkQueue) ||
             !HelixWorkQueue_IsEmpty(&heap->oldMarkYoungQueue) ||
-            !HelixSpanRingPool_IsEmpty(heap->oldSpanRing)) {
+            !HelixSpanRingPool_IsEmpty(heap->oldSpanRing) ||
+            HelixArraySliceQueue_Count(&heap->oldMarkArraySliceQueue) > 0U) {
             progress = true;
-            if (recordCRDT) {
-                size_t qUnits =
-                    HelixWorkQueue_ChunkCount(&heap->oldMarkQueue) +
-                    HelixWorkQueue_ChunkCount(&heap->oldMarkYoungQueue) +
-                    HelixSpanRingPool_EstimateWorkUnits(heap->oldSpanRing) +
-                    HelixArraySliceQueue_Count(&heap->oldMarkArraySliceQueue);
-                if (qUnits >= 8U &&
-                    atomic_load_explicit(&heap->totalWorkerCount,
-                                         memory_order_acquire) > 0) {
-                    atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
-                                          memory_order_release);
-                    HelixChunkDequePool_ResetMetadata(heap->oldMarkDeque);
-                    HelixSpanRingPool_ResetDomains(heap->oldSpanRing);
-                    HelixHeap_RunStwParallelTask(
-                        heap, HELIX_TASK_STW_FINAL_MARK, qUnits, false);
-                } else {
-                    helix_workerOldMark(heap, HELIX_WORKER_ID_FALLBACK, true,
-                                        /*allowObjectTracer=*/true,
-                                        /*pinConservative=*/false,
-                                        /*isConcurrent=*/false,
-                                        /*isParallel=*/false);
-                }
+            size_t qOld = HelixWorkQueue_ChunkCount(&heap->oldMarkQueue);
+            size_t qYoung = HelixWorkQueue_ChunkCount(&heap->oldMarkYoungQueue);
+            size_t qChunks = qOld + qYoung;
+            size_t qSpans =
+                HelixSpanRingPool_EstimateWorkUnits(heap->oldSpanRing);
+            size_t qSlices =
+                HelixArraySliceQueue_Count(&heap->oldMarkArraySliceQueue);
+            bool qHas32 =
+                (qChunks >= 2U) ||
+                (qOld == 1U &&
+                 HelixWorkQueue_CountAtLeast(&heap->oldMarkQueue, 32U)) ||
+                (qYoung == 1U &&
+                 HelixWorkQueue_CountAtLeast(&heap->oldMarkYoungQueue, 32U));
+            size_t vtMarkUnits = HelixPolicy_ComputeStwMarkWorkUnits(
+                qChunks, qHas32, qSpans, qSlices);
+            if (vtMarkUnits > 1U &&
+                atomic_load_explicit(&heap->totalWorkerCount,
+                                     memory_order_acquire) > 0) {
+                bool prevAllowTracer = heap->stwFinalMarkAllowTracer;
+                bool prevRecordCrdt = heap->stwFinalMarkRecordCrdt;
+                heap->stwFinalMarkAllowTracer = true;
+                heap->stwFinalMarkRecordCrdt = recordCRDT;
+                atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
+                                      memory_order_release);
+                HelixChunkDequePool_ResetMetadata(heap->oldMarkDeque);
+                HelixSpanRingPool_ResetDomains(heap->oldSpanRing);
+                HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_FINAL_MARK,
+                                             vtMarkUnits, vtMarkUnits >= 4U);
+                heap->stwFinalMarkAllowTracer = prevAllowTracer;
+                heap->stwFinalMarkRecordCrdt = prevRecordCrdt;
             } else {
-                helix_workerOldMark(heap, HELIX_WORKER_ID_FALLBACK, false,
+                helix_workerOldMark(heap, HELIX_WORKER_ID_FALLBACK, recordCRDT,
                                     /*allowObjectTracer=*/true,
                                     /*pinConservative=*/false,
                                     /*isConcurrent=*/false,

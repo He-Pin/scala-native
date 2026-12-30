@@ -725,7 +725,7 @@ static void ensureBgWorkers(HelixHeap *heap, int targetBgHelpers) {
                                       memory_order_acquire))) {
         uint64_t retryAfter = atomic_load_explicit(
             &heap->workerSpawnRetryAfterNs, memory_order_acquire);
-        if (retryAfter == 0ULL || Time_current_nanos() < retryAfter) {
+        if (retryAfter == 0ULL || (uint64_t)Time_current_nanos() < retryAfter) {
             return;
         }
     }
@@ -737,7 +737,8 @@ static void ensureBgWorkers(HelixHeap *heap, int targetBgHelpers) {
         atomic_load_explicit(&heap->workerSpawnFailed, memory_order_acquire)) {
         uint64_t retryAfter = atomic_load_explicit(
             &heap->workerSpawnRetryAfterNs, memory_order_acquire);
-        if (retryAfter != 0ULL && Time_current_nanos() >= retryAfter) {
+        if (retryAfter != 0ULL &&
+            (uint64_t)Time_current_nanos() >= retryAfter) {
             atomic_store_explicit(&heap->workerSpawnFailed, false,
                                   memory_order_release);
             atomic_store_explicit(&heap->workerSpawnRetryAfterNs, 0ULL,
@@ -2261,6 +2262,8 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
     case HELIX_TASK_STW_SCRUB_PINNED:
     case HELIX_TASK_STW_PRUNE_SPECIALS:
     case HELIX_TASK_STW_FINAL_MARK_REGIONS:
+    case HELIX_TASK_STW_YOUNG_DRAIN:
+    case HELIX_TASK_STW_OLD_DRAIN_LVB:
         return clampUsefulThreads(workUnits);
     case HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES: {
         // Post-Final-Mark pre-TAMS `allocBitmap &= liveBitmap` pruning across
@@ -2357,6 +2360,10 @@ static const char *helix_taskName(HelixWorkerTask task) {
         return "StwPruneSpecials";
     case HELIX_TASK_STW_FINAL_MARK_REGIONS:
         return "StwFinalMarkRegions";
+    case HELIX_TASK_STW_YOUNG_DRAIN:
+        return "StwYoungDrain";
+    case HELIX_TASK_STW_OLD_DRAIN_LVB:
+        return "StwOldDrainLvb";
     default:
         return "Other";
     }
@@ -2585,7 +2592,9 @@ static void helix_aggregateTaskSkewReport(HelixHeap *heap, HelixWorkerTask task,
          ((task != HELIX_TASK_STW_SCAN_ROOTS &&
            task != HELIX_TASK_STW_TRACE_VT_STACKS &&
            task != HELIX_TASK_STW_PRUNE_SPECIALS &&
-           task != HELIX_TASK_STW_FINAL_MARK_REGIONS) ||
+           task != HELIX_TASK_STW_FINAL_MARK_REGIONS &&
+           task != HELIX_TASK_STW_YOUNG_DRAIN &&
+           task != HELIX_TASK_STW_OLD_DRAIN_LVB) ||
           totalBytes >= ((uint64_t)workers * 64ULL * 1024ULL)));
     // Suppress asymmetric P-vs-E work-ratio warnings strictly during
     // heterogeneous multi-cluster chasing bursts (`workers > perfCoreCount`),
@@ -2842,17 +2851,22 @@ void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
             // hardcoded core constant) so fractional/single-core and heavily
             // oversubscribed containers never block STW in `cond_wait` on a
             // preempted helper.
-            bool heavyStwRescueOrScrub =
-                ((task == HELIX_TASK_STW_RESCUE_PINNED ||
-                  task == HELIX_TASK_STW_SCRUB_PINNED) &&
-                 workUnits >= 4U);
+            bool heavyStwWork = ((task == HELIX_TASK_STW_SCAN_ROOTS ||
+                                  task == HELIX_TASK_STW_TRACE_VT_STACKS ||
+                                  task == HELIX_TASK_STW_FINAL_MARK ||
+                                  task == HELIX_TASK_STW_RESCUE_PINNED ||
+                                  task == HELIX_TASK_STW_SCRUB_PINNED ||
+                                  task == HELIX_TASK_STW_PRUNE_SPECIALS ||
+                                  task == HELIX_TASK_STW_FINAL_MARK_REGIONS ||
+                                  task == HELIX_TASK_STW_YOUNG_DRAIN ||
+                                  task == HELIX_TASK_STW_OLD_DRAIN_LVB) &&
+                                 workUnits >= 4U);
             uint32_t effCpuMilli =
                 HelixMemoryControl_EffectiveCpuMilli(&heap->memCtrl);
             int liveNormal = HelixHeap_LiveNormalGcThreads(heap);
             int liveChasing = HelixHeap_LiveChasingGcThreads(heap);
             bool allowStwParallel = HelixPolicy_ShouldRunStwParallelHelpers(
-                effCpuMilli, liveNormal, heap->envGcThreads,
-                heavyStwRescueOrScrub);
+                effCpuMilli, liveNormal, heap->envGcThreads, heavyStwWork);
             if (!allowStwParallel) {
                 desired = 1;
             } else {

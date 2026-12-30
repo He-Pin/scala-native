@@ -191,7 +191,9 @@ typedef enum HelixWorkerTask {
     HELIX_TASK_OLD_PRECLEAR_METADATA = 19,
     HELIX_TASK_STW_PRUNE_SPECIALS = 20,
     HELIX_TASK_STW_FINAL_MARK_REGIONS = 21,
-    HELIX_TASK_COUNT = 22
+    HELIX_TASK_STW_YOUNG_DRAIN = 22,
+    HELIX_TASK_STW_OLD_DRAIN_LVB = 23,
+    HELIX_TASK_COUNT = 24
 } HelixWorkerTask;
 
 // Concurrent WeakReference processing bitmask flags.
@@ -995,6 +997,9 @@ typedef struct HelixHeap {
     _Atomic(void *) stwRootScanState;
     _Atomic(void *) stwRescueState;
     bool stwFinalMarkAllowTracer;
+    bool stwFinalMarkRecordCrdt;
+    HelixWorkChunk *stwOldLvbSingleChunk;
+    atomic_size_t stwOldLvbCursor;
     atomic_uint_fast64_t lastStwSpecialYoungSkipped;
     atomic_uint_fast64_t lastStwSpecialOldGroupSkipped;
     atomic_uint_fast64_t lastOldFinalMarkVtSkipped;

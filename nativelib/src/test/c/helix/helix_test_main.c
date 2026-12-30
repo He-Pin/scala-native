@@ -362,6 +362,8 @@ static const HelixTestEntry kHelixTests[] = {
     {"verify_policy",
      "test_1000pct_pulse_tb_grow_humongous_redline_and_256c_budget",
      test_1000pct_pulse_tb_grow_humongous_redline_and_256c_budget},
+    {"verify_policy", "test_stw_parallel_window_b_and_high_concurrency_scaling",
+     test_stw_parallel_window_b_and_high_concurrency_scaling},
     {"concurrency", "test_young_small_survivors_of_every_kind",
      test_young_small_survivors_of_every_kind},
     {"concurrency", "test_dead_special_cycles_and_deferred_roots",

@@ -554,6 +554,7 @@ void test_live_container_cpu_bidirectional_scaling(void);
 void test_crdt_non_old_filter_and_overflow_build_rset(void);
 void test_old_group_snap_1c_anti_snowball(void);
 void test_1000pct_pulse_tb_grow_humongous_redline_and_256c_budget(void);
+void test_stw_parallel_window_b_and_high_concurrency_scaling(void);
 
 typedef struct HelixTestMockFrame {
     size_t pc;

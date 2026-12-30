@@ -1727,18 +1727,19 @@ uint32_t HelixPolicy_ComputeCpuStripeCap(uint32_t effectiveCpuMilli,
 bool HelixPolicy_ShouldRunStwParallelHelpers(uint32_t effectiveCpuMilli,
                                              int normalGcThreads,
                                              int envGcThreads,
-                                             bool heavyRescueOrScrub) {
+                                             bool heavyStwWork) {
     // Law 7: Explicit `GC_HELIX_THREADS > 1` always wins. On `<= 1.0` effective
     // core, waking a helper cannot speed STW and only risks preemption. Between
     // 1.0c and 2.0c with single-thread normal mode, keep lightweight STW phases
-    // inline on the coordinator unless rescuing/scrubbing >= 4 pinned regions.
+    // inline on the coordinator unless the STW phase carries substantial
+    // parallel work (`heavyStwWork`: `workUnits >= 4`).
     if (envGcThreads > 1) {
         return true;
     }
     if (effectiveCpuMilli <= HELIX_CPU_MILLI_PER_CORE) {
         return false;
     }
-    if (!heavyRescueOrScrub && normalGcThreads <= 1 &&
+    if (!heavyStwWork && normalGcThreads <= 1 &&
         effectiveCpuMilli <= 2U * HELIX_CPU_MILLI_PER_CORE) {
         return false;
     }
@@ -2097,6 +2098,93 @@ size_t HelixPolicy_ComputeEffectiveStwSpecialCount(size_t specialCount,
     size_t fastEquiv =
         fastCapped >> 6; // 64B metadata / 4096B full stack = 1/64
     return unskipped + fastEquiv;
+}
+
+size_t HelixPolicy_ComputeStwYoungDrainUnits(size_t chunkCount,
+                                             bool hasAtLeast32Items,
+                                             size_t arraySlices,
+                                             bool hasDequeWork) {
+    if (chunkCount == 0U && arraySlices == 0U && !hasDequeWork) {
+        return 0U;
+    }
+    if (chunkCount <= 1U && !hasAtLeast32Items && arraySlices == 0U &&
+        !hasDequeWork) {
+        return 1U;
+    }
+    const size_t sat = (size_t)HELIX_MAX_GC_THREADS;
+    size_t raw = chunkCount >= sat ? sat : chunkCount;
+    raw = (arraySlices >= sat - raw) ? sat : (raw + arraySlices);
+    if (raw < 2U) {
+        raw = 2U;
+    }
+    size_t units = (raw > sat / 2U) ? sat : (raw * 2U);
+    if (units < 4U) {
+        units = 4U;
+    }
+    return units;
+}
+
+size_t HelixPolicy_ComputeStwMarkWorkUnits(size_t queueChunks,
+                                           bool hasAtLeast32Items,
+                                           size_t spanUnits,
+                                           size_t arraySlices) {
+    if (queueChunks == 0U && spanUnits == 0U && arraySlices == 0U) {
+        return 0U;
+    }
+    if (queueChunks <= 1U && !hasAtLeast32Items && spanUnits <= 1U &&
+        arraySlices == 0U) {
+        return 1U;
+    }
+    const size_t sat = (size_t)HELIX_MAX_GC_THREADS;
+    size_t raw = queueChunks >= sat ? sat : queueChunks;
+    raw = (spanUnits >= sat - raw) ? sat : (raw + spanUnits);
+    raw = (arraySlices >= sat - raw) ? sat : (raw + arraySlices);
+    if (raw < 2U) {
+        raw = 2U;
+    }
+    size_t units = (raw > sat / 2U) ? sat : (raw * 2U);
+    if (units < 4U) {
+        units = 4U;
+    }
+    return units;
+}
+
+size_t HelixPolicy_ComputeStwOldLvbDrainUnits(size_t chunkCount,
+                                              bool hasAtLeast64Items) {
+    if (chunkCount == 0U) {
+        return 0U;
+    }
+    if (chunkCount == 1U && !hasAtLeast64Items) {
+        return 1U;
+    }
+    const size_t sat = (size_t)HELIX_MAX_GC_THREADS;
+    size_t raw = chunkCount >= sat ? sat : chunkCount;
+    if (raw < 2U) {
+        raw = 2U;
+    }
+    size_t units = (raw > sat / 2U) ? sat : (raw * 2U);
+    if (units < 4U) {
+        units = 4U;
+    }
+    return units;
+}
+
+bool HelixPolicy_ShouldBurstStwRoots(bool explicitBurst, bool scanSpecials,
+                                     size_t effSpecialCount,
+                                     size_t mutatorCount,
+                                     size_t actualStackBytes,
+                                     size_t customBytes, size_t workUnits) {
+    if (explicitBurst) {
+        return true;
+    }
+    if (scanSpecials && effSpecialCount >= 1024U) {
+        return true;
+    }
+    size_t totalBytes = (SIZE_MAX - actualStackBytes < customBytes)
+                            ? SIZE_MAX
+                            : (actualStackBytes + customBytes);
+    return mutatorCount >= 64U || totalBytes >= ((size_t)256U << 10) ||
+           workUnits >= 16U;
 }
 
 static uint32_t helix_climber_score(uint32_t surv, uint32_t promo,

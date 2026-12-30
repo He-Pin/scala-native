@@ -2840,6 +2840,10 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->oldMarkPausedWorkers = 0;
     atomic_init(&heap->oldMarkWorkingWorkers, 0);
     atomic_init(&heap->youngEvacWorkingWorkers, 0);
+    heap->stwFinalMarkAllowTracer = false;
+    heap->stwFinalMarkRecordCrdt = true;
+    heap->stwOldLvbSingleChunk = NULL;
+    atomic_init(&heap->stwOldLvbCursor, 0U);
     atomic_init(&heap->taskCursor, 0);
     atomic_init(&heap->oldPhase4Cursor, 0);
     atomic_init(&heap->oldPreclearCursor, 0);
@@ -3551,6 +3555,10 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     atomic_store_explicit(&heap->youngEvacWorkingWorkers, 0,
                           memory_order_relaxed);
+    heap->stwFinalMarkAllowTracer = false;
+    heap->stwFinalMarkRecordCrdt = true;
+    heap->stwOldLvbSingleChunk = NULL;
+    atomic_store_explicit(&heap->stwOldLvbCursor, 0U, memory_order_relaxed);
 
     helix_mutex_init(&heap->workerLock);
     helix_cond_init(&heap->workerWakeCond);

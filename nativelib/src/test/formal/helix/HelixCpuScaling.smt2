@@ -396,3 +396,37 @@
 (echo "GateA_CpuPsi_NaiveSum_DoubleCount_Witness (expect sat):")
 (check-sat)
 (pop)
+
+; Law 7: STW parallel helper gating (`HelixPolicy_ShouldRunStwParallelHelpers`)
+; - Explicit `GC_HELIX_THREADS > 1` always permits helpers.
+; - `m <= 1000` (<= 1.0 vCPU) strictly forbids STW helpers (avoiding preemption).
+; - `(1000, 2000]` with `normalGcThreads <= 1` keeps lightweight STW tasks inline
+;   and enables parallel helpers when `heavyStwWork` is true (`workUnits >= 4`).
+(define-fun allow_stw_helpers ((m Int) (normT Int) (envT Int) (heavy Bool)) Bool
+  (ite (> envT 1)
+       true
+       (ite (<= m 1000)
+            false
+            (ite (and (not heavy) (<= normT 1) (<= m 2000))
+                 false
+                 true))))
+
+; --- Theorem 11 (Law 7): 1-vCPU safety & 2-vCPU heavy STW parallelism ---
+(push)
+(declare-const m Int)
+(declare-const normT Int)
+(declare-const envT Int)
+(declare-const heavy Bool)
+(assert (<= 50 m)) (assert (<= m 64000))
+(assert (>= normT 1)) (assert (<= normT 64))
+(assert (>= envT 0)) (assert (<= envT 64))
+(assert (not (and
+  (=> (> envT 1) (allow_stw_helpers m normT envT heavy))
+  (=> (and (<= envT 1) (<= m 1000)) (not (allow_stw_helpers m normT envT heavy)))
+  (=> (and (> m 1000) heavy) (allow_stw_helpers m normT envT heavy))
+  (=> (> m 2000) (allow_stw_helpers m normT envT heavy))
+  (not (allow_stw_helpers 2000 1 0 false))
+  (allow_stw_helpers 2000 1 0 true))))
+(echo "T11_Law7_StwParallelHelpers_Safety_And_2vCpuHeavyBurst (expect unsat):")
+(check-sat)
+(pop)

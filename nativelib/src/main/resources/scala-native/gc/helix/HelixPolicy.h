@@ -497,7 +497,7 @@ uint32_t HelixPolicy_ComputeCpuStripeCap(uint32_t effectiveCpuMilli,
 bool HelixPolicy_ShouldRunStwParallelHelpers(uint32_t effectiveCpuMilli,
                                              int normalGcThreads,
                                              int envGcThreads,
-                                             bool heavyRescueOrScrub);
+                                             bool heavyStwWork);
 
 // Law 8 (CFS-Throttle & Severe-Oversubscription Background Overhead Deferral):
 // Defers speculative zero-page pre-touch and non-urgent idle decay while the
@@ -567,6 +567,32 @@ size_t HelixPolicy_ComputeEffectiveStwSpecialCount(size_t specialCount,
                                                    uint64_t prevSkipped,
                                                    uint64_t prevResumed,
                                                    bool canSkipCache);
+
+// Parallel STW Window-B / Final-Mark / Finish-Group drain & root-burst
+// policies (1:1 mirrored in `HelixWorkSpan.lean` and CBMC):
+// - Return `0` when all STW drain queues are empty (skip drain completely).
+// - Return `1` for tiny micro-backlogs (`<= 1` chunk below item floor) to
+//   avoid condvar wakeup latency on sub-50us quiet STW pauses.
+// - Scale `>= 4..HELIX_MAX_GC_THREADS` on substantial Window-B / SATB / LVB
+//   backlogs (eliminating single-thread serial cliffs under high concurrency).
+size_t HelixPolicy_ComputeStwYoungDrainUnits(size_t chunkCount,
+                                             bool hasAtLeast32Items,
+                                             size_t arraySlices,
+                                             bool hasDequeWork);
+
+size_t HelixPolicy_ComputeStwMarkWorkUnits(size_t queueChunks,
+                                           bool hasAtLeast32Items,
+                                           size_t spanUnits,
+                                           size_t arraySlices);
+
+size_t HelixPolicy_ComputeStwOldLvbDrainUnits(size_t chunkCount,
+                                              bool hasAtLeast64Items);
+
+bool HelixPolicy_ShouldBurstStwRoots(bool explicitBurst, bool scanSpecials,
+                                     size_t effSpecialCount,
+                                     size_t mutatorCount,
+                                     size_t actualStackBytes,
+                                     size_t customBytes, size_t workUnits);
 
 // Single-bit 64-entry multiplicative hash filter for active pool region IDs
 // (zero false negatives when filtering batch STW pool clears).

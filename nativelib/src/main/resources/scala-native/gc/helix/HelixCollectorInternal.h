@@ -1236,6 +1236,7 @@ static inline void helix_leaveUnmanagedForGcWork(bool switched) {
 HELIX_INTERNAL void helix_workerYoungWeakProc(HelixHeap *heap);
 HELIX_INTERNAL void helix_processYoungWeakSlotsSTW(HelixHeap *heap);
 HELIX_INTERNAL void helix_workerYoungEvac(HelixHeap *heap, int workerId);
+HELIX_INTERNAL void helix_workerStwYoungDrain(HelixHeap *heap, int workerId);
 HELIX_INTERNAL bool helix_assistYoungWorkChunk(HelixHeap *heap);
 HELIX_INTERNAL bool helix_collectYoungImpl(HelixHeap *heap,
                                            bool callerIsMutator,
@@ -1285,7 +1286,7 @@ HELIX_INTERNAL void helix_updateOldTriggerAfterMajorGC(HelixHeap *heap,
                                                        bool forOldGcCompletion);
 HELIX_INTERNAL void helix_workerOldEvacGroup(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId);
-HELIX_INTERNAL void helix_workerOldDrainLvbCopies(HelixHeap *heap,
+HELIX_INTERNAL void helix_workerOldDrainLvbCopies(HelixHeap *heap, int workerId,
                                                   bool isConcurrent);
 HELIX_INTERNAL void helix_workerOldMergeCards(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void helix_workerOldPreclearMetadata(HelixHeap *heap,

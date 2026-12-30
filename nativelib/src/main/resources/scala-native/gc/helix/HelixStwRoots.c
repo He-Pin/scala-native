@@ -2032,11 +2032,13 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
         HELIX_STW_ROOT_WAKEUP_BYTES, HELIX_STW_SPECIAL_EST_BYTES);
 
     // Inside STW all mutators are parked (zero mutator contention): burst to
-    // all hardware cores whenever effective unskipped work >= 1024 specials
-    // (avoiding cold chasing-helper futex join tails when 95%+ of parked VTs
-    // hit O(1) `youngCleanHandle` / `oldPinHandle` caches).
-    bool stwBurst =
-        useChasingThreads || (scanSpecials && effSpecialCount >= 1024U);
+    // all hardware cores whenever effective unskipped specials >= 1024, OS
+    // mutator count >= 64, scanned stack+custom bytes >= 256 KiB, or
+    // workUnits >= 16 (avoiding cold chasing-helper futex join tails on tiny
+    // quiet pauses and cached dormant-VT sweeps).
+    bool stwBurst = HelixPolicy_ShouldBurstStwRoots(
+        useChasingThreads, scanSpecials, effSpecialCount, mutatorCount,
+        actualStackBytes, customBytes, workUnits);
     atomic_store_explicit(&heap->stwRootScanState, (void *)&st,
                           memory_order_release);
     HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_SCAN_ROOTS, workUnits,

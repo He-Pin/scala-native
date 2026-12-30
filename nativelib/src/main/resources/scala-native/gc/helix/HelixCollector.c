@@ -1614,7 +1614,7 @@ void HelixCollector_ExecuteWorkerTask(HelixHeap *heap, int workerId,
         helix_workerOldUpdateRefs(heap, workerId);
         break;
     case HELIX_TASK_OLD_DRAIN_LVB_COPIES:
-        helix_workerOldDrainLvbCopies(heap, true);
+        helix_workerOldDrainLvbCopies(heap, workerId, true);
         break;
     case HELIX_TASK_OLD_MERGE_CARDS:
         helix_workerOldMergeCards(heap, workerId);
@@ -1646,7 +1646,7 @@ void HelixCollector_ExecuteWorkerTask(HelixHeap *heap, int workerId,
         helix_workerOldAccountLeafBytes(heap, workerId);
         break;
     case HELIX_TASK_STW_FINAL_MARK:
-        helix_workerOldMark(heap, workerId, true,
+        helix_workerOldMark(heap, workerId, heap->stwFinalMarkRecordCrdt,
                             /*allowObjectTracer=*/heap->stwFinalMarkAllowTracer,
                             /*pinConservative=*/false, /*isConcurrent=*/false,
                             /*isParallel=*/true);
@@ -1665,6 +1665,12 @@ void HelixCollector_ExecuteWorkerTask(HelixHeap *heap, int workerId,
         break;
     case HELIX_TASK_STW_FINAL_MARK_REGIONS:
         helix_workerStwFinalMarkRegions(heap, workerId);
+        break;
+    case HELIX_TASK_STW_YOUNG_DRAIN:
+        helix_workerStwYoungDrain(heap, workerId);
+        break;
+    case HELIX_TASK_STW_OLD_DRAIN_LVB:
+        helix_workerOldDrainLvbCopies(heap, workerId, false);
         break;
     default:
         break;

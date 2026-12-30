@@ -946,7 +946,8 @@ static void snapshotYoungPhase4LimitsAndAlignTlabsSTW(HelixHeap *heap) {
 // (which raw-memcpy'd Group-g fields) can still hold un-updated Group-g
 // references. Runs in O(LVB copies) instead of O(heap dirty cards), keeping
 // Finish-Group-g STW strictly sub-millisecond on 4-12 GB heaps.
-void helix_workerOldDrainLvbCopies(HelixHeap *heap, bool isConcurrent) {
+void helix_workerOldDrainLvbCopies(HelixHeap *heap, int workerId,
+                                   bool isConcurrent) {
     helix_resetWorkerPlabs(heap);
     int gIdx =
         atomic_load_explicit(&heap->currentOldGroup, memory_order_acquire);
@@ -958,13 +959,45 @@ void helix_workerOldDrainLvbCopies(HelixHeap *heap, bool isConcurrent) {
     OldGroupLateCopyCtx lateCtx;
     oldGroupLateCtxInit(&lateCtx);
     OldGroupUpdateCtx lvbCtx = {&lateCtx, gIdx, hasFutureGroups, false, 0ULL};
+    uint64_t localDrainedItems = 0ULL;
+    if (!isConcurrent && heap->stwOldLvbSingleChunk != NULL) {
+        HelixWorkChunk *single = heap->stwOldLvbSingleChunk;
+        const size_t count = single->count;
+        for (;;) {
+            size_t start = atomic_fetch_add_explicit(&heap->stwOldLvbCursor,
+                                                     16U, memory_order_relaxed);
+            if (start >= count) {
+                break;
+            }
+            size_t end = start + 16U;
+            if (end > count) {
+                end = count;
+            }
+            for (size_t i = start; i < end; i++) {
+                localDrainedItems++;
+                Object *copy = (Object *)single->items[i];
+                if (copy == NULL || !HelixHeap_ContainsPtr(heap, copy))
+                    continue;
+                uintptr_t h = HelixObject_LoadHeaderAcquire(copy);
+                if (UNLIKELY(h == 0 || HelixObject_IsForwardedWord(h)))
+                    continue;
+                visitObjectPreciseSlotsRangeWithHeader(
+                    heap, copy, h, 0, UINTPTR_MAX, true,
+                    HELIX_VISIT_ALL_REFS_FOR_UPDATE, updateOldGroupSlotVisitor,
+                    &lvbCtx);
+                if (UNLIKELY(lateCtx.count > 0)) {
+                    drainOldGroupLateCopies(heap, &lvbCtx);
+                }
+            }
+        }
+    }
     HelixWorkChunk *chunk;
     uint64_t localDrainedChunks = 0ULL;
     for (;;) {
         if (isConcurrent) {
             HelixSynchronizer_YieldIfStopPending();
         }
-        if (localDrainedChunks > 0ULL &&
+        if (isConcurrent && localDrainedChunks > 0ULL &&
             UNLIKELY(atomic_load_explicit(&heap->oldPhase4PreemptRequested,
                                           memory_order_acquire))) {
             atomic_store_explicit(&heap->taskSlicePreempted, true,
@@ -976,6 +1009,7 @@ void helix_workerOldDrainLvbCopies(HelixHeap *heap, bool isConcurrent) {
             break;
         localDrainedChunks++;
         for (size_t i = 0; i < chunk->count; i++) {
+            localDrainedItems++;
             Object *copy = (Object *)chunk->items[i];
             if (copy == NULL || !HelixHeap_ContainsPtr(heap, copy))
                 continue;
@@ -1003,6 +1037,8 @@ void helix_workerOldDrainLvbCopies(HelixHeap *heap, bool isConcurrent) {
         atomic_fetch_add_explicit(&heap->lastOldGroupDemotedEdges,
                                   lvbCtx.demotedEdges, memory_order_relaxed);
     }
+    HelixHeap_RecordWorkerMetrics(heap, workerId, localDrainedItems, 0ULL,
+                                  0ULL);
     helix_resetWorkerPlabs(heap);
 }
 
@@ -2566,30 +2602,45 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     HelixBarrier_FlushAllMutatorSatb(heap);
 final_mark_in_stw:;
     size_t diagFinalMarkUnits = 0U;
+    uint32_t diagFinalMarkWorkers = 0U;
     {
-        size_t finalMarkUnits =
-            HelixWorkQueue_ChunkCount(&heap->oldMarkQueue) +
-            HelixWorkQueue_ChunkCount(&heap->oldMarkYoungQueue) +
-            HelixSpanRingPool_EstimateWorkUnits(heap->oldSpanRing) +
-            HelixArraySliceQueue_Count(&heap->oldMarkArraySliceQueue) +
-            HelixWorkQueue_ChunkCount(&heap->satbQueue);
+        size_t qOld = HelixWorkQueue_ChunkCount(&heap->oldMarkQueue);
+        size_t qYoung = HelixWorkQueue_ChunkCount(&heap->oldMarkYoungQueue);
+        size_t qSatb = HelixWorkQueue_ChunkCount(&heap->satbQueue);
+        size_t fmQueueChunks = qOld + qYoung + qSatb;
+        size_t fmSpans = HelixSpanRingPool_EstimateWorkUnits(heap->oldSpanRing);
+        size_t fmSlices =
+            HelixArraySliceQueue_Count(&heap->oldMarkArraySliceQueue);
+        bool fmHas32 =
+            (fmQueueChunks >= 2U) ||
+            (qOld == 1U &&
+             HelixWorkQueue_CountAtLeast(&heap->oldMarkQueue, 32U)) ||
+            (qYoung == 1U &&
+             HelixWorkQueue_CountAtLeast(&heap->oldMarkYoungQueue, 32U)) ||
+            (qSatb == 1U && HelixWorkQueue_CountAtLeast(&heap->satbQueue, 32U));
+        size_t finalMarkUnits = HelixPolicy_ComputeStwMarkWorkUnits(
+            fmQueueChunks, fmHas32, fmSpans, fmSlices);
         diagFinalMarkUnits = finalMarkUnits;
-        if (finalMarkUnits >= 4U &&
+        if (finalMarkUnits > 1U &&
             atomic_load_explicit(&heap->totalWorkerCount,
                                  memory_order_acquire) > 0) {
             heap->stwFinalMarkAllowTracer = false;
+            heap->stwFinalMarkRecordCrdt = true;
             atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
                                   memory_order_release);
             HelixChunkDequePool_ResetMetadata(heap->oldMarkDeque);
             HelixSpanRingPool_ResetDomains(heap->oldSpanRing);
             HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_FINAL_MARK,
-                                         finalMarkUnits, false);
-        } else {
+                                         finalMarkUnits, finalMarkUnits >= 4U);
+            diagFinalMarkWorkers = (uint32_t)atomic_load_explicit(
+                &heap->lastStwRootWorkers, memory_order_acquire);
+        } else if (finalMarkUnits > 0U) {
             helix_workerOldMark(heap, HELIX_WORKER_ID_FALLBACK, true,
                                 /*allowObjectTracer=*/false,
                                 /*pinConservative=*/false,
                                 /*isConcurrent=*/false,
                                 /*isParallel=*/false);
+            diagFinalMarkWorkers = 1U;
         }
     }
     uint64_t fmT1 = dbgOld ? Time_current_nanos() : 0ULL;
@@ -2645,10 +2696,10 @@ final_mark_in_stw:;
                     stderr,
                     "[HELIX_DIAG_FM] total=%.3fms satb=%.3fms vt=%.3fms "
                     "weak=%.3fms regions=0.000ms defer=0.000ms "
-                    "fmUnits=%zu defCount=0 empty=0 committed=%u\n",
+                    "fmUnits=%zu fmW=%u defCount=0 empty=0 committed=%u\n",
                     (double)(fmT3 - fmT0) / 1e6, (double)(fmT1 - fmT0) / 1e6,
                     (double)(fmT2 - fmT1) / 1e6, (double)(fmT3 - fmT2) / 1e6,
-                    diagFinalMarkUnits, committed);
+                    diagFinalMarkUnits, diagFinalMarkWorkers, committed);
             }
         }
 
@@ -2672,6 +2723,7 @@ final_mark_in_stw:;
         fmT2 = fmT0;
         fmT3 = fmT0;
         diagFinalMarkUnits = 0U;
+        diagFinalMarkWorkers = 0U;
         atomic_fetch_and_explicit(
             (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
             (uint8_t)~HELIX_WEAK_PROC_OLD, memory_order_release);
@@ -2748,12 +2800,12 @@ final_mark_in_stw:;
             fprintf(stderr,
                     "[HELIX_DIAG_FM] total=%.3fms satb=%.3fms vt=%.3fms "
                     "weak=%.3fms regions=%.3fms defer=%.3fms fmUnits=%zu "
-                    "defCount=%u empty=%u committed=%u\n",
+                    "fmW=%u defCount=%u empty=%u committed=%u\n",
                     (double)(fmT5 - fmT0) / 1e6, (double)(fmT1 - fmT0) / 1e6,
                     (double)(fmT2 - fmT1) / 1e6, (double)(fmT3 - fmT2) / 1e6,
                     (double)(fmT4 - fmT3) / 1e6, (double)(fmT5 - fmT4) / 1e6,
-                    diagFinalMarkUnits, deferredFinalReclaim, emptyReclaimed,
-                    committed);
+                    diagFinalMarkUnits, diagFinalMarkWorkers,
+                    deferredFinalReclaim, emptyReclaimed, committed);
         } else {
             GC_LOG_DEBUG(
                 "Helix Final-Mark STW slow (%.3fms): satb=%.3fms vt=%.3fms "
@@ -3592,8 +3644,51 @@ final_mark_in_stw:;
             // `helix_workerOldMergeCards` merges cards concurrently outside
             // STW.
             HelixBarrier_FlushAllMutatorOldLvb(heap);
-            if (!HelixWorkQueue_IsEmpty(&heap->oldLvbCopyQueue)) {
-                helix_workerOldDrainLvbCopies(heap, false);
+            uint32_t diagFgLvbW = 0U;
+            size_t diagFgLvbChunks = 0U;
+            while (!HelixWorkQueue_IsEmpty(&heap->oldLvbCopyQueue)) {
+                size_t lvbChunks =
+                    HelixWorkQueue_ChunkCount(&heap->oldLvbCopyQueue);
+                bool lvbHas64 =
+                    (lvbChunks >= 2U) ||
+                    (lvbChunks == 1U &&
+                     HelixWorkQueue_CountAtLeast(&heap->oldLvbCopyQueue, 64U));
+                size_t lvbUnits =
+                    HelixPolicy_ComputeStwOldLvbDrainUnits(lvbChunks, lvbHas64);
+                diagFgLvbChunks += lvbChunks;
+                if (lvbUnits > 1U &&
+                    atomic_load_explicit(&heap->totalWorkerCount,
+                                         memory_order_acquire) > 0) {
+                    HelixWorkChunk *singleChunk = NULL;
+                    if (lvbChunks == 1U) {
+                        singleChunk =
+                            HelixWorkQueue_PopChunk(&heap->oldLvbCopyQueue);
+                        heap->stwOldLvbSingleChunk = singleChunk;
+                        atomic_store_explicit(&heap->stwOldLvbCursor, 0U,
+                                              memory_order_release);
+                    } else {
+                        heap->stwOldLvbSingleChunk = NULL;
+                    }
+                    HelixHeap_RunStwParallelTask(heap,
+                                                 HELIX_TASK_STW_OLD_DRAIN_LVB,
+                                                 lvbUnits, lvbUnits >= 4U);
+                    heap->stwOldLvbSingleChunk = NULL;
+                    if (singleChunk != NULL) {
+                        HelixWorkQueue_RecycleChunk(&heap->oldLvbCopyQueue,
+                                                    singleChunk);
+                    }
+                    uint32_t w = (uint32_t)atomic_load_explicit(
+                        &heap->lastStwRootWorkers, memory_order_acquire);
+                    if (w > diagFgLvbW) {
+                        diagFgLvbW = w;
+                    }
+                } else {
+                    helix_workerOldDrainLvbCopies(
+                        heap, HELIX_WORKER_ID_FALLBACK, false);
+                    if (diagFgLvbW < 1U) {
+                        diagFgLvbW = 1U;
+                    }
+                }
             }
             helixSwapCardTableWithDrainSTW(heap);
             size_t mergeCards = HelixHeap_CommittedCards(heap);
@@ -3758,10 +3853,11 @@ final_mark_in_stw:;
                     stderr,
                     "[HELIX_DIAG_FG] g=%u total=%.3fms lvb=%.3fms "
                     "rescue=%.3fms scrub=%.3fms grp=%u pinned=%u "
-                    "abort=%u\n",
+                    "abort=%u lvbW=%u lvbChunks=%zu\n",
                     g, (double)(fgT3 - fgT0) / 1e6, (double)(fgT1 - fgT0) / 1e6,
                     (double)(fgT2 - fgT1) / 1e6, (double)(fgT3 - fgT2) / 1e6,
-                    group->count, pinnedInGroup, (unsigned)abortStateFg);
+                    group->count, pinnedInGroup, (unsigned)abortStateFg,
+                    diagFgLvbW, diagFgLvbChunks);
             }
             // Merge Phase 4.2/4.3 dirty cards (`oldGroupDrainCards` ->
             // `oldDeltaCards` & `cardTable`) and pre-Group-g Old-to-Young cards
