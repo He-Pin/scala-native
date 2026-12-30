@@ -17719,8 +17719,7 @@ NOINLINE void test_live_container_cpu_bidirectional_scaling(void) {
     // 3. Live isolated scratch HelixHeap: 0.25c startup -> glitch -> 8c scale-
     //    up (recovering hostPerfCoreCount=8 & clearing spawn cooldown) -> 0.5c
     //    immediate scale-down -> EnterChasingMode cap -> override preservation.
-    HelixHeap *sim = (HelixHeap *)calloc(1U, sizeof(HelixHeap));
-    assert(sim != NULL);
+    HelixHeap *sim = helixTestAllocZeroedHeap();
     HelixMemoryControl_InitFromEnv(sim);
     mutex_init(&sim->workerSpawnLock);
     helix_mutex_init(&sim->workerLock);
