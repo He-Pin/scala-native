@@ -46,6 +46,25 @@
        (Single-branch null-checked decode equivalence + `BitVec 32`/`BitVec 64`
        `!=` counted-loop and 64-bit widened affine RCE overflow-freedom + 32-bit
        overflow counterexample)
+   13. `lazy_sunk_compressed_decode_sound`,
+       `sunk_nonnull_decode_on_nonzero_or_nonnull_target_sound`,
+       `sunk_nonnull_decode_unsound_when_target_nullable_counterexample`,
+       `sunk_decode_across_safepoint_unsound_counterexample`
+       (Dominated hit/exit-branch sunk compressed decode soundness, non-null
+       target precondition, nullable-target & post-safepoint counterexamples)
+   14. `strip_hoisted_card_table_bias_sound` &
+       `hoisted_card_table_bias_across_stw_swap_unsound_counterexample`
+       (Safepoint-free strip-hoisted `cardTableBias` double-card-table epoch
+       invariance vs STW card-table swap counterexample)
+   15. `bitvec32_sub_toInt_no_underflow`,
+       `universal_interval_signed_affine_rce_bitvec_sound`,
+       `counted_inclusive_and_strided_ascending_bitvec_sound`,
+       `counted_descending_step_minus_one_bitvec_sound`,
+       `inclusive_int32_max_overflow_counterexample`,
+       `descending_int32_min_underflow_counterexample`
+       (Generalized `BitVec 32`/`BitVec 64` inclusive `<=`, positive stride `k`,
+       descending `step = -1` (`>`, `>=`, `!=`), and signed-offset `i + c (signed c)`
+       pre-strip RCE proofs + `Int32.MaxValue`/`Int32.MinValue` counterexamples)
 -/
 
 namespace HelixBarrierSoundness
@@ -940,13 +959,36 @@ def mutLoopIter (step : Nat → (Nat → Int) → (Nat → Int)) : Nat → Nat �
   | 0, _, mem => mem
   | n + 1, idx, mem => mutLoopIter step n (idx + 1) (step idx mem)
 
+def slowCheckedMutLoopIter
+    (arrLen : Nat)
+    (step : Nat → (Nat → Int) → (Nat → Int)) :
+    Nat → Nat → (Nat → Int) → (Nat → Int) × Bool
+  | 0, _, mem => (mem, false)
+  | n + 1, idx, mem =>
+      if idx < arrLen then slowCheckedMutLoopIter arrLen step n (idx + 1) (step idx mem)
+      else (mem, true)
+
 def preStripVersionedRun
-    (rceGuardOk : Bool)
+    (arrLen : Nat)
     (step : Nat → (Nat → Int) → (Nat → Int))
     (n : Nat)
-    (mem : Nat → Int) : Nat → Int :=
-  if rceGuardOk then mutLoopIter step n 0 mem
-  else mutLoopIter step n 0 mem
+    (mem : Nat → Int) : (Nat → Int) × Bool :=
+  if n ≤ arrLen then (mutLoopIter step n 0 mem, false)
+  else slowCheckedMutLoopIter arrLen step n 0 mem
+
+theorem mutLoopIter_eq_slowChecked_when_in_bounds
+    (arrLen : Nat)
+    (step : Nat → (Nat → Int) → (Nat → Int))
+    (rem idx : Nat)
+    (mem : Nat → Int)
+    (hBound : idx + rem ≤ arrLen) :
+    (mutLoopIter step rem idx mem, false) = slowCheckedMutLoopIter arrLen step rem idx mem := by
+  induction rem generalizing idx mem with
+  | zero => rfl
+  | succ r ih =>
+      have hLt : idx < arrLen := by omega
+      simp only [mutLoopIter, slowCheckedMutLoopIter, if_pos hLt]
+      exact ih (idx + 1) (step idx mem) (by omega)
 
 def brokenMidStripFallbackAfterOneIter
     (step : Nat → (Nat → Int) → (Nat → Int))
@@ -957,16 +999,22 @@ def brokenMidStripFallbackAfterOneIter
   mutLoopIter step n 0 afterIter0
 
 theorem prestrip_rce_no_duplicate_writes_and_midstrip_counterexample :
-    (∀ (guardOk : Bool) (step : Nat → (Nat → Int) → (Nat → Int)) (n : Nat) (mem : Nat → Int),
-      preStripVersionedRun guardOk step n mem = mutLoopIter step n 0 mem) ∧
+    (∀ (arrLen : Nat) (step : Nat → (Nat → Int) → (Nat → Int)) (n : Nat) (mem : Nat → Int),
+      preStripVersionedRun arrLen step n mem = slowCheckedMutLoopIter arrLen step n 0 mem) ∧
     (let incStep : Nat → (Nat → Int) → (Nat → Int) :=
        fun i m => fun j => if j = i then m j + 1 else m j
      let initMem : Nat → Int := fun _ => 0
      brokenMidStripFallbackAfterOneIter incStep 2 initMem 0 = 2 ∧
      mutLoopIter incStep 2 0 initMem 0 = 1) := by
   constructor
-  · intro guardOk step n mem
-    cases guardOk <;> rfl
+  · intro arrLen step n mem
+    unfold preStripVersionedRun
+    cases Nat.decLe n arrLen with
+    | isTrue hLe =>
+        rw [if_pos hLe]
+        exact mutLoopIter_eq_slowChecked_when_in_bounds arrLen step n 0 mem (by omega)
+    | isFalse hGt =>
+        rw [if_neg hGt]
   · exact ⟨rfl, rfl⟩
 
 /-- Pillar 2: 32-Bit Compressed Reference Codec Bijection Model (`Shift=3` / `Shift=4`). -/
@@ -1284,6 +1332,365 @@ theorem affine_rce_32bit_guard_overflow_counterexample :
     (endBound + c).toInt ≤ arrLen.toInt ∧
     ¬ ((i + c).toInt < arrLen.toInt) ∧
     ¬ (((endBound.signExtend 64) + (c.signExtend 64)).toInt ≤ (arrLen.signExtend 64).toInt) := by
+  dsimp
+  refine ⟨by decide, by decide, by decide⟩
+
+
+-- ============================================================================
+-- Section 5: Wave 2 — Dominated Hit-Branch Sunk Compressed Decode,
+-- Safepoint-Free Strip-Hoisted `cardTableBias`, and Generalized Signed/Strided
+-- Counted Strip-Mining & 64-Bit Widened RCE Proofs
+-- ============================================================================
+
+/-- Pillar 6a: Dominated Cold/Hit-Branch Sunk Compressed Decode Soundness.
+    When `enc` is loaded in `bDef` under `evacActive sDef.phase = false`, compared
+    in raw 32-bit against `targetEnc`, and NEVER decoded on the hot miss branch while
+    decoded lazily in `bHit` along a safepoint-free cluster/trampoline path:
+      1. The 32-bit branch condition `(enc == targetEnc)` decides exact LVB-resolved
+         reference identity at `sDef`.
+      2. Every execution reaching `bHit` observes `evacActive sHit.phase = false`,
+         `ToSpaceValid sHit (codec.decode enc)`, and `codec.decode enc = evalLvb sHit (codec.decode enc)`.
+      3. Evaluating `onMiss` on the miss branch vs `onHit (codec.decode enc)` on the hit
+         branch is observationally identical to eager LVB-resolved 64-bit evaluation! -/
+theorem lazy_sunk_compressed_decode_sound
+    {α : Type}
+    (fastCluster : Nat → Bool)
+    (bDef bHit : Nat)
+    (sDef sHit : RuntimeState)
+    (pathToHit : List ClusterTransition)
+    (codec : CompressedCodec)
+    (enc targetEnc : UInt32)
+    (onMiss : α)
+    (onHit : Nat → α)
+    (hValidEnc : codec.validEnc enc)
+    (hValidTgt : codec.validEnc targetEnc)
+    (hNoEvacAtDef : evacActive sDef.phase = false)
+    (hNoSpToHit : ∀ tr, tr ∈ pathToHit → fastCluster tr.srcBlk = true → tr.isSafepoint = false)
+    (hHitPath : ClusterPath fastCluster bDef sDef pathToHit bHit sHit) :
+    (enc == targetEnc) =
+      decide (evalLvb sDef (codec.decode enc) = evalLvb sDef (codec.decode targetEnc)) ∧
+    evacActive sHit.phase = false ∧
+    ToSpaceValid sHit (codec.decode enc) ∧
+    codec.decode enc = evalLvb sHit (codec.decode enc) ∧
+    (if enc == targetEnc then onHit (codec.decode enc) else onMiss) =
+      (if evalLvb sDef (codec.decode enc) = evalLvb sDef (codec.decode targetEnc)
+       then onHit (evalLvb sHit (codec.decode enc))
+       else onMiss) := by
+  have hEqSound :=
+    raw_compressed_eq_sound_when_not_evac sDef codec enc targetEnc hValidEnc hValidTgt hNoEvacAtDef
+  have ⟨hNoEvacHit, hToSpaceHit, hLvbHit⟩ :=
+    cluster_confined_pin_elision_sound fastCluster bDef bHit sDef sHit pathToHit codec enc
+      hNoSpToHit hNoEvacAtDef hHitPath
+  refine ⟨hEqSound, hNoEvacHit, hToSpaceHit, hLvbHit, ?_⟩
+  cases Nat.decEq (evalLvb sDef (codec.decode enc)) (evalLvb sDef (codec.decode targetEnc)) with
+  | isTrue hSame =>
+      have hDecTrue : decide (evalLvb sDef (codec.decode enc) = evalLvb sDef (codec.decode targetEnc)) = true :=
+        decide_eq_true hSame
+      have hCmpTrue : (enc == targetEnc) = true := hEqSound.trans hDecTrue
+      rw [hCmpTrue, if_pos rfl, if_pos hSame, ← hLvbHit]
+  | isFalse hDiff =>
+      have hDecFalse : decide (evalLvb sDef (codec.decode enc) = evalLvb sDef (codec.decode targetEnc)) = false :=
+        decide_eq_false hDiff
+      have hCmpFalse : (enc == targetEnc) = false := hEqSound.trans hDecFalse
+      rw [hCmpFalse, if_neg hDiff]
+      rfl
+
+/-- Pillar 6b: Exact Non-Null Precondition for 1-Instruction `knownNonNull` Sunk Decode.
+    Proves on `BitVec 32` / `BitVec 64` that:
+      1. On the non-zero branch (`(enc == 0#32) = false`), 1-op `heapBase + (enc.zeroExtend 64 <<< shift)`
+         equals `branchlessDecode64 heapBase shift enc`.
+      2. On an equality hit branch (`(enc == targetEnc) = true`) where `(targetEnc == 0#32) = false`,
+         1-op `heapBase + (enc.zeroExtend 64 <<< shift)` ALSO equals `branchlessDecode64 heapBase shift enc`. -/
+theorem sunk_nonnull_decode_on_nonzero_or_nonnull_target_sound
+    (heapBase : BitVec 64)
+    (shift : Nat)
+    (enc targetEnc : BitVec 32) :
+    ((enc == 0#32) = false →
+      heapBase + (enc.zeroExtend 64 <<< shift) = branchlessDecode64 heapBase shift enc) ∧
+    ((enc == targetEnc) = true → (targetEnc == 0#32) = false →
+      heapBase + (enc.zeroExtend 64 <<< shift) = branchlessDecode64 heapBase shift enc) := by
+  constructor
+  · intro hNonZero
+    simp [branchlessDecode64, hNonZero]
+  · intro hEqTgt hTgtNonZero
+    have hSame : enc = targetEnc := LawfulBEq.eq_of_beq hEqTgt
+    subst hSame
+    simp [branchlessDecode64, hTgtNonZero]
+
+/-- Constructive Counterexample 8a (Nullable Target on `enc == targetEnc` Forbids `knownNonNull` Decode):
+    If `target == null` (`targetEnc = 0#32`) and `arr(i) == null` (`enc = 0#32`) with non-zero
+    `heapBase = 0x100000000#64`, `(enc == targetEnc) = true` enters the hit branch! Using
+    `knownNonNull = true` (`heapBase + (enc.zeroExtend 64 <<< 3)`) fabricates bogus non-null
+    pointer `heapBase` instead of `0#64` (`null`)! -/
+theorem sunk_nonnull_decode_unsound_when_target_nullable_counterexample :
+    let heapBase : BitVec 64 := 0x100000000#64
+    let enc : BitVec 32 := 0#32
+    let targetEnc : BitVec 32 := 0#32
+    (enc == targetEnc) = true ∧
+    branchlessDecode64 heapBase 3 enc = 0#64 ∧
+    heapBase + (enc.zeroExtend 64 <<< 3) ≠ branchlessDecode64 heapBase 3 enc := by
+  dsimp [branchlessDecode64]
+  refine ⟨by decide, by decide, by decide⟩
+
+/-- Constructive Counterexample 8b (Sunk Decode Across an Intervening Safepoint Is Unsound):
+    If `enc = 1` is loaded while `evacActive = false` (`GCPhase.Idle`), then a safepoint
+    transitions to `sampleEvacState` (`GCPhase.YoungEvac`, forwarding `1 -> 2`), executing the
+    sunk decode after the safepoint yields stale From-Space pointer `1` (`¬ ToSpaceValid`).
+    Justifies `HelixBarrierVerifier` clearing `liveSafeCompressedEncLoads` at every safepoint! -/
+theorem sunk_decode_across_safepoint_unsound_counterexample :
+    let preSpPhase : GCPhase := .Idle
+    let enc : UInt32 := 1
+    evacActive preSpPhase = false ∧
+    ¬ ToSpaceValid sampleEvacState (smallIdentityCodec.decode enc) := by
+  refine ⟨rfl, ?_⟩
+  intro hValid
+  dsimp [ToSpaceValid, smallIdentityCodec, sampleEvacState, sampleEvacMeta, isInActiveCSet] at hValid
+  cases hValid
+
+/-- Pillar 7: Safepoint-Free Strip-Hoisted `cardTableBias` Double-Card-Table Epoch Invariance.
+    Models Helix GC's STW-swapped double card table (`activeCardTableEpoch : Bool`, swapped
+    exclusively inside STW safepoints by `helixPublishActiveCardTableSTW`). Across any
+    safepoint-free fast strip path, a `hoistedEpoch` preloaded in `fastSetupL` equals the
+    live `activeCardTableEpoch` at every store in the strip, marking the exact active table! -/
+structure CardEpochStep where
+  isSafepoint : Bool
+  swapCardTable : Bool
+
+def applyCardEpochStep (epoch : Bool) (st : CardEpochStep) : Bool :=
+  if st.isSafepoint && st.swapCardTable then !epoch else epoch
+
+def runCardEpochSteps : Bool → List CardEpochStep → Bool
+  | epoch, [] => epoch
+  | epoch, st :: sts => runCardEpochSteps (applyCardEpochStep epoch st) sts
+
+def markCardInEpoch
+    (tables : Bool → Nat → Bool)
+    (biasEpoch : Bool)
+    (slot : Nat) : Bool → Nat → Bool :=
+  fun ep sl => if ep == biasEpoch && sl = slot then true else tables ep sl
+
+theorem runCardEpochSteps_safepointFree
+    (steps : List CardEpochStep)
+    (ep : Bool)
+    (hSf : ∀ st, st ∈ steps → st.isSafepoint = false) :
+    runCardEpochSteps ep steps = ep := by
+  induction steps generalizing ep with
+  | nil =>
+      rfl
+  | cons st sts ih =>
+      have hNoSp : st.isSafepoint = false := hSf st (List.Mem.head _)
+      dsimp [runCardEpochSteps, applyCardEpochStep]
+      rw [hNoSp]
+      exact ih ep (fun t ht => hSf t (List.Mem.tail _ ht))
+
+theorem strip_hoisted_card_table_bias_sound
+    (initEpoch : Bool)
+    (steps : List CardEpochStep)
+    (tables : Bool → Nat → Bool)
+    (slot : Nat)
+    (hSafepointFree : ∀ st, st ∈ steps → st.isSafepoint = false) :
+    let hoistedBiasEpoch := initEpoch
+    let curActiveEpoch := runCardEpochSteps initEpoch steps
+    hoistedBiasEpoch = curActiveEpoch ∧
+    (markCardInEpoch tables hoistedBiasEpoch slot) curActiveEpoch slot = true := by
+  dsimp
+  have hEq : initEpoch = runCardEpochSteps initEpoch steps :=
+    (runCardEpochSteps_safepointFree steps initEpoch hSafepointFree).symm
+  refine ⟨hEq, ?_⟩
+  unfold markCardInEpoch
+  rw [← hEq]
+  simp
+
+/-- Constructive Counterexample 9 (Hoisting `cardTableBias` Across an STW Swap Loses Dirty Card):
+    If `hoistedBiasEpoch = false` is cached before an STW safepoint (`isSafepoint = true`,
+    `swapCardTable = true`) that swaps `activeEpoch` from `false` to `true` (freshly cleared
+    active table), marking with stale `hoistedBiasEpoch = false` leaves the active card table
+    `true` clean (`false`)! Justifies `HelixBarrierVerifier` clearing `liveCardTableLoads` at
+    every safepoint (`V4`). -/
+theorem hoisted_card_table_bias_across_stw_swap_unsound_counterexample :
+    let cleanTables : Bool → Nat → Bool := fun _ _ => false
+    let initEpoch : Bool := false
+    let hoistedBiasEpoch := initEpoch
+    let stwSwap : CardEpochStep := { isSafepoint := true, swapCardTable := true }
+    let postSpEpoch := applyCardEpochStep initEpoch stwSwap
+    let afterStoreTables := markCardInEpoch cleanTables hoistedBiasEpoch 42
+    postSpEpoch = true ∧
+    afterStoreTables postSpEpoch 42 = false := by
+  exact ⟨rfl, rfl⟩
+
+/-- Pillar 8: Generalized `BitVec 32` / `BitVec 64` Counted Loops (Inclusive `<=`, Positive
+    Constant Strides `1 <= k <= 64`, Descending `step = -1` for `>`, `>=`, `!=`) & Universal
+    Signed-Offset Interval RCE (`arr(i + c)` with `-1024 <= c <= 1024`). -/
+theorem bitvec32_sub_toInt_no_underflow
+    (a b : BitVec 32)
+    (hLo : -2147483648 ≤ a.toInt - b.toInt)
+    (hHi : a.toInt - b.toInt < 2147483648) :
+    (a - b).toInt = a.toInt - b.toInt := by
+  rw [BitVec.toInt_sub]
+  unfold Int.bmod
+  dsimp
+  omega
+
+/-- Universal 64-Bit Widened Interval RCE Theorem for Arbitrary Signed Offsets `c` (`i + c`,
+    including negative `c` such as `arr(i - 1)`):
+    Whenever 64-bit widened guards confirm `minIdx64 ≤ maxIdx64`, `0 ≤ minIdx64 + minOff`,
+    and `maxIdx64 + maxOff < arrLen`, every 32-bit index `i ∈ [minIdx64, maxIdx64]` and
+    signed offset `c ∈ [minOff, maxOff]` undergoes ZERO 32-bit signed overflow/underflow
+    and accesses `0 ≤ (i + c).toInt < arrLen.toInt`. -/
+theorem universal_interval_signed_affine_rce_bitvec_sound
+    (arrLen i c minOff maxOff : BitVec 32)
+    (minIdx64 maxIdx64 : BitVec 64)
+    (hOffRange : minOff.toInt ≤ c.toInt ∧ c.toInt ≤ maxOff.toInt)
+    (hRceLo64 : 0 ≤ minIdx64.toInt + minOff.toInt)
+    (hRceHi64 : maxIdx64.toInt + maxOff.toInt < arrLen.toInt)
+    (hInInterval : minIdx64.toInt ≤ i.toInt ∧ i.toInt ≤ maxIdx64.toInt) :
+    (i + c).toInt = i.toInt + c.toInt ∧
+    0 ≤ (i + c).toInt ∧
+    (i + c).toInt < arrLen.toInt := by
+  have hiArr : arrLen.toInt < 2147483648 := by
+    unfold BitVec.toInt
+    have hNat : arrLen.toNat < 4294967296 := arrLen.isLt
+    cases Nat.decLt (2 * arrLen.toNat) 4294967296 with
+    | isTrue h => rw [if_pos h]; omega
+    | isFalse h => rw [if_neg h]; omega
+  have hNoOv : (i + c).toInt = i.toInt + c.toInt :=
+    bitvec32_add_toInt_no_overflow i c (by omega) (by omega)
+  exact ⟨hNoOv, by omega, by omega⟩
+
+/-- Ascending Inclusive (`i <=s hi`) & Strided (`i += k`, `1 ≤ k ≤ 64`) Strip-Mining Soundness:
+    Under `hi.toInt ≤ 2147483647 - k.toInt` (for inclusive `i <=s hi`, so `effBound = hi + 1#32`
+    satisfies `effBound.toInt = hi.toInt + 1 ≤ 2147483648 - k.toInt`) or
+    `effBound.toInt ≤ 2147483647 - (k.toInt - 1)` (for strict `i <s effBound`), every `i` in
+    `[curIdx, stripEnd64)` with `stripEnd64 ≤ effBound` satisfies:
+      1. Zero 32-bit signed increment overflow: `(i + k).toInt = i.toInt + k.toInt`,
+      2. Exact inclusive/exclusive equivalence: `i.toInt ≤ hi.toInt ↔ i.toInt < (hi + 1#32).toInt`. -/
+theorem counted_inclusive_and_strided_ascending_bitvec_sound
+    (curIdx hi effBound k i : BitVec 32)
+    (stripEnd64 : BitVec 64)
+    (hStrideRange : 1 ≤ k.toInt ∧ k.toInt ≤ 64)
+    (hHiGuard : hi.toInt ≤ 2147483647 - k.toInt)
+    (hEffBoundGuard : effBound.toInt ≤ 2147483647 - (k.toInt - 1))
+    (hStripLeBound : stripEnd64.toInt ≤ effBound.toInt)
+    (hInStrip : curIdx.toInt ≤ i.toInt ∧ i.toInt < stripEnd64.toInt) :
+    (hi + 1#32).toInt = hi.toInt + 1 ∧
+    (i.toInt ≤ hi.toInt ↔ i.toInt < (hi + 1#32).toInt) ∧
+    (i + k).toInt = i.toInt + k.toInt ∧
+    i.toInt < effBound.toInt := by
+  have loHi : -2147483648 ≤ hi.toInt := by
+    unfold BitVec.toInt
+    have hNat : hi.toNat < 4294967296 := hi.isLt
+    cases Nat.decLt (2 * hi.toNat) 4294967296 with
+    | isTrue h => rw [if_pos h]; omega
+    | isFalse h => rw [if_neg h]; omega
+  have loI : -2147483648 ≤ i.toInt := by
+    unfold BitVec.toInt
+    have hNat : i.toNat < 4294967296 := i.isLt
+    cases Nat.decLt (2 * i.toNat) 4294967296 with
+    | isTrue h => rw [if_pos h]; omega
+    | isFalse h => rw [if_neg h]; omega
+  have hOne : (1#32 : BitVec 32).toInt = 1 := rfl
+  have hHiPlus1 : (hi + 1#32).toInt = hi.toInt + 1 := by
+    have h := bitvec32_add_toInt_no_overflow hi 1#32 (by omega) (by omega)
+    omega
+  have hStrideAdd : (i + k).toInt = i.toInt + k.toInt :=
+    bitvec32_add_toInt_no_overflow i k (by omega) (by omega)
+  refine ⟨hHiPlus1, ?_, hStrideAdd, by omega⟩
+  rw [hHiPlus1]
+  exact ⟨fun _ => by omega, fun _ => by omega⟩
+
+/-- Descending `step = -1` (`i -= 1`) Counted Strip-Mining & Signed-Offset RCE Soundness:
+    Covers `i >s lo` (`effFloor = lo`), `i != lo` when `curIdx >s lo` (`effFloor = lo`), and
+    `i >=s lo` when `lo ≠ Int32.MinValue` (`effFloor = lo - 1#32`). For any `stripFloor64`
+    with `effFloor.toInt ≤ stripFloor64.toInt` and `curIdx.toInt - 1024 ≤ stripFloor64.toInt`,
+    every 32-bit index `i` in `(stripFloor64, curIdx]` satisfies:
+      1. `i ≠ effFloor` and `effFloor.toInt < i.toInt`,
+      2. Zero 32-bit signed decrement underflow: `(i - 1#32).toInt = i.toInt - 1`,
+      3. For inclusive `lo > -2147483648`, `(lo - 1#32).toInt = lo.toInt - 1` and
+         `(lo.toInt ≤ i.toInt ↔ (lo - 1#32).toInt < i.toInt)`,
+      4. With 64-bit interval RCE `(stripFloor64 + 1) + minOff ≥ 0` and `curIdx + maxOff < arrLen`,
+         every signed-offset `arr(i + c)` (`minOff ≤ c ≤ maxOff`) is overflow-free and in-bounds! -/
+theorem counted_descending_step_minus_one_bitvec_sound
+    (curIdx lo effFloor arrLen i c minOff maxOff : BitVec 32)
+    (stripFloor64 : BitVec 64)
+    (hLoNotMin : -2147483648 < lo.toInt)
+    (hFloorGe : effFloor.toInt ≤ stripFloor64.toInt)
+    (hInStrip : stripFloor64.toInt < i.toInt ∧ i.toInt ≤ curIdx.toInt)
+    (hOffRange : minOff.toInt ≤ c.toInt ∧ c.toInt ≤ maxOff.toInt)
+    (hRceLo64 : 0 ≤ (stripFloor64.toInt + 1) + minOff.toInt)
+    (hRceHi64 : curIdx.toInt + maxOff.toInt < arrLen.toInt) :
+    i ≠ effFloor ∧
+    effFloor.toInt < i.toInt ∧
+    (i - 1#32).toInt = i.toInt - 1 ∧
+    (lo - 1#32).toInt = lo.toInt - 1 ∧
+    (lo.toInt ≤ i.toInt ↔ (lo - 1#32).toInt < i.toInt) ∧
+    (i + c).toInt = i.toInt + c.toInt ∧
+    0 ≤ (i + c).toInt ∧
+    (i + c).toInt < arrLen.toInt := by
+  have loEff : -2147483648 ≤ effFloor.toInt := by
+    unfold BitVec.toInt
+    have hNat : effFloor.toNat < 4294967296 := effFloor.isLt
+    cases Nat.decLt (2 * effFloor.toNat) 4294967296 with
+    | isTrue h => rw [if_pos h]; omega
+    | isFalse h => rw [if_neg h]; omega
+  have hiI : i.toInt < 2147483648 := by
+    unfold BitVec.toInt
+    have hNat : i.toNat < 4294967296 := i.isLt
+    cases Nat.decLt (2 * i.toNat) 4294967296 with
+    | isTrue h => rw [if_pos h]; omega
+    | isFalse h => rw [if_neg h]; omega
+  have hiLo : lo.toInt < 2147483648 := by
+    unfold BitVec.toInt
+    have hNat : lo.toNat < 4294967296 := lo.isLt
+    cases Nat.decLt (2 * lo.toNat) 4294967296 with
+    | isTrue h => rw [if_pos h]; omega
+    | isFalse h => rw [if_neg h]; omega
+  have hiArr : arrLen.toInt < 2147483648 := by
+    unfold BitVec.toInt
+    have hNat : arrLen.toNat < 4294967296 := arrLen.isLt
+    cases Nat.decLt (2 * arrLen.toNat) 4294967296 with
+    | isTrue h => rw [if_pos h]; omega
+    | isFalse h => rw [if_neg h]; omega
+  have hOne : (1#32 : BitVec 32).toInt = 1 := rfl
+  have hNeFloor : i ≠ effFloor := by
+    intro hEq
+    subst hEq
+    omega
+  have hDecI : (i - 1#32).toInt = i.toInt - 1 := by
+    have h := bitvec32_sub_toInt_no_underflow i 1#32 (by omega) (by omega)
+    omega
+  have hDecLo : (lo - 1#32).toInt = lo.toInt - 1 := by
+    have h := bitvec32_sub_toInt_no_underflow lo 1#32 (by omega) (by omega)
+    omega
+  have hAff : (i + c).toInt = i.toInt + c.toInt :=
+    bitvec32_add_toInt_no_overflow i c (by omega) (by omega)
+  refine ⟨hNeFloor, by omega, hDecI, hDecLo, ?_, hAff, by omega, by omega⟩
+  rw [hDecLo]
+  exact ⟨fun _ => by omega, fun _ => by omega⟩
+
+/-- Constructive Counterexample 10a (Unchecked `hi = Int32.MaxValue` Wraps `hi + 1` on `i <= hi`):
+    At `hi = 0x7fffffff#32` (`2147483647`), naive `effBound = hi + 1#32` wraps to `-2147483648`,
+    turning `0 < effBound` into `false` (skipping a 2147483648-iteration loop!) while
+    `(hi + 1#32).toInt ≤ hi.toInt` stays `true` (infinite wrap in original loop). Proves why
+    entry check MUST fallback to `slowHeader` when `hi == Int32.MaxValue`! -/
+theorem inclusive_int32_max_overflow_counterexample :
+    let hi : BitVec 32 := 0x7fffffff#32
+    let i0 : BitVec 32 := 0#32
+    i0.toInt ≤ hi.toInt ∧
+    ¬ (i0.toInt < (hi + 1#32).toInt) ∧
+    (hi + 1#32).toInt ≤ hi.toInt := by
+  dsimp
+  refine ⟨by decide, by decide, by decide⟩
+
+/-- Constructive Counterexample 10b (Unchecked `lo = Int32.MinValue` Wraps `lo - 1` on `i >= lo`):
+    At `lo = 0x80000000#32` (`-2147483648`), naive `effFloor = lo - 1#32` wraps to `+2147483647`,
+    turning `0 > effFloor` into `false` (skipping the loop!) while `(lo - 1#32).toInt ≥ lo.toInt`
+    stays `true`. Proves why entry check MUST fallback to `slowHeader` when `lo == Int32.MinValue`! -/
+theorem descending_int32_min_underflow_counterexample :
+    let lo : BitVec 32 := 0x80000000#32
+    let i0 : BitVec 32 := 0#32
+    lo.toInt ≤ i0.toInt ∧
+    ¬ ((lo - 1#32).toInt < i0.toInt) ∧
+    lo.toInt ≤ (lo - 1#32).toInt := by
   dsimp
   refine ⟨by decide, by decide, by decide⟩
 
