@@ -71,7 +71,7 @@ private[java] final class VirtualThread(
   private inline def currentBoundaryOrThrow(op: String): Boundary =
     val current = boundary
     if current == null then throw new IllegalStateException(s"Missing continuation boundary during $op")
-    current.asInstanceOf[Boundary] // No .nn on Scala 3.1
+    current.nn
 
   @alwaysinline private def suspendOnContinuationStack(
       label: Boundary
