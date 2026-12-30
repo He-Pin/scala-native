@@ -2347,6 +2347,7 @@ NOINLINE void test_size_specialized_alloc_and_copy_of_prim(void) {
         nocacheBox[1] = (uintptr_t)0xCAFEBABE12340002ULL;
         HelixVerify_SetNocache(&helixHeap, savedNocache);
 
+#if UINTPTR_MAX == UINT64_MAX // where the allocation profile exists
         // Dynamic allocation profiling enable/disable must also retire
         // rawPtrLab.
         if (!savedNocache) {
@@ -2358,6 +2359,7 @@ NOINLINE void test_size_specialized_alloc_and_copy_of_prim(void) {
             assert(me->rawPtrLab.cursor == 0U && me->rawPtrLab.limit == 0U);
             (void)HelixAllocProfile_SetSampleRate(savedRate);
         }
+#endif
 
         // Survive Young + Old GC cycles when escaped into roots.
         helixStoreRef(&roots[0], firstBox);
