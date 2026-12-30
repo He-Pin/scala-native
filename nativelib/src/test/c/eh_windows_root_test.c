@@ -4,9 +4,10 @@
 // POSIX hosts via `win_eh_mock/windows.h` and deterministically verifies:
 // 1. Rooted HostException landing across Unmanaged host cleanups + moving-GC
 //    relocation (`&v1 -> &v2` in `landing->obj`): `RtlUnwindEx` receives stale
-//    `&v1`, `EXCEPTION_TARGET_UNWIND` stashes `pendingLanding` without
-//    unrooting, and `scalanative_windows_eh_land(staleV1)` admits to Managed,
-//    returns canonical `&v2`, unroots, and frees `landing` with 0 leaked roots.
+//    `&v1`, `EXCEPTION_TARGET_UNWIND` admits to Managed before the context of
+//    the landing pad is restored and stashes `pendingLanding` without
+//    unrooting, and `scalanative_windows_eh_land(staleV1)` returns the latest
+//    address, unroots, and frees `landing` with 0 leaked roots.
 // 2. Fast-path `scalanative_windows_eh_land(&v1)` when `pendingLanding == NULL`
 //    returns `&v1` directly.
 // 3. Unrooted `EXCEPTION_TARGET_UNWIND` (`landing == NULL`) admits cleanly.
@@ -64,6 +65,9 @@ static size_t g_rootCount = 0;
 static bool g_isManaged = true;
 static void *g_relocFrom = NULL;
 static void *g_relocTo = NULL;
+// The relocation that the admission after the host cleanups waits for
+static void *g_admitRelocFrom = NULL;
+static void *g_admitRelocTo = NULL;
 static bool g_relocDuringAddRoot = false;
 static EXCEPTION_RECORD *g_currentRecord = NULL;
 static TerminateHandler g_installedTerminate = NULL;
@@ -213,6 +217,9 @@ void RtlUnwindEx(PVOID targetFrame, PVOID targetIp, EXCEPTION_RECORD *record,
     // while `returnValue` (which Windows places in Rax/X0) stays `&v1`.
     assert(!g_isManaged);
     simulateMovingGc();
+    // The admission may wait for another one
+    g_relocFrom = g_admitRelocFrom;
+    g_relocTo = g_admitRelocTo;
 
     // Windows calls `scalanative_personality` with EXCEPTION_TARGET_UNWIND
     // right before `RtlRestoreContext` overwrites Rax/X0 with `returnValue`.
@@ -223,11 +230,11 @@ void RtlUnwindEx(PVOID targetFrame, PVOID targetIp, EXCEPTION_RECORD *record,
         scalanative_personality(record, targetFrame, ctx, &dummyDisp);
     assert(disp == ExceptionContinueSearch);
 
-    // Must STILL be Unmanaged and rooted across RtlRestoreContext!
-    if (record->ExceptionInformation[LANDING_EXCEPTION] != 0) {
-        assert(!g_isManaged);
+    // Must be Managed before RtlRestoreContext, which leaves references only
+    // in registers, and still rooted across it.
+    assert(g_isManaged);
+    if (record->ExceptionInformation[LANDING_EXCEPTION] != 0)
         assert(g_rootCount == 1U);
-    }
 
     g_unwindRawReturnVal = returnValue;
     longjmp(g_unwindEnv, 1);
@@ -284,8 +291,7 @@ int main(void) {
 
     // 2. Rooted HostException landing across Unmanaged host cleanups + moving
     //    GC relocation (`&v1 -> &v2` during RtlUnwindEx, then `&v2 -> &v3`
-    //    during `scalanative_externalGC_admit()` inside
-    //    `scalanative_windows_eh_land`).
+    //    during `scalanative_externalGC_admit()` inside the personality).
     {
         g_isManaged = false;
         g_rootCount = 0U;
@@ -349,18 +355,17 @@ int main(void) {
 
         g_relocFrom = &v1;
         g_relocTo = &v2;
+        g_admitRelocFrom = &v2;
+        g_admitRelocTo = &v3;
         if (setjmp(g_unwindEnv) == 0) {
             scalanative_personality(&rec, NULL, &ctx, &disp);
             assert(0 && "RtlUnwindEx must not return");
         }
-        // RtlUnwindEx received stale `&v1`; `landing->obj` is now `&v2`.
+        // RtlUnwindEx received stale `&v1`; `landing->obj` is now `&v3`.
         assert(g_unwindRawReturnVal == &v1);
-        assert(!g_isManaged);
+        assert(g_isManaged);
         assert(g_rootCount == 1U);
 
-        // Now simulate a second relocation `&v2 -> &v3` during admit()!
-        g_relocFrom = &v2;
-        g_relocTo = &v3;
         Exception landed = scalanative_windows_eh_land(g_unwindRawReturnVal);
         assert(g_isManaged);
         assert(landed == &v3);
