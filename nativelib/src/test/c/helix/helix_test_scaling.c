@@ -865,14 +865,16 @@ allocPinFragmentedRegionWithInteriorAndTailDead(uintptr_t *outPinnedRoot,
         // Dead tail filler (~180 KB)
         for (int k = 0; k < 15; k++) {
             volatile Object *dead = (Object *)scalanative_GC_alloc_array(
-                byteArrayRtti, 12 * 1024, 1);
+                objArrayRtti, (12U * 1024U) / sizeof(HelixRef_t),
+                sizeof(HelixRef_t));
             (void)dead;
         }
     } else {
         // Dead interior filler (~180 KB) before the pinned anchor
         for (int k = 0; k < 15; k++) {
             volatile Object *dead = (Object *)scalanative_GC_alloc_array(
-                byteArrayRtti, 12 * 1024, 1);
+                objArrayRtti, (12U * 1024U) / sizeof(HelixRef_t),
+                sizeof(HelixRef_t));
             (void)dead;
         }
         anchor = allocNode(5000 + idx);
@@ -897,8 +899,9 @@ setupB1MovedHolderForTest41(uintptr_t *pinRoots, uintptr_t *outRawWrapperRoot,
     TestNode *rawTarget = allocNode(555001ULL);
     *outMaskedTargetAddr = (uintptr_t)rawTarget ^ TEST41_ADDR_XOR;
     for (int k = 0; k < 15; k++) {
-        volatile Object *dead =
-            (Object *)scalanative_GC_alloc_array(byteArrayRtti, 12 * 1024, 1);
+        volatile Object *dead = (Object *)scalanative_GC_alloc_array(
+            objArrayRtti, (12U * 1024U) / sizeof(HelixRef_t),
+            sizeof(HelixRef_t));
         (void)dead;
     }
     // Region B: UNPINNED sparse region containing `rawHolder` (reachable ONLY
@@ -916,8 +919,9 @@ setupB1MovedHolderForTest41(uintptr_t *pinRoots, uintptr_t *outRawWrapperRoot,
     rawHolder->tag = 555002ULL;
     *outMaskedHolderAddr = (uintptr_t)rawHolder ^ TEST41_ADDR_XOR;
     for (int k = 0; k < 15; k++) {
-        volatile Object *dead =
-            (Object *)scalanative_GC_alloc_array(byteArrayRtti, 12 * 1024, 1);
+        volatile Object *dead = (Object *)scalanative_GC_alloc_array(
+            objArrayRtti, (12U * 1024U) / sizeof(HelixRef_t),
+            sizeof(HelixRef_t));
         (void)dead;
     }
     TestNode *a0 = (TestNode *)atomic_load_explicit(
@@ -953,8 +957,9 @@ static NOINLINE uint32_t setupB2IntraCardRegionForTest41(uintptr_t b2Roots[3]) {
     assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)anchorTail) ==
            HelixHeap_RegionIndex(&helixHeap, (uintptr_t)objA));
     for (int k = 0; k < 14; k++) {
-        volatile Object *dead =
-            (Object *)scalanative_GC_alloc_array(byteArrayRtti, 12 * 1024, 1);
+        volatile Object *dead = (Object *)scalanative_GC_alloc_array(
+            objArrayRtti, (12U * 1024U) / sizeof(HelixRef_t),
+            sizeof(HelixRef_t));
         (void)dead;
     }
     atomic_store((_Atomic(uintptr_t) *)&b2Roots[0], (uintptr_t)objA);
@@ -976,11 +981,14 @@ setupD2DenseUnpinnedOldRegionForTest41(uintptr_t pinRoots[40]) {
     HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
     TestNode *head = allocNode(820000ULL);
     uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)head);
-    // 2 * 110 KB live byte arrays = ~220 KB live (>85% of 256 KB region),
-    // both allocated inside `rIdx` via medium direct-alloc, leaving ~20 KB tail
-    // (>= 16 KB minGap).
-    void *arr1 = scalanative_GC_alloc_array(byteArrayRtti, 110 * 1024, 1);
-    void *arr2 = scalanative_GC_alloc_array(byteArrayRtti, 110 * 1024, 1);
+    // 2 * 110 KB live object arrays = ~220 KB live (>85% of 256 KB region),
+    // both allocated inside non-leaf `rIdx` via medium direct-alloc, leaving
+    // ~20 KB tail (>= 16 KB minGap).
+    size_t elems110k = (110U * 1024U) / sizeof(HelixRef_t);
+    void *arr1 =
+        scalanative_GC_alloc_array(objArrayRtti, elems110k, sizeof(HelixRef_t));
+    void *arr2 =
+        scalanative_GC_alloc_array(objArrayRtti, elems110k, sizeof(HelixRef_t));
     assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)arr1) == rIdx);
     assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)arr2) == rIdx);
     helixRawStoreField(&head->next, arr1);

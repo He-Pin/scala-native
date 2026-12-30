@@ -130,6 +130,14 @@ void HelixSynchronizer_Release(bool callerIsMutator);
 // flushed to it before closing. Returns true if the file was opened and stats
 // enabled.
 bool HelixSynchronizer_OpenStatsFile(const char *path);
+// True when `GC_STATS_FILE` is active and >= 1 buffered STW pause record has
+// not yet been flushed to disk (lock-free 2-load check, 0 cost when disabled).
+bool HelixSynchronizer_HasPendingStats(void);
+// Flush buffered STW pause records if at least 250 ms have elapsed since the
+// last flush without blocking on `synchronizerLock` (safe on background idle
+// wakeups so low-pause large-heap stages & recovery windows never strand
+// buffered records across phase boundaries).
+void HelixSynchronizer_FlushStatsIfStale(uint64_t nowNs);
 // Flush buffered STW pause telemetry and close GC_STATS_FILE safely at process
 // exit without deadlocking against an active background GC safepoint pause.
 //

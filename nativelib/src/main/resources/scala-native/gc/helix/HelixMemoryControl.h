@@ -35,6 +35,23 @@ struct HelixHeap;
 #define HELIX_DEFAULT_GC_INTENSITY_PCT 5U
 #define HELIX_MIN_GC_INTENSITY_PCT 1U
 #define HELIX_MAX_GC_INTENSITY_PCT 50U
+// Minimum wall-clock observation window (25 ms) before updating the GC CPU
+// intensity EWMA and PI integral when no mutator allocation stall occurred.
+// Why 25 ms:
+//   - Prevents back-to-back Young -> Old GC completions (~1–5 ms apart, zero
+//     intervening mutator run time) from dividing Old GC worker CPU by a
+//     degenerate sub-millisecond `deltaWallNs`, which otherwise synthesizes a
+//     ~40x artificial intensity spike and triggers spurious 2x–4x heap
+//     expand/shrink sawtooth oscillation.
+//   - Zero lost GC CPU accounting: deferred cycles intentionally leave
+//     `lastControlWallNs` / `lastControlGcCpuNs` unchanged, so their full
+//     thread CPU time accumulates into the next >= 25 ms observation window.
+//   - Zero added stall/burst latency: emergency allocation stalls
+//     (`deltaStallNs > 0`) bypass this minimum window immediately, and
+//     allocation-velocity fast-attack expansion (`youngAllocRateBps`) still
+//     evaluates on every cycle. At 25 ms, small-heap PI convergence (4 EWMA
+//     steps) completes in ~100 ms.
+#define HELIX_CONTROL_MIN_WINDOW_NS 25000000ULL
 // Good-Neighbor free host/cgroup memory backoff threshold: 120 permille = 12%.
 #define HELIX_GOOD_NEIGHBOR_FREE_PERMILLE 120U
 // Anonymous-RSS pressure direct-clean bypass thresholds (permille):

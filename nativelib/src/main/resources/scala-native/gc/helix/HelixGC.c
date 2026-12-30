@@ -118,10 +118,28 @@ NOINLINE void scalanative_GC_shutdown(void) {
 // nested `noinline` TLS accessor call per allocation while still preventing
 // LLVM from hoisting TLS addresses into suspending Scala frames.
 #define HELIX_FAST_CURRENT_TLAB() SN_THREAD_LOCAL_DIRECT(helixCurrentTlab)
+#define HELIX_FAST_CURRENT_MUTATOR()                                           \
+    SN_THREAD_LOCAL_DIRECT(currentMutatorThread)
 #else
 #define HELIX_ALLOC_MAYBE_NOINLINE
 #define HELIX_FAST_CURRENT_TLAB() helixCurrentTlab
+#define HELIX_FAST_CURRENT_MUTATOR() currentMutatorThread
 #endif
+
+static inline void *helixTryFastLeafTlabAlloc(size_t size) {
+    MutatorThread *self = HELIX_FAST_CURRENT_MUTATOR();
+    if (LIKELY(self != NULL)) {
+        HelixAllocBuffer *leaf = &self->leafTlab;
+        uintptr_t cur = leaf->cursor;
+        uintptr_t limit = leaf->limit;
+        if (LIKELY(size <= limit - cur)) {
+            __atomic_store_n(&leaf->cursor, cur + size, __ATOMIC_RELAXED);
+            __builtin_prefetch((void *)(cur + 288), 0, 3);
+            return (void *)cur;
+        }
+    }
+    return NULL;
+}
 
 // Go 1.27-inspired 80-byte size-specialized fast paths: 1-argument entrypoints
 // for 8..80B objects eliminate call-site `size` immediate materialization,
@@ -257,7 +275,7 @@ scalanative_GC_helix_alloc_raw_ptr_box(void *info, size_t size) {
         size_t alignedSz = Helix_AlignUp(
             size < HELIX_ALLOC_ALIGNMENT ? HELIX_ALLOC_ALIGNMENT : size,
             HELIX_ALLOC_ALIGNMENT);
-        MutatorThread *self = currentMutatorThread;
+        MutatorThread *self = HELIX_FAST_CURRENT_MUTATOR();
         if (LIKELY(self != NULL && !UNLIKELY(atomic_load_explicit(
                                        &helixHeap.weakRefsCollectedPending,
                                        memory_order_relaxed)))) {
@@ -289,11 +307,27 @@ scalanative_GC_helix_alloc_raw_ptr_box(void *info, size_t size) {
 
 #define DEFINE_HELIX_ALLOC_ARRAY_STRIDE(STRIDE, SHIFT)                         \
     HELIX_ALLOC_MAYBE_NOINLINE void *                                          \
-        scalanative_GC_helix_alloc_array_##STRIDE(Rtti *info, size_t length) { \
+    scalanative_GC_helix_alloc_array_##STRIDE(Rtti *info, size_t length) {     \
         if (LIKELY(length <= 8192U)) {                                         \
             size_t size =                                                      \
                 Helix_AlignUp(sizeof(ArrayHeader) + (length << (SHIFT)),       \
                               HELIX_ALLOC_ALIGNMENT);                          \
+            if (size >= HELIX_YOUNG_LEAF_MIN_BYTES &&                          \
+                HelixObject_IsPointerFreeArray(info)) {                        \
+                void *leafMem = helixTryFastLeafTlabAlloc(size);               \
+                if (LIKELY(leafMem != NULL)) {                                 \
+                    ArrayHeader *arr = (ArrayHeader *)leafMem;                 \
+                    ArrayHeader_SetDimensions(arr, (int32_t)length,            \
+                                              (int32_t)(STRIDE));              \
+                    Object_SetRtti((Object *)arr, info);                       \
+                    HelixBitmap_SetExclusiveRelease(                           \
+                        &helixHeap.allocBitmap,                                \
+                        HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)arr));   \
+                    return (void *)arr;                                        \
+                }                                                              \
+                return HelixHeap_AllocArraySlow(info, length,                  \
+                                                (size_t)(STRIDE));             \
+            }                                                                  \
             HelixAllocBuffer *tlab = HELIX_FAST_CURRENT_TLAB();                \
             uintptr_t cur = tlab->cursor;                                      \
             uintptr_t limit = tlab->limit;                                     \
@@ -334,6 +368,21 @@ scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
                !(stride == 1 && HelixObject_IsIntrinsicPinned(info)))) {
         size_t size = Helix_AlignUp(sizeof(ArrayHeader) + length * stride,
                                     HELIX_ALLOC_ALIGNMENT);
+        if (size >= HELIX_YOUNG_LEAF_MIN_BYTES &&
+            HelixObject_IsPointerFreeArray(info)) {
+            void *leafMem = helixTryFastLeafTlabAlloc(size);
+            if (LIKELY(leafMem != NULL)) {
+                ArrayHeader *arr = (ArrayHeader *)leafMem;
+                ArrayHeader_SetDimensions(arr, (int32_t)length,
+                                          (int32_t)stride);
+                Object_SetRtti((Object *)arr, info);
+                HelixBitmap_SetExclusiveRelease(
+                    &helixHeap.allocBitmap,
+                    HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)arr));
+                return (void *)arr;
+            }
+            return HelixHeap_AllocArraySlow(info, length, stride);
+        }
         HelixAllocBuffer *tlab = HELIX_FAST_CURRENT_TLAB();
         uintptr_t cur = tlab->cursor;
         uintptr_t limit = tlab->limit;
@@ -415,16 +464,33 @@ scalanative_GC_helix_copy_of_prim(Rtti *arrcls, void *srcObj, size_t srcPos,
         size_t size = Helix_AlignUp(sizeof(ArrayHeader) + newBytes,
                                     HELIX_ALLOC_ALIGNMENT);
         if (size < 2048U) {
-            HelixAllocBuffer *tlab = HELIX_FAST_CURRENT_TLAB();
-            uintptr_t cur = tlab->cursor;
-            uintptr_t limit = tlab->limit;
-            if (LIKELY(size <= limit - cur)) {
-                __atomic_store_n(&tlab->cursor, cur + size, __ATOMIC_RELAXED);
-                __builtin_prefetch((void *)(cur + 288), 0, 3);
-                ArrayHeader *arr = (ArrayHeader *)cur;
+            void *mem = NULL;
+            bool usedLeafTlab = false;
+            if (size >= HELIX_YOUNG_LEAF_MIN_BYTES &&
+                HelixObject_IsPointerFreeArray(arrcls)) {
+                mem = helixTryFastLeafTlabAlloc(size);
+                usedLeafTlab = (mem != NULL);
+            } else {
+                HelixAllocBuffer *tlab = HELIX_FAST_CURRENT_TLAB();
+                uintptr_t cur = tlab->cursor;
+                uintptr_t limit = tlab->limit;
+                if (LIKELY(size <= limit - cur)) {
+                    __atomic_store_n(&tlab->cursor, cur + size,
+                                     __ATOMIC_RELAXED);
+                    __builtin_prefetch((void *)(cur + 288), 0, 3);
+                    mem = (void *)cur;
+                }
+            }
+            if (LIKELY(mem != NULL)) {
+                ArrayHeader *arr = (ArrayHeader *)mem;
                 ArrayHeader_SetDimensions(arr, (int32_t)newLen,
                                           (int32_t)stride);
                 Object_SetRtti((Object *)arr, arrcls);
+                if (usedLeafTlab) {
+                    HelixBitmap_SetExclusiveRelease(
+                        &helixHeap.allocBitmap,
+                        HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)arr));
+                }
                 size_t copyBytes = copyLen * stride;
                 if (LIKELY(copyBytes > 0U)) {
                     const Object *resolvedSrc = (const Object *)srcObj;
@@ -739,6 +805,92 @@ uint32_t scalanative_GC_get_memory_pressure_permille(void) {
     uint32_t reserveR = HelixHeap_MinFreeReserveRegions(&helixHeap);
     return HelixPolicy_ComputeMemoryPressurePermille(comm, maxEff, freeR,
                                                      reserveR);
+}
+
+void scalanative_GC_add_memory_pressure(int64_t deltaBytes) {
+    if (deltaBytes == 0 || !helixHeap.initialized) {
+        return;
+    }
+    uint64_t cur = atomic_load_explicit(&helixHeap.externalMemoryBytes,
+                                        memory_order_relaxed);
+    uint64_t next;
+    for (;;) {
+        next = HelixPolicy_UpdateExternalMemoryBytes(cur, deltaBytes);
+        if (atomic_compare_exchange_weak_explicit(
+                &helixHeap.externalMemoryBytes, &cur, next,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            break;
+        }
+    }
+    if (deltaBytes < 0) {
+        // Dekker `seq_cst` release handshake pairing with
+        // `HelixHeap_CompleteExternalMemoryGcCycle`: bump epoch, reset
+        // zero-release backoff, and ratchet baseline down to `next`.
+        atomic_fetch_add_explicit(&helixHeap.externalMemoryReleaseEpoch, 1ULL,
+                                  memory_order_seq_cst);
+        atomic_store_explicit(&helixHeap.consecutiveZeroExtOldGcs, 0U,
+                              memory_order_seq_cst);
+        HelixHeap_RatchetExternalBaselineDown(&helixHeap, next);
+        return;
+    }
+    if (UNLIKELY(HelixMemoryControl_IsEpsilon(&helixHeap.memCtrl))) {
+        return;
+    }
+    // Zero-lock fast filter: steady-state pooled direct buffers stay at or
+    // below `externalMemoryBaselineBytes` (or within 4 MiB floor).
+    uint64_t baseFast = atomic_load_explicit(
+        &helixHeap.externalMemoryBaselineBytes, memory_order_relaxed);
+    if (next <= baseFast ||
+        (next - baseFast) < HELIX_EXTERNAL_MEM_MIN_TRIGGER_BYTES) {
+        return;
+    }
+    if (atomic_load_explicit(&helixHeap.oldGcActive, memory_order_acquire)) {
+        return;
+    }
+    // Acquire-load `oldGcActive == false` BEFORE acquire-loading baseline,
+    // backoff, and `oldTriggerMinRegions` (release-acquire chaining from Old
+    // GC completion).
+    uint64_t curBase = atomic_load_explicit(
+        &helixHeap.externalMemoryBaselineBytes, memory_order_acquire);
+    uint32_t curZeroExt = atomic_load_explicit(
+        &helixHeap.consecutiveZeroExtOldGcs, memory_order_acquire);
+    uint32_t committed = HelixHeap_CommittedRegions(&helixHeap);
+    uint64_t committedBytes =
+        (uint64_t)committed * (uint64_t)helixHeap.regionSize;
+    uint32_t oldMinR = atomic_load_explicit(&helixHeap.oldTriggerMinRegions,
+                                            memory_order_acquire);
+    if (!HelixPolicy_ShouldTriggerExternalMemoryOldGC(
+            next, curBase, committedBytes, (uint64_t)helixHeap.maxHeapSize,
+            committed, helixHeap.maxRegions, oldMinR, curZeroExt, false)) {
+        return;
+    }
+    if (HelixHeap_EnsureBgCoordinator(&helixHeap)) {
+        HelixHeap_RequestAsyncGC(&helixHeap, false, true);
+    } else {
+        // Single-threaded build: run synchronously only when safely inside a
+        // top-level Managed mutator frame (never inside weak-ref callbacks or
+        // nested GC frames).
+        MutatorThread *self = currentMutatorThread;
+        if (self != NULL &&
+            atomic_load_explicit(&self->state, memory_order_relaxed) ==
+                GC_MutatorThreadState_Managed &&
+            atomic_load_explicit(&self->gcEntryStackTop,
+                                 memory_order_relaxed) == 0 &&
+            !HelixCollector_IsInWeakRefCallback() &&
+            !HelixHeap_HasUsableRecycledGapHeadroom(&helixHeap)) {
+            uint64_t seenFull = atomic_load_explicit(&helixHeap.fullGcCount,
+                                                     memory_order_acquire);
+            HelixCollector_CollectOldIfNoFull(&helixHeap, true, seenFull);
+        }
+    }
+}
+
+uint64_t scalanative_GC_get_external_memory_bytes(void) {
+    if (!helixHeap.initialized) {
+        return 0ULL;
+    }
+    return atomic_load_explicit(&helixHeap.externalMemoryBytes,
+                                memory_order_acquire);
 }
 
 size_t scalanative_GC_get_init_heapsize(void) { return helixHeap.minHeapSize; }

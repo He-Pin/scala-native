@@ -361,6 +361,43 @@ bool HelixPolicy_ShouldTriggerPermPinOldGC(
     uint32_t permPinOldNew, uint32_t baseDyn, uint32_t oldMinR,
     uint32_t consecutiveZeroReclaimOldGcs, bool oldGcActive);
 
+// =============================================================================
+// Off-Heap / Direct Buffer Pool External Memory Pressure Policy
+// =============================================================================
+// Pure overflow-free integer arithmetic (1:1 mirrored in Lean 4
+// `HelixPinRescue.lean`, TLA+ `HelixPinRescue.tla`, and 32/64-bit CBMC).
+// - Saturating delta accumulation over `[0, UINT64_MAX]` with UB-free handling
+//   of `INT64_MIN`.
+// - Anti-thrashing delta-watermark trigger (`externalBytes - baseline >=
+//   trigger`) with exponential backoff `2^min(zeroExtGcs, 4)` (`1x..16x`) so
+//   steady-state live direct buffer pools incur 0 extra Old GCs while leaking
+//   cleaner-backed direct buffers trigger proactive concurrent Old GC.
+#define HELIX_EXTERNAL_MEM_MIN_TRIGGER_BYTES ((uint64_t)4ULL << 20)
+#define HELIX_EXTERNAL_MEM_MAX_BACKOFF_SHIFT 4U
+
+uint64_t HelixPolicy_UpdateExternalMemoryBytes(uint64_t current, int64_t delta);
+
+uint64_t HelixPolicy_ComputeExternalMemoryTriggerBytes(
+    uint64_t committedBytes, uint64_t maxHeapBytes,
+    uint32_t consecutiveZeroExtOldGcs);
+
+bool HelixPolicy_ShouldTriggerExternalMemoryOldGC(
+    uint64_t externalBytes, uint64_t externalBaselineBytes,
+    uint64_t committedBytes, uint64_t maxHeapBytes, uint32_t committed,
+    uint32_t maxRegions, uint32_t oldMinR, uint32_t consecutiveZeroExtOldGcs,
+    bool oldGcActive);
+
+// Overflow-free direct buffer quota reservation check (`reserved + request <=
+// limit`) and automatic page-alignment selection (for `io_uring` / `O_DIRECT`
+// / chunk pools) verified bit-precisely in CBMC 32/64-bit and Lean 4.
+bool HelixPolicy_CanReserveDirectMemory(uint64_t reservedBytes,
+                                        uint64_t requestBytes,
+                                        uint64_t limitBytes);
+
+uint64_t HelixPolicy_SelectDirectBufferAlignment(uint64_t capacity,
+                                                 uint64_t pageSize,
+                                                 uint64_t requestedAlignment);
+
 uint32_t HelixPolicy_ComputeStarvedNurseryCap(uint32_t committed,
                                               uint32_t activeStripes);
 

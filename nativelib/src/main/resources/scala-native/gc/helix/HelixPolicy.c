@@ -1170,6 +1170,91 @@ bool HelixPolicy_ShouldTriggerPermPinOldGC(
     return effPermPin >= thresh;
 }
 
+uint64_t HelixPolicy_UpdateExternalMemoryBytes(uint64_t current,
+                                               int64_t delta) {
+    if (delta >= 0) {
+        uint64_t add = (uint64_t)delta;
+        return (UINT64_MAX - current < add) ? UINT64_MAX : (current + add);
+    }
+    // Well-defined modulo-2^64 unsigned magnitude avoids signed overflow UB
+    // when `delta == INT64_MIN`.
+    uint64_t sub = (uint64_t)0ULL - (uint64_t)delta;
+    return (current <= sub) ? 0ULL : (current - sub);
+}
+
+uint64_t HelixPolicy_ComputeExternalMemoryTriggerBytes(
+    uint64_t committedBytes, uint64_t maxHeapBytes,
+    uint32_t consecutiveZeroExtOldGcs) {
+    uint64_t base = committedBytes >> 2; // 25% of committed managed heap
+    uint64_t cap = maxHeapBytes >> 1;    // 50% of max managed heap
+    if (cap < HELIX_EXTERNAL_MEM_MIN_TRIGGER_BYTES) {
+        cap = HELIX_EXTERNAL_MEM_MIN_TRIGGER_BYTES;
+    }
+    if (base < HELIX_EXTERNAL_MEM_MIN_TRIGGER_BYTES) {
+        base = HELIX_EXTERNAL_MEM_MIN_TRIGGER_BYTES;
+    }
+    if (base > cap) {
+        base = cap;
+    }
+    uint32_t shift =
+        consecutiveZeroExtOldGcs > HELIX_EXTERNAL_MEM_MAX_BACKOFF_SHIFT
+            ? HELIX_EXTERNAL_MEM_MAX_BACKOFF_SHIFT
+            : consecutiveZeroExtOldGcs;
+    if (base > (UINT64_MAX >> shift)) {
+        return UINT64_MAX;
+    }
+    return base << shift;
+}
+
+bool HelixPolicy_ShouldTriggerExternalMemoryOldGC(
+    uint64_t externalBytes, uint64_t externalBaselineBytes,
+    uint64_t committedBytes, uint64_t maxHeapBytes, uint32_t committed,
+    uint32_t maxRegions, uint32_t oldMinR, uint32_t consecutiveZeroExtOldGcs,
+    bool oldGcActive) {
+    if (oldGcActive || committed == 0U || committedBytes == 0ULL ||
+        externalBytes <= externalBaselineBytes) {
+        return false;
+    }
+    if (oldMinR >= committed || (maxRegions > 0U && oldMinR >= maxRegions)) {
+        return false;
+    }
+    uint64_t delta = externalBytes - externalBaselineBytes;
+    uint64_t trigger = HelixPolicy_ComputeExternalMemoryTriggerBytes(
+        committedBytes, maxHeapBytes, consecutiveZeroExtOldGcs);
+    return delta >= trigger;
+}
+
+bool HelixPolicy_CanReserveDirectMemory(uint64_t reservedBytes,
+                                        uint64_t requestBytes,
+                                        uint64_t limitBytes) {
+    if (requestBytes == 0ULL) {
+        return true;
+    }
+    if (requestBytes > limitBytes) {
+        return false;
+    }
+    return reservedBytes <= (limitBytes - requestBytes);
+}
+
+uint64_t HelixPolicy_SelectDirectBufferAlignment(uint64_t capacity,
+                                                 uint64_t pageSize,
+                                                 uint64_t requestedAlignment) {
+    if (capacity == 0ULL) {
+        return 0ULL;
+    }
+    if (requestedAlignment != 0ULL) {
+        if ((requestedAlignment & (requestedAlignment - 1ULL)) != 0ULL) {
+            return 0ULL;
+        }
+        return requestedAlignment;
+    }
+    if (pageSize >= 4096ULL && (pageSize & (pageSize - 1ULL)) == 0ULL &&
+        capacity >= pageSize) {
+        return pageSize;
+    }
+    return 0ULL;
+}
+
 uint32_t HelixPolicy_ComputeStarvedNurseryCap(uint32_t committed,
                                               uint32_t activeStripes) {
     uint32_t stripes = activeStripes < 1U ? 1U : activeStripes;

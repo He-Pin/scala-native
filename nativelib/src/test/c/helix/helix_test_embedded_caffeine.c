@@ -1409,7 +1409,10 @@ static NOINLINE void test68SetupPinnedNeighborPtr(Rtti *boxedPtrRtti,
     ArrayHeader *yArr = NULL;
     bool sameRegion = false;
     for (int attempt = 0; attempt < 16 && !sameRegion; attempt++) {
-        pinned = scalanative_GC_alloc_array(byteArrayRtti, 64U, 1U);
+        // Allocate both byte arrays >= HELIX_YOUNG_LEAF_MIN_BYTES so they pack
+        // into the same Young `LEAF` region (`leafTlab` /
+        // `activeYoungLeafPool`).
+        pinned = scalanative_GC_alloc_array(byteArrayRtti, 512U, 1U);
         assert(pinned != NULL);
         scalanative_GC_helix_pin(pinned);
         yArr =

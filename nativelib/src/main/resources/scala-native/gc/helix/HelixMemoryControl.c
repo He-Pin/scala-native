@@ -2913,8 +2913,13 @@ void HelixMemoryControl_InitFromEnv(HelixHeap *heap) {
     atomic_init(&mc->promoHoldTicks, 0U);
     atomic_init(&mc->allocHoldTicks, 0U);
     atomic_init(&mc->piIntegralPermille, 0);
+    // Initialize unpopulated ring slots to `0U` (NOT `250U`): readers guard
+    // with `consMarkRingIdx > 0U`, so seeding `250U` poisoned
+    // `RollingMax4U32` on Old GC #1..#3 with a phantom 25% `oldScanBps`
+    // promotion floor and triggered spurious proactive heap growth right after
+    // Old GC #1 on low-promotion services.
     for (int ci = 0; ci < 4; ci++) {
-        atomic_init(&mc->consMarkRingPm[ci], 250U);
+        atomic_init(&mc->consMarkRingPm[ci], 0U);
     }
     atomic_init(&mc->consMarkRingIdx, 0U);
     atomic_init(&mc->memoryPressurePermille, 0U);
@@ -3055,7 +3060,7 @@ void HelixMemoryControl_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&mc->allocHoldTicks, 0U, memory_order_relaxed);
     atomic_store_explicit(&mc->piIntegralPermille, 0, memory_order_relaxed);
     for (int ci = 0; ci < 4; ci++) {
-        atomic_store_explicit(&mc->consMarkRingPm[ci], 250U,
+        atomic_store_explicit(&mc->consMarkRingPm[ci], 0U,
                               memory_order_relaxed);
     }
     atomic_store_explicit(&mc->consMarkRingIdx, 0U, memory_order_relaxed);
@@ -3532,59 +3537,73 @@ void HelixMemoryControl_OnGcCycleEnd(HelixHeap *heap, bool isOldGc,
             atomic_load_explicit(&mc->lastControlGcCpuNs, memory_order_relaxed);
         // Drop out-of-order concurrent cycle completion timestamps rather than
         // synthesizing a tiny denominator that saturates GC intensity to 100%.
+        // Also defer EWMA/PI updates across degenerate sub-window back-to-back
+        // completions (`deltaWallNs < HELIX_CONTROL_MIN_WINDOW_NS`, e.g. a fast
+        // Old GC finishing ~1–5 ms after Young GC) whenever monotonic thread
+        // CPU accounting is active (`curCpuNs > 0`) and zero allocation stalls
+        // occurred (`deltaStallNs == 0`). Leaving `lastControlWallNs` and
+        // `lastControlGcCpuNs` untouched guarantees every nanosecond of the
+        // deferred GC's CPU time stays accumulated in `curCpuNs - prevCpuNs`
+        // for the next >= 25 ms window (zero dropped work, zero aliasing
+        // spikes), while any allocation stall (`deltaStallNs > 0`) bypasses
+        // the window immediately for 0 ms emergency response.
         if (cycleEndNs > prevWallNs) {
-            atomic_store_explicit(&mc->lastControlWallNs, cycleEndNs,
-                                  memory_order_relaxed);
-            if (curCpuNs > prevCpuNs) {
-                atomic_store_explicit(&mc->lastControlGcCpuNs, curCpuNs,
-                                      memory_order_relaxed);
-            }
             uint64_t deltaWallNs = cycleEndNs - prevWallNs;
-            uint64_t cycleWallNs = (cycleEndNs > cycleStartNs)
-                                       ? (cycleEndNs - cycleStartNs)
-                                       : 100000ULL;
-            if (deltaWallNs < cycleWallNs) {
-                deltaWallNs = cycleWallNs;
-            }
-            // Use measured worker+coordinator CLOCK_THREAD_CPUTIME_ID; only
-            // fall back to cycle wall time if the platform thread CPU clock is
-            // unavailable (`curCpuNs == 0`).
-            uint64_t deltaCpuNs =
-                (curCpuNs > 0ULL)
-                    ? ((curCpuNs > prevCpuNs) ? (curCpuNs - prevCpuNs) : 0ULL)
-                    : cycleWallNs;
-
-            // Law 3 + Dimensionally Exact Stall-Inclusive TCP:
-            // Combine GC worker CPU time with per-mutator allocation-stall wall
-            // fraction scaled to `min(activeMutators, m_eff / 1000)` without
-            // double-dividing by `mutCount` on multi-core hosts.
             uint64_t curStallNs = atomic_load_explicit(&heap->allocStallTotalNs,
                                                        memory_order_relaxed);
             uint64_t prevStallNs = atomic_load_explicit(&mc->lastControlStallNs,
                                                         memory_order_relaxed);
-            if (curStallNs > prevStallNs) {
-                atomic_store_explicit(&mc->lastControlStallNs, curStallNs,
-                                      memory_order_relaxed);
-            }
             uint64_t deltaStallNs =
                 curStallNs > prevStallNs ? (curStallNs - prevStallNs) : 0ULL;
-            size_t mutCount = atomic_load_explicit(&heap->lastStwMutatorCount,
-                                                   memory_order_relaxed);
-            uint32_t effCpuMilli = HelixMemoryControl_EffectiveCpuMilli(mc);
-            uint64_t tcpWorkNs = HelixPolicy_ComputeStallInclusiveTcpWorkNs(
-                deltaCpuNs, deltaStallNs, mutCount, effCpuMilli);
-            uint32_t instPm = HelixPolicy_ComputeGcIntensityPermille(
-                tcpWorkNs, deltaWallNs, mutCount, effCpuMilli);
-            uint32_t prevEwma = atomic_load_explicit(
-                &mc->gcCpuIntensityPermille, memory_order_relaxed);
-            nextEwma = (prevEwma == 0U)
-                           ? instPm
-                           : (uint32_t)(((uint64_t)prevEwma * 3ULL +
-                                         (uint64_t)instPm) >>
-                                        2);
-            atomic_store_explicit(&mc->gcCpuIntensityPermille, nextEwma,
-                                  memory_order_release);
-            updatedMetrics = true;
+            if (prevWallNs == 0ULL || curCpuNs == 0ULL || deltaStallNs > 0ULL ||
+                deltaWallNs >= HELIX_CONTROL_MIN_WINDOW_NS) {
+                atomic_store_explicit(&mc->lastControlWallNs, cycleEndNs,
+                                      memory_order_relaxed);
+                if (curCpuNs > prevCpuNs) {
+                    atomic_store_explicit(&mc->lastControlGcCpuNs, curCpuNs,
+                                          memory_order_relaxed);
+                }
+                uint64_t cycleWallNs = (cycleEndNs > cycleStartNs)
+                                           ? (cycleEndNs - cycleStartNs)
+                                           : 100000ULL;
+                if (deltaWallNs < cycleWallNs) {
+                    deltaWallNs = cycleWallNs;
+                }
+                // Use measured worker+coordinator CLOCK_THREAD_CPUTIME_ID; only
+                // fall back to cycle wall time if the platform thread CPU clock
+                // is unavailable (`curCpuNs == 0`).
+                uint64_t deltaCpuNs =
+                    (curCpuNs > 0ULL)
+                        ? ((curCpuNs > prevCpuNs) ? (curCpuNs - prevCpuNs)
+                                                  : 0ULL)
+                        : cycleWallNs;
+
+                // Law 3 + Dimensionally Exact Stall-Inclusive TCP:
+                // Combine GC worker CPU time with per-mutator allocation-stall
+                // wall fraction scaled to `min(activeMutators, m_eff / 1000)`
+                // without double-dividing by `mutCount` on multi-core hosts.
+                if (curStallNs > prevStallNs) {
+                    atomic_store_explicit(&mc->lastControlStallNs, curStallNs,
+                                          memory_order_relaxed);
+                }
+                size_t mutCount = atomic_load_explicit(
+                    &heap->lastStwMutatorCount, memory_order_relaxed);
+                uint32_t effCpuMilli = HelixMemoryControl_EffectiveCpuMilli(mc);
+                uint64_t tcpWorkNs = HelixPolicy_ComputeStallInclusiveTcpWorkNs(
+                    deltaCpuNs, deltaStallNs, mutCount, effCpuMilli);
+                uint32_t instPm = HelixPolicy_ComputeGcIntensityPermille(
+                    tcpWorkNs, deltaWallNs, mutCount, effCpuMilli);
+                uint32_t prevEwma = atomic_load_explicit(
+                    &mc->gcCpuIntensityPermille, memory_order_relaxed);
+                nextEwma = (prevEwma == 0U)
+                               ? instPm
+                               : (uint32_t)(((uint64_t)prevEwma * 3ULL +
+                                             (uint64_t)instPm) >>
+                                            2);
+                atomic_store_explicit(&mc->gcCpuIntensityPermille, nextEwma,
+                                      memory_order_release);
+                updatedMetrics = true;
+            }
         }
         atomic_store_explicit(&mc->controlMetricsBusy, false,
                               memory_order_release);
@@ -3875,6 +3894,10 @@ void HelixMemoryControl_OnIdleTick(HelixHeap *heap) {
             &heap->activeYoungPool, 2U,
             HelixActivePool_MinStripesFor(heap, &heap->activeYoungPool,
                                           committed));
+        (void)HelixActivePool_ContractOnIdleFloorEx(
+            &heap->activeYoungLeafPool, 2U,
+            HelixActivePool_MinStripesFor(heap, &heap->activeYoungLeafPool,
+                                          committed));
         (void)HelixActivePool_ContractOnIdle(&heap->activeRawPtrPool);
     }
     if (copyIdle) {
@@ -4151,10 +4174,17 @@ uint32_t HelixMemoryControl_PretouchStep(HelixHeap *heap,
     // Law 8: Never burn scarce CFS burst tokens or oversubscribed CPU cycles
     // speculatively faulting zero pages while the container is actively
     // throttled or severely oversubscribed.
+    // PITFALL: Unlike memory-releasing decay (which must bypass CPU throttling
+    // under low host/cgroup RAM so pages are still returned to the OS),
+    // speculative pretouch faults fresh pages into RAM. Pass
+    // `HELIX_GOOD_NEIGHBOR_FREE_PERMILLE` (120 permille) — never
+    // `HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE` (350 permille) — so pretouch
+    // defers across the entire `[120, 1000]` permille band whenever CFS
+    // throttling or oversubscription is active.
     if (HelixPolicy_ShouldDeferBackgroundOverhead(
             HelixMemoryControl_CfsThrottlePermille(&heap->memCtrl),
             HelixMemoryControl_OversubPenaltyPermille(&heap->memCtrl),
-            freeHostPm, HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE)) {
+            freeHostPm, HELIX_GOOD_NEIGHBOR_FREE_PERMILLE)) {
         return 0U;
     }
 

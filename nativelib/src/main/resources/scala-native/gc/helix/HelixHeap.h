@@ -208,9 +208,13 @@ typedef enum HelixWorkerTask {
 // 0 = not in CSet
 // 1 = in Young CSet (evacuate to Survivor or promote to Old)
 // 2 = in Old Group CSet (evacuate to Old)
+// 3 = in Young Pin-Probe set (never move; mark live in `youngPinLiveBitmap`
+//     via Roots/Card-Scan/Young-Evac/LVB so Finish-Young STW can prune dead
+//     pins in-Young and immediately reclaim zero-live YOUNG_LEAF regions)
 #define HELIX_CSET_NONE ((uint8_t)0)
 #define HELIX_CSET_YOUNG ((uint8_t)1)
 #define HELIX_CSET_OLD ((uint8_t)2)
+#define HELIX_CSET_YOUNG_PINNED ((uint8_t)3)
 
 struct HelixHeap;
 
@@ -487,8 +491,15 @@ typedef struct HelixHeap {
     // under `metadataLock` (closes any grow-vs-lazy-table commit race).
     uint32_t metadataCommittedRegions;
     atomic_bool youngMetadataReady;
+    atomic_bool youngPermPinSeen;
+    atomic_bool youngPinProbeReady;
     atomic_bool oldMetadataReady;
     _Atomic(uint32_t) groupRSetReadyMask;
+    // Lazily mapped Young-only granule bitmap exclusively owned by Young GC
+    // (`HELIX_CSET_YOUNG_PINNED` liveness probe; completely disjoint from Old
+    // GC `liveBitmap` & `oldPreclear`). Zero VA/RSS until a Young region is
+    // permanently pinned (`youngPermPinSeen`).
+    HelixBitmap youngPinLiveBitmap;
     // Snapshot of dirty cards taken at Young GC start for concurrent scanning.
     uint8_t *cardSnapshot;
     // Accumulated incremental dirty cards during multi-round old evacuation
@@ -560,8 +571,9 @@ typedef struct HelixHeap {
     _Atomic(uint32_t) committedRegions;
     // Compact 1-bit-per-region Fast Gear bitmaps over [0..maxRegions)
     // (256 B @ 16 GiB, 2 KiB @ 128 GiB; zero mutator write-barrier tax):
-    // - scannableRegionBitmap: 1 for YOUNG, SURVIVOR, non-leaf OLD, HUMONGOUS;
-    //                          0 for FREE, RESERVED, RECLAIMING, OLD_LEAF.
+    // - scannableRegionBitmap: 1 for non-leaf YOUNG/SURVIVOR/OLD/HUMONGOUS;
+    //                          0 for FREE, RESERVED, RECLAIMING, and all LEAF
+    //                          regions (YOUNG_LEAF, OLD_LEAF, HUMONGOUS_LEAF).
     // - youngRegionBitmap:     1 for YOUNG and SURVIVOR; 0 otherwise.
     // - oldRegionBitmap:       1 for OLD (both pointer-bearing and OLD_LEAF);
     //                          0 otherwise. Isolates 512 regions per 64B line
@@ -618,6 +630,12 @@ typedef struct HelixHeap {
     // contention (eliminating Orphaned Region Race via lock-serialized
     // install).
     HelixActiveRegionPool activeYoungPool;
+    // Dedicated Young `LEAF` pool (`HELIX_REGION_YOUNG` +
+    // `HELIX_REGION_FLAG_LEAF`) for pointer-free primitive arrays
+    // `[HELIX_YOUNG_LEAF_MIN_BYTES .. regionSize / 2]`: keeps FFI/I/O/codec
+    // buffers segregated from mixed object TLABs so pinning a buffer never
+    // forces `YOUNG_FULL_SCAN` card walks or mixed Old evacuations.
+    HelixActiveRegionPool activeYoungLeafPool;
     // Shared active To-Space copy region pools reused across GC cycles &
     // workers so small promotions pack densely without multi-core CAS hotspots.
     HelixActiveRegionPool activeOldCopyPool;
@@ -931,6 +949,14 @@ typedef struct HelixHeap {
     // new growth since the last major mark eliminates distributed decrement
     // drift and guarantees truly live pinned regions never re-trigger Old GC.
     _Atomic(uint32_t) permPinOldNewSinceMajorGc;
+    // Off-heap / direct native buffer memory pressure feedback (for pooled
+    // direct buffer allocators and cleaner-backed off-heap buffers). Cache-line
+    // isolated so mutator pressure updates never false-share with Young/Old
+    // trigger flags.
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t externalMemoryBytes;
+    atomic_uint_fast64_t externalMemoryBaselineBytes;
+    atomic_uint_fast64_t externalMemoryReleaseEpoch;
+    _Atomic(uint32_t) consecutiveZeroExtOldGcs;
     // Dynamic To-Space region reserves published inside Init-Young / Init-Group
     // STWs (on fixed-cap / at-max heaps) and cleared at Finish-Young /
     // Finish-Group / Full STW so concurrent mutators cannot steal committed
@@ -1556,17 +1582,94 @@ static inline void HelixActivePool_PruneUnpinnedSlotsSTW(
 static inline void HelixHeap_RecordPermanentPin(HelixHeap *heap, HelixRegion *r,
                                                 bool updateFinalMarkHint) {
     uint32_t prevPins = HelixRegion_AddPermanentPinReturnPrev(r);
-    if (prevPins == 0U &&
-        (HelixRegionState)atomic_load_explicit(
-            &r->state, memory_order_acquire) == HELIX_REGION_OLD) {
-        atomic_fetch_add_explicit(&heap->permPinOldNewSinceMajorGc, 1U,
-                                  memory_order_release);
+    if (prevPins == 0U) {
+        HelixRegionState rSt = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_acquire);
+        if (rSt == HELIX_REGION_OLD) {
+            atomic_fetch_add_explicit(&heap->permPinOldNewSinceMajorGc, 1U,
+                                      memory_order_release);
+        } else if (rSt == HELIX_REGION_YOUNG ||
+                   rSt == HELIX_REGION_YOUNG_SURVIVOR) {
+            if (!atomic_load_explicit(&heap->youngPermPinSeen,
+                                      memory_order_relaxed)) {
+                atomic_store_explicit(&heap->youngPermPinSeen, true,
+                                      memory_order_release);
+            }
+        }
     }
     if (updateFinalMarkHint &&
         atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
                              memory_order_relaxed) < 65536U) {
         atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions, 1U,
                                   memory_order_release);
+    }
+}
+
+// Lock-free monotonic ratchet-down of `externalMemoryBaselineBytes` when
+// off-heap direct buffers are freed (`deltaBytes < 0`), preventing stale
+// post-GC baseline snapshots from sticking above live external bytes.
+static inline void HelixHeap_RatchetExternalBaselineDown(HelixHeap *heap,
+                                                         uint64_t capBytes) {
+    uint64_t curBase = atomic_load_explicit(&heap->externalMemoryBaselineBytes,
+                                            memory_order_seq_cst);
+    while (curBase > capBytes) {
+        if (atomic_compare_exchange_weak_explicit(
+                &heap->externalMemoryBaselineBytes, &curBase, capBytes,
+                memory_order_seq_cst, memory_order_seq_cst)) {
+            break;
+        }
+    }
+}
+
+// Reconcile off-heap external memory baseline and exponential anti-thrashing
+// backoff at the end of an Old GC or Full STW cycle. Pairs via `seq_cst`
+// Dekker handshake on `(externalMemoryBaselineBytes,
+// externalMemoryReleaseEpoch)` with concurrent
+// `scalanative_GC_add_memory_pressure` releases so a cleaner thread freeing
+// buffers right after Final-Mark STW is never clobbered by a stale baseline
+// store.
+static inline void HelixHeap_CompleteExternalMemoryGcCycle(
+    HelixHeap *heap, uint64_t preMarkExtBytes, uint64_t preMarkRelEpoch) {
+    uint64_t curRelEpoch = atomic_load_explicit(
+        &heap->externalMemoryReleaseEpoch, memory_order_acquire);
+    uint64_t curExt =
+        atomic_load_explicit(&heap->externalMemoryBytes, memory_order_acquire);
+    if (curRelEpoch != preMarkRelEpoch || curExt < preMarkExtBytes) {
+        atomic_store_explicit(&heap->consecutiveZeroExtOldGcs, 0U,
+                              memory_order_release);
+        HelixHeap_RatchetExternalBaselineDown(heap, curExt);
+        return;
+    }
+    if (curExt == 0ULL) {
+        atomic_store_explicit(&heap->consecutiveZeroExtOldGcs, 0U,
+                              memory_order_release);
+        HelixHeap_RatchetExternalBaselineDown(heap, 0ULL);
+        return;
+    }
+    uint64_t prevBase = atomic_load_explicit(&heap->externalMemoryBaselineBytes,
+                                             memory_order_acquire);
+    if (curExt <= prevBase) {
+        // Live direct buffer pool stayed at or below its already-anchored
+        // baseline across an unrelated managed-heap Old GC: preserve current
+        // backoff sensitivity without spurious desensitization.
+        return;
+    }
+    uint32_t prevZero = atomic_load_explicit(&heap->consecutiveZeroExtOldGcs,
+                                             memory_order_relaxed);
+    uint32_t nextZero = (prevZero < HELIX_EXTERNAL_MEM_MAX_BACKOFF_SHIFT)
+                            ? (prevZero + 1U)
+                            : HELIX_EXTERNAL_MEM_MAX_BACKOFF_SHIFT;
+    atomic_store_explicit(&heap->consecutiveZeroExtOldGcs, nextZero,
+                          memory_order_seq_cst);
+    atomic_store_explicit(&heap->externalMemoryBaselineBytes, curExt,
+                          memory_order_seq_cst);
+    if (UNLIKELY(atomic_load_explicit(&heap->externalMemoryReleaseEpoch,
+                                      memory_order_seq_cst) != curRelEpoch)) {
+        uint64_t latestExt = atomic_load_explicit(&heap->externalMemoryBytes,
+                                                  memory_order_acquire);
+        atomic_store_explicit(&heap->consecutiveZeroExtOldGcs, 0U,
+                              memory_order_release);
+        HelixHeap_RatchetExternalBaselineDown(heap, latestExt);
     }
 }
 
@@ -2608,9 +2711,16 @@ static inline bool HelixHeap_HasYoungMetadata(const HelixHeap *heap) {
                                 memory_order_acquire);
 }
 
+static inline bool HelixHeap_HasYoungPinProbeBitmap(const HelixHeap *heap) {
+    return atomic_load_explicit(&heap->youngPinProbeReady,
+                                memory_order_acquire);
+}
+
 static inline bool HelixHeap_HasOldMetadata(const HelixHeap *heap) {
     return atomic_load_explicit(&heap->oldMetadataReady, memory_order_acquire);
 }
+
+void HelixHeap_EnsureYoungPinProbeBitmap(HelixHeap *heap);
 typedef enum HelixOomReason {
     HELIX_OOM_HEAP_SPACE = 0,
     HELIX_OOM_STALL_TIMEOUT = 1

@@ -383,6 +383,10 @@ static void helixReleaseMetadataTailRange(const HelixHeap *heap,
         helixAdviseMetadataTailSliceOS(heap, heap->cardBackingYoung, cardStart,
                                        cardEnd, pageSize);
     }
+    if (atomic_load_explicit(&heap->youngPinProbeReady, memory_order_acquire)) {
+        helixAdviseMetadataTailSliceOS(heap, heap->youngPinLiveBitmap.words,
+                                       granStart >> 3, granEnd >> 3, pageSize);
+    }
     if (atomic_load_explicit(&heap->oldMetadataReady, memory_order_acquire)) {
         helixAdviseMetadataTailSliceOS(heap, heap->liveBitmap.words,
                                        granStart >> 3, granEnd >> 3, pageSize);
@@ -1939,11 +1943,12 @@ uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap) {
         // tier ceiling using an atomic CAS-min loop (synchronizing cleanly with
         // lock-free contention expansion in HelixActivePool_NoteContention),
         // and sweep retired upper hint slots for non-pinned pools.
-        HelixActiveRegionPool *pools[6] = {
-            &heap->activeYoungPool,       &heap->activeOldCopyPool,
-            &heap->activeOldLeafCopyPool, &heap->activeSurvivorCopyPool,
-            &heap->activeRawPtrPool,      &heap->activePinnedPool};
-        for (int p = 0; p < 6; p++) {
+        HelixActiveRegionPool *pools[7] = {
+            &heap->activeYoungPool,        &heap->activeYoungLeafPool,
+            &heap->activeOldCopyPool,      &heap->activeOldLeafCopyPool,
+            &heap->activeSurvivorCopyPool, &heap->activeRawPtrPool,
+            &heap->activePinnedPool};
+        for (int p = 0; p < 7; p++) {
             uint32_t maxTierStripes =
                 HelixActivePool_MaxStripesFor(heap, pools[p], newCommitted);
             uint32_t curS = atomic_load_explicit(&pools[p]->stripeCount,

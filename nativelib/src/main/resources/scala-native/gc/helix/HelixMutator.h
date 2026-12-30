@@ -140,6 +140,7 @@ typedef struct HelixMutatorThread {
     // 0..63 to avoid TLS displacement inflation per MPLR '26 §4.5):
     HelixAllocBuffer oldLeafCopyPlab;
     HelixAllocBuffer rawPtrLab;
+    HelixAllocBuffer leafTlab;
     HelixYoungPlabSet youngCopyPlabs;
     HelixOldLvbBuffer oldLvbBuf;
     // Thread-local staging buffer for virtual-thread SuspendedStacks owners
@@ -199,7 +200,8 @@ typedef HelixMutatorThread MutatorThread;
 extern HelixAllocBuffer helixEmptyTlabSentinel;
 SN_THREAD_LOCAL_DECLARE(MutatorThread *, currentMutatorThread);
 #define currentMutatorThread SN_THREAD_LOCAL(currentMutatorThread)
-SN_THREAD_LOCAL_DECLARE(HelixAllocBuffer *, helixCurrentTlab);
+SN_THREAD_LOCAL_DECLARE_LINKAGE(HELIX_INTERNAL, HelixAllocBuffer *,
+                                helixCurrentTlab);
 #define helixCurrentTlab SN_THREAD_LOCAL(helixCurrentTlab)
 
 static inline void HelixMutator_SetCurrent(MutatorThread *self) {
@@ -257,6 +259,8 @@ void HelixMutatorThread_Reap(MutatorThread *thread);
 void HelixMutatorThread_FlushTlabMetrics(MutatorThread *thread);
 void HelixMutatorThread_FlushRawPtrLabMetrics(MutatorThread *thread);
 void HelixMutatorThread_RetireRawPtrLab(MutatorThread *thread);
+void HelixMutatorThread_FlushLeafTlabMetrics(MutatorThread *thread);
+void HelixMutatorThread_RetireLeafTlab(MutatorThread *thread);
 uintptr_t HelixMutatorThread_AlignTlabForSnapshot(MutatorThread *thread,
                                                   size_t alignment);
 void HelixMutatorThread_RetireBuffersEx(MutatorThread *thread,

@@ -758,17 +758,17 @@ void helix_waitYoungGcIdle(HelixHeap *heap, bool callerIsMutator)
     }
 }
 
-void helix_recomputeRegionPermanentPinsSTW(HelixHeap *heap, HelixRegion *r) {
+bool helix_recomputeRegionPermanentPinsSTWEx(HelixHeap *heap, HelixRegion *r) {
     if (atomic_load_explicit(&r->permanentPinCount, memory_order_relaxed) ==
         0U) {
-        return;
+        return false;
     }
     uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, r->id);
     uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_relaxed);
     uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
     if (top <= base) {
         atomic_store_explicit(&r->permanentPinCount, 0, memory_order_release);
-        return;
+        return false;
     }
 
     size_t gStart = HelixHeap_GranuleIndex(heap, base);
@@ -780,6 +780,7 @@ void helix_recomputeRegionPermanentPinsSTW(HelixHeap *heap, HelixRegion *r) {
     size_t startWord = gStart >> 6;
     size_t endWord = (gTop + 63) >> 6;
     uint32_t livePinCount = 0;
+    bool hasPostTamsPin = false;
 
     for (size_t w = startWord; w < endWord; w++) {
         uint64_t pins = atomic_load_explicit(&heap->pinBitmap.words[w],
@@ -788,19 +789,25 @@ void helix_recomputeRegionPermanentPinsSTW(HelixHeap *heap, HelixRegion *r) {
             continue;
         size_t wordBitBase = w << 6;
         uint64_t keepMask;
+        uint64_t postTamsMask = 0ULL;
         if (wordBitBase + 64 <= gTams) {
             keepMask = atomic_load_explicit(&heap->liveBitmap.words[w],
                                             memory_order_relaxed);
         } else if (wordBitBase >= gTams) {
             keepMask = ~0ULL; // Allocate-black region [tams, top)
+            postTamsMask = ~0ULL;
         } else {
             unsigned split = (unsigned)(gTams - wordBitBase);
             uint64_t belowMask = (1ULL << split) - 1ULL;
             uint64_t liveW = atomic_load_explicit(&heap->liveBitmap.words[w],
                                                   memory_order_relaxed);
             keepMask = (liveW & belowMask) | ~belowMask;
+            postTamsMask = ~belowMask;
         }
         uint64_t survivingPins = pins & keepMask;
+        if ((survivingPins & postTamsMask) != 0ULL) {
+            hasPostTamsPin = true;
+        }
         if (survivingPins != pins) {
             atomic_store_explicit(&heap->pinBitmap.words[w], survivingPins,
                                   memory_order_relaxed);
@@ -810,6 +817,11 @@ void helix_recomputeRegionPermanentPinsSTW(HelixHeap *heap, HelixRegion *r) {
 
     atomic_store_explicit(&r->permanentPinCount, livePinCount,
                           memory_order_release);
+    return hasPostTamsPin;
+}
+
+void helix_recomputeRegionPermanentPinsSTW(HelixHeap *heap, HelixRegion *r) {
+    (void)helix_recomputeRegionPermanentPinsSTWEx(heap, r);
 }
 
 bool HelixCollector_IsObjectLiveAfterOldMark(HelixHeap *heap, Object *obj) {
@@ -890,6 +902,17 @@ static void rescuePinnedCSetSlotVisitor(HelixHeap *heap, void *slot,
             heap->cardTable[sc] = 1;
         }
     } else if (ctx->csetTag == HELIX_CSET_YOUNG) {
+        if (UNLIKELY(heap->csetTable[targetR] == HELIX_CSET_YOUNG_PINNED)) {
+            Object *tObj = (Object *)val;
+            if (!HelixHeap_IsValidRetiredObjectStart(heap, targetR, tObj)) {
+                tObj = HelixHeap_FindObjectContaining(heap, val);
+            }
+            if (tObj != NULL) {
+                HelixBitmap_SetAtomic(
+                    &heap->youngPinLiveBitmap,
+                    HelixHeap_GranuleIndex(heap, (uintptr_t)tObj));
+            }
+        }
         HelixRegionState resSt = (HelixRegionState)atomic_load_explicit(
             &heap->regions[targetR].state, memory_order_relaxed);
         if (resSt == HELIX_REGION_YOUNG ||
@@ -1747,6 +1770,28 @@ void HelixCollector_CheckTriggers(HelixHeap *heap) {
         if (HelixPolicy_ShouldTriggerPermPinOldGC(
                 committed, heap->maxRegions, oldR, curPermPinNew, baseDyn,
                 curOldMin, curZeroReclaim, false)) {
+            needOld = true;
+        }
+    }
+    if (!needOld &&
+        UNLIKELY(atomic_load_explicit(&heap->externalMemoryBytes,
+                                      memory_order_relaxed) >
+                 atomic_load_explicit(&heap->externalMemoryBaselineBytes,
+                                      memory_order_relaxed)) &&
+        !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire)) {
+        uint64_t curExt = atomic_load_explicit(&heap->externalMemoryBytes,
+                                               memory_order_acquire);
+        uint64_t curExtBase = atomic_load_explicit(
+            &heap->externalMemoryBaselineBytes, memory_order_acquire);
+        uint32_t curOldMin = atomic_load_explicit(&heap->oldTriggerMinRegions,
+                                                  memory_order_acquire);
+        uint32_t curZeroExt = atomic_load_explicit(
+            &heap->consecutiveZeroExtOldGcs, memory_order_acquire);
+        uint64_t committedBytes =
+            (uint64_t)committed * (uint64_t)heap->regionSize;
+        if (HelixPolicy_ShouldTriggerExternalMemoryOldGC(
+                curExt, curExtBase, committedBytes, (uint64_t)heap->maxHeapSize,
+                committed, heap->maxRegions, curOldMin, curZeroExt, false)) {
             needOld = true;
         }
     }

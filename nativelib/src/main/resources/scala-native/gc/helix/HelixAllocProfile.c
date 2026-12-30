@@ -612,6 +612,7 @@ static bool helixAllocSetRateLocked(size_t meanBytes) {
     MutatorThread *self = currentMutatorThread;
     if (self != NULL) {
         HelixMutatorThread_RetireRawPtrLab(self);
+        HelixMutatorThread_RetireLeafTlab(self);
         self->allocSampleRemBytes = 0ULL;
         helixAllocEnsureThreadRng(self, meanBytes);
         HelixAllocProfile_ClampFreshTlab(self);

@@ -2355,9 +2355,14 @@ NOINLINE void test_size_specialized_alloc_and_copy_of_prim(void) {
                                                          rawSz);
             assert(me->rawPtrLab.cursor != 0U);
             const size_t savedRate = HelixAllocProfile_GetSampleRate();
-            (void)HelixAllocProfile_SetSampleRate(524288U);
-            assert(me->rawPtrLab.cursor == 0U && me->rawPtrLab.limit == 0U);
-            (void)HelixAllocProfile_SetSampleRate(savedRate);
+            bool rateSet = HelixAllocProfile_SetSampleRate(524288U);
+#if (UINTPTR_MAX == UINT64_MAX) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+            assert(rateSet);
+#endif
+            if (rateSet) {
+                assert(me->rawPtrLab.cursor == 0U && me->rawPtrLab.limit == 0U);
+                (void)HelixAllocProfile_SetSampleRate(savedRate);
+            }
         }
 #endif
 

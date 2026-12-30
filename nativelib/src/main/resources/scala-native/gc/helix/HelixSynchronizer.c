@@ -468,8 +468,10 @@ void HelixSynchronizer_ResetPauseInfo(void) {
 }
 
 #define HELIX_STW_STATS_BATCH 32
+#define HELIX_STW_STATS_FLUSH_INTERVAL_NS 250000000ULL
 #define HELIX_STW_STATS_EXIT_WAIT_MS 200ULL
 static atomic_bool helixStwStatsEnabled = false;
+static atomic_size_t helixStwBufPending = 0U;
 static helix_mutex_t helixStwStatsIoLock;
 static bool
     helixStwStatsAtExitRegistered HELIX_GUARDED_BY(helixStwStatsIoLock) = false;
@@ -477,6 +479,8 @@ static FILE *helixStwStatsFile HELIX_GUARDED_BY(helixStwStatsIoLock) = NULL;
 static HelixStwRecord
     helixStwBuf[HELIX_STW_STATS_BATCH] HELIX_GUARDED_BY(synchronizerLock);
 static size_t helixStwBufCount HELIX_GUARDED_BY(synchronizerLock) = 0;
+static uint64_t
+    helixStwStatsLastFlushNs HELIX_GUARDED_BY(synchronizerLock) = 0ULL;
 static uint64_t helixCurStwStartNs HELIX_GUARDED_BY(synchronizerLock) = 0;
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
 static uint64_t helixCurStwStoppedNs HELIX_GUARDED_BY(synchronizerLock) = 0;
@@ -670,6 +674,39 @@ static void helixStwStatsWriteBatch(const HelixStwRecord *recs, size_t n) {
     helix_mutex_unlock(&helixStwStatsIoLock);
 }
 
+bool HelixSynchronizer_HasPendingStats(void) {
+    return UNLIKELY(atomic_load_explicit(&helixStwStatsEnabled,
+                                         memory_order_acquire)) &&
+           atomic_load_explicit(&helixStwBufPending, memory_order_acquire) > 0U;
+}
+
+void HelixSynchronizer_FlushStatsIfStale(uint64_t nowNs) {
+    if (LIKELY(!HelixSynchronizer_HasPendingStats())) {
+        return;
+    }
+    HelixStwRecord batch[HELIX_STW_STATS_BATCH];
+    size_t count = 0U;
+    if (!helix_mutex_tryLock(&synchronizerLock)) {
+        return;
+    }
+    if (atomic_load_explicit(&helixStwStatsEnabled, memory_order_relaxed) &&
+        helixStwBufCount > 0U &&
+        (helixStwStatsLastFlushNs == 0ULL ||
+         (nowNs >= helixStwStatsLastFlushNs &&
+          (nowNs - helixStwStatsLastFlushNs) >=
+              HELIX_STW_STATS_FLUSH_INTERVAL_NS))) {
+        memcpy(batch, helixStwBuf, helixStwBufCount * sizeof(HelixStwRecord));
+        count = helixStwBufCount;
+        helixStwBufCount = 0U;
+        helixStwStatsLastFlushNs = nowNs;
+        atomic_store_explicit(&helixStwBufPending, 0U, memory_order_release);
+    }
+    helix_mutex_unlock(&synchronizerLock);
+    if (count > 0U) {
+        helixStwStatsWriteBatch(batch, count);
+    }
+}
+
 NOINLINE void HelixSynchronizer_FlushStatsOnExit(void) {
     if (!atomic_load_explicit(&helixStwStatsEnabled, memory_order_acquire))
         return;
@@ -701,6 +738,8 @@ NOINLINE void HelixSynchronizer_FlushStatsOnExit(void) {
                 memcpy(tail, helixStwBuf, n * sizeof(HelixStwRecord));
                 helixStwBufCount = 0;
             }
+            atomic_store_explicit(&helixStwBufPending, 0U,
+                                  memory_order_release);
             helix_mutex_unlock(&synchronizerLock);
             locked = true;
             break;
@@ -2517,12 +2556,21 @@ void HelixSynchronizer_Release(bool callerIsMutator)
         }
         if (UNLIKELY(statsActive)) {
             helixStwBuf[helixStwBufCount++] = rec;
-            if (helixStwBufCount >= HELIX_STW_STATS_BATCH) {
+            bool shouldFlush = (helixStwBufCount >= HELIX_STW_STATS_BATCH) ||
+                               (rec.phase == HELIX_PHASE_FULL_STW) ||
+                               (helixStwStatsLastFlushNs == 0ULL) ||
+                               (endNs >= helixStwStatsLastFlushNs &&
+                                (endNs - helixStwStatsLastFlushNs) >=
+                                    HELIX_STW_STATS_FLUSH_INTERVAL_NS);
+            if (shouldFlush) {
                 memcpy(flushBatch, helixStwBuf,
                        helixStwBufCount * sizeof(HelixStwRecord));
                 flushCount = helixStwBufCount;
                 helixStwBufCount = 0;
+                helixStwStatsLastFlushNs = endNs;
             }
+            atomic_store_explicit(&helixStwBufPending, helixStwBufCount,
+                                  memory_order_release);
         }
     }
     helixCurDiag.active = false;
@@ -2735,12 +2783,21 @@ void HelixSynchronizer_Release(bool callerIsMutator)
         if (UNLIKELY(atomic_load_explicit(&helixStwStatsEnabled,
                                           memory_order_acquire))) {
             helixStwBuf[helixStwBufCount++] = rec;
-            if (helixStwBufCount >= HELIX_STW_STATS_BATCH) {
+            bool shouldFlush = (helixStwBufCount >= HELIX_STW_STATS_BATCH) ||
+                               (rec.phase == HELIX_PHASE_FULL_STW) ||
+                               (helixStwStatsLastFlushNs == 0ULL) ||
+                               (endNs >= helixStwStatsLastFlushNs &&
+                                (endNs - helixStwStatsLastFlushNs) >=
+                                    HELIX_STW_STATS_FLUSH_INTERVAL_NS);
+            if (shouldFlush) {
                 memcpy(flushBatch, helixStwBuf,
                        helixStwBufCount * sizeof(HelixStwRecord));
                 flushCount = helixStwBufCount;
                 helixStwBufCount = 0;
+                helixStwStatsLastFlushNs = endNs;
             }
+            atomic_store_explicit(&helixStwBufPending, helixStwBufCount,
+                                  memory_order_release);
         }
     }
     helix_mutex_unlock(&synchronizerLock);

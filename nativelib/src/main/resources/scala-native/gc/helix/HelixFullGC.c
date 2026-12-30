@@ -527,6 +527,10 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                           memory_order_release);
     MemoryPools_beforeCollection();
     GCHooks_markStarted();
+    uint64_t preFullExtBytes =
+        atomic_load_explicit(&heap->externalMemoryBytes, memory_order_acquire);
+    uint64_t preFullRelEpoch = atomic_load_explicit(
+        &heap->externalMemoryReleaseEpoch, memory_order_acquire);
 
     HelixMutatorThreads_ForEach(t) {
         HelixMutatorThread_RetireBuffersEx(t, false);
@@ -534,6 +538,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
         t->oldLvbBuf.count = 0U;
     }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
+    HelixActivePool_ResetSlots(&heap->activeYoungLeafPool);
     HelixActivePool_ResetSlots(&heap->activeRawPtrPool);
     HelixHeap_ClearRecycledGaps(heap);
     (void)HelixVerify_FlushQuarantine(heap);
@@ -754,6 +759,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     // so compactPlab never copies into an existing sparse Old region (with
     // liveBytes > 0) that a later iteration of this loop would mark CSet!
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
+    HelixActivePool_ResetSlots(&heap->activeYoungLeafPool);
     HelixActivePool_ResetSlots(&heap->activeRawPtrPool);
     HelixActivePool_ResetSlots(&heap->activeOldCopyPool);
     HelixActivePool_ResetSlots(&heap->activeOldLeafCopyPool);
@@ -1542,6 +1548,8 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
         atomic_store_explicit(&heap->consecutiveLowGainOldGcs, 0U,
                               memory_order_release);
     }
+    HelixHeap_CompleteExternalMemoryGcCycle(heap, preFullExtBytes,
+                                            preFullRelEpoch);
     atomic_store_explicit(&heap->bgRequestYoung, false, memory_order_release);
     atomic_store_explicit(&heap->bgRequestOld, false, memory_order_release);
 

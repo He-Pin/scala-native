@@ -346,6 +346,7 @@ void HelixVerify_SetNocache(HelixHeap *heap, bool enabled) {
     HelixMutatorThreads_ForEach(it) {
         if (enabled) {
             HelixMutatorThread_RetireRawPtrLab(it);
+            HelixMutatorThread_RetireLeafTlab(it);
             if (it->tlab.limit > it->tlab.cursor) {
                 if (it->tlabSampleEnd < it->tlab.limit) {
                     it->tlabSampleEnd = it->tlab.limit;
@@ -921,6 +922,18 @@ static void verifyEnqueueReachable(VerifyGraphCtx *gctx, Object *obj,
         }
         return;
     }
+    if (gctx->phase == HELIX_VERIFY_FINISH_YOUNG &&
+        heap->csetTable[rIdx] == HELIX_CSET_YOUNG_PINNED &&
+        !HelixRegion_IsTransientOrCyclePinned(r, HELIX_CYCLE_PIN_YOUNG) &&
+        strictExact) {
+        size_t pg = HelixHeap_GranuleIndex(heap, addr);
+        if (!HelixBitmap_Test(&heap->youngPinLiveBitmap, pg)) {
+            verifyFail(pName,
+                       "reachable object in HELIX_CSET_YOUNG_PINNED missing "
+                       "from youngPinLiveBitmap",
+                       addr, rIdx);
+        }
+    }
     uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
     if (addr >= top) {
         if (strictExact) {
@@ -998,8 +1011,8 @@ static void verifyEnqueueReachable(VerifyGraphCtx *gctx, Object *obj,
     if (HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF)) {
         Rtti *rtti = HelixObject_RttiFromHeader(h);
         if (!HelixObject_IsPointerFree(rtti)) {
-            verifyFail(pName, "pointer-bearing object inside OLD_LEAF region",
-                       rIdx, addr);
+            verifyFail(pName, "pointer-bearing object inside LEAF region", rIdx,
+                       addr);
         }
         return;
     }
@@ -1513,7 +1526,8 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
         case HELIX_REGION_YOUNG:
         case HELIX_REGION_YOUNG_SURVIVOR:
             cntYoung++;
-            if (inFreeBm || !inScanBm || !inYoungBm) {
+            if (inFreeBm || !inYoungBm ||
+                inScanBm != ((flags & HELIX_REGION_FLAG_LEAF) == 0U)) {
                 regErr = "YOUNG region summary/free bitmap parity mismatch";
                 regErrA = rId;
                 regErrB = (uintptr_t)st;
@@ -1932,14 +1946,18 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
     // 1f. Active region pool slot & recycledGap hygiene (no dangling/unreturned
     //     slots pointing into FREE/RECLAIMING/RESERVED or beyond committed).
     if (regErr == NULL) {
-        (void)(verifyActivePoolLocked(heap, &heap->activeYoungPool, committed,
-                                      HELIX_REGION_YOUNG, 0U,
-                                      HELIX_REGION_FLAG_RAW_PTR, &regErr,
-                                      &regErrA, &regErrB) &&
-               verifyActivePoolLocked(heap, &heap->activeRawPtrPool, committed,
-                                      HELIX_REGION_YOUNG,
-                                      HELIX_REGION_FLAG_RAW_PTR, 0U, &regErr,
-                                      &regErrA, &regErrB) &&
+        (void)(verifyActivePoolLocked(
+                   heap, &heap->activeYoungPool, committed, HELIX_REGION_YOUNG,
+                   0U, HELIX_REGION_FLAG_RAW_PTR | HELIX_REGION_FLAG_LEAF,
+                   &regErr, &regErrA, &regErrB) &&
+               verifyActivePoolLocked(
+                   heap, &heap->activeYoungLeafPool, committed,
+                   HELIX_REGION_YOUNG, HELIX_REGION_FLAG_LEAF,
+                   HELIX_REGION_FLAG_RAW_PTR, &regErr, &regErrA, &regErrB) &&
+               verifyActivePoolLocked(
+                   heap, &heap->activeRawPtrPool, committed, HELIX_REGION_YOUNG,
+                   HELIX_REGION_FLAG_RAW_PTR, HELIX_REGION_FLAG_LEAF, &regErr,
+                   &regErrA, &regErrB) &&
                verifyActivePoolLocked(
                    heap, &heap->activeOldCopyPool, committed, HELIX_REGION_OLD,
                    0U, HELIX_REGION_FLAG_LEAF, &regErr, &regErrA, &regErrB) &&
@@ -2927,7 +2945,7 @@ static void checkmarkMarkObject(CheckmarkCtx *cctx, Object *obj,
         cctx->failed = true;
         cctx->badObj = addr;
         if (cctx->abortOnFail) {
-            verifyFail("Checkmark", "pointer-bearing object inside OLD_LEAF",
+            verifyFail("Checkmark", "pointer-bearing object inside LEAF region",
                        rIdx, addr);
         }
         return;
