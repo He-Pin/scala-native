@@ -169,9 +169,13 @@ private[scalanative] object HelixBarrierVerifier {
               if externName(callee).exists(nm =>
                 nm == "scalanative_GC_alloc_small" ||
                   HelixBarriers.isHelixSizeSpecializedSmallAlloc(nm) ||
-                  HelixBarriers.isHelixSmallArrayAlloc(nm)
+                  HelixBarriers.isHelixSmallArrayAlloc(nm) ||
+                  HelixBarriers.isHelixStrideSpecializedArrayAlloc(nm)
               ) =>
-            if (externName(callee).exists(HelixBarriers.isHelixSmallArrayAlloc)) {
+            if (externName(callee).exists(nm =>
+                  HelixBarriers.isHelixSmallArrayAlloc(nm) ||
+                    HelixBarriers.isHelixStrideSpecializedArrayAlloc(nm)
+                )) {
               args.headOption match {
                 case Some(nir.Val.Global(nir.Global.Member(clsName, sig), _))
                     if sig == nir.Sig.Generated("type") &&

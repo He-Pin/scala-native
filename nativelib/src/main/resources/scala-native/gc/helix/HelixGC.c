@@ -253,6 +253,30 @@ scalanative_GC_helix_alloc_pinned(void *info, size_t size) {
 
 HELIX_ALLOC_MAYBE_NOINLINE void *
 scalanative_GC_helix_alloc_raw_ptr_box(void *info, size_t size) {
+    if (LIKELY(size <= HELIX_RAW_PTR_LAB_MAX_OBJ_BYTES)) {
+        size_t alignedSz = Helix_AlignUp(
+            size < HELIX_ALLOC_ALIGNMENT ? HELIX_ALLOC_ALIGNMENT : size,
+            HELIX_ALLOC_ALIGNMENT);
+        MutatorThread *self = currentMutatorThread;
+        if (LIKELY(self != NULL && !UNLIKELY(atomic_load_explicit(
+                                       &helixHeap.weakRefsCollectedPending,
+                                       memory_order_relaxed)))) {
+            HelixAllocBuffer *lab = &self->rawPtrLab;
+            uintptr_t cur = lab->cursor;
+            uintptr_t limit = lab->limit;
+            if (LIKELY(alignedSz <= limit - cur)) {
+                __atomic_store_n(&lab->cursor, cur + alignedSz,
+                                 __ATOMIC_RELAXED);
+                Object *obj = (Object *)cur;
+                Object_SetRtti(obj, (Rtti *)info);
+                size_t granule = HelixHeap_GranuleIndex(&helixHeap, cur);
+                HelixBitmap_SetExclusiveRelease(&helixHeap.allocBitmap,
+                                                granule);
+                return (void *)obj;
+            }
+        }
+        return HelixHeap_AllocRawPtrBox(&helixHeap, (Rtti *)info, alignedSz);
+    }
     if (UNLIKELY(size > SIZE_MAX - (HELIX_ALLOC_ALIGNMENT - 1U))) {
         HelixHeap_ThrowOutOfMemory(&helixHeap);
     }
@@ -265,7 +289,7 @@ scalanative_GC_helix_alloc_raw_ptr_box(void *info, size_t size) {
 
 #define DEFINE_HELIX_ALLOC_ARRAY_STRIDE(STRIDE, SHIFT)                         \
     HELIX_ALLOC_MAYBE_NOINLINE void *                                          \
-    scalanative_GC_helix_alloc_array_##STRIDE(Rtti *info, size_t length) {     \
+        scalanative_GC_helix_alloc_array_##STRIDE(Rtti *info, size_t length) { \
         if (LIKELY(length <= 8192U)) {                                         \
             size_t size =                                                      \
                 Helix_AlignUp(sizeof(ArrayHeader) + (length << (SHIFT)),       \

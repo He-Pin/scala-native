@@ -3157,6 +3157,40 @@ private[scalanative] object Lower {
         false
     }
 
+    /** Direct stride-specialized Helix array allocation when inline TLAB bump is inactive (`!inlinesAllocation` or constant arrays `>= 8192B`), bypassing
+     *  `Arrays$.alloc` wrapper frames, extra safepoint polls, module loads, and redundant post-alloc RTTI `.asInstanceOf` checks.
+     */
+    private def genHelixDirectArrayalloc(
+        buf: nir.InstructionBuilder,
+        n: nir.Local,
+        cls: Class,
+        arrayTy: nir.Type.RefKind,
+        strideAlloc: nir.Val.Global,
+        len: nir.Val
+    )(throwNegative: => Unit)(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
+      val lengthVal = len match {
+        case nir.Val.Int(c) if c >= 0 =>
+          nir.Val.Size(c.toLong)
+        case _ =>
+          val negativeL, okL = fresh()
+          buf.branch(buf.comp(nir.Comp.Slt, nir.Type.Int, len, zero, none), nir.Next(negativeL), nir.Next(okL))
+          buf.label(negativeL)
+          throwNegative
+          buf.unreachable(none)
+          buf.label(okL)
+          buf.conv(nir.Conv.Zext, nir.Type.Size, len, none)
+      }
+      buf.let(
+        n,
+        nir.Op.Call(
+          HelixBarriers.GCHelixAllocArrayStrideSig(arrayTy),
+          strideAlloc,
+          Seq(rtti(cls).const, lengthVal)
+        ),
+        unwind
+      )
+    }
+
     /** Allocates from the GC without the wrapper of the array class, which is called only for a negative length to throw.
      */
     private def genInlineArrayalloc(
@@ -3167,26 +3201,114 @@ private[scalanative] object Lower {
         stride: Long,
         len: nir.Val
     )(throwNegative: => Unit)(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
-      val (length, bytes) = len match {
-        case nir.Val.Int(length) if length >= 0 =>
-          (nir.Val.Size(length), nir.Val.Size(ArrayHeader.size + length * stride))
-        case _ =>
-          val negativeL, lengthL = fresh()
-          buf.branch(buf.comp(nir.Comp.Slt, nir.Type.Int, len, zero, none), nir.Next(negativeL), nir.Next(lengthL))
-          buf.label(negativeL)
-          throwNegative
-          buf.unreachable(none)
-          buf.label(lengthL)
-          val length = buf.conv(nir.Conv.Zext, nir.Type.Size, len, none)
-          val data = buf.bin(nir.Bin.Imul, nir.Type.Size, length, nir.Val.Size(stride), none)
-          (length, buf.bin(nir.Bin.Iadd, nir.Type.Size, data, nir.Val.Size(ArrayHeader.size), none))
-      }
-      val gcCall = nir.Op.Call(allocArraySig(arrayTy), allocArray, Seq(rtti(cls).const, length, nir.Val.Size(stride)))
-      AllocationFastPath.genAlloc(buf, fresh, n, arrayTy, bytes, gcCall, unwind) { obj =>
+      def initArrayHeader(obj: nir.Val): Unit = {
         genStoreHeader(buf, obj, cls)
         def header(idx: Int) = buf.elem(ArrayHeader.layout, obj, Seq(zero, nir.Val.Int(idx)), none)
         buf.store(nir.Type.Int, header(ArrayHeader.LengthIdx), len, none)
         buf.store(nir.Type.Int, header(ArrayHeader.StrideIdx), nir.Val.Int(stride.toInt), none)
+      }
+      val helixStrideAllocOpt =
+        if (platform.useHelixGCBarriers && stride <= Int.MaxValue)
+          HelixBarriers.GCHelixAllocArrayByStride.get(stride.toInt)
+        else None
+
+      helixStrideAllocOpt match {
+        case Some(strideAlloc) =>
+          len match {
+            case nir.Val.Int(c) if c >= 0 =>
+              val slowCall = nir.Op.Call(
+                HelixBarriers.GCHelixAllocArrayStrideSig(arrayTy),
+                strideAlloc,
+                Seq(rtti(cls).const, nir.Val.Size(c.toLong))
+              )
+              AllocationFastPath.genAlloc(
+                buf,
+                fresh,
+                n,
+                arrayTy,
+                nir.Val.Size(ArrayHeader.size + c.toLong * stride),
+                slowCall,
+                unwind
+              )(initArrayHeader)
+            case _ =>
+              val alignment = AllocationFastPath.helixAlignment(meta.config).toLong
+              val maxInlineElems =
+                ((LARGE_OBJECT_MIN_SIZE.toLong - alignment - ArrayHeader.size) / stride).toInt
+              // Branch on single unsigned i32 `len <= maxInlineElems` BEFORE computing
+              // byte size or loading TLAB cursor/limit: eliminates the 2nd `size < 8192`
+              // compare, keeps `alignedBytes` dead across all branches (zero extra GPR
+              // spills in tight loops), and relegates `len < 0` to cold `outOfBoundsL`.
+              val inBoundsL, outOfBoundsL, negL, largeOrRefillL = fresh()
+              val inBounds =
+                buf.comp(nir.Comp.Ule, nir.Type.Int, len, nir.Val.Int(maxInlineElems), none)
+              val likelyInBounds =
+                buf.call(AllocationFastPath.ExpectSig, AllocationFastPath.Expect, Seq(inBounds, nir.Val.True), none)
+              buf.branch(likelyInBounds, nir.Next(inBoundsL), nir.Next(outOfBoundsL))
+
+              buf.label(outOfBoundsL)
+              buf.branch(
+                buf.comp(nir.Comp.Slt, nir.Type.Int, len, zero, none),
+                nir.Next(negL),
+                nir.Next(largeOrRefillL)
+              )
+              buf.label(negL)
+              throwNegative
+              buf.unreachable(none)
+
+              buf.label(inBoundsL)
+              // `0 <= len <= maxInlineElems` guarantees `unaligned32 <= 8191 < Int.MaxValue`,
+              // so computing the aligned byte count in i32 before `Zext` avoids 64-bit mask
+              // materialization (`movabsq $0x7fffffff8`) and folds `Zext` into `andl $-align`.
+              val data32 = buf.bin(nir.Bin.Imul, nir.Type.Int, len, nir.Val.Int(stride.toInt), none)
+              val unaligned32 = buf.bin(
+                nir.Bin.Iadd,
+                nir.Type.Int,
+                data32,
+                nir.Val.Int((ArrayHeader.size + alignment - 1L).toInt),
+                none
+              )
+              val aligned32 =
+                buf.bin(nir.Bin.And, nir.Type.Int, unaligned32, nir.Val.Int(-alignment.toInt), none)
+              val alignedBytes = buf.conv(nir.Conv.Zext, nir.Type.Size, aligned32, none)
+              AllocationFastPath.genAllocWithSlow(
+                buf,
+                fresh,
+                n,
+                arrayTy,
+                alignedBytes,
+                Some(nir.Val.True),
+                unwind
+              ) {
+                buf.jump(largeOrRefillL, Nil)
+                buf.label(largeOrRefillL)
+                val slowLen = buf.conv(nir.Conv.Zext, nir.Type.Size, len, none)
+                buf.let(
+                  nir.Op.Call(
+                    HelixBarriers.GCHelixAllocArrayStrideSig(arrayTy),
+                    strideAlloc,
+                    Seq(rtti(cls).const, slowLen)
+                  ),
+                  unwind
+                )
+              }(initArrayHeader)
+          }
+        case None =>
+          val (length, bytes) = len match {
+            case nir.Val.Int(length) if length >= 0 =>
+              (nir.Val.Size(length), nir.Val.Size(ArrayHeader.size + length * stride))
+            case _ =>
+              val negativeL, lengthL = fresh()
+              buf.branch(buf.comp(nir.Comp.Slt, nir.Type.Int, len, zero, none), nir.Next(negativeL), nir.Next(lengthL))
+              buf.label(negativeL)
+              throwNegative
+              buf.unreachable(none)
+              buf.label(lengthL)
+              val length = buf.conv(nir.Conv.Zext, nir.Type.Size, len, none)
+              val data = buf.bin(nir.Bin.Imul, nir.Type.Size, length, nir.Val.Size(stride), none)
+              (length, buf.bin(nir.Bin.Iadd, nir.Type.Size, data, nir.Val.Size(ArrayHeader.size), none))
+          }
+          val gcCall = nir.Op.Call(allocArraySig(arrayTy), allocArray, Seq(rtti(cls).const, length, nir.Val.Size(stride)))
+          AllocationFastPath.genAlloc(buf, fresh, n, arrayTy, bytes, gcCall, unwind)(initArrayHeader)
       }
     }
 
@@ -3318,6 +3440,20 @@ private[scalanative] object Lower {
           // with `meta.usesCompressedRefs` instead of `nir.Type.Ptr`.
           val stride = MemoryLayout.sizeOf(nir.Rt.Object, meta.usesCompressedRefs)
           genInlineArrayalloc(buf, n, cls, nir.Rt.ObjectArray, stride, len)(buf.let(heapAlloc(len), unwind))
+        case len
+            if len.ty == nir.Type.Int && zone.isEmpty && platform.useHelixGCBarriers &&
+              HelixBarriers.GCHelixAllocArrayByStride.contains(
+                MemoryLayout.sizeOf(nir.Rt.Object, meta.usesCompressedRefs).toInt
+              ) =>
+          val stride = MemoryLayout.sizeOf(nir.Rt.Object, meta.usesCompressedRefs).toInt
+          genHelixDirectArrayalloc(
+            buf,
+            n,
+            cls,
+            nir.Rt.ObjectArray,
+            HelixBarriers.GCHelixAllocArrayByStride(stride),
+            len
+          )(buf.let(heapAlloc(len), unwind))
         case len if len.ty == nir.Type.Int =>
           val call = zone match {
             case Some(zone) =>
@@ -3371,6 +3507,27 @@ private[scalanative] object Lower {
           val ClassRef(cls) = arrayName: @unchecked
           val stride = MemoryLayout.sizeOf(ty, meta.usesCompressedRefs)
           genInlineArrayalloc(buf, n, cls, nir.Type.Ref(arrayName), stride, len) {
+            val func = arrayHeapAlloc.getOrElse(ty, arrayHeapAlloc(nir.Rt.Object))
+            val sig = arrayHeapAllocSig.getOrElse(ty, arrayHeapAllocSig(nir.Rt.Object))
+            buf.call(sig, nir.Val.Global(func, nir.Type.Ptr), Seq(genModuleOp(buf, fresh(), nir.Op.Module(func.owner)), len), unwind)
+          }
+        case len
+            if len.ty == nir.Type.Int && zone.isEmpty && platform.useHelixGCBarriers &&
+              nir.Type.toArrayClass(ty) != nir.Rt.BlobArray.name &&
+              HelixBarriers.GCHelixAllocArrayByStride.contains(
+                MemoryLayout.sizeOf(ty, meta.usesCompressedRefs).toInt
+              ) =>
+          val arrayName = nir.Type.toArrayClass(ty)
+          val ClassRef(cls) = arrayName: @unchecked
+          val stride = MemoryLayout.sizeOf(ty, meta.usesCompressedRefs).toInt
+          genHelixDirectArrayalloc(
+            buf,
+            n,
+            cls,
+            nir.Type.Ref(arrayName),
+            HelixBarriers.GCHelixAllocArrayByStride(stride),
+            len
+          ) {
             val func = arrayHeapAlloc.getOrElse(ty, arrayHeapAlloc(nir.Rt.Object))
             val sig = arrayHeapAllocSig.getOrElse(ty, arrayHeapAllocSig(nir.Rt.Object))
             buf.call(sig, nir.Val.Global(func, nir.Type.Ptr), Seq(genModuleOp(buf, fresh(), nir.Op.Module(func.owner)), len), unwind)

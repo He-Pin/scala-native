@@ -239,14 +239,29 @@ private[scalanative] object HelixBarriers {
     GCHelixAllocSmallNamesBySize.map {
       case (sz, nm) => sz -> nir.Val.Global(nm, nir.Type.Ptr)
     }
+  val HelixSizeSpecializedSmallAllocBytesByName: Map[String, Int] =
+    HelixSmallAllocSizes
+      .map(sz => s"scalanative_GC_helix_alloc_small_$sz" -> sz)
+      .toMap
   val HelixSizeSpecializedSmallAllocNames: Set[String] =
-    HelixSmallAllocSizes.map(sz => s"scalanative_GC_helix_alloc_small_$sz").toSet
-  val HelixStrideSpecializedArrayAllocNames: Set[String] = Set(
-    "scalanative_GC_helix_alloc_array_1",
-    "scalanative_GC_helix_alloc_array_2",
-    "scalanative_GC_helix_alloc_array_4",
-    "scalanative_GC_helix_alloc_array_8"
-  )
+    HelixSizeSpecializedSmallAllocBytesByName.keySet
+  val HelixArrayStrides: Seq[Int] = Seq(1, 2, 4, 8)
+  val GCHelixAllocArrayStrideSig: nir.Type.Function =
+    nir.Type.Function(Seq(nir.Type.Ptr, nir.Type.Size), nir.Type.Ptr)
+  def GCHelixAllocArrayStrideSig(
+      retTy: nir.Type.RefKind
+  ): nir.Type.Function =
+    GCHelixAllocArrayStrideSig.copy(ret = retTy)
+  val GCHelixAllocArrayNamesByStride: Map[Int, nir.Global.Member] =
+    HelixArrayStrides
+      .map(st => st -> Extern(s"scalanative_GC_helix_alloc_array_$st"))
+      .toMap
+  val GCHelixAllocArrayByStride: Map[Int, nir.Val.Global] =
+    GCHelixAllocArrayNamesByStride.map {
+      case (st, nm) => st -> nir.Val.Global(nm, nir.Type.Ptr)
+    }
+  val HelixStrideSpecializedArrayAllocNames: Set[String] =
+    HelixArrayStrides.map(st => s"scalanative_GC_helix_alloc_array_$st").toSet
   val GCHelixAllocSmallArrayName: nir.Global.Member =
     Extern("scalanative_GC_helix_alloc_small_array")
   val GCHelixAllocSmallArraySig: nir.Type.Function =
@@ -267,6 +282,35 @@ private[scalanative] object HelixBarriers {
     nm == "scalanative_GC_helix_alloc_small_array"
   def isHelixStrideSpecializedArrayAlloc(nm: String): Boolean =
     HelixStrideSpecializedArrayAllocNames.contains(nm)
+
+  /** Minimum guaranteed dereferenceable byte count (> 0) iff `mn` is a Helix heap allocator entrypoint that always returns a fresh (`noalias`), `nonnull`
+   *  (throwing via `noreturn` on OOM), `HELIX_ALLOC_ALIGNMENT`-aligned heap object; returns `0` for non-allocator symbols.
+   */
+  def allocatorMinDereferenceableBytes(
+      mn: String,
+      objectHeaderBytes: Int,
+      arrayHeaderBytes: Int
+  ): Int = {
+    HelixSizeSpecializedSmallAllocBytesByName.get(mn) match {
+      case Some(sz) => math.max(sz, objectHeaderBytes)
+      case None     =>
+        if (isHelixSmallArrayAlloc(mn) ||
+            isHelixStrideSpecializedArrayAlloc(mn) ||
+            mn == "scalanative_GC_helix_alloc_blob_array" ||
+            mn == "scalanative_GC_alloc_array" ||
+            mn == "scalanative_GC_helix_copy_of_refs" ||
+            mn == "scalanative_GC_helix_copy_of_prim")
+          arrayHeaderBytes
+        else if (mn == "scalanative_GC_helix_alloc_raw_ptr_box" ||
+            mn == "scalanative_GC_helix_alloc_immortal" ||
+            mn == "scalanative_GC_helix_alloc_pinned" ||
+            mn == "scalanative_GC_alloc_small" ||
+            mn == "scalanative_GC_alloc" ||
+            mn == "scalanative_GC_alloc_large")
+          objectHeaderBytes
+        else 0
+    }
+  }
 
   /** Returns `Some((constLen, elemStride, alignedBytes))` iff `op` is an unzoned Helix `Op.Arrayalloc` whose element stride and non-negative length are
    *  statically known, whose runtime array `Class` is reachable, and whose total aligned byte size is `<= 80` bytes.
@@ -454,6 +498,12 @@ private[scalanative] object HelixBarriers {
         nir.Attrs.None.withIsExtern(true),
         GCHelixAllocSmallNamesBySize(sz),
         GCHelixAllocSmallOneArgSig
+      )
+    } ++ HelixArrayStrides.map { st =>
+      nir.Defn.Declare(
+        nir.Attrs.None.withIsExtern(true),
+        GCHelixAllocArrayNamesByStride(st),
+        GCHelixAllocArrayStrideSig
       )
     } :+ nir.Defn.Declare(
       nir.Attrs.None.withIsExtern(true),

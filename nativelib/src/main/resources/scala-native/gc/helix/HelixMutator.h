@@ -139,6 +139,7 @@ typedef struct HelixMutatorThread {
     // Cold-tail per-mutator buffers (placed strictly beyond hot cache line
     // 0..63 to avoid TLS displacement inflation per MPLR '26 §4.5):
     HelixAllocBuffer oldLeafCopyPlab;
+    HelixAllocBuffer rawPtrLab;
     HelixYoungPlabSet youngCopyPlabs;
     HelixOldLvbBuffer oldLvbBuf;
     // Thread-local staging buffer for virtual-thread SuspendedStacks owners
@@ -254,6 +255,8 @@ bool HelixMutatorThread_HasTerminated(MutatorThread *thread);
 bool HelixMutatorThread_IsAlive(MutatorThread *thread);
 void HelixMutatorThread_Reap(MutatorThread *thread);
 void HelixMutatorThread_FlushTlabMetrics(MutatorThread *thread);
+void HelixMutatorThread_FlushRawPtrLabMetrics(MutatorThread *thread);
+void HelixMutatorThread_RetireRawPtrLab(MutatorThread *thread);
 uintptr_t HelixMutatorThread_AlignTlabForSnapshot(MutatorThread *thread,
                                                   size_t alignment);
 void HelixMutatorThread_RetireBuffersEx(MutatorThread *thread,

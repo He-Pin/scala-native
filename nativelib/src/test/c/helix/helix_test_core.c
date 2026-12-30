@@ -1,6 +1,7 @@
 // Helix GC C tests: core data structures, young/old GC, headers, OOM (Tests
 // 1-16).
 #include "helix_test_common.h"
+#include "gc/helix/HelixAllocProfile.h"
 
 // =============================================================================
 // Test 1: HelixBitmap operations & boundary search
@@ -2276,6 +2277,96 @@ NOINLINE void test_size_specialized_alloc_and_copy_of_prim(void) {
     const int32_t *survivedPayload = (const int32_t *)(survivedSm + 1);
     for (int j = 0; j < 4; j++) {
         assert(survivedPayload[j] == 0x12340020 + j);
+    }
+
+    // 5. rawPtrLab thread-local cache-line isolated fast path:
+    //    cold refill -> warm bump -> exact/racy metrics parity -> nocache &
+    //    alloc-sampler dynamic retirement -> Young + Old GC survival.
+    {
+        MutatorThread *me = currentMutatorThread;
+        assert(me != NULL);
+        HelixMutatorThread_RetireBuffers(me);
+        assert(me->rawPtrLab.cursor == 0U && me->rawPtrLab.limit == 0U);
+        const size_t rawSz =
+            Helix_AlignUp((size_t)rawPtrHolderRtti->size < HELIX_ALLOC_ALIGNMENT
+                              ? HELIX_ALLOC_ALIGNMENT
+                              : (size_t)rawPtrHolderRtti->size,
+                          HELIX_ALLOC_ALIGNMENT);
+        const bool savedNocache = HelixVerify_IsNocache(&helixHeap);
+        HelixVerify_SetNocache(&helixHeap, false);
+
+        uint64_t exactBefore = HelixMutatorThread_AllocatedBytesExact(me);
+        uintptr_t *firstBox =
+            (uintptr_t *)scalanative_GC_helix_alloc_raw_ptr_box(
+                rawPtrHolderRtti, rawSz);
+        assert(firstBox != NULL &&
+               Object_Rtti((const Object *)firstBox) == rawPtrHolderRtti);
+        firstBox[1] = (uintptr_t)0xCAFEBABE12340000ULL;
+        assert(HelixBitmap_Test(
+            &helixHeap.allocBitmap,
+            HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)firstBox)));
+        assert(me->rawPtrLab.cursor > me->rawPtrLab.spanStart);
+        assert(me->rawPtrLab.regionId != UINT32_MAX);
+        // Active slice must fit within a single 64B allocBitmap cache line (4
+        // KiB).
+        assert((me->rawPtrLab.limit - me->rawPtrLab.spanStart) <=
+               HELIX_RAW_PTR_LAB_REFILL_BYTES);
+
+        // Warm bump inside the same rawPtrLab slice (zero CAS, zero lock).
+        uint32_t activeRawReg = me->rawPtrLab.regionId;
+        uintptr_t prevCur = me->rawPtrLab.cursor;
+        uintptr_t *secondBox =
+            (uintptr_t *)scalanative_GC_helix_alloc_raw_ptr_box(
+                rawPtrHolderRtti, rawSz);
+        assert((uintptr_t)secondBox == prevCur);
+        assert(me->rawPtrLab.regionId == activeRawReg);
+        secondBox[1] = (uintptr_t)0xCAFEBABE12340001ULL;
+        assert(HelixBitmap_Test(
+            &helixHeap.allocBitmap,
+            HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)secondBox)));
+
+        uint64_t exactMid = HelixMutatorThread_AllocatedBytesExact(me);
+        uint64_t racyMid = HelixMutatorThread_AllocatedBytesRacy(me);
+        assert(exactMid == exactBefore + 2ULL * (uint64_t)rawSz);
+        assert(racyMid == exactMid);
+
+        // Dynamic nocache toggle must immediately retire active rawPtrLab
+        // without losing or double-counting allocated bytes.
+        HelixVerify_SetNocache(&helixHeap, true);
+        assert(me->rawPtrLab.cursor == 0U && me->rawPtrLab.limit == 0U);
+        assert(HelixMutatorThread_AllocatedBytesExact(me) == exactMid);
+        uintptr_t *nocacheBox =
+            (uintptr_t *)scalanative_GC_helix_alloc_raw_ptr_box(
+                rawPtrHolderRtti, rawSz);
+        assert(nocacheBox != NULL && me->rawPtrLab.cursor == 0U);
+        nocacheBox[1] = (uintptr_t)0xCAFEBABE12340002ULL;
+        HelixVerify_SetNocache(&helixHeap, savedNocache);
+
+        // Dynamic allocation profiling enable/disable must also retire
+        // rawPtrLab.
+        if (!savedNocache) {
+            (void)scalanative_GC_helix_alloc_raw_ptr_box(rawPtrHolderRtti,
+                                                         rawSz);
+            assert(me->rawPtrLab.cursor != 0U);
+            const size_t savedRate = HelixAllocProfile_GetSampleRate();
+            (void)HelixAllocProfile_SetSampleRate(524288U);
+            assert(me->rawPtrLab.cursor == 0U && me->rawPtrLab.limit == 0U);
+            (void)HelixAllocProfile_SetSampleRate(savedRate);
+        }
+
+        // Survive Young + Old GC cycles when escaped into roots.
+        helixStoreRef(&roots[0], firstBox);
+        helixStoreRef(&roots[1], secondBox);
+        helixStoreRef(&roots[2], nocacheBox);
+        scrubStackFrame();
+        HelixCollector_CollectYoung(&helixHeap, true);
+        HelixCollector_CollectOld(&helixHeap, true);
+        const uintptr_t *surv0 = (const uintptr_t *)helixLoadRef(&roots[0]);
+        const uintptr_t *surv1 = (const uintptr_t *)helixLoadRef(&roots[1]);
+        const uintptr_t *surv2 = (const uintptr_t *)helixLoadRef(&roots[2]);
+        assert(surv0 != NULL && surv0[1] == (uintptr_t)0xCAFEBABE12340000ULL);
+        assert(surv1 != NULL && surv1[1] == (uintptr_t)0xCAFEBABE12340001ULL);
+        assert(surv2 != NULL && surv2[1] == (uintptr_t)0xCAFEBABE12340002ULL);
     }
 
     memset(roots, 0, sizeof(roots));

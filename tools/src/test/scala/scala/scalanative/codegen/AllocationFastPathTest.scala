@@ -267,11 +267,14 @@ class AllocationFastPathTest extends CodeGenSpec {
         obj.contains("@\"scalanative_GC_helix_alloc_small_24\"(") ||
         obj.contains("@\"scalanative_GC_helix_alloc_small_32\"(")
     )
-    // Dynamic-length arrays fall back to scalanative_GC_alloc_array; compile-time
-    // small arrays (<= 80B) keep scalanative_GC_helix_alloc_small_array as slow path.
+    // Dynamic-length arrays fall back to 2-arg stride-specialized
+    // scalanative_GC_helix_alloc_array_{4,8}; compile-time small arrays (<= 80B)
+    // keep scalanative_GC_helix_alloc_small_array as slow path.
     val ints = function(module, "Main$D4ints")
-    assertTrue(ints, ints.contains("@\"scalanative_GC_alloc_array\"("))
+    assertTrue(ints, ints.contains("@\"scalanative_GC_helix_alloc_array_4\"("))
+    assertFalse(ints, ints.contains("@\"scalanative_GC_alloc_array\"("))
     assertTrue(ints, ints.contains("IntArray$"))
+    assertTrue(ints, ints.contains("icmp ule i32"))
     val refs = function(module, "Main$D4refs")
     assertTrue(
       refs,
@@ -279,7 +282,24 @@ class AllocationFastPathTest extends CodeGenSpec {
     )
     assertFalse(refs, refs.contains("ObjectArray$"))
     val strs = function(module, "Main$D4strs")
-    assertTrue(strs, strs.contains("@\"scalanative_GC_alloc_array\"("))
+    assertTrue(
+      strs,
+      strs.contains("@\"scalanative_GC_helix_alloc_array_4\"(") ||
+        strs.contains("@\"scalanative_GC_helix_alloc_array_8\"(")
+    )
+    assertFalse(strs, strs.contains("@\"scalanative_GC_alloc_array\"("))
+    // Helix allocator calls and hidden declarations carry noalias + nonnull + align
+    assertTrue(
+      s"Helix allocator calls must carry noalias nonnull align: $obj",
+      obj.contains("call noalias nonnull align ")
+    )
+    assertTrue(
+      "Helix allocator declarations must be hidden with noalias nonnull align",
+      module.linesIterator.exists(l =>
+        l.startsWith("declare hidden noalias nonnull align ") &&
+          l.contains("@\"scalanative_GC_helix_alloc_")
+      )
+    )
     assertTrue(compileOptions.contains("-DSCALANATIVE_HELIX_INLINE_ALLOC"))
     assertTrue(
       compileOptions.contains("-DSCALANATIVE_HELIX_INLINE_ALLOC_CURSOR=0")
@@ -331,8 +351,9 @@ class AllocationFastPathTest extends CodeGenSpec {
       shift4Strs.contains("store i32 4, ptr")
     )
     assertTrue(
-      s"compressed ObjectArray slow path must pass stride 4: $shift4Strs",
-      shift4Strs.contains(", i64 4)")
+      s"compressed ObjectArray slow path must call stride-4 allocator with align 16: $shift4Strs",
+      shift4Strs.contains("@\"scalanative_GC_helix_alloc_array_4\"") &&
+        shift4Strs.contains("align 16")
     )
 
     val wideModule = helixIr(
@@ -350,8 +371,9 @@ class AllocationFastPathTest extends CodeGenSpec {
       wideStrs.contains("store i32 8, ptr")
     )
     assertTrue(
-      s"wide ObjectArray slow path must pass stride 8: $wideStrs",
-      wideStrs.contains(", i64 8)")
+      s"wide ObjectArray slow path must call stride-8 allocator with align 8: $wideStrs",
+      wideStrs.contains("@\"scalanative_GC_helix_alloc_array_8\"") &&
+        wideStrs.contains("align 8")
     )
   }
 
@@ -377,6 +399,17 @@ class AllocationFastPathTest extends CodeGenSpec {
     assumeTrue("clang without llvm.threadlocal.address", threadLocalAddress)
     assertEquals(Nil, compileOptions)
     assertFalse(contMod.contains("helixCurrentTlab_storage"))
+    val contInts = function(contMod, "Main$D4ints")
+    val contStrs = function(contMod, "Main$D4strs")
+    assertTrue(
+      s"Continuation mode dynamic arrays must call stride-specialized Helix allocator directly: $contInts",
+      contInts.contains("@\"scalanative_GC_helix_alloc_array_4\"(")
+    )
+    assertTrue(
+      s"Continuation mode ObjectArray must call stride-specialized Helix allocator directly: $contStrs",
+      contStrs.contains("@\"scalanative_GC_helix_alloc_array_4\"(") ||
+        contStrs.contains("@\"scalanative_GC_helix_alloc_array_8\"(")
+    )
   }
 
   @Test def helixBoxedPtrNeverUsesInlineTlab(): Unit = {
