@@ -3105,7 +3105,13 @@ NOINLINE void test_stw_parallel_root_stealing_and_vt_young_clean_skip(void) {
     assert(vtTraceWork >= nSleepVts);
     assert(vtTraceWorkers >= 1U);
     assert(finalMarkSkipped >= nSleepVts);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    // Builds with precise stacks scan them again: the references in the frames
+    // can be updated in between.
+    assert(oldGroupSkipped == 0ULL);
+#else
     assert(oldGroupSkipped >= nSleepVts);
+#endif
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (helixHeap.normalGcThreads >= 2) {
         for (int oldStwRetry = 0; oldStwRetry < 50 && stwOldWorkers < 2U;

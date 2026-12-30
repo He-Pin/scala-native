@@ -205,3 +205,8 @@ void scalanative_helix_set_handle_prefetcher(
     void (*prefetch)(void *const *handles, size_t count)) {
     (void)prefetch;
 }
+
+void scalanative_helix_set_slot_prefetcher(
+    void (*prefetch)(void *const *handles, size_t count)) {
+    (void)prefetch;
+}

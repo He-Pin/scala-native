@@ -16245,7 +16245,12 @@ test_vt_raw_deferred_old_roots_old_pin_cache_and_skipped_burst(void) {
             &helixHeap, &entries[k], true, comm, false, true, true,
             HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG, -1, 0U, NULL, seenWords,
             test135CollectVisited, &plainRoots, &rawYoung, NULL, &popCount,
-            NULL, NULL, &writer);
+            NULL, NULL, &writer
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+            ,
+            NULL
+#endif
+        );
     }
     HelixLocalStack_Flush(&rawYoung);
     HelixWorkQueue_Clear(&helixHeap.oldMarkRawYoungRoots);
@@ -16253,6 +16258,14 @@ test_vt_raw_deferred_old_roots_old_pin_cache_and_skipped_burst(void) {
     // Zero plain-root fallbacks (all Old referents stayed deferred in raw
     // runs!), 2 of 3 owners populated `oldPinHandle` (`stkOv` overflowed > 6).
     assert(plainRoots.count == 0U);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    // Builds with precise stacks never cache the Old pins of a suspended stack:
+    // an evacuation can update the references in its frames.
+    assert(popCount == 0ULL);
+    for (uint32_t k = 0U; k < 3U; k++) {
+        assert(entries[k].oldPinHandle == NULL);
+    }
+#else
     assert(popCount == 2ULL);
     assert(entries[0].oldPinHandle == (void *)stkA);
     assert(entries[1].oldPinHandle == (void *)stkB);
@@ -16268,6 +16281,7 @@ test_vt_raw_deferred_old_roots_old_pin_cache_and_skipped_burst(void) {
            (entries[1].oldPinR[0] == oldRegIds[2] &&
             entries[1].oldPinR[1] == oldRegIds[0]));
     assert(entries[1].oldPinR[2] == UINT32_MAX);
+#endif
 
     // Verify `HelixDeferredRoots_VisitSlow` resolves raw exact & interior
     // Old words on `owners[0]` while NOT visiting `owners[1]` leaves
@@ -16300,10 +16314,21 @@ test_vt_raw_deferred_old_roots_old_pin_cache_and_skipped_burst(void) {
     helix_scanSpecialEntrySTW(&helixHeap, &entries[0], true, comm, true, false,
                               false, HELIX_ROOT_FILTER_OLD_GROUP, 0, 0U,
                               groupBits, NULL, NULL, NULL, NULL, &grpSkipped,
-                              NULL, NULL, NULL, NULL);
+                              NULL, NULL, NULL, NULL
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+                              ,
+                              NULL
+#endif
+    );
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    assert(grpSkipped == 0ULL);
+    assert(atomic_load_explicit(&test109TraceCalls, memory_order_acquire) ==
+           callsBeforeGrp + 1ULL);
+#else
     assert(grpSkipped == 1ULL);
     assert(atomic_load_explicit(&test109TraceCalls, memory_order_acquire) ==
            callsBeforeGrp);
+#endif
     assert((atomic_load_explicit(&helixHeap.regions[oldRegIds[0]].cyclePinned,
                                  memory_order_acquire) &
             HELIX_CYCLE_PIN_OLD_GROUP) != 0U);
@@ -16325,7 +16350,12 @@ test_vt_raw_deferred_old_roots_old_pin_cache_and_skipped_burst(void) {
     helix_scanSpecialEntrySTW(&helixHeap, &entries[1], true, comm, true, false,
                               false, HELIX_ROOT_FILTER_OLD_GROUP, 0, 0U,
                               groupBits, NULL, NULL, NULL, NULL, &rawSkipped,
-                              NULL, NULL, NULL, NULL);
+                              NULL, NULL, NULL, NULL
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+                              ,
+                              NULL
+#endif
+    );
     assert(rawSkipped == 0ULL);
     assert(entries[1].oldPinHandle == NULL);
     assert(atomic_load_explicit(&test109TraceCalls, memory_order_acquire) ==
