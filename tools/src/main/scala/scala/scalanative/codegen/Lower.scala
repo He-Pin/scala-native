@@ -4560,7 +4560,11 @@ private[scalanative] object Lower {
     buf += externDecl(LeaveManagedName, LeaveManagedSig)
     buf += externDecl(LeaveManagedAndThrowName, LeaveManagedAndThrowSig)
     if (meta.platform.useHelixGCBarriers) {
-      buf ++= HelixBarriers.injects
+      buf ++= HelixBarriers.injects.filterNot { defn =>
+        // The runtime of 32-bit targets lacks them, and a hidden symbol has to
+        // be defined even if nothing uses its declaration
+        meta.platform.is32Bit && HelixBarriers.offheapCodecs(defn.name)
+      }
       if (HelixStatepointGate.useLateCompressedRefs(meta))
         buf ++= HelixBarriers.LateRefHelper.injects
     }

@@ -413,7 +413,7 @@ class AllocationFastPathTest extends CodeGenSpec {
   }
 
   // Size has the width of Int there, so extending a length to it is no cast
-  @Test def helixArrayLengthsOn32Bit(): Unit =
+  @Test def helixArraysAndDeclarationsOn32Bit(): Unit =
     for (mode <- Seq(Mode.debug, Mode.releaseFast)) {
       val module = helixIr(
         _.withMultithreading(false)
@@ -424,6 +424,8 @@ class AllocationFastPathTest extends CodeGenSpec {
       assertFalse(ints, ints.contains("zext i32"))
       if (mode == Mode.releaseFast)
         assertTrue(ints, ints.contains("scalanative_GC_helix_alloc"))
+      // Hidden and not in the runtime there, which the linker refuses
+      assertFalse(module.contains("compress_offheap"))
     }
 
   @Test def helixBoxedPtrNeverUsesInlineTlab(): Unit = {
