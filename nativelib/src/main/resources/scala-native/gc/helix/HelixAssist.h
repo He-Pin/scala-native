@@ -58,12 +58,27 @@ void HelixAssist_CloseOldEvac(HelixHeap *heap);
 // Unmanaged across wait slices without bouncing back into Managed state.
 bool HelixAssist_CanAcceptMutatorAssist(const HelixHeap *heap);
 
+// Stalled-mutator variant of `HelixAssist_CanAcceptMutatorAssist` for
+// `handleAllocationStallEx`: a mutator hard-blocked waiting for free regions
+// cannot run application code, so it bypasses only the 50% CPU leaky bucket
+// while strictly honoring STW `stopThreads` / `ttspActive` and Law 5
+// `HelixPolicy_ComputeMaxConcurrentCopyAssistForCpuMilli`.
+bool HelixAssist_CanAcceptStalledMutatorAssist(const HelixHeap *heap);
+
 // Bounded microsecond proportional mutator assist invoked from TLAB slow-path
-// allocation stalls (`handleAllocationStall`) before sleeping on `bgDoneCond`.
-// Strictly honors STW `stopThreads` (zero TTSP inflation) and a 50% sliding-
-// window CPU leaky bucket (preventing GC death spirals). Returns true if useful
-// bounded assist work was performed.
+// allocation pacing before sleeping on `bgDoneCond`. Strictly honors STW
+// `stopThreads` (zero TTSP inflation) and a 50% sliding-window CPU leaky bucket
+// (preventing GC death spirals). Returns true if useful bounded assist work was
+// performed.
 bool HelixAssist_TryHelpActiveGC(HelixHeap *heap);
+
+// Stalled-mutator variant of `HelixAssist_TryHelpActiveGC` used inside
+// `handleAllocationStallEx`. Bypasses only the 50% CPU leaky bucket so hard-
+// stalled mutators finish in-flight Young/Old GC continuously instead of
+// sleeping 50% of every 10 ms window; still yields immediately on `stopThreads`
+// / `ttspActive`, obeys Law 5 concurrency caps, and records assist CPU for
+// unblocked callers.
+bool HelixAssist_TryHelpStalledGC(HelixHeap *heap);
 
 // Time-bounded incremental mutator assist invoked strictly during post-render
 // VSync idle slack (`HelixFramePacing_OnFrameHint`). Drains active Young/Old GC

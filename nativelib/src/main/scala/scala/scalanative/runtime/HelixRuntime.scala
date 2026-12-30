@@ -126,6 +126,12 @@ private[runtime] object HelixRuntime {
       GC.Helix.identityHashCode(ptr)
     }
 
+  /** Relocation-invariant, zero-pin hash for an interior field pointer (e.g.
+   *  Scala 3 `LazyVals.getMonitor(bitMap, fieldId)`).
+   */
+  @alwaysinline def interiorIdentityHashCode(ptr: RawPtr): Int =
+    GC.Helix.interiorIdentityHashCode(ptr)
+
   /** Atomically updates monitor lock state bits (`0..2`) while preserving the
    *  29-bit Helix identity hash in bits `3..31`.
    */

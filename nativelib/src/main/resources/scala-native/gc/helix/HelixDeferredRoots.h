@@ -39,8 +39,10 @@ typedef struct HelixDeferredRootsWriter {
     size_t pos;
     size_t end;
     size_t run; // Index of the open run, 0 for none
+    bool runIsRaw;
     uintptr_t owner;
-    // Referents noted for the current owner, to skip repeated words.
+    // Referents or raw pre-TAMS Old words noted for the current owner, to skip
+    // repeated words in L1 without touching `liveBitmap` inside STW.
     uintptr_t recent[HELIX_DEFERRED_RECENT_COUNT];
 } HelixDeferredRootsWriter;
 
@@ -55,12 +57,19 @@ void HelixDeferredRootsWriter_Init(HelixDeferredRootsWriter *writer,
                                    HelixRootObjectCallback onRoot,
                                    void *rootCtx);
 // Returns true if the referents of `owner` can be noted. The caller then scans
-// `owner` with `HelixDeferredRoots_NoteCallback` and `writer` as the callback
-// and its context, and calls `HelixDeferredRoots_EndOwner`.
+// `owner` with `HelixDeferredRoots_NoteCallback` or
+// `HelixDeferredRoots_NoteRawOldWord` and calls `HelixDeferredRoots_EndOwner`.
 bool HelixDeferredRoots_BeginOwner(HelixHeap *heap, Object *owner,
                                    HelixDeferredRootsWriter *writer);
 void HelixDeferredRoots_NoteCallback(HelixHeap *heap, Object *obj,
                                      void *writer);
+// Records an unresolved pre-TAMS Old/Humongous candidate word (`word <
+// r->tams`) for the current deferred Old owner without calling
+// `HelixHeap_FindObjectContaining` or probing `liveBitmap` inside Init-Old-Mark
+// STW. Resolved concurrently by `HelixDeferredRoots_VisitSlow` during Phase 1
+// Mark only if `owner` itself is reached (preserving dead-VT reclamation).
+void HelixDeferredRoots_NoteRawOldWord(HelixHeap *heap, uintptr_t word,
+                                       HelixDeferredRootsWriter *writer);
 void HelixDeferredRoots_EndOwner(HelixHeap *heap,
                                  HelixDeferredRootsWriter *writer);
 

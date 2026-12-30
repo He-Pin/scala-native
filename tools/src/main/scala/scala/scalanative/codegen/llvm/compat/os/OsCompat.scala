@@ -74,12 +74,40 @@ private[codegen] abstract class OsCompat(
     id
   }
 
+  /** Starts a landing pad for any exception, binds what the personality passed
+   *  to `result`.
+   */
+  protected def startLandingPad(
+      excname: nir.Local,
+      cleanup: Boolean,
+      result: ir.LocalId
+  ): Unit = {
+    val rec = codegen.freshLocal(landingPadType)
+    functionBuilder.startBlock(codegen.landingPadOf(excname))
+    val clauses =
+      if (cleanup) ir.Values.empty
+      else ir.Values(ir.Value.const(moduleBuilder.constants.nullOf(types.ptr)))
+    functionBuilder.landingPad(
+      landingPadType,
+      cleanup,
+      clauses,
+      new Array[Boolean](clauses.length),
+      rec
+    )
+    functionBuilder.extractValue(ir.Value.local(rec), Array(0), result)
+    // The predecessor named by the phis of the handler
+    val excsucc = codegen.landingPadSuccOf(excname)
+    functionBuilder.br(excsucc)
+    functionBuilder.startBlock(excsucc)
+  }
+
   /** The landing pad catching the C++ exceptions wrapping Scala ones. */
   protected def genCxxLandingPad(
       unwind: nir.Next.Unwind,
       wrapper: ir.GlobalId,
       typeidFor: ir.GlobalId,
       beginCatch: ir.GlobalId,
+      cxxEhExtract: ir.GlobalId,
       endCatch: ir.GlobalId
   ): Unit = {
     val nir.Next.Unwind(nir.Val.Local(excname, _), next) = unwind: @unchecked
@@ -98,7 +126,6 @@ private[codegen] abstract class OsCompat(
     val id = codegen.freshLocal(i32)
     val cmp = codegen.freshLocal(types.i1)
     val w0 = codegen.freshLocal(ptr)
-    val w2 = codegen.freshLocal(ptr)
     val catchSig = ir.Value.global(wrapper)
 
     functionBuilder.startBlock(excpad)
@@ -122,13 +149,11 @@ private[codegen] abstract class OsCompat(
 
     functionBuilder.startBlock(excsucc)
     functionBuilder.call(beginCatch, ir.Values(ir.Value.local(r0)), w0)
-    functionBuilder.gep(
-      ptr,
-      ir.Value.local(w0),
-      ir.Values(ir.Value.const(moduleBuilder.constants.int(i32, 1))),
-      w2
-    )
-    functionBuilder.load(ptr, ir.Value.local(w2), exc)
+    // PITFALL: Admit to Managed and extract `wrapper->obj` BEFORE `endCatch`
+    // destroys `ExceptionWrapper` (`~ExceptionWrapper` removes the custom GC
+    // root) so a moving or concurrent GC cannot free or relocate the Throwable
+    // while this thread is still Unmanaged.
+    functionBuilder.call(cxxEhExtract, ir.Values(ir.Value.local(w0)), exc)
     functionBuilder.call(endCatch, ir.Values.empty)
     functionBuilder.br(codegen.target(next))
 

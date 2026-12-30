@@ -72,11 +72,14 @@ typedef struct HelixDeferredRoots {
     _Atomic(size_t) arenaTop;
 } HelixDeferredRoots;
 
+#define HELIX_SPECIAL_OLD_PIN_CACHE_CAP 6U
+
 // Entry in `heap->specialObjects` (BlobArrays & ObjectTracer owners such as
 // one-shot virtual-thread SuspendedStacks). Pairing `obj` with its cached
-// `youngCleanHandle`, `oldMarkScannedHandle`, and up to 2 cached non-RawPtr
-// Young/Survivor pinned region IDs keeps single-realloc accounting and L1
-// cache locality (exact 32B on 64-bit, 2 entries per cache line).
+// `youngCleanHandle`, `oldMarkScannedHandle`, `oldPinHandle`, up to 2 cached
+// Young/Survivor pinned region IDs, and up to 6 cached Old/Young pinned region
+// IDs keeps single-realloc accounting and exact 64B cache-line alignment on
+// 64-bit (1 entry per hardware cache line, zero cross-line splits).
 typedef struct HelixSpecialEntry {
     Object *obj;
     // Cached non-NULL `obj->fields[0]` handle observed when Init-Young STW
@@ -94,16 +97,46 @@ typedef struct HelixSpecialEntry {
     // no-op scan callback without re-walking the dormant stack. Cleared at the
     // end of Final-Mark STW, on resume/re-registration, Full STW, and fork.
     void *oldMarkScannedHandle;
+    // Cached non-NULL `obj->fields[0]` handle observed when Init-Old-Mark STW
+    // recorded all distinct non-RawPtr Old/Young/Survivor region IDs touched by
+    // this immutable suspended stack in `oldPinR[0..5]`. Enables O(1) group-pin
+    // replay in subsequent Init-Group-g STWs without reading cold suspended
+    // stacks. Cleared on resume/handle change, overflow (>6 regions or
+    // RAW_PTR), re-registration, Full STW, and AfterForkChild.
+    void *oldPinHandle;
     // Cached non-RawPtr Young/Survivor region IDs pinned by `youngCleanHandle`
     // (`UINT32_MAX` = unused or already tenured in-place to OLD).
     uint32_t youngPinR0;
     uint32_t youngPinR1;
+    // Cached non-RawPtr active region IDs touched by `oldPinHandle` at
+    // Init-Old-Mark (`UINT32_MAX` = sentinel end of list).
+    uint32_t oldPinR[HELIX_SPECIAL_OLD_PIN_CACHE_CAP];
 } HelixSpecialEntry;
+
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(
+    sizeof(HelixSpecialEntry) == 64U,
+    "HelixSpecialEntry must stay exact 64B (1 cache line on 64-bit)");
+#endif
 
 static inline void HelixSpecialEntry_ClearYoungCache(HelixSpecialEntry *entry) {
     entry->youngCleanHandle = NULL;
     entry->youngPinR0 = UINT32_MAX;
     entry->youngPinR1 = UINT32_MAX;
+}
+
+static inline void
+HelixSpecialEntry_ClearOldPinCache(HelixSpecialEntry *entry) {
+    entry->oldPinHandle = NULL;
+    for (uint32_t k = 0U; k < HELIX_SPECIAL_OLD_PIN_CACHE_CAP; k++) {
+        entry->oldPinR[k] = UINT32_MAX;
+    }
+}
+
+static inline void HelixSpecialEntry_ClearAllCaches(HelixSpecialEntry *entry) {
+    HelixSpecialEntry_ClearYoungCache(entry);
+    entry->oldMarkScannedHandle = NULL;
+    HelixSpecialEntry_ClearOldPinCache(entry);
 }
 
 // WeakSlots regions registered outside the heap (e.g. GC.WeakSlots).
@@ -864,6 +897,14 @@ typedef struct HelixHeap {
     // so Cycle 1 sees explicit pins immediately). Used strictly to choose the
     // Roofline parallel threshold for `HELIX_TASK_STW_FINAL_MARK_REGIONS`.
     _Atomic(uint32_t) lastFinalMarkPinnedRegions;
+    // Monotonic count of newly permanently-pinned OLD regions created since the
+    // last authoritative Final-Mark / Full-STW pin recomputation (incremented
+    // on in-place pinned Young -> OLD tenuring and on 0 -> 1 permanent-pin
+    // transitions of already-OLD regions; reset to 0 right after Final-Mark /
+    // Full-STW recomputes every region's `permanentPinCount`). Tracking only
+    // new growth since the last major mark eliminates distributed decrement
+    // drift and guarantees truly live pinned regions never re-trigger Old GC.
+    _Atomic(uint32_t) permPinOldNewSinceMajorGc;
     // Dynamic To-Space region reserves published inside Init-Young / Init-Group
     // STWs (on fixed-cap / at-max heaps) and cleared at Finish-Young /
     // Finish-Group / Full STW so concurrent mutators cannot steal committed
@@ -932,8 +973,10 @@ typedef struct HelixHeap {
     _Atomic(void *) stwRelocateState;
     bool stwFinalMarkAllowTracer;
     atomic_uint_fast64_t lastStwSpecialYoungSkipped;
+    atomic_uint_fast64_t lastStwSpecialOldGroupSkipped;
     atomic_uint_fast64_t lastOldFinalMarkVtSkipped;
     atomic_uint_fast32_t lastStwRootWorkers;
+    atomic_uint_fast32_t lastOldInitMarkStwWorkers;
     atomic_uint_fast64_t lastStwJoinWaitNs;
     // Self-calibrating STW root-scan feedback (updated strictly inside STW
     // whenever scanSpecials == true; reset on Full STW and AfterForkChild).
@@ -1123,6 +1166,7 @@ typedef struct HelixHeap {
     size_t weakSlotRegionCap;
     _Atomic(GC_ObjectTracerFn *) objectTracer;
     _Atomic(HelixPrefetchHandlesFn *) handlePrefetcher; // NULL for none
+    _Atomic(HelixPrefetchHandlesFn *) slotPrefetcher;   // NULL for none
 
     // Cold off-heap compressed-reference 2-level radix intern table (1024
     // chunks x 1024 entries = 1M slots; lazily allocated on first off-heap ref
@@ -1463,6 +1507,28 @@ static inline void HelixActivePool_PruneUnpinnedSlotsSTW(
             atomic_store_explicit(&pool->idleQuietTicks, 0U,
                                   memory_order_relaxed);
         }
+    }
+}
+
+// Increment a region's `permanentPinCount` and, on its 0 -> 1 transition while
+// already in `HELIX_REGION_OLD`, record a newly permanently-pinned Old region
+// for early Old-Mark triggering (`permPinOldNewSinceMajorGc`). Regions pinned
+// while in `YOUNG`/`YOUNG_SURVIVOR` are accounted exactly once when Init-Young
+// STW tenures them in-place to `HELIX_REGION_OLD`.
+static inline void HelixHeap_RecordPermanentPin(HelixHeap *heap, HelixRegion *r,
+                                                bool updateFinalMarkHint) {
+    uint32_t prevPins = HelixRegion_AddPermanentPinReturnPrev(r);
+    if (prevPins == 0U &&
+        (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_acquire) == HELIX_REGION_OLD) {
+        atomic_fetch_add_explicit(&heap->permPinOldNewSinceMajorGc, 1U,
+                                  memory_order_release);
+    }
+    if (updateFinalMarkHint &&
+        atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
+                             memory_order_relaxed) < 65536U) {
+        atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions, 1U,
+                                  memory_order_release);
     }
 }
 
@@ -2564,6 +2630,10 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive);
 // regions again before the next cycle.
 void HelixHeap_DecayAfterOldGC(HelixHeap *heap, bool callerIsMutator,
                                uint64_t startNs, uint64_t endNs);
+// Service a scheduled `oldDecayDueNs` tick using non-aggressive decay (honoring
+// fixed-cap `warmFloor` and soft MUZZY timing-wheel decay instead of immediate
+// `MADV_DONTNEED` page-fault storms) and clear `oldDecayDueNs` if not deferred.
+void HelixHeap_DecayScheduledSoft(HelixHeap *heap);
 bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap);
 uint64_t HelixHeap_NextDecayDelayNs(HelixHeap *heap, uint64_t nowNs);
 bool HelixHeap_HasWarmDirtyPrezeroWork(HelixHeap *heap);
@@ -2831,18 +2901,25 @@ void HelixHeap_EnsureWorkersForTask(HelixHeap *heap, bool useChasingThreads);
 void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
                                   size_t workUnits, bool useChasingThreads);
 
-// Invalidate all cached `youngCleanHandle`, `youngPinR0/R1`, and
-// `oldMarkScannedHandle` entries in `specialObjects` (must hold
-// `specialObjectsLock` or run exclusively in STW / single-threaded child).
+// Invalidate all cached `youngCleanHandle`, `youngPinR0/R1`,
+// `oldMarkScannedHandle`, and `oldPinHandle`/`oldPinR[]` entries in
+// `specialObjects` (must hold `specialObjectsLock` or run exclusively in STW /
+// single-threaded child). Also resets skipped/resumed STW feedback counters so
+// the next Init-Young / Init-Group-g bursts properly after cache wipe.
 static inline void
 HelixHeap_ResetSpecialYoungCleanHandlesLocked(HelixHeap *heap) {
     for (size_t i = 0; i < heap->specialObjectCount; i++) {
-        HelixSpecialEntry_ClearYoungCache(&heap->specialObjects[i]);
-        heap->specialObjects[i].oldMarkScannedHandle = NULL;
+        HelixSpecialEntry_ClearAllCaches(&heap->specialObjects[i]);
     }
+    atomic_store_explicit(&heap->lastStwSpecialYoungSkipped, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastStwSpecialOldGroupSkipped, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->stwResumedSpecials, 0U, memory_order_relaxed);
 }
 
 void scalanative_helix_set_handle_prefetcher(HelixPrefetchHandlesFn *prefetch);
+void scalanative_helix_set_slot_prefetcher(HelixPrefetchHandlesFn *prefetch);
 
 void HelixHeap_RunParallelTask(HelixHeap *heap, HelixWorkerTask task,
                                size_t workUnits, bool useChasingThreads);

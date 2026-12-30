@@ -127,6 +127,13 @@ _NUMERIC_DIAG_KEYS: Set[str] = {
     "totalPromoKB",
     "wall",
     "cpu",
+    "youngWait",
+    "oldWait",
+    "assist",
+    "spec",
+    "skip",
+    "res",
+    "stwW",
     "wBuckets",
     "stalled",
     "chase",
@@ -251,6 +258,15 @@ def _empty_telemetry() -> Dict[str, Any]:
         "alloc_stall_count": 0,
         "alloc_stall_sum_ms": 0.0,
         "alloc_stall_max_ms": 0.0,
+        "alloc_stall_young_wait_sum_ms": 0.0,
+        "alloc_stall_old_wait_sum_ms": 0.0,
+        "alloc_stall_assist_sum_ms": 0.0,
+        "alloc_stall_throttled_events": 0,
+        "join_oversubscribed_skipped_specials_events": 0,
+        "csv_young_conc_p99_ms": 0.0,
+        "csv_old_mark_p99_ms": 0.0,
+        "csv_old_group_p99_ms": 0.0,
+        "csv_alloc_stall_p99_ms": 0.0,
         "same_bucket_stack_events": 0,
         "stalled_thrash_events": 0,
         "stalled_max": 0,
@@ -272,6 +288,8 @@ def _merge_telemetry(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
         "yc_pinned_old_bloat_events",
         "yc_reserve_pinch_events",
         "alloc_stall_count",
+        "alloc_stall_throttled_events",
+        "join_oversubscribed_skipped_specials_events",
         "same_bucket_stack_events",
         "stalled_thrash_events",
     ):
@@ -284,6 +302,9 @@ def _merge_telemetry(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
         "work_sum_ms",
         "rescue_sum_ms",
         "alloc_stall_sum_ms",
+        "alloc_stall_young_wait_sum_ms",
+        "alloc_stall_old_wait_sum_ms",
+        "alloc_stall_assist_sum_ms",
     ):
         dst[k] = round(float(dst.get(k, 0.0)) + float(src.get(k, 0.0)), 6)
     for k in (
@@ -297,6 +318,10 @@ def _merge_telemetry(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
         "skew_max_if",
         "yc_max_cycle_ms",
         "alloc_stall_max_ms",
+        "csv_young_conc_p99_ms",
+        "csv_old_mark_p99_ms",
+        "csv_old_group_p99_ms",
+        "csv_alloc_stall_p99_ms",
     ):
         dst[k] = max(float(dst.get(k, 0.0)), float(src.get(k, 0.0)))
     for k in (
@@ -348,6 +373,8 @@ def parse_diag_stderr(
         cause = classify_diag_event(ev)
         causes[cause] += 1
         ev["cause"] = cause
+        if cause == "WORK_STW_JOIN_OVERSUBSCRIBED_SKIPPED_SPECIALS":
+            telem["join_oversubscribed_skipped_specials_events"] += 1
 
         arm_ms = _as_float(ev.get("arm", 0.0))
         heavy_ms = _as_float(ev.get("heavy", 0.0))
@@ -518,6 +545,10 @@ def parse_diag_stderr(
                     causes["CONC_OLD_DOMINATED_TINY_YOUNG_THRASH"] += 1
             elif tag == "HELIX_DIAG_STALL":
                 wall_ms = _as_float(kv.get("wall", 0.0))
+                young_wait_ms = _as_float(kv.get("youngWait", 0.0))
+                old_wait_ms = _as_float(kv.get("oldWait", 0.0))
+                assist_ms = _as_float(kv.get("assist", 0.0))
+                stall_cause = str(kv.get("cause", ""))
                 telem["alloc_stall_count"] += 1
                 telem["alloc_stall_sum_ms"] = round(
                     telem["alloc_stall_sum_ms"] + wall_ms, 6
@@ -525,7 +556,23 @@ def parse_diag_stderr(
                 telem["alloc_stall_max_ms"] = max(
                     telem["alloc_stall_max_ms"], wall_ms
                 )
+                telem["alloc_stall_young_wait_sum_ms"] = round(
+                    telem["alloc_stall_young_wait_sum_ms"] + young_wait_ms, 6
+                )
+                telem["alloc_stall_old_wait_sum_ms"] = round(
+                    telem["alloc_stall_old_wait_sum_ms"] + old_wait_ms, 6
+                )
+                telem["alloc_stall_assist_sum_ms"] = round(
+                    telem["alloc_stall_assist_sum_ms"] + assist_ms, 6
+                )
                 causes["MUTATOR_ALLOC_STALL"] += 1
+                if (
+                    wall_ms >= 5.0
+                    and young_wait_ms >= 0.35 * wall_ms
+                    and (stall_cause == "young_gc" or young_wait_ms >= 0.50 * wall_ms)
+                ):
+                    telem["alloc_stall_throttled_events"] += 1
+                    causes["MUTATOR_STALL_ASSIST_THROTTLED"] += 1
             else:
                 sub_total += 1
                 for ph, cand in reversed(list(pending_by_phase.items())):
@@ -589,6 +636,14 @@ def classify_diag_event(ev: Dict[str, Any]) -> str:
         return "TTSP_POLL_STRAGGLER"
 
     if join_ms >= 0.40 and join_ms >= 0.40 * max(work, 0.001):
+        spec_n = _as_int(sub.get("spec", 0))
+        skip_n = _as_int(sub.get("skip", 0))
+        if (
+            sub_tag == "HELIX_DIAG_IY"
+            and spec_n >= 1024
+            and skip_n * 4 >= spec_n * 3
+        ):
+            return "WORK_STW_JOIN_OVERSUBSCRIBED_SKIPPED_SPECIALS"
         return "WORK_STW_HELPER_JOIN"
 
     if sub_tag in ("HELIX_DIAG_FY", "HELIX_DIAG_RY"):
@@ -751,10 +806,106 @@ def detect_zero_cset_storms(
     }
 
 
+def _pct_ms(values_ms: List[float], pct: float) -> float:
+    if not values_ms:
+        return 0.0
+    s = sorted(values_ms)
+    idx = min(len(s) - 1, max(0, int(pct * (len(s) - 1))))
+    return round(s[idx], 3)
+
+
+def compute_csv_phase_breakdown(csv_path: Path) -> Dict[str, Any]:
+    """Compute per-phase STW p99/max, concurrent Young duration, and stall wait/assist split."""
+    empty: Dict[str, Any] = {
+        "young_init_p99_ms": 0.0,
+        "young_finish_p99_ms": 0.0,
+        "young_conc_p50_ms": 0.0,
+        "young_conc_p99_ms": 0.0,
+        "young_conc_max_ms": 0.0,
+        "old_mark_count": 0,
+        "old_mark_p99_ms": 0.0,
+        "old_mark_max_ms": 0.0,
+        "old_group_count": 0,
+        "old_group_p99_ms": 0.0,
+        "old_group_max_ms": 0.0,
+        "alloc_stall_count": 0,
+        "alloc_stall_p99_ms": 0.0,
+        "alloc_stall_sum_ms": 0.0,
+        "alloc_stall_assist_sum_ms": 0.0,
+        "alloc_stall_wait_sum_ms": 0.0,
+    }
+    if not csv_path.exists():
+        return empty
+    young_rows: List[Tuple[int, int]] = []
+    old_mark_ms: List[float] = []
+    old_group_ms: List[float] = []
+    stall_ms: List[float] = []
+    stall_assist_ms = 0.0
+    stall_sum_ms = 0.0
+    with csv_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+        reader = csv.DictReader(fh)
+        if not reader.fieldnames or "event_type" not in reader.fieldnames:
+            return empty
+        for row in reader:
+            et = (row.get("event_type") or "").strip()
+            ph = (row.get("phase") or "").strip()
+            try:
+                start_ns = int((row.get("start_ns") or "0").strip())
+                work_ns = int((row.get("work_ns") or "0").strip())
+                time_ns = int((row.get("time_ns") or "0").strip())
+            except ValueError:
+                continue
+            if et == "stw_pause":
+                if ph == "young_stw":
+                    young_rows.append((start_ns, time_ns))
+                elif ph == "old_mark_stw":
+                    old_mark_ms.append(time_ns / 1e6)
+                elif ph == "old_group_stw":
+                    old_group_ms.append(time_ns / 1e6)
+            elif et == "alloc_stall":
+                t_ms = time_ns / 1e6
+                a_ms = min(t_ms, max(0.0, work_ns / 1e6))
+                stall_ms.append(t_ms)
+                stall_sum_ms += t_ms
+                stall_assist_ms += a_ms
+
+    init_ms: List[float] = []
+    fin_ms: List[float] = []
+    conc_ms: List[float] = []
+    for i in range(0, len(young_rows) - 1, 2):
+        s_a, t_a = young_rows[i]
+        s_b, t_b = young_rows[i + 1]
+        c_ms = (s_b - (s_a + t_a)) / 1e6
+        if 0.0 <= c_ms < 10_000.0:
+            init_ms.append(t_a / 1e6)
+            fin_ms.append(t_b / 1e6)
+            conc_ms.append(c_ms)
+
+    return {
+        "young_init_p99_ms": _pct_ms(init_ms, 0.99),
+        "young_finish_p99_ms": _pct_ms(fin_ms, 0.99),
+        "young_conc_p50_ms": _pct_ms(conc_ms, 0.50),
+        "young_conc_p99_ms": _pct_ms(conc_ms, 0.99),
+        "young_conc_max_ms": round(max(conc_ms), 3) if conc_ms else 0.0,
+        "old_mark_count": len(old_mark_ms),
+        "old_mark_p99_ms": _pct_ms(old_mark_ms, 0.99),
+        "old_mark_max_ms": round(max(old_mark_ms), 3) if old_mark_ms else 0.0,
+        "old_group_count": len(old_group_ms),
+        "old_group_p99_ms": _pct_ms(old_group_ms, 0.99),
+        "old_group_max_ms": round(max(old_group_ms), 3) if old_group_ms else 0.0,
+        "alloc_stall_count": len(stall_ms),
+        "alloc_stall_p99_ms": _pct_ms(stall_ms, 0.99),
+        "alloc_stall_sum_ms": round(stall_sum_ms, 3),
+        "alloc_stall_assist_sum_ms": round(stall_assist_ms, 3),
+        "alloc_stall_wait_sum_ms": round(max(0.0, stall_sum_ms - stall_assist_ms), 3),
+    }
+
+
 def analyze_artifact_pair(csv_path: Path, stderr_path: Path) -> Dict[str, Any]:
     gc_stats = parse_gc_stats_csv(csv_path, "helix")
     diag = parse_diag_stderr(stderr_path)
     storms = detect_zero_cset_storms(csv_path)
+    phase_bd = compute_csv_phase_breakdown(csv_path)
     causes: Counter = Counter(diag["causes"])
     classified_events: List[Dict[str, Any]] = []
 
@@ -779,12 +930,31 @@ def analyze_artifact_pair(csv_path: Path, stderr_path: Path) -> Dict[str, Any]:
     if storms["storm_windows"] > 0:
         causes["ANOMALY_ZERO_CSET_STORM"] += storms["storm_windows"]
 
+    telem = diag.get("telemetry", _empty_telemetry())
+    telem["csv_young_conc_p99_ms"] = max(
+        float(telem.get("csv_young_conc_p99_ms", 0.0)),
+        float(phase_bd["young_conc_p99_ms"]),
+    )
+    telem["csv_old_mark_p99_ms"] = max(
+        float(telem.get("csv_old_mark_p99_ms", 0.0)),
+        float(phase_bd["old_mark_p99_ms"]),
+    )
+    telem["csv_old_group_p99_ms"] = max(
+        float(telem.get("csv_old_group_p99_ms", 0.0)),
+        float(phase_bd["old_group_p99_ms"]),
+    )
+    telem["csv_alloc_stall_p99_ms"] = max(
+        float(telem.get("csv_alloc_stall_p99_ms", 0.0)),
+        float(phase_bd["alloc_stall_p99_ms"]),
+    )
+
     return {
         "tag": csv_path.name[: -len(".gc.csv")]
         if csv_path.name.endswith(".gc.csv")
         else csv_path.stem,
         "stderr_present": stderr_path.exists(),
         "gc_stats": gc_stats,
+        "phase_breakdown": phase_bd,
         "storms": storms,
         "stw_diag_count": diag["stw_diag_count"],
         "diag_parse_errors": diag["diag_parse_errors"],
@@ -794,15 +964,14 @@ def analyze_artifact_pair(csv_path: Path, stderr_path: Path) -> Dict[str, Any]:
         ),
         "yc_count": max(
             int(gc_stats.get("yc_count", 0)),
-            int(diag.get("telemetry", {}).get("yc_count_max", 0)),
+            int(telem.get("yc_count_max", 0)),
         ),
         "total_promoted_bytes": max(
             int(gc_stats.get("total_promoted_bytes", 0)),
-            int(diag.get("telemetry", {}).get("yc_total_promo_kb_max", 0))
-            * 1024,
+            int(telem.get("yc_total_promo_kb_max", 0)) * 1024,
         ),
         "causes": dict(causes),
-        "telemetry": diag.get("telemetry", _empty_telemetry()),
+        "telemetry": telem,
         "mem_summary": diag.get("mem_summary"),
         "events": classified_events,
     }
@@ -916,7 +1085,10 @@ def print_analysis_summary(report: Dict[str, Any]) -> None:
             f"max_cycle={telem.get('yc_max_cycle_ms', 0.0):.3f}ms) "
             f"alloc_stalls={telem.get('alloc_stall_count', 0)} "
             f"(sum={telem.get('alloc_stall_sum_ms', 0.0):.2f}ms, "
-            f"max={telem.get('alloc_stall_max_ms', 0.0):.3f}ms)"
+            f"max={telem.get('alloc_stall_max_ms', 0.0):.3f}ms, "
+            f"youngWait={telem.get('alloc_stall_young_wait_sum_ms', 0.0):.2f}ms, "
+            f"assist={telem.get('alloc_stall_assist_sum_ms', 0.0):.2f}ms, "
+            f"throttled={telem.get('alloc_stall_throttled_events', 0)})"
         )
     ranking = report.get("cause_ranking", {})
     if ranking:
@@ -930,13 +1102,30 @@ def print_analysis_summary(report: Dict[str, Any]) -> None:
     for item in report["runs"]:
         gs = item["gc_stats"]
         st = item["storms"]
+        pb = item.get("phase_breakdown") if isinstance(item.get("phase_breakdown"), dict) else {}
+        pb_extra = ""
+        if pb:
+            parts = []
+            if pb.get("young_conc_p99_ms", 0.0) > 0.0:
+                parts.append(f"concY_p99={pb['young_conc_p99_ms']:.2f}ms")
+            if pb.get("old_mark_count", 0) > 0:
+                parts.append(f"om_p99={pb['old_mark_p99_ms']:.3f}ms")
+            if pb.get("old_group_count", 0) > 0:
+                parts.append(f"og_p99={pb['old_group_p99_ms']:.3f}ms")
+            if pb.get("alloc_stall_count", 0) > 0:
+                parts.append(
+                    f"stall={pb['alloc_stall_count']}(p99={pb['alloc_stall_p99_ms']:.2f}ms,"
+                    f"wait={pb['alloc_stall_wait_sum_ms']:.0f}ms/assist={pb['alloc_stall_assist_sum_ms']:.0f}ms)"
+                )
+            if parts:
+                pb_extra = " " + " ".join(parts)
         c_str = ", ".join(f"{k}:{v}" for k, v in item["causes"].items()) or "clean"
         print(
             f"  {item['tag']:38s} | events={gs['stw_events']:5d} "
             f"p99={gs['p99_stw_ms']:6.3f}ms max={gs['max_stw_ms']:7.3f}ms "
             f"ttsp_max={gs['max_ttsp_ms']:6.3f}ms work_max={gs['max_work_ms']:7.3f}ms "
             f"crdt={gs['crdt_cnt']:3d} full={gs['full_stw_count']} "
-            f"2ms_micro_burst={st['max_burst_in_2ms']:3d} | {c_str}"
+            f"2ms_micro_burst={st['max_burst_in_2ms']:3d}{pb_extra} | {c_str}"
         )
         for ev in item["events"][:2]:
             print(f"      -> [{ev['cause']}] {ev['raw']}")
@@ -2296,6 +2485,59 @@ def run_self_test() -> int:
         assert r11_diag["causes"].get("TTSP_POLL_STRAGGLER") == 1, r11_diag["causes"]
         assert r11_diag["telemetry"]["stalled_thrash_events"] == 1, r11_diag["telemetry"]
         assert r11_diag["telemetry"]["stalled_max"] == 24, r11_diag["telemetry"]
+
+        # 8g. Verify MUTATOR_STALL_ASSIST_THROTTLED,
+        #     WORK_STW_JOIN_OVERSUBSCRIBED_SKIPPED_SPECIALS, and CSV per-phase breakdown.
+        r12_err = tdir / "r12_stall_and_vt_join.stderr.log"
+        r12_err.write_text(
+            "[HELIX_DIAG_STW] phase=young_stw total=1.266ms ttsp=0.006ms work=1.260ms "
+            "(preRel=1.259 disarm=0.001 wake=0.000 post=0.001 woke=3 wBuckets=2 | "
+            "lock=0.001 mach=0.000 arm=0.000 heavy=0.000 poll=0.004 firstAct=0/7 "
+            "yields=0 maxStrag=0.000 | stwW=4 join=0.809 concW=0 drains=0 steals=0 "
+            "stalled=0 chase=0 free=303/1024)\n"
+            "[HELIX_DIAG_IY] total=1.259ms prep=0.037ms roots=1.175ms cset=0.047ms "
+            "csetCount=479 free=303 maxCSet=396 spec=20481 skip=19744 res=482 "
+            "stkKB=9 custKB=20 specKB=171 dynKB=14 dyn=0.169ms partial=0 fullScan=35 "
+            "edenW=150 weighted=1\n"
+            "[HELIX_DIAG_STW] phase=young_stw total=1.100ms ttsp=0.005ms work=1.095ms "
+            "(preRel=1.094 disarm=0.001 wake=0.000 post=0.000 woke=3 | arm=0.000 "
+            "heavy=0.000 poll=0.004 firstAct=0/7 | stwW=4 join=0.700 concW=0)\n"
+            "[HELIX_DIAG_IY] total=1.090ms prep=0.020ms roots=1.050ms cset=0.020ms "
+            "spec=20481 skip=0 res=0\n"
+            "[HELIX_DIAG_STALL] cause=young_gc wall=29.150ms cpu=10.412ms "
+            "youngWait=14.692ms oldWait=0.000ms assist=14.426ms minReg=1 free=86/1024\n"
+            "[HELIX_DIAG_STALL] cause=young_gc wall=12.500ms cpu=12.100ms "
+            "youngWait=0.200ms oldWait=0.000ms assist=12.200ms minReg=1 free=86/1024\n"
+        )
+        r12_csv = tdir / "r12_stall_and_vt_join.gc.csv"
+        r12_csv.write_text(
+            "event_type,phase,start_ns,ttsp_ns,work_ns,time_ns\n"
+            "stw_pause,young_stw,1000000000,5000,95000,100000\n"
+            "stw_pause,young_stw,1050100000,4000,146000,150000\n"
+            "stw_pause,old_mark_stw,1060000000,3000,2997000,3000000\n"
+            "stw_pause,old_group_stw,1070000000,2000,1798000,1800000\n"
+            "alloc_stall,young_gc,1020000000,10000000,14000000,29000000\n"
+        )
+        r12_pair = analyze_artifact_pair(r12_csv, r12_err)
+        assert r12_pair["diag_parse_errors"] == 0, r12_pair
+        assert (
+            r12_pair["causes"].get("WORK_STW_JOIN_OVERSUBSCRIBED_SKIPPED_SPECIALS") == 1
+        ), r12_pair["causes"]
+        assert r12_pair["causes"].get("WORK_STW_HELPER_JOIN") == 1, r12_pair["causes"]
+        assert (
+            r12_pair["causes"].get("MUTATOR_STALL_ASSIST_THROTTLED") == 1
+        ), r12_pair["causes"]
+        r12_t = r12_pair["telemetry"]
+        assert r12_t["alloc_stall_throttled_events"] == 1, r12_t
+        assert r12_t["join_oversubscribed_skipped_specials_events"] == 1, r12_t
+        assert abs(r12_t["alloc_stall_young_wait_sum_ms"] - 14.892) < 1e-4, r12_t
+        assert abs(r12_t["alloc_stall_assist_sum_ms"] - 26.626) < 1e-4, r12_t
+        r12_pb = r12_pair["phase_breakdown"]
+        assert abs(r12_pb["young_conc_p99_ms"] - 50.0) < 1e-3, r12_pb
+        assert abs(r12_pb["old_mark_p99_ms"] - 3.0) < 1e-3, r12_pb
+        assert abs(r12_pb["old_group_p99_ms"] - 1.8) < 1e-3, r12_pb
+        assert abs(r12_pb["alloc_stall_p99_ms"] - 29.0) < 1e-3, r12_pb
+        assert abs(r12_pb["alloc_stall_wait_sum_ms"] - 15.0) < 1e-3, r12_pb
 
         # 9. On Linux, verify LD_PRELOAD sysconf + sched_getaffinity shim live
         if sys.platform.startswith("linux") and (

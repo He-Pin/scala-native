@@ -2546,8 +2546,10 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->stwRescueState, NULL);
     atomic_init(&heap->stwRelocateState, NULL);
     atomic_init(&heap->lastStwSpecialYoungSkipped, 0ULL);
+    atomic_init(&heap->lastStwSpecialOldGroupSkipped, 0ULL);
     atomic_init(&heap->lastOldFinalMarkVtSkipped, 0ULL);
     atomic_init(&heap->lastStwRootWorkers, 0U);
+    atomic_init(&heap->lastOldInitMarkStwWorkers, 0U);
     atomic_init(&heap->lastStwJoinWaitNs, 0ULL);
     atomic_init(&heap->lastStwRootScanBytes, 0U);
     atomic_init(&heap->lastStwSpecialCount, 0U);
@@ -2560,6 +2562,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     mutex_init(&heap->customRoots.lock);
     atomic_flag_clear(&heap->weakSlotsLock);
     atomic_init(&heap->handlePrefetcher, NULL);
+    atomic_init(&heap->slotPrefetcher, NULL);
     HelixCompressedRefs_InitStaticSpan(heap);
 
     heap->freeBitmapWords = (maxRegions + 63U) >> 6;
@@ -2744,6 +2747,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->lastYoungPinnedRegions, 0U);
     atomic_init(&heap->lastYoungEmptyRegions, 0U);
     atomic_init(&heap->lastFinalMarkPinnedRegions, 0U);
+    atomic_init(&heap->permPinOldNewSinceMajorGc, 0U);
     atomic_init(&heap->activeYoungToSpaceReserve, 0U);
     atomic_init(&heap->activeOldGroupToSpaceReserve, 0U);
     atomic_init(&heap->youngFallbackPromoted, false);
@@ -3392,9 +3396,13 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->stwRelocateState, NULL, memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwSpecialYoungSkipped, 0ULL,
                           memory_order_relaxed);
+    atomic_store_explicit(&heap->lastStwSpecialOldGroupSkipped, 0ULL,
+                          memory_order_relaxed);
     atomic_store_explicit(&heap->lastOldFinalMarkVtSkipped, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwRootWorkers, 0U, memory_order_relaxed);
+    atomic_store_explicit(&heap->lastOldInitMarkStwWorkers, 0U,
+                          memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwJoinWaitNs, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
                           memory_order_relaxed);
@@ -3428,6 +3436,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->lastYoungEmptyRegions, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastFinalMarkPinnedRegions, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->permPinOldNewSinceMajorGc, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastYoungAllocatedRegions,
                           atomic_load_explicit(&heap->youngAllocatedRegions,
@@ -7425,9 +7435,8 @@ static void helixRebuildSpecialHashForMinCapLocked(HelixHeap *heap,
             if (existingIdx < outIdx &&
                 heap->specialObjects[existingIdx].obj == obj) {
                 // Conservative dedup merge: force fresh scan on next STW.
-                HelixSpecialEntry_ClearYoungCache(
+                HelixSpecialEntry_ClearAllCaches(
                     &heap->specialObjects[existingIdx]);
-                heap->specialObjects[existingIdx].oldMarkScannedHandle = NULL;
                 dup = true;
                 break;
             }
@@ -7532,9 +7541,7 @@ bool HelixHeap_SpecialHashInsertIfAbsentNoRehashLocked(HelixHeap *heap,
             size_t curIdx = (size_t)(slot - 1U);
             if (curIdx < heap->specialObjectCount &&
                 heap->specialObjects[curIdx].obj == obj) {
-                HelixSpecialEntry_ClearYoungCache(
-                    &heap->specialObjects[curIdx]);
-                heap->specialObjects[curIdx].oldMarkScannedHandle = NULL;
+                HelixSpecialEntry_ClearAllCaches(&heap->specialObjects[curIdx]);
                 atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
                                       memory_order_relaxed);
                 return false;
@@ -7586,9 +7593,7 @@ helixRegisterSpecialObjectUniqueLocked(HelixHeap *heap, Object *obj) {
                 }
                 size_t newIdx = heap->specialObjectCount;
                 heap->specialObjects[newIdx].obj = obj;
-                HelixSpecialEntry_ClearYoungCache(
-                    &heap->specialObjects[newIdx]);
-                heap->specialObjects[newIdx].oldMarkScannedHandle = NULL;
+                HelixSpecialEntry_ClearAllCaches(&heap->specialObjects[newIdx]);
                 heap->specialObjectCount = newIdx + 1U;
                 atomic_store_explicit(&heap->specialObjectCountHint,
                                       heap->specialObjectCount,
@@ -7611,9 +7616,8 @@ helixRegisterSpecialObjectUniqueLocked(HelixHeap *heap, Object *obj) {
                 size_t idx = (size_t)(slot - 1U);
                 if (idx < heap->specialObjectCount &&
                     heap->specialObjects[idx].obj == obj) {
-                    HelixSpecialEntry_ClearYoungCache(
+                    HelixSpecialEntry_ClearAllCaches(
                         &heap->specialObjects[idx]);
-                    heap->specialObjects[idx].oldMarkScannedHandle = NULL;
                     atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
                                           memory_order_relaxed);
                     return true;
@@ -7626,8 +7630,7 @@ helixRegisterSpecialObjectUniqueLocked(HelixHeap *heap, Object *obj) {
     // OOM fallback linear scan (only reached if hash calloc failed).
     for (size_t i = 0; i < heap->specialObjectCount; i++) {
         if (heap->specialObjects[i].obj == obj) {
-            HelixSpecialEntry_ClearYoungCache(&heap->specialObjects[i]);
-            heap->specialObjects[i].oldMarkScannedHandle = NULL;
+            HelixSpecialEntry_ClearAllCaches(&heap->specialObjects[i]);
             atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
                                   memory_order_relaxed);
             return true;
@@ -7649,9 +7652,8 @@ helixRegisterSpecialObjectUniqueLocked(HelixHeap *heap, Object *obj) {
         heap->specialObjectCap = newCap;
     }
     heap->specialObjects[heap->specialObjectCount].obj = obj;
-    HelixSpecialEntry_ClearYoungCache(
+    HelixSpecialEntry_ClearAllCaches(
         &heap->specialObjects[heap->specialObjectCount]);
-    heap->specialObjects[heap->specialObjectCount].oldMarkScannedHandle = NULL;
     heap->specialObjectCount++;
     atomic_store_explicit(&heap->specialObjectCountHint,
                           heap->specialObjectCount, memory_order_relaxed);
@@ -7723,9 +7725,7 @@ static bool helixInsertSpecialArrayFastLocked(HelixHeap *heap, Object **objs,
             if (HelixHeap_SpecialHashInsertIfAbsentNoRehashLocked(heap, obj,
                                                                   newIdx)) {
                 heap->specialObjects[newIdx].obj = obj;
-                HelixSpecialEntry_ClearYoungCache(
-                    &heap->specialObjects[newIdx]);
-                heap->specialObjects[newIdx].oldMarkScannedHandle = NULL;
+                HelixSpecialEntry_ClearAllCaches(&heap->specialObjects[newIdx]);
                 heap->specialObjectCount = newIdx + 1U;
                 heap->specialObjectHashSynced = heap->specialObjectCount;
                 anyMutated = true;
@@ -8353,6 +8353,11 @@ void **scalanative_GC_trace_owned(void *owner, GC_ObjectTracerFn *ownerTracer,
 
 void scalanative_helix_set_handle_prefetcher(HelixPrefetchHandlesFn *prefetch) {
     atomic_store_explicit(&helixHeap.handlePrefetcher, prefetch,
+                          memory_order_release);
+}
+
+void scalanative_helix_set_slot_prefetcher(HelixPrefetchHandlesFn *prefetch) {
+    atomic_store_explicit(&helixHeap.slotPrefetcher, prefetch,
                           memory_order_release);
 }
 

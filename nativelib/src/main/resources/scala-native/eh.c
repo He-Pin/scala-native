@@ -2,7 +2,7 @@
     defined(SCALANATIVE_GC_HELIX)
 extern void HelixRoots_DisarmWatermarkForCurrentThread(void);
 #endif
-#ifndef SCALANATIVE_USING_CPP_EXCEPTIONS
+#if !defined(SCALANATIVE_USING_CPP_EXCEPTIONS) && !defined(_WIN32)
 
 #include <stdlib.h>
 #include <stdio.h>

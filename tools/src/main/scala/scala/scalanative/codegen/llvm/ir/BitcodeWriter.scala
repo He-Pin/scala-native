@@ -13,8 +13,7 @@ import java.io.OutputStream
  *  `nneg`, `disjoint`, `samesign`).
  *
  *  Not written: names of locals and blocks (LLVM drops them too unless asked to keep them), the SYMTAB block (LTO
- *  rebuilds it when missing), the metadata index used for lazy loading
- *  and use-list orders.
+ *  rebuilds it when missing), the metadata index used for lazy loading, and use-list orders.
  */
 private[scalanative] object BitcodeWriter extends ModuleWriter {
 
@@ -2342,7 +2341,7 @@ private[ir] object BitcodeEncoder {
     final val Metadata = 4
     final val FunctionMetadata = 4
     final val SyncScopeNames = 2
-    final val OperandBundleTags = 2
+    final val OperandBundleTags = 3
     final val Function = 5
     final val MetadataAttachment = 3
     final val ValueSymtab = 4

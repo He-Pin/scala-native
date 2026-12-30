@@ -1,8 +1,11 @@
 package java.util.zip
 
+import java.lang.ref.Reference
+
 import scala.scalanative.ffi.zlib
 import scala.scalanative.ffi.zlibOps._
 import scala.scalanative.libc._
+import scala.scalanative.runtime.{GC, Intrinsics, RawPtr}
 import scala.scalanative.unsafe._
 import scala.scalanative.unsigned._
 
@@ -20,11 +23,15 @@ class Deflater(private var compressLevel: Int, noHeader: Boolean)
   private var flushParm = Deflater.NO_FLUSH
   private var isFinished = false
   private var strategy = Deflater.DEFAULT_STRATEGY
+  // Keep inputBuffer reachable as a normal GC-traced reference across deflate
+  // calls (zero permanent pin); transient pinning is scoped strictly around
+  // each synchronous zlib call.
   private var inputBuffer: Array[Byte] = null
   private var stream: zlib#z_streamp =
     Deflater.createStream(compressLevel, strategy, noHeader)
   private var inRead: Int = 0
   private var inLength: Int = 0
+  private var inOffset: Int = 0
 
   def deflate(buf: Array[Byte]): Int =
     deflate(buf, 0, buf.length)
@@ -55,15 +62,66 @@ class Deflater(private var compressLevel: Int, noHeader: Boolean)
       flushParam: Int
   ): Int = {
     val inBytes = inRead
-    stream.availableOut = len.toUInt
     val sin = stream.totalIn.toInt
     val sout = stream.totalOut.toInt
-    if (buf.length == 0) {
-      stream.nextOut = Deflater.empty.at(off)
-    } else {
-      stream.nextOut = buf.at(off)
-    }
-    val err = zlib.deflate(stream, flushParam)
+    val inBuf = inputBuffer
+    // PITFALL: Compute the unread input position from `stream.availableIn`
+    // (`inOffset + (inLength - availIn)`), NOT `inRead`, because `Z_FINISH`
+    // leaves `inRead` unchanged across partial output calls while zlib still
+    // advances `avail_in`.
+    val availIn = stream.availableIn.toInt
+    val needPinIn = inBuf != null && availIn > 0
+    val needPinOut = len > 0
+    // PITFALL: Never hold `GC.pinScoped` across `setInput` -> `end()`, because
+    // Scala Native does not run `finalize()` and any caller that omits `end()`
+    // would permanently leak `r->transientPinCount > 0`. Pinning strictly around
+    // the synchronous `ZlibScoped.deflateScoped` call is zero-leak and allows
+    // moving GCs to relocate `inputBuffer` freely between calls.
+    val pinnedIn: RawPtr =
+      if (needPinIn) GC.pinScoped(Intrinsics.castObjectToRawPtr(inBuf))
+      else Intrinsics.castObjectToRawPtr(null)
+    val err =
+      try {
+        val pinnedInArr: Array[Byte] =
+          if (needPinIn)
+            Intrinsics.castRawPtrToObject(pinnedIn).asInstanceOf[Array[Byte]]
+          else null
+        val pinnedOut: RawPtr =
+          if (needPinOut) GC.pinScoped(Intrinsics.castObjectToRawPtr(buf))
+          else Intrinsics.castObjectToRawPtr(null)
+        try {
+          val pinnedOutArr: Array[Byte] =
+            if (needPinOut)
+              Intrinsics.castRawPtrToObject(pinnedOut).asInstanceOf[Array[Byte]]
+            else null
+          val nextInPtr =
+            if (needPinIn) pinnedInArr.at(inOffset + (inLength - availIn))
+            else Deflater.emptyPtr
+          val nextOutPtr =
+            if (needPinOut) pinnedOutArr.at(off)
+            else Deflater.emptyPtr
+          ZlibScoped.deflateScoped(
+            stream,
+            nextInPtr,
+            availIn.toUInt,
+            nextOutPtr,
+            len.toUInt,
+            flushParam
+          )
+        } finally {
+          if (needPinOut) {
+            Reference.reachabilityFence(
+              Intrinsics.castRawPtrToObject(pinnedOut)
+            )
+            GC.unpinScoped(pinnedOut)
+          }
+        }
+      } finally {
+        if (needPinIn) {
+          Reference.reachabilityFence(Intrinsics.castRawPtrToObject(pinnedIn))
+          GC.unpinScoped(pinnedIn)
+        }
+      }
 
     if (err == zlib.Z_MEM_ERROR) {
       throw new OutOfMemoryError()
@@ -84,6 +142,9 @@ class Deflater(private var compressLevel: Int, noHeader: Boolean)
   def end(): Unit = {
     if (stream != null) {
       zlib.deflateEnd(stream)
+      inRead = 0
+      inLength = 0
+      inOffset = 0
       inputBuffer = null
       stdlib.free(stream.asInstanceOf[Ptr[Byte]])
       stream = null
@@ -129,8 +190,15 @@ class Deflater(private var compressLevel: Int, noHeader: Boolean)
     } else {
       flushParm = zlib.Z_NO_FLUSH
       isFinished = false
-      zlib.deflateReset(stream)
+      inOffset = 0
+      inLength = 0
+      inRead = 0
       inputBuffer = null
+      stream.nextIn = null
+      stream.availableIn = 0.toUInt
+      stream.nextOut = null
+      stream.availableOut = 0.toUInt
+      zlib.deflateReset(stream)
     }
 
   def setDictionary(buf: Array[Byte]): Unit =
@@ -140,8 +208,20 @@ class Deflater(private var compressLevel: Int, noHeader: Boolean)
     if (stream == null) {
       throw new IllegalStateException()
     } else if (off <= buf.length && nbytes >= 0 && off >= 0 && buf.length - off >= nbytes) {
-      val bytes = buf.at(off)
-      val err = zlib.deflateSetDictionary(stream, bytes, nbytes.toUInt)
+      val err =
+        if (nbytes == 0) {
+          zlib.deflateSetDictionary(stream, Deflater.emptyPtr, 0.toUInt)
+        } else {
+          val pinned = GC.pinScoped(Intrinsics.castObjectToRawPtr(buf))
+          try {
+            val pinnedArr =
+              Intrinsics.castRawPtrToObject(pinned).asInstanceOf[Array[Byte]]
+            zlib.deflateSetDictionary(stream, pinnedArr.at(off), nbytes.toUInt)
+          } finally {
+            Reference.reachabilityFence(Intrinsics.castRawPtrToObject(pinned))
+            GC.unpinScoped(pinned)
+          }
+        }
       if (err != zlib.Z_OK) {
         throw new IllegalArgumentException(err.toString)
       }
@@ -156,23 +236,21 @@ class Deflater(private var compressLevel: Int, noHeader: Boolean)
     if (stream == null) {
       throw new IllegalStateException()
     } else if (off <= buf.length && nbytes >= 0 && off >= 0 && buf.length - off >= nbytes) {
+      inOffset = off
       inLength = nbytes
       inRead = 0
       if (inputBuffer == null) {
+        stream.nextIn = null
+        stream.availableIn = 0.toUInt
         stream.nextOut = null
+        stream.availableOut = 0.toUInt
         val err = zlib.deflateParams(stream, compressLevel, strategy)
         if (err != zlib.Z_OK) {
           throw new IllegalStateException(err.toString)
         }
       }
       inputBuffer = buf
-      if (buf.length == 0) {
-        stream.nextIn = Deflater.empty.at(off)
-      } else {
-        scala.scalanative.runtime.GC
-          .pin(scala.scalanative.runtime.Intrinsics.castObjectToRawPtr(buf))
-        stream.nextIn = buf.at(off)
-      }
+      stream.nextIn = null
       stream.availableIn = nbytes.toUInt
     } else {
       throw new ArrayIndexOutOfBoundsException()
@@ -223,9 +301,9 @@ object Deflater {
   final val NO_FLUSH: Int = zlib.Z_NO_FLUSH
   final val SYNC_FLUSH: Int = zlib.Z_SYNC_FLUSH
 
-  private final val empty: Array[Byte] = new Array[Byte](1)
-  scala.scalanative.runtime.GC
-    .pin(scala.scalanative.runtime.Intrinsics.castObjectToRawPtr(empty))
+  // Off-heap 1-byte dummy pointer for zero-length slices so zlib sees a
+  // non-null buffer without permanently pinning a GC heap region.
+  private final val emptyPtr: Ptr[Byte] = stdlib.calloc(1.toUSize, 1.toUSize)
 
   private final val STUB_INPUT_BUFFER: Array[Byte] = new Array[Byte](0)
 
@@ -254,4 +332,28 @@ object Deflater {
     }
     stream
   }
+}
+
+@extern
+@define("__SCALANATIVE_JAVALIB_Z")
+private[zip] object ZlibScoped {
+  @name("scalanative_deflate_scoped")
+  def deflateScoped(
+      strm: zlib#z_streamp,
+      nextIn: Ptr[Byte],
+      availIn: CUnsignedInt,
+      nextOut: Ptr[Byte],
+      availOut: CUnsignedInt,
+      flush: CInt
+  ): CInt = extern
+
+  @name("scalanative_inflate_scoped")
+  def inflateScoped(
+      strm: zlib#z_streamp,
+      nextIn: Ptr[Byte],
+      availIn: CUnsignedInt,
+      nextOut: Ptr[Byte],
+      availOut: CUnsignedInt,
+      flush: CInt
+  ): CInt = extern
 }

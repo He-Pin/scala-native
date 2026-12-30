@@ -427,10 +427,14 @@ _Static_assert(
 // Ignore <= 20% single-phase CPU-vs-wall variance so quiet personal devices
 // experience strictly 0 oversubscription penalty (zero false throttling).
 #define HELIX_STARVE_DEADBAND_PERMILLE 200U
+// Ignore <= 15% Linux CPU PSI `some` runqueue variance so healthy dedicated
+// hosts with brief multi-thread bursts experience strictly 0 CPU PSI penalty.
+#define HELIX_CPU_PSI_DEADBAND_PERMILLE 150U
 // Live container CPU quota re-probe & oversubscription sampling cadences (ns).
 #define HELIX_CPU_QUOTA_REPROBE_INTERVAL_NS 2000000000ULL // 2.0 s
 #define HELIX_OVERSUB_PROBE_INTERVAL_NS 50000000ULL       // 50 ms (cpu.stat)
 #define HELIX_PROC_STAT_PROBE_INTERVAL_NS 500000000ULL    // 500 ms (/proc/stat)
+#define HELIX_PSI_PROBE_INTERVAL_NS 500000000ULL          // 500 ms (Linux PSI)
 
 // Minimum free regions kept reserved for emergency copying/promotion.
 #define HELIX_MIN_FREE_RESERVE_REGIONS 2

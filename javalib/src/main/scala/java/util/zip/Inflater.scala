@@ -1,10 +1,12 @@
 package java.util.zip
 
+import java.lang.ref.Reference
 import java.nio.charset.StandardCharsets
 
 import scala.scalanative.ffi.zlib
 import scala.scalanative.ffi.zlibOps._
 import scala.scalanative.libc._
+import scala.scalanative.runtime.{GC, Intrinsics, RawPtr}
 import scala.scalanative.unsafe._
 import scala.scalanative.unsigned._
 
@@ -16,8 +18,11 @@ class Inflater(noHeader: Boolean) extends AutoCloseable {
 
   private[zip] var inLength: Int = 0
   private[zip] var inRead: Int = 0
+  private var inOffset: Int = 0
   private var doesNeedDictionary: Boolean = false
-  // zlib keeps a pointer into this array, so it must stay reachable.
+  // Keep inputBuffer reachable as a normal GC-traced reference across inflate
+  // calls (preserving reachability without permanently pinning); transient
+  // pinning is scoped strictly around each synchronous zlib call.
   private var inputBuffer: Array[Byte] = null
   private var stream: zlib#z_streamp = Inflater.createStream(noHeader)
 
@@ -28,6 +33,7 @@ class Inflater(noHeader: Boolean) extends AutoCloseable {
       zlib.inflateEnd(stream)
       inRead = 0
       inLength = 0
+      inOffset = 0
       inputBuffer = null
       stdlib.free(stream.asInstanceOf[Ptr[Byte]])
       stream = null
@@ -116,9 +122,12 @@ class Inflater(noHeader: Boolean) extends AutoCloseable {
       doesNeedDictionary = false
       inLength = 0
       inRead = 0
+      inOffset = 0
       inputBuffer = null
       stream.nextIn = null
       stream.availableIn = 0.toUInt
+      stream.nextOut = null
+      stream.availableOut = 0.toUInt
       val err = zlib.inflateReset(stream)
       if (err != zlib.Z_OK) {
         throw new ZipException(err.toString)
@@ -131,9 +140,23 @@ class Inflater(noHeader: Boolean) extends AutoCloseable {
   def setDictionary(buf: Array[Byte], off: Int, nbytes: Int): Unit = {
     if (stream == null) {
       throw new NullPointerException()
+    } else if (off > buf.length || nbytes < 0 || off < 0 || buf.length - off < nbytes) {
+      throw new ArrayIndexOutOfBoundsException()
     } else {
-      val bytes = buf.at(off)
-      val err = zlib.inflateSetDictionary(stream, bytes, nbytes.toUInt)
+      val err =
+        if (nbytes == 0) {
+          zlib.inflateSetDictionary(stream, Inflater.emptyPtr, 0.toUInt)
+        } else {
+          val pinned = GC.pinScoped(Intrinsics.castObjectToRawPtr(buf))
+          try {
+            val pinnedArr =
+              Intrinsics.castRawPtrToObject(pinned).asInstanceOf[Array[Byte]]
+            zlib.inflateSetDictionary(stream, pinnedArr.at(off), nbytes.toUInt)
+          } finally {
+            Reference.reachabilityFence(Intrinsics.castRawPtrToObject(pinned))
+            GC.unpinScoped(pinned)
+          }
+        }
       if (err != zlib.Z_OK) {
         throw new IllegalArgumentException(err.toString)
       }
@@ -149,29 +172,75 @@ class Inflater(noHeader: Boolean) extends AutoCloseable {
     } else if (off <= buf.length && nbytes >= 0 && off >= 0 && buf.length - off >= nbytes) {
       inRead = 0
       inLength = nbytes
+      inOffset = off
       inputBuffer = buf
-      if (buf.length == 0) {
-        stream.nextIn = Inflater.empty.at(off)
-      } else {
-        scala.scalanative.runtime.GC
-          .pin(scala.scalanative.runtime.Intrinsics.castObjectToRawPtr(buf))
-        stream.nextIn = buf.at(off)
-      }
+      stream.nextIn = null
       stream.availableIn = nbytes.toUInt
     } else {
       throw new ArrayIndexOutOfBoundsException()
     }
 
   private def inflateImpl(buf: Array[Byte], off: Int, nbytes: Int): Int = {
-    stream.availableOut = nbytes.toUInt
     val sin = stream.totalIn
     val sout = stream.totalOut
-    if (buf.length == 0) {
-      stream.nextOut = Inflater.empty.at(off)
-    } else {
-      stream.nextOut = buf.at(off)
-    }
-    val err = zlib.inflate(stream, zlib.Z_SYNC_FLUSH)
+    val inBuf = inputBuffer
+    // PITFALL: Derive the unread input cursor from `stream.availableIn`
+    // (`inOffset + (inLength - availIn)`), matching zlib's exact consumption
+    // state across partial `inflate` calls, `Z_NEED_DICT`, and `Z_BUF_ERROR`.
+    val availIn = stream.availableIn.toInt
+    val needPinIn = inBuf != null && availIn > 0
+    val needPinOut = nbytes > 0
+    // PITFALL: Acquire and release `GC.pinScoped` strictly around the
+    // synchronous `ZlibScoped.inflateScoped` call (which binds and clears
+    // `z_stream.next_in`/`next_out` inside C). Holding a scoped pin from
+    // `setInput` until `end()` would leak `r->transientPinCount > 0` whenever
+    // a caller omits `end()`.
+    val pinnedIn: RawPtr =
+      if (needPinIn) GC.pinScoped(Intrinsics.castObjectToRawPtr(inBuf))
+      else Intrinsics.castObjectToRawPtr(null)
+    val err =
+      try {
+        val pinnedInArr: Array[Byte] =
+          if (needPinIn)
+            Intrinsics.castRawPtrToObject(pinnedIn).asInstanceOf[Array[Byte]]
+          else null
+        val pinnedOut: RawPtr =
+          if (needPinOut) GC.pinScoped(Intrinsics.castObjectToRawPtr(buf))
+          else Intrinsics.castObjectToRawPtr(null)
+        try {
+          val pinnedOutArr: Array[Byte] =
+            if (needPinOut)
+              Intrinsics.castRawPtrToObject(pinnedOut).asInstanceOf[Array[Byte]]
+            else null
+          val nextInPtr =
+            if (needPinIn) pinnedInArr.at(inOffset + (inLength - availIn))
+            else if (inBuf != null) Inflater.emptyPtr
+            else null
+          val nextOutPtr =
+            if (needPinOut) pinnedOutArr.at(off)
+            else Inflater.emptyPtr
+          ZlibScoped.inflateScoped(
+            stream,
+            nextInPtr,
+            availIn.toUInt,
+            nextOutPtr,
+            nbytes.toUInt,
+            zlib.Z_SYNC_FLUSH
+          )
+        } finally {
+          if (needPinOut) {
+            Reference.reachabilityFence(
+              Intrinsics.castRawPtrToObject(pinnedOut)
+            )
+            GC.unpinScoped(pinnedOut)
+          }
+        }
+      } finally {
+        if (needPinIn) {
+          Reference.reachabilityFence(Intrinsics.castRawPtrToObject(pinnedIn))
+          GC.unpinScoped(pinnedIn)
+        }
+      }
 
     if (err != zlib.Z_OK) {
       if (err == zlib.Z_STREAM_ERROR || err == zlib.Z_BUF_ERROR) {
@@ -210,10 +279,9 @@ class Inflater(noHeader: Boolean) extends AutoCloseable {
 }
 
 private object Inflater {
-  // Used when we try to read to a zero-sized array.
-  val empty = new Array[Byte](1)
-  scala.scalanative.runtime.GC
-    .pin(scala.scalanative.runtime.Intrinsics.castObjectToRawPtr(empty))
+  // Off-heap 1-byte dummy pointer for zero-length slices so zlib sees a
+  // non-null buffer without permanently pinning a GC heap region.
+  val emptyPtr: Ptr[Byte] = stdlib.calloc(1.toUSize, 1.toUSize)
 
   def createStream(noHeader: Boolean): zlib#z_streamp = {
     val stream = stdlib

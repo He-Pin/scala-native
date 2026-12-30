@@ -690,6 +690,8 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
         }
         helix_recomputeRegionPermanentPinsSTW(heap, r);
     }
+    atomic_store_explicit(&heap->permPinOldNewSinceMajorGc, 0U,
+                          memory_order_release);
 
     // Reclaim dead humongous & completely empty regions immediately.
     uint32_t reclaimed = 0;

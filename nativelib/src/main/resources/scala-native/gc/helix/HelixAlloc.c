@@ -694,7 +694,7 @@ static void recordAllocationPublish(HelixHeap *heap, MutatorThread *self,
         HelixRegion_SetFlag(&heap->regions[rIdx],
                             HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
         if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
-            HelixRegion_AddPermanentPin(&heap->regions[rIdx]);
+            HelixHeap_RecordPermanentPin(heap, &heap->regions[rIdx], false);
         }
         // Stage in lock-free L1 `self->specialBuf` + Caffeine MPSC drain
         // instead of contending on global `specialObjectsLock` per BlobArray
@@ -1291,10 +1291,21 @@ static bool handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
 
         if (yActive) {
             sawYoungWait = true;
-            if (assistSteps < 32U && HelixAssist_CanAcceptMutatorAssist(heap)) {
+            // PITFALL: A mutator already blocked in `handleAllocationStallEx`
+            // cannot run app code; throttling it with the 50% CPU leaky bucket
+            // forces a 50/50 sleep-vs-assist split on `bgDoneCond`, doubling
+            // stall latency. Bypass only the leaky bucket here while keeping
+            // STW/TTSP yield, Law 5 slot caps, and the 128-slice cap (so
+            // `youngWaitSteps` can still advance chasing mode on empty queues).
+            if (assistSteps < 128U &&
+                HelixAssist_CanAcceptStalledMutatorAssist(heap)) {
+                if (UNLIKELY(helix_hasDeadlineExpired(deadlineNs, NULL))) {
+                    timedOut = true;
+                    break;
+                }
                 helix_stallLeaveUnmanaged(self, &stallUnmanaged);
                 uint64_t aT0 = (uint64_t)Time_current_nanos();
-                bool helped = HelixAssist_TryHelpActiveGC(heap);
+                bool helped = HelixAssist_TryHelpStalledGC(heap);
                 uint64_t aT1 = (uint64_t)Time_current_nanos();
                 if (helped) {
                     if (aT1 > aT0) {
@@ -1416,14 +1427,19 @@ static bool handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
                                           true, memory_order_release);
                 }
             }
-            if (assistSteps < 32U && HelixAssist_CanAcceptMutatorAssist(heap)) {
+            // PITFALL: Same as the Young stall branch above — a mutator hard-
+            // stalled behind an active Old GC cannot execute application code,
+            // so bypass the 50% leaky bucket while keeping STW/TTSP yield, Law
+            // 5 slot caps, and deadline expiration checks.
+            if (assistSteps < 128U &&
+                HelixAssist_CanAcceptStalledMutatorAssist(heap)) {
                 if (UNLIKELY(helix_hasDeadlineExpired(deadlineNs, NULL))) {
                     timedOut = true;
                     break;
                 }
                 helix_stallLeaveUnmanaged(self, &stallUnmanaged);
                 uint64_t aT0 = (uint64_t)Time_current_nanos();
-                bool helped = HelixAssist_TryHelpActiveGC(heap);
+                bool helped = HelixAssist_TryHelpStalledGC(heap);
                 uint64_t aT1 = (uint64_t)Time_current_nanos();
                 if (helped) {
                     if (aT1 > aT0) {
@@ -3896,12 +3912,7 @@ static NOINLINE void *allocPinnedObject(HelixHeap *heap, Rtti *rtti,
         HelixRegion_SetFlag(&heap->regions[rIdx],
                             HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
         if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
-            HelixRegion_AddPermanentPin(&heap->regions[rIdx]);
-            if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
-                                     memory_order_relaxed) < 65536U) {
-                atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions, 1U,
-                                          memory_order_release);
-            }
+            HelixHeap_RecordPermanentPin(heap, &heap->regions[rIdx], true);
         }
     }
     recordAllocationPublish(heap, currentMutatorThread, obj, rtti, alignedSize,

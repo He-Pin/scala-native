@@ -825,6 +825,34 @@ NOINLINE int32_t scalanative_GC_helix_identity_hash_code(void *obj) {
 #endif
 }
 
+// Relocation-invariant, zero-pin hash for interior field pointers (e.g.
+// Scala 3 `LazyVals.getMonitor(bitMap, fieldId)`, where `bitMap` is a
+// `classFieldRawPtr` pointing into an object's bitmap field or static module
+// data). Resolves the containing object base via
+// `HelixHeap_FindObjectContaining`, delegates to the object's zero-pin header
+// identity hash (following active CSet forwarding to To-Space), and mixes in
+// the invariant byte offset so distinct fields hash independently without
+// permanently pinning the object or its region.
+NOINLINE int32_t scalanative_GC_helix_interior_identity_hash_code(void *ptr) {
+    if (ptr == NULL) {
+        return 0;
+    }
+    HelixHeap *heap = &helixHeap;
+    if (!HelixHeap_ContainsPtr(heap, ptr)) {
+        uint64_t a = (uint64_t)(uintptr_t)ptr;
+        return (int32_t)(a ^ (a >> 32));
+    }
+    Object *base = HelixHeap_FindObjectContaining(heap, (uintptr_t)ptr);
+    if (UNLIKELY(base == NULL)) {
+        uint64_t a = (uint64_t)(uintptr_t)ptr;
+        return (int32_t)(a ^ (a >> 32));
+    }
+    size_t fieldOff = (size_t)((uintptr_t)ptr - (uintptr_t)base);
+    int32_t baseHash = scalanative_GC_helix_identity_hash_code((void *)base);
+    uint32_t mixed = (uint32_t)baseHash ^ ((uint32_t)fieldOff * 0x9e3779b9U);
+    return (int32_t)mixed;
+}
+
 // =============================================================================
 // Object & Region Pinning (for identityHashCode, Array.at, Monitor, FFI, etc.)
 // =============================================================================
@@ -869,12 +897,7 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
     HelixRegion_AddTransientPin(r);
     HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
     if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
-        HelixRegion_AddPermanentPin(r);
-        if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
-                                 memory_order_relaxed) < 65536U) {
-            atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions, 1U,
-                                      memory_order_release);
-        }
+        HelixHeap_RecordPermanentPin(heap, r, true);
     }
     atomic_thread_fence(memory_order_seq_cst);
     uint8_t csetAfter = atomic_load_explicit(
@@ -885,6 +908,14 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
     // active CSet, preventing RC11/ARMv8 Store-Buffering lost-pin races against
     // `TryInstallForwarding` -> `helix_propagateRacingPin` with zero extra
     // fences on the GC worker evacuation fast path.
+    // Trade-off: we intentionally do NOT decrement `rIdx`'s `permanentPinCount`
+    // or clear `pinBitmap[granule]` on this rare race. Because `rIdx` was in an
+    // active CSet, either `rIdx` is reclaimed at Finish-Young/Finish-Group
+    // (clearing metadata) or survives and has its `permanentPinCount`
+    // recomputed from `pinBitmap & liveBitmap` at the next Old Final-Mark /
+    // Full STW (`helix_recomputeRegionPermanentPinsSTW`); avoiding an
+    // out-of-STW decrement prevents races against concurrent pinners and
+    // metadata resets.
     if (UNLIKELY(wasInCSet || csetAfter != HELIX_CSET_NONE)) {
         Object *fwd = HelixObject_SynchronizePinHeader(target);
         if (fwd != target && HelixHeap_ContainsPtr(heap, fwd)) {
@@ -896,13 +927,8 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
                 HelixRegion_SetFlag(&heap->regions[fwdIdx],
                                     HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
                 if (HelixBitmap_SetAtomic(&heap->pinBitmap, fwdGranule)) {
-                    HelixRegion_AddPermanentPin(&heap->regions[fwdIdx]);
-                    if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
-                                             memory_order_relaxed) < 65536U) {
-                        atomic_fetch_add_explicit(
-                            &heap->lastFinalMarkPinnedRegions, 1U,
-                            memory_order_release);
-                    }
+                    HelixHeap_RecordPermanentPin(heap, &heap->regions[fwdIdx],
+                                                 true);
                 }
             }
         }
@@ -914,6 +940,16 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
 // Evacuates out of any active CSet first so the returned address (preserving
 // any interior byte offset) is guaranteed non-CSet and permanently pinned
 // before the caller writes it into off-heap memory.
+//
+// Trade-off (correctness floor): once a raw managed address is stored into
+// arbitrary off-heap memory, the GC cannot observe when that off-heap slot is
+// overwritten or freed, so conservative permanent pinning until the object dies
+// (reclaimed at Old Final-Mark `helix_recomputeRegionPermanentPinsSTW` or Full
+// STW) is mandatory to prevent dangling pointers. High-frequency runtime/FFI
+// paths with bounded lifetimes (e.g. `Deflater`/`Inflater` `z_stream` buffers)
+// must NOT write raw heap pointers to off-heap structs from Scala; instead use
+// `GC.pinScoped`/`GC.unpinScoped` across a C-boundary helper or a movable
+// `StableRef` handle.
 NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
     HelixHeap *heap = &helixHeap;
     if (ptr == NULL || !HelixHeap_ContainsPtr(heap, ptr)) {
@@ -959,12 +995,7 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
             size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)base);
             HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
             if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
-                HelixRegion_AddPermanentPin(r);
-                if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
-                                         memory_order_relaxed) < 65536U) {
-                    atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions,
-                                              1U, memory_order_relaxed);
-                }
+                HelixHeap_RecordPermanentPin(heap, r, true);
             }
             // Ensure `permanentPinCount` is globally visible before releasing
             // `transientPinCount` so a subsequent Init-STW sees >= 1 pin.
@@ -995,12 +1026,7 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
         size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)base);
         HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
         if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
-            HelixRegion_AddPermanentPin(r);
-            if (atomic_load_explicit(&heap->lastFinalMarkPinnedRegions,
-                                     memory_order_relaxed) < 65536U) {
-                atomic_fetch_add_explicit(&heap->lastFinalMarkPinnedRegions, 1U,
-                                          memory_order_relaxed);
-            }
+            HelixHeap_RecordPermanentPin(heap, r, true);
         }
         atomic_thread_fence(memory_order_seq_cst);
         HelixRegion_ReleaseTransientPin(r);

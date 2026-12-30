@@ -549,7 +549,8 @@ static bool assistYoungSlice(HelixHeap *heap) {
     return didWork;
 }
 
-bool HelixAssist_CanAcceptMutatorAssist(const HelixHeap *heap) {
+static bool canAcceptMutatorAssistImpl(const HelixHeap *heap,
+                                       bool ignoreLeakyBucket) {
     if (heap == NULL) {
         return false;
     }
@@ -582,6 +583,9 @@ bool HelixAssist_CanAcceptMutatorAssist(const HelixHeap *heap) {
     if (!canY && !canE && !canM) {
         return false;
     }
+    if (ignoreLeakyBucket) {
+        return true;
+    }
     uint64_t nowNs = Time_current_nanos();
     uint32_t curEp = assistWindowEpoch(nowNs);
     uint64_t state =
@@ -595,7 +599,21 @@ bool HelixAssist_CanAcceptMutatorAssist(const HelixHeap *heap) {
     return true;
 }
 
-bool HelixAssist_TryHelpActiveGC(HelixHeap *heap) {
+bool HelixAssist_CanAcceptMutatorAssist(const HelixHeap *heap) {
+    return canAcceptMutatorAssistImpl(heap, false);
+}
+
+bool HelixAssist_CanAcceptStalledMutatorAssist(const HelixHeap *heap) {
+    // PITFALL: A mutator already inside `handleAllocationStallEx` cannot run
+    // application code until free regions are reclaimed. Throttling it with
+    // the 50% sliding-window leaky bucket forces a 50/50 sleep-vs-assist split
+    // (10ms windows spent half idle on `bgDoneCond`), doubling stall latency
+    // under 2-core load. Bypass ONLY the leaky bucket here while keeping
+    // `stopThreads` / `ttspActive` yield and Law 5 `assistMaxCopyMutators`.
+    return canAcceptMutatorAssistImpl(heap, true);
+}
+
+static bool tryHelpActiveGCImpl(HelixHeap *heap, bool ignoreLeakyBucket) {
     MutatorThread *self = currentMutatorThread;
     if (self == NULL) {
         return false;
@@ -608,6 +626,11 @@ bool HelixAssist_TryHelpActiveGC(HelixHeap *heap) {
     if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                       memory_order_acquire))) {
         HelixMutator_PollWithoutRefs();
+        return false;
+    }
+    if (ignoreLeakyBucket &&
+        UNLIKELY(atomic_load_explicit(&HelixSynchronizer_ttspActive,
+                                      memory_order_acquire))) {
         return false;
     }
     // Fast-reject before touching clock or leaky-bucket CAS if all 3 assist
@@ -624,7 +647,7 @@ bool HelixAssist_TryHelpActiveGC(HelixHeap *heap) {
     }
 
     uint64_t startNs = Time_current_nanos();
-    if (!assistCpuAllowed(heap, startNs)) {
+    if (!ignoreLeakyBucket && !assistCpuAllowed(heap, startNs)) {
         return false;
     }
 
@@ -661,6 +684,14 @@ bool HelixAssist_TryHelpActiveGC(HelixHeap *heap) {
         HelixMutator_PollWithoutRefs();
     }
     return didWork;
+}
+
+bool HelixAssist_TryHelpActiveGC(HelixHeap *heap) {
+    return tryHelpActiveGCImpl(heap, false);
+}
+
+bool HelixAssist_TryHelpStalledGC(HelixHeap *heap) {
+    return tryHelpActiveGCImpl(heap, true);
 }
 
 uint32_t HelixAssist_HelpWithinBudget(HelixHeap *heap, uint64_t budgetUs) {

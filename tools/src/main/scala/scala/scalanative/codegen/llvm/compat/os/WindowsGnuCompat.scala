@@ -7,7 +7,7 @@ import scala.scalanative.codegen.llvm.AbstractCodeGen
 private[codegen] class WindowsGnuCompat(codegen: AbstractCodeGen)
     extends OsCompat(codegen) {
 
-  private var personalityFn, typeidFor, beginCatch, endCatch,
+  private var personalityFn, typeidFor, beginCatch, cxxEhExtract, endCatch,
       exceptionWrapper: ir.GlobalId = _
 
   def personality: ir.Value = ir.Value.global(personalityFn)
@@ -30,7 +30,14 @@ private[codegen] class WindowsGnuCompat(codegen: AbstractCodeGen)
       pos: nir.SourcePosition,
       scopeId: nir.ScopeId
   ): Unit =
-    genCxxLandingPad(unwind, exceptionWrapper, typeidFor, beginCatch, endCatch)
+    genCxxLandingPad(
+      unwind,
+      exceptionWrapper,
+      typeidFor,
+      beginCatch,
+      cxxEhExtract,
+      endCatch
+    )
 
   def genPrelude(): Unit = {
     val ptr = types.ptr
@@ -46,6 +53,8 @@ private[codegen] class WindowsGnuCompat(codegen: AbstractCodeGen)
       attrs = dsoLocal
     )
     beginCatch = declare("__cxa_begin_catch", ptr, Seq(ptr), attrs = dsoLocal)
+    cxxEhExtract =
+      declare("scalanative_cxx_eh_extract", ptr, Seq(ptr), attrs = dsoLocal)
     endCatch = declare("__cxa_end_catch", types.void, Nil, attrs = dsoLocal)
     exceptionWrapper = declareExceptionWrapper()
   }

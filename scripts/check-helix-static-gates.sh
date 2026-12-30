@@ -562,6 +562,33 @@ PY
     helix_check_linker_warnings "$EH_CPP_LOG" "eh_cpp_escape_test"
     "$EH_CPP_BIN"
   done
+
+  # Verify Windows 64-bit MSVC landing-pad EH (`platform/windows/eh.c`) under
+  # -Wall -Wextra -Werror (with and without multishot continuations) and run
+  # its moving-GC root relocation & continuation-escape whitebox test.
+  WIN_EH_ARCH="$(uname -m)"
+  if [[ "$WIN_EH_ARCH" == "x86_64" || "$WIN_EH_ARCH" == "arm64" || "$WIN_EH_ARCH" == "aarch64" ]]; then
+    "$CC" -std=gnu11 -fsyntax-only -Wall -Wextra -Werror \
+      -D_WIN32 -D'__declspec(x)=' \
+      -I"$ROOT/nativelib/src/test/c/win_eh_mock" \
+      -I"$ROOT/nativelib/src/main/resources/scala-native" \
+      -I"$ROOT/nativelib/src/main/resources/scala-native/gc" \
+      "$ROOT/nativelib/src/main/resources/scala-native/platform/windows/eh.c"
+    EH_WIN_BIN="$ST_DIR/eh_windows_root_test"
+    EH_WIN_LOG="$ST_DIR/eh_win_link.log"
+    if ! "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror \
+      "${EH_LINK_FLAGS[@]+"${EH_LINK_FLAGS[@]}"}" \
+      -I"$ROOT/nativelib/src/test/c/win_eh_mock" \
+      -I"$ROOT/nativelib/src/main/resources/scala-native" \
+      -I"$ROOT/nativelib/src/main/resources/scala-native/gc" \
+      "$ROOT/nativelib/src/test/c/eh_windows_root_test.c" \
+      -o "$EH_WIN_BIN" >"$EH_WIN_LOG" 2>&1; then
+      cat "$EH_WIN_LOG" >&2
+      exit 1
+    fi
+    helix_check_linker_warnings "$EH_WIN_LOG" "eh_windows_root_test"
+    "$EH_WIN_BIN"
+  fi
 fi
 
 echo ""

@@ -1966,21 +1966,91 @@ void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId) {
         if (end > st->specialCount) {
             end = st->specialCount;
         }
-        for (size_t i = start; i < end; i++) {
-            if (i + 12U < end) {
-                Object *p12 = specialEntries[i + 12U].obj;
-                if (p12 != NULL && HelixHeap_ContainsPtr(heap, p12)) {
-                    HelixSwar_PrefetchReadL1(p12);
-                    size_t g12 = HelixHeap_GranuleIndex(heap, (uintptr_t)p12);
-                    HelixSwar_PrefetchReadL1(
-                        &heap->allocBitmap.words[g12 >> 6]);
-                    HelixSwar_PrefetchReadL1(&heap->liveBitmap.words[g12 >> 6]);
+        HelixPrefetchHandlesFn *const slotPrefetch =
+            atomic_load_explicit(&heap->slotPrefetcher, memory_order_acquire);
+        if (slotPrefetch != NULL) {
+            // Two-stage MLP batch prefetch for 20k+ dormant VTs:
+            // - Stage 1 issues non-faulting hardware prefetches for owner
+            //   headers, alloc/live bitmaps, and `oldMarkScannedHandle`.
+            // - Stage 2 validates `obj` liveness and `fields[0] == cached`
+            //   BEFORE calling `slotPrefetch` (which dereferences `stacks->top`
+            //   and `stacks->slot`).
+            // PITFALL: Never dereference `e->oldMarkScannedHandle` blindly!
+            // A VT resumed between Init-Old-Mark and Final-Mark clears
+            // `obj->fields[0] = NULL` and may unmap its `Coroutine` mapping,
+            // leaving `e->oldMarkScannedHandle` dangling until Final-Mark
+            // prunes it. Only `curHandle == e->oldMarkScannedHandle` on a live
+            // unforwarded owner proves the mapping is still suspended & valid.
+            void *slotHandles[64];
+            size_t slotHandleCount = 0U;
+            for (size_t i = start; i < end; i++) {
+                HelixSpecialEntry *e = &specialEntries[i];
+                Object *p = e->obj;
+                if (p != NULL && HelixHeap_ContainsPtr(heap, p)) {
+                    HelixSwar_PrefetchReadL1(p);
+                    size_t g = HelixHeap_GranuleIndex(heap, (uintptr_t)p);
+                    HelixSwar_PrefetchReadL1(&heap->allocBitmap.words[g >> 6]);
+                    HelixSwar_PrefetchReadL1(&heap->liveBitmap.words[g >> 6]);
+                }
+                if (e->oldMarkScannedHandle != NULL) {
+                    HelixSwar_PrefetchReadL1(e->oldMarkScannedHandle);
                 }
             }
-            if (i + 4U < end) {
-                HelixSpecialEntry *e4 = &specialEntries[i + 4U];
-                if (e4->oldMarkScannedHandle != NULL) {
-                    HelixSwar_PrefetchReadL1(e4->oldMarkScannedHandle);
+            for (size_t i = start; i < end && slotHandleCount < 64U; i++) {
+                HelixSpecialEntry *e = &specialEntries[i];
+                void *cached = e->oldMarkScannedHandle;
+                Object *p = e->obj;
+                if (cached == NULL || p == NULL ||
+                    !HelixHeap_ContainsPtr(heap, p) ||
+                    (((uintptr_t)p & ~HELIX_ALLOC_ALIGNMENT_MASK) != 0U)) {
+                    continue;
+                }
+                uint32_t rI = HelixHeap_RegionIndex(heap, (uintptr_t)p);
+                if (rI >= committed ||
+                    HelixRegion_IsInactiveState(
+                        (HelixRegionState)atomic_load_explicit(
+                            &heap->regions[rI].state, memory_order_relaxed))) {
+                    continue;
+                }
+                if (!HelixBitmap_Test(
+                        &heap->allocBitmap,
+                        HelixHeap_GranuleIndex(heap, (uintptr_t)p)) ||
+                    !HelixCollector_IsObjectLiveAfterOldMark(heap, p)) {
+                    continue;
+                }
+                uintptr_t ph = HelixObject_LoadHeaderAcquire(p);
+                if (UNLIKELY(ph == 0U || HelixObject_IsForwardedWord(ph))) {
+                    continue;
+                }
+                void *curH = (void *)atomic_load_explicit(
+                    (_Atomic(uintptr_t) *)&p->fields[0], memory_order_acquire);
+                if (LIKELY(curH == cached)) {
+                    slotHandles[slotHandleCount++] = curH;
+                }
+            }
+            if (slotHandleCount > 0U) {
+                slotPrefetch(slotHandles, slotHandleCount);
+            }
+        }
+        for (size_t i = start; i < end; i++) {
+            if (slotPrefetch == NULL) {
+                if (i + 12U < end) {
+                    Object *p12 = specialEntries[i + 12U].obj;
+                    if (p12 != NULL && HelixHeap_ContainsPtr(heap, p12)) {
+                        HelixSwar_PrefetchReadL1(p12);
+                        size_t g12 =
+                            HelixHeap_GranuleIndex(heap, (uintptr_t)p12);
+                        HelixSwar_PrefetchReadL1(
+                            &heap->allocBitmap.words[g12 >> 6]);
+                        HelixSwar_PrefetchReadL1(
+                            &heap->liveBitmap.words[g12 >> 6]);
+                    }
+                }
+                if (i + 4U < end) {
+                    HelixSpecialEntry *e4 = &specialEntries[i + 4U];
+                    if (e4->oldMarkScannedHandle != NULL) {
+                        HelixSwar_PrefetchReadL1(e4->oldMarkScannedHandle);
+                    }
                 }
             }
             HelixSpecialEntry *entry = &specialEntries[i];

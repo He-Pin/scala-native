@@ -665,13 +665,14 @@ uint64_t HelixHeap_NextDecayDelayNs(HelixHeap *heap, uint64_t nowNs) {
     return delayNs;
 }
 
-void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
+static void helixDecayFreeRegionsImpl(HelixHeap *heap, bool aggressive,
+                                      bool clearScheduledDue) {
     if (heap->backingStore != NULL &&
         !heap->backingStore->supportsPageRelease) {
         atomic_store_explicit(&heap->oldDecayDueNs, 0ULL, memory_order_release);
         return;
     }
-    if (!aggressive &&
+    if (!aggressive && !clearScheduledDue &&
         atomic_load_explicit(&heap->youngGcBlocked, memory_order_acquire)) {
         return;
     }
@@ -1276,7 +1277,7 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
         if (batchCount < maxBatch)
             break;
     }
-    if (aggressive) {
+    if (clearScheduledDue) {
         // Keep a release that another cycle has scheduled in the meantime.
         atomic_compare_exchange_strong_explicit(
             &heap->oldDecayDueNs, &servedDueNs, 0ULL, memory_order_acq_rel,
@@ -1284,11 +1285,23 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
     }
 }
 
+void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
+    helixDecayFreeRegionsImpl(heap, aggressive, aggressive);
+}
+
+void HelixHeap_DecayScheduledSoft(HelixHeap *heap) {
+    helixDecayFreeRegionsImpl(heap, false, true);
+}
+
 void HelixHeap_DecayAfterOldGC(HelixHeap *heap, bool callerIsMutator,
                                uint64_t startNs, uint64_t endNs) {
     uint64_t prevEndNs =
         atomic_load_explicit(&heap->lastOldGcEndNs, memory_order_relaxed);
     atomic_store_explicit(&heap->lastOldGcEndNs, endNs, memory_order_relaxed);
+    bool healthyHost = HelixMemoryControl_QueryFreeHostMemPermille(heap) >=
+                       HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE;
+    bool fixedCapPerf = (heap->minHeapSize >= heap->maxHeapSize) &&
+                        (heap->powerMode != HELIX_POWER_MODE_ECO);
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     bool recurring =
         prevEndNs != 0ULL && (startNs <= prevEndNs ||
@@ -1299,12 +1312,12 @@ void HelixHeap_DecayAfterOldGC(HelixHeap *heap, bool callerIsMutator,
     uint64_t dueNs =
         atomic_load_explicit(&heap->oldDecayDueNs, memory_order_acquire);
     bool due = dueNs != 0ULL && endNs >= dueNs;
-    if (recurring && !due && !callerIsMutator &&
+    bool hasBgCoordinator =
         atomic_load_explicit(&heap->bgOldRunning, memory_order_acquire) &&
         atomic_load_explicit(&heap->oldBgInitState, memory_order_acquire) ==
-            HELIX_BG_RUNNING &&
-        HelixMemoryControl_QueryFreeHostMemPermille(heap) >=
-            HELIX_MUZZY_BYPASS_CGROUP_FREE_PERMILLE) {
+            HELIX_BG_RUNNING;
+    if (recurring && !due && !callerIsMutator && hasBgCoordinator &&
+        healthyHost) {
         // Later cycles don't postpone a release that is already scheduled.
         if (dueNs == 0ULL) {
             atomic_store_explicit(&heap->oldDecayDueNs,
@@ -1313,10 +1326,29 @@ void HelixHeap_DecayAfterOldGC(HelixHeap *heap, bool callerIsMutator,
         }
         return;
     }
+    // PITFALL: Never fire aggressive `MADV_DONTNEED` (`releaseDirectClean =
+    // true`, bypassing `isFixedCap` and `MADV_FREE`) when background Old GCs
+    // are still recurring under sustained load (with a live idle coordinator)
+    // or on a user-pinned fixed-cap performance heap (`minHeapSize ==
+    // maxHeapSize`, non-ECO) with healthy host RAM. Doing so every
+    // `HELIX_OLD_GC_RECURRING_NS` purges 50-160 MiB of actively cycling free
+    // regions mid-load, triggering 13k-17k minor page faults/s and `mmap_lock`
+    // STW/TTSP spikes. Use non-aggressive decay here (honoring `warmFloor` and
+    // soft MUZZY timing-wheel decay) while still clearing `oldDecayDueNs`; when
+    // load genuinely goes idle on elastic heaps, the idle coordinator reclaims
+    // excess regions smoothly.
+    if (!callerIsMutator && healthyHost &&
+        ((recurring && hasBgCoordinator) || fixedCapPerf)) {
+        HelixHeap_DecayScheduledSoft(heap);
+        return;
+    }
 #else
-    (void)callerIsMutator;
     (void)startNs;
     (void)prevEndNs;
+    if (!callerIsMutator && healthyHost && fixedCapPerf) {
+        HelixHeap_DecayScheduledSoft(heap);
+        return;
+    }
 #endif
     HelixHeap_DecayFreeRegionsMode(heap, true);
 }

@@ -951,9 +951,10 @@ void helix_workerOldDrainLvbCopies(HelixHeap *heap, bool isConcurrent) {
             size_t sz = HelixObject_SizeFromHeader(copy, h);
             markCardsInByteTable(heap, heap->oldGroupCardSnapshot,
                                  (uintptr_t)copy, sz);
-            visitObjectPreciseSlotsRange(heap, copy, 0, UINTPTR_MAX, true,
-                                         HELIX_VISIT_ALL_REFS_FOR_UPDATE,
-                                         updateOldGroupSlotVisitor, &lvbCtx);
+            visitObjectPreciseSlotsRangeWithHeader(
+                heap, copy, h, 0, UINTPTR_MAX, true,
+                HELIX_VISIT_ALL_REFS_FOR_UPDATE, updateOldGroupSlotVisitor,
+                &lvbCtx);
             if (UNLIKELY(lateCtx.count > 0)) {
                 drainOldGroupLateCopies(heap, &lvbCtx);
             }
@@ -2671,6 +2672,8 @@ final_mark_in_stw:;
     atomic_store_explicit(&heap->lastFinalMarkPinnedRegions,
                           (uint32_t)atomic_load_explicit(&fmState.pinnedRegions,
                                                          memory_order_acquire),
+                          memory_order_release);
+    atomic_store_explicit(&heap->permPinOldNewSinceMajorGc, 0U,
                           memory_order_release);
     uint64_t fmT4 = dbgOld ? Time_current_nanos() : 0ULL;
     uint32_t deferredFinalReclaim =

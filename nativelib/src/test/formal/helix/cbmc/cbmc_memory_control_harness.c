@@ -50,6 +50,204 @@ static bool nondet_bool(void) { return true; }
 #endif
 
 int main(void) {
+#ifdef HELIX_CBMC_PSI_MODEL
+    // Dedicated Linux PSI bit-precise proof model (64-bit & 32-bit ILP32):
+    // verifies `ParseLinuxPsi` (concrete multi-line with avg60/avg300 skip +
+    // malformed input), `mcParsePsiPercentToPermille` (fully unconstrained
+    // 6-byte symbolic buffer), `mcParseLinuxPsiLine` (arbitrary symbolic value
+    // bytes & truncation), `ComputeCpuPsiPenaltyPermille`,
+    // `ApplyMemoryPsiToFreePermille`, `ShouldSuppressThpCollapseForPsi`, and
+    // EWMA sample updaters (including counter regression & UINT64_MAX).
+    HelixLinuxPsiSample psiMem;
+    static const char psiMemStr[] = "some avg10=12.34 avg60=1.2 total=500000\n"
+                                    "full avg10=2.50 avg300=0.0 total=25000\n";
+    assert(HelixMemoryControl_ParseLinuxPsi(psiMemStr, sizeof(psiMemStr) - 1U,
+                                            &psiMem));
+    assert(psiMem.hasSome && psiMem.hasFull);
+    assert(psiMem.someAvg10Permille == 123U && psiMem.someTotalUs == 500000ULL);
+    assert(psiMem.fullAvg10Permille == 25U && psiMem.fullTotalUs == 25000ULL);
+
+    HelixLinuxPsiSample psiCpu;
+    static const char psiCpuStr[] = "some avg10=100.00 total=999\n";
+    assert(HelixMemoryControl_ParseLinuxPsi(psiCpuStr, sizeof(psiCpuStr) - 1U,
+                                            &psiCpu));
+    assert(psiCpu.hasSome && !psiCpu.hasFull);
+    assert(psiCpu.someAvg10Permille == 1000U && psiCpu.someTotalUs == 999ULL);
+
+    HelixLinuxPsiSample psiBad;
+    static const char psiBadStr[] = "some avg10=bad total=1\n";
+    assert(!HelixMemoryControl_ParseLinuxPsi(psiBadStr, sizeof(psiBadStr) - 1U,
+                                             &psiBad));
+
+    // Fully unconstrained 0..6 byte symbolic proof of percentage parser.
+    char symPctBuf[6] = {
+        (char)nondet_int(), (char)nondet_int(), (char)nondet_int(),
+        (char)nondet_int(), (char)nondet_int(), (char)nondet_int(),
+    };
+    uint32_t symPctLen = nondet_uint32();
+#ifdef __CPROVER__
+    __CPROVER_assume(symPctLen <= sizeof(symPctBuf));
+#else
+    memcpy(symPctBuf, "99.95 ", 6U);
+    symPctLen = 6U;
+#endif
+    size_t symPctPos = 0U;
+    uint32_t symPctPm = 0U;
+    if (mcParsePsiPercentToPermille(symPctBuf, (size_t)symPctLen, &symPctPos,
+                                    &symPctPm)) {
+        assert(symPctPm <= 1000U);
+        assert(symPctPos > 0U && symPctPos <= (size_t)symPctLen);
+    }
+
+    // Symbolic single-line PSI token scanner proof (arbitrary bytes & length).
+    char symPsiLine[18] = {
+        'a',
+        'v',
+        'g',
+        '1',
+        '0',
+        '=',
+        (char)nondet_int(),
+        (char)nondet_int(),
+        (char)nondet_int(),
+        ' ',
+        't',
+        'o',
+        't',
+        'a',
+        'l',
+        '=',
+        (char)nondet_int(),
+        (char)nondet_int(),
+    };
+    uint32_t symPsiLen = nondet_uint32();
+#ifdef __CPROVER__
+    __CPROVER_assume(symPsiLen <= sizeof(symPsiLine));
+#else
+    memcpy(symPsiLine + 6U, "1.5", 3U);
+    memcpy(symPsiLine + 16U, "42", 2U);
+    symPsiLen = 18U;
+#endif
+    uint32_t symLineAvg = 0U;
+    uint64_t symLineTot = 0ULL;
+    if (mcParseLinuxPsiLine(symPsiLine, (size_t)symPsiLen, &symLineAvg,
+                            &symLineTot)) {
+        assert(symLineAvg <= 1000U);
+        assert(symLineTot <= 99ULL);
+    }
+
+    uint32_t symCpuPsi = nondet_uint32();
+    uint32_t symMemSome = nondet_uint32();
+    uint32_t symMemFull = nondet_uint32();
+    uint32_t symRawFree = nondet_uint32();
+#ifdef __CPROVER__
+    __CPROVER_assume(symCpuPsi <= 1000U);
+    __CPROVER_assume(symMemSome <= 1000U);
+    __CPROVER_assume(symMemFull <= 1000U);
+    __CPROVER_assume(symRawFree <= 1000U);
+#else
+    symCpuPsi = 400U;
+    symMemSome = 120U;
+    symMemFull = 25U;
+    symRawFree = 700U;
+#endif
+    uint32_t cpuPsiPen =
+        HelixMemoryControl_ComputeCpuPsiPenaltyPermille(symCpuPsi);
+    assert(cpuPsiPen <= HELIX_OVERSUB_MAX_PENALTY_PERMILLE);
+    if (symCpuPsi <= HELIX_CPU_PSI_DEADBAND_PERMILLE) {
+        assert(cpuPsiPen == 0U);
+    }
+    uint32_t effFreePsi = HelixMemoryControl_ApplyMemoryPsiToFreePermille(
+        symRawFree, symMemSome, symMemFull);
+    assert(effFreePsi <= symRawFree && effFreePsi <= 1000U);
+    if (symMemFull >= HELIX_MEM_PSI_CRIT_FULL_PERMILLE) {
+        assert(effFreePsi == 0U);
+    }
+    if (symMemFull >= HELIX_MEM_PSI_HIGH_FULL_PERMILLE ||
+        symMemSome >= HELIX_MEM_PSI_HIGH_SOME_PERMILLE) {
+        assert(effFreePsi < HELIX_GOOD_NEIGHBOR_FREE_PERMILLE);
+    }
+    if (symMemSome < HELIX_MEM_PSI_WARN_SOME_PERMILLE &&
+        symMemFull < HELIX_MEM_PSI_HIGH_FULL_PERMILLE) {
+        assert(effFreePsi == symRawFree);
+    }
+    bool supThp = HelixMemoryControl_ShouldSuppressThpCollapseForPsi(
+        symMemSome, symMemFull);
+    if (symMemSome >= HELIX_MEM_PSI_THP_SUPPRESS_SOME_PERMILLE ||
+        symMemFull >= HELIX_MEM_PSI_THP_SUPPRESS_FULL_PERMILLE) {
+        assert(supThp);
+    } else {
+        assert(!supThp);
+    }
+
+    // Symbolic EWMA sample-updater safety: covers clock-skew (nowNs == t0),
+    // symbolic growth / saturation / counter-regression (sB < sA -> 0) over a
+    // 500 ms interval (constant dWallUs keeps 64-bit divider CNF small while
+    // full symbolic ComputeDeltaPermille is proven in the MemCtl model below),
+    // and concrete UINT64_MAX saturation.
+    HelixMemoryController psiMc;
+    memset(&psiMc, 0, sizeof(psiMc));
+    HelixLinuxPsiSample sA;
+    sA.someAvg10Permille = symCpuPsi;
+    sA.fullAvg10Permille = symMemFull;
+    sA.someTotalUs = nondet_uint64();
+    sA.fullTotalUs = nondet_uint64();
+    sA.hasSome = true;
+    sA.hasFull = true;
+    const uint64_t t0 = 1000000000ULL;
+    HelixLinuxPsiSample sB = sA;
+    sB.someAvg10Permille = symMemSome;
+    sB.someTotalUs = nondet_uint64();
+    sB.fullTotalUs = nondet_uint64();
+#ifdef __CPROVER__
+    __CPROVER_assume(sA.someTotalUs <= 1000000ULL);
+    __CPROVER_assume(sA.fullTotalUs <= 1000000ULL);
+    __CPROVER_assume(sB.someTotalUs <= 2000000ULL);
+    __CPROVER_assume(sB.fullTotalUs <= 2000000ULL);
+#else
+    sA.someTotalUs = 1000ULL;
+    sA.fullTotalUs = 200ULL;
+    sB.someTotalUs = 201000ULL;
+    sB.fullTotalUs = 50200ULL;
+#endif
+    // Initial sample + zero-dt clock-skew check (must not divide by zero).
+    HelixMemoryControl_UpdateCpuPsiSampleLocked(&psiMc, &sA, t0);
+    HelixMemoryControl_UpdateMemPsiSampleLocked(&psiMc, &sA, t0);
+    HelixMemoryControl_UpdateCpuPsiSampleLocked(&psiMc, &sA, t0);
+    HelixMemoryControl_UpdateMemPsiSampleLocked(&psiMc, &sA, t0);
+    // 500 ms step: symbolic growth, saturation, and counter regression.
+    HelixMemoryControl_UpdateCpuPsiSampleLocked(&psiMc, &sB, t0 + 500000000ULL);
+    HelixMemoryControl_UpdateMemPsiSampleLocked(&psiMc, &sB, t0 + 500000000ULL);
+    assert(HelixMemoryControl_CpuPsiSomePermille(&psiMc) <= 1000U);
+    assert(HelixMemoryControl_MemPsiSomePermille(&psiMc) <= 1000U);
+    assert(HelixMemoryControl_MemPsiFullPermille(&psiMc) <= 1000U);
+
+    // Concrete UINT64_MAX saturation check (no overflow in delta * 1000).
+    HelixMemoryController psiMcMax;
+    memset(&psiMcMax, 0, sizeof(psiMcMax));
+    HelixLinuxPsiSample sZero = {0U, 0U, 0ULL, 0ULL, true, true};
+    HelixLinuxPsiSample sMax = {1000U,      1000U, UINT64_MAX,
+                                UINT64_MAX, true,  true};
+    HelixMemoryControl_UpdateCpuPsiSampleLocked(&psiMcMax, &sZero, t0);
+    HelixMemoryControl_UpdateMemPsiSampleLocked(&psiMcMax, &sZero, t0);
+    HelixMemoryControl_UpdateCpuPsiSampleLocked(&psiMcMax, &sMax,
+                                                t0 + 500000000ULL);
+    HelixMemoryControl_UpdateMemPsiSampleLocked(&psiMcMax, &sMax,
+                                                t0 + 500000000ULL);
+    assert(HelixMemoryControl_CpuPsiSomePermille(&psiMcMax) <= 1000U);
+    assert(HelixMemoryControl_MemPsiSomePermille(&psiMcMax) <= 1000U);
+    assert(HelixMemoryControl_MemPsiFullPermille(&psiMcMax) <= 1000U);
+#ifdef HELIX_CBMC_BROKEN_MODEL
+    // Negative self-test: falsely claim high memory full-PSI still leaves
+    // effective free RAM >= Good-Neighbor threshold; CBMC must falsify it.
+#ifdef __CPROVER__
+    __CPROVER_assume(symMemFull >= HELIX_MEM_PSI_HIGH_FULL_PERMILLE);
+#endif
+    assert(effFreePsi >= HELIX_GOOD_NEIGHBOR_FREE_PERMILLE);
+#endif
+    return 0;
+#endif // HELIX_CBMC_PSI_MODEL
+
     // 1. Container heap limit bounds, non-zero & reserve invariants (64-bit &
     //    32-bit ILP32 safe, including >= 4 GiB cgroup limits when hostMem==0).
     uint64_t hostMem64 = nondet_uint64();

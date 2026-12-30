@@ -4328,6 +4328,11 @@ private[scalanative] final class HelixLowering(
   /** Evacuates-and-pins a heap pointer before storing it into off-heap C/OS memory (e.g. `epoll_event.data`, `kevent.udata`, native structs, or extern-escaping
    *  `stackalloc` structs) so concurrent moving collections never relocate the object behind the kernel or native library's back. In-heap destinations and
    *  non-heap stored values skip the cold C helper via unsigned range checks `(addr - heapBase) <_u heapSize`.
+   *
+   *  Trade-off: because the compiler and GC cannot track when an arbitrary off-heap slot is cleared or freed, `scalanative_GC_helix_pin_raw_ptr` must
+   *  conservatively permanently pin the object's region until the object dies (cleared at Old Final-Mark / Full STW). Hot runtime paths with call-scoped
+   *  lifetimes (such as `java.util.zip.{Deflater,Inflater}`) should pass pointers to a `scalanative_*` C helper under `GC.pinScoped`/`GC.unpinScoped` (or
+   *  use `StableRef`) rather than storing raw heap pointers into off-heap structs from Scala.
    */
   private def emitOffHeapRawPtrStorePin(
       buf: nir.InstructionBuilder,

@@ -262,7 +262,7 @@ static inline INLINE void helix_propagateRacingPin(HelixHeap *heap,
                                            HELIX_BITMAP_GRANULARITY_SHIFT)];
         HelixRegion_SetFlag(dstRegion, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
         if (HelixBitmap_SetAtomic(&heap->pinBitmap, copyGranule)) {
-            HelixRegion_AddPermanentPin(dstRegion);
+            HelixHeap_RecordPermanentPin(heap, dstRegion, false);
         }
     }
 }
@@ -360,14 +360,13 @@ typedef enum HelixSlotVisitMode {
     HELIX_VISIT_ALL_REFS_FOR_UPDATE = 2
 } HelixSlotVisitMode;
 
-static inline INLINE void
-visitObjectPreciseSlotsRange(HelixHeap *heap, Object *obj, uintptr_t rangeStart,
-                             uintptr_t rangeEnd, bool includeSoftReferent,
-                             HelixSlotVisitMode mode, HelixSlotVisitor visitor,
-                             void *ctx) {
-    uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
-    if (UNLIKELY(h == 0 || HelixObject_IsForwardedWord(h)))
-        return;
+// Precondition: `h` is a non-zero, non-forwarded object header word already
+// acquire-loaded from `obj` (eliminating a duplicate acquire load + forwarding
+// check when callers already decoded `obj`'s size or RTTI flags).
+static inline INLINE void visitObjectPreciseSlotsRangeWithHeader(
+    HelixHeap *heap, Object *obj, uintptr_t h, uintptr_t rangeStart,
+    uintptr_t rangeEnd, bool includeSoftReferent, HelixSlotVisitMode mode,
+    HelixSlotVisitor visitor, void *ctx) {
     Rtti *rtti = HelixObject_RttiFromHeader(h);
 
     if (Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY)) {
@@ -592,6 +591,19 @@ visitObjectPreciseSlotsRange(HelixHeap *heap, Object *obj, uintptr_t rangeStart,
     }
 }
 
+static inline INLINE void
+visitObjectPreciseSlotsRange(HelixHeap *heap, Object *obj, uintptr_t rangeStart,
+                             uintptr_t rangeEnd, bool includeSoftReferent,
+                             HelixSlotVisitMode mode, HelixSlotVisitor visitor,
+                             void *ctx) {
+    uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
+    if (UNLIKELY(h == 0 || HelixObject_IsForwardedWord(h)))
+        return;
+    visitObjectPreciseSlotsRangeWithHeader(heap, obj, h, rangeStart, rangeEnd,
+                                           includeSoftReferent, mode, visitor,
+                                           ctx);
+}
+
 static inline INLINE void visitObjectPreciseSlots(HelixHeap *heap, Object *obj,
                                                   bool includeSoftReferent,
                                                   HelixSlotVisitor visitor,
@@ -659,9 +671,9 @@ visitCardObjectInOldCSetForYoung(HelixHeap *heap, Object *srcObj,
             yctx->lastDirtyCard = SIZE_MAX;
         }
         uintptr_t copyAddr = (uintptr_t)copy;
-        visitObjectPreciseSlotsRange(heap, copy, copyAddr + loOff,
-                                     copyAddr + hiOff, includeSoftReferent,
-                                     HELIX_VISIT_YOUNG_CARD, visitor, ctx);
+        visitObjectPreciseSlotsRangeWithHeader(
+            heap, copy, ch, copyAddr + loOff, copyAddr + hiOff,
+            includeSoftReferent, HELIX_VISIT_YOUNG_CARD, visitor, ctx);
         if (yctx != NULL) {
             yctx->markSlotCardDirectly = savedDirect;
             yctx->lastDirtyCard = savedLastCard;
@@ -673,9 +685,9 @@ visitCardObjectInOldCSetForYoung(HelixHeap *heap, Object *srcObj,
         if ((uintptr_t)srcObj + sz <= cardStart)
             return;
     }
-    visitObjectPreciseSlotsRange(heap, srcObj, cardStart, cardEnd,
-                                 includeSoftReferent, HELIX_VISIT_YOUNG_CARD,
-                                 visitor, ctx);
+    visitObjectPreciseSlotsRangeWithHeader(
+        heap, srcObj, h, cardStart, cardEnd, includeSoftReferent,
+        HELIX_VISIT_YOUNG_CARD, visitor, ctx);
 }
 
 // Iterate every valid published object overlapping 512B card `cardIdx`,
@@ -780,8 +792,8 @@ scanCardPreciseSlotsEx(HelixHeap *heap, size_t cardIdx, uintptr_t scanLimit,
                     if (LIKELY(h != 0) && !HelixObject_IsForwardedWord(h)) {
                         size_t sz = HelixObject_SizeFromHeader(prevObj, h);
                         if ((uintptr_t)prevObj + sz > cardStart) {
-                            visitObjectPreciseSlotsRange(
-                                heap, prevObj, cardStart, cardEnd,
+                            visitObjectPreciseSlotsRangeWithHeader(
+                                heap, prevObj, h, cardStart, cardEnd,
                                 includeSoftReferent, mode, visitor, ctx);
                         }
                     }
@@ -897,6 +909,10 @@ typedef struct SpecialScanCtx {
     HelixRootObjectCallback onObj;
     void *userCtx;
     HelixLocalStack *rawYoungStack;
+    // Active per-owner deferred-roots writer during Init-Old-Mark STW for raw
+    // pre-TAMS Old/Humongous word capture (NULL outside deferred Old owners or
+    // when shadow checkmark verification requires eager resolution).
+    HelixDeferredRootsWriter *deferredOldWriter;
     // Read-only L1 bitmap of unpinned Group-g + RAW_PTR regions during
     // `HELIX_ROOT_FILTER_OLD_GROUP` (NULL for other filters).
     const uint64_t *groupBits;
@@ -904,10 +920,14 @@ typedef struct SpecialScanCtx {
     bool scannedAnyRange;
     bool hitYoungGen;
     bool youngPinOverflow;
+    bool recordOldPins;
+    bool oldPinOverflow;
+    uint8_t oldPinCount;
     uint8_t rawPtrFollowDepth;
     uint8_t pinnedTenureAge;
     uint32_t youngPinR0;
     uint32_t youngPinR1;
+    uint32_t oldPinR[HELIX_SPECIAL_OLD_PIN_CACHE_CAP];
     Object *ownerObj;
     Object *lastRawBp;
     uint64_t scannedBytes;
@@ -964,6 +984,7 @@ typedef struct HelixStwRootScanState {
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t rangeChunkCursor;
 
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t specialYoungSkipped;
+    atomic_uint_fast64_t oldPinPopulated;
     atomic_uint_fast64_t totalScannedBytes;
     atomic_uint_fast64_t dynamicTracerCount;
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
@@ -1172,8 +1193,8 @@ HELIX_INTERNAL void helix_scanSpecialEntrySTW(
     uint8_t pinnedTenureAge, const uint64_t *groupBits, uintptr_t *seenWords,
     HelixRootObjectCallback onObj, void *userCtx,
     HelixLocalStack *rawYoungStack, uint64_t *outYoungSkipped,
-    uint64_t *outScannedBytes, uint64_t *outDynamicTracers,
-    HelixDeferredRootsWriter *deferred
+    uint64_t *outOldPinPopulated, uint64_t *outScannedBytes,
+    uint64_t *outDynamicTracers, HelixDeferredRootsWriter *deferred
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
     ,
     HelixPreciseRootList *preciseOut

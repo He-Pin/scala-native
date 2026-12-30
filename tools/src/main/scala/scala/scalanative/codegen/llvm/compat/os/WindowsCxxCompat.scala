@@ -4,14 +4,13 @@ package compat.os
 
 import scala.scalanative.codegen.llvm.AbstractCodeGen
 
-private[codegen] class WindowsCompat(codegen: AbstractCodeGen)
+private[codegen] class WindowsCxxCompat(codegen: AbstractCodeGen)
     extends OsCompat(codegen) {
 
   final val ehWrapperName = "??_R0?AVExceptionWrapper@scalanative@@@8"
   final val ehWrapperTypeName = ".?AVExceptionWrapper@scalanative@@"
 
-  private var personalityFn, typeidFor, ehWrapper: ir.GlobalId = _
-  private var ehClass: ir.TypeId = _
+  private var personalityFn, typeidFor, cxxEhExtract, ehWrapper: ir.GlobalId = _
   // The slot of the caught exception, in the entry block
   private var ehVar = ir.LocalId.None
 
@@ -37,17 +36,13 @@ private[codegen] class WindowsCompat(codegen: AbstractCodeGen)
     typeidFor = declare("llvm.eh.typeid.for", types.i32, Seq(ptr))
     personalityFn =
       declare("__CxxFrameHandler3", types.i32, Nil, varargs = true)
+    cxxEhExtract = declare("scalanative_cxx_eh_extract", ptr, Seq(ptr))
     val typeDescriptor = struct(
       "rtti.TypeDescriptor34",
       ptr,
       ptr,
       types.array(ehWrapperTypeName.length + 1, types.i8)
     )
-    val stdExceptionData = struct("struct.__std_exception_data", ptr, types.i8)
-    val stdExceptionClass =
-      struct("class.std::exception", ptr, stdExceptionData)
-    ehClass =
-      struct("class.scalanative::ExceptionWrapper", stdExceptionClass, ptr)
     val typeInfo =
       moduleBuilder.variable("??_7type_info@@6B@", ptr, isConstant = true)
     moduleBuilder.place(typeInfo)
@@ -99,7 +94,6 @@ private[codegen] class WindowsCompat(codegen: AbstractCodeGen)
     val exc = codegen.localOf(excname, ptr)
     val rec = codegen.freshLocal(types.token)
     val w1 = codegen.freshLocal(ptr)
-    val w2 = codegen.freshLocal(ptr)
     val cpad = codegen.freshLocal(types.token)
 
     functionBuilder.startBlock(excpad)
@@ -126,17 +120,18 @@ private[codegen] class WindowsCompat(codegen: AbstractCodeGen)
       w1,
       align = ir.Alignment(8)
     )
-    functionBuilder.gep(
-      ehClass,
-      ir.Value.local(w1),
-      ir.Values(
-        ir.Value.const(moduleBuilder.constants.int(i32, 0)),
-        ir.Value.const(moduleBuilder.constants.int(i32, 1))
-      ),
-      w2,
-      flags = ir.InstFlags.Inbounds
+    // PITFALL: Admit to Managed and extract `wrapper->obj` BEFORE `catchret`
+    // destroys `ExceptionWrapper` (`~ExceptionWrapper` removes the custom GC
+    // root). The `"funclet"` operand bundle binds the call to this catchpad
+    // as required by LLVM's Windows EH verifier.
+    functionBuilder.call(
+      moduleBuilder.global(cxxEhExtract).valueType,
+      ir.Value.global(cxxEhExtract),
+      ir.Values(ir.Value.local(w1)),
+      exc,
+      bundles =
+        Seq(ir.Inst.OperandBundle("funclet", ir.Values(ir.Value.local(cpad))))
     )
-    functionBuilder.load(ptr, ir.Value.local(w2), exc, align = ir.Alignment(8))
     functionBuilder.catchRet(ir.Value.local(cpad), codegen.target(next))
   }
 }

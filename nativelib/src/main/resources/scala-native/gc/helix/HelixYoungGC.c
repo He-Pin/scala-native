@@ -1145,7 +1145,28 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                 if (UNLIKELY(atomic_load_explicit(&reg->bitmapState,
                                                   memory_order_acquire) !=
                              HELIX_BM_FULL)) {
-                    if (lowSurvival && st != HELIX_REGION_OLD) {
+                    // PITFALL: Newly in-place-tenured OLD regions (promoted
+                    // from pinned Young inside Init-Young STW with
+                    // `HELIX_REGION_FLAG_YOUNG_FULL_SCAN`) still hold
+                    // `HELIX_BM_ANCHORS_ONLY`. Sweeping them linearly avoids
+                    // worker materialization spin-waits and 512+ per-card
+                    // `scanCardPreciseSlotsEx` calls regardless of
+                    // `lowSurvival`. Restrict strictly to `tams <= regionBase`
+                    // (zero pre-TAMS dead corpses) and `cset != HELIX_CSET_OLD`
+                    // (zero Old From-Space forwarded shells); any later cycle
+                    // with sparse dirty cards (`fullYoungScan == false`) lazily
+                    // materializes once to `HELIX_BM_FULL`.
+                    const bool linearFullScanOld =
+                        fullYoungScan && st == HELIX_REGION_OLD &&
+                        atomic_load_explicit(&reg->tams,
+                                             memory_order_acquire) <=
+                            HelixRegion_Base(heap->heapBase, heap->regionShift,
+                                             rIdx) &&
+                        atomic_load_explicit(
+                            (_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                            memory_order_relaxed) != HELIX_CSET_OLD;
+                    if (linearFullScanOld ||
+                        (lowSurvival && st != HELIX_REGION_OLD)) {
                         size_t runEnd = c;
                         if (fullYoungScan) {
                             runEnd = scanEnd;
@@ -1158,7 +1179,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                             }
                         }
                         size_t runLen = runEnd - c;
-                        if (runLen >= 16U ||
+                        if (linearFullScanOld || runLen >= 16U ||
                             (c == cur && runEnd == activeEnd)) {
                             // Clear only non-zero `cardSnapshot` bytes so clean
                             // demand-zero card pages incur 0 write faults, and
@@ -1421,9 +1442,9 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
             }
             bool includeSoft = !helix_shouldDeferReferenceKind(
                 heap, Rtti_ReferenceKind(oRtti));
-            visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, includeSoft,
-                                         HELIX_VISIT_YOUNG_CARD, youngVisitSlot,
-                                         &sctx);
+            visitObjectPreciseSlotsRangeWithHeader(
+                heap, obj, oh, 0, UINTPTR_MAX, includeSoft,
+                HELIX_VISIT_YOUNG_CARD, youngVisitSlot, &sctx);
             if (isParallel) {
                 HelixLocalStack_ShareHalf(&local);
             }
@@ -1943,9 +1964,9 @@ static void drainSatbDyingCSetBridge(HelixHeap *heap,
             HelixLocalStack_Push(bctx->weakStack, (void *)obj);
         }
         bool includeSoft = !deferRef;
-        visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, includeSoft,
-                                     HELIX_VISIT_STRONG, satbBridgeSlotVisitor,
-                                     bctx);
+        visitObjectPreciseSlotsRangeWithHeader(heap, obj, h, 0, UINTPTR_MAX,
+                                               includeSoft, HELIX_VISIT_STRONG,
+                                               satbBridgeSlotVisitor, bctx);
         helix_scanObjectConservativeFields(
             heap, obj, /*pinRegions=*/false, /*allowObjectTracer=*/bctx->isSTW,
             /*skipAboveTams=*/true, HELIX_ROOT_FILTER_ALL, -1, satbBridgeRootCb,
@@ -2418,9 +2439,9 @@ bool helix_assistYoungWorkChunk(HelixHeap *heap) {
             }
             bool includeSoft = !helix_shouldDeferReferenceKind(
                 heap, Rtti_ReferenceKind(oRtti));
-            visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, includeSoft,
-                                         HELIX_VISIT_YOUNG_CARD, youngVisitSlot,
-                                         &sctx);
+            visitObjectPreciseSlotsRangeWithHeader(
+                heap, obj, oh, 0, UINTPTR_MAX, includeSoft,
+                HELIX_VISIT_YOUNG_CARD, youngVisitSlot, &sctx);
         }
         HelixWorkQueue_RecycleChunk(&heap->youngWorkQueue, chunk);
         chunk = NULL;
@@ -3002,6 +3023,16 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                                               memory_order_release);
                         HelixHeap_AccountRegionStateChange(heap, st,
                                                            HELIX_REGION_OLD);
+                        if (permPins > 0U) {
+                            // PITFALL: In-place pinned tenuring transfers an
+                            // entire region to OLD with `promotedBytes == 0`,
+                            // so `promotionRateBps` cannot predict the pressure
+                            // spike. Account it here so `CheckTriggers` can
+                            // schedule an early Old Mark to recompute pins.
+                            atomic_fetch_add_explicit(
+                                &heap->permPinOldNewSinceMajorGc, 1U,
+                                memory_order_release);
+                        }
                     } else {
                         if (st == HELIX_REGION_YOUNG) {
                             atomic_store_explicit(&r->state,

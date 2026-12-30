@@ -23,7 +23,8 @@ private[codegen] class UnixCompat(codegen: AbstractCodeGen)
 
   private var personalityFn: ir.GlobalId = _
   // C++ exceptions
-  private var typeidFor, beginCatch, endCatch, exceptionWrapper: ir.GlobalId = _
+  private var typeidFor, beginCatch, cxxEhExtract, endCatch,
+      exceptionWrapper: ir.GlobalId = _
   // Scala Native exceptions
   private var scalanativeCatch, scalanativeEnterCleanup,
       scalanativeRethrow: ir.GlobalId = _
@@ -44,6 +45,7 @@ private[codegen] class UnixCompat(codegen: AbstractCodeGen)
     if (usingCppExceptions) {
       typeidFor = declare("llvm.eh.typeid.for", types.i32, Seq(ptr))
       beginCatch = declare("__cxa_begin_catch", ptr, Seq(ptr))
+      cxxEhExtract = declare("scalanative_cxx_eh_extract", ptr, Seq(ptr))
       endCatch = declare("__cxa_end_catch", types.void, Nil)
       exceptionWrapper = declareExceptionWrapper()
     } else {
@@ -81,6 +83,7 @@ private[codegen] class UnixCompat(codegen: AbstractCodeGen)
         exceptionWrapper,
         typeidFor,
         beginCatch,
+        cxxEhExtract,
         endCatch
       )
     else // catch-all
@@ -121,35 +124,9 @@ private[codegen] class UnixCompat(codegen: AbstractCodeGen)
       helixEh.genTokenLandingPad(unwind, cleanup, pos, scopeId)
       return
     }
-    val recTy = landingPadType
-    val excpad = codegen.landingPadOf(excname)
-    val excsucc = codegen.landingPadSuccOf(excname)
     val exc = codegen.localOf(excname, ptr)
-    val rec = codegen.freshLocal(recTy)
 
-    functionBuilder.startBlock(excpad)
-    if (cleanup)
-      functionBuilder.landingPad(
-        recTy,
-        cleanup = true,
-        ir.Values.empty,
-        Array.empty,
-        rec
-      )
-    else {
-      val catchAll = ir.Value.const(moduleBuilder.constants.nullOf(ptr))
-      functionBuilder.landingPad(
-        recTy,
-        cleanup = false,
-        ir.Values(catchAll),
-        Array(false),
-        rec
-      )
-    }
-    functionBuilder.extractValue(ir.Value.local(rec), Array(0), header)
-    functionBuilder.br(excsucc)
-
-    functionBuilder.startBlock(excsucc)
+    startLandingPad(excname, cleanup, header)
     val args = ir.Value.local(header) +: extraArgs
     val excTy = functionBuilder.typeOf(ir.Value.local(exc))
     if (excTy != ptr) {
