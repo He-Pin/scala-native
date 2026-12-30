@@ -8935,4 +8935,438 @@ class HelixLoweringTest extends CodeGenSpec {
       )
     }
   }
+
+  @Test def helixLoopVersioningDualGateRawCopyFieldEqDiamondPinAndAffineRce()
+      : Unit = {
+    import scala.concurrent.Await
+    import scala.concurrent.duration._
+    import scala.scalanative.build.BuildThreads.Implicits.global
+
+    val sources = Map(
+      "Main.scala" ->
+        """|final class LoopEntry(val key: AnyRef, val v: Int, val alt: Int)
+           |final class LoopHolder(val left: LoopEntry, val right: LoopEntry)
+           |
+           |object PureLeaf {
+           |  @noinline def mix(x: Int, salt: Int): Int = {
+           |    val h = (x ^ salt) * 0x9e3779b9
+           |    h ^ (h >>> 16)
+           |  }
+           |}
+           |
+           |object Main {
+           |  @noinline def copyRefs(src: Array[AnyRef], dst: Array[AnyRef], n: Int): Int = {
+           |    var i = 0
+           |    while (i < n) {
+           |      dst(i) = src(i)
+           |      i += 1
+           |    }
+           |    n
+           |  }
+           |
+           |  @noinline def shiftedCopyRefs(src: Array[AnyRef], dst: Array[AnyRef], limit: Int): Int = {
+           |    var i = 0
+           |    while (i < limit) {
+           |      dst(i + 1) = src(i)
+           |      i += 1
+           |    }
+           |    limit
+           |  }
+           |
+           |  @noinline def searchFieldKey(arr: Array[LoopEntry], target: AnyRef, n: Int): Int = {
+           |    var hits = 0
+           |    var i = 0
+           |    while (i < n) {
+           |      val e = arr(i)
+           |      if (e.key eq target) hits += e.v
+           |      i += 1
+           |    }
+           |    hits
+           |  }
+           |
+           |  @noinline def searchArrayRef(arr: Array[AnyRef], target: AnyRef, n: Int): Int = {
+           |    var i = 0
+           |    while (i < n) {
+           |      if (arr(i) eq target) return i
+           |      i += 1
+           |    }
+           |    -1
+           |  }
+           |
+           |  @noinline def mapRefToPrimLeafCall(src: Array[LoopEntry], dst: Array[Int], salt: Int, n: Int): Int = {
+           |    var i = 0
+           |    while (i < n) {
+           |      dst(i) = PureLeaf.mix(src(i).v, salt)
+           |      i += 1
+           |    }
+           |    dst(0)
+           |  }
+           |
+           |  @noinline def loopCarriedRefRetainsPin(arr: Array[LoopEntry], n: Int): LoopEntry = {
+           |    var last: LoopEntry = null
+           |    var i = 0
+           |    while (i != n) {
+           |      val cur = arr(i)
+           |      if (cur.v > 0) last = cur
+           |      i += 1
+           |    }
+           |    last
+           |  }
+           |
+           |  @noinline def diamondIneClusterPinElide(arr: Array[LoopHolder], n: Int): Int = {
+           |    var acc = 0
+           |    var i = 0
+           |    while (i != n) {
+           |      val h = arr(i)
+           |      val chosen = if ((i & 1) == 0) h.left else h.right
+           |      acc += chosen.v
+           |      i += 1
+           |    }
+           |    acc
+           |  }
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val k = "k"
+           |    val e1 = new LoopEntry(k, 3, 5)
+           |    val e2 = new LoopEntry("m", 7, 11)
+           |    val entries = Array(e1, e2)
+           |    val holders = Array(new LoopHolder(e1, e2), new LoopHolder(e2, e1))
+           |    val src = Array[AnyRef](k, "m", k)
+           |    val dst = new Array[AnyRef](4)
+           |    val idst = new Array[Int](2)
+           |    println(
+           |      copyRefs(src, dst, 3) +
+           |        shiftedCopyRefs(src, dst, 2) +
+           |        searchFieldKey(entries, k, 2) +
+           |        searchArrayRef(src, k, 3) +
+           |        mapRefToPrimLeafCall(entries, idst, 9, 2) +
+           |        diamondIneClusterPinElide(holders, 2) +
+           |        (if (loopCarriedRefRetainsPin(entries, 2) != null) 1 else 0)
+           |    )
+           |  }
+           |}
+           |""".stripMargin
+    )
+
+    def findDefn(defns: Seq[nir.Defn], methodName: String): nir.Defn.Define =
+      defns
+        .collectFirst {
+          case d: nir.Defn.Define
+              if d.name.top == nir.Global.Top("Main$") &&
+                (d.name.asInstanceOf[nir.Global.Member].sig.unmangled match {
+                  case nir.Sig.Method(id, _, _) => id == methodName
+                  case _                        => false
+                }) =>
+            d
+        }
+        .getOrElse(sys.error(s"missing method $methodName"))
+
+    def countExternCalls(insts: Seq[nir.Inst], prefix: String): Int =
+      insts.count {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+              _
+            ) =>
+          HelixBarriers.externName(n).exists(_.startsWith(prefix))
+        case _ => false
+      }
+
+    optimize(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withGarbageCollectorConfig(_.withCompressedReferences(true))
+    ) {
+      case (config, optimized) =>
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        val proxies =
+          GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+        implicit val meta: Metadata =
+          new Metadata(optimized, config, proxies)
+        val origGenerated = Generate(
+          build.ScalaNative.encodedMainClass(config),
+          optimized.defns ++ proxies
+        )
+        implicit val logger: build.Logger = config.logger
+        val loweredDefns =
+          Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
+
+        // 1. Dual `(evacActive | markingActive) == 0` gate + raw 32-bit slot-to-slot copy
+        val copyOrig = findDefn(origGenerated, "copyRefs")
+        val copyLow = findDefn(loweredDefns, "copyRefs")
+        val hasDualMaskGate = copyLow.insts.exists {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Bin(
+                  nir.Bin.And,
+                  nir.Type.Int,
+                  _,
+                  nir.Val.Int(0x0000ffff)
+                ),
+                _
+              ) =>
+            true
+          case nir.Inst.Let(
+                _,
+                nir.Op.Bin(nir.Bin.Or, nir.Type.Byte, _, _),
+                _
+              ) =>
+            true
+          case _ => false
+        }
+        assertTrue(
+          "copyRefs must emit dual (evacActive | markingActive) == 0 gate",
+          hasDualMaskGate
+        )
+        val rawArrLoads = copyLow.insts.collect {
+          case nir.Inst.Let(
+                id,
+                nir.Op.Load(
+                  nir.Type.Int,
+                  _,
+                  Some(nir.MemoryOrder.Unordered),
+                  nir.MemoryAccess.ArrayElement
+                ),
+                _
+              ) =>
+            id
+        }.toSet
+        val hasDirectRawStore = copyLow.insts.exists {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Store(
+                  nir.Type.Int,
+                  _,
+                  nir.Val.Local(vId, nir.Type.Int),
+                  Some(nir.MemoryOrder.Unordered),
+                  nir.MemoryAccess.ArrayElement
+                ),
+                _
+              ) =>
+            rawArrLoads.contains(vId)
+          case _ => false
+        }
+        assertTrue(
+          "copyRefs fast strip must copy raw 32-bit compressed i32 directly from src slot to dst slot without 64-bit decode/re-encode",
+          hasDirectRawStore
+        )
+        assertEquals(
+          "copyRefs must emit SATB pre-write barrier ONLY in cold slow loop (exactly 1 SATB call)",
+          1,
+          countExternCalls(copyLow.insts, "scalanative_GC_helix_satb_barrier")
+        )
+
+        // Negative verifier gate on copyRefs: inverting the dual gate routes active
+        // evacuation/marking into raw 32-bit copy & SATB-elided store and MUST fail V2 or V3.
+        val maskIds = copyLow.insts.collect {
+          case nir.Inst.Let(
+                id,
+                nir.Op.Bin(
+                  nir.Bin.And,
+                  nir.Type.Int,
+                  _,
+                  nir.Val.Int(0x0000ffff)
+                ),
+                _
+              ) =>
+            id
+          case nir.Inst.Let(
+                id,
+                nir.Op.Bin(nir.Bin.Or, nir.Type.Byte, _, _),
+                _
+              ) =>
+            id
+        }.toSet
+        val dualCondIds = copyLow.insts.collect {
+          case nir.Inst.Let(
+                id,
+                nir.Op.Comp(
+                  nir.Comp.Ine,
+                  nir.Type.Int | nir.Type.Byte,
+                  nir.Val.Local(mid, _),
+                  nir.Val.Int(0) | nir.Val.Byte(0)
+                ),
+                _
+              ) if maskIds.contains(mid) =>
+            id
+        }.toSet
+        assertTrue(
+          "copyRefs must emit dual (evacActive | markingActive) gate",
+          dualCondIds.nonEmpty
+        )
+        var flipped = false
+        val mutatedCopyInsts = copyLow.insts.map {
+          case br @ nir.Inst.If(nir.Val.Local(cid, _), thenp, elsep)
+              if !flipped && dualCondIds.contains(cid) =>
+            flipped = true
+            nir.Inst.If(nir.Val.Local(cid, nir.Type.Bool), elsep, thenp)(
+              br.pos
+            )
+          case other => other
+        }
+        assertTrue("Must flip dual gate branch in copyRefs", flipped)
+        try {
+          HelixBarrierVerifier.verify(
+            copyLow,
+            copyOrig.insts,
+            mutatedCopyInsts
+          )
+          fail(
+            "Inverted dual (evacActive | markingActive) gate on copyRefs must fail HelixBarrierVerifier"
+          )
+        } catch {
+          case ex: HelixBarrierVerificationException =>
+            assertTrue(
+              s"Expected V2 or V3 rejection on inverted dual gate, got ${ex.rule}",
+              ex.rule == "V2" || ex.rule == "V3"
+            )
+        }
+
+        // 2. Uniform positive affine offset `dst(i + 1) = src(i)` 64-bit widened RCE
+        val shiftLow = findDefn(loweredDefns, "shiftedCopyRefs")
+        assertTrue(
+          "shiftedCopyRefs must emit 64-bit widened +1L affine RCE bound check before fast strip",
+          shiftLow.insts.exists {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Bin(nir.Bin.Iadd, nir.Type.Long, _, nir.Val.Long(1L)),
+                  _
+                ) =>
+              true
+            case _ => false
+          }
+        )
+
+        // 3. Fieldload raw 32-bit compressed direct comparison (`e.key eq target`)
+        val searchLow = findDefn(loweredDefns, "searchFieldKey")
+        assertEquals(
+          "searchFieldKey must emit LVB calls ONLY in the cold slow loop (2 loads: arr(i) and e.key), 0 in fast strip",
+          2,
+          countExternCalls(searchLow.insts, "scalanative_GC_helix_load_barrier")
+        )
+        val arrSearchOrig = findDefn(origGenerated, "searchArrayRef")
+        val arrSearchLow = findDefn(loweredDefns, "searchArrayRef")
+        val evacByteLoadIds = arrSearchLow.insts.collect {
+          case nir.Inst.Let(id, nir.Op.Load(nir.Type.Byte, _, _, _), _) => id
+        }.toSet
+        val evacCondIds = arrSearchLow.insts.collect {
+          case nir.Inst.Let(
+                id,
+                nir.Op.Comp(
+                  nir.Comp.Ine,
+                  nir.Type.Byte,
+                  nir.Val.Local(lid, _),
+                  nir.Val.Byte(0)
+                ),
+                _
+              ) if evacByteLoadIds.contains(lid) =>
+            id
+        }.toSet
+        assertTrue(
+          "searchArrayRef must emit evacActive byte gate",
+          evacCondIds.nonEmpty
+        )
+        var flippedSearchGate = false
+        val mutatedSearchInsts = arrSearchLow.insts.map {
+          case br @ nir.Inst.If(nir.Val.Local(cid, _), thenp, elsep)
+              if !flippedSearchGate && evacCondIds.contains(cid) =>
+            flippedSearchGate = true
+            nir.Inst.If(nir.Val.Local(cid, nir.Type.Bool), elsep, thenp)(
+              br.pos
+            )
+          case other => other
+        }
+        assertTrue(
+          "Must flip evacActive gate branch in searchArrayRef",
+          flippedSearchGate
+        )
+        try {
+          HelixBarrierVerifier.verify(
+            arrSearchLow,
+            arrSearchOrig.insts,
+            mutatedSearchInsts
+          )
+          fail(
+            "Inverted evacActive gate on raw compressed searchArrayRef comparison must fail HelixBarrierVerifier"
+          )
+        } catch {
+          case ex: HelixBarrierVerificationException =>
+            assertEquals("V2", ex.rule)
+        }
+
+        // 4. Primitive store + SafepointFreeCallee uses evac-only gate (no 0x0000ffff marking gate, 0 SATB)
+        val mapLow = findDefn(loweredDefns, "mapRefToPrimLeafCall")
+        assertEquals(
+          "mapRefToPrimLeafCall primitive write loop must emit 0 SATB barriers",
+          0,
+          countExternCalls(mapLow.insts, "scalanative_GC_helix_satb_barrier")
+        )
+        assertFalse(
+          "mapRefToPrimLeafCall primitive write loop must use evacActive-only gate rather than dual marking gate",
+          mapLow.insts.exists {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op
+                    .Bin(nir.Bin.And, nir.Type.Int, _, nir.Val.Int(0x0000ffff)),
+                  _
+                ) =>
+              true
+            case _ => false
+          }
+        )
+        assertEquals(
+          "mapRefToPrimLeafCall must emit LVB only in cold slow loop (1 load: src(i))",
+          1,
+          countExternCalls(mapLow.insts, "scalanative_GC_helix_load_barrier")
+        )
+
+        // 5. `!=` counted exit + intra-cluster `if/else` diamond pin elision
+        val diamondLow = findDefn(loweredDefns, "diamondIneClusterPinElide")
+        assertTrue(
+          "diamondIneClusterPinElide (`while (i != n)`) must strip-mine by CountedStripElements (1024L)",
+          diamondLow.insts.exists {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Comp(
+                    nir.Comp.Sgt,
+                    nir.Type.Long,
+                    _,
+                    nir.Val.Long(1024L)
+                  ),
+                  _
+                ) =>
+              true
+            case _ => false
+          }
+        )
+        assertEquals(
+          "diamondIneClusterPinElide must emit LVB only for the 3 cold slow-loop loads (arr(i), h.left, h.right) and 0 LVBs in fast strip",
+          3,
+          countExternCalls(
+            diamondLow.insts,
+            "scalanative_GC_helix_load_barrier"
+          )
+        )
+        assertEquals(
+          "diamondIneClusterPinElide intra-cluster multi-block diamond must elide all 3 cross-block pin_ref_reg calls in fast strip (retaining only the 3 cold slow-loop pins instead of 6)",
+          3,
+          countExternCalls(
+            diamondLow.insts,
+            "scalanative_GC_helix_pin_ref_reg"
+          )
+        )
+        val carriedLow = findDefn(loweredDefns, "loopCarriedRefRetainsPin")
+        assertTrue(
+          "loopCarriedRefRetainsPin escaping fastHeaderId across strip safepoint MUST retain pin_ref_reg in both fast and slow loops (>= 2 pins)",
+          countExternCalls(
+            carriedLow.insts,
+            "scalanative_GC_helix_pin_ref_reg"
+          ) >= 2
+        )
+    }
+  }
 }

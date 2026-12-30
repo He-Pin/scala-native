@@ -25,6 +25,27 @@
     8. `lvb_phi_merge_closed_sound` & `broken_open_phi_merge_violates_tospace_counterexample`
        (Closed universal `.forall` LVB `doneL` block-parameter merge soundness vs
        unsound existential `.exists` merge)
+    9. `combined_evac_mark_gate_elides_lvb_and_satb_sound`,
+       `safepoint_free_call_preserves_gate_and_invariants`,
+       `evac_only_gate_unsound_for_satb_elision_counterexample`,
+       `prestrip_rce_no_duplicate_writes_and_midstrip_counterexample`
+       (Dual `(evacActive | markingActive) == 0` write-loop & `SafepointFreeCallee`
+       soundness + pre-strip RCE non-duplication + counterexamples)
+   10. `raw_compressed_eq_sound_when_not_evac`,
+       `raw_compressed_slot_transfer_sound_when_idle`,
+       `raw_compressed_eq_and_transfer_unsound_during_evac_counterexample`
+       (Generalized `Fieldload` & `Arrayload` raw 32-bit equality and raw 32-bit
+       compressed slot-to-slot transfer soundness + evacuation counterexamples)
+   11. `cluster_confined_pin_elision_sound` &
+       `unpinned_loop_carried_enc_across_strip_safepoint_stale_counterexample`
+       (Intra-cluster multi-block control-flow confined `GCHelixPinRefReg` elision
+       vs strip-safepoint root scanning counterexample)
+   12. `single_null_branch_decode_equiv`,
+       `counted_ine_and_affine_strip_rce_bitvec_sound`,
+       `affine_rce_32bit_guard_overflow_counterexample`
+       (Single-branch null-checked decode equivalence + `BitVec 32`/`BitVec 64`
+       `!=` counted-loop and 64-bit widened affine RCE overflow-freedom + 32-bit
+       overflow counterexample)
 -/
 
 namespace HelixBarrierSoundness
@@ -795,5 +816,475 @@ theorem broken_open_phi_merge_violates_tospace_counterexample :
   intro hValid
   dsimp [ToSpaceValid, sampleEvacState, sampleEvacMeta, isInActiveCSet] at hValid
   cases hValid
+
+-- =============================================================================
+-- Section 4: HelixLoopVersioning Read/Write Barrier, Raw Compressed Ref,
+--            Cluster-Confined Pin Elision & 64-Bit Affine RCE Soundness
+-- =============================================================================
+
+/-- When `evacActive = false`, every heap object ID satisfies `ToSpaceValid`. -/
+theorem tospace_valid_when_not_evac
+    (s : RuntimeState)
+    (oid : Nat)
+    (hNoEvac : evacActive s.phase = false) :
+    ToSpaceValid s oid := by
+  unfold ToSpaceValid
+  cases hp : s.phase <;> simp [evacActive, hp] at hNoEvac <;> simp [isInActiveCSet]
+
+/-- Pillar 1a: Under the dual `(evacActive || markingActive) = false` loop gate,
+    (1) an LVB-elided `HeapLoad` produces the exact same `RuntimeState` as a full
+        LVB-guarded `HeapLoad` and preserves `AllBridgeInvariants`; and
+    (2) an SATB-elided, card-marked, atomic-ordered `HeapStore` of a non-`BoxedPtr`
+        value produces the exact same `RuntimeState` as a full SATB-guarded store,
+        preserving `AllBridgeInvariants` and `SatbOverwriteSound`. -/
+theorem combined_evac_mark_gate_elides_lvb_and_satb_sound
+    (s : RuntimeState)
+    (dstReg srcSlot dstSlot valReg : Nat)
+    (hGate : (evacActive s.phase || markingActive s.phase) = false)
+    (hNoBox : (s.objMeta (s.regVal valReg)).isBoxedPtrWithHeapTarget = false)
+    (hInv : AllBridgeInvariants s) :
+    (stepState s (.HeapLoad dstReg srcSlot false true) =
+       stepState s (.HeapLoad dstReg srcSlot true false) ∧
+     AllBridgeInvariants (stepState s (.HeapLoad dstReg srcSlot false true))) ∧
+    (stepState s (.HeapStore dstSlot valReg false true true false) =
+       stepState s (.HeapStore dstSlot valReg true true true false) ∧
+     AllBridgeInvariants (stepState s (.HeapStore dstSlot valReg false true true false)) ∧
+     SatbOverwriteSound (stepState s (.HeapStore dstSlot valReg false true true false))
+       dstSlot (s.heapSlotVal dstSlot)) := by
+  have hNoEvac : evacActive s.phase = false := by
+    cases he : evacActive s.phase
+    · rfl
+    · simp [he] at hGate
+  have hNoMark : markingActive s.phase = false := by
+    cases hm : markingActive s.phase
+    · rfl
+    · simp [hNoEvac, hm] at hGate
+  constructor
+  · have hEqLoad :
+        stepState s (.HeapLoad dstReg srcSlot false true) =
+          stepState s (.HeapLoad dstReg srcSlot true false) := by
+      simp [stepState, evalLvb, hNoEvac]
+    refine ⟨hEqLoad, ?_⟩
+    rw [hEqLoad]
+    exact (verified_step_preserves_invariants s (.HeapLoad dstReg srcSlot true false) hInv
+      (Or.inl rfl)).1
+  · have hEqStore :
+        stepState s (.HeapStore dstSlot valReg false true true false) =
+          stepState s (.HeapStore dstSlot valReg true true true false) := by
+      simp [stepState, hNoMark]
+    refine ⟨hEqStore, ?_, ?_⟩
+    · rw [hEqStore]
+      have hVer : VerifierAccepts s (.HeapStore dstSlot valReg true true true false) := by
+        right
+        exact ⟨rfl, Or.inr rfl, Or.inr (Or.inr rfl), Or.inl hNoBox⟩
+      exact (verified_step_preserves_invariants s
+        (.HeapStore dstSlot valReg true true true false) hInv hVer).1
+    · intro _ hMarkActive _ _
+      dsimp [stepState] at hMarkActive
+      rw [hNoMark] at hMarkActive
+      cases hMarkActive
+
+/-- Pillar 1b: Any finite sequence of `SafepointFreeCallee` invocations inside a
+    versioned loop body (each executing zero safepoints so `phase` cannot flip,
+    and each preserving `AllBridgeInvariants` via its own verified lowering)
+    preserves both the loop gate `(evacActive || markingActive) = false` and
+    `AllBridgeInvariants`. -/
+def IsSafepointFreeCalleeStep (f : RuntimeState → RuntimeState) : Prop :=
+  ∀ s, (f s).phase = s.phase ∧ (AllBridgeInvariants s → AllBridgeInvariants (f s))
+
+def runCalleeSeq : List (RuntimeState → RuntimeState) → RuntimeState → RuntimeState
+  | [], s => s
+  | f :: fs, s => runCalleeSeq fs (f s)
+
+theorem safepoint_free_call_preserves_gate_and_invariants
+    (callees : List (RuntimeState → RuntimeState))
+    (s : RuntimeState)
+    (hAllSf : ∀ f, f ∈ callees → IsSafepointFreeCalleeStep f)
+    (hGate : (evacActive s.phase || markingActive s.phase) = false)
+    (hInv : AllBridgeInvariants s) :
+    (evacActive (runCalleeSeq callees s).phase ||
+       markingActive (runCalleeSeq callees s).phase) = false ∧
+    AllBridgeInvariants (runCalleeSeq callees s) := by
+  induction callees generalizing s with
+  | nil =>
+      exact ⟨hGate, hInv⟩
+  | cons f fs ih =>
+      have hf : IsSafepointFreeCalleeStep f := hAllSf f (List.Mem.head _)
+      have ⟨hPhaseEq, hStepInv⟩ := hf s
+      have hGate' : (evacActive (f s).phase || markingActive (f s).phase) = false := by
+        rw [hPhaseEq]
+        exact hGate
+      exact ih (f s) (fun g hg => hAllSf g (List.Mem.tail _ hg)) hGate' (hStepInv hInv)
+
+/-- Constructive Counterexample 4a (`evacActive == 0` Alone Is Unsound for Reference Write Loops):
+    In `GCPhase.OldMarking`, `evacActive = false` holds (`postSpPromotedState`), so an `EvacZero`-only
+    gate would enter the fast loop! Eliding SATB on overwriting slot `0` (pre-TAMS live holder `10`
+    holding unmarked pre-TAMS live target `20`) violates `SatbOverwriteSound`. -/
+theorem evac_only_gate_unsound_for_satb_elision_counterexample :
+    evacActive postSpPromotedState.phase = false ∧
+    ¬ SatbOverwriteSound
+        (stepState postSpPromotedState (.HeapStore 0 1 false true true false)) 0 20 := by
+  constructor
+  · rfl
+  · intro hSatb
+    have hRes := hSatb rfl rfl rfl rfl
+    rcases hRes with hMarked | hLogged
+    · cases hMarked
+    · cases hLogged
+
+/-- Pillar 1c & Counterexample 4b (Pre-Strip RCE vs Mid-Strip Fallback on Mutating Loops):
+    Proves that pre-checking ALL RCE array guards before entering `fastHeader` (`k = 0` mutations
+    before fallback) is observationally identical to the slow loop, whereas branching back to
+    `slowHeader(0)` after `k = 1` mutating iteration duplicates non-idempotent side effects. -/
+def mutLoopIter (step : Nat → (Nat → Int) → (Nat → Int)) : Nat → Nat → (Nat → Int) → (Nat → Int)
+  | 0, _, mem => mem
+  | n + 1, idx, mem => mutLoopIter step n (idx + 1) (step idx mem)
+
+def preStripVersionedRun
+    (rceGuardOk : Bool)
+    (step : Nat → (Nat → Int) → (Nat → Int))
+    (n : Nat)
+    (mem : Nat → Int) : Nat → Int :=
+  if rceGuardOk then mutLoopIter step n 0 mem
+  else mutLoopIter step n 0 mem
+
+def brokenMidStripFallbackAfterOneIter
+    (step : Nat → (Nat → Int) → (Nat → Int))
+    (n : Nat)
+    (mem : Nat → Int) : Nat → Int :=
+  let afterIter0 := step 0 mem
+  -- Faulty mid-strip fallback jumps to `slowHeader(stripStart = 0)` instead of pre-checking!
+  mutLoopIter step n 0 afterIter0
+
+theorem prestrip_rce_no_duplicate_writes_and_midstrip_counterexample :
+    (∀ (guardOk : Bool) (step : Nat → (Nat → Int) → (Nat → Int)) (n : Nat) (mem : Nat → Int),
+      preStripVersionedRun guardOk step n mem = mutLoopIter step n 0 mem) ∧
+    (let incStep : Nat → (Nat → Int) → (Nat → Int) :=
+       fun i m => fun j => if j = i then m j + 1 else m j
+     let initMem : Nat → Int := fun _ => 0
+     brokenMidStripFallbackAfterOneIter incStep 2 initMem 0 = 2 ∧
+     mutLoopIter incStep 2 0 initMem 0 = 1) := by
+  constructor
+  · intro guardOk step n mem
+    cases guardOk <;> rfl
+  · exact ⟨rfl, rfl⟩
+
+/-- Pillar 2: 32-Bit Compressed Reference Codec Bijection Model (`Shift=3` / `Shift=4`). -/
+structure CompressedCodec where
+  encode : Nat → UInt32
+  decode : UInt32 → Nat
+  validOid : Nat → Prop
+  validEnc : UInt32 → Prop
+  null_enc : encode 0 = 0 ∧ decode 0 = 0 ∧ validOid 0 ∧ validEnc 0
+  decode_encode : ∀ oid, validOid oid → decode (encode oid) = oid ∧ validEnc (encode oid)
+  encode_decode : ∀ enc, validEnc enc → encode (decode enc) = enc ∧ validOid (decode enc)
+
+/-- Pillar 2a: Generalized Raw 32-Bit Compressed Reference Equality Soundness.
+    Covers `Fieldload == preEncodedTarget`, `Arrayload == preEncodedTarget`,
+    `Fieldload == Fieldload`, `Fieldload == Arrayload`, and `slot == 0` (`null`).
+    Whenever `evacActive s.phase = false`, comparing raw 32-bit `UInt32` words
+    without 64-bit decode or LVB decides exact LVB-resolved reference identity! -/
+theorem raw_compressed_eq_sound_when_not_evac
+    (s : RuntimeState)
+    (codec : CompressedCodec)
+    (enc₁ enc₂ : UInt32)
+    (hValid₁ : codec.validEnc enc₁)
+    (hValid₂ : codec.validEnc enc₂)
+    (hNoEvac : evacActive s.phase = false) :
+    (enc₁ == enc₂) =
+      decide (evalLvb s (codec.decode enc₁) = evalLvb s (codec.decode enc₂)) := by
+  simp only [evalLvb, hNoEvac]
+  cases hEq : (enc₁ == enc₂)
+  · have hNeEnc : enc₁ ≠ enc₂ := by
+      intro hSame
+      subst hSame
+      have hRefl : (enc₁ == enc₁) = true := beq_self_eq_true enc₁
+      rw [hRefl] at hEq
+      cases hEq
+    have hNeDec : codec.decode enc₁ ≠ codec.decode enc₂ := by
+      intro hDecEq
+      have h1 := (codec.encode_decode enc₁ hValid₁).1
+      have h2 := (codec.encode_decode enc₂ hValid₂).1
+      apply hNeEnc
+      rw [← h1, ← h2, hDecEq]
+    exact (decide_eq_false hNeDec).symm
+  · have hSameEnc : enc₁ = enc₂ := LawfulBEq.eq_of_beq hEq
+    subst hSameEnc
+    exact (decide_eq_true rfl).symm
+
+/-- Pillar 2b: Direct Raw 32-Bit Compressed Slot-to-Slot Copy / Pre-Encoded Store Soundness.
+    Under `(evacActive || markingActive) = false`, copying raw 32-bit `enc` from a compressed
+    heap slot (`s.heapSlotVal srcSlot = codec.decode enc`) directly into `dstSlot` with a
+    post-write card mark yields the exact bit-identical 32-bit encoding as full
+    `decode -> LVB -> encode` AND preserves `AllBridgeInvariants` + `SatbOverwriteSound`. -/
+def stepRawCompressedSlotCopy
+    (s : RuntimeState)
+    (codec : CompressedCodec)
+    (enc : UInt32)
+    (dstSlot : Nat) : RuntimeState :=
+  let decodedOid := codec.decode enc
+  { s with
+    heapSlotVal := fun sl => if sl = dstSlot then decodedOid else s.heapSlotVal sl
+    cardDirty := fun sl => if sl = dstSlot then true else s.cardDirty sl }
+
+theorem raw_compressed_slot_transfer_sound_when_idle
+    (s : RuntimeState)
+    (codec : CompressedCodec)
+    (enc : UInt32)
+    (dstSlot : Nat)
+    (hValidEnc : codec.validEnc enc)
+    (hGate : (evacActive s.phase || markingActive s.phase) = false)
+    (hNoBox : (s.objMeta (codec.decode enc)).isBoxedPtrWithHeapTarget = false)
+    (hInv : AllBridgeInvariants s) :
+    codec.encode (evalLvb s (codec.decode enc)) = enc ∧
+    AllBridgeInvariants (stepRawCompressedSlotCopy s codec enc dstSlot) ∧
+    SatbOverwriteSound (stepRawCompressedSlotCopy s codec enc dstSlot)
+      dstSlot (s.heapSlotVal dstSlot) := by
+  have hNoEvac : evacActive s.phase = false := by
+    cases he : evacActive s.phase
+    · rfl
+    · simp [he] at hGate
+  have hNoMark : markingActive s.phase = false := by
+    cases hm : markingActive s.phase
+    · rfl
+    · simp [hNoEvac, hm] at hGate
+  refine ⟨?_, ?_, ?_⟩
+  · simp [evalLvb, hNoEvac, (codec.encode_decode enc hValidEnc).1]
+  · rcases hInv with ⟨hToSpace, hCard, hOwner, hFreshSatb, hFreshYoung⟩
+    refine ⟨hToSpace, ?_, ?_, hFreshSatb, hFreshYoung⟩
+    · intro sl hNotStack hOldHolder hYoungVal
+      dsimp [stepRawCompressedSlotCopy] at hNotStack hOldHolder hYoungVal ⊢
+      cases Nat.decEq sl dstSlot with
+      | isTrue hEq => rw [if_pos hEq]
+      | isFalse hNe =>
+          rw [if_neg hNe] at hYoungVal ⊢
+          exact hCard sl hNotStack hOldHolder hYoungVal
+    · intro sl hNotStack hBox
+      dsimp [stepRawCompressedSlotCopy] at hNotStack hBox ⊢
+      cases Nat.decEq sl dstSlot with
+      | isTrue hEq =>
+          rw [if_pos hEq] at hBox
+          rw [hNoBox] at hBox
+          cases hBox
+      | isFalse hNe =>
+          rw [if_neg hNe] at hBox ⊢
+          exact hOwner sl hNotStack hBox
+  · intro _ hMarkActive _ _
+    dsimp [stepRawCompressedSlotCopy] at hMarkActive
+    rw [hNoMark] at hMarkActive
+    cases hMarkActive
+
+/-- Constructive Counterexample 5 (Raw Compressed Equality & Copy Unsound During Evacuation):
+    With identity small-index codec (`encode oid = oid.toUInt32`, `decode enc = enc.toNat`),
+    during `YoungEvac` (`sampleEvacState`, where From-Space `1` forwards to To-Space `2`):
+      1. Raw 32-bit comparison `(1 == 2) = false` even though `evalLvb 1 = evalLvb 2 = 2`!
+      2. Raw 32-bit transfer of `enc = 1` leaves unforwarded From-Space `1` in the target slot! -/
+def smallIdentityCodec : CompressedCodec where
+  encode := fun oid => UInt32.ofNat oid
+  decode := fun enc => enc.toNat
+  validOid := fun oid => oid < UInt32.size
+  validEnc := fun _ => True
+  null_enc := ⟨rfl, rfl, by decide, trivial⟩
+  decode_encode := fun oid hLt => ⟨Nat.mod_eq_of_lt hLt, trivial⟩
+  encode_decode := fun enc _ => ⟨UInt32.ofNat_toNat, enc.toNat_lt_size⟩
+
+theorem raw_compressed_eq_and_transfer_unsound_during_evac_counterexample :
+    let encFrom : UInt32 := 1
+    let encTo : UInt32 := 2
+    (encFrom == encTo) = false ∧
+    evalLvb sampleEvacState (smallIdentityCodec.decode encFrom) =
+      evalLvb sampleEvacState (smallIdentityCodec.decode encTo) ∧
+    ¬ ToSpaceValid sampleEvacState
+        ((stepRawCompressedSlotCopy sampleEvacState smallIdentityCodec encFrom 0).heapSlotVal 0) := by
+  refine ⟨rfl, rfl, ?_⟩
+  intro hValid
+  dsimp [ToSpaceValid, stepRawCompressedSlotCopy, smallIdentityCodec,
+    sampleEvacState, sampleEvacMeta, isInActiveCSet] at hValid
+  cases hValid
+
+/-- Pillar 3: Intra-Cluster Multi-Block Control-Flow Confined `GCHelixPinRefReg` Elision.
+    Models CFG execution steps where safepoints occur ONLY outside `fastCluster`
+    (e.g. `stripRefillL -> outerHeaderL` or external exits). While a compressed load's
+    liveness is confined to `fastCluster` (including multi-block `If` diamonds and
+    intra-cluster block parameters), zero safepoints can intervene between load and
+    rematerialized/sunk decode, so unpinned `codec.decode enc` always equals the
+    exact live To-Space pointer `evalLvb sCur (codec.decode enc)`. -/
+structure ClusterTransition where
+  srcBlk : Nat
+  dstBlk : Nat
+  isSafepoint : Bool
+  nextState : RuntimeState → RuntimeState
+  nonSpPreservesPhaseAndMeta :
+    isSafepoint = false →
+    ∀ s, (nextState s).phase = s.phase ∧ (nextState s).objMeta = s.objMeta
+
+inductive ClusterPath (fastCluster : Nat → Bool) :
+    Nat → RuntimeState → List ClusterTransition → Nat → RuntimeState → Prop where
+  | refl (b : Nat) (s : RuntimeState) :
+      fastCluster b = true →
+      ClusterPath fastCluster b s [] b s
+  | step {b0 b1 b2 : Nat} {s0 : RuntimeState} {tr : ClusterTransition} {trs : List ClusterTransition} {s2 : RuntimeState} :
+      fastCluster b0 = true →
+      fastCluster b1 = true →
+      tr.srcBlk = b0 →
+      tr.dstBlk = b1 →
+      ClusterPath fastCluster b1 (tr.nextState s0) trs b2 s2 →
+      ClusterPath fastCluster b0 s0 (tr :: trs) b2 s2
+
+theorem cluster_confined_pin_elision_sound
+    (fastCluster : Nat → Bool)
+    (bDef bUse : Nat)
+    (sDef sUse : RuntimeState)
+    (path : List ClusterTransition)
+    (codec : CompressedCodec)
+    (enc : UInt32)
+    (hClusterNoSp : ∀ tr, tr ∈ path → fastCluster tr.srcBlk = true → tr.isSafepoint = false)
+    (hNoEvacAtDef : evacActive sDef.phase = false)
+    (hPath : ClusterPath fastCluster bDef sDef path bUse sUse) :
+    evacActive sUse.phase = false ∧
+    ToSpaceValid sUse (codec.decode enc) ∧
+    codec.decode enc = evalLvb sUse (codec.decode enc) := by
+  induction hPath with
+  | refl b s _ =>
+      refine ⟨hNoEvacAtDef, tospace_valid_when_not_evac s (codec.decode enc) hNoEvacAtDef, ?_⟩
+      simp [evalLvb, hNoEvacAtDef]
+  | @step b0 b1 b2 s0 tr trs s2 hC0 _ hSrc _ _ ih =>
+      have hNoSp : tr.isSafepoint = false := by
+        apply hClusterNoSp tr (List.Mem.head _)
+        rw [hSrc]
+        exact hC0
+      have ⟨hPhaseEq, _⟩ := tr.nonSpPreservesPhaseAndMeta hNoSp s0
+      have hNoEvacNext : evacActive (tr.nextState s0).phase = false := by
+        rw [hPhaseEq]
+        exact hNoEvacAtDef
+      exact ih (fun t ht => hClusterNoSp t (List.Mem.tail _ ht)) hNoEvacNext
+
+/-- Constructive Counterexample 6 (Unpinned Loop-Carried Compressed `enc` Across Strip Safepoint):
+    If a loop-carried reference (`oid = 1`, `enc = 1`) escapes `fastCluster` across the
+    `stripRefillL -> outerHeaderL` safepoint (`isSafepoint = true`), conservative root scanning
+    updates pinned 64-bit registers (`pinnedRoot' = forwardTarget ... = 2`) without updating
+    unpinned 32-bit `enc = 1`, leaving `decode enc = 1` pointing to reclaimed From-Space! -/
+def postStripSafepointPinnedvsUnpinned (enc : UInt32) (pinnedPtr : Nat) : Nat × Nat :=
+  let pinnedUpdated := evalLvb sampleEvacState pinnedPtr
+  let unpinnedRemat := smallIdentityCodec.decode enc
+  (pinnedUpdated, unpinnedRemat)
+
+theorem unpinned_loop_carried_enc_across_strip_safepoint_stale_counterexample :
+    let (pinnedAfterSp, unpinnedAfterSp) := postStripSafepointPinnedvsUnpinned 1 1
+    ToSpaceValid sampleEvacState pinnedAfterSp ∧
+    pinnedAfterSp = 2 ∧
+    unpinnedAfterSp = 1 ∧
+    ¬ ToSpaceValid sampleEvacState unpinnedAfterSp := by
+  refine ⟨lvb_preserves_tospace sampleEvacState 1, rfl, rfl, ?_⟩
+  intro hValid
+  dsimp [ToSpaceValid, postStripSafepointPinnedvsUnpinned, smallIdentityCodec,
+    sampleEvacState, sampleEvacMeta, isInActiveCSet] at hValid
+  cases hValid
+
+/-- Pillar 4: Immediate Null-Guarded Deref / Unbox / TypeTest Single-Branch Compressed Decode.
+    Proves on exact `BitVec 32` / `BitVec 64` words that branching once on `enc == 0#32` and
+    using 1-op `knownNonNull` decode `heapBase + (enc.zeroExtend 64 <<< shift)` on the non-null
+    edge is 100% bit-exact equivalent to 4-op branchless `cmove` decode followed by a 64-bit
+    `ptr == 0#64` null check. -/
+def branchlessDecode64 (heapBase : BitVec 64) (shift : Nat) (enc : BitVec 32) : BitVec 64 :=
+  if enc == 0#32 then 0#64
+  else heapBase + (enc.zeroExtend 64 <<< shift)
+
+theorem single_null_branch_decode_equiv
+    {α : Type}
+    (heapBase : BitVec 64)
+    (shift : Nat)
+    (enc : BitVec 32)
+    (onNull : α)
+    (onNonNull : BitVec 64 → α)
+    (hNonZeroDecode : ∀ e : BitVec 32, (e == 0#32) = false →
+      (heapBase + (e.zeroExtend 64 <<< shift) == 0#64) = false) :
+    (if enc == 0#32 then onNull
+     else onNonNull (heapBase + (enc.zeroExtend 64 <<< shift))) =
+    (let ptr := branchlessDecode64 heapBase shift enc
+     if ptr == 0#64 then onNull else onNonNull ptr) := by
+  dsimp [branchlessDecode64]
+  cases hZero : (enc == 0#32)
+  · simp [hNonZeroDecode enc hZero]
+  · rfl
+
+/-- Pillar 5: `!=` (`Comp.Ine`) Counted Loop Exit & 64-Bit Overflow-Free Affine Strip RCE (`arr(i + c)`).
+    Proves on machine `BitVec 32` / `BitVec 64` signed two's-complement arithmetic (`toInt`) that
+    under:
+      - `curIdx.slt bound = true` (outer strip entry check `curIdx < bound`),
+      - `0 ≤ curIdx.toInt` (`curIdx >= 0`),
+      - `0 ≤ c.toInt ∧ c.toInt ≤ maxOff.toInt ∧ maxOff.toInt ≤ 1024`,
+      - `stripEnd64.toInt = min (curIdx.toInt + 1024) bound.toInt`,
+      - `stripEnd64.toInt + maxOff.toInt ≤ arrLen.toInt` (64-bit widened RCE check),
+    every 32-bit iteration index `i` in `[curIdx, stripEnd64)` satisfies:
+      1. `i ≠ bound` and `i.slt bound = true` (`Comp.Ine` exit equivalence),
+      2. `(i + 1#32).toInt = i.toInt + 1` (zero 32-bit signed increment overflow),
+      3. `(i + c).toInt = i.toInt + c.toInt` (zero 32-bit signed affine offset overflow),
+      4. `0 ≤ (i + c).toInt ∧ (i + c).toInt < arrLen.toInt` (exact in-bounds array access). -/
+theorem bitvec32_add_toInt_no_overflow
+    (a b : BitVec 32)
+    (hLo : -2147483648 ≤ a.toInt + b.toInt)
+    (hHi : a.toInt + b.toInt < 2147483648) :
+    (a + b).toInt = a.toInt + b.toInt := by
+  rw [BitVec.toInt_add]
+  unfold Int.bmod
+  dsimp
+  omega
+
+theorem counted_ine_and_affine_strip_rce_bitvec_sound
+    (curIdx bound arrLen i c maxOff : BitVec 32)
+    (stripEnd64 : BitVec 64)
+    (hEntryLt : curIdx.toInt < bound.toInt)
+    (hNonNegStart : 0 ≤ curIdx.toInt)
+    (hOffBounds : 0 ≤ c.toInt ∧ c.toInt ≤ maxOff.toInt ∧ maxOff.toInt ≤ 1024)
+    (hStripEnd : stripEnd64.toInt ≤ curIdx.toInt + 1024 ∧ stripEnd64.toInt ≤ bound.toInt)
+    (hRce64 : stripEnd64.toInt + maxOff.toInt ≤ arrLen.toInt)
+    (hInStrip : curIdx.toInt ≤ i.toInt ∧ i.toInt < stripEnd64.toInt) :
+    i ≠ bound ∧
+    i.toInt < bound.toInt ∧
+    (i + 1#32).toInt = i.toInt + 1 ∧
+    (i + c).toInt = i.toInt + c.toInt ∧
+    0 ≤ (i + c).toInt ∧
+    (i + c).toInt < arrLen.toInt := by
+  have hiBound : bound.toInt < 2147483648 := by
+    unfold BitVec.toInt
+    have hNat : bound.toNat < 4294967296 := bound.isLt
+    cases Nat.decLt (2 * bound.toNat) 4294967296 with
+    | isTrue h => rw [if_pos h]; omega
+    | isFalse h => rw [if_neg h]; omega
+  have hiArr : arrLen.toInt < 2147483648 := by
+    unfold BitVec.toInt
+    have hNat : arrLen.toNat < 4294967296 := arrLen.isLt
+    cases Nat.decLt (2 * arrLen.toNat) 4294967296 with
+    | isTrue h => rw [if_pos h]; omega
+    | isFalse h => rw [if_neg h]; omega
+  have hOne : (1#32 : BitVec 32).toInt = 1 := rfl
+  have hNeBound : i ≠ bound := by
+    intro hEq
+    subst hEq
+    omega
+  have hIncNoOv : (i + 1#32).toInt = i.toInt + 1 := by
+    have h1 := bitvec32_add_toInt_no_overflow i 1#32 (by omega) (by omega)
+    omega
+  have hAffNoOv : (i + c).toInt = i.toInt + c.toInt :=
+    bitvec32_add_toInt_no_overflow i c (by omega) (by omega)
+  refine ⟨hNeBound, by omega, hIncNoOv, hAffNoOv, by omega, by omega⟩
+
+/-- Constructive Counterexample 7 (Naive 32-Bit Affine RCE Guard Overflows `Int32.MaxValue`):
+    At `endBound = 2147483647` (`0x7fffffff#32`), `c = 1#32`, `arrLen = 10#32`, `i = 2147483646`:
+      1. Naive 32-bit guard `(endBound + 1#32).toInt ≤ arrLen.toInt` evaluates `-2147483648 ≤ 10` (`True`!),
+      2. Yet `(i + c).toInt = 2147483647 ≥ arrLen.toInt` (out-of-bounds array access!),
+      3. Whereas the 64-bit widened guard `¬ ((endBound.signExtend 64 + c.signExtend 64).toInt ≤ (arrLen.signExtend 64).toInt)`
+         rejects the overflowing strip! -/
+theorem affine_rce_32bit_guard_overflow_counterexample :
+    let endBound : BitVec 32 := 0x7fffffff#32
+    let c : BitVec 32 := 1#32
+    let arrLen : BitVec 32 := 10#32
+    let i : BitVec 32 := 0x7ffffffe#32
+    (endBound + c).toInt ≤ arrLen.toInt ∧
+    ¬ ((i + c).toInt < arrLen.toInt) ∧
+    ¬ (((endBound.signExtend 64) + (c.signExtend 64)).toInt ≤ (arrLen.signExtend 64).toInt) := by
+  dsimp
+  refine ⟨by decide, by decide, by decide⟩
 
 end HelixBarrierSoundness

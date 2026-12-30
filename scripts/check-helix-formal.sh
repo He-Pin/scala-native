@@ -151,7 +151,7 @@ Targeted fast-iteration options:
   --lean-filter SUBSTR    Run only Lean 4 modules matching SUBSTR (case-insensitive,
                           e.g. Elastic, Delta, Pin, Barriers, WorkSpan, Safety, SRQ, GTFast).
   --tla-only SUBSTR       Run only Apalache TLA+ specs matching SUBSTR (case-insensitive,
-                          e.g. elastic, delta, safety, workspan, pin, seplw, srq, gtfast, all).
+                          e.g. elastic, delta, safety, workspan, pin, seplw, srq, gtfast, loopver, all).
 
 Verifies Helix GC's 7-layer formal safety, quantitative & zero-drift verification gates:
   1. Lean 4.19.0 unbounded inductive safety & compiler barrier proofs (HelixConcurrentGC.lean, HelixPinRescue.lean, HelixDeltaDemotion.lean, HelixBarrierSoundness.lean, zero sorry)
@@ -232,6 +232,8 @@ GTFAST_TLA_CFG="$FORMAL_DIR/HelixGreenTeaFastPath.cfg"
 ELASTIC_LEAN_SPEC="$FORMAL_DIR/HelixElasticPacing.lean"
 ELASTIC_TLA_SPEC="$FORMAL_DIR/HelixElasticPacing.tla"
 ELASTIC_TLA_CFG="$FORMAL_DIR/HelixElasticPacing.cfg"
+LOOPVER_TLA_SPEC="$FORMAL_DIR/HelixLoopVersioning.tla"
+LOOPVER_TLA_CFG="$FORMAL_DIR/HelixLoopVersioning.cfg"
 WS_PY_GATE="$ROOT/scripts/check-helix-workspan.py"
 PACING_PY_GATE="$ROOT/scripts/check-helix-pacing.py"
 ROOFLINE_PY_GATE="$ROOT/scripts/check-helix-roofline.py"
@@ -737,7 +739,21 @@ run_lean_2d_barriers() {
     "HelixBarrierSoundness.cfg_fixpoint_implies_all_paths_sound" \
     "HelixBarrierSoundness.broken_non_rpo_single_pass_misses_card_counterexample" \
     "HelixBarrierSoundness.lvb_phi_merge_closed_sound" \
-    "HelixBarrierSoundness.broken_open_phi_merge_violates_tospace_counterexample"
+    "HelixBarrierSoundness.broken_open_phi_merge_violates_tospace_counterexample" \
+    "HelixBarrierSoundness.tospace_valid_when_not_evac" \
+    "HelixBarrierSoundness.combined_evac_mark_gate_elides_lvb_and_satb_sound" \
+    "HelixBarrierSoundness.safepoint_free_call_preserves_gate_and_invariants" \
+    "HelixBarrierSoundness.evac_only_gate_unsound_for_satb_elision_counterexample" \
+    "HelixBarrierSoundness.prestrip_rce_no_duplicate_writes_and_midstrip_counterexample" \
+    "HelixBarrierSoundness.raw_compressed_eq_sound_when_not_evac" \
+    "HelixBarrierSoundness.raw_compressed_slot_transfer_sound_when_idle" \
+    "HelixBarrierSoundness.raw_compressed_eq_and_transfer_unsound_during_evac_counterexample" \
+    "HelixBarrierSoundness.cluster_confined_pin_elision_sound" \
+    "HelixBarrierSoundness.unpinned_loop_carried_enc_across_strip_safepoint_stale_counterexample" \
+    "HelixBarrierSoundness.single_null_branch_decode_equiv" \
+    "HelixBarrierSoundness.bitvec32_add_toInt_no_overflow" \
+    "HelixBarrierSoundness.counted_ine_and_affine_strip_rce_bitvec_sound" \
+    "HelixBarrierSoundness.affine_rce_32bit_guard_overflow_counterexample"
 }
 
 run_lean_2e_srq() {
@@ -1161,6 +1177,21 @@ run_apalache_model_check() {
   fi
 }
 
+run_apalache_neg_witness() {
+  local witness_inv="$1"
+  shift
+  set +e
+  local out
+  out="$(JVM_ARGS="$APALACHE_JVM_ARGS" "$APALACHE_BIN" check --inv="$witness_inv" "$@" 2>&1)"
+  local rc=$?
+  set -e
+  echo "$out"
+  if [[ "$rc" -ne 12 ]] || ! grep -q "^The outcome is: Error" <<<"$out"; then
+    echo "ERROR: Apalache non-vacuity witness ${witness_inv} did not produce expected counterexample (rc=${rc}, expected 12 with 'The outcome is: Error')!" >&2
+    return 1
+  fi
+}
+
 run_stage_3_workspan() {
   echo "=== [3/5] Z3 SMT Adversarial Topology & 6-Topology Simulator ==="
   "$FORMAL_PY" "$WS_PY_GATE"
@@ -1430,6 +1461,45 @@ run_stage_5o_elastic_sim() {
     "$ELASTIC_TLA_SPEC"
 }
 
+run_stage_5p_loopver_check() {
+  echo "=== [5p/5] Apalache Symbolic Loop-Versioning Read/Write Barrier, Raw-Compressed & Affine-RCE BMC + Unbounded Induction ==="
+  run_apalache_typecheck --out-dir="$FORMAL_RUN_DIR/loopver-typecheck" "$LOOPVER_TLA_SPEC"
+  run_apalache_model_check check 1 6 \
+    --out-dir="$FORMAL_RUN_DIR/loopver-bmc" \
+    --config="$LOOPVER_TLA_CFG" \
+    --smt-encoding=arrays \
+    --length=6 \
+    "$LOOPVER_TLA_SPEC"
+  run_apalache_model_check check 1 1 \
+    --out-dir="$FORMAL_RUN_DIR/loopver-ind" \
+    --init=IndInit \
+    --inv=IndSafety \
+    --smt-encoding=arrays \
+    --length=1 \
+    "$LOOPVER_TLA_SPEC"
+  run_apalache_neg_witness NegWitness_FastWriteAndRawCopyReached \
+    --out-dir="$FORMAL_RUN_DIR/loopver-neg-write" \
+    --smt-encoding=arrays \
+    --length=5 \
+    "$LOOPVER_TLA_SPEC"
+  run_apalache_neg_witness NegWitness_FastReadDuringConcurrentOldMarkReached \
+    --out-dir="$FORMAL_RUN_DIR/loopver-neg-read" \
+    --smt-encoding=arrays \
+    --length=4 \
+    "$LOOPVER_TLA_SPEC"
+}
+
+run_stage_5q_loopver_sim() {
+  echo "=== [5q/5] Apalache Randomized Loop-Versioning Simulation (length=20, max-run=30) ==="
+  run_apalache_model_check simulate 30 20 \
+    --out-dir="$FORMAL_RUN_DIR/loopver-simulate" \
+    --config="$LOOPVER_TLA_CFG" \
+    --smt-encoding=arrays \
+    --length=20 \
+    --max-run=30 \
+    "$LOOPVER_TLA_SPEC"
+}
+
 if [[ "$MODE" == "tla-only" ]]; then
   _tf_lc="$(printf '%s' "$TLA_FILTER" | tr '[:upper:]' '[:lower:]')"
   _tla_matched=0
@@ -1472,8 +1542,13 @@ if [[ "$MODE" == "tla-only" ]]; then
     run_stage_5n_elastic_check
     run_stage_5o_elastic_sim
   fi
+  if [[ "$_tf_lc" == "all" || "loopver:helixloopversioning" == *"$_tf_lc"* ]]; then
+    _tla_matched=$((_tla_matched + 1))
+    run_stage_5p_loopver_check
+    run_stage_5q_loopver_sim
+  fi
   if [[ "$_tla_matched" -eq 0 ]]; then
-    echo "ERROR: --tla-only='${TLA_FILTER}' matched 0 Apalache specs (available: safety, workspan, pin, delta, seplw, srq, gtfast, elastic, all)." >&2
+    echo "ERROR: --tla-only='${TLA_FILTER}' matched 0 Apalache specs (available: safety, workspan, pin, delta, seplw, srq, gtfast, elastic, loopver, all)." >&2
     exit 2
   fi
   echo "APALACHE TLA-ONLY CHECK PASSED (${_tla_matched} spec group(s), filter='${TLA_FILTER}')."
@@ -1517,6 +1592,8 @@ if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
   run_stage_5m_gtfast_sim
   run_stage_5n_elastic_check
   run_stage_5o_elastic_sim
+  run_stage_5p_loopver_check
+  run_stage_5q_loopver_sim
 else
   # Register DAG tasks in canonical display order [1/5 .. 5g/5], then execute
   # in priority order under a weighted CPU budget + bounded concurrent JVM cap.
@@ -1612,6 +1689,8 @@ else
   register_dag_task "5m_tla_gtfast_sim"   48 1 1 run_stage_5m_gtfast_sim
   register_dag_task "5n_tla_elastic_chk"  24 1 1 run_stage_5n_elastic_check
   register_dag_task "5o_tla_elastic_sim"  49 1 1 run_stage_5o_elastic_sim
+  register_dag_task "5p_tla_loopver_chk"  24 1 1 run_stage_5p_loopver_check
+  register_dag_task "5q_tla_loopver_sim"  50 1 1 run_stage_5q_loopver_sim
 
   if [[ "$DAG_COUNT" -le 0 ]]; then
     echo "ERROR: zero formal DAG tasks registered!" >&2

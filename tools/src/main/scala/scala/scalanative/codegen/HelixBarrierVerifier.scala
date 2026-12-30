@@ -383,15 +383,47 @@ private[scalanative] object HelixBarrierVerifier {
                       lookupFieldAtLayoutIndex(cls, fIdx)
                     case _ => None
                   }
-                  val isRefArrayElem: Boolean = ptr.ty match {
-                    case nir.Type.Array(et, _) =>
-                      isHelixReferenceType(et) && !progAnalysis.isOffHeapOnlyType(et)
-                    case ClassRef(cls) =>
-                      cls.name == nir.Rt.ObjectArray.name ||
-                        (cls.isSyntheticArray &&
-                        cls.parent.exists(_.name == nir.Rt.ObjectArray.name))
+                  val parentIsRefArrayElem: Boolean = ptr match {
+                    case nir.Val.Local(pId, _) =>
+                      elemBaseAndField.get(canonId(pId.id)).exists(_._3)
                     case _ => false
                   }
+                  val baseIsRefArray: Boolean =
+                    parentIsRefArrayElem || (ptr.ty match {
+                      case nir.Type.Array(et, _) =>
+                        isHelixReferenceType(et) && !progAnalysis
+                          .isOffHeapOnlyType(et)
+                      case ClassRef(cls) =>
+                        cls.name == nir.Rt.ObjectArray.name ||
+                          (cls.isSyntheticArray &&
+                          cls.parent.exists(_.name == nir.Rt.ObjectArray.name))
+                      case _ => false
+                    })
+                  val arrayHdrBytes = meta.layouts.ArrayHeader.size.toLong
+                  val isArrayOrObjectHeaderGep: Boolean =
+                    elemTy == meta.layouts.ArrayHeader.layout ||
+                      elemTy == meta.layouts.ObjectHeader.layout ||
+                      (elemTy match {
+                        case nir.Type.StructValue(
+                              Seq(hdrTy, _: nir.Type.ArrayValue)
+                            ) if hdrTy == meta.layouts.ArrayHeader.layout =>
+                          indexes match {
+                            case Seq(nir.Val.Int(0), nir.Val.Int(0), _*) => true
+                            case _                                       => false
+                          }
+                        case _ => false
+                      }) ||
+                      (elemTy == nir.Type.Byte && !parentIsRefArrayElem && (indexes match {
+                        case Seq(nir.Val.Int(off)) =>
+                          off.toLong >= 0L && off.toLong < arrayHdrBytes
+                        case Seq(nir.Val.Long(off)) =>
+                          off >= 0L && off < arrayHdrBytes
+                        case Seq(nir.Val.Size(off)) =>
+                          off >= 0L && off < arrayHdrBytes
+                        case _ => false
+                      }))
+                  val isRefArrayElem: Boolean =
+                    baseIsRefArray && !isArrayOrObjectHeaderGep
                   val rootBase = ptr match {
                     case nir.Val.Local(pId, _) =>
                       elemBaseAndField
@@ -2139,6 +2171,7 @@ private[scalanative] object HelixBarrierVerifier {
     // decode, raw `Inttoptr -> RefKind`, and surviving `HelixAtomic{Ref,}{Load,Exchange}Names`.
     val rawTainted = mutable.Set.empty[Long]
     val rawSourceDesc = mutable.LongMap.empty[() => String]
+    val rawUnresolvedCompressedEncIds = mutable.Set.empty[Long]
 
     reachableBlocks.foreach { blk =>
       var mustNotEvacHere = inFlowMap.getOrElse(blk, emptyFlowState).mustNotEvac
@@ -2147,8 +2180,11 @@ private[scalanative] object HelixBarrierVerifier {
           val lid = id.id
           val cid = canonId(lid)
           op match {
-            case nir.Op.Load(ty, ptr, _, _)
-                if !mustNotEvacHere && !isStackVal(ptr) && !isModuleSlotVal(ptr) &&
+            case nir.Op.Load(ty, ptr, _, access)
+                if !mustNotEvacHere &&
+                  access != nir.MemoryAccess.ArrayLength &&
+                  !isStackVal(ptr) &&
+                  !isModuleSlotVal(ptr) &&
                   !isModuleReadyVal(ptr) =>
               if (isHelixReferenceType(ty) &&
                   !progAnalysis.isImmortalOrOffHeapType(ty) &&
@@ -2156,6 +2192,12 @@ private[scalanative] object HelixBarrierVerifier {
                 rawTainted += cid
                 rawSourceDesc(cid) = () => s"wide heap reference load %$lid (${ty.show})"
               } else if (meta.usesCompressedRefs && ty == nir.Type.Int) {
+                val slotInfoOpt0 = canonValId(ptr).flatMap(elemBaseAndField.get)
+                val slotIsTrackedRef =
+                  slotInfoOpt0.flatMap(_._2).exists(f => isHelixReferenceType(f.ty) && !progAnalysis.isImmortalOrOffHeapType(f.ty)) || slotInfoOpt0.exists(_._3)
+                if (slotIsTrackedRef) {
+                  rawUnresolvedCompressedEncIds += cid
+                }
                 val decodedNodes = directDecodedFromEnc.collect {
                   case (decId, encId) if encId == lid => canonId(decId)
                 }.toSet
@@ -2193,6 +2235,12 @@ private[scalanative] object HelixBarrierVerifier {
                 rawTainted += cid
                 rawSourceDesc(cid) = () => s"atomic pointer load %$lid"
               } else if (meta.usesCompressedRefs && ty == nir.Type.Int) {
+                val slotInfoOpt0 = canonValId(ptr).flatMap(elemBaseAndField.get)
+                val slotIsTrackedRef =
+                  slotInfoOpt0.flatMap(_._2).exists(f => isHelixReferenceType(f.ty) && !progAnalysis.isImmortalOrOffHeapType(f.ty)) || slotInfoOpt0.exists(_._3)
+                if (slotIsTrackedRef) {
+                  rawUnresolvedCompressedEncIds += cid
+                }
                 val decodedNodes = directDecodedFromEnc.collect {
                   case (decId, encId) if encId == lid => canonId(decId)
                 }.toSet
@@ -2309,6 +2357,44 @@ private[scalanative] object HelixBarrierVerifier {
                   if (rawTainted.add(cid)) taintChanged = true
                 case _ => ()
               }
+            }
+          case _ => ()
+        }
+      }
+    }
+
+    var compEncChanged = rawUnresolvedCompressedEncIds.nonEmpty
+    while (compEncChanged) {
+      compEncChanged = false
+      reachableBlocks.foreach { blk =>
+        if (blk.params.nonEmpty && blk.inEdges.nonEmpty) {
+          var pIdx = 0
+          while (pIdx < blk.params.size) {
+            val param = blk.params(pIdx)
+            val pid = canonId(param.id.id)
+            if (param.ty == nir.Type.Int && !rawUnresolvedCompressedEncIds.contains(pid)) {
+              val hasTaintedIn = blk.inEdges.exists { e =>
+                e.next match {
+                  case nir.Next.Label(_, args) if pIdx < args.size =>
+                    val arg = args(pIdx)
+                    canonValId(arg).exists(rawUnresolvedCompressedEncIds.contains) &&
+                      !edgeCertifiesLvbSkip(e.from, blk, arg)
+                  case _ => false
+                }
+              }
+              if (hasTaintedIn && rawUnresolvedCompressedEncIds.add(pid)) {
+                compEncChanged = true
+              }
+            }
+            pIdx += 1
+          }
+        }
+        blk.insts.foreach {
+          case nir.Inst.Let(id, nir.Op.Copy(v), _) =>
+            val cid = canonId(id.id)
+            if (canonValId(v).exists(rawUnresolvedCompressedEncIds.contains) &&
+                rawUnresolvedCompressedEncIds.add(cid)) {
+              compEncChanged = true
             }
           case _ => ()
         }
@@ -3135,6 +3221,14 @@ private[scalanative] object HelixBarrierVerifier {
                         val (isTracked, isPtrtointStore) =
                           isGcTrackedHeapRefStore(storeTy, slotPtr, storeVal, access)
                         if (isTracked) {
+                          if (meta.usesCompressedRefs && storeTy == nir.Type.Int &&
+                              canonValId(storeVal).exists(rawUnresolvedCompressedEncIds.contains)) {
+                            fail(
+                              defnName,
+                              "V2",
+                              s"Compressed heap reference store %${id.id} (${op.show}) copies un-LVB-resolved compressed encoding outside evacActive == 0 guard"
+                            )
+                          }
                           val requireAtomicStore =
                             !(storeTy == nir.Type.Ptr &&
                               access == nir.MemoryAccess.Raw &&
@@ -3183,6 +3277,14 @@ private[scalanative] object HelixBarrierVerifier {
                 val (isTracked, isPtrtointStore) =
                   isGcTrackedHeapRefStore(storeTy, slotPtr, storeVal, nir.MemoryAccess.Raw)
                 if (isTracked) {
+                  if (meta.usesCompressedRefs && storeTy == nir.Type.Int &&
+                      canonValId(storeVal).exists(rawUnresolvedCompressedEncIds.contains)) {
+                    fail(
+                      defnName,
+                      "V2",
+                      s"Compressed atomic heap reference store %${id.id} (${op.show}) copies un-LVB-resolved compressed encoding outside evacActive == 0 guard"
+                    )
+                  }
                   val sKey = slotIdentityKey(slotPtr)
                   val baseOpt = baseObjIdOfSlot(slotPtr)
                   val isFreshSatb = baseOpt.exists(curFreshSatb.contains)
@@ -3286,6 +3388,21 @@ private[scalanative] object HelixBarrierVerifier {
                   }
                 }
               }
+
+            case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, nir.Type.Int, lhs, rhs)
+                if meta.usesCompressedRefs &&
+                  lhs != rhs &&
+                  lhs != nir.Val.Int(0) &&
+                  lhs != nir.Val.Zero(nir.Type.Int) &&
+                  rhs != nir.Val.Int(0) &&
+                  rhs != nir.Val.Zero(nir.Type.Int) &&
+                  (canonValId(lhs).exists(rawUnresolvedCompressedEncIds.contains) ||
+                  canonValId(rhs).exists(rawUnresolvedCompressedEncIds.contains)) =>
+              fail(
+                defnName,
+                "V2",
+                s"Compressed heap reference equality comparison %${id.id} (${op.show}) compares un-LVB-resolved compressed encoding against non-null encoding outside evacActive == 0 guard"
+              )
 
             case _ => ()
           }
