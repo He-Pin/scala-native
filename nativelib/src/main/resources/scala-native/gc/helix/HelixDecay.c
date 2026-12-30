@@ -12,8 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 #if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
-#ifndef _WIN32
 #include "shared/MemoryInfo.h"
+#ifndef _WIN32
 #include <sys/mman.h>
 #else
 #ifndef WIN32_LEAN_AND_MEAN
