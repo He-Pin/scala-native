@@ -57,6 +57,7 @@ from lib.common import (  # noqa: E402
     BENCH_EXIT_INCONCLUSIVE,
     REGISTERED_HELIX_ENV_VARS,
     _parse_ps_cpu_lines,
+    _sample_instant_cpu_busy_ratio,
     build_abba_schedule,
     check_quiet_host,
     ensure_fd_limit,
@@ -842,11 +843,31 @@ fi
         assert "GC_HELIX_SCHED_SEED" not in clean_sched and scrubbed_sched == ["GC_HELIX_SCHED_SEED"]
 
         # 6. Quiet-host `exit 3` (`BENCH_EXIT_INCONCLUSIVE`) check across all standalone runners,
-        # plus top-CPU culprit parsing, FD limit helper, skew/footprint parsers, and wrk output parsing.
+        # plus decaying-loadavg instant-CPU override, top-CPU culprit parsing, FD limit helper,
+        # skew/footprint parsers, and wrk output parsing.
         ok_q, _, _ = check_quiet_host(max_load_ratio=0.35, cpu_budget=b_burst, loadavg_1m_override=1.0)
         assert ok_q is True
         bad_q, _, _ = check_quiet_host(max_load_ratio=0.35, cpu_budget=b_burst, loadavg_1m_override=5.0)
         assert bad_q is False
+        ok_decay, ok_decay_msg, ok_decay_det = check_quiet_host(
+            max_load_ratio=0.35,
+            cpu_budget=b_burst,
+            loadavg_1m_override=8.0,
+            instant_cpu_override=0.12,
+        )
+        assert ok_decay is True and "decaying" in ok_decay_msg, (ok_decay, ok_decay_msg)
+        assert ok_decay_det["instant_cpu_ratio"] == 0.12, ok_decay_det
+        bad_busy, bad_busy_msg, bad_busy_det = check_quiet_host(
+            max_load_ratio=0.35,
+            cpu_budget=b_burst,
+            loadavg_1m_override=8.0,
+            instant_cpu_override=0.65,
+        )
+        assert bad_busy is False and "instant_cpu=0.65" in bad_busy_msg, (bad_busy, bad_busy_msg)
+        assert bad_busy_det["instant_cpu_ratio"] == 0.65, bad_busy_det
+        if sys.platform != "win32":
+            live_cpu = _sample_instant_cpu_busy_ratio(0.1)
+            assert live_cpu is not None and 0.0 <= live_cpu <= 1.0, live_cpu
 
         ps_sample = (
             " 1234  98.4 /opt/homebrew/bin/z3\n"

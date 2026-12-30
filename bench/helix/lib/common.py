@@ -361,10 +361,134 @@ def _probe_top_cpu_processes(
     )
 
 
+def _sample_instant_cpu_busy_ratio(window_sec: float = 0.5) -> Optional[float]:
+    """Measure instantaneous host CPU busy fraction in `[0.0, 1.0]` over `window_sec`.
+
+    Avoids multi-minute false stalls caused by POSIX 1-minute EWMA `loadavg`
+    decaying slowly after a finished compilation/link step while still catching
+    genuinely active host contention across Linux, macOS, and BSDs.
+    """
+    if window_sec <= 0.0 or sys.platform == "win32":
+        return None
+    if sys.platform.startswith("linux"):
+        def _read_proc_stat() -> Optional[Tuple[int, int]]:
+            try:
+                with open("/proc/stat", "r", encoding="utf-8", errors="ignore") as fh:
+                    first = fh.readline()
+            except OSError:
+                return None
+            parts = first.split()
+            if len(parts) < 5 or parts[0] != "cpu":
+                return None
+            try:
+                vals = [int(x) for x in parts[1:]]
+            except ValueError:
+                return None
+            idle_all = vals[3] + (vals[4] if len(vals) > 4 else 0)
+            total = sum(vals)
+            return (total - idle_all, total)
+
+        s0 = _read_proc_stat()
+        if s0 is None:
+            return None
+        time.sleep(window_sec)
+        s1 = _read_proc_stat()
+        if s1 is None:
+            return None
+        d_total = s1[1] - s0[1]
+        if d_total <= 0:
+            return None
+        d_busy = max(0, s1[0] - s0[0])
+        return min(1.0, float(d_busy) / float(d_total))
+
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            lib.mach_host_self.restype = ctypes.c_uint
+            lib.mach_task_self.restype = ctypes.c_uint
+            lib.mach_port_deallocate.argtypes = [ctypes.c_uint, ctypes.c_uint]
+            lib.mach_port_deallocate.restype = ctypes.c_int
+            lib.host_statistics.argtypes = [
+                ctypes.c_uint,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_uint),
+                ctypes.POINTER(ctypes.c_uint),
+            ]
+            lib.host_statistics.restype = ctypes.c_int
+            # Mach public API: HOST_CPU_LOAD_INFO = 3, HOST_CPU_LOAD_INFO_COUNT = 4
+            # Layout: [CPU_STATE_USER, CPU_STATE_SYSTEM, CPU_STATE_IDLE, CPU_STATE_NICE]
+            host_port = lib.mach_host_self()
+            try:
+                def _snap() -> Optional[Tuple[int, int, int, int]]:
+                    buf = (ctypes.c_uint * 4)()
+                    cnt = ctypes.c_uint(4)
+                    rc = lib.host_statistics(host_port, 3, buf, ctypes.byref(cnt))
+                    if rc != 0 or cnt.value < 4:
+                        return None
+                    return (int(buf[0]), int(buf[1]), int(buf[2]), int(buf[3]))
+
+                t0 = _snap()
+                if t0 is None:
+                    return None
+                time.sleep(window_sec)
+                t1 = _snap()
+                if t1 is None:
+                    return None
+            finally:
+                try:
+                    lib.mach_port_deallocate(lib.mach_task_self(), host_port)
+                except Exception:
+                    pass
+            d = [((b - a) & 0xFFFFFFFF) for a, b in zip(t0, t1)]
+            d_total = sum(d)
+            if d_total <= 0:
+                return None
+            d_busy = d[0] + d[1] + d[3]
+            return min(1.0, float(d_busy) / float(d_total))
+        except Exception:
+            return None
+
+    # FreeBSD / OpenBSD / NetBSD fallback via `sysctl -n kern.cp_time`
+    if any(sys.platform.startswith(p) for p in ("freebsd", "openbsd", "netbsd", "dragonfly")):
+        def _read_bsd_cp_time() -> Optional[Tuple[int, int]]:
+            try:
+                out = subprocess.check_output(
+                    ["sysctl", "-n", "kern.cp_time"],
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.0,
+                ).decode("utf-8", "replace")
+                vals = [int(tok) for tok in re.findall(r"\d+", out)]
+            except Exception:
+                return None
+            if len(vals) < 5:
+                return None
+            total = sum(vals[:5])
+            idle = vals[4]
+            return (total - idle, total)
+
+        s0 = _read_bsd_cp_time()
+        if s0 is None:
+            return None
+        time.sleep(window_sec)
+        s1 = _read_bsd_cp_time()
+        if s1 is None:
+            return None
+        d_total = s1[1] - s0[1]
+        if d_total <= 0:
+            return None
+        d_busy = max(0, s1[0] - s0[0])
+        return min(1.0, float(d_busy) / float(d_total))
+
+    return None
+
+
 def check_quiet_host(
     max_load_ratio: float = 0.35,
     cpu_budget: Optional[Dict[str, Any]] = None,
     loadavg_1m_override: Optional[float] = None,
+    instant_cpu_override: Optional[float] = None,
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """Verify host load is quiet enough for decision-grade latency/throughput benchmarking."""
     budget = probe_host_cpu_budget() if cpu_budget is None else dict(cpu_budget)
@@ -389,15 +513,35 @@ def check_quiet_host(
         "load_ratio": round(ratio, 3),
         "max_load_ratio": round(max_load_ratio, 3),
         "burst_unbounded": bool(budget.get("burst_unbounded", False)),
+        "instant_cpu_ratio": None,
         "top_cpu_procs": [],
     }
     if max_load_ratio <= 0.0 or ratio > max_load_ratio:
+        inst_ratio: Optional[float] = None
+        if max_load_ratio > 0.0:
+            if instant_cpu_override is not None:
+                inst_ratio = float(instant_cpu_override)
+            elif not is_mocked:
+                inst_ratio = _sample_instant_cpu_busy_ratio(0.5)
+        if inst_ratio is not None:
+            details["instant_cpu_ratio"] = round(inst_ratio, 3)
+            if max_load_ratio > 0.0 and inst_ratio <= max_load_ratio:
+                return (
+                    True,
+                    (
+                        f"ok (1m loadavg={load1:.2f} decaying, "
+                        f"instant_cpu={inst_ratio:.2f} <= {max_load_ratio:.2f})"
+                    ),
+                    details,
+                )
         top_procs = [] if is_mocked else _probe_top_cpu_processes()
         details["top_cpu_procs"] = top_procs
         reason = (
             f"host 1m loadavg={load1:.2f} across effective_cpus={eff_cpus} "
             f"(ratio={ratio:.2f} > max_load_ratio={max_load_ratio:.2f})"
         )
+        if inst_ratio is not None:
+            reason = f"{reason}, instant_cpu={inst_ratio:.2f}"
         if top_procs:
             culprits = ", ".join(
                 f"pid={p['pid']} ({p['comm']} {p['cpu_pct']:.1f}%)"
