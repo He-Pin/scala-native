@@ -14,8 +14,12 @@ import scala.scalanative.runtime.GCDiagnostics
 
 class GCDiagnosticsTest {
 
-  private def isHelix64: Boolean =
-    LinktimeInfo.garbageCollector == "helix" && !LinktimeInfo.is32BitPlatform
+  private def isHelix: Boolean =
+    LinktimeInfo.garbageCollector == "helix"
+
+  // The allocation profile and the Perfetto trace exist on 64-bit only.
+  private def hasProfiles: Boolean =
+    isHelix && !LinktimeInfo.is32BitPlatform
 
   private def isWindowsHost: Boolean =
     LinktimeInfo.isWindows
@@ -40,7 +44,7 @@ class GCDiagnosticsTest {
     )
     target.delete()
     try {
-      if (isHelix64 && !isWindowsHost) {
+      if (isHelix && !isWindowsHost) {
         assertTrue(
           GCDiagnostics.dumpHeapHprof(
             path = target.getAbsolutePath(),
@@ -49,7 +53,7 @@ class GCDiagnosticsTest {
           )
         )
         assertTrue(target.exists() && target.length() > 32L)
-      } else if (!isHelix64) {
+      } else if (!isHelix) {
         assertFalse(
           GCDiagnostics.dumpHeapHprof(
             path = target.getAbsolutePath(),
@@ -65,7 +69,7 @@ class GCDiagnosticsTest {
   @Test def pausePerfettoAllocAndRetentionForensics(): Unit = {
     System.gc()
     val pauses = GCDiagnostics.recentPauses(16)
-    if (isHelix64) {
+    if (isHelix) {
       assertTrue(GCDiagnostics.pauseCount > 0L)
       assertTrue(pauses.nonEmpty)
       assertTrue(pauses(0).sequence >= 1L)
@@ -77,67 +81,71 @@ class GCDiagnosticsTest {
       val report = GCDiagnostics.explainRetention(payload)
       assertTrue(report.contains("[Helix Forensics]"))
 
-      assertTrue(GCDiagnostics.setAllocSampleBytes(2048L))
-      assertEquals(2048L, GCDiagnostics.allocSampleBytes)
-      var acc = 0
-      var i = 0
-      while (i < 512) {
-        val arr = new Array[Int](16)
-        arr(0) = i
-        acc += arr(0)
-        i += 1
-      }
-      assertTrue(acc > 0)
-      val profFile = new File(
-        System.getProperty("java.io.tmpdir"),
-        s"sn_alloc_prof_${System.nanoTime()}.prof"
-      )
-      profFile.delete()
-      try {
-        assertTrue(GCDiagnostics.dumpAllocProfile(profFile.getAbsolutePath()))
-        val text = new String(
-          Files.readAllBytes(profFile.toPath()),
-          StandardCharsets.UTF_8
-        )
-        assertTrue(text.contains("# Helix GC Allocation Profile"))
-      } finally {
-        GCDiagnostics.setAllocSampleBytes(0L)
-        profFile.delete()
-      }
-      assertEquals(0L, GCDiagnostics.allocSampleBytes)
-
-      if (isPosixTraceHost) {
-        assertTrue(GCDiagnostics.setPerfettoTraceEnabled(true))
-        assertTrue(GCDiagnostics.isPerfettoTraceEnabled)
-        System.gc()
-        val traceFile = new File(
+      if (hasProfiles) {
+        assertTrue(GCDiagnostics.setAllocSampleBytes(2048L))
+        assertEquals(2048L, GCDiagnostics.allocSampleBytes)
+        var acc = 0
+        var i = 0
+        while (i < 512) {
+          val arr = new Array[Int](16)
+          arr(0) = i
+          acc += arr(0)
+          i += 1
+        }
+        assertTrue(acc > 0)
+        val profFile = new File(
           System.getProperty("java.io.tmpdir"),
-          s"sn_perfetto_${System.nanoTime()}.json"
+          s"sn_alloc_prof_${System.nanoTime()}.prof"
         )
-        traceFile.delete()
+        profFile.delete()
         try {
-          assertTrue(
-            GCDiagnostics.dumpPerfettoTrace(traceFile.getAbsolutePath())
-          )
-          val json = new String(
-            Files.readAllBytes(traceFile.toPath()),
+          assertTrue(GCDiagnostics.dumpAllocProfile(profFile.getAbsolutePath()))
+          val text = new String(
+            Files.readAllBytes(profFile.toPath()),
             StandardCharsets.UTF_8
           )
-          assertTrue(json.contains("\"traceEvents\":["))
-          assertTrue(json.contains("\"HelixSTW_Work\""))
+          assertTrue(text.contains("# Helix GC Allocation Profile"))
         } finally {
-          GCDiagnostics.setPerfettoTraceEnabled(false)
-          traceFile.delete()
+          GCDiagnostics.setAllocSampleBytes(0L)
+          profFile.delete()
         }
-        assertFalse(GCDiagnostics.isPerfettoTraceEnabled)
+        assertEquals(0L, GCDiagnostics.allocSampleBytes)
+
+        if (isPosixTraceHost) {
+          assertTrue(GCDiagnostics.setPerfettoTraceEnabled(true))
+          assertTrue(GCDiagnostics.isPerfettoTraceEnabled)
+          System.gc()
+          val traceFile = new File(
+            System.getProperty("java.io.tmpdir"),
+            s"sn_perfetto_${System.nanoTime()}.json"
+          )
+          traceFile.delete()
+          try {
+            assertTrue(
+              GCDiagnostics.dumpPerfettoTrace(traceFile.getAbsolutePath())
+            )
+            val json = new String(
+              Files.readAllBytes(traceFile.toPath()),
+              StandardCharsets.UTF_8
+            )
+            assertTrue(json.contains("\"traceEvents\":["))
+            assertTrue(json.contains("\"HelixSTW_Work\""))
+          } finally {
+            GCDiagnostics.setPerfettoTraceEnabled(false)
+            traceFile.delete()
+          }
+          assertFalse(GCDiagnostics.isPerfettoTraceEnabled)
+        }
       }
     } else {
       assertEquals(0L, GCDiagnostics.pauseCount)
       assertEquals(0, pauses.length)
+      assertEquals("", GCDiagnostics.explainRetention(new Object))
+    }
+    if (!hasProfiles) {
       assertFalse(GCDiagnostics.setAllocSampleBytes(4096L))
       assertEquals(0L, GCDiagnostics.allocSampleBytes)
       assertFalse(GCDiagnostics.setPerfettoTraceEnabled(true))
-      assertEquals("", GCDiagnostics.explainRetention(new Object))
     }
   }
 
@@ -190,7 +198,7 @@ class GCDiagnosticsTest {
       assertTrue(report.contains("Zones/Libc :"))
       assertTrue(report.contains("Process OS :"))
 
-      if (isHelix64 && isPosixTraceHost) {
+      if (hasProfiles && isPosixTraceHost) {
         val prevPerfetto = GCDiagnostics.isPerfettoTraceEnabled
         val prevSampleBytes = GCDiagnostics.allocSampleBytes
         try {
@@ -262,7 +270,7 @@ class GCDiagnosticsTest {
     )
 
     val stallOpt = GCDiagnostics.allocStallSnapshot()
-    if (isHelix64) {
+    if (isHelix) {
       assertTrue(stallOpt.isDefined)
       assertTrue(stallOpt.get.timeoutCount >= 0L)
 

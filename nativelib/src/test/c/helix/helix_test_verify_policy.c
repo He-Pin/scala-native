@@ -18939,8 +18939,11 @@ void test_stw_parallel_window_b_and_high_concurrency_scaling(void) {
                                                       memory_order_acquire);
     // Warm-retry under slow condvar wakeups (2-vCPU CI / TSan / QEMU) without
     // relaxing the non-vacuous `>= 2` multi-worker assertion.
-    for (int attempt = 0; expectMultiWorker && yDrainW < 2U && attempt < 16;
+    for (int attempt = 0; expectMultiWorker && yDrainW < 2U && attempt < 100;
          attempt++) {
+        // Wait longer each time: the other worker may not have had a CPU at
+        // all.
+        usleep(1000U * (unsigned)attempt);
         HelixWorkQueue_PushItems(&heap->youngWorkQueue, evacBuf, nEvac);
         atomic_store_explicit(&heap->youngEvacWorkingWorkers, 0,
                               memory_order_release);
@@ -19059,8 +19062,9 @@ void test_stw_parallel_window_b_and_high_concurrency_scaling(void) {
     assert(HelixWorkQueue_IsEmpty(&heap->oldMarkYoungQueue));
     uint32_t fmW = (uint32_t)atomic_load_explicit(&heap->lastStwRootWorkers,
                                                   memory_order_acquire);
-    for (int attempt = 0; expectMultiWorker && fmW < 2U && attempt < 16;
+    for (int attempt = 0; expectMultiWorker && fmW < 2U && attempt < 100;
          attempt++) {
+        usleep(1000U * (unsigned)attempt);
         HelixBitmap_ClearAlignedRange(&heap->liveBitmap, 0U, commGran);
         HelixBitmap_ClearAlignedRange(&heap->scannedBitmap, 0U, commGran);
         HelixSpanRingPool_Clear(heap->oldSpanRing);
@@ -19128,7 +19132,8 @@ void test_stw_parallel_window_b_and_high_concurrency_scaling(void) {
     }
 
     uint32_t lvbW = 0U;
-    for (int attempt = 0; attempt < 16; attempt++) {
+    for (int attempt = 0; attempt < 100; attempt++) {
+        usleep(1000U * (unsigned)attempt);
         for (size_t i = 0U; i < singleCount; i++) {
             TestNode *n = (TestNode *)satbBuf[i];
             helixRawStoreField(&n->next, oldFromTarget);
