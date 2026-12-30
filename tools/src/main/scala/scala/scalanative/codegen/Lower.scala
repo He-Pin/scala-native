@@ -3284,7 +3284,7 @@ private[scalanative] object Lower {
           throwNegative
           buf.unreachable(none)
           buf.label(okL)
-          buf.conv(nir.Conv.Zext, nir.Type.Size, len, none)
+          buf.conv(nir.Conv.ZSizeCast, nir.Type.Size, len, none)
       }
       buf.let(
         n,
@@ -3375,7 +3375,7 @@ private[scalanative] object Lower {
               )
               val aligned32 =
                 buf.bin(nir.Bin.And, nir.Type.Int, unaligned32, nir.Val.Int(-alignment.toInt), none)
-              val alignedBytes = buf.conv(nir.Conv.Zext, nir.Type.Size, aligned32, none)
+              val alignedBytes = buf.conv(nir.Conv.ZSizeCast, nir.Type.Size, aligned32, none)
               AllocationFastPath.genAllocWithSlow(
                 buf,
                 fresh,
@@ -3387,7 +3387,7 @@ private[scalanative] object Lower {
               ) {
                 buf.jump(largeOrRefillL, Nil)
                 buf.label(largeOrRefillL)
-                val slowLen = buf.conv(nir.Conv.Zext, nir.Type.Size, len, none)
+                val slowLen = buf.conv(nir.Conv.ZSizeCast, nir.Type.Size, len, none)
                 buf.let(
                   nir.Op.Call(
                     HelixBarriers.GCHelixAllocArrayStrideSig(arrayTy),
@@ -3409,7 +3409,7 @@ private[scalanative] object Lower {
               throwNegative
               buf.unreachable(none)
               buf.label(lengthL)
-              val length = buf.conv(nir.Conv.Zext, nir.Type.Size, len, none)
+              val length = buf.conv(nir.Conv.ZSizeCast, nir.Type.Size, len, none)
               val data = buf.bin(nir.Bin.Imul, nir.Type.Size, length, nir.Val.Size(stride), none)
               (length, buf.bin(nir.Bin.Iadd, nir.Type.Size, data, nir.Val.Size(ArrayHeader.size), none))
           }
