@@ -48,8 +48,10 @@ __attribute__((used)) static void *const scalanative_unwind_api =
 
 namespace scalanative {
 // Layout contract: `Exception obj` MUST remain the first member after
-// `std::exception` so LLVM landing pads in `OsCompat` / `WindowsCompat` load it
-// at pointer index 1 (`((void **)wrapper)[1]`).
+// `std::exception` so pointer index 1 (`((void **)wrapper)[1]`) remains ABI-
+// stable. C++ landing pads call `scalanative_cxx_eh_extract(wrapper)` so
+// `scalanative_externalGC_admit()` runs BEFORE reading `obj` or destroying the
+// wrapper.
 class ExceptionWrapper : public std::exception {
   public:
     explicit ExceptionWrapper(Exception _obj) : obj(_obj) {}
@@ -65,15 +67,16 @@ class ExceptionWrapper : public std::exception {
         scalanative_leave_managed(scope);
     }
     ExceptionWrapper(const ExceptionWrapper &other)
-        : std::exception(other), obj(other.loadObj()), rooted(other.rooted),
+        : std::exception(other), obj(nullptr), rooted(other.rooted),
           message(other.message) {
-        addRoot();
+        syncObjFrom(other);
     }
     ExceptionWrapper(ExceptionWrapper &&other) noexcept
-        : std::exception(other), obj(other.loadObj()), rooted(other.rooted),
+        : std::exception(other), obj(nullptr), rooted(other.rooted),
           message(std::move(other.message)) {
-        addRoot();
+        syncObjFrom(other);
         other.releaseRoot();
+        __atomic_store_n(&other.obj, nullptr, __ATOMIC_RELEASE);
     }
     ~ExceptionWrapper() override { releaseRoot(); }
 
@@ -116,6 +119,25 @@ class ExceptionWrapper : public std::exception {
             fprintf(stderr, "Scala Native external thread: exception root "
                             "allocation failure\n");
             std::abort();
+        }
+    }
+    void syncObjFrom(const ExceptionWrapper &other) noexcept {
+        if (!rooted) {
+            __atomic_store_n(&obj, other.loadObj(), __ATOMIC_RELEASE);
+            return;
+        }
+        // PITFALL: Register `&obj` (initialized to nullptr) as a custom GC root
+        // BEFORE copying `other.obj`, then publish with seq_cst and re-read
+        // `other.obj` until stable. Reading `other.obj` before `addRoot()`
+        // would copy a stale From-Space address if a moving GC relocates
+        // `other.obj` while `addRoot()` is executing.
+        addRoot();
+        for (;;) {
+            Exception cur = other.loadObj();
+            __atomic_store_n(&obj, cur, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&other.obj, __ATOMIC_SEQ_CST) == cur) {
+                break;
+            }
         }
     }
 };
@@ -270,6 +292,22 @@ void *scalanative_current_exception(void) {
     return nullptr;
 }
 size_t scalanative_Throwable_sizeOfExceptionWrapper() { return 0; }
+// PITFALL: C++ landing pads (`OsCompat.genCxxLandingPad` and
+// `WindowsCxxCompat.genLandingPad`) run while an exception escaping through C++
+// host frames still has the thread in Unmanaged state. Loading `wrapper->obj`
+// and destroying `ExceptionWrapper` (`__cxa_end_catch` / `catchret`) before
+// `scalanative_externalGC_admit()` would unroot the Throwable while this
+// thread's stack/registers are invisible to a moving or concurrent GC.
+// Admitting first guarantees any in-flight GC completes and relocates
+// `wrapper->obj` in place while rooted, and keeps the returned `Exception` live
+// in the Managed landing-pad frame across wrapper destruction.
+Exception scalanative_cxx_eh_extract(const void *wrapper) {
+    scalanative_externalGC_admit();
+    if (!wrapper)
+        return nullptr;
+    return static_cast<const scalanative::ExceptionWrapper *>(wrapper)
+        ->loadObj();
+}
 void scalanative_Exception_onCatch(Exception self) {
     scalanative_externalGC_admit();
     if (self) {

@@ -107,6 +107,7 @@ private[codegen] abstract class OsCompat(
       wrapper: ir.GlobalId,
       typeidFor: ir.GlobalId,
       beginCatch: ir.GlobalId,
+      cxxEhExtract: ir.GlobalId,
       endCatch: ir.GlobalId
   ): Unit = {
     val nir.Next.Unwind(nir.Val.Local(excname, _), next) = unwind: @unchecked
@@ -125,7 +126,6 @@ private[codegen] abstract class OsCompat(
     val id = codegen.freshLocal(i32)
     val cmp = codegen.freshLocal(types.i1)
     val w0 = codegen.freshLocal(ptr)
-    val w2 = codegen.freshLocal(ptr)
     val catchSig = ir.Value.global(wrapper)
 
     functionBuilder.startBlock(excpad)
@@ -149,13 +149,11 @@ private[codegen] abstract class OsCompat(
 
     functionBuilder.startBlock(excsucc)
     functionBuilder.call(beginCatch, ir.Values(ir.Value.local(r0)), w0)
-    functionBuilder.gep(
-      ptr,
-      ir.Value.local(w0),
-      ir.Values(ir.Value.const(moduleBuilder.constants.int(i32, 1))),
-      w2
-    )
-    functionBuilder.load(ptr, ir.Value.local(w2), exc)
+    // PITFALL: Admit to Managed and extract `wrapper->obj` BEFORE `endCatch`
+    // destroys `ExceptionWrapper` (`~ExceptionWrapper` removes the custom GC
+    // root) so a moving or concurrent GC cannot free or relocate the Throwable
+    // while this thread is still Unmanaged.
+    functionBuilder.call(cxxEhExtract, ir.Values(ir.Value.local(w0)), exc)
     functionBuilder.call(endCatch, ir.Values.empty)
     functionBuilder.br(codegen.target(next))
 

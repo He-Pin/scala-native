@@ -13,7 +13,7 @@ import java.io.OutputStream
  *  `nneg`, `disjoint`, `samesign`).
  *
  *  Not written: names of locals and blocks (LLVM drops them too unless asked to keep them), the SYMTAB block (LTO
- *  rebuilds it when missing), the metadata index used for lazy loading, use-list orders and operand bundle tags.
+ *  rebuilds it when missing), the metadata index used for lazy loading, and use-list orders.
  */
 private[scalanative] object BitcodeWriter extends ModuleWriter {
 
@@ -407,6 +407,24 @@ private[ir] final class BitcodeEncoder(m: Module) {
   private var storeAbbrev, icmpAbbrev, brAbbrev, condBrAbbrev, callAbbrev: Code.Abbrev = 0
   private val attrListBits: Int = math.max(1, bitsFor(math.max(0, attributes.listCount - 1)))
 
+  private val hasFuncletBundles: Boolean = {
+    var found = false
+    var bi = 0
+    while (!found && bi < m.bodies.length) {
+      val insts = m.bodies(bi).insts
+      var ii = 0
+      while (!found && ii < insts.length) {
+        insts(ii) match {
+          case c: Inst.Call if !c.funclet.isNone => found = true
+          case _                                 => ()
+        }
+        ii += 1
+      }
+      bi += 1
+    }
+    found
+  }
+
   def encode(): ByteBuf = {
     s.emit(Code.Magic, 32)
     writeIdentification()
@@ -422,6 +440,7 @@ private[ir] final class BitcodeEncoder(m: Module) {
     writeMetadataKinds()
     writeModuleMetadata()
     writeSyncScopeNames()
+    if (hasFuncletBundles) writeOperandBundleTags()
     val functionOffsets = new IntBuf(math.max(m.bodies.length, 1))
     var i = 0
     while (i < numGlobals) {
@@ -1231,6 +1250,14 @@ private[ir] final class BitcodeEncoder(m: Module) {
     s.exitBlock()
   }
 
+  private def writeOperandBundleTags(): Unit = {
+    // Tag id 0: "funclet" (referenced by Code.Function.OperandBundle records)
+    s.enterBlock(Code.Block.OperandBundleTags, CodeWidth.OperandBundleTags)
+    pushChars("funclet")
+    s.emitRecord(Code.OperandBundleTag.Tag)
+    s.exitBlock()
+  }
+
   // Functions
 
   private def writeFunction(f: Global.Function): Unit = {
@@ -1559,7 +1586,12 @@ private[ir] final class BitcodeEncoder(m: Module) {
       val f = fastMathFlags(flags)
       if (f != 0) rec += f
       s.emitRecord(Code.Function.Phi)
-    case Inst.Call(fnTy, callee, args, cc, attrs, tail, flags) =>
+    case Inst.Call(fnTy, callee, args, cc, attrs, tail, flags, funclet) =>
+      if (!funclet.isNone) {
+        rec += 0L // "funclet" tag id
+        pushValueAndType(funclet)
+        s.emitRecord(Code.Function.OperandBundle)
+      }
       rec += attrs.raw
       val f = fastMathFlags(flags)
       val ccv = Code.Call.packFlags(
@@ -1742,6 +1774,7 @@ private[ir] object BitcodeEncoder {
     final val Metadata = 4
     final val FunctionMetadata = 3
     final val SyncScopeNames = 2
+    final val OperandBundleTags = 3
     final val Function = 5
     final val MetadataAttachment = 3
     final val ValueSymtab = 4

@@ -32,7 +32,9 @@ class WindowsExceptionsTest extends CodeGenSpec {
         Set(
           "scalanative_personality",
           "scalanative_windows_eh_land",
-          "__CxxFrameHandler3"
+          "__CxxFrameHandler3",
+          "scalanative_cxx_eh_extract",
+          "\"funclet\"(token "
         ).filter(name => ir.exists(_.contains(name)))
     }
 
@@ -50,7 +52,11 @@ class WindowsExceptionsTest extends CodeGenSpec {
     for (triple <- targets)
       assertEquals(
         triple,
-        Set("__CxxFrameHandler3"),
+        Set(
+          "__CxxFrameHandler3",
+          "scalanative_cxx_eh_extract",
+          "\"funclet\"(token "
+        ),
         personalities(triple, _.withCppOptions(Seq("-fcxx-exceptions")))
       )
 }

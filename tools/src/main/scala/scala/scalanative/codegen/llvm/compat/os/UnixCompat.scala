@@ -23,7 +23,8 @@ private[codegen] class UnixCompat(codegen: AbstractCodeGen)
 
   private var personalityFn: ir.GlobalId = _
   // C++ exceptions
-  private var typeidFor, beginCatch, endCatch, exceptionWrapper: ir.GlobalId = _
+  private var typeidFor, beginCatch, cxxEhExtract, endCatch,
+      exceptionWrapper: ir.GlobalId = _
   // Scala Native exceptions
   private var scalanativeCatch, scalanativeEnterCleanup,
       scalanativeRethrow: ir.GlobalId = _
@@ -43,6 +44,7 @@ private[codegen] class UnixCompat(codegen: AbstractCodeGen)
     if (usingCppExceptions) {
       typeidFor = declare("llvm.eh.typeid.for", types.i32, Seq(ptr))
       beginCatch = declare("__cxa_begin_catch", ptr, Seq(ptr))
+      cxxEhExtract = declare("scalanative_cxx_eh_extract", ptr, Seq(ptr))
       endCatch = declare("__cxa_end_catch", types.void, Nil)
       exceptionWrapper = declareExceptionWrapper()
     } else {
@@ -77,6 +79,7 @@ private[codegen] class UnixCompat(codegen: AbstractCodeGen)
         exceptionWrapper,
         typeidFor,
         beginCatch,
+        cxxEhExtract,
         endCatch
       )
     else // catch-all

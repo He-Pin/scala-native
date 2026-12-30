@@ -784,13 +784,18 @@ private[scalanative] object TextWriter extends ModuleWriter {
           out.char(']')
           i += 1
         }
-      case Inst.Call(fnTy, fn, as, cc, attrs, tail, flags) =>
+      case Inst.Call(fnTy, fn, as, cc, attrs, tail, flags, funclet) =>
         if (tail != TailCallKind.None) out.str(tail.name).char(' ')
         out.str("call")
         fastMath(flags)
         out.char(' ')
         callee(fnTy, fn, attrs, cc)
         args(as, attrs)
+        if (!funclet.isNone) {
+          out.str(" [ \"funclet\"(")
+          typedValue(funclet)
+          out.str(") ]")
+        }
       case Inst.Invoke(fnTy, fn, as, cc, attrs, normal, unwind) =>
         out.str("invoke ")
         callee(fnTy, fn, attrs, cc)

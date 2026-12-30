@@ -555,10 +555,14 @@ private[scalanative] final class FunctionBuilder private[ir] (
       attrs: AttributeListId = AttributeListId.Empty,
       callingConv: CallingConv = CallingConv.C,
       tail: TailCallKind = TailCallKind.None,
-      flags: InstFlags = InstFlags.None
+      flags: InstFlags = InstFlags.None,
+      funclet: Value = Value.None
   ): Value = {
     val f = checkCall(fnTy, callee, args)
-    add(Inst.Call(fnTy, callee, args, callingConv, attrs, tail, flags), result, f.ret)
+    if (!funclet.isNone) {
+      use(funclet); expect(funclet, types.token, "funclet")
+    }
+    add(Inst.Call(fnTy, callee, args, callingConv, attrs, tail, flags, funclet), result, f.ret)
   }
 
   def invoke(

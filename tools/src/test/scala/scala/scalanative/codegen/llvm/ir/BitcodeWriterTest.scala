@@ -437,6 +437,8 @@ class BitcodeWriterTest {
     val ptr = types.ptr
     val personality = m.function("__CxxFrameHandler3", types.function(types.i32, TypeIds.empty, varargs = true))
     val throws = m.function("throws", types.function(types.void, TypeIds.empty, varargs = false))
+    val extract = m.function("extract", types.function(ptr, TypeIds(ptr), varargs = false))
+    val noUnwind = m.attributes.list(fn = m.attributes.set(Attribute.Enum(AttributeKind.NoUnwind)))
     val f = m.function(
       "f",
       types.function(types.void, TypeIds.empty, varargs = false),
@@ -466,13 +468,30 @@ class BitcodeWriterTest {
       ),
       cp
     )
+    val ex = fb.newLocal(ptr, names.name("ex"))
+    fb.call(
+      m.global(extract).valueType,
+      Value.global(extract),
+      Values(Value.const(constants.nullOf(ptr))),
+      ex,
+      funclet = Value.local(cp)
+    )
+    val ex2 = fb.newLocal(ptr, names.name("ex2"))
+    fb.call(
+      m.global(extract).valueType,
+      Value.global(extract),
+      Values(Value.local(ex)),
+      ex2,
+      attrs = noUnwind,
+      funclet = Value.local(cp)
+    )
     fb.catchRet(Value.local(cp), ok)
     fb.startBlock(cleanup)
     val cl = fb.newLocal(types.token, names.name("cl"))
     fb.cleanupPad(Value.None, Values.empty, cl)
     fb.cleanupRet(Value.local(cl))
     fb.finish()
-    Seq(personality, throws, f).foreach(m.place)
+    Seq(personality, throws, extract, f).foreach(m.place)
     roundTrip(m.finish())
   }
 

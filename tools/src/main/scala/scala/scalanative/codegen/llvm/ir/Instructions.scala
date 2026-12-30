@@ -285,7 +285,8 @@ private[scalanative] object Inst {
       callingConv: CallingConv,
       attrs: AttributeListId,
       tail: TailCallKind,
-      flags: InstFlags
+      flags: InstFlags,
+      funclet: Value = Value.None
   ) extends Inst
   final case class Invoke(
       fnTy: TypeId,

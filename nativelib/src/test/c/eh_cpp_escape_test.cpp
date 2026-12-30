@@ -37,6 +37,7 @@ static std::set<RootRange> g_customRoots;
 static bool g_isManaged = true;
 static void *g_relocFrom = nullptr;
 static void *g_relocTo = nullptr;
+static bool g_relocOnAddRoots = false;
 static ContinuationExceptionHandler g_ceh = {nullptr, nullptr};
 static bool g_boundaryActive = false;
 static jmp_buf g_boundaryEnv;
@@ -61,6 +62,12 @@ static void simulateMovingGcOnCustomRoots() {
 extern "C" {
 bool scalanative_externalGC_addRoots(void *low, void *high) {
     assert(low != nullptr && high > low);
+    // Simulate a moving GC relocating existing custom roots right BEFORE the
+    // new slot is registered (exposes any copy/move ctor that reads
+    // `other.obj` prior to `addRoot()`).
+    if (g_relocOnAddRoots) {
+        simulateMovingGcOnCustomRoots();
+    }
     auto ins = g_customRoots.insert(RootRange{low, high});
     assert(ins.second && "duplicate custom root registration");
     return true;
@@ -217,7 +224,94 @@ int main() {
         assert(!std::uncaught_exception());
     }
 
+    // 4. C++ landing-pad `scalanative_cxx_eh_extract`:
+    //    - Unmanaged throw caught in Scala landing pad: `admit()` triggers
+    //      moving GC relocating `&v1 -> &v2` while `wrapper` is still rooted,
+    //      returning `&v2` in Managed state BEFORE `~ExceptionWrapper()`
+    //      removes the root.
+    //    - Normal Managed throw (`rooted == false`) & `nullptr` fast paths.
+    {
+        g_isManaged = true;
+        g_relocFrom = nullptr;
+        g_relocTo = nullptr;
+        g_relocOnAddRoots = false;
+        Exception extracted = nullptr;
+        try {
+            scalanative_leave_managed_and_throw(1, &v1);
+        } catch (const scalanative::ExceptionWrapper &w) {
+            assert(!g_isManaged);
+            assert(w.leftManaged());
+            assert(g_customRoots.size() == 1U);
+            g_relocFrom = &v1;
+            g_relocTo = &v2;
+            extracted = scalanative_cxx_eh_extract(&w);
+            assert(g_isManaged);
+            assert(extracted == &v2);
+            // Wrapper is still rooted until catch block exits
+            // (`__cxa_end_catch` / `catchret` invokes `~ExceptionWrapper()`).
+            assert(g_customRoots.size() == 1U);
+        }
+        assert(extracted == &v2);
+        assert(g_customRoots.empty());
+
+        // Normal Managed throw (`rooted == false`): fast path, no custom roots.
+        g_isManaged = true;
+        g_relocFrom = nullptr;
+        g_relocTo = nullptr;
+        try {
+            scalanative_throw(&v3);
+        } catch (const scalanative::ExceptionWrapper &w) {
+            assert(g_isManaged);
+            assert(!w.leftManaged());
+            assert(g_customRoots.empty());
+            assert(scalanative_cxx_eh_extract(&w) == &v3);
+        }
+        assert(scalanative_cxx_eh_extract(nullptr) == nullptr);
+        assert(g_customRoots.empty());
+    }
+
+    // 5. ExceptionWrapper copy & move constructors under moving GC firing
+    //    during `scalanative_externalGC_addRoots`:
+    //    Copy/move MUST register `&this->obj` (initially nullptr) before
+    //    synchronizing from `other.obj` so neither copy nor moved wrapper ever
+    //    captures a stale From-Space address.
+    {
+        g_isManaged = true;
+        g_relocFrom = nullptr;
+        g_relocTo = nullptr;
+        g_relocOnAddRoots = false;
+        {
+            scalanative::ExceptionWrapper src(1, &v1);
+            assert(!g_isManaged);
+            assert(src.leftManaged());
+            assert(g_customRoots.size() == 1U);
+
+            // Relocate `&v1 -> &v2` inside `addRoots()` during copy ctor.
+            g_relocFrom = &v1;
+            g_relocTo = &v2;
+            g_relocOnAddRoots = true;
+            scalanative::ExceptionWrapper copy(src);
+            g_relocOnAddRoots = false;
+            assert(src.loadObj() == &v2);
+            assert(copy.loadObj() == &v2);
+            assert(g_customRoots.size() == 2U);
+
+            // Relocate `&v2 -> &v3` inside `addRoots()` during move ctor.
+            g_relocFrom = &v2;
+            g_relocTo = &v3;
+            g_relocOnAddRoots = true;
+            scalanative::ExceptionWrapper moved(std::move(copy));
+            g_relocOnAddRoots = false;
+            assert(moved.loadObj() == &v3);
+            assert(src.loadObj() == &v3);
+            assert(copy.loadObj() == nullptr);
+            assert(!copy.leftManaged());
+            assert(g_customRoots.size() == 2U);
+        }
+        assert(g_customRoots.empty());
+    }
+
     std::printf("EH_CPP_CONTINUATION_ESCAPE_TEST_PASS (abi+resumer32+boundary+"
-                "zeroRootLeak+cleanCurrentEx=OK)\n");
+                "cxxExtract+copyMoveReloc+zeroRootLeak+cleanCurrentEx=OK)\n");
     return 0;
 }
