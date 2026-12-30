@@ -27,6 +27,7 @@ case "$REQUIRE_CBMC" in
 esac
 
 SHARD_SPEC="${CBMC_SHARD:-}"
+FILTER_SPEC="${CBMC_FILTER:-}"
 LIST_SHARDS=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -42,27 +43,45 @@ while [[ $# -gt 0 ]]; do
       SHARD_SPEC="${1#--shard=}"
       shift
       ;;
+    --filter)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "ERROR: --filter requires a non-empty case/harness substring (e.g. ElasticPacing)." >&2
+        exit 2
+      fi
+      FILTER_SPEC="$2"
+      shift 2
+      ;;
+    --filter=*)
+      FILTER_SPEC="${1#--filter=}"
+      if [[ -z "$FILTER_SPEC" ]]; then
+        echo "ERROR: --filter requires a non-empty case/harness substring." >&2
+        exit 2
+      fi
+      shift
+      ;;
     --list-shards)
       LIST_SHARDS=1
       shift
       ;;
     -h|--help)
       cat <<'EOF'
-Usage: scripts/check-helix-cbmc.sh [--shard i/N] [--list-shards]
+Usage: scripts/check-helix-cbmc.sh [--shard i/N] [--filter SUBSTR] [--list-shards]
 
 Options & Environment Variables:
-  --shard i/N, CBMC_SHARD=i/N  Run load-balanced shard i of N (1 <= i <= N).
-                               Adjacent heavy/light proofs are round-robin
-                               split across shards after priority sorting.
-  --list-shards                Print cases assigned to the selected shard and exit 0.
-  CBMC_JOBS=<1..256>           Max concurrent CBMC jobs.
-  CBMC_HEAVY_JOBS=<1..256>     Max concurrent heavy SAT jobs.
-  REQUIRE_CBMC=1               Fail closed if cbmc is not installed.
+  --shard i/N, CBMC_SHARD=i/N      Run load-balanced shard i of N (1 <= i <= N).
+                                   Adjacent heavy/light proofs are round-robin
+                                   split across shards after priority sorting.
+  --filter SUBSTR, CBMC_FILTER=... Run only cases whose name or harness matches
+                                   SUBSTR (case-insensitive, e.g. ElasticPacing).
+  --list-shards                    Print cases assigned to the selected shard/filter and exit 0.
+  CBMC_JOBS=<1..256>               Max concurrent CBMC jobs.
+  CBMC_HEAVY_JOBS=<1..256>         Max concurrent heavy SAT jobs.
+  REQUIRE_CBMC=1                   Fail closed if cbmc is not installed.
 EOF
       exit 0
       ;;
     *)
-      echo "ERROR: Unknown argument '$1' (expected --shard i/N, --list-shards, or --help)." >&2
+      echo "ERROR: Unknown argument '$1' (expected --shard i/N, --filter SUBSTR, --list-shards, or --help)." >&2
       exit 2
       ;;
   esac
@@ -586,12 +605,23 @@ while IFS= read -r line; do
   [[ -n "$line" ]] && SORTED_CASE_ORDER+=("$line")
 done < <(printf '%s\n' ${CASE_ORDER_RAW[@]+"${CASE_ORDER_RAW[@]}"} | LC_ALL=C sort)
 
+FILTER_LC=""
+if [[ -n "$FILTER_SPEC" ]]; then
+  FILTER_LC="$(printf '%s' "$FILTER_SPEC" | tr '[:upper:]' '[:lower:]')"
+fi
+
 SELECTED_CASE_IDS=()
 SHARD_HEAVY_COUNT=0
 pos=0
 for entry in "${SORTED_CASE_ORDER[@]}"; do
   IFS='_' read -r _ih _p c_oct <<< "$entry"
   c_idx=$((10#$c_oct))
+  if [[ -n "$FILTER_LC" ]]; then
+    _hay_lc="$(printf '%s %s' "${CASE_NAMES[$c_idx]}" "${CASE_HARNESS[$c_idx]}" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$_hay_lc" != *"$FILTER_LC"* ]]; then
+      continue
+    fi
+  fi
   row=$((pos / SHARD_TOTAL))
   col=$((pos % SHARD_TOTAL))
   if [[ $((row % 2)) -eq 0 ]]; then
@@ -610,12 +640,16 @@ done
 
 SHARD_CASE_COUNT="${#SELECTED_CASE_IDS[@]}"
 if [[ "$SHARD_CASE_COUNT" -le 0 ]]; then
-  echo "ERROR: CBMC_SHARD=${SHARD_INDEX}/${SHARD_TOTAL} selected zero cases!" >&2
+  if [[ -n "$FILTER_SPEC" ]]; then
+    echo "ERROR: CBMC --filter='${FILTER_SPEC}' (shard=${SHARD_INDEX}/${SHARD_TOTAL}) selected zero cases!" >&2
+  else
+    echo "ERROR: CBMC_SHARD=${SHARD_INDEX}/${SHARD_TOTAL} selected zero cases!" >&2
+  fi
   exit 2
 fi
 
 if [[ "$LIST_SHARDS" -eq 1 ]]; then
-  echo "=== [CBMC Shard Plan] shard=${SHARD_INDEX}/${SHARD_TOTAL} cases=${SHARD_CASE_COUNT}/${CASE_IDX} heavy=${SHARD_HEAVY_COUNT} ==="
+  echo "=== [CBMC Shard Plan] shard=${SHARD_INDEX}/${SHARD_TOTAL} filter='${FILTER_SPEC:-*}' cases=${SHARD_CASE_COUNT}/${CASE_IDX} heavy=${SHARD_HEAVY_COUNT} ==="
   for c_idx in "${SELECTED_CASE_IDS[@]}"; do
     printf '  case_%02d prio=%02d heavy=%d : %s\n' \
       "$c_idx" "${CASE_PRIO[$c_idx]}" "${CASE_HEAVY[$c_idx]}" "${CASE_NAMES[$c_idx]}"

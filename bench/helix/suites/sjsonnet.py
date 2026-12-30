@@ -160,6 +160,7 @@ def measure_rss_and_gc(bin_path, args, cwd, gc_kind, tag, base_env, extra_env=No
     sha = hashlib.sha256(stdout_b).hexdigest()[:12] if rc == 0 else "ERR"
     raw_gc = parse_gc_stats_csv(csv_path, gc_kind)
     gc = {
+        "stats_exists": bool(raw_gc["exists"]),
         "cnt": raw_gc["stw_events"],
         "stw_max_ms": raw_gc["max_stw_ms"],
         "wrk_max_ms": raw_gc["max_work_ms"],
@@ -196,7 +197,7 @@ def main() -> int:
     ap.add_argument("--ladder-reps", type=int, default=3)
     ap.add_argument("--tiers", default=",".join(DOUBLING_TIERS))
     ap.add_argument("--max-stw-ms", type=float, default=1.0)
-    ap.add_argument("--allow-oversubscribe", action="store_true", help="Allow ladder tiers exceeding 85% of effective host/container RAM")
+    ap.add_argument("--allow-oversubscribe", action="store_true", help="Allow ladder tiers exceeding 85%% of effective host/container RAM")
     ap.add_argument("--preserve-helix-env", action="store_true", help="Keep ambient GC_HELIX_* env vars")
     ap.add_argument("--fail-on-anomaly", action="store_true")
     ap.add_argument("--out", default=DEFAULT_OUT)
@@ -355,10 +356,12 @@ def main() -> int:
                 report["any_anomaly"] = True
                 report["anomalies"].append(f"suite:{name}:{','.join(case_anoms)}")
 
+            h_stw_s = f"{gc_h['stw_max_ms']:5.2f}" if gc_h.get("stats_exists", True) else "  N/A"
+            c_stw_s = f"{gc_c['stw_max_ms']:5.2f}" if gc_c.get("stats_exists", True) else "  N/A"
             print(
                 f"{name:<22} | {med_h:8.2f} | {med_c:8.2f} | {ratio:5.3f}x | "
                 f"{med_jr:8.2f} | {rss_h:5.1f}/{rss_c:5.1f} | "
-                f"{gc_h['stw_max_ms']:5.2f}/{gc_c['stw_max_ms']:5.2f}ms | {gc_h['full_cnt']:4d} | {sha_h}"
+                f"{h_stw_s}/{c_stw_s}ms | {gc_h['full_cnt']:4d} | {sha_h}"
             )
             for w in warns_h[:3]:
                 print(f"    ! [helix {name}] {w}")
@@ -500,9 +503,11 @@ def main() -> int:
                 h_str = f"{med_h:8.2f}" if rc_h == 0 else ("     OOM" if helix_oom else "   CRASH")
                 c_str = f"{med_c:8.2f}" if rc_c == 0 else "     OOM"
                 r_str = f"{ratio:5.3f}x" if ratio > 0 else "   N/A"
+                h_stw_s = f"{gc_h['stw_max_ms']:5.2f}" if gc_h.get("stats_exists", True) else "  N/A"
+                c_stw_s = f"{gc_c['stw_max_ms']:5.2f}" if gc_c.get("stats_exists", True) else "  N/A"
                 print(
                     f"{cname:<18} | {tier:<5} | {h_str} | {c_str} | {r_str} | "
-                    f"{rss_h:6.1f}/{rss_c:6.1f} | {gc_h['stw_max_ms']:5.2f}/{gc_c['stw_max_ms']:5.2f}ms | "
+                    f"{rss_h:6.1f}/{rss_c:6.1f} | {h_stw_s}/{c_stw_s}ms | "
                     f"{ymgf:>13} | {status}"
                 )
                 for w in warns_h[:3]:
