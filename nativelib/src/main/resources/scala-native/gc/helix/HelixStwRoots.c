@@ -2378,6 +2378,17 @@ runStwRootScanParallel(HelixHeap *heap, bool pinRegions, bool scanSpecials,
 // Slots that are worth one more worker; fewer take less time than a wake-up.
 #define HELIX_RELOCATE_SLOTS_PER_WORKER 256U
 
+// Slots farther apart than this belong to different stacks: no frame is this
+// large, and mapped thread stacks are farther apart.
+#define HELIX_RELOCATE_STACK_GAP ((uintptr_t)256 * 1024)
+
+// Continue behind the cache line of the last copy, so that the next object
+// shares no line with it. The gap is unused memory like the tail of a slice.
+static inline void helixPlabNextCacheLine(HelixAllocBuffer *plab) {
+    const uintptr_t next = Helix_AlignUp(plab->cursor, HELIX_CACHE_LINE_SIZE);
+    plab->cursor = next < plab->limit ? next : plab->limit;
+}
+
 // Moves the objects of a batch of slots at a time and updates the slots. Any
 // number of workers may run it on the same state.
 HELIX_INTERNAL void helix_workerStwRelocateRoots(HelixHeap *heap) {
@@ -2398,6 +2409,7 @@ HELIX_INTERNAL void helix_workerStwRelocateRoots(HelixHeap *heap) {
     HelixLocalStack_Init(&youngStack, &heap->youngWorkQueue);
     YoungSlotCtx youngCtx = {.youngStack = &youngStack};
     size_t forwarded = 0;
+    uintptr_t lastSlot = 0;
     for (;;) {
         size_t i = atomic_fetch_add_explicit(&st->cursor, HELIX_RELOCATE_BATCH,
                                              memory_order_relaxed);
@@ -2435,6 +2447,20 @@ HELIX_INTERNAL void helix_workerStwRelocateRoots(HelixHeap *heap) {
             // sleep on. With its objects in the Old generation at once, the
             // next pauses neither move them again nor scan the stack.
             youngCtx.promote = entry->isAsleep;
+            // Objects that two threads keep in locals are often written all
+            // the time, such as the size of a buffer. They were allocated
+            // apart; copied side by side they would share a cache line and
+            // slow both threads down.
+            const uintptr_t slot = (uintptr_t)entry->slot;
+            const uintptr_t distance =
+                slot > lastSlot ? slot - lastSlot : lastSlot - slot;
+            if (distance > HELIX_RELOCATE_STACK_GAP && !entry->isAsleep) {
+                for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
+                    helixPlabNextCacheLine(&rootYoungPlabs.byAge[a]);
+                }
+                helixPlabNextCacheLine(&rootOldPlab);
+            }
+            lastSlot = slot;
             Object *fwd = helix_evacuateObjectImpl(
                 heap, entry->obj,
                 cset == HELIX_CSET_YOUNG ? &rootYoungPlabs : NULL, &rootOldPlab,

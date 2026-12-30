@@ -33,6 +33,7 @@ void test_parked_frames_relocated_in_parallel(void);
 void test_stack_map_loaded_outside_pause(void);
 void test_precise_stack_boxed_ptr_pins_target(void);
 void test_precise_slot_start_and_tagged_interior(void);
+void test_copies_for_two_stacks_share_no_cache_line(void);
 #endif
 #if defined(SCALANATIVE_HELIX_STACKFRAME)
 void test_stage14_gc_relocate_slice_end_to_end(void);

@@ -291,6 +291,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_precise_stack_boxed_ptr_pins_target},
     {"statepoint", "test_precise_slot_start_and_tagged_interior",
      test_precise_slot_start_and_tagged_interior},
+    {"statepoint", "test_copies_for_two_stacks_share_no_cache_line",
+     test_copies_for_two_stacks_share_no_cache_line},
 #endif
 #if defined(SCALANATIVE_HELIX_STACKFRAME)
     {"statepoint", "test_stage14_gc_relocate_slice_end_to_end",

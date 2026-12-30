@@ -4598,5 +4598,67 @@ NOINLINE void test_precise_slot_start_and_tagged_interior(void) {
     free(cell);
     printf("PASS\n");
 }
+
+// Objects held by slots of one stack stay side by side when they are copied,
+// but share no cache line with the objects of another stack.
+NOINLINE void test_copies_for_two_stacks_share_no_cache_line(void) {
+    printf("[Test] Copies for different stacks share no cache line... ");
+    MutatorThread *self = currentMutatorThread;
+    HelixStackRootFrame *savedFrames = self->stackRootFrames;
+    uint32_t savedShadowDepth = self->stackRootShadowDepth;
+    HelixStackRootFrame *savedShadow[HELIX_STACK_ROOT_SHADOW_CAP];
+    memcpy(savedShadow, self->stackRootShadow, sizeof(savedShadow));
+    self->stackRootShadowDepth = 0U;
+    memset(self->stackRootShadow, 0, sizeof(self->stackRootShadow));
+
+    // Both ends of a large block stand for two stacks.
+    const size_t words = ((size_t)1024 * 1024) / sizeof(void *);
+    void **stacks = (void **)calloc(words, sizeof(void *));
+    void **slots = (void **)calloc(4U, sizeof(void *));
+    HelixStackRootFrame *frame =
+        (HelixStackRootFrame *)calloc(1U, sizeof(HelixStackRootFrame));
+    assert(stacks != NULL && slots != NULL && frame != NULL);
+    void **const cells[4] = {&stacks[0], &stacks[1], &stacks[words - 2U],
+                             &stacks[words - 1U]};
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    HelixMutatorThread_RetireBuffers(self);
+    for (uint32_t i = 0U; i < 4U; i++) {
+        slots[i] = cells[i];
+        *cells[i] = allocNode(0x51080000ULL + i);
+        assert(*cells[i] != NULL);
+    }
+    HelixMutatorThread_RetireBuffers(self);
+    frame->count = 4U;
+    frame->slots = slots;
+    self->stackRootFrames = frame;
+    scrubStackRootTestShadow();
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    uintptr_t at[4];
+    for (uint32_t i = 0U; i < 4U; i++) {
+        at[i] = (uintptr_t)*cells[i];
+        assert(((TestNode *)at[i])->id == 0x51080000ULL + i);
+    }
+    const uintptr_t line = HELIX_CACHE_LINE_SIZE;
+    const uintptr_t last = sizeof(TestNode) - 1U;
+    for (uint32_t i = 0U; i < 2U; i++) {
+        for (uint32_t j = 2U; j < 4U; j++) {
+            assert(at[i] / line != at[j] / line);
+            assert((at[i] + last) / line != at[j] / line);
+            assert(at[i] / line != (at[j] + last) / line);
+        }
+    }
+    const size_t size = (sizeof(TestNode) + 15U) & ~(size_t)15;
+    assert(at[0] - at[1] == size || at[1] - at[0] == size);
+    assert(at[2] - at[3] == size || at[3] - at[2] == size);
+
+    self->stackRootFrames = savedFrames;
+    memcpy(self->stackRootShadow, savedShadow, sizeof(savedShadow));
+    self->stackRootShadowDepth = savedShadowDepth;
+    free(frame);
+    free(slots);
+    free(stacks);
+    printf("PASS\n");
+}
 #endif
 #endif
