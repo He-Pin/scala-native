@@ -148,17 +148,6 @@ static HelixStackMap g_rootsStackMap;
 static uint8_t *g_rootsStackMapRaw = NULL;
 static uintptr_t g_rootsPieSlide = 0;
 
-#if defined(__x86_64__) || defined(_M_X64)
-#define HELIX_SM_SP_REG 7u
-#define HELIX_SM_FP_REG 6u
-#elif defined(__aarch64__) || defined(_M_ARM64)
-#define HELIX_SM_SP_REG 31u
-#define HELIX_SM_FP_REG 29u
-#else
-#define HELIX_SM_SP_REG 0xFFFFu
-#define HELIX_SM_FP_REG 0xFFFFu
-#endif
-
 static inline const HelixStackMapEntry *helixSmFindCached(uintptr_t staticRet) {
     return HelixStackMap_FindRecord(&g_rootsStackMap, staticRet);
 }
@@ -1548,6 +1537,10 @@ NO_SANITIZE static uintptr_t helixResolveManagedAnchor(MutatorThread *thread,
 // Words at the top of a managed frame that can hold the registers it saved.
 #if defined(HELIX_MANAGED_ANCHOR_AARCH64)
 #define HELIX_CALLEE_SAVED_REGISTERS 12U // x19 to x28 and the frame record
+#elif defined(HELIX_MANAGED_ANCHOR_ARM)
+#define HELIX_CALLEE_SAVED_REGISTERS 8U // r4 to r11
+#elif defined(__riscv)
+#define HELIX_CALLEE_SAVED_REGISTERS 12U // s0 to s11
 #else
 #define HELIX_CALLEE_SAVED_REGISTERS 6U // rbx, rbp, r12 to r15
 #endif
@@ -3673,6 +3666,13 @@ size_t HelixRoots_ScanStackPrecise(HelixHeap *heap, uintptr_t returnAddr,
         } else {
             curFp = 0;
         }
+#elif UINTPTR_MAX == UINT32_MAX
+        // The word above the recorded size is the return address, whether the
+        // call pushed it or the function saved it.
+        uintptr_t retSlot = curSp + (uintptr_t)rec->stackSize;
+        curRet = *(uintptr_t *)retSlot;
+        curSp = retSlot + sizeof(void *);
+        curFp = 0;
 #else
         break;
 #endif

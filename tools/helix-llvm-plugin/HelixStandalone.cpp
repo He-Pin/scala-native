@@ -187,6 +187,10 @@ int main(int Argc, char **Argv) {
   std::unique_ptr<TargetMachine> Machine = machineFor(*M, Args.Speed);
   if (!Machine) fail("no code generator for " + Args.Target);
   M->setDataLayout(Machine->createDataLayout());
+  // The plugin keeps references in slots there and writes their table during
+  // code generation, which is the task of another process here.
+  if (M->getDataLayout().getPointerSize() < 8)
+    fail("32-bit targets need a clang that loads the plugin");
 
   helix::StandardStackMapsOnly = true;
 

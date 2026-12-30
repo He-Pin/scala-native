@@ -124,30 +124,17 @@ static uint32_t *buildHashTable(const uintptr_t *returnAddrs, size_t entryCount,
 
 static bool resolveBaseRegister(uint16_t dwarfRegNum, uintptr_t framePtr,
                                 uintptr_t stackPtr, uintptr_t *outBase) {
-#if defined(__x86_64__) || defined(_M_X64)
-    if (dwarfRegNum == 6) { // RBP
+    if (HELIX_SM_SP_REG == 0xFFFFu) {
+        return false; // no walk of precise frames on this target
+    }
+    if (dwarfRegNum == HELIX_SM_FP_REG) {
         *outBase = framePtr;
         return framePtr != 0;
     }
-    if (dwarfRegNum == 7) { // RSP
+    if (dwarfRegNum == HELIX_SM_SP_REG) {
         *outBase = stackPtr;
         return stackPtr != 0;
     }
-#elif defined(__aarch64__) || defined(_M_ARM64)
-    if (dwarfRegNum == 29) { // FP (x29)
-        *outBase = framePtr;
-        return framePtr != 0;
-    }
-    if (dwarfRegNum == 31) { // SP
-        *outBase = stackPtr;
-        return stackPtr != 0;
-    }
-#else
-    (void)dwarfRegNum;
-    (void)framePtr;
-    (void)stackPtr;
-    (void)outBase;
-#endif
     return false;
 }
 

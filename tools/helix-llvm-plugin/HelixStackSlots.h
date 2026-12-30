@@ -60,7 +60,7 @@ public:
   };
 
   explicit RawStackSlots(llvm::Function &F)
-      : DL(F.getParent()->getDataLayout()) {
+      : DL(F.getParent()->getDataLayout()), WordBytes(DL.getPointerSize()) {
     llvm::SmallVector<llvm::AllocaInst *, 8> Allocas;
     llvm::SmallVector<llvm::CallBase *, 2> Registrations;
     for (llvm::Instruction &I : llvm::instructions(F)) {
@@ -68,8 +68,8 @@ public:
         // A frame with slots of a size known only at run time has no size in
         // the stack map either and is scanned word by word.
         if (AI->isStaticAlloca() && AI->getType()->getAddressSpace() == 0 &&
-            AI->getAlign().value() >= kWordBytes &&
-            allocatedBytes(*AI) >= kWordBytes) {
+            AI->getAlign().value() >= WordBytes &&
+            allocatedBytes(*AI) >= WordBytes) {
           Allocas.push_back(AI);
         }
       } else if (auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
@@ -99,8 +99,6 @@ public:
   }
 
 private:
-  static constexpr uint64_t kWordBytes = 8;
-
   struct Slot {
     llvm::SmallVector<Words, 2> Runs;
     // The address was handed out for good: whatever runs later can read it.
@@ -175,7 +173,7 @@ private:
   }
 
   void analyze(llvm::AllocaInst &AI) {
-    const uint64_t NumWords = allocatedBytes(AI) / kWordBytes;
+    const uint64_t NumWords = allocatedBytes(AI) / WordBytes;
     Slot S;
     bool AllWords = false;
     llvm::SmallDenseSet<uint64_t, 8> Stored;
@@ -185,18 +183,18 @@ private:
                           const llvm::Instruction *At) {
       const uint64_t Size =
           DL.getTypeStoreSize(Value->getType()).getKnownMinValue();
-      if (Size < kWordBytes || isNoReference(Value))
+      if (Size < WordBytes || isNoReference(Value))
         return;
       Writes.push_back(At);
       auto [Base, Offset] = wordOf(Ptr);
-      if (Base != &AI || Size > kMaxRuns * kWordBytes) {
+      if (Base != &AI || Size > kMaxRuns * WordBytes) {
         AllWords = true;
         return;
       }
-      for (uint64_t W = llvm::alignTo(Offset, kWordBytes);
-           W + kWordBytes <= Offset + Size; W += kWordBytes)
-        if (W / kWordBytes < NumWords)
-          Stored.insert(W / kWordBytes);
+      for (uint64_t W = llvm::alignTo(Offset, WordBytes);
+           W + WordBytes <= Offset + Size; W += WordBytes)
+        if (W / WordBytes < NumWords)
+          Stored.insert(W / WordBytes);
     };
 
     llvm::SmallVector<llvm::Value *, 16> Work{&AI};
@@ -273,14 +271,14 @@ private:
     // Without the words that the runtime updates itself.
     auto addRun = [&](uint64_t First, uint64_t End) {
       if (First != End)
-        S.Runs.push_back({&AI, First * kWordBytes, End - First});
+        S.Runs.push_back({&AI, First * WordBytes, End - First});
     };
     if (AllWords) {
       llvm::SmallVector<uint64_t, 8> Skipped;
       for (const auto &[Owner, Offset] : Registered)
-        if (Owner == &AI && Offset % kWordBytes == 0 &&
-            Offset / kWordBytes < NumWords)
-          Skipped.push_back(Offset / kWordBytes);
+        if (Owner == &AI && Offset % WordBytes == 0 &&
+            Offset / WordBytes < NumWords)
+          Skipped.push_back(Offset / WordBytes);
       llvm::sort(Skipped);
       uint64_t First = 0;
       for (uint64_t W : Skipped) {
@@ -291,7 +289,7 @@ private:
     } else {
       llvm::SmallVector<uint64_t, 8> Kept;
       for (uint64_t W : Stored)
-        if (!Registered.count({&AI, W * kWordBytes}))
+        if (!Registered.count({&AI, W * WordBytes}))
           Kept.push_back(W);
       llvm::sort(Kept);
       for (size_t I = 0; I != Kept.size();) {
@@ -307,7 +305,7 @@ private:
     if (S.Runs.size() > kMaxRuns) {
       const Words &Last = S.Runs.back();
       S.Runs.front().Count =
-          (Last.Offset - S.Runs.front().Offset) / kWordBytes + Last.Count;
+          (Last.Offset - S.Runs.front().Offset) / WordBytes + Last.Count;
       S.Runs.resize(1);
     }
     findRange(S, Writes, Reads);
@@ -364,6 +362,7 @@ private:
   static constexpr size_t kMaxRuns = 16;
 
   const llvm::DataLayout &DL;
+  const uint64_t WordBytes;
   llvm::DenseSet<std::pair<llvm::AllocaInst *, uint64_t>> Registered;
   llvm::SmallVector<Slot, 4> Slots;
 };

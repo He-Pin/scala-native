@@ -104,7 +104,7 @@ class LLVMOptionsTest {
         env
       )
     )
-    assertTrue(x86Ex.getMessage.contains("GC_HELIX_POST_OPT_SP"))
+    assertTrue(x86Ex.getMessage.contains("64-bit Unix"))
 
     // Unsupported 64-bit architecture
     val riscvEx = expectBuildException(
@@ -255,7 +255,8 @@ class LLVMOptionsTest {
       "HELIX_SP_FRESH_FOLD" -> "0",
       "HELIX_SP_RANGE_CHECKS" -> "0",
       "HELIX_SP_CHUNK_LATCH" -> "0",
-      "HELIX_SP_BARRIER_LOOPS" -> "0"
+      "HELIX_SP_BARRIER_LOOPS" -> "0",
+      "HELIX_SP_SLOT_ROOTS" -> "1"
     ).foreach { pair =>
       assertNotEquals(
         s"${pair._1} must invalidate cached objects",
@@ -318,6 +319,7 @@ class LLVMOptionsTest {
     val pinsHeader = pluginDir.resolve("HelixPins.h")
     val rangeHeader = pluginDir.resolve("HelixRangeChecks.h")
     val checkHeader = pluginDir.resolve("HelixRootCheck.h")
+    val rootsHeader = pluginDir.resolve("HelixSlotRoots.h")
     val mapsHeader = pluginDir.resolve("HelixStackMapPrinter.h")
     val slotsHeader = pluginDir.resolve("HelixStackSlots.h")
     val statepointSrc = pluginDir.resolve("HelixStatepointPlugin.cpp")
@@ -336,6 +338,7 @@ class LLVMOptionsTest {
       Files.write(pinsHeader, Array[Byte](8))
       Files.write(rangeHeader, Array[Byte](1, 1))
       Files.write(checkHeader, Array[Byte](4))
+      Files.write(rootsHeader, Array[Byte](4, 4))
       Files.write(mapsHeader, Array[Byte](3, 3))
       Files.write(slotsHeader, Array[Byte](2))
       Files.write(statepointSrc, Array[Byte](1, 2, 3))
@@ -363,6 +366,7 @@ class LLVMOptionsTest {
           pinsHeader,
           rangeHeader,
           checkHeader,
+          rootsHeader,
           mapsHeader,
           slotsHeader,
           statepointSrc
@@ -397,6 +401,7 @@ class LLVMOptionsTest {
           pinsHeader,
           rangeHeader,
           checkHeader,
+          rootsHeader,
           mapsHeader,
           slotsHeader,
           statepointSrc,
@@ -452,6 +457,7 @@ class LLVMOptionsTest {
         pinsHeader,
         rangeHeader,
         checkHeader,
+        rootsHeader,
         mapsHeader,
         slotsHeader,
         statepointSrc,
@@ -513,8 +519,7 @@ class LLVMOptionsTest {
       config(_.withGC(GC.helix).withTargetTriple(triple))
     Seq(
       "thumbv7em-none-eabihf",
-      "armv7-unknown-linux-gnueabihf",
-      "i686-unknown-linux-gnu",
+      "i686-unknown-freebsd",
       "riscv64-unknown-linux-gnu",
       "wasm32-unknown-unknown"
     ).foreach { triple =>
@@ -529,13 +534,28 @@ class LLVMOptionsTest {
         HelixLLVMConfig.isHelixPostOptStatepointEnabled(cfg(triple), envOf())
       )
     }
-    Seq("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu").foreach {
-      triple =>
-        assertTrue(
-          triple,
-          HelixLLVMConfig.isHelixPostOptStatepointEnabled(cfg(triple), env)
-        )
+    Seq(
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "i686-unknown-linux-gnu",
+      "armv7-unknown-linux-gnueabihf",
+      "riscv32-unknown-linux-gnu"
+    ).foreach { triple =>
+      assertTrue(
+        triple,
+        HelixLLVMConfig.isHelixPostOptStatepointEnabled(cfg(triple), env)
+      )
+      // The section of implicit null checks has 64-bit addresses.
+      assertEquals(
+        triple,
+        !cfg(triple).compilerConfig.is32BitPlatform,
+        HelixLLVMConfig.usesImplicitNullChecks(cfg(triple), env)
+      )
     }
+    assertTrue(
+      HelixLLVMConfig
+        .needsReservedCallFrames(cfg("i686-unknown-linux-gnu"), env)
+    )
   }
 
   @Test def postOptStatepointReservesCallFramesOnX86_64(): Unit = {
@@ -1096,6 +1116,14 @@ class LLVMOptionsTest {
       expectBuildException(
         uses(windows = true, precise, "GC_HELIX_OPTIMIZER" -> "1")
       )
+      // clang would have to write the table of the slots that references are in.
+      val on32Bit = expectBuildException(
+        HelixLlvmPlugin.usesProgram(
+          c.withCompilerConfig(_.withTargetTriple("i686-unknown-linux-gnu")),
+          env
+        )
+      )
+      assertTrue(on32Bit.getMessage.contains("32-bit"))
     } finally Files.deleteIfExists(program)
   }
 

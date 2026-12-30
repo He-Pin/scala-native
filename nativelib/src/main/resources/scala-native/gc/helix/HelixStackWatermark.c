@@ -2,7 +2,8 @@
 #define _GNU_SOURCE
 #endif
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX) &&                                           \
+    (UINTPTR_MAX == UINT64_MAX || defined(SCALANATIVE_HELIX_STATEPOINT))
 
 #include "HelixStackWatermark.h"
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
@@ -415,4 +416,4 @@ void scalanative_helix_on_stack_switch(void) {
 #endif
 }
 
-#endif // SCALANATIVE_GC_HELIX && 64-bit
+#endif // SCALANATIVE_GC_HELIX && (64-bit || SCALANATIVE_HELIX_STATEPOINT)

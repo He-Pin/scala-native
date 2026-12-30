@@ -44,6 +44,24 @@ private[scalanative] object HelixLLVMConfig {
   def isLtoLinkPluginSupported(config: Config): Boolean =
     config.targetsLinux && usesLldLinker(config)
 
+  /** Whether the statepoint plugin can describe the frames of the target to
+   *  the runtime.
+   *
+   *  LLVM lowers statepoints only for a few 64-bit targets. For 32-bit targets
+   *  the plugin keeps the references in stack slots and writes the tables of
+   *  the slots itself, into ELF objects.
+   */
+  private def hasPreciseStackMaps(config: Config): Boolean = {
+    import TargetTriple.Arch
+    config.targetsX86_64 || config.targetsAarch64 || {
+      config.targetsLinux &&
+        (config.compilerConfig.configuredOrDetectedTriple.arch match {
+          case Arch.x86 | Arch.arm | Arch.thumb | Arch.riscv32 => true
+          case _                                               => false
+        })
+    }
+  }
+
   def isHelixPostOptStatepointEnabled(
       config: Config,
       env: String => Option[String]
@@ -52,14 +70,11 @@ private[scalanative] object HelixLLVMConfig {
       config.gc == GC.helix && env("GC_HELIX_POST_OPT_SP").exists(isTruthyEnv)
     if (!enabled) false
     else {
-      // LLVM emits the stack maps of statepoints only for a few 64-bit
-      // targets, and the runtime walks precise frames on these two. Elsewhere,
-      // on 32-bit ARM for one, the backend would stop in instruction selection.
-      if (!(config.targetsX86_64 || config.targetsAarch64)) {
+      if (!hasPreciseStackMaps(config)) {
         throw new BuildException(
-          "GC_HELIX_POST_OPT_SP=1 is only supported on x86_64 and AArch64 " +
-            "targets. Leave it unset on other targets: Helix then scans " +
-            "stacks conservatively."
+          "GC_HELIX_POST_OPT_SP=1 is only supported on x86_64 and AArch64, " +
+            "and on 32-bit x86, ARM and RISC-V with Linux. Leave it unset on " +
+            "other targets: Helix then scans stacks conservatively."
         )
       }
       // The landing pads of C++ exceptions have no place for the references
@@ -290,7 +305,8 @@ private[scalanative] object HelixLLVMConfig {
     "HELIX_SP_FRESH_FOLD",
     "HELIX_SP_RANGE_CHECKS",
     "HELIX_SP_CHUNK_LATCH",
-    "HELIX_SP_BARRIER_LOOPS"
+    "HELIX_SP_BARRIER_LOOPS",
+    "HELIX_SP_SLOT_ROOTS"
   )
 
   /** Opt-in precise stack scanning toggle for Commix and Immix. */
@@ -383,7 +399,10 @@ private[scalanative] object HelixLLVMConfig {
       config: Config,
       env: String => Option[String] = sys.env.get
   ): Boolean =
-    config.targetsX86_64 && isHelixPostOptStatepointEnabled(config, env)
+    (config.targetsX86_64 ||
+      config.compilerConfig.configuredOrDetectedTriple.arch ==
+        TargetTriple.Arch.x86) &&
+      isHelixPostOptStatepointEnabled(config, env)
 
   /** LLVM option that lets an access that faults on a null reference take the
    *  place of the null check before it.
@@ -396,6 +415,7 @@ private[scalanative] object HelixLLVMConfig {
    *  and lists the accesses in a section, and the signal handler of the runtime
    *  continues at the code that throws the exception. This needs
    *
+   *    - a 64-bit target,
    *    - an application: a library leaves the signal handlers to its host, and
    *      the addresses in the section need a position dependent executable,
    *    - code generation outside of the linker, where the option is passed,
@@ -416,6 +436,7 @@ private[scalanative] object HelixLLVMConfig {
       else setting.forall(_.isEmpty) && config.targetsLinux
     val compilerConfig = config.compilerConfig
     wanted &&
+      !compilerConfig.is32BitPlatform &&
       isHelixPostOptStatepointEnabled(config, env) &&
       compilerConfig.buildTarget == BuildTarget.Application &&
       compilerConfig.lto == LTO.None &&

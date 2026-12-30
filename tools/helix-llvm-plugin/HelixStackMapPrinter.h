@@ -84,14 +84,12 @@ public:
   }
 };
 
-class StackMapPrinter : public llvm::GCMetadataPrinter {
-  using Location = llvm::StackMaps::Location;
-
+// Collects the calls of a module and writes the table.
+class StackMapWriter {
+public:
   // The constants of HelixStackMap.h.
   static constexpr uint16_t kNoBase = 0xffff;
-  static constexpr uint16_t kInPlace = 2; // HELIX_SM_ENTRY_IN_PLACE
-  static constexpr uint16_t kUsesFp = 4;  // HELIX_SM_ENTRY_USES_FP
-  static constexpr int64_t kMaxRawWords = 4096;
+  static constexpr uint8_t kIndirect = llvm::StackMaps::Location::Indirect;
 
   // HelixStackMapLocation
   struct Root {
@@ -102,6 +100,10 @@ class StackMapPrinter : public llvm::GCMetadataPrinter {
     bool Derived;
   };
   static constexpr Root kUnlisted = {0, kNoBase, 0, 0, true};
+
+private:
+  static constexpr uint16_t kInPlace = 2; // HELIX_SM_ENTRY_IN_PLACE
+  static constexpr uint16_t kUsesFp = 4;  // HELIX_SM_ENTRY_USES_FP
 
   struct Call {
     const llvm::MCSymbol *Return;
@@ -114,6 +116,116 @@ class StackMapPrinter : public llvm::GCMetadataPrinter {
     llvm::MCSymbol *Data;
     std::vector<Call> Calls;
   };
+
+  llvm::AsmPrinter &AP;
+  std::vector<Function> Functions;
+  llvm::StringMap<uint32_t> FramePlaces;
+  std::string Frames;
+
+  // The section of the index entries for functions in the section `Code`.
+  static llvm::MCSection *indexSection(llvm::MCContext &Ctx,
+                                       const llvm::MCSectionELF *Code) {
+    unsigned Flags = llvm::ELF::SHF_ALLOC | llvm::ELF::SHF_LINK_ORDER;
+    llvm::StringRef Group;
+    if (const llvm::MCSymbolELF *G = Code->getGroup()) {
+      Group = G->getName();
+      Flags |= llvm::ELF::SHF_GROUP;
+    }
+    return Ctx.getELFSection(
+        "helix_sm_index", llvm::ELF::SHT_PROGBITS, Flags, 0, Group,
+        Code->isComdat(), Code->getUniqueID(),
+        static_cast<const llvm::MCSymbolELF *>(Code->getBeginSymbol()));
+  }
+
+public:
+  explicit StackMapWriter(llvm::AsmPrinter &AP) : AP(AP) {}
+
+  static bool supports(const llvm::Triple &Target) {
+    return Target.isOSBinFormatELF() && Target.isLittleEndian();
+  }
+
+  // The calls of a function follow in the order of their return addresses.
+  void beginFunction(const llvm::MCSection &Code) {
+    Functions.push_back({static_cast<const llvm::MCSectionELF *>(&Code),
+                         AP.OutContext.createTempSymbol(),
+                         {}});
+  }
+
+  void addCall(const llvm::MCSymbol *Return, const llvm::MCExpr *Offset,
+               uint64_t StackSize, llvm::ArrayRef<Root> Roots) {
+    uint16_t Flags = kInPlace;
+    for (const Root &R : Roots) {
+      // rbp has the number 6 in DWARF.
+      if (AP.TM.getTargetTriple().getArch() == llvm::Triple::x86_64 &&
+          R.Type == kIndirect && R.Reg == 6) {
+        Flags |= kUsesFp;
+      }
+    }
+    std::string Bytes;
+    auto Put = [&Bytes](uint64_t Value, unsigned Size) {
+      for (; Size > 0; Size--, Value >>= 8) {
+        Bytes.push_back(static_cast<char>(Value & 0xff));
+      }
+    };
+    // A frame of a size that changes while it runs has the size UINT64_MAX.
+    Put(StackSize <= UINT32_MAX ? StackSize : 0, 4);
+    Put(0, 4);
+    Put(Roots.size(), 2);
+    Put(Flags, 2);
+    for (const Root &R : Roots) {
+      Put(static_cast<uint32_t>(R.Offset), 4);
+      Put(R.Base, 2);
+      Put(R.Reg, 1);
+      Put((R.Derived ? 1 : 0) | R.Type << 1, 1);
+    }
+    auto Place =
+        FramePlaces.try_emplace(Bytes, static_cast<uint32_t>(Frames.size()));
+    if (Place.second) Frames += Bytes;
+    Functions.back().Calls.push_back({Return, Offset, Place.first->second});
+  }
+
+  void finish() {
+    if (Functions.empty()) return;
+    llvm::MCContext &Ctx = AP.OutContext;
+    llvm::MCStreamer &OS = *AP.OutStreamer;
+    size_t ToFrames = 0; // from the place that is written to
+    for (const Function &F : Functions) ToFrames += 4 + 8 * F.Calls.size();
+    OS.switchSection(Ctx.getELFSection(".helix_sm_data",
+                                       llvm::ELF::SHT_PROGBITS,
+                                       llvm::ELF::SHF_ALLOC));
+    OS.emitValueToAlignment(llvm::Align(4));
+    for (const Function &F : Functions) {
+      OS.emitLabel(F.Data);
+      OS.emitInt32(F.Calls.size());
+      for (const Call &C : F.Calls) OS.emitValue(C.Offset, 4);
+      for (const Call &C : F.Calls) OS.emitInt32(ToFrames + C.Frame);
+      ToFrames -= 4 + 8 * F.Calls.size();
+    }
+    OS.emitBytes(Frames);
+
+    for (const Function &F : Functions) {
+      OS.switchSection(indexSection(Ctx, F.Code));
+      OS.emitValueToAlignment(llvm::Align(4));
+      for (const llvm::MCSymbol *To : {F.Calls.front().Return,
+                                       static_cast<const llvm::MCSymbol *>(
+                                           F.Data)}) {
+        llvm::MCSymbol *Here = Ctx.createTempSymbol();
+        OS.emitLabel(Here);
+        OS.emitValue(llvm::MCBinaryExpr::createSub(
+                         llvm::MCSymbolRefExpr::create(To, Ctx),
+                         llvm::MCSymbolRefExpr::create(Here, Ctx), Ctx),
+                     4);
+      }
+    }
+  }
+};
+
+class StackMapPrinter : public llvm::GCMetadataPrinter {
+  using Location = llvm::StackMaps::Location;
+  using Root = StackMapWriter::Root;
+
+  static constexpr uint16_t kNoBase = StackMapWriter::kNoBase;
+  static constexpr int64_t kMaxRawWords = 4096;
 
   static bool isConstant(const Location &L) {
     return L.Type == Location::Constant || L.Type == Location::ConstantIndex;
@@ -189,11 +301,10 @@ class StackMapPrinter : public llvm::GCMetadataPrinter {
     return true;
   }
 
-  // The bytes of a frame. The locations of a call are the three constants of
-  // the statepoint, of which the last one counts the deopt operands, those
+  // The roots of a call. Its locations are the three constants of the
+  // statepoint, of which the last one counts the deopt operands, those
   // operands, and the pairs.
-  static std::string encodeFrame(uint64_t StackSize,
-                                 llvm::ArrayRef<Location> Locs, bool IsX86) {
+  static std::vector<Root> rootsOf(llvm::ArrayRef<Location> Locs) {
     std::vector<Root> Roots;
     bool Known = Locs.size() >= 3 &&
                  llvm::all_of(Locs.take_front(3), [](const Location &L) {
@@ -205,36 +316,13 @@ class StackMapPrinter : public llvm::GCMetadataPrinter {
       Known = NumDeopt <= Locs.size();
       if (Known) {
         if (!addRawSlots(Locs.take_front(NumDeopt), Roots)) {
-          Roots.assign(1, kUnlisted);
+          Roots.assign(1, StackMapWriter::kUnlisted);
         }
         Known = addPairs(Locs.drop_front(NumDeopt), Roots);
       }
     }
-    if (!Known) Roots.assign(1, kUnlisted);
-
-    uint16_t Flags = kInPlace;
-    for (const Root &R : Roots) {
-      // rbp has the number 6 in DWARF.
-      if (IsX86 && R.Type == Location::Indirect && R.Reg == 6) Flags |= kUsesFp;
-    }
-    std::string Bytes;
-    auto Put = [&Bytes](uint64_t Value, unsigned Size) {
-      for (; Size > 0; Size--, Value >>= 8) {
-        Bytes.push_back(static_cast<char>(Value & 0xff));
-      }
-    };
-    // A frame of a size that changes while it runs has the size UINT64_MAX.
-    Put(StackSize <= UINT32_MAX ? StackSize : 0, 4);
-    Put(0, 4);
-    Put(Roots.size(), 2);
-    Put(Flags, 2);
-    for (const Root &R : Roots) {
-      Put(static_cast<uint32_t>(R.Offset), 4);
-      Put(R.Base, 2);
-      Put(R.Reg, 1);
-      Put((R.Derived ? 1 : 0) | R.Type << 1, 1);
-    }
-    return Bytes;
+    if (!Known) Roots.assign(1, StackMapWriter::kUnlisted);
+    return Roots;
   }
 
   // The runtime does not look at the format of LLVM once it has found the other.
@@ -250,21 +338,6 @@ class StackMapPrinter : public llvm::GCMetadataPrinter {
     return Return ? &Return->getSymbol() : nullptr;
   }
 
-  // The section of the index entries for functions in the section `Code`.
-  static llvm::MCSection *indexSection(llvm::MCContext &Ctx,
-                                       const llvm::MCSectionELF *Code) {
-    unsigned Flags = llvm::ELF::SHF_ALLOC | llvm::ELF::SHF_LINK_ORDER;
-    llvm::StringRef Group;
-    if (const llvm::MCSymbolELF *G = Code->getGroup()) {
-      Group = G->getName();
-      Flags |= llvm::ELF::SHF_GROUP;
-    }
-    return Ctx.getELFSection(
-        "helix_sm_index", llvm::ELF::SHT_PROGBITS, Flags, 0, Group,
-        Code->isComdat(), Code->getUniqueID(),
-        static_cast<const llvm::MCSymbolELF *>(Code->getBeginSymbol()));
-  }
-
 public:
   bool emitStackMaps(llvm::StackMaps &SM, llvm::AsmPrinter &AP) override {
     const llvm::Triple &Target = AP.TM.getTargetTriple();
@@ -276,14 +349,10 @@ public:
               llvm::StringRef("__LLVM_StackMaps")),
           llvm::MCSA_NoDeadStrip);
     }
-    if (!Target.isOSBinFormatELF() || !Target.isArch64Bit() ||
-        !Target.isLittleEndian()) {
+    if (!StackMapWriter::supports(Target) || !Target.isArch64Bit()) {
       return false;
     }
-    llvm::MCContext &Ctx = AP.OutContext;
-    std::vector<Function> Functions;
-    llvm::StringMap<uint32_t> FramePlaces;
-    std::string Frames;
+    StackMapWriter Writer(AP);
     size_t Next = 0;
     auto &Calls = SM.getCSInfos();
     for (const auto &Info : SM.getFnInfos()) {
@@ -292,58 +361,18 @@ public:
           !Info.first->isInSection()) {
         fail();
       }
-      Function F;
-      F.Code = static_cast<const llvm::MCSectionELF *>(
-          &Info.first->getSection());
-      F.Data = Ctx.createTempSymbol();
+      Writer.beginFunction(Info.first->getSection());
       for (uint64_t I = 0; I < Info.second.RecordCount; I++, Next++) {
         const llvm::StackMaps::CallsiteInfo &C = Calls[Next];
         const llvm::MCSymbol *Return = returnOf(C.CSOffsetExpr);
         if (!Return) fail();
-        std::string Frame =
-            encodeFrame(Info.second.StackSize, C.Locations,
-                        Target.getArch() == llvm::Triple::x86_64);
-        auto Place = FramePlaces.try_emplace(
-            Frame, static_cast<uint32_t>(Frames.size()));
-        if (Place.second) Frames += Frame;
-        F.Calls.push_back({Return, C.CSOffsetExpr, Place.first->second});
+        Writer.addCall(Return, C.CSOffsetExpr, Info.second.StackSize,
+                       rootsOf(C.Locations));
       }
-      Functions.push_back(std::move(F));
     }
     if (Next != Calls.size()) fail();
     SM.reset();
-    if (Functions.empty()) return true;
-
-    llvm::MCStreamer &OS = *AP.OutStreamer;
-    size_t ToFrames = 0; // from the place that is written to
-    for (const Function &F : Functions) ToFrames += 4 + 8 * F.Calls.size();
-    OS.switchSection(Ctx.getELFSection(".helix_sm_data",
-                                       llvm::ELF::SHT_PROGBITS,
-                                       llvm::ELF::SHF_ALLOC));
-    OS.emitValueToAlignment(llvm::Align(4));
-    for (const Function &F : Functions) {
-      OS.emitLabel(F.Data);
-      OS.emitInt32(F.Calls.size());
-      for (const Call &C : F.Calls) OS.emitValue(C.Offset, 4);
-      for (const Call &C : F.Calls) OS.emitInt32(ToFrames + C.Frame);
-      ToFrames -= 4 + 8 * F.Calls.size();
-    }
-    OS.emitBytes(Frames);
-
-    for (const Function &F : Functions) {
-      OS.switchSection(indexSection(Ctx, F.Code));
-      OS.emitValueToAlignment(llvm::Align(4));
-      for (const llvm::MCSymbol *To : {F.Calls.front().Return,
-                                       static_cast<const llvm::MCSymbol *>(
-                                           F.Data)}) {
-        llvm::MCSymbol *Here = Ctx.createTempSymbol();
-        OS.emitLabel(Here);
-        OS.emitValue(llvm::MCBinaryExpr::createSub(
-                         llvm::MCSymbolRefExpr::create(To, Ctx),
-                         llvm::MCSymbolRefExpr::create(Here, Ctx), Ctx),
-                     4);
-      }
-    }
+    Writer.finish();
     return true;
   }
 };

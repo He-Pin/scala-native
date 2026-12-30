@@ -17,6 +17,7 @@
 #include "HelixPins.h"
 #include "HelixRangeChecks.h"
 #include "HelixRootCheck.h"
+#include "HelixSlotRoots.h"
 #include "HelixStackMapPrinter.h"
 #include "HelixStackSlots.h"
 
@@ -2063,11 +2064,12 @@ static void runOnFunction(Function &F, Module &M,
   auto createRawSelfPin = [&](Value *RawV,
                               Instruction *Before) -> Instruction * {
     IRBuilder<> PB(Before);
-    Type *I64Ty = Type::getInt64Ty(F.getContext());
+    Type *WordTy =
+        F.getParent()->getDataLayout().getIntPtrType(F.getContext());
     Value *AsInt = RawV->getType()->isPointerTy()
-                       ? PB.CreatePtrToInt(RawV, I64Ty)
-                       : RawV;
-    Value *Tagged = PB.CreateOr(AsInt, ConstantInt::get(I64Ty, 1));
+                       ? PB.CreatePtrToInt(RawV, WordTy)
+                       : PB.CreateZExtOrTrunc(RawV, WordTy);
+    Value *Tagged = PB.CreateOr(AsInt, ConstantInt::get(WordTy, 1));
     return cast<Instruction>(PB.CreateIntToPtr(
         Tagged, PointerType::get(F.getContext(), 1), "helix.rawpin"));
   };
@@ -3844,6 +3846,15 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " without_statepoint=" << NoStatepoint
              << " left_behind=" << LeftBehind << "\n";
     }
+    helix::SlotStats Slots;
+    const bool SlotRoots = helix::lowerToSlotRoots(M, Slots);
+    if (SlotRoots && std::getenv("HELIX_SP_VERIFY")) {
+      for (Function &F : M) {
+        if (!F.isDeclaration() && verifyFunction(F, &errs())) {
+          report_fatal_error("HelixSlotRoots: invalid function");
+        }
+      }
+    }
     if (statsEnabled()) {
       errs() << "[HelixStatepointPlugin] module=" << M.getModuleIdentifier()
              << " processed=" << Stats.FunctionsProcessed
@@ -3895,7 +3906,13 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " barrier_loops=" << gBarrierLoops.load()
              << " range_checks_removed=" << gRangeChecksRemoved.load()
              << " range_check_copies=" << gRangeCheckCopies.load()
-             << " chunk_latches=" << Stats.ChunkLatches << "\n";
+             << " chunk_latches=" << Stats.ChunkLatches
+             << " root_slots=" << Slots.Slots
+             << " root_slot_calls=" << Slots.Calls
+             << " root_slot_stores=" << Slots.Stores
+             << " root_slot_early_stores=" << Slots.EarlyStores
+             << " root_slot_loads=" << Slots.Loads
+             << " root_slot_kept=" << Slots.Kept << "\n";
     }
     const bool FormatSelected = helix::selectStackMapFormat(M);
     return (Stats.StatepointsEmitted > 0 || Stats.AllocasPromoted > 0 ||
@@ -3904,7 +3921,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
             Stats.LateHelpersInlined > 0 || Stats.PollsInlined > 0 ||
             Stats.AllocsInlined > 0 || Stats.LateDecodesRepaired > 0 ||
             Stats.LateEncodesRepaired > 0 || Stats.ChunkLatches > 0 ||
-            Folded.any() || FormatSelected)
+            Folded.any() || SlotRoots || FormatSelected)
                ? PreservedAnalyses::none()
                : PreservedAnalyses::all();
   }

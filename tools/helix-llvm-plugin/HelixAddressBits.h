@@ -972,10 +972,11 @@ private:
   }
 
   llvm::Type *placeType(const llvm::Type *Of) const {
-    llvm::Type *Int64 = llvm::Type::getInt64Ty(F.getContext());
+    llvm::Type *Word =
+        F.getParent()->getDataLayout().getIntPtrType(F.getContext());
     const auto *Vector = llvm::dyn_cast<llvm::FixedVectorType>(Of);
-    return Vector ? llvm::FixedVectorType::get(Int64, Vector->getNumElements())
-                  : Int64;
+    return Vector ? llvm::FixedVectorType::get(Word, Vector->getNumElements())
+                  : Word;
   }
 
   static bool isNone(const llvm::Value *Place) {

@@ -145,9 +145,32 @@ bool HelixStackMap_HoldDecodingForTest(HelixStackMap *map, uintptr_t returnAddr,
 size_t HelixStackMap_LocationCountForTest(const HelixStackMap *map);
 #endif
 
-// Strip AArch64 pointer authentication (PAC) and top-byte ignore (TBI) tag bits
-// from a return address before subtracting PIE slide or searching the stackmap
-// table. No-op on other architectures.
+// The DWARF numbers of the stack pointer and the frame pointer, which roots are
+// relative to. On 32-bit targets the statepoint plugin only uses the former.
+#if defined(__x86_64__) || defined(_M_X64)
+#define HELIX_SM_SP_REG 7u
+#define HELIX_SM_FP_REG 6u
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define HELIX_SM_SP_REG 31u
+#define HELIX_SM_FP_REG 29u
+#elif defined(__i386__)
+#define HELIX_SM_SP_REG 4u
+#define HELIX_SM_FP_REG 5u
+#elif defined(__arm__)
+#define HELIX_SM_SP_REG 13u
+#define HELIX_SM_FP_REG 11u
+#elif defined(__riscv) && __riscv_xlen == 32
+#define HELIX_SM_SP_REG 2u
+#define HELIX_SM_FP_REG 8u
+#else
+#define HELIX_SM_SP_REG 0xFFFFu
+#define HELIX_SM_FP_REG 0xFFFFu
+#endif
+
+// Strip AArch64 pointer authentication (PAC) and top-byte ignore (TBI) tag
+// bits, or the bit that marks Thumb code on 32-bit ARM, from a return address
+// before subtracting PIE slide or searching the stackmap table. No-op on other
+// architectures.
 static inline uintptr_t HelixStackMap_StripReturnAddr(uintptr_t addr) {
 #if defined(__aarch64__) || defined(_M_ARM64)
 #if defined(__PTRAUTH__) && defined(__has_builtin) &&                          \
@@ -159,6 +182,8 @@ static inline uintptr_t HelixStackMap_StripReturnAddr(uintptr_t addr) {
     addr = x30;
 #endif
     return addr & UINT64_C(0x00ffffffffffffff);
+#elif defined(__arm__)
+    return addr & ~(uintptr_t)1u;
 #else
     return addr;
 #endif

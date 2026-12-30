@@ -288,6 +288,20 @@ define i64 @base_is_static_field(i1 %c, ptr addrspace(1) %a, i64 %n) gc "statepo
   ret i64 %v
 }
 
+; An object that is found from a word of memory, as from the lock word that
+; points at it, is no field of another object.
+define i64 @base_from_word(ptr %slot) gc "statepoint-example" {
+  %w = load i64, ptr %slot
+  %m = and i64 %w, -8
+  %lock = inttoptr i64 %m to ptr
+  %start = getelementptr i8, ptr %lock, i64 -16
+  %o = addrspacecast ptr %start to ptr addrspace(1)
+  %t = call token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 0, i32 0, ptr elementtype(void ()) @stop, i32 0, i32 0, i32 0, i32 0) [ "gc-live"(ptr addrspace(1) %o) ]
+  %p = call ptr addrspace(1) @llvm.experimental.gc.relocate.p1(token %t, i32 0, i32 0)
+  %v = load i64, ptr addrspace(1) %p
+  ret i64 %v
+}
+
 define ptr addrspace(1) @struct_left(ptr %slot, ptr addrspace(1) %a, ptr addrspace(1) %b) gc "statepoint-example" {
   %r = cmpxchg ptr %slot, ptr addrspace(1) %a, ptr addrspace(1) %b seq_cst seq_cst
   %t = call token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 0, i32 0, ptr elementtype(void ()) @stop, i32 0, i32 0, i32 0, i32 0)
@@ -418,6 +432,7 @@ expect_kinds by_hand raw_merge_pinned ""
 expect_kinds by_hand base_of_other base
 expect_kinds by_hand base_is_field base
 expect_kinds by_hand base_is_static_field ""
+expect_kinds by_hand base_from_word ""
 expect_kinds by_hand struct_left ref
 expect_kinds by_hand compared_left i32
 expect_kinds by_hand base_swapped base

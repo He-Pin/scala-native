@@ -136,6 +136,12 @@ private:
     return K == Ref ? "ref" : K == Raw ? "raw" : "i32";
   }
 
+  // A number as wide as an address.
+  bool isWord(const llvm::Type *T) const {
+    const llvm::DataLayout &DL = F.getParent()->getDataLayout();
+    return T->isIntegerTy(DL.getPointerSizeInBits());
+  }
+
   // A reference, or a vector or struct that holds one.
   static bool isRefType(llvm::Type *T) {
     using namespace llvm;
@@ -145,6 +151,21 @@ private:
     if (auto *A = dyn_cast<ArrayType>(T)) return isRefType(A->getElementType());
     T = T->getScalarType();
     return T->isPointerTy() && T->getPointerAddressSpace() == 1;
+  }
+
+  // Whether the address in `G` is made from a reference. One made from a plain
+  // address alone, like an object found from its lock word, may be its start.
+  static bool isOnReference(llvm::GetElementPtrInst *G) {
+    using namespace llvm;
+    SmallVector<Value *, 8> Work{G->getPointerOperand()};
+    SmallPtrSet<Value *, 8> Seen;
+    while (!Work.empty()) {
+      Value *Cur = Work.pop_back_val();
+      if (!Seen.insert(Cur).second) continue;
+      if (isRefType(Cur->getType())) return true;
+      if (auto *I = dyn_cast<Instruction>(Cur)) addressOperands(I, Work);
+    }
+    return false;
   }
 
   // A field of an object that can move and that `V` is on some path, or null.
@@ -158,8 +179,8 @@ private:
       if (auto *R = dyn_cast<GCRelocateInst>(Cur)) {
         Work.push_back(R->getDerivedPtr());
       } else if (auto *G = dyn_cast<GetElementPtrInst>(Cur)) {
-        if (!G->hasAllZeroIndices()) return G;
-        Work.push_back(G->getPointerOperand());
+        if (!G->hasAllZeroIndices() && isOnReference(G)) return G;
+        if (G->hasAllZeroIndices()) Work.push_back(G->getPointerOperand());
       } else if (isMerge(Cur) || isa<BitCastInst>(Cur) ||
                  isa<AddrSpaceCastInst>(Cur)) {
         addressOperands(cast<Instruction>(Cur), Work);
@@ -249,7 +270,7 @@ private:
         if (!I || !Reachable.count(I->getParent()) || Tracked.count(I)) {
           continue;
         }
-        if (!I->getType()->isPointerTy() && !I->getType()->isIntegerTy(64)) {
+        if (!I->getType()->isPointerTy() && !isWord(I->getType())) {
           continue;
         }
         // The difference of two addresses, a masked or shifted address (a card
@@ -643,7 +664,7 @@ private:
   bool comparesOldOnly(llvm::Use &U) {
     using namespace llvm;
     auto *C = dyn_cast<ICmpInst>(U.getUser());
-    if (!C || !U->getType()->isIntegerTy(64)) return false;
+    if (!C || !isWord(U->getType())) return false;
     Use &Other = C->getOperandUse(1 - U.getOperandNo());
     auto It = Tracked.find(Other.get());
     return It == Tracked.end() || leftBehindBy(Other, It->second);
@@ -658,7 +679,7 @@ private:
       if (isa<Constant>(C->getOperand(1 - U.getOperandNo()))) return nullptr;
     }
     Value *V = U.get();
-    if (V->getType()->isIntegerTy(64) && !becomesAddress(User)) return nullptr;
+    if (isWord(V->getType()) && !becomesAddress(User)) return nullptr;
 
     SmallVector<const BasicBlock *, 16> Work;
     SmallPtrSet<const BasicBlock *, 16> Seen;

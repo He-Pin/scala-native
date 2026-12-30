@@ -333,11 +333,20 @@ SN_THREAD_LOCAL_DECLARE(MutatorThread *, currentMutatorThread);
 #endif
 #endif
 
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && !defined(_WIN32) &&               \
+    defined(__arm__) && defined(__has_builtin)
+#if __has_builtin(__builtin_sponentry)
+#define HELIX_MANAGED_ANCHOR_ARM 1
+#endif
+#endif
+
 #if defined(SCALANATIVE_HELIX_STATEPOINT) &&                                   \
-    ((defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__)) &&      \
-      !defined(_WIN32)) ||                                                     \
+    (((defined(__x86_64__) || defined(__i386__) ||                             \
+       (defined(__riscv) && __riscv_xlen == 32)) &&                            \
+      (defined(__clang__) || defined(__GNUC__)) && !defined(_WIN32)) ||        \
      defined(HELIX_MANAGED_ANCHOR_WIN64) ||                                    \
-     defined(HELIX_MANAGED_ANCHOR_AARCH64))
+     defined(HELIX_MANAGED_ANCHOR_AARCH64) ||                                  \
+     defined(HELIX_MANAGED_ANCHOR_ARM))
 #define HELIX_MANAGED_ANCHOR_SUPPORTED 1
 
 typedef struct HelixManagedEntryScope {
@@ -359,8 +368,21 @@ typedef struct HelixManagedEntryScope {
 #define HELIX_MANAGED_RET_SLOT() ((uintptr_t)_AddressOfReturnAddress())
 #define HELIX_MANAGED_CALLER_SP()                                              \
     ((uintptr_t)_AddressOfReturnAddress() + sizeof(void *))
+#elif defined(HELIX_MANAGED_ANCHOR_ARM)
+// The function saves the return address in the first word of its frame. It is
+// next to the caller's frame pointer in ARM code only: Thumb code may save
+// other registers in between.
+#define HELIX_MANAGED_RET_SLOT()                                               \
+    ((uintptr_t)__builtin_sponentry() - sizeof(void *))
+#define HELIX_MANAGED_CALLER_SP() ((uintptr_t)__builtin_sponentry())
+#elif defined(__riscv)
+// The frame pointer is the caller's stack pointer, and the return address the
+// first word below it.
+#define HELIX_MANAGED_RET_SLOT()                                               \
+    ((uintptr_t)__builtin_frame_address(0) - sizeof(void *))
+#define HELIX_MANAGED_CALLER_SP() ((uintptr_t)__builtin_frame_address(0))
 #else
-// On x86-64 the caller pushed the return address right below the canonical
+// On x86 the caller pushed the return address right below the canonical
 // frame address, and the caller's stack pointer at the call is that address.
 #define HELIX_MANAGED_RET_SLOT()                                               \
     ((uintptr_t)__builtin_dwarf_cfa() - sizeof(void *))
@@ -420,7 +442,8 @@ static inline void HelixManagedEntry_Abandon(MutatorThread *self) {
 // references down there are the managed callers' callee-saved registers, so
 // this saves them all in the entry's frame (rbx and r12-r15 right below the
 // frame pointer on x86-64 System V, x19-x28 right below or above it on AArch64,
-// rbp, r12-r15, rsi, rdi and rbx right below the return address on Windows) and
+// rbp, r12-r15, rsi, rdi and rbx right below the return address on Windows, and
+// in the same way what there is of them on 32-bit targets) and
 // tells the collector to start there. The frame that uses it has to stay
 // live until the thread parks.
 // HelixManagedEntry_KeepFrames undoes it before a call back into managed code.
@@ -429,9 +452,16 @@ static inline void HelixManagedEntry_Abandon(MutatorThread *self) {
 #define HELIX_MANAGED_ENTRY_SAVED_TOP() HELIX_MANAGED_RET_SLOT()
 #elif defined(HELIX_MANAGED_ANCHOR_AARCH64)
 #define HELIX_MANAGED_ENTRY_SAVED_WORDS 10
-#define HELIX_MANAGED_ENTRY_SAVED_TOP() ((uintptr_t)__builtin_frame_address(0))
+#elif defined(__i386__)
+#define HELIX_MANAGED_ENTRY_SAVED_WORDS 3 // ebx, esi, edi
+#elif defined(HELIX_MANAGED_ANCHOR_ARM)
+#define HELIX_MANAGED_ENTRY_SAVED_WORDS 7 // r4-r11 but for the frame pointer
+#elif defined(__riscv)
+#define HELIX_MANAGED_ENTRY_SAVED_WORDS 13 // ra, s0-s11
 #else
 #define HELIX_MANAGED_ENTRY_SAVED_WORDS 5
+#endif
+#if !defined(HELIX_MANAGED_ENTRY_SAVED_TOP)
 #define HELIX_MANAGED_ENTRY_SAVED_TOP() ((uintptr_t)__builtin_frame_address(0))
 #endif
 #define HELIX_MANAGED_ENTRY_SET_FLOOR(owner)                                   \

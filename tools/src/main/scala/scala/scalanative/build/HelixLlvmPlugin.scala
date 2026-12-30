@@ -40,6 +40,7 @@ private[build] object HelixLlvmPlugin {
       "HelixPins.h",
       "HelixRangeChecks.h",
       "HelixRootCheck.h",
+      "HelixSlotRoots.h",
       "HelixStackMapPrinter.h",
       "HelixStackSlots.h"
     )
@@ -92,6 +93,7 @@ private[build] object HelixLlvmPlugin {
           (isTruthy(env, "GC_HELIX_OPTIMIZER") ||
             env("GC_HELIX_OPT_PLUGIN").exists(_.trim.nonEmpty)))
         Some("GC_HELIX_OPTIMIZER")
+      else if (config.compilerConfig.is32BitPlatform) Some("32-bit targets")
       else None
     unsupported.foreach { what =>
       throw new BuildException(
