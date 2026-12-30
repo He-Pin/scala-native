@@ -8565,4 +8565,374 @@ class HelixLoweringTest extends CodeGenSpec {
       )
     }
   }
+
+  @Test def helixCodegenMultiLoadPinCacheEvacHoistAndDiamondFieldPhi(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """final class Buf(var data: Array[Byte], var len: Int)
+          |final class PairBuf(val tens: Array[Byte], val ones: Array[Byte], var opt: Array[Byte])
+          |final class DclBox(val finalRef: Buf, var cur: Buf) {
+          |  @volatile var vol: Buf = null
+          |}
+          |
+          |object Main {
+          |  @noinline def sideEffect(): Unit = ()
+          |  @noinline def makeBuf(n: Int): Buf = new Buf(new Array[Byte](n), 0)
+          |  @noinline def growBytes(a: Array[Byte], n: Int): Array[Byte] = {
+          |    val r = new Array[Byte](n)
+          |    var i = 0
+          |    while (i < a.length && i < n) {
+          |      r(i) = a(i)
+          |      i += 1
+          |    }
+          |    r
+          |  }
+          |
+          |  // 1a. Multi-load cache-eligible field whose first use is intra-block:
+          |  // must exclude from sameBlockSafepointFreeLocals so the second load
+          |  // reuses the cached pinned ref with 1 LVB total.
+          |  @noinline def multiLoadSameBlockDeref(p: PairBuf, i: Int, j: Int): Int = {
+          |    val a = p.tens(i)
+          |    val b = p.tens(j)
+          |    a + b
+          |  }
+          |
+          |  // 1b. Single-load intra-block field still elides register pin.
+          |  @noinline def singleLoadSameBlockDeref(b: Buf, i: Int): Int = {
+          |    b.data(i).toInt
+          |  }
+          |
+          |  // 2a. Two consecutive same-block derefs of distinct compressed fields
+          |  // across an intervening ByteArray store: hoisting evacActive before
+          |  // the NPE null guard shares 1 evacActive load across both fields.
+          |  @noinline def twoSameBlockDerefsAcrossByteStore(
+          |      p: PairBuf,
+          |      out: Array[Byte],
+          |      i: Int
+          |  ): Unit = {
+          |    out(0) = p.tens(i)
+          |    out(1) = p.ones(i)
+          |  }
+          |
+          |  // 2b. Explicit null check (`if (p.opt != null)`) must keep evacActive
+          |  // lazy inside the non-null branch (zero evacActive load when null).
+          |  @noinline def explicitNullCheckLazyEvac(p: PairBuf, i: Int): Int = {
+          |    val arr = p.opt
+          |    if (arr != null) arr(i).toInt else -1
+          |  }
+          |
+          |  // 3a. Forward-diamond mutable field phi merge (`if (grow) b.data = ...; b.data(len) = x`):
+          |  // Pred 0 caches pre-branch load, Pred 1 caches freshly stored array ->
+          |  // merge block synthesizes a phi param and emits 1 LVB total (0 in merge).
+          |  @noinline def appendDiamondPhi(b: Buf, x: Byte): Unit = {
+          |    if (b.len == b.data.length) {
+          |      b.data = growBytes(b.data, b.data.length * 2)
+          |    }
+          |    b.data(b.len) = x
+          |    b.len += 1
+          |  }
+          |
+          |  // 3b. Negative control (JMM DCL): @volatile double-checked locking must
+          |  // NEVER cache or phi-merge @volatile reads.
+          |  @noinline def volatileDclNoMerge(box: DclBox): Buf = {
+          |    if (box.vol == null) {
+          |      box.synchronized {
+          |        if (box.vol == null) {
+          |          box.vol = makeBuf(8)
+          |        }
+          |      }
+          |    }
+          |    box.vol
+          |  }
+          |
+          |  // 3c. Negative control: call after Fieldstore on one branch clears
+          |  // knownMutableFields, forbidding diamond phi synthesis (must emit 2 LVBs).
+          |  @noinline def diamondCallAfterStoreNoPhi(box: DclBox, cond: Boolean): Int = {
+          |    val a = box.cur.len
+          |    if (cond) {
+          |      box.cur = makeBuf(4)
+          |      sideEffect()
+          |    }
+          |    a + box.cur.len
+          |  }
+          |
+          |  // 3d. Negative control: strict final-field Acquire fence before mutable
+          |  // field load in merge block must invalidate mutable phi synthesis.
+          |  @noinline def diamondStrictFinalFenceNoPhi(box: DclBox, cond: Boolean): Int = {
+          |    val a = box.cur.len
+          |    if (cond) {
+          |      box.cur = makeBuf(4)
+          |    }
+          |    val f = box.finalRef.len
+          |    a + f + box.cur.len
+          |  }
+          |
+          |  // 3e. Negative control: loop header must never synthesize a field phi
+          |  // across a backedge that mutates the field (prime preheader cache so the
+          |  // test fails if loop-header rejection is removed).
+          |  @noinline def loopMutatingFieldNoPhi(box: DclBox, n: Int): Int = {
+          |    var i = 0
+          |    var sum = box.cur.len
+          |    while (i < n) {
+          |      sum += box.cur.len
+          |      box.cur = makeBuf(i + 1)
+          |      i += 1
+          |    }
+          |    sum
+          |  }
+          |
+          |  def main(args: Array[String]): Unit = {
+          |    val b = new Buf(new Array[Byte](4), 0)
+          |    val p = new PairBuf(new Array[Byte](16), new Array[Byte](16), if (args.isEmpty) null else new Array[Byte](8))
+          |    val box = new DclBox(b, makeBuf(2))
+          |    appendDiamondPhi(b, 42.toByte)
+          |    twoSameBlockDerefsAcrossByteStore(p, b.data, args.length)
+          |    println(multiLoadSameBlockDeref(p, 0, 1))
+          |    println(singleLoadSameBlockDeref(b, 0))
+          |    println(explicitNullCheckLazyEvac(p, 0))
+          |    println(volatileDclNoMerge(box).len)
+          |    println(diamondCallAfterStoreNoPhi(box, args.nonEmpty))
+          |    println(diamondStrictFinalFenceNoPhi(box, args.nonEmpty))
+          |    println(loopMutatingFieldNoPhi(box, args.length))
+          |  }
+          |}""".stripMargin
+    )
+
+    val EvacIdx = HelixBarriers.GCHelixStateEvacIdx.value
+    def countStateFieldLoads(insts: Seq[nir.Inst], fieldIdx: Int): Int = {
+      val ptrIds = insts.collect {
+        case nir.Inst.Let(
+              n,
+              nir.Op.Elem(
+                _,
+                nir.Val.Global(g: nir.Global.Member, _),
+                Seq(_, nir.Val.Int(idx))
+              ),
+              _
+            )
+            if HelixBarriers
+              .externName(g)
+              .contains("scalanative_GC_helix_state") && idx == fieldIdx =>
+          n
+      }.toSet
+      insts.count {
+        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+          ptrIds.contains(id)
+        case _ => false
+      }
+    }
+    def countLoadBarriers(insts: Seq[nir.Inst]): Int =
+      insts.count {
+        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _) =>
+          HelixBarriers
+            .externName(g)
+            .exists(_.startsWith("scalanative_GC_helix_load_barrier"))
+        case _ => false
+      }
+    def hasPinRefReg(insts: Seq[nir.Inst]): Boolean =
+      insts.exists {
+        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _) =>
+          HelixBarriers
+            .externName(g)
+            .exists(_.startsWith("scalanative_GC_helix_pin_ref_reg"))
+        case _ => false
+      }
+
+    val bufTy = nir.Type.Ref(nir.Global.Top("Buf"))
+    val pairBufTy = nir.Type.Ref(nir.Global.Top("PairBuf"))
+    val dclBoxTy = nir.Type.Ref(nir.Global.Top("DclBox"))
+    val byteArrTy = nir.Type.Array(nir.Type.Byte)
+
+    lowered(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withGarbageCollectorConfig(_.withCompressedReferences(true))
+    ) { defns =>
+      // 1a. Multi-load intra-block field must pin first decode and coalesce to 1 LVB
+      val multiInsts = mainMethod(
+        defns,
+        "multiLoadSameBlockDeref",
+        Seq(pairBufTy, nir.Type.Int, nir.Type.Int, nir.Type.Int)
+      )
+      assertEquals(
+        "multiLoadSameBlockDeref must coalesce duplicate field loads to 1 LVB",
+        1,
+        countLoadBarriers(multiInsts)
+      )
+      assertTrue(
+        "multiLoadSameBlockDeref must pin cached multi-load decode",
+        hasPinRefReg(multiInsts)
+      )
+
+      // 1b. Single-load intra-block field still elides register pin
+      val singleInsts = mainMethod(
+        defns,
+        "singleLoadSameBlockDeref",
+        Seq(bufTy, nir.Type.Int, nir.Type.Int)
+      )
+      assertFalse(
+        "singleLoadSameBlockDeref must keep intra-block pin elision",
+        hasPinRefReg(singleInsts)
+      )
+
+      // 2a. Two same-block derefs across ByteArray store share 1 hoisted evacActive load
+      val twoDerefInsts = mainMethod(
+        defns,
+        "twoSameBlockDerefsAcrossByteStore",
+        Seq(pairBufTy, byteArrTy, nir.Type.Int, nir.Type.Unit)
+      )
+      assertEquals(
+        "twoSameBlockDerefsAcrossByteStore must hoist evacActive and emit only 1 evacActive load",
+        1,
+        countStateFieldLoads(twoDerefInsts, EvacIdx)
+      )
+      assertEquals(
+        "twoSameBlockDerefsAcrossByteStore still protects both distinct loads with 2 LVBs",
+        2,
+        countLoadBarriers(twoDerefInsts)
+      )
+
+      // 2b. Explicit null check (`if (p.opt != null)`) keeps evacActive after the `enc == 0` branch
+      val optInsts = mainMethod(
+        defns,
+        "explicitNullCheckLazyEvac",
+        Seq(pairBufTy, nir.Type.Int, nir.Type.Int)
+      )
+      val firstZeroBranchIdx = optInsts.indexWhere {
+        case nir.Inst.If(_, _, _) => true
+        case _                    => false
+      }
+      val firstEvacElemIdx = optInsts.indexWhere {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Elem(
+                _,
+                nir.Val.Global(g: nir.Global.Member, _),
+                Seq(_, nir.Val.Int(idx))
+              ),
+              _
+            )
+            if HelixBarriers
+              .externName(g)
+              .contains("scalanative_GC_helix_state") && idx == EvacIdx =>
+          true
+        case _ => false
+      }
+      assertTrue(
+        "explicitNullCheckLazyEvac must keep evacActive load after null branch",
+        firstZeroBranchIdx >= 0 && firstEvacElemIdx > firstZeroBranchIdx
+      )
+
+      // 3a. Forward-diamond mutable field phi merge eliminates merge-block reload & LVB
+      val appendInsts = mainMethod(
+        defns,
+        "appendDiamondPhi",
+        Seq(bufTy, nir.Type.Byte, nir.Type.Unit)
+      )
+      assertEquals(
+        "appendDiamondPhi must coalesce grow-branch and merge-block loads via phi to 1 LVB",
+        1,
+        countLoadBarriers(appendInsts)
+      )
+
+      // 3b. Volatile DCL must never coalesce or phi-merge @volatile reads
+      val dclInsts = mainMethod(
+        defns,
+        "volatileDclNoMerge",
+        Seq(dclBoxTy, bufTy)
+      )
+      assertTrue(
+        "volatileDclNoMerge must preserve all @volatile reads (at least 3 LVBs)",
+        countLoadBarriers(dclInsts) >= 3
+      )
+
+      // 3c. Call after Fieldstore on one branch disables diamond phi synthesis
+      val callAfterStoreInsts = mainMethod(
+        defns,
+        "diamondCallAfterStoreNoPhi",
+        Seq(dclBoxTy, nir.Type.Bool, nir.Type.Int)
+      )
+      assertEquals(
+        "diamondCallAfterStoreNoPhi must emit 2 LVBs (no phi across post-store call)",
+        2,
+        countLoadBarriers(callAfterStoreInsts)
+      )
+
+      // 3e. Loop header must never synthesize field phi across backedge
+      val loopInsts = mainMethod(
+        defns,
+        "loopMutatingFieldNoPhi",
+        Seq(dclBoxTy, nir.Type.Int, nir.Type.Int)
+      )
+      assertTrue(
+        "loopMutatingFieldNoPhi must emit preheader LVB and reload box.cur inside the loop (>= 2 LVBs)",
+        countLoadBarriers(loopInsts) >= 2
+      )
+    }
+
+    // 3d. Strict final-field Acquire fence before mutable read in merge block
+    // must block mutable field phi synthesis so the post-fence read reloads.
+    lowered(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withSemanticsConfig(
+          _.withFinalFields(build.JVMMemoryModelCompliance.Strict)
+        )
+        .withGarbageCollectorConfig(_.withCompressedReferences(true))
+    ) { defns =>
+      val strictInsts = mainMethod(
+        defns,
+        "diamondStrictFinalFenceNoPhi",
+        Seq(dclBoxTy, nir.Type.Bool, nir.Type.Int)
+      )
+      assertEquals(
+        "diamondStrictFinalFenceNoPhi must not synthesize mutable phi past strict final Acquire fence (3 LVBs: cur, finalRef, cur)",
+        3,
+        countLoadBarriers(strictInsts)
+      )
+    }
+
+    // Wide-ref parity: diamond field phi merge & strict final fence invalidation
+    lowered(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withSemanticsConfig(
+          _.withFinalFields(build.JVMMemoryModelCompliance.Strict)
+        )
+        .withGarbageCollectorConfig(_.withCompressedReferences(false))
+    ) { defns =>
+      val wideAppendInsts = mainMethod(
+        defns,
+        "appendDiamondPhi",
+        Seq(bufTy, nir.Type.Byte, nir.Type.Unit)
+      )
+      assertEquals(
+        "Wide-ref appendDiamondPhi must coalesce grow-branch and merge-block loads via phi to 1 LVB",
+        1,
+        countLoadBarriers(wideAppendInsts)
+      )
+      val wideStrictInsts = mainMethod(
+        defns,
+        "diamondStrictFinalFenceNoPhi",
+        Seq(dclBoxTy, nir.Type.Bool, nir.Type.Int)
+      )
+      assertEquals(
+        "Wide-ref diamondStrictFinalFenceNoPhi must not synthesize mutable phi past strict final Acquire fence (3 LVBs)",
+        3,
+        countLoadBarriers(wideStrictInsts)
+      )
+    }
+  }
 }

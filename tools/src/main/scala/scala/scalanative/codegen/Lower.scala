@@ -637,7 +637,11 @@ private[scalanative] object Lower {
                 if (platform.useHelixGCBarriers) helixLowering.clearSafepointState()
               case _ => ()
             }
-            buf += nir.Inst.Jump(genNext(buf, next))
+            val loweredJump = nir.Inst.Jump(genNext(buf, next))
+            if (platform.useHelixGCBarriers) {
+              helixLowering.recordBlockTerminatorIdx(currentBlock, buf.size)
+            }
+            buf += loweredJump
 
           case inst @ nir.Inst.If(cond, thenp, elsep) =>
             implicit val pos: nir.SourcePosition = inst.pos
@@ -655,6 +659,7 @@ private[scalanative] object Lower {
             if (platform.useHelixGCBarriers) {
               emitBoxedPtrEscapesForNext(buf, thenp)(pos, lastScopeId)
               emitBoxedPtrEscapesForNext(buf, elsep)(pos, lastScopeId)
+              helixLowering.recordBlockTerminatorIdx(currentBlock, buf.size)
             }
             buf += nir.Inst.If(effectiveCond, thenp, elsep)(pos)
 
@@ -663,6 +668,7 @@ private[scalanative] object Lower {
             if (platform.useHelixGCBarriers) {
               emitBoxedPtrEscapesForNext(buf, default)(pos, lastScopeId)
               cases.foreach(c => emitBoxedPtrEscapesForNext(buf, c)(pos, lastScopeId))
+              helixLowering.recordBlockTerminatorIdx(currentBlock, buf.size)
             }
             buf += inst
 
@@ -677,7 +683,16 @@ private[scalanative] object Lower {
             currentDefnGraph.get.blockOption(id) match {
               case Some(blk) =>
                 currentBlock = blk
-                helixLowering.onBlockEnter(blk)
+                val extraParams =
+                  if (platform.useHelixGCBarriers)
+                    helixLowering.onBlockEnterWithFieldPhis(
+                      blk,
+                      labelPositions
+                    )(fresh.get)
+                  else Nil
+                buf += (if (extraParams.isEmpty) inst
+                        else
+                          nir.Inst.Label(id, params ++ extraParams)(inst.pos))
               case None =>
                 // Block is not reachable, it's not a part of control flow graph
                 val instIdx = insts.indexOf(inst)
@@ -690,8 +705,8 @@ private[scalanative] object Lower {
                   isEntry = false
                 )(inst.pos)
                 helixLowering.onUnreachableBlock()
+                buf += inst
             }
-            buf += inst
 
           case inst =>
             buf += inst
@@ -716,7 +731,11 @@ private[scalanative] object Lower {
 
         buf ++= handlers
 
-        val loweredInsts = buf.toSeq.map(onInst)
+        val rawInsts =
+          if (platform.useHelixGCBarriers)
+            helixLowering.patchPendingFieldPhiTerminators(buf.toSeq)
+          else buf.toSeq
+        val loweredInsts = rawInsts.map(onInst)
         val finalInsts =
           try eliminateDeadCode(loweredInsts, isLocalVariable)
           catch {
