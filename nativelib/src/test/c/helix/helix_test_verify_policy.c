@@ -21327,7 +21327,12 @@ void test_young_eager_leaf_medium_and_humongous_reclamation(void) {
             helixStoreRef(&t149CacheHolder, holder);
             holder = NULL;
         }
+        // An Old GC that the collector starts by itself counts the cooldown
+        // down as well.
+        uint64_t oldGcs = 0U;
         for (size_t c = 0U; c < 3U; c++) {
+            oldGcs =
+                atomic_load_explicit(&heap->oldGcCount, memory_order_acquire);
             test149AllocLiveCacheHum(&t149CacheHolder, c,
                                      (size_t)rSz * 3U + 4096U);
             scrubStackFrame();
@@ -21337,7 +21342,9 @@ void test_young_eager_leaf_medium_and_humongous_reclamation(void) {
                                     memory_order_acquire) >=
                HELIX_YOUNG_EAGER_LEAF_BYPASS_SURV_PM);
         assert(atomic_load_explicit(&heap->youngEagerLeafCooldownOldGcs,
-                                    memory_order_acquire) > 0U);
+                                    memory_order_acquire) > 0U ||
+               atomic_load_explicit(&heap->oldGcCount, memory_order_acquire) !=
+                   oldGcs);
         // While cooldown > 0, new large LEAF allocation routes straight to
         // direct `OLD_LEAF` (no `YOUNG_EAGER` flag).
         ArrayHeader *bypassH = (ArrayHeader *)scalanative_GC_alloc_array(
@@ -21345,7 +21352,9 @@ void test_young_eager_leaf_medium_and_humongous_reclamation(void) {
         assert(bypassH != NULL);
         uint32_t bpHead = HelixHeap_RegionIndex(heap, (uintptr_t)bypassH);
         assert(!HelixRegion_HasFlag(&heap->regions[bpHead],
-                                    HELIX_REGION_FLAG_YOUNG_EAGER));
+                                    HELIX_REGION_FLAG_YOUNG_EAGER) ||
+               atomic_load_explicit(&heap->oldGcCount, memory_order_acquire) !=
+                   oldGcs);
         bypassH = NULL;
         helixStoreRef(&t149CacheHolder, NULL);
         scalanative_GC_remove_roots(&t149CacheHolder, &t149CacheHolder + 1);
@@ -21736,7 +21745,6 @@ static void *t150MtRaceWorker(void *raw) {
 // WeakRef processing (`concurrentYoungWeak`), and Finish-Young STW disarm!
 static void *t150UnmanagedFfiPinWorker(void *raw) {
     T150MtRaceArg *a = (T150MtRaceArg *)raw;
-    uint64_t local = 0ULL;
     scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
     while (atomic_load_explicit(a->stopFlag, memory_order_acquire) == 0) {
         uintptr_t anchorAddr =
@@ -21745,11 +21753,20 @@ static void *t150UnmanagedFfiPinWorker(void *raw) {
             void *tok = scalanative_GC_pin_scoped((void *)anchorAddr);
             scalanative_GC_unpin_scoped(tok);
         }
-        local++;
+        atomic_fetch_add_explicit(a->iters, 1ULL, memory_order_relaxed);
     }
     scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
-    atomic_fetch_add_explicit(a->iters, local, memory_order_relaxed);
     return NULL;
+}
+
+// A busy machine can start the worker after the collections it should race
+// with.
+static void t150AwaitPinWorker(_Atomic(uint64_t) *iters) {
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    while (atomic_load_explicit(iters, memory_order_relaxed) == 0ULL) {
+        sched_yield();
+    }
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
 }
 #endif
 
@@ -22412,6 +22429,7 @@ void test_exact_pinned_non_leaf_young_tracing(void) {
             assert(rc == 0);
             (void)rc;
         }
+        t150AwaitPinWorker(&iters);
         for (int cyc = 0; cyc < 12; cyc++) {
             TestNode *churn = allocNode(150900ULL + (uint64_t)cyc);
             (void)churn;
@@ -22607,6 +22625,7 @@ void test_exact_pinned_non_leaf_young_tracing(void) {
             pthread_t th11a;
             assert(scalanative_GC_pthread_create(
                        &th11a, NULL, t150UnmanagedFfiPinWorker, &arg11a) == 0);
+            t150AwaitPinWorker(&iters11a);
             for (int cyc = 0; cyc < 8; cyc++) {
                 test109AllocFreshDummyYoung(151100ULL + (uint64_t)cyc);
                 assert(HelixCollector_CollectYoung(heap, true));
@@ -22682,6 +22701,7 @@ void test_exact_pinned_non_leaf_young_tracing(void) {
             pthread_t th11b;
             assert(scalanative_GC_pthread_create(
                        &th11b, NULL, t150UnmanagedFfiPinWorker, &arg11b) == 0);
+            t150AwaitPinWorker(&iters11b);
             for (int cyc = 0; cyc < 4; cyc++) {
                 test109AllocFreshDummyYoung(151210ULL + (uint64_t)cyc);
                 assert(HelixCollector_CollectYoung(heap, true));
