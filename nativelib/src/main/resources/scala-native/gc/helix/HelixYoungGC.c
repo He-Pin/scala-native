@@ -149,7 +149,8 @@ void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
                             &heap->regions[rIdx], HELIX_CYCLE_PIN_YOUNG) &&
                         !HelixBitmap_Test(&heap->youngPinLiveBitmap,
                                           HelixHeap_GranuleIndex(heap, val))) {
-                        slots[i + lane] = NULL;
+                        __atomic_store_n(&slots[i + lane], NULL,
+                                         __ATOMIC_RELEASE);
                     }
                 } else if (UNLIKELY(cset == HELIX_CSET_OLD)) {
                     uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
@@ -183,7 +184,7 @@ void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
                         &heap->regions[rIdx], HELIX_CYCLE_PIN_YOUNG) &&
                     !HelixBitmap_Test(&heap->youngPinLiveBitmap,
                                       HelixHeap_GranuleIndex(heap, val))) {
-                    slots[i] = NULL;
+                    __atomic_store_n(&slots[i], NULL, __ATOMIC_RELEASE);
                 }
             } else if (UNLIKELY(cset == HELIX_CSET_OLD)) {
                 uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
