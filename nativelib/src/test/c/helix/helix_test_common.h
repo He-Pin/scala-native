@@ -570,6 +570,7 @@ void test_1000pct_pulse_tb_grow_humongous_redline_and_256c_budget(void);
 void test_stw_parallel_window_b_and_high_concurrency_scaling(void);
 void test_young_leaf_segregation_and_unchecked_perm_pin_old(void);
 void test_direct_buffer_pool_external_pressure_and_fast_pin(void);
+void test_raw_ptr_box_keeps_pinned_leaf_region(void);
 void test_direct_page_store_3tier_simd_and_purge(void);
 
 typedef struct HelixTestMockFrame {

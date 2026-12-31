@@ -20134,9 +20134,9 @@ void test_direct_buffer_pool_external_pressure_and_fast_pin(void) {
     // 6. Verify sub-25 ms back-to-back Young -> Old GC completion does NOT
     //    divide Old GC CPU by a ~1.5 ms gap to create a fake >50 permille
     //    intensity spike, and accumulates the full CPU cleanly into the next
-    //    >= 25 ms observation window. The background Old GC of step 4b counts
-    //    itself before its own `HelixMemoryControl_OnGcCycleEnd`, so wait until
-    //    it is over and keep others out while the controller is under test.
+    //    >= 25 ms observation window. Keeps other collections out while the
+    //    controller is under test. The background Old GC of step 4b may still
+    //    be on its way to its own `HelixMemoryControl_OnGcCycleEnd`.
     quiesceBgGcBegin();
     {
         HelixMemoryController *mc = &heap->memCtrl;
@@ -20154,7 +20154,14 @@ void test_direct_buffer_pool_external_pressure_and_fast_pin(void) {
             atomic_load_explicit(&mc->lastControlStallNs, memory_order_relaxed);
         uint64_t curStall = atomic_load_explicit(&heap->allocStallTotalNs,
                                                  memory_order_relaxed);
-        uint64_t t0 = 10000000000ULL;
+        // Later than the end of any real cycle, whose late report the
+        // controller then drops. One that is under way comes to its end first.
+        uint64_t t0 = Time_current_nanos() + 1000000000000ULL;
+        atomic_store_explicit(&mc->lastControlWallNs, t0, memory_order_seq_cst);
+        while (atomic_load_explicit(&mc->controlMetricsBusy,
+                                    memory_order_seq_cst)) {
+            thread_yield();
+        }
         atomic_store_explicit(&mc->lastControlWallNs, t0, memory_order_relaxed);
         atomic_store_explicit(&mc->lastControlGcCpuNs, 10000000ULL,
                               memory_order_relaxed);
@@ -20175,8 +20182,13 @@ void test_direct_buffer_pool_external_pressure_and_fast_pin(void) {
         // advances window and folds ALL 2.5 ms CPU without spiking > 50 pm.
         atomic_store_explicit(&mc->gcCpuTimeNs, 12500000ULL,
                               memory_order_release);
-        HelixMemoryControl_OnGcCycleEnd(heap, false, t0 + 99500000ULL,
-                                        t0 + 100000000ULL, 8U);
+        // A report that a background collection makes at the same time shuts
+        // this one out, so repeat it until it counts.
+        for (uint32_t i = 0U;
+             i < 100000U && atomic_load(&mc->lastControlWallNs) == t0; i++) {
+            HelixMemoryControl_OnGcCycleEnd(heap, false, t0 + 99500000ULL,
+                                            t0 + 100000000ULL, 8U);
+        }
         assert(atomic_load_explicit(&mc->lastControlWallNs,
                                     memory_order_relaxed) == t0 + 100000000ULL);
         assert(atomic_load_explicit(&mc->gcCpuIntensityPermille,
@@ -20473,4 +20485,134 @@ void test_direct_page_store_3tier_simd_and_purge(void) {
     (void)scalanative_direct_memory_purge_idle(true);
     printf("  [Test 147] PASS (3-tier DirectPageStore, 17-class SIMD/NT zero, "
            "cross-thread abandon, OS purge & MaxDirectMemorySize OK)\n");
+}
+
+typedef struct {
+    ObjectHeader header;
+    void *rawPtr;
+} T148BoxedPtr;
+
+static int32_t t148BoxedPtrOffsets[] = {
+    LAST_FIELD_OFFSET,
+    (int32_t)offsetof(T148BoxedPtr, rawPtr),
+    LAST_FIELD_OFFSET,
+};
+
+#define T148_MASK ((uintptr_t)0x5A5AA5A55A5AA5A5ULL)
+#define T148_BYTES 1024U
+
+// Leaves a box with the address of a byte of a pinned array in `*root`, and
+// nothing of either in the caller's frame.
+static NOINLINE void t148Setup(Rtti *boxRtti, void **root,
+                               volatile uintptr_t *maskedArray) {
+    void *array = scalanative_GC_helix_alloc_array_1(byteArrayRtti, T148_BYTES);
+    assert(array != NULL);
+    uint8_t *bytes = (uint8_t *)((ArrayHeader *)array + 1);
+    memset(bytes, 0x5C, T148_BYTES);
+    assert(scalanative_GC_helix_pin_raw_ptr(array) == array);
+    T148BoxedPtr *box = (T148BoxedPtr *)HelixHeap_AllocRawPtrBox(
+        &helixHeap, boxRtti, sizeof(T148BoxedPtr));
+    assert(box != NULL);
+    box->rawPtr = bytes + 100;
+    *root = box;
+    *maskedArray = (uintptr_t)array ^ T148_MASK;
+}
+
+static NOINLINE void t148Check(void *const *root) {
+    const uint8_t *bytes =
+        (const uint8_t *)((const T148BoxedPtr *)*root)->rawPtr - 100;
+    for (uint32_t i = 0U; i < T148_BYTES; i++)
+        assert(bytes[i] == 0x5C);
+}
+
+// Another thread can drop the pin for a call while the pause runs. So a root
+// scan that finds only such a pin must still pin the region for the cycle.
+static NOINLINE void t148ScanWithCallPin(HelixHeap *heap) {
+    void *array = scalanative_GC_helix_alloc_array_1(byteArrayRtti, T148_BYTES);
+    assert(array != NULL);
+    const uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)array);
+    HelixRegion *region = &heap->regions[rIdx];
+    assert(HelixRegion_HasFlag(region, HELIX_REGION_FLAG_LEAF));
+    assert(atomic_load(&region->permanentPinCount) == 0U);
+
+    HelixRootScanCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.heap = heap;
+    ctx.committed = HelixHeap_CommittedRegions(heap);
+    ctx.filter = HELIX_ROOT_FILTER_YOUNG_ONLY;
+    ctx.pinRegions = true;
+    // One word, and enough of them for the scan that takes several at once.
+    word_t *words[64];
+    for (size_t i = 0U; i < 64U; i++)
+        words[i] = (word_t *)array;
+    const uint8_t savedPin = atomic_load(&region->cyclePinned);
+    HelixRegion_AddTransientPin(region);
+    for (size_t count = 1U; count <= 64U; count *= 64U) {
+        HelixRegion_ClearCyclePinMask(region, HELIX_CYCLE_PIN_YOUNG);
+        HelixRoots_ScanConservativeRange(&ctx, words, count, sizeof(word_t));
+        assert((atomic_load(&region->cyclePinned) & HELIX_CYCLE_PIN_YOUNG) !=
+               0U);
+    }
+    HelixRegion_ClearCyclePinMask(region, HELIX_CYCLE_PIN_YOUNG);
+    uint64_t *bits =
+        (uint64_t *)calloc((ctx.committed + 63U) / 64U, sizeof(uint64_t));
+    assert(bits != NULL);
+    HelixRoots_BuildReadOnlyYoungBits(heap, ctx.committed, bits);
+    assert((bits[rIdx >> 6] >> (rIdx & 63U)) & 1U);
+    free(bits);
+    HelixRegion_ReleaseTransientPin(region);
+    atomic_store(&region->cyclePinned, savedPin);
+}
+
+// Test 148: a Young collection takes back a pinned leaf region once it finds no
+// object in it alive. An address in a box is all that keeps this array.
+NOINLINE void test_raw_ptr_box_keeps_pinned_leaf_region(void) {
+    printf("[Test 148] Raw pointer in a box keeps a pinned leaf region...\n");
+    HelixHeap *heap = &helixHeap;
+    HelixCollector_CollectFullSTW(heap, true, false);
+#ifdef USES_COMPACT_CLASS_REF
+    Rtti *boxRtti = (Rtti *)(__scalanative_class_base + 0x1E00);
+#else
+    static Rtti boxRttiStorage;
+    Rtti *boxRtti = &boxRttiStorage;
+#endif
+    memset(boxRtti, 0, sizeof(Rtti));
+    boxRtti->rt.flags = RTTI_FLAG_HAS_CONSERVATIVE_FIELDS;
+    boxRtti->size = (int32_t)sizeof(T148BoxedPtr);
+    boxRtti->refFieldOffsets = t148BoxedPtrOffsets;
+
+    const bool wasActive =
+        atomic_exchange(&heap->youngLeafSegregationActive, true);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&heap->activeYoungPool);
+    HelixActivePool_ResetSlots(&heap->activeYoungLeafPool);
+
+    static void *t148Root = NULL;
+    HelixHeap_AddCustomRoots(heap, &t148Root, &t148Root + 1);
+    volatile uintptr_t maskedArray = 0U;
+    t148Setup(boxRtti, &t148Root, &maskedArray);
+    HelixRegion *region =
+        &heap->regions[HelixHeap_RegionIndex(heap, maskedArray ^ T148_MASK)];
+    assert(HelixRegion_HasFlag(region, HELIX_REGION_FLAG_LEAF));
+    for (int cycle = 0; cycle < 3; cycle++) {
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        t145ScrubStack();
+        HelixCollector_CollectYoung(heap, true);
+        assert(!HelixRegion_IsInactiveState(
+            (HelixRegionState)atomic_load(&region->state)));
+        t148Check(&t148Root);
+    }
+    t148Root = NULL;
+    HelixHeap_RemoveCustomRoots(heap, &t148Root, &t148Root + 1);
+
+    HelixCollector_CollectFullSTW(heap, true, false);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&heap->activeYoungLeafPool);
+    quiesceBgGcBegin();
+    t148ScanWithCallPin(heap);
+    quiesceBgGcEnd();
+    atomic_store(&heap->youngLeafSegregationActive, wasActive);
+    t145ScrubStack();
+    HelixCollector_CollectFullSTW(heap, true, false);
+    printf("  [Test 148] PASS\n");
 }

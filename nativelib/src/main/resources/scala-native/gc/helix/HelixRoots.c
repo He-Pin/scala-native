@@ -371,11 +371,7 @@ static void scanConservativeWord(HelixRootScanCtx *ctx, uintptr_t word) {
             }
             return;
         }
-        bool isLeafPermPin =
-            UNLIKELY(HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF) &&
-                     atomic_load_explicit(&r->permanentPinCount,
-                                          memory_order_relaxed) > 0U);
-        if (!isRawPtrRegion && !isLeafPermPin && HelixRegion_IsPinned(r)) {
+        if (!isRawPtrRegion && HelixRegion_StaysInYoungGc(r)) {
             if (g_fbMode == 1)
                 g_fbProf.fbPinnedSkip++;
             // Init-Young STW bulk-dirties every populated card of every pinned
@@ -398,10 +394,7 @@ static void scanConservativeWord(HelixRootScanCtx *ctx, uintptr_t word) {
             uintptr_t rTop =
                 atomic_load_explicit(&r->top, memory_order_relaxed);
             if (word < rTop) {
-                if ((atomic_load_explicit(&r->cyclePinned,
-                                          memory_order_relaxed) &
-                     HELIX_CYCLE_PIN_YOUNG) == 0U &&
-                    (isLeafPermPin || !HelixRegion_IsPinned(r))) {
+                if (!HelixRegion_StaysInYoungGc(r)) {
                     HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
                     ctx->youngPins++;
                 }
@@ -544,21 +537,13 @@ NO_SANITIZE void HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx,
                         }
                         continue;
                     }
-                    bool isLeafPermPin = UNLIKELY(
-                        HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF) &&
-                        atomic_load_explicit(&r->permanentPinCount,
-                                             memory_order_relaxed) > 0U);
-                    if (!isRawPtrRegion && !isLeafPermPin &&
-                        HelixRegion_IsPinned(r)) {
+                    if (!isRawPtrRegion && HelixRegion_StaysInYoungGc(r)) {
                         continue;
                     }
                     uintptr_t rTop =
                         atomic_load_explicit(&r->top, memory_order_relaxed);
                     if (val < rTop) {
-                        if ((atomic_load_explicit(&r->cyclePinned,
-                                                  memory_order_relaxed) &
-                             HELIX_CYCLE_PIN_YOUNG) == 0U &&
-                            (isLeafPermPin || !HelixRegion_IsPinned(r))) {
+                        if (!HelixRegion_StaysInYoungGc(r)) {
                             HelixRegion_SetCyclePinMask(r,
                                                         HELIX_CYCLE_PIN_YOUNG);
                             ctx->youngPins++;
@@ -596,20 +581,13 @@ NO_SANITIZE void HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx,
                 }
                 continue;
             }
-            bool isLeafPermPin =
-                UNLIKELY(HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF) &&
-                         atomic_load_explicit(&r->permanentPinCount,
-                                              memory_order_relaxed) > 0U);
-            if (!isRawPtrRegion && !isLeafPermPin && HelixRegion_IsPinned(r)) {
+            if (!isRawPtrRegion && HelixRegion_StaysInYoungGc(r)) {
                 continue;
             }
             uintptr_t rTop =
                 atomic_load_explicit(&r->top, memory_order_relaxed);
             if (val < rTop) {
-                if ((atomic_load_explicit(&r->cyclePinned,
-                                          memory_order_relaxed) &
-                     HELIX_CYCLE_PIN_YOUNG) == 0U &&
-                    (isLeafPermPin || !HelixRegion_IsPinned(r))) {
+                if (!HelixRegion_StaysInYoungGc(r)) {
                     HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
                     ctx->youngPins++;
                 }
@@ -3006,13 +2984,9 @@ void HelixRoots_BuildReadOnlyYoungBits(HelixHeap *heap, uint32_t committed,
                 HelixRegionState st = (HelixRegionState)atomic_load_explicit(
                     &rr->state, memory_order_relaxed);
                 bool isRaw = HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_RAW_PTR);
-                bool isLeafPermPin =
-                    HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_LEAF) &&
-                    atomic_load_explicit(&rr->permanentPinCount,
-                                         memory_order_relaxed) > 0U;
                 if (((st == HELIX_REGION_YOUNG ||
                       st == HELIX_REGION_YOUNG_SURVIVOR) &&
-                     (!HelixRegion_IsPinned(rr) || isRaw || isLeafPermPin)) ||
+                     (!HelixRegion_StaysInYoungGc(rr) || isRaw)) ||
                     (st == HELIX_REGION_OLD && isRaw)) {
                     outWord |= (1ULL << bit);
                 }
@@ -3026,13 +3000,9 @@ void HelixRoots_BuildReadOnlyYoungBits(HelixHeap *heap, uint32_t committed,
         HelixRegion *rr = &heap->regions[ri];
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
             &rr->state, memory_order_relaxed);
-        bool isLeafPermPin = HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_LEAF) &&
-                             atomic_load_explicit(&rr->permanentPinCount,
-                                                  memory_order_relaxed) > 0U;
         if (((st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) &&
-             (!HelixRegion_IsPinned(rr) ||
-              HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_RAW_PTR) ||
-              isLeafPermPin)) ||
+             (!HelixRegion_StaysInYoungGc(rr) ||
+              HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_RAW_PTR))) ||
             (st == HELIX_REGION_OLD &&
              HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_RAW_PTR))) {
             youngBits[ri >> 6] |= (1ULL << (ri & 63u));
@@ -3435,22 +3405,17 @@ static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
         if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR) {
             return;
         }
-        // The pause frees a leaf region that only its permanent pins hold in
-        // place once nothing in it is found live, and the relocation below
-        // leaves pinned regions out. So tell the pause that a frame needs this
-        // one, the same way the conservative scan does.
-        if (UNLIKELY(HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF) &&
-                     atomic_load_explicit(&r->permanentPinCount,
-                                          memory_order_relaxed) > 0U)) {
-            if (lookupWord <
-                    atomic_load_explicit(&r->top, memory_order_relaxed) &&
-                (atomic_load_explicit(&r->cyclePinned, memory_order_relaxed) &
-                 HELIX_CYCLE_PIN_YOUNG) == 0U) {
-                HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
-            }
+        if (HelixRegion_StaysInYoungGc(r)) {
             return;
         }
-        if (HelixRegion_IsPinned(r)) {
+        // Any other pin says that the object must not move, but not that the
+        // region is still there after the pause. So pin it for the cycle, the
+        // same way the conservative scan does.
+        if (UNLIKELY(HelixRegion_IsPinned(r))) {
+            if (lookupWord <
+                atomic_load_explicit(&r->top, memory_order_relaxed)) {
+                HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
+            }
             return;
         }
     } else if (ctx->filter == HELIX_ROOT_FILTER_OLD_GROUP) {
