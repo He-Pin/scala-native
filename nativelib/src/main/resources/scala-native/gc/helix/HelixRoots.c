@@ -98,7 +98,7 @@ static void scanConservativeWord(HelixRootScanCtx *ctx, uintptr_t word) {
         if (st != HELIX_REGION_OLD ||
             atomic_load_explicit(&r->groupId, memory_order_relaxed) !=
                 ctx->filterGroupId ||
-            HelixRegion_IsPinned(r)) {
+            HelixRegion_StaysInOldGroup(r)) {
             return;
         }
         if (ctx->pinRegions && ctx->onRoot == NULL) {
@@ -296,7 +296,7 @@ NO_SANITIZE void HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx,
                 if (st != HELIX_REGION_OLD ||
                     atomic_load_explicit(&r->groupId, memory_order_relaxed) !=
                         targetGroupId ||
-                    HelixRegion_IsPinned(r)) {
+                    HelixRegion_StaysInOldGroup(r)) {
                     continue;
                 }
                 uintptr_t rTop =
@@ -783,7 +783,7 @@ bool HelixRoots_BuildReadOnlyOldGroupBits(HelixHeap *heap, uint32_t committed,
                         atomic_load_explicit(&rk->groupId,
                                              memory_order_relaxed) ==
                             filterGroupId &&
-                        !HelixRegion_IsPinned(rk)) {
+                        !HelixRegion_StaysInOldGroup(rk)) {
                         uint32_t idx = ri + k;
                         groupBits[idx >> 6] |= (1ULL << (idx & 63u));
                         anyBit |= 1ULL;
@@ -811,7 +811,7 @@ bool HelixRoots_BuildReadOnlyOldGroupBits(HelixHeap *heap, uint32_t committed,
                         atomic_load_explicit(&rr->groupId,
                                              memory_order_relaxed) ==
                             filterGroupId &&
-                        !HelixRegion_IsPinned(rr)) {
+                        !HelixRegion_StaysInOldGroup(rr)) {
                         groupBits[w] |= (1ULL << bit);
                         anyBit |= 1ULL;
                     }
@@ -838,7 +838,7 @@ bool HelixRoots_BuildReadOnlyOldGroupBits(HelixHeap *heap, uint32_t committed,
                 (st == HELIX_REGION_OLD &&
                  atomic_load_explicit(&rr->groupId, memory_order_relaxed) ==
                      filterGroupId &&
-                 !HelixRegion_IsPinned(rr));
+                 !HelixRegion_StaysInOldGroup(rr));
             if (isRaw || inGrp) {
                 wordBits |= (1ULL << b);
             }
