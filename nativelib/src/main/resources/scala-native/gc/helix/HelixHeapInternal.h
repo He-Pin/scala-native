@@ -249,6 +249,17 @@ static inline void helixUpdateRegionBitmaps(HelixHeap *heap, uint32_t id,
                                       memory_order_acq_rel);
         }
     }
+    if (LIKELY(heap->youngEagerLeafBitmap != NULL)) {
+        bool isYoungEager = !HelixRegion_IsInactiveState(st) &&
+                            (regionFlags & HELIX_REGION_FLAG_YOUNG_EAGER) != 0U;
+        if (isYoungEager) {
+            atomic_fetch_or_explicit(&heap->youngEagerLeafBitmap[w], bit,
+                                     memory_order_acq_rel);
+        } else {
+            atomic_fetch_and_explicit(&heap->youngEagerLeafBitmap[w], ~bit,
+                                      memory_order_acq_rel);
+        }
+    }
 }
 
 static inline void helixMarkRawPtrRegionBitmap(HelixHeap *heap, uint32_t id) {
@@ -461,8 +472,11 @@ HELIX_INTERNAL bool helix_holdFreeRegionSTW(HelixHeap *heap, uint32_t regionId);
 HELIX_INTERNAL void helix_releaseHeldFreeRegionSTW(HelixHeap *heap,
                                                    uint32_t regionId);
 
-// Allocation stall backoff helper (HelixAlloc.c).
+// Allocation stall backoff helpers (HelixAlloc.c).
 HELIX_INTERNAL void helix_waitBgProgressSlice(HelixHeap *heap, uint64_t waitNs);
+HELIX_INTERNAL void helix_waitBgProgressSliceForSpan(HelixHeap *heap,
+                                                     uint64_t waitNs,
+                                                     uint32_t minRegionsNeeded);
 
 // Strict 64-bit unsigned integer env parser (HelixHeap.c).
 HELIX_INTERNAL uint64_t helix_parseUint64EnvOrDefault(const char *envName,

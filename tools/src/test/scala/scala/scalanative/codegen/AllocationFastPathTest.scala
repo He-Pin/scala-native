@@ -7,7 +7,7 @@ import org.junit.Assert._
 import org.junit.Assume._
 import org.junit.Test
 
-import scala.scalanative.build.{Discover, GC, Mode, NativeConfig}
+import scala.scalanative.build.{BuildTarget, Discover, GC, Mode, NativeConfig}
 
 class AllocationFastPathTest extends CodeGenSpec {
 
@@ -690,6 +690,58 @@ class AllocationFastPathTest extends CodeGenSpec {
           )
         }
       } finally IO.deleteRecursive(outDir)
+    }
+  }
+
+  @Test def helixInlineTlabUsesLocalExecOnlyForElfApplication(): Unit = {
+    def declFor(triple: String, target: BuildTarget): String = {
+      val module = helixIr(
+        _.withTargetTriple(triple).withBuildTarget(target)
+      )
+      assumeTrue("clang without llvm.threadlocal.address", threadLocalAddress)
+      module.linesIterator
+        .find(_.contains("@\"helixCurrentTlab_storage\" = external"))
+        .getOrElse(
+          throw new AssertionError(
+            s"Missing helixCurrentTlab_storage declaration for $triple ($target)"
+          )
+        )
+    }
+
+    // Positive: ELF main executables emit explicit `thread_local(localexec)` so
+    // inline TLAB loads avoid GOT / `__tls_get_addr` across Clang versions.
+    for (triple <- Seq(
+          "x86_64-unknown-linux-gnu",
+          "aarch64-unknown-linux-gnu",
+          "x86_64-unknown-linux-musl",
+          "x86_64-unknown-freebsd14.0",
+          "x86_64-unknown-openbsd7.5",
+          "x86_64-unknown-netbsd10.0"
+        )) {
+      val decl = declFor(triple, BuildTarget.application)
+      assertEquals(
+        s"Expected localexec TLS for ELF application $triple",
+        "@\"helixCurrentTlab_storage\" = external hidden thread_local(localexec) global ptr",
+        decl
+      )
+    }
+
+    // Negative: dynamic/static libraries (may be linked into a DSO) and
+    // non-ELF / Android (`emulated-tls`) targets MUST keep `GeneralDynamic`.
+    for ((triple, target) <- Seq(
+          ("x86_64-unknown-linux-gnu", BuildTarget.libraryDynamic),
+          ("x86_64-unknown-linux-gnu", BuildTarget.libraryStatic),
+          ("aarch64-unknown-linux-gnu", BuildTarget.libraryDynamic),
+          ("aarch64-unknown-linux-android", BuildTarget.application),
+          ("arm64-apple-macosx14.0.0", BuildTarget.application),
+          ("x86_64-pc-windows-msvc", BuildTarget.application)
+        )) {
+      val decl = declFor(triple, target)
+      assertEquals(
+        s"Expected general-dynamic TLS for $triple ($target)",
+        "@\"helixCurrentTlab_storage\" = external hidden thread_local global ptr",
+        decl
+      )
     }
   }
 }

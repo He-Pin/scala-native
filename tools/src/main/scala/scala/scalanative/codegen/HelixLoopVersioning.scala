@@ -95,8 +95,14 @@ private[scalanative] object HelixLoopVersioning {
 
   private final case class AffineRceArraySpec(
       arr: nir.Val.Local,
+      invBaseOpt: Option[nir.Val.Local],
       minOffset: Int,
       maxOffset: Int
+  )
+
+  private final case class AffineIndexExpr(
+      invBaseOpt: Option[nir.Val.Local],
+      constOffset: Int
   )
 
   private final case class HoistedFieldSpec(
@@ -145,7 +151,7 @@ private[scalanative] object HelixLoopVersioning {
       hasMustNotEvac: Boolean,
       hasMustNotMarking: Boolean,
       fastIdxParamOpt: Option[nir.Local],
-      rceArrayOffsetRanges: Map[nir.Local, (Int, Int)],
+      rceArrayOffsetRanges: Map[(nir.Local, Option[nir.Local]), (Int, Int)],
       insts: Seq[nir.Inst]
   )
 
@@ -867,79 +873,164 @@ private[scalanative] object HelixLoopVersioning {
               buf.bin(nir.Bin.Iadd, nir.Type.Long, floor64, nir.Val.Long(1L), nir.Next.None)
             }
 
+          val arrLenCache = mutable.Map.empty[nir.Local, nir.Val]
+          val arrLen64Cache = mutable.Map.empty[nir.Local, nir.Val]
+          val base64Cache = mutable.Map.empty[nir.Local, nir.Val]
+          var exclBound64Opt: Option[nir.Val] = None
+          var curIdx64Opt: Option[nir.Val] = None
+
+          def getExclBound64(): nir.Val =
+            exclBound64Opt.getOrElse {
+              val v = buf.conv(nir.Conv.Sext, nir.Type.Long, exclBound, nir.Next.None)
+              exclBound64Opt = Some(v)
+              v
+            }
+
+          def getCurIdx64(): nir.Val =
+            curIdx64Opt.getOrElse {
+              val v = buf.conv(nir.Conv.Sext, nir.Type.Long, curIdx, nir.Next.None)
+              curIdx64Opt = Some(v)
+              v
+            }
+
           var aIdx = 0
           while (aIdx < rceArrays.size) {
             val rceSpec = rceArrays(aIdx)
             val arrLocal = rceSpec.arr
-            val lenCheckL = fresh()
             val passNextL =
               if (aIdx + 1 < rceArrays.size) fresh() else fastLaunchL
-            markFastBlock(lenCheckL)
             markFastBlock(passNextL)
-            val nonNull = buf.comp(
-              nir.Comp.Ine,
-              arrLocal.ty,
-              arrLocal,
-              nir.Val.Null,
-              nir.Next.None
-            )
-            buf.branch(nonNull, nir.Next.Label(lenCheckL, Nil), slowFallbackNext)
 
-            buf.label(lenCheckL, Nil)
-            val okLo =
-              if (step > 0 && rceSpec.minOffset == 0) {
-                buf.comp(nir.Comp.Sge, nir.Type.Int, curIdx, nir.Val.Int(0), nir.Next.None)
-              } else {
+            val arrLen: nir.Val = arrLenCache.get(arrLocal.id) match {
+              case Some(existingLen) =>
+                existingLen
+              case None =>
+                val lenCheckL = fresh()
+                markFastBlock(lenCheckL)
+                val nonNull = buf.comp(
+                  nir.Comp.Ine,
+                  arrLocal.ty,
+                  arrLocal,
+                  nir.Val.Null,
+                  nir.Next.None
+                )
+                buf.branch(nonNull, nir.Next.Label(lenCheckL, Nil), slowFallbackNext)
+                buf.label(lenCheckL, Nil)
+                val loadedLen = buf.let(nir.Op.Arraylength(arrLocal), nir.Next.None)
+                arrLenCache(arrLocal.id) = loadedLen
+                loadedLen
+            }
+
+            def getArrLen64(): nir.Val =
+              arrLen64Cache.getOrElseUpdate(
+                arrLocal.id,
+                buf.conv(nir.Conv.Sext, nir.Type.Long, arrLen, nir.Next.None)
+              )
+
+            val (okLo, okHi) = rceSpec.invBaseOpt match {
+              case None =>
+                val lo =
+                  if (step > 0 && rceSpec.minOffset == 0) {
+                    buf.comp(nir.Comp.Sge, nir.Type.Int, curIdx, nir.Val.Int(0), nir.Next.None)
+                  } else {
+                    val reqLo64 =
+                      if (rceSpec.minOffset == 0) minIdx64
+                      else
+                        buf.bin(
+                          nir.Bin.Iadd,
+                          nir.Type.Long,
+                          minIdx64,
+                          nir.Val.Long(rceSpec.minOffset.toLong),
+                          nir.Next.None
+                        )
+                    buf.comp(nir.Comp.Sge, nir.Type.Long, reqLo64, nir.Val.Long(0L), nir.Next.None)
+                  }
+                val hi =
+                  if (step > 0) {
+                    if (rceSpec.maxOffset == 0) {
+                      buf.comp(nir.Comp.Sle, nir.Type.Int, exclBound, arrLen, nir.Next.None)
+                    } else {
+                      val reqEnd64 = buf.bin(
+                        nir.Bin.Iadd,
+                        nir.Type.Long,
+                        getExclBound64(),
+                        nir.Val.Long(rceSpec.maxOffset.toLong),
+                        nir.Next.None
+                      )
+                      buf.comp(nir.Comp.Sle, nir.Type.Long, reqEnd64, getArrLen64(), nir.Next.None)
+                    }
+                  } else {
+                    if (rceSpec.maxOffset == 0) {
+                      buf.comp(nir.Comp.Slt, nir.Type.Int, curIdx, arrLen, nir.Next.None)
+                    } else {
+                      val reqMax64 = buf.bin(
+                        nir.Bin.Iadd,
+                        nir.Type.Long,
+                        getCurIdx64(),
+                        nir.Val.Long(rceSpec.maxOffset.toLong),
+                        nir.Next.None
+                      )
+                      buf.comp(nir.Comp.Slt, nir.Type.Long, reqMax64, getArrLen64(), nir.Next.None)
+                    }
+                  }
+                (lo, hi)
+
+              case Some(baseLocal) =>
+                // 64-bit widened interval guard (`universal_interval_invbase_affine_rce_bitvec_sound`):
+                // `sext(invBase) + sext(idx) + constOff` lies within `[-4.3e9, +4.3e9]`,
+                // so zero 64-bit overflow is possible and `[0, arrLen)` precludes 32-bit
+                // wraparound even when intermediate `Int32` additions wrap.
+                val base64 = base64Cache.getOrElseUpdate(
+                  baseLocal.id,
+                  buf.conv(nir.Conv.Sext, nir.Type.Long, baseLocal, nir.Next.None)
+                )
+                val loBase64 =
+                  buf.bin(nir.Bin.Iadd, nir.Type.Long, minIdx64, base64, nir.Next.None)
                 val reqLo64 =
-                  if (rceSpec.minOffset == 0) minIdx64
+                  if (rceSpec.minOffset == 0) loBase64
                   else
                     buf.bin(
                       nir.Bin.Iadd,
                       nir.Type.Long,
-                      minIdx64,
+                      loBase64,
                       nir.Val.Long(rceSpec.minOffset.toLong),
                       nir.Next.None
                     )
-                buf.comp(nir.Comp.Sge, nir.Type.Long, reqLo64, nir.Val.Long(0L), nir.Next.None)
-              }
+                val lo =
+                  buf.comp(nir.Comp.Sge, nir.Type.Long, reqLo64, nir.Val.Long(0L), nir.Next.None)
+                val hi =
+                  if (step > 0) {
+                    val hiBase64 =
+                      buf.bin(nir.Bin.Iadd, nir.Type.Long, getExclBound64(), base64, nir.Next.None)
+                    val reqEnd64 =
+                      if (rceSpec.maxOffset == 0) hiBase64
+                      else
+                        buf.bin(
+                          nir.Bin.Iadd,
+                          nir.Type.Long,
+                          hiBase64,
+                          nir.Val.Long(rceSpec.maxOffset.toLong),
+                          nir.Next.None
+                        )
+                    buf.comp(nir.Comp.Sle, nir.Type.Long, reqEnd64, getArrLen64(), nir.Next.None)
+                  } else {
+                    val hiBase64 =
+                      buf.bin(nir.Bin.Iadd, nir.Type.Long, getCurIdx64(), base64, nir.Next.None)
+                    val reqMax64 =
+                      if (rceSpec.maxOffset == 0) hiBase64
+                      else
+                        buf.bin(
+                          nir.Bin.Iadd,
+                          nir.Type.Long,
+                          hiBase64,
+                          nir.Val.Long(rceSpec.maxOffset.toLong),
+                          nir.Next.None
+                        )
+                    buf.comp(nir.Comp.Slt, nir.Type.Long, reqMax64, getArrLen64(), nir.Next.None)
+                  }
+                (lo, hi)
+            }
 
-            val arrLen = buf.let(nir.Op.Arraylength(arrLocal), nir.Next.None)
-            val okHi =
-              if (step > 0) {
-                if (rceSpec.maxOffset == 0) {
-                  buf.comp(nir.Comp.Sle, nir.Type.Int, exclBound, arrLen, nir.Next.None)
-                } else {
-                  val end64 =
-                    buf.conv(nir.Conv.Sext, nir.Type.Long, exclBound, nir.Next.None)
-                  val reqEnd64 = buf.bin(
-                    nir.Bin.Iadd,
-                    nir.Type.Long,
-                    end64,
-                    nir.Val.Long(rceSpec.maxOffset.toLong),
-                    nir.Next.None
-                  )
-                  val len64 =
-                    buf.conv(nir.Conv.Sext, nir.Type.Long, arrLen, nir.Next.None)
-                  buf.comp(nir.Comp.Sle, nir.Type.Long, reqEnd64, len64, nir.Next.None)
-                }
-              } else {
-                if (rceSpec.maxOffset == 0) {
-                  buf.comp(nir.Comp.Slt, nir.Type.Int, curIdx, arrLen, nir.Next.None)
-                } else {
-                  val maxIdx64 =
-                    buf.conv(nir.Conv.Sext, nir.Type.Long, curIdx, nir.Next.None)
-                  val reqMax64 = buf.bin(
-                    nir.Bin.Iadd,
-                    nir.Type.Long,
-                    maxIdx64,
-                    nir.Val.Long(rceSpec.maxOffset.toLong),
-                    nir.Next.None
-                  )
-                  val len64 =
-                    buf.conv(nir.Conv.Sext, nir.Type.Long, arrLen, nir.Next.None)
-                  buf.comp(nir.Comp.Slt, nir.Type.Long, reqMax64, len64, nir.Next.None)
-                }
-              }
             val okBoth =
               buf.bin(nir.Bin.And, nir.Type.Bool, okLo, okHi, nir.Next.None)
             buf.branch(okBoth, nir.Next.Label(passNextL, Nil), slowFallbackNext)
@@ -1066,7 +1157,9 @@ private[scalanative] object HelixLoopVersioning {
           (hasYieldPoints || plan.needsAnyBarrierGate || plan.countedOpt.get.rceArrays.nonEmpty || plan.hoistedFields.nonEmpty)) {
         val spec = plan.countedOpt.get
         val rceOffsetMap =
-          spec.rceArrays.map(a => a.arr.id -> ((a.minOffset, a.maxOffset))).toMap
+          spec.rceArrays
+            .map(a => (a.arr.id, a.invBaseOpt.map(_.id)) -> ((a.minOffset, a.maxOffset)))
+            .toMap
         if (hasYieldPoints) {
           // -------------------------------------------------------------------
           // Modes 1 & 3a: Multithreaded Counted Strip-Mined Loop (1024 iters/strip)
@@ -1216,8 +1309,13 @@ private[scalanative] object HelixLoopVersioning {
               fastEntryNext = nir.Next.Label(fastHeaderId, outerParams)
             )
 
+            // PITFALL: Unsigned `Ult` strip compare is ONLY valid when an unbased RCE
+            // guard (`invBaseOpt.isEmpty && minOffset <= 0`) proves `curIdx >= 0`.
+            // With a positive `invBase`, `curIdx` can be negative while
+            // `invBase + curIdx >= 0` (Lean 4 Counterexample 10d).
             val canUseUnsignedAscComp =
-              spec.step == 1 && spec.rceArrays.exists(_.minOffset <= 0)
+              spec.step == 1 &&
+                spec.rceArrays.exists(a => a.invBaseOpt.isEmpty && a.minOffset <= 0)
 
             val fastInsts = emitClonedLoopBlocks(
               blockIdMap = fastBMap,
@@ -1739,51 +1837,139 @@ private[scalanative] object HelixLoopVersioning {
     }
   }
 
-  private def buildAffineIndexOffsetMap(
+  private def buildAffineIndexExprMap(
       insts: Iterable[nir.Inst],
       copyRoot: nir.Local => nir.Local,
-      targetIdxRoot: nir.Local
-  ): nir.Val => Option[Int] = {
-    val offsetByLocal = mutable.Map.empty[nir.Local, Int]
-    insts.foreach {
-      case nir.Inst.Let(
-            id,
-            nir.Op.Bin(binOp @ (nir.Bin.Iadd | nir.Bin.Isub), nir.Type.Int, l, r),
-            nir.Next.None
-          ) =>
-        val offOpt =
-          if (binOp == nir.Bin.Iadd) {
-            (l, r) match {
-              case (nir.Val.Local(lid, nir.Type.Int), nir.Val.Int(c))
-                  if c >= -MaxAffineIndexOffset && c <= MaxAffineIndexOffset && copyRoot(lid) == targetIdxRoot =>
-                Some(c)
-              case (nir.Val.Int(c), nir.Val.Local(rid, nir.Type.Int))
-                  if c >= -MaxAffineIndexOffset && c <= MaxAffineIndexOffset && copyRoot(rid) == targetIdxRoot =>
-                Some(c)
-              case _ =>
-                None
+      targetIdxRoot: nir.Local,
+      loopDefinedIds: Set[nir.Local],
+      hoistedByLoadId: Map[nir.Local, nir.Val.Local]
+  ): nir.Val => Option[AffineIndexExpr] = {
+    val exprByLocal = mutable.Map.empty[nir.Local, AffineIndexExpr]
+    val invShiftByLocal = mutable.Map.empty[nir.Local, (nir.Val.Local, Int)]
+
+    def inOffsetBounds(off: Long): Boolean =
+      off >= -MaxAffineIndexOffset.toLong && off <= MaxAffineIndexOffset.toLong
+
+    def resolveInvBase(v: nir.Val): Option[(nir.Val.Local, Int)] = v match {
+      case loc @ nir.Val.Local(id, nir.Type.Int) =>
+        val root = copyRoot(id)
+        if (root == targetIdxRoot) None
+        else if (!loopDefinedIds.contains(root)) {
+          val canon = if (root == id) loc else nir.Val.Local(root, nir.Type.Int)
+          Some((canon, 0))
+        } else {
+          hoistedByLoadId
+            .get(root)
+            .filter(_.ty == nir.Type.Int)
+            .map(h => (h, 0))
+            .orElse(invShiftByLocal.get(root).orElse(invShiftByLocal.get(id)))
+        }
+      case _ => None
+    }
+
+    def lookupExpr(v: nir.Val): Option[AffineIndexExpr] = v match {
+      case nir.Val.Local(id, nir.Type.Int) =>
+        val root = copyRoot(id)
+        if (root == targetIdxRoot) Some(AffineIndexExpr(None, 0))
+        else exprByLocal.get(root).orElse(exprByLocal.get(id))
+      case _ => None
+    }
+
+    def tryCombine(binOp: nir.Bin, l: nir.Val, r: nir.Val): Option[AffineIndexExpr] =
+      if (binOp == nir.Bin.Iadd) {
+        (l, r) match {
+          case (lv, nir.Val.Int(c)) =>
+            lookupExpr(lv).flatMap { e =>
+              val off = e.constOffset.toLong + c.toLong
+              if (inOffsetBounds(off)) Some(e.copy(constOffset = off.toInt)) else None
             }
-          } else {
-            (l, r) match {
-              case (nir.Val.Local(lid, nir.Type.Int), nir.Val.Int(c))
-                  if c >= -MaxAffineIndexOffset && c <= MaxAffineIndexOffset && copyRoot(lid) == targetIdxRoot =>
-                Some(-c)
+          case (nir.Val.Int(c), rv) =>
+            lookupExpr(rv).flatMap { e =>
+              val off = e.constOffset.toLong + c.toLong
+              if (inOffsetBounds(off)) Some(e.copy(constOffset = off.toInt)) else None
+            }
+          case (lv, rv) =>
+            (lookupExpr(lv), resolveInvBase(rv)) match {
+              case (Some(e), Some((base, baseOff))) if e.invBaseOpt.isEmpty =>
+                val off = e.constOffset.toLong + baseOff.toLong
+                if (inOffsetBounds(off)) Some(AffineIndexExpr(Some(base), off.toInt)) else None
               case _ =>
-                None
+                (resolveInvBase(lv), lookupExpr(rv)) match {
+                  case (Some((base, baseOff)), Some(e)) if e.invBaseOpt.isEmpty =>
+                    val off = e.constOffset.toLong + baseOff.toLong
+                    if (inOffsetBounds(off)) Some(AffineIndexExpr(Some(base), off.toInt)) else None
+                  case _ => None
+                }
+            }
+        }
+      } else {
+        // Isub: only `(expr) - const` preserves the +1 direction on `idx`.
+        (l, r) match {
+          case (lv, nir.Val.Int(c)) =>
+            lookupExpr(lv).flatMap { e =>
+              val off = e.constOffset.toLong - c.toLong
+              if (inOffsetBounds(off)) Some(e.copy(constOffset = off.toInt)) else None
+            }
+          case _ => None
+        }
+      }
+
+    def tryInvShift(binOp: nir.Bin, l: nir.Val, r: nir.Val): Option[(nir.Val.Local, Int)] =
+      if (binOp == nir.Bin.Iadd) {
+        (l, r) match {
+          case (lv, nir.Val.Int(c)) =>
+            resolveInvBase(lv).flatMap {
+              case (b, off0) =>
+                val off = off0.toLong + c.toLong
+                if (inOffsetBounds(off)) Some((b, off.toInt)) else None
+            }
+          case (nir.Val.Int(c), rv) =>
+            resolveInvBase(rv).flatMap {
+              case (b, off0) =>
+                val off = off0.toLong + c.toLong
+                if (inOffsetBounds(off)) Some((b, off.toInt)) else None
+            }
+          case _ => None
+        }
+      } else {
+        (l, r) match {
+          case (lv, nir.Val.Int(c)) =>
+            resolveInvBase(lv).flatMap {
+              case (b, off0) =>
+                val off = off0.toLong - c.toLong
+                if (inOffsetBounds(off)) Some((b, off.toInt)) else None
+            }
+          case _ => None
+        }
+      }
+
+    var changed = true
+    var rounds = 0
+    while (changed && rounds < 3) {
+      changed = false
+      rounds += 1
+      insts.foreach {
+        case nir.Inst.Let(
+              id,
+              nir.Op.Bin(binOp @ (nir.Bin.Iadd | nir.Bin.Isub), nir.Type.Int, l, r),
+              nir.Next.None
+            ) =>
+          if (!exprByLocal.contains(id)) {
+            tryCombine(binOp, l, r).foreach { expr =>
+              exprByLocal(id) = expr
+              changed = true
             }
           }
-        offOpt.foreach(c => offsetByLocal(id) = c)
-      case _ => ()
-    }
-    (v: nir.Val) =>
-      v match {
-        case nir.Val.Local(iId, nir.Type.Int) =>
-          val r = copyRoot(iId)
-          if (r == targetIdxRoot) Some(0)
-          else offsetByLocal.get(r).orElse(offsetByLocal.get(iId))
-        case _ =>
-          None
+          if (!exprByLocal.contains(id) && !invShiftByLocal.contains(id)) {
+            tryInvShift(binOp, l, r).foreach { shift =>
+              invShiftByLocal(id) = shift
+              changed = true
+            }
+          }
+        case _ => ()
       }
+    }
+    lookupExpr
   }
 
   private sealed trait CountedCmpKind
@@ -2164,18 +2350,27 @@ private[scalanative] object HelixLoopVersioning {
     val (idxId, idxPos, boundVal, step, isInclusive, isIneExit) = matchedOpt.get
     val idxParam = header.params(idxPos)
 
-    // Collect loop-invariant arrays indexed by `idxParam + c` (`-1024 <= c <= 1024`) across
-    // `Arrayload` and `Arraystore` for pre-strip non-throwing 64-bit widened interval RCE.
+    // Collect loop-invariant arrays indexed by `idxParam + c` or `invBase + idxParam + c`
+    // (`-1024 <= c <= 1024`, where `invBase` is a loop-invariant or hoisted `Int` local)
+    // across `Arrayload` and `Arraystore` for pre-strip non-throwing 64-bit widened interval RCE.
+    // Keyed by `(arr.id, invBaseOpt.map(_.id))` so slice copies (`dst(dstOff + i) = src(srcOff + i)`)
+    // and same-array two-base shifts (`buf(dstOff + i) = buf(srcOff + i)`) eliminate BOTH bounds checks.
     // To preserve LLVM `LoopVectorize` dual-`movdqu` SIMD on read-read stencils (`arr(i) eq arr(i + 1)`)
     // without triggering LLVM `LoopLoadElimination` `FirstOrderRecurrence` `shufps` chains:
     //   - Single uniform offset `{c}` (`-1024 <= c <= 1024`): RCE `[c, c]`.
-    //   - Load+store shift (`< 2` `Arrayload`s on `arr`, e.g. `arr(i) = arr(i - 1)`): RCE `[min, max]`.
+    //   - Load+store shift (`< 2` `Arrayload`s on key, e.g. `arr(i) = arr(i - 1)`): RCE `[min, max]`.
     //   - Multi-load read-read stencil (`>= 2` `Arrayload`s at distinct offsets containing `0`): RCE `[0, 0]`.
-    val affineOffsetOf =
-      buildAffineIndexOffsetMap(bodyBlocks.flatMap(_.insts), copyRoot, idxId)
-    val rceOrder = mutable.ArrayBuffer.empty[nir.Val.Local]
-    val rceOffsetsById = mutable.Map.empty[nir.Local, mutable.Set[Int]]
-    val rceLoadCountById = mutable.Map.empty[nir.Local, Int]
+    val affineExprOf =
+      buildAffineIndexExprMap(
+        bodyBlocks.flatMap(_.insts),
+        copyRoot,
+        idxId,
+        loopDefinedIds.toSet,
+        hoistedByLoadId
+      )
+    val rceOrder = mutable.ArrayBuffer.empty[(nir.Val.Local, Option[nir.Val.Local])]
+    val rceOffsetsByKey = mutable.Map.empty[(nir.Local, Option[nir.Local]), mutable.Set[Int]]
+    val rceLoadCountByKey = mutable.Map.empty[(nir.Local, Option[nir.Local]), Int]
 
     def recordRceAccess(arrVal: nir.Val, idxVal: nir.Val, isLoad: Boolean): Unit =
       arrVal match {
@@ -2191,18 +2386,19 @@ private[scalanative] object HelixLoopVersioning {
               hoistedByLoadId.get(canonArrId)
             }
           rceLocalOpt.foreach { canonLocal =>
-            affineOffsetOf(idxVal).foreach { off =>
-              rceOffsetsById.get(canonLocal.id) match {
+            affineExprOf(idxVal).foreach { expr =>
+              val key = (canonLocal.id, expr.invBaseOpt.map(_.id))
+              rceOffsetsByKey.get(key) match {
                 case Some(offs) =>
-                  offs += off
+                  offs += expr.constOffset
                   if (isLoad) {
-                    rceLoadCountById(canonLocal.id) = rceLoadCountById.getOrElse(canonLocal.id, 0) + 1
+                    rceLoadCountByKey(key) = rceLoadCountByKey.getOrElse(key, 0) + 1
                   }
                 case None =>
                   if (rceOrder.size < MaxRceArraysPerLoop) {
-                    rceOrder += canonLocal
-                    rceOffsetsById(canonLocal.id) = mutable.Set(off)
-                    if (isLoad) rceLoadCountById(canonLocal.id) = 1
+                    rceOrder += ((canonLocal, expr.invBaseOpt))
+                    rceOffsetsByKey(key) = mutable.Set(expr.constOffset)
+                    if (isLoad) rceLoadCountByKey(key) = 1
                   }
               }
             }
@@ -2220,13 +2416,15 @@ private[scalanative] object HelixLoopVersioning {
       }
     }
 
-    val rceSpecs = rceOrder.flatMap { a =>
-      val offs = rceOffsetsById(a.id)
-      val loadCnt = rceLoadCountById.getOrElse(a.id, 0)
-      if (offs.size == 1) Some(AffineRceArraySpec(a, offs.head, offs.head))
-      else if (loadCnt < 2) Some(AffineRceArraySpec(a, offs.min, offs.max))
-      else if (offs.contains(0)) Some(AffineRceArraySpec(a, 0, 0))
-      else None
+    val rceSpecs = rceOrder.flatMap {
+      case (a, invBaseOpt) =>
+        val key = (a.id, invBaseOpt.map(_.id))
+        val offs = rceOffsetsByKey(key)
+        val loadCnt = rceLoadCountByKey.getOrElse(key, 0)
+        if (offs.size == 1) Some(AffineRceArraySpec(a, invBaseOpt, offs.head, offs.head))
+        else if (loadCnt < 2) Some(AffineRceArraySpec(a, invBaseOpt, offs.min, offs.max))
+        else if (offs.contains(0)) Some(AffineRceArraySpec(a, invBaseOpt, 0, 0))
+        else None
     }.toSeq
 
     Some(
@@ -2497,33 +2695,47 @@ private[scalanative] object HelixLoopVersioning {
 
     fastClusters.foreach { rec =>
       val clusterCopyRoot = buildCopyAliasResolver(rec.insts)
-      val affineOffsetOpt: Option[nir.Val => Option[Int]] =
-        rec.fastIdxParamOpt.map(fIdx => buildAffineIndexOffsetMap(rec.insts, clusterCopyRoot, fIdx))
       val clusterDefinedIds = mutable.Set.empty[nir.Local]
+      rec.insts.foreach {
+        case nir.Inst.Label(_, params) => params.foreach(p => clusterDefinedIds += p.id)
+        case nir.Inst.Let(id, _, _)    => clusterDefinedIds += id
+        case _                         => ()
+      }
+      val clusterDefinedSet = clusterDefinedIds.toSet
+      val affineExprOpt: Option[nir.Val => Option[AffineIndexExpr]] =
+        rec.fastIdxParamOpt.map(fIdx =>
+          buildAffineIndexExprMap(
+            rec.insts,
+            clusterCopyRoot,
+            fIdx,
+            clusterDefinedSet,
+            Map.empty
+          )
+        )
       val loadMeta = mutable.Map.empty[nir.Local, FastRefLoadMeta]
       var hasNonConstHeapRefStore = false
       var hasNonIntrinsicCall = false
 
       def isRceVerifiedAccess(arrVal: nir.Val, idxVal: nir.Val): Boolean =
-        if (rec.rceArrayOffsetRanges.isEmpty || affineOffsetOpt.isEmpty) false
+        if (rec.rceArrayOffsetRanges.isEmpty || affineExprOpt.isEmpty) false
         else
           arrVal match {
             case nir.Val.Local(arrId, _) =>
-              rec.rceArrayOffsetRanges.get(clusterCopyRoot(arrId)) match {
-                case Some((minOff, maxOff)) =>
-                  affineOffsetOpt.get(idxVal).exists(off => off >= minOff && off <= maxOff)
-                case None => false
+              val canonArrId = clusterCopyRoot(arrId)
+              affineExprOpt.get(idxVal).exists { expr =>
+                val key = (canonArrId, expr.invBaseOpt.map(_.id))
+                rec.rceArrayOffsetRanges.get(key).exists {
+                  case (minOff, maxOff) => expr.constOffset >= minOff && expr.constOffset <= maxOff
+                }
               }
             case _ => false
           }
 
       var scanBlkId: nir.Local = rec.fastHeaderId
       rec.insts.foreach {
-        case nir.Inst.Label(bid, params) =>
+        case nir.Inst.Label(bid, _) =>
           scanBlkId = bid
-          params.foreach(p => clusterDefinedIds += p.id)
         case nir.Inst.Let(id, op, _) =>
-          clusterDefinedIds += id
           op match {
             case nir.Op.Arrayload(ty, arrVal, idxVal) =>
               if (isRceVerifiedAccess(arrVal, idxVal)) {

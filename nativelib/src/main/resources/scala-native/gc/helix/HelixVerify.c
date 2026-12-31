@@ -617,6 +617,7 @@ typedef struct VerifyGraphCtx {
     bool oldReclaimedEver;
     HelixRegionState srcState;
     bool srcIsLeaf;
+    bool srcYoungPinTenuring;
     bool checkOldToYoungCards;
     bool inExactRootSection;
     const char *seedSource;
@@ -642,6 +643,7 @@ static void verifyGraphInit(VerifyGraphCtx *gctx, HelixHeap *heap,
     gctx->oldReclaimedEver = oldReclaimedEver;
     gctx->srcState = HELIX_REGION_FREE;
     gctx->srcIsLeaf = false;
+    gctx->srcYoungPinTenuring = false;
     gctx->checkOldToYoungCards = (phase == HELIX_VERIFY_FINISH_YOUNG);
     gctx->inExactRootSection = false;
     gctx->seedSource = "none";
@@ -923,6 +925,29 @@ static void verifyEnqueueReachable(VerifyGraphCtx *gctx, Object *obj,
         return;
     }
     if (gctx->phase == HELIX_VERIFY_FINISH_YOUNG &&
+        heap->csetTable[rIdx] == HELIX_CSET_YOUNG_EAGER_LEAF && strictExact) {
+        uint32_t headId = HelixHeap_SpanHeadId(heap, rIdx);
+        uint32_t span = HelixHeap_SpanLength(heap, headId);
+        HelixRegion *head = &heap->regions[headId];
+        bool spanPinned = false;
+        for (uint32_t k = 0U; k < span && headId + k < gctx->committed; k++) {
+            if (HelixRegion_IsPinned(&heap->regions[headId + k])) {
+                spanPinned = true;
+                break;
+            }
+        }
+        if (!spanPinned &&
+            !HelixRegion_HasFlag(head, HELIX_REGION_FLAG_LEAF_HIT)) {
+            verifyFail(pName,
+                       "reachable object in HELIX_CSET_YOUNG_EAGER_LEAF "
+                       "missing span-head LEAF_HIT",
+                       addr, headId);
+        }
+    }
+    // Intentionally excludes `HELIX_CSET_YOUNG_PINNED_LATCHED (5)`: latched
+    // regions are conservatively preserved at Finish-Young even when unmarked
+    // in `youngPinLiveBitmap`.
+    if (gctx->phase == HELIX_VERIFY_FINISH_YOUNG &&
         heap->csetTable[rIdx] == HELIX_CSET_YOUNG_PINNED &&
         !HelixRegion_IsTransientOrCyclePinned(r, HELIX_CYCLE_PIN_YOUNG) &&
         strictExact) {
@@ -1087,7 +1112,8 @@ static void verifySlotVisitor(HelixHeap *heap, void *slot, bool isWideSlot,
         verifyFail(pName, "unupdated ref still points to forwarded 0b11 shell",
                    (uintptr_t)owner, val);
     }
-    if (gctx->checkOldToYoungCards && gctx->srcState == HELIX_REGION_OLD &&
+    if (gctx->checkOldToYoungCards &&
+        (gctx->srcState == HELIX_REGION_OLD || gctx->srcYoungPinTenuring) &&
         !gctx->srcIsLeaf && isYoungRegionState(dstSt)) {
         size_t srcCard = HelixHeap_CardIndex(heap, (uintptr_t)slot);
         bool dirty = (heap->cardTable[srcCard] != HELIX_CARD_CLEAN);
@@ -1376,10 +1402,17 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
                                             memory_order_relaxed) &
                        checkMask)
                     : 0ULL;
-            if (sb != 0ULL || yb != 0ULL || ob != 0ULL || rb != 0ULL) {
+            uint64_t eb =
+                (heap->youngEagerLeafBitmap != NULL)
+                    ? (atomic_load_explicit(&heap->youngEagerLeafBitmap[w],
+                                            memory_order_relaxed) &
+                       checkMask)
+                    : 0ULL;
+            if (sb != 0ULL || yb != 0ULL || ob != 0ULL || rb != 0ULL ||
+                eb != 0ULL) {
                 regErr = "stale summary bitmap bit >= committedRegions";
                 regErrA = w;
-                regErrB = (uintptr_t)(sb | yb | ob | rb);
+                regErrB = (uintptr_t)(sb | yb | ob | rb | eb);
                 break;
             }
         }
@@ -1394,14 +1427,19 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
     uint32_t cntHum = 0U;
     uint32_t cntReserved = 0U;
     uint32_t cntReclaiming = 0U;
+    uint32_t cntYoungEager = 0U;
     uint32_t wheelScheduledSeen = 0U;
+    uint32_t activeHumStart = 0U;
     uint32_t activeHumEnd = 0U;
     bool activeHumLeaf = false;
+    bool activeHumYoungEager = false;
     const uint32_t freeForbiddenFlags =
         HELIX_REGION_FLAG_LEAF | HELIX_REGION_FLAG_LEAF_HIT |
         HELIX_REGION_FLAG_HAS_FORWARDED | HELIX_REGION_FLAG_SUPER_HEAD |
         HELIX_REGION_FLAG_SUPER_CONT | HELIX_REGION_FLAG_RAW_PTR |
-        HELIX_REGION_FLAG_YOUNG_FULL_SCAN | HELIX_REGION_FLAG_NUMA_INTERLEAVED;
+        HELIX_REGION_FLAG_YOUNG_FULL_SCAN | HELIX_REGION_FLAG_NUMA_INTERLEAVED |
+        HELIX_REGION_FLAG_YOUNG_EAGER | HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN |
+        HELIX_REGION_FLAG_YOUNG_PIN_TENURING;
 
     for (uint32_t rId = 0U; rId < committed && regErr == NULL; rId++) {
         HelixRegion *r = &heap->regions[rId];
@@ -1439,6 +1477,11 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
                           ((atomic_load_explicit(&heap->rawPtrRegionBitmap[w],
                                                  memory_order_relaxed) &
                             bit) != 0ULL);
+        bool inYoungEagerBm =
+            (heap->youngEagerLeafBitmap != NULL) &&
+            ((atomic_load_explicit(&heap->youngEagerLeafBitmap[w],
+                                   memory_order_relaxed) &
+              bit) != 0ULL);
         if (heap->oldRegionBitmap != NULL &&
             inOldBm != (st == HELIX_REGION_OLD)) {
             regErr = "oldRegionBitmap parity mismatch with HELIX_REGION_OLD";
@@ -1456,6 +1499,41 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             regErrB = flags;
             break;
         }
+        bool expectYoungEagerBm =
+            !HelixRegion_IsInactiveState(st) &&
+            ((flags & HELIX_REGION_FLAG_YOUNG_EAGER) != 0U);
+        if (heap->youngEagerLeafBitmap != NULL &&
+            inYoungEagerBm != expectYoungEagerBm) {
+            regErr =
+                "youngEagerLeafBitmap parity mismatch with state/YOUNG_EAGER";
+            regErrA = rId;
+            regErrB = flags;
+            break;
+        }
+        if (expectYoungEagerBm) {
+            cntYoungEager++;
+            bool validEagerKind =
+                ((flags & HELIX_REGION_FLAG_LEAF) != 0U) &&
+                ((st == HELIX_REGION_OLD &&
+                  (flags & (HELIX_REGION_FLAG_SUPER_HEAD |
+                            HELIX_REGION_FLAG_SUPER_CONT)) != 0U) ||
+                 st == HELIX_REGION_HUMONGOUS_START ||
+                 st == HELIX_REGION_HUMONGOUS_CONT);
+            if (!validEagerKind) {
+                regErr = "YOUNG_EAGER flag set on non-leaf/non-large region";
+                regErrA = rId;
+                regErrB = flags;
+                break;
+            }
+            if (phase == HELIX_VERIFY_FULL_STW ||
+                atomic_load_explicit(&heap->oldGcActive,
+                                     memory_order_acquire)) {
+                regErr = "YOUNG_EAGER flag active during Old GC or Full STW";
+                regErrA = rId;
+                regErrB = flags;
+                break;
+            }
+        }
         uint8_t cset = heap->csetTable[rId];
 
         if (rId < activeHumEnd && st != HELIX_REGION_HUMONGOUS_CONT) {
@@ -1467,6 +1545,24 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
         if ((flags & HELIX_REGION_FLAG_YOUNG_FULL_SCAN) != 0U) {
             regErr = "leaked HELIX_REGION_FLAG_YOUNG_FULL_SCAN outside Young "
                      "card scan";
+            regErrA = rId;
+            regErrB = (uintptr_t)st;
+            break;
+        }
+        if ((flags & HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN) != 0U) {
+            regErr = "leaked HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN outside "
+                     "Init-Young STW";
+            regErrA = rId;
+            regErrB = (uintptr_t)st;
+            break;
+        }
+        if ((flags & HELIX_REGION_FLAG_YOUNG_PIN_TENURING) != 0U &&
+            !(phase == HELIX_VERIFY_FINISH_YOUNG &&
+              (cset == HELIX_CSET_NONE || HelixHeap_IsYoungPinnedCSet(cset)) &&
+              (flags & HELIX_REGION_FLAG_LEAF) == 0U &&
+              isYoungRegionState(st))) {
+            regErr = "leaked HELIX_REGION_FLAG_YOUNG_PIN_TENURING outside "
+                     "Finish-Young traced non-leaf region";
             regErrA = rId;
             regErrB = (uintptr_t)st;
             break;
@@ -1563,8 +1659,11 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
                 regErrA = rId;
                 regErrB = r->humongousSpan;
             } else {
+                activeHumStart = rId;
                 activeHumEnd = rId + r->humongousSpan;
                 activeHumLeaf = (flags & HELIX_REGION_FLAG_LEAF) != 0U;
+                activeHumYoungEager =
+                    (flags & HELIX_REGION_FLAG_YOUNG_EAGER) != 0U;
             }
             break;
         case HELIX_REGION_HUMONGOUS_CONT:
@@ -1573,9 +1672,18 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
                 regErr = "orphaned HUMONGOUS_CONT without HUMONGOUS_START";
                 regErrA = rId;
                 regErrB = activeHumEnd;
+            } else if (r->humongousSpan != (rId - activeHumStart)) {
+                regErr = "HUMONGOUS_CONT humongousSpan offset mismatch";
+                regErrA = rId;
+                regErrB = r->humongousSpan;
             } else if (((flags & HELIX_REGION_FLAG_LEAF) != 0U) !=
                        activeHumLeaf) {
                 regErr = "HUMONGOUS_CONT LEAF flag differs from START";
+                regErrA = rId;
+                regErrB = flags;
+            } else if (((flags & HELIX_REGION_FLAG_YOUNG_EAGER) != 0U) !=
+                       activeHumYoungEager) {
+                regErr = "HUMONGOUS_CONT YOUNG_EAGER flag differs from START";
                 regErrA = rId;
                 regErrB = flags;
             } else if (inFreeBm || inYoungBm ||
@@ -1649,6 +1757,8 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed);
         uint32_t humCnt = atomic_load_explicit(&heap->humongousRegionCount,
                                                memory_order_relaxed);
+        uint32_t youngEagerCnt = atomic_load_explicit(
+            &heap->youngEagerLeafRegionCount, memory_order_relaxed);
         uint32_t emId = atomic_load_explicit(&heap->emergencyRegionId,
                                              memory_order_acquire);
         uint32_t emPresent = (emId != UINT32_MAX) ? 1U : 0U;
@@ -1683,6 +1793,10 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             regErr = "humongousRegionCount != scanned HUMONGOUS count";
             regErrA = humCnt;
             regErrB = cntHum;
+        } else if (cntYoungEager != youngEagerCnt) {
+            regErr = "youngEagerLeafRegionCount != scanned YOUNG_EAGER count";
+            regErrA = youngEagerCnt;
+            regErrB = cntYoungEager;
         } else if (emPresent != 0U &&
                    (emId >= committed ||
                     (HelixRegionState)atomic_load_explicit(
@@ -2715,6 +2829,8 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
         gctx.srcState = (HelixRegionState)atomic_load_explicit(
             &sr->state, memory_order_relaxed);
         gctx.srcIsLeaf = HelixRegion_HasFlag(sr, HELIX_REGION_FLAG_LEAF);
+        gctx.srcYoungPinTenuring =
+            HelixRegion_HasFlag(sr, HELIX_REGION_FLAG_YOUNG_PIN_TENURING);
         visitObjectPreciseSlotsRange(heap, obj, 0U, UINTPTR_MAX, true,
                                      HELIX_VISIT_ALL_REFS_FOR_UPDATE,
                                      verifySlotVisitor, &gctx);

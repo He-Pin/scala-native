@@ -1867,6 +1867,156 @@ NOINLINE void test_precise_slot_keeps_pinned_leaf_region(void) {
     HelixCollector_CollectFullSTW(&helixHeap, true, false);
     printf("PASS\n");
 }
+
+#define YOUNG_PAUSE_MASK ((uintptr_t)0x5A5AA5A55A5AA5A5ULL)
+
+// Leaves a node in `*root` that holds one more in its region and one in
+// another, an address inside a third node of its region in `*inner`, and an
+// unreachable node next to them, hidden from the scan, in `*dead`.
+static NOINLINE uint32_t fillYoungPauseRegion(void **root, void **inner,
+                                              volatile uintptr_t *dead) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *far = allocNode(71);
+    *inner = far;
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *top = allocNode(72);
+    *root = top;
+    TestNode *near = allocNode(73);
+    helixStoreRef(&top->next, near);
+    helixStoreRef(&top->aux, *inner);
+    TestNode *pinned = allocNode(74);
+    *inner = (void *)((uintptr_t)pinned + sizeof(void *) + 1U);
+    TestNode *garbage = allocNode(75);
+    const uint32_t region = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)top);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)near) == region);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)pinned) == region);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)garbage) == region);
+    *dead = (uintptr_t)garbage ^ YOUNG_PAUSE_MASK;
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    return region;
+}
+
+// A pause that traced a region drops what it did not reach from this bitmap.
+static bool youngPauseSawAlive(uintptr_t object) {
+    return HelixBitmap_Test(&helixHeap.allocBitmap,
+                            HelixHeap_GranuleIndex(&helixHeap, object));
+}
+
+static NOINLINE void checkYoungPauseRegion(void *const *root, uint32_t region) {
+    TestNode *top = (TestNode *)*root;
+    const TestNode *near = (const TestNode *)helixLoadRef(&top->next);
+    const TestNode *far = (const TestNode *)helixLoadRef(&top->aux);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)top) == region);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)near) == region);
+    assert(top->id == 72 && near->id == 73 && far->id == 71);
+    assert(youngPauseSawAlive((uintptr_t)top));
+    assert(youngPauseSawAlive((uintptr_t)near));
+}
+
+static NOINLINE uintptr_t youngPauseHiddenAddress(void *const *root) {
+    return (uintptr_t)*root ^ YOUNG_PAUSE_MASK;
+}
+
+// Leaves an array that has regions of its own in `*root`.
+static NOINLINE HelixRegion *fillYoungPauseSpan(void **root, size_t bytes) {
+    const uint64_t oldGcs = atomic_load(&helixHeap.oldGcCount);
+    ArrayHeader *array =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, bytes, 1U);
+    assert(array != NULL);
+    memset(array + 1, 0x6D, bytes);
+    *root = array;
+    HelixRegion *region =
+        &helixHeap.regions[HelixHeap_RegionIndex(&helixHeap, (uintptr_t)array)];
+    // Not while an Old GC runs, which the collector can start by itself.
+    assert(HelixRegion_HasFlag(region, HELIX_REGION_FLAG_YOUNG_EAGER) ||
+           atomic_load(&helixHeap.oldGcActive) ||
+           atomic_load(&helixHeap.oldGcCount) != oldGcs);
+    return region;
+}
+
+static NOINLINE void checkYoungPauseSpan(void *const *root, size_t bytes) {
+    const uint8_t *data = (const uint8_t *)((const ArrayHeader *)*root + 1);
+    for (size_t i = 0; i < bytes; i += 512U)
+        assert(data[i] == 0x6D);
+}
+
+// A young collection takes back a large array without references, and what is
+// not reachable next to an object that a root pins. An exact slot keeps what it
+// refers to in both cases, and whatever that refers to.
+NOINLINE void test_precise_slots_known_to_young_pause(void) {
+    printf("[Regression] Precise slots keep what a Young pause can take "
+           "back... ");
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    HelixHeap_EnsureYoungPinProbeBitmap(&helixHeap);
+    if (!HelixHeap_HasYoungPinProbeBitmap(&helixHeap)) {
+        printf("SKIP (no bitmap for it)\n");
+        return;
+    }
+    MutatorThread *self = currentMutatorThread;
+    HelixStackRootFrame *savedFrames = self->stackRootFrames;
+    // Not on the thread's stack, where the conservative scan would see it.
+    HelixStackRootFrame *frame =
+        (HelixStackRootFrame *)calloc(1U, sizeof(HelixStackRootFrame));
+    void **values = (void **)calloc(2U, sizeof(void *));
+    void **slots = (void **)calloc(2U, sizeof(void *));
+    assert(frame != NULL && values != NULL && slots != NULL);
+    frame->prev = savedFrames;
+    frame->slots = slots;
+    frame->count = 2U;
+
+    // The address inside an object pins the region before the other slot is
+    // seen, or after that one was listed as one to move.
+    for (int pinFirst = 0; pinFirst < 2; pinFirst++) {
+        slots[pinFirst] = &values[0];
+        slots[1 - pinFirst] = &values[1];
+        self->stackRootFrames = frame;
+        volatile uintptr_t dead = 0;
+        const uint32_t region =
+            fillYoungPauseRegion(&values[0], &values[1], &dead);
+        scrubConservativeStackShadow();
+        // An Old GC that the collector starts by itself keeps all of a pinned
+        // region.
+        const uint64_t oldGcs = atomic_load(&helixHeap.oldGcCount);
+        const bool traced = !atomic_load(&helixHeap.oldGcActive) &&
+                            HelixCollector_CollectYoung(&helixHeap, true) &&
+                            !atomic_load(&helixHeap.oldGcActive) &&
+                            atomic_load(&helixHeap.oldGcCount) == oldGcs;
+        checkYoungPauseRegion(&values[0], region);
+        assert(!traced || !youngPauseSawAlive(dead ^ YOUNG_PAUSE_MASK));
+        values[0] = values[1] = NULL;
+        self->stackRootFrames = savedFrames;
+        scrubConservativeStackShadow();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    }
+
+    const size_t sizes[] = {(helixHeap.regionSize * 5U) / 8U,
+                            helixHeap.regionSize * 2U};
+    for (int i = 0; i < 2; i++) {
+        self->stackRootFrames = frame;
+        HelixRegion *const region = fillYoungPauseSpan(&values[0], sizes[i]);
+        const uintptr_t place = youngPauseHiddenAddress(&values[0]);
+        values[1] = allocNode(76);
+        scrubConservativeStackShadow();
+        HelixCollector_CollectYoung(&helixHeap, true);
+        assert(youngPauseHiddenAddress(&values[0]) == place);
+        assert(!HelixRegion_IsInactiveState(
+            (HelixRegionState)atomic_load(&region->state)));
+        checkYoungPauseSpan(&values[0], sizes[i]);
+        assert(((const TestNode *)values[1])->id == 76);
+        values[0] = values[1] = NULL;
+        self->stackRootFrames = savedFrames;
+        scrubConservativeStackShadow();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    }
+
+    free(slots);
+    free(values);
+    free(frame);
+    printf("PASS\n");
+}
 #endif
 
 #if defined(SCALANATIVE_MULTITHREADING_ENABLED)

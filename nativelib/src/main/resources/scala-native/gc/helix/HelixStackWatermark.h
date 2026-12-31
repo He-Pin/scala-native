@@ -63,11 +63,15 @@ void HelixWm_DisarmAll(HelixMutatorThread *thread);
 // Puts the return address at `retSlot` back if the shallowest trap is there.
 void HelixWm_RestoreAt(HelixMutatorThread *thread, uintptr_t retSlot);
 
-// Whether a region holds young objects, pinned or not.
+// Whether a region holds objects that a young collection can take back, pinned
+// or not.
 static inline bool HelixWm_RegionIsYoung(HelixHeap *heap, uint32_t index) {
+    const HelixRegion *const region = &heap->regions[index];
     const HelixRegionState state = (HelixRegionState)atomic_load_explicit(
-        &heap->regions[index].state, memory_order_relaxed);
-    return state == HELIX_REGION_YOUNG || state == HELIX_REGION_YOUNG_SURVIVOR;
+        &region->state, memory_order_relaxed);
+    return state == HELIX_REGION_YOUNG ||
+           state == HELIX_REGION_YOUNG_SURVIVOR ||
+           HelixRegion_HasFlagRelaxed(region, HELIX_REGION_FLAG_YOUNG_EAGER);
 }
 
 // Around the walk of a stopped thread, whose stack begins at `stackTop`.

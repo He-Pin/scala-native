@@ -902,7 +902,7 @@ static void rescuePinnedCSetSlotVisitor(HelixHeap *heap, void *slot,
             heap->cardTable[sc] = 1;
         }
     } else if (ctx->csetTag == HELIX_CSET_YOUNG) {
-        if (UNLIKELY(heap->csetTable[targetR] == HELIX_CSET_YOUNG_PINNED)) {
+        if (UNLIKELY(HelixHeap_IsYoungPinnedCSet(heap->csetTable[targetR]))) {
             Object *tObj = (Object *)val;
             if (!HelixHeap_IsValidRetiredObjectStart(heap, targetR, tObj)) {
                 tObj = HelixHeap_FindObjectContaining(heap, val);
@@ -911,12 +911,25 @@ static void rescuePinnedCSetSlotVisitor(HelixHeap *heap, void *slot,
                 HelixBitmap_SetAtomic(
                     &heap->youngPinLiveBitmap,
                     HelixHeap_GranuleIndex(heap, (uintptr_t)tObj));
+                HelixRegion *tr = &heap->regions[targetR];
+                if (!HelixRegion_HasFlagRelaxed(tr, HELIX_REGION_FLAG_LEAF) &&
+                    !HelixRegion_IsPinnedForDomain(tr, HELIX_CYCLE_PIN_YOUNG)) {
+                    HelixRegion_SetCyclePinMask(tr, HELIX_CYCLE_PIN_YOUNG);
+                    ctx->pinnedNewRegion = true;
+                }
             }
+        } else if (UNLIKELY(heap->csetTable[targetR] ==
+                            HELIX_CSET_YOUNG_EAGER_LEAF)) {
+            uint32_t headId = HelixHeap_SpanHeadId(heap, targetR);
+            HelixRegion_SetFlag(&heap->regions[headId],
+                                HELIX_REGION_FLAG_LEAF_HIT);
         }
         HelixRegionState resSt = (HelixRegionState)atomic_load_explicit(
             &heap->regions[targetR].state, memory_order_relaxed);
         if (resSt == HELIX_REGION_YOUNG ||
-            resSt == HELIX_REGION_YOUNG_SURVIVOR) {
+            resSt == HELIX_REGION_YOUNG_SURVIVOR ||
+            UNLIKELY(HelixRegion_HasFlagRelaxed(
+                &heap->regions[targetR], HELIX_REGION_FLAG_YOUNG_EAGER))) {
             size_t sc = HelixHeap_CardIndex(heap, (uintptr_t)slot);
             heap->cardTable[sc] = 1;
         }
@@ -1055,9 +1068,14 @@ void helix_rescuePinnedCSetRegionsSTW(HelixHeap *heap, uint8_t csetTag,
                 bits &= bits - 1ULL;
                 if (rIdx >= regionCount)
                     break;
-                if (heap->csetTable[rIdx] == HELIX_CSET_YOUNG &&
-                    HelixRegion_IsPinnedForDomain(&heap->regions[rIdx],
-                                                  pinMask)) {
+                uint8_t rCSet = heap->csetTable[rIdx];
+                bool isRescuableCSet =
+                    (rCSet == HELIX_CSET_YOUNG) ||
+                    (HelixHeap_IsYoungPinnedCSet(rCSet) &&
+                     !HelixRegion_HasFlagRelaxed(&heap->regions[rIdx],
+                                                 HELIX_REGION_FLAG_LEAF));
+                if (isRescuableCSet && HelixRegion_IsPinnedForDomain(
+                                           &heap->regions[rIdx], pinMask)) {
                     pinnedCount++;
                 }
             }
@@ -1065,7 +1083,14 @@ void helix_rescuePinnedCSetRegionsSTW(HelixHeap *heap, uint8_t csetTag,
     } else {
         for (uint32_t k = 0U; k < regionCount; k++) {
             uint32_t rIdx = regionIds != NULL ? regionIds[k] : k;
-            if (heap->csetTable[rIdx] != csetTag)
+            uint8_t rCSet = heap->csetTable[rIdx];
+            bool isRescuableCSet =
+                (rCSet == csetTag) ||
+                (csetTag == HELIX_CSET_YOUNG &&
+                 HelixHeap_IsYoungPinnedCSet(rCSet) &&
+                 !HelixRegion_HasFlagRelaxed(&heap->regions[rIdx],
+                                             HELIX_REGION_FLAG_LEAF));
+            if (!isRescuableCSet)
                 continue;
             if (HelixRegion_IsPinnedForDomain(&heap->regions[rIdx], pinMask)) {
                 pinnedCount++;
@@ -1094,7 +1119,13 @@ void helix_rescuePinnedCSetRegionsSTW(HelixHeap *heap, uint8_t csetTag,
                     if (rIdx >= regionCount)
                         break;
                     HelixRegion *r = &heap->regions[rIdx];
-                    if (heap->csetTable[rIdx] != HELIX_CSET_YOUNG ||
+                    uint8_t rCSet = heap->csetTable[rIdx];
+                    bool isRescuableCSet =
+                        (rCSet == HELIX_CSET_YOUNG) ||
+                        (HelixHeap_IsYoungPinnedCSet(rCSet) &&
+                         !HelixRegion_HasFlagRelaxed(r,
+                                                     HELIX_REGION_FLAG_LEAF));
+                    if (!isRescuableCSet ||
                         HelixRegion_HasFlagRelaxed(
                             r, HELIX_REGION_FLAG_RESCUE_SCANNED) ||
                         !HelixRegion_IsPinnedForDomain(r, pinMask)) {
@@ -1112,7 +1143,13 @@ void helix_rescuePinnedCSetRegionsSTW(HelixHeap *heap, uint8_t csetTag,
             for (uint32_t k = 0U; k < regionCount; k++) {
                 uint32_t rIdx = regionIds != NULL ? regionIds[k] : k;
                 HelixRegion *r = &heap->regions[rIdx];
-                if (heap->csetTable[rIdx] != csetTag ||
+                uint8_t rCSet = heap->csetTable[rIdx];
+                bool isRescuableCSet =
+                    (rCSet == csetTag) ||
+                    (csetTag == HELIX_CSET_YOUNG &&
+                     HelixHeap_IsYoungPinnedCSet(rCSet) &&
+                     !HelixRegion_HasFlagRelaxed(r, HELIX_REGION_FLAG_LEAF));
+                if (!isRescuableCSet ||
                     HelixRegion_HasFlagRelaxed(
                         r, HELIX_REGION_FLAG_RESCUE_SCANNED) ||
                     !HelixRegion_IsPinnedForDomain(r, pinMask)) {
@@ -1180,6 +1217,28 @@ void helix_rescuePinnedCSetRegionsSTW(HelixHeap *heap, uint8_t csetTag,
                                       HELIX_REGION_FLAG_RESCUE_SCANNED);
             }
         }
+    }
+}
+
+void helix_rescueExplicitYoungRegionsAndFixpointSTW(HelixHeap *heap,
+                                                    const uint32_t *regionIds,
+                                                    uint32_t regionCount,
+                                                    uint32_t committedEnd) {
+    if (regionCount == 0U || regionIds == NULL) {
+        return;
+    }
+    bool pinnedNew = false;
+    for (uint32_t k = 0U; k < regionCount; k++) {
+        uint32_t entry = regionIds[k];
+        if ((entry & 0x80000000U) == 0U) {
+            continue;
+        }
+        rescueSinglePinnedRegionSTW(heap, entry & 0x3FFFFFFFU, HELIX_CSET_YOUNG,
+                                    &pinnedNew);
+    }
+    if (pinnedNew) {
+        helix_rescuePinnedCSetRegionsSTW(heap, HELIX_CSET_YOUNG, NULL,
+                                         committedEnd);
     }
 }
 
@@ -1722,9 +1781,12 @@ void HelixCollector_CheckTriggers(HelixHeap *heap) {
 
     uint32_t youngR =
         atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
-    uint32_t oldR =
+    uint32_t eagerLeafR = HelixHeap_YoungEagerLeafRegions(heap);
+    uint32_t rawOldR =
         atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
         atomic_load_explicit(&heap->humongousRegionCount, memory_order_relaxed);
+    uint32_t effYoungR = youngR + eagerLeafR;
+    uint32_t oldR = rawOldR > eagerLeafR ? (rawOldR - eagerLeafR) : 0U;
 
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     // Early async pre-warm: once allocations cross ~12.5% of initial committed
@@ -1737,7 +1799,7 @@ void HelixCollector_CheckTriggers(HelixHeap *heap) {
         preWarmThreshold = 2U;
     if (preWarmThreshold > 8U)
         preWarmThreshold = 8U;
-    if (UNLIKELY((youngR + oldR >= preWarmThreshold ||
+    if (UNLIKELY((effYoungR + oldR >= preWarmThreshold ||
                   atomic_load_explicit(&heap->periodicGcIntervalNs,
                                        memory_order_relaxed) > 0ULL) &&
                  atomic_load_explicit(&heap->bgInitState,
@@ -1748,7 +1810,8 @@ void HelixCollector_CheckTriggers(HelixHeap *heap) {
 
     uint32_t freeR =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
-    bool needYoung = helix_shouldTriggerYoungGC(heap, committed, youngR, freeR);
+    bool needYoung =
+        helix_shouldTriggerYoungGC(heap, committed, effYoungR, freeR);
     uint32_t baseDyn =
         HelixCollector_ComputeBaseOldTriggerRegions(heap, committed);
     uint32_t oldMinR =
@@ -1969,8 +2032,9 @@ void HelixCollector_CollectExplicit(HelixHeap *heap) {
                                          memory_order_acquire)) {
                     needWaitForBgOld = true;
                 } else {
-                    if (atomic_load_explicit(&heap->youngRegionCount,
-                                             memory_order_acquire) > 0U &&
+                    if ((atomic_load_explicit(&heap->youngRegionCount,
+                                              memory_order_acquire) +
+                         HelixHeap_YoungEagerLeafRegions(heap)) > 0U &&
                         !atomic_load_explicit(&heap->youngGcBlocked,
                                               memory_order_acquire)) {
                         (void)HelixCollector_CollectYoung(heap, isMutator);

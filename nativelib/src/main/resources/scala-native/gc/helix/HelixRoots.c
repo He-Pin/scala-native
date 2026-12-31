@@ -308,6 +308,21 @@ __attribute__((unused)) static inline bool helixFbProfEnabled(void) {
     return e == 1;
 }
 
+static inline void helixMaybeRecordYoungPinnedRootWordSTW(HelixRootScanCtx *ctx,
+                                                          HelixHeap *heap,
+                                                          uintptr_t word) {
+    if (ctx->seenWords != NULL) {
+        size_t slot = ((size_t)(word >> HELIX_ALLOC_ALIGNMENT_SHIFT) ^
+                       (size_t)(word >> (HELIX_ALLOC_ALIGNMENT_SHIFT + 8U))) &
+                      (HELIX_STW_OLD_MARK_SEEN_SLOTS - 1U);
+        if (ctx->seenWords[slot] == word) {
+            return;
+        }
+        ctx->seenWords[slot] = word;
+    }
+    HelixHeap_RecordYoungPinnedRootWordSTW(heap, word);
+}
+
 static inline void helixPinRawPtrRootTarget(HelixRootScanCtx *ctx,
                                             HelixRegion *r, uintptr_t word) {
     uintptr_t rTop = atomic_load_explicit(&r->top, memory_order_relaxed);
@@ -351,10 +366,27 @@ static void scanConservativeWord(HelixRootScanCtx *ctx, uintptr_t word) {
             if (UNLIKELY(isRawPtrRegion && st == HELIX_REGION_OLD &&
                          ctx->pinRegions && ctx->onRoot == NULL)) {
                 helixPinRawPtrRootTarget(ctx, r, word);
+            } else if (UNLIKELY(HelixRegion_HasFlag(
+                                    r, HELIX_REGION_FLAG_YOUNG_EAGER) &&
+                                ctx->pinRegions && ctx->onRoot == NULL)) {
+                uintptr_t rTop =
+                    atomic_load_explicit(&r->top, memory_order_relaxed);
+                if (word < rTop) {
+                    uint32_t headId = HelixHeap_SpanHeadId(heap, rIdx);
+                    HelixRegion *hr = &heap->regions[headId];
+                    if ((atomic_load_explicit(&hr->cyclePinned,
+                                              memory_order_relaxed) &
+                         HELIX_CYCLE_PIN_YOUNG) == 0U) {
+                        HelixRegion_SetCyclePinMask(hr, HELIX_CYCLE_PIN_YOUNG);
+                    }
+                }
             }
             return;
         }
-        if (!isRawPtrRegion && HelixRegion_StaysInYoungGc(r)) {
+        bool captureRoot =
+            (ctx->pinRegions && ctx->onRoot == NULL && !isRawPtrRegion &&
+             HelixHeap_ShouldCaptureYoungPinnedRootSTW(heap, r));
+        if (!isRawPtrRegion && !captureRoot && HelixRegion_StaysInYoungGc(r)) {
             if (g_fbMode == 1)
                 g_fbProf.fbPinnedSkip++;
             // Init-Young STW bulk-dirties every populated card of every pinned
@@ -362,17 +394,19 @@ static void scanConservativeWord(HelixRootScanCtx *ctx, uintptr_t word) {
             // scanning.
             return;
         }
-        // In Init-Young STW (YOUNG_ONLY + pinRegions), every pinned
-        // Young/Survivor region has all populated cards bulk-dirtied for
-        // parallel helix_workerYoungEvac scanning outside STW. Pinning directly
-        // on `word < r->top` avoids 64 KiB TLAB linear walks inside
-        // HelixHeap_FindObjectContaining. For `HELIX_REGION_FLAG_RAW_PTR`
-        // regions (`HELIX_BM_FULL`), also follow the stack-live `BoxedPtr`'s
-        // interior `rawptr` field to pin its target Young/Survivor region.
-        // For permanently-pinned `YOUNG_LEAF` regions, still record
-        // `HELIX_CYCLE_PIN_YOUNG` when any root points into `r` so Young
-        // Pin-Probe (`HELIX_CSET_YOUNG_PINNED`) never probes a stack/global-
-        // rooted leaf region.
+        // In Init-Young STW (YOUNG_ONLY + pinRegions), non-traced pinned
+        // Young/Survivor regions have all populated cards swept via
+        // `YOUNG_FULL_SCAN`; eligible cycle-pinned non-leaf regions instead
+        // record every conservative root word `< r->top` into
+        // `youngPinnedRootWords` for exact parallel tracing outside STW.
+        // Pinning directly on `word < r->top` avoids 64 KiB TLAB linear walks
+        // inside HelixHeap_FindObjectContaining. For
+        // `HELIX_REGION_FLAG_RAW_PTR` regions (`HELIX_BM_FULL`), also follow
+        // the stack-live `BoxedPtr`'s interior `rawptr` field to pin its target
+        // Young/Survivor region. For permanently-pinned `YOUNG_LEAF` regions,
+        // still record `HELIX_CYCLE_PIN_YOUNG` when any root points into `r` so
+        // Young Pin-Probe (`HELIX_CSET_YOUNG_PINNED`) never probes a
+        // stack/global- rooted leaf region.
         if (ctx->pinRegions && ctx->onRoot == NULL) {
             uintptr_t rTop =
                 atomic_load_explicit(&r->top, memory_order_relaxed);
@@ -380,6 +414,9 @@ static void scanConservativeWord(HelixRootScanCtx *ctx, uintptr_t word) {
                 if (!HelixRegion_StaysInYoungGc(r)) {
                     HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
                     ctx->youngPins++;
+                }
+                if (captureRoot) {
+                    helixMaybeRecordYoungPinnedRootWordSTW(ctx, heap, word);
                 }
                 if (UNLIKELY(isRawPtrRegion)) {
                     helixPinRawPtrRootTarget(ctx, r, word);
@@ -517,10 +554,30 @@ NO_SANITIZE void HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx,
                         if (UNLIKELY(isRawPtrRegion &&
                                      st == HELIX_REGION_OLD)) {
                             helixPinRawPtrRootTarget(ctx, r, val);
+                        } else if (UNLIKELY(HelixRegion_HasFlag(
+                                       r, HELIX_REGION_FLAG_YOUNG_EAGER))) {
+                            uintptr_t rTop = atomic_load_explicit(
+                                &r->top, memory_order_relaxed);
+                            if (val < rTop) {
+                                uint32_t headId =
+                                    HelixHeap_SpanHeadId(heap, rIdx);
+                                HelixRegion *hr = &regions[headId];
+                                if ((atomic_load_explicit(
+                                         &hr->cyclePinned,
+                                         memory_order_relaxed) &
+                                     HELIX_CYCLE_PIN_YOUNG) == 0U) {
+                                    HelixRegion_SetCyclePinMask(
+                                        hr, HELIX_CYCLE_PIN_YOUNG);
+                                }
+                            }
                         }
                         continue;
                     }
-                    if (!isRawPtrRegion && HelixRegion_StaysInYoungGc(r)) {
+                    bool captureRoot =
+                        (!isRawPtrRegion &&
+                         HelixHeap_ShouldCaptureYoungPinnedRootSTW(heap, r));
+                    if (!isRawPtrRegion && !captureRoot &&
+                        HelixRegion_StaysInYoungGc(r)) {
                         continue;
                     }
                     uintptr_t rTop =
@@ -530,6 +587,10 @@ NO_SANITIZE void HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx,
                             HelixRegion_SetCyclePinMask(r,
                                                         HELIX_CYCLE_PIN_YOUNG);
                             ctx->youngPins++;
+                        }
+                        if (captureRoot) {
+                            helixMaybeRecordYoungPinnedRootWordSTW(ctx, heap,
+                                                                   val);
                         }
                         if (UNLIKELY(isRawPtrRegion)) {
                             helixPinRawPtrRootTarget(ctx, r, val);
@@ -561,10 +622,28 @@ NO_SANITIZE void HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx,
             if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR) {
                 if (UNLIKELY(isRawPtrRegion && st == HELIX_REGION_OLD)) {
                     helixPinRawPtrRootTarget(ctx, r, val);
+                } else if (UNLIKELY(HelixRegion_HasFlag(
+                               r, HELIX_REGION_FLAG_YOUNG_EAGER))) {
+                    uintptr_t rTop =
+                        atomic_load_explicit(&r->top, memory_order_relaxed);
+                    if (val < rTop) {
+                        uint32_t headId = HelixHeap_SpanHeadId(heap, rIdx);
+                        HelixRegion *hr = &regions[headId];
+                        if ((atomic_load_explicit(&hr->cyclePinned,
+                                                  memory_order_relaxed) &
+                             HELIX_CYCLE_PIN_YOUNG) == 0U) {
+                            HelixRegion_SetCyclePinMask(hr,
+                                                        HELIX_CYCLE_PIN_YOUNG);
+                        }
+                    }
                 }
                 continue;
             }
-            if (!isRawPtrRegion && HelixRegion_StaysInYoungGc(r)) {
+            bool captureRoot =
+                (!isRawPtrRegion &&
+                 HelixHeap_ShouldCaptureYoungPinnedRootSTW(heap, r));
+            if (!isRawPtrRegion && !captureRoot &&
+                HelixRegion_StaysInYoungGc(r)) {
                 continue;
             }
             uintptr_t rTop =
@@ -573,6 +652,9 @@ NO_SANITIZE void HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx,
                 if (!HelixRegion_StaysInYoungGc(r)) {
                     HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
                     ctx->youngPins++;
+                }
+                if (captureRoot) {
+                    helixMaybeRecordYoungPinnedRootWordSTW(ctx, heap, val);
                 }
                 if (UNLIKELY(isRawPtrRegion)) {
                     helixPinRawPtrRootTarget(ctx, r, val);
@@ -649,6 +731,19 @@ void HelixRoots_DynamicRootScanAdapter(void *rawCtx, void *low, void *high) {
 static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
                                     bool isDerived, void **baseSlot,
                                     void *userCtx);
+
+// Keeps the region of `word`, which an exact slot holds, where it is for this
+// collection. The young collection takes back what it does not find alive in
+// such a region too, so it has to know the word.
+static void helixPinExactRoot(HelixRootScanCtx *ctx, HelixRegion *r,
+                              uintptr_t word) {
+    HelixRegion_SetCyclePinMask(r,
+                                HelixRoots_CyclePinMaskForFilter(ctx->filter));
+    if (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY && ctx->onRoot == NULL &&
+        HelixHeap_ShouldCaptureYoungPinnedRootSTW(ctx->heap, r)) {
+        helixMaybeRecordYoungPinnedRootWordSTW(ctx, ctx->heap, word);
+    }
+}
 
 #if defined(HELIX_WM_SUPPORTED)
 // The walk goes over these frames, but their callees can have written to them.
@@ -861,9 +956,10 @@ NO_SANITIZE static void helixNoteParkedSlot(HelixRootScanCtx *ctx, void **slot,
     list->count = before;
     ctx->spPreciseDeferred--;
     ctx->spPrecisePinned++;
-    HelixRegion_SetCyclePinMask(
+    helixPinExactRoot(
+        ctx,
         &ctx->heap->regions[HelixHeap_RegionIndex(ctx->heap, (uintptr_t)obj)],
-        HelixRoots_CyclePinMaskForFilter(ctx->filter));
+        (uintptr_t)obj);
 }
 
 // One reference slot of a parked stack, for either range scanner that the
@@ -901,12 +997,15 @@ helixScanParkedSlot(void (*scan)(void *ctx, void *low, void *high), void *ctx,
     HelixRegionState st =
         (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
     if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR) {
-        if (UNLIKELY(HelixRegion_HasFlag(r, HELIX_REGION_FLAG_RAW_PTR))) {
+        if (UNLIKELY(
+                HelixRegion_HasFlag(r, HELIX_REGION_FLAG_RAW_PTR |
+                                           HELIX_REGION_FLAG_YOUNG_EAGER))) {
             // The pause leaves a raw pointer box in an old region where it is,
             // but the box may be all that keeps a young target in place. The
             // word scanner pins the target and reports only a young one, so a
             // box with an old target or one outside the heap does not keep the
-            // stack from being skipped.
+            // stack from being skipped. It also keeps a large span that this
+            // pause may take back.
             helix_scanSpecialConservativeRange(sctx, &word, &word + 1);
         }
         return;
@@ -922,6 +1021,7 @@ helixScanParkedSlot(void (*scan)(void *ctx, void *low, void *high), void *ctx,
                                 .onRoot = NULL,
                                 .userCtx = sctx->userCtx,
                                 .rawYoungStack = sctx->rawYoungStack,
+                                .seenWords = sctx->seenWords,
                                 .preciseOut = sctx->preciseOut};
     helixNoteParkedSlot(&noteCtx, slot, isDerived, baseSlot, state);
 }
@@ -1850,16 +1950,26 @@ void HelixRoots_BuildReadOnlyYoungBits(HelixHeap *heap, uint32_t committed,
     size_t nWords = ((size_t)committed + 63u) >> 6;
     if (LIKELY(heap->youngRegionBitmap != NULL &&
                heap->rawPtrRegionBitmap != NULL)) {
-        // O(active Young + RAW_PTR words) summary scan: skips 64 clean
-        // Old/Humongous/Free regions per L1 bitmap word load (784 B total at
-        // 196 GiB = 6,272 regions, 0 descriptor cache misses on Old words).
+        const bool includeYoungEager =
+            heap->youngEagerLeafBitmap != NULL &&
+            HelixHeap_YoungEagerLeafRegions(heap) > 0U &&
+            !atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed);
+        // O(active Young + RAW_PTR + YOUNG_EAGER words) summary scan: skips 64
+        // clean Old/Humongous/Free regions per L1 bitmap word load (784 B total
+        // at 196 GiB = 6,272 regions, 0 descriptor cache misses on Old words).
         for (size_t w = 0U; w < nWords; w++) {
             uint64_t validMask =
                 HelixSwar_ValidWordMask64(committed, (uint32_t)w);
+            uint64_t eagerW =
+                includeYoungEager
+                    ? atomic_load_explicit(&heap->youngEagerLeafBitmap[w],
+                                           memory_order_relaxed)
+                    : 0ULL;
             uint64_t cand = (atomic_load_explicit(&heap->youngRegionBitmap[w],
                                                   memory_order_relaxed) |
                              atomic_load_explicit(&heap->rawPtrRegionBitmap[w],
-                                                  memory_order_relaxed)) &
+                                                  memory_order_relaxed) |
+                             eagerW) &
                             validMask;
             uint64_t outWord = 0ULL;
             while (cand != 0ULL) {
@@ -1870,10 +1980,14 @@ void HelixRoots_BuildReadOnlyYoungBits(HelixHeap *heap, uint32_t committed,
                 HelixRegionState st = (HelixRegionState)atomic_load_explicit(
                     &rr->state, memory_order_relaxed);
                 bool isRaw = HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_RAW_PTR);
+                bool isYoungEager =
+                    includeYoungEager &&
+                    HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_YOUNG_EAGER) &&
+                    !HelixRegion_IsInactiveState(st);
                 if (((st == HELIX_REGION_YOUNG ||
                       st == HELIX_REGION_YOUNG_SURVIVOR) &&
                      (!HelixRegion_StaysInYoungGc(rr) || isRaw)) ||
-                    (st == HELIX_REGION_OLD && isRaw)) {
+                    (st == HELIX_REGION_OLD && isRaw) || isYoungEager) {
                     outWord |= (1ULL << bit);
                 }
             }
@@ -1881,16 +1995,24 @@ void HelixRoots_BuildReadOnlyYoungBits(HelixHeap *heap, uint32_t committed,
         }
         return;
     }
+    const bool includeYoungEagerFallback =
+        HelixHeap_YoungEagerLeafRegions(heap) > 0U &&
+        !atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed);
     memset(youngBits, 0, nWords * sizeof(uint64_t));
     for (uint32_t ri = 0; ri < committed; ri++) {
         HelixRegion *rr = &heap->regions[ri];
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
             &rr->state, memory_order_relaxed);
+        bool isYoungEager =
+            includeYoungEagerFallback &&
+            HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_YOUNG_EAGER) &&
+            !HelixRegion_IsInactiveState(st);
         if (((st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) &&
              (!HelixRegion_StaysInYoungGc(rr) ||
               HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_RAW_PTR))) ||
             (st == HELIX_REGION_OLD &&
-             HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_RAW_PTR))) {
+             HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_RAW_PTR)) ||
+            isYoungEager) {
             youngBits[ri >> 6] |= (1ULL << (ri & 63u));
         }
     }
@@ -2189,6 +2311,10 @@ void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
             memset(seenWordsBuf, 0, sizeof(seenWordsBuf));
             seenWordsPtr = seenWordsBuf;
         }
+    } else if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY && pinRegions &&
+               onRoot == NULL && heap->youngPinnedRootCaptureActive) {
+        memset(seenWordsBuf, 0, sizeof(seenWordsBuf));
+        seenWordsPtr = seenWordsBuf;
     }
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     uint64_t stackYoungBits[HELIX_YOUNG_BITSET_WORDS];
@@ -2289,9 +2415,21 @@ static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
     }
     if (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
         if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR) {
+            // This pause may take back a large span without references, which
+            // never moves.
+            if (UNLIKELY(HelixRegion_HasFlag(r,
+                                             HELIX_REGION_FLAG_YOUNG_EAGER)) &&
+                !HelixRegion_IsInactiveState(st) &&
+                lookupWord <
+                    atomic_load_explicit(&r->top, memory_order_relaxed)) {
+                HelixRegion_SetCyclePinMask(
+                    &heap->regions[HelixHeap_SpanHeadId(heap, rIdx)],
+                    HELIX_CYCLE_PIN_YOUNG);
+            }
             return;
         }
-        if (HelixRegion_StaysInYoungGc(r)) {
+        if (HelixRegion_StaysInYoungGc(r) &&
+            !HelixHeap_ShouldCaptureYoungPinnedRootSTW(heap, r)) {
             return;
         }
         // Any other pin says that the object must not move, but not that the
@@ -2300,7 +2438,7 @@ static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
         if (UNLIKELY(HelixRegion_IsPinned(r))) {
             if (lookupWord <
                 atomic_load_explicit(&r->top, memory_order_relaxed)) {
-                HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
+                helixPinExactRoot(ctx, r, lookupWord);
             }
             return;
         }
@@ -2333,7 +2471,7 @@ static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
             obj = (Object *)lookupWord;
             assert(HelixHeap_FindObjectContaining(heap, lookupWord) == obj);
         } else if (ctx->onRoot == NULL) {
-            HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
+            helixPinExactRoot(ctx, r, lookupWord);
             ctx->spPrecisePinned++;
             return;
         }
@@ -2367,8 +2505,7 @@ static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
     }
 
     uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
-    HelixRegion_SetCyclePinMask(&heap->regions[objRIdx],
-                                HelixRoots_CyclePinMaskForFilter(ctx->filter));
+    helixPinExactRoot(ctx, &heap->regions[objRIdx], (uintptr_t)obj);
     ctx->spPrecisePinned++;
     if (ctx->onRoot != NULL) {
         ctx->onRoot(heap, obj, ctx->userCtx);

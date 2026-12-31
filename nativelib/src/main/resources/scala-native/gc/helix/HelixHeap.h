@@ -205,17 +205,47 @@ typedef enum HelixWorkerTask {
 #define HELIX_WEAK_PROC_YOUNG ((uint8_t)1)
 #define HELIX_WEAK_PROC_OLD ((uint8_t)2)
 
+// Bounded Init-Young STW root-word capture buffer capacity for exact
+// live-object tracing of conservatively cycle-pinned non-leaf Young regions
+// (16 KiB on 64-bit / 8 KiB on 32-bit, lazily allocated alongside
+// `youngPinLiveBitmap`; overflows gracefully to
+// `HELIX_REGION_FLAG_YOUNG_FULL_SCAN`).
+#define HELIX_YOUNG_PINNED_ROOT_CAP 2048U
+
 // Per-region young evacuation state flag in cset_table:
 // 0 = not in CSet
 // 1 = in Young CSet (evacuate to Survivor or promote to Old)
 // 2 = in Old Group CSet (evacuate to Old)
-// 3 = in Young Pin-Probe set (never move; mark live in `youngPinLiveBitmap`
-//     via Roots/Card-Scan/Young-Evac/LVB so Finish-Young STW can prune dead
-//     pins in-Young and immediately reclaim zero-live YOUNG_LEAF regions)
+// 3 = in Young Pin-Probe / Exact-Trace set (never move; mark live in
+//     `youngPinLiveBitmap` via Roots/Card-Scan/Young-Evac/LVB. For `LEAF`
+//     regions: Finish-Young STW prunes dead pins and reclaims zero-live
+//     `YOUNG_LEAF` regions directly in Young. For non-`LEAF` cycle-pinned
+//     regions: live objects discovered from `youngPinnedRootWords`, Old cards,
+//     Young evac, and LVB are traced transitively via `youngWorkQueue` without
+//     `YOUNG_FULL_SCAN`, eliminating dead-sibling nepotism and dead Old card
+//     re-dirtying on in-place tenuring)
+// 4 = in Young Eager-LEAF span probe set (4x Medium LEAF Super-Region or
+//     Humongous LEAF span; never move; mark live via span-head
+//     `HELIX_REGION_FLAG_LEAF_HIT` so Finish-Young STW reclaims zero-hit spans
+//     directly in Young GC without Old GC or granule-bitmap overhead)
+// 5 = monotonically latched variant of `HELIX_CSET_YOUNG_PINNED` transitioned
+//     exclusively via `CAS(3 -> 5)` by a racing Unmanaged/FFI pin or Weak/
+//     Special preservation check, and atomically disarmed via
+//     `atomic_exchange(NONE, seq_cst)` inside Finish-Young / skip STW so a
+//     preempted FFI thread waking up after disarm (or after in-place Old
+//     tenuring / Full STW) fails its CAS harmlessly with zero mutation to
+//     `r->cyclePinned` or `csetTable[i]`.
 #define HELIX_CSET_NONE ((uint8_t)0)
 #define HELIX_CSET_YOUNG ((uint8_t)1)
 #define HELIX_CSET_OLD ((uint8_t)2)
 #define HELIX_CSET_YOUNG_PINNED ((uint8_t)3)
+#define HELIX_CSET_YOUNG_EAGER_LEAF ((uint8_t)4)
+#define HELIX_CSET_YOUNG_PINNED_LATCHED ((uint8_t)5)
+
+static inline bool HelixHeap_IsYoungPinnedCSet(uint8_t cset) {
+    return cset == HELIX_CSET_YOUNG_PINNED ||
+           cset == HELIX_CSET_YOUNG_PINNED_LATCHED;
+}
 
 struct HelixHeap;
 
@@ -493,15 +523,27 @@ typedef struct HelixHeap {
     uint32_t metadataCommittedRegions;
     atomic_bool youngMetadataReady;
     atomic_bool youngPermPinSeen;
+    atomic_bool youngPinnedNonLeafSeen;
     atomic_bool youngLeafSegregationActive;
     atomic_bool youngPinProbeReady;
     atomic_bool oldMetadataReady;
     _Atomic(uint32_t) groupRSetReadyMask;
     // Lazily mapped Young-only granule bitmap exclusively owned by Young GC
-    // (`HELIX_CSET_YOUNG_PINNED` liveness probe; completely disjoint from Old
-    // GC `liveBitmap` & `oldPreclear`). Zero VA/RSS until a Young region is
-    // permanently pinned (`youngPermPinSeen`).
+    // (`HELIX_CSET_YOUNG_PINNED` liveness probe & non-leaf exact tracing;
+    // completely disjoint from Old GC `liveBitmap` & `oldPreclear`). Zero
+    // VA/RSS until a Young region is permanently pinned or conservatively
+    // cycle-pinned (`youngPermPinSeen || youngPinnedNonLeafSeen`).
     HelixBitmap youngPinLiveBitmap;
+    // Fixed-capacity (`HELIX_YOUNG_PINNED_ROOT_CAP`) lock-free root-word buffer
+    // populated during Init-Young STW (`youngPinnedRootCaptureActive == true`)
+    // for parallel Phase-0 resolution of conservatively cycle-pinned non-leaf
+    // `HELIX_CSET_YOUNG_PINNED` objects outside STW. Overflows safely to
+    // `HELIX_REGION_FLAG_YOUNG_FULL_SCAN` when `youngPinnedRootOverflow` trips.
+    uintptr_t *youngPinnedRootWords;
+    bool youngPinnedRootCaptureActive;
+    _Atomic(uint32_t) youngPinnedRootCount;
+    _Atomic(uint32_t) youngPinnedRootCursor;
+    atomic_bool youngPinnedRootOverflow;
     // Snapshot of dirty cards taken at Young GC start for concurrent scanning.
     uint8_t *cardSnapshot;
     // Accumulated incremental dirty cards during multi-round old evacuation
@@ -590,6 +632,10 @@ typedef struct HelixHeap {
     // Young + RAW_PTR words) across all committed <= maxRegions (up to 65,534
     // regions / 8 TiB).
     _Atomic(uint64_t) *rawPtrRegionBitmap;
+    // 1 for active `HELIX_REGION_FLAG_YOUNG_EAGER` constituent regions
+    // (4x Medium LEAF Super-Regions and Humongous LEAF spans eligible for
+    // zero-copy Young-GC eager reclamation; strictly empty while oldGcActive).
+    _Atomic(uint64_t) *youngEagerLeafBitmap;
     uint64_t *stwYoungRootBitmap;
     uint32_t freeBitmapWords;
 
@@ -621,6 +667,10 @@ typedef struct HelixHeap {
     _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) youngRegionCount;
     _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) oldRegionCount;
     _Atomic(uint32_t) humongousRegionCount;
+    // Exact count of regions currently carrying `HELIX_REGION_FLAG_YOUNG_EAGER`
+    // (subset of `oldRegionCount + humongousRegionCount`, accounted toward
+    // Young demand rather than Old trigger until tenured).
+    _Atomic(uint32_t) youngEagerLeafRegionCount;
     _Atomic(uint32_t) emergencyRegionId;
     atomic_bool emergencyClaimed;
     // Lock-free hot DIRTY free-region magazine eliminating global `regionLock`
@@ -669,6 +719,12 @@ typedef struct HelixHeap {
     // frames with zero card scanning and zero deref marking).
     HelixMediumSuperPool activeMediumPool;
     HelixMediumSuperPool activeMediumLeafPool;
+    // Init-Young STW cursor watermark per `activeMediumLeafPool` slot so
+    // actively filling 4x Medium LEAF super-regions keep packing to ~92-96%
+    // density while idle/tight/explicit-GC slots retire for immediate Young
+    // eager reclamation (stored outside `HelixMediumSuperPool` to preserve its
+    // exact cache-line-aligned size across 64B and 128B line architectures).
+    uintptr_t activeMediumLeafLastCursor[HELIX_MEDIUM_POOL_SLOTS];
     // Free gaps inside swept pinned Young regions (protected by `regionLock`
     // with lock-free hint/bytes for zero fast-path overhead).
     struct HelixRecycledGap *recycledGaps;
@@ -762,6 +818,13 @@ typedef struct HelixHeap {
     // reduction (used to escalate liveThreshold past 85% and suppress futile
     // copy-pool ping-pong loops).
     _Atomic(uint32_t) consecutiveLowGainOldGcs;
+    // Closed-loop empirical survival feedback & exponential cooldown for
+    // `YOUNG_EAGER_LEAF` large pointer-free spans (updated once per Young/Old
+    // cycle, zero hot-path false sharing).
+    _Atomic(uint32_t) youngEagerLeafSurvPermille;
+    _Atomic(uint32_t) youngEagerLeafBackoff;
+    _Atomic(uint32_t) youngEagerLeafCooldownOldGcs;
+    atomic_uint_fast64_t youngEagerLeafCooldownArmedNs;
     atomic_uint_fast64_t lastOldGcCountOnYoungSkip;
     atomic_uint_fast64_t coRunYoungDuringOldMarkCount;
     atomic_uint_fast64_t preemptYoungDuringOldPhase4Count;
@@ -795,6 +858,8 @@ typedef struct HelixHeap {
         atomic_uint_fast64_t mediumSuperRegionAllocs;
     atomic_uint_fast64_t mediumSuperRegionsOpened;
     atomic_uint_fast64_t mediumSuperFallbackHumongous;
+    atomic_uint_fast64_t youngEagerLeafReclaimedRegions;
+    atomic_uint_fast64_t youngEagerLeafReclaimedSpans;
     atomic_uint_fast64_t stalledMutators;
     // Cumulative mutator allocation-stall telemetry (updated strictly on the
     // slow allocation-stall path in `handleAllocationStall`; zero fast-path or
@@ -2732,6 +2797,88 @@ static inline bool HelixHeap_HasYoungPinProbeBitmap(const HelixHeap *heap) {
                                 memory_order_acquire);
 }
 
+// True iff an Init-Young STW conservative root word pointing into
+// Young/Survivor region `r` must be captured into `youngPinnedRootWords`
+// (rather than skipping after the first `HELIX_CYCLE_PIN_YOUNG` stamp) so `r`
+// can use exact live-object tracing instead of
+// `HELIX_REGION_FLAG_YOUNG_FULL_SCAN`.
+static inline bool
+HelixHeap_ShouldCaptureYoungPinnedRootSTW(const HelixHeap *heap,
+                                          const HelixRegion *r) {
+    // Do NOT gate capture on mutable `transientPinCount`: an Unmanaged FFI
+    // thread can call `unpin_scoped` (1 -> 0) between Init-Young STW root scan
+    // and the CSet arming loop; capturing conservative root words regardless
+    // avoids lost roots while `permanentPinCount` and region flags stay
+    // monotone across Init-Young STW.
+    return heap->youngPinnedRootCaptureActive &&
+           heap->youngPinnedRootWords != NULL &&
+           !atomic_load_explicit(&heap->youngPinnedRootOverflow,
+                                 memory_order_relaxed) &&
+           !HelixRegion_HasFlagRelaxed(
+               r, HELIX_REGION_FLAG_LEAF | HELIX_REGION_FLAG_RAW_PTR |
+                      HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN) &&
+           atomic_load_explicit(&r->permanentPinCount, memory_order_relaxed) ==
+               0U;
+}
+
+static inline void HelixHeap_RecordYoungPinnedRootWordSTW(HelixHeap *heap,
+                                                          uintptr_t word) {
+    if (UNLIKELY(atomic_load_explicit(&heap->youngPinnedRootOverflow,
+                                      memory_order_relaxed))) {
+        return;
+    }
+    uint32_t idx = atomic_fetch_add_explicit(&heap->youngPinnedRootCount, 1U,
+                                             memory_order_relaxed);
+    if (LIKELY(idx < HELIX_YOUNG_PINNED_ROOT_CAP)) {
+        heap->youngPinnedRootWords[idx] = word;
+    } else {
+        atomic_store_explicit(&heap->youngPinnedRootOverflow, true,
+                              memory_order_relaxed);
+    }
+}
+
+// Atomically latch an armed `HELIX_CSET_YOUNG_PINNED` region into
+// `HELIX_CSET_YOUNG_PINNED_LATCHED` via `CAS(3 -> 5)`. Because the latch lives
+// in the same byte that Finish-Young STW disarms with
+// `atomic_exchange(NONE, seq_cst)`, a preempted Unmanaged/FFI thread waking up
+// after disarm (or after in-place tenuring to `OLD` / Full STW) fails the CAS
+// harmlessly with zero mutation to `r->cyclePinned` or `csetTable[rIdx]`.
+static inline void HelixHeap_LatchYoungPinnedCSet(HelixHeap *heap,
+                                                  uint32_t rIdx) {
+    uint8_t expected = HELIX_CSET_YOUNG_PINNED;
+    (void)atomic_compare_exchange_strong_explicit(
+        (_Atomic(uint8_t) *)&heap->csetTable[rIdx], &expected,
+        HELIX_CSET_YOUNG_PINNED_LATCHED, memory_order_seq_cst,
+        memory_order_acquire);
+}
+
+// Weak/special preservation check for BOTH `LEAF` and non-`LEAF`
+// `HELIX_CSET_YOUNG_PINNED` regions. Whenever a region is preserved due to a
+// transient FFI pin (`transientPinCount > 0`), monotonically latches
+// `csetTable[rIdx]` (`3 -> 5`) via CAS so Finish-Young STW unconditionally
+// preserves/rescues the region even if the racing FFI thread observes
+// `csetTable == NONE` and drops `transientPinCount` back to 0 before Finish-
+// Young reads it (verified by GenMC Kernels #40 & #42).
+static inline bool HelixHeap_IsYoungPinnedPreservedAndLatch(HelixHeap *heap,
+                                                            uint32_t rIdx) {
+    uint8_t cset = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_acquire);
+    if (cset == HELIX_CSET_YOUNG_PINNED_LATCHED) {
+        return true;
+    }
+    HelixRegion *r = &heap->regions[rIdx];
+    if ((atomic_load_explicit(&r->cyclePinned, memory_order_acquire) &
+         HELIX_CYCLE_PIN_YOUNG) != 0U) {
+        return true;
+    }
+    if (atomic_load_explicit(&r->transientPinCount, memory_order_acquire) >
+        0U) {
+        HelixHeap_LatchYoungPinnedCSet(heap, rIdx);
+        return true;
+    }
+    return false;
+}
+
 static inline bool HelixHeap_HasOldMetadata(const HelixHeap *heap) {
     return atomic_load_explicit(&heap->oldMetadataReady, memory_order_acquire);
 }
@@ -2764,6 +2911,81 @@ void HelixHeap_DeferFreeYoungBatchSTW(HelixHeap *heap,
                                       bool clearOldTables);
 void HelixHeap_DeferFreeOldBatchSTW(HelixHeap *heap, const uint32_t *regionIds,
                                     uint32_t count);
+void HelixHeap_TenureAllYoungEagerLeafSTW(HelixHeap *heap);
+
+static inline uint32_t HelixHeap_YoungEagerLeafRegions(const HelixHeap *heap) {
+    return atomic_load_explicit(&heap->youngEagerLeafRegionCount,
+                                memory_order_relaxed);
+}
+
+static inline uint32_t HelixHeap_SpanHeadId(const HelixHeap *heap,
+                                            uint32_t rIdx) {
+    const HelixRegion *r = &heap->regions[rIdx];
+    HelixRegionState st =
+        (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
+    if (st == HELIX_REGION_HUMONGOUS_CONT || HelixRegion_IsSuperCont(r)) {
+        uint32_t off = r->humongousSpan;
+        if (LIKELY(off > 0U && off <= rIdx)) {
+            return rIdx - off;
+        }
+    }
+    return rIdx;
+}
+
+static inline uint32_t HelixHeap_SpanLength(const HelixHeap *heap,
+                                            uint32_t headId) {
+    const HelixRegion *r = &heap->regions[headId];
+    if (HelixRegion_IsSuperHead(r)) {
+        return HELIX_MEDIUM_SUPER_SPAN;
+    }
+    HelixRegionState st =
+        (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
+    if (st == HELIX_REGION_HUMONGOUS_START) {
+        uint32_t sp = r->humongousSpan;
+        return sp > 0U ? sp : 1U;
+    }
+    return 1U;
+}
+
+static inline bool HelixHeap_IsYoungEagerSpanPinned(const HelixHeap *heap,
+                                                    uint32_t headId,
+                                                    uint32_t span,
+                                                    memory_order order) {
+    uint32_t comm = HelixHeap_CommittedRegions(heap);
+    if (span == 0U || headId >= comm || span > comm - headId) {
+        return true;
+    }
+    for (uint32_t k = 0U; k < span; k++) {
+        const HelixRegion *rk = &heap->regions[headId + k];
+        if (atomic_load_explicit(&rk->transientPinCount, order) > 0U ||
+            atomic_load_explicit(&rk->permanentPinCount, order) > 0U ||
+            (atomic_load_explicit(&rk->cyclePinned, memory_order_acquire) &
+             HELIX_CYCLE_PIN_YOUNG) != 0U) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline bool HelixHeap_IsYoungEagerSpanAlive(HelixHeap *heap,
+                                                   uint32_t headId,
+                                                   uint32_t span,
+                                                   memory_order pinOrder) {
+    // Check every constituent region's pin counters STRICTLY BEFORE span-head
+    // `HELIX_REGION_FLAG_LEAF_HIT` (`acquire`), pairing with a concurrent
+    // Unmanaged/FFI pinner (`transientPin++ (sc) -> load cset (sc) ->
+    // LEAF_HIT=1 (acq_rel) -> transientPin-- (rel)`). When a WeakRef/WeakSlot
+    // check preserves the span due to an active pin, monotonically latch
+    // `HELIX_REGION_FLAG_LEAF_HIT` on `headId` so Finish-Young cannot reclaim
+    // the span if the FFI pinner observes `cset == NONE` and unpins before
+    // Finish-Young inspects `transientPinCount`.
+    if (HelixHeap_IsYoungEagerSpanPinned(heap, headId, span, pinOrder)) {
+        HelixRegion_SetFlag(&heap->regions[headId], HELIX_REGION_FLAG_LEAF_HIT);
+        return true;
+    }
+    return HelixRegion_HasFlag(&heap->regions[headId],
+                               HELIX_REGION_FLAG_LEAF_HIT);
+}
 void HelixHeap_DrainHotFreeMagLocked(HelixHeap *heap);
 void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
                                    bool clearOldTables);

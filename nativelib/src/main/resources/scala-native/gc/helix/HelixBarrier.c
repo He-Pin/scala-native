@@ -240,27 +240,70 @@ helixLoadBarrierEvacSlow(void *ref, void *slot, uint32_t cset,
     assert((uintptr_t)__builtin_frame_address(0) % 16U == 0U);
 #endif
     HelixHeap *heap = &helixHeap;
-    if (UNLIKELY(cset == HELIX_CSET_YOUNG_PINNED)) {
-        // Probed pinned Young region: never copy or install a forwarding word.
-        // Mark the referenced object live in `youngPinLiveBitmap` (strictly
-        // before concurrent Young weak processing freezes the bitmap) so
-        // Finish-Young STW preserves its pin and liveness even if the mutator
-        // immediately overwrites the source slot before card scan visits it.
+    if (UNLIKELY(cset == HELIX_CSET_YOUNG_EAGER_LEAF)) {
+        // Probed Young-Eager-LEAF span (4x Medium LEAF Super-Region or
+        // Humongous LEAF): never copy or forward. Stamp span-head
+        // `HELIX_REGION_FLAG_LEAF_HIT` strictly before Young weak processing
+        // freezes liveness so Finish-Young STW preserves this span even if the
+        // mutator immediately clears the source slot before card scan visits.
+        if (LIKELY(
+                (atomic_load_explicit(
+                     (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
+                     memory_order_acquire) &
+                 HELIX_WEAK_PROC_YOUNG) == 0)) {
+            uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)ref);
+            if (LIKELY(rIdx < HelixHeap_CommittedRegions(heap))) {
+                uint32_t headId = HelixHeap_SpanHeadId(heap, rIdx);
+                HelixRegion *head = &heap->regions[headId];
+                if (!HelixRegion_HasFlagRelaxed(head,
+                                                HELIX_REGION_FLAG_LEAF_HIT)) {
+                    HelixRegion_SetFlag(head, HELIX_REGION_FLAG_LEAF_HIT);
+                }
+            }
+        }
+        return ref;
+    }
+    if (UNLIKELY(HelixHeap_IsYoungPinnedCSet(cset))) {
+        // Probed/exact-traced pinned Young region: never copy or install a
+        // forwarding word. Mark the referenced object live in
+        // `youngPinLiveBitmap` (and for non-LEAF exact-traced regions, enqueue
+        // onto `youngWorkQueue` on first discovery, strictly before concurrent
+        // Young weak processing freezes the bitmap) so Finish-Young STW
+        // preserves its pin/liveness and traces its outgoing references even if
+        // the mutator immediately overwrites the source slot before workers
+        // visit it.
         if (LIKELY(
                 (atomic_load_explicit(
                      (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
                      memory_order_acquire) &
                  HELIX_WEAK_PROC_YOUNG) == 0)) {
             uintptr_t addr = (uintptr_t)ref;
-            if (LIKELY((addr & (HELIX_ALLOC_ALIGNMENT - 1U)) == 0U)) {
-                HelixBitmap_SetAtomic(&heap->youngPinLiveBitmap,
-                                      HelixHeap_GranuleIndex(heap, addr));
-            } else {
-                Object *base = HelixHeap_FindObjectContaining(heap, addr);
-                if (base != NULL) {
-                    HelixBitmap_SetAtomic(
-                        &heap->youngPinLiveBitmap,
-                        HelixHeap_GranuleIndex(heap, (uintptr_t)base));
+            uint32_t committed = HelixHeap_CommittedRegions(heap);
+            uint32_t rIdx = HelixHeap_RegionIndex(heap, addr);
+            if (LIKELY(rIdx < committed)) {
+                uintptr_t rTop = atomic_load_explicit(&heap->regions[rIdx].top,
+                                                      memory_order_acquire);
+                if (LIKELY(addr < rTop)) {
+                    Object *base =
+                        (LIKELY(isWideSlot == 0U &&
+                                (addr & (HELIX_ALLOC_ALIGNMENT - 1U)) == 0U &&
+                                HelixHeap_IsValidRetiredObjectStart(
+                                    heap, rIdx, (Object *)addr)))
+                            ? (Object *)addr
+                            : HelixHeap_FindObjectContaining(heap, addr);
+                    if (LIKELY(base != NULL)) {
+                        uint32_t bRIdx =
+                            HelixHeap_RegionIndex(heap, (uintptr_t)base);
+                        if (LIKELY(bRIdx < committed &&
+                                   HelixHeap_IsYoungPinnedCSet(
+                                       atomic_load_explicit(
+                                           (_Atomic(uint8_t) *)&heap
+                                               ->csetTable[bRIdx],
+                                           memory_order_acquire)))) {
+                            (void)HelixCollector_MarkYoungPinnedObject(
+                                heap, base, bRIdx, NULL, true);
+                        }
+                    }
                 }
             }
         }
@@ -439,10 +482,10 @@ scalanative_GC_helix_load_barrier_fast(void *ref, void *slot) {
         uintptr_t off = (uintptr_t)ref - st->heapBase;
         if (UNLIKELY(off < st->heapSize)) {
             size_t rIdx = off >> st->regionShift;
-            if (UNLIKELY(atomic_load_explicit(
-                             (_Atomic(uint8_t) *)&st->csetTable[rIdx],
-                             memory_order_relaxed) != 0)) {
-                return scalanative_GC_helix_load_barrier(ref, slot);
+            uint8_t cset = atomic_load_explicit(
+                (_Atomic(uint8_t) *)&st->csetTable[rIdx], memory_order_relaxed);
+            if (UNLIKELY(cset != HELIX_CSET_NONE)) {
+                return helixLoadBarrierEvacSlow(ref, slot, cset, 0U);
             }
         }
     }
@@ -457,10 +500,10 @@ scalanative_GC_helix_load_barrier_wide_fast(void *ref, void *slot) {
         uintptr_t off = (uintptr_t)ref - st->heapBase;
         if (UNLIKELY(off < st->heapSize)) {
             size_t rIdx = off >> st->regionShift;
-            if (UNLIKELY(atomic_load_explicit(
-                             (_Atomic(uint8_t) *)&st->csetTable[rIdx],
-                             memory_order_relaxed) != 0)) {
-                return scalanative_GC_helix_load_barrier_wide(ref, slot);
+            uint8_t cset = atomic_load_explicit(
+                (_Atomic(uint8_t) *)&st->csetTable[rIdx], memory_order_relaxed);
+            if (UNLIKELY(cset != HELIX_CSET_NONE)) {
+                return helixLoadBarrierEvacSlow(ref, slot, cset, 1U);
             }
         }
     }
@@ -615,9 +658,22 @@ scalanative_GC_helix_weak_ref_get(void *referentSlot) {
                 }
                 return NULL;
             }
-        } else if (UNLIKELY(yCSet == HELIX_CSET_YOUNG_PINNED)) {
-            if (!HelixRegion_IsTransientOrCyclePinned(&heap->regions[rIdx],
-                                                      HELIX_CYCLE_PIN_YOUNG) &&
+        } else if (UNLIKELY(yCSet == HELIX_CSET_YOUNG_EAGER_LEAF)) {
+            uint32_t headId = HelixHeap_SpanHeadId(heap, rIdx);
+            uint32_t span = HelixHeap_SpanLength(heap, headId);
+            if (!HelixHeap_IsYoungEagerSpanAlive(heap, headId, span,
+                                                 memory_order_acquire)) {
+                if (HelixSlot_CasStrong(referentSlot, false, val, 0,
+                                        memory_order_release,
+                                        memory_order_relaxed)) {
+                    atomic_store_explicit(&heap->weakRefsCollectedPending, true,
+                                          memory_order_release);
+                    HelixCollector_SignalWeakRefsCollected(heap);
+                }
+                return NULL;
+            }
+        } else if (UNLIKELY(HelixHeap_IsYoungPinnedCSet(yCSet))) {
+            if (!HelixHeap_IsYoungPinnedPreservedAndLatch(heap, rIdx) &&
                 !HelixBitmap_Test(&heap->youngPinLiveBitmap,
                                   HelixHeap_GranuleIndex(heap, val))) {
                 if (HelixSlot_CasStrong(referentSlot, false, val, 0,
@@ -728,9 +784,22 @@ scalanative_GC_helix_weak_ref_refers_to(void *referentSlot, void *expectedObj) {
                 }
                 return expectedObj == NULL;
             }
-        } else if (UNLIKELY(yCSet == HELIX_CSET_YOUNG_PINNED)) {
-            if (!HelixRegion_IsTransientOrCyclePinned(&heap->regions[rIdx],
-                                                      HELIX_CYCLE_PIN_YOUNG) &&
+        } else if (UNLIKELY(yCSet == HELIX_CSET_YOUNG_EAGER_LEAF)) {
+            uint32_t headId = HelixHeap_SpanHeadId(heap, rIdx);
+            uint32_t span = HelixHeap_SpanLength(heap, headId);
+            if (!HelixHeap_IsYoungEagerSpanAlive(heap, headId, span,
+                                                 memory_order_acquire)) {
+                if (HelixSlot_CasStrong(referentSlot, false, val, 0,
+                                        memory_order_release,
+                                        memory_order_relaxed)) {
+                    atomic_store_explicit(&heap->weakRefsCollectedPending, true,
+                                          memory_order_release);
+                    HelixCollector_SignalWeakRefsCollected(heap);
+                }
+                return expectedObj == NULL;
+            }
+        } else if (UNLIKELY(HelixHeap_IsYoungPinnedCSet(yCSet))) {
+            if (!HelixHeap_IsYoungPinnedPreservedAndLatch(heap, rIdx) &&
                 !HelixBitmap_Test(&heap->youngPinLiveBitmap,
                                   HelixHeap_GranuleIndex(heap, val))) {
                 if (HelixSlot_CasStrong(referentSlot, false, val, 0,
@@ -923,6 +992,49 @@ NOINLINE int32_t scalanative_GC_helix_interior_identity_hash_code(void *ptr) {
 // =============================================================================
 // Object & Region Pinning (for identityHashCode, Array.at, Monitor, FFI, etc.)
 // =============================================================================
+// Shared Dekker response when `pin` / `pin_raw_ptr` / `pin_scoped` (which may
+// execute on Unmanaged FFI threads concurrently with Finish-Young / Reclaim-
+// Young STW) observes `HelixHeap_IsYoungPinnedCSet(csetAfter)`:
+//  - For `LEAF` regions: marks `base` live in `youngPinLiveBitmap` so Finish-
+//    Young preserves `base`'s pin while still pruning other dead pins.
+//  - For non-`LEAF` exact-traced regions: linearizes via `CAS(csetTable[rIdx]:
+//    YOUNG_PINNED -> YOUNG_PINNED_LATCHED, seq_cst)` STRICTLY BEFORE setting
+//    `youngPinLiveBitmap` (NEVER pushes onto `youngWorkQueue` and NEVER writes
+//    `r->cyclePinned`). If CAS succeeds (or `csetTable` is already `LATCHED`),
+//    Finish-Young `atomic_exchange(NONE, seq_cst)` is guaranteed to observe
+//    `LATCHED` and rescue `r` to fixpoint even if `unpin_scoped` drops
+//    `transientPinCount` back to 0 before Finish-Young reads it; if CAS
+//    observes `HELIX_CSET_NONE`, Finish-Young already disarmed `r`, so we skip
+//    `youngPinLiveBitmap` cleanly (preventing an untraced `BIT_Y` bit from
+//    surviving into exact-pruned `allocBitmap` without rescuing its children —
+//    verified by GenMC Kernel #42).
+static inline void helixPinObservedYoungPinnedRegion(HelixHeap *heap,
+                                                     uint32_t rIdx,
+                                                     HelixRegion *r,
+                                                     Object *base,
+                                                     uint8_t csetAfter) {
+    if (HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF)) {
+        HelixBitmap_SetAtomic(&heap->youngPinLiveBitmap,
+                              HelixHeap_GranuleIndex(heap, (uintptr_t)base));
+        return;
+    }
+    if (csetAfter == HELIX_CSET_YOUNG_PINNED) {
+        uint8_t exp = HELIX_CSET_YOUNG_PINNED;
+        if (atomic_compare_exchange_strong_explicit(
+                (_Atomic(uint8_t) *)&heap->csetTable[rIdx], &exp,
+                HELIX_CSET_YOUNG_PINNED_LATCHED, memory_order_seq_cst,
+                memory_order_seq_cst)) {
+            csetAfter = HELIX_CSET_YOUNG_PINNED_LATCHED;
+        } else {
+            csetAfter = exp;
+        }
+    }
+    if (csetAfter == HELIX_CSET_YOUNG_PINNED_LATCHED) {
+        HelixBitmap_SetAtomic(&heap->youngPinLiveBitmap,
+                              HelixHeap_GranuleIndex(heap, (uintptr_t)base));
+    }
+}
+
 HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
     HelixHeap *heap = &helixHeap;
     if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj)) {
@@ -984,11 +1096,16 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
     atomic_thread_fence(memory_order_seq_cst);
     uint8_t csetAfter = atomic_load_explicit(
         (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_seq_cst);
-    if (UNLIKELY(csetAfter == HELIX_CSET_YOUNG_PINNED)) {
+    if (UNLIKELY(HelixHeap_IsYoungPinnedCSet(csetAfter))) {
         // Object is actively being pinned while its Young region is in a
-        // Pin-Probe cycle: mark it live BEFORE releasing `transientPinCount`
-        // so Finish-Young STW never prunes this live pin.
-        HelixBitmap_SetAtomic(&heap->youngPinLiveBitmap, granule);
+        // Pin-Probe / Exact-Trace cycle: linearize CAS-latch on non-LEAF
+        // regions strictly before marking `youngPinLiveBitmap` BEFORE
+        // releasing `transientPinCount`.
+        helixPinObservedYoungPinnedRegion(heap, rIdx, r, target, csetAfter);
+        atomic_thread_fence(memory_order_seq_cst);
+    } else if (UNLIKELY(csetAfter == HELIX_CSET_YOUNG_EAGER_LEAF)) {
+        uint32_t headId = HelixHeap_SpanHeadId(heap, rIdx);
+        HelixRegion_SetFlag(&heap->regions[headId], HELIX_REGION_FLAG_LEAF_HIT);
         atomic_thread_fence(memory_order_seq_cst);
     }
     HelixRegion_ReleaseTransientPin(r);
@@ -1005,7 +1122,8 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
     // Full STW (`helix_recomputeRegionPermanentPinsSTW`); avoiding an
     // out-of-STW decrement prevents races against concurrent pinners and
     // metadata resets.
-    if (UNLIKELY(csetAfter != HELIX_CSET_YOUNG_PINNED &&
+    if (UNLIKELY(!HelixHeap_IsYoungPinnedCSet(csetAfter) &&
+                 csetAfter != HELIX_CSET_YOUNG_EAGER_LEAF &&
                  (wasInCSet || csetAfter != HELIX_CSET_NONE))) {
         Object *fwd = HelixObject_SynchronizePinHeader(target);
         if (fwd != target && HelixHeap_ContainsPtr(heap, fwd)) {
@@ -1057,6 +1175,14 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
             &heap->regions[fastIdx].state, memory_order_acquire);
         if (UNLIKELY(fastSt == HELIX_REGION_HUMONGOUS_START ||
                      fastSt == HELIX_REGION_HUMONGOUS_CONT)) {
+            if (UNLIKELY(atomic_load_explicit(
+                             (_Atomic(uint8_t) *)&heap->csetTable[fastIdx],
+                             memory_order_acquire) ==
+                         HELIX_CSET_YOUNG_EAGER_LEAF)) {
+                uint32_t headId = HelixHeap_SpanHeadId(heap, fastIdx);
+                HelixRegion_SetFlag(&heap->regions[headId],
+                                    HELIX_REGION_FLAG_LEAF_HIT);
+            }
             return ptr;
         }
     }
@@ -1131,9 +1257,15 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
         uint8_t csetAfter = atomic_load_explicit(
             (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_seq_cst);
         if (LIKELY(csetAfter == HELIX_CSET_NONE ||
-                   csetAfter == HELIX_CSET_YOUNG_PINNED)) {
-            if (UNLIKELY(csetAfter == HELIX_CSET_YOUNG_PINNED)) {
-                HelixBitmap_SetAtomic(&heap->youngPinLiveBitmap, granule);
+                   HelixHeap_IsYoungPinnedCSet(csetAfter) ||
+                   csetAfter == HELIX_CSET_YOUNG_EAGER_LEAF)) {
+            if (UNLIKELY(HelixHeap_IsYoungPinnedCSet(csetAfter))) {
+                helixPinObservedYoungPinnedRegion(heap, rIdx, r, base,
+                                                  csetAfter);
+            } else if (UNLIKELY(csetAfter == HELIX_CSET_YOUNG_EAGER_LEAF)) {
+                uint32_t headId = HelixHeap_SpanHeadId(heap, rIdx);
+                HelixRegion_SetFlag(&heap->regions[headId],
+                                    HELIX_REGION_FLAG_LEAF_HIT);
             }
             HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
             if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
@@ -1220,11 +1352,16 @@ NOINLINE void *scalanative_GC_pin_scoped(void *obj) {
         uint8_t csetAfter = atomic_load_explicit(
             (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_seq_cst);
         if (LIKELY(csetAfter == HELIX_CSET_NONE ||
-                   csetAfter == HELIX_CSET_YOUNG_PINNED)) {
-            if (UNLIKELY(csetAfter == HELIX_CSET_YOUNG_PINNED)) {
-                HelixBitmap_SetAtomic(
-                    &heap->youngPinLiveBitmap,
-                    HelixHeap_GranuleIndex(heap, (uintptr_t)base));
+                   HelixHeap_IsYoungPinnedCSet(csetAfter) ||
+                   csetAfter == HELIX_CSET_YOUNG_EAGER_LEAF)) {
+            if (UNLIKELY(HelixHeap_IsYoungPinnedCSet(csetAfter))) {
+                helixPinObservedYoungPinnedRegion(heap, rIdx, r, base,
+                                                  csetAfter);
+                atomic_thread_fence(memory_order_seq_cst);
+            } else if (UNLIKELY(csetAfter == HELIX_CSET_YOUNG_EAGER_LEAF)) {
+                uint32_t headId = HelixHeap_SpanHeadId(heap, rIdx);
+                HelixRegion_SetFlag(&heap->regions[headId],
+                                    HELIX_REGION_FLAG_LEAF_HIT);
             }
             if (UNLIKELY(!atomic_load_explicit(
                     &heap->youngLeafSegregationActive, memory_order_relaxed))) {
@@ -1720,6 +1857,7 @@ static void registerRawPtrOwnerImpl(HelixHeap *heap, Object *obj,
                 if (UNLIKELY((trCset == HELIX_CSET_YOUNG &&
                               !HelixRegion_IsPinnedForDomain(
                                   tr, HELIX_CYCLE_PIN_YOUNG)) ||
+                             trCset == HELIX_CSET_YOUNG_EAGER_LEAF ||
                              (trCset == HELIX_CSET_OLD &&
                               !HelixRegion_IsPinnedForDomain(
                                   tr, HELIX_CYCLE_PIN_OLD_GROUP)))) {
@@ -1730,6 +1868,26 @@ static void registerRawPtrOwnerImpl(HelixHeap *heap, Object *obj,
             }
             HelixRegionState tst = (HelixRegionState)atomic_load_explicit(
                 &tr->state, memory_order_acquire);
+            if (!HelixRegion_IsInactiveState(tst) &&
+                UNLIKELY(
+                    HelixRegion_HasFlag(tr, HELIX_REGION_FLAG_YOUNG_EAGER))) {
+                if (allowYoungTargets) {
+                    uint8_t trCset = atomic_load_explicit(
+                        (_Atomic(uint8_t) *)&heap->csetTable[trIdx],
+                        memory_order_acquire);
+                    if (UNLIKELY(trCset == HELIX_CSET_YOUNG_EAGER_LEAF)) {
+                        HelixRegion *head =
+                            &heap->regions[HelixHeap_SpanHeadId(heap, trIdx)];
+                        if (!HelixRegion_HasFlagRelaxed(
+                                head, HELIX_REGION_FLAG_LEAF_HIT)) {
+                            HelixRegion_SetFlag(head,
+                                                HELIX_REGION_FLAG_LEAF_HIT);
+                        }
+                    }
+                    needRegister = true;
+                }
+                continue;
+            }
             if (tst == HELIX_REGION_YOUNG ||
                 tst == HELIX_REGION_YOUNG_SURVIVOR) {
                 if (allowYoungTargets) {

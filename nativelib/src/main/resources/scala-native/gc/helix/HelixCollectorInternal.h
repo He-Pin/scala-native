@@ -572,7 +572,8 @@ static inline INLINE void visitObjectPreciseSlotsRangeWithHeader(
                         (_Atomic(uint8_t) *)&heap->csetTable[targetR],
                         memory_order_acquire);
                     if (targetCSet == HELIX_CSET_YOUNG ||
-                        targetCSet == HELIX_CSET_YOUNG_PINNED) {
+                        HelixHeap_IsYoungPinnedCSet(targetCSet) ||
+                        targetCSet == HELIX_CSET_YOUNG_EAGER_LEAF) {
                         YoungSlotCtx *yctx = (YoungSlotCtx *)ctx;
                         if (yctx != NULL && yctx->youngWeakStack != NULL) {
                             HelixLocalStack_Push(yctx->youngWeakStack,
@@ -584,15 +585,19 @@ static inline INLINE void visitObjectPreciseSlotsRangeWithHeader(
                         }
                     } else {
                         // Even when targetR is excluded from Young CSet (e.g.
-                        // cycle-pinned Young/Survivor), keep the card dirty so
-                        // a later Young GC still discovers this cross-gen
-                        // Reference once the target is unpinned.
+                        // cycle-pinned Young/Survivor or active YOUNG_EAGER),
+                        // keep the card dirty so a later Young GC still
+                        // discovers this cross-gen Reference once the target is
+                        // unpinned/probed.
                         HelixRegionState targetSt =
                             (HelixRegionState)atomic_load_explicit(
                                 &heap->regions[targetR].state,
                                 memory_order_acquire);
                         if (targetSt == HELIX_REGION_YOUNG ||
-                            targetSt == HELIX_REGION_YOUNG_SURVIVOR) {
+                            targetSt == HELIX_REGION_YOUNG_SURVIVOR ||
+                            UNLIKELY(HelixRegion_HasFlag(
+                                &heap->regions[targetR],
+                                HELIX_REGION_FLAG_YOUNG_EAGER))) {
                             YoungSlotCtx *yctx = (YoungSlotCtx *)ctx;
                             if (yctx != NULL) {
                                 if (yctx->markSlotCardDirectly) {
@@ -1116,8 +1121,8 @@ static inline bool helixRootFilterSkipRegion(HelixRegion *r,
     if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
             &r->state, memory_order_relaxed);
-        return (st != HELIX_REGION_YOUNG &&
-                st != HELIX_REGION_YOUNG_SURVIVOR) ||
+        return (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR &&
+                !HelixRegion_HasFlag(r, HELIX_REGION_FLAG_YOUNG_EAGER)) ||
                HelixRegion_IsPinned(r);
     }
     if (filter == HELIX_ROOT_FILTER_OLD_GROUP) {
@@ -1181,6 +1186,9 @@ HELIX_INTERNAL void helix_rescuePinnedCSetRegionsSTW(HelixHeap *heap,
                                                      uint8_t csetTag,
                                                      const uint32_t *regionIds,
                                                      uint32_t regionCount);
+HELIX_INTERNAL void helix_rescueExplicitYoungRegionsAndFixpointSTW(
+    HelixHeap *heap, const uint32_t *regionIds, uint32_t regionCount,
+    uint32_t committedEnd);
 HELIX_INTERNAL void helix_workerStwRescuePinned(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void helix_scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
                                                                 uint32_t rIdx);

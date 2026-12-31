@@ -1278,6 +1278,11 @@ void HelixHeap_EnsureYoungPinProbeBitmap(HelixHeap *heap) {
         HelixBitmap_Init(&heap->youngPinLiveBitmap, probeBmMem,
                          heap->granuleCount);
         commitYoungPinProbeRange(heap, 0U, heap->metadataCommittedRegions);
+        if (heap->youngPinnedRootWords == NULL) {
+            heap->youngPinnedRootWords = (uintptr_t *)HelixFootprint_Malloc(
+                HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                (size_t)HELIX_YOUNG_PINNED_ROOT_CAP * sizeof(uintptr_t));
+        }
         atomic_store_explicit(&heap->youngPinProbeReady, true,
                               memory_order_release);
     }
@@ -2601,9 +2606,15 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->metadataCommittedRegions = initRegions;
     atomic_init(&heap->youngMetadataReady, false);
     atomic_init(&heap->youngPermPinSeen, false);
+    atomic_init(&heap->youngPinnedNonLeafSeen, false);
     atomic_init(&heap->youngLeafSegregationActive, false);
     atomic_init(&heap->youngPinProbeReady, false);
     heap->youngPinLiveBitmap.words = NULL;
+    heap->youngPinnedRootWords = NULL;
+    heap->youngPinnedRootCaptureActive = false;
+    atomic_init(&heap->youngPinnedRootCount, 0U);
+    atomic_init(&heap->youngPinnedRootCursor, 0U);
+    atomic_init(&heap->youngPinnedRootOverflow, false);
     atomic_init(&heap->oldMetadataReady, false);
     atomic_init(&heap->groupRSetReadyMask, 0U);
 
@@ -2683,13 +2694,18 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->rawPtrRegionBitmap = (_Atomic(uint64_t) *)HelixFootprint_Calloc(
         HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->freeBitmapWords,
         sizeof(_Atomic(uint64_t)));
+    heap->youngEagerLeafBitmap = (_Atomic(uint64_t) *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->freeBitmapWords,
+        sizeof(_Atomic(uint64_t)));
     heap->stwYoungRootBitmap = (uint64_t *)HelixFootprint_Calloc(
         HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->freeBitmapWords,
         sizeof(uint64_t));
     if (heap->freeHotBitmap == NULL || heap->freeMuzzyBitmap == NULL ||
         heap->freeColdBitmap == NULL || heap->scannableRegionBitmap == NULL ||
         heap->youngRegionBitmap == NULL || heap->oldRegionBitmap == NULL ||
-        heap->rawPtrRegionBitmap == NULL || heap->stwYoungRootBitmap == NULL) {
+        heap->rawPtrRegionBitmap == NULL ||
+        heap->youngEagerLeafBitmap == NULL ||
+        heap->stwYoungRootBitmap == NULL) {
         GC_LOG_ERROR("Helix GC: failed to allocate region bitmaps");
         _Exit(1);
     }
@@ -2701,6 +2717,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->youngRegionCount, 0);
     atomic_init(&heap->oldRegionCount, 0);
     atomic_init(&heap->humongousRegionCount, 0);
+    atomic_init(&heap->youngEagerLeafRegionCount, 0);
     atomic_init(&heap->emergencyRegionId, UINT32_MAX);
     // Starts unavailable (`true`) until HelixHeap_RefillEmergencyReserve
     // installs a valid reserve region, maintaining the invariant
@@ -2720,6 +2737,8 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     helixRaiseActivePoolsToNumaFloor(heap, initRegions);
     HelixMediumPool_Init(&heap->activeMediumPool);
     HelixMediumPool_Init(&heap->activeMediumLeafPool);
+    memset(heap->activeMediumLeafLastCursor, 0,
+           sizeof(heap->activeMediumLeafLastCursor));
     heap->recycledGaps = NULL;
     heap->recycledGapCount = 0U;
     heap->recycledGapCapacity = 0U;
@@ -2758,6 +2777,10 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->consecutiveYoungSkips, 0U);
     atomic_init(&heap->consecutiveZeroReclaimOldGcs, 0U);
     atomic_init(&heap->consecutiveLowGainOldGcs, 0U);
+    atomic_init(&heap->youngEagerLeafSurvPermille, 0U);
+    atomic_init(&heap->youngEagerLeafBackoff, 0U);
+    atomic_init(&heap->youngEagerLeafCooldownOldGcs, 0U);
+    atomic_init(&heap->youngEagerLeafCooldownArmedNs, 0ULL);
     atomic_init(&heap->lastOldGcCountOnYoungSkip, UINT64_MAX);
     atomic_init(&heap->coRunYoungDuringOldMarkCount, 0);
     atomic_init(&heap->preemptYoungDuringOldPhase4Count, 0);
@@ -2775,6 +2798,8 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->mediumSuperRegionAllocs, 0ULL);
     atomic_init(&heap->mediumSuperRegionsOpened, 0ULL);
     atomic_init(&heap->mediumSuperFallbackHumongous, 0ULL);
+    atomic_init(&heap->youngEagerLeafReclaimedRegions, 0ULL);
+    atomic_init(&heap->youngEagerLeafReclaimedSpans, 0ULL);
     atomic_init(&heap->stalledMutators, 0);
     atomic_init(&heap->allocStallCount, 0ULL);
     atomic_init(&heap->allocStallTotalNs, 0ULL);
@@ -3204,6 +3229,8 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
                         heap->rawPtrRegionBitmap, atomicBmBytes);
     HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                        heap->youngEagerLeafBitmap, atomicBmBytes);
+    HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS,
                         heap->stwYoungRootBitmap, freeBmBytes);
     heap->freeHotBitmap = NULL;
     heap->freeMuzzyBitmap = NULL;
@@ -3212,7 +3239,12 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     heap->youngRegionBitmap = NULL;
     heap->oldRegionBitmap = NULL;
     heap->rawPtrRegionBitmap = NULL;
+    heap->youngEagerLeafBitmap = NULL;
     heap->stwYoungRootBitmap = NULL;
+    atomic_store_explicit(&heap->youngEagerLeafRegionCount, 0U,
+                          memory_order_relaxed);
+    memset(heap->activeMediumLeafLastCursor, 0,
+           sizeof(heap->activeMediumLeafLastCursor));
     atomic_store_explicit(&heap->freeMuzzyRegionCount, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->freeCleanRegionCount, 0U,
@@ -3352,10 +3384,25 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     atomic_store_explicit(&heap->youngMetadataReady, false,
                           memory_order_release);
     atomic_store_explicit(&heap->youngPermPinSeen, false, memory_order_release);
+    atomic_store_explicit(&heap->youngPinnedNonLeafSeen, false,
+                          memory_order_release);
     atomic_store_explicit(&heap->youngLeafSegregationActive, false,
                           memory_order_release);
     atomic_store_explicit(&heap->youngPinProbeReady, false,
                           memory_order_release);
+    if (heap->youngPinnedRootWords != NULL) {
+        HelixFootprint_Free(
+            HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->youngPinnedRootWords,
+            (size_t)HELIX_YOUNG_PINNED_ROOT_CAP * sizeof(uintptr_t));
+        heap->youngPinnedRootWords = NULL;
+    }
+    heap->youngPinnedRootCaptureActive = false;
+    atomic_store_explicit(&heap->youngPinnedRootCount, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->youngPinnedRootCursor, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->youngPinnedRootOverflow, false,
+                          memory_order_relaxed);
     atomic_store_explicit(&heap->oldMetadataReady, false, memory_order_release);
     atomic_store_explicit(&heap->groupRSetReadyMask, 0U, memory_order_release);
 
@@ -3983,6 +4030,9 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     uint32_t exactYoung = 0U;
     uint32_t exactOld = 0U;
     uint32_t exactHum = 0U;
+    uint32_t exactYoungEager = 0U;
+    memset(heap->activeMediumLeafLastCursor, 0,
+           sizeof(heap->activeMediumLeafLastCursor));
     for (uint32_t i = 0; i < committed; i++) {
         HelixRegion *r = &heap->regions[i];
         if (heap->csetTable != NULL &&
@@ -3990,7 +4040,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                                  memory_order_relaxed) != HELIX_CSET_NONE) {
             uint8_t oldCSet = atomic_load_explicit(
                 (_Atomic(uint8_t) *)&heap->csetTable[i], memory_order_relaxed);
-            if (oldCSet == HELIX_CSET_YOUNG_PINNED &&
+            if (HelixHeap_IsYoungPinnedCSet(oldCSet) &&
                 HelixHeap_HasYoungPinProbeBitmap(heap) &&
                 heap->youngPinLiveBitmap.words != NULL) {
                 uintptr_t pBase =
@@ -4031,7 +4081,9 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_LEAF_HIT |
                                      HELIX_REGION_FLAG_HAS_FORWARDED |
                                      HELIX_REGION_FLAG_RESCUE_SCANNED |
-                                     HELIX_REGION_FLAG_YOUNG_FULL_SCAN);
+                                     HELIX_REGION_FLAG_YOUNG_FULL_SCAN |
+                                     HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN |
+                                     HELIX_REGION_FLAG_YOUNG_PIN_TENURING);
         if (atomic_load_explicit(&r->state, memory_order_relaxed) ==
             HELIX_REGION_RECLAIMING) {
             // Preserve HELIX_REGION_FLAG_PRETOUCHED if set so child-side decay
@@ -4053,7 +4105,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                                          HELIX_REGION_FLAG_HAS_FORWARDED |
                                          HELIX_REGION_FLAG_SUPER_HEAD |
                                          HELIX_REGION_FLAG_SUPER_CONT |
-                                         HELIX_REGION_FLAG_RAW_PTR);
+                                         HELIX_REGION_FLAG_RAW_PTR |
+                                         HELIX_REGION_FLAG_YOUNG_EAGER);
             r->humongousSpan = 1U;
             atomic_store_explicit(&r->state, HELIX_REGION_FREE,
                                   memory_order_release);
@@ -4077,6 +4130,10 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                    postSt == HELIX_REGION_HUMONGOUS_CONT) {
             exactHum++;
         }
+        if (!HelixRegion_IsInactiveState(postSt) &&
+            (postFlags & HELIX_REGION_FLAG_YOUNG_EAGER) != 0U) {
+            exactYoungEager++;
+        }
         helixUpdateRegionBitmaps(heap, i, postSt, postFlags);
     }
     atomic_store_explicit(&heap->freeRegionCount, exactFree,
@@ -4086,6 +4143,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->oldRegionCount, exactOld,
                           memory_order_release);
     atomic_store_explicit(&heap->humongousRegionCount, exactHum,
+                          memory_order_release);
+    atomic_store_explicit(&heap->youngEagerLeafRegionCount, exactYoungEager,
                           memory_order_release);
     if (heap->freeMuzzyBitmap != NULL && heap->freeColdBitmap != NULL) {
         uint32_t exactMuzzy = 0U;
@@ -4120,6 +4179,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         if (heap->oldRegionBitmap != NULL)
             liveRt += (uint64_t)atomicBmB;
         if (heap->rawPtrRegionBitmap != NULL)
+            liveRt += (uint64_t)atomicBmB;
+        if (heap->youngEagerLeafBitmap != NULL)
             liveRt += (uint64_t)atomicBmB;
         if (heap->stwYoungRootBitmap != NULL)
             liveRt += (uint64_t)freeBmB;
@@ -4173,6 +4234,9 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         if (heap->recycledGaps != NULL)
             liveRt += (uint64_t)((size_t)heap->recycledGapCapacity *
                                  sizeof(struct HelixRecycledGap));
+        if (heap->youngPinnedRootWords != NULL)
+            liveRt += (uint64_t)((size_t)HELIX_YOUNG_PINNED_ROOT_CAP *
+                                 sizeof(uintptr_t));
         liveRt += HelixCompressedRefs_SurvivingRadixBytes(heap);
         liveRt += HelixRoots_SurvivingStackMapBytes();
         // All diagnostic buffers (`HelixTrace` Perfetto ring,
@@ -4184,6 +4248,13 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                               memory_order_release);
 #endif
     }
+    heap->youngPinnedRootCaptureActive = false;
+    atomic_store_explicit(&heap->youngPinnedRootCount, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->youngPinnedRootCursor, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->youngPinnedRootOverflow, false,
+                          memory_order_relaxed);
     heap->reclaimingDeferredCount = 0U;
     heap->reclaimingTransientCount = 0U;
     heap->reclaimYoungHead = HELIX_RECLAIM_LIST_END;
@@ -5169,15 +5240,27 @@ retry_alloc_region:
         // - >= 2x initial heap: wait for ephemeral workloads (<35% survival).
         // - >= 4x initial heap: also wait for mixed-survival bursts (<65%
         //   survival) where the in-flight Young GC will reclaim >35% of CSet.
+        uint32_t eagerLeafR = HelixHeap_YoungEagerLeafRegions(heap);
         uint64_t survEwma = atomic_load_explicit(&heap->youngSurvivalPermille,
                                                  memory_order_relaxed);
         bool epsMode = HelixMemoryControl_IsEpsilon(&heap->memCtrl);
+        bool youngInFlight =
+            atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
+            (eagerLeafR >= 4U &&
+             atomic_load_explicit(&heap->bgInitState, memory_order_acquire) ==
+                 HELIX_BG_RUNNING &&
+             (atomic_load_explicit(&heap->bgYoungRunning,
+                                   memory_order_acquire) ||
+              atomic_load_explicit(&heap->bgRequestYoung,
+                                   memory_order_acquire)));
         bool shouldWaitForYoung =
-            !epsMode && ((curCommitted >= minKeep * 2U && survEwma < 350ULL) ||
+            !epsMode && ((curCommitted >= minKeep && eagerLeafR >= 4U &&
+                          survEwma < 350ULL) ||
+                         (curCommitted >= minKeep * 2U && survEwma < 350ULL) ||
                          (curCommitted >= minKeep * 4U && survEwma < 650ULL));
         if (!waitedForYoung && reserveMode == HELIX_RESERVE_NONE &&
             currentMutatorThread != NULL && shouldWaitForYoung &&
-            atomic_load_explicit(&heap->youngGcActive, memory_order_acquire)) {
+            youngInFlight) {
             waitedForYoung = true;
             mutex_unlock(&heap->regionLock);
             helix_waitBgProgressSlice(heap, 5000000ULL);
@@ -5187,10 +5270,11 @@ retry_alloc_region:
         // empty free list perform a single coordinated step (logarithmic
         // startup burst up to softMaxCeiling, gentle +25% steady-state) instead
         // of a thundering-herd N-way exponential expansion.
-        uint32_t oldR =
+        uint32_t rawOldR =
             atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
             atomic_load_explicit(&heap->humongousRegionCount,
                                  memory_order_relaxed);
+        uint32_t oldR = rawOldR > eagerLeafR ? (rawOldR - eagerLeafR) : 0U;
         if (!epsMode && curCommitted >= minKeep * 4U &&
             oldR >= (curCommitted * 50U) / 100U &&
             !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire)) {
@@ -5719,6 +5803,7 @@ HelixRegion *helix_allocHumongousRegionsModeEx(HelixHeap *heap, uint32_t span,
 
     // Up to 3 growth rounds plus a guaranteed final post-grow pop attempt.
     bool flushedQuarantine = false;
+    bool waitedForYoung = false;
     for (int attempt = 0; attempt < 4; attempt++) {
         mutex_lock(&heap->regionLock);
         HelixHeap_DrainHotFreeMagLocked(heap);
@@ -5790,7 +5875,7 @@ HelixRegion *helix_allocHumongousRegionsModeEx(HelixHeap *heap, uint32_t span,
                 atomic_store_explicit(&r->age, 0, memory_order_relaxed);
                 atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
                 r->idleCycles = 0;
-                r->humongousSpan = (k == 0) ? span : 0;
+                r->humongousSpan = (k == 0U) ? span : k;
                 uint32_t initFlags =
                     isLeaf ? HELIX_REGION_FLAG_LEAF : HELIX_REGION_FLAG_NONE;
                 HelixRegion_ResetLifecycleFlags(r, initFlags,
@@ -5826,6 +5911,38 @@ HelixRegion *helix_allocHumongousRegionsModeEx(HelixHeap *heap, uint32_t span,
             //    stack read/write races and exposure of `dirtyK`/`baseK`
             //    (`base(region R+1)`) to conservative STW root scanning.
             helixZeroHumongousSpanUnmanaged(heap, runStart, span, anyMuzzy);
+            // Strictly after returning to Managed state (`Admit` inside
+            // `helixZeroHumongousSpanUnmanaged`) so Init-Old-Mark STW cannot
+            // race with stamping `HELIX_REGION_FLAG_YOUNG_EAGER`.
+            bool markYoungEager = HelixPolicy_ShouldAllocateYoungEagerLeaf(
+                isLeaf, reserveMode == HELIX_RESERVE_NONE,
+                atomic_load_explicit(&heap->oldGcActive, memory_order_acquire),
+                HelixMemoryControl_IsEpsilon(&heap->memCtrl),
+                atomic_load_explicit(&heap->youngEagerLeafCooldownOldGcs,
+                                     memory_order_acquire));
+            if (markYoungEager) {
+                for (uint32_t k = 0U; k < span; k++) {
+                    uint32_t idK = runStart + k;
+                    HelixRegion *rk = &heap->regions[idK];
+                    HelixRegion_SetFlag(rk, HELIX_REGION_FLAG_YOUNG_EAGER);
+                    if (LIKELY(heap->youngEagerLeafBitmap != NULL)) {
+                        atomic_fetch_or_explicit(
+                            &heap->youngEagerLeafBitmap[idK >> 6],
+                            1ULL << (idK & 63U), memory_order_acq_rel);
+                    }
+                }
+                atomic_fetch_add_explicit(&heap->youngEagerLeafRegionCount,
+                                          span, memory_order_release);
+                atomic_fetch_add_explicit(&heap->youngAllocatedRegions,
+                                          (uint64_t)span, memory_order_relaxed);
+                if (atomic_load_explicit(&heap->youngBurstStartNs,
+                                         memory_order_relaxed) == 0ULL) {
+                    uint64_t zeroNs = 0ULL;
+                    (void)atomic_compare_exchange_strong_explicit(
+                        &heap->youngBurstStartNs, &zeroNs, Time_current_nanos(),
+                        memory_order_release, memory_order_relaxed);
+                }
+            }
             for (uint32_t k = 0; k < span; k++) {
                 HelixRegion *rk = &heap->regions[runStart + k];
                 uintptr_t baseK =
@@ -5833,7 +5950,7 @@ HelixRegion *helix_allocHumongousRegionsModeEx(HelixHeap *heap, uint32_t span,
                 atomic_store_explicit(&rk->top, baseK + heap->regionSize,
                                       memory_order_release);
             }
-            if (reserveMode == HELIX_RESERVE_NONE) {
+            if (reserveMode == HELIX_RESERVE_NONE && !markYoungEager) {
                 atomic_fetch_add_explicit(&heap->directOldAllocBytes,
                                           (uint64_t)span *
                                               (uint64_t)heap->regionSize,
@@ -5861,6 +5978,39 @@ HelixRegion *helix_allocHumongousRegionsModeEx(HelixHeap *heap, uint32_t span,
         if (attempt == 3 || committed >= heap->maxRegions) {
             mutex_unlock(&heap->regionLock);
             return NULL;
+        }
+        if (!waitedForYoung && isLeaf && reserveMode == HELIX_RESERVE_NONE &&
+            !HelixMemoryControl_IsEpsilon(&heap->memCtrl) &&
+            currentMutatorThread != NULL) {
+            uint32_t minKeep =
+                (uint32_t)(heap->minHeapSize >> heap->regionShift);
+            uint32_t eagerLeafR = HelixHeap_YoungEagerLeafRegions(heap);
+            uint64_t survEwma = atomic_load_explicit(
+                &heap->youngSurvivalPermille, memory_order_relaxed);
+            bool bgRunning =
+                atomic_load_explicit(&heap->bgInitState,
+                                     memory_order_acquire) == HELIX_BG_RUNNING;
+            bool youngInFlight =
+                atomic_load_explicit(&heap->youngGcActive,
+                                     memory_order_acquire) ||
+                (bgRunning && (atomic_load_explicit(&heap->bgYoungRunning,
+                                                    memory_order_acquire) ||
+                               atomic_load_explicit(&heap->bgRequestYoung,
+                                                    memory_order_acquire)));
+            bool shouldWaitForYoung =
+                (committed >= minKeep && eagerLeafR >= span &&
+                 survEwma < 350ULL) ||
+                ((uint64_t)committed >= (uint64_t)minKeep * 2ULL &&
+                 survEwma < 350ULL) ||
+                ((uint64_t)committed >= (uint64_t)minKeep * 4ULL &&
+                 survEwma < 650ULL);
+            if (youngInFlight && shouldWaitForYoung) {
+                waitedForYoung = true;
+                mutex_unlock(&heap->regionLock);
+                helix_waitBgProgressSliceForSpan(heap, 5000000ULL, span);
+                attempt--;
+                continue;
+            }
         }
         uint32_t committedRun =
             hasReserveHeadroom ? UINT32_MAX
@@ -5934,9 +6084,13 @@ static void helixRaiseConstituentTops(HelixHeap *heap, uint32_t headId,
 
 static void helix_returnUntouchedSuperRegion(HelixHeap *heap, uint32_t headId) {
     mutex_lock(&heap->regionLock);
+    uint32_t eagerDec = 0U;
     for (uint32_t k = 0U; k < HELIX_MEDIUM_SUPER_SPAN; k++) {
         uint32_t id = headId + k;
         HelixRegion *r = &heap->regions[id];
+        if (HelixRegion_HasFlag(r, HELIX_REGION_FLAG_YOUNG_EAGER)) {
+            eagerDec++;
+        }
         uintptr_t base =
             HelixRegion_Base(heap->heapBase, heap->regionShift, id);
         uintptr_t curDirty =
@@ -5956,6 +6110,10 @@ static void helix_returnUntouchedSuperRegion(HelixHeap *heap, uint32_t headId) {
                                            HELIX_REGION_FREE);
         helixFreeBitmapAddLocked(heap, id);
     }
+    if (eagerDec > 0U) {
+        atomic_fetch_sub_explicit(&heap->youngEagerLeafRegionCount, eagerDec,
+                                  memory_order_release);
+    }
     atomic_fetch_add_explicit(&heap->freeRegionCount, HELIX_MEDIUM_SUPER_SPAN,
                               memory_order_release);
     mutex_unlock(&heap->regionLock);
@@ -5970,6 +6128,7 @@ helix_allocMediumSuperRegionMode(HelixHeap *heap, bool isLeaf,
         return NULL;
     }
     bool flushedQuarantine = false;
+    bool waitedForYoung = false;
     for (int attempt = 0; attempt < 4; attempt++) {
         mutex_lock(&heap->regionLock);
         HelixHeap_DrainHotFreeMagLocked(heap);
@@ -5984,11 +6143,24 @@ helix_allocMediumSuperRegionMode(HelixHeap *heap, bool isLeaf,
                                : HelixHeap_EffectiveMutatorMinFree(heap);
         bool hasReserveHeadroom =
             (freeCount >= span && (freeCount - span) >= minFree);
-        // Strictly LAFF lowest-address first-fit search so long-lived 4x
-        // Medium Super-Regions never pin the high-address tail and block
-        // HelixHeap_TryShrinkTail (Invariant #7).
+        // Ephemeral `YOUNG_EAGER_LEAF` 4x super-regions prefer the calling
+        // mutator's local NUMA node on multi-socket servers (maximizing local
+        // DRAM bandwidth without pinning the high-address tail because they
+        // reclaim in Young GC); long-lived Old 4x super-regions stay strictly
+        // global LAFF lowest-address first-fit (Invariant #7).
+        bool preferNumaLocal = HelixPolicy_ShouldAllocateYoungEagerLeaf(
+            isLeaf, reserveMode == HELIX_RESERVE_NONE,
+            atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed),
+            HelixMemoryControl_IsEpsilon(&heap->memCtrl),
+            atomic_load_explicit(&heap->youngEagerLeafCooldownOldGcs,
+                                 memory_order_relaxed));
+        int superNumaSlot =
+            preferNumaLocal
+                ? HelixHeap_CurrentNumaSlot(heap, (uintptr_t)&flushedQuarantine)
+                : -1;
         uint32_t runStart = hasReserveHeadroom
-                                ? freeBitmapFindRunLocked(heap, committed, span)
+                                ? freeBitmapFindRunSlotLocked(
+                                      heap, committed, span, superNumaSlot)
                                 : UINT32_MAX;
         if (runStart != UINT32_MAX) {
             bool anyClean = false;
@@ -6098,8 +6270,20 @@ helix_allocMediumSuperRegionMode(HelixHeap *heap, bool isLeaf,
                 (heap->reclaimingTransientCount >= span)
                     ? (heap->reclaimingTransientCount - span)
                     : 0U;
+            // Strictly after returning to Managed state (`Admit` inside
+            // `helixZeroHumongousSpanUnmanaged`) and inside `regionLock` so
+            // Init-Old-Mark STW cannot overlap with `YOUNG_EAGER` publication.
+            bool markYoungEager = HelixPolicy_ShouldAllocateYoungEagerLeaf(
+                isLeaf, reserveMode == HELIX_RESERVE_NONE,
+                atomic_load_explicit(&heap->oldGcActive, memory_order_acquire),
+                HelixMemoryControl_IsEpsilon(&heap->memCtrl),
+                atomic_load_explicit(&heap->youngEagerLeafCooldownOldGcs,
+                                     memory_order_acquire));
             for (uint32_t k = 0U; k < span; k++) {
                 HelixRegion *r = &heap->regions[runStart + k];
+                if (markYoungEager) {
+                    HelixRegion_SetFlag(r, HELIX_REGION_FLAG_YOUNG_EAGER);
+                }
                 uint32_t flags =
                     atomic_load_explicit(&r->regionFlags, memory_order_relaxed);
                 helixUpdateRegionBitmaps(heap, r->id, HELIX_REGION_OLD, flags);
@@ -6107,6 +6291,19 @@ helix_allocMediumSuperRegionMode(HelixHeap *heap, bool isLeaf,
                                       memory_order_release);
                 HelixHeap_AccountRegionStateChange(heap, HELIX_REGION_FREE,
                                                    HELIX_REGION_OLD);
+            }
+            if (markYoungEager) {
+                atomic_fetch_add_explicit(&heap->youngEagerLeafRegionCount,
+                                          span, memory_order_release);
+                atomic_fetch_add_explicit(&heap->youngAllocatedRegions,
+                                          (uint64_t)span, memory_order_relaxed);
+                if (atomic_load_explicit(&heap->youngBurstStartNs,
+                                         memory_order_relaxed) == 0ULL) {
+                    uint64_t zeroNs = 0ULL;
+                    (void)atomic_compare_exchange_strong_explicit(
+                        &heap->youngBurstStartNs, &zeroNs, Time_current_nanos(),
+                        memory_order_release, memory_order_relaxed);
+                }
             }
             HelixRegion *head = &heap->regions[runStart];
             mutex_unlock(&heap->regionLock);
@@ -6124,6 +6321,39 @@ helix_allocMediumSuperRegionMode(HelixHeap *heap, bool isLeaf,
         if (attempt == 3 || committed >= heap->maxRegions) {
             mutex_unlock(&heap->regionLock);
             return NULL;
+        }
+        if (!waitedForYoung && isLeaf && reserveMode == HELIX_RESERVE_NONE &&
+            !HelixMemoryControl_IsEpsilon(&heap->memCtrl) &&
+            currentMutatorThread != NULL) {
+            uint32_t minKeep =
+                (uint32_t)(heap->minHeapSize >> heap->regionShift);
+            uint32_t eagerLeafR = HelixHeap_YoungEagerLeafRegions(heap);
+            uint64_t survEwma = atomic_load_explicit(
+                &heap->youngSurvivalPermille, memory_order_relaxed);
+            bool bgRunning =
+                atomic_load_explicit(&heap->bgInitState,
+                                     memory_order_acquire) == HELIX_BG_RUNNING;
+            bool youngInFlight =
+                atomic_load_explicit(&heap->youngGcActive,
+                                     memory_order_acquire) ||
+                (bgRunning && (atomic_load_explicit(&heap->bgYoungRunning,
+                                                    memory_order_acquire) ||
+                               atomic_load_explicit(&heap->bgRequestYoung,
+                                                    memory_order_acquire)));
+            bool shouldWaitForYoung =
+                (committed >= minKeep && eagerLeafR >= span &&
+                 survEwma < 350ULL) ||
+                ((uint64_t)committed >= (uint64_t)minKeep * 2ULL &&
+                 survEwma < 350ULL) ||
+                ((uint64_t)committed >= (uint64_t)minKeep * 4ULL &&
+                 survEwma < 650ULL);
+            if (youngInFlight && shouldWaitForYoung) {
+                waitedForYoung = true;
+                mutex_unlock(&heap->regionLock);
+                helix_waitBgProgressSliceForSpan(heap, 5000000ULL, span);
+                attempt--;
+                continue;
+            }
         }
         uint32_t committedRun =
             hasReserveHeadroom ? UINT32_MAX
@@ -6297,7 +6527,10 @@ helix_allocMediumObjectImpl(HelixHeap *heap, size_t alignedSize, bool isLeaf,
     void *fast =
         helix_tryBumpInMediumPool(heap, pool, alignedSize, isLeaf, fill);
     if (LIKELY(fast != NULL)) {
-        if (countDirectOld) {
+        if (countDirectOld &&
+            !HelixRegion_HasFlag(
+                &heap->regions[HelixHeap_RegionIndex(heap, (uintptr_t)fast)],
+                HELIX_REGION_FLAG_YOUNG_EAGER)) {
             atomic_fetch_add_explicit(&heap->directOldAllocBytes,
                                       (uint64_t)alignedSize,
                                       memory_order_relaxed);
@@ -6371,7 +6604,10 @@ helix_allocMediumObjectImpl(HelixHeap *heap, size_t alignedSize, bool isLeaf,
     }
     atomic_fetch_add_explicit(&heap->mediumSuperRegionAllocs, 1ULL,
                               memory_order_relaxed);
-    if (countDirectOld) {
+    if (countDirectOld &&
+        !HelixRegion_HasFlag(
+            &heap->regions[HelixHeap_RegionIndex(heap, (uintptr_t)result)],
+            HELIX_REGION_FLAG_YOUNG_EAGER)) {
         atomic_fetch_add_explicit(&heap->directOldAllocBytes,
                                   (uint64_t)alignedSize, memory_order_relaxed);
         if (atomic_load_explicit(&heap->directOldBurstStartNs,
@@ -6451,6 +6687,16 @@ void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
                                      HELIX_REGION_FLAG_PIN_BITMAP_DIRTY))) {
         HelixBitmap_ClearAlignedRange(&heap->pinBitmap, startGranule,
                                       startGranule + granulesPerRegion);
+    }
+    if (UNLIKELY(HelixRegion_HasFlag(&heap->regions[regionId],
+                                     HELIX_REGION_FLAG_YOUNG_EAGER))) {
+        if (LIKELY(heap->youngEagerLeafBitmap != NULL)) {
+            atomic_fetch_and_explicit(
+                &heap->youngEagerLeafBitmap[regionId >> 6],
+                ~(1ULL << (regionId & 63U)), memory_order_acq_rel);
+        }
+        atomic_fetch_sub_explicit(&heap->youngEagerLeafRegionCount, 1U,
+                                  memory_order_release);
     }
     HelixRegion_ResetLifecycleFlags(
         &heap->regions[regionId], HELIX_REGION_FLAG_NONE, memory_order_release);
@@ -6602,10 +6848,18 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
     // Clear active property/marking flags immediately while strictly preserving
     // `HELIX_REGION_FLAG_PIN_BITMAP_DIRTY` until
     // `HelixHeap_ClearRegionMetadata` clears `pinBitmap` outside STW.
+    bool wasYoungEager = HelixRegion_HasFlag(r, HELIX_REGION_FLAG_YOUNG_EAGER);
     HelixRegion_ClearFlag(
         r, HELIX_REGION_FLAG_LEAF | HELIX_REGION_FLAG_LEAF_HIT |
                HELIX_REGION_FLAG_HAS_FORWARDED | HELIX_REGION_FLAG_SUPER_HEAD |
-               HELIX_REGION_FLAG_SUPER_CONT | HELIX_REGION_FLAG_RAW_PTR);
+               HELIX_REGION_FLAG_SUPER_CONT | HELIX_REGION_FLAG_RAW_PTR |
+               HELIX_REGION_FLAG_YOUNG_EAGER |
+               HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN |
+               HELIX_REGION_FLAG_YOUNG_PIN_TENURING);
+    if (wasYoungEager) {
+        atomic_fetch_sub_explicit(&heap->youngEagerLeafRegionCount, 1U,
+                                  memory_order_release);
+    }
     atomic_store_explicit(&r->bitmapState, HELIX_BM_FULL, memory_order_relaxed);
     atomic_store_explicit(&heap->hasRecycledRegions, true,
                           memory_order_release);
@@ -6637,6 +6891,7 @@ void HelixHeap_DeferFreeYoungBatchSTW(HelixHeap *heap,
     // `AccountRegionStateChange` 1:1 (preserving `PIN_BITMAP_DIRTY` until
     // `HelixHeap_ClearRegionMetadata` scrubs bitmaps/cards/CRDT outside STW).
     uint32_t youngDec = 0U;
+    uint32_t youngEagerDec = 0U;
     mutex_lock(&heap->regionLock);
     for (uint32_t k = 0U; k < count; k++) {
         uint32_t regionId = regionIds[k];
@@ -6647,6 +6902,8 @@ void HelixHeap_DeferFreeYoungBatchSTW(HelixHeap *heap,
                               HELIX_CSET_NONE, memory_order_release);
         HelixRegionState prevState = (HelixRegionState)atomic_load_explicit(
             &r->state, memory_order_relaxed);
+        bool wasYoungEager =
+            HelixRegion_HasFlag(r, HELIX_REGION_FLAG_YOUNG_EAGER);
         uintptr_t prevTop = atomic_load_explicit(&r->top, memory_order_relaxed);
         uintptr_t regEnd = base + heap->regionSize;
         if (prevTop > regEnd) {
@@ -6676,7 +6933,12 @@ void HelixHeap_DeferFreeYoungBatchSTW(HelixHeap *heap,
             r, HELIX_REGION_FLAG_LEAF | HELIX_REGION_FLAG_LEAF_HIT |
                    HELIX_REGION_FLAG_HAS_FORWARDED |
                    HELIX_REGION_FLAG_SUPER_HEAD | HELIX_REGION_FLAG_SUPER_CONT |
-                   HELIX_REGION_FLAG_RAW_PTR);
+                   HELIX_REGION_FLAG_RAW_PTR | HELIX_REGION_FLAG_YOUNG_EAGER |
+                   HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN |
+                   HELIX_REGION_FLAG_YOUNG_PIN_TENURING);
+        if (wasYoungEager) {
+            youngEagerDec++;
+        }
         atomic_store_explicit(&r->bitmapState, HELIX_BM_FULL,
                               memory_order_relaxed);
         atomic_store_explicit(&r->state, HELIX_REGION_RECLAIMING,
@@ -6695,6 +6957,10 @@ void HelixHeap_DeferFreeYoungBatchSTW(HelixHeap *heap,
     if (youngDec > 0U) {
         atomic_fetch_sub_explicit(&heap->youngRegionCount, youngDec,
                                   memory_order_relaxed);
+    }
+    if (youngEagerDec > 0U) {
+        atomic_fetch_sub_explicit(&heap->youngEagerLeafRegionCount,
+                                  youngEagerDec, memory_order_release);
     }
     atomic_store_explicit(&heap->hasRecycledRegions, true,
                           memory_order_release);
@@ -6781,6 +7047,7 @@ void HelixHeap_DeferFreeOldBatchSTW(HelixHeap *heap, const uint32_t *regionIds,
     uint32_t oldDec = 0U;
     uint32_t humDec = 0U;
     uint32_t youngDec = 0U;
+    uint32_t youngEagerDec = 0U;
     mutex_lock(&heap->regionLock);
     for (uint32_t k = 0U; k < count; k++) {
         uint32_t regionId = regionIds[k];
@@ -6789,6 +7056,8 @@ void HelixHeap_DeferFreeOldBatchSTW(HelixHeap *heap, const uint32_t *regionIds,
             HelixRegion_Base(heap->heapBase, heap->regionShift, regionId);
         HelixRegionState prevState = (HelixRegionState)atomic_load_explicit(
             &r->state, memory_order_relaxed);
+        bool wasYoungEager =
+            HelixRegion_HasFlag(r, HELIX_REGION_FLAG_YOUNG_EAGER);
         uintptr_t prevTop = atomic_load_explicit(&r->top, memory_order_relaxed);
         uintptr_t regEnd = base + heap->regionSize;
         if (prevTop > regEnd) {
@@ -6818,7 +7087,12 @@ void HelixHeap_DeferFreeOldBatchSTW(HelixHeap *heap, const uint32_t *regionIds,
             r, HELIX_REGION_FLAG_LEAF | HELIX_REGION_FLAG_LEAF_HIT |
                    HELIX_REGION_FLAG_HAS_FORWARDED |
                    HELIX_REGION_FLAG_SUPER_HEAD | HELIX_REGION_FLAG_SUPER_CONT |
-                   HELIX_REGION_FLAG_RAW_PTR);
+                   HELIX_REGION_FLAG_RAW_PTR | HELIX_REGION_FLAG_YOUNG_EAGER |
+                   HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN |
+                   HELIX_REGION_FLAG_YOUNG_PIN_TENURING);
+        if (wasYoungEager) {
+            youngEagerDec++;
+        }
         atomic_store_explicit(&r->bitmapState, HELIX_BM_FULL,
                               memory_order_relaxed);
         atomic_store_explicit(&r->state, HELIX_REGION_RECLAIMING,
@@ -6850,6 +7124,10 @@ void HelixHeap_DeferFreeOldBatchSTW(HelixHeap *heap, const uint32_t *regionIds,
         atomic_fetch_sub_explicit(&heap->youngRegionCount, youngDec,
                                   memory_order_relaxed);
     }
+    if (youngEagerDec > 0U) {
+        atomic_fetch_sub_explicit(&heap->youngEagerLeafRegionCount,
+                                  youngEagerDec, memory_order_release);
+    }
     atomic_store_explicit(&heap->hasRecycledRegions, true,
                           memory_order_release);
     if (oldDec > 0U || humDec > 0U) {
@@ -6858,6 +7136,38 @@ void HelixHeap_DeferFreeOldBatchSTW(HelixHeap *heap, const uint32_t *regionIds,
     }
     heap->reclaimingDeferredCount += count;
     mutex_unlock(&heap->regionLock);
+}
+
+void HelixHeap_TenureAllYoungEagerLeafSTW(HelixHeap *heap) {
+    memset(heap->activeMediumLeafLastCursor, 0,
+           sizeof(heap->activeMediumLeafLastCursor));
+    if (LIKELY(atomic_load_explicit(&heap->youngEagerLeafRegionCount,
+                                    memory_order_acquire) == 0U)) {
+        return;
+    }
+    if (heap->youngEagerLeafBitmap == NULL) {
+        atomic_store_explicit(&heap->youngEagerLeafRegionCount, 0U,
+                              memory_order_release);
+        return;
+    }
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    uint32_t nWords = (committed + 63U) >> 6;
+    for (uint32_t w = 0U; w < nWords; w++) {
+        uint64_t bits = atomic_exchange_explicit(&heap->youngEagerLeafBitmap[w],
+                                                 0ULL, memory_order_acq_rel);
+        while (bits != 0ULL) {
+            uint32_t id = (w << 6) + (uint32_t)HelixSwar_Ctz64(bits);
+            bits = HelixSwar_ClearLowestBit64(bits);
+            if (id >= committed) {
+                break;
+            }
+            HelixRegion *r = &heap->regions[id];
+            HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_YOUNG_EAGER |
+                                         HELIX_REGION_FLAG_LEAF_HIT);
+        }
+    }
+    atomic_store_explicit(&heap->youngEagerLeafRegionCount, 0U,
+                          memory_order_release);
 }
 
 void HelixHeap_WorkerReclaimRegions(HelixHeap *heap, int workerId) {

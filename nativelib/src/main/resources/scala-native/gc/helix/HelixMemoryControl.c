@@ -3662,11 +3662,14 @@ void HelixMemoryControl_OnGcCycleEnd(HelixHeap *heap, bool isOldGc,
     // Combine baseline heuristic with MemBalancer square-root headroom +
     // 4-cycle rolling-max `consMark` floor (active strictly during pulse hold
     // or above-target GC intensity) + conditional-clamping anti-windup PI.
-    uint32_t liveOldR =
+    uint32_t eagerLeafR = HelixHeap_YoungEagerLeafRegions(heap);
+    uint32_t rawOldR =
         atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
         atomic_load_explicit(&heap->humongousRegionCount, memory_order_relaxed);
+    uint32_t liveOldR = rawOldR > eagerLeafR ? (rawOldR - eagerLeafR) : 0U;
     uint32_t nurseryR =
-        atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
+        atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed) +
+        eagerLeafR;
     if (reclaimedRegions > nurseryR) {
         nurseryR = reclaimedRegions;
     }

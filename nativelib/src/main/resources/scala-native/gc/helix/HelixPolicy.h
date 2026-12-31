@@ -409,6 +409,58 @@ bool HelixPolicy_ShouldUseYoungLeafPool(bool segregationActive, uint32_t freeR,
                                         uint32_t reserveR,
                                         uint32_t activeStripes);
 
+// Pure closed-loop scale-adaptive policy for generational eager Young
+// reclamation of large pointer-free spans (`4x Medium LEAF Super-Regions` and
+// `Humongous LEAF` spans), spanning 2 MiB embedded MCUs through 1 TiB+ NUMA
+// servers:
+// - Allocated as `YOUNG_EAGER` strictly for mutator leaf allocations outside
+//   any active Old GC (`!oldGcActive`, preserving mutual exclusion with Old
+//   Mark/Phase 4), outside Epsilon no-GC mode, and outside adaptive cooldown
+//   (`cooldownOldGcs == 0`).
+// - Surviving spans carry zero outgoing pointers (`0` card scans) and do zero
+//   evacuation copying (`0 B` copied per Young GC). Their tenuring horizon
+//   steps down smoothly by 1 cycle per survival band (no 2x cliff) and caps at
+//   `HELIX_PROMOTION_AGE` (`2`) on ultra-compact embedded heaps (`< 64`
+//   committed regions) so tiny SRAM heaps never hold surviving spans 4 cycles:
+//   - `< 250‰`: `4` cycles (`2` on `< 64`-region embedded heaps);
+//   - `250..499‰`: `3` cycles (`2` on `< 64`-region embedded heaps);
+//   - `500..699‰`: `2` cycles (moderate cache retention);
+//   - `>= 700‰` or fill-mode (`curTenuring <= 1`): `1` cycle (immediate
+//   tenure).
+// - When empirical survival stays >= `750‰` (`>= minProbeR` probed regions,
+//   scaling down to `1` region on `< 16`-region embedded heaps where 4x
+//   super-regions are disabled, and `4` on `>= 32`-region heaps), gentle
+//   bounded backoff (`1 -> 2 -> 4 -> 8` Old GCs, with a `10 s` wall-clock cap
+//   so low-Old-GC-rate multi-TB servers re-probe promptly) routes large LEAF
+//   spans directly to `OLD_LEAF`; bidirectional hysteresis steps backoff down
+//   by `-1` on moderate survival (`250..649‰`) and exits cooldown in 1 Young
+//   GC via `0.4/0.6` EWMA recovery when ephemeral streaming (`< 250‰`) resumes.
+#define HELIX_YOUNG_EAGER_LEAF_TENURE_AGE 4U
+#define HELIX_YOUNG_EAGER_LEAF_COMPACT_REGIONS 64U
+#define HELIX_YOUNG_EAGER_LEAF_LOW_SURV_PM 250U
+#define HELIX_YOUNG_EAGER_LEAF_MID_SURV_PM 500U
+#define HELIX_YOUNG_EAGER_LEAF_STEPDOWN_SURV_PM 650U
+#define HELIX_YOUNG_EAGER_LEAF_HIGH_SURV_PM 700U
+#define HELIX_YOUNG_EAGER_LEAF_BYPASS_SURV_PM 750U
+#define HELIX_YOUNG_EAGER_LEAF_COOLDOWN_BASE_OLD 1U
+#define HELIX_YOUNG_EAGER_LEAF_MAX_BACKOFF 3U
+#define HELIX_YOUNG_EAGER_LEAF_COOLDOWN_MAX_NS 10000000000ULL
+bool HelixPolicy_ShouldAllocateYoungEagerLeaf(bool isLeaf, bool isMutatorAlloc,
+                                              bool oldGcActive, bool isEpsilon,
+                                              uint32_t cooldownOldGcs);
+uint8_t HelixPolicy_ComputeYoungEagerLeafTenureAge(uint8_t curTenuring,
+                                                   uint32_t eagerSurvPermille,
+                                                   uint32_t committedRegions);
+bool HelixPolicy_ShouldTenureYoungEagerLeaf(uint8_t nextAge,
+                                            uint8_t curTenuring,
+                                            uint32_t eagerSurvPermille,
+                                            uint32_t committedRegions);
+void HelixPolicy_UpdateYoungEagerLeafFeedback(
+    uint32_t prevSurvPm, uint32_t prevBackoff, uint32_t probedRegions,
+    uint32_t reclaimedRegions, uint32_t committedRegions,
+    uint32_t *outNextSurvPm, uint32_t *outNextBackoff,
+    uint32_t *outCooldownOldGcs);
+
 uint32_t HelixPolicy_ComputeStarvedNurseryCap(uint32_t committed,
                                               uint32_t activeStripes);
 
@@ -601,6 +653,22 @@ bool HelixPolicy_WillPinnedRegionTenureThisStw(bool oldActive, uint8_t curAge,
                                                uint8_t pinnedPromoAge,
                                                uint32_t permanentPinCount,
                                                bool isRawPtrRegion);
+
+// Bounded final-probe tenuring decision at Finish-Young STW for a probed
+// `HELIX_CSET_YOUNG_PINNED` `YOUNG_LEAF` region (`!vtPinned`). Init-Young STW
+// always probes unblocked `YOUNG_LEAF` regions even at `curAge >= effPromoAge`
+// so regions freed when a pinned parent region tenures to OLD are reclaimed on
+// the very next cycle instead of tenuring dead into `permPinOld`. At
+// Finish-Young STW, tenure strictly when `!oldActive` and either:
+//  - `!conservativeKeep`: a permanently-pinned object was freshly proved live
+//    (`livePinCount > 0`) at `curAge >= effPromoAge`; or
+//  - `conservativeKeep`: a racing transient pin or evac abort prevented pruning
+//    at `curAge >= effPromoAge + 1` (strictly bounded residency, zero leaks).
+bool HelixPolicy_ShouldTenureProbedYoungLeafAtFinish(bool oldActive,
+                                                     uint8_t curAge,
+                                                     uint8_t effPromoAge,
+                                                     uint32_t livePinCount,
+                                                     bool conservativeKeep);
 
 size_t HelixPolicy_ComputeStwRootWorkUnits(
     size_t actualStackBytes, size_t customBytes, size_t specialCount,

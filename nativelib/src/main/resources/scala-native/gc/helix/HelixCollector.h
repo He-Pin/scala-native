@@ -48,6 +48,19 @@ Object *HelixCollector_EvacuateObjectVerifiedEx(HelixHeap *heap, Object *obj,
                                                 HelixAllocBuffer *oldPlab,
                                                 HelixAllocBuffer *oldLeafPlab);
 
+// Mark an object inside a `HELIX_CSET_YOUNG_PINNED` region live in
+// `youngPinLiveBitmap`; for non-`LEAF` exact-traced regions, enqueue the object
+// on its first 0 -> 1 discovery onto `localStack` (or `&heap->youngWorkQueue`
+// when `localStack == NULL`) so its outgoing references are traced
+// transitively. Tags the queued item with `HELIX_YOUNG_ITEM_VERIFIED_TAG` ONLY
+// when `verifiedSource` is true, preserving unverified-card quarantine whenever
+// `oldReclaimedEver && !youngOldLiveValid`. Returns true iff
+// `youngPinLiveBitmap` transitioned 0 -> 1.
+HELIX_INTERNAL bool
+HelixCollector_MarkYoungPinnedObject(HelixHeap *heap, Object *obj,
+                                     uint32_t rIdx, HelixLocalStack *localStack,
+                                     bool verifiedSource);
+
 // Trigger a single-phase concurrent Young GC.
 // Returns true if a cycle ran.
 bool HelixCollector_CollectYoung(HelixHeap *heap, bool callerIsMutator);

@@ -572,6 +572,8 @@ void test_young_leaf_segregation_and_unchecked_perm_pin_old(void);
 void test_direct_buffer_pool_external_pressure_and_fast_pin(void);
 void test_raw_ptr_box_keeps_pinned_leaf_region(void);
 void test_direct_page_store_3tier_simd_and_purge(void);
+void test_young_eager_leaf_medium_and_humongous_reclamation(void);
+void test_exact_pinned_non_leaf_young_tracing(void);
 
 typedef struct HelixTestMockFrame {
     size_t pc;

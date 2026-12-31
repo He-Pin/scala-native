@@ -543,6 +543,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
     HelixActivePool_ResetSlots(&heap->activeYoungLeafPool);
     HelixActivePool_ResetSlots(&heap->activeRawPtrPool);
+    HelixHeap_TenureAllYoungEagerLeafSTW(heap);
     HelixHeap_ClearRecycledGaps(heap);
     (void)HelixVerify_FlushQuarantine(heap);
     mutex_lock(&heap->regionLock);
@@ -1461,6 +1462,14 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     }
 
     atomic_store_explicit(&heap->clearSoftReferences, false,
+                          memory_order_release);
+    atomic_store_explicit(&heap->youngEagerLeafSurvPermille, 0U,
+                          memory_order_release);
+    atomic_store_explicit(&heap->youngEagerLeafBackoff, 0U,
+                          memory_order_release);
+    atomic_store_explicit(&heap->youngEagerLeafCooldownOldGcs, 0U,
+                          memory_order_release);
+    atomic_store_explicit(&heap->youngEagerLeafCooldownArmedNs, 0ULL,
                           memory_order_release);
     atomic_store_explicit(&heap->lastYoungPinnedRegions, 0U,
                           memory_order_release);

@@ -28,6 +28,21 @@ static void helix_scanObjectConservativeFieldsEx(
 #endif
 );
 
+static inline void helixSpecialRecordYoungPinnedRootWordSTW(SpecialScanCtx *ctx,
+                                                            HelixHeap *heap,
+                                                            uintptr_t w) {
+    if (ctx->seenWords != NULL) {
+        size_t slot = ((size_t)(w >> HELIX_ALLOC_ALIGNMENT_SHIFT) ^
+                       (size_t)(w >> (HELIX_ALLOC_ALIGNMENT_SHIFT + 8U))) &
+                      (HELIX_STW_OLD_MARK_SEEN_SLOTS - 1U);
+        if (ctx->seenWords[slot] == w) {
+            return;
+        }
+        ctx->seenWords[slot] = w;
+    }
+    HelixHeap_RecordYoungPinnedRootWordSTW(heap, w);
+}
+
 static inline void helixRecordOldPinRegion(SpecialScanCtx *ctx, uint32_t rIdx) {
     if (ctx->oldPinOverflow) {
         return;
@@ -154,6 +169,13 @@ static inline void scanSpecialWordGeneral(SpecialScanCtx *ctx, uintptr_t w) {
     if (obj != NULL) {
         if (ctx->pinRegions) {
             uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+            if (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
+                UNLIKELY(HelixRegion_HasFlag(&heap->regions[objRIdx],
+                                             HELIX_REGION_FLAG_YOUNG_EAGER))) {
+                objRIdx = HelixHeap_SpanHeadId(heap, objRIdx);
+                ctx->hitYoungGen = true;
+                ctx->youngPinOverflow = true;
+            }
             HelixRegion_SetCyclePinMask(
                 &heap->regions[objRIdx],
                 HelixRoots_CyclePinMaskForFilter(ctx->filter));
@@ -200,6 +222,10 @@ NO_SANITIZE void helix_scanSpecialConservativeRange(void *rawCtx, void *low,
         ctx->onObj == NULL && !ctx->skipAboveTams) {
         const atomic_uint_fast64_t *const youngBmp = heap->youngRegionBitmap;
         const atomic_uint_fast64_t *const rawBmp = heap->rawPtrRegionBitmap;
+        const atomic_uint_fast64_t *const eagerBmp =
+            (HelixHeap_YoungEagerLeafRegions(heap) > 0U)
+                ? heap->youngEagerLeafBitmap
+                : NULL;
         const bool useYoungOrRawBmp = (youngBmp != NULL && rawBmp != NULL);
         HELIX_SIMD_FOR_EACH_HEAP_WORD(cur, end, heapBase, heapSpan, w, {
             uint32_t rIdx = (uint32_t)((w - heapBase) >> regionShift);
@@ -209,7 +235,10 @@ NO_SANITIZE void helix_scanSpecialConservativeRange(void *rawCtx, void *low,
                 size_t wi = (size_t)rIdx >> 6;
                 uint64_t bits =
                     atomic_load_explicit(&youngBmp[wi], memory_order_relaxed) |
-                    atomic_load_explicit(&rawBmp[wi], memory_order_relaxed);
+                    atomic_load_explicit(&rawBmp[wi], memory_order_relaxed) |
+                    (eagerBmp != NULL ? atomic_load_explicit(
+                                            &eagerBmp[wi], memory_order_relaxed)
+                                      : 0ULL);
                 if (((bits >> (rIdx & 63u)) & 1ULL) == 0ULL) {
                     continue;
                 }
@@ -227,6 +256,22 @@ NO_SANITIZE void helix_scanSpecialConservativeRange(void *rawCtx, void *low,
                         ctx->hitYoungGen = true;
                         ctx->youngPinOverflow = true;
                     }
+                } else if (UNLIKELY(HelixRegion_HasFlag(
+                               r, HELIX_REGION_FLAG_YOUNG_EAGER))) {
+                    uintptr_t rTop =
+                        atomic_load_explicit(&r->top, memory_order_relaxed);
+                    if (w < rTop) {
+                        uint32_t headId = HelixHeap_SpanHeadId(heap, rIdx);
+                        HelixRegion *hr = &regions[headId];
+                        if ((atomic_load_explicit(&hr->cyclePinned,
+                                                  memory_order_relaxed) &
+                             HELIX_CYCLE_PIN_YOUNG) == 0U) {
+                            HelixRegion_SetCyclePinMask(hr,
+                                                        HELIX_CYCLE_PIN_YOUNG);
+                        }
+                        ctx->hitYoungGen = true;
+                        ctx->youngPinOverflow = true;
+                    }
                 }
                 continue;
             }
@@ -237,6 +282,10 @@ NO_SANITIZE void helix_scanSpecialConservativeRange(void *rawCtx, void *low,
             if ((atomic_load_explicit(&r->cyclePinned, memory_order_relaxed) &
                  HELIX_CYCLE_PIN_YOUNG) == 0U) {
                 HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
+            }
+            if (!isRawPtrRegion &&
+                HelixHeap_ShouldCaptureYoungPinnedRootSTW(heap, r)) {
+                helixSpecialRecordYoungPinnedRootWordSTW(ctx, heap, w);
             }
             if (UNLIKELY(isRawPtrRegion)) {
                 ctx->hitYoungGen = true;
@@ -569,6 +618,28 @@ static void helix_scanObjectConservativeFieldsEx(
                                 HelixRegion_SetCyclePinMask(
                                     wr, HELIX_CYCLE_PIN_YOUNG);
                             }
+                            if (HelixHeap_ShouldCaptureYoungPinnedRootSTW(heap,
+                                                                          wr)) {
+                                helixSpecialRecordYoungPinnedRootWordSTW(
+                                    &sctx, heap, w);
+                            }
+                        }
+                    } else if (!HelixRegion_IsInactiveState(wst) &&
+                               UNLIKELY(HelixRegion_HasFlag(
+                                   wr, HELIX_REGION_FLAG_YOUNG_EAGER))) {
+                        uintptr_t rTop = atomic_load_explicit(
+                            &wr->top, memory_order_relaxed);
+                        if (w < rTop) {
+                            uint32_t headId = HelixHeap_SpanHeadId(heap, wRIdx);
+                            HelixRegion *hr = &heap->regions[headId];
+                            sctx.hitYoungGen = true;
+                            sctx.youngPinOverflow = true;
+                            if ((atomic_load_explicit(&hr->cyclePinned,
+                                                      memory_order_relaxed) &
+                                 HELIX_CYCLE_PIN_YOUNG) == 0U) {
+                                HelixRegion_SetCyclePinMask(
+                                    hr, HELIX_CYCLE_PIN_YOUNG);
+                            }
                         }
                     }
                     continue;
@@ -648,6 +719,14 @@ static void helix_scanObjectConservativeFieldsEx(
                     if (pinRegions) {
                         uint32_t rIdx =
                             HelixHeap_RegionIndex(heap, (uintptr_t)target);
+                        if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
+                            UNLIKELY(HelixRegion_HasFlag(
+                                &heap->regions[rIdx],
+                                HELIX_REGION_FLAG_YOUNG_EAGER))) {
+                            rIdx = HelixHeap_SpanHeadId(heap, rIdx);
+                            sctx.hitYoungGen = true;
+                            sctx.youngPinOverflow = true;
+                        }
                         HelixRegion_SetCyclePinMask(
                             &heap->regions[rIdx],
                             HelixRoots_CyclePinMaskForFilter(filter));
@@ -845,6 +924,9 @@ static inline bool helixReplayCachedYoungPinSlotSTW(HelixHeap *heap,
              HELIX_CYCLE_PIN_YOUNG) == 0U) {
             HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
         }
+        if (!HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF)) {
+            HelixRegion_SetFlag(r, HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN);
+        }
         if (pinnedTenureAge > 0U) {
             HelixRegion_SetFlag(r, HELIX_REGION_FLAG_YOUNG_VT_PIN);
         }
@@ -861,7 +943,8 @@ static inline bool helixReplayCachedYoungPinSlotSTW(HelixHeap *heap,
         }
         return true;
     }
-    if (st == HELIX_REGION_OLD) {
+    if (st == HELIX_REGION_OLD &&
+        !HelixRegion_HasFlag(r, HELIX_REGION_FLAG_YOUNG_EAGER)) {
         *slotRegId = UINT32_MAX;
         return true;
     }
@@ -1273,6 +1356,31 @@ void helix_workerStwPruneSpecials(HelixHeap *heap, int workerId) {
                                    &heap->regions[rIdx], pinDomainMask)) {
                         resolved = obj;
                     }
+                } else if (UNLIKELY(csetTag == HELIX_CSET_YOUNG &&
+                                    HelixHeap_IsYoungPinnedCSet(
+                                        heap->csetTable[rIdx]))) {
+                    if (!pruneUnforwarded ||
+                        HelixHeap_IsYoungPinnedPreservedAndLatch(heap, rIdx) ||
+                        HelixBitmap_Test(
+                            &heap->youngPinLiveBitmap,
+                            HelixHeap_GranuleIndex(heap, (uintptr_t)obj))) {
+                        resolved = obj;
+                    }
+                } else if (UNLIKELY(
+                               csetTag == HELIX_CSET_YOUNG &&
+                               pruneUnforwarded &&
+                               heap->csetTable[rIdx] == HELIX_CSET_NONE &&
+                               isYoungRegionState(
+                                   (HelixRegionState)atomic_load_explicit(
+                                       &heap->regions[rIdx].state,
+                                       memory_order_relaxed)) &&
+                               atomic_load_explicit(
+                                   &heap->regions[rIdx].bitmapState,
+                                   memory_order_acquire) == HELIX_BM_FULL &&
+                               !HelixBitmap_Test(&heap->allocBitmap,
+                                                 HelixHeap_GranuleIndex(
+                                                     heap, (uintptr_t)obj)))) {
+                    resolved = NULL;
                 } else {
                     resolved = obj;
                 }
@@ -1417,6 +1525,30 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
                 }
                 // Else: unforwarded in unpinned CSet region being freed ->
                 // dead!
+            } else if (UNLIKELY(csetTag == HELIX_CSET_YOUNG &&
+                                HelixHeap_IsYoungPinnedCSet(
+                                    heap->csetTable[rIdx]))) {
+                if (!pruneUnforwarded ||
+                    HelixHeap_IsYoungPinnedPreservedAndLatch(heap, rIdx) ||
+                    HelixBitmap_Test(
+                        &heap->youngPinLiveBitmap,
+                        HelixHeap_GranuleIndex(heap, (uintptr_t)obj))) {
+                    resolved = obj;
+                }
+            } else if (UNLIKELY(csetTag == HELIX_CSET_YOUNG &&
+                                pruneUnforwarded &&
+                                heap->csetTable[rIdx] == HELIX_CSET_NONE &&
+                                isYoungRegionState(
+                                    (HelixRegionState)atomic_load_explicit(
+                                        &heap->regions[rIdx].state,
+                                        memory_order_relaxed)) &&
+                                atomic_load_explicit(
+                                    &heap->regions[rIdx].bitmapState,
+                                    memory_order_acquire) == HELIX_BM_FULL &&
+                                !HelixBitmap_Test(&heap->allocBitmap,
+                                                  HelixHeap_GranuleIndex(
+                                                      heap, (uintptr_t)obj)))) {
+                resolved = NULL;
             } else {
                 resolved = obj;
             }
@@ -1578,6 +1710,10 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
                 seenWordsPtr = seenWordsBuf;
             }
         }
+    } else if (st->filter == HELIX_ROOT_FILTER_YOUNG_ONLY && st->pinRegions &&
+               heap->youngPinnedRootCaptureActive) {
+        memset(seenWordsBuf, 0, sizeof(seenWordsBuf));
+        seenWordsPtr = seenWordsBuf;
     }
 
     const uint64_t *const groupBits =
@@ -1933,10 +2069,16 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
                     continue;
                 }
                 uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
-                if (objRIdx < st->committed) {
-                    HelixRegion_SetCyclePinMask(
-                        &heap->regions[objRIdx],
-                        HelixRoots_CyclePinMaskForFilter(st->filter));
+                if (objRIdx >= st->committed) {
+                    continue;
+                }
+                HelixRegion *const r = &heap->regions[objRIdx];
+                HelixRegion_SetCyclePinMask(
+                    r, HelixRoots_CyclePinMaskForFilter(st->filter));
+                if (st->filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
+                    HelixHeap_ShouldCaptureYoungPinnedRootSTW(heap, r)) {
+                    HelixHeap_RecordYoungPinnedRootWordSTW(heap,
+                                                           (uintptr_t)obj);
                 }
             }
         }
@@ -2327,14 +2469,14 @@ HELIX_INTERNAL void helix_workerStwRelocateRoots(HelixHeap *heap) {
             uint8_t cset =
                 atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
                                      memory_order_relaxed);
-            if (UNLIKELY(cset == HELIX_CSET_YOUNG_PINNED)) {
-                // Stays where it is, but the region goes unless an object in
-                // it is known to be alive. The scan pins such a region itself
-                // if it sees the permanent pin, which code outside the managed
-                // heap can add during the pause.
-                HelixBitmap_SetAtomic(
-                    &heap->youngPinLiveBitmap,
-                    HelixHeap_GranuleIndex(heap, (uintptr_t)entry->obj));
+            if (UNLIKELY(HelixHeap_IsYoungPinnedCSet(cset))) {
+                // Stays where it is, but what is not known to be alive in the
+                // region goes. The slot was noted before another root pinned
+                // the region.
+                (void)HelixCollector_MarkYoungPinnedObject(
+                    heap, entry->obj,
+                    HelixHeap_RegionIndex(heap, (uintptr_t)entry->obj),
+                    &youngStack, true);
                 continue;
             }
             if (cset != HELIX_CSET_YOUNG && cset != HELIX_CSET_OLD) {

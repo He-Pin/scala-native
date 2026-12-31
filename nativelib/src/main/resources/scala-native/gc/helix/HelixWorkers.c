@@ -970,7 +970,8 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
         if (doYoung) {
             uint32_t bgComm = HelixHeap_CommittedRegions(heap);
             uint32_t bgYoung = atomic_load_explicit(&heap->youngRegionCount,
-                                                    memory_order_acquire);
+                                                    memory_order_acquire) +
+                               HelixHeap_YoungEagerLeafRegions(heap);
             uint32_t bgFree = atomic_load_explicit(&heap->freeRegionCount,
                                                    memory_order_acquire);
             if (!HelixHeap_HasUsableRecycledGapHeadroom(heap) &&
@@ -1454,7 +1455,8 @@ helixOldBackgroundCoordinator(void *rawArg) {
                 } else {
                     bool ranGc = false;
                     uint32_t yR = atomic_load_explicit(&heap->youngRegionCount,
-                                                       memory_order_relaxed);
+                                                       memory_order_relaxed) +
+                                  HelixHeap_YoungEagerLeafRegions(heap);
                     if (yR > 0U &&
                         !atomic_load_explicit(&heap->bgShutdown,
                                               memory_order_acquire) &&
@@ -1511,7 +1513,8 @@ helixOldBackgroundCoordinator(void *rawArg) {
                 uint32_t freeBefore = atomic_load_explicit(
                     &heap->freeRegionCount, memory_order_acquire);
                 uint32_t yR = atomic_load_explicit(&heap->youngRegionCount,
-                                                   memory_order_relaxed);
+                                                   memory_order_relaxed) +
+                              HelixHeap_YoungEagerLeafRegions(heap);
                 if (yR > 0U && !atomic_load_explicit(&heap->bgShutdown,
                                                      memory_order_acquire)) {
                     (void)HelixCollector_CollectYoung(heap, false);
@@ -3103,6 +3106,8 @@ void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
                                 uint32_t csetCount, uint32_t pinnedYoungCount) {
     heap->youngCardLimit = snapshotCards;
     heap->youngEvacWorkUnits = csetCount + pinnedYoungCount;
+    atomic_store_explicit(&heap->youngPinnedRootCursor, 0U,
+                          memory_order_release);
     atomic_store_explicit(&heap->youngCardCursor, 0, memory_order_release);
     if (tryLockDispatchForYoung(heap)) {
         HelixTaskSkewWarn skewWarn = {0};

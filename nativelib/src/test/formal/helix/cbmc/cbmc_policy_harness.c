@@ -248,6 +248,100 @@ int main(void) {
         assert(useLeafPool == (head64 > margin64));
     }
 
+    // Closed-loop generational eager Young reclamation of large pointer-free
+    // spans (`YOUNG_EAGER_LEAF`): unconstrained symbolic booleans, ages,
+    // survival permilles, backoff, and probed/reclaimed region counts.
+    bool symEagerIsLeaf = nondet_bool();
+    bool symEagerIsMut = nondet_bool();
+    bool symEagerOldActive = nondet_bool();
+    bool symEagerEpsilon = nondet_bool();
+    uint32_t symEagerCooldown = nondet_uint32();
+    bool allocEager = HelixPolicy_ShouldAllocateYoungEagerLeaf(
+        symEagerIsLeaf, symEagerIsMut, symEagerOldActive, symEagerEpsilon,
+        symEagerCooldown);
+    assert(allocEager ==
+           (symEagerIsLeaf && symEagerIsMut && !symEagerOldActive &&
+            !symEagerEpsilon && symEagerCooldown == 0U));
+
+    uint8_t symCurTen = (uint8_t)nondet_uint32();
+    uint8_t symNextAge = (uint8_t)nondet_uint32();
+    uint32_t symEagerSurv = nondet_uint32();
+    uint32_t symEagerComm = nondet_uint32();
+    uint8_t eagerTenureAge = HelixPolicy_ComputeYoungEagerLeafTenureAge(
+        symCurTen, symEagerSurv, symEagerComm);
+    assert(eagerTenureAge >= 1U &&
+           eagerTenureAge <= (uint8_t)HELIX_YOUNG_EAGER_LEAF_TENURE_AGE);
+    if (symEagerComm > 0U &&
+        symEagerComm < HELIX_YOUNG_EAGER_LEAF_COMPACT_REGIONS) {
+        assert(eagerTenureAge <= (uint8_t)HELIX_PROMOTION_AGE);
+    }
+    if (symCurTen <= 1U ||
+        symEagerSurv >= HELIX_YOUNG_EAGER_LEAF_HIGH_SURV_PM) {
+        assert(eagerTenureAge == 1U);
+    } else if (symEagerSurv >= HELIX_YOUNG_EAGER_LEAF_MID_SURV_PM) {
+        assert(eagerTenureAge == (uint8_t)HELIX_PROMOTION_AGE);
+    } else if (symEagerComm == 0U ||
+               symEagerComm >= HELIX_YOUNG_EAGER_LEAF_COMPACT_REGIONS) {
+        if (symEagerSurv >= HELIX_YOUNG_EAGER_LEAF_LOW_SURV_PM) {
+            assert(eagerTenureAge ==
+                   (uint8_t)(HELIX_YOUNG_EAGER_LEAF_TENURE_AGE - 1U));
+        } else {
+            assert(eagerTenureAge ==
+                   (uint8_t)HELIX_YOUNG_EAGER_LEAF_TENURE_AGE);
+        }
+    }
+    bool shouldTenureEager = HelixPolicy_ShouldTenureYoungEagerLeaf(
+        symNextAge, symCurTen, symEagerSurv, symEagerComm);
+    assert(shouldTenureEager == (symNextAge >= eagerTenureAge));
+    if (symNextAge >= (uint8_t)HELIX_YOUNG_EAGER_LEAF_TENURE_AGE) {
+        assert(shouldTenureEager);
+    }
+
+    uint32_t symPrevSurv = nondet_uint32();
+    uint32_t symPrevBk = nondet_uint32();
+    uint32_t symProbedR = nondet_uint32();
+    uint32_t symReclR = nondet_uint32();
+#ifdef __CPROVER__
+    // Unbounded arbitrary-Nat theorem is proved in `HelixPinRescue.lean`;
+    // enumerate representative embedded (0..4), server (7..64), and 1TiB/32-bit
+    // extremum divisors so CaDiCaL verifies all 2^32 symbolic `symReclR` /
+    // `symPrevSurv` / `symPrevBk` / `symEagerComm` inputs in < 2s.
+    __CPROVER_assume(symProbedR == 0U || symProbedR == 1U || symProbedR == 3U ||
+                     symProbedR == 4U || symProbedR == 7U ||
+                     symProbedR == 64U || symProbedR == 131072U ||
+                     symProbedR == UINT32_MAX);
+#else
+    symProbedR = 8U;
+#endif
+    uint32_t outSurv = 0U;
+    uint32_t outBk = 0U;
+    uint32_t outCd = 0U;
+    HelixPolicy_UpdateYoungEagerLeafFeedback(symPrevSurv, symPrevBk, symProbedR,
+                                             symReclR, symEagerComm, &outSurv,
+                                             &outBk, &outCd);
+    assert(outSurv <= 1000U);
+    assert(outBk <= HELIX_YOUNG_EAGER_LEAF_MAX_BACKOFF);
+    assert(outCd <= (HELIX_YOUNG_EAGER_LEAF_COOLDOWN_BASE_OLD
+                     << HELIX_YOUNG_EAGER_LEAF_MAX_BACKOFF));
+    if (symProbedR > 0U) {
+        uint32_t cRecl = symReclR > symProbedR ? symProbedR : symReclR;
+        uint64_t surv1000 = (uint64_t)(symProbedR - cRecl) * 1000ULL;
+        if (surv1000 < (uint64_t)HELIX_YOUNG_EAGER_LEAF_LOW_SURV_PM *
+                           (uint64_t)symProbedR) {
+            assert(outSurv < 550U);
+            assert(outBk == 0U);
+            assert(outCd == 0U);
+        } else if (surv1000 <
+                   (uint64_t)HELIX_YOUNG_EAGER_LEAF_STEPDOWN_SURV_PM *
+                       (uint64_t)symProbedR) {
+            uint32_t cBk = symPrevBk > HELIX_YOUNG_EAGER_LEAF_MAX_BACKOFF
+                               ? HELIX_YOUNG_EAGER_LEAF_MAX_BACKOFF
+                               : symPrevBk;
+            assert(outBk == (cBk > 0U ? (cBk - 1U) : 0U));
+            assert(outCd == 0U);
+        }
+    }
+
 #ifdef HELIX_CBMC_BROKEN_MODEL
     // Negative self-test: falsely claim `CanReserveDirectMemory` allows
     // 64-bit wraparound (`reserved = UINT64_MAX - 10, req = 20, limit =
@@ -1488,6 +1582,60 @@ int main(void) {
         simAge++;
     }
     assert(tenuredBy3);
+
+    // 7a-2. Probed `YOUNG_LEAF` Finish-Young bounded tenuring
+    //       (`HelixPolicy_ShouldTenureProbedYoungLeafAtFinish`):
+    //       - Never tenures during `oldActive` or when `leafPromoAge == 0`.
+    //       - Completed probe (`!wasConservativeKeep`) tenures iff
+    //         `livePinCount > 0 && curAge >= leafPromoAge` (guaranteeing a
+    //         final live probe at `curAge == leafPromoAge` before tenuring,
+    //         while unpinned/dead `livePinCount == 0` never tenures).
+    //       - Conservative-keep (`wasConservativeKeep`) grants strictly 1
+    //         bounded grace cycle (`curAge >= min(leafPromoAge + 1, 255)`).
+    uint8_t leafCurAge = nondet_uint8();
+    uint8_t leafPromoAge = nondet_uint8();
+    uint32_t leafLivePins = nondet_uint32();
+    bool leafOldActive = nondet_bool();
+    bool leafConsKeep = nondet_bool();
+    bool leafFin = HelixPolicy_ShouldTenureProbedYoungLeafAtFinish(
+        leafOldActive, leafCurAge, leafPromoAge, leafLivePins, leafConsKeep);
+    if (leafOldActive || leafPromoAge == 0U) {
+        assert(!leafFin);
+    } else if (!leafConsKeep) {
+        assert(leafFin == (leafLivePins > 0U && leafCurAge >= leafPromoAge));
+    } else {
+        uint8_t graceAge =
+            leafPromoAge < 255U ? (uint8_t)(leafPromoAge + 1U) : 255U;
+        assert(leafFin == (leafCurAge >= graceAge));
+    }
+    // Monotonicity when `livePinCount > 0`: conservative-keep tenuring always
+    // implies completed-probe tenuring at the same `(curAge, leafPromoAge)`.
+    if (leafLivePins > 0U &&
+        HelixPolicy_ShouldTenureProbedYoungLeafAtFinish(
+            leafOldActive, leafCurAge, leafPromoAge, leafLivePins, true)) {
+        assert(HelixPolicy_ShouldTenureProbedYoungLeafAtFinish(
+            leafOldActive, leafCurAge, leafPromoAge, leafLivePins, false));
+    }
+    // Bounded convergence from age 0 for any `leafPromoAge in
+    // [1..HELIX_MAX_PROMOTION_AGE]`: persistently pinned `YOUNG_LEAF` MUST
+    // tenure within <= leafPromoAge + 2 cycles.
+    uint8_t boundedLeafPromo = nondet_uint8();
+    __CPROVER_assume(boundedLeafPromo >= 1U &&
+                     boundedLeafPromo <= (uint8_t)HELIX_MAX_PROMOTION_AGE);
+    bool leafTenuredNormal = false;
+    bool leafTenuredGrace = false;
+    for (uint8_t a = 0U; a <= (uint8_t)(boundedLeafPromo + 1U); a++) {
+        if (HelixPolicy_ShouldTenureProbedYoungLeafAtFinish(
+                false, a, boundedLeafPromo, 1U, false)) {
+            leafTenuredNormal = true;
+        }
+        if (HelixPolicy_ShouldTenureProbedYoungLeafAtFinish(
+                false, a, boundedLeafPromo, 1U, true)) {
+            leafTenuredGrace = true;
+        }
+    }
+    assert(leafTenuredNormal);
+    assert(leafTenuredGrace);
 
     // 7b. Early permPinOld Old-Mark trigger: overflow-free, anti-thrash on
     //     >= 2 zero-reclaim cycles, respects oldGcActive / oldMinR suppression,
