@@ -826,16 +826,6 @@ NO_SANITIZE static uintptr_t helixResolveManagedAnchor(MutatorThread *thread,
 // these stacks are scanned word by word.
 #if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
 #define HELIX_PARKED_FRAMES_SUPPORTED 1
-// Words at the top of a managed frame that can hold the registers it saved.
-#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
-#define HELIX_CALLEE_SAVED_REGISTERS 12U // x19 to x28 and the frame record
-#elif defined(HELIX_MANAGED_ANCHOR_ARM)
-#define HELIX_CALLEE_SAVED_REGISTERS 8U // r4 to r11
-#elif defined(__riscv)
-#define HELIX_CALLEE_SAVED_REGISTERS 12U // s0 to s11
-#else
-#define HELIX_CALLEE_SAVED_REGISTERS 6U // rbx, rbp, r12 to r15
-#endif
 
 typedef enum {
     HELIX_PARKED_KEEP,    // its objects stay where they are
@@ -940,15 +930,15 @@ helixScanParkedSlot(void (*scan)(void *ctx, void *low, void *high), void *ctx,
 // The managed frames of the parked stack [top, bottom) from the return address
 // in `retSlot` on, whose lowest frame has its stack pointer at `callerSp`.
 // Returns the end of the frames whose references it reported, or NULL when it
-// reported nothing and the stack has to be scanned word by word. A walk that
-// stops at `last` has seen every frame that can hold a reference. Only for the
-// young pause: the marker reads these stacks while their owner may be resuming
-// them. `*pausedIn` is the last young pause that walked the stack since it was
+// reported nothing and the stack has to be scanned word by word. The rest of
+// the stack is all that can hold more: the function that C code called there
+// has saved every register in its own frame. Only for the young pause: the
+// marker reads these stacks while their owner may be resuming them.
+// `*pausedIn` is the last young pause that walked the stack since it was
 // parked, 0 for none; NULL for a stack that waits for a coroutine.
 NO_SANITIZE void *scalanative_helix_scan_parked_frames(
-    void *retSlot, void *callerSp, void *last, void *top, void *bottom,
-    uint32_t *pausedIn, void (*scan)(void *ctx, void *low, void *high),
-    void *ctx) {
+    void *retSlot, void *callerSp, void *top, void *bottom, uint32_t *pausedIn,
+    void (*scan)(void *ctx, void *low, void *high), void *ctx) {
 #if defined(HELIX_PARKED_FRAMES_SUPPORTED)
     if (retSlot == NULL || ctx == NULL ||
         atomic_load_explicit(&g_smInitState, memory_order_acquire) != 2 ||
@@ -1023,27 +1013,10 @@ NO_SANITIZE void *scalanative_helix_scan_parked_frames(
         }
         end = frame.end;
     }
-    if (end != 0 && end != (uintptr_t)last) {
-        // The rest of the stack holds frames of C code, which can keep a
-        // reference in a callee-saved register. A managed frame that it called
-        // back into has saved that register below its return address.
-        HelixFramePlace at = first;
-        do {
-            if (!HelixFrame_Open(&frame, &g_rootsStackMap, g_rootsPieSlide, at,
-                                 hi)) {
-                break; // cannot be: the first walk went on to `end`
-            }
-            const uintptr_t saved =
-                frame.end - HELIX_CALLEE_SAVED_REGISTERS * sizeof(void *);
-            scan(ctx, (void *)(saved > frame.sp ? saved : frame.sp),
-                 (void *)frame.end);
-            at = HelixFrame_Caller(&frame, hi);
-        } while (frame.end != end);
-    }
     return (void *)end;
 #else
-    (void)retSlot, (void)callerSp, (void)last, (void)top, (void)bottom,
-        (void)pausedIn, (void)scan, (void)ctx;
+    (void)retSlot, (void)callerSp, (void)top, (void)bottom, (void)pausedIn,
+        (void)scan, (void)ctx;
     return NULL;
 #endif
 }

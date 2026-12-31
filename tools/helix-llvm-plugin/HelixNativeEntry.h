@@ -13,7 +13,8 @@
 // - Registers of the native caller: the function saves all of them on entry.
 // - Its own references: one that is needed behind a call has a copy in a stack
 //   slot. A compressed reference is decoded in front of the call for that, as in
-//   managed functions.
+//   managed functions. An address that is only an integer behind a call has
+//   none, unless the function turns it into a pointer itself.
 //
 // The code generator marks these functions with the garbage collector
 // `helix-native-entry`. As it is not the one of managed functions, LLVM does not

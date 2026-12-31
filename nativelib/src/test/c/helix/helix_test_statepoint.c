@@ -2572,9 +2572,8 @@ void test_frame_walk_goes_on_anywhere(void) {}
     UINTPTR_MAX == UINT64_MAX &&                                              \
     defined(HELIX_MANAGED_ANCHOR_SUPPORTED) && !defined(_WIN32)
 extern void *scalanative_helix_scan_parked_frames(
-    void *retSlot, void *callerSp, void *last, void *top, void *bottom,
-    uint32_t *pausedIn, void (*scan)(void *ctx, void *low, void *high),
-    void *ctx);
+    void *retSlot, void *callerSp, void *top, void *bottom, uint32_t *pausedIn,
+    void (*scan)(void *ctx, void *low, void *high), void *ctx);
 
 #if defined(HELIX_MANAGED_ANCHOR_AARCH64)
 #define PARKED_STACKPOINTER 31
@@ -2687,9 +2686,9 @@ NOINLINE void test_parked_frames_exact(void) {
                   : HelixRoots_DynamicRootScanAdapter;
         void *ctx = owned ? (void *)&special : (void *)&roots;
         list.count = 0;
-        assert(scalanative_helix_scan_parked_frames(
-                   &stack[RET], &stack[FRAME], &stack[END], stack,
-                   &stack[WORDS], NULL, scan, ctx) == &stack[END]);
+        assert(scalanative_helix_scan_parked_frames(&stack[RET], &stack[FRAME],
+                                                    stack, &stack[WORDS], NULL,
+                                                    scan, ctx) == &stack[END]);
         assert(list.count == 3 && !HelixRegion_IsPinned(region));
         assert(!list.items[0].isAsleep);
         assert(list.items[0].slot == &stack[FRAME + PARKED_REF] &&
@@ -2707,8 +2706,8 @@ NOINLINE void test_parked_frames_exact(void) {
             atomic_store(&helixHeap.youngRootScans, pauses + 1 + (visit > 0));
             list.count = 0;
             assert(scalanative_helix_scan_parked_frames(
-                       &stack[RET], &stack[FRAME], &stack[END], stack,
-                       &stack[WORDS], &pausedIn, scan, ctx) == &stack[END]);
+                       &stack[RET], &stack[FRAME], stack, &stack[WORDS],
+                       &pausedIn, scan, ctx) == &stack[END]);
             assert(list.count == (visit == 1 ? 3 : 0));
             assert(visit != 1 ||
                    (list.items[0].isAsleep && list.items[1].isAsleep &&
@@ -2718,20 +2717,6 @@ NOINLINE void test_parked_frames_exact(void) {
         }
         atomic_store(&helixHeap.youngRootScans, pauses);
 
-        // Frames of C code further up may have left a reference in a register
-        // that this frame saved; the reference is in the lowest of them.
-        stack[FRAME + PARKED_BASE] = NULL;
-        stack[FRAME + PARKED_DERIVED] = NULL;
-        list.count = 0;
-        assert(scalanative_helix_scan_parked_frames(
-                   &stack[RET], &stack[FRAME], NULL, stack, &stack[WORDS], NULL,
-                   scan, ctx) == &stack[END]);
-        stack[FRAME + PARKED_BASE] = base;
-        stack[FRAME + PARKED_DERIVED] = base + 24;
-        assert(HelixRegion_IsPinned(region));
-        HelixRegion_ClearCyclePinMask(region, HELIX_CYCLE_PIN_YOUNG);
-        assert(!HelixRegion_IsPinned(region));
-
         // Past the budget a worker moves as many small objects as the stacks
         // that it walked allow.
         assert(list.parkedCount > 0 && list.parkedStacks > 0);
@@ -2739,9 +2724,9 @@ NOINLINE void test_parked_frames_exact(void) {
         list.parkedStacks = 1;
         list.parkedCount =
             HELIX_PARKED_SLOT_BUDGET + HELIX_PARKED_SLOTS_PER_STACK - 1U;
-        assert(scalanative_helix_scan_parked_frames(
-                   &stack[RET], &stack[FRAME], &stack[END], stack,
-                   &stack[WORDS], NULL, scan, ctx) == &stack[END]);
+        assert(scalanative_helix_scan_parked_frames(&stack[RET], &stack[FRAME],
+                                                    stack, &stack[WORDS], NULL,
+                                                    scan, ctx) == &stack[END]);
         assert(list.count == 3 && list.parkedStacks == 2 &&
                !HelixRegion_IsPinned(region));
 
@@ -2750,17 +2735,17 @@ NOINLINE void test_parked_frames_exact(void) {
         list.parkedStacks = 0;
         list.parkedCount = HELIX_PARKED_SLOT_BUDGET;
         special.hitYoungGen = false;
-        assert(scalanative_helix_scan_parked_frames(
-                   &stack[RET], &stack[FRAME], &stack[END], stack,
-                   &stack[WORDS], NULL, scan, ctx) == &stack[END]);
+        assert(scalanative_helix_scan_parked_frames(&stack[RET], &stack[FRAME],
+                                                    stack, &stack[WORDS], NULL,
+                                                    scan, ctx) == &stack[END]);
         assert(list.count == 0 && HelixRegion_IsPinned(region));
         assert(!owned || special.hitYoungGen);
         // A pinned region has no slot to update, but is still young.
         special.hitYoungGen = false;
         list.parkedCount = 0;
-        assert(scalanative_helix_scan_parked_frames(
-                   &stack[RET], &stack[FRAME], &stack[END], stack,
-                   &stack[WORDS], NULL, scan, ctx) == &stack[END]);
+        assert(scalanative_helix_scan_parked_frames(&stack[RET], &stack[FRAME],
+                                                    stack, &stack[WORDS], NULL,
+                                                    scan, ctx) == &stack[END]);
         assert(list.count == 0 && (!owned || special.hitYoungGen));
         HelixRegion_ClearCyclePinMask(region, HELIX_CYCLE_PIN_YOUNG);
         assert(!HelixRegion_IsPinned(region));
@@ -2784,8 +2769,8 @@ NOINLINE void test_parked_frames_exact(void) {
             list.parkedStacks = isPast ? 1 : 0;
             list.parkedCount = isPast ? HELIX_PARKED_SLOT_BUDGET : 0;
             assert(scalanative_helix_scan_parked_frames(
-                       &stack[RET], &stack[FRAME], &stack[END], stack,
-                       &stack[WORDS], NULL, scan, ctx) == &stack[END]);
+                       &stack[RET], &stack[FRAME], stack, &stack[WORDS], NULL,
+                       scan, ctx) == &stack[END]);
             assert(list.count == 0 && HelixRegion_IsPinned(largeRegion));
             assert(!owned || special.hitYoungGen);
             HelixRegion_ClearCyclePinMask(largeRegion, HELIX_CYCLE_PIN_YOUNG);
@@ -2793,8 +2778,8 @@ NOINLINE void test_parked_frames_exact(void) {
                 // Within the budget it moves.
                 list.parkedCount = 0;
                 assert(scalanative_helix_scan_parked_frames(
-                           &stack[RET], &stack[FRAME], &stack[END], stack,
-                           &stack[WORDS], NULL, scan, ctx) == &stack[END]);
+                           &stack[RET], &stack[FRAME], stack, &stack[WORDS],
+                           NULL, scan, ctx) == &stack[END]);
                 assert(list.count == 2 && !HelixRegion_IsPinned(largeRegion));
                 list.count = 0;
             }
@@ -2841,8 +2826,8 @@ NOINLINE void test_parked_frames_exact(void) {
         deepEnd++;
 #endif
         assert(scalanative_helix_scan_parked_frames(
-                   &deep[DEEP_START - 1], &deep[DEEP_START], deepEnd, deep,
-                   deepEnd, NULL, scan, ctx) == (void *)deepEnd);
+                   &deep[DEEP_START - 1], &deep[DEEP_START], deep, deepEnd,
+                   NULL, scan, ctx) == (void *)deepEnd);
         assert(list.count == HELIX_PARKED_SLOT_BUDGET &&
                !list.items[list.count - 1U].isDerived &&
                HelixRegion_IsPinned(region));
@@ -2861,9 +2846,9 @@ NOINLINE void test_parked_frames_exact(void) {
         stack[FRAME + PARKED_DERIVED] = NULL;
         special.hitYoungGen = false;
         list.count = 0;
-        assert(scalanative_helix_scan_parked_frames(
-                   &stack[RET], &stack[FRAME], &stack[END], stack,
-                   &stack[WORDS], NULL, scan, ctx) == &stack[END]);
+        assert(scalanative_helix_scan_parked_frames(&stack[RET], &stack[FRAME],
+                                                    stack, &stack[WORDS], NULL,
+                                                    scan, ctx) == &stack[END]);
         assert(list.count == 0 && !special.hitYoungGen);
         atomic_store(&region->state, state);
 
@@ -2889,8 +2874,8 @@ NOINLINE void test_parked_frames_exact(void) {
             list.count = 0;
             list.parkedCount = 0;
             assert(scalanative_helix_scan_parked_frames(
-                       &stack[RET], &stack[FRAME], &stack[END], stack,
-                       &stack[WORDS], NULL, scan, ctx) == &stack[END]);
+                       &stack[RET], &stack[FRAME], stack, &stack[WORDS], NULL,
+                       scan, ctx) == &stack[END]);
             assert(list.count == (target == 3 ? 1 : 0));
             assert(HelixRegion_IsPinned(region) == (target >= 2));
             assert(!owned || special.hitYoungGen == (target >= 2));
@@ -2908,20 +2893,20 @@ NOINLINE void test_parked_frames_exact(void) {
         // No statepoint, no known entry or a frame that leaves the stack: the
         // caller scans every word.
         assert(scalanative_helix_scan_parked_frames(
-                   &stack[RET + 1], &stack[FRAME + 1], &stack[END], stack,
-                   &stack[WORDS], NULL, scan, ctx) == NULL);
-        assert(scalanative_helix_scan_parked_frames(
-                   NULL, &stack[FRAME], &stack[END], stack, &stack[WORDS], NULL,
-                   scan, ctx) == NULL);
-        assert(scalanative_helix_scan_parked_frames(
-                   &stack[RET], &stack[FRAME], &stack[END], stack,
-                   &stack[END - 1], NULL, scan, ctx) == NULL);
+                   &stack[RET + 1], &stack[FRAME + 1], stack, &stack[WORDS],
+                   NULL, scan, ctx) == NULL);
+        assert(scalanative_helix_scan_parked_frames(NULL, &stack[FRAME], stack,
+                                                    &stack[WORDS], NULL, scan,
+                                                    ctx) == NULL);
+        assert(scalanative_helix_scan_parked_frames(&stack[RET], &stack[FRAME],
+                                                    stack, &stack[END - 1],
+                                                    NULL, scan, ctx) == NULL);
 #if defined(HELIX_MANAGED_ANCHOR_AARCH64)
         // Nor does a frame count whose record lies outside of it.
         stack[RET - 1] = &stack[END];
-        assert(scalanative_helix_scan_parked_frames(
-                   &stack[RET], &stack[FRAME], &stack[END], stack,
-                   &stack[WORDS], NULL, scan, ctx) == NULL);
+        assert(scalanative_helix_scan_parked_frames(&stack[RET], &stack[FRAME],
+                                                    stack, &stack[WORDS], NULL,
+                                                    scan, ctx) == NULL);
         stack[RET - 1] = &stack[FRAME + PARKED_RECORD];
 #endif
         assert(list.count == 0);
@@ -2929,8 +2914,8 @@ NOINLINE void test_parked_frames_exact(void) {
     // The marker reads parked stacks while threads run and keeps no slots.
     roots.filter = HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG;
     assert(scalanative_helix_scan_parked_frames(
-               &stack[RET], &stack[FRAME], &stack[END], stack, &stack[WORDS],
-               NULL, HelixRoots_DynamicRootScanAdapter, &roots) == NULL);
+               &stack[RET], &stack[FRAME], stack, &stack[WORDS], NULL,
+               HelixRoots_DynamicRootScanAdapter, &roots) == NULL);
 
     HelixPreciseRootList_Destroy(&list);
     free(stack);
@@ -2964,9 +2949,8 @@ static atomic_int parkedManyPrefetched;
 static void parkedManyScan(void **stack, uint32_t *pausedIn,
                            GC_ScanRangeFn *scan, void *ctx) {
     if (scalanative_helix_scan_parked_frames(
-            &stack[PARKED_MANY_RET], &stack[PARKED_MANY_FRAME],
-            &stack[PARKED_MANY_END], stack, &stack[PARKED_MANY_END], pausedIn,
-            scan, ctx) == NULL)
+            &stack[PARKED_MANY_RET], &stack[PARKED_MANY_FRAME], stack,
+            &stack[PARKED_MANY_END], pausedIn, scan, ctx) == NULL)
         scan(ctx, stack, &stack[PARKED_MANY_END]);
 }
 

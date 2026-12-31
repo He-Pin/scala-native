@@ -82,10 +82,9 @@ __asm__(
 // caller scans above `callerSp` does not count below.
 static void *walkedFrom = NULL;
 void *scalanative_helix_scan_parked_frames(
-    void *retSlot, void *callerSp, void *last, void *top, void *bottom,
-    uint32_t *pausedIn, void (*scan)(void *ctx, void *low, void *high),
-    void *ctx) {
-    (void)last, (void)pausedIn, (void)scan, (void)ctx;
+    void *retSlot, void *callerSp, void *top, void *bottom, uint32_t *pausedIn,
+    void (*scan)(void *ctx, void *low, void *high), void *ctx) {
+    (void)pausedIn, (void)scan, (void)ctx;
     assert(retSlot >= top && retSlot < callerSp && callerSp < bottom);
     walkedFrom = callerSp;
     return callerSp;

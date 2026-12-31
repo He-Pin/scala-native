@@ -12,13 +12,10 @@ extern void scalanative_helix_scan_suspended_stack_roots(
 /* A parked stack ends in the frame of the runtime entry that switched away
  * from it. The return address of that frame is the exact start of the managed
  * frames above it, so the collector can read their references from the stack
- * maps. In a coroutine those frames go up to the one that
- * scalanative_continuation_main called. Everything that the walk does not
- * cover is scanned word by word. */
+ * maps. Everything that the walk does not cover is scanned word by word. */
 typedef struct ManagedFrames {
     void *retSlot;  // of the runtime entry, NULL if unknown
     void *callerSp; // stack pointer of the managed caller of that entry
-    void *end;      // top of the last managed frame of a coroutine
 } ManagedFrames;
 #if defined(SCALANATIVE_HELIX_STATEPOINT) && !defined(_WIN32)
 #if defined(__x86_64__)
@@ -47,9 +44,8 @@ typedef struct ManagedFrames {
 #endif
 #if defined(HELIX_ONESHOT_MANAGED_FRAMES)
 extern void *scalanative_helix_scan_parked_frames(
-    void *retSlot, void *callerSp, void *end, void *top, void *bottom,
-    uint32_t *pausedIn, void (*scan)(void *ctx, void *low, void *high),
-    void *ctx);
+    void *retSlot, void *callerSp, void *top, void *bottom, uint32_t *pausedIn,
+    void (*scan)(void *ctx, void *low, void *high), void *ctx);
 #endif
 #endif
 #if (!defined(_WIN32) &&                                                       \
@@ -381,8 +377,8 @@ static void scanParkedStack(GC_ScanRangeFn *scan, void *ctx, void *top,
     const bool isClear =
         guardPage == NULL || guardPage < top || guardPage >= bottom;
     void *end = isClear ? scalanative_helix_scan_parked_frames(
-                              managed->retSlot, managed->callerSp, managed->end,
-                              top, bottom, pausedIn, scan, ctx)
+                              managed->retSlot, managed->callerSp, top, bottom,
+                              pausedIn, scan, ctx)
                         : NULL;
     if (end != NULL) {
         // Below the managed frames lies one runtime frame. It keeps no
@@ -398,10 +394,9 @@ static void scanParkedStack(GC_ScanRangeFn *scan, void *ctx, void *top,
         } else {
             scan(ctx, top, managed->callerSp);
         }
-        // Above the managed frames of a coroutine lies only the frame of
-        // scalanative_continuation_main, which holds no reference.
-        if (end != managed->end)
-            scanStack(scan, ctx, end, bottom, guardPage);
+        // In a coroutine these are the function that C code called and
+        // scalanative_continuation_main, a few words.
+        scanStack(scan, ctx, end, bottom, guardPage);
         return;
     }
 #else
@@ -1438,18 +1433,6 @@ scalanative_continuation_main(Coroutine *self) {
     self->state = RUNNING;
     ContinuationBody *body = self->body;
     void *bodyArg = self->bodyArg;
-#if defined(HELIX_ONESHOT_MANAGED_FRAMES)
-    // The frame of the body ends at the stack pointer of its call below, on
-    // x86-64 under the return address.
-    char *callSp;
-#if defined(__x86_64__)
-    __asm__ volatile("movq %%rsp, %0" : "=r"(callSp));
-    callSp -= sizeof(void *);
-#else
-    __asm__ volatile("mov %0, sp" : "=r"(callSp));
-#endif
-    self->managed.end = callSp;
-#endif
     resumeCollections();
     // The body catches every Throwable, nothing unwinds past this frame.
     void *result = body((ContinuationBoundaryLabel)self, bodyArg);

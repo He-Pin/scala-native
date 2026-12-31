@@ -56,7 +56,6 @@ typedef struct HelixSatbBuffer {
     size_t count;
 } HelixSatbBuffer;
 
-// Windows unwinds by the return addresses, which the traps replace.
 // How a function finds the slot of its own return address, see
 // HELIX_MANAGED_ENTRY below.
 // A stack map gives the size of a frame without its scalable vector registers,
@@ -83,6 +82,7 @@ typedef struct HelixSatbBuffer {
 #endif
 #endif
 
+// Not on Windows, which unwinds by the return addresses that the traps replace.
 #if defined(SCALANATIVE_HELIX_STATEPOINT) && !defined(_WIN32) &&               \
     (defined(__x86_64__) || defined(__i386__) ||                               \
      defined(HELIX_MANAGED_ANCHOR_AARCH64) ||                                  \
