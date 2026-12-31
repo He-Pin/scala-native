@@ -481,6 +481,10 @@ static HelixStwRecord
 static size_t helixStwBufCount HELIX_GUARDED_BY(synchronizerLock) = 0;
 static uint64_t
     helixStwStatsLastFlushNs HELIX_GUARDED_BY(synchronizerLock) = 0ULL;
+// Threads that took records out of `helixStwBuf` under synchronizerLock and
+// have not written them yet. The exit flush waits for them before it closes
+// the file, or their records would be lost.
+static atomic_uint helixStwStatsWriters = 0U;
 static uint64_t helixCurStwStartNs HELIX_GUARDED_BY(synchronizerLock) = 0;
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
 static uint64_t helixCurStwStoppedNs HELIX_GUARDED_BY(synchronizerLock) = 0;
@@ -674,6 +678,16 @@ static void helixStwStatsWriteBatch(const HelixStwRecord *recs, size_t n) {
     helix_mutex_unlock(&helixStwStatsIoLock);
 }
 
+// Call under synchronizerLock, with the records already out of the buffer.
+static inline void helixStwStatsBeginWrite(void) {
+    atomic_fetch_add_explicit(&helixStwStatsWriters, 1U, memory_order_relaxed);
+}
+
+static void helixStwStatsEndWrite(const HelixStwRecord *recs, size_t n) {
+    helixStwStatsWriteBatch(recs, n);
+    atomic_fetch_sub_explicit(&helixStwStatsWriters, 1U, memory_order_release);
+}
+
 bool HelixSynchronizer_HasPendingStats(void) {
     return UNLIKELY(atomic_load_explicit(&helixStwStatsEnabled,
                                          memory_order_acquire)) &&
@@ -699,11 +713,12 @@ void HelixSynchronizer_FlushStatsIfStale(uint64_t nowNs) {
         count = helixStwBufCount;
         helixStwBufCount = 0U;
         helixStwStatsLastFlushNs = nowNs;
+        helixStwStatsBeginWrite();
         atomic_store_explicit(&helixStwBufPending, 0U, memory_order_release);
     }
     helix_mutex_unlock(&synchronizerLock);
     if (count > 0U) {
-        helixStwStatsWriteBatch(batch, count);
+        helixStwStatsEndWrite(batch, count);
     }
 }
 
@@ -759,6 +774,14 @@ NOINLINE void HelixSynchronizer_FlushStatsOnExit(void) {
         // buffering without deadlocking process exit.
         atomic_store_explicit(&helixStwStatsEnabled, false,
                               memory_order_release);
+    }
+
+    // No writer needs this thread, so the wait is only for a slow one.
+    while (atomic_load_explicit(&helixStwStatsWriters, memory_order_acquire) >
+               0U &&
+           (uint64_t)Time_current_millis() - startMs <
+               HELIX_STW_STATS_EXIT_WAIT_MS) {
+        thread_yield();
     }
 
     helix_mutex_lock(&helixStwStatsIoLock);
@@ -851,6 +874,7 @@ static void helixStwStatsAfterForkChild(void) HELIX_NO_THREAD_SAFETY_ANALYSIS {
     atomic_store_explicit(&helixStwStatsEnabled, false, memory_order_release);
     helixStwStatsFile = NULL;
     helixStwBufCount = 0;
+    atomic_store_explicit(&helixStwStatsWriters, 0U, memory_order_relaxed);
     helixCurTraceActive = false;
     helixCurTraceSid = 0ULL;
     helixCurTracePhaseName = "stw";
@@ -2567,6 +2591,7 @@ void HelixSynchronizer_Release(bool callerIsMutator)
                        helixStwBufCount * sizeof(HelixStwRecord));
                 flushCount = helixStwBufCount;
                 helixStwBufCount = 0;
+                helixStwStatsBeginWrite();
                 helixStwStatsLastFlushNs = endNs;
             }
             atomic_store_explicit(&helixStwBufPending, helixStwBufCount,
@@ -2655,7 +2680,7 @@ void HelixSynchronizer_Release(bool callerIsMutator)
                 diagCopy.freeRegions, diagCopy.committedRegions);
     }
     if (UNLIKELY(flushCount > 0)) {
-        helixStwStatsWriteBatch(flushBatch, flushCount);
+        helixStwStatsEndWrite(flushBatch, flushCount);
     }
 }
 
@@ -2794,6 +2819,7 @@ void HelixSynchronizer_Release(bool callerIsMutator)
                        helixStwBufCount * sizeof(HelixStwRecord));
                 flushCount = helixStwBufCount;
                 helixStwBufCount = 0;
+                helixStwStatsBeginWrite();
                 helixStwStatsLastFlushNs = endNs;
             }
             atomic_store_explicit(&helixStwBufPending, helixStwBufCount,
@@ -2802,7 +2828,7 @@ void HelixSynchronizer_Release(bool callerIsMutator)
     }
     helix_mutex_unlock(&synchronizerLock);
     if (UNLIKELY(flushCount > 0)) {
-        helixStwStatsWriteBatch(flushBatch, flushCount);
+        helixStwStatsEndWrite(flushBatch, flushCount);
     }
 }
 
