@@ -540,7 +540,13 @@ static void helix_scanObjectConservativeFieldsEx(
                         if (w < rTop) {
                             sctx.hitYoungGen = true;
                             sctx.youngPinOverflow = true;
-                            if (!HelixRegion_IsPinned(wr)) {
+                            // A permanent pin is not enough: this collection
+                            // takes back a leaf region that has nothing else
+                            // once it finds no object in it alive, and no one
+                            // else follows this word.
+                            if ((atomic_load_explicit(&wr->cyclePinned,
+                                                      memory_order_relaxed) &
+                                 HELIX_CYCLE_PIN_YOUNG) == 0U) {
                                 HelixRegion_SetCyclePinMask(
                                     wr, HELIX_CYCLE_PIN_YOUNG);
                             }

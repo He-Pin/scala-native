@@ -368,6 +368,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_young_leaf_segregation_and_unchecked_perm_pin_old},
     {"verify_policy", "test_direct_buffer_pool_external_pressure_and_fast_pin",
      test_direct_buffer_pool_external_pressure_and_fast_pin},
+    {"verify_policy", "test_raw_ptr_box_keeps_pinned_leaf_region",
+     test_raw_ptr_box_keeps_pinned_leaf_region},
     {"verify_policy", "test_direct_page_store_3tier_simd_and_purge",
      test_direct_page_store_3tier_simd_and_purge},
     {"concurrency", "test_young_small_survivors_of_every_kind",

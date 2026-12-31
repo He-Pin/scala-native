@@ -20457,3 +20457,87 @@ void test_direct_page_store_3tier_simd_and_purge(void) {
     printf("  [Test 147] PASS (3-tier DirectPageStore, 17-class SIMD/NT zero, "
            "cross-thread abandon, OS purge & MaxDirectMemorySize OK)\n");
 }
+
+typedef struct {
+    ObjectHeader header;
+    void *rawPtr;
+} T148BoxedPtr;
+
+static int32_t t148BoxedPtrOffsets[] = {
+    LAST_FIELD_OFFSET,
+    (int32_t)offsetof(T148BoxedPtr, rawPtr),
+    LAST_FIELD_OFFSET,
+};
+
+#define T148_MASK ((uintptr_t)0x5A5AA5A55A5AA5A5ULL)
+#define T148_BYTES 1024U
+
+// Leaves a box with the address of a byte of a pinned array in `*root`, and
+// nothing of either in the caller's frame.
+static NOINLINE void t148Setup(Rtti *boxRtti, void **root,
+                               volatile uintptr_t *maskedArray) {
+    void *array = scalanative_GC_helix_alloc_array_1(byteArrayRtti, T148_BYTES);
+    assert(array != NULL);
+    uint8_t *bytes = (uint8_t *)((ArrayHeader *)array + 1);
+    memset(bytes, 0x5C, T148_BYTES);
+    assert(scalanative_GC_helix_pin_raw_ptr(array) == array);
+    T148BoxedPtr *box = (T148BoxedPtr *)HelixHeap_AllocRawPtrBox(
+        &helixHeap, boxRtti, sizeof(T148BoxedPtr));
+    assert(box != NULL);
+    box->rawPtr = bytes + 100;
+    *root = box;
+    *maskedArray = (uintptr_t)array ^ T148_MASK;
+}
+
+static NOINLINE void t148Check(void *const *root) {
+    const uint8_t *bytes =
+        (const uint8_t *)((const T148BoxedPtr *)*root)->rawPtr - 100;
+    for (uint32_t i = 0U; i < T148_BYTES; i++)
+        assert(bytes[i] == 0x5C);
+}
+
+// Test 148: a Young collection takes back a pinned leaf region once it finds no
+// object in it alive. An address in a box is all that keeps this array.
+NOINLINE void test_raw_ptr_box_keeps_pinned_leaf_region(void) {
+    printf("[Test 148] Raw pointer in a box keeps a pinned leaf region...\n");
+    HelixHeap *heap = &helixHeap;
+    HelixCollector_CollectFullSTW(heap, true, false);
+#ifdef USES_COMPACT_CLASS_REF
+    Rtti *boxRtti = (Rtti *)(__scalanative_class_base + 0x1E00);
+#else
+    static Rtti boxRttiStorage;
+    Rtti *boxRtti = &boxRttiStorage;
+#endif
+    memset(boxRtti, 0, sizeof(Rtti));
+    boxRtti->rt.flags = RTTI_FLAG_HAS_CONSERVATIVE_FIELDS;
+    boxRtti->size = (int32_t)sizeof(T148BoxedPtr);
+    boxRtti->refFieldOffsets = t148BoxedPtrOffsets;
+
+    const bool wasActive =
+        atomic_exchange(&heap->youngLeafSegregationActive, true);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&heap->activeYoungPool);
+    HelixActivePool_ResetSlots(&heap->activeYoungLeafPool);
+
+    static void *t148Root = NULL;
+    HelixHeap_AddCustomRoots(heap, &t148Root, &t148Root + 1);
+    volatile uintptr_t maskedArray = 0U;
+    t148Setup(boxRtti, &t148Root, &maskedArray);
+    HelixRegion *region =
+        &heap->regions[HelixHeap_RegionIndex(heap, maskedArray ^ T148_MASK)];
+    assert(HelixRegion_HasFlag(region, HELIX_REGION_FLAG_LEAF));
+    for (int cycle = 0; cycle < 3; cycle++) {
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        t145ScrubStack();
+        HelixCollector_CollectYoung(heap, true);
+        assert(!HelixRegion_IsInactiveState(
+            (HelixRegionState)atomic_load(&region->state)));
+        t148Check(&t148Root);
+    }
+    t148Root = NULL;
+    HelixHeap_RemoveCustomRoots(heap, &t148Root, &t148Root + 1);
+    atomic_store(&heap->youngLeafSegregationActive, wasActive);
+    t145ScrubStack();
+    HelixCollector_CollectFullSTW(heap, true, false);
+    printf("  [Test 148] PASS\n");
+}
