@@ -338,9 +338,21 @@ private[scalanative] object HelixBarrierVerifier {
       case _                    => false
     }
 
-    def lookupFieldAtLayoutIndex(cls: Class, idx: Int): Option[Field] = {
-      val fl = meta.layout(cls)
-      fl.entries.find(fld => fl.index(fld) == idx)
+    def lookupFieldMatchingStruct(
+        cls0: Class,
+        structTy: nir.Type.StructValue,
+        idx: Int
+    ): Option[Field] = {
+      var curOpt: Option[Class] = Some(cls0)
+      while (curOpt.isDefined) {
+        val cur = curOpt.get
+        val fl = meta.layout(cur)
+        if (fl.struct == structTy) {
+          return fl.entries.find(fld => fl.index(fld) == idx)
+        }
+        curOpt = cur.parent
+      }
+      None
     }
 
     def encodePathKey(indexes: Seq[nir.Val]): Seq[Long] =
@@ -401,9 +413,9 @@ private[scalanative] object HelixBarrierVerifier {
                   }
                   val baseKey = slotIdentityKey(ptr)
                   slotKeyMap(lid) = (baseKey._1, baseKey._2 ++ encodePathKey(indexes))
-                  val fieldOpt: Option[Field] = (ptr.ty, indexes) match {
-                    case (ClassRef(cls), Seq(nir.Val.Int(0), nir.Val.Int(fIdx))) if elemTy.isInstanceOf[nir.Type.StructValue] =>
-                      lookupFieldAtLayoutIndex(cls, fIdx)
+                  val fieldOpt: Option[Field] = (elemTy, ptr.ty, indexes) match {
+                    case (structTy: nir.Type.StructValue, ClassRef(cls), Seq(nir.Val.Int(0), nir.Val.Int(fIdx))) =>
+                      lookupFieldMatchingStruct(cls, structTy, fIdx)
                     case _ => None
                   }
                   val parentIsRefArrayElem: Boolean = ptr match {

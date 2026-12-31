@@ -3150,12 +3150,21 @@ private[scalanative] object Lower {
         case (boxed: nir.Type.Ref, ref: nir.Type.RefKind, Some(field)) if ref.className == boxed.name || isJavaBox(boxed.name) =>
           def load(id: nir.Local, obj: nir.Val): Unit = {
             // As in BoxesRunTime.unboxToX: any other object is a ClassCastException
-            if (ref.className != boxed.name) {
-              val castL = fresh()
-              genCastCheck(buf, boxed, obj, castL)
-              buf.label(castL)
-            }
-            genFieldloadOp(buf, id, nir.Op.Fieldload(rt, obj, field), allowHelixFinalCache = false)
+            val boxObj =
+              if (ref.className != boxed.name) {
+                val castL = fresh()
+                genCastCheck(buf, boxed, obj, castL)
+                buf.label(castL)
+                // Narrow the checked operand's NIR type to `boxed` via zero-cost
+                // `Op.Copy` so `genFieldElemOp` emits a well-typed `Op.Elem`
+                // against `boxed` rather than an unrelated receiver type (e.g.
+                // a specialized polymorphic branch unboxing `Integer` from a
+                // non-Integer class or `ObjectArray`).
+                val castId = fresh()
+                buf.let(castId, nir.Op.Copy(obj), nir.Next.None)
+                nir.Val.Local(castId, boxed.copy(nullable = false))
+              } else obj
+            genFieldloadOp(buf, id, nir.Op.Fieldload(rt, boxObj, field), allowHelixFinalCache = false)
           }
 
           if (!ref.isNullable) load(n, from)

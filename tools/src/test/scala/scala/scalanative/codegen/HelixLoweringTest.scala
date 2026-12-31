@@ -10758,4 +10758,230 @@ class HelixLoweringTest extends CodeGenSpec {
         )
     }
   }
+
+  @Test def helixUnboxFromUnrelatedRefClassOrObjectArrayPassesV2WhileRawCompressedCmpStillFails()
+      : Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|final class SingleRefBox(var ref: AnyRef)
+           |final class MultiRefBox(var a: AnyRef, var b: AnyRef)
+           |class SuperRefBox(var ref: AnyRef)
+           |final class SubRefBox(r: AnyRef, var tag: Int) extends SuperRefBox(r)
+           |object Api {
+           |  @noinline def touch(
+           |      s: SingleRefBox,
+           |      m: MultiRefBox,
+           |      sub: SubRefBox,
+           |      arr: Array[AnyRef],
+           |      i: java.lang.Integer
+           |  ): Int = {
+           |    val x = if (s.ref eq m.a) 1 else 0
+           |    val y = if (sub.ref eq arr(0)) 2 else 0
+           |    x + y + sub.tag + i.intValue()
+           |  }
+           |}
+           |object Main {
+           |  def main(args: Array[String]): Unit = {
+           |    val s = new SingleRefBox(args)
+           |    val m = new MultiRefBox(args, s)
+           |    val sub = new SubRefBox(s, args.length)
+           |    val arr = new Array[AnyRef](1)
+           |    arr(0) = s
+           |    println(Api.touch(s, m, sub, arr, java.lang.Integer.valueOf(args.length)))
+           |  }
+           |}""".stripMargin
+    )
+
+    codegen(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withTargetTriple("arm64-apple-macosx11.0.0")
+    ) {
+      case (config, analysis, _) =>
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        implicit val logger: build.Logger = config.logger
+        val proxies =
+          GenerateReflectiveProxies(analysis.dynimpls, analysis.defns)
+        implicit val meta: Metadata =
+          new Metadata(analysis, config, proxies)
+        implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
+        implicit val scopeId: nir.ScopeId = nir.ScopeId.TopLevel
+        assertTrue("Expected compressed refs enabled", meta.usesCompressedRefs)
+
+        val singleCls = analysis
+          .infos(nir.Global.Top("SingleRefBox"))
+          .asInstanceOf[linker.Class]
+        val multiCls = analysis
+          .infos(nir.Global.Top("MultiRefBox"))
+          .asInstanceOf[linker.Class]
+        val superCls = analysis
+          .infos(nir.Global.Top("SuperRefBox"))
+          .asInstanceOf[linker.Class]
+        val subCls =
+          analysis.infos(nir.Global.Top("SubRefBox")).asInstanceOf[linker.Class]
+        val intBoxTy = nir.Type.Ref(nir.Global.Top("java.lang.Integer"))
+        val singleTy = nir.Type.Ref(singleCls.name)
+        val multiTy = nir.Type.Ref(multiCls.name)
+        val subTy = nir.Type.Ref(subCls.name)
+        val objArrTy = nir.Rt.ObjectArray
+
+        // 1. Positive: `Op.Unbox(java.lang.Integer, ...)` from unrelated classes
+        //    — including `SingleRefBox` (identical `StructValue(ObjectHeader, Int)`
+        //    layout under compressed refs), `MultiRefBox`, and `ObjectArray` —
+        //    followed by `ieq[int]` MUST lower and pass `HelixBarrierVerifier`
+        //    without tainting the unboxed primitive `Int` as a compressed ref.
+        val unboxFnName = nir.Global.Member(
+          nir.Global.Top("Api$"),
+          nir.Sig.Method(
+            "synthUnboxCheck",
+            Seq(singleTy, multiTy, objArrTy, nir.Type.Int, nir.Type.Int)
+          )
+        )
+        val pSingle = nir.Val.Local(nir.Local(1), singleTy)
+        val pMulti = nir.Val.Local(nir.Local(2), multiTy)
+        val pArr = nir.Val.Local(nir.Local(3), objArrTy)
+        val pKey = nir.Val.Local(nir.Local(4), nir.Type.Int)
+        val u1 = nir.Val.Local(nir.Local(5), nir.Type.Int)
+        val u2 = nir.Val.Local(nir.Local(6), nir.Type.Int)
+        val u3 = nir.Val.Local(nir.Local(7), nir.Type.Int)
+        val c1 = nir.Val.Local(nir.Local(8), nir.Type.Bool)
+        val c2 = nir.Val.Local(nir.Local(9), nir.Type.Bool)
+        val c3 = nir.Val.Local(nir.Local(10), nir.Type.Bool)
+        val b1 = nir.Val.Local(nir.Local(11), nir.Type.Bool)
+        val b2 = nir.Val.Local(nir.Local(12), nir.Type.Bool)
+        val rInt = nir.Val.Local(nir.Local(13), nir.Type.Int)
+        val unboxDefn = nir.Defn.Define(
+          attrs = nir.Attrs.None,
+          name = unboxFnName,
+          ty = nir.Type.Function(
+            Seq(singleTy, multiTy, objArrTy, nir.Type.Int),
+            nir.Type.Int
+          ),
+          insts = Seq(
+            nir.Inst.Label(nir.Local(0), Seq(pSingle, pMulti, pArr, pKey)),
+            nir.Inst.Let(u1.id, nir.Op.Unbox(intBoxTy, pSingle), nir.Next.None),
+            nir.Inst.Let(u2.id, nir.Op.Unbox(intBoxTy, pMulti), nir.Next.None),
+            nir.Inst.Let(u3.id, nir.Op.Unbox(intBoxTy, pArr), nir.Next.None),
+            nir.Inst.Let(
+              c1.id,
+              nir.Op.Comp(nir.Comp.Ieq, nir.Type.Int, u1, pKey),
+              nir.Next.None
+            ),
+            nir.Inst.Let(
+              c2.id,
+              nir.Op.Comp(nir.Comp.Ieq, nir.Type.Int, u2, pKey),
+              nir.Next.None
+            ),
+            nir.Inst.Let(
+              c3.id,
+              nir.Op.Comp(nir.Comp.Ieq, nir.Type.Int, u3, pKey),
+              nir.Next.None
+            ),
+            nir.Inst.Let(
+              b1.id,
+              nir.Op.Bin(nir.Bin.Or, nir.Type.Bool, c1, c2),
+              nir.Next.None
+            ),
+            nir.Inst.Let(
+              b2.id,
+              nir.Op.Bin(nir.Bin.Or, nir.Type.Bool, b1, c3),
+              nir.Next.None
+            ),
+            nir.Inst.Let(
+              rInt.id,
+              nir.Op.Conv(nir.Conv.Zext, nir.Type.Int, b2),
+              nir.Next.None
+            ),
+            nir.Inst.Ret(rInt)
+          )
+        )
+        val loweredUnbox = Lower(Seq(unboxDefn))
+        assertTrue(loweredUnbox.exists(_.name == unboxFnName))
+
+        // 2. Negative: unguarded raw compressed-ref `Op.Load(Int, ...)` from
+        //    both `SingleRefBox.ref` AND inherited `SuperRefBox.ref` on a
+        //    `SubRefBox` receiver (whose own struct differs from `SuperRefBox`)
+        //    compared against a non-zero `Int` MUST still fail V2.
+        def checkRawCompressedCmpFailsV2(
+            label: String,
+            recvTy: nir.Type.Ref,
+            ownerCls: linker.Class,
+            fieldName: String
+        ): Unit = {
+          val fl = meta.layout(ownerCls)
+          val fld = fl.entries
+            .find(
+              _.name.sig.unmangled.asInstanceOf[nir.Sig.Field].id == fieldName
+            )
+            .get
+          val fnName = nir.Global.Member(
+            nir.Global.Top("Api$"),
+            nir.Sig.Method(
+              s"badRawCmp_$label",
+              Seq(recvTy, nir.Type.Int, nir.Type.Bool)
+            )
+          )
+          val pObj = nir.Val.Local(nir.Local(1), recvTy)
+          val pOther = nir.Val.Local(nir.Local(2), nir.Type.Int)
+          val elemPtr = nir.Val.Local(nir.Local(3), nir.Type.Ptr)
+          val rawEnc = nir.Val.Local(nir.Local(4), nir.Type.Int)
+          val cmpRes = nir.Val.Local(nir.Local(5), nir.Type.Bool)
+          val badInsts = Seq(
+            nir.Inst.Label(nir.Local(0), Seq(pObj, pOther)),
+            nir.Inst.Let(
+              elemPtr.id,
+              nir.Op.Elem(
+                fl.struct,
+                pObj,
+                Seq(nir.Val.Int(0), nir.Val.Int(fl.index(fld)))
+              ),
+              nir.Next.None
+            ),
+            nir.Inst.Let(
+              rawEnc.id,
+              nir.Op.Load(
+                nir.Type.Int,
+                elemPtr,
+                Some(nir.MemoryOrder.Unordered),
+                nir.MemoryAccess.Field
+              ),
+              nir.Next.None
+            ),
+            nir.Inst.Let(
+              cmpRes.id,
+              nir.Op.Comp(nir.Comp.Ieq, nir.Type.Int, rawEnc, pOther),
+              nir.Next.None
+            ),
+            nir.Inst.Ret(cmpRes)
+          )
+          val badDefn = nir.Defn.Define(
+            attrs = nir.Attrs.None,
+            name = fnName,
+            ty = nir.Type.Function(Seq(recvTy, nir.Type.Int), nir.Type.Bool),
+            insts = badInsts
+          )(nir.SourcePosition.NoPosition)
+          try {
+            HelixBarrierVerifier.verify(badDefn, badInsts, badInsts)
+            fail(
+              s"Expected V2 failure for unguarded raw compressed ref comparison ($label)"
+            )
+          } catch {
+            case ex: HelixBarrierVerificationException =>
+              assertEquals(s"Expected V2 for $label", "V2", ex.rule)
+          }
+        }
+
+        checkRawCompressedCmpFailsV2("singleRefBox", singleTy, singleCls, "ref")
+        checkRawCompressedCmpFailsV2(
+          "subInheritingSuperRef",
+          subTy,
+          superCls,
+          "ref"
+        )
+    }
+  }
 }
