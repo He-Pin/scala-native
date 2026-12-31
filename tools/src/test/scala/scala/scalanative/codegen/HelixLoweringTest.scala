@@ -7842,7 +7842,10 @@ class HelixLoweringTest extends CodeGenSpec {
             .collectFirst {
               case d: nir.Defn.Define
                   if d.name.top == nir.Global.Top("Main$") &&
-                    (d.name.asInstanceOf[nir.Global.Member].sig.unmangled match {
+                    (d.name
+                      .asInstanceOf[nir.Global.Member]
+                      .sig
+                      .unmangled match {
                       case nir.Sig.Method(id, _, _) => id == methodName
                       case _                        => false
                     }) =>
@@ -7869,29 +7872,30 @@ class HelixLoweringTest extends CodeGenSpec {
             "boxedIntToRawPtr" -> "V2",
             "widenedIntToRawPtr" -> "V2",
             "storeLowHalf" -> "V3"
-          ).foreach { case (name, rule) =>
-            val orig = find(generated, name)
-            val low = find(lowered, name)
-            assertTrue(
-              s"$name must cast between an integer and a raw pointer",
-              orig.insts.exists(isProgramCast)
-            )
-            HelixBarrierVerifier.verify(low, orig.insts, low.insts)
-
-            // The same cast must still be reported when it does not come from
-            // the program: then it decodes without a load barrier (V2), or
-            // encodes for a store without a write barrier (V3).
-            try {
-              HelixBarrierVerifier.verify(
-                low,
-                orig.insts.filterNot(isProgramCast),
-                low.insts
+          ).foreach {
+            case (name, rule) =>
+              val orig = find(generated, name)
+              val low = find(lowered, name)
+              assertTrue(
+                s"$name must cast between an integer and a raw pointer",
+                orig.insts.exists(isProgramCast)
               )
-              fail(s"$name: a cast without a barrier must be rejected")
-            } catch {
-              case ex: HelixBarrierVerificationException =>
-                assertEquals(name, rule, ex.rule)
-            }
+              HelixBarrierVerifier.verify(low, orig.insts, low.insts)
+
+              // The same cast must still be reported when it does not come from
+              // the program: then it decodes without a load barrier (V2), or
+              // encodes for a store without a write barrier (V3).
+              try {
+                HelixBarrierVerifier.verify(
+                  low,
+                  orig.insts.filterNot(isProgramCast),
+                  low.insts
+                )
+                fail(s"$name: a cast without a barrier must be rejected")
+              } catch {
+                case ex: HelixBarrierVerificationException =>
+                  assertEquals(name, rule, ex.rule)
+              }
           }
           Seq("lastIntToRawPtr", "lastWidenedIntToRawPtr").foreach { name =>
             assertTrue(

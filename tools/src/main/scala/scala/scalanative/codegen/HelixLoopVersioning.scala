@@ -2196,8 +2196,7 @@ private[scalanative] object HelixLoopVersioning {
                 case Some(offs) =>
                   offs += off
                   if (isLoad) {
-                    rceLoadCountById(canonLocal.id) =
-                      rceLoadCountById.getOrElse(canonLocal.id, 0) + 1
+                    rceLoadCountById(canonLocal.id) = rceLoadCountById.getOrElse(canonLocal.id, 0) + 1
                   }
                 case None =>
                   if (rceOrder.size < MaxRceArraysPerLoop) {
