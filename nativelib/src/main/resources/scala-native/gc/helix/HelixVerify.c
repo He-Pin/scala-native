@@ -2526,7 +2526,8 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             break;
         }
         for (size_t wi = 0U; wi < wCount; wi++) {
-            uintptr_t wv = (uintptr_t)wSlots[wi];
+            uintptr_t wv =
+                (uintptr_t)__atomic_load_n(&wSlots[wi], __ATOMIC_ACQUIRE);
             if (wv == 0U || !HelixHeap_ContainsAddr(heap, wv)) {
                 continue;
             }
