@@ -70,6 +70,8 @@ public:
   static constexpr const char *kLeafClassesAttr = "helix-alloc-leaf-classes";
   // From this size on the runtime keeps such arrays apart from other objects.
   static constexpr const char *kLeafBytesAttr = "helix-alloc-leaf-bytes";
+  // What the runtime rounds sizes up to, 8 if the declaration does not say.
+  static constexpr const char *kAlignmentAttr = "helix-alloc-alignment";
 
   explicit AllocInliner(llvm::Module &M) : M(M), Ctx(M.getContext()) {}
 
@@ -84,7 +86,6 @@ private:
   static constexpr uint64_t kLimitOffset = 8;
   // The layout of a compact object header.
   static constexpr uint64_t kClassOffset = 4;
-  static constexpr uint64_t kObjectAlignment = 8;
   static constexpr uint64_t kLengthOffset = 8;
   static constexpr uint64_t kStrideOffset = 12;
   static constexpr uint64_t kArrayHeaderSize = 16;
@@ -103,6 +104,7 @@ private:
   llvm::GlobalValue *PinnedClass = nullptr;
   // Those the module knows.
   llvm::SmallVector<llvm::GlobalValue *, 8> LeafClasses;
+  uint64_t ObjectAlignment = 8;
   // Zero if the runtime does not keep their arrays apart.
   uint64_t LeafBytes = 0;
   bool IsTls = false;
@@ -154,6 +156,7 @@ private:
         M.getDataLayout().getPointerSizeInBits(0) != 64) {
       return false;
     }
+    if (!findAlignment(Alloc)) return false;
     if (Array) {
       llvm::Attribute Pinned = Alloc.getFnAttribute(kPinnedClassAttr);
       if (!Pinned.isStringAttribute()) return false;
@@ -184,6 +187,14 @@ private:
     return Thread->isThreadLocal() == IsTls;
   }
 
+  bool findAlignment(const llvm::Function &Alloc) {
+    llvm::Attribute Given = Alloc.getFnAttribute(kAlignmentAttr);
+    ObjectAlignment = 8;
+    return !Given.isStringAttribute() ||
+           (!Given.getValueAsString().getAsInteger(10, ObjectAlignment) &&
+            llvm::isPowerOf2_64(ObjectAlignment) && ObjectAlignment >= 8);
+  }
+
   // Fails for a limit that leaves no room for an array.
   bool findLeafLimit(const llvm::Function &Alloc) {
     llvm::Attribute Bytes = Alloc.getFnAttribute(kLeafBytesAttr);
@@ -191,8 +202,8 @@ private:
     llvm::Attribute Classes = Alloc.getFnAttribute(kLeafClassesAttr);
     if (!Classes.isStringAttribute() ||
         Bytes.getValueAsString().getAsInteger(10, LeafBytes) ||
-        LeafBytes % kObjectAlignment != 0 ||
-        LeafBytes < kArrayHeaderSize + 2 * kObjectAlignment) {
+        LeafBytes % ObjectAlignment != 0 ||
+        LeafBytes < kArrayHeaderSize + 2 * ObjectAlignment) {
       return false;
     }
     llvm::SmallVector<llvm::StringRef, 8> Names;
@@ -249,7 +260,7 @@ private:
     uint64_t Stride =
         llvm::cast<llvm::ConstantInt>(CB.getArgOperand(2))->getZExtValue();
     return std::min(kMaxLength,
-                    (LeafBytes - kObjectAlignment - kArrayHeaderSize) / Stride);
+                    (LeafBytes - ObjectAlignment - kArrayHeaderSize) / Stride);
   }
 
   // Whether this may be a class of arrays without references.
@@ -329,16 +340,16 @@ private:
   }
 
   // The bytes the object takes, a constant unless the length is a variable.
-  static llvm::Value *roomFor(llvm::IRBuilder<> &B, const llvm::CallBase &CB,
-                              bool Array) {
+  llvm::Value *roomFor(llvm::IRBuilder<> &B, const llvm::CallBase &CB,
+                       bool Array) const {
     llvm::Value *Bytes = CB.getArgOperand(1);
     if (Array) {
       llvm::Value *Stride = CB.getArgOperand(2);
       Bytes =
           B.CreateAdd(B.CreateMul(Bytes, Stride), B.getInt64(kArrayHeaderSize));
     }
-    return B.CreateAnd(B.CreateAdd(Bytes, B.getInt64(kObjectAlignment - 1)),
-                       B.getInt64(~(kObjectAlignment - 1)));
+    return B.CreateAnd(B.CreateAdd(Bytes, B.getInt64(ObjectAlignment - 1)),
+                       B.getInt64(~(ObjectAlignment - 1)));
   }
 
   void inlineCall(llvm::CallBase *CB, bool Array) {
@@ -414,10 +425,10 @@ private:
                          B.CreateConstInBoundsGEP1_64(I8, Object, kClassOffset),
                          Align(4));
     if (Array) {
-      auto Field = [&](uint64_t Offset, uint64_t Alignment, Value *V) {
+      auto Field = [&](uint64_t Offset, uint64_t FieldAlignment, Value *V) {
         B.CreateAlignedStore(B.CreateTrunc(V, I32),
                              B.CreateConstInBoundsGEP1_64(I8, Object, Offset),
-                             Align(Alignment));
+                             Align(FieldAlignment));
       };
       Field(kLengthOffset, 8, CB->getArgOperand(1));
       Field(kStrideOffset, 4, CB->getArgOperand(2));

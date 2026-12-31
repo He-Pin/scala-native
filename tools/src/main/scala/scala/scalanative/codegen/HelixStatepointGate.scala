@@ -272,6 +272,13 @@ private[scalanative] object HelixStatepointGate {
    */
   final val AllocPinnedClassAttr = "helix-alloc-pinned-class"
 
+  /** String attribute that says what the runtime rounds the size of an object
+   *  up to, on the declarations of `scalanative_GC_alloc_small` and
+   *  `scalanative_GC_alloc_array`. It is more than 8 bytes with compressed
+   *  references that reach a larger heap.
+   */
+  final val AllocAlignmentAttr = "helix-alloc-alignment"
+
   /** String attribute that names the classes of arrays without references,
    *  with a comma in between, on the declaration of
    *  `scalanative_GC_alloc_array`, see `AllocLeafBytesAttr`.

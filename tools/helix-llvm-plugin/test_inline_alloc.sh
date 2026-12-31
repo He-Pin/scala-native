@@ -324,6 +324,43 @@ done
 echo "PASS: arrays_without_references"
 
 # ---------------------------------------------------------------------------
+# A runtime that aligns objects to 16 bytes gets the sizes that it works with.
+# ---------------------------------------------------------------------------
+# `aligned <module> <alignment>`
+aligned() {
+  sed "s/\"helix-alloc-class-base\"/\"helix-alloc-alignment\"=\"$2\" &/" \
+    "$WORK_DIR/allocs.ll" > "$WORK_DIR/$1.ll"
+  rewrite "$1" 'default<O0>'
+}
+# `bump_of <module> <function>`: the constant sizes that a function takes.
+bump_of() {
+  body "$1" "$2" | sed -n 's/.* = add i64 %cursor[0-9]*, \([0-9]*\)$/\1/p' |
+    grep -v '^288$' | sort -n | uniq | tr '\n' ' '
+}
+aligned by8 8
+aligned by16 16
+[ "$(bumps by8)" = 7 ] || fail "by8: allocations stayed calls"
+[ "$(bumps by16)" = 7 ] || fail "by16: allocations stayed calls"
+for expected in by8:cells:24 by16:cells:32 by8:ints5:40 by16:ints5:48; do
+  IFS=: read -r module function size << EOF2
+$expected
+EOF2
+  [ "$(bump_of $module $function)" = "$size " ] ||
+    fail "$module: @$function takes $(bump_of $module $function), not $size"
+done
+for bad in 0 4 24 x; do
+  aligned by_bad $bad
+  [ "$(bumps by_bad)" = 0 ] || fail "alignment $bad: allocations were inlined"
+done
+leaf_module leaf16 "$LEAF \"helix-alloc-alignment\"=\"16\""
+rewrite leaf16 'default<O0>'
+[ "$(longest leaf16 any_longs)" = 60 ] ||
+  fail "leaf16: longs up to $(longest leaf16 any_longs), not 60"
+body leaf16 below | grep -q 'thread_now' &&
+  fail "leaf16: @below takes 512 bytes from the buffer"
+echo "PASS: objects_aligned_to_16"
+
+# ---------------------------------------------------------------------------
 # A build without threads reads a plain variable.
 # ---------------------------------------------------------------------------
 sed 's/"helix-alloc-thread-kind"="tls"/"helix-alloc-thread-kind"="global"/' \

@@ -563,6 +563,10 @@ private[codegen] abstract class AbstractCodeGen(
         HelixStatepointGate.AllocClassBaseAttr,
         mangled(ClassReference.BaseName)
       )
+      fn += ir.Attribute.Str(
+        HelixStatepointGate.AllocAlignmentAttr,
+        AllocationFastPath.helixAlignment(meta.config).toString
+      )
       if (isArrayAlloc) {
         fn += ir.Attribute.Str(
           HelixStatepointGate.AllocPinnedClassAttr,
