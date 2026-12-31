@@ -1228,7 +1228,6 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                 }
                 if (!helixFullArmRegionDekkerSTW(heap, rIdx,
                                                  /*allowPermanentPin=*/false)) {
-                    defragAborted = true;
                     break;
                 }
                 defragMarked++;
