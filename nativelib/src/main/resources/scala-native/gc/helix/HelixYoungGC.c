@@ -203,7 +203,7 @@ void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
             uintptr_t vals[8];
             for (unsigned lane = 0U; lane < 8U; lane++) {
                 vals[lane] = (uintptr_t)__atomic_load_n(&slots[i + lane],
-                                                        __ATOMIC_RELAXED);
+                                                        __ATOMIC_ACQUIRE);
             }
             uint32_t mask = HelixSimd_InHeapMask8(vals, heapBase, heapSpan);
             while (mask != 0U) {
@@ -211,80 +211,82 @@ void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
                 mask = HelixSwar_ClearLowestBit32(mask);
                 uintptr_t val = vals[lane];
                 uint32_t rIdx = HelixHeap_RegionIndex(heap, val);
-                uint8_t cset = heap->csetTable[rIdx];
+                uint8_t cset = atomic_load_explicit(
+                    (_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                    memory_order_acquire);
                 if (cset == HELIX_CSET_YOUNG) {
                     uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
                     if (HelixObject_IsForwardedWord(h)) {
-                        __atomic_store_n(&slots[i + lane],
-                                         (void *)HelixObject_ForwardedAddr(h),
-                                         __ATOMIC_RELEASE);
+                        (void)helixWeakSlotCasUpdate(
+                            &slots[i + lane], val,
+                            (void *)HelixObject_ForwardedAddr(h));
                     } else if (!HelixRegion_IsPinnedForDomain(
                                    &heap->regions[rIdx],
                                    HELIX_CYCLE_PIN_YOUNG)) {
-                        __atomic_store_n(&slots[i + lane], NULL,
-                                         __ATOMIC_RELEASE);
+                        (void)helixWeakSlotCasUpdate(&slots[i + lane], val,
+                                                     NULL);
                     }
                 } else if (UNLIKELY(cset == HELIX_CSET_YOUNG_EAGER_LEAF)) {
                     uint32_t headId = HelixHeap_SpanHeadId(heap, rIdx);
                     uint32_t span = HelixHeap_SpanLength(heap, headId);
                     if (!HelixHeap_IsYoungEagerSpanAlive(
                             heap, headId, span, memory_order_acquire)) {
-                        __atomic_store_n(&slots[i + lane], NULL,
-                                         __ATOMIC_RELEASE);
+                        (void)helixWeakSlotCasUpdate(&slots[i + lane], val,
+                                                     NULL);
                     }
                 } else if (UNLIKELY(HelixHeap_IsYoungPinnedCSet(cset))) {
                     if (!HelixHeap_IsYoungPinnedPreservedAndLatch(heap, rIdx) &&
                         !HelixBitmap_Test(&heap->youngPinLiveBitmap,
                                           HelixHeap_GranuleIndex(heap, val))) {
-                        __atomic_store_n(&slots[i + lane], NULL,
-                                         __ATOMIC_RELEASE);
+                        (void)helixWeakSlotCasUpdate(&slots[i + lane], val,
+                                                     NULL);
                     }
                 } else if (UNLIKELY(cset == HELIX_CSET_OLD)) {
                     uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
                     if (HelixObject_IsForwardedWord(h)) {
-                        __atomic_store_n(&slots[i + lane],
-                                         (void *)HelixObject_ForwardedAddr(h),
-                                         __ATOMIC_RELEASE);
+                        (void)helixWeakSlotCasUpdate(
+                            &slots[i + lane], val,
+                            (void *)HelixObject_ForwardedAddr(h));
                     }
                 }
             }
         }
         for (; i < count; i++) {
             uintptr_t val =
-                (uintptr_t)__atomic_load_n(&slots[i], __ATOMIC_RELAXED);
+                (uintptr_t)__atomic_load_n(&slots[i], __ATOMIC_ACQUIRE);
             if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
                 continue;
             uint32_t rIdx = HelixHeap_RegionIndex(heap, val);
-            uint8_t cset = heap->csetTable[rIdx];
+            uint8_t cset =
+                atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                                     memory_order_acquire);
             if (cset == HELIX_CSET_YOUNG) {
                 uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
                 if (HelixObject_IsForwardedWord(h)) {
-                    __atomic_store_n(&slots[i],
-                                     (void *)HelixObject_ForwardedAddr(h),
-                                     __ATOMIC_RELEASE);
+                    (void)helixWeakSlotCasUpdate(
+                        &slots[i], val, (void *)HelixObject_ForwardedAddr(h));
                 } else if (!HelixRegion_IsPinnedForDomain(
                                &heap->regions[rIdx], HELIX_CYCLE_PIN_YOUNG)) {
-                    __atomic_store_n(&slots[i], NULL, __ATOMIC_RELEASE);
+                    (void)helixWeakSlotCasUpdate(&slots[i], val, NULL);
                 }
             } else if (UNLIKELY(cset == HELIX_CSET_YOUNG_EAGER_LEAF)) {
                 uint32_t headId = HelixHeap_SpanHeadId(heap, rIdx);
                 uint32_t span = HelixHeap_SpanLength(heap, headId);
                 if (!HelixHeap_IsYoungEagerSpanAlive(heap, headId, span,
                                                      memory_order_acquire)) {
-                    __atomic_store_n(&slots[i], NULL, __ATOMIC_RELEASE);
+                    (void)helixWeakSlotCasUpdate(&slots[i], val, NULL);
                 }
             } else if (UNLIKELY(HelixHeap_IsYoungPinnedCSet(cset))) {
                 if (!HelixHeap_IsYoungPinnedPreservedAndLatch(heap, rIdx) &&
                     !HelixBitmap_Test(&heap->youngPinLiveBitmap,
                                       HelixHeap_GranuleIndex(heap, val))) {
-                    __atomic_store_n(&slots[i], NULL, __ATOMIC_RELEASE);
+                    (void)helixWeakSlotCasUpdate(&slots[i], val, NULL);
                 }
             } else if (UNLIKELY(cset == HELIX_CSET_OLD)) {
                 uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
                 if (HelixObject_IsForwardedWord(h)) {
-                    __atomic_store_n(&slots[i],
-                                     (void *)HelixObject_ForwardedAddr(h),
-                                     __ATOMIC_RELEASE);
+                    (void)helixWeakSlotCasUpdate(
+                        &slots[i], val, (void *)HelixObject_ForwardedAddr(h));
                 }
             }
         }

@@ -1082,6 +1082,16 @@ static inline void helix_unlockWeakSlots(HelixHeap *heap) {
     atomic_flag_clear_explicit(&heap->weakSlotsLock, memory_order_release);
 }
 
+// Atomic CAS update for registered external `weakSlotRegions` entries: avoids
+// TSan data races and prevents STW forwarding/clearing from clobbering a
+// concurrent Unmanaged thread's newer store into the same weak slot.
+static inline bool helixWeakSlotCasUpdate(void **slot, uintptr_t expectedVal,
+                                          void *newVal) {
+    void *expected = (void *)expectedVal;
+    return __atomic_compare_exchange_n(slot, &expected, newVal, false,
+                                       __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
 static inline bool helixRootFilterSkipRegion(HelixRegion *r,
                                              HelixRootFilter filter,
                                              int32_t filterGroupId,

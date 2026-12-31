@@ -23554,3 +23554,225 @@ void test_full_stw_cset_dekker_and_unmanaged_pin_exclusion(void) {
            "pin_scoped & pin_raw_ptr OK)\n",
            (unsigned long long)(fullAfter - fullBefore));
 }
+
+// =============================================================================
+// [Test 154] Atomic acquire-load + CAS `weakSlotRegions` updates under
+// concurrent Unmanaged access (Young STW, Old Group Evac STW, Old Final-Mark)
+// =============================================================================
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct Test154WorkerState {
+    void **slots;
+    void *sentinel;
+    _Atomic(bool) ready;
+    _Atomic(bool) stop;
+    _Atomic(uint64_t) ops;
+} Test154WorkerState;
+
+static void *t154UnmanagedWeakSlotHammer(void *arg) {
+    Test154WorkerState *st = (Test154WorkerState *)arg;
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    HelixMutatorThread_PreFlushSatb(self);
+    HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
+
+    atomic_store_explicit(&st->ready, true, memory_order_release);
+    uint64_t ops = 0ULL;
+    while (!atomic_load_explicit(&st->stop, memory_order_acquire)) {
+        for (size_t k = 4U; k < 10U; k++) {
+            void *cur = __atomic_load_n(&st->slots[k], __ATOMIC_ACQUIRE);
+            (void)cur;
+            void *next = ((ops + k) & 1U) == 0U ? st->sentinel : NULL;
+            __atomic_store_n(&st->slots[k], next, __ATOMIC_RELEASE);
+        }
+        ops++;
+        if ((ops & 63U) == 0U) {
+            Helix_CpuPause();
+        }
+    }
+    atomic_store_explicit(&st->ops, ops, memory_order_release);
+    HelixMutatorThread_Admit(self);
+    return NULL;
+}
+#endif
+
+static NOINLINE void t154PopulateYoungWeakPair(HelixHeap *heap,
+                                               _Atomic(uintptr_t) *rootHolder,
+                                               void **weakSlots,
+                                               uintptr_t *outLiveSimdXor,
+                                               uintptr_t *outLiveTailXor) {
+    const uintptr_t kMask = (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetAll(&heap->activeYoungPool);
+    TestNode *holder =
+        (TestNode *)atomic_load_explicit(rootHolder, memory_order_acquire);
+    TestNode *liveSimd = allocNode(0x154010ULL);
+    TestNode *deadSimd = allocNode(0x154011ULL);
+    TestNode *liveTail = allocNode(0x154012ULL);
+    TestNode *deadTail = allocNode(0x154013ULL);
+    assert(liveSimd != NULL && deadSimd != NULL && liveTail != NULL &&
+           deadTail != NULL);
+    helixStoreRef((HelixAtomicRef_t *)&holder->next, liveSimd);
+    helixStoreRef((HelixAtomicRef_t *)&liveSimd->next, liveTail);
+    __atomic_store_n(&weakSlots[0], liveSimd, __ATOMIC_RELEASE);
+    __atomic_store_n(&weakSlots[1], deadSimd, __ATOMIC_RELEASE);
+    __atomic_store_n(&weakSlots[10], liveTail, __ATOMIC_RELEASE);
+    __atomic_store_n(&weakSlots[11], deadTail, __ATOMIC_RELEASE);
+    *outLiveSimdXor = (uintptr_t)liveSimd ^ kMask;
+    *outLiveTailXor = (uintptr_t)liveTail ^ kMask;
+    liveSimd = NULL;
+    deadSimd = NULL;
+    liveTail = NULL;
+    deadTail = NULL;
+}
+
+void test_weak_slot_regions_atomic_cas_concurrent_unmanaged(void) {
+    printf("[Test 154] Atomic acquire-load + CAS weakSlotRegions updates vs "
+           "concurrent Unmanaged access...\n");
+    HelixHeap *heap = &helixHeap;
+
+    // 13-slot array exercises both the 8-wide SIMD lane loop ([0..7]) and the
+    // scalar tail loop ([8..12]).
+    static void *t154WeakSlots[13];
+    for (size_t i = 0U; i < 13U; i++) {
+        __atomic_store_n(&t154WeakSlots[i], NULL, __ATOMIC_RELAXED);
+    }
+    static _Atomic(uintptr_t) t154Roots[2];
+    atomic_init(&t154Roots[0], 0U);
+    atomic_init(&t154Roots[1], 0U);
+    scalanative_GC_add_roots(&t154Roots[0], &t154Roots[2]);
+
+    TestNode *holder = (TestNode *)HelixHeap_AllocImmortal(
+        heap, nodeRtti, Helix_AlignUp(sizeof(TestNode), HELIX_ALLOC_ALIGNMENT));
+    assert(holder != NULL);
+    holder->magic = 0xCAFEBABE12345678ULL ^ 0x154001ULL;
+    holder->id = 0x154001ULL;
+    atomic_store_explicit(&t154Roots[0], (uintptr_t)holder,
+                          memory_order_release);
+
+    TestNode *sentinel = (TestNode *)HelixHeap_AllocImmortal(
+        heap, nodeRtti, Helix_AlignUp(sizeof(TestNode), HELIX_ALLOC_ALIGNMENT));
+    assert(sentinel != NULL);
+    sentinel->magic = 0xCAFEBABE12345678ULL ^ 0x154002ULL;
+    sentinel->id = 0x154002ULL;
+    atomic_store_explicit(&t154Roots[1], (uintptr_t)sentinel,
+                          memory_order_release);
+
+    assert(HelixHeap_RegisterWeakSlots(heap, t154WeakSlots, 13U));
+
+    // 1. Deterministic Young GC SIMD + scalar-tail forwarding & clearing.
+    const uintptr_t kMask = (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
+    uintptr_t origLiveSimdXor = 0U;
+    uintptr_t origLiveTailXor = 0U;
+    t154PopulateYoungWeakPair(heap, &t154Roots[0], t154WeakSlots,
+                              &origLiveSimdXor, &origLiveTailXor);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(heap, true));
+
+    TestNode *movedSimd =
+        (TestNode *)__atomic_load_n(&t154WeakSlots[0], __ATOMIC_ACQUIRE);
+    TestNode *clearedSimd =
+        (TestNode *)__atomic_load_n(&t154WeakSlots[1], __ATOMIC_ACQUIRE);
+    TestNode *movedTail =
+        (TestNode *)__atomic_load_n(&t154WeakSlots[10], __ATOMIC_ACQUIRE);
+    TestNode *clearedTail =
+        (TestNode *)__atomic_load_n(&t154WeakSlots[11], __ATOMIC_ACQUIRE);
+    assert(movedSimd != NULL &&
+           ((uintptr_t)movedSimd ^ kMask) != origLiveSimdXor);
+    assert(movedSimd->id == 0x154010ULL);
+    assert(clearedSimd == NULL);
+    assert(movedTail != NULL &&
+           ((uintptr_t)movedTail ^ kMask) != origLiveTailXor);
+    assert(movedTail->id == 0x154012ULL);
+    assert(clearedTail == NULL);
+
+    // Promote liveSimd + liveTail to Old, drop liveTail strong link, then run
+    // Old GC + Full STW to exercise Old Group Evac & Old Final-Mark weak CAS.
+    movedSimd = NULL;
+    movedTail = NULL;
+    for (int yc = 0; yc < 6; yc++) {
+        HelixCollector_CollectYoung(heap, true);
+    }
+    TestNode *liveSimdOld =
+        (TestNode *)helixLoadRef((HelixAtomicRef_t *)&holder->next);
+    assert(liveSimdOld != NULL && liveSimdOld->id == 0x154010ULL);
+    helixStoreRef((HelixAtomicRef_t *)&liveSimdOld->next, NULL);
+    liveSimdOld = NULL;
+    scrubStackFrame();
+    HelixCollector_CollectOld(heap, true);
+    assert(__atomic_load_n(&t154WeakSlots[10], __ATOMIC_ACQUIRE) == NULL);
+    TestNode *survOld =
+        (TestNode *)__atomic_load_n(&t154WeakSlots[0], __ATOMIC_ACQUIRE);
+    assert(survOld != NULL && survOld->id == 0x154010ULL);
+    survOld = NULL;
+
+    // 2. Direct unit check of `helixWeakSlotCasUpdate` non-clobber semantics.
+    {
+        void *slot = (void *)sentinel;
+        assert(!helixWeakSlotCasUpdate(&slot, (uintptr_t)holder, NULL));
+        assert(slot == (void *)sentinel);
+        assert(helixWeakSlotCasUpdate(&slot, (uintptr_t)sentinel, NULL));
+        assert(slot == NULL);
+    }
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // 3. Multithreaded TSan stress: Unmanaged worker concurrently reads and
+    //    writes slots [4..9] across Young GC, Old GC, and Full STW.
+    static Test154WorkerState wst;
+    memset(&wst, 0, sizeof(wst));
+    wst.slots = t154WeakSlots;
+    wst.sentinel = (void *)sentinel;
+    atomic_init(&wst.ready, false);
+    atomic_init(&wst.stop, false);
+    atomic_init(&wst.ops, 0ULL);
+
+    pthread_t th;
+    assert(scalanative_GC_pthread_create(&th, NULL, t154UnmanagedWeakSlotHammer,
+                                         &wst) == 0);
+    while (!atomic_load_explicit(&wst.ready, memory_order_acquire)) {
+        HelixMutator_SafeYieldBackoff(true);
+    }
+
+    for (int round = 0; round < 10; round++) {
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetAll(&heap->activeYoungPool);
+        {
+            TestNode *deadY = allocNode(0x154100ULL + (uint64_t)round);
+            __atomic_store_n(&t154WeakSlots[2], deadY, __ATOMIC_RELEASE);
+            deadY = NULL;
+        }
+        scrubStackFrame();
+        HelixCollector_CollectYoung(heap, true);
+        if ((round & 1) == 0) {
+            HelixCollector_CollectOld(heap, true);
+        } else {
+            HelixCollector_CollectFullSTW(heap, true, false);
+        }
+        assert(__atomic_load_n(&t154WeakSlots[2], __ATOMIC_ACQUIRE) == NULL);
+    }
+
+    atomic_store_explicit(&wst.stop, true, memory_order_release);
+    MutatorThread *self = currentMutatorThread;
+    HelixMutatorThread_PreFlushSatb(self);
+    HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
+    assert(pthread_join(th, NULL) == 0);
+    HelixMutatorThread_Admit(self);
+    assert(atomic_load_explicit(&wst.ops, memory_order_acquire) > 0ULL);
+#endif
+
+    for (size_t i = 0U; i < 13U; i++) {
+        __atomic_store_n(&t154WeakSlots[i], NULL, __ATOMIC_RELEASE);
+    }
+    HelixHeap_UnregisterWeakSlots(heap, t154WeakSlots);
+    helixStoreRef((HelixAtomicRef_t *)&holder->next, NULL);
+    atomic_store_explicit(&t154Roots[0], 0U, memory_order_release);
+    atomic_store_explicit(&t154Roots[1], 0U, memory_order_release);
+    scalanative_GC_remove_roots(&t154Roots[0], &t154Roots[2]);
+
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(heap, true, false);
+    HelixSynchronizer_AcquireBlocking(true);
+    HelixVerify_CheckSTW(heap, HELIX_VERIFY_FULL_STW, HELIX_CSET_NONE, 0U);
+    HelixSynchronizer_Release(true);
+    printf("  [Test 154] PASS (weakSlotRegions acquire-load + CAS non-clobber "
+           "& concurrent Unmanaged Young/Old/Full STW OK)\n");
+}
