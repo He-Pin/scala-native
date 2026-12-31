@@ -547,6 +547,13 @@ class LLVMOptionsTest {
       )
       if (used)
         assertTrue(LLVM.platformLinkFlags(c, env).contains("-no-pie"))
+      // The runtime reads the stack maps exactly when code comes with them.
+      assertEquals(
+        HelixLLVMConfig.isHelixPostOptStatepointEnabled(c, env),
+        HelixLLVMConfig
+          .cLangOptions(c, env)
+          .contains("-DSCALANATIVE_HELIX_STATEPOINT")
+      )
       used
     }
 

@@ -1439,15 +1439,13 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
             }
         }
     }
-#if defined(SCALANATIVE_HELIX_POST_OPT_SP)
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
     if (thread->currentException != NULL) {
         uintptr_t excVal = (uintptr_t)thread->currentException;
         if (HelixHeap_ContainsAddr(ctx->heap, excVal)) {
             scanConservativeWord(ctx, excVal);
         }
     }
-#endif
-#if defined(SCALANATIVE_HELIX_STATEPOINT)
     // Always scan active stack-allocated closure root frames, even when
     // HelixStackWatermark skips their owning cold frames.
     scanStackRootFrames(ctx, thread, stackTop);
@@ -1694,7 +1692,7 @@ NO_SANITIZE void HelixRoots_ScanThreadStackWithChunking(HelixRootScanCtx *ctx,
             }
         }
     }
-#if defined(SCALANATIVE_HELIX_POST_OPT_SP)
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
     if (thread->currentException != NULL) {
         uintptr_t excVal = (uintptr_t)thread->currentException;
         if (HelixHeap_ContainsAddr(ctx->heap, excVal)) {

@@ -391,11 +391,7 @@ private[scalanative] object HelixLLVMConfig {
   ): Seq[String] = {
     val postOpt = isHelixPostOptStatepointEnabled(config, env)
     val spFlags =
-      if (postOpt)
-        Seq(
-          "-DSCALANATIVE_HELIX_STATEPOINT",
-          "-DSCALANATIVE_HELIX_POST_OPT_SP"
-        )
+      if (postOpt) Seq("-DSCALANATIVE_HELIX_STATEPOINT")
       else Nil
     val nullCheckDefine =
       if (usesImplicitNullChecks(config, env))

@@ -588,11 +588,7 @@ void *scalanative_current_exception(void) {
                : NULL;
 }
 
-#if defined(SCALANATIVE_HELIX_POST_OPT_SP)
-#define SCALANATIVE_HELIX_TOKEN_LP 1
-#endif
-
-#if defined(SCALANATIVE_HELIX_TOKEN_LP)
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
 static void releaseExceptionWrapper(ExceptionWrapper *wrapper);
 
 /* The landing pad holds the exception from here on, with no safepoint in
@@ -719,7 +715,7 @@ void generic_exception_cleanup(_Unwind_Reason_Code code,
  * call: once the landing pad runs, no stack map describes its roots. */
 static inline void prepareLandingPad(_Unwind_Exception *unwindException,
                                      uintptr_t landingPadSp) {
-#if defined(SCALANATIVE_HELIX_TOKEN_LP)
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
     scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
 #if defined(SCALANATIVE_GC_HELIX)
     scalanative_helix_prune_stack_roots_below(landingPadSp);
@@ -1055,7 +1051,7 @@ unhandledException(ExceptionWrapper *exceptionWrapper) {
     bool hostException = exceptionWrapper->hostException;
     bool nativeAllocated = exceptionWrapper->nativeAllocated;
     bool released = false;
-#if defined(SCALANATIVE_HELIX_TOKEN_LP)
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
     // Clear before escapeToContinuation releases/longjmps or cleanup runs so
     // no stale object pointer or freed ExceptionWrapper * lingers in TLS.
     scalanative_helix_set_current_exception(NULL, NULL);
@@ -1161,7 +1157,7 @@ __attribute__((noreturn)) void scalanative_throw(Exception obj) {
 #if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
     scalanative_helix_on_stack_switch();
 #endif
-#if defined(SCALANATIVE_HELIX_TOKEN_LP)
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
     // Getting the wrapper runs Scala code, which allocates and can collect.
     scalanative_helix_set_current_exception(obj, NULL);
 #endif
@@ -1178,7 +1174,7 @@ __attribute__((noreturn)) void scalanative_throw(Exception obj) {
     exceptionWrapper->unwindException.exception_cleanup =
         generic_exception_cleanup;
     atomic_store_explicit(&exceptionWrapper->obj, obj, memory_order_release);
-#if defined(SCALANATIVE_HELIX_TOKEN_LP)
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
     scalanative_helix_set_current_exception(obj, exceptionWrapper);
 #endif
     setInFlightWrapperRoot(slot, exceptionWrapper);

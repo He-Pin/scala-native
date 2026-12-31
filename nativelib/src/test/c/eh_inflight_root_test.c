@@ -52,8 +52,6 @@ static _Thread_local int g_tlsCustomRootCount = 0;
 #if defined(SCALANATIVE_GC_HELIX)
 static _Thread_local uintptr_t g_tlsLastPruneFloorSp = 0U;
 static _Thread_local unsigned g_tlsPruneCalls = 0U;
-static _Thread_local void *g_tlsCurrentExObj = NULL;
-static _Thread_local void *g_tlsCurrentExWrap = NULL;
 
 void scalanative_helix_prune_stack_roots_below(uintptr_t floorSp) {
     // Must only ever mutate thread-local stackRootFrames while Managed.
@@ -63,7 +61,10 @@ void scalanative_helix_prune_stack_roots_below(uintptr_t floorSp) {
     g_tlsPruneCalls++;
 }
 
-#if defined(SCALANATIVE_HELIX_TOKEN_LP)
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+static _Thread_local void *g_tlsCurrentExObj = NULL;
+static _Thread_local void *g_tlsCurrentExWrap = NULL;
+
 void HelixMutator_SetCurrentException(void *obj, void *wrapper) {
     g_tlsCurrentExObj = obj;
     g_tlsCurrentExWrap = wrapper;
@@ -610,7 +611,7 @@ static NOINLINE void test_helix_landing_pad_stack_root_prune_floor(void) {
     assert(g_tlsLastPruneFloorSp > unwoundDeepAddr);
     assert(g_tlsLastPruneFloorSp <= (uintptr_t)&catcherLocalMarker);
 
-    // Also verify scalanative_enter_cleanup and (when enabled) token-LP
+    // Also verify scalanative_enter_cleanup and (with precise stacks)
     // prepareLandingPad + scalanative_take_current_exception.
     g_tlsPruneCalls = 0U;
     g_tlsLastPruneFloorSp = 0U;
@@ -628,7 +629,7 @@ static NOINLINE void test_helix_landing_pad_stack_root_prune_floor(void) {
     assert(g_tlsLastPruneFloorSp <= (uintptr_t)&catcherLocalMarker);
     releaseExceptionWrapper(wrap);
 
-#if defined(SCALANATIVE_HELIX_TOKEN_LP)
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
     g_tlsPruneCalls = 0U;
     g_tlsLastPruneFloorSp = 0U;
     if (setjmp(env) == 0) {
@@ -687,7 +688,7 @@ static void test_admit_and_alloc_relocation_of_embedded_wrapper(void) {
     assert(threadInFlightHead == NULL);
     assert(runDynamicRootScan(NULL, NULL).totalNonNull == 0);
 
-#if defined(SCALANATIVE_HELIX_TOKEN_LP)
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
     // 2b. Token landing-pad admission relocation: moving GC during
     //     `prepareLandingPad` moves `slot->roots[0]` from `&v2` to `&v3`
     //     without rewriting `pinnedBlob`'s interior `w->obj`;

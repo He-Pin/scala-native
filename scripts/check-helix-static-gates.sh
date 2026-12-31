@@ -342,8 +342,8 @@ else
   # Without Helix, with Helix, and with the exception handed over at the landing
   # pad; each with and without multi-shot continuations.
   for eh_defs in "" \
-    "-DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_POST_OPT_SP" \
-    "-DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_POST_OPT_SP -DSCALANATIVE_HELIX_TOKEN_LP"; do
+    "-DSCALANATIVE_GC_HELIX" \
+    "-DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_STATEPOINT"; do
     for eh_extra_def in "" "-D__SCALANATIVE_DELIMCC_MULTISHOT"; do
       read -r -a eh_def_arr <<<"$eh_defs $eh_extra_def"
       if ! "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
@@ -474,7 +474,7 @@ PY
     "$ROOT/nativelib/src/main/resources/scala-native/eh.cpp"
   "$CXX_CAND" -std=c++14 -fsyntax-only -Wall -Wextra -Werror -Wno-unused-parameter \
     -DSCALANATIVE_USING_CPP_EXCEPTIONS -DSCALANATIVE_GC_HELIX \
-    -DSCALANATIVE_HELIX_TOKEN_LP -DSCALANATIVE_HELIX_POST_OPT_SP \
+    -DSCALANATIVE_HELIX_STATEPOINT \
     -I"$ROOT/nativelib/src/main/resources/scala-native" \
     -I"$ROOT/nativelib/src/main/resources/scala-native/gc" \
     -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
@@ -527,8 +527,8 @@ PY
   for cxx_eh_def in \
     "" \
     "-D__SCALANATIVE_DELIMCC_MULTISHOT" \
-    "-DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_TOKEN_LP -DSCALANATIVE_HELIX_POST_OPT_SP" \
-    "-DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_TOKEN_LP -DSCALANATIVE_HELIX_POST_OPT_SP -D__SCALANATIVE_DELIMCC_MULTISHOT"; do
+    "-DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_STATEPOINT" \
+    "-DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_STATEPOINT -D__SCALANATIVE_DELIMCC_MULTISHOT"; do
     cxx_def_arr=()
     if [[ -n "$cxx_eh_def" ]]; then
       read -r -a cxx_def_arr <<<"$cxx_eh_def"
