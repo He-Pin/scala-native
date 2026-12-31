@@ -1350,8 +1350,13 @@ _Static_assert(offsetof(HelixBarrierState, evacActive) == 0 &&
                    offsetof(HelixBarrierState, regionShift) == 3,
                "HelixBarrierState leading flag byte offsets must match "
                "HelixLowering packed masks");
-_Static_assert(offsetof(HelixBarrierState, heapBase) == sizeof(uintptr_t),
-               "HelixBarrierState layout must match NIR StructValue ABI");
+_Static_assert(offsetof(HelixBarrierState, heapBase) == sizeof(uintptr_t) &&
+                   offsetof(HelixBarrierState, heapSize) ==
+                       2 * sizeof(uintptr_t) &&
+                   offsetof(HelixBarrierState, csetTable) ==
+                       5 * sizeof(uintptr_t),
+               "HelixBarrierState layout must match NIR StructValue ABI and "
+               "the barriers of the compiler plugin");
 
 // Hidden, so that the load barriers in assembly can address it directly.
 extern HELIX_INTERNAL HelixBarrierState scalanative_GC_helix_state;

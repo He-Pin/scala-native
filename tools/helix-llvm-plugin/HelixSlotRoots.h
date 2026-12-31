@@ -54,6 +54,7 @@
 #include "llvm/Analysis/BlockFrequencyInfo.h"
 #include "llvm/Analysis/BranchProbabilityInfo.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
@@ -1084,10 +1085,181 @@ inline void keepCallsApart(const llvm::Module &M) {
   }
 }
 
+// Barriers are called on cold paths, for as long as objects are marked or
+// moved. 32-bit x86 has just three registers that a call may change, so GC
+// functions call the barriers there through functions of this module that
+// change none but those of the result and of the arguments. LLVM writes the
+// saves, which thus cover what the target of the module has. With AVX it
+// clears the upper halves of the vectors after it has restored them, so
+// barriers are called as usual there.
+class RegisterKeepingBarriers {
+  static constexpr const char *kKeeps = "no_caller_saved_registers";
+  // What decides which registers a function can use.
+  static constexpr const char *kTargetAttributes[] = {
+      "target-cpu", "target-features", "tune-cpu"};
+
+  llvm::Module &M;
+  llvm::FunctionAnalysisManager &FAM;
+  llvm::LLVMContext &Ctx = M.getContext();
+  llvm::Type *Word = llvm::Type::getInt32Ty(Ctx);
+  llvm::Type *Byte = llvm::Type::getInt8Ty(Ctx);
+
+  static bool haveSameTarget(const llvm::Function &A, const llvm::Function &B) {
+    return llvm::all_of(kTargetAttributes, [&](const char *Name) {
+      return A.getFnAttribute(Name) == B.getFnAttribute(Name);
+    });
+  }
+
+  bool hasAvx(llvm::Function &F) {
+    auto *Wide = llvm::FixedVectorType::get(llvm::Type::getFloatTy(Ctx), 8);
+    return FAM.getResult<llvm::TargetIRAnalysis>(F).isTypeLegal(Wide);
+  }
+
+  static void keepRegisters(llvm::CallInst *Call) {
+    Call->addFnAttr(llvm::Attribute::get(Call->getContext(), kKeeps));
+    for (unsigned I = 0, E = Call->arg_size(); I != E; ++I)
+      Call->addParamAttr(I, llvm::Attribute::InReg);
+  }
+
+  llvm::Function *create(llvm::Function *Barrier, const char *Suffix,
+                         const llvm::Function &Caller) {
+    llvm::Function *F = llvm::Function::createWithDefaultAttr(
+        Barrier->getFunctionType(), llvm::GlobalValue::InternalLinkage, 0,
+        Barrier->getName() + Suffix, &M);
+    F->addFnAttr(kKeeps);
+    F->addFnAttr(llvm::Attribute::NoInline);
+    F->addFnAttr(llvm::Attribute::NoUnwind);
+    if (Caller.hasUWTable()) F->setUWTableKind(Caller.getUWTableKind());
+    for (const char *Name : kTargetAttributes) {
+      if (Caller.hasFnAttribute(Name))
+        F->addFnAttr(Caller.getFnAttribute(Name));
+    }
+    for (unsigned I = 0, E = F->arg_size(); I != E; ++I)
+      F->addParamAttr(I, llvm::Attribute::InReg);
+    return F;
+  }
+
+  static llvm::CallInst *forward(llvm::IRBuilder<> &B, llvm::Function *From,
+                                 llvm::Function *To) {
+    llvm::SmallVector<llvm::Value *, 2> Args;
+    for (llvm::Argument &A : From->args()) Args.push_back(&A);
+    llvm::CallInst *Call = B.CreateCall(To, Args);
+    Call->setCallingConv(To->getCallingConv());
+    if (Call->getType()->isVoidTy()) {
+      B.CreateRetVoid();
+    } else {
+      B.CreateRet(Call);
+    }
+    return Call;
+  }
+
+  // Saves all registers that the barrier may change.
+  llvm::Function *createSaving(llvm::Function *Barrier, const char *Suffix,
+                               const llvm::Function &Caller) {
+    llvm::Function *F = create(Barrier, Suffix, Caller);
+    llvm::IRBuilder<> B(llvm::BasicBlock::Create(Ctx, "", F));
+    forward(B, F, Barrier);
+    return F;
+  }
+
+  // The fields of HelixBarrierState, see HelixHeap.h.
+  enum StateField {
+    kRegionShift = 3,
+    kHeapBase = 4,
+    kHeapSize = 8,
+    kCSet = 20
+  };
+
+  llvm::Value *field(llvm::IRBuilder<> &B, llvm::Type *Ty, StateField Offset) {
+    constexpr const char *Name = "scalanative_GC_helix_state";
+    llvm::GlobalValue *State = M.getNamedValue(Name);
+    if (!State) {
+      State = new llvm::GlobalVariable(
+          M, Byte, false, llvm::GlobalValue::ExternalLinkage, nullptr, Name);
+      State->setVisibility(llvm::GlobalValue::HiddenVisibility);
+    }
+    return B.CreateLoad(Ty, B.CreateConstInBoundsGEP1_32(Byte, State, Offset));
+  }
+
+  // Most references are to objects that stay. The barrier says so with a few
+  // loads, which need no vector register, so the others are saved later.
+  llvm::Function *createLoadBarrier(llvm::Function *Barrier,
+                                    const llvm::Function &Caller) {
+    llvm::Function *Moving = createSaving(Barrier, "_moving", Caller);
+    Moving->addFnAttr(llvm::Attribute::Cold);
+    llvm::Function *F = create(Barrier, "_keep", Caller);
+    auto *Entry = llvm::BasicBlock::Create(Ctx, "", F);
+    auto *InHeap = llvm::BasicBlock::Create(Ctx, "", F);
+    auto *Stays = llvm::BasicBlock::Create(Ctx, "", F);
+    auto *Moves = llvm::BasicBlock::Create(Ctx, "", F);
+    llvm::IRBuilder<> B(Entry);
+    llvm::Value *Ref = F->getArg(0);
+    llvm::Value *Offset =
+        B.CreateSub(B.CreatePtrToInt(Ref, Word), field(B, Word, kHeapBase));
+    B.CreateCondBr(B.CreateICmpULT(Offset, field(B, Word, kHeapSize)), InHeap,
+                   Stays);
+    B.SetInsertPoint(InHeap);
+    llvm::Value *Shift = B.CreateZExt(field(B, Byte, kRegionShift), Word);
+    llvm::Value *Table = field(B, llvm::PointerType::get(Ctx, 0), kCSet);
+    llvm::Value *Place = B.CreateGEP(Byte, Table, B.CreateLShr(Offset, Shift));
+    llvm::LoadInst *State = B.CreateLoad(Byte, Place);
+    State->setAtomic(llvm::AtomicOrdering::Monotonic);
+    State->setAlignment(llvm::Align(1));
+    B.CreateCondBr(B.CreateIsNull(State), Stays, Moves);
+    B.SetInsertPoint(Stays);
+    B.CreateRet(Ref);
+    B.SetInsertPoint(Moves);
+    keepRegisters(forward(B, F, Moving));
+    return F;
+  }
+
+  template <typename Create> void redirect(const char *Name, Create create) {
+    llvm::Function *Barrier = M.getFunction(Name);
+    if (!Barrier || !Barrier->isDeclaration()) return;
+    llvm::SmallVector<llvm::CallInst *, 64> Calls;
+    for (llvm::User *U : Barrier->users()) {
+      auto *Call = llvm::dyn_cast<llvm::CallInst>(U);
+      if (Call && Call->getCalledFunction() == Barrier &&
+          Call->getFunction()->hasGC()) {
+        Calls.push_back(Call);
+      }
+    }
+    if (Calls.empty()) return;
+    llvm::Function &First = *Calls.front()->getFunction();
+    if (hasAvx(First)) return;
+    llvm::Function *Keep = create(Barrier, First);
+    for (llvm::CallInst *Call : Calls) {
+      if (!haveSameTarget(*Call->getFunction(), First)) continue;
+      Call->setCalledFunction(Keep);
+      keepRegisters(Call);
+    }
+  }
+
+public:
+  RegisterKeepingBarriers(llvm::Module &M, llvm::FunctionAnalysisManager &FAM)
+      : M(M), FAM(FAM) {}
+
+  void run() {
+    const llvm::Triple Target(M.getTargetTriple());
+    if (Target.getArch() != llvm::Triple::x86 || Target.isOSWindows()) return;
+    redirect("scalanative_GC_helix_load_barrier",
+             [&](llvm::Function *Barrier, const llvm::Function &Caller) {
+               return createLoadBarrier(Barrier, Caller);
+             });
+    redirect("scalanative_GC_helix_satb_barrier",
+             [&](llvm::Function *Barrier, const llvm::Function &Caller) {
+               return createSaving(Barrier, "_keep", Caller);
+             });
+  }
+};
+
 // Runs last. Functions that never had a statepoint need no strategy.
-inline bool lowerToSlotRoots(llvm::Module &M, SlotStats &Stats) {
+inline bool lowerToSlotRoots(llvm::Module &M,
+                             llvm::FunctionAnalysisManager &FAM,
+                             SlotStats &Stats) {
   if (!needsSlotRoots(M)) return false;
   keepCallsApart(M);
+  RegisterKeepingBarriers(M, FAM).run();
   NoDebugScope NoScope(M);
   for (llvm::Function &F : M) {
     if (F.isDeclaration() || !F.hasGC() || F.getGC() != "statepoint-example") {

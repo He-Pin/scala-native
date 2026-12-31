@@ -3847,7 +3847,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " left_behind=" << LeftBehind << "\n";
     }
     helix::SlotStats Slots;
-    const bool SlotRoots = helix::lowerToSlotRoots(M, Slots);
+    const bool SlotRoots = helix::lowerToSlotRoots(M, FAM, Slots);
     if (SlotRoots && std::getenv("HELIX_SP_VERIFY")) {
       for (Function &F : M) {
         if (!F.isDeclaration() && verifyFunction(F, &errs())) {

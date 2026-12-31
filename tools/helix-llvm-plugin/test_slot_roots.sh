@@ -7,7 +7,7 @@
 # across a call in stack slots, and the plugin writes the table of the slots
 # itself. The test compiles for five 32-bit and two 64-bit targets and decodes
 # the tables: every call is listed, and with exactly the slots that the
-# code reads again after the call.
+# code reads again after the call. On 32-bit x86, barriers keep registers.
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -404,6 +404,200 @@ if [ "$LLVM_MAJOR" -lt 22 ]; then
     echo "FAIL: a lifetime marker of a choice between arrays is left" >&2
     exit 1
   fi
+fi
+
+# 32-bit x86 calls the barriers through functions that keep the registers, and
+# uses them after
+cat > "$WORK_DIR/keep.ll" << 'EOF'
+declare void @h()
+declare ptr addrspace(1) @scalanative_GC_helix_load_barrier(ptr addrspace(1), ptr)
+declare void @scalanative_GC_helix_satb_barrier(ptr)
+define i32 @load(ptr addrspace(1) %ref, ptr %slot, i32 %a, i32 %b) gc "statepoint-example" {
+  %x = load volatile i32, ptr %slot
+  %r = call ptr addrspace(1) @scalanative_GC_helix_load_barrier(ptr addrspace(1) %ref, ptr %slot) "gc-leaf-function"
+  %v = load i32, ptr addrspace(1) %r
+  %s = add i32 %v, %x
+  store i32 %s, ptr %slot
+  call void @h()
+  ret i32 %s
+}
+define double @store(ptr %slot, double %d, i32 %a) gc "statepoint-example" {
+  %x = load volatile i32, ptr %slot
+  %e = fmul double %d, %d
+  call void @scalanative_GC_helix_satb_barrier(ptr %slot) "gc-leaf-function"
+  store i32 %x, ptr %slot
+  call void @h()
+  ret double %e
+}
+define ptr addrspace(1) @other(ptr addrspace(1) %ref) {
+  %r = call ptr addrspace(1) @scalanative_GC_helix_load_barrier(ptr addrspace(1) %ref, ptr null)
+  ret ptr addrspace(1) %r
+}
+EOF
+"$CLANG" --target=i686-linux-gnu -msse2 -O2 -w -fpass-plugin="$PLUGIN" \
+  -c "$WORK_DIR/keep.ll" -o "$WORK_DIR/keep.o"
+"$LLVM_BIN/llvm-objdump" -dr "$WORK_DIR/keep.o" > "$WORK_DIR/keep.s"
+[ "$(grep -c 'call.*<.*load_barrier_keep>' "$WORK_DIR/keep.s")" -eq 1 ]
+[ "$(grep -c 'call.*<.*satb_barrier_keep>' "$WORK_DIR/keep.s")" -eq 1 ]
+if sed -n '/call.*_keep>/,/call/p' "$WORK_DIR/keep.s" | grep '%esp'; then
+  echo "FAIL: a register was saved around a barrier" >&2
+  exit 1
+fi
+# The way back for objects that stay touches no vector register
+if sed -n '/<.*load_barrier_keep>:/,/ret/p' "$WORK_DIR/keep.s" |
+  grep '%xmm'; then
+  echo "FAIL: vectors were saved for an object that stays" >&2
+  exit 1
+fi
+"$LLVM_BIN/llvm-objdump" -d "$WORK_DIR/keep.o" |
+  sed -n '/<.*load_barrier_moving>:/,/ret/p' > "$WORK_DIR/keep.s"
+[ "$(grep -c 'xmm7' "$WORK_DIR/keep.s")" -eq 2 ]
+# There are no vectors to save, or LLVM would clear their upper halves
+for case in mno-sse:1 mavx:0 mavx512bw:0; do
+  "$CLANG" --target=i686-linux-gnu "-${case%:*}" -O2 -w \
+    -fpass-plugin="$PLUGIN" -c "$WORK_DIR/keep.ll" -o "$WORK_DIR/keep.o"
+  "$LLVM_BIN/llvm-objdump" -d "$WORK_DIR/keep.o" |
+    sed -n '/<.*load_barrier_moving>:/,/ret/p' > "$WORK_DIR/keep.s"
+  if [ "$(grep -c '>:' "$WORK_DIR/keep.s")" -ne "${case#*:}" ] ||
+    grep 'mm[0-7]' "$WORK_DIR/keep.s"; then
+    echo "FAIL: wrong saves with -${case%:*}" >&2
+    exit 1
+  fi
+done
+
+# The same in a program, with barriers that change all registers they may
+cat > "$WORK_DIR/run.ll" << 'EOF'
+declare void @h()
+declare ptr addrspace(1) @scalanative_GC_helix_load_barrier(ptr addrspace(1), ptr)
+declare void @scalanative_GC_helix_satb_barrier(ptr)
+define i32 @load(ptr addrspace(1) %ref, ptr %slot, ptr %in, ptr %out) gc "statepoint-example" {
+  call void @h()
+  %a = load volatile i32, ptr %in
+  %p = getelementptr <4 x float>, ptr %in, i32 1
+  %x = load volatile <4 x float>, ptr %p
+  %q = getelementptr <4 x float>, ptr %in, i32 2
+  %y = load volatile <4 x float>, ptr %q
+  %r = call ptr addrspace(1) @scalanative_GC_helix_load_barrier(ptr addrspace(1) %ref, ptr %slot) "gc-leaf-function"
+  store volatile i32 %a, ptr %out
+  %p2 = getelementptr <4 x float>, ptr %out, i32 1
+  store volatile <4 x float> %x, ptr %p2
+  %q2 = getelementptr <4 x float>, ptr %out, i32 2
+  store volatile <4 x float> %y, ptr %q2
+  %s = load volatile i32, ptr %slot
+  %n = ptrtoint ptr addrspace(1) %r to i32
+  %t = sub i32 %n, %s
+  ret i32 %t
+}
+define i32 @store(ptr %slot, ptr %in, ptr %out) gc "statepoint-example" {
+  call void @h()
+  %a = load volatile i32, ptr %in
+  %p = getelementptr <4 x float>, ptr %in, i32 1
+  %x = load volatile <4 x float>, ptr %p
+  call void @scalanative_GC_helix_satb_barrier(ptr %slot) "gc-leaf-function"
+  store volatile i32 %a, ptr %out
+  %p2 = getelementptr <4 x float>, ptr %out, i32 1
+  store volatile <4 x float> %x, ptr %p2
+  %s = load volatile i32, ptr %slot
+  ret i32 %s
+}
+EOF
+cat > "$WORK_DIR/run.c" << 'EOF'
+typedef unsigned Vector __attribute__((vector_size(16)));
+struct State {
+    unsigned char evac, marking, weak, shift;
+    unsigned base, size, unused[2];
+    unsigned char *moving;
+};
+static unsigned char moving[4] = {0, 1, 0, 0};
+struct State scalanative_GC_helix_state = {1, 1, 0, 20, 0x10000000,
+                                           0x400000, {0, 0}, moving};
+static unsigned calls, slotSeen;
+static void clobber(void) {
+    __asm__ volatile("movl $-1, %%eax\n movl %%eax, %%ecx\n movl %%eax, %%edx"
+                     ::: "eax", "ecx", "edx");
+#ifdef __SSE2__
+    __asm__ volatile(
+        "pcmpeqd %%xmm0, %%xmm0\n movdqa %%xmm0, %%xmm1\n"
+        "movdqa %%xmm0, %%xmm2\n movdqa %%xmm0, %%xmm3\n"
+        "movdqa %%xmm0, %%xmm4\n movdqa %%xmm0, %%xmm5\n"
+        "movdqa %%xmm0, %%xmm6\n movdqa %%xmm0, %%xmm7"
+        ::: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7");
+#endif
+}
+unsigned scalanative_GC_helix_load_barrier(unsigned ref, void *slot) {
+    calls++;
+    slotSeen = (unsigned)slot;
+    clobber();
+    return ref + 0x100000;
+}
+void scalanative_GC_helix_satb_barrier(void *slot) {
+    calls++;
+    slotSeen = (unsigned)slot;
+    clobber();
+}
+void h(void) {}
+int load(unsigned ref, void *slot, const Vector *in, Vector *out);
+int store(void *slot, const Vector *in, Vector *out);
+static int differ(const Vector *a, const Vector *b, int count) {
+    const unsigned *x = (const unsigned *)a, *y = (const unsigned *)b;
+    int result = x[0] != y[0];
+    for (int i = 4; i < count * 4; i++) result |= x[i] != y[i];
+    return result;
+}
+static int run(void) {
+    static const Vector in[3] = {{7}, {1, 2, 3, 4}, {5, 6, 8, 9}};
+    static Vector out[3];
+    static unsigned slot = 40;
+    // Outside of the heap, at its end, stays, moves
+    static const unsigned refs[4] = {0x1000, 0x10400000, 0x10000008,
+                                     0x10100008};
+    for (int i = 0; i < 4; i++) {
+        unsigned expected = refs[i] + (i == 3 ? 0x100000 : 0) - 40;
+        out[0][0] = out[1][0] = out[2][0] = 0;
+        if (load(refs[i], &slot, in, out) != (int)expected) return 1;
+        if (calls != (i == 3) || differ(in, out, 3)) return 2;
+    }
+    if (slotSeen != (unsigned)&slot) return 3;
+    out[0][0] = out[1][0] = slotSeen = 0;
+    if (store(&slot, in, out) != 40 || calls != 2) return 4;
+    return slotSeen != (unsigned)&slot || differ(in, out, 2) ? 5 : 0;
+}
+__attribute__((force_align_arg_pointer)) void _start(void) {
+    int status = run();
+    __asm__ volatile("int $0x80" :: "a"(1), "b"(status));
+    __builtin_unreachable();
+}
+EOF
+if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+  for flags in "-msse2 -fno-pic" "-msse2 -fPIC" "-mno-sse -fno-pic"; do
+    # shellcheck disable=SC2086
+    "$CLANG" --target=i686-linux-gnu $flags -O2 -w -fpass-plugin="$PLUGIN" \
+      -c "$WORK_DIR/run.ll" -o "$WORK_DIR/run.o"
+    # shellcheck disable=SC2086
+    "$CLANG" --target=i686-linux-gnu $flags -fno-pic -O1 -w -ffreestanding \
+      -c "$WORK_DIR/run.c" -o "$WORK_DIR/run-c.o"
+    if ! "$CLANG" --target=i686-linux-gnu -nostdlib -static -no-pie \
+      "$WORK_DIR/run.o" "$WORK_DIR/run-c.o" -o "$WORK_DIR/run" \
+      2> /dev/null; then
+      echo "SKIP: cannot link 32-bit programs"
+      break
+    fi
+    "$WORK_DIR/run" && status=0 || status=$?
+    if [ "$status" -eq 126 ]; then
+      echo "SKIP: cannot run 32-bit programs"
+      break
+    elif [ "$status" -ne 0 ]; then
+      echo "FAIL: barriers with $flags lose a value, code $status" >&2
+      exit 1
+    fi
+  done
+fi
+
+"$CLANG" --target=armv7-linux-gnueabihf -O2 -w -fpass-plugin="$PLUGIN" \
+  -c "$WORK_DIR/keep.ll" -o "$WORK_DIR/keep.o"
+if "$LLVM_BIN/llvm-nm" "$WORK_DIR/keep.o" | grep '_keep$'; then
+  echo "FAIL: there is no such barrier on ARM" >&2
+  exit 1
 fi
 
 echo "PASS: the tables list the slots of every call on all targets"
