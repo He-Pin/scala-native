@@ -20559,6 +20559,34 @@ static NOINLINE void t148ScanWithCallPin(HelixHeap *heap) {
     assert(bits != NULL);
     HelixRoots_BuildReadOnlyYoungBits(heap, ctx.committed, bits);
     assert((bits[rIdx >> 6] >> (rIdx & 63U)) & 1U);
+
+    // The same for a region of the old group that is about to be moved.
+    const int32_t groupId = INT8_MAX;
+    const int8_t savedGroup = atomic_load(&region->groupId);
+    const HelixRegionState savedState =
+        (HelixRegionState)atomic_load(&region->state);
+    atomic_store(&region->groupId, (int8_t)groupId);
+    atomic_store(&region->state, HELIX_REGION_OLD);
+    const uint64_t bit = 1ULL << (rIdx & 63U);
+    if (heap->oldRegionBitmap != NULL)
+        atomic_fetch_or(&heap->oldRegionBitmap[rIdx >> 6], bit);
+    HelixRoots_BuildReadOnlyOldGroupBits(heap, ctx.committed, groupId, bits);
+    assert((bits[rIdx >> 6] & bit) != 0ULL);
+    ctx.filter = HELIX_ROOT_FILTER_OLD_GROUP;
+    ctx.filterGroupId = groupId;
+    for (size_t count = 1U; count <= 64U; count *= 64U) {
+        HelixRegion_ClearCyclePinMask(region, HELIX_CYCLE_PIN_OLD_GROUP);
+        // A stride of two words takes the scan that looks at one at a time.
+        const size_t stride =
+            count == 1U ? 2U * sizeof(word_t) : sizeof(word_t);
+        HelixRoots_ScanConservativeRange(&ctx, words, count, stride);
+        assert((atomic_load(&region->cyclePinned) &
+                HELIX_CYCLE_PIN_OLD_GROUP) != 0U);
+    }
+    if (heap->oldRegionBitmap != NULL)
+        atomic_fetch_and(&heap->oldRegionBitmap[rIdx >> 6], ~bit);
+    atomic_store(&region->state, savedState);
+    atomic_store(&region->groupId, savedGroup);
     free(bits);
     HelixRegion_ReleaseTransientPin(region);
     atomic_store(&region->cyclePinned, savedPin);

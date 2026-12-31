@@ -302,7 +302,7 @@ NO_SANITIZE void helix_scanSpecialConservativeRange(void *rawCtx, void *low,
             if (st != HELIX_REGION_OLD ||
                 atomic_load_explicit(&r->groupId, memory_order_relaxed) !=
                     targetGroupId ||
-                HelixRegion_IsPinned(r)) {
+                HelixRegion_StaysInOldGroup(r)) {
                 continue;
             }
             uintptr_t rTop =
@@ -986,7 +986,7 @@ static inline bool helixReplayCachedOldGroupPinsSTW(
         if (st == HELIX_REGION_OLD &&
             atomic_load_explicit(&r->groupId, memory_order_relaxed) ==
                 filterGroupId &&
-            !HelixRegion_IsPinned(r)) {
+            !HelixRegion_StaysInOldGroup(r)) {
             HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_OLD_GROUP);
         }
     }

@@ -1126,7 +1126,7 @@ static inline bool helixRootFilterSkipRegion(HelixRegion *r,
         return st != HELIX_REGION_OLD ||
                atomic_load_explicit(&r->groupId, memory_order_relaxed) !=
                    filterGroupId ||
-               HelixRegion_IsPinned(r);
+               HelixRegion_StaysInOldGroup(r);
     }
     return pinRegions && !hasOnObj && HelixRegion_IsPinned(r);
 }

@@ -222,6 +222,16 @@ static inline bool HelixRegion_StaysInYoungGc(const HelixRegion *r) {
             !HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF));
 }
 
+// The same for a region of the old group about to be moved: only a pin of this
+// cycle or a permanent one still holds when the group is armed. The one for a
+// call may be gone by then, so a scan that meets it has to add its own.
+static inline bool HelixRegion_StaysInOldGroup(const HelixRegion *r) {
+    return (atomic_load_explicit(&r->cyclePinned, memory_order_relaxed) &
+            HELIX_CYCLE_PIN_OLD_GROUP) != 0U ||
+           atomic_load_explicit(&r->permanentPinCount, memory_order_relaxed) >
+               0U;
+}
+
 static inline bool HelixRegion_HasFlagRelaxed(const HelixRegion *r,
                                               uint32_t flag) {
     return (atomic_load_explicit(&r->regionFlags, memory_order_relaxed) &
