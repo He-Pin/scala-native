@@ -23071,3 +23071,221 @@ void test_asan_fake_stack_root_scanning(void) {
            "control OK)\n",
            coordInFake, workerInFake);
 }
+
+// =============================================================================
+// [Test 152] Incremental atomic permanent-pin recompute vs concurrent Unmanaged
+// `scalanative_GC_helix_pin_raw_ptr` in the same 64-granule `pinBitmap` word
+// =============================================================================
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct Test152FfiState {
+    _Atomic(uintptr_t) liveTarget;
+    _Atomic(uintptr_t) pinnedResult;
+    _Atomic(int) startRound;
+    _Atomic(int) doneRound;
+    _Atomic(bool) stop;
+} Test152FfiState;
+
+static void *t152UnmanagedPinWorker(void *arg) {
+    Test152FfiState *st = (Test152FfiState *)arg;
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    HelixMutatorThread_PreFlushSatb(self);
+    HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
+
+    int lastRound = 0;
+    while (!atomic_load_explicit(&st->stop, memory_order_acquire)) {
+        int curRound =
+            atomic_load_explicit(&st->startRound, memory_order_acquire);
+        if (curRound > lastRound) {
+            lastRound = curRound;
+            void *ptr = (void *)atomic_load_explicit(&st->liveTarget,
+                                                     memory_order_acquire);
+            void *res = scalanative_GC_helix_pin_raw_ptr(ptr);
+            atomic_store_explicit(&st->pinnedResult, (uintptr_t)res,
+                                  memory_order_release);
+            atomic_store_explicit(&st->doneRound, curRound,
+                                  memory_order_release);
+        } else {
+            Helix_CpuPause();
+        }
+    }
+
+    HelixMutatorThread_Admit(self);
+    return NULL;
+}
+#endif
+
+static NOINLINE uint32_t t152PrepareSameWordPair(
+    HelixHeap *heap, _Atomic(uintptr_t) *rootSlot, uint64_t idBase,
+    bool pinLiveNow, size_t *outDeadGranule, size_t *outLiveGranule,
+    uint64_t *outLiveId) {
+    TestNode *nodes[8];
+    for (int i = 0; i < 8; i++) {
+        nodes[i] = allocNode(idBase + (uint64_t)i);
+        if (i > 0) {
+            helixRawStoreField(&nodes[i - 1]->next, nodes[i]);
+        }
+    }
+    atomic_store_explicit(rootSlot, (uintptr_t)nodes[0], memory_order_release);
+    memset(nodes, 0, sizeof(nodes));
+    for (int yc = 0; yc < 6; yc++) {
+        HelixCollector_CollectYoung(heap, true);
+    }
+    TestNode *cur =
+        (TestNode *)atomic_load_explicit(rootSlot, memory_order_acquire);
+    TestNode *arr[8] = {0};
+    for (int i = 0; i < 8 && cur != NULL; i++) {
+        arr[i] = cur;
+        cur = (TestNode *)helixRawLoadField(&cur->next);
+    }
+    for (int i = 0; i < 7; i++) {
+        if (arr[i] == NULL || arr[i + 1] == NULL)
+            continue;
+        uint32_t rA = HelixHeap_RegionIndex(heap, (uintptr_t)arr[i]);
+        uint32_t rB = HelixHeap_RegionIndex(heap, (uintptr_t)arr[i + 1]);
+        HelixRegionState stA = (HelixRegionState)atomic_load_explicit(
+            &heap->regions[rA].state, memory_order_acquire);
+        size_t gA = HelixHeap_GranuleIndex(heap, (uintptr_t)arr[i]);
+        size_t gB = HelixHeap_GranuleIndex(heap, (uintptr_t)arr[i + 1]);
+        if (rA == rB && stA == HELIX_REGION_OLD && (gA >> 6) == (gB >> 6)) {
+            TestNode *dObj = arr[i];
+            TestNode *lObj = arr[i + 1];
+            void *dp = scalanative_GC_helix_pin_raw_ptr(dObj);
+            assert(dp == (void *)dObj);
+            if (pinLiveNow) {
+                void *lp = scalanative_GC_helix_pin_raw_ptr(lObj);
+                assert(lp == (void *)lObj);
+            }
+            helixRawStoreField(&dObj->next, NULL);
+            helixRawStoreField(&lObj->next, NULL);
+            atomic_store_explicit(rootSlot, (uintptr_t)lObj,
+                                  memory_order_release);
+            if (outDeadGranule != NULL)
+                *outDeadGranule = gA;
+            if (outLiveGranule != NULL)
+                *outLiveGranule = gB;
+            if (outLiveId != NULL)
+                *outLiveId = lObj->id;
+            return rA;
+        }
+    }
+    atomic_store_explicit(rootSlot, 0U, memory_order_release);
+    return UINT32_MAX;
+}
+
+void test_recompute_perm_pin_concurrent_raw_ptr_safety(void) {
+    printf("[Test 152] Recompute permanent-pin atomic pruning vs concurrent "
+           "Unmanaged pin_raw_ptr...\n");
+    HelixHeap *heap = &helixHeap;
+
+    // 1. Deterministic single-thread baseline: dead & live pinned objects
+    //    sharing the same 64-granule `pinBitmap` word in an OLD region.
+    static _Atomic(uintptr_t) t152Root = 0U;
+    scalanative_GC_add_roots(&t152Root, &t152Root + 1);
+
+    size_t gDead = 0U;
+    size_t gLive = 0U;
+    uint64_t liveId = 0ULL;
+    uint32_t targetRIdx = UINT32_MAX;
+    for (int attempt = 0; attempt < 16 && targetRIdx == UINT32_MAX; attempt++) {
+        targetRIdx = t152PrepareSameWordPair(
+            heap, &t152Root, 0x152000ULL + (uint64_t)attempt * 16ULL, true,
+            &gDead, &gLive, &liveId);
+    }
+    assert(targetRIdx != UINT32_MAX);
+    assert((gDead >> 6) == (gLive >> 6));
+    assert(HelixBitmap_Test(&heap->pinBitmap, gDead));
+    assert(HelixBitmap_Test(&heap->pinBitmap, gLive));
+
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(heap, true, false);
+    assert(!HelixBitmap_Test(&heap->pinBitmap, gDead));
+    assert(HelixBitmap_Test(&heap->pinBitmap, gLive));
+    assert(atomic_load_explicit(&heap->regions[targetRIdx].permanentPinCount,
+                                memory_order_acquire) >= 1U);
+    TestNode *survLive =
+        (TestNode *)atomic_load_explicit(&t152Root, memory_order_acquire);
+    assert(survLive != NULL && survLive->id == liveId);
+    atomic_store_explicit(&t152Root, 0U, memory_order_release);
+    survLive = NULL;
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // 2. Multithreaded stress: race Unmanaged FFI `pin_raw_ptr` against Old
+    //    Final-Mark STW and Full STW recomputing dead pins in the exact same
+    //    64-granule `pinBitmap` word across 24 rounds.
+    static Test152FfiState ffi;
+    memset(&ffi, 0, sizeof(ffi));
+    atomic_init(&ffi.liveTarget, 0U);
+    atomic_init(&ffi.pinnedResult, 0U);
+    atomic_init(&ffi.startRound, 0);
+    atomic_init(&ffi.doneRound, 0);
+    atomic_init(&ffi.stop, false);
+
+    pthread_t th;
+    assert(scalanative_GC_pthread_create(&th, NULL, t152UnmanagedPinWorker,
+                                         &ffi) == 0);
+
+    uint32_t verifiedRounds = 0U;
+    for (int round = 1; round <= 24; round++) {
+        size_t rdDead = 0U;
+        size_t rdLive = 0U;
+        uint64_t expectedVal = 0ULL;
+        uint32_t rId = t152PrepareSameWordPair(
+            heap, &t152Root, 0x152800ULL + (uint64_t)round * 16ULL, false,
+            &rdDead, &rdLive, &expectedVal);
+        if (rId == UINT32_MAX) {
+            continue;
+        }
+        uintptr_t lAddr = atomic_load_explicit(&t152Root, memory_order_acquire);
+        atomic_store_explicit(&ffi.liveTarget, lAddr, memory_order_release);
+        lAddr = 0U;
+        scrubStackFrame();
+
+        // Trigger Unmanaged FFI pin_raw_ptr concurrently with Old Final-Mark
+        // STW (`helix_recomputeRegionPermanentPinsSTWEx`).
+        atomic_store_explicit(&ffi.startRound, round, memory_order_release);
+        HelixCollector_CollectOld(heap, true);
+        while (atomic_load_explicit(&ffi.doneRound, memory_order_acquire) <
+               round) {
+            HelixMutator_SafeYieldBackoff(true);
+        }
+        TestNode *pinnedPtr = (TestNode *)atomic_load_explicit(
+            &ffi.pinnedResult, memory_order_acquire);
+        assert(pinnedPtr != NULL && HelixHeap_ContainsPtr(heap, pinnedPtr));
+        assert(pinnedPtr->id == expectedVal);
+        uint32_t finalRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)pinnedPtr);
+        size_t finalG = HelixHeap_GranuleIndex(heap, (uintptr_t)pinnedPtr);
+        assert(HelixBitmap_Test(&heap->pinBitmap, finalG));
+        assert(atomic_load_explicit(&heap->regions[finalRIdx].permanentPinCount,
+                                    memory_order_acquire) >= 1U);
+        // Follow-up Full STW must keep pinnedPtr immobile at the exact address!
+        HelixCollector_CollectFullSTW(heap, true, false);
+        assert(pinnedPtr->id == expectedVal);
+        assert(HelixBitmap_Test(&heap->pinBitmap, finalG));
+        assert(atomic_load_explicit(&heap->regions[finalRIdx].permanentPinCount,
+                                    memory_order_acquire) >= 1U);
+
+        atomic_store_explicit(&t152Root, 0U, memory_order_release);
+        atomic_store_explicit(&ffi.liveTarget, 0U, memory_order_release);
+        atomic_store_explicit(&ffi.pinnedResult, 0U, memory_order_release);
+        verifiedRounds++;
+    }
+    assert(verifiedRounds >= 16U);
+
+    atomic_store_explicit(&ffi.stop, true, memory_order_release);
+    MutatorThread *self = currentMutatorThread;
+    HelixMutatorThread_PreFlushSatb(self);
+    HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
+    assert(pthread_join(th, NULL) == 0);
+    HelixMutatorThread_Admit(self);
+#endif
+
+    scalanative_GC_remove_roots(&t152Root, &t152Root + 1);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(heap, true, false);
+    HelixSynchronizer_AcquireBlocking(true);
+    HelixVerify_CheckSTW(heap, HELIX_VERIFY_FULL_STW, HELIX_CSET_NONE, 0U);
+    HelixSynchronizer_Release(true);
+    printf("  [Test 152] PASS (same-word atomic pin pruning + concurrent "
+           "Unmanaged pin_raw_ptr preserved live bit & count)\n");
+}

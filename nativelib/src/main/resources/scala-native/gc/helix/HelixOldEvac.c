@@ -1906,7 +1906,7 @@ helix_recomputeAndCountPermanentPinSTW(HelixHeap *heap, HelixRegion *r,
     if (hasPostTamsPin && outUncheckedPostTams != NULL) {
         (*outUncheckedPostTams)++;
     }
-    return atomic_load_explicit(&r->permanentPinCount, memory_order_relaxed) >
+    return atomic_load_explicit(&r->permanentPinCount, memory_order_acquire) >
                    0U
                ? 1U
                : 0U;

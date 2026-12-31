@@ -135,6 +135,7 @@ KERNELS=(
   "young_pin_probe_dpor.c"
   "young_eager_leaf_dpor.c"
   "young_pinned_exact_trace_dpor.c"
+  "recompute_perm_pin_dpor.c"
 )
 if [[ "${#KERNELS[@]}" -eq 0 ]]; then
   echo "ERROR: KERNELS list is empty (vacuous GenMC configuration)!" >&2

@@ -609,5 +609,6 @@ void test_ultra_low_surv_weighted_cset_and_alloc_pinned(void);
 void test_symmetric_cas_stale_expected_and_offheap_slots(void);
 void test_reactive_alloc_stall_timeout_deadline_and_self_healing(void);
 void test_asan_fake_stack_root_scanning(void);
+void test_recompute_perm_pin_concurrent_raw_ptr_safety(void);
 
 #endif // HELIX_TEST_COMMON_H

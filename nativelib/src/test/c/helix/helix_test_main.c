@@ -389,6 +389,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_reactive_alloc_stall_timeout_deadline_and_self_healing},
     {"verify_policy", "test_asan_fake_stack_root_scanning",
      test_asan_fake_stack_root_scanning},
+    {"verify_policy", "test_recompute_perm_pin_concurrent_raw_ptr_safety",
+     test_recompute_perm_pin_concurrent_raw_ptr_safety},
     // Leaves the pacing with other survival rates, so it runs last.
     {"concurrency", "test_young_edge_queue_abort_and_shared_targets",
      test_young_edge_queue_abort_and_shared_targets},
