@@ -63,16 +63,6 @@ typedef struct {
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
     /* Faulting PC when using deferred safepoint trampoline (POSIX). */
     uintptr_t safepointResumePc;
-#if (defined(SCALANATIVE_GC_COMMIX) || defined(SCALANATIVE_GC_IMMIX)) && \
-    defined(SCALANATIVE_PRECISE_STACK)
-    /* Exact trapped managed SP paired with safepointResumePc (POSIX). */
-    uintptr_t safepointResumeSp;
-    /* Trapped callee-saved register snapshot paired with safepointResumePc.
-     * Slot ordering matches CfiCsr_DwarfRegToCsrIdx (x86_64: rbx, rbp, r12..r15;
-     * aarch64: x19..x29). Sized to REFMAP_MAX_CSR_REGS (16). */
-    uint16_t safepointResumeCsrValidMask;
-    uintptr_t safepointResumeCsrSlots[16];
-#endif
 #endif
 } MutatorThread;
 

@@ -432,30 +432,8 @@ private[codegen] abstract class AbstractCodeGen(
   private lazy val helixInlineAllocs: Boolean =
     helixPostOptStatepointEnabled && HelixStatepointGate.useInlineAllocs(meta)
 
-  // Opt-in precise stack scanning mode for Commix and Immix
-  // (mirrors build.HelixLLVMConfig.isPreciseStackEnabled).
-  // Silently evaluates to false on unsupported GC/targets here because
-  // codegen can be invoked in standalone/unit contexts;
-  // build.HelixLLVMConfig.isPreciseStackEnabled enforces the BuildException
-  // fail-fast check for real builds.
-  protected[llvm] lazy val preciseStackEnabled: Boolean =
-    (meta.config.gc == scala.scalanative.build.GC.commix ||
-      meta.config.gc == scala.scalanative.build.GC.immix) &&
-      !meta.buildConfig.targetsWindows &&
-      !meta.buildConfig.compilerConfig.is32BitPlatform &&
-      (meta.buildConfig.targetsX86_64 || meta.buildConfig.targetsAarch64) &&
-      sys.env.get("SCALANATIVE_PRECISE_STACK").exists { v =>
-        val trimmed = v.trim
-        trimmed == "1" || trimmed.equalsIgnoreCase("true")
-      }
-
-  // GC-agnostic post-opt LLVM statepoint plugin mode (Helix post-opt or Commix/Immix precise stack):
-  // emit ptr addrspace(1), addrspacecasts, and gc "statepoint-example".
-  protected[llvm] lazy val llvmPostOptStatepointEnabled: Boolean =
-    helixPostOptStatepointEnabled || preciseStackEnabled
-
   protected[llvm] lazy val gcPtrType: ir.TypeId =
-    if (llvmPostOptStatepointEnabled) types.ptr(ir.AddressSpace(1)) else types.ptr
+    if (helixPostOptStatepointEnabled) types.ptr(ir.AddressSpace(1)) else types.ptr
 
   private val helixDeadAfterThrowCallees: Set[String] = Set(
     "scalanative_throw",
@@ -1017,13 +995,13 @@ private[codegen] abstract class AbstractCodeGen(
     case nir.Val.Float(v)        => ir.Value.const(constants.float(v))
     case nir.Val.Double(v)       => ir.Value.const(constants.double(v))
     case nir.Val.StructValue(vs) =>
-      val vals = if (!llvmPostOptStatepointEnabled) values(vs) else {
+      val vals = if (!helixPostOptStatepointEnabled) values(vs) else {
         val tys = v.ty.asInstanceOf[nir.Type.StructValue].tys
         new ir.Values(vs.zip(tys).map { case (el, et) => constAddrSpaceAs(value(el), llvmType(et)).bits }.toArray)
       }
       ir.Value.const(moduleBuilder.aggregate(llvmType(v.ty), vals))
     case nir.Val.ArrayValue(elemTy, vs) =>
-      val vals = if (!llvmPostOptStatepointEnabled) values(vs) else {
+      val vals = if (!helixPostOptStatepointEnabled) values(vs) else {
         val et = llvmType(elemTy)
         new ir.Values(vs.map(el => constAddrSpaceAs(value(el), et).bits).toArray)
       }
@@ -1049,7 +1027,7 @@ private[codegen] abstract class AbstractCodeGen(
    *  writes some operands without their type.
    */
   private def castAddrSpaceIfNeeded(v: ir.Value, expected: ir.TypeId): ir.Value = {
-    if (!llvmPostOptStatepointEnabled) v
+    if (!helixPostOptStatepointEnabled) v
     else {
       val actual = functionBuilder.typeOf(v)
       if (actual == expected) v
@@ -1068,7 +1046,7 @@ private[codegen] abstract class AbstractCodeGen(
   }
 
   private def constAddrSpaceAs(v: ir.Value, expected: ir.TypeId): ir.Value = {
-    if (!llvmPostOptStatepointEnabled || (!v.isConst && !v.isGlobal)) v
+    if (!helixPostOptStatepointEnabled || (!v.isConst && !v.isGlobal)) v
     else {
       val actual = moduleBuilder.typeOfConstant(v)
       if (actual == expected) v
@@ -1112,7 +1090,7 @@ private[codegen] abstract class AbstractCodeGen(
           ir.Value.const(constants.wideInt(ty, Array(x)))
         case _: ir.Constant.ZeroInitializer =>
           ir.Value.const(constants.zero(ty))
-        case _: ir.Constant.Null if llvmPostOptStatepointEnabled && types.isPointer(ty) =>
+        case _: ir.Constant.Null if helixPostOptStatepointEnabled && types.isPointer(ty) =>
           ir.Value.const(constants.nullOf(ty))
         case ir.Constant.FloatingPoint(from, bits)
             if ty == types.double && from == types.float =>
@@ -1416,7 +1394,7 @@ private[codegen] abstract class AbstractCodeGen(
         gcStrategy =
           defn match {
             case _: nir.Defn.Define
-                if llvmPostOptStatepointEnabled && !isDecl && !attrs.isExtern =>
+                if helixPostOptStatepointEnabled && !isDecl && !attrs.isExtern =>
               "statepoint-example"
             case _ => ""
           }
@@ -1450,7 +1428,7 @@ private[codegen] abstract class AbstractCodeGen(
         collectLocalVariables(insts, debugInfo)
         usesGCYieldTrap = useGCYieldPointTraps && hasGCYieldPoint(insts)
         implicit val cfg: CFG = CFG(insts)
-        if (os.supportsCleanupLandingPads && !llvmPostOptStatepointEnabled)
+        if (os.supportsCleanupLandingPads && !helixPostOptStatepointEnabled)
           cleanupPads = CleanupLandingPads(cfg)
         val subprogram =
           if (generateLocalVariables && generateDebugMetadata)
@@ -1540,7 +1518,7 @@ private[codegen] abstract class AbstractCodeGen(
     val params = block.params
     if (!block.isEntry) {
       val pendingPhiCasts =
-        if (llvmPostOptStatepointEnabled)
+        if (helixPostOptStatepointEnabled)
           scala.collection.mutable.ArrayBuffer.empty[(ir.LocalId, ir.LocalId, ir.TypeId)]
         else null
       var n = 0
@@ -1563,7 +1541,7 @@ private[codegen] abstract class AbstractCodeGen(
             while (i < edges.size) {
               val v = valueAs(CleanupLandingPads.labelArgs(edges(i).next)(n), t)
               rawVals(i) = v
-              if (llvmPostOptStatepointEnabled && types.isPointer(t) && functionBuilder.typeOf(v) != t)
+              if (helixPostOptStatepointEnabled && types.isPointer(t) && functionBuilder.typeOf(v) != t)
                 needsCast = true
               i += 1
             }
@@ -1752,7 +1730,7 @@ private[codegen] abstract class AbstractCodeGen(
         case _ =>
           val rv = value(v)
           functionBuilder.ret(
-            if (llvmPostOptStatepointEnabled)
+            if (helixPostOptStatepointEnabled)
               castAddrSpaceIfNeeded(rv, types.functionType(moduleBuilder.global(functionBuilder.function).valueType).ret)
             else rv
           )
@@ -1855,7 +1833,7 @@ private[codegen] abstract class AbstractCodeGen(
         functionBuilder.call(
           os.cleanupRethrow,
           ir.Values(
-            if (llvmPostOptStatepointEnabled) castAddrSpaceIfNeeded(value(exc), types.ptr) else value(exc),
+            if (helixPostOptStatepointEnabled) castAddrSpaceIfNeeded(value(exc), types.ptr) else value(exc),
             ir.Value.local(rethrowHeader.get),
             ir.Value.local(cleanupFrameLocal)
           )
@@ -1922,7 +1900,7 @@ private[codegen] abstract class AbstractCodeGen(
 
       case nir.Op.Store(ty, ptr, v, memoryOrder, access) =>
         val rawSv = value(v)
-        val sv = if (llvmPostOptStatepointEnabled) castAddrSpaceIfNeeded(rawSv, llvmType(ty)) else rawSv
+        val sv = if (helixPostOptStatepointEnabled) castAddrSpaceIfNeeded(rawSv, llvmType(ty)) else rawSv
         val p = value(ptr)
         functionBuilder.store(
           sv,
@@ -1937,7 +1915,7 @@ private[codegen] abstract class AbstractCodeGen(
         val src = llvmType(ty)
         val base = value(ptr)
         val baseTy = functionBuilder.typeOf(base)
-        if (llvmPostOptStatepointEnabled && baseTy != types.ptr) {
+        if (helixPostOptStatepointEnabled && baseTy != types.ptr) {
           val tmp = freshLocal(baseTy)
           functionBuilder.gep(src, base, values(indexes), tmp)
           functionBuilder.cast(
@@ -2226,7 +2204,7 @@ private[codegen] abstract class AbstractCodeGen(
         val rawArg = value(arg)
         val paramTys = types.functionType(fnTy).params
         values(i) =
-          (if (llvmPostOptStatepointEnabled && i < paramTys.length)
+          (if (helixPostOptStatepointEnabled && i < paramTys.length)
              castAddrSpaceIfNeeded(rawArg, paramTys(i))
            else rawArg).bits
         i += 1
@@ -2376,7 +2354,7 @@ private[codegen] abstract class AbstractCodeGen(
       val lv = value(l)
       val lvt = functionBuilder.typeOf(lv)
       val rvRaw = valueAs(r, lvt)
-      val rv = if (llvmPostOptStatepointEnabled) castAddrSpaceIfNeeded(rvRaw, lvt) else rvRaw
+      val rv = if (helixPostOptStatepointEnabled) castAddrSpaceIfNeeded(rvRaw, lvt) else rvRaw
       def icmp(pred: ir.IntPredicate) =
         functionBuilder.icmp(pred, lv, rv, result)
       def fcmp(pred: ir.FloatPredicate) =
@@ -2404,7 +2382,7 @@ private[codegen] abstract class AbstractCodeGen(
       val dstTy = llvmType(ty)
       val rawOp = castOp(conv, v.ty, ty)
       val op =
-        if (llvmPostOptStatepointEnabled) {
+        if (helixPostOptStatepointEnabled) {
           val srcTy = functionBuilder.typeOf(srcVal)
           if (rawOp == ir.CastOp.AddrSpaceCast && srcTy == dstTy)
             ir.CastOp.BitCast
@@ -2564,7 +2542,7 @@ private[codegen] abstract class AbstractCodeGen(
     case nir.Conv.Ptrtoint => ir.CastOp.PtrToInt
     case nir.Conv.Inttoptr => ir.CastOp.IntToPtr
     case nir.Conv.Bitcast =>
-      if (llvmPostOptStatepointEnabled &&
+      if (helixPostOptStatepointEnabled &&
           (fromType.isInstanceOf[nir.Type.RefKind] != toType.isInstanceOf[nir.Type.RefKind]) &&
           (fromType == nir.Type.Ptr || toType == nir.Type.Ptr ||
             fromType.isInstanceOf[nir.Type.RefKind] || toType.isInstanceOf[nir.Type.RefKind]))

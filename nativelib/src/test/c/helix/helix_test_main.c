@@ -297,18 +297,6 @@ static const HelixTestEntry kHelixTests[] = {
     {"statepoint", "test_copies_for_two_stacks_share_no_cache_line",
      test_copies_for_two_stacks_share_no_cache_line},
 #endif
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-    {"statepoint", "test_stage14_gc_relocate_slice_end_to_end",
-     test_stage14_gc_relocate_slice_end_to_end},
-#if defined(SCALANATIVE_HELIX_STATEPOINT)
-    {"statepoint", "test_db08_vt_zero_pin_real_gc_cycle",
-     test_db08_vt_zero_pin_real_gc_cycle},
-    {"statepoint", "test_db08_orchestrator_vt_zero_pin",
-     test_db08_orchestrator_vt_zero_pin},
-    {"statepoint", "test_db08_multishot_has_live_collector_guard",
-     test_db08_multishot_has_live_collector_guard},
-#endif
-#endif
     {"embedded_caffeine",
      "test_hot_free_magazine_parallel_final_mark_and_old_batch_reclaim",
      test_hot_free_magazine_parallel_final_mark_and_old_batch_reclaim},

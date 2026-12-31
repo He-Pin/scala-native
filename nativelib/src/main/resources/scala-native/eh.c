@@ -588,7 +588,7 @@ void *scalanative_current_exception(void) {
                : NULL;
 }
 
-#if defined(SCALANATIVE_HELIX_POST_OPT_SP) || defined(SCALANATIVE_PRECISE_STACK)
+#if defined(SCALANATIVE_HELIX_POST_OPT_SP)
 #define SCALANATIVE_HELIX_TOKEN_LP 1
 #endif
 
@@ -609,7 +609,6 @@ endInFlight(ExceptionWrapper *wrapper) {
     reclaimBypassedInFlightSlots((uintptr_t)__builtin_frame_address(0));
 }
 
-#if defined(SCALANATIVE_GC_HELIX)
 // Store the in-flight exception in HelixMutatorThread so it is scanned with
 // living mutator threads and never leaks a dangling TLS custom root on exit.
 extern void HelixMutator_SetCurrentException(void *obj, void *wrapper);
@@ -628,31 +627,6 @@ SN_EH_NOINLINE Exception scalanative_take_current_exception(void) {
     scalanative_helix_prune_stack_roots_below(callerSp);
     return obj;
 }
-#else
-// Non-Helix precise-stack builds (Commix/Immix) also emit token landing pads
-// that call scalanative_take_current_exception(). Use plain TLS slots here:
-// fallback/pooled/native wrappers are GC-rooted during unwinding, and once
-// unwinding transfers to excpad (popping scalanative_throw's frame), safety
-// relies on having no safepoint between excpad and
-// scalanative_take_current_exception() (and Commix/Immix being non-relocating).
-static _Thread_local Exception tlsCurrentExceptionObj = NULL;
-static _Thread_local ExceptionWrapper *tlsCurrentExceptionWrapper = NULL;
-
-void scalanative_helix_set_current_exception(Exception obj,
-                                             ExceptionWrapper *wrapper) {
-    tlsCurrentExceptionObj = obj;
-    tlsCurrentExceptionWrapper = wrapper;
-}
-
-Exception scalanative_take_current_exception(void) {
-    Exception obj = tlsCurrentExceptionObj;
-    ExceptionWrapper *wrapper = tlsCurrentExceptionWrapper;
-    tlsCurrentExceptionObj = NULL;
-    tlsCurrentExceptionWrapper = NULL;
-    endInFlight(wrapper);
-    return obj;
-}
-#endif
 #endif
 
 extern OnCatchHandler scalanative_Throwable_onCatchHandler(Exception exception);

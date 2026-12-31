@@ -36,9 +36,9 @@ package codegen
  *
  *  In precise-statepoint mode, live GC base pointers are tracked explicitly
  *  via `gc.statepoint` / `gc.relocate` in `addrspace(1)` and recorded in
- *  `ReferenceMap`.
+ *  the stack maps.
  *
- *  **Critical `REFMAP_FLAG_NARROW_SLOTS` prerequisite**:
+ *  **Critical narrow slot prerequisite**:
  *  Removing `GCHelixPinRefReg` allows LLVM to keep only a 32-bit compressed
  *  index (`i32`) live across a safepoint and recompute
  *  `heapDecodeBase + (zext(enc) << shift)` afterwards. That is sound ONLY if:
@@ -46,17 +46,13 @@ package codegen
  *       64-bit `addrspace(1)` base pointer already present in the statepoint's
  *       GC bundle (e.g., reloaded from its owning object field after relocation),
  *       OR
- *    2. The stack map emitter/walker records narrow 32-bit slots using
- *       `REFMAP_FLAG_NARROW_SLOTS (0x01)`. Note that in `ReferenceMap.h`,
- *       `REFMAP_FLAG_NARROW_SLOTS` is mutually exclusive with
- *       `REFMAP_FLAG_HAS_REG_ROOTS (0x02)` and `REFMAP_FLAG_HAS_DERIVED (0x04)`,
- *       so a single `ReferenceMap` entry cannot mix narrow slots with register
- *       roots or derived-pointer entries.
+ *    2. The stack maps record the slots that hold 32-bit references, and the
+ *       stack walker relocates them.
  *
  *  Precise-statepoint mode meets the first condition, with the late helpers
- *  below. The second is an alternative design that nothing uses:
- *  `REFMAP_FLAG_NARROW_SLOTS` is NOT emitted/enforced by the LLVM statepoint
- *  plugin or GC runtime, so `narrowSlotsSupported` defaults to `false`
+ *  below. The second is an alternative design that nothing uses: neither the
+ *  LLVM statepoint plugin nor the GC runtime knows such slots, so
+ *  `narrowSlotsSupported` defaults to `false`
  *  (strictly fail-closed). Even when `GC_HELIX_ELIDE_PIN_REF_REG=1` is set in
  *  precise-statepoint mode, `shouldElidePinRefReg` returns `false` until a
  *  caller explicitly supplies `narrowSlotsSupported = true`. That it is
@@ -361,15 +357,13 @@ private[scalanative] object HelixStatepointGate {
   final val StackMapsFlag = "helix-stack-maps"
 
   /** On in precise-statepoint mode unless `GC_HELIX_COMPACT_STACK_MAPS=0` (or
-   *  `false`). Targets without ELF keep the format of LLVM either way. So do
-   *  builds with `GC_HELIX_STACKFRAME`, whose second reader knows no other.
+   *  `false`). Targets without ELF keep the format of LLVM either way.
    */
   def useCompactStackMaps(
       useHelixGCBarriers: Boolean,
       env: String => Option[String]
   ): Boolean =
     isPreciseStatepointMode(useHelixGCBarriers, env) &&
-      !isTruthy(env("GC_HELIX_STACKFRAME")) &&
       !env("GC_HELIX_COMPACT_STACK_MAPS")
         .map(_.trim.toLowerCase)
         .exists(v => v == "0" || v == "false")

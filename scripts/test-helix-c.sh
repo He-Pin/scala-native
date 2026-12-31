@@ -6,7 +6,6 @@ COMPRESSED=0
 COMPRESSED_SHIFT=3
 COMPACT_HEADER=0
 COMPRESSED_ZERO_BASE=0
-STACKFRAME=0
 PRECISE_STACK=0
 EXEC_MODE="auto"
 USE_CACHE=1
@@ -27,7 +26,6 @@ while [[ $# -gt 0 ]]; do
     --compressed-shift4) COMPRESSED=1; COMPRESSED_SHIFT=4; shift ;;
     --compact-header)    COMPACT_HEADER=1; shift ;;
     --zero-based)        COMPRESSED_ZERO_BASE=1; shift ;;
-    --stackframe)        STACKFRAME=1; shift ;;
     --precise-stack)     PRECISE_STACK=1; shift ;;
     --parallel)          EXEC_MODE="parallel"; shift ;;
     --sequential)        EXEC_MODE="sequential"; shift ;;
@@ -56,12 +54,12 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--compact-header] [--stackframe] [--precise-stack] [--nocache] [--sched-seed <seed|auto>] [--parallel | --sequential] [--suite <name>] [--filter <substr>] [--profile] [--no-cache]"
+      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--compact-header] [--precise-stack] [--nocache] [--sched-seed <seed|auto>] [--parallel | --sequential] [--suite <name>] [--filter <substr>] [--profile] [--no-cache]"
       exit 0
       ;;
     *)
       echo "Unknown option: $1" >&2
-      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--compact-header] [--stackframe] [--precise-stack] [--nocache] [--sched-seed <seed|auto>] [--parallel | --sequential] [--suite <name>] [--filter <substr>] [--profile] [--no-cache]" >&2
+      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--compact-header] [--precise-stack] [--nocache] [--sched-seed <seed|auto>] [--parallel | --sequential] [--suite <name>] [--filter <substr>] [--profile] [--no-cache]" >&2
       exit 2
       ;;
   esac
@@ -244,17 +242,8 @@ if [[ "$COMPRESSED_ZERO_BASE" -eq 1 ]]; then
   CFG_FLAGS+=(-DSCALANATIVE_HELIX_COMPRESSED_ZERO_BASE=1)
   LINK_FLAGS+=(-no-pie)
 fi
-if [[ "$STACKFRAME" -eq 1 ]]; then
-  CFG_FLAGS+=(
-    -DSCALANATIVE_HELIX_STATEPOINT
-    -DSCALANATIVE_HELIX_STACKFRAME
-    "-I$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice"
-  )
-elif [[ "$PRECISE_STACK" -eq 1 ]]; then
-  CFG_FLAGS+=(
-    -DSCALANATIVE_HELIX_STATEPOINT
-    "-I$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice"
-  )
+if [[ "$PRECISE_STACK" -eq 1 ]]; then
+  CFG_FLAGS+=(-DSCALANATIVE_HELIX_STATEPOINT)
 fi
 
 SRCS=()
@@ -303,7 +292,7 @@ if [[ "$USE_CACHE" -eq 1 ]]; then
   else
     CFG_HASH="$(printf '%s' "$KEY_RAW" | cksum | awk '{print $1}')"
   fi
-  OBJDIR="$BUILD_TMP_BASE/helix_c_cache/${MODE}_c${COMPRESSED}s${COMPRESSED_SHIFT}z${COMPRESSED_ZERO_BASE}f${STACKFRAME}p${PRECISE_STACK}_${CFG_HASH}"
+  OBJDIR="$BUILD_TMP_BASE/helix_c_cache/${MODE}_c${COMPRESSED}s${COMPRESSED_SHIFT}z${COMPRESSED_ZERO_BASE}p${PRECISE_STACK}_${CFG_HASH}"
 else
   OBJDIR="$TMPWORK/obj"
 fi
@@ -332,9 +321,7 @@ fi
 if [[ "$COMPRESSED_ZERO_BASE" -eq 1 ]]; then
   LABEL="${LABEL}+zero-based"
 fi
-if [[ "$STACKFRAME" -eq 1 ]]; then
-  LABEL="${LABEL}+stackframe"
-elif [[ "$PRECISE_STACK" -eq 1 ]]; then
+if [[ "$PRECISE_STACK" -eq 1 ]]; then
   LABEL="${LABEL}+precise-stack"
 fi
 if [[ "$COMPACT_HEADER" -eq 1 ]]; then
@@ -572,38 +559,6 @@ for ((run_i = 1; run_i <= REPEAT; run_i++)); do
   fi
 done
 
-if [[ "$STACKFRAME" -eq 1 ]]; then
-  SF_OUT="$TMPWORK/helix_stack_frame_test"
-  SF_SRCS=(
-    "$ROOT/nativelib/src/test/c/helix_stack_frame_test.c"
-    "$ROOT/nativelib/src/main/resources/scala-native/gc/helix/HelixStackFrame.c"
-    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/ReferenceMap.c"
-    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackFrameSlice.c"
-    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackMapAdapter.c"
-    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/CfiCsrExtractor.c"
-    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackSliceDelimccOneshot.c"
-    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackSliceDelimccMultishot.c"
-  )
-  echo "Building helix_stack_frame_test ($LABEL) with $CC..."
-  "$CC" "${SAN_FLAGS[@]}" \
-    -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
-    -DSCALANATIVE_GC_HELIX -DHELIX_FOOTPRINT_DISABLED=1 -DSCALANATIVE_HELIX_STATEPOINT -DSCALANATIVE_HELIX_STACKFRAME \
-    "-I$ROOT/nativelib/src/main/resources/scala-native" \
-    "-I$ROOT/nativelib/src/main/resources/scala-native/gc" \
-    "-I$ROOT/nativelib/src/main/resources/scala-native/gc/helix" \
-    "-I$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice" \
-    "${SF_SRCS[@]}" -lpthread -o "$SF_OUT"
-  if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
-    codesign --force --sign - "$SF_OUT" >/dev/null 2>&1
-  fi
-  echo "Running helix_stack_frame_test ($LABEL)..."
-  if [[ ${#RUN_PREFIX[@]} -gt 0 ]]; then
-    "${RUN_PREFIX[@]}" "$SF_OUT"
-  else
-    "$SF_OUT"
-  fi
-fi
-
 if [[ "$PRECISE_STACK" -eq 1 ]]; then
   REGS_OUT="$TMPWORK/delimcc_parked_registers_test"
   echo "Building delimcc_parked_registers_test ($LABEL) with $CC..."
@@ -625,42 +580,4 @@ if [[ "$PRECISE_STACK" -eq 1 ]]; then
   else
     "$REGS_OUT"
   fi
-fi
-
-if [[ "$PRECISE_STACK" -eq 1 ]]; then
-  SHARED_STACKSLICE_SRCS=(
-    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/ReferenceMap.c"
-    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackFrameSlice.c"
-    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackMapAdapter.c"
-    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/CfiCsrExtractor.c"
-    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackSliceDelimccOneshot.c"
-    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackSliceDelimccMultishot.c"
-  )
-
-  for GC_PAIR in \
-    "commix:SCALANATIVE_GC_COMMIX:CommixPreciseStack.c:commix_precise_stack_test.c" \
-    "immix:SCALANATIVE_GC_IMMIX:ImmixPreciseStack.c:immix_precise_stack_test.c"; do
-    IFS=':' read -r GC_DIR GC_MACRO GC_BRIDGE_C GC_TEST_C <<< "$GC_PAIR"
-    PS_OUT="$TMPWORK/${GC_DIR}_precise_stack_test"
-    echo "Building ${GC_DIR}_precise_stack_test ($MODE+precise-stack) with $CC..."
-    "$CC" "${SAN_FLAGS[@]}" \
-      -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
-      "-D${GC_MACRO}" -DSCALANATIVE_PRECISE_STACK \
-      "-I$ROOT/nativelib/src/main/resources/scala-native" \
-      "-I$ROOT/nativelib/src/main/resources/scala-native/gc" \
-      "-I$ROOT/nativelib/src/main/resources/scala-native/gc/${GC_DIR}" \
-      "-I$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice" \
-      "$ROOT/nativelib/src/test/c/${GC_TEST_C}" \
-      "$ROOT/nativelib/src/main/resources/scala-native/gc/${GC_DIR}/${GC_BRIDGE_C}" \
-      "${SHARED_STACKSLICE_SRCS[@]}" -lpthread -o "$PS_OUT"
-    if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
-      codesign --force --sign - "$PS_OUT" >/dev/null 2>&1
-    fi
-    echo "Running ${GC_DIR}_precise_stack_test ($MODE+precise-stack)..."
-    if [[ ${#RUN_PREFIX[@]} -gt 0 ]]; then
-      "${RUN_PREFIX[@]}" "$PS_OUT"
-    else
-      "$PS_OUT"
-    fi
-  done
 fi

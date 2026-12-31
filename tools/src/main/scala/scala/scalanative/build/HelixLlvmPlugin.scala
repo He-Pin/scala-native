@@ -62,7 +62,7 @@ private[build] object HelixLlvmPlugin {
       env: String => Option[String] = sys.env.get,
       hostIsWindows: Boolean = Platform.isWindows
   ): Boolean =
-    HelixLLVMConfig.isLlvmStatepointStackMapEnabled(config, env) &&
+    HelixLLVMConfig.isHelixPostOptStatepointEnabled(config, env) &&
       config.compilerConfig.lto == LTO.None && {
         val enabled = env(ProgramEnv).map(_.trim).filter(_.nonEmpty) match {
           case Some(value) => value != "0" && !value.equalsIgnoreCase("false")
@@ -172,7 +172,7 @@ private[build] object HelixLlvmPlugin {
   ): Seq[(String, Long, Long)] = {
     def isExplicit(envName: String) = env(envName).exists(_.trim.nonEmpty)
     val sources =
-      if (!HelixLLVMConfig.isLlvmStatepointStackMapEnabled(config, env)) Nil
+      if (!HelixLLVMConfig.isHelixPostOptStatepointEnabled(config, env)) Nil
       else {
         val statepoint =
           if (usesProgram(config, env)) {
@@ -199,9 +199,7 @@ private[build] object HelixLlvmPlugin {
       }
   }
 
-  /** Returns `-fpass-plugin=...` flags for `GC_HELIX_POST_OPT_SP=1` or
-   *  Commix/Immix `SCALANATIVE_PRECISE_STACK=1`.
-   */
+  /** Returns `-fpass-plugin=...` flags for `GC_HELIX_POST_OPT_SP=1`. */
   def passPluginFlags(
       config: Config,
       env: String => Option[String] = sys.env.get

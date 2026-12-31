@@ -5,7 +5,6 @@
 #include <memory.h>
 #include "shared/GCTypes.h"
 #include "Heap.h"
-#include "ImmixPreciseStack.h"
 #include "immix_commix/datastructures/Stack.h"
 #include "State.h"
 #include "immix_commix/utils/MathUtils.h"
@@ -49,9 +48,6 @@ NOINLINE void scalanative_GC_init() {
     customRoots = GC_Roots_Init();
     if (customRoots == NULL)
         abort();
-#if IMMIX_PRECISE_STACK_ENABLED
-    (void)ImmixPreciseStack_InitGlobal();
-#endif
     atexit(scalanative_afterexit);
 }
 

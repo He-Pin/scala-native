@@ -73,26 +73,12 @@ private[scalanative] object LLVM {
     implicit val _config: Config = config
     implicit val _analysis: ReachabilityAnalysis.Result = analysis
 
-    val objPath = Paths.get(path.abs + oExt)
-    compileTo(config, analysis, path, objPath, configChanged, fileOptions)
-  }
-
-  /** Compile a single source file to an explicit output object path. */
-  private[build] def compileTo(
-      config: Config,
-      analysis: ReachabilityAnalysis.Result,
-      srcPath: Path,
-      objPath: Path,
-      configChanged: Boolean,
-      fileOptions: Seq[String]
-  )(implicit
-      ec: ExecutionContext
-  ): Future[Path] = {
-    implicit val _config: Config = config
-    implicit val _analysis: ReachabilityAnalysis.Result = analysis
-
-    if (needsCompiling(srcPath, objPath, configChanged))
-      compileFile(srcPath, objPath, fileOptions)
+    val inpath = path.abs
+    val outpath = inpath + oExt
+    val objPath = Paths.get(outpath)
+    // compile if out of date or no object file
+    if (needsCompiling(path, objPath, configChanged))
+      compileFile(path, objPath, fileOptions)
     else Future.successful(objPath)
   }
 
@@ -215,12 +201,6 @@ private[scalanative] object LLVM {
         Seq("-fno-omit-frame-pointer")
       else Seq("-fomit-frame-pointer")
 
-    // Override stackslice -I flags must precede config.compileOptions so they
-    // shadow any bundled gc/shared/stackslice headers in packaged nativelib.
-    val sfOverrideIncludes =
-      if (!isIR && !isCpp) HelixLLVMConfig.stackFrameIncludeFlags(config, env)
-      else Nil
-
     val ltoFlags = flto(Some(inpath), env)
     // Where a file must stay out of LTO, an -flto of the user must not win.
     val keepOutOfLto = ltoFlags.filter(_ == "-fno-lto")
@@ -230,7 +210,7 @@ private[scalanative] object LLVM {
       ltoFlags ++ sanitizerCompileOpts ++
       target ++ platformFlags ++ debugFlags ++
       configFlags ++ Seq("-fvisibility=hidden", opt) ++
-      framePointerFlags ++ sfOverrideIncludes ++
+      framePointerFlags ++
       // C and C++ options come after the general ones, so they win
       config.compileOptions ++ langOptions ++ fileOptions ++ keepOutOfLto
   }

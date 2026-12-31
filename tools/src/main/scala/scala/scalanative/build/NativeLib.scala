@@ -59,14 +59,11 @@ private[scalanative] object NativeLib {
      * than against the user config hash.
      */
     val helixCacheKey = HelixLLVMConfig.helixCompileCacheKey(projConfig)
-    val preciseStackCacheKey =
-      HelixLLVMConfig.preciseStackCompileCacheKey(projConfig)
     val configHash =
       (
         projConfig.compilerConfig,
         perFileOptions.map(_.rule),
         helixCacheKey,
-        preciseStackCacheKey,
         ProfileUse.cacheKey(projConfig)
       ).##.toString()
     val configHashPath = destPath.resolve(compileConfigHashFile)
@@ -80,42 +77,13 @@ private[scalanative] object NativeLib {
     /* Wait for every compilation, even after one has failed, so that no
      * object is still being written once the result is reported.
      */
-    val overrideSfsDir =
-      if (descriptor.exists(_.gcProject) &&
-          HelixLLVMConfig.isHelixStackFrameEnabled(projConfig))
-        HelixLLVMConfig.explicitStackFrameDir(projConfig)
-      else None
-    val bundledSfsDir =
-      nativeCodePath
-        .resolve(HelixLLVMConfig.stackFrameBundledRelDir)
-        .normalize()
-    val effectivePaths = overrideSfsDir match {
-      case Some(_) =>
-        paths.filterNot(p => p.normalize().startsWith(bundledSfsDir))
-      case None =>
-        paths
-    }
-    val libCompilations = effectivePaths.map { path =>
+    val compilations = paths.map { path =>
       val fileOptions =
         PerFileOptions.optionsFor(perFileOptions, nativeCodePath, path)
       LLVM
         .compile(projConfig, analysis, path, configChanged, fileOptions)
         .transform(Success(_))
     }
-    val sfCompilations = overrideSfsDir match {
-      case Some(sfsDir) =>
-        val sfsObjDir = destPath.resolve("helix-stackframe")
-        Files.createDirectories(sfsObjDir)
-        HelixLLVMConfig.stackFrameSources.map { rel =>
-          val srcPath = sfsDir.resolve(rel)
-          val objPath = sfsObjDir.resolve(rel.replace('/', '_') + LLVM.oExt)
-          LLVM
-            .compileTo(projConfig, analysis, srcPath, objPath, configChanged, Nil)
-            .transform(Success(_))
-        }
-      case None => Nil
-    }
-    val compilations = libCompilations ++ sfCompilations
     Future.sequence(compilations).map { results =>
       val objects = results.map(_.get)
       if (configChanged) IO.write(configHashPath, configHash)
@@ -209,20 +177,8 @@ private[scalanative] object NativeLib {
         .filter(name => analysis.links.exists(_.name == name))
         .map(name => s"-DSCALANATIVE_LINK_${name.toUpperCase}")
 
-    val omitBundledStackslice =
-      desc.gcProject &&
-        HelixLLVMConfig.isHelixStackFrameEnabled(config) &&
-        HelixLLVMConfig.explicitStackFrameDir(config).isDefined
-    val bundledStacksliceDir =
-      nativeCodePath
-        .resolve(HelixLLVMConfig.stackFrameBundledRelDir)
-        .normalize()
     val includePaths = desc.includes
       .map(createPathString(_, nativeCodePath))
-      .filterNot { path =>
-        omitBundledStackslice &&
-        java.nio.file.Paths.get(path).normalize() == bundledStacksliceDir
-      }
       .map(path => s"-I$path")
 
     val defines = desc.defines.map(define => s"-D$define")

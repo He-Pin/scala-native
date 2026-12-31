@@ -1710,7 +1710,7 @@ bool scalanative_externalGC_restoreContext(void *context) {
     return context != NULL;
 }
 
-#if defined(SCALANATIVE_HELIX_POST_OPT_SP) || defined(SCALANATIVE_PRECISE_STACK)
+#if defined(SCALANATIVE_HELIX_POST_OPT_SP)
 void HelixMutator_SetCurrentException(void *obj, void *wrapper) {
     MutatorThread *self = currentMutatorThread;
     if (self != NULL) {

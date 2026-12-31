@@ -3585,16 +3585,10 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     drainYoungWindowBInStw(heap, &diagFyEvacW, &diagFyEvacChunks);
     uint64_t fyT1 = dbgTiming ? Time_current_nanos() : 0ULL;
 
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-    HelixRoots_ResetUnrelocatedBusyFlag();
-    HelixRoots_RelocateWaitingStacksSTW(heap, HELIX_CSET_YOUNG);
-#endif
-
     // If any armed Young CSet region became emergency-pinned (OOM) or
-    // permanently pinned during concurrent evacuation (or by a fail-closed
-    // StackFrameSlice fallback above), run the allocation-free fixpoint to
-    // update forwarded peer refs / pin un-forwarded peers before updating
-    // weak/special tables or freeing the remaining CSet regions.
+    // permanently pinned during concurrent evacuation, run the allocation-free
+    // fixpoint to update forwarded peer refs / pin un-forwarded peers before
+    // freeing the remaining CSet regions.
     uint32_t committedEnd = HelixHeap_CommittedRegions(heap);
     helix_rescuePinnedCSetRegionsSTW(heap, HELIX_CSET_YOUNG, NULL,
                                      committedEnd);
@@ -3786,54 +3780,27 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                         &heap->regions[i], heap->heapBase, heap->regionShift);
                     atomic_store_explicit(&heap->oldReclaimedEver, true,
                                           memory_order_release);
-                    bool allowScrub = true;
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-                    if (HelixRoots_HasUnrelocatedBusySlice()) {
-                        allowScrub = false;
-                        HelixRegion *yr = &heap->regions[i];
-                        HelixRegionState yst =
-                            (HelixRegionState)atomic_load_explicit(
-                                &yr->state, memory_order_relaxed);
-                        if (yst == HELIX_REGION_YOUNG) {
-                            if (atomic_load_explicit(
-                                    &yr->age, memory_order_relaxed) == 0U) {
-                                atomic_store_explicit(&yr->age, 1U,
-                                                      memory_order_relaxed);
+                    if (scrubCount == scrubCap) {
+                        uint32_t newCap = scrubCap * 2U;
+                        uint32_t *grown = (uint32_t *)HelixFootprint_Malloc(
+                            HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                            (size_t)newCap * sizeof(uint32_t));
+                        if (grown != NULL) {
+                            memcpy(grown, scrubIds,
+                                   scrubCount * sizeof(uint32_t));
+                            if (scrubIds != scrubInlineIds) {
+                                HelixFootprint_Free(
+                                    HELIX_FOOTPRINT_RUNTIME_BUFFERS, scrubIds,
+                                    (size_t)scrubCap * sizeof(uint32_t));
                             }
-                            atomic_store_explicit(&yr->state,
-                                                  HELIX_REGION_YOUNG_SURVIVOR,
-                                                  memory_order_release);
-                            HelixHeap_AccountRegionStateChange(
-                                heap, HELIX_REGION_YOUNG,
-                                HELIX_REGION_YOUNG_SURVIVOR);
+                            scrubIds = grown;
+                            scrubCap = newCap;
                         }
                     }
-#endif
-                    if (allowScrub) {
-                        if (scrubCount == scrubCap) {
-                            uint32_t newCap = scrubCap * 2U;
-                            uint32_t *grown = (uint32_t *)HelixFootprint_Malloc(
-                                HELIX_FOOTPRINT_RUNTIME_BUFFERS,
-                                (size_t)newCap * sizeof(uint32_t));
-                            if (grown != NULL) {
-                                memcpy(grown, scrubIds,
-                                       scrubCount * sizeof(uint32_t));
-                                if (scrubIds != scrubInlineIds) {
-                                    HelixFootprint_Free(
-                                        HELIX_FOOTPRINT_RUNTIME_BUFFERS,
-                                        scrubIds,
-                                        (size_t)scrubCap * sizeof(uint32_t));
-                                }
-                                scrubIds = grown;
-                                scrubCap = newCap;
-                            }
-                        }
-                        if (scrubCount < scrubCap) {
-                            scrubIds[scrubCount++] = i;
-                        } else {
-                            helix_scrubForwardedShellsInPinnedRegionSTW(heap,
-                                                                        i);
-                        }
+                    if (scrubCount < scrubCap) {
+                        scrubIds[scrubCount++] = i;
+                    } else {
+                        helix_scrubForwardedShellsInPinnedRegionSTW(heap, i);
                     }
                     HelixRegion_ClearCyclePinMask(&heap->regions[i],
                                                   HELIX_CYCLE_PIN_YOUNG);

@@ -64,7 +64,7 @@ static void addRoot(HostException *exception) {
         rootAllocationFailure();
 }
 
-#if defined(SCALANATIVE_HELIX_POST_OPT_SP) || defined(SCALANATIVE_PRECISE_STACK)
+#if defined(SCALANATIVE_HELIX_POST_OPT_SP)
 /* The landing pads of precise stack scanning get no value from the unwinder:
  * they take the exception from here, with no safepoint in between. */
 #define SCALANATIVE_TOKEN_LANDING_PADS 1

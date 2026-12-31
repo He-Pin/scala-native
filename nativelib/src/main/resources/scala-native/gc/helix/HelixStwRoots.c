@@ -4,9 +4,6 @@
 #include "HelixRoots.h"
 #include "HelixCollectorInternal.h"
 #include "HelixStackWatermark.h"
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-#include "HelixStackFrame.h"
-#endif
 #include <stdatomic.h>
 
 #define HELIX_STW_SPECIAL_BATCH 64U
@@ -487,60 +484,6 @@ static void helix_scanObjectConservativeFieldsEx(
             ArrayHeader *ah = (ArrayHeader *)obj;
             size_t limit = BlobArray_ScannableLimit(ah);
             uint8_t *start = (uint8_t *)(ah + 1);
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-            void *msSfs =
-                HelixStackFrame_ResolveMultishotSliceForBlob(start, limit);
-            if (msSfs != NULL) {
-                bool savedPin = sctx.pinRegions;
-                bool canReloc = false;
-                if (savedPin) {
-                    bool hasLiveCollector = (sctx.onObj != NULL);
-#if defined(SCALANATIVE_HELIX_STATEPOINT)
-                    if (sctx.preciseOut != NULL) {
-                        hasLiveCollector = true;
-                    }
-#endif
-                    if (hasLiveCollector) {
-                        canReloc = HelixRoots_ValidateSliceRelocatableSTW(
-                            (struct StackFrameSlice *)msSfs,
-                            /*markPinnedOnFail=*/true, NULL);
-                        if (canReloc) {
-                            HelixRoots_SetSliceUnpinnedScan(
-                                (struct StackFrameSlice *)msSfs, true);
-                            sctx.pinRegions = false;
-                        }
-                    }
-                }
-                bool walked = scalanative_helix_multishot_sfs_scan(
-                    msSfs, /*relocate=*/false,
-                    helix_scanSpecialConservativeRange, &sctx);
-                sctx.pinRegions = savedPin;
-                if (walked) {
-                    /* Still scan the small Continuation header prefix before
-                     * the inline slice with the caller's original pinRegions
-                     * so heap_stack_fragment / alloc_arg remain conservatively
-                     * rooted. */
-                    if ((uintptr_t)msSfs > (uintptr_t)start &&
-                        (uintptr_t)msSfs <= (uintptr_t)(start + limit)) {
-                        helix_scanSpecialConservativeRange(&sctx, start, msSfs);
-                    }
-                    if (outScannedAnyRange != NULL)
-                        *outScannedAnyRange = sctx.scannedAnyRange;
-                    if (outHitYoungGen != NULL)
-                        *outHitYoungGen = sctx.hitYoungGen;
-                    if (outYoungPinOverflow != NULL)
-                        *outYoungPinOverflow = true;
-                    if (outScannedBytes != NULL)
-                        *outScannedBytes += sctx.scannedBytes;
-                    return;
-                }
-                if (canReloc) {
-                    HelixRoots_SetSliceUnpinnedScan(
-                        (struct StackFrameSlice *)msSfs, false);
-                    StackFrameSlice_Pin((struct StackFrameSlice *)msSfs);
-                }
-            }
-#endif
             helix_scanSpecialConservativeRange(&sctx, start, start + limit);
         }
         if (outScannedAnyRange != NULL)
@@ -1034,7 +977,6 @@ void helix_scanSpecialEntrySTW(
         }
         return;
     }
-#if !defined(SCALANATIVE_HELIX_STACKFRAME)
     // O(1) fast path for dormant one-shot virtual threads with a cached
     // non-NULL `youngCleanHandle`: `youngCleanHandle` is only populated for
     // verified cacheable ObjectTracer owners and invalidated/pruned before any
@@ -1067,7 +1009,6 @@ void helix_scanSpecialEntrySTW(
             }
         }
     }
-#endif
     // O(1) fast path for dormant one-shot virtual threads during Init-Group-g
     // STW: replay up to 6 cached non-RawPtr active region IDs recorded at
     // Init-Old-Mark against `groupBits` without touching `allocBitmap`,
@@ -1176,13 +1117,7 @@ void helix_scanSpecialEntrySTW(
         if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY && pinRegions &&
             onObj == NULL) {
             if (entry->youngCleanHandle == curHandle) {
-                bool sfsDirty = false;
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-                sfsDirty = HelixStackFrame_ConsumeDirtyForHandle(
-                    curHandle, HELIX_SF_DIRTY_YOUNG);
-#endif
-                if (!sfsDirty &&
-                    LIKELY(helixReplayCachedYoungPinsSTW(
+                if (LIKELY(helixReplayCachedYoungPinsSTW(
                         heap, committed, pinnedTenureAge, entry))) {
                     if (outYoungSkipped != NULL) {
                         (*outYoungSkipped)++;
@@ -1190,11 +1125,6 @@ void helix_scanSpecialEntrySTW(
                     return;
                 }
                 HelixSpecialEntry_ClearYoungCache(entry);
-            } else {
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-                (void)HelixStackFrame_ConsumeDirtyForHandle(
-                    curHandle, HELIX_SF_DIRTY_YOUNG);
-#endif
             }
             bool scannedAny = false;
             bool hitYoung = false;
@@ -1227,10 +1157,6 @@ void helix_scanSpecialEntrySTW(
         // `oldMarkScannedHandle` (for O(1) Final-Mark `markedIn` stamping) and
         // `oldPinHandle` / `oldPinR[0..5]` (for O(1) Init-Group-g pin replay).
         if (isOldMarkSnapshot) {
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-            (void)HelixStackFrame_ConsumeDirtyForHandle(curHandle,
-                                                        HELIX_SF_DIRTY_OLD);
-#endif
             bool scannedAny = false;
             uint32_t oldPins[HELIX_SPECIAL_OLD_PIN_CACHE_CAP];
             bool oldPinOverflow = false;
@@ -1374,55 +1300,6 @@ void helix_workerStwPruneSpecials(HelixHeap *heap, int workerId) {
     HelixHeap_RecordWorkerMetrics(heap, workerId, localUnits, 0ULL, 0ULL);
 }
 
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-// Update the references in the saved stack frames that a live entry owns. Runs
-// on one thread, also after a parallel prune, because entries can share a stack
-// whose dirty flag may only be consumed once.
-static void helixRelocateSpecialStackFramesSTW(HelixHeap *heap,
-                                               HelixSpecialEntry *entry,
-                                               uint8_t csetTag) {
-    Object *obj = entry->obj;
-    uintptr_t header = HelixObject_LoadHeaderAcquire(obj);
-    if (UNLIKELY(header == 0 || HelixObject_IsForwardedWord(header))) {
-        return;
-    }
-    Rtti *rtti = HelixObject_RttiFromHeader(header);
-    if (Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY) &&
-        Rtti_ArrayScan(rtti) == RTTI_ARRAY_SCAN_CONSERVATIVE) {
-        ArrayHeader *ah = (ArrayHeader *)obj;
-        void *msSfs = HelixStackFrame_ResolveMultishotSliceForBlob(
-            (uint8_t *)(ah + 1), BlobArray_ScannableLimit(ah));
-        if (msSfs != NULL) {
-            (void)HelixRoots_RelocateStackFrameSliceSTW(
-                heap, (struct StackFrameSlice *)msSfs, csetTag, NULL, NULL);
-        }
-        return;
-    }
-    if (!helixIsCacheableObjectTracerOwner(rtti)) {
-        return;
-    }
-    void *curHandle = (void *)atomic_load_explicit(
-        (_Atomic(uintptr_t) *)&obj->fields[0], memory_order_acquire);
-    if (curHandle == NULL) {
-        return;
-    }
-    // Clean slices hold no Young or Survivor pointers, so a young collection
-    // can skip them. They may still refer to Old objects that an old collection
-    // moved, so that one visits all of them.
-    if (csetTag == HELIX_CSET_YOUNG) {
-        bool dirty = HelixStackFrame_ConsumeDirtyForHandle(
-            curHandle, HELIX_SF_DIRTY_YOUNG);
-        if (entry->youngCleanHandle == curHandle && !dirty) {
-            return;
-        }
-        // The flag was consumed without a new scan for Young and Survivor
-        // pointers, so the next young collection has to scan again.
-        HelixSpecialEntry_ClearYoungCache(entry);
-    }
-    HelixRoots_RelocateOneshotChainSTW(heap, curHandle, csetTag);
-}
-#endif
-
 // Update moved specialObjects (e.g. virtual-thread SuspendedStacks evacuated
 // out of CSet) and prune dead unforwarded Young CSet entries BEFORE freeing
 // CSet regions at STW.
@@ -1508,9 +1385,6 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
             }
             bool isNonYoung = (raw & HELIX_SPECIAL_PRUNE_NON_YOUNG_TAG) != 0U;
             entry.obj = (Object *)(raw & ~HELIX_SPECIAL_PRUNE_NON_YOUNG_TAG);
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-            helixRelocateSpecialStackFramesSTW(heap, &entry, csetTag);
-#endif
             if (isNonYoung) {
                 if (writeIdx > newOldPrefix) {
                     snapEntries[writeIdx] = snapEntries[newOldPrefix];
@@ -1549,9 +1423,6 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
             if (resolved != NULL &&
                 !helixIsResumedObjectTracerOwner(resolved)) {
                 entry.obj = resolved;
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-                helixRelocateSpecialStackFramesSTW(heap, &entry, csetTag);
-#endif
                 uint32_t dstR =
                     HelixHeap_RegionIndex(heap, (uintptr_t)resolved);
                 HelixRegionState dstSt = (HelixRegionState)atomic_load_explicit(

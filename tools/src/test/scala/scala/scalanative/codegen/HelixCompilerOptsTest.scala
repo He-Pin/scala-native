@@ -146,10 +146,8 @@ class HelixCompilerOptsTest {
     val sp = "GC_HELIX_POST_OPT_SP" -> "1"
     assertFalse(useCompactStackMaps(true, envOf()))
     assertTrue(useCompactStackMaps(true, envOf(sp)))
-    assertTrue(useCompactStackMaps(true, envOf(sp, "GC_HELIX_STACKFRAME" -> "0")))
-    // Read by the code of the other collectors and of the stack slices too
+    // Only the runtime of Helix reads stack maps
     assertFalse(useCompactStackMaps(false, envOf(sp)))
-    assertFalse(useCompactStackMaps(true, envOf(sp, "GC_HELIX_STACKFRAME" -> "1")))
     for (off <- Seq("0", "false", " FALSE "))
       assertFalse(useCompactStackMaps(true, envOf(sp, "GC_HELIX_COMPACT_STACK_MAPS" -> off)))
   }

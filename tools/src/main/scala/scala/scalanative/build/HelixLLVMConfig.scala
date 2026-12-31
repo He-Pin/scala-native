@@ -6,20 +6,8 @@ import java.nio.file.{Files, Path, Paths}
 import scala.scalanative.build.IO.RichPath
 import scala.scalanative.codegen.CompressedReferences
 
-/** Helix, precise-stack, and statepoint compile/link flags and cache keys. */
+/** Helix and statepoint compile/link flags and cache keys. */
 private[scalanative] object HelixLLVMConfig {
-
-  val stackFrameBundledRelDir: Path =
-    Paths.get("gc", "shared", "stackslice")
-
-  val stackFrameSources: Seq[String] = Seq(
-    "ReferenceMap.c",
-    "StackFrameSlice.c",
-    "StackMapAdapter.c",
-    "CfiCsrExtractor.c",
-    "StackSliceDelimccOneshot.c",
-    "StackSliceDelimccMultishot.c"
-  )
 
   private def isTruthyEnv(value: String): Boolean = {
     val trimmed = value.trim
@@ -146,89 +134,6 @@ private[scalanative] object HelixLLVMConfig {
   def isHelixPostOptStatepointEnabled(implicit config: Config): Boolean =
     isHelixPostOptStatepointEnabled(config, sys.env.get)
 
-  def isHelixStackFrameEnabled(
-      config: Config,
-      env: String => Option[String]
-  ): Boolean = {
-    if (!env("GC_HELIX_STACKFRAME").exists(isTruthyEnv)) false
-    else {
-      if (config.gc != GC.helix) {
-        throw new BuildException(
-          s"GC_HELIX_STACKFRAME=1 requires GC.helix (got ${config.gc})"
-        )
-      }
-      if (!isHelixPostOptStatepointEnabled(config, env)) {
-        throw new BuildException(
-          "GC_HELIX_STACKFRAME=1 requires Helix statepoints enabled " +
-            "(GC_HELIX_POST_OPT_SP=1)"
-        )
-      }
-      val supportedTarget =
-        !config.targetsWindows &&
-          !config.compilerConfig.is32BitPlatform &&
-          (config.targetsX86_64 || config.targetsAarch64)
-      if (!supportedTarget) {
-        throw new BuildException(
-          "GC_HELIX_STACKFRAME=1 is only supported on 64-bit Unix " +
-            "x86_64/AArch64 targets"
-        )
-      }
-      true
-    }
-  }
-
-  def isHelixStackFrameEnabled(implicit config: Config): Boolean =
-    isHelixStackFrameEnabled(config, sys.env.get)
-
-  def stackFrameIncludeDirs(sfsDir: Path): Seq[Path] =
-    Seq(sfsDir)
-
-  def explicitStackFrameDir(
-      config: Config,
-      env: String => Option[String] = sys.env.get
-  ): Option[Path] =
-    env("SCALANATIVE_HELIX_STACKFRAME_DIR")
-      .map(_.trim)
-      .filter(_.nonEmpty)
-      .map { explicit =>
-        val p = Paths.get(explicit)
-        val candidate =
-          (if (p.isAbsolute) p else config.baseDir.resolve(p)).normalize()
-        val missing = stackFrameSources.filterNot(rel =>
-          Files.isRegularFile(candidate.resolve(rel))
-        )
-        if (missing.nonEmpty) {
-          throw new BuildException(
-            s"GC_HELIX_STACKFRAME=1 directory '$candidate' is missing " +
-              "required source file(s): " +
-              missing.mkString(", ") +
-              ". Set SCALANATIVE_HELIX_STACKFRAME_DIR to a valid " +
-              "stackslice directory."
-          )
-        }
-        candidate
-      }
-
-  def stackFrameIncludeFlags(
-      config: Config,
-      env: String => Option[String] = sys.env.get
-  ): Seq[String] = {
-    if (!isHelixStackFrameEnabled(config, env)) Nil
-    else {
-      explicitStackFrameDir(config, env).toSeq
-        .flatMap(stackFrameIncludeDirs)
-        .map(d => s"-I${d.abs}")
-    }
-  }
-
-  def stackFrameCompileFlags(
-      config: Config,
-      env: String => Option[String] = sys.env.get
-  ): Seq[String] = {
-    if (!isHelixStackFrameEnabled(config, env)) Nil
-    else "-DSCALANATIVE_HELIX_STACKFRAME" +: stackFrameIncludeFlags(config, env)
-  }
-
   private def pluginFileMetadata(
       pathOpt: Option[String]
   ): Option[(String, Long, Long)] =
@@ -240,24 +145,18 @@ private[scalanative] object HelixLLVMConfig {
         (raw, -1L, -1L)
     }
 
-  /** Cache key capturing Helix statepoint, StackFrame, and plugin toggles. */
+  /** Cache key capturing Helix statepoint and plugin toggles. */
   def helixCompileCacheKey(
       config: Config,
       env: String => Option[String] = sys.env.get
   ): (
       Boolean,
       Boolean,
-      Option[String],
-      Boolean,
       Option[(String, Long, Long)],
       Option[(String, Long, Long)],
       Seq[Option[String]]
   ) = {
     val postOpt = isHelixPostOptStatepointEnabled(config, env)
-    val sf = isHelixStackFrameEnabled(config, env)
-    val sfsDir =
-      if (sf) explicitStackFrameDir(config, env).map(_.abs)
-      else None
     val optimizer =
       config.gc == GC.helix && env("GC_HELIX_OPTIMIZER").exists(isTruthyEnv)
     val spPlugin =
@@ -285,7 +184,7 @@ private[scalanative] object HelixLLVMConfig {
           Some(usesZeroBasedRefs(config, env).toString) +:
           helixTuningEnvNames.map(env(_).map(_.trim))
       else Nil
-    (postOpt, sf, sfsDir, optimizer, spPlugin, optPlugin, tuning)
+    (postOpt, optimizer, spPlugin, optPlugin, tuning)
   }
 
   private val helixTuningEnvNames = Seq(
@@ -309,77 +208,6 @@ private[scalanative] object HelixLLVMConfig {
     "HELIX_SP_BARRIER_LOOPS",
     "HELIX_SP_SLOT_ROOTS"
   )
-
-  /** Opt-in precise stack scanning toggle for Commix and Immix. */
-  def isPreciseStackEnabled(
-      config: Config,
-      env: String => Option[String]
-  ): Boolean = {
-    if (!env("SCALANATIVE_PRECISE_STACK").exists(isTruthyEnv)) false
-    else {
-      if (config.gc != GC.commix && config.gc != GC.immix) {
-        throw new BuildException(
-          "SCALANATIVE_PRECISE_STACK=1 requires GC.commix or GC.immix " +
-            s"(got ${config.gc})"
-        )
-      }
-      val supportedTarget =
-        !config.targetsWindows &&
-          !config.compilerConfig.is32BitPlatform &&
-          (config.targetsX86_64 || config.targetsAarch64)
-      if (!supportedTarget) {
-        throw new BuildException(
-          "SCALANATIVE_PRECISE_STACK=1 is only supported on 64-bit Unix " +
-            "x86_64/AArch64 targets"
-        )
-      }
-      val lto = config.compilerConfig.lto
-      if (lto != LTO.None && !isLtoLinkPluginSupported(config)) {
-        throw new BuildException(
-          s"SCALANATIVE_PRECISE_STACK=1 with LTO=$lto requires Linux with " +
-            "lld (-fuse-ld=lld) for link-time pass plugin loading " +
-            "(-Wl,--load-pass-plugin=<path>). " +
-            "Use LTO.none or configure -fuse-ld=lld on Linux."
-        )
-      }
-      true
-    }
-  }
-
-  def isPreciseStackEnabled(implicit config: Config): Boolean =
-    isPreciseStackEnabled(config, sys.env.get)
-
-  def preciseStackCompileFlags(
-      config: Config,
-      env: String => Option[String] = sys.env.get
-  ): Seq[String] = {
-    if (isPreciseStackEnabled(config, env)) Seq("-DSCALANATIVE_PRECISE_STACK")
-    else Nil
-  }
-
-  /** GC-agnostic flag: load the post-opt LLVM statepoint pass plugin to emit
-   *  real `.llvm_stackmaps` (for Helix post-opt statepoints or Commix/Immix
-   *  `SCALANATIVE_PRECISE_STACK=1`). Helix-only barrier and compressed-ref
-   *  flags remain strictly gated on `GC.helix`.
-   */
-  def isLlvmStatepointStackMapEnabled(
-      config: Config,
-      env: String => Option[String] = sys.env.get
-  ): Boolean =
-    isHelixPostOptStatepointEnabled(config, env) ||
-      isPreciseStackEnabled(config, env)
-
-  /** Cache key for SCALANATIVE_PRECISE_STACK toggle and plugin path. */
-  def preciseStackCompileCacheKey(
-      config: Config,
-      env: String => Option[String] = sys.env.get
-  ): (Boolean, Option[String]) = {
-    val enabled = isPreciseStackEnabled(config, env)
-    val spPlugin =
-      if (enabled) env("GC_HELIX_SP_PLUGIN").map(_.trim).filter(_.nonEmpty)
-      else None
-    (enabled, spPlugin)
-  }
 
   /** LLVM option that stops the x86 backend from passing stack arguments with
    *  `push` instructions.
@@ -533,7 +361,7 @@ private[scalanative] object HelixLLVMConfig {
       val pluginFlags =
         if (HelixLlvmPlugin.usesProgram(config, env))
           Seq("-Xclang", "-disable-llvm-passes")
-        else if (isLlvmStatepointStackMapEnabled(config, env))
+        else if (isHelixPostOptStatepointEnabled(config, env))
           HelixLlvmPlugin.passPluginFlags(config, env)
         else Nil
       pluginFlags ++ statepointCodegenOptions(config, env)
@@ -556,16 +384,12 @@ private[scalanative] object HelixLLVMConfig {
     callFrameFlags ++ nullCheckFlags
   }
 
-  /** Preprocessor defines appended to C flags for Helix and precise stack. */
+  /** Preprocessor defines appended to C flags for Helix. */
   def cLangOptions(
       config: Config,
       env: String => Option[String] = sys.env.get
   ): Seq[String] = {
     val postOpt = isHelixPostOptStatepointEnabled(config, env)
-    val sfDefine =
-      if (isHelixStackFrameEnabled(config, env))
-        Seq("-DSCALANATIVE_HELIX_STACKFRAME")
-      else Nil
     val spFlags =
       if (postOpt)
         Seq(
@@ -581,8 +405,7 @@ private[scalanative] object HelixLLVMConfig {
       if (usesZeroBasedRefs(config, env))
         Seq(s"-D${CompressedReferences.CZeroBaseDefine}")
       else Nil
-    spFlags ++ sfDefine ++ nullCheckDefine ++ zeroBaseDefine ++
-      preciseStackCompileFlags(config, env)
+    spFlags ++ nullCheckDefine ++ zeroBaseDefine
   }
 
   /** Extra platform link flags for `.llvm_stackmaps` and LTO pass plugins. */
@@ -590,9 +413,7 @@ private[scalanative] object HelixLLVMConfig {
       config: Config,
       env: String => Option[String] = sys.env.get
   ): Seq[String] = {
-    val postOpt = isHelixPostOptStatepointEnabled(config, env)
-    val preciseStack = isPreciseStackEnabled(config, env)
-    val stackMapEnabled = postOpt || preciseStack
+    val stackMapEnabled = isHelixPostOptStatepointEnabled(config, env)
     val noPieFlags =
       if (
         config.targetsLinux &&

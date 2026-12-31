@@ -276,7 +276,6 @@ object Build {
    */
   private[scalanative] def codeGenerationInputs(config: Config): String = (
     HelixLLVMConfig.helixCompileCacheKey(config),
-    HelixLLVMConfig.preciseStackCompileCacheKey(config),
     HelixLlvmPlugin.autoBuiltPluginSourcesKey(config),
     ProfileUse.cacheKey(config)
   ).toString()

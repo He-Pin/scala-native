@@ -37,13 +37,5 @@ void test_precise_slot_keeps_pinned_leaf_region(void);
 void test_precise_slot_start_and_tagged_interior(void);
 void test_copies_for_two_stacks_share_no_cache_line(void);
 #endif
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-void test_stage14_gc_relocate_slice_end_to_end(void);
-#if defined(SCALANATIVE_HELIX_STATEPOINT)
-void test_db08_vt_zero_pin_real_gc_cycle(void);
-void test_db08_orchestrator_vt_zero_pin(void);
-void test_db08_multishot_has_live_collector_guard(void);
-#endif
-#endif
 
 #endif // HELIX_TEST_STATEPOINT_H

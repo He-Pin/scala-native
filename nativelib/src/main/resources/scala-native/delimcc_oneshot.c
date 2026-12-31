@@ -14,16 +14,13 @@ extern void scalanative_helix_scan_suspended_stack_roots(
  * frames above it, so the collector can read their references from the stack
  * maps. In a coroutine those frames go up to the one that
  * scalanative_continuation_main called. Everything that the walk does not
- * cover is scanned word by word. Slot tracking of SCALANATIVE_HELIX_STACKFRAME
- * keeps its own record of the parked slots and falls back to a word by word
- * scan. */
+ * cover is scanned word by word. */
 typedef struct ManagedFrames {
     void *retSlot;  // of the runtime entry, NULL if unknown
     void *callerSp; // stack pointer of the managed caller of that entry
     void *end;      // top of the last managed frame of a coroutine
 } ManagedFrames;
-#if defined(SCALANATIVE_HELIX_STATEPOINT) && !defined(_WIN32) &&               \
-    !defined(SCALANATIVE_HELIX_STACKFRAME)
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && !defined(_WIN32)
 #if defined(__x86_64__)
 #define HELIX_ONESHOT_MANAGED_FRAMES 1
 // The part of SWITCH_FRAME below that lies above the saved stack pointer.
@@ -53,36 +50,6 @@ extern void *scalanative_helix_scan_parked_frames(
     void *retSlot, void *callerSp, void *end, void *top, void *bottom,
     uint32_t *pausedIn, void (*scan)(void *ctx, void *low, void *high),
     void *ctx);
-#endif
-#if defined(SCALANATIVE_HELIX_STACKFRAME) && !defined(_WIN32) && \
-    (defined(__x86_64__) || defined(__aarch64__))
-#define HELIX_ONESHOT_SF 1
-#include <stdbool.h>
-#include <stddef.h>
-extern void scalanative_helix_oneshot_register_chain_visitor(
-    bool (*fn)(void *suspendedStackHandle,
-               bool (*visitFn)(void *sfs, void *ctx), void *ctx));
-extern void scalanative_helix_oneshot_register_waiting_visitor(
-    bool (*fn)(bool (*visitFn)(void *sfs, void *ctx), void *ctx));
-extern void *scalanative_helix_oneshot_sfs_create(void);
-extern void scalanative_helix_oneshot_sfs_destroy(void *sfs);
-extern bool scalanative_helix_oneshot_sfs_park(void *sfs, void *rawSp,
-                                               size_t switchFrameBytes,
-                                               void *stackBottom,
-                                               void *returnIP, void *guardPage,
-                                               size_t guardPageSize);
-extern bool scalanative_helix_oneshot_sfs_park_ex(
-    void *sfs, void *rawSp, size_t switchFrameBytes, void *stackBottom,
-    void *returnIP, void *guardPage, size_t guardPageSize,
-    uint16_t *outCsrAddrMask, uintptr_t *outCsrSaveAddrs,
-    uintptr_t *outOrigCsrVals);
-extern void scalanative_helix_oneshot_sfs_resume(void *sfs);
-extern void scalanative_helix_oneshot_sfs_resume_ex(
-    void *sfs, uint16_t csrAddrMask, const uintptr_t *csrSaveAddrs,
-    const uintptr_t *origCsrVals);
-extern bool scalanative_helix_oneshot_sfs_scan(
-    void *sfs, void *top, void *bottom, void *guardPage, size_t guardPageSize,
-    void (*scan)(void *ctx, void *low, void *high), void *ctx);
 #endif
 #endif
 #if (!defined(_WIN32) &&                                                       \
@@ -136,18 +103,6 @@ extern bool scalanative_helix_oneshot_sfs_scan(
 #include "nativeThreadTLS.h"
 #include "stackOverflowGuards.h"
 #include "gc/shared/GCHooks.h"
-#if (defined(SCALANATIVE_GC_COMMIX) || defined(SCALANATIVE_GC_IMMIX)) && \
-    defined(SCALANATIVE_PRECISE_STACK) && !defined(_WIN32) && \
-    (UINTPTR_MAX == UINT64_MAX) && \
-    (defined(__x86_64__) || defined(__aarch64__))
-#define PRECISE_STACK_ONESHOT 1
-#include "gc/shared/stackslice/StackSliceDelimccOneshot.h"
-#if defined(SCALANATIVE_GC_COMMIX)
-#include "gc/commix/CommixPreciseStack.h"
-#else
-#include "gc/immix/ImmixPreciseStack.h"
-#endif
-#endif
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -246,9 +201,6 @@ typedef struct StackSlot {
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
     void *helixStackRoots;
     ManagedFrames managed;
-#if defined(HELIX_ONESHOT_SF)
-    void *sfs;
-#endif
 #endif
 } StackSlot;
 
@@ -280,9 +232,6 @@ typedef struct SuspendedStack {
     ManagedFrames managed;
     // The last young pause that scanned this stack since it was captured.
     uint32_t pausedIn;
-#if defined(HELIX_ONESHOT_SF)
-    void *sfs;
-#endif
 #endif
 } SuspendedStack;
 
@@ -304,12 +253,6 @@ struct Coroutine {
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
     void *helixStackRoots;
     ManagedFrames managed;
-#if defined(HELIX_ONESHOT_SF)
-    void *sfs;
-    uint16_t sfsCsrAddrMask;
-    uintptr_t sfsCsrSaveAddrs[16];
-    uintptr_t sfsOrigCsrVals[16];
-#endif
 #endif
     Coroutine *returnTo;
     Coroutine *from; // the coroutine that last switched to this one
@@ -471,308 +414,6 @@ static void scanParkedStack(GC_ScanRangeFn *scan, void *ctx, void *top,
     scanStack(scan, ctx, top, bottom, guardPage)
 #endif
 
-#if defined(PRECISE_STACK_ONESHOT)
-/* Side table keeping Coroutine, SuspendedStack, and StackSlot layouts
- * completely untouched when SCALANATIVE_PRECISE_STACK is enabled for Commix
- * or Immix. Uses dual 1024-bucket chained hash tables for O(1) lookup by
- * coro or slot. Mutator operations serialize on psOneshotLock; STW GC
- * lookups use pthread_mutex_trylock so they never deadlock if a mutator is
- * stopped mid-mutation (falling back safely to conservative scanStack). */
-#define PS_ONESHOT_BUCKETS 1024U
-#define PS_ONESHOT_BUCKET_MASK (PS_ONESHOT_BUCKETS - 1U)
-
-typedef struct PsOneshotEntry {
-    const void *coro;
-    const void *slot;
-    StackFrameSlice *sfs;
-    bool parked;
-    struct PsOneshotEntry *nextCoro;
-    struct PsOneshotEntry *nextSlot;
-} PsOneshotEntry;
-
-static pthread_mutex_t psOneshotLock = PTHREAD_MUTEX_INITIALIZER;
-static PsOneshotEntry *psCoroBuckets[PS_ONESHOT_BUCKETS];
-static PsOneshotEntry *psSlotBuckets[PS_ONESHOT_BUCKETS];
-
-static inline size_t ps_oneshot_hash_ptr(const void *p) {
-    uintptr_t v = (uintptr_t)p;
-    v ^= v >> 16;
-    v *= (uintptr_t)0x9E3779B97F4A7C15ULL;
-    v ^= v >> 32;
-    return (size_t)v & PS_ONESHOT_BUCKET_MASK;
-}
-
-static void ps_oneshot_unlink_slot_locked(PsOneshotEntry *target) {
-    if (target->slot == NULL) {
-        return;
-    }
-    size_t sb = ps_oneshot_hash_ptr(target->slot);
-    PsOneshotEntry **link = &psSlotBuckets[sb];
-    while (*link != NULL) {
-        if (*link == target) {
-            *link = target->nextSlot;
-            target->nextSlot = NULL;
-            return;
-        }
-        link = &(*link)->nextSlot;
-    }
-}
-
-static void ps_oneshot_destroy_sfs(StackFrameSlice *sfs) {
-    if (sfs == NULL) {
-        return;
-    }
-    uint32_t flags = (uint32_t)SFS_LOAD_ACQUIRE(&sfs->flags);
-    if ((flags & SFS_STATE_MASK) == SFS_STATE_PUBLISHED) {
-        (void)StackSliceDelimccOneshot_Resume(sfs, NULL, 0U, NULL);
-    }
-    StackSliceDelimccOneshot_Destroy(sfs);
-}
-
-static bool ps_oneshot_set(const void *coro, const void *slot,
-                           StackFrameSlice *sfs) {
-    if (coro == NULL || sfs == NULL) {
-        ps_oneshot_destroy_sfs(sfs);
-        return false;
-    }
-    PsOneshotEntry *fresh = (PsOneshotEntry *)calloc(1, sizeof(PsOneshotEntry));
-    if (fresh == NULL) {
-        ps_oneshot_destroy_sfs(sfs);
-        return false;
-    }
-    StackFrameSlice *staleSfs = NULL;
-    pthread_mutex_lock(&psOneshotLock);
-    /* Clear any stale mapping claiming the same slot (e.g., recycled slot). */
-    if (slot != NULL) {
-        size_t sb = ps_oneshot_hash_ptr(slot);
-        PsOneshotEntry **slink = &psSlotBuckets[sb];
-        while (*slink != NULL) {
-            PsOneshotEntry *cur = *slink;
-            if (cur->slot == slot && cur->coro != coro) {
-                *slink = cur->nextSlot;
-                cur->nextSlot = NULL;
-                cur->slot = NULL;
-                cur->parked = false;
-            } else {
-                slink = &cur->nextSlot;
-            }
-        }
-    }
-    size_t cb = ps_oneshot_hash_ptr(coro);
-    for (PsOneshotEntry *it = psCoroBuckets[cb]; it != NULL; it = it->nextCoro) {
-        if (it->coro == coro) {
-            staleSfs = it->sfs;
-            ps_oneshot_unlink_slot_locked(it);
-            it->slot = slot;
-            it->sfs = sfs;
-            it->parked = false;
-            if (slot != NULL) {
-                size_t sb = ps_oneshot_hash_ptr(slot);
-                it->nextSlot = psSlotBuckets[sb];
-                psSlotBuckets[sb] = it;
-            }
-            pthread_mutex_unlock(&psOneshotLock);
-            free(fresh);
-            ps_oneshot_destroy_sfs(staleSfs);
-            return true;
-        }
-    }
-    fresh->coro = coro;
-    fresh->slot = slot;
-    fresh->sfs = sfs;
-    fresh->parked = false;
-    fresh->nextCoro = psCoroBuckets[cb];
-    psCoroBuckets[cb] = fresh;
-    if (slot != NULL) {
-        size_t sb = ps_oneshot_hash_ptr(slot);
-        fresh->nextSlot = psSlotBuckets[sb];
-        psSlotBuckets[sb] = fresh;
-    }
-    pthread_mutex_unlock(&psOneshotLock);
-    return true;
-}
-
-static StackFrameSlice *ps_oneshot_remove(const void *coro) {
-    if (coro == NULL) {
-        return NULL;
-    }
-    StackFrameSlice *sfs = NULL;
-    pthread_mutex_lock(&psOneshotLock);
-    size_t cb = ps_oneshot_hash_ptr(coro);
-    PsOneshotEntry **link = &psCoroBuckets[cb];
-    while (*link != NULL) {
-        PsOneshotEntry *cur = *link;
-        if (cur->coro == coro) {
-            *link = cur->nextCoro;
-            ps_oneshot_unlink_slot_locked(cur);
-            sfs = cur->sfs;
-            free(cur);
-            break;
-        }
-        link = &cur->nextCoro;
-    }
-    pthread_mutex_unlock(&psOneshotLock);
-    return sfs;
-}
-
-static void ps_oneshot_set_parked(const void *coro, bool parked) {
-    if (coro == NULL) {
-        return;
-    }
-    pthread_mutex_lock(&psOneshotLock);
-    size_t cb = ps_oneshot_hash_ptr(coro);
-    for (PsOneshotEntry *it = psCoroBuckets[cb]; it != NULL; it = it->nextCoro) {
-        if (it->coro == coro) {
-            it->parked = parked;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&psOneshotLock);
-}
-
-static StackFrameSlice *ps_oneshot_get_by_coro(const void *coro,
-                                                bool requireParked,
-                                                bool isStw) {
-    if (coro == NULL) {
-        return NULL;
-    }
-    if (isStw) {
-        if (pthread_mutex_trylock(&psOneshotLock) != 0) {
-            return NULL;
-        }
-    } else {
-        pthread_mutex_lock(&psOneshotLock);
-    }
-    StackFrameSlice *sfs = NULL;
-    size_t cb = ps_oneshot_hash_ptr(coro);
-    for (PsOneshotEntry *it = psCoroBuckets[cb]; it != NULL; it = it->nextCoro) {
-        if (it->coro == coro) {
-            if (!requireParked || it->parked) {
-                sfs = it->sfs;
-            }
-            break;
-        }
-    }
-    pthread_mutex_unlock(&psOneshotLock);
-    return sfs;
-}
-
-static StackFrameSlice *ps_oneshot_get_by_slot_stw(const void *slot) {
-    if (slot == NULL) {
-        return NULL;
-    }
-    if (pthread_mutex_trylock(&psOneshotLock) != 0) {
-        return NULL;
-    }
-    StackFrameSlice *sfs = NULL;
-    size_t sb = ps_oneshot_hash_ptr(slot);
-    for (PsOneshotEntry *it = psSlotBuckets[sb]; it != NULL; it = it->nextSlot) {
-        if (it->slot == slot) {
-            if (it->parked) {
-                sfs = it->sfs;
-            }
-            break;
-        }
-    }
-    pthread_mutex_unlock(&psOneshotLock);
-    return sfs;
-}
-
-typedef struct PsOneshotScanCtx {
-    GC_ScanRangeFn *scan;
-    void *ctx;
-} PsOneshotScanCtx;
-
-static void ps_oneshot_mark_slot(void **slot, void *ctx) {
-    PsOneshotScanCtx *sctx = (PsOneshotScanCtx *)ctx;
-    if (sctx != NULL && sctx->scan != NULL && slot != NULL) {
-        sctx->scan(sctx->ctx, slot, slot + 1);
-    }
-}
-
-static int ps_oneshot_fallback(uintptr_t curSp, uint32_t remainingBytes,
-                               uintptr_t curIP, void *ctx) {
-    (void)curIP;
-    PsOneshotScanCtx *sctx = (PsOneshotScanCtx *)ctx;
-    if (sctx != NULL && sctx->scan != NULL && remainingBytes != 0U) {
-        uintptr_t end = curSp + (uintptr_t)remainingBytes;
-        if (end > curSp) {
-            sctx->scan(sctx->ctx, (void *)curSp, (void *)end);
-        }
-    }
-    return 0;
-}
-
-static bool ps_oneshot_scan(StackFrameSlice *sfs, void *guardPage,
-                            GC_ScanRangeFn *scan, void *ctx) {
-    if (sfs == NULL || scan == NULL) {
-        return false;
-    }
-    PsOneshotScanCtx sctx = {.scan = scan, .ctx = ctx};
-    uintptr_t guardAddr = (uintptr_t)guardPage;
-    size_t guardSize = (guardPage != NULL) ? resolvePageSize() : 0U;
-#if defined(SCALANATIVE_GC_COMMIX)
-    const CommixPreciseStackState *st = CommixPreciseStack_GetGlobal();
-    if (st == NULL) {
-        return false;
-    }
-    return CommixPreciseStack_ScanOneshotSliceSTW(
-        st, sfs, guardAddr, guardSize, ps_oneshot_mark_slot,
-        ps_oneshot_fallback, &sctx, NULL);
-#else
-    const ImmixPreciseStackState *st = ImmixPreciseStack_GetGlobal();
-    if (st == NULL) {
-        return false;
-    }
-    return ImmixPreciseStack_ScanOneshotSliceSTW(
-        st, sfs, guardAddr, guardSize, ps_oneshot_mark_slot,
-        ps_oneshot_fallback, &sctx, NULL);
-#endif
-}
-#endif
-
-#if defined(HELIX_ONESHOT_SF)
-static bool helixVisitSuspendedStackChain(void *handle,
-                                          bool (*visitFn)(void *sfs, void *ctx),
-                                          void *ctx) {
-    SuspendedStack *ss = (SuspendedStack *)handle;
-    if (ss == NULL || visitFn == NULL) {
-        return false;
-    }
-    bool anyDirty = false;
-    size_t visited = 0;
-    for (SuspendedStack *it = ss; it != NULL; it = it->next) {
-        if (++visited > 65536U) {
-            return true;
-        }
-        if (it->sfs == NULL) {
-            anyDirty = true;
-        } else if (visitFn(it->sfs, ctx)) {
-            anyDirty = true;
-        }
-    }
-    return anyDirty;
-}
-
-static bool helixVisitWaitingStacks(bool (*visitFn)(void *sfs, void *ctx),
-                                    void *ctx) {
-    if (visitFn == NULL) {
-        return false;
-    }
-    bool anyDirty = false;
-    FOREACH_STACK_SLOT(slot) {
-        void *top =
-            atomic_load_explicit(&slot->waitingTop, memory_order_relaxed);
-        if (top != NULL && slot->sfs != NULL) {
-            if (visitFn(slot->sfs, ctx)) {
-                anyDirty = true;
-            }
-        }
-    }
-    return anyDirty;
-}
-#endif
-
 // GC_RootProviderFn: the stacks that wait for a coroutine.
 static void scanWaitingStacks(void *data, GC_ScanRangeFn *scan, void *ctx) {
     (void)data;
@@ -780,24 +421,8 @@ static void scanWaitingStacks(void *data, GC_ScanRangeFn *scan, void *ctx) {
         void *top =
             atomic_load_explicit(&slot->waitingTop, memory_order_relaxed);
         if (top != NULL) {
-#if defined(HELIX_ONESHOT_SF)
-            if (!(slot->sfs != NULL && scan != NULL && ctx != NULL &&
-                  scalanative_helix_oneshot_sfs_scan(
-                      slot->sfs, top, slot->bottom, slot->guardPage,
-                      resolvePageSize(), scan, ctx))) {
-                scanParkedStack(scan, ctx, top, slot->bottom, slot->guardPage,
-                                &slot->managed, NULL);
-            }
-#elif defined(PRECISE_STACK_ONESHOT)
-            if (!ps_oneshot_scan(ps_oneshot_get_by_slot_stw(slot),
-                                 slot->guardPage, scan, ctx)) {
-                scanParkedStack(scan, ctx, top, slot->bottom, slot->guardPage,
-                                &slot->managed, NULL);
-            }
-#else
             scanParkedStack(scan, ctx, top, slot->bottom, slot->guardPage,
                             &slot->managed, NULL);
-#endif
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
             scalanative_helix_scan_suspended_stack_roots(slot->helixStackRoots,
                                                          scan, ctx);
@@ -821,24 +446,8 @@ static void scanCapturedStacks(void **fields, GC_ScanRangeFn *scan, void *ctx) {
     atomic_store_explicit(&stacks->slot->markedIn, scalanative_GC_mark_cycle(),
                           memory_order_release);
     for (SuspendedStack *it = stacks; it != NULL; it = it->next) {
-#if defined(HELIX_ONESHOT_SF)
-        if (!(it->sfs != NULL && scan != NULL && ctx != NULL &&
-              scalanative_helix_oneshot_sfs_scan(
-                  it->sfs, it->top, it->bottom, it->guardPage,
-                  resolvePageSize(), scan, ctx))) {
-            scanParkedStack(scan, ctx, it->top, it->bottom, it->guardPage,
-                            &it->managed, &it->pausedIn);
-        }
-#elif defined(PRECISE_STACK_ONESHOT)
-        if (!ps_oneshot_scan(ps_oneshot_get_by_coro(it, true, true),
-                             it->guardPage, scan, ctx)) {
-            scanParkedStack(scan, ctx, it->top, it->bottom, it->guardPage,
-                            &it->managed, &it->pausedIn);
-        }
-#else
         scanParkedStack(scan, ctx, it->top, it->bottom, it->guardPage,
                         &it->managed, &it->pausedIn);
-#endif
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
         scalanative_helix_scan_suspended_stack_roots(it->helixStackRoots, scan,
                                                      ctx);
@@ -857,24 +466,8 @@ static void scanAnchoredStacks(void **fields, GC_ScanRangeFn *scan, void *ctx) {
                           memory_order_release);
     // The first stack; a SuspendedStack is the start of its coroutine.
     for (SuspendedStack *it = slot->captured; it != NULL; it = it->next) {
-#if defined(HELIX_ONESHOT_SF)
-        if (!(it->sfs != NULL && scan != NULL && ctx != NULL &&
-              scalanative_helix_oneshot_sfs_scan(
-                  it->sfs, it->top, it->bottom, it->guardPage,
-                  resolvePageSize(), scan, ctx))) {
-            scanParkedStack(scan, ctx, it->top, it->bottom, it->guardPage,
-                            &it->managed, &it->pausedIn);
-        }
-#elif defined(PRECISE_STACK_ONESHOT)
-        if (!ps_oneshot_scan(ps_oneshot_get_by_coro(it, true, true),
-                             it->guardPage, scan, ctx)) {
-            scanParkedStack(scan, ctx, it->top, it->bottom, it->guardPage,
-                            &it->managed, &it->pausedIn);
-        }
-#else
         scanParkedStack(scan, ctx, it->top, it->bottom, it->guardPage,
                         &it->managed, &it->pausedIn);
-#endif
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
         scalanative_helix_scan_suspended_stack_roots(it->helixStackRoots, scan,
                                                      ctx);
@@ -946,9 +539,6 @@ static StackSlot *acquireSlot(void) {
 
 static void releaseSlot(StackSlot *slot) {
     lock(&slotsLock);
-#if defined(HELIX_ONESHOT_SF)
-    slot->sfs = NULL;
-#endif
     slot->bottom = freeSlots;
     freeSlots = slot;
     unlock(&slotsLock);
@@ -1063,26 +653,10 @@ static Coroutine *mapCoroutine(void) {
                                       .size = usable,
                                       .maxSize = usable};
     coroutine->slot = acquireSlot();
-#if defined(HELIX_ONESHOT_SF)
-    scalanative_helix_oneshot_register_chain_visitor(
-        helixVisitSuspendedStackChain);
-    scalanative_helix_oneshot_register_waiting_visitor(
-        helixVisitWaitingStacks);
-    coroutine->sfs = scalanative_helix_oneshot_sfs_create();
-#elif defined(PRECISE_STACK_ONESHOT)
-    (void)ps_oneshot_set(coroutine, coroutine->slot,
-                         StackSliceDelimccOneshot_Create());
-#endif
     return coroutine;
 }
 
 static void unmapCoroutine(Coroutine *coroutine) {
-#if defined(HELIX_ONESHOT_SF)
-    scalanative_helix_oneshot_sfs_destroy(coroutine->sfs);
-    coroutine->sfs = NULL;
-#elif defined(PRECISE_STACK_ONESHOT)
-    ps_oneshot_destroy_sfs(ps_oneshot_remove(coroutine));
-#endif
     releaseSlot(coroutine->slot);
     munmap(coroutine->mapping, STACK_SIZE + resolvePageSize());
 }
@@ -1737,46 +1311,6 @@ static void addRoots(Coroutine *coroutine) {
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
     slot->helixStackRoots = coroutine->helixStackRoots;
     slot->managed = coroutine->managed;
-#if defined(HELIX_ONESHOT_SF)
-    void *parkedSfs = NULL;
-    coroutine->sfsCsrAddrMask = 0U;
-    if (coroutine->sfs != NULL && coroutine->state != THREAD &&
-        coroutine->state != CREATED && top == coroutine->sp &&
-        coroutine->sp != NULL) {
-        void *returnIP = ((void **)coroutine->sp)[FRAME_PC];
-        if (scalanative_helix_oneshot_sfs_park_ex(
-                coroutine->sfs, coroutine->sp, SWITCH_FRAME,
-                coroutine->bounds.bottom, returnIP, guardPage,
-                guardPage != NULL ? resolvePageSize() : 0U,
-                &coroutine->sfsCsrAddrMask, coroutine->sfsCsrSaveAddrs,
-                coroutine->sfsOrigCsrVals)) {
-            parkedSfs = coroutine->sfs;
-        }
-    }
-    slot->sfs = parkedSfs;
-#endif
-#endif
-#if defined(PRECISE_STACK_ONESHOT)
-    {
-        StackFrameSlice *psSfs = ps_oneshot_get_by_coro(coroutine, false, false);
-        ps_oneshot_set_parked(coroutine, false);
-        if (psSfs != NULL && coroutine->state != THREAD &&
-            coroutine->state != CREATED && top == coroutine->sp &&
-            coroutine->sp != NULL) {
-            uintptr_t topSp = StackSliceDelimccOneshot_AdjustedTopSp(
-                (uintptr_t)coroutine->sp, SWITCH_FRAME,
-                (uintptr_t)coroutine->bounds.bottom);
-            uintptr_t returnIP = (uintptr_t)((void **)coroutine->sp)[FRAME_PC];
-            if (topSp != 0U && returnIP != 0U &&
-                StackSliceDelimccOneshot_Park(
-                    psSfs, topSp, (uintptr_t)coroutine->bounds.bottom, returnIP,
-                    0U, NULL, (uintptr_t)guardPage,
-                    guardPage != NULL ? resolvePageSize() : 0U, NULL, NULL,
-                    NULL) == REFMAP_OK) {
-                ps_oneshot_set_parked(coroutine, true);
-            }
-        }
-    }
 #endif
     atomic_store_explicit(&slot->waitingTop, top, memory_order_relaxed);
 }
@@ -1787,28 +1321,11 @@ static void clearWaitingSlot(Coroutine *coroutine) {
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
     coroutine->slot->helixStackRoots = NULL;
     coroutine->slot->managed = (ManagedFrames){0};
-#if defined(HELIX_ONESHOT_SF)
-    coroutine->slot->sfs = NULL;
-#endif
 #endif
 }
 
 static void removeRoots(Coroutine *coroutine) {
     clearWaitingSlot(coroutine);
-#if defined(HELIX_ONESHOT_SF)
-    scalanative_helix_oneshot_sfs_resume_ex(
-        coroutine->sfs, coroutine->sfsCsrAddrMask, coroutine->sfsCsrSaveAddrs,
-        coroutine->sfsOrigCsrVals);
-    coroutine->sfsCsrAddrMask = 0U;
-#elif defined(PRECISE_STACK_ONESHOT)
-    {
-        StackFrameSlice *psSfs = ps_oneshot_get_by_coro(coroutine, false, false);
-        ps_oneshot_set_parked(coroutine, false);
-        if (psSfs != NULL) {
-            (void)StackSliceDelimccOneshot_Resume(psSfs, NULL, 0U, NULL);
-        }
-    }
-#endif
 }
 
 // First thing a coroutine does when it gets control. The switch stored the
@@ -2152,9 +1669,6 @@ void *scalanative_continuation_oneshot_captured(Continuation *continuation,
         it->captured.helixStackRoots = it->helixStackRoots;
         it->captured.managed = it->managed;
         it->captured.pausedIn = 0;
-#if defined(HELIX_ONESHOT_SF)
-        it->captured.sfs = it->sfs;
-#endif
 #endif
         clearWaitingSlot(it);
     }
@@ -2187,20 +1701,6 @@ SWITCH_ENTRY void *scalanative_continuation_oneshot_resume(void **stacks,
     atomic_store(&top->slot->capture, 0);
     atomic_fetch_sub(&capturedCount, 1);
     FOREACH_CAPTURED(it, top) {
-#if defined(HELIX_ONESHOT_SF)
-        scalanative_helix_oneshot_sfs_resume_ex(
-            it->sfs, it->sfsCsrAddrMask, it->sfsCsrSaveAddrs,
-            it->sfsOrigCsrVals);
-        it->sfsCsrAddrMask = 0U;
-#elif defined(PRECISE_STACK_ONESHOT)
-        {
-            StackFrameSlice *psSfs = ps_oneshot_get_by_coro(it, false, false);
-            ps_oneshot_set_parked(it, false);
-            if (psSfs != NULL) {
-                (void)StackSliceDelimccOneshot_Resume(psSfs, NULL, 0U, NULL);
-            }
-        }
-#endif
         addRoots(it);
         it->captured = (SuspendedStack){0};
     }

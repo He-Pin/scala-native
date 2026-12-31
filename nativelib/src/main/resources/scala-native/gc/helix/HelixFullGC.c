@@ -462,15 +462,6 @@ static void fullUpdateAllSurvivingRefsSTW(HelixHeap *heap,
     }
     const uint8_t fullPinMask =
         (uint8_t)(HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP);
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-    HelixRoots_ResetUnrelocatedBusyFlag();
-    HelixRoots_RelocateWaitingStacksSTW(heap, HELIX_CSET_OLD);
-#endif
-    /* Safety rescue: if any StackFrameSlice failed Finish-STW relocation and
-     * pinned a CSet region, resolve peer refs before updating weak/special
-     * tables or freeing regions. */
-    helix_rescuePinnedCSetRegionsSTW(heap, HELIX_CSET_OLD, NULL,
-                                     committedCount);
     helix_updateWeakRefsAfterGroupEvacSTW(heap, fullPinMask);
     helix_updateAndPruneSpecialObjectsSTW(heap, HELIX_CSET_OLD, true,
                                           fullPinMask);
@@ -1038,13 +1029,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                     compacted++;
                     roundFreed++;
                 } else {
-                    #if defined(SCALANATIVE_HELIX_STACKFRAME)
-                    if (!HelixRoots_HasUnrelocatedBusySlice()) {
-                        helix_scrubForwardedShellsInPinnedRegionSTW(heap, i);
-                    }
-#else
                     helix_scrubForwardedShellsInPinnedRegionSTW(heap, i);
-#endif
                 }
             }
         }
@@ -1188,11 +1173,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                     if (!HelixRegion_IsPinned(&heap->regions[rIdx])) {
                         HelixHeap_FreeRegion(heap, rIdx);
                         compacted++;
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-                    } else if (!HelixRoots_HasUnrelocatedBusySlice()) {
-#else
                     } else {
-#endif
                         helix_scrubForwardedShellsInPinnedRegionSTW(heap, rIdx);
                     }
                 } else if (atomic_load_explicit(&heap->regions[rIdx].state,
@@ -1348,13 +1329,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                 HelixHeap_FreeRegion(heap, i);
                 compacted++;
             } else {
-                #if defined(SCALANATIVE_HELIX_STACKFRAME)
-                    if (!HelixRoots_HasUnrelocatedBusySlice()) {
-                        helix_scrubForwardedShellsInPinnedRegionSTW(heap, i);
-                    }
-#else
-                    helix_scrubForwardedShellsInPinnedRegionSTW(heap, i);
-#endif
+                helix_scrubForwardedShellsInPinnedRegionSTW(heap, i);
             }
         }
     }

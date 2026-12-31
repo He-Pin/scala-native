@@ -3,9 +3,6 @@
 
 #include "HelixCollectorInternal.h"
 #include "stackOverflowGuards.h"
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-#include "HelixStackFrame.h"
-#endif
 
 static void enterOldMarkWorker(HelixHeap *heap) {
     helix_mutex_lock(&heap->oldMarkPauseLock);
@@ -2124,13 +2121,7 @@ void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId) {
                 void *curHandle = (void *)atomic_load_explicit(
                     (_Atomic(uintptr_t) *)&obj->fields[0],
                     memory_order_acquire);
-                bool sfsDirty = false;
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-                sfsDirty = curHandle == cachedOldScanned &&
-                           HelixStackFrame_ConsumeDirtyForHandle(
-                               curHandle, HELIX_SF_DIRTY_OLD);
-#endif
-                if (LIKELY(curHandle == cachedOldScanned && !sfsDirty)) {
+                if (LIKELY(curHandle == cachedOldScanned)) {
                     st->trace((void **)obj->fields, helix_noopScanRange, NULL);
                     localVtSkipped++;
                     continue;
@@ -2148,10 +2139,6 @@ void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId) {
                     if (curHandle == NULL) {
                         continue;
                     }
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-                    (void)HelixStackFrame_ConsumeDirtyForHandle(
-                        curHandle, HELIX_SF_DIRTY_OLD);
-#endif
                     SpecialScanCtx sctx = {
                         .heap = heap,
                         .committed = committed,

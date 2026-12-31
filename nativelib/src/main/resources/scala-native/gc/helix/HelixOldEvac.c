@@ -3758,10 +3758,6 @@ final_mark_in_stw:;
             helixSwapCardTableWithDrainSTW(heap);
             size_t mergeCards = HelixHeap_CommittedCards(heap);
             uint64_t fgT1 = dbgFg ? Time_current_nanos() : 0ULL;
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-            HelixRoots_ResetUnrelocatedBusyFlag();
-            HelixRoots_RelocateWaitingStacksSTW(heap, HELIX_CSET_OLD);
-#endif
             // If any armed region in Group g became emergency-pinned (OOM) or
             // permanently pinned during Phase 4.2/4.3, propagate pins across
             // any 4x Logical Medium Super-Region atomically and run the
@@ -3844,39 +3840,29 @@ final_mark_in_stw:;
                         groupReclaimedTotal++;
                     } else {
                         pinnedInGroup++;
-                        bool allowScrub = true;
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-                        if (HelixRoots_HasUnrelocatedBusySlice()) {
-                            allowScrub = false;
-                        }
-#endif
-                        if (allowScrub) {
-                            if (scrubCount == scrubCap) {
-                                uint32_t newCap = scrubCap * 2U;
-                                uint32_t *grown =
-                                    (uint32_t *)HelixFootprint_Malloc(
+                        if (scrubCount == scrubCap) {
+                            uint32_t newCap = scrubCap * 2U;
+                            uint32_t *grown = (uint32_t *)HelixFootprint_Malloc(
+                                HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                                (size_t)newCap * sizeof(uint32_t));
+                            if (grown != NULL) {
+                                memcpy(grown, scrubIds,
+                                       scrubCount * sizeof(uint32_t));
+                                if (scrubIds != scrubInlineIds) {
+                                    HelixFootprint_Free(
                                         HELIX_FOOTPRINT_RUNTIME_BUFFERS,
-                                        (size_t)newCap * sizeof(uint32_t));
-                                if (grown != NULL) {
-                                    memcpy(grown, scrubIds,
-                                           scrubCount * sizeof(uint32_t));
-                                    if (scrubIds != scrubInlineIds) {
-                                        HelixFootprint_Free(
-                                            HELIX_FOOTPRINT_RUNTIME_BUFFERS,
-                                            scrubIds,
-                                            (size_t)scrubCap *
-                                                sizeof(uint32_t));
-                                    }
-                                    scrubIds = grown;
-                                    scrubCap = newCap;
+                                        scrubIds,
+                                        (size_t)scrubCap * sizeof(uint32_t));
                                 }
+                                scrubIds = grown;
+                                scrubCap = newCap;
                             }
-                            if (scrubCount < scrubCap) {
-                                scrubIds[scrubCount++] = rIdx;
-                            } else {
-                                helix_scrubForwardedShellsInPinnedRegionSTW(
-                                    heap, rIdx);
-                            }
+                        }
+                        if (scrubCount < scrubCap) {
+                            scrubIds[scrubCount++] = rIdx;
+                        } else {
+                            helix_scrubForwardedShellsInPinnedRegionSTW(heap,
+                                                                        rIdx);
                         }
                         HelixRegion_ClearCyclePinMask(
                             &heap->regions[rIdx], HELIX_CYCLE_PIN_OLD_GROUP);

@@ -12,7 +12,7 @@ private[os] final class HelixEhCompat(codegen: AbstractCodeGen) {
   private var scalanativeTakeCurrentException: ir.GlobalId = _
 
   def useTokenLandingPads: Boolean =
-    codegen.llvmPostOptStatepointEnabled
+    codegen.helixPostOptStatepointEnabled
 
   def declareTakeCurrentException(
       declare: (String, ir.TypeId, Seq[ir.TypeId], ir.AttributeListId) => ir.GlobalId
