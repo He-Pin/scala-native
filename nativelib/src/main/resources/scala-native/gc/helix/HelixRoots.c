@@ -3422,7 +3422,7 @@ static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
         if (st != HELIX_REGION_OLD ||
             atomic_load_explicit(&r->groupId, memory_order_relaxed) !=
                 ctx->filterGroupId ||
-            HelixRegion_IsPinned(r)) {
+            HelixRegion_StaysInOldGroup(r)) {
             return;
         }
     }
