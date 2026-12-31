@@ -2392,9 +2392,17 @@ NOINLINE void test_wave2b3_preclear_coalesce_16g_granularity_and_vmtags(void) {
     printf("[Test 59] Wave 2B.3 (>=16G granularity, coalesced decay, "
            "pre-clear before youngGcBlocked, macOS VM_MAKE_TAG)...\n");
 
+    // 59.0 Regions counted for the compact-heap policies (< 64 regions).
+    assert(HelixPolicy_CompactScaleRegions(63U, (size_t)256U << 10) == 63U);
+    assert(HelixPolicy_CompactScaleRegions(64U, (size_t)512U << 10) == 64U);
+    assert(HelixPolicy_CompactScaleRegions(31U, (size_t)4U << 20) == 31U);
+    assert(HelixPolicy_CompactScaleRegions(32U, (size_t)512U << 10) == 32U);
+    assert(HelixPolicy_CompactScaleRegions(32U, (size_t)1U << 20) == 64U);
+    assert(HelixPolicy_CompactScaleRegions(100U, (size_t)1U << 20) == 100U);
+
     // 59A. >= 16 GiB elastic server auto-granularity floor (<= 8,192 regions &
     //      >= 2 MiB THP alignment when minHeap >= 128 MiB) while preserving
-    //      small-initial CLI granularity (`32M..16G -> 512K`).
+    //      small-initial CLI granularity (`32M..16G -> 1M`).
 #if UINTPTR_MAX == UINT64_MAX
     assert(HelixPolicy_ChooseRegionShift((size_t)16U << 20, (size_t)16U << 20,
                                          0U) == 17U);
@@ -2409,7 +2417,7 @@ NOINLINE void test_wave2b3_preclear_coalesce_16g_granularity_and_vmtags(void) {
 #if UINTPTR_MAX == UINT64_MAX
     assert(HelixPolicy_ChooseRegionShift((size_t)32ULL << 20,
                                          (size_t)16ULL << 30,
-                                         0U) == 19U); // CLI: 512 KiB (64 init)
+                                         0U) == 20U); // CLI: 1 MiB (32 initial)
     assert(HelixPolicy_ChooseRegionShift((size_t)128ULL << 20,
                                          (size_t)16ULL << 30,
                                          0U) == 21U); // 2 MiB (8,192 regions)

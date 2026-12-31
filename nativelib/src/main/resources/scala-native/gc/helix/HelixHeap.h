@@ -2081,7 +2081,7 @@ HelixActivePool_MaxStripesFor(const HelixHeap *heap,
     // - RawPtr pool stays at 1 stripe on <= 32 MiB and expands lazily
     //   1->2->4->8;
     // - Pinned pool stays at 1 stripe on <= 32 MiB and expands lazily 1->2
-    //   (> 32 MiB, >= 64 regions) -> 4 (>= 128 MiB, >= 128 regions) under
+    //   (> 32 MiB, >= 32 regions) -> 4 (>= 128 MiB, >= 128 regions) under
     //   sustained BlobArray contention, collapsing back to 1 when unpinned.
     uint32_t maxAllowed = 1U;
     if (pool->poolClass == HELIX_POOL_CLASS_GC_COPY) {
@@ -2097,13 +2097,13 @@ HelixActivePool_MaxStripesFor(const HelixHeap *heap,
             maxAllowed = 8U;
         } else if (commBytes >= (64ULL << 20) && committed >= 128U) {
             maxAllowed = 4U;
-        } else if (commBytes > (32ULL << 20) && committed >= 64U) {
+        } else if (commBytes > (32ULL << 20) && committed >= 32U) {
             maxAllowed = 2U;
         }
     } else if (pool->poolClass == HELIX_POOL_CLASS_PINNED) {
         if (commBytes >= (128ULL << 20) && committed >= 128U) {
             maxAllowed = 4U;
-        } else if (commBytes > (32ULL << 20) && committed >= 64U) {
+        } else if (commBytes > (32ULL << 20) && committed >= 32U) {
             maxAllowed = 2U;
         }
     } else {
@@ -2113,7 +2113,7 @@ HelixActivePool_MaxStripesFor(const HelixHeap *heap,
             maxAllowed = 8U;
         } else if (commBytes >= (128ULL << 20) && committed >= 128U) {
             maxAllowed = 4U;
-        } else if (commBytes > (32ULL << 20) && committed >= 64U) {
+        } else if (commBytes > (32ULL << 20) && committed >= 32U) {
             maxAllowed = 2U;
         }
     }
