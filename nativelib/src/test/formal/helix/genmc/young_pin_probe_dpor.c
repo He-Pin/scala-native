@@ -44,13 +44,19 @@
 
 #define CSET_NONE 0U
 #define CSET_YOUNG_PINNED 3U
+#define CSET_YOUNG_PINNED_LATCHED 5U
 #define OBJ_X 1U
+
+static inline int isYoungPinnedCSet(uint32_t cs) {
+    return cs == CSET_YOUNG_PINNED || cs == CSET_YOUNG_PINNED_LATCHED;
+}
 
 static _Atomic(uint32_t) csetTableR;
 static _Atomic(uint32_t) transientPinCount;
 static _Atomic(uint32_t) youngPinLiveBits; // bit 0=X, 1=Y, 2=Z(dead), 3=W(live)
 static _Atomic(uint32_t) pinBits;          // bit 0=X, 1=Y, 2=Z(dead), 3=W(live)
 static _Atomic(uint32_t) permPinCount;
+static _Atomic(uint32_t) weakRefZ;     // WeakReference pointing to dead Z
 static _Atomic(uint32_t) oldSlot;      // Old->Young dirty-card slot
 static _Atomic(uint32_t) initStwDone;  // STW release barrier (Init-Young)
 static _Atomic(uint32_t) mutatorDone;  // Finish-Young STW join for mutator
@@ -72,7 +78,7 @@ static void *mutator_lvb_thread(void *arg) {
     if (v == OBJ_X) {
         // Inline LVB fast-path checks `csetTable[R] != CSET_NONE`.
         uint32_t cs = atomic_load_explicit(&csetTableR, memory_order_acquire);
-        if (cs == CSET_YOUNG_PINNED) {
+        if (isYoungPinnedCSet(cs)) {
 #ifndef HELIX_GENMC_BROKEN_MODEL
             atomic_fetch_or_explicit(&youngPinLiveBits, 1U << 0,
                                      memory_order_acq_rel);
@@ -99,7 +105,7 @@ static void *ffi_pinner_thread(void *arg) {
     atomic_fetch_add_explicit(&transientPinCount, 1U, memory_order_seq_cst);
     uint32_t cs = atomic_load_explicit(&csetTableR, memory_order_seq_cst);
 #endif
-    if (cs == CSET_YOUNG_PINNED) {
+    if (isYoungPinnedCSet(cs)) {
         atomic_fetch_or_explicit(&youngPinLiveBits, 1U << 1,
                                  memory_order_acq_rel);
     }
@@ -118,7 +124,7 @@ static void *ffi_finish_pinner_thread(void *arg) {
     (void)arg;
     atomic_fetch_add_explicit(&transientPinCount, 1U, memory_order_seq_cst);
     uint32_t cs = atomic_load_explicit(&csetTableR, memory_order_seq_cst);
-    if (cs == CSET_YOUNG_PINNED) {
+    if (isYoungPinnedCSet(cs)) {
         atomic_fetch_or_explicit(&youngPinLiveBits, 1U << 3,
                                  memory_order_acq_rel);
     }
@@ -140,7 +146,7 @@ static void *card_scan_worker(void *arg) {
     uint32_t v = atomic_load_explicit(&oldSlot, memory_order_acquire);
     if (v == OBJ_X) {
         uint32_t cs = atomic_load_explicit(&csetTableR, memory_order_relaxed);
-        if (cs == CSET_YOUNG_PINNED) {
+        if (isYoungPinnedCSet(cs)) {
             atomic_fetch_or_explicit(&youngPinLiveBits, 1U << 0,
                                      memory_order_acq_rel);
         }
@@ -155,6 +161,7 @@ int main(void) {
     atomic_init(&youngPinLiveBits, 1U << 3);      // W (bit 3) live via root
     atomic_init(&pinBits, (1U << 0) | (1U << 2)); // X (live) & Z (dead) pinned
     atomic_init(&permPinCount, 2U);
+    atomic_init(&weakRefZ, 1U);
     atomic_init(&oldSlot, OBJ_X); // Old->Young dirty card points to X
     atomic_init(&initStwDone, 0U);
     atomic_init(&mutatorDone, 0U);
@@ -180,7 +187,8 @@ int main(void) {
     if (atomic_load_explicit(&transientPinCount, memory_order_seq_cst) == 0U) {
         armed = 1;
     } else {
-        atomic_store_explicit(&csetTableR, CSET_NONE, memory_order_release);
+        (void)atomic_exchange_explicit(&csetTableR, CSET_NONE,
+                                       memory_order_seq_cst);
     }
 #endif
 
@@ -205,14 +213,40 @@ int main(void) {
 
     if (armed) {
         // Phase 2: Finish-Young STW races with concurrent Unmanaged FFI
-        // `pin_raw_ptr(W)` while pruning dead pin `Z` (bit 2).
+        // `pin_raw_ptr(W)` across WeakRef processing (`weakRefZ` -> dead `Z`)
+        // and `atomic_exchange(csetTableR, NONE, seq_cst)` dead-pin pruning.
         pthread_t tFin;
         pthread_create(&tFin, NULL, ffi_finish_pinner_thread, NULL);
 
-        atomic_store_explicit(&csetTableR, CSET_NONE, memory_order_seq_cst);
+        // WeakRef check for `LEAF` region `R`
+        // (`HelixHeap_IsYoungPinnedPreservedAndLatch`): if `transientPinCount >
+        // 0` preserves `weakRefZ`, MUST CAS-latch `csetTableR` (`3 -> 5`) so
+        // Finish-Young does not prune/reclaim `Z` even if `tFin` observes
+        // `NONE` and unpins before Finish-Young reads `transientPinCount`.
+        uint32_t liveAtWeak =
+            atomic_load_explicit(&youngPinLiveBits, memory_order_acquire);
+        int pinnedAtWeak =
+            (atomic_load_explicit(&csetTableR, memory_order_acquire) ==
+             CSET_YOUNG_PINNED_LATCHED);
+        if (!pinnedAtWeak && atomic_load_explicit(&transientPinCount,
+                                                  memory_order_acquire) > 0U) {
+            pinnedAtWeak = 1;
+#ifndef HELIX_GENMC_BROKEN_LEAF_WEAK_LATCH
+            uint32_t exp = CSET_YOUNG_PINNED;
+            (void)atomic_compare_exchange_strong_explicit(
+                &csetTableR, &exp, CSET_YOUNG_PINNED_LATCHED,
+                memory_order_seq_cst, memory_order_acquire);
+#endif
+        }
+        if (!pinnedAtWeak && (liveAtWeak & (1U << 2)) == 0U) {
+            atomic_store_explicit(&weakRefZ, 0U, memory_order_release);
+        }
+
+        uint32_t prevCSet = atomic_exchange_explicit(&csetTableR, CSET_NONE,
+                                                     memory_order_seq_cst);
         uint32_t trans =
             atomic_load_explicit(&transientPinCount, memory_order_seq_cst);
-        if (trans == 0U) {
+        if (prevCSet != CSET_YOUNG_PINNED_LATCHED && trans == 0U) {
             uint32_t live =
                 atomic_load_explicit(&youngPinLiveBits, memory_order_acquire);
             // 1. Object `X` was reachable at Init-Young (held by Old dirty
@@ -241,14 +275,20 @@ int main(void) {
         pthread_join(tFin, NULL);
 
         // Post-Finish-Young invariants: X, Y, and concurrently-pinned W MUST
-        // all remain pinned, and `permPinCount` MUST match `popcount(pinBits)`.
+        // all remain pinned, `permPinCount` MUST match `popcount(pinBits)`,
+        // and if `weakRefZ` was preserved, `Z` MUST NOT have been pruned!
         uint32_t finalPins =
             atomic_load_explicit(&pinBits, memory_order_acquire);
         uint32_t finalCnt =
             atomic_load_explicit(&permPinCount, memory_order_acquire);
+        uint32_t finalWeakZ =
+            atomic_load_explicit(&weakRefZ, memory_order_acquire);
         assert((finalPins & (1U << 0)) != 0U);
         assert((finalPins & (1U << 1)) != 0U);
         assert((finalPins & (1U << 3)) != 0U);
+        if (finalWeakZ != 0U) {
+            assert((finalPins & (1U << 2)) != 0U);
+        }
         assert(finalCnt == popcount4(finalPins));
     }
     return 0;

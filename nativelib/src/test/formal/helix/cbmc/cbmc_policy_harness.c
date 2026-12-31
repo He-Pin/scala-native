@@ -1583,6 +1583,60 @@ int main(void) {
     }
     assert(tenuredBy3);
 
+    // 7a-2. Probed `YOUNG_LEAF` Finish-Young bounded tenuring
+    //       (`HelixPolicy_ShouldTenureProbedYoungLeafAtFinish`):
+    //       - Never tenures during `oldActive` or when `leafPromoAge == 0`.
+    //       - Completed probe (`!wasConservativeKeep`) tenures iff
+    //         `livePinCount > 0 && curAge >= leafPromoAge` (guaranteeing a
+    //         final live probe at `curAge == leafPromoAge` before tenuring,
+    //         while unpinned/dead `livePinCount == 0` never tenures).
+    //       - Conservative-keep (`wasConservativeKeep`) grants strictly 1
+    //         bounded grace cycle (`curAge >= min(leafPromoAge + 1, 255)`).
+    uint8_t leafCurAge = nondet_uint8();
+    uint8_t leafPromoAge = nondet_uint8();
+    uint32_t leafLivePins = nondet_uint32();
+    bool leafOldActive = nondet_bool();
+    bool leafConsKeep = nondet_bool();
+    bool leafFin = HelixPolicy_ShouldTenureProbedYoungLeafAtFinish(
+        leafOldActive, leafCurAge, leafPromoAge, leafLivePins, leafConsKeep);
+    if (leafOldActive || leafPromoAge == 0U) {
+        assert(!leafFin);
+    } else if (!leafConsKeep) {
+        assert(leafFin == (leafLivePins > 0U && leafCurAge >= leafPromoAge));
+    } else {
+        uint8_t graceAge =
+            leafPromoAge < 255U ? (uint8_t)(leafPromoAge + 1U) : 255U;
+        assert(leafFin == (leafCurAge >= graceAge));
+    }
+    // Monotonicity when `livePinCount > 0`: conservative-keep tenuring always
+    // implies completed-probe tenuring at the same `(curAge, leafPromoAge)`.
+    if (leafLivePins > 0U &&
+        HelixPolicy_ShouldTenureProbedYoungLeafAtFinish(
+            leafOldActive, leafCurAge, leafPromoAge, leafLivePins, true)) {
+        assert(HelixPolicy_ShouldTenureProbedYoungLeafAtFinish(
+            leafOldActive, leafCurAge, leafPromoAge, leafLivePins, false));
+    }
+    // Bounded convergence from age 0 for any `leafPromoAge in
+    // [1..HELIX_MAX_PROMOTION_AGE]`: persistently pinned `YOUNG_LEAF` MUST
+    // tenure within <= leafPromoAge + 2 cycles.
+    uint8_t boundedLeafPromo = nondet_uint8();
+    __CPROVER_assume(boundedLeafPromo >= 1U &&
+                     boundedLeafPromo <= (uint8_t)HELIX_MAX_PROMOTION_AGE);
+    bool leafTenuredNormal = false;
+    bool leafTenuredGrace = false;
+    for (uint8_t a = 0U; a <= (uint8_t)(boundedLeafPromo + 1U); a++) {
+        if (HelixPolicy_ShouldTenureProbedYoungLeafAtFinish(
+                false, a, boundedLeafPromo, 1U, false)) {
+            leafTenuredNormal = true;
+        }
+        if (HelixPolicy_ShouldTenureProbedYoungLeafAtFinish(
+                false, a, boundedLeafPromo, 1U, true)) {
+            leafTenuredGrace = true;
+        }
+    }
+    assert(leafTenuredNormal);
+    assert(leafTenuredGrace);
+
     // 7b. Early permPinOld Old-Mark trigger: overflow-free, anti-thrash on
     //     >= 2 zero-reclaim cycles, respects oldGcActive / oldMinR suppression,
     //     strictly <= effectiveOldTrigger when active, and monotonic in both

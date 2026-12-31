@@ -3102,6 +3102,8 @@ void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
                                 uint32_t csetCount, uint32_t pinnedYoungCount) {
     heap->youngCardLimit = snapshotCards;
     heap->youngEvacWorkUnits = csetCount + pinnedYoungCount;
+    atomic_store_explicit(&heap->youngPinnedRootCursor, 0U,
+                          memory_order_release);
     atomic_store_explicit(&heap->youngCardCursor, 0, memory_order_release);
     if (tryLockDispatchForYoung(heap)) {
         HelixTaskSkewWarn skewWarn = {0};

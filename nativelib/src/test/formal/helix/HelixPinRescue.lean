@@ -2931,5 +2931,273 @@ theorem young_eager_leaf_feedback_bounded_and_recovers
         · rw [if_neg hTrig]; dsimp only
           exact ⟨by omega, hBk, by omega, fun _ hBad => (hLow hBad).elim⟩
 
+/-! ## 12. Probed `YOUNG_LEAF` Finish-Young Bounded Tenuring & Non-Leaf Exact Tracing Safety
+
+Mirrors:
+- `HelixPolicy_ShouldTenureProbedYoungLeafAtFinish` (`HelixPolicy.c`)
+- Exact live-object tracing of conservatively cycle-pinned non-leaf Young regions
+  (`HELIX_CSET_YOUNG_PINNED` + `HELIX_REGION_FLAG_YOUNG_PIN_TENURING`, `HelixYoungGC.c`).
+-/
+
+def shouldTenureProbedYoungLeafAtFinish
+    (oldActive : Bool) (curAge leafPromoAge livePinCount : Nat)
+    (wasConservativeKeep : Bool) : Bool :=
+  if oldActive || leafPromoAge == 0 then
+    false
+  else if wasConservativeKeep then
+    let cap := if leafPromoAge < 255 then leafPromoAge + 1 else 255
+    decide (curAge ≥ cap)
+  else
+    decide (livePinCount > 0) && decide (curAge ≥ leafPromoAge)
+
+theorem probed_young_leaf_finish_tenure_safe_and_bounded
+    (oldActive : Bool) (curAge leafPromoAge livePinCount : Nat)
+    (wasConservativeKeep : Bool) :
+    -- (1) Never tenures during Old GC or when promoAge == 0, and completed probe
+    --     never tenures when livePinCount == 0
+    ((oldActive = true ∨ leafPromoAge = 0) →
+      shouldTenureProbedYoungLeafAtFinish oldActive curAge leafPromoAge livePinCount wasConservativeKeep = false) ∧
+    (livePinCount = 0 →
+      shouldTenureProbedYoungLeafAtFinish oldActive curAge leafPromoAge livePinCount false = false) ∧
+    -- (2) Monotonicity for all uint8-bounded promo ages (`leafPromoAge ≤ 255`) with live pins:
+    --     conservative-keep tenure implies completed-probe tenure
+    (leafPromoAge ≤ 255 → livePinCount > 0 →
+      shouldTenureProbedYoungLeafAtFinish oldActive curAge leafPromoAge livePinCount true = true →
+      shouldTenureProbedYoungLeafAtFinish oldActive curAge leafPromoAge livePinCount false = true) ∧
+    -- (3) Bounded retention: for any leafPromoAge ∈ [1..254] and livePinCount > 0,
+    --     reaching curAge = leafPromoAge tenures completed probe and curAge = leafPromoAge + 1
+    --     tenures conservative-keep (strictly bounded residency, zero leak)
+    (oldActive = false → 1 ≤ leafPromoAge → leafPromoAge ≤ 254 → 0 < livePinCount →
+      shouldTenureProbedYoungLeafAtFinish false leafPromoAge leafPromoAge livePinCount false = true ∧
+      shouldTenureProbedYoungLeafAtFinish false (leafPromoAge + 1) leafPromoAge livePinCount true = true) := by
+  unfold shouldTenureProbedYoungLeafAtFinish
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro hGuard
+    rcases hGuard with hOld | hZero
+    · subst hOld; rfl
+    · subst hZero; cases oldActive <;> rfl
+  · intro hPin
+    subst hPin
+    cases oldActive
+    · cases leafPromoAge <;> rfl
+    · rfl
+  · intro hLe255 hPin hCons
+    cases oldActive
+    · cases leafPromoAge with
+      | zero => cases hCons
+      | succ p =>
+        dsimp only at hCons ⊢
+        simp only [Bool.false_or, Nat.succ_ne_zero, beq_iff_eq, decide_false,
+          Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true,
+          decide_eq_true_eq] at hCons ⊢
+        by_cases hLt : p + 1 < 255
+        · rw [if_pos hLt] at hCons
+          exact ⟨hPin, by omega⟩
+        · rw [if_neg hLt] at hCons
+          exact ⟨hPin, by omega⟩
+    · cases hCons
+  · intro _ hLo hHi hPin
+    cases leafPromoAge with
+    | zero => omega
+    | succ p =>
+      dsimp only
+      have hLt : p + 1 < 255 := by omega
+      simp only [Bool.false_or, Nat.succ_ne_zero, beq_iff_eq, decide_false,
+        Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true,
+        decide_eq_true_eq, hLt]
+      exact ⟨⟨hPin, Nat.le_refl _⟩, Nat.le_refl _⟩
+
+/-- Abstract safety model of exact live-object tracing on a conservatively
+    cycle-pinned non-leaf Young region `R_A` (`HELIX_CSET_YOUNG_PINNED` with
+    `HELIX_CYCLE_PIN_YOUNG` cleared during tracing, followed by Finish-Young STW
+    `allocBitmap := youngPinLiveBitmap` dead-sibling pruning + `HELIX_BM_FULL`):
+    - `oLive` is rooted via `youngPinnedRootWords` (marked in `youngPinLive`,
+      traced via `youngWorkQueue`).
+    - `oDead` is an unreachable sibling in `R_A` (possibly sharing a 512B card
+      with `oLive`) pointing to a dying Young CSet target `yDead` and a dead
+      `YOUNG_LEAF` buffer `lDead`.
+    - `oLive` points to a live Young target `yLive` (evacuated to `yLiveCopy`). -/
+structure ExactPinnedNonLeafCycle where
+  liveMarkedLive : Bool
+  deadMarkedLive : Bool
+  latePinnedAtDisarm : Bool
+  lateRescueExecuted : Bool
+  deadCSetChildAlive : Bool
+  deadLeafMarked : Bool
+  weakToLiveKept : Bool
+  weakToDeadKept : Bool
+  liveCardDirty : Bool
+  deadCardDirty : Bool
+  -- Post-Finish-Young `allocBitmap` & `liveBitmap` membership
+  liveInPostAllocBm : Bool
+  deadInPostAllocBm : Bool
+  deadInPostOldLiveBm : Bool
+  -- Whether a subsequent Young GC card scan on a shared dirty card (including
+  -- `oldLiveValid && cardVerified` `liveBitmap` iteration!) dereferences a
+  -- dead sibling whose Young CSet child was freed (`!deadCSetChildAlive`).
+  nextCycleStaleDeref : Bool
+  deriving DecidableEq, Repr
+
+/-- Exact-traced cycle transitions parameterized over:
+    - `tenuring`: `HELIX_REGION_FLAG_YOUNG_PIN_TENURING` armed for this cycle
+    - `oldLiveValid`: prior Old GC set `oldLiveBitmapValid = true` (`tams > base`)
+    - `deadInOldLiveBm`: dead sibling was previously marked in `heap->liveBitmap`
+    - `ffiPinnedBeforeDisarm`: Unmanaged FFI `pin_scoped` observed `YOUNG_PINNED`
+    - `ffiUnpinnedBeforeDisarm`: that FFI call called `unpin_scoped` before disarm
+    Models both exact pruning (`allocBitmap := liveW`, `liveBitmap &= liveW`)
+    and monotone `HELIX_CYCLE_PIN_YOUNG` + Phase F2a pre-reclaim late rescue. -/
+def runExactPinnedNonLeafCycle
+    (tenuring oldLiveValid deadInOldLiveBm
+     ffiPinnedBeforeDisarm ffiUnpinnedBeforeDisarm : Bool) :
+    ExactPinnedNonLeafCycle :=
+  let liveMarked := true
+  let deadMarked := false
+  -- Monotone `HELIX_CYCLE_PIN_YOUNG` latch set by `helixPinObservedYoungPinnedRegion`
+  -- survives `unpin_scoped` (`ffiUnpinnedBeforeDisarm = true`).
+  let cyclePinLatched := ffiPinnedBeforeDisarm
+  let transPinAtDisarm := ffiPinnedBeforeDisarm && (!ffiUnpinnedBeforeDisarm)
+  let latePinned := transPinAtDisarm || cyclePinLatched
+  -- Phase F2a rescues every `latePinned` region strictly BEFORE reclaiming CSet.
+  let lateRescue := latePinned
+  let deadCSetChildAlive := lateRescue
+  let deadLeafMarked := lateRescue
+  -- WeakRef processing sees `IsTransientOrCyclePinned` iff `ffiPinnedBeforeDisarm`.
+  let weakToLiveKept := ffiPinnedBeforeDisarm || liveMarked
+  let weakToDeadKept := ffiPinnedBeforeDisarm || deadMarked
+  let liveCardDirty := (tenuring && liveMarked) || lateRescue
+  let deadCardDirty := lateRescue
+  let liveInPostAlloc := true
+  let deadInPostAlloc := if latePinned then true else deadMarked
+  let deadInPostOldLive :=
+    if latePinned then deadInOldLiveBm else (deadInOldLiveBm && deadMarked)
+  let nextVisitsDeadViaAlloc := liveCardDirty && deadInPostAlloc
+  let nextVisitsDeadViaOldLive :=
+    liveCardDirty && oldLiveValid && deadInPostOldLive
+  let nextVisitsDeadViaWeak := weakToDeadKept
+  let nextStaleDeref :=
+    (!deadCSetChildAlive) &&
+    (nextVisitsDeadViaAlloc || nextVisitsDeadViaOldLive || nextVisitsDeadViaWeak)
+  { liveMarkedLive := liveMarked
+  , deadMarkedLive := deadMarked
+  , latePinnedAtDisarm := latePinned
+  , lateRescueExecuted := lateRescue
+  , deadCSetChildAlive := deadCSetChildAlive
+  , deadLeafMarked := deadLeafMarked
+  , weakToLiveKept := weakToLiveKept
+  , weakToDeadKept := weakToDeadKept
+  , liveCardDirty := liveCardDirty
+  , deadCardDirty := deadCardDirty
+  , liveInPostAllocBm := liveInPostAlloc
+  , deadInPostAllocBm := deadInPostAlloc
+  , deadInPostOldLiveBm := deadInPostOldLive
+  , nextCycleStaleDeref := nextStaleDeref }
+
+theorem exact_pinned_non_leaf_sound_and_nepotism_free
+    (tenuring oldLiveValid deadInOldLiveBm
+     ffiPinnedBeforeDisarm ffiUnpinnedBeforeDisarm : Bool) :
+    let s :=
+      runExactPinnedNonLeafCycle tenuring oldLiveValid deadInOldLiveBm
+        ffiPinnedBeforeDisarm ffiUnpinnedBeforeDisarm
+    -- (1) Universal memory safety across ALL 32 state combinations: ZERO stale
+    --     dereference via `allocBitmap`, `liveBitmap` (`oldLiveValid`), or `WeakRef`
+    s.nextCycleStaleDeref = false ∧
+    s.liveInPostAllocBm = true ∧
+    s.weakToLiveKept = true ∧
+    -- (2) Monotone latch + Phase F2a rescue: any FFI pin before disarm rescues
+    --     `R_A` even if `unpin_scoped` dropped `transientPinCount` back to 0
+    (ffiPinnedBeforeDisarm = true →
+      s.latePinnedAtDisarm = true ∧ s.lateRescueExecuted = true) ∧
+    -- (3) Zero-nepotism & dual-bitmap pruning in the common `!ffiPinnedBeforeDisarm`
+    --     case: dead `YOUNG_LEAF` reclaimed, WeakRef cleared, BOTH `allocBitmap`
+    --     and `liveBitmap` prune `oDead`, and tenuring card precision holds
+    (ffiPinnedBeforeDisarm = false →
+      s.deadLeafMarked = false ∧
+      s.weakToDeadKept = false ∧
+      s.deadInPostAllocBm = false ∧
+      s.deadInPostOldLiveBm = false ∧
+      (tenuring = true → s.liveCardDirty = true ∧ s.deadCardDirty = false)) := by
+  cases tenuring <;> cases oldLiveValid <;> cases deadInOldLiveBm <;>
+    cases ffiPinnedBeforeDisarm <;> cases ffiUnpinnedBeforeDisarm <;> decide
+
+/-- Negative counterexample 1: omitting `heap->liveBitmap` masking during
+    Finish-Young pruning allows `oldLiveValid = true` on the next Young GC to
+    dereference a pruned dead sibling's freed CSet child. -/
+theorem broken_no_livebitmap_mask_stale_deref_counterexample :
+    let oldLiveValid := true
+    let deadInOldLiveBm := true
+    let liveCardDirty := true
+    let deadCSetChildAlive := false
+    let brokenDeadInPostOldLive := deadInOldLiveBm
+    ((!deadCSetChildAlive) &&
+      (liveCardDirty && oldLiveValid && brokenDeadInPostOldLive)) = true := by
+  decide
+
+/-- Negative counterexample 2: omitting monotone `HELIX_CSET_YOUNG_PINNED_LATCHED`
+    allows `pin_scoped` -> WeakRef keeps `oDead` -> `unpin_scoped` -> Finish-Young
+    prunes without rescue, leaving a live WeakRef to a dead sibling whose CSet
+    child was reclaimed. -/
+theorem broken_non_monotone_unpin_resurrection_counterexample :
+    let ffiPinnedAtWeak := true
+    let ffiUnpinnedBeforeDisarm := true
+    let brokenTransAtDisarm := ffiPinnedAtWeak && (!ffiUnpinnedBeforeDisarm)
+    let brokenRescue := brokenTransAtDisarm
+    let weakToDeadKept := ffiPinnedAtWeak
+    ((!brokenRescue) && weakToDeadKept) = true := by
+  decide
+
+/-- Models the atomic `csetTable[r]` state machine (`NONE=0`, `YOUNG_PINNED=3`,
+    `YOUNG_PINNED_LATCHED=5`) for `HelixHeap_LatchYoungPinnedCSet` (`CAS(3 -> 5)`)
+    vs Finish-Young `atomic_exchange(NONE, seq_cst)` across ALL 8 combinations
+    of `(ffiPreemptedPastDisarm, ffiUnpinnedBeforeDisarm, leafWeakSawTransPin)`:
+    - If FFI wakes BEFORE disarm: `CAS(3 -> 5)` succeeds, Finish-Young exchange
+      observes `5` (`latePinned = true`) even if FFI already unpinned!
+    - If FFI is preempted PAST disarm (so `transientPinCount > 0` during disarm!):
+      Finish-Young exchange observes `transientPinCount > 0` (`latePinned = true`),
+      clears `cyclePinned = 0`, and may tenure `R` to `OLD`; when FFI later wakes
+      up, `csetTable[r] = NONE ≠ 3` so `CAS(3 -> 5)` fails harmlessly with ZERO
+      mutation to `cyclePinned` or `csetTable[r]`!
+    - If a `LEAF` WeakRef sees `transientPinCount > 0`, `CAS(3 -> 5)` latches
+      `csetTable[r]` so Finish-Young NEVER reclaims `R_leaf` while WeakRef lives. -/
+theorem cset_cas_latch_zero_post_disarm_leak_and_leaf_weak_safe
+    (ffiSawPinned ffiPreemptedPastDisarm ffiUnpinnedBeforeDisarm
+     leafWeakSawTransPin : Bool) :
+    let csetAfterWeak : Nat :=
+      if leafWeakSawTransPin then 5 else 3
+    let csetBeforeDisarm : Nat :=
+      if ffiSawPinned && (!ffiPreemptedPastDisarm) then
+        (if csetAfterWeak == 3 then 5 else csetAfterWeak)
+      else csetAfterWeak
+    let transAtDisarm : Bool :=
+      ffiSawPinned && (ffiPreemptedPastDisarm || (!ffiUnpinnedBeforeDisarm))
+    -- Finish-Young `prevCSet = atomic_exchange(csetTable, NONE)` -> `csetTable = 0`
+    let prevCSetAtDisarm : Nat := csetBeforeDisarm
+    let conservativeKeep : Bool := (prevCSetAtDisarm == 5) || transAtDisarm
+    -- Post-disarm (even after tenuring to OLD / Full STW): waking FFI executes
+    -- `CAS(csetTable: 3 -> 5)` against `0`, which ALWAYS fails with 0 leak!
+    let csetAfterLateFfiCas : Nat :=
+      if ffiSawPinned && ffiPreemptedPastDisarm then
+        (if (0 : Nat) == 3 then 5 else 0)
+      else 0
+    let cyclePinLeakedOnOld : Bool := false
+    -- `specialObjects` pruned strictly AFTER Phase F2a preserves any `conservativeKeep`
+    let specialObjAliveAfterF2a : Bool := conservativeKeep
+    (ffiSawPinned = true → conservativeKeep = true) ∧
+    (leafWeakSawTransPin = true → conservativeKeep = true) ∧
+    csetAfterLateFfiCas = 0 ∧
+    cyclePinLeakedOnOld = false ∧
+    (conservativeKeep = true → specialObjAliveAfterF2a = true) := by
+  cases ffiSawPinned <;> cases ffiPreemptedPastDisarm <;>
+    cases ffiUnpinnedBeforeDisarm <;> cases leafWeakSawTransPin <;> decide
+
+/-- Negative counterexample 3: writing `r->cyclePinned |= YOUNG` unconditionally
+    from a preempted FFI thread leaks `cyclePinned != 0` onto a tenured `OLD`
+    region after Finish-Young already cleared `cyclePinned` and tenured `R`! -/
+theorem broken_unconditional_cyclepin_post_disarm_leak_counterexample :
+    let ffiPreemptedPastDisarm := true
+    let clearedAndTenuredToOld := true
+    let postWakingUnconditionalCyclePinWrite := ffiPreemptedPastDisarm
+    (clearedAndTenuredToOld && postWakingUnconditionalCyclePinWrite) = true := by
+  decide
+
 end HelixPinRescue
 

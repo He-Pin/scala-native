@@ -654,6 +654,22 @@ bool HelixPolicy_WillPinnedRegionTenureThisStw(bool oldActive, uint8_t curAge,
                                                uint32_t permanentPinCount,
                                                bool isRawPtrRegion);
 
+// Bounded final-probe tenuring decision at Finish-Young STW for a probed
+// `HELIX_CSET_YOUNG_PINNED` `YOUNG_LEAF` region (`!vtPinned`). Init-Young STW
+// always probes unblocked `YOUNG_LEAF` regions even at `curAge >= effPromoAge`
+// so regions freed when a pinned parent region tenures to OLD are reclaimed on
+// the very next cycle instead of tenuring dead into `permPinOld`. At
+// Finish-Young STW, tenure strictly when `!oldActive` and either:
+//  - `!conservativeKeep`: a permanently-pinned object was freshly proved live
+//    (`livePinCount > 0`) at `curAge >= effPromoAge`; or
+//  - `conservativeKeep`: a racing transient pin or evac abort prevented pruning
+//    at `curAge >= effPromoAge + 1` (strictly bounded residency, zero leaks).
+bool HelixPolicy_ShouldTenureProbedYoungLeafAtFinish(bool oldActive,
+                                                     uint8_t curAge,
+                                                     uint8_t effPromoAge,
+                                                     uint32_t livePinCount,
+                                                     bool conservativeKeep);
+
 size_t HelixPolicy_ComputeStwRootWorkUnits(
     size_t actualStackBytes, size_t customBytes, size_t specialCount,
     size_t prevScanBytes, size_t prevSpecialCount, size_t maxStealable,

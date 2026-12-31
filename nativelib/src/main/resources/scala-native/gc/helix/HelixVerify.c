@@ -617,6 +617,7 @@ typedef struct VerifyGraphCtx {
     bool oldReclaimedEver;
     HelixRegionState srcState;
     bool srcIsLeaf;
+    bool srcYoungPinTenuring;
     bool checkOldToYoungCards;
     bool inExactRootSection;
     const char *seedSource;
@@ -642,6 +643,7 @@ static void verifyGraphInit(VerifyGraphCtx *gctx, HelixHeap *heap,
     gctx->oldReclaimedEver = oldReclaimedEver;
     gctx->srcState = HELIX_REGION_FREE;
     gctx->srcIsLeaf = false;
+    gctx->srcYoungPinTenuring = false;
     gctx->checkOldToYoungCards = (phase == HELIX_VERIFY_FINISH_YOUNG);
     gctx->inExactRootSection = false;
     gctx->seedSource = "none";
@@ -942,6 +944,9 @@ static void verifyEnqueueReachable(VerifyGraphCtx *gctx, Object *obj,
                        addr, headId);
         }
     }
+    // Intentionally excludes `HELIX_CSET_YOUNG_PINNED_LATCHED (5)`: latched
+    // regions are conservatively preserved at Finish-Young even when unmarked
+    // in `youngPinLiveBitmap`.
     if (gctx->phase == HELIX_VERIFY_FINISH_YOUNG &&
         heap->csetTable[rIdx] == HELIX_CSET_YOUNG_PINNED &&
         !HelixRegion_IsTransientOrCyclePinned(r, HELIX_CYCLE_PIN_YOUNG) &&
@@ -1107,7 +1112,8 @@ static void verifySlotVisitor(HelixHeap *heap, void *slot, bool isWideSlot,
         verifyFail(pName, "unupdated ref still points to forwarded 0b11 shell",
                    (uintptr_t)owner, val);
     }
-    if (gctx->checkOldToYoungCards && gctx->srcState == HELIX_REGION_OLD &&
+    if (gctx->checkOldToYoungCards &&
+        (gctx->srcState == HELIX_REGION_OLD || gctx->srcYoungPinTenuring) &&
         !gctx->srcIsLeaf && isYoungRegionState(dstSt)) {
         size_t srcCard = HelixHeap_CardIndex(heap, (uintptr_t)slot);
         bool dirty = (heap->cardTable[srcCard] != HELIX_CARD_CLEAN);
@@ -1432,7 +1438,8 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
         HELIX_REGION_FLAG_HAS_FORWARDED | HELIX_REGION_FLAG_SUPER_HEAD |
         HELIX_REGION_FLAG_SUPER_CONT | HELIX_REGION_FLAG_RAW_PTR |
         HELIX_REGION_FLAG_YOUNG_FULL_SCAN | HELIX_REGION_FLAG_NUMA_INTERLEAVED |
-        HELIX_REGION_FLAG_YOUNG_EAGER;
+        HELIX_REGION_FLAG_YOUNG_EAGER | HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN |
+        HELIX_REGION_FLAG_YOUNG_PIN_TENURING;
 
     for (uint32_t rId = 0U; rId < committed && regErr == NULL; rId++) {
         HelixRegion *r = &heap->regions[rId];
@@ -1538,6 +1545,24 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
         if ((flags & HELIX_REGION_FLAG_YOUNG_FULL_SCAN) != 0U) {
             regErr = "leaked HELIX_REGION_FLAG_YOUNG_FULL_SCAN outside Young "
                      "card scan";
+            regErrA = rId;
+            regErrB = (uintptr_t)st;
+            break;
+        }
+        if ((flags & HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN) != 0U) {
+            regErr = "leaked HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN outside "
+                     "Init-Young STW";
+            regErrA = rId;
+            regErrB = (uintptr_t)st;
+            break;
+        }
+        if ((flags & HELIX_REGION_FLAG_YOUNG_PIN_TENURING) != 0U &&
+            !(phase == HELIX_VERIFY_FINISH_YOUNG &&
+              (cset == HELIX_CSET_NONE || HelixHeap_IsYoungPinnedCSet(cset)) &&
+              (flags & HELIX_REGION_FLAG_LEAF) == 0U &&
+              isYoungRegionState(st))) {
+            regErr = "leaked HELIX_REGION_FLAG_YOUNG_PIN_TENURING outside "
+                     "Finish-Young traced non-leaf region";
             regErrA = rId;
             regErrB = (uintptr_t)st;
             break;
@@ -2803,6 +2828,8 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
         gctx.srcState = (HelixRegionState)atomic_load_explicit(
             &sr->state, memory_order_relaxed);
         gctx.srcIsLeaf = HelixRegion_HasFlag(sr, HELIX_REGION_FLAG_LEAF);
+        gctx.srcYoungPinTenuring =
+            HelixRegion_HasFlag(sr, HELIX_REGION_FLAG_YOUNG_PIN_TENURING);
         visitObjectPreciseSlotsRange(heap, obj, 0U, UINTPTR_MAX, true,
                                      HELIX_VISIT_ALL_REFS_FOR_UPDATE,
                                      verifySlotVisitor, &gctx);

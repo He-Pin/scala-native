@@ -2222,6 +2222,21 @@ bool HelixPolicy_WillPinnedRegionTenureThisStw(bool oldActive, uint8_t curAge,
     return (nextAge >= pinnedPromoAge) || (permanentPinCount > 0U);
 }
 
+bool HelixPolicy_ShouldTenureProbedYoungLeafAtFinish(bool oldActive,
+                                                     uint8_t curAge,
+                                                     uint8_t effPromoAge,
+                                                     uint32_t livePinCount,
+                                                     bool conservativeKeep) {
+    if (oldActive || effPromoAge == 0U) {
+        return false;
+    }
+    if (conservativeKeep) {
+        uint8_t cap = (effPromoAge < 255U) ? (uint8_t)(effPromoAge + 1U) : 255U;
+        return curAge >= cap;
+    }
+    return livePinCount > 0U && curAge >= effPromoAge;
+}
+
 size_t HelixPolicy_ComputeStwRootWorkUnits(
     size_t actualStackBytes, size_t customBytes, size_t specialCount,
     size_t prevScanBytes, size_t prevSpecialCount, size_t maxStealable,

@@ -1277,6 +1277,11 @@ void HelixHeap_EnsureYoungPinProbeBitmap(HelixHeap *heap) {
         HelixBitmap_Init(&heap->youngPinLiveBitmap, probeBmMem,
                          heap->granuleCount);
         commitYoungPinProbeRange(heap, 0U, heap->metadataCommittedRegions);
+        if (heap->youngPinnedRootWords == NULL) {
+            heap->youngPinnedRootWords = (uintptr_t *)HelixFootprint_Malloc(
+                HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                (size_t)HELIX_YOUNG_PINNED_ROOT_CAP * sizeof(uintptr_t));
+        }
         atomic_store_explicit(&heap->youngPinProbeReady, true,
                               memory_order_release);
     }
@@ -2591,9 +2596,15 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->metadataCommittedRegions = initRegions;
     atomic_init(&heap->youngMetadataReady, false);
     atomic_init(&heap->youngPermPinSeen, false);
+    atomic_init(&heap->youngPinnedNonLeafSeen, false);
     atomic_init(&heap->youngLeafSegregationActive, false);
     atomic_init(&heap->youngPinProbeReady, false);
     heap->youngPinLiveBitmap.words = NULL;
+    heap->youngPinnedRootWords = NULL;
+    heap->youngPinnedRootCaptureActive = false;
+    atomic_init(&heap->youngPinnedRootCount, 0U);
+    atomic_init(&heap->youngPinnedRootCursor, 0U);
+    atomic_init(&heap->youngPinnedRootOverflow, false);
     atomic_init(&heap->oldMetadataReady, false);
     atomic_init(&heap->groupRSetReadyMask, 0U);
 
@@ -3362,10 +3373,25 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     atomic_store_explicit(&heap->youngMetadataReady, false,
                           memory_order_release);
     atomic_store_explicit(&heap->youngPermPinSeen, false, memory_order_release);
+    atomic_store_explicit(&heap->youngPinnedNonLeafSeen, false,
+                          memory_order_release);
     atomic_store_explicit(&heap->youngLeafSegregationActive, false,
                           memory_order_release);
     atomic_store_explicit(&heap->youngPinProbeReady, false,
                           memory_order_release);
+    if (heap->youngPinnedRootWords != NULL) {
+        HelixFootprint_Free(
+            HELIX_FOOTPRINT_RUNTIME_BUFFERS, heap->youngPinnedRootWords,
+            (size_t)HELIX_YOUNG_PINNED_ROOT_CAP * sizeof(uintptr_t));
+        heap->youngPinnedRootWords = NULL;
+    }
+    heap->youngPinnedRootCaptureActive = false;
+    atomic_store_explicit(&heap->youngPinnedRootCount, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->youngPinnedRootCursor, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->youngPinnedRootOverflow, false,
+                          memory_order_relaxed);
     atomic_store_explicit(&heap->oldMetadataReady, false, memory_order_release);
     atomic_store_explicit(&heap->groupRSetReadyMask, 0U, memory_order_release);
 
@@ -4001,7 +4027,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                                  memory_order_relaxed) != HELIX_CSET_NONE) {
             uint8_t oldCSet = atomic_load_explicit(
                 (_Atomic(uint8_t) *)&heap->csetTable[i], memory_order_relaxed);
-            if (oldCSet == HELIX_CSET_YOUNG_PINNED &&
+            if (HelixHeap_IsYoungPinnedCSet(oldCSet) &&
                 HelixHeap_HasYoungPinProbeBitmap(heap) &&
                 heap->youngPinLiveBitmap.words != NULL) {
                 uintptr_t pBase =
@@ -4042,7 +4068,9 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_LEAF_HIT |
                                      HELIX_REGION_FLAG_HAS_FORWARDED |
                                      HELIX_REGION_FLAG_RESCUE_SCANNED |
-                                     HELIX_REGION_FLAG_YOUNG_FULL_SCAN);
+                                     HELIX_REGION_FLAG_YOUNG_FULL_SCAN |
+                                     HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN |
+                                     HELIX_REGION_FLAG_YOUNG_PIN_TENURING);
         if (atomic_load_explicit(&r->state, memory_order_relaxed) ==
             HELIX_REGION_RECLAIMING) {
             // Preserve HELIX_REGION_FLAG_PRETOUCHED if set so child-side decay
@@ -4193,6 +4221,9 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         if (heap->recycledGaps != NULL)
             liveRt += (uint64_t)((size_t)heap->recycledGapCapacity *
                                  sizeof(struct HelixRecycledGap));
+        if (heap->youngPinnedRootWords != NULL)
+            liveRt += (uint64_t)((size_t)HELIX_YOUNG_PINNED_ROOT_CAP *
+                                 sizeof(uintptr_t));
         liveRt += HelixCompressedRefs_SurvivingRadixBytes(heap);
         // All diagnostic buffers (`HelixTrace` Perfetto ring,
         // `HelixAllocProfile` table, `checkmarkInitRoots`, `stressUniqueTable`)
@@ -4203,6 +4234,13 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                               memory_order_release);
 #endif
     }
+    heap->youngPinnedRootCaptureActive = false;
+    atomic_store_explicit(&heap->youngPinnedRootCount, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->youngPinnedRootCursor, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->youngPinnedRootOverflow, false,
+                          memory_order_relaxed);
     heap->reclaimingDeferredCount = 0U;
     heap->reclaimingTransientCount = 0U;
     heap->reclaimYoungHead = HELIX_RECLAIM_LIST_END;
@@ -6801,7 +6839,9 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
         r, HELIX_REGION_FLAG_LEAF | HELIX_REGION_FLAG_LEAF_HIT |
                HELIX_REGION_FLAG_HAS_FORWARDED | HELIX_REGION_FLAG_SUPER_HEAD |
                HELIX_REGION_FLAG_SUPER_CONT | HELIX_REGION_FLAG_RAW_PTR |
-               HELIX_REGION_FLAG_YOUNG_EAGER);
+               HELIX_REGION_FLAG_YOUNG_EAGER |
+               HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN |
+               HELIX_REGION_FLAG_YOUNG_PIN_TENURING);
     if (wasYoungEager) {
         atomic_fetch_sub_explicit(&heap->youngEagerLeafRegionCount, 1U,
                                   memory_order_release);
@@ -6879,7 +6919,9 @@ void HelixHeap_DeferFreeYoungBatchSTW(HelixHeap *heap,
             r, HELIX_REGION_FLAG_LEAF | HELIX_REGION_FLAG_LEAF_HIT |
                    HELIX_REGION_FLAG_HAS_FORWARDED |
                    HELIX_REGION_FLAG_SUPER_HEAD | HELIX_REGION_FLAG_SUPER_CONT |
-                   HELIX_REGION_FLAG_RAW_PTR | HELIX_REGION_FLAG_YOUNG_EAGER);
+                   HELIX_REGION_FLAG_RAW_PTR | HELIX_REGION_FLAG_YOUNG_EAGER |
+                   HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN |
+                   HELIX_REGION_FLAG_YOUNG_PIN_TENURING);
         if (wasYoungEager) {
             youngEagerDec++;
         }
@@ -7031,7 +7073,9 @@ void HelixHeap_DeferFreeOldBatchSTW(HelixHeap *heap, const uint32_t *regionIds,
             r, HELIX_REGION_FLAG_LEAF | HELIX_REGION_FLAG_LEAF_HIT |
                    HELIX_REGION_FLAG_HAS_FORWARDED |
                    HELIX_REGION_FLAG_SUPER_HEAD | HELIX_REGION_FLAG_SUPER_CONT |
-                   HELIX_REGION_FLAG_RAW_PTR | HELIX_REGION_FLAG_YOUNG_EAGER);
+                   HELIX_REGION_FLAG_RAW_PTR | HELIX_REGION_FLAG_YOUNG_EAGER |
+                   HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN |
+                   HELIX_REGION_FLAG_YOUNG_PIN_TENURING);
         if (wasYoungEager) {
             youngEagerDec++;
         }

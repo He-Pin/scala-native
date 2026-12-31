@@ -22,6 +22,21 @@ static void helix_scanObjectConservativeFieldsEx(
     uint32_t *outYoungPinR0, uint32_t *outYoungPinR1, bool *outYoungPinOverflow,
     uint32_t *outOldPinR, bool *outOldPinOverflow, uint64_t *outScannedBytes);
 
+static inline void helixSpecialRecordYoungPinnedRootWordSTW(SpecialScanCtx *ctx,
+                                                            HelixHeap *heap,
+                                                            uintptr_t w) {
+    if (ctx->seenWords != NULL) {
+        size_t slot = ((size_t)(w >> HELIX_ALLOC_ALIGNMENT_SHIFT) ^
+                       (size_t)(w >> (HELIX_ALLOC_ALIGNMENT_SHIFT + 8U))) &
+                      (HELIX_STW_OLD_MARK_SEEN_SLOTS - 1U);
+        if (ctx->seenWords[slot] == w) {
+            return;
+        }
+        ctx->seenWords[slot] = w;
+    }
+    HelixHeap_RecordYoungPinnedRootWordSTW(heap, w);
+}
+
 static inline void helixRecordOldPinRegion(SpecialScanCtx *ctx, uint32_t rIdx) {
     if (ctx->oldPinOverflow) {
         return;
@@ -256,6 +271,10 @@ NO_SANITIZE void helix_scanSpecialConservativeRange(void *rawCtx, void *low,
             if ((atomic_load_explicit(&r->cyclePinned, memory_order_relaxed) &
                  HELIX_CYCLE_PIN_YOUNG) == 0U) {
                 HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
+            }
+            if (!isRawPtrRegion &&
+                HelixHeap_ShouldCaptureYoungPinnedRootSTW(heap, r)) {
+                helixSpecialRecordYoungPinnedRootWordSTW(ctx, heap, w);
             }
             if (UNLIKELY(isRawPtrRegion)) {
                 ctx->hitYoungGen = true;
@@ -580,6 +599,11 @@ static void helix_scanObjectConservativeFieldsEx(
                                 HelixRegion_SetCyclePinMask(
                                     wr, HELIX_CYCLE_PIN_YOUNG);
                             }
+                            if (HelixHeap_ShouldCaptureYoungPinnedRootSTW(heap,
+                                                                          wr)) {
+                                helixSpecialRecordYoungPinnedRootWordSTW(
+                                    &sctx, heap, w);
+                            }
                         }
                     } else if (!HelixRegion_IsInactiveState(wst) &&
                                UNLIKELY(HelixRegion_HasFlag(
@@ -870,6 +894,9 @@ static inline bool helixReplayCachedYoungPinSlotSTW(HelixHeap *heap,
         if ((atomic_load_explicit(&r->cyclePinned, memory_order_relaxed) &
              HELIX_CYCLE_PIN_YOUNG) == 0U) {
             HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
+        }
+        if (!HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF)) {
+            HelixRegion_SetFlag(r, HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN);
         }
         if (pinnedTenureAge > 0U) {
             HelixRegion_SetFlag(r, HELIX_REGION_FLAG_YOUNG_VT_PIN);
@@ -1272,6 +1299,31 @@ void helix_workerStwPruneSpecials(HelixHeap *heap, int workerId) {
                                    &heap->regions[rIdx], pinDomainMask)) {
                         resolved = obj;
                     }
+                } else if (UNLIKELY(csetTag == HELIX_CSET_YOUNG &&
+                                    HelixHeap_IsYoungPinnedCSet(
+                                        heap->csetTable[rIdx]))) {
+                    if (!pruneUnforwarded ||
+                        HelixHeap_IsYoungPinnedPreservedAndLatch(heap, rIdx) ||
+                        HelixBitmap_Test(
+                            &heap->youngPinLiveBitmap,
+                            HelixHeap_GranuleIndex(heap, (uintptr_t)obj))) {
+                        resolved = obj;
+                    }
+                } else if (UNLIKELY(
+                               csetTag == HELIX_CSET_YOUNG &&
+                               pruneUnforwarded &&
+                               heap->csetTable[rIdx] == HELIX_CSET_NONE &&
+                               isYoungRegionState(
+                                   (HelixRegionState)atomic_load_explicit(
+                                       &heap->regions[rIdx].state,
+                                       memory_order_relaxed)) &&
+                               atomic_load_explicit(
+                                   &heap->regions[rIdx].bitmapState,
+                                   memory_order_acquire) == HELIX_BM_FULL &&
+                               !HelixBitmap_Test(&heap->allocBitmap,
+                                                 HelixHeap_GranuleIndex(
+                                                     heap, (uintptr_t)obj)))) {
+                    resolved = NULL;
                 } else {
                     resolved = obj;
                 }
@@ -1416,6 +1468,30 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
                 }
                 // Else: unforwarded in unpinned CSet region being freed ->
                 // dead!
+            } else if (UNLIKELY(csetTag == HELIX_CSET_YOUNG &&
+                                HelixHeap_IsYoungPinnedCSet(
+                                    heap->csetTable[rIdx]))) {
+                if (!pruneUnforwarded ||
+                    HelixHeap_IsYoungPinnedPreservedAndLatch(heap, rIdx) ||
+                    HelixBitmap_Test(
+                        &heap->youngPinLiveBitmap,
+                        HelixHeap_GranuleIndex(heap, (uintptr_t)obj))) {
+                    resolved = obj;
+                }
+            } else if (UNLIKELY(csetTag == HELIX_CSET_YOUNG &&
+                                pruneUnforwarded &&
+                                heap->csetTable[rIdx] == HELIX_CSET_NONE &&
+                                isYoungRegionState(
+                                    (HelixRegionState)atomic_load_explicit(
+                                        &heap->regions[rIdx].state,
+                                        memory_order_relaxed)) &&
+                                atomic_load_explicit(
+                                    &heap->regions[rIdx].bitmapState,
+                                    memory_order_acquire) == HELIX_BM_FULL &&
+                                !HelixBitmap_Test(&heap->allocBitmap,
+                                                  HelixHeap_GranuleIndex(
+                                                      heap, (uintptr_t)obj)))) {
+                resolved = NULL;
             } else {
                 resolved = obj;
             }
@@ -1577,6 +1653,10 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
                 seenWordsPtr = seenWordsBuf;
             }
         }
+    } else if (st->filter == HELIX_ROOT_FILTER_YOUNG_ONLY && st->pinRegions &&
+               heap->youngPinnedRootCaptureActive) {
+        memset(seenWordsBuf, 0, sizeof(seenWordsBuf));
+        seenWordsPtr = seenWordsBuf;
     }
 
     const uint64_t *const groupBits =

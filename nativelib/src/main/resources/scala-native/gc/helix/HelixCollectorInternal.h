@@ -571,7 +571,7 @@ static inline INLINE void visitObjectPreciseSlotsRangeWithHeader(
                         (_Atomic(uint8_t) *)&heap->csetTable[targetR],
                         memory_order_acquire);
                     if (targetCSet == HELIX_CSET_YOUNG ||
-                        targetCSet == HELIX_CSET_YOUNG_PINNED ||
+                        HelixHeap_IsYoungPinnedCSet(targetCSet) ||
                         targetCSet == HELIX_CSET_YOUNG_EAGER_LEAF) {
                         YoungSlotCtx *yctx = (YoungSlotCtx *)ctx;
                         if (yctx != NULL && yctx->youngWeakStack != NULL) {
@@ -1151,6 +1151,9 @@ HELIX_INTERNAL void helix_rescuePinnedCSetRegionsSTW(HelixHeap *heap,
                                                      uint8_t csetTag,
                                                      const uint32_t *regionIds,
                                                      uint32_t regionCount);
+HELIX_INTERNAL void helix_rescueExplicitYoungRegionsAndFixpointSTW(
+    HelixHeap *heap, const uint32_t *regionIds, uint32_t regionCount,
+    uint32_t committedEnd);
 HELIX_INTERNAL void helix_workerStwRescuePinned(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void helix_scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
                                                                 uint32_t rIdx);

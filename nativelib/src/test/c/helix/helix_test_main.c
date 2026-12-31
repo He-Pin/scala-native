@@ -374,6 +374,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_direct_page_store_3tier_simd_and_purge},
     {"verify_policy", "test_young_eager_leaf_medium_and_humongous_reclamation",
      test_young_eager_leaf_medium_and_humongous_reclamation},
+    {"verify_policy", "test_exact_pinned_non_leaf_young_tracing",
+     test_exact_pinned_non_leaf_young_tracing},
     {"concurrency", "test_young_small_survivors_of_every_kind",
      test_young_small_survivors_of_every_kind},
     {"concurrency", "test_dead_special_cycles_and_deferred_roots",

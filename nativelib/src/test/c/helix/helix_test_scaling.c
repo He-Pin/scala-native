@@ -1322,7 +1322,13 @@ NOINLINE void test_full_stw_pin_aware_sweep_and_recycled_gaps(void) {
                           memory_order_relaxed);
     uint64_t yBefore =
         atomic_load_explicit(&helixHeap.youngGcCount, memory_order_acquire);
+    // Hold a scoped transient pin on `b2Roots[1]` (inside `b2RIdx`) so
+    // Init-Young deterministically routes `b2RIdx` through the unmaterialized
+    // `YOUNG_FULL_SCAN` (`helix_scanYoungRangePreciseSlots`) path instead of
+    // exact non-leaf `HELIX_CSET_YOUNG_PINNED` bitmap pruning (Test 150).
+    void *b2ScopedPin = scalanative_GC_pin_scoped((void *)b2Roots[1]);
     HelixCollector_CollectYoung(&helixHeap, true);
+    scalanative_GC_unpin_scoped(b2ScopedPin);
     atomic_store_explicit(&helixHeap.youngSurvivalPermille, savedSurv,
                           memory_order_relaxed);
     assert(atomic_load_explicit(&helixHeap.youngGcCount, memory_order_acquire) >

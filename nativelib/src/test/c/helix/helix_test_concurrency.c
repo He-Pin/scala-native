@@ -1256,12 +1256,17 @@ static NOINLINE uint32_t setupUnmaterializedPinnedYoungChain(
 static NOINLINE uintptr_t runCyclePinnedYoungGc1AndVerify(
     _Atomic(uintptr_t) *rootSlot, uint32_t parentRegion, uintptr_t prevChildXor,
     uint8_t *cardTableBefore1, uint8_t *cardSnapBefore1) {
-    // Keep a volatile stack reference to `parent` so Init-Young conservatively
-    // cycle-pins `parentRegion` (YOUNG -> YOUNG_SURVIVOR, age=1, NOT OLD).
+    // Keep a volatile stack reference AND scoped transient pin on `parent` so
+    // Init-Young exercises the `YOUNG_FULL_SCAN` unmaterialized single-pass
+    // path (`YOUNG -> YOUNG_SURVIVOR`, `HELIX_BM_ANCHORS_ONLY`, NOT `OLD`)
+    // rather than exact non-leaf `HELIX_CSET_YOUNG_PINNED` pruning (tested in
+    // Test 150).
     TestNode *volatile stackPinParent = (TestNode *)helixLoadRef(rootSlot);
     assert(stackPinParent != NULL);
+    void *scopedPin = scalanative_GC_pin_scoped((void *)stackPinParent);
 
     assert(HelixCollector_CollectYoung(&helixHeap, true));
+    scalanative_GC_unpin_scoped(scopedPin);
     assert(helixHeap.cardTable == cardSnapBefore1);
     assert(helixHeap.cardSnapshot == cardTableBefore1);
     assert(scalanative_GC_helix_card_table == helixHeap.cardTable);

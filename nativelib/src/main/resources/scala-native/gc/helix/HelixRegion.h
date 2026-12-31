@@ -122,6 +122,21 @@ typedef enum HelixRegionBitmapState {
 // granule-bitmap RAM; cleanly cleared on tenure (`age >= effTenure`),
 // Init-Old-Mark STW, Full-STW, or region reclamation.
 #define HELIX_REGION_FLAG_YOUNG_EAGER ((uint32_t)(1U << 14))
+// Ephemeral Init-Young STW-only flag stamped by
+// `helixReplayCachedYoungPinSlotSTW` when a dormant cached virtual thread
+// replays a pinned non-leaf Young region without scanning its stack words.
+// Immediately cleared inside the same Init-Young STW CSet loop so replayed
+// regions fall back safely to `HELIX_REGION_FLAG_YOUNG_FULL_SCAN` instead of
+// exact root-word tracing.
+#define HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN ((uint32_t)(1U << 15))
+// Ephemeral Young-GC cycle flag stamped in Init-Young STW on an exact-traced
+// non-leaf `HELIX_CSET_YOUNG_PINNED` region scheduled to tenure in-place to
+// `HELIX_REGION_OLD` at Finish-Young STW. Instructs Step 2 object tracing to
+// dirty `cardTable` strictly for live objects' cross-gen slots (leaving dead
+// sibling objects' Old cards CLEAN so tenured pinned regions do not keep dead
+// `YOUNG_LEAF` buffers falsely alive on subsequent Young GCs). Cleared inside
+// Finish-Young STW (and `ResetAfterForkChild`).
+#define HELIX_REGION_FLAG_YOUNG_PIN_TENURING ((uint32_t)(1U << 16))
 
 #define HELIX_MEDIUM_SUPER_SPAN 4U
 
