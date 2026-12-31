@@ -2959,8 +2959,8 @@ final_mark_in_stw:;
     }
     committed = HelixHeap_CommittedRegions(heap);
     // Sample dirty cards across committed non-leaf Old regions into
-    // `oldCardHotSketch` (single-threaded Phase 2; a Young pause may swap
-    // the active table meanwhile, so it is re-read per region) so chronically
+    // `oldCardHotSketch` (single-threaded Phase 2 under `gcCycleLock`, TSan
+    // race-free via `HelixSimd_SampleDirtyCardsCapped`) so chronically
     // hot-mutating Old regions carry a bounded tie-break penalty in grouping.
     // Pointer-free `OLD_LEAF` regions never contain reference fields so write
     // barriers never dirty their cards; leap directly across FREE/YOUNG/LEAF

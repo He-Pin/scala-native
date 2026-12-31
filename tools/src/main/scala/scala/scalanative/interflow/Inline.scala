@@ -7,10 +7,9 @@ import scala.scalanative.util.unreachable
 
 private[interflow] trait Inline { self: Interflow =>
   val optimizerConfig = config.compilerConfig.optimizerConfig
-  import optimizerConfig.{maxInlineDepth}
-  private val smallFunctionSize: Int = optimizerConfig.smallFunctionSize
-  private val maxCalleeSize: Int = optimizerConfig.maxCalleeSize
-  private val maxCallerSize: Int = optimizerConfig.maxCallerSize
+  import optimizerConfig.{
+    maxCalleeSize, maxCallerSize, maxInlineDepth, smallFunctionSize
+  }
 
   def shallInline(name: nir.Global.Member, args: Seq[nir.Val])(implicit
       state: State,

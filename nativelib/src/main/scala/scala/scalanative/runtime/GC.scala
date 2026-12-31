@@ -534,6 +534,10 @@ object GC {
       count: RawSize
   ): Unit = extern
 
+  /** Helix GC fused fast-path allocation + barrier-aware copy for
+   *  `Arrays.copyOf` / `copyOfRange` on reference arrays. `cls` is the RTTI of
+   *  the array class (matching `alloc_array`).
+   */
   @name("scalanative_GC_helix_alloc_array_1")
   private[runtime] def helixAllocArray1(
       cls: RawPtr,
@@ -564,11 +568,6 @@ object GC {
       length: RawSize
   ): RawPtr = extern
 
-  /** Helix GC fused fast-path allocation + barrier-aware copy for
-   *  `Arrays.copyOf` / `copyOfRange` on reference arrays. `cls` is the RTTI of
-   *  the array class (matching `alloc_array`).
-   */
-  // `cls` is the RTTI of an array class
   @name("scalanative_GC_helix_copy_of_refs")
   private[runtime] def copyOfRefs(
       cls: RawPtr,

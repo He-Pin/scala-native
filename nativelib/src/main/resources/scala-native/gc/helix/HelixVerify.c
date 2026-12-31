@@ -2686,8 +2686,8 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             }
         }
     }
-    // 5a-2. Seed exact static and global root sections (`__sn_globals`,
-    //       `runtimeClassPool`, small exact `customRoots`) BEFORE
+    // 5a-2. Seed exact static/global/dynamic root sections (`__sn_globals`,
+    //       `runtimeClassPool`, `GCHooks`, small exact `customRoots`) BEFORE
     //       conservative stack/Zone scanning so live Old objects stay verified
     //       even during co-running Young GCs in Old Phase 1 Mark.
     gctx.seedSource = "exactSection";

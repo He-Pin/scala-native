@@ -184,13 +184,23 @@ final class NirDefinitions()(using ctx: Context) {
   @tu lazy val IntrinsicsInternal_stackalloc = IntrinsicsInternalModule.requiredMethod("stackalloc")
   @tu lazy val Intrinsics_classFieldRawPtr = IntrinsicsModule.requiredMethod("classFieldRawPtr")
   @tu lazy val FieldBindingClass = requiredClass("scala.scalanative.runtime.NativeVarHandle.FieldBinding")
+  private def matchesFieldBindingSym(tpe: Type): Boolean =
+    tpe.typeSymbol == FieldBindingClass ||
+      tpe.underlyingClassRef(refinementOK = false).typeSymbol == FieldBindingClass
+
+  private def isFieldBindingParam(tpe: Type): Boolean = tpe.dealias match {
+    case OrType(t1, t2)             => isFieldBindingParam(t1) && t2.isNullType
+    case AppliedType(_, arg :: Nil) =>
+      matchesFieldBindingSym(tpe) || isFieldBindingParam(arg)
+    case other => matchesFieldBindingSym(other)
+  }
+
   private def atomicFieldUpdaterFactory(name: String): Symbol =
     AtomicFieldUpdaterFactoryModule
       .alternatives(name)
       .find { method =>
         method.info.paramInfoss.flatten match {
-          // Under -Yexplicit-nulls the Java facade's parameter is nullable
-          case List(input) => input.existsPart(_.typeSymbol == FieldBindingClass)
+          case List(input) => isFieldBindingParam(input)
           case _           => false
         }
       }
