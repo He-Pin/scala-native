@@ -20193,6 +20193,26 @@ void test_direct_buffer_pool_external_pressure_and_fast_pin(void) {
                                     memory_order_relaxed) == t0 + 100000000ULL);
         assert(atomic_load_explicit(&mc->gcCpuIntensityPermille,
                                     memory_order_acquire) < 50U);
+        // After an old cycle of a program that promotes next to nothing the
+        // ring has an entry, and that is 0. It must not be divided by.
+        {
+            uint32_t sIdx = atomic_load(&mc->consMarkRingIdx);
+            uint64_t sScan = atomic_load(&heap->oldScanRateBps);
+            uint32_t sRing[4];
+            for (uint32_t i = 0U; i < 4U; i++) {
+                sRing[i] = atomic_exchange(&mc->consMarkRingPm[i], 0U);
+            }
+            atomic_store(&mc->consMarkRingIdx, 1U);
+            atomic_store(&heap->oldScanRateBps, (uint64_t)1ULL << 30);
+            atomic_store(&mc->gcCpuIntensityPermille, 1000U);
+            HelixMemoryControl_OnGcCycleEnd(heap, true, t0, t0 + 1ULL, 1U);
+            assert(atomic_load(&mc->softMaxRegions) > 0U);
+            for (uint32_t i = 0U; i < 4U; i++) {
+                atomic_store(&mc->consMarkRingPm[i], sRing[i]);
+            }
+            atomic_store(&heap->oldScanRateBps, sScan);
+            atomic_store(&mc->consMarkRingIdx, sIdx);
+        }
         atomic_store_explicit(&mc->lastControlWallNs, sWall,
                               memory_order_relaxed);
         atomic_store_explicit(&mc->gcCpuTimeNs, sCpu, memory_order_release);

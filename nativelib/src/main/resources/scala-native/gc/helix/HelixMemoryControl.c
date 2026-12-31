@@ -3688,8 +3688,11 @@ void HelixMemoryControl_OnGcCycleEnd(HelixHeap *heap, bool isOldGc,
             atomic_load_explicit(&mc->consMarkRingPm[1], memory_order_relaxed),
             atomic_load_explicit(&mc->consMarkRingPm[2], memory_order_relaxed),
             atomic_load_explicit(&mc->consMarkRingPm[3], memory_order_relaxed));
+        // The peak is 0 as long as the program promotes less than one per mille
+        // of what an old cycle scans in the same time.
         uint64_t consFloorBps =
-            (oldScanBps <= (UINT64_MAX / (uint64_t)peakConsPm))
+            (peakConsPm == 0U ||
+             oldScanBps <= (UINT64_MAX / (uint64_t)peakConsPm))
                 ? ((oldScanBps * (uint64_t)peakConsPm) / 1000ULL)
                 : ((oldScanBps / 1000ULL) * (uint64_t)peakConsPm);
         if (consFloorBps > envPromoBps) {
