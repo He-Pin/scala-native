@@ -20105,7 +20105,10 @@ void test_direct_buffer_pool_external_pressure_and_fast_pin(void) {
     // 6. Verify sub-25 ms back-to-back Young -> Old GC completion does NOT
     //    divide Old GC CPU by a ~1.5 ms gap to create a fake >50 permille
     //    intensity spike, and accumulates the full CPU cleanly into the next
-    //    >= 25 ms observation window.
+    //    >= 25 ms observation window. Keeps other collections out while the
+    //    controller is under test. The background Old GC of step 4b may still
+    //    be on its way to its own `HelixMemoryControl_OnGcCycleEnd`.
+    quiesceBgGcBegin();
     {
         HelixMemoryController *mc = &heap->memCtrl;
         uint64_t sWall =
@@ -20122,7 +20125,14 @@ void test_direct_buffer_pool_external_pressure_and_fast_pin(void) {
             atomic_load_explicit(&mc->lastControlStallNs, memory_order_relaxed);
         uint64_t curStall = atomic_load_explicit(&heap->allocStallTotalNs,
                                                  memory_order_relaxed);
-        uint64_t t0 = 10000000000ULL;
+        // Later than the end of any real cycle, whose late report the
+        // controller then drops. One that is under way comes to its end first.
+        uint64_t t0 = Time_current_nanos() + 1000000000000ULL;
+        atomic_store_explicit(&mc->lastControlWallNs, t0, memory_order_seq_cst);
+        while (atomic_load_explicit(&mc->controlMetricsBusy,
+                                    memory_order_seq_cst)) {
+            thread_yield();
+        }
         atomic_store_explicit(&mc->lastControlWallNs, t0, memory_order_relaxed);
         atomic_store_explicit(&mc->lastControlGcCpuNs, 10000000ULL,
                               memory_order_relaxed);
@@ -20143,8 +20153,13 @@ void test_direct_buffer_pool_external_pressure_and_fast_pin(void) {
         // advances window and folds ALL 2.5 ms CPU without spiking > 50 pm.
         atomic_store_explicit(&mc->gcCpuTimeNs, 12500000ULL,
                               memory_order_release);
-        HelixMemoryControl_OnGcCycleEnd(heap, false, t0 + 99500000ULL,
-                                        t0 + 100000000ULL, 8U);
+        // A report that a background collection makes at the same time shuts
+        // this one out, so repeat it until it counts.
+        for (uint32_t i = 0U;
+             i < 100000U && atomic_load(&mc->lastControlWallNs) == t0; i++) {
+            HelixMemoryControl_OnGcCycleEnd(heap, false, t0 + 99500000ULL,
+                                            t0 + 100000000ULL, 8U);
+        }
         assert(atomic_load_explicit(&mc->lastControlWallNs,
                                     memory_order_relaxed) == t0 + 100000000ULL);
         assert(atomic_load_explicit(&mc->gcCpuIntensityPermille,
@@ -20160,6 +20175,7 @@ void test_direct_buffer_pool_external_pressure_and_fast_pin(void) {
         atomic_store_explicit(&mc->lastControlStallNs, sStall,
                               memory_order_relaxed);
     }
+    quiesceBgGcEnd();
 
     // Restore prior external state and verify full heap invariants.
     atomic_store_explicit(&heap->externalMemoryBytes, savedExt,
