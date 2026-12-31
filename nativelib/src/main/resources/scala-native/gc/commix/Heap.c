@@ -27,8 +27,6 @@
 #include "immix_commix/Synchronizer.h"
 
 #ifdef ENABLE_GC_STATS
-extern void CommixGC_FlushStatsSignalSafe(void);
-
 INLINE Stats *Heap_createMutatorStats(void) {
     char *statsFile = Settings_StatsFileName();
     if (statsFile != NULL) {
@@ -239,11 +237,6 @@ bool Heap_BeginEmergencyAllocation(Heap *heap) {
 
 bool Heap_Collect(Heap *heap, bool allowHeapGrowth, bool clearSoftReferences) {
     SpillCalleeSavedRegisters();
-#ifdef ENABLE_GC_STATS
-    if (heap->stats != NULL) {
-        Stats_InstallSignalHandlers(&CommixGC_FlushStatsSignalSafe);
-    }
-#endif
     MutatorThread *mutatorThread = currentMutatorThread;
     // Stopping the other mutators and finishing the previous sweep are part
     // of the pause.
@@ -303,16 +296,13 @@ bool Heap_Collect(Heap *heap, bool allowHeapGrowth, bool clearSoftReferences) {
                       heap->mark.currentEnd_ns);
     Phase_Nullify(heap, stats);
     Phase_StartSweep(heap);
+    // While the other mutators are stopped, a finished pause is in the file
+    Stats_WriteToFile(stats);
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     Synchronizer_release();
 #else
     MutatorThread_switchState(currentMutatorThread,
                               GC_MutatorThreadState_Managed);
-#endif
-#ifdef ENABLE_GC_STATS
-    if (stats != NULL) {
-        Stats_WriteToFile(stats);
-    }
 #endif
     WeakReferences_InvokeGCFinishedCallback();
     return true;

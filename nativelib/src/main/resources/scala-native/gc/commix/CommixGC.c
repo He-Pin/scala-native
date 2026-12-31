@@ -27,31 +27,34 @@
 #include <stdatomic.h>
 
 #ifdef ENABLE_GC_STATS
-void CommixGC_FlushStatsSignalSafe(void) {
-    Stats_WriteToFileSignalSafe(heap.stats);
-    int gcThreadCount = heap.gcThreads.count;
+static void forEachStats(void (*action)(Stats *)) {
+    action(heap.stats);
     GCThread *gcThreads = (GCThread *)heap.gcThreads.all;
-    if (gcThreads != NULL) {
-        for (int i = 0; i < gcThreadCount; i++) {
-            Stats_WriteToFileSignalSafe(gcThreads[i].stats);
-        }
+    for (int i = 0; i < heap.gcThreads.count; i++) {
+        action(gcThreads[i].stats);
+    }
+}
+
+// The events recorded since the last collection. The files are not closed,
+// other threads can still record.
+static void writeStatsAtExit(void) { forEachStats(Stats_WriteToFile); }
+
+#ifndef _WIN32
+// No write is in progress during a fork, the exit of the child would repeat it
+static void lockStatsBeforeFork(void) { forEachStats(Stats_Lock); }
+
+static void unlockStatsAfterFork(void) { forEachStats(Stats_Unlock); }
+
+// The files belong to the parent
+static void disableStatsAfterFork(void) {
+    heap.stats = NULL;
+    GCThread *gcThreads = (GCThread *)heap.gcThreads.all;
+    for (int i = 0; i < heap.gcThreads.count; i++) {
+        gcThreads[i].stats = NULL;
     }
 }
 #endif
-
-void scalanative_afterexit() {
-#ifdef ENABLE_GC_STATS
-    Stats_OnExit(heap.stats);
-
-    int gcThreadCount = heap.gcThreads.count;
-    GCThread *gcThreads = (GCThread *)heap.gcThreads.all;
-    if (gcThreads != NULL) {
-        for (int i = 0; i < gcThreadCount; i++) {
-            Stats_OnExit(gcThreads[i].stats);
-        }
-    }
 #endif
-}
 
 NOINLINE void scalanative_GC_init() {
     GC_Log_Init();
@@ -72,7 +75,12 @@ NOINLINE void scalanative_GC_init() {
     if (customRoots == NULL)
         abort();
 #ifdef ENABLE_GC_STATS
-    atexit(scalanative_afterexit);
+    atexit(writeStatsAtExit);
+#ifndef _WIN32
+    if (pthread_atfork(lockStatsBeforeFork, unlockStatsAfterFork,
+                       disableStatsAfterFork) != 0)
+        abort();
+#endif
 #endif
 }
 
