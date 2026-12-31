@@ -710,6 +710,7 @@ NOINLINE void test_dynamic_tenuring_and_adaptive_tlab(void) {
     helixHeap.maxPromotionAge = (uint8_t)HELIX_MAX_PROMOTION_AGE;
     atomic_store_explicit(&helixHeap.tenuringThreshold,
                           (uint8_t)HELIX_PROMOTION_AGE, memory_order_release);
+    HelixPolicy_TenuringAgeGuardInit(&helixHeap.tenuringAgeGuard);
 
     static _Atomic(uintptr_t) mailboxHolderRoot = 0;
     scalanative_GC_add_roots(&mailboxHolderRoot, &mailboxHolderRoot + 1);
@@ -753,9 +754,10 @@ NOINLINE void test_dynamic_tenuring_and_adaptive_tlab(void) {
     // on 256 KB regionSize, << 25% of 16 MB targetSurvBytes budget) to Old
     // `mailboxHolderRoot` alongside dead Eden garbage so overall survival EWMA
     // stays strictly < 350 permille, evacuate unpinned across 2 consecutive
-    // Young GCs (100% cohort retention, matching long-lived Old cache updates
-    // on 8-12 GB heaps), and verify tenuringThreshold snaps back down to
-    // HELIX_PROMOTION_AGE (2) strictly via cohort retention (non-vacuous).
+    // Young GCs (100% age-1->2 cohort retention, matching long-lived Old cache
+    // updates on 8-12 GB heaps), and verify tenuringThreshold snaps to 1 via
+    // the per-age age-1 retention guard (while EffectiveYoungEagerLeafTenuring
+    // still returns 2 so large pointer-free arrays keep normal Young lifetime).
     quiesceBgGcBegin();
     attachTest40StickyArrays(&mailboxHolderRoot, 1U, 4U, 81920U);
     for (int d = 0; d < 6; d++) {
@@ -784,9 +786,14 @@ NOINLINE void test_dynamic_tenuring_and_adaptive_tlab(void) {
     assert(retentionSurvEwma < 350ULL);
     uint8_t retentionSnappedThresh = atomic_load_explicit(
         &helixHeap.tenuringThreshold, memory_order_acquire);
-    assert(retentionSnappedThresh == (uint8_t)HELIX_PROMOTION_AGE);
+    assert(retentionSnappedThresh == 1U);
+    assert(HelixPolicy_EffectiveYoungEagerLeafTenuring(
+               retentionSnappedThresh, &helixHeap.tenuringAgeGuard) ==
+           (uint8_t)HELIX_PROMOTION_AGE);
     clearTest40HolderSlots(&mailboxHolderRoot, 1U, 4U);
-    // Re-climb once to exercise the >25% Survivor-budget burst drop path below.
+    // Reset age-guard hold and re-climb once so the >25% Survivor-budget burst
+    // drop path below is exercised non-vacuously.
+    HelixPolicy_TenuringAgeGuardInit(&helixHeap.tenuringAgeGuard);
     atomic_store_explicit(&helixHeap.tenuringThreshold, 5U,
                           memory_order_release);
 
@@ -831,6 +838,7 @@ NOINLINE void test_dynamic_tenuring_and_adaptive_tlab(void) {
     atomic_store(&mailboxHolderRoot, 0);
     scalanative_GC_remove_roots(&mailboxHolderRoot, &mailboxHolderRoot + 1);
     helixHeap.maxPromotionAge = savedMaxAge;
+    HelixPolicy_TenuringAgeGuardInit(&helixHeap.tenuringAgeGuard);
     atomic_store_explicit(&helixHeap.tenuringThreshold, savedThresh,
                           memory_order_release);
     scrubStackFrame();

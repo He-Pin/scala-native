@@ -1571,4 +1571,213 @@ theorem post_old_relief_c2048_witness :
     shouldProactiveYoungGrow 512 768 512 1024 0 50 false true true false = true := by
   decide
 
+/-! ## 7. Per-Age Survivor Retention Guard (`HelixPolicy_ApplyTenuringAgeGuard`)
+    Exact 1:1 mirror of `HelixTenuringAgeBucket` / `HelixTenuringAgeGuard`
+    (`HelixPolicy.c`): tracks age `1 -> 2` and age `2+ -> 3+/Old` retention
+    independently with per-cycle halving decay and `[8, 16, 32, 64, 128]`
+    hold-and-reprobe backoff while protecting `YoungEagerLeaf` tenure ages. -/
+
+def HELIX_TENURING_HOLD_INIT_NAT : Nat := 8
+def HELIX_TENURING_HOLD_MAX_NAT  : Nat := 128
+
+def thresh75Nat (x : Nat) : Nat :=
+  (x / 4) * 3 + (((x % 4) * 3 + 3) / 4)
+
+structure TenuringAgeBucket where
+  inBytes       : Nat
+  survBytes     : Nat
+  holdCycles    : Nat
+  backoffCycles : Nat
+  deriving DecidableEq, Repr
+
+structure TenuringAgeGuard where
+  age1            : TenuringAgeBucket
+  age2Plus        : TenuringAgeBucket
+  age1CappedToOne : Bool
+  deriving DecidableEq, Repr
+
+def updateTenuringAgeBucket (b : TenuringAgeBucket)
+    (sampleIn rawOut regionBytes : Nat) : TenuringAgeBucket :=
+  if b.holdCycles > 0 then
+    b
+  else
+    let inDec := b.inBytes / 2
+    let survDec := b.survBytes / 2
+    if sampleIn == 0 then
+      { b with inBytes := inDec, survBytes := survDec }
+    else
+      let sampleOut := minNat rawOut sampleIn
+      let inNew := inDec + sampleIn
+      let survNew := survDec + sampleOut
+      if decide (regionBytes > 0) && decide (inNew ≥ regionBytes) then
+        if survNew ≥ thresh75Nat inNew then
+          let rawBack := if b.backoffCycles == 0 then HELIX_TENURING_HOLD_INIT_NAT
+                         else b.backoffCycles * 2
+          let nextBack := minNat rawBack HELIX_TENURING_HOLD_MAX_NAT
+          { inBytes := 0, survBytes := 0, holdCycles := nextBack, backoffCycles := nextBack }
+        else
+          { inBytes := inNew, survBytes := survNew, holdCycles := 0, backoffCycles := 0 }
+      else
+        { b with inBytes := inNew, survBytes := survNew }
+
+def tenuringNextThresh (age1Active age2Active : Bool) (baseClamped : Nat) : Nat :=
+  if age1Active && decide (baseClamped > 1) then 1
+  else if age2Active && decide (baseClamped > 2) then 2
+  else baseClamped
+
+def applyTenuringAgeGuard (g : TenuringAgeGuard)
+    (committedEnd regionBytes maxPromotionAge curThreshold baseThreshold : Nat)
+    (partialCSet hadFallback emergencyPin : Bool)
+    (in1 in2Plus surv2 surv3Plus promotedBytes : Nat) :
+    Nat × TenuringAgeGuard :=
+  let maxPromo := minNat (maxNat maxPromotionAge 1) 8
+  let baseClamped := minNat (maxNat baseThreshold 1) maxPromo
+  let age1WasHeld := decide (g.age1.holdCycles > 0)
+  let b1Ticked := if age1WasHeld then { g.age1 with holdCycles := g.age1.holdCycles - 1 } else g.age1
+  let age2WasHeld := decide (g.age2Plus.holdCycles > 0)
+  let b2Ticked := if age2WasHeld then { g.age2Plus with holdCycles := g.age2Plus.holdCycles - 1 } else g.age2Plus
+  let cleanCycle :=
+    (!partialCSet) && (!emergencyPin) && (!hadFallback) &&
+    decide (committedEnd ≥ 64) && decide (curThreshold ≥ 2) && decide (regionBytes > 0)
+  let mixedDropToTwo := decide (curThreshold = 2) && decide (in2Plus > 0)
+  let b1Next :=
+    if cleanCycle && !mixedDropToTwo && !age1WasHeld then
+      if curThreshold == 2 then
+        updateTenuringAgeBucket b1Ticked in1 (surv2 + promotedBytes) regionBytes
+      else
+        updateTenuringAgeBucket b1Ticked in1 surv2 regionBytes
+    else
+      b1Ticked
+  let b2Next :=
+    if cleanCycle && !mixedDropToTwo && !age2WasHeld then
+      if curThreshold == 2 then
+        updateTenuringAgeBucket b2Ticked 0 0 regionBytes
+      else
+        updateTenuringAgeBucket b2Ticked in2Plus (surv3Plus + promotedBytes) regionBytes
+    else
+      b2Ticked
+  let age1Active := decide (committedEnd ≥ 64) && decide (b1Next.holdCycles > 0)
+  let age2Active := decide (committedEnd ≥ 64) && decide (b2Next.holdCycles > 0)
+  let nextThresh := tenuringNextThresh age1Active age2Active baseClamped
+  let capped1 := age1Active && decide (baseClamped > 1) && decide (nextThresh = 1)
+  (nextThresh, { age1 := b1Next, age2Plus := b2Next, age1CappedToOne := capped1 })
+
+def effectiveYoungEagerLeafTenuring (curTenuring : Nat) (g : TenuringAgeGuard) : Nat :=
+  if decide (curTenuring ≤ 1) && g.age1CappedToOne then 2 else curTenuring
+
+theorem tenuring_age_bucket_preserves_invariants
+    (b : TenuringAgeBucket) (sampleIn rawOut regionBytes : Nat)
+    (hSurv : b.survBytes ≤ b.inBytes)
+    (hHold : b.holdCycles ≤ HELIX_TENURING_HOLD_MAX_NAT)
+    (hBack : b.backoffCycles ≤ HELIX_TENURING_HOLD_MAX_NAT) :
+    let b' := updateTenuringAgeBucket b sampleIn rawOut regionBytes
+    b'.survBytes ≤ b'.inBytes ∧
+    b'.holdCycles ≤ HELIX_TENURING_HOLD_MAX_NAT ∧
+    b'.backoffCycles ≤ HELIX_TENURING_HOLD_MAX_NAT := by
+  dsimp only
+  unfold updateTenuringAgeBucket
+  have hMinMax : ∀ x, minNat x HELIX_TENURING_HOLD_MAX_NAT ≤ HELIX_TENURING_HOLD_MAX_NAT := by
+    intro x; unfold minNat; split <;> omega
+  by_cases hH : b.holdCycles > 0
+  · simp [hH, hSurv, hHold, hBack]
+  · simp only [hH, ↓reduceIte]
+    by_cases hIn0 : (sampleIn == 0) = true
+    · simp only [hIn0, ↓reduceIte]
+      exact ⟨by omega, hHold, hBack⟩
+    · simp only [hIn0, Bool.false_eq_true, ↓reduceIte]
+      have hOutLe : minNat rawOut sampleIn ≤ sampleIn := by
+        unfold minNat; split <;> omega
+      by_cases hReg : (decide (regionBytes > 0) && decide (b.inBytes / 2 + sampleIn ≥ regionBytes)) = true
+      · simp only [hReg, ↓reduceIte]
+        by_cases h75 : b.survBytes / 2 + minNat rawOut sampleIn ≥ thresh75Nat (b.inBytes / 2 + sampleIn)
+        · simp only [h75, ↓reduceIte]
+          exact ⟨by omega, hMinMax _, hMinMax _⟩
+        · simp only [h75, ↓reduceIte]
+          exact ⟨by omega, by unfold HELIX_TENURING_HOLD_MAX_NAT; omega, by unfold HELIX_TENURING_HOLD_MAX_NAT; omega⟩
+      · simp only [hReg, Bool.false_eq_true, ↓reduceIte]
+        exact ⟨by omega, hHold, hBack⟩
+
+theorem tenuring_age_guard_bounds_and_eager_protection
+    (g : TenuringAgeGuard)
+    (committedEnd regionBytes maxPromotionAge curThreshold baseThreshold : Nat)
+    (partialCSet hadFallback emergencyPin : Bool)
+    (in1 in2Plus surv2 surv3Plus promotedBytes : Nat) :
+    let res := applyTenuringAgeGuard g committedEnd regionBytes maxPromotionAge
+      curThreshold baseThreshold partialCSet hadFallback emergencyPin
+      in1 in2Plus surv2 surv3Plus promotedBytes
+    (1 ≤ res.1 ∧ res.1 ≤ minNat (maxNat maxPromotionAge 1) 8) ∧
+    (res.2.age1CappedToOne = true →
+      res.1 = 1 ∧ effectiveYoungEagerLeafTenuring res.1 res.2 = 2) ∧
+    (curThreshold = 2 → in2Plus > 0 →
+      res.2.age1.inBytes = g.age1.inBytes ∧ res.2.age1.survBytes = g.age1.survBytes ∧
+      res.2.age2Plus.inBytes = g.age2Plus.inBytes ∧ res.2.age2Plus.survBytes = g.age2Plus.survBytes) := by
+  have hMinBounds : ∀ a b, 1 ≤ a → 1 ≤ b → 1 ≤ minNat a b ∧ minNat a b ≤ b := by
+    intro a b ha hb; unfold minNat; split <;> exact ⟨by omega, by omega⟩
+  have hMaxGe1 : 1 ≤ minNat (maxNat maxPromotionAge 1) 8 := by
+    have h1 : 1 ≤ maxNat maxPromotionAge 1 := by unfold maxNat; split <;> omega
+    exact (hMinBounds _ _ h1 (by omega)).1
+  have hBaseBounds : 1 ≤ minNat (maxNat baseThreshold 1) (minNat (maxNat maxPromotionAge 1) 8) ∧
+      minNat (maxNat baseThreshold 1) (minNat (maxNat maxPromotionAge 1) 8) ≤ minNat (maxNat maxPromotionAge 1) 8 := by
+    have h1 : 1 ≤ maxNat baseThreshold 1 := by unfold maxNat; split <;> omega
+    exact hMinBounds _ _ h1 hMaxGe1
+  have hNextBounds : ∀ a1 a2 bc mp, 1 ≤ bc → bc ≤ mp →
+      1 ≤ tenuringNextThresh a1 a2 bc ∧ tenuringNextThresh a1 a2 bc ≤ mp := by
+    intro a1 a2 bc mp hGe hLe
+    unfold tenuringNextThresh
+    cases h1 : (a1 && decide (bc > 1))
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      cases h2 : (a2 && decide (bc > 2))
+      · simp only [Bool.false_eq_true, ↓reduceIte]; exact ⟨hGe, hLe⟩
+      · simp only [↓reduceIte]
+        have hBcGt2 := of_decide_eq_true ((Bool.and_eq_true _ _).mp h2).2
+        exact ⟨by omega, by omega⟩
+    · simp only [↓reduceIte]; exact ⟨by omega, by omega⟩
+  dsimp only
+  unfold applyTenuringAgeGuard
+  dsimp only
+  refine ⟨?_, ?_, ?_⟩
+  · exact hNextBounds _ _ _ _ hBaseBounds.1 hBaseBounds.2
+  · intro hCap
+    have hEq1 := of_decide_eq_true ((Bool.and_eq_true _ _).mp hCap).2
+    refine ⟨hEq1, ?_⟩
+    unfold effectiveYoungEagerLeafTenuring
+    dsimp only
+    rw [hCap, hEq1]
+    rfl
+  · intro hCur2 hIn2Pos
+    have hMix : (decide (curThreshold = 2) && decide (in2Plus > 0)) = true := by
+      rw [decide_eq_true hCur2, decide_eq_true hIn2Pos]; rfl
+    simp only [hMix, Bool.not_true, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · cases decide (g.age1.holdCycles > 0) <;> rfl
+    · cases decide (g.age1.holdCycles > 0) <;> rfl
+    · cases decide (g.age2Plus.holdCycles > 0) <;> rfl
+    · cases decide (g.age2Plus.holdCycles > 0) <;> rfl
+
+/-- Concrete witness covering BOTH gRPC streaming scenarios (600 MB `age1=50% /
+    age2+=100% -> cap 2` and default-heap `age1=86% -> cap 1 + eagerTenuring=2`),
+    the mixed drop-to-2 skip, 8..128 backoff doubling, and recovery reset. -/
+theorem tenuring_age_guard_grpc_witness :
+    let zeroB : TenuringAgeBucket := ⟨0, 0, 0, 0⟩
+    let initG : TenuringAgeGuard := ⟨zeroB, zeroB, false⟩
+    let r600 := applyTenuringAgeGuard initG 600 1048576 8 3 4 false false false
+      6291456 4194304 3145728 0 4194304
+    let rMix := applyTenuringAgeGuard r600.2 600 1048576 8 2 3 false false false
+      4194304 4194304 0 0 6291456
+    let rDef := applyTenuringAgeGuard initG 600 1048576 8 2 2 false false false
+      4194304 0 0 0 3604480
+    let b16 := updateTenuringAgeBucket ⟨0, 0, 0, 8⟩ 4194304 4194304 1048576
+    let b32 := updateTenuringAgeBucket ⟨0, 0, 0, 16⟩ 4194304 4194304 1048576
+    let b64 := updateTenuringAgeBucket ⟨0, 0, 0, 32⟩ 4194304 4194304 1048576
+    let b128 := updateTenuringAgeBucket ⟨0, 0, 0, 64⟩ 4194304 4194304 1048576
+    let bCap := updateTenuringAgeBucket ⟨0, 0, 0, 128⟩ 4194304 4194304 1048576
+    let bClr := updateTenuringAgeBucket ⟨0, 0, 0, 128⟩ 4194304 2097152 1048576
+    r600.1 = 2 ∧ r600.2.age2Plus.holdCycles = 8 ∧ r600.2.age1.holdCycles = 0 ∧
+    rMix.1 = 2 ∧ rMix.2.age1.inBytes = r600.2.age1.inBytes ∧ rMix.2.age1.holdCycles = 0 ∧
+    rDef.1 = 1 ∧ rDef.2.age1CappedToOne = true ∧
+    effectiveYoungEagerLeafTenuring rDef.1 rDef.2 = 2 ∧
+    b16.backoffCycles = 16 ∧ b32.backoffCycles = 32 ∧ b64.backoffCycles = 64 ∧
+    b128.backoffCycles = 128 ∧ bCap.backoffCycles = 128 ∧ bClr.backoffCycles = 0 := by
+  decide
+
 end HelixElasticPacing

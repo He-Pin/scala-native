@@ -1623,6 +1623,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
         }
         atomic_store_explicit(&heap->tenuringThreshold, minAge,
                               memory_order_release);
+        HelixPolicy_TenuringAgeGuardInit(&heap->tenuringAgeGuard);
     }
     helix_updateOldTriggerAfterMajorGC(heap, false);
 

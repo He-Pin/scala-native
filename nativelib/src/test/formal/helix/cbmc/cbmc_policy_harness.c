@@ -2391,6 +2391,73 @@ int main(void) {
         assert(nextT == minAge);
     }
 
+    // 5a. Per-age Survivor retention guard (`HelixPolicy_ApplyTenuringAgeGuard`
+    //     & `HelixPolicy_EffectiveYoungEagerLeafTenuring`): symbolic check up
+    //     to 128 MiB per cohort (UINT64_MAX saturation covered in [Test 157]),
+    //     bounds [1..effMaxPromo], hold/backoff <= 128, mixed curThreshold==2
+    //     skip, and YoungEagerLeaf protection on age1 cap.
+    {
+        HelixTenuringAgeGuard guard;
+        HelixPolicy_TenuringAgeGuardInit(&guard);
+        uint16_t initHold1 = (uint16_t)(nondet_uint32() & 0xFFU);
+        uint16_t initBack1 = (uint16_t)(nondet_uint32() & 0xFFU);
+        uint16_t initHold2 = (uint16_t)(nondet_uint32() & 0xFFU);
+        uint16_t initBack2 = (uint16_t)(nondet_uint32() & 0xFFU);
+#ifdef __CPROVER__
+        __CPROVER_assume(initHold1 <= HELIX_TENURING_HOLD_MAX_CYCLES);
+        __CPROVER_assume(initBack1 <= HELIX_TENURING_HOLD_MAX_CYCLES);
+        __CPROVER_assume(initHold2 <= HELIX_TENURING_HOLD_MAX_CYCLES);
+        __CPROVER_assume(initBack2 <= HELIX_TENURING_HOLD_MAX_CYCLES);
+#else
+        initHold1 = 0U;
+        initBack1 = 0U;
+        initHold2 = 0U;
+        initBack2 = 0U;
+#endif
+        guard.age1.holdCycles = initHold1;
+        guard.age1.backoffCycles = initBack1;
+        guard.age2Plus.holdCycles = initHold2;
+        guard.age2Plus.backoffCycles = initBack2;
+
+        size_t csetInAge[HELIX_MAX_PROMOTION_AGE + 1] = {0};
+        size_t in1Sz = nondet_size();
+        size_t in2Sz = nondet_size();
+#ifdef __CPROVER__
+        __CPROVER_assume(in1Sz <= ((size_t)128U << 20));
+        __CPROVER_assume(in2Sz <= ((size_t)128U << 20));
+#else
+        in1Sz = (size_t)6U << 20;
+        in2Sz = (size_t)4U << 20;
+#endif
+        csetInAge[1] = in1Sz;
+        csetInAge[2] = in2Sz;
+
+        uint8_t guardedT =
+            HelixPolicy_ApplyTenuringAgeGuard(&guard, &tIn, csetInAge, nextT);
+        assert(guardedT >= (uint8_t)HELIX_MIN_PROMOTION_AGE &&
+               guardedT <= effMaxPromo);
+        assert(guardedT <= nextT);
+        assert(guard.age1.holdCycles <= HELIX_TENURING_HOLD_MAX_CYCLES);
+        assert(guard.age1.backoffCycles <= HELIX_TENURING_HOLD_MAX_CYCLES);
+        assert(guard.age2Plus.holdCycles <= HELIX_TENURING_HOLD_MAX_CYCLES);
+        assert(guard.age2Plus.backoffCycles <= HELIX_TENURING_HOLD_MAX_CYCLES);
+        assert(guard.age1.survBytes <= guard.age1.inBytes);
+        assert(guard.age2Plus.survBytes <= guard.age2Plus.inBytes);
+        if (curT == 2U && in2Sz > 0U) {
+            assert(guard.age1.inBytes == 0ULL && guard.age1.survBytes == 0ULL);
+            assert(guard.age2Plus.inBytes == 0ULL &&
+                   guard.age2Plus.survBytes == 0ULL);
+        }
+        uint8_t effEager =
+            HelixPolicy_EffectiveYoungEagerLeafTenuring(guardedT, &guard);
+        if (guard.age1CappedToOne != 0U) {
+            assert(guardedT == 1U && nextT > 1U);
+            assert(effEager == (uint8_t)HELIX_PROMOTION_AGE);
+        } else {
+            assert(effEager == guardedT);
+        }
+    }
+
     // 5b. Scale-invariant starved-nursery Old preference & OOM escalation:
     //     ABI probe parity (14 entries), NULL safety, bounds/monotonicity,
     //     starved-nursery Old preference, no premature Full STW before fresh

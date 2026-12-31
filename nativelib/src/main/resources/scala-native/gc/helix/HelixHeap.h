@@ -971,6 +971,12 @@ typedef struct HelixHeap {
     // offset is published atomically for lock-free trigger reads.
     HelixWindowClimber youngClimber;
     _Atomic(int32_t) youngClimberOffsetPermille;
+    // Per-age Survivor retention guard (age 1 -> 2 and age 2+ -> 3+/Old),
+    // mutated exclusively in Finish-Young STW (and reset in Init/Shutdown/
+    // AfterForkChild/FullGC compact reset); `age1CappedToOne` is read inside
+    // Init-Young & Finish-Young STW so large pointer-free arrays keep normal
+    // eager-leaf tenure ages when age-1 retention drops threshold to 1.
+    HelixTenuringAgeGuard tenuringAgeGuard;
     // Optional idle periodic GC interval (`GC_HELIX_PERIODIC_GC_SEC`, 0 = off):
     // when non-zero, `oldBgThread` wakes after `periodicGcIntervalNs` since
     // `lastAnyGcEndNs` to run an idle collection and aggressively return excess

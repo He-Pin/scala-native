@@ -400,6 +400,8 @@ static const HelixTestEntry kHelixTests[] = {
     {"verify_policy",
      "test_post_old_relief_softmax_reanchor_and_fresh_young_grow",
      test_post_old_relief_softmax_reanchor_and_fresh_young_grow},
+    {"verify_policy", "test_per_age_survivor_retention_guard_and_backoff",
+     test_per_age_survivor_retention_guard_and_backoff},
     // Leaves the pacing with other survival rates, so it runs last.
     {"concurrency", "test_young_edge_queue_abort_and_shared_targets",
      test_young_edge_queue_abort_and_shared_targets},

@@ -614,5 +614,6 @@ void test_full_stw_cset_dekker_and_unmanaged_pin_exclusion(void);
 void test_weak_slot_regions_atomic_cas_concurrent_unmanaged(void);
 void test_root_filter_stays_semantics_and_raw_ptr_follow(void);
 void test_post_old_relief_softmax_reanchor_and_fresh_young_grow(void);
+void test_per_age_survivor_retention_guard_and_backoff(void);
 
 #endif // HELIX_TEST_COMMON_H

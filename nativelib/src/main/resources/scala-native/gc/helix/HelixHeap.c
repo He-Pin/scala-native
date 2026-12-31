@@ -2860,6 +2860,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->youngCleanLowSurvStreak, 0U);
     HelixPolicy_ClimberInit(&heap->youngClimber);
     atomic_init(&heap->youngClimberOffsetPermille, 0);
+    HelixPolicy_TenuringAgeGuardInit(&heap->tenuringAgeGuard);
     atomic_init(&heap->lastYoungPinnedRegions, 0U);
     atomic_init(&heap->lastYoungEmptyRegions, 0U);
     atomic_init(&heap->lastFinalMarkPinnedRegions, 0U);
@@ -3367,6 +3368,7 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     HelixPolicy_ClimberInit(&heap->youngClimber);
     atomic_store_explicit(&heap->youngClimberOffsetPermille, 0,
                           memory_order_relaxed);
+    HelixPolicy_TenuringAgeGuardInit(&heap->tenuringAgeGuard);
     HelixCompressedRefs_Shutdown(heap);
 
     // Clear lazy-metadata readiness flags with release ordering BEFORE
@@ -3993,6 +3995,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     HelixPolicy_ClimberInit(&heap->youngClimber);
     atomic_store_explicit(&heap->youngClimberOffsetPermille, 0,
                           memory_order_relaxed);
+    HelixPolicy_TenuringAgeGuardInit(&heap->tenuringAgeGuard);
 
     // Defensively release any quarantined regions (zero-malloc) before
     // resuming the forked child so no PROT_NONE/RECLAIMING region is leaked.

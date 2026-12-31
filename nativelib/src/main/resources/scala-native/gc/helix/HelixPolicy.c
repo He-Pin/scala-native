@@ -2193,6 +2193,186 @@ uint8_t HelixPolicy_ComputeNextTenuringThreshold(const HelixTenuringInput *in) {
     return nextThresh;
 }
 
+static inline uint64_t helixSatAddU64(uint64_t a, uint64_t b) {
+    return (UINT64_MAX - a < b) ? UINT64_MAX : (a + b);
+}
+
+static inline uint64_t helixThresh75U64(uint64_t x) {
+    // Exact overflow-free ceil(3 * x / 4) for `surv * 4 >= in * 3`.
+    return (x / 4ULL) * 3ULL + (((x % 4ULL) * 3ULL + 3ULL) / 4ULL);
+}
+
+static inline void helixUpdateTenuringAgeBucket(HelixTenuringAgeBucket *b,
+                                                uint64_t sampleIn,
+                                                uint64_t rawOut,
+                                                uint64_t regionBytes) {
+    // Skip updates while this bucket's hold is active (its previous trigger
+    // cleared inBytes/survBytes so re-probing after hold expiry measures fresh
+    // cycles only).
+    if (b->holdCycles > 0U) {
+        return;
+    }
+    b->inBytes >>= 1;
+    b->survBytes >>= 1;
+    if (sampleIn == 0ULL) {
+        return;
+    }
+    uint64_t sampleOut = rawOut > sampleIn ? sampleIn : rawOut;
+    b->inBytes = helixSatAddU64(b->inBytes, sampleIn);
+    b->survBytes = helixSatAddU64(b->survBytes, sampleOut);
+    if (regionBytes > 0ULL && b->inBytes >= regionBytes) {
+        if (b->survBytes >= helixThresh75U64(b->inBytes)) {
+            uint32_t nextBackoff =
+                (b->backoffCycles == 0U)
+                    ? (uint32_t)HELIX_TENURING_HOLD_INIT_CYCLES
+                    : ((uint32_t)b->backoffCycles * 2U);
+            if (nextBackoff > (uint32_t)HELIX_TENURING_HOLD_MAX_CYCLES) {
+                nextBackoff = (uint32_t)HELIX_TENURING_HOLD_MAX_CYCLES;
+            }
+            b->backoffCycles = (uint16_t)nextBackoff;
+            b->holdCycles = (uint16_t)nextBackoff;
+            b->inBytes = 0ULL;
+            b->survBytes = 0ULL;
+        } else {
+            // Re-probed or steady-state bucket is worth copying again: reset
+            // backoff so any later phase shift starts back at 8 cycles.
+            b->backoffCycles = 0U;
+        }
+    }
+}
+
+void HelixPolicy_TenuringAgeGuardInit(HelixTenuringAgeGuard *guard) {
+    if (guard == NULL) {
+        return;
+    }
+    *guard = (HelixTenuringAgeGuard){0};
+}
+
+uint8_t HelixPolicy_ApplyTenuringAgeGuard(
+    HelixTenuringAgeGuard *guard, const HelixTenuringInput *in,
+    const size_t csetSurvInputAgeBytes[HELIX_MAX_PROMOTION_AGE + 1],
+    uint8_t baseThreshold) {
+    if (guard == NULL || in == NULL) {
+        return baseThreshold;
+    }
+    uint8_t maxPromo = in->maxPromotionAge;
+    if (maxPromo < (uint8_t)HELIX_MIN_PROMOTION_AGE) {
+        maxPromo = (uint8_t)HELIX_MIN_PROMOTION_AGE;
+    }
+    if (maxPromo > (uint8_t)HELIX_MAX_PROMOTION_AGE) {
+        maxPromo = (uint8_t)HELIX_MAX_PROMOTION_AGE;
+    }
+    uint8_t nextThresh = baseThreshold;
+    if (nextThresh < (uint8_t)HELIX_MIN_PROMOTION_AGE) {
+        nextThresh = (uint8_t)HELIX_MIN_PROMOTION_AGE;
+    }
+    if (nextThresh > maxPromo) {
+        nextThresh = maxPromo;
+    }
+
+    // Tick down active hold timers unconditionally so holds always expire in
+    // bounded cycles (8..128), even while curThreshold == 1 or during partial/
+    // pinned cycles.
+    bool age1WasHeld = (guard->age1.holdCycles > 0U);
+    if (age1WasHeld) {
+        guard->age1.holdCycles--;
+    }
+    bool age2WasHeld = (guard->age2Plus.holdCycles > 0U);
+    if (age2WasHeld) {
+        guard->age2Plus.holdCycles--;
+    }
+
+    // Clean-cycle accounting gate: no partial CSet, no emergency pin, no
+    // fallback promotion, compact-scaled committed regions >= 64, and current
+    // threshold >= 2.
+    bool cleanCycle =
+        (csetSurvInputAgeBytes != NULL && in->partialYoungCSet == 0U &&
+         in->emergencyPinnedYoung == 0U && in->hadFallbackPromo == 0U &&
+         in->committedEnd >= 64U && in->curThreshold >= 2U &&
+         in->regionSize > 0U);
+    if (cleanCycle) {
+        _Static_assert(HELIX_MAX_PROMOTION_AGE == 8U,
+                       "Unrolled per-age survivor sums require "
+                       "HELIX_MAX_PROMOTION_AGE == 8");
+        uint64_t in1 = (uint64_t)csetSurvInputAgeBytes[1];
+        uint64_t in2Plus = helixSatAddU64(
+            helixSatAddU64(helixSatAddU64((uint64_t)csetSurvInputAgeBytes[2],
+                                          (uint64_t)csetSurvInputAgeBytes[3]),
+                           helixSatAddU64((uint64_t)csetSurvInputAgeBytes[4],
+                                          (uint64_t)csetSurvInputAgeBytes[5])),
+            helixSatAddU64(helixSatAddU64((uint64_t)csetSurvInputAgeBytes[6],
+                                          (uint64_t)csetSurvInputAgeBytes[7]),
+                           (uint64_t)csetSurvInputAgeBytes[8]));
+        // Right after threshold drops from > 2 to 2 (or whenever age >= 2
+        // survivors share a curThreshold == 2 CSet), `promotedBytes` mixes
+        // age-1 and age-2+ survivors: skip BOTH ledgers to avoid
+        // misattribution.
+        bool mixedDropToTwo = (in->curThreshold == 2U && in2Plus > 0ULL);
+        if (!mixedDropToTwo) {
+            uint64_t surv2 = (uint64_t)in->unpinnedSurvAgeBytes[2];
+            uint64_t surv3Plus = helixSatAddU64(
+                helixSatAddU64((uint64_t)in->unpinnedSurvAgeBytes[3],
+                               (uint64_t)in->unpinnedSurvAgeBytes[4]),
+                helixSatAddU64(
+                    helixSatAddU64((uint64_t)in->unpinnedSurvAgeBytes[5],
+                                   (uint64_t)in->unpinnedSurvAgeBytes[6]),
+                    helixSatAddU64((uint64_t)in->unpinnedSurvAgeBytes[7],
+                                   (uint64_t)in->unpinnedSurvAgeBytes[8])));
+            uint64_t promo = (uint64_t)in->promotedBytes;
+            uint64_t regBytes = (uint64_t)in->regionSize;
+
+            if (in->curThreshold == 2U) {
+                // `in2Plus == 0`: promotedBytes belongs strictly to age 1 -> 2.
+                if (!age1WasHeld) {
+                    helixUpdateTenuringAgeBucket(&guard->age1, in1,
+                                                 helixSatAddU64(surv2, promo),
+                                                 regBytes);
+                }
+                if (!age2WasHeld) {
+                    helixUpdateTenuringAgeBucket(&guard->age2Plus, 0ULL, 0ULL,
+                                                 regBytes);
+                }
+            } else {
+                // `curThreshold >= 3`: age 1 -> 2 lands strictly in
+                // `unpinnedSurvAgeBytes[2]`; age 2+ lands in
+                // `unpinnedSurvAgeBytes[3..MAX] + promotedBytes`.
+                if (!age1WasHeld) {
+                    helixUpdateTenuringAgeBucket(&guard->age1, in1, surv2,
+                                                 regBytes);
+                }
+                if (!age2WasHeld) {
+                    helixUpdateTenuringAgeBucket(
+                        &guard->age2Plus, in2Plus,
+                        helixSatAddU64(surv3Plus, promo), regBytes);
+                }
+            }
+        }
+    }
+
+    bool age1Active = (in->committedEnd >= 64U && guard->age1.holdCycles > 0U);
+    bool age2Active =
+        (in->committedEnd >= 64U && guard->age2Plus.holdCycles > 0U);
+    bool age1ForcedOne = (age1Active && nextThresh > 1U);
+    if (age1ForcedOne) {
+        nextThresh = 1U;
+    } else if (age2Active && nextThresh > 2U) {
+        nextThresh = 2U;
+    }
+
+    // Track whether the age-1 guard (not heap-filling or maxPromotionAge == 1)
+    // forced threshold to 1 so large pointer-free arrays still see 2.
+    guard->age1CappedToOne = age1ForcedOne ? 1U : 0U;
+    return nextThresh;
+}
+
+uint8_t HelixPolicy_EffectiveYoungEagerLeafTenuring(
+    uint8_t curTenuring, const HelixTenuringAgeGuard *guard) {
+    if (curTenuring <= 1U && guard != NULL && guard->age1CappedToOne != 0U) {
+        return (uint8_t)HELIX_PROMOTION_AGE;
+    }
+    return curTenuring;
+}
+
 uint8_t HelixPolicy_ComputePinnedYoungPromoAge(uint8_t tenuringThreshold,
                                                uint8_t maxPromotionAge,
                                                bool hasSuspendedStackPin) {

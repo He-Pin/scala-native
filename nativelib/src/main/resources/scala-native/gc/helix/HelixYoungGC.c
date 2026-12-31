@@ -3172,6 +3172,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
 
     uint8_t curTenuring =
         atomic_load_explicit(&heap->tenuringThreshold, memory_order_relaxed);
+    uint8_t eagerCurTenuring = HelixPolicy_EffectiveYoungEagerLeafTenuring(
+        curTenuring, &heap->tenuringAgeGuard);
     uint8_t vtPinnedPromoAge = HelixPolicy_ComputePinnedYoungPromoAge(
         curTenuring, heap->maxPromotionAge, true);
     uint8_t normalPinnedPromoAge = HelixPolicy_ComputePinnedYoungPromoAge(
@@ -3340,6 +3342,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     uint32_t youngFullScanCount = 0;
     bool partialYoungCSet = false;
     size_t csetSurvInputBytes = 0U;
+    size_t csetSurvInputAgeBytes[HELIX_MAX_PROMOTION_AGE + 1];
+    memset(csetSurvInputAgeBytes, 0, sizeof(csetSurvInputAgeBytes));
     uint64_t skippedUnpinnedSurvAge2PlusBytes = 0ULL;
     uint64_t edenAdmittedMilliR = 0ULL;
     uint64_t survAdmittedMilliR = 0ULL;
@@ -3649,6 +3653,11 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                         usedBytes, heap->regionSize, resSurvWPm);
                 if (rAge >= 1U) {
                     csetSurvInputBytes += usedBytes;
+                    uint8_t inBucket =
+                        (rAge <= (uint8_t)HELIX_MAX_PROMOTION_AGE)
+                            ? rAge
+                            : (uint8_t)HELIX_MAX_PROMOTION_AGE;
+                    csetSurvInputAgeBytes[inBucket] += usedBytes;
                 }
             }
             csetCount++;
@@ -3747,7 +3756,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 uint32_t initEagerSurvPm = atomic_load_explicit(
                     &heap->youngEagerLeafSurvPermille, memory_order_relaxed);
                 if (HelixPolicy_ShouldTenureYoungEagerLeaf(
-                        nextAge, curTenuring, initEagerSurvPm,
+                        nextAge, eagerCurTenuring, initEagerSurvPm,
                         HelixPolicy_CompactScaleRegions(committed,
                                                         heap->regionSize))) {
                     uint64_t tenuredBytes =
@@ -4947,7 +4956,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                     uint8_t ageNow =
                         atomic_load_explicit(&head->age, memory_order_relaxed);
                     if (HelixPolicy_ShouldTenureYoungEagerLeaf(
-                            ageNow, curTenuring, eagerSurvPm,
+                            ageNow, eagerCurTenuring, eagerSurvPm,
                             HelixPolicy_CompactScaleRegions(
                                 committedEnd, heap->regionSize))) {
                         uint64_t tenuredBytes =
@@ -5230,23 +5239,34 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                               nextSurvRetPeak, memory_order_relaxed);
     }
 
-    // Dynamic Tenuring Threshold (age HELIX_PROMOTION_AGE..maxPromotionAge):
-    // - Stay at or above HELIX_PROMOTION_AGE (2) so freshly allocated age-0
-    //   Eden objects pass through the 2-step generational filter instead of
-    //   dumping directly into Old on GC #1. The exception is a heap being
-    //   filled (survival >= 90% and the aged cohort survived as well): the
-    //   filter finds nothing there, so objects go to Old on their first copy.
-    // - On ultra-small/compact heaps (< 64 committed regions), high-survival
-    //   graph-building workloads (youngSurvivalPermille >= 350), or
-    //   high-retention Survivor cohorts (>= 75% of >= 1 region of aged
-    //   Survivors survive to the next age/promotion, e.g. long-lived Old cache
-    //   updates on 8-12 GB heaps), stay at HELIX_PROMOTION_AGE (2) to prevent
-    //   4x redundant Survivor copying amplification.
-    // - On ephemeral medium-lived workloads (>= 64 regions, survival < 35%,
-    //   cohort retention < 75%, e.g. Pekko Actor mailboxes / virtual threads),
-    //   smoothly climb +1/cycle up to maxPromotionAge (8) while Survivor volume
-    //   stays within 25% of non-Old capacity, dropping immediately back to
-    //   HELIX_PROMOTION_AGE when Survivor pressure or retention rises.
+    // Dynamic Tenuring Threshold (age 1..maxPromotionAge):
+    // - By default stay at or above HELIX_PROMOTION_AGE (2) so freshly
+    //   allocated age-0 Eden objects pass through the 2-step generational
+    //   filter instead of dumping directly into Old on GC #1. Two regimes
+    //   lower the threshold to 1 on >= 64 compact-scale heaps:
+    //   (a) Heap filling (survival >= 90% and the aged cohort survived as
+    //       well): the filter finds nothing there, so objects go straight to
+    //       Old until survival drops.
+    //   (b) Per-age Survivor retention guard
+    //   (`HelixPolicy_ApplyTenuringAgeGuard`):
+    //       tracks age 1 -> 2 and age 2+ -> 3+/Old retention separately with
+    //       per-cycle halving decay so high age-1 mortality cannot hide
+    //       near-100% age-2+ survival. When >= 1 region of age 2+ survives at
+    //       >= 75%, cap threshold to 2; when >= 1 region of age 1 -> 2
+    //       survives at >= 75%, lower threshold to 1 (while passing 2 to
+    //       `HelixPolicy_ComputeYoungEagerLeafTenureAge` so large pointer-free
+    //       arrays keep their normal Young lifetime). Each cap holds for 8
+    //       cycles, re-probes, doubles up to 128 cycles if still sticky, and
+    //       resets to 0 once copying becomes worthwhile again.
+    // - On ultra-small/compact heaps (< 64 compact-scale committed regions),
+    //   high-survival graph-building workloads (youngSurvivalPermille >= 350),
+    //   or high pooled Survivor retention (>= 75% of >= 1 region), stay at
+    //   HELIX_PROMOTION_AGE (2) to prevent redundant Survivor copying.
+    // - On ephemeral medium-lived workloads (>= 64 compact-scale regions,
+    //   survival < 35%, retention < 75% in both buckets), smoothly climb
+    //   +1/cycle up to maxPromotionAge (8) while Survivor volume stays within
+    //   25% of non-Old capacity, dropping immediately when pressure or per-age
+    //   retention rises.
     {
         HelixTenuringInput tIn = {0};
         _Static_assert(sizeof(tIn.survAgeBytes) == sizeof(survAgeBytes) &&
@@ -5281,7 +5301,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         memcpy(tIn.unpinnedSurvAgeBytes, unpinnedSurvAgeBytes,
                sizeof(tIn.unpinnedSurvAgeBytes));
         memcpy(tIn.survAgeRegions, survAgeRegions, sizeof(tIn.survAgeRegions));
-        uint8_t nextThresh = HelixPolicy_ComputeNextTenuringThreshold(&tIn);
+        uint8_t baseThresh = HelixPolicy_ComputeNextTenuringThreshold(&tIn);
+        uint8_t nextThresh = HelixPolicy_ApplyTenuringAgeGuard(
+            &heap->tenuringAgeGuard, &tIn, csetSurvInputAgeBytes, baseThresh);
         if (UNLIKELY(
                 atomic_load_explicit(&heap->stressMode, memory_order_relaxed) ==
                 (uint8_t)HELIX_STRESS_AGGRESSIVE) &&
@@ -5291,6 +5313,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 osc = tIn.maxPromotionAge;
             }
             nextThresh = osc;
+            if (nextThresh != 1U) {
+                heap->tenuringAgeGuard.age1CappedToOne = 0U;
+            }
         }
         atomic_store_explicit(&heap->tenuringThreshold, nextThresh,
                               memory_order_release);

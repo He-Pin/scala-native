@@ -24351,3 +24351,276 @@ void test_post_old_relief_softmax_reanchor_and_fresh_young_grow(void) {
            "sub-window advance, Rule-1 preservation & non-vacuous fresh-window "
            "proactive Young grow OK)\n");
 }
+
+// =============================================================================
+// [Test 157] Per-age Survivor retention guard (age 1->2 & age 2+->3+/Old),
+// exponential hold/re-probe backoff [8..128], mixed drop-to-2 skip, and large
+// pointer-free YoungEagerLeaf tenure protection
+// =============================================================================
+void test_per_age_survivor_retention_guard_and_backoff(void) {
+    printf("[Test 157] Per-age Survivor retention guard, backoff & "
+           "YoungEagerLeaf protection...\n");
+    const size_t MB = (size_t)1U << 20;
+    HelixTenuringAgeGuard g;
+    HelixTenuringInput tIn;
+    size_t inAge[HELIX_MAX_PROMOTION_AGE + 1];
+
+    // 1. High age-1 mortality (50%) masking near-100% age-2+ survival (600 MB
+    //    gRPC streaming scenario): pooled ComputeNextTenuringThreshold sees
+    //    70% (< 75%) and climbs 3 -> 4, while age2Plus guard catches 100% >=
+    //    75% and caps threshold to 2 for 8 cycles.
+    HelixPolicy_TenuringAgeGuardInit(&g);
+    memset(&tIn, 0, sizeof(tIn));
+    memset(inAge, 0, sizeof(inAge));
+    tIn.committedEnd = 600U;
+    tIn.regionSize = MB;
+    tIn.nonOldRegions = 256U;
+    tIn.maxPromotionAge = HELIX_MAX_PROMOTION_AGE;
+    tIn.curThreshold = 3U;
+    tIn.youngSurvivalPermille = 150U;
+    inAge[1] = 6U * MB;
+    inAge[2] = 4U * MB;
+    tIn.csetSurvInputBytes = 10U * MB;
+    tIn.unpinnedSurvAgeBytes[2] = 3U * MB; // 50% age 1->2
+    tIn.promotedBytes = 4U * MB;           // 100% age 2+->Old
+    uint8_t base = HelixPolicy_ComputeNextTenuringThreshold(&tIn);
+    assert(base == 4U); // Pooled 7/10 = 70% < 75%, would climb to 4!
+    uint8_t res = HelixPolicy_ApplyTenuringAgeGuard(&g, &tIn, inAge, base);
+    assert(res == 2U);
+    assert(g.age2Plus.holdCycles == 8U);
+    assert(g.age2Plus.backoffCycles == 8U);
+    assert(g.age2Plus.inBytes == 0ULL && g.age2Plus.survBytes == 0ULL);
+    assert(g.age1.holdCycles == 0U && g.age1.backoffCycles == 0U);
+    assert(g.age1.inBytes == 6U * MB && g.age1.survBytes == 3U * MB);
+    assert(g.age1CappedToOne == 0U);
+
+    // 2. Transition cycle right after dropping to 2 (`curThreshold == 2` with
+    //    leftover `inAge[2] > 0`): `promotedBytes` mixes age 1 and age 2+, so
+    //    BOTH ledgers must skip accounting (not even halving pre-existing
+    //    age1/age2Plus bytes or falsely tripping age1 even when
+    //    `promotedBytes > inAge[1]`).
+    tIn.curThreshold = 2U;
+    inAge[1] = 4U * MB;
+    inAge[2] = 4U * MB;
+    tIn.csetSurvInputBytes = 8U * MB;
+    tIn.unpinnedSurvAgeBytes[2] = 0U;
+    tIn.promotedBytes = 6U * MB; // 6 MB > 4 MB age1! Must NOT trip age1!
+    uint64_t savedAge1In = g.age1.inBytes;
+    uint64_t savedAge1Surv = g.age1.survBytes;
+    res = HelixPolicy_ApplyTenuringAgeGuard(&g, &tIn, inAge, 3U);
+    assert(res == 2U); // Held by age2Plus (hold 8 -> 7)
+    assert(g.age2Plus.holdCycles == 7U);
+    assert(g.age1.inBytes == savedAge1In && g.age1.survBytes == savedAge1Surv);
+    assert(g.age1.holdCycles == 0U);
+    // Also verify mixed drop-to-2 preserves non-zero pre-existing `age2Plus`
+    // bytes without halving when neither bucket is held.
+    {
+        HelixTenuringAgeGuard gMix;
+        HelixPolicy_TenuringAgeGuardInit(&gMix);
+        gMix.age1.inBytes = 2U * MB;
+        gMix.age1.survBytes = 1U * MB;
+        gMix.age2Plus.inBytes = 2U * MB;
+        gMix.age2Plus.survBytes = 1U * MB;
+        uint8_t mixRes =
+            HelixPolicy_ApplyTenuringAgeGuard(&gMix, &tIn, inAge, 3U);
+        assert(mixRes == 3U);
+        assert(gMix.age1.inBytes == 2U * MB && gMix.age1.survBytes == 1U * MB);
+        assert(gMix.age2Plus.inBytes == 2U * MB &&
+               gMix.age2Plus.survBytes == 1U * MB);
+        assert(gMix.age1.holdCycles == 0U && gMix.age2Plus.holdCycles == 0U);
+    }
+
+    // 3. Remaining 6 held cycles (cycles 3..8 at thresh=2, `inAge[2] == 0`,
+    //    age1 at 50%): hold ticks 7 -> 6 -> 5 -> 4 -> 3 -> 2 -> 1 -> 0.
+    //    On the 8th cycle (hold 1 -> 0), cap releases to re-probe (`res == 3`).
+    inAge[1] = 4U * MB;
+    inAge[2] = 0U;
+    tIn.csetSurvInputBytes = 4U * MB;
+    tIn.promotedBytes = 2U * MB; // 50% age 1 -> Old
+    for (int step = 0; step < 6; step++) {
+        res = HelixPolicy_ApplyTenuringAgeGuard(&g, &tIn, inAge, 3U);
+        assert(res == 2U);
+        assert(g.age2Plus.holdCycles == (uint16_t)(6 - step));
+    }
+    // 8th held cycle completes -> hold reaches 0 -> release cap!
+    res = HelixPolicy_ApplyTenuringAgeGuard(&g, &tIn, inAge, 3U);
+    assert(res == 3U);
+    assert(g.age2Plus.holdCycles == 0U);
+    assert(g.age2Plus.backoffCycles == 8U); // Remembered for re-probe doubling!
+
+    // 4. Re-probe: first cycle at thresh=3 has `inAge[2] == 0` (must NOT
+    //    falsely re-trigger or clear backoff), second cycle has sticky age 2+
+    //    -> backoff doubles 8 -> 16 -> 32 -> 64 -> 128 -> 128!
+    tIn.curThreshold = 3U;
+    inAge[1] = 4U * MB;
+    inAge[2] = 0U;
+    tIn.unpinnedSurvAgeBytes[2] = 2U * MB;
+    tIn.promotedBytes = 0U;
+    res = HelixPolicy_ApplyTenuringAgeGuard(&g, &tIn, inAge, 4U);
+    assert(res == 4U);
+    assert(g.age2Plus.backoffCycles == 8U && g.age2Plus.holdCycles == 0U);
+
+    const uint16_t expectedBackoffs[5] = {16U, 32U, 64U, 128U, 128U};
+    for (int round = 0; round < 5; round++) {
+        tIn.curThreshold = 4U;
+        inAge[1] = 4U * MB;
+        inAge[2] = 2U * MB;
+        tIn.unpinnedSurvAgeBytes[2] = 2U * MB;
+        tIn.promotedBytes = 2U * MB; // 100% age 2+ survival!
+        res = HelixPolicy_ApplyTenuringAgeGuard(&g, &tIn, inAge, 5U);
+        assert(res == 2U);
+        assert(g.age2Plus.backoffCycles == expectedBackoffs[round]);
+        assert(g.age2Plus.holdCycles == expectedBackoffs[round]);
+        // Drain the entire hold period cleanly.
+        tIn.curThreshold = 2U;
+        inAge[2] = 0U;
+        tIn.unpinnedSurvAgeBytes[2] = 0U;
+        tIn.promotedBytes = 2U * MB;
+        for (uint16_t c = 0U; c < expectedBackoffs[round]; c++) {
+            res = HelixPolicy_ApplyTenuringAgeGuard(&g, &tIn, inAge, 3U);
+            if (c + 1U < expectedBackoffs[round]) {
+                assert(res == 2U);
+            } else {
+                assert(res == 3U);
+                assert(g.age2Plus.holdCycles == 0U);
+            }
+        }
+    }
+
+    // 5. Re-probe now sees age 2+ worth copying (40% < 75%) -> backoff clears
+    //    to 0, so a later regression starts back at 8 cycles.
+    tIn.curThreshold = 3U;
+    inAge[1] = 4U * MB;
+    inAge[2] = 4U * MB;
+    tIn.unpinnedSurvAgeBytes[2] = 2U * MB;
+    tIn.promotedBytes = (size_t)(1600U << 10); // ~39% < 75%
+    res = HelixPolicy_ApplyTenuringAgeGuard(&g, &tIn, inAge, 4U);
+    assert(res == 4U);
+    assert(g.age2Plus.backoffCycles == 0U && g.age2Plus.holdCycles == 0U);
+    // Next sticky phase restarts at 8 cycles (not 128).
+    tIn.promotedBytes = 4U * MB;
+    res = HelixPolicy_ApplyTenuringAgeGuard(&g, &tIn, inAge, 5U);
+    assert(res == 2U);
+    assert(g.age2Plus.backoffCycles == 8U && g.age2Plus.holdCycles == 8U);
+
+    // 6. Per-cycle halving decay test: two half-region sticky samples combine
+    //    (0.6 MB / 2 + 0.8 MB = 1.1 MB >= 1 MB) and trigger; conversely a
+    //    high-mortality cycle decays prior sticky bytes below 75% without
+    //    triggering.
+    HelixPolicy_TenuringAgeGuardInit(&g);
+    tIn.curThreshold = 2U;
+    inAge[1] = (size_t)600U << 10; // < 1 MB alone
+    inAge[2] = 0U;
+    tIn.unpinnedSurvAgeBytes[2] = 0U;
+    tIn.promotedBytes = (size_t)600U << 10;
+    res = HelixPolicy_ApplyTenuringAgeGuard(&g, &tIn, inAge, 2U);
+    assert(res == 2U && g.age1.holdCycles == 0U);
+    assert(g.age1.inBytes == ((size_t)600U << 10));
+    {
+        // High-mortality follow-up: (300 + 200) / (300 + 800) = 45.5% < 75%.
+        HelixTenuringAgeGuard gDecay = g;
+        inAge[1] = (size_t)800U << 10;
+        tIn.promotedBytes = (size_t)200U << 10;
+        uint8_t decRes =
+            HelixPolicy_ApplyTenuringAgeGuard(&gDecay, &tIn, inAge, 2U);
+        assert(decRes == 2U && gDecay.age1.holdCycles == 0U &&
+               gDecay.age1.backoffCycles == 0U);
+    }
+    inAge[1] = (size_t)800U << 10;
+    tIn.promotedBytes = (size_t)700U
+                        << 10; // decayed: (300+700)/(300+800)=90.9%
+    res = HelixPolicy_ApplyTenuringAgeGuard(&g, &tIn, inAge, 2U);
+    assert(res == 1U);
+    assert(g.age1.holdCycles == 8U && g.age1.backoffCycles == 8U);
+    assert(g.age1CappedToOne == 1U);
+
+    // 7. Large pointer-free array protection (`YoungEagerLeaf`): when age1
+    //    guard dropped threshold from 2 -> 1, EffectiveYoungEagerLeafTenuring
+    //    MUST return 2 so ComputeYoungEagerLeafTenureAge stays at 4 (not 1).
+    //    When heap-filling (`baseThreshold == 1`) or `maxPromotionAge == 1`
+    //    sets threshold to 1 (even with `age1Active == true`),
+    //    `age1CappedToOne` MUST stay 0 so ComputeYoungEagerLeafTenureAge
+    //    sees 1.
+    uint8_t effEager = HelixPolicy_EffectiveYoungEagerLeafTenuring(1U, &g);
+    assert(effEager == 2U);
+    assert(HelixPolicy_ComputeYoungEagerLeafTenureAge(effEager, 100U, 600U) ==
+           (uint8_t)HELIX_YOUNG_EAGER_LEAF_TENURE_AGE);
+    assert(!HelixPolicy_ShouldTenureYoungEagerLeaf(1U, effEager, 100U, 600U));
+    // Heap filling (`baseThreshold == 1`) with non-vacuous `age1Active ==
+    // true`:
+    HelixTenuringAgeGuard gFill;
+    HelixPolicy_TenuringAgeGuardInit(&gFill);
+    inAge[1] = 4U * MB;
+    tIn.promotedBytes = 4U * MB;
+    res = HelixPolicy_ApplyTenuringAgeGuard(&gFill, &tIn, inAge, 1U);
+    assert(res == 1U && gFill.age1.holdCycles == 8U &&
+           gFill.age1CappedToOne == 0U);
+    assert(HelixPolicy_EffectiveYoungEagerLeafTenuring(1U, &gFill) == 1U);
+    assert(HelixPolicy_ComputeYoungEagerLeafTenureAge(1U, 100U, 600U) == 1U);
+    // `maxPromotionAge == 1` with `baseThreshold == 2` and active age1 guard:
+    HelixTenuringAgeGuard gMax1;
+    HelixPolicy_TenuringAgeGuardInit(&gMax1);
+    tIn.maxPromotionAge = 1U;
+    res = HelixPolicy_ApplyTenuringAgeGuard(&gMax1, &tIn, inAge, 2U);
+    assert(res == 1U && gMax1.age1.holdCycles == 8U &&
+           gMax1.age1CappedToOne == 0U);
+    assert(HelixPolicy_EffectiveYoungEagerLeafTenuring(1U, &gMax1) == 1U);
+    tIn.maxPromotionAge = HELIX_MAX_PROMOTION_AGE;
+    // Near-UINT64_MAX saturating arithmetic sanity check (zero wrap-around):
+    {
+        HelixTenuringAgeGuard gSat;
+        HelixPolicy_TenuringAgeGuardInit(&gSat);
+        gSat.age1.inBytes = UINT64_MAX - 10ULL;
+        gSat.age1.survBytes = UINT64_MAX - 10ULL;
+        res = HelixPolicy_ApplyTenuringAgeGuard(&gSat, &tIn, inAge, 2U);
+        assert(res == 1U && gSat.age1.holdCycles == 8U &&
+               gSat.age1.survBytes <= gSat.age1.inBytes);
+    }
+
+    // 8. Clean-cycle gates: partialYoungCSet, emergencyPinnedYoung,
+    //    hadFallbackPromo, committedEnd < 64, and curThreshold < 2 must all
+    //    skip ledger updates while still decrementing active hold timers.
+    HelixPolicy_TenuringAgeGuardInit(&g);
+    tIn.curThreshold = 2U;
+    inAge[1] = 4U * MB;
+    inAge[2] = 0U;
+    tIn.promotedBytes = 4U * MB;
+    tIn.partialYoungCSet = 1U;
+    assert(HelixPolicy_ApplyTenuringAgeGuard(&g, &tIn, inAge, 2U) == 2U);
+    assert(g.age1.inBytes == 0ULL && g.age1.holdCycles == 0U);
+    tIn.partialYoungCSet = 0U;
+    tIn.emergencyPinnedYoung = 1U;
+    assert(HelixPolicy_ApplyTenuringAgeGuard(&g, &tIn, inAge, 2U) == 2U);
+    assert(g.age1.inBytes == 0ULL && g.age1.holdCycles == 0U);
+    tIn.emergencyPinnedYoung = 0U;
+    tIn.hadFallbackPromo = 1U;
+    assert(HelixPolicy_ApplyTenuringAgeGuard(&g, &tIn, inAge, 2U) == 2U);
+    assert(g.age1.inBytes == 0ULL && g.age1.holdCycles == 0U);
+    tIn.hadFallbackPromo = 0U;
+    tIn.committedEnd = 63U;
+    assert(HelixPolicy_ApplyTenuringAgeGuard(&g, &tIn, inAge, 2U) == 2U);
+    assert(g.age1.inBytes == 0ULL && g.age1.holdCycles == 0U);
+    tIn.committedEnd = 64U;
+    tIn.curThreshold = 1U;
+    assert(HelixPolicy_ApplyTenuringAgeGuard(&g, &tIn, inAge, 2U) == 2U);
+    assert(g.age1.inBytes == 0ULL && g.age1.holdCycles == 0U);
+
+    // 9. Age-1 hold countdown during `curThreshold == 1` (8 held cycles, then
+    //    release to 2 on 9th call while protecting YoungEagerLeaf throughout).
+    tIn.curThreshold = 2U;
+    res = HelixPolicy_ApplyTenuringAgeGuard(&g, &tIn, inAge, 2U);
+    assert(res == 1U && g.age1.holdCycles == 8U && g.age1CappedToOne == 1U);
+    tIn.curThreshold = 1U;
+    for (int c = 0; c < 7; c++) {
+        res = HelixPolicy_ApplyTenuringAgeGuard(&g, &tIn, inAge, 2U);
+        assert(res == 1U && g.age1CappedToOne == 1U);
+        assert(HelixPolicy_EffectiveYoungEagerLeafTenuring(res, &g) == 2U);
+    }
+    res = HelixPolicy_ApplyTenuringAgeGuard(&g, &tIn, inAge, 2U);
+    assert(res == 2U && g.age1.holdCycles == 0U && g.age1CappedToOne == 0U);
+    assert(g.age1.backoffCycles == 8U);
+
+    printf("  [Test 157] PASS (Per-age 1->2 & 2+ Survivor retention guard, "
+           "8..128 backoff/reset, mixed drop-to-2 skip & YoungEagerLeaf "
+           "protection OK)\n");
+}
