@@ -3966,6 +3966,80 @@ uint32_t HelixPolicy_ComputeProactiveYoungGrowStep(uint32_t committed,
     return want < maxStep ? want : maxStep;
 }
 
+bool HelixPolicy_ShouldReanchorAfterOldRelief(
+    uint32_t committed, uint32_t reclaimedRegions, uint32_t liveOldRegions,
+    uint32_t freePost, uint32_t reserveR, uint32_t oldTriggerRatioPermille,
+    uint32_t activeStalls) {
+    // Re-anchor stale uncommitted pre-Old-GC softMax / PI / EWMA backlog ONLY
+    // when Old GC genuinely relieved pressure:
+    //  1. Zero mutators currently stalling (`activeStalls == 0`),
+    //  2. Meaningful Old reclamation (`reclaimedRegions >= max(2,
+    //  committed/8)`),
+    //  3. Comfortable free headroom (`freePost >= max(2 * reserveR,
+    //  committed/8)`),
+    //  4. Surviving Old occupancy strictly below the Old headroom growth
+    //     threshold (`liveOldRegions < committed * oldTriggerRatio * 0.75`).
+    if (committed == 0U || activeStalls > 0U || reclaimedRegions == 0U) {
+        return false;
+    }
+    uint32_t triggerPm =
+        oldTriggerRatioPermille == 0U
+            ? 650U
+            : (oldTriggerRatioPermille > 1000U ? 1000U
+                                               : oldTriggerRatioPermille);
+    uint64_t minReclaim = (uint64_t)committed >> 3;
+    if (minReclaim < 2ULL) {
+        minReclaim = 2ULL;
+    }
+    if ((uint64_t)reclaimedRegions < minReclaim) {
+        return false;
+    }
+    uint64_t minFree = (uint64_t)reserveR * 2ULL;
+    uint64_t fracFree = (uint64_t)committed >> 3;
+    if (fracFree > minFree) {
+        minFree = fracFree;
+    }
+    if ((uint64_t)freePost < minFree) {
+        return false;
+    }
+    return (uint64_t)liveOldRegions * 4000ULL <
+           (uint64_t)committed * (uint64_t)triggerPm * 3ULL;
+}
+
+bool HelixPolicy_ShouldProactiveYoungGrow(
+    uint32_t curSoftMax, uint32_t nextSoftMax, uint32_t committed,
+    uint32_t effCeiling, uint32_t instIntensityPermille,
+    uint32_t targetIntensityPermille, bool updatedMetrics, bool meaningfulUtil,
+    bool startupBurstActive, bool hadAllocStall) {
+    // Proactively expand committed regions on Young GC ONLY when `nextSoftMax`
+    // exceeds `committed`, either this cycle raised `softMaxRegions` OR
+    // `softMaxRegions` is already pinned at `effCeiling` with meaningful heap
+    // utilization (preventing catch-up deadlock when `softMax` reaches ceiling
+    // faster than the per-cycle commit ramp), AND expansion is backed by an
+    // active/recent allocation stall, a Rule-4 startup velocity burst, or a
+    // fresh (>= 25 ms) observation window whose instantaneous GC CPU intensity
+    // still exceeds target (blocking delayed expansion driven solely by a
+    // decaying pre-Old-GC EWMA tail or sub-window aliasing).
+    if (nextSoftMax <= committed) {
+        return false;
+    }
+    bool raised = (nextSoftMax > curSoftMax);
+    bool ceilingCatchup =
+        (effCeiling > 0U && nextSoftMax >= effCeiling && meaningfulUtil);
+    if (!raised && !ceilingCatchup) {
+        return false;
+    }
+    if (hadAllocStall || startupBurstActive) {
+        return true;
+    }
+    uint32_t targetPm =
+        targetIntensityPermille == 0U
+            ? 50U
+            : (targetIntensityPermille > 1000U ? 1000U
+                                               : targetIntensityPermille);
+    return updatedMetrics && instIntensityPermille > targetPm;
+}
+
 uint32_t HelixPolicy_ComputeProgressBudget(uint32_t activeStripes,
                                            uint32_t effectiveProcs) {
     // Global `reclaimProgressEpoch` forward-progress stall budget in [64..512]:

@@ -940,6 +940,17 @@ uint32_t HelixPolicy_ComputeProactiveYoungGrowStep(uint32_t committed,
                                                    uint32_t nextSoftMax,
                                                    size_t regionSize);
 
+bool HelixPolicy_ShouldReanchorAfterOldRelief(
+    uint32_t committed, uint32_t reclaimedRegions, uint32_t liveOldRegions,
+    uint32_t freePost, uint32_t reserveR, uint32_t oldTriggerRatioPermille,
+    uint32_t activeStalls);
+
+bool HelixPolicy_ShouldProactiveYoungGrow(
+    uint32_t curSoftMax, uint32_t nextSoftMax, uint32_t committed,
+    uint32_t effCeiling, uint32_t instIntensityPermille,
+    uint32_t targetIntensityPermille, bool updatedMetrics, bool meaningfulUtil,
+    bool startupBurstActive, bool hadAllocStall);
+
 uint32_t HelixPolicy_ComputeProgressBudget(uint32_t activeStripes,
                                            uint32_t effectiveProcs);
 

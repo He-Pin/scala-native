@@ -1401,4 +1401,174 @@ theorem elastic_1000pct_square_wave_witness :
     h3.evacAborts = 0 := by
   decide
 
+/-! ## 8. Post-Old-GC Relief Re-Anchoring & Fresh-Window Proactive Young Grow -/
+
+/-- Exact 1:1 mirror of `HelixPolicy_ShouldReanchorAfterOldRelief`:
+    re-anchors stale uncommitted `softMaxRegions` / positive PI windup /
+    above-target GC CPU EWMA strictly when Old GC genuinely relieved pressure
+    (0 active stalls, >= max(2, committed/8) reclaimed, >= max(2*reserveR,
+    committed/8) free headroom, and surviving Old < committed * triggerRatio * 0.75). -/
+def shouldReanchorAfterOldRelief
+    (committed reclaimedRegions liveOldRegions freePost reserveR
+     oldTriggerRatioPermille activeStalls : Nat) : Bool :=
+  if committed == 0 || activeStalls > 0 || reclaimedRegions == 0 then
+    false
+  else
+    let triggerPm :=
+      if oldTriggerRatioPermille == 0 then 650
+      else if oldTriggerRatioPermille > 1000 then 1000
+      else oldTriggerRatioPermille
+    let minReclaim := maxNat 2 (committed / 8)
+    let minFree := maxNat (reserveR * 2) (committed / 8)
+    decide (reclaimedRegions ≥ minReclaim) &&
+      decide (freePost ≥ minFree) &&
+      decide (liveOldRegions * 4000 < committed * triggerPm * 3)
+
+/-- Exact 1:1 mirror of `HelixPolicy_ShouldProactiveYoungGrow`:
+    prevents delayed post-Old-GC heap growth driven purely by a decaying stale
+    EWMA or sub-window aliasing while preserving stalls, Rule-4 startup bursts,
+    ceiling catch-up when `softMax` hits `effCeiling` ahead of `committed`, and
+    sustained fresh-window GC CPU exceedance. -/
+def shouldProactiveYoungGrow
+    (curSoftMax nextSoftMax committed effCeiling instIntensityPermille
+     targetIntensityPermille : Nat)
+    (updatedMetrics meaningfulUtil startupBurstActive hadAllocStall : Bool) : Bool :=
+  if nextSoftMax ≤ committed then
+    false
+  else
+    let raised := decide (nextSoftMax > curSoftMax)
+    let ceilingCatchup :=
+      decide (effCeiling > 0) && decide (nextSoftMax ≥ effCeiling) && meaningfulUtil
+    if !(raised || ceilingCatchup) then
+      false
+    else if hadAllocStall || startupBurstActive then
+      true
+    else
+      let targetPm :=
+        if targetIntensityPermille == 0 then 50
+        else if targetIntensityPermille > 1000 then 1000
+        else targetIntensityPermille
+      updatedMetrics && decide (instIntensityPermille > targetPm)
+
+theorem reanchor_after_old_relief_safety_guards
+    (committed reclaimedRegions liveOldRegions freePost reserveR
+     oldTriggerRatioPermille activeStalls : Nat) :
+    (activeStalls > 0 →
+      shouldReanchorAfterOldRelief committed reclaimedRegions liveOldRegions
+        freePost reserveR oldTriggerRatioPermille activeStalls = false) ∧
+    (freePost < reserveR * 2 →
+      shouldReanchorAfterOldRelief committed reclaimedRegions liveOldRegions
+        freePost reserveR oldTriggerRatioPermille activeStalls = false) ∧
+    (reclaimedRegions < maxNat 2 (committed / 8) →
+      shouldReanchorAfterOldRelief committed reclaimedRegions liveOldRegions
+        freePost reserveR oldTriggerRatioPermille activeStalls = false) ∧
+    (oldTriggerRatioPermille > 0 → oldTriggerRatioPermille ≤ 1000 →
+      liveOldRegions * 4000 ≥ committed * oldTriggerRatioPermille * 3 →
+      shouldReanchorAfterOldRelief committed reclaimedRegions liveOldRegions
+        freePost reserveR oldTriggerRatioPermille activeStalls = false) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro hStall
+    unfold shouldReanchorAfterOldRelief
+    have hCond : (committed == 0 || activeStalls > 0 || reclaimedRegions == 0) = true := by
+      have : decide (activeStalls > 0) = true := decide_eq_true hStall
+      simp [this]
+    rw [if_pos hCond]
+  · intro hFree
+    unfold shouldReanchorAfterOldRelief
+    split
+    · rfl
+    · have hMax : reserveR * 2 ≤ maxNat (reserveR * 2) (committed / 8) := by
+        unfold maxNat; split <;> omega
+      have hDec : decide (freePost ≥ maxNat (reserveR * 2) (committed / 8)) = false :=
+        decide_eq_false (by omega)
+      simp [hDec]
+  · intro hRec
+    unfold shouldReanchorAfterOldRelief
+    split
+    · rfl
+    · have hDec : decide (reclaimedRegions ≥ maxNat 2 (committed / 8)) = false :=
+        decide_eq_false (by omega)
+      simp [hDec]
+  · intro hPos hLe hHighOld
+    unfold shouldReanchorAfterOldRelief
+    split
+    · rfl
+    · have hT0 : (oldTriggerRatioPermille == 0) = false := beq_false_of_ne (by omega)
+      have hT1 : ¬ (oldTriggerRatioPermille > 1000) := by omega
+      simp only [hT0, hT1, ite_false, Bool.false_eq_true]
+      have hDec : decide (liveOldRegions * 4000 < committed * oldTriggerRatioPermille * 3) = false :=
+        decide_eq_false (by omega)
+      simp [hDec]
+
+theorem proactive_young_grow_no_stale_ewma_and_preserves_bursts
+    (curSoftMax nextSoftMax committed effCeiling instPm targetPm : Nat)
+    (updatedMetrics meaningfulUtil : Bool) :
+    (targetPm > 0 → targetPm ≤ 1000 → instPm ≤ targetPm →
+      shouldProactiveYoungGrow curSoftMax nextSoftMax committed effCeiling
+        instPm targetPm updatedMetrics meaningfulUtil false false = false) ∧
+    (curSoftMax < nextSoftMax → committed < nextSoftMax →
+      shouldProactiveYoungGrow curSoftMax nextSoftMax committed effCeiling
+        instPm targetPm false meaningfulUtil false true = true ∧
+      shouldProactiveYoungGrow curSoftMax nextSoftMax committed effCeiling
+        instPm targetPm false meaningfulUtil true false = true) ∧
+    (effCeiling > 0 → committed < effCeiling → nextSoftMax = effCeiling →
+      targetPm > 0 → targetPm ≤ 1000 → instPm > targetPm →
+      shouldProactiveYoungGrow effCeiling nextSoftMax committed effCeiling
+        instPm targetPm true true false false = true) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hPos hLe hQuiet
+    unfold shouldProactiveYoungGrow
+    split
+    · rfl
+    · dsimp only
+      split
+      · rfl
+      · simp only [Bool.or_self, ite_false, Bool.false_eq_true]
+        have hT0 : (targetPm == 0) = false := beq_false_of_ne (by omega)
+        have hT1 : ¬ (targetPm > 1000) := by omega
+        simp only [hT0, hT1, ite_false, Bool.false_eq_true]
+        have hDec : decide (instPm > targetPm) = false := decide_eq_false (by omega)
+        simp [hDec]
+  · intro hGtCur hGtComm
+    unfold shouldProactiveYoungGrow
+    have hComm : ¬ (nextSoftMax ≤ committed) := by omega
+    have hRaised : decide (nextSoftMax > curSoftMax) = true := decide_eq_true hGtCur
+    simp [hComm, hRaised]
+  · intro hCeilPos hLtCeil hEqCeil hPos hLe hHigh
+    rw [hEqCeil]
+    unfold shouldProactiveYoungGrow
+    have hComm : ¬ (effCeiling ≤ committed) := by omega
+    have hCeil1 : decide (effCeiling > 0) = true := decide_eq_true hCeilPos
+    have hCeil2 : decide (effCeiling ≥ effCeiling) = true := decide_eq_true (Nat.le_refl _)
+    have hT0 : (targetPm == 0) = false := beq_false_of_ne (by omega)
+    have hT1 : ¬ (targetPm > 1000) := by omega
+    have hInst : decide (instPm > targetPm) = true := decide_eq_true hHigh
+    simp [hComm, hCeil1, hCeil2, hT0, hT1, hInst]
+
+/-- Concrete witness matching `c=2048` post-Old-relief (`committed=512`,
+    `reclaimed=132`, `liveOld=105`, `freePost=116`, `reserve=8`, `trigger=650`):
+    - Old GC relief re-anchors `softMax` (`= true`) while genuine high-Old
+      (`liveOld=260`), stalled (`activeStalls=1`), or tight-free (`freePost=12`)
+      states keep growth armed (`= false`);
+    - A quiet post-relief Young GC (`instPm=12 <= 50`) or sub-window Young GC
+      (`updatedMetrics=false`) never triggers spurious proactive growth,
+      whereas genuine sustained load (`instPm=80 > 50`), ceiling catch-up
+      (`cur=next=effCeiling=1024 > committed=576`, `meaningfulUtil=true`),
+      stall, or Rule-4 startup burst grows immediately. -/
+theorem post_old_relief_c2048_witness :
+    shouldReanchorAfterOldRelief 512 132 105 116 8 650 0 = true ∧
+    shouldReanchorAfterOldRelief 512 132 260 116 8 650 0 = false ∧
+    shouldReanchorAfterOldRelief 512 132 105 116 8 650 1 = false ∧
+    shouldReanchorAfterOldRelief 512 132 105 12 8 650 0 = false ∧
+    shouldReanchorAfterOldRelief 8192 128 2000 400 16 650 0 = false ∧
+    shouldProactiveYoungGrow 512 768 512 1024 12 50 true true false false = false ∧
+    shouldProactiveYoungGrow 512 768 512 1024 200 50 false true false false = false ∧
+    shouldProactiveYoungGrow 512 768 512 1024 80 50 true true false false = true ∧
+    shouldProactiveYoungGrow 1024 1024 576 1024 80 50 true true false false = true ∧
+    shouldProactiveYoungGrow 1024 1024 576 1024 80 50 true false false false = false ∧
+    shouldProactiveYoungGrow 1024 1024 576 1024 12 50 true true false false = false ∧
+    shouldProactiveYoungGrow 512 768 512 1024 0 50 false true false true = true ∧
+    shouldProactiveYoungGrow 512 768 512 1024 0 50 false true true false = true := by
+  decide
+
 end HelixElasticPacing

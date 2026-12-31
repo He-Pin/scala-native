@@ -24038,3 +24038,308 @@ void test_root_filter_stays_semantics_and_raw_ptr_follow(void) {
     printf("  [Test 155] PASS (StaysInAllGc / helixRootFilterSkipRegion truth "
            "table + ALL/YOUNG_ONLY RAW_PTR following OK)\n");
 }
+
+// =============================================================================
+// [Test 156] Post-Old-GC relief `softMaxRegions` / PI re-anchoring & fresh
+// window proactive Young grow gate (eliminates delayed post-Old-GC RSS spikes)
+// =============================================================================
+void test_post_old_relief_softmax_reanchor_and_fresh_young_grow(void) {
+    printf("[Test 156] Post-Old-GC relief softMax/PI re-anchoring & fresh "
+           "window proactive Young grow...\n");
+    HelixHeap *heap = &helixHeap;
+
+    // 1. Pure policy matrix covering c=2048 (`512` committed, `132` reclaimed,
+    //    `105` live Old, `116` free), sustained Old growth, active stalls,
+    //    tight free headroom, 1 TiB impulse, and stale vs fresh Young grow.
+    assert(HelixPolicy_ShouldReanchorAfterOldRelief(512U, 132U, 105U, 116U, 8U,
+                                                    650U, 0U));
+    assert(!HelixPolicy_ShouldReanchorAfterOldRelief(512U, 132U, 260U, 116U, 8U,
+                                                     650U, 0U));
+    assert(!HelixPolicy_ShouldReanchorAfterOldRelief(512U, 132U, 105U, 116U, 8U,
+                                                     650U, 1U));
+    assert(!HelixPolicy_ShouldReanchorAfterOldRelief(512U, 132U, 105U, 12U, 8U,
+                                                     650U, 0U));
+    assert(!HelixPolicy_ShouldReanchorAfterOldRelief(512U, 10U, 105U, 116U, 8U,
+                                                     650U, 0U));
+    assert(!HelixPolicy_ShouldReanchorAfterOldRelief(8192U, 128U, 2000U, 400U,
+                                                     16U, 650U, 0U));
+
+    assert(!HelixPolicy_ShouldProactiveYoungGrow(
+        512U, 768U, 512U, 1024U, 12U, 50U, true, true, false, false));
+    assert(!HelixPolicy_ShouldProactiveYoungGrow(
+        512U, 768U, 512U, 1024U, 200U, 50U, false, true, false, false));
+    assert(HelixPolicy_ShouldProactiveYoungGrow(512U, 768U, 512U, 1024U, 80U,
+                                                50U, true, true, false, false));
+    assert(HelixPolicy_ShouldProactiveYoungGrow(1024U, 1024U, 576U, 1024U, 80U,
+                                                50U, true, true, false, false));
+    assert(!HelixPolicy_ShouldProactiveYoungGrow(
+        1024U, 1024U, 576U, 1024U, 80U, 50U, true, false, false, false));
+    assert(!HelixPolicy_ShouldProactiveYoungGrow(
+        1024U, 1024U, 576U, 1024U, 12U, 50U, true, true, false, false));
+    assert(HelixPolicy_ShouldProactiveYoungGrow(512U, 768U, 512U, 1024U, 0U,
+                                                50U, false, true, false, true));
+    assert(HelixPolicy_ShouldProactiveYoungGrow(512U, 768U, 512U, 1024U, 0U,
+                                                50U, false, true, true, false));
+
+    // 2. Live `HelixMemoryControl_OnGcCycleEnd` simulation reproducing the
+    //    `yc=293..310 -> yc=311 (Old relief) -> yc=312 (quiet Young)` timeline
+    //    with `youngGcBlocked == false` (so `HelixHeap_TryGrow` is genuinely
+    //    reachable, non-vacuously verified in Step D), plus sub-window Old
+    //    relief baseline advance (Step A2), stall suppression (Step A3),
+    //    ceiling catch-up & positive fresh-window growth (Step D), and
+    //    Good-Neighbor Rule-1 RAM backoff preservation during Old relief
+    //    (Step E).
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(heap, true, false);
+    // Hold `gcCycleLock` to keep `bgThread` out of `OnIdleTick` / `DecayStep` /
+    // `CollectOld` while clearing `youngGcBlocked` so `HelixHeap_TryGrow` stays
+    // genuinely reachable (non-vacuous in Steps B, C, and D; `gcCycleLock ->
+    // regionLock` obeys canonical Lockdep order).
+    quiesceBgGcBegin();
+    atomic_store_explicit(&heap->youngGcBlocked, false, memory_order_seq_cst);
+    {
+        HelixMemoryController *mc = &heap->memCtrl;
+        uint32_t commBefore = HelixHeap_CommittedRegions(heap);
+        uint32_t minR = (uint32_t)(heap->minHeapSize >> heap->regionShift);
+        assert(commBefore < heap->maxRegions);
+        assert(
+            !atomic_load_explicit(&heap->youngGcBlocked, memory_order_acquire));
+        assert(!atomic_load_explicit(&heap->oldGcActive, memory_order_acquire));
+        uint32_t anchorExpected = commBefore > minR ? commBefore : minR;
+        uint32_t targetPm = HelixMemoryControl_TargetIntensityPermille(mc);
+
+        uint64_t sWall =
+            atomic_load_explicit(&mc->lastControlWallNs, memory_order_relaxed);
+        uint64_t sCpu =
+            atomic_load_explicit(&mc->gcCpuTimeNs, memory_order_relaxed);
+        uint64_t sPrevCpu =
+            atomic_load_explicit(&mc->lastControlGcCpuNs, memory_order_relaxed);
+        uint64_t sStall =
+            atomic_load_explicit(&mc->lastControlStallNs, memory_order_relaxed);
+        uint64_t sAllocStall = atomic_load_explicit(&heap->allocStallTotalNs,
+                                                    memory_order_relaxed);
+        uint32_t sEwma = atomic_load_explicit(&mc->gcCpuIntensityPermille,
+                                              memory_order_relaxed);
+        uint32_t sSoft =
+            atomic_load_explicit(&mc->softMaxRegions, memory_order_relaxed);
+        int32_t sPi =
+            atomic_load_explicit(&mc->piIntegralPermille, memory_order_relaxed);
+        uint32_t sHold =
+            atomic_load_explicit(&mc->pulseHoldTicks, memory_order_relaxed);
+        uint32_t sFreeHost = atomic_load_explicit(&mc->freeHostMemPermille,
+                                                  memory_order_relaxed);
+        uint64_t sHostProbe =
+            atomic_load_explicit(&mc->lastHostMemProbeNs, memory_order_relaxed);
+        uint64_t sGnBackoffs = atomic_load_explicit(&mc->goodNeighborBackoffs,
+                                                    memory_order_relaxed);
+        uint64_t sYoungRate = atomic_load_explicit(&heap->youngAllocRateBps,
+                                                   memory_order_relaxed);
+        uint32_t sYoungSurv = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPermille, memory_order_relaxed);
+
+        // Pin deterministic host free RAM = 1000‰ (within 50ms cache window)
+        // and clear startup-burst velocity so Steps B/C/D test pure CPU pacing.
+        atomic_store_explicit(&heap->youngAllocRateBps, 0ULL,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->youngSurvivalPermille, 0U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&mc->freeHostMemPermille, 1000U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&mc->lastHostMemProbeNs, Time_current_nanos(),
+                              memory_order_release);
+
+        // Seed pre-Old-GC pressure state: softMax jumped above committed,
+        // PI integral wound up, EWMA saturated well above target, pulse hold
+        // active.
+        uint64_t t0 = Time_current_nanos() + 2000000000000ULL;
+        atomic_store_explicit(&mc->lastControlWallNs, t0, memory_order_seq_cst);
+        while (atomic_load_explicit(&mc->controlMetricsBusy,
+                                    memory_order_seq_cst)) {
+            thread_yield();
+        }
+        atomic_store_explicit(&mc->lastControlWallNs, t0, memory_order_relaxed);
+        atomic_store_explicit(&mc->lastControlGcCpuNs, 50000000ULL,
+                              memory_order_relaxed);
+        atomic_store_explicit(&mc->gcCpuTimeNs, 90000000ULL,
+                              memory_order_release);
+        atomic_store_explicit(&mc->lastControlStallNs, sAllocStall,
+                              memory_order_relaxed);
+        atomic_store_explicit(&mc->gcCpuIntensityPermille, targetPm * 4U,
+                              memory_order_release);
+        uint32_t inflatedSoft = commBefore + 16U;
+        if (inflatedSoft > heap->maxRegions) {
+            inflatedSoft = heap->maxRegions;
+        }
+        assert(inflatedSoft > anchorExpected);
+        atomic_store_explicit(&mc->softMaxRegions, inflatedSoft,
+                              memory_order_release);
+        atomic_store_explicit(&mc->piIntegralPermille, 400,
+                              memory_order_release);
+        atomic_store_explicit(&mc->pulseHoldTicks, 4U, memory_order_release);
+
+        // Step A (`yc=311` fresh window): Old GC completes with meaningful
+        // reclamation (>= committed / 8) and ample free regions -> must
+        // re-anchor softMax, clear positive PI windup, and clamp EWMA <=
+        // target.
+        uint32_t reliefReclaim = (commBefore >> 2) + 2U;
+        HelixMemoryControl_OnGcCycleEnd(heap, true, t0 + 1000000ULL,
+                                        t0 + 40000000ULL, reliefReclaim);
+        assert(HelixHeap_CommittedRegions(heap) == commBefore);
+        assert(atomic_load_explicit(&mc->softMaxRegions,
+                                    memory_order_acquire) <= anchorExpected);
+        assert(atomic_load_explicit(&mc->piIntegralPermille,
+                                    memory_order_acquire) <= 0);
+        assert(atomic_load_explicit(&mc->gcCpuIntensityPermille,
+                                    memory_order_acquire) <= targetPm);
+
+        // Step A2 (sub-window `< 25 ms` Old GC relief with CPU backlog):
+        // must advance `lastControlWallNs` and `lastControlGcCpuNs` so the
+        // resolved Old GC CPU work cannot bleed into the next quiet Young GC.
+        atomic_store_explicit(&mc->gcCpuIntensityPermille, targetPm * 3U,
+                              memory_order_release);
+        atomic_store_explicit(&mc->gcCpuTimeNs, 94000000ULL,
+                              memory_order_release);
+        atomic_store_explicit(&mc->softMaxRegions, inflatedSoft,
+                              memory_order_release);
+        atomic_store_explicit(&mc->lastHostMemProbeNs, Time_current_nanos(),
+                              memory_order_release);
+        HelixMemoryControl_OnGcCycleEnd(heap, true, t0 + 41000000ULL,
+                                        t0 + 45000000ULL, reliefReclaim);
+        assert(atomic_load_explicit(&mc->lastControlWallNs,
+                                    memory_order_relaxed) == t0 + 45000000ULL);
+        assert(atomic_load_explicit(&mc->lastControlGcCpuNs,
+                                    memory_order_relaxed) == 94000000ULL);
+        assert(atomic_load_explicit(&mc->gcCpuIntensityPermille,
+                                    memory_order_acquire) <= targetPm);
+        assert(atomic_load_explicit(&mc->softMaxRegions,
+                                    memory_order_acquire) <= anchorExpected);
+
+        // Step A3 (post-stall Old GC): when `allocStallTotalNs` increased
+        // (`hadAllocStall == true`), `oldReliefReanchor` MUST NOT fire or wipe
+        // EWMA/softMax even when `stalledMutators` already returned to 0.
+        atomic_store_explicit(&mc->gcCpuIntensityPermille, targetPm * 3U,
+                              memory_order_release);
+        atomic_store_explicit(&mc->softMaxRegions, inflatedSoft,
+                              memory_order_release);
+        atomic_store_explicit(&heap->allocStallTotalNs,
+                              sAllocStall + 20000000ULL, memory_order_release);
+        atomic_store_explicit(&mc->lastHostMemProbeNs, Time_current_nanos(),
+                              memory_order_release);
+        HelixMemoryControl_OnGcCycleEnd(heap, true, t0 + 46000000ULL,
+                                        t0 + 50000000ULL, reliefReclaim);
+        assert(atomic_load_explicit(&mc->gcCpuIntensityPermille,
+                                    memory_order_acquire) > targetPm);
+        assert(atomic_load_explicit(&mc->softMaxRegions,
+                                    memory_order_acquire) >= inflatedSoft);
+        // Reset stall state before Steps B/C/D.
+        atomic_store_explicit(&heap->allocStallTotalNs, sAllocStall,
+                              memory_order_release);
+        atomic_store_explicit(&mc->lastControlStallNs, sAllocStall,
+                              memory_order_relaxed);
+        atomic_store_explicit(&mc->softMaxRegions, anchorExpected,
+                              memory_order_release);
+        atomic_store_explicit(&mc->gcCpuIntensityPermille, targetPm,
+                              memory_order_release);
+
+        // Step B (`yc=312`): Immediately following quiet Young GC (+0.2ms CPU
+        // over 40ms window -> instPm << targetPm) must NOT grow committed.
+        atomic_store_explicit(&mc->gcCpuTimeNs, 94200000ULL,
+                              memory_order_release);
+        atomic_store_explicit(&mc->lastHostMemProbeNs, Time_current_nanos(),
+                              memory_order_release);
+        HelixMemoryControl_OnGcCycleEnd(heap, false, t0 + 89500000ULL,
+                                        t0 + 90000000ULL, commBefore >> 1);
+        assert(HelixHeap_CommittedRegions(heap) == commBefore);
+
+        // Step C (Decaying stale EWMA guard + sub-window non-ratcheting):
+        // even if EWMA is elevated above targetPm, neither a sub-window Young
+        // GC nor a quiet fresh Young GC (`instPm <= targetPm`) may proactively
+        // grow committed.
+        atomic_store_explicit(&mc->gcCpuIntensityPermille, targetPm * 3U,
+                              memory_order_release);
+        atomic_store_explicit(&mc->gcCpuTimeNs, 94300000ULL,
+                              memory_order_release);
+        atomic_store_explicit(&mc->lastHostMemProbeNs, Time_current_nanos(),
+                              memory_order_release);
+        HelixMemoryControl_OnGcCycleEnd(heap, false, t0 + 94500000ULL,
+                                        t0 + 95000000ULL, commBefore >> 1);
+        assert(HelixHeap_CommittedRegions(heap) == commBefore);
+        assert(atomic_load_explicit(&mc->softMaxRegions,
+                                    memory_order_acquire) == anchorExpected);
+
+        atomic_store_explicit(&mc->gcCpuTimeNs, 94400000ULL,
+                              memory_order_release);
+        atomic_store_explicit(&mc->lastHostMemProbeNs, Time_current_nanos(),
+                              memory_order_release);
+        HelixMemoryControl_OnGcCycleEnd(heap, false, t0 + 129500000ULL,
+                                        t0 + 130000000ULL, commBefore >> 1);
+        assert(HelixHeap_CommittedRegions(heap) == commBefore);
+
+        // Step D (Non-vacuous positive reachability witness): a genuine
+        // high-CPU fresh Young GC (`+400ms` GC CPU over 40ms -> `instPm ==
+        // 1000 >> targetPm`) with `youngGcBlocked == false` MUST proactively
+        // expand committed regions above `commBefore`.
+        atomic_store_explicit(&mc->gcCpuTimeNs, 494400000ULL,
+                              memory_order_release);
+        atomic_store_explicit(&mc->lastHostMemProbeNs, Time_current_nanos(),
+                              memory_order_release);
+        HelixMemoryControl_OnGcCycleEnd(heap, false, t0 + 169500000ULL,
+                                        t0 + 170000000ULL, commBefore >> 1);
+        uint32_t commAfterGrow = HelixHeap_CommittedRegions(heap);
+        assert(commAfterGrow > commBefore);
+
+        // Step E (Good-Neighbor Rule-1 preservation during Old GC relief):
+        // when `commAfterGrow > minR` and host free RAM drops to 50‰ (< 120‰),
+        // an Old relief cycle must still back off `softMaxRegions` strictly
+        // below `commAfterGrow` rather than freezing at `anchor`.
+        atomic_store_explicit(&mc->softMaxRegions, commAfterGrow,
+                              memory_order_release);
+        atomic_store_explicit(&mc->gcCpuIntensityPermille, targetPm,
+                              memory_order_release);
+        atomic_store_explicit(&mc->freeHostMemPermille, 50U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&mc->lastHostMemProbeNs, Time_current_nanos(),
+                              memory_order_release);
+        HelixMemoryControl_OnGcCycleEnd(heap, true, t0 + 205000000ULL,
+                                        t0 + 210000000ULL,
+                                        (commAfterGrow >> 2) + 2U);
+        assert(atomic_load_explicit(&mc->softMaxRegions, memory_order_acquire) <
+               commAfterGrow);
+
+        // Restore controller state cleanly and shrink back to minHeapSize.
+        atomic_store_explicit(&mc->lastControlWallNs, sWall,
+                              memory_order_relaxed);
+        atomic_store_explicit(&mc->gcCpuTimeNs, sCpu, memory_order_release);
+        atomic_store_explicit(&mc->lastControlGcCpuNs, sPrevCpu,
+                              memory_order_relaxed);
+        atomic_store_explicit(&mc->lastControlStallNs, sStall,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->allocStallTotalNs, sAllocStall,
+                              memory_order_release);
+        atomic_store_explicit(&mc->gcCpuIntensityPermille, sEwma,
+                              memory_order_release);
+        atomic_store_explicit(&mc->softMaxRegions, sSoft, memory_order_release);
+        atomic_store_explicit(&mc->piIntegralPermille, sPi,
+                              memory_order_release);
+        atomic_store_explicit(&mc->pulseHoldTicks, sHold, memory_order_release);
+        atomic_store_explicit(&mc->freeHostMemPermille, sFreeHost,
+                              memory_order_relaxed);
+        atomic_store_explicit(&mc->lastHostMemProbeNs, sHostProbe,
+                              memory_order_release);
+        atomic_store_explicit(&mc->goodNeighborBackoffs, sGnBackoffs,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->youngAllocRateBps, sYoungRate,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->youngSurvivalPermille, sYoungSurv,
+                              memory_order_relaxed);
+    }
+    quiesceBgGcEnd();
+    HelixCollector_CollectFullSTW(heap, true, false);
+
+    HelixSynchronizer_AcquireBlocking(true);
+    HelixVerify_CheckSTW(heap, HELIX_VERIFY_FULL_STW, HELIX_CSET_NONE, 0U);
+    HelixSynchronizer_Release(true);
+    printf("  [Test 156] PASS (Post-Old-GC relief softMax/PI/EWMA re-anchor, "
+           "sub-window advance, Rule-1 preservation & non-vacuous fresh-window "
+           "proactive Young grow OK)\n");
+}

@@ -662,6 +662,82 @@ int main(void) {
                    16384U, 32768U, (size_t)128U << 20) == 1024U);
     }
 
+    // Post-Old-GC relief re-anchor & fresh-window proactive Young grow guards
+    // (overflow-free across the full uint32_t domain on both 32-bit & 64-bit).
+    {
+        uint32_t rComm = nondet_uint32();
+        uint32_t rRec = nondet_uint32();
+        uint32_t rLiveOld = nondet_uint32();
+        uint32_t rFree = nondet_uint32();
+        uint32_t rRes = nondet_uint32();
+        uint32_t rTrigSel = nondet_uint32() & 3U;
+        uint32_t rTrig =
+            (rTrigSel == 0U)
+                ? 0U
+                : ((rTrigSel == 1U) ? 650U
+                                    : ((rTrigSel == 2U) ? 1000U : 1500U));
+        uint32_t rStalls = nondet_uint32();
+        bool reanchor = HelixPolicy_ShouldReanchorAfterOldRelief(
+            rComm, rRec, rLiveOld, rFree, rRes, rTrig, rStalls);
+        uint32_t rTrigEff =
+            (rTrig == 0U) ? 650U : (rTrig > 1000U ? 1000U : rTrig);
+        uint64_t rMinRec =
+            ((uint64_t)rComm >> 3) < 2ULL ? 2ULL : ((uint64_t)rComm >> 3);
+        uint64_t rMinFree = (uint64_t)rRes * 2ULL;
+        if (((uint64_t)rComm >> 3) > rMinFree) {
+            rMinFree = (uint64_t)rComm >> 3;
+        }
+        if (rComm == 0U || rStalls > 0U || rRec == 0U ||
+            (uint64_t)rRec < rMinRec || (uint64_t)rFree < rMinFree ||
+            (uint64_t)rLiveOld * 4000ULL >=
+                (uint64_t)rComm * (uint64_t)rTrigEff * 3ULL) {
+            assert(!reanchor);
+        }
+        assert(HelixPolicy_ShouldReanchorAfterOldRelief(512U, 132U, 105U, 116U,
+                                                        8U, 650U, 0U));
+        assert(!HelixPolicy_ShouldReanchorAfterOldRelief(512U, 132U, 260U, 116U,
+                                                         8U, 650U, 0U));
+        assert(!HelixPolicy_ShouldReanchorAfterOldRelief(512U, 132U, 105U, 116U,
+                                                         8U, 650U, 1U));
+        assert(!HelixPolicy_ShouldReanchorAfterOldRelief(
+            UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+            UINT32_MAX, 0U));
+
+        uint32_t pCur = nondet_uint32();
+        uint32_t pNext = nondet_uint32();
+        uint32_t pComm = nondet_uint32();
+        uint32_t pCeil = nondet_uint32();
+        uint32_t pInst = nondet_uint32();
+        uint32_t pTgt = nondet_uint32();
+        bool pUpd = (nondet_uint32() & 1U) != 0U;
+        bool pMeaningful = (nondet_uint32() & 1U) != 0U;
+        bool pBurst = (nondet_uint32() & 1U) != 0U;
+        bool pStall = (nondet_uint32() & 1U) != 0U;
+        bool doGrow = HelixPolicy_ShouldProactiveYoungGrow(
+            pCur, pNext, pComm, pCeil, pInst, pTgt, pUpd, pMeaningful, pBurst,
+            pStall);
+        bool pRaised = (pNext > pCur);
+        bool pCatchup = (pCeil > 0U && pNext >= pCeil && pMeaningful);
+        uint32_t pTgtEff = (pTgt == 0U) ? 50U : (pTgt > 1000U ? 1000U : pTgt);
+        if (pNext <= pComm || (!pRaised && !pCatchup)) {
+            assert(!doGrow);
+        } else if (pStall || pBurst) {
+            assert(doGrow);
+        } else if (!pUpd || pInst <= pTgtEff) {
+            assert(!doGrow);
+        } else {
+            assert(doGrow);
+        }
+        assert(!HelixPolicy_ShouldProactiveYoungGrow(
+            512U, 768U, 512U, 1024U, 12U, 50U, true, true, false, false));
+        assert(HelixPolicy_ShouldProactiveYoungGrow(
+            512U, 768U, 512U, 1024U, 80U, 50U, true, true, false, false));
+        assert(HelixPolicy_ShouldProactiveYoungGrow(
+            1024U, 1024U, 576U, 1024U, 80U, 50U, true, true, false, false));
+        assert(!HelixPolicy_ShouldProactiveYoungGrow(
+            1024U, 1024U, 576U, 1024U, 80U, 50U, true, false, false, false));
+    }
+
     // 256-core reclaimProgressEpoch stall progress budget bounds &
     // monotonicity.
     {

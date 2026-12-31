@@ -397,6 +397,9 @@ static const HelixTestEntry kHelixTests[] = {
      test_weak_slot_regions_atomic_cas_concurrent_unmanaged},
     {"verify_policy", "test_root_filter_stays_semantics_and_raw_ptr_follow",
      test_root_filter_stays_semantics_and_raw_ptr_follow},
+    {"verify_policy",
+     "test_post_old_relief_softmax_reanchor_and_fresh_young_grow",
+     test_post_old_relief_softmax_reanchor_and_fresh_young_grow},
     // Leaves the pacing with other survival rates, so it runs last.
     {"concurrency", "test_young_edge_queue_abort_and_shared_targets",
      test_young_edge_queue_abort_and_shared_targets},
