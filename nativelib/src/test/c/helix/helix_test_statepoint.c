@@ -3152,6 +3152,29 @@ static NOINLINE void checkPinnedLeafArray(void *const *slot) {
         assert(bytes[i] == 0x5C);
 }
 
+// The first pin can arrive after the scan has listed the slot instead of
+// pinning the region, and before the region is picked for a check of its
+// pinned objects. The slot then marks its object as alive.
+static NOINLINE void checkListedSlotMarksPinned(void **value) {
+    HelixPreciseRootList listed;
+    HelixPreciseRootList_Init(&listed);
+    const uintptr_t word = (uintptr_t)*value;
+    assert(HelixPreciseRootList_Push(&listed, value, word, (Object *)word,
+                                     false, NULL, 0U));
+    const size_t granule = HelixHeap_GranuleIndex(&helixHeap, word);
+    _Atomic(uint8_t) *tag =
+        (_Atomic(uint8_t) *)&helixHeap
+            .csetTable[HelixHeap_RegionIndex(&helixHeap, word)];
+    const uint8_t savedTag = atomic_exchange(tag, HELIX_CSET_YOUNG_PINNED);
+    HelixBitmap_ClearBitAtomic(&helixHeap.youngPinLiveBitmap, granule);
+    assert(HelixRoots_RelocatePreciseRootSlotsSTW(&helixHeap, &listed, false) ==
+           0U);
+    assert(HelixBitmap_Test(&helixHeap.youngPinLiveBitmap, granule));
+    assert((uintptr_t)*value == word);
+    atomic_store(tag, savedTag);
+    HelixPreciseRootList_Destroy(&listed);
+}
+
 // A Young collection may take back a pinned region without references once no
 // object in it is reachable. A precise slot is all that keeps this array.
 NOINLINE void test_precise_slot_keeps_pinned_leaf_region(void) {
@@ -3192,7 +3215,20 @@ NOINLINE void test_precise_slot_keeps_pinned_leaf_region(void) {
         checkPinnedLeafArray(value);
     }
 
+    checkListedSlotMarksPinned(value);
+    scrubConservativeStackShadow();
+
+    // Without the slot, the permanent pin alone does not keep the region.
+    // A collection that runs next to an Old one leaves it for later.
     *value = NULL;
+    for (int i = 0; i < 8 && atomic_load(&region->permanentPinCount) > 0U;
+         i++) {
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        scrubConservativeStackShadow();
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    assert(atomic_load(&region->permanentPinCount) == 0U);
+
     self->stackRootFrames = savedFrames;
     free(slots);
     free(value);

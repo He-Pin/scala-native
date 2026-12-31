@@ -2456,6 +2456,16 @@ HELIX_INTERNAL void helix_workerStwRelocateRoots(HelixHeap *heap) {
             uint8_t cset =
                 atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
                                      memory_order_relaxed);
+            if (UNLIKELY(cset == HELIX_CSET_YOUNG_PINNED)) {
+                // Stays where it is, but the region goes unless an object in
+                // it is known to be alive. The scan pins such a region itself
+                // if it sees the permanent pin, which code outside the managed
+                // heap can add during the pause.
+                HelixBitmap_SetAtomic(
+                    &heap->youngPinLiveBitmap,
+                    HelixHeap_GranuleIndex(heap, (uintptr_t)entry->obj));
+                continue;
+            }
             if (cset != HELIX_CSET_YOUNG && cset != HELIX_CSET_OLD) {
                 continue;
             }
