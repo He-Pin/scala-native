@@ -5723,8 +5723,11 @@ populateLiveHumongousForStallTest(_Atomic(uintptr_t) *holderRoot,
     size_t filled = 0U;
     while (filled < maxSlots &&
            HelixHeap_HasContiguousFreeRunEx(&helixHeap, 3U, false)) {
+        // Allocate pointer-bearing Humongous `Object[]` spans so setup lands
+        // directly in true Old (non-`YOUNG_EAGER`), exercising Old-dominated
+        // allocation stalls and async `oldBgThread` handoff deterministically.
         ArrayHeader *blob = (ArrayHeader *)scalanative_GC_alloc_array(
-            byteArrayRtti, humBytes, 1U);
+            objArrayRtti, humBytes / sizeof(HelixRef_t), sizeof(HelixRef_t));
         assert(blob != NULL);
         ArrayHeader *hCur = (ArrayHeader *)helixLoadRef(holderRoot);
         HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(hCur + 1);

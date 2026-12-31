@@ -341,6 +341,14 @@ void HelixStableRef_EvacuateCSetRootsSTW(HelixHeap *heap, uint8_t csetTag) {
                                 slotCSet == HELIX_CSET_YOUNG_PINNED)) {
                 HelixBitmap_SetAtomic(&heap->youngPinLiveBitmap,
                                       HelixHeap_GranuleIndex(heap, val));
+            } else if (UNLIKELY(!isOldGroup &&
+                                slotCSet == HELIX_CSET_YOUNG_EAGER_LEAF)) {
+                uint32_t headId = HelixHeap_SpanHeadId(heap, rIdx);
+                HelixRegion *hr = &heap->regions[headId];
+                if (!HelixRegion_HasFlagRelaxed(hr,
+                                                HELIX_REGION_FLAG_LEAF_HIT)) {
+                    HelixRegion_SetFlag(hr, HELIX_REGION_FLAG_LEAF_HIT);
+                }
             } else if (UNLIKELY(slotCSet != HELIX_CSET_NONE)) {
                 // Cross-domain CSet (e.g. preemptive Young GC during active Old
                 // Group Phase 4): opportunistically heal already-forwarded
@@ -397,6 +405,14 @@ void HelixStableRef_UpdateForwardedSTW(HelixHeap *heap, uint8_t csetTag,
                          heap->csetTable[rIdx] == HELIX_CSET_YOUNG_PINNED)) {
                 HelixBitmap_SetAtomic(&heap->youngPinLiveBitmap,
                                       HelixHeap_GranuleIndex(heap, val));
+                continue;
+            }
+            if (UNLIKELY(csetTag == HELIX_CSET_YOUNG &&
+                         heap->csetTable[rIdx] ==
+                             HELIX_CSET_YOUNG_EAGER_LEAF)) {
+                uint32_t headId = HelixHeap_SpanHeadId(heap, rIdx);
+                HelixRegion_SetFlag(&heap->regions[headId],
+                                    HELIX_REGION_FLAG_LEAF_HIT);
                 continue;
             }
             uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);

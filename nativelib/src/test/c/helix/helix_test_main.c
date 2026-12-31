@@ -372,6 +372,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_raw_ptr_box_keeps_pinned_leaf_region},
     {"verify_policy", "test_direct_page_store_3tier_simd_and_purge",
      test_direct_page_store_3tier_simd_and_purge},
+    {"verify_policy", "test_young_eager_leaf_medium_and_humongous_reclamation",
+     test_young_eager_leaf_medium_and_humongous_reclamation},
     {"concurrency", "test_young_small_survivors_of_every_kind",
      test_young_small_survivors_of_every_kind},
     {"concurrency", "test_dead_special_cycles_and_deferred_roots",

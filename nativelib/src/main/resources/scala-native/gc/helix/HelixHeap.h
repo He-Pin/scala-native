@@ -211,10 +211,15 @@ typedef enum HelixWorkerTask {
 // 3 = in Young Pin-Probe set (never move; mark live in `youngPinLiveBitmap`
 //     via Roots/Card-Scan/Young-Evac/LVB so Finish-Young STW can prune dead
 //     pins in-Young and immediately reclaim zero-live YOUNG_LEAF regions)
+// 4 = in Young Eager-LEAF span probe set (4x Medium LEAF Super-Region or
+//     Humongous LEAF span; never move; mark live via span-head
+//     `HELIX_REGION_FLAG_LEAF_HIT` so Finish-Young STW reclaims zero-hit spans
+//     directly in Young GC without Old GC or granule-bitmap overhead)
 #define HELIX_CSET_NONE ((uint8_t)0)
 #define HELIX_CSET_YOUNG ((uint8_t)1)
 #define HELIX_CSET_OLD ((uint8_t)2)
 #define HELIX_CSET_YOUNG_PINNED ((uint8_t)3)
+#define HELIX_CSET_YOUNG_EAGER_LEAF ((uint8_t)4)
 
 struct HelixHeap;
 
@@ -589,6 +594,10 @@ typedef struct HelixHeap {
     // Young + RAW_PTR words) across all committed <= maxRegions (up to 65,534
     // regions / 8 TiB).
     _Atomic(uint64_t) *rawPtrRegionBitmap;
+    // 1 for active `HELIX_REGION_FLAG_YOUNG_EAGER` constituent regions
+    // (4x Medium LEAF Super-Regions and Humongous LEAF spans eligible for
+    // zero-copy Young-GC eager reclamation; strictly empty while oldGcActive).
+    _Atomic(uint64_t) *youngEagerLeafBitmap;
     uint64_t *stwYoungRootBitmap;
     uint32_t freeBitmapWords;
 
@@ -620,6 +629,10 @@ typedef struct HelixHeap {
     _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) youngRegionCount;
     _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) oldRegionCount;
     _Atomic(uint32_t) humongousRegionCount;
+    // Exact count of regions currently carrying `HELIX_REGION_FLAG_YOUNG_EAGER`
+    // (subset of `oldRegionCount + humongousRegionCount`, accounted toward
+    // Young demand rather than Old trigger until tenured).
+    _Atomic(uint32_t) youngEagerLeafRegionCount;
     _Atomic(uint32_t) emergencyRegionId;
     atomic_bool emergencyClaimed;
     // Lock-free hot DIRTY free-region magazine eliminating global `regionLock`
@@ -668,6 +681,12 @@ typedef struct HelixHeap {
     // frames with zero card scanning and zero deref marking).
     HelixMediumSuperPool activeMediumPool;
     HelixMediumSuperPool activeMediumLeafPool;
+    // Init-Young STW cursor watermark per `activeMediumLeafPool` slot so
+    // actively filling 4x Medium LEAF super-regions keep packing to ~92-96%
+    // density while idle/tight/explicit-GC slots retire for immediate Young
+    // eager reclamation (stored outside `HelixMediumSuperPool` to preserve its
+    // exact cache-line-aligned size across 64B and 128B line architectures).
+    uintptr_t activeMediumLeafLastCursor[HELIX_MEDIUM_POOL_SLOTS];
     // Free gaps inside swept pinned Young regions (protected by `regionLock`
     // with lock-free hint/bytes for zero fast-path overhead).
     struct HelixRecycledGap *recycledGaps;
@@ -758,6 +777,13 @@ typedef struct HelixHeap {
     // reduction (used to escalate liveThreshold past 85% and suppress futile
     // copy-pool ping-pong loops).
     _Atomic(uint32_t) consecutiveLowGainOldGcs;
+    // Closed-loop empirical survival feedback & exponential cooldown for
+    // `YOUNG_EAGER_LEAF` large pointer-free spans (updated once per Young/Old
+    // cycle, zero hot-path false sharing).
+    _Atomic(uint32_t) youngEagerLeafSurvPermille;
+    _Atomic(uint32_t) youngEagerLeafBackoff;
+    _Atomic(uint32_t) youngEagerLeafCooldownOldGcs;
+    atomic_uint_fast64_t youngEagerLeafCooldownArmedNs;
     atomic_uint_fast64_t lastOldGcCountOnYoungSkip;
     atomic_uint_fast64_t coRunYoungDuringOldMarkCount;
     atomic_uint_fast64_t preemptYoungDuringOldPhase4Count;
@@ -791,6 +817,8 @@ typedef struct HelixHeap {
         atomic_uint_fast64_t mediumSuperRegionAllocs;
     atomic_uint_fast64_t mediumSuperRegionsOpened;
     atomic_uint_fast64_t mediumSuperFallbackHumongous;
+    atomic_uint_fast64_t youngEagerLeafReclaimedRegions;
+    atomic_uint_fast64_t youngEagerLeafReclaimedSpans;
     atomic_uint_fast64_t stalledMutators;
     // Cumulative mutator allocation-stall telemetry (updated strictly on the
     // slow allocation-stall path in `handleAllocationStall`; zero fast-path or
@@ -2754,6 +2782,76 @@ void HelixHeap_DeferFreeYoungBatchSTW(HelixHeap *heap,
                                       bool clearOldTables);
 void HelixHeap_DeferFreeOldBatchSTW(HelixHeap *heap, const uint32_t *regionIds,
                                     uint32_t count);
+void HelixHeap_TenureAllYoungEagerLeafSTW(HelixHeap *heap);
+
+static inline uint32_t HelixHeap_YoungEagerLeafRegions(const HelixHeap *heap) {
+    return atomic_load_explicit(&heap->youngEagerLeafRegionCount,
+                                memory_order_relaxed);
+}
+
+static inline uint32_t HelixHeap_SpanHeadId(const HelixHeap *heap,
+                                            uint32_t rIdx) {
+    const HelixRegion *r = &heap->regions[rIdx];
+    HelixRegionState st =
+        (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
+    if (st == HELIX_REGION_HUMONGOUS_CONT || HelixRegion_IsSuperCont(r)) {
+        uint32_t off = r->humongousSpan;
+        if (LIKELY(off > 0U && off <= rIdx)) {
+            return rIdx - off;
+        }
+    }
+    return rIdx;
+}
+
+static inline uint32_t HelixHeap_SpanLength(const HelixHeap *heap,
+                                            uint32_t headId) {
+    const HelixRegion *r = &heap->regions[headId];
+    if (HelixRegion_IsSuperHead(r)) {
+        return HELIX_MEDIUM_SUPER_SPAN;
+    }
+    HelixRegionState st =
+        (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
+    if (st == HELIX_REGION_HUMONGOUS_START) {
+        uint32_t sp = r->humongousSpan;
+        return sp > 0U ? sp : 1U;
+    }
+    return 1U;
+}
+
+static inline bool HelixHeap_IsYoungEagerSpanPinned(const HelixHeap *heap,
+                                                    uint32_t headId,
+                                                    uint32_t span,
+                                                    memory_order order) {
+    uint32_t comm = HelixHeap_CommittedRegions(heap);
+    if (span == 0U || headId >= comm || span > comm - headId) {
+        return true;
+    }
+    for (uint32_t k = 0U; k < span; k++) {
+        const HelixRegion *rk = &heap->regions[headId + k];
+        if (atomic_load_explicit(&rk->transientPinCount, order) > 0U ||
+            atomic_load_explicit(&rk->permanentPinCount, order) > 0U ||
+            (atomic_load_explicit(&rk->cyclePinned, memory_order_acquire) &
+             HELIX_CYCLE_PIN_YOUNG) != 0U) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline bool HelixHeap_IsYoungEagerSpanAlive(const HelixHeap *heap,
+                                                   uint32_t headId,
+                                                   uint32_t span,
+                                                   memory_order pinOrder) {
+    // Check every constituent region's pin counters STRICTLY BEFORE span-head
+    // `HELIX_REGION_FLAG_LEAF_HIT` (`acquire`), pairing with a concurrent
+    // Unmanaged/FFI pinner (`transientPin++ (sc) -> load cset (sc) ->
+    // LEAF_HIT=1 (acq_rel) -> transientPin-- (rel)`).
+    if (HelixHeap_IsYoungEagerSpanPinned(heap, headId, span, pinOrder)) {
+        return true;
+    }
+    return HelixRegion_HasFlag(&heap->regions[headId],
+                               HELIX_REGION_FLAG_LEAF_HIT);
+}
 void HelixHeap_DrainHotFreeMagLocked(HelixHeap *heap);
 void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
                                    bool clearOldTables);

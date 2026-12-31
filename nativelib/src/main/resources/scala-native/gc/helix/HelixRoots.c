@@ -48,6 +48,20 @@ static void scanConservativeWord(HelixRootScanCtx *ctx, uintptr_t word) {
             if (UNLIKELY(isRawPtrRegion && st == HELIX_REGION_OLD &&
                          ctx->pinRegions && ctx->onRoot == NULL)) {
                 helixPinRawPtrRootTarget(ctx, r, word);
+            } else if (UNLIKELY(HelixRegion_HasFlag(
+                                    r, HELIX_REGION_FLAG_YOUNG_EAGER) &&
+                                ctx->pinRegions && ctx->onRoot == NULL)) {
+                uintptr_t rTop =
+                    atomic_load_explicit(&r->top, memory_order_relaxed);
+                if (word < rTop) {
+                    uint32_t headId = HelixHeap_SpanHeadId(heap, rIdx);
+                    HelixRegion *hr = &heap->regions[headId];
+                    if ((atomic_load_explicit(&hr->cyclePinned,
+                                              memory_order_relaxed) &
+                         HELIX_CYCLE_PIN_YOUNG) == 0U) {
+                        HelixRegion_SetCyclePinMask(hr, HELIX_CYCLE_PIN_YOUNG);
+                    }
+                }
             }
             return;
         }
@@ -207,6 +221,22 @@ NO_SANITIZE void HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx,
                         if (UNLIKELY(isRawPtrRegion &&
                                      st == HELIX_REGION_OLD)) {
                             helixPinRawPtrRootTarget(ctx, r, val);
+                        } else if (UNLIKELY(HelixRegion_HasFlag(
+                                       r, HELIX_REGION_FLAG_YOUNG_EAGER))) {
+                            uintptr_t rTop = atomic_load_explicit(
+                                &r->top, memory_order_relaxed);
+                            if (val < rTop) {
+                                uint32_t headId =
+                                    HelixHeap_SpanHeadId(heap, rIdx);
+                                HelixRegion *hr = &regions[headId];
+                                if ((atomic_load_explicit(
+                                         &hr->cyclePinned,
+                                         memory_order_relaxed) &
+                                     HELIX_CYCLE_PIN_YOUNG) == 0U) {
+                                    HelixRegion_SetCyclePinMask(
+                                        hr, HELIX_CYCLE_PIN_YOUNG);
+                                }
+                            }
                         }
                         continue;
                     }
@@ -250,6 +280,20 @@ NO_SANITIZE void HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx,
             if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR) {
                 if (UNLIKELY(isRawPtrRegion && st == HELIX_REGION_OLD)) {
                     helixPinRawPtrRootTarget(ctx, r, val);
+                } else if (UNLIKELY(HelixRegion_HasFlag(
+                               r, HELIX_REGION_FLAG_YOUNG_EAGER))) {
+                    uintptr_t rTop =
+                        atomic_load_explicit(&r->top, memory_order_relaxed);
+                    if (val < rTop) {
+                        uint32_t headId = HelixHeap_SpanHeadId(heap, rIdx);
+                        HelixRegion *hr = &regions[headId];
+                        if ((atomic_load_explicit(&hr->cyclePinned,
+                                                  memory_order_relaxed) &
+                             HELIX_CYCLE_PIN_YOUNG) == 0U) {
+                            HelixRegion_SetCyclePinMask(hr,
+                                                        HELIX_CYCLE_PIN_YOUNG);
+                        }
+                    }
                 }
                 continue;
             }
@@ -694,16 +738,26 @@ void HelixRoots_BuildReadOnlyYoungBits(HelixHeap *heap, uint32_t committed,
     size_t nWords = ((size_t)committed + 63u) >> 6;
     if (LIKELY(heap->youngRegionBitmap != NULL &&
                heap->rawPtrRegionBitmap != NULL)) {
-        // O(active Young + RAW_PTR words) summary scan: skips 64 clean
-        // Old/Humongous/Free regions per L1 bitmap word load (784 B total at
-        // 196 GiB = 6,272 regions, 0 descriptor cache misses on Old words).
+        const bool includeYoungEager =
+            heap->youngEagerLeafBitmap != NULL &&
+            HelixHeap_YoungEagerLeafRegions(heap) > 0U &&
+            !atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed);
+        // O(active Young + RAW_PTR + YOUNG_EAGER words) summary scan: skips 64
+        // clean Old/Humongous/Free regions per L1 bitmap word load (784 B total
+        // at 196 GiB = 6,272 regions, 0 descriptor cache misses on Old words).
         for (size_t w = 0U; w < nWords; w++) {
             uint64_t validMask =
                 HelixSwar_ValidWordMask64(committed, (uint32_t)w);
+            uint64_t eagerW =
+                includeYoungEager
+                    ? atomic_load_explicit(&heap->youngEagerLeafBitmap[w],
+                                           memory_order_relaxed)
+                    : 0ULL;
             uint64_t cand = (atomic_load_explicit(&heap->youngRegionBitmap[w],
                                                   memory_order_relaxed) |
                              atomic_load_explicit(&heap->rawPtrRegionBitmap[w],
-                                                  memory_order_relaxed)) &
+                                                  memory_order_relaxed) |
+                             eagerW) &
                             validMask;
             uint64_t outWord = 0ULL;
             while (cand != 0ULL) {
@@ -714,10 +768,14 @@ void HelixRoots_BuildReadOnlyYoungBits(HelixHeap *heap, uint32_t committed,
                 HelixRegionState st = (HelixRegionState)atomic_load_explicit(
                     &rr->state, memory_order_relaxed);
                 bool isRaw = HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_RAW_PTR);
+                bool isYoungEager =
+                    includeYoungEager &&
+                    HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_YOUNG_EAGER) &&
+                    !HelixRegion_IsInactiveState(st);
                 if (((st == HELIX_REGION_YOUNG ||
                       st == HELIX_REGION_YOUNG_SURVIVOR) &&
                      (!HelixRegion_StaysInYoungGc(rr) || isRaw)) ||
-                    (st == HELIX_REGION_OLD && isRaw)) {
+                    (st == HELIX_REGION_OLD && isRaw) || isYoungEager) {
                     outWord |= (1ULL << bit);
                 }
             }
@@ -725,16 +783,24 @@ void HelixRoots_BuildReadOnlyYoungBits(HelixHeap *heap, uint32_t committed,
         }
         return;
     }
+    const bool includeYoungEagerFallback =
+        HelixHeap_YoungEagerLeafRegions(heap) > 0U &&
+        !atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed);
     memset(youngBits, 0, nWords * sizeof(uint64_t));
     for (uint32_t ri = 0; ri < committed; ri++) {
         HelixRegion *rr = &heap->regions[ri];
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
             &rr->state, memory_order_relaxed);
+        bool isYoungEager =
+            includeYoungEagerFallback &&
+            HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_YOUNG_EAGER) &&
+            !HelixRegion_IsInactiveState(st);
         if (((st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) &&
              (!HelixRegion_StaysInYoungGc(rr) ||
               HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_RAW_PTR))) ||
             (st == HELIX_REGION_OLD &&
-             HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_RAW_PTR))) {
+             HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_RAW_PTR)) ||
+            isYoungEager) {
             youngBits[ri >> 6] |= (1ULL << (ri & 63u));
         }
     }

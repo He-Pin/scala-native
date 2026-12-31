@@ -1270,6 +1270,97 @@ bool HelixPolicy_ShouldUseYoungLeafPool(bool segregationActive, uint32_t freeR,
     return (freeR > reserveR) && ((freeR - reserveR) > margin);
 }
 
+bool HelixPolicy_ShouldAllocateYoungEagerLeaf(bool isLeaf, bool isMutatorAlloc,
+                                              bool oldGcActive, bool isEpsilon,
+                                              uint32_t cooldownOldGcs) {
+    return isLeaf && isMutatorAlloc && !oldGcActive && !isEpsilon &&
+           cooldownOldGcs == 0U;
+}
+
+uint8_t HelixPolicy_ComputeYoungEagerLeafTenureAge(uint8_t curTenuring,
+                                                   uint32_t eagerSurvPermille,
+                                                   uint32_t committedRegions) {
+    if (curTenuring <= 1U ||
+        eagerSurvPermille >= HELIX_YOUNG_EAGER_LEAF_HIGH_SURV_PM) {
+        return 1U;
+    }
+    uint8_t maxAge = (committedRegions > 0U &&
+                      committedRegions < HELIX_YOUNG_EAGER_LEAF_COMPACT_REGIONS)
+                         ? (uint8_t)HELIX_PROMOTION_AGE
+                         : (uint8_t)HELIX_YOUNG_EAGER_LEAF_TENURE_AGE;
+    uint8_t rawAge;
+    if (eagerSurvPermille >= HELIX_YOUNG_EAGER_LEAF_MID_SURV_PM) {
+        rawAge = (uint8_t)HELIX_PROMOTION_AGE;
+    } else if (eagerSurvPermille >= HELIX_YOUNG_EAGER_LEAF_LOW_SURV_PM) {
+        rawAge = (uint8_t)(HELIX_YOUNG_EAGER_LEAF_TENURE_AGE - 1U);
+    } else {
+        rawAge = (uint8_t)HELIX_YOUNG_EAGER_LEAF_TENURE_AGE;
+    }
+    return rawAge < maxAge ? rawAge : maxAge;
+}
+
+bool HelixPolicy_ShouldTenureYoungEagerLeaf(uint8_t nextAge,
+                                            uint8_t curTenuring,
+                                            uint32_t eagerSurvPermille,
+                                            uint32_t committedRegions) {
+    return nextAge >= HelixPolicy_ComputeYoungEagerLeafTenureAge(
+                          curTenuring, eagerSurvPermille, committedRegions);
+}
+
+void HelixPolicy_UpdateYoungEagerLeafFeedback(
+    uint32_t prevSurvPm, uint32_t prevBackoff, uint32_t probedRegions,
+    uint32_t reclaimedRegions, uint32_t committedRegions,
+    uint32_t *outNextSurvPm, uint32_t *outNextBackoff,
+    uint32_t *outCooldownOldGcs) {
+    uint32_t prevClamped = prevSurvPm > 1000U ? 1000U : prevSurvPm;
+    uint32_t curBackoff = prevBackoff > HELIX_YOUNG_EAGER_LEAF_MAX_BACKOFF
+                              ? HELIX_YOUNG_EAGER_LEAF_MAX_BACKOFF
+                              : prevBackoff;
+    uint32_t nextSurvPm = prevClamped;
+    uint32_t nextBackoff = curBackoff;
+    uint32_t cooldown = 0U;
+    if (probedRegions > 0U) {
+        uint32_t clampedRecl =
+            reclaimedRegions > probedRegions ? probedRegions : reclaimedRegions;
+        uint32_t survived = probedRegions - clampedRecl;
+        uint32_t instPm = (uint32_t)(((uint64_t)survived * 1000ULL) /
+                                     (uint64_t)probedRegions);
+        if (instPm < HELIX_YOUNG_EAGER_LEAF_LOW_SURV_PM) {
+            nextSurvPm = (prevClamped * 4U + instPm * 6U) / 10U;
+            nextBackoff = 0U;
+            cooldown = 0U;
+        } else if (instPm < HELIX_YOUNG_EAGER_LEAF_STEPDOWN_SURV_PM) {
+            nextSurvPm = (prevClamped * 6U + instPm * 4U) / 10U;
+            nextBackoff = curBackoff > 0U ? (curBackoff - 1U) : 0U;
+            cooldown = 0U;
+        } else {
+            nextSurvPm = (prevClamped * 6U + instPm * 4U) / 10U;
+            uint32_t minProbeR = 4U;
+            if (committedRegions > 0U && committedRegions < 32U) {
+                uint32_t scaled = committedRegions >> 3;
+                minProbeR = scaled > 1U ? scaled : 1U;
+            }
+            if (nextSurvPm >= HELIX_YOUNG_EAGER_LEAF_BYPASS_SURV_PM &&
+                probedRegions >= minProbeR) {
+                cooldown = HELIX_YOUNG_EAGER_LEAF_COOLDOWN_BASE_OLD
+                           << curBackoff;
+                nextBackoff = curBackoff < HELIX_YOUNG_EAGER_LEAF_MAX_BACKOFF
+                                  ? (curBackoff + 1U)
+                                  : HELIX_YOUNG_EAGER_LEAF_MAX_BACKOFF;
+            }
+        }
+    }
+    if (outNextSurvPm != NULL) {
+        *outNextSurvPm = nextSurvPm;
+    }
+    if (outNextBackoff != NULL) {
+        *outNextBackoff = nextBackoff;
+    }
+    if (outCooldownOldGcs != NULL) {
+        *outCooldownOldGcs = cooldown;
+    }
+}
+
 uint32_t HelixPolicy_ComputeStarvedNurseryCap(uint32_t committed,
                                               uint32_t activeStripes) {
     uint32_t stripes = activeStripes < 1U ? 1U : activeStripes;

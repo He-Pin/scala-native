@@ -2327,6 +2327,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     HelixActivePool_ResetSlots(&heap->activeOldLeafCopyPool);
     HelixMediumPool_Reset(&heap->activeMediumPool);
     HelixMediumPool_Reset(&heap->activeMediumLeafPool);
+    HelixHeap_TenureAllYoungEagerLeafSTW(heap);
     HelixHeap_ClearRecycledGaps(heap);
     // Keep activePinnedPool slots intact across Old Mark if they still hold
     // permanent pins so subsequent BlobArray allocations continue packing into
@@ -4179,6 +4180,32 @@ final_mark_in_stw:;
     // updated baseline and backoff state.
     HelixHeap_CompleteExternalMemoryGcCycle(heap, preMarkExtBytes,
                                             preMarkRelEpoch);
+
+    // Tick `YOUNG_EAGER_LEAF` adaptive cooldown once per completed Old GC
+    // (or immediately clear cooldown if Old occupancy shrank below 25% or the
+    // 10s multi-TB wall-clock ceiling elapsed).
+    {
+        uint32_t eagerCd = atomic_load_explicit(
+            &heap->youngEagerLeafCooldownOldGcs, memory_order_acquire);
+        if (eagerCd > 0U) {
+            uint32_t commPostOld = HelixHeap_CommittedRegions(heap);
+            uint32_t oldPostOld =
+                atomic_load_explicit(&heap->oldRegionCount,
+                                     memory_order_relaxed) +
+                atomic_load_explicit(&heap->humongousRegionCount,
+                                     memory_order_relaxed);
+            uint64_t armedNs = atomic_load_explicit(
+                &heap->youngEagerLeafCooldownArmedNs, memory_order_relaxed);
+            bool wallExpired =
+                (armedNs > 0ULL && endNs >= armedNs &&
+                 (endNs - armedNs) >= HELIX_YOUNG_EAGER_LEAF_COOLDOWN_MAX_NS);
+            bool lowOldOcc = (commPostOld > 0U && ((uint64_t)oldPostOld * 4ULL <
+                                                   (uint64_t)commPostOld));
+            uint32_t nextCd = (lowOldOcc || wallExpired) ? 0U : (eagerCd - 1U);
+            atomic_store_explicit(&heap->youngEagerLeafCooldownOldGcs, nextCd,
+                                  memory_order_release);
+        }
+    }
 
     atomic_store_explicit(&heap->lastAnyGcEndNs, endNs, memory_order_release);
     atomic_store_explicit(&heap->phase, HELIX_PHASE_IDLE, memory_order_release);

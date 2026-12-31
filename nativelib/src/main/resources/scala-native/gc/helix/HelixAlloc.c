@@ -814,6 +814,12 @@ void helix_waitBgProgressSlice(HelixHeap *heap, uint64_t waitNs) {
     helix_waitBgProgressSliceEx(heap, waitNs, 1U, 0U);
 }
 
+void helix_waitBgProgressSliceForSpan(HelixHeap *heap, uint64_t waitNs,
+                                      uint32_t minRegionsNeeded) {
+    helix_waitBgProgressSliceEx(
+        heap, waitNs, minRegionsNeeded > 0U ? minRegionsNeeded : 1U, 0U);
+}
+
 static inline uint64_t helixCurrentThreadCpuNanos(void) {
 #if !defined(SCALANATIVE_GC_HELIX_NO_MMU) && !defined(TARGET_PLAYDATE) &&      \
     !defined(_WIN32) && defined(CLOCK_THREAD_CPUTIME_ID)
@@ -1146,9 +1152,11 @@ helix_chooseAllocEscalation(const HelixHeap *heap, uint32_t *ioStalls,
     bool gcActiveOrPending = helix_isGcActiveOrOldPending(heap);
     uint64_t curOldCnt =
         atomic_load_explicit(&heap->oldGcCount, memory_order_acquire);
-    uint32_t oldR =
+    uint32_t eagerR = HelixHeap_YoungEagerLeafRegions(heap);
+    uint32_t rawOldR =
         atomic_load_explicit(&heap->oldRegionCount, memory_order_acquire) +
         atomic_load_explicit(&heap->humongousRegionCount, memory_order_acquire);
+    uint32_t oldR = rawOldR > eagerR ? (rawOldR - eagerR) : 0U;
     uint32_t stripes = atomic_load_explicit(&heap->activeYoungPool.stripeCount,
                                             memory_order_acquire);
     HelixAllocEscalationInput in = {
@@ -1237,10 +1245,13 @@ static bool handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
     // finishing.
     if (forceOld && (!canUseRecycledGaps ||
                      !HelixHeap_HasUsableRecycledGapHeadroom(heap))) {
-        uint32_t forceOldR =
+        uint32_t forceEagerR = HelixHeap_YoungEagerLeafRegions(heap);
+        uint32_t rawForceOldR =
             atomic_load_explicit(&heap->oldRegionCount, memory_order_acquire) +
             atomic_load_explicit(&heap->humongousRegionCount,
                                  memory_order_acquire);
+        uint32_t forceOldR =
+            rawForceOldR > forceEagerR ? (rawForceOldR - forceEagerR) : 0U;
         if (forceOldR > 0U && !helix_hasRepeatedZeroReclaimOld(heap) &&
             !atomic_load_explicit(&heap->bgShutdown, memory_order_acquire) &&
             HelixHeap_EnsureBgCoordinator(heap)) {
@@ -1350,8 +1361,10 @@ static bool handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
             // regions exist (`evacY >= 2`, or `evacY >= 1` when critically at
             // `baseReserveR`), run full-core Young GC; otherwise assist Old GC
             // in bounded microsecond slices or wait for Old GC to complete.
+            uint32_t oEagerR = HelixHeap_YoungEagerLeafRegions(heap);
             uint32_t yNow = atomic_load_explicit(&heap->youngRegionCount,
-                                                 memory_order_acquire);
+                                                 memory_order_acquire) +
+                            oEagerR;
             uint32_t yNonEvac = HelixHeap_LastNonEvacuableYoungRegions(heap);
             uint32_t evacY = yNow > yNonEvac ? (yNow - yNonEvac) : 0U;
             // For normal 1-region TLAB stalls, reclaiming even 1 Young region
@@ -1359,10 +1372,13 @@ static bool handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
             // multi-region Medium/Humongous stalls wait for enough evacuable
             // Young regions (or 0 free) so Old GC can reclaim contiguous runs.
             uint32_t commNowO = HelixHeap_CommittedRegions(heap);
-            uint32_t oldNowO = atomic_load_explicit(&heap->oldRegionCount,
-                                                    memory_order_acquire) +
-                               atomic_load_explicit(&heap->humongousRegionCount,
-                                                    memory_order_acquire);
+            uint32_t rawOldNowO =
+                atomic_load_explicit(&heap->oldRegionCount,
+                                     memory_order_acquire) +
+                atomic_load_explicit(&heap->humongousRegionCount,
+                                     memory_order_acquire);
+            uint32_t oldNowO =
+                rawOldNowO > oEagerR ? (rawOldNowO - oEagerR) : 0U;
             bool fixedCapOldGroup =
                 atomic_load_explicit(&heap->oldGroupEvacActive,
                                      memory_order_acquire) &&
@@ -1483,13 +1499,17 @@ static bool handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
         // tiny 1-region Young GCs that return 1 region and defer Old GC.
         uint32_t idleYoungR =
             atomic_load_explicit(&heap->youngRegionCount, memory_order_acquire);
+        uint32_t idleEagerR = HelixHeap_YoungEagerLeafRegions(heap);
         uint32_t idleNonEvacR = HelixHeap_LastNonEvacuableYoungRegions(heap);
         uint32_t idleEvacY =
-            idleYoungR > idleNonEvacR ? (idleYoungR - idleNonEvacR) : 0U;
-        uint32_t idleOldR =
+            (idleYoungR > idleNonEvacR ? (idleYoungR - idleNonEvacR) : 0U) +
+            idleEagerR;
+        uint32_t rawIdleOldR =
             atomic_load_explicit(&heap->oldRegionCount, memory_order_acquire) +
             atomic_load_explicit(&heap->humongousRegionCount,
                                  memory_order_acquire);
+        uint32_t idleOldR =
+            rawIdleOldR > idleEagerR ? (rawIdleOldR - idleEagerR) : 0U;
         uint32_t idleCommR = HelixHeap_CommittedRegions(heap);
         uint32_t idleFreeR =
             atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire);
@@ -1514,9 +1534,9 @@ static bool handleAllocationStallEx(HelixHeap *heap, uint32_t minRegionsNeeded,
             HelixPolicy_ShouldPreferOldOnStall(&prefIn) ||
             HelixPolicy_ShouldSkipIdleYoungOnMultiRunStall(&prefIn) ||
             (!triedFreshOldThisStall &&
-             HelixCollector_IsSparseSurvivorPingPong(heap, idleCommR,
-                                                     idleYoungR, idleFreeR));
-        if (!oldDominatesTinyYoung && idleYoungR > 0U &&
+             HelixCollector_IsSparseSurvivorPingPong(
+                 heap, idleCommR, idleYoungR + idleEagerR, idleFreeR));
+        if (!oldDominatesTinyYoung && (idleYoungR + idleEagerR) > 0U &&
             (idleEvacY > 0U ||
              atomic_load_explicit(&heap->consecutiveYoungSkips,
                                   memory_order_acquire) == 0U)) {
@@ -2402,11 +2422,14 @@ static void *allocRawMemoryExBody(HelixHeap *heap, size_t alignedSize,
             } else if (!helix_isInEmergencyOom() &&
                        freeNow <= minFreeNow + (paceBand << 1) &&
                        commNow > 0U) {
-                uint32_t oldNow =
+                uint32_t eagerNow = HelixHeap_YoungEagerLeafRegions(heap);
+                uint32_t rawOldNow =
                     atomic_load_explicit(&heap->oldRegionCount,
                                          memory_order_relaxed) +
                     atomic_load_explicit(&heap->humongousRegionCount,
                                          memory_order_relaxed);
+                uint32_t oldNow =
+                    rawOldNow > eagerNow ? (rawOldNow - eagerNow) : 0U;
                 if (oldNow * 2U >= commNow &&
                     HelixHeap_EnsureBgCoordinator(heap)) {
                     HelixHeap_RequestAsyncGC(heap, false, true);
@@ -2491,11 +2514,14 @@ static void *allocRawMemoryExBody(HelixHeap *heap, size_t alignedSize,
                 // GC is currently running (reclaiming Yuasa SATB floating
                 // garbage concurrently before ever escalating to Full-STW).
                 idleStalls++;
-                uint32_t humOldR =
+                uint32_t humEagerR = HelixHeap_YoungEagerLeafRegions(heap);
+                uint32_t rawHumOldR =
                     atomic_load_explicit(&heap->oldRegionCount,
                                          memory_order_acquire) +
                     atomic_load_explicit(&heap->humongousRegionCount,
                                          memory_order_acquire);
+                uint32_t humOldR =
+                    rawHumOldR > humEagerR ? (rawHumOldR - humEagerR) : 0U;
                 bool wantForceOld = (idleStalls >= 2U) && !humForcedOld &&
                                     humOldR > 0U &&
                                     !helix_hasRepeatedZeroReclaimOld(heap);
@@ -2512,10 +2538,11 @@ static void *allocRawMemoryExBody(HelixHeap *heap, size_t alignedSize,
                                             memory_order_acquire) <
                            humEntryOldTarget &&
                        !helix_hasRepeatedZeroReclaimOld(heap) &&
-                       (atomic_load_explicit(&heap->oldRegionCount,
-                                             memory_order_acquire) +
-                        atomic_load_explicit(&heap->humongousRegionCount,
-                                             memory_order_acquire)) > 0U) {
+                       ((atomic_load_explicit(&heap->oldRegionCount,
+                                              memory_order_acquire) +
+                         atomic_load_explicit(&heap->humongousRegionCount,
+                                              memory_order_acquire)) >
+                        HelixHeap_YoungEagerLeafRegions(heap))) {
                 humForcedOld = true;
                 idleStalls++;
                 if (handleAllocationStallEx(heap, waitSpan, humEntryFull, false,

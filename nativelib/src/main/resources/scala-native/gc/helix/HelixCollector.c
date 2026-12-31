@@ -912,11 +912,18 @@ static void rescuePinnedCSetSlotVisitor(HelixHeap *heap, void *slot,
                     &heap->youngPinLiveBitmap,
                     HelixHeap_GranuleIndex(heap, (uintptr_t)tObj));
             }
+        } else if (UNLIKELY(heap->csetTable[targetR] ==
+                            HELIX_CSET_YOUNG_EAGER_LEAF)) {
+            uint32_t headId = HelixHeap_SpanHeadId(heap, targetR);
+            HelixRegion_SetFlag(&heap->regions[headId],
+                                HELIX_REGION_FLAG_LEAF_HIT);
         }
         HelixRegionState resSt = (HelixRegionState)atomic_load_explicit(
             &heap->regions[targetR].state, memory_order_relaxed);
         if (resSt == HELIX_REGION_YOUNG ||
-            resSt == HELIX_REGION_YOUNG_SURVIVOR) {
+            resSt == HELIX_REGION_YOUNG_SURVIVOR ||
+            UNLIKELY(HelixRegion_HasFlagRelaxed(
+                &heap->regions[targetR], HELIX_REGION_FLAG_YOUNG_EAGER))) {
             size_t sc = HelixHeap_CardIndex(heap, (uintptr_t)slot);
             heap->cardTable[sc] = 1;
         }
@@ -1717,9 +1724,12 @@ void HelixCollector_CheckTriggers(HelixHeap *heap) {
 
     uint32_t youngR =
         atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
-    uint32_t oldR =
+    uint32_t eagerLeafR = HelixHeap_YoungEagerLeafRegions(heap);
+    uint32_t rawOldR =
         atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
         atomic_load_explicit(&heap->humongousRegionCount, memory_order_relaxed);
+    uint32_t effYoungR = youngR + eagerLeafR;
+    uint32_t oldR = rawOldR > eagerLeafR ? (rawOldR - eagerLeafR) : 0U;
 
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     // Early async pre-warm: once allocations cross ~12.5% of initial committed
@@ -1732,7 +1742,7 @@ void HelixCollector_CheckTriggers(HelixHeap *heap) {
         preWarmThreshold = 2U;
     if (preWarmThreshold > 8U)
         preWarmThreshold = 8U;
-    if (UNLIKELY((youngR + oldR >= preWarmThreshold ||
+    if (UNLIKELY((effYoungR + oldR >= preWarmThreshold ||
                   atomic_load_explicit(&heap->periodicGcIntervalNs,
                                        memory_order_relaxed) > 0ULL) &&
                  atomic_load_explicit(&heap->bgInitState,
@@ -1743,7 +1753,8 @@ void HelixCollector_CheckTriggers(HelixHeap *heap) {
 
     uint32_t freeR =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
-    bool needYoung = helix_shouldTriggerYoungGC(heap, committed, youngR, freeR);
+    bool needYoung =
+        helix_shouldTriggerYoungGC(heap, committed, effYoungR, freeR);
     uint32_t baseDyn =
         HelixCollector_ComputeBaseOldTriggerRegions(heap, committed);
     uint32_t oldMinR =
@@ -1964,8 +1975,9 @@ void HelixCollector_CollectExplicit(HelixHeap *heap) {
                                          memory_order_acquire)) {
                     needWaitForBgOld = true;
                 } else {
-                    if (atomic_load_explicit(&heap->youngRegionCount,
-                                             memory_order_acquire) > 0U &&
+                    if ((atomic_load_explicit(&heap->youngRegionCount,
+                                              memory_order_acquire) +
+                         HelixHeap_YoungEagerLeafRegions(heap)) > 0U &&
                         !atomic_load_explicit(&heap->youngGcBlocked,
                                               memory_order_acquire)) {
                         (void)HelixCollector_CollectYoung(heap, isMutator);

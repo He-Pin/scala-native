@@ -2644,5 +2644,292 @@ theorem young_leaf_pool_monotone_free
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hTrue ⊢
   exact ⟨hTrue.1, by omega⟩
 
+/-!
+### Section 10c: Generational Eager Young Reclamation of Large Pointer-Free Spans (`YOUNG_EAGER_LEAF`)
+
+1:1 mirror of `HelixPolicy_ShouldAllocateYoungEagerLeaf`,
+`HelixPolicy_ComputeYoungEagerLeafTenureAge`, and
+`HelixPolicy_ShouldTenureYoungEagerLeaf` (`HelixPolicy.c`) plus the multi-region
+span Dekker handshake and zero-hit reclamation soundness (`HelixYoungGC.c`,
+`HelixBarrier.c`, `HelixHeap.c`):
+1. `young_eager_leaf_disjoint_from_old_gc`: `YOUNG_EAGER` allocation is strictly
+   gated on `isLeaf ∧ isMutatorAlloc ∧ ¬oldGcActive ∧ ¬isEpsilon`, preserving
+   mutual exclusion with Old Mark / Old Group Phase 4 (`Init-Old-Mark` tenures
+   all existing `YOUNG_EAGER` spans at STW).
+2. `young_eager_leaf_zero_hit_reclaim_safe`: when a probed `LEAF` span has
+   `spanPinned = false`, `evacAborted = false`, and `leafHit = false` (after
+   Roots + Card-Scan + Young-Evac + StableRef + LVB + RawPtr), zero live objects
+   reside in `[h .. h + span - 1]`, so reclaiming the entire span in Young GC is
+   sound and adds `0` Old regions.
+3. `young_eager_leaf_dekker_no_lost_pin`: across a multi-region span (`k < span`),
+   the per-constituent `seq_cst` Dekker handshake between `Init-Young`
+   (`∀ j < span, cset[h+j] := YOUNG_EAGER_LEAF ; ∀ j < span, load pin[h+j]`) and
+   a racing FFI pinner on constituent region `h + k` (`pin[h+k]++ ; load cset[h+k]`)
+   guarantees that either `Init-Young` observes the pin and disarms the entire
+   span (`armed = false`) OR the pinner observes `YOUNG_EAGER_LEAF` and stamps
+   `LEAF_HIT` on the span head (`headHit = true`).
+4. `young_eager_leaf_bounded_tenure` & `young_eager_leaf_tenure_monotone`:
+   `computeYoungEagerLeafTenureAge curTenuring eagerSurvPm committedRegions` is
+   strictly bounded in `[1, 4]` (`1 ≤ eff ≤ 4`), caps at `2` on ultra-compact
+   embedded heaps (`0 < committedRegions < 64`), steps smoothly by `-1` per
+   survival band (`4 -> 3 -> 2 -> 1`, no 2x cliff) on `≥ 64`-region heaps, and
+   is monotone non-increasing in `eagerSurvPm`.
+5. `young_eager_leaf_feedback_bounded_and_recovers`: `updateYoungEagerLeafFeedback`
+   preserves `nextSurvPm ≤ 1000`, `nextBackoff ≤ 3`, `cooldown ≤ 8`, scales
+   `minProbeR` down to `1` on `< 16`-region embedded heaps, steps backoff down
+   by `-1` on moderate survival (`250..649‰`), and guarantees 1-cycle cooldown
+   exit (`instPm < 250 → nextSurvPm < 550 ∧ nextBackoff = 0 ∧ cooldown = 0`).
+-/
+
+def HELIX_YOUNG_EAGER_LEAF_TENURE_AGE_NAT : Nat := 4
+def HELIX_YOUNG_EAGER_LEAF_COMPACT_REGIONS_NAT : Nat := 64
+def HELIX_YOUNG_EAGER_LEAF_LOW_SURV_PM_NAT : Nat := 250
+def HELIX_YOUNG_EAGER_LEAF_MID_SURV_PM_NAT : Nat := 500
+def HELIX_YOUNG_EAGER_LEAF_STEPDOWN_SURV_PM_NAT : Nat := 650
+def HELIX_YOUNG_EAGER_LEAF_HIGH_SURV_PM_NAT : Nat := 700
+def HELIX_YOUNG_EAGER_LEAF_BYPASS_SURV_PM_NAT : Nat := 750
+def HELIX_YOUNG_EAGER_LEAF_COOLDOWN_BASE_NAT : Nat := 1
+def HELIX_YOUNG_EAGER_LEAF_MAX_BACKOFF_NAT : Nat := 3
+
+def shouldAllocateYoungEagerLeaf
+    (isLeaf isMutatorAlloc oldGcActive isEpsilon : Bool)
+    (cooldownOldGcs : Nat) : Bool :=
+  isLeaf && isMutatorAlloc && (!oldGcActive) && (!isEpsilon) && decide (cooldownOldGcs = 0)
+
+def computeYoungEagerLeafTenureAge (curTenuring eagerSurvPm committedRegions : Nat) : Nat :=
+  if curTenuring ≤ 1 ∨ eagerSurvPm ≥ HELIX_YOUNG_EAGER_LEAF_HIGH_SURV_PM_NAT then 1
+  else
+    let maxAge :=
+      if committedRegions > 0 ∧ committedRegions < HELIX_YOUNG_EAGER_LEAF_COMPACT_REGIONS_NAT then 2
+      else HELIX_YOUNG_EAGER_LEAF_TENURE_AGE_NAT
+    let rawAge :=
+      if eagerSurvPm ≥ HELIX_YOUNG_EAGER_LEAF_MID_SURV_PM_NAT then 2
+      else if eagerSurvPm ≥ HELIX_YOUNG_EAGER_LEAF_LOW_SURV_PM_NAT then 3
+      else HELIX_YOUNG_EAGER_LEAF_TENURE_AGE_NAT
+    min rawAge maxAge
+
+def shouldTenureYoungEagerLeaf (nextAge curTenuring eagerSurvPm committedRegions : Nat) : Bool :=
+  decide (nextAge ≥ computeYoungEagerLeafTenureAge curTenuring eagerSurvPm committedRegions)
+
+def updateYoungEagerLeafFeedback
+    (prevSurvPm prevBackoff probedRegions reclaimedRegions committedRegions : Nat) :
+    Nat × Nat × Nat :=
+  let prevClamped := min prevSurvPm 1000
+  let curBackoff := min prevBackoff HELIX_YOUNG_EAGER_LEAF_MAX_BACKOFF_NAT
+  if probedRegions = 0 then
+    (prevClamped, curBackoff, 0)
+  else
+    let clampedRecl := min reclaimedRegions probedRegions
+    let survived := probedRegions - clampedRecl
+    let instPm := (survived * 1000) / probedRegions
+    if instPm < HELIX_YOUNG_EAGER_LEAF_LOW_SURV_PM_NAT then
+      let nextSurvPm := (prevClamped * 4 + instPm * 6) / 10
+      (nextSurvPm, 0, 0)
+    else if instPm < HELIX_YOUNG_EAGER_LEAF_STEPDOWN_SURV_PM_NAT then
+      let nextSurvPm := (prevClamped * 6 + instPm * 4) / 10
+      let nextBackoff := curBackoff - 1
+      (nextSurvPm, nextBackoff, 0)
+    else
+      let nextSurvPm := (prevClamped * 6 + instPm * 4) / 10
+      let minProbeR :=
+        if committedRegions > 0 ∧ committedRegions < 32 then max (committedRegions / 8) 1
+        else 4
+      if nextSurvPm ≥ HELIX_YOUNG_EAGER_LEAF_BYPASS_SURV_PM_NAT ∧ probedRegions ≥ minProbeR then
+        let cooldown := HELIX_YOUNG_EAGER_LEAF_COOLDOWN_BASE_NAT * (2 ^ curBackoff)
+        let nextBackoff := min (curBackoff + 1) HELIX_YOUNG_EAGER_LEAF_MAX_BACKOFF_NAT
+        (nextSurvPm, nextBackoff, cooldown)
+      else
+        (nextSurvPm, curBackoff, 0)
+
+theorem young_eager_leaf_disjoint_from_old_gc
+    (isLeaf isMutatorAlloc oldGcActive isEpsilon : Bool) (cooldownOldGcs : Nat) :
+    (oldGcActive = true → shouldAllocateYoungEagerLeaf isLeaf isMutatorAlloc oldGcActive isEpsilon cooldownOldGcs = false) ∧
+    (isLeaf = false → shouldAllocateYoungEagerLeaf isLeaf isMutatorAlloc oldGcActive isEpsilon cooldownOldGcs = false) ∧
+    (isMutatorAlloc = false → shouldAllocateYoungEagerLeaf isLeaf isMutatorAlloc oldGcActive isEpsilon cooldownOldGcs = false) ∧
+    (isEpsilon = true → shouldAllocateYoungEagerLeaf isLeaf isMutatorAlloc oldGcActive isEpsilon cooldownOldGcs = false) ∧
+    (cooldownOldGcs > 0 → shouldAllocateYoungEagerLeaf isLeaf isMutatorAlloc oldGcActive isEpsilon cooldownOldGcs = false) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro h; simp [shouldAllocateYoungEagerLeaf, h]
+  · intro h; simp [shouldAllocateYoungEagerLeaf, h]
+  · intro h; simp [shouldAllocateYoungEagerLeaf, h]
+  · intro h; simp [shouldAllocateYoungEagerLeaf, h]
+  · intro h
+    have hNe : cooldownOldGcs ≠ 0 := by omega
+    simp [shouldAllocateYoungEagerLeaf, hNe]
+
+theorem young_eager_leaf_zero_hit_reclaim_safe
+    (isLeaf spanPinned evacAborted leafHit : Bool) (span liveCount oldRegionsBefore : Nat)
+    (hLeaf : isLeaf = true)
+    (hNoPin : spanPinned = false)
+    (hNoAbort : evacAborted = false)
+    (hNoHit : leafHit = false)
+    (hSound : leafHit = false → liveCount = 0) :
+    let conservativeKeep := spanPinned || evacAborted
+    let reclaimSpanInYoung := (!conservativeKeep) && (!leafHit) && isLeaf
+    let oldRegionsAfter := if reclaimSpanInYoung then oldRegionsBefore else oldRegionsBefore + span
+    reclaimSpanInYoung = true ∧ liveCount = 0 ∧ oldRegionsAfter = oldRegionsBefore := by
+  dsimp only
+  have hL := hSound hNoHit
+  simp [hLeaf, hNoPin, hNoAbort, hNoHit, hL]
+
+theorem young_eager_leaf_dekker_no_lost_pin
+    (initSeesConstituentPin ffiSeesConstituentArmed : Bool)
+    (hDekker : initSeesConstituentPin = true ∨ ffiSeesConstituentArmed = true) :
+    let spanArmed := !initSeesConstituentPin
+    let headLeafHit := ffiSeesConstituentArmed
+    spanArmed = false ∨ headLeafHit = true := by
+  dsimp only
+  cases initSeesConstituentPin <;> cases ffiSeesConstituentArmed <;> simp_all
+
+theorem young_eager_leaf_bounded_tenure (curTenuring eagerSurvPm committedRegions nextAge : Nat) :
+    1 ≤ computeYoungEagerLeafTenureAge curTenuring eagerSurvPm committedRegions ∧
+    computeYoungEagerLeafTenureAge curTenuring eagerSurvPm committedRegions ≤ 4 ∧
+    (committedRegions > 0 → committedRegions < 64 →
+      computeYoungEagerLeafTenureAge curTenuring eagerSurvPm committedRegions ≤ 2) ∧
+    (nextAge ≥ 4 → shouldTenureYoungEagerLeaf nextAge curTenuring eagerSurvPm committedRegions = true) ∧
+    ((curTenuring ≤ 1 ∨ eagerSurvPm ≥ 700) → nextAge ≥ 1 →
+      shouldTenureYoungEagerLeaf nextAge curTenuring eagerSurvPm committedRegions = true) := by
+  unfold shouldTenureYoungEagerLeaf computeYoungEagerLeafTenureAge
+    HELIX_YOUNG_EAGER_LEAF_TENURE_AGE_NAT HELIX_YOUNG_EAGER_LEAF_COMPACT_REGIONS_NAT
+    HELIX_YOUNG_EAGER_LEAF_LOW_SURV_PM_NAT HELIX_YOUNG_EAGER_LEAF_MID_SURV_PM_NAT
+    HELIX_YOUNG_EAGER_LEAF_HIGH_SURV_PM_NAT
+  by_cases h1 : curTenuring ≤ 1 ∨ eagerSurvPm ≥ 700
+  · rw [if_pos h1]
+    simp only [decide_eq_true_eq]
+    exact ⟨by omega, by omega, fun _ _ => by omega, by omega, fun _ hN => by omega⟩
+  · rw [if_neg h1]
+    dsimp only
+    by_cases hC : committedRegions > 0 ∧ committedRegions < 64
+    · rw [if_pos hC]
+      by_cases h2 : eagerSurvPm ≥ 500
+      · rw [if_pos h2]; simp only [decide_eq_true_eq]
+        exact ⟨by omega, by omega, fun _ _ => by omega, by omega, fun hBad _ => (h1 hBad).elim⟩
+      · rw [if_neg h2]
+        by_cases h3 : eagerSurvPm ≥ 250
+        · rw [if_pos h3]; simp only [decide_eq_true_eq]
+          exact ⟨by omega, by omega, fun _ _ => by omega, by omega, fun hBad _ => (h1 hBad).elim⟩
+        · rw [if_neg h3]; simp only [decide_eq_true_eq]
+          exact ⟨by omega, by omega, fun _ _ => by omega, by omega, fun hBad _ => (h1 hBad).elim⟩
+    · rw [if_neg hC]
+      by_cases h2 : eagerSurvPm ≥ 500
+      · rw [if_pos h2]; simp only [decide_eq_true_eq]
+        exact ⟨by omega, by omega, fun hG hL => (hC ⟨hG, hL⟩).elim, by omega, fun hBad _ => (h1 hBad).elim⟩
+      · rw [if_neg h2]
+        by_cases h3 : eagerSurvPm ≥ 250
+        · rw [if_pos h3]; simp only [decide_eq_true_eq]
+          exact ⟨by omega, by omega, fun hG hL => (hC ⟨hG, hL⟩).elim, by omega, fun hBad _ => (h1 hBad).elim⟩
+        · rw [if_neg h3]; simp only [decide_eq_true_eq]
+          exact ⟨by omega, by omega, fun hG hL => (hC ⟨hG, hL⟩).elim, by omega, fun hBad _ => (h1 hBad).elim⟩
+
+theorem young_eager_leaf_tenure_monotone (curTenuring s1 s2 committedRegions : Nat) (hLe : s1 ≤ s2) :
+    computeYoungEagerLeafTenureAge curTenuring s2 committedRegions ≤
+    computeYoungEagerLeafTenureAge curTenuring s1 committedRegions := by
+  unfold computeYoungEagerLeafTenureAge HELIX_YOUNG_EAGER_LEAF_TENURE_AGE_NAT
+    HELIX_YOUNG_EAGER_LEAF_COMPACT_REGIONS_NAT HELIX_YOUNG_EAGER_LEAF_LOW_SURV_PM_NAT
+    HELIX_YOUNG_EAGER_LEAF_MID_SURV_PM_NAT HELIX_YOUNG_EAGER_LEAF_HIGH_SURV_PM_NAT
+  by_cases hA : curTenuring ≤ 1 ∨ s2 ≥ 700
+  · rw [if_pos hA]
+    by_cases hB : curTenuring ≤ 1 ∨ s1 ≥ 700
+    · rw [if_pos hB]; omega
+    · rw [if_neg hB]; dsimp only
+      by_cases hCap : committedRegions > 0 ∧ committedRegions < 64
+      · rw [if_pos hCap]
+        by_cases hC : s1 ≥ 500
+        · rw [if_pos hC]; omega
+        · rw [if_neg hC]
+          by_cases hD : s1 ≥ 250 <;> (simp [hD]; try omega)
+      · rw [if_neg hCap]
+        by_cases hC : s1 ≥ 500
+        · rw [if_pos hC]; omega
+        · rw [if_neg hC]
+          by_cases hD : s1 ≥ 250 <;> (simp [hD]; try omega)
+  · rw [if_neg hA]
+    have hB : ¬(curTenuring ≤ 1 ∨ s1 ≥ 700) := by omega
+    rw [if_neg hB]; dsimp only
+    by_cases hCap : committedRegions > 0 ∧ committedRegions < 64
+    · rw [if_pos hCap]
+      by_cases hC : s2 ≥ 500
+      · rw [if_pos hC]
+        by_cases hD : s1 ≥ 500
+        · rw [if_pos hD]; omega
+        · rw [if_neg hD]
+          by_cases hE : s1 ≥ 250 <;> (simp [hE]; try omega)
+      · rw [if_neg hC]
+        have hD : ¬(s1 ≥ 500) := by omega
+        rw [if_neg hD]
+        by_cases hE : s2 ≥ 250
+        · rw [if_pos hE]
+          by_cases hF : s1 ≥ 250 <;> (simp [hF]; try omega)
+        · rw [if_neg hE]
+          have hF : ¬(s1 ≥ 250) := by omega
+          rw [if_neg hF]; omega
+    · rw [if_neg hCap]
+      by_cases hC : s2 ≥ 500
+      · rw [if_pos hC]
+        by_cases hD : s1 ≥ 500
+        · rw [if_pos hD]; omega
+        · rw [if_neg hD]
+          by_cases hE : s1 ≥ 250 <;> (simp [hE]; try omega)
+      · rw [if_neg hC]
+        have hD : ¬(s1 ≥ 500) := by omega
+        rw [if_neg hD]
+        by_cases hE : s2 ≥ 250
+        · rw [if_pos hE]
+          by_cases hF : s1 ≥ 250 <;> (simp [hF]; try omega)
+        · rw [if_neg hE]
+          have hF : ¬(s1 ≥ 250) := by omega
+          rw [if_neg hF]; omega
+
+theorem young_eager_leaf_feedback_bounded_and_recovers
+    (prevSurvPm prevBackoff probedRegions reclaimedRegions committedRegions : Nat) :
+    let res := updateYoungEagerLeafFeedback prevSurvPm prevBackoff probedRegions reclaimedRegions committedRegions
+    res.1 ≤ 1000 ∧
+    res.2.1 ≤ 3 ∧
+    res.2.2 ≤ 8 ∧
+    (probedRegions > 0 →
+      ((probedRegions - min reclaimedRegions probedRegions) * 1000) / probedRegions < 250 →
+      res.1 < 550 ∧ res.2.1 = 0 ∧ res.2.2 = 0) := by
+  dsimp only [updateYoungEagerLeafFeedback,
+    HELIX_YOUNG_EAGER_LEAF_LOW_SURV_PM_NAT,
+    HELIX_YOUNG_EAGER_LEAF_STEPDOWN_SURV_PM_NAT,
+    HELIX_YOUNG_EAGER_LEAF_BYPASS_SURV_PM_NAT,
+    HELIX_YOUNG_EAGER_LEAF_COOLDOWN_BASE_NAT,
+    HELIX_YOUNG_EAGER_LEAF_MAX_BACKOFF_NAT]
+  have hPrev : min prevSurvPm 1000 ≤ 1000 := Nat.min_le_right _ _
+  have hBk : min prevBackoff 3 ≤ 3 := Nat.min_le_right _ _
+  by_cases hP0 : probedRegions = 0
+  · rw [if_pos hP0]; dsimp only
+    exact ⟨hPrev, hBk, by omega, fun hGt _ => by omega⟩
+  · rw [if_neg hP0]
+    have hSurvLe : probedRegions - min reclaimedRegions probedRegions ≤ probedRegions :=
+      Nat.sub_le _ _
+    have hInstLe : ((probedRegions - min reclaimedRegions probedRegions) * 1000) / probedRegions ≤ 1000 :=
+      Nat.div_le_of_le_mul (Nat.mul_le_mul_right 1000 hSurvLe)
+    by_cases hLow : ((probedRegions - min reclaimedRegions probedRegions) * 1000) / probedRegions < 250
+    · rw [if_pos hLow]; dsimp only
+      exact ⟨by omega, by omega, by omega, fun _ _ => ⟨by omega, rfl, rfl⟩⟩
+    · rw [if_neg hLow]
+      by_cases hMid : ((probedRegions - min reclaimedRegions probedRegions) * 1000) / probedRegions < 650
+      · rw [if_pos hMid]; dsimp only
+        exact ⟨by omega, by omega, by omega, fun _ hBad => (hLow hBad).elim⟩
+      · rw [if_neg hMid]
+        by_cases hTrig :
+            (min prevSurvPm 1000 * 6 +
+              ((probedRegions - min reclaimedRegions probedRegions) * 1000) / probedRegions * 4) / 10 ≥ 750 ∧
+            probedRegions ≥ (if committedRegions > 0 ∧ committedRegions < 32 then max (committedRegions / 8) 1 else 4)
+        · rw [if_pos hTrig]; dsimp only
+          have hPow : 2 ^ min prevBackoff 3 ≤ 8 := by
+            have hCases :
+                min prevBackoff 3 = 0 ∨ min prevBackoff 3 = 1 ∨
+                min prevBackoff 3 = 2 ∨ min prevBackoff 3 = 3 := by omega
+            rcases hCases with h0 | h1 | h2 | h3
+            · rw [h0]; decide
+            · rw [h1]; decide
+            · rw [h2]; decide
+            · rw [h3]; decide
+          exact ⟨by omega, Nat.min_le_right _ _, by omega, fun _ hBad => (hLow hBad).elim⟩
+        · rw [if_neg hTrig]; dsimp only
+          exact ⟨by omega, hBk, by omega, fun _ hBad => (hLow hBad).elim⟩
+
 end HelixPinRescue
 

@@ -133,6 +133,7 @@ KERNELS=(
   "direct_page_store_abandon_dpor.c"
   "ext_pressure_and_pin_fastpath_dpor.c"
   "young_pin_probe_dpor.c"
+  "young_eager_leaf_dpor.c"
 )
 if [[ "${#KERNELS[@]}" -eq 0 ]]; then
   echo "ERROR: KERNELS list is empty (vacuous GenMC configuration)!" >&2
@@ -676,6 +677,7 @@ for model in "${PARSED_MODELS[@]}"; do
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "inline_cmpxchg_fastpath_dpor.c (missing fastL card mark)" "inline_cmpxchg_fastpath_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_NOCARD_MODEL=1
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "old_group_snap_1c_dpor.c (Phase 4.3 late copy vs prune race)" "old_group_snap_1c_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_LATE_RACE_MODEL=1
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "young_pin_probe_dpor.c (relaxed Dekker transientPin vs csetTable)" "young_pin_probe_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_DEKKER_MODEL=1
+  register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "young_eager_leaf_dpor.c (relaxed Dekker cont-region pin vs csetTable)" "young_eager_leaf_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_DEKKER_MODEL=1
 
   add_header "=== [GenMC/${model_upper} Gate B] Production Helix C11 Exhaustive Verification ==="
   for k in "${KERNELS[@]}"; do

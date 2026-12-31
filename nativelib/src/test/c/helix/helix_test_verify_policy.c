@@ -6828,11 +6828,14 @@ NOINLINE static size_t test103TopUpOldBlobs(_Atomic(uintptr_t) *holderRoot,
                                             size_t filled, size_t maxSlots,
                                             size_t blobBytes,
                                             uint32_t stopFreeR) {
+    const size_t elemCount = blobBytes / sizeof(HelixRef_t);
     while (filled < maxSlots &&
            atomic_load_explicit(&helixHeap.freeRegionCount,
                                 memory_order_acquire) > stopFreeR) {
+        // Use pointer-bearing `Object[]` medium blobs so setup lands directly
+        // in Old (rather than `YOUNG_EAGER_LEAF` Young-reclaimable spans).
         ArrayHeader *blob = (ArrayHeader *)scalanative_GC_alloc_array(
-            byteArrayRtti, blobBytes, 1U);
+            objArrayRtti, elemCount, sizeof(HelixRef_t));
         assert(blob != NULL);
         ArrayHeader *hCur = (ArrayHeader *)helixLoadRef(holderRoot);
         HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(hCur + 1);
@@ -20634,4 +20637,739 @@ NOINLINE void test_raw_ptr_box_keeps_pinned_leaf_region(void) {
     t145ScrubStack();
     HelixCollector_CollectFullSTW(heap, true, false);
     printf("  [Test 148] PASS\n");
+}
+
+// =============================================================================
+// [Test 149] Generational Eager Young Reclamation of Large Pointer-Free Spans
+//            (`HELIX_REGION_FLAG_YOUNG_EAGER` / `HELIX_CSET_YOUNG_EAGER_LEAF`):
+//            4x Medium LEAF Super-Regions `(0.5R, 2R]` & Humongous LEAF Spans
+//            Reclaimed Directly in Young GC (0 Old GC), 1-Cycle Grace + 2-Cycle
+//            Tenuring, Interior-Cont Stack/BoxedPtr/Scoped-Pin/WeakRef Safety,
+//            Old-GC Mutual Exclusion, and Multi-Threaded Burst Churn
+// =============================================================================
+static NOINLINE void test149AllocDeadMediumAndHumongousLeaf(size_t medBytes,
+                                                            size_t humBytes) {
+    for (int i = 0; i < 6; i++) {
+        ArrayHeader *m = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, medBytes, 1U);
+        assert(m != NULL);
+        memset(m + 1, 0x31 + i, 4096U);
+        uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)m);
+        assert(HelixRegion_HasFlag(&helixHeap.regions[rIdx],
+                                   HELIX_REGION_FLAG_YOUNG_EAGER));
+    }
+    for (int i = 0; i < 2; i++) {
+        ArrayHeader *h = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, humBytes, 1U);
+        assert(h != NULL);
+        memset(h + 1, 0x51 + i, 4096U);
+        uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)h);
+        assert(HelixRegion_HasFlag(&helixHeap.regions[rIdx],
+                                   HELIX_REGION_FLAG_YOUNG_EAGER));
+    }
+    volatile uintptr_t scrub[16] = {0};
+    (void)scrub[0];
+}
+
+static NOINLINE void
+test149PopulateGraceOldHolder(_Atomic(uintptr_t) *holderRoot, size_t medBytes,
+                              size_t humBytes) {
+    ArrayHeader *holder = (ArrayHeader *)helixLoadRef(holderRoot);
+    assert(holder != NULL);
+    HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(holder + 1);
+
+    ArrayHeader *m =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, medBytes, 1U);
+    assert(m != NULL);
+    memset(m + 1, 0xA1, medBytes);
+    uint32_t mrIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)m);
+    assert(HelixRegion_HasFlag(&helixHeap.regions[mrIdx],
+                               HELIX_REGION_FLAG_YOUNG_EAGER));
+    helixStoreRef(&slots[0], m);
+
+    ArrayHeader *h =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, humBytes, 1U);
+    assert(h != NULL);
+    memset(h + 1, 0xB2, humBytes);
+    uint32_t hrIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)h);
+    assert(HelixRegion_HasFlag(&helixHeap.regions[hrIdx],
+                               HELIX_REGION_FLAG_YOUNG_EAGER));
+    helixStoreRef(&slots[1], h);
+    volatile uintptr_t scrub[16] = {0};
+    (void)scrub[0];
+}
+
+static NOINLINE void
+test149VerifyGrace1AndDropHum(_Atomic(uintptr_t) *holderRoot, size_t medBytes,
+                              size_t humBytes) {
+    HelixHeap *heap = &helixHeap;
+    ArrayHeader *holder = (ArrayHeader *)helixLoadRef(holderRoot);
+    assert(holder != NULL);
+    HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(holder + 1);
+    ArrayHeader *m = (ArrayHeader *)helixLoadRef(&slots[0]);
+    ArrayHeader *h = (ArrayHeader *)helixLoadRef(&slots[1]);
+    assert(m != NULL && h != NULL);
+    uint8_t *mp = (uint8_t *)(m + 1);
+    uint8_t *hp = (uint8_t *)(h + 1);
+    assert(mp[0] == 0xA1U && mp[medBytes - 1U] == 0xA1U);
+    assert(hp[0] == 0xB2U && hp[humBytes - 1U] == 0xB2U);
+    uint32_t mHead =
+        HelixHeap_SpanHeadId(heap, HelixHeap_RegionIndex(heap, (uintptr_t)m));
+    uint32_t hHead =
+        HelixHeap_SpanHeadId(heap, HelixHeap_RegionIndex(heap, (uintptr_t)h));
+    assert(HelixRegion_HasFlag(&heap->regions[mHead],
+                               HELIX_REGION_FLAG_YOUNG_EAGER));
+    assert(HelixRegion_HasFlag(&heap->regions[hHead],
+                               HELIX_REGION_FLAG_YOUNG_EAGER));
+    // Drop Humongous after 1-cycle grace, keep 4x Medium live!
+    helixStoreRef(&slots[1], NULL);
+    volatile uintptr_t scrub[16] = {0};
+    (void)scrub[0];
+}
+
+static NOINLINE uint8_t *test149AllocHumInteriorTail(size_t humBytes,
+                                                     uint8_t fill) {
+    ArrayHeader *h =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, humBytes, 1U);
+    assert(h != NULL);
+    memset(h + 1, fill, humBytes);
+    uint32_t headId = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)h);
+    assert(HelixRegion_HasFlag(&helixHeap.regions[headId],
+                               HELIX_REGION_FLAG_YOUNG_EAGER));
+    // Return pointer strictly inside the last continuation region (`h + 2`).
+    uint8_t *tail = (uint8_t *)(h + 1) + (humBytes - 64U);
+    uint32_t tailRIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)tail);
+    assert(tailRIdx > headId);
+    assert(HelixHeap_SpanHeadId(&helixHeap, tailRIdx) == headId);
+    return tail;
+}
+
+static NOINLINE void test149InteriorStackPinCheck(size_t humBytes) {
+    volatile uintptr_t tailAddr =
+        (uintptr_t)test149AllocHumInteriorTail(humBytes, 0xC3U);
+    // Keep ONLY the interior continuation-region pointer live on this C frame!
+    // Allocate a tiny transient Young object so Young GC runs a full cycle.
+    (void)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    const uint8_t *tail = (const uint8_t *)tailAddr;
+    const uint8_t *base = tail - (humBytes - 64U);
+    assert(base[0] == 0xC3U && base[humBytes / 2U] == 0xC3U &&
+           tail[0] == 0xC3U && tail[63] == 0xC3U);
+}
+
+static NOINLINE uintptr_t test149AllocAndScopedPinCont(size_t medBytes,
+                                                       uint32_t *outHeadId,
+                                                       uintptr_t *outInvBase) {
+    ArrayHeader *m =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, medBytes, 1U);
+    assert(m != NULL);
+    memset(m + 1, 0xD4U, medBytes);
+    uint32_t headId = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)m);
+    assert(HelixRegion_HasFlag(&helixHeap.regions[headId],
+                               HELIX_REGION_FLAG_YOUNG_EAGER));
+    // Pin an interior byte inside a continuation region (`SUPER_CONT`).
+    uint8_t *interior = (uint8_t *)(m + 1) + (medBytes - 32U);
+    uint32_t contRIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)interior);
+    assert(contRIdx > headId);
+    assert(HelixHeap_SpanHeadId(&helixHeap, contRIdx) == headId);
+    void *tok = scalanative_GC_pin_scoped(interior);
+    assert(tok != NULL);
+    *outHeadId = headId;
+    // Bitwise-invert pointers returned to the caller so conservative stack
+    // scanning cannot see them — proving `transientPinCount` alone protects
+    // the entire 4x super-region!
+    *outInvBase = ~((uintptr_t)(m + 1));
+    uintptr_t invTok = ~((uintptr_t)tok);
+    volatile uintptr_t scrub[16] = {0};
+    (void)scrub[0];
+    return invTok;
+}
+
+static NOINLINE void test149VerifyAndUnpinScopedCont(uintptr_t invTok,
+                                                     uintptr_t invBase,
+                                                     size_t medBytes) {
+    const uint8_t *base = (const uint8_t *)(~invBase);
+    assert(base[0] == 0xD4U && base[medBytes / 2U] == 0xD4U &&
+           base[medBytes - 1U] == 0xD4U);
+    scalanative_GC_unpin_scoped((void *)(~invTok));
+    volatile uintptr_t scrub[16] = {0};
+    (void)scrub[0];
+}
+
+typedef struct Test149BoxedPtr {
+    ObjectHeader header;
+    void *rawPtr;
+} Test149BoxedPtr;
+
+static int32_t test149BoxedPtrOffsets[] = {
+    LAST_FIELD_OFFSET,
+    (int32_t)offsetof(Test149BoxedPtr, rawPtr),
+    LAST_FIELD_OFFSET,
+};
+
+static NOINLINE void test149AttachRawPtrBoxToHum(_Atomic(uintptr_t) *holderRoot,
+                                                 Rtti *bpRtti, size_t humBytes,
+                                                 uint8_t fill) {
+    ArrayHeader *h =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, humBytes, 1U);
+    assert(h != NULL);
+    memset(h + 1, fill, humBytes);
+    uint32_t headId = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)h);
+    assert(HelixRegion_HasFlag(&helixHeap.regions[headId],
+                               HELIX_REGION_FLAG_YOUNG_EAGER));
+    Test149BoxedPtr *bp =
+        (Test149BoxedPtr *)scalanative_GC_helix_alloc_raw_ptr_box(
+            bpRtti, sizeof(Test149BoxedPtr));
+    assert(bp != NULL);
+    bp->rawPtr = (void *)((uint8_t *)(h + 1) + (humBytes - 1U));
+    scalanative_GC_helix_register_raw_ptr_owner(bp);
+    helixStoreRef(holderRoot, bp);
+    volatile uintptr_t scrub[16] = {0};
+    (void)scrub[0];
+}
+
+static NOINLINE void test149SetupWeakRefs(_Atomic(uintptr_t) *liveArrRoot,
+                                          _Atomic(uintptr_t) *weakLiveRoot,
+                                          _Atomic(uintptr_t) *weakDeadRoot,
+                                          size_t humBytes) {
+    ArrayHeader *liveH =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, humBytes, 1U);
+    ArrayHeader *deadH =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, humBytes, 1U);
+    assert(liveH != NULL && deadH != NULL);
+    memset(liveH + 1, 0x61U, 4096U);
+    memset(deadH + 1, 0x62U, 4096U);
+    helixStoreRef(liveArrRoot, liveH);
+
+    TestWeakRef *wLive = (TestWeakRef *)scalanative_GC_alloc_small(
+        weakRefRtti, sizeof(TestWeakRef));
+    TestWeakRef *wDead = (TestWeakRef *)scalanative_GC_alloc_small(
+        weakRefRtti, sizeof(TestWeakRef));
+    assert(wLive != NULL && wDead != NULL);
+    HelixSlot_Store(&wLive->referent, false, (uintptr_t)liveH,
+                    memory_order_release);
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&wLive->referent,
+                                sizeof(HelixRef_t));
+    HelixSlot_Store(&wDead->referent, false, (uintptr_t)deadH,
+                    memory_order_release);
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&wDead->referent,
+                                sizeof(HelixRef_t));
+    helixStoreRef(weakLiveRoot, wLive);
+    helixStoreRef(weakDeadRoot, wDead);
+    volatile uintptr_t scrub[16] = {0};
+    (void)scrub[0];
+}
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct Test149MtBurstArg {
+    size_t medBytes;
+    size_t bigMedBytes;
+    int iters;
+} Test149MtBurstArg;
+
+static void *test149MtBurstThread(void *arg) {
+    const Test149MtBurstArg *a = (const Test149MtBurstArg *)arg;
+    for (int i = 0; i < a->iters; i++) {
+        size_t sz = (i & 1) == 0 ? a->medBytes : a->bigMedBytes;
+        ArrayHeader *buf =
+            (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, sz, 1U);
+        assert(buf != NULL);
+        uint8_t *p = (uint8_t *)(buf + 1);
+        uint8_t tag = (uint8_t)(0x20U + (i & 0x3FU));
+        p[0] = tag;
+        p[sz / 2U] = tag;
+        p[sz - 1U] = tag;
+        assert(p[0] == tag && p[sz / 2U] == tag && p[sz - 1U] == tag);
+    }
+    return NULL;
+}
+#endif
+
+static NOINLINE void test149AllocLiveCacheHum(_Atomic(uintptr_t) *holderRoot,
+                                              size_t slotIdx, size_t bytes) {
+    ArrayHeader *h =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, bytes, 1U);
+    assert(h != NULL);
+    ArrayHeader *holder = (ArrayHeader *)helixLoadRef(holderRoot);
+    assert(holder != NULL);
+    HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(holder + 1);
+    HelixSlot_Store(&slots[slotIdx], false, (uintptr_t)h, memory_order_release);
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&slots[slotIdx],
+                                sizeof(HelixRef_t));
+    volatile uintptr_t scrub[16] = {0};
+    (void)scrub[0];
+}
+
+void test_young_eager_leaf_medium_and_humongous_reclamation(void) {
+    printf("[Test 149] Generational eager Young reclamation of 4x Medium LEAF "
+           "& Humongous LEAF spans (`YOUNG_EAGER_LEAF`)...\n");
+
+    // 1. Pure HelixPolicy closed-loop boundary, monotonicity & recovery checks.
+    assert(
+        HelixPolicy_ShouldAllocateYoungEagerLeaf(true, true, false, false, 0U));
+    assert(!HelixPolicy_ShouldAllocateYoungEagerLeaf(false, true, false, false,
+                                                     0U));
+    assert(!HelixPolicy_ShouldAllocateYoungEagerLeaf(true, false, false, false,
+                                                     0U));
+    assert(
+        !HelixPolicy_ShouldAllocateYoungEagerLeaf(true, true, true, false, 0U));
+    assert(
+        !HelixPolicy_ShouldAllocateYoungEagerLeaf(true, true, false, true, 0U));
+    assert(!HelixPolicy_ShouldAllocateYoungEagerLeaf(true, true, false, false,
+                                                     1U));
+
+    assert(HelixPolicy_ComputeYoungEagerLeafTenureAge(0U, 0U, 128U) == 1U);
+    assert(HelixPolicy_ComputeYoungEagerLeafTenureAge(1U, 0U, 128U) == 1U);
+    assert(HelixPolicy_ComputeYoungEagerLeafTenureAge(2U, 0U, 128U) ==
+           (uint8_t)HELIX_YOUNG_EAGER_LEAF_TENURE_AGE);
+    assert(HelixPolicy_ComputeYoungEagerLeafTenureAge(8U, 249U, 128U) ==
+           (uint8_t)HELIX_YOUNG_EAGER_LEAF_TENURE_AGE);
+    assert(HelixPolicy_ComputeYoungEagerLeafTenureAge(2U, 250U, 128U) == 3U);
+    assert(HelixPolicy_ComputeYoungEagerLeafTenureAge(2U, 499U, 128U) == 3U);
+    assert(HelixPolicy_ComputeYoungEagerLeafTenureAge(2U, 500U, 128U) ==
+           (uint8_t)HELIX_PROMOTION_AGE);
+    assert(HelixPolicy_ComputeYoungEagerLeafTenureAge(2U, 699U, 128U) ==
+           (uint8_t)HELIX_PROMOTION_AGE);
+    assert(HelixPolicy_ComputeYoungEagerLeafTenureAge(2U, 700U, 128U) == 1U);
+    // Ultra-compact embedded heap (< 64 regions): cap tenure age at 2 cycles.
+    assert(HelixPolicy_ComputeYoungEagerLeafTenureAge(2U, 0U, 16U) ==
+           (uint8_t)HELIX_PROMOTION_AGE);
+    assert(HelixPolicy_ComputeYoungEagerLeafTenureAge(2U, 300U, 32U) ==
+           (uint8_t)HELIX_PROMOTION_AGE);
+    assert(HelixPolicy_ComputeYoungEagerLeafTenureAge(2U, 700U, 16U) == 1U);
+    assert(!HelixPolicy_ShouldTenureYoungEagerLeaf(3U, 2U, 0U, 128U));
+    assert(HelixPolicy_ShouldTenureYoungEagerLeaf(
+        (uint8_t)HELIX_YOUNG_EAGER_LEAF_TENURE_AGE, 2U, 0U, 128U));
+    assert(HelixPolicy_ShouldTenureYoungEagerLeaf(2U, 2U, 0U, 16U));
+    assert(!HelixPolicy_ShouldTenureYoungEagerLeaf(2U, 2U, 400U, 128U));
+    assert(HelixPolicy_ShouldTenureYoungEagerLeaf(3U, 2U, 400U, 128U));
+    assert(HelixPolicy_ShouldTenureYoungEagerLeaf(2U, 2U, 550U, 128U));
+    assert(HelixPolicy_ShouldTenureYoungEagerLeaf(1U, 2U, 750U, 128U));
+    assert(HelixPolicy_ShouldTenureYoungEagerLeaf(1U, 1U, 0U, 128U));
+    {
+        uint32_t s = 0U, bk = 0U, cd = 0U;
+        HelixPolicy_UpdateYoungEagerLeafFeedback(s, bk, 8U, 0U, 128U, &s, &bk,
+                                                 &cd);
+        assert(s == 400U && bk == 0U && cd == 0U);
+        HelixPolicy_UpdateYoungEagerLeafFeedback(s, bk, 8U, 0U, 128U, &s, &bk,
+                                                 &cd);
+        assert(s == 640U && bk == 0U && cd == 0U);
+        HelixPolicy_UpdateYoungEagerLeafFeedback(s, bk, 8U, 0U, 128U, &s, &bk,
+                                                 &cd);
+        assert(s == 784U && bk == 1U && cd == 1U);
+        HelixPolicy_UpdateYoungEagerLeafFeedback(s, bk, 8U, 0U, 128U, &s, &bk,
+                                                 &cd);
+        assert(s == 870U && bk == 2U && cd == 2U);
+        HelixPolicy_UpdateYoungEagerLeafFeedback(s, bk, 8U, 0U, 128U, &s, &bk,
+                                                 &cd);
+        assert(s == 922U && bk == 3U && cd == 4U);
+        HelixPolicy_UpdateYoungEagerLeafFeedback(s, bk, 8U, 0U, 128U, &s, &bk,
+                                                 &cd);
+        assert(s == 953U && bk == 3U && cd == 8U);
+        // Ultra-compact embedded heap (8 regions): 1-region Humongous probe
+        // cleanly triggers cooldown when survival >= 750‰.
+        uint32_t es = 700U, ebk = 0U, ecd = 0U;
+        HelixPolicy_UpdateYoungEagerLeafFeedback(es, ebk, 1U, 0U, 8U, &es, &ebk,
+                                                 &ecd);
+        assert(es >= 750U && ebk == 1U && ecd == 1U);
+        // Bidirectional hysteresis: moderate survival (500‰) steps backoff down
+        // by -1 without immediately zeroing.
+        HelixPolicy_UpdateYoungEagerLeafFeedback(s, bk, 8U, 4U, 128U, &s, &bk,
+                                                 &cd);
+        assert(bk == 2U && cd == 0U);
+        // Strong ephemeral (100‰): 1-cycle cooldown exit & backoff reset, then
+        // 2nd cycle snaps into full 4-cycle band (< 250‰).
+        HelixPolicy_UpdateYoungEagerLeafFeedback(950U, 3U, 10U, 9U, 128U, &s,
+                                                 &bk, &cd);
+        assert(s < 550U && bk == 0U && cd == 0U);
+        HelixPolicy_UpdateYoungEagerLeafFeedback(s, bk, 10U, 9U, 128U, &s, &bk,
+                                                 &cd);
+        assert(s < HELIX_YOUNG_EAGER_LEAF_LOW_SURV_PM && bk == 0U && cd == 0U);
+    }
+
+    HelixHeap *heap = &helixHeap;
+    const size_t rSz = heap->regionSize;
+    const size_t medBytes = (rSz * 3U) / 4U; // 0.75R -> 4x Medium LEAF
+    const size_t bigMedBytes =
+        (rSz * 3U) / 2U; // 1.50R -> crosses SUPER_CONT in 4x Medium LEAF
+    const size_t humBytes = (rSz * 5U) / 2U; // 2.50R -> 3-region Humongous LEAF
+
+    // Quiesce background GC and start from a clean Full-STW baseline.
+    quiesceBgGcBegin();
+    atomic_store_explicit(&heap->bgRequestYoung, false, memory_order_release);
+    atomic_store_explicit(&heap->bgRequestOld, false, memory_order_release);
+    quiesceBgGcEnd();
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(heap, true, false);
+    assert(HelixHeap_YoungEagerLeafRegions(heap) == 0U);
+
+    // 2. Dead 4x Medium LEAF + dead Humongous LEAF spans reclaim directly in
+    //    Young GC with 0 Old GCs and 0 Full GCs.
+    {
+        quiesceBgGcBegin();
+        atomic_store_explicit(&heap->bgRequestYoung, false,
+                              memory_order_release);
+        atomic_store_explicit(&heap->bgRequestOld, false, memory_order_release);
+        quiesceBgGcEnd();
+        uint64_t oldBefore =
+            atomic_load_explicit(&heap->oldGcCount, memory_order_acquire);
+        uint64_t fullBefore =
+            atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
+        uint64_t spansBefore = atomic_load_explicit(
+            &heap->youngEagerLeafReclaimedSpans, memory_order_acquire);
+        uint64_t regsBefore = atomic_load_explicit(
+            &heap->youngEagerLeafReclaimedRegions, memory_order_acquire);
+
+        test149AllocDeadMediumAndHumongousLeaf(medBytes, humBytes);
+        scrubStackFrame();
+        assert(HelixHeap_YoungEagerLeafRegions(heap) >= 10U);
+
+        assert(HelixCollector_CollectYoung(heap, true));
+        assert(atomic_load_explicit(&heap->oldGcCount, memory_order_acquire) ==
+               oldBefore);
+        assert(atomic_load_explicit(&heap->fullGcCount, memory_order_acquire) ==
+               fullBefore);
+        assert(atomic_load_explicit(&heap->youngEagerLeafReclaimedSpans,
+                                    memory_order_acquire) >= spansBefore + 3U);
+        assert(atomic_load_explicit(&heap->youngEagerLeafReclaimedRegions,
+                                    memory_order_acquire) >= regsBefore + 10U);
+        assert(HelixHeap_YoungEagerLeafRegions(heap) == 0U);
+
+        HelixSynchronizer_AcquireBlocking(true);
+        HelixVerify_CheckSTW(heap, HELIX_VERIFY_FINISH_YOUNG, HELIX_CSET_NONE,
+                             0U);
+        HelixSynchronizer_Release(true);
+    }
+
+    // 3. 1-cycle in-flight survival grace + 2-cycle long-lived tenuring via an
+    //    Old-promoted holder (zero direct stack/global roots -> exercises
+    //    `HELIX_CSET_YOUNG_EAGER_LEAF` card-scan `LEAF_HIT` + Old-card
+    //    retention across Young GC #1 -> reclaim/tenure at Young GC #2!).
+    {
+        static _Atomic(uintptr_t) t149OldHolder = 0U;
+        scalanative_GC_add_roots(&t149OldHolder, &t149OldHolder + 1);
+
+        quiesceBgGcBegin();
+        uint8_t savedTenuring = atomic_load_explicit(&heap->tenuringThreshold,
+                                                     memory_order_acquire);
+        atomic_store_explicit(&heap->tenuringThreshold, 2U,
+                              memory_order_release);
+        quiesceBgGcEnd();
+
+        {
+            // Allocate `holder` as a pointer-bearing `0.75R` `Object[]` so it
+            // lands directly in `HELIX_REGION_OLD` (non-`YOUNG_EAGER`), putting
+            // `slots[0..1]` on a true Old card referencing the fresh
+            // `YOUNG_EAGER` spans below.
+            ArrayHeader *holder = (ArrayHeader *)scalanative_GC_alloc_array(
+                objArrayRtti, medBytes / sizeof(HelixRef_t),
+                sizeof(HelixRef_t));
+            assert(holder != NULL);
+            helixStoreRef(&t149OldHolder, holder);
+            uint32_t hRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)holder);
+            assert((HelixRegionState)atomic_load_explicit(
+                       &heap->regions[hRIdx].state, memory_order_acquire) ==
+                   HELIX_REGION_OLD);
+            assert(!HelixRegion_HasFlag(&heap->regions[hRIdx],
+                                        HELIX_REGION_FLAG_YOUNG_EAGER));
+            holder = NULL;
+        }
+
+        test149PopulateGraceOldHolder(&t149OldHolder, medBytes, humBytes);
+        scrubStackFrame();
+        uint64_t oldBefore =
+            atomic_load_explicit(&heap->oldGcCount, memory_order_acquire);
+
+        // Young GC #1: both spans are unpinned, armed as
+        // `HELIX_CSET_YOUNG_EAGER_LEAF`, rescued via Old card scan `LEAF_HIT`,
+        // survive at age 1 (still `YOUNG_EAGER`), and Old card stays dirty!
+        assert(HelixCollector_CollectYoung(heap, true));
+        assert(atomic_load_explicit(&heap->oldGcCount, memory_order_acquire) ==
+               oldBefore);
+        test149VerifyGrace1AndDropHum(&t149OldHolder, medBytes, humBytes);
+
+        // Young GC #2: dropped Humongous reclaims directly in Young; still-live
+        // 4x Medium gets `LEAF_HIT` via the retained Old card. On the test's
+        // compact heap (< 64 committed regions) tenure caps at 2 cycles so `m`
+        // tenures cleanly on YGC #2; on >= 64 committed regions (`250..499‰`
+        // band) tenure age is 3 cycles so `m` tenures on YGC #3 (0 Old GCs).
+        uint64_t spansBefore = atomic_load_explicit(
+            &heap->youngEagerLeafReclaimedSpans, memory_order_acquire);
+        scrubStackFrame();
+        assert(HelixCollector_CollectYoung(heap, true));
+        assert(atomic_load_explicit(&heap->oldGcCount, memory_order_acquire) ==
+               oldBefore);
+        assert(atomic_load_explicit(&heap->youngEagerLeafReclaimedSpans,
+                                    memory_order_acquire) > spansBefore);
+        if (HelixHeap_YoungEagerLeafRegions(heap) > 0U) {
+            scrubStackFrame();
+            assert(HelixCollector_CollectYoung(heap, true));
+            assert(atomic_load_explicit(&heap->oldGcCount,
+                                        memory_order_acquire) == oldBefore);
+        }
+        {
+            ArrayHeader *holder = (ArrayHeader *)helixLoadRef(&t149OldHolder);
+            HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(holder + 1);
+            ArrayHeader *m = (ArrayHeader *)helixLoadRef(&slots[0]);
+            assert(m != NULL);
+            uint8_t *mp = (uint8_t *)(m + 1);
+            assert(mp[0] == 0xA1U && mp[medBytes / 2U] == 0xA1U &&
+                   mp[medBytes - 1U] == 0xA1U);
+            uint32_t mHead = HelixHeap_SpanHeadId(
+                heap, HelixHeap_RegionIndex(heap, (uintptr_t)m));
+            assert(!HelixRegion_HasFlag(&heap->regions[mHead],
+                                        HELIX_REGION_FLAG_YOUNG_EAGER));
+        }
+        assert(HelixHeap_YoungEagerLeafRegions(heap) == 0U);
+
+        atomic_store_explicit(&heap->tenuringThreshold, savedTenuring,
+                              memory_order_release);
+        helixStoreRef(&t149OldHolder, NULL);
+        scalanative_GC_remove_roots(&t149OldHolder, &t149OldHolder + 1);
+    }
+
+    // 4. Interior continuation-region stack root, scoped pin on SUPER_CONT,
+    //    and BoxedPtr (`alloc_raw_ptr_box` + `register_raw_ptr_owner`).
+    {
+        test149InteriorStackPinCheck(humBytes);
+        scrubStackFrame();
+        // Once stack frame returns, the unrooted Humongous span reclaims in
+        // YGC.
+        assert(HelixCollector_CollectYoung(heap, true));
+
+        uint32_t scopedHead = UINT32_MAX;
+        uintptr_t invScopedBase = 0U;
+        uintptr_t invTok = test149AllocAndScopedPinCont(
+            bigMedBytes, &scopedHead, &invScopedBase);
+        scrubStackFrame();
+        // Scoped pin on SUPER_CONT protects entire 4x super-region across YGC
+        // even with zero stack/heap pointers visible to conservative roots.
+        (void)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+        assert(HelixCollector_CollectYoung(heap, true));
+        // Verify intact payload & unpin scoped token inside isolated frame:
+        // next Young GC reclaims the entire 4x super-region directly!
+        uint64_t spansBeforeUnpin = atomic_load_explicit(
+            &heap->youngEagerLeafReclaimedSpans, memory_order_acquire);
+        test149VerifyAndUnpinScopedCont(invTok, invScopedBase, bigMedBytes);
+        invTok = 0U;
+        invScopedBase = 0U;
+        scrubStackFrame();
+        assert(HelixCollector_CollectYoung(heap, true));
+        assert(atomic_load_explicit(&heap->youngEagerLeafReclaimedSpans,
+                                    memory_order_acquire) > spansBeforeUnpin);
+        (void)scopedHead;
+
+        // BoxedPtr via `alloc_raw_ptr_box` + `register_raw_ptr_owner` targeting
+        // a `YOUNG_EAGER` Humongous LEAF span's tail byte (zero stack roots).
+#ifdef USES_COMPACT_CLASS_REF
+        extern char __scalanative_class_base[];
+        Rtti *t149BpRtti = (Rtti *)(__scalanative_class_base + 12800);
+#else
+        static Rtti t149BpRttiStorage;
+        Rtti *t149BpRtti = &t149BpRttiStorage;
+#endif
+        memset(t149BpRtti, 0, sizeof(Rtti));
+        t149BpRtti->size = (int32_t)sizeof(Test149BoxedPtr);
+        t149BpRtti->rt.flags = RTTI_FLAG_HAS_CONSERVATIVE_FIELDS;
+        t149BpRtti->refFieldOffsets = test149BoxedPtrOffsets;
+        static _Atomic(uintptr_t) t149BpRoot = 0U;
+        scalanative_GC_add_roots(&t149BpRoot, &t149BpRoot + 1);
+        test149AttachRawPtrBoxToHum(&t149BpRoot, t149BpRtti, humBytes, 0xE5U);
+        scrubStackFrame();
+        (void)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+        assert(HelixCollector_CollectYoung(heap, true));
+        {
+            Test149BoxedPtr *bp = (Test149BoxedPtr *)helixLoadRef(&t149BpRoot);
+            assert(bp != NULL && bp->rawPtr != NULL);
+            const uint8_t *base = (const uint8_t *)bp->rawPtr - (humBytes - 1U);
+            assert(base[0] == 0xE5U && base[humBytes / 2U] == 0xE5U &&
+                   base[humBytes - 1U] == 0xE5U);
+        }
+        helixStoreRef(&t149BpRoot, NULL);
+        scalanative_GC_remove_roots(&t149BpRoot, &t149BpRoot + 1);
+    }
+
+    // 5. WeakReference to dead vs live YOUNG_EAGER Humongous LEAF spans.
+    {
+        static _Atomic(uintptr_t) t149LiveArr = 0U;
+        static _Atomic(uintptr_t) t149WeakLive = 0U;
+        static _Atomic(uintptr_t) t149WeakDead = 0U;
+        scalanative_GC_add_roots(&t149LiveArr, &t149LiveArr + 1);
+        scalanative_GC_add_roots(&t149WeakLive, &t149WeakLive + 1);
+        scalanative_GC_add_roots(&t149WeakDead, &t149WeakDead + 1);
+
+        test149SetupWeakRefs(&t149LiveArr, &t149WeakLive, &t149WeakDead,
+                             humBytes);
+        scrubStackFrame();
+        uint64_t spansBefore = atomic_load_explicit(
+            &heap->youngEagerLeafReclaimedSpans, memory_order_acquire);
+        assert(HelixCollector_CollectYoung(heap, true));
+        assert(atomic_load_explicit(&heap->youngEagerLeafReclaimedSpans,
+                                    memory_order_acquire) > spansBefore);
+
+        TestWeakRef *wLive = (TestWeakRef *)helixLoadRef(&t149WeakLive);
+        TestWeakRef *wDead = (TestWeakRef *)helixLoadRef(&t149WeakDead);
+        ArrayHeader *liveArr = (ArrayHeader *)helixLoadRef(&t149LiveArr);
+        assert(wLive != NULL && wDead != NULL && liveArr != NULL);
+        assert(HelixSlot_Load(&wLive->referent, false, memory_order_acquire) ==
+               (uintptr_t)liveArr);
+        assert(HelixSlot_Load(&wDead->referent, false, memory_order_acquire) ==
+               0U);
+
+        helixStoreRef(&t149LiveArr, NULL);
+        helixStoreRef(&t149WeakLive, NULL);
+        helixStoreRef(&t149WeakDead, NULL);
+        scalanative_GC_remove_roots(&t149LiveArr, &t149LiveArr + 1);
+        scalanative_GC_remove_roots(&t149WeakLive, &t149WeakLive + 1);
+        scalanative_GC_remove_roots(&t149WeakDead, &t149WeakDead + 1);
+    }
+
+    // 6. Pointer-bearing Object[] NEVER YOUNG_EAGER + Init-Old-Mark tenures all
+    //    active YOUNG_EAGER spans cleanly (`Inv_EagerLeafDisjointFromOldGC`).
+    {
+        static _Atomic(uintptr_t) t149OldTestRoot = 0U;
+        scalanative_GC_add_roots(&t149OldTestRoot, &t149OldTestRoot + 1);
+        ArrayHeader *ptrArr = (ArrayHeader *)scalanative_GC_alloc_array(
+            objArrayRtti, medBytes / sizeof(HelixRef_t), sizeof(HelixRef_t));
+        assert(ptrArr != NULL);
+        uint32_t ptrRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)ptrArr);
+        assert(!HelixRegion_HasFlag(&heap->regions[ptrRIdx],
+                                    HELIX_REGION_FLAG_YOUNG_EAGER));
+
+        ArrayHeader *h = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, humBytes, 1U);
+        assert(h != NULL);
+        memset(h + 1, 0x77U, humBytes);
+        uint32_t hHead = HelixHeap_RegionIndex(heap, (uintptr_t)h);
+        assert(HelixRegion_HasFlag(&heap->regions[hHead],
+                                   HELIX_REGION_FLAG_YOUNG_EAGER));
+        helixStoreRef(&t149OldTestRoot, h);
+        h = NULL;
+        ptrArr = NULL;
+
+        assert(HelixCollector_CollectOld(heap, true));
+        assert(HelixHeap_YoungEagerLeafRegions(heap) == 0U);
+        ArrayHeader *hPost = (ArrayHeader *)helixLoadRef(&t149OldTestRoot);
+        assert(hPost != NULL);
+        assert(((uint8_t *)(hPost + 1))[0] == 0x77U &&
+               ((uint8_t *)(hPost + 1))[humBytes - 1U] == 0x77U);
+        uint32_t hPostIdx = HelixHeap_RegionIndex(heap, (uintptr_t)hPost);
+        assert(!HelixRegion_HasFlag(&heap->regions[hPostIdx],
+                                    HELIX_REGION_FLAG_YOUNG_EAGER));
+        helixStoreRef(&t149OldTestRoot, NULL);
+        scalanative_GC_remove_roots(&t149OldTestRoot, &t149OldTestRoot + 1);
+    }
+
+    // 7. Multi-threaded burst of short-lived 0.75R / 1.50R `byte[]` payloads:
+    //    verify eager Young reclamation absorbs churn with 0 Full GCs and full
+    //    STW heap verification parity.
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    {
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(heap, true, false);
+        uint64_t oldBefore =
+            atomic_load_explicit(&heap->oldGcCount, memory_order_acquire);
+        uint64_t fullBefore =
+            atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
+        uint64_t spansBefore = atomic_load_explicit(
+            &heap->youngEagerLeafReclaimedSpans, memory_order_acquire);
+
+        pthread_t threads[2];
+        Test149MtBurstArg arg = {medBytes, bigMedBytes, 24};
+        for (int t = 0; t < 2; t++) {
+            int rc = scalanative_GC_pthread_create(&threads[t], NULL,
+                                                   test149MtBurstThread, &arg);
+            assert(rc == 0);
+            (void)rc;
+        }
+        scalanative_GC_set_mutator_thread_state(
+            GC_MutatorThreadState_Unmanaged);
+        for (int t = 0; t < 2; t++) {
+            assert(pthread_join(threads[t], NULL) == 0);
+        }
+        scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+        scrubStackFrame();
+        (void)HelixCollector_CollectYoung(heap, true);
+        assert(atomic_load_explicit(&heap->oldGcCount, memory_order_acquire) ==
+               oldBefore);
+        assert(atomic_load_explicit(&heap->fullGcCount, memory_order_acquire) ==
+               fullBefore);
+        assert(atomic_load_explicit(&heap->youngEagerLeafReclaimedSpans,
+                                    memory_order_acquire) > spansBefore);
+        assert(HelixHeap_YoungEagerLeafRegions(heap) == 0U);
+    }
+#endif
+
+    // 8. Closed-loop adaptive cooldown & 1-cycle phase-shift recovery:
+    //    3 consecutive 100%-live large LEAF Young GCs engage cooldown so large
+    //    LEAF spans bypass `YOUNG_EAGER` directly to `OLD_LEAF`; once cooldown
+    //    expires via Old GC, a single dead batch snaps survival < 350‰ and
+    //    restores `backoff = 0` + `cooldown = 0`.
+    {
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(heap, true, false);
+        static _Atomic(uintptr_t) t149CacheHolder = 0U;
+        scalanative_GC_add_roots(&t149CacheHolder, &t149CacheHolder + 1);
+        {
+            ArrayHeader *holder = (ArrayHeader *)scalanative_GC_alloc_array(
+                objArrayRtti, medBytes / sizeof(HelixRef_t),
+                sizeof(HelixRef_t));
+            assert(holder != NULL);
+            helixStoreRef(&t149CacheHolder, holder);
+            holder = NULL;
+        }
+        for (size_t c = 0U; c < 3U; c++) {
+            test149AllocLiveCacheHum(&t149CacheHolder, c,
+                                     (size_t)rSz * 3U + 4096U);
+            scrubStackFrame();
+            assert(HelixCollector_CollectYoung(heap, true));
+        }
+        assert(atomic_load_explicit(&heap->youngEagerLeafSurvPermille,
+                                    memory_order_acquire) >=
+               HELIX_YOUNG_EAGER_LEAF_BYPASS_SURV_PM);
+        assert(atomic_load_explicit(&heap->youngEagerLeafCooldownOldGcs,
+                                    memory_order_acquire) > 0U);
+        // While cooldown > 0, new large LEAF allocation routes straight to
+        // direct `OLD_LEAF` (no `YOUNG_EAGER` flag).
+        ArrayHeader *bypassH = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, (size_t)rSz * 3U + 4096U, 1U);
+        assert(bypassH != NULL);
+        uint32_t bpHead = HelixHeap_RegionIndex(heap, (uintptr_t)bypassH);
+        assert(!HelixRegion_HasFlag(&heap->regions[bpHead],
+                                    HELIX_REGION_FLAG_YOUNG_EAGER));
+        bypassH = NULL;
+        helixStoreRef(&t149CacheHolder, NULL);
+        scalanative_GC_remove_roots(&t149CacheHolder, &t149CacheHolder + 1);
+        scrubStackFrame();
+        // Old GC reclaims dropped cache spans (< 25% Old) -> clears cooldown!
+        assert(HelixCollector_CollectOld(heap, true));
+        assert(atomic_load_explicit(&heap->youngEagerLeafCooldownOldGcs,
+                                    memory_order_acquire) == 0U);
+        // Dead batch reclaims in Young -> 1-cycle cooldown exit & backoff=0,
+        // 2nd dead batch snaps survival into `< 250‰` full 4-cycle band!
+        test149AllocDeadMediumAndHumongousLeaf(medBytes, humBytes);
+        scrubStackFrame();
+        assert(HelixCollector_CollectYoung(heap, true));
+        assert(atomic_load_explicit(&heap->youngEagerLeafSurvPermille,
+                                    memory_order_acquire) < 550U);
+        assert(atomic_load_explicit(&heap->youngEagerLeafBackoff,
+                                    memory_order_acquire) == 0U);
+        assert(atomic_load_explicit(&heap->youngEagerLeafCooldownOldGcs,
+                                    memory_order_acquire) == 0U);
+        test149AllocDeadMediumAndHumongousLeaf(medBytes, humBytes);
+        scrubStackFrame();
+        assert(HelixCollector_CollectYoung(heap, true));
+        assert(atomic_load_explicit(&heap->youngEagerLeafSurvPermille,
+                                    memory_order_acquire) <
+               HELIX_YOUNG_EAGER_LEAF_LOW_SURV_PM);
+    }
+
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(heap, true, false);
+    HelixSynchronizer_AcquireBlocking(true);
+    HelixVerify_CheckSTW(heap, HELIX_VERIFY_FULL_STW, HELIX_CSET_NONE, 0U);
+    HelixSynchronizer_Release(true);
+    printf("  [Test 149] PASS (YOUNG_EAGER_LEAF 4x Medium & Humongous Young "
+           "reclaim, adaptive survival feedback/cooldown/recovery, interior-"
+           "cont stack/scoped/BoxedPtr/WeakRef, Old-GC mutex & MT burst OK)\n");
 }
