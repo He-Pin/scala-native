@@ -20744,12 +20744,19 @@ static NOINLINE uint8_t *test149AllocHumInteriorTail(size_t humBytes,
     return tail;
 }
 
+static NOINLINE void test149AllocTransientYoungNode(void) {
+    assert(scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode)) != NULL);
+}
+
 static NOINLINE void test149InteriorStackPinCheck(size_t humBytes) {
     volatile uintptr_t tailAddr =
         (uintptr_t)test149AllocHumInteriorTail(humBytes, 0xC3U);
     // Keep ONLY the interior continuation-region pointer live on this C frame!
     // Allocate a tiny transient Young object so Young GC runs a full cycle.
-    (void)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+    test149AllocTransientYoungNode();
+    // An address of the node that is left on the stack would pin its region,
+    // and without another region to move there is no Young cycle.
+    scrubStackFrame();
     assert(HelixCollector_CollectYoung(&helixHeap, true));
     const uint8_t *tail = (const uint8_t *)tailAddr;
     const uint8_t *base = tail - (humBytes - 64U);
@@ -21144,7 +21151,8 @@ void test_young_eager_leaf_medium_and_humongous_reclamation(void) {
         scrubStackFrame();
         // Scoped pin on SUPER_CONT protects entire 4x super-region across YGC
         // even with zero stack/heap pointers visible to conservative roots.
-        (void)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+        test149AllocTransientYoungNode();
+        scrubStackFrame();
         assert(HelixCollector_CollectYoung(heap, true));
         // Verify intact payload & unpin scoped token inside isolated frame:
         // next Young GC reclaims the entire 4x super-region directly!
@@ -21176,7 +21184,8 @@ void test_young_eager_leaf_medium_and_humongous_reclamation(void) {
         scalanative_GC_add_roots(&t149BpRoot, &t149BpRoot + 1);
         test149AttachRawPtrBoxToHum(&t149BpRoot, t149BpRtti, humBytes, 0xE5U);
         scrubStackFrame();
-        (void)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+        test149AllocTransientYoungNode();
+        scrubStackFrame();
         assert(HelixCollector_CollectYoung(heap, true));
         {
             Test149BoxedPtr *bp = (Test149BoxedPtr *)helixLoadRef(&t149BpRoot);
