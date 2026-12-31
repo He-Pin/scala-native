@@ -115,13 +115,6 @@ void HelixRoots_ScanAllCollectPrecise(HelixHeap *heap, bool pinRegions,
                                       HelixRootObjectCallback onRoot, void *ctx,
                                       HelixPreciseRootList *preciseOut);
 
-// Optional precise slot callback used when LLVM gc.statepoint stackmaps are
-// active. Receives the exact stack slot address (`void **`) so the collector
-// can relocate live stack roots in-place with zero cycle pinning.
-typedef void (*HelixRootSlotCallback)(HelixHeap *heap, void **slot,
-                                      bool isDerived, void **baseSlot,
-                                      void *ctx);
-
 // Lazy-load the stack maps of the running program. Returns true if
 // precise statepoint records are available.
 bool HelixRoots_InitStackMap(void);
@@ -152,15 +145,6 @@ int HelixRoots_GetStatepointLogMode(void);
 void HelixRoots_RecordYoungPins(size_t pinned, size_t youngRegions);
 void HelixRoots_RecordRelocateStats(size_t slots, size_t forwarded,
                                     int oldPhase4);
-
-// Walk a statepoint-compiled call chain starting at `(returnAddr, framePtr,
-// stackPtr)` and invoke `onSlot` for every unique live stack root slot.
-// Stops at the first frame without a stackmap record and returns the number
-// of stackmap frames walked.
-size_t HelixRoots_ScanStackPrecise(HelixHeap *heap, uintptr_t returnAddr,
-                                   uintptr_t framePtr, uintptr_t stackPtr,
-                                   HelixRootSlotCallback onSlot, void *ctx,
-                                   size_t *outSlotsVisited);
 #endif
 
 #if defined(HELIX_WM_SUPPORTED)

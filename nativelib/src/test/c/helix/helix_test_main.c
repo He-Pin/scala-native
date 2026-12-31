@@ -258,8 +258,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_stackmap_fork_undoes_decoding},
 #endif
 #endif
-    {"statepoint", "test_stackmap_register_loc_and_callee_saved_relocation",
-     test_stackmap_register_loc_and_callee_saved_relocation},
+    {"statepoint", "test_stackmap_register_loc_has_no_slot",
+     test_stackmap_register_loc_has_no_slot},
     {"statepoint", "test_stackmap_fp_indirect_relocation_and_fallback",
      test_stackmap_fp_indirect_relocation_and_fallback},
 #endif
@@ -283,6 +283,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_alloc_entry_records_caller},
     {"statepoint", "test_alloc_entry_floor", test_alloc_entry_floor},
     {"statepoint", "test_managed_frames_walked", test_managed_frames_walked},
+    {"statepoint", "test_frame_walk_goes_on_anywhere",
+     test_frame_walk_goes_on_anywhere},
     {"statepoint", "test_parked_frames_exact", test_parked_frames_exact},
     {"statepoint", "test_parked_frames_relocated_in_parallel",
      test_parked_frames_relocated_in_parallel},

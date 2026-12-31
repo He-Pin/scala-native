@@ -3,26 +3,20 @@
 #include "helix_test_common.h"
 #include "helix_test_statepoint.h"
 
+#include "gc/helix/HelixFrameWalk.h"
 #include "gc/helix/HelixStackMap.h"
 #include "gc/helix/HelixStackWatermark.h"
 
-typedef struct DerivedVisitCapture {
-    int count;
-    void **slots[8];
-    bool isDerived[8];
-    void **baseSlots[8];
-} DerivedVisitCapture;
-
-static void captureDerivedVisit(void **slot, bool isDerived, void **baseSlot,
-                                void *ctx) {
-    DerivedVisitCapture *c = (DerivedVisitCapture *)ctx;
-    if (c->count < 8) {
-        c->slots[c->count] = slot;
-        c->isDerived[c->count] = isDerived;
-        c->baseSlots[c->count] = baseSlot;
-        c->count++;
-    }
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+// The frame of a call with this record, as a walk opens it.
+static HelixFrame smFrameAt(const HelixStackMapEntry *record, uintptr_t fp,
+                            void *sp) {
+    return (HelixFrame){.record = record,
+                        .sp = (uintptr_t)sp,
+                        .end = (uintptr_t)sp + record->stackSize,
+                        .fp = fp};
 }
+#endif
 
 static void smWriteU8(uint8_t *buf, size_t *off, uint8_t v) {
     buf[(*off)++] = v;
@@ -123,15 +117,14 @@ NOINLINE void test_derived_pointer_pairing_and_zero_pin_relocation(void) {
     *baseSlot = (void *)fakeBaseObj;
     *derivedSlot = (void *)fakeDerived;
 
-    DerivedVisitCapture cap;
-    memset(&cap, 0, sizeof(cap));
-    size_t visited = HelixStackMap_VisitEntryRoots(
-        &sm, rec, 0, (uintptr_t)fakeStack, captureDerivedVisit, &cap);
-    assert(visited == 3 && cap.count == 3);
-    assert(cap.isDerived[0] == false && cap.baseSlots[0] == NULL);
-    assert(cap.isDerived[1] == false && cap.baseSlots[1] == NULL);
-    assert(cap.isDerived[2] == true && cap.slots[2] == derivedSlot &&
-           cap.baseSlots[2] == baseSlot);
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+    const HelixFrame frame = smFrameAt(rec, 0, fakeStack);
+    assert(HelixFrame_HasAllSlots(&frame, locs));
+    assert(HelixFrame_BaseSlot(&frame, locs, 0) == NULL);
+    assert(HelixFrame_BaseSlot(&frame, locs, 1) == NULL);
+    assert(HelixFrame_Slot(&frame, &locs[2]) == derivedSlot);
+    assert(HelixFrame_BaseSlot(&frame, locs, 2) == baseSlot);
+#endif
 
     // Verify delta-based relocation updates derivedSlot without pinning.
     uintptr_t relocatedBase = 0x500000ULL;
@@ -226,19 +219,17 @@ NOINLINE void test_stackmap_raw_stack_slot_words(void) {
     assert(locs[3].offset == 32 && locs[3].isDerived == 0);
     assert(locs[4].offset == 16 && locs[4].isDerived == 0);
 
-    void *fakeStack[12];
-    for (int i = 0; i < 12; i++)
-        fakeStack[i] = (void *)(0x200000ULL + 64u * i);
-    DerivedVisitCapture cap;
-    memset(&cap, 0, sizeof(cap));
-    size_t visited = HelixStackMap_VisitEntryRoots(
-        &sm, rec, 0, (uintptr_t)fakeStack, captureDerivedVisit, &cap);
-    assert(visited == 5 && cap.count == 5);
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+    uint64_t fakeStack[12] = {0};
+    const HelixFrame frame = smFrameAt(rec, 0, fakeStack);
+    assert(HelixFrame_HasAllSlots(&frame, locs));
     for (int i = 0; i < 3; i++) {
-        assert(cap.slots[i] == &fakeStack[rawOffsets[i] / 8]);
-        assert(cap.isDerived[i] == true && cap.baseSlots[i] == NULL);
+        assert(HelixFrame_Slot(&frame, &locs[i]) ==
+               (void **)&fakeStack[rawOffsets[i] / 8]);
+        assert(HelixFrame_BaseSlot(&frame, locs, i) == NULL);
     }
-    assert(cap.slots[3] == &fakeStack[4] && cap.isDerived[3] == false);
+    assert(HelixFrame_Slot(&frame, &locs[3]) == (void **)&fakeStack[4]);
+#endif
     HelixStackMap_Destroy(&sm);
 
     // Operands that can't be listed leave a location that no walk resolves,
@@ -974,9 +965,8 @@ NOINLINE void test_stackmap_fork_undoes_decoding(void) {
 #endif
 #endif
 
-NOINLINE void test_stackmap_register_loc_and_callee_saved_relocation(void) {
-    printf("[Regression] StackMap HELIX_SM_LOC_REGISTER & calleeSavedSlot "
-           "relocation...\n");
+NOINLINE void test_stackmap_register_loc_has_no_slot(void) {
+    printf("[Regression] StackMap references in registers...\n");
     uint8_t buf[512];
     memset(buf, 0, sizeof(buf));
     size_t off = 0;
@@ -1054,41 +1044,17 @@ NOINLINE void test_stackmap_register_loc_and_callee_saved_relocation(void) {
            locs[2].dwarfRegNum == regUnsaved && locs[2].isDerived == 1 &&
            locs[2].baseLocIndex == 1);
 
-    // Populate fake stack and calleeSavedSlot ONLY for regSaved.
-    uint8_t fakeStack[64];
-    memset(fakeStack, 0, sizeof(fakeStack));
-    void *savedRegSlot = (void *)0x300000ULL;
-    void **indirectSlot = (void **)(fakeStack + 0);
-    *indirectSlot = (void *)0x400000ULL;
-    void **calleeSavedSlot[HELIX_SM_CALLEE_SAVED_REGS];
-    memset(calleeSavedSlot, 0, sizeof(calleeSavedSlot));
-    calleeSavedSlot[regSaved] = &savedRegSlot;
-
-    DerivedVisitCapture cap;
-    memset(&cap, 0, sizeof(cap));
-    size_t visited = HelixStackMap_VisitEntryRootsWithRegs(
-        &sm, rec, 0, (uintptr_t)fakeStack, calleeSavedSlot, captureDerivedVisit,
-        &cap);
-    // regSaved resolves to &savedRegSlot, sp+0 resolves to indirectSlot,
-    // regUnsaved has NULL calleeSavedSlot so it is skipped safely (fallback
-    // pins).
-    assert(visited == 2 && cap.count == 2);
-    assert(cap.slots[0] == &savedRegSlot && cap.isDerived[0] == false);
-    assert(cap.slots[1] == indirectSlot && cap.isDerived[1] == false);
-
-    // In-place relocation through the resolved calleeSavedSlot pointer.
-    *cap.slots[0] = (void *)0x700000ULL;
-    assert(savedRegSlot == (void *)0x700000ULL);
-
-    // With NULL calleeSavedSlot (default helper), only INDIRECT is visited.
-    memset(&cap, 0, sizeof(cap));
-    visited = HelixStackMap_VisitEntryRoots(&sm, rec, 0, (uintptr_t)fakeStack,
-                                            captureDerivedVisit, &cap);
-    assert(visited == 1 && cap.count == 1 && cap.slots[0] == indirectSlot);
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+    void *fakeStack[64 / sizeof(void *)] = {0};
+    const HelixFrame frame = smFrameAt(rec, 0, fakeStack);
+    assert(!HelixFrame_HasAllSlots(&frame, locs));
+    assert(HelixFrame_Slot(&frame, &locs[0]) == NULL);
+    assert(HelixFrame_Slot(&frame, &locs[1]) == &fakeStack[0]);
+    assert(HelixFrame_Slot(&frame, &locs[2]) == NULL);
+#endif
 
     HelixStackMap_Destroy(&sm);
-    printf("  PASS (locType=1 preserved, distinct from indirect, "
-           "calleeSavedSlot relocated in-place)\n");
+    printf("  PASS (kept apart from words of the frame, and without one)\n");
 }
 
 NOINLINE void test_stackmap_fp_indirect_relocation_and_fallback(void) {
@@ -1189,41 +1155,34 @@ NOINLINE void test_stackmap_fp_indirect_relocation_and_fallback(void) {
     assert(rec != NULL && rec->numLocations == 2);
     assert((rec->reserved & HELIX_SM_ENTRY_FP_AT_TOP) == 0);
 
-    // Synthetic 64-byte frame + saved caller RBP slot at frame[64 - 8].
-    uint8_t fakeStack[128];
-    memset(fakeStack, 0, sizeof(fakeStack));
-    uintptr_t curSp = (uintptr_t)fakeStack;
-    uintptr_t effFp = curSp + (uintptr_t)rec->stackSize - sizeof(void *);
-    void **baseSlot = (void **)((intptr_t)effFp - 16);
-    void **drvSlot = (void **)((intptr_t)effFp - 24);
-    *baseSlot = (void *)0x600000ULL;
-    *drvSlot = (void *)0x600020ULL;
-
-    // 1. With framePtr == 0, FP-indirect locations are skipped (fallback safe).
-    DerivedVisitCapture cap;
-    memset(&cap, 0, sizeof(cap));
-    size_t visited = HelixStackMap_VisitEntryRootsWithRegs(
-        &sm, rec, 0, curSp, NULL, captureDerivedVisit, &cap);
-    assert(visited == 0 && cap.count == 0);
-
-    // 2. With valid effFp, both base and derived FP-indirect slots resolve and
-    // relocate.
-    memset(&cap, 0, sizeof(cap));
-    visited = HelixStackMap_VisitEntryRootsWithRegs(
-        &sm, rec, effFp, curSp, NULL, captureDerivedVisit, &cap);
-    assert(visited == 2 && cap.count == 2);
-    assert(cap.slots[0] == baseSlot && cap.isDerived[0] == false);
-    assert(cap.slots[1] == drvSlot && cap.isDerived[1] == true &&
-           cap.baseSlots[1] == baseSlot);
-
-    *cap.slots[0] = (void *)0x800000ULL;
-    *cap.slots[1] = (void *)0x800020ULL;
-    assert(*baseSlot == (void *)0x800000ULL);
-    assert(*drvSlot == (void *)0x800020ULL);
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+    // The word at the top of the frame holds the frame pointer of the caller.
+    const HelixStackMapLocation *locs = HelixStackMap_Locations(&sm, rec);
+    void *fakeStack[128 / sizeof(void *)] = {0};
+    void **const fp = &fakeStack[64 / sizeof(void *) - 1];
+    HelixFrame frame = smFrameAt(rec, 0, fakeStack);
+    assert(!HelixFrame_HasAllSlots(&frame, locs));
+    frame.fp = (uintptr_t)fp;
+    assert(HelixFrame_HasAllSlots(&frame, locs));
+    assert((char *)HelixFrame_Slot(&frame, &locs[0]) == (char *)fp - 16);
+    assert((char *)HelixFrame_Slot(&frame, &locs[1]) == (char *)fp - 24);
+    assert(HelixFrame_BaseSlot(&frame, locs, 1) ==
+           HelixFrame_Slot(&frame, &locs[0]));
+    // Some other frame pointer leads out of the frame.
+    frame.fp = (uintptr_t)&fakeStack[128 / sizeof(void *) - 1];
+    assert(!HelixFrame_HasAllSlots(&frame, locs));
+    // The first word above the frame, and the first one below it
+    frame.fp = frame.end + 16;
+    assert(HelixFrame_Slot(&frame, &locs[0]) == NULL);
+    assert((uintptr_t)HelixFrame_Slot(&frame, &locs[1]) == frame.end - 8);
+    frame.fp = frame.sp + 24 - sizeof(void *);
+    assert((uintptr_t)HelixFrame_Slot(&frame, &locs[0]) ==
+           frame.sp + 8 - sizeof(void *));
+    assert(HelixFrame_Slot(&frame, &locs[1]) == NULL);
+#endif
 
     HelixStackMap_Destroy(&sm);
-    printf("  PASS (FP-indirect resolved with effFp, skipped safely with "
-           "framePtr=0)\n");
+    printf("  PASS (only with the frame pointer of the frame)\n");
 }
 
 NOINLINE void test_stack_root_frame_relocation_and_unwind(void) {
@@ -2440,6 +2399,172 @@ NOINLINE void test_managed_frames_walked(void) {
 }
 #else
 void test_managed_frames_walked(void) {}
+#endif
+
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+#define WALK_KINDS 4
+#define WALK_FRAMES 40
+#define WALK_CODE 0x100000U
+
+// The code of kind k returns to WALK_CODE + 256 * k + 16. Its frames have 8, 14
+// or 20 words, or a size that is only known when they run. The references are
+// in the words k + 1 and k + 3, and 3 words below the frame pointer on x86-64.
+static size_t walkMap(uint8_t *buf) {
+    const uint32_t locations = HELIX_SM_FP_REG == 6u ? 9 : 7;
+    size_t off = 0;
+    smWriteU32(buf, &off, 3);
+    smWriteU32(buf, &off, WALK_KINDS);
+    smWriteU32(buf, &off, 0);
+    smWriteU32(buf, &off, WALK_KINDS);
+    for (int k = 0; k < WALK_KINDS; k++) {
+        smWriteU64(buf, &off, WALK_CODE + 256U * k);
+        smWriteU64(buf, &off,
+                   k < 3 ? (8 + 6 * k) * sizeof(void *) : UINT64_MAX);
+        smWriteU64(buf, &off, 1);
+    }
+    for (int k = 0; k < WALK_KINDS; k++) {
+        smWriteU64(buf, &off, 1);
+        smWriteU32(buf, &off, 16);
+        smWriteU16(buf, &off, 0);
+        smWriteU16(buf, &off, (uint16_t)locations);
+        for (int i = 0; i < 3; i++)
+            smWriteLoc(buf, &off, HELIX_SM_LOC_CONSTANT, 4, 0, 0);
+        for (uint32_t i = 3; i < locations; i++) {
+            const bool fromFp = i >= 7;
+            const int32_t word = fromFp ? -3 : i < 5 ? k + 1 : k + 3;
+            smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, sizeof(void *),
+                       fromFp ? HELIX_SM_FP_REG : HELIX_SM_SP_REG,
+                       word * (int32_t)sizeof(void *));
+        }
+        while ((off & 7u) != 0)
+            buf[off++] = 0;
+        smWriteU32(buf, &off, 0);
+        while ((off & 7u) != 0)
+            buf[off++] = 0;
+    }
+    return off;
+}
+
+typedef struct WalkedSlots {
+    size_t count;
+    void **slots[4 * WALK_FRAMES];
+} WalkedSlots;
+
+// Reads up to `frames` frames from `at` on, and returns where the next one is.
+static HelixFramePlace walkSome(const HelixStackMap *map, HelixFramePlace at,
+                                uintptr_t limit, size_t frames,
+                                WalkedSlots *out, size_t *walked) {
+    HelixFrame frame;
+    *walked = 0;
+    while (*walked < frames && HelixFrame_Open(&frame, map, 0, at, limit)) {
+        const HelixStackMapLocation *locs =
+            HelixStackMap_Locations(map, frame.record);
+        assert(HelixFrame_HasAllSlots(&frame, locs));
+        for (uint32_t i = 0; i < frame.record->numLocations; i++)
+            out->slots[out->count++] = HelixFrame_Slot(&frame, &locs[i]);
+        (*walked)++;
+        at = HelixFrame_Caller(&frame, limit);
+    }
+    return at;
+}
+
+// A walk that goes on at a frame finds what it finds when it comes from below.
+// The place of the frame alone leads to it.
+NOINLINE void test_frame_walk_goes_on_anywhere(void) {
+    printf("[Regression] A walk over managed frames goes on at any frame... ");
+    uint8_t buf[1024];
+    memset(buf, 0, sizeof(buf));
+    HelixStackMap map;
+    assert(HelixStackMap_Parse(&map, buf, walkMap(buf)));
+#if defined(__x86_64__)
+    // Not found in the code, as there is none. Kind 1 keeps no frame pointer of
+    // its own at the top, so only what its callee saved tells it.
+    for (uint32_t k = 0; k < WALK_KINDS; k++) {
+        if (k == 1)
+            continue;
+        assert(HelixStackMap_FindRecord(&map, WALK_CODE + 256U * k + 16) !=
+               NULL);
+        map.entries[k].reserved |= HELIX_SM_ENTRY_FP_AT_TOP;
+    }
+#endif
+    uintptr_t stack[24 * WALK_FRAMES] = {0};
+    const uintptr_t limit = (uintptr_t)(stack + 24 * WALK_FRAMES);
+    HelixFramePlace places[WALK_FRAMES + 1] = {0};
+    void **firstSlots[WALK_FRAMES];
+    uint32_t seed = 12345;
+    size_t link = 2; // the word with the return address into the frame
+    size_t sp = 3;
+#if defined(__x86_64__)
+    uintptr_t *saved = NULL; // where the last frame keeps its caller's
+    uint32_t kindsSeen = 0;
+#endif
+    for (size_t f = 0; f <= WALK_FRAMES; f++) {
+        seed = seed * 1103515245U + 12345U;
+        // The walk ends at the frame whose size is not known.
+        uint32_t k = f < WALK_FRAMES ? (seed >> 16) % 3U : 3U;
+#if defined(__x86_64__)
+        // The first frame and the caller of one of kind 1 have to be others.
+        if (k == 1 && (f == 0 || saved == NULL))
+            k = 2;
+        if (saved != NULL)
+            *saved = places[f].fp = (uintptr_t)&stack[sp + 8 + 6 * k - 1];
+        saved = k == 1 || f == WALK_FRAMES ? NULL : &stack[sp + 8 + 6 * k - 1];
+        kindsSeen |= 1U << k;
+#endif
+        stack[link] = WALK_CODE + 256U * k + 16;
+        places[f].retSlot = (uintptr_t)&stack[link];
+        places[f].sp = (uintptr_t)&stack[sp];
+#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
+        // The frame record is in the words 6 and 7 of the frame.
+        places[f].fp = stack[link - 1] = (uintptr_t)&stack[sp + 6];
+        link = sp + 7;
+#endif
+        if (f < WALK_FRAMES) {
+            firstSlots[f] = (void **)&stack[sp + k + 1];
+            sp += 8 + 6 * k;
+#if !defined(HELIX_MANAGED_ANCHOR_AARCH64)
+            link = sp++;
+#endif
+        }
+    }
+
+#if defined(__x86_64__)
+    assert(kindsSeen == (1U << WALK_KINDS) - 1);
+#endif
+
+    size_t walked = 0;
+    WalkedSlots whole = {0};
+    HelixFramePlace end =
+        walkSome(&map, places[0], limit, WALK_FRAMES + 1, &whole, &walked);
+    assert(walked == WALK_FRAMES);
+    assert(end.retSlot == places[WALK_FRAMES].retSlot);
+    const size_t perFrame = whole.count / WALK_FRAMES;
+    assert(whole.count == WALK_FRAMES * perFrame);
+    for (size_t f = 0; f < WALK_FRAMES; f++)
+        assert(whole.slots[f * perFrame] == firstSlots[f]);
+
+    for (size_t split = 0; split <= WALK_FRAMES; split++) {
+        WalkedSlots parts = {0};
+        HelixFramePlace at =
+            walkSome(&map, places[0], limit, split, &parts, &walked);
+        assert(walked == split && at.retSlot == places[split].retSlot &&
+               at.sp == places[split].sp && at.fp == places[split].fp);
+        (void)walkSome(&map, places[split], limit, WALK_FRAMES + 1, &parts,
+                       &walked);
+        assert(walked == WALK_FRAMES - split && parts.count == whole.count);
+        assert(memcmp(parts.slots, whole.slots,
+                      whole.count * sizeof(whole.slots[0])) == 0);
+    }
+    // The stack ends inside of the last frame.
+    WalkedSlots part = {0};
+    (void)walkSome(&map, places[0], places[WALK_FRAMES].sp - 2 * sizeof(void *),
+                   WALK_FRAMES + 1, &part, &walked);
+    assert(walked == WALK_FRAMES - 1);
+    HelixStackMap_Destroy(&map);
+    printf("PASS\n");
+}
+#else
+void test_frame_walk_goes_on_anywhere(void) {}
 #endif
 
 // The stack map written out here is for 64-bit frames.

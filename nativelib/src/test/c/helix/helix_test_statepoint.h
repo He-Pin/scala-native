@@ -9,7 +9,7 @@ void test_stackmap_cut_section(void);
 void test_stackmap_large_record_decoded_early(void);
 void test_stackmap_used_in_place(void);
 void test_stackmap_elf64_bounds_and_footprint_lifecycle(void);
-void test_stackmap_register_loc_and_callee_saved_relocation(void);
+void test_stackmap_register_loc_has_no_slot(void);
 void test_stackmap_fp_indirect_relocation_and_fallback(void);
 #if defined(SCALANATIVE_MULTITHREADING_ENABLED)
 void test_stackmap_records_decoded_in_parallel(void);
@@ -29,6 +29,7 @@ void test_no_refs_entry_floor(void);
 void test_alloc_entry_records_caller(void);
 void test_alloc_entry_floor(void);
 void test_managed_frames_walked(void);
+void test_frame_walk_goes_on_anywhere(void);
 void test_parked_frames_exact(void);
 void test_parked_frames_relocated_in_parallel(void);
 void test_stack_map_loaded_outside_pause(void);

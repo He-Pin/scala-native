@@ -57,9 +57,36 @@ typedef struct HelixSatbBuffer {
 } HelixSatbBuffer;
 
 // Windows unwinds by the return addresses, which the traps replace.
+// How a function finds the slot of its own return address, see
+// HELIX_MANAGED_ENTRY below.
+// A stack map gives the size of a frame without its scalable vector registers,
+// so a build for a processor with SVE scans every thread conservatively.
 #if defined(SCALANATIVE_HELIX_STATEPOINT) && !defined(_WIN32) &&               \
-    (defined(__x86_64__) || defined(__aarch64__) || defined(__i386__) ||       \
-     (defined(__arm__) && __ARM_ARCH >= 6 &&                                   \
+    defined(__aarch64__) && !defined(__ARM_FEATURE_SVE) &&                     \
+    defined(__has_builtin)
+#if __has_builtin(__builtin_sponentry)
+#define HELIX_MANAGED_ANCHOR_AARCH64 1
+#endif
+#endif
+
+// The compiler has this one for Windows only.
+#if defined(_WIN32) && defined(__x86_64__) && defined(__has_builtin)
+#if __has_builtin(_AddressOfReturnAddress)
+#define HELIX_MANAGED_ANCHOR_WIN64 1
+#endif
+#endif
+
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && !defined(_WIN32) &&               \
+    defined(__arm__) && defined(__has_builtin)
+#if __has_builtin(__builtin_sponentry)
+#define HELIX_MANAGED_ANCHOR_ARM 1
+#endif
+#endif
+
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && !defined(_WIN32) &&               \
+    (defined(__x86_64__) || defined(__i386__) ||                               \
+     defined(HELIX_MANAGED_ANCHOR_AARCH64) ||                                  \
+     (defined(HELIX_MANAGED_ANCHOR_ARM) && __ARM_ARCH >= 6 &&                  \
       (!defined(__thumb__) || defined(__thumb2__))))
 #define HELIX_WM_SUPPORTED 1
 #define HELIX_WM_MAX_TRAPS 16
@@ -327,30 +354,6 @@ SN_THREAD_LOCAL_DECLARE(MutatorThread *, currentMutatorThread);
 // address in it is a statepoint; a thread without a usable record is scanned
 // conservatively. A runtime function reached from another runtime entry
 // keeps the outer record, so the macro is harmless on shared paths.
-// A stack map gives the size of a frame without its scalable vector registers,
-// so a build for a processor with SVE scans every thread conservatively.
-#if defined(SCALANATIVE_HELIX_STATEPOINT) && !defined(_WIN32) &&               \
-    defined(__aarch64__) && !defined(__ARM_FEATURE_SVE) &&                     \
-    defined(__has_builtin)
-#if __has_builtin(__builtin_sponentry)
-#define HELIX_MANAGED_ANCHOR_AARCH64 1
-#endif
-#endif
-
-// The compiler has this one for Windows only.
-#if defined(_WIN32) && defined(__x86_64__) && defined(__has_builtin)
-#if __has_builtin(_AddressOfReturnAddress)
-#define HELIX_MANAGED_ANCHOR_WIN64 1
-#endif
-#endif
-
-#if defined(SCALANATIVE_HELIX_STATEPOINT) && !defined(_WIN32) &&               \
-    defined(__arm__) && defined(__has_builtin)
-#if __has_builtin(__builtin_sponentry)
-#define HELIX_MANAGED_ANCHOR_ARM 1
-#endif
-#endif
-
 #if defined(SCALANATIVE_HELIX_STATEPOINT) &&                                   \
     (((defined(__x86_64__) || defined(__i386__) ||                             \
        (defined(__riscv) && __riscv_xlen == 32)) &&                            \

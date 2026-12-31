@@ -38,14 +38,10 @@ typedef enum HelixStackMapLocType {
 // place of the record in the section, in units of 8 bytes.
 #define HELIX_SM_ENTRY_ENCODED 0x8000u
 
-// Number of DWARF registers tracked by the callee-saved slot table during
-// exact frame unwind (covers x86_64 rbx/rbp/r12-r15 and AArch64 x19-x28).
-#define HELIX_SM_CALLEE_SAVED_REGS 32u
-
-// Compact runtime representation of a relocatable root location (8 bytes).
-// Retains HELIX_SM_LOC_INDIRECT (3) stack slots and HELIX_SM_LOC_REGISTER (1)
-// register-resident roots. HelixStackMapPrinter.h of the statepoint plugin
-// writes the same bytes.
+// Where a reference is, in 8 bytes: in the word of the frame that
+// HELIX_SM_LOC_INDIRECT gives. Locations of any other type are only kept to see
+// that the frame has to be scanned word by word. HelixStackMapPrinter.h of the
+// statepoint plugin writes the same bytes.
 typedef struct HelixStackMapLocation {
     int32_t offset;
     uint16_t
@@ -53,8 +49,7 @@ typedef struct HelixStackMapLocation {
                       // for a base, and for a raw stack slot word
     uint8_t dwarfRegNum;
     uint8_t isDerived : 1;
-    uint8_t locType : 7; // HELIX_SM_LOC_INDIRECT (3) or HELIX_SM_LOC_REGISTER
-                         // (1); 0 if the frame has to be scanned word by word
+    uint8_t locType : 7;
 } HelixStackMapLocation;
 
 // Sentinel for empty slot in the read-only open-addressing hash table.
@@ -98,13 +93,6 @@ typedef struct HelixStackMap {
     uint32_t *functionOrder; // NULL if the functions are in address order
     uint64_t *found;         // the results of recent searches
 } HelixStackMap;
-
-// Visitor receives the exact address of a live stack root slot (`Object **`)
-// so a relocating collector can update `*slot` in-place after evacuation.
-// `isDerived` is true when the location represents a derived pointer slot
-// emitted by LLVM gc.statepoint (base/derived pair).
-typedef void (*HelixStackRootSlotVisitor)(void **slot, bool isDerived,
-                                          void **baseSlot, void *ctx);
 
 // Index the records of an LLVM StackMap v3 section by return address.
 // Returns true on success, false if malformed or unsupported version.
@@ -217,36 +205,6 @@ static inline bool HelixStackMap_HasFpAtTop(const HelixStackMap *map,
            ((entry->reserved & HELIX_SM_ENTRY_USES_FP) != 0 &&
             HelixStackMap_ReadsFpAtTop(map, entry, returnAddr));
 }
-
-// Visit every relocatable root slot (`void **`) for an already-located
-// stackmap entry, resolving HELIX_SM_LOC_REGISTER locations through
-// `calleeSavedSlot` when non-null.
-size_t HelixStackMap_VisitEntryRootsWithRegs(
-    const HelixStackMap *map, const HelixStackMapEntry *entry,
-    uintptr_t framePtr, uintptr_t stackPtr,
-    void **const calleeSavedSlot[HELIX_SM_CALLEE_SAVED_REGS],
-    HelixStackRootSlotVisitor visitor, void *ctx);
-
-// Visit every relocatable stack root slot (`void **`) for an already-located
-// stackmap entry without searching again.
-size_t HelixStackMap_VisitEntryRoots(const HelixStackMap *map,
-                                     const HelixStackMapEntry *entry,
-                                     uintptr_t framePtr, uintptr_t stackPtr,
-                                     HelixStackRootSlotVisitor visitor,
-                                     void *ctx);
-
-// Visit every relocatable stack root slot (`void **`) for the given frame.
-// Returns the number of unique indirect stack root slots visited.
-size_t HelixStackMap_VisitFrameRoots(const HelixStackMap *map,
-                                     uintptr_t returnAddr, uintptr_t framePtr,
-                                     uintptr_t stackPtr,
-                                     HelixStackRootSlotVisitor visitor,
-                                     void *ctx);
-
-// Return the stack frame size (in bytes) recorded for the function owning
-// `returnAddr`, or 0 if not found.
-uint64_t HelixStackMap_GetFrameSize(const HelixStackMap *map,
-                                    uintptr_t returnAddr);
 
 // Load the stack maps of the plugin, or else load and parse `.llvm_stackmaps`
 // directly from `/proc/self/exe` (Linux ELF).

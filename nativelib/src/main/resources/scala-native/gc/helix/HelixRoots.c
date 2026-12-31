@@ -142,19 +142,8 @@ static HelixStackMap g_rootsStackMap;
 static uint8_t *g_rootsStackMapRaw = NULL;
 static uintptr_t g_rootsPieSlide = 0;
 
-static inline const HelixStackMapEntry *helixSmFindCached(uintptr_t staticRet) {
-    return HelixStackMap_FindRecord(&g_rootsStackMap, staticRet);
-}
-
-typedef struct PreciseSlotAdapterCtx {
-    HelixHeap *heap;
-    HelixRootSlotCallback onSlot;
-    void *userCtx;
-} PreciseSlotAdapterCtx;
-
+#include "HelixFrameWalk.h"
 #include "HelixStackWatermark.h"
-static void preciseSlotAdapter(void **slot, bool isDerived, void **baseSlot,
-                               void *rawCtx);
 static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
                                     bool isDerived, void **baseSlot,
                                     void *userCtx);
@@ -751,30 +740,14 @@ NO_SANITIZE static void scanStackRootFrames(HelixRootScanCtx *ctx,
 
 #if defined(SCALANATIVE_HELIX_STATEPOINT) &&                                   \
     defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
-static inline bool helixAnchorSlotInRange(uintptr_t slot, uintptr_t lo,
-                                          uintptr_t hi) {
-    return (slot & (sizeof(void *) - 1u)) == 0 && slot >= lo &&
-           slot + 2 * sizeof(void *) <= hi;
-}
-
 static inline const HelixStackMapEntry *helixAnchorRecordFor(uintptr_t word) {
     uintptr_t ret = HelixStackMap_StripReturnAddr(word);
     if (ret < g_rootsPieSlide + g_rootsStackMap.minReturnAddr ||
         ret > g_rootsPieSlide + g_rootsStackMap.maxReturnAddr) {
         return NULL;
     }
-    return helixSmFindCached(ret - g_rootsPieSlide);
+    return HelixStackMap_FindRecord(&g_rootsStackMap, ret - g_rootsPieSlide);
 }
-
-#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
-// Whether the frame [sp, sp + size) has its frame record at `fp`: the frame
-// pointer of the caller, then the return address into it.
-static inline bool helixFrameRecordInFrame(uintptr_t fp, uintptr_t sp,
-                                           uintptr_t size) {
-    return fp % sizeof(void *) == 0 && fp >= sp && size >= 2 * sizeof(void *) &&
-           fp - sp <= size - 2 * sizeof(void *);
-}
-#endif
 
 // The slot the precise walk of `thread` starts at, or 0 when its stack has to
 // be scanned conservatively. Never a guess: the slot comes from a runtime
@@ -804,13 +777,13 @@ NO_SANITIZE static uintptr_t helixResolveManagedAnchor(MutatorThread *thread,
         if (rec == NULL || rec->stackSize == 0 ||
             (rec->stackSize % sizeof(void *)) != 0 || sp < lo || sp >= hi ||
             rec->stackSize >= hi - sp ||
-            !helixFrameRecordInFrame(fp, sp, rec->stackSize)) {
+            !HelixFrame_HasRecordAt(fp, sp, rec->stackSize)) {
             return 0;
         }
         const uintptr_t callerSlot = fp + sizeof(void *);
         const uintptr_t callerSp = sp + (uintptr_t)rec->stackSize;
 #else
-        if (!helixAnchorSlotInRange(soft, lo, hi)) {
+        if (!HelixFrame_IsSlotInRange(soft, lo, hi)) {
             return 0;
         }
         const HelixStackMapEntry *rec =
@@ -827,7 +800,7 @@ NO_SANITIZE static uintptr_t helixResolveManagedAnchor(MutatorThread *thread,
 #if defined(HELIX_WM_SUPPORTED)
         HelixWm_RestoreAt(thread, callerSlot);
 #endif
-        if (!helixAnchorSlotInRange(callerSlot, lo, hi) ||
+        if (!HelixFrame_IsSlotInRange(callerSlot, lo, hi) ||
             helixAnchorRecordFor(*(uintptr_t *)callerSlot) == NULL) {
             return 0;
         }
@@ -836,7 +809,7 @@ NO_SANITIZE static uintptr_t helixResolveManagedAnchor(MutatorThread *thread,
                                   memory_order_relaxed);
         return callerSlot;
     }
-    if (hard == 0 || !helixAnchorSlotInRange(hard, lo, hi) ||
+    if (hard == 0 || !HelixFrame_IsSlotInRange(hard, lo, hi) ||
         *(uintptr_t *)hard != thread->managedEntryRet ||
         thread->managedEntrySp <= hard || thread->managedEntrySp >= hi ||
         helixAnchorRecordFor(*(uintptr_t *)hard) == NULL) {
@@ -1024,113 +997,48 @@ NO_SANITIZE void *scalanative_helix_scan_parked_frames(
                             : list->parkedCount;
     list->parkedStacks++;
     const uintptr_t hi = (uintptr_t)bottom;
-    uintptr_t slotAddr = (uintptr_t)retSlot;
-    uintptr_t sp = (uintptr_t)callerSp;
+    HelixFramePlace first = {.retSlot = (uintptr_t)retSlot,
+                             .sp = (uintptr_t)callerSp};
+    if (!HelixFrame_IsSlotInRange(first.retSlot, (uintptr_t)top, hi)) {
+        return NULL;
+    }
 #if defined(HELIX_MANAGED_ANCHOR_AARCH64)
     // The slot is in a frame record, next to the frame pointer of the caller.
-    uintptr_t fp = helixAnchorSlotInRange(slotAddr, (uintptr_t)top, hi)
-                       ? ((uintptr_t *)slotAddr)[-1]
-                       : 0;
-#else
-    uintptr_t fp = 0;
+    first.fp = ((uintptr_t *)first.retSlot)[-1];
 #endif
     uintptr_t end = 0;
-    while (helixAnchorSlotInRange(slotAddr, (uintptr_t)top, hi)) {
-        const uintptr_t ret = *(uintptr_t *)slotAddr;
-        const HelixStackMapEntry *rec = helixAnchorRecordFor(ret);
-        if (rec == NULL || rec->stackSize == 0 ||
-            (rec->stackSize % sizeof(void *)) != 0 || sp <= slotAddr ||
-            sp > hi || rec->stackSize > hi - sp) {
-            break;
-        }
-        const uintptr_t frameEnd = sp + (uintptr_t)rec->stackSize;
-#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
-        if (!helixFrameRecordInFrame(fp, sp, rec->stackSize)) {
-            break;
-        }
-#else
-        const bool fpAtTop = HelixStackMap_HasFpAtTop(
-            &g_rootsStackMap, rec,
-            HelixStackMap_StripReturnAddr(ret) - g_rootsPieSlide);
-        if (fp == 0 && fpAtTop) {
-            fp = frameEnd - sizeof(void *);
-        }
-#endif
+    HelixFrame frame;
+    for (HelixFramePlace at = first;
+         HelixFrame_Open(&frame, &g_rootsStackMap, g_rootsPieSlide, at, hi);
+         at = HelixFrame_Caller(&frame, hi)) {
         const HelixStackMapLocation *locs =
-            HelixStackMap_Locations(&g_rootsStackMap, rec);
-        void **slots[64];
-        if (rec->numLocations > 64) {
+            HelixStackMap_Locations(&g_rootsStackMap, frame.record);
+        if (!HelixFrame_HasAllSlots(&frame, locs)) {
             break;
         }
-        uint32_t resolved = 0;
-        for (; resolved < rec->numLocations; resolved++) {
-            const HelixStackMapLocation *loc = &locs[resolved];
-            uintptr_t base = loc->dwarfRegNum == HELIX_SM_SP_REG   ? sp
-                             : loc->dwarfRegNum == HELIX_SM_FP_REG ? fp
-                                                                   : 0;
-            uintptr_t addr = base + (uintptr_t)(intptr_t)loc->offset;
-            if (loc->locType != HELIX_SM_LOC_INDIRECT || base == 0 ||
-                (addr & (sizeof(void *) - 1u)) != 0 || addr < sp ||
-                addr + sizeof(void *) > hi) {
-                break;
-            }
-            slots[resolved] = (void **)addr;
+        for (uint32_t i = 0; i < frame.record->numLocations; i++) {
+            helixScanParkedSlot(scan, ctx, HelixFrame_Slot(&frame, &locs[i]),
+                                locs[i].isDerived != 0,
+                                HelixFrame_BaseSlot(&frame, locs, i), state);
         }
-        if (resolved != rec->numLocations) {
-            break;
-        }
-        for (uint32_t i = 0; i < rec->numLocations; i++) {
-            void **baseSlot = NULL;
-            if (locs[i].isDerived != 0 &&
-                locs[i].baseLocIndex != HELIX_SM_NO_BASE &&
-                locs[i].baseLocIndex < rec->numLocations) {
-                baseSlot = slots[locs[i].baseLocIndex];
-            }
-            helixScanParkedSlot(scan, ctx, slots[i], locs[i].isDerived != 0,
-                                baseSlot, state);
-        }
-        end = frameEnd;
-#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
-        slotAddr = fp + sizeof(void *);
-        sp = frameEnd;
-        fp = *(uintptr_t *)fp;
-#else
-        uintptr_t nextFp = 0;
-        if (fpAtTop && fp != 0 && (fp & (sizeof(void *) - 1u)) == 0 &&
-            fp + sizeof(void *) <= hi) {
-            uintptr_t saved = *(uintptr_t *)fp;
-            if ((saved & (sizeof(void *) - 1u)) == 0 &&
-                saved >= frameEnd + sizeof(void *) &&
-                saved + sizeof(void *) <= hi) {
-                nextFp = saved;
-            }
-        }
-        fp = nextFp;
-        slotAddr = frameEnd;
-        sp = frameEnd + sizeof(void *);
-#endif
+        end = frame.end;
     }
     if (end != 0 && end != (uintptr_t)last) {
         // The rest of the stack holds frames of C code, which can keep a
         // reference in a callee-saved register. A managed frame that it called
         // back into has saved that register below its return address.
-        slotAddr = (uintptr_t)retSlot;
-        sp = (uintptr_t)callerSp;
-        for (uintptr_t frameEnd = 0; frameEnd != end;) {
-            frameEnd =
-                sp + (uintptr_t)helixAnchorRecordFor(*(uintptr_t *)slotAddr)
-                         ->stackSize;
+        HelixFramePlace at = first;
+        do {
+            if (!HelixFrame_Open(&frame, &g_rootsStackMap, g_rootsPieSlide, at,
+                                 hi)) {
+                break; // cannot be: the first walk went on to `end`
+            }
             const uintptr_t saved =
-                frameEnd - HELIX_CALLEE_SAVED_REGISTERS * sizeof(void *);
-            scan(ctx, (void *)(saved > sp ? saved : sp), (void *)frameEnd);
-#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
-            slotAddr = ((uintptr_t *)slotAddr)[-1] + sizeof(void *);
-            sp = frameEnd;
-#else
-            slotAddr = frameEnd;
-            sp = frameEnd + sizeof(void *);
-#endif
-        }
+                frame.end - HELIX_CALLEE_SAVED_REGISTERS * sizeof(void *);
+            scan(ctx, (void *)(saved > frame.sp ? saved : frame.sp),
+                 (void *)frame.end);
+            at = HelixFrame_Caller(&frame, hi);
+        } while (frame.end != end);
     }
     return (void *)end;
 #else
@@ -1138,6 +1046,155 @@ NO_SANITIZE void *scalanative_helix_scan_parked_frames(
         (void)pausedIn, (void)scan, (void)ctx;
     return NULL;
 #endif
+}
+#endif
+
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+// The managed frames that a walk has read. All other words of the stack have to
+// be scanned one by one.
+typedef struct HelixStackSpan {
+    uintptr_t start;
+    uintptr_t end;
+    uintptr_t firstRet; // of the calls in the first and the last frame
+    uintptr_t lastRet;
+    size_t frames;
+    size_t slots;
+#if defined(HELIX_WM_SUPPORTED)
+    HelixWmScan *watermark; // NULL without return barriers
+#endif
+} HelixStackSpan;
+#endif
+
+#if defined(SCALANATIVE_HELIX_STATEPOINT) &&                                   \
+    defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+// GC_HELIX_STATEPOINT_HEURISTIC_START=1: the first word of the stack that is a
+// statepoint return address, without a slot if there is none.
+NO_SANITIZE static HelixFramePlace helixGuessFirstFrame(uintptr_t from,
+                                                        uintptr_t to) {
+    for (uintptr_t word = from; word < to; word += sizeof(void *)) {
+        const HelixFramePlace at = {.retSlot = word,
+                                    .sp = word + sizeof(void *)};
+        HelixFrame frame;
+        if (HelixFrame_Open(&frame, &g_rootsStackMap, g_rootsPieSlide, at,
+                            to)) {
+            return at;
+        }
+    }
+    return (HelixFramePlace){0};
+}
+
+// Reports the references of the frame. Only the young pause passes
+// `youngOnly`, for which most references need nothing but the look at their
+// region here. Returns whether the next young pause has to read the frame
+// again even if it has not run.
+NO_SANITIZE
+static inline bool helixVisitFrame(HelixRootScanCtx *ctx,
+                                   const HelixFrame *frame,
+                                   const HelixStackMapLocation *locs,
+                                   bool youngOnly, bool watermark) {
+    HelixHeap *const heap = ctx->heap;
+    const uintptr_t heapBase = heap->heapBase;
+    const uint8_t shift = heap->regionShift;
+    const uintptr_t heapSpan = (uintptr_t)ctx->committed << shift;
+    const uint64_t *const youngBits = ctx->youngBits;
+    const uint32_t count = frame->record->numLocations;
+    bool young = false;
+    for (uint32_t i = 0; i < count; i++) {
+        void **const slot = HelixFrame_Slot(frame, &locs[i]);
+        void **const baseSlot = HelixFrame_BaseSlot(frame, locs, i);
+        if (youngOnly) {
+            uintptr_t offset =
+                (uintptr_t)(baseSlot != NULL ? *baseSlot : *slot) - heapBase;
+            if (UNLIKELY(baseSlot != NULL && offset >= heapSpan)) {
+                offset = (uintptr_t)*slot - heapBase;
+            }
+            if (offset >= heapSpan) {
+                continue;
+            }
+            const uint32_t region = (uint32_t)(offset >> shift);
+            if (((youngBits[region >> 6] >> (region & 63u)) & 1ULL) == 0ULL) {
+#if defined(HELIX_WM_SUPPORTED)
+                // One that is pinned for now may move in the next pause.
+                young =
+                    young || (watermark && HelixWm_RegionIsYoung(heap, region));
+#endif
+                continue;
+            }
+            young = true;
+        }
+        helixStatepointNoteSlot(heap, slot, locs[i].isDerived != 0, baseSlot,
+                                ctx);
+    }
+    (void)watermark;
+    return young;
+}
+
+// Reads the managed frames from the one at `at` on, and adds them to `span`.
+NO_SANITIZE static void helixWalkManagedFrames(HelixRootScanCtx *ctx,
+                                               MutatorThread *thread,
+                                               HelixFramePlace at,
+                                               uintptr_t limit,
+                                               HelixStackSpan *span) {
+    const bool youngOnly = ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
+                           ctx->useYoungBits && !g_smPinPrecise &&
+                           ctx->preciseOut != NULL && ctx->pinRegions;
+#if defined(HELIX_WM_SUPPORTED)
+    HelixWmScan *const wm = span->watermark;
+#endif
+    span->start = span->end = at.sp;
+    for (;;) {
+#if defined(HELIX_WM_SUPPORTED)
+        if (wm != NULL && at.sp == wm->skipSp && thread->wmSpanEnd <= limit) {
+            wm->skipped = true;
+            helixVisitSkippedRawWords(ctx, wm);
+            span->end = thread->wmSpanEnd;
+            span->frames += wm->skipHeight;
+            return;
+        }
+#endif
+        HelixFrame frame;
+        if (!HelixFrame_Open(&frame, &g_rootsStackMap, g_rootsPieSlide, at,
+                             limit)) {
+            return;
+        }
+        const HelixStackMapLocation *locs =
+            HelixStackMap_Locations(&g_rootsStackMap, frame.record);
+#if defined(HELIX_WM_SUPPORTED)
+        if (wm != NULL && span->frames > 0) {
+            HelixWm_NoteCaller(wm, (uintptr_t *)at.retSlot, frame.ret, at.sp);
+        }
+#endif
+        if (!HelixFrame_HasAllSlots(&frame, locs)) {
+            return;
+        }
+#if defined(HELIX_WM_SUPPORTED)
+        bool dirty = helixVisitFrame(ctx, &frame, locs, youngOnly, wm != NULL);
+        if (wm != NULL) {
+            for (uint32_t i = 0; i < frame.record->numLocations; i++) {
+                // A callee can write to a word like this, so the next pause has
+                // to read it again.
+                if (UNLIKELY(locs[i].isDerived != 0) &&
+                    locs[i].baseLocIndex == HELIX_SM_NO_BASE &&
+                    !HelixWm_NoteRawWord(wm,
+                                         HelixFrame_Slot(&frame, &locs[i]))) {
+                    dirty = true;
+                }
+            }
+            HelixWm_NoteFrame(wm, frame.sp, dirty);
+        }
+#else
+        (void)thread;
+        (void)helixVisitFrame(ctx, &frame, locs, youngOnly, false);
+#endif
+        if (span->frames == 0) {
+            span->firstRet = frame.ret;
+        }
+        span->lastRet = frame.ret;
+        span->end = frame.end;
+        span->frames++;
+        span->slots += frame.record->numLocations;
+        at = HelixFrame_Caller(&frame, limit);
+    }
 }
 #endif
 
@@ -1238,456 +1295,55 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                 g_rootsBD.stackBytes +=
                     (uint64_t)((uintptr_t)to - (uintptr_t)from);
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
-            bool shadowMode = g_smShadowMode;
-            uintptr_t preciseSpanStart = 0;
-            uintptr_t preciseSpanEnd = 0;
-            uintptr_t firstRet = 0;
-            uintptr_t lastRet = 0;
-            uint64_t tSm0 = ctx->bdYoung ? Time_current_nanos() : 0ULL;
-            uint64_t tWalkNs = 0ULL;
-            if (spReady) {
-                const uintptr_t smMin =
-                    g_rootsPieSlide + g_rootsStackMap.minReturnAddr;
-                const uintptr_t smMax =
-                    g_rootsPieSlide + g_rootsStackMap.maxReturnAddr;
-                word_t **walkFrom = from;
-                word_t **walkTo = to;
-#if !defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
-                walkTo = walkFrom; // no exact start is known
-#else
-                if (!g_smHeuristicStart) {
-                    // Start at the recorded managed frame boundary or not at
-                    // all. Searching the words below it for something that
-                    // looks like a return address finds stale ones.
-                    if (spAnchorSlot >= (uintptr_t)from &&
-                        spAnchorSlot < (uintptr_t)to) {
-                        walkFrom = (word_t **)spAnchorSlot;
-                        walkTo = walkFrom + 1;
-                    } else {
-                        walkTo = walkFrom;
-                    }
-                }
-#endif
-                for (word_t **cur = walkFrom; cur < walkTo; cur++) {
-                    uintptr_t retCand =
-                        HelixStackMap_StripReturnAddr((uintptr_t)*cur);
-                    if (retCand < smMin || retCand > smMax) {
-                        continue;
-                    }
-                    uintptr_t nextSp = (uintptr_t)cur + sizeof(void *);
+            HelixStackSpan span = {0};
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+            HelixFramePlace start = {0};
+            if (spReady && g_smHeuristicStart) {
+                uint64_t tSearch0 = ctx->bdYoung ? Time_current_nanos() : 0ULL;
+                start = helixGuessFirstFrame((uintptr_t)from, (uintptr_t)to);
+                if (tSearch0)
+                    g_rootsBD.smSearchNs += Time_current_nanos() - tSearch0;
+            } else if (spAnchorSlot >= (uintptr_t)from &&
+                       spAnchorSlot < (uintptr_t)to) {
+                // Start at the recorded managed frame boundary or not at all.
+                // Searching the words below it for something that looks like a
+                // return address finds stale ones.
+                start.retSlot = spAnchorSlot;
+                start.sp = spAnchorSp;
 #if defined(HELIX_MANAGED_ANCHOR_AARCH64)
-                    nextSp = spAnchorSp;
+                start.fp = *((uintptr_t *)spAnchorSlot - 1);
 #endif
-                    if (nextSp <= (uintptr_t)to) {
-                        const HelixStackMapEntry *hit =
-                            helixSmFindCached(retCand - g_rootsPieSlide);
-                        if (hit != NULL) {
-                            uintptr_t curRet = retCand;
-                            uintptr_t curSp = nextSp;
-                            uintptr_t stackEnd = (uintptr_t)to;
-                            const HelixStackMapEntry *rec = hit;
-                            PreciseSlotAdapterCtx adapter = {
-                                ctx->heap, helixStatepointNoteSlot, ctx};
-                            const bool spYoungFast =
-                                (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
-                                 ctx->useYoungBits && !g_smPinPrecise &&
-                                 ctx->preciseOut != NULL && ctx->pinRegions &&
-                                 HELIX_SM_SP_REG != 0xFFFFu);
-                            HelixHeap *const spHeap = ctx->heap;
-                            const uintptr_t spHeapBase = spHeap->heapBase;
-                            const uint8_t spRegionShift = spHeap->regionShift;
-                            const uintptr_t spHeapSpan =
-                                (uintptr_t)ctx->committed << spRegionShift;
-                            const uint64_t *const spYoungBits = ctx->youngBits;
-#if defined(HELIX_WM_SUPPORTED)
-                            if (wmOn && wm.skipSp == curSp &&
-                                thread->wmSpanEnd <= stackEnd) {
-                                wm.skipped = true;
-                                helixVisitSkippedRawWords(ctx, &wm);
-                                preciseSpanStart = curSp;
-                                preciseSpanEnd = thread->wmSpanEnd;
-                                firstRet = curRet;
-                                lastRet = curRet;
-                                spPreciseFrames += wm.skipHeight;
-                                rec = NULL;
-                            }
-#endif
-                            uint64_t tW0 =
-                                ctx->bdYoung ? Time_current_nanos() : 0ULL;
-                            // Tracks saved-slot locations for callee-saved
-                            // DWARF registers during exact unwind so
-                            // HELIX_SM_LOC_REGISTER roots can relocate in-place
-                            // when populated (otherwise falling back safely to
-                            // conservative cycle-pinning).
-                            void **calleeSavedSlot[HELIX_SM_CALLEE_SAVED_REGS] =
-                                {0};
-                            uintptr_t curFp = 0;
-#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
-                            curFp = *((uintptr_t *)cur - 1);
-#endif
-                            while (rec != NULL) {
-#if defined(HELIX_WM_SUPPORTED)
-                                uint32_t frameYoungSlots = 0;
-                                bool frameAllSpReg = true;
-#endif
-                                uintptr_t effFp = curFp;
-#if defined(__x86_64__)
-                                const bool fpAtTop = HelixStackMap_HasFpAtTop(
-                                    &g_rootsStackMap, rec,
-                                    curRet - g_rootsPieSlide);
-                                if (effFp == 0 && fpAtTop &&
-                                    rec->stackSize >= sizeof(void *) &&
-                                    (rec->stackSize % sizeof(void *)) == 0 &&
-                                    rec->stackSize <= (stackEnd - curSp)) {
-                                    uintptr_t candFp =
-                                        curSp + (uintptr_t)rec->stackSize -
-                                        sizeof(void *);
-                                    if ((candFp & (sizeof(void *) - 1u)) == 0 &&
-                                        candFp >= curSp &&
-                                        candFp + sizeof(void *) <= stackEnd) {
-                                        effFp = candFp;
-                                    }
-                                }
-#elif defined(HELIX_MANAGED_ANCHOR_AARCH64)
-                                if (!helixFrameRecordInFrame(curFp, curSp,
-                                                             rec->stackSize)) {
-                                    effFp = 0; // an outer frame's
-                                }
-#endif
-                                uint32_t nLocs = rec->numLocations;
-                                if (nLocs > 0) {
-                                    // Pre-check that every recorded root
-                                    // location in this frame is resolvable with
-                                    // effFp / curSp / calleeSavedSlot. If any
-                                    // location is unresolvable, break BEFORE
-                                    // advancing preciseSpanEnd so this frame
-                                    // and its callers fall back to conservative
-                                    // scan instead of silently dropping live
-                                    // roots.
-                                    const HelixStackMapLocation *checkLoc =
-                                        HelixStackMap_Locations(
-                                            &g_rootsStackMap, rec);
-                                    void **resolvedSlotsBuf[64];
-                                    bool useResolvedBuf = (nLocs <= 64u);
-                                    bool allSpRegCheck = true;
-                                    bool hasUnresolvedLoc = false;
-                                    for (uint32_t li = 0; li < nLocs; li++) {
-                                        void **rSlot = NULL;
-                                        if (checkLoc[li].locType ==
-                                            HELIX_SM_LOC_INDIRECT) {
-                                            uint16_t reg =
-                                                checkLoc[li].dwarfRegNum;
-                                            if (reg == HELIX_SM_SP_REG) {
-                                                rSlot =
-                                                    (void **)((intptr_t)curSp +
-                                                              checkLoc[li]
-                                                                  .offset);
-                                            } else if (reg == HELIX_SM_FP_REG &&
-                                                       effFp != 0) {
-                                                allSpRegCheck = false;
-                                                uintptr_t sAddr =
-                                                    (uintptr_t)((intptr_t)
-                                                                    effFp +
-                                                                checkLoc[li]
-                                                                    .offset);
-                                                if ((sAddr & (sizeof(void *) -
-                                                              1u)) != 0 ||
-                                                    sAddr < curSp ||
-                                                    sAddr + sizeof(void *) >
-                                                        stackEnd) {
-                                                    hasUnresolvedLoc = true;
-                                                    break;
-                                                }
-                                                rSlot = (void **)sAddr;
-                                            } else {
-                                                hasUnresolvedLoc = true;
-                                                break;
-                                            }
-                                        } else if (checkLoc[li].locType ==
-                                                   HELIX_SM_LOC_REGISTER) {
-                                            allSpRegCheck = false;
-                                            uint16_t reg =
-                                                checkLoc[li].dwarfRegNum;
-                                            if (reg >=
-                                                    HELIX_SM_CALLEE_SAVED_REGS ||
-                                                calleeSavedSlot[reg] == NULL) {
-                                                hasUnresolvedLoc = true;
-                                                break;
-                                            }
-                                            rSlot = calleeSavedSlot[reg];
-                                        } else {
-                                            hasUnresolvedLoc = true;
-                                            break;
-                                        }
-#if defined(HELIX_WM_SUPPORTED)
-                                        // A callee can write to a raw slot of
-                                        // this frame, so the next pause has to
-                                        // read it again.
-                                        if (checkLoc[li].isDerived != 0 &&
-                                            checkLoc[li].baseLocIndex ==
-                                                HELIX_SM_NO_BASE &&
-                                            wmOn &&
-                                            !HelixWm_NoteRawWord(&wm, rSlot)) {
-                                            allSpRegCheck = false;
-                                        }
-#endif
-                                        if (useResolvedBuf) {
-                                            resolvedSlotsBuf[li] = rSlot;
-                                        }
-                                    }
-                                    if (hasUnresolvedLoc) {
-                                        break;
-                                    }
-                                    if (spYoungFast) {
-#if defined(HELIX_WM_SUPPORTED)
-                                        if (!allSpRegCheck) {
-                                            frameAllSpReg = false;
-                                        }
-#else
-                                        (void)allSpRegCheck;
-#endif
-                                        const HelixStackMapLocation *baseLoc =
-                                            checkLoc;
-                                        for (uint32_t li = 0; li < nLocs;
-                                             li++) {
-                                            void **slot = NULL;
-                                            if (useResolvedBuf) {
-                                                slot = resolvedSlotsBuf[li];
-                                            } else if (baseLoc[li].locType ==
-                                                       HELIX_SM_LOC_INDIRECT) {
-                                                uint16_t reg =
-                                                    baseLoc[li].dwarfRegNum;
-                                                if (reg == HELIX_SM_SP_REG) {
-                                                    slot =
-                                                        (void **)((intptr_t)
-                                                                      curSp +
-                                                                  baseLoc[li]
-                                                                      .offset);
-                                                } else if (
-                                                    reg == HELIX_SM_FP_REG &&
-                                                    effFp != 0) {
-                                                    slot =
-                                                        (void **)((intptr_t)
-                                                                      effFp +
-                                                                  baseLoc[li]
-                                                                      .offset);
-                                                } else {
-                                                    continue;
-                                                }
-                                            } else if (baseLoc[li].locType ==
-                                                       HELIX_SM_LOC_REGISTER) {
-                                                uint16_t reg =
-                                                    baseLoc[li].dwarfRegNum;
-                                                if (reg <
-                                                    HELIX_SM_CALLEE_SAVED_REGS) {
-                                                    slot = calleeSavedSlot[reg];
-                                                }
-                                                if (slot == NULL) {
-                                                    continue;
-                                                }
-                                            } else {
-                                                continue;
-                                            }
-                                            spPreciseSlots++;
-                                            void **bSlot = NULL;
-                                            if (UNLIKELY(
-                                                    baseLoc[li].isDerived !=
-                                                    0) &&
-                                                baseLoc[li].baseLocIndex !=
-                                                    HELIX_SM_NO_BASE &&
-                                                baseLoc[li].baseLocIndex <
-                                                    rec->numLocations) {
-                                                const HelixStackMapLocation
-                                                    *bLoc =
-                                                        &baseLoc
-                                                            [baseLoc[li]
-                                                                 .baseLocIndex];
-                                                if (bLoc->locType ==
-                                                        HELIX_SM_LOC_INDIRECT &&
-                                                    bLoc->dwarfRegNum ==
-                                                        HELIX_SM_SP_REG) {
-                                                    bSlot =
-                                                        (void **)((intptr_t)
-                                                                      curSp +
-                                                                  bLoc->offset);
-                                                } else if (
-                                                    bLoc->locType ==
-                                                        HELIX_SM_LOC_INDIRECT &&
-                                                    bLoc->dwarfRegNum ==
-                                                        HELIX_SM_FP_REG &&
-                                                    effFp != 0) {
-                                                    bSlot =
-                                                        (void **)((intptr_t)
-                                                                      effFp +
-                                                                  bLoc->offset);
-                                                } else if (
-                                                    bLoc->locType ==
-                                                        HELIX_SM_LOC_REGISTER &&
-                                                    bLoc->dwarfRegNum <
-                                                        HELIX_SM_CALLEE_SAVED_REGS) {
-                                                    bSlot = calleeSavedSlot
-                                                        [bLoc->dwarfRegNum];
-                                                }
-                                            }
-                                            uintptr_t w =
-                                                (bSlot != NULL)
-                                                    ? (uintptr_t)(*bSlot)
-                                                    : (uintptr_t)(*slot);
-                                            if (UNLIKELY(bSlot != NULL &&
-                                                         (w - spHeapBase) >=
-                                                             spHeapSpan)) {
-                                                w = (uintptr_t)(*slot);
-                                            }
-                                            uintptr_t off = w - spHeapBase;
-                                            if (off < spHeapSpan) {
-                                                uint32_t rIdx =
-                                                    (uint32_t)(off >>
-                                                               spRegionShift);
-                                                if (((spYoungBits[rIdx >> 6] >>
-                                                      (rIdx & 63u)) &
-                                                     1ULL) != 0ULL) {
-#if defined(HELIX_WM_SUPPORTED)
-                                                    frameYoungSlots++;
-#endif
-                                                    helixStatepointNoteSlot(
-                                                        spHeap, slot,
-                                                        baseLoc[li].isDerived !=
-                                                            0,
-                                                        bSlot, ctx);
-                                                }
-#if defined(HELIX_WM_SUPPORTED)
-                                                else if (wmOn &&
-                                                         HelixWm_RegionIsYoung(
-                                                             spHeap, rIdx)) {
-                                                    // Pinned for now: the next
-                                                    // pause may move it.
-                                                    frameYoungSlots++;
-                                                }
-#endif
-                                            }
-                                        }
-                                    } else {
-                                        spPreciseSlots +=
-                                            HelixStackMap_VisitEntryRootsWithRegs(
-                                                &g_rootsStackMap, rec, effFp,
-                                                curSp, calleeSavedSlot,
-                                                preciseSlotAdapter, &adapter);
-                                    }
-                                }
-                                spPreciseFrames++;
-                                if (rec->stackSize == 0 ||
-                                    (rec->stackSize % sizeof(void *)) != 0 ||
-                                    rec->stackSize > (stackEnd - curSp)) {
-                                    break;
-                                }
-                                if (preciseSpanStart == 0) {
-                                    preciseSpanStart = curSp;
-                                    firstRet = curRet;
-                                }
-                                lastRet = curRet;
-                                preciseSpanEnd =
-                                    curSp + (uintptr_t)rec->stackSize;
-#if defined(HELIX_WM_SUPPORTED)
-                                if (wmOn) {
-                                    HelixWm_NoteFrame(&wm, curSp,
-                                                      frameYoungSlots > 0 ||
-                                                          !frameAllSpReg);
-                                    wmSpanEnd = preciseSpanEnd;
-                                }
-                                uintptr_t *wmRetSlot = NULL;
-#endif
-#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
-                                // The frame's own record leads to its caller.
-                                if (effFp == 0) {
-                                    break;
-                                }
-                                curFp = *(uintptr_t *)effFp;
-#if defined(HELIX_WM_SUPPORTED)
-                                wmRetSlot = (uintptr_t *)effFp + 1;
-#endif
-                                curRet = HelixStackMap_StripReturnAddr(
-                                    *((uintptr_t *)effFp + 1));
-                                curSp = preciseSpanEnd;
-#else
-                                uintptr_t retSlot = preciseSpanEnd;
-                                if (retSlot + sizeof(void *) > stackEnd) {
-                                    break;
-                                }
-                                uintptr_t nextFp = 0;
-#if defined(__x86_64__)
-                                if (fpAtTop && effFp != 0 &&
-                                    (effFp & (sizeof(void *) - 1u)) == 0 &&
-                                    effFp + sizeof(void *) <= stackEnd) {
-                                    uintptr_t savedFp = *(uintptr_t *)effFp;
-                                    uintptr_t nextSp = retSlot + sizeof(void *);
-                                    if (savedFp != 0 &&
-                                        (savedFp & (sizeof(void *) - 1u)) ==
-                                            0 &&
-                                        savedFp >= nextSp &&
-                                        savedFp + sizeof(void *) <= stackEnd) {
-                                        nextFp = savedFp;
-                                    }
-                                }
-#endif
-#if defined(HELIX_WM_SUPPORTED)
-                                wmRetSlot = (uintptr_t *)retSlot;
-#endif
-                                curRet = HelixStackMap_StripReturnAddr(
-                                    *(uintptr_t *)retSlot);
-                                curSp = retSlot + sizeof(void *);
-                                curFp = nextFp;
-#endif
-#if defined(HELIX_WM_SUPPORTED)
-                                if (wmOn && wm.skipSp != 0 &&
-                                    curSp == wm.skipSp &&
-                                    thread->wmSpanEnd <= stackEnd) {
-                                    wm.skipped = true;
-                                    helixVisitSkippedRawWords(ctx, &wm);
-                                    preciseSpanEnd = thread->wmSpanEnd;
-                                    spPreciseFrames += wm.skipHeight;
-                                    break;
-                                }
-#endif
-                                if (curRet < smMin || curRet > smMax) {
-                                    break;
-                                }
-                                rec =
-                                    helixSmFindCached(curRet - g_rootsPieSlide);
-#if defined(HELIX_WM_SUPPORTED)
-                                if (wmOn && rec != NULL) {
-                                    HelixWm_NoteCaller(&wm, wmRetSlot, curRet,
-                                                       curSp);
-                                }
-#endif
-                            }
-                            if (tW0)
-                                tWalkNs += (Time_current_nanos() - tW0);
-                            break;
-                        }
-                    }
-                }
             }
-            if (tSm0) {
-                uint64_t tSm1 = Time_current_nanos();
-                g_rootsBD.smWalkNs += tWalkNs;
-                g_rootsBD.smSearchNs +=
-                    (tSm1 - tSm0) > tWalkNs ? ((tSm1 - tSm0) - tWalkNs) : 0ULL;
+            if (start.retSlot != 0) {
+                uint64_t tWalk0 = ctx->bdYoung ? Time_current_nanos() : 0ULL;
+#if defined(HELIX_WM_SUPPORTED)
+                span.watermark = wmOn ? &wm : NULL;
+#endif
+                helixWalkManagedFrames(ctx, thread, start, (uintptr_t)to,
+                                       &span);
+#if defined(HELIX_WM_SUPPORTED)
+                wmSpanEnd = span.end;
+#endif
+                spPreciseFrames += span.frames;
+                spPreciseSlots += span.slots;
+                if (tWalk0)
+                    g_rootsBD.smWalkNs += Time_current_nanos() - tWalk0;
             }
+#endif
             uint64_t tFb0 = ctx->bdYoung ? Time_current_nanos() : 0ULL;
             size_t fbBefore = spFallbackWords;
             bool fbOn = (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) &&
                         helixFbProfEnabled();
             if (fbOn)
                 g_fbMode = 1;
-            if (!shadowMode && preciseSpanEnd > preciseSpanStart &&
-                preciseSpanStart >= (uintptr_t)from &&
-                preciseSpanEnd <= (uintptr_t)to) {
+            if (!g_smShadowMode && span.end > span.start &&
+                span.start >= (uintptr_t)from && span.end <= (uintptr_t)to) {
                 if (fbOn) {
                     g_fbProf.spanFound++;
                     fbRecordAddr(g_fbProf.topStartRet, g_fbProf.topStartCnt,
-                                 firstRet);
+                                 span.firstRet);
                     fbRecordAddr(g_fbProf.topEndRet, g_fbProf.topEndCnt,
-                                 lastRet);
+                                 span.lastRet);
                 }
                 word_t **below = from;
 #if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
@@ -1697,14 +1353,13 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                 if (floor != 0 && spAnchorSlot != 0 &&
                     spAnchorSlot == thread->managedEntrySlot &&
                     floor > (uintptr_t)from && floor < spAnchorSlot &&
-                    spAnchorSlot <= preciseSpanStart) {
+                    spAnchorSlot <= span.start) {
                     below = (word_t **)floor;
                     skipRegisters = true;
                 }
 #endif
                 size_t belowWords =
-                    ((size_t)(preciseSpanStart - (uintptr_t)below)) /
-                    sizeof(word_t);
+                    ((size_t)(span.start - (uintptr_t)below)) / sizeof(word_t);
                 if (belowWords > 0) {
                     uint64_t tb0 = fbOn ? Time_current_nanos() : 0ULL;
                     spFallbackWords += belowWords;
@@ -1716,13 +1371,12 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                     }
                 }
                 size_t aboveWords =
-                    ((size_t)((uintptr_t)to - preciseSpanEnd)) / sizeof(word_t);
+                    ((size_t)((uintptr_t)to - span.end)) / sizeof(word_t);
                 if (aboveWords > 0) {
                     uint64_t ta0 = fbOn ? Time_current_nanos() : 0ULL;
                     spFallbackWords += aboveWords;
                     HelixRoots_ScanConservativeRange(
-                        ctx, (word_t **)preciseSpanEnd, aboveWords,
-                        sizeof(word_t));
+                        ctx, (word_t **)span.end, aboveWords, sizeof(word_t));
                     if (ta0) {
                         g_fbProf.aboveWords += aboveWords;
                         g_fbProf.aboveNs += (Time_current_nanos() - ta0);
@@ -2858,103 +2512,6 @@ bool HelixRoots_SwapStackMapForTest(HelixStackMap *map, bool available) {
 }
 #endif
 
-static void preciseSlotAdapter(void **slot, bool isDerived, void **baseSlot,
-                               void *rawCtx) {
-    PreciseSlotAdapterCtx *ctx = (PreciseSlotAdapterCtx *)rawCtx;
-    ctx->onSlot(ctx->heap, slot, isDerived, baseSlot, ctx->userCtx);
-}
-
-size_t HelixRoots_ScanStackPrecise(HelixHeap *heap, uintptr_t returnAddr,
-                                   uintptr_t framePtr, uintptr_t stackPtr,
-                                   HelixRootSlotCallback onSlot, void *userCtx,
-                                   size_t *outSlotsVisited) {
-    if (outSlotsVisited != NULL) {
-        *outSlotsVisited = 0;
-    }
-    if (!HelixRoots_InitStackMap() || onSlot == NULL) {
-        return 0;
-    }
-    PreciseSlotAdapterCtx adapter = {heap, onSlot, userCtx};
-    size_t frames = 0;
-    size_t totalSlots = 0;
-    uintptr_t curRet = returnAddr;
-    uintptr_t curFp = framePtr;
-    uintptr_t curSp = stackPtr;
-    void **calleeSavedSlot[HELIX_SM_CALLEE_SAVED_REGS] = {0};
-
-    // Walk contiguous statepoint-compiled frames using recorded stackSize.
-    // On x86_64 SysV ABI, `callerRsp = frameBottom + sizeof(void *)` where
-    // the saved return address lives at `curSp + frameSize`.
-    while ((curRet = HelixStackMap_StripReturnAddr(curRet)) >=
-           g_rootsPieSlide) {
-        uintptr_t staticRet = curRet - g_rootsPieSlide;
-        const HelixStackMapEntry *rec =
-            HelixStackMap_FindRecord(&g_rootsStackMap, staticRet);
-        if (rec == NULL) {
-            break;
-        }
-        uintptr_t effFp = curFp;
-#if defined(__x86_64__)
-        const bool fpAtTop =
-            HelixStackMap_HasFpAtTop(&g_rootsStackMap, rec, staticRet);
-        if (effFp == 0 && fpAtTop && rec->stackSize >= sizeof(void *) &&
-            (rec->stackSize % sizeof(void *)) == 0) {
-            effFp = curSp + (uintptr_t)rec->stackSize - sizeof(void *);
-        }
-#endif
-        totalSlots += HelixStackMap_VisitEntryRootsWithRegs(
-            &g_rootsStackMap, rec, effFp, curSp, calleeSavedSlot,
-            preciseSlotAdapter, &adapter);
-        frames++;
-        if (rec->stackSize == 0) {
-            break;
-        }
-#if defined(__x86_64__)
-        uintptr_t retSlot = curSp + (uintptr_t)rec->stackSize;
-        uintptr_t nextFp = 0;
-        if (fpAtTop && effFp != 0 && (effFp & (sizeof(void *) - 1u)) == 0) {
-            uintptr_t savedFp = *(uintptr_t *)effFp;
-            uintptr_t nextSp = retSlot + sizeof(void *);
-            if (savedFp != 0 && (savedFp & (sizeof(void *) - 1u)) == 0 &&
-                savedFp >= nextSp) {
-                nextFp = savedFp;
-            }
-        }
-        curRet = HelixStackMap_StripReturnAddr(*(uintptr_t *)retSlot);
-        curSp = retSlot + sizeof(void *);
-        curFp = nextFp;
-#elif defined(__aarch64__)
-        uintptr_t callerSp = curSp + (uintptr_t)rec->stackSize;
-        if (curFp == 0 || (curFp & (sizeof(uintptr_t) - 1u)) != 0 ||
-            curFp < curSp || curFp + sizeof(uintptr_t) > callerSp) {
-            break;
-        }
-        uintptr_t prevFp = *(uintptr_t *)curFp;
-        curRet = *((uintptr_t *)curFp + 1);
-        curSp = callerSp;
-        if (prevFp != 0 && (prevFp & (sizeof(uintptr_t) - 1u)) == 0 &&
-            prevFp >= curSp) {
-            curFp = prevFp;
-        } else {
-            curFp = 0;
-        }
-#elif UINTPTR_MAX == UINT32_MAX
-        // The word above the recorded size is the return address, whether the
-        // call pushed it or the function saved it.
-        uintptr_t retSlot = curSp + (uintptr_t)rec->stackSize;
-        curRet = *(uintptr_t *)retSlot;
-        curSp = retSlot + sizeof(void *);
-        curFp = 0;
-#else
-        break;
-#endif
-    }
-
-    if (outSlotsVisited != NULL) {
-        *outSlotsVisited = totalSlots;
-    }
-    return frames;
-}
 #else
 void HelixRoots_ShutdownStackMap(void) {}
 uint64_t HelixRoots_SurvivingStackMapBytes(void) { return 0ULL; }
