@@ -23776,3 +23776,265 @@ void test_weak_slot_regions_atomic_cas_concurrent_unmanaged(void) {
     printf("  [Test 154] PASS (weakSlotRegions acquire-load + CAS non-clobber "
            "& concurrent Unmanaged Young/Old/Full STW OK)\n");
 }
+
+// =============================================================================
+// [Test 155] Unified conservative root-filter `StaysIn*` semantics & `RAW_PTR`
+// following across `YOUNG_ONLY`, `OLD_GROUP`, and `ALL`
+// =============================================================================
+void test_root_filter_stays_semantics_and_raw_ptr_follow(void) {
+    printf("[Test 155] Conservative root-filter StaysIn* semantics & RAW_PTR "
+           "following...\n");
+    HelixHeap *heap = &helixHeap;
+
+    // 1. Exhaustive truth-table audit of `HelixRegion_StaysInAllGc` and
+    //    `helixRootFilterSkipRegion` across transient pins, half cycle-pin
+    //    masks, YOUNG_LEAF permanent pins, YOUNG_EAGER spans, and `hasOnObj`.
+    {
+        HelixRegion r;
+        memset(&r, 0, sizeof(r));
+        atomic_init(&r.state, HELIX_REGION_YOUNG);
+        atomic_init(&r.groupId, 3);
+        atomic_init(&r.permanentPinCount, 0U);
+        atomic_init(&r.transientPinCount, 0U);
+        atomic_init(&r.cyclePinned, HELIX_CYCLE_PIN_NONE);
+        atomic_init(&r.regionFlags, HELIX_REGION_FLAG_NONE);
+
+        // YOUNG_ONLY: transient pin must NOT skip.
+        atomic_store_explicit(&r.transientPinCount, 1U, memory_order_relaxed);
+        assert(!helixRootFilterSkipRegion(&r, HELIX_ROOT_FILTER_YOUNG_ONLY, -1,
+                                          true, false));
+        assert(!helixRootFilterSkipRegion(&r, HELIX_ROOT_FILTER_ALL, -1, true,
+                                          false));
+        atomic_store_explicit(&r.transientPinCount, 0U, memory_order_relaxed);
+
+        // YOUNG_ONLY & ALL: half cycle-pin masks must NOT skip.
+        atomic_store_explicit(&r.cyclePinned, HELIX_CYCLE_PIN_OLD_GROUP,
+                              memory_order_relaxed);
+        assert(!helixRootFilterSkipRegion(&r, HELIX_ROOT_FILTER_YOUNG_ONLY, -1,
+                                          true, false));
+        assert(!helixRootFilterSkipRegion(&r, HELIX_ROOT_FILTER_ALL, -1, true,
+                                          false));
+        atomic_store_explicit(&r.cyclePinned, HELIX_CYCLE_PIN_YOUNG,
+                              memory_order_relaxed);
+        assert(helixRootFilterSkipRegion(&r, HELIX_ROOT_FILTER_YOUNG_ONLY, -1,
+                                         true, false));
+        // `hasOnObj == true` or `!pinRegions` must NEVER skip.
+        assert(!helixRootFilterSkipRegion(&r, HELIX_ROOT_FILTER_YOUNG_ONLY, -1,
+                                          true, true));
+        assert(!helixRootFilterSkipRegion(&r, HELIX_ROOT_FILTER_YOUNG_ONLY, -1,
+                                          false, false));
+        // `ALL` requires BOTH YOUNG & OLD_GROUP cycle-pin bits.
+        assert(!HelixRegion_StaysInAllGc(&r));
+        assert(!helixRootFilterSkipRegion(&r, HELIX_ROOT_FILTER_ALL, -1, true,
+                                          false));
+        atomic_store_explicit(
+            &r.cyclePinned,
+            (uint8_t)(HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP),
+            memory_order_relaxed);
+        assert(HelixRegion_StaysInAllGc(&r));
+        assert(helixRootFilterSkipRegion(&r, HELIX_ROOT_FILTER_ALL, -1, true,
+                                         false));
+        assert(!helixRootFilterSkipRegion(&r, HELIX_ROOT_FILTER_ALL, -1, true,
+                                          true));
+        atomic_store_explicit(&r.cyclePinned, HELIX_CYCLE_PIN_NONE,
+                              memory_order_relaxed);
+
+        // Permanent pin on LEAF region must NOT skip YOUNG_ONLY or ALL.
+        atomic_store_explicit(&r.permanentPinCount, 1U, memory_order_relaxed);
+        atomic_store_explicit(&r.regionFlags, HELIX_REGION_FLAG_LEAF,
+                              memory_order_relaxed);
+        assert(!HelixRegion_StaysInYoungGc(&r));
+        assert(!HelixRegion_StaysInAllGc(&r));
+        assert(!helixRootFilterSkipRegion(&r, HELIX_ROOT_FILTER_YOUNG_ONLY, -1,
+                                          true, false));
+        assert(!helixRootFilterSkipRegion(&r, HELIX_ROOT_FILTER_ALL, -1, true,
+                                          false));
+        // Non-LEAF permanent pin stays across both YOUNG_ONLY and ALL.
+        atomic_store_explicit(&r.regionFlags, HELIX_REGION_FLAG_NONE,
+                              memory_order_relaxed);
+        assert(HelixRegion_StaysInYoungGc(&r));
+        assert(HelixRegion_StaysInAllGc(&r));
+        assert(helixRootFilterSkipRegion(&r, HELIX_ROOT_FILTER_YOUNG_ONLY, -1,
+                                         true, false));
+        assert(helixRootFilterSkipRegion(&r, HELIX_ROOT_FILTER_ALL, -1, true,
+                                         false));
+        atomic_store_explicit(&r.permanentPinCount, 0U, memory_order_relaxed);
+
+        // YOUNG_EAGER continuation region must NOT skip YOUNG_ONLY even if
+        // cyclePinned is set on the continuation descriptor.
+        atomic_store_explicit(&r.state, HELIX_REGION_OLD, memory_order_relaxed);
+        atomic_store_explicit(&r.regionFlags,
+                              HELIX_REGION_FLAG_YOUNG_EAGER |
+                                  HELIX_REGION_FLAG_LEAF,
+                              memory_order_relaxed);
+        atomic_store_explicit(&r.cyclePinned, HELIX_CYCLE_PIN_YOUNG,
+                              memory_order_relaxed);
+        assert(!helixRootFilterSkipRegion(&r, HELIX_ROOT_FILTER_YOUNG_ONLY, -1,
+                                          true, false));
+
+        // OLD_GROUP: respects `pinRegions && !hasOnObj`, ignores transient/half
+        // pins.
+        atomic_store_explicit(&r.regionFlags, HELIX_REGION_FLAG_NONE,
+                              memory_order_relaxed);
+        atomic_store_explicit(&r.cyclePinned, HELIX_CYCLE_PIN_YOUNG,
+                              memory_order_relaxed);
+        atomic_store_explicit(&r.transientPinCount, 1U, memory_order_relaxed);
+        assert(!helixRootFilterSkipRegion(&r, HELIX_ROOT_FILTER_OLD_GROUP, 3,
+                                          true, false));
+        atomic_store_explicit(&r.cyclePinned, HELIX_CYCLE_PIN_OLD_GROUP,
+                              memory_order_relaxed);
+        assert(helixRootFilterSkipRegion(&r, HELIX_ROOT_FILTER_OLD_GROUP, 3,
+                                         true, false));
+        assert(!helixRootFilterSkipRegion(&r, HELIX_ROOT_FILTER_OLD_GROUP, 3,
+                                          true, true));
+        assert(!helixRootFilterSkipRegion(&r, HELIX_ROOT_FILTER_OLD_GROUP, 3,
+                                          false, false));
+    }
+
+    // 2. Live STW root-scan verification:
+    //    (a) `HelixRoots_ScanConservativeRange` with `HELIX_ROOT_FILTER_ALL`
+    //        must NOT skip transient-pinned or half-cycle-pinned regions and
+    //        MUST follow `HELIX_REGION_FLAG_RAW_PTR` even when the box region
+    //        is permanently pinned.
+    //    (b) `helix_scanObjectConservativeFields` (via `scanSpecialWordGeneral`
+    //        with `skipAboveTams=true` under `YOUNG_ONLY` AND under `ALL`)
+    //        MUST follow `HELIX_REGION_FLAG_RAW_PTR` to pin the target region.
+    {
+        quiesceBgGcBegin();
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetAll(&heap->activeYoungPool);
+        HelixActivePool_ResetAll(&heap->activeRawPtrPool);
+
+        TestNode *tgt = allocNode(0x155001ULL);
+        assert(tgt != NULL);
+        uint32_t tgtR = HelixHeap_RegionIndex(heap, (uintptr_t)tgt);
+
+        TestRawPtrHolder *box =
+            (TestRawPtrHolder *)scalanative_GC_helix_alloc_raw_ptr_box(
+                rawPtrHolderRtti,
+                Helix_AlignUp(sizeof(TestRawPtrHolder), HELIX_ALLOC_ALIGNMENT));
+        assert(box != NULL);
+        box->rawPtr = (void *)&tgt->payload[1];
+        uint32_t boxR = HelixHeap_RegionIndex(heap, (uintptr_t)box);
+        assert(boxR != tgtR);
+        assert(HelixRegion_HasFlag(&heap->regions[boxR],
+                                   HELIX_REGION_FLAG_RAW_PTR));
+
+        ArrayHeader *blob = (ArrayHeader *)scalanative_GC_alloc_array(
+            blobArrayRtti, 16, sizeof(uint8_t));
+        assert(blob != NULL);
+        void **blobWords = (void **)(blob + 1);
+        blobWords[0] = (void *)box;
+
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixRegion *rTgt = &heap->regions[tgtR];
+        HelixRegion *rBox = &heap->regions[boxR];
+        uintptr_t savedTgtTams =
+            atomic_load_explicit(&rTgt->tams, memory_order_relaxed);
+        uintptr_t savedBoxTams =
+            atomic_load_explicit(&rBox->tams, memory_order_relaxed);
+        uint8_t savedTgtCyc =
+            atomic_load_explicit(&rTgt->cyclePinned, memory_order_relaxed);
+        uint8_t savedBoxCyc =
+            atomic_load_explicit(&rBox->cyclePinned, memory_order_relaxed);
+        uint32_t savedBoxPerm = atomic_load_explicit(&rBox->permanentPinCount,
+                                                     memory_order_relaxed);
+        atomic_store_explicit(
+            &rTgt->tams, atomic_load_explicit(&rTgt->top, memory_order_acquire),
+            memory_order_release);
+        atomic_store_explicit(
+            &rBox->tams, atomic_load_explicit(&rBox->top, memory_order_acquire),
+            memory_order_release);
+
+        // 2a-i. Transient pin on `rTgt` must NOT stop `HELIX_ROOT_FILTER_ALL`
+        //       from stamping full cycle-pin bits.
+        atomic_store_explicit(&rTgt->cyclePinned, HELIX_CYCLE_PIN_NONE,
+                              memory_order_release);
+        HelixRegion_AddTransientPin(rTgt);
+        word_t *rootWord = (word_t *)tgt;
+        HelixRootScanCtx allCtx = {
+            .heap = heap,
+            .onRoot = NULL,
+            .userCtx = NULL,
+            .pinRegions = true,
+            .filter = HELIX_ROOT_FILTER_ALL,
+            .filterGroupId = -1,
+            .committed = HelixHeap_CommittedRegions(heap),
+            .useYoungBits = false,
+            .youngBits = NULL,
+            .rawYoungStack = NULL,
+            .deferAllOldMarkRoots = false,
+            .seenWords = NULL,
+            .scannedBytes = 0ULL,
+        };
+        HelixRoots_ScanConservativeRange(&allCtx, &rootWord, 1U,
+                                         sizeof(word_t));
+        uint8_t cycAfterAll =
+            atomic_load_explicit(&rTgt->cyclePinned, memory_order_acquire);
+        assert((cycAfterAll &
+                (HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP)) ==
+               (HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP));
+        assert(HelixRegion_ReleaseTransientPin(rTgt));
+
+        // 2a-ii. Permanently pinned `RAW_PTR` box region MUST still be followed
+        //        under `HELIX_ROOT_FILTER_ALL` to cycle-pin `rTgt`.
+        atomic_store_explicit(&rTgt->cyclePinned, HELIX_CYCLE_PIN_NONE,
+                              memory_order_release);
+        atomic_store_explicit(&rBox->permanentPinCount, savedBoxPerm + 1U,
+                              memory_order_release);
+        word_t *boxRootWord = (word_t *)box;
+        HelixRoots_ScanConservativeRange(&allCtx, &boxRootWord, 1U,
+                                         sizeof(word_t));
+        uint8_t cycFromRawAll =
+            atomic_load_explicit(&rTgt->cyclePinned, memory_order_acquire);
+        assert((cycFromRawAll &
+                (HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP)) ==
+               (HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP));
+
+        // 2b-i. `scanSpecialWordGeneral` (`skipAboveTams=true`, `YOUNG_ONLY`)
+        //       MUST follow `RAW_PTR` and stamp `HELIX_CYCLE_PIN_YOUNG` on
+        //       `rTgt`.
+        atomic_store_explicit(&rTgt->cyclePinned, HELIX_CYCLE_PIN_NONE,
+                              memory_order_release);
+        helix_scanObjectConservativeFields(heap, (Object *)blob, true, false,
+                                           /*skipAboveTams=*/true,
+                                           HELIX_ROOT_FILTER_YOUNG_ONLY, -1,
+                                           NULL, NULL);
+        assert((atomic_load_explicit(&rTgt->cyclePinned, memory_order_acquire) &
+                HELIX_CYCLE_PIN_YOUNG) != 0U);
+
+        // 2b-ii. `scanSpecialWordGeneral` (`ALL`) MUST follow `RAW_PTR` and
+        //        stamp both YOUNG & OLD_GROUP cycle pins on `rTgt`.
+        atomic_store_explicit(&rTgt->cyclePinned, HELIX_CYCLE_PIN_NONE,
+                              memory_order_release);
+        helix_scanObjectConservativeFields(heap, (Object *)blob, true, false,
+                                           false, HELIX_ROOT_FILTER_ALL, -1,
+                                           NULL, NULL);
+        uint8_t cycSpecialAll =
+            atomic_load_explicit(&rTgt->cyclePinned, memory_order_acquire);
+        assert((cycSpecialAll &
+                (HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP)) ==
+               (HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP));
+
+        // Restore synthetic region mutations cleanly.
+        atomic_store_explicit(&rBox->permanentPinCount, savedBoxPerm,
+                              memory_order_release);
+        atomic_store_explicit(&rBox->cyclePinned, savedBoxCyc,
+                              memory_order_release);
+        atomic_store_explicit(&rTgt->cyclePinned, savedTgtCyc,
+                              memory_order_release);
+        atomic_store_explicit(&rBox->tams, savedBoxTams, memory_order_release);
+        atomic_store_explicit(&rTgt->tams, savedTgtTams, memory_order_release);
+        blobWords[0] = NULL;
+        box->rawPtr = NULL;
+        quiesceBgGcEnd();
+    }
+
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(heap, true, false);
+    HelixSynchronizer_AcquireBlocking(true);
+    HelixVerify_CheckSTW(heap, HELIX_VERIFY_FULL_STW, HELIX_CSET_NONE, 0U);
+    HelixSynchronizer_Release(true);
+    printf("  [Test 155] PASS (StaysInAllGc / helixRootFilterSkipRegion truth "
+           "table + ALL/YOUNG_ONLY RAW_PTR following OK)\n");
+}

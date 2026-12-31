@@ -1099,19 +1099,25 @@ static inline bool helixRootFilterSkipRegion(HelixRegion *r,
     if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
             &r->state, memory_order_relaxed);
-        return (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR &&
-                !HelixRegion_HasFlag(r, HELIX_REGION_FLAG_YOUNG_EAGER)) ||
-               HelixRegion_IsPinned(r);
+        bool isEager = HelixRegion_HasFlag(r, HELIX_REGION_FLAG_YOUNG_EAGER);
+        if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR &&
+            !isEager) {
+            return true;
+        }
+        return pinRegions && !hasOnObj && !isEager &&
+               HelixRegion_StaysInYoungGc(r);
     }
     if (filter == HELIX_ROOT_FILTER_OLD_GROUP) {
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
             &r->state, memory_order_relaxed);
-        return st != HELIX_REGION_OLD ||
-               atomic_load_explicit(&r->groupId, memory_order_relaxed) !=
-                   filterGroupId ||
-               HelixRegion_StaysInOldGroup(r);
+        if (st != HELIX_REGION_OLD ||
+            atomic_load_explicit(&r->groupId, memory_order_relaxed) !=
+                filterGroupId) {
+            return true;
+        }
+        return pinRegions && !hasOnObj && HelixRegion_StaysInOldGroup(r);
     }
-    return pinRegions && !hasOnObj && HelixRegion_IsPinned(r);
+    return pinRegions && !hasOnObj && HelixRegion_StaysInAllGc(r);
 }
 
 static inline INLINE bool isYoungRegionState(HelixRegionState st) {

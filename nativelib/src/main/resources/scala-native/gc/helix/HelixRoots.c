@@ -179,9 +179,18 @@ static void scanConservativeWord(HelixRootScanCtx *ctx, uintptr_t word) {
                                     HelixHeap_GranuleIndex(heap, word))) {
             return;
         }
-    } else if (ctx->pinRegions && ctx->onRoot == NULL &&
-               HelixRegion_IsPinned(r)) {
-        return;
+    } else if (ctx->pinRegions && ctx->onRoot == NULL) {
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        if (HelixRegion_IsInactiveState(st)) {
+            return;
+        }
+        if (UNLIKELY(HelixRegion_HasFlag(r, HELIX_REGION_FLAG_RAW_PTR))) {
+            helixPinRawPtrRootTarget(ctx, r, word);
+        }
+        if (HelixRegion_StaysInAllGc(r)) {
+            return;
+        }
     }
     Object *obj = HelixHeap_FindObjectContainingSTW(heap, word);
     if (obj == NULL) {

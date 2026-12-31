@@ -96,12 +96,22 @@ static inline void scanSpecialWordGeneral(SpecialScanCtx *ctx, uintptr_t w) {
         return;
     }
     if (ctx->pinRegions && ctx->onObj == NULL &&
-        ctx->filter == HELIX_ROOT_FILTER_OLD_GROUP &&
+        ctx->filter != HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG &&
         UNLIKELY(HelixRegion_HasFlag(r, HELIX_REGION_FLAG_RAW_PTR))) {
         HelixRegionState rawSt = (HelixRegionState)atomic_load_explicit(
             &r->state, memory_order_relaxed);
         if (!HelixRegion_IsInactiveState(rawSt)) {
-            helixPinRawPtrFromSpecialWord(ctx, r, w, NULL);
+            bool rawHitYoung = false;
+            helixPinRawPtrFromSpecialWord(
+                ctx, r, w,
+                (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) ? &rawHitYoung
+                                                              : NULL);
+            if (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+                ctx->youngPinOverflow = true;
+                if (rawHitYoung) {
+                    ctx->hitYoungGen = true;
+                }
+            }
         }
     }
     if (ctx->filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) {
@@ -576,6 +586,28 @@ static void helix_scanObjectConservativeFieldsEx(
                     w >=
                         atomic_load_explicit(&wr->tams, memory_order_acquire)) {
                     continue;
+                }
+                if (pinRegions && onObj == NULL &&
+                    filter != HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG &&
+                    UNLIKELY(
+                        HelixRegion_HasFlag(wr, HELIX_REGION_FLAG_RAW_PTR))) {
+                    HelixRegionState rawSt =
+                        (HelixRegionState)atomic_load_explicit(
+                            &wr->state, memory_order_relaxed);
+                    if (!HelixRegion_IsInactiveState(rawSt)) {
+                        bool rawHitYoung = false;
+                        helixPinRawPtrFromSpecialWord(
+                            &sctx, wr, w,
+                            (filter == HELIX_ROOT_FILTER_YOUNG_ONLY)
+                                ? &rawHitYoung
+                                : NULL);
+                        if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+                            sctx.youngPinOverflow = true;
+                            if (rawHitYoung) {
+                                sctx.hitYoungGen = true;
+                            }
+                        }
+                    }
                 }
                 if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY && pinRegions &&
                     onObj == NULL && !skipAboveTams) {

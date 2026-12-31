@@ -612,5 +612,6 @@ void test_asan_fake_stack_root_scanning(void);
 void test_recompute_perm_pin_concurrent_raw_ptr_safety(void);
 void test_full_stw_cset_dekker_and_unmanaged_pin_exclusion(void);
 void test_weak_slot_regions_atomic_cas_concurrent_unmanaged(void);
+void test_root_filter_stays_semantics_and_raw_ptr_follow(void);
 
 #endif // HELIX_TEST_COMMON_H
