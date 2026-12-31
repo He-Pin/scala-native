@@ -1394,8 +1394,10 @@ private[codegen] abstract class AbstractCodeGen(
         gcStrategy =
           defn match {
             case _: nir.Defn.Define
-                if helixPostOptStatepointEnabled && !isDecl && !attrs.isExtern =>
-              "statepoint-example"
+                if helixPostOptStatepointEnabled && !isDecl &&
+                  lateRefHelper.isEmpty =>
+              if (attrs.isExtern) HelixStatepointGate.NativeEntryGC
+              else "statepoint-example"
             case _ => ""
           }
       )

@@ -201,6 +201,9 @@ private[scalanative] object HelixStatepointGate {
    */
   final val PollFlagSymbol = "scalanative_GC_helix_safepoint_action"
 
+  /** Marks functions that native code calls, see HelixNativeEntry.h. */
+  final val NativeEntryGC = "helix-native-entry"
+
   /** String attribute that names `PollFlagSymbol` on the declaration of the
    *  poll, for `HelixStatepointPlugin`.
    */

@@ -14,6 +14,7 @@
 #include "HelixFreshObjects.h"
 #include "HelixImplicitNull.h"
 #include "HelixLlvmCompat.h"
+#include "HelixNativeEntry.h"
 #include "HelixPins.h"
 #include "HelixRangeChecks.h"
 #include "HelixRootCheck.h"
@@ -1848,7 +1849,9 @@ static unsigned promoteGCAllocas(Function &F, HelixStatepointStats &Stats) {
 }
 
 // Repairs and inlines every late compressed-reference helper call in `M`.
-static void lowerLateCompressedRefs(Module &M, HelixStatepointStats &Stats,
+static void lowerLateCompressedRefs(Module &M,
+                                    const helix::NativeEntries &Entries,
+                                    HelixStatepointStats &Stats,
                                     SmallVectorImpl<Function *> &Inlined) {
   SmallVector<Function *, 8> Helpers;
   for (Function &F : M) {
@@ -1872,7 +1875,8 @@ static void lowerLateCompressedRefs(Module &M, HelixStatepointStats &Stats,
   }
   for (Function &F : M) {
     if (!Callers.count(&F) || isLateHelper(&F)) continue;
-    if (F.hasGC() && F.getGC() == "statepoint-example") {
+    if ((F.hasGC() && F.getGC() == "statepoint-example") ||
+        Entries.contains(F)) {
       repairLateCompressedRefs(F, Stats);
     }
   }
@@ -1910,6 +1914,8 @@ static void lowerLateCompressedRefs(Module &M, HelixStatepointStats &Stats,
       InlineFunctionInfo IFI;
       if (!InlineFunction(*CB, IFI).isSuccess()) continue;
       Stats.LateHelpersInlined++;
+      // For the same reason nothing simplifies a function without statepoints.
+      if (Entries.contains(*Caller)) continue;
       if (InlinedSet.insert(Caller).second) Inlined.push_back(Caller);
     }
     H->removeDeadConstantUsers();
@@ -3808,6 +3814,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM) {
     HelixStatepointStats Stats;
     unsigned VarArgThunkCounter = 0;
+    helix::NativeEntries Entries(M);
     if (lateStepEnabled("HELIX_SP_CHUNK_LATCH")) {
       Stats.ChunkLatches = simplifyChunkLatches(M);
     }
@@ -3816,7 +3823,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
     }
     SmallVector<Function *, 32> LateInlined;
     helix::DecodeFoldStats Folded;
-    lowerLateCompressedRefs(M, Stats, LateInlined);
+    lowerLateCompressedRefs(M, Entries, Stats, LateInlined);
     Stats.PollsInlined = inlinePolls(M);
     Stats.AllocsInlined = helix::AllocInliner(M).run();
     for (Function &F : M) {
@@ -3828,6 +3835,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
       Stats.LateCseFunctions = cseAfterLateInlining(LateInlined, FAM);
     }
     if (lateStepEnabled("HELIX_SP_DECODE_FOLD")) foldDecodes(M, FAM, Folded);
+    const bool EntriesChanged = Entries.run();
     // Last, since a branch that is rewritten loses the mark.
     unsigned NullChecksMarked = 0;
     for (Function &F : M) NullChecksMarked += helix::markImplicitNullChecks(F);
@@ -3927,7 +3935,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
             Stats.LateHelpersInlined > 0 || Stats.PollsInlined > 0 ||
             Stats.AllocsInlined > 0 || Stats.LateDecodesRepaired > 0 ||
             Stats.LateEncodesRepaired > 0 || Stats.ChunkLatches > 0 ||
-            Folded.any() || SlotRoots || FormatSelected)
+            Folded.any() || EntriesChanged || SlotRoots || FormatSelected)
                ? PreservedAnalyses::none()
                : PreservedAnalyses::all();
   }

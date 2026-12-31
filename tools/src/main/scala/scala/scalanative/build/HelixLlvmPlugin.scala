@@ -37,6 +37,7 @@ private[build] object HelixLlvmPlugin {
       "HelixFreshObjects.h",
       "HelixImplicitNull.h",
       "HelixLlvmCompat.h",
+      "HelixNativeEntry.h",
       "HelixPins.h",
       "HelixRangeChecks.h",
       "HelixRootCheck.h",

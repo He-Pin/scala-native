@@ -171,6 +171,7 @@ class LLVMOptionsTest {
     val freshHeader = pluginDir.resolve("HelixFreshObjects.h")
     val nullHeader = pluginDir.resolve("HelixImplicitNull.h")
     val sharedHeader = pluginDir.resolve("HelixLlvmCompat.h")
+    val entryHeader = pluginDir.resolve("HelixNativeEntry.h")
     val pinsHeader = pluginDir.resolve("HelixPins.h")
     val rangeHeader = pluginDir.resolve("HelixRangeChecks.h")
     val checkHeader = pluginDir.resolve("HelixRootCheck.h")
@@ -190,6 +191,7 @@ class LLVMOptionsTest {
       Files.write(freshHeader, Array[Byte](5))
       Files.write(nullHeader, Array[Byte](3))
       Files.write(sharedHeader, Array[Byte](7))
+      Files.write(entryHeader, Array[Byte](5, 6))
       Files.write(pinsHeader, Array[Byte](8))
       Files.write(rangeHeader, Array[Byte](1, 1))
       Files.write(checkHeader, Array[Byte](4))
@@ -218,6 +220,7 @@ class LLVMOptionsTest {
           freshHeader,
           nullHeader,
           sharedHeader,
+          entryHeader,
           pinsHeader,
           rangeHeader,
           checkHeader,
@@ -253,6 +256,7 @@ class LLVMOptionsTest {
           freshHeader,
           nullHeader,
           sharedHeader,
+          entryHeader,
           pinsHeader,
           rangeHeader,
           checkHeader,
@@ -309,6 +313,7 @@ class LLVMOptionsTest {
         nullHeader,
         slotsHeader,
         sharedHeader,
+        entryHeader,
         pinsHeader,
         rangeHeader,
         checkHeader,

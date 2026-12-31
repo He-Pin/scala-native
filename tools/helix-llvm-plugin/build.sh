@@ -235,7 +235,7 @@ case "$(llvm_config --host-target 2>/dev/null || true)" in
 esac
 OVERRIDE_CXXFLAGS="-std=c++17 -fno-exceptions"
 SCRIPT_HASH=$(sha256_file "$SCRIPT_DIR/build.sh")
-SHARED_HEADERS="HelixAddressBits.h HelixAllocInline.h HelixBarrierLoops.h HelixChunkLatch.h HelixDecodeFold.h HelixFreshObjects.h HelixImplicitNull.h HelixLlvmCompat.h HelixPins.h HelixRangeChecks.h HelixRootCheck.h HelixSlotRoots.h HelixStackMapPrinter.h HelixStackSlots.h"
+SHARED_HEADERS="HelixAddressBits.h HelixAllocInline.h HelixBarrierLoops.h HelixChunkLatch.h HelixDecodeFold.h HelixFreshObjects.h HelixImplicitNull.h HelixLlvmCompat.h HelixNativeEntry.h HelixPins.h HelixRangeChecks.h HelixRootCheck.h HelixSlotRoots.h HelixStackMapPrinter.h HelixStackSlots.h"
 for header in $SHARED_HEADERS; do
   if [ ! -f "$SCRIPT_DIR/$header" ]; then
     echo "helix-llvm-plugin: source file not found: $SCRIPT_DIR/$header" >&2
