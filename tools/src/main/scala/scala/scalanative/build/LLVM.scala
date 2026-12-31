@@ -161,7 +161,7 @@ private[scalanative] object LLVM {
         Seq("-fno-omit-frame-pointer")
       else Seq("-fomit-frame-pointer")
 
-    buildTargetCompileOpts ++ flto(Some(inpath)) ++ sanitizerCompileOpts ++
+    buildTargetCompileOpts ++ flto(Some(inpath)) ++ sanitizer ++
       target ++ platformFlags ++ debugFlags ++
       configFlags ++ Seq("-fvisibility=hidden", opt) ++
       framePointerFlags ++
@@ -544,16 +544,6 @@ private[scalanative] object LLVM {
       case Some(sanitizer) =>
         Seq(s"-fsanitize=${sanitizer.name}")
       case _ => Seq.empty
-    }
-
-  private def sanitizerCompileOpts(implicit config: Config): Seq[String] =
-    config.compilerConfig.sanitizer match {
-      case Some(Sanitizer.AddressSanitizer) if config.gc == GC.helix =>
-        // Temporary until Helix GC scans ASan fake-stack frames (following commit).
-        Seq("-fsanitize=address", "-fsanitize-address-use-after-return=never")
-      case Some(sanitizer) =>
-        Seq(s"-fsanitize=${sanitizer.name}")
-      case None => Seq.empty
     }
 
   private def target(implicit config: Config): Seq[String] =

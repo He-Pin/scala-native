@@ -1531,16 +1531,16 @@ void helix_scrubPinnedCSetRegionsSTW(HelixHeap *heap, const uint32_t *regionIds,
 }
 
 // Level 2 of the mutator-GC stack boundary: stays live on the stack for the
-// entire GC invocation so `&stackTopMark` lies strictly below Level 1's
-// prologue-spilled callee-saved registers and strictly above all collector,
-// synchronizer, TLAB-retire, and root-scanner frames.
+// entire GC invocation so `frameTop` (`HELIX_CURRENT_FRAME_ADDRESS()`) lies
+// strictly below Level 1's prologue-spilled callee-saved registers and strictly
+// above all collector, synchronizer, TLAB-retire, and root-scanner frames.
 static NOINLINE NO_SANITIZE_ADDRESS bool
 helixEnterMutatorGcBody(MutatorThread *self, HelixHeap *heap,
                         HelixMutatorGcOp op, bool argBool, uint64_t argU64,
                         uint32_t argU32) {
-    volatile word_t stackTopMark = 0;
-    stackTopMark = (word_t)&stackTopMark;
-    atomic_store_explicit(&self->gcEntryStackTop, (intptr_t)stackTopMark,
+    intptr_t frameTop = HELIX_CURRENT_FRAME_ADDRESS();
+    HelixMutatorThread_CaptureAsanFakeStack(self);
+    atomic_store_explicit(&self->gcEntryStackTop, frameTop,
                           memory_order_release);
     bool res = false;
     switch (op) {
@@ -1564,8 +1564,8 @@ helixEnterMutatorGcBody(MutatorThread *self, HelixHeap *heap,
 // Level 1 of the mutator-GC stack boundary: captures all hardware callee-saved
 // registers not spilled by this frame into `self->gcEntryRegisters` while any
 // registers spilled by this frame's prologue live strictly above Level 2's
-// `stackTopMark`. Clearing `gcEntryRegisters` after Level 2 returns both
-// prevents sibling/tail-call optimization and scrubs stale register words.
+// `frameTop`. Clearing `gcEntryRegisters` after Level 2 returns both prevents
+// sibling/tail-call optimization and scrubs stale register words.
 static NOINLINE bool helixRunAsMutatorGc(HelixHeap *heap, HelixMutatorGcOp op,
                                          bool argBool, uint64_t argU64,
                                          uint32_t argU32) {

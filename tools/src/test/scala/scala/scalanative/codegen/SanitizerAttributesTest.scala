@@ -12,10 +12,10 @@ import scala.scalanative.codegen.llvm.ir.BitcodeWriterTest
 
 /** Verifies that LLVM sanitizer function attributes (`sanitize_thread`,
  *  `sanitize_address`) are emitted on generated Scala function definitions (and
- *  omitted from declarations) in both textual IR and LLVM bitcode so clang
- *  `-fsanitize=*` instruments generated Scala definitions end to end, without
- *  synthesizing `@__gcc_personality_v0` or moving stack `alloca`s onto ASan's
- *  FakeStack.
+ *  omitted from declarations and raw static pointer-list section readers) in
+ *  both textual IR and LLVM bitcode so clang `-fsanitize=*` instruments
+ *  generated Scala definitions end to end without synthesizing
+ *  `@__gcc_personality_v0`.
  */
 class SanitizerAttributesTest extends CodeGenSpec {
 
@@ -112,11 +112,21 @@ class SanitizerAttributesTest extends CodeGenSpec {
         expectedRe.findFirstIn(groups.getOrElse(gid, "")).isDefined
       }
       val isAsanExcluded =
-        expectedAttr == "sanitize_address" &&
-          line.contains("scala.scalanative.runtime.LinkedClasses$D4find")
+        expectedAttr == "sanitize_address" && (
+          line.contains("scala.scalanative.runtime.LinkedClasses$D4find") ||
+          (line.contains("scala.scalanative.runtime.ArrayClasses$") &&
+          (line.contains("classes$lzyINIT") ||
+          line.contains("classes$lzycompute"))) ||
+          (line.contains("java.lang.InternedStrings$") &&
+          (line.contains("literals$lzyINIT") ||
+          line.contains("literals$lzycompute"))) ||
+          line.contains(
+            "scala.scalanative.runtime.javalib.Proxy$D17stringListSection"
+          )
+        )
       if (isAsanExcluded) {
         assertFalse(
-          s"Expected LinkedClasses.find to omit sanitize_address: $line",
+          s"Expected static-section reader to omit sanitize_address: $line",
           hasInline || hasGroup
         )
       } else {
@@ -215,6 +225,60 @@ class SanitizerAttributesTest extends CodeGenSpec {
       .foldLeft((0, 0)) { case ((d1, c1), (d2, c2)) => (d1 + d2, c1 + c2) }
     assertTrue("Expected defined functions", defs > 0)
     assertTrue("Expected declarations checked", decls > 0)
+  }
+
+  @Test def omitsSanitizeAddressOnAllStaticListSectionReaders(): Unit = {
+    val sectionSources = Map(
+      "Main.scala" ->
+        """|object Main {
+           |  final class Item(val x: Int)
+           |  def main(args: Array[String]): Unit = {
+           |    val c = Class.forName("Main$Item")
+           |    val ac = Class.forName("[LMain$Item;")
+           |    val s = ("probe-" + args.length).intern()
+           |    println(c.getName + ac.getName + s)
+           |  }
+           |}""".stripMargin
+    )
+    val modules = codegen(
+      entry = "Main",
+      sources = sectionSources,
+      setupConfig = _.withSanitizer(Sanitizer.AddressSanitizer)
+    ) {
+      case (_, _, outfiles) =>
+        outfiles.map(p => new String(Files.readAllBytes(p)))
+    }
+    var sawLinkedClassesFind = false
+    var sawArrayClassesInit = false
+    var sawInternedStringsInit = false
+    for (ir <- modules) {
+      assertDefinedHasAttrOnlyInModule(
+        ir,
+        "sanitize_address",
+        "sanitize_thread"
+      )
+      for (line <- ir.linesIterator if line.startsWith("define ")) {
+        if (line.contains("scala.scalanative.runtime.LinkedClasses$D4find"))
+          sawLinkedClassesFind = true
+        if (line.contains("scala.scalanative.runtime.ArrayClasses$") &&
+            (line.contains("classes$lzyINIT") ||
+            line.contains("classes$lzycompute")))
+          sawArrayClassesInit = true
+        if (line.contains("java.lang.InternedStrings$") &&
+            (line.contains("literals$lzyINIT") ||
+            line.contains("literals$lzycompute")))
+          sawInternedStringsInit = true
+      }
+    }
+    assertTrue("Expected LinkedClasses.find definition", sawLinkedClassesFind)
+    assertTrue(
+      "Expected ArrayClasses.classes lazy initializer definition",
+      sawArrayClassesInit
+    )
+    assertTrue(
+      "Expected InternedStrings.literals lazy initializer definition",
+      sawInternedStringsInit
+    )
   }
 
   @Test def emitsNoFunctionSanitizerAttrForUbsanOrNone(): Unit = {
@@ -336,11 +400,9 @@ class SanitizerAttributesTest extends CodeGenSpec {
     }
   }
 
-  @Test def clangInstrumentsMainBumpOnlyWithSanitizeAddressAttrAndNoFakeStack()
-      : Unit = {
+  @Test def clangInstrumentsMainBumpOnlyWithSanitizeAddressAttr(): Unit = {
     Assume.assumeTrue("clang not found", BitcodeWriterTest.clang.isDefined)
-    val asanFlags =
-      Seq("-fsanitize=address", "-fsanitize-address-use-after-return=never")
+    val asanFlags = Seq("-fsanitize=address")
 
     // Negative control: without `sanitize_address`, Main.bump gets no ASan checks.
     codegen(
@@ -358,8 +420,8 @@ class SanitizerAttributesTest extends CodeGenSpec {
         )
     }
 
-    // Positive check: with Sanitizer.AddressSanitizer + use-after-return=never,
-    // Main.bump gets ASan checks while escaped `stackalloc` stays on the OS stack.
+    // Positive check: with Sanitizer.AddressSanitizer, Main.bump gets full
+    // ASan instrumentation (including fake-stack UAR protection).
     codegen(
       entry = "Main",
       sources = source,
@@ -373,10 +435,6 @@ class SanitizerAttributesTest extends CodeGenSpec {
         assertTrue(
           s"Expected __asan_report_* in Main.bump:\n$body",
           body.contains("__asan_report_")
-        )
-        assertFalse(
-          s"Escaped stackalloc must not use ASan FakeStack (__asan_stack_malloc):\n$body",
-          body.contains("__asan_stack_malloc")
         )
     }
   }

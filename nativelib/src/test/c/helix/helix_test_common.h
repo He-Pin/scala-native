@@ -608,5 +608,6 @@ void test_live_filtered_verified_card_scan_and_fast_slice_walk(void);
 void test_ultra_low_surv_weighted_cset_and_alloc_pinned(void);
 void test_symmetric_cas_stale_expected_and_offheap_slots(void);
 void test_reactive_alloc_stall_timeout_deadline_and_self_healing(void);
+void test_asan_fake_stack_root_scanning(void);
 
 #endif // HELIX_TEST_COMMON_H

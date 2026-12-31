@@ -5736,18 +5736,19 @@ static NOINLINE void helixZeroHumongousSpanBody(HelixHeap *heap,
 
 // Level 2 of the Unmanaged Humongous zeroing stack boundary (mirroring
 // HelixCollector.c `helixEnterMutatorGcBody`): stays live on the stack across
-// the entire zeroing call so `&stackTopMark` lies strictly below Level 1's
-// spilled callee-saved registers and strictly above Level 3's
-// `helixZeroHumongousSpanBody` + `memset` frames (zero concurrent stack
-// read/write race and zero `dirtyK` / `baseK` exposure to STW root scanning).
+// the entire zeroing call so `frameTop` (`HELIX_CURRENT_FRAME_ADDRESS()`) lies
+// strictly below Level 1's spilled callee-saved registers and strictly above
+// Level 3's `helixZeroHumongousSpanBody` + `memset` frames (zero concurrent
+// stack read/write race and zero `dirtyK` / `baseK` exposure to STW root
+// scanning).
 static NOINLINE NO_SANITIZE_ADDRESS void
 helixZeroHumongousSpanBoundary(MutatorThread *selfT, HelixHeap *heap,
                                uint32_t runStart, uint32_t span,
                                bool anyMuzzy) {
-    volatile word_t stackTopMark = 0;
-    stackTopMark = (word_t)&stackTopMark;
-    atomic_store_explicit(&selfT->stackTop, (intptr_t)stackTopMark,
-                          memory_order_release);
+    intptr_t frameTop = HELIX_CURRENT_FRAME_ADDRESS();
+    assert((frameTop & HELIX_MUTATOR_ADMITTING_TAG) == 0);
+    HelixMutatorThread_CaptureAsanFakeStack(selfT);
+    atomic_store_explicit(&selfT->stackTop, frameTop, memory_order_release);
     atomic_store_explicit(&selfT->state, GC_MutatorThreadState_Unmanaged,
                           memory_order_release);
     atomic_thread_fence(memory_order_seq_cst);
@@ -5757,6 +5758,9 @@ helixZeroHumongousSpanBoundary(MutatorThread *selfT, HelixHeap *heap,
     }
     helixZeroHumongousSpanBody(heap, runStart, span, anyMuzzy);
     HelixMutatorThread_Admit(selfT);
+    // Prevent sibling/tail-call optimization of `Admit` so Level 2's frame
+    // stays live until `selfT->stackTop` is cleared back to Managed (0).
+    atomic_signal_fence(memory_order_seq_cst);
 }
 
 // Level 1 of the Unmanaged Humongous zeroing stack boundary: captures hardware

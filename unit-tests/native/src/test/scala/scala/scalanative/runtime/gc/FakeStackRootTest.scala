@@ -15,8 +15,9 @@ class FakeStackRootTest {
 
   @Test def fakeStackFrameRootSurvivesGC(): Unit = {
     assumeTrue(
-      "requires Immix or Commix",
-      LinktimeInfo.gc.isImmix || LinktimeInfo.gc.isCommix
+      "requires Immix, Commix, or Helix",
+      LinktimeInfo.gc.isImmix || LinktimeInfo.gc.isCommix ||
+        LinktimeInfo.gc.isHelix
     )
     assumeTrue("weak references", LinktimeInfo.isWeakReferenceSupported)
 

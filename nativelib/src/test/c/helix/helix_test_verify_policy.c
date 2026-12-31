@@ -22783,3 +22783,291 @@ void test_exact_pinned_non_leaf_young_tracing(void) {
            "LEAF WeakRef CAS latch, tenured-OLD zero cyclePinned & post-F2a "
            "specialObjects pruning OK)\n");
 }
+
+// =============================================================================
+// [Test 151] AddressSanitizer Fake-Stack Root Scanning Parity (#5883)
+// =============================================================================
+#ifdef SN_ASAN
+extern int __asan_option_detect_stack_use_after_return;
+#endif
+
+static int t151SlotIsInAsanFakeStack(void **slot) {
+#ifdef SN_ASAN
+    if (!__asan_option_detect_stack_use_after_return) {
+        return -1;
+    }
+    void *fs = AsanFakeStack_current();
+    return (fs != NULL &&
+            __asan_addr_is_in_fake_stack(fs, slot, NULL, NULL) != NULL)
+               ? 1
+               : 0;
+#else
+    (void)slot;
+    return -1;
+#endif
+}
+
+typedef struct Test151WorkerState {
+    _Atomic(uintptr_t) aliveWrRoot;
+    _Atomic(uintptr_t) deadWrRoot;
+    atomic_int
+        phase; // 0=init, 1=parked_switch, 2=resume1, 3=parked_enter, 4=resume2
+    int fakeStackObserved;
+    bool ok;
+} Test151WorkerState;
+
+static NOINLINE void t151ForceFreshYoungRegion(uint64_t tagBase) {
+    // Region size in test harness is 256 KiB; allocating 4096 TestNodes
+    // (~288-320 KiB) guarantees subsequent allocations land in a fresh Young
+    // region so `dead`, `alive`, and their WeakRef holders never share a
+    // region (ensuring non-vacuous survival strictly via ASan fake-stack
+    // `slot[0]` and non-vacuous reclamation of `dead`).
+    for (size_t i = 0; i < 4096U; i++) {
+        (void)allocNode(tagBase + i);
+    }
+}
+
+static NOINLINE void
+t151AllocPairInDistinctRegions(void **slot, _Atomic(uintptr_t) *aliveWrRoot,
+                               _Atomic(uintptr_t) *deadWrRoot, uint64_t aliveId,
+                               uint64_t deadId) {
+    // R0: `dead` alone (0 pins -> guaranteed in Young CSet & reclaimed).
+    TestNode *dead = allocNode(deadId);
+    t151ForceFreshYoungRegion(0x1510000ULL);
+
+    // R1: `alive` alone (pinned ONLY by `*slot` on ASan's fake stack!).
+    TestNode *alive = allocNode(aliveId);
+    *slot = (void *)alive;
+    t151ForceFreshYoungRegion(0x1520000ULL);
+
+    // R2: WeakRef holders (pinned by custom roots, disjoint from both `dead`
+    // and `alive` so neither WeakRef root accidentally pins `alive`'s region).
+    TestWeakRef *deadWr = (TestWeakRef *)scalanative_GC_alloc_small(
+        weakRefRtti, sizeof(TestWeakRef));
+    helixStoreRef(&deadWr->referent, dead);
+    helixStoreRef(deadWrRoot, deadWr);
+
+    TestWeakRef *aliveWr = (TestWeakRef *)scalanative_GC_alloc_small(
+        weakRefRtti, sizeof(TestWeakRef));
+    helixStoreRef(&aliveWr->referent, alive);
+    helixStoreRef(aliveWrRoot, aliveWr);
+}
+
+static NOINLINE void t151VerifyPairAfterGc(_Atomic(uintptr_t) *aliveWrRoot,
+                                           _Atomic(uintptr_t) *deadWrRoot,
+                                           uint64_t expectedAliveId) {
+    TestWeakRef *aliveWr = (TestWeakRef *)helixLoadRef(aliveWrRoot);
+    assert(aliveWr != NULL);
+    TestNode *alive = (TestNode *)helixLoadRef(&aliveWr->referent);
+    assert(alive != NULL);
+    verifyNode(alive, expectedAliveId);
+
+    TestWeakRef *deadWr = (TestWeakRef *)helixLoadRef(deadWrRoot);
+    assert(deadWr != NULL);
+    void *dead = helixLoadRef(&deadWr->referent);
+    assert(dead == NULL);
+}
+
+// Keep a >48 KiB real-stack frame below the fake-stack-holding parent frame so
+// `HelixRoots_CollectLargeThreadStackChunks` splits this thread's stack into
+// 32 KiB `HelixStwRangeChunk`s scanned by STW workers in `HelixStwRoots.c`.
+// `NO_SANITIZE_ADDRESS` ensures ASan keeps `deepPad` on the real OS stack
+// (not promoted to a 64 KiB FakeStack slot), while caller
+// `t151WorkerHoldInFakeFrame` stays ASan-instrumented with `slot` on FakeStack.
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+static NOINLINE NO_SANITIZE_ADDRESS void
+t151DeepChunkedPark(Test151WorkerState *st) {
+    uint8_t deepPad[48 * 1024];
+    memset(deepPad, 0x5AU, sizeof(deepPad));
+    deepPad[sizeof(deepPad) - 1U] = 0xA5U;
+    volatile uint8_t *volatile padAnchor = deepPad;
+    (void)padAnchor;
+
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    // Non-vacuous check: real OS stack span across `deepPad` MUST exceed 32 KiB
+    // so STW root scanning splits this thread into `HelixStwRangeChunk`s.
+    uintptr_t padLo = (uintptr_t)padAnchor;
+    assert(self->stackBottom != NULL && (uintptr_t)self->stackBottom > padLo &&
+           ((uintptr_t)self->stackBottom - padLo) >
+               HELIX_STW_RANGE_CHUNK_BYTES);
+
+    // Sub-case 2a: park via HelixMutatorThread_SwitchState(Unmanaged).
+    HelixMutatorThread_PreFlushSatb(self);
+    HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
+    uintptr_t pubTopA = (uintptr_t)HelixMutatorThread_GetStackTop(self, false);
+    assert(pubTopA != 0U && (uintptr_t)self->stackBottom > pubTopA &&
+           ((uintptr_t)self->stackBottom - pubTopA) >
+               HELIX_STW_RANGE_CHUNK_BYTES);
+    atomic_store_explicit(&st->phase, 1, memory_order_release);
+    while (atomic_load_explicit(&st->phase, memory_order_acquire) < 2) {
+        thread_yield();
+    }
+    HelixMutatorThread_Admit(self);
+
+    // Sub-case 2b: park via scalanative_GC_set_mutator_thread_state(Unmanaged)
+    // (exercises HelixMutatorThread_EnterUnmanaged).
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    uintptr_t pubTopB = (uintptr_t)HelixMutatorThread_GetStackTop(self, false);
+    assert(pubTopB != 0U && (uintptr_t)self->stackBottom > pubTopB &&
+           ((uintptr_t)self->stackBottom - pubTopB) >
+               HELIX_STW_RANGE_CHUNK_BYTES);
+    atomic_store_explicit(&st->phase, 3, memory_order_release);
+    while (atomic_load_explicit(&st->phase, memory_order_acquire) < 4) {
+        thread_yield();
+    }
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+
+    assert(padAnchor[0] == 0x5AU && padAnchor[sizeof(deepPad) - 1U] == 0xA5U);
+}
+
+// NO inline asm in this frame so ASan moves `slot` onto its FakeStack when
+// detect_stack_use_after_return=1.
+static NOINLINE void t151WorkerHoldInFakeFrame(Test151WorkerState *st) {
+    void *slot[1] = {NULL};
+    t151AllocPairInDistinctRegions(slot, &st->aliveWrRoot, &st->deadWrRoot,
+                                   0x151B001ULL, 0x151D002ULL);
+    int inFake = t151SlotIsInAsanFakeStack(slot);
+    if (inFake >= 0) {
+        assert(inFake == 1);
+    }
+    st->fakeStackObserved = inFake;
+    scrubStackFrame();
+    t151DeepChunkedPark(st);
+    t151VerifyPairAfterGc(&st->aliveWrRoot, &st->deadWrRoot, 0x151B001ULL);
+    assert(slot[0] != NULL);
+    st->ok = true;
+}
+
+static void *t151WorkerEntry(void *arg) {
+    Test151WorkerState *st = (Test151WorkerState *)arg;
+    t151WorkerHoldInFakeFrame(st);
+    return NULL;
+}
+#endif
+
+// NO inline asm in this frame so ASan moves `slot` onto its FakeStack when
+// detect_stack_use_after_return=1.
+static NOINLINE int
+t151RunCoordinatorGcFromFakeFrame(_Atomic(uintptr_t) *aliveWrRoot,
+                                  _Atomic(uintptr_t) *deadWrRoot) {
+    void *slot[1] = {NULL};
+    t151AllocPairInDistinctRegions(slot, aliveWrRoot, deadWrRoot, 0x151A001ULL,
+                                   0x151C002ULL);
+    int inFake = t151SlotIsInAsanFakeStack(slot);
+    if (inFake >= 0) {
+        assert(inFake == 1);
+        void *realAddr = AsanFakeStack_onRealStack(slot);
+        assert(realAddr != (void *)slot);
+        MutatorThread *self = currentMutatorThread;
+        assert(self != NULL && self->stackBottom != NULL);
+        assert((uintptr_t)realAddr < (uintptr_t)self->stackBottom);
+    }
+    scrubStackFrame();
+
+    // Exercises coordinator `gcEntryStackTop` + `asanFakeStack` across Young,
+    // Old, and Full STW cycles.
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    t151VerifyPairAfterGc(aliveWrRoot, deadWrRoot, 0x151A001ULL);
+
+    // Verify `HelixVerify_ExplainRetention` diagnoses fake-stack roots.
+    if (inFake == 1) {
+        TestWeakRef *aliveWr = (TestWeakRef *)helixLoadRef(aliveWrRoot);
+        void *aliveObj = helixLoadRef(&aliveWr->referent);
+        char report[2048];
+        size_t hits = HelixVerify_ExplainRetention(
+            &helixHeap, aliveObj, sizeof(TestNode), report, sizeof(report));
+        assert(hits > 0U);
+        assert(strstr(report, "ROOT_THREAD_ASAN_FAKESTACK") != NULL);
+    }
+
+    HelixCollector_CollectOld(&helixHeap, true);
+    t151VerifyPairAfterGc(aliveWrRoot, deadWrRoot, 0x151A001ULL);
+
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    t151VerifyPairAfterGc(aliveWrRoot, deadWrRoot, 0x151A001ULL);
+    assert(slot[0] != NULL);
+    return inFake;
+}
+
+void test_asan_fake_stack_root_scanning(void) {
+    printf("[Test 151] AddressSanitizer Fake-Stack Root Scanning "
+           "(gcEntryStackTop, Unmanaged SwitchState/EnterUnmanaged, "
+           "32 KiB Chunked STW Workers & ExplainRetention)...\n");
+    HelixHeap *heap = &helixHeap;
+
+    // Start from an empty Young baseline so prior-test Young occupancy cannot
+    // trigger a proactive Young GC inside `t151AllocPairInDistinctRegions`.
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(heap, true, false);
+
+    static _Atomic(uintptr_t) t151AliveWr = 0U;
+    static _Atomic(uintptr_t) t151DeadWr = 0U;
+    scalanative_GC_add_roots(&t151AliveWr, &t151AliveWr + 1);
+    scalanative_GC_add_roots(&t151DeadWr, &t151DeadWr + 1);
+
+    int coordInFake =
+        t151RunCoordinatorGcFromFakeFrame(&t151AliveWr, &t151DeadWr);
+
+    atomic_store_explicit(&t151AliveWr, 0U, memory_order_release);
+    atomic_store_explicit(&t151DeadWr, 0U, memory_order_release);
+    scalanative_GC_remove_roots(&t151AliveWr, &t151AliveWr + 1);
+    scalanative_GC_remove_roots(&t151DeadWr, &t151DeadWr + 1);
+
+    int workerInFake = -1;
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    static Test151WorkerState wst;
+    memset(&wst, 0, sizeof(wst));
+    atomic_init(&wst.aliveWrRoot, 0U);
+    atomic_init(&wst.deadWrRoot, 0U);
+    atomic_init(&wst.phase, 0);
+    wst.fakeStackObserved = -1;
+    scalanative_GC_add_roots(&wst.aliveWrRoot, &wst.aliveWrRoot + 1);
+    scalanative_GC_add_roots(&wst.deadWrRoot, &wst.deadWrRoot + 1);
+
+    pthread_t th;
+    assert(scalanative_GC_pthread_create(&th, NULL, t151WorkerEntry, &wst) ==
+           0);
+
+    // Wait for worker parked via SwitchState(Unmanaged) with >48 KiB stack.
+    while (atomic_load_explicit(&wst.phase, memory_order_acquire) < 1) {
+        HelixMutator_SafeYieldBackoff(true);
+    }
+    assert(HelixCollector_CollectYoung(heap, true));
+    HelixCollector_CollectOld(heap, true);
+    atomic_store_explicit(&wst.phase, 2, memory_order_release);
+
+    // Wait for worker parked via EnterUnmanaged with >48 KiB stack.
+    while (atomic_load_explicit(&wst.phase, memory_order_acquire) < 3) {
+        HelixMutator_SafeYieldBackoff(true);
+    }
+    test109AllocFreshDummyYoung(0x151E000ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(heap, true));
+    HelixCollector_CollectFullSTW(heap, true, false);
+    atomic_store_explicit(&wst.phase, 4, memory_order_release);
+
+    MutatorThread *self = currentMutatorThread;
+    HelixMutatorThread_PreFlushSatb(self);
+    HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
+    assert(pthread_join(th, NULL) == 0);
+    HelixMutatorThread_Admit(self);
+
+    assert(wst.ok);
+    workerInFake = wst.fakeStackObserved;
+    atomic_store_explicit(&wst.aliveWrRoot, 0U, memory_order_release);
+    atomic_store_explicit(&wst.deadWrRoot, 0U, memory_order_release);
+    scalanative_GC_remove_roots(&wst.aliveWrRoot, &wst.aliveWrRoot + 1);
+    scalanative_GC_remove_roots(&wst.deadWrRoot, &wst.deadWrRoot + 1);
+#endif
+
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(heap, true, false);
+    HelixSynchronizer_AcquireBlocking(true);
+    HelixVerify_CheckSTW(heap, HELIX_VERIFY_FULL_STW, HELIX_CSET_NONE, 0U);
+    HelixSynchronizer_Release(true);
+    printf("  [Test 151] PASS (coordFake=%d workerFake=%d, gcEntryStackTop + "
+           "SwitchState/EnterUnmanaged + >48 KiB chunked STW + dead negative "
+           "control OK)\n",
+           coordInFake, workerInFake);
+}

@@ -155,9 +155,9 @@ RUN_PREFIX=()
 case "$MODE" in
   default) SAN_FLAGS=(-O2 -DGC_ASSERTIONS) ;;
   asan)
-    SAN_FLAGS=(-O1 -g -fsanitize=address -fsanitize-address-use-after-return=never -fno-omit-frame-pointer -DGC_ASSERTIONS)
+    SAN_FLAGS=(-O1 -g -fsanitize=address -fno-omit-frame-pointer -DGC_ASSERTIONS)
     LINK_FLAGS=(-g -fsanitize=address)
-    _asan_opts="$(helix_merge_san_opt "${ASAN_OPTIONS:-}" "detect_stack_use_after_return" "0")"
+    _asan_opts="$(helix_merge_san_opt "${ASAN_OPTIONS:-}" "detect_stack_use_after_return" "1")"
     if [[ "$HOST_OS" == "linux" ]]; then
       _asan_opts="$(helix_merge_san_opt "$_asan_opts" "detect_leaks" "1")"
       export HELIX_TEST_SHUTDOWN_AT_EXIT="${HELIX_TEST_SHUTDOWN_AT_EXIT:-1}"
@@ -171,9 +171,9 @@ case "$MODE" in
       echo "ERROR: LeakSanitizer (--lsan) is not supported on Windows." >&2
       exit 2
     fi
-    SAN_FLAGS=(-O1 -g -fsanitize=address -fsanitize-address-use-after-return=never -fno-omit-frame-pointer -DGC_ASSERTIONS)
+    SAN_FLAGS=(-O1 -g -fsanitize=address -fno-omit-frame-pointer -DGC_ASSERTIONS)
     LINK_FLAGS=(-g -fsanitize=address)
-    _asan_opts="$(helix_merge_san_opt "${ASAN_OPTIONS:-}" "detect_stack_use_after_return" "0")"
+    _asan_opts="$(helix_merge_san_opt "${ASAN_OPTIONS:-}" "detect_stack_use_after_return" "1")"
     _asan_opts="$(helix_merge_san_opt "$_asan_opts" "detect_leaks" "1")"
     export ASAN_OPTIONS="$_asan_opts"
     export HELIX_TEST_SHUTDOWN_AT_EXIT="${HELIX_TEST_SHUTDOWN_AT_EXIT:-1}"

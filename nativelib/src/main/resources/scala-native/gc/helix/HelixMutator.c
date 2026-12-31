@@ -709,6 +709,7 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
     HelixMutator_SetCurrent(self);
     self->threadInfo = &currentThreadInfo;
     scalanative_tls_gc_slots(self->tlsSlots);
+    stackBottom = (word_t **)AsanFakeStack_onRealStack((void *)stackBottom);
     self->stackBottom = stackBottom;
     HelixMutatorThread_RetireBuffers(self);
 
@@ -739,6 +740,7 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
 
     atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
                           memory_order_relaxed);
+    HelixMutatorThread_CaptureAsanFakeStack(self);
     atomic_store_explicit(&self->stackTop, (intptr_t)stackBottom,
                           memory_order_relaxed);
     atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_relaxed);
@@ -952,9 +954,11 @@ bool HelixMutatorThread_Rebind(word_t **stackBottom, ThreadInfo *info) {
             return HelixMutatorThread_Register(stackBottom);
         }
     }
+    stackBottom = (word_t **)AsanFakeStack_onRealStack((void *)stackBottom);
     self->stackBottom = stackBottom;
     self->threadInfo = info;
     atomic_store_explicit(&self->inHost, false, memory_order_release);
+    HelixMutatorThread_CaptureAsanFakeStack(self);
     atomic_store_explicit(&self->stackTop, (intptr_t)stackBottom,
                           memory_order_release);
     atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
@@ -1011,6 +1015,7 @@ NOINLINE void HelixMutatorThread_SwitchState(MutatorThread *self,
         SpillCalleeSavedRegisters();
         RegistersCapture(self->registersBuffer);
         intptr_t top = helixApproximateStackTop();
+        HelixMutatorThread_CaptureAsanFakeStack(self);
         atomic_store_explicit(&self->stackTop, top, memory_order_release);
         atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
                               memory_order_release);
@@ -1062,6 +1067,7 @@ NOINLINE void HelixMutatorThread_EnterUnmanaged(MutatorThread *self) {
     // exist.
     HelixMutatorThread_PreFlushSatb(self);
     intptr_t top = helixApproximateStackTop();
+    HelixMutatorThread_CaptureAsanFakeStack(self);
     atomic_store_explicit(&self->stackTop, top, memory_order_release);
     atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
                           memory_order_release);

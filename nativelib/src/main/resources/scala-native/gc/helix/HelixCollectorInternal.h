@@ -967,6 +967,9 @@ typedef struct SpecialScanCtx {
 typedef struct HelixStwRangeChunk {
     void *low;
     void *high;
+#ifdef SN_ASAN
+    void *asanFakeStack;
+#endif
     bool isCustomRoot;
 } HelixStwRangeChunk;
 
@@ -1169,8 +1172,22 @@ HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx, word_t **from,
 HELIX_INTERNAL void *HelixRoots_EffectiveCustomRootEnd(void *low, void *high);
 HELIX_INTERNAL NO_SANITIZE void
 HelixRoots_ScanCustomRootRange(HelixRootScanCtx *ctx, void *low, void *high);
-HELIX_INTERNAL void HelixRoots_DynamicRootScanAdapter(void *rawCtx, void *low,
-                                                      void *high);
+HELIX_INTERNAL NO_SANITIZE void
+HelixRoots_DynamicRootScanAdapter(void *rawCtx, void *low, void *high);
+#ifdef SN_ASAN
+HELIX_INTERNAL NOINLINE NO_SANITIZE void
+HelixRoots_ScanAsanFakeFrames(HelixRootScanCtx *ctx, void *low, void *high,
+                              void *asanFakeStack);
+#else
+static inline void HelixRoots_ScanAsanFakeFrames(HelixRootScanCtx *ctx,
+                                                 void *low, void *high,
+                                                 void *asanFakeStack) {
+    (void)ctx;
+    (void)low;
+    (void)high;
+    (void)asanFakeStack;
+}
+#endif
 HELIX_INTERNAL NO_SANITIZE void
 HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx, MutatorThread *thread);
 HELIX_INTERNAL NO_SANITIZE void HelixRoots_ScanThreadStackWithChunking(

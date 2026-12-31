@@ -520,10 +520,10 @@ static NOINLINE NO_SANITIZE_ADDRESS void
 helixReleaseContiguousRangeBoundary(MutatorThread *selfT, HelixHeap *heap,
                                     uint32_t startId, uint32_t runLen,
                                     bool aggressive, bool releaseMetaTail) {
-    volatile word_t stackTopMark = 0;
-    stackTopMark = (word_t)&stackTopMark;
-    atomic_store_explicit(&selfT->stackTop, (intptr_t)stackTopMark,
-                          memory_order_release);
+    intptr_t frameTop = HELIX_CURRENT_FRAME_ADDRESS();
+    assert((frameTop & HELIX_MUTATOR_ADMITTING_TAG) == 0);
+    HelixMutatorThread_CaptureAsanFakeStack(selfT);
+    atomic_store_explicit(&selfT->stackTop, frameTop, memory_order_release);
     // Full Fsc Dekker fence ordering BOTH `stackTop` and `state` stores ahead
     // of `HelixSynchronizer_ttspActive` load (paired with coordinator's
     // `fence(seq_cst) -> IsAtSafepoint`, verified under RC11 & ARMv8).
@@ -537,6 +537,9 @@ helixReleaseContiguousRangeBoundary(MutatorThread *selfT, HelixHeap *heap,
     helixReleaseContiguousRangeBody(heap, startId, runLen, aggressive,
                                     releaseMetaTail);
     HelixMutatorThread_Admit(selfT);
+    // Prevent sibling/tail-call optimization of `Admit` so Level 2's frame
+    // stays live until `selfT->stackTop` is cleared back to Managed (0).
+    atomic_signal_fence(memory_order_seq_cst);
 }
 
 static NOINLINE void helixReleaseContiguousRangeEx(HelixHeap *heap,

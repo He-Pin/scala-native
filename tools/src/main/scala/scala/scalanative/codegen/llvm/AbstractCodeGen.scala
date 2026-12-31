@@ -20,6 +20,38 @@ import scala.scalanative.{linker, nir}
 private[codegen] object AbstractCodeGen {
   private val TbaaKindNames = Array("field ", "element ", "array length ")
 
+  private val StaticListSectionExterns = Set(
+    "scalanative_static_classlist_section",
+    "scalanative_static_arrayclasses_section",
+    "scalanative_static_stringlist_section"
+  )
+
+  private val ProxyGlobal =
+    nir.Global.Top("scala.scalanative.runtime.javalib.Proxy$")
+
+  /** True when a lowered definition reads a raw static pointer-list linker
+   *  section (`__sn_classlist`, `__sn_arrclasses`, `__sn_strlist`). On Mach-O
+   *  (and ELF when globals carry redzones), ASan inserts poisoned redzones
+   *  between entries, so section iterators must omit `sanitize_address`.
+   */
+  private def readsStaticListSection(insts: Seq[nir.Inst]): Boolean =
+    insts.exists {
+      case nir.Inst.Let(
+            _,
+            nir.Op.Call(_, nir.Val.Global(nir.Global.Member(owner, sig), _), _),
+            _
+          ) =>
+        sig.unmangled match {
+          case nir.Sig.Extern(name) =>
+            StaticListSectionExterns.contains(name)
+          case nir.Sig.Method("stringListSection", _, _)
+              if owner == ProxyGlobal =>
+            true
+          case _ => false
+        }
+      case _ => false
+    }
+
   private final case class ConstantKey(
       value: nir.Val,
       section: Option[GlobalSections.Section]
@@ -1156,8 +1188,11 @@ private[codegen] abstract class AbstractCodeGen(
           retty,
           isDecl,
           noAddressSanitize =
-            // Reads the class list section as raw words, its redzones included
+            // Reads a static pointer-list linker section as raw words, its ASan
+            // global redzones included (e.g. LinkedClasses.find,
+            // ArrayClasses.classes, InternedStrings.literals on Mach-O/ELF).
             name == nir.Rt.LinkedClassesFind ||
+              AbstractCodeGen.readsStaticListSection(insts) ||
               (meta.sanitizesRelocatedFrames && StackMemoryEscapes(insts))
         ),
         // Only with landing pads, or the unwinder calls it in every frame;

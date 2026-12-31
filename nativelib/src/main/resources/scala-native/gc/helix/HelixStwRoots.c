@@ -1724,6 +1724,10 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
                                    sizeof(word_t);
                     HelixRoots_ScanConservativeRange(&ctx, (word_t **)ch.low,
                                                      words, sizeof(word_t));
+#ifdef SN_ASAN
+                    HelixRoots_ScanAsanFakeFrames(&ctx, ch.low, ch.high,
+                                                  ch.asanFakeStack);
+#endif
                     localStackBytes += (ctx.scannedBytes - b0);
                 }
                 localWorkUnits += 4U; // 32 KiB chunk = 4 x 8 KiB units
@@ -2139,6 +2143,9 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
                 }
                 st.rangeChunks[st.rangeChunkCount].low = (void *)p;
                 st.rangeChunks[st.rangeChunkCount].high = (void *)cEnd;
+#ifdef SN_ASAN
+                st.rangeChunks[st.rangeChunkCount].asanFakeStack = NULL;
+#endif
                 st.rangeChunks[st.rangeChunkCount].isCustomRoot = true;
                 st.rangeChunkCount++;
                 p = cEnd;

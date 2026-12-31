@@ -2044,9 +2044,9 @@ static bool hprofWriteBody(HelixHeap *heap, const char *path, uint32_t flags,
 static NOINLINE NO_SANITIZE_ADDRESS bool
 hprofEnterMutatorDumpBody(MutatorThread *self, HelixHeap *heap,
                           const char *path, uint32_t flags) {
-    volatile word_t stackTopMark = 0;
-    stackTopMark = (word_t)&stackTopMark;
-    atomic_store_explicit(&self->gcEntryStackTop, (intptr_t)stackTopMark,
+    intptr_t frameTop = HELIX_CURRENT_FRAME_ADDRESS();
+    HelixMutatorThread_CaptureAsanFakeStack(self);
+    atomic_store_explicit(&self->gcEntryStackTop, frameTop,
                           memory_order_release);
     bool res = hprofWriteBody(heap, path, flags, true);
     atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_release);

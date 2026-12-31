@@ -11433,4 +11433,217 @@ class HelixLoweringTest extends CodeGenSpec {
       }
     } finally IO.deleteRecursive(outDir)
   }
+
+  @Test def helixAddressSanitizerFakeStackAndBarriersE2E(): Unit = {
+    import java.nio.charset.StandardCharsets.UTF_8
+    import java.nio.file.Files
+    import org.junit.Assume
+    import scala.concurrent.Await
+    import scala.concurrent.ExecutionContext.Implicits.global
+    import scala.concurrent.duration._
+    import scala.scalanative.build.{
+      Build, Discover, GC, IO, Mode, NativeConfig, Sanitizer
+    }
+    import scala.scalanative.util.Scope
+
+    Assume.assumeFalse("ASan E2E requires Unix", scala.util.Properties.isWin)
+
+    val sources = Map(
+      "Main.scala" ->
+        """|import java.lang.ref.WeakReference
+           |import java.util.concurrent.atomic.AtomicInteger
+           |import scala.scalanative.runtime.{Intrinsics, fromRawPtr}
+           |import scala.scalanative.unsafe._
+           |
+           |object Main {
+           |  final class Box(val value: Long)
+           |
+           |  @volatile var aliveRef: WeakReference[Box] = _
+           |  @volatile var deadRef: WeakReference[Box] = _
+           |  @volatile var sink: AnyRef = _
+           |  @volatile var survived: Boolean = false
+           |  @volatile var deadCleared: Boolean = false
+           |
+           |  @noinline def forceFreshRegion(base: Long): Unit = {
+           |    var i = 0
+           |    while (i < 16384) {
+           |      sink = new Box(base + i.toLong)
+           |      i += 1
+           |    }
+           |    sink = null
+           |  }
+           |
+           |  @noinline def allocAndStore(slot: Ptr[Ptr[Byte]]): Unit = {
+           |    val dead = new Box(99L)
+           |    forceFreshRegion(100000L)
+           |    val alive = new Box(4242L)
+           |    !slot = fromRawPtr[Byte](Intrinsics.castObjectToRawPtr(alive))
+           |    forceFreshRegion(200000L)
+           |    deadRef = new WeakReference(dead)
+           |    aliveRef = new WeakReference(alive)
+           |  }
+           |
+           |  val storeCb: CFuncPtr1[Ptr[Ptr[Byte]], Unit] =
+           |    CFuncPtr1.fromScalaFunction { (slot: Ptr[Ptr[Byte]]) =>
+           |      allocAndStore(slot)
+           |    }
+           |
+           |  val checkCb: CFuncPtr0[Unit] =
+           |    CFuncPtr0.fromScalaFunction { () =>
+           |      val a = aliveRef.get()
+           |      survived = (a != null) && (a.value == 4242L)
+           |      deadCleared = deadRef.get() == null
+           |    }
+           |
+           |  @extern private object Native {
+           |    @name("sn_helix_asan_e2e_collect_from_fake_frame")
+           |    def collectFromFakeFrame(
+           |        store: CFuncPtr1[Ptr[Ptr[Byte]], Unit],
+           |        check: CFuncPtr0[Unit]
+           |    ): CInt = extern
+           |  }
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    // 1. Static pointer-list section readers (LinkedClasses.find,
+           |    //    ArrayClasses.classes, InternedStrings.literals) must omit
+           |    //    sanitize_address so Mach-O/ELF ASan global redzones never fault.
+           |    val cls = Class.forName("Main$Box")
+           |    assert(cls != null && cls.getName == "Main$Box")
+           |    val arrCls = Class.forName("[LMain$Box;")
+           |    assert(arrCls != null && arrCls.getComponentType == cls)
+           |    val interned = ("helix-asan-" + "intern-probe").intern()
+           |    assert(interned eq "helix-asan-intern-probe")
+           |
+           |    // 2. Real ASan fake-stack root survival + unreferenced sibling reclaim.
+           |    val inFake = Native.collectFromFakeFrame(storeCb, checkCb)
+           |    assert(inFake == 1, s"expected slot in ASan fake stack, got $inFake")
+           |    assert(survived, "object referenced only from ASan fake stack was collected")
+           |    assert(deadCleared, "unreferenced sibling was not reclaimed")
+           |
+           |    // 3. Multi-threaded allocations + inline TLAB + barriers + GC under ASan.
+           |    val completed = new AtomicInteger(0)
+           |    val workers = Array.tabulate(2) { tid =>
+           |      val t = new Thread(new Runnable {
+           |        def run(): Unit = {
+           |          val arr = new Array[Box](256)
+           |          var i = 0
+           |          while (i < 4096) {
+           |            arr(i & 255) = new Box(tid.toLong * 10000L + i.toLong)
+           |            if ((i & 1023) == 0) System.gc()
+           |            i += 1
+           |          }
+           |          var sum = 0L
+           |          var j = 0
+           |          while (j < arr.length) {
+           |            sum += arr(j).value
+           |            j += 1
+           |          }
+           |          assert(sum > 0L)
+           |          completed.incrementAndGet()
+           |        }
+           |      })
+           |      t.start()
+           |      t
+           |    }
+           |    workers.foreach(_.join())
+           |    assert(completed.get() == workers.length, s"workers failed: ${completed.get()}")
+           |    println("HELIX_ASAN_E2E_PASS")
+           |  }
+           |}""".stripMargin
+    )
+
+    val cHelper =
+      """|#include <stddef.h>
+         |#if defined(__has_feature)
+         |#if __has_feature(address_sanitizer)
+         |#define SN_HELIX_E2E_ASAN 1
+         |#endif
+         |#endif
+         |extern void scalanative_GC_collect(void);
+         |#ifdef SN_HELIX_E2E_ASAN
+         |#include <sanitizer/asan_interface.h>
+         |extern int __asan_option_detect_stack_use_after_return;
+         |#endif
+         |int sn_helix_asan_e2e_collect_from_fake_frame(void (*store)(void **),
+         |                                              void (*check)(void)) {
+         |    void *slot[1] = {NULL};
+         |    store(slot);
+         |    int inFake = -1;
+         |#ifdef SN_HELIX_E2E_ASAN
+         |    if (__asan_option_detect_stack_use_after_return) {
+         |        void *fs = __asan_get_current_fake_stack();
+         |        inFake = (fs != NULL &&
+         |                  __asan_addr_is_in_fake_stack(fs, slot, NULL, NULL) != NULL)
+         |                     ? 1
+         |                     : 0;
+         |    }
+         |#endif
+         |    scalanative_GC_collect();
+         |    check();
+         |    return inFake;
+         |}
+         |""".stripMargin
+
+    val debugRoot =
+      Files.createDirectories(java.nio.file.Paths.get("target/Debug"))
+    val outDir = Files.createTempDirectory(debugRoot, "helix-asan-e2e")
+    try {
+      Scope { implicit in =>
+        val classesDir = Files.createDirectories(outDir.resolve("classes"))
+        val buildDir = Files.createDirectories(outDir.resolve("build"))
+        scala.scalanative.NIRCompiler
+          .getCompiler(classesDir)
+          .compile(sources("Main.scala"))
+        val cDir = Files.createDirectories(classesDir.resolve("scala-native"))
+        Files.write(cDir.resolve("helix_asan_e2e.c"), cHelper.getBytes(UTF_8))
+        val classpath =
+          scala.scalanative.buildinfo.ScalaNativeBuildInfo.nativeRuntimeClasspath
+            .split(java.io.File.pathSeparator)
+            .map(java.nio.file.Paths.get(_))
+            .toSeq :+ classesDir
+        val nativeConfig = NativeConfig.empty
+          .withClang(Discover.clang())
+          .withClangPP(Discover.clangpp())
+          .withCompileOptions(Discover.compileOptions())
+          .withLinkingOptions(Discover.linkingOptions())
+          .withGC(GC.helix)
+          .withMode(Mode.releaseFast)
+          .withMultithreading(true)
+          .withOptimize(true)
+          .withSanitizer(Sanitizer.AddressSanitizer)
+          .withBaseName("out")
+          .withSourceLevelDebuggingConfig(_.disableAll)
+          .withGarbageCollectorConfig(_.withCompressedReferences(true))
+        val config = scala.scalanative.build.Config.empty
+          .withBaseDir(buildDir)
+          .withModuleName("out")
+          .withClassPath(classpath)
+          .withMainClass(Some("Main"))
+          .withCompilerConfig(nativeConfig)
+          .withLogger(scala.scalanative.build.Logger.nullLogger)
+        val bin = Await.result(Build.build(config), Duration.Inf)
+        val pb = new ProcessBuilder(bin.toAbsolutePath.toString)
+        pb.environment()
+          .put(
+            "ASAN_OPTIONS",
+            "detect_stack_use_after_return=1:detect_leaks=0"
+          )
+        pb.environment().put("GC_MAXIMUM_HEAP_SIZE", "64M")
+        pb.environment().put("GC_HELIX_REGION_SIZE", "256K")
+        pb.redirectErrorStream(true)
+        val proc = pb.start()
+        val out = new String(proc.getInputStream.readAllBytes(), UTF_8)
+        val rc = proc.waitFor()
+        assertEquals(
+          s"Native Helix+ASan E2E binary failed (rc=$rc):\n$out",
+          0,
+          rc
+        )
+        assertTrue(
+          s"Missing HELIX_ASAN_E2E_PASS:\n$out",
+          out.contains("HELIX_ASAN_E2E_PASS")
+        )
+      }
+    } finally IO.deleteRecursive(outDir)
+  }
 }
