@@ -1284,20 +1284,6 @@ public:
 
 // Writes the table of HelixStackMapPrinter.h for slots.
 class SlotPrinter : public llvm::GCMetadataPrinter {
-  // The number of the stack pointer in DWARF.
-  static uint8_t stackPointer(const llvm::Triple &Target) {
-    switch (Target.getArch()) {
-    case llvm::Triple::x86: return 4;
-    case llvm::Triple::x86_64: return 7;
-    case llvm::Triple::arm:
-    case llvm::Triple::thumb: return 13;
-    case llvm::Triple::aarch64: return 31;
-    case llvm::Triple::riscv32:
-    case llvm::Triple::riscv64: return 2;
-    default: return 0;
-    }
-  }
-
   using CallLabel = std::pair<const llvm::MCSymbol *, const SlotCall *>;
 
   // The pieces of every section met so far, numbered in their order.
@@ -1352,7 +1338,7 @@ public:
     // counts: x86 pushes it behind that, and 32-bit processors save it last.
     // AArch64 frames are walked by their frame pointers instead.
     const uint64_t Return = Target.isX86() || Target.isAArch64() ? 0 : Word;
-    const uint8_t StackPointer = stackPointer(Target);
+    const uint8_t StackPointer = StackMapWriter::stackPointer(Target);
     if (!StackMapWriter::supports(Target) || StackPointer == 0) return;
     StackMapWriter Writer(AP);
     std::lock_guard<std::mutex> Guard(gSlotCalls.Lock);

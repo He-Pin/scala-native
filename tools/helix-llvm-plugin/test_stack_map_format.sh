@@ -296,6 +296,19 @@ for arch in x86_64 aarch64; do
     "$WORK_DIR/$arch-plugin.exe" "$WORK_DIR/$arch-gc.exe"
 done
 
+# The runtime reads each frame on its own, so that no reference may stay in a
+# register, where only a walk over all callees would find it.
+out="$WORK_DIR/registers"
+cat "$WORK_DIR/body.ll" "$WORK_DIR/flag.ll" > "$out.ll"
+if "$CLANG" --target=x86_64-unknown-linux-gnu -Wno-override-module -O2 \
+    -fpass-plugin="$PLUGIN" -mllvm -max-registers-for-gc-values=8 \
+    -mllvm -fixup-allow-gcptr-in-csr -c "$out.ll" -o "$out.o" \
+    2> "$out.log" ||
+    ! grep -q "a reference in a register" "$out.log"; then
+  echo "FAIL: a reference in a register was accepted" >&2
+  exit 1
+fi
+
 # With LTO the linker generates the code. The plugin is loaded for the link
 # alone, as before LLVM 20 it must not see the modules earlier.
 for lto in thin full; do

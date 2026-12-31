@@ -137,11 +137,40 @@ private:
         static_cast<const llvm::MCSymbolELF *>(Code->getBeginSymbol()));
   }
 
+  // Whether this root can be in the frame, which has to be scanned word by word
+  // otherwise. The runtime checks the same for the frame that it finds.
+  bool isInFrame(const Root &R, uint64_t StackSize) const {
+    if (R.Type == llvm::StackMaps::Location::Register) {
+      // Only a walk over all callees could tell which of them saved it where.
+      llvm::report_fatal_error("the stack map has a reference in a register");
+    }
+    if (R.Type != kIndirect) return false;
+    if (R.Reg != stackPointer(AP.TM.getTargetTriple()) ||
+        StackSize > UINT32_MAX) {
+      return true;
+    }
+    return R.Offset >= 0 && R.Offset + AP.getPointerSize() <= StackSize;
+  }
+
 public:
   explicit StackMapWriter(llvm::AsmPrinter &AP) : AP(AP) {}
 
   static bool supports(const llvm::Triple &Target) {
     return Target.isOSBinFormatELF() && Target.isLittleEndian();
+  }
+
+  // The number of the stack pointer in DWARF.
+  static uint8_t stackPointer(const llvm::Triple &Target) {
+    switch (Target.getArch()) {
+    case llvm::Triple::x86: return 4;
+    case llvm::Triple::x86_64: return 7;
+    case llvm::Triple::arm:
+    case llvm::Triple::thumb: return 13;
+    case llvm::Triple::aarch64: return 31;
+    case llvm::Triple::riscv32:
+    case llvm::Triple::riscv64: return 2;
+    default: return 0;
+    }
   }
 
   // The calls of a function follow in the order of their return addresses.
@@ -153,6 +182,11 @@ public:
 
   void addCall(const llvm::MCSymbol *Return, const llvm::MCExpr *Offset,
                uint64_t StackSize, llvm::ArrayRef<Root> Roots) {
+    if (!llvm::all_of(Roots, [&](const Root &R) {
+          return isInFrame(R, StackSize);
+        })) {
+      Roots = kUnlisted;
+    }
     uint16_t Flags = kInPlace;
     for (const Root &R : Roots) {
       // rbp has the number 6 in DWARF.
