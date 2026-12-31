@@ -2846,35 +2846,42 @@ NOINLINE void test_stats_exit_deadlock_and_races(void) {
              tmpDir, (unsigned long)process_getid());
 
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
-    // Subtest A: Exact AB-BA deadlock scenario — a background GC thread holds
-    // synchronizerLock waiting for this Managed thread to reach a safepoint,
-    // while this Managed thread enters HelixSynchronizer_FlushStatsOnExit().
-    assert(HelixSynchronizer_OpenStatsFile(statsPath));
-    Test31BgArgs a1 = {0};
-    a1.cycles = 1;
-    pthread_t bg1;
-    assert(pthread_create(&bg1, NULL, test31BgStwWorker, &a1) == 0);
-    while (!atomic_load_explicit(&a1.started, memory_order_acquire) ||
-           !atomic_load_explicit(&HelixSynchronizer_stopThreads,
-                                 memory_order_acquire)) {
-        thread_yield();
+    // Subtest A: Exact AB-BA deadlock + in-flight first-flush drain scenario —
+    // a background GC thread holds synchronizerLock waiting for this Managed
+    // thread to reach a safepoint, while this Managed thread enters
+    // HelixSynchronizer_FlushStatsOnExit(). Repeat across 8 rounds to exercise
+    // the post-unlock `helixStwStatsWriteBatch` vs `fclose` race window.
+    size_t rowsA = 0U;
+    uint64_t elapsedMs = 0ULL;
+    for (int round = 0; round < 8; round++) {
+        assert(HelixSynchronizer_OpenStatsFile(statsPath));
+        Test31BgArgs a1 = {0};
+        a1.cycles = 1;
+        pthread_t bg1;
+        assert(pthread_create(&bg1, NULL, test31BgStwWorker, &a1) == 0);
+        while (!atomic_load_explicit(&a1.started, memory_order_acquire) ||
+               !atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                     memory_order_acquire)) {
+            thread_yield();
+        }
+        // bg1 cannot have passed acquireCommonLocked() while main is still
+        // Managed.
+        assert(!atomic_load_explicit(&a1.enteredStw, memory_order_acquire));
+
+        uint64_t t0 = Time_current_millis();
+        HelixSynchronizer_FlushStatsOnExit();
+        assert(HelixMutatorThread_IsAtSafepoint(currentMutatorThread));
+        pthread_join(bg1, NULL);
+        elapsedMs = Time_current_millis() - t0;
+
+        assert(atomic_load_explicit(&a1.enteredStw, memory_order_acquire));
+        assert(atomic_load_explicit(&a1.completedCycles,
+                                    memory_order_acquire) == 1);
+        assert(elapsedMs < 1000ULL);
+        HelixMutatorThread_Admit(currentMutatorThread);
+        rowsA = verifyStatsCsvFile(statsPath);
+        assert(rowsA >= 1U);
     }
-    // bg1 cannot have passed acquireCommonLocked() while main is still Managed.
-    assert(!atomic_load_explicit(&a1.enteredStw, memory_order_acquire));
-
-    uint64_t t0 = Time_current_millis();
-    HelixSynchronizer_FlushStatsOnExit();
-    assert(HelixMutatorThread_IsAtSafepoint(currentMutatorThread));
-    pthread_join(bg1, NULL);
-    uint64_t elapsedMs = Time_current_millis() - t0;
-
-    assert(atomic_load_explicit(&a1.enteredStw, memory_order_acquire));
-    assert(atomic_load_explicit(&a1.completedCycles, memory_order_acquire) ==
-           1);
-    assert(elapsedMs < 1000ULL);
-    HelixMutatorThread_Admit(currentMutatorThread);
-    size_t rowsA = verifyStatsCsvFile(statsPath);
-    assert(rowsA >= 1);
 
     // Subtest B: Already-Unmanaged caller racing against concurrent 40-cycle
     // STW batch flushes (crosses the 32-record helixStwStatsWriteBatch boundary

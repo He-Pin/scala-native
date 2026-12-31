@@ -694,6 +694,16 @@ bool HelixSynchronizer_HasPendingStats(void) {
            atomic_load_explicit(&helixStwBufPending, memory_order_acquire) > 0U;
 }
 
+static void helixStwStatsWaitWriters(uint64_t startMs) {
+    // No writer needs this thread, so the wait is only for a slow one.
+    while (atomic_load_explicit(&helixStwStatsWriters, memory_order_acquire) >
+               0U &&
+           (uint64_t)Time_current_millis() - startMs <
+               HELIX_STW_STATS_EXIT_WAIT_MS) {
+        thread_yield();
+    }
+}
+
 void HelixSynchronizer_FlushStatsIfStale(uint64_t nowNs) {
     if (LIKELY(!HelixSynchronizer_HasPendingStats())) {
         return;
@@ -776,13 +786,7 @@ NOINLINE void HelixSynchronizer_FlushStatsOnExit(void) {
                               memory_order_release);
     }
 
-    // No writer needs this thread, so the wait is only for a slow one.
-    while (atomic_load_explicit(&helixStwStatsWriters, memory_order_acquire) >
-               0U &&
-           (uint64_t)Time_current_millis() - startMs <
-               HELIX_STW_STATS_EXIT_WAIT_MS) {
-        thread_yield();
-    }
+    helixStwStatsWaitWriters(startMs);
 
     helix_mutex_lock(&helixStwStatsIoLock);
     if (helixStwStatsFile != NULL) {
@@ -832,8 +836,10 @@ bool HelixSynchronizer_OpenStatsFile(const char *path) {
             memcpy(prevTail, helixStwBuf, prevCount * sizeof(HelixStwRecord));
             helixStwBufCount = 0;
         }
+        atomic_store_explicit(&helixStwBufPending, 0U, memory_order_release);
         helix_mutex_unlock(&synchronizerLock);
         helixStwStatsWriteBatch(prevTail, prevCount);
+        helixStwStatsWaitWriters((uint64_t)Time_current_millis());
     }
 
     helix_mutex_lock(&helixStwStatsIoLock);
@@ -855,6 +861,8 @@ bool HelixSynchronizer_OpenStatsFile(const char *path) {
 
     lockSynchronizerSafely();
     helixStwBufCount = 0;
+    helixStwStatsLastFlushNs = 0ULL;
+    atomic_store_explicit(&helixStwBufPending, 0U, memory_order_release);
     atomic_store_explicit(&helixStwStatsEnabled, true, memory_order_release);
     helix_mutex_unlock(&synchronizerLock);
     return true;
@@ -872,8 +880,10 @@ static void helixStwStatsInit(void) {
 static void helixStwStatsAfterForkChild(void) HELIX_NO_THREAD_SAFETY_ANALYSIS {
     helix_mutex_init(&helixStwStatsIoLock);
     atomic_store_explicit(&helixStwStatsEnabled, false, memory_order_release);
+    atomic_store_explicit(&helixStwBufPending, 0U, memory_order_release);
     helixStwStatsFile = NULL;
     helixStwBufCount = 0;
+    helixStwStatsLastFlushNs = 0ULL;
     atomic_store_explicit(&helixStwStatsWriters, 0U, memory_order_relaxed);
     helixCurTraceActive = false;
     helixCurTraceSid = 0ULL;
