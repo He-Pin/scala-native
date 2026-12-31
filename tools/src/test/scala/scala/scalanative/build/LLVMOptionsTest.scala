@@ -1239,6 +1239,58 @@ class LLVMOptionsTest {
     }
   }
 
+  @Test def helixStatepointAppsAreCompiledForTheirAddress(): Unit = {
+    implicit val analysis: ReachabilityAnalysis.Result = null
+    val byDefault = envOf("GC_HELIX_POST_OPT_SP" -> "1")
+    def helix(triple: String)(f: NativeConfig => NativeConfig) =
+      config(c => f(c.withGC(GC.helix).withTargetTriple(triple)))
+    def linuxWith(f: NativeConfig => NativeConfig) =
+      helix("x86_64-unknown-linux-gnu")(f)
+    val linux = linuxWith(identity)
+    def flagsOf(c: Config, env: String => Option[String], file: String) =
+      LLVM.compileFlags(file, Nil, env)(c, analysis)
+    def noPie(c: Config, env: String => Option[String]) = {
+      val Seq(ir, runtime) = Seq("/src/app.ll", "/src/a.c")
+        .map(flagsOf(c, env, _).containsSlice(
+          Seq("-fno-pie", "-fno-direct-access-external-data")
+        ))
+      assertEquals(ir, runtime)
+      // Such code can only be linked in the same way.
+      if (ir) assertTrue(LLVM.platformLinkFlags(c, env).contains("-no-pie"))
+      ir
+    }
+
+    for (arch <- Seq("x86_64", "aarch64", "i686", "armv7"))
+      assertTrue(
+        arch,
+        noPie(helix(s"$arch-unknown-linux-gnu")(identity), byDefault)
+      )
+    assertFalse(noPie(linux, envOf()))
+    assertFalse(noPie(config(_.withGC(GC.immix)), byDefault))
+    assertFalse(noPie(helix("arm64-apple-macosx11.0.0")(identity), byDefault))
+    assertFalse(noPie(helix("x86_64-pc-windows-msvc")(identity), byDefault))
+    Seq(BuildTarget.LibraryDynamic, BuildTarget.LibraryStatic).foreach {
+      target =>
+        assertFalse(noPie(linuxWith(_.withBuildTarget(target)), byDefault))
+    }
+    val pie = linuxWith(_.withLinkingOptions(Seq("-pie")))
+    assertFalse(noPie(pie, byDefault))
+    assertNotEquals(
+      HelixLLVMConfig.helixCompileCacheKey(linux, byDefault),
+      HelixLLVMConfig.helixCompileCacheKey(pie, byDefault)
+    )
+    assertFalse(
+      noPie(linuxWith(_.withSanitizer(Sanitizer.AddressSanitizer)), byDefault)
+    )
+    // The last one wins in clang.
+    val flags = flagsOf(
+      linuxWith(_.withCompileOptions(Seq("-fPIC"))),
+      byDefault,
+      "/src/a.c"
+    )
+    assertTrue(flags.indexOf("-fPIC") > flags.indexOf("-fno-pie"))
+  }
+
   @Test def linuxAppLinksNoPieForPreciseStackAndHelixStatepoints(): Unit = {
     val offEnv = envOf()
     val preciseStackEnv = envOf("SCALANATIVE_PRECISE_STACK" -> "1")

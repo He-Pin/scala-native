@@ -279,9 +279,10 @@ private[scalanative] object HelixLLVMConfig {
     // plugin while it compiles each module.
     val tuning =
       if (config.gc == GC.helix)
-        // The null checks also depend on how the program is linked.
-        Some(usesImplicitNullChecks(config, env).toString) +:
-        Some(usesZeroBasedRefs(config, env).toString) +:
+        // These also depend on how the program is linked.
+        Some(isPositionDependent(config, env).toString) +:
+          Some(usesImplicitNullChecks(config, env).toString) +:
+          Some(usesZeroBasedRefs(config, env).toString) +:
           helixTuningEnvNames.map(env(_).map(_.trim))
       else Nil
     (postOpt, sf, sfsDir, optimizer, spPlugin, optPlugin, tuning)
@@ -470,13 +471,36 @@ private[scalanative] object HelixLLVMConfig {
     env("GC_HELIX_ZERO_BASED_REFS").map(_.trim).forall { v =>
       v.isEmpty || isTruthyEnv(v)
     } &&
-      config.targetsLinux &&
-      isHelixPostOptStatepointEnabled(config, env) &&
-      compilerConfig.buildTarget == BuildTarget.Application &&
-      !usesSanitizer(config) &&
-      !config.linkingOptions.exists(isPieOption) &&
+      isPositionDependent(config, env) &&
       CompressedReferences.shiftFor(compilerConfig, env).exists(heapIsInReach)
   }
+
+  /** Whether the program is linked with `-no-pie`, see `extraLinkFlags`, and
+   *  neither the user nor a sanitizer needs it to run at any address.
+   */
+  private def isPositionDependent(
+      config: Config,
+      env: String => Option[String]
+  ): Boolean =
+    config.targetsLinux &&
+      isHelixPostOptStatepointEnabled(config, env) &&
+      config.compilerConfig.buildTarget == BuildTarget.Application &&
+      !usesSanitizer(config) &&
+      !config.linkingOptions.exists(isPieOption)
+
+  /** Generates code for the address the program is linked at, as many builds
+   *  of clang assume by default that it may be another one. 32-bit x86 then
+   *  keeps a register for finding its own data in nearly every function.
+   *  On 64-bit targets, data of shared libraries is still found through a
+   *  table, since a library may protect it from being copied to the program.
+   */
+  def positionDependentCodeOptions(
+      config: Config,
+      env: String => Option[String] = sys.env.get
+  ): Seq[String] =
+    if (isPositionDependent(config, env))
+      Seq("-fno-pie", "-fno-direct-access-external-data")
+    else Nil
 
   private def usesSanitizer(config: Config): Boolean =
     config.compilerConfig.sanitizer.nonEmpty ||

@@ -225,7 +225,9 @@ private[scalanative] object LLVM {
     // Where a file must stay out of LTO, an -flto of the user must not win.
     val keepOutOfLto = ltoFlags.filter(_ == "-fno-lto")
 
-    buildTargetCompileOpts ++ ltoFlags ++ sanitizerCompileOpts ++
+    buildTargetCompileOpts ++
+      HelixLLVMConfig.positionDependentCodeOptions(config, env) ++
+      ltoFlags ++ sanitizerCompileOpts ++
       target ++ platformFlags ++ debugFlags ++
       configFlags ++ Seq("-fvisibility=hidden", opt) ++
       framePointerFlags ++ sfOverrideIncludes ++
