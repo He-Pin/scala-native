@@ -8103,6 +8103,153 @@ class HelixLoweringTest extends CodeGenSpec {
     }
   }
 
+  @Test def helixVerifierAcceptsProgramIntToRawPtrCasts(): Unit = {
+    import scala.concurrent.Await
+    import scala.concurrent.ExecutionContext.Implicits.global
+    import scala.concurrent.duration._
+
+    // The program turns integers from the heap into raw pointers. They are not
+    // compressed references, although the code looks like a decode.
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.runtime.{Intrinsics, RawPtr}
+           |
+           |final class Handles(var handle: Int, var ref: AnyRef)
+           |
+           |object Main {
+           |  @noinline def use(p: RawPtr): Long = Intrinsics.castRawPtrToLong(p)
+           |
+           |  @noinline def boxedIntToRawPtr(boxed: AnyRef): Long =
+           |    use(Intrinsics.castIntToRawPtr(boxed.asInstanceOf[Int]))
+           |
+           |  @noinline def widenedIntToRawPtr(h: Handles): Long =
+           |    use(Intrinsics.castLongToRawPtr(Intrinsics.intToULong(h.handle)))
+           |
+           |  // A loop like these gets a fast copy, whose casts have ids of their own.
+           |  @noinline def lastIntToRawPtr(a: Array[Int], n: Int): RawPtr = {
+           |    var p: RawPtr = null
+           |    var i = 0
+           |    while (i < n) { p = Intrinsics.castIntToRawPtr(a(i)); i += 1 }
+           |    p
+           |  }
+           |
+           |  @noinline def lastWidenedIntToRawPtr(a: Array[Int], n: Int): RawPtr = {
+           |    var p: RawPtr = null
+           |    var i = 0
+           |    while (i < n) {
+           |      p = Intrinsics.castLongToRawPtr(Intrinsics.intToULong(a(i)))
+           |      i += 1
+           |    }
+           |    p
+           |  }
+           |
+           |  @noinline def storeLowHalf(out: RawPtr, p: RawPtr): Unit =
+           |    Intrinsics.storeInt(out, Intrinsics.castRawPtrToLong(p).toInt)
+           |
+           |  @noinline def readRef(h: Handles): AnyRef = h.ref
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val h = new Handles(args.length, args)
+           |    val ints = new Array[Int](args.length + 8)
+           |    println(use(lastIntToRawPtr(ints, args.length)))
+           |    println(use(lastWidenedIntToRawPtr(ints, args.length)))
+           |    val out = scala.scalanative.runtime.toRawPtr(
+           |      scala.scalanative.libc.stdlib.malloc(8))
+           |    storeLowHalf(out, lastIntToRawPtr(ints, args.length))
+           |    println(Intrinsics.loadInt(out))
+           |    println(boxedIntToRawPtr(Integer.valueOf(args.length)))
+           |    println(widenedIntToRawPtr(h))
+           |    println(readRef(h))
+           |  }
+           |}""".stripMargin
+    )
+
+    optimize(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withGarbageCollectorConfig(_.withCompressedReferences(true))
+    ) {
+      case (config, optimized) =>
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        val proxies =
+          GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+        implicit val meta: Metadata = new Metadata(optimized, config, proxies)
+        val generated = Generate(
+          build.ScalaNative.encodedMainClass(config),
+          optimized.defns ++ proxies
+        )
+        implicit val logger: build.Logger = config.logger
+        def find(defns: Seq[nir.Defn], methodName: String): nir.Defn.Define =
+          defns
+            .collectFirst {
+              case d: nir.Defn.Define
+                  if d.name.top == nir.Global.Top("Main$") &&
+                    (d.name.asInstanceOf[nir.Global.Member].sig.unmangled match {
+                      case nir.Sig.Method(id, _, _) => id == methodName
+                      case _                        => false
+                    }) =>
+                d
+            }
+            .getOrElse(sys.error(s"missing method $methodName"))
+        def isProgramCast(inst: nir.Inst): Boolean = inst match {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Conv(nir.Conv.Inttoptr, nir.Type.Ptr, _),
+                _
+              ) =>
+            true
+          case nir.Inst.Let(_, nir.Op.Conv(nir.Conv.Ptrtoint, _, v), _) =>
+            v.ty == nir.Type.Ptr
+          case _ => false
+        }
+
+        // Lowering verifies every method, so it fails on a false report.
+        val lowered = Await.result(llvm.CodeGen.lower(generated), 1.minute)
+
+        if (meta.usesCompressedRefs) {
+          Seq(
+            "boxedIntToRawPtr" -> "V2",
+            "widenedIntToRawPtr" -> "V2",
+            "storeLowHalf" -> "V3"
+          ).foreach { case (name, rule) =>
+            val orig = find(generated, name)
+            val low = find(lowered, name)
+            assertTrue(
+              s"$name must cast between an integer and a raw pointer",
+              orig.insts.exists(isProgramCast)
+            )
+            HelixBarrierVerifier.verify(low, orig.insts, low.insts)
+
+            // The same cast must still be reported when it does not come from
+            // the program: then it decodes without a load barrier (V2), or
+            // encodes for a store without a write barrier (V3).
+            try {
+              HelixBarrierVerifier.verify(
+                low,
+                orig.insts.filterNot(isProgramCast),
+                low.insts
+              )
+              fail(s"$name: a cast without a barrier must be rejected")
+            } catch {
+              case ex: HelixBarrierVerificationException =>
+                assertEquals(name, rule, ex.rule)
+            }
+          }
+          Seq("lastIntToRawPtr", "lastWidenedIntToRawPtr").foreach { name =>
+            assertTrue(
+              s"$name must be compiled to more than one copy of its loop",
+              find(lowered, name).insts.count(isProgramCast) >
+                find(generated, name).insts.count(isProgramCast)
+            )
+          }
+        }
+    }
+  }
+
   @Test def helixInlineCmpXchgFastPathAndVerifier(): Unit = {
     val sources = Map(
       "Main.scala" ->
