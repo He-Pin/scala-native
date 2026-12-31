@@ -14,7 +14,8 @@ private[nio] final class PointerByteBufferCharView private (
     _initialPosition: Int,
     _initialLimit: Int,
     _readOnly: Boolean,
-    override private[nio] val isBigEndian: Boolean
+    override private[nio] val isBigEndian: Boolean,
+    override private[nio] val _owner: AnyRef
 ) extends CharBuffer(_capacity, _rawDataPointer + _offset) {
 
   position(_initialPosition)
@@ -58,7 +59,8 @@ private[nio] final class PointerByteBufferCharView private (
       position() + start,
       position() + end,
       isReadOnly(),
-      isBigEndian
+      isBigEndian,
+      _owner
     )
   }
 
@@ -133,7 +135,8 @@ private[nio] object PointerByteBufferCharView {
         initialPosition: Int,
         initialLimit: Int,
         readOnly: Boolean,
-        isBigEndian: Boolean
+        isBigEndian: Boolean,
+        owner: AnyRef
     ): CharBuffer = {
       new PointerByteBufferCharView(
         capacity,
@@ -142,7 +145,8 @@ private[nio] object PointerByteBufferCharView {
         initialPosition,
         initialLimit,
         readOnly,
-        isBigEndian
+        isBigEndian,
+        owner
       )
     }
   }
@@ -160,7 +164,8 @@ private[nio] final class PointerByteBufferShortView private (
     _initialPosition: Int,
     _initialLimit: Int,
     _readOnly: Boolean,
-    override private[nio] val isBigEndian: Boolean
+    override private[nio] val isBigEndian: Boolean,
+    override private[nio] val _owner: AnyRef
 ) extends ShortBuffer(_capacity, _rawDataPointer + _offset) {
 
   position(_initialPosition)
@@ -266,7 +271,8 @@ private[nio] object PointerByteBufferShortView {
         initialPosition: Int,
         initialLimit: Int,
         readOnly: Boolean,
-        isBigEndian: Boolean
+        isBigEndian: Boolean,
+        owner: AnyRef
     ): ShortBuffer = {
       new PointerByteBufferShortView(
         capacity,
@@ -275,7 +281,8 @@ private[nio] object PointerByteBufferShortView {
         initialPosition,
         initialLimit,
         readOnly,
-        isBigEndian
+        isBigEndian,
+        owner
       )
     }
   }
@@ -293,7 +300,8 @@ private[nio] final class PointerByteBufferIntView private (
     _initialPosition: Int,
     _initialLimit: Int,
     _readOnly: Boolean,
-    override private[nio] val isBigEndian: Boolean
+    override private[nio] val isBigEndian: Boolean,
+    override private[nio] val _owner: AnyRef
 ) extends IntBuffer(_capacity, _rawDataPointer + _offset) {
 
   position(_initialPosition)
@@ -399,7 +407,8 @@ private[nio] object PointerByteBufferIntView {
         initialPosition: Int,
         initialLimit: Int,
         readOnly: Boolean,
-        isBigEndian: Boolean
+        isBigEndian: Boolean,
+        owner: AnyRef
     ): IntBuffer = {
       new PointerByteBufferIntView(
         capacity,
@@ -408,7 +417,8 @@ private[nio] object PointerByteBufferIntView {
         initialPosition,
         initialLimit,
         readOnly,
-        isBigEndian
+        isBigEndian,
+        owner
       )
     }
   }
@@ -426,7 +436,8 @@ private[nio] final class PointerByteBufferLongView private (
     _initialPosition: Int,
     _initialLimit: Int,
     _readOnly: Boolean,
-    override private[nio] val isBigEndian: Boolean
+    override private[nio] val isBigEndian: Boolean,
+    override private[nio] val _owner: AnyRef
 ) extends LongBuffer(_capacity, _rawDataPointer + _offset) {
 
   position(_initialPosition)
@@ -532,7 +543,8 @@ private[nio] object PointerByteBufferLongView {
         initialPosition: Int,
         initialLimit: Int,
         readOnly: Boolean,
-        isBigEndian: Boolean
+        isBigEndian: Boolean,
+        owner: AnyRef
     ): LongBuffer = {
       new PointerByteBufferLongView(
         capacity,
@@ -541,7 +553,8 @@ private[nio] object PointerByteBufferLongView {
         initialPosition,
         initialLimit,
         readOnly,
-        isBigEndian
+        isBigEndian,
+        owner
       )
     }
   }
@@ -559,7 +572,8 @@ private[nio] final class PointerByteBufferFloatView private (
     _initialPosition: Int,
     _initialLimit: Int,
     _readOnly: Boolean,
-    override private[nio] val isBigEndian: Boolean
+    override private[nio] val isBigEndian: Boolean,
+    override private[nio] val _owner: AnyRef
 ) extends FloatBuffer(_capacity, _rawDataPointer + _offset) {
 
   position(_initialPosition)
@@ -666,7 +680,8 @@ private[nio] object PointerByteBufferFloatView {
         initialPosition: Int,
         initialLimit: Int,
         readOnly: Boolean,
-        isBigEndian: Boolean
+        isBigEndian: Boolean,
+        owner: AnyRef
     ): FloatBuffer = {
       new PointerByteBufferFloatView(
         capacity,
@@ -675,7 +690,8 @@ private[nio] object PointerByteBufferFloatView {
         initialPosition,
         initialLimit,
         readOnly,
-        isBigEndian
+        isBigEndian,
+        owner
       )
     }
   }
@@ -693,7 +709,8 @@ private[nio] final class PointerByteBufferDoubleView private (
     _initialPosition: Int,
     _initialLimit: Int,
     _readOnly: Boolean,
-    override private[nio] val isBigEndian: Boolean
+    override private[nio] val isBigEndian: Boolean,
+    override private[nio] val _owner: AnyRef
 ) extends DoubleBuffer(_capacity, _rawDataPointer + _offset) {
 
   position(_initialPosition)
@@ -800,7 +817,8 @@ private[nio] object PointerByteBufferDoubleView {
         initialPosition: Int,
         initialLimit: Int,
         readOnly: Boolean,
-        isBigEndian: Boolean
+        isBigEndian: Boolean,
+        owner: AnyRef
     ): DoubleBuffer = {
       new PointerByteBufferDoubleView(
         capacity,
@@ -809,7 +827,8 @@ private[nio] object PointerByteBufferDoubleView {
         initialPosition,
         initialLimit,
         readOnly,
-        isBigEndian
+        isBigEndian,
+        owner
       )
     }
   }

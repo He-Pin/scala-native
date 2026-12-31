@@ -217,7 +217,8 @@ private[scalanative] final class HelixCompressedLowering(
       resultTy: nir.Type,
       unwind: => nir.Next,
       knownNonNull: Boolean = false,
-      needsPin: Boolean = true
+      needsPin: Boolean = true,
+      knownHeapOnly: Boolean = false
   )(implicit
       fresh: nir.Fresh,
       srcPosition: nir.SourcePosition,
@@ -230,7 +231,7 @@ private[scalanative] final class HelixCompressedLowering(
         analysis.isOffHeapOnlyType(resultTy)(meta)
     val shape =
       if (staticOnly) LateRefHelper.StaticOnly
-      else if (analysis.isGuaranteedHeapOnlyType(resultTy)) LateRefHelper.HeapOnly
+      else if (knownHeapOnly || analysis.isGuaranteedHeapOnlyType(resultTy)) LateRefHelper.HeapOnly
       else if (!analysis.hasOffHeapDynamicObjects) LateRefHelper.HeapOrStatic
       else LateRefHelper.Any
 
@@ -426,7 +427,8 @@ private[scalanative] final class HelixCompressedLowering(
       unwind: => nir.Next,
       needsPin: Boolean = true,
       knownNonNull: Boolean = false,
-      knownInHeap: Boolean = false
+      knownInHeap: Boolean = false,
+      knownHeapOnly: Boolean = false
   )(implicit
       fresh: nir.Fresh,
       srcPosition: nir.SourcePosition,
@@ -447,7 +449,7 @@ private[scalanative] final class HelixCompressedLowering(
       )
     val shape =
       if (staticOnly) LateRefHelper.StaticOnly
-      else if (knownInHeap || analysis.isGuaranteedHeapOnlyType(slotTy) ||
+      else if (knownInHeap || knownHeapOnly || analysis.isGuaranteedHeapOnlyType(slotTy) ||
           analysis.isGuaranteedHeapOnlyType(origVal.ty)) LateRefHelper.HeapOnly
       else if (!analysis.hasOffHeapDynamicObjects) LateRefHelper.HeapOrStatic
       else LateRefHelper.Any

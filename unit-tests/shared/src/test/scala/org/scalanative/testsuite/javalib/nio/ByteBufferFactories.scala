@@ -22,6 +22,8 @@ object ByteBufferFactories {
   }
 
   class AllocDirectByteBufferFactory extends ByteBufferFactory {
+    override val createsPointerBuffer: Boolean = true
+
     def allocBuffer(capacity: Int): ByteBuffer =
       ByteBuffer.allocateDirect(capacity)
   }

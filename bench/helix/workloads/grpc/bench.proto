@@ -15,54 +15,102 @@
 
 syntax = "proto3";
 
-package helixbench;
+package helix.bench;
 
-service BenchService {
-  rpc Echo (EchoRequest) returns (EchoReply);
-  rpc Nested (OrderRequest) returns (OrderReply);
-  rpc ServerStream (StreamRequest) returns (stream OrderReply);
+// Wire-exact schema matching GrpcStressServer.scala (http4s-grpc + ScalaPB).
+service StressService {
+  rpc EchoUnary (EchoRequest) returns (EchoReply);
+  rpc NestedDtoUnary (OrderRequest) returns (OrderReply);
+  rpc ServerStream (StreamReq) returns (stream StreamFrame);
+  rpc BidiStream (stream BidiPing) returns (stream BidiPong);
 }
 
 message EchoRequest {
-  bytes payload = 1;
-  int64 id = 2;
+  int64 seq = 1;
+  string payload = 2;
+  string tag = 3;
 }
 
 message EchoReply {
-  bytes payload = 1;
-  int64 seq = 2;
+  int64 seq = 1;
+  string payload = 2;
+  int64 checksum = 3;
 }
 
-message TagDto {
+message KvEntry {
   string key = 1;
   string value = 2;
-  int32 weight = 3;
 }
 
-message ItemDto {
+message AddressDto {
+  string city = 1;
+  string street = 2;
+  string postal = 3;
+}
+
+message CustomerDto {
+  string id = 1;
+  string name = 2;
+  AddressDto address = 3;
+  repeated string roles = 4;
+}
+
+message LineItemDto {
   string sku = 1;
-  int32 qty = 2;
-  int64 price_cents = 3;
-  repeated TagDto tags = 4;
+  string title = 2;
+  int32 qty = 3;
+  int64 price_cents = 4;
+  repeated KvEntry attrs = 5;
 }
 
 message OrderRequest {
-  int64 order_id = 1;
-  string customer = 2;
-  int32 item_count = 3;
-  int32 mode = 15;
+  int64 req_id = 1;
+  string tenant = 2;
+  CustomerDto customer = 3;
+  repeated LineItemDto items = 4;
+  repeated string tags = 5;
+}
+
+message ItemSummary {
+  string sku = 1;
+  string label = 2;
+  int64 subtotal = 3;
 }
 
 message OrderReply {
-  int64 order_id = 1;
-  string customer = 2;
-  string region = 3;
+  int64 req_id = 1;
+  string digest_tag = 2;
+  int64 total_cents = 3;
   int64 checksum = 4;
-  repeated ItemDto items = 5;
+  repeated ItemSummary summaries = 5;
+  repeated string normalized_tags = 6;
 }
 
-message StreamRequest {
-  int64 id = 1;
+message StreamReq {
+  int64 stream_id = 1;
   int32 count = 2;
-  int32 mode = 15;
+  int32 payload_bytes = 3;
+}
+
+message StreamFrame {
+  int64 stream_id = 1;
+  int64 seq = 2;
+  string payload = 3;
+  int64 checksum = 4;
+  repeated string labels = 5;
+}
+
+message BidiPing {
+  int64 stream_id = 1;
+  int64 seq = 2;
+  string payload = 3;
+  int32 depth = 4;
+}
+
+message BidiPong {
+  int64 stream_id = 1;
+  int64 seq = 2;
+  int64 rolling_hash = 3;
+  string summary = 4;
+  repeated string history = 5;
 }

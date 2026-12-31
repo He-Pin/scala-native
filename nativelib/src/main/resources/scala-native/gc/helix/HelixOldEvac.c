@@ -891,10 +891,14 @@ void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
 // lower shared-region TLAB so no thread can ever allocate below the Phase 4.3
 // scan limit.
 static void snapshotYoungPhase4LimitsAndAlignTlabsSTW(HelixHeap *heap) {
-    // Retire all thread-local `rawPtrLab` slices BEFORE snapshotting `r->top`
-    // into `oldPhase4YoungLimitOff[i]` so unused 512B-aligned tails return to
-    // `r->top` and no mutator can allocate below the Phase 4.3 scan limit.
-    HelixMutatorThreads_ForEach(rt) { HelixMutatorThread_RetireRawPtrLab(rt); }
+    // Retire all thread-local `rawPtrLab` and `leafTlab` slices BEFORE
+    // snapshotting `r->top` into `oldPhase4YoungLimitOff[i]` so unused
+    // 512B-aligned tails return to `r->top` and no mutator can allocate below
+    // the Phase 4.3 scan limit.
+    HelixMutatorThreads_ForEach(rt) {
+        HelixMutatorThread_RetireRawPtrLab(rt);
+        HelixMutatorThread_RetireLeafTlab(rt);
+    }
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     uint32_t youngWordLimit = (committed + 63U) >> 6;
     for (uint32_t w = 0U; w < youngWordLimit; w++) {
@@ -1895,9 +1899,13 @@ static bool helix_runRaggedSatbPreDrain(HelixHeap *heap, bool callerIsMutator) {
 #endif
 }
 
-static inline uint32_t helix_recomputeAndCountPermanentPinSTW(HelixHeap *heap,
-                                                              HelixRegion *r) {
-    helix_recomputeRegionPermanentPinsSTW(heap, r);
+static inline uint32_t
+helix_recomputeAndCountPermanentPinSTW(HelixHeap *heap, HelixRegion *r,
+                                       uint32_t *outUncheckedPostTams) {
+    bool hasPostTamsPin = helix_recomputeRegionPermanentPinsSTWEx(heap, r);
+    if (hasPostTamsPin && outUncheckedPostTams != NULL) {
+        (*outUncheckedPostTams)++;
+    }
     return atomic_load_explicit(&r->permanentPinCount, memory_order_relaxed) >
                    0U
                ? 1U
@@ -1915,6 +1923,7 @@ void helix_workerStwFinalMarkRegions(HelixHeap *heap, int workerId) {
     uint32_t localEmptyReclaimed = 0U;
     uint32_t localLeafHitRegions = 0U;
     uint32_t localPinnedRegions = 0U;
+    uint32_t localUncheckedPermPinOld = 0U;
     uint64_t localRegions = 0ULL;
 
     for (;;) {
@@ -1939,7 +1948,7 @@ void helix_workerStwFinalMarkRegions(HelixHeap *heap, int workerId) {
             }
             if (st == HELIX_REGION_HUMONGOUS_START) {
                 localPinnedRegions +=
-                    helix_recomputeAndCountPermanentPinSTW(heap, r);
+                    helix_recomputeAndCountPermanentPinSTW(heap, r, NULL);
                 uintptr_t base =
                     HelixRegion_Base(heap->heapBase, heap->regionShift, i);
                 // Skip freshly allocated Humongous spans still undergoing
@@ -1975,13 +1984,15 @@ void helix_workerStwFinalMarkRegions(HelixHeap *heap, int workerId) {
                     if (span < 2U || span > HELIX_MEDIUM_SUPER_SPAN ||
                         i + span > committed) {
                         localPinnedRegions +=
-                            helix_recomputeAndCountPermanentPinSTW(heap, r);
+                            helix_recomputeAndCountPermanentPinSTW(
+                                heap, r, &localUncheckedPermPinOld);
                         continue;
                     }
                     for (uint32_t k = 0U; k < span; k++) {
                         localPinnedRegions +=
                             helix_recomputeAndCountPermanentPinSTW(
-                                heap, &heap->regions[i + k]);
+                                heap, &heap->regions[i + k],
+                                &localUncheckedPermPinOld);
                     }
                     bool allEmpty = true;
                     for (uint32_t k = 0U; k < span; k++) {
@@ -2018,7 +2029,8 @@ void helix_workerStwFinalMarkRegions(HelixHeap *heap, int workerId) {
                     }
                 } else {
                     localPinnedRegions +=
-                        helix_recomputeAndCountPermanentPinSTW(heap, r);
+                        helix_recomputeAndCountPermanentPinSTW(
+                            heap, r, &localUncheckedPermPinOld);
                     if (!hasLeafHit && !HelixRegion_IsPinned(r)) {
                         uintptr_t tams = atomic_load_explicit(
                             &r->tams, memory_order_relaxed);
@@ -2037,7 +2049,7 @@ void helix_workerStwFinalMarkRegions(HelixHeap *heap, int workerId) {
                 }
             } else {
                 localPinnedRegions +=
-                    helix_recomputeAndCountPermanentPinSTW(heap, r);
+                    helix_recomputeAndCountPermanentPinSTW(heap, r, NULL);
             }
         }
     }
@@ -2052,6 +2064,11 @@ void helix_workerStwFinalMarkRegions(HelixHeap *heap, int workerId) {
     }
     if (localPinnedRegions > 0U) {
         atomic_fetch_add_explicit(&stState->pinnedRegions, localPinnedRegions,
+                                  memory_order_relaxed);
+    }
+    if (localUncheckedPermPinOld > 0U) {
+        atomic_fetch_add_explicit(&stState->uncheckedPermPinRegions,
+                                  localUncheckedPermPinOld,
                                   memory_order_relaxed);
     }
     HelixHeap_RecordWorkerMetrics(heap, workerId, localRegions,
@@ -2307,6 +2324,10 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     }
     uint64_t imT0 = dbgOld ? Time_current_nanos() : 0ULL;
     MemoryPools_beforeCollection();
+    uint64_t preMarkExtBytes =
+        atomic_load_explicit(&heap->externalMemoryBytes, memory_order_acquire);
+    uint64_t preMarkRelEpoch = atomic_load_explicit(
+        &heap->externalMemoryReleaseEpoch, memory_order_acquire);
 
     // Retire mutator TLABs before snapshotting TAMS so every post-Init-Mark
     // allocation lands at addr >= TAMS (allocate-black invariant), and clear
@@ -2316,6 +2337,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
         HelixMutatorThread_RetireBuffersEx(t, false);
     }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
+    HelixActivePool_ResetSlots(&heap->activeYoungLeafPool);
     HelixActivePool_ResetSlots(&heap->activeRawPtrPool);
     HelixActivePool_ResetSlots(&heap->activeOldCopyPool);
     HelixActivePool_ResetSlots(&heap->activeOldLeafCopyPool);
@@ -2779,6 +2801,7 @@ final_mark_in_stw:;
     atomic_init(&fmState.emptyReclaimed, 0U);
     atomic_init(&fmState.leafHitRegions, 0U);
     atomic_init(&fmState.pinnedRegions, 0U);
+    atomic_init(&fmState.uncheckedPermPinRegions, 0U);
     atomic_store_explicit(&heap->stwRescueState, (void *)&fmState,
                           memory_order_release);
     if (fmRegionUnits > 1U && atomic_load_explicit(&heap->totalWorkerCount,
@@ -2793,8 +2816,14 @@ final_mark_in_stw:;
                           (uint32_t)atomic_load_explicit(&fmState.pinnedRegions,
                                                          memory_order_acquire),
                           memory_order_release);
-    atomic_store_explicit(&heap->permPinOldNewSinceMajorGc, 0U,
-                          memory_order_release);
+    // Preserve exact count of OLD regions holding unchecked post-TAMS
+    // allocate-black permanent pins so concurrent pin churn during Old Mark is
+    // not silently dropped before the next Old Mark can recompute them.
+    atomic_store_explicit(
+        &heap->permPinOldNewSinceMajorGc,
+        (uint32_t)atomic_load_explicit(&fmState.uncheckedPermPinRegions,
+                                       memory_order_acquire),
+        memory_order_release);
     uint64_t fmT4 = dbgOld ? Time_current_nanos() : 0ULL;
     uint32_t deferredFinalReclaim =
         atomic_load_explicit(&fmState.reclaimCount, memory_order_acquire);
@@ -4105,10 +4134,7 @@ final_mark_in_stw:;
         if (curPromoBps > 0ULL) {
             uint64_t consPm64 = (curPromoBps * 1000ULL) /
                                 (nextScanBps > 0ULL ? nextScanBps : 1ULL);
-            uint32_t consPm =
-                consPm64 < 50ULL
-                    ? 50U
-                    : (consPm64 > 2000ULL ? 2000U : (uint32_t)consPm64);
+            uint32_t consPm = consPm64 > 2000ULL ? 2000U : (uint32_t)consPm64;
             uint32_t rIdx =
                 atomic_fetch_add_explicit(&heap->memCtrl.consMarkRingIdx, 1U,
                                           memory_order_relaxed) &
@@ -4194,6 +4220,13 @@ final_mark_in_stw:;
         }
     }
     mutex_unlock(&heap->regionLock);
+
+    // Reconcile off-heap external memory baseline & backoff BEFORE releasing
+    // `oldGcActive = false` so concurrent `add_memory_pressure` and
+    // `CheckTriggers` callers acquiring `oldGcActive == false` observe the
+    // updated baseline and backoff state.
+    HelixHeap_CompleteExternalMemoryGcCycle(heap, preMarkExtBytes,
+                                            preMarkRelEpoch);
 
     atomic_store_explicit(&heap->lastAnyGcEndNs, endNs, memory_order_release);
     atomic_store_explicit(&heap->phase, HELIX_PHASE_IDLE, memory_order_release);

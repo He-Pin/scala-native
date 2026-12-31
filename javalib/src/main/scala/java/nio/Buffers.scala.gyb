@@ -44,7 +44,7 @@ object ${T}Buffer {
 % end
 
 % if T == 'Byte':
-  def allocateDirect(capacity: Int): ${T}Buffer = allocate(capacity)
+  def allocateDirect(capacity: Int): ${T}Buffer = DirectMemory.allocate(capacity, 0)
 % end
 
   def wrap(array: Array[${T}], offset: Int, length: Int): ${T}Buffer =
@@ -63,6 +63,18 @@ object ${T}Buffer {
 % if T == 'Byte':
   def wrapPointer${T}(array: unsafe.Ptr[${T}], length: Int): ${T}Buffer =
     Pointer${T}Buffer.wrap(array, length)
+
+  def allocateDirectAligned(capacity: Int, alignment: Int): ${T}Buffer =
+    DirectMemory.allocate(capacity, alignment)
+
+  def freeDirect(buffer: ${T}Buffer): Boolean =
+    DirectMemory.freeDirect(buffer)
+
+  def maxDirectMemory(): Long =
+    DirectMemory.maxDirectMemory()
+
+  def reservedDirectMemory(): Long =
+    DirectMemory.reservedDirectMemory()
 % end
 }
 
@@ -413,7 +425,7 @@ abstract class ${T}Buffer private[nio] (
   final def alignmentOffset(index: Int, unitSize: Int): Int = {
     require(index >= 0, "Index less then zero: " + index)
     require(unitSize >= 1 && (unitSize & (unitSize - 1)) == 0, "Unit size not a power of two: " + unitSize)
-    if(unitSize > 8 && !isDirect()) throw new UnsupportedOperationException("Unit size unsupported for non-direct buffers: " + unitSize)
+    if(unitSize > 1 && !isDirect()) throw new UnsupportedOperationException("Unit size unsupported for non-direct buffers: " + unitSize)
     ((this.address.toLong + index) & (unitSize -1)).toInt
   }
 %else:

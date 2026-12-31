@@ -48,12 +48,14 @@
 #ifdef __CPROVER__
 extern uint32_t nondet_uint32(void);
 #if !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL) &&                              \
-    !defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL)
+    !defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL) &&                             \
+    !defined(HELIX_CBMC_DIRECT_EXT_MEM_MODEL)
 extern int32_t nondet_int32(void);
 #endif
 #if !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL) &&                              \
     !defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL) &&                             \
-    !defined(HELIX_CBMC_CPU_SCALING_MODEL)
+    !defined(HELIX_CBMC_CPU_SCALING_MODEL) &&                                  \
+    !defined(HELIX_CBMC_DIRECT_EXT_MEM_MODEL)
 extern uint8_t nondet_uint8(void);
 #endif
 extern bool nondet_bool(void);
@@ -63,17 +65,23 @@ extern bool nondet_bool(void);
 #ifndef HELIX_CBMC_STW_ROOT_PIN_MODEL
 extern uint64_t nondet_uint64(void);
 #endif
+#ifdef HELIX_CBMC_DIRECT_EXT_MEM_MODEL
+extern int64_t nondet_int64(void);
+#else
 extern size_t nondet_size(void);
+#endif
 #endif
 #else
 static uint32_t nondet_uint32(void) { return 256U; }
 #if !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL) &&                              \
-    !defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL)
+    !defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL) &&                             \
+    !defined(HELIX_CBMC_DIRECT_EXT_MEM_MODEL)
 static int32_t nondet_int32(void) { return 0; }
 #endif
 #if !defined(HELIX_CBMC_STW_TTSP_FILTER_MODEL) &&                              \
     !defined(HELIX_CBMC_MULTIRUN_PREEMPT_MODEL) &&                             \
-    !defined(HELIX_CBMC_CPU_SCALING_MODEL)
+    !defined(HELIX_CBMC_CPU_SCALING_MODEL) &&                                  \
+    !defined(HELIX_CBMC_DIRECT_EXT_MEM_MODEL)
 static uint8_t nondet_uint8(void) { return 2U; }
 #endif
 static bool nondet_bool(void) { return false; }
@@ -83,12 +91,171 @@ static bool nondet_bool(void) { return false; }
 #ifndef HELIX_CBMC_STW_ROOT_PIN_MODEL
 static uint64_t nondet_uint64(void) { return 4ULL; }
 #endif
+#ifdef HELIX_CBMC_DIRECT_EXT_MEM_MODEL
+static int64_t nondet_int64(void) { return 0LL; }
+#else
 static size_t nondet_size(void) { return (size_t)64U << 20; }
+#endif
 #endif
 #endif
 
 int main(void) {
-#if defined(HELIX_CBMC_ELASTIC_PACING_MODEL)
+#if defined(HELIX_CBMC_DIRECT_EXT_MEM_MODEL)
+    // 10. Direct / External Memory Pressure & DirectPageStore Pure Policies:
+    //     - `HelixPolicy_UpdateExternalMemoryBytes` (full uint64 + int64 incl.
+    //       INT64_MIN, INT64_MAX, UINT64_MAX: zero UB, exact [0, UINT64_MAX]
+    //       saturation)
+    //     - `HelixPolicy_ComputeExternalMemoryTriggerBytes` (zero shift UB for
+    //       unconstrained uint32 backoff, >= 4 MiB floor, monotone & capped at
+    //       <= 16x base)
+    //     - `HelixPolicy_ShouldTriggerExternalMemoryOldGC` (live pool zero
+    //       thrash, leak detection, zero underflow)
+    //     - `HelixPolicy_CanReserveDirectMemory` (overflow-free <= limit)
+    //     - `HelixPolicy_SelectDirectBufferAlignment` (power-of-2 & page align)
+    //     - `HelixPolicy_ShouldDeferBackgroundOverhead` (mild [120, 349] vs
+    //       severe >= 350 vs low-RAM safety override)
+    uint64_t symCurExt = nondet_uint64();
+    int64_t symDelta = nondet_int64();
+    uint64_t updatedExt =
+        HelixPolicy_UpdateExternalMemoryBytes(symCurExt, symDelta);
+    if (symDelta >= 0LL) {
+        uint64_t add = (uint64_t)symDelta;
+        if (add > UINT64_MAX - symCurExt) {
+            assert(updatedExt == UINT64_MAX);
+        } else {
+            assert(updatedExt == symCurExt + add);
+        }
+    } else {
+        uint64_t sub = (symDelta == INT64_MIN) ? ((uint64_t)INT64_MAX + 1ULL)
+                                               : (uint64_t)(-symDelta);
+        if (sub >= symCurExt) {
+            assert(updatedExt == 0ULL);
+        } else {
+            assert(updatedExt == symCurExt - sub);
+        }
+    }
+
+    uint64_t symCommB = nondet_uint64();
+    uint64_t symMaxB = nondet_uint64();
+    uint32_t symZ1 = nondet_uint32();
+    uint32_t symZ2 = nondet_uint32();
+    if (symZ1 > symZ2) {
+        uint32_t tmp = symZ1;
+        symZ1 = symZ2;
+        symZ2 = tmp;
+    }
+    uint64_t trig0 =
+        HelixPolicy_ComputeExternalMemoryTriggerBytes(symCommB, symMaxB, 0U);
+    uint64_t trig1 =
+        HelixPolicy_ComputeExternalMemoryTriggerBytes(symCommB, symMaxB, symZ1);
+    uint64_t trig2 =
+        HelixPolicy_ComputeExternalMemoryTriggerBytes(symCommB, symMaxB, symZ2);
+    assert(trig0 >= ((uint64_t)4U << 20));
+    assert(trig1 >= trig0 && trig2 >= trig1);
+    if (trig0 <= (UINT64_MAX >> 4)) {
+        assert(trig2 <= (trig0 << 4));
+    }
+
+    uint64_t symBaseExt = nondet_uint64();
+    uint32_t symCommR = nondet_uint32();
+    uint32_t symMaxR = nondet_uint32();
+    uint32_t symOldMinR = nondet_uint32();
+    bool symOldActive = nondet_bool();
+    bool trigEq = HelixPolicy_ShouldTriggerExternalMemoryOldGC(
+        symBaseExt, symBaseExt, symCommB, symMaxB, symCommR, symMaxR,
+        symOldMinR, symZ1, symOldActive);
+    assert(!trigEq); // Steady live pool never thrashes Old GC.
+    bool trigRes = HelixPolicy_ShouldTriggerExternalMemoryOldGC(
+        symCurExt, symBaseExt, symCommB, symMaxB, symCommR, symMaxR, symOldMinR,
+        symZ1, symOldActive);
+    if (symOldActive || symCommR == 0U || symCommB == 0ULL ||
+        symCurExt <= symBaseExt || symOldMinR >= symCommR ||
+        (symMaxR > 0U && symOldMinR >= symMaxR)) {
+        assert(!trigRes);
+    } else {
+        assert(trigRes == ((symCurExt - symBaseExt) >= trig1));
+    }
+
+    uint64_t symRes = nondet_uint64();
+    uint64_t symReq = nondet_uint64();
+    uint64_t symLim = nondet_uint64();
+    bool canRes = HelixPolicy_CanReserveDirectMemory(symRes, symReq, symLim);
+    if (symReq == 0ULL) {
+        assert(canRes);
+    } else if (symLim == 0ULL || symReq > symLim) {
+        assert(!canRes);
+    } else {
+        assert(canRes == (symRes <= symLim - symReq));
+        if (canRes) {
+            assert(symRes + symReq <= symLim && symRes + symReq >= symRes);
+        }
+    }
+
+    uint64_t symCap = nondet_uint64();
+    uint64_t symPs = nondet_uint64();
+    uint64_t symReqAlign = nondet_uint64();
+    uint64_t selAlign =
+        HelixPolicy_SelectDirectBufferAlignment(symCap, symPs, symReqAlign);
+    assert(selAlign == 0ULL || (selAlign & (selAlign - 1ULL)) == 0ULL);
+    if (symCap == 0ULL) {
+        assert(selAlign == 0ULL);
+    } else if (symReqAlign != 0ULL) {
+        if ((symReqAlign & (symReqAlign - 1ULL)) == 0ULL) {
+            assert(selAlign == symReqAlign);
+        } else {
+            assert(selAlign == 0ULL);
+        }
+    } else if (symPs >= 4096ULL && (symPs & (symPs - 1ULL)) == 0ULL &&
+               symCap >= symPs) {
+        assert(selAlign == symPs);
+    } else {
+        assert(selAlign == 0ULL);
+    }
+
+    // Background overhead deferral: mild oversubscription [120, 349] only
+    // defers when CFS throttled, severe >= 350 always defers (unless low RAM).
+    uint32_t symCfs = nondet_uint32();
+    uint32_t symPen = nondet_uint32();
+    uint32_t symFreeRam = nondet_uint32();
+    uint32_t symFloorRam = nondet_uint32();
+    bool deferBg = HelixPolicy_ShouldDeferBackgroundOverhead(
+        symCfs, symPen, symFreeRam, symFloorRam);
+    if (symFreeRam < symFloorRam) {
+        assert(!deferBg);
+    } else if (symCfs == 0U && symPen < 350U) {
+        assert(!deferBg);
+    } else if (symCfs > 0U || symPen >= 350U) {
+        assert(deferBg);
+    }
+
+    // Demand-activated YOUNG_LEAF pool & tight-heap headroom guard (full
+    // unconstrained uint32 domain: zero shift/subtraction overflow UB).
+    bool symSegActive = nondet_bool();
+    uint32_t symFreeR = nondet_uint32();
+    uint32_t symResR = nondet_uint32();
+    uint32_t symStripes = nondet_uint32();
+    bool useLeafPool = HelixPolicy_ShouldUseYoungLeafPool(
+        symSegActive, symFreeR, symResR, symStripes);
+    if (!symSegActive || symFreeR <= symResR) {
+        assert(!useLeafPool);
+    } else {
+        uint64_t effS = (symStripes < 1U) ? 1ULL : (uint64_t)symStripes;
+        uint64_t margin64 = effS * 2ULL;
+        if (margin64 < 4ULL) {
+            margin64 = 4ULL;
+        }
+        uint64_t head64 = (uint64_t)symFreeR - (uint64_t)symResR;
+        assert(useLeafPool == (head64 > margin64));
+    }
+
+#ifdef HELIX_CBMC_BROKEN_MODEL
+    // Negative self-test: falsely claim `CanReserveDirectMemory` allows
+    // 64-bit wraparound (`reserved = UINT64_MAX - 10, req = 20, limit =
+    // UINT64_MAX`).
+    assert(HelixPolicy_CanReserveDirectMemory(UINT64_MAX - 10ULL, 20ULL,
+                                              UINT64_MAX));
+#endif
+#elif defined(HELIX_CBMC_ELASTIC_PACING_MODEL)
     // 11. Elastic Square-Wave Pacing, MemBalancer Isqrt64, Anti-Windup PI,
     //     Redline Micro-CSet, Global Reclaim-Epoch Gate & 2-Cycle Scar Healing
     //     (64-bit & 32-bit ILP32 bit-precise verification).

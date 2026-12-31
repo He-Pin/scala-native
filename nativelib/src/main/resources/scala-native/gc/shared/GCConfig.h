@@ -11,6 +11,7 @@
 //   Define                    Environment variable          Value
 //   INITIAL_HEAP_SIZE         GC_INITIAL_HEAP_SIZE          bytes, optional
 //   MAX_HEAP_SIZE             GC_MAXIMUM_HEAP_SIZE          bytes, optional
+//   MAX_DIRECT_MEMORY_SIZE    GC_MAX_DIRECT_MEMORY_SIZE     bytes, optional
 //   REGION_SIZE               GC_HELIX_REGION_SIZE           bytes, optional
 //   POWER_MODE                GC_HELIX_POWER_MODE           0..2, optional
 //   NUMA_MODE                 GC_HELIX_NUMA                 0..3, optional
@@ -82,6 +83,13 @@
     ((size_t)SCALANATIVE_GC_CONFIG_MAX_HEAP_SIZE)
 #else
 #define GC_CONFIG_MAX_HEAP_SIZE_OR(computed) (computed)
+#endif
+
+#ifdef SCALANATIVE_GC_CONFIG_MAX_DIRECT_MEMORY_SIZE
+#define GC_CONFIG_MAX_DIRECT_MEMORY_SIZE_OR(computed)                          \
+    ((size_t)SCALANATIVE_GC_CONFIG_MAX_DIRECT_MEMORY_SIZE)
+#else
+#define GC_CONFIG_MAX_DIRECT_MEMORY_SIZE_OR(computed) (computed)
 #endif
 
 #ifdef SCALANATIVE_GC_CONFIG_REGION_SIZE

@@ -141,6 +141,12 @@ abstract class Buffer private[nio] (
 
   // PointerByteBuffer specific
   private[nio] def _rawDataPointer: unsafe.Ptr[Byte] = null
+  private[nio] def _owner: AnyRef = null
+
+  // Direct off-heap address accessible for zero-copy native I/O (including
+  // read-only direct/mapped buffers during channel writes).
+  private[nio] def hasDirectAddress: Boolean =
+    _rawDataPointer != null || (_mappedData != null && _mappedData.data != null)
 
   // HeapByteBuffer specific
   private[nio] def _byteArray: Array[Byte] =

@@ -55,6 +55,7 @@ from lib.common import (
     check_quiet_host,
     detect_effective_ram_bytes,
     ensure_fd_limit,
+    find_stale_helix_binaries,
     parse_gc_stats_csv,
     parse_helix_memory_summary,
     parse_helix_skew_warnings,
@@ -82,6 +83,22 @@ from lib.escalator import (
 )
 
 REPO_ROOT = BENCH_ROOT.parent.parent
+
+
+def _gc_clock_ns() -> int:
+    """Return timestamp matching Time_current_nanos() (`gc/shared/Time.c`)."""
+    for clk_name in (
+        "CLOCK_MONOTONIC_RAW",
+        "CLOCK_MONOTONIC_PRECISE",
+        "CLOCK_MONOTONIC",
+    ):
+        clk = getattr(time, clk_name, None)
+        if clk is not None:
+            try:
+                return time.clock_gettime_ns(clk)
+            except OSError:
+                continue
+    return 0
 BENCH_DIR = REPO_ROOT / "target" / "Release" / "bench_head_vs_commix"
 STRESS_DIR = REPO_ROOT / "target" / "Release" / "helix_stress_suite"
 ACTOR_DIR = REPO_ROOT / "target" / "Release" / "helix_actor_vt_bench"
@@ -118,10 +135,7 @@ def _discover_binaries(args: argparse.Namespace) -> Dict[str, Optional[Path]]:
             Path(args.http4s_bin) if args.http4s_bin else None,
             Path(os.environ["HELIX_SRV"]) if os.environ.get("HELIX_SRV") else None,
             BENCH_DIR / "httpHelix" / "target" / "scala-3.3.9" / "httphelix",
-            BENCH_DIR / "httpHelix_wave2a",
             BENCH_DIR / "httpHelix_bin",
-            STRESS_DIR / "http4sGrpcHelix_r7",
-            STRESS_DIR / "http4sGrpcHelix_r6",
         ]
     )
     grpc_srv = _first_executable(
@@ -129,10 +143,6 @@ def _discover_binaries(args: argparse.Namespace) -> Dict[str, Optional[Path]]:
             Path(args.grpc_bin) if args.grpc_bin else None,
             Path(os.environ["HELIX_GRPC_BIN"]) if os.environ.get("HELIX_GRPC_BIN") else None,
             STRESS_DIR / "grpcHelix" / "target" / "scala-3.3.9" / "grpchelix",
-            STRESS_DIR / "grpcHelix_r7",
-            STRESS_DIR / "grpcHelix_r6",
-            STRESS_DIR / "grpcHelix_r5",
-            STRESS_DIR / "grpcHelix_r4",
         ]
     )
     vt_bin = _first_executable(
@@ -140,14 +150,11 @@ def _discover_binaries(args: argparse.Namespace) -> Dict[str, Optional[Path]]:
             Path(args.vt_bin) if args.vt_bin else None,
             Path(os.environ["HELIX_VT_BIN"]) if os.environ.get("HELIX_VT_BIN") else None,
             ACTOR_DIR / "vtPingPongHelix",
-            STRESS_DIR / "vtPingPongHelix_r7",
-            STRESS_DIR / "vtPingPongHelix_r6",
-            STRESS_DIR / "vtPingPongHelix_r5",
         ]
     )
     http_pace = _first_executable(
         [
-            Path(args.http_load_bin) if args.http_load_bin else None,
+            Path(args.http_pace_bin) if args.http_pace_bin else None,
             STRESS_DIR / "http_pace_loadgen",
         ]
     )
@@ -249,14 +256,17 @@ def _vt_params_for_tier(tier_label: str, effective_ram_bytes: int) -> Tuple[int,
         num_vts, base_pairs = 32_000, 96
     else:
         num_vts, base_pairs = 64_000, 128
-    # Cap VT count so per-VT native stack pages never exceed 30% of effective RAM.
+    # Cap VT count so heap + per-VT native stack pages stay within 85% of RAM.
     try:
         page_sz = int(os.sysconf("SC_PAGESIZE"))
     except Exception:
         page_sz = 16384 if sys.platform == "darwin" else 4096
     stack_per_vt = max(65536, page_sz * 4)
     if effective_ram_bytes > 0:
-        max_vts_ram = max(256, int((effective_ram_bytes * 0.30) // stack_per_vt))
+        tier_bytes = parse_size_bytes(tier_label)
+        heap_headroom = max(0, int(effective_ram_bytes * 0.85) - int(tier_bytes * 1.06))
+        vt_budget = min(int(effective_ram_bytes * 0.30), heap_headroom)
+        max_vts_ram = max(256, int(vt_budget // stack_per_vt))
         num_vts = min(num_vts, max_vts_ram)
     base_pairs = max(4, min(base_pairs, num_vts // 8))
     return num_vts, base_pairs
@@ -421,7 +431,8 @@ def _run_network_tier(
                 "csv_cursor": 0,
             }
         )
-        if not _wait_server_ready(proc, port, stdout_path, banner, timeout_s=30.0):
+        startup_timeout = 120.0 if parse_size_bytes(tier_label) >= (4 * (1024 ** 3)) else 30.0
+        if not _wait_server_ready(proc, port, stdout_path, banner, timeout_s=startup_timeout):
             _stop_server()
             return False
         sampler = ProcStatSampler(proc.pid)
@@ -431,28 +442,60 @@ def _run_network_tier(
 
     def _run_client(mult: float, dur_s: int) -> Dict[str, Any]:
         port = state["port"]
-        conns = max(
-            args.base_conns,
-            min(args.max_conns, int(round(args.base_conns * max(0.1, mult)))),
-        )
-        target_rps = float(max(1, int(round(args.base_rps * max(0.1, mult)))))
+        # Floor concurrency at 1 (not base_conns) so sub-1x FINE10 and <=99%
+        # recovery steps scale down accurately for unpaced drivers too.
+        raw_conns = max(1, int(round(args.base_conns * max(0.05, mult))))
+        conns = min(args.max_conns, raw_conns)
+        target_rps = float(max(1, int(round(args.base_rps * max(0.05, mult)))))
+        unpaced = False
         if workload == "grpc" and tool_name == "ghz":
             h2_conns = max(1, min(conns, 64))
             if args.grpc_method == "Echo":
-                call = "helixbench.BenchService.Echo"
+                call = "helix.bench.StressService.EchoUnary"
                 data = json.dumps(
                     {
-                        "payload": "SGVsaXhHQy1nUlBDLUNlaWxpbmctU3RyZXNzLVBheWxvYWQtMDEyMzQ1Njc4OWFiY2RlZg==",
-                        "id": 1,
+                        "seq": 1,
+                        "payload": "HelixGC-gRPC-Ceiling-Stress-Payload-0123456789abcdef",
+                        "tag": "ceil",
                     }
                 )
             elif args.grpc_method == "ServerStream":
-                call = "helixbench.BenchService.ServerStream"
-                data = json.dumps({"id": 7, "count": 16, "mode": 3})
+                call = "helix.bench.StressService.ServerStream"
+                data = json.dumps({"stream_id": 7, "count": 16, "payload_bytes": 128})
             else:
-                call = "helixbench.BenchService.Nested"
+                call = "helix.bench.StressService.NestedDtoUnary"
                 data = json.dumps(
-                    {"order_id": 42, "customer": "helix-ceiling", "item_count": 6, "mode": 2}
+                    {
+                        "req_id": 42,
+                        "tenant": "helix-ceiling",
+                        "customer": {
+                            "id": "cust-42",
+                            "name": "Helix Bench",
+                            "address": {
+                                "city": "Zurich",
+                                "street": "Main 1",
+                                "postal": "8001",
+                            },
+                            "roles": ["admin", "ops"],
+                        },
+                        "items": [
+                            {
+                                "sku": "sku-1",
+                                "title": "Widget",
+                                "qty": 2,
+                                "price_cents": 1999,
+                                "attrs": [{"key": "tier", "value": "gold"}],
+                            },
+                            {
+                                "sku": "sku-2",
+                                "title": "Gadget",
+                                "qty": 1,
+                                "price_cents": 4999,
+                                "attrs": [{"key": "region", "value": "eu"}],
+                            },
+                        ],
+                        "tags": ["ceiling", "grpc"],
+                    }
                 )
             cmd = [
                 str(tool_bin),
@@ -485,6 +528,7 @@ def _run_network_tier(
             h2_conns = max(1, min(conns, 32))
             mode_map = {"Echo": "echo", "Nested": "nested", "ServerStream": "server_stream"}
             target_rps = 0.0  # Unpaced concurrency driver
+            unpaced = True
             cmd = [
                 str(tool_bin),
                 "--addr",
@@ -521,6 +565,7 @@ def _run_network_tier(
         elif tool_name == "wrk":
             threads = max(1, min(4, conns))
             target_rps = 0.0  # Unpaced concurrency driver
+            unpaced = True
             cmd = [
                 str(tool_bin),
                 "-t",
@@ -534,6 +579,7 @@ def _run_network_tier(
             ]
         else:
             target_rps = 0.0  # http_load_bench is concurrency-driven
+            unpaced = True
             cmd = [
                 str(tool_bin),
                 "127.0.0.1",
@@ -547,14 +593,32 @@ def _run_network_tier(
         if args.client_cpus and shutil.which("taskset"):
             cmd = ["taskset", "-c", args.client_cpus] + cmd
 
+        driver_saturated = unpaced and (conns >= args.max_conns)
+        cproc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + dur_s + 45.0
+        aborted_reason = ""
+        while cproc.poll() is None:
+            if state["proc"] is not None and state["proc"].poll() is not None:
+                aborted_reason = f"server_exited(rc={state['proc'].returncode})"
+                _terminate_proc(cproc)
+                break
+            if time.monotonic() > deadline:
+                aborted_reason = f"client_timeout({dur_s + 45}s)"
+                _terminate_proc(cproc)
+                break
+            time.sleep(0.1)
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=dur_s + 45.0,
-            )
+            raw_out, raw_err_txt = cproc.communicate(timeout=5.0)
         except subprocess.TimeoutExpired:
+            _terminate_proc(cproc)
+            raw_out, raw_err_txt = "", aborted_reason or "client_comm_timeout"
+
+        if aborted_reason:
             return {
                 "target_rps": target_rps,
                 "concurrency": conns,
@@ -565,13 +629,13 @@ def _run_network_tier(
                 "p999_ms": 9999.0,
                 "max_rt_ms": 9999.0,
                 "errors": 1,
-                "raw_err": f"client_timeout({dur_s + 45}s)",
+                "driver_saturated": driver_saturated,
+                "raw_err": aborted_reason,
             }
-
-        raw_out = proc.stdout or ""
+        cli_rc = cproc.returncode or 0
         if workload == "grpc" and tool_name == "ghz":
             gp = parse_ghz_json_output(raw_out)
-            if not gp["parsed"]:
+            if not gp["parsed"] or cli_rc != 0:
                 return {
                     "target_rps": target_rps,
                     "concurrency": conns,
@@ -581,8 +645,9 @@ def _run_network_tier(
                     "p99_ms": 9999.0,
                     "p999_ms": 9999.0,
                     "max_rt_ms": 9999.0,
-                    "errors": 1,
-                    "raw_err": (proc.stderr or raw_out).strip()[:200],
+                    "errors": max(1, gp.get("errors", 0)),
+                    "driver_saturated": driver_saturated,
+                    "raw_err": (raw_err_txt or raw_out).strip()[:200],
                 }
             return {
                 "target_rps": target_rps,
@@ -594,6 +659,7 @@ def _run_network_tier(
                 "p999_ms": gp["p999_ms"],
                 "max_rt_ms": gp["max_ms"],
                 "errors": gp["errors"],
+                "driver_saturated": driver_saturated,
                 "raw_err": str(gp["error_distribution"])[:160] if gp["errors"] > 0 else "",
             }
 
@@ -601,6 +667,9 @@ def _run_network_tier(
             line = raw_out.strip().splitlines()[-1] if raw_out.strip() else ""
             try:
                 j = json.loads(line)
+                errs = int(j.get("errors", 0)) + int(j.get("mismatches", 0))
+                if cli_rc != 0 and errs == 0:
+                    errs = 1
                 return {
                     "target_rps": target_rps,
                     "concurrency": conns,
@@ -610,8 +679,9 @@ def _run_network_tier(
                     "p99_ms": round(float(j.get("p99_ms", 0.0)), 3),
                     "p999_ms": round(float(j.get("p999_ms", j.get("p99_ms", 0.0))), 3),
                     "max_rt_ms": round(float(j.get("max_ms", 0.0)), 3),
-                    "errors": int(j.get("errors", 0)) + int(j.get("mismatches", 0)),
-                    "raw_err": "",
+                    "errors": errs,
+                    "driver_saturated": driver_saturated,
+                    "raw_err": "" if cli_rc == 0 else f"rc={cli_rc}",
                 }
             except ValueError:
                 return {
@@ -624,13 +694,17 @@ def _run_network_tier(
                     "p999_ms": 9999.0,
                     "max_rt_ms": 9999.0,
                     "errors": 1,
-                    "raw_err": (proc.stderr or raw_out).strip()[:200],
+                    "driver_saturated": driver_saturated,
+                    "raw_err": (raw_err_txt or raw_out).strip()[:200],
                 }
 
         if tool_name == "http_pace_loadgen":
             line = raw_out.strip().splitlines()[-1] if raw_out.strip() else ""
             try:
                 j = json.loads(line)
+                errs = int(j.get("errors", 0))
+                if cli_rc != 0 and errs == 0:
+                    errs = 1
                 return {
                     "target_rps": target_rps,
                     "concurrency": conns,
@@ -640,8 +714,9 @@ def _run_network_tier(
                     "p99_ms": round(float(j.get("p99_ms", 0.0)), 3),
                     "p999_ms": round(float(j.get("p999_ms", j.get("p99_ms", 0.0))), 3),
                     "max_rt_ms": round(float(j.get("max_ms", 0.0)), 3),
-                    "errors": int(j.get("errors", 0)),
-                    "raw_err": "",
+                    "errors": errs,
+                    "driver_saturated": driver_saturated,
+                    "raw_err": "" if cli_rc == 0 else f"rc={cli_rc}",
                 }
             except ValueError:
                 return {
@@ -654,11 +729,13 @@ def _run_network_tier(
                     "p999_ms": 9999.0,
                     "max_rt_ms": 9999.0,
                     "errors": 1,
-                    "raw_err": (proc.stderr or raw_out).strip()[:200],
+                    "driver_saturated": driver_saturated,
+                    "raw_err": (raw_err_txt or raw_out).strip()[:200],
                 }
 
         if tool_name == "wrk":
             wp = parse_wrk_output(raw_out)
+            errs = wp["errors"] if (wp["parsed"] and cli_rc == 0) else max(1, wp["errors"])
             return {
                 "target_rps": target_rps,
                 "concurrency": conns,
@@ -668,28 +745,46 @@ def _run_network_tier(
                 "p99_ms": wp["p99_ms"],
                 "p999_ms": wp["p99_ms"],
                 "max_rt_ms": wp["max_ms"],
-                "errors": wp["errors"] if wp["parsed"] else max(1, wp["errors"]),
-                "raw_err": "" if wp["parsed"] else (proc.stderr or raw_out).strip()[:200],
+                "errors": errs,
+                "driver_saturated": driver_saturated,
+                "raw_err": "" if (wp["parsed"] and cli_rc == 0) else (raw_err_txt or raw_out).strip()[:200],
             }
 
-        m_rps = re.search(r"RPS=(\d+)", raw_out)
+        m_rps = re.search(r"RPS=(\d+(?:\.\d+)?)", raw_out)
         m_err = re.search(r"err=(\d+)", raw_out)
+        m_p50 = re.search(r"p50=([0-9.]+)", raw_out)
+        m_p95 = re.search(r"p95=([0-9.]+)", raw_out)
         m_p99 = re.search(r"p99=([0-9.]+)", raw_out)
+        m_p999 = re.search(r"p99\.9=([0-9.]+)", raw_out)
+        m_max = re.search(r"max=([0-9.]+)", raw_out)
         rps_val = float(m_rps.group(1)) if m_rps else 0.0
         errs = int(m_err.group(1)) if m_err else (0 if m_rps else 1)
+        if cli_rc != 0 and errs == 0:
+            errs = 1
         p99_val = float(m_p99.group(1)) if m_p99 else 0.0
+        p50_val = float(m_p50.group(1)) if m_p50 else 0.0
+        p95_val = float(m_p95.group(1)) if m_p95 else p99_val
+        p999_val = float(m_p999.group(1)) if m_p999 else p99_val
+        max_val = float(m_max.group(1)) if m_max else p999_val
         return {
             "target_rps": target_rps,
             "concurrency": conns,
             "achieved_rps": rps_val,
-            "p50_ms": 0.0,
-            "p95_ms": p99_val,
+            "p50_ms": p50_val,
+            "p95_ms": p95_val,
             "p99_ms": p99_val,
-            "p999_ms": p99_val,
-            "max_rt_ms": p99_val,
+            "p999_ms": p999_val,
+            "max_rt_ms": max_val,
             "errors": errs,
-            "raw_err": "" if m_rps else (proc.stderr or raw_out).strip()[:200],
+            "driver_saturated": driver_saturated,
+            "raw_err": "" if (m_rps and cli_rc == 0) else (raw_err_txt or raw_out).strip()[:200],
         }
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        _stop_server()
+        raise SystemExit(143)
+    signal.signal(signal.SIGTERM, _on_sigterm)
 
     try:
         if not _start_server(0):
@@ -705,6 +800,7 @@ def _run_network_tier(
 
         # Short warmup pulse (0.5x for 2s) before starting Stage 1.
         _run_client(0.5, 2)
+        time.sleep(0.35)
         state["csv_cursor"], _ = parse_gc_csv_delta(state["csv_path"], 0)
         state["sampler"].reset_window()
 
@@ -713,24 +809,28 @@ def _run_network_tier(
             ok = _start_server(state["restarts"])
             if ok:
                 _run_client(0.5, 2)
+                time.sleep(0.35)
                 state["csv_cursor"], _ = parse_gc_csv_delta(state["csv_path"], 0)
                 state["sampler"].reset_window()
             return ok
 
         def _probe_cb(phase: str, mult: float) -> StepObservation:
             if phase in ("FINE10", "RECOVERY"):
-                # Brief drain pause between escalation phases so backlog from a
-                # failing step does not bleed into the next measurement window.
+                # Drain pause + stale stats flush boundary so prior cliff events
+                # never contaminate FINE10 or RECOVERY telemetry.
                 time.sleep(1.0)
                 state["csv_cursor"], _ = parse_gc_csv_delta(
                     state["csv_path"], state["csv_cursor"]
                 )
+            stage_start_ns = _gc_clock_ns()
             state["sampler"].reset_window()
             cli = _run_client(mult, stage_sec)
-            time.sleep(0.15)
+            # Wait past HelixSynchronizer_FlushStatsIfStale interval (250ms) so
+            # trailing <32 STW records flush before delta parsing.
+            time.sleep(0.40)
             pstat = state["sampler"].snapshot_window()
             state["csv_cursor"], gc = parse_gc_csv_delta(
-                state["csv_path"], state["csv_cursor"]
+                state["csv_path"], state["csv_cursor"], min_start_ns=stage_start_ns
             )
             alive = state["proc"] is not None and state["proc"].poll() is None
             rss = sample_rss_mb(state["proc"].pid) if alive else 0.0
@@ -765,6 +865,7 @@ def _run_network_tier(
                 cpu_u_avg_pct=pstat["cpu_u_avg_pct"],
                 cpu_s_avg_pct=pstat["cpu_s_avg_pct"],
                 server_alive=alive,
+                driver_saturated=bool(cli.get("driver_saturated", False)),
                 raw_err=cli["raw_err"],
             )
 
@@ -781,6 +882,7 @@ def _run_network_tier(
         )
     finally:
         _stop_server()
+        signal.signal(signal.SIGTERM, prev_sigterm)
 
     stderr_txt = "\n".join(state["stderr_accum"])
     skew = parse_helix_skew_warnings(stderr_txt)
@@ -816,18 +918,23 @@ def _run_vt_tier(
     num_vts, base_pairs = _vt_params_for_tier(tier_label, effective_ram_bytes)
     label = f"actor_vt:{tier_label}"
     step_counter = [0]
+    stderr_accum: List[str] = []
+    tier_bytes = parse_size_bytes(tier_label)
+    init_heap_label = "1G" if tier_bytes >= (4 * (1024 ** 3)) else tier_label
 
     def _probe_vt(phase: str, mult: float) -> StepObservation:
         step_counter[0] += 1
         csv_path = WORK_DIR / f"ceil_vt_{tier_label}_s{step_counter[0]}.gc.csv"
         if csv_path.exists():
             csv_path.unlink()
-        active_pairs = max(1, min(num_vts // 4, int(round(base_pairs * max(0.1, mult)))))
+        max_pairs = max(1, num_vts // 4)
+        active_pairs = max(1, min(max_pairs, int(round(base_pairs * max(0.05, mult)))))
         unpark_burst_pct = max(1, min(50, int(round(max(1.0, mult)))))
+        driver_saturated = (active_pairs >= max_pairs) and (unpark_burst_pct >= 50)
 
         env = dict(base_env)
         env["TMPDIR"] = str(WORK_DIR)
-        env["GC_INITIAL_HEAP_SIZE"] = tier_label
+        env["GC_INITIAL_HEAP_SIZE"] = init_heap_label
         env["GC_MAXIMUM_HEAP_SIZE"] = tier_label
         env["GC_HELIX_OLD_TRIGGER_RATIO"] = old_trig
         env["GC_HELIX_MEMORY_SUMMARY_ON_EXIT"] = "1"
@@ -841,6 +948,8 @@ def _run_vt_tier(
         rc, peak_rss_mb, stdout_b, stderr_txt, timed_out = run_with_peak_rss(
             cmd, cwd=str(REPO_ROOT), env=env, timeout_s=stage_sec + 90.0
         )
+        if stderr_txt:
+            stderr_accum.append(stderr_txt)
         stdout_txt = stdout_b.decode("utf-8", "replace")
         parsed: Optional[Dict[str, Any]] = None
         for ln in reversed(stdout_txt.splitlines()):
@@ -851,7 +960,7 @@ def _run_vt_tier(
                 except ValueError:
                     parsed = None
                 break
-        gc = parse_gc_stats_csv(csv_path, "helix")
+        _, gc = parse_gc_csv_delta(csv_path, 0)
         alive = (not timed_out) and rc == 0 and parsed is not None
         corruptions = int(parsed.get("corruptions", 0)) if parsed is not None else 1
         msgs_per_sec = float(parsed.get("msgs_per_sec", 0.0)) if parsed is not None else 0.0
@@ -863,17 +972,22 @@ def _run_vt_tier(
             concurrency=active_pairs * 2,
             errors=0 if alive else 1,
             stw_events=gc["stw_events"],
-            stw_p99_ms=gc["p99_stw_ms"],
-            stw_max_ms=gc["max_stw_ms"],
-            work_max_ms=gc["max_work_ms"],
-            ttsp_max_ms=gc["max_ttsp_ms"],
+            stw_p99_ms=gc["stw_p99_ms"],
+            stw_max_ms=gc["stw_max_ms"],
+            work_max_ms=gc["work_max_ms"],
+            ttsp_max_ms=gc["ttsp_max_ms"],
             young_cnt=gc["young_cnt"],
-            old_cnt=gc["mark_cnt"] + gc["grp_cnt"],
+            old_cnt=gc["old_cnt"],
             full_stw_count=gc["full_stw_count"],
+            alloc_stalls=gc["alloc_stalls"],
+            alloc_stall_ms=gc["alloc_stall_ms"],
+            alloc_stall_wait_ms=gc["alloc_stall_wait_ms"],
+            alloc_stall_assist_ms=gc["alloc_stall_assist_ms"],
             rss_mb=round(peak_rss_mb, 1),
             rss_max_mb=round(peak_rss_mb, 1),
             server_alive=alive,
             corruptions=corruptions,
+            driver_saturated=driver_saturated,
             raw_err="" if alive else (stderr_txt.strip().splitlines()[-1] if stderr_txt.strip() else f"rc={rc}"),
             extra={"num_vts": num_vts, "active_pairs": active_pairs, "unpark_burst_pct": unpark_burst_pct},
         )
@@ -885,9 +999,13 @@ def _run_vt_tier(
     )
     res = esc.run(
         probe_fn=_probe_vt,
+        restart_fn=lambda: True,
         on_step=lambda rec: print(_format_step_line(label, rec), flush=True),
         on_phase_transition=lambda _ph, msg: print(f"  --> [{label}] {msg}", flush=True),
     )
+    all_stderr = "\n".join(stderr_accum)
+    skew = parse_helix_skew_warnings(all_stderr)
+    mem_summary = parse_helix_memory_summary(all_stderr)
     res.update(
         {
             "workload": "actor_vt",
@@ -896,6 +1014,8 @@ def _run_vt_tier(
             "stage_sec": stage_sec,
             "num_vts": num_vts,
             "base_active_pairs": base_pairs,
+            "skew_warnings": skew["total"],
+            "mem_summary": mem_summary,
             "status": "OK" if res["fine_ceiling_multiplier"] > 0.0 else "BELOW_1X",
         }
     )
@@ -1058,6 +1178,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--http4s-bin", default=None)
     ap.add_argument("--grpc-bin", default=None)
     ap.add_argument("--vt-bin", default=None)
+    ap.add_argument("--http-pace-bin", default=None)
     ap.add_argument("--http-load-bin", default=None)
     ap.add_argument("--ghz-bin", default=None)
     ap.add_argument("--proto", default=None)
@@ -1065,6 +1186,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--client-cpus", default="")
     ap.add_argument("--old-trigger-ratio", type=float, default=0.0)
     ap.add_argument("--require-quiet-host", action="store_true")
+    ap.add_argument("--strict-freshness", action="store_true")
     ap.add_argument("--max-quiet-load-ratio", type=float, default=0.35)
     ap.add_argument("--preserve-helix-env", action="store_true")
     ap.add_argument("--fail-on-anomaly", action="store_true")
@@ -1151,6 +1273,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(plan, indent=2))
         return 0
 
+    named_bins: List[Tuple[str, Optional[Path]]] = []
+    if "http4s" in workloads:
+        named_bins.append(("httpHelix", bins["http4s_srv"]))
+    if "grpc" in workloads:
+        named_bins.append(("grpcHelix", bins["grpc_srv"]))
+    if "actor_vt" in workloads:
+        named_bins.append(("vtPingPongHelix", bins["vt_bin"]))
+    src_name, stale_bins = find_stale_helix_binaries(REPO_ROOT, named_bins)
+    if stale_bins:
+        msg = f"Stale Helix benchmark binaries behind {src_name}: {', '.join(stale_bins)}"
+        if args.strict_freshness:
+            print(f"ERROR: {msg}", file=sys.stderr)
+            return 1
+        print(f"WARNING: {msg}", file=sys.stderr)
+
     is_quiet, quiet_reason, _ = check_quiet_host(
         max_load_ratio=args.max_quiet_load_ratio, cpu_budget=cpu_budget
     )
@@ -1171,7 +1308,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         base_env, scrubbed = sanitize_helix_bench_env(os.environ)
 
     results: List[Dict[str, Any]] = []
-    any_anomaly = False
+    any_anomaly = len(runnable_tiers) == 0
 
     for wl in workloads:
         for tier in runnable_tiers:

@@ -337,6 +337,10 @@ void HelixStableRef_EvacuateCSetRootsSTW(HelixHeap *heap, uint8_t csetTag) {
                     atomic_store_explicit(&blk->slots[idx], (uintptr_t)evac,
                                           memory_order_release);
                 }
+            } else if (UNLIKELY(!isOldGroup &&
+                                slotCSet == HELIX_CSET_YOUNG_PINNED)) {
+                HelixBitmap_SetAtomic(&heap->youngPinLiveBitmap,
+                                      HelixHeap_GranuleIndex(heap, val));
             } else if (UNLIKELY(slotCSet != HELIX_CSET_NONE)) {
                 // Cross-domain CSet (e.g. preemptive Young GC during active Old
                 // Group Phase 4): opportunistically heal already-forwarded
@@ -387,6 +391,12 @@ void HelixStableRef_UpdateForwardedSTW(HelixHeap *heap, uint8_t csetTag,
             }
             uint32_t rIdx = HelixHeap_RegionIndex(heap, val);
             if (UNLIKELY(rIdx >= committed)) {
+                continue;
+            }
+            if (UNLIKELY(csetTag == HELIX_CSET_YOUNG &&
+                         heap->csetTable[rIdx] == HELIX_CSET_YOUNG_PINNED)) {
+                HelixBitmap_SetAtomic(&heap->youngPinLiveBitmap,
+                                      HelixHeap_GranuleIndex(heap, val));
                 continue;
             }
             uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);

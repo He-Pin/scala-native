@@ -211,11 +211,10 @@ static inline void helixUpdateRegionBitmaps(HelixHeap *heap, uint32_t id,
     uint64_t bit = 1ULL << (id & 63U);
     bool isYoung =
         (st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR);
-    bool isScannable = isYoung ||
-                       (st == HELIX_REGION_OLD &&
-                        (regionFlags & HELIX_REGION_FLAG_LEAF) == 0U) ||
-                       st == HELIX_REGION_HUMONGOUS_START ||
-                       st == HELIX_REGION_HUMONGOUS_CONT;
+    bool isScannable = (isYoung || st == HELIX_REGION_OLD ||
+                        st == HELIX_REGION_HUMONGOUS_START ||
+                        st == HELIX_REGION_HUMONGOUS_CONT) &&
+                       ((regionFlags & HELIX_REGION_FLAG_LEAF) == 0U);
     if (isScannable) {
         atomic_fetch_or_explicit(&heap->scannableRegionBitmap[w], bit,
                                  memory_order_acq_rel);
@@ -311,7 +310,9 @@ static inline bool helixIsRegionEligibleForPoolEx(const HelixHeap *heap,
     }
     if (targetState == HELIX_REGION_YOUNG) {
         return atomic_load_explicit(&r->bitmapState, memory_order_acquire) ==
-               HELIX_BM_ANCHORS_ONLY;
+                   HELIX_BM_ANCHORS_ONLY &&
+               HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF) == requireLeaf &&
+               !HelixRegion_HasFlag(r, HELIX_REGION_FLAG_RAW_PTR);
     }
     if (targetState == HELIX_REGION_OLD &&
         HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF) != requireLeaf) {
@@ -433,6 +434,9 @@ helix_allocRegionModeEx(HelixHeap *heap, HelixRegionState newState, uint8_t age,
 HELIX_INTERNAL HelixRegion *
 helix_allocRegionMode(HelixHeap *heap, HelixRegionState newState, uint8_t age,
                       HelixReserveMode reserveMode, bool allowGrow);
+HELIX_INTERNAL HelixRegion *
+helix_allocHumongousRegionsModeEx(HelixHeap *heap, uint32_t span,
+                                  HelixReserveMode reserveMode, bool isLeaf);
 HELIX_INTERNAL HelixRegion *
 helix_allocHumongousRegionsMode(HelixHeap *heap, uint32_t span,
                                 HelixReserveMode reserveMode);

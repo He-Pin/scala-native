@@ -277,6 +277,14 @@ static inline bool HelixRegion_IsPinnedForDomain(const HelixRegion *r,
             domainMask) != 0U;
 }
 
+static inline bool HelixRegion_IsTransientOrCyclePinned(const HelixRegion *r,
+                                                        uint8_t domainMask) {
+    return atomic_load_explicit(&r->transientPinCount, memory_order_acquire) >
+               0U ||
+           (atomic_load_explicit(&r->cyclePinned, memory_order_acquire) &
+            domainMask) != 0U;
+}
+
 static inline uint32_t HelixRegion_AddPermanentPinReturnPrev(HelixRegion *r) {
     return atomic_fetch_add_explicit(&r->permanentPinCount, 1U,
                                      memory_order_acq_rel);

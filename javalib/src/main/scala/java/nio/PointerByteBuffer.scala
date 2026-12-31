@@ -8,7 +8,8 @@ private[nio] final class PointerByteBuffer private (
     override private[nio] val _offset: Int,
     _initialPosition: Int,
     _initialLimit: Int,
-    _readOnly: Boolean
+    _readOnly: Boolean,
+    override private[nio] val _owner: AnyRef
 ) extends ByteBuffer(_capacity, _rawDataPointer + _offset) {
 
   position(_initialPosition)
@@ -113,14 +114,16 @@ private[nio] object PointerByteBuffer {
         arrayOffset: Int,
         initialPosition: Int,
         initialLimit: Int,
-        readOnly: Boolean
+        readOnly: Boolean,
+        owner: AnyRef
     ): PointerByteBuffer = new PointerByteBuffer(
       _capacity = capacity,
       _rawDataPointer = rawDataPointer,
       _offset = arrayOffset,
       _initialPosition = initialPosition,
       _initialLimit = initialLimit,
-      _readOnly = readOnly
+      _readOnly = readOnly,
+      _owner = owner
     )
   }
 
@@ -133,7 +136,24 @@ private[nio] object PointerByteBuffer {
       _offset = 0,
       _initialPosition = 0,
       _initialLimit = capacity,
-      _readOnly = false
+      _readOnly = false,
+      _owner = null
+    )
+  }
+
+  private[nio] def wrapOwned(
+      ptr: unsafe.Ptr[Byte],
+      capacity: Int,
+      owner: AnyRef
+  ): ByteBuffer = {
+    new PointerByteBuffer(
+      _capacity = capacity,
+      _rawDataPointer = ptr,
+      _offset = 0,
+      _initialPosition = 0,
+      _initialLimit = capacity,
+      _readOnly = false,
+      _owner = owner
     )
   }
 

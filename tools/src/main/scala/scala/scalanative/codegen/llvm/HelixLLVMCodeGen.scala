@@ -201,7 +201,7 @@ private[llvm] final class HelixLLVMCodeGen(
     CompressedReferences
       .shiftFor(meta.config)
       .map(s => math.max(8L, 1L << s))
-      .getOrElse(meta.platform.sizeOfPtr.toLong)
+      .getOrElse(8L)
   private val objectHeaderBytes: Int = meta.layouts.ObjectHeader.size.toInt
   private val arrayHeaderBytes: Int = meta.layouts.ArrayHeader.size.toInt
   private val allocReturnAttrCache: ir.LongIntMap =
@@ -243,16 +243,18 @@ private[llvm] final class HelixLLVMCodeGen(
     }
   }
 
-  // Helix runtime C sources are linked directly into the target binary/image;
-  // callers guard this with `buildTarget.isExecutable && !hasExports` so shared
-  // libraries / dynamic-export builds keep default visibility.
+  // Helix runtime C sources are linked directly into the same binary/image
+  // (nativelib C compiles with `-fvisibility=hidden` and matching runtime
+  // symbols carry `HELIX_INTERNAL`), so hidden visibility lets LLVM emit direct
+  // PC-relative accesses without GOT/PLT stubs.
   def isImageLocalRuntimeSymbol(mn: String): Boolean =
     useBarriers && (
       mn.startsWith("scalanative_GC_helix_") ||
       mn == "scalanative_GC_alloc_small" ||
       mn == "scalanative_GC_alloc" ||
       mn == "scalanative_GC_alloc_large" ||
-      mn == "scalanative_GC_alloc_array"
+      mn == "scalanative_GC_alloc_array" ||
+      mn == "helixCurrentTlab_storage"
     )
 
   def gcPollAsmConstraints: String =

@@ -61,6 +61,8 @@ object GC {
   def getInitHeapSize(): CSize = extern
   @name("scalanative_GC_get_max_heapsize")
   def getMaxHeapSize(): CSize = extern
+  @name("scalanative_GC_get_max_direct_memory_size")
+  def getMaxDirectMemorySize(): CSize = extern
   @name("scalanative_GC_get_used_heapsize")
   def getUsedHeapSize(): CSize = extern
   // The memory held by the heap for objects, allocated or not
@@ -138,6 +140,24 @@ object GC {
    */
   @name("scalanative_GC_get_memory_pressure_permille")
   def getMemoryPressurePermille(): CInt = extern
+
+  /** Reports an off-heap / direct native memory allocation (`deltaBytes > 0`)
+   *  or release (`deltaBytes < 0`) to the collector using lock-free saturating
+   *  accounting. Designed for off-heap direct buffer pools and cleaner-backed
+   *  native handles: under Helix GC, steady-state live pools anchor the
+   *  baseline with zero extra collections, while uncollected off-heap growth
+   *  proactively schedules concurrent Old GC to trigger weak/cleaner
+   *  reclamation. No-op on other collectors.
+   */
+  @name("scalanative_GC_add_memory_pressure")
+  def addMemoryPressure(deltaBytes: Long): Unit = extern
+
+  /** Returns the collector's currently tracked off-heap / direct external
+   *  memory pressure in bytes (`0L` on collectors without external pressure
+   *  tracking).
+   */
+  @name("scalanative_GC_get_external_memory_bytes")
+  def getExternalMemoryBytes(): Long = extern
 
   @name("scalanative_GC_set_alloc_deadline_ns")
   def setAllocDeadlineNanos(deadlineMonoNs: CUnsignedLongLong): Unit = extern

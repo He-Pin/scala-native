@@ -240,6 +240,32 @@ helixLoadBarrierEvacSlow(void *ref, void *slot, uint32_t cset,
     assert((uintptr_t)__builtin_frame_address(0) % 16U == 0U);
 #endif
     HelixHeap *heap = &helixHeap;
+    if (UNLIKELY(cset == HELIX_CSET_YOUNG_PINNED)) {
+        // Probed pinned Young region: never copy or install a forwarding word.
+        // Mark the referenced object live in `youngPinLiveBitmap` (strictly
+        // before concurrent Young weak processing freezes the bitmap) so
+        // Finish-Young STW preserves its pin and liveness even if the mutator
+        // immediately overwrites the source slot before card scan visits it.
+        if (LIKELY(
+                (atomic_load_explicit(
+                     (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
+                     memory_order_acquire) &
+                 HELIX_WEAK_PROC_YOUNG) == 0)) {
+            uintptr_t addr = (uintptr_t)ref;
+            if (LIKELY((addr & (HELIX_ALLOC_ALIGNMENT - 1U)) == 0U)) {
+                HelixBitmap_SetAtomic(&heap->youngPinLiveBitmap,
+                                      HelixHeap_GranuleIndex(heap, addr));
+            } else {
+                Object *base = HelixHeap_FindObjectContaining(heap, addr);
+                if (base != NULL) {
+                    HelixBitmap_SetAtomic(
+                        &heap->youngPinLiveBitmap,
+                        HelixHeap_GranuleIndex(heap, (uintptr_t)base));
+                }
+            }
+        }
+        return ref;
+    }
     Object *result = (Object *)ref;
     if (cset == HELIX_CSET_YOUNG &&
         UNLIKELY((atomic_load_explicit(
@@ -557,8 +583,9 @@ scalanative_GC_helix_weak_ref_get(void *referentSlot) {
     }
 
     if (UNLIKELY((wflags & HELIX_WEAK_PROC_YOUNG) != 0)) {
-        if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
-                                 memory_order_acquire) == HELIX_CSET_YOUNG) {
+        uint8_t yCSet = atomic_load_explicit(
+            (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_acquire);
+        if (yCSet == HELIX_CSET_YOUNG) {
             uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
             if (HelixObject_IsForwardedWord(h)) {
                 Object *fwd = HelixObject_ForwardedAddr(h);
@@ -579,6 +606,20 @@ scalanative_GC_helix_weak_ref_get(void *referentSlot) {
                                                       HELIX_CYCLE_PIN_YOUNG)) {
                 // Dying Young referent: clear atomically and refuse
                 // resurrection.
+                if (HelixSlot_CasStrong(referentSlot, false, val, 0,
+                                        memory_order_release,
+                                        memory_order_relaxed)) {
+                    atomic_store_explicit(&heap->weakRefsCollectedPending, true,
+                                          memory_order_release);
+                    HelixCollector_SignalWeakRefsCollected(heap);
+                }
+                return NULL;
+            }
+        } else if (UNLIKELY(yCSet == HELIX_CSET_YOUNG_PINNED)) {
+            if (!HelixRegion_IsTransientOrCyclePinned(&heap->regions[rIdx],
+                                                      HELIX_CYCLE_PIN_YOUNG) &&
+                !HelixBitmap_Test(&heap->youngPinLiveBitmap,
+                                  HelixHeap_GranuleIndex(heap, val))) {
                 if (HelixSlot_CasStrong(referentSlot, false, val, 0,
                                         memory_order_release,
                                         memory_order_relaxed)) {
@@ -664,8 +705,9 @@ scalanative_GC_helix_weak_ref_refers_to(void *referentSlot, void *expectedObj) {
     }
 
     if (UNLIKELY((wflags & HELIX_WEAK_PROC_YOUNG) != 0)) {
-        if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
-                                 memory_order_acquire) == HELIX_CSET_YOUNG) {
+        uint8_t yCSet = atomic_load_explicit(
+            (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_acquire);
+        if (yCSet == HELIX_CSET_YOUNG) {
             uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
             if (HelixObject_IsForwardedWord(h)) {
                 val = (uintptr_t)HelixObject_ForwardedAddr(h);
@@ -677,6 +719,20 @@ scalanative_GC_helix_weak_ref_refers_to(void *referentSlot, void *expectedObj) {
                     return (void *)val == expectedObj;
             } else if (!HelixRegion_IsPinnedForDomain(&heap->regions[rIdx],
                                                       HELIX_CYCLE_PIN_YOUNG)) {
+                if (HelixSlot_CasStrong(referentSlot, false, val, 0,
+                                        memory_order_release,
+                                        memory_order_relaxed)) {
+                    atomic_store_explicit(&heap->weakRefsCollectedPending, true,
+                                          memory_order_release);
+                    HelixCollector_SignalWeakRefsCollected(heap);
+                }
+                return expectedObj == NULL;
+            }
+        } else if (UNLIKELY(yCSet == HELIX_CSET_YOUNG_PINNED)) {
+            if (!HelixRegion_IsTransientOrCyclePinned(&heap->regions[rIdx],
+                                                      HELIX_CYCLE_PIN_YOUNG) &&
+                !HelixBitmap_Test(&heap->youngPinLiveBitmap,
+                                  HelixHeap_GranuleIndex(heap, val))) {
                 if (HelixSlot_CasStrong(referentSlot, false, val, 0,
                                         memory_order_release,
                                         memory_order_relaxed)) {
@@ -899,6 +955,21 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
     }
     HelixRegion *r = &heap->regions[rIdx];
     size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)target);
+    // O(1) read-only fast path for Managed mutators re-pinning an already
+    // permanently-pinned object outside any active CSet: `Managed` blocks all
+    // STWs until this thread returns, and acquire loads on `pinBitmap` +
+    // `permanentPinCount > 0` synchronize-with the first pinner's
+    // `PIN_BITMAP_DIRTY` + `SetAtomic(acq_rel)` without any atomic RMW or
+    // `seq_cst` fence.
+    MutatorThread *self = currentMutatorThread;
+    if (LIKELY(!wasInCSet && self != NULL &&
+               atomic_load_explicit(&self->state, memory_order_relaxed) ==
+                   GC_MutatorThreadState_Managed) &&
+        HelixBitmap_Test(&heap->pinBitmap, granule) &&
+        atomic_load_explicit(&r->permanentPinCount, memory_order_acquire) >
+            0U) {
+        return;
+    }
     // Dekker `seq_cst` guard (`AddTransientPin` -> `csetTable` load) closes the
     // TOCTOU window against concurrent Init-Young / Init-Group-g CSet arming
     // (including duplicate racing callers where `SetAtomic(pinBitmap)` returns
@@ -913,6 +984,13 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
     atomic_thread_fence(memory_order_seq_cst);
     uint8_t csetAfter = atomic_load_explicit(
         (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_seq_cst);
+    if (UNLIKELY(csetAfter == HELIX_CSET_YOUNG_PINNED)) {
+        // Object is actively being pinned while its Young region is in a
+        // Pin-Probe cycle: mark it live BEFORE releasing `transientPinCount`
+        // so Finish-Young STW never prunes this live pin.
+        HelixBitmap_SetAtomic(&heap->youngPinLiveBitmap, granule);
+        atomic_thread_fence(memory_order_seq_cst);
+    }
     HelixRegion_ReleaseTransientPin(r);
 
     // Linearize on `target->header` whenever `rIdx` was or became armed in an
@@ -927,7 +1005,8 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
     // Full STW (`helix_recomputeRegionPermanentPinsSTW`); avoiding an
     // out-of-STW decrement prevents races against concurrent pinners and
     // metadata resets.
-    if (UNLIKELY(wasInCSet || csetAfter != HELIX_CSET_NONE)) {
+    if (UNLIKELY(csetAfter != HELIX_CSET_YOUNG_PINNED &&
+                 (wasInCSet || csetAfter != HELIX_CSET_NONE))) {
         Object *fwd = HelixObject_SynchronizePinHeader(target);
         if (fwd != target && HelixHeap_ContainsPtr(heap, fwd)) {
             fwd = HelixObject_ResolveForwarded(fwd);
@@ -967,6 +1046,21 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
         return ptr;
     }
 
+    // O(1) zero-atomic fast path for intrinsically immovable Humongous slabs
+    // (e.g., pooled multi-MiB byte arrays / direct-style chunk slabs):
+    // `HUMONGOUS_START` and `HUMONGOUS_CONT` regions never enter Young/Old
+    // CSets or relocate during Full STW, and their liveness is tracked by
+    // reachability (`liveBitmap`) rather than `permanentPinCount`.
+    uint32_t fastIdx = HelixHeap_RegionIndex(heap, (uintptr_t)ptr);
+    if (LIKELY(fastIdx < HelixHeap_CommittedRegions(heap))) {
+        HelixRegionState fastSt = (HelixRegionState)atomic_load_explicit(
+            &heap->regions[fastIdx].state, memory_order_acquire);
+        if (UNLIKELY(fastSt == HELIX_REGION_HUMONGOUS_START ||
+                     fastSt == HELIX_REGION_HUMONGOUS_CONT)) {
+            return ptr;
+        }
+    }
+
     void *cur = ptr;
     for (;;) {
         Object *base = HelixHeap_FindObjectContaining(heap, (uintptr_t)cur);
@@ -992,24 +1086,63 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
             }
         }
 
+        // 1b. Zero-Dekker fast path for Managed mutators pinning an object
+        //     outside any active CSet (`csetBefore == HELIX_CSET_NONE`):
+        //     - Already-pinned hit: zero atomic RMWs, zero `seq_cst` fences,
+        //       zero cache-line bounce across cores.
+        //     - First-time Managed pin: stamps `PIN_BITMAP_DIRTY` (skipping the
+        //       atomic OR if already set) + `pinBitmap` + `permanentPinCount`
+        //       without acquiring/releasing `transientPinCount` or issuing a
+        //       `seq_cst` fence. Sound because `self->state == Managed`
+        //       prevents ANY STW (Init-Young / Init-Group / Final-Mark /
+        //       Full-STW) from arming `csetTable[rIdx]` or clearing
+        //       `pinBitmap` / `permanentPinCount` until `self` reaches a
+        //       safepoint, whose release-acquire handshake establishes
+        //       happens-before to the STW. Unmanaged / foreign callers (or
+        //       active CSet retries) fall through to the Dekker `seq_cst`
+        //       `transientPinCount` path below.
+        HelixRegion *r = &heap->regions[rIdx];
+        size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)base);
+        MutatorThread *self = currentMutatorThread;
+        if (LIKELY(csetBefore == HELIX_CSET_NONE && self != NULL &&
+                   atomic_load_explicit(&self->state, memory_order_relaxed) ==
+                       GC_MutatorThreadState_Managed)) {
+            if (LIKELY(HelixBitmap_Test(&heap->pinBitmap, granule) &&
+                       atomic_load_explicit(&r->permanentPinCount,
+                                            memory_order_acquire) > 0U)) {
+                return (void *)((uint8_t *)base + interiorOff);
+            }
+            if (!HelixRegion_HasFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY)) {
+                HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
+            }
+            if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
+                HelixHeap_RecordPermanentPin(heap, r, true);
+            }
+            return (void *)((uint8_t *)base + interiorOff);
+        }
+
         // 2. Acquire transient pin BEFORE Dekker seq_cst re-check of
         //    `csetTable[rIdx]`, pairing with Init-Young / Init-Group STW
         //    (`csetTable = CSET (seq_cst) -> load(transientPinCount ||
         //    permanentPinCount, seq_cst)`). Never stamp `pinBitmap` or
         //    `PIN_BITMAP_DIRTY` until non-CSet residence is confirmed so a
         //    concurrent-CSet retry never self-sabotages Step 1 evacuation.
-        HelixRegion *r = &heap->regions[rIdx];
         HelixRegion_AddTransientPin(r);
         uint8_t csetAfter = atomic_load_explicit(
             (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_seq_cst);
-        if (LIKELY(csetAfter == HELIX_CSET_NONE)) {
-            size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)base);
+        if (LIKELY(csetAfter == HELIX_CSET_NONE ||
+                   csetAfter == HELIX_CSET_YOUNG_PINNED)) {
+            if (UNLIKELY(csetAfter == HELIX_CSET_YOUNG_PINNED)) {
+                HelixBitmap_SetAtomic(&heap->youngPinLiveBitmap, granule);
+            }
             HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
             if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
                 HelixHeap_RecordPermanentPin(heap, r, true);
             }
-            // Ensure `permanentPinCount` is globally visible before releasing
-            // `transientPinCount` so a subsequent Init-STW sees >= 1 pin.
+            // Ensure `permanentPinCount` (and `youngPinLiveBitmap` on a probed
+            // Young region) is globally visible before releasing
+            // `transientPinCount` so Init-STW / Finish-Young sees >= 1 live
+            // pin.
             atomic_thread_fence(memory_order_seq_cst);
             HelixRegion_ReleaseTransientPin(r);
             return (void *)((uint8_t *)base + interiorOff);
@@ -1034,7 +1167,6 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
         // (evacAbort quiesced, or `base` is intrinsic/already permanently
         // pinned), and `base` is not forwarded: promote to permanent pin while
         // still holding `transientPinCount`, then release `transientPinCount`.
-        size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)base);
         HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
         if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
             HelixHeap_RecordPermanentPin(heap, r, true);
@@ -1087,7 +1219,23 @@ NOINLINE void *scalanative_GC_pin_scoped(void *obj) {
         HelixRegion_AddTransientPin(r);
         uint8_t csetAfter = atomic_load_explicit(
             (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_seq_cst);
-        if (LIKELY(csetAfter == HELIX_CSET_NONE)) {
+        if (LIKELY(csetAfter == HELIX_CSET_NONE ||
+                   csetAfter == HELIX_CSET_YOUNG_PINNED)) {
+            if (UNLIKELY(csetAfter == HELIX_CSET_YOUNG_PINNED)) {
+                HelixBitmap_SetAtomic(
+                    &heap->youngPinLiveBitmap,
+                    HelixHeap_GranuleIndex(heap, (uintptr_t)base));
+            }
+            if (UNLIKELY(!atomic_load_explicit(
+                    &heap->youngLeafSegregationActive, memory_order_relaxed))) {
+                HelixRegionState rSt = (HelixRegionState)atomic_load_explicit(
+                    &r->state, memory_order_acquire);
+                if (rSt == HELIX_REGION_YOUNG ||
+                    rSt == HELIX_REGION_YOUNG_SURVIVOR) {
+                    atomic_store_explicit(&heap->youngLeafSegregationActive,
+                                          true, memory_order_release);
+                }
+            }
             return (void *)((uint8_t *)base + interiorOff);
         }
 

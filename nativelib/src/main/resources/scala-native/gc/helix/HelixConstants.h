@@ -28,9 +28,11 @@
 
 #ifndef SN_THREAD_LOCAL_DEFINE
 #ifdef SN_THREAD_LOCALS_OUT_OF_LINE
+#define SN_THREAD_LOCAL_DECLARE_LINKAGE(linkage, type, name)                   \
+    extern linkage SN_ThreadLocal type name##_storage;                         \
+    linkage type *name##_threadLocal(void)
 #define SN_THREAD_LOCAL_DECLARE(type, name)                                    \
-    extern SN_ThreadLocal type name##_storage;                                 \
-    type *name##_threadLocal(void)
+    SN_THREAD_LOCAL_DECLARE_LINKAGE(, type, name)
 #define SN_THREAD_LOCAL_DEFINE(threadLocal, linkage, type, name, ...)          \
     linkage threadLocal type name##_storage = __VA_ARGS__;                     \
     linkage __attribute__((noinline)) type *name##_threadLocal(void) {         \
@@ -39,8 +41,10 @@
     }
 #define SN_THREAD_LOCAL(name) (*name##_threadLocal())
 #else
+#define SN_THREAD_LOCAL_DECLARE_LINKAGE(linkage, type, name)                   \
+    extern linkage SN_ThreadLocal type name##_storage
 #define SN_THREAD_LOCAL_DECLARE(type, name)                                    \
-    extern SN_ThreadLocal type name##_storage
+    SN_THREAD_LOCAL_DECLARE_LINKAGE(, type, name)
 #define SN_THREAD_LOCAL_DEFINE(threadLocal, linkage, type, name, ...)          \
     linkage threadLocal type name##_storage = __VA_ARGS__
 #define SN_THREAD_LOCAL(name) name##_storage
@@ -404,6 +408,14 @@ _Static_assert(
     ((size_t)4U * ((size_t)64U << HELIX_ALLOC_ALIGNMENT_SHIFT))
 #define HELIX_RAW_PTR_LAB_REFILL_BYTES                                         \
     ((size_t)8U * ((size_t)64U << HELIX_ALLOC_ALIGNMENT_SHIFT))
+// Minimum aligned byte size for routing pointer-free primitive arrays into
+// dedicated `HELIX_REGION_FLAG_LEAF` Young regions (`activeYoungLeafPool` +
+// `HelixMutatorThread.leafTlab`). Keeps tiny arrays (< 512 B, e.g. short
+// String char[]/byte[]) on the 0-call inline mixed-TLAB fast path while
+// isolating medium I/O, compression, protobuf, and serialization buffers from
+// mixed object TLABs so FFI/stack pinning never poisons mixed Young regions
+// with `YOUNG_FULL_SCAN` card walks or Phase-4 Old evacuations.
+#define HELIX_YOUNG_LEAF_MIN_BYTES ((size_t)512U)
 #define HELIX_PLAB_MIN_SIZE ((size_t)4 * 1024)
 #define HELIX_PLAB_SIZE ((size_t)32 * 1024)
 #define HELIX_SATB_BUFFER_CAPACITY 256

@@ -79,6 +79,17 @@ bool scalanative_GC_get_alloc_stall_summary(uint64_t *outFields,
 // heap ceiling; returns 0 on collectors without pressure telemetry).
 uint32_t scalanative_GC_get_memory_pressure_permille(void);
 
+// Lock-free saturating off-heap / direct-buffer native memory pressure
+// accounting for direct buffer pools, native slabs, and cleaner-backed off-heap
+// handles. Positive `deltaBytes` reports newly allocated off-heap memory;
+// negative `deltaBytes` reports released off-heap memory. Under Helix GC, an
+// anti-thrashing delta-watermark policy proactively schedules concurrent Old GC
+// when unmanaged off-heap growth exceeds the heap-scaled trigger without
+// thrashing steady-state live buffer pools; no-op returning 0 on other
+// collectors.
+void scalanative_GC_add_memory_pressure(int64_t deltaBytes);
+uint64_t scalanative_GC_get_external_memory_bytes(void);
+
 // Streaming HPROF 1.0.2 binary heap snapshot flags & entry point (supported by
 // Helix GC on MMU platforms; returns false on collectors without HPROF dump
 // support or NO_MMU embedded builds).
@@ -177,6 +188,10 @@ void scalanative_GC_weak_ref_clear(void **field);
 
 size_t scalanative_GC_get_init_heapsize();
 size_t scalanative_GC_get_max_heapsize();
+// Effective maximum off-heap direct buffer memory limit in bytes
+// (`GC_MAX_DIRECT_MEMORY_SIZE` env var -> build-time
+// `SCALANATIVE_GC_CONFIG_MAX_DIRECT_MEMORY_SIZE` -> `max_heapsize` default).
+size_t scalanative_GC_get_max_direct_memory_size(void);
 size_t scalanative_GC_get_used_heapsize();
 // The memory currently held by the heap for objects, allocated or not
 size_t scalanative_GC_get_total_heapsize();

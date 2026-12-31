@@ -105,6 +105,12 @@ bool scalanative_GC_get_alloc_stall_summary(uint64_t *outFields,
 
 uint32_t scalanative_GC_get_memory_pressure_permille(void) { return 0U; }
 
+void scalanative_GC_add_memory_pressure(int64_t deltaBytes) {
+    (void)deltaBytes;
+}
+
+uint64_t scalanative_GC_get_external_memory_bytes(void) { return 0ULL; }
+
 void scalanative_GC_set_alloc_deadline_ns(uint64_t deadlineMonoNs) {
     (void)deadlineMonoNs;
 }

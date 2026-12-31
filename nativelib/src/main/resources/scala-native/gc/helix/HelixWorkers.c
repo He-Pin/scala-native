@@ -9,6 +9,7 @@
 #include "HelixHeap.h"
 #include "HelixMutator.h"
 #include "HelixSynchronizer.h"
+#include "nativeMemory.h"
 #include "shared/GCConfig.h"
 #include "shared/Log.h"
 #include "shared/ThreadUtil.h"
@@ -942,6 +943,11 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
         helix_mutex_unlock(&heap->bgLock);
 
         if (!doYoung && !doOldFallback && doBgPrezero) {
+            // Refresh live host/cgroup RAM, PSI, and CPU capacity outside
+            // `regionLock` so idle pre-zeroing never acts on stale pressure
+            // telemetry when `oldBgThread` is inactive.
+            (void)HelixMemoryControl_QueryFreeHostMemPermille(heap);
+            HelixMemoryControl_RefreshCpuCapacity(heap, true);
             if (!atomic_load_explicit(&heap->bgShutdown,
                                       memory_order_acquire) &&
                 !atomic_load_explicit(&heap->bgRequestYoung,
@@ -957,6 +963,7 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
                 (void)HelixHeap_IdlePrezeroWarmStep(heap, 16U);
                 mutex_unlock(&heap->gcCycleLock);
             }
+            HelixSynchronizer_FlushStatsIfStale((uint64_t)Time_current_nanos());
             continue;
         }
 
@@ -1174,6 +1181,8 @@ helixOldBackgroundCoordinator(void *rawArg) {
             HelixMemoryControl_HasPendingPretouch(&heap->memCtrl);
         bool hasContractiblePools =
             HelixActivePool_HasContractibleStripes(&heap->activeYoungPool) ||
+            HelixActivePool_HasContractibleStripes(
+                &heap->activeYoungLeafPool) ||
             HelixActivePool_HasContractibleStripes(&heap->activeOldCopyPool) ||
             HelixActivePool_HasContractibleStripes(
                 &heap->activeOldLeafCopyPool) ||
@@ -1230,9 +1239,11 @@ helixOldBackgroundCoordinator(void *rawArg) {
         // indefinitely, pinning post-burst headroom until the next GC.
         bool hasPulseHold = atomic_load_explicit(&heap->memCtrl.pulseHoldTicks,
                                                  memory_order_relaxed) > 0U;
+        bool hasPendingStats = HelixSynchronizer_HasPendingStats();
         bool hasIdleWork = hasDecayable || hasPretouch ||
                            hasContractiblePools || hasRedlineRelief ||
-                           hasPrezero || hasPulseHold || oldDecayDueNs != 0ULL;
+                           hasPrezero || hasPulseHold || hasPendingStats ||
+                           oldDecayDueNs != 0ULL;
         uint64_t idleWaitNs = HELIX_IDLE_DECAY_INTERVAL_NS;
         if (hasDecayable || hasContractiblePools) {
             long long rawIdleNs = Time_current_nanos();
@@ -1264,8 +1275,12 @@ helixOldBackgroundCoordinator(void *rawArg) {
             // CPU if the live working set genuinely remains >= 90%.
             idleWaitNs = redlineWaitNs;
         }
-        const uint64_t prezeroWaitNs = 134217728ULL; // 2^27 ns (~134.2 ms)
+        const uint64_t prezeroWaitNs = 134217728ULL;    // 2^27 ns (~134.2 ms)
+        const uint64_t statsFlushWaitNs = 268435456ULL; // 2^28 ns (~268.4 ms)
         bool prezeroOnlyWake = false;
+        if (hasPendingStats && idleWaitNs > statsFlushWaitNs) {
+            idleWaitNs = statsFlushWaitNs;
+        }
         if (hasPrezero && !hasRedlineRelief && idleWaitNs > prezeroWaitNs) {
             idleWaitNs = prezeroWaitNs;
             prezeroOnlyWake = true;
@@ -1581,9 +1596,14 @@ helixOldBackgroundCoordinator(void *rawArg) {
                 redlineQuietSinceNs = 0ULL;
                 HelixHeap_NotifyGcProgress(heap);
             }
+            HelixSynchronizer_FlushStatsIfStale((uint64_t)Time_current_nanos());
             if (mutex_tryLock(&heap->gcCycleLock)) {
                 if (!prezeroOnlyWake) {
                     HelixMemoryControl_OnIdleTick(heap);
+                } else {
+                    // Refresh CFS throttling / oversubscription telemetry
+                    // before evaluating idle pre-zeroing pressure gating.
+                    HelixMemoryControl_RefreshCpuCapacity(heap, true);
                 }
                 // Law 8 (Background Overhead Deferral): when free RAM is
                 // healthy (>= 35%), defer non-urgent idle decay while the
@@ -1619,7 +1639,12 @@ helixOldBackgroundCoordinator(void *rawArg) {
                     HelixHeap_HasDecayableFreeRegions(heap)) {
                     HelixHeap_DecayFreeRegionsMode(heap, false);
                 }
-                (void)HelixMemoryControl_PretouchStep(heap, 2U);
+                if (!prezeroOnlyWake && !deferIdleDecay) {
+                    (void)scalanative_direct_memory_purge_idle(false);
+                }
+                if (!releaseDue) {
+                    (void)HelixMemoryControl_PretouchStep(heap, 2U);
+                }
                 bool runOldThpCollapse = false;
                 if (!releaseDue && !deferIdleDecay &&
                     !atomic_load_explicit(&heap->bgShutdown,

@@ -568,9 +568,11 @@ static inline INLINE void visitObjectPreciseSlotsRangeWithHeader(
                                                memory_order_acquire);
                 if (val != 0 && HelixHeap_ContainsAddr(heap, val)) {
                     uint32_t targetR = HelixHeap_RegionIndex(heap, val);
-                    if (atomic_load_explicit(
-                            (_Atomic(uint8_t) *)&heap->csetTable[targetR],
-                            memory_order_acquire) == HELIX_CSET_YOUNG) {
+                    uint8_t targetCSet = atomic_load_explicit(
+                        (_Atomic(uint8_t) *)&heap->csetTable[targetR],
+                        memory_order_acquire);
+                    if (targetCSet == HELIX_CSET_YOUNG ||
+                        targetCSet == HELIX_CSET_YOUNG_PINNED) {
                         YoungSlotCtx *yctx = (YoungSlotCtx *)ctx;
                         if (yctx != NULL && yctx->youngWeakStack != NULL) {
                             HelixLocalStack_Push(yctx->youngWeakStack,
@@ -1093,6 +1095,7 @@ typedef struct HelixStwFinalMarkRegionsState {
     atomic_uint_fast32_t emptyReclaimed;
     atomic_uint_fast32_t leafHitRegions;
     atomic_uint_fast32_t pinnedRegions;
+    atomic_uint_fast32_t uncheckedPermPinRegions;
 } HelixStwFinalMarkRegionsState;
 
 static inline void helix_lockWeakSlots(HelixHeap *heap) {
@@ -1170,6 +1173,8 @@ HELIX_INTERNAL void helix_acquireGcCycleLock(HelixHeap *heap,
 HELIX_INTERNAL void helix_waitYoungGcIdle(HelixHeap *heap, bool callerIsMutator)
     HELIX_EXCLUDES(heap->bgLock);
 HELIX_INTERNAL void helix_waitBgProgressSlice(HelixHeap *heap, uint64_t waitNs);
+HELIX_INTERNAL bool helix_recomputeRegionPermanentPinsSTWEx(HelixHeap *heap,
+                                                            HelixRegion *r);
 HELIX_INTERNAL void helix_recomputeRegionPermanentPinsSTW(HelixHeap *heap,
                                                           HelixRegion *r);
 HELIX_INTERNAL void helix_rescuePinnedCSetRegionsSTW(HelixHeap *heap,

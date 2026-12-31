@@ -1103,4 +1103,41 @@ class GarbageCollectorConfigTest {
       )
     }
   }
+
+  @Test def maxDirectMemorySize(): Unit = {
+    for (gc <- allGCs) {
+      val resolved = resolve(gc)(_.withMaxDirectMemorySize(256.mb))
+      assertValid(resolved)
+      assertEquals(Some(256.mb), resolved.values.maxDirectMemorySize)
+      assertTrue(
+        resolved.defines.contains(
+          "SCALANATIVE_GC_CONFIG_MAX_DIRECT_MEMORY_SIZE=268435456ULL"
+        )
+      )
+
+      val fromEnv = resolve(
+        gc,
+        env = Map("GC_MAX_DIRECT_MEMORY_SIZE" -> "512m")
+      )(identity)
+      assertValid(fromEnv)
+      assertEquals(Some(512.mb), fromEnv.values.maxDirectMemorySize)
+
+      assertIssue(
+        resolve(gc)(_.withMaxDirectMemorySize(0.bytes)),
+        "maxDirectMemorySize has to be greater than 0"
+      )
+    }
+
+    val cfg32 = Settings.resolve(
+      NativeConfig.empty
+        .withTargetTriple("armv7-unknown-linux-gnueabihf")
+        .withGC(GC.helix)
+        .withGarbageCollectorConfig(_.withMaxDirectMemorySize(4.gb)),
+      _ => None
+    )
+    assertIssue(
+      cfg32,
+      "maxDirectMemorySize of 4g does not fit the address space of a 32-bit target"
+    )
+  }
 }

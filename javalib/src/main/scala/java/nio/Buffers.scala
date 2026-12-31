@@ -19,7 +19,7 @@ object ByteBuffer {
   @inline private def compareElems(x: Byte, y: Byte): Int =
     java.lang.Byte.compare(x, y)
 
-  def allocateDirect(capacity: Int): ByteBuffer = allocate(capacity)
+  def allocateDirect(capacity: Int): ByteBuffer = DirectMemory.allocate(capacity, 0)
 
   def wrap(array: Array[Byte], offset: Int, length: Int): ByteBuffer =
     HeapByteBuffer.wrap(array, 0, array.length, offset, length, false)
@@ -30,6 +30,18 @@ object ByteBuffer {
     // Extended API
   def wrapPointerByte(array: unsafe.Ptr[Byte], length: Int): ByteBuffer =
     PointerByteBuffer.wrap(array, length)
+
+  def allocateDirectAligned(capacity: Int, alignment: Int): ByteBuffer =
+    DirectMemory.allocate(capacity, alignment)
+
+  def freeDirect(buffer: ByteBuffer): Boolean =
+    DirectMemory.freeDirect(buffer)
+
+  def maxDirectMemory(): Long =
+    DirectMemory.maxDirectMemory()
+
+  def reservedDirectMemory(): Long =
+    DirectMemory.reservedDirectMemory()
 }
 
 abstract class ByteBuffer private[nio] (
@@ -340,7 +352,7 @@ abstract class ByteBuffer private[nio] (
   final def alignmentOffset(index: Int, unitSize: Int): Int = {
     require(index >= 0, "Index less then zero: " + index)
     require(unitSize >= 1 && (unitSize & (unitSize - 1)) == 0, "Unit size not a power of two: " + unitSize)
-    if(unitSize > 8 && !isDirect()) throw new UnsupportedOperationException("Unit size unsupported for non-direct buffers: " + unitSize)
+    if(unitSize > 1 && !isDirect()) throw new UnsupportedOperationException("Unit size unsupported for non-direct buffers: " + unitSize)
     ((this.address.toLong + index) & (unitSize -1)).toInt
   }
 

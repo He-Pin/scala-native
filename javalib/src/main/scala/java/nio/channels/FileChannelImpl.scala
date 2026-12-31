@@ -1,6 +1,7 @@
 package java.nio.channels
 
 import java.io.{File, FileDescriptor, IOException, InputStream, OutputStream}
+import java.lang.ref.Reference
 import java.nio.file.attribute.FileAttribute
 import java.nio.file.{
   AccessDeniedException, FileAlreadyExistsException, FileSystemException, Files,
@@ -523,15 +524,28 @@ private[java] final class FileChannelImpl(
       var totalRead = 0L
       while (i < number && !partialReadSeen) {
         val dst = buffers(start + i)
-        val len = dst.remaining()
+        val dstPos = dst.position()
+        val len = dst.limit() - dstPos
 
-        val bs = new Array[Byte](len)
         val n =
-          try readArray(bs, 0, len, intr = true)
-          catch { case _: AsynchronousCloseException if totalRead > 0 => 0 }
+          if (len == 0) 0
+          else if (dst.hasDirectAddress && !dst.isReadOnly()) {
+            val readN =
+              try readPointer(dst.address + dstPos, len, intr = true)
+              catch { case _: AsynchronousCloseException if totalRead > 0 => 0 }
+              finally Reference.reachabilityFence(dst)
+            if (readN > 0) dst.position(dstPos + readN)
+            readN
+          } else {
+            val bs = new Array[Byte](len)
+            val readN =
+              try readArray(bs, 0, len, intr = true)
+              catch { case _: AsynchronousCloseException if totalRead > 0 => 0 }
+            if (readN > 0) dst.put(bs, 0, readN)
+            readN
+          }
 
         if (n > 0) {
-          dst.put(bs, 0, n)
           totalRead += n
         }
 
@@ -546,10 +560,14 @@ private[java] final class FileChannelImpl(
   }
 
   private def readBuffer(dst: ByteBuffer): Int =
-    readIntoBuffer(dst)(readArray(_, _, _, intr = true))
+    readIntoBuffer(dst)(
+      readArray(_, _, _, intr = true),
+      readPointer(_, _, intr = true)
+    )
 
   private def readIntoBuffer(dst: ByteBuffer)(
-      readArray: (Array[Byte], Int, Int) => Int
+      readArray: (Array[Byte], Int, Int) => Int,
+      readPtr: (Ptr[Byte], Int) => Int
   ): Int = {
     if (dst.isReadOnly())
       throw new IllegalArgumentException("Read-only buffer")
@@ -557,7 +575,13 @@ private[java] final class FileChannelImpl(
     val dstPos = dst.position()
     val len = dst.limit() - dstPos
 
-    if (dst.hasArray()) {
+    if (dst.hasDirectAddress) {
+      val n =
+        try readPtr(dst.address + dstPos, len)
+        finally Reference.reachabilityFence(dst)
+      if (n > 0) dst.position(dstPos + n)
+      n
+    } else if (dst.hasArray()) {
       val n = readArray(dst.array(), dst.arrayOffset() + dstPos, len)
       if (n > 0) dst.position(dstPos + n)
       n
@@ -583,7 +607,10 @@ private[java] final class FileChannelImpl(
       atPosition(pos)(readBuffer(buffer))
     else
       leased(intr = true) {
-        readIntoBuffer(buffer)(preadArray(_, _, _, pos))
+        readIntoBuffer(buffer)(
+          preadArray(_, _, _, pos),
+          preadPointer(_, _, pos)
+        )
       }
 
   // Windows has no positional I/O on synchronous handles: seek, then restore.
@@ -606,6 +633,14 @@ private[java] final class FileChannelImpl(
     })
   }
 
+  private def preadPointer(buf: Ptr[Byte], count: Int, pos: Long): Int =
+    if (count == 0) 0
+    else unixRead(buf, count, pos, intr = true)
+
+  private def pwritePointer(buf: Ptr[Byte], count: Int, pos: Long): Int =
+    if (count == 0) 0
+    else unixWrite(buf, count, pos, intr = true)
+
   private def preadArray(
       buffer: Array[Byte],
       offset: Int,
@@ -613,7 +648,7 @@ private[java] final class FileChannelImpl(
       pos: Long
   ): Int =
     if (count == 0) 0
-    else unixRead(buffer.at(offset), count, pos, intr = true)
+    else preadPointer(buffer.at(offset), count, pos)
 
   private def pwriteArray(
       array: Array[Byte],
@@ -622,7 +657,7 @@ private[java] final class FileChannelImpl(
       pos: Long
   ): Int =
     if (count == 0) 0
-    else unixWrite(array.at(offset), count, pos, intr = true)
+    else pwritePointer(array.at(offset), count, pos)
 
   private def getFileName(orElse: => String = ""): String =
     file.fold(orElse)(_.toString())
@@ -642,9 +677,8 @@ private[java] final class FileChannelImpl(
   }
 
   // Precondition: the fd is leased.
-  private def readArray(
-      buffer: Array[Byte],
-      offset: Int,
+  private def readPointer(
+      buf: Ptr[Byte],
       count: Int,
       intr: Boolean
   ): Int = {
@@ -656,7 +690,7 @@ private[java] final class FileChannelImpl(
         var result = -1
         while (result < 0) {
           if (closing(intr)) throw new AsynchronousCloseException()
-          if (ReadFile(fd.handle, buffer.at(off), len.toUInt, readBytes, null))
+          if (ReadFile(fd.handle, buf + off, len.toUInt, readBytes, null))
             result = (!readBytes).toInt
           else {
             val error = ErrorHandlingApi.GetLastError()
@@ -673,21 +707,30 @@ private[java] final class FileChannelImpl(
       // but we are OK with less so we need to see what's available
       val avail = if (fileType == FILE_TYPE_PIPE) pipeAvailable() else count
       if (avail > 0) {
-        val readCount = readAll(offset, avail.min(count))
+        val readCount = readAll(0, avail.min(count))
         if (readCount == 0) -1 else readCount
       } else {
-        val readCount = readAll(offset, 1)
+        val readCount = readAll(0, 1)
         if (readCount == 0) -1 // EOF
         else {
           val toRead = if (count == 1) 0 else availableNow()
           if (toRead <= 0) 1
           else
-            try 1 + readAll(offset + 1, toRead.min(count - 1))
+            try 1 + readAll(1, toRead.min(count - 1))
             catch { case _: AsynchronousCloseException => 1 } // keep the byte
         }
       }
-    } else unixRead(buffer.at(offset), count, -1L, intr)
+    } else unixRead(buf, count, -1L, intr)
   }
+
+  private def readArray(
+      buffer: Array[Byte],
+      offset: Int,
+      count: Int,
+      intr: Boolean
+  ): Int =
+    if (count == 0) 0
+    else readPointer(buffer.at(offset), count, intr)
 
   // read, or pread if pos >= 0. Returns -1 at end of file.
   private def unixRead(
@@ -1065,15 +1108,13 @@ private[java] final class FileChannelImpl(
     }
 
   // Precondition: arguments checked, the fd is leased.
-  private def writeArray(
-      array: Array[Byte],
-      offset: Int,
+  private def writePointer(
+      buf: Ptr[Byte],
       count: Int,
       intr: Boolean
   ): Int =
     if (count == 0) 0
     else if (isWindows) {
-      val buf = array.at(offset) // no intermediate buffer
       val n = stackalloc[DWord]()
       // Loop until all is written or close() stops a channel operation.
       var written = 0
@@ -1102,7 +1143,16 @@ private[java] final class FileChannelImpl(
       }
       if (closed && written == 0) throw new AsynchronousCloseException()
       written
-    } else unixWrite(array.at(offset), count, -1L, intr)
+    } else unixWrite(buf, count, -1L, intr)
+
+  private def writeArray(
+      array: Array[Byte],
+      offset: Int,
+      count: Int,
+      intr: Boolean
+  ): Int =
+    if (count == 0) 0
+    else writePointer(array.at(offset), count, intr)
 
   // since all of Java packages can call this, be stricter with argument checks.
   private[java] def write(
@@ -1126,26 +1176,33 @@ private[java] final class FileChannelImpl(
   }
 
   private def writeByteBuffer(src: ByteBuffer): Int =
-    writeByteBuffer(src, writeArray(_, _, _, intr = true))
+    writeByteBuffer(
+      src,
+      writeArray(_, _, _, intr = true),
+      writePointer(_, _, intr = true)
+    )
 
   private def writeByteBuffer(
       src: ByteBuffer,
-      writeArray: (Array[Byte], Int, Int) => Int
+      writeArray: (Array[Byte], Int, Int) => Int,
+      writePtr: (Ptr[Byte], Int) => Int
   ): Int = {
     // Precondition: caller has ensured that channel is open and open for write
     val srcPos = src.position()
     val srcLim = src.limit()
     val nBytes = srcLim - srcPos // number of bytes in range.
 
-    val (arr, offset) = if (src.hasArray()) {
-      (src.array(), src.arrayOffset() + srcPos)
-    } else {
-      val ba = new Array[Byte](nBytes)
-      src.get(srcPos, ba, 0, nBytes) // src moves only by what is written
-      (ba, 0)
-    }
-
-    val nWritten = writeArray(arr, offset, nBytes)
+    val nWritten =
+      if (src.hasDirectAddress) {
+        try writePtr(src.address + srcPos, nBytes)
+        finally Reference.reachabilityFence(src)
+      } else if (src.hasArray()) {
+        writeArray(src.array(), src.arrayOffset() + srcPos, nBytes)
+      } else {
+        val ba = new Array[Byte](nBytes)
+        src.get(srcPos, ba, 0, nBytes) // src moves only by what is written
+        writeArray(ba, 0, nBytes)
+      }
 
     /* Advance the srcPos only by the number of bytes actually written.
      * This allows higher level callers to re-try partial writes
@@ -1216,7 +1273,11 @@ private[java] final class FileChannelImpl(
       atPosition(pos)(writeByteBuffer(src))
     else
       leased(intr = true) {
-        writeByteBuffer(src, pwriteArray(_, _, _, pos))
+        writeByteBuffer(
+          src,
+          pwriteArray(_, _, _, pos),
+          pwritePointer(_, _, pos)
+        )
       }
 
   // Write relative to current position (SEEK_CUR) or, for APPEND, SEEK_END.

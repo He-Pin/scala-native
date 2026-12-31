@@ -3132,6 +3132,76 @@ NOINLINE void test_precise_stack_boxed_ptr_pins_target(void) {
     HelixCollector_CollectFullSTW(&helixHeap, true, false);
     printf("PASS\n");
 }
+
+#define STATEPOINT_LEAF_BYTES 1024U
+
+// Leaves a pinned array in `*slot`, and nothing of it in the caller's frame.
+static NOINLINE uint32_t setupPinnedLeafArray(void **slot) {
+    void *array =
+        scalanative_GC_helix_alloc_array_1(byteArrayRtti, STATEPOINT_LEAF_BYTES);
+    assert(array != NULL);
+    memset((ArrayHeader *)array + 1, 0x5C, STATEPOINT_LEAF_BYTES);
+    assert(scalanative_GC_helix_pin_raw_ptr(array) == array);
+    *slot = array;
+    return HelixHeap_RegionIndex(&helixHeap, (uintptr_t)array);
+}
+
+static NOINLINE void checkPinnedLeafArray(void *const *slot) {
+    const uint8_t *bytes = (const uint8_t *)((ArrayHeader *)*slot + 1);
+    for (uint32_t i = 0; i < STATEPOINT_LEAF_BYTES; i++)
+        assert(bytes[i] == 0x5C);
+}
+
+// A Young collection may take back a pinned region without references once no
+// object in it is reachable. A precise slot is all that keeps this array.
+NOINLINE void test_precise_slot_keeps_pinned_leaf_region(void) {
+    printf("[Regression] A precise slot keeps a pinned leaf region... ");
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    const bool wasActive =
+        atomic_exchange(&helixHeap.youngLeafSegregationActive, true);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungLeafPool);
+
+    MutatorThread *self = currentMutatorThread;
+    HelixStackRootFrame *savedFrames = self->stackRootFrames;
+    // Not on the thread's stack, where the conservative scan would see it.
+    HelixStackRootFrame *frame =
+        (HelixStackRootFrame *)calloc(1U, sizeof(HelixStackRootFrame));
+    void **value = (void **)calloc(1U, sizeof(void *));
+    void **slots = (void **)calloc(1U, sizeof(void *));
+    assert(frame != NULL && value != NULL && slots != NULL);
+    slots[0] = value;
+    frame->prev = savedFrames;
+    frame->slots = slots;
+    frame->count = 1U;
+    self->stackRootFrames = frame;
+
+    HelixRegion *region = &helixHeap.regions[setupPinnedLeafArray(value)];
+    const uintptr_t mask = (uintptr_t)0x5A5AA5A55A5AA5A5ULL;
+    volatile uintptr_t masked = (uintptr_t)*value ^ mask;
+    assert(HelixRegion_HasFlag(region, HELIX_REGION_FLAG_LEAF));
+    for (int cycle = 0; cycle < 3; cycle++) {
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        scrubConservativeStackShadow();
+        HelixCollector_CollectYoung(&helixHeap, true);
+        assert(((uintptr_t)*value ^ mask) == masked);
+        assert(!HelixRegion_IsInactiveState(
+            (HelixRegionState)atomic_load(&region->state)));
+        assert(atomic_load(&region->permanentPinCount) == 1U);
+        checkPinnedLeafArray(value);
+    }
+
+    *value = NULL;
+    self->stackRootFrames = savedFrames;
+    free(slots);
+    free(value);
+    free(frame);
+    atomic_store(&helixHeap.youngLeafSegregationActive, wasActive);
+    scrubConservativeStackShadow();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    printf("PASS\n");
+}
 #endif
 
 #if defined(SCALANATIVE_MULTITHREADING_ENABLED)

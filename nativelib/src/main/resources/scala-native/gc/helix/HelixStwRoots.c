@@ -253,8 +253,12 @@ NO_SANITIZE void helix_scanSpecialConservativeRange(void *rawCtx, void *low,
                     atomic_load_explicit(&r->age, memory_order_relaxed);
                 uint32_t permPins = atomic_load_explicit(&r->permanentPinCount,
                                                          memory_order_relaxed);
+                bool isYoungLeafProbeable =
+                    HelixHeap_HasYoungPinProbeBitmap(heap) &&
+                    HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF);
                 if (!HelixPolicy_WillPinnedRegionTenureThisStw(
-                        false, rAge, ctx->pinnedTenureAge, permPins, false)) {
+                        false, rAge, ctx->pinnedTenureAge,
+                        isYoungLeafProbeable ? 0U : permPins, false)) {
                     ctx->hitYoungGen = true;
                     if (ctx->youngPinR0 == UINT32_MAX ||
                         ctx->youngPinR0 == rIdx) {
@@ -898,8 +902,12 @@ static inline bool helixReplayCachedYoungPinSlotSTW(HelixHeap *heap,
         uint8_t rAge = atomic_load_explicit(&r->age, memory_order_relaxed);
         uint32_t permPins =
             atomic_load_explicit(&r->permanentPinCount, memory_order_relaxed);
+        bool isYoungLeafProbeable =
+            HelixHeap_HasYoungPinProbeBitmap(heap) &&
+            HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF);
         if (HelixPolicy_WillPinnedRegionTenureThisStw(
-                false, rAge, pinnedTenureAge, permPins, false)) {
+                false, rAge, pinnedTenureAge,
+                isYoungLeafProbeable ? 0U : permPins, false)) {
             *slotRegId = UINT32_MAX;
         }
         return true;

@@ -20,6 +20,36 @@ object PointerBuffer {
    */
   def wrap(ptr: Ptr[Byte], size: Int): ByteBuffer =
     Intf.wrapPointerByte(ptr, size)
+
+  /** Allocates a zeroed off-heap direct [[java.nio.ByteBuffer ByteBuffer]]
+   *  aligned to `alignment` bytes (power of two, or `0` for automatic alignment
+   *  where buffers `>= pageSize` are OS page-aligned for `io_uring` /
+   *  `O_DIRECT`). Tracked against `MaxDirectMemorySize` and automatically freed
+   *  via `Cleaner` when unreachable unless released earlier with
+   *  [[freeDirect]].
+   */
+  def allocateDirectAligned(size: Int, alignment: Int): ByteBuffer =
+    Intf.allocateDirectAligned(size, alignment)
+
+  /** Deterministically and idempotently frees the off-heap backing memory of a
+   *  direct [[java.nio.ByteBuffer ByteBuffer]] allocated via
+   *  `ByteBuffer.allocateDirect` or [[allocateDirectAligned]], immediately
+   *  returning its quota to `MaxDirectMemorySize` without waiting for GC.
+   *
+   *  Unsafe contract: the caller must guarantee that neither `buffer` nor any
+   *  slice, duplicate, or typed view derived from it is accessed after this
+   *  call. Safe to invoke multiple times or concurrently with GC cleanup.
+   */
+  def freeDirect(buffer: ByteBuffer): Boolean =
+    Intf.freeDirect(buffer)
+
+  /** Effective maximum off-heap direct buffer memory limit in bytes. */
+  def maxDirectMemory(): Long =
+    Intf.maxDirectMemory()
+
+  /** Currently reserved off-heap direct buffer memory in bytes. */
+  def reservedDirectMemory(): Long =
+    Intf.reservedDirectMemory()
 }
 
 /** Additional operations on a [[java.nio.Buffer Buffer]] with interoperability

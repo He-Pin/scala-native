@@ -361,6 +361,54 @@ bool HelixPolicy_ShouldTriggerPermPinOldGC(
     uint32_t permPinOldNew, uint32_t baseDyn, uint32_t oldMinR,
     uint32_t consecutiveZeroReclaimOldGcs, bool oldGcActive);
 
+// =============================================================================
+// Off-Heap / Direct Buffer Pool External Memory Pressure Policy
+// =============================================================================
+// Pure overflow-free integer arithmetic (1:1 mirrored in Lean 4
+// `HelixPinRescue.lean`, TLA+ `HelixPinRescue.tla`, and 32/64-bit CBMC).
+// - Saturating delta accumulation over `[0, UINT64_MAX]` with UB-free handling
+//   of `INT64_MIN`.
+// - Anti-thrashing delta-watermark trigger (`externalBytes - baseline >=
+//   trigger`) with exponential backoff `2^min(zeroExtGcs, 4)` (`1x..16x`) so
+//   steady-state live direct buffer pools incur 0 extra Old GCs while leaking
+//   cleaner-backed direct buffers trigger proactive concurrent Old GC.
+#define HELIX_EXTERNAL_MEM_MIN_TRIGGER_BYTES ((uint64_t)4ULL << 20)
+#define HELIX_EXTERNAL_MEM_MAX_BACKOFF_SHIFT 4U
+
+uint64_t HelixPolicy_UpdateExternalMemoryBytes(uint64_t current, int64_t delta);
+
+uint64_t HelixPolicy_ComputeExternalMemoryTriggerBytes(
+    uint64_t committedBytes, uint64_t maxHeapBytes,
+    uint32_t consecutiveZeroExtOldGcs);
+
+bool HelixPolicy_ShouldTriggerExternalMemoryOldGC(
+    uint64_t externalBytes, uint64_t externalBaselineBytes,
+    uint64_t committedBytes, uint64_t maxHeapBytes, uint32_t committed,
+    uint32_t maxRegions, uint32_t oldMinR, uint32_t consecutiveZeroExtOldGcs,
+    bool oldGcActive);
+
+// Overflow-free direct buffer quota reservation check (`reserved + request <=
+// limit`) and automatic page-alignment selection (for `io_uring` / `O_DIRECT`
+// / chunk pools) verified bit-precisely in CBMC 32/64-bit and Lean 4.
+bool HelixPolicy_CanReserveDirectMemory(uint64_t reservedBytes,
+                                        uint64_t requestBytes,
+                                        uint64_t limitBytes);
+
+uint64_t HelixPolicy_SelectDirectBufferAlignment(uint64_t capacity,
+                                                 uint64_t pageSize,
+                                                 uint64_t requestedAlignment);
+
+// Demand-activated Young `LEAF` pool segregation with tight-heap headroom
+// guard: keeps pure-managed services with zero FFI pinning on a single unified
+// `activeYoungPool` (eliminating dual-pool active-region/TLAB fragmentation and
+// per-array `allocBitmap` release stores), and collapses back to the unified
+// pool when `freeR <= reserveR + max(4, 2 * max(1, activeStripes))` so
+// concurrent FFI + tight-heap RPC workloads never fragment their last free
+// regions into micro-Young-GC storms.
+bool HelixPolicy_ShouldUseYoungLeafPool(bool segregationActive, uint32_t freeR,
+                                        uint32_t reserveR,
+                                        uint32_t activeStripes);
+
 uint32_t HelixPolicy_ComputeStarvedNurseryCap(uint32_t committed,
                                               uint32_t activeStripes);
 

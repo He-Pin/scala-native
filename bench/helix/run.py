@@ -227,21 +227,23 @@ def check_binary_freshness(suites: list[str], args: argparse.Namespace) -> list[
         checks.append(("gameLoopHelix", _first_exec([game_dir / "gameLoopHelix"])))
     if "ceiling" in suites:
         ceil_wls = {w.strip() for w in args.ceiling_workloads.split(",") if w.strip()}
-        if "http4s" in ceil_wls and "http4s" not in suites:
+        checked_labels = {lbl for lbl, _ in checks}
+        if "http4s" in ceil_wls and "httpHelix" not in checked_labels:
             checks.append(("httpHelix", _first_exec([
+                Path(args.http4s_helix_bin) if args.http4s_helix_bin else None,
+                Path(os.environ["HELIX_SRV"]) if os.environ.get("HELIX_SRV") else None,
                 bench_dir / "httpHelix" / "target" / "scala-3.3.9" / "httphelix",
                 bench_dir / "httpHelix_bin",
-                stress_dir / "http4sGrpcHelix_r7",
             ])))
-        if "grpc" in ceil_wls and "grpc" not in suites:
+        if "grpc" in ceil_wls and "grpcHelix" not in checked_labels:
             checks.append(("grpcHelix", _first_exec([
+                Path(os.environ["HELIX_GRPC_BIN"]) if os.environ.get("HELIX_GRPC_BIN") else None,
                 stress_dir / "grpcHelix" / "target" / "scala-3.3.9" / "grpchelix",
-                stress_dir / "grpcHelix_r7",
             ])))
-        if "actor_vt" in ceil_wls and "actor_vt" not in suites:
+        if "actor_vt" in ceil_wls and "vtPingPongHelix" not in checked_labels:
             checks.append(("vtPingPongHelix", _first_exec([
+                Path(os.environ["HELIX_VT_BIN"]) if os.environ.get("HELIX_VT_BIN") else None,
                 actor_dir / "vtPingPongHelix",
-                stress_dir / "vtPingPongHelix_r7",
             ])))
 
     stale: list[str] = []
@@ -508,11 +510,15 @@ def summarize_dir(out_dir: Path) -> dict:
         rec_failed = [
             f"{r.get('workload')}:{r.get('tier')}"
             for r in rows
-            if (r.get("recovery") or {}).get("executed") and not (r.get("recovery") or {}).get("passed")
+            if not (r.get("recovery") or {}).get("passed")
         ]
         rec_stw_max = max(
             (float((r.get("recovery") or {}).get("stw_max_ms") or 0.0) for r in rows),
             default=0.0,
+        )
+        full_stw_total = sum(
+            sum(int(st.get("full_stw_count") or 0) for st in (r.get("steps") or []))
+            for r in rows
         )
         ceilings = {
             f"{r.get('workload')}:{r.get('tier')}": float(r.get("fine_ceiling_multiplier") or 0.0)
@@ -524,6 +530,7 @@ def summarize_dir(out_dir: Path) -> dict:
             "failed_cases": failed,
             "recovery_failed": rec_failed,
             "recovery_max_stw_ms": rec_stw_max,
+            "full_stw_total": full_stw_total,
             "ceilings_by_case": ceilings,
             "any_anomaly": bool(d.get("any_anomaly", False)),
         }
@@ -841,7 +848,7 @@ def write_summary_markdown(
         top_c = ", ".join(f"{k}={v:.1f}x" for k, v in list(c.get("ceilings_by_case", {}).items())[:4]) or f"{c['cases']} cases"
         errs = len(c.get("failed_cases", [])) + len(c.get("recovery_failed", []))
         lines.append(
-            f"| ceiling | {top_c} ({c['stage_sec']}s) | {c['recovery_max_stw_ms']:.3f}ms | - | 0 | {errs} | - |"
+            f"| ceiling | {top_c} ({c['stage_sec']}s) | {c['recovery_max_stw_ms']:.3f}ms | - | {c.get('full_stw_total', 0)} | {errs} | - |"
         )
     if "fuzz" in cur:
         c = cur["fuzz"]
@@ -1181,9 +1188,12 @@ def main() -> int:
             "--workloads", args.ceiling_workloads,
             "--stage-sec", str(args.ceiling_stage_sec),
             "--max-stw-ms", str(suite_stw_ms),
+            "--max-stw-p99-ms", str(suite_stw_ms),
             "--fail-on-anomaly",
             "--out", str(out_dir / "ceiling.json"),
         ]
+        if args.strict_freshness:
+            cmd.append("--strict-freshness")
         if args.ceiling_tiers:
             cmd += ["--tiers", args.ceiling_tiers]
         if args.ceiling_allow_short_stage:

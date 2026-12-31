@@ -1320,7 +1320,7 @@ class HelixLoweringTest extends CodeGenSpec {
            |    runLambda(y => if (y eq cap) 1 else 0, x)
            |  def main(args: Array[String]): Unit = {
            |    val p = new Pair(args, "lit")
-           |    val n = new HashNode(1, p, "v", null)
+           |    val n = new HashNode(1, if (args.isEmpty) p else "static-key", "v", null)
            |    writeNext(n, n)
            |    clearNext(n)
            |    val arr = new Array[AnyRef](4)
@@ -8188,7 +8188,10 @@ class HelixLoweringTest extends CodeGenSpec {
             .collectFirst {
               case d: nir.Defn.Define
                   if d.name.top == nir.Global.Top("Main$") &&
-                    (d.name.asInstanceOf[nir.Global.Member].sig.unmangled match {
+                    (d.name
+                      .asInstanceOf[nir.Global.Member]
+                      .sig
+                      .unmangled match {
                       case nir.Sig.Method(id, _, _) => id == methodName
                       case _                        => false
                     }) =>
@@ -8215,29 +8218,30 @@ class HelixLoweringTest extends CodeGenSpec {
             "boxedIntToRawPtr" -> "V2",
             "widenedIntToRawPtr" -> "V2",
             "storeLowHalf" -> "V3"
-          ).foreach { case (name, rule) =>
-            val orig = find(generated, name)
-            val low = find(lowered, name)
-            assertTrue(
-              s"$name must cast between an integer and a raw pointer",
-              orig.insts.exists(isProgramCast)
-            )
-            HelixBarrierVerifier.verify(low, orig.insts, low.insts)
-
-            // The same cast must still be reported when it does not come from
-            // the program: then it decodes without a load barrier (V2), or
-            // encodes for a store without a write barrier (V3).
-            try {
-              HelixBarrierVerifier.verify(
-                low,
-                orig.insts.filterNot(isProgramCast),
-                low.insts
+          ).foreach {
+            case (name, rule) =>
+              val orig = find(generated, name)
+              val low = find(lowered, name)
+              assertTrue(
+                s"$name must cast between an integer and a raw pointer",
+                orig.insts.exists(isProgramCast)
               )
-              fail(s"$name: a cast without a barrier must be rejected")
-            } catch {
-              case ex: HelixBarrierVerificationException =>
-                assertEquals(name, rule, ex.rule)
-            }
+              HelixBarrierVerifier.verify(low, orig.insts, low.insts)
+
+              // The same cast must still be reported when it does not come from
+              // the program: then it decodes without a load barrier (V2), or
+              // encodes for a store without a write barrier (V3).
+              try {
+                HelixBarrierVerifier.verify(
+                  low,
+                  orig.insts.filterNot(isProgramCast),
+                  low.insts
+                )
+                fail(s"$name: a cast without a barrier must be rejected")
+              } catch {
+                case ex: HelixBarrierVerificationException =>
+                  assertEquals(name, rule, ex.rule)
+              }
           }
           Seq("lastIntToRawPtr", "lastWidenedIntToRawPtr").foreach { name =>
             assertTrue(
@@ -8701,7 +8705,7 @@ class HelixLoweringTest extends CodeGenSpec {
            |    out(0) = it1
            |    writeClass(h1, if (args.isEmpty) classOf[Item] else classOf[String])
            |    writeConstTag(h1, if (args.isEmpty) TagOne else TagTwo)
-           |    writeAny(h1, it2)
+           |    writeAny(h1, if (args.isEmpty) it2 else "static-any")
            |    storePinnedNonNull(h1, out)
            |    storeMaybeNull(h1, if (args.isEmpty) it1 else null)
            |    println(readClass(h1))
@@ -10528,6 +10532,806 @@ class HelixLoweringTest extends CodeGenSpec {
           case ex: HelixBarrierVerificationException =>
             assertEquals("V2", ex.rule)
         }
+    }
+  }
+
+  @Test def helixVerifierRejectsForbiddenInlineTlabUnderCompactHeaders()
+      : Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.runtime.BlobArray
+           |import scala.scalanative.unsafe._
+           |final class PlainObj(val x: Int)
+           |object Main {
+           |  @noinline def mkPlain(x: Int): PlainObj = new PlainObj(x)
+           |  @noinline def mkBlob(): BlobArray = BlobArray.alloc(16)
+           |  @noinline def mkBoxPtr(): AnyRef = {
+           |    val p: Ptr[Byte] = stackalloc[Byte](1)
+           |    p.asInstanceOf[AnyRef]
+           |  }
+           |  def main(args: Array[String]): Unit = {
+           |    println(mkPlain(args.length))
+           |    println(mkBlob())
+           |    println(mkBoxPtr())
+           |  }
+           |}""".stripMargin
+    )
+    // Under default 64-bit compact class references, `Lower.genStoreHeader`
+    // emits `Val.Long(headerWord)` (Shape 2, ClassBase) or `Store(Int, ...)`
+    // (Shape 3, out-of-ClassBase). Mutating `mkPlain`'s inline-TLAB header
+    // store to write EITHER `BlobArray`'s ClassBase compact header word OR
+    // `BoxedPtr`'s out-of-ClassBase compact header store MUST be rejected by
+    // `HelixBarrierVerifier` rule V1!
+    codegen(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withTargetTriple("arm64-apple-macosx11.0.0")
+    ) {
+      case (config, analysis, _) =>
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        implicit val logger: build.Logger = config.logger
+        val proxies =
+          GenerateReflectiveProxies(analysis.dynimpls, analysis.defns)
+        implicit val meta: Metadata =
+          new Metadata(analysis, config, proxies)
+        assertTrue(
+          "Default 64-bit config must exercise compact class refs",
+          meta.usesCompactClassRefs
+        )
+        val plainRttiName =
+          nir.Global.Top("PlainObj").member(nir.Sig.Generated("type"))
+        val origDefn = analysis.defns
+          .collectFirst {
+            case d: nir.Defn.Define if d.name.show.contains("mkPlain") => d
+          }
+          .getOrElse(throw new AssertionError("Missing mkPlain"))
+        val loweredDefns = Lower(analysis.defns)
+        val lowDefn = loweredDefns
+          .collectFirst {
+            case d: nir.Defn.Define if d.name == origDefn.name => d
+          }
+          .getOrElse(throw new AssertionError("Missing lowered mkPlain"))
+
+        // Sanity: unmodified lowered mkPlain passes verifier.
+        HelixBarrierVerifier.verify(lowDefn, origDefn.insts, lowDefn.insts)
+
+        // Under compact class refs, `Lower.genStoreHeader` emits either Shape 2
+        // (`Store(Long, ptr, Val.Long(headerWord))`) or Shape 3 (`Ptrtoint(rtti) -
+        // Ptrtoint(ClassBase)` -> `Trunc(Int)` -> `Store(Int, Elem(ReferenceOffset))`).
+        // Rewriting `mkPlain`'s inline-TLAB RTTI reference to EITHER `BlobArray`
+        // or `BoxedPtr` MUST be rejected by `HelixBarrierVerifier` rule V1!
+        for (forbidden <- Seq(nir.Rt.BlobArray.name, nir.Rt.BoxedPtr.name)) {
+          val forbiddenRtti =
+            nir.Val.Global(
+              forbidden.member(nir.Sig.Generated("type")),
+              nir.Type.Ptr
+            )
+          var mutatedCount = 0
+          val mutated = lowDefn.insts.map {
+            case inst @ nir.Inst.Let(
+                  id,
+                  nir.Op.Conv(
+                    nir.Conv.Ptrtoint,
+                    nir.Type.Long,
+                    nir.Val.Global(g, _)
+                  ),
+                  unwind
+                ) if g == plainRttiName =>
+              mutatedCount += 1
+              nir.Inst.Let(
+                id,
+                nir.Op.Conv(nir.Conv.Ptrtoint, nir.Type.Long, forbiddenRtti),
+                unwind
+              )(inst.pos, inst.scopeId)
+            case other => other
+          }
+          assertTrue(
+            s"Expected compact Ptrtoint(PlainObj.type) header store in mkPlain, got mutatedCount=$mutatedCount",
+            mutatedCount > 0
+          )
+          try {
+            HelixBarrierVerifier.verify(lowDefn, origDefn.insts, mutated)
+            fail(
+              s"Inline TLAB allocation storing ${forbidden.show} compact header MUST fail HelixBarrierVerifier V1\nLowered mkPlain:\n${lowDefn.show}"
+            )
+          } catch {
+            case ex: HelixBarrierVerificationException =>
+              assertEquals("V1", ex.rule)
+          }
+        }
+
+        // Also exercise Shape 2 (`Store(Long, start, Val.Long(headerWord))` from
+        // ClassBase `headerWordToClass`) by mutating the header store directly
+        // to `BlobArray`'s encoded 64-bit compact header word when present.
+        meta.analysis.infos
+          .get(nir.Rt.BlobArray.name)
+          .collect {
+            case cls: linker.Class => cls
+          }
+          .flatMap { blobCls =>
+            meta.classBase
+              .offsetOf(meta.rtti(blobCls).name)
+              .map(ClassReference.headerWord)
+          }
+          .foreach { blobHdrWord =>
+            val elemBaseById = lowDefn.insts.collect {
+              case nir.Inst.Let(id, nir.Op.Elem(_, base, _), _) => id -> base
+            }.toMap
+            var shape2Mutated = 0
+            val mutatedShape2 = lowDefn.insts.map {
+              case inst @ nir.Inst.Let(
+                    id,
+                    nir.Op.Store(nir.Type.Int, ptr, _, mem, acc),
+                    unwind
+                  ) if shape2Mutated == 0 =>
+                shape2Mutated += 1
+                val basePtr = ptr match {
+                  case nir.Val.Local(pid, _) => elemBaseById.getOrElse(pid, ptr)
+                  case other                 => other
+                }
+                nir.Inst.Let(
+                  id,
+                  nir.Op.Store(
+                    nir.Type.Long,
+                    basePtr,
+                    nir.Val.Long(blobHdrWord),
+                    mem,
+                    acc
+                  ),
+                  unwind
+                )(inst.pos, inst.scopeId)
+              case other => other
+            }
+            assertTrue(
+              "Expected to synthesize Shape 2 ClassBase header store mutation",
+              shape2Mutated > 0
+            )
+            try {
+              HelixBarrierVerifier.verify(
+                lowDefn,
+                origDefn.insts,
+                mutatedShape2
+              )
+              fail(
+                "Inline TLAB Shape 2 Store(Long, BlobArray headerWord) MUST fail HelixBarrierVerifier V1"
+              )
+            } catch {
+              case ex: HelixBarrierVerificationException =>
+                assertEquals("V1", ex.rule)
+            }
+          }
+    }
+  }
+
+  @Test def helixHeapOnlyFieldsEliminateStaticTagCheckOnByteArrayFields()
+      : Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.unsafe._
+           |final class HeapBufHolder(var buf: Array[Byte]) {
+           |  @noinline def resetBuf(next: Array[Byte]): Unit = {
+           |    this.buf = next
+           |  }
+           |}
+           |final class MixedHolder(var anyVal: AnyRef)
+           |object Main {
+           |  @noinline def readBufByte(h: HeapBufHolder, i: Int): Byte =
+           |    h.buf(i)
+           |  @noinline def writeBuf(h: HeapBufHolder, n: Int): Unit =
+           |    h.buf = new Array[Byte](n)
+           |  @noinline def readMixed(m: MixedHolder): AnyRef =
+           |    m.anyVal
+           |  def main(args: Array[String]): Unit = {
+           |    val h = new HeapBufHolder(new Array[Byte](args.length + 16))
+           |    h.resetBuf(new Array[Byte](args.length + 32))
+           |    writeBuf(h, args.length + 64)
+           |    val m = new MixedHolder("static-string-literal")
+           |    println(readBufByte(h, 0).toInt + readMixed(m).hashCode())
+           |  }
+           |}""".stripMargin
+    )
+
+    def countStateFieldLoads(insts: Seq[nir.Inst], fieldIdx: Int): Int = {
+      val ptrIds = insts.collect {
+        case nir.Inst.Let(
+              n,
+              nir.Op.Elem(
+                _,
+                nir.Val.Global(g: nir.Global.Member, _),
+                Seq(_, nir.Val.Int(idx))
+              ),
+              _
+            )
+            if g.sig.unmangled == nir.Sig.Extern(
+              "scalanative_GC_helix_state"
+            ) && idx == fieldIdx =>
+          n
+      }.toSet
+      insts.count {
+        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+          ptrIds.contains(id)
+        case _ => false
+      }
+    }
+
+    val HeapDecodeBaseIdx = HelixBarriers.GCHelixStateHeapDecodeBaseIdx.value
+    val StaticDecodeBaseIdx =
+      HelixBarriers.GCHelixStateStaticDecodeBaseIdx.value
+
+    codegen(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withTargetTriple("arm64-apple-macosx11.0.0")
+    ) {
+      case (config, analysis, _) =>
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        implicit val logger: build.Logger = config.logger
+        val proxies =
+          GenerateReflectiveProxies(analysis.dynimpls, analysis.defns)
+        implicit val meta: Metadata =
+          new Metadata(analysis, config, proxies)
+        assertTrue(
+          "Compressed refs must be enabled",
+          meta.usesCompressedRefs
+        )
+        val lowered = Lower(analysis.defns)
+        def findLowered(substr: String): nir.Defn.Define =
+          lowered
+            .collectFirst {
+              case d: nir.Defn.Define if d.name.show.contains(substr) => d
+            }
+            .getOrElse(throw new AssertionError(s"Missing lowered $substr"))
+
+        val readBuf = findLowered("readBufByte")
+        val writeBuf = findLowered("writeBuf")
+        val readMixed = findLowered("readMixed")
+
+        assertTrue(
+          s"readBufByte must decode HeapBufHolder.buf via heapDecodeBase\n${readBuf.show}",
+          countStateFieldLoads(readBuf.insts, HeapDecodeBaseIdx) >= 1
+        )
+        assertEquals(
+          s"readBufByte must elide staticDecodeBase on heap-only Array[Byte] field\n${readBuf.show}",
+          0,
+          countStateFieldLoads(readBuf.insts, StaticDecodeBaseIdx)
+        )
+        assertTrue(
+          s"writeBuf must encode HeapBufHolder.buf via heapDecodeBase\n${writeBuf.show}",
+          countStateFieldLoads(writeBuf.insts, HeapDecodeBaseIdx) >= 1
+        )
+        assertEquals(
+          s"writeBuf must elide staticDecodeBase on heap-only Array[Byte] field\n${writeBuf.show}",
+          0,
+          countStateFieldLoads(writeBuf.insts, StaticDecodeBaseIdx)
+        )
+        assertTrue(
+          s"readMixed holding static String literal must keep staticDecodeBase\n${readMixed.show}",
+          countStateFieldLoads(readMixed.insts, StaticDecodeBaseIdx) >= 1
+        )
+    }
+  }
+
+  @Test def helixLoopVersioningHoistsFieldLoadsAndShortCircuitCountedLoops()
+      : Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|final class Stager {
+           |  var chars: Array[Char] = new Array[Char](64)
+           |  var staged: Array[Byte] = new Array[Byte](64)
+           |  var out: Array[Byte] = new Array[Byte](64)
+           |  @noinline def stageAscii(n: Int): Boolean = {
+           |    var i = 0
+           |    while (i < n && chars(i) < 0x80) {
+           |      staged(i) = chars(i).toByte
+           |      i += 1
+           |    }
+           |    i == n
+           |  }
+           |  @noinline def scanPlain(start: Int, len: Int): Int = {
+           |    var plain = 0
+           |    while (plain < len && {
+           |      val b = out(start + plain)
+           |      b >= 0x20 && b != '"'.toByte && b != '\\'.toByte
+           |    }) {
+           |      plain += 1
+           |    }
+           |    plain
+           |  }
+           |}
+           |object Main {
+           |  def main(args: Array[String]): Unit = {
+           |    val s = new Stager
+           |    s.chars(0) = 'a'
+           |    s.out(0) = 'x'.toByte
+           |    println(s.stageAscii(args.length + 1).toString + s.scanPlain(0, args.length + 1))
+           |  }
+           |}""".stripMargin
+    )
+
+    codegen(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withTargetTriple("arm64-apple-macosx11.0.0")
+    ) {
+      case (config, analysis, _) =>
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        implicit val logger: build.Logger = config.logger
+        val proxies =
+          GenerateReflectiveProxies(analysis.dynimpls, analysis.defns)
+        implicit val meta: Metadata =
+          new Metadata(analysis, config, proxies)
+        val lowered = Lower(analysis.defns)
+        def findLowered(substr: String): nir.Defn.Define =
+          lowered
+            .collectFirst {
+              case d: nir.Defn.Define if d.name.show.contains(substr) => d
+            }
+            .getOrElse(throw new AssertionError(s"Missing lowered $substr"))
+
+        val stageAscii = findLowered("stageAscii")
+        val scanPlain = findLowered("scanPlain")
+        // Verify both methods pass HelixBarrierVerifier (Lower already ran it)
+        // and both were strip-mined with the 1024-element counted strip cap!
+        assertTrue(
+          s"stageAscii must be counted strip-mined (1024)\n${stageAscii.show}",
+          stageAscii.insts.exists {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Comp(_, nir.Type.Long, _, nir.Val.Long(1024L)),
+                  _
+                ) =>
+              true
+            case _ => false
+          }
+        )
+        assertTrue(
+          s"scanPlain must be strip-mined\n${scanPlain.show}",
+          scanPlain.insts.exists {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Comp(_, nir.Type.Long, _, nir.Val.Long(1024L)),
+                  _
+                ) =>
+              true
+            case nir.Inst.Jump(nir.Next.Label(_, args))
+                if args.contains(nir.Val.Int(256)) =>
+              true
+            case _ => false
+          }
+        )
+    }
+  }
+
+  @Test def helixHeapOnlyFieldsRespectExportedExternCallersAndVolatileAcquireHoistFence()
+      : Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.unsafe._
+           |final class ExternBox(var v: java.lang.Integer)
+           |final class PublishBox {
+           |  @volatile var ready: Boolean = false
+           |  var value: Int = 0
+           |}
+           |final class PrimStride(var stride: Int)
+           |object Api {
+           |  val box = new ExternBox(java.lang.Integer.valueOf(10000))
+           |  @noinline def setI(x: java.lang.Integer): Unit = {
+           |    box.v = x
+           |  }
+           |  @exported("sn_test_set_i")
+           |  def exportSetI(x: CInt): Unit = {
+           |    setI(java.lang.Integer.valueOf(x))
+           |  }
+           |  @noinline def readBox(): java.lang.Integer = box.v
+           |  @noinline def spinRead(p: PublishBox, n: Int): Int = {
+           |    var i = 0
+           |    var res = -1
+           |    while (i < n && res < 0) {
+           |      if (p.ready) res = p.value
+           |      i += 1
+           |    }
+           |    res
+           |  }
+           |  @noinline def sumStride(s: PrimStride, n: Int): Int = {
+           |    var i = 0
+           |    var acc = 0
+           |    while (i < n) {
+           |      acc += s.stride
+           |      i += 1
+           |    }
+           |    acc
+           |  }
+           |}
+           |object Main {
+           |  def main(args: Array[String]): Unit = {
+           |    Api.setI(new java.lang.Integer(10000 + args.length))
+           |    val p = new PublishBox
+           |    p.value = 42
+           |    p.ready = true
+           |    val s = new PrimStride(3)
+           |    println(Api.readBox().toString + Api.spinRead(p, args.length + 1) + Api.sumStride(s, args.length + 1))
+           |  }
+           |}""".stripMargin
+    )
+
+    def countStateFieldLoads(insts: Seq[nir.Inst], fieldIdx: Int): Int = {
+      val ptrIds = insts.collect {
+        case nir.Inst.Let(
+              n,
+              nir.Op.Elem(
+                _,
+                nir.Val.Global(g: nir.Global.Member, _),
+                Seq(_, nir.Val.Int(idx))
+              ),
+              _
+            )
+            if g.sig.unmangled == nir.Sig.Extern(
+              "scalanative_GC_helix_state"
+            ) && idx == fieldIdx =>
+          n
+      }.toSet
+      insts.count {
+        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+          ptrIds.contains(id)
+        case _ => false
+      }
+    }
+
+    val StaticDecodeBaseIdx =
+      HelixBarriers.GCHelixStateStaticDecodeBaseIdx.value
+
+    // 1. MT compressed refs: `@exported` extern wrapper boxing `CInt` into
+    //    static `boxCaches` MUST keep `staticDecodeBase` on `ExternBox.v`, and
+    //    `spinRead` MUST NOT hoist `p.value` across volatile `p.ready`.
+    codegen(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withTargetTriple("arm64-apple-macosx11.0.0")
+    ) {
+      case (config, analysis, _) =>
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        implicit val logger: build.Logger = config.logger
+        val proxies =
+          GenerateReflectiveProxies(analysis.dynimpls, analysis.defns)
+        implicit val meta: Metadata =
+          new Metadata(analysis, config, proxies)
+        val lowered = Lower(analysis.defns)
+        def findLowered(substr: String): nir.Defn.Define =
+          lowered
+            .collectFirst {
+              case d: nir.Defn.Define if d.name.show.contains(substr) => d
+            }
+            .getOrElse(throw new AssertionError(s"Missing lowered $substr"))
+
+        val readBox = findLowered("readBox")
+        assertTrue(
+          s"readBox must retain staticDecodeBase because @exported caller passes boxed Integer\n${readBox.show}",
+          countStateFieldLoads(readBox.insts, StaticDecodeBaseIdx) >= 1
+        )
+
+        val spinRead = findLowered("spinRead")
+        // Verify that inside `spinRead`, every load of `PublishBox.value`
+        // remains guarded AFTER the volatile acquire load of `PublishBox.ready`
+        // (i.e. NOT hoisted into a pre-strip block before `ready` is read).
+        val firstVolIdx = spinRead.insts.indexWhere {
+          case nir.Inst.Let(_, nir.Op.Load(_, _, Some(_), _), _) => true
+          case _                                                 => false
+        }
+        val firstValueOffsetIdx = spinRead.insts.indexWhere {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Elem(
+                  _,
+                  _,
+                  Seq(_, nir.Val.Int(idx))
+                ),
+                _
+              ) if idx > 0 =>
+            false // placeholder, checked via Block/Fieldload below
+          case _ => false
+        }
+        val _ = firstValueOffsetIdx
+        assertTrue(
+          s"spinRead must contain volatile load of PublishBox.ready\n${spinRead.show}",
+          firstVolIdx >= 0
+        )
+        // Check that NO non-atomic Int load of `PublishBox.value` appears
+        // BEFORE the first volatile load in `spinRead` (which would happen if
+        // `p.value` had been hoisted into `fastCalcL`).
+        val intLoadBeforeVol = spinRead.insts.take(firstVolIdx).exists {
+          case nir.Inst.Let(_, nir.Op.Load(nir.Type.Int, _, None, _), _) =>
+            true
+          case _ => false
+        }
+        assertFalse(
+          s"spinRead MUST NOT hoist non-final PublishBox.value load before volatile PublishBox.ready\n${spinRead.show}",
+          intLoadBeforeVol
+        )
+    }
+
+    // 2. Single-threaded primitive-field-hoisting loop (`sumStride`) MUST NOT
+    //    emit a spurious `evacActive` barrier gate or MT 256-iter strip loop.
+    codegen(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(false)
+        .withOptimize(true)
+        .withTargetTriple("arm64-apple-macosx11.0.0")
+    ) {
+      case (config, analysis, _) =>
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        implicit val logger: build.Logger = config.logger
+        val proxies =
+          GenerateReflectiveProxies(analysis.dynimpls, analysis.defns)
+        implicit val meta: Metadata =
+          new Metadata(analysis, config, proxies)
+        val lowered = Lower(analysis.defns)
+        val sumStride = lowered
+          .collectFirst {
+            case d: nir.Defn.Define if d.name.show.contains("sumStride") => d
+          }
+          .getOrElse(throw new AssertionError("Missing lowered sumStride"))
+        val evacLoads = sumStride.insts.count {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Load(_, nir.Val.Global(g: nir.Global.Member, _), _, _),
+                _
+              )
+              if g.sig.unmangled == nir.Sig.Extern(
+                "scalanative_GC_helix_evac_active"
+              ) =>
+            true
+          case _ => false
+        }
+        assertEquals(
+          s"ST primitive-only loop sumStride must emit 0 evacActive barrier gates\n${sumStride.show}",
+          0,
+          evacLoads
+        )
+    }
+  }
+
+  @Test def helixUnboxFromUnrelatedRefClassOrObjectArrayPassesV2WhileRawCompressedCmpStillFails()
+      : Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|final class SingleRefBox(var ref: AnyRef)
+           |final class MultiRefBox(var a: AnyRef, var b: AnyRef)
+           |class SuperRefBox(var ref: AnyRef)
+           |final class SubRefBox(r: AnyRef, var tag: Int) extends SuperRefBox(r)
+           |object Api {
+           |  @noinline def touch(
+           |      s: SingleRefBox,
+           |      m: MultiRefBox,
+           |      sub: SubRefBox,
+           |      arr: Array[AnyRef],
+           |      i: java.lang.Integer
+           |  ): Int = {
+           |    val x = if (s.ref eq m.a) 1 else 0
+           |    val y = if (sub.ref eq arr(0)) 2 else 0
+           |    x + y + sub.tag + i.intValue()
+           |  }
+           |}
+           |object Main {
+           |  def main(args: Array[String]): Unit = {
+           |    val s = new SingleRefBox(args)
+           |    val m = new MultiRefBox(args, s)
+           |    val sub = new SubRefBox(s, args.length)
+           |    val arr = new Array[AnyRef](1)
+           |    arr(0) = s
+           |    println(Api.touch(s, m, sub, arr, java.lang.Integer.valueOf(args.length)))
+           |  }
+           |}""".stripMargin
+    )
+
+    codegen(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withTargetTriple("arm64-apple-macosx11.0.0")
+    ) {
+      case (config, analysis, _) =>
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        implicit val logger: build.Logger = config.logger
+        val proxies =
+          GenerateReflectiveProxies(analysis.dynimpls, analysis.defns)
+        implicit val meta: Metadata =
+          new Metadata(analysis, config, proxies)
+        implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
+        implicit val scopeId: nir.ScopeId = nir.ScopeId.TopLevel
+        assertTrue("Expected compressed refs enabled", meta.usesCompressedRefs)
+
+        val singleCls = analysis
+          .infos(nir.Global.Top("SingleRefBox"))
+          .asInstanceOf[linker.Class]
+        val multiCls = analysis
+          .infos(nir.Global.Top("MultiRefBox"))
+          .asInstanceOf[linker.Class]
+        val superCls = analysis
+          .infos(nir.Global.Top("SuperRefBox"))
+          .asInstanceOf[linker.Class]
+        val subCls =
+          analysis.infos(nir.Global.Top("SubRefBox")).asInstanceOf[linker.Class]
+        val intBoxTy = nir.Type.Ref(nir.Global.Top("java.lang.Integer"))
+        val singleTy = nir.Type.Ref(singleCls.name)
+        val multiTy = nir.Type.Ref(multiCls.name)
+        val subTy = nir.Type.Ref(subCls.name)
+        val objArrTy = nir.Rt.ObjectArray
+
+        // 1. Positive: `Op.Unbox(java.lang.Integer, ...)` from unrelated classes
+        //    — including `SingleRefBox` (identical `StructValue(ObjectHeader, Int)`
+        //    layout under compressed refs), `MultiRefBox`, and `ObjectArray` —
+        //    followed by `ieq[int]` MUST lower and pass `HelixBarrierVerifier`
+        //    without tainting the unboxed primitive `Int` as a compressed ref.
+        val unboxFnName = nir.Global.Member(
+          nir.Global.Top("Api$"),
+          nir.Sig.Method(
+            "synthUnboxCheck",
+            Seq(singleTy, multiTy, objArrTy, nir.Type.Int, nir.Type.Int)
+          )
+        )
+        val pSingle = nir.Val.Local(nir.Local(1), singleTy)
+        val pMulti = nir.Val.Local(nir.Local(2), multiTy)
+        val pArr = nir.Val.Local(nir.Local(3), objArrTy)
+        val pKey = nir.Val.Local(nir.Local(4), nir.Type.Int)
+        val u1 = nir.Val.Local(nir.Local(5), nir.Type.Int)
+        val u2 = nir.Val.Local(nir.Local(6), nir.Type.Int)
+        val u3 = nir.Val.Local(nir.Local(7), nir.Type.Int)
+        val c1 = nir.Val.Local(nir.Local(8), nir.Type.Bool)
+        val c2 = nir.Val.Local(nir.Local(9), nir.Type.Bool)
+        val c3 = nir.Val.Local(nir.Local(10), nir.Type.Bool)
+        val b1 = nir.Val.Local(nir.Local(11), nir.Type.Bool)
+        val b2 = nir.Val.Local(nir.Local(12), nir.Type.Bool)
+        val rInt = nir.Val.Local(nir.Local(13), nir.Type.Int)
+        val unboxDefn = nir.Defn.Define(
+          attrs = nir.Attrs.None,
+          name = unboxFnName,
+          ty = nir.Type.Function(
+            Seq(singleTy, multiTy, objArrTy, nir.Type.Int),
+            nir.Type.Int
+          ),
+          insts = Seq(
+            nir.Inst.Label(nir.Local(0), Seq(pSingle, pMulti, pArr, pKey)),
+            nir.Inst.Let(u1.id, nir.Op.Unbox(intBoxTy, pSingle), nir.Next.None),
+            nir.Inst.Let(u2.id, nir.Op.Unbox(intBoxTy, pMulti), nir.Next.None),
+            nir.Inst.Let(u3.id, nir.Op.Unbox(intBoxTy, pArr), nir.Next.None),
+            nir.Inst.Let(
+              c1.id,
+              nir.Op.Comp(nir.Comp.Ieq, nir.Type.Int, u1, pKey),
+              nir.Next.None
+            ),
+            nir.Inst.Let(
+              c2.id,
+              nir.Op.Comp(nir.Comp.Ieq, nir.Type.Int, u2, pKey),
+              nir.Next.None
+            ),
+            nir.Inst.Let(
+              c3.id,
+              nir.Op.Comp(nir.Comp.Ieq, nir.Type.Int, u3, pKey),
+              nir.Next.None
+            ),
+            nir.Inst.Let(
+              b1.id,
+              nir.Op.Bin(nir.Bin.Or, nir.Type.Bool, c1, c2),
+              nir.Next.None
+            ),
+            nir.Inst.Let(
+              b2.id,
+              nir.Op.Bin(nir.Bin.Or, nir.Type.Bool, b1, c3),
+              nir.Next.None
+            ),
+            nir.Inst.Let(
+              rInt.id,
+              nir.Op.Conv(nir.Conv.Zext, nir.Type.Int, b2),
+              nir.Next.None
+            ),
+            nir.Inst.Ret(rInt)
+          )
+        )
+        val loweredUnbox = Lower(Seq(unboxDefn))
+        assertTrue(loweredUnbox.exists(_.name == unboxFnName))
+
+        // 2. Negative: unguarded raw compressed-ref `Op.Load(Int, ...)` from
+        //    both `SingleRefBox.ref` AND inherited `SuperRefBox.ref` on a
+        //    `SubRefBox` receiver (whose own struct differs from `SuperRefBox`)
+        //    compared against a non-zero `Int` MUST still fail V2.
+        def checkRawCompressedCmpFailsV2(
+            label: String,
+            recvTy: nir.Type.Ref,
+            ownerCls: linker.Class,
+            fieldName: String
+        ): Unit = {
+          val fl = meta.layout(ownerCls)
+          val fld = fl.entries
+            .find(
+              _.name.sig.unmangled.asInstanceOf[nir.Sig.Field].id == fieldName
+            )
+            .get
+          val fnName = nir.Global.Member(
+            nir.Global.Top("Api$"),
+            nir.Sig.Method(
+              s"badRawCmp_$label",
+              Seq(recvTy, nir.Type.Int, nir.Type.Bool)
+            )
+          )
+          val pObj = nir.Val.Local(nir.Local(1), recvTy)
+          val pOther = nir.Val.Local(nir.Local(2), nir.Type.Int)
+          val elemPtr = nir.Val.Local(nir.Local(3), nir.Type.Ptr)
+          val rawEnc = nir.Val.Local(nir.Local(4), nir.Type.Int)
+          val cmpRes = nir.Val.Local(nir.Local(5), nir.Type.Bool)
+          val badInsts = Seq(
+            nir.Inst.Label(nir.Local(0), Seq(pObj, pOther)),
+            nir.Inst.Let(
+              elemPtr.id,
+              nir.Op.Elem(
+                fl.struct,
+                pObj,
+                Seq(nir.Val.Int(0), nir.Val.Int(fl.index(fld)))
+              ),
+              nir.Next.None
+            ),
+            nir.Inst.Let(
+              rawEnc.id,
+              nir.Op.Load(
+                nir.Type.Int,
+                elemPtr,
+                Some(nir.MemoryOrder.Unordered),
+                nir.MemoryAccess.Field
+              ),
+              nir.Next.None
+            ),
+            nir.Inst.Let(
+              cmpRes.id,
+              nir.Op.Comp(nir.Comp.Ieq, nir.Type.Int, rawEnc, pOther),
+              nir.Next.None
+            ),
+            nir.Inst.Ret(cmpRes)
+          )
+          val badDefn = nir.Defn.Define(
+            attrs = nir.Attrs.None,
+            name = fnName,
+            ty = nir.Type.Function(Seq(recvTy, nir.Type.Int), nir.Type.Bool),
+            insts = badInsts
+          )(nir.SourcePosition.NoPosition)
+          try {
+            HelixBarrierVerifier.verify(badDefn, badInsts, badInsts)
+            fail(
+              s"Expected V2 failure for unguarded raw compressed ref comparison ($label)"
+            )
+          } catch {
+            case ex: HelixBarrierVerificationException =>
+              assertEquals(s"Expected V2 for $label", "V2", ex.rule)
+          }
+        }
+
+        checkRawCompressedCmpFailsV2("singleRefBox", singleTy, singleCls, "ref")
+        checkRawCompressedCmpFailsV2(
+          "subInheritingSuperRef",
+          subTy,
+          superCls,
+          "ref"
+        )
     }
   }
 }

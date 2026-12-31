@@ -23,7 +23,8 @@ private[nio] object GenPointerBufferView {
         initialPosition: Int,
         initialLimit: Int,
         readOnly: Boolean,
-        isBigEndian: Boolean
+        isBigEndian: Boolean,
+        owner: AnyRef
     ): BufferType
   }
 
@@ -43,7 +44,8 @@ private[nio] object GenPointerBufferView {
       0,
       viewCapacity,
       byteBuffer.isReadOnly(),
-      byteBuffer.isBigEndian
+      byteBuffer.isBigEndian,
+      byteBuffer._owner
     )
   }
 }
@@ -68,7 +70,8 @@ private[nio] final class GenPointerBufferView[B <: Buffer](val self: B)
       0,
       newCapacity,
       isReadOnly(),
-      isBigEndian
+      isBigEndian,
+      _owner
     )
   }
 
@@ -86,7 +89,8 @@ private[nio] final class GenPointerBufferView[B <: Buffer](val self: B)
       0,
       newCapacity,
       isReadOnly(),
-      isBigEndian
+      isBigEndian,
+      _owner
     )
   }
 
@@ -101,7 +105,8 @@ private[nio] final class GenPointerBufferView[B <: Buffer](val self: B)
       position(),
       limit(),
       isReadOnly(),
-      isBigEndian
+      isBigEndian,
+      _owner
     )
     result._mark = _mark
     result
@@ -118,7 +123,8 @@ private[nio] final class GenPointerBufferView[B <: Buffer](val self: B)
       position(),
       limit(),
       true,
-      isBigEndian
+      isBigEndian,
+      _owner
     )
     result._mark = _mark
     result
