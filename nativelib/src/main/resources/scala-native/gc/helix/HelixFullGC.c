@@ -1610,7 +1610,8 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                                       HelixHeap_CommittedGranules(heap));
     }
     HelixHeap_TryShrinkTail(heap);
-    if (HelixHeap_CommittedRegions(heap) < 64U) {
+    if (HelixPolicy_CompactScaleRegions(HelixHeap_CommittedRegions(heap),
+                                        heap->regionSize) < 64U) {
         uint8_t minAge = (heap->maxPromotionAge < (uint8_t)HELIX_PROMOTION_AGE)
                              ? heap->maxPromotionAge
                              : (uint8_t)HELIX_PROMOTION_AGE;

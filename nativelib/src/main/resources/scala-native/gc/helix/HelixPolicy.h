@@ -448,6 +448,18 @@ bool HelixPolicy_ShouldUseYoungLeafPool(bool segregationActive, uint32_t freeR,
 bool HelixPolicy_ShouldAllocateYoungEagerLeaf(bool isLeaf, bool isMutatorAlloc,
                                               bool oldGcActive, bool isEpsilon,
                                               uint32_t cooldownOldGcs);
+// Committed regions for the policies that treat a heap of fewer than 64
+// regions as compact. A 32 MiB heap has 64 regions of 512 KiB but only 32
+// regions of 1 MiB, and must not lose dynamic tenuring for that reason.
+static inline uint32_t HelixPolicy_CompactScaleRegions(uint32_t committed,
+                                                       size_t regionSize) {
+    if (committed >= 32U && committed < 64U &&
+        (uint64_t)committed * (uint64_t)regionSize >= (32ULL << 20)) {
+        return 64U;
+    }
+    return committed;
+}
+
 uint8_t HelixPolicy_ComputeYoungEagerLeafTenureAge(uint8_t curTenuring,
                                                    uint32_t eagerSurvPermille,
                                                    uint32_t committedRegions);

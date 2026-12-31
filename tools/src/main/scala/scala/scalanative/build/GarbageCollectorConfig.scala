@@ -62,7 +62,7 @@ sealed trait GarbageCollectorConfig {
    *
    *  Supported by: Helix
    *
-   *  Default: chosen adaptively by Helix GC based on max heap size
+   *  Default: chosen adaptively by Helix GC based on initial and max heap size
    */
   def regionSize: Option[MemorySize]
 

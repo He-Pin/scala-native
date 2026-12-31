@@ -59,6 +59,15 @@ uint32_t HelixPolicy_ChooseRegionShiftEx(size_t minHeapBytes,
         size_t avgHeapBytes = (minHeapBytes >> 1) + (maxHeapBytes >> 1);
         targetBytes = avgHeapBytes >> HELIX_TARGET_REGION_COUNT_SHIFT;
         size_t initialCap = minHeapBytes >> HELIX_MIN_INITIAL_REGIONS_SHIFT;
+        // A reference array above half a region is allocated straight into an
+        // Old space. After its death it still keeps the young objects it
+        // points at alive until the next Old GC. With 512 KiB regions that
+        // already happens to a hash table above 256 KiB, so a 32 MiB initial
+        // heap starts with 32 regions of 1 MiB instead of 64 smaller ones.
+        if (minHeapBytes >= HELIX_LARGE_INITIAL_REGION_MIN_HEAP &&
+            initialCap < HELIX_LARGE_INITIAL_REGION_BYTES) {
+            initialCap = HELIX_LARGE_INITIAL_REGION_BYTES;
+        }
         if (initialCap > 0U && targetBytes > initialCap) {
             targetBytes = initialCap;
         }
@@ -88,7 +97,7 @@ uint32_t HelixPolicy_ChooseRegionShiftEx(size_t minHeapBytes,
         // >= 4 MiB @ 32G, >= 8 MiB @ 64G, >= 16 MiB @ 128G, capped at 128 MiB)
         // so server workloads retain 2 MiB+ THP-aligned regions and <= 8,192
         // STW region walks, while small-initial CLIs (32-64 MiB on large-RAM
-        // hosts) preserve >= 64 initial regions with zero quantization waste.
+        // hosts) keep 1 MiB regions and >= 32 of them initially.
         if (((uint64_t)maxHeapBytes >> 30) >= 16ULL &&
             minHeapBytes >= ((size_t)128U << 20)) {
             size_t largeFloor = maxHeapBytes >> 13;
