@@ -563,11 +563,22 @@ private[codegen] abstract class AbstractCodeGen(
         HelixStatepointGate.AllocClassBaseAttr,
         mangled(ClassReference.BaseName)
       )
-      if (isArrayAlloc)
+      if (isArrayAlloc) {
         fn += ir.Attribute.Str(
           HelixStatepointGate.AllocPinnedClassAttr,
           mangled(nir.Rt.BlobArray.name.member(nir.Sig.Generated("type")))
         )
+        fn += ir.Attribute.Str(
+          HelixStatepointGate.AllocLeafClassesAttr,
+          HelixStatepointGate.leafArrayClasses
+            .map(name => mangled(name.member(nir.Sig.Generated("type"))))
+            .mkString(",")
+        )
+        fn += ir.Attribute.Str(
+          HelixStatepointGate.AllocLeafBytesAttr,
+          AllocationFastPath.HelixYoungLeafMinBytes.toString
+        )
+      }
       if (meta.analysis.usesMultiShotContinuations)
         fn += ir.Attribute.Str(HelixStatepointGate.AllocCodeRunsAgainAttr, "")
     }

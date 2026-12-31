@@ -254,6 +254,76 @@ body allocs two | awk '/^  br / { branched = 1 } / = alloca / { if (branched) ba
 echo "PASS: allocations_bump_inline"
 
 # ---------------------------------------------------------------------------
+# Arrays without references go to the buffer of the thread only below the size
+# from which on the runtime keeps them apart: 504 bytes with a limit of 512.
+# ---------------------------------------------------------------------------
+LEAF='"helix-alloc-leaf-bytes"="512" "helix-alloc-leaf-classes"="unknown,ints"'
+# `leaf_module <name> <attributes>`
+leaf_module() {
+  {
+    cat << EOF2
+target triple = "x86_64-unknown-linux-gnu"
+@class_base = global [8 x i64] zeroinitializer
+@refs = alias i64, getelementptr (i8, ptr @class_base, i64 24)
+@ints = alias i64, getelementptr (i8, ptr @class_base, i64 32)
+declare ptr @scalanative_GC_alloc_array(ptr, i64, i64) $ATTRS $PINNED $2
+EOF2
+    # The name, the parameters, the class, the length and the element size.
+    while IFS='|' read -r name params class length stride; do
+      echo "define ptr addrspace(1) @$name($params) gc \"statepoint-example\" {"
+      echo "  %x = call ptr addrspace(1) @scalanative_GC_alloc_array(ptr $class, i64 $length, i64 $stride)"
+      echo '  ret ptr addrspace(1) %x'
+      echo '}'
+    done << 'EOF2'
+below|i64 %n|@ints|61|8
+at|i64 %n|@ints|62|8
+rounded_up|i64 %n|@ints|489|1
+at_place|i64 %n|getelementptr (i8, ptr @class_base, i64 32)|62|8
+refs_at|i64 %n|@refs|62|8
+any_longs|i64 %n|@ints|%n|8
+any_bytes|i64 %n|@ints|%n|1
+any_refs|i64 %n|@refs|%n|8
+any_class|ptr %c, i64 %n|%c|%n|8
+EOF2
+  } > "$WORK_DIR/$1.ll"
+}
+# `longest <module> <function>`: the length that a function compares with.
+longest() {
+  body "$1" "$2" |
+    sed -n 's/.*icmp ul[te] i64 .*, \([0-9]*\)$/\1/p' | sort -n | tail -1
+}
+leaf_module leaf "$LEAF"
+rewrite leaf 'default<O0>'
+for f in below refs_at any_longs any_bytes any_refs any_class; do
+  body leaf $f | grep -q 'thread_now' || fail "leaf: @$f stayed a call"
+done
+for f in at rounded_up at_place; do
+  if body leaf $f | grep -q 'thread_now'; then
+    fail "leaf: @$f takes an array that the runtime keeps apart"
+  fi
+done
+for expected in any_longs:61 any_bytes:488 any_refs:8192 any_class:61; do
+  GOT=$(longest leaf "${expected%:*}")
+  [ "$GOT" = "${expected#*:}" ] ||
+    fail "leaf: @${expected%:*} takes up to '$GOT' elements"
+done
+# No limit without the attributes, no inline arrays with half of them or with
+# a limit that makes no sense.
+leaf_module leaf_none ''
+rewrite leaf_none 'default<O0>'
+[ "$(bumps leaf_none)" = 9 ] ||
+  fail "leaf_none: expected 9 inline allocations, got $(bumps leaf_none)"
+[ "$(longest leaf_none any_longs)" = 8192 ] || fail "leaf_none: has a limit"
+for limit in none 510 x 24; do
+  attrs=$(echo "$LEAF" | sed "s/512/$limit/")
+  [ $limit != none ] || attrs='"helix-alloc-leaf-bytes"="512"'
+  leaf_module leaf_bad "$attrs"
+  rewrite leaf_bad 'default<O0>'
+  [ "$(bumps leaf_bad)" = 0 ] || fail "leaf_bad $attrs: arrays were inlined"
+done
+echo "PASS: arrays_without_references"
+
+# ---------------------------------------------------------------------------
 # A build without threads reads a plain variable.
 # ---------------------------------------------------------------------------
 sed 's/"helix-alloc-thread-kind"="tls"/"helix-alloc-thread-kind"="global"/' \

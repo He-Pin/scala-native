@@ -272,6 +272,26 @@ private[scalanative] object HelixStatepointGate {
    */
   final val AllocPinnedClassAttr = "helix-alloc-pinned-class"
 
+  /** String attribute that names the classes of arrays without references,
+   *  with a comma in between, on the declaration of
+   *  `scalanative_GC_alloc_array`, see `AllocLeafBytesAttr`.
+   */
+  final val AllocLeafClassesAttr = "helix-alloc-leaf-classes"
+
+  /** String attribute that gives the size from which on the runtime keeps the
+   *  arrays of `AllocLeafClassesAttr` apart from other objects, on the
+   *  declaration of `scalanative_GC_alloc_array`. The plugin leaves those to
+   *  the runtime.
+   */
+  final val AllocLeafBytesAttr = "helix-alloc-leaf-bytes"
+
+  /** The classes for `AllocLeafClassesAttr`, in a fixed order. Instances of
+   *  `BlobArray` never go to the buffer of the thread anyway.
+   */
+  val leafArrayClasses: Seq[nir.Global.Top] =
+    nir.Type.typeToArray.values.filterNot(_ == nir.Rt.ObjectArray.name).toSeq
+      .sortBy(_.id)
+
   /** String attribute on the declarations of `scalanative_GC_alloc_small` and
    *  `scalanative_GC_alloc_array` in programs that can resume a continuation
    *  more than once. A call may then return again, to an object whose fields

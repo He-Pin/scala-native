@@ -66,6 +66,10 @@ public:
   static constexpr const char *kClassBaseAttr = "helix-alloc-class-base";
   // The class of byte arrays that never go to the buffer of the thread.
   static constexpr const char *kPinnedClassAttr = "helix-alloc-pinned-class";
+  // The classes of arrays without references, with a comma in between.
+  static constexpr const char *kLeafClassesAttr = "helix-alloc-leaf-classes";
+  // From this size on the runtime keeps such arrays apart from other objects.
+  static constexpr const char *kLeafBytesAttr = "helix-alloc-leaf-bytes";
 
   explicit AllocInliner(llvm::Module &M) : M(M), Ctx(M.getContext()) {}
 
@@ -97,6 +101,10 @@ private:
   llvm::GlobalValue *ClassBase = nullptr;
   // Null in a module that does not know the class.
   llvm::GlobalValue *PinnedClass = nullptr;
+  // Those the module knows.
+  llvm::SmallVector<llvm::GlobalValue *, 8> LeafClasses;
+  // Zero if the runtime does not keep their arrays apart.
+  uint64_t LeafBytes = 0;
   bool IsTls = false;
   // Loads the thread-local at a constant offset from the thread register.
   const char *ReadThread = nullptr;
@@ -150,6 +158,7 @@ private:
       llvm::Attribute Pinned = Alloc.getFnAttribute(kPinnedClassAttr);
       if (!Pinned.isStringAttribute()) return false;
       PinnedClass = M.getNamedValue(Pinned.getValueAsString());
+      if (!findLeafLimit(Alloc)) return false;
     }
     IsTls = Kind.getValueAsString() == "tls";
     if (!IsTls && Kind.getValueAsString() != "global") return false;
@@ -173,6 +182,26 @@ private:
       Thread = GV;
     }
     return Thread->isThreadLocal() == IsTls;
+  }
+
+  // Fails for a limit that leaves no room for an array.
+  bool findLeafLimit(const llvm::Function &Alloc) {
+    llvm::Attribute Bytes = Alloc.getFnAttribute(kLeafBytesAttr);
+    if (!Bytes.isStringAttribute()) return true;
+    llvm::Attribute Classes = Alloc.getFnAttribute(kLeafClassesAttr);
+    if (!Classes.isStringAttribute() ||
+        Bytes.getValueAsString().getAsInteger(10, LeafBytes) ||
+        LeafBytes % kObjectAlignment != 0 ||
+        LeafBytes < kArrayHeaderSize + 2 * kObjectAlignment) {
+      return false;
+    }
+    llvm::SmallVector<llvm::StringRef, 8> Names;
+    Classes.getValueAsString().split(Names, ',');
+    for (llvm::StringRef Name : Names) {
+      if (llvm::GlobalValue *Class = M.getNamedValue(Name))
+        LeafClasses.push_back(Class);
+    }
+    return true;
   }
 
   static bool inlinesInto(const llvm::CallBase &CB) {
@@ -203,33 +232,55 @@ private:
   // The length may be a variable, the element size is part of the code.
   bool isSmallArray(const llvm::CallBase &CB) const {
     if (CB.arg_size() != 3) return false;
-    const auto *Length = llvm::dyn_cast<llvm::ConstantInt>(CB.getArgOperand(1));
-    if (Length && Length->getValue().ugt(kMaxLength)) return false;
     const auto *Stride = llvm::dyn_cast<llvm::ConstantInt>(CB.getArgOperand(2));
     if (!Stride || Stride->getValue().ugt(8) ||
         !Stride->getValue().isPowerOf2()) {
       return false;
     }
+    const auto *Length = llvm::dyn_cast<llvm::ConstantInt>(CB.getArgOperand(1));
+    if (Length && Length->getValue().ugt(maxLength(CB))) return false;
     return !Stride->isOne() || !mayBePinned(CB.getArgOperand(0));
   }
 
+  // The longest array of this class that may go to the buffer of the thread.
+  uint64_t maxLength(const llvm::CallBase &CB) const {
+    if (!LeafBytes || !mayBeLeaf(CB.getArgOperand(0))) return kMaxLength;
+    // One step of the alignment below the limit, as sizes are rounded up.
+    uint64_t Stride =
+        llvm::cast<llvm::ConstantInt>(CB.getArgOperand(2))->getZExtValue();
+    return std::min(kMaxLength,
+                    (LeafBytes - kObjectAlignment - kArrayHeaderSize) / Stride);
+  }
+
+  // Whether this may be a class of arrays without references.
+  bool mayBeLeaf(const llvm::Value *Class) const {
+    return !llvm::isa<llvm::Constant>(Class) ||
+           llvm::any_of(LeafClasses, [&](const llvm::GlobalValue *Leaf) {
+             return isClass(Class, Leaf);
+           });
+  }
+
   // Whether this may be the class of the arrays that the collector must not
-  // move. A module that has no name for that class cannot allocate them by a
-  // class that is a constant.
+  // move.
   bool mayBePinned(const llvm::Value *Class) const {
-    if (!llvm::isa<llvm::Constant>(Class)) return true;
-    if (!PinnedClass) return false;
+    return !llvm::isa<llvm::Constant>(Class) || isClass(Class, PinnedClass);
+  }
+
+  // Whether a constant is this class. A module that has no name for the class
+  // cannot allocate its objects by a class that is a constant.
+  bool isClass(const llvm::Value *Class, const llvm::GlobalValue *Known) const {
+    if (!Known) return false;
     const llvm::DataLayout &DL = M.getDataLayout();
     auto Resolve = [&](const llvm::Value *V, llvm::APInt &Offset) {
       Offset = llvm::APInt(DL.getIndexTypeSizeInBits(V->getType()), 0);
       return V->stripAndAccumulateConstantOffsets(DL, Offset,
                                                   /*AllowNonInbounds=*/true);
     };
-    llvm::APInt ClassOffset, PinnedOffset;
+    llvm::APInt ClassOffset, KnownOffset;
     const llvm::Value *Of = Resolve(Class, ClassOffset);
     // An alias stands for the place it names.
-    const llvm::Value *PinnedOf = Resolve(PinnedClass, PinnedOffset);
-    return Of == PinnedOf && ClassOffset == PinnedOffset;
+    const llvm::Value *KnownOf = Resolve(Known, KnownOffset);
+    return Of == KnownOf && ClassOffset == KnownOffset;
   }
 
   // The thread is read in one step that nothing can take apart, repeat, or
@@ -339,7 +390,8 @@ private:
     if (Array) {
       // Also keeps the size of a longer array from wrapping around.
       Fits = B.CreateAnd(
-          Fits, B.CreateICmpULE(CB->getArgOperand(1), B.getInt64(kMaxLength)));
+          Fits,
+          B.CreateICmpULE(CB->getArgOperand(1), B.getInt64(maxLength(*CB))));
     }
     B.CreateCondBr(Fits, Fast, Slow, Likely);
 
