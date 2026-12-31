@@ -811,7 +811,12 @@ private[scalanative] object Lower {
               throw error
           }
         if (platform.useHelixGCBarriers) {
-          HelixBarrierVerifier.verify(defn, origInsts, finalInsts)
+          HelixBarrierVerifier.verify(
+            defn,
+            origInsts,
+            finalInsts,
+            versionedInsts = insts
+          )
         }
         finalInsts
       }

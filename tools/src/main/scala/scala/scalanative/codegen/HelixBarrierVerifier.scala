@@ -133,7 +133,8 @@ private[scalanative] object HelixBarrierVerifier {
   def verify(
       defn: nir.Defn.Define,
       origInsts: Seq[nir.Inst],
-      loweredInsts: Seq[nir.Inst]
+      loweredInsts: Seq[nir.Inst],
+      versionedInsts: Seq[nir.Inst] = Nil
   )(implicit meta: Metadata): Unit = {
     if (!meta.platform.useHelixGCBarriers || loweredInsts.isEmpty) return
 
@@ -237,6 +238,22 @@ private[scalanative] object HelixBarrierVerifier {
     val directDecodedRootEncSets = mutable.LongMap.empty[Set[Long]]
     val encDerivedRootSets = mutable.LongMap.empty[Set[Long]]
     val directNullCheckZextInttoptrs = mutable.Set.empty[Long]
+    // Casts from an integer to a raw pointer that the program itself makes, such
+    // as a socket handle kept in a boxed Int. References are never integers
+    // before lowering, and lowering gives every decode a fresh id, so the integer
+    // cannot be a compressed reference, whatever field it was loaded from. Loop
+    // versioning copies such casts under ids of their own (`versionedInsts`).
+    val programIntToRawPtrCasts = mutable.Set.empty[Long]
+    // The other way round, the low half of a raw pointer that the program takes
+    // is no encoded reference.
+    val programRawPtrToIntCasts = mutable.Set.empty[Long]
+    if (meta.usesCompressedRefs) (origInsts.iterator ++ versionedInsts.iterator).foreach {
+      case nir.Inst.Let(id, nir.Op.Conv(nir.Conv.Inttoptr, nir.Type.Ptr, _), _) =>
+        programIntToRawPtrCasts += id.id
+      case nir.Inst.Let(id, nir.Op.Conv(nir.Conv.Ptrtoint, _, src), _) if src.ty == nir.Type.Ptr =>
+        programRawPtrToIntCasts += id.id
+      case _ => ()
+    }
     val decodedFromEnc = mutable.LongMap.empty[Long]
     val decodedTargetTypes = mutable.LongMap.empty[nir.Type]
     val encodedOrigSources = mutable.LongMap.empty[Set[nir.Val]]
@@ -855,7 +872,7 @@ private[scalanative] object HelixBarrierVerifier {
                   }
                 }
 
-              case nir.Op.Conv(nir.Conv.Inttoptr, dstTy, src) =>
+              case nir.Op.Conv(nir.Conv.Inttoptr, dstTy, src) if dstTy != nir.Type.Ptr || !programIntToRawPtrCasts.contains(lid) =>
                 val srcRoots =
                   canonValId(src).flatMap(encDerivedRootSets.get).getOrElse(Set.empty)
                 val isDirectNullCheckZext = canonValId(src).exists { sid =>
@@ -924,7 +941,7 @@ private[scalanative] object HelixBarrierVerifier {
 
               case nir.Op.Conv(nir.Conv.Ptrtoint, dstTy, src) =>
                 val origSrc = unwrapEncodeSource(src)
-                if (!encodeAddrSource.contains(lid)) {
+                if (!encodeAddrSource.contains(lid) && !programRawPtrToIntCasts.contains(lid)) {
                   encodeAddrSource(lid) = origSrc
                   changed = true
                 }
