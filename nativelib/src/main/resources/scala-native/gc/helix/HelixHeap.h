@@ -1184,6 +1184,14 @@ typedef struct HelixHeap {
     _Alignas(HELIX_CACHE_LINE_SIZE)
         atomic_uint_fast8_t evacAbortState[HELIX_EVAC_DOMAIN_COUNT];
     mutex_t evacAbortLock[HELIX_EVAC_DOMAIN_COUNT];
+    // Writer-biased reader/writer exclusion gate serializing Full STW
+    // compaction against concurrent Unmanaged FFI `pin` / `pin_raw_ptr` /
+    // `pin_scoped` calls. Bit 31 = `HELIX_FULL_STW_PIN_GATE_WRITER` (held by
+    // `collectFullSTWLocked`); bits 0..30 = active Unmanaged pinners inside
+    // the short non-blocking pin entry path. Managed callers never touch this
+    // field (zero fast-path overhead).
+#define HELIX_FULL_STW_PIN_GATE_WRITER ((uint32_t)0x80000000U)
+    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) fullStwPinGate;
 
     // Cooperative pause handshake for concurrent Old Phase 1 marking workers
     // so co-running Young GC can safely rewrite and

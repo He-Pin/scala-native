@@ -391,6 +391,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_asan_fake_stack_root_scanning},
     {"verify_policy", "test_recompute_perm_pin_concurrent_raw_ptr_safety",
      test_recompute_perm_pin_concurrent_raw_ptr_safety},
+    {"verify_policy", "test_full_stw_cset_dekker_and_unmanaged_pin_exclusion",
+     test_full_stw_cset_dekker_and_unmanaged_pin_exclusion},
     // Leaves the pacing with other survival rates, so it runs last.
     {"concurrency", "test_young_edge_queue_abort_and_shared_targets",
      test_young_edge_queue_abort_and_shared_targets},

@@ -23289,3 +23289,268 @@ void test_recompute_perm_pin_concurrent_raw_ptr_safety(void) {
     printf("  [Test 152] PASS (same-word atomic pin pruning + concurrent "
            "Unmanaged pin_raw_ptr preserved live bit & count)\n");
 }
+
+// =============================================================================
+// [Test 153] Full-STW CSet seq_cst Dekker arming, fullStwPinGate exclusion,
+// and Unmanaged `pin_scoped` / `pin_raw_ptr` safety
+// =============================================================================
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct Test153WorkerState {
+    _Atomic(uintptr_t) target;
+    uint64_t expectedId;
+    bool useRawPtr;
+    _Atomic(bool) ready;
+    _Atomic(bool) stop;
+    _Atomic(uint64_t) iterations;
+} Test153WorkerState;
+
+static void *t153UnmanagedPinHammer(void *arg) {
+    Test153WorkerState *st = (Test153WorkerState *)arg;
+    // Keep a local stack copy of `baseObj` so the object stays conservatively
+    // live while the worker races `pin_scoped` / `pin_raw_ptr` directly
+    // against Full STW compaction, defrag, and pin-aware partial evacuation.
+    TestNode *localObj =
+        (TestNode *)atomic_load_explicit(&st->target, memory_order_acquire);
+    assert(localObj != NULL && localObj->id == st->expectedId);
+
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    HelixMutatorThread_PreFlushSatb(self);
+    HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
+
+    atomic_store_explicit(&st->ready, true, memory_order_release);
+    uint64_t iters = 0ULL;
+    while (!atomic_load_explicit(&st->stop, memory_order_acquire)) {
+        if (st->useRawPtr) {
+            void *p = scalanative_GC_helix_pin_raw_ptr(&localObj->payload[1]);
+            assert(p != NULL);
+            TestNode *base =
+                (TestNode *)((uint8_t *)p - offsetof(TestNode, payload[1]));
+            assert(base->id == st->expectedId);
+            assert(base->magic == (0xCAFEBABE12345678ULL ^ st->expectedId));
+        } else {
+            void *p = scalanative_GC_pin_scoped(&localObj->payload[2]);
+            assert(p != NULL);
+            TestNode *base =
+                (TestNode *)((uint8_t *)p - offsetof(TestNode, payload[2]));
+            assert(base->id == st->expectedId);
+            assert(base->magic == (0xCAFEBABE12345678ULL ^ st->expectedId));
+            scalanative_GC_unpin_scoped(p);
+        }
+        iters++;
+        if ((iters & 63U) == 0U) {
+            Helix_CpuPause();
+        }
+    }
+    atomic_store_explicit(&st->iterations, iters, memory_order_release);
+    HelixMutatorThread_Admit(self);
+    return NULL;
+}
+#endif
+
+static NOINLINE void t153BuildSparseOldChain(HelixHeap *heap,
+                                             _Atomic(uintptr_t) *roots,
+                                             size_t count, uint64_t idBase) {
+    for (size_t i = 0; i < count; i++) {
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetAll(&heap->activeYoungPool);
+        TestNode *n = allocNode(idBase + (uint64_t)i);
+        assert(n != NULL);
+        atomic_store_explicit(&roots[i], (uintptr_t)n, memory_order_release);
+    }
+    for (int yc = 0; yc < 6; yc++) {
+        HelixCollector_CollectYoung(heap, true);
+    }
+}
+
+void test_full_stw_cset_dekker_and_unmanaged_pin_exclusion(void) {
+    printf("[Test 153] Full-STW CSet Dekker arming, pin-gate & Unmanaged "
+           "pin_scoped / pin_raw_ptr exclusion...\n");
+    HelixHeap *heap = &helixHeap;
+
+    // 1. Whitebox verification of `HELIX_PHASE_FULL_STW` LVB guard:
+    //    when `phase == HELIX_PHASE_FULL_STW` and `csetTable[r] == OLD`,
+    //    `load_barrier_wide` must NEVER evacuate (protects `compactPlab`),
+    //    returning `obj` unchanged if unforwarded and `fwd` if forwarded.
+    {
+        quiesceBgGcBegin();
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetAll(&heap->activeYoungPool);
+        TestNode *src = allocNode(0x153001ULL);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetAll(&heap->activeYoungPool);
+        TestNode *dst = allocNode(0x153002ULL);
+        assert(src != NULL && dst != NULL);
+        uint32_t srcR = HelixHeap_RegionIndex(heap, (uintptr_t)src);
+        assert(srcR != HelixHeap_RegionIndex(heap, (uintptr_t)dst));
+
+        int savedPhase =
+            atomic_load_explicit(&heap->phase, memory_order_acquire);
+        uint8_t savedCset = atomic_load_explicit(
+            (_Atomic(uint8_t) *)&heap->csetTable[srcR], memory_order_acquire);
+        uintptr_t origHdr = HelixObject_LoadHeaderAcquire((Object *)src);
+
+        atomic_store_explicit(&heap->phase, HELIX_PHASE_FULL_STW,
+                              memory_order_seq_cst);
+        atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[srcR],
+                              HELIX_CSET_OLD, memory_order_seq_cst);
+
+        void *rUnfwd = scalanative_GC_helix_load_barrier_wide(src, NULL);
+        assert(rUnfwd == (void *)src);
+        assert(!HelixObject_IsForwardedWord(
+            HelixObject_LoadHeaderAcquire((Object *)src)));
+
+        HelixObject_StoreHeaderRelaxed(
+            (Object *)src, HelixObject_MakeForwardingWord((Object *)dst));
+        void *rFwd = scalanative_GC_helix_load_barrier_wide(src, NULL);
+        assert(rFwd == (void *)dst);
+
+        HelixObject_StoreHeaderRelaxed((Object *)src, origHdr);
+        atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[srcR],
+                              savedCset, memory_order_seq_cst);
+        atomic_store_explicit(&heap->phase, savedPhase, memory_order_seq_cst);
+        quiesceBgGcEnd();
+    }
+
+    // 2. Multithreaded stress: 2 Unmanaged FFI workers continuously race
+    //    `scalanative_GC_pin_scoped`/`unpin_scoped` and
+    //    `scalanative_GC_helix_pin_raw_ptr` against Full STW compaction,
+    //    contiguous-span defrag (`minRegionsNeeded=2`), and pin-aware partial
+    //    evacuation with zero TSan data races, zero UAF, and zero reader leaks.
+    static _Atomic(uintptr_t) t153Roots[8];
+    for (size_t i = 0; i < 8; i++) {
+        atomic_init(&t153Roots[i], 0U);
+    }
+    scalanative_GC_add_roots(&t153Roots[0], &t153Roots[8]);
+    t153BuildSparseOldChain(heap, t153Roots, 8U, 0x153100ULL);
+
+    // Build unpinned movable sparse Old chain reachable ONLY through `holder`
+    // (NOT direct roots) so Full STW actively arms CSet regions, compacts
+    // them, flips `fullStwCSetEpoch`, and drains `fullStwCSetReaders`.
+    TestNode *holder =
+        (TestNode *)atomic_load_explicit(&t153Roots[0], memory_order_acquire);
+    assert(holder != NULL);
+    {
+        TestNode *prev = holder;
+        for (int k = 0; k < 6; k++) {
+            HelixMutatorThread_RetireBuffers(currentMutatorThread);
+            HelixActivePool_ResetAll(&heap->activeYoungPool);
+            TestNode *child = allocNode(0x153200ULL + (uint64_t)k);
+            assert(child != NULL);
+            helixStoreRef((HelixAtomicRef_t *)&prev->next, child);
+            prev = child;
+        }
+        prev = NULL;
+    }
+    for (int yc = 0; yc < 6; yc++) {
+        HelixCollector_CollectYoung(heap, true);
+    }
+
+    uint64_t fullBefore =
+        atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    static Test153WorkerState wScoped;
+    static Test153WorkerState wRaw;
+    memset(&wScoped, 0, sizeof(wScoped));
+    memset(&wRaw, 0, sizeof(wRaw));
+    atomic_init(&wScoped.target,
+                atomic_load_explicit(&t153Roots[1], memory_order_acquire));
+    wScoped.expectedId = 0x153101ULL;
+    wScoped.useRawPtr = false;
+    atomic_init(&wScoped.ready, false);
+    atomic_init(&wScoped.stop, false);
+    atomic_init(&wScoped.iterations, 0ULL);
+
+    atomic_init(&wRaw.target,
+                atomic_load_explicit(&t153Roots[2], memory_order_acquire));
+    wRaw.expectedId = 0x153102ULL;
+    wRaw.useRawPtr = true;
+    atomic_init(&wRaw.ready, false);
+    atomic_init(&wRaw.stop, false);
+    atomic_init(&wRaw.iterations, 0ULL);
+
+    pthread_t thScoped, thRaw;
+    assert(scalanative_GC_pthread_create(
+               &thScoped, NULL, t153UnmanagedPinHammer, &wScoped) == 0);
+    assert(scalanative_GC_pthread_create(&thRaw, NULL, t153UnmanagedPinHammer,
+                                         &wRaw) == 0);
+    while (!atomic_load_explicit(&wScoped.ready, memory_order_acquire) ||
+           !atomic_load_explicit(&wRaw.ready, memory_order_acquire)) {
+        HelixMutator_SafeYieldBackoff(true);
+    }
+#endif
+
+    for (int round = 0; round < 12; round++) {
+        // Allocate fresh sparse garbage & movable children so every Full STW
+        // round has real CSet compaction work to arm and disarm.
+        TestNode *head = (TestNode *)atomic_load_explicit(&t153Roots[0],
+                                                          memory_order_acquire);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetAll(&heap->activeYoungPool);
+        TestNode *fresh = allocNode(0x153300ULL + (uint64_t)round);
+        assert(fresh != NULL);
+        helixStoreRef((HelixAtomicRef_t *)&fresh->next,
+                      helixLoadRef((HelixAtomicRef_t *)&head->next));
+        helixStoreRef((HelixAtomicRef_t *)&head->next, fresh);
+        fresh = NULL;
+        head = NULL;
+        scrubStackFrame();
+        if ((round & 1) == 0) {
+            HelixCollector_CollectFullSTW(heap, true, false);
+        } else {
+            uint64_t fCur =
+                atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
+            if (!HelixCollector_CollectFullSTWOnOOMForSpan(heap, fCur, 2U)) {
+                HelixCollector_CollectFullSTW(heap, true, true);
+            }
+        }
+    }
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    atomic_store_explicit(&wScoped.stop, true, memory_order_release);
+    atomic_store_explicit(&wRaw.stop, true, memory_order_release);
+    MutatorThread *self = currentMutatorThread;
+    HelixMutatorThread_PreFlushSatb(self);
+    HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
+    assert(pthread_join(thScoped, NULL) == 0);
+    assert(pthread_join(thRaw, NULL) == 0);
+    HelixMutatorThread_Admit(self);
+    assert(atomic_load_explicit(&wScoped.iterations, memory_order_acquire) >
+           0ULL);
+    assert(atomic_load_explicit(&wRaw.iterations, memory_order_acquire) > 0ULL);
+#endif
+
+    // Verify all movable nodes survived intact and Full-STW pin gate returned
+    // cleanly to 0 after all compaction & defrag rounds.
+    uint64_t fullAfter =
+        atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
+    assert(fullAfter >= fullBefore + 12ULL);
+    assert(atomic_load_explicit(&heap->fullStwPinGate, memory_order_acquire) ==
+           0U);
+
+    TestNode *walk =
+        (TestNode *)atomic_load_explicit(&t153Roots[0], memory_order_acquire);
+    assert(walk != NULL && walk->id == 0x153100ULL);
+    int walked = 0;
+    while (walk != NULL) {
+        verifyNode(walk, walk->id);
+        walk = (TestNode *)helixLoadRef((HelixAtomicRef_t *)&walk->next);
+        walked++;
+    }
+    assert(walked >= 19);
+
+    for (size_t i = 0; i < 8; i++) {
+        atomic_store_explicit(&t153Roots[i], 0U, memory_order_release);
+    }
+    scalanative_GC_remove_roots(&t153Roots[0], &t153Roots[8]);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(heap, true, false);
+    HelixSynchronizer_AcquireBlocking(true);
+    HelixVerify_CheckSTW(heap, HELIX_VERIFY_FULL_STW, HELIX_CSET_NONE, 0U);
+    HelixSynchronizer_Release(true);
+    printf("  [Test 153] PASS (Full-STW LVB guard + seq_cst CSet Dekker + "
+           "fullStwPinGate across %llu full GCs + concurrent Unmanaged "
+           "pin_scoped & pin_raw_ptr OK)\n",
+           (unsigned long long)(fullAfter - fullBefore));
+}

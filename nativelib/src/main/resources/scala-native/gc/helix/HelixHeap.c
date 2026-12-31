@@ -2620,6 +2620,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
             atomic_init(&heap->evacCopierStripes[d][i].count, 0);
         }
     }
+    atomic_init(&heap->fullStwPinGate, 0U);
     atomic_init(&heap->specialPendingHead, NULL);
     atomic_init(&heap->specialDrainStatus, HELIX_SPECIAL_DRAIN_IDLE);
     helix_mutex_init(&heap->specialObjectsLock);
@@ -3531,6 +3532,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                                   memory_order_relaxed);
         }
     }
+    atomic_store_explicit(&heap->fullStwPinGate, 0U, memory_order_relaxed);
     helix_mutex_init(&heap->specialObjectsLock);
     // Preserve any parent chunks still queued on `specialPendingHead` without
     // calling free() in the async-signal-safe fork child; reset drain-owner
