@@ -548,10 +548,8 @@ private[scalanative] object LLVM {
 
   private def sanitizerCompileOpts(implicit config: Config): Seq[String] =
     config.compilerConfig.sanitizer match {
-      case Some(Sanitizer.AddressSanitizer) =>
-        // Keep stack-allocated Scala objects (stackAllocatedLambdas, stackalloc,
-        // escaped Vars) on the OS thread stack rather than ASan's heap FakeStack
-        // so conservative GC stack scanners never miss live roots.
+      case Some(Sanitizer.AddressSanitizer) if config.gc == GC.helix =>
+        // Temporary until Helix GC scans ASan fake-stack frames (following commit).
         Seq("-fsanitize=address", "-fsanitize-address-use-after-return=never")
       case Some(sanitizer) =>
         Seq(s"-fsanitize=${sanitizer.name}")

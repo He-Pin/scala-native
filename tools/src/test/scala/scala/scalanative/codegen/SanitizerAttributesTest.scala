@@ -111,10 +111,20 @@ class SanitizerAttributesTest extends CodeGenSpec {
       val hasGroup = groupRefsAfterParams(line, Some('{')).exists { gid =>
         expectedRe.findFirstIn(groups.getOrElse(gid, "")).isDefined
       }
-      assertTrue(
-        s"Expected $expectedAttr (inline or via attribute group) on define: $line",
-        hasInline || hasGroup
-      )
+      val isAsanExcluded =
+        expectedAttr == "sanitize_address" &&
+          line.contains("scala.scalanative.runtime.LinkedClasses$D4find")
+      if (isAsanExcluded) {
+        assertFalse(
+          s"Expected LinkedClasses.find to omit sanitize_address: $line",
+          hasInline || hasGroup
+        )
+      } else {
+        assertTrue(
+          s"Expected $expectedAttr (inline or via attribute group) on define: $line",
+          hasInline || hasGroup
+        )
+      }
     }
 
     val declareLines = ir.linesIterator.filter(_.startsWith("declare ")).toSeq

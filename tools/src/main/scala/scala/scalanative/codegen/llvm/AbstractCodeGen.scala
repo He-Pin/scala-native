@@ -413,7 +413,8 @@ private[codegen] abstract class AbstractCodeGen(
       mn: String,
       attrs: nir.Attrs,
       retty: nir.Type,
-      isDecl: Boolean
+      isDecl: Boolean,
+      noAddressSanitize: Boolean = false
   ): ir.AttributeListId = {
     val fn = mutable.ArrayBuffer.empty[ir.Attribute]
     def add(kind: ir.AttributeKind): Unit = fn += ir.Attribute.Enum(kind)
@@ -434,9 +435,13 @@ private[codegen] abstract class AbstractCodeGen(
         add(ir.AttributeKind.WillReturn)
       }
     }
+    val sanitized = meta.sanitizesAddress && !isDecl
     attrs.opt match {
       case nir.Attr.NoOpt =>
         add(ir.AttributeKind.OptimizeNone)
+        add(ir.AttributeKind.NoInline)
+      // Inlined into an instrumented caller, it would be instrumented there
+      case _ if sanitized && noAddressSanitize =>
         add(ir.AttributeKind.NoInline)
       case _ =>
         attrs.inlineHint match {
@@ -447,6 +452,8 @@ private[codegen] abstract class AbstractCodeGen(
         }
     }
     if (!isDecl) fn ++= definitionAttrs
+    if (sanitized && !noAddressSanitize)
+      add(ir.AttributeKind.SanitizeAddress)
     moduleBuilder.attributes.list(
       fn = moduleBuilder.attributes.set(fn.toSeq: _*),
       ret =
@@ -465,11 +472,13 @@ private[codegen] abstract class AbstractCodeGen(
         Seq("frame-pointer" -> "non-leaf")
       else Nil
     val sanitizer = config.sanitizer match {
-      case Some(Sanitizer.AddressSanitizer) =>
-        Seq(ir.Attribute.Enum(ir.AttributeKind.SanitizeAddress))
       case Some(Sanitizer.ThreadSanitizer) =>
         Seq(ir.Attribute.Enum(ir.AttributeKind.SanitizeThread))
-      case None | Some(Sanitizer.UndefinedBehaviourSanitizer) => Nil
+      // SanitizeAddress is emitted selectively in `functionAttrs` so
+      // `LinkedClasses.find` and relocated multi-shot frames can opt out.
+      case None | Some(Sanitizer.AddressSanitizer) |
+          Some(Sanitizer.UndefinedBehaviourSanitizer) =>
+        Nil
     }
     (framePointer ++ meta.targetFunctionAttributes).map {
       case (k, v) => ir.Attribute.Str(k, v)
@@ -1141,7 +1150,16 @@ private[codegen] abstract class AbstractCodeGen(
         mn,
         functionType(sig),
         helix.callingConvForSymbol(mn),
-        functionAttrs(mn, attrs, retty, isDecl),
+        functionAttrs(
+          mn,
+          attrs,
+          retty,
+          isDecl,
+          noAddressSanitize =
+            // Reads the class list section as raw words, its redzones included
+            name == nir.Rt.LinkedClassesFind ||
+              (meta.sanitizesRelocatedFrames && StackMemoryEscapes(insts))
+        ),
         // Only with landing pads, or the unwinder calls it in every frame;
         // under ThreadSanitizer on Unix, LLVM's TSan pass rewrites calls in
         // `sanitize_thread` definitions into cleanup invokes and would
