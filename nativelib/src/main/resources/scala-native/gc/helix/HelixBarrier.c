@@ -467,10 +467,10 @@ scalanative_GC_helix_load_barrier_fast(void *ref, void *slot) {
         uintptr_t off = (uintptr_t)ref - st->heapBase;
         if (UNLIKELY(off < st->heapSize)) {
             size_t rIdx = off >> st->regionShift;
-            if (UNLIKELY(atomic_load_explicit(
-                             (_Atomic(uint8_t) *)&st->csetTable[rIdx],
-                             memory_order_relaxed) != 0)) {
-                return scalanative_GC_helix_load_barrier(ref, slot);
+            uint8_t cset = atomic_load_explicit(
+                (_Atomic(uint8_t) *)&st->csetTable[rIdx], memory_order_relaxed);
+            if (UNLIKELY(cset != HELIX_CSET_NONE)) {
+                return helixLoadBarrierEvacSlow(ref, slot, cset, 0U);
             }
         }
     }
@@ -485,10 +485,10 @@ scalanative_GC_helix_load_barrier_wide_fast(void *ref, void *slot) {
         uintptr_t off = (uintptr_t)ref - st->heapBase;
         if (UNLIKELY(off < st->heapSize)) {
             size_t rIdx = off >> st->regionShift;
-            if (UNLIKELY(atomic_load_explicit(
-                             (_Atomic(uint8_t) *)&st->csetTable[rIdx],
-                             memory_order_relaxed) != 0)) {
-                return scalanative_GC_helix_load_barrier_wide(ref, slot);
+            uint8_t cset = atomic_load_explicit(
+                (_Atomic(uint8_t) *)&st->csetTable[rIdx], memory_order_relaxed);
+            if (UNLIKELY(cset != HELIX_CSET_NONE)) {
+                return helixLoadBarrierEvacSlow(ref, slot, cset, 1U);
             }
         }
     }

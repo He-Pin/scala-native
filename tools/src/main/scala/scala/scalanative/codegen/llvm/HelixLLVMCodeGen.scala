@@ -184,6 +184,22 @@ private[llvm] final class HelixLLVMCodeGen(
       ir.CallingConv.PreserveMost
     else ir.CallingConv.C
 
+  /** True on native ELF targets where `thread_local(localexec)` is valid in a
+   *  main executable (`BuildTarget.Application`), avoiding GOT /
+   *  `__tls_get_addr` overhead for inline TLAB reads across Clang versions.
+   *  Excludes Mach-O (Apple), COFF (Windows), Android (`emulated-tls`), and
+   *  non-ELF / embedded targets.
+   */
+  def usesLocalExecTls: Boolean = {
+    val triple = meta.buildConfig.compilerConfig.configuredOrDetectedTriple
+    import build.TargetTriple.{Env, OS}
+    triple.os match {
+      case OS.Linux => triple.env != Env.Android
+      case OS.FreeBSD | OS.OpenBSD | OS.NetBSD | OS.DragonFly => true
+      case _                                                  => false
+    }
+  }
+
   // Inline branch-poll safepoint symbols are always defined by the Helix
   // runtime linked into the same image (nativelib C is compiled with
   // `-fvisibility=hidden` and the C declarations carry `HELIX_INTERNAL`).

@@ -10988,4 +10988,449 @@ class HelixLoweringTest extends CodeGenSpec {
         )
     }
   }
+
+  @Test def helixLoopVersioningInvariantBaseOffsetRceAndDirectionalGuards()
+      : Unit = {
+    import java.nio.charset.StandardCharsets.UTF_8
+    import java.nio.file.Files
+    import scala.concurrent.Await
+    import scala.concurrent.ExecutionContext.Implicits.global
+    import scala.concurrent.duration._
+    import scala.scalanative.build.{Build, Discover, GC, IO, Mode, NativeConfig}
+    import scala.scalanative.util.Scope
+
+    val sources = Map(
+      "Main.scala" ->
+        """|final class SliceBuf(val data: Array[Byte], val srcOff: Int, val dstOff: Int)
+           |
+           |object Main {
+           |  @noinline def sliceCopyBytes(
+           |      src: Array[Byte],
+           |      srcOff: Int,
+           |      dst: Array[Byte],
+           |      dstOff: Int,
+           |      n: Int
+           |  ): Int = {
+           |    var i = 0
+           |    while (i < n) {
+           |      dst(dstOff + i) = src(srcOff + i)
+           |      i += 1
+           |    }
+           |    n
+           |  }
+           |
+           |  @noinline def selfShiftBytes(
+           |      buf: Array[Byte],
+           |      srcOff: Int,
+           |      dstOff: Int,
+           |      n: Int
+           |  ): Int = {
+           |    var i = 0
+           |    while (i < n) {
+           |      buf(dstOff + i) = buf(srcOff + i)
+           |      i += 1
+           |    }
+           |    n
+           |  }
+           |
+           |  @noinline def hoistedFieldBaseCopy(
+           |      state: SliceBuf,
+           |      dst: Array[Byte],
+           |      n: Int
+           |  ): Int = {
+           |    var i = 0
+           |    while (i < n) {
+           |      dst(state.dstOff + i) = state.data(state.srcOff + i)
+           |      i += 1
+           |    }
+           |    n
+           |  }
+           |
+           |  @noinline def negStartPositiveBase(
+           |      src: Array[Byte],
+           |      base: Int,
+           |      limit: Int
+           |  ): Int = {
+           |    var sum = 0
+           |    var i = -5
+           |    while (i < limit) {
+           |      sum += (src(base + i + 1) & 0xff)
+           |      i += 1
+           |    }
+           |    sum
+           |  }
+           |
+           |  @noinline def descInvariantBase(
+           |      src: Array[Byte],
+           |      dst: Array[Byte],
+           |      base: Int,
+           |      hi: Int,
+           |      lo: Int
+           |  ): Int = {
+           |    var i = hi
+           |    while (i >= lo) {
+           |      dst(base + i) = src(base + i)
+           |      i -= 1
+           |    }
+           |    lo
+           |  }
+           |
+           |  @noinline def variantBaseMustNotRce(
+           |      src: Array[Byte],
+           |      initBase: Int,
+           |      n: Int
+           |  ): Int = {
+           |    var sum = 0
+           |    var b = initBase
+           |    var i = 0
+           |    while (i < n) {
+           |      sum += (src(b + i) & 0xff)
+           |      b += 2
+           |      i += 1
+           |    }
+           |    sum
+           |  }
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val src = Array[Byte](1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+           |    val dst = new Array[Byte](12)
+           |    sliceCopyBytes(src, 2, dst, 4, 5)
+           |    if (dst(4) != 3 || dst(8) != 7 || dst(3) != 0 || dst(9) != 0)
+           |      throw new AssertionError("sliceCopyBytes mismatch")
+           |
+           |    val selfBuf = Array[Byte](10, 20, 30, 40, 50, 60, 70, 80)
+           |    selfShiftBytes(selfBuf, 1, 4, 3)
+           |    if (selfBuf(4) != 20 || selfBuf(5) != 30 || selfBuf(6) != 40 || selfBuf(7) != 80)
+           |      throw new AssertionError("selfShiftBytes mismatch")
+           |
+           |    val st = new SliceBuf(src, 3, 1)
+           |    val dst2 = new Array[Byte](10)
+           |    hoistedFieldBaseCopy(st, dst2, 4)
+           |    if (dst2(1) != 4 || dst2(4) != 7 || dst2(0) != 0 || dst2(5) != 0)
+           |      throw new AssertionError("hoistedFieldBaseCopy mismatch")
+           |
+           |    // Negative start index (-5) with positive invBase (5): `base + i + 1` in [1, 7]
+           |    // MUST NOT skip loop via unsigned `<u` compare (Lean 4 Counterexample 10d).
+           |    val negSum = negStartPositiveBase(src, 5, 2)
+           |    // src(1) + src(2) + src(3) + src(4) + src(5) + src(6) + src(7) = 2+3+4+5+6+7+8 = 35
+           |    if (negSum != 35)
+           |      throw new AssertionError(s"negStartPositiveBase mismatch: $negSum")
+           |
+           |    val descDst = new Array[Byte](12)
+           |    descInvariantBase(src, descDst, 2, 5, 1)
+           |    if (descDst(3) != 4 || descDst(7) != 8 || descDst(2) != 0 || descDst(8) != 0)
+           |      throw new AssertionError("descInvariantBase mismatch")
+           |
+           |    // Variant base must stay exact and never mis-RCE
+           |    val vSum = variantBaseMustNotRce(src, 1, 3)
+           |    // (1+0)=1 -> 2, (3+1)=4 -> 5, (5+2)=7 -> 8 => 15
+           |    if (vSum != 15)
+           |      throw new AssertionError(s"variantBaseMustNotRce mismatch: $vSum")
+           |
+           |    // Negative runtime guard 1: Int.MaxValue wraparound MUST throw AIOOBE
+           |    // (Lean 4 Counterexample 10c: 32-bit `Int.MaxValue + 1 == Int.MinValue < len`!)
+           |    var caughtWrap = false
+           |    try {
+           |      sliceCopyBytes(src, Int.MaxValue, dst, 0, 2)
+           |    } catch {
+           |      case _: ArrayIndexOutOfBoundsException => caughtWrap = true
+           |    }
+           |    if (!caughtWrap) throw new AssertionError("expected wraparound AIOOBE")
+           |
+           |    // Negative runtime guard 2: negative invBase MUST throw AIOOBE
+           |    var caughtNeg = false
+           |    try {
+           |      sliceCopyBytes(src, -1, dst, 0, 2)
+           |    } catch {
+           |      case _: ArrayIndexOutOfBoundsException => caughtNeg = true
+           |    }
+           |    if (!caughtNeg) throw new AssertionError("expected negative invBase AIOOBE")
+           |
+           |    // Negative runtime guard 3: out-of-bounds tail MUST throw AIOOBE with zero OOB writes
+           |    var caughtOob = false
+           |    try {
+           |      sliceCopyBytes(src, 0, dst, 10, 4)
+           |    } catch {
+           |      case _: ArrayIndexOutOfBoundsException => caughtOob = true
+           |    }
+           |    if (!caughtOob) throw new AssertionError("expected tail OOB AIOOBE")
+           |
+           |    println("HELIX_INVBASE_RCE_E2E_PASS")
+           |  }
+           |}
+           |""".stripMargin
+    )
+
+    def findDefn(defns: Seq[nir.Defn], methodName: String): nir.Defn.Define =
+      defns
+        .collectFirst {
+          case d: nir.Defn.Define
+              if d.name.top == nir.Global.Top("Main$") &&
+                (d.name.asInstanceOf[nir.Global.Member].sig.unmangled match {
+                  case nir.Sig.Method(id, _, _) => id == methodName
+                  case _                        => false
+                }) =>
+            d
+        }
+        .getOrElse(sys.error(s"missing method $methodName"))
+
+    // `Lower.genOutOfBoundsSlowPath` shares one throw block per unwind handler,
+    // so count actual guard branches targeting any `throwOutOfBounds` block.
+    def countBoundsCheckBranches(insts: Seq[nir.Inst]): Int = {
+      val oobBlocks = scala.collection.mutable.Set.empty[nir.Local]
+      var curBlk: Option[nir.Local] = None
+      insts.foreach {
+        case nir.Inst.Label(id, _) =>
+          curBlk = Some(id)
+        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _)
+            if g == Lower.throwOutOfBounds =>
+          curBlk.foreach(oobBlocks += _)
+        case _ => ()
+      }
+      var edges = 0
+      def checkNext(n: nir.Next): Unit = n match {
+        case nir.Next.Label(t, _) if oobBlocks.contains(t) => edges += 1
+        case _                                             => ()
+      }
+      insts.foreach {
+        case nir.Inst.If(_, tN, eN) => checkNext(tN); checkNext(eN)
+        case nir.Inst.Jump(n)       => checkNext(n)
+        case _                      => ()
+      }
+      edges
+    }
+
+    def countArrayLength(insts: Seq[nir.Inst]): Int =
+      insts.count {
+        case nir.Inst.Let(_, _: nir.Op.Arraylength, _) => true
+        case _                                         => false
+      }
+
+    for (mt <- Seq(true, false)) {
+      optimize(
+        entry = "Main",
+        sources = sources,
+        setupConfig = _.withGC(GC.helix)
+          .withMode(Mode.releaseFast)
+          .withMultithreading(mt)
+          .withOptimize(true)
+          .withGarbageCollectorConfig(_.withCompressedReferences(true))
+      ) {
+        case (config, optimized) =>
+          implicit val platform: PlatformInfo = PlatformInfo(config)
+          val proxies =
+            GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+          implicit val meta: Metadata =
+            new Metadata(optimized, config, proxies)
+          val origGenerated = Generate(
+            build.ScalaNative.encodedMainClass(config),
+            optimized.defns ++ proxies
+          )
+          implicit val logger: build.Logger = config.logger
+          val loweredDefns =
+            Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
+          val helixLowering = new HelixLowering(
+            meta,
+            () => meta.helixLoweringAnalysis,
+            generateLocalVariables = false
+          )
+
+          // 1. Two-array slice copy: ONLY the cold slow loop keeps 2 bounds-check branches;
+          //    fast loop has 0!
+          val sliceOrig = findDefn(origGenerated, "sliceCopyBytes")
+          val sliceVersioned = HelixLoopVersioning.rewrite(
+            sliceOrig,
+            sliceOrig.insts,
+            nir.Fresh(sliceOrig.insts),
+            hasYieldPoints = mt,
+            helixLowering = helixLowering
+          )
+          assertEquals(
+            s"sliceCopyBytes (mt=$mt) must RCE 1 load + 1 store",
+            (1, 1),
+            (
+              sliceVersioned.fastRceArrayLoads.size,
+              sliceVersioned.fastRceArrayStores.size
+            )
+          )
+          val sliceLow = findDefn(loweredDefns, "sliceCopyBytes")
+          assertEquals(
+            s"sliceCopyBytes (mt=$mt) must eliminate BOTH bounds checks in fast loop (2 remain in slow loop only)",
+            2,
+            countBoundsCheckBranches(sliceLow.insts)
+          )
+
+          // 2. Same-array two-base shift: BOTH bounds checks eliminated in fast loop
+          //    AND single `Arraylength` shared across both bases in pre-strip guard!
+          val selfOrig = findDefn(origGenerated, "selfShiftBytes")
+          val selfLow = findDefn(loweredDefns, "selfShiftBytes")
+          assertEquals(
+            s"selfShiftBytes (mt=$mt) must eliminate BOTH bounds checks in fast loop (2 remain in slow loop only)",
+            2,
+            countBoundsCheckBranches(selfLow.insts)
+          )
+          // Verify HelixLoopVersioning emitted at most 1 pre-strip Arraylength for `buf`
+          val selfVersioned = HelixLoopVersioning.rewrite(
+            selfOrig,
+            selfOrig.insts,
+            nir.Fresh(selfOrig.insts),
+            hasYieldPoints = mt,
+            helixLowering = helixLowering
+          )
+          assertTrue(
+            s"selfShiftBytes (mt=$mt) must rewrite with RCE",
+            selfVersioned.rewrote &&
+              selfVersioned.fastRceArrayLoads.nonEmpty &&
+              selfVersioned.fastRceArrayStores.nonEmpty
+          )
+          assertEquals(
+            s"selfShiftBytes (mt=$mt) pre-strip guard must load buf.length ONCE across both invariant bases",
+            1,
+            countArrayLength(selfVersioned.insts)
+          )
+
+          // 3. Hoisted field array + hoisted Int base offsets: BOTH RCE'd!
+          val hoistedOrig = findDefn(origGenerated, "hoistedFieldBaseCopy")
+          val hoistedVersioned = HelixLoopVersioning.rewrite(
+            hoistedOrig,
+            hoistedOrig.insts,
+            nir.Fresh(hoistedOrig.insts),
+            hasYieldPoints = mt,
+            helixLowering = helixLowering
+          )
+          assertEquals(
+            s"hoistedFieldBaseCopy (mt=$mt) must rewrite and RCE 1 load + 1 store",
+            (true, 1, 1),
+            (
+              hoistedVersioned.rewrote,
+              hoistedVersioned.fastRceArrayLoads.size,
+              hoistedVersioned.fastRceArrayStores.size
+            )
+          )
+          val hoistedLow = findDefn(loweredDefns, "hoistedFieldBaseCopy")
+          assertEquals(
+            s"hoistedFieldBaseCopy (mt=$mt) must eliminate BOTH hoisted-base bounds checks in fast loop (2 remain in slow loop only)",
+            2,
+            countBoundsCheckBranches(hoistedLow.insts)
+          )
+
+          // 4. Negative start index + positive invBase: RCE fires AND MUST NOT
+          //    emit unsigned `Comp.Ult` strip compare (Counterexample 10d)!
+          val negOrig = findDefn(origGenerated, "negStartPositiveBase")
+          val negVersioned = HelixLoopVersioning.rewrite(
+            negOrig,
+            negOrig.insts,
+            nir.Fresh(negOrig.insts),
+            hasYieldPoints = mt,
+            helixLowering = helixLowering
+          )
+          assertTrue(
+            s"negStartPositiveBase (mt=$mt) must RCE src(base + i + 1)",
+            negVersioned.rewrote && negVersioned.fastRceArrayLoads.nonEmpty
+          )
+          assertFalse(
+            s"negStartPositiveBase (mt=$mt) MUST NOT emit unsigned Comp.Ult strip compare with invBase",
+            negVersioned.insts.exists {
+              case nir.Inst
+                    .Let(_, nir.Op.Comp(nir.Comp.Ult, nir.Type.Int, _, _), _) =>
+                true
+              case _ => false
+            }
+          )
+
+          // 5. Descending loop with invariant base: BOTH RCE'd (verified non-vacuously in ST & MT)!
+          val descOrig = findDefn(origGenerated, "descInvariantBase")
+          val descVersioned = HelixLoopVersioning.rewrite(
+            descOrig,
+            descOrig.insts,
+            nir.Fresh(descOrig.insts),
+            hasYieldPoints = mt,
+            helixLowering = helixLowering
+          )
+          assertEquals(
+            s"descInvariantBase (mt=$mt) must rewrite and RCE 1 load + 1 store",
+            (true, 1, 1),
+            (
+              descVersioned.rewrote,
+              descVersioned.fastRceArrayLoads.size,
+              descVersioned.fastRceArrayStores.size
+            )
+          )
+          val descLow = findDefn(loweredDefns, "descInvariantBase")
+          assertEquals(
+            s"descInvariantBase (mt=$mt) must eliminate BOTH bounds checks in descending fast loop (2 remain in slow loop only)",
+            2,
+            countBoundsCheckBranches(descLow.insts)
+          )
+
+          // 6. Negative directional check: loop-variant `b` (`b += 2`) MUST NOT be RCE'd!
+          val varOrig = findDefn(origGenerated, "variantBaseMustNotRce")
+          val varVersioned = HelixLoopVersioning.rewrite(
+            varOrig,
+            varOrig.insts,
+            nir.Fresh(varOrig.insts),
+            hasYieldPoints = mt,
+            helixLowering = helixLowering
+          )
+          if (mt) {
+            assertTrue(
+              "variantBaseMustNotRce (mt=true) must still enter counted-loop strip-mining so empty RCE is non-vacuous",
+              varVersioned.rewrote
+            )
+          }
+          assertTrue(
+            s"variantBaseMustNotRce (mt=$mt) MUST NOT mark loop-variant base load as RCE",
+            varVersioned.fastRceArrayLoads.isEmpty &&
+              varVersioned.fastRceArrayStores.isEmpty
+          )
+      }
+    }
+
+    // 7. End-to-end native ReleaseFast execution test (correctness + Int.MaxValue wraparound + negative base + OOB)
+    val debugRoot =
+      Files.createDirectories(java.nio.file.Paths.get("target/Debug"))
+    val outDir = Files.createTempDirectory(debugRoot, "helix-invbase-rce-e2e")
+    try {
+      Scope { implicit in =>
+        scala.scalanative.NIRCompiler
+          .getCompiler(outDir)
+          .compile(sources("Main.scala"))
+        val classpath =
+          scala.scalanative.buildinfo.ScalaNativeBuildInfo.nativeRuntimeClasspath
+            .split(java.io.File.pathSeparator)
+            .map(java.nio.file.Paths.get(_))
+            .toSeq :+ outDir
+        val nativeConfig = NativeConfig.empty
+          .withClang(Discover.clang())
+          .withClangPP(Discover.clangpp())
+          .withCompileOptions(Discover.compileOptions())
+          .withLinkingOptions(Discover.linkingOptions())
+          .withGC(GC.helix)
+          .withMode(Mode.releaseFast)
+          .withMultithreading(true)
+          .withOptimize(true)
+          .withBaseName("out")
+          .withSourceLevelDebuggingConfig(_.disableAll)
+          .withGarbageCollectorConfig(_.withCompressedReferences(true))
+        val config = scala.scalanative.build.Config.empty
+          .withBaseDir(outDir)
+          .withModuleName("out")
+          .withClassPath(classpath)
+          .withMainClass(Some("Main"))
+          .withCompilerConfig(nativeConfig)
+          .withLogger(scala.scalanative.build.Logger.nullLogger)
+        val bin = Await.result(Build.build(config), Duration.Inf)
+        val pb = new ProcessBuilder(bin.toAbsolutePath.toString)
+        pb.redirectErrorStream(true)
+        val proc = pb.start()
+        val out = new String(proc.getInputStream.readAllBytes(), UTF_8)
+        val rc = proc.waitFor()
+        assertEquals(s"Native invBase RCE binary failed (rc=$rc):\n$out", 0, rc)
+        assertTrue(
+          s"Missing HELIX_INVBASE_RCE_E2E_PASS:\n$out",
+          out.contains("HELIX_INVBASE_RCE_E2E_PASS")
+        )
+      }
+    } finally IO.deleteRecursive(outDir)
+  }
 }

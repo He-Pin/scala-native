@@ -367,11 +367,16 @@ private[codegen] abstract class AbstractCodeGen(
         )
       case AllocationFastPath.HelixCurrentTlabName
           if platform.isMultithreadingEnabled =>
+        val tlsMode =
+          if (meta.config.buildTarget == BuildTarget.Application &&
+              helix.usesLocalExecTls)
+            ir.ThreadLocalMode.LocalExec
+          else ir.ThreadLocalMode.GeneralDynamic
         declare(
           types.ptr,
           ir.GlobalAttrs(
             visibility = ir.Visibility.Hidden,
-            threadLocal = ir.ThreadLocalMode.GeneralDynamic
+            threadLocal = tlsMode
           )
         )
       case _ if helix.isImageLocalRuntimeSymbol(mn) =>

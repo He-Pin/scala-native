@@ -1694,4 +1694,130 @@ theorem descending_int32_min_underflow_counterexample :
   dsimp
   refine ⟨by decide, by decide, by decide⟩
 
+/-- Universal 64-Bit Widened Loop-Invariant Runtime Base RCE Theorem (`invBase + i + c`):
+    Whenever 64-bit widened pre-strip guards confirm `0 ≤ minIdx64 + invBase + minOff` and
+    `maxIdx64 + invBase + maxOff < arrLen` (in exact `Int` / 64-bit signed arithmetic where
+    `|minIdx64 + invBase + minOff| ≤ 4.3e9 ≪ 2^63`), EVERY 32-bit index `i ∈ [minIdx64, maxIdx64]`
+    and signed offset `c ∈ [minOff, maxOff]` satisfies:
+      1. All three `BitVec 32` parenthesizations `(invBase + i) + c`, `invBase + (i + c)`, and
+         `(invBase + c) + i` are bit-identical,
+      2. Their signed value equals `invBase.toInt + i.toInt + c.toInt` with ZERO 32-bit wraparound
+         error even when an intermediate 32-bit sub-sum wraps,
+      3. Their zero-extended unsigned value (`Lower.checkedElemPath` `Conv.Zext`) equals the exact
+         same index `invBase.toInt + i.toInt + c.toInt`,
+      4. The index lies strictly within `[0, arrLen.toInt)`. -/
+theorem universal_interval_invbase_affine_rce_bitvec_sound
+    (arrLen invBase i c minOff maxOff : BitVec 32)
+    (minIdx64 maxIdx64 : BitVec 64)
+    (hOffRange : minOff.toInt ≤ c.toInt ∧ c.toInt ≤ maxOff.toInt)
+    (hRceLo64 : 0 ≤ minIdx64.toInt + invBase.toInt + minOff.toInt)
+    (hRceHi64 : maxIdx64.toInt + invBase.toInt + maxOff.toInt < arrLen.toInt)
+    (hInInterval : minIdx64.toInt ≤ i.toInt ∧ i.toInt ≤ maxIdx64.toInt) :
+    (invBase + i) + c = invBase + (i + c) ∧
+    (invBase + i) + c = (invBase + c) + i ∧
+    ((invBase + i) + c).toInt = invBase.toInt + i.toInt + c.toInt ∧
+    (((invBase + i) + c).toNat : Int) = invBase.toInt + i.toInt + c.toInt ∧
+    0 ≤ ((invBase + i) + c).toInt ∧
+    ((invBase + i) + c).toInt < arrLen.toInt := by
+  have hiArr : arrLen.toInt < 2147483648 := by
+    unfold BitVec.toInt
+    have hNat : arrLen.toNat < 4294967296 := arrLen.isLt
+    cases Nat.decLt (2 * arrLen.toNat) 4294967296 with
+    | isTrue h => rw [if_pos h]; omega
+    | isFalse h => rw [if_neg h]; omega
+  have hAssoc : (invBase + i) + c = invBase + (i + c) := BitVec.add_assoc invBase i c
+  have hSwap : (invBase + i) + c = (invBase + c) + i := by
+    rw [BitVec.add_assoc, BitVec.add_comm i c, ← BitVec.add_assoc]
+  have hSumLo : 0 ≤ invBase.toInt + i.toInt + c.toInt := by omega
+  have hSumHi : invBase.toInt + i.toInt + c.toInt < 2147483648 := by omega
+  have toNat_cases : ∀ x : BitVec 32,
+      (x.toNat : Int) = x.toInt ∨ (x.toNat : Int) = x.toInt + 4294967296 := by
+    intro x
+    unfold BitVec.toInt
+    cases Nat.decLt (2 * x.toNat) 4294967296 with
+    | isTrue h => left; rw [if_pos h]
+    | isFalse h => right; rw [if_neg h]; omega
+  have hToNat : (((invBase + i) + c).toNat : Int) = invBase.toInt + i.toInt + c.toInt := by
+    have hNatAdd :
+        ((invBase + i) + c).toNat = (invBase.toNat + i.toNat + c.toNat) % 4294967296 := by
+      rw [BitVec.toNat_add, BitVec.toNat_add]
+      have hPow : (2 ^ 32 : Nat) = 4294967296 := by decide
+      rw [hPow]
+      rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod]
+    rw [hNatAdd]
+    clear hNatAdd
+    let s : Nat := (invBase.toInt + i.toInt + c.toInt).toNat
+    have hsInt : (s : Int) = invBase.toInt + i.toInt + c.toInt := by omega
+    have hsLt : s < 4294967296 := by omega
+    have hModEq : (invBase.toNat + i.toNat + c.toNat) % 4294967296 = s := by
+      rcases toNat_cases invBase with hB | hB <;>
+        rcases toNat_cases i with hI | hI <;>
+        rcases toNat_cases c with hC | hC
+      · have hEq : invBase.toNat + i.toNat + c.toNat = s := by omega
+        rw [hEq, Nat.mod_eq_of_lt hsLt]
+      · have hEq : invBase.toNat + i.toNat + c.toNat = s + 1 * 4294967296 := by omega
+        rw [hEq, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hsLt]
+      · have hEq : invBase.toNat + i.toNat + c.toNat = s + 1 * 4294967296 := by omega
+        rw [hEq, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hsLt]
+      · have hEq : invBase.toNat + i.toNat + c.toNat = s + 2 * 4294967296 := by omega
+        rw [hEq, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hsLt]
+      · have hEq : invBase.toNat + i.toNat + c.toNat = s + 1 * 4294967296 := by omega
+        rw [hEq, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hsLt]
+      · have hEq : invBase.toNat + i.toNat + c.toNat = s + 2 * 4294967296 := by omega
+        rw [hEq, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hsLt]
+      · have hEq : invBase.toNat + i.toNat + c.toNat = s + 2 * 4294967296 := by omega
+        rw [hEq, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hsLt]
+      · have hEq : invBase.toNat + i.toNat + c.toNat = s + 3 * 4294967296 := by omega
+        rw [hEq, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hsLt]
+    rw [hModEq]
+    exact hsInt
+  have hToInt : ((invBase + i) + c).toInt = invBase.toInt + i.toInt + c.toInt := by
+    have aux : ∀ (x : BitVec 32) (z : Int), (x.toNat : Int) = z → z < 2147483648 → x.toInt = z := by
+      intro x z h1 h2
+      unfold BitVec.toInt
+      have hLt : 2 * x.toNat < 4294967296 := by omega
+      rw [if_pos hLt]
+      exact h1
+    exact aux ((invBase + i) + c) (invBase.toInt + i.toInt + c.toInt) hToNat hSumHi
+  have hGe : 0 ≤ ((invBase + i) + c).toInt := by
+    rw [hToInt]
+    exact hSumLo
+  have hLtArr : ((invBase + i) + c).toInt < arrLen.toInt := by
+    rw [hToInt]
+    clear hAssoc hSwap hToInt hToNat toNat_cases
+    omega
+  exact ⟨hAssoc, hSwap, hToInt, hToNat, hGe, hLtArr⟩
+
+/-- Constructive Counterexample 10c (Unwidened 32-Bit `invBase + i < arrLen` Wraps Unsoundly):
+    With `invBase = Int32.MaxValue` (`0x7fffffff#32`), `i = 1#32`, and `arrLen = 10#32`, an
+    unwidened 32-bit check `(invBase + i).toInt < arrLen.toInt` evaluates to `-2147483648 < 10`
+    (`True`), whereas the actual 64-bit sum `2147483648 < 10` is `False` and `(invBase + i).toInt < 0`
+    triggers `ArrayIndexOutOfBoundsException`. Proves why `emitRceGuardsAndLaunch` MUST widen
+    `invBase` and `idx`/`bound` to 64-bit signed `Long`. -/
+theorem invbase_int32_wraparound_guard_counterexample :
+    let invBase : BitVec 32 := 0x7fffffff#32
+    let i : BitVec 32 := 1#32
+    let arrLen : BitVec 32 := 10#32
+    (invBase + i).toInt < arrLen.toInt ∧
+    (invBase + i).toInt < 0 ∧
+    ¬ (invBase.toInt + i.toInt < arrLen.toInt) := by
+  dsimp
+  refine ⟨by decide, by decide, by decide⟩
+
+/-- Constructive Counterexample 10d (Unsigned `<u` Strip Compare Unsound with Positive `invBase`):
+    With `invBase = 10#32`, `curIdx = -5#32`, and `stripBound = 5#32`, the based RCE guard
+    `0 ≤ curIdx.toInt + invBase.toInt` holds (`5 ≥ 0`) and signed `curIdx.toInt < stripBound.toInt`
+    holds (`-5 < 5`), yet unsigned `curIdx.toNat < stripBound.toNat` evaluates to `4294967291 < 5`
+    (`False`), silently skipping the loop! Proves why `canUseUnsignedAscComp` MUST require
+    `invBaseOpt.isEmpty`. -/
+theorem invbase_negative_idx_unsigned_cmp_unsound_counterexample :
+    let invBase : BitVec 32 := 10#32
+    let curIdx : BitVec 32 := (-5 : Int)
+    let stripBound : BitVec 32 := 5#32
+    0 ≤ curIdx.toInt + invBase.toInt ∧
+    curIdx.toInt < stripBound.toInt ∧
+    ¬ (curIdx.toNat < stripBound.toNat) := by
+  dsimp
+  refine ⟨by decide, by decide, by decide⟩
+
 end HelixBarrierSoundness

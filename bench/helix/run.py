@@ -131,7 +131,9 @@ def run_step(
                 for ln in proc.stdout:
                     if not compact:
                         sys.stdout.write(ln)
+                        sys.stdout.flush()
                     lf.write(ln)
+                    lf.flush()
             finally:
                 try:
                     proc.stdout.close()
@@ -161,6 +163,7 @@ def run_step(
         print(f"[{name}] done rc={rc}{' (TIMEOUT)' if timed_out else ''} in {dt:.1f}s")
     else:
         print(f"==================== [{name}] rc={rc}{' (TIMEOUT)' if timed_out else ''} ({dt:.1f}s) ====================")
+    sys.stdout.flush()
     return rc
 
 
