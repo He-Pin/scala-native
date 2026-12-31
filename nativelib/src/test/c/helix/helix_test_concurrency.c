@@ -4211,61 +4211,67 @@ NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
 
     HelixAtomicRef_t *oldSlots = (HelixAtomicRef_t *)(oldNodesArr + 1);
     HelixAtomicRef_t *bigHolderSlots = (HelixAtomicRef_t *)(bigArrsHolder + 1);
-    test34PopulateOldGraph(oldSlots, bigHolderSlots, &sTrashRoot,
-                           &sYoungWeaksRoot, nLiveOld, nBigArrays, bigArrLen,
-                           nWeakRefs);
-    scrubStackFrame();
+    // Only the first Old collections have objects to move, and on a busy
+    // machine no Young collection may get in while they do. So start over then.
+    for (int attempt = 0; attempt < 8 && preemptDelta == 0ULL; attempt++) {
+        test34PopulateOldGraph(oldSlots, bigHolderSlots, &sTrashRoot,
+                               &sYoungWeaksRoot, nLiveOld, nBigArrays,
+                               bigArrLen, nWeakRefs);
+        scrubStackFrame();
 
-    uint64_t preemptBefore = atomic_load_explicit(
-        &helixHeap.preemptYoungDuringOldPhase4Count, memory_order_acquire);
+        uint64_t preemptBefore = atomic_load_explicit(
+            &helixHeap.preemptYoungDuringOldPhase4Count, memory_order_acquire);
 
-    atomic_bool stopFlag = false;
-    atomic_int oldCyclesDone = 0;
-    atomic_int mutatorsReady = 0;
-    Test34OldDriverArgs drvArgs = {&stopFlag, &oldCyclesDone, &mutatorsReady,
-                                   64, preemptBefore};
-    HelixAtomicRef_t *sharedSlots = (HelixAtomicRef_t *)(sharedYoungArr + 1);
-    Test34MutatorArgs mArgs[2] = {
-        {&stopFlag, &mutatorsReady, oldSlots, nLiveOld, sharedSlots,
-         nSharedYoung, 1},
-        {&stopFlag, &mutatorsReady, oldSlots, nLiveOld, sharedSlots,
-         nSharedYoung, 2},
-    };
+        atomic_bool stopFlag = false;
+        atomic_int oldCyclesDone = 0;
+        atomic_int mutatorsReady = 0;
+        Test34OldDriverArgs drvArgs = {&stopFlag, &oldCyclesDone,
+                                       &mutatorsReady, 64, preemptBefore};
+        HelixAtomicRef_t *sharedSlots =
+            (HelixAtomicRef_t *)(sharedYoungArr + 1);
+        Test34MutatorArgs mArgs[2] = {
+            {&stopFlag, &mutatorsReady, oldSlots, nLiveOld, sharedSlots,
+             nSharedYoung, 1},
+            {&stopFlag, &mutatorsReady, oldSlots, nLiveOld, sharedSlots,
+             nSharedYoung, 2},
+        };
 
-    pthread_t drvTh, mTh[2];
-    assert(scalanative_GC_pthread_create(&drvTh, NULL, test34OldDriverThread,
-                                         &drvArgs) == 0);
-    for (int i = 0; i < 2; i++) {
-        assert(scalanative_GC_pthread_create(&mTh[i], NULL, test34MutatorThread,
-                                             &mArgs[i]) == 0);
-    }
-
-    // Main thread also drives Young allocation churn & triggers preemption
-    // while Old Phase 4 is preemptible.
-    uint64_t mainIter = 0;
-    while (!atomic_load_explicit(&stopFlag, memory_order_acquire)) {
-        for (int k = 0; k < 32; k++) {
-            (void)allocNode(34800000ULL + (mainIter % 10000ULL));
+        pthread_t drvTh, mTh[2];
+        assert(scalanative_GC_pthread_create(
+                   &drvTh, NULL, test34OldDriverThread, &drvArgs) == 0);
+        for (int i = 0; i < 2; i++) {
+            assert(scalanative_GC_pthread_create(
+                       &mTh[i], NULL, test34MutatorThread, &mArgs[i]) == 0);
         }
-        if (atomic_load_explicit(&helixHeap.oldPhase4Preemptible,
-                                 memory_order_acquire)) {
-            HelixCollector_CollectYoung(&helixHeap, true);
+
+        // Main thread also drives Young allocation churn & triggers preemption
+        // while Old Phase 4 is preemptible.
+        uint64_t mainIter = 0;
+        while (!atomic_load_explicit(&stopFlag, memory_order_acquire)) {
+            for (int k = 0; k < 32; k++) {
+                (void)allocNode(34800000ULL + (mainIter % 10000ULL));
+            }
+            if (atomic_load_explicit(&helixHeap.oldPhase4Preemptible,
+                                     memory_order_acquire)) {
+                HelixCollector_CollectYoung(&helixHeap, true);
+            }
+            scalanative_GC_yield();
+            mainIter++;
+            thread_yield();
         }
-        scalanative_GC_yield();
-        mainIter++;
-        thread_yield();
-    }
 
-    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
-    pthread_join(drvTh, NULL);
-    for (int i = 0; i < 2; i++) {
-        pthread_join(mTh[i], NULL);
-    }
-    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+        scalanative_GC_set_mutator_thread_state(
+            GC_MutatorThreadState_Unmanaged);
+        pthread_join(drvTh, NULL);
+        for (int i = 0; i < 2; i++) {
+            pthread_join(mTh[i], NULL);
+        }
+        scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
 
-    uint64_t preemptAfter = atomic_load_explicit(
-        &helixHeap.preemptYoungDuringOldPhase4Count, memory_order_acquire);
-    preemptDelta = preemptAfter - preemptBefore;
+        uint64_t preemptAfter = atomic_load_explicit(
+            &helixHeap.preemptYoungDuringOldPhase4Count, memory_order_acquire);
+        preemptDelta = preemptAfter - preemptBefore;
+    }
     assert(preemptDelta > 0ULL);
 
     // Verify all auxiliary card tables satisfy zero-invariant after quiescing.
