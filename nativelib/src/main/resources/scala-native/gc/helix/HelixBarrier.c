@@ -1211,6 +1211,16 @@ NOINLINE void *scalanative_GC_pin_scoped(void *obj) {
                     &heap->youngPinLiveBitmap,
                     HelixHeap_GranuleIndex(heap, (uintptr_t)base));
             }
+            if (UNLIKELY(!atomic_load_explicit(
+                    &heap->youngLeafSegregationActive, memory_order_relaxed))) {
+                HelixRegionState rSt = (HelixRegionState)atomic_load_explicit(
+                    &r->state, memory_order_acquire);
+                if (rSt == HELIX_REGION_YOUNG ||
+                    rSt == HELIX_REGION_YOUNG_SURVIVOR) {
+                    atomic_store_explicit(&heap->youngLeafSegregationActive,
+                                          true, memory_order_release);
+                }
+            }
             return (void *)((uint8_t *)base + interiorOff);
         }
 

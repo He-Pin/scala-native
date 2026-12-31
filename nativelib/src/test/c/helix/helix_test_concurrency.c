@@ -3410,8 +3410,19 @@ NOINLINE void test_pointer_free_leaf_bypass(void) {
     assert(!HelixObject_IsPointerFree(suspendedStacksRtti));
 
     // Quiesce background GC while performing controlled direct evacuation unit
-    // checks on a freshly allocated Young region.
+    // checks on a freshly allocated Young region. Demand-activate `YOUNG_LEAF`
+    // segregation via a real scoped Young pin first so `byte[1024]` routes to
+    // `activeYoungLeafPool`.
     quiesceBgGcBegin();
+    {
+        Object *pinTrigger = (Object *)scalanative_GC_alloc_small(
+            emptyObjRtti, sizeof(ObjectHeader));
+        void *scoped = scalanative_GC_pin_scoped((void *)pinTrigger);
+        assert(scoped == (void *)pinTrigger);
+        scalanative_GC_unpin_scoped(scoped);
+        assert(atomic_load_explicit(&helixHeap.youngLeafSegregationActive,
+                                    memory_order_acquire));
+    }
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
     HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
     HelixActivePool_ResetSlots(&helixHeap.activeYoungLeafPool);

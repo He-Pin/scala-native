@@ -1255,6 +1255,21 @@ uint64_t HelixPolicy_SelectDirectBufferAlignment(uint64_t capacity,
     return 0ULL;
 }
 
+bool HelixPolicy_ShouldUseYoungLeafPool(bool segregationActive, uint32_t freeR,
+                                        uint32_t reserveR,
+                                        uint32_t activeStripes) {
+    if (!segregationActive) {
+        return false;
+    }
+    uint32_t stripes = activeStripes < 1U ? 1U : activeStripes;
+    uint32_t margin =
+        (stripes > (UINT32_MAX >> 1U)) ? UINT32_MAX : (stripes << 1U);
+    if (margin < 4U) {
+        margin = 4U;
+    }
+    return (freeR > reserveR) && ((freeR - reserveR) > margin);
+}
+
 uint32_t HelixPolicy_ComputeStarvedNurseryCap(uint32_t committed,
                                               uint32_t activeStripes) {
     uint32_t stripes = activeStripes < 1U ? 1U : activeStripes;

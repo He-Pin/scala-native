@@ -313,7 +313,10 @@ scalanative_GC_helix_alloc_raw_ptr_box(void *info, size_t size) {
                 Helix_AlignUp(sizeof(ArrayHeader) + (length << (SHIFT)),       \
                               HELIX_ALLOC_ALIGNMENT);                          \
             if (size >= HELIX_YOUNG_LEAF_MIN_BYTES &&                          \
-                HelixObject_IsPointerFreeArray(info)) {                        \
+                HelixObject_IsPointerFreeArray(info) &&                        \
+                UNLIKELY(atomic_load_explicit(                                 \
+                    &helixHeap.youngLeafSegregationActive,                     \
+                    memory_order_relaxed))) {                                  \
                 void *leafMem = helixTryFastLeafTlabAlloc(size);               \
                 if (LIKELY(leafMem != NULL)) {                                 \
                     ArrayHeader *arr = (ArrayHeader *)leafMem;                 \
@@ -369,7 +372,9 @@ scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
         size_t size = Helix_AlignUp(sizeof(ArrayHeader) + length * stride,
                                     HELIX_ALLOC_ALIGNMENT);
         if (size >= HELIX_YOUNG_LEAF_MIN_BYTES &&
-            HelixObject_IsPointerFreeArray(info)) {
+            HelixObject_IsPointerFreeArray(info) &&
+            UNLIKELY(atomic_load_explicit(&helixHeap.youngLeafSegregationActive,
+                                          memory_order_relaxed))) {
             void *leafMem = helixTryFastLeafTlabAlloc(size);
             if (LIKELY(leafMem != NULL)) {
                 ArrayHeader *arr = (ArrayHeader *)leafMem;
@@ -467,7 +472,10 @@ scalanative_GC_helix_copy_of_prim(Rtti *arrcls, void *srcObj, size_t srcPos,
             void *mem = NULL;
             bool usedLeafTlab = false;
             if (size >= HELIX_YOUNG_LEAF_MIN_BYTES &&
-                HelixObject_IsPointerFreeArray(arrcls)) {
+                HelixObject_IsPointerFreeArray(arrcls) &&
+                UNLIKELY(
+                    atomic_load_explicit(&helixHeap.youngLeafSegregationActive,
+                                         memory_order_relaxed))) {
                 mem = helixTryFastLeafTlabAlloc(size);
                 usedLeafTlab = (mem != NULL);
             } else {

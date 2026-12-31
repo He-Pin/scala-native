@@ -398,6 +398,17 @@ uint64_t HelixPolicy_SelectDirectBufferAlignment(uint64_t capacity,
                                                  uint64_t pageSize,
                                                  uint64_t requestedAlignment);
 
+// Demand-activated Young `LEAF` pool segregation with tight-heap headroom
+// guard: keeps pure-managed services with zero FFI pinning on a single unified
+// `activeYoungPool` (eliminating dual-pool active-region/TLAB fragmentation and
+// per-array `allocBitmap` release stores), and collapses back to the unified
+// pool when `freeR <= reserveR + max(4, 2 * max(1, activeStripes))` so
+// concurrent FFI + tight-heap RPC workloads never fragment their last free
+// regions into micro-Young-GC storms.
+bool HelixPolicy_ShouldUseYoungLeafPool(bool segregationActive, uint32_t freeR,
+                                        uint32_t reserveR,
+                                        uint32_t activeStripes);
+
 uint32_t HelixPolicy_ComputeStarvedNurseryCap(uint32_t committed,
                                               uint32_t activeStripes);
 

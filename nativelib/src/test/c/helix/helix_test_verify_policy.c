@@ -14124,6 +14124,43 @@ void test_elastic_square_wave_pacing_membalancer_pi_and_redline_snapback(void) {
            "snap-back OK)\n");
 }
 
+static NOINLINE void t128AllocHolderAndLeaves(_Atomic(uintptr_t) *holdRoot,
+                                              uint32_t nSlots, size_t elemSz) {
+    ArrayHeader *holder = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, nSlots, sizeof(HelixRef_t));
+    assert(holder != NULL);
+    helixStoreRef(holdRoot, holder);
+    for (uint32_t i = 0U; i < nSlots; i++) {
+        ArrayHeader *leaf = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, elemSz, 1U);
+        assert(leaf != NULL);
+        ((uint8_t *)(leaf + 1))[0] = (uint8_t)(i & 0xFFU);
+        ArrayHeader *hCur = (ArrayHeader *)helixLoadRef(holdRoot);
+        helixStoreRef(&((HelixAtomicRef_t *)(hCur + 1))[i], leaf);
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungLeafPool);
+}
+
+static NOINLINE void t128DropHalfPerRegion(_Atomic(uintptr_t) *holdRoot,
+                                           uint32_t nSlots) {
+    uint32_t seenInRegion[512];
+    memset(seenInRegion, 0, sizeof(seenInRegion));
+    ArrayHeader *hOld = (ArrayHeader *)helixLoadRef(holdRoot);
+    HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(hOld + 1);
+    for (uint32_t i = 0U; i < nSlots; i++) {
+        void *elem = helixLoadRef(&slots[i]);
+        if (elem == NULL) {
+            continue;
+        }
+        uint32_t rid = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)elem);
+        if (rid < 512U && (seenInRegion[rid]++ & 1U) == 1U) {
+            helixStoreRef(&slots[i], NULL);
+        }
+    }
+}
+
 void test_elastic_pulse_cross_review_container_and_proportional_redline(void) {
     printf("  [Test 128] Elastic cross-review fixes, container-unified hold "
            "floor, scale-invariant burst growth & proportional Redline...\n");
@@ -14483,20 +14520,7 @@ void test_elastic_pulse_cross_review_container_and_proportional_redline(void) {
             if (elemSz < 4096U) {
                 elemSz = 4096U;
             }
-            ArrayHeader *holder = (ArrayHeader *)scalanative_GC_alloc_array(
-                objArrayRtti, nSlots, sizeof(HelixRef_t));
-            assert(holder != NULL);
-            helixStoreRef(&t128HoldRoot, holder);
-            for (uint32_t i = 0U; i < nSlots; i++) {
-                ArrayHeader *leaf = (ArrayHeader *)scalanative_GC_alloc_array(
-                    byteArrayRtti, elemSz, 1U);
-                assert(leaf != NULL);
-                ((uint8_t *)(leaf + 1))[0] = (uint8_t)(i & 0xFFU);
-                ArrayHeader *hCur = (ArrayHeader *)helixLoadRef(&t128HoldRoot);
-                helixStoreRef(&((HelixAtomicRef_t *)(hCur + 1))[i], leaf);
-            }
-            HelixMutatorThread_RetireBuffers(currentMutatorThread);
-            HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+            t128AllocHolderAndLeaves(&t128HoldRoot, nSlots, elemSz);
             scrubStackFrame();
             // Promote all alternating `(keep, drop)` cohorts into Old regions.
             uint32_t promoRounds = (uint32_t)helixHeap.maxPromotionAge + 2U;
@@ -14506,14 +14530,10 @@ void test_elastic_pulse_cross_review_container_and_proportional_redline(void) {
             for (uint32_t r = 0U; r < promoRounds; r++) {
                 (void)HelixCollector_CollectYoung(&helixHeap, true);
             }
-            // Drop odd-indexed objects (always keeping the final slot too) so
-            // every promoted Old region stays ~50% live + ~50% dead with zero
-            // 0%-live empty regions.
-            ArrayHeader *hOld = (ArrayHeader *)helixLoadRef(&t128HoldRoot);
-            for (uint32_t i = 1U; i + 1U < nSlots; i += 2U) {
-                helixStoreRef(&((HelixAtomicRef_t *)(hOld + 1))[i], NULL);
-            }
-            hOld = NULL;
+            // Drop every second object inside each promoted Old region so
+            // every Old region stays ~50% live + ~50% dead (and any single-
+            // object tail region stays live) with zero 0%-live empty regions.
+            t128DropHalfPerRegion(&t128HoldRoot, nSlots);
             scrubStackFrame();
             (void)HelixCollector_CollectYoung(&helixHeap, true);
 
@@ -19476,6 +19496,40 @@ void test_young_leaf_segregation_and_unchecked_perm_pin_old(void) {
     bool savedVerify =
         atomic_load_explicit(&heap->verifyEnabled, memory_order_acquire);
     HelixVerify_SetEnabled(heap, true);
+
+    // 0. Policy & demand-activation checks:
+    //    - Pure policy boundary checks (inactive, tight-heap headroom guard,
+    //      ample headroom, and overflow-safe UINT32_MAX stripes).
+    assert(!HelixPolicy_ShouldUseYoungLeafPool(false, 512U, 32U, 2U));
+    assert(!HelixPolicy_ShouldUseYoungLeafPool(true, 32U, 32U, 2U));
+    assert(!HelixPolicy_ShouldUseYoungLeafPool(true, 36U, 32U, 2U));
+    assert(HelixPolicy_ShouldUseYoungLeafPool(true, 37U, 32U, 2U));
+    assert(!HelixPolicy_ShouldUseYoungLeafPool(true, 40U, 32U, 4U));
+    assert(HelixPolicy_ShouldUseYoungLeafPool(true, 41U, 32U, 4U));
+    assert(!HelixPolicy_ShouldUseYoungLeafPool(true, 10U, 32U, 1U));
+    assert(
+        !HelixPolicy_ShouldUseYoungLeafPool(true, UINT32_MAX, 32U, UINT32_MAX));
+
+    //    - Before any Young FFI pin has been observed, `>= 512 B` primitive
+    //      arrays stay on unified `activeYoungPool` (zero dual-pool waste);
+    //      the first `pin_scoped` on a Young object latches
+    //      `youngLeafSegregationActive = true`.
+    atomic_store_explicit(&heap->youngLeafSegregationActive, false,
+                          memory_order_release);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&heap->activeYoungPool);
+    HelixActivePool_ResetSlots(&heap->activeYoungLeafPool);
+    ArrayHeader *prePinArr =
+        (ArrayHeader *)scalanative_GC_helix_alloc_array_1(byteArrayRtti, 1024U);
+    assert(prePinArr != NULL);
+    uint32_t prePinR = HelixHeap_RegionIndex(heap, (uintptr_t)prePinArr);
+    assert(
+        !HelixRegion_HasFlag(&heap->regions[prePinR], HELIX_REGION_FLAG_LEAF));
+    void *preScoped = scalanative_GC_pin_scoped((void *)prePinArr);
+    assert(preScoped == (void *)prePinArr);
+    assert(atomic_load_explicit(&heap->youngLeafSegregationActive,
+                                memory_order_acquire));
+    scalanative_GC_unpin_scoped(preScoped);
 
     // 1 & 2. Mixed Young vs dead pinned YOUNG_LEAF: immediate in-Young reclaim.
     uint32_t mixedR = UINT32_MAX;

@@ -228,6 +228,26 @@ int main(void) {
         assert(deferBg);
     }
 
+    // Demand-activated YOUNG_LEAF pool & tight-heap headroom guard (full
+    // unconstrained uint32 domain: zero shift/subtraction overflow UB).
+    bool symSegActive = nondet_bool();
+    uint32_t symFreeR = nondet_uint32();
+    uint32_t symResR = nondet_uint32();
+    uint32_t symStripes = nondet_uint32();
+    bool useLeafPool = HelixPolicy_ShouldUseYoungLeafPool(
+        symSegActive, symFreeR, symResR, symStripes);
+    if (!symSegActive || symFreeR <= symResR) {
+        assert(!useLeafPool);
+    } else {
+        uint64_t effS = (symStripes < 1U) ? 1ULL : (uint64_t)symStripes;
+        uint64_t margin64 = effS * 2ULL;
+        if (margin64 < 4ULL) {
+            margin64 = 4ULL;
+        }
+        uint64_t head64 = (uint64_t)symFreeR - (uint64_t)symResR;
+        assert(useLeafPool == (head64 > margin64));
+    }
+
 #ifdef HELIX_CBMC_BROKEN_MODEL
     // Negative self-test: falsely claim `CanReserveDirectMemory` allows
     // 64-bit wraparound (`reserved = UINT64_MAX - 10, req = 20, limit =

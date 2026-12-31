@@ -492,6 +492,7 @@ typedef struct HelixHeap {
     uint32_t metadataCommittedRegions;
     atomic_bool youngMetadataReady;
     atomic_bool youngPermPinSeen;
+    atomic_bool youngLeafSegregationActive;
     atomic_bool youngPinProbeReady;
     atomic_bool oldMetadataReady;
     _Atomic(uint32_t) groupRSetReadyMask;
@@ -1593,6 +1594,11 @@ static inline void HelixHeap_RecordPermanentPin(HelixHeap *heap, HelixRegion *r,
             if (!atomic_load_explicit(&heap->youngPermPinSeen,
                                       memory_order_relaxed)) {
                 atomic_store_explicit(&heap->youngPermPinSeen, true,
+                                      memory_order_release);
+            }
+            if (!atomic_load_explicit(&heap->youngLeafSegregationActive,
+                                      memory_order_relaxed)) {
+                atomic_store_explicit(&heap->youngLeafSegregationActive, true,
                                       memory_order_release);
             }
         }

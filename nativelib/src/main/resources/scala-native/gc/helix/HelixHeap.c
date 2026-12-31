@@ -2591,6 +2591,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->metadataCommittedRegions = initRegions;
     atomic_init(&heap->youngMetadataReady, false);
     atomic_init(&heap->youngPermPinSeen, false);
+    atomic_init(&heap->youngLeafSegregationActive, false);
     atomic_init(&heap->youngPinProbeReady, false);
     heap->youngPinLiveBitmap.words = NULL;
     atomic_init(&heap->oldMetadataReady, false);
@@ -3340,6 +3341,8 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     atomic_store_explicit(&heap->youngMetadataReady, false,
                           memory_order_release);
     atomic_store_explicit(&heap->youngPermPinSeen, false, memory_order_release);
+    atomic_store_explicit(&heap->youngLeafSegregationActive, false,
+                          memory_order_release);
     atomic_store_explicit(&heap->youngPinProbeReady, false,
                           memory_order_release);
     atomic_store_explicit(&heap->oldMetadataReady, false, memory_order_release);

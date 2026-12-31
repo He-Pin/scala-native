@@ -653,12 +653,16 @@ static void recordAllocationPublish(HelixHeap *heap, MutatorThread *self,
         (void)alignedSize;
 #endif
     } else if (alignedSize >= HELIX_YOUNG_LEAF_MIN_BYTES &&
-               HelixObject_IsPointerFree(rtti)) {
-        // Publish per-object allocBitmap bits for `>= 512 B` Young `LEAF`
-        // allocations (strictly after `ArrayHeader_SetDimensions` and
+               HelixObject_IsPointerFree(rtti) &&
+               HelixRegion_HasFlag(
+                   &heap->regions[HelixHeap_RegionIndex(heap, (uintptr_t)obj)],
+                   HELIX_REGION_FLAG_LEAF)) {
+        // Publish per-object allocBitmap bits strictly for `>= 512 B` Young
+        // `LEAF` allocations (after `ArrayHeader_SetDimensions` and
         // `Object_SetRtti`) so `HelixHeap_FindObjectContaining` resolves
         // interior FFI pointers (`pin_raw_ptr` / `pin_scoped` / stack roots)
-        // in O(1) instead of walking a 64 KiB `leafTlab` slice.
+        // in O(1) without adding release-atomic bitmap traffic on unsegregated
+        // non-FFI workloads.
         HelixBitmap_SetExclusiveRelease(&heap->allocBitmap, granule);
     }
 
@@ -2261,6 +2265,20 @@ static void *tryAllocFromRecycledGaps(HelixHeap *heap, HelixAllocBuffer *tlab,
     return (void *)sliceStart;
 }
 
+static inline bool helix_shouldUseYoungLeafPool(const HelixHeap *heap) {
+    if (LIKELY(!atomic_load_explicit(&heap->youngLeafSegregationActive,
+                                     memory_order_relaxed))) {
+        return false;
+    }
+    uint32_t comm = HelixHeap_CommittedRegions(heap);
+    uint32_t freeR =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+    uint32_t resR = HelixHeap_MinFreeReserveForCommitted(heap, comm);
+    uint32_t stripes = atomic_load_explicit(&heap->activeYoungPool.stripeCount,
+                                            memory_order_relaxed);
+    return HelixPolicy_ShouldUseYoungLeafPool(true, freeR, resR, stripes);
+}
+
 static void *allocRawMemoryExBody(HelixHeap *heap, size_t alignedSize,
                                   bool isLeaf, bool allowMediumSuper,
                                   bool forceStallExempt, bool *ioOwnedDeadline,
@@ -2634,15 +2652,32 @@ static void *allocRawMemoryExBody(HelixHeap *heap, size_t alignedSize,
     }
 
     MutatorThread *self = currentMutatorThread;
-    const bool useYoungLeaf =
+    const bool leafEligible =
         (isLeaf && alignedSize >= HELIX_YOUNG_LEAF_MIN_BYTES &&
          !UNLIKELY(helix_isInEmergencyOom()));
-    HelixActiveRegionPool *youngPool =
-        useYoungLeaf ? &heap->activeYoungLeafPool : &heap->activeYoungPool;
-    const bool bypassLeafTlab =
-        useYoungLeaf && (UNLIKELY(HelixAllocProfile_IsEnabled()) ||
+    const bool leafBypassActive =
+        leafEligible && (UNLIKELY(HelixAllocProfile_IsEnabled()) ||
                          UNLIKELY(atomic_load_explicit(&heap->nocacheEnabled,
                                                        memory_order_relaxed)));
+    // Drain any already-open non-CSet `leafTlab` slice even if free headroom
+    // temporarily dipped near `reserveR` (zero new regions claimed, zero
+    // abandoned tail); otherwise delegate to demand-activated + headroom-gated
+    // `HelixPolicy_ShouldUseYoungLeafPool`.
+    const bool canUseExistingLeafTlab =
+        (leafEligible && self != NULL && !leafBypassActive &&
+         self->leafTlab.limit > self->leafTlab.cursor &&
+         alignedSize <=
+             (size_t)(self->leafTlab.limit - self->leafTlab.cursor) &&
+         (self->leafTlab.regionId == UINT32_MAX ||
+          atomic_load_explicit(
+              (_Atomic(uint8_t) *)&heap->csetTable[self->leafTlab.regionId],
+              memory_order_relaxed) == HELIX_CSET_NONE));
+    const bool useYoungLeaf =
+        canUseExistingLeafTlab ||
+        (leafEligible && helix_shouldUseYoungLeafPool(heap));
+    const bool bypassLeafTlab = useYoungLeaf && leafBypassActive;
+    HelixActiveRegionPool *youngPool =
+        useYoungLeaf ? &heap->activeYoungLeafPool : &heap->activeYoungPool;
     HelixAllocBuffer *tlab =
         (self != NULL && !bypassLeafTlab)
             ? (useYoungLeaf ? &self->leafTlab : &self->tlab)
@@ -4290,11 +4325,11 @@ HelixHeap_CopyOfPrimSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
     bool usedTlab = false;
     bool triggeredDirectCheck = false;
 
-    // Direct Young `LEAF` slice fast path for [2 KiB .. regionSize / 2]
-    // primitive copies: claims a 512B-aligned slice directly from
-    // `activeYoungLeafPool` (`HELIX_REGION_FLAG_LEAF`) while skipping `memset`
-    // over `[0 .. sizeof(ArrayHeader) + copyBytes)` (the exact bytes
-    // immediately written by header stores + `memcpy`).
+    // Direct Young slice fast path for [2 KiB .. regionSize / 2] primitive
+    // copies: claims a 512B-aligned slice directly from `activeYoungLeafPool`
+    // (when demand-activated with headroom) or unified `activeYoungPool` while
+    // skipping `memset` over `[0 .. sizeof(ArrayHeader) + copyBytes)` (the
+    // exact bytes immediately written by header stores + `memcpy`).
     if (alignedSize >= 2048U && alignedSize <= (helixHeap.regionSize >> 1) &&
         LIKELY(!HelixObject_IsIntrinsicPinned(arrcls) &&
                HelixObject_IsPointerFree(arrcls) &&
@@ -4309,25 +4344,31 @@ HelixHeap_CopyOfPrimSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
         uintptr_t threadSalt =
             (self != NULL) ? (uintptr_t)self : (uintptr_t)&threadSalt;
         size_t skipPrefix = sizeof(ArrayHeader) + copyBytes;
-        HelixAllocBuffer *leafTlab = (self != NULL) ? &self->leafTlab : NULL;
-        if (leafTlab != NULL && leafTlab->regionId != UINT32_MAX &&
+        const bool copyUseLeaf = helix_shouldUseYoungLeafPool(&helixHeap);
+        HelixActiveRegionPool *copyPool = copyUseLeaf
+                                              ? &helixHeap.activeYoungLeafPool
+                                              : &helixHeap.activeYoungPool;
+        HelixAllocBuffer *copyTlab =
+            (self != NULL) ? (copyUseLeaf ? &self->leafTlab : &self->tlab)
+                           : NULL;
+        if (copyTlab != NULL && copyTlab->regionId != UINT32_MAX &&
             atomic_load_explicit(
-                (_Atomic(uint8_t) *)&helixHeap.csetTable[leafTlab->regionId],
+                (_Atomic(uint8_t) *)&helixHeap.csetTable[copyTlab->regionId],
                 memory_order_relaxed) == HELIX_CSET_NONE) {
             arr = (ArrayHeader *)tryDirectAllocFromYoungRegionEx(
-                &helixHeap, leafTlab->regionId, alignedSize, skipPrefix, NULL,
-                true);
+                &helixHeap, copyTlab->regionId, alignedSize, skipPrefix, NULL,
+                copyUseLeaf);
         }
         if (arr == NULL) {
             arr = (ArrayHeader *)tryDirectAllocFromActiveYoungPoolEx(
-                &helixHeap, &helixHeap.activeYoungLeafPool, alignedSize,
-                skipPrefix, threadSalt, true);
+                &helixHeap, copyPool, alignedSize, skipPrefix, threadSalt,
+                copyUseLeaf);
         }
         if (arr == NULL &&
             hasFreeRegionsForMutator(&helixHeap, HELIX_RESERVE_NONE)) {
             arr = (ArrayHeader *)allocDirectFromNewYoungRegionEx(
-                &helixHeap, &helixHeap.activeYoungLeafPool, alignedSize,
-                skipPrefix, threadSalt, HELIX_RESERVE_NONE, true);
+                &helixHeap, copyPool, alignedSize, skipPrefix, threadSalt,
+                HELIX_RESERVE_NONE, copyUseLeaf);
         }
         if (arr != NULL) {
             triggeredDirectCheck = true;

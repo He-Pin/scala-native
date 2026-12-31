@@ -2598,5 +2598,51 @@ theorem young_pin_probe_dekker_no_lost_pin
   dsimp only
   cases initSeesTrans <;> cases ffiSeesArmed <;> simp_all
 
+/-!
+### Section 10b: Demand-Activated `YOUNG_LEAF` Pool & Tight-Heap Headroom Guard
+
+1:1 mirror of `HelixPolicy_ShouldUseYoungLeafPool` (`HelixPolicy.c`):
+- When `segregationActive = false` (zero Young FFI pins observed), always
+  returns `false` (zero dual-pool TLAB/region fragmentation on pure-managed
+  workloads).
+- Even when `segregationActive = true`, returns `false` whenever
+  `freeR ≤ reserveR + max 4 (2 * max 1 activeStripes)` so tight heaps never
+  split their last free regions into back-to-back micro-Young-GC storms.
+- Monotone in `freeR`: adding free headroom never disables an active pool.
+-/
+
+def youngLeafHeadroomMargin (activeStripes : Nat) : Nat :=
+  max 4 (2 * max 1 activeStripes)
+
+def shouldUseYoungLeafPool (segregationActive : Bool) (freeR reserveR activeStripes : Nat) : Bool :=
+  segregationActive && decide (freeR > reserveR + youngLeafHeadroomMargin activeStripes)
+
+theorem young_leaf_pool_inactive_false (freeR reserveR activeStripes : Nat) :
+    shouldUseYoungLeafPool false freeR reserveR activeStripes = false := by
+  simp [shouldUseYoungLeafPool]
+
+theorem young_leaf_pool_tight_headroom_false
+    (segActive : Bool) (freeR reserveR activeStripes : Nat)
+    (hTight : freeR ≤ reserveR + youngLeafHeadroomMargin activeStripes) :
+    shouldUseYoungLeafPool segActive freeR reserveR activeStripes = false := by
+  unfold shouldUseYoungLeafPool
+  have hNotGt : ¬ (freeR > reserveR + youngLeafHeadroomMargin activeStripes) := by omega
+  simp [hNotGt]
+
+theorem young_leaf_pool_active_ample_headroom_true
+    (freeR reserveR activeStripes : Nat)
+    (hAmple : freeR > reserveR + youngLeafHeadroomMargin activeStripes) :
+    shouldUseYoungLeafPool true freeR reserveR activeStripes = true := by
+  simp [shouldUseYoungLeafPool, hAmple]
+
+theorem young_leaf_pool_monotone_free
+    (segActive : Bool) (free1 free2 reserveR activeStripes : Nat)
+    (hLe : free1 ≤ free2)
+    (hTrue : shouldUseYoungLeafPool segActive free1 reserveR activeStripes = true) :
+    shouldUseYoungLeafPool segActive free2 reserveR activeStripes = true := by
+  unfold shouldUseYoungLeafPool at hTrue ⊢
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hTrue ⊢
+  exact ⟨hTrue.1, by omega⟩
+
 end HelixPinRescue
 
