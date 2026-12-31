@@ -20496,6 +20496,45 @@ static NOINLINE void t148Check(void *const *root) {
         assert(bytes[i] == 0x5C);
 }
 
+// Another thread can drop the pin for a call while the pause runs. So a root
+// scan that finds only such a pin must still pin the region for the cycle.
+static NOINLINE void t148ScanWithCallPin(HelixHeap *heap) {
+    void *array = scalanative_GC_helix_alloc_array_1(byteArrayRtti, T148_BYTES);
+    assert(array != NULL);
+    const uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)array);
+    HelixRegion *region = &heap->regions[rIdx];
+    assert(HelixRegion_HasFlag(region, HELIX_REGION_FLAG_LEAF));
+    assert(atomic_load(&region->permanentPinCount) == 0U);
+
+    HelixRootScanCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.heap = heap;
+    ctx.committed = HelixHeap_CommittedRegions(heap);
+    ctx.filter = HELIX_ROOT_FILTER_YOUNG_ONLY;
+    ctx.pinRegions = true;
+    // One word, and enough of them for the scan that takes several at once.
+    word_t *words[64];
+    for (size_t i = 0U; i < 64U; i++)
+        words[i] = (word_t *)array;
+    const uint8_t savedPin = atomic_load(&region->cyclePinned);
+    HelixRegion_AddTransientPin(region);
+    for (size_t count = 1U; count <= 64U; count *= 64U) {
+        HelixRegion_ClearCyclePinMask(region, HELIX_CYCLE_PIN_YOUNG);
+        HelixRoots_ScanConservativeRange(&ctx, words, count, sizeof(word_t));
+        assert((atomic_load(&region->cyclePinned) & HELIX_CYCLE_PIN_YOUNG) !=
+               0U);
+    }
+    HelixRegion_ClearCyclePinMask(region, HELIX_CYCLE_PIN_YOUNG);
+    uint64_t *bits =
+        (uint64_t *)calloc((ctx.committed + 63U) / 64U, sizeof(uint64_t));
+    assert(bits != NULL);
+    HelixRoots_BuildReadOnlyYoungBits(heap, ctx.committed, bits);
+    assert((bits[rIdx >> 6] >> (rIdx & 63U)) & 1U);
+    free(bits);
+    HelixRegion_ReleaseTransientPin(region);
+    atomic_store(&region->cyclePinned, savedPin);
+}
+
 // Test 148: a Young collection takes back a pinned leaf region once it finds no
 // object in it alive. An address in a box is all that keeps this array.
 NOINLINE void test_raw_ptr_box_keeps_pinned_leaf_region(void) {
@@ -20536,6 +20575,13 @@ NOINLINE void test_raw_ptr_box_keeps_pinned_leaf_region(void) {
     }
     t148Root = NULL;
     HelixHeap_RemoveCustomRoots(heap, &t148Root, &t148Root + 1);
+
+    HelixCollector_CollectFullSTW(heap, true, false);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&heap->activeYoungLeafPool);
+    quiesceBgGcBegin();
+    t148ScanWithCallPin(heap);
+    quiesceBgGcEnd();
     atomic_store(&heap->youngLeafSegregationActive, wasActive);
     t145ScrubStack();
     HelixCollector_CollectFullSTW(heap, true, false);

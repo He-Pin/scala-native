@@ -210,6 +210,18 @@ static inline bool HelixRegion_HasFlag(const HelixRegion *r, uint32_t flag) {
             flag) != 0U;
 }
 
+// Whether a Young region stays where it is with all it holds, whatever else a
+// Young root scan finds. Other pins do not promise that: a thread outside the
+// managed heap can drop the one for a call during the pause, and a leaf region
+// with a permanent pin goes once no object in it turns out to be alive.
+static inline bool HelixRegion_StaysInYoungGc(const HelixRegion *r) {
+    return (atomic_load_explicit(&r->cyclePinned, memory_order_relaxed) &
+            HELIX_CYCLE_PIN_YOUNG) != 0U ||
+           (atomic_load_explicit(&r->permanentPinCount, memory_order_relaxed) >
+                0U &&
+            !HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF));
+}
+
 static inline bool HelixRegion_HasFlagRelaxed(const HelixRegion *r,
                                               uint32_t flag) {
     return (atomic_load_explicit(&r->regionFlags, memory_order_relaxed) &
