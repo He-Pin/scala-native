@@ -122,6 +122,42 @@ entry:
 }
 EOF_T
 
+# 3b. A field is copied across a safepoint. Without a heap base in between, the
+# encode and the decode cancel out, which must not bring back the old index.
+sed -n '1,/^declare void @sink/p' "$WORK_DIR/prelude.ll" > "$WORK_DIR/copied.ll"
+cat >> "$WORK_DIR/copied.ll" << 'EOF_T'
+define linkonce_odr hidden ptr addrspace(1) @helix_late_decode(i32 %e) #1 {
+  %z = zext i32 %e to i64
+  %s = shl i64 %z, 3
+  %raw = inttoptr i64 %s to ptr
+  %p = addrspacecast ptr %raw to ptr addrspace(1)
+  ret ptr addrspace(1) %p
+}
+
+define linkonce_odr hidden i32 @helix_late_encode(ptr addrspace(1) %p) #2 {
+  %raw = addrspacecast ptr addrspace(1) %p to ptr
+  %a = ptrtoint ptr %raw to i64
+  %s = lshr i64 %a, 3
+  %t = trunc i64 %s to i32
+  ret i32 %t
+}
+
+define void @t(ptr addrspace(1) %o) gc "statepoint-example" {
+entry:
+  %slot = addrspacecast ptr addrspace(1) %o to ptr
+  %e = load i32, ptr %slot, align 4
+  %p = call ptr addrspace(1) @helix_late_decode(i32 %e)
+  call void @safepoint()
+  %n = call i32 @helix_late_encode(ptr addrspace(1) %p)
+  %to = addrspacecast ptr addrspace(1) %o to ptr
+  store i32 %n, ptr %to, align 4
+  ret void
+}
+
+attributes #1 = { noinline nounwind willreturn "helix-late-decode" }
+attributes #2 = { noinline nounwind willreturn "helix-late-encode" }
+EOF_T
+
 # 4. Decode of a PHI whose inputs were loaded before a safepoint.
 mk decode_phi << 'EOF_T'
 define ptr addrspace(1) @t(ptr addrspace(1) %o, i1 %c) gc "statepoint-example" {
@@ -609,6 +645,9 @@ elif name == 'encode_hoisted':
     if first(r'ptrtoint') < first(r'gc.relocate'): fail("encode does not use relocated pointer")
 elif name == 'round_trip':
     if 'inttoptr' in body or 'ptrtoint' in body: fail("round trip not folded")
+elif name == 'copied':
+    if not (0 <= first(r'inttoptr') < sp[0]): fail("decode not before statepoint")
+    if not (first(r'ptrtoint') > sp[0]): fail("encode not after statepoint")
 elif name == 'decode_phi':
     if body.count('inttoptr') != 2: fail("expected one decode per incoming value")
     blk_a = body.split('\na:')[1].split('\nb:')[0]
@@ -709,7 +748,7 @@ run_case() {
 
 run_all() {
   level="$1"
-  for name in decode_sunk encode_hoisted round_trip decode_phi decode_phi_invoke \
+  for name in decode_sunk encode_hoisted round_trip copied decode_phi decode_phi_invoke \
       encode_phi_invoke encode_phi_invoke_single ptr_phi_landingpad encode_phi_landingpad \
       encode_phi_landingpad_again encode_phi_landingpad_shared encode_phi_landingpad_two encode_phi_switch \
       loop late_cse late_cse_pin merged_null_test merged_null_test_sunk \

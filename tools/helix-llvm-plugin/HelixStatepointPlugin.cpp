@@ -1855,6 +1855,12 @@ static void lowerLateCompressedRefs(Module &M, HelixStatepointStats &Stats,
     if (isLateHelper(&F)) Helpers.push_back(&F);
   }
   if (Helpers.empty()) return;
+  // Inlining simplifies. An encode behind a call must not find the compressed
+  // reference that a decode in front of it was given, as that one is not
+  // updated when the object moves.
+  std::stable_partition(Helpers.begin(), Helpers.end(), [](const Function *H) {
+    return H->hasFnAttribute(kLateEncodeAttr);
+  });
 
   SmallPtrSet<Function *, 32> Callers;
   for (Function *H : Helpers) {
