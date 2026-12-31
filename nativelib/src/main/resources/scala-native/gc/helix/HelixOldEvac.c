@@ -3864,8 +3864,6 @@ final_mark_in_stw:;
                             helix_scrubForwardedShellsInPinnedRegionSTW(heap,
                                                                         rIdx);
                         }
-                        HelixRegion_ClearCyclePinMask(
-                            &heap->regions[rIdx], HELIX_CYCLE_PIN_OLD_GROUP);
                         if (g + 1U < heap->groupPlan.groupCount &&
                             !HelixRegion_HasFlag(&heap->regions[rIdx],
                                                  HELIX_REGION_FLAG_LEAF)) {
