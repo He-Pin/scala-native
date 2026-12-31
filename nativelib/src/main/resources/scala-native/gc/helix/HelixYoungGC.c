@@ -3759,7 +3759,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 uint32_t initEagerSurvPm = atomic_load_explicit(
                     &heap->youngEagerLeafSurvPermille, memory_order_relaxed);
                 if (HelixPolicy_ShouldTenureYoungEagerLeaf(
-                        nextAge, curTenuring, initEagerSurvPm, committed)) {
+                        nextAge, curTenuring, initEagerSurvPm,
+                        HelixPolicy_CompactScaleRegions(committed,
+                                                        heap->regionSize))) {
                     uint64_t tenuredBytes =
                         helix_tenureYoungEagerSpanSTW(heap, i, span);
                     if (tenuredBytes > 0ULL) {
@@ -4964,7 +4966,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                     uint8_t ageNow =
                         atomic_load_explicit(&head->age, memory_order_relaxed);
                     if (HelixPolicy_ShouldTenureYoungEagerLeaf(
-                            ageNow, curTenuring, eagerSurvPm, committedEnd)) {
+                            ageNow, curTenuring, eagerSurvPm,
+                            HelixPolicy_CompactScaleRegions(
+                                committedEnd, heap->regionSize))) {
                         uint64_t tenuredBytes =
                             helix_tenureYoungEagerSpanSTW(heap, i, span);
                         if (tenuredBytes > 0ULL) {
@@ -5269,7 +5273,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                                sizeof(unpinnedSurvAgeBytes) &&
                            sizeof(tIn.survAgeRegions) == sizeof(survAgeRegions),
                        "HelixTenuringInput age arrays must match HelixYoungGC");
-        tIn.committedEnd = committedEnd;
+        tIn.committedEnd =
+            HelixPolicy_CompactScaleRegions(committedEnd, heap->regionSize);
         tIn.regionSize = heap->regionSize;
         tIn.nonOldRegions =
             atomic_load_explicit(&heap->youngRegionCount,

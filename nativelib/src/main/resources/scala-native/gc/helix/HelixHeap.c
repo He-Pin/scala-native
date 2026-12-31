@@ -4704,7 +4704,8 @@ static inline uint32_t helixReclaimQueuePopAnyOneLocked(HelixHeap *heap,
 #ifndef SCALANATIVE_GC_HELIX_NO_MMU
 static inline bool helixHotFreeMagEligible(const HelixHeap *heap,
                                            uint32_t committed) {
-    return committed >= 64U &&
+    return HelixPolicy_CompactScaleRegions(committed, heap->regionSize) >=
+               64U &&
            !atomic_load_explicit(&heap->nocacheEnabled, memory_order_acquire) &&
            atomic_load_explicit(&heap->quarantineCap, memory_order_acquire) ==
                0U &&

@@ -1993,9 +1993,14 @@ NOINLINE void test_parallel_deferred_reclaim_and_multitb_region_sizing(void) {
     assert(HelixHeap_ChooseRegionShift(4 * TB, 8 * TB, 0) == 27U);     // 128M
     assert(HelixHeap_ChooseRegionShift(8 * TB, 16 * TB, 0) == 27U);    // 128M
 
-    // Small-initial CLI on large-RAM hosts must keep >= 64 initial regions
+    // Small-initial CLI on large-RAM hosts must keep >= 64 initial regions,
+    // or >= 32 regions of at most 1 MB from a 32 MB initial heap on
     // (while respecting 16-bit CRDT region limit on 128G+ hosts).
-    assert(HelixHeap_ChooseRegionShift(32 * MB, 16 * GB, 0) == 19U);  // 512K
+    assert(HelixHeap_ChooseRegionShift(16 * MB, 8 * GB, 0) == 18U);   // 256K
+    assert(HelixHeap_ChooseRegionShift(32 * MB, 1 * GB, 0) == 19U);   // 512K
+    assert(HelixHeap_ChooseRegionShift(32 * MB, 4 * GB, 0) == 20U);   // 1M
+    assert(HelixHeap_ChooseRegionShift(32 * MB, 16 * GB, 0) == 20U);  // 1M
+    assert(HelixHeap_ChooseRegionShift(48 * MB, 16 * GB, 0) == 20U);  // 1M
     assert(HelixHeap_ChooseRegionShift(64 * MB, 16 * GB, 0) == 20U);  // 1M
     assert(HelixHeap_ChooseRegionShift(32 * MB, 128 * GB, 0) == 22U); // 4M
 

@@ -365,7 +365,7 @@ _Static_assert(
 #define HELIX_CRDT_MAX_REGIONS 65534U
 
 // Region sizing: adaptive power-of-2 default targeting ~2,048 regions across
-// `(minHeap + maxHeap) / 2` (bounded so initial heaps retain >= 64 regions:
+// `(minHeap + maxHeap) / 2` (bounded so initial heaps retain >= 32 regions:
 // floored at 128 KB on 64-bit standard targets so 4 MB heaps get 32 regions,
 // and floored at 16 KB micro-regions [16-64 KB] on 32-bit / No-MMU / embedded /
 // Playdate targets so 1-4 MB heaps get 64-256 regions), configurable via
@@ -391,6 +391,10 @@ _Static_assert(
 #define HELIX_TARGET_REGION_COUNT_SHIFT 11U // 2,048 target regions
 // >= 64 initial regions (>= 8 MiB on 128 KiB regions; >= 1 MiB on 16 KiB)
 #define HELIX_MIN_INITIAL_REGIONS_SHIFT 6U
+// Exception: from 32 MiB of initial heap on, 32 initial regions are enough for
+// regions of up to 1 MiB.
+#define HELIX_LARGE_INITIAL_REGION_MIN_HEAP ((size_t)32U << 20)
+#define HELIX_LARGE_INITIAL_REGION_BYTES ((size_t)1U << 20)
 
 // Thread-local allocation buffers and SATB buffers.
 #define HELIX_TLAB_MICRO_MIN_REFILL ((size_t)4 * 1024)
