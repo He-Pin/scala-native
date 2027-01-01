@@ -3974,6 +3974,12 @@ NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
 
     quiesceBgGcBegin();
+    // Young objects evacuated below must stay Young: one promoted into Old (the
+    // adaptive threshold may have dropped to 1) leaves no Old->Young edge.
+    const uint8_t savedThresh = atomic_load_explicit(
+        &helixHeap.tenuringThreshold, memory_order_acquire);
+    atomic_store_explicit(&helixHeap.tenuringThreshold, HELIX_PROMOTION_AGE,
+                          memory_order_release);
     uint32_t oldArrR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)oldBigArr);
     uint32_t oldNodeR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)oldNode);
     uint32_t oldWeakR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)oldWeak);
@@ -4172,6 +4178,8 @@ NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
                           memory_order_release);
     atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
                           HELIX_EVAC_ACTIVE_NONE, memory_order_release);
+    atomic_store_explicit(&helixHeap.tenuringThreshold, savedThresh,
+                          memory_order_release);
     quiesceBgGcEnd();
 
     atomic_store_explicit(&uOldArrRoot, 0, memory_order_release);
