@@ -2043,8 +2043,14 @@ private[scalanative] final class HelixLowering(
             HelixColdOutliner.isColdOutlinedName(defn.name)
       }
       if (isOneShotColdMethod) {
+        val hotLoopIds = defn.name match {
+          case nir.Global.Member(_, sig) if AllocationFastPath.isLazyInitSig(sig) =>
+            AllocationFastPath.computeHotLoopBlocks(defn, cfg).map(_.id)
+          case _ =>
+            loopMemberBlocks
+        }
         cfg.all.foreach { b =>
-          if (!loopMemberBlocks.contains(b.id) &&
+          if (!hotLoopIds.contains(b.id) &&
               !loopVersioningResult.mustNotEvacFastBlocks.contains(b.id) &&
               !loopVersioningResult.mustNotMarkingFastBlocks.contains(b.id)) {
             coldBarrierBlocks += b.id
@@ -3384,6 +3390,37 @@ private[scalanative] final class HelixLowering(
         compressedRawEncByLoadId(n) = encVal
         return
       }
+      if ((buf.size > HelixInlineBarrierMaxInsts || coldBarrierBlocks.contains(currentBlockId)) &&
+          needsLvb &&
+          !nullCheckOnlyLocals.contains(n) &&
+          memoryOrder.forall(_ == nir.MemoryOrder.Unordered) &&
+          alignment.forall(_ >= 4)) {
+        val callSig =
+          if (!isKnownNonNull) GCHelixLoadRefCompressedColdSig
+          else
+            ty match {
+              case nir.Type.Ref(name, exact, _) if ty != nir.Type.Unit && ty != nir.Type.Null && ty != nir.Type.Nothing =>
+                GCHelixLoadRefCompressedColdSig.copy(
+                  ret = nir.Type.Ref(name, exact, nullable = false)
+                )
+              case nir.Type.Array(elem, _) =>
+                GCHelixLoadRefCompressedColdSig.copy(
+                  ret = nir.Type.Array(elem, nullable = false)
+                )
+              case _ => GCHelixLoadRefCompressedColdSig
+            }
+        val loadedPtr = buf.call(
+          callSig,
+          GCHelixLoadRefCompressedCold,
+          Seq(slotPtr),
+          nir.Next.None
+        )
+        val typed =
+          if (ty == callSig.ret) loadedPtr
+          else buf.conv(nir.Conv.Bitcast, ty, loadedPtr, unwind)
+        buf.let(n, copyOrNamedValue(n, ty, typed), unwind)
+        return
+      }
       val enc = buf.let(
         nir.Op.Load(nir.Type.Int, slotPtr, effectiveLoadOrder, access, alignment),
         unwind
@@ -3758,6 +3795,32 @@ private[scalanative] final class HelixLowering(
         (isPtrtointRefStore ||
         (!isModuleSlot && !isOffHeapSlotType &&
         (isHelixReferenceType(ty) || ty == nir.Type.Ptr)))
+    val fastRawEncOpt =
+      if (isCompressedSlot && inMustNotEvacFastBlock && inMustNotMarkingFastBlock)
+        origStoreLetId
+          .orElse(Some(n))
+          .flatMap(loopVersioningResult.fastCompressedRawStores.get)
+      else None
+    if (isCompressedSlot && isRefSlot &&
+        (buf.size > HelixInlineBarrierMaxInsts || coldBarrierBlocks.contains(currentBlockId)) &&
+        !isHelixConstantNonHeap(origValue) &&
+        memoryOrder.forall(_ == nir.MemoryOrder.Unordered) &&
+        alignment.forall(_ >= 4) &&
+        fastRawEncOpt.isEmpty) {
+      val rawStoreVal =
+        if (effStoreVal.ty == nir.Type.Ptr) effStoreVal
+        else buf.conv(nir.Conv.Bitcast, nir.Type.Ptr, effStoreVal, unwind)
+      buf.let(
+        n,
+        nir.Op.Call(
+          GCHelixStoreRefCompressedColdSig,
+          GCHelixStoreRefCompressedCold,
+          Seq(slotPtr, rawStoreVal)
+        ),
+        nir.Next.None
+      )
+      return
+    }
     if (isRefSlot && !effElideSatb) {
       genSatbPreWrite(buf, slotPtr, unwind, isWide = isWideBarrier)
     }
@@ -3765,12 +3828,6 @@ private[scalanative] final class HelixLowering(
       val effectiveCompressedOrder =
         if (isRefSlot && memoryOrder.isEmpty) Some(nir.MemoryOrder.Unordered)
         else memoryOrder
-      val fastRawEncOpt =
-        if (inMustNotEvacFastBlock && inMustNotMarkingFastBlock)
-          origStoreLetId
-            .orElse(Some(n))
-            .flatMap(loopVersioningResult.fastCompressedRawStores.get)
-        else None
       fastRawEncOpt match {
         case Some(preBoundEncId) =>
           buf.let(

@@ -588,6 +588,54 @@ scalanative_GC_helix_card_fast(void *slot) {
     }
 }
 
+// Compact 1-call cold-block compressed reference load + LVB helper: replaces
+// ~60-90 bytes of inline compressed decode + null/static/offheap branch +
+// `load_barrier_fast` inside one-shot initializers (`<clinit>`, module ctors,
+// `$lzyINIT*`, `$lzycompute`), throw blocks, and `$helix_cold$` outlined tails.
+HELIX_LVB_SLOW_PATH NOINLINE void *
+scalanative_GC_helix_load_ref_compressed_cold(void *slot) {
+    uintptr_t val = HelixSlot_Load(slot, false, memory_order_relaxed);
+    if (val == 0U) {
+        return NULL;
+    }
+    const HelixBarrierState *st = helixBarrierStatePtr();
+    if (UNLIKELY(atomic_load_explicit((_Atomic(uint8_t) *)&st->evacActive,
+                                      memory_order_relaxed) != 0)) {
+        uintptr_t off = val - st->heapBase;
+        if (UNLIKELY(off < st->heapSize)) {
+            size_t rIdx = off >> st->regionShift;
+            uint8_t cset = atomic_load_explicit(
+                (_Atomic(uint8_t) *)&st->csetTable[rIdx], memory_order_relaxed);
+            if (UNLIKELY(cset != HELIX_CSET_NONE)) {
+                return helixLoadBarrierEvacSlow((void *)val, slot, cset, 0U);
+            }
+        }
+    }
+    return (void *)val;
+}
+
+// Compact 1-call cold-block SATB + compressed encode/store + card-mark helper:
+// replaces ~90-130 bytes of inline SATB check + compressed encode + store +
+// biased card mark on cold non-null reference stores.
+HELIX_BARRIER_SLOW_PATH NOINLINE void
+scalanative_GC_helix_store_ref_compressed_cold(void *slot, void *val) {
+    if (UNLIKELY(atomic_load_explicit(
+                     (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
+                     memory_order_relaxed) != 0)) {
+        scalanative_GC_helix_satb_barrier(slot);
+    }
+    HelixSlot_Store(slot, false, (uintptr_t)val, memory_order_relaxed);
+    if (val != NULL) {
+        const HelixBarrierState *st = helixBarrierStatePtr();
+        uintptr_t off = (uintptr_t)slot - st->heapBase;
+        if (LIKELY(off < st->heapSize)) {
+            size_t cardIdx = off >> HELIX_CARD_SHIFT;
+            atomic_store_explicit((_Atomic(uint8_t) *)&st->cardTable[cardIdx],
+                                  1, memory_order_relaxed);
+        }
+    }
+}
+
 NOINLINE void scalanative_GC_helix_satb_keep_alive(void *ref) {
     HelixHeap *heap = &helixHeap;
     if (ref == NULL)

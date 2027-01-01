@@ -59,7 +59,8 @@ private[scalanative] object HelixBarrierVerifier {
 
   private val HelixResolvedAtomicRefLoadExterns: Set[String] = Set(
     "scalanative_GC_helix_atomic_load_ref",
-    "scalanative_GC_helix_atomic_exchange_ref"
+    "scalanative_GC_helix_atomic_exchange_ref",
+    "scalanative_GC_helix_load_ref_compressed_cold"
   )
 
   private val RawAtomicLoadOrExchangeExterns: Set[String] =
@@ -113,7 +114,8 @@ private[scalanative] object HelixBarrierVerifier {
         "scalanative_GC_helix_decompress_offheap",
         "scalanative_GC_helix_atomic_cas_intptr",
         "scalanative_GC_helix_atomic_store_ref",
-        "scalanative_GC_helix_atomic_cas_ref"
+        "scalanative_GC_helix_atomic_cas_ref",
+        "scalanative_GC_helix_store_ref_compressed_cold"
       )
 
   private val HeapArrayAllocMethods: Set[nir.Global] =
@@ -2408,8 +2410,35 @@ private[scalanative] object HelixBarrierVerifier {
                     curCtorThisState = 1
                   }
                 }
+              } else if (extOpt.contains("scalanative_GC_helix_store_ref_compressed_cold") && args.size >= 2) {
+                val slotPtr = args(0)
+                val storeVal = args(1)
+                if (!isStackVal(slotPtr) && !isModuleSlotVal(slotPtr)) {
+                  val sKey = slotIdentityKey(slotPtr)
+                  val baseOpt = baseObjIdOfSlot(slotPtr)
+                  baseOpt.foreach { bId =>
+                    curFreshUnescaped.get(bId).foreach { written =>
+                      if (isAllConstElemPath(slotPtr)) {
+                        curFreshUnescaped(bId) = written + sKey._2
+                      } else {
+                        curFreshUnescaped.remove(bId)
+                      }
+                    }
+                  }
+                }
+                killUnescapedVal(curFreshUnescaped, storeVal)
+                if (curCtorThisState > 0) {
+                  if (isCtorThisOrDerived(storeVal)) curCtorThisState = 0
+                  else if (curCtorThisState == 2 && baseObjIdOfSlot(slotPtr) == ctorFreshThisCidOpt) {
+                    curCtorThisState = 1
+                  }
+                }
               } else {
-                if (extOpt.exists(nm => PinRefRegExterns.contains(nm) || nm.startsWith("llvm.prefetch"))) {
+                if (extOpt.exists(nm =>
+                      PinRefRegExterns.contains(nm) ||
+                        nm == "scalanative_GC_helix_load_ref_compressed_cold" ||
+                        nm.startsWith("llvm.prefetch")
+                    )) {
                   ()
                 } else if (extOpt.exists(LoadBarrierExterns.contains)) {
                   args.headOption.foreach(killUnescapedVal(curFreshUnescaped, _))
@@ -2431,7 +2460,10 @@ private[scalanative] object HelixBarrierVerifier {
                   clearAtSafepoint(preserveUntouchedCtorThis = isPrologueSp)
                 } else if (curCtorThisState > 0) {
                   val escapesThis =
-                    if (extOpt.exists(PinRefRegExterns.contains)) false
+                    if (extOpt.exists(nm =>
+                          PinRefRegExterns.contains(nm) ||
+                            nm == "scalanative_GC_helix_load_ref_compressed_cold"
+                        )) false
                     else if (extOpt.exists(LoadBarrierExterns.contains))
                       args.headOption.exists(isCtorThisOrDerived)
                     else args.exists(isCtorThisOrDerived)
@@ -3993,13 +4025,53 @@ private[scalanative] object HelixBarrierVerifier {
                     curCtorThisState = 1
                   }
                 }
+              } else if (extOpt.contains("scalanative_GC_helix_store_ref_compressed_cold") && args.size >= 2) {
+                val slotPtr = args(0)
+                val storeVal = args(1)
+                if (unwind != nir.Next.None) {
+                  checkNoPendingCardsBefore(s"unwinding call ${callee.show}")
+                }
+                val origStoredVal = unwrapEncodeSource(storeVal)
+                if (isBoxedPtrVal(origStoredVal)) {
+                  checkBoxedPtrRegistered(origStoredVal, s"call ${callee.show}")
+                }
+                if (!isStackVal(slotPtr) && !isModuleSlotVal(slotPtr)) {
+                  val sKey = slotIdentityKey(slotPtr)
+                  val baseOpt = baseObjIdOfSlot(slotPtr)
+                  baseOpt.foreach { bId =>
+                    curFreshUnescaped.get(bId).foreach { written =>
+                      if (isAllConstElemPath(slotPtr)) {
+                        curFreshUnescaped(bId) = written + sKey._2
+                      } else {
+                        curFreshUnescaped.remove(bId)
+                      }
+                    }
+                  }
+                }
+                killUnescapedVal(curFreshUnescaped, storeVal)
+                if (curCtorThisState > 0) {
+                  if (isCtorThisOrDerived(storeVal)) curCtorThisState = 0
+                  else if (curCtorThisState == 2 && baseObjIdOfSlot(slotPtr) == ctorFreshThisCidOpt) {
+                    curCtorThisState = 1
+                  }
+                }
               } else {
-                if (extOpt.exists(nm => PinRefRegExterns.contains(nm) || nm.startsWith("llvm.prefetch"))) {
+                if (extOpt.exists(nm =>
+                      PinRefRegExterns.contains(nm) ||
+                        nm == "scalanative_GC_helix_load_ref_compressed_cold" ||
+                        nm.startsWith("llvm.prefetch")
+                    )) {
                   ()
                 } else if (extOpt.exists(LoadBarrierExterns.contains)) {
                   args.headOption.foreach(killUnescapedVal(curFreshUnescaped, _))
                 } else {
                   args.foreach(killUnescapedVal(curFreshUnescaped, _))
+                }
+                if (extOpt.contains("scalanative_GC_helix_atomic_store_ref") && args.size >= 2) {
+                  val origStoredVal = unwrapEncodeSource(args(1))
+                  if (isBoxedPtrVal(origStoredVal)) {
+                    checkBoxedPtrRegistered(origStoredVal, s"call ${callee.show}")
+                  }
                 }
                 if (!extOpt.exists(SafepointFreeHelixExterns.contains)) {
                   val pIt = callTy.args.iterator
@@ -4044,7 +4116,10 @@ private[scalanative] object HelixBarrierVerifier {
                   curMustNotEvac = false
                 } else if (curCtorThisState > 0) {
                   val escapesThis =
-                    if (extOpt.exists(PinRefRegExterns.contains)) false
+                    if (extOpt.exists(nm =>
+                          PinRefRegExterns.contains(nm) ||
+                            nm == "scalanative_GC_helix_load_ref_compressed_cold"
+                        )) false
                     else if (extOpt.exists(LoadBarrierExterns.contains))
                       args.headOption.exists(isCtorThisOrDerived)
                     else args.exists(isCtorThisOrDerived)

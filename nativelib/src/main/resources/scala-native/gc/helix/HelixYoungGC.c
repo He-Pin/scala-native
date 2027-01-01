@@ -2076,31 +2076,67 @@ static inline bool helixPrunePinnedF2aWordRange(HelixHeap *heap, size_t wStart,
         // `atomic_exchange(csetTable[i], NONE, seq_cst)` did not observe
         // `LATCHED`, so Dekker + GenMC Kernel #42 prove zero concurrent writers
         // can touch `youngPinLiveBitmap`, `allocBitmap`, or `liveBitmap` for
-        // region `i` during STW; relaxed stores avoid `O(regionSize / 512)`
-        // locked RMW stalls (`LOCK AND` on x86_64) before the coordinator's
-        // release store to `pr->bitmapState`.
-        for (size_t pw = wStart; pw < wEnd; pw++) {
-            uint64_t liveW = atomic_load_explicit(
-                &heap->youngPinLiveBitmap.words[pw], memory_order_relaxed);
+        // region `i` during STW. Process 64B (8 x uint64_t = 4 KiB heap) cache
+        // lines via `HelixSimd_PrunePinnedBitmap8STW` (NEON / AVX2 / SSE2) so
+        // empty pinned-Eden spans skip dirty stores in ~6 instructions/line.
+        _Atomic(uint64_t) *pinWords = heap->youngPinLiveBitmap.words;
+        _Atomic(uint64_t) *allocWords = heap->allocBitmap.words;
+        _Atomic(uint64_t) *liveWords =
+            hasOldLiveBm ? heap->liveBitmap.words : NULL;
+        size_t pw = wStart;
+        while (pw < wEnd && (pw & 7U) != 0U) {
+            uint64_t liveW =
+                atomic_load_explicit(&pinWords[pw], memory_order_relaxed);
             if (liveW != 0ULL) {
                 anyLive = true;
-                atomic_store_explicit(&heap->youngPinLiveBitmap.words[pw], 0ULL,
+                atomic_store_explicit(&pinWords[pw], 0ULL,
                                       memory_order_relaxed);
             }
-            if (atomic_load_explicit(&heap->allocBitmap.words[pw],
-                                     memory_order_relaxed) != liveW) {
-                atomic_store_explicit(&heap->allocBitmap.words[pw], liveW,
+            if (atomic_load_explicit(&allocWords[pw], memory_order_relaxed) !=
+                liveW) {
+                atomic_store_explicit(&allocWords[pw], liveW,
                                       memory_order_relaxed);
             }
-            if (hasOldLiveBm) {
-                uint64_t oldLiveW = atomic_load_explicit(
-                    &heap->liveBitmap.words[pw], memory_order_relaxed);
+            if (liveWords != NULL) {
+                uint64_t oldLiveW =
+                    atomic_load_explicit(&liveWords[pw], memory_order_relaxed);
                 if ((oldLiveW & ~liveW) != 0ULL) {
-                    atomic_store_explicit(&heap->liveBitmap.words[pw],
-                                          oldLiveW & liveW,
+                    atomic_store_explicit(&liveWords[pw], oldLiveW & liveW,
                                           memory_order_relaxed);
                 }
             }
+            pw++;
+        }
+        while (pw + 8U <= wEnd) {
+            if (HelixSimd_PrunePinnedBitmap8STW(
+                    &pinWords[pw], &allocWords[pw],
+                    liveWords != NULL ? &liveWords[pw] : NULL)) {
+                anyLive = true;
+            }
+            pw += 8U;
+        }
+        while (pw < wEnd) {
+            uint64_t liveW =
+                atomic_load_explicit(&pinWords[pw], memory_order_relaxed);
+            if (liveW != 0ULL) {
+                anyLive = true;
+                atomic_store_explicit(&pinWords[pw], 0ULL,
+                                      memory_order_relaxed);
+            }
+            if (atomic_load_explicit(&allocWords[pw], memory_order_relaxed) !=
+                liveW) {
+                atomic_store_explicit(&allocWords[pw], liveW,
+                                      memory_order_relaxed);
+            }
+            if (liveWords != NULL) {
+                uint64_t oldLiveW =
+                    atomic_load_explicit(&liveWords[pw], memory_order_relaxed);
+                if ((oldLiveW & ~liveW) != 0ULL) {
+                    atomic_store_explicit(&liveWords[pw], oldLiveW & liveW,
+                                          memory_order_relaxed);
+                }
+            }
+            pw++;
         }
     } else {
         for (size_t pw = wStart; pw < wEnd; pw++) {

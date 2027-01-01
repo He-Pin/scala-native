@@ -1781,6 +1781,179 @@ HelixSimd_IntersectBitmap8STW(_Atomic(uint64_t) *allocWords,
 #endif
 }
 
+static inline bool HelixSimd_ClearIfDirty64B(void *line64);
+
+// Region-exclusive STW 64-byte (8 x uint64_t = 4 KiB heap) Finish-Young Phase
+// F2a dual-bitmap pruner (`!conservativeKeep`):
+//   - Fast path (99%+ of pinned Eden cache lines): when all 8 words of
+//     `pinWords` are 0, skips storing `pinWords` completely and clears
+//     `allocWords` (and optional `liveWordsOrNull`) via read-before-write
+//     `HelixSimd_ClearIfDirty64B` (zero MESI RFOs on clean lines).
+//   - Live path: clears `pinWords[0..7]`, updates `allocWords[0..7] = pinWords`
+//     only if changed, intersects `liveWordsOrNull[0..7] &= pinWords` only if
+//     any dead bit is present, and returns `true` (`anyLive`).
+static inline bool
+HelixSimd_PrunePinnedBitmap8STW(_Atomic(uint64_t) *pinWords,
+                                _Atomic(uint64_t) *allocWords,
+                                _Atomic(uint64_t) *liveWordsOrNull) {
+#if !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_NEON)
+    uint64_t *p = (uint64_t *)pinWords;
+    uint64x2_t p01 = vld1q_u64(p + 0U);
+    uint64x2_t p23 = vld1q_u64(p + 2U);
+    uint64x2_t p45 = vld1q_u64(p + 4U);
+    uint64x2_t p67 = vld1q_u64(p + 6U);
+    uint64x2_t pAny = vorrq_u64(vorrq_u64(p01, p23), vorrq_u64(p45, p67));
+    if (vmaxvq_u32(vreinterpretq_u32_u64(pAny)) == 0U) {
+        (void)HelixSimd_ClearIfDirty64B((void *)allocWords);
+        if (liveWordsOrNull != NULL) {
+            (void)HelixSimd_ClearIfDirty64B((void *)liveWordsOrNull);
+        }
+        return false;
+    }
+    uint64x2_t zero = vdupq_n_u64(0ULL);
+    vst1q_u64(p + 0U, zero);
+    vst1q_u64(p + 2U, zero);
+    vst1q_u64(p + 4U, zero);
+    vst1q_u64(p + 6U, zero);
+    uint64_t *a = (uint64_t *)allocWords;
+    uint64x2_t da01 = veorq_u64(vld1q_u64(a + 0U), p01);
+    uint64x2_t da23 = veorq_u64(vld1q_u64(a + 2U), p23);
+    uint64x2_t da45 = veorq_u64(vld1q_u64(a + 4U), p45);
+    uint64x2_t da67 = veorq_u64(vld1q_u64(a + 6U), p67);
+    if (vmaxvq_u32(vreinterpretq_u32_u64(
+            vorrq_u64(vorrq_u64(da01, da23), vorrq_u64(da45, da67)))) != 0U) {
+        vst1q_u64(a + 0U, p01);
+        vst1q_u64(a + 2U, p23);
+        vst1q_u64(a + 4U, p45);
+        vst1q_u64(a + 6U, p67);
+    }
+    if (liveWordsOrNull != NULL) {
+        uint64_t *l = (uint64_t *)liveWordsOrNull;
+        uint64x2_t l01 = vld1q_u64(l + 0U);
+        uint64x2_t l23 = vld1q_u64(l + 2U);
+        uint64x2_t l45 = vld1q_u64(l + 4U);
+        uint64x2_t l67 = vld1q_u64(l + 6U);
+        uint64x2_t dl =
+            vorrq_u64(vorrq_u64(vbicq_u64(l01, p01), vbicq_u64(l23, p23)),
+                      vorrq_u64(vbicq_u64(l45, p45), vbicq_u64(l67, p67)));
+        if (vmaxvq_u32(vreinterpretq_u32_u64(dl)) != 0U) {
+            vst1q_u64(l + 0U, vandq_u64(l01, p01));
+            vst1q_u64(l + 2U, vandq_u64(l23, p23));
+            vst1q_u64(l + 4U, vandq_u64(l45, p45));
+            vst1q_u64(l + 6U, vandq_u64(l67, p67));
+        }
+    }
+    return true;
+#elif !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_AVX2)
+    uint64_t *p = (uint64_t *)pinWords;
+    __m256i p03 = helixSimdLoadu256(p + 0U);
+    __m256i p47 = helixSimdLoadu256(p + 4U);
+    __m256i pAny = _mm256_or_si256(p03, p47);
+    if (_mm256_testz_si256(pAny, pAny) != 0) {
+        (void)HelixSimd_ClearIfDirty64B((void *)allocWords);
+        if (liveWordsOrNull != NULL) {
+            (void)HelixSimd_ClearIfDirty64B((void *)liveWordsOrNull);
+        }
+        return false;
+    }
+    __m256i zero = _mm256_setzero_si256();
+    helixSimdStoreu256(p + 0U, zero);
+    helixSimdStoreu256(p + 4U, zero);
+    uint64_t *a = (uint64_t *)allocWords;
+    __m256i da =
+        _mm256_or_si256(_mm256_xor_si256(helixSimdLoadu256(a + 0U), p03),
+                        _mm256_xor_si256(helixSimdLoadu256(a + 4U), p47));
+    if (_mm256_testz_si256(da, da) == 0) {
+        helixSimdStoreu256(a + 0U, p03);
+        helixSimdStoreu256(a + 4U, p47);
+    }
+    if (liveWordsOrNull != NULL) {
+        uint64_t *l = (uint64_t *)liveWordsOrNull;
+        __m256i l03 = helixSimdLoadu256(l + 0U);
+        __m256i l47 = helixSimdLoadu256(l + 4U);
+        __m256i dl = _mm256_or_si256(_mm256_andnot_si256(p03, l03),
+                                     _mm256_andnot_si256(p47, l47));
+        if (_mm256_testz_si256(dl, dl) == 0) {
+            helixSimdStoreu256(l + 0U, _mm256_and_si256(l03, p03));
+            helixSimdStoreu256(l + 4U, _mm256_and_si256(l47, p47));
+        }
+    }
+    return true;
+#elif !defined(HELIX_SIMD_ATOMIC_FALLBACK) && defined(HELIX_SIMD_SSE2)
+    uint64_t *p = (uint64_t *)pinWords;
+    __m128i zero = _mm_setzero_si128();
+    __m128i p01 = helixSimdLoadu128(p + 0U);
+    __m128i p23 = helixSimdLoadu128(p + 2U);
+    __m128i p45 = helixSimdLoadu128(p + 4U);
+    __m128i p67 = helixSimdLoadu128(p + 6U);
+    __m128i pAny = _mm_or_si128(_mm_or_si128(p01, p23), _mm_or_si128(p45, p67));
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(pAny, zero)) == 0xFFFF) {
+        (void)HelixSimd_ClearIfDirty64B((void *)allocWords);
+        if (liveWordsOrNull != NULL) {
+            (void)HelixSimd_ClearIfDirty64B((void *)liveWordsOrNull);
+        }
+        return false;
+    }
+    helixSimdStoreu128(p + 0U, zero);
+    helixSimdStoreu128(p + 2U, zero);
+    helixSimdStoreu128(p + 4U, zero);
+    helixSimdStoreu128(p + 6U, zero);
+    uint64_t *a = (uint64_t *)allocWords;
+    __m128i da = _mm_or_si128(
+        _mm_or_si128(_mm_xor_si128(helixSimdLoadu128(a + 0U), p01),
+                     _mm_xor_si128(helixSimdLoadu128(a + 2U), p23)),
+        _mm_or_si128(_mm_xor_si128(helixSimdLoadu128(a + 4U), p45),
+                     _mm_xor_si128(helixSimdLoadu128(a + 6U), p67)));
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(da, zero)) != 0xFFFF) {
+        helixSimdStoreu128(a + 0U, p01);
+        helixSimdStoreu128(a + 2U, p23);
+        helixSimdStoreu128(a + 4U, p45);
+        helixSimdStoreu128(a + 6U, p67);
+    }
+    if (liveWordsOrNull != NULL) {
+        uint64_t *l = (uint64_t *)liveWordsOrNull;
+        __m128i l01 = helixSimdLoadu128(l + 0U);
+        __m128i l23 = helixSimdLoadu128(l + 2U);
+        __m128i l45 = helixSimdLoadu128(l + 4U);
+        __m128i l67 = helixSimdLoadu128(l + 6U);
+        __m128i dl = _mm_or_si128(_mm_or_si128(_mm_andnot_si128(p01, l01),
+                                               _mm_andnot_si128(p23, l23)),
+                                  _mm_or_si128(_mm_andnot_si128(p45, l45),
+                                               _mm_andnot_si128(p67, l67)));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(dl, zero)) != 0xFFFF) {
+            helixSimdStoreu128(l + 0U, _mm_and_si128(l01, p01));
+            helixSimdStoreu128(l + 2U, _mm_and_si128(l23, p23));
+            helixSimdStoreu128(l + 4U, _mm_and_si128(l45, p45));
+            helixSimdStoreu128(l + 6U, _mm_and_si128(l67, p67));
+        }
+    }
+    return true;
+#else
+    bool anyLive = false;
+    for (size_t k = 0U; k < 8U; k++) {
+        uint64_t liveW =
+            atomic_load_explicit(&pinWords[k], memory_order_relaxed);
+        if (liveW != 0ULL) {
+            anyLive = true;
+            atomic_store_explicit(&pinWords[k], 0ULL, memory_order_relaxed);
+        }
+        if (atomic_load_explicit(&allocWords[k], memory_order_relaxed) !=
+            liveW) {
+            atomic_store_explicit(&allocWords[k], liveW, memory_order_relaxed);
+        }
+        if (liveWordsOrNull != NULL) {
+            uint64_t oldLiveW =
+                atomic_load_explicit(&liveWordsOrNull[k], memory_order_relaxed);
+            if ((oldLiveW & ~liveW) != 0ULL) {
+                atomic_store_explicit(&liveWordsOrNull[k], oldLiveW & liveW,
+                                      memory_order_relaxed);
+            }
+        }
+    }
+    return anyLive;
+#endif
+}
+
 // SIMD 256-region (4 x uint64_t) aligned 4-region free-run finder for 4x
 // Logical Medium Super-Regions (`hot` or `hot | cold` bitmap words). Returns
 // bit offset in [0..252] (multiple of 4) of the lowest aligned 0b1111 nibble,

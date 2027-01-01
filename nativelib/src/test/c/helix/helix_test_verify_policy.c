@@ -25415,6 +25415,76 @@ void test_promotion_clean_cards_and_parallel_f2a_prune(void) {
     atomic_store_explicit(&helixHeap.tenuringThreshold, savedThresh,
                           memory_order_release);
 
+    // Part B0: Direct scalar-parity verification of 64B SIMD Phase F2a pruner
+    // `HelixSimd_PrunePinnedBitmap8STW` (all-zero fast-skip + mixed live words,
+    // both with and without `liveWordsOrNull`).
+    {
+        _Alignas(64) _Atomic(uint64_t) pinZ[8];
+        _Alignas(64) _Atomic(uint64_t) allocZ[8];
+        _Alignas(64) _Atomic(uint64_t) liveZ[8];
+        for (size_t k = 0U; k < 8U; k++) {
+            atomic_init(&pinZ[k], 0ULL);
+            atomic_init(&allocZ[k], (k & 1U) ? 0xF0F0ULL : 0ULL);
+            atomic_init(&liveZ[k], (k & 2U) ? 0x0F0FULL : 0ULL);
+        }
+        assert(!HelixSimd_PrunePinnedBitmap8STW(pinZ, allocZ, liveZ));
+        for (size_t k = 0U; k < 8U; k++) {
+            assert(atomic_load_explicit(&pinZ[k], memory_order_relaxed) ==
+                   0ULL);
+            assert(atomic_load_explicit(&allocZ[k], memory_order_relaxed) ==
+                   0ULL);
+            assert(atomic_load_explicit(&liveZ[k], memory_order_relaxed) ==
+                   0ULL);
+        }
+
+        _Alignas(64) _Atomic(uint64_t) pinM[8];
+        _Alignas(64) _Atomic(uint64_t) allocM[8];
+        _Alignas(64) _Atomic(uint64_t) liveM[8];
+        const uint64_t kPinPat[8] = {0x0000000000000001ULL,
+                                     0ULL,
+                                     0x8000000000000000ULL,
+                                     0x00FF00FFULL,
+                                     0ULL,
+                                     0x5555555555555555ULL,
+                                     0ULL,
+                                     0xFFFFFFFFFFFFFFFFULL};
+        const uint64_t kLivePat[8] = {0x0000000000000003ULL,
+                                      0xFFULL,
+                                      0xC000000000000001ULL,
+                                      0xFFFFFFFFULL,
+                                      0x1234ULL,
+                                      0xAAAAAAAAAAAAAAAAULL,
+                                      0ULL,
+                                      0x0F0F0F0F0F0F0F0FULL};
+        for (size_t k = 0U; k < 8U; k++) {
+            atomic_init(&pinM[k], kPinPat[k]);
+            atomic_init(&allocM[k], kPinPat[k] | 0x1010ULL);
+            atomic_init(&liveM[k], kLivePat[k]);
+        }
+        assert(HelixSimd_PrunePinnedBitmap8STW(pinM, allocM, liveM));
+        for (size_t k = 0U; k < 8U; k++) {
+            assert(atomic_load_explicit(&pinM[k], memory_order_relaxed) ==
+                   0ULL);
+            assert(atomic_load_explicit(&allocM[k], memory_order_relaxed) ==
+                   kPinPat[k]);
+            assert(atomic_load_explicit(&liveM[k], memory_order_relaxed) ==
+                   (kLivePat[k] & kPinPat[k]));
+        }
+
+        // NULL `liveWordsOrNull` variant
+        for (size_t k = 0U; k < 8U; k++) {
+            atomic_init(&pinM[k], kPinPat[k]);
+            atomic_init(&allocM[k], 0xFFFFFFFFFFFFFFFFULL);
+        }
+        assert(HelixSimd_PrunePinnedBitmap8STW(pinM, allocM, NULL));
+        for (size_t k = 0U; k < 8U; k++) {
+            assert(atomic_load_explicit(&pinM[k], memory_order_relaxed) ==
+                   0ULL);
+            assert(atomic_load_explicit(&allocM[k], memory_order_relaxed) ==
+                   kPinPat[k]);
+        }
+    }
+
     // Part B: Parallel Finish-Young Phase F2a
     // (`HELIX_TASK_STW_PRUNE_PINNED_F2A`) across >= 12 pinned non-leaf Young
     // regions (> 8 chunks on 256 KiB+ regions): preserves all live objects and

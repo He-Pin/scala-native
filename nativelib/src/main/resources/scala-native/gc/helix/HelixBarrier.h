@@ -97,6 +97,10 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void
 scalanative_GC_helix_satb_wide_fast(void *slot);
 HELIX_BARRIER_SLOW_PATH NOINLINE void
 scalanative_GC_helix_card_fast(void *slot);
+HELIX_LVB_SLOW_PATH NOINLINE void *
+scalanative_GC_helix_load_ref_compressed_cold(void *slot);
+HELIX_BARRIER_SLOW_PATH NOINLINE void
+scalanative_GC_helix_store_ref_compressed_cold(void *slot, void *val);
 NOINLINE void scalanative_GC_helix_satb_keep_alive(void *ref);
 HELIX_LVB_SLOW_PATH NOINLINE void *
 scalanative_GC_helix_weak_ref_get(void *referentSlot);

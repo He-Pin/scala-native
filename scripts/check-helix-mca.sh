@@ -204,6 +204,18 @@ bool helix_mca_intersect_bitmap8_stw(_Atomic(uint64_t) *allocWords,
 }
 
 __attribute__((noinline))
+bool helix_mca_prune_pinned_bitmap8_stw(_Atomic(uint64_t) *pinWords,
+                                        _Atomic(uint64_t) *allocWords,
+                                        _Atomic(uint64_t) *liveWordsOrNull) {
+    HELIX_MCA_BEGIN(helix_prune_pinned_bitmap8_stw);
+    bool r = HelixSimd_PrunePinnedBitmap8STW(pinWords, allocWords,
+                                             liveWordsOrNull);
+    helixMcaSink = (uint64_t)r;
+    HELIX_MCA_END(helix_prune_pinned_bitmap8_stw);
+    return r;
+}
+
+__attribute__((noinline))
 bool helix_mca_merge_card_line64(uint8_t drain[64], uint8_t snap[64],
                                  uint8_t delta[64], uint64_t *outDrain,
                                  uint64_t *outYoung) {
@@ -321,6 +333,7 @@ expected = {
     "helix_sketch_halve64b": (180 if mode == "scalar" else 56, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_dead_alloc_mask8": (64, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_intersect_bitmap8_stw": (64, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
+    "helix_prune_pinned_bitmap8_stw": (175, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_xor_diff_or64": (125, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_span_diff_and_mark": (115, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_find_next_dirty_card": (135, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
@@ -437,6 +450,7 @@ max_rthroughput = {
     "helix_sketch_halve64b": 18.0,
     "helix_dead_alloc_mask8": 32.0,
     "helix_intersect_bitmap8_stw": 32.0,
+    "helix_prune_pinned_bitmap8_stw": 85.0,
     "helix_xor_diff_or64": 45.0,
     "helix_span_diff_and_mark": 45.0,
     "helix_find_next_dirty_card": 60.0,
@@ -797,6 +811,41 @@ int main(void) {
                 atomic_load_explicit(&deadL[k + 1U], memory_order_relaxed);
             assert(atomic_load_explicit(&deadA2[k + 1U], memory_order_relaxed) ==
                    expKept);
+        }
+
+        // Exhaustive 256-mask parity for `HelixSimd_PrunePinnedBitmap8STW`
+        // (both `liveWordsOrNull != NULL` and `NULL`, plus unaligned +1 word).
+        for (uint32_t withLive = 0U; withLive < 2U; withLive++) {
+            _Alignas(64) _Atomic(uint64_t) pinW[9];
+            _Alignas(64) _Atomic(uint64_t) allocW[9];
+            _Alignas(64) _Atomic(uint64_t) liveW[9];
+            uint64_t origPin[8], origAlloc[8], origLive[8];
+            bool expAnyLive = false;
+            for (uint32_t k = 0U; k < 8U; k++) {
+                uint64_t pv = ((m >> k) & 1U) ? (nextRng(&rng) | 1ULL) : 0ULL;
+                uint64_t av = (m == 0U && (k & 1U) == 0U) ? 0ULL : (pv | nextRng(&rng));
+                uint64_t lv = (m == 0U && (k & 1U) == 0U) ? 0ULL : nextRng(&rng);
+                origPin[k] = pv;
+                origAlloc[k] = av;
+                origLive[k] = lv;
+                if (pv != 0ULL) {
+                    expAnyLive = true;
+                }
+                atomic_init(&pinW[k + 1U], pv);
+                atomic_init(&allocW[k + 1U], av);
+                atomic_init(&liveW[k + 1U], lv);
+            }
+            bool gotAnyLive = HelixSimd_PrunePinnedBitmap8STW(
+                pinW + 1U, allocW + 1U, withLive ? (liveW + 1U) : NULL);
+            assert(gotAnyLive == expAnyLive);
+            for (uint32_t k = 0U; k < 8U; k++) {
+                assert(atomic_load_explicit(&pinW[k + 1U], memory_order_relaxed) == 0ULL);
+                assert(atomic_load_explicit(&allocW[k + 1U], memory_order_relaxed) == origPin[k]);
+                if (withLive) {
+                    assert(atomic_load_explicit(&liveW[k + 1U], memory_order_relaxed) ==
+                           (origLive[k] & origPin[k]));
+                }
+            }
         }
     }
 

@@ -135,9 +135,109 @@ private[scalanative] object AllocationFastPath {
 
   private[codegen] def isLazyInitSig(sig: nir.Sig): Boolean =
     sig.unmangled match {
-      case nir.Sig.Method(id, _, _) => id.contains("$lzyINIT")
-      case _                        => false
+      case nir.Sig.Method(id, _, _) =>
+        id.contains("$lzyINIT") || id.contains("$lzycompute")
+      case _ => false
     }
+
+  private def isLazyRetryBlock(b: Block): Boolean =
+    b.insts.exists {
+      case nir.Inst.Let(_, op, _) =>
+        op match {
+          case _: nir.Op.CmpXchg | _: nir.Op.AtomicLoad | _: nir.Op.AtomicStore | _: nir.Op.AtomicUpdate =>
+            true
+          case nir.Op.Load(_, _, Some(_), _, _) | nir.Op.Store(_, _, _, Some(_), _, _) =>
+            true
+          case nir.Op.Is(nir.Type.Ref(n, _, _), _) =>
+            n.id.startsWith("scala.runtime.LazyVals$") ||
+              n.id.startsWith("scala.scalanative.runtime.LazyVals$")
+          case nir.Op.Classalloc(n, _) =>
+            n.id.startsWith("scala.runtime.LazyVals$") ||
+              n.id.startsWith("scala.scalanative.runtime.LazyVals$")
+          case nir.Op.Call(_, nir.Val.Global(g, _), _) =>
+            val top = g.top.id
+            top.startsWith("scala.scalanative.runtime.LazyVals") ||
+              top.startsWith("scala.runtime.LazyVals") ||
+              top == "java.util.concurrent.locks.LockSupport" ||
+              (g match {
+                case nir.Global.Member(_, sig) =>
+                  sig.unmangled match {
+                    case nir.Sig.Extern(nm) =>
+                      nm.startsWith("scalanative_atomic_") ||
+                        nm.startsWith("scalanative_GC_helix_atomic_") ||
+                        nm.startsWith("scalanative_lazyvals_") ||
+                        nm == "scalanative_GC_helix_load_ref_compressed_cold"
+                    case _ => false
+                  }
+                case _ => false
+              })
+          case _ => false
+        }
+      case _ => false
+    }
+
+  /** Computes loop-member blocks that should stay hot inside a method. For Scala 3 `$lzyINIT*` / Scala 2 `$lzycompute`
+   *  one-shot initializers, strips back-edges targeting compiler-synthesized CAS/wait retry loop headers (including
+   *  inlined `LazyVals` / `Waiting` spin-wait loops) so the one-shot `<rhs>` body stays cold while any genuine nested
+   *  user computation loop inside `<rhs>` remains hot.
+   */
+  private[codegen] def computeHotLoopBlocks(
+      defn: nir.Defn.Define,
+      graph: Graph
+  ): collection.Set[Block] = {
+    var curLoops = util.Cycles.members(graph.all.iterator)(_.outEdges.iterator.map(_.to))
+    if (!isLazyInitSig(defn.name.sig) || curLoops.isEmpty) return curLoops
+
+    val strippedHeaders = mutable.HashSet.empty[Block]
+    var changed = true
+    while (changed && curLoops.nonEmpty) {
+      changed = false
+      // Find outermost loop entry headers reachable from `graph.entry` without
+      // traversing into any earlier active loop block or stripped back-edge.
+      val outerHeaders = mutable.HashSet.empty[Block]
+      val visited = mutable.HashSet.empty[Block]
+      val queue = mutable.Queue.empty[Block]
+      visited += graph.entry
+      queue.enqueue(graph.entry)
+      while (queue.nonEmpty) {
+        val cur = queue.dequeue()
+        if (curLoops.contains(cur)) {
+          outerHeaders += cur
+        } else {
+          cur.outEdges.foreach { e =>
+            if (!e.next.isInstanceOf[nir.Next.Unwind] &&
+                !strippedHeaders.contains(e.to) &&
+                visited.add(e.to)) {
+              queue.enqueue(e.to)
+            }
+          }
+        }
+      }
+      val newRetryHeaders = outerHeaders.filter { h =>
+        !strippedHeaders.contains(h) && (
+          isLazyRetryBlock(h) ||
+          h.outEdges.exists { e =>
+            !e.next.isInstanceOf[nir.Next.Unwind] && curLoops.contains(e.to) && (
+              isLazyRetryBlock(e.to) ||
+              e.to.outEdges.exists(e2 =>
+                !e2.next.isInstanceOf[nir.Next.Unwind] &&
+                  curLoops.contains(e2.to) &&
+                  isLazyRetryBlock(e2.to)
+              )
+            )
+          }
+        )
+      }
+      if (newRetryHeaders.nonEmpty) {
+        strippedHeaders ++= newRetryHeaders
+        curLoops = util.Cycles.members(graph.all.iterator)(b =>
+          b.outEdges.iterator.map(_.to).filterNot(strippedHeaders.contains)
+        )
+        changed = true
+      }
+    }
+    curLoops
+  }
 
   /** Blocks of a method where an allocation keeps the call, as speed does not pay for the size of the fast path:
    *    - all paths from the block end with a throw, most allocate the exception and its message
@@ -182,7 +282,7 @@ private[scalanative] object AllocationFastPath {
           HelixColdOutliner.isColdOutlinedName(defn.name)
     }
 
-    private lazy val inLoops = util.Cycles.members(graph.all.iterator)(_.outEdges.iterator.map(_.to))
+    private lazy val inLoops = AllocationFastPath.computeHotLoopBlocks(defn, graph)
   }
 
   /** Binds `n` to `bytes` of zeroed memory from the allocator of the current mutator thread, `init` writes the header.
