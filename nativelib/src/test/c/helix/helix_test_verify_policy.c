@@ -25338,6 +25338,8 @@ static NOINLINE void test160ScrubStack(void) {
     for (size_t i = 0; i < 64U; i++) {
         pad[i] = 0U;
     }
+    uintptr_t sink = pad[0];
+    (void)sink;
 }
 
 static NOINLINE void test160AllocAnchorInOld(void) {

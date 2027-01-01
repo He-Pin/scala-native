@@ -146,7 +146,9 @@ private[scalanative] object AllocationFastPath {
         op match {
           case _: nir.Op.CmpXchg | _: nir.Op.AtomicLoad | _: nir.Op.AtomicStore | _: nir.Op.AtomicUpdate =>
             true
-          case nir.Op.Load(_, _, Some(_), _, _) | nir.Op.Store(_, _, _, Some(_), _, _) =>
+          case nir.Op.Load(_, _, Some(ord), _, _) if ord != nir.MemoryOrder.Unordered =>
+            true
+          case nir.Op.Store(_, _, _, Some(ord), _, _) if ord != nir.MemoryOrder.Unordered =>
             true
           case nir.Op.Is(nir.Type.Ref(n, _, _), _) =>
             n.id.startsWith("scala.runtime.LazyVals$") ||
@@ -165,8 +167,7 @@ private[scalanative] object AllocationFastPath {
                     case nir.Sig.Extern(nm) =>
                       nm.startsWith("scalanative_atomic_") ||
                         nm.startsWith("scalanative_GC_helix_atomic_") ||
-                        nm.startsWith("scalanative_lazyvals_") ||
-                        nm == "scalanative_GC_helix_load_ref_compressed_cold"
+                        nm.startsWith("scalanative_lazyval_")
                     case _ => false
                   }
                 case _ => false
