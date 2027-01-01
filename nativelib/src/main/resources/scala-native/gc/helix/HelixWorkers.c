@@ -3102,13 +3102,16 @@ static bool tryLockDispatchForYoung(HelixHeap *heap) {
     }
 }
 
-void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
-                                uint32_t csetCount, uint32_t pinnedYoungCount) {
+void HelixHeap_RunYoungEvacTaskEx(HelixHeap *heap, size_t snapshotCards,
+                                  uint32_t csetCount, uint32_t pinnedYoungCount,
+                                  bool resumeCursors, size_t preScannedCards) {
     heap->youngCardLimit = snapshotCards;
     heap->youngEvacWorkUnits = csetCount + pinnedYoungCount;
-    atomic_store_explicit(&heap->youngPinnedRootCursor, 0U,
-                          memory_order_release);
-    atomic_store_explicit(&heap->youngCardCursor, 0, memory_order_release);
+    if (!resumeCursors) {
+        atomic_store_explicit(&heap->youngPinnedRootCursor, 0U,
+                              memory_order_release);
+        atomic_store_explicit(&heap->youngCardCursor, 0, memory_order_release);
+    }
     if (tryLockDispatchForYoung(heap)) {
         HelixTaskSkewWarn skewWarn = {0};
         atomic_store_explicit(&heap->youngEvacWorkingWorkers, 0,
@@ -3134,7 +3137,8 @@ void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
         }
         atomic_store_explicit(&heap->lastYoungCardTotalScanned, totalDirty,
                               memory_order_release);
-        atomic_store_explicit(&heap->lastYoungCycleCardsScanned, totalDirty,
+        atomic_store_explicit(&heap->lastYoungCycleCardsScanned,
+                              totalDirty + preScannedCards,
                               memory_order_release);
         uint32_t imbalancePermille = 1000U;
         if (workers >= 2 &&
@@ -3182,7 +3186,17 @@ void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
         // shared `workerMetrics[]`.
         HelixCollector_ExecuteWorkerTask(heap, HELIX_WORKER_ID_FALLBACK,
                                          HELIX_TASK_YOUNG_EVAC);
+        if (preScannedCards > 0U) {
+            atomic_fetch_add_explicit(&heap->lastYoungCycleCardsScanned,
+                                      preScannedCards, memory_order_release);
+        }
     }
+}
+
+void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
+                                uint32_t csetCount, uint32_t pinnedYoungCount) {
+    HelixHeap_RunYoungEvacTaskEx(heap, snapshotCards, csetCount,
+                                 pinnedYoungCount, false, 0U);
 }
 
 void HelixHeap_RunYoungWeakProcTask(HelixHeap *heap) {

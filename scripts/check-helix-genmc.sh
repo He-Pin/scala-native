@@ -135,6 +135,8 @@ KERNELS=(
   "young_pin_probe_dpor.c"
   "young_eager_leaf_dpor.c"
   "young_pinned_exact_trace_dpor.c"
+  "recompute_perm_pin_dpor.c"
+  "full_stw_cset_dekker_dpor.c"
 )
 if [[ "${#KERNELS[@]}" -eq 0 ]]; then
   echo "ERROR: KERNELS list is empty (vacuous GenMC configuration)!" >&2
@@ -685,6 +687,8 @@ for model in "${PARSED_MODELS[@]}"; do
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "young_pinned_exact_trace_dpor.c (missing WeakRef transientPin CAS latch)" "young_pinned_exact_trace_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_WEAK_LATCH_MODEL=1
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "young_pinned_exact_trace_dpor.c (post-disarm cyclePinYoung leak onto tenured OLD)" "young_pinned_exact_trace_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_OLD_TENURE_PIN_LEAK=1
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "young_pinned_exact_trace_dpor.c (early specialObjects prune before Phase F2a)" "young_pinned_exact_trace_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_EARLY_SPECIAL_PRUNE=1
+  register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "full_stw_cset_dekker_dpor.c (missing Full-STW Unmanaged evac exclusion)" "full_stw_cset_dekker_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_EVAC_EXCLUSION=1
+  register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "full_stw_cset_dekker_dpor.c (missing Full-STW pin-gate reader drain)" "full_stw_cset_dekker_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_GATE_DRAIN=1
 
   add_header "=== [GenMC/${model_upper} Gate B] Production Helix C11 Exhaustive Verification ==="
   for k in "${KERNELS[@]}"; do

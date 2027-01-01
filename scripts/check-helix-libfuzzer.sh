@@ -218,7 +218,6 @@ fi
 LINK_LOG="$LABEL_TMP_DIR/fuzz_link.log"
 if ! "$FUZZ_CC" -std=gnu11 -O1 -g -fno-omit-frame-pointer \
   -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
-  -fsanitize-address-use-after-return=never \
   -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare \
   -DSCALANATIVE_GC_HELIX -DSCALANATIVE_MULTITHREADING_ENABLED -DGC_ASSERTIONS \
   -DSCALANATIVE_GC_CONFIG_LOG_LEVEL=4 \
@@ -274,7 +273,7 @@ FUZZ_LOG="$LABEL_TMP_DIR/fuzz_run.log"
          GC_HELIX_CHECKMARK="$CHECKMARK_FLAG" \
          HELIX_FUZZ_SWARM_SEED="$SWARM_SEED" \
          HELIX_FUZZ_REQUIRE_REACH="$REQUIRE_REACH" \
-         ASAN_OPTIONS="detect_stack_use_after_return=0:detect_leaks=${ASAN_LEAK_OPT}"
+         ASAN_OPTIONS="detect_stack_use_after_return=1:detect_leaks=${ASAN_LEAK_OPT}"
   exec "$BIN" "$CORPUS_DIR" \
     -artifact_prefix="$FUZZ_RUN_DIR/${LABEL}-" \
     ${FUZZ_LEAK_FLAGS[@]+"${FUZZ_LEAK_FLAGS[@]}"} \

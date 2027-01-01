@@ -1245,7 +1245,26 @@ private[scalanative] object HelixLoopVersioning {
             )
 
             val refillParams = hParams.map(p => nir.Val.Local(fresh(), p.ty))
+            val refillByOrig =
+              hParams.zip(refillParams).map { case (origP, refP) => origP.id -> refP }.toMap
+            val refillBackedgeL = fresh()
             buf.label(stripRefillL, refillParams)
+            val refillIdx = refillParams(spec.idxParamPos)
+            val refillHasMore =
+              buf.comp(nir.Comp.Slt, nir.Type.Int, refillIdx, spec.boundVal, nir.Next.None)
+            val refillExitArgs = spec.exitNext.args.map {
+              case nir.Val.Local(id, _) if refillByOrig.contains(id) => refillByOrig(id)
+              case other                                             => other
+            }
+            // Exit directly when the loop finished within this strip (zero GC
+            // yieldpoint poll and zero clobber on 1-strip short loops <= 1024
+            // iterations); only multi-strip continuations take the backedge.
+            buf.branch(
+              refillHasMore,
+              nir.Next.Label(refillBackedgeL, Nil),
+              routeToExitFrom(plan.header.id, spec.exitNext.id, refillExitArgs, id => refillByOrig(id))
+            )
+            buf.label(refillBackedgeL, Nil)
             buf.jump(nir.Next.Label(outerHeaderL, refillParams))
 
             emitExitMergeBlock(buf)
@@ -1362,7 +1381,33 @@ private[scalanative] object HelixLoopVersioning {
             )
 
             val refillParams = hParams.map(p => nir.Val.Local(fresh(), p.ty))
+            val refillByOrig =
+              hParams.zip(refillParams).map { case (origP, refP) => origP.id -> refP }.toMap
+            val refillBackedgeL = fresh()
             buf.label(stripRefillL, refillParams)
+            val refillIdx = refillParams(spec.idxParamPos)
+            val refillExitArgs = spec.exitNext.args.map {
+              case nir.Val.Local(id, _) if refillByOrig.contains(id) => refillByOrig(id)
+              case other                                             => other
+            }
+            // Exit directly when the loop finished within this strip (zero GC
+            // yieldpoint poll and zero clobber on 1-strip short loops <= 1024
+            // iterations); only multi-strip continuations take the backedge.
+            val refillContinueComp =
+              if (spec.isIneExit) nir.Comp.Ine
+              else if (spec.step > 0) {
+                if (spec.isInclusive) nir.Comp.Sle else nir.Comp.Slt
+              } else {
+                if (spec.isInclusive) nir.Comp.Sge else nir.Comp.Sgt
+              }
+            val refillHasMore =
+              buf.comp(refillContinueComp, nir.Type.Int, refillIdx, spec.boundVal, nir.Next.None)
+            buf.branch(
+              refillHasMore,
+              nir.Next.Label(refillBackedgeL, Nil),
+              routeToExitFrom(plan.header.id, spec.exitNext.id, refillExitArgs, id => refillByOrig(id))
+            )
+            buf.label(refillBackedgeL, Nil)
             buf.jump(nir.Next.Label(outerHeaderL, refillParams))
 
             val slowInsts = emitClonedLoopBlocks(
@@ -1788,7 +1833,7 @@ private[scalanative] object HelixLoopVersioning {
   ): Boolean =
     op match {
       case _: nir.Op.Arrayload | _: nir.Op.Fieldload | _: nir.Op.Arraystore | _: nir.Op.Fieldstore | _: nir.Op.Arraylength | _: nir.Op.Comp | _: nir.Op.Copy |
-          _: nir.Op.Elem | _: nir.Op.Field | _: nir.Op.Extract | _: nir.Op.Insert | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf =>
+          _: nir.Op.Elem | _: nir.Op.Field | _: nir.Op.Extract | _: nir.Op.Insert | _: nir.Op.Vector | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf =>
         true
       case binOp: nir.Op.Bin =>
         binOp.isPure
@@ -2005,7 +2050,7 @@ private[scalanative] object HelixLoopVersioning {
               if (helixLowering.isFieldVolatileOrFinal(name)._1) {
                 hasAcquireSync = true
               }
-            case nir.Op.Load(_, _, Some(_), _) | _: nir.Op.Fence | _: nir.Op.AtomicFence | _: nir.Op.AtomicLoad | _: nir.Op.AtomicStore |
+            case nir.Op.Load(_, _, Some(_), _, _) | _: nir.Op.Fence | _: nir.Op.AtomicFence | _: nir.Op.AtomicLoad | _: nir.Op.AtomicStore |
                 _: nir.Op.AtomicUpdate | _: nir.Op.CmpXchg =>
               hasAcquireSync = true
             case nir.Op.Call(_, nir.Val.Global(callee: nir.Global.Member, _), _) =>
@@ -2870,7 +2915,7 @@ private[scalanative] object HelixLoopVersioning {
                   forwardDeps.getOrElseUpdate(sid, mutable.Set.empty) += dstId
                 case nir.Op.Varstore(_, nir.Val.Local(sid, _)) =>
                   escaped += sid
-                case nir.Op.Store(_, _, nir.Val.Local(sid, _), _, _) =>
+                case nir.Op.Store(_, _, nir.Val.Local(sid, _), _, _, _) =>
                   escaped += sid
                 case nir.Op.Call(_, ptr, args) =>
                   val isRoIntrinsic = ptr match {

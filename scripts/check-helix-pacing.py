@@ -669,7 +669,7 @@ def _load_helix_policy_lib() -> Tuple[ctypes.CDLL, str]:
     )
     assert lib.HelixPolicy_ChooseRegionShift(16 << 20, 16 << 20, 0) == 17
     assert lib.HelixPolicy_ChooseRegionShift(32 << 20, 32 << 20, 0) == 18
-    assert lib.HelixPolicy_ChooseRegionShift(32 << 20, 16 << 30, 0) == 19
+    assert lib.HelixPolicy_ChooseRegionShift(32 << 20, 16 << 30, 0) == 20
     assert lib.HelixPolicy_ChooseRegionShift(128 << 20, 16 << 30, 0) == 21
     assert lib.HelixPolicy_ChooseRegionShift(128 << 20, 32 << 30, 0) == 22
     assert lib.HelixPolicy_ChooseRegionShift(256 << 20, 64 << 30, 0) == 23

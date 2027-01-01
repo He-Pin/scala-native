@@ -217,11 +217,17 @@ NOSANITIZE_SCANNER_TUS = [
 NOSANITIZE_SCANNER_ROOTS = [
     "HelixRoots_ScanConservativeRange",
     "HelixRoots_ScanCustomRootRange",
+    "HelixRoots_DynamicRootScanAdapter",
+    "helixScanAsanFakeFrame",
+    "HelixRoots_ScanAsanFakeFrames",
     "HelixRoots_ScanThreadStack",
     "HelixRoots_ScanThreadStackWithChunking",
     "helix_scanSpecialConservativeRange",
     "HelixVerify_HashCurrentStack",
     "explainScanConservativeRange",
+    "explainDynamicRootAdapter",
+    "explainAsanFakeFrameAdapter",
+    "explainScanAsanFakeFrames",
     "HelixSynchronizer_WalkCrashFrames",
     "HelixAllocProfile_CaptureStack",
 ]
@@ -283,7 +289,19 @@ def is_benign_llvm_intrinsic(name: str) -> bool:
     return any(name.startswith(p) for p in LLVM_INTRINSIC_BENIGN_PREFIXES)
 
 
+# Pure read-only ASan introspection queries used inside NO_SANITIZE stack
+# scanners (shared/Asan.h + HelixRoots.c/HelixVerify.c) to locate live ASan
+# fake frames and skip poisoned redzones/freed fake slots without triggering
+# instrumented memory reads or intercepted memcpy checks.
+NOSANITIZE_ALLOWED_ASAN_QUERIES = {
+    "__asan_addr_is_in_fake_stack",
+    "__asan_address_is_poisoned",
+}
+
+
 def is_forbidden_nosanitize_callee(name: str) -> bool:
+    if name in NOSANITIZE_ALLOWED_ASAN_QUERIES:
+        return False
     return (
         name.startswith("__asan_")
         or name.startswith("__tsan_")
@@ -582,11 +600,17 @@ define void @HelixSynchronizer_Acquire() {
     )
     print("  [Self-Test 4 PASS] Caught STW coordinator transitive @scalanative_GC_yield.")
 
-    # 5. NO_SANITIZE scanner calling __asan_memcpy / llvm.memcpy or carrying sanitize_address.
+    # 5. NO_SANITIZE scanner calling __asan_memcpy / llvm.memcpy or carrying sanitize_address
+    #    (while permitting read-only __asan_addr_is_in_fake_stack queries).
     ir_nosan_bad = """
 define void @HelixRoots_ScanConservativeRange(ptr %dst, ptr %src) #0 {
   call ptr @__asan_memcpy(ptr %dst, ptr %src, i64 64)
   call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 8, i1 false)
+  ret void
+}
+define void @HelixRoots_ScanAsanFakeFrames(ptr %fs, ptr %addr, ptr %beg, ptr %end) #0 {
+  %q = call ptr @__asan_addr_is_in_fake_stack(ptr %fs, ptr %addr, ptr %beg, ptr %end)
+  %p = call i32 @__asan_address_is_poisoned(ptr %addr)
   ret void
 }
 define void @HelixRoots_ScanCustomRootRange(ptr %a) #1 {
@@ -606,6 +630,12 @@ attributes #1 = { nounwind sanitize_address uwtable }
     )
     assert any("carries sanitize_address" in v and "@HelixRoots_ScanCustomRootRange" in v for v in v5), (
         f"Self-test 5 failed to catch sanitize_address attribute on scanner: {v5}"
+    )
+    assert not any("__asan_addr_is_in_fake_stack" in v for v in v5), (
+        f"Self-test 5 falsely rejected read-only __asan_addr_is_in_fake_stack query: {v5}"
+    )
+    assert not any("__asan_address_is_poisoned" in v for v in v5), (
+        f"Self-test 5 falsely rejected read-only __asan_address_is_poisoned query: {v5}"
     )
     print("  [Self-Test 5 PASS] Caught @__asan_memcpy, @llvm.memcpy, and missing NO_SANITIZE in conservative scanners.")
 

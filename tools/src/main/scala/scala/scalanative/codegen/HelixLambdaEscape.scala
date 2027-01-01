@@ -249,8 +249,8 @@ private[scalanative] object HelixLambdaEscape {
             case nir.Op.Arrayload(_, _, _) => ()
             case nir.Op.Arraystore(_, _, _, v) =>
               if (containsAlias(v, aliases)) return true
-            case nir.Op.Load(_, _, _, _) => ()
-            case nir.Op.Store(_, _, v, _, _) =>
+            case nir.Op.Load(_, _, _, _, _) => ()
+            case nir.Op.Store(_, _, v, _, _, _) =>
               if (containsAlias(v, aliases)) return true
             case nir.Op.Varload(_) => ()
             case nir.Op.Varstore(_, v) =>

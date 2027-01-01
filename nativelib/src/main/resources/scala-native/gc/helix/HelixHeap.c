@@ -2630,6 +2630,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
             atomic_init(&heap->evacCopierStripes[d][i].count, 0);
         }
     }
+    atomic_init(&heap->fullStwPinGate, 0U);
     atomic_init(&heap->specialPendingHead, NULL);
     atomic_init(&heap->specialDrainStatus, HELIX_SPECIAL_DRAIN_IDLE);
     helix_mutex_init(&heap->specialObjectsLock);
@@ -2870,6 +2871,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->youngCleanLowSurvStreak, 0U);
     HelixPolicy_ClimberInit(&heap->youngClimber);
     atomic_init(&heap->youngClimberOffsetPermille, 0);
+    HelixPolicy_TenuringAgeGuardInit(&heap->tenuringAgeGuard);
     atomic_init(&heap->lastYoungPinnedRegions, 0U);
     atomic_init(&heap->lastYoungEmptyRegions, 0U);
     atomic_init(&heap->lastFinalMarkPinnedRegions, 0U);
@@ -2939,6 +2941,11 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->oldPreclearCursor, 0);
     atomic_init(&heap->oldPreclearLimit, 0U);
     atomic_init(&heap->youngCardCursor, 0);
+    atomic_init(&heap->lastYoungCycleCardsScanned, 0U);
+    atomic_init(&heap->lastYoungCopiedBytes, 0ULL);
+    atomic_init(&heap->youngMicroStwCooldown, 0U);
+    atomic_init(&heap->youngMicroStwCompletedCount, 0ULL);
+    atomic_init(&heap->youngMicroStwBailoutCount, 0ULL);
     heap->youngCardLimit = 0;
     heap->youngEvacWorkUnits = 0U;
     atomic_init(&heap->taskHasHelpers, false);
@@ -3377,6 +3384,7 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     HelixPolicy_ClimberInit(&heap->youngClimber);
     atomic_store_explicit(&heap->youngClimberOffsetPermille, 0,
                           memory_order_relaxed);
+    HelixPolicy_TenuringAgeGuardInit(&heap->tenuringAgeGuard);
     HelixCompressedRefs_Shutdown(heap);
 
     // Clear lazy-metadata readiness flags with release ordering BEFORE
@@ -3402,6 +3410,16 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     atomic_store_explicit(&heap->youngPinnedRootCursor, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->youngPinnedRootOverflow, false,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastYoungCycleCardsScanned, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastYoungCopiedBytes, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->youngMicroStwCooldown, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->youngMicroStwCompletedCount, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->youngMicroStwBailoutCount, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->oldMetadataReady, false, memory_order_release);
     atomic_store_explicit(&heap->groupRSetReadyMask, 0U, memory_order_release);
@@ -3543,6 +3561,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                                   memory_order_relaxed);
         }
     }
+    atomic_store_explicit(&heap->fullStwPinGate, 0U, memory_order_relaxed);
     helix_mutex_init(&heap->specialObjectsLock);
     // Preserve any parent chunks still queued on `specialPendingHead` without
     // calling free() in the async-signal-safe fork child; reset drain-owner
@@ -4004,6 +4023,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     HelixPolicy_ClimberInit(&heap->youngClimber);
     atomic_store_explicit(&heap->youngClimberOffsetPermille, 0,
                           memory_order_relaxed);
+    HelixPolicy_TenuringAgeGuardInit(&heap->tenuringAgeGuard);
 
     // Defensively release any quarantined regions (zero-malloc) before
     // resuming the forked child so no PROT_NONE/RECLAIMING region is leaked.
@@ -4254,6 +4274,16 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->youngPinnedRootCursor, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->youngPinnedRootOverflow, false,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastYoungCycleCardsScanned, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastYoungCopiedBytes, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->youngMicroStwCooldown, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->youngMicroStwCompletedCount, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->youngMicroStwBailoutCount, 0ULL,
                           memory_order_relaxed);
     heap->reclaimingDeferredCount = 0U;
     heap->reclaimingTransientCount = 0U;
@@ -5751,18 +5781,19 @@ static NOINLINE void helixZeroHumongousSpanBody(HelixHeap *heap,
 
 // Level 2 of the Unmanaged Humongous zeroing stack boundary (mirroring
 // HelixCollector.c `helixEnterMutatorGcBody`): stays live on the stack across
-// the entire zeroing call so `&stackTopMark` lies strictly below Level 1's
-// spilled callee-saved registers and strictly above Level 3's
-// `helixZeroHumongousSpanBody` + `memset` frames (zero concurrent stack
-// read/write race and zero `dirtyK` / `baseK` exposure to STW root scanning).
+// the entire zeroing call so `frameTop` (`HELIX_CURRENT_FRAME_ADDRESS()`) lies
+// strictly below Level 1's spilled callee-saved registers and strictly above
+// Level 3's `helixZeroHumongousSpanBody` + `memset` frames (zero concurrent
+// stack read/write race and zero `dirtyK` / `baseK` exposure to STW root
+// scanning).
 static NOINLINE NO_SANITIZE_ADDRESS void
 helixZeroHumongousSpanBoundary(MutatorThread *selfT, HelixHeap *heap,
                                uint32_t runStart, uint32_t span,
                                bool anyMuzzy) {
-    volatile word_t stackTopMark = 0;
-    stackTopMark = (word_t)&stackTopMark;
-    atomic_store_explicit(&selfT->stackTop, (intptr_t)stackTopMark,
-                          memory_order_release);
+    intptr_t frameTop = HELIX_CURRENT_FRAME_ADDRESS();
+    assert((frameTop & HELIX_MUTATOR_ADMITTING_TAG) == 0);
+    HelixMutatorThread_CaptureAsanFakeStack(selfT);
+    atomic_store_explicit(&selfT->stackTop, frameTop, memory_order_release);
     atomic_store_explicit(&selfT->state, GC_MutatorThreadState_Unmanaged,
                           memory_order_release);
     atomic_thread_fence(memory_order_seq_cst);
@@ -5772,6 +5803,9 @@ helixZeroHumongousSpanBoundary(MutatorThread *selfT, HelixHeap *heap,
     }
     helixZeroHumongousSpanBody(heap, runStart, span, anyMuzzy);
     HelixMutatorThread_Admit(selfT);
+    // Prevent sibling/tail-call optimization of `Admit` so Level 2's frame
+    // stays live until `selfT->stackTop` is cleared back to Managed (0).
+    atomic_signal_fence(memory_order_seq_cst);
 }
 
 // Level 1 of the Unmanaged Humongous zeroing stack boundary: captures hardware

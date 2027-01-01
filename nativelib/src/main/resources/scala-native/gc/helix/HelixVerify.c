@@ -4220,7 +4220,8 @@ explainScanConservativeRange(ExplainRetentionCtx *ectx, const char *kind,
     }
 }
 
-static void explainDynamicRootAdapter(void *rawCtx, void *low, void *high) {
+static NO_SANITIZE void explainDynamicRootAdapter(void *rawCtx, void *low,
+                                                  void *high) {
     ExplainRetentionCtx *ectx = (ExplainRetentionCtx *)rawCtx;
     if (high <= low) {
         return;
@@ -4353,6 +4354,43 @@ static bool explainAnchorParentCb(Object *obj, uintptr_t header,
     }
     return true;
 }
+
+#ifdef SN_ASAN
+typedef struct ExplainAsanFakeCtx {
+    ExplainRetentionCtx *ectx;
+    uint32_t threadIdx;
+} ExplainAsanFakeCtx;
+
+static NOINLINE NO_SANITIZE void
+explainAsanFakeFrameAdapter(void *rawCtx, void *low, void *high) {
+    ExplainAsanFakeCtx *fctx = (ExplainAsanFakeCtx *)rawCtx;
+    if (high <= low) {
+        return;
+    }
+    uintptr_t cur = ((uintptr_t)low + (sizeof(uintptr_t) - 1U)) &
+                    ~(uintptr_t)(sizeof(uintptr_t) - 1U);
+    uintptr_t end = (uintptr_t)high & ~(uintptr_t)(sizeof(uintptr_t) - 1U);
+    while (cur < end) {
+        if (!__asan_address_is_poisoned((const void *)cur)) {
+            explainScanConservativeRange(
+                fctx->ectx, "ROOT_THREAD_ASAN_FAKESTACK", fctx->threadIdx, cur,
+                cur + sizeof(uintptr_t), sizeof(uintptr_t), false, false);
+        }
+        cur += sizeof(uintptr_t);
+    }
+}
+
+static NOINLINE NO_SANITIZE void
+explainScanAsanFakeFrames(ExplainRetentionCtx *ectx, uint32_t threadIdx,
+                          void *low, void *high, void *asanFakeStack) {
+    if (asanFakeStack == NULL || high <= low) {
+        return;
+    }
+    ExplainAsanFakeCtx fctx = {ectx, threadIdx};
+    AsanFakeStack_scanFrames(explainAsanFakeFrameAdapter, &fctx, low, high,
+                             asanFakeStack);
+}
+#endif
 
 static size_t helixExplainRetentionSTW(HelixHeap *heap, uintptr_t queryLo,
                                        size_t querySize, const char *phaseLabel,
@@ -4495,21 +4533,38 @@ static size_t helixExplainRetentionSTW(HelixHeap *heap, uintptr_t queryLo,
             int nExt = HelixRoots_GetThreadScanRanges(thread, extents, &regs,
                                                       &regBytes, &regStride,
                                                       &altStack, &altBytes);
+#ifdef SN_ASAN
+            void *asanFakeStack = HelixMutatorThread_LoadAsanFakeStack(thread);
+#endif
             for (int i = 0; i < nExt; i++) {
                 explainScanConservativeRange(&ectx, "ROOT_THREAD_STACK", tIdx,
                                              extents[i].lo, extents[i].hi,
                                              sizeof(uintptr_t), true, false);
+#ifdef SN_ASAN
+                explainScanAsanFakeFrames(&ectx, tIdx, (void *)extents[i].lo,
+                                          (void *)extents[i].hi, asanFakeStack);
+#endif
             }
             if (regs != NULL && regBytes >= sizeof(uintptr_t)) {
                 explainScanConservativeRange(
                     &ectx, "ROOT_THREAD_REG", tIdx, (uintptr_t)regs,
                     (uintptr_t)regs + regBytes, regStride, false, false);
+#ifdef SN_ASAN
+                explainScanAsanFakeFrames(&ectx, tIdx, (void *)regs,
+                                          (char *)regs + regBytes,
+                                          asanFakeStack);
+#endif
             }
             if (altStack != NULL && altBytes >= sizeof(uintptr_t)) {
                 explainScanConservativeRange(&ectx, "ROOT_SIGNAL_ALTSTACK",
                                              tIdx, (uintptr_t)altStack,
                                              (uintptr_t)altStack + altBytes,
                                              sizeof(uintptr_t), false, false);
+#ifdef SN_ASAN
+                explainScanAsanFakeFrames(&ectx, tIdx, altStack,
+                                          (char *)altStack + altBytes,
+                                          asanFakeStack);
+#endif
             }
             for (int s = 0; s < 3; s++) {
                 if (thread->tlsSlots[s] != NULL) {
@@ -4696,9 +4751,9 @@ static size_t explainRunWithWorldStopped(ExplainCallArgs *args) {
 
 static NOINLINE NO_SANITIZE size_t
 explainEnterMutatorBody(MutatorThread *self, ExplainCallArgs *args) {
-    volatile word_t stackTopMark = 0;
-    stackTopMark = (word_t)&stackTopMark;
-    atomic_store_explicit(&self->gcEntryStackTop, (intptr_t)stackTopMark,
+    intptr_t frameTop = HELIX_CURRENT_FRAME_ADDRESS();
+    HelixMutatorThread_CaptureAsanFakeStack(self);
+    atomic_store_explicit(&self->gcEntryStackTop, frameTop,
                           memory_order_release);
     size_t hits = explainRunWithWorldStopped(args);
     atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_release);

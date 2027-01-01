@@ -37,7 +37,12 @@ object CodeGen {
 
     val generated = Generate(encodedMainClass(config), defns ++ proxies)
     val embedded = ResourceEmbedder(config)
-    val input = generated ++ embedded
+    val rawInput = generated ++ embedded
+    val input =
+      if (platform.useHelixGCBarriers && config.compilerConfig.optimize &&
+          config.compilerConfig.mode != build.Mode.releaseSize)
+        HelixColdOutliner(rawInput)
+      else rawInput
     if (config.dump)
       // The lowered program is dumped as a whole. This is not the pipeline
       // of a build without `dump`: there methods are lowered by the code
@@ -105,16 +110,109 @@ object CodeGen {
         defn.pos.source.directory
           .getOrElse(EmptyPath)
 
+      // Under Helix + optimize + LTO.None, expose compact cross-TU helper
+      // definitions to callers as `available_externally` so LLVM can inline
+      // hot buffer/collection helpers across compilation units without ThinLTO
+      // or duplicate symbol emission (LLVM drops un-inlined bodies before
+      // object emission).
+      val enableCrossTuInlineHelpers: Boolean =
+        meta.platform.useHelixGCBarriers &&
+          config.compilerConfig.optimize &&
+          config.compilerConfig.lto == build.LTO.None &&
+          config.compilerConfig.mode != build.Mode.releaseSize &&
+          config.compilerConfig.sanitizer.isEmpty
+
+      val crossTuHelpers: Map[nir.Global.Member, nir.Defn.Define] =
+        if (!enableCrossTuInlineHelpers) Map.empty
+        else buildCrossTuHelpers(assembly, lowerDefinitions)
+
+      def collectCrossTuHelpers(
+          localNames: Set[nir.Global],
+          loweredDefns: Seq[nir.Defn],
+          lower: nir.Defn.Define => nir.Defn.Define
+      ): Seq[nir.Defn.Define] =
+        if (crossTuHelpers.isEmpty) Nil
+        else {
+          val hop1 = mutable.HashSet.empty[nir.Global.Member]
+          loweredDefns.foreach {
+            case d: nir.Defn.Define =>
+              collectDirectHelperCalls(
+                d.insts,
+                localNames,
+                crossTuHelpers,
+                hop1
+              )
+            case _ => ()
+          }
+          if (hop1.isEmpty) Nil
+          else {
+            val selectedHop1 = hop1.toSeq
+              .sortBy(g => (crossTuHelpers(g).insts.length, g.mangle))
+              .take(MaxCrossTuHop1Imports)
+            val loweredHop1 = selectedHop1.map(g => lower(crossTuHelpers(g)))
+            val importedNames = localNames ++ selectedHop1
+            val hop2 = mutable.HashSet.empty[nir.Global.Member]
+            loweredHop1.foreach { d =>
+              collectDirectHelperCalls(
+                d.insts,
+                importedNames,
+                crossTuHelpers,
+                hop2
+              )
+            }
+            val selectedHop2 = hop2.toSeq
+              .filter(g =>
+                crossTuHelpers(g).insts.length <= MaxCrossTuHop2Insts
+              )
+              .sortBy(g => (crossTuHelpers(g).insts.length, g.mangle))
+              .take(MaxCrossTuHop2Imports)
+            val loweredHop2 = selectedHop2.map(g => lower(crossTuHelpers(g)))
+            val importedNames2 = importedNames ++ selectedHop2
+            val hop3 = mutable.HashSet.empty[nir.Global.Member]
+            loweredHop2.foreach { d =>
+              collectDirectHelperCalls(
+                d.insts,
+                importedNames2,
+                crossTuHelpers,
+                hop3
+              )
+            }
+            val analysis = meta.helixLoweringAnalysis
+            val selectedHop3 = hop3.toSeq
+              .filter(g =>
+                analysis.isLeafFastCallee(g) &&
+                  crossTuHelpers(g).insts.length <= 28
+              )
+              .sortBy(g => (crossTuHelpers(g).insts.length, g.mangle))
+              .take(12)
+            val loweredHop3 = selectedHop3.map(g => lower(crossTuHelpers(g)))
+            (loweredHop1 ++ loweredHop2 ++ loweredHop3).sortBy(_.name.mangle)
+          }
+        }
+
       // Partition into multiple LLVM IR files proportional to number
       // of available processors. This prevents LLVM from optimizing
       // across IR module boundary unless LTO is turned on.
       def separate(): IRGenerators =
         partitionBy(assembly, procs)(outputFileId).toSeq.map {
-          case (id, defns) =>
+          case (id, unlowered) =>
             Future {
-              val sorted = defns.sortBy(_.name)
-              Impl(env, sorted, sourceCodeCache, definitions())
-                .gen(id.toString, outputDir)
+              if (enableCrossTuInlineHelpers) {
+                val lower = definitions()
+                val defns = unlowered.map {
+                  case defn: nir.Defn.Define => lower(defn)
+                  case defn                  => defn
+                }
+                val localNames = unlowered.iterator.map(_.name).toSet
+                val imported = collectCrossTuHelpers(localNames, defns, lower)
+                val sorted = defns.sortBy(_.name)
+                Impl(env, sorted, sourceCodeCache, identity, imported)
+                  .gen(id.toString, outputDir)
+              } else {
+                val sorted = unlowered.sortBy(_.name)
+                Impl(env, sorted, sourceCodeCache, definitions())
+                  .gen(id.toString, outputDir)
+              }
             }
         }
 
@@ -148,6 +246,8 @@ object CodeGen {
                 case defn: nir.Defn.Define => lower(defn)
                 case defn                  => defn
               }
+              val localNames = unlowered.iterator.map(_.name).toSet
+              val imported = collectCrossTuHelpers(localNames, defns, lower)
               val hash = id.name
               val extension =
                 ir.ModuleWriter(config.compilerConfig.emitTextualIR)
@@ -155,14 +255,17 @@ object CodeGen {
               val outFile = outputDirPath.resolve(s"$hash.$extension")
               val ownerDirectory = outFile.getParent()
 
-              ctx.addEntry(hash, defns)
+              ctx.addEntry(
+                hash,
+                if (imported.isEmpty) defns else defns ++ imported
+              )
               // Also if the output is missing, e.g. removed by a build in the
               // other format
               if (ctx.shouldCompile(hash) || !Files.exists(outFile)) {
                 val sorted = defns.sortBy(_.name)
                 if (!Files.exists(ownerDirectory))
                   Files.createDirectories(ownerDirectory)
-                Impl(env, sorted, sourceCodeCache, identity)
+                Impl(env, sorted, sourceCodeCache, identity, imported)
                   .gen(hash, outputDir)
               } else {
                 assert(ownerDirectory.toFile.exists())
@@ -295,25 +398,110 @@ object CodeGen {
       .map { case (id, defns, _) => (id, defns) }
   }
 
+  private final val MaxCrossTuHop1Imports = 48
+  private final val MaxCrossTuHop2Imports = 24
+  private final val MaxCrossTuHop2Insts = 36
+
+  private def hasModuleLocalConstVal(insts: Seq[nir.Inst]): Boolean = {
+    var found = false
+    val checker = new nir.Traverse {
+      override def onVal(value: nir.Val): Unit =
+        if (!found) {
+          value match {
+            case _: nir.Val.String | _: nir.Val.Const | _: nir.Val.ArrayValue |
+                _: nir.Val.StructValue =>
+              found = true
+            case _ =>
+              super.onVal(value)
+          }
+        }
+    }
+    checker.onInsts(insts)
+    found
+  }
+
+  private def buildCrossTuHelpers(
+      assembly: Seq[nir.Defn],
+      isUnlowered: Boolean
+  )(implicit meta: CodeGenMetadata): Map[nir.Global.Member, nir.Defn.Define] = {
+    val analysis = meta.helixLoweringAnalysis
+    val refs = meta.analysis.references
+    val maxPlain = if (isUnlowered) 64 else 140
+    val maxYieldElided = if (isUnlowered) 80 else 160
+    val maxAlwaysInline = if (isUnlowered) 120 else 240
+    val out = Map.newBuilder[nir.Global.Member, nir.Defn.Define]
+    assembly.foreach {
+      case d: nir.Defn.Define
+          if d.insts.nonEmpty &&
+            !d.attrs.isExtern &&
+            !d.attrs.isStub &&
+            d.attrs.opt != nir.Attr.NoOpt &&
+            d.attrs.inlineHint != nir.Attr.NoInline &&
+            d.attrs.targetFeatures.isEmpty &&
+            !d.hasUnwind &&
+            !d.hasStackalloc &&
+            !d.name.sig.isExtern &&
+            !d.name.sig.isClinit &&
+            !d.name.sig.isGenerated &&
+            !ExternalThreadEntry.shouldGuard(d) &&
+            !HelixColdOutliner.isColdOutlinedName(d.name) &&
+            !refs.isSelfRecursive(d.name) &&
+            d.insts.exists(_.isInstanceOf[nir.Inst.Ret]) &&
+            (d.insts.length <= maxPlain ||
+            (d.insts.length <= maxYieldElided &&
+            (analysis.canElideEntryYieldPoint(d.name) ||
+            HelixColdOutliner.isOutlinedFastWrapper(d, analysis))) ||
+            (d.attrs.inlineHint == nir.Attr.AlwaysInline &&
+            d.insts.length <= maxAlwaysInline)) &&
+            !hasModuleLocalConstVal(d.insts) =>
+        out += (d.name -> d)
+      case _ => ()
+    }
+    out.result()
+  }
+
+  private def collectDirectHelperCalls(
+      insts: Seq[nir.Inst],
+      excluded: Set[nir.Global],
+      candidates: Map[nir.Global.Member, nir.Defn.Define],
+      dest: mutable.HashSet[nir.Global.Member]
+  ): Unit = {
+    val it = insts.iterator
+    while (it.hasNext) {
+      it.next() match {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(callee: nir.Global.Member, _), _),
+              _
+            ) if !excluded.contains(callee) && candidates.contains(callee) =>
+          dest += callee
+        case _ => ()
+      }
+    }
+  }
+
   private object Impl {
     import scala.scalanative.codegen.llvm.AbstractCodeGen
     def apply(
         env: Map[nir.Global, nir.Defn],
         defns: Seq[nir.Defn],
         sourcesCache: SourceCodeCache,
-        lower: nir.Defn.Define => nir.Defn.Define
+        lower: nir.Defn.Define => nir.Defn.Define,
+        availableExternally: Seq[nir.Defn.Define] = Nil
     )(implicit
         meta: CodeGenMetadata
-    ): AbstractCodeGen = new StdCodeGen(env, defns, sourcesCache, lower)
+    ): AbstractCodeGen =
+      new StdCodeGen(env, defns, sourcesCache, lower, availableExternally)
 
     private class StdCodeGen(
         env: Map[nir.Global, nir.Defn],
         defns: Seq[nir.Defn],
         sourcesCache: SourceCodeCache,
-        lower: nir.Defn.Define => nir.Defn.Define
+        lower: nir.Defn.Define => nir.Defn.Define,
+        availableExternally: Seq[nir.Defn.Define]
     )(implicit
         meta: CodeGenMetadata
-    ) extends AbstractCodeGen(env, defns) {
+    ) extends AbstractCodeGen(env, defns, availableExternally) {
       override def sourceCodeCache: SourceCodeCache = sourcesCache
       override protected def lowered(defn: nir.Defn.Define): nir.Defn.Define =
         lower(defn)

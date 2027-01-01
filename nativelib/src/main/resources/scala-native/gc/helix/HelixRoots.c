@@ -489,9 +489,18 @@ static void scanConservativeWord(HelixRootScanCtx *ctx, uintptr_t word) {
                                     HelixHeap_GranuleIndex(heap, word))) {
             return;
         }
-    } else if (ctx->pinRegions && ctx->onRoot == NULL &&
-               HelixRegion_IsPinned(r)) {
-        return;
+    } else if (ctx->pinRegions && ctx->onRoot == NULL) {
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        if (HelixRegion_IsInactiveState(st)) {
+            return;
+        }
+        if (UNLIKELY(HelixRegion_HasFlag(r, HELIX_REGION_FLAG_RAW_PTR))) {
+            helixPinRawPtrRootTarget(ctx, r, word);
+        }
+        if (HelixRegion_StaysInAllGc(r)) {
+            return;
+        }
     }
     Object *obj = HelixHeap_FindObjectContainingSTW(heap, word);
     if (obj == NULL) {
@@ -716,7 +725,8 @@ NO_SANITIZE void HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx,
     }
 }
 
-void HelixRoots_DynamicRootScanAdapter(void *rawCtx, void *low, void *high) {
+NO_SANITIZE void HelixRoots_DynamicRootScanAdapter(void *rawCtx, void *low,
+                                                   void *high) {
     HelixRootScanCtx *ctx = (HelixRootScanCtx *)rawCtx;
     if (high <= low)
         return;
@@ -726,6 +736,46 @@ void HelixRoots_DynamicRootScanAdapter(void *rawCtx, void *low, void *high) {
     HelixRoots_ScanConservativeRange(ctx, (word_t **)low, words,
                                      sizeof(word_t));
 }
+
+#ifdef SN_ASAN
+// Scan a single ASan fake-stack frame `[low, high)` while skipping poisoned
+// ASan redzones, out-of-scope locals, and freed (`0xf5`) fake-stack slots:
+// ASan reuses fake-stack slots in a per-size-class ring without zeroing old
+// payloads, so scanning poisoned bytes would retain stale heap pointers from
+// earlier returned functions. Every live in-scope local word is guaranteed
+// unpoisoned by ASan.
+static NO_SANITIZE void helixScanAsanFakeFrame(void *rawCtx, void *low,
+                                               void *high) {
+    HelixRootScanCtx *ctx = (HelixRootScanCtx *)rawCtx;
+    if (high <= low) {
+        return;
+    }
+    uintptr_t cur = ((uintptr_t)low + (sizeof(word_t) - 1U)) &
+                    ~(uintptr_t)(sizeof(word_t) - 1U);
+    uintptr_t end = (uintptr_t)high & ~(uintptr_t)(sizeof(word_t) - 1U);
+    while (cur < end) {
+        if (!__asan_address_is_poisoned((const void *)cur)) {
+            word_t w = 0U;
+            HELIX_NOSAN_COPY_BYTES(&w, (const void *)cur, sizeof(word_t));
+            ctx->scannedBytes += sizeof(word_t);
+            if (HelixHeap_ContainsAddr(ctx->heap, w)) {
+                scanConservativeWord(ctx, w);
+            }
+        }
+        cur += sizeof(word_t);
+    }
+}
+
+NOINLINE NO_SANITIZE void HelixRoots_ScanAsanFakeFrames(HelixRootScanCtx *ctx,
+                                                        void *low, void *high,
+                                                        void *asanFakeStack) {
+    if (asanFakeStack == NULL || high <= low) {
+        return;
+    }
+    AsanFakeStack_scanFrames(helixScanAsanFakeFrame, ctx, low, high,
+                             asanFakeStack);
+}
+#endif
 
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
 static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
@@ -1305,6 +1355,7 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
 
     stackBottom = (word_t **)threadStackScanBottom(thread->threadInfo, stackTop,
                                                    stackBottom);
+    void *asanFakeStack = HelixMutatorThread_LoadAsanFakeStack(thread);
 #ifdef SCALANATIVE_THREAD_ALT_STACK
     if (thread->threadInfo != NULL && thread->threadInfo->stackTop != NULL &&
         thread->threadInfo->stackBottom != NULL &&
@@ -1315,10 +1366,15 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
             (word_t **)(stackScanLimit != NULL ? stackScanLimit
                                                : thread->threadInfo->stackTop);
         if (thread->threadInfo->signalHandlerStack != NULL) {
-            HelixRoots_ScanConservativeRange(
-                ctx, (word_t **)thread->threadInfo->signalHandlerStack,
-                thread->threadInfo->signalHandlerStackSize / sizeof(word_t),
-                sizeof(word_t));
+            char *const altStack =
+                (char *)thread->threadInfo->signalHandlerStack;
+            const size_t altStackSize =
+                thread->threadInfo->signalHandlerStackSize;
+            HelixRoots_ScanConservativeRange(ctx, (word_t **)altStack,
+                                             altStackSize / sizeof(word_t),
+                                             sizeof(word_t));
+            HelixRoots_ScanAsanFakeFrames(
+                ctx, altStack, altStack + altStackSize, asanFakeStack);
         }
     }
 #endif
@@ -1478,6 +1534,8 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
             HelixRoots_ScanConservativeRange(ctx, from, (size_t)(to - from),
                                              sizeof(word_t));
 #endif
+            // Those of managed frames too: no stack map describes them.
+            HelixRoots_ScanAsanFakeFrames(ctx, from, to, asanFakeStack);
         }
     }
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
@@ -1525,6 +1583,9 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
     if (!skipRegisters) {
         HelixRoots_ScanConservativeRange(ctx, (word_t **)regsToScan,
                                          regBytes / sizeof(word_t), regStride);
+        HelixRoots_ScanAsanFakeFrames(ctx, (void *)regsToScan,
+                                      (char *)regsToScan + regBytes,
+                                      asanFakeStack);
     }
     const size_t pinsAfterRegisters = ctx->youngPins;
 
@@ -1688,6 +1749,8 @@ size_t HelixRoots_CollectLargeThreadStackChunks(MutatorThread *thread,
     size_t altStackSize = 0U;
     int nRanges = extractThreadStackRanges(thread, ranges, &regsToScan,
                                            &altStack, &altStackSize);
+    void *asanFakeStack = HelixMutatorThread_LoadAsanFakeStack(thread);
+    (void)asanFakeStack;
     size_t produced = 0U;
     size_t addedBytes = 0U;
     size_t totalBytes = altStack != NULL ? altStackSize : 0U;
@@ -1718,6 +1781,9 @@ size_t HelixRoots_CollectLargeThreadStackChunks(MutatorThread *thread,
             }
             outChunks[produced].low = (void *)p;
             outChunks[produced].high = (void *)chunkEnd;
+#ifdef SN_ASAN
+            outChunks[produced].asanFakeStack = asanFakeStack;
+#endif
             outChunks[produced].isCustomRoot = false;
             produced++;
         }
@@ -1752,10 +1818,13 @@ NO_SANITIZE void HelixRoots_ScanThreadStackWithChunking(HelixRootScanCtx *ctx,
     size_t altStackSize = 0U;
     int nRanges = extractThreadStackRanges(thread, ranges, &regsToScan,
                                            &altStack, &altStackSize);
+    void *asanFakeStack = HelixMutatorThread_LoadAsanFakeStack(thread);
     if (altStack != NULL && altStackSize > 0U) {
         HelixRoots_ScanConservativeRange(ctx, (word_t **)altStack,
                                          altStackSize / sizeof(word_t),
                                          sizeof(word_t));
+        HelixRoots_ScanAsanFakeFrames(
+            ctx, altStack, (char *)altStack + altStackSize, asanFakeStack);
     }
     for (int i = 0; i < nRanges; i++) {
         uintptr_t lo = 0U;
@@ -1769,6 +1838,8 @@ NO_SANITIZE void HelixRoots_ScanThreadStackWithChunking(HelixRootScanCtx *ctx,
         }
         HelixRoots_ScanConservativeRange(
             ctx, (word_t **)lo, spanBytes / sizeof(word_t), sizeof(word_t));
+        HelixRoots_ScanAsanFakeFrames(ctx, (void *)lo, (void *)hi,
+                                      asanFakeStack);
     }
 
     size_t regBytes = sizeof(thread->registersBuffer);
@@ -1780,6 +1851,8 @@ NO_SANITIZE void HelixRoots_ScanThreadStackWithChunking(HelixRootScanCtx *ctx,
 #endif
     HelixRoots_ScanConservativeRange(ctx, (word_t **)regsToScan,
                                      regBytes / sizeof(word_t), regStride);
+    HelixRoots_ScanAsanFakeFrames(ctx, (void *)regsToScan,
+                                  (char *)regsToScan + regBytes, asanFakeStack);
 
     // Scan managed TLS slots (currentThread, currentNativeThread,
     // currentLockStack). This handles mounted virtual threads accurately

@@ -44,12 +44,13 @@ private[scalanative] object HelixBarriers {
   final val HelixInlineBarrierMaxInsts = 32768
   // Threshold for inlining the cold `isEvac != 0` `(ptr - heapBase) <_u
   // heapSize` + `csetTable[rIdx] != 0` pre-filter directly at each LVB site.
-  // Disabled by default (0): wide method-level inlining inflates `.text` and
-  // L1 I-Cache pressure on large services, whereas routing through the shared
-  // cold barrier (`preserve_most` on POSIX aarch64 and x86-64, standard C ABI
-  // elsewhere) keeps code compact while preserving `lazySlotPtr` GEP sinking
-  // into the cold block. Revisit only with PGO or hot-loop-targeted heuristics.
+  // Global non-loop inlining stays disabled (0) to protect `.text` and L1
+  // I-cache on cold startup/init code, while `HelixInlineLoopCsetFilterMaxInsts`
+  // selectively enables the cold-tail pre-filter inside natural loops
+  // (`loopMemberBlocks`) so hot interpreter/serialization loops filter 95%+
+  // non-CSet references before crossing the TU call to `load_barrier`.
   final val HelixInlineCsetFilterMaxInsts = 0
+  final val HelixInlineLoopCsetFilterMaxInsts = 512
 
   def externName(g: nir.Global): Option[String] = g match {
     case nir.Global.Member(_, sig) =>
@@ -527,9 +528,21 @@ private[scalanative] object HelixBarriers {
         nir.Val.Int(0)
       ),
       noInlineExternDecl(GCHelixYieldSlowName, GCHelixYieldSlowSig),
-      noInlineExternDecl(GCHelixLoadBarrierName, loadBarrierSig),
+      // Omit `NoInline` on `load_barrier` / `load_barrier_wide`: on non-x86-64
+      // targets their C fast paths touch zero TLS (`helixLoadBarrierEvacSlow`
+      // stays `NOINLINE`), enabling Thin/Full LTO inlining of the cset filter,
+      // while x86-64 naked-asm definitions still enforce `NOINLINE` in C.
+      nir.Defn.Declare(
+        nir.Attrs.None.withIsExtern(true),
+        GCHelixLoadBarrierName,
+        loadBarrierSig
+      ),
       noInlineExternDecl(GCHelixLoadBarrierFastName, loadBarrierSig),
-      noInlineExternDecl(GCHelixLoadBarrierWideName, loadBarrierSig),
+      nir.Defn.Declare(
+        nir.Attrs.None.withIsExtern(true),
+        GCHelixLoadBarrierWideName,
+        loadBarrierSig
+      ),
       noInlineExternDecl(GCHelixLoadBarrierWideFastName, loadBarrierSig),
       noInlineExternDecl(GCHelixSatbBarrierName, GCHelixSatbBarrierSig),
       noInlineExternDecl(GCHelixSatbFastName, GCHelixSatbBarrierSig),

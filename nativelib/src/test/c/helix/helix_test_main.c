@@ -454,6 +454,24 @@ static const HelixTestEntry kHelixTests[] = {
     {"concurrency",
      "test_reactive_alloc_stall_timeout_deadline_and_self_healing",
      test_reactive_alloc_stall_timeout_deadline_and_self_healing},
+    {"verify_policy", "test_asan_fake_stack_root_scanning",
+     test_asan_fake_stack_root_scanning},
+    {"verify_policy", "test_recompute_perm_pin_concurrent_raw_ptr_safety",
+     test_recompute_perm_pin_concurrent_raw_ptr_safety},
+    {"verify_policy", "test_full_stw_cset_dekker_and_unmanaged_pin_exclusion",
+     test_full_stw_cset_dekker_and_unmanaged_pin_exclusion},
+    {"verify_policy", "test_weak_slot_regions_atomic_cas_concurrent_unmanaged",
+     test_weak_slot_regions_atomic_cas_concurrent_unmanaged},
+    {"verify_policy", "test_root_filter_stays_semantics_and_raw_ptr_follow",
+     test_root_filter_stays_semantics_and_raw_ptr_follow},
+    {"verify_policy",
+     "test_post_old_relief_softmax_reanchor_and_fresh_young_grow",
+     test_post_old_relief_softmax_reanchor_and_fresh_young_grow},
+    {"verify_policy", "test_per_age_survivor_retention_guard_and_backoff",
+     test_per_age_survivor_retention_guard_and_backoff},
+    {"verify_policy",
+     "test_micro_young_stw_fastpath_and_ultra_ephemeral_runway",
+     test_micro_young_stw_fastpath_and_ultra_ephemeral_runway},
     // Leaves the pacing with other survival rates, so it runs last.
     {"concurrency", "test_young_edge_queue_abort_and_shared_targets",
      test_young_edge_queue_abort_and_shared_targets},
@@ -619,8 +637,8 @@ int main(int argc, char **argv) {
         // words from an earlier test never land inside a later test's
         // AddressSanitizer prologue redzones during conservative stack scans.
         scrubStackFrame();
-        volatile uintptr_t spProbe = 0U;
-        verifyInterTestCleanState(kHelixTests[i].name, (uintptr_t)&spProbe);
+        verifyInterTestCleanState(kHelixTests[i].name,
+                                  (uintptr_t)HELIX_CURRENT_FRAME_ADDRESS());
         if (profile) {
             long long dtUs = (Time_current_nanos() - t0) / 1000LL;
             printf("[PROFILE] %6lld.%03lld ms  %-17s  %s\n", dtUs / 1000LL,

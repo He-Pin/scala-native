@@ -3526,7 +3526,9 @@ void HelixMemoryControl_OnGcCycleEnd(HelixHeap *heap, bool isOldGc,
     HelixMemoryControl_RefreshCpuCapacity(heap, false);
     uint32_t nextEwma =
         atomic_load_explicit(&mc->gcCpuIntensityPermille, memory_order_acquire);
+    uint32_t instPm = 0U;
     bool updatedMetrics = false;
+    bool hadAllocStall = false;
     if (!atomic_exchange_explicit(&mc->controlMetricsBusy, true,
                                   memory_order_acq_rel)) {
         uint64_t prevWallNs =
@@ -3555,6 +3557,9 @@ void HelixMemoryControl_OnGcCycleEnd(HelixHeap *heap, bool isOldGc,
                                                         memory_order_relaxed);
             uint64_t deltaStallNs =
                 curStallNs > prevStallNs ? (curStallNs - prevStallNs) : 0ULL;
+            if (deltaStallNs > 0ULL) {
+                hadAllocStall = true;
+            }
             if (prevWallNs == 0ULL || curCpuNs == 0ULL || deltaStallNs > 0ULL ||
                 deltaWallNs >= HELIX_CONTROL_MIN_WINDOW_NS) {
                 atomic_store_explicit(&mc->lastControlWallNs, cycleEndNs,
@@ -3591,7 +3596,7 @@ void HelixMemoryControl_OnGcCycleEnd(HelixHeap *heap, bool isOldGc,
                 uint32_t effCpuMilli = HelixMemoryControl_EffectiveCpuMilli(mc);
                 uint64_t tcpWorkNs = HelixPolicy_ComputeStallInclusiveTcpWorkNs(
                     deltaCpuNs, deltaStallNs, mutCount, effCpuMilli);
-                uint32_t instPm = HelixPolicy_ComputeGcIntensityPermille(
+                instPm = HelixPolicy_ComputeGcIntensityPermille(
                     tcpWorkNs, deltaWallNs, mutCount, effCpuMilli);
                 uint32_t prevEwma = atomic_load_explicit(
                     &mc->gcCpuIntensityPermille, memory_order_relaxed);
@@ -3709,28 +3714,124 @@ void HelixMemoryControl_OnGcCycleEnd(HelixHeap *heap, bool isOldGc,
         (sIn.maxRegions > 0U && sIn.maxRegions < sIn.softMaxCeiling)
             ? sIn.maxRegions
             : sIn.softMaxCeiling;
-    uint32_t piTargetR;
-    if (updatedMetrics) {
+    uint32_t freePost =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+    uint64_t activeStalls64 =
+        atomic_load_explicit(&heap->stalledMutators, memory_order_relaxed);
+    uint32_t activeStalls = (activeStalls64 > (uint64_t)UINT32_MAX)
+                                ? UINT32_MAX
+                                : (uint32_t)activeStalls64;
+    bool anyAllocStall = hadAllocStall || (activeStalls > 0U);
+    uint32_t stallSignal =
+        anyAllocStall ? (activeStalls > 0U ? activeStalls : 1U) : 0U;
+    uint32_t oldTrigPm = 650U;
+    if (heap->oldTriggerRatio > 0.0 && heap->oldTriggerRatio <= 1.0) {
+        oldTrigPm = (uint32_t)(heap->oldTriggerRatio * 1000.0 + 0.5);
+        if (oldTrigPm == 0U) {
+            oldTrigPm = 1U;
+        }
+    }
+    uint32_t targetPmEff = sIn.targetIntensityPermille > 0U
+                               ? sIn.targetIntensityPermille
+                               : (HELIX_DEFAULT_GC_INTENSITY_PCT * 10U);
+    if (targetPmEff > 1000U) {
+        targetPmEff = 1000U;
+    }
+    bool oldReliefReanchor =
+        isOldGc && HelixPolicy_ShouldReanchorAfterOldRelief(
+                       committed, reclaimedRegions, liveOldR, freePost,
+                       reserveR, oldTrigPm, stallSignal);
+    if (oldReliefReanchor) {
+        // Old GC just reclaimed substantial dead Old regions and restored
+        // ample free headroom while surviving Old stays comfortably below the
+        // Old headroom growth threshold (with zero active or newly recorded
+        // allocation stalls). Clear stale pre-Old-GC PI windup, monotonically
+        // clamp GC CPU intensity to target (and advance the sub-window CPU
+        // baseline if it was already above target and no fresh stall arrived,
+        // so Old GC's resolved work is never billed to the next quiet Young
+        // GC), and re-anchor uncommitted softMaxRegions to `max(committed,
+        // minR)` so the next Young GC does not fire a delayed post-relief heap
+        // expansion.
+        bool hadCpuBacklog = (nextEwma > targetPmEff);
+        if (hadCpuBacklog) {
+            nextEwma = targetPmEff;
+            sIn.gcIntensityPermille = targetPmEff;
+            uint32_t curEwma = atomic_load_explicit(&mc->gcCpuIntensityPermille,
+                                                    memory_order_relaxed);
+            while (curEwma > targetPmEff) {
+                if (atomic_compare_exchange_weak_explicit(
+                        &mc->gcCpuIntensityPermille, &curEwma, targetPmEff,
+                        memory_order_release, memory_order_relaxed)) {
+                    break;
+                }
+            }
+            if (!updatedMetrics &&
+                !atomic_exchange_explicit(&mc->controlMetricsBusy, true,
+                                          memory_order_acq_rel)) {
+                uint64_t curSt = atomic_load_explicit(&heap->allocStallTotalNs,
+                                                      memory_order_relaxed);
+                uint64_t prevSt = atomic_load_explicit(&mc->lastControlStallNs,
+                                                       memory_order_relaxed);
+                uint64_t prevW = atomic_load_explicit(&mc->lastControlWallNs,
+                                                      memory_order_relaxed);
+                // Never swallow an allocation stall that arrived mid-function.
+                if (curSt <= prevSt && cycleEndNs > prevW) {
+                    atomic_store_explicit(&mc->lastControlWallNs, cycleEndNs,
+                                          memory_order_relaxed);
+                    uint64_t curCpu = atomic_load_explicit(
+                        &mc->gcCpuTimeNs, memory_order_acquire);
+                    uint64_t prevCpu = atomic_load_explicit(
+                        &mc->lastControlGcCpuNs, memory_order_relaxed);
+                    if (curCpu > prevCpu) {
+                        atomic_store_explicit(&mc->lastControlGcCpuNs, curCpu,
+                                              memory_order_relaxed);
+                    }
+                }
+                atomic_store_explicit(&mc->controlMetricsBusy, false,
+                                      memory_order_release);
+            }
+        }
         int32_t curPiInt =
             atomic_load_explicit(&mc->piIntegralPermille, memory_order_relaxed);
-        for (;;) {
-            int32_t nextPiInt = curPiInt;
-            piTargetR = HelixPolicy_StepElasticSoftMaxPi(
-                &nextPiInt, mbBaseR, minR, initEffCeiling, nextEwma,
-                sIn.targetIntensityPermille);
-            if (nextPiInt == curPiInt ||
-                atomic_compare_exchange_weak_explicit(
-                    &mc->piIntegralPermille, &curPiInt, nextPiInt,
-                    memory_order_relaxed, memory_order_relaxed)) {
+        while (curPiInt > 0) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &mc->piIntegralPermille, &curPiInt, 0, memory_order_relaxed,
+                    memory_order_relaxed)) {
                 break;
             }
         }
-    } else {
-        int32_t snapPiInt =
-            atomic_load_explicit(&mc->piIntegralPermille, memory_order_relaxed);
-        piTargetR = HelixPolicy_StepElasticSoftMaxPi(
-            &snapPiInt, mbBaseR, minR, initEffCeiling, nextEwma,
-            sIn.targetIntensityPermille);
+    } else if (!updatedMetrics && !anyAllocStall &&
+               sIn.gcIntensityPermille > targetPmEff) {
+        // Deferred sub-window completion (< 25 ms) with no allocation stall:
+        // do not ratchet softMaxRegions upward via Rule 3 on a stale
+        // pre-window EWMA (holding at `targetPmEff` also preserves Rule 5).
+        sIn.gcIntensityPermille = targetPmEff;
+    }
+
+    uint32_t piTargetR = 0U;
+    if (!oldReliefReanchor) {
+        if (updatedMetrics) {
+            int32_t curPiInt = atomic_load_explicit(&mc->piIntegralPermille,
+                                                    memory_order_relaxed);
+            for (;;) {
+                int32_t nextPiInt = curPiInt;
+                piTargetR = HelixPolicy_StepElasticSoftMaxPi(
+                    &nextPiInt, mbBaseR, minR, initEffCeiling, nextEwma,
+                    sIn.targetIntensityPermille);
+                if (nextPiInt == curPiInt ||
+                    atomic_compare_exchange_weak_explicit(
+                        &mc->piIntegralPermille, &curPiInt, nextPiInt,
+                        memory_order_relaxed, memory_order_relaxed)) {
+                    break;
+                }
+            }
+        } else {
+            int32_t snapPiInt = atomic_load_explicit(&mc->piIntegralPermille,
+                                                     memory_order_relaxed);
+            piTargetR = HelixPolicy_StepElasticSoftMaxPi(
+                &snapPiInt, mbBaseR, minR, initEffCeiling, nextEwma,
+                sIn.targetIntensityPermille);
+        }
     }
     bool meaningfulPiUtil =
         ((uint64_t)peakUsed * 8ULL >= (uint64_t)committed * 3ULL);
@@ -3746,10 +3847,37 @@ void HelixMemoryControl_OnGcCycleEnd(HelixHeap *heap, bool isOldGc,
                 ? sIn.maxRegions
                 : sIn.softMaxCeiling;
         nextSoftMax = HelixMemoryControl_ComputeNextSoftMaxRegions(&sIn);
-        if (freeHostPm >= HELIX_GOOD_NEIGHBOR_FREE_PERMILLE) {
+        if (oldReliefReanchor) {
+            // Preserve Rule 1 Good-Neighbor RAM backoff and Rule 5 low-GC Old
+            // decay from `ComputeNextSoftMaxRegions`, while clamping away any
+            // stale uncommitted inflation above `anchor = max(committed, minR)`
+            // (and never letting valley hold preserve stale `curSoftMax >
+            // anchor`).
+            uint32_t anchor = committed > minR ? committed : minR;
+            if (anchor > effCeiling) {
+                anchor = effCeiling;
+            }
+            if (anchor < minR) {
+                anchor = minR;
+            }
+            if (freeHostPm >= HELIX_GOOD_NEIGHBOR_FREE_PERMILLE &&
+                holdTicks > 0U && freeHostPm >= holdFloorPm) {
+                uint32_t holdCap = curSoftMax < anchor ? curSoftMax : anchor;
+                if (nextSoftMax < holdCap && holdCap <= effCeiling) {
+                    nextSoftMax = holdCap;
+                }
+            }
+            if (nextSoftMax > anchor) {
+                nextSoftMax = anchor;
+            }
+            if (nextSoftMax > curSoftMax) {
+                nextSoftMax = curSoftMax;
+            }
+        } else if (freeHostPm >= HELIX_GOOD_NEIGHBOR_FREE_PERMILLE) {
             uint32_t clampedPi =
                 piTargetR > effCeiling ? effCeiling : piTargetR;
             if (clampedPi > nextSoftMax && meaningfulPiUtil &&
+                (updatedMetrics || anyAllocStall) &&
                 nextEwma > sIn.targetIntensityPermille) {
                 nextSoftMax = clampedPi;
             }
@@ -3767,7 +3895,7 @@ void HelixMemoryControl_OnGcCycleEnd(HelixHeap *heap, bool isOldGc,
             break;
         }
     }
-    uint32_t freePost =
+    freePost =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
     uint32_t maxEffR =
         sIn.softMaxCeiling > 0U && sIn.softMaxCeiling < heap->maxRegions
@@ -3780,17 +3908,38 @@ void HelixMemoryControl_OnGcCycleEnd(HelixHeap *heap, bool isOldGc,
         memory_order_relaxed);
 
     // Proactively expand committed regions right outside STW on Young GC ONLY
-    // when this cycle actively raised softMaxRegions above both curSoftMax and
-    // committed (Old GC already handles post-mark headroom growth inside
-    // `helix_updateOldTriggerAfterMajorGC` with 2.56x -> 1.5x convergence),
-    // using `HelixPolicy_ComputeProactiveYoungGrowStep` (`max(256 MiB / reg,
+    // when `nextSoftMax > committed` (either raised this cycle or catching up
+    // to `effCeiling` with meaningful utilization) AND backed by a fresh-window
+    // instantaneous CPU exceedance, an active/recent allocation stall, or a
+    // Rule-4 startup velocity burst (Old GC handles post-mark headroom growth
+    // inside `helix_updateOldTriggerAfterMajorGC`), using
+    // `HelixPolicy_ComputeProactiveYoungGrowStep` (`max(256 MiB / reg,
     // committed / 8)` clamped to `[4, 1024]` regions) so TB-scale heaps ramp
     // smoothly without stalling `regionLock`.
     _Static_assert(
         (uint64_t)HELIX_STARTUP_BURST_CAP_BYTES ==
             HELIX_PROACTIVE_YOUNG_GROW_FLOOR_BYTES,
         "HELIX_STARTUP_BURST_CAP_BYTES must match proactive grow floor");
-    if (!isOldGc && nextSoftMax > curSoftMax && nextSoftMax > committed &&
+    bool startupBurstActive = false;
+    if (!isOldGc && meaningfulPiUtil && committed < maxEffR &&
+        sIn.youngSurvivalPermille >= 100U &&
+        sIn.youngAllocRateBps >= HELIX_STARTUP_BURST_VELOCITY_BPS) {
+        uint64_t burstCapBytes =
+            (sIn.youngAllocRateBps >= HELIX_STARTUP_BURST_FAST_BPS &&
+             sIn.youngSurvivalPermille >= 150U)
+                ? (uint64_t)HELIX_STARTUP_BURST_CAP_BYTES
+                : (uint64_t)HELIX_STARTUP_BURST_DOUBLE_BYTES;
+        uint64_t committedBytes =
+            (uint64_t)committed * (uint64_t)heap->regionSize;
+        if (committedBytes < burstCapBytes) {
+            startupBurstActive = true;
+        }
+    }
+    if (!isOldGc &&
+        HelixPolicy_ShouldProactiveYoungGrow(
+            curSoftMax, nextSoftMax, committed, maxEffR, instPm,
+            sIn.targetIntensityPermille, updatedMetrics, meaningfulPiUtil,
+            startupBurstActive, anyAllocStall) &&
         freeHostPm >= HELIX_GOOD_NEIGHBOR_FREE_PERMILLE &&
         !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) &&
         !atomic_load_explicit(&heap->youngGcBlocked, memory_order_acquire)) {

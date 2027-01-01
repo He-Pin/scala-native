@@ -975,6 +975,12 @@ typedef struct HelixHeap {
     // offset is published atomically for lock-free trigger reads.
     HelixWindowClimber youngClimber;
     _Atomic(int32_t) youngClimberOffsetPermille;
+    // Per-age Survivor retention guard (age 1 -> 2 and age 2+ -> 3+/Old),
+    // mutated exclusively in Finish-Young STW (and reset in Init/Shutdown/
+    // AfterForkChild/FullGC compact reset); `age1CappedToOne` is read inside
+    // Init-Young & Finish-Young STW so large pointer-free arrays keep normal
+    // eager-leaf tenure ages when age-1 retention drops threshold to 1.
+    HelixTenuringAgeGuard tenuringAgeGuard;
     // Optional idle periodic GC interval (`GC_HELIX_PERIODIC_GC_SEC`, 0 = off):
     // when non-zero, `oldBgThread` wakes after `periodicGcIntervalNs` since
     // `lastAnyGcEndNs` to run an idle collection and aggressively return excess
@@ -1189,6 +1195,14 @@ typedef struct HelixHeap {
     _Alignas(HELIX_CACHE_LINE_SIZE)
         atomic_uint_fast8_t evacAbortState[HELIX_EVAC_DOMAIN_COUNT];
     mutex_t evacAbortLock[HELIX_EVAC_DOMAIN_COUNT];
+    // Writer-biased reader/writer exclusion gate serializing Full STW
+    // compaction against concurrent Unmanaged FFI `pin` / `pin_raw_ptr` /
+    // `pin_scoped` calls. Bit 31 = `HELIX_FULL_STW_PIN_GATE_WRITER` (held by
+    // `collectFullSTWLocked`); bits 0..30 = active Unmanaged pinners inside
+    // the short non-blocking pin entry path. Managed callers never touch this
+    // field (zero fast-path overhead).
+#define HELIX_FULL_STW_PIN_GATE_WRITER ((uint32_t)0x80000000U)
+    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) fullStwPinGate;
 
     // Cooperative pause handshake for concurrent Old Phase 1 marking workers
     // so co-running Young GC can safely rewrite and
@@ -1232,6 +1246,12 @@ typedef struct HelixHeap {
     // `HELIX_WORKER_ID_FALLBACK` (consumed by `[HELIX_DIAG_YC]` without
     // breaking `sum(youngWorkerCardsScanned[]) == lastYoungCardTotalScanned`).
     atomic_size_t lastYoungCycleCardsScanned;
+    // Last completed Young GC copied bytes, bailout cooldown, and telemetry
+    // counters governing the work-bounded single-STW micro-Young fast path.
+    atomic_uint_fast64_t lastYoungCopiedBytes;
+    _Atomic(uint32_t) youngMicroStwCooldown;
+    atomic_uint_fast64_t youngMicroStwCompletedCount;
+    atomic_uint_fast64_t youngMicroStwBailoutCount;
     // Full-phase zero-contention worker skew oracle: cache-line-padded slots
     // written once per worker at phase exit (synchronized via `workerLock`
     // rendezvous) and summarized per `HelixWorkerTask`.
@@ -3028,6 +3048,9 @@ uint32_t HelixHeap_IdlePrezeroWarmStep(HelixHeap *heap,
 uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap);
 void HelixHeap_ShrinkSpecialObjectsLocked(HelixHeap *heap);
 void HelixHeap_NotifyGcProgress(HelixHeap *heap);
+void HelixHeap_RunYoungEvacTaskEx(HelixHeap *heap, size_t snapshotCards,
+                                  uint32_t csetCount, uint32_t pinnedYoungCount,
+                                  bool resumeCursors, size_t preScannedCards);
 void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
                                 uint32_t csetCount, uint32_t pinnedYoungCount);
 void HelixHeap_RunYoungWeakProcTask(HelixHeap *heap);

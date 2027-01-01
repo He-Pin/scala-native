@@ -649,6 +649,41 @@ HelixPolicy_ChooseAllocEscalation(const HelixAllocEscalationInput *in);
 
 uint8_t HelixPolicy_ComputeNextTenuringThreshold(const HelixTenuringInput *in);
 
+// Per-age-bucket Survivor retention guard (age 1 -> 2 and age 2+ -> 3+/Old):
+// tracks decayed input/surviving bytes independently so high age-1 mortality
+// cannot mask near-100% age-2+ retention, and caps tenuringThreshold to 2
+// (age 2+ sticky) or 1 (age 1 -> 2 sticky) with exponential hold-and-reprobe
+// backoff [8, 16, 32, 64, 128] cycles. Passed outside `HelixTenuringInput` so
+// `sizeof(HelixTenuringInput)` stays ABI-identical for ctypes/CBMC mirrors.
+#define HELIX_TENURING_HOLD_INIT_CYCLES 8U
+#define HELIX_TENURING_HOLD_MAX_CYCLES 128U
+
+typedef struct HelixTenuringAgeBucket {
+    uint64_t inBytes;
+    uint64_t survBytes;
+    uint16_t holdCycles;
+    uint16_t backoffCycles;
+    uint32_t reserved;
+} HelixTenuringAgeBucket;
+
+typedef struct HelixTenuringAgeGuard {
+    HelixTenuringAgeBucket age1;     // age 1 -> 2 (caps threshold to 1)
+    HelixTenuringAgeBucket age2Plus; // age 2+ -> 3+/Old (caps threshold to 2)
+    uint8_t age1CappedToOne;         // 1 when age1 guard forced threshold to 1
+    uint8_t pad[7];
+} HelixTenuringAgeGuard;
+
+void HelixPolicy_TenuringAgeGuardInit(HelixTenuringAgeGuard *guard);
+
+uint8_t HelixPolicy_ApplyTenuringAgeGuard(
+    HelixTenuringAgeGuard *guard, const HelixTenuringInput *in,
+    const size_t csetSurvInputAgeBytes[HELIX_MAX_PROMOTION_AGE + 1],
+    uint8_t baseThreshold);
+
+uint8_t
+HelixPolicy_EffectiveYoungEagerLeafTenuring(uint8_t curTenuring,
+                                            const HelixTenuringAgeGuard *guard);
+
 // Conservatively cycle-pinned Young/Survivor regions pinned by dormant
 // suspended coroutine stacks force full-stack STW re-scans until tenured to
 // OLD; cap only suspended-stack-pinned regions at 3 cycles (leaving 1-2 cycle
@@ -951,6 +986,17 @@ uint32_t HelixPolicy_ComputeRedlinePaceSlices(size_t allocBytes, uint32_t freeR,
 uint32_t HelixPolicy_ComputeProactiveYoungGrowStep(uint32_t committed,
                                                    uint32_t nextSoftMax,
                                                    size_t regionSize);
+
+bool HelixPolicy_ShouldReanchorAfterOldRelief(
+    uint32_t committed, uint32_t reclaimedRegions, uint32_t liveOldRegions,
+    uint32_t freePost, uint32_t reserveR, uint32_t oldTriggerRatioPermille,
+    uint32_t activeStalls);
+
+bool HelixPolicy_ShouldProactiveYoungGrow(
+    uint32_t curSoftMax, uint32_t nextSoftMax, uint32_t committed,
+    uint32_t effCeiling, uint32_t instIntensityPermille,
+    uint32_t targetIntensityPermille, bool updatedMetrics, bool meaningfulUtil,
+    bool startupBurstActive, bool hadAllocStall);
 
 uint32_t HelixPolicy_ComputeProgressBudget(uint32_t activeStripes,
                                            uint32_t effectiveProcs);

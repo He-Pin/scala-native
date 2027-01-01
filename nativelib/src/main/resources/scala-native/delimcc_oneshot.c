@@ -87,6 +87,9 @@ extern void *scalanative_helix_scan_parked_frames(
  * change of what the callbacks read. None of this code has a safepoint, so
  * the pauses are no-ops for the other collectors.
  *
+ * AddressSanitizer: it is told about every switch, and each stack has a fake
+ * stack of its own, see gc/shared/Asan.h.
+ *
  * Windows: stacks grow on demand below a PAGE_GUARD region, like thread
  * stacks; the TEB stack fields are switched with the stack.
  */
@@ -99,6 +102,7 @@ extern void *scalanative_helix_scan_parked_frames(
 #include "nativeThreadTLS.h"
 #include "stackOverflowGuards.h"
 #include "gc/shared/GCHooks.h"
+#include "gc/shared/Asan.h"
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -194,6 +198,7 @@ typedef struct StackSlot {
     atomic_uint_fast64_t capturedIn;
     atomic_uint_fast64_t capture; // 0 while no continuation holds the stack
     void *captured;
+    void *asanFakeStack; // of the stack that waits
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
     void *helixStackRoots;
     ManagedFrames managed;
@@ -223,6 +228,7 @@ typedef struct SuspendedStack {
     void *guardPage; // inaccessible, may lie inside [top, bottom)
     struct SuspendedStack *next;
     StackSlot *slot;
+    void *asanFakeStack;
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
     void *helixStackRoots;
     ManagedFrames managed;
@@ -257,6 +263,7 @@ struct Coroutine {
     void *threadBottom; // of a THREAD coroutine, as the collector knows it
     void *mapping;      // start of the stack mapping this struct lives in
     StackBounds bounds;
+    AsanFiber asan;
     // ThreadInfo.pendingStackOverflowException while this stack does not run.
     bool pendingOverflow;
     // ThreadInfo.stackGuardOpen while this stack does not run.
@@ -358,24 +365,27 @@ static Lock slotsLock = LOCK_INITIALIZER;
 // Skips the guard page: a frame larger than the room below the guard can
 // leave the stack pointer under it.
 static void scanStack(GC_ScanRangeFn *scan, void *ctx, void *top, void *bottom,
-                      void *guardPage) {
+                      void *guardPage, void *asanFakeStack) {
     ThreadInfo guard = {.stackGuardPage = guardPage};
     StackScanRange ranges[2];
     int count = threadStackScanableRanges(top, bottom, &guard, ranges);
     for (int i = 0; i < count; i++) {
         scan(ctx, ranges[i].from, ranges[i].to);
+        AsanFakeStack_scanFrames(scan, ctx, ranges[i].from, ranges[i].to,
+                                 asanFakeStack);
     }
 }
 
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 static void scanParkedStack(GC_ScanRangeFn *scan, void *ctx, void *top,
-                            void *bottom, void *guardPage,
+                            void *bottom, void *guardPage, void *asanFakeStack,
                             const ManagedFrames *managed, uint32_t *pausedIn) {
 #if defined(HELIX_ONESHOT_MANAGED_FRAMES)
     // After a near overflow a frame can extend across the guard page, which the
-    // exact walk does not avoid.
+    // exact walk does not avoid. Nor does it see frames of a fake stack.
     const bool isClear =
-        guardPage == NULL || guardPage < top || guardPage >= bottom;
+        asanFakeStack == NULL &&
+        (guardPage == NULL || guardPage < top || guardPage >= bottom);
     void *end = isClear ? scalanative_helix_scan_parked_frames(
                               managed->retSlot, managed->callerSp, top, bottom,
                               pausedIn, scan, ctx)
@@ -396,17 +406,18 @@ static void scanParkedStack(GC_ScanRangeFn *scan, void *ctx, void *top,
         }
         // In a coroutine these are the function that C code called and
         // scalanative_continuation_main, a few words.
-        scanStack(scan, ctx, end, bottom, guardPage);
+        scanStack(scan, ctx, end, bottom, guardPage, NULL);
         return;
     }
 #else
     (void)managed, (void)pausedIn;
 #endif
-    scanStack(scan, ctx, top, bottom, guardPage);
+    scanStack(scan, ctx, top, bottom, guardPage, asanFakeStack);
 }
 #else
-#define scanParkedStack(scan, ctx, top, bottom, guardPage, managed, pausedIn)  \
-    scanStack(scan, ctx, top, bottom, guardPage)
+#define scanParkedStack(scan, ctx, top, bottom, guardPage, asanFakeStack,      \
+                        managed, pausedIn)                                     \
+    scanStack(scan, ctx, top, bottom, guardPage, asanFakeStack)
 #endif
 
 // GC_RootProviderFn: the stacks that wait for a coroutine.
@@ -417,7 +428,7 @@ static void scanWaitingStacks(void *data, GC_ScanRangeFn *scan, void *ctx) {
             atomic_load_explicit(&slot->waitingTop, memory_order_relaxed);
         if (top != NULL) {
             scanParkedStack(scan, ctx, top, slot->bottom, slot->guardPage,
-                            &slot->managed, NULL);
+                            slot->asanFakeStack, &slot->managed, NULL);
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
             scalanative_helix_scan_suspended_stack_roots(slot->helixStackRoots,
                                                          scan, ctx);
@@ -442,7 +453,7 @@ static void scanCapturedStacks(void **fields, GC_ScanRangeFn *scan, void *ctx) {
                           memory_order_release);
     for (SuspendedStack *it = stacks; it != NULL; it = it->next) {
         scanParkedStack(scan, ctx, it->top, it->bottom, it->guardPage,
-                        &it->managed, &it->pausedIn);
+                        it->asanFakeStack, &it->managed, &it->pausedIn);
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
         scalanative_helix_scan_suspended_stack_roots(it->helixStackRoots, scan,
                                                      ctx);
@@ -462,7 +473,7 @@ static void scanAnchoredStacks(void **fields, GC_ScanRangeFn *scan, void *ctx) {
     // The first stack; a SuspendedStack is the start of its coroutine.
     for (SuspendedStack *it = slot->captured; it != NULL; it = it->next) {
         scanParkedStack(scan, ctx, it->top, it->bottom, it->guardPage,
-                        &it->managed, &it->pausedIn);
+                        it->asanFakeStack, &it->managed, &it->pausedIn);
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
         scalanative_helix_scan_suspended_stack_roots(it->helixStackRoots, scan,
                                                      ctx);
@@ -593,6 +604,8 @@ static Coroutine *mapCoroutine(void) {
                       .guardLow = NULL,
                       .size = usable,
                       .maxSize = usable};
+    AsanFiber_init(&coroutine->asan, coroutine->bounds.top,
+                   coroutine->bounds.bottom);
     coroutine->slot = acquireSlot();
     return coroutine;
 }
@@ -647,6 +660,8 @@ static Coroutine *mapCoroutine(void) {
                                       .guardLow = top,
                                       .size = usable,
                                       .maxSize = usable};
+    AsanFiber_init(&coroutine->asan, coroutine->bounds.top,
+                   coroutine->bounds.bottom);
     coroutine->slot = acquireSlot();
     return coroutine;
 }
@@ -756,6 +771,7 @@ static Coroutine *acquire(ThreadState *thread) {
 }
 
 static void destroy(ThreadState *thread, Coroutine *coroutine) {
+    AsanFiber_reset(&coroutine->asan);
 #ifdef _WIN32
     if (overflowed(coroutine) && !resetStack(coroutine)) {
         unmapCoroutine(coroutine);
@@ -1303,6 +1319,7 @@ static void addRoots(Coroutine *coroutine) {
     void *guardPage = closedGuardPage(coroutine);
     slot->bottom = coroutine->bounds.bottom;
     slot->guardPage = guardPage;
+    slot->asanFakeStack = coroutine->asan.fakeStack;
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
     slot->helixStackRoots = coroutine->helixStackRoots;
     slot->managed = coroutine->managed;
@@ -1326,6 +1343,7 @@ static void removeRoots(Coroutine *coroutine) {
 // First thing a coroutine does when it gets control. The switch stored the
 // callee-saved registers of `from` on its stack, above its saved sp.
 static ThreadState *arrive(Coroutine *self) {
+    AsanFiber_arrive(&self->asan, &self->from->asan);
     ThreadState *thread = currentThread();
     thread->current = self;
     applyBounds(thread, self);
@@ -1373,6 +1391,7 @@ switchTo(ThreadState *thread, Coroutine *self, Coroutine *target) {
     self->helixStackRoots =
         scalanative_helix_swap_stack_roots(target->helixStackRoots);
 #endif
+    AsanFiber_leave(&self->asan, &target->asan);
 #ifdef _WIN32
     self->lastResortGuard = thread->info->lastResortGuard;
     switchStacks(&self->sp, target->sp, &self->teb, &target->teb);
@@ -1648,6 +1667,7 @@ void *scalanative_continuation_oneshot_captured(Continuation *continuation,
         it->captured.guardPage = closedGuardPage(it);
         it->captured.next = it == top->label ? NULL : &it->returnTo->captured;
         it->captured.slot = top->slot;
+        it->captured.asanFakeStack = it->asan.fakeStack;
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
         it->captured.helixStackRoots = it->helixStackRoots;
         it->captured.managed = it->managed;

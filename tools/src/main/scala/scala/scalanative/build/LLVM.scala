@@ -156,15 +156,33 @@ private[scalanative] object LLVM {
       config: Config,
       analysis: ReachabilityAnalysis.Result
   ): Seq[String] = {
-    val isCpp = inpath.endsWith(cppExt)
     val isIR = isLlvmIR(inpath)
-    val keepsFramePointers = config.keepsFramePointers
-
     val langOptions = {
       if (isIR) HelixLLVMConfig.irLangOptions(config, env)
-      else if (isCpp) cppOptions(analysis)
+      else if (inpath.endsWith(cppExt)) cppOptions(analysis)
       else cOptions ++ HelixLLVMConfig.cLangOptions(config, env)
     }
+    val ltoFlags = flto(Some(inpath), env)
+    // Where a file must stay out of LTO, an -flto of the user must not win.
+    val keepOutOfLto = ltoFlags.filter(_ == "-fno-lto")
+    // C and C++ options come after the general ones, so they win
+    HelixLLVMConfig.positionDependentCodeOptions(config, env) ++ ltoFlags ++
+      generalFlags(isIR) ++ langOptions ++ fileOptions ++ keepOutOfLto
+  }
+
+  /** Flags that decide the target attributes of functions, the same as when
+   *  compiling LLVM IR or C.
+   */
+  private[build] def targetProbeFlags(asIR: Boolean)(implicit
+      config: Config
+  ): Seq[String] =
+    generalFlags(asIR) ++ (if (asIR) Nil else cOptions)
+
+  /** Flags that do not depend on the language or the linked program. */
+  private def generalFlags(
+      isIR: Boolean
+  )(implicit config: Config): Seq[String] = {
+    val keepsFramePointers = config.keepsFramePointers
     val platformFlags = {
       if (config.targetsMsys) msysExtras
       else if (config.targetsApple && config.targetsAarch64 && isIR)
@@ -201,18 +219,10 @@ private[scalanative] object LLVM {
         Seq("-fno-omit-frame-pointer")
       else Seq("-fomit-frame-pointer")
 
-    val ltoFlags = flto(Some(inpath), env)
-    // Where a file must stay out of LTO, an -flto of the user must not win.
-    val keepOutOfLto = ltoFlags.filter(_ == "-fno-lto")
-
-    buildTargetCompileOpts ++
-      HelixLLVMConfig.positionDependentCodeOptions(config, env) ++
-      ltoFlags ++ sanitizerCompileOpts ++
+    buildTargetCompileOpts ++ sanitizer ++
       target ++ platformFlags ++ debugFlags ++
       configFlags ++ Seq("-fvisibility=hidden", opt) ++
-      framePointerFlags ++
-      // C and C++ options come after the general ones, so they win
-      config.compileOptions ++ langOptions ++ fileOptions ++ keepOutOfLto
+      framePointerFlags ++ config.compileOptions
   }
 
   /** Links a collection of `.ll.o` files and the `.o` files from the
@@ -607,18 +617,6 @@ private[scalanative] object LLVM {
       case Some(sanitizer) =>
         Seq(s"-fsanitize=${sanitizer.name}")
       case _ => Seq.empty
-    }
-
-  private def sanitizerCompileOpts(implicit config: Config): Seq[String] =
-    config.compilerConfig.sanitizer match {
-      case Some(Sanitizer.AddressSanitizer) =>
-        // Keep stack-allocated Scala objects (stackAllocatedLambdas, stackalloc,
-        // escaped Vars) on the OS thread stack rather than ASan's heap FakeStack
-        // so conservative GC stack scanners never miss live roots.
-        Seq("-fsanitize=address", "-fsanitize-address-use-after-return=never")
-      case Some(sanitizer) =>
-        Seq(s"-fsanitize=${sanitizer.name}")
-      case None => Seq.empty
     }
 
   private def target(implicit config: Config): Seq[String] =

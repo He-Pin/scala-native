@@ -621,5 +621,13 @@ void test_live_filtered_verified_card_scan_and_fast_slice_walk(void);
 void test_ultra_low_surv_weighted_cset_and_alloc_pinned(void);
 void test_symmetric_cas_stale_expected_and_offheap_slots(void);
 void test_reactive_alloc_stall_timeout_deadline_and_self_healing(void);
+void test_asan_fake_stack_root_scanning(void);
+void test_recompute_perm_pin_concurrent_raw_ptr_safety(void);
+void test_full_stw_cset_dekker_and_unmanaged_pin_exclusion(void);
+void test_weak_slot_regions_atomic_cas_concurrent_unmanaged(void);
+void test_root_filter_stays_semantics_and_raw_ptr_follow(void);
+void test_post_old_relief_softmax_reanchor_and_fresh_young_grow(void);
+void test_per_age_survivor_retention_guard_and_backoff(void);
+void test_micro_young_stw_fastpath_and_ultra_ephemeral_runway(void);
 
 #endif // HELIX_TEST_COMMON_H

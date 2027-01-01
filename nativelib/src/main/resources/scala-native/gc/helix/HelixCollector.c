@@ -759,15 +759,14 @@ void helix_waitYoungGcIdle(HelixHeap *heap, bool callerIsMutator)
 }
 
 bool helix_recomputeRegionPermanentPinsSTWEx(HelixHeap *heap, HelixRegion *r) {
-    if (atomic_load_explicit(&r->permanentPinCount, memory_order_relaxed) ==
+    if (atomic_load_explicit(&r->permanentPinCount, memory_order_acquire) ==
         0U) {
         return false;
     }
     uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, r->id);
-    uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_relaxed);
-    uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
+    uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_acquire);
+    uintptr_t top = atomic_load_explicit(&r->top, memory_order_acquire);
     if (top <= base) {
-        atomic_store_explicit(&r->permanentPinCount, 0, memory_order_release);
         return false;
     }
 
@@ -779,20 +778,20 @@ bool helix_recomputeRegionPermanentPinsSTWEx(HelixHeap *heap, HelixRegion *r) {
 
     size_t startWord = gStart >> 6;
     size_t endWord = (gTop + 63) >> 6;
-    uint32_t livePinCount = 0;
+    uint32_t totalRemoved = 0U;
     bool hasPostTamsPin = false;
 
     for (size_t w = startWord; w < endWord; w++) {
         uint64_t pins = atomic_load_explicit(&heap->pinBitmap.words[w],
-                                             memory_order_relaxed);
-        if (pins == 0)
+                                             memory_order_acquire);
+        if (pins == 0ULL)
             continue;
         size_t wordBitBase = w << 6;
         uint64_t keepMask;
         uint64_t postTamsMask = 0ULL;
         if (wordBitBase + 64 <= gTams) {
             keepMask = atomic_load_explicit(&heap->liveBitmap.words[w],
-                                            memory_order_relaxed);
+                                            memory_order_acquire);
         } else if (wordBitBase >= gTams) {
             keepMask = ~0ULL; // Allocate-black region [tams, top)
             postTamsMask = ~0ULL;
@@ -800,7 +799,7 @@ bool helix_recomputeRegionPermanentPinsSTWEx(HelixHeap *heap, HelixRegion *r) {
             unsigned split = (unsigned)(gTams - wordBitBase);
             uint64_t belowMask = (1ULL << split) - 1ULL;
             uint64_t liveW = atomic_load_explicit(&heap->liveBitmap.words[w],
-                                                  memory_order_relaxed);
+                                                  memory_order_acquire);
             keepMask = (liveW & belowMask) | ~belowMask;
             postTamsMask = ~belowMask;
         }
@@ -808,15 +807,34 @@ bool helix_recomputeRegionPermanentPinsSTWEx(HelixHeap *heap, HelixRegion *r) {
         if ((survivingPins & postTamsMask) != 0ULL) {
             hasPostTamsPin = true;
         }
-        if (survivingPins != pins) {
-            atomic_store_explicit(&heap->pinBitmap.words[w], survivingPins,
-                                  memory_order_relaxed);
+        uint64_t deadPins = pins & ~keepMask;
+        if (deadPins != 0ULL) {
+            // Never blind-store `pinBitmap` or `permanentPinCount`: during Old
+            // Final-Mark STW or Full STW, `csetTable[r->id]` is
+            // `HELIX_CSET_NONE` and a concurrent Unmanaged FFI thread calling
+            // `scalanative_GC_helix_pin_raw_ptr` / `scalanative_GC_helix_pin`
+            // may atomically set a live/post-TAMS bit in the same 64-granule
+            // word and increment `permanentPinCount`. Clear strictly the
+            // confirmed dead bits via `atomic_fetch_and` and subtract only the
+            // bits this thread transitioned 1->0 (matching `HelixYoungGC.c`).
+            uint64_t prev = atomic_fetch_and_explicit(
+                &heap->pinBitmap.words[w], ~deadPins, memory_order_acq_rel);
+            totalRemoved += (uint32_t)__builtin_popcountll(prev & deadPins);
         }
-        livePinCount += (uint32_t)__builtin_popcountll(survivingPins);
     }
 
-    atomic_store_explicit(&r->permanentPinCount, livePinCount,
-                          memory_order_release);
+    if (totalRemoved > 0U) {
+        uint32_t cur =
+            atomic_load_explicit(&r->permanentPinCount, memory_order_acquire);
+        for (;;) {
+            uint32_t next = (cur > totalRemoved) ? (cur - totalRemoved) : 0U;
+            if (atomic_compare_exchange_weak_explicit(
+                    &r->permanentPinCount, &cur, next, memory_order_acq_rel,
+                    memory_order_acquire)) {
+                break;
+            }
+        }
+    }
     return hasPostTamsPin;
 }
 
@@ -1531,16 +1549,16 @@ void helix_scrubPinnedCSetRegionsSTW(HelixHeap *heap, const uint32_t *regionIds,
 }
 
 // Level 2 of the mutator-GC stack boundary: stays live on the stack for the
-// entire GC invocation so `&stackTopMark` lies strictly below Level 1's
-// prologue-spilled callee-saved registers and strictly above all collector,
-// synchronizer, TLAB-retire, and root-scanner frames.
+// entire GC invocation so `frameTop` (`HELIX_CURRENT_FRAME_ADDRESS()`) lies
+// strictly below Level 1's prologue-spilled callee-saved registers and strictly
+// above all collector, synchronizer, TLAB-retire, and root-scanner frames.
 static NOINLINE NO_SANITIZE_ADDRESS bool
 helixEnterMutatorGcBody(MutatorThread *self, HelixHeap *heap,
                         HelixMutatorGcOp op, bool argBool, uint64_t argU64,
                         uint32_t argU32) {
-    volatile word_t stackTopMark = 0;
-    stackTopMark = (word_t)&stackTopMark;
-    atomic_store_explicit(&self->gcEntryStackTop, (intptr_t)stackTopMark,
+    intptr_t frameTop = HELIX_CURRENT_FRAME_ADDRESS();
+    HelixMutatorThread_CaptureAsanFakeStack(self);
+    atomic_store_explicit(&self->gcEntryStackTop, frameTop,
                           memory_order_release);
     bool res = false;
     switch (op) {
@@ -1564,8 +1582,8 @@ helixEnterMutatorGcBody(MutatorThread *self, HelixHeap *heap,
 // Level 1 of the mutator-GC stack boundary: captures all hardware callee-saved
 // registers not spilled by this frame into `self->gcEntryRegisters` while any
 // registers spilled by this frame's prologue live strictly above Level 2's
-// `stackTopMark`. Clearing `gcEntryRegisters` after Level 2 returns both
-// prevents sibling/tail-call optimization and scrubs stale register words.
+// `frameTop`. Clearing `gcEntryRegisters` after Level 2 returns both prevents
+// sibling/tail-call optimization and scrubs stale register words.
 static NOINLINE bool helixRunAsMutatorGc(HelixHeap *heap, HelixMutatorGcOp op,
                                          bool argBool, uint64_t argU64,
                                          uint32_t argU32) {

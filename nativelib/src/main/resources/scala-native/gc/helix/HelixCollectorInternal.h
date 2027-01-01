@@ -987,6 +987,9 @@ static inline void HelixSpecialScan_NoteMovingYoung(SpecialScanCtx *ctx) {
 typedef struct HelixStwRangeChunk {
     void *low;
     void *high;
+#ifdef SN_ASAN
+    void *asanFakeStack;
+#endif
     bool isCustomRoot;
 } HelixStwRangeChunk;
 
@@ -1114,6 +1117,16 @@ static inline void helix_unlockWeakSlots(HelixHeap *heap) {
     atomic_flag_clear_explicit(&heap->weakSlotsLock, memory_order_release);
 }
 
+// Atomic CAS update for registered external `weakSlotRegions` entries: avoids
+// TSan data races and prevents STW forwarding/clearing from clobbering a
+// concurrent Unmanaged thread's newer store into the same weak slot.
+static inline bool helixWeakSlotCasUpdate(void **slot, uintptr_t expectedVal,
+                                          void *newVal) {
+    void *expected = (void *)expectedVal;
+    return __atomic_compare_exchange_n(slot, &expected, newVal, false,
+                                       __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
 static inline bool helixRootFilterSkipRegion(HelixRegion *r,
                                              HelixRootFilter filter,
                                              int32_t filterGroupId,
@@ -1121,19 +1134,25 @@ static inline bool helixRootFilterSkipRegion(HelixRegion *r,
     if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
             &r->state, memory_order_relaxed);
-        return (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR &&
-                !HelixRegion_HasFlag(r, HELIX_REGION_FLAG_YOUNG_EAGER)) ||
-               HelixRegion_IsPinned(r);
+        bool isEager = HelixRegion_HasFlag(r, HELIX_REGION_FLAG_YOUNG_EAGER);
+        if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR &&
+            !isEager) {
+            return true;
+        }
+        return pinRegions && !hasOnObj && !isEager &&
+               HelixRegion_StaysInYoungGc(r);
     }
     if (filter == HELIX_ROOT_FILTER_OLD_GROUP) {
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
             &r->state, memory_order_relaxed);
-        return st != HELIX_REGION_OLD ||
-               atomic_load_explicit(&r->groupId, memory_order_relaxed) !=
-                   filterGroupId ||
-               HelixRegion_StaysInOldGroup(r);
+        if (st != HELIX_REGION_OLD ||
+            atomic_load_explicit(&r->groupId, memory_order_relaxed) !=
+                filterGroupId) {
+            return true;
+        }
+        return pinRegions && !hasOnObj && HelixRegion_StaysInOldGroup(r);
     }
-    return pinRegions && !hasOnObj && HelixRegion_IsPinned(r);
+    return pinRegions && !hasOnObj && HelixRegion_StaysInAllGc(r);
 }
 
 static inline INLINE bool isYoungRegionState(HelixRegionState st) {
@@ -1207,8 +1226,22 @@ HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx, word_t **from,
 HELIX_INTERNAL void *HelixRoots_EffectiveCustomRootEnd(void *low, void *high);
 HELIX_INTERNAL NO_SANITIZE void
 HelixRoots_ScanCustomRootRange(HelixRootScanCtx *ctx, void *low, void *high);
-HELIX_INTERNAL void HelixRoots_DynamicRootScanAdapter(void *rawCtx, void *low,
-                                                      void *high);
+HELIX_INTERNAL NO_SANITIZE void
+HelixRoots_DynamicRootScanAdapter(void *rawCtx, void *low, void *high);
+#ifdef SN_ASAN
+HELIX_INTERNAL NOINLINE NO_SANITIZE void
+HelixRoots_ScanAsanFakeFrames(HelixRootScanCtx *ctx, void *low, void *high,
+                              void *asanFakeStack);
+#else
+static inline void HelixRoots_ScanAsanFakeFrames(HelixRootScanCtx *ctx,
+                                                 void *low, void *high,
+                                                 void *asanFakeStack) {
+    (void)ctx;
+    (void)low;
+    (void)high;
+    (void)asanFakeStack;
+}
+#endif
 HELIX_INTERNAL NO_SANITIZE void
 HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx, MutatorThread *thread);
 HELIX_INTERNAL NO_SANITIZE void HelixRoots_ScanThreadStackWithChunking(

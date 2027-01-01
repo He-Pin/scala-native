@@ -207,7 +207,11 @@ class HelixLoweringTest extends CodeGenSpec {
           n
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+              _
+            ) =>
           ptrIds.contains(id)
         case _ => false
       }
@@ -522,6 +526,7 @@ class HelixLoweringTest extends CodeGenSpec {
                   _,
                   nir.Val.Byte(1),
                   Some(nir.MemoryOrder.Monotonic),
+                  _,
                   _
                 ),
                 _
@@ -564,6 +569,7 @@ class HelixLoweringTest extends CodeGenSpec {
                   _,
                   nir.Val.Byte(1),
                   Some(nir.MemoryOrder.Monotonic),
+                  _,
                   _
                 ),
                 _
@@ -778,6 +784,7 @@ class HelixLoweringTest extends CodeGenSpec {
                   _,
                   nir.Val.Byte(1),
                   Some(nir.MemoryOrder.Monotonic),
+                  _,
                   _
                 ),
                 _
@@ -1188,6 +1195,7 @@ class HelixLoweringTest extends CodeGenSpec {
                 _,
                 nir.Val.Global(`ready`, _),
                 Some(nir.MemoryOrder.Acquire),
+                _,
                 _
               ),
               _
@@ -1207,7 +1215,7 @@ class HelixLoweringTest extends CodeGenSpec {
           d.insts.collect {
             case nir.Inst.Let(
                   _,
-                  nir.Op.Store(_, nir.Val.Global(`ready`, _), v, order, _),
+                  nir.Op.Store(_, nir.Val.Global(`ready`, _), v, order, _, _),
                   _
                 ) =>
               (d.name, v, order)
@@ -1237,7 +1245,7 @@ class HelixLoweringTest extends CodeGenSpec {
         "publishes before the first return",
         publishBlock.exists {
           case nir.Inst
-                .Let(_, nir.Op.Store(_, nir.Val.Global(n, _), _, _, _), _) =>
+                .Let(_, nir.Op.Store(_, nir.Val.Global(n, _), _, _, _, _), _) =>
             n == ready
           case _ => false
         }
@@ -1370,7 +1378,11 @@ class HelixLoweringTest extends CodeGenSpec {
           n
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+              _
+            ) =>
           ptrIds.contains(id)
         case _ => false
       }
@@ -1480,8 +1492,8 @@ class HelixLoweringTest extends CodeGenSpec {
       assertTrue(
         "Compressed HashNode.next load must load 32-bit Int slot",
         readNextInsts.exists {
-          case nir.Inst.Let(_, nir.Op.Load(nir.Type.Int, _, _, nir.MemoryAccess.Field), _) => true
-          case _                                                                           => false
+          case nir.Inst.Let(_, nir.Op.Load(nir.Type.Int, _, _, nir.MemoryAccess.Field, _), _) => true
+          case _                                                                              => false
         }
       )
       assertTrue(
@@ -1516,7 +1528,7 @@ class HelixLoweringTest extends CodeGenSpec {
         "Storing null into compressed field must emit constant Int(0)",
         clearNextInsts.exists {
           case nir.Inst
-                .Let(_, nir.Op.Store(nir.Type.Int, _, nir.Val.Int(0), _, nir.MemoryAccess.Field), _) =>
+                .Let(_, nir.Op.Store(nir.Type.Int, _, nir.Val.Int(0), _, nir.MemoryAccess.Field, _), _) =>
             true
           case _ => false
         }
@@ -1829,7 +1841,8 @@ class HelixLoweringTest extends CodeGenSpec {
         atomicSwapInsts.exists {
           case nir.Inst.Let(
                 _,
-                nir.Op.Load(nir.Type.Int, _, Some(nir.MemoryOrder.Acquire), _),
+                nir.Op
+                  .Load(nir.Type.Int, _, Some(nir.MemoryOrder.Acquire), _, _),
                 _
               ) =>
             true
@@ -1861,7 +1874,14 @@ class HelixLoweringTest extends CodeGenSpec {
           case nir.Inst.Let(
                 _,
                 nir.Op
-                  .Store(nir.Type.Int, _, _, Some(nir.MemoryOrder.Release), _),
+                  .Store(
+                    nir.Type.Int,
+                    _,
+                    _,
+                    Some(nir.MemoryOrder.Release),
+                    _,
+                    _
+                  ),
                 _
               ) =>
             true
@@ -2430,7 +2450,11 @@ class HelixLoweringTest extends CodeGenSpec {
             n
         }.toSet
         insts.count {
-          case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+          case nir.Inst.Let(
+                _,
+                nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+                _
+              ) =>
             ptrIds.contains(id)
           case _ => false
         }
@@ -2626,7 +2650,11 @@ class HelixLoweringTest extends CodeGenSpec {
           n
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+              _
+            ) =>
           ptrIds.contains(id)
         case _ => false
       }
@@ -3046,7 +3074,11 @@ class HelixLoweringTest extends CodeGenSpec {
           n
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+              _
+            ) =>
           ptrIds.contains(id)
         case _ => false
       }
@@ -3091,7 +3123,8 @@ class HelixLoweringTest extends CodeGenSpec {
         readWeakInsts.exists {
           case nir.Inst.Let(
                 _,
-                nir.Op.Load(nir.Type.Int, _, Some(nir.MemoryOrder.Acquire), _),
+                nir.Op
+                  .Load(nir.Type.Int, _, Some(nir.MemoryOrder.Acquire), _, _),
                 _
               ) =>
             true
@@ -3136,7 +3169,8 @@ class HelixLoweringTest extends CodeGenSpec {
         refersToInsts.exists {
           case nir.Inst.Let(
                 _,
-                nir.Op.Load(nir.Type.Int, _, Some(nir.MemoryOrder.Acquire), _),
+                nir.Op
+                  .Load(nir.Type.Int, _, Some(nir.MemoryOrder.Acquire), _, _),
                 _
               ) =>
             true
@@ -3673,7 +3707,7 @@ class HelixLoweringTest extends CodeGenSpec {
             id
         }.toSet
         val heapSizeValIds = insts.collect {
-          case nir.Inst.Let(id, nir.Op.Load(_, nir.Val.Local(p, _), _, _), _)
+          case nir.Inst.Let(id, nir.Op.Load(_, nir.Val.Local(p, _), _, _, _), _)
               if heapSizePtrIds.contains(p) =>
             id
         }.toSet
@@ -4153,7 +4187,11 @@ class HelixLoweringTest extends CodeGenSpec {
           n
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+              _
+            ) =>
           ptrIds.contains(id)
         case _ => false
       }
@@ -4175,7 +4213,7 @@ class HelixLoweringTest extends CodeGenSpec {
       insts.lastIndexWhere {
         case nir.Inst.Let(
               _,
-              nir.Op.Store(`ty`, _, _, Some(nir.MemoryOrder.Unordered), _),
+              nir.Op.Store(`ty`, _, _, Some(nir.MemoryOrder.Unordered), _, _),
               _
             ) =>
           true
@@ -4190,6 +4228,7 @@ class HelixLoweringTest extends CodeGenSpec {
                 _,
                 nir.Val.Byte(1),
                 Some(nir.MemoryOrder.Monotonic),
+                _,
                 _
               ),
               _
@@ -4504,7 +4543,11 @@ class HelixLoweringTest extends CodeGenSpec {
           n
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+              _
+            ) =>
           ptrIds.contains(id)
         case _ => false
       }
@@ -4676,8 +4719,8 @@ class HelixLoweringTest extends CodeGenSpec {
       val totalUsesOfHotFieldPtr = loadInsts.count {
         case nir.Inst.Let(_, op, _) =>
           op match {
-            case nir.Op.Load(_, nir.Val.Local(p, _), _, _) => p == hotFieldId
-            case nir.Op.Call(_, _, args)                   =>
+            case nir.Op.Load(_, nir.Val.Local(p, _), _, _, _) => p == hotFieldId
+            case nir.Op.Call(_, _, args)                      =>
               args.exists {
                 case nir.Val.Local(p, _) => p == hotFieldId
                 case _                   => false
@@ -5073,7 +5116,7 @@ class HelixLoweringTest extends CodeGenSpec {
         val v4NoCardMutant = writeLow.insts.filterNot {
           case nir.Inst.Let(
                 _,
-                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _),
+                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _, _),
                 _
               ) =>
             true
@@ -5087,7 +5130,7 @@ class HelixLoweringTest extends CodeGenSpec {
         val v4NonAtomicMutant = writeLow.insts.map {
           case let @ nir.Inst.Let(
                 id,
-                nir.Op.Store(ty, ptr, v, Some(_), nir.MemoryAccess.Field),
+                nir.Op.Store(ty, ptr, v, Some(_), nir.MemoryAccess.Field, _),
                 unw
               ) if ty != nir.Type.Byte =>
             nir.Inst.Let(
@@ -5177,7 +5220,7 @@ class HelixLoweringTest extends CodeGenSpec {
             (b ne retBlk) && b.exists {
               case nir.Inst.Let(
                     _,
-                    nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _),
+                    nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _, _),
                     _
                   ) =>
                 true
@@ -5199,7 +5242,7 @@ class HelixLoweringTest extends CodeGenSpec {
         val strippedCardStoreBlk = cardStoreBlk.filterNot {
           case nir.Inst.Let(
                 _,
-                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _),
+                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _, _),
                 _
               ) =>
             true
@@ -5393,7 +5436,14 @@ class HelixLoweringTest extends CodeGenSpec {
         val atomicStoreValidInsts = writeLow.insts.flatMap {
           case let @ nir.Inst.Let(
                 id,
-                nir.Op.Store(ty, slotPtr, _, Some(_), nir.MemoryAccess.Field),
+                nir.Op.Store(
+                  ty,
+                  slotPtr,
+                  _,
+                  Some(_),
+                  nir.MemoryAccess.Field,
+                  _
+                ),
                 unw
               ) if ty != nir.Type.Byte && !replacedFieldStore =>
             replacedFieldStore = true
@@ -5459,7 +5509,7 @@ class HelixLoweringTest extends CodeGenSpec {
         val atomicStoreNoCardMutant = atomicStoreValidInsts.filterNot {
           case nir.Inst.Let(
                 _,
-                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _),
+                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _, _),
                 _
               ) =>
             true
@@ -5605,7 +5655,7 @@ class HelixLoweringTest extends CodeGenSpec {
         val hasCardMarkByteStore: Seq[nir.Inst] => Boolean = _.exists {
           case nir.Inst.Let(
                 _,
-                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), Some(_), _),
+                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), Some(_), _, _),
                 _
               ) =>
             true
@@ -5679,7 +5729,8 @@ class HelixLoweringTest extends CodeGenSpec {
                     _,
                     nir.Val.Local(id, _),
                     _,
-                    nir.MemoryAccess.Field
+                    nir.MemoryAccess.Field,
+                    _
                   ),
                   _
                 ) =>
@@ -5753,7 +5804,8 @@ class HelixLoweringTest extends CodeGenSpec {
                     slotPtr,
                     encVal,
                     ord,
-                    nir.MemoryAccess.Field
+                    nir.MemoryAccess.Field,
+                    _
                   ),
                   unw
                 ) =>
@@ -5821,7 +5873,8 @@ class HelixLoweringTest extends CodeGenSpec {
                     slotPtr,
                     encVal,
                     ord,
-                    nir.MemoryAccess.Field
+                    nir.MemoryAccess.Field,
+                    _
                   ),
                   unw
                 ) =>
@@ -6783,7 +6836,7 @@ class HelixLoweringTest extends CodeGenSpec {
             int4Defn.insts.exists {
               case nir.Inst.Let(
                     _,
-                    nir.Op.Load(_, _, _, nir.MemoryAccess.ArrayLength),
+                    nir.Op.Load(_, _, _, nir.MemoryAccess.ArrayLength, _),
                     _
                   ) =>
                 true
@@ -6810,7 +6863,8 @@ class HelixLoweringTest extends CodeGenSpec {
                     _,
                     _,
                     _,
-                    nir.MemoryAccess.ArrayElement
+                    nir.MemoryAccess.ArrayElement,
+                    _
                   ),
                   _
                 ) =>
@@ -7027,6 +7081,7 @@ class HelixLoweringTest extends CodeGenSpec {
                       nir.Val.Local(id, _),
                       nir.Val.Null,
                       _,
+                      _,
                       _
                     ),
                     _
@@ -7155,6 +7210,7 @@ class HelixLoweringTest extends CodeGenSpec {
                       _,
                       nir.Val.Byte(1),
                       Some(nir.MemoryOrder.Monotonic),
+                      _,
                       _
                     ),
                     _
@@ -7328,7 +7384,7 @@ class HelixLoweringTest extends CodeGenSpec {
               nnLow.insts.exists {
                 case nir.Inst.Let(
                       _,
-                      nir.Op.Load(_, _, None, nir.MemoryAccess.ArrayElement),
+                      nir.Op.Load(_, _, None, nir.MemoryAccess.ArrayElement, _),
                       _
                     ) =>
                   true
@@ -7361,7 +7417,7 @@ class HelixLoweringTest extends CodeGenSpec {
               eqLow.insts.exists {
                 case nir.Inst.Let(
                       _,
-                      nir.Op.Load(_, _, None, nir.MemoryAccess.ArrayElement),
+                      nir.Op.Load(_, _, None, nir.MemoryAccess.ArrayElement, _),
                       _
                     ) =>
                   true
@@ -7410,7 +7466,7 @@ class HelixLoweringTest extends CodeGenSpec {
               idxLow.insts.exists {
                 case nir.Inst.Let(
                       _,
-                      nir.Op.Load(_, _, None, nir.MemoryAccess.ArrayElement),
+                      nir.Op.Load(_, _, None, nir.MemoryAccess.ArrayElement, _),
                       _
                     ) =>
                   true
@@ -7447,7 +7503,7 @@ class HelixLoweringTest extends CodeGenSpec {
             val sameArrayElemLoads = sameLow.insts.collect {
               case nir.Inst.Let(
                     id,
-                    nir.Op.Load(ty, _, None, nir.MemoryAccess.ArrayElement),
+                    nir.Op.Load(ty, _, None, nir.MemoryAccess.ArrayElement, _),
                     _
                   ) =>
                 (id, ty)
@@ -7534,7 +7590,13 @@ class HelixLoweringTest extends CodeGenSpec {
             val evacLoadIds = sumLow.insts.collect {
               case nir.Inst.Let(
                     id,
-                    nir.Op.Load(nir.Type.Byte, nir.Val.Local(ptrId, _), _, _),
+                    nir.Op.Load(
+                      nir.Type.Byte,
+                      nir.Val.Local(ptrId, _),
+                      _,
+                      _,
+                      _
+                    ),
                     _
                   ) if evacPtrIds.contains(ptrId) =>
                 id
@@ -7686,7 +7748,7 @@ class HelixLoweringTest extends CodeGenSpec {
               _
             ) if g == Lower.GCHelixStateName && idx == fieldIdx =>
           fieldPtrs += id
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(p, _), _, _), _)
+        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(p, _), _, _, _), _)
             if fieldPtrs.contains(p) =>
           count += 1
         case _ => ()
@@ -8327,6 +8389,7 @@ class HelixLoweringTest extends CodeGenSpec {
                 _,
                 nir.Val.Byte(1),
                 Some(nir.MemoryOrder.Monotonic),
+                _,
                 _
               ),
               _
@@ -8475,6 +8538,7 @@ class HelixLoweringTest extends CodeGenSpec {
                     _,
                     nir.Val.Byte(1),
                     Some(nir.MemoryOrder.Monotonic),
+                    _,
                     _
                   ),
                   _
@@ -8747,7 +8811,11 @@ class HelixLoweringTest extends CodeGenSpec {
           id
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(ptr, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(ptr, _), _, _, _),
+              _
+            ) =>
           fieldPtrs.contains(ptr)
         case _ => false
       }
@@ -9242,7 +9310,11 @@ class HelixLoweringTest extends CodeGenSpec {
           n
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+              _
+            ) =>
           ptrIds.contains(id)
         case _ => false
       }
@@ -9655,7 +9727,8 @@ class HelixLoweringTest extends CodeGenSpec {
                   nir.Type.Int,
                   _,
                   Some(nir.MemoryOrder.Unordered),
-                  nir.MemoryAccess.ArrayElement
+                  nir.MemoryAccess.ArrayElement,
+                  _
                 ),
                 _
               ) =>
@@ -9669,7 +9742,8 @@ class HelixLoweringTest extends CodeGenSpec {
                   _,
                   nir.Val.Local(vId, nir.Type.Int),
                   Some(nir.MemoryOrder.Unordered),
-                  nir.MemoryAccess.ArrayElement
+                  nir.MemoryAccess.ArrayElement,
+                  _
                 ),
                 _
               ) =>
@@ -9777,7 +9851,7 @@ class HelixLoweringTest extends CodeGenSpec {
         val arrSearchOrig = findDefn(origGenerated, "searchArrayRef")
         val arrSearchLow = findDefn(loweredDefns, "searchArrayRef")
         val evacByteLoadIds = arrSearchLow.insts.collect {
-          case nir.Inst.Let(id, nir.Op.Load(nir.Type.Byte, _, _, _), _) => id
+          case nir.Inst.Let(id, nir.Op.Load(nir.Type.Byte, _, _, _, _), _) => id
         }.toSet
         val evacCondIds = arrSearchLow.insts.collect {
           case nir.Inst.Let(
@@ -10286,7 +10360,7 @@ class HelixLoweringTest extends CodeGenSpec {
         val staleCardInsts = multiLow.insts.flatMap {
           case ld @ nir.Inst.Let(
                 _,
-                nir.Op.Load(nir.Type.Ptr, nir.Val.Local(gepId, _), _, _),
+                nir.Op.Load(nir.Type.Ptr, nir.Val.Local(gepId, _), _, _, _),
                 _
               )
               if !injectedStaleCardSafepoint && cardBiasGepIds.contains(
@@ -10446,7 +10520,8 @@ class HelixLoweringTest extends CodeGenSpec {
                   nir.Type.Int,
                   _,
                   Some(nir.MemoryOrder.Unordered),
-                  nir.MemoryAccess.ArrayElement
+                  nir.MemoryAccess.ArrayElement,
+                  _
                 ),
                 _
               ) =>
@@ -10665,7 +10740,7 @@ class HelixLoweringTest extends CodeGenSpec {
             val mutatedShape2 = lowDefn.insts.map {
               case inst @ nir.Inst.Let(
                     id,
-                    nir.Op.Store(nir.Type.Int, ptr, _, mem, acc),
+                    nir.Op.Store(nir.Type.Int, ptr, _, mem, acc, _),
                     unwind
                   ) if shape2Mutated == 0 =>
                 shape2Mutated += 1
@@ -10752,7 +10827,11 @@ class HelixLoweringTest extends CodeGenSpec {
           n
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+              _
+            ) =>
           ptrIds.contains(id)
         case _ => false
       }
@@ -10983,7 +11062,11 @@ class HelixLoweringTest extends CodeGenSpec {
           n
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+              _
+            ) =>
           ptrIds.contains(id)
         case _ => false
       }
@@ -11030,8 +11113,8 @@ class HelixLoweringTest extends CodeGenSpec {
         // remains guarded AFTER the volatile acquire load of `PublishBox.ready`
         // (i.e. NOT hoisted into a pre-strip block before `ready` is read).
         val firstVolIdx = spinRead.insts.indexWhere {
-          case nir.Inst.Let(_, nir.Op.Load(_, _, Some(_), _), _) => true
-          case _                                                 => false
+          case nir.Inst.Let(_, nir.Op.Load(_, _, Some(_), _, _), _) => true
+          case _                                                    => false
         }
         val firstValueOffsetIdx = spinRead.insts.indexWhere {
           case nir.Inst.Let(
@@ -11055,7 +11138,7 @@ class HelixLoweringTest extends CodeGenSpec {
         // BEFORE the first volatile load in `spinRead` (which would happen if
         // `p.value` had been hoisted into `fastCalcL`).
         val intLoadBeforeVol = spinRead.insts.take(firstVolIdx).exists {
-          case nir.Inst.Let(_, nir.Op.Load(nir.Type.Int, _, None, _), _) =>
+          case nir.Inst.Let(_, nir.Op.Load(nir.Type.Int, _, None, _, _), _) =>
             true
           case _ => false
         }
@@ -11092,7 +11175,13 @@ class HelixLoweringTest extends CodeGenSpec {
         val evacLoads = sumStride.insts.count {
           case nir.Inst.Let(
                 _,
-                nir.Op.Load(_, nir.Val.Global(g: nir.Global.Member, _), _, _),
+                nir.Op.Load(
+                  _,
+                  nir.Val.Global(g: nir.Global.Member, _),
+                  _,
+                  _,
+                  _
+                ),
                 _
               )
               if g.sig.unmangled == nir.Sig.Extern(
@@ -11778,5 +11867,503 @@ class HelixLoweringTest extends CodeGenSpec {
         )
       }
     } finally IO.deleteRecursive(outDir)
+  }
+
+  @Test def helixAddressSanitizerFakeStackAndBarriersE2E(): Unit = {
+    import java.nio.charset.StandardCharsets.UTF_8
+    import java.nio.file.Files
+    import org.junit.Assume
+    import scala.concurrent.Await
+    import scala.concurrent.ExecutionContext.Implicits.global
+    import scala.concurrent.duration._
+    import scala.scalanative.build.{
+      Build, Discover, GC, IO, Mode, NativeConfig, Sanitizer
+    }
+    import scala.scalanative.util.Scope
+
+    Assume.assumeFalse("ASan E2E requires Unix", scala.util.Properties.isWin)
+
+    val sources = Map(
+      "Main.scala" ->
+        """|import java.lang.ref.WeakReference
+           |import java.util.concurrent.atomic.AtomicInteger
+           |import scala.scalanative.runtime.{Intrinsics, fromRawPtr}
+           |import scala.scalanative.unsafe._
+           |
+           |object Main {
+           |  final class Box(val value: Long)
+           |
+           |  @volatile var aliveRef: WeakReference[Box] = _
+           |  @volatile var deadRef: WeakReference[Box] = _
+           |  @volatile var sink: AnyRef = _
+           |  @volatile var survived: Boolean = false
+           |  @volatile var deadCleared: Boolean = false
+           |
+           |  @noinline def forceFreshRegion(base: Long): Unit = {
+           |    var i = 0
+           |    while (i < 16384) {
+           |      sink = new Box(base + i.toLong)
+           |      i += 1
+           |    }
+           |    sink = null
+           |  }
+           |
+           |  @noinline def allocAndStore(slot: Ptr[Ptr[Byte]]): Unit = {
+           |    val dead = new Box(99L)
+           |    forceFreshRegion(100000L)
+           |    val alive = new Box(4242L)
+           |    !slot = fromRawPtr[Byte](Intrinsics.castObjectToRawPtr(alive))
+           |    forceFreshRegion(200000L)
+           |    deadRef = new WeakReference(dead)
+           |    aliveRef = new WeakReference(alive)
+           |  }
+           |
+           |  val storeCb: CFuncPtr1[Ptr[Ptr[Byte]], Unit] =
+           |    CFuncPtr1.fromScalaFunction { (slot: Ptr[Ptr[Byte]]) =>
+           |      allocAndStore(slot)
+           |    }
+           |
+           |  val checkCb: CFuncPtr0[Unit] =
+           |    CFuncPtr0.fromScalaFunction { () =>
+           |      val a = aliveRef.get()
+           |      survived = (a != null) && (a.value == 4242L)
+           |      deadCleared = deadRef.get() == null
+           |    }
+           |
+           |  @extern private object Native {
+           |    @name("sn_helix_asan_e2e_collect_from_fake_frame")
+           |    def collectFromFakeFrame(
+           |        store: CFuncPtr1[Ptr[Ptr[Byte]], Unit],
+           |        check: CFuncPtr0[Unit]
+           |    ): CInt = extern
+           |  }
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    // 1. Static pointer-list section readers (LinkedClasses.find,
+           |    //    ArrayClasses.classes, InternedStrings.literals) must omit
+           |    //    sanitize_address so Mach-O/ELF ASan global redzones never fault.
+           |    val cls = Class.forName("Main$Box")
+           |    assert(cls != null && cls.getName == "Main$Box")
+           |    val arrCls = Class.forName("[LMain$Box;")
+           |    assert(arrCls != null && arrCls.getComponentType == cls)
+           |    val interned = ("helix-asan-" + "intern-probe").intern()
+           |    assert(interned eq "helix-asan-intern-probe")
+           |
+           |    // 2. Real ASan fake-stack root survival + unreferenced sibling reclaim.
+           |    val inFake = Native.collectFromFakeFrame(storeCb, checkCb)
+           |    assert(inFake == 1, s"expected slot in ASan fake stack, got $inFake")
+           |    assert(survived, "object referenced only from ASan fake stack was collected")
+           |    assert(deadCleared, "unreferenced sibling was not reclaimed")
+           |
+           |    // 3. Multi-threaded allocations + inline TLAB + barriers + GC under ASan.
+           |    val completed = new AtomicInteger(0)
+           |    val workers = Array.tabulate(2) { tid =>
+           |      val t = new Thread(new Runnable {
+           |        def run(): Unit = {
+           |          val arr = new Array[Box](256)
+           |          var i = 0
+           |          while (i < 4096) {
+           |            arr(i & 255) = new Box(tid.toLong * 10000L + i.toLong)
+           |            if ((i & 1023) == 0) System.gc()
+           |            i += 1
+           |          }
+           |          var sum = 0L
+           |          var j = 0
+           |          while (j < arr.length) {
+           |            sum += arr(j).value
+           |            j += 1
+           |          }
+           |          assert(sum > 0L)
+           |          completed.incrementAndGet()
+           |        }
+           |      })
+           |      t.start()
+           |      t
+           |    }
+           |    workers.foreach(_.join())
+           |    assert(completed.get() == workers.length, s"workers failed: ${completed.get()}")
+           |    println("HELIX_ASAN_E2E_PASS")
+           |  }
+           |}""".stripMargin
+    )
+
+    val cHelper =
+      """|#include <stddef.h>
+         |#if defined(__has_feature)
+         |#if __has_feature(address_sanitizer)
+         |#define SN_HELIX_E2E_ASAN 1
+         |#endif
+         |#endif
+         |extern void scalanative_GC_collect(void);
+         |#ifdef SN_HELIX_E2E_ASAN
+         |#include <sanitizer/asan_interface.h>
+         |extern int __asan_option_detect_stack_use_after_return;
+         |#endif
+         |int sn_helix_asan_e2e_collect_from_fake_frame(void (*store)(void **),
+         |                                              void (*check)(void)) {
+         |    void *slot[1] = {NULL};
+         |    store(slot);
+         |    int inFake = -1;
+         |#ifdef SN_HELIX_E2E_ASAN
+         |    if (__asan_option_detect_stack_use_after_return) {
+         |        void *fs = __asan_get_current_fake_stack();
+         |        inFake = (fs != NULL &&
+         |                  __asan_addr_is_in_fake_stack(fs, slot, NULL, NULL) != NULL)
+         |                     ? 1
+         |                     : 0;
+         |    }
+         |#endif
+         |    scalanative_GC_collect();
+         |    check();
+         |    return inFake;
+         |}
+         |""".stripMargin
+
+    val debugRoot =
+      Files.createDirectories(java.nio.file.Paths.get("target/Debug"))
+    val outDir = Files.createTempDirectory(debugRoot, "helix-asan-e2e")
+    try {
+      Scope { implicit in =>
+        val classesDir = Files.createDirectories(outDir.resolve("classes"))
+        val buildDir = Files.createDirectories(outDir.resolve("build"))
+        scala.scalanative.NIRCompiler
+          .getCompiler(classesDir)
+          .compile(sources("Main.scala"))
+        val cDir = Files.createDirectories(classesDir.resolve("scala-native"))
+        Files.write(cDir.resolve("helix_asan_e2e.c"), cHelper.getBytes(UTF_8))
+        val classpath =
+          scala.scalanative.buildinfo.ScalaNativeBuildInfo.nativeRuntimeClasspath
+            .split(java.io.File.pathSeparator)
+            .map(java.nio.file.Paths.get(_))
+            .toSeq :+ classesDir
+        val nativeConfig = NativeConfig.empty
+          .withClang(Discover.clang())
+          .withClangPP(Discover.clangpp())
+          .withCompileOptions(Discover.compileOptions())
+          .withLinkingOptions(Discover.linkingOptions())
+          .withGC(GC.helix)
+          .withMode(Mode.releaseFast)
+          .withMultithreading(true)
+          .withOptimize(true)
+          .withSanitizer(Sanitizer.AddressSanitizer)
+          .withBaseName("out")
+          .withSourceLevelDebuggingConfig(_.disableAll)
+          .withGarbageCollectorConfig(_.withCompressedReferences(true))
+        val config = scala.scalanative.build.Config.empty
+          .withBaseDir(buildDir)
+          .withModuleName("out")
+          .withClassPath(classpath)
+          .withMainClass(Some("Main"))
+          .withCompilerConfig(nativeConfig)
+          .withLogger(scala.scalanative.build.Logger.nullLogger)
+        val bin = Await.result(Build.build(config), Duration.Inf)
+        val pb = new ProcessBuilder(bin.toAbsolutePath.toString)
+        pb.environment()
+          .put(
+            "ASAN_OPTIONS",
+            "detect_stack_use_after_return=1:detect_leaks=0"
+          )
+        pb.environment().put("GC_MAXIMUM_HEAP_SIZE", "64M")
+        pb.environment().put("GC_HELIX_REGION_SIZE", "256K")
+        pb.redirectErrorStream(true)
+        val proc = pb.start()
+        val out = new String(proc.getInputStream.readAllBytes(), UTF_8)
+        val rc = proc.waitFor()
+        assertEquals(
+          s"Native Helix+ASan E2E binary failed (rc=$rc):\n$out",
+          0,
+          rc
+        )
+        assertTrue(
+          s"Missing HELIX_ASAN_E2E_PASS:\n$out",
+          out.contains("HELIX_ASAN_E2E_PASS")
+        )
+      }
+    } finally IO.deleteRecursive(outDir)
+  }
+
+  @Test def helixColdOutlinerAndAvailableExternallyCrossTuContract(): Unit = {
+    val sources = Map(
+      "pkgA/GuardBuf.scala" ->
+        """|package pkgA
+           |
+           |final class GuardBuf(private var data: Array[Byte], private var cap: Int) {
+           |  @noinline def hasCap(pos: Int, req: Int): Boolean =
+           |    pos >= 0 && req >= 0 && cap - pos >= req
+           |
+           |  def ensureOrThrow(pos: Int, req: Int): Unit = {
+           |    if (!hasCap(pos, req)) {
+           |      val sb = new java.lang.StringBuilder(64)
+           |      sb.append("overflow pos=")
+           |      sb.append(pos)
+           |      sb.append(" req=")
+           |      sb.append(req)
+           |      sb.append(" cap=")
+           |      sb.append(cap)
+           |      throw new IllegalStateException(sb.toString)
+           |    }
+           |  }
+           |
+           |  def ensureOrGrow(pos: Int, req: Int): Unit = {
+           |    if (!hasCap(pos, req)) {
+           |      var next = data.length
+           |      while (next < pos + req) {
+           |        next = next * 2
+           |      }
+           |      val arr = new Array[Byte](next)
+           |      System.arraycopy(data, 0, arr, 0, pos)
+           |      data = arr
+           |      cap = next
+           |    }
+           |  }
+           |
+           |  def ensureOrGrowLoopHeader(pos: Int, req: Int): Unit = {
+           |    var next = cap
+           |    if (!hasCap(pos, req)) {
+           |      while (next < pos + req) {
+           |        next = if (next <= 0) 16 else next * 2
+           |      }
+           |      val arr = new Array[Byte](next)
+           |      System.arraycopy(data, 0, arr, 0, pos)
+           |      data = arr
+           |      cap = next
+           |    }
+           |  }
+           |
+           |  def checkAsciiValue(s: String): Boolean = {
+           |    val n = s.length
+           |    if (n == 0) return true
+           |    var i = 0
+           |    while (i < n) {
+           |      if (s.charAt(i) >= 128) return false
+           |      i += 1
+           |    }
+           |    true
+           |  }
+           |
+           |  def updateLoopNoAlloc(arr: Array[Byte], len: Int): Unit = {
+           |    if (len <= 0) return
+           |    var i = 0
+           |    var acc = 0
+           |    while (i < len) {
+           |      acc = (acc * 31) ^ arr(i)
+           |      arr(i) = acc.toByte
+           |      i += 1
+           |    }
+           |  }
+           |
+           |  def readAt(pos: Int): Byte = {
+           |    ensureOrThrow(pos, 1)
+           |    data(pos)
+           |  }
+           |}
+           |""".stripMargin,
+      "pkgB/Main.scala" ->
+        """|package pkgB
+           |import pkgA.GuardBuf
+           |
+           |object Main {
+           |  @noinline def useGuard(b: GuardBuf, p: Int, s: String, a: Array[Byte]): Int = {
+           |    b.ensureOrGrow(p, 1)
+           |    b.ensureOrGrowLoopHeader(p, 1)
+           |    b.updateLoopNoAlloc(a, a.length)
+           |    val ok = if (b.checkAsciiValue(s)) 1 else 0
+           |    b.readAt(p).toInt + ok
+           |  }
+           |  def main(args: Array[String]): Unit = {
+           |    val buf = new GuardBuf(new Array[Byte](16), 16)
+           |    println(useGuard(buf, 0, "hello", new Array[Byte](4)))
+           |  }
+           |}
+           |""".stripMargin
+    )
+
+    codegen(
+      entry = "pkgB.Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withLTO(build.LTO.none)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withIncrementalCompilation(true)
+        .withSourceLevelDebuggingConfig(_.enableAll)
+    ) {
+      case (_, _, outfiles) =>
+        val irByFile = outfiles.map(p =>
+          p -> new String(java.nio.file.Files.readAllBytes(p))
+        )
+        val defineLines = irByFile.flatMap {
+          case (_, ir) => ir.linesIterator.filter(_.startsWith("define "))
+        }
+
+        // 1. Throwing guard & allocating Unit guard are outlined into cold noinline siblings.
+        assertTrue(
+          "Expected $helix_cold$ outline for always-throwing ensureOrThrow",
+          defineLines.exists(l =>
+            l.contains("$helix_cold$") && l.contains("ensureOrThrow")
+          )
+        )
+        assertTrue(
+          "Expected $helix_cold$ outline for allocating Unit ensureOrGrow",
+          defineLines.exists(l =>
+            l.contains("$helix_cold$") && l.contains("ensureOrGrow")
+          )
+        )
+        assertTrue(
+          "Expected $helix_cold$ outline for loop-header cEntry ensureOrGrowLoopHeader",
+          defineLines.exists(l =>
+            l.contains("$helix_cold$") && l.contains("ensureOrGrowLoopHeader")
+          )
+        )
+        // Verify zero duplicate SSA parameter definitions in outlined `$helix_cold$` bodies
+        // (regression check when `cEntry` carries block parameters / loop PHI nodes).
+        val coldBodies = irByFile.flatMap {
+          case (_, ir) =>
+            val pat = "(?s)define [^\\n]*\\$helix_cold\\$[^\\n]+\\{.*?\\n\\}".r
+            pat.findAllIn(ir).toSeq
+        }
+        assertTrue(
+          "Expected non-empty $helix_cold$ bodies",
+          coldBodies.nonEmpty
+        )
+        coldBodies.foreach { body =>
+          val sigParams =
+            "\\(([^)]*)\\)".r
+              .findFirstMatchIn(body.linesIterator.next())
+              .map(_.group(1))
+              .getOrElse("")
+          val paramRegs = "%_[0-9]+".r.findAllIn(sigParams).toSet
+          val defRegs = "(?m)^\\s*(%_[0-9]+)\\s*=".r
+            .findAllMatchIn(body)
+            .map(_.group(1))
+            .toSeq
+          val dupWithParam = defRegs.filter(paramRegs.contains)
+          assertTrue(
+            s"Outlined cold sibling must not redefine parameter SSA regs (${dupWithParam.mkString(",")}):\n$body",
+            dupWithParam.isEmpty
+          )
+        }
+
+        // 2. Value-returning Boolean method & non-allocating Unit loop are NOT outlined.
+        val checkAsciiColdLines = defineLines.filter(l =>
+          l.contains("$helix_cold$") && l.contains("checkAsciiValue")
+        )
+        assertTrue(
+          s"Value-returning checkAsciiValue must not be cold-outlined, found:\n${checkAsciiColdLines.mkString("\n")}",
+          checkAsciiColdLines.isEmpty
+        )
+        assertFalse(
+          "Non-allocating Unit updateLoopNoAlloc must not be cold-outlined",
+          defineLines.exists(l =>
+            l.contains("$helix_cold$") && l.contains("updateLoopNoAlloc")
+          )
+        )
+
+        // 3. Cross-TU compact helper imported as `available_externally` with zero `!dbg`.
+        val availFns = irByFile.flatMap {
+          case (_, ir) =>
+            val pat = "(?s)define available_externally [^\\n]+\\{.*?\\n\\}".r
+            pat.findAllIn(ir).toSeq
+        }
+        assertTrue(
+          "Expected at least one cross-TU `define available_externally` helper under Helix LTO.None",
+          availFns.nonEmpty
+        )
+        availFns.foreach { fnIr =>
+          assertFalse(
+            s"`available_externally` helper must carry zero !dbg metadata:\n$fnIr",
+            fnIr.contains("!dbg") || fnIr.contains("llvm.dbg.")
+          )
+        }
+    }
+  }
+
+  @Test def helixSimdAlignmentAndTargetFeaturesPreserved(): Unit = {
+    import scala.scalanative.build.{GC, LTO, Mode}
+
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.annotation._
+           |import scala.scalanative.annotation.TargetFeature._
+           |import scala.scalanative.simd._
+           |import scala.scalanative.unsafe._
+           |
+           |object Featured {
+           |  @noinline @targetFeatures(X86.avx, "v")
+           |  def checkAndAdd(ptr: Ptr[Int], n: Int): Int = {
+           |    if (n < 0) throw new IllegalArgumentException("neg: " + n)
+           |    val loaded = Int32x4.load(ptr)
+           |    val sum = loaded + Int32x4.splat(n)
+           |    sum.storeAligned(ptr)
+           |    sum(0)
+           |  }
+           |}
+           |
+           |object Main {
+           |  @noinline def simdLoadStore(ptr: Ptr[Int], v: Int32x4): Int = {
+           |    val loaded = Int32x4.load(ptr)
+           |    (loaded + v).storeAligned(ptr)
+           |    loaded(0)
+           |  }
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val p = stackalloc[Int](4)
+           |    println(simdLoadStore(p, Int32x4.splat(args.length)))
+           |    println(Featured.checkAndAdd(p, args.length))
+           |  }
+           |}
+           |""".stripMargin
+    )
+
+    codegen(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withTargetTriple("x86_64-unknown-linux-gnu")
+        .withGC(GC.helix)
+        .withMode(Mode.releaseFast)
+        .withLTO(LTO.none)
+        .withMultithreading(true)
+        .withEmitTextualIR(true)
+    ) {
+      case (_, _, outfiles) =>
+        val ir = emittedIr(outfiles)
+        val simdLines = functionLines(ir, "5Main$D13simdLoadStore")
+        val loadLines = simdLines.filter(_.contains("load <4 x i32>, ptr"))
+        val storeLines = simdLines.filter(_.contains("store <4 x i32>"))
+        assertEquals(
+          s"Expected exactly one SIMD vector load:\n${simdLines.mkString("\n")}",
+          1,
+          loadLines.size
+        )
+        assertTrue(
+          s"Helix lowering must preserve align 4 on unaligned SIMD load: ${loadLines.head}",
+          loadLines.head.contains("align 4")
+        )
+        assertEquals(
+          s"Expected exactly one SIMD vector store:\n${simdLines.mkString("\n")}",
+          1,
+          storeLines.size
+        )
+        assertTrue(
+          s"Helix lowering must preserve align 16 on aligned SIMD store: ${storeLines.head}",
+          storeLines.head.contains("align 16")
+        )
+        val defineLines =
+          ir.linesIterator.filter(_.startsWith("define ")).toSeq
+        assertFalse(
+          "@targetFeatures method must not be cold-outlined under Helix",
+          defineLines.exists(l =>
+            l.contains("$helix_cold$") && l.contains("checkAndAdd")
+          )
+        )
+        assertFalse(
+          "@targetFeatures method must not be emitted as available_externally",
+          defineLines.exists(l =>
+            l.startsWith("define available_externally") &&
+              l.contains("checkAndAdd")
+          )
+        )
+    }
   }
 }

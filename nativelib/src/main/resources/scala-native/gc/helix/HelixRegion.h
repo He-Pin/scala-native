@@ -257,6 +257,21 @@ static inline bool HelixRegion_StaysInOldGroup(const HelixRegion *r) {
                0U;
 }
 
+// Whether a region is already guaranteed to stay in place across every domain
+// (`HELIX_ROOT_FILTER_ALL`) without needing additional cycle-pin bits.
+// Transient call pins may drop concurrently, half-masked cycle pins leave the
+// other domain unpinned, and permanently-pinned LEAF regions can still be
+// reclaimed by Young Pin-Probe unless cycle-pinned.
+static inline bool HelixRegion_StaysInAllGc(const HelixRegion *r) {
+    const uint8_t allCycleMask =
+        (uint8_t)(HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP);
+    return (atomic_load_explicit(&r->cyclePinned, memory_order_relaxed) &
+            allCycleMask) == allCycleMask ||
+           (atomic_load_explicit(&r->permanentPinCount, memory_order_relaxed) >
+                0U &&
+            !HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF));
+}
+
 static inline bool HelixRegion_HasFlagRelaxed(const HelixRegion *r,
                                               uint32_t flag) {
     return (atomic_load_explicit(&r->regionFlags, memory_order_relaxed) &

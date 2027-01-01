@@ -11,11 +11,19 @@
 #if defined(__clang__) || defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
 #pragma GCC diagnostic ignored "-Wattributes"
 #endif
 #include "immix_commix/RegistersCapture.h"
+#include "shared/Asan.h"
 #if defined(__clang__) || defined(__GNUC__)
 #pragma GCC diagnostic pop
+#endif
+#ifdef _MSC_VER
+#include <intrin.h>
+#define HELIX_CURRENT_FRAME_ADDRESS() ((intptr_t)_AddressOfReturnAddress())
+#else
+#define HELIX_CURRENT_FRAME_ADDRESS() ((intptr_t)__builtin_frame_address(0))
 #endif
 #include "nativeThreadTLS.h"
 #include "HelixConstants.h"
@@ -158,6 +166,9 @@ typedef struct HelixMutatorThread {
     // cycle-pin mutator Young regions.
     atomic_intptr_t gcEntryStackTop;
     RegistersBuffer gcEntryRegisters;
+    // AddressSanitizer fake stack pointer captured alongside `stackTop` or
+    // `gcEntryStackTop` (0 when ASan is disabled or no fake stack is active).
+    atomic_uintptr_t asanFakeStack;
 
     // Precise stack roots (statepoint builds): the stack slot that holds the
     // return address into managed code for the runtime entry this thread is
@@ -603,6 +614,28 @@ bool HelixMutatorThread_Rebind(word_t **stackBottom, ThreadInfo *info);
 void HelixMutatorThread_SuspendContext(MutatorThread *self);
 #endif
 void HelixMutatorThread_Delete(MutatorThread *self);
+static inline void
+HelixMutatorThread_CaptureAsanFakeStack(MutatorThread *self) {
+#ifdef SN_ASAN
+    atomic_store_explicit(&self->asanFakeStack,
+                          (uintptr_t)AsanFakeStack_current(),
+                          memory_order_relaxed);
+#else
+    (void)self;
+#endif
+}
+
+static inline void *
+HelixMutatorThread_LoadAsanFakeStack(const MutatorThread *self) {
+#ifdef SN_ASAN
+    return (void *)atomic_load_explicit(&self->asanFakeStack,
+                                        memory_order_acquire);
+#else
+    (void)self;
+    return NULL;
+#endif
+}
+
 NOINLINE void HelixMutatorThread_SwitchState(MutatorThread *self,
                                              GC_MutatorThreadState newState);
 NOINLINE void HelixMutatorThread_PreFlushSatbSlow(MutatorThread *self);

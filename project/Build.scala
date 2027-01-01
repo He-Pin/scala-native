@@ -208,6 +208,7 @@ object Build {
     )
     .dependsOnSource(nirJVM)
     .dependsOnSource(utilJVM)
+    .settings(targetFeatureNames)
     .zippedSettings(Seq("testingCompiler", "nativelib")) {
       case Seq(testingCompiler, nativelib) =>
         Test / javaOptions ++= Def.uncached {
@@ -270,9 +271,17 @@ object Build {
     .dependsOn(util)
     .dependsOn(testInterface % "test", junitRuntime % "test")
 
+  /** nir uses the names of CPU features from nativelib. On the JVM it can't depend on nativelib and compiles their
+   *  source.
+   */
+  private lazy val targetFeatureNames =
+    Compile / unmanagedSources += (LocalRootProject / baseDirectory).value /
+      "nativelib/src/main/scala/scala/scalanative/annotation/TargetFeature.scala"
+
   lazy val nirJVM = MultiScalaProject("nir", platform = MultiScalaProject.JVM)
     .settings(
-      libraryDependencies ++= Deps.JUnitJvm
+      libraryDependencies ++= Deps.JUnitJvm,
+      targetFeatureNames
     )
     .withCommonTools
     .withBuildInfo(Compile, Some("scala.scalanative.nir"))
@@ -906,6 +915,10 @@ object Build {
               ),
               "java.nio.file.spi.FileTypeDetector" -> Seq(
                 "org.scalanative.testsuite.javalib.nio.file.TestFileTypeDetector"
+              ),
+              "java.security.Provider" -> Seq(
+                "org.scalanative.testsuite.javalib.security.ThrowingProvider",
+                "org.scalanative.testsuite.javalib.security.ServiceLoadedProvider"
               )
             )
           )

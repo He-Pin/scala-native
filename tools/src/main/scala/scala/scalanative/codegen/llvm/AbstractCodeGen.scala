@@ -7,7 +7,9 @@ import scala.annotation.tailrec
 
 import scala.collection.mutable
 
-import scala.scalanative.build.{BuildTarget, Sanitizer}
+import scala.scalanative.build.{
+  BuildException, BuildTarget, Sanitizer, TargetFunctionAttributes
+}
 import scala.scalanative.codegen.llvm.compat.os.OsCompat
 import scala.scalanative.codegen.{
   AllocationFastPath, ClassReference, GlobalSections, Lower,
@@ -23,6 +25,38 @@ private[codegen] object AbstractCodeGen {
   private val TbaaKindNames =
     Array("field ", "element ", "array length ", "helix flags ")
 
+  private val StaticListSectionExterns = Set(
+    "scalanative_static_classlist_section",
+    "scalanative_static_arrayclasses_section",
+    "scalanative_static_stringlist_section"
+  )
+
+  private val ProxyGlobal =
+    nir.Global.Top("scala.scalanative.runtime.javalib.Proxy$")
+
+  /** True when a lowered definition reads a raw static pointer-list linker
+   *  section (`__sn_classlist`, `__sn_arrclasses`, `__sn_strlist`). On Mach-O
+   *  (and ELF when globals carry redzones), ASan inserts poisoned redzones
+   *  between entries, so section iterators must omit `sanitize_address`.
+   */
+  private def readsStaticListSection(insts: Seq[nir.Inst]): Boolean =
+    insts.exists {
+      case nir.Inst.Let(
+            _,
+            nir.Op.Call(_, nir.Val.Global(nir.Global.Member(owner, sig), _), _),
+            _
+          ) =>
+        sig.unmangled match {
+          case nir.Sig.Extern(name) =>
+            StaticListSectionExterns.contains(name)
+          case nir.Sig.Method("stringListSection", _, _)
+              if owner == ProxyGlobal =>
+            true
+          case _ => false
+        }
+      case _ => false
+    }
+
   private final case class ConstantKey(
       value: nir.Val,
       section: Option[GlobalSections.Section]
@@ -34,7 +68,8 @@ private[codegen] object AbstractCodeGen {
  */
 private[codegen] abstract class AbstractCodeGen(
     env: Map[nir.Global, nir.Defn],
-    defns: Seq[nir.Defn]
+    defns: Seq[nir.Defn],
+    availableExternallyDefns: Seq[nir.Defn.Define] = Nil
 )(implicit val meta: CodeGenMetadata)
     extends MetadataCodeGen {
   import meta.{config, platform}
@@ -112,6 +147,8 @@ private[codegen] abstract class AbstractCodeGen(
   private val generated = mutable.Set.empty[String]
   generated.sizeHint(1024)
   private val externSigMembers = mutable.Map.empty[nir.Sig, nir.Global.Member]
+
+  private var emittingAvailableExternally: Boolean = false
 
   // Globals defined by the file, in order
   private val definedGlobals = new ir.IntBuf(1024)
@@ -278,6 +315,16 @@ private[codegen] abstract class AbstractCodeGen(
       case defn: nir.Defn.Define => onDefn(defn)
       case _                     => ()
     }
+    if (availableExternallyDefns.nonEmpty) {
+      emittingAvailableExternally = true
+      suppressDebugMetadata = true
+      try {
+        availableExternallyDefns.foreach(onDefn)
+      } finally {
+        emittingAvailableExternally = false
+        suppressDebugMetadata = false
+      }
+    }
     genHelixLateRefHelpers(written)
   }
 
@@ -366,9 +413,9 @@ private[codegen] abstract class AbstractCodeGen(
       case nir.Defn.Const(_, _, ty, _) =>
         variableDeclaration(n, mn, ty, isConst = true)
       case nir.Defn.Declare(attrs, _, sig) =>
-        functionDeclaration(mn, attrs, sig)
+        functionDeclaration(n, mn, attrs, sig)
       case nir.Defn.Define(attrs, _, sig, _, _) =>
-        functionDeclaration(mn, attrs, sig)
+        functionDeclaration(n, mn, attrs, sig)
       case _ => unreachable
     }
 
@@ -450,6 +497,7 @@ private[codegen] abstract class AbstractCodeGen(
   )
 
   private def functionDeclaration(
+      name: nir.Global,
       mn: String,
       attrs: nir.Attrs,
       sig: nir.Type.Function
@@ -458,7 +506,7 @@ private[codegen] abstract class AbstractCodeGen(
       mn,
       functionType(sig),
       helix.callingConvForSymbol(mn),
-      functionAttrs(mn, attrs, sig.ret, isDecl = true),
+      functionAttrs(mn, attrs, sig.ret, isDecl = true, name = name),
       ir.Value.None,
       ir.MetadataRef.None,
       if (helix.isImageLocalRuntimeSymbol(mn)) imageLocalAttrs
@@ -471,6 +519,8 @@ private[codegen] abstract class AbstractCodeGen(
       attrs: nir.Attrs,
       retty: nir.Type,
       isDecl: Boolean,
+      noAddressSanitize: Boolean = false,
+      name: nir.Global = nir.Global.None,
       lateRefHelper: Option[HelixBarriers.LateRefHelper] = None
   ): ir.AttributeListId = {
     val fn = mutable.ArrayBuffer.empty[ir.Attribute]
@@ -478,8 +528,10 @@ private[codegen] abstract class AbstractCodeGen(
     val isColdThrow = helixDeadAfterThrowCallees.contains(mn)
     // Called at most a few times when the instance is read in place
     val isColdModuleLoad = meta.usesInlineModuleLoads && mn.endsWith("G4load")
+    val isColdOutlined =
+      platform.useHelixGCBarriers && HelixColdOutliner.isColdOutlinedName(name)
     val isColdFn = (isDecl && helix.isColdSlowPathSymbol(mn)) || isColdThrow ||
-      isColdModuleLoad
+      isColdModuleLoad || isColdOutlined
     if (isColdFn) add(ir.AttributeKind.Cold)
     if (isDecl && helix.isPureReadNoneSymbol(mn)) {
       if (!meta.config.emitTextualIR) {
@@ -502,21 +554,31 @@ private[codegen] abstract class AbstractCodeGen(
       add(ir.AttributeKind.NoUnwind)
       add(ir.AttributeKind.WillReturn)
     }
+    val sanitized = meta.sanitizesAddress && !isDecl
     attrs.opt match {
       case nir.Attr.NoOpt =>
         add(ir.AttributeKind.OptimizeNone)
         add(ir.AttributeKind.NoInline)
       case _ if isColdFn =>
         add(ir.AttributeKind.NoInline)
+      // Inlined into an instrumented caller, it would be instrumented there
+      case _ if sanitized && noAddressSanitize =>
+        add(ir.AttributeKind.NoInline)
       case _ =>
         attrs.inlineHint match {
           case nir.Attr.InlineHint   => add(ir.AttributeKind.InlineHint)
           case nir.Attr.NoInline     => add(ir.AttributeKind.NoInline)
           case nir.Attr.AlwaysInline => add(ir.AttributeKind.AlwaysInline)
-          case _                     => ()
+          case _
+              if !isDecl && platform.useHelixGCBarriers && config.optimize &&
+                meta.helixLoweringAnalysis.isCompactInlineCandidate(name) =>
+            add(ir.AttributeKind.InlineHint)
+          case _ => ()
         }
     }
-    if (!isDecl) fn ++= definitionAttrs
+    if (!isDecl) fn ++= definitionAttrs(attrs.targetFeatures)
+    if (sanitized && !noAddressSanitize)
+      add(ir.AttributeKind.SanitizeAddress)
     // The plugin reads the flag of the poll inline, see HelixStatepointGate
     if (isDecl && mn == "scalanative_GC_yield" && helixInlinePolls) {
       fn += ir.Attribute.Str(
@@ -599,22 +661,41 @@ private[codegen] abstract class AbstractCodeGen(
    *  Metadata.keepFramePointers and LLVM.scala framePointerFlags), sanitizer
    *  instrumentation attributes, and target attributes.
    */
-  private lazy val definitionAttrs: Seq[ir.Attribute] = {
+  private lazy val commonDefinitionAttrs: Seq[ir.Attribute] = {
     val framePointer =
       if (meta.keepFramePointers || config.sanitizer.nonEmpty)
         Seq("frame-pointer" -> "non-leaf")
       else Nil
     val sanitizer = config.sanitizer match {
-      case Some(Sanitizer.AddressSanitizer) =>
-        Seq(ir.Attribute.Enum(ir.AttributeKind.SanitizeAddress))
       case Some(Sanitizer.ThreadSanitizer) =>
         Seq(ir.Attribute.Enum(ir.AttributeKind.SanitizeThread))
-      case None | Some(Sanitizer.UndefinedBehaviourSanitizer) => Nil
+      // SanitizeAddress is emitted selectively in `functionAttrs` so
+      // `LinkedClasses.find` and relocated multi-shot frames can opt out.
+      case None | Some(Sanitizer.AddressSanitizer) |
+          Some(Sanitizer.UndefinedBehaviourSanitizer) =>
+        Nil
     }
     (framePointer ++ meta.targetFunctionAttributes).map {
       case (k, v) => ir.Attribute.Str(k, v)
     } ++ sanitizer
   }
+
+  /** Attributes of a definition with target features of its own, already
+   *  resolved to names of LLVM, see build.TargetFeatures.
+   */
+  private def definitionAttrs(features: Seq[String]): Seq[ir.Attribute] =
+    if (features.isEmpty) commonDefinitionAttrs
+    else {
+      // The attribute replaces the default
+      val all = meta.buildConfig.defaultTargetFeatures ++ features.map("+" + _)
+      commonDefinitionAttrs.filter {
+        case ir.Attribute.Str(TargetFunctionAttributes.Features, _) => false
+        case _                                                      => true
+      } :+ ir.Attribute.Str(
+        TargetFunctionAttributes.Features,
+        all.mkString(",")
+      )
+    }
 
   /** `nonnull` and `dereferenceable` of a reference result. */
   private def returnAttrs(retty: nir.Type): ir.AttributeSetId = retty match {
@@ -786,7 +867,7 @@ private[codegen] abstract class AbstractCodeGen(
     case nir.Type.Size          => types.int(platform.sizeOfPtrBits)
     case nir.Type.Float         => types.float
     case nir.Type.Double        => types.double
-    case _: nir.Type.ArrayValue | _: nir.Type.StructValue |
+    case _: nir.Type.ArrayValue | _: nir.Type.StructValue | _: nir.Type.Vector |
         _: nir.Type.Function =>
       val known = typeCache.get(ty)
       if (known != null) ir.TypeId(known.intValue())
@@ -798,8 +879,9 @@ private[codegen] abstract class AbstractCodeGen(
               new ir.TypeIds(tys.map(llvmType(_).raw).toArray),
               false
             )
-          case f: nir.Type.Function => functionType(f)
-          case _                    => unreachable
+          case nir.Type.Vector(elem, n) => types.vector(n, llvmType(elem))
+          case f: nir.Type.Function     => functionType(f)
+          case _                        => unreachable
         }
         typeCache.put(ty, t.raw)
         t
@@ -1011,6 +1093,8 @@ private[codegen] abstract class AbstractCodeGen(
         new ir.Values(vs.map(el => constAddrSpaceAs(value(el), et).bits).toArray)
       }
       ir.Value.const(moduleBuilder.aggregate(llvmType(v.ty), vals))
+    case nir.Val.VectorValue(_, vs) =>
+      ir.Value.const(moduleBuilder.aggregate(llvmType(v.ty), values(vs)))
     case nir.Val.ByteString(bytes) =>
       val data = java.util.Arrays.copyOf(bytes, bytes.length + 1)
       ir.Value.const(constants.data(types.array(data.length, types.i8), data))
@@ -1328,13 +1412,49 @@ private[codegen] abstract class AbstractCodeGen(
       moduleBuilder.place(id)
     }
 
+  /** The first call that passes vectors in a way that depends on features of
+   *  the caller.
+   */
+  private def findCallPassingVectors(
+      insts: Seq[nir.Inst]
+  ): Option[(nir.Op.Call, nir.SourcePosition)] =
+    insts.collectFirst {
+      case inst @ nir.Inst.Let(_, call: nir.Op.Call, _)
+          if VectorPassing.dependsOnFeatures(call) =>
+        (call, inst.pos)
+    }
+
+  /** Reports a method with target features of its own that would pass vectors
+   *  differently than the methods it calls or is called by.
+   */
+  private def checkVectorsInSignatures(
+      defn: nir.Defn,
+      sig: nir.Type.Function,
+      callPassingVectors: Option[(nir.Op.Call, nir.SourcePosition)]
+  ): Unit = {
+    def reject(problem: String) = throw new BuildException(
+      s"Method ${defn.name.show} uses target features " +
+        defn.attrs.targetFeatures.mkString(", ") +
+        s", so it can't $problem: the target architecture passes them differently depending on the enabled features"
+    )
+    if (VectorPassing.dependsOnFeatures(sig)) reject("take or return vectors")
+    callPassingVectors.foreach {
+      case (call, pos) =>
+        val callee = call.ptr match {
+          case nir.Val.Global(callee, _) => callee.show
+          case _                         => "a method"
+        }
+        reject(s"call $callee that takes or returns vectors, at ${pos.show}")
+    }
+  }
+
   private[codegen] def genFunctionDefn(
       defn: nir.Defn,
       insts: Seq[nir.Inst],
       fresh: nir.Fresh,
       debugInfo: DebugInfo
   ): ir.GlobalId = {
-    import defn.{name, attrs}
+    import defn.name
 
     val sig @ nir.Type.Function(argtys, retty) = defn match {
       case defn: nir.Defn.Declare => defn.ty
@@ -1344,13 +1464,24 @@ private[codegen] abstract class AbstractCodeGen(
 
     val isDecl = insts.isEmpty
     val mn = mangled(name)
+    val callPassingVectors =
+      if (meta.usesTargetFeatures) findCallPassingVectors(insts)
+      else None
+    if (defn.attrs.targetFeatures.nonEmpty)
+      checkVectorsInSignatures(defn, sig, callPassingVectors)
+    // LLVM may inline it into a method with features, which would then make
+    // the call
+    val attrs =
+      if (callPassingVectors.isEmpty) defn.attrs
+      else defn.attrs.withInlineHint(nir.Attr.NoInline)
     val id = globalId(name.asInstanceOf[nir.Global.Member], mn)
     // A late compressed-reference helper is defined in every file that calls it
     val lateRefHelper =
       if (isDecl) None else HelixBarriers.LateRefHelper.get(name)
+    val isAvailableExternally = !isDecl && emittingAvailableExternally
     val dllStorage =
       // Generate export modifier only for extern (C-ABI compliant) signatures
-      if (targetsWindows && !isDecl && attrs.isExtern) {
+      if (!isAvailableExternally && targetsWindows && !isDecl && attrs.isExtern) {
         val nir.Global.Member(_, sig) = name: @unchecked
         if (sig.isExtern) ir.DLLStorageClass.Export
         else ir.DLLStorageClass.Default
@@ -1361,7 +1492,21 @@ private[codegen] abstract class AbstractCodeGen(
         mn,
         functionType(sig),
         helix.callingConvForSymbol(mn),
-        functionAttrs(mn, attrs, retty, isDecl, lateRefHelper),
+        functionAttrs(
+          mn,
+          attrs,
+          retty,
+          isDecl,
+          noAddressSanitize =
+            // Reads a static pointer-list linker section as raw words, its ASan
+            // global redzones included (e.g. LinkedClasses.find,
+            // ArrayClasses.classes, InternedStrings.literals on Mach-O/ELF).
+            name == nir.Rt.LinkedClassesFind ||
+              AbstractCodeGen.readsStaticListSection(insts) ||
+              (meta.sanitizesRelocatedFrames && StackMemoryEscapes(insts)),
+          name = name,
+          lateRefHelper = lateRefHelper
+        ),
         // Only with landing pads, or the unwinder calls it in every frame;
         // under ThreadSanitizer on Unix, LLVM's TSan pass rewrites calls in
         // `sanitize_thread` definitions into cleanup invokes and would
@@ -1379,6 +1524,7 @@ private[codegen] abstract class AbstractCodeGen(
         ir.GlobalAttrs(
           linkage =
             if (lateRefHelper.isDefined) ir.Linkage.LinkOnceODR
+            else if (isAvailableExternally) ir.Linkage.AvailableExternally
             else ir.Linkage.External,
           visibility =
             if (lateRefHelper.isDefined || (!isDecl && isHidden(name))) ir.Visibility.Hidden
@@ -1435,10 +1581,11 @@ private[codegen] abstract class AbstractCodeGen(
         collectLocalVariables(insts, debugInfo)
         usesGCYieldTrap = useGCYieldPointTraps && hasGCYieldPoint(insts)
         implicit val cfg: CFG = CFG(insts)
+        if (platform.useHelixGCBarriers) helix.recordFunctionCFG(cfg)
         if (os.supportsCleanupLandingPads && !helixPostOptStatepointEnabled)
           cleanupPads = CleanupLandingPads(cfg)
         val subprogram =
-          if (generateLocalVariables && generateDebugMetadata)
+          if (!suppressDebugMetadata && generateLocalVariables && generateDebugMetadata)
             defnScopes.reserveSubprogram()
           else ir.MetadataRef.None
         try {
@@ -1453,7 +1600,7 @@ private[codegen] abstract class AbstractCodeGen(
             )
         }
         if (subprogram.isDefined) defnScopes.getDISubprogramScope
-        defnScopes.retainLocalVariables()
+        if (!suppressDebugMetadata) defnScopes.retainLocalVariables()
         try functionBuilder.finish(subprogram)
         catch {
           case e: IllegalArgumentException =>
@@ -1608,7 +1755,7 @@ private[codegen] abstract class AbstractCodeGen(
         }
       }
     }
-    if (generateLocalVariables) {
+    if (generateLocalVariables && !suppressDebugMetadata) {
       lazy val scopeId =
         if (block.isEntry) nir.ScopeId.TopLevel
         else
@@ -1774,7 +1921,7 @@ private[codegen] abstract class AbstractCodeGen(
 
     case nir.Inst.If(cond, thenp, elsep) =>
       functionBuilder.condBr(value(cond), target(thenp), target(elsep))
-      helix.attachBranchWeights(functionBuilder, cond)
+      helix.attachBranchWeights(functionBuilder, cond, thenp, elsep)
       genDbgLine(inst.pos, currentScopeId)
 
     case nir.Inst.Switch(scrut, default, cases) =>
@@ -1872,24 +2019,16 @@ private[codegen] abstract class AbstractCodeGen(
         genCall(result, callDef, unwind, inst.pos, inst.scopeId, inst)
         dbgLocalValue(id, ty)(inst.pos, inst.scopeId)
 
-      case nir.Op.Load(ty, ptr, memoryOrder, access) =>
+      case nir.Op.Load(ty, ptr, memoryOrder, access, alignment) =>
         val atomicOrdering = this.atomicOrdering(memoryOrder)
         val isAtomic = atomicOrdering != ir.AtomicOrdering.NotAtomic
         val t = llvmType(ty)
         val p = value(ptr)
-        val align = ty match {
-          case nir.Type.Long | nir.Type.Double =>
-            ir.Alignment(MemoryLayout.accessAlignmentOf(ty).toInt)
-          case _ if isAtomic =>
-            ir.Alignment(MemoryLayout.accessAlignmentOf(ty).toInt)
-          case _ => ir.Alignment.Unspecified
-        }
-        val loadRes = result()
         functionBuilder.load(
           t,
           p,
-          loadRes,
-          align = align,
+          result(),
+          align = accessAlignment(ty, alignment),
           ordering = atomicOrdering
         )
         if (helix.isFlagPointer(ptr)) attachTbaa(kind = 3, types.i8)
@@ -1905,14 +2044,14 @@ private[codegen] abstract class AbstractCodeGen(
         genDbgLine(inst.pos, inst.scopeId)
         dbgLocalValue(id, ty)(inst.pos, inst.scopeId)
 
-      case nir.Op.Store(ty, ptr, v, memoryOrder, access) =>
+      case nir.Op.Store(ty, ptr, v, memoryOrder, access, alignment) =>
         val rawSv = value(v)
         val sv = if (helixPostOptStatepointEnabled) castAddrSpaceIfNeeded(rawSv, llvmType(ty)) else rawSv
         val p = value(ptr)
         functionBuilder.store(
           sv,
           p,
-          align = ir.Alignment(MemoryLayout.accessAlignmentOf(ty).toInt),
+          align = accessAlignment(ty, alignment),
           ordering = atomicOrdering(memoryOrder)
         )
         accessNodes(ty, access)
@@ -2329,6 +2468,12 @@ private[codegen] abstract class AbstractCodeGen(
     case nir.Op.Insert(aggr, v, indexes) =>
       val a = value(aggr)
       functionBuilder.insertValue(a, value(v), indexes.toArray, result)
+    case nir.Op.VectorExtract(vec, idx) =>
+      functionBuilder.extractElement(value(vec), value(idx), result)
+    case nir.Op.VectorInsert(vec, v, idx) =>
+      functionBuilder.insertElement(value(vec), value(v), value(idx), result)
+    case nir.Op.VectorShuffle(l, r, mask) =>
+      functionBuilder.shuffleVector(value(l), value(r), mask.toArray, result)
     case nir.Op.Bin(opcode, ty, l, r) =>
       val bin = opcode match {
         case nir.Bin.Iadd => ir.BinaryOp.Add
@@ -2505,6 +2650,14 @@ private[codegen] abstract class AbstractCodeGen(
   private def storageAlignment(ty: nir.Type): ir.Alignment =
     ir.Alignment(
       MemoryLayout.variableAlignmentOf(ty).toInt.max(platform.sizeOfPtr)
+    )
+
+  private def accessAlignment(
+      ty: nir.Type,
+      explicitly: Option[Int]
+  ): ir.Alignment =
+    ir.Alignment(
+      explicitly.getOrElse(MemoryLayout.accessAlignmentOf(ty).toInt)
     )
 
   private def atomicAlignment(ty: nir.Type): ir.Alignment =

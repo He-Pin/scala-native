@@ -321,6 +321,15 @@ helixLoadBarrierEvacSlow(void *ref, void *slot, uint32_t cset,
         if (HelixHeap_IsValidObjectStart(heap, (const Object *)ref)) {
             result = HelixObject_ResolveForwarded((Object *)ref);
         }
+    } else if (UNLIKELY(
+                   atomic_load_explicit(&heap->phase, memory_order_acquire) ==
+                   HELIX_PHASE_FULL_STW)) {
+        // Full STW compaction runs single-threaded on the coordinator without
+        // concurrent evacuators: resolve any already-installed forwarding
+        // pointer without racing against compaction PLABs or To-Space pools.
+        if (HelixHeap_IsValidObjectStart(heap, (const Object *)ref)) {
+            result = HelixObject_ResolveForwarded((Object *)ref);
+        }
     } else {
         MutatorThread *self = currentMutatorThread;
         HelixYoungPlabSet *youngPlabs = self ? &self->youngCopyPlabs : NULL;
@@ -438,11 +447,15 @@ HELIX_DEFINE_LOAD_BARRIER(scalanative_GC_helix_load_barrier_wide, 1)
 
 #else // !HELIX_LVB_KEEPS_REGISTERS
 
-HELIX_LOAD_BARRIER NOINLINE void *
+HELIX_LOAD_BARRIER HELIX_LOAD_BARRIER_INLINE void *
 scalanative_GC_helix_load_barrier(void *ref, void *slot) {
     const HelixBarrierState *st = helixBarrierStatePtr();
     uintptr_t off = (uintptr_t)ref - st->heapBase;
-    if (LIKELY(off >= st->heapSize)) {
+    // Lowering already elides LVBs for NULL, static constants, and off-heap
+    // types, so callers reaching this slow path almost always hold a live heap
+    // reference. Mark out-of-heap UNLIKELY so non-CSet heap references fall
+    // straight through to `ret` with zero taken branches.
+    if (UNLIKELY(off >= st->heapSize)) {
         return ref;
     }
     size_t regionIdx = off >> st->regionShift;
@@ -456,11 +469,11 @@ scalanative_GC_helix_load_barrier(void *ref, void *slot) {
     return helixLoadBarrierEvacSlow(ref, slot, cset, false);
 }
 
-HELIX_LOAD_BARRIER NOINLINE void *
+HELIX_LOAD_BARRIER HELIX_LOAD_BARRIER_INLINE void *
 scalanative_GC_helix_load_barrier_wide(void *ref, void *slot) {
     const HelixBarrierState *st = helixBarrierStatePtr();
     uintptr_t off = (uintptr_t)ref - st->heapBase;
-    if (LIKELY(off >= st->heapSize)) {
+    if (UNLIKELY(off >= st->heapSize)) {
         return ref;
     }
     size_t regionIdx = off >> st->regionShift;
@@ -1035,21 +1048,61 @@ static inline void helixPinObservedYoungPinnedRegion(HelixHeap *heap,
     }
 }
 
+// Reader-side exclusion for Unmanaged FFI `pin` / `pin_raw_ptr` / `pin_scoped`
+// calls against Full STW compaction (`collectFullSTWLocked` holds
+// `HELIX_FULL_STW_PIN_GATE_WRITER`). Managed mutators never call these helpers
+// (zero fast-path overhead) because Managed state already blocks Full STW at
+// `HelixSynchronizer_AcquireBlocking`.
+static inline void helixEnterFullStwPinGateRead(HelixHeap *heap) {
+    uint32_t cur =
+        atomic_load_explicit(&heap->fullStwPinGate, memory_order_acquire);
+    for (;;) {
+        if (UNLIKELY((cur & HELIX_FULL_STW_PIN_GATE_WRITER) != 0U)) {
+            Helix_CpuPause();
+            cur = atomic_load_explicit(&heap->fullStwPinGate,
+                                       memory_order_acquire);
+            continue;
+        }
+        if (LIKELY(atomic_compare_exchange_strong_explicit(
+                &heap->fullStwPinGate, &cur, cur + 1U, memory_order_acq_rel,
+                memory_order_acquire))) {
+            return;
+        }
+    }
+}
+
+static inline void helixExitFullStwPinGateRead(HelixHeap *heap) {
+    atomic_fetch_sub_explicit(&heap->fullStwPinGate, 1U, memory_order_release);
+}
+
 HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
     HelixHeap *heap = &helixHeap;
     if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj)) {
         return;
+    }
+    MutatorThread *self = currentMutatorThread;
+    bool isManaged = (self != NULL && atomic_load_explicit(
+                                          &self->state, memory_order_relaxed) ==
+                                          GC_MutatorThreadState_Managed);
+    if (UNLIKELY(!isManaged)) {
+        helixEnterFullStwPinGateRead(heap);
     }
     // Resolve if already forwarded (defensive: callers normally hold To-Space
     // ref, while void return contract requires pinning `target` in-place if not
     // yet copied so callers retaining `obj` never observe a reclaimed region).
     Object *target = HelixHeap_FindObjectContaining(heap, (uintptr_t)obj);
     if (target == NULL) {
+        if (UNLIKELY(!isManaged)) {
+            helixExitFullStwPinGateRead(heap);
+        }
         return;
     }
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)target);
     if (UNLIKELY(rIdx >= committed)) {
+        if (UNLIKELY(!isManaged)) {
+            helixExitFullStwPinGateRead(heap);
+        }
         return;
     }
     bool wasInCSet =
@@ -1058,10 +1111,16 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
     if (wasInCSet) {
         target = HelixObject_ResolveForwarded(target);
         if (!HelixHeap_ContainsPtr(heap, target)) {
+            if (UNLIKELY(!isManaged)) {
+                helixExitFullStwPinGateRead(heap);
+            }
             return;
         }
         rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)target);
         if (UNLIKELY(rIdx >= HelixHeap_CommittedRegions(heap))) {
+            if (UNLIKELY(!isManaged)) {
+                helixExitFullStwPinGateRead(heap);
+            }
             return;
         }
     }
@@ -1073,10 +1132,7 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
     // `permanentPinCount > 0` synchronize-with the first pinner's
     // `PIN_BITMAP_DIRTY` + `SetAtomic(acq_rel)` without any atomic RMW or
     // `seq_cst` fence.
-    MutatorThread *self = currentMutatorThread;
-    if (LIKELY(!wasInCSet && self != NULL &&
-               atomic_load_explicit(&self->state, memory_order_relaxed) ==
-                   GC_MutatorThreadState_Managed) &&
+    if (LIKELY(!wasInCSet && isManaged) &&
         HelixBitmap_Test(&heap->pinBitmap, granule) &&
         atomic_load_explicit(&r->permanentPinCount, memory_order_acquire) >
             0U) {
@@ -1141,6 +1197,9 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
             }
         }
     }
+    if (UNLIKELY(!isManaged)) {
+        helixExitFullStwPinGateRead(heap);
+    }
 }
 
 // Race-free permanent pin for raw heap pointers escaping into off-heap C or
@@ -1163,6 +1222,13 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
     if (ptr == NULL || !HelixHeap_ContainsPtr(heap, ptr)) {
         return ptr;
     }
+    MutatorThread *self = currentMutatorThread;
+    bool isManaged = (self != NULL && atomic_load_explicit(
+                                          &self->state, memory_order_relaxed) ==
+                                          GC_MutatorThreadState_Managed);
+    if (UNLIKELY(!isManaged)) {
+        helixEnterFullStwPinGateRead(heap);
+    }
 
     // O(1) zero-atomic fast path for intrinsically immovable Humongous slabs
     // (e.g., pooled multi-MiB byte arrays / direct-style chunk slabs):
@@ -1183,20 +1249,26 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
                 HelixRegion_SetFlag(&heap->regions[headId],
                                     HELIX_REGION_FLAG_LEAF_HIT);
             }
+            if (UNLIKELY(!isManaged)) {
+                helixExitFullStwPinGateRead(heap);
+            }
             return ptr;
         }
     }
 
     void *cur = ptr;
+    void *ret = ptr;
     for (;;) {
         Object *base = HelixHeap_FindObjectContaining(heap, (uintptr_t)cur);
         if (base == NULL) {
-            return cur;
+            ret = cur;
+            break;
         }
         size_t interiorOff = (size_t)((uintptr_t)cur - (uintptr_t)base);
         uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)base);
         if (UNLIKELY(rIdx >= HelixHeap_CommittedRegions(heap))) {
-            return cur;
+            ret = cur;
+            break;
         }
 
         // 1. If `base` resides in an active CSet, evacuate it to To-Space FIRST
@@ -1204,11 +1276,23 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
         uint8_t csetBefore = atomic_load_explicit(
             (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_acquire);
         if (UNLIKELY(csetBefore != HELIX_CSET_NONE)) {
-            Object *evac = (Object *)scalanative_GC_helix_load_barrier_wide(
-                (void *)base, NULL);
-            if (evac != base) {
-                cur = (void *)((uint8_t *)evac + interiorOff);
-                continue;
+            if (UNLIKELY(
+                    atomic_load_explicit(&heap->phase, memory_order_acquire) ==
+                    HELIX_PHASE_FULL_STW)) {
+                uintptr_t fHdr = HelixObject_LoadHeaderAcquire(base);
+                if (HelixObject_IsForwardedWord(fHdr)) {
+                    Object *fwd = HelixObject_ResolveForwarded(
+                        HelixObject_ForwardedAddr(fHdr));
+                    cur = (void *)((uint8_t *)fwd + interiorOff);
+                    continue;
+                }
+            } else {
+                Object *evac = (Object *)scalanative_GC_helix_load_barrier_wide(
+                    (void *)base, NULL);
+                if (evac != base) {
+                    cur = (void *)((uint8_t *)evac + interiorOff);
+                    continue;
+                }
             }
         }
 
@@ -1229,10 +1313,7 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
         //       `transientPinCount` path below.
         HelixRegion *r = &heap->regions[rIdx];
         size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)base);
-        MutatorThread *self = currentMutatorThread;
-        if (LIKELY(csetBefore == HELIX_CSET_NONE && self != NULL &&
-                   atomic_load_explicit(&self->state, memory_order_relaxed) ==
-                       GC_MutatorThreadState_Managed)) {
+        if (LIKELY(csetBefore == HELIX_CSET_NONE && isManaged)) {
             if (LIKELY(HelixBitmap_Test(&heap->pinBitmap, granule) &&
                        atomic_load_explicit(&r->permanentPinCount,
                                             memory_order_acquire) > 0U)) {
@@ -1277,7 +1358,8 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
             // pin.
             atomic_thread_fence(memory_order_seq_cst);
             HelixRegion_ReleaseTransientPin(r);
-            return (void *)((uint8_t *)base + interiorOff);
+            ret = (void *)((uint8_t *)base + interiorOff);
+            break;
         }
 
         // 3. `rIdx` is armed in an active CSet: release transient pin without
@@ -1305,8 +1387,13 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
         }
         atomic_thread_fence(memory_order_seq_cst);
         HelixRegion_ReleaseTransientPin(r);
-        return (void *)((uint8_t *)base + interiorOff);
+        ret = (void *)((uint8_t *)base + interiorOff);
+        break;
     }
+    if (UNLIKELY(!isManaged)) {
+        helixExitFullStwPinGateRead(heap);
+    }
+    return ret;
 }
 
 // Standard C ABI (called directly via @extern from Scala `GC.pinScoped` /
@@ -1317,16 +1404,27 @@ NOINLINE void *scalanative_GC_pin_scoped(void *obj) {
         return obj;
     }
 
+    MutatorThread *self = currentMutatorThread;
+    bool isManaged = (self != NULL && atomic_load_explicit(
+                                          &self->state, memory_order_relaxed) ==
+                                          GC_MutatorThreadState_Managed);
+    if (UNLIKELY(!isManaged)) {
+        helixEnterFullStwPinGateRead(heap);
+    }
+
     void *cur = obj;
+    void *ret = obj;
     for (;;) {
         Object *base = HelixHeap_FindObjectContaining(heap, (uintptr_t)cur);
         if (base == NULL) {
-            return cur;
+            ret = cur;
+            break;
         }
         size_t interiorOff = (size_t)((uintptr_t)cur - (uintptr_t)base);
         uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)base);
         if (UNLIKELY(rIdx >= HelixHeap_CommittedRegions(heap))) {
-            return cur;
+            ret = cur;
+            break;
         }
 
         // 1. If `base` resides in an active CSet, evacuate it cleanly into
@@ -1335,11 +1433,23 @@ NOINLINE void *scalanative_GC_pin_scoped(void *obj) {
         uint8_t csetBefore = atomic_load_explicit(
             (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_acquire);
         if (UNLIKELY(csetBefore != HELIX_CSET_NONE)) {
-            Object *evac = (Object *)scalanative_GC_helix_load_barrier_wide(
-                (void *)base, NULL);
-            if (evac != base) {
-                cur = (void *)((uint8_t *)evac + interiorOff);
-                continue;
+            if (UNLIKELY(
+                    atomic_load_explicit(&heap->phase, memory_order_acquire) ==
+                    HELIX_PHASE_FULL_STW)) {
+                uintptr_t fHdr = HelixObject_LoadHeaderAcquire(base);
+                if (HelixObject_IsForwardedWord(fHdr)) {
+                    Object *fwd = HelixObject_ResolveForwarded(
+                        HelixObject_ForwardedAddr(fHdr));
+                    cur = (void *)((uint8_t *)fwd + interiorOff);
+                    continue;
+                }
+            } else {
+                Object *evac = (Object *)scalanative_GC_helix_load_barrier_wide(
+                    (void *)base, NULL);
+                if (evac != base) {
+                    cur = (void *)((uint8_t *)evac + interiorOff);
+                    continue;
+                }
             }
         }
 
@@ -1373,7 +1483,8 @@ NOINLINE void *scalanative_GC_pin_scoped(void *obj) {
                                           true, memory_order_release);
                 }
             }
-            return (void *)((uint8_t *)base + interiorOff);
+            ret = (void *)((uint8_t *)base + interiorOff);
+            break;
         }
 
         // 3. `rIdx` is armed in an active CSet: check whether `base` was
@@ -1400,8 +1511,13 @@ NOINLINE void *scalanative_GC_pin_scoped(void *obj) {
         //    pinned), and `base` is not forwarded: keeping `transientPinCount`
         //    on `r` guarantees `base` cannot move or be reclaimed until
         //    `scalanative_GC_unpin_scoped`.
-        return (void *)((uint8_t *)base + interiorOff);
+        ret = (void *)((uint8_t *)base + interiorOff);
+        break;
     }
+    if (UNLIKELY(!isManaged)) {
+        helixExitFullStwPinGateRead(heap);
+    }
+    return ret;
 }
 
 NOINLINE void scalanative_GC_unpin_scoped(void *pinnedObj) {

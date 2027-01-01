@@ -406,6 +406,99 @@ static uint32_t sweepAndRecyclePinnedRegionsSTW(HelixHeap *heap,
     return gapsPushed;
 }
 
+static inline uint8_t helixFullLoadCSet(const HelixHeap *heap, uint32_t rIdx) {
+    return atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                                memory_order_acquire);
+}
+
+// Symmetric Store-Buffer Dekker pair with concurrent Unmanaged `pin_scoped` /
+// `pin_raw_ptr` (`AddTransientPin(seq_cst) -> load(csetTable, seq_cst)`):
+// publish `HELIX_CSET_OLD` with `seq_cst` BEFORE re-checking explicit pin
+// counts with `seq_cst`. On conflict, disarm with `seq_cst` and return false
+// so Full STW skips the region without evacuating or freeing it.
+static inline bool helixFullArmRegionDekkerSTW(HelixHeap *heap, uint32_t rIdx,
+                                               bool allowPermanentPin) {
+    HelixRegion *r = &heap->regions[rIdx];
+    atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                          HELIX_CSET_OLD, memory_order_seq_cst);
+    if (UNLIKELY(atomic_load_explicit(&r->transientPinCount,
+                                      memory_order_seq_cst) > 0U ||
+                 (!allowPermanentPin &&
+                  atomic_load_explicit(&r->permanentPinCount,
+                                       memory_order_seq_cst) > 0U))) {
+        atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                              HELIX_CSET_NONE, memory_order_seq_cst);
+        return false;
+    }
+    return true;
+}
+
+static inline bool helixFullArmSpanDekkerSTW(HelixHeap *heap, uint32_t startId,
+                                             uint32_t span) {
+    for (uint32_t k = 0U; k < span; k++) {
+        atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[startId + k],
+                              HELIX_CSET_OLD, memory_order_seq_cst);
+    }
+    for (uint32_t k = 0U; k < span; k++) {
+        HelixRegion *rk = &heap->regions[startId + k];
+        if (UNLIKELY(atomic_load_explicit(&rk->transientPinCount,
+                                          memory_order_seq_cst) > 0U ||
+                     atomic_load_explicit(&rk->permanentPinCount,
+                                          memory_order_seq_cst) > 0U)) {
+            for (uint32_t j = 0U; j < span; j++) {
+                atomic_store_explicit(
+                    (_Atomic(uint8_t) *)&heap->csetTable[startId + j],
+                    HELIX_CSET_NONE, memory_order_seq_cst);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+// Acquire exclusive ownership of `fullStwPinGate` inside Full STW (strictly
+// after `HelixSynchronizer_AcquireBlocking` while holding only `gcCycleLock`,
+// never `regionLock` or `specialObjectsLock`). Setting the writer bit blocks
+// any new Unmanaged `pin` / `pin_raw_ptr` / `pin_scoped` call from entering
+// during Full STW compaction while draining any in-flight non-blocking
+// Unmanaged pinners to 0 in bounded nanoseconds (zero deadlock, zero livelock).
+static inline void helixFullAcquirePinGateWriteSTW(HelixHeap *heap) {
+    atomic_fetch_or_explicit(&heap->fullStwPinGate,
+                             HELIX_FULL_STW_PIN_GATE_WRITER,
+                             memory_order_seq_cst);
+    while (UNLIKELY(
+        atomic_load_explicit(&heap->fullStwPinGate, memory_order_acquire) !=
+        HELIX_FULL_STW_PIN_GATE_WRITER)) {
+        Helix_CpuPause();
+    }
+}
+
+static inline void helixFullReleasePinGateWriteSTW(HelixHeap *heap) {
+    atomic_fetch_and_explicit(&heap->fullStwPinGate,
+                              ~HELIX_FULL_STW_PIN_GATE_WRITER,
+                              memory_order_release);
+}
+
+// Disarm `csetTable[rIdx]` with `seq_cst` BEFORE re-checking
+// `HelixRegion_IsPinned` (with a `seq_cst` fence) and freeing or scrubbing
+// forwarded shells in pinned regions.
+static inline bool helixFullDisarmAndReclaimCSetRegionSTW(HelixHeap *heap,
+                                                          uint32_t rIdx) {
+    if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                             memory_order_relaxed) != HELIX_CSET_OLD) {
+        return false;
+    }
+    atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                          HELIX_CSET_NONE, memory_order_seq_cst);
+    atomic_thread_fence(memory_order_seq_cst);
+    if (!HelixRegion_IsPinned(&heap->regions[rIdx])) {
+        HelixHeap_FreeRegion(heap, rIdx);
+        return true;
+    }
+    helix_scrubForwardedShellsInPinnedRegionSTW(heap, rIdx);
+    return false;
+}
+
 static void fullUpdateAllSurvivingRefsSTW(HelixHeap *heap,
                                           uint32_t committedCount) {
     for (uint32_t i = 0; i < committedCount; i++) {
@@ -413,7 +506,8 @@ static void fullUpdateAllSurvivingRefsSTW(HelixHeap *heap,
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
             &r->state, memory_order_relaxed);
         if (HelixRegion_IsInactiveState(st) ||
-            (heap->csetTable[i] == HELIX_CSET_OLD && !HelixRegion_IsPinned(r)))
+            (helixFullLoadCSet(heap, i) == HELIX_CSET_OLD &&
+             !HelixRegion_IsPinned(r)))
             continue;
         if (st == HELIX_REGION_HUMONGOUS_START) {
             uintptr_t base =
@@ -527,7 +621,8 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
 
     HelixSynchronizer_AcquireBlocking(callerIsMutator);
     atomic_store_explicit(&heap->phase, HELIX_PHASE_FULL_STW,
-                          memory_order_release);
+                          memory_order_seq_cst);
+    helixFullAcquirePinGateWriteSTW(heap);
     MemoryPools_beforeCollection();
     GCHooks_markStarted();
     uint64_t preFullExtBytes =
@@ -610,7 +705,8 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
         HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_LEAF_HIT |
                                      HELIX_REGION_FLAG_HAS_FORWARDED);
         HelixRegion_SetCyclePinned(r, false);
-        heap->csetTable[i] = HELIX_CSET_NONE;
+        atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[i],
+                              HELIX_CSET_NONE, memory_order_release);
     }
     atomic_store_explicit(&heap->activeYoungToSpaceReserve, 0U,
                           memory_order_release);
@@ -830,7 +926,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                     roundAborted = true;
                     break;
                 }
-                if (heap->csetTable[i] == HELIX_CSET_OLD) {
+                if (helixFullLoadCSet(heap, i) == HELIX_CSET_OLD) {
                     continue;
                 }
                 HelixRegion *r = &heap->regions[i];
@@ -853,7 +949,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                     size_t sumLive = 0U;
                     for (uint32_t k = 0U; k < span; k++) {
                         HelixRegion *rk = &heap->regions[i + k];
-                        if (heap->csetTable[i + k] == HELIX_CSET_OLD ||
+                        if (helixFullLoadCSet(heap, i + k) == HELIX_CSET_OLD ||
                             atomic_load_explicit(&rk->state,
                                                  memory_order_relaxed) !=
                                 HELIX_REGION_OLD ||
@@ -884,8 +980,8 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                          !HelixHeap_HasContiguousFreeRunEx(heap, span, true))) {
                         continue;
                     }
-                    for (uint32_t k = 0U; k < span; k++) {
-                        heap->csetTable[i + k] = HELIX_CSET_OLD;
+                    if (!helixFullArmSpanDekkerSTW(heap, i, span)) {
+                        continue;
                     }
                     roundMarked += span;
                     for (uint32_t k = 0U; k < span && !roundAborted; k++) {
@@ -974,7 +1070,10 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                 if (availBytes < live) {
                     continue;
                 }
-                heap->csetTable[i] = HELIX_CSET_OLD;
+                if (!helixFullArmRegionDekkerSTW(heap, i,
+                                                 /*allowPermanentPin=*/false)) {
+                    continue;
+                }
                 roundMarked++;
                 uintptr_t base =
                     HelixRegion_Base(heap->heapBase, heap->regionShift, i);
@@ -1023,15 +1122,9 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
 
         uint32_t roundFreed = 0U;
         for (uint32_t i = 0; i < committedRound; i++) {
-            if (heap->csetTable[i] == HELIX_CSET_OLD) {
-                heap->csetTable[i] = HELIX_CSET_NONE;
-                if (!HelixRegion_IsPinned(&heap->regions[i])) {
-                    HelixHeap_FreeRegion(heap, i);
-                    compacted++;
-                    roundFreed++;
-                } else {
-                    helix_scrubForwardedShellsInPinnedRegionSTW(heap, i);
-                }
+            if (helixFullDisarmAndReclaimCSetRegionSTW(heap, i)) {
+                compacted++;
+                roundFreed++;
             }
         }
         if (roundFreed == 0U) {
@@ -1136,7 +1229,10 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                     HELIX_REGION_RESERVED) {
                     continue;
                 }
-                heap->csetTable[rIdx] = HELIX_CSET_OLD;
+                if (!helixFullArmRegionDekkerSTW(heap, rIdx,
+                                                 /*allowPermanentPin=*/false)) {
+                    break;
+                }
                 defragMarked++;
                 uintptr_t base =
                     HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
@@ -1169,13 +1265,9 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
             }
             for (uint32_t k = 0U; k < minRegionsNeeded; k++) {
                 uint32_t rIdx = bestStart + k;
-                if (heap->csetTable[rIdx] == HELIX_CSET_OLD) {
-                    heap->csetTable[rIdx] = HELIX_CSET_NONE;
-                    if (!HelixRegion_IsPinned(&heap->regions[rIdx])) {
-                        HelixHeap_FreeRegion(heap, rIdx);
+                if (helixFullLoadCSet(heap, rIdx) == HELIX_CSET_OLD) {
+                    if (helixFullDisarmAndReclaimCSetRegionSTW(heap, rIdx)) {
                         compacted++;
-                    } else {
-                        helix_scrubForwardedShellsInPinnedRegionSTW(heap, rIdx);
                     }
                 } else if (atomic_load_explicit(&heap->regions[rIdx].state,
                                                 memory_order_relaxed) ==
@@ -1219,7 +1311,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
             markExactConservativePinnedObjectsSTW(heap);
             bool pinnedEvacAborted = false;
             for (uint32_t i = 0; i < committed && !pinnedEvacAborted; i++) {
-                if (heap->csetTable[i] == HELIX_CSET_OLD) {
+                if (helixFullLoadCSet(heap, i) == HELIX_CSET_OLD) {
                     continue;
                 }
                 HelixRegion *r = &heap->regions[i];
@@ -1236,6 +1328,15 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                 size_t live =
                     atomic_load_explicit(&r->liveBytes, memory_order_relaxed);
                 if (live == 0U) {
+                    continue;
+                }
+                // Arm `csetTable[i] = HELIX_CSET_OLD (seq_cst)` BEFORE
+                // scanning `pinBitmap` so concurrent Unmanaged `pin_scoped` /
+                // `pin_raw_ptr` observes the CSet via Dekker `seq_cst`
+                // handshake instead of pinning a granule concurrently being
+                // evacuated.
+                if (!helixFullArmRegionDekkerSTW(heap, i,
+                                                 /*allowPermanentPin=*/true)) {
                     continue;
                 }
                 uintptr_t base =
@@ -1278,7 +1379,6 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                             if (availBytes < sz) {
                                 break;
                             }
-                            heap->csetTable[i] = HELIX_CSET_OLD;
                             Object *evac = helix_evacuateObjectImpl(
                                 heap, obj, NULL, &compactPlab, &compactLeafPlab,
                                 NULL, false, true, NULL);
@@ -1304,6 +1404,10 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                         live > evacuatedBytes ? (live - evacuatedBytes) : 0U;
                     atomic_store_explicit(&r->liveBytes, newLive,
                                           memory_order_relaxed);
+                } else {
+                    atomic_store_explicit(
+                        (_Atomic(uint8_t) *)&heap->csetTable[i],
+                        HELIX_CSET_NONE, memory_order_seq_cst);
                 }
             }
         }
@@ -1324,14 +1428,8 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     // Clear any remaining CSet tags and scrub forwarded shells in pinned
     // regions.
     for (uint32_t i = 0; i < committedPostCompact; i++) {
-        if (heap->csetTable[i] == HELIX_CSET_OLD) {
-            heap->csetTable[i] = HELIX_CSET_NONE;
-            if (!HelixRegion_IsPinned(&heap->regions[i])) {
-                HelixHeap_FreeRegion(heap, i);
-                compacted++;
-            } else {
-                helix_scrubForwardedShellsInPinnedRegionSTW(heap, i);
-            }
+        if (helixFullDisarmAndReclaimCSetRegionSTW(heap, i)) {
+            compacted++;
         }
     }
 
@@ -1528,6 +1626,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
         }
         atomic_store_explicit(&heap->tenuringThreshold, minAge,
                               memory_order_release);
+        HelixPolicy_TenuringAgeGuardInit(&heap->tenuringAgeGuard);
     }
     helix_updateOldTriggerAfterMajorGC(heap, false);
 
@@ -1572,6 +1671,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     HelixVerify_CheckSTW(heap, HELIX_VERIFY_FULL_STW, HELIX_CSET_NONE, 0U);
     HelixSynchronizer_Release(callerIsMutator);
     atomic_store_explicit(&heap->phase, HELIX_PHASE_IDLE, memory_order_release);
+    helixFullReleasePinGateWriteSTW(heap);
     atomic_store_explicit(&heap->youngGcBlocked, false, memory_order_release);
     mutex_unlock(&heap->gcCycleLock);
     HelixHeap_RebuildSpecialHashIfNeeded(heap);
