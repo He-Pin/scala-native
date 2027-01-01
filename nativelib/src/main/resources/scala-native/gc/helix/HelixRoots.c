@@ -1400,6 +1400,9 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
         HelixWm_Lock(thread, &wmGuard);
         HelixWm_Validate(thread, (uintptr_t)rangeStart);
         HelixWm_HealAll(ctx->heap, thread);
+        if (!helixMayDeferFrames(ctx)) {
+            HelixWm_ForgetOldFrames(thread);
+        }
     }
 #endif
     size_t spPreciseFrames = 0;
@@ -1851,13 +1854,28 @@ static uintptr_t helixUnreadStackBytes(MutatorThread *thread, uintptr_t top,
     return bytes;
 }
 
+// A stack in foreign code is one that waits, more often than not.
+static bool helixWaitsInForeignCode(MutatorThread *thread) {
+    return atomic_load_explicit(&thread->unmanagedEntrySlot,
+                                memory_order_acquire) != 0;
+}
+
+// As above, 0 for a stack with too little to set a trap for it.
+static uintptr_t helixBytesWorthATrap(MutatorThread *thread, uintptr_t top,
+                                      const StackScanRange ranges[2],
+                                      int nRanges) {
+    const uintptr_t bytes = helixUnreadStackBytes(thread, top, ranges, nRanges);
+    return bytes >= HelixWm_MinStackBytes(helixWaitsInForeignCode(thread))
+               ? bytes
+               : 0;
+}
+
 static bool helixArmStack(MutatorThread *thread) {
     uintptr_t top;
     StackScanRange ranges[2];
     int nRanges;
     if (!helixStoppedStack(thread, &top, ranges, &nRanges) ||
-        helixUnreadStackBytes(thread, top, ranges, nRanges) <
-            HelixWm_MinStackBytes()) {
+        helixBytesWorthATrap(thread, top, ranges, nRanges) == 0) {
         return false;
     }
     bool armed = false;
@@ -1875,7 +1893,8 @@ static bool helixArmStack(MutatorThread *thread) {
     for (int i = 0; i < nRanges && start.retSlot != 0 && !armed; i++) {
         if (start.retSlot >= (uintptr_t)ranges[i].from &&
             start.retSlot < (uintptr_t)ranges[i].to) {
-            armed = HelixWm_ArmBelow(thread, start, (uintptr_t)ranges[i].to);
+            armed = HelixWm_ArmBelow(thread, start, (uintptr_t)ranges[i].to,
+                                     helixWaitsInForeignCode(thread));
         }
     }
     HelixWm_Unlock(thread, &guard);
@@ -1894,9 +1913,7 @@ bool HelixRoots_ArmDeepStacksSTW(HelixHeap *heap) {
         StackScanRange ranges[2];
         int nRanges;
         if (helixStoppedStack(thread, &top, ranges, &nRanges)) {
-            const uintptr_t bytes =
-                helixUnreadStackBytes(thread, top, ranges, nRanges);
-            total += bytes >= HelixWm_MinStackBytes() ? bytes : 0;
+            total += helixBytesWorthATrap(thread, top, ranges, nRanges);
         }
     }
     if (total < HelixWm_MinTotalBytes()) {

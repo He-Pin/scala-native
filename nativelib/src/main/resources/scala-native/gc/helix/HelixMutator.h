@@ -227,6 +227,12 @@ typedef struct HelixMutatorThread {
     HelixFramePlace wmHealAt;
     uintptr_t wmLimit;   // where the stack ends
     uintptr_t wmSpanEnd; // where the managed frames end, once surveyed
+    uintptr_t wmSurveyEnd; // the frames from there on have been surveyed before
+    uint32_t wmSurveyId;   // of the last round of surveys
+    // The references of the frames from wmOldFrom on are all to old objects,
+    // and those from wmOldSince to wmHealAt too, if it isn't 0.
+    uintptr_t wmOldFrom;
+    uintptr_t wmOldSince;
     uintptr_t *wmSpecials;
     uint32_t wmSpecialCount;
     uint32_t wmSpecialCapacity;

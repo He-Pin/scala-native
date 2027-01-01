@@ -76,9 +76,12 @@ static inline uintptr_t HelixWm_ReturnWord(HelixMutatorThread *thread,
 // Forgets a trap whose frames went away without a return, for a stopped thread
 // whose stack begins at `stackTop`.
 void HelixWm_Validate(HelixMutatorThread *thread, uintptr_t stackTop);
-// Sets the trap some frames below the one at `from`, if there are as many.
+// Sets the trap some frames below the one at `from`, if there are as many. Only
+// one frame if the thread waits.
 bool HelixWm_ArmBelow(HelixMutatorThread *thread, HelixFramePlace from,
-                      uintptr_t limit);
+                      uintptr_t limit, bool waits);
+// Tells that regions can have become young that were old.
+void HelixWm_ForgetOldFrames(HelixMutatorThread *thread);
 // Leaves the frames from the trap on for after the pause.
 void HelixWm_Defer(HelixMutatorThread *thread);
 // Heals what the last pause left, if anything.
@@ -116,7 +119,7 @@ void HelixWm_AfterForkChild(HelixMutatorThread *self);
 void HelixWm_RecoverAfterForkChild(HelixHeap *heap);
 
 // How much stack makes it worth to set a trap, and how much of all stacks to
-// stop twice.
+// stop twice. The top frames of a thread that waits cost less to skip.
 #if defined(GC_ASSERTIONS)
 // 0 off, 1 deep stacks, 2 every stack. Returns the old one.
 int HelixWm_SetModeForTest(int mode);
@@ -126,7 +129,7 @@ void HelixWm_HoldHealingForTest(HelixWmWork work);
 HelixWmWork HelixWm_WorkForTest(void);
 uint64_t HelixWm_DeferredForTest(void);
 #endif
-uintptr_t HelixWm_MinStackBytes(void);
+uintptr_t HelixWm_MinStackBytes(bool waits);
 uintptr_t HelixWm_MinTotalBytes(void);
 
 // The tag of a special: the word is a box with a raw pointer. What the box

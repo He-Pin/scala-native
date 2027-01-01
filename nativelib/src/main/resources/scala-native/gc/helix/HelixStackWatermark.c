@@ -21,6 +21,9 @@
 
 // A trap is this many frames below the top, or below the last trap.
 #define HELIX_WM_TRAP_FRAMES 32U
+// It is right below the top frame if the thread waits: that frame has to run
+// before the thread can return to others.
+#define HELIX_WM_TRAP_FRAMES_WAITING 1U
 // How many more frames to try, if the return addresses can't be replaced.
 #define HELIX_WM_EXTRA_FRAMES 32U
 // Frames to read or to heal at a time, with the lock of their thread.
@@ -116,8 +119,8 @@ uint64_t HelixWm_DeferredForTest(void) {
 
 bool HelixWm_IsEnabled(void) { return helixWmMode() != 0; }
 
-uintptr_t HelixWm_MinStackBytes(void) {
-    return helixWmMode() == 2 ? 1U : (uintptr_t)16U << 10;
+uintptr_t HelixWm_MinStackBytes(bool waits) {
+    return helixWmMode() == 2 ? 1U : waits ? 1024U : (uintptr_t)16U << 10;
 }
 
 uintptr_t HelixWm_MinTotalBytes(void) {
@@ -233,15 +236,33 @@ static bool helixWmIsPending(HelixMutatorThread *thread) {
     return atomic_load_explicit(&thread->wmPending, memory_order_relaxed);
 }
 
-static void helixWmSetUnarmed(HelixMutatorThread *thread) {
-    atomic_store_explicit(&thread->wmArmed, false, memory_order_relaxed);
+void HelixWm_ForgetOldFrames(HelixMutatorThread *thread) {
+    thread->wmOldFrom = UINTPTR_MAX;
+    thread->wmOldSince = 0;
+}
+
+// Forgets what is known of the frames below the trap.
+static void helixWmForgetFrames(HelixMutatorThread *thread) {
     thread->wmSurveying = false;
     thread->wmSurveyed = false;
     thread->wmSpecialCount = 0;
+    HelixWm_ForgetOldFrames(thread);
+}
+
+static void helixWmSetUnarmed(HelixMutatorThread *thread) {
+    atomic_store_explicit(&thread->wmArmed, false, memory_order_relaxed);
+    helixWmForgetFrames(thread);
 }
 
 NO_SANITIZE
 static void helixWmSetTrap(HelixMutatorThread *thread, HelixFramePlace at) {
+    // The frames above the trap run, and can store other references.
+    if (thread->wmOldFrom < at.sp) {
+        thread->wmOldFrom = at.sp;
+    }
+    if (thread->wmOldSince != 0 && thread->wmOldSince < at.sp) {
+        thread->wmOldSince = at.sp;
+    }
     uintptr_t *const word = (uintptr_t *)at.retSlot;
     thread->wmTrap = (HelixWatermarkTrap){at, *word};
     atomic_store_explicit(&thread->wmArmed, true, memory_order_relaxed);
@@ -334,13 +355,35 @@ void HelixWm_Validate(HelixMutatorThread *thread, uintptr_t stackTop) {
     }
 }
 
+// The specials of frames that are gone
+static void helixWmDropSpecials(HelixMutatorThread *thread) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < thread->wmSpecialCount; i++) {
+        if (thread->wmSpecials[i] >= thread->wmTrap.at.sp) {
+            thread->wmSpecials[count++] = thread->wmSpecials[i];
+        }
+    }
+    thread->wmSpecialCount = count;
+}
+
 bool HelixWm_ArmBelow(HelixMutatorThread *thread, HelixFramePlace from,
-                      uintptr_t limit) {
+                      uintptr_t limit, bool waits) {
     HelixFramePlace place;
-    if (!helixWmFindTrapPlace(thread, from, limit, helixWmTrapFrames(),
+    if (!helixWmFindTrapPlace(thread, from, limit,
+                              waits ? HELIX_WM_TRAP_FRAMES_WAITING
+                                    : helixWmTrapFrames(),
                               &place) ||
         (HelixWm_IsArmed(thread) && place.sp >= thread->wmTrap.at.sp)) {
         return false;
+    }
+    // Only the frames above the last trap are new.
+    const bool knowsRest = HelixWm_IsArmed(thread) && thread->wmSurveyed &&
+                           thread->wmLimit == limit;
+    thread->wmSurveyEnd = knowsRest ? thread->wmTrap.at.sp : UINTPTR_MAX;
+    if (knowsRest) {
+        helixWmDropSpecials(thread);
+    } else {
+        helixWmForgetFrames(thread);
     }
     if (HelixWm_IsArmed(thread)) {
         helixWmRemoveTrap(thread);
@@ -348,7 +391,6 @@ bool HelixWm_ArmBelow(HelixMutatorThread *thread, HelixFramePlace from,
     helixWmSetTrap(thread, place);
     helixWmCount(&g_wmArmedCount, 1);
     thread->wmLimit = limit;
-    thread->wmSpecialCount = 0;
     thread->wmSurveyAt = place;
     thread->wmSurveying = true;
     thread->wmSurveyed = false;
@@ -356,8 +398,9 @@ bool HelixWm_ArmBelow(HelixMutatorThread *thread, HelixFramePlace from,
 }
 
 void HelixWm_Defer(HelixMutatorThread *thread) {
+    assert(thread->wmOldFrom >= thread->wmTrap.at.sp);
     thread->wmHealAt = thread->wmTrap.at;
-    thread->wmSurveyed = false;
+    thread->wmOldSince = 0;
     atomic_store_explicit(&g_wmWork, HELIX_WM_NOTHING, memory_order_relaxed);
     helixWmSetPending(thread, true);
     helixWmCount(&g_wmDeferredCount, 1);
@@ -459,8 +502,16 @@ static bool helixWmSurveyFrame(HelixHeap *heap, HelixMutatorThread *thread,
     return true;
 }
 
-static void helixWmSurveyBatch(HelixHeap *heap, HelixMutatorThread *thread) {
-    for (uint32_t i = 0; i < HELIX_WM_BATCH_FRAMES; i++) {
+// Returns how many frames it read.
+static uint32_t helixWmSurveyBatch(HelixHeap *heap,
+                                   HelixMutatorThread *thread) {
+    uint32_t i;
+    for (i = 0; i < HELIX_WM_BATCH_FRAMES; i++) {
+        if (thread->wmSurveyAt.sp >= thread->wmSurveyEnd) {
+            thread->wmSurveying = false;
+            thread->wmSurveyed = true;
+            return i;
+        }
         HelixWmWalk walk;
         if (!helixWmOpen(thread, thread->wmSurveyAt, thread->wmLimit, &walk)) {
             thread->wmSpanEnd = thread->wmSurveyAt.sp;
@@ -470,16 +521,17 @@ static void helixWmSurveyBatch(HelixHeap *heap, HelixMutatorThread *thread) {
 #endif
             thread->wmSurveying = false;
             thread->wmSurveyed = true;
-            return;
+            return i;
         }
         if (!helixWmSurveyFrame(heap, thread, &walk)) {
             // No memory: the next pause reads all frames
             thread->wmSurveying = false;
-            return;
+            return i;
         }
         helixWmCount(&g_wmSurveyedFrames, 1);
         thread->wmSurveyAt = HelixFrame_Caller(&walk.frame, thread->wmLimit);
     }
+    return i;
 }
 
 // Healing
@@ -538,9 +590,26 @@ static uintptr_t helixWmHealRef(HelixHeap *heap, uintptr_t ref,
     return ref;
 }
 
+// Whether no young collection moves the object at `ref` or frees it. Only a
+// full collection makes an old region a young one. Until they have survived a
+// few young collections, arrays without references that have regions of their
+// own can be freed by one.
+static bool helixWmIsOld(HelixHeap *heap, uintptr_t ref) {
+    const HelixRegion *const region =
+        &heap->regions[HelixHeap_RegionIndex(heap, ref)];
+    const int state =
+        atomic_load_explicit(&region->state, memory_order_acquire);
+    return (state == HELIX_REGION_OLD ||
+            state == HELIX_REGION_HUMONGOUS_START ||
+            state == HELIX_REGION_HUMONGOUS_CONT) &&
+           !HelixRegion_HasFlag(region, HELIX_REGION_FLAG_YOUNG_EAGER);
+}
+
+// Returns whether all references are to old objects.
 NO_SANITIZE
-static void helixWmHealFrame(HelixHeap *heap, const HelixWmWalk *walk,
+static bool helixWmHealFrame(HelixHeap *heap, const HelixWmWalk *walk,
                              const HelixWmPlabs *plabs) {
+    bool isOld = true;
     struct {
         void **slot;
         uintptr_t base;
@@ -578,6 +647,7 @@ static void helixWmHealFrame(HelixHeap *heap, const HelixWmWalk *walk,
         if (now != word) {
             __atomic_store_n(slot, (void *)now, __ATOMIC_RELAXED);
         }
+        isOld = isOld && helixWmIsOld(heap, now);
     }
     for (uint32_t i = 0; i < derivedCount; i++) {
         if (!helixWmIsObjectWord(derived[i].base)) {
@@ -589,7 +659,26 @@ static void helixWmHealFrame(HelixHeap *heap, const HelixWmWalk *walk,
                              __ATOMIC_RELAXED);
         }
     }
+    return isOld;
 }
+
+#if defined(GC_ASSERTIONS)
+NO_SANITIZE
+static void helixWmAssertOldFrom(HelixHeap *heap, HelixMutatorThread *thread) {
+    HelixFramePlace at = thread->wmHealAt;
+    HelixWmWalk walk;
+    while (helixWmOpen(thread, at, thread->wmLimit, &walk)) {
+        for (uint32_t i = 0; i < walk.frame.record->numLocations; i++) {
+            const uintptr_t word =
+                (uintptr_t)*HelixFrame_Slot(&walk.frame, &walk.locs[i]);
+            assert(walk.locs[i].isDerived != 0 || !helixWmIsObjectWord(word) ||
+                   !HelixHeap_ContainsAddr(heap, word) ||
+                   helixWmIsOld(heap, word));
+        }
+        at = HelixFrame_Caller(&walk.frame, thread->wmLimit);
+    }
+}
+#endif
 
 // Adds `word` to the roots of old marking, as the pause does.
 static inline void helixWmMarkRoot(HelixHeap *heap, uintptr_t word,
@@ -624,15 +713,25 @@ static void helixWmMarkFrame(HelixHeap *heap, const HelixWmWalk *walk,
 static void helixWmHeal(HelixHeap *heap, HelixMutatorThread *thread,
                         uintptr_t end, uint32_t frames,
                         const HelixWmPlabs *plabs) {
-    const bool marks = !plabs->onlyResolve &&
-                       atomic_load_explicit(&g_wmWork, memory_order_acquire) ==
-                           HELIX_WM_MARK_OLD;
+    const int work =
+        plabs->onlyResolve
+            ? HELIX_WM_NOTHING
+            : (int)atomic_load_explicit(&g_wmWork, memory_order_acquire);
+    const bool marks = work == HELIX_WM_MARK_OLD;
+    const bool movesYoung = work == HELIX_WM_MOVE_YOUNG;
     HelixLocalStack roots;
     if (marks) {
         HelixLocalStack_Init(&roots, &heap->oldMarkRawYoungRoots);
     }
     bool isLast = false;
     for (uint32_t i = 0; i < frames && thread->wmHealAt.sp < end; i++) {
+        if (movesYoung && thread->wmHealAt.sp >= thread->wmOldFrom) {
+#if defined(GC_ASSERTIONS)
+            helixWmAssertOldFrom(heap, thread);
+#endif
+            isLast = true;
+            break;
+        }
         HelixWmWalk walk;
         if (!helixWmOpen(thread, thread->wmHealAt, thread->wmLimit, &walk)) {
             isLast = true;
@@ -640,8 +739,10 @@ static void helixWmHeal(HelixHeap *heap, HelixMutatorThread *thread,
         }
         if (marks) {
             helixWmMarkFrame(heap, &walk, &roots);
-        } else {
-            helixWmHealFrame(heap, &walk, plabs);
+        } else if (!helixWmHealFrame(heap, &walk, plabs)) {
+            thread->wmOldSince = 0;
+        } else if (thread->wmOldSince == 0) {
+            thread->wmOldSince = thread->wmHealAt.sp;
         }
         helixWmCount(&g_wmHealedFrames, 1);
         thread->wmHealAt = HelixFrame_Caller(&walk.frame, thread->wmLimit);
@@ -650,6 +751,9 @@ static void helixWmHeal(HelixHeap *heap, HelixMutatorThread *thread,
         HelixLocalStack_Flush(&roots);
     }
     if (isLast) {
+        if (movesYoung && thread->wmOldSince != 0) {
+            thread->wmOldFrom = thread->wmOldSince;
+        }
         helixWmSetPending(thread, false);
     }
 }
@@ -668,28 +772,6 @@ void HelixWm_HealAll(HelixHeap *heap, HelixMutatorThread *thread) {
 // These lock the state of the thread that they return. The thread itself needs
 // that lock before it can go away.
 
-static HelixMutatorThread *helixWmPickSurvey(bool *busy) {
-    HelixMutatorThread *picked = NULL;
-    *busy = false;
-    HelixMutatorThreads_LockRead();
-    HelixMutatorThreads_ForEach(thread) {
-        if (!HelixWm_IsArmed(thread)) {
-            continue;
-        }
-        if (!helixWmTryLock(thread)) {
-            *busy = true;
-            continue;
-        }
-        if (thread->wmSurveying) {
-            picked = thread;
-            break;
-        }
-        helixWmRelease(thread);
-    }
-    HelixMutatorThreads_UnlockRead();
-    return picked;
-}
-
 static HelixMutatorThread *helixWmPickPending(void) {
     helixWmLockList();
     HelixMutatorThread *thread = g_wmPendingList;
@@ -700,49 +782,62 @@ static HelixMutatorThread *helixWmPickPending(void) {
     return thread;
 }
 
-static bool helixWmRestartSurveys(void) {
-    bool all = true;
+// Each round of surveys tries once per thread. Only the collector changes it.
+static uint32_t g_wmSurveyId;
+
+// Reads frames of all threads until `frames` is used up. Returns whether that
+// was enough, and sets `*busy` if another has the lock of a thread.
+static bool helixWmSurveySome(HelixHeap *heap, uint32_t frames, bool *busy) {
+    bool enough = true;
     HelixMutatorThreads_LockRead();
     HelixMutatorThreads_ForEach(thread) {
-        if (!HelixWm_IsArmed(thread) || thread->wmSurveying) {
+        if (!HelixWm_IsArmed(thread)) {
             continue;
         }
-        if (!helixWmTryLock(thread)) {
-            all = false;
-            continue;
+        bool more = true;
+        while (more && frames != 0) {
+            if (!helixWmTryLock(thread)) {
+                *busy = true;
+                break;
+            }
+            if (thread->wmSurveyId != g_wmSurveyId && HelixWm_IsArmed(thread)) {
+                thread->wmSurveyId = g_wmSurveyId;
+                helixWmDropSpecials(thread);
+                if (!thread->wmSurveying && !thread->wmSurveyed) {
+                    helixWmForgetFrames(thread);
+                    thread->wmSurveyAt = thread->wmTrap.at;
+                    thread->wmSurveyEnd = UINTPTR_MAX;
+                    thread->wmSurveying = true;
+                }
+            }
+            if (thread->wmSurveying) {
+                const uint32_t used = helixWmSurveyBatch(heap, thread) + 16;
+                frames -= used < frames ? used : frames;
+            }
+            more = thread->wmSurveying;
+            helixWmRelease(thread);
         }
-        if (HelixWm_IsArmed(thread)) {
-            thread->wmSurveyAt = thread->wmTrap.at;
-            thread->wmSurveying = true;
-            thread->wmSurveyed = false;
-            thread->wmSpecialCount = 0;
+        if (frames == 0) {
+            enough = false;
+            break;
         }
-        helixWmRelease(thread);
     }
     HelixMutatorThreads_UnlockRead();
-    return all;
+    return enough;
 }
 
 void HelixWm_SurveyAll(HelixHeap *heap, bool again) {
     const bool isMutator = HelixMutatorThread_Current() != NULL;
-    bool busy = true;
-    while (busy) {
+    g_wmSurveyId += again ? 1U : 0U;
+    bool enough = false;
+    bool busy = false;
+    while (!enough || busy) {
         HelixWmGuard guard;
+        busy = false;
         helixWmBlockSignals(&guard, isMutator);
-        HelixMutatorThread *thread = NULL;
-        if (!again) {
-            thread = helixWmPickSurvey(&busy);
-        } else if (helixWmRestartSurveys()) {
-            again = false;
-            thread = helixWmPickSurvey(&busy);
-        }
-        if (thread != NULL) {
-            helixWmSurveyBatch(heap, thread);
-            helixWmRelease(thread);
-            busy = true;
-        }
+        enough = helixWmSurveySome(heap, 8U * HELIX_WM_BATCH_FRAMES, &busy);
         helixWmRestoreSignals(&guard);
-        if (thread == NULL && busy) {
+        if (busy) {
             Helix_MicroYield();
         }
     }
@@ -863,10 +958,9 @@ void HelixWm_Init(HelixMutatorThread *thread) {
     atomic_init(&thread->wmLock, 0U);
     atomic_init(&thread->wmArmed, false);
     atomic_init(&thread->wmPending, false);
-    thread->wmSurveying = false;
-    thread->wmSurveyed = false;
+    helixWmForgetFrames(thread);
+    thread->wmSurveyId = 0;
     thread->wmSpecials = NULL;
-    thread->wmSpecialCount = 0;
     thread->wmSpecialCapacity = 0;
     thread->wmDroppedCount = 0;
 }
@@ -933,6 +1027,7 @@ void HelixWm_RecoverAfterForkChild(HelixHeap *heap) {
     const HelixWmPlabs plabs = {.onlyResolve = true};
     helixWmHeal(heap, self, UINTPTR_MAX, UINT32_MAX, &plabs);
     helixWmSetPending(self, false);
+    helixWmForgetFrames(self);
     HelixWm_Unlock(self, &guard);
 }
 
@@ -957,6 +1052,8 @@ helix_return_barrier_handler(uintptr_t frameSp) {
         fprintf(stderr, "[Helix] return barrier taken by a foreign thread\n");
         abort();
     }
+    // A collection doesn't expect it from a thread in foreign code.
+    assert(atomic_load(&self->state) == GC_MutatorThreadState_Managed);
     HelixWmGuard guard;
     HelixWm_Lock(self, &guard);
     const HelixWatermarkTrap trap = self->wmTrap;

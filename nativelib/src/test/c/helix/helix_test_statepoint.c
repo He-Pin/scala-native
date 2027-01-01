@@ -2378,6 +2378,7 @@ static WmSite wmSites[4];
 static struct {
     uintptr_t cfa;
     void *volatile *slots;
+    uintptr_t *before;
 } wmFrames[WM_CALLS];
 static int wmTopCall;
 static int wmCalls;
@@ -2593,6 +2594,46 @@ static void wmAtOld(MutatorThread *self, int depth) {
     }
 }
 
+// Gives the frames new objects, as those they have may be old.
+static void wmRenew(void) {
+    scalanative_helix_on_stack_switch(); // no frame changes below a trap
+    for (int call = wmTopCall; call >= 0; call--) {
+        walkedFill(wmFrames[call].slots, 7u * (uint64_t)call,
+                   wmFrames[call].before);
+    }
+}
+
+// Young collections while the thread is in foreign code. They read no frame but
+// the top one: the trap is right below it.
+static void wmWaitInCollections(MutatorThread *self) {
+    // An array with a region of its own, which a young collection frees unless
+    // it comes across a reference to it
+    scalanative_helix_on_stack_switch(); // no frame changes below a trap
+    char *const array = (char *)scalanative_GC_alloc_array(
+        byteArrayRtti, (int32_t)(helixHeap.regionSize / 2 + 4096), 1);
+    memset(array + 32, 1, 64);
+    wmFrames[0].slots[1] = array;
+    wmFrames[0].slots[2] = array + 40;
+    wmFrames[0].before[1] = ~(uintptr_t)array;
+    const HelixRegion *const region =
+        &helixHeap.regions[HelixHeap_RegionIndex(&helixHeap, (uintptr_t)array)];
+    assert(HelixRegion_HasFlag(region, HELIX_REGION_FLAG_YOUNG_EAGER));
+    // They leave alone what is old.
+    for (int i = 0; i < 4 || self->wmOldFrom == UINTPTR_MAX; i++) {
+        assert(i < 100);
+        walkedGarbage(64000);
+        scalanative_GC_set_mutator_thread_state(
+            GC_MutatorThreadState_Unmanaged);
+        pthread_t collector;
+        assert(pthread_create(&collector, NULL, wmCollectorMain, NULL) == 0);
+        pthread_join(collector, NULL);
+        scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+    }
+    assert(HelixWm_IsArmed(self));
+    assert(self->wmTrap.at.sp == wmFrames[wmTopCall].cfa);
+    assert(atomic_load(&region->state) == HELIX_REGION_OLD);
+}
+
 NO_SANITIZE NOINLINE static void wmAt(int depth) {
     MutatorThread *const self = currentMutatorThread;
     HELIX_MANAGED_ENTRY(self);
@@ -2623,6 +2664,7 @@ NO_SANITIZE NOINLINE static void wmAt(int depth) {
         walkedGarbage(512000);
     } else if (depth == 50) {
         // The returns below heal what they return to.
+        wmRenew();
         wmBeginCollection(self, HELIX_WM_MOVE_YOUNG);
         wmForkInCollection(depth);
     } else if (depth == 250) {
@@ -2630,6 +2672,7 @@ NO_SANITIZE NOINLINE static void wmAt(int depth) {
         wmEndCollection();
         HelixCollector_CollectFullSTW(&helixHeap, true, false);
     } else if (depth == 300) {
+        wmRenew();
         wmBeginCollection(self, HELIX_WM_MOVE_YOUNG);
         // As for an exception that passes the trap
         scalanative_helix_on_stack_switch();
@@ -2649,6 +2692,8 @@ NO_SANITIZE NOINLINE static void wmAt(int depth) {
 #endif
         *word = returnAddress;
         wmEndCollection();
+    } else if (depth == 400) {
+        wmWaitInCollections(self);
     }
 }
 
@@ -2660,6 +2705,7 @@ static void wmEnter(int call, uintptr_t cfa, void *volatile *slots,
     wmTopCall = call;
     wmFrames[call].cfa = cfa;
     wmFrames[call].slots = slots;
+    wmFrames[call].before = before;
     if (call % 32 == 0) {
         walkedGarbage((size_t)1 << helixHeap.regionShift);
     }
