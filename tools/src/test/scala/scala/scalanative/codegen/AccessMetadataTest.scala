@@ -34,21 +34,25 @@ class AccessMetadataTest extends CodeGenSpec {
   private def touch(
       source: Map[String, String],
       setupConfig: NativeConfig => NativeConfig
-  ): (Seq[String], Map[String, String]) =
+  ): (Seq[String], Map[String, String]) = {
+    // Other modules only declare it
+    def isTouch(line: String): Boolean =
+      line.startsWith("define") && line.contains("touch")
     codegen("Main", source, setupConfig) {
       case (_, _, outfiles) =>
         val module = outfiles
           .map(p => new String(Files.readAllBytes(p), UTF_8))
-          .find(_.contains("touch"))
+          .find(_.linesIterator.exists(isTouch))
           .getOrElse(throw new AssertionError("Main.touch not found"))
         val lines = module.linesIterator.toVector
         val body = lines
-          .dropWhile(l => !(l.startsWith("define") && l.contains("touch")))
+          .dropWhile(!isTouch(_))
           .takeWhile(_ != "}")
         val Node = """(![0-9]+) = (?:distinct )?(!\{.*\})""".r
         val nodes = lines.collect { case Node(id, node) => id -> node }.toMap
         (body, nodes)
     }
+  }
 
   private def attached(inst: String, kind: String): Option[String] =
     s"""!$kind (![0-9]+)""".r.findFirstMatchIn(inst).map(_.group(1))

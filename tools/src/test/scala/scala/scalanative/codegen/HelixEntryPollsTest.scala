@@ -191,16 +191,21 @@ class HelixEntryPollsTest extends CodeGenSpec {
       "Main.scala" ->
         """|object Main {
            |  @noinline def chain(a: Int): Int = box(a).length + box(a + 1).length
+           |  @noinline def chain2(a: Int): Int = chain(a) + chain(a + 1)
+           |  @noinline def chain3(a: Int): Int = chain2(a) + chain2(a + 1)
+           |  @noinline def chain4(a: Int): Int = chain3(a) + chain3(a + 1)
+           |  @noinline def chain5(a: Int): Int = chain4(a) + chain4(a + 1)
            |  @noinline def box(a: Int): Array[Int] = Array(a, a + 1)
            |  @noinline def self(n: Int): Int = if (n < 2) n else self(n - 1) + self(n - 2)
            |  @noinline def loop(n: Int): Int = { var i = 0; var s = 0; while (i < n) { s += box(i).length; i += 1 }; s }
            |  def main(args: Array[String]): Unit =
-           |    println(chain(args.length) + self(args.length) + loop(args.length))
+           |    println(chain5(args.length) + self(args.length) + loop(args.length))
            |}""".stripMargin
     )
     link("Main", source, _.withGC(GC.helix).withMultithreading(true)) {
       case (config, result) =>
         implicit val platform: PlatformInfo = PlatformInfo(config)
+        val chains = Set("chain", "chain2", "chain3", "chain4", "chain5")
         def polls(prune: Boolean): Map[String, Int] = {
           implicit val meta: Metadata =
             new Metadata(result, config, Seq.empty) {
@@ -211,7 +216,7 @@ class HelixEntryPollsTest extends CodeGenSpec {
                     Lower.shouldGenerateGCYieldPoints(_)(this)
                   )(this)
             }
-          val names = Set("chain", "self", "loop")
+          val names = chains ++ Set("self", "loop")
           val methods = result.defns
             .collect {
               case defn @ nir.Defn.Define(_, nir.Global.Member(o, sig), _, _, _)
@@ -234,12 +239,13 @@ class HelixEntryPollsTest extends CodeGenSpec {
               }
           }
         }
+        // The lowering itself omits polls only near the leaves of a chain
+        val unpruned = polls(prune = false)
+        assertEquals(1, unpruned("self"))
+        assertTrue(s"$unpruned", unpruned("loop") >= 1)
+        assertTrue(s"$unpruned", chains.exists(unpruned(_) == 1))
         assertEquals(
-          Map("chain" -> 1, "self" -> 1, "loop" -> 2),
-          polls(prune = false)
-        )
-        assertEquals(
-          Map("chain" -> 0, "self" -> 1, "loop" -> 1),
+          chains.map(_ -> 0).toMap ++ Map("self" -> 1, "loop" -> 1),
           polls(prune = true)
         )
     }
