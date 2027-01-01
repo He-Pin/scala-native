@@ -498,7 +498,7 @@ bool HelixMemoryControl_ProbeLinuxCgroupMemAtRoots(
 bool HelixMemoryControl_RefreshLinuxCgroupMemAtRoots(
     struct HelixHeap *heap, const char *v2Root, const char *v2Rel,
     const char *v1MemRoot, const char *v1Rel, uint64_t nowNs);
-uint32_t HelixMemoryControl_ProbeLinuxCgroupCpuAtRoots(
+HELIX_COLD uint32_t HelixMemoryControl_ProbeLinuxCgroupCpuAtRoots(
     HelixMemoryController *mc, const char *v2Root, const char *v2Rel,
     const char *const *v1CpuRoots, size_t v1CpuRootCount, const char *v1Rel,
     int affinityProcs, bool *outHasBandwidthCap);

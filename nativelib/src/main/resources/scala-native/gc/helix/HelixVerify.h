@@ -105,9 +105,10 @@ void HelixVerify_CheckSTW(HelixHeap *heap, HelixVerifyPhase phase,
 // for process lifetime; set to NULL on pass when `outReason != NULL`) instead
 // of calling `abort()` when `abortOnFail == false` (used by Gate-A negative
 // injection checks). Runs regardless of `heap->verifyEnabled`.
-bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
-                            uint8_t csetTag, uint8_t pinDomainMask,
-                            bool abortOnFail, const char **outReason);
+HELIX_COLD bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
+                                       uint8_t csetTag, uint8_t pinDomainMask,
+                                       bool abortOnFail,
+                                       const char **outReason);
 
 // Independently snapshot t=0 roots (conservative stacks, registers, TLS,
 // customRoots, dynamic roots) inside Init-Old-Mark STW so Final-Mark Shadow

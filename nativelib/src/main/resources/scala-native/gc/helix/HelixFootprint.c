@@ -668,9 +668,8 @@ static void helixFmtBytes(HelixFmtBuf *b, int64_t v) {
     }
 }
 
-HELIX_INTERNAL size_t HelixFootprint_FormatSummary(char *outBuf,
-                                                   size_t outBufLen,
-                                                   bool includeExternalProbes) {
+HELIX_INTERNAL HELIX_COLD size_t HelixFootprint_FormatSummary(
+    char *outBuf, size_t outBufLen, bool includeExternalProbes) {
     if (outBuf != NULL && outBufLen > 0U) {
         outBuf[0] = '\0';
     }

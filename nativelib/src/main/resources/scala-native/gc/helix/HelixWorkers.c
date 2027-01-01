@@ -2316,6 +2316,7 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
     case HELIX_TASK_STW_FINAL_MARK_REGIONS:
     case HELIX_TASK_STW_YOUNG_DRAIN:
     case HELIX_TASK_STW_OLD_DRAIN_LVB:
+    case HELIX_TASK_STW_PRUNE_PINNED_F2A:
         return clampUsefulThreads(workUnits);
     case HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES: {
         // Post-Final-Mark pre-TAMS `allocBitmap &= liveBitmap` pruning across
@@ -2418,6 +2419,8 @@ static const char *helix_taskName(HelixWorkerTask task) {
         return "StwYoungDrain";
     case HELIX_TASK_STW_OLD_DRAIN_LVB:
         return "StwOldDrainLvb";
+    case HELIX_TASK_STW_PRUNE_PINNED_F2A:
+        return "StwPrunePinnedF2a";
     default:
         return "Other";
     }
@@ -2914,7 +2917,8 @@ void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
                                   task == HELIX_TASK_STW_FINAL_MARK_REGIONS ||
                                   task == HELIX_TASK_STW_YOUNG_DRAIN ||
                                   task == HELIX_TASK_STW_OLD_DRAIN_LVB ||
-                                  task == HELIX_TASK_STW_RELOCATE_ROOTS) &&
+                                  task == HELIX_TASK_STW_RELOCATE_ROOTS ||
+                                  task == HELIX_TASK_STW_PRUNE_PINNED_F2A) &&
                                  workUnits >= 4U);
             uint32_t effCpuMilli =
                 HelixMemoryControl_EffectiveCpuMilli(&heap->memCtrl);

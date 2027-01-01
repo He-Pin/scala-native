@@ -110,6 +110,18 @@
 #define HELIX_LOAD_BARRIER HELIX_LVB_SLOW_PATH
 #endif
 
+// Explicit cold-path codegen attribute (optimizes for size and places cold
+// diagnostic, lifecycle, and Full-STW functions in `.text.unlikely` away from
+// hot mutator and barrier instruction-cache lines). Never combine with
+// `inline`.
+#ifndef HELIX_COLD
+#if defined(__GNUC__) || defined(__clang__)
+#define HELIX_COLD __attribute__((cold))
+#else
+#define HELIX_COLD
+#endif
+#endif
+
 // Explicit cold-path audit annotation consumed by Static Gate 7
 // (`scripts/check-helix-calls.py`) to mark verified non-fast-path slow/timeout
 // helpers reachable from barrier/state-switch/STW-coordinator roots.

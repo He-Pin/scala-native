@@ -160,6 +160,24 @@ private[scalanative] object HelixBarriers {
     nir.Val.Global(GCHelixSatbWideFastName, nir.Type.Ptr)
   val GCHelixCardFastName = Extern("scalanative_GC_helix_card_fast")
   val GCHelixCardFast = nir.Val.Global(GCHelixCardFastName, nir.Type.Ptr)
+  val GCHelixLoadRefCompressedColdName =
+    Extern("scalanative_GC_helix_load_ref_compressed_cold")
+  val GCHelixLoadRefCompressedColdSig =
+    nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Ptr)
+
+  /** Its signature in this build, see `helixLoadBarrierSig`. */
+  def helixLoadRefCompressedColdSig(implicit meta: Metadata): nir.Type.Function =
+    if (HelixStatepointGate.isPreciseStatepointMode(meta))
+      GCHelixLoadRefCompressedColdSig.copy(ret = nir.Rt.Object)
+    else GCHelixLoadRefCompressedColdSig
+  val GCHelixLoadRefCompressedCold =
+    nir.Val.Global(GCHelixLoadRefCompressedColdName, nir.Type.Ptr)
+  val GCHelixStoreRefCompressedColdName =
+    Extern("scalanative_GC_helix_store_ref_compressed_cold")
+  val GCHelixStoreRefCompressedColdSig =
+    nir.Type.Function(Seq(nir.Type.Ptr, nir.Type.Ptr), nir.Type.Unit)
+  val GCHelixStoreRefCompressedCold =
+    nir.Val.Global(GCHelixStoreRefCompressedColdName, nir.Type.Ptr)
 
   val GCHelixCompressOffheapName = Extern("scalanative_GC_helix_compress_offheap")
   val GCHelixCompressOffheapSig =
@@ -555,6 +573,14 @@ private[scalanative] object HelixBarriers {
       noInlineExternDecl(GCHelixSatbBarrierWideName, GCHelixSatbBarrierSig),
       noInlineExternDecl(GCHelixSatbWideFastName, GCHelixSatbBarrierSig),
       noInlineExternDecl(GCHelixCardFastName, GCHelixSatbBarrierSig),
+      noInlineExternDecl(
+        GCHelixLoadRefCompressedColdName,
+        helixLoadRefCompressedColdSig
+      ),
+      noInlineExternDecl(
+        GCHelixStoreRefCompressedColdName,
+        GCHelixStoreRefCompressedColdSig
+      ),
       noInlineExternDecl(GCHelixCompressOffheapName, GCHelixCompressOffheapSig),
       noInlineExternDecl(
         GCHelixDecompressOffheapName,

@@ -430,6 +430,8 @@ void test_pr5792_alignment_workstack_and_recoverable_oom(void);
 void test_lazy_slice_zeroing_and_pinned_young_tenuring(void);
 void test_intragroup_pinned_old_region_updates_peer_refs(void);
 void test_concurrent_weak_reference_processing(void);
+void test_late_weak_reference_copy(void);
+void test_tenuring_pinned_region_keeps_cards(void);
 void test_header_identity_hash_and_active_copy_region_packing(void);
 void test_adaptive_young_pacing_and_lvb_mid_path(void);
 void test_v6_fast_alloc_layout_and_exact_metrics(void);
@@ -630,5 +632,6 @@ void test_post_old_relief_softmax_reanchor_and_fresh_young_grow(void);
 void test_per_age_survivor_retention_guard_and_backoff(void);
 void test_micro_young_stw_fastpath_and_ultra_ephemeral_runway(void);
 void test_uncompacted_pinned_eden_surv_and_immutable_raw_ptr_cache(void);
+void test_promotion_clean_cards_and_parallel_f2a_prune(void);
 
 #endif // HELIX_TEST_COMMON_H

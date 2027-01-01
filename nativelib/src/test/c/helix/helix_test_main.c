@@ -44,6 +44,10 @@ static const HelixTestEntry kHelixTests[] = {
     // Concurrency suite (Tests 17-36)
     {"concurrency", "test_concurrent_weak_reference_processing",
      test_concurrent_weak_reference_processing},
+    {"concurrency", "test_late_weak_reference_copy",
+     test_late_weak_reference_copy},
+    {"concurrency", "test_tenuring_pinned_region_keeps_cards",
+     test_tenuring_pinned_region_keeps_cards},
     {"concurrency", "test_header_identity_hash_and_active_copy_region_packing",
      test_header_identity_hash_and_active_copy_region_packing},
     {"concurrency", "test_adaptive_young_pacing_and_lvb_mid_path",
@@ -475,6 +479,8 @@ static const HelixTestEntry kHelixTests[] = {
     {"verify_policy",
      "test_uncompacted_pinned_eden_surv_and_immutable_raw_ptr_cache",
      test_uncompacted_pinned_eden_surv_and_immutable_raw_ptr_cache},
+    {"verify_policy", "test_promotion_clean_cards_and_parallel_f2a_prune",
+     test_promotion_clean_cards_and_parallel_f2a_prune},
     // Leaves the pacing with other survival rates, so it runs last.
     {"concurrency", "test_young_edge_queue_abort_and_shared_targets",
      test_young_edge_queue_abort_and_shared_targets},

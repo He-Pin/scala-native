@@ -20,6 +20,14 @@
 #endif
 #endif
 
+#ifndef HELIX_COLD
+#if defined(__GNUC__) || defined(__clang__)
+#define HELIX_COLD __attribute__((cold))
+#else
+#define HELIX_COLD
+#endif
+#endif
+
 // =============================================================================
 // Helix GC Native Memory Footprint Accounting (Zero Hot-Path Overhead)
 // =============================================================================
@@ -467,9 +475,8 @@ HelixHeap_ReadGlobalFootprintCore(HelixHeapFootprintCore *outCore);
 HELIX_INTERNAL bool HelixFootprint_GetSummary(int64_t *outFields,
                                               size_t fieldCount,
                                               bool includeExternalProbes);
-HELIX_INTERNAL size_t HelixFootprint_FormatSummary(char *outBuf,
-                                                   size_t outBufLen,
-                                                   bool includeExternalProbes);
+HELIX_INTERNAL HELIX_COLD size_t HelixFootprint_FormatSummary(
+    char *outBuf, size_t outBufLen, bool includeExternalProbes);
 HELIX_INTERNAL void HelixFootprint_MaybePrintOnExit(void);
 HELIX_INTERNAL bool HelixFootprint_HasPendingExitPrint(void);
 HELIX_INTERNAL void HelixFootprint_ResetExitPrintLatch(void);

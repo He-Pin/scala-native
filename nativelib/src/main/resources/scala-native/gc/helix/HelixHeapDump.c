@@ -925,9 +925,9 @@ static void hprofWalkAnchorRange(HelixHeap *heap, uint32_t rIdx, uintptr_t base,
     }
 }
 
-static void hprofWalkRegionObjects(HelixHeap *heap, uint32_t rIdx,
-                                   bool useLivePreTams, HprofObjVisitFn cb,
-                                   void *ctx) {
+static HELIX_COLD void hprofWalkRegionObjects(HelixHeap *heap, uint32_t rIdx,
+                                              bool useLivePreTams,
+                                              HprofObjVisitFn cb, void *ctx) {
     HelixRegion *r = &heap->regions[rIdx];
     HelixRegionState st =
         (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
@@ -1762,8 +1762,8 @@ static void hprofEmitInstance(HprofObjEmitCtx *ctx, Object *obj,
     }
 }
 
-static bool hprofEmitObjectCb(Object *obj, uintptr_t header, uint32_t rIdx,
-                              void *rawCtx) {
+static HELIX_COLD bool hprofEmitObjectCb(Object *obj, uintptr_t header,
+                                         uint32_t rIdx, void *rawCtx) {
     (void)rIdx;
     HprofObjEmitCtx *ctx = (HprofObjEmitCtx *)rawCtx;
     if (ctx->w->failed) {
@@ -2004,8 +2004,8 @@ static bool hprofStreamUnderSTW(HelixHeap *heap, HprofSink sink, uint32_t flags,
     return !w.failed;
 }
 
-static bool hprofWriteBody(HelixHeap *heap, const char *path, uint32_t flags,
-                           bool callerManaged) {
+static HELIX_COLD bool hprofWriteBody(HelixHeap *heap, const char *path,
+                                      uint32_t flags, bool callerManaged) {
     // Allocate scratch buffers and open output file OUTSIDE gcCycleLock / STW
     // so slow I/O or allocator calls never block concurrent safepoints.
     HprofScratch *scratch = (HprofScratch *)HelixFootprint_Calloc(

@@ -104,8 +104,12 @@ class GCPollMemoryEffectsTest extends CodeGenSpec {
         """|final class Node(var next: Node)
            |object Main {
            |  @noinline def skip(n: Node): Node = n.next.next
-           |  def main(args: Array[String]): Unit =
+           |  @noinline def fail(n: Node): Nothing =
+           |    throw new RuntimeException(String.valueOf(n.next))
+           |  def main(args: Array[String]): Unit = {
            |    println(skip(new Node(new Node(null))))
+           |    if (args.length == 7) fail(new Node(new Node(null)))
+           |  }
            |}""".stripMargin
     )
     codegen(
@@ -140,6 +144,16 @@ class GCPollMemoryEffectsTest extends CodeGenSpec {
             a.contains("memory(inaccessiblemem: readwrite)") ||
               a.contains("inaccessiblememonly")
           )
+          assertTrue(a, a.contains("nounwind") && a.contains("willreturn"))
+        }
+        // Loads the reference itself, so it has to stay behind earlier stores
+        val coldLoads = attributesOf(l =>
+          l.startsWith("declare") &&
+            l.contains("@scalanative_GC_helix_load_ref_compressed_cold(")
+        )
+        assertTrue("no cold load found", coldLoads.nonEmpty)
+        for (a <- coldLoads) {
+          assertFalse(a, a.contains("inaccessiblemem"))
           assertTrue(a, a.contains("nounwind") && a.contains("willreturn"))
         }
         // LLVM ignores them at a call of another type than the declaration

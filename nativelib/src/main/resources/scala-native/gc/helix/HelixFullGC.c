@@ -600,9 +600,9 @@ static void propagateSuperRegionPinsSTW(HelixHeap *heap, uint32_t committed) {
     }
 }
 
-static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
-                                 bool clearSoftRefs, uint32_t minRegionsNeeded,
-                                 bool isOomRecovery) {
+static HELIX_COLD bool
+collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator, bool clearSoftRefs,
+                     uint32_t minRegionsNeeded, bool isOomRecovery) {
     // Map liveBitmap/oldDeltaCards and spawn full-core chasing workers BEFORE
     // acquiring STW so first-time mmap/pthread_create never inflate STW pauses.
     HelixHeap_EnsureOldMetadata(heap);

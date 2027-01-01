@@ -139,6 +139,7 @@ private[llvm] final class HelixLLVMCodeGen(
       mn == "scalanative_GC_helix_satb_barrier_wide" ||
       mn == "scalanative_GC_helix_satb_wide_fast" ||
       mn == "scalanative_GC_helix_card_fast" ||
+      mn == "scalanative_GC_helix_store_ref_compressed_cold" ||
       mn == "scalanative_GC_helix_pin" ||
       mn == "scalanative_GC_helix_register_raw_ptr_owner" ||
       mn == "scalanative_GC_helix_yield_slow"
@@ -152,6 +153,8 @@ private[llvm] final class HelixLLVMCodeGen(
 
   private def isLvbSlowPathSymbol(mn: String): Boolean =
     isLoadBarrierSymbol(mn) ||
+      // Reads the slot, so it is no `isLoadBarrierSymbol`
+      mn == "scalanative_GC_helix_load_ref_compressed_cold" ||
       mn == "scalanative_GC_helix_weak_ref_get" ||
       mn == "scalanative_GC_helix_weak_ref_refers_to"
 

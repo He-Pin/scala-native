@@ -109,10 +109,14 @@ SWITCH_STATE_AND_BARRIER_FAST_ROOTS = [
     "scalanative_GC_helix_load_barrier",
     "scalanative_GC_helix_load_barrier_wide_fast",
     "scalanative_GC_helix_load_barrier_wide",
+    "scalanative_GC_helix_load_ref_compressed_cold",
     # Called from inline assembly on x86-64, which hides the call.
     "helixLoadBarrierEvacSlow",
     "scalanative_GC_helix_satb_barrier",
+    "scalanative_GC_helix_satb_fast",
     "scalanative_GC_helix_satb_barrier_wide",
+    "scalanative_GC_helix_satb_wide_fast",
+    "scalanative_GC_helix_card_fast",
     "scalanative_GC_helix_pin",
     "scalanative_GC_helix_pin_raw_ptr",
 ]

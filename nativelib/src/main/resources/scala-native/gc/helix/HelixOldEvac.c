@@ -3912,9 +3912,13 @@ final_mark_in_stw:;
                 if (atomic_load_explicit(
                         (_Atomic(uint8_t) *)&heap->csetTable[rIdx],
                         memory_order_relaxed) == HELIX_CSET_OLD) {
+                    // An Unmanaged thread pins first and reads the table after
+                    // that, so the table has to change before the pins are
+                    // read here.
                     atomic_store_explicit(
                         (_Atomic(uint8_t) *)&heap->csetTable[rIdx],
-                        HELIX_CSET_NONE, memory_order_release);
+                        HELIX_CSET_NONE, memory_order_seq_cst);
+                    atomic_thread_fence(memory_order_seq_cst);
                     if (!HelixRegion_IsPinnedForDomain(
                             &heap->regions[rIdx], HELIX_CYCLE_PIN_OLD_GROUP)) {
                         heap->oldReclaimIds[deferredGroupReclaim++] = rIdx;

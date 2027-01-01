@@ -12934,19 +12934,20 @@ class HelixLoweringTest extends CodeGenSpec {
         chainEvacLoads
       )
 
-      // 4. Cold neverReturns method (`failWithBox`) uses compact 1-call load_barrier_fast
+      // 4. Cold neverReturns method (`failWithBox`) uses compact 1-call cold ref load
       val failOrig = findDefnByName(origGenerated, "failWithBox")
       val failLow = findDefnByName(loweredDefns, "failWithBox")
       HelixBarrierVerifier.verify(failLow, failOrig.insts, failLow.insts)
-      val failFastBarrierCalls = failLow.insts.count {
+      val failCompactLoadCalls = failLow.insts.count {
         case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _)
-            if g == HelixBarriers.GCHelixLoadBarrierFastName =>
+            if g == HelixBarriers.GCHelixLoadRefCompressedColdName ||
+              g == HelixBarriers.GCHelixLoadBarrierFastName =>
           true
         case _ => false
       }
       assertTrue(
-        s"failWithBox (neverReturns) should use compact scalanative_GC_helix_load_barrier_fast, got $failFastBarrierCalls",
-        failFastBarrierCalls >= 1
+        s"failWithBox (neverReturns) should use compact scalanative_GC_helix_load_ref_compressed_cold / load_barrier_fast, got $failCompactLoadCalls",
+        failCompactLoadCalls >= 1
       )
 
       // 5. Non-module direct Object-subclass constructor (`WideRecord.<init>`)
@@ -13460,6 +13461,214 @@ class HelixLoweringTest extends CodeGenSpec {
           "BoxedPtr RTTI must set SingleRawPtrAt0",
           (ptrFlags & RuntimeTypeInformation.Flags.SingleRawPtrAt0) != 0
         )
+      }
+    }
+  }
+
+  @Test def helixColdLazyInitAndCompactCompressedRefHelpers(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """import scala.scalanative.unsafe._
+          |
+          |final class ColdBox(var a: AnyRef, var b: AnyRef)
+          |
+          |final class LazyHost(seed: ColdBox, extra: AnyRef) {
+          |  lazy val simpleLazy: ColdBox = {
+          |    val cur = seed.a
+          |    seed.b = cur
+          |    new ColdBox(cur, extra)
+          |  }
+          |
+          |  lazy val loopingLazy: Int = {
+          |    var i = 0
+          |    var acc = 0
+          |    while (i < 64) {
+          |      val x = seed.a
+          |      if (x != null) acc += 1
+          |      i += 1
+          |    }
+          |    acc
+          |  }
+          |}
+          |
+          |object Main {
+          |  @noinline def failWithStore(b: ColdBox, v: AnyRef): Nothing = {
+          |    b.a = v
+          |    val cur = b.b
+          |    throw new RuntimeException(String.valueOf(cur))
+          |  }
+          |
+          |  @noinline def failWithBoxedPtrStore(b: ColdBox, p: Ptr[Byte]): Nothing = {
+          |    b.a = p
+          |    throw new RuntimeException("ptr")
+          |  }
+          |
+          |  def main(args: Array[String]): Unit = {
+          |    val b = new ColdBox(args, new Object)
+          |    val h = new LazyHost(b, new Object)
+          |    println(h.simpleLazy.b)
+          |    println(h.loopingLazy)
+          |    if (args.length == 777) failWithStore(b, new Object)
+          |    if (args.length == 888) {
+          |      val p = stackalloc[Byte](8)
+          |      failWithBoxedPtrStore(b, p)
+          |    }
+          |  }
+          |}
+          |""".stripMargin
+    )
+
+    optimize(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withBaseName("Main")
+        .withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withGarbageCollectorConfig(_.withCompressedReferences(true))
+    ) { (config, optimized) =>
+      import scala.concurrent.Await
+      import scala.concurrent.ExecutionContext.Implicits.global
+      import scala.concurrent.duration._
+      val proxies =
+        GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+      implicit val platform: PlatformInfo = PlatformInfo(config)
+      implicit val metadata: Metadata =
+        new Metadata(optimized, config, proxies)
+      implicit val logger: build.Logger = config.logger
+
+      val origGenerated = Generate(
+        build.ScalaNative.encodedMainClass(config),
+        optimized.defns ++ proxies
+      )
+      val loweredDefns =
+        Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
+
+      def findDefn(
+          defns: Seq[nir.Defn],
+          pred: nir.Defn.Define => Boolean
+      ): nir.Defn.Define =
+        defns
+          .collectFirst { case d: nir.Defn.Define if pred(d) => d }
+          .getOrElse(sys.error("Missing expected defn"))
+
+      // 1. Cold neverReturns method emits compact 1-call compressed load & store helpers
+      val failOrig =
+        findDefn(origGenerated, _.name.show.contains("failWithStore"))
+      val failLow =
+        findDefn(loweredDefns, _.name.show.contains("failWithStore"))
+      HelixBarrierVerifier.verify(failLow, failOrig.insts, failLow.insts)
+      val coldLoadCalls = failLow.insts.count {
+        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _)
+            if g == HelixBarriers.GCHelixLoadRefCompressedColdName =>
+          true
+        case _ => false
+      }
+      val coldStoreCalls = failLow.insts.count {
+        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _)
+            if g == HelixBarriers.GCHelixStoreRefCompressedColdName =>
+          true
+        case _ => false
+      }
+      assertTrue(
+        s"failWithStore should emit 1-call scalanative_GC_helix_load_ref_compressed_cold, got $coldLoadCalls",
+        coldLoadCalls >= 1
+      )
+      assertTrue(
+        s"failWithStore should emit 1-call scalanative_GC_helix_store_ref_compressed_cold, got $coldStoreCalls",
+        coldStoreCalls >= 1
+      )
+
+      // 2. BoxedPtr stored via 1-call cold store helper retains V5 owner registration
+      //    and stripping register_raw_ptr_owner must fail HelixBarrierVerifier V5.
+      val bpOrig =
+        findDefn(origGenerated, _.name.show.contains("failWithBoxedPtrStore"))
+      val bpLow =
+        findDefn(loweredDefns, _.name.show.contains("failWithBoxedPtrStore"))
+      HelixBarrierVerifier.verify(bpLow, bpOrig.insts, bpLow.insts)
+      val bpColdStores = bpLow.insts.count {
+        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _)
+            if g == HelixBarriers.GCHelixStoreRefCompressedColdName =>
+          true
+        case _ => false
+      }
+      assertTrue(
+        s"failWithBoxedPtrStore should emit cold compressed store helper, got $bpColdStores",
+        bpColdStores >= 1
+      )
+      val strippedReg = bpLow.insts.filterNot {
+        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _)
+            if g == HelixBarriers.GCHelixRegisterRawPtrOwnerName =>
+          true
+        case _ => false
+      }
+      val exV5 = assertThrows(
+        classOf[HelixBarrierVerificationException],
+        () => HelixBarrierVerifier.verify(bpLow, bpOrig.insts, strippedReg)
+      )
+      assertEquals(
+        "Stripping register_raw_ptr_owner before cold store must fail V5",
+        "V5",
+        exV5.rule
+      )
+
+      // 3. Lazy-val initializer classification:
+      //    - `simpleLazy` outer CAS retry loop is stripped by `computeHotLoopBlocks`
+      //      so its body uses cold compact compressed load/store helpers.
+      //    - `loopingLazy` preserves its nested user compute loop as hot.
+      val lazyDefns = origGenerated.collect {
+        case d: nir.Defn.Define
+            if d.name.sig.isMethod && AllocationFastPath.isLazyInitSig(
+              d.name.sig
+            ) =>
+          d
+      }
+      val simpleLazyOpt = lazyDefns.find(_.name.show.contains("simpleLazy"))
+      val loopingLazyOpt = lazyDefns.find(_.name.show.contains("loopingLazy"))
+      assertTrue(
+        "Expected standalone simpleLazy initializer defn",
+        simpleLazyOpt.isDefined
+      )
+      assertTrue(
+        "Expected standalone loopingLazy initializer defn",
+        loopingLazyOpt.isDefined
+      )
+      simpleLazyOpt.foreach { sOrig =>
+        val hotBlocks = AllocationFastPath.computeHotLoopBlocks(
+          sOrig,
+          nir.ControlFlow.Graph(sOrig.insts)
+        )
+        assertEquals(
+          s"simpleLazy (${sOrig.name.show}) outer CAS/wait retry loop must not be classified as a hot loop",
+          0,
+          hotBlocks.size
+        )
+        val sLow = findDefn(loweredDefns, _.name == sOrig.name)
+        HelixBarrierVerifier.verify(sLow, sOrig.insts, sLow.insts)
+        val sColdHelpers = sLow.insts.count {
+          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _)
+              if g == HelixBarriers.GCHelixLoadRefCompressedColdName ||
+                g == HelixBarriers.GCHelixStoreRefCompressedColdName =>
+            true
+          case _ => false
+        }
+        assertTrue(
+          s"simpleLazy (${sOrig.name.show}) should emit compact cold compressed ref helpers, got $sColdHelpers",
+          sColdHelpers >= 1
+        )
+      }
+      loopingLazyOpt.foreach { lOrig =>
+        val hotBlocks = AllocationFastPath.computeHotLoopBlocks(
+          lOrig,
+          nir.ControlFlow.Graph(lOrig.insts)
+        )
+        assertTrue(
+          s"loopingLazy (${lOrig.name.show}) must preserve its nested user compute loop as hot (got ${hotBlocks.size})",
+          hotBlocks.nonEmpty
+        )
+        val lLow = findDefn(loweredDefns, _.name == lOrig.name)
+        HelixBarrierVerifier.verify(lLow, lOrig.insts, lLow.insts)
       }
     }
   }

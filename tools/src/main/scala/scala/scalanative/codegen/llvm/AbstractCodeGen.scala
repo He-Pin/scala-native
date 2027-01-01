@@ -528,6 +528,25 @@ private[codegen] abstract class AbstractCodeGen(
     case _ => false
   }
 
+  private def hasHotBackwardBranch(
+      defn: nir.Defn,
+      insts: Seq[nir.Inst]
+  ): Boolean = {
+    if (!hasBackwardBranch(insts)) return false
+    defn match {
+      case d: nir.Defn.Define =>
+        d.name match {
+          case nir.Global.Member(_, sig)
+              if AllocationFastPath.isLazyInitSig(sig) =>
+            AllocationFastPath
+              .computeHotLoopBlocks(d, nir.ControlFlow.Graph(insts))
+              .nonEmpty
+          case _ => true
+        }
+      case _ => true
+    }
+  }
+
   private def hasBackwardBranch(insts: Seq[nir.Inst]): Boolean = {
     val seen = mutable.LongMap.empty[Unit]
     val it = insts.iterator
@@ -1556,7 +1575,7 @@ private[codegen] abstract class AbstractCodeGen(
             platform.useHelixGCBarriers && config.optimize &&
             attrs.opt != nir.Attr.NoOpt &&
             (HelixColdOutliner.isColdOutlinedName(name) ||
-            (isOneShotInitDefn(name) && !hasBackwardBranch(insts)))
+            (isOneShotInitDefn(name) && !hasHotBackwardBranch(defn, insts)))
         ),
         // Only with landing pads, or the unwinder calls it in every frame;
         // under ThreadSanitizer on Unix, LLVM's TSan pass rewrites calls in

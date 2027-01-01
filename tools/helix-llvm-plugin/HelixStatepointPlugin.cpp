@@ -127,6 +127,10 @@ static bool isKnownSafepointFreeName(StringRef Name) {
   if (Name.starts_with("scalanative_GC_helix_satb_")) return true;
   if (Name.starts_with("scalanative_GC_helix_card_")) return true;
   if (Name.starts_with("scalanative_GC_helix_weak_ref_")) return true;
+  if (Name == "scalanative_GC_helix_load_ref_compressed_cold" ||
+      Name == "scalanative_GC_helix_store_ref_compressed_cold") {
+    return true;
+  }
   if (Name.starts_with("scalanative_atomic_")) return true;
   // Offheap compressed-reference table lookups never poll or collect; they are
   // also the only calls inside the late compressed-reference helpers below.

@@ -16,6 +16,14 @@
 #endif
 #endif
 
+#ifndef HELIX_COLD
+#if defined(__GNUC__) || defined(__clang__)
+#define HELIX_COLD __attribute__((cold))
+#else
+#define HELIX_COLD
+#endif
+#endif
+
 typedef enum HelixTraceConcPhase {
     HELIX_TRACE_CONC_OLD_MARK = 1,
     HELIX_TRACE_CONC_OLD_EVAC = 2,

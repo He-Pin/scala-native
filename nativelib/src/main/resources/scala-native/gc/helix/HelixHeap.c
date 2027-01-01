@@ -2114,7 +2114,8 @@ static uint32_t freeBitmapFindRunLocked(const HelixHeap *heap,
     return freeBitmapFindRunSlotLocked(heap, committed, span, -1);
 }
 
-void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
+HELIX_COLD void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize,
+                               size_t maxHeapSize) {
     memset(heap, 0, sizeof(HelixHeap));
     const HelixBackingStore *store = HelixBackingStore_GetDefault();
     if (store == NULL || store->reserve == NULL) {
@@ -3103,7 +3104,7 @@ NOINLINE void HelixHeap_FlushDiagnosticsOnExit(void) {
 #endif
 }
 
-void HelixHeap_Shutdown(HelixHeap *heap) {
+HELIX_COLD void HelixHeap_Shutdown(HelixHeap *heap) {
     if (!heap->initialized)
         return;
 
@@ -3562,7 +3563,7 @@ HelixHeap_ReadGlobalFootprintCore(HelixHeapFootprintCore *outCore) {
     }
 }
 
-void HelixHeap_AfterForkChild(HelixHeap *heap) {
+HELIX_COLD void HelixHeap_AfterForkChild(HelixHeap *heap) {
     // Only the fork-calling mutator thread survives in the child process;
     // reset all locks and mark background coordinator & workers unspawned so
     // any subsequent GC in the child spawns fresh threads cleanly.
