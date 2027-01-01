@@ -24668,7 +24668,9 @@ static NOINLINE void test158ScrubStack(void) {
 static void test158WaitForBgYoungGc(uint64_t prevYc) {
     HelixHeap_RequestAsyncGC(&helixHeap, true, false);
     uint64_t deadlineNs = Time_current_nanos() + 10000000000ULL;
-    for (int spin = 0; spin < 500000; spin++) {
+    // Only the deadline ends the wait: a count of spins passes before the
+    // background thread has run once on a busy machine.
+    for (unsigned spin = 0;; spin++) {
         scalanative_GC_yield();
         if (atomic_load_explicit(&helixHeap.youngGcCount,
                                  memory_order_acquire) > prevYc &&
@@ -24676,10 +24678,10 @@ static void test158WaitForBgYoungGc(uint64_t prevYc) {
                                   memory_order_acquire)) {
             return;
         }
-        if ((spin & 63) == 63) {
+        if ((spin & 63U) == 63U) {
             HelixHeap_RequestAsyncGC(&helixHeap, true, false);
             Helix_MicroYield();
-            if (spin >= 4096 && Time_current_nanos() >= deadlineNs) {
+            if (Time_current_nanos() >= deadlineNs) {
                 break;
             }
         }
