@@ -753,6 +753,28 @@ Object *HelixCollector_EvacuateObjectVerifiedEx(HelixHeap *heap, Object *obj,
                               NULL, false, true, NULL);
 }
 
+void helix_stopToScanStacks(HelixHeap *heap, bool callerIsMutator) {
+#if defined(HELIX_WM_SUPPORTED)
+    if (HelixWm_IsEnabled()) {
+        bool switched = helix_enterUnmanagedForGcWork(callerIsMutator);
+        HelixWm_SurveyAll(heap, /*again=*/true);
+        helix_leaveUnmanagedForGcWork(switched);
+        HelixSynchronizer_AcquireBlocking(callerIsMutator);
+        if (!HelixRoots_ArmDeepStacksSTW(heap)) {
+            return;
+        }
+        // Two short pauses instead of one that reads deep stacks
+        HelixSynchronizer_Release(callerIsMutator);
+        switched = helix_enterUnmanagedForGcWork(callerIsMutator);
+        HelixWm_SurveyAll(heap, /*again=*/false);
+        helix_leaveUnmanagedForGcWork(switched);
+    }
+#else
+    (void)heap;
+#endif
+    HelixSynchronizer_AcquireBlocking(callerIsMutator);
+}
+
 void helix_acquireGcCycleLock(HelixHeap *heap, bool callerIsMutator) {
     if (!callerIsMutator) {
         mutex_lock(&heap->gcCycleLock);

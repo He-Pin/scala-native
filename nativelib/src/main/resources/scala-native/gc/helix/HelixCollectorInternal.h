@@ -1143,6 +1143,10 @@ HELIX_INTERNAL Object *helix_evacuateObjectImpl(
     bool verifiedObjectStart, bool *outWonCopy);
 HELIX_INTERNAL void helix_acquireGcCycleLock(HelixHeap *heap,
                                              bool callerIsMutator);
+// Stops the program for a pause that scans the stacks. May read deep frames
+// before, and stop it for a moment to be able to.
+HELIX_INTERNAL void helix_stopToScanStacks(HelixHeap *heap,
+                                           bool callerIsMutator);
 HELIX_INTERNAL void helix_waitYoungGcIdle(HelixHeap *heap, bool callerIsMutator)
     HELIX_EXCLUDES(heap->bgLock);
 HELIX_INTERNAL void helix_waitBgProgressSlice(HelixHeap *heap, uint64_t waitNs);

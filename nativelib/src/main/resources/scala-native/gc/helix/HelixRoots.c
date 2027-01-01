@@ -796,8 +796,26 @@ static void helixPinExactRoot(HelixRootScanCtx *ctx, HelixRegion *r,
 }
 
 #if defined(HELIX_WM_SUPPORTED)
-// Reads the words of the frames that are left to HelixWm_HealPending which keep
-// objects where they are.
+// Whether this scan can leave the frames below a trap for after the pause.
+static bool helixMayDeferFrames(const HelixRootScanCtx *ctx) {
+    if (g_smPinPrecise) {
+        return false;
+    }
+    switch (ctx->filter) {
+    case HELIX_ROOT_FILTER_YOUNG_ONLY:
+        return ctx->useYoungBits && ctx->preciseOut != NULL && ctx->pinRegions;
+    case HELIX_ROOT_FILTER_OLD_GROUP:
+        return ctx->onRoot == NULL && ctx->preciseOut != NULL &&
+               ctx->pinRegions;
+    case HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG:
+        return ctx->rawYoungStack != NULL && ctx->deferAllOldMarkRoots;
+    default:
+        return false;
+    }
+}
+
+// Reads the words of the frames that are left for after the pause which keep
+// objects where they are, or which could change until then.
 NO_SANITIZE static void helixVisitSpecialWords(HelixRootScanCtx *ctx,
                                                const MutatorThread *thread) {
     HelixHeap *const heap = ctx->heap;
@@ -811,16 +829,19 @@ NO_SANITIZE static void helixVisitSpecialWords(HelixRootScanCtx *ctx,
             continue;
         }
         const uint32_t region = (uint32_t)(offset >> heap->regionShift);
-        if (((ctx->youngBits[region >> 6] >> (region & 63u)) & 1ULL) == 0ULL) {
+        if (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
+            ((ctx->youngBits[region >> 6] >> (region & 63u)) & 1ULL) == 0ULL) {
             continue;
         }
         if ((special & HELIX_WM_SPECIAL_BOX) == 0) {
             helixStatepointNoteSlot(heap, slot, true, NULL, ctx);
             continue;
         }
+        if (!ctx->pinRegions) {
+            continue; // the box is read later, with the other references
+        }
         HelixRegion *const r = &heap->regions[region];
-        if (ctx->onRoot == NULL &&
-            !HelixRegion_IsInactiveState((HelixRegionState)atomic_load_explicit(
+        if (!HelixRegion_IsInactiveState((HelixRegionState)atomic_load_explicit(
                 &r->state, memory_order_relaxed))) {
             helixPinRawPtrRootTarget(ctx, r, word);
         }
@@ -1269,10 +1290,13 @@ NO_SANITIZE static void helixWalkManagedFrames(HelixRootScanCtx *ctx,
     const bool youngOnly = ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
                            ctx->useYoungBits && !g_smPinPrecise &&
                            ctx->preciseOut != NULL && ctx->pinRegions;
+#if defined(HELIX_WM_SUPPORTED)
+    const bool mayDefer = helixMayDeferFrames(ctx);
+#endif
     span->start = span->end = at.sp;
     for (;;) {
 #if defined(HELIX_WM_SUPPORTED)
-        if (youngOnly && HelixWm_IsArmed(thread) && thread->wmSurveyed &&
+        if (mayDefer && HelixWm_IsArmed(thread) && thread->wmSurveyed &&
             at.retSlot == thread->wmTrap.at.retSlot &&
             thread->wmSpanEnd <= limit) {
             helixVisitSpecialWords(ctx, thread);

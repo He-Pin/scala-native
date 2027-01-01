@@ -22,16 +22,18 @@ bool HelixPreciseRootList_Append(HelixPreciseRootList *list,
 // Concurrent stack scanning, opt-in with GC_HELIX_STACK_WATERMARK=1 (2 does it
 // for shallow stacks as well, for tests).
 //
-// A young pause scans only the frames at the top of a deep stack. The return
-// address into the first of the others is replaced by that of a handler, the
-// trap. As long as the trap is in place none of those frames has run, so they
-// can be read and written outside pauses:
+// A pause scans only the frames at the top of a deep stack. The return address
+// into the first of the others is replaced by that of a handler, the trap. As
+// long as the trap is in place none of those frames has run, so they can be
+// read and written outside pauses:
 // - Before the pause they are surveyed. Nearly all of their references need
 //   nothing in the pause. The others are remembered as specials: the pause has
 //   to read them, as it keeps the object there where it is.
 // - After the pause they are healed: each reference to an object that the
-//   collection moves gets the new address. Workers do it, or the thread itself
-//   when it returns to such a frame. The collection can't finish before.
+//   collection moves gets the new address. When old marking begins they are
+//   only read, as what they refer to is alive. The collector does it, or the
+//   thread itself when it returns to such a frame. The next phase of the
+//   collection can't begin before.
 // When the trap is taken, the handler heals the next frames and puts a trap
 // below them.
 //
@@ -77,12 +79,12 @@ void HelixWm_Validate(HelixMutatorThread *thread, uintptr_t stackTop);
 // Sets the trap some frames below the one at `from`, if there are as many.
 bool HelixWm_ArmBelow(HelixMutatorThread *thread, HelixFramePlace from,
                       uintptr_t limit);
-// Leaves the frames from the trap on to HelixWm_HealPending.
+// Leaves the frames from the trap on for after the pause.
 void HelixWm_Defer(HelixMutatorThread *thread);
-// Heals what the last young pause left, if anything.
+// Heals what the last pause left, if anything.
 void HelixWm_HealAll(HelixHeap *heap, HelixMutatorThread *thread);
 
-// For a young collection, in this order.
+// For a collection, in this order.
 
 // Reads the frames below all traps, or only below those set since the last
 // call. Not in a pause.
@@ -91,11 +93,20 @@ void HelixWm_SurveyAll(HelixHeap *heap, bool again);
 // worth to end the pause, survey these and stop again. Sets the traps for it.
 bool HelixRoots_ArmDeepStacksSTW(HelixHeap *heap);
 bool HelixWm_AnyPending(void);
+// What is to do with the frames that a pause left.
+typedef enum HelixWmWork {
+    HELIX_WM_NOTHING,
+    HELIX_WM_MOVE_YOUNG, // new addresses for what a young collection moves
+    HELIX_WM_MOVE_OLD,   // new addresses for what moves with an old group
+    HELIX_WM_MARK_OLD    // old marking begins with what they refer to
+} HelixWmWork;
 // At the end of the pause, or rather as soon as it is known what moves.
-void HelixWm_StartHealingSTW(bool anyMoves);
-// Heals frames with the copy buffers of the worker, until only other threads
-// have any left in work.
+void HelixWm_StartHealingSTW(HelixWmWork work);
+// Heals frames with the copy buffers of a worker of the young collection, until
+// only other threads have any left in work.
 void HelixWm_HealPending(HelixHeap *heap);
+// Heals all that a pause of an old collection left.
+void HelixWm_FinishPending(HelixHeap *heap);
 
 // The thread that forks keeps its frames consistent.
 void HelixWm_BeforeFork(void);
@@ -109,8 +120,10 @@ void HelixWm_RecoverAfterForkChild(HelixHeap *heap);
 #if defined(GC_ASSERTIONS)
 // 0 off, 1 deep stacks, 2 every stack. Returns the old one.
 int HelixWm_SetModeForTest(int mode);
-// Keeps all but the threads themselves from updating deferred frames.
-void HelixWm_HoldHealingForTest(bool hold);
+// Keeps all but the threads themselves from such work, HELIX_WM_NOTHING ends
+// it.
+void HelixWm_HoldHealingForTest(HelixWmWork work);
+HelixWmWork HelixWm_WorkForTest(void);
 uint64_t HelixWm_DeferredForTest(void);
 #endif
 uintptr_t HelixWm_MinStackBytes(void);

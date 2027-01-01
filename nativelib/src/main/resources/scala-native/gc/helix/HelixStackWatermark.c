@@ -41,8 +41,9 @@ static atomic_uint_least64_t g_wmDeferredCount = 0;
 static atomic_uint_least64_t g_wmSurveyedFrames = 0;
 static atomic_uint_least64_t g_wmHealedFrames = 0;
 static atomic_uint_least64_t g_wmSpecialsCount = 0;
-// Whether the collection that left the pending frames has chosen what to move
-static atomic_bool g_wmHealing = false;
+// What to do with the pending frames. Nothing until the pause that leaves them
+// has chosen what moves.
+static atomic_int g_wmWork = HELIX_WM_NOTHING;
 
 typedef struct HelixWmFork {
     HelixWmGuard guard;
@@ -94,15 +95,18 @@ static int helixWmMode(void) {
 }
 
 #if defined(GC_ASSERTIONS)
-static atomic_bool g_wmHoldHealing = false;
+static atomic_int g_wmHeldWork = HELIX_WM_NOTHING;
 
 int HelixWm_SetModeForTest(int mode) {
     (void)helixWmMode();
     return atomic_exchange(&g_wmMode, mode);
 }
 
-void HelixWm_HoldHealingForTest(bool hold) {
-    atomic_store(&g_wmHoldHealing, hold);
+void HelixWm_HoldHealingForTest(HelixWmWork work) {
+    atomic_store(&g_wmHeldWork, work);
+}
+HelixWmWork HelixWm_WorkForTest(void) {
+    return (HelixWmWork)atomic_load(&g_wmWork);
 }
 
 uint64_t HelixWm_DeferredForTest(void) {
@@ -354,7 +358,7 @@ bool HelixWm_ArmBelow(HelixMutatorThread *thread, HelixFramePlace from,
 void HelixWm_Defer(HelixMutatorThread *thread) {
     thread->wmHealAt = thread->wmTrap.at;
     thread->wmSurveyed = false;
-    atomic_store_explicit(&g_wmHealing, false, memory_order_relaxed);
+    atomic_store_explicit(&g_wmWork, HELIX_WM_NOTHING, memory_order_relaxed);
     helixWmSetPending(thread, true);
     helixWmCount(&g_wmDeferredCount, 1);
 }
@@ -480,11 +484,13 @@ static void helixWmSurveyBatch(HelixHeap *heap, HelixMutatorThread *thread) {
 
 // Healing
 
+// Who heals, and where the copies go.
 typedef struct HelixWmPlabs {
     HelixYoungPlabSet *young;
     HelixAllocBuffer *old;
     HelixAllocBuffer *oldLeaf;
     bool onlyResolve; // the collection is gone, only look where objects went
+    bool isOldWorker; // copies for the old collection
 } HelixWmPlabs;
 
 // Where the object at `ref` is from now on, as for a load from the heap.
@@ -507,13 +513,23 @@ static uintptr_t helixWmHealRef(HelixHeap *heap, uintptr_t ref,
         return (uintptr_t)HelixCollector_EvacuateObjectVerifiedEx(
             heap, object, plabs->young, plabs->old, plabs->oldLeaf);
     }
-    if (UNLIKELY(cset == HELIX_CSET_YOUNG_EAGER_LEAF)) {
+    if (cset == HELIX_CSET_OLD) {
+        return (uintptr_t)helix_evacuateObjectImpl(
+            heap, object, NULL, plabs->old, plabs->oldLeaf, NULL,
+            plabs->isOldWorker, true, NULL);
+    }
+    if (cset == HELIX_CSET_NONE ||
+        atomic_load_explicit(&g_wmWork, memory_order_relaxed) !=
+            HELIX_WM_MOVE_YOUNG) {
+        return ref;
+    }
+    if (cset == HELIX_CSET_YOUNG_EAGER_LEAF) {
         HelixRegion *const head =
             &heap->regions[HelixHeap_SpanHeadId(heap, region)];
         if (!HelixRegion_HasFlagRelaxed(head, HELIX_REGION_FLAG_LEAF_HIT)) {
             HelixRegion_SetFlag(head, HELIX_REGION_FLAG_LEAF_HIT);
         }
-    } else if (UNLIKELY(HelixHeap_IsYoungPinnedCSet(cset)) &&
+    } else if (HelixHeap_IsYoungPinnedCSet(cset) &&
                ref < atomic_load_explicit(&heap->regions[region].top,
                                           memory_order_acquire)) {
         (void)HelixCollector_MarkYoungPinnedObject(heap, object, region, NULL,
@@ -575,25 +591,73 @@ static void helixWmHealFrame(HelixHeap *heap, const HelixWmWalk *walk,
     }
 }
 
+// Adds `word` to the roots of old marking, as the pause does.
+static inline void helixWmMarkRoot(HelixHeap *heap, uintptr_t word,
+                                   HelixLocalStack *roots) {
+    if (!HelixHeap_ContainsAddr(heap, word)) {
+        return;
+    }
+    const uint32_t region = HelixHeap_RegionIndex(heap, word);
+    if (region < HelixHeap_CommittedRegions(heap) &&
+        word < atomic_load_explicit(&heap->regions[region].tams,
+                                    memory_order_relaxed)) {
+        HelixLocalStack_Push(roots, (void *)word);
+    }
+}
+
+// The derived references without a base are specials, which the pause has read.
+NO_SANITIZE
+static void helixWmMarkFrame(HelixHeap *heap, const HelixWmWalk *walk,
+                             HelixLocalStack *roots) {
+    for (uint32_t i = 0; i < walk->frame.record->numLocations; i++) {
+        void **const slot =
+            walk->locs[i].isDerived == 0
+                ? HelixFrame_Slot(&walk->frame, &walk->locs[i])
+                : HelixFrame_BaseSlot(&walk->frame, walk->locs, i);
+        if (slot != NULL) {
+            helixWmMarkRoot(heap, (uintptr_t)*slot, roots);
+        }
+    }
+}
+
 // Heals up to `frames` frames, but only those above the stack address `end`.
 static void helixWmHeal(HelixHeap *heap, HelixMutatorThread *thread,
                         uintptr_t end, uint32_t frames,
                         const HelixWmPlabs *plabs) {
+    const bool marks = !plabs->onlyResolve &&
+                       atomic_load_explicit(&g_wmWork, memory_order_acquire) ==
+                           HELIX_WM_MARK_OLD;
+    HelixLocalStack roots;
+    if (marks) {
+        HelixLocalStack_Init(&roots, &heap->oldMarkRawYoungRoots);
+    }
+    bool isLast = false;
     for (uint32_t i = 0; i < frames && thread->wmHealAt.sp < end; i++) {
         HelixWmWalk walk;
         if (!helixWmOpen(thread, thread->wmHealAt, thread->wmLimit, &walk)) {
-            helixWmSetPending(thread, false);
-            return;
+            isLast = true;
+            break;
         }
-        helixWmHealFrame(heap, &walk, plabs);
+        if (marks) {
+            helixWmMarkFrame(heap, &walk, &roots);
+        } else {
+            helixWmHealFrame(heap, &walk, plabs);
+        }
         helixWmCount(&g_wmHealedFrames, 1);
         thread->wmHealAt = HelixFrame_Caller(&walk.frame, thread->wmLimit);
+    }
+    if (marks) {
+        HelixLocalStack_Flush(&roots);
+    }
+    if (isLast) {
+        helixWmSetPending(thread, false);
     }
 }
 
 void HelixWm_HealAll(HelixHeap *heap, HelixMutatorThread *thread) {
     if (helixWmIsPending(thread) &&
-        atomic_load_explicit(&g_wmHealing, memory_order_acquire)) {
+        atomic_load_explicit(&g_wmWork, memory_order_acquire) !=
+            HELIX_WM_NOTHING) {
         const HelixWmPlabs none = {0};
         helixWmHeal(heap, thread, UINTPTR_MAX, UINT32_MAX, &none);
     }
@@ -684,11 +748,12 @@ void HelixWm_SurveyAll(HelixHeap *heap, bool again) {
     }
 }
 
-void HelixWm_HealPending(HelixHeap *heap) {
+static void helixWmHealPending(HelixHeap *heap, const HelixWmPlabs *plabs) {
     const bool isMutator = HelixMutatorThread_Current() != NULL;
     while (HelixWm_AnyPending()) {
 #if defined(GC_ASSERTIONS)
-        if (atomic_load(&g_wmHoldHealing)) {
+        const int work = atomic_load(&g_wmWork);
+        if (work != HELIX_WM_NOTHING && work == atomic_load(&g_wmHeldWork)) {
             return;
         }
 #endif
@@ -696,11 +761,8 @@ void HelixWm_HealPending(HelixHeap *heap) {
         helixWmBlockSignals(&guard, isMutator);
         HelixMutatorThread *const thread = helixWmPickPending();
         if (thread != NULL) {
-            const HelixWmPlabs plabs = {helixWorkerYoungPlabs(),
-                                        helixWorkerOldPlab(),
-                                        helixWorkerOldLeafPlab(), false};
             helixWmHeal(heap, thread, UINTPTR_MAX, HELIX_WM_BATCH_FRAMES,
-                        &plabs);
+                        plabs);
             helixWmRelease(thread);
         }
         helixWmRestoreSignals(&guard);
@@ -710,16 +772,37 @@ void HelixWm_HealPending(HelixHeap *heap) {
     }
 }
 
+void HelixWm_HealPending(HelixHeap *heap) {
+    if (HelixWm_AnyPending()) {
+        const HelixWmPlabs plabs = {.young = helixWorkerYoungPlabs(),
+                                    .old = helixWorkerOldPlab(),
+                                    .oldLeaf = helixWorkerOldLeafPlab()};
+        helixWmHealPending(heap, &plabs);
+    }
+}
+
+void HelixWm_FinishPending(HelixHeap *heap) {
+    HelixAllocBuffer old = {0, 0, 0, UINT32_MAX, 0};
+    const HelixWmPlabs plabs = {.old = &old, .isOldWorker = true};
+    while (HelixWm_AnyPending()) {
+        helixWmHealPending(heap, &plabs);
+        if (HelixWm_AnyPending()) {
+            Helix_MicroYield();
+        }
+    }
+    HelixHeap_RetirePlab(heap, &old);
+}
+
 bool HelixWm_AnyPending(void) {
     return atomic_load_explicit(&g_wmPendingCount, memory_order_acquire) != 0;
 }
 
-void HelixWm_StartHealingSTW(bool anyMoves) {
+void HelixWm_StartHealingSTW(HelixWmWork work) {
     if (!HelixWm_AnyPending()) {
         return;
     }
-    if (anyMoves) {
-        atomic_store_explicit(&g_wmHealing, true, memory_order_release);
+    atomic_store_explicit(&g_wmWork, work, memory_order_release);
+    if (work != HELIX_WM_NOTHING) {
         return;
     }
     HelixMutatorThreads_ForEach(thread) {
@@ -733,8 +816,9 @@ void HelixWm_StartHealingSTW(bool anyMoves) {
 // The thread itself
 
 static HelixWmPlabs helixWmOwnPlabs(HelixMutatorThread *self) {
-    return (HelixWmPlabs){&self->youngCopyPlabs, &self->oldCopyPlab,
-                          &self->oldLeafCopyPlab, false};
+    return (HelixWmPlabs){.young = &self->youngCopyPlabs,
+                          .old = &self->oldCopyPlab,
+                          .oldLeaf = &self->oldLeafCopyPlab};
 }
 
 // Takes the trap off, and makes all references on the stack right.

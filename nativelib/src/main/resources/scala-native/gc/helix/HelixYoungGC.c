@@ -3279,29 +3279,11 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
     HelixRoots_PrepareStackMap(callerIsMutator);
 #endif
-#if defined(HELIX_WM_SUPPORTED)
-    const bool concurrentStacks = HelixWm_IsEnabled();
-    if (concurrentStacks) {
-        const bool switched = helix_enterUnmanagedForGcWork(callerIsMutator);
-        HelixWm_SurveyAll(heap, /*again=*/true);
-        helix_leaveUnmanagedForGcWork(switched);
-    }
-#endif
 
     // -------------------------------------------------------------------------
     // Short STW Init-Young
     // -------------------------------------------------------------------------
-    HelixSynchronizer_AcquireBlocking(callerIsMutator);
-#if defined(HELIX_WM_SUPPORTED)
-    if (concurrentStacks && HelixRoots_ArmDeepStacksSTW(heap)) {
-        // Two short pauses instead of one that reads deep stacks
-        HelixSynchronizer_Release(callerIsMutator);
-        const bool switched = helix_enterUnmanagedForGcWork(callerIsMutator);
-        HelixWm_SurveyAll(heap, /*again=*/false);
-        helix_leaveUnmanagedForGcWork(switched);
-        HelixSynchronizer_AcquireBlocking(callerIsMutator);
-    }
-#endif
+    helix_stopToScanStacks(heap, callerIsMutator);
     // Atomic STW recheck with all mutators paused: closes any TOCTOU window
     // where a mutator gap hit flipped `recycledGapMisses` 4 -> 0 (or a Full
     // STW completed) before STW acquisition.
@@ -4068,7 +4050,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         HelixPreciseRootList_Destroy(&preciseYoungRoots);
 #endif
 #if defined(HELIX_WM_SUPPORTED)
-        HelixWm_StartHealingSTW(/*anyMoves=*/false);
+        HelixWm_StartHealingSTW(HELIX_WM_NOTHING);
 #endif
         // Nothing eligible to evacuate in Young: clear every O(1) full-scan
         // flag recorded above before releasing STW. If a pinned non-leaf Young
@@ -4265,7 +4247,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     HelixWorkQueue_Clear(&heap->youngWorkQueue);
     HelixArraySliceQueue_Clear(&heap->youngEvacArraySliceQueue);
 #if defined(HELIX_WM_SUPPORTED)
-    HelixWm_StartHealingSTW(/*anyMoves=*/true);
+    HelixWm_StartHealingSTW(HELIX_WM_MOVE_YOUNG);
 #endif
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
     HelixRoots_RelocatePreciseRootSlotsSTW(heap, &preciseYoungRoots, false);

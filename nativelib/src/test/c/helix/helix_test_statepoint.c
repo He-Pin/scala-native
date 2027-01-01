@@ -2358,6 +2358,7 @@ NOINLINE void test_managed_frames_walked(void) {
 #endif
 #define WM_CALLS 1200 // frames are small on 32-bit targets
 #define WM_LEARN_CALLS 4
+#define WM_PAD_BYTES 2000
 
 typedef struct WmInts {
     long a, b;
@@ -2381,8 +2382,18 @@ static struct {
 static int wmTopCall;
 static int wmCalls;
 static int wmMoved;
+// A run for old collections: what the collector leaves to the test.
+static bool wmOldRun;
+static HelixWmWork wmOldHeld;
+static uintptr_t wmOldAddress[WM_CALLS];
+static int wmOldMoved;
+static _Atomic(uintptr_t) wmPads;
 static atomic_int wmCollectorState; // 1 running, 2 done
 static pthread_t wmCollector;
+static bool wmSwitchesStacks;
+static bool wmForks;
+static int wmMovedAtFork;
+static bool wmIsChild; // a process without the collector
 
 void helix_return_barrier(void);
 uintptr_t helix_return_barrier_handler(uintptr_t frameSp);
@@ -2469,41 +2480,117 @@ static NOINLINE void wmCheck(int call, uintptr_t *before) {
     }
     wmMoved +=
         ((uintptr_t)slots[0] != ~before[0]) + ((uintptr_t)base != ~before[1]);
+    wmOldMoved += wmOldRun && (uintptr_t)slots[0] != ~wmOldAddress[call];
 }
 
 static void *wmCollectorMain(void *arg) {
     (void)arg;
-    HelixCollector_CollectYoung(&helixHeap, false);
+    if (wmOldRun) {
+        HelixCollector_CollectOld(&helixHeap, false);
+    } else {
+        HelixCollector_CollectYoung(&helixHeap, false);
+    }
     atomic_store(&wmCollectorState, 2);
     return NULL;
 }
 
+static bool wmIsHeld(MutatorThread *self, HelixWmWork work) {
+    return HelixWm_WorkForTest() == work && atomic_load(&self->wmPending);
+}
+
 // Returns in the middle of a collection that has left the frames below the trap
 // to this thread.
-static void wmBeginCollection(MutatorThread *self) {
-    HelixWm_HoldHealingForTest(true);
-    for (int tries = 0; !atomic_load(&self->wmPending); tries++) {
+static void wmBeginCollection(MutatorThread *self, HelixWmWork work) {
+    HelixWm_HoldHealingForTest(work);
+    for (int tries = 0; !wmIsHeld(self, work); tries++) {
         // One that finds another collection at work does nothing.
         assert(tries < 100);
         walkedGarbage(64000);
         atomic_store(&wmCollectorState, 1);
         assert(pthread_create(&wmCollector, NULL, wmCollectorMain, NULL) == 0);
-        while (!atomic_load(&self->wmPending) &&
-               atomic_load(&wmCollectorState) == 1) {
+        while (!wmIsHeld(self, work) && atomic_load(&wmCollectorState) == 1) {
             scalanative_GC_yield();
         }
-        if (!atomic_load(&self->wmPending)) {
+        if (!wmIsHeld(self, work)) {
             pthread_join(wmCollector, NULL);
         }
     }
 }
 
 static void wmEndCollection(void) {
-    HelixWm_HoldHealingForTest(false);
+    HelixWm_HoldHealingForTest(HELIX_WM_NOTHING);
     while (atomic_load(&wmCollectorState) != 2) {
         scalanative_GC_yield();
     }
     pthread_join(wmCollector, NULL);
+}
+
+// The child goes on in the frames that the collector had left, which ends with
+// it. The return of wmRun ends the child.
+static void wmForkInCollection(int depth) {
+    static _Atomic(uintptr_t) field;
+    static uintptr_t loaded[WM_CALLS];
+    const int frames = wmCalls - 1 - depth;
+    if (!wmForks) {
+        return;
+    }
+    // Some objects have moved by then, as they do when the program loads them.
+    for (int i = 0; i < frames; i += 2) {
+        atomic_store(&field, (uintptr_t)wmFrames[i].slots[0]);
+        loaded[i] = (uintptr_t)helixLoadRef(&field);
+        wmMovedAtFork += loaded[i] != (uintptr_t)wmFrames[i].slots[0];
+    }
+    fflush(stdout);
+    const pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        alarm(60); // ends a child that waits for a thread of the parent
+        HelixWm_HoldHealingForTest(HELIX_WM_NOTHING);
+        assert(!HelixWm_AnyPending());
+        for (int i = 0; i < frames; i += 2) {
+            assert((uintptr_t)wmFrames[i].slots[0] == loaded[i]);
+        }
+        wmIsChild = true;
+        return;
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+// The objects of the frames get old between others that die then.
+static NOINLINE void wmMakeOldRegionsSparse(void) {
+    for (int i = 0; i <= HELIX_PROMOTION_AGE; i++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    for (int i = 0; i < wmCalls; i++) {
+        wmOldAddress[i] = ~(uintptr_t)wmFrames[i].slots[0];
+    }
+    atomic_store(&wmPads, 0);
+}
+
+static void wmAtOld(MutatorThread *self, int depth) {
+    if (depth == 0) {
+        wmMakeOldRegionsSparse();
+        if (wmOldHeld == HELIX_WM_NOTHING) {
+            // Old marking leaves frames, and so does each group that moves.
+            const uint64_t deferred = HelixWm_DeferredForTest();
+            assert(HelixCollector_CollectOld(&helixHeap, true));
+            assert(HelixWm_DeferredForTest() >= deferred + 2);
+        } else {
+            wmBeginCollection(self, wmOldHeld);
+            wmForkInCollection(depth);
+        }
+    } else if (depth == 200 && wmOldHeld != HELIX_WM_NOTHING) {
+        assert(wmIsHeld(self, wmOldHeld));
+        if (wmSwitchesStacks) {
+            scalanative_helix_on_stack_switch();
+            assert(!HelixWm_IsArmed(self) && !atomic_load(&self->wmPending));
+        }
+        wmEndCollection();
+    } else if (depth == 250) {
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    }
 }
 
 NO_SANITIZE NOINLINE static void wmAt(int depth) {
@@ -2512,6 +2599,16 @@ NO_SANITIZE NOINLINE static void wmAt(int depth) {
     wmLearnSite(wmTopCall, 1, *(uintptr_t *)HELIX_MANAGED_RET_SLOT(),
                 HELIX_MANAGED_CALLER_SP());
     if (wmCalls == WM_LEARN_CALLS) {
+        return;
+    }
+    if (wmIsChild) {
+        if (depth == 250) {
+            HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        }
+        return;
+    }
+    if (wmOldRun) {
+        wmAtOld(self, depth);
         return;
     }
     if (depth == 0) {
@@ -2526,13 +2623,14 @@ NO_SANITIZE NOINLINE static void wmAt(int depth) {
         walkedGarbage(512000);
     } else if (depth == 50) {
         // The returns below heal what they return to.
-        wmBeginCollection(self);
+        wmBeginCollection(self, HELIX_WM_MOVE_YOUNG);
+        wmForkInCollection(depth);
     } else if (depth == 250) {
         assert(atomic_load(&self->wmPending));
         wmEndCollection();
         HelixCollector_CollectFullSTW(&helixHeap, true, false);
     } else if (depth == 300) {
-        wmBeginCollection(self);
+        wmBeginCollection(self, HELIX_WM_MOVE_YOUNG);
         // As for an exception that passes the trap
         scalanative_helix_on_stack_switch();
         assert(!HelixWm_IsArmed(self) && !atomic_load(&self->wmPending));
@@ -2564,6 +2662,12 @@ static void wmEnter(int call, uintptr_t cfa, void *volatile *slots,
     wmFrames[call].slots = slots;
     if (call % 32 == 0) {
         walkedGarbage((size_t)1 << helixHeap.regionShift);
+    }
+    if (wmOldRun) {
+        ArrayHeader *const pads = (ArrayHeader *)helixLoadRef(&wmPads);
+        void *const pad =
+            scalanative_GC_alloc_array(byteArrayRtti, WM_PAD_BYTES, 1);
+        helixStoreRef((HelixAtomicRef_t *)(pads + 1) + call, pad);
     }
     walkedFill(slots, 7u * (uint64_t)call, before);
 }
@@ -2619,10 +2723,27 @@ static NOINLINE void wmRun(int calls) {
     wmMoved = 0;
     const WmInts r = wmTestInts(calls - 1);
     assert(r.a == (long)calls * (calls - 1) / 2 && r.b == calls);
+    if (wmIsChild) {
+        _exit(0);
+    }
 }
 
-// The pause of a young collection leaves the frames below the trap to the time
-// after it, and the program never sees a reference that isn't updated.
+static NOINLINE void wmRunOld(HelixWmWork held) {
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    wmOldRun = true;
+    wmOldHeld = held;
+    wmOldMoved = 0;
+    helixStoreRef(&wmPads, scalanative_GC_alloc_array(objArrayRtti, WM_CALLS,
+                                                      sizeof(HelixRef_t)));
+    wmRun(WM_CALLS);
+    wmOldRun = false;
+    if (held != HELIX_WM_MARK_OLD) {
+        assert(wmOldMoved > WM_CALLS / 2);
+    }
+}
+
+// The pauses leave the frames below the trap to the time after them, and the
+// program never sees a reference that isn't updated.
 NOINLINE void test_stack_watermark(void) {
     printf("[Regression] Deep frames are read outside of the pause... ");
     if (wmReturnAddressesAreSigned()) {
@@ -2638,13 +2759,22 @@ NOINLINE void test_stack_watermark(void) {
     (void)HelixRoots_InitStackMap();
     for (int mode = 2; mode > 0; mode--) {
         const int oldMode = HelixWm_SetModeForTest(mode);
+        wmSwitchesStacks = mode == 1;
+        wmForks = mode == 2;
         HelixStackMap map = parsed;
         const bool wasAvailable = HelixRoots_SwapStackMapForTest(&map, true);
         wmRun(WM_CALLS);
+        const int youngMoved = wmMoved;
+        scalanative_GC_add_roots((void *)&wmPads, (void *)(&wmPads + 1));
+        wmRunOld(HELIX_WM_NOTHING);
+        wmRunOld(HELIX_WM_MARK_OLD);
+        wmRunOld(HELIX_WM_MOVE_OLD);
+        scalanative_GC_remove_roots((void *)&wmPads, (void *)(&wmPads + 1));
         HelixRoots_SwapStackMapForTest(&map, wasAvailable);
         assert(!HelixWm_IsArmed(currentMutatorThread));
         // Each object moved, but for regions that stale words keep
-        assert(wmMoved > WM_CALLS);
+        assert(youngMoved > WM_CALLS);
+        assert(!wmForks || wmMovedAtFork > 0);
         (void)HelixWm_SetModeForTest(oldMode);
     }
     HelixStackMap_Destroy(&parsed);

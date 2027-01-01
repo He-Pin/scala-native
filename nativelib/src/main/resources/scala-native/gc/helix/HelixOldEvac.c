@@ -2,6 +2,7 @@
 #if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixCollectorInternal.h"
+#include "HelixStackWatermark.h"
 #include "HelixAssist.h"
 #include "HelixTrace.h"
 #include "HelixVerify.h"
@@ -2308,7 +2309,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     uint64_t diagThreshOld = HelixSynchronizer_DiagSlowStwNs();
     bool dbgOld =
         (GC_Log_GetLevel() <= GC_LOG_LEVEL_DEBUG) || (diagThreshOld > 0ULL);
-    HelixSynchronizer_AcquireBlocking(callerIsMutator);
+    helix_stopToScanStacks(heap, callerIsMutator);
     // Atomic STW recheck with all mutators paused: closes any TOCTOU window
     // where a mutator gap hit flipped `recycledGapMisses` 4 -> 0 before STW.
     if (UNLIKELY(
@@ -2444,6 +2445,9 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
         /*scanSpecials=*/true, HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG, false);
     HelixStableRef_MarkRootsSTW(heap);
     HelixVerify_CheckmarkFilterPostInitRootsSTW(heap);
+#if defined(HELIX_WM_SUPPORTED)
+    HelixWm_StartHealingSTW(HELIX_WM_MARK_OLD);
+#endif
 
     atomic_store_explicit(&heap->crdtOverflowCards, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&heap->oldGcActive, true, memory_order_release);
@@ -2481,6 +2485,9 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
         HelixTrace_ConcBegin(HELIX_TRACE_CONC_OLD_MARK, markTraceSid);
     }
 
+#if defined(HELIX_WM_SUPPORTED)
+    HelixWm_FinishPending(heap);
+#endif
     // Resolve deferred unmaterialized Young root words in parallel outside STW
     // while `youngGcBlocked == true` keeps pre-TAMS Young regions fixed.
     if (!HelixWorkQueue_IsEmpty(&heap->oldMarkRawYoungRoots)) {
@@ -3269,7 +3276,7 @@ final_mark_in_stw:;
             HelixWorkQueue_Clear(&heap->oldLvbCopyQueue);
 
             // 4.1 Short STW Init-Group-g
-            HelixSynchronizer_AcquireBlocking(callerIsMutator);
+            helix_stopToScanStacks(heap, callerIsMutator);
             uint64_t diagIgThresh = HelixSynchronizer_DiagSlowStwNs();
             bool dbgIg = (GC_Log_GetLevel() <= GC_LOG_LEVEL_DEBUG) ||
                          (diagIgThresh > 0ULL);
@@ -3550,6 +3557,9 @@ final_mark_in_stw:;
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
                 HelixPreciseRootList_Destroy(&preciseOldRoots);
 #endif
+#if defined(HELIX_WM_SUPPORTED)
+                HelixWm_StartHealingSTW(HELIX_WM_NOTHING);
+#endif
                 atomic_store_explicit(&heap->activeOldGroupToSpaceReserve, 0U,
                                       memory_order_release);
                 for (uint32_t i = 0; i < group->count; i++) {
@@ -3657,6 +3667,9 @@ final_mark_in_stw:;
                                                    true);
             HelixPreciseRootList_Destroy(&preciseOldRoots);
 #endif
+#if defined(HELIX_WM_SUPPORTED)
+            HelixWm_StartHealingSTW(HELIX_WM_MOVE_OLD);
+#endif
             // Movable `StableRef[T]` roots: evacuate any Old Group-g CSet
             // target directly into To-Space (marking `oldGroupCardSnapshot` so
             // Phase 4.3 updates outgoing Group-g slots) with zero region
@@ -3696,6 +3709,11 @@ final_mark_in_stw:;
                 }
                 helix_leaveUnmanagedForGcWork(swDiagIg);
             }
+
+#if defined(HELIX_WM_SUPPORTED)
+            // A young pause in between must find all stacks healed
+            HelixWm_FinishPending(heap);
+#endif
 
             // Enable cursor-resumable Young GC preemption across Phase 4.2,
             // Phase 4.3, and Phase 4.3b.
