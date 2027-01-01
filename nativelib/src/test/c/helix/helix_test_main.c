@@ -43,6 +43,10 @@ static const HelixTestEntry kHelixTests[] = {
     // Concurrency suite (Tests 17-36)
     {"concurrency", "test_concurrent_weak_reference_processing",
      test_concurrent_weak_reference_processing},
+    {"concurrency", "test_late_weak_reference_copy",
+     test_late_weak_reference_copy},
+    {"concurrency", "test_tenuring_pinned_region_keeps_cards",
+     test_tenuring_pinned_region_keeps_cards},
     {"concurrency", "test_header_identity_hash_and_active_copy_region_packing",
      test_header_identity_hash_and_active_copy_region_packing},
     {"concurrency", "test_adaptive_young_pacing_and_lvb_mid_path",

@@ -417,6 +417,8 @@ void test_pr5792_alignment_workstack_and_recoverable_oom(void);
 void test_lazy_slice_zeroing_and_pinned_young_tenuring(void);
 void test_intragroup_pinned_old_region_updates_peer_refs(void);
 void test_concurrent_weak_reference_processing(void);
+void test_late_weak_reference_copy(void);
+void test_tenuring_pinned_region_keeps_cards(void);
 void test_header_identity_hash_and_active_copy_region_packing(void);
 void test_adaptive_young_pacing_and_lvb_mid_path(void);
 void test_v6_fast_alloc_layout_and_exact_metrics(void);

@@ -347,6 +347,157 @@ NOINLINE void test_concurrent_weak_reference_processing(void) {
            (unsigned long long)atomic_load(&weakStressShared.dyingChecked));
 }
 
+// A mutator that copies an Old reference object while the weak workers run can
+// queue the copy, with its stale referent, after the workers have left.
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct {
+    _Atomic(uintptr_t) oldRefRoot;
+    _Atomic(uintptr_t) staleReferent;
+    atomic_bool stop;
+    atomic_bool queued;
+} LateWeakCopy;
+
+static LateWeakCopy lateWeakCopy;
+
+static void *lateWeakCopyMutator(void *arg) {
+    (void)arg;
+    while (!atomic_load_explicit(&lateWeakCopy.stop, memory_order_acquire)) {
+        // The flag is set while this thread is stopped, and the next pause
+        // cannot begin before this thread yields again.
+        scalanative_GC_yield();
+        if (atomic_load_explicit(&lateWeakCopy.queued, memory_order_relaxed) ||
+            (atomic_load_explicit(
+                 (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
+                 memory_order_acquire) &
+             HELIX_WEAK_PROC_YOUNG) == 0)
+            continue;
+        while (!HelixWorkQueue_IsEmpty(&helixHeap.youngWeakRefQueue))
+            Helix_CpuPause();
+        struct timespec workersLeave = {0, 2000000};
+        nanosleep(&workersLeave, NULL);
+        void *copy = helixLoadRef(&lateWeakCopy.oldRefRoot);
+        uintptr_t stale = atomic_load_explicit(&lateWeakCopy.staleReferent,
+                                               memory_order_relaxed) ^
+                          1U;
+        HelixSlot_Store(HelixObject_ReferentSlot((Object *)copy), false, stale,
+                        memory_order_release);
+        HelixWorkQueue_PushItems(&helixHeap.youngWeakRefQueue, &copy, 1);
+        atomic_store_explicit(&lateWeakCopy.queued, true, memory_order_release);
+    }
+    return NULL;
+}
+#endif
+
+NOINLINE void test_late_weak_reference_copy(void) {
+    printf(
+        "[Test 17b] Weak references queued after the weak workers left...\n");
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    memset(&weakStressShared, 0, sizeof(weakStressShared));
+    memset(&lateWeakCopy, 0, sizeof(lateWeakCopy));
+    scalanative_GC_add_roots(&weakStressShared.weakArrRoot,
+                             &weakStressShared.weakArrRoot + 1);
+    scalanative_GC_add_roots(&weakStressShared.strongArrRoot,
+                             &weakStressShared.strongArrRoot + 1);
+    scalanative_GC_add_roots(&lateWeakCopy.oldRefRoot,
+                             &lateWeakCopy.oldRefRoot + 1);
+
+    helixStoreRef(&lateWeakCopy.oldRefRoot,
+                  scalanative_GC_alloc_small(weakRefRtti, sizeof(TestWeakRef)));
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    bool refIsOld = false;
+    for (int age = 0; age < 32 && !refIsOld; age++) {
+        scrubStackFrame();
+        HelixCollector_CollectYoung(&helixHeap, true);
+        uint32_t refR = HelixHeap_RegionIndex(
+            &helixHeap, (uintptr_t)helixLoadRef(&lateWeakCopy.oldRefRoot));
+        refIsOld =
+            atomic_load(&helixHeap.regions[refR].state) == HELIX_REGION_OLD;
+    }
+    assert(refIsOld);
+
+    pthread_t mutator;
+    int rc = scalanative_GC_pthread_create(&mutator, NULL, lateWeakCopyMutator,
+                                           NULL);
+    assert(rc == 0);
+    for (int round = 0; round < 50 && !atomic_load(&lateWeakCopy.queued);
+         round++) {
+        setupConcurrentWeakBatch(&weakStressShared.weakArrRoot,
+                                 &weakStressShared.strongArrRoot,
+                                 CONC_YOUNG_WEAK_COUNT, false);
+        ArrayHeader *weaks =
+            (ArrayHeader *)helixLoadRef(&weakStressShared.weakArrRoot);
+        TestWeakRef *dying = (TestWeakRef *)helixLoadRef(
+            (HelixAtomicRef_t *)(weaks + 1) + (CONC_YOUNG_WEAK_COUNT / 2 + 1));
+        // The low bit keeps the conservative scans from finding the address.
+        atomic_store(&lateWeakCopy.staleReferent,
+                     HelixSlot_Load(HelixObject_ReferentSlot((Object *)dying),
+                                    false, memory_order_acquire) ^
+                         1U);
+        scrubStackFrame();
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    assert(atomic_load(&lateWeakCopy.queued));
+    atomic_store_explicit(&lateWeakCopy.stop, true, memory_order_release);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    pthread_join(mutator, NULL);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+
+    void *copy = helixLoadRef(&lateWeakCopy.oldRefRoot);
+    assert(HelixSlot_Load(HelixObject_ReferentSlot((Object *)copy), false,
+                          memory_order_acquire) == 0);
+
+    atomic_store(&weakStressShared.weakArrRoot, 0);
+    atomic_store(&weakStressShared.strongArrRoot, 0);
+    atomic_store(&lateWeakCopy.oldRefRoot, 0);
+    scalanative_GC_remove_roots(&weakStressShared.weakArrRoot,
+                                &weakStressShared.weakArrRoot + 1);
+    scalanative_GC_remove_roots(&weakStressShared.strongArrRoot,
+                                &weakStressShared.strongArrRoot + 1);
+    scalanative_GC_remove_roots(&lateWeakCopy.oldRefRoot,
+                                &lateWeakCopy.oldRefRoot + 1);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    printf("  PASS\n");
+#else
+    printf("  SKIP (single-threaded)\n");
+#endif
+}
+
+static NOINLINE void checkTenuringPinnedRegionCards(void) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    TestNode *node = allocNode(1750000ULL);
+    uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)node);
+    HelixRegion *region = &helixHeap.regions[rIdx];
+    quiesceBgGcBegin();
+    assert(atomic_load(&region->state) == HELIX_REGION_YOUNG);
+    _Atomic(uint8_t) *card =
+        (_Atomic(uint8_t) *)&helixHeap
+            .cardTable[HelixHeap_CardIndex(&helixHeap, (uintptr_t)&node->next)];
+    const uint8_t savedCard = atomic_load(card);
+
+    atomic_store(card, HELIX_CARD_CLEAN);
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&node->next,
+                                sizeof(HelixRef_t));
+    assert(atomic_load(card) == HELIX_CARD_CLEAN);
+
+    HelixRegion_SetFlag(region, HELIX_REGION_FLAG_YOUNG_PIN_TENURING);
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&node->next,
+                                sizeof(HelixRef_t));
+    HelixRegion_ClearFlag(region, HELIX_REGION_FLAG_YOUNG_PIN_TENURING);
+    assert(atomic_load(card) == HELIX_CARD_DIRTY);
+
+    atomic_store(card, savedCard);
+    quiesceBgGcEnd();
+}
+
+NOINLINE void test_tenuring_pinned_region_keeps_cards(void) {
+    printf("[Test 17c] Cards of a pinned Young region that becomes Old...\n");
+    checkTenuringPinnedRegionCards();
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    printf("  PASS\n");
+}
+
 // =============================================================================
 // Test 18: Zero-Pinning Header Identity Hash Code & Shared Active Copy Regions
 // =============================================================================

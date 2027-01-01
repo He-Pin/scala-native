@@ -4674,6 +4674,11 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                                                  committedEnd);
             }
         }
+        // A mutator that evacuates a reference object of an Old group may copy
+        // it before a weak worker updates the referent, and queue the copy
+        // after the workers have left. Its referent still points into a region
+        // that is freed below.
+        helix_workerYoungWeakProc(heap);
         if (coRunningOldMark) {
             HelixBarrier_FlushAllMutatorSatb(heap);
             updateAndPruneOldMarkQueuesForYoungCSetSTW(heap);

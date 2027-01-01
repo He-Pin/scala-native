@@ -204,10 +204,15 @@ static inline void HelixBarrier_MarkCardsRange(HelixHeap *heap, uintptr_t addr,
         endAddr = heap->heapBase + heap->heapMaxBytes - 1;
     uint32_t startR = HelixHeap_RegionIndex(heap, addr);
     uint32_t endR = HelixHeap_RegionIndex(heap, endAddr);
+    // A pinned Young region that becomes Old in place at Finish-Young keeps the
+    // edges that are stored after its objects were traced.
     if (LIKELY(startR == endR &&
                atomic_load_explicit(&heap->regions[startR].state,
                                     memory_order_relaxed) ==
-                   HELIX_REGION_YOUNG)) {
+                   HELIX_REGION_YOUNG &&
+               !HelixRegion_HasFlagRelaxed(
+                   &heap->regions[startR],
+                   HELIX_REGION_FLAG_YOUNG_PIN_TENURING))) {
         return;
     }
     size_t startCard = HelixHeap_CardIndex(heap, addr);
