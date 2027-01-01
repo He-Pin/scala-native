@@ -4144,7 +4144,8 @@ HELIX_COLD void HelixHeap_AfterForkChild(HelixHeap *heap) {
                                      HELIX_REGION_FLAG_RESCUE_SCANNED |
                                      HELIX_REGION_FLAG_YOUNG_FULL_SCAN |
                                      HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN |
-                                     HELIX_REGION_FLAG_YOUNG_PIN_TENURING);
+                                     HELIX_REGION_FLAG_YOUNG_PIN_TENURING |
+                                     HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY);
         if (atomic_load_explicit(&r->state, memory_order_relaxed) ==
             HELIX_REGION_RECLAIMING) {
             // Preserve HELIX_REGION_FLAG_PRETOUCHED if set so child-side decay
@@ -6768,6 +6769,12 @@ void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
                                       startGranule + granulesPerRegion);
     }
     if (UNLIKELY(HelixRegion_HasFlag(&heap->regions[regionId],
+                                     HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY)) &&
+        heap->youngPinLiveBitmap.words != NULL) {
+        HelixBitmap_ClearAlignedRange(&heap->youngPinLiveBitmap, startGranule,
+                                      startGranule + granulesPerRegion);
+    }
+    if (UNLIKELY(HelixRegion_HasFlag(&heap->regions[regionId],
                                      HELIX_REGION_FLAG_YOUNG_EAGER))) {
         if (LIKELY(heap->youngEagerLeafBitmap != NULL)) {
             atomic_fetch_and_explicit(
@@ -7371,6 +7378,8 @@ void HelixHeap_DrainQueuedReclaim(HelixHeap *heap, bool clearOldTables) {
         }
 
         if (tryParallel && got >= 4U &&
+            (uint64_t)got * (uint64_t)metaBytesPerR >=
+                (32ULL * 1024ULL * 1024ULL) &&
             mutex_tryLock(&heap->taskDispatchLock)) {
             HelixTaskSkewWarn skewWarn = {0};
             heap->activeReclaimIds = batchIds;
@@ -8276,7 +8285,9 @@ static bool helixInsertSpecialArrayFastLocked(HelixHeap *heap, Object **objs,
             if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
                 continue;
             obj = HelixObject_ResolveForwarded(obj);
-            if (dropResumed && HelixObject_IsResumedTracerOwner(obj))
+            if (dropResumed && (HelixObject_IsResumedTracerOwner(obj) ||
+                                HelixObject_IsPermanentOffHeapImmutableRawPtr(
+                                    heap->heapBase, heap->heapMaxBytes, obj)))
                 continue;
             size_t newIdx = heap->specialObjectCount;
             if (HelixHeap_SpecialHashInsertIfAbsentNoRehashLocked(heap, obj,
@@ -8302,7 +8313,9 @@ static bool helixInsertSpecialArrayFastLocked(HelixHeap *heap, Object **objs,
         if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
             continue;
         obj = HelixObject_ResolveForwarded(obj);
-        if (dropResumed && HelixObject_IsResumedTracerOwner(obj))
+        if (dropResumed && (HelixObject_IsResumedTracerOwner(obj) ||
+                            HelixObject_IsPermanentOffHeapImmutableRawPtr(
+                                heap->heapBase, heap->heapMaxBytes, obj)))
             continue;
         if (!helixRegisterSpecialObjectUniqueLocked(heap, obj)) {
             return false;
@@ -8653,7 +8666,9 @@ HELIX_CALLS_CHECKED void HelixHeap_RegisterSpecialObjectFast(
                 self->specialBuf[w++] = e;
                 continue;
             }
-            if (HelixObject_IsResumedTracerOwner(e))
+            if (HelixObject_IsResumedTracerOwner(e) ||
+                HelixObject_IsPermanentOffHeapImmutableRawPtr(
+                    heap->heapBase, heap->heapMaxBytes, e))
                 continue;
             self->specialBuf[w++] = e;
         }

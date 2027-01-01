@@ -1523,7 +1523,9 @@ void helix_workerStwPruneSpecials(HelixHeap *heap, int workerId) {
                 }
             }
             if (resolved != NULL &&
-                !helixIsResumedObjectTracerOwner(resolved)) {
+                !helixIsResumedObjectTracerOwner(resolved) &&
+                !HelixObject_IsPermanentOffHeapImmutableRawPtr(
+                    heap->heapBase, heap->heapMaxBytes, resolved)) {
                 if (isOldMarkPrune) {
                     entries[i].oldMarkScannedHandle = NULL;
                 }
@@ -1690,7 +1692,9 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
                 resolved = obj;
             }
             if (resolved != NULL &&
-                !helixIsResumedObjectTracerOwner(resolved)) {
+                !helixIsResumedObjectTracerOwner(resolved) &&
+                !HelixObject_IsPermanentOffHeapImmutableRawPtr(
+                    heap->heapBase, heap->heapMaxBytes, resolved)) {
                 entry.obj = resolved;
                 uint32_t dstR =
                     HelixHeap_RegionIndex(heap, (uintptr_t)resolved);

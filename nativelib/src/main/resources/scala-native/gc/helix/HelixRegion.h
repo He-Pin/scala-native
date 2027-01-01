@@ -147,6 +147,14 @@ typedef enum HelixRegionBitmapState {
 // unbiased while pinned in-place tenuring still ages `r->age` normally. Cleared
 // on region reclamation, in-place tenuring, and Full GC reset.
 #define HELIX_REGION_FLAG_UNCOMPACTED_SURV ((uint32_t)(1U << 17))
+// Dirty-bitmap hint for `heap->youngPinLiveBitmap`: stamped when Init-Young
+// STW arms a region in `HELIX_CSET_YOUNG_PINNED` and cleared once Finish-Young
+// STW (uncontended Phase F2a / LEAF probe sweep),
+// `HelixHeap_ClearRegionMetadata`, or `HelixHeap_AfterForkChild` zeroes every
+// written word in `[base, top)`. Lets Init-Young STW skip redundant
+// 256 KiB/region `memset`s on 32 MiB+ regions while preserving zero-stale-bit
+// soundness even across racing Unmanaged/FFI pins.
+#define HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY ((uint32_t)(1U << 18))
 
 #define HELIX_MEDIUM_SUPER_SPAN 4U
 

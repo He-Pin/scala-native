@@ -482,6 +482,9 @@ static const HelixTestEntry kHelixTests[] = {
      test_promotion_clean_cards_and_parallel_f2a_prune},
     {"verify_policy", "test_weakref_young_eager_rescue_dedup_and_verify",
      test_weakref_young_eager_rescue_dedup_and_verify},
+    {"verify_policy",
+     "test_offheap_immutable_raw_ptr_prune_and_young_pin_bm_dirty",
+     test_offheap_immutable_raw_ptr_prune_and_young_pin_bm_dirty},
     // Leaves the pacing with other survival rates, so it runs last.
     {"concurrency", "test_young_edge_queue_abort_and_shared_targets",
      test_young_edge_queue_abort_and_shared_targets},
