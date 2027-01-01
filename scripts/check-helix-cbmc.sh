@@ -548,8 +548,8 @@ register_case 5 1 "HelixPolicy Core (RegionShift/Gaps/Hysteresis/YoungTrigger/Te
 register_case 6 1 "HelixPolicy Core --32 (32-bit micro-region/Gaps/Hysteresis/Tenuring)" "cbmc_policy_harness.c" "$POLICY_CORE_UNWIND" --drop-unused-functions --32 --arch i386
 register_case 38 0 "HelixPolicy WindowClimber --64 (rollback/PROBE/corrupt/monotonicity)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CLIMBER_MODEL=1
 register_case 40 0 "HelixPolicy WindowClimber --32 (rollback/PROBE/corrupt/monotonicity)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_CLIMBER_MODEL=1 --32 --arch i386
-register_case 41 0 "HelixPolicy PinnedTenure & StwRootWork --64 (zero-lag parity/overflow)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_STW_ROOT_PIN_MODEL=1
-register_case 42 0 "HelixPolicy PinnedTenure & StwRootWork --32 (32-bit zero-lag parity/overflow)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_STW_ROOT_PIN_MODEL=1 --32 --arch i386
+register_case 41 0 "HelixPolicy PinnedTenure & StwRootWork --64 (zero-lag parity/overflow)" "cbmc_policy_harness.c" "main.1:11" --drop-unused-functions -DHELIX_CBMC_STW_ROOT_PIN_MODEL=1
+register_case 42 0 "HelixPolicy PinnedTenure & StwRootWork --32 (32-bit zero-lag parity/overflow)" "cbmc_policy_harness.c" "main.1:11" --drop-unused-functions -DHELIX_CBMC_STW_ROOT_PIN_MODEL=1 --32 --arch i386
 register_case 43 0 "HelixPolicy PoolFilter & TtspBackoff --64 (zero-FN filter/final-mark/timeout)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_STW_TTSP_FILTER_MODEL=1
 register_case 44 0 "HelixPolicy PoolFilter & TtspBackoff --32 (32-bit zero-FN filter/final-mark/timeout)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_STW_TTSP_FILTER_MODEL=1 --32 --arch i386
 register_case 44 0 "HelixPolicy MultiRunPreempt --64 (Old-dominated multi-run anti-thrash)" "cbmc_policy_harness.c" "" --drop-unused-functions -DHELIX_CBMC_MULTIRUN_PREEMPT_MODEL=1
