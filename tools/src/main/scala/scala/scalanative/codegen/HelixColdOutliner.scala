@@ -308,6 +308,7 @@ private[codegen] object HelixColdOutliner {
         d.attrs.isExtern || d.attrs.isStub || d.attrs.isDyn || d.attrs.isAbstract ||
         d.attrs.opt == nir.Attr.NoOpt ||
         d.attrs.inlineHint == nir.Attr.NoInline ||
+        d.attrs.targetFeatures.nonEmpty ||
         d.hasUnwind || d.hasStackalloc ||
         d.ty.ret == nir.Type.Nothing ||
         !(d.name.sig.isMethod || d.name.sig.isDuplicate) ||

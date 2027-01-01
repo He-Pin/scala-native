@@ -1833,7 +1833,7 @@ private[scalanative] object HelixLoopVersioning {
   ): Boolean =
     op match {
       case _: nir.Op.Arrayload | _: nir.Op.Fieldload | _: nir.Op.Arraystore | _: nir.Op.Fieldstore | _: nir.Op.Arraylength | _: nir.Op.Comp | _: nir.Op.Copy |
-          _: nir.Op.Elem | _: nir.Op.Field | _: nir.Op.Extract | _: nir.Op.Insert | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf =>
+          _: nir.Op.Elem | _: nir.Op.Field | _: nir.Op.Extract | _: nir.Op.Insert | _: nir.Op.Vector | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf =>
         true
       case binOp: nir.Op.Bin =>
         binOp.isPure
@@ -2050,7 +2050,7 @@ private[scalanative] object HelixLoopVersioning {
               if (helixLowering.isFieldVolatileOrFinal(name)._1) {
                 hasAcquireSync = true
               }
-            case nir.Op.Load(_, _, Some(_), _) | _: nir.Op.Fence | _: nir.Op.AtomicFence | _: nir.Op.AtomicLoad | _: nir.Op.AtomicStore |
+            case nir.Op.Load(_, _, Some(_), _, _) | _: nir.Op.Fence | _: nir.Op.AtomicFence | _: nir.Op.AtomicLoad | _: nir.Op.AtomicStore |
                 _: nir.Op.AtomicUpdate | _: nir.Op.CmpXchg =>
               hasAcquireSync = true
             case nir.Op.Call(_, nir.Val.Global(callee: nir.Global.Member, _), _) =>
@@ -2915,7 +2915,7 @@ private[scalanative] object HelixLoopVersioning {
                   forwardDeps.getOrElseUpdate(sid, mutable.Set.empty) += dstId
                 case nir.Op.Varstore(_, nir.Val.Local(sid, _)) =>
                   escaped += sid
-                case nir.Op.Store(_, _, nir.Val.Local(sid, _), _, _) =>
+                case nir.Op.Store(_, _, nir.Val.Local(sid, _), _, _, _) =>
                   escaped += sid
                 case nir.Op.Call(_, ptr, args) =>
                   val isRoIntrinsic = ptr match {

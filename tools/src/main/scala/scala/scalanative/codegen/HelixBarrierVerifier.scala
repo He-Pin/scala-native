@@ -609,7 +609,7 @@ private[scalanative] object HelixBarrierVerifier {
                     isHelixTlabGlobal(arg) =>
                 if (helixTlabAddrIds.add(lid)) changed = true
 
-              case nir.Op.Load(ty, ptr, memOrder, _) =>
+              case nir.Op.Load(ty, ptr, memOrder, _, _) =>
                 if (ty == nir.Type.Ptr && isHelixTlabAddrVal(ptr)) {
                   if (helixTlabPtrIds.add(lid)) changed = true
                 } else if (ty == nir.Type.Ptr &&
@@ -1182,7 +1182,7 @@ private[scalanative] object HelixBarrierVerifier {
                       // If `ptrArg` was loaded from `Elem(_, boxObj, ...)` (`boxObj.rawptr`),
                       // false-edge proves `boxObj`'s raw target lies outside the GC heap.
                       defOps.get(ptrCid) match {
-                        case Some(nir.Op.Load(nir.Type.Ptr, fieldPtr, _, _)) =>
+                        case Some(nir.Op.Load(nir.Type.Ptr, fieldPtr, _, _, _)) =>
                           canonValId(fieldPtr).flatMap(defOps.get) match {
                             case Some(nir.Op.Elem(_, boxPtr, _)) =>
                               canonValId(boxPtr).foreach { boxCid =>
@@ -1201,7 +1201,7 @@ private[scalanative] object HelixBarrierVerifier {
             case Some(nir.Op.Comp(comp @ (nir.Comp.Ine | nir.Comp.Ieq), nir.Type.Byte, lhs, rhs)) if lhs == nir.Val.Byte(0) || rhs == nir.Val.Byte(0) =>
               val byteVal = if (lhs == nir.Val.Byte(0)) rhs else lhs
               canonValId(byteVal).flatMap(defOps.get) match {
-                case Some(nir.Op.Load(nir.Type.Byte, slotVal, _, _)) =>
+                case Some(nir.Op.Load(nir.Type.Byte, slotVal, _, _, _)) =>
                   canonValId(slotVal).flatMap(defOps.get) match {
                     case Some(nir.Op.Elem(nir.Type.Byte, tblVal, Seq(rIdxVal))) if canonValId(tblVal).exists(csetTablePtrIds.contains) =>
                       canonValId(rIdxVal).flatMap(defOps.get) match {
@@ -1477,7 +1477,7 @@ private[scalanative] object HelixBarrierVerifier {
           }
         case nir.Inst.Let(
               _,
-              nir.Op.Store(nir.Type.Ptr, slotPtr, storeVal, Some(nir.MemoryOrder.Monotonic), _),
+              nir.Op.Store(nir.Type.Ptr, slotPtr, storeVal, Some(nir.MemoryOrder.Monotonic), _, _),
               _
             ) =>
           helixTlabBumpStartId(slotPtr, storeVal).foreach { startCid =>
@@ -1567,7 +1567,7 @@ private[scalanative] object HelixBarrierVerifier {
 
       reachableBlocks.foreach { blk =>
         blk.insts.foreach {
-          case nir.Inst.Let(_, nir.Op.Store(storeTy, slotPtr, storeVal, _, _), _) =>
+          case nir.Inst.Let(_, nir.Op.Store(storeTy, slotPtr, storeVal, _, _, _), _) =>
             extractHeaderStoreTargetAndClass(storeTy, slotPtr, storeVal).foreach {
               case (_, clsName) =>
                 if (clsName == nir.Rt.BlobArray.name) {
@@ -1933,7 +1933,7 @@ private[scalanative] object HelixBarrierVerifier {
           val lid = id.id
           val cid = canonId(lid)
           op match {
-            case nir.Op.Load(ty, ptr, _, access) =>
+            case nir.Op.Load(ty, ptr, _, access, _) =>
               loadedStateFieldIdx.get(lid).foreach {
                 case idx if idx == GCHelixStateEvacIdx.value                         => curLiveEvacLoads += cid
                 case idx if idx == GCHelixStateMarkingIdx.value                      => curLiveMarkLoads += cid
@@ -2052,7 +2052,7 @@ private[scalanative] object HelixBarrierVerifier {
             case _: nir.Op.Call =>
               clearAtSafepoint()
 
-            case nir.Op.Store(storeTy, slotPtr, storeVal, memOrder, access) =>
+            case nir.Op.Store(storeTy, slotPtr, storeVal, memOrder, access, _) =>
               helixTlabBumpStartId(slotPtr, storeVal) match {
                 case Some(startCid)
                     if storeTy == nir.Type.Ptr &&
@@ -2321,7 +2321,7 @@ private[scalanative] object HelixBarrierVerifier {
           case nir.Inst.Let(id, op, _) =>
             val lid = id.id
             op match {
-              case nir.Op.Load(ty, _, _, _) if isHelixReferenceType(ty) =>
+              case nir.Op.Load(ty, _, _, _, _) if isHelixReferenceType(ty) =>
                 refNullNodes += lid
               case nir.Op.AtomicLoad(ty, _, _) if isHelixReferenceType(ty) =>
                 refNullNodes += lid
@@ -2497,7 +2497,7 @@ private[scalanative] object HelixBarrierVerifier {
         case nir.Inst.Let(id, op, _) =>
           val lid = id.id
           op match {
-            case nir.Op.Load(nir.Type.Int, ptr, _, access)
+            case nir.Op.Load(nir.Type.Int, ptr, _, access, _)
                 if meta.usesCompressedRefs && mustNotEvacHere0 &&
                   access != nir.MemoryAccess.ArrayLength &&
                   !isStackVal(ptr) && !isModuleSlotVal(ptr) && !isModuleReadyVal(ptr) &&
@@ -2552,7 +2552,7 @@ private[scalanative] object HelixBarrierVerifier {
             }
           }
           op match {
-            case nir.Op.Load(nir.Type.Int, ptr, _, access)
+            case nir.Op.Load(nir.Type.Int, ptr, _, access, _)
                 if meta.usesCompressedRefs && mustNotEvacHere &&
                   access != nir.MemoryAccess.ArrayLength &&
                   !isStackVal(ptr) && !isModuleSlotVal(ptr) && !isModuleReadyVal(ptr) &&
@@ -2564,7 +2564,7 @@ private[scalanative] object HelixBarrierVerifier {
                   !isStackVal(ptr) && !isModuleSlotVal(ptr) && !isModuleReadyVal(ptr) &&
                   isTrackedNonImmortalCompressedEncLoad(lid, ptr) =>
               curLiveSafeEncLoadsHere += cid
-            case nir.Op.Load(ty, ptr, _, access)
+            case nir.Op.Load(ty, ptr, _, access, _)
                 if !mustNotEvacHere &&
                   access != nir.MemoryAccess.ArrayLength &&
                   !isStackVal(ptr) &&
@@ -3362,7 +3362,7 @@ private[scalanative] object HelixBarrierVerifier {
               extractHeapOffsetTarget(offVal).foreach {
                 case (_, ptrArg) =>
                   canonValId(ptrArg).flatMap(defOps.get) match {
-                    case Some(nir.Op.Load(nir.Type.Ptr, fieldPtr, _, _)) =>
+                    case Some(nir.Op.Load(nir.Type.Ptr, fieldPtr, _, _, _)) =>
                       canonValId(fieldPtr).flatMap(defOps.get) match {
                         case Some(nir.Op.Elem(_, boxPtr, _)) =>
                           canonValId(boxPtr).foreach { boxCid =>
@@ -3593,7 +3593,7 @@ private[scalanative] object HelixBarrierVerifier {
             case nir.Op.Conv(nir.Conv.Ptrtoint, toty, v) if isBoxedPtrVal(v) && !isBoxedPtrType(toty) =>
               checkBoxedPtrRegistered(v, s"Ptrtoint conversion %${id.id}")
 
-            case nir.Op.Store(storeTy, slotPtr, storeVal, memOrder, access) =>
+            case nir.Op.Store(storeTy, slotPtr, storeVal, memOrder, access, _) =>
               helixTlabBumpStartId(slotPtr, storeVal) match {
                 case Some(startCid)
                     if storeTy == nir.Type.Ptr &&
@@ -3919,7 +3919,7 @@ private[scalanative] object HelixBarrierVerifier {
                   recordOrigEscapeVal(v)
                 case nir.Op.Arraystore(_, _, _, v) if isBoxedPtrVal(v) =>
                   recordOrigEscapeVal(v)
-                case nir.Op.Store(_, _, v, _, _) if isBoxedPtrVal(v) =>
+                case nir.Op.Store(_, _, v, _, _, _) if isBoxedPtrVal(v) =>
                   recordOrigEscapeVal(v)
                 case nir.Op.AtomicStore(_, _, v, _) if isBoxedPtrVal(v) =>
                   recordOrigEscapeVal(v)

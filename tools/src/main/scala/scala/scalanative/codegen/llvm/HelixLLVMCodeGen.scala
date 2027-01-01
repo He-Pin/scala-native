@@ -305,7 +305,7 @@ private[llvm] final class HelixLLVMCodeGen(
         }
       case nir.Inst.Let(
             n,
-            nir.Op.Load(nir.Type.Ptr, nir.Val.Local(ptrId, _), _, _),
+            nir.Op.Load(nir.Type.Ptr, nir.Val.Local(ptrId, _), _, _, _),
             _
           ) if csetTableFieldPtrIds.get(ptrId.id) != ir.LongIntMap.Absent =>
         csetTablePtrIds(n.id) = 1
@@ -335,7 +335,7 @@ private[llvm] final class HelixLLVMCodeGen(
         invariantPtrIds(n.id) = 1
       case nir.Inst.Let(
             n,
-            nir.Op.Load(nir.Type.Byte, nir.Val.Local(ptrId, _), _, _),
+            nir.Op.Load(nir.Type.Byte, nir.Val.Local(ptrId, _), _, _, _),
             _
           ) if flagPtrIds.get(ptrId.id) != ir.LongIntMap.Absent =>
         flagLoadIds(n.id) = 1
@@ -354,7 +354,7 @@ private[llvm] final class HelixLLVMCodeGen(
         flagLoadIds(n.id) = 1
       case nir.Inst.Let(
             n,
-            nir.Op.Load(nir.Type.Int, nir.Val.Global(g, _), _, _),
+            nir.Op.Load(nir.Type.Int, nir.Val.Global(g, _), _, _, _),
             _
           ) if g == Lower.GCHelixStateName =>
         flagLoadIds(n.id) = 1

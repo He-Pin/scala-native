@@ -207,7 +207,11 @@ class HelixLoweringTest extends CodeGenSpec {
           n
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+              _
+            ) =>
           ptrIds.contains(id)
         case _ => false
       }
@@ -522,6 +526,7 @@ class HelixLoweringTest extends CodeGenSpec {
                   _,
                   nir.Val.Byte(1),
                   Some(nir.MemoryOrder.Monotonic),
+                  _,
                   _
                 ),
                 _
@@ -564,6 +569,7 @@ class HelixLoweringTest extends CodeGenSpec {
                   _,
                   nir.Val.Byte(1),
                   Some(nir.MemoryOrder.Monotonic),
+                  _,
                   _
                 ),
                 _
@@ -778,6 +784,7 @@ class HelixLoweringTest extends CodeGenSpec {
                   _,
                   nir.Val.Byte(1),
                   Some(nir.MemoryOrder.Monotonic),
+                  _,
                   _
                 ),
                 _
@@ -1188,6 +1195,7 @@ class HelixLoweringTest extends CodeGenSpec {
                 _,
                 nir.Val.Global(`ready`, _),
                 Some(nir.MemoryOrder.Acquire),
+                _,
                 _
               ),
               _
@@ -1207,7 +1215,7 @@ class HelixLoweringTest extends CodeGenSpec {
           d.insts.collect {
             case nir.Inst.Let(
                   _,
-                  nir.Op.Store(_, nir.Val.Global(`ready`, _), v, order, _),
+                  nir.Op.Store(_, nir.Val.Global(`ready`, _), v, order, _, _),
                   _
                 ) =>
               (d.name, v, order)
@@ -1237,7 +1245,7 @@ class HelixLoweringTest extends CodeGenSpec {
         "publishes before the first return",
         publishBlock.exists {
           case nir.Inst
-                .Let(_, nir.Op.Store(_, nir.Val.Global(n, _), _, _, _), _) =>
+                .Let(_, nir.Op.Store(_, nir.Val.Global(n, _), _, _, _, _), _) =>
             n == ready
           case _ => false
         }
@@ -1370,7 +1378,11 @@ class HelixLoweringTest extends CodeGenSpec {
           n
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+              _
+            ) =>
           ptrIds.contains(id)
         case _ => false
       }
@@ -1480,8 +1492,8 @@ class HelixLoweringTest extends CodeGenSpec {
       assertTrue(
         "Compressed HashNode.next load must load 32-bit Int slot",
         readNextInsts.exists {
-          case nir.Inst.Let(_, nir.Op.Load(nir.Type.Int, _, _, _), _) => true
-          case _                                                      => false
+          case nir.Inst.Let(_, nir.Op.Load(nir.Type.Int, _, _, _, _), _) => true
+          case _ => false
         }
       )
       assertTrue(
@@ -1518,7 +1530,7 @@ class HelixLoweringTest extends CodeGenSpec {
           case nir.Inst
                 .Let(
                   _,
-                  nir.Op.Store(nir.Type.Int, _, nir.Val.Int(0), _, _),
+                  nir.Op.Store(nir.Type.Int, _, nir.Val.Int(0), _, _, _),
                   _
                 ) =>
             true
@@ -1833,7 +1845,8 @@ class HelixLoweringTest extends CodeGenSpec {
         atomicSwapInsts.exists {
           case nir.Inst.Let(
                 _,
-                nir.Op.Load(nir.Type.Int, _, Some(nir.MemoryOrder.Acquire), _),
+                nir.Op
+                  .Load(nir.Type.Int, _, Some(nir.MemoryOrder.Acquire), _, _),
                 _
               ) =>
             true
@@ -1865,7 +1878,14 @@ class HelixLoweringTest extends CodeGenSpec {
           case nir.Inst.Let(
                 _,
                 nir.Op
-                  .Store(nir.Type.Int, _, _, Some(nir.MemoryOrder.Release), _),
+                  .Store(
+                    nir.Type.Int,
+                    _,
+                    _,
+                    Some(nir.MemoryOrder.Release),
+                    _,
+                    _
+                  ),
                 _
               ) =>
             true
@@ -2381,7 +2401,11 @@ class HelixLoweringTest extends CodeGenSpec {
             n
         }.toSet
         insts.count {
-          case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+          case nir.Inst.Let(
+                _,
+                nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+                _
+              ) =>
             ptrIds.contains(id)
           case _ => false
         }
@@ -2577,7 +2601,11 @@ class HelixLoweringTest extends CodeGenSpec {
           n
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+              _
+            ) =>
           ptrIds.contains(id)
         case _ => false
       }
@@ -2770,7 +2798,11 @@ class HelixLoweringTest extends CodeGenSpec {
           n
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+              _
+            ) =>
           ptrIds.contains(id)
         case _ => false
       }
@@ -2815,7 +2847,8 @@ class HelixLoweringTest extends CodeGenSpec {
         readWeakInsts.exists {
           case nir.Inst.Let(
                 _,
-                nir.Op.Load(nir.Type.Int, _, Some(nir.MemoryOrder.Acquire), _),
+                nir.Op
+                  .Load(nir.Type.Int, _, Some(nir.MemoryOrder.Acquire), _, _),
                 _
               ) =>
             true
@@ -2860,7 +2893,8 @@ class HelixLoweringTest extends CodeGenSpec {
         refersToInsts.exists {
           case nir.Inst.Let(
                 _,
-                nir.Op.Load(nir.Type.Int, _, Some(nir.MemoryOrder.Acquire), _),
+                nir.Op
+                  .Load(nir.Type.Int, _, Some(nir.MemoryOrder.Acquire), _, _),
                 _
               ) =>
             true
@@ -3397,7 +3431,7 @@ class HelixLoweringTest extends CodeGenSpec {
             id
         }.toSet
         val heapSizeValIds = insts.collect {
-          case nir.Inst.Let(id, nir.Op.Load(_, nir.Val.Local(p, _), _, _), _)
+          case nir.Inst.Let(id, nir.Op.Load(_, nir.Val.Local(p, _), _, _, _), _)
               if heapSizePtrIds.contains(p) =>
             id
         }.toSet
@@ -3877,7 +3911,11 @@ class HelixLoweringTest extends CodeGenSpec {
           n
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+              _
+            ) =>
           ptrIds.contains(id)
         case _ => false
       }
@@ -3899,7 +3937,7 @@ class HelixLoweringTest extends CodeGenSpec {
       insts.lastIndexWhere {
         case nir.Inst.Let(
               _,
-              nir.Op.Store(`ty`, _, _, Some(nir.MemoryOrder.Unordered), _),
+              nir.Op.Store(`ty`, _, _, Some(nir.MemoryOrder.Unordered), _, _),
               _
             ) =>
           true
@@ -3914,6 +3952,7 @@ class HelixLoweringTest extends CodeGenSpec {
                 _,
                 nir.Val.Byte(1),
                 Some(nir.MemoryOrder.Monotonic),
+                _,
                 _
               ),
               _
@@ -4228,7 +4267,11 @@ class HelixLoweringTest extends CodeGenSpec {
           n
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+              _
+            ) =>
           ptrIds.contains(id)
         case _ => false
       }
@@ -4400,8 +4443,8 @@ class HelixLoweringTest extends CodeGenSpec {
       val totalUsesOfHotFieldPtr = loadInsts.count {
         case nir.Inst.Let(_, op, _) =>
           op match {
-            case nir.Op.Load(_, nir.Val.Local(p, _), _, _) => p == hotFieldId
-            case nir.Op.Call(_, _, args)                   =>
+            case nir.Op.Load(_, nir.Val.Local(p, _), _, _, _) => p == hotFieldId
+            case nir.Op.Call(_, _, args)                      =>
               args.exists {
                 case nir.Val.Local(p, _) => p == hotFieldId
                 case _                   => false
@@ -4797,7 +4840,7 @@ class HelixLoweringTest extends CodeGenSpec {
         val v4NoCardMutant = writeLow.insts.filterNot {
           case nir.Inst.Let(
                 _,
-                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _),
+                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _, _),
                 _
               ) =>
             true
@@ -4811,7 +4854,7 @@ class HelixLoweringTest extends CodeGenSpec {
         val v4NonAtomicMutant = writeLow.insts.map {
           case let @ nir.Inst.Let(
                 id,
-                nir.Op.Store(ty, ptr, v, Some(_), nir.MemoryAccess.Field),
+                nir.Op.Store(ty, ptr, v, Some(_), nir.MemoryAccess.Field, _),
                 unw
               ) if ty != nir.Type.Byte =>
             nir.Inst.Let(
@@ -4901,7 +4944,7 @@ class HelixLoweringTest extends CodeGenSpec {
             (b ne retBlk) && b.exists {
               case nir.Inst.Let(
                     _,
-                    nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _),
+                    nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _, _),
                     _
                   ) =>
                 true
@@ -4923,7 +4966,7 @@ class HelixLoweringTest extends CodeGenSpec {
         val strippedCardStoreBlk = cardStoreBlk.filterNot {
           case nir.Inst.Let(
                 _,
-                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _),
+                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _, _),
                 _
               ) =>
             true
@@ -5117,7 +5160,14 @@ class HelixLoweringTest extends CodeGenSpec {
         val atomicStoreValidInsts = writeLow.insts.flatMap {
           case let @ nir.Inst.Let(
                 id,
-                nir.Op.Store(ty, slotPtr, _, Some(_), nir.MemoryAccess.Field),
+                nir.Op.Store(
+                  ty,
+                  slotPtr,
+                  _,
+                  Some(_),
+                  nir.MemoryAccess.Field,
+                  _
+                ),
                 unw
               ) if ty != nir.Type.Byte && !replacedFieldStore =>
             replacedFieldStore = true
@@ -5183,7 +5233,7 @@ class HelixLoweringTest extends CodeGenSpec {
         val atomicStoreNoCardMutant = atomicStoreValidInsts.filterNot {
           case nir.Inst.Let(
                 _,
-                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _),
+                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), _, _, _),
                 _
               ) =>
             true
@@ -5329,7 +5379,7 @@ class HelixLoweringTest extends CodeGenSpec {
         val hasCardMarkByteStore: Seq[nir.Inst] => Boolean = _.exists {
           case nir.Inst.Let(
                 _,
-                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), Some(_), _),
+                nir.Op.Store(nir.Type.Byte, _, nir.Val.Byte(1), Some(_), _, _),
                 _
               ) =>
             true
@@ -5407,7 +5457,8 @@ class HelixLoweringTest extends CodeGenSpec {
                     slotPtr,
                     encVal,
                     ord,
-                    nir.MemoryAccess.Field
+                    nir.MemoryAccess.Field,
+                    _
                   ),
                   unw
                 ) =>
@@ -5475,7 +5526,8 @@ class HelixLoweringTest extends CodeGenSpec {
                     slotPtr,
                     encVal,
                     ord,
-                    nir.MemoryAccess.Field
+                    nir.MemoryAccess.Field,
+                    _
                   ),
                   unw
                 ) =>
@@ -6437,7 +6489,7 @@ class HelixLoweringTest extends CodeGenSpec {
             int4Defn.insts.exists {
               case nir.Inst.Let(
                     _,
-                    nir.Op.Load(_, _, _, nir.MemoryAccess.ArrayLength),
+                    nir.Op.Load(_, _, _, nir.MemoryAccess.ArrayLength, _),
                     _
                   ) =>
                 true
@@ -6464,7 +6516,8 @@ class HelixLoweringTest extends CodeGenSpec {
                     _,
                     _,
                     _,
-                    nir.MemoryAccess.ArrayElement
+                    nir.MemoryAccess.ArrayElement,
+                    _
                   ),
                   _
                 ) =>
@@ -6681,6 +6734,7 @@ class HelixLoweringTest extends CodeGenSpec {
                       nir.Val.Local(id, _),
                       nir.Val.Null,
                       _,
+                      _,
                       _
                     ),
                     _
@@ -6809,6 +6863,7 @@ class HelixLoweringTest extends CodeGenSpec {
                       _,
                       nir.Val.Byte(1),
                       Some(nir.MemoryOrder.Monotonic),
+                      _,
                       _
                     ),
                     _
@@ -6982,7 +7037,7 @@ class HelixLoweringTest extends CodeGenSpec {
               nnLow.insts.exists {
                 case nir.Inst.Let(
                       _,
-                      nir.Op.Load(_, _, None, nir.MemoryAccess.ArrayElement),
+                      nir.Op.Load(_, _, None, nir.MemoryAccess.ArrayElement, _),
                       _
                     ) =>
                   true
@@ -7015,7 +7070,7 @@ class HelixLoweringTest extends CodeGenSpec {
               eqLow.insts.exists {
                 case nir.Inst.Let(
                       _,
-                      nir.Op.Load(_, _, None, nir.MemoryAccess.ArrayElement),
+                      nir.Op.Load(_, _, None, nir.MemoryAccess.ArrayElement, _),
                       _
                     ) =>
                   true
@@ -7064,7 +7119,7 @@ class HelixLoweringTest extends CodeGenSpec {
               idxLow.insts.exists {
                 case nir.Inst.Let(
                       _,
-                      nir.Op.Load(_, _, None, nir.MemoryAccess.ArrayElement),
+                      nir.Op.Load(_, _, None, nir.MemoryAccess.ArrayElement, _),
                       _
                     ) =>
                   true
@@ -7101,7 +7156,7 @@ class HelixLoweringTest extends CodeGenSpec {
             val sameArrayElemLoads = sameLow.insts.collect {
               case nir.Inst.Let(
                     id,
-                    nir.Op.Load(ty, _, None, nir.MemoryAccess.ArrayElement),
+                    nir.Op.Load(ty, _, None, nir.MemoryAccess.ArrayElement, _),
                     _
                   ) =>
                 (id, ty)
@@ -7188,7 +7243,13 @@ class HelixLoweringTest extends CodeGenSpec {
             val evacLoadIds = sumLow.insts.collect {
               case nir.Inst.Let(
                     id,
-                    nir.Op.Load(nir.Type.Byte, nir.Val.Local(ptrId, _), _, _),
+                    nir.Op.Load(
+                      nir.Type.Byte,
+                      nir.Val.Local(ptrId, _),
+                      _,
+                      _,
+                      _
+                    ),
                     _
                   ) if evacPtrIds.contains(ptrId) =>
                 id
@@ -7340,7 +7401,7 @@ class HelixLoweringTest extends CodeGenSpec {
               _
             ) if g == Lower.GCHelixStateName && idx == fieldIdx =>
           fieldPtrs += id
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(p, _), _, _), _)
+        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(p, _), _, _, _), _)
             if fieldPtrs.contains(p) =>
           count += 1
         case _ => ()
@@ -7981,6 +8042,7 @@ class HelixLoweringTest extends CodeGenSpec {
                 _,
                 nir.Val.Byte(1),
                 Some(nir.MemoryOrder.Monotonic),
+                _,
                 _
               ),
               _
@@ -8129,6 +8191,7 @@ class HelixLoweringTest extends CodeGenSpec {
                     _,
                     nir.Val.Byte(1),
                     Some(nir.MemoryOrder.Monotonic),
+                    _,
                     _
                   ),
                   _
@@ -8401,7 +8464,11 @@ class HelixLoweringTest extends CodeGenSpec {
           id
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(ptr, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(ptr, _), _, _, _),
+              _
+            ) =>
           fieldPtrs.contains(ptr)
         case _ => false
       }
@@ -8896,7 +8963,11 @@ class HelixLoweringTest extends CodeGenSpec {
           n
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+              _
+            ) =>
           ptrIds.contains(id)
         case _ => false
       }
@@ -9309,7 +9380,8 @@ class HelixLoweringTest extends CodeGenSpec {
                   nir.Type.Int,
                   _,
                   Some(nir.MemoryOrder.Unordered),
-                  nir.MemoryAccess.ArrayElement
+                  nir.MemoryAccess.ArrayElement,
+                  _
                 ),
                 _
               ) =>
@@ -9323,7 +9395,8 @@ class HelixLoweringTest extends CodeGenSpec {
                   _,
                   nir.Val.Local(vId, nir.Type.Int),
                   Some(nir.MemoryOrder.Unordered),
-                  nir.MemoryAccess.ArrayElement
+                  nir.MemoryAccess.ArrayElement,
+                  _
                 ),
                 _
               ) =>
@@ -9431,7 +9504,7 @@ class HelixLoweringTest extends CodeGenSpec {
         val arrSearchOrig = findDefn(origGenerated, "searchArrayRef")
         val arrSearchLow = findDefn(loweredDefns, "searchArrayRef")
         val evacByteLoadIds = arrSearchLow.insts.collect {
-          case nir.Inst.Let(id, nir.Op.Load(nir.Type.Byte, _, _, _), _) => id
+          case nir.Inst.Let(id, nir.Op.Load(nir.Type.Byte, _, _, _, _), _) => id
         }.toSet
         val evacCondIds = arrSearchLow.insts.collect {
           case nir.Inst.Let(
@@ -9940,7 +10013,7 @@ class HelixLoweringTest extends CodeGenSpec {
         val staleCardInsts = multiLow.insts.flatMap {
           case ld @ nir.Inst.Let(
                 _,
-                nir.Op.Load(nir.Type.Ptr, nir.Val.Local(gepId, _), _, _),
+                nir.Op.Load(nir.Type.Ptr, nir.Val.Local(gepId, _), _, _, _),
                 _
               )
               if !injectedStaleCardSafepoint && cardBiasGepIds.contains(
@@ -10100,7 +10173,8 @@ class HelixLoweringTest extends CodeGenSpec {
                   nir.Type.Int,
                   _,
                   Some(nir.MemoryOrder.Unordered),
-                  nir.MemoryAccess.ArrayElement
+                  nir.MemoryAccess.ArrayElement,
+                  _
                 ),
                 _
               ) =>
@@ -10319,7 +10393,7 @@ class HelixLoweringTest extends CodeGenSpec {
             val mutatedShape2 = lowDefn.insts.map {
               case inst @ nir.Inst.Let(
                     id,
-                    nir.Op.Store(nir.Type.Int, ptr, _, mem, acc),
+                    nir.Op.Store(nir.Type.Int, ptr, _, mem, acc, _),
                     unwind
                   ) if shape2Mutated == 0 =>
                 shape2Mutated += 1
@@ -10406,7 +10480,11 @@ class HelixLoweringTest extends CodeGenSpec {
           n
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+              _
+            ) =>
           ptrIds.contains(id)
         case _ => false
       }
@@ -10637,7 +10715,11 @@ class HelixLoweringTest extends CodeGenSpec {
           n
       }.toSet
       insts.count {
-        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _, _), _) =>
+        case nir.Inst.Let(
+              _,
+              nir.Op.Load(_, nir.Val.Local(id, _), _, _, _),
+              _
+            ) =>
           ptrIds.contains(id)
         case _ => false
       }
@@ -10684,8 +10766,8 @@ class HelixLoweringTest extends CodeGenSpec {
         // remains guarded AFTER the volatile acquire load of `PublishBox.ready`
         // (i.e. NOT hoisted into a pre-strip block before `ready` is read).
         val firstVolIdx = spinRead.insts.indexWhere {
-          case nir.Inst.Let(_, nir.Op.Load(_, _, Some(_), _), _) => true
-          case _                                                 => false
+          case nir.Inst.Let(_, nir.Op.Load(_, _, Some(_), _, _), _) => true
+          case _                                                    => false
         }
         val firstValueOffsetIdx = spinRead.insts.indexWhere {
           case nir.Inst.Let(
@@ -10709,7 +10791,7 @@ class HelixLoweringTest extends CodeGenSpec {
         // BEFORE the first volatile load in `spinRead` (which would happen if
         // `p.value` had been hoisted into `fastCalcL`).
         val intLoadBeforeVol = spinRead.insts.take(firstVolIdx).exists {
-          case nir.Inst.Let(_, nir.Op.Load(nir.Type.Int, _, None, _), _) =>
+          case nir.Inst.Let(_, nir.Op.Load(nir.Type.Int, _, None, _, _), _) =>
             true
           case _ => false
         }
@@ -10746,7 +10828,13 @@ class HelixLoweringTest extends CodeGenSpec {
         val evacLoads = sumStride.insts.count {
           case nir.Inst.Let(
                 _,
-                nir.Op.Load(_, nir.Val.Global(g: nir.Global.Member, _), _, _),
+                nir.Op.Load(
+                  _,
+                  nir.Val.Global(g: nir.Global.Member, _),
+                  _,
+                  _,
+                  _
+                ),
                 _
               )
               if g.sig.unmangled == nir.Sig.Extern(
@@ -11841,6 +11929,94 @@ class HelixLoweringTest extends CodeGenSpec {
             fnIr.contains("!dbg") || fnIr.contains("llvm.dbg.")
           )
         }
+    }
+  }
+
+  @Test def helixSimdAlignmentAndTargetFeaturesPreserved(): Unit = {
+    import scala.scalanative.build.{GC, LTO, Mode}
+
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.annotation._
+           |import scala.scalanative.annotation.TargetFeature._
+           |import scala.scalanative.simd._
+           |import scala.scalanative.unsafe._
+           |
+           |object Featured {
+           |  @noinline @targetFeatures(X86.avx, "v")
+           |  def checkAndAdd(ptr: Ptr[Int], n: Int): Int = {
+           |    if (n < 0) throw new IllegalArgumentException("neg: " + n)
+           |    val loaded = Int32x4.load(ptr)
+           |    val sum = loaded + Int32x4.splat(n)
+           |    sum.storeAligned(ptr)
+           |    sum(0)
+           |  }
+           |}
+           |
+           |object Main {
+           |  @noinline def simdLoadStore(ptr: Ptr[Int], v: Int32x4): Int = {
+           |    val loaded = Int32x4.load(ptr)
+           |    (loaded + v).storeAligned(ptr)
+           |    loaded(0)
+           |  }
+           |
+           |  def main(args: Array[String]): Unit = {
+           |    val p = stackalloc[Int](4)
+           |    println(simdLoadStore(p, Int32x4.splat(args.length)))
+           |    println(Featured.checkAndAdd(p, args.length))
+           |  }
+           |}
+           |""".stripMargin
+    )
+
+    codegen(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withTargetTriple("x86_64-unknown-linux-gnu")
+        .withGC(GC.helix)
+        .withMode(Mode.releaseFast)
+        .withLTO(LTO.none)
+        .withMultithreading(true)
+        .withEmitTextualIR(true)
+    ) {
+      case (_, _, outfiles) =>
+        val ir = emittedIr(outfiles)
+        val simdLines = functionLines(ir, "5Main$D13simdLoadStore")
+        val loadLines = simdLines.filter(_.contains("load <4 x i32>, ptr"))
+        val storeLines = simdLines.filter(_.contains("store <4 x i32>"))
+        assertEquals(
+          s"Expected exactly one SIMD vector load:\n${simdLines.mkString("\n")}",
+          1,
+          loadLines.size
+        )
+        assertTrue(
+          s"Helix lowering must preserve align 4 on unaligned SIMD load: ${loadLines.head}",
+          loadLines.head.contains("align 4")
+        )
+        assertEquals(
+          s"Expected exactly one SIMD vector store:\n${simdLines.mkString("\n")}",
+          1,
+          storeLines.size
+        )
+        assertTrue(
+          s"Helix lowering must preserve align 16 on aligned SIMD store: ${storeLines.head}",
+          storeLines.head.contains("align 16")
+        )
+        val defineLines =
+          ir.linesIterator.filter(_.startsWith("define ")).toSeq
+        assertFalse(
+          "@targetFeatures method must not be cold-outlined under Helix",
+          defineLines.exists(l =>
+            l.contains("$helix_cold$") && l.contains("checkAndAdd")
+          )
+        )
+        assertFalse(
+          "@targetFeatures method must not be emitted as available_externally",
+          defineLines.exists(l =>
+            l.startsWith("define available_externally") &&
+              l.contains("checkAndAdd")
+          )
+        )
     }
   }
 }

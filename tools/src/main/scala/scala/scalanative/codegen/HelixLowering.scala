@@ -562,7 +562,7 @@ private[scalanative] final class HelixLowering(
           case nir.Op.Arrayload(ty, _, _) if isHelixReferenceType(ty) =>
             candidates += id
             refNullNodes += id
-          case nir.Op.Load(ty, _, _, _) if isHelixReferenceType(ty) =>
+          case nir.Op.Load(ty, _, _, _, _) if isHelixReferenceType(ty) =>
             candidates += id
             refNullNodes += id
           case nir.Op.AtomicLoad(ty, _, _) if isHelixReferenceType(ty) =>
@@ -878,7 +878,7 @@ private[scalanative] final class HelixLowering(
                 unsafePtrLocals += id.id
               case nir.Op.Conv(conv, _, _) if conv != nir.Conv.Bitcast =>
                 unsafePtrLocals += id.id
-              case nir.Op.Load(nir.Type.Ptr, _, _, _) | nir.Op.AtomicLoad(nir.Type.Ptr, _, _) | nir.Op.AtomicUpdate(_, nir.Type.Ptr, _, _, _) =>
+              case nir.Op.Load(nir.Type.Ptr, _, _, _, _) | nir.Op.AtomicLoad(nir.Type.Ptr, _, _) | nir.Op.AtomicUpdate(_, nir.Type.Ptr, _, _, _) =>
                 unsafePtrLocals += id.id
               case vl: nir.Op.Varload if vl.resty == nir.Type.Ptr =>
                 unsafePtrLocals += id.id
@@ -909,7 +909,7 @@ private[scalanative] final class HelixLowering(
                 defBlock(id.id) = blk
                 defIdx(id.id) = idx
                 candList += id
-              case nir.Op.Load(ty, _, _, _)
+              case nir.Op.Load(ty, _, _, _, _)
                   if unwind == nir.Next.None &&
                     CompressedReferences.isCompressedFieldType(ty) =>
                 defBlock(id.id) = blk
@@ -1421,7 +1421,7 @@ private[scalanative] final class HelixLowering(
                       ptrtointRefLocals.contains(slot) &&
                       ptrtointRefLocals.add(id))
                     changed = true
-                case nir.Op.Store(ty, ptr, value, _, _) =>
+                case nir.Op.Store(ty, ptr, value, _, _, _) =>
                   stackRootOf(ptr).foreach { slot =>
                     if (isManagedRefDerived(value) &&
                         refDerivedPtrs.add(slot))
@@ -1483,7 +1483,7 @@ private[scalanative] final class HelixLowering(
                         ptrtointRefLocals.add(slot))
                       changed = true
                   }
-                case nir.Op.Load(ty, ptr, _, _) =>
+                case nir.Op.Load(ty, ptr, _, _, _) =>
                   stackRootOf(ptr).foreach { slot =>
                     if (refDerivedPtrs.contains(slot) &&
                         refDerivedPtrs.add(id))
@@ -1569,7 +1569,7 @@ private[scalanative] final class HelixLowering(
     insts.foreach {
       case nir.Inst.Let(_, _: nir.Op.Stackalloc, _) =>
         hasStackalloc = true
-      case nir.Inst.Let(_, nir.Op.Store(ty, _, _, _, _), _)
+      case nir.Inst.Let(_, nir.Op.Store(ty, _, _, _, _, _), _)
           if ty == nir.Type.Ptr || isPointerSizedIntType(ty) ||
             (!meta.usesCompressedRefs && isHelixReferenceType(ty)) =>
         hasRawPtrOrCarrierStore = true
@@ -1728,7 +1728,7 @@ private[scalanative] final class HelixLowering(
                   if (!isNonEscapingStackCallee(fnPtr)) {
                     args.foreach(a => escapingRoots ++= rootsOf(a))
                   }
-                case nir.Op.Store(_, _, value, _, _) =>
+                case nir.Op.Store(_, _, value, _, _, _) =>
                   escapingRoots ++= rootsOf(value)
                 case nir.Op.AtomicStore(_, _, value, _) =>
                   escapingRoots ++= rootsOf(value)
@@ -2148,7 +2148,7 @@ private[scalanative] final class HelixLowering(
                   case _ =>
                     scanStopped = true
                 }
-              case nir.Op.Load(_, _, ordOpt, _) =>
+              case nir.Op.Load(_, _, ordOpt, _, _) =>
                 if (ordOpt.exists(o =>
                       o != nir.MemoryOrder.Unordered &&
                         o != nir.MemoryOrder.Monotonic
@@ -2567,7 +2567,7 @@ private[scalanative] final class HelixLowering(
         if (isMayBeStackallocVal(ptr)) mayBeStackallocAliases += n
       case nir.Op.Conv(conv, _, _) if conv != nir.Conv.Bitcast =>
         mayBeStackallocAliases += n
-      case nir.Op.Load(ty, _, ordOpt, _) =>
+      case nir.Op.Load(ty, _, ordOpt, _, _) =>
         if (ty == nir.Type.Ptr) {
           mayBeStackallocAliases += n
         }
@@ -2853,7 +2853,8 @@ private[scalanative] final class HelixLowering(
       knownNonNull: Boolean = false,
       knownHeapOnly: Boolean = false,
       access: nir.MemoryAccess = nir.MemoryAccess.Raw,
-      lazySlotPtr: Option[() => nir.Val] = None
+      lazySlotPtr: Option[() => nir.Val] = None,
+      alignment: Option[Int] = None
   )(implicit
       fresh: nir.Fresh,
       srcPosition: nir.SourcePosition,
@@ -2901,7 +2902,7 @@ private[scalanative] final class HelixLowering(
         val rawEncId = rawPreEncLocalOpt.get
         buf.let(
           rawEncId,
-          nir.Op.Load(nir.Type.Int, slotPtr, effectiveLoadOrder, access),
+          nir.Op.Load(nir.Type.Int, slotPtr, effectiveLoadOrder, access, alignment),
           unwind
         )
         val encVal = nir.Val.Local(rawEncId, nir.Type.Int)
@@ -2909,7 +2910,7 @@ private[scalanative] final class HelixLowering(
         return
       }
       val enc = buf.let(
-        nir.Op.Load(nir.Type.Int, slotPtr, effectiveLoadOrder, access),
+        nir.Op.Load(nir.Type.Int, slotPtr, effectiveLoadOrder, access, alignment),
         unwind
       )
       if (nullCheckOnlyLocals.contains(n)) {
@@ -3026,7 +3027,7 @@ private[scalanative] final class HelixLowering(
       }
     } else if (needsLvb) {
       val loaded = buf.let(
-        nir.Op.Load(ty, slotPtr, effectiveLoadOrder, access),
+        nir.Op.Load(ty, slotPtr, effectiveLoadOrder, access, alignment),
         unwind
       )
       val nullGuardFirst =
@@ -3052,7 +3053,7 @@ private[scalanative] final class HelixLowering(
       }
       buf.let(
         n,
-        nir.Op.Load(ty, slotPtr, effectiveLoadOrder, access),
+        nir.Op.Load(ty, slotPtr, effectiveLoadOrder, access, alignment),
         unwind
       )
     }
@@ -3185,7 +3186,8 @@ private[scalanative] final class HelixLowering(
       currentDefnName: nir.Global,
       unwind: => nir.Next,
       access: nir.MemoryAccess = nir.MemoryAccess.Raw,
-      origStoreLetId: Option[nir.Local] = None
+      origStoreLetId: Option[nir.Local] = None,
+      alignment: Option[Int] = None
   )(implicit
       fresh: nir.Fresh,
       srcPosition: nir.SourcePosition,
@@ -3194,7 +3196,7 @@ private[scalanative] final class HelixLowering(
     if (!platform.useHelixGCBarriers || !isHeapOrGlobal) {
       buf.let(
         n,
-        nir.Op.Store(ty, slotPtr, storeVal, memoryOrder, access),
+        nir.Op.Store(ty, slotPtr, storeVal, memoryOrder, access, alignment),
         unwind
       )
       return
@@ -3299,7 +3301,8 @@ private[scalanative] final class HelixLowering(
               slotPtr,
               nir.Val.Local(preBoundEncId, nir.Type.Int),
               effectiveCompressedOrder,
-              access
+              access,
+              alignment
             ),
             unwind
           )
@@ -3329,7 +3332,8 @@ private[scalanative] final class HelixLowering(
               slotPtr,
               encoded,
               effectiveCompressedOrder,
-              access
+              access,
+              alignment
             ),
             unwind
           )
@@ -3342,7 +3346,7 @@ private[scalanative] final class HelixLowering(
         else memoryOrder
       buf.let(
         n,
-        nir.Op.Store(ty, slotPtr, effStoreVal, effectiveOrder, access),
+        nir.Op.Store(ty, slotPtr, effStoreVal, effectiveOrder, access, alignment),
         unwind
       )
     }

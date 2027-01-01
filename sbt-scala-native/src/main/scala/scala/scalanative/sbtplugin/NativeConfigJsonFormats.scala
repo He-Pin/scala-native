@@ -8,7 +8,8 @@ import scala.scalanative.nir
 
 import sjsonnew.BasicJsonProtocol.{
   BooleanJsonFormat, DoubleJsonFormat, FloatJsonFormat, IntJsonFormat,
-  LongJsonFormat, StringJsonFormat, optionFormat, seqFormat, vectorFormat
+  LongJsonFormat, StringJsonFormat, optionFormat, seqFormat, tuple2Format,
+  vectorFormat
 }
 import sjsonnew.{Builder, JsonFormat, Unbuilder, deserializationError}
 
@@ -278,6 +279,18 @@ object NativeConfigJsonFormats {
       MapStringVecStringJsonFormat
         .read(jsOpt, unbuilder)
         .map { case (k, v) => (k, v: Iterable[String]) }
+  }
+
+  implicit object ResourceMergeStrategyJsonFormat extends JsonFormat[ResourceMergeStrategy] {
+    def write[J](obj: ResourceMergeStrategy, builder: Builder[J]): Unit =
+      StringJsonFormat.write(obj.name, builder)
+
+    def read[J](jsOpt: Option[J], unbuilder: Unbuilder[J]): ResourceMergeStrategy = {
+      val name = StringJsonFormat.read(jsOpt, unbuilder)
+      ResourceMergeStrategy.values
+        .find(_.name == name)
+        .getOrElse(DeserializationError(name, ResourceMergeStrategy.values.map(_.name).toSet))
+    }
   }
 
   // --- Optimizer / semantics / source-level debugging ----------------------------------------
@@ -608,6 +621,7 @@ object NativeConfigJsonFormats {
       final val EmbedResources = "embedResources"
       final val ResourceIncludePatterns = "resourceIncludePatterns"
       final val ResourceExcludePatterns = "resourceExcludePatterns"
+      final val ResourceMergeStrategies = "resourceMergeStrategies"
       final val ServiceProviders = "serviceProviders"
       final val BaseName = "baseName"
       final val OptimizerConfig = "optimizerConfig"
@@ -642,6 +656,7 @@ object NativeConfigJsonFormats {
       builder.addField(Field.EmbedResources, obj.embedResources)
       builder.addField(Field.ResourceIncludePatterns, obj.resourceIncludePatterns)
       builder.addField(Field.ResourceExcludePatterns, obj.resourceExcludePatterns)
+      builder.addField(Field.ResourceMergeStrategies, obj.resourceMergeStrategies)
       builder.addField(Field.ServiceProviders, obj.serviceProviders)
       builder.addField(Field.BaseName, obj.baseName)
       builder.addField(Field.OptimizerConfig, obj.optimizerConfig)
@@ -680,6 +695,9 @@ object NativeConfigJsonFormats {
           .withEmbedResources(unbuilder.readField[Boolean](Field.EmbedResources))
           .withResourceIncludePatterns(unbuilder.readField[Seq[String]](Field.ResourceIncludePatterns))
           .withResourceExcludePatterns(unbuilder.readField[Seq[String]](Field.ResourceExcludePatterns))
+          .withResourceMergeStrategies(
+            unbuilder.readField[ResourceMergeStrategy.Rules](Field.ResourceMergeStrategies)
+          )
           .withServiceProviders(
             ServiceProvidersJsonFormat.read(
               unbuilder.lookupField(Field.ServiceProviders),

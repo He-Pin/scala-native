@@ -330,8 +330,9 @@ private[scalanative] object HelixLoweringAnalysis {
         isSafepointFreeIsOrAs(op)
       case _: nir.Op.Fieldload | _: nir.Op.Fieldstore | _: nir.Op.Field | _: nir.Op.Load | _: nir.Op.Store | _: nir.Op.Fence | _: nir.Op.AtomicLoad |
           _: nir.Op.AtomicStore | _: nir.Op.AtomicUpdate | _: nir.Op.CmpXchg | _: nir.Op.AtomicFence | _: nir.Op.Elem | _: nir.Op.Extract | _: nir.Op.Insert |
-          _: nir.Op.Conv | _: nir.Op.Bin | _: nir.Op.Comp | _: nir.Op.Copy | _: nir.Op.Arrayload | _: nir.Op.Arraystore | _: nir.Op.Arraylength |
-          _: nir.Op.SizeOf | _: nir.Op.AlignmentOf | _: nir.Op.Var | _: nir.Op.Varload | _: nir.Op.Varstore | _: nir.Op.Stackalloc | _: nir.Op.Method =>
+          _: nir.Op.Vector | _: nir.Op.Conv | _: nir.Op.Bin | _: nir.Op.Comp | _: nir.Op.Copy | _: nir.Op.Arrayload | _: nir.Op.Arraystore |
+          _: nir.Op.Arraylength | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf | _: nir.Op.Var | _: nir.Op.Varload | _: nir.Op.Varstore | _: nir.Op.Stackalloc |
+          _: nir.Op.Method =>
         true
       case _ => false
     }
@@ -603,7 +604,7 @@ private[scalanative] object HelixLoweringAnalysis {
                   if (fname != nir.Rt.StringValueName) markEscape(v)
                 case nir.Op.Arraystore(_, _, _, v) =>
                   markEscape(v)
-                case nir.Op.Store(_, _, v, _, _) =>
+                case nir.Op.Store(_, _, v, _, _, _) =>
                   markEscape(v)
                 case nir.Op.Varstore(_, v) =>
                   markEscape(v)
@@ -885,7 +886,7 @@ private[scalanative] object HelixLoweringAnalysis {
     def isAcquireSyncOp(op: nir.Op): Boolean = op match {
       case _: nir.Op.Fence | _: nir.Op.AtomicFence | _: nir.Op.AtomicLoad | _: nir.Op.AtomicStore | _: nir.Op.AtomicUpdate | _: nir.Op.CmpXchg =>
         true
-      case nir.Op.Load(_, _, Some(_), _) =>
+      case nir.Op.Load(_, _, Some(_), _, _) =>
         true
       case nir.Op.Fieldload(_, _, fname) =>
         meta.analysis.infos.get(fname) match {
@@ -1233,7 +1234,7 @@ private[scalanative] object HelixLoweringAnalysis {
               if (ps.nonEmpty) labelParams(lid.id) = ps.map(_.id.id)
             case nir.Inst.Let(id, nir.Op.Method(recv, sig), _) =>
               resolveLeafMethod(recv, sig).foreach(methodTargets(id.id) = _)
-            case nir.Inst.Let(_, nir.Op.Store(stTy, _, _, memOrder, _), _) if isNonAtomicOrder(memOrder) && isRawStoreValTy(stTy) =>
+            case nir.Inst.Let(_, nir.Op.Store(stTy, _, _, memOrder, _, _), _) if isNonAtomicOrder(memOrder) && isRawStoreValTy(stTy) =>
               hasSinkCandidate = true
             case nir.Inst.Let(_, nir.Op.Call(_, calleeVal, _), _) if !hasSinkCandidate =>
               if (resolveMonomorphicTarget(calleeVal, methodTargets)
@@ -1341,7 +1342,7 @@ private[scalanative] object HelixLoweringAnalysis {
                             }
                           }
                         }
-                    case nir.Op.Store(stTy, destPtr, storeVal, memOrder, _)
+                    case nir.Op.Store(stTy, destPtr, storeVal, memOrder, _, _)
                         if isOffHeapRawStoreSink(
                           stTy,
                           destPtr,
@@ -1529,7 +1530,7 @@ private[scalanative] object HelixLoweringAnalysis {
                             }
                           }
                         }
-                    case nir.Op.Store(stTy, destPtr, storeVal, memOrder, _)
+                    case nir.Op.Store(stTy, destPtr, storeVal, memOrder, _, _)
                         if isOffHeapRawStoreSink(
                           stTy,
                           destPtr,
@@ -2035,7 +2036,7 @@ private[scalanative] object HelixLoweringAnalysis {
                     if (isModuleCtor || valMentionsObj(arr)) {
                       stop = true
                     }
-                  case nir.Op.Store(_, ptr, value, _, _) =>
+                  case nir.Op.Store(_, ptr, value, _, _, _) =>
                     if (valMentionsObj(ptr)) {
                       stop = true
                     } else if (valMentionsObj(value)) {
@@ -2065,7 +2066,7 @@ private[scalanative] object HelixLoweringAnalysis {
                     if (isModuleCtor || valMentionsObj(obj)) stop = true
                   case nir.Op.Elem(_, ptr, _) =>
                     if (isModuleCtor || valMentionsObj(ptr)) stop = true
-                  case nir.Op.Load(_, ptr, _, _) =>
+                  case nir.Op.Load(_, ptr, _, _, _) =>
                     if (isModuleCtor || valMentionsObj(ptr)) stop = true
                   case nir.Op.AtomicLoad(_, ptr, _) =>
                     if (isModuleCtor || valMentionsObj(ptr)) stop = true
@@ -3737,6 +3738,7 @@ private[scalanative] object HelixLoweringAnalysis {
               !d.attrs.isStub &&
               d.attrs.inlineHint == nir.Attr.MayInline &&
               d.attrs.opt != nir.Attr.NoOpt &&
+              d.attrs.targetFeatures.isEmpty &&
               !d.name.sig.isGenerated &&
               !ExternalThreadEntry.shouldGuard(d) &&
               !meta.analysis.references.isSelfRecursive(d.name) &&
@@ -3804,6 +3806,7 @@ private[scalanative] object HelixLoweringAnalysis {
               !d.attrs.isExtern &&
               !d.attrs.isStub &&
               d.attrs.opt != nir.Attr.NoOpt &&
+              d.attrs.targetFeatures.isEmpty &&
               !d.hasUnwind &&
               !d.hasStackalloc &&
               !ExternalThreadEntry.shouldGuard(d) &&

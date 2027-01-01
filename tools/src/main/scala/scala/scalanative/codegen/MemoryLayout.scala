@@ -75,6 +75,8 @@ private[scalanative] object MemoryLayout {
         sizeOf(ty, compressedRefs) * n
       case nir.Type.StructValue(tys) =>
         MemoryLayout(tys, compressedRefs).size
+      case nir.Type.Vector(ty, n) =>
+        sizeOf(ty, compressedRefs) * n
       case _ =>
         unsupported(s"sizeof $ty")
     }
@@ -99,6 +101,10 @@ private[scalanative] object MemoryLayout {
         1
       case nir.Type.StructValue(tys) =>
         tys.map(alignmentOf(_, compressedRefs)).max
+      case _: nir.Type.Vector =>
+        val size = sizeOf(ty, compressedRefs)
+        if (size == 16) platform.alignmentOf128BitVectors
+        else size
       case _ =>
         unsupported(s"alignment $ty")
     }
@@ -121,13 +127,11 @@ private[scalanative] object MemoryLayout {
     }
 
   /** Alignment assumed by loads and stores, raw pointers to 64-bit values are
-   *  not guaranteed to be 8-byte aligned on 32-bit targets.
+   *  not guaranteed to be 8-byte aligned on 32-bit targets. Neither are vectors
+   *  aligned to their size: objects on the heap are aligned to a word.
    */
   def accessAlignmentOf(ty: nir.Type)(implicit platform: PlatformInfo): Long =
-    ty match {
-      case nir.Type.Long | nir.Type.Double => platform.sizeOfPtr
-      case _                               => alignmentOf(ty)
-    }
+    alignmentOf(ty).min(platform.sizeOfPtr)
 
   def align(offset: Long, alignment: Long): Long = {
     val padding = (alignment - offset % alignment) % alignment

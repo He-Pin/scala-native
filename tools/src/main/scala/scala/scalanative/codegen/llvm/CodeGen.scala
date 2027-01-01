@@ -345,6 +345,7 @@ object CodeGen {
             !d.attrs.isStub &&
             d.attrs.opt != nir.Attr.NoOpt &&
             d.attrs.inlineHint != nir.Attr.NoInline &&
+            d.attrs.targetFeatures.isEmpty &&
             !d.hasUnwind &&
             !d.hasStackalloc &&
             !d.name.sig.isExtern &&
