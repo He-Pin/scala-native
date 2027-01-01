@@ -37,7 +37,8 @@ private[scalanative] object Lower {
   private[codegen] def shouldGenerateStackOverflowChecks(
       defn: nir.Defn.Define
   )(implicit meta: Metadata): Boolean = {
-    if (!defn.name.sig.isMethod) false
+    val sig = defn.name.sig
+    if (!sig.isMethod && !sig.isDuplicate) false
     else {
       val owner = defn.name.top
       val ownerName = defn.name.top.id
@@ -53,9 +54,20 @@ private[scalanative] object Lower {
             ownerName == "java.lang.AbstractStringBuilder" ||
             ownerName == "java.lang.System$"
           }
-      !shouldSkip && meta.analysis.references.isSelfRecursive(defn.name)
+      !shouldSkip && isSelfRecursive(defn.name)
     }
   }
+
+  // Copies of a method specialized by the optimizer recurse as it does
+  private def isSelfRecursive(
+      name: nir.Global.Member
+  )(implicit meta: Metadata): Boolean =
+    meta.analysis.references.isSelfRecursive(name) ||
+      name.sig.isDuplicate && (name.sig.unmangled match {
+        case nir.Sig.Duplicate(of, _) =>
+          isSelfRecursive(nir.Global.Member(name.owner, of))
+        case _ => false
+      })
 
   private[codegen] def shouldGenerateGCYieldPoints(
       defn: nir.Defn.Define
@@ -384,7 +396,13 @@ private[scalanative] object Lower {
       val activeGraph =
         if (loopVersioning.rewrote) Graph(insts)
         else currentDefnGraph.get
-      ScopedVar.scoped(currentDefnGraph := activeGraph) {
+      val activeColdBlocks =
+        if (loopVersioning.rewrote) new AllocationFastPath.ColdBlocks(defn, activeGraph)
+        else coldBlocks.get
+      ScopedVar.scoped(
+        currentDefnGraph := activeGraph,
+        coldBlocks := activeColdBlocks
+      ) {
         if (platform.useHelixGCBarriers) {
           helixLowering.resetMethodState()
           helixLowering.configureLoopVersioning(loopVersioning)
@@ -546,13 +564,15 @@ private[scalanative] object Lower {
           genGCYieldpoint(buf)(defn.pos, nir.ScopeId.TopLevel)
         }
 
-        // Stack checks can throw too; use the entry cleanup handler when present.
-        // On Windows the VEH only sets a pending flag; this poll throws so
-        // synchronized/finally cleanup runs outside the vectored-handler context.
-        // The check reads C thread-local state (a call on Darwin), so first poll
-        // a global count of the threads that have a pending overflow or a guard
-        // to protect again, and call into C only when it is non-zero.
-        if (Lower.shouldGenerateStackOverflowChecks(defn)) {
+        // A pending stack overflow is thrown here, outside the signal or
+        // vectored-handler context, so that synchronized/finally cleanup runs.
+        // With StackOverflowPoll a fault of the poll throws it. The poll is
+        // lowered as a plain call, so methods with an entry handler use the
+        // check, which first polls the global count (stackOverflowGuards.h).
+        if (!Lower.shouldGenerateStackOverflowChecks(defn)) ()
+        else if (platform.useStackOverflowPollTraps && entryScope.isEmpty)
+          buf.call(StackOverflowPollSig, StackOverflowPoll, Nil, nir.Next.None)(defn.pos, nir.ScopeId.TopLevel)
+        else {
           // Explicit position and scope: an implicit ScopeId here would be
           // ambiguous with `lastScopeId` below on Scala 2.
           val pos = defn.pos
@@ -581,7 +601,7 @@ private[scalanative] object Lower {
 
         val nir.Inst.Label(firstLabel, _) = insts.head: @unchecked
         currentBlock = currentDefnGraph.get.block(firstLabel)
-        helixLowering.markCurrentBlockReachable(true)
+        helixLowering.onBlockEnter(currentBlock)
         val labelPositions = nir.LocalMap.empty[Int]
         locally {
           var position = 0
@@ -1640,7 +1660,7 @@ private[scalanative] object Lower {
       val memoryOrder =
         if (field.attrs.isVolatile) Some(nir.MemoryOrder.SeqCst)
         else heapAccessOrder(ty)
-      val hints = helixLowering.fieldStoreHints(obj, name, forceStackAlloc)
+      val hints = helixLowering.fieldStoreHints(obj, name, forceStackAlloc, value)
       val knownHeapOnly = helixLowering.isGuaranteedHeapOnlyField(name)
       val objVal = genVal(buf, obj)
       val elem = genFieldElemOp(buf, objVal, name)
@@ -3977,7 +3997,7 @@ private[scalanative] object Lower {
         genGuardInBounds(buf, idx, nir.Val.Local(len, nir.Type.Int))
       }
 
-      val hints = helixLowering.arrayStoreHints(arr)
+      val hints = helixLowering.arrayStoreHints(arr, idx, value)
       val arrTy = arrayMemoryLayout(ty)
       val elemPtr = buf.elem(arrTy, arr, checkedElemPath(buf, idx), unwind)
       genStoreOp(
@@ -4612,6 +4632,18 @@ private[scalanative] object Lower {
     GC.member(nir.Sig.Extern("scalanative_GC_yield"))
   val GCYieldSig = nir.Type.Function(Nil, nir.Type.Unit)
   val GCYield = nir.Val.Global(GCYieldName, nir.Type.Ptr)
+
+  /* With PlatformInfo.useStackOverflowPollTraps, recursive methods read the
+   * page StackOverflowTrapOffset bytes past the yield point trap, which the
+   * runtime protects while a stack overflow is pending (stackOverflowGuards.c).
+   * Lowered by the code generator, never called.
+   */
+  val StackOverflowPollName =
+    GC.member(nir.Sig.Extern("scalanative_StackOverflowGuards_poll"))
+  val StackOverflowPollSig = nir.Type.Function(Nil, nir.Type.Unit)
+  val StackOverflowPoll = nir.Val.Global(StackOverflowPollName, nir.Type.Ptr)
+  // YIELDPOINT_TRAP_STACK_OVERFLOW_OFFSET in gc/shared/YieldPointTrap.h
+  final val StackOverflowTrapOffset = 65536
 
   val GCYieldPointTrapName =
     GC.member(nir.Sig.Extern("scalanative_GC_yieldpoint_trap"))

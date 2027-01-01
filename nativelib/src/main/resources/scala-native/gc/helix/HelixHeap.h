@@ -73,6 +73,11 @@ typedef struct HelixDeferredRoots {
 } HelixDeferredRoots;
 
 #define HELIX_SPECIAL_OLD_PIN_CACHE_CAP 6U
+// Sentinel `youngCleanHandle` value for `inOldPrefix` immutable raw-pointer
+// owners (e.g. `scala.scalanative.unsafe.Ptr`) confirmed to hold zero Young or
+// `YOUNG_EAGER` / `RAW_PTR` references during Init-Young STW. Distinct from any
+// valid aligned heap/mmap `SuspendedStacks` handle pointer (`>= 8B` aligned).
+#define HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN ((void *)(uintptr_t)1U)
 
 // Entry in `heap->specialObjects` (BlobArrays & ObjectTracer owners such as
 // one-shot virtual-thread SuspendedStacks). Pairing `obj` with its cached
@@ -459,6 +464,7 @@ typedef struct HelixHeap {
     size_t tlabRefillSize;
     size_t tlabMinRefillSize;
     size_t tlabMaxRefillSize;
+    size_t leafTlabMaxRefillSize;
     uint32_t maxRegions;
     size_t granuleCount;
     size_t cardCount;
@@ -1083,6 +1089,12 @@ typedef struct HelixHeap {
     size_t specialOldPrefix;
     size_t stwInitYoungSpecialOldPrefix;
     atomic_size_t specialObjectCountHint;
+    // Latched `true` once any cacheable ObjectTracer owner (e.g. one-shot
+    // virtual-thread `SuspendedStacks`) is registered or observed in
+    // `specialObjects`. Gates the Stage-2 VT-handle prefetch in
+    // `helix_workerStwScanRoots` so non-VT programs avoid redundant synchronous
+    // `allocBitmap`/`header`/`rtti` DRAM reads 4 entries ahead.
+    atomic_bool hasCacheableTracerSpecials;
     atomic_uint_fast64_t specialMpscSubmissions;
     atomic_size_t stwResumedSpecials;
     atomic_size_t stwResumedOldPrefixSpecials;
@@ -1250,6 +1262,7 @@ typedef struct HelixHeap {
     // counters governing the work-bounded single-STW micro-Young fast path.
     atomic_uint_fast64_t lastYoungCopiedBytes;
     _Atomic(uint32_t) youngMicroStwCooldown;
+    _Atomic(uint32_t) youngMicroStwBailStreak;
     atomic_uint_fast64_t youngMicroStwCompletedCount;
     atomic_uint_fast64_t youngMicroStwBailoutCount;
     // Full-phase zero-contention worker skew oracle: cache-line-padded slots

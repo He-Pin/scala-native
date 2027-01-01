@@ -126,6 +126,18 @@ object CodeGen {
         if (!enableCrossTuInlineHelpers) Map.empty
         else buildCrossTuHelpers(assembly, lowerDefinitions)
 
+      def isOneShotColdCaller(d: nir.Defn.Define): Boolean = {
+        val sig = d.name.sig
+        if (sig.isClinit || AllocationFastPath.isLazyInitSig(sig) ||
+            HelixColdOutliner.isColdOutlinedName(d.name)) true
+        else if (sig.isCtor) {
+          meta.analysis.infos.get(d.name.top) match {
+            case Some(cls: scala.scalanative.linker.Class) => cls.isModule
+            case _                                         => false
+          }
+        } else false
+      }
+
       def collectCrossTuHelpers(
           localNames: Set[nir.Global],
           loweredDefns: Seq[nir.Defn],
@@ -133,60 +145,112 @@ object CodeGen {
       ): Seq[nir.Defn.Define] =
         if (crossTuHelpers.isEmpty) Nil
         else {
-          val hop1 = mutable.HashSet.empty[nir.Global.Member]
+          val analysis = meta.helixLoweringAnalysis
+          val hop1Counts = mutable.HashMap.empty[nir.Global.Member, Int]
           loweredDefns.foreach {
-            case d: nir.Defn.Define =>
-              collectDirectHelperCalls(
+            case d: nir.Defn.Define if !isOneShotColdCaller(d) =>
+              collectDirectHelperCallCounts(
                 d.insts,
                 localNames,
                 crossTuHelpers,
-                hop1
+                hop1Counts
               )
             case _ => ()
           }
-          if (hop1.isEmpty) Nil
+          if (hop1Counts.isEmpty) Nil
           else {
-            val selectedHop1 = hop1.toSeq
-              .sortBy(g => (crossTuHelpers(g).insts.length, g.mangle))
-              .take(MaxCrossTuHop1Imports)
-            val loweredHop1 = selectedHop1.map(g => lower(crossTuHelpers(g)))
-            val importedNames = localNames ++ selectedHop1
-            val hop2 = mutable.HashSet.empty[nir.Global.Member]
-            loweredHop1.foreach { d =>
-              collectDirectHelperCalls(
-                d.insts,
-                importedNames,
-                crossTuHelpers,
-                hop2
-              )
+            def loweredHop1Limit(orig: nir.Defn.Define): Int =
+              if (orig.attrs.inlineHint == nir.Attr.AlwaysInline)
+                MaxCrossTuHop1AlwaysInlineLoweredInsts
+              else if (analysis.canElideEntryYieldPoint(orig.name) ||
+                  HelixColdOutliner.isOutlinedFastWrapper(orig, analysis))
+                MaxCrossTuHop1FastLoweredInsts
+              else MaxCrossTuHop1PlainLoweredInsts
+
+            // Rank by descending hot direct call-site count so frequently used
+            // cross-TU helpers (e.g., buffer readByte/writeByte) are never
+            // displaced by cold one-off helpers, then filter on post-lowered
+            // instruction count so barrier-heavy constructors never bloat `.text`.
+            val rankedHop1 = hop1Counts.toSeq.sortBy {
+              case (g, cnt) => (-cnt, crossTuHelpers(g).insts.length, g.mangle)
             }
-            val selectedHop2 = hop2.toSeq
-              .filter(g =>
-                crossTuHelpers(g).insts.length <= MaxCrossTuHop2Insts
-              )
-              .sortBy(g => (crossTuHelpers(g).insts.length, g.mangle))
-              .take(MaxCrossTuHop2Imports)
-            val loweredHop2 = selectedHop2.map(g => lower(crossTuHelpers(g)))
-            val importedNames2 = importedNames ++ selectedHop2
-            val hop3 = mutable.HashSet.empty[nir.Global.Member]
-            loweredHop2.foreach { d =>
-              collectDirectHelperCalls(
-                d.insts,
-                importedNames2,
-                crossTuHelpers,
-                hop3
-              )
+            val loweredHop1 = mutable.ArrayBuffer.empty[nir.Defn.Define]
+            val selectedHop1Names = mutable.HashSet.empty[nir.Global.Member]
+            val h1It = rankedHop1.iterator
+            while (h1It.hasNext && loweredHop1.length < MaxCrossTuHop1Imports) {
+              val (g, _) = h1It.next()
+              val orig = crossTuHelpers(g)
+              val low = lower(orig)
+              if (low.insts.length <= loweredHop1Limit(orig)) {
+                loweredHop1 += low
+                selectedHop1Names += g
+              }
             }
-            val analysis = meta.helixLoweringAnalysis
-            val selectedHop3 = hop3.toSeq
-              .filter(g =>
-                analysis.isLeafFastCallee(g) &&
-                  crossTuHelpers(g).insts.length <= 28
-              )
-              .sortBy(g => (crossTuHelpers(g).insts.length, g.mangle))
-              .take(12)
-            val loweredHop3 = selectedHop3.map(g => lower(crossTuHelpers(g)))
-            (loweredHop1 ++ loweredHop2 ++ loweredHop3).sortBy(_.name.mangle)
+            if (loweredHop1.isEmpty) Nil
+            else {
+              val importedNames = localNames ++ selectedHop1Names
+              val hop2Counts = mutable.HashMap.empty[nir.Global.Member, Int]
+              loweredHop1.foreach { d =>
+                collectDirectHelperCallCounts(
+                  d.insts,
+                  importedNames,
+                  crossTuHelpers,
+                  hop2Counts
+                )
+              }
+              val rankedHop2 = hop2Counts.toSeq
+                .filter {
+                  case (g, _) =>
+                    crossTuHelpers(g).insts.length <= MaxCrossTuHop2Insts
+                }
+                .sortBy {
+                  case (g, cnt) =>
+                    (-cnt, crossTuHelpers(g).insts.length, g.mangle)
+                }
+              val loweredHop2 = mutable.ArrayBuffer.empty[nir.Defn.Define]
+              val selectedHop2Names = mutable.HashSet.empty[nir.Global.Member]
+              val h2It = rankedHop2.iterator
+              while (h2It.hasNext && loweredHop2.length < MaxCrossTuHop2Imports) {
+                val (g, _) = h2It.next()
+                val low = lower(crossTuHelpers(g))
+                if (low.insts.length <= MaxCrossTuHop2LoweredInsts) {
+                  loweredHop2 += low
+                  selectedHop2Names += g
+                }
+              }
+              val importedNames2 = importedNames ++ selectedHop2Names
+              val hop3Counts = mutable.HashMap.empty[nir.Global.Member, Int]
+              loweredHop2.foreach { d =>
+                collectDirectHelperCallCounts(
+                  d.insts,
+                  importedNames2,
+                  crossTuHelpers,
+                  hop3Counts
+                )
+              }
+              val rankedHop3 = hop3Counts.toSeq
+                .filter {
+                  case (g, _) =>
+                    analysis.isLeafFastCallee(g) &&
+                      crossTuHelpers(g).insts.length <= MaxCrossTuHop3Insts
+                }
+                .sortBy {
+                  case (g, cnt) =>
+                    (-cnt, crossTuHelpers(g).insts.length, g.mangle)
+                }
+              val loweredHop3 = mutable.ArrayBuffer.empty[nir.Defn.Define]
+              val h3It = rankedHop3.iterator
+              while (h3It.hasNext && loweredHop3.length < MaxCrossTuHop3Imports) {
+                val (g, _) = h3It.next()
+                val low = lower(crossTuHelpers(g))
+                if (low.insts.length <= MaxCrossTuHop3LoweredInsts) {
+                  loweredHop3 += low
+                }
+              }
+              (loweredHop1 ++ loweredHop2 ++ loweredHop3)
+                .sortBy(_.name.mangle)
+                .toSeq
+            }
           }
         }
 
@@ -398,9 +462,16 @@ object CodeGen {
       .map { case (id, defns, _) => (id, defns) }
   }
 
-  private final val MaxCrossTuHop1Imports = 48
-  private final val MaxCrossTuHop2Imports = 24
+  private final val MaxCrossTuHop1Imports = 40
+  private final val MaxCrossTuHop2Imports = 16
   private final val MaxCrossTuHop2Insts = 36
+  private final val MaxCrossTuHop3Imports = 6
+  private final val MaxCrossTuHop3Insts = 28
+  private final val MaxCrossTuHop1PlainLoweredInsts = 220
+  private final val MaxCrossTuHop1FastLoweredInsts = 260
+  private final val MaxCrossTuHop1AlwaysInlineLoweredInsts = 360
+  private final val MaxCrossTuHop2LoweredInsts = 120
+  private final val MaxCrossTuHop3LoweredInsts = 72
 
   private def hasModuleLocalConstVal(insts: Seq[nir.Inst]): Boolean = {
     var found = false
@@ -460,11 +531,11 @@ object CodeGen {
     out.result()
   }
 
-  private def collectDirectHelperCalls(
+  private def collectDirectHelperCallCounts(
       insts: Seq[nir.Inst],
       excluded: Set[nir.Global],
       candidates: Map[nir.Global.Member, nir.Defn.Define],
-      dest: mutable.HashSet[nir.Global.Member]
+      dest: mutable.HashMap[nir.Global.Member, Int]
   ): Unit = {
     val it = insts.iterator
     while (it.hasNext) {
@@ -474,7 +545,7 @@ object CodeGen {
               nir.Op.Call(_, nir.Val.Global(callee: nir.Global.Member, _), _),
               _
             ) if !excluded.contains(callee) && candidates.contains(callee) =>
-          dest += callee
+          dest(callee) = dest.getOrElse(callee, 0) + 1
         case _ => ()
       }
     }

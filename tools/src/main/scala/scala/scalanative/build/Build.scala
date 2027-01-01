@@ -12,7 +12,7 @@ import scala.concurrent.duration.Duration
 import scala.util.{Properties, Success, Try}
 
 import scala.scalanative.codegen.llvm.CodeGen.IRGenerators
-import scala.scalanative.linker.ReachabilityAnalysis
+import scala.scalanative.linker.{ClassLoader, ReachabilityAnalysis}
 import scala.scalanative.util.Scope
 
 import ScalaNative._
@@ -43,18 +43,20 @@ object Build {
     val checksumPath = config.workDir.resolve("build-checksum")
 
     if (Files.exists(config.artifactPath) &&
-        IO.readFully(checksumPath).contains(checkSum(config).toString)) {
+        IO.readFully(checksumPath)
+          .contains(checkSum(config, config.artifactPath).toString)) {
       config.logger.info(
         "Build skipped: No changes detected in build configuration and class path contents since last build."
       )
       Future.successful(config.artifactPath)
     } else {
       run(config).andThen {
-        case Success(_) =>
+        case Success(artifact) =>
           // Need to re-calculate the checksum because the content of `output` have changed.
+          // Its path might differ from the one in the config, if clang has a new target.
           IO.write(
             path = checksumPath,
-            content = checkSum(config).toString
+            content = checkSum(config, artifact).toString
           )
       }
     }
@@ -151,16 +153,23 @@ object Build {
       // validate Config
       var config = Validator.validate(initialConfig)
       config.logger.debug(config.toString())
-      def linkNIRForEntries = ScalaNative.link(config, entries(config))
+      // Shared, so that linking again doesn't read the classpath again.
+      // Lazy, as opening it is a part of the first linking
+      lazy val classLoader = ClassLoader.fromDisk(config)
+      def loadNIRForEntries() =
+        ScalaNative.load(config, entries(config), classLoader)
 
-      linkNIRForEntries
-        .flatMap { linkerResult =>
-          val (updatedConfig, needsToReload) =
-            postReachabilityAnalysisConfigUpdate(config, linkerResult)
-          config = updatedConfig
-          if (needsToReload) linkNIRForEntries
-          else Future.successful(linkerResult)
+      loadNIRForEntries()
+        .flatMap {
+          case result: ReachabilityAnalysis.Result =>
+            val (updatedConfig, needsToReload) =
+              postReachabilityAnalysisConfigUpdate(config, result)
+            config = updatedConfig
+            if (needsToReload) loadNIRForEntries()
+            else Future.successful(result)
+          case failure => Future.successful(failure)
         }
+        .flatMap(ScalaNative.checkLinked(config, _))
         .flatMap(optimize(config, _))
         .flatMap { linkerResult =>
           ScalaNative
@@ -295,12 +304,14 @@ object Build {
     ProfileUse.cacheKey(config)
   ).toString()
 
-  /** Returns a checksum of a compilation pipeline with the given `config`. */
-  private def checkSum(config: Config): Int = {
+  /** Returns a checksum of a compilation pipeline with the given `config` that
+   *  has produced the `artifact`.
+   */
+  private def checkSum(config: Config, artifact: Path): Int = {
     // skip the whole nativeLink process if the followings are unchanged since the previous build
     // - build configuration
     // - class paths' mtime
-    // - the output native binary ('s mtime)
+    // - the output native binary (path and mtime)
     // Since the NIR code is shipped in jars, we should be able to detect the changes in NIRs.
     // One thing we miss is, we cannot detect changes in c libraries somewhere in `/usr/lib`.
     // - settings of the garbage collector and unwind info in the environment of the build
@@ -317,7 +328,8 @@ object Build {
       scalanative.codegen.ClassReference.switches,
       scalanative.codegen.CompressedReferences.switches,
       config.classPath.map(getLastModifiedChild(_)),
-      getLastModified(config.artifactPath)
+      artifact,
+      getLastModified(artifact)
     ).hashCode()
   }
 

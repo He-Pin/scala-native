@@ -191,6 +191,8 @@ void **scalanative_GC_trace_owned(void *owner, GC_ObjectTracerFn *ownerTracer,
     return NULL;
 }
 void scalanative_GC_collect(void) {}
+void scalanative_StackOverflowGuards_syncTrap() {}
+
 size_t scalanative_StackOverflowGuards_size(void) {
     return 4 * scalanative_page_size();
 }

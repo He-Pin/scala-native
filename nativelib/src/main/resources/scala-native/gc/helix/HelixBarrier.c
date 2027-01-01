@@ -1944,15 +1944,22 @@ static void registerRawPtrOwnerImpl(HelixHeap *heap, Object *obj,
                                          HELIX_REGION_FLAG_RAW_PTR);
 
     bool needRegister = false;
-    const int32_t *offsets = rtti->refFieldOffsets;
-    if (offsets != NULL) {
+    int32_t singleOff[2] = {(int32_t)sizeof(ObjectHeader), LAST_FIELD_OFFSET};
+    const int32_t *rawOffs = NULL;
+    if (LIKELY(HelixObject_HasSingleRawPtrAt0(rtti))) {
+        rawOffs = singleOff;
+    } else if (rtti->refFieldOffsets != NULL) {
+        const int32_t *offsets = rtti->refFieldOffsets;
         int i = 0;
         while (offsets[i] != LAST_FIELD_OFFSET) {
             i++;
         }
-        for (i++; offsets[i] != LAST_FIELD_OFFSET; i++) {
+        rawOffs = &offsets[i + 1];
+    }
+    if (rawOffs != NULL) {
+        for (int i = 0; rawOffs[i] != LAST_FIELD_OFFSET; i++) {
             uintptr_t w = atomic_load_explicit(
-                (_Atomic(uintptr_t) *)((uint8_t *)obj + offsets[i]),
+                (_Atomic(uintptr_t) *)((uint8_t *)obj + rawOffs[i]),
                 memory_order_relaxed);
             if (!HelixHeap_ContainsAddr(heap, w)) {
                 continue;

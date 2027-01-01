@@ -19,8 +19,8 @@ private[scalanative] object HelixLoopVersioning {
   final val CountedStripElements = 1024L
   final val UncountedStripIters = 256
   private final val MaxMethodInsts = 4096
-  private final val MaxLoopBlocks = 16
-  private final val MaxLoopInsts = 96
+  private final val MaxLoopBlocks = 24
+  private final val MaxLoopInsts = 128
   private final val MaxLoopsPerMethod = 8
   private final val MaxRceArraysPerLoop = 6
   private final val MaxHoistedFieldLoads = 6
@@ -133,12 +133,16 @@ private[scalanative] object HelixLoopVersioning {
       backPreds: Set[nir.Local],
       exitIds: IndexedSeq[nir.Local],
       exitIdSet: Set[nir.Local],
+      liveOutExitIds: IndexedSeq[nir.Local],
+      liveOutExitIdSet: Set[nir.Local],
       singleExitParams: Seq[nir.Val.Local],
       liveOutVars: IndexedSeq[nir.Val.Local],
       hasLvbLoad: Boolean,
       needsMarkingZeroGate: Boolean,
       hoistedFields: Seq[HoistedFieldSpec],
       hoistedByLoadId: Map[nir.Local, nir.Val.Local],
+      hoistedModules: Seq[(nir.Global.Top, nir.Val.Local)],
+      hoistedModuleByName: Map[nir.Global.Top, nir.Val.Local],
       countedOpt: Option[CountedLoopSpec]
   ) {
     def needsAnyBarrierGate: Boolean = hasLvbLoad || needsMarkingZeroGate
@@ -342,6 +346,40 @@ private[scalanative] object HelixLoopVersioning {
               }
             }
 
+            val hoistedModNamesOrder = mutable.ArrayBuffer.empty[nir.Global.Top]
+            val hoistedModNameSet = mutable.Set.empty[nir.Global.Top]
+            locally {
+              var prefixOk = true
+              val hit = header.insts.iterator
+              while (hit.hasNext && prefixOk) {
+                hit.next() match {
+                  case _: nir.Inst.Label                  => ()
+                  case nir.Inst.Let(_, op, nir.Next.None) =>
+                    op match {
+                      case nir.Op.Module(modName) =>
+                        if (!helixLowering.isConstantModule(modName) &&
+                            hoistedModNameSet.add(modName)) {
+                          hoistedModNamesOrder += modName
+                        }
+                      case _: nir.Op.Copy | _: nir.Op.Comp | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf =>
+                        ()
+                      case binOp: nir.Op.Bin if binOp.isPure =>
+                        ()
+                      case nir.Op.Conv(conv, toty, v)
+                          if conv != nir.Conv.Ptrtoint &&
+                            !((conv == nir.Conv.Bitcast || conv == nir.Conv.Inttoptr) &&
+                              HelixBarriers.isHelixReferenceType(toty) &&
+                              !HelixBarriers.isHelixReferenceType(v.ty)) =>
+                        ()
+                      case _ =>
+                        prefixOk = false
+                    }
+                  case _ =>
+                    prefixOk = false
+                }
+              }
+            }
+
             val bIt = bodyBlocks.iterator
             while (bIt.hasNext && valid) {
               val blk = bIt.next()
@@ -357,7 +395,7 @@ private[scalanative] object HelixLoopVersioning {
                     } else {
                       boxScanner.onType(op.resty)
                       boxScanner.onOp(op)
-                      if (!isAllowedLoopOp(op, helixLowering)) {
+                      if (!isAllowedLoopOp(op, helixLowering, hoistedModNameSet)) {
                         valid = false
                       } else {
                         op match {
@@ -432,15 +470,39 @@ private[scalanative] object HelixLoopVersioning {
                     }
                 }
                 val hParamIdSet = header.params.map(_.id).toSet
+                var liveOutExitBlks: IndexedSeq[Block] = IndexedSeq.empty
                 if (liveOutBuf.nonEmpty) {
-                  val allExitPredsInLoop = exitBlks.forall { eb =>
-                    eb.inEdges.forall { e =>
-                      !e.next.isInstanceOf[nir.Next.Unwind] &&
-                      bodyIds.contains(e.from.id)
+                  val liveOutIdSetForReach = liveOutBuf.map(_.id).toSet
+                  val canReachLiveOutUse = mutable.HashSet.empty[Block]
+                  val revTodo = mutable.ArrayBuffer.empty[Block]
+                  cfg.all.foreach { ob =>
+                    if (!bodyIds.contains(ob.id) &&
+                        blockUsedLocals.getOrElse(ob.id, Set.empty).exists(liveOutIdSetForReach.contains)) {
+                      if (canReachLiveOutUse.add(ob)) revTodo += ob
                     }
                   }
+                  var ri = 0
+                  while (ri < revTodo.length) {
+                    val cur = revTodo(ri)
+                    ri += 1
+                    cur.inEdges.foreach { e =>
+                      val pred = e.from
+                      if (!bodyIds.contains(pred.id) && canReachLiveOutUse.add(pred)) {
+                        revTodo += pred
+                      }
+                    }
+                  }
+                  liveOutExitBlks = exitBlks.filter(canReachLiveOutUse.contains)
+                  val allExitPredsInLoop = liveOutExitBlks.nonEmpty &&
+                    !canReachLiveOutUse.contains(cfg.entry) &&
+                    liveOutExitBlks.forall { eb =>
+                      eb.inEdges.forall { e =>
+                        !e.next.isInstanceOf[nir.Next.Unwind] &&
+                        bodyIds.contains(e.from.id)
+                      }
+                    }
                   val exitParamsCompatible =
-                    exitBlks.size == 1 || exitBlks.forall(_.params.isEmpty)
+                    liveOutExitBlks.size == 1 || liveOutExitBlks.forall(_.params.isEmpty)
                   val liveOutsDominanceRoutable = liveOutBuf.forall { v =>
                     hParamIdSet.contains(v.id) ||
                     defOrigBlock.get(v.id).exists(_ != header.id)
@@ -476,13 +538,23 @@ private[scalanative] object HelixLoopVersioning {
                   // satisfy the non-duplication invariant (`Inv5_WriteNonDuplicationExactness`).
                   val _ = hasAnyHeapWriteOrCall
                   val shouldRewrite =
-                    if (hasLvbLoad || needsMarkingZeroGate || hoistedFields.nonEmpty) true
+                    if (hasLvbLoad || needsMarkingZeroGate || hoistedFields.nonEmpty || hoistedModNamesOrder.nonEmpty) true
                     else
                       countedOpt.exists(spec => hasYieldPoints || spec.rceArrays.nonEmpty)
 
                   if (shouldRewrite) {
+                    val hoistedModules: Seq[(nir.Global.Top, nir.Val.Local)] =
+                      hoistedModNamesOrder.toSeq.map { modName =>
+                        modName -> nir.Val.Local(
+                          fresh(),
+                          nir.Type.Ref(modName, exact = true, nullable = false)
+                        )
+                      }
+                    val hoistedModuleByName: Map[nir.Global.Top, nir.Val.Local] =
+                      hoistedModules.toMap
+                    val liveOutExitIds = liveOutExitBlks.map(_.id)
                     claimedBlocks ++= bodyIds
-                    if (liveOutBuf.nonEmpty) claimedBlocks ++= exitIds
+                    if (liveOutBuf.nonEmpty) claimedBlocks ++= liveOutExitIds
                     plans += LoopPlan(
                       header = header,
                       bodyBlocks = bodyBlocks,
@@ -491,12 +563,18 @@ private[scalanative] object HelixLoopVersioning {
                       backPreds = backPreds.map(_.id).toSet,
                       exitIds = exitIds,
                       exitIdSet = exitIdSet,
-                      singleExitParams = if (exitBlks.size == 1) exitBlks.head.params else Nil,
+                      liveOutExitIds = liveOutExitIds,
+                      liveOutExitIdSet = liveOutExitIds.toSet,
+                      singleExitParams =
+                        if (liveOutExitBlks.size == 1) liveOutExitBlks.head.params
+                        else Nil,
                       liveOutVars = liveOutBuf.toIndexedSeq,
                       hasLvbLoad = hasLvbLoad,
                       needsMarkingZeroGate = needsMarkingZeroGate,
                       hoistedFields = hoistedFields,
                       hoistedByLoadId = hoistedByLoadId,
+                      hoistedModules = hoistedModules,
+                      hoistedModuleByName = hoistedModuleByName,
                       countedOpt = countedOpt
                     )
                   }
@@ -529,13 +607,13 @@ private[scalanative] object HelixLoopVersioning {
 
       val hParams = plan.header.params
       val hasExitMerge = plan.liveOutVars.nonEmpty
-      val isMultiExitMerge = hasExitMerge && plan.exitIds.size > 1
+      val isMultiExitMerge = hasExitMerge && plan.liveOutExitIds.size > 1
       val exitMergeLOpt = if (hasExitMerge) Some(fresh()) else None
       val exitTagParamOpt =
         if (isMultiExitMerge) Some(nir.Val.Local(fresh(), nir.Type.Int))
         else None
       val exitIndexById =
-        if (isMultiExitMerge) plan.exitIds.zipWithIndex.toMap
+        if (isMultiExitMerge) plan.liveOutExitIds.zipWithIndex.toMap
         else Map.empty[nir.Local, Int]
       val mergeFreshExitParams =
         if (hasExitMerge && !isMultiExitMerge)
@@ -570,33 +648,38 @@ private[scalanative] object HelixLoopVersioning {
           targetExitId: nir.Local,
           origExitArgs: Seq[nir.Val],
           paramLookup: nir.Local => nir.Val
-      ): nir.Next.Label = exitMergeLOpt match {
-        case None =>
+      ): nir.Next.Label =
+        if (!plan.liveOutExitIdSet.contains(targetExitId)) {
           nir.Next.Label(targetExitId, origExitArgs)
-        case Some(mergeL) =>
-          val domSet = origDom.getOrElse(origFromBlkId, Set(origFromBlkId))
-          val liveArgs = plan.liveOutVars.map { lv =>
-            if (defOrigBlock.get(lv.id).exists(domSet.contains)) paramLookup(lv.id)
-            else defaultDeadLiveOutVal(lv.ty)
+        } else {
+          exitMergeLOpt match {
+            case None =>
+              nir.Next.Label(targetExitId, origExitArgs)
+            case Some(mergeL) =>
+              val domSet = origDom.getOrElse(origFromBlkId, Set(origFromBlkId))
+              val liveArgs = plan.liveOutVars.map { lv =>
+                if (defOrigBlock.get(lv.id).exists(domSet.contains)) paramLookup(lv.id)
+                else defaultDeadLiveOutVal(lv.ty)
+              }
+              if (!isMultiExitMerge) {
+                nir.Next.Label(mergeL, origExitArgs ++ liveArgs)
+              } else {
+                val tagVal = nir.Val.Int(exitIndexById(targetExitId))
+                nir.Next.Label(mergeL, tagVal +: liveArgs)
+              }
           }
-          if (!isMultiExitMerge) {
-            nir.Next.Label(mergeL, origExitArgs ++ liveArgs)
-          } else {
-            val tagVal = nir.Val.Int(exitIndexById(targetExitId))
-            nir.Next.Label(mergeL, tagVal +: liveArgs)
-          }
-      }
+        }
 
       def emitExitMergeBlock(buf: nir.InstructionBuilder): Unit =
         exitMergeLOpt.foreach { mergeL =>
           if (!isMultiExitMerge) {
             buf.label(mergeL, mergeFreshExitParams ++ plan.liveOutVars)
-            buf.jump(nir.Next.Label(plan.exitIds.head, mergeFreshExitParams))
+            buf.jump(nir.Next.Label(plan.liveOutExitIds.head, mergeFreshExitParams))
           } else {
             val tagP = exitTagParamOpt.get
             buf.label(mergeL, (tagP +: plan.liveOutVars).toSeq)
             var k = 0
-            while (k < plan.exitIds.size - 1) {
+            while (k < plan.liveOutExitIds.size - 1) {
               val isK = buf.comp(
                 nir.Comp.Ieq,
                 nir.Type.Int,
@@ -604,12 +687,12 @@ private[scalanative] object HelixLoopVersioning {
                 nir.Val.Int(k),
                 nir.Next.None
               )
-              val hasNextDispatch = k + 1 < plan.exitIds.size - 1
+              val hasNextDispatch = k + 1 < plan.liveOutExitIds.size - 1
               val elseTarget =
-                if (hasNextDispatch) fresh() else plan.exitIds.last
+                if (hasNextDispatch) fresh() else plan.liveOutExitIds.last
               buf.branch(
                 isK,
-                nir.Next.Label(plan.exitIds(k), Nil),
+                nir.Next.Label(plan.liveOutExitIds(k), Nil),
                 nir.Next.Label(elseTarget, Nil)
               )
               if (hasNextDispatch) {
@@ -628,7 +711,8 @@ private[scalanative] object HelixLoopVersioning {
           overrideHeaderBody: Option[
             (nir.Transform, nir.Local => nir.Val, nir.Val => nir.Val) => Seq[nir.Inst]
           ] = None,
-          hoistedReplacements: Map[nir.Local, nir.Val.Local] = Map.empty
+          hoistedReplacements: Map[nir.Local, nir.Val.Local] = Map.empty,
+          hoistedModuleByName: Map[nir.Global.Top, nir.Val.Local] = plan.hoistedModuleByName
       ): Seq[nir.Inst] = {
         var curOrigBlkId: nir.Local = plan.header.id
         def mapVal(v: nir.Val): nir.Val = v match {
@@ -668,7 +752,13 @@ private[scalanative] object HelixLoopVersioning {
             rawBlockInsts(blk.id).tail.foreach {
               case letInst @ nir.Inst.Let(id, op, unw) =>
                 val newId = localMap.get(id).map(_.id).getOrElse(id)
-                hoistedReplacements.get(id) match {
+                val replacementOpt = hoistedReplacements.get(id).orElse {
+                  op match {
+                    case nir.Op.Module(modName) => hoistedModuleByName.get(modName)
+                    case _                      => None
+                  }
+                }
+                replacementOpt match {
                   case Some(hoistedLocal) =>
                     out += nir.Inst.Let(newId, nir.Op.Copy(hoistedLocal), nir.Next.None)(
                       letInst.pos,
@@ -1153,8 +1243,27 @@ private[scalanative] object HelixLoopVersioning {
 
       val buf = new nir.InstructionBuilder()
 
+      def emitEntryRedirect(entryTargetL: nir.Local): Unit =
+        if (plan.hoistedModules.isEmpty) {
+          plan.forwardPreds.foreach { fp =>
+            forwardRedirect((fp, plan.header.id)) = entryTargetL
+          }
+        } else {
+          val modPreL = fresh()
+          val modPreParams = hParams.map(p => nir.Val.Local(fresh(), p.ty))
+          plan.forwardPreds.foreach { fp =>
+            forwardRedirect((fp, plan.header.id)) = modPreL
+          }
+          buf.label(modPreL, modPreParams)
+          plan.hoistedModules.foreach {
+            case (modName, modLocal) =>
+              buf.let(modLocal.id, nir.Op.Module(modName), nir.Next.None)
+          }
+          buf.jump(nir.Next.Label(entryTargetL, modPreParams))
+        }
+
       if (plan.countedOpt.isDefined &&
-          (hasYieldPoints || plan.needsAnyBarrierGate || plan.countedOpt.get.rceArrays.nonEmpty || plan.hoistedFields.nonEmpty)) {
+          (hasYieldPoints || plan.needsAnyBarrierGate || plan.countedOpt.get.rceArrays.nonEmpty || plan.hoistedFields.nonEmpty || plan.hoistedModules.nonEmpty)) {
         val spec = plan.countedOpt.get
         val rceOffsetMap =
           spec.rceArrays
@@ -1170,9 +1279,7 @@ private[scalanative] object HelixLoopVersioning {
           val fastCalcL = fresh()
           val stripRefillL = fresh()
 
-          plan.forwardPreds.foreach { fp =>
-            forwardRedirect((fp, plan.header.id)) = outerHeaderL
-          }
+          emitEntryRedirect(outerHeaderL)
 
           val outerParams = hParams.map(p => nir.Val.Local(fresh(), p.ty))
           val outerByOrig =
@@ -1426,9 +1533,7 @@ private[scalanative] object HelixLoopVersioning {
           // -------------------------------------------------------------------
           val preheaderL = fresh()
           val gateL = fresh()
-          plan.forwardPreds.foreach { fp =>
-            forwardRedirect((fp, plan.header.id)) = preheaderL
-          }
+          emitEntryRedirect(preheaderL)
 
           val entryParams = hParams.map(p => nir.Val.Local(fresh(), p.ty))
           val entryByOrig =
@@ -1524,9 +1629,7 @@ private[scalanative] object HelixLoopVersioning {
         // ---------------------------------------------------------------------
         val preheaderL = fresh()
         val fastSetupL = fresh()
-        plan.forwardPreds.foreach { fp =>
-          forwardRedirect((fp, plan.header.id)) = preheaderL
-        }
+        emitEntryRedirect(preheaderL)
 
         val entryParams = hParams.map(p => nir.Val.Local(fresh(), p.ty))
         val (fastBMap, fastLMap) =
@@ -1597,9 +1700,7 @@ private[scalanative] object HelixLoopVersioning {
         val fastLatchL = fresh()
         val stripRefillL = fresh()
 
-        plan.forwardPreds.foreach { fp =>
-          forwardRedirect((fp, plan.header.id)) = outerHeaderL
-        }
+        emitEntryRedirect(outerHeaderL)
 
         val outerParams = hParams.map(p => nir.Val.Local(fresh(), p.ty))
         val (fastBMap, fastLMap) =
@@ -1669,7 +1770,7 @@ private[scalanative] object HelixLoopVersioning {
 
         fastClusters += FastClusterRecord(
           fastHeaderId = fastHeaderId,
-          blockIds = fastBMap.values.toSet + fastLatchL,
+          blockIds = fastBMap.values.toSet,
           fastSetupLOpt = if (plan.needsAnyBarrierGate) Some(postHoistSetupL) else None,
           hasMustNotEvac = markEvac,
           hasMustNotMarking = markMarking,
@@ -1829,11 +1930,15 @@ private[scalanative] object HelixLoopVersioning {
 
   private def isAllowedLoopOp(
       op: nir.Op,
-      helixLowering: HelixLowering
+      helixLowering: HelixLowering,
+      hoistedModules: scala.collection.Set[nir.Global.Top]
   ): Boolean =
     op match {
       case _: nir.Op.Arrayload | _: nir.Op.Fieldload | _: nir.Op.Arraystore | _: nir.Op.Fieldstore | _: nir.Op.Arraylength | _: nir.Op.Comp | _: nir.Op.Copy |
           _: nir.Op.Elem | _: nir.Op.Field | _: nir.Op.Extract | _: nir.Op.Insert | _: nir.Op.Vector | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf =>
+        true
+      case nir.Op.Load(_: nir.Type.PrimitiveKind, _, memOrder, _, _)
+          if memOrder.forall(o => o == nir.MemoryOrder.Unordered || o == nir.MemoryOrder.Monotonic) =>
         true
       case binOp: nir.Op.Bin =>
         binOp.isPure
@@ -1850,7 +1955,7 @@ private[scalanative] object HelixLoopVersioning {
       case unboxOp: nir.Op.Unbox =>
         helixLowering.isSafepointFreeLoopUnbox(unboxOp)
       case nir.Op.Module(name) =>
-        helixLowering.isConstantModule(name)
+        helixLowering.isConstantModule(name) || hoistedModules.contains(name)
       case nir.Op.Call(_, nir.Val.Global(callee: nir.Global.Member, _), args) =>
         helixLowering.isLoopSafepointFreeCall(callee, args)
       case _ =>
@@ -2050,8 +2155,9 @@ private[scalanative] object HelixLoopVersioning {
               if (helixLowering.isFieldVolatileOrFinal(name)._1) {
                 hasAcquireSync = true
               }
-            case nir.Op.Load(_, _, Some(_), _, _) | _: nir.Op.Fence | _: nir.Op.AtomicFence | _: nir.Op.AtomicLoad | _: nir.Op.AtomicStore |
-                _: nir.Op.AtomicUpdate | _: nir.Op.CmpXchg =>
+            case nir.Op.Load(_, _, Some(ord), _, _) if ord != nir.MemoryOrder.Unordered && ord != nir.MemoryOrder.Monotonic =>
+              hasAcquireSync = true
+            case _: nir.Op.Fence | _: nir.Op.AtomicFence | _: nir.Op.AtomicLoad | _: nir.Op.AtomicStore | _: nir.Op.AtomicUpdate | _: nir.Op.CmpXchg =>
               hasAcquireSync = true
             case nir.Op.Call(_, nir.Val.Global(callee: nir.Global.Member, _), _) =>
               if (!helixLowering.isReadOnlyLoopCall(callee)) {
@@ -2913,6 +3019,23 @@ private[scalanative] object HelixLoopVersioning {
                   forwardDeps.getOrElseUpdate(sid, mutable.Set.empty) += dstId
                 case nir.Op.As(_, nir.Val.Local(sid, _)) =>
                   forwardDeps.getOrElseUpdate(sid, mutable.Set.empty) += dstId
+                case nir.Op.Insert(aggr, value, _) =>
+                  aggr match {
+                    case nir.Val.Local(sid, _) =>
+                      forwardDeps.getOrElseUpdate(sid, mutable.Set.empty) += dstId
+                    case _ => ()
+                  }
+                  value match {
+                    case nir.Val.Local(sid, _) =>
+                      forwardDeps.getOrElseUpdate(sid, mutable.Set.empty) += dstId
+                    case _ => ()
+                  }
+                case nir.Op.Extract(nir.Val.Local(sid, _), _) =>
+                  forwardDeps.getOrElseUpdate(sid, mutable.Set.empty) += dstId
+                case nir.Op.Field(nir.Val.Local(sid, _), _) =>
+                  forwardDeps.getOrElseUpdate(sid, mutable.Set.empty) += dstId
+                case nir.Op.Elem(_, nir.Val.Local(sid, _), _) =>
+                  forwardDeps.getOrElseUpdate(sid, mutable.Set.empty) += dstId
                 case nir.Op.Varstore(_, nir.Val.Local(sid, _)) =>
                   escaped += sid
                 case nir.Op.Store(_, _, nir.Val.Local(sid, _), _, _, _) =>
@@ -3206,6 +3329,9 @@ private[scalanative] object HelixLoopVersioning {
             case _ =>
               return None
           }
+          if (thenNext.id == defBlkId || elseNext.id == defBlkId || thenNext.id == elseNext.id) {
+            return None
+          }
 
           def mentionsLid(args: Seq[nir.Val]): Boolean =
             args.exists {
@@ -3239,9 +3365,10 @@ private[scalanative] object HelixLoopVersioning {
           }
           var rootCondId = ifCondId
           var condInverted = false
+          val maxUnwrapSteps = localLetOpsInDefBlk.size
           var unwrapSteps = 0
           var unwrapping = true
-          while (unwrapping && unwrapSteps < 8) {
+          while (unwrapping && unwrapSteps <= maxUnwrapSteps) {
             unwrapSteps += 1
             localLetOpsInDefBlk.get(rootCondId) match {
               case Some(nir.Op.Copy(nir.Val.Local(inner, _))) =>

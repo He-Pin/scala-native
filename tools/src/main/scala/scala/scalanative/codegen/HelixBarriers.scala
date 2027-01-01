@@ -13,6 +13,9 @@ private[scalanative] object HelixBarriers {
   final case class HelixBlockState(
       freshYoung: Set[nir.Local],
       freshSatbFree: Set[nir.Local],
+      ctorFreshThisActive: Boolean,
+      freshUnescapedObjs: Map[nir.Local, Set[nir.Global.Member]],
+      freshUnescapedArrs: Map[nir.Local, Set[Int]],
       safepointFreeLoadedRefs: Set[nir.Local],
       safepointFreeDirectRefPtrs: Set[nir.Local],
       cachedIsEvac: Option[nir.Val],
@@ -26,6 +29,9 @@ private[scalanative] object HelixBarriers {
       HelixBlockState(
         Set.empty,
         Set.empty,
+        false,
+        Map.empty,
+        Map.empty,
         Set.empty,
         Set.empty,
         None,

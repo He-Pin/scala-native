@@ -1077,7 +1077,7 @@ enum {
     HELIX_OLD_MERGE_QUANTUM_CARDS = (1U << HELIX_OLD_MERGE_QUANTUM_SHIFT)
 };
 
-static inline INLINE void
+static inline void
 processOldMergeCardSlice(HelixHeap *heap, size_t cStart, size_t cEnd,
                          bool hasDeltaInBundle, bool snapYoungConsumed,
                          uint8_t *drainCards, uint8_t *snapCards,
@@ -1148,7 +1148,7 @@ processOldMergeCardSlice(HelixHeap *heap, size_t cStart, size_t cEnd,
     }
 }
 
-static inline INLINE void processOldMergeCardRange(
+static NOINLINE void processOldMergeCardRange(
     HelixHeap *heap, size_t cStart, size_t cEnd, bool snapYoungConsumed,
     uint8_t *drainCards, uint8_t *snapCards, uint8_t *deltaSnapCards,
     uint8_t *deltaCards, uint8_t *activeCards, uint64_t *outCardsScanned) {
@@ -1172,7 +1172,7 @@ static inline INLINE void processOldMergeCardRange(
     }
 }
 
-static inline INLINE void processOldMergeCardsQuantum(
+static inline void processOldMergeCardsQuantum(
     HelixHeap *heap, uint32_t q, uint32_t cardsPerRegionShift,
     size_t totalCards, uint32_t committed, bool snapYoungConsumed,
     uint8_t *drainCards, uint8_t *snapCards, uint8_t *deltaSnapCards,
@@ -3270,12 +3270,17 @@ final_mark_in_stw:;
 
             // 4.1 Short STW Init-Group-g
             HelixSynchronizer_AcquireBlocking(callerIsMutator);
+            uint64_t diagIgThresh = HelixSynchronizer_DiagSlowStwNs();
+            bool dbgIg = (GC_Log_GetLevel() <= GC_LOG_LEVEL_DEBUG) ||
+                         (diagIgThresh > 0ULL);
+            uint64_t igT0 = dbgIg ? Time_current_nanos() : 0ULL;
             snapshotYoungPhase4LimitsAndAlignTlabsSTW(heap);
             for (uint32_t i = 0; i < group->count; i++) {
                 HelixRegion_ClearCyclePinMask(
                     &heap->regions[group->regionIds[i]],
                     HELIX_CYCLE_PIN_OLD_GROUP);
             }
+            uint64_t igT1 = dbgIg ? Time_current_nanos() : 0ULL;
 
             // Fused parallel conservative roots & special objects scan: pin hit
             // regions out of Group g (using HELIX_CYCLE_PIN_OLD_GROUP bit
@@ -3291,6 +3296,7 @@ final_mark_in_stw:;
                                              HELIX_ROOT_FILTER_OLD_GROUP,
                                              (int32_t)g);
 #endif
+            uint64_t igT2 = dbgIg ? Time_current_nanos() : 0ULL;
             uint32_t committedGrp = HelixHeap_CommittedRegions(heap);
             for (uint32_t i = 0U; i < group->count; i++) {
                 uint32_t rIdx = group->regionIds[i];
@@ -3537,6 +3543,7 @@ final_mark_in_stw:;
                 armedInGroup += span;
             }
 
+            uint64_t igT3 = dbgIg ? Time_current_nanos() : 0ULL;
             if (armedInGroup == 0) {
                 // No evacuable regions in this group: skip card table swap and
                 // release STW directly with zero extra safepoint round-trip.
@@ -3550,7 +3557,36 @@ final_mark_in_stw:;
                         &heap->regions[group->regionIds[i]],
                         HELIX_CYCLE_PIN_OLD_GROUP);
                 }
+                uint64_t igT4 = dbgIg ? Time_current_nanos() : 0ULL;
                 HelixSynchronizer_Release(callerIsMutator);
+                if (UNLIKELY(dbgIg && (igT4 - igT0) >= (diagIgThresh > 0ULL
+                                                            ? diagIgThresh
+                                                            : 500000ULL))) {
+                    bool swDiagIg =
+                        helix_enterUnmanagedForGcWork(callerIsMutator);
+                    if (diagIgThresh > 0ULL) {
+                        fprintf(stderr,
+                                "[HELIX_DIAG_IG] g=%u total=%.3fms snap=%.3fms "
+                                "roots=%.3fms arm=%.3fms swap=%.3fms grp=%u "
+                                "armed=0\n",
+                                g, (double)(igT4 - igT0) / 1e6,
+                                (double)(igT1 - igT0) / 1e6,
+                                (double)(igT2 - igT1) / 1e6,
+                                (double)(igT3 - igT2) / 1e6,
+                                (double)(igT4 - igT3) / 1e6, group->count);
+                    } else {
+                        GC_LOG_DEBUG(
+                            "Helix Init-Group-%u STW slow (%.3fms, armed=0): "
+                            "snap=%.3fms roots=%.3fms arm=%.3fms swap=%.3fms "
+                            "grp=%u",
+                            g, (double)(igT4 - igT0) / 1e6,
+                            (double)(igT1 - igT0) / 1e6,
+                            (double)(igT2 - igT1) / 1e6,
+                            (double)(igT3 - igT2) / 1e6,
+                            (double)(igT4 - igT3) / 1e6, group->count);
+                    }
+                    helix_leaveUnmanagedForGcWork(swDiagIg);
+                }
                 atomic_store_explicit(&heap->youngGcBlocked, false,
                                       memory_order_release);
                 HelixHeap_NotifyGcProgress(heap);
@@ -3630,7 +3666,36 @@ final_mark_in_stw:;
                 (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
                 HELIX_EVAC_ACTIVE_OLD, memory_order_release);
             atomic_thread_fence(memory_order_seq_cst);
+            uint64_t igT4 = dbgIg ? Time_current_nanos() : 0ULL;
             HelixSynchronizer_Release(callerIsMutator);
+            if (UNLIKELY(dbgIg &&
+                         (igT4 - igT0) >= (diagIgThresh > 0ULL ? diagIgThresh
+                                                               : 500000ULL))) {
+                bool swDiagIg = helix_enterUnmanagedForGcWork(callerIsMutator);
+                if (diagIgThresh > 0ULL) {
+                    fprintf(
+                        stderr,
+                        "[HELIX_DIAG_IG] g=%u total=%.3fms snap=%.3fms "
+                        "roots=%.3fms arm=%.3fms swap=%.3fms grp=%u armed=%u\n",
+                        g, (double)(igT4 - igT0) / 1e6,
+                        (double)(igT1 - igT0) / 1e6,
+                        (double)(igT2 - igT1) / 1e6,
+                        (double)(igT3 - igT2) / 1e6,
+                        (double)(igT4 - igT3) / 1e6, group->count,
+                        armedInGroup);
+                } else {
+                    GC_LOG_DEBUG(
+                        "Helix Init-Group-%u STW slow (%.3fms, armed=%u): "
+                        "snap=%.3fms roots=%.3fms arm=%.3fms swap=%.3fms "
+                        "grp=%u",
+                        g, (double)(igT4 - igT0) / 1e6, armedInGroup,
+                        (double)(igT1 - igT0) / 1e6,
+                        (double)(igT2 - igT1) / 1e6,
+                        (double)(igT3 - igT2) / 1e6,
+                        (double)(igT4 - igT3) / 1e6, group->count);
+                }
+                helix_leaveUnmanagedForGcWork(swDiagIg);
+            }
 
             // Enable cursor-resumable Young GC preemption across Phase 4.2,
             // Phase 4.3, and Phase 4.3b.
@@ -3692,6 +3757,19 @@ final_mark_in_stw:;
             atomic_store_explicit(&heap->oldPhase4PreemptRequested, false,
                                   memory_order_release);
             helix_waitYoungGcIdle(heap, callerIsMutator);
+            // Re-drain any `oldLvbCopyQueue` copies produced during a trailing
+            // preemptive Young GC or `helix_waitYoungGcIdle` wait strictly
+            // OUTSIDE Finish-Group-g STW (bounded to 2 passes so continuous
+            // concurrent LVB copy bursts can never delay Finish-Group-g STW).
+            for (uint32_t lvbPass = 0U;
+                 lvbPass < 2U &&
+                 !HelixWorkQueue_IsEmpty(&heap->oldLvbCopyQueue);
+                 lvbPass++) {
+                bool swLvbTail = helix_enterUnmanagedForGcWork(callerIsMutator);
+                HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_DRAIN_LVB_COPIES,
+                                          1, false);
+                helix_leaveUnmanagedForGcWork(swLvbTail);
+            }
             if (UNLIKELY(evacTraceSid != 0ULL)) {
                 HelixTrace_ConcEnd(HELIX_TRACE_CONC_OLD_EVAC, evacTraceSid);
             }

@@ -50,10 +50,21 @@
  * with no conservative raw-pointer section 2 and no compressed-mode wide-ref
  * fields) sits at `sizeof(ObjectHeader) + k * sizeof(HelixRef_t)` for k in
  * [0..4] where bit k of `(flags >> 11) & 0x1F` is 1. Legacy RTTIs with bit 10
- * clear fall back to `Rtti.refFieldOffsets`. */
+ * clear fall back to `Rtti.refFieldOffsets`.
+ *
+ * When bit 9 (HAS_CONSERVATIVE_FIELDS) is set and bit 10 (HAS_INLINE_REF_MAP)
+ * is clear, bits 11-12 are repurposed for conservative raw-pointer fast paths:
+ * - bit 11 (RTTI_FLAG_IMMUTABLE_RAW_PTR_FIELDS): every conservative raw-pointer
+ *   field in refFieldOffsets section 2 is `final` (immutable once constructed).
+ * - bit 12 (RTTI_FLAG_SINGLE_RAW_PTR_AT_0): zero strong reference fields and a
+ *   single conservative raw-pointer field at `sizeof(ObjectHeader)`
+ * (`fields[0]`).
+ */
 #define RTTI_FLAG_HAS_INLINE_REF_MAP (1 << 10)
 #define RTTI_INLINE_REF_SLOT_SHIFT 11
 #define RTTI_INLINE_REF_SLOT_MASK (0x1F << RTTI_INLINE_REF_SLOT_SHIFT)
+#define RTTI_FLAG_IMMUTABLE_RAW_PTR_FIELDS (1 << 11)
+#define RTTI_FLAG_SINGLE_RAW_PTR_AT_0 (1 << 12)
 /* Arrays only, bits 8-15: number of dimensions */
 #define RTTI_ARRAY_DIMENSIONS_SHIFT 8
 /* Classes, bits 16-31: hash of the class name, see codegen.StableHash */

@@ -266,9 +266,14 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
     if (csetTag == HELIX_CSET_YOUNG) {
         uint8_t promoAge = atomic_load_explicit(&heap->tenuringThreshold,
                                                 memory_order_relaxed);
-        uint8_t nextAge = (uint8_t)(atomic_load_explicit(&srcRegion->age,
-                                                         memory_order_relaxed) +
-                                    1U);
+        uint8_t srcAge =
+            atomic_load_explicit(&srcRegion->age, memory_order_relaxed);
+        uint8_t nextAge =
+            UNLIKELY(srcAge > 0U &&
+                     HelixRegion_HasFlagRelaxed(
+                         srcRegion, HELIX_REGION_FLAG_UNCOMPACTED_SURV))
+                ? 1U
+                : (uint8_t)(srcAge + 1U);
         if (nextAge >= promoAge || (youngCtx != NULL && youngCtx->promote)) {
             targetState = HELIX_REGION_OLD;
             useLeafTarget = canRouteLeaf;

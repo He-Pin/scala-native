@@ -137,9 +137,15 @@ private[scalanative] object AllocationFastPath {
 
   private val none = nir.Next.None
 
+  private[codegen] def isLazyInitSig(sig: nir.Sig): Boolean =
+    sig.unmangled match {
+      case nir.Sig.Method(id, _, _) => id.contains("$lzyINIT")
+      case _                        => false
+    }
+
   /** Blocks of a method where an allocation keeps the call, as speed does not pay for the size of the fast path:
    *    - all paths from the block end with a throw, most allocate the exception and its message
-   *    - the block runs once: initialization of a module or a class, outside of loops
+   *    - the block runs once: initialization of a module, class, lazy val, or cold outlined slow path, outside of loops
    */
   final class ColdBlocks(defn: nir.Defn.Define, graph: Graph)(implicit analysis: ReachabilityAnalysis.Result) {
     def contains(block: Block): Boolean = neverReturns.contains(block) || (isInitializer && !inLoops.contains(block))
@@ -171,8 +177,13 @@ private[scalanative] object AllocationFastPath {
     }
 
     private lazy val isInitializer = defn.name match {
-      case nir.Global.Member(ClassRef(cls), sig) => sig.isClinit || (cls.isModule && sig.isCtor)
-      case _                                     => false
+      case nir.Global.Member(ClassRef(cls), sig) =>
+        sig.isClinit || (cls.isModule && sig.isCtor) ||
+          AllocationFastPath.isLazyInitSig(sig) ||
+          HelixColdOutliner.isColdOutlinedName(defn.name)
+      case nir.Global.Member(_, sig) =>
+        AllocationFastPath.isLazyInitSig(sig) ||
+          HelixColdOutliner.isColdOutlinedName(defn.name)
     }
 
     private lazy val inLoops = util.Cycles.members(graph.all.iterator)(_.outEdges.iterator.map(_.to))

@@ -289,7 +289,10 @@ sealed trait Config {
                 !helixPostOptStatepointEnabled
             )
         }
-      case GC.Helix =>
+      // A frame stopped by a trap is not at a call, so the stack maps of
+      // precise stack roots do not describe it: these polls are always calls.
+      case GC.Helix if helixPostOptStatepointEnabled => false
+      case GC.Helix                                  =>
         compilerConfig.multithreadingSupport && {
           // Helix defaults to inline branch-poll safepoints against
           // `scalanative_GC_helix_safepoint_action` + PreserveMost cold slow

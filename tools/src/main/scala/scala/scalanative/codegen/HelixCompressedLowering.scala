@@ -447,6 +447,7 @@ private[scalanative] final class HelixCompressedLowering(
       case _ => ()
     }
     val analysis = programAnalysis()
+    val isConstNonHeap = isHelixConstantNonHeap(origVal)
     val staticOnly =
       !knownInHeap && !analysis.hasCustomOffHeapObjects && (
         (isHelixReferenceType(slotTy) && analysis.isOffHeapOnlyType(slotTy)(meta)) ||
@@ -454,12 +455,12 @@ private[scalanative] final class HelixCompressedLowering(
       )
     val shape =
       if (staticOnly) LateRefHelper.StaticOnly
-      else if (knownInHeap || knownHeapOnly || analysis.isGuaranteedHeapOnlyType(slotTy) ||
-          analysis.isGuaranteedHeapOnlyType(origVal.ty)) LateRefHelper.HeapOnly
+      else if (knownInHeap || !isConstNonHeap && (knownHeapOnly || analysis.isGuaranteedHeapOnlyType(slotTy) ||
+            analysis.isGuaranteedHeapOnlyType(origVal.ty))) LateRefHelper.HeapOnly
       else if (!analysis.hasOffHeapDynamicObjects) LateRefHelper.HeapOrStatic
       else LateRefHelper.Any
     val nonNull = knownNonNull || knownInHeap
-    val pinned = needsPin && !isHelixConstantNonHeap(origVal)
+    val pinned = needsPin && !isConstNonHeap
 
     if (pinned && lateCompressedRefs) {
       // The late helper takes the reference itself, so nothing 32-bit exists

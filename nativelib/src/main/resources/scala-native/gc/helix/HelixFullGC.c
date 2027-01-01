@@ -343,7 +343,8 @@ static uint32_t sweepAndRecyclePinnedRegionsSTW(HelixHeap *heap,
         // Full STW below dirties all active Old cards pointing into Young.
         HelixActivePool_ClearRegion(&heap->activePinnedPool, i);
         HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_LEAF |
-                                     HELIX_REGION_FLAG_LEAF_HIT);
+                                     HELIX_REGION_FLAG_LEAF_HIT |
+                                     HELIX_REGION_FLAG_UNCOMPACTED_SURV);
         atomic_store_explicit(&r->age, 0U, memory_order_relaxed);
         atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
         atomic_store_explicit(&r->tams, base, memory_order_release);

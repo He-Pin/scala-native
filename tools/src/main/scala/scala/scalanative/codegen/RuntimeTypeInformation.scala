@@ -200,6 +200,10 @@ private[scalanative] object RuntimeTypeInformation {
     final val InlineRefSlotShift = 11
     final val InlineRefSlotCount = 5
     final val InlineRefSlotMask = 0x1f << InlineRefSlotShift
+    // Repurposed bits 11-12 when HasConservativeFields is set and
+    // HasInlineRefMap is clear (keep in sync with objectHeader.h).
+    final val ImmutableRawPtrFields = 1 << 11
+    final val SingleRawPtrAt0 = 1 << 12
     // Traits only, bits 8-31: low 24 bits of the itable key, enough for
     // java.lang.Class to start lookups in itables up to 2^24 slots
     final val TraitKeyShift = 8
@@ -258,6 +262,24 @@ private[scalanative] object RuntimeTypeInformation {
         val fieldLayout = if (!isArray) meta.layout(cls) else null
         val hasConservative =
           fieldLayout != null && fieldLayout.hasConservativeFields
+        val conservativeFastFlags =
+          if (!hasConservative) 0
+          else {
+            val headerBytes =
+              MemoryLayout.sizeOf(meta.layouts.ObjectHeader.layout).toInt
+            val rawPtrOffsets = fieldLayout.layout.rawPointerFieldsOffsets
+            val rawPtrFields =
+              fieldLayout.entries.filter(_.ty == nir.Type.Ptr)
+            val allRawPtrFinal =
+              rawPtrOffsets.nonEmpty &&
+                rawPtrFields.size == rawPtrOffsets.size &&
+                rawPtrFields.forall(_.attrs.isFinal)
+            val singleRawPtrAt0 =
+              fieldLayout.strongRefFieldOffsets.isEmpty &&
+                rawPtrOffsets == Seq(headerBytes)
+            flag(allRawPtrFinal, ImmutableRawPtrFields) |
+              flag(singleRawPtrAt0, SingleRawPtrAt0)
+          }
         val inlineRefFlags =
           if (isArray || isPrimitive || cls.name == nir.Rt.GenericArray.name) 0
           else {
@@ -301,6 +323,7 @@ private[scalanative] object RuntimeTypeInformation {
             HasObjectTracer | SingleHandleTracer
           ) |
           flag(hasConservative, HasConservativeFields) |
+          conservativeFastFlags |
           inlineRefFlags |
           StableHash.classKey(cls) << ClassKeyShift
     }

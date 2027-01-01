@@ -7,6 +7,10 @@ import scala.annotation.tailrec
 
 import scala.scalanative.concurrent.atomic._
 import scala.scalanative.meta.LinktimeInfo
+import scala.scalanative.runtime.Intrinsics.{
+  atomicLoadByte, castIntToRawSize, stackalloc
+}
+import scala.scalanative.runtime.RawPtr
 import scala.scalanative.runtime.javalib.Proxy
 
 /* Lock-free list of the references with a queue. After a collection that
@@ -62,7 +66,7 @@ private[java] object ReferenceRegistry {
    * handled by another pass of that scan: a referent cleared after the scan
    * visited its reference is not missed.
    */
-  private def handleCollectedReferences(): Unit =
+  @noinline private def handleCollectedReferences(): Unit =
     if (scanRequests.getAndIncrement() == 0) {
       var requests = 1
       try
@@ -121,8 +125,9 @@ private[java] object ReferenceRegistry {
       var running = true
       while (running) {
         // A failed scan, e.g. out of memory, is retried on the next request
-        try handleCollectedReferences()
+        try scanBelowPadding()
         catch { case _: Throwable => () }
+        clearStack()
         val nextEpoch = Proxy.GC_waitWeakRefsCollected(wakeEpoch)
         if (nextEpoch != 0L) wakeEpoch = nextEpoch
         else if (wakeEpoch != 0L) running = false
@@ -134,6 +139,26 @@ private[java] object ReferenceRegistry {
     Proxy.GC_notifyWeakRefsCollected()
     LockSupport.unpark(referenceHandlerThread)
   }
+
+  // The scan leaves pointers to live referents on the stack. The GC scans it
+  // conservatively: they would stay reachable for as long as the thread is
+  // parked.
+  @noinline private def clearStack(): Unit =
+    keep(stackalloc[scala.Byte](castIntToRawSize(4096))) // zeroed
+
+  // `clearStack` does not clear the top of its own frame, the padding keeps
+  // the frames of the scan below it
+  @noinline private def scanBelowPadding(): Unit = {
+    val padding = stackalloc[scala.Byte](castIntToRawSize(256))
+    handleCollectedReferences()
+    keep(padding)
+  }
+
+  // Keeps the zeroed buffer. The load is atomic, otherwise LTO can pass the
+  // byte instead of the pointer and drop the buffer.
+  @noinline private def keep(buffer: RawPtr): Unit =
+    if (atomicLoadByte(buffer, MemoryOrder.SeqCst) != 0)
+      throw new IllegalStateException
 
   // Scans the references outside of a collection
   private def requestScan(): Unit =
